@@ -845,6 +845,8 @@ async function checkAddressLeak(port: number): Promise<void> {
       "/requester/organizations/new",
       // Organization 管理员的付款方式页（#1316）：门禁挡非管理员与未登录，生产未配 Stripe 返回 503。
       "/requester/organizations/x/payment-method",
+      // Organization 名下的 Job 列表页（#2182）：门禁挡非成员与未登录。
+      "/requester/organizations/x/jobs",
       // Requester 的地址查询资源路由（#829）：无页面，只收 POST。
       "/requester/address-lookup",
       "/operator",

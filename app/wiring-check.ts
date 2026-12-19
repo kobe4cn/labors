@@ -36,7 +36,6 @@ export const COMMAND_EXEMPTIONS: Readonly<Record<string, string>> = {
   removeOrganizationMember: "#1478",
   setOrganizationMemberPaymentLimit: "#1478",
   revokeOrganizationMemberPaymentLimit: "#1478",
-  listOrganizationJobs: "#1478",
   // Requester 的 Favorite / Block 名单：入口由 #1479 接上。
   listWorkerMarks: "#1479",
   // 永久豁免：路由不直接调用，各有原因。

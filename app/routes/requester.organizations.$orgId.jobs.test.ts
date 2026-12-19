@@ -1,0 +1,560 @@
+// /requester/organizations/:orgId/jobs 的 loader / 页面契约（#2182，#1478
+// 拆 6/7）：
+// 1. 门禁（页面与 .data 请求）：未登录 302 到 /login；Worker、Operator
+//    （finance / general / 空权限 / 脏权限）、非成员 Requester、不存在的
+//    orgId、恶意 orgId 都是 403（不区分不存在与无权）；同一 Organization
+//    的管理员和普通 Member 都能打开。
+// 2. 列表：只列这个 Organization 名下的 Job（标题、状态、价格、时间窗口），
+//    每行标题链到 /requester/jobs/<jobId>；别的组织和个人名下的单不出现；
+//    没有 Job 时显示空状态。Organization 名下的单不出现付款链接（付款页
+//    对组织单一律 404）。
+// 3. 查库次数固定：1 张与 5 张本组织单（另加别的组织的单）时，成员关系与
+//    三份列表都只查一次，不随这个组织的 Job 数与全平台 Job 数增长。
+import { randomUUID } from "node:crypto";
+import { createElement, type ComponentType } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createRoutesStub } from "react-router";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { JobStatus, OperatorPermission } from "../core/ports";
+import { allMaliciousStrings } from "../test/malicious-inputs";
+import {
+  catchThrown,
+  resetWorkerRouteState,
+  seedWorkerRouteUsers,
+  workerRouteMarketplaceModule,
+  workerRouteRepositoryModule,
+  workerRouteState,
+} from "../test/worker-routes";
+import type { Route } from "./+types/requester.organizations.$orgId.jobs";
+
+import { commitLogin } from "../auth/session.server";
+import * as route from "./requester.organizations.$orgId.jobs";
+
+vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
+vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
+
+beforeEach(() => {
+  resetWorkerRouteState();
+});
+
+async function loadRoute() {
+  return { loader: route.loader, Page: route.default, commitLogin };
+}
+
+function loaderArgs(
+  orgId: string,
+  headers: Record<string, string> = {},
+  options: { dataRequest?: boolean } = {},
+): Route.LoaderArgs {
+  const suffix = options.dataRequest ? ".data" : "";
+  const encoded = encodeURIComponent(orgId);
+  return {
+    request: new Request(
+      `http://x/requester/organizations/${encoded}/jobs${suffix}`,
+      { headers },
+    ),
+    params: { orgId },
+    context: {},
+  } as Route.LoaderArgs;
+}
+
+/** 建演示 Organization：requester-1 为 admin，另加一个普通 Member 与一个非成员 Requester。 */
+async function seedOrgActors() {
+  const repo = workerRouteState.repo!;
+  await seedWorkerRouteUsers(repo);
+  await repo.createUser({
+    id: "operator-2",
+    phone: "+64210000005",
+    role: "operator",
+    operatorPermission: "general",
+  });
+  await repo.createUser({
+    id: "requester-member",
+    phone: "+64210000011",
+    role: "requester",
+  });
+  await repo.createUser({
+    id: "requester-outsider",
+    phone: "+64210000012",
+    role: "requester",
+  });
+  const org = await repo.createOrganizationWithAdmin(
+    {
+      name: "Harbour Trades Ltd",
+      nzbn: "9429035681278",
+      createdAt: new Date("2026-06-01T08:00:00Z"),
+    },
+    "requester-1",
+  );
+  await repo.addOrganizationMember({
+    orgId: org.id,
+    userId: "requester-member",
+    role: "member",
+  });
+  return org;
+}
+
+/** Organization 名下的一张 Job（Organization 单的 requesterId 是 orgId）。 */
+async function saveOrgJob(
+  orgId: string,
+  title: string,
+  publishedAt: Date,
+  status: JobStatus = "open",
+): Promise<{ id: string }> {
+  return workerRouteState.repo!.saveJob({
+    requesterId: orgId,
+    title,
+    description: { text: "Clear the site", lang: "en" },
+    price: 45000,
+    timeWindow: {
+      start: new Date("2027-01-09T20:00:00Z"),
+      end: new Date("2027-01-09T22:00:00Z"),
+    },
+    status,
+    publishedAt,
+  });
+}
+
+/** 某个用户个人名义的一张 Job（requesterId 是用户 id，不是 orgId）。 */
+async function savePersonalJob(
+  requesterId: string,
+  title: string,
+  publishedAt: Date,
+): Promise<{ id: string }> {
+  return workerRouteState.repo!.saveJob({
+    requesterId,
+    title,
+    description: { text: "Personal errand", lang: "en" },
+    price: 9000,
+    timeWindow: {
+      start: new Date("2027-01-10T20:00:00Z"),
+      end: new Date("2027-01-10T22:00:00Z"),
+    },
+    status: "open",
+    publishedAt,
+  });
+}
+
+type LoaderData = Awaited<ReturnType<typeof route.loader>>;
+
+function renderPage(orgId: string, hydration: LoaderData): string {
+  const Stub = createRoutesStub([
+    {
+      id: "page",
+      path: "/requester/organizations/:orgId/jobs",
+      Component: route.default as ComponentType,
+    },
+  ]);
+  return renderToStaticMarkup(
+    createElement(Stub, {
+      initialEntries: [
+        `/requester/organizations/${encodeURIComponent(orgId)}/jobs`,
+      ],
+      hydrationData: { loaderData: { page: hydration } },
+    }),
+  );
+}
+
+/** 详情页链接：`<a href="/requester/jobs/<id>">` 的出现次数。 */
+function titleLinkCount(html: string, jobId: string): number {
+  return html.split(`href="/requester/jobs/${jobId}"`).length - 1;
+}
+
+describe("/requester/organizations/:orgId/jobs loader：门禁", () => {
+  it.each([
+    { label: "页面请求", dataRequest: false },
+    { label: ".data 请求", dataRequest: true },
+  ])(
+    "未登录（$label）：302 到 /login，Location 带回跳地址",
+    async ({ dataRequest }) => {
+      const { loader } = await loadRoute();
+      const org = await seedOrgActors();
+
+      const caught = await catchThrown(() =>
+        loader(loaderArgs(org.id, {}, { dataRequest })),
+      );
+
+      expect(caught).toBeInstanceOf(Response);
+      const response = caught as Response;
+      expect(response.status).toBe(302);
+      expect(response.headers.get("Location")).toMatch(/^\/login/);
+      // .data 请求回跳地址会去掉 .data 后缀，登录后回到页面本身。
+      expect(response.headers.get("Location")).toContain(
+        encodeURIComponent(`/requester/organizations/${org.id}/jobs`),
+      );
+    },
+  );
+
+  it.each([
+    { label: "Worker", userId: "worker-1" },
+    { label: "Operator（finance）", userId: "operator-1" },
+    { label: "Operator（general）", userId: "operator-2" },
+    { label: "非成员 Requester", userId: "requester-outsider" },
+  ])("$label：页面请求与 .data 请求都是 403", async ({ userId }) => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const cookie = await commitLogin(new Request("http://x/"), userId);
+
+    for (const dataRequest of [false, true]) {
+      const caught = await catchThrown(() =>
+        loader(loaderArgs(org.id, { Cookie: cookie }, { dataRequest })),
+      );
+
+      expect(
+        (caught as { init?: ResponseInit }).init?.status,
+        `${userId} dataRequest=${String(dataRequest)}`,
+      ).toBe(403);
+    }
+  });
+
+  it("被移出的 Member（#2182 代理验收补充）：移出前能打开，移出后页面与 .data 请求都是 403", async () => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const cookie = await commitLogin(
+      new Request("http://x/"),
+      "requester-member",
+    );
+
+    const before = await loader(loaderArgs(org.id, { Cookie: cookie }));
+    expect(before.rows).toEqual([]);
+
+    // 成员关系每次实时查库（ADR 0007）：同一个会话，移出后立刻 403。
+    await workerRouteState.repo!.removeOrganizationMember(
+      org.id,
+      "requester-member",
+    );
+    for (const dataRequest of [false, true]) {
+      const caught = await catchThrown(() =>
+        loader(loaderArgs(org.id, { Cookie: cookie }, { dataRequest })),
+      );
+      expect(
+        (caught as { init?: ResponseInit }).init?.status,
+        `dataRequest=${String(dataRequest)}`,
+      ).toBe(403);
+    }
+  });
+
+  it("Operator 权限列为空值或脏值（大小写 / 空格 / 未知值）：页面与 .data 请求均为 403", async () => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const repo = workerRouteState.repo!;
+    await repo.createUser({
+      id: "op-empty",
+      phone: "+64210000021",
+      role: "operator",
+    });
+    const emptyCookie = await commitLogin(new Request("http://x/"), "op-empty");
+    for (const dataRequest of [false, true]) {
+      const caught = await catchThrown(() =>
+        loader(loaderArgs(org.id, { Cookie: emptyCookie }, { dataRequest })),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    }
+
+    // 模拟数据库存在绕过校验的脏权限列值（大小写不同 / 带空格 / 未知值）。
+    const baseOp = (await repo.getUser("operator-1"))!;
+    const opCookie = await commitLogin(new Request("http://x/"), "operator-1");
+    const dirtyValues = ["FINANCE", " finance ", "superadmin"];
+    for (const dirty of dirtyValues) {
+      const spy = vi.spyOn(repo, "getUser").mockResolvedValue({
+        ...baseOp,
+        operatorPermission: dirty as OperatorPermission,
+      });
+      try {
+        for (const dataRequest of [false, true]) {
+          const caught = await catchThrown(() =>
+            loader(loaderArgs(org.id, { Cookie: opCookie }, { dataRequest })),
+          );
+          expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+        }
+      } finally {
+        spy.mockRestore();
+      }
+    }
+  });
+
+  it("不存在的 orgId（合法 UUID）：Member 请求页面与 .data 均为 403", async () => {
+    const { loader, commitLogin } = await loadRoute();
+    await seedOrgActors();
+    const missingId = randomUUID();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    for (const dataRequest of [false, true]) {
+      const caught = await catchThrown(() =>
+        loader(loaderArgs(missingId, { Cookie: cookie }, { dataRequest })),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    }
+  });
+
+  it.each(allMaliciousStrings)(
+    "恶意 orgId（%s）：403 且不查成员关系（碰库前挡下）",
+    async ({ value }) => {
+      const { loader, commitLogin } = await loadRoute();
+      await seedOrgActors();
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+      const getMember = vi.spyOn(
+        workerRouteState.repo!,
+        "getOrganizationMember",
+      );
+
+      const caught = await catchThrown(() =>
+        loader(loaderArgs(value, { Cookie: cookie })),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      expect(getMember).not.toHaveBeenCalled();
+    },
+  );
+
+  it("管理员和普通 Member 都能打开：loader 返回行数组", async () => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const orgJob = await saveOrgJob(
+      org.id,
+      "Site cleanup",
+      new Date("2027-01-02T00:00:00Z"),
+    );
+
+    for (const userId of ["requester-1", "requester-member"]) {
+      const cookie = await commitLogin(new Request("http://x/"), userId);
+      const data = await loader(loaderArgs(org.id, { Cookie: cookie }));
+      expect(data.rows.map((row) => row.id)).toEqual([orgJob.id]);
+    }
+  });
+});
+
+describe("/requester/organizations/:orgId/jobs：列表内容", () => {
+  /** 本组织两张单 + 别的组织一张单 + 成员与个人名义各一张单；返回各单 id。 */
+  async function seedMixedJobs(orgId: string) {
+    const repo = workerRouteState.repo!;
+    const otherOrg = await repo.createOrganizationWithAdmin(
+      {
+        name: "Other Org Ltd",
+        nzbn: "9429035681279",
+        createdAt: new Date("2026-06-02T08:00:00Z"),
+      },
+      "requester-outsider",
+    );
+    // 一张待付款的组织单：列出来，但不给付款链接（付款页对组织单一律
+    // 404，ADR 0007）。
+    const pending = await saveOrgJob(
+      orgId,
+      "Pending job",
+      new Date("2027-01-02T00:00:00Z"),
+      "pendingPayment",
+    );
+    const first = await saveOrgJob(
+      orgId,
+      "Site cleanup",
+      new Date("2027-01-01T00:00:00Z"),
+    );
+    const second = await saveOrgJob(
+      orgId,
+      "Fence repainting",
+      new Date("2027-01-03T00:00:00Z"),
+    );
+    const otherOrgJob = await saveOrgJob(
+      otherOrg.id,
+      "Other org job",
+      new Date("2027-01-04T00:00:00Z"),
+    );
+    const memberPersonal = await savePersonalJob(
+      "requester-member",
+      "Member personal job",
+      new Date("2027-01-05T00:00:00Z"),
+    );
+    const adminPersonal = await savePersonalJob(
+      "requester-1",
+      "Admin personal job",
+      new Date("2027-01-06T00:00:00Z"),
+    );
+    return {
+      first,
+      second,
+      pending,
+      otherOrgJob,
+      memberPersonal,
+      adminPersonal,
+    };
+  }
+
+  it("管理员：只列本组织名下的 Job，行字段齐全；别的组织和个人名下的单不出现", async () => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const {
+      first,
+      second,
+      pending,
+      otherOrgJob,
+      memberPersonal,
+      adminPersonal,
+    } = await seedMixedJobs(org.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = await loader(loaderArgs(org.id, { Cookie: cookie }));
+
+    // 只剩本组织的三张单，publishedAt 倒序（最新的在最前面）。
+    expect(data.rows.map((row) => row.id)).toEqual([
+      second.id,
+      pending.id,
+      first.id,
+    ]);
+    // 待付款的组织单也在列表里，状态徽章照常显示。
+    expect(data.rows[1]).toMatchObject({
+      id: pending.id,
+      status: "pendingPayment",
+    });
+    // 行字段：标题、状态、价格（Job 价格与 Service Fee 分开，ADR 0004）、
+    // 时间窗口已在服务端格式化成展示串。
+    expect(data.rows[2]).toMatchObject({
+      id: first.id,
+      title: "Site cleanup",
+      status: "open",
+      isDelivery: false,
+      jobPriceCents: 45000,
+      serviceFeeCents: 0,
+    });
+    // 下发字段是白名单，不多不少（#2182 代理验收补充）：loader 改成整行
+    // 展开或多带字段时这里变红。
+    for (const row of data.rows) {
+      expect(Object.keys(row).sort()).toEqual([
+        "id",
+        "isDelivery",
+        "jobPriceCents",
+        "serviceFeeCents",
+        "status",
+        "timeWindow",
+        "title",
+      ]);
+    }
+    expect(typeof data.rows[2]!.timeWindow).toBe("string");
+    expect(data.rows[2]!.timeWindow).not.toContain("undefined");
+
+    const html = renderPage(org.id, data);
+    // 先断言目标行存在且唯一，再断言别的单不存在（#1101）。
+    expect(titleLinkCount(html, first.id)).toBe(1);
+    expect(titleLinkCount(html, second.id)).toBe(1);
+    expect(html).toContain("Site cleanup");
+    expect(html).toContain("Fence repainting");
+    for (const absent of [otherOrgJob, memberPersonal, adminPersonal]) {
+      expect(titleLinkCount(html, absent.id)).toBe(0);
+    }
+    expect(html).not.toContain("Other org job");
+    expect(html).not.toContain("Member personal job");
+    expect(html).not.toContain("Admin personal job");
+    // Organization 名下的单不出现付款链接（付款页对组织单一律 404），
+    // 待付款的组织单也一样。
+    expect(html).not.toMatch(/\/requester\/jobs\/[a-z0-9-]+\/pay/);
+  });
+
+  it("普通 Member：看到的列表与管理员一致", async () => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const {
+      first,
+      second,
+      pending,
+      otherOrgJob,
+      memberPersonal,
+      adminPersonal,
+    } = await seedMixedJobs(org.id);
+    const cookie = await commitLogin(
+      new Request("http://x/"),
+      "requester-member",
+    );
+
+    const data = await loader(loaderArgs(org.id, { Cookie: cookie }));
+
+    expect(data.rows.map((row) => row.id)).toEqual([
+      second.id,
+      pending.id,
+      first.id,
+    ]);
+    const html = renderPage(org.id, data);
+    expect(titleLinkCount(html, first.id)).toBe(1);
+    expect(titleLinkCount(html, second.id)).toBe(1);
+    expect(titleLinkCount(html, pending.id)).toBe(1);
+    for (const absent of [otherOrgJob, memberPersonal, adminPersonal]) {
+      expect(titleLinkCount(html, absent.id)).toBe(0);
+    }
+  });
+
+  it.each([
+    { lang: "zh-CN" as const, empty: "这个 Organization 还没有工单" },
+    { lang: "en" as const, empty: "No jobs in this Organization yet" },
+  ])("$lang：没有 Job 时显示空状态，没有表格行", async ({ lang, empty }) => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    await workerRouteState.repo!.updateUserLang("requester-1", lang);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = await loader(loaderArgs(org.id, { Cookie: cookie }));
+    expect(data.rows).toEqual([]);
+
+    const html = renderPage(org.id, data);
+    expect(html).toMatch(new RegExp(`<p[^>]*>${empty}</p>`));
+    expect(html).not.toContain("<table");
+  });
+});
+
+describe("/requester/organizations/:orgId/jobs：查库次数固定", () => {
+  it("1 张与 5 张本组织单（另加别的组织的单）时，成员关系与三份列表都只查一次", async () => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const repo = workerRouteState.repo!;
+    const otherOrg = await repo.createOrganizationWithAdmin(
+      {
+        name: "Other Org Ltd",
+        nzbn: "9429035681279",
+        createdAt: new Date("2026-06-02T08:00:00Z"),
+      },
+      "requester-outsider",
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    for (const [round, total] of [
+      [1, 1],
+      [2, 5],
+    ] as const) {
+      // 本组织补到 total 张；另加一张别的组织的单，让全平台 Job 数也变化。
+      while (
+        (await loader(loaderArgs(org.id, { Cookie: cookie }))).rows.length <
+        total
+      ) {
+        await saveOrgJob(
+          org.id,
+          `Site cleanup ${round}`,
+          new Date(`2027-01-0${round + 1}T00:00:00Z`),
+        );
+      }
+      await saveOrgJob(
+        otherOrg.id,
+        `Other org job ${round}`,
+        new Date(`2027-02-0${round}T00:00:00Z`),
+      );
+
+      const spies = [
+        "getOrganizationMember",
+        "listJobs",
+        "listAssignments",
+        "listLedgerEntries",
+      ].map((name) =>
+        vi.spyOn(repo as unknown as Record<string, () => unknown>, name),
+      );
+      try {
+        const data = await loader(loaderArgs(org.id, { Cookie: cookie }));
+        expect(data.rows).toHaveLength(total);
+        for (const spy of spies) {
+          expect(spy).toHaveBeenCalledTimes(1);
+        }
+      } finally {
+        for (const spy of spies) {
+          spy.mockRestore();
+        }
+      }
+    }
+  });
+});
