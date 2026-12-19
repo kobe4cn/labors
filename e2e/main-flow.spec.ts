@@ -5950,6 +5950,22 @@ test.describe.serial("主链路", () => {
       await expect(
         page.getByRole("heading", { level: 1, name: "Favorites & blocks" }),
       ).toBeVisible();
+      // 票面 Browser check：名单页上名单入口高亮，「My jobs」不高亮；
+      // 手机底栏（桌面视口隐藏，用 locator）的名单入口同样高亮。
+      const mainNav = page.getByRole("navigation", {
+        name: "Requester main navigation",
+      });
+      await expect(
+        mainNav.getByRole("link", { name: "Favorites & blocks" }),
+      ).toHaveAttribute("aria-current", "page");
+      await expect(
+        mainNav.getByRole("link", { name: "My jobs" }),
+      ).not.toHaveAttribute("aria-current", "page");
+      await expect(
+        page.locator(
+          'nav[aria-label="Requester mobile navigation"] a[href="/requester/workers"]',
+        ),
+      ).toHaveAttribute("aria-current", "page");
 
       // 恰好一行、标题链接指向主单（主链路里有多张同名「E2E main flow
       // job」，按 href 区分）；行渲染出来之后再点行内的 Remove。
