@@ -3369,12 +3369,17 @@ export class PostgresRepository implements Repository {
           .limit(1);
         if (entryRow.length > 0) {
           const partsSoFar = await tx
-            .select({ total: sql<number>`coalesce(sum(${schema.gatewayRefundParts.amount}), 0)::int` })
+            .select({
+              total: sql<number>`coalesce(sum(${schema.gatewayRefundParts.amount}), 0)::int`,
+            })
             .from(schema.gatewayRefundParts)
             .where(
               eq(schema.gatewayRefundParts.ledgerEntryId, input.ledgerEntryId),
             );
-          if ((partsSoFar[0]?.total ?? 0) + input.amount > entryRow[0]!.amount) {
+          if (
+            (partsSoFar[0]?.total ?? 0) + input.amount >
+            entryRow[0]!.amount
+          ) {
             return { ok: false, reason: "alreadyRecorded" } as const;
           }
         }
@@ -3408,7 +3413,13 @@ export class PostgresRepository implements Repository {
       ) {
         return { ok: false, reason: "duplicateRefundId" };
       }
-      if (isUniqueViolationOn(error, "gateway_refund_parts_pkey")) {
+      // 复合主键没起名，drizzle 生成的约束名是「表_列_列_pk」（0078 迁移）。
+      if (
+        isUniqueViolationOn(
+          error,
+          "gateway_refund_parts_ledger_entry_id_payment_intent_id_pk",
+        )
+      ) {
         return { ok: false, reason: "alreadyRecorded" };
       }
       // 其他写库错误（如分录不存在撞外键）的 message / stack 带着全部查询

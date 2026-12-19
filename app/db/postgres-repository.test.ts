@@ -1710,6 +1710,67 @@ describePg("saveJobPhotoRefs 并发撞主键（PG 专属，#2264）", () => {
     expect(await repo.listJobPhotoRefs(job.id)).toEqual(["photo/jp-theirs"]);
     expect(await repo.findJobIdByPhotoRef("photo/jp-mine")).toBeUndefined();
   });
+
+  it("registerExternalRefundPart：另一边先提交了同一 (分录, PI) 的 part 时，本次撞复合主键按 alreadyRecorded 返回、不抛错，审计表不留本次的行（#2305 代理验收）", async () => {
+    const job = await repo.saveJob(openJob("part race"));
+    const entry = await repo.appendLedgerEntry({
+      at: new Date("2026-06-02T09:30:00.000Z"),
+      from: `SECURED:${job.id}`,
+      to: "REQUESTER:requester-1",
+      amount: 10_000,
+      jobId: job.id,
+      memo: "Refund Secured Amount",
+    });
+    const other = await pool.connect();
+    try {
+      await other.query("BEGIN");
+      await other.query(
+        `INSERT INTO gateway_refund_parts (ledger_entry_id, job_id, payment_intent_id, amount, reference, created_at)
+         VALUES ($1, $2, 'pi_part_race', 4000, 're_part_race_theirs', now())`,
+        [entry.id, job.id],
+      );
+      const otherPid = (
+        await other.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")
+      ).rows[0].pid;
+      // 立刻挂上处理，理由同上一条照片用例。
+      const outcome = repo
+        .registerExternalRefundPart({
+          ledgerEntryId: entry.id,
+          jobId: job.id,
+          paymentIntentId: "pi_part_race",
+          amount: 4_000,
+          refundId: "re_part_race_mine",
+          reason: "站外退款",
+          operatorId: "operator-1",
+          at: new Date("2026-06-02T10:00:00.000Z"),
+        })
+        .then(
+          (result) => result,
+          (error: unknown) => error,
+        );
+      // 等本次的 part 插入卡在主键上（预检看不到未提交的行，已过）。
+      await vi.waitFor(
+        async () => {
+          const { rows } = await pool.query<{ n: number }>(
+            `SELECT count(*)::int AS n FROM pg_stat_activity
+           WHERE datname = current_database() AND pid <> $1 AND wait_event_type = 'Lock'`,
+            [otherPid],
+          );
+          expect(rows[0].n).toBe(1);
+        },
+        { timeout: 5_000 },
+      );
+      await other.query("COMMIT");
+      expect(await outcome).toEqual({ ok: false, reason: "alreadyRecorded" });
+    } finally {
+      await other.query("ROLLBACK").catch(() => {});
+      other.release();
+    }
+    const { rows } = await pool.query<{ n: number }>(
+      "SELECT count(*)::int AS n FROM gateway_refund_registrations WHERE refund_id = 're_part_race_mine'",
+    );
+    expect(rows[0].n).toBe(0);
+  });
 });
 
 // listPendingRefundEntries（#1014）的 PG 专属部分：退款派发每轮的输入
