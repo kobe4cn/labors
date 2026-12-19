@@ -302,7 +302,7 @@ describe("/requester/workers：名单", () => {
     expect(rows[0][3].text).toBe("");
   });
 
-  it("被移出 Organization 后：本人发布的 Org Job 不再显示，标记保留、没有撤销按钮（#2263）", async () => {
+  it("被移出 Organization 后：本人发布的 Org Job 不再显示，标记保留、没有撤销按钮；重新加入后恢复（#2263）", async () => {
     await seedActors();
     const repo = workerRouteState.repo!;
     const org = await seedOrganization(repo);
@@ -347,6 +347,23 @@ describe("/requester/workers：名单", () => {
     expect(rows[0][2].text).toBe("No job to show");
     expect(rows[0][2].links).toEqual([]);
     expect(rows[0][3].text).toBe("");
+
+    // 重新加入后恢复显示（本票 Decisions 第 2 条）：标记一直保留，
+    // 成员关系现查，不需要重新打标记。
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: "requester-1",
+      role: "member",
+    });
+    const rejoined = await route.loader(loaderArgs({ Cookie: cookie }));
+    expect(rejoined.rows).toEqual([
+      {
+        kind: "favorite",
+        markedAt: expect.any(String),
+        jobId: orgJob.id,
+        title: "Garden tidy-up",
+      },
+    ]);
   });
 
   it("标记时间按界面语言在服务端格式化（NZ 时区）", async () => {
