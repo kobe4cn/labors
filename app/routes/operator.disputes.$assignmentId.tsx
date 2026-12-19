@@ -70,8 +70,12 @@ import {
   splitPreview,
 } from "../operator/dispute-verdict-form";
 import { readFormData } from "../form.server";
-import { parseFreeText } from "../form-text";
+import type { TextErrorCode } from "../form-text";
 import { rejectCrossSitePost } from "../http.server";
+import {
+  badFaithReasonErrorKey,
+  parseBadFaithReasonField,
+} from "../operator/bad-faith-reason";
 import { singleString } from "../operator/category-form";
 import { getServerContentTranslator } from "../translate/translator.server";
 import { Alert } from "../ui/alert";
@@ -80,8 +84,9 @@ import { Card, CardTitle } from "../ui/card";
 import { DataTable, type DataTableColumn } from "../ui/data-table";
 import { ConfirmDialog } from "../ui/dialog";
 import { EmptyState } from "../ui/empty-state";
-import { Field, Input, Textarea } from "../ui/field";
+import { Field, Input } from "../ui/field";
 import { PageHeader } from "../ui/page-header";
+import { disputeBadgeStatus } from "../ui/dispute-badge";
 import { StatusBadge } from "../ui/status-badge";
 import { TextLabel } from "../ui/text-label";
 import { TranslatedText } from "../ui/translated-text";
@@ -131,7 +136,11 @@ type VerdictFormError =
   | "invalid_kind"
   | "invalid_percent"
   | "conflict"
-  | "badFaithReasonRequired"
+  // 恶意发起理由的字段错误码（#2175）：与 parseBadFaithReasonField 的
+  // TextErrorCode 一一对应，文案经 badFaithReasonErrorKey 取共用键
+  //（撤销理由表单 #1324 拆 3/3 用同一组）。
+  | TextErrorCode
+  // 只留给 core 的兜底路径：理由的错误路由层已全部挡住，走不到。
   | "badFaithReasonInvalid";
 
 /** action 返回给组件的数据：错误键加可回填的用户输入。 */
@@ -394,7 +403,9 @@ const FORM_ERRORS: readonly VerdictFormError[] = [
   "invalid_kind",
   "invalid_percent",
   "conflict",
-  "badFaithReasonRequired",
+  "required",
+  "invalidCharacters",
+  "tooLong",
   "badFaithReasonInvalid",
 ];
 
@@ -549,24 +560,19 @@ export async function action({ request, params }: Route.ActionArgs) {
     }
     workerBps = parsed;
   }
-  // 勾选了才读理由：先在路由层清洗（parseFreeText，与 Job 说明同一套
-  // 判定），只有空白 / 超长 / 含控制字符在这里 400 回显，不进 core、
-  // 不写任何东西。parseFreeText 保留的 TAB / LF / CR 由 core 的
-  // parseBadFaithReason 拒（理由是审计记录，不 trim、不规范化），那个
-  // 错在下面按理由错误回显。
+  // 勾选了才读理由：先在路由层清洗（parseBadFaithReasonField，单行文本
+  // 的 parseStrictText），只有空白 / 超长 / 含控制字符（含 TAB / LF /
+  // CR）在这里按错误码 400 回显对应的字段错误，不进 core、不写任何
+  // 东西。非字符串（键缺失、重复键或 File）按 required 处理。
   let badFaithReason: string | undefined;
   if (badFaithChecked) {
-    const parsed = parseFreeText(
-      singleString(form, "badFaithReason") ?? "",
-      MAX_REJECTION_REASON_LENGTH,
+    const parsed = parseBadFaithReasonField(
+      singleString(form, "badFaithReason"),
     );
     if ("error" in parsed) {
       return data(
         {
-          error:
-            parsed.error === "required"
-              ? "badFaithReasonRequired"
-              : "badFaithReasonInvalid",
+          error: parsed.error,
           echo: { intent: kind, workerPercent, badFaithChecked: true },
         } satisfies VerdictFormResult,
         { status: 400 },
@@ -579,7 +585,8 @@ export async function action({ request, params }: Route.ActionArgs) {
       kind,
       workerBps,
       // 勾选才带标记：core 在同一步里写裁决与 flag 事件，理由再校验一次
-      //（路由层挡不住 TAB / LF / CR），不合法时不写任何东西。
+      //（同一上限；路由层的 parseStrictText 已先挡一遍），不合法时不写
+      // 任何东西。
       ...(badFaithReason === undefined
         ? {}
         : { badFaith: { reason: badFaithReason } }),
@@ -587,9 +594,9 @@ export async function action({ request, params }: Route.ActionArgs) {
   } catch (error) {
     // 映射按 error.name 判断、不用 instanceof：测试 resetModules 后 class
     // 不是同一个（写法同 requester.jobs.$jobId）。DisputeVerdictError 是
-    // core 的兜底校验（路由层已挡 kind 与百分比，带勾选时只可能是理由
-    // 里的 TAB / LF / CR）→ 400；状态不符 / 已提交过（终局）或并发落败
-    // → 409，不回显 core 的英文 message。
+    // core 的兜底校验（#2175 起理由的错误路由层已全部挡住，带勾选时这
+    // 条走不到，只作防御）→ 400，仍按理由的笼统错误回显；状态不符 /
+    // 已提交过（终局）或并发落败 → 409，不回显 core 的英文 message。
     const errorName = error instanceof Error ? error.name : undefined;
     if (errorName === "DisputeVerdictError") {
       const result: VerdictFormResult = badFaithChecked
@@ -643,24 +650,26 @@ function verdictLabel(
   return t(lang, "operator.disputeEvidence.ruling.status.reworkOrdered");
 }
 
-/** 「恶意发起」理由的字段错误文案（两个错误键各对应一条，不写嵌套三元）。 */
+/** 「恶意发起」理由的字段错误文案：三个错误码经共用的
+ * badFaithReasonErrorKey 取文案（撤销表单同一组键）；badFaithReasonInvalid
+ * 只留给 core 兜底的走不到路径，不写嵌套三元。 */
 function badFaithReasonError(
   lang: Lang,
   error: VerdictFormError | undefined,
 ): string | undefined {
-  if (error === "badFaithReasonRequired") {
-    return t(
-      lang,
-      "operator.disputeEvidence.form.error.badFaithReasonRequired",
-    );
+  switch (error) {
+    case "required":
+    case "invalidCharacters":
+    case "tooLong":
+      return t(lang, badFaithReasonErrorKey(error));
+    case "badFaithReasonInvalid":
+      return t(
+        lang,
+        "operator.disputeEvidence.form.error.badFaithReasonInvalid",
+      );
+    default:
+      return undefined;
   }
-  if (error === "badFaithReasonInvalid") {
-    return t(
-      lang,
-      "operator.disputeEvidence.form.error.badFaithReasonInvalid",
-    );
-  }
-  return undefined;
 }
 
 /**
@@ -819,7 +828,10 @@ function VerdictForm({
               disabled={submitting}
             >
               {(control) => (
-                <Textarea
+                // 单行 Input（#2175）：理由是单行文本，路由层的
+                // parseStrictText 拒 TAB / LF / CR，textarea 会引着用户
+                // 填进换行再被打回。
+                <Input
                   {...control}
                   name="badFaithReason"
                   maxLength={MAX_REJECTION_REASON_LENGTH}
@@ -1160,6 +1172,7 @@ export default function OperatorDisputeEvidencePage() {
     splitBase !== null
       ? rulingSettlement(ruling.verdictKind, ruling.workerBps, splitBase)
       : undefined;
+  const badgeStatus = disputeBadgeStatus(status, ruling.status === "resolved");
 
   return (
     <div className="flex flex-col gap-6">
@@ -1175,11 +1188,13 @@ export default function OperatorDisputeEvidencePage() {
           </Link>
         }
       />
-      {/* Assignment 当前状态：只读展示，帮助运营定位这单走到哪一步。 */}
+      {/* Assignment 当前状态：只读展示，帮助运营定位这单走到哪一步。结案后
+          Assignment 仍是 disputed（#22 决定 2A），徽章看裁决记录的
+          resolvedAt（ruling.status）换成共用的 disputeResolved（#2165）。 */}
       <div className="flex items-center gap-2">
         <StatusBadge
-          status={status}
-          label={t(lang, `common.status.${status}`)}
+          status={badgeStatus}
+          label={t(lang, `common.status.${badgeStatus}`)}
         />
         <span className="text-xs text-muted-foreground">{assignmentId}</span>
       </div>

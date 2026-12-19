@@ -10,7 +10,9 @@
 // 有效 Credential 的 Worker 不推（与可抢列表、Grab 同口径）。#652 拆
 // 1/3（#1229）再加开放阶段资格：按推送时刻所处阶段筛，只推有资格
 // Grab 的 Worker（openPhaseAccessFor 同口径，public 阶段或没有阶段
-// 记录的照旧推所有匹配 Worker）。#875 再跳过被该 Job 的 Requester 标为
+// 记录的照旧推所有匹配 Worker）。拆 2/3（#1230）再加阶段推进补推：
+// 调用方传 opts.newlyOpenSince（刚跨过的边界）时按「边界前一刻是否
+// 已有资格」差集筛，只推新获得资格的 Worker。#875 再跳过被该 Job 的 Requester 标为
 // Block 的 Worker（组织名义的 Block 也算），「Requester 本人不推」同时
 // 比对以 Organization 名义发布的 Member（publishedBy）。选人条件集中在
 // shouldPush，后续的过滤直接加在那里。
@@ -102,10 +104,18 @@ async function shouldPush(
  * 拆 1/3）。阶段与 Requester 标记在循环前各查一次（整轮共用一份），
  * 标记转成 Map 按 Worker 取。返回实际发出的条数（去重、失败跳过的
  * 不计）。
+ *
+ * opts.newlyOpenSince（#652 拆 2/3）：调用方（openPhasePushRule）圈出
+ * 这一轮刚跨过的阶段边界 b0 时，只推「新获得资格」的 Worker——边界
+ * 前一刻（b0 − 1 毫秒）就已有资格的跳过、不抢推送名额。差集判定放在
+ * shouldPush 之后：免打扰、每日上限、可见性这些与资格无关的过滤先走
+ * （边界前一刻有资格但被免打扰跳过的人，#16 决定不补发，也从这里
+ * 挡住——他们差集判定为「已有资格」）。
  */
 export async function pushNewJob(
   deps: { repo: Repository; notifier: Notifier; clock: Clock },
   job: Job,
+  opts?: { newlyOpenSince?: Date },
 ): Promise<number> {
   const [profiles, phase, marks] = await Promise.all([
     deps.repo.listWorkerProfiles(),
@@ -132,6 +142,23 @@ export async function pushNewJob(
         ))
       ) {
         continue;
+      }
+      // 新获得资格的差集判定（#652 拆 2/3）：阶段边界前一刻就已在当前
+      // 位置有资格的 Worker 不是这一轮的新受众——首轮已推过的由下面的
+      // claimJobPush 按 (Job, Worker) 去重兜住，上一阶段因免打扰被跳过
+      // 的不补推（#16），都得在抢名额之前挡住。判定同一份 phase 与
+      // mark、时刻取 b0 − 1（边界时刻本身已算进入下一阶段，openPhase
+      // Access 的左闭右开口径）。
+      const newlyOpenSince = opts?.newlyOpenSince;
+      if (newlyOpenSince !== undefined) {
+        const alreadyOpen = await isOpenForWorkerAt(
+          deps.repo,
+          phase,
+          markByWorker.get(profile.userId),
+          profile.userId,
+          new Date(newlyOpenSince.getTime() - 1),
+        );
+        if (alreadyOpen) continue;
       }
       const claimed = await deps.repo.claimJobPush({
         jobId: job.id,

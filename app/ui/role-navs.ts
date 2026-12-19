@@ -7,6 +7,7 @@ import { t, type Lang } from "../i18n";
 import {
   Banknote,
   Briefcase,
+  Building2,
   ClipboardList,
   Plus,
   Receipt,
@@ -74,6 +75,13 @@ export function requesterNavItems(lang: Lang): {
         icon: Plus,
         to: "/requester/jobs/new",
       },
+      // #2177：「我的 Organization」列表；付款方式页也在这个前缀下。
+      {
+        key: "organizations",
+        label: t(lang, "organizations.nav"),
+        icon: Building2,
+        to: "/requester/organizations",
+      },
     ],
     mobileNav: [
       {
@@ -87,6 +95,13 @@ export function requesterNavItems(lang: Lang): {
         label: t(lang, "common.nav.requesterMobile.post"),
         icon: Plus,
         to: "/requester/jobs/new",
+      },
+      // #2177：「我的 Organization」列表；付款方式页也在这个前缀下。
+      {
+        key: "organizations",
+        label: t(lang, "organizations.nav"),
+        icon: Building2,
+        to: "/requester/organizations",
       },
     ],
   };
