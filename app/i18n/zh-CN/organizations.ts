@@ -49,6 +49,30 @@ const zhCN: Record<keyof typeof enOrganizations, string> = {
     "未能添加成员：请确认手机号已注册、对方是发单方，且还不是这个 Organization 的成员。",
   "organizations.members.error.lastAdmin": "不能移除最后一个管理员",
   "organizations.members.error.removeFailed": "未能移除该成员。",
+  "organizations.members.column.paymentLimit":
+    "付款上限",
+  "organizations.members.limit.admin":
+    "不受限（管理员）",
+  "organizations.members.limit.none":
+    "未授权",
+  "organizations.members.limit.field":
+    "单张付款上限（NZD）",
+  "organizations.members.limit.set":
+    "设置上限",
+  "organizations.members.limit.saving":
+    "保存中…",
+  "organizations.members.limit.revoke":
+    "撤销",
+  "organizations.members.limit.revoking":
+    "撤销中…",
+  "organizations.members.limit.updated":
+    "已更新付款上限",
+  "organizations.members.limit.revoked":
+    "已撤销付款上限",
+  "organizations.members.error.limitInvalid":
+    "请输入 NZ$0.01 到 NZ$2,000,000.00 之间的 NZD 金额，最多两位小数",
+  "organizations.members.error.limitFailed":
+    "未能更新该成员的付款上限。",
   "organizations.new.metaTitle": "注册 Organization · Labors",
   "organizations.new.title": "注册 Organization",
   "organizations.new.description":

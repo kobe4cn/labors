@@ -3,14 +3,19 @@ import type enOperatorRefundRegistration from "../en/operator-refund-registratio
 
 // 约定：网关外退款是财务在支付网关后台手工退的款（ADR 0006）。整单退款
 // 在账本里记两条分录（工单价格一条、平台服务费一条，#2139），文案里要把
-// 「按分录逐条退款、金额必须等于分录」讲清楚，避免整单金额一次退掉。
+// 「按分录逐条退款」讲清楚，避免整单金额一次退掉；金额口径分普通分录
+// （等于分录）和拆分登记的分录（逐笔取较小值，#2309）两种。
 const zhCN: Record<keyof typeof enOperatorRefundRegistration, string> = {
   "operator.refundRegistration.metaTitle": "网关外退款登记 · Labors",
   "operator.refundRegistration.title": "网关外退款登记",
   "operator.refundRegistration.description":
-    "本工单账本里还没有网关记录的退款分录，请按 Stripe 退款号逐条登记。",
+    "本工单账本里还没登记完的退款分录，请按 Stripe 退款号逐笔登记；分录金额全部登记后从列表消失。",
+  // #2309：两种口径——普通分录一次退在首次付款上、金额等于分录；拆分登记
+  // 的分录（退款前已有生效的补付，#2096）按付款逐笔退、逐笔登记，每笔
+  // = min(该笔付款当时可退额, 分录剩余金额)，与 core 的
+  // expectedSplitPartAmount 同一口径。
   "operator.refundRegistration.hint":
-    "整单退款在账本里记两条分录：工单价格一条、平台服务费一条。请在 Stripe 后台按分录逐条退款（一条分录对应一笔退款），退款金额必须与分录金额完全相等。",
+    "整单退款在账本里记两条分录：工单价格一条、平台服务费一条，请在 Stripe 后台按分录分别退款。普通分录一次退在首次付款上，退款金额必须与分录金额完全相等。拆分登记的分录（显示已登记 / 剩余金额，退款前工单有过补付）按付款逐笔退、逐笔登记：每笔应等于该笔付款当时还能退的金额与分录剩余金额中较小的那个，所以先登哪一笔会影响后一笔的应登金额。",
   "operator.refundRegistration.backToJob": "返回工单",
   "operator.refundRegistration.column.at": "记账时间",
   // #2196：来源列按分录来源显示本地化标签（工单价格 / 平台服务费）。
@@ -23,6 +28,8 @@ const zhCN: Record<keyof typeof enOperatorRefundRegistration, string> = {
     "本工单的每条退款分录都已有网关记录。",
   "operator.refundRegistration.form.title": "登记网关外退款",
   "operator.refundRegistration.form.entryAmount": "分录金额",
+  "operator.refundRegistration.registered": "已登记",
+  "operator.refundRegistration.remaining": "剩余",
   "operator.refundRegistration.form.refundId": "Stripe 退款号",
   "operator.refundRegistration.form.refundIdHelp":
     "Stripe 后台里的退款号，以 re_ 开头。",
@@ -54,6 +61,8 @@ const zhCN: Record<keyof typeof enOperatorRefundRegistration, string> = {
     "这笔退款不在本工单的第一笔收款上。",
   "operator.refundRegistration.error.amountMismatch":
     "退款金额必须等于所选分录的金额。",
+  "operator.refundRegistration.error.amountMismatchSplit":
+    "拆分登记的分录，每笔退款应等于该笔付款当时还能退的金额与分录剩余金额中较小的那个，请按这个金额核对。",
   "operator.refundRegistration.error.entryNotRegistrable":
     "这条分录已有网关记录或已不存在。请刷新列表。",
   "operator.refundRegistration.error.duplicateRefundId":

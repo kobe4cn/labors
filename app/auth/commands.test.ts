@@ -8383,14 +8383,25 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
         role: "admin",
         displayName: USERS.requester.displayName,
         phone: USERS.requester.phone,
+        paymentLimitCents: null,
       },
       {
         userId: userB.id,
         role: "member",
         displayName: "乙",
         phone: userB.phone,
+        paymentLimitCents: null,
       },
     ]);
+    // 设上限后行里带分数（#2181）；撤销后回到 null（未授权）。
+    await a.setOrganizationMemberPaymentLimit(org.id, userB.id, "50050");
+    expect(
+      (await a.listOrganizationMembers(org.id)).map((r) => r.paymentLimitCents),
+    ).toEqual([null, 50_050]);
+    await a.revokeOrganizationMemberPaymentLimit(org.id, userB.id);
+    expect(
+      (await a.listOrganizationMembers(org.id)).map((r) => r.paymentLimitCents),
+    ).toEqual([null, null]);
 
     // 普通 Member（非管理员）→ 403。
     const b = commandsFor(userB, marketplace, organizations);
