@@ -1,6 +1,8 @@
 // publishJob 的拒绝错误（#1061 从 marketplace/jobs.ts 挪出）：jobs 与
 // delivery-job 原先互相引用（jobs 校验送货字段要用错误类，delivery-job
 // 要抛它），错误类型本身不依赖任何一方，落在这里让两边单向引用它。
+import type { JobPhotoRejectedCode } from "./job-photos";
+import { JOB_PHOTO_LIMIT } from "./ports/job";
 import type { TextErrorCode } from "./text-fields";
 
 /**
@@ -8,7 +10,9 @@ import type { TextErrorCode } from "./text-fields";
  * #1131 的 title / description 沿用表单层的 TextErrorCode（required /
  * invalidCharacters / tooLong，同名同义），路由按同一组文案展示。
  * priceNotPositive 同理沿用表单 parsePrice 的同名错误码（#1436：Core
- * 也拒 0 元价格，不只靠表单层拦）。
+ * 也拒 0 元价格，不只靠表单层拦）。#2300 的五个照片码定义在
+ * job-photos.ts（校验与码同处），这里并入联合（type-only import，不
+ * 产生对 job-photos 的运行时引用）。
  */
 export type PublishJobRejectedCode =
   | "priceNotPositive"
@@ -21,7 +25,8 @@ export type PublishJobRejectedCode =
   | "credentialInvalid"
   | "deliveryFieldMissing"
   | "deliveryFieldInvalid"
-  | TextErrorCode;
+  | TextErrorCode
+  | JobPhotoRejectedCode;
 
 /**
  * 各错误码保持原来的英文 message（#225 不改文案，只加结构化信息；
@@ -45,6 +50,15 @@ const PUBLISH_REJECT_MESSAGES: Record<PublishJobRejectedCode, string> = {
   deliveryFieldMissing:
     "delivery jobs must provide pickup address, dropoff address, pickup reference, cargo size and cargo weight",
   deliveryFieldInvalid: "delivery field is invalid",
+  // #2300 的五条照片文案：固定英文、不带照片内容与提交的任何值。
+  // tooManyPhotos 的张数与 JOB_PHOTO_LIMIT（ports/job）同一来源；10 MB
+  // 与 job-photos.ts 的 MAX_JOB_PHOTO_BYTES 同值，改上限时两处要同步
+  //（不引用那个常量：它在本文件的下游模块，引用会成运行时环）。
+  photosInvalid: "photos must be an array of job photo uploads",
+  tooManyPhotos: `photos must not exceed ${JOB_PHOTO_LIMIT} photos`,
+  photoTypeInvalid: "photo must be a JPEG, PNG or WebP image",
+  photoEmpty: "photo must not be empty",
+  photoTooLarge: "photo must not exceed 10 MB",
   required: "text field is required",
   invalidCharacters: "text field contains invalid characters",
   tooLong: "text field is too long",
@@ -53,7 +67,8 @@ const PUBLISH_REJECT_MESSAGES: Record<PublishJobRejectedCode, string> = {
 /**
  * PublishJobRejectedError 的 field 取值（#474 抽成别名，属性与构造参数共用一份）。
  * #1131 加 title / description：与表单字段名一致，路由的 coreFieldToFormField 原样映射。
- * #1436 加 price（同名同位，同样原样映射）。
+ * #1436 加 price（同名同位，同样原样映射）。#2300 加 photos：发布页的
+ * 照片控件在下一张子票，表单层的 PublishErrorField 同步加了这个键。
  */
 export type PublishJobRejectedField =
   | "price"
@@ -68,7 +83,8 @@ export type PublishJobRejectedField =
   | "dropoffAddress"
   | "pickupReference"
   | "cargoSize"
-  | "cargoWeightKg";
+  | "cargoWeightKg"
+  | "photos";
 
 /**
  * publishJob 因输入不合规拒绝发布（#225 时间窗口、#265 Category、#1131

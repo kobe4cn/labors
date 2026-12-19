@@ -10,6 +10,7 @@ import {
   type EquipmentId,
 } from "../equipment";
 import { normalizeJobAddress } from "../job-address";
+import { validateJobPhotos } from "../job-photos";
 import { netForJob, refundEntriesForJob } from "../job-refund";
 import type { LedgerEntry, NewLedgerEntry } from "../ledger";
 import { assertCents, MAX_JOB_PRICE_CENTS } from "../money";
@@ -36,7 +37,7 @@ import {
   isVariationExpired,
   respondToLatestVariation,
 } from "../variation";
-import type { MarketplaceContext } from "./context";
+import { putPhoto, type MarketplaceContext, type PhotoUpload } from "./context";
 import { TopUpAlreadyPendingError } from "./top-up-already-pending";
 import {
   notifyVariationApproved,
@@ -226,6 +227,16 @@ export interface PublishJobInput {
    * 表单直通）。
    */
   delivery?: unknown;
+  /**
+   * 发布时附带的照片（#2300，#1492 拍板：最多 JOB_PHOTO_LIMIT 张、只收
+   * JPEG / PNG / WebP、允许相册）：未校验的外部输入（HTTP 表单直通），
+   * 由 validateJobPhotos 在任何写入之前按字节魔数整批校验，不合法整单
+   * 拒绝；字符串形式拒（只收字节数据）。Job 落库、重复令牌检查都通过
+   * 之后按提交顺序 put 进 PhotoStore、refs 记到 Job 上；写失败只记一行
+   * 日志不抛（#2300 拍板 A，口径同开放阶段的降级）。发布页的文件控件
+   * 与错误回显由下一张子票接上。
+   */
+  photos?: readonly PhotoUpload[];
   /**
    * 以 Organization 名义发布的 Member 的单张付款上限（#866，ADR
    * 0010）：只由命令层按实时查到的成员授权填，调用方传不进来（命令
@@ -659,7 +670,7 @@ export interface JobCommands {
 }
 
 export function createJobCommands(ctx: MarketplaceContext): JobCommands {
-  const { clock, repo, payments, notifier } = ctx;
+  const { clock, repo, payments, notifier, photos } = ctx;
 
   /**
    * 网关抛错后的结算（#694、#1125）：转 paymentFailed 与通知 Requester
@@ -1101,6 +1112,10 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
   // failJobPayment（比在 catch 里重抄一遍结算逻辑可靠）。
   const commands: JobCommands = {
     async publishJob(input) {
+      // 照片（#2300）：未校验的外部输入，放在校验区最前面——任何写入
+      // （落库、put、建 PaymentIntent）之前整批校验，不合法时整单拒绝，
+      // 不留任何痕迹。
+      const jobPhotos = validateJobPhotos(input.photos);
       const price = assertCents(input.price);
       // 单张 Job 价格上限（#168 打回 1）：在落库前拒绝——超限的金额不是
       // 这笔业务能合法承载的，落了库才失败就把脏数据留给了支付流程。
@@ -1321,6 +1336,35 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
           }
         }
         throw error;
+      }
+
+      // 照片写入（#2300 拍板 A）：校验已在最前面通过，此刻 Job 已落库、
+      // 重复令牌已在上面提前返回——放这里而不是落库前，重复提交不会
+      // 每次 put 留下孤儿对象。有照片时按提交顺序逐张 put，再一次性把
+      // refs 记到 Job 上；没照片不 put、也不调 saveJobPhotoRefs。写失败
+      // 只记一行日志、不抛：此刻 Job 已落库为 pendingPayment，在这里抛
+      // 错会绕过下面网关失败时的 failJobPayment，让 Job 永远卡在
+      // pendingPayment（口径同开放阶段的降级）；存储故障时 Job 照常进入
+      // 开放阶段和付款流程，Requester 只是没照片、收不到提示。put 半途
+      // 失败留下的孤儿对象可以接受。
+      if (jobPhotos.length > 0) {
+        try {
+          const refs: string[] = [];
+          for (const photo of jobPhotos) {
+            refs.push(
+              await putPhoto(photos, {
+                data: photo.data,
+                contentType: photo.contentType,
+              }),
+            );
+          }
+          await repo.saveJobPhotoRefs(job.id, refs);
+        } catch (photoError) {
+          // 日志只写 jobId 与错误名，不写照片内容与 contentType。
+          const errorName =
+            photoError instanceof Error ? photoError.name : typeof photoError;
+          console.error(`job photos for new job ${job.id}: ${errorName}`);
+        }
       }
 
       // 开放阶段（#741）：发布时按当时配置与「有没有符合条件的候选」

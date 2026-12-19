@@ -171,6 +171,18 @@ export default {
   "requester.postJob.error.deliveryFieldMissing": "This field is required.",
   "requester.postJob.error.deliveryFieldInvalid":
     "Enter a valid value for this field.",
+  // Job 照片的五个错误码（#2300）：规则在 Core（validateJobPhotos 按字节
+  // 魔数判类型、张数与大小），文案在这里；不回显用户输入。发布页的照片
+  // 控件与错误展示由下一张子票接上，文案先备好（同 #178 的先例）。
+  // photosInvalid 正常路径走不到（发布页只提交自己的文件控件产生的
+  // 字段），直接 POST 篡改才会触发，文案照 invalidSubmissionToken 兜底。
+  "requester.postJob.error.photosInvalid":
+    "This posting can't be submitted. Reload the page and try again.",
+  "requester.postJob.error.tooManyPhotos": "Attach up to 5 photos.",
+  "requester.postJob.error.photoTypeInvalid":
+    "Photos must be JPEG, PNG or WebP.",
+  "requester.postJob.error.photoEmpty": "This photo is empty.",
+  "requester.postJob.error.photoTooLarge": "Each photo must be 10 MB or smaller.",
   // Price Guide 区间与偏低提示（#395）：t 不支持插值，金额与百分比在代码里
   // 拼在前后半句之间（写法同 acceptance.payPrefix）。
   "requester.postJob.priceGuide.rangePrefix": "Suggested price range: ",

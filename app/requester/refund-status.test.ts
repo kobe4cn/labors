@@ -3,6 +3,7 @@
 // 的「refundCardAmounts（#1872）」。
 import { describe, expect, it } from "vitest";
 
+import { InMemoryRepository } from "../core/fakes";
 import type { GatewayRefundRecord, GatewayRefundShortfallRecord } from "../core/ports/ledger";
 
 import { refundLineDisplay } from "./refund-status";
@@ -81,6 +82,30 @@ describe("refundLineDisplay（#1875）", () => {
         shortfall({ refundedAmount: 8000 }),
       ),
     ).toEqual({ refundedCents: 8000, processingCents: 4000 });
+  });
+
+  it("网关外登记的部分退款（registerExternalRefund 带 shortfall，#2274）：按登记写出的记录显示已退部分 Refunded、差额处理中", async () => {
+    const repo = new InMemoryRepository();
+    expect(
+      await repo.registerExternalRefund({
+        ledgerEntryId: "refund-price",
+        jobId: "job-1",
+        paymentIntentId: "pi_1",
+        amount: 9900,
+        refundId: "re_manual_1",
+        reason: "Refunded manually in the Stripe dashboard",
+        operatorId: "op1",
+        at: new Date("2026-12-19T00:00:00.000Z"),
+        shortfall: { entryAmount: 12000, refundedAmount: 9900, shortfall: 2100 },
+      }),
+    ).toEqual({ ok: true });
+    const { refunds, shortfalls } = await repo.listGatewayRefundOutcomes(["job-1"]);
+    expect(refunds).toHaveLength(1);
+    expect(shortfalls).toHaveLength(1);
+    expect(refundLineDisplay(12000, refunds[0], shortfalls[0])).toEqual({
+      refundedCents: 9900,
+      processingCents: 2100,
+    });
   });
 
   it("0 元行（没有退款分录的 Service Fee）：两格都是 0，不显示处理中", () => {
