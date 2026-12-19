@@ -19,9 +19,11 @@ import type {
   JobRepository,
   NewJob,
   NewTopUp,
+  RegistrableRefundEntry,
   TopUp,
   TopUpStatus,
 } from "../../ports";
+import { refundEntrySource } from "../../ports";
 import type { SavedPaymentMethod } from "../../ports/payments";
 import { InMemoryCategoryStore } from "./category";
 import { refundedByIntent } from "../../refund-ledger";
@@ -346,6 +348,70 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
       pending.push({ ...entry, jobId });
     }
     return pending;
+  }
+
+  async listRegistrableRefundEntries(
+    jobId: string,
+  ): Promise<RegistrableRefundEntry[]> {
+    if (!isPlausibleId(jobId)) {
+      return [];
+    }
+    // 已拆退的合计按分录归拢（同 PG 的 partsTotal 子查询）；parts 的
+    // jobId 与分录一致，按 jobId 先滤一遍少算无关分录。
+    const partsByEntry = new Map<string, Cents>();
+    for (const part of this.gatewayRefundParts.values()) {
+      if (part.jobId !== jobId) continue;
+      partsByEntry.set(
+        part.ledgerEntryId,
+        (partsByEntry.get(part.ledgerEntryId) ?? 0) + part.amount,
+      );
+    }
+    const result: RegistrableRefundEntry[] = [];
+    for (const entry of this.ledger) {
+      // 形状口径与 PG 的 where 一致：本 Job、退给 Requester、
+      // SECURED: / FEE 出资
+      if (
+        entry.jobId !== jobId ||
+        !entry.to.startsWith("REQUESTER:") ||
+        !(entry.from.startsWith("SECURED:") || entry.from === "FEE")
+      ) {
+        continue;
+      }
+      // 原路径已整条处理过的（gateway_refunds / 差额）不进候选
+      if (
+        this.gatewayRefunds.has(entry.id) ||
+        this.gatewayRefundShortfalls.has(entry.id)
+      ) {
+        continue;
+      }
+      // 拆分路径的判断照退款派发的固定规则（不能用「有没有 parts」）：
+      // 分录产生时已有已 applied、落了 PI、生效时间不晚于分录 at 的
+      // Top-up，才按 PaymentIntent 逐笔登记
+      const split = [...this.topUps.values()].some(
+        (topUp) =>
+          topUp.jobId === jobId &&
+          topUp.status === "applied" &&
+          topUp.paymentIntentId !== undefined &&
+          topUp.updatedAt.getTime() <= entry.at.getTime(),
+      );
+      const partsTotal = partsByEntry.get(entry.id) ?? 0;
+      // 原路径有任何 parts 都不算干净（parts 只会出自拆分路径，真出现
+      // 就是脏数据，整条排除等人工，PG 同口径）；拆分路径拆满即处理完
+      if (split ? partsTotal >= entry.amount : partsTotal > 0) {
+        continue;
+      }
+      result.push({
+        id: entry.id,
+        amount: entry.amount,
+        at: entry.at,
+        memo: entry.memo,
+        source: refundEntrySource(entry.from),
+        path: split ? "split" : "original",
+        registeredAmount: split ? partsTotal : 0,
+        remainingAmount: entry.amount - (split ? partsTotal : 0),
+      });
+    }
+    return result;
   }
 
   async listPendingPaymentsWithoutIntent(): Promise<JobPayment[]> {
