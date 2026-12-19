@@ -230,9 +230,10 @@ export function getServerMarketplace(): Marketplace {
     // 过期规则（#393 接线）、#862 的退款派发规则（#863 接线）、#825 的新
     // Job 推送规则（#826 接线）、#652 拆 2/3 的开放阶段推送规则（#1230
     // 接线）、#1953 的自动抢单规则（#2000 接线）、
-    // #1114 的暂停通知规则（#1956 接线）、#2328 的补付作废规则
-    // （topUpVoidRule：Job 已不是 open 的 pending Price Change Top-up
-    // 「取消 PI 再作废」）：都在
+    // #1114 的暂停通知规则（#1956 接线）、#2328 拆 3 / #2296 拆 4 的
+    // 补付作废规则（topUpVoidRule：Job 状态已与其来源不匹配的 pending
+    // Top-up——Price Change 的 Job 不再 open、Variation 的 Job 不再
+    // grabbed——「取消 PI 再作废」）：都在
     // advanceToNow 的 exclusive("advance") 锁里执行，规则内部不能再包
     // repo.exclusive。store 与
     // getServerWarrantyClaims 用同一个单例，repo 与 getServerRepository
@@ -274,11 +275,12 @@ export function getServerMarketplace(): Marketplace {
         settle: () => assembled,
       }),
       jobExpiryRule({ repo: getServerRepository() }),
-      // #2328：Job 已不是 open 的 pending Price Change Top-up 由调度
-      // 规则「取消 PI 再作废」，排在 Job 过期规则之后——同一轮里刚
-      // 过期的 Job，它的 Top-up 当轮就作废；排在退款派发规则之前，
-      // Top-up 作废不写退款分录（晚到的钱由 confirmTopUp 退），两者
-      // 谁先谁后互不影响。
+      // #2328 拆 3 / #2296 拆 4：Job 状态已与其来源不匹配的 pending
+      // Top-up（Price Change 的 Job 不再 open、Variation 的 Job 不再
+      // grabbed）由调度规则「取消 PI 再作废」，排在 Job 过期规则之后
+      // ——同一轮里刚过期的 Job，它的 Top-up 当轮就作废；排在退款派
+      // 发规则之前，Top-up 作废不写退款分录（晚到的钱由 confirmTopUp
+      // 退），两者谁先谁后互不影响。
       topUpVoidRule({ repo: getServerRepository(), payments }),
       refundDispatchRule({ repo: getServerRepository(), payments }),
       newJobPushRule({
