@@ -440,7 +440,7 @@ test("拆分路径登记场景：Top-up 后整单取消，工单价格分录按 
   // 付款还能退的金额」；空状态说明同步。看完切回 en。
   await switchLang(page, "zh-CN", `/operator/jobs/${settled.id}/refunds`);
   const zhHint = page.getByText(
-    "整单退款在账本里记两条分录：工单价格一条、平台服务费一条，请在 Stripe 后台按分录分别退款。普通分录一次退在首次付款上，退款金额必须与分录金额相等。拆分登记的分录（显示已登记 / 剩余金额，退款前工单有过补付）按付款逐笔退、逐笔登记：每笔应等于登记时该笔付款还能退的金额与分录剩余金额中较小的那个，所以先登哪一笔会影响后一笔的应登金额。",
+    "整单退款在账本里记两条分录：工单价格一条、平台服务费一条，请在 Stripe 后台按分录分别退款。普通分录一次退在首次付款上，退款金额不能超过分录金额；比分录少时须先确认差额才能登记，差额不会再自动退。拆分登记的分录（显示已登记 / 剩余金额，退款前工单有过补付）按付款逐笔退、逐笔登记：每笔应等于登记时该笔付款还能退的金额与分录剩余金额中较小的那个，所以先登哪一笔会影响后一笔的应登金额。",
     { exact: true },
   );
   await expect(zhHint).toHaveCount(1);
@@ -473,14 +473,16 @@ test("行按钮只随登记表单的提交状态禁用，换选后新表单不�
   const paymentIntent = await paidIntentOf(job.id);
   const priceEntry = await refundEntryOf(job.id, "Refund Secured Amount");
 
-  // 金额差 1 分、挂在首次付款上、已成功：登记页的其他核对（存在、已
-  // 成功、属于首次付款）都过，只卡金额相等这一条。
+  // 金额比分录多 1 分、挂在首次付款上、已成功：登记页的其他核对（存在、
+  // 已成功、属于首次付款）都过，只卡金额相等这一条。#2334 之后退款少于
+  // 分录走差额确认步骤（不再直接报 amountMismatch），所以这里用多 1 分
+  // ——大于分录没有确认步骤，错误照旧。
   const refundId = `re_e2e_2321_${Date.now().toString(36)}`;
-  const reason = "Refunded manually, one cent short of the entry amount";
+  const reason = "Refunded manually, one cent over the entry amount";
   await registerStubRefund({
     id: refundId,
     paymentIntent,
-    amount: priceEntry.amount - 1,
+    amount: priceEntry.amount + 1,
     status: "succeeded",
   });
 
@@ -516,7 +518,7 @@ test("行按钮只随登记表单的提交状态禁用，换选后新表单不�
     .getByRole("dialog")
     .getByRole("button", { name: "Confirm registration" });
   const mismatch = page.getByText(
-    "The refund amount must equal the selected entry amount exactly.",
+    "The refund amount must not exceed the selected entry amount.",
     { exact: true },
   );
 
@@ -586,4 +588,187 @@ test("行按钮只随登记表单的提交状态禁用，换选后新表单不�
   await expect(
     feeRow.getByRole("button", { name: "Register refund" }),
   ).toBeEnabled();
+});
+
+// #2334：原路径部分退款的差额确认步骤，号段 +64210000241。
+const SHORTFALL_FINANCE_OPERATOR_PHONE = "+64210000241";
+
+test("部分退款登记场景：退款少于分录时确认框切差额确认，取消不写库，确认后登记并写差额（#2334）", async ({
+  page,
+}) => {
+  // 付款后、Grab 前取消：整单退款、无 Top-up，工单价格分录走原路径。
+  const job = await publishE2eJob(
+    "requester-1",
+    "E2E partial refund registration job",
+  );
+  await cancelE2eJob("requester-1", job.id);
+  const paymentIntent = await paidIntentOf(job.id);
+  const priceEntry = await refundEntryOf(job.id, "Refund Secured Amount");
+
+  // 站外只退了分录金额少 5 元：挂在首次付款上、已成功，只差金额。
+  const shortfall = 500;
+  const refundAmount = priceEntry.amount - shortfall;
+  expect(refundAmount).toBeGreaterThan(0);
+  const refundId = `re_e2e_2334_${Date.now().toString(36)}`;
+  const reason = "Partially refunded in the Stripe dashboard";
+  await registerStubRefund({
+    id: refundId,
+    paymentIntent,
+    amount: refundAmount,
+    status: "succeeded",
+  });
+
+  /** 三张表（gateway_refunds、登记审计、差额）都还没有这张单的行。 */
+  async function expectNothingWritten() {
+    const outcomes = await repo.listGatewayRefundOutcomes([job.id]);
+    expect(outcomes.refunds).toEqual([]);
+    expect(outcomes.shortfalls).toEqual([]);
+    expect(await refundRegistrationsFor(job.id)).toEqual([]);
+  }
+  await expectNothingWritten();
+
+  // Browser check 1：财务 Operator 打开详情页，从入口进登记页，看到
+  // 工单价格那一行。
+  await repo.createUser({
+    id: "operator-2334-finance",
+    phone: SHORTFALL_FINANCE_OPERATOR_PHONE,
+    role: "operator",
+    operatorPermission: "finance",
+  });
+  await login(page, SHORTFALL_FINANCE_OPERATOR_PHONE, `/operator/jobs/${job.id}`);
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText(job.title);
+  await page.getByRole("link", { name: "Register external refunds" }).click();
+  await expect(page).toHaveURL(new RegExp(`/operator/jobs/${job.id}/refunds$`));
+  const priceRow = await entryRow(page, "Job price");
+  await fullPageScreenshot(
+    page,
+    "test-results/refund-registration-2334-01-list-desktop-en.png",
+  );
+
+  // Browser check 2：选这一行，填退款号和原因提交，第一步确认后弹窗切到
+  // 差额确认：退款金额、差额与「差额不会再自动退」。
+  await priceRow.getByRole("button", { name: "Register refund" }).click();
+  const registrationForm = page.locator("form").filter({
+    has: page.getByLabel("Stripe refund id", { exact: true }),
+  });
+  await page.getByLabel("Stripe refund id", { exact: true }).fill(refundId);
+  await page.getByLabel("Reason", { exact: true }).fill(reason);
+  const dialog = page.getByRole("dialog");
+
+  /** 提交表单并点第一步「确认登记」，等弹窗切到差额确认。 */
+  async function submitUntilShortfallStep() {
+    await registrationForm
+      .getByRole("button", { name: "Register refund" })
+      .click();
+    await expect(
+      dialog.getByRole("heading", { name: "Confirm registration" }),
+    ).toBeVisible();
+    await dialog.getByRole("button", { name: "Confirm registration" }).click();
+    await expect(
+      dialog.getByRole("heading", { name: "Confirm partial refund" }),
+    ).toBeVisible();
+  }
+  await submitUntilShortfallStep();
+  await expect(ddAfter(dialog, "Refund amount")).toHaveText(nzd(refundAmount));
+  await expect(ddAfter(dialog, "Shortfall")).toHaveText(nzd(shortfall));
+  await expect(
+    dialog.getByText("The shortfall will not be refunded automatically.", {
+      exact: true,
+    }),
+  ).toBeVisible();
+  await expect(
+    dialog.getByRole("button", { name: "Confirm and register" }),
+  ).toBeVisible();
+  await fullPageScreenshot(
+    page,
+    "test-results/refund-registration-2334-02-shortfall-desktop-en.png",
+  );
+  await expectNothingWritten();
+
+  // Browser check 3：点取消，弹窗关闭，该行仍在列表里，不写库。
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(dialog).toHaveCount(0);
+  await entryRow(page, "Job price");
+  await expect(
+    page.getByRole("status").filter({ hasText: "Refund registered" }),
+  ).toHaveCount(0);
+  await fullPageScreenshot(
+    page,
+    "test-results/refund-registration-2334-03-cancelled-desktop-en.png",
+  );
+  await expectNothingWritten();
+
+  // Browser check 4：再提交一次并点确认，看到登记成功，该行从列表消失；
+  // gateway_refunds 与差额表各一行。
+  await submitUntilShortfallStep();
+  await dialog.getByRole("button", { name: "Confirm and register" }).click();
+  const success = page.getByRole("status").filter({
+    hasText: "Refund registered",
+  });
+  await expect(success).toBeVisible();
+  await expect(
+    page.getByRole("row").filter({ hasText: "Job price" }),
+  ).toHaveCount(0);
+  await entryRow(page, "Service Fee");
+  await fullPageScreenshot(
+    page,
+    "test-results/refund-registration-2334-04-registered-desktop-en.png",
+  );
+  const outcomes = await repo.listGatewayRefundOutcomes([job.id]);
+  expect(outcomes.refunds).toEqual([
+    expect.objectContaining({
+      ledgerEntryId: priceEntry.id,
+      amount: refundAmount,
+      reference: refundId,
+    }),
+  ]);
+  expect(outcomes.shortfalls).toEqual([
+    expect.objectContaining({
+      ledgerEntryId: priceEntry.id,
+      entryAmount: priceEntry.amount,
+      refundedAmount: refundAmount,
+      shortfall,
+    }),
+  ]);
+  expect(await refundRegistrationsFor(job.id)).toEqual([
+    expect.objectContaining({
+      ledger_entry_id: priceEntry.id,
+      refund_id: refundId,
+      amount: refundAmount,
+      operator_id: "operator-2334-finance",
+    }),
+  ]);
+
+  // zh-CN：平台服务费那条也少退，差额确认文案为「差额不会再自动退。」
+  // （只看到第二步、取消，不登记）。
+  const feeEntry = await refundEntryOf(job.id, "Refund Service Fee");
+  const feeRefundId = `re_e2e_2334_fee_${Date.now().toString(36)}`;
+  await registerStubRefund({
+    id: feeRefundId,
+    paymentIntent,
+    amount: feeEntry.amount - 1,
+    status: "succeeded",
+  });
+  await switchLang(page, "zh-CN", `/operator/jobs/${job.id}/refunds`);
+  const feeRow = page.getByRole("row").filter({ hasText: "平台服务费" });
+  await expect(feeRow).toHaveCount(1);
+  await feeRow.getByRole("button", { name: "登记退款" }).click();
+  await page.getByLabel("Stripe 退款号", { exact: true }).fill(feeRefundId);
+  await page.getByLabel("原因", { exact: true }).fill(reason);
+  await page.locator("form").getByRole("button", { name: "登记退款" }).click();
+  await dialog.getByRole("button", { name: "确认登记" }).click();
+  await expect(
+    dialog.getByRole("heading", { name: "确认部分退款" }),
+  ).toBeVisible();
+  await expect(ddAfter(dialog, "差额")).toHaveText(nzd(1));
+  await expect(
+    dialog.getByText("差额不会再自动退。", { exact: true }),
+  ).toBeVisible();
+  await fullPageScreenshot(
+    page,
+    "test-results/refund-registration-2334-05-shortfall-desktop-zh.png",
+  );
+  await dialog.getByRole("button", { name: "取消" }).click();
+  await expect(dialog).toHaveCount(0);
+  await switchLang(page, "en", `/operator/jobs/${job.id}/refunds`);
 });

@@ -810,6 +810,12 @@ export interface Commands {
     ledgerEntryId: unknown,
     refundId: unknown,
     reason: unknown,
+    /**
+     * Operator 已在页面上确认接受差额（#2334，#2274）：调用方自己判定
+     * 的布尔（页面只认表单字段恰为 "yes"），这里原样透传，不做二次
+     * 解释——core 只认布尔 true，其他值一律按未确认拒绝。
+     */
+    acceptShortfall: boolean,
   ): Promise<void>;
   /**
    * Ban 处理（#1938，GLOSSARY「Ban」，ADR 0006）：普通运营与财务都能调。
@@ -2040,11 +2046,12 @@ export function commandsFor(
       denyIfNotFinance();
       return marketplace.listRegistrableRefundEntries(jobId);
     },
-    async registerExternalRefund(jobId, ledgerEntryId, refundId, reason) {
+    async registerExternalRefund(jobId, ledgerEntryId, refundId, reason, acceptShortfall) {
       // 财务专属（#2134，ADR 0018）：登记即写 gateway_refunds 与审计表，
       // 按 ADR 0006 只归财务；先挡角色 / 权限再进 core，操作者取会话
       // 用户、不从参数拿。退款号 / 原因的校验在 core，抛的
-      // RefundRegistrationError 原样透传，拒绝时不写库。
+      // RefundRegistrationError 原样透传，拒绝时不写库。差额确认
+      // （#2334，#2274）是页面判定好的布尔，原样透传。
       denyIfNotFinance();
       return marketplace.registerExternalRefund({
         jobId,
@@ -2052,6 +2059,7 @@ export function commandsFor(
         refundId,
         reason,
         operatorId: user.id,
+        acceptShortfall,
       });
     },
     async banWorker(workerId, input) {

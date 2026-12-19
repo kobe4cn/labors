@@ -14,7 +14,7 @@ export default {
   // per payment, each refund = min(what that payment could still refund,
   // entry remaining) — same rule as expectedSplitPartAmount in core.
   "operator.refundRegistration.hint":
-    "A full refund is recorded as two entries: one for the job price, one for the service fee. Refund each entry separately in the Stripe dashboard. A regular entry is refunded once on the first payment, and the refund amount must equal the entry amount. A split entry (shown with registered and remaining amounts; the job had a top-up before the refund) is refunded and registered payment by payment: each refund must equal the smaller of the amount that payment could still refund at registration time and the entry's remaining amount, so the payment you register first changes the amount owed on the next one.",
+    "A full refund is recorded as two entries: one for the job price, one for the service fee. Refund each entry separately in the Stripe dashboard. A regular entry is refunded once on the first payment; the refund amount must not exceed the entry amount, and a smaller refund can be registered only after you confirm the shortfall, which will not be refunded automatically. A split entry (shown with registered and remaining amounts; the job had a top-up before the refund) is refunded and registered payment by payment: each refund must equal the smaller of the amount that payment could still refund at registration time and the entry's remaining amount, so the payment you register first changes the amount owed on the next one.",
   "operator.refundRegistration.backToJob": "Back to job",
   "operator.refundRegistration.column.at": "Recorded at",
   // #2196：来源列按分录来源显示本地化标签（Job price / Service Fee），
@@ -51,6 +51,17 @@ export default {
   "operator.refundRegistration.confirm.refundId": "Refund id",
   "operator.refundRegistration.confirm.reason": "Reason",
   "operator.refundRegistration.confirm.button": "Confirm registration",
+  // Second dialog step for a partial refund on the first payment (#2334,
+  // #2274): the gateway refunded less than the entry amount. Amounts are
+  // shown as labeled rows (Money), never baked into copy.
+  "operator.refundRegistration.confirm.shortfallTitle":
+    "Confirm partial refund",
+  "operator.refundRegistration.confirm.refundAmount": "Refund amount",
+  "operator.refundRegistration.confirm.shortfall": "Shortfall",
+  "operator.refundRegistration.confirm.shortfallWarning":
+    "The shortfall will not be refunded automatically.",
+  "operator.refundRegistration.confirm.shortfallButton":
+    "Confirm and register",
   "operator.refundRegistration.success": "Refund registered",
   // Error messages are keyed by the core error code (plus the route-level
   // unconfirmed gate and the three reason parse errors). Fixed copy only:
@@ -71,7 +82,7 @@ export default {
   "operator.refundRegistration.error.paymentNotOfJob":
     "This refund is not on a payment this entry can be registered against: a regular entry registers on the job's first payment, a split entry on the first payment or a top-up that has taken effect.",
   "operator.refundRegistration.error.amountMismatch":
-    "The refund amount must equal the selected entry amount exactly.",
+    "The refund amount must not exceed the selected entry amount.",
   // Split entries use this one instead (chosen by entry path in the page).
   "operator.refundRegistration.error.amountMismatchSplit":
     "For a split entry, each refund must equal the smaller of the amount that payment could still refund at registration time and the entry's remaining amount. Check the refund against that amount.",
