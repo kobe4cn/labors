@@ -358,6 +358,10 @@ describe("/requester/organizations：付款方式链接只给管理员", () => {
       expect(all, userId).toHaveLength(1);
       // 工单链接按 <a> 元素断言，每个角色的行上恰好一个。
       expect(all[0]).toMatch(linkPattern(label));
+      // 管理员行另有付款方式链接；Member 行只有这一个（#2182 代理验收补充）。
+      expect(all[0]!.match(/<a\b/g), userId).toHaveLength(
+        userId === "requester-1" ? 2 : 1,
+      );
     }
   });
 });

@@ -208,6 +208,33 @@ describe("/requester/organizations/:orgId/jobs loader：门禁", () => {
     }
   });
 
+  it("被移出的 Member（#2182 代理验收补充）：移出前能打开，移出后页面与 .data 请求都是 403", async () => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const cookie = await commitLogin(
+      new Request("http://x/"),
+      "requester-member",
+    );
+
+    const before = await loader(loaderArgs(org.id, { Cookie: cookie }));
+    expect(before.rows).toEqual([]);
+
+    // 成员关系每次实时查库（ADR 0007）：同一个会话，移出后立刻 403。
+    await workerRouteState.repo!.removeOrganizationMember(
+      org.id,
+      "requester-member",
+    );
+    for (const dataRequest of [false, true]) {
+      const caught = await catchThrown(() =>
+        loader(loaderArgs(org.id, { Cookie: cookie }, { dataRequest })),
+      );
+      expect(
+        (caught as { init?: ResponseInit }).init?.status,
+        `dataRequest=${String(dataRequest)}`,
+      ).toBe(403);
+    }
+  });
+
   it("Operator 权限列为空值或脏值（大小写 / 空格 / 未知值）：页面与 .data 请求均为 403", async () => {
     const { loader, commitLogin } = await loadRoute();
     const org = await seedOrgActors();
@@ -390,6 +417,19 @@ describe("/requester/organizations/:orgId/jobs：列表内容", () => {
       jobPriceCents: 45000,
       serviceFeeCents: 0,
     });
+    // 下发字段是白名单，不多不少（#2182 代理验收补充）：loader 改成整行
+    // 展开或多带字段时这里变红。
+    for (const row of data.rows) {
+      expect(Object.keys(row).sort()).toEqual([
+        "id",
+        "isDelivery",
+        "jobPriceCents",
+        "serviceFeeCents",
+        "status",
+        "timeWindow",
+        "title",
+      ]);
+    }
     expect(typeof data.rows[2]!.timeWindow).toBe("string");
     expect(data.rows[2]!.timeWindow).not.toContain("undefined");
 
