@@ -49,7 +49,8 @@ export function DataTable<T>({
 }: {
   columns: DataTableColumn<T>[];
   rows: T[];
-  getRowKey: (row: T) => string;
+  /** 行的 React key；没有稳定 id 的行（如不下发 workerId 的名单页）用 index。 */
+  getRowKey: (row: T, index: number) => string;
   /** rows 为空时渲染在一行 colSpan 全宽单元格里的空态内容；不传时
       空表只渲染表头（调用方自己管空态，#1324 拆 3/3：Bad-faith 卡片
       空表整块不渲染，走不到的空态行不传）。 */
@@ -119,9 +120,9 @@ export function DataTable<T>({
                 </td>
               </tr>
             ) : (
-              rows.map((row) => (
+              rows.map((row, index) => (
                 <tr
-                  key={getRowKey(row)}
+                  key={getRowKey(row, index)}
                   className={`group border-t border-border hover:bg-muted${onRowClick ? " cursor-pointer" : ""}`}
                   tabIndex={onRowClick ? 0 : undefined}
                   onClick={onRowClick ? () => onRowClick(row) : undefined}
