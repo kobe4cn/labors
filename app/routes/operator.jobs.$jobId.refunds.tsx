@@ -105,17 +105,49 @@ const REGISTRATION_FORM_ERRORS = [
 export type RefundRegistrationFormError =
   (typeof REGISTRATION_FORM_ERRORS)[number];
 
-type RefundRegistrationFormResult = {
-  error: RefundRegistrationFormError;
-  field?: "refundId" | "reason";
-};
+type RefundRegistrationFormResult =
+  | {
+      error: RefundRegistrationFormError;
+      field?: "refundId" | "reason";
+    }
+  | {
+      /** 待确认结果（#2334，#2274）：原路径部分退款（退款金额小于分录）
+       * 且未确认差额时 action 返回，页面据此出差额确认第二步，不是错误。 */
+      pendingShortfall: true;
+      refundAmount: number;
+      shortfall: number;
+    };
 
-/** actionData 过了序列化，error 只能当 string 读：字典外的值（正常不
- *  会出现）回落到无提示，不让页面 500（同 operator.recoveries #226）。 */
+/** actionData 过了序列化，error / pendingShortfall 只能当字面量读：字典外
+ *  的值（正常不会出现）回落到无提示，不让页面 500（同 operator.recoveries
+ *  #226）。 */
 function formResultOf(
   actionData: unknown,
 ): RefundRegistrationFormResult | undefined {
   if (typeof actionData !== "object" || actionData === null) {
+    return undefined;
+  }
+  // 待确认结果：pendingShortfall 恰为 true 且两个金额是有限数才认，别的
+  // 形状（正常不会出现）回落到无提示。
+  if ("pendingShortfall" in actionData) {
+    const raw = actionData as {
+      pendingShortfall: unknown;
+      refundAmount: unknown;
+      shortfall: unknown;
+    };
+    if (
+      raw.pendingShortfall === true &&
+      typeof raw.refundAmount === "number" &&
+      Number.isFinite(raw.refundAmount) &&
+      typeof raw.shortfall === "number" &&
+      Number.isFinite(raw.shortfall)
+    ) {
+      return {
+        pendingShortfall: true,
+        refundAmount: raw.refundAmount,
+        shortfall: raw.shortfall,
+      };
+    }
     return undefined;
   }
   if (!("error" in actionData) || typeof actionData.error !== "string") {
@@ -169,6 +201,10 @@ export async function action({ request, params }: Route.ActionArgs) {
   }
   const ledgerEntryId = singleString(form, "ledgerEntryId") ?? "";
   const refundId = singleString(form, "refundId") ?? "";
+  // 差额确认（#2334，#2274）：恰为 "yes" 才算确认——缺失、空串、大小写
+  // 或空白变体都按未确认处理；重复键 singleString 返回 null，数组形态
+  // 同样按未确认。只把布尔透传给命令层，不把表单原值往下丢。
+  const acceptShortfall = singleString(form, "acceptShortfall") === "yes";
   const commands = commandsFor(user, getServerMarketplace());
   try {
     await commands.registerExternalRefund(
@@ -176,6 +212,7 @@ export async function action({ request, params }: Route.ActionArgs) {
       ledgerEntryId,
       refundId,
       reason.text,
+      acceptShortfall,
     );
     return data(null);
   } catch (error) {
@@ -184,6 +221,35 @@ export async function action({ request, params }: Route.ActionArgs) {
     // 暂不可用用 503，其余（含抄错的退款号这种正常输入）用 400。文案在
     // 组件里按 code 映射固定话术，不回显用户输入和网关原文。
     if (isRefundRegistrationError(error)) {
+      // 原路径部分退款（#2274）：退款金额小于分录且未确认差额时 core
+      // 抛带 shortfallConfirmable 的 amountMismatch——返回待确认结果让
+      // 页面出差额确认第二步，不当错误报。core 的错误只带退款金额、
+      // 不带差额：这条分支里按待登记列表找到 ledgerEntryId 那一行补算
+      // （分录金额 − 退款金额；只在这条分支多查一次、不随数据量增长，
+      // 不改 core）。找不到那行（并发下刚被登记走）照旧按 amountMismatch
+      // 报错。
+      if (
+        error.code === "amountMismatch" &&
+        error.shortfallConfirmable === true
+      ) {
+        const refundAmount = error.refundAmount;
+        const entries = await commands.listRegistrableRefundEntries(
+          params.jobId,
+        );
+        const shortfallEntry = entries.find(
+          (item) => item.id === ledgerEntryId,
+        );
+        if (refundAmount !== undefined && shortfallEntry !== undefined) {
+          return data(
+            {
+              pendingShortfall: true,
+              refundAmount,
+              shortfall: shortfallEntry.amount - refundAmount,
+            } satisfies RefundRegistrationFormResult,
+            { status: 400 },
+          );
+        }
+      }
       let status = 400;
       if (
         error.code === "entryNotRegistrable" ||
@@ -304,7 +370,8 @@ export function registrationFormErrors(
   reasonError: string | undefined;
   formError: string | undefined;
 } {
-  if (result === undefined) {
+  if (result === undefined || "pendingShortfall" in result) {
+    // 待确认结果不是错误：错误提示全空，确认框由组件按它切第二步。
     return {
       refundIdError: undefined,
       reasonError: undefined,
@@ -402,6 +469,9 @@ function sourceLabel(source: RefundEntrySource, lang: "en" | "zh-CN"): string {
  * 框里确认（金额、退款号、原因都在框里写明，涉及资金的操作必须二次确认，
  * MASTER.md 第 7 节）才 fetcher.submit 带 confirmed=yes 真正提交。服务端
  * 另有 confirmed 门禁兜底（无 JS 或绕过页面的直发都到不了 core）。
+ * 原路径部分退款（#2334，#2274）：确认提交后 action 返回待确认结果时，
+ * 同一个确认框切到差额确认第二步，写明退款金额、差额与「差额不会再自动
+ * 退」，确认才带 acceptShortfall=yes 再提交；取消关框、不提交。
  */
 function RegistrationForm({
   entry,
@@ -419,10 +489,20 @@ function RegistrationForm({
   // 卸载存活，会把 A 条的错误显示在 B 条的表单上）。提交状态经
   // onSubmittingChange 上报父组件（行按钮禁用只看它，#2321）。
   const fetcher = useFetcher<typeof action>();
-  // 确认框里暂存的退款号与原因；null 关闭确认框。
+  // 确认框里暂存的退款号与原因：首提交时写入，差额第二步还要用它再提交
+  // 一次，所以确认提交后保留（关框不清，每次首提交都会重写）。
   const [draft, setDraft] = useState<{
     refundId: string;
     reason: string;
+  } | null>(null);
+  // 确认框显隐单独管：draft 要跨两次提交存活，不能拿它当开关。
+  const [open, setOpen] = useState(false);
+  // 差额待确认（action 返回 pendingShortfall，#2334）：非 null 时确认框
+  // 切第二步。开关用 state 不用 fetcher.data 派生——取消后 data 还是
+  // 旧结果，从 data 派生显隐会把关掉的框又打开。
+  const [shortfall, setShortfall] = useState<{
+    refundAmount: number;
+    shortfall: number;
   } | null>(null);
   // 首提交时前端查出的原因必填错误（服务端还没见到这次提交）。
   const [clientReasonError, setClientReasonError] = useState<
@@ -437,11 +517,24 @@ function RegistrationForm({
   // 成功后 loader 重验证：原路径这条分录从列表里消失；拆分路径没登满时
   // 还在列表里，但父组件照样关掉表单（#2309）——selected 是提交前的快照，
   // 留着会显示过期的已登记 / 剩余金额，要再登就从表格重新选一次。
+  // 待确认结果不是 null，不会误触发 onDone。
   useEffect(() => {
     if (fetcher.state === "idle" && fetcher.data === null) {
       onDone();
     }
   }, [fetcher.state, fetcher.data, onDone]);
+  // action 返回待确认结果：打开确认框切差额第二步。只在 data 变化时
+  // 重放，取消后 data 不变，不会把关掉的框又打开。
+  useEffect(() => {
+    const pending = formResultOf(fetcher.data);
+    if (pending !== undefined && "pendingShortfall" in pending) {
+      setShortfall({
+        refundAmount: pending.refundAmount,
+        shortfall: pending.shortfall,
+      });
+      setOpen(true);
+    }
+  }, [fetcher.data]);
   // 行按钮的禁用只跟表单自己的提交状态走（#2321）：提交结束（成功或
   // 失败）报回 false，行按钮恢复可点；cleanup 也报 false，提交途中表单
   // 卸载（换选 / 登记成功收卡）不把父组件卡在禁用。
@@ -466,6 +559,7 @@ function RegistrationForm({
       refundId: typeof refundId === "string" ? refundId : "",
       reason,
     });
+    setOpen(true);
   }
 
   return (
@@ -524,16 +618,52 @@ function RegistrationForm({
         </Button>
       </fetcher.Form>
       <ConfirmDialog
-        open={draft !== null}
-        onOpenChange={(open) => {
-          if (!open) {
-            setDraft(null);
+        open={open}
+        onOpenChange={(next) => {
+          if (!next) {
+            // 取消 / Esc 关框：待确认状态一并清掉，不提交（#2334）。draft
+            // 不在这里清——确认按钮的框内 close 也走这条路径，清了差额
+            // 第二步就拿不到首次暂存的退款号与原因；draft 每次首提交都会
+            // 重写，残留不影响下一次打开。
+            setOpen(false);
+            setShortfall(null);
           }
         }}
-        title={t(lang, "operator.refundRegistration.confirm.title")}
-        confirmLabel={t(lang, "operator.refundRegistration.confirm.button")}
+        title={t(
+          lang,
+          shortfall !== null
+            ? "operator.refundRegistration.confirm.shortfallTitle"
+            : "operator.refundRegistration.confirm.title",
+        )}
+        confirmLabel={t(
+          lang,
+          shortfall !== null
+            ? "operator.refundRegistration.confirm.shortfallButton"
+            : "operator.refundRegistration.confirm.button",
+        )}
         cancelLabel={t(lang, "common.ui.cancel")}
         onConfirm={() => {
+          if (shortfall !== null) {
+            // 差额确认第二步（#2334）：原有字段加 acceptShortfall=yes 再
+            // 提交。core 会按当前网关金额重新核对：金额变了返回新的待
+            // 确认结果或错误，页面照常显示。
+            if (draft === null) {
+              return;
+            }
+            fetcher.submit(
+              {
+                ledgerEntryId: entry.id,
+                refundId: draft.refundId,
+                reason: draft.reason,
+                confirmed: "yes",
+                acceptShortfall: "yes",
+              },
+              { method: "post", action: "." },
+            );
+            setShortfall(null);
+            setOpen(false);
+            return;
+          }
           if (draft === null) {
             return;
           }
@@ -548,15 +678,24 @@ function RegistrationForm({
             },
             { method: "post", action: "." },
           );
-          setDraft(null);
+          setOpen(false);
         }}
       >
         {/* 确认信息照 disputes 页的结算预览：dl 两列、标签弱化、数值等宽。 */}
-        <RegistrationConfirmDetails
-          entry={entry}
-          draft={draft ?? undefined}
-          lang={lang}
-        />
+        {shortfall !== null ? (
+          <ShortfallConfirmDetails
+            entry={entry}
+            refundAmount={shortfall.refundAmount}
+            shortfall={shortfall.shortfall}
+            lang={lang}
+          />
+        ) : (
+          <RegistrationConfirmDetails
+            entry={entry}
+            draft={draft ?? undefined}
+            lang={lang}
+          />
+        )}
       </ConfirmDialog>
     </div>
   );
@@ -624,6 +763,62 @@ export function RegistrationConfirmDetails({
         </dt>
         <dd className="font-semibold">{draft?.reason}</dd>
       </div>
+    </dl>
+  );
+}
+
+/**
+ * 差额确认第二步（#2334，#2274）的信息：分录与金额、退款金额、差额，
+ * 加一句「差额不会再自动退」。金额走 Money 按行显示（字典文案里不写死
+ * 金额），静态渲染测试按 <dt>/<dd> 断言。抽成导出的展示组件：静态渲染
+ * 测试没有 jsdom，弹窗要靠浏览器事件才打开。
+ */
+export function ShortfallConfirmDetails({
+  entry,
+  refundAmount,
+  shortfall,
+  lang,
+}: {
+  entry: EntryRow;
+  refundAmount: Cents;
+  shortfall: Cents;
+  lang: "en" | "zh-CN";
+}) {
+  return (
+    <dl className="flex flex-col gap-1 rounded-control bg-muted p-3 text-sm">
+      <div className="flex gap-3">
+        <dt className="shrink-0 text-muted-foreground">
+          {t(lang, "operator.refundRegistration.confirm.entry")}
+        </dt>
+        <dd className="font-semibold">{sourceLabel(entry.source, lang)}</dd>
+      </div>
+      <div className="flex gap-3">
+        <dt className="shrink-0 text-muted-foreground">
+          {t(lang, "operator.refundRegistration.form.entryAmount")}
+        </dt>
+        <dd className="tabular-nums font-semibold">
+          <Money cents={entry.amount} lang={lang} />
+        </dd>
+      </div>
+      <div className="flex gap-3">
+        <dt className="shrink-0 text-muted-foreground">
+          {t(lang, "operator.refundRegistration.confirm.refundAmount")}
+        </dt>
+        <dd className="tabular-nums font-semibold">
+          <Money cents={refundAmount} lang={lang} />
+        </dd>
+      </div>
+      <div className="flex gap-3">
+        <dt className="shrink-0 text-muted-foreground">
+          {t(lang, "operator.refundRegistration.confirm.shortfall")}
+        </dt>
+        <dd className="tabular-nums font-semibold">
+          <Money cents={shortfall} lang={lang} />
+        </dd>
+      </div>
+      <p className="text-xs text-muted-foreground">
+        {t(lang, "operator.refundRegistration.confirm.shortfallWarning")}
+      </p>
     </dl>
   );
 }

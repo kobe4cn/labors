@@ -509,6 +509,16 @@ export interface JobRepository {
    */
   getTopUpsByJobIds(jobIds: readonly string[]): Promise<Map<string, TopUp[]>>;
   /**
+   * 一次查出 Job 状态已与其来源不匹配的 pending Top-up（#2328 拆 4、
+   * #2296，ADR 0018「Job 状态一变就作废」）：给调度规则作废它们用，
+   * 一条查询、不随全表 Job 数增长。条件：status = pending，且
+   * kind = price_change 时 Job 状态不是 open（被 Grab、取消、过期都
+   * 算）；kind = variation 时 Job 状态不是 grabbed（被取消、过期都
+   * 算——Variation 在 Grab 之后提出，Job 仍 grabbed 时还可能到账
+   * 生效），按创建顺序排（InMemory 按插入顺序，PG 按 seq）。
+   */
+  listPendingTopUpsForInactiveJobs(): Promise<TopUp[]>;
+  /**
    * 作废一笔 Top-up（#1985，ADR 0018：Job 状态已变、这笔补付不再能
    * 生效）：只在 status 还是 pending 或 applied 时转 void 并返回
    * true；已转过（void / refunded）的、id 不存在（含形状非法）返回
