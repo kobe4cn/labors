@@ -928,7 +928,7 @@ export const gatewayRefunds = pgTable("gateway_refunds", {
  * 作废的是哪笔退款（refund_id，即它的 reference）、谁（operator_id）、
  * 何时（at）、为什么（reason，不进日志）。refunded_at 是被作废那条
  * 记录的 created_at。同一分录作废后再派发、再作废，就再追加一条，
- * 所以 refund_id 不设唯一。job_id 不加外键，同 gateway_refunds 口径。
+ * 所以 refund_id 不设唯一。
  */
 export const gatewayRefundVoids = pgTable("gateway_refund_voids", {
   id: text("id").primaryKey(),

@@ -1641,7 +1641,7 @@ describePg("网关外退款登记（PG 专属，#2092）", () => {
     expect(await repo.listGatewayRefunds()).toEqual([]);
   });
 
-  it("并发：另一边先提交了这条分录的网关退款——撞 gateway_refunds 主键返回 alreadyRecorded，审计行随事务回滚", async () => {
+  it("并发：另一边先提交了这条分录的网关退款——撞 gateway_refunds 未作废行的部分唯一索引返回 alreadyRecorded，审计行随事务回滚", async () => {
     const entry = await refundEntry();
     const result = await raceAgainst(
       `INSERT INTO gateway_refunds (ledger_entry_id, job_id, payment_intent_id, amount, reference, created_at)
@@ -1858,6 +1858,54 @@ describePg("网关退款作废（PG 专属，#2342）", () => {
     ).toBe(false);
 
     expect(await voidRows()).toHaveLength(1);
+  });
+
+  // #2355 代理验收补充：作废标记与作废记录在同一事务里——作废记录写不
+  // 进去时 voided_at 一并回滚；抛出的错误剥掉 Operator 填的 reason
+  // （#1307 红线）。临时触发器在插入时报错，报错信息里故意带上 reason。
+  it("作废记录插入失败：整体回滚（voided_at 仍为空、作废表为空），错误信息不带 reason（#2355 代理验收补充）", async () => {
+    const entry = await refundEntry();
+    await recordRefund(entry.id, "re_void_atomic");
+    await pool.query(`CREATE FUNCTION qa_void_insert_fails() RETURNS trigger
+      LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'insert blocked: %', NEW.reason; END; $$`);
+    await pool.query(`CREATE TRIGGER qa_void_insert_fails_trigger
+      BEFORE INSERT ON gateway_refund_voids
+      FOR EACH ROW EXECUTE FUNCTION qa_void_insert_fails()`);
+    try {
+      const error = await repo
+        .voidGatewayRefund({
+          ledgerEntryId: entry.id,
+          refundId: "re_void_atomic",
+          operatorId: "operator-1",
+          reason: "secret-operator-note",
+          at: VOID_AT,
+        })
+        .then(
+          () => undefined,
+          (caught: unknown) => caught,
+        );
+      expect(error).toBeInstanceOf(Error);
+      expect(String((error as Error).message)).not.toContain(
+        "secret-operator-note",
+      );
+      expect(String((error as Error).stack)).not.toContain(
+        "secret-operator-note",
+      );
+    } finally {
+      await pool.query(
+        "DROP TRIGGER qa_void_insert_fails_trigger ON gateway_refund_voids",
+      );
+      await pool.query("DROP FUNCTION qa_void_insert_fails()");
+    }
+    expect(
+      (
+        await pool.query(
+          "SELECT voided_at FROM gateway_refunds WHERE ledger_entry_id = $1",
+          [entry.id],
+        )
+      ).rows,
+    ).toEqual([{ voided_at: null }]);
+    expect(await voidRows()).toEqual([]);
   });
 
   it("gateway_refund_voids 只允许插入：改写与移除都被拒绝，行原样保留", async () => {
