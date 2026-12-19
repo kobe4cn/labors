@@ -466,6 +466,11 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // #2125：这笔补付已不能付（PI 已取消 / 金额对不上 / 补付期间降过价）。
   "requester.pay.topUp.stale.title": "这笔补付已不能付款",
   "requester.pay.topUp.stale.body": "请放弃这笔补付后重新加价。",
+  // #2280：Variation 的补付作废时不能提示重新加价（放弃补付救不回已批准
+  // 的 Variation），改为提示 2 小时未付按拒绝处理。
+  "requester.pay.topUp.stale.variation.title": "这笔补付已失效",
+  "requester.pay.topUp.stale.variation.body":
+    "这笔 Variation 补付到 2 小时还没付款，Variation 会按拒绝处理。",
 };
 
 export default zhCN;
