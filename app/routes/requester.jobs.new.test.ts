@@ -945,8 +945,9 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
     const { route, cookie } = await loginRequester();
     // 表单是 plumbing / Ōtāhuhu（Auckland）：给 owner 造一个 Favorite——
     // 常驻 Mount Eden、做 plumbing 的 Worker（Category 与 Service Area 都
-    // 通过，Favorite 段有候选）。他没有任何完成记录，Priority 段仍没有
-    // 候选（senior 要 50 单）。
+    // 通过，Favorite 段有候选）。这张表单（plumbing）预置 plumber，
+    // Favorite 候选也要求持有效 Credential（#2167），给他一条有效的。
+    // 他没有任何完成记录，Priority 段仍没有候选（senior 要 50 单）。
     await state.repo!.saveWorkerProfile({
       userId: "w-fav",
       homeSuburb: "Mount Eden",
@@ -956,6 +957,18 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
       equipment: [],
     });
     await state.repo!.setRequesterMark("requester-1", "w-fav", "favorite");
+    await state.repo!.createWorkerCredential({
+      id: "wc-1612-fav-plumber",
+      workerId: "w-fav",
+      typeId: "plumber",
+      licenceNumber: "L-wc-1612-fav-plumber",
+      photoRef: "photo-wc-1612-fav-plumber",
+      status: "verified",
+      expiresAt: new Date("2099-01-01T00:00:00.000Z"),
+      reviewedBy: "operator-1",
+      reviewedAt: new Date("2027-01-01T00:00:00.000Z"),
+      submittedAt: new Date("2027-01-01T00:00:00.000Z"),
+    });
 
     const result = (await route.action(
       actionArgs(reviewForm("review"), { Cookie: cookie }),
@@ -976,8 +989,9 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
 
   it("intent=review：选了本人可发布的 Organization 时按 Organization 的 Favorite 估算；别人的 Organization 不按它算（#1434，#1128 后续）", async () => {
     const { route, cookie } = await loginRequester();
-    // 同一个 Favorite Worker（plumbing、常驻 Mount Eden，能看到这张单）
-    // 只被 Organization 标为 Favorite，个人名下没有。
+    // 同一个 Favorite Worker（plumbing、常驻 Mount Eden，能看到这张单，
+    // 持有效 plumber——Favorite 候选要求 Credential，#2167）只被
+    // Organization 标为 Favorite，个人名下没有。
     await state.repo!.saveWorkerProfile({
       userId: "w-fav",
       homeSuburb: "Mount Eden",
@@ -985,6 +999,18 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
       radiusKm: 15,
       categoryIds: ["plumbing"],
       equipment: [],
+    });
+    await state.repo!.createWorkerCredential({
+      id: "wc-1434-fav-plumber",
+      workerId: "w-fav",
+      typeId: "plumber",
+      licenceNumber: "L-wc-1434-fav-plumber",
+      photoRef: "photo-wc-1434-fav-plumber",
+      status: "verified",
+      expiresAt: new Date("2099-01-01T00:00:00.000Z"),
+      reviewedBy: "operator-1",
+      reviewedAt: new Date("2027-01-01T00:00:00.000Z"),
+      submittedAt: new Date("2027-01-01T00:00:00.000Z"),
     });
     const mine = await state.repo!.createOrganizationWithAdmin(
       {
@@ -1105,6 +1131,55 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
     // 对照：补上有效 plumber，同一个人就算 Priority 候选。
     await grant("wc-2171-b", "plumber");
     expect(await priorityCandidate()).toBe(true);
+  });
+
+  it("intent=review：Favorite 候选也要求持有 Category 预置的 Credential，缺时下发 favorite: false（#2167）", async () => {
+    const { route, cookie } = await loginRequester();
+    // 表单是 plumbing（Category 预置 plumber）/ Ōtāhuhu：给 owner 造一个
+    // Favorite——可见的 plumbing Worker，先不给他任何 Credential。缺有效
+    // Credential 时不算 Favorite 候选，与发布口径一致（#2167）。
+    await state.repo!.saveWorkerProfile({
+      userId: "w-fav",
+      homeSuburb: "Mount Eden",
+      homeCity: "Auckland",
+      radiusKm: 15,
+      categoryIds: ["plumbing"],
+      equipment: [],
+    });
+    await state.repo!.setRequesterMark("requester-1", "w-fav", "favorite");
+
+    async function favoriteFlag() {
+      const result = (await route.action(
+        actionArgs(reviewForm("review"), { Cookie: cookie }),
+      )) as unknown as {
+        data: {
+          publicPhaseCandidates: { favorite: boolean; priority: boolean };
+        };
+        init: ResponseInit;
+      };
+      expect(result.init.status).toBe(200);
+      return result.data.publicPhaseCandidates.favorite;
+    }
+
+    expect(await favoriteFlag()).toBe(false);
+
+    // 对照：补上有效（verified 且未过期）plumber，同一个人就算 Favorite 候选。
+    await state.repo!.createWorkerCredential({
+      id: "wc-2167-fav-plumber",
+      workerId: "w-fav",
+      typeId: "plumber",
+      licenceNumber: "L-wc-2167-fav-plumber",
+      photoRef: "photo-wc-2167-fav-plumber",
+      status: "verified",
+      expiresAt: new Date("2099-01-01T00:00:00.000Z"),
+      reviewedBy: "operator-1",
+      reviewedAt: new Date("2027-01-01T00:00:00.000Z"),
+      submittedAt: new Date("2027-01-01T00:00:00.000Z"),
+    });
+    expect(await favoriteFlag()).toBe(true);
+    // 确认步骤不动库：候选判断只读，不建单、不扣款。
+    expect(await state.repo!.listJobs()).toEqual([]);
+    expect(state.gateway!.charges).toEqual([]);
   });
 
   it("intent=review：候选查库出错不挡确认步骤，照常 200、不下发候选标志（页面退回上限估计，#1612）", async () => {

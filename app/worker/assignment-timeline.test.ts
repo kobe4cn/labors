@@ -68,6 +68,15 @@ function times(items: ReturnType<typeof assignmentTimeline>): boolean[] {
   return items.map((item) => item.time !== undefined);
 }
 
+/** 打回记录的最小形状（各 describe 共用；rejectedAt 各组自选）。 */
+function rejection(rejectedAt: Date) {
+  return {
+    reason: { text: "Not clean.", lang: "en" as const },
+    photoRefs: [] as string[],
+    rejectedAt,
+  };
+}
+
 describe("assignmentTimeline：7 种状态的节点 state 与时间", () => {
   it.each([
     ["grabbed", ["done", "current", "upcoming", "upcoming", "upcoming"]],
@@ -184,14 +193,6 @@ describe("assignmentTimeline：7 种状态的节点 state 与时间", () => {
 // 的 Dispute 不显示后者。
 describe("assignmentTimeline：打回与转交运营裁决节点（#1174）", () => {
   const T_REJECT_1 = new Date("2027-01-10T21:00:00Z"); // 11 Jan 2027, 10:00 am
-
-  function rejection(rejectedAt: Date) {
-    return {
-      reason: { text: "Not clean.", lang: "en" as const },
-      photoRefs: [],
-      rejectedAt,
-    };
-  }
 
   it("rejectionHandedToOperator：只有第二次打回直接进 Dispute 才为真", () => {
     // 真：打回两次、disputedAt 与最后一次 rejectedAt 同一毫秒（Core 的
@@ -473,6 +474,102 @@ describe("assignmentTimeline：打回与转交运营裁决节点（#1174）", ()
       "Accepted",
       "Paid out",
     ]);
+  });
+});
+
+// #2150：Dispute 已结案（资金类裁决财务确认，调用方传 resolvedAt）的
+// disputed 单不再显示「Dispute 中」current，改显「已结案」done 带结案
+// 时刻，并去掉末尾的「已验收」「已打款」。上面不传第 4 参的 disputed
+// 用例是进行中一侧的回归对照。
+describe("assignmentTimeline：Dispute 已结案（#2150）", () => {
+  const T_REJECT = new Date("2027-01-10T21:00:00Z"); // 11 Jan 2027, 10:00 am
+  const T_RESOLVE = new Date("2027-01-12T03:00:00Z"); // 12 Jan 2027, 4:00 pm
+
+  it("disputed 已结案、没有打回：以 Resolved done 带时间收尾，没有 current，没有 Accepted / Paid out（en）", () => {
+    const items = assignmentTimeline(
+      assignmentIn("disputed"),
+      "en",
+      false,
+      T_RESOLVE,
+    );
+
+    expect(items).toHaveLength(4);
+    // 完整序列：结案节点在末尾，主线后两步（已验收 / 已打款）不出现。
+    expect(items.map((item) => item.label)).toEqual([
+      "Grabbed",
+      "Checked in",
+      "Evidence submitted",
+      "Resolved",
+    ]);
+    // 没有 current：结案是终态，全部 done。
+    expect(states(items)).toEqual(["done", "done", "done", "done"]);
+    expect(items[3]!.time).toBe("12 Jan 2027, 4:00 pm");
+  });
+
+  it("disputed 已结案：zh-CN 结案节点是「已结案」", () => {
+    const items = assignmentTimeline(
+      assignmentIn("disputed"),
+      "zh-CN",
+      false,
+      T_RESOLVE,
+    );
+
+    expect(items).toHaveLength(4);
+    expect(items.map((item) => item.label)).toEqual([
+      "已抢单",
+      "已签到",
+      "已提交完工凭证",
+      "已结案",
+    ]);
+    expect(states(items)).toEqual(["done", "done", "done", "done"]);
+    expect(items[3]!.time).toBe("2027年1月12日 16:00");
+  });
+
+  it("打回一次后发起 Dispute 的结案单：被打回之后是 Resolved，没有 Accepted / Paid out", () => {
+    // seedDisputedAssignment 走的就是这条路径（打回一次后 Worker 发起），
+    // 结案节点前面还有「被打回」。
+    const a = assignmentIn("disputed");
+    a.rejections = [rejection(T_REJECT)];
+
+    const items = assignmentTimeline(a, "en", false, T_RESOLVE);
+
+    expect(items).toHaveLength(5);
+    expect(items.map((item) => item.label)).toEqual([
+      "Grabbed",
+      "Checked in",
+      "Evidence submitted",
+      "Sent back",
+      "Resolved",
+    ]);
+    expect(states(items)).toEqual(["done", "done", "done", "done", "done"]);
+    expect(items[4]!.time).toBe("12 Jan 2027, 4:00 pm");
+  });
+
+  it("第二次打回直接进 Dispute 的结案单：保留转交节点，以 Resolved 收尾", () => {
+    const a = assignmentIn("disputed");
+    a.rejections = [rejection(T_REJECT), rejection(T_ACCEPT)];
+    a.disputedAt = T_ACCEPT;
+
+    const items = assignmentTimeline(a, "en", false, T_RESOLVE);
+
+    expect(items).toHaveLength(6);
+    expect(items.map((item) => item.label)).toEqual([
+      "Grabbed",
+      "Checked in",
+      "Evidence submitted",
+      "Sent back",
+      "Referred to Operator for a decision",
+      "Resolved",
+    ]);
+    expect(states(items)).toEqual([
+      "done",
+      "done",
+      "done",
+      "done",
+      "done",
+      "done",
+    ]);
+    expect(items[5]!.time).toBe("12 Jan 2027, 4:00 pm");
   });
 });
 

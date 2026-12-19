@@ -8,6 +8,7 @@ import {
   afterEach,
   beforeAll,
   beforeEach,
+  describe,
   expect,
   it,
   vi,
@@ -81,6 +82,10 @@ import { PostgresNotifier } from "./postgres-notifier";
 import { DisputeAlreadyExistsError, type DisputeRecord } from "../core/dispute";
 import { disputeStoreContract } from "../core/dispute-contract";
 import { workerBanContract } from "../core/worker-ban-contract";
+import {
+  activeBanFromEvents,
+  type WorkerBanEvent,
+} from "../core/worker-ban-state";
 import { notifierContract } from "../core/notifier-contract";
 import {
   createWarrantyClaims,
@@ -122,7 +127,17 @@ import { loader as categoryNewLoader } from "../routes/operator.categories.new";
 import { describePg, pgTestUrl, truncateAll } from "./test-db";
 import { createPgListener } from "./pg-listener";
 import type { ListenerTimers } from "./pg-listener";
-import { allMaliciousStrings } from "../test/malicious-inputs";
+import {
+  allMaliciousStrings,
+  controlChars,
+  emptyAndLong,
+  nonAsciiLookalikes,
+  fullWidthDigits,
+  nonStrings,
+  protocolAndAt,
+  slashBackslash,
+} from "../test/malicious-inputs";
+import { expireLatestBan } from "../../scripts/dev-expire-ban";
 import {
   PRODUCTION_BANK_ACCOUNT_KEYS,
   testBankAccountKey,
@@ -1014,6 +1029,381 @@ describePg("PostgresRepository 契约", () => {
     repo: new PostgresRepository(pool),
     reset: () => truncateAll(pool),
   }));
+});
+
+// dev-expire-ban.ts（#2073）的 PG 用例：让指定 Worker 当前这条带未来到期日
+// 的 Ban 立刻到期。对只追加的 worker_ban_events（触发器在迁移 0073）做
+// 「读最后一条、判断、追加」，触发器、事务与 advisory lock 的行为只有真实
+// PostgreSQL 对得上。夹具直接用 SQL 建 Worker 与 Ban 事件（不走
+// repo.banWorker：命令层会拒绝「已被 Ban 再 Ban」，夹具要能摆出 CLI 要求的
+// 「最新一条是带未来到期日的 ban」形状）。连测试库的用例只能放在本文件
+// （pg-test-isolation.test.ts 的守卫，#129）；CLI 的输出与退出码在
+// scripts/dev-expire-ban.test.ts 与 dev-expire-ban-cli.test.ts。
+describePg("dev-expire-ban：让指定 Worker 的 Ban 到期（PG，#2073）", () => {
+  let pool: Pool;
+
+  const NOW = new Date("2026-12-18T10:00:00.000Z");
+  const HOUR = 3_600_000;
+  /** 夹具 Worker（号段不与 e2e / 种子共用；truncateAll 每例清库）。 */
+  const WORKER_A = { id: "expire-ban-worker-a", phone: "+64219990001" };
+  const WORKER_B = { id: "expire-ban-worker-b", phone: "+64219990002" };
+  const REQUESTER = { id: "expire-ban-requester", phone: "+64219990003" };
+  const OPERATOR_ID = "expire-ban-operator";
+  const REASON_A = "Repeated no-shows #2073";
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  /** 建账号（最小列：id、phone、role、created_at；seq 等列有默认值）。 */
+  async function seedUser(
+    account: { id: string; phone: string },
+    role: "worker" | "requester" = "worker",
+  ): Promise<void> {
+    await pool.query(
+      "insert into users (id, phone, role, created_at) values ($1, $2, $3, $4)",
+      [account.id, account.phone, role, new Date(NOW.getTime() - 86_400_000)],
+    );
+  }
+
+  /** 追加一条 ban / unban 事件，返回 seq。 */
+  async function seedBanEvent(input: {
+    workerId: string;
+    action?: "ban" | "unban";
+    reason?: string;
+    expiresAt?: Date | null;
+    at: Date;
+  }): Promise<number> {
+    const row = await pool.query<{ seq: string }>(
+      "insert into worker_ban_events (worker_id, action, operator_id, reason, expires_at, at) values ($1, $2, $3, $4, $5, $6) returning seq",
+      [
+        input.workerId,
+        input.action ?? "ban",
+        OPERATOR_ID,
+        input.reason ?? REASON_A,
+        input.expiresAt ?? null,
+        input.at,
+      ],
+    );
+    return Number(row.rows[0]!.seq);
+  }
+
+  /** 读回该 Worker 的全部事件（按 seq 升序），形状同 activeBanFromEvents 入参。 */
+  async function eventsOf(workerId: string): Promise<WorkerBanEvent[]> {
+    const rows = await pool.query<{
+      seq: string;
+      action: string;
+      operator_id: string;
+      reason: string;
+      expires_at: Date | null;
+      at: Date;
+    }>(
+      "select seq, action, operator_id, reason, expires_at, at from worker_ban_events where worker_id = $1 order by seq",
+      [workerId],
+    );
+    return rows.rows.map((row) => ({
+      seq: Number(row.seq),
+      workerId,
+      action: row.action as WorkerBanEvent["action"],
+      operatorId: row.operator_id,
+      reason: row.reason,
+      expiresAt: row.expires_at === null ? null : new Date(row.expires_at),
+      at: new Date(row.at),
+    }));
+  }
+
+  async function eventCount(workerId: string): Promise<number> {
+    const row = await pool.query<{ n: number }>(
+      "select count(*)::int as n from worker_ban_events where worker_id = $1",
+      [workerId],
+    );
+    return row.rows[0]!.n;
+  }
+
+  describe("成功：只追加一条已到期的事件", () => {
+    it("最新一条是带未来到期日的 ban：追加 expires_at 已过去的事件，旧事件一字不动，状态变成未 Ban", async () => {
+      await seedUser(WORKER_A);
+      const firstSeq = await seedBanEvent({
+        workerId: WORKER_A.id,
+        expiresAt: new Date(NOW.getTime() + HOUR),
+        at: new Date(NOW.getTime() - HOUR),
+      });
+
+      const result = await expireLatestBan(pool, WORKER_A.phone, NOW);
+
+      expect(result).toEqual({ ok: true, seq: firstSeq + 1 });
+      const events = await eventsOf(WORKER_A.id);
+      expect(events).toHaveLength(2);
+      // 旧事件不动（只追加，GLOSSARY「Ban」的审计记录）。
+      expect(events[0]).toEqual({
+        seq: firstSeq,
+        workerId: WORKER_A.id,
+        action: "ban",
+        operatorId: OPERATOR_ID,
+        reason: REASON_A,
+        expiresAt: new Date(NOW.getTime() + HOUR),
+        at: new Date(NOW.getTime() - HOUR),
+      });
+      // 新事件照抄 worker / operator / reason，expires_at = now - 1 秒。
+      expect(events[1]).toEqual({
+        seq: firstSeq + 1,
+        workerId: WORKER_A.id,
+        action: "ban",
+        operatorId: OPERATOR_ID,
+        reason: REASON_A,
+        expiresAt: new Date(NOW.getTime() - 1000),
+        at: NOW,
+      });
+      // 到期后按当前时刻判定：不再有生效中的 Ban（Worker 能重新 Grab）。
+      expect(activeBanFromEvents(events, NOW)).toBeNull();
+    });
+
+    it("只碰指定的 Worker：另一个 Worker 的 Ban 不受影响", async () => {
+      await seedUser(WORKER_A);
+      await seedUser(WORKER_B);
+      const expiresB = new Date(NOW.getTime() + 2 * HOUR);
+      await seedBanEvent({
+        workerId: WORKER_A.id,
+        expiresAt: new Date(NOW.getTime() + HOUR),
+        at: new Date(NOW.getTime() - HOUR),
+      });
+      await seedBanEvent({
+        workerId: WORKER_B.id,
+        reason: "Other worker reason",
+        expiresAt: expiresB,
+        at: new Date(NOW.getTime() - HOUR),
+      });
+
+      const result = await expireLatestBan(pool, WORKER_A.phone, NOW);
+
+      expect(result).toEqual({ ok: true, seq: expect.any(Number) });
+      const eventsB = await eventsOf(WORKER_B.id);
+      expect(eventsB).toHaveLength(1);
+      expect(eventsB[0]!.reason).toBe("Other worker reason");
+      const banB = activeBanFromEvents(eventsB, NOW);
+      expect(banB).not.toBeNull();
+      expect(banB!.expiresAt).toEqual(expiresB);
+    });
+  });
+
+  // #2207 代理验收补充：与命令层（banWorker / unbanWorker）用同一把
+  // advisory lock，「读最后一条 → 判断 → 追加」不被插进来。另一个连接先
+  // 拿住锁并在锁内追加 unban：expireLatestBan 必须等锁释放后再读，读到
+  // unban 就拒；不拿锁的实现会读到旧的 ban 并追加
+  it("命令层持有同一把锁时排队：锁内追加的 unban 提交后才读，返回 no_active_expiring_ban、不追加", async () => {
+    await seedUser(WORKER_A);
+    await seedBanEvent({
+      workerId: WORKER_A.id,
+      expiresAt: new Date(NOW.getTime() + HOUR),
+      at: new Date(NOW.getTime() - HOUR),
+    });
+    const holder = await pool.connect();
+    let released = false;
+    try {
+      await holder.query("BEGIN");
+      // 命名空间与实现的 WORKER_BAN_LOCK_NAMESPACE（"BANW"）一致
+      await holder.query(
+        "SELECT pg_advisory_xact_lock($1::int, hashtext($2))",
+        [0x4241_4e57, WORKER_A.id],
+      );
+      await holder.query(
+        "INSERT INTO worker_ban_events (worker_id, action, operator_id, reason, expires_at, at) VALUES ($1, 'unban', $2, 'Lifted early', NULL, $3)",
+        [WORKER_A.id, OPERATOR_ID, NOW],
+      );
+      let settled = false;
+      const pending = expireLatestBan(pool, WORKER_A.phone, NOW).finally(() => {
+        settled = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(settled).toBe(false);
+      await holder.query("COMMIT");
+      released = true;
+
+      expect(await pending).toEqual({
+        ok: false,
+        reason: "no_active_expiring_ban",
+      });
+      const events = await eventsOf(WORKER_A.id);
+      expect(events.map((e) => e.action)).toEqual(["ban", "unban"]);
+    } finally {
+      if (!released) await holder.query("ROLLBACK").catch(() => {});
+      holder.release();
+    }
+  });
+
+  describe("失败：最新事件不是带未来到期日的 ban，报错且不写库", () => {
+    it.each([
+      {
+        // 命令层写的 unban 不带 expires_at，这里故意带上未来的到期日：
+        // 「action 不是 ban」这条检查必须单独挡住这一形状，去掉它（只看
+        // expires_at）这条用例要变红。
+        name: "最新事件是 unban（带了未来的到期日也拒）",
+        seed: () =>
+          seedBanEvent({
+            workerId: WORKER_A.id,
+            action: "unban",
+            expiresAt: new Date(NOW.getTime() + HOUR),
+            at: NOW,
+          }),
+      },
+      {
+        name: "最新事件是不带到期日的 ban",
+        seed: () =>
+          seedBanEvent({ workerId: WORKER_A.id, expiresAt: null, at: NOW }),
+      },
+      {
+        name: "最新事件的 ban 已经到期",
+        seed: () =>
+          seedBanEvent({
+            workerId: WORKER_A.id,
+            expiresAt: new Date(NOW.getTime() - HOUR),
+            at: new Date(NOW.getTime() - 2 * HOUR),
+          }),
+      },
+    ])("$name：返回 no_active_expiring_ban，事件条数不变", async ({ seed }) => {
+      await seedUser(WORKER_A);
+      await seedBanEvent({
+        workerId: WORKER_A.id,
+        expiresAt: new Date(NOW.getTime() + HOUR),
+        at: new Date(NOW.getTime() - HOUR),
+      });
+      await seed();
+
+      const result = await expireLatestBan(pool, WORKER_A.phone, NOW);
+
+      expect(result).toEqual({ ok: false, reason: "no_active_expiring_ban" });
+      expect(await eventCount(WORKER_A.id)).toBe(2);
+      // 最后一条还是夹具里那条（CLI 没有追加自己的事件）。
+      const events = await eventsOf(WORKER_A.id);
+      expect(events.at(-1)!.reason).toBe(REASON_A);
+    });
+  });
+
+  describe("失败：查不到 Worker，报错且不写库", () => {
+    it("手机号未注册：返回 no_worker，不写事件", async () => {
+      await seedUser(WORKER_A);
+
+      await seedBanEvent({
+        workerId: WORKER_A.id,
+        expiresAt: new Date(NOW.getTime() + HOUR),
+        at: new Date(NOW.getTime() - HOUR),
+      });
+
+      const result = await expireLatestBan(pool, "+64219999999", NOW);
+
+      expect(result).toEqual({ ok: false, reason: "no_worker" });
+      // 查全表（#2207 代理验收补充）：库里有一条可到期的 Ban，也不能被动
+      const rows = await pool.query(
+        "select count(*)::int as n from worker_ban_events",
+      );
+      expect(rows.rows[0]!.n).toBe(1);
+    });
+
+    it("手机号是 Requester：返回 no_worker，不写库（Ban 只针对 Worker）", async () => {
+      await seedUser(REQUESTER, "requester");
+
+      const result = await expireLatestBan(pool, REQUESTER.phone, NOW);
+
+      expect(result).toEqual({ ok: false, reason: "no_worker" });
+      const rows = await pool.query(
+        "select count(*)::int as n from worker_ban_events",
+      );
+      expect(rows.rows[0]!.n).toBe(0);
+    });
+  });
+
+  describe("expireLatestBan × 恶意输入用例集", () => {
+    beforeEach(async () => {
+      // 库里有可到期的 Ban：恶意输入也一条不动。
+      await seedUser(WORKER_A);
+      await seedBanEvent({
+        workerId: WORKER_A.id,
+        expiresAt: new Date(NOW.getTime() + HOUR),
+        at: new Date(NOW.getTime() - HOUR),
+      });
+    });
+
+    // 每个类别一个 it.each：一律 invalid_phone，不查库、不写事件。
+    it.each(controlChars)(
+      "$label：返回 invalid_phone，不写库",
+      async ({ value }) => {
+        const result = await expireLatestBan(pool, value, NOW);
+
+        expect(result).toEqual({ ok: false, reason: "invalid_phone" });
+        expect(await eventCount(WORKER_A.id)).toBe(1);
+      },
+    );
+
+    it.each(slashBackslash)(
+      "$label：返回 invalid_phone，不写库",
+      async ({ value }) => {
+        const result = await expireLatestBan(pool, value, NOW);
+
+        expect(result).toEqual({ ok: false, reason: "invalid_phone" });
+        expect(await eventCount(WORKER_A.id)).toBe(1);
+      },
+    );
+
+    it.each(protocolAndAt)(
+      "$label：返回 invalid_phone，不写库",
+      async ({ value }) => {
+        const result = await expireLatestBan(pool, value, NOW);
+
+        expect(result).toEqual({ ok: false, reason: "invalid_phone" });
+        expect(await eventCount(WORKER_A.id)).toBe(1);
+      },
+    );
+
+    // 票面点名的全角数字（#2207 代理验收补充）
+    it.each(fullWidthDigits)(
+      "$label：返回 invalid_phone，不写库",
+      async ({ value }) => {
+        const result = await expireLatestBan(pool, value, NOW);
+
+        expect(result).toEqual({ ok: false, reason: "invalid_phone" });
+        expect(await eventCount(WORKER_A.id)).toBe(1);
+      },
+    );
+
+    it.each(nonAsciiLookalikes)(
+      "$label：返回 invalid_phone，不写库",
+      async ({ value }) => {
+        const result = await expireLatestBan(pool, value, NOW);
+
+        expect(result).toEqual({ ok: false, reason: "invalid_phone" });
+        expect(await eventCount(WORKER_A.id)).toBe(1);
+      },
+    );
+
+    it.each(emptyAndLong)(
+      "$label：返回 invalid_phone，不写库",
+      async ({ value }) => {
+        const result = await expireLatestBan(pool, value, NOW);
+
+        expect(result).toEqual({ ok: false, reason: "invalid_phone" });
+        expect(await eventCount(WORKER_A.id)).toBe(1);
+      },
+    );
+
+    it.each(nonStrings)(
+      "$label：返回 invalid_phone，不抛错，不写库",
+      async ({ value }) => {
+        const result = await expireLatestBan(pool, value, NOW);
+
+        expect(result).toEqual({ ok: false, reason: "invalid_phone" });
+        expect(await eventCount(WORKER_A.id)).toBe(1);
+      },
+    );
+  });
 });
 
 // listAutoGrabsSince 给每天上限与两单间隔的核对用（#1997，#1998 接进
@@ -5724,7 +6114,8 @@ describePg("Job 进入 open 时 NOTIFY（#1107）", () => {
       );
       expect(moved?.status).toBe("withdrawn");
       expect((await repo.getJob(job.id))?.status).toBe("open");
-      await vi.waitFor(() => expect(listener.jobIds).toEqual([job.id]));
+      // 两条都是 job.id：#2191 起 Grab 成功也发一条，回到 open 再发一条
+      await vi.waitFor(() => expect(listener.jobIds).toEqual([job.id, job.id]));
     } finally {
       await listener.stop();
     }
@@ -5784,9 +6175,17 @@ describePg("Job 进入 open 时 NOTIFY（#1107）", () => {
         "open",
         [],
       );
-      await vi.waitFor(() => expect(listener.jobIds).toEqual([openJobRow.id]));
-      expect(listener.jobIds).not.toContain(expiredJob.id);
-      expect(listener.jobIds).not.toContain(cancelledJob.id);
+      // #2191 起 Grab 成功也发一条：expiredJob、cancelledJob 各自的
+      // Grab 信号在列，但转 expired / cancelled 本身不发——各自只出现
+      // 一次（来自 Grab），openJobRow 两条（Grab + 回到 open）
+      await vi.waitFor(() =>
+        expect(listener.jobIds).toEqual([
+          expiredJob.id,
+          cancelledJob.id,
+          openJobRow.id,
+          openJobRow.id,
+        ]),
+      );
     } finally {
       await listener.stop();
     }
@@ -5895,8 +6294,16 @@ describePg("Job 进入 open 时 NOTIFY（#1107）", () => {
         "succeeded",
         secureEntries(anchor.id),
       );
+      // #2191 起 Grab 成功也发一条：grabbedJob、expiredJob 的 Grab 信号
+      // 在列，但前置不符回滚与转 expired 本身不发；settled 只有一条
+      //（重投 false）、anchor 是最后的正面锚点
       await vi.waitFor(() =>
-        expect(listener.jobIds).toEqual([settled.id, anchor.id]),
+        expect(listener.jobIds).toEqual([
+          settled.id,
+          grabbedJob.id,
+          expiredJob.id,
+          anchor.id,
+        ]),
       );
     } finally {
       await listener.stop();
@@ -5906,7 +6313,7 @@ describePg("Job 进入 open 时 NOTIFY（#1107）", () => {
   it("pg_notify 失败只记日志：settle 仍返回 true、Job 照常 open", async () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     // drizzle 的事务走从池里借出的 client，不经过 pool.query：这个
-    // spy 只拦得住 notifyJobOpened 的 pg_notify。
+    // spy 只拦得住 notifyJobListChanged 的 pg_notify。
     const original = pool.query.bind(pool);
     const querySpy = vi.spyOn(pool, "query");
     querySpy.mockImplementation(async (text: unknown, values?: unknown[]) => {
@@ -5926,6 +6333,323 @@ describePg("Job 进入 open 时 NOTIFY（#1107）", () => {
         await repo.settleJobPayment(job.id, "succeeded", secureEntries(job.id)),
       ).toBe(true);
       expect((await repo.getJob(job.id))?.status).toBe("open");
+
+      // 日志只写 jobId 和错误名（完整文案 + 恰一次），pg_notify 恰好
+      // 被拦一次（业务事务的 SQL 没有被这个 spy 拦下）
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      expect(errorSpy).toHaveBeenCalledWith(
+        `notify job_opened failed (jobId=${job.id}): PgNotifyDown`,
+      );
+      const notified = querySpy.mock.calls.filter(
+        (call) => typeof call[0] === "string" && call[0].includes("pg_notify"),
+      );
+      expect(notified).toHaveLength(1);
+    } finally {
+      querySpy.mockRestore();
+      errorSpy.mockRestore();
+    }
+  });
+});
+
+// 抢单列表变化的 NOTIFY（#2191，#1108 拆 1/5）：Grab、取消 / 过期
+// 下架、改价（含 Top-up 涨价）也让抢单列表变化，同一个 channel、
+// payload 仍是 jobId、都在事务提交后发。写失败 / 回滚、以及只写推送
+// 标记这类 status 与价格都没变的写入（调度进程会自己走
+// transitionOpenJobWithEntries 写标记）不发，否则调度进程被自己的
+// 写入再触发一轮。
+describePg("抢单列表变化的 NOTIFY（#2191）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  /** 同上面 #1107 的 describe：另开一条连接 LISTEN，收集 payload。 */
+  async function startListening(): Promise<{
+    jobIds: string[];
+    stop: () => Promise<void>;
+  }> {
+    const client = new Client({ connectionString: pgTestUrl() });
+    const jobIds: string[] = [];
+    client.on("error", () => {});
+    await client.connect();
+    await client.query(`LISTEN ${JOB_OPENED_CHANNEL}`);
+    client.on("notification", (message) => {
+      if (message.channel === JOB_OPENED_CHANNEL) {
+        jobIds.push(message.payload ?? "");
+      }
+    });
+    return { jobIds, stop: () => client.end() };
+  }
+
+  const APPLIED_AT = new Date("2026-01-05T09:00:00.000Z");
+  function topUpEntries(jobId: string): NewLedgerEntry[] {
+    const at = new Date("2026-01-05T08:55:00.000Z");
+    return [
+      {
+        at,
+        from: "REQUESTER:requester-1",
+        to: `SECURED:${jobId}`,
+        amount: 2_000,
+        jobId,
+        memo: "Top-up Secured Amount",
+      },
+      {
+        at,
+        from: "REQUESTER:requester-1",
+        to: "FEE",
+        amount: 106,
+        jobId,
+        memo: "Top-up Service Fee",
+      },
+    ];
+  }
+
+  it("claimJob 成功（Job 被 Grab）提交后发 NOTIFY，payload 是 jobId", async () => {
+    const listener = await startListening();
+    try {
+      const job = await repo.saveJob(openJob("Grab 通知"));
+      const claimed = await repo.claimJob(job.id, "worker-1", GRAB_AT);
+      expect(claimed?.status).toBe("grabbed");
+      await vi.waitFor(() => expect(listener.jobIds).toEqual([job.id]));
+    } finally {
+      await listener.stop();
+    }
+  });
+
+  it("claimJob 抢空（已被抢走）与比价失败回滚都不发 NOTIFY", async () => {
+    const listener = await startListening();
+    try {
+      const job = await repo.saveJob(openJob("抢空不通知"));
+      expect(await repo.claimJob(job.id, "worker-1", GRAB_AT)).toBeDefined();
+      // 抢单冲突：条件 UPDATE 更新 0 行，返回 undefined，不写不通知
+      expect(await repo.claimJob(job.id, "worker-2", GRAB_AT)).toBeUndefined();
+      expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+      // 只有第一笔抢到的 Assignment，失败的抢空没有留下写入
+      expect(
+        (await repo.listAssignments()).filter((a) => a.jobId === job.id),
+      ).toHaveLength(1);
+
+      // 比价失败：GrabRejectedError 在事务内抛错回滚，Job 保持 open、
+      // 没有 Assignment
+      const priceJob = await repo.saveJob(openJob("比价失败不通知"));
+      await expect(
+        repo.claimJob(priceJob.id, "worker-3", GRAB_AT, undefined, 999),
+      ).rejects.toThrow(/price changed/);
+      expect((await repo.getJob(priceJob.id))?.status).toBe("open");
+      expect(
+        (await repo.listAssignments()).filter((a) => a.jobId === priceJob.id),
+      ).toHaveLength(0);
+
+      // 正面锚点：另一张单的 Grab 信号到了，说明上面三步若发过也早该到了
+      const anchor = await repo.saveJob(openJob("抢空对照"));
+      await repo.claimJob(anchor.id, "worker-4", GRAB_AT);
+      await vi.waitFor(() =>
+        expect(listener.jobIds).toEqual([job.id, anchor.id]),
+      );
+    } finally {
+      await listener.stop();
+    }
+  });
+
+  it("transitionOpenJobWithEntries 取消、过期、改价各发一条 NOTIFY", async () => {
+    const listener = await startListening();
+    try {
+      // 取消（open → cancelled，业务侧 app/core/marketplace/jobs.ts）
+      const cancelledJob = await repo.saveJob(openJob("取消通知"));
+      const cancelled = await repo.transitionOpenJobWithEntries(
+        { ...cancelledJob, status: "cancelled" },
+        { status: "open", price: cancelledJob.price },
+        [],
+      );
+      expect(cancelled?.status).toBe("cancelled");
+
+      // 过期下架（open → expired，业务侧 app/core/job-expiry.ts）
+      const expiredJob = await repo.saveJob(openJob("过期通知"));
+      const expired = await repo.transitionOpenJobWithEntries(
+        { ...expiredJob, status: "expired" },
+        { status: "open", price: expiredJob.price },
+        [],
+      );
+      expect(expired?.status).toBe("expired");
+
+      // 改价（status 不变、价格变了，业务侧降价 app/core/marketplace/jobs.ts）
+      const changedJob = await repo.saveJob(openJob("降价通知"));
+      const changed = await repo.transitionOpenJobWithEntries(
+        { ...changedJob, price: changedJob.price - 1_000 },
+        { status: "open", price: changedJob.price },
+        [],
+      );
+      expect(changed?.price).toBe(changedJob.price - 1_000);
+      expect(changed?.status).toBe("open");
+
+      await vi.waitFor(() =>
+        expect(listener.jobIds).toEqual([
+          cancelledJob.id,
+          expiredJob.id,
+          changedJob.id,
+        ]),
+      );
+    } finally {
+      await listener.stop();
+    }
+  });
+
+  it("transitionOpenJobWithEntries 只写推送标记（status 与价格都没变）不发 NOTIFY", async () => {
+    const listener = await startListening();
+    try {
+      // 调度进程的推送规则（app/core/new-job-push-rule.ts）推完就写
+      // 这个标记：发了会被自己的写入再触发一轮扫描
+      const job = await repo.saveJob(openJob("只写标记不通知"));
+      const marked = await repo.transitionOpenJobWithEntries(
+        { ...job, newJobPushedAt: GRAB_AT },
+        { status: "open", price: job.price },
+        [],
+      );
+      expect(marked?.newJobPushedAt).toEqual(GRAB_AT);
+      expect(marked?.status).toBe("open");
+
+      // 正面锚点：同一窗口取消的信号照常到达
+      const anchor = await repo.saveJob(openJob("只写标记对照"));
+      await repo.transitionOpenJobWithEntries(
+        { ...anchor, status: "cancelled" },
+        { status: "open", price: anchor.price },
+        [],
+      );
+      await vi.waitFor(() => expect(listener.jobIds).toEqual([anchor.id]));
+    } finally {
+      await listener.stop();
+    }
+  });
+
+  it("transitionOpenJobWithEntries 条件没命中（返回 undefined）不发 NOTIFY", async () => {
+    const listener = await startListening();
+    try {
+      const job = await repo.saveJob(openJob("条件不符不通知"));
+      // 期望价格与当前不符：条件 UPDATE 更新 0 行，什么都不写
+      expect(
+        await repo.transitionOpenJobWithEntries(
+          { ...job, status: "cancelled" },
+          { status: "open", price: job.price + 500 },
+          [],
+        ),
+      ).toBeUndefined();
+      expect((await repo.getJob(job.id))?.status).toBe("open");
+
+      // 正面锚点：同一窗口取消的信号照常到达
+      const anchor = await repo.saveJob(openJob("条件不符对照"));
+      await repo.transitionOpenJobWithEntries(
+        { ...anchor, status: "cancelled" },
+        { status: "open", price: anchor.price },
+        [],
+      );
+      await vi.waitFor(() => expect(listener.jobIds).toEqual([anchor.id]));
+    } finally {
+      await listener.stop();
+    }
+  });
+
+  it("applyTopUpPriceChange 改价成功提交后发 NOTIFY", async () => {
+    const listener = await startListening();
+    try {
+      const job = await repo.saveJob(openJob("Top-up 涨价通知"));
+      const topUp = await repo.savePendingTopUp({
+        jobId: job.id,
+        kind: "price_change",
+        newPrice: job.price + 2_000,
+        amount: 2_000,
+        fee: 106,
+      });
+      const changed = await repo.applyTopUpPriceChange(
+        topUp.id,
+        { status: "open", price: job.price },
+        topUpEntries(job.id),
+        APPLIED_AT,
+      );
+      expect(changed?.price).toBe(job.price + 2_000);
+      await vi.waitFor(() => expect(listener.jobIds).toEqual([job.id]));
+    } finally {
+      await listener.stop();
+    }
+  });
+
+  it("applyTopUpPriceChange 条件没命中与记账失败回滚都不发 NOTIFY", async () => {
+    const listener = await startListening();
+    try {
+      const job = await repo.saveJob(openJob("Top-up 不通知"));
+      const topUp = await repo.savePendingTopUp({
+        jobId: job.id,
+        kind: "price_change",
+        newPrice: job.price + 2_000,
+        amount: 2_000,
+        fee: 106,
+      });
+      // 条件 UPDATE 没命中（期望价与当前不符）：返回 undefined
+      expect(
+        await repo.applyTopUpPriceChange(
+          topUp.id,
+          { status: "open", price: job.price + 500 },
+          topUpEntries(job.id),
+          APPLIED_AT,
+        ),
+      ).toBeUndefined();
+      // 记账在事务内真实失败（amount 超出 bigint）：整体回滚
+      await expect(
+        repo.applyTopUpPriceChange(
+          topUp.id,
+          { status: "open", price: job.price },
+          [{ ...topUpEntries(job.id)[0], amount: 10_000_000_000_000_000_000 }],
+          APPLIED_AT,
+        ),
+      ).rejects.toThrow(/ledger_entries/);
+      expect((await repo.getJob(job.id))?.price).toBe(job.price);
+      expect((await repo.getTopUp(topUp.id))?.status).toBe("pending");
+
+      // 正面锚点：重试成功（金额合法）的信号到了，说明上面两步若发过也早该到了
+      expect(
+        await repo.applyTopUpPriceChange(
+          topUp.id,
+          { status: "open", price: job.price },
+          topUpEntries(job.id),
+          APPLIED_AT,
+        ),
+      ).toBeDefined();
+      await vi.waitFor(() => expect(listener.jobIds).toEqual([job.id]));
+    } finally {
+      await listener.stop();
+    }
+  });
+
+  it("pg_notify 失败只记日志：claimJob 仍返回 Assignment、Job 照常 grabbed", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    // drizzle 的事务走从池里借出的 client，不经过 pool.query：这个
+    // spy 只拦得住 notifyJobListChanged 的 pg_notify。
+    const original = pool.query.bind(pool);
+    const querySpy = vi.spyOn(pool, "query");
+    querySpy.mockImplementation(async (text: unknown, values?: unknown[]) => {
+      if (typeof text === "string" && text.includes("pg_notify")) {
+        const failure = new Error("pg_notify 不可用");
+        failure.name = "PgNotifyDown";
+        throw failure;
+      }
+      return original(text as string, values as unknown[]);
+    });
+    try {
+      const job = await repo.saveJob(openJob("Grab 通知失败照常"));
+      const claimed = await repo.claimJob(job.id, "worker-1", GRAB_AT);
+      expect(claimed?.status).toBe("grabbed");
+      expect((await repo.getJob(job.id))?.status).toBe("grabbed");
 
       // 日志只写 jobId 和错误名（完整文案 + 恰一次），pg_notify 恰好
       // 被拦一次（业务事务的 SQL 没有被这个 spy 拦下）

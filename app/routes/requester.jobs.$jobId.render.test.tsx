@@ -2929,17 +2929,31 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，en）", () => {
   // #643 / #727：批准时超出累计上限，action 回 409 + variationRejected
   //（不带 conflict）。Assignment 没变，409 重读 loader 后 Variation 卡片
   // 与「拒绝」按钮仍在，Requester 可以改为拒绝。
-  it("批准超出累计上限的 409（variationRejected）：alert 里是 capExceeded 文案，不是冲突文案，「拒绝」按钮仍在（#727）", () => {
+  // #2162：提示挪进待批准卡片（#variation 内、按钮区上方），页面底部的
+  // 共用 alert 不再显示这句。
+  it("批准超出累计上限的 409（variationRejected）：提示在待批准卡片内、文案说明是已批准合计，「拒绝」按钮仍在（#727、#2162）", () => {
     const html = renderDetail(
       PENDING,
       "en",
       { variationRejected: "cumulativeCapExceeded", intent: "approveVariation" },
     );
 
+    // 否定断言之前先确认 #variation 只有一处：待批准卡片（已拒绝卡片
+    // 也带同一个 id，#1534 拆 2/9）。
+    expect(html.match(/id="variation"/g)).toHaveLength(1);
     const alerts = alertTexts(html);
     expect(alerts).toHaveLength(1);
     expect(alerts[0]).toBe(
-      "Approving this variation would take the approved variations above the job price. You can reject it instead.",
+      "Approving this variation would make the total of approved variations, including this one, exceed the job price. You can reject it instead.",
+    );
+    // 渲染测试没有 DOM：切「待批准卡片开标签 → 拒绝表单」这一段，提示在
+    // 段内即证明它在卡片里、按钮区上方；页面底部的共用 alert 切不进来。
+    const card = html.slice(
+      html.indexOf('<div id="variation"'),
+      html.indexOf('value="rejectVariation"'),
+    );
+    expect(card).toContain(
+      "Approving this variation would make the total of approved variations, including this one, exceed the job price.",
     );
     // 页面上没有「状态已变」的冲突文案（actionData 带 conflict 时才会显示）。
     expect(html).not.toContain(
@@ -2947,6 +2961,43 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，en）", () => {
     );
     expect(html).toContain('name="intent" value="rejectVariation"');
     expect(html).toContain(">Reject</button>");
+  });
+
+  // 回落（#2162 decided 选 A）：409 重读 loader 后待批准卡片不再渲染
+  //（Variation 已变 rejected）时，提示落到页面底部共用 alert，不吞掉。
+  it("批准超出累计上限的 409 后卡片不渲染（Variation 已 rejected）：提示回落到共用 alert（#2162）", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "checkedIn",
+        canEdit: false,
+        canCancel: false,
+        variationActionable: false,
+        variation: { amount: 2500, noteText: "Stairs", status: "rejected" },
+      },
+      "en",
+      {
+        variationRejected: "cumulativeCapExceeded",
+        intent: "approveVariation",
+      },
+    );
+
+    // 已拒绝卡片仍带 id="variation"（锚点优先级第二），提示在它后面、
+    // 卡片外面：卡片开标签到 alert 开标签之间只有已拒绝卡片的内容。
+    expect(html.match(/id="variation"/g)).toHaveLength(1);
+    const alerts = alertTexts(html);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toBe(
+      "Approving this variation would make the total of approved variations, including this one, exceed the job price. You can reject it instead.",
+    );
+    const cardStart = html.indexOf('<div id="variation"');
+    const alertStart = html.indexOf('<p role="alert"');
+    expect(cardStart).toBeGreaterThanOrEqual(0);
+    expect(alertStart).toBeGreaterThan(cardStart);
+    expect(html.slice(cardStart, alertStart)).toContain("Rejected");
+    expect(html.slice(cardStart, alertStart)).not.toContain(
+      "Approving this variation",
+    );
   });
 });
 
@@ -3001,7 +3052,7 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，zh-CN）", () => {
     expect(html).toContain(">拒绝</button>");
   });
 
-  it("批准超出累计上限的 409（variationRejected）：alert 里是中文 capExceeded 文案，不是冲突文案，「拒绝」按钮仍在（#727）", () => {
+  it("批准超出累计上限的 409（variationRejected）：提示在待批准卡片内、是中文新文案，「拒绝」按钮仍在（#727、#2162）", () => {
     const html = renderDetail(
       {
         ...DETAIL,
@@ -3016,10 +3067,20 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，zh-CN）", () => {
       { variationRejected: "cumulativeCapExceeded", intent: "approveVariation" },
     );
 
+    // 否定断言之前先确认 #variation 只有一处（待批准卡片）。
+    expect(html.match(/id="variation"/g)).toHaveLength(1);
     const alerts = alertTexts(html);
     expect(alerts).toHaveLength(1);
     expect(alerts[0]).toBe(
-      "批准后已批准的 Variation 累计金额会超过这单的价格，无法批准，可以选择拒绝。",
+      "已批准的 Variation 加上这笔的合计会超过这单的价格，无法批准，可以选择拒绝。",
+    );
+    // 同 en：切「待批准卡片开标签 → 拒绝表单」这一段证明提示在卡片里。
+    const card = html.slice(
+      html.indexOf('<div id="variation"'),
+      html.indexOf('value="rejectVariation"'),
+    );
+    expect(card).toContain(
+      "已批准的 Variation 加上这笔的合计会超过这单的价格，无法批准，可以选择拒绝。",
     );
     expect(html).not.toContain("这条 Variation 已无法在这里回应");
     expect(html).toContain('name="intent" value="rejectVariation"');

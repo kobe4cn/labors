@@ -1192,6 +1192,98 @@ describe("/requester/jobs/:jobId loader：重新发布（#637）", () => {
     expect(data.abandonedAfterStart).toEqual({ processing: false });
   });
 
+  // #2161：开工后放弃的单，旧记录上可能还挂着待批准 Variation——路由
+  // 按 abandonedAt 筛掉旧记录后，loader 不下发验收区 / Variation / 评分，
+  // accept / rate / approveVariation 都按冲突处理，旧记录与账本、网关
+  // 不受影响（#903 验收时转到 #634 的后续）。
+  it("开工后放弃（旧记录挂着待批准 Variation）：loader 不下发验收 / Variation / 评分，accept / rate / approveVariation 均 409", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedPendingVariation(marketplace);
+    // 推到 Time Window 开始后 1 分钟（时钟起点 2027-01-10T08:00Z，
+    // start 2027-01-11T20:00Z，写法同上面的用例）。Variation 在
+    // start−1h 提出，此刻只过 61 分钟，不会因满 2 小时被视为 rejected。
+    workerRouteState.clock!.advance(36 * HOUR_MS + 60_000);
+    const abandoned = await marketplace.abandon("worker-1", assignment.id);
+    // 前提：Job 已过期、只剩一条已放弃的记录（grab / abandon 返回的是
+    // 快照，回库重读核对，见 :796 注释）。
+    expect((await workerRouteState.repo!.getJob(job.id))?.status).toBe(
+      "expired",
+    );
+    expect(await assignmentStatus(abandoned.id)).toBe("withdrawn");
+    const before = await workerRouteState.repo!.getAssignment(abandoned.id);
+    expect(before?.abandonedAt).toBeInstanceOf(Date);
+    const ledgerBefore = (await jobLedger(job.id)).length;
+    const chargesBefore = workerRouteState.gateway!.charges.length;
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      status: string;
+      acceptance: unknown;
+      variation: unknown;
+      variationIndex: number | null;
+      pendingVariationFeeCents: number | null;
+      myRating: number | null;
+      variationActionable: boolean;
+      canRate: boolean;
+    };
+    expect(data.status).toBe("expired");
+    expect(data.acceptance).toBeNull();
+    expect(data.variation).toBeNull();
+    expect(data.variationIndex).toBeNull();
+    expect(data.pendingVariationFeeCents).toBeNull();
+    expect(data.myRating).toBeNull();
+    expect(data.variationActionable).toBe(false);
+    expect(data.canRate).toBe(false);
+
+    // 没有在用 Assignment：accept 按「单不在待验收」409，rate 带合法
+    // 分数（否则先被 400 拦下）、approveVariation 不带 variationIndex。
+    const acceptResult = (await requesterJobDetail.action(
+      acceptActionArgs(job.id, { Cookie: cookie }),
+    )) as { data: { conflict: boolean }; init: ResponseInit };
+    expect(acceptResult.init.status).toBe(409);
+    expect(acceptResult.data).toEqual({ conflict: true });
+
+    const rateResult = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "rate", score: "4" },
+        { Cookie: cookie },
+      ),
+    )) as unknown as {
+      data: { conflict: boolean; intent?: string };
+      init: ResponseInit;
+    };
+    expect(rateResult.init.status).toBe(409);
+    expect(rateResult.data).toEqual({ conflict: true, intent: "rate" });
+
+    const approveResult = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "approveVariation" },
+        { Cookie: cookie },
+      ),
+    )) as unknown as {
+      data: { conflict: boolean; intent?: string };
+      init: ResponseInit;
+    };
+    expect(approveResult.init.status).toBe(409);
+    expect(approveResult.data).toEqual({
+      conflict: true,
+      intent: "approveVariation",
+    });
+
+    // 三次调用都停在 409 门：旧记录（含待批准的 Variation）原样保留，
+    // 账本与网关收支不动（seedOpenJob 没账本，按前后条数比）。
+    const after = await workerRouteState.repo!.getAssignment(abandoned.id);
+    expect(after?.status).toBe(before?.status);
+    expect(after?.abandonedAt).toEqual(before?.abandonedAt);
+    expect(after?.variations).toEqual(before?.variations);
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+    expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+  });
+
   it("恰好在 timeWindow.start 时刻放弃：abandonedAfterStart 为 true（边界含等号）", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     await seedWorkerRouteUsers(workerRouteState.repo!);
@@ -6394,6 +6486,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
     );
     expect(overwritten).toBeDefined();
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const chargesBefore = workerRouteState.gateway!.charges.length;
     const ledgerBefore = (await jobLedger(job.id)).length;
 
     const result = (await requesterJobDetail.action(
@@ -6411,7 +6504,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
     expect(JSON.stringify(result.data)).not.toContain(
       new VariationRejectedError("cumulativeCapExceeded").message,
     );
-    expect(workerRouteState.gateway!.charges).toEqual([]);
+    expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
     expect(topUpIntentCount()).toBe(0);
     expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
     // Variation 保持原状：前一条仍 approved、本笔仍 pending，Assignment 仍 checkedIn。
@@ -6423,6 +6516,68 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
     ]);
   });
 
+  // 累计上限不计 rejected（variationCapExceeded 只数 status !== "rejected"，
+  // app/core/variation.ts）：前面有一条单独看就超过 Job 价格的 rejected
+  // 大额 Variation，本笔 pending 不超限，照常批准（#2162）。
+  it("前面有 rejected 的大额 Variation（不计入累计上限）：本笔 pending 照常批准（302、变 approved、网关扣本笔）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedPendingVariation(marketplace);
+    // rejected 一条 12001（单独看就超过 Job 价格 12000）：若上限把它计入，
+    // 本笔 2500 必然被判超限、批准 409，本用例就会红。
+    const pending = assignment.variations[assignment.variations.length - 1];
+    const overwritten = await workerRouteState.repo!.transitionAssignment(
+      {
+        ...assignment,
+        variations: [
+          {
+            amount: 12001,
+            status: "rejected",
+            note: { text: "Extra movers", lang: "en" },
+            proposedAt: pending.proposedAt,
+            respondedAt: pending.proposedAt,
+          },
+          ...assignment.variations.slice(-1),
+        ],
+      },
+      preconditionOf("checkedIn", assignment),
+    );
+    expect(overwritten).toBeDefined();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const chargesBefore = workerRouteState.gateway!.charges.length;
+    const ledgerBefore = (await jobLedger(job.id)).length;
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "approveVariation" },
+        { Cookie: cookie },
+      ),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    const response = result as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(`/requester/jobs/${job.id}`);
+    expect(await latestVariationStatus(assignment.id)).toBe("approved");
+    // 只按本笔扣款：2500 + 追加 Service Fee 125（general-repair 快照
+    // 500bps+30 只收比例部分），网关一笔 2625。
+    expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore + 1);
+    expect(workerRouteState.gateway!.charges.at(-1)).toEqual({
+      requesterId: "requester-1",
+      amount: 2625,
+    });
+    expect(await jobLedger(job.id)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ memo: "Variation", amount: 2500 }),
+        expect.objectContaining({
+          memo: "Variation Service Fee",
+          amount: 125,
+        }),
+      ]),
+    );
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore + 2);
+  });
+
   // 只映射 cumulativeCapExceeded：VariationRejectedError 的另一个码是提出
   // 时的拒绝码，批准走不到——mock 仓库在 Core 的 approveVariation 读
   // Assignment 时抛出，确认路由不会把它也当成超限。
@@ -6430,6 +6585,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const { job, assignment } = await seedPendingVariation(marketplace);
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const chargesBefore = workerRouteState.gateway!.charges.length;
     const ledgerBefore = (await jobLedger(job.id)).length;
     vi.spyOn(workerRouteState.repo!, "getAssignment").mockRejectedValueOnce(
       new VariationRejectedError("englishVersionUnavailable"),
@@ -6445,7 +6601,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
 
     expect(caught).toBeInstanceOf(VariationRejectedError);
     expect(caught).toMatchObject({ code: "englishVersionUnavailable" });
-    expect(workerRouteState.gateway!.charges).toEqual([]);
+    expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
     expect(topUpIntentCount()).toBe(0);
     expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
     expect(await latestVariationStatus(assignment.id)).toBe("pending");
@@ -6473,6 +6629,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
     const { job, assignment } = await seedPendingVariation(marketplace);
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
     workerRouteState.paymentAvailable = false;
+    const chargesBefore = workerRouteState.gateway!.charges.length;
     const ledgerBefore = (await jobLedger(job.id)).length;
 
     const caught = await catchThrown(() =>
@@ -6485,7 +6642,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(503);
     expect(await latestVariationStatus(assignment.id)).toBe("pending");
-    expect(workerRouteState.gateway!.charges).toEqual([]);
+    expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
     expect(topUpIntentCount()).toBe(0);
     expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
   });
