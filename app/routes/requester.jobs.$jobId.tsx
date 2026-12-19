@@ -54,7 +54,10 @@ import type { Route } from "./+types/requester.jobs.$jobId";
 
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
-import { isTopUpAlreadyPendingError } from "../core/marketplace";
+import {
+  isTopUpAlreadyPaidError,
+  isTopUpAlreadyPendingError,
+} from "../core/marketplace";
 import type {
   Assignment,
   GeoFix,
@@ -909,13 +912,16 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     cancelRefundCents,
     paymentAvailable: isPaymentGatewayAvailable(),
     // 待补付（#2124）：id 拼付款页链接、newPrice 显示到账后生效的新价格；
-    // 非 open 不查、不下发（null 时页面不渲染区块）。
+    // 非 open 不查、不下发（null 时页面不渲染区块）。stale 是补付期间
+    // 降过价（#2154）：按现价 + 差额已不等于 newPrice 判定（口径与付款
+    // 页相同），页面不再给付款链接，只给放弃。
     pendingTopUp:
       pendingPriceChangeTopUp === null
         ? null
         : {
             id: pendingPriceChangeTopUp.id,
             newPrice: pendingPriceChangeTopUp.newPrice,
+            stale: priceChangeTopUpStale(job, pendingPriceChangeTopUp),
           },
     refund,
     postGrabCancel,
@@ -955,12 +961,13 @@ export function meta({ loaderData }: Route.MetaArgs) {
 /** action 认识的 intent（#394，#590 加 rate，#601 加 approveVariation /
  * rejectVariation，#431 拆 1/2 加 escalate，#739 加 markWorker /
  * unmarkWorker，#768 加 reject，#1542 加 raiseWarrantyClaim，#1583 加
- * confirmWarrantyRepair，#1414 加 hide）：必填——缺失（null）或未知
- * 都 400。验收的 POST
+ * confirmWarrantyRepair，#1414 加 hide，#2294 加 abandonTopUp）：必填——
+ * 缺失（null）或未知都 400。验收的 POST
  * 由 useSubmit({ intent: "accept" }) 显式发出。 */
 const KNOWN_INTENTS = new Set([
   "accept",
   "changePrice",
+  "abandonTopUp",
   "cancel",
   "hide",
   "rate",
@@ -999,6 +1006,22 @@ function priceErrorData(
 /** 改价 / 取消 / 隐藏撞上状态变化的 409（不回显 Core 的英文 message）。 */
 function editConflictData(intent: "changePrice" | "cancel" | "hide") {
   return data({ conflict: true, intent }, { status: 409 });
+}
+
+/** 补付撞上状态变化的 409（#2294）：带机器码，页面显示对应的一行提示。 */
+function topUpErrorData(error: "abandonFailed" | "abandonFirst") {
+  return data({ topUpError: error }, { status: 409 });
+}
+
+/** 补付期间降过价（#2154 代理验收补充）：差额按「加价时的旧价 →
+ * newPrice」算，现价 + 差额已不等于 newPrice，付完会被 confirmTopUp
+ * 全额退回、白扣一次。不必问网关，直接按不能付处理。判定式与付款页
+ * loaderTopUp（requester.jobs.$jobId.pay.tsx）相同，两处一起改。 */
+function priceChangeTopUpStale(
+  job: Pick<Job, "price">,
+  topUp: Extract<TopUp, { kind: "price_change" }>,
+): boolean {
+  return job.price + topUp.amount !== topUp.newPrice;
 }
 
 /** 取消确认块的金额是按页面加载时的阶段算的（#784 审查）：提交时阶段
@@ -1195,7 +1218,17 @@ export async function action({ request, params }: Route.ActionArgs) {
       // 付款，不是 500。Core 记 Top-up、建 PI 之外什么都不写（topUpId 是
       // 构造函数带上的那一笔），直接跳转即可；放在状态码映射与重读核对
       // 之前——此时 Job 还是 open，落到下面的核对会被原样抛成 500。
+      // 但那一笔补付期间降过价（#2154）时付款页不下发表单，跳过去只会
+      // 看到「已失效」：改回 409 提示先放弃，放弃后可再加价。
       if (isTopUpAlreadyPendingError(error)) {
+        const pending = await repo.getTopUp(error.topUpId);
+        if (
+          pending !== undefined &&
+          pending.kind === "price_change" &&
+          priceChangeTopUpStale(job, pending)
+        ) {
+          return topUpErrorData("abandonFirst");
+        }
         return redirect(
           `/requester/jobs/${params.jobId}/pay?topUp=${encodeURIComponent(error.topUpId)}`,
         );
@@ -1223,6 +1256,36 @@ export async function action({ request, params }: Route.ActionArgs) {
       const latest = await repo.getJob(job.id);
       if (latest !== undefined && latest.status !== "open") {
         return editConflictData("changePrice");
+      }
+      throw error;
+    }
+  }
+  if (intent === "abandonTopUp") {
+    // 放弃补付（#2294，ADR 0018）：取消 PI、Top-up 转 void，价格与账本
+    // 都不动；成功回本页，「待补付」消失，放弃后可再加价。归属与角色
+    // 门在命令层（Worker / Operator 403、别人的单由上面的归属门 404）。
+    try {
+      await commands.abandonTopUp(job.id, { onBehalfOf });
+      return redirect(`/requester/jobs/${params.jobId}`);
+    } catch (error) {
+      // PI 已扣款成功（Requester 正在付款的竞态）：取消不了、不得作废，
+      // Top-up 留 pending 由 confirmTopUp 兜底——409 回一行提示，不跳转、
+      //「待补付」仍在。放在通用错误处理之前（同 hide：按 name 判断，
+      // 不用 instanceof，路由测试 vi.resetModules 后两边类身份不一致）。
+      if (isTopUpAlreadyPaidError(error)) {
+        return topUpErrorData("abandonFailed");
+      }
+      // 其余错误（重复提交、已 void / applied 的竞态，以及角色 403 /
+      // 归属 404 的 data 对象）不能一律吞掉：重读 pending——已经没有了
+      // 说明别处已把这笔处理完（幂等成功），302 回本页；还在就原样抛
+      //（网关故障冒 500 但数据没动，403 / 404 也在这里上抛）。
+      const topUps = await repo.getTopUpsByJobIds([job.id]);
+      const stillPending = (topUps.get(job.id) ?? []).some(
+        (candidate) =>
+          candidate.kind === "price_change" && candidate.status === "pending",
+      );
+      if (!stillPending) {
+        return redirect(`/requester/jobs/${params.jobId}`);
       }
       throw error;
     }
@@ -1884,6 +1947,8 @@ export default function RequesterJobDetailPage() {
   const navigation = useNavigation();
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [cancelOpen, setCancelOpen] = useState(false);
+  // 放弃补付的确认（#2294）：涉及资金流向的不可逆操作，同样二次确认。
+  const [abandonOpen, setAbandonOpen] = useState(false);
   // 提交期间禁用改价与取消（#24 的并发双扣已由 #1491 / #2041 修掉：
   // 加价只记待补付、PI 按幂等键建，重复提交不再各扣一次）：
   // ConfirmDialog 没有 pending 属性，在弹窗外先禁用触发按钮。
@@ -2075,6 +2140,11 @@ export default function RequesterJobDetailPage() {
       ? t(lang, "requester.jobDetail.variation.capExceeded")
       : undefined;
   const claimConflict = claimConflictReason(actionData);
+  // 放弃补付的 409 提示（#2294）：机器码 → 区块内一行文案（渲染处取键）。
+  const topUpError =
+    actionData !== undefined && "topUpError" in actionData
+      ? actionData.topUpError
+      : undefined;
   let conflictText: string | undefined = undefined;
   if (actionData !== undefined && "conflict" in actionData) {
     if (!("intent" in actionData)) {
@@ -2314,14 +2384,65 @@ export default function RequesterJobDetailPage() {
                 </span>
                 <Money cents={pendingTopUp.newPrice} lang={lang} />
               </div>
-              <div className="mt-2">
+              {/* 补付期间降过价（#2154）：付了也会被 confirmTopUp 全额退
+                 回，不给付款链接，只给放弃。 */}
+              {pendingTopUp.stale && (
+                <p className="mt-2 text-muted-foreground">
+                  {t(lang, "requester.jobDetail.topUp.stale")}
+                </p>
+              )}
+              {/* 409 的提示（放弃失败 / 先放弃再改价）：待补付仍在，放进
+                  区块内对着按钮看。 */}
+              {topUpError !== undefined && (
+                <p role="alert" className="mt-2 text-destructive">
+                  {t(
+                    lang,
+                    topUpError === "abandonFailed"
+                      ? "requester.jobDetail.topUp.abandonFailed"
+                      : "requester.jobDetail.topUp.abandonFirst",
+                  )}
+                </p>
+              )}
+              <div className="mt-2 flex flex-wrap gap-3">
+                {!pendingTopUp.stale && (
+                  <Button
+                    as="link"
+                    to={`/requester/jobs/${jobId}/pay?topUp=${encodeURIComponent(pendingTopUp.id)}`}
+                  >
+                    {t(lang, "requester.jobDetail.topUp.payLink")}
+                  </Button>
+                )}
                 <Button
-                  as="link"
-                  to={`/requester/jobs/${jobId}/pay?topUp=${encodeURIComponent(pendingTopUp.id)}`}
+                  variant="destructive"
+                  disabled={busy}
+                  onClick={() => setAbandonOpen(true)}
                 >
-                  {t(lang, "requester.jobDetail.topUp.payLink")}
+                  {t(lang, "requester.jobDetail.topUp.abandon")}
                 </Button>
               </div>
+              {/* 涉及资金的确认（MASTER.md 第 7 节：写明金额与对象）——
+                  还没扣款，正文写明是取消待补付的付款、价格保持现价；
+                  POST 用 useSubmit 提交到本路由（同上面取消工单的写法）。 */}
+              <ConfirmDialog
+                open={abandonOpen}
+                onOpenChange={setAbandonOpen}
+                tone="destructive"
+                title={t(
+                  lang,
+                  "requester.jobDetail.topUp.abandonConfirmTitle",
+                )}
+                confirmLabel={t(lang, "requester.jobDetail.topUp.abandon")}
+                cancelLabel={t(lang, "common.ui.cancel")}
+                onConfirm={() => {
+                  const formData = new FormData();
+                  formData.set("intent", "abandonTopUp");
+                  submit(formData, { method: "post", action: "." });
+                }}
+              >
+                <p>
+                  {t(lang, "requester.jobDetail.topUp.abandonConfirmBody")}
+                </p>
+              </ConfirmDialog>
             </div>
           )}
           {/* 已批准的追加金额与追加 Service Fee（#602）：在明细下方手写两行
