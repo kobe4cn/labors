@@ -3653,7 +3653,8 @@ test.describe.serial("主链路", () => {
     await expectPaymentMethodPageForbidden(
       workerPage!,
       "/requester/organizations",
-    );    // #2178：注册页同样 403（页面与 .data）。
+    );
+    // #2178：注册页同样 403（页面与 .data）。
     await expectPaymentMethodPageForbidden(
       workerPage!,
       "/requester/organizations/new",
@@ -5545,7 +5546,8 @@ test.describe.serial("主链路", () => {
     if (page.url().includes("/login")) {
       await login(page, "+64210000005", "/operator/categories");
     }
-    await expectPaymentMethodPageForbidden(page, "/requester/organizations");    // #2178：注册页同样 403（页面与 .data）。
+    await expectPaymentMethodPageForbidden(page, "/requester/organizations");
+    // #2178：注册页同样 403（页面与 .data）。
     await expectPaymentMethodPageForbidden(
       page,
       "/requester/organizations/new",
