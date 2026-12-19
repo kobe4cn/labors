@@ -16,6 +16,7 @@ import type {
 import { createPgListener } from "../db/pg-listener";
 import {
   CHANGE_FRAME,
+  EVICTED_RETRY_FRAME,
   CONNECTED_FRAME,
   HEARTBEAT_FRAME,
   HEARTBEAT_MS,
@@ -244,7 +245,7 @@ describe("createJobListHub（#2192）", () => {
     controller.abort();
   });
 
-  it("request.signal abort：流结束、登记回到 0、心跳定时器被清，之后 advance / broadcast 也不抛错", async () => {
+  it("request.signal abort：流直接结束（读到的第一个结果就是 done，不写 retry 帧）、登记回到 0、心跳定时器被清，之后 advance / broadcast 也不抛错", async () => {
     const t = setup();
     const { controller, reader } = await open(t.hub, "worker-1");
     expect(t.hub.connectionCount()).toBe(1);
@@ -261,12 +262,22 @@ describe("createJobListHub（#2192）", () => {
     }).not.toThrow();
   });
 
-  it("流 cancel()：登记回到 0、心跳定时器被清", async () => {
+  it("流 cancel()：不写任何帧（没有 retry 帧）、登记回到 0、心跳定时器被清", async () => {
     const t = setup();
     const { controller, reader } = await open(t.hub, "worker-1");
     expect(t.hub.connectionCount()).toBe(1);
 
-    await reader.cancel("下游不要了");
+    // cancel 后 reader 读不到帧，改为盯住 enqueue：清理路径一帧都不写。
+    const enqueue = vi.spyOn(
+      ReadableStreamDefaultController.prototype,
+      "enqueue",
+    );
+    try {
+      await reader.cancel("下游不要了");
+      expect(enqueue).not.toHaveBeenCalled();
+    } finally {
+      enqueue.mockRestore();
+    }
 
     expect(t.hub.connectionCount()).toBe(0);
     expect(t.timerCount()).toBe(0);
@@ -412,6 +423,9 @@ describe(`每用户最多 ${MAX_CONNECTIONS_PER_USER} 条 SSE 连接（#2193）`
 
     const d = await open(t.hub, "worker-1");
 
+    // 被挤掉的 a 先收到完整的 retry 帧（浏览器隔 60 秒才重连，#2251），再结束。
+    expect(await nextFrame(a.reader)).toBe("retry: 60000\n\n");
+    expect(EVICTED_RETRY_FRAME).toBe("retry: 60000\n\n");
     await expectEnded(a.reader);
     expect(t.hub.connectionCount("worker-1")).toBe(3);
     expect(t.hub.connectionCount("worker-2")).toBe(1);
@@ -419,6 +433,8 @@ describe(`每用户最多 ${MAX_CONNECTIONS_PER_USER} 条 SSE 连接（#2193）`
     // a 的心跳被清：仍是 4 个（b、c、d、other），不是 5 个。
     expect(t.timerCount()).toBe(4);
 
+    // 没被挤掉的（同用户的 b、c、新连接 d，别的用户）都还活着，且读到的
+    // 下一帧就是变化帧：帧按入队顺序送达，说明它们没有被排进 retry 帧。
     t.hub.broadcast();
     for (const live of [b, c, d, other]) {
       expect(await nextFrame(live.reader)).toBe(CHANGE_FRAME);
@@ -426,6 +442,7 @@ describe(`每用户最多 ${MAX_CONNECTIONS_PER_USER} 条 SSE 连接（#2193）`
 
     // 再开第 5 条：按登记先后关下一条最旧的（b），不是随便一条。
     const e = await open(t.hub, "worker-1");
+    expect(await nextFrame(b.reader)).toBe(EVICTED_RETRY_FRAME);
     await expectEnded(b.reader);
     expect(t.hub.connectionCount("worker-1")).toBe(3);
     t.hub.broadcast();
@@ -450,7 +467,7 @@ describe(`每用户最多 ${MAX_CONNECTIONS_PER_USER} 条 SSE 连接（#2193）`
 });
 
 describe("实例退出（#2193）", () => {
-  it("退出处理只在第一次建 LISTEN 时注册一次；调用后关闭所有 SSE 流、stop LISTEN、登记与心跳回到 0", async () => {
+  it("退出处理只在第一次建 LISTEN 时注册一次；调用后关闭所有 SSE 流（直接结束，不写 retry 帧）、stop LISTEN、登记与心跳回到 0", async () => {
     const t = setup();
     const conns = [
       await open(t.hub, "worker-1"),
