@@ -343,8 +343,8 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.variation.capExceeded":
     "已批准的 Variation 加上这笔的合计会超过这单的价格，无法批准，可以选择拒绝。",
   // Dispute 裁决状态卡（#824）：三种状态的文案。带金额的两条用前后缀键
-  // 拼（t 不支持插值）；全退要写明平台服务费不退（#22 决定 1A），三条都
-  // 注明裁决为终局（GLOSSARY「Dispute」）。
+  // 拼（t 不支持插值）；全退和拆分都写明平台服务费不退（ADR 0004：Grab
+  // 之后一律不退），三条都注明裁决为终局（GLOSSARY「Dispute」）。
   "requester.jobDetail.dispute.title": "Dispute 裁决",
   "requester.jobDetail.dispute.awaitingOperator": "等待运营裁决",
   "requester.jobDetail.dispute.reworkOrdered": "已要求工人返工",
@@ -354,7 +354,7 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.dispute.resolved.refundRequesterSuffix":
     "，平台服务费不退）。",
   "requester.jobDetail.dispute.resolved.splitPrefix": "按比例拆分（退给你 ",
-  "requester.jobDetail.dispute.resolved.splitSuffix": "）。",
+  "requester.jobDetail.dispute.resolved.splitSuffix": "，平台服务费不退）。",
   "requester.jobDetail.dispute.final": "裁决为终局",
   // Rework 后 Worker 再交证据时，验收区里「确认」之外的另一个操作。
   "requester.jobDetail.dispute.escalate": "交运营终裁",
