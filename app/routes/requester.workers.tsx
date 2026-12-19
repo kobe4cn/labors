@@ -1,15 +1,20 @@
 // Requester 的 Favorite / Block 名单页（#2260，#1479 拆 2/4）：只读查看。
 // 每个标记一行：类型、标记时间、这位 Worker 给本人做过的最近一张 Job 的
-// 标题（链到详情页）。不显示 Worker 的姓名、电话（ADR 0013），loader 数据
-// 里也不下发 workerId（#739）——行只按它最近那张 Job 来认。查不到 Job 的
-// 标记（例如在 Organization 名下的 Job 上标的）照样一行，标题处显示固定
-// 文案、不带链接（#1479 的 decided 评论）；owner 只取会话用户本人，
-// Organization 名下的标记留给 #2263。导航入口由 #2262 接上。
+// 标题（链到详情页）。最近一张按个人 Job（requesterId 是本人）与本人发布
+// 的 Organization Job（requesterId 是本人所属的 Organization 且
+// publishedBy 是本人，#2263）合起来取最新；成员关系每次现查（ADR 0007），
+// 被移出后这类 Job 随之不算。不显示 Worker 的姓名、电话（ADR 0013），
+// loader 数据里也不下发 workerId（#739）——行只按它最近那张 Job 来认。
+// 查不到 Job 的标记（例如在别的 Member 发布的 Job 上标的）照样一行，
+// 标题处显示固定文案、不带链接（#1479 的 decided 评论）。导航入口由
+// #2262 接上。
 // 撤销（#2307，#2261 拆 3b）：有 jobId 的行带一个只提交 jobId 的表单，
 // action 按这张 Job 在用的 Assignment 找 Worker 再撤销，表单不提交
-// workerId（#739），夹带的也忽略；Organization 名下的 Job 按 404（留给
-// #2263）；接单的人没被本人标记、或他的最近 Job 已不是这张时按页面过期
-// 409，不撤到页面上没看到的 Worker 头上（#1479 的 decided 评论）。查库次数固定：标记一次、最近 Job 一次，不随标记数与全表数据量
+// workerId（#739），夹带的也忽略；不是本人的 Job（别人的个人单、其他
+// Member 发布的 Org Job、已被移出 Organization）按 404；接单的人没被
+// 本人标记、或他的最近 Job 已不是这张时按页面过期 409，不撤到页面上
+// 没看到的 Worker 头上（#1479 的 decided 评论）。查库次数固定：标记
+// 一次、所属 Organization 一次、最近 Job 一次，不随标记数与全表数据量
 // 增长；每次请求现查，不缓存（多实例）。布局 loader 与本页 loader 并行
 // 执行，.data 请求直达本页 loader，所以角色门禁在本模块里自己做。
 import {
@@ -61,13 +66,17 @@ export function workerMarkRowKey(row: WorkerMarkRow, index: number): string {
 
 export async function loader({ request }: Route.LoaderArgs) {
   const user = await requireRole(request, "requester");
-  const marks = await commandsFor(
-    user,
-    getServerMarketplace(),
-  ).listWorkerMarks();
-  const latestJobs = await getServerRepository().listLatestJobsForWorkers(
+  const repo = getServerRepository();
+  // 标记与本人当前所属的 Organization 并行取（#2263）：Org Job 的可见性
+  // 按此刻的成员关系算（ADR 0007），多实例不缓存。
+  const [marks, orgs] = await Promise.all([
+    commandsFor(user, getServerMarketplace()).listWorkerMarks(),
+    repo.listOrganizationsForUser(user.id),
+  ]);
+  const latestJobs = await repo.listLatestJobsForWorkers(
     user.id,
     marks.map((mark) => mark.workerId),
+    orgs.map((org) => org.id),
   );
   const lang = await getLang(request, { user });
   // 仓库按 workerId 排序；页面按标记时间倒序（新的在前），排好后再按
@@ -109,7 +118,13 @@ export async function action({ request }: Route.ActionArgs) {
     throw data(null, { status: 404 });
   }
   const access = await loadRequesterJobAccess(repo, user, jobId);
-  if (access === undefined || access.onBehalfOf !== undefined) {
+  // Organization 名下的单只放行本人发布的（#2263）：其他 Member 发布的
+  // 按与「不存在的 id」同一个 404；个人 Job（onBehalfOf undefined）不看
+  // publishedBy，别误判。
+  if (
+    access === undefined ||
+    (access.onBehalfOf !== undefined && access.job.publishedBy !== user.id)
+  ) {
     throw data(null, { status: 404 });
   }
   const assignment = access.assignments.find(
@@ -121,7 +136,14 @@ export async function action({ request }: Route.ActionArgs) {
   const workerId = assignment.workerId;
   const commands = commandsFor(user, getServerMarketplace());
   const marks = await commands.listWorkerMarks();
-  const latest = await repo.listLatestJobsForWorkers(user.id, [workerId]);
+  // 「最近 Job 已不是这张」的判定要带全部所属 Organization（#2263）：
+  // 只传这张 Job 的 orgId 会漏判别的 Organization 里更新的 Job。
+  const orgs = await repo.listOrganizationsForUser(user.id);
+  const latest = await repo.listLatestJobsForWorkers(
+    user.id,
+    [workerId],
+    orgs.map((org) => org.id),
+  );
   if (
     !marks.some((mark) => mark.workerId === workerId) ||
     latest.get(workerId)?.jobId !== jobId

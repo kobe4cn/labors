@@ -2472,6 +2472,70 @@ describePg("listLatestJobsForWorkers 查库次数（PG 专属，#2259）", () =>
       query.mockRestore();
     }
   });
+
+  // #2263：带 orgIds（本人发布的 Organization Job 也算）仍是一条
+  // DISTINCT ON 查询，形状不合法的 orgId 不进 SQL。
+  it("带 orgIds 仍是 1 条 SQL，不合法的 orgId 不进 SQL（#2263）", async () => {
+    const at = (hhmm: string) => new Date(`2026-01-05T${hhmm}:00.000Z`);
+    const ORG_ID = "a4b3c2d1-e5f6-4a7b-8c9d-0e1f2a3b4c5d";
+    const saveJob = (
+      n: number,
+      requesterId: string,
+      startHour: number,
+      publishedBy?: string,
+    ) =>
+      repo.saveJob({
+        requesterId,
+        ...(publishedBy === undefined ? {} : { publishedBy }),
+        title: `最近一张 ${n}`,
+        description: { text: "d", lang: "en" },
+        price: 10_000,
+        timeWindow: {
+          start: new Date(`2026-01-05T${String(startHour).padStart(2, "0")}:00:00.000Z`),
+          end: new Date(`2026-01-05T${String(startHour + 1).padStart(2, "0")}:00:00.000Z`),
+        },
+        status: "open",
+        publishedAt: new Date("2026-01-01T08:00:00.000Z"),
+      });
+    const personal = await saveJob(1, "requester-1", 9);
+    const orgJob = await saveJob(2, ORG_ID, 13, "requester-1");
+    expect(await repo.claimJob(personal.id, "worker-1", at("08:00"))).toBeDefined();
+    expect(await repo.claimJob(orgJob.id, "worker-1", at("08:20"))).toBeDefined();
+
+    const query = vi.spyOn(pool, "query");
+    try {
+      // orgIds 里混着形状不合法的：过滤后照常查，Org Job 是最近一张。
+      const latest = await repo.listLatestJobsForWorkers(
+        "requester-1",
+        ["worker-1"],
+        [ORG_ID, "worker-1\n", ""],
+      );
+      expect(latest.get("worker-1")).toEqual({
+        jobId: orgJob.id,
+        title: "最近一张 2",
+        grabbedAt: at("08:20"),
+      });
+      expect(query).toHaveBeenCalledTimes(1);
+      // 形状不合法的 orgId 没进 SQL 文本或参数。
+      for (const call of query.mock.calls) {
+        expect(JSON.stringify(call)).not.toContain("worker-1\n");
+      }
+
+      // orgIds 滤完为空：只按个人 Job 查，Org Job 不算，仍 1 条 SQL。
+      expect(
+        await repo.listLatestJobsForWorkers("requester-1", ["worker-1"], [
+          "worker-1\n",
+        ]),
+      ).toEqual(
+        new Map([
+          ["worker-1", { jobId: personal.id, title: "最近一张 1", grabbedAt: at("08:00") }],
+        ]),
+      );
+      expect(query).toHaveBeenCalledTimes(2);
+    } finally {
+      query.mockRestore();
+    }
+  });
 });
 
 // listJobOpenPhases 给自动抢单规则一次查出多张 Job 的开放阶段用

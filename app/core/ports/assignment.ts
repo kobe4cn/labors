@@ -393,17 +393,23 @@ export interface AssignmentRepository {
   ): Promise<Array<{ jobId: string; workerId: string }>>;
   /**
    * 一次查出这些 Worker 给这位 owner 做过的最近一张 Job（#2259，
-   * Requester 的 Favorite / Block 名单页用）：只认
-   * assignments.requesterId = ownerId 且 abandonedAt 无值的 Assignment，
-   * Job 状态不限；同一 Worker 有多条时按 grabbedAt 倒序取第一条，
-   * 同刻按后 Grab 的（PG 的 seq 大者）打平。放弃的那条必须排除，否则
-   * 名单页按 jobId 撤销标记时会撤到别的 Worker 的 Job。没有 Job 的
-   * Worker 不进结果（Map 里没有这个键）。一条查询、查库次数不随数据量
-   * 增长（#1101）。
+   * Requester 的 Favorite / Block 名单页用）：只认 abandonedAt 无值且
+   * 属于这位 owner 的 Assignment——个人 Job（requesterId = ownerId），
+   * 或 owner 在 Organization 名下发布的 Job（#2263：requesterId ∈
+   * orgIds 且 job.publishedBy = ownerId）；Job 状态不限。同一 Worker
+   * 有多条时按 grabbedAt 倒序取第一条，同刻按后 Grab 的（PG 的 seq
+   * 大者）打平。放弃的那条必须排除，否则名单页按 jobId 撤销标记时会
+   * 撤到别的 Worker 的 Job。orgIds 是 owner 当前所属的 Organization
+   * 的 id，由调用方按成员关系现查传入（ADR 0007：成员关系每次实时查，
+   * 仓库不查成员表，被移出后调用方传入的列表就不含该 Organization，
+   * 名下的 Job 随之不算）；为空或不含某个 Organization 时该
+   * Organization 的 Job 一律不算。没有 Job 的 Worker 不进结果（Map 里
+   * 没有这个键）。一条查询、查库次数不随数据量增长（#1101）。
    */
   listLatestJobsForWorkers(
     ownerId: string,
     workerIds: readonly string[],
+    orgIds?: readonly string[],
   ): Promise<Map<string, { jobId: string; title: string; grabbedAt: Date }>>;
   /**
    * 清掉这批 Assignment 的两组定位（#462 定位保存期限）：Check-in 的

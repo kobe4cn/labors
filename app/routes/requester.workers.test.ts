@@ -4,14 +4,18 @@
 // 2. 名单：每个标记一行（类型、标记时间、最近那张 Job 的标题链到
 //    /requester/jobs/<jobId>），新标的在前；查不到 Job 的标记照样一行，
 //    标题处显示「没有可显示的 Job」、不带链接；没有标记时显示空状态。
-//    loader 数据里不出现 workerId（ADR 0013、#739）。
-// 3. 查库次数固定：1 条与 5 条标记时，listRequesterMarks 与
-//    listLatestJobsForWorkers 都只调一次。
+//    最近那张也算本人发布的 Organization Job（requesterId 是本人所属的
+//    Organization 且 publishedBy 是本人，#2263）；别的 Member 发布的、
+//    本人已被移出的都不算。loader 数据里不出现 workerId（ADR 0013、
+//    #739）。
+// 3. 查库次数固定：1 条与 5 条标记时，listRequesterMarks、
+//    listOrganizationsForUser 与 listLatestJobsForWorkers 都只调一次。
 // 4. 撤销 action（#2307，#2261 拆 3b）：表单只带 jobId，服务端按这张 Job
 //    在用的 Assignment 找 Worker 再撤销（夹带的 workerId 被忽略）；非法 /
-//    别人的 / Organization 名下的 jobId 404，没有在用的 Assignment 409，
-//    页面过期（接单的人没被标记或最近 Job 已不是这张）409，均不改标记；
-//    跨站 POST 与非 Requester 角色 403。
+//    别人的 / 本人无权撤销的 Organization 名下的 jobId（其他 Member
+//    发布、已被移出，#2263）404，没有在用的 Assignment 409，页面过期
+//    （接单的人没被标记或最近 Job 已不是这张）409，均不改标记；跨站
+//    POST 与非 Requester 角色 403。
 import { createElement, type ComponentType } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
@@ -238,6 +242,113 @@ describe("/requester/workers：名单", () => {
     ]);
   });
 
+  // #2263：本人发布的 Organization Job（requesterId 是本人所属的
+  // Organization、publishedBy 是本人）也算最近那张，和个人 Job 一样
+  // 显示标题、链接与撤销按钮。
+  it("本人发布的 Organization Job：这一行显示该 Job 标题、链到详情页并带撤销按钮（#2263）", async () => {
+    await seedActors();
+    const repo = workerRouteState.repo!;
+    const org = await seedOrganization(repo);
+    const orgJob = await seedOpenJob(repo, undefined, {
+      requesterId: org.id,
+      publishedBy: "requester-1",
+    });
+    await repo.claimJob(orgJob.id, "worker-1", new Date("2027-01-10T09:00:00Z"));
+    await markAt("worker-1", "favorite", "2027-01-12T01:00:00Z");
+    const cookie = await requesterCookie();
+
+    const data = await route.loader(loaderArgs({ Cookie: cookie }));
+
+    expect(data.rows).toEqual([
+      {
+        kind: "favorite",
+        markedAt: expect.any(String),
+        jobId: orgJob.id,
+        title: "Garden tidy-up",
+      },
+    ]);
+    const rows = bodyRows(renderPage(data));
+    expect(rows).toHaveLength(1);
+    expect(rows[0][2].links).toEqual([
+      { href: `/requester/jobs/${orgJob.id}`, text: "Garden tidy-up" },
+    ]);
+    expect(rows[0][3].text).toBe("Remove");
+  });
+
+  it("Organization 名下但其他 Member 发布的 Job：显示「没有可显示的 Job」、没有撤销按钮（#2263）", async () => {
+    await seedActors();
+    const repo = workerRouteState.repo!;
+    await repo.createUser({
+      id: "requester-2",
+      phone: "+64210000006",
+      role: "requester",
+    });
+    const org = await seedOrganization(repo);
+    const orgJob = await seedOpenJob(repo, undefined, {
+      requesterId: org.id,
+      publishedBy: "requester-2",
+    });
+    await repo.claimJob(orgJob.id, "worker-1", new Date("2027-01-10T09:00:00Z"));
+    await markAt("worker-1", "favorite", "2027-01-12T01:00:00Z");
+    const cookie = await requesterCookie();
+
+    const data = await route.loader(loaderArgs({ Cookie: cookie }));
+
+    expect(data.rows).toEqual([{ kind: "favorite", markedAt: expect.any(String) }]);
+    const rows = bodyRows(renderPage(data));
+    expect(rows).toHaveLength(1);
+    expect(rows[0][2].text).toBe("No job to show");
+    expect(rows[0][2].links).toEqual([]);
+    expect(rows[0][3].text).toBe("");
+  });
+
+  it("被移出 Organization 后：本人发布的 Org Job 不再显示，标记保留、没有撤销按钮（#2263）", async () => {
+    await seedActors();
+    const repo = workerRouteState.repo!;
+    const org = await seedOrganization(repo);
+    // requester-1 是 seedOrganization 里的唯一 admin：先加第二个 admin，
+    // 否则 removeOrganizationMember 按 lastAdmin 拒绝。
+    await repo.createUser({
+      id: "requester-3",
+      phone: "+64210000007",
+      role: "requester",
+    });
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: "requester-3",
+      role: "admin",
+    });
+    const orgJob = await seedOpenJob(repo, undefined, {
+      requesterId: org.id,
+      publishedBy: "requester-1",
+    });
+    await repo.claimJob(orgJob.id, "worker-1", new Date("2027-01-10T09:00:00Z"));
+    await markAt("worker-1", "favorite", "2027-01-12T01:00:00Z");
+    const cookie = await requesterCookie();
+    // 前提：还是成员时这一行显示该 Org Job。
+    const before = await route.loader(loaderArgs({ Cookie: cookie }));
+    expect(before.rows).toEqual([
+      {
+        kind: "favorite",
+        markedAt: expect.any(String),
+        jobId: orgJob.id,
+        title: "Garden tidy-up",
+      },
+    ]);
+
+    expect(await repo.removeOrganizationMember(org.id, "requester-1")).toBe(
+      "removed",
+    );
+    const after = await route.loader(loaderArgs({ Cookie: cookie }));
+
+    expect(after.rows).toEqual([{ kind: "favorite", markedAt: expect.any(String) }]);
+    const rows = bodyRows(renderPage(after));
+    expect(rows).toHaveLength(1);
+    expect(rows[0][2].text).toBe("No job to show");
+    expect(rows[0][2].links).toEqual([]);
+    expect(rows[0][3].text).toBe("");
+  });
+
   it("标记时间按界面语言在服务端格式化（NZ 时区）", async () => {
     await seedActors();
     await markAt("worker-1", "favorite", "2027-01-12T01:00:00Z");
@@ -391,7 +502,7 @@ describe("/requester/workers：名单行的 React key", () => {
 });
 
 describe("/requester/workers：查库次数固定", () => {
-  it("1 条与 5 条标记时，listRequesterMarks 与 listLatestJobsForWorkers 都只调一次", async () => {
+  it("1 条与 5 条标记时，listRequesterMarks、listOrganizationsForUser 与 listLatestJobsForWorkers 都只调一次", async () => {
     await seedActors();
     const repo = workerRouteState.repo!;
     const cookie = await requesterCookie();
@@ -410,9 +521,12 @@ describe("/requester/workers：查库次数固定", () => {
         await seedJobDoneBy(id, i + 1, `Extra job ${i}`);
       }
 
-      const spies = ["listRequesterMarks", "listLatestJobsForWorkers"].map(
-        (name) =>
-          vi.spyOn(repo as unknown as Record<string, () => unknown>, name),
+      const spies = [
+        "listRequesterMarks",
+        "listOrganizationsForUser",
+        "listLatestJobsForWorkers",
+      ].map((name) =>
+        vi.spyOn(repo as unknown as Record<string, () => unknown>, name),
       );
       try {
         const data = await route.loader(loaderArgs({ Cookie: cookie }));
@@ -640,12 +754,18 @@ describe("/requester/workers action：按 jobId 撤销标记", () => {
       expect(await marksSnapshot()).toEqual({ "worker-1": "block" });
     });
 
-    it("本人是 Member 的 Organization 名下的 Job（留给 #2263）", async () => {
+    it("Organization 名下但其他 Member 发布的 Job：404，标记不变（#2263）", async () => {
       await seedActors();
       const repo = workerRouteState.repo!;
+      await repo.createUser({
+        id: "requester-2",
+        phone: "+64210000006",
+        role: "requester",
+      });
       const org = await seedOrganization(repo);
       const orgJob = await seedOpenJob(repo, undefined, {
         requesterId: org.id,
+        publishedBy: "requester-2",
       });
       await repo.claimJob(orgJob.id, "worker-1", new Date("2027-01-10T09:00:00Z"));
       await markAt("worker-1", "block", "2027-01-12T01:00:00Z");
@@ -662,6 +782,72 @@ describe("/requester/workers action：按 jobId 撤销标记", () => {
       expect(statusOf(caught)).toBe(404);
       expect(await marksSnapshot()).toEqual({ "worker-1": "block" });
     });
+
+    it("Organization 名下、本人发布但已被移出：404，标记不变（#2263）", async () => {
+      await seedActors();
+      const repo = workerRouteState.repo!;
+      const org = await seedOrganization(repo);
+      // requester-1 是 seedOrganization 里的唯一 admin：先加第二个 admin，
+      // 否则 removeOrganizationMember 按 lastAdmin 拒绝。
+      await repo.createUser({
+        id: "requester-3",
+        phone: "+64210000007",
+        role: "requester",
+      });
+      await repo.addOrganizationMember({
+        orgId: org.id,
+        userId: "requester-3",
+        role: "admin",
+      });
+      const orgJob = await seedOpenJob(repo, undefined, {
+        requesterId: org.id,
+        publishedBy: "requester-1",
+      });
+      await repo.claimJob(orgJob.id, "worker-1", new Date("2027-01-10T09:00:00Z"));
+      await markAt("worker-1", "block", "2027-01-12T01:00:00Z");
+      const cookie = await requesterCookie();
+      expect(await repo.removeOrganizationMember(org.id, "requester-1")).toBe(
+        "removed",
+      );
+
+      const caught = await catchThrown(() =>
+        route.action(
+          actionArgs(new URLSearchParams({ jobId: orgJob.id }), {
+            Cookie: cookie,
+          }),
+        ),
+      );
+
+      expect(statusOf(caught)).toBe(404);
+      expect(await marksSnapshot()).toEqual({ "worker-1": "block" });
+    });
+  });
+
+  it("本人发布的 Organization 名下的 Job：撤销成功 302，标记被删（#2263）", async () => {
+    await seedActors();
+    const repo = workerRouteState.repo!;
+    const org = await seedOrganization(repo);
+    const orgJob = await seedOpenJob(repo, undefined, {
+      requesterId: org.id,
+      publishedBy: "requester-1",
+    });
+    await repo.claimJob(orgJob.id, "worker-1", new Date("2027-01-10T09:00:00Z"));
+    await markAt("worker-1", "block", "2027-01-12T01:00:00Z");
+    const cookie = await requesterCookie();
+
+    const result = await route.action(
+      actionArgs(new URLSearchParams({ jobId: orgJob.id }), { Cookie: cookie }),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    expect((result as Response).status).toBe(302);
+    expect((result as Response).headers.get("Location")).toBe(
+      "/requester/workers",
+    );
+    expect(await marksSnapshot()).toEqual({});
+    // 名单页这一行随之消失。
+    const data = await route.loader(loaderArgs({ Cookie: cookie }));
+    expect(data.rows).toEqual([]);
   });
 
   it("这张 Job 没有在用的 Assignment：409，标记不变", async () => {
@@ -732,6 +918,44 @@ describe("/requester/workers action：按 jobId 撤销标记", () => {
     );
 
     expect(statusOf(result)).toBe(409);
+    expect(await marksSnapshot()).toEqual({ "worker-1": "block" });
+  });
+
+  it("页面过期（Organization Job）：最近一张已是另一个 Organization 里更新的那张，用旧 jobId 提交 409，标记不变（#2263）", async () => {
+    await seedActors();
+    const repo = workerRouteState.repo!;
+    // 同一个 requester-1 在两个 Organization 里发布的 Org Job：409 判定
+    // 要带全部所属 orgId，只传旧 Job 的 orgId 会漏判 org2 里更新的那张。
+    const org1 = await seedOrganization(repo, "Org One Ltd");
+    const org2 = await seedOrganization(repo, "Org Two Ltd");
+    const older = await seedOpenJob(repo, undefined, {
+      requesterId: org1.id,
+      publishedBy: "requester-1",
+      content: { title: "Fence repair", text: "Mow the lawn", lang: "en" },
+    });
+    const newer = await seedOpenJob(repo, undefined, {
+      requesterId: org2.id,
+      publishedBy: "requester-1",
+      slot: 1,
+    });
+    await repo.claimJob(older.id, "worker-1", new Date("2027-01-10T09:00:00Z"));
+    await repo.claimJob(newer.id, "worker-1", new Date("2027-01-11T09:00:00Z"));
+    await markAt("worker-1", "block", "2027-01-12T01:00:00Z");
+    const cookie = await requesterCookie();
+    // 前提：worker-1 的最近一张是 org2 里后接的那张。
+    const latest = await repo.listLatestJobsForWorkers(
+      "requester-1",
+      ["worker-1"],
+      [org1.id, org2.id],
+    );
+    expect(latest.get("worker-1")?.jobId).toBe(newer.id);
+
+    const result = await route.action(
+      actionArgs(new URLSearchParams({ jobId: older.id }), { Cookie: cookie }),
+    );
+
+    expect(statusOf(result)).toBe(409);
+    expect((result as { data?: unknown }).data).toEqual({ conflict: true });
     expect(await marksSnapshot()).toEqual({ "worker-1": "block" });
   });
 
