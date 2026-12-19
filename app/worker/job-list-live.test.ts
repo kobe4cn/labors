@@ -234,7 +234,6 @@ describe("createJobListLive", () => {
   });
 
   it("stop：关 EventSource、清防抖定时器、移除 visibilitychange 监听", () => {
-    const revalidate = vi.fn();
     const deps = createDeps({
       createEventSource: (url) => new FakeEventSource(url),
     });
@@ -242,16 +241,22 @@ describe("createJobListLive", () => {
     live.start();
     const source = FakeEventSource.constructed[0];
 
+    // stop 前先确认 visibilitychange 监听确实生效过，后面「不再触发」才有区分度。
+    deps.document.setVisibility("visible");
+    deps.document.emit("visibilitychange");
+    expect(deps.revalidate).toHaveBeenCalledTimes(1);
+
+    // 防抖定时器挂起中 stop：定时器必须被清掉，否则窗口过后仍会重新加载。
     source.emit("message");
     live.stop();
 
     expect(source.closeCount).toBe(1);
     vi.advanceTimersByTime(DEBOUNCE_MS * 5);
-    expect(revalidate).toHaveBeenCalledTimes(0);
+    expect(deps.revalidate).toHaveBeenCalledTimes(1);
 
     deps.document.setVisibility("visible");
     deps.document.emit("visibilitychange");
-    expect(revalidate).toHaveBeenCalledTimes(0);
+    expect(deps.revalidate).toHaveBeenCalledTimes(1);
   });
 
   it("常量锁定：变化信号防抖 1 秒（1 秒内多个信号只重新加载一次）", () => {
