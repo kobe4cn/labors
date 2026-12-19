@@ -3684,6 +3684,143 @@ test.describe.serial("主链路", () => {
     await cancelE2eJob("requester-1", job.id);
   });
 
+  // 付款页 ?topUp= 的付款权限（#2352，#2172 拆 2/4，ADR 0010）：本场自建
+  // Organization（requester-1 唯一 admin + 一个普通 Member）。Price
+  // Change 补付 $120 → $150，新总额 = 150 + general-repair 的 5% + $0.30
+  // = NZ$157.80（15780 分）：没被授予额度、额度 15779 的 Member 页面与
+  // .data 都 404（和其他门禁同一个 404）；额度 15780 的 Member、admin
+  // 200。补付期间降过价（stale）时，admin 看到「已不能付款」，无额度
+  // Member 仍是 404，不能从 stale 提示探出补付存在。Variation 补付不加
+  // 额度门禁，无额度 Member 也能打开。网关 0 次调用（e2e 进程外的服务端
+  // 网关看不到）由 app/routes/requester.jobs.$jobId.pay.test.ts 覆盖。
+  test("付款页 ?topUp=：无额度或额度不够的 Member 打开 Price Change 补付 404，额度足够与 admin 200，Variation 任何 Member 可开（#2352）", async ({
+    browser,
+  }) => {
+    const memberPhone = "+64210002352";
+    await repo.createUser({
+      phone: memberPhone,
+      role: "requester",
+      displayName: "E2E Top-up Member",
+    });
+    const member = (await repo.getUserByPhone(memberPhone))!;
+    const organization = await seedE2eOrganization("E2E Top-up Permission Ltd");
+    await repo.addOrganizationMember({
+      orgId: organization.id,
+      userId: member.id,
+      role: "member",
+    });
+    const setLimit = (limit: number | null) =>
+      repo.setOrganizationMemberPaymentLimit(
+        organization.id,
+        member.id,
+        limit === null ? null : assertCents(limit),
+      );
+
+    const job = await publishE2eJob(organization.id, "E2E org top-up job");
+    const topUp = await repo.savePendingTopUp({
+      jobId: job.id,
+      kind: "price_change",
+      newPrice: assertCents(15000),
+      amount: assertCents(3000),
+      fee: assertCents(150),
+    });
+    await repo.setTopUpPaymentIntent(topUp.id, `pi_e2etopupperm${Date.now()}`);
+    const variationJob = await publishE2eJob(
+      organization.id,
+      "E2E org variation top-up job",
+    );
+    // 专门的 Worker 来 Grab：用例结束时取消这张单，不能在 worker-1 的
+    // 「我的工单」里留下取消的 Assignment（后面 #300 断言「已完成」为空）。
+    const grabber = await repo.createUser({
+      phone: "+64210023521",
+      role: "worker",
+    });
+    const assignment = await grab(grabber.id, variationJob.id);
+    const variationTopUp = await repo.savePendingTopUp({
+      jobId: variationJob.id,
+      kind: "variation",
+      assignmentId: assignment.id,
+      variationIndex: 0,
+      amount: assertCents(2000),
+      fee: assertCents(100),
+    });
+    await repo.setTopUpPaymentIntent(
+      variationTopUp.id,
+      `pi_e2etopuppermvar${Date.now()}`,
+    );
+
+    const priceChangeQuery = `topUp=${topUp.id}`;
+    const expectStatus = async (
+      p: Page,
+      jobId: string,
+      query: string,
+      status: 200 | 404,
+    ) => {
+      const response = await p.goto(`/requester/jobs/${jobId}/pay?${query}`);
+      expect(response?.status(), query).toBe(status);
+      await expect(
+        p.getByRole("heading", {
+          name: status === 404 ? "Page not found" : "Pay the top-up",
+        }),
+      ).toBeVisible();
+      const dataResponse = await p.request.get(
+        `/requester/jobs/${jobId}/pay.data?${query}`,
+        { maxRedirects: 0 },
+      );
+      expect(dataResponse.status(), `.data ${query}`).toBe(status);
+    };
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const memberPage = await context.newPage();
+    try {
+      await login(memberPage, memberPhone, "/requester/jobs");
+
+      // 没被授予额度：Price Change 404；Variation 200，差额两行照常。
+      await setLimit(null);
+      await expectStatus(memberPage, job.id, priceChangeQuery, 404);
+      await expectStatus(
+        memberPage,
+        variationJob.id,
+        `topUp=${variationTopUp.id}`,
+        200,
+      );
+      await expect(
+        memberPage.getByText("Top-up amount", { exact: true }).locator(".."),
+      ).toContainText("NZ$20.00");
+
+      // 额度差 1 分（15779）：404；恰好等于新总额（15780）：200。
+      await setLimit(15779);
+      await expectStatus(memberPage, job.id, priceChangeQuery, 404);
+      await setLimit(15780);
+      await expectStatus(memberPage, job.id, priceChangeQuery, 200);
+      await expect(
+        memberPage.getByText("Top-up amount", { exact: true }).locator(".."),
+      ).toContainText("NZ$30.00");
+
+      // admin（requester-1）不限额：200。
+      await expectStatus(requesterPage!, job.id, priceChangeQuery, 200);
+
+      // 补付期间降价到 NZ$110（stale）：admin 看到「已不能付款」；无额度
+      // Member 仍是 404。
+      await changeE2eJobPrice(organization.id, job.id, 11000);
+      expect((await repo.getTopUp(topUp.id))?.status).toBe("pending");
+      await expectStatus(requesterPage!, job.id, priceChangeQuery, 200);
+      await expect(
+        requesterPage!.getByText("This top-up can no longer be paid"),
+      ).toBeVisible();
+      await setLimit(null);
+      await expectStatus(memberPage, job.id, priceChangeQuery, 404);
+    } finally {
+      await context.close();
+    }
+
+    // Organization 单的 requesterId 是组织 id（Core 命令按它校验归属）。
+    await cancelE2eJob(organization.id, job.id);
+    await cancelE2eJob(organization.id, variationJob.id);
+  });
+
   // 详情页待补付（#2124，#1988 拆 2/3，ADR 0018）：UI 加价走不到 pending
   // Top-up（生产构建不连 Stripe，加价被网关开关拦下，见上一条 #2123），
   // 夹具直写库造 pending Top-up 并补写 intent。pending 时价格明细仍是旧
