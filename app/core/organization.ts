@@ -284,6 +284,18 @@ export interface Organizations {
     userId: string,
   ): Promise<OrganizationMember | undefined>;
   /**
+   * 管理员读成员名单（#2179）：每个成员一行，连同仓库里的用户资料
+   *（手机号与显示名）一起带回。只有管理员能调——非成员、普通 Member、
+   * 不存在的 org 一律 OrganizationAdminRequiredError（命令层映射 403，
+   * 不区分不存在与无权）。成员行每次实时查（ADR 0007），身份一次批量
+   * 取回，查库次数固定、不随成员数增长。仓库保证成员行的 userId 都
+   * 指向已注册用户，查不到对应用户的行不返回（不构造残缺行）。
+   */
+  listMembers(
+    actor: User,
+    orgId: string,
+  ): Promise<{ member: OrganizationMember; user: User }[]>;
+  /**
    * 实时读 Organization 已保存的付款方式（#1125，ADR 0010）：命令层以
    * Organization 名义发布 Job 时离线扣款用。每次查库、不缓存（多实例）；
    * 还没绑定（或 Organization 不存在）时返回 undefined。只给命令层用，
@@ -694,6 +706,18 @@ export function createOrganizations(deps: OrganizationsDeps): Organizations {
 
     async getMember(orgId, userId) {
       return repo.getOrganizationMember(orgId, userId);
+    },
+
+    async listMembers(actor, orgId) {
+      await requireAdmin(actor, orgId);
+      const members = await repo.listOrganizationMembers(orgId);
+      // 身份一次批量取回（打款页同一份 getUsersByIds 约定）：不逐个
+      // getUser，查库次数不随成员数增长。
+      const users = await repo.getUsersByIds(members.map((m) => m.userId));
+      return members.flatMap((member) => {
+        const user = users.get(member.userId);
+        return user === undefined ? [] : [{ member, user }];
+      });
     },
 
     // #1125（ADR 0010）：只读库里的绑定（paymentMethod 两列都有值才带，
