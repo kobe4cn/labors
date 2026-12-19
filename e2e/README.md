@@ -45,8 +45,8 @@ CI 和沙箱不需要 docker / MinIO。
 不要把请求体打进断言输出。
 
 Stripe 退款（#1573）：run.ts 用 `routeStripeRefunds(apiStub)` 给桩注册 `POST /v1/refunds`，
-按请求体回一笔成功退款。服务进程收款开关关着，唯一的 Stripe 请求是运营端「登记网关外
-退款」按退款号的查询（#2197：`STRIPE_API_BASE` 指向桩，`getRefund` 发
+按请求体回一笔成功退款。服务进程收款开关关着，现有 e2e 里服务进程唯一的 Stripe 请求是运营端「登记网关外
+退款」按退款号的查询（webhook 触发的退款、付款方式 detach 不看收款开关，但现有 e2e 走不到；#2197：`STRIPE_API_BASE` 指向桩，`getRefund` 发
 `GET /v1/refunds/<id>`；桩上这笔退款由 spec 经控制路由 `POST /__stub/stripe-refunds`
 登记，未登记的退款号回 404 resource_missing）。退款发放本身仍由测试进程的
 `advanceRefunds()`（`e2e/support/db.ts`，Stripe 网关指向桩）推进到期规则时发出，场景在

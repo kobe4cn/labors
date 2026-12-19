@@ -274,11 +274,7 @@ describe("外部服务桩：按退款号查单笔（#2197）", () => {
     amount: number;
     status: string;
   }): Promise<Response> {
-    return request(
-      "POST",
-      "/__stub/stripe-refunds",
-      JSON.stringify(refund),
-    );
+    return request("POST", "/__stub/stripe-refunds", JSON.stringify(refund));
   }
 
   it("登记后 GET /v1/refunds/<id> 回 Stripe 形状的退款对象：字段照登记的原样", async () => {
@@ -327,6 +323,22 @@ describe("外部服务桩：按退款号查单笔（#2197）", () => {
     expect(stub.requests).toEqual(["/v1/refunds/re_e2e_reg_3"]);
   });
 
+  it("按号查单笔只接 GET；注册了 routeStripeRefunds 时未登记的号仍回 404，POST 带号的路径不被接住（#2236 代理验收补充）", async () => {
+    routeStripeRefunds(stub);
+    const missing = await request("GET", "/v1/refunds/re_e2e_unregistered");
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toEqual({
+      error: { type: "invalid_request_error", code: "resource_missing" },
+    });
+    // POST 带号的路径不是按号查单笔，也不是整段 /v1/refunds：照旧 503
+    const posted = await request(
+      "POST",
+      "/v1/refunds/re_e2e_unregistered",
+      JSON.stringify({ amount: 100 }),
+    );
+    expect(posted.status).toBe(503);
+  });
+
   it("请求体缺字段或类型不对回 400，不登记", async () => {
     const bad = await registerRefund({
       id: "re_e2e_reg_4",
@@ -335,15 +347,9 @@ describe("外部服务桩：按退款号查单笔（#2197）", () => {
       status: "",
     });
     expect(bad.status).toBe(400);
-    const broken = await request(
-      "POST",
-      "/__stub/stripe-refunds",
-      "not json",
-    );
+    const broken = await request("POST", "/__stub/stripe-refunds", "not json");
     expect(broken.status).toBe(400);
-    expect(
-      (await request("GET", "/v1/refunds/re_e2e_reg_4")).status,
-    ).toBe(404);
+    expect((await request("GET", "/v1/refunds/re_e2e_reg_4")).status).toBe(404);
   });
 });
 

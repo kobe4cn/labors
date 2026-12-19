@@ -174,9 +174,7 @@ test("退款登记入口场景：财务 Operator 从详情页入口登记站外�
     "test-results/refund-registration-2197-confirm-desktop-en.png",
   );
   const stubBeforeConfirm = await stubRequests();
-  await dialog
-    .getByRole("button", { name: "Confirm registration" })
-    .click();
+  await dialog.getByRole("button", { name: "Confirm registration" }).click();
 
   // Scenario 6：登记成功——成功提示出现（role="status"，页面另有 info
   // 提示也是 status，按文案过滤），表单卡收起，工单价格那条分录从待登记
@@ -189,13 +187,11 @@ test("退款登记入口场景：财务 Operator 从详情页入口登记站外�
   await expect(
     page.getByRole("heading", { name: "Register an external refund" }),
   ).toHaveCount(0);
-  await expect(page.getByRole("row").filter({ hasText: "Job price" })).toHaveCount(
-    0,
-  );
-  await entryRow(page, "Service Fee");
   await expect(
-    page.getByText("No refund entries to register"),
+    page.getByRole("row").filter({ hasText: "Job price" }),
   ).toHaveCount(0);
+  await entryRow(page, "Service Fee");
+  await expect(page.getByText("No refund entries to register")).toHaveCount(0);
   await fullPageScreenshot(
     page,
     "test-results/refund-registration-2197-registered-desktop-en.png",

@@ -134,8 +134,12 @@ function parseStubbedRefund(body: string): StubbedStripeRefund | undefined {
   if (typeof payload !== "object" || payload === null) {
     return undefined;
   }
-  const { id, payment_intent: paymentIntent, amount, status } =
-    payload as Record<string, unknown>;
+  const {
+    id,
+    payment_intent: paymentIntent,
+    amount,
+    status,
+  } = payload as Record<string, unknown>;
   if (
     typeof id !== "string" ||
     id === "" ||
@@ -156,9 +160,10 @@ function parseStubbedRefund(body: string): StubbedStripeRefund | undefined {
  * 让桩应答 Stripe 的退款接口（#1573）：之后 POST /v1/refunds 回一笔 Stripe
  * 形状的成功退款——amount、payment_intent 取自请求体，id 是每个桩自增的
  * re_e2e_<n>。测试进程里的 Stripe 网关（createStripeGateway 的 apiBase
- * 指向桩）用它发退款：e2e 是 advanceRefunds()，服务进程的收款开关关着、
- * 不发 refunds.create——将来收款开关打开走到它，也会被这个成功桩接住
- * （一律回成功，不会走到真 Stripe）。按退款号查单笔（GET
+ * 指向桩）用它发退款：e2e 是 advanceRefunds()。服务进程也指向桩
+ * （#2197），收款开关拦住的路径不发 refunds.create；不看开关的 webhook
+ * 退款（refundFailedJobPayment、refundTopUp）现有 e2e 走不到——将来走到
+ * 或收款开关打开，也会被这个成功桩接住（一律回成功，不会走到真 Stripe）。按退款号查单笔（GET
  * /v1/refunds/<id>，#2197）不在路由表里，由控制路由登记的退款应答。
  */
 export function routeStripeRefunds(stub: ExternalApiStub): void {
@@ -300,7 +305,10 @@ async function handle(
   // resource_missing——网关把它映射成「退款不存在」（手工抄错的退款号是
   // 正常输入）；不能落到下面的 503，那会被当成上游不可用。只接 GET：
   // POST /v1/refunds（整段）是 routeStripeRefunds 注册的成功桩，照走路由表。
-  if (req.method === "GET" && url.pathname.startsWith(STRIPE_REFUND_PATH_PREFIX)) {
+  if (
+    req.method === "GET" &&
+    url.pathname.startsWith(STRIPE_REFUND_PATH_PREFIX)
+  ) {
     const refund = stripeRefunds.get(
       url.pathname.slice(STRIPE_REFUND_PATH_PREFIX.length),
     );
@@ -344,7 +352,11 @@ async function handle(
 }
 
 /** 控制路由的应答：JSON（UTF-8），默认 200，Content-Length 按字节算。 */
-function respondJson(res: ServerResponse, payload: unknown, status = 200): void {
+function respondJson(
+  res: ServerResponse,
+  payload: unknown,
+  status = 200,
+): void {
   const body = JSON.stringify(payload);
   res
     .writeHead(status, {

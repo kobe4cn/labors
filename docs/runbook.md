@@ -861,8 +861,8 @@ PaymentIntent 上、还在平台账户里，Requester 没收到。webhook 收到
   和 `gateway_refunds`、`gateway_refund_parts`（查询见
   `refund succeeded but record failed` 一节）加 `gateway_refund_events`
   对照：有 `metadata.ledgerEntryId` 等于告警里 entry 的退款缺记录的，
-  按 `refund succeeded but record failed` 一节的办法补上（登记入口或补
-  parts）；都对不上的，
+  按下面「幂等键过期后重放」一节处理第 2 步手工补上（这时分录已有差额
+  记录，登记入口不收，见那一步）；都对不上的，
   按实际退到的金额写差额记录、缺的部分由人决定怎么退——完整四步见
   「幂等键过期后重放」一节的处理。
 - **前提**：核对用网关的列表接口（强一致），对 webhook 订阅没有额外
@@ -1170,7 +1170,8 @@ refund succeeded but record failed for entry <entryId> (job <jobId>, paymentInte
     差额。下面几种情况按同样的办法和对应的表对照：
     - 每笔退款的 `metadata.ledgerEntryId` 在表里都有一条，`reference`
       等于那笔退款的 id：正常。
-    - Stripe 上有、表里没有：记录没落下，由财务 Operator 走运营端的
+    - Stripe 上有、表里没有：记录没落下。原路径的分录（这条只适用原
+      路径，拆分路径见下一段）由财务 Operator 走运营端的
       「登记网关外退款」入口补上（#2094）：打开运营端这张 Job 的详情页 →
       点「登记网关外退款」→ 选这条分录、填告警里的 `reference`（Stripe
       退款号，`re_…`）和原因 → 在确认框里核对分录、金额与退款号后确认。
@@ -1306,10 +1307,21 @@ refund shortfall record failed for entry <entryId> (job <jobId>, paymentIntent <
      按「这一笔没退」终止了，其实钱已退：原路径差额记录里的
      `refunded_amount` 是 0；拆分路径是这条分录之前各来源已退的合计，
      不含这笔）。按
-     `refund succeeded but record failed` 一节的办法补记录：整单退的
-     （金额与分录相等）走运营端「登记网关外退款」入口（步骤见那一节，
-     #2094），部分来源的补 `gateway_refund_parts`（入口暂不支持，见
-     #2096，SQL 见那一节）。补上后下一轮
+     下面的办法手工补记录。这时分录已经有差额记录，运营端「登记网关外
+     退款」入口不收（待登记列表只列 `gateway_refunds`、
+     `gateway_refund_parts`、`gateway_refund_shortfalls` 三张表都还没有
+     记录的分录），只能直接写库：整单退的补 `gateway_refunds`，`amount`
+     （单位是分）和 `reference` 照 Stripe 上那笔退款填：
+
+     ```sql
+     INSERT INTO gateway_refunds
+       (ledger_entry_id, job_id, payment_intent_id, amount, reference, created_at)
+     VALUES
+       ('<entryId>', '<jobId>', '<paymentIntentId>', <amount>, '<Stripe 退款 id>', now());
+     ```
+
+     部分来源的补 `gateway_refund_parts`（SQL 见
+     `refund succeeded but record failed` 一节）。补上后下一轮
      告警停止；这条分录到底算退够没退够，用差额记录里的
      `refunded_amount` 加上补的金额去和分录金额（`entry_amount`）比，
      缺的部分照 `refund capped` 的办法处理。
@@ -1369,7 +1381,7 @@ PaymentIntent 后面的退款分录按真实余额封顶，差额走 `refund cap
     这笔钱从没入账、没有分录可挂，表里本来就不会有它，不用补记录。搜不到
     这一行的表外退款是 Stripe 后台手工退款。
 - **处理**：先在 Stripe 后台确认这个 PaymentIntent 实际还能退多少，再对
-  退不出去的分录二选一（都是直接写库，写完下一轮起告警停止）：
+  退不出去的分录二选一（写完下一轮起告警停止）：
   - 那笔表外退款退的就是这条分录的钱（金额对得上，钱已经回到 Requester
     的付款方式）：由财务 Operator 走运营端「登记网关外退款」入口补上
     （步骤见 `refund succeeded but record failed` 一节，#2094）：入口会
