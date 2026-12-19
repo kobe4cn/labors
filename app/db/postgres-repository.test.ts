@@ -25,6 +25,8 @@ import { createMarketplace, NothingToPayError } from "../core/marketplace";
 import type { PublishJobInput } from "../core/marketplace/jobs";
 import { isGrabRejectedError } from "../core/marketplace/assignments";
 import { createMarketplaceContext } from "../core/marketplace/context";
+import { preconditionOf } from "../core/marketplace/shared";
+import { respondToLatestVariation } from "../core/variation";
 import { createRecoveryActionCommands } from "../core/marketplace/recovery-actions";
 import { RecoveryActionError } from "../core/recovery-actions";
 import {
@@ -5933,6 +5935,117 @@ describePg("applyTopUpPriceChange 事务回滚（#1985）", () => {
       ),
     ).toBeDefined();
     expect((await repo.getJob(job.id))?.price).toBe(12_000);
+    expect((await repo.getTopUp(topUp.id))?.status).toBe("applied");
+    expect(await repo.listLedgerEntries()).toHaveLength(2);
+  });
+});
+
+// applyVariationTopUp 的生效时间：显式传入（同上面 applyTopUpPriceChange）
+const VARIATION_APPLIED_AT = new Date("2026-01-03T08:30:00.000Z");
+
+describePg("applyVariationTopUp 事务回滚（#1989）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  function variationEntries(jobId: string, amount = 1_500, fee = 80) {
+    const at = new Date("2026-01-03T08:00:00.000Z");
+    return [
+      {
+        at,
+        from: "REQUESTER:requester-1",
+        to: `SECURED:${jobId}`,
+        amount,
+        jobId,
+        memo: "Variation",
+      },
+      {
+        at,
+        from: "REQUESTER:requester-1",
+        to: "FEE",
+        amount: fee,
+        jobId,
+        memo: "Variation Service Fee",
+      },
+    ];
+  }
+
+  it("账本写入在事务内失败：Assignment 的 Variation、Top-up 状态一起回滚；重试三步一起落库", async () => {
+    const job = await repo.saveJob(openJob("Variation Top-up 结算回滚"));
+    const claimed = await repo.claimJob(job.id, "worker-1", GRAB_AT);
+    assert(claimed !== undefined);
+    const assignment = claimed;
+    const topUp = await repo.savePendingTopUp({
+      jobId: job.id,
+      kind: "variation",
+      assignmentId: assignment.id,
+      variationIndex: 0,
+      amount: 1_500,
+      fee: 80,
+    });
+    // 写入待批准的 Variation（形态同 proposeVariation 之后：storage 层
+    // 没有 propose 命令，直接条件写入）
+    const pending: Assignment = {
+      ...assignment,
+      variations: [
+        {
+          amount: 1_500,
+          status: "pending",
+          note: { text: "Extra room", lang: "en" },
+          proposedAt: new Date("2026-01-02T10:00:00.000Z"),
+        },
+      ],
+    };
+    expect(
+      await repo.transitionAssignment(
+        pending,
+        preconditionOf("grabbed", assignment),
+      ),
+    ).toEqual(pending);
+
+    // amount 超出 bigint 范围：INSERT 在事务内真实失败（真实故障，不是
+    // 注入；此时批准的 UPDATE 已在事务里执行过，必须一起回滚）
+    await expect(
+      repo.applyVariationTopUp(
+        topUp.id,
+        respondToLatestVariation(pending, "approved", VARIATION_APPLIED_AT),
+        preconditionOf("grabbed", pending),
+        [{ ...variationEntries(job.id)[0], amount: 10_000_000_000_000_000_000 }],
+        VARIATION_APPLIED_AT,
+      ),
+    ).rejects.toThrow(/ledger_entries/);
+
+    // 三样都跟着回滚：Variation 仍 pending、Top-up 仍 pending、账本一条没有
+    expect(await repo.getAssignment(assignment.id)).toEqual(pending);
+    expect(await repo.getTopUp(topUp.id)).toEqual(topUp);
+    expect(await repo.listLedgerEntries()).toEqual([]);
+
+    // 重试（金额合法）：批准、记账、转 applied 三步一起落库
+    expect(
+      await repo.applyVariationTopUp(
+        topUp.id,
+        respondToLatestVariation(pending, "approved", VARIATION_APPLIED_AT),
+        preconditionOf("grabbed", pending),
+        variationEntries(job.id),
+        VARIATION_APPLIED_AT,
+      ),
+    ).toBeDefined();
+    expect(
+      (await repo.getAssignment(assignment.id))?.variations[0]?.status,
+    ).toBe("approved");
     expect((await repo.getTopUp(topUp.id))?.status).toBe("applied");
     expect(await repo.listLedgerEntries()).toHaveLength(2);
   });
