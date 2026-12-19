@@ -6005,8 +6005,8 @@ test.describe.serial("主链路", () => {
 
   // #2014（票面 Browser check）：Worker 列表页行内下 Ban / 解除。票面写的
   // 是「Worker 2」行，但共享种子账号不能 Ban（后面步骤还要它 Grab），这里
-  // 现建一个专用 Worker，在它那一行走同样四步：理由 + 明天下 Ban → 已被
-  // Ban、到期日是明天；理由留空解除 → 理由错误、仍被 Ban；填理由解除 →
+  // 现建一个专用 Worker，在它那一行走同样四步：理由 + 后天下 Ban → 已被
+  // Ban、到期日是后天；理由留空解除 → 理由错误、仍被 Ban；填理由解除 →
   // 未被 Ban、到期日「—」；到期日选今天 → 到期日错误、仍未被 Ban、不写入。
   // operator-2 沿用上面的会话；单跑时落在 /login 才补登录。
   test("Worker 列表：operator-2 行内下 Ban / 解除，空理由与今天到期被拒（#2014）", async () => {
@@ -6018,7 +6018,9 @@ test.describe.serial("主链路", () => {
     });
     const [y, m, d] = localDayKey(new Date()).split("-").map(Number);
     const todayNz = localDayKey(new Date());
-    const tomorrowNz = new Date(Date.UTC(y!, m! - 1, d! + 1))
+    // 到期日取 NZ 后天、不取明天（#2299）：取值和提交之间跨过 NZ 午夜
+    // 时，「明天」变成今天，服务端按「必须晚于今天」挡成 400
+    const tomorrowNz = new Date(Date.UTC(y!, m! - 1, d! + 2))
       .toISOString()
       .slice(0, 10);
 
@@ -6031,7 +6033,7 @@ test.describe.serial("主链路", () => {
     await expect(row.getByRole("cell").nth(1)).toHaveText("Not banned");
     await expect(row.getByText("The worker will see this reason.")).toBeVisible();
 
-    // 1. 理由 + 明天下 Ban。
+    // 1. 理由 + 后天下 Ban。
     await row.getByLabel("Reason").fill("测试 Ban");
     await row.getByLabel("Expiry date (optional)").fill(tomorrowNz);
     await row.getByRole("button", { name: "Ban", exact: true }).click();
@@ -6084,7 +6086,7 @@ test.describe.serial("主链路", () => {
 
   // #2015（票面 Browser check）：Ban 历史详情页。票面写的是「Worker 2」，
   // 但共享种子账号不能 Ban，这里沿用上一步的专用 Worker（Ban Target
-  // 2014）：它已有「测试 Ban（明天到期）→ 解除测试」两条事件（第 4 步
+  // 2014）：它已有「测试 Ban（后天到期）→ 解除测试」两条事件（第 4 步
   // 今天到期被拒、没写入）。从列表点 Worker 名进详情页：地址是
   // /operator/workers/<id>，两行按时间顺序，操作人是 operator-2 的姓名，
   // 解除行到期日「No expiry」；页面不下发手机号。不存在的 id 得 404。
@@ -6093,7 +6095,9 @@ test.describe.serial("主链路", () => {
     const banWorker = await repo.getUserByPhone("+64210002014");
     expect(banWorker).toBeDefined();
     const [y, m, d] = localDayKey(new Date()).split("-").map(Number);
-    const tomorrowNz = new Date(Date.UTC(y!, m! - 1, d! + 1))
+    // 到期日取 NZ 后天、不取明天（#2299）：取值和提交之间跨过 NZ 午夜
+    // 时，「明天」变成今天，服务端按「必须晚于今天」挡成 400
+    const tomorrowNz = new Date(Date.UTC(y!, m! - 1, d! + 2))
       .toISOString()
       .slice(0, 10);
 
@@ -16102,6 +16106,152 @@ test.describe.serial("主链路", () => {
           .nth(1)
           .evaluate((el) => getComputedStyle(el).backgroundColor),
       ).toBe("rgba(0, 0, 0, 0)");
+    } finally {
+      if (original) {
+        await page.setViewportSize(original);
+      }
+    }
+  });
+
+  // #2271（#1623 拆 2/2，照 #1623 的 Scenario）：Operator 从侧栏点进质保
+  // 队列。390×844 下表格比容器宽，右侧出现渐隐提示；滚到最右后提示消失、
+  // 首列 Job 格仍贴着容器左边缘、Status 与 Raised 列可见；1280×800 下放得下，
+  // 不出提示。另建一个 Worker 造一张 Claim（写法照上面 #2270，id 与手机号
+  // 换掉不撞），复用 operatorPage（发码 60 秒限频，单跑落在 /login 才补登
+  // 录）；改了视口在 finally 里还原。
+  test("运营质保队列 390 宽显示横滚提示、滚到最右后提示消失且首列固定，1280 宽不显示提示（#2271）", async () => {
+    const worker = await repo.createUser({
+      phone: "+64210000986",
+      role: "worker",
+    });
+    const jobTitle = "E2E scroll hint job";
+    const job = await publishE2eJob("requester-1", jobTitle);
+    const assignment = await grabAndCheckIn(worker.id, job.id);
+    await pool.query(
+      `insert into warranty_claims
+         (id, assignment_id, job_id, requester_id, worker_id, description,
+          status, raised_at)
+       values
+         ('e2e-wc-hint-2271', $1, $2, 'requester-1', $3,
+          '{"text":"Hinge squeaks","lang":"en"}'::jsonb, 'refused', now())`,
+      [assignment.id, job.id, worker.id],
+    );
+
+    const page = operatorPage!;
+    const original = page.viewportSize();
+    try {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.goto("/operator/tiers");
+      if (new URL(page.url()).pathname === "/login") {
+        await login(page, "+64210000004", "/operator/tiers");
+      }
+      await expect(page).toHaveURL(/\/operator\/tiers$/);
+
+      // 窄屏侧栏默认收起：点 ☰ 展开后从导航点进质保队列。
+      const nav = page.getByRole("navigation", {
+        name: "Operator main navigation",
+      });
+      await page.getByRole("button", { name: "Expand sidebar" }).click();
+      await expect(nav).toBeVisible();
+      await nav
+        .getByRole("link", { name: "Warranty claims", exact: true })
+        .click();
+      await expect(page).toHaveURL(/\/operator\/warranty-claims$/);
+
+      const tableWrap = page.locator(
+        "div.overflow-auto.rounded-control.border.border-border",
+      );
+      await expect(tableWrap).toHaveCount(1);
+      const row = page.locator("table tbody tr").filter({ hasText: jobTitle });
+      await expect(row).toHaveCount(1);
+      const firstCell = row.locator("td").nth(0);
+      const headers = page.locator("table thead th");
+      await expect(headers).toHaveText([
+        "Job",
+        "Requester",
+        "Original Worker",
+        "Status",
+        "Raised",
+      ]);
+      await expect(headers.nth(0)).toBeVisible();
+      await expect(firstCell).toBeVisible();
+
+      // 滚动前：有横向溢出、在最左，提示由客户端测量后出现且唯一。
+      const hint = page.getByTestId("table-scroll-hint");
+      await expect
+        .poll(() => tableWrap.evaluate((el) => el.scrollWidth - el.clientWidth))
+        .toBeGreaterThan(1);
+      await expect(hint).toHaveCount(1);
+      await expect(hint).toBeVisible();
+      // 提示贴在滚动容器右侧（是容器的兄弟节点，不随内容滚走）。
+      const wrapRect = async () =>
+        tableWrap.evaluate((el) => {
+          const rect = el.getBoundingClientRect();
+          return {
+            innerLeft: rect.left + el.clientLeft,
+            innerRight: rect.left + el.clientLeft + el.clientWidth,
+            right: rect.right,
+          };
+        });
+      const before = await wrapRect();
+      const hintRight = await hint.evaluate(
+        (el) => el.getBoundingClientRect().right,
+      );
+      expect(Math.abs(hintRight - before.right)).toBeLessThanOrEqual(2);
+      await fullPageScreenshot(page, "test-results/1623-390-before.png");
+
+      // 滚到最右：scrollLeft 到顶后提示消失。
+      await tableWrap.evaluate((el) => {
+        el.scrollLeft = el.scrollWidth;
+      });
+      await expect
+        .poll(() =>
+          tableWrap.evaluate(
+            (el) => el.scrollWidth - el.clientWidth - el.scrollLeft,
+          ),
+        )
+        .toBeLessThanOrEqual(1);
+      await expect(hint).toHaveCount(0);
+
+      // 首列 Job 格仍贴着容器左内沿（±1px 亚像素舍入）。
+      const after = await wrapRect();
+      await expect
+        .poll(async () => {
+          const box = await firstCell.boundingBox();
+          return box === null ? Infinity : Math.abs(box.x - after.innerLeft);
+        })
+        .toBeLessThanOrEqual(1);
+      await expect(firstCell).toBeVisible();
+      // Status、Raised 列在容器可视范围内。
+      for (const index of [3, 4]) {
+        await expect(headers.nth(index)).toBeVisible();
+        const box = await headers.nth(index).evaluate((el) => {
+          const rect = el.getBoundingClientRect();
+          return { left: rect.left, right: rect.right };
+        });
+        expect(box.left).toBeGreaterThanOrEqual(after.innerLeft - 1);
+        expect(box.right).toBeLessThanOrEqual(after.innerRight + 1);
+      }
+      await fullPageScreenshot(page, "test-results/1623-390-after.png");
+
+      // 1280×800 重新加载：表格放得下，不出提示，滚动容器 class 不变。
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await page.reload();
+      // networkidle 等 JS 加载完、hydration 结束（同上面账号页用例的写法）：
+      // 提示由水合后的 effect 测量决定，没水合时「没有提示」会空过。
+      await page.waitForLoadState("networkidle");
+      await expect(page).toHaveURL(/\/operator\/warranty-claims$/);
+      await expect(tableWrap).toHaveCount(1);
+      await expect(row).toHaveCount(1);
+      await expect
+        .poll(() => tableWrap.evaluate((el) => el.scrollWidth - el.clientWidth))
+        .toBeLessThanOrEqual(0);
+      await expect(tableWrap).toHaveAttribute(
+        "class",
+        "overflow-auto rounded-control border border-border",
+      );
+      await expect(hint).toHaveCount(0);
+      await fullPageScreenshot(page, "test-results/1623-1280.png");
     } finally {
       if (original) {
         await page.setViewportSize(original);
