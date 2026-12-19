@@ -4758,7 +4758,7 @@ export function repositoryContract(
       //（#1831），直接改业务状态造 cancelled / expired。
       async function grabbedToStatus(
         base: { job: Job; topUp: TopUp },
-        status: "cancelled" | "expired",
+        status: "cancelled" | "expired" | "open",
       ): Promise<void> {
         const current = await repo.getJob(base.job.id);
         if (current === undefined) {
@@ -4795,6 +4795,10 @@ export function repositoryContract(
       const variationExpired = await grabbedJobWithVariationTopUp(repo, 10);
       await grabbedToStatus(variationCancelled, "cancelled");
       await grabbedToStatus(variationExpired, "expired");
+      // Worker 在开始前放弃、Job 回到 open 的 Variation 待补付也进结果
+      //（Job 已不是 grabbed；#2340 代理验收补充）
+      const variationReopened = await grabbedJobWithVariationTopUp(repo, 11);
+      await grabbedToStatus(variationReopened, "open");
 
       const pending = await repo.listPendingTopUpsForInactiveJobs();
       // 按创建顺序排（saveJob 的编号即顺序）
@@ -4804,6 +4808,7 @@ export function repositoryContract(
         expired.topUp.id,
         variationCancelled.topUp.id,
         variationExpired.topUp.id,
+        variationReopened.topUp.id,
       ]);
       expect(await repo.getTopUp(grabbed.topUp.id)).toEqual(pending[0]);
       // 沿用别的用例的写法：先 await 拿回 Top-up 再取 status

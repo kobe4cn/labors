@@ -410,6 +410,24 @@ describe("topUpVoidRule（advanceToNow 注入 dueRules）", () => {
     expect((await marketplace.getJob(grabbed.jobId))?.status).toBe("grabbed");
   });
 
+  it("Variation 待补付期间 Worker 在开始前放弃、Job 回到 open：规则跑过后 Top-up 转 void、网关 PI 取消（#2340 代理验收补充）", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const seed = await checkedInWithPendingVariationTopUp(marketplace, clock);
+
+    // 签到开放在开始前 1 小时，此刻仍在开始前：放弃后 Job 回 open
+    const abandoned = await marketplace.abandon("w1", seed.assignmentId);
+    expect(abandoned.status).toBe("withdrawn");
+    expect((await marketplace.getJob(seed.jobId))?.status).toBe("open");
+
+    await topUpVoidRule({ repo, payments })(clock.now());
+
+    expect((await repo.getTopUp(seed.topUpId))?.status).toBe("void");
+    expect((await payments.getPaymentIntent(seed.paymentIntentId)).status).toBe(
+      "canceled",
+    );
+    expect((await marketplace.getJob(seed.jobId))?.status).toBe("open");
+  });
+
   it("Variation 待补付被作废后钱才到账：confirmVariationTopUp 全额退回，Variation 不批准、账本不变、不发批准通知（#2296）", async () => {
     const { clock, repo, payments, marketplace, notifier } = await setup();
     const seed = await checkedInWithPendingVariationTopUp(marketplace, clock);
