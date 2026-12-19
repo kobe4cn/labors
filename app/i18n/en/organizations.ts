@@ -30,8 +30,11 @@ export default {
   "organizations.members.column.member": "Member",
   "organizations.members.column.phone": "Phone",
   "organizations.members.column.role": "Role",
+  "organizations.members.column.actions": "Actions",
   "organizations.members.noDisplayName": "No name set",
   "organizations.members.empty": "No members in this Organization yet",
+  "organizations.members.remove": "Remove",
+  "organizations.members.removing": "Removing…",
   "organizations.members.add.heading": "Add a member",
   "organizations.members.field.phone": "Phone number",
   "organizations.members.field.phoneHelp":
@@ -39,10 +42,14 @@ export default {
   "organizations.members.submit": "Add member",
   "organizations.members.submitting": "Adding…",
   "organizations.members.added": "Member added",
+  "organizations.members.removed": "Member removed",
   "organizations.members.error.alreadyMember":
     "This phone number is already a member",
   "organizations.members.error.addFailed":
     "Couldn't add this member. Check the number belongs to a registered Requester who isn't in this Organization yet.",
+  "organizations.members.error.lastAdmin":
+    "Can't remove the last admin of this Organization",
+  "organizations.members.error.removeFailed": "Couldn't remove this member.",
   "organizations.new.metaTitle": "Register an Organization · Labors",
   "organizations.new.title": "Register an Organization",
   "organizations.new.description":

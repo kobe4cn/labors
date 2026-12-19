@@ -32,7 +32,6 @@ export type RouteEntry = { path: string; file: string };
 // 报成「已不是缺口」。
 export const COMMAND_EXEMPTIONS: Readonly<Record<string, string>> = {
   // Organization：入口由 #1478 接上。
-  removeOrganizationMember: "#1478",
   setOrganizationMemberPaymentLimit: "#1478",
   revokeOrganizationMemberPaymentLimit: "#1478",
   // 永久豁免：路由不直接调用，各有原因。

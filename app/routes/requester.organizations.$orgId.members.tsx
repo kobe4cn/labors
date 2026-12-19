@@ -1,15 +1,17 @@
-// Organization 成员页（#2179，#1478 拆 3/7；ADR 0007）：管理员看本
-// Organization 的成员名单（显示名 + 完整手机号——人已拍板 2026-12-19：
-// 成员页只有管理员能打开，管理员加人时本来就要核对完整号码），并按
-// 手机号把已注册的 Requester 加为 Member（不发邀请，未注册的号码直接
-// 拒绝）。非管理员的 Member、非成员 Requester、Worker、Operator、不存在
-// 或形状非法的 orgId，访问页面与 .data 一律 403：布局 loader 与本页
-// loader 并行跑，.data 请求直达本页 loader，门禁在本模块里自己做，命令层
-// （listOrganizationMembers / addOrganizationMember）再实时查一次兜底。
-// 数据经命令层一次取回，查库次数固定，不随成员数增长。加人的错误已由
-// 命令层映射成 HTTP 状态（非法 / 未注册 / 不是 Requester → 404，已是
-// 成员 → 409，权限 → 403），action 按 status 转成页面提示、留在本页，
-// 不写库的失败路径没有副作用。
+// Organization 成员页（#2179，#1478 拆 3/7；#2180 拆 4/7；ADR 0007）：管理
+// 员看本 Organization 的成员名单（显示名 + 完整手机号——人已拍板
+// 2026-12-19：成员页只有管理员能打开，管理员加人时本来就要核对完整号
+// 码），并按手机号把已注册的 Requester 加为 Member（不发邀请，未注册的
+// 号码直接拒绝），或移除成员行（核心层禁止移除最后一个管理员，沿用现有
+// 行为不另加兜底规则）。非管理员的 Member、非成员 Requester、Worker、
+// Operator、不存在或形状非法的 orgId，访问页面与 .data 一律 403：布局
+// loader 与本页 loader 并行跑，.data 请求直达本页 loader，门禁在本模块里
+// 自己做，命令层（listOrganizationMembers / addOrganizationMember /
+// removeOrganizationMember）再实时查一次兜底。
+// 数据经命令层一次取回，查库次数固定，不随成员数增长。加人与移除的错误
+// 已由命令层映射成 HTTP 状态（非法 / 未注册 / 不是 Requester、成员不存在
+// → 404，已是成员 / 最后一个管理员 → 409，权限 → 403），action 按
+// status 转成页面提示、留在本页，不写库的失败路径没有副作用。
 import {
   data,
   Form,
@@ -40,11 +42,14 @@ import { DataTable, type DataTableColumn } from "../ui/data-table";
 import { Field, Input } from "../ui/field";
 import { PageHeader } from "../ui/page-header";
 
-/** action 回给页面的提示标记：added 成功，其余两种失败留在本页。 */
+/** action 回给页面的提示标记：added / removed 成功，其余留在本页。 */
 export type MembersActionData = {
   added?: true;
+  removed?: true;
   alreadyMember?: true;
   addFailed?: true;
+  lastAdmin?: true;
+  removeFailed?: true;
 };
 
 export async function loader({ request, params }: Route.LoaderArgs) {
@@ -85,31 +90,57 @@ export async function action({ request, params }: Route.ActionArgs) {
   }
   const user = await requireRole(request, "requester");
   const form = await readFormData(request);
-  // 只支持 intent=add（本页唯一的写操作）；缺 intent 或别的值是请求
-  // 格式错，400 抛出。
-  if (form.get("intent") !== "add") {
+  // intent=add（按手机号加人）与 intent=remove（移除成员行，#2180）；
+  // 缺 intent 或别的值是请求格式错，400 抛出，不进下面的失败映射。
+  const intent = form.get("intent");
+  if (intent !== "add" && intent !== "remove") {
     throw data(null, { status: 400 });
   }
-  // 手机号按不可信原样传给命令层：normalizePhone 在 core 里拒绝非字符串
-  // （含 File）、控制字符、全角近形等一切不合法输入，路由层不写第二份校验。
-  const phone: unknown = form.get("phone");
   try {
+    if (intent === "add") {
+      // 手机号按不可信原样传给命令层：normalizePhone 在 core 里拒绝非字符串
+      // （含 File）、控制字符、全角近形等一切不合法输入，路由层不写第二份校验。
+      await commandsFor(
+        user,
+        getServerMarketplace(),
+        getServerOrganizations(),
+      ).addOrganizationMember(params.orgId, form.get("phone"));
+      return data<MembersActionData>({ added: true });
+    }
+    // 移除成员：userId 同样按不可信原样传给命令层，isPlausibleUserId
+    // 在那里挡下非字符串与形状非法的值（403），路由层不写第二份校验。
     await commandsFor(
       user,
       getServerMarketplace(),
       getServerOrganizations(),
-    ).addOrganizationMember(params.orgId, phone);
-    return data<MembersActionData>({ added: true });
+    ).removeOrganizationMember(params.orgId, form.get("userId"));
+    return data<MembersActionData>({ removed: true });
   } catch (error) {
-    // 命令层映射好的失败：409 已是成员、400 / 403 / 404 统一提示（不
-    // 区分未注册、格式非法与对方不是 Requester，避免用报错探测注册表）。
-    // 返回体只有标记，不带手机号，也不把失败写进日志——都不是故障。
+    // 命令层映射好的失败按 intent 转成页面提示、留在本页，不写库的失败
+    // 路径没有副作用：加人是 409 已是成员、400 / 403 / 404 统一提示（不
+    // 区分未注册、格式非法与对方不是 Requester，避免用报错探测注册表）；
+    // 移除是 409 最后一个管理员（含管理员移除自己）、403 / 404 统一提示
+    //（不区分无权与成员不存在，同理不泄露成员表）。返回体只有标记，不
+    // 带手机号或 userId，失败也不进日志——都不是故障。
     const status = thrownDataStatus(error);
-    if (status === 409) {
-      return data<MembersActionData>({ alreadyMember: true }, { status: 409 });
+    if (intent === "add") {
+      if (status === 409) {
+        return data<MembersActionData>(
+          { alreadyMember: true },
+          { status: 409 },
+        );
+      }
+      if (status === 400 || status === 403 || status === 404) {
+        return data<MembersActionData>({ addFailed: true }, { status });
+      }
     }
-    if (status === 400 || status === 403 || status === 404) {
-      return data<MembersActionData>({ addFailed: true }, { status });
+    if (intent === "remove") {
+      if (status === 409) {
+        return data<MembersActionData>({ lastAdmin: true }, { status: 409 });
+      }
+      if (status === 403 || status === 404) {
+        return data<MembersActionData>({ removeFailed: true }, { status });
+      }
     }
     if (isErrorResponse(error)) {
       throw error;
@@ -136,8 +167,19 @@ export default function OrganizationMembersPage() {
   const { lang, members } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
+  // 本页有两个提交源（加人卡片 + 每行的移除表单）：按提交表单里的
+  // intent / userId 分辨哪个按钮在 loading，移除时别让加人按钮一起转。
   const submitting =
     navigation.state === "submitting" && navigation.formMethod === "POST";
+  const submittedIntent =
+    submitting && navigation.formData !== undefined
+      ? navigation.formData.get("intent")
+      : null;
+  const adding = submittedIntent === "add";
+  const removingUserId =
+    submittedIntent === "remove" && navigation.formData !== undefined
+      ? navigation.formData.get("userId")
+      : null;
 
   // actionData 只认对象：非对象值（如裸 Response 解析出的 ""）当作没有。
   const result = formResultOf(actionData);
@@ -169,6 +211,25 @@ export default function OrganizationMembersPage() {
         </span>
       ),
     },
+    {
+      key: "actions",
+      header: t(lang, "organizations.members.column.actions"),
+      // 管理员行也有移除按钮：最后一个管理员的 409 提示走它（#2180）。
+      render: (row) => (
+        <Form method="post">
+          <input type="hidden" name="intent" value="remove" />
+          <input type="hidden" name="userId" value={row.userId} />
+          <Button
+            type="submit"
+            variant="destructive"
+            loading={removingUserId === row.userId}
+            loadingLabel={t(lang, "organizations.members.removing")}
+          >
+            {t(lang, "organizations.members.remove")}
+          </Button>
+        </Form>
+      ),
+    },
   ];
 
   return (
@@ -180,6 +241,9 @@ export default function OrganizationMembersPage() {
       {result?.added ? (
         <Alert tone="success">{t(lang, "organizations.members.added")}</Alert>
       ) : null}
+      {result?.removed ? (
+        <Alert tone="success">{t(lang, "organizations.members.removed")}</Alert>
+      ) : null}
       {result?.alreadyMember ? (
         <Alert tone="warning">
           {t(lang, "organizations.members.error.alreadyMember")}
@@ -188,6 +252,16 @@ export default function OrganizationMembersPage() {
       {result?.addFailed ? (
         <Alert tone="destructive">
           {t(lang, "organizations.members.error.addFailed")}
+        </Alert>
+      ) : null}
+      {result?.lastAdmin ? (
+        <Alert tone="warning">
+          {t(lang, "organizations.members.error.lastAdmin")}
+        </Alert>
+      ) : null}
+      {result?.removeFailed ? (
+        <Alert tone="destructive">
+          {t(lang, "organizations.members.error.removeFailed")}
         </Alert>
       ) : null}
       <DataTable
@@ -221,7 +295,7 @@ export default function OrganizationMembersPage() {
           <div>
             <Button
               type="submit"
-              loading={submitting}
+              loading={adding}
               loadingLabel={t(lang, "organizations.members.submitting")}
             >
               {t(lang, "organizations.members.submit")}

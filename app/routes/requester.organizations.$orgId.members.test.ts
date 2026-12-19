@@ -11,6 +11,11 @@
 //    已是成员 409 提示「已是成员」，手机号未注册 / 格式非法 / 对方不是
 //    Requester 统一提示且同为 404——失败都留在本页、成员
 //    数不变；恶意输入逐类拒绝且不查用户表。
+// 4. action（intent=remove，#2180，#1478 拆 4/7）：管理员移除成员行，成功
+//    后该成员的「我的 Organization」列表页不再有这家组织；移除最后一个
+//    管理员（含管理员移除自己）409 提示「不能移除最后一个管理员」，还
+//    有别的管理员时可以移除自己；非管理员 403、成员不存在 404，成员数
+//    都不变；恶意 userId 在命令层挡下且不碰库。
 import { randomUUID } from "node:crypto";
 import { createElement, type ComponentType } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -31,8 +36,10 @@ import {
   workerRouteState,
 } from "../test/worker-routes";
 import type { Route } from "./+types/requester.organizations.$orgId.members";
+import type { Route as OrganizationsRoute } from "./+types/requester.organizations";
 
 import { commitLogin } from "../auth/session.server";
+import * as organizationsRoute from "./requester.organizations";
 import * as route from "./requester.organizations.$orgId.members";
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
@@ -98,6 +105,21 @@ function addForm(phone: string): URLSearchParams {
   return new URLSearchParams({ intent: "add", phone });
 }
 
+function removeForm(userId: string): URLSearchParams {
+  return new URLSearchParams({ intent: "remove", userId });
+}
+
+/** 「我的 Organization」列表页 loader（#2180 用它断言被移除成员的名单变化）。 */
+function organizationsLoaderArgs(cookie: string): OrganizationsRoute.LoaderArgs {
+  return {
+    request: new Request("http://x/requester/organizations", {
+      headers: { Cookie: cookie },
+    }),
+    params: {},
+    context: {},
+  } as OrganizationsRoute.LoaderArgs;
+}
+
 /** 建演示 Organization：requester-1 为 admin，另加普通 Member 与非成员 Requester。 */
 async function seedOrgActors() {
   const repo = workerRouteState.repo!;
@@ -154,7 +176,11 @@ function dataOf(result: unknown): {
 
 type LoaderData = Awaited<ReturnType<typeof route.loader>>;
 
-function renderPage(orgId: string, hydration: LoaderData): string {
+function renderPage(
+  orgId: string,
+  hydration: LoaderData,
+  actionData?: route.MembersActionData,
+): string {
   const Stub = createRoutesStub([
     {
       id: "page",
@@ -167,7 +193,12 @@ function renderPage(orgId: string, hydration: LoaderData): string {
       initialEntries: [
         `/requester/organizations/${encodeURIComponent(orgId)}/members`,
       ],
-      hydrationData: { loaderData: { page: hydration } },
+      hydrationData: {
+        loaderData: { page: hydration },
+        ...(actionData === undefined
+          ? {}
+          : { actionData: { page: actionData } }),
+      },
     }),
   );
 }
@@ -339,6 +370,53 @@ describe("/requester/organizations/:orgId/members：名单内容", () => {
   });
 });
 
+describe("/requester/organizations/:orgId/members：移除按钮与提示（#2180）", () => {
+  it("每行一个「Remove」按钮，表单带 intent=remove 与本行 userId，表头多一列", async () => {
+    const { loader, commitLogin, Page } = await loadRoute();
+    const org = await seedOrgActors();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const hydration = await loader(loaderArgs(org.id, { Cookie: cookie }));
+
+    const html = renderPage(org.id, hydration);
+
+    expect(html).toContain(">Actions</th>");
+    // 两行各一个移除表单：隐藏字段原样带本行 userId（管理员行也有，
+    // 最后一个管理员的 409 走它）。
+    expect(html.split('value="requester-1"').length - 1).toBe(1);
+    expect(html.split('value="requester-member"').length - 1).toBe(1);
+    expect(html.split(">Remove</button>").length - 1).toBe(2);
+    expect(Page).toBeDefined();
+  });
+
+  it("409 lastAdmin：页面显示「不能移除最后一个管理员」", async () => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const hydration = await loader(loaderArgs(org.id, { Cookie: cookie }));
+
+    const html = renderPage(org.id, hydration, { lastAdmin: true });
+
+    // renderToStaticMarkup 把文案里的 ' 转义成 &#x27;，比对前还原。
+    expect(html.replaceAll("&#x27;", "'")).toContain(
+      "Can't remove the last admin of this Organization",
+    );
+  });
+
+  it("移除成功：页面显示「Member removed」；移除失败（403 / 404）显示统一提示", async () => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const hydration = await loader(loaderArgs(org.id, { Cookie: cookie }));
+
+    expect(renderPage(org.id, hydration, { removed: true })).toContain(
+      "Member removed",
+    );
+    expect(renderPage(org.id, hydration, { removeFailed: true })).toContain(
+      "Couldn't remove this member.".replace(/'/g, "&#x27;"),
+    );
+  });
+});
+
 describe("/requester/organizations/:orgId/members action：门禁", () => {
   it("未登录：302 到 /login，不写库", async () => {
     const { action } = await loadRoute();
@@ -416,13 +494,13 @@ describe("/requester/organizations/:orgId/members action：门禁", () => {
     },
   );
 
-  it("intent 不是 add（含缺失）：400，不写库", async () => {
+  it("intent 不是 add / remove（含缺失）：400，不写库", async () => {
     const { action, commitLogin } = await loadRoute();
     const org = await seedOrgActors();
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
 
     for (const body of [
-      new URLSearchParams({ intent: "remove", phone: "+64210000012" }),
+      new URLSearchParams({ intent: "update", phone: "+64210000012" }),
       new URLSearchParams({ phone: "+64210000012" }),
     ]) {
       const caught = await catchThrown(() =>
@@ -554,6 +632,213 @@ describe("/requester/organizations/:orgId/members action：添加成员", () => 
       expect(result.data).toEqual({ addFailed: true });
       // 格式非法在 normalizePhone 挡下，不该拿输入去探测注册表。
       expect(getByPhone).not.toHaveBeenCalled();
+      expect(await memberCount(org.id)).toBe(2);
+    },
+  );
+});
+
+describe("/requester/organizations/:orgId/members action：移除成员（#2180）", () => {
+  it("管理员移除 Member：返回 removed，名单少一行，该用户的「我的 Organization」不再有这家组织", async () => {
+    const { loader, action, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const adminCookie = await commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+    const memberCookie = await commitLogin(
+      new Request("http://x/"),
+      "requester-member",
+    );
+
+    // 移除前先断言列表页确实有这家组织，后面的「不再有」不是空过。
+    const before = await organizationsRoute.loader(
+      organizationsLoaderArgs(memberCookie),
+    );
+    expect(before.organizations.map((row) => row.orgId)).toEqual([org.id]);
+
+    const result = dataOf(
+      await action(
+        actionArgs(org.id, removeForm("requester-member"), {
+          cookie: adminCookie,
+        }),
+      ),
+    );
+    // 成功路径不带显式状态码，只认标记本身。
+    expect(result.data).toEqual({ removed: true });
+
+    const data = await loader(loaderArgs(org.id, { Cookie: adminCookie }));
+    expect(data.members.map((row) => [row.userId, row.role])).toEqual([
+      ["requester-1", "admin"],
+    ]);
+    const after = await organizationsRoute.loader(
+      organizationsLoaderArgs(memberCookie),
+    );
+    expect(after.organizations).toEqual([]);
+    expect(await memberCount(org.id)).toBe(1);
+  });
+
+  it("移除最后一个管理员（管理员移除自己）：409 lastAdmin 留在本页，名单与成员数不变", async () => {
+    const { loader, action, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = dataOf(
+      await action(
+        actionArgs(org.id, removeForm("requester-1"), { cookie }),
+      ),
+    );
+
+    expect(result.init?.status).toBe(409);
+    expect(result.data).toEqual({ lastAdmin: true });
+
+    const data = await loader(loaderArgs(org.id, { Cookie: cookie }));
+    expect(data.members.map((row) => [row.userId, row.role])).toEqual([
+      ["requester-1", "admin"],
+      ["requester-member", "member"],
+    ]);
+    expect(await memberCount(org.id)).toBe(2);
+  });
+
+  it("还有别的管理员时，管理员可以移除自己：返回 removed，自己从名单消失", async () => {
+    const { loader, action, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const repo = workerRouteState.repo!;
+    // 命令层没有提升角色的命令，直接在仓库里补第二个管理员。
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: "requester-outsider",
+      role: "admin",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = dataOf(
+      await action(
+        actionArgs(org.id, removeForm("requester-1"), { cookie }),
+      ),
+    );
+
+    expect(result.data).toEqual({ removed: true });
+    // 自己已不是成员：再打开成员页是 403（门禁实时查成员关系），名单
+    // 从仓库看——剩下的两行里自己不在。
+    const caught = await catchThrown(() =>
+      loader(loaderArgs(org.id, { Cookie: cookie })),
+    );
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    expect(
+      (await repo.listOrganizationMembers(org.id)).map((row) => [
+        row.userId,
+        row.role,
+      ]),
+    ).toEqual([
+      ["requester-member", "member"],
+      ["requester-outsider", "admin"],
+    ]);
+    expect(await memberCount(org.id)).toBe(2);
+  });
+
+  it.each([
+    { label: "普通 Member（非管理员）", userId: "requester-member" },
+    { label: "非成员 Requester", userId: "requester-outsider" },
+  ])(
+    "$label 提交移除：403 removeFailed 留在本页，成员数不变",
+    async ({ userId }) => {
+      const { action, commitLogin } = await loadRoute();
+      const org = await seedOrgActors();
+      const cookie = await commitLogin(new Request("http://x/"), userId);
+
+      const result = dataOf(
+        await action(
+          actionArgs(org.id, removeForm("requester-1"), { cookie }),
+        ),
+      );
+
+      expect(result.init?.status).toBe(403);
+      expect(result.data).toEqual({ removeFailed: true });
+      expect(await memberCount(org.id)).toBe(2);
+    },
+  );
+
+  it("移除不存在的成员（id 形状合法但不是成员）：404 removeFailed，成员数不变", async () => {
+    const { action, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = dataOf(
+      await action(
+        actionArgs(org.id, removeForm("requester-nobody"), { cookie }),
+      ),
+    );
+
+    expect(result.init?.status).toBe(404);
+    expect(result.data).toEqual({ removeFailed: true });
+    expect(await memberCount(org.id)).toBe(2);
+  });
+
+  it("intent=remove 但 userId 键缺失：403 removeFailed，成员数不变", async () => {
+    const { action, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = dataOf(
+      await action(
+        actionArgs(org.id, new URLSearchParams({ intent: "remove" }), {
+          cookie,
+        }),
+      ),
+    );
+
+    expect(result.init?.status).toBe(403);
+    expect(result.data).toEqual({ removeFailed: true });
+    expect(await memberCount(org.id)).toBe(2);
+  });
+
+  it.each(allMaliciousStrings)(
+    "恶意 userId $label：403 removeFailed、不查成员关系、成员数不变",
+    async ({ value }: MaliciousCase<string>) => {
+      const { action, commitLogin } = await loadRoute();
+      const org = await seedOrgActors();
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+      const removeMember = vi.spyOn(
+        workerRouteState.repo!,
+        "removeOrganizationMember",
+      );
+
+      const result = dataOf(
+        await action(actionArgs(org.id, removeForm(value), { cookie })),
+      );
+
+      expect(result.init?.status).toBe(403);
+      expect(result.data).toEqual({ removeFailed: true });
+      // 形状非法在命令层挡下，不该拿输入去碰成员表。
+      expect(removeMember).not.toHaveBeenCalled();
+      expect(await memberCount(org.id)).toBe(2);
+    },
+  );
+
+  it.each([
+    { label: "外站 Origin", origin: "https://evil.example" },
+    { label: "Origin: null", origin: "null" },
+    { label: "没有任何同源证据的头", origin: null },
+  ])(
+    "跨站 POST 移除（$label）：403 Response，管理员身份也不写库",
+    async ({ origin }) => {
+      const { action, commitLogin } = await loadRoute();
+      const org = await seedOrgActors();
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+      const caught = await catchThrown(() =>
+        action(
+          actionArgs(org.id, removeForm("requester-member"), {
+            cookie,
+            origin,
+          }),
+        ),
+      );
+
+      expect(caught).toBeInstanceOf(Response);
+      const response = caught as Response;
+      expect(response.status).toBe(403);
+      expect(response.headers.get("Set-Cookie")).toBeNull();
       expect(await memberCount(org.id)).toBe(2);
     },
   );
