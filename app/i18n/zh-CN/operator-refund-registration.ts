@@ -15,7 +15,7 @@ const zhCN: Record<keyof typeof enOperatorRefundRegistration, string> = {
   // = min(该笔付款当时可退额, 分录剩余金额)，与 core 的
   // expectedSplitPartAmount 同一口径。
   "operator.refundRegistration.hint":
-    "整单退款在账本里记两条分录：工单价格一条、平台服务费一条，请在 Stripe 后台按分录分别退款。普通分录一次退在首次付款上，退款金额必须与分录金额相等。拆分登记的分录（显示已登记 / 剩余金额，退款前工单有过补付）按付款逐笔退、逐笔登记：每笔应等于登记时该笔付款还能退的金额与分录剩余金额中较小的那个，所以先登哪一笔会影响后一笔的应登金额。",
+    "整单退款在账本里记两条分录：工单价格一条、平台服务费一条，请在 Stripe 后台按分录分别退款。普通分录一次退在首次付款上，退款金额不能超过分录金额；比分录少时须先确认差额才能登记，差额不会再自动退。拆分登记的分录（显示已登记 / 剩余金额，退款前工单有过补付）按付款逐笔退、逐笔登记：每笔应等于登记时该笔付款还能退的金额与分录剩余金额中较小的那个，所以先登哪一笔会影响后一笔的应登金额。",
   "operator.refundRegistration.backToJob": "返回工单",
   "operator.refundRegistration.column.at": "记账时间",
   // #2196：来源列按分录来源显示本地化标签（工单价格 / 平台服务费）。
@@ -48,6 +48,14 @@ const zhCN: Record<keyof typeof enOperatorRefundRegistration, string> = {
   "operator.refundRegistration.confirm.refundId": "退款号",
   "operator.refundRegistration.confirm.reason": "原因",
   "operator.refundRegistration.confirm.button": "确认登记",
+  // #2334（#2274）：首次付款上部分退款的差额确认第二步。金额按行显示
+  // （Money 组件），文案里不写死金额。
+  "operator.refundRegistration.confirm.shortfallTitle": "确认部分退款",
+  "operator.refundRegistration.confirm.refundAmount": "退款金额",
+  "operator.refundRegistration.confirm.shortfall": "差额",
+  "operator.refundRegistration.confirm.shortfallWarning":
+    "差额不会再自动退。",
+  "operator.refundRegistration.confirm.shortfallButton": "确认并登记",
   "operator.refundRegistration.success": "登记成功",
   // 错误文案按 core 的错误码取固定话术：不回显用户输入和网关原文。
   "operator.refundRegistration.error.unconfirmed": "请先确认登记再提交。",
@@ -64,7 +72,7 @@ const zhCN: Record<keyof typeof enOperatorRefundRegistration, string> = {
   "operator.refundRegistration.error.paymentNotOfJob":
     "这笔退款不在本分录可登记的收款上：普通分录登在本工单的首次付款上，拆分登记的分录登在首次付款或已生效的补付上。",
   "operator.refundRegistration.error.amountMismatch":
-    "退款金额必须等于所选分录的金额。",
+    "退款金额不能超过所选分录的金额。",
   "operator.refundRegistration.error.amountMismatchSplit":
     "拆分登记的分录，每笔退款应等于登记时该笔付款还能退的金额与分录剩余金额中较小的那个，请按这个金额核对。",
   // #2309：拆分登记的分录登满才离开列表，登满的分录也会走到这里。

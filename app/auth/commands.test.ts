@@ -624,7 +624,8 @@ const FORBIDDEN_CELLS: Array<{
     // denyIfNotFinance 先挡角色：参数随便给也进不了 core。
     command: "registerExternalRefund",
     roles: ["requester", "worker"],
-    call: (c) => c.registerExternalRefund("job-1", "entry-1", "re_x", "登记"),
+    call: (c) =>
+      c.registerExternalRefund("job-1", "entry-1", "re_x", "登记", false),
   },
   {
     // worker-1 在 repo 里不存在：去掉角色检查后命令进 core 报
@@ -9918,6 +9919,84 @@ describe("网关外退款登记命令只有财务 Operator 能调（#2134，ADR 
     ]);
   });
 
+  // #2334（#2274 的登记页接）：差额确认是调用方判定好的布尔，门面原样
+  // 透传——true 时首次付款上的部分退款能登记（同事务写差额记录），
+  // false / 不带时 core 按「退款金额小于分录」拒绝，general 带确认也 403。
+  it("registerExternalRefund 的 acceptShortfall 原样透传：finance 带 true 能登记部分退款（差额表同落），带 false 拒，general 带 true 403", async () => {
+    const { repo, marketplace, payments } = setup();
+    const { job, entry } = await seedRegistrable(
+      repo,
+      marketplace,
+      payments,
+    );
+    // 部分退款：金额比分录少 100 分，挂在同一首次付款上、已成功。
+    const intentId = payments.paymentIntents.find(
+      (item) => item.jobId === job.id,
+    )!.id;
+    const partialRefundId = `re_${randomUUID().replaceAll("-", "")}`;
+    await payments.seedExternalRefund({
+      id: partialRefundId,
+      paymentIntentId: intentId,
+      amount: 9_900,
+      status: "succeeded",
+    });
+    const financeOperator = commandsFor(
+      { ...USERS.operator, operatorPermission: "finance" },
+      marketplace,
+    );
+
+    // false：未确认差额，core 拒（shortfallConfirmable 的 amountMismatch）。
+    await expect(
+      financeOperator.registerExternalRefund(
+        job.id,
+        entry.id,
+        partialRefundId,
+        REASON,
+        false,
+      ),
+    ).rejects.toMatchObject({
+      name: "RefundRegistrationError",
+      code: "amountMismatch",
+      shortfallConfirmable: true,
+      refundAmount: 9_900,
+    });
+    expect(await repo.listGatewayRefunds()).toEqual([]);
+
+    // true：门面把确认透传给 core，登记成功，gateway_refunds 与差额记录
+    // 各一条（写库口径由 core 与 repository 契约测试守住）。
+    await financeOperator.registerExternalRefund(
+      job.id,
+      entry.id,
+      partialRefundId,
+      REASON,
+      true,
+    );
+    expect(await repo.listGatewayRefunds()).toMatchObject([
+      { ledgerEntryId: entry.id, reference: partialRefundId, amount: 9_900 },
+    ]);
+    const outcomes = await repo.listGatewayRefundOutcomes([job.id]);
+    expect(outcomes.shortfalls).toEqual([
+      {
+        ledgerEntryId: entry.id,
+        jobId: job.id,
+        paymentIntentId: intentId,
+        entryAmount: 10_000,
+        refundedAmount: 9_900,
+        shortfall: 100,
+      },
+    ]);
+
+    // general Operator 带确认也是 403：门禁在透传之前，不写库。
+    const refundsBefore = await repo.listGatewayRefunds();
+    await expectForbidden("general 登记部分退款（带确认）", () =>
+      commandsFor(
+        { ...USERS.operator, operatorPermission: "general" },
+        marketplace,
+      ).registerExternalRefund(job.id, entry.id, partialRefundId, REASON, true),
+    );
+    expect(await repo.listGatewayRefunds()).toEqual(refundsBefore);
+  });
+
   it("general、未设、null、脏权限（FINANCE / 大小写不同 / 带空格 / 未知值）与 Worker / Requester 一律 403：两个命令都不写库", async () => {
     const { repo, marketplace, payments } = setup();
     const { job, entry, refundId } = await seedRegistrable(
@@ -9933,7 +10012,13 @@ describe("网关外退款登记命令只有财务 Operator 能调（#2134，ADR 
         commands.listRegistrableRefundEntries(job.id),
       );
       await expectForbidden(`${label} 登记网关外退款`, () =>
-        commands.registerExternalRefund(job.id, entry.id, refundId, REASON),
+        commands.registerExternalRefund(
+          job.id,
+          entry.id,
+          refundId,
+          REASON,
+          false,
+        ),
       );
     }
     // 403 全部发生在进 core 之前：gateway_refunds 一条不多。
