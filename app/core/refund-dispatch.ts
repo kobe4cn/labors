@@ -235,12 +235,19 @@ export function refundDispatchRule(deps: {
     // 退完、把退款记录补上；对不上说明这笔 PI 的退款状态已经说不清，
     // 写差额记录终止重试并告警（refundedAmount 是这条分录在本 PI 之前
     // 各来源已退的合计：原路径 0，拆分路径是之前的 parts 加本轮已退的
-    // 来源，和拆分路径其他差额同口径）。核对本身抛错（listRefunds 网关
-    // 故障）或 refundedAmount 为 0 的差额记录写不成：抛回调用方按
-    // 「refund dispatch failed」兜底、下一轮重试，不当成已核对完
+    // 来源，和拆分路径其他差额同口径）。差额记录挂的 PI 和拆分路径其他
+    // 差额同口径（#2088）：拆分路径挂首次付款的 PI（调用方传
+    // shortfallPaymentIntentId；Job 没有首次付款来源时退回本次核对的
+    // PI），原路径就是本次核对的 PI。告警的 paymentIntentId 是差额挂的
+    // PI，sourcePaymentIntentId 是本次核对（出问题）的 PI，uncertain 也
+    // 记它。核对本身抛错（listRefunds 网关故障）或 refundedAmount 为 0
+    // 的差额记录写不成：抛回调用方按「refund dispatch failed」兜底、下
+    // 一轮重试，不当成已核对完
     const reconcileAlreadyCompleted = async (input: {
       entry: LedgerEntry & { jobId: string };
       paymentIntentId: string;
+      /** 对不上时差额记录挂的 PI：拆分路径传首次付款的 PI（#2088），不传时挂 paymentIntentId。 */
+      shortfallPaymentIntentId?: string;
       /** 这次重放要退的金额：核对基准 = 账上已退 + 它。 */
       toRefund: Cents;
       /** 账上口径的已退金额（两条路径各用自己的：原路径 refundedByIntent 加本轮已退，拆分路径来源 refunded 加本轮已退）。 */
@@ -264,6 +271,18 @@ export function refundDispatchRule(deps: {
             refund.status === "succeeded" || refund.status === "pending",
         )
         .reduce((total, refund) => total + refund.amount, 0);
+      // 网关上这笔 PI 里本分录自家发的有效退款（metadata 带分录 id，
+      // #1474）。只认 succeeded / pending（#2210 代理验收）：已 failed /
+      // canceled 的自家退款不计入合计，它的退款号一旦落成 reference，
+      // refund-ledger 会按「失败的落库退款」把金额减掉，账上已退被少算、
+      // 同一 PI 后面的分录可能被误判一致。对不上时它决定告警的
+      // ownRefundFound，一致时它是补落的 reference
+      const ownRefund = gatewayRefunds.find(
+        (refund) =>
+          refund.ledgerEntryId === entry.id &&
+          refund.paymentIntentId === paymentIntentId &&
+          (refund.status === "succeeded" || refund.status === "pending"),
+      );
       if (gatewayTotal !== refundedOnLedger + toRefund) {
         // 对不上：写差额记录终止重试，交人工。告警放在差额写成之后
         // （同「refund capped」的道理）：差额写不成时抛回去兜底、下一
@@ -272,31 +291,27 @@ export function refundDispatchRule(deps: {
         // refundedForEntry 大于 0（拆分路径之前的来源已退过）时差额写
         // 不成不会抛（recordShortfall 只打日志）：告警与 uncertain 照常，
         // 下一轮按落库的 parts 重算、重放撞同一个错再核对一次——和拆分
-        // 差额「写不成就每轮告警一次」同一口径
-        await recordShortfall(entry, paymentIntentId, refundedForEntry);
+        // 差额「写不成就每轮告警一次」同一口径。ownRefundFound 只是标志
+        // （网关上已有本分录自家的有效退款），处理的人据此避免按差额再
+        // 退一遍；字段顺序即输出顺序
+        const shortfallIntentId =
+          input.shortfallPaymentIntentId ?? paymentIntentId;
+        await recordShortfall(entry, shortfallIntentId, refundedForEntry);
         opsAlert("refund-reconcile-mismatch", {
           ledgerEntryId: entry.id,
-          paymentIntentId,
+          paymentIntentId: shortfallIntentId,
+          sourcePaymentIntentId: paymentIntentId,
+          ownRefundFound: ownRefund ? "yes" : "no",
         });
         uncertain.add(paymentIntentId);
         return "mismatch";
       }
       // 一致：网关已退的就是账上已退加这次要退的，当作本轮退完。
-      // reference 优先用网关侧带本分录 id 的那笔退款（规则发的退款
-      // metadata 都带分录 id，#1474），找的还是这笔 PI 上的——同一条
-      // 分录拆分到同一 PI 只有一份；查不到（合计里有网关外退款、没有
-      // metadata）用 reconciled:<PI> 占位，处理的人凭前缀能看出这条
-      // 记录来自对账而非直接派发。只认 succeeded / pending 的那笔（#2210
-      // 代理验收）：已 failed / canceled 的自家退款不计入合计，它的退款
-      // 号一旦落成 reference，refund-ledger 会按「失败的落库退款」把金额
-      // 减掉，账上已退被少算、同一 PI 后面的分录可能被误判一致
-      const reference =
-        gatewayRefunds.find(
-          (refund) =>
-            refund.ledgerEntryId === entry.id &&
-            refund.paymentIntentId === paymentIntentId &&
-            (refund.status === "succeeded" || refund.status === "pending"),
-        )?.id ?? `reconciled:${paymentIntentId}`;
+      // reference 优先用上面找到的自家有效退款——同一条分录拆分到同一
+      // PI 只有一份；查不到（合计里有网关外退款、没有 metadata）用
+      // reconciled:<PI> 占位，处理的人凭前缀能看出这条记录来自对账而非
+      // 直接派发
+      const reference = ownRefund?.id ?? `reconciled:${paymentIntentId}`;
       // 与正常路径同序：先累计本轮已退再落记录，同一 PaymentIntent
       // 后面的封顶按扣掉这笔算
       roundRefundedByIntent.set(
@@ -340,7 +355,11 @@ export function refundDispatchRule(deps: {
       // 只能放一个，而来源顺序里首次付款排最后（端口排好），所有来源退
       // 完还不够时最后走到的一笔就是它（Top-up 都已耗尽）。本轮没有来源
       // 可退（sources 不会为空：走这条路径的 Job 至少有一笔 Top-up）时
-      // 保持 undefined
+      // 保持 undefined。重放核对对不上时同一口径，差额也挂首次付款的
+      // PI（见 reconcileAlreadyCompleted 的 shortfallPaymentIntentId）
+      const initialPaymentIntentId = sources.find(
+        (source) => source.kind === "initial_payment",
+      )?.paymentIntentId;
       let shortfallIntentId: string | undefined;
       for (const source of sources) {
         if (remaining === 0) {
@@ -400,6 +419,9 @@ export function refundDispatchRule(deps: {
               reconciled = await reconcileAlreadyCompleted({
                 entry,
                 paymentIntentId: source.paymentIntentId,
+                // 差额挂首次付款的 PI（#2088）；Job 没有首次付款来源时
+                // （端口允许）undefined，退回挂本来源的 PI
+                shortfallPaymentIntentId: initialPaymentIntentId,
                 toRefund,
                 refundedOnLedger:
                   source.refunded +

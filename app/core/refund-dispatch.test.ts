@@ -3168,7 +3168,7 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
     // record failed 一条，共三条）
     expect(refundErrorLines(error.mock.calls)).toHaveLength(3);
     expect(error).toHaveBeenCalledWith(
-      `[ops-alert] refund-reconcile-mismatch ledgerEntryId=${entry.id} paymentIntentId=${intentId}`,
+      `[ops-alert] refund-reconcile-mismatch ledgerEntryId=${entry.id} paymentIntentId=${intentId} sourcePaymentIntentId=${intentId} ownRefundFound=yes`,
     );
     expect(error).toHaveBeenCalledWith(
       `refund capped for entry ${entry.id} (job ${job.id}, paymentIntent ${intentId}): shortfall recorded for manual handling`,
@@ -3499,7 +3499,7 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
     expect(refundErrorLines(error.mock.calls)).toHaveLength(1);
   });
 
-  it("拆分路径：核对不一致时对这条分录写差额记录（记在首次付款的 PI 上，refundedAmount 是这条分录之前各来源已退的合计）终止重试并告警；同一 PI 后面的分录本轮按 uncertain 跳过", async () => {
+  it("拆分路径：出问题的来源恰好是首次付款、核对不一致时对这条分录写差额记录（记在首次付款的 PI 上，refundedAmount 是这条分录之前各来源已退的合计）终止重试并告警；同一 PI 后面的分录本轮按 uncertain 跳过", async () => {
     const { clock, repo, payments, marketplace } = await setup();
     const firstTopUpAt = new Date(NOW.getTime() - 120_000);
     const paid = await publishPaid(marketplace, payments, "r1");
@@ -3578,7 +3578,7 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
     // 分录的「refund deferred」（uncertain 挡同一 PI 的分录）
     expect(refundErrorLines(error.mock.calls)).toHaveLength(5);
     expect(error).toHaveBeenCalledWith(
-      `[ops-alert] refund-reconcile-mismatch ledgerEntryId=${first.id} paymentIntentId=${paid.intentId}`,
+      `[ops-alert] refund-reconcile-mismatch ledgerEntryId=${first.id} paymentIntentId=${paid.intentId} sourcePaymentIntentId=${paid.intentId} ownRefundFound=yes`,
     );
     expect(error).toHaveBeenCalledWith(
       `refund capped for entry ${first.id} (job ${paid.job.id}, paymentIntent ${paid.intentId}): shortfall recorded for manual handling`,
@@ -3586,6 +3586,141 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
     expect(error).toHaveBeenCalledWith(
       `refund deferred for entry ${second.id} (paymentIntent ${paid.intentId}): refunded amount uncertain this round`,
     );
+  });
+
+  it("拆分路径：出问题的是 Top-up 来源、核对不一致时差额记录挂在首次付款的 PI 上（refundedAmount 为 0），告警 paymentIntentId 是首次付款 PI、sourcePaymentIntentId 是该 Top-up 的 PI；本轮按 uncertain 跳过的仍是 Top-up 的 PI", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const firstTopUpAt = new Date(NOW.getTime() - 120_000);
+    const paid = await publishPaid(marketplace, payments, "r1");
+    const { paymentIntentId: topUpIntentId } = await applyPaidTopUp(
+      repo,
+      payments,
+      paid.job.id,
+      10_000,
+      { amount: 1_200, fee: 62 },
+      firstTopUpAt,
+    );
+    // 分录 2000，按来源拆成 Top-up 1262 + 首次付款 738；第二条分录只
+    // 用来看 uncertain 挡在哪笔 PI 上
+    const entry = await appendRefundEntry(repo, paid.job.id, "r1", 2_000);
+    const second = await appendRefundEntry(repo, paid.job.id, "r1", 1_000);
+
+    // 第一轮：Top-up 那份退成但落 part 失败；第二条分录被 Top-up PI 的
+    // uncertain 挡住
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const record = vi
+      .spyOn(repo, "recordGatewayRefundPart")
+      .mockRejectedValueOnce(new Error("db down"));
+    const refundCalls = vi.spyOn(payments, "refund");
+    const listCalls = vi.spyOn(payments, "listRefunds");
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(refundCalls).toHaveBeenCalledTimes(1);
+    expect(record).toHaveBeenCalledTimes(1);
+    expect(refundErrorLines(error.mock.calls)).toHaveLength(2);
+
+    // 第二轮：Top-up 的 PI 上多了一笔账上不知道的退款，重放撞「已全额
+    // 退款」
+    await payments.seedExternalRefund({
+      id: "re_ext_2237_topup",
+      paymentIntentId: topUpIntentId,
+      amount: 500,
+      status: "succeeded",
+    });
+    payments.failNextRefund(new RefundAlreadyCompletedError());
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect(listCalls).toHaveBeenCalledTimes(1);
+    expect(listCalls).toHaveBeenCalledWith(topUpIntentId);
+    // 差额挂首次付款的 PI（#2088）；Top-up 是第一个来源，之前一分没记
+    // 上，refundedAmount 为 0
+    const { shortfalls } = await repo.listGatewayRefundOutcomes([paid.job.id]);
+    expect(shortfalls).toEqual([
+      {
+        ledgerEntryId: entry.id,
+        jobId: paid.job.id,
+        paymentIntentId: paid.intentId,
+        entryAmount: 2_000,
+        refundedAmount: 0,
+        shortfall: 2_000,
+      },
+    ]);
+    expect(record).toHaveBeenCalledTimes(1);
+    expect(await repo.listGatewayRefundParts([paid.job.id])).toEqual([]);
+    // 五条日志：第一轮 record failed + 第二条分录 deferred；第二轮
+    // refund capped + 告警 + 第二条分录 deferred（仍挡在 Top-up PI 上）
+    expect(refundErrorLines(error.mock.calls)).toHaveLength(5);
+    const alertLine = `[ops-alert] refund-reconcile-mismatch ledgerEntryId=${entry.id} paymentIntentId=${paid.intentId} sourcePaymentIntentId=${topUpIntentId} ownRefundFound=yes`;
+    expect(
+      error.mock.calls.filter((call) => call[0] === alertLine),
+    ).toHaveLength(1);
+    expect(error).toHaveBeenCalledWith(
+      `refund capped for entry ${entry.id} (job ${paid.job.id}, paymentIntent ${paid.intentId}): shortfall recorded for manual handling`,
+    );
+    const deferredLine = `refund deferred for entry ${second.id} (paymentIntent ${topUpIntentId}): refunded amount uncertain this round`;
+    expect(
+      error.mock.calls.filter((call) => call[0] === deferredLine),
+    ).toHaveLength(2);
+    // 告警与日志都不带金额
+    const logged = withoutIds(
+      error.mock.calls.flat().join(" "),
+      entry.id,
+      second.id,
+      paid.job.id,
+      paid.intentId,
+      topUpIntentId,
+    );
+    for (const amount of [2_000, 1_262, 738, 500, 1_000]) {
+      expect(logged).not.toContain(String(amount));
+    }
+  });
+
+  it("原路径：第一次派发就撞「已全额退款」、网关上没有本分录自家的退款、只有网关外退款时，告警 ownRefundFound=no，sourcePaymentIntentId 与 paymentIntentId 相同", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const { job, intentId } = await publishPaid(marketplace, payments, "r1");
+    const entry = await appendRefundEntry(repo, job.id, "r1", 4_000);
+    await payments.seedExternalRefund({
+      id: "re_ext_2237_none",
+      paymentIntentId: intentId,
+      amount: 1_000,
+      status: "succeeded",
+    });
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const listCalls = vi.spyOn(payments, "listRefunds");
+    payments.failNextRefund(new RefundAlreadyCompletedError());
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect(listCalls).toHaveBeenCalledTimes(1);
+    const { refunds, shortfalls } = await repo.listGatewayRefundOutcomes([
+      job.id,
+    ]);
+    expect(refunds).toEqual([]);
+    expect(shortfalls).toEqual([
+      {
+        ledgerEntryId: entry.id,
+        jobId: job.id,
+        paymentIntentId: intentId,
+        entryAmount: 4_000,
+        refundedAmount: 0,
+        shortfall: 4_000,
+      },
+    ]);
+    // refund capped + 告警，共两条
+    expect(refundErrorLines(error.mock.calls)).toEqual([
+      `refund capped for entry ${entry.id} (job ${job.id}, paymentIntent ${intentId}): shortfall recorded for manual handling`,
+      `[ops-alert] refund-reconcile-mismatch ledgerEntryId=${entry.id} paymentIntentId=${intentId} sourcePaymentIntentId=${intentId} ownRefundFound=no`,
+    ]);
+    const logged = withoutIds(
+      error.mock.calls.flat().join(" "),
+      entry.id,
+      job.id,
+      intentId,
+    );
+    expect(logged).not.toContain(String(4_000));
+    expect(logged).not.toContain(String(1_000));
   });
 
   // 验收：网关已退取 status 为 succeeded / pending 的金额之和。pending
@@ -3996,7 +4131,7 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
     // 分录的「refund deferred」
     expect(refundErrorLines(error.mock.calls)).toHaveLength(5);
     expect(error).toHaveBeenCalledWith(
-      `[ops-alert] refund-reconcile-mismatch ledgerEntryId=${first.id} paymentIntentId=${intentId}`,
+      `[ops-alert] refund-reconcile-mismatch ledgerEntryId=${first.id} paymentIntentId=${intentId} sourcePaymentIntentId=${intentId} ownRefundFound=yes`,
     );
     expect(error).toHaveBeenCalledWith(
       `refund deferred for entry ${second.id} (paymentIntent ${intentId}): refunded amount uncertain this round`,
@@ -4399,7 +4534,7 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
       `refund shortfall record failed for entry ${entry.id} (job ${paid.job.id}, paymentIntent ${paid.intentId}): Error`,
     );
     expect(error).toHaveBeenCalledWith(
-      `[ops-alert] refund-reconcile-mismatch ledgerEntryId=${entry.id} paymentIntentId=${paid.intentId}`,
+      `[ops-alert] refund-reconcile-mismatch ledgerEntryId=${entry.id} paymentIntentId=${paid.intentId} sourcePaymentIntentId=${paid.intentId} ownRefundFound=yes`,
     );
     expect(error).toHaveBeenCalledWith(
       `refund dispatch batch stalled for entry ${entry.id} (1 entries this round): no entry advanced`,
