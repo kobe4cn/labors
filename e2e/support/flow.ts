@@ -17,6 +17,7 @@ import type {
 
 import { commandsFor } from "../../app/auth/commands";
 import type { MoneyVerdictKind } from "../../app/core/dispute";
+import type { PhotoUpload } from "../../app/core/marketplace/context";
 import { assertCents } from "../../app/core/money";
 import type { WarrantyClaim } from "../../app/core/warranty-claim";
 import {
@@ -100,6 +101,13 @@ export async function publishE2eJob(
     dropoffLat?: number;
     dropoffLng?: number;
   },
+  // Job 发布照片（#2269，#1492 拆 6/6）：可选，透传给 publishJob 的
+  // photos——走真实的 validateJobPhotos 校验与 PhotoStore.put（e2e 的
+  // S3 桩，服务端 /photos/:ref 读得到），refs 落 job_photos。发布页 UI
+  // 在 e2e 的生产构建里发布不了（无支付网关 503），带照片的 Job 都从
+  // 这里来；测试图用 PLACEHOLDER_JPEG_PHOTO（写法同
+  // raiseE2eDisputeWithPhoto）。
+  photos?: readonly PhotoUpload[],
 ): Promise<Job> {
   // #479：同一 Worker 抢两张 Time Window 重叠的单会被 Core 拦截，每张
   // 发布的单按序号错开 3 小时（每张 2 小时，首尾不相接），主链路里
@@ -120,6 +128,7 @@ export async function publishE2eJob(
     description,
     address,
     coordinates,
+    photos,
   );
 }
 
@@ -199,6 +208,9 @@ function publishMainFlowJob(
     dropoffLat?: number;
     dropoffLng?: number;
   },
+  // Job 发布照片（#2269）：undefined 时整个键不带（与 requiredCredentials
+  // 同一口径，publishJob 按 validateJobPhotos 的 undefined = 无照片）。
+  photos?: readonly PhotoUpload[],
 ): Promise<Job> {
   return marketplace().publishJob({
     requesterId,
@@ -251,6 +263,8 @@ function publishMainFlowJob(
     ...(coordinates?.dropoffLng !== undefined
       ? { dropoffLng: coordinates.dropoffLng }
       : {}),
+    // 照片（#2269）：undefined 时整个键不带。
+    ...(photos !== undefined ? { photos } : {}),
   });
 }
 
