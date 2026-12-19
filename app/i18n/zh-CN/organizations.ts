@@ -71,6 +71,8 @@ const zhCN: Record<keyof typeof enOrganizations, string> = {
     "已撤销付款上限",
   "organizations.members.error.limitInvalid":
     "请输入 NZ$0.01 到 NZ$2,000,000.00 之间的 NZD 金额，最多两位小数",
+  "organizations.members.error.limitAdmin":
+    "管理员不受付款上限约束，不能设置或撤销",
   "organizations.members.error.limitFailed":
     "未能更新该成员的付款上限。",
   "organizations.new.metaTitle": "注册 Organization · Labors",

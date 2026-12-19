@@ -72,6 +72,8 @@ export default {
     "Payment limit revoked",
   "organizations.members.error.limitInvalid":
     "Enter an amount in NZD between NZ$0.01 and NZ$2,000,000.00, with at most 2 decimal places",
+  "organizations.members.error.limitAdmin":
+    "Admins are not subject to a payment limit",
   "organizations.members.error.limitFailed":
     "Couldn't update this member's payment limit.",
   "organizations.new.metaTitle": "Register an Organization · Labors",

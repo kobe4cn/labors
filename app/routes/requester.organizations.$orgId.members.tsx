@@ -13,6 +13,7 @@
 // 已由命令层映射成 HTTP 状态（非法 / 未注册 / 不是 Requester、成员不存在
 // → 404，已是成员 / 最后一个管理员 → 409，权限 → 403），action 按
 // status 转成页面提示、留在本页，不写库的失败路径没有副作用。
+import { useState } from "react";
 import {
   data,
   Form,
@@ -56,6 +57,7 @@ export type MembersActionData = {
   limitSet?: true;
   limitRevoked?: true;
   limitInvalid?: true;
+  limitAdmin?: true;
   limitFailed?: true;
 };
 
@@ -186,8 +188,9 @@ export async function action({ request, params }: Route.ActionArgs) {
  * 设置 / 撤销单人付款上限（#2181）。上限值在这里换算，非法时传空串给
  * 命令层；权限、目标角色与上下界都由命令层实时判断（先权限后输入）：
  * 非管理员 403、目标不是 Member 404 → limitFailed（同一句提示，状态码
- * 照实返回），对管理员设上限与非法 / 超出上下界的值 400 → limitInvalid。
- * 失败都不写库。
+ * 照实返回）；400 时按 intent 分开——设上限的 400 是值非法 / 超出上下
+ * 界（limitInvalid，金额格式文案），撤销不读金额，400 只可能是目标为
+ * 管理员（limitAdmin，#2316 代理验收，不用金额格式文案）。失败都不写库。
  */
 async function limitAction(
   commands: ReturnType<typeof commandsFor>,
@@ -210,7 +213,10 @@ async function limitAction(
   } catch (error) {
     const status = thrownDataStatus(error);
     if (status === 400) {
-      return data<MembersActionData>({ limitInvalid: true }, { status: 400 });
+      if (intent === "setLimit") {
+        return data<MembersActionData>({ limitInvalid: true }, { status: 400 });
+      }
+      return data<MembersActionData>({ limitAdmin: true }, { status: 400 });
     }
     if (status === 403 || status === 404) {
       return data<MembersActionData>({ limitFailed: true }, { status });
@@ -301,6 +307,21 @@ export default function OrganizationMembersPage() {
   // actionData 只认对象：非对象值（如裸 Response 解析出的 ""）当作没有。
   const result = formResultOf(actionData);
 
+  // 上限输入是非受控的（校验在 action 与命令层）：设置 / 撤销成功后换
+  // key 重挂、输入框清空，不保留上一次提交的值（例如撤销后还显示「-1」，
+  // #2316 代理验收）；失败（limitInvalid / limitAdmin / limitFailed）不
+  // 重挂，输入值留给用户改。写法同 operator.credential-types.tsx 的
+  // seenActionData：同一份 action 结果只重挂一次（formResultOf 对对象
+  // 原样返回引用，比较稳定）。
+  const [seenActionResult, setSeenActionResult] = useState(result);
+  const [limitFormKey, setLimitFormKey] = useState(0);
+  if (seenActionResult !== result) {
+    setSeenActionResult(result);
+    if (result?.limitSet === true || result?.limitRevoked === true) {
+      setLimitFormKey((key) => key + 1);
+    }
+  }
+
   const columns: DataTableColumn<(typeof members)[number]>[] = [
     {
       key: "member",
@@ -340,7 +361,12 @@ export default function OrganizationMembersPage() {
           />
           {row.role === "member" ? (
             <div className="flex flex-wrap items-center gap-2">
-              <Form method="post" className="flex items-center gap-2">
+              <Form
+                method="post"
+                // 成功后由上面的 limitFormKey 换 key 重挂、清空输入框。
+                key={`${row.userId}:${limitFormKey}`}
+                className="flex items-center gap-2"
+              >
                 <input type="hidden" name="intent" value="setLimit" />
                 <input type="hidden" name="userId" value={row.userId} />
                 <span className="text-sm text-muted-foreground">
@@ -451,6 +477,11 @@ export default function OrganizationMembersPage() {
       {result?.limitInvalid ? (
         <Alert tone="destructive">
           {t(lang, "organizations.members.error.limitInvalid")}
+        </Alert>
+      ) : null}
+      {result?.limitAdmin ? (
+        <Alert tone="warning">
+          {t(lang, "organizations.members.error.limitAdmin")}
         </Alert>
       ) : null}
       {result?.limitFailed ? (
