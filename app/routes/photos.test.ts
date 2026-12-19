@@ -1780,13 +1780,35 @@ describe("/photos/:ref loader：Job 发布照片（#2266）", () => {
       const { ref } = await seedFor(org);
       const cookie = await routes.commitLogin(new Request("http://x/"), userId);
       const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+      // 非 Operator 被 Job 照片分支拒绝后不得去查证件照（#2336 代理验收补充）
+      const credentialSpy = vi.spyOn(
+        state.repo!,
+        "findWorkerCredentialByPhotoRef",
+      );
 
       expect(await catchStatus(routes, ref, cookie)).toBe(404);
       expect(await catchStatus(routes, ref, cookie, ".data")).toBe(404);
       expect(await catchStatus(routes, randomUUID(), cookie)).toBe(404);
       expect(getSpy).not.toHaveBeenCalled();
+      expect(credentialSpy).not.toHaveBeenCalled();
     },
   );
+
+  it("job_photos 命中但 Job 已查不到：本单 Requester 也 404，存储的 get 没被调用（#2336 代理验收补充）", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    const { ref } = await seedFor(false);
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+    const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+    const jobSpy = vi.spyOn(state.repo!, "getJob").mockResolvedValue(undefined);
+
+    expect(await catchStatus(routes, ref, cookie)).toBe(404);
+    expect(jobSpy).toHaveBeenCalled();
+    expect(getSpy).not.toHaveBeenCalled();
+  });
 
   it("Member 被移出后读组织单的 Job 照片：404 且存储的 get 没被调用（成员关系实时查，ADR 0007）", async () => {
     stubS3Env();
@@ -1870,6 +1892,7 @@ describe("/photos/:ref loader：Job 发布照片（#2266）", () => {
 describe("/photos/:ref loader × 恶意 ref 用例集", () => {
   let findSpy: ReturnType<typeof vi.spyOn> | undefined;
   let warrantyFindSpy: ReturnType<typeof vi.spyOn> | undefined;
+  let jobPhotoFindSpy: ReturnType<typeof vi.spyOn> | undefined;
 
   /**
    * 当事人已登录、Assignment 已引用照片：挡在 ref 校验和授权之间，
@@ -1897,6 +1920,8 @@ describe("/photos/:ref loader × 恶意 ref 用例集", () => {
       state.warrantyClaimStore!,
       "findDisputeByPhotoRef",
     );
+    // Job 照片的查询（#2266）同样不能先于 ref 校验（#2336 代理验收补充）。
+    jobPhotoFindSpy = vi.spyOn(state.repo!, "findJobIdByPhotoRef");
     return { cookie, getSpy };
   }
 
@@ -1909,6 +1934,7 @@ describe("/photos/:ref loader × 恶意 ref 用例集", () => {
     expect(getSpy).not.toHaveBeenCalled();
     expect(findSpy).not.toHaveBeenCalled();
     expect(warrantyFindSpy).not.toHaveBeenCalled();
+    expect(jobPhotoFindSpy).not.toHaveBeenCalled();
   }
 
   it.each(controlChars)("$label：404 且不读存储", async ({ value }) => {
