@@ -135,6 +135,25 @@ function validCredentialTypeIds(
 }
 
 /**
+ * 发布前确认步骤（#1612）的两个候选标志：Favorite 与 Priority 共用一次
+ * 批量读取（loadCandidateInputs，#2217），口径与发布路径
+ * openPhaseForNewJob 完全一致（含排除生效中 Ban 的 Worker，#2215、
+ * #2216）。只返回两个布尔值：Requester 看不到 Worker 被 Ban（GLOSSARY
+ * 「Ban」），不下发原因。每次调用现读，不缓存（多实例约束）。
+ */
+export async function publicPhaseCandidatesFor(
+  repo: CandidateRepo,
+  job: CandidateJob,
+  now: Date,
+): Promise<{ favorite: boolean; priority: boolean }> {
+  const inputs = await loadCandidateInputs(repo, job, now);
+  return {
+    favorite: hasFavoriteCandidateIn(inputs, job, now),
+    priority: hasPriorityCandidateIn(inputs, job, now),
+  };
+}
+
+/**
  * 有没有 Favorite 候选（#15 的口径）：owner（job.requesterId）标为
  * favorite、这张 Job 对其可见、且持有 Job 要求的全部有效 Credential、
  * 当前不在生效中 Ban（#2215：到期 ≤ now 算已到期，口径同 grab 的
@@ -144,22 +163,9 @@ function validCredentialTypeIds(
  * 的人不会被同一 owner 再标 block，这里不用排除 block。job 收窄成
  * CandidateJob（#1612）：发布前的确认步骤只有表单值。查询次数与
  * Priority 共用一次批量读取（loadCandidateInputs，#1611）。
- */
-export async function hasFavoriteCandidates(
-  repo: CandidateRepo,
-  job: CandidateJob,
-  now: Date,
-): Promise<boolean> {
-  return hasFavoriteCandidateIn(
-    await loadCandidateInputs(repo, job, now),
-    job,
-    now,
-  );
-}
-
-/**
- * hasFavoriteCandidates 的纯函数部分：对一份已加载的 CandidateInputs
- * 判定，不发查询。按标记顺序逐个判，查到一个就停。
+ *
+ * 对一份已加载的 CandidateInputs 判定，不发查询。按标记顺序逐个判，
+ * 查到一个就停。
  */
 function hasFavoriteCandidateIn(
   inputs: CandidateInputs,
@@ -202,22 +208,8 @@ function hasFavoriteCandidateIn(
  * 固定、不随 Worker 数增长，不逐人读 workerTierStats /
  * listWorkerCredentials。job 收窄成 CandidateJob（#1612）：发布前的
  * 确认步骤只有表单值。
- */
-export async function hasPriorityCandidates(
-  repo: CandidateRepo,
-  job: CandidateJob,
-  now: Date,
-): Promise<boolean> {
-  return hasPriorityCandidateIn(
-    await loadCandidateInputs(repo, job, now),
-    job,
-    now,
-  );
-}
-
-/**
- * hasPriorityCandidates 的纯函数部分：对一份已加载的 CandidateInputs
- * 判定，不发查询。找到第一个就算命中。
+ *
+ * 对一份已加载的 CandidateInputs 判定，不发查询。找到第一个就算命中。
  */
 function hasPriorityCandidateIn(
   inputs: CandidateInputs,
@@ -330,12 +322,12 @@ export async function openPhaseForReprice(
       hasPriorityCandidates: false,
     });
   }
-  const hasPriority = await hasPriorityCandidates(repo, job, now);
+  const inputs = await loadCandidateInputs(repo, job, now);
   return computeOpenPhases({
     publishedAt: now,
     timeWindowStart: job.timeWindow.start,
     config,
     hasFavoriteCandidates: false,
-    hasPriorityCandidates: hasPriority,
+    hasPriorityCandidates: hasPriorityCandidateIn(inputs, job, now),
   });
 }

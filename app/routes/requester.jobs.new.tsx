@@ -272,7 +272,7 @@ export async function action({ request }: Route.ActionArgs) {
     // 经 worker-visibility 静态依赖 nz-suburbs（见其头注释），本路由会进
     // 客户端 bundle，同样只在这里动态 import。标志只给页面显示：发布时
     // 仍由 openPhaseForNewJob 按发布当时的候选自己算，不用这里的结果。
-    const { hasFavoriteCandidates, hasPriorityCandidates } = await import(
+    const { publicPhaseCandidatesFor } = await import(
       "../core/marketplace/open-phase-candidates"
     );
     // 表单只有 categoryId（还没有 CategorySnapshot 快照）与地址四字段，
@@ -314,12 +314,12 @@ export async function action({ request }: Route.ActionArgs) {
         addressSuburb: parsed.input.address.suburb,
         addressCity: parsed.input.address.city,
       };
-      const now = new Date();
-      const [favorite, priority] = await Promise.all([
-        hasFavoriteCandidates(repo, candidateJob, now),
-        hasPriorityCandidates(repo, candidateJob, now),
-      ]);
-      publicPhaseCandidates = { favorite, priority };
+      // 两个标志共用一次批量读取，口径同发布路径（#2217）。
+      publicPhaseCandidates = await publicPhaseCandidatesFor(
+        repo,
+        candidateJob,
+        new Date(),
+      );
     } catch (candidateError) {
       const errorName =
         candidateError instanceof Error
