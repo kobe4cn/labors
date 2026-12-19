@@ -62,10 +62,19 @@ export function validateJobPhotos(photos: unknown): ValidatedJobPhoto[] {
   if (!Array.isArray(photos)) {
     throw new PublishJobRejectedError("photos", "photosInvalid");
   }
-  if (photos.length > JOB_PHOTO_LIMIT) {
+  // length 只读一次、按下标逐个取、结果放进新建的数组（#2312 代理验收）：
+  // map 会跳过稀疏数组的空洞（[ , ] 原样通过、长度 > 0），还会按调用方
+  // 数组的 Symbol.species 造返回值；下标读取让空洞读成 undefined 被挡成
+  // photosInvalid，返回值也只含校验过的元素。
+  const count = photos.length;
+  if (count > JOB_PHOTO_LIMIT) {
     throw new PublishJobRejectedError("photos", "tooManyPhotos");
   }
-  return photos.map((photo) => validatedJobPhoto(photo));
+  const validated: ValidatedJobPhoto[] = [];
+  for (let index = 0; index < count; index += 1) {
+    validated.push(validatedJobPhoto(photos[index]));
+  }
+  return validated;
 }
 
 /** 单张的形状、字节数与魔数检查（口径见 validateJobPhotos）。 */

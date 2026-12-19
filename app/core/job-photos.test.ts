@@ -193,6 +193,14 @@ describe("validateJobPhotos 形状（photosInvalid）", () => {
     expectRejected([value], "photosInvalid");
   });
 
+  it("稀疏数组的空洞当作非法元素：抛 photosInvalid，不当成合法照片放行（#2312 代理验收）", () => {
+    // eslint-disable-next-line no-sparse-arrays
+    expectRejected([,], "photosInvalid");
+    expectRejected(new Array(2), "photosInvalid");
+    // eslint-disable-next-line no-sparse-arrays
+    expectRejected([JPEG_BYTES, , PNG_BYTES], "photosInvalid");
+  });
+
   it("旧形式的字符串元素（photo-limits 的 legacy 形状）：拒成 photosInvalid，不放行、也不算 photoEmpty", () => {
     expectRejected([""], "photosInvalid");
     expectRejected(["a string is not byte data"], "photosInvalid");

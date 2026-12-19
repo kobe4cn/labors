@@ -2954,6 +2954,8 @@ describe("publishJob 的照片（#2300）", () => {
       submissionToken: "01234567-89ab-cdef-0123-456789abcdef",
       photos: [JPEG_BYTES, PNG_BYTES],
     };
+    const saveRefs = vi.spyOn(repo, "saveJobPhotoRefs");
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
 
     const first = await marketplace.publishJob(input);
     expect(photos.puts).toHaveLength(2);
@@ -2967,6 +2969,25 @@ describe("publishJob 的照片（#2300）", () => {
       photos.puts.map((put) => put.ref),
     );
     expect(payments.paymentIntents).toHaveLength(1);
+    // 直接钉住：saveJobPhotoRefs 总共只调一次，第二次也没有走到被吞掉的
+    // AlreadySaved 日志（#2312 代理验收）。
+    expect(saveRefs).toHaveBeenCalledTimes(1);
+    expect(log).not.toHaveBeenCalled();
+    log.mockRestore();
+  });
+
+  it("对象形式谎报 contentType 但字节合法：put 用嗅探出的类型，不听客户端（#2312 代理验收）", async () => {
+    const { repo, photos, marketplace } = await setup();
+
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      photos: [{ data: PNG_BYTES, contentType: "image/jpeg" }],
+    });
+
+    expect(photos.puts.map((put) => put.contentType)).toEqual(["image/png"]);
+    expect(await repo.listJobPhotoRefs(job.id)).toEqual(
+      photos.puts.map((put) => put.ref),
+    );
   });
 
   it("put 抛错：只记一行固定文案的日志，Job 照常走开放阶段和付款", async () => {
@@ -2981,9 +3002,10 @@ describe("publishJob 的照片（#2300）", () => {
 
     // 完整文案 + 调用次数：jobId 与错误名之外不写任何东西（无照片内容）。
     expect(log).toHaveBeenCalledTimes(1);
-    expect(String(log.mock.calls[0][0])).toBe(
+    // 只有这一个参数：不把错误对象或照片数据作为第二个参数带出去。
+    expect(log.mock.calls[0]).toEqual([
       `job photos for new job ${job.id}: Error`,
-    );
+    ]);
     expect(await repo.listJobPhotoRefs(job.id)).toEqual([]);
     // Job 照常走后面的开放阶段和付款流程（withInstantPayment 下发布即 open）。
     expect(job.status).toBe("open");
@@ -3002,9 +3024,10 @@ describe("publishJob 的照片（#2300）", () => {
     });
 
     expect(log).toHaveBeenCalledTimes(1);
-    expect(String(log.mock.calls[0][0])).toBe(
+    // 只有这一个参数：不把错误对象或照片数据作为第二个参数带出去。
+    expect(log.mock.calls[0]).toEqual([
       `job photos for new job ${job.id}: Error`,
-    );
+    ]);
     expect(photos.puts).toHaveLength(1);
     expect(await repo.listJobPhotoRefs(job.id)).toEqual([]);
     expect(job.status).toBe("open");
