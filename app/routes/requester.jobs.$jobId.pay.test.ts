@@ -214,12 +214,14 @@ const withCapture = (data: Uint8Array | string) => ({
  * 停在 grabbed。approveVariation 走未包装的 marketplace（包装会立即
  * confirmTopUp 到账，造不出 pending）。
  */
-async function seedPendingVariationTopUp(): Promise<{
+async function seedPendingVariationTopUp(
+  options: { requesterId?: string } = {},
+): Promise<{
   job: Job;
   topUp: TopUp;
 }> {
   await seedWorkerRouteUsers(workerRouteState.repo!);
-  const job = await publishPaidOpenJob("requester-1");
+  const job = await publishPaidOpenJob(options.requesterId ?? "requester-1");
   workerRouteState.instantPayment = false;
   // 开关关掉之后再取 marketplace：getServerMarketplace 每次按 state 现包，
   // 先取会拿到还包着即时到账的实例。
@@ -238,7 +240,7 @@ async function seedPendingVariationTopUp(): Promise<{
     note: { text: "Stairs", lang: "en" },
   });
   const result = await marketplace.approveVariation(
-    "requester-1",
+    options.requesterId ?? "requester-1",
     checkedIn.id,
   );
   if (result.kind !== "topUpPending") {
@@ -811,6 +813,154 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 补付分支（#2123）", 
     }
   });
 
+  /**
+   * Organization 单 + 一笔 pending 的 Price Change 补付 + 指定付款上限的
+   * 普通 Member（#2352）：requester-1 是 admin（seedOrganization），
+   * requester-2 加为 member；limitCents 传 undefined 表示未授权额度——
+   * 授权只走 setOrganizationMemberPaymentLimit（add 会剥掉带进来的键）。
+   * 夹具金额 $120 → $150：按快照费率（5% + $0.30）新总额
+   * 15000 + 780 = 15780。
+   */
+  async function seedOrgPriceChangeTopUpWithMember(
+    limitCents: number | undefined,
+  ): Promise<{ job: Job; topUp: TopUp }> {
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await workerRouteState.repo!.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const org = await seedOrganization(workerRouteState.repo!);
+    const { job, topUp } = await seedPendingPriceChangeTopUp({
+      requesterId: org.id,
+    });
+    await workerRouteState.repo!.addOrganizationMember({
+      orgId: org.id,
+      userId: "requester-2",
+      role: "member",
+    });
+    if (limitCents !== undefined) {
+      await workerRouteState.repo!.setOrganizationMemberPaymentLimit(
+        org.id,
+        "requester-2",
+        limitCents,
+      );
+    }
+    return { job, topUp };
+  }
+
+  /** #2352 的门禁用例骨架：以 requester-2（requester-1 是 admin）打开
+   * org 单的补付页，返回 loader 与登录 cookie（写法同上面各用例的顺序：
+   * 先 loadPayRoute 再造数据）。 */
+  async function setupMemberTopUpCase(
+    limitCents: number | undefined,
+  ): Promise<{
+    pay: typeof import("./requester.jobs.$jobId.pay");
+    commitLogin: typeof import("../auth/session.server").commitLogin;
+    job: Job;
+    topUp: TopUp;
+    cookie: string;
+  }> {
+    const { pay, commitLogin } = await loadPayRoute();
+    workerRouteState.stripePublishableKey = "pk_test_2352";
+    const { job, topUp } = await seedOrgPriceChangeTopUpWithMember(limitCents);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-2");
+    return { pay, commitLogin, job, topUp, cookie };
+  }
+
+  it("未授权额度的普通 Member 打开 Organization 单的 Price Change 补付：404，页面请求和 .data 请求一样，网关 0 次调用", async () => {
+    const { pay, job, topUp, cookie } = await setupMemberTopUpCase(undefined);
+    const spy = vi.spyOn(workerRouteState.gateway!, "getPaymentIntent");
+
+    for (const suffix of ["", ".data"]) {
+      const caught = await catchThrown(() =>
+        pay.loader(
+          payLoaderArgs(
+            job.id,
+            { Cookie: cookie },
+            payTopUpUrl(job.id, topUp.id, suffix),
+          ),
+        ),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    }
+    // 门禁在读出 Top-up 之后、调网关之前：一次都不问，不下发付款要素。
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it("额度 15779 的普通 Member（比新总额 15780 差 1 分）：同样 404，网关 0 次调用", async () => {
+    const { pay, job, topUp, cookie } = await setupMemberTopUpCase(15_779);
+    const spy = vi.spyOn(workerRouteState.gateway!, "getPaymentIntent");
+
+    for (const suffix of ["", ".data"]) {
+      const caught = await catchThrown(() =>
+        pay.loader(
+          payLoaderArgs(
+            job.id,
+            { Cookie: cookie },
+            payTopUpUrl(job.id, topUp.id, suffix),
+          ),
+        ),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    }
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it("额度 15780 的普通 Member（正好够新总额）：照常下发这笔 Top-up 的付款要素", async () => {
+    const { pay, job, topUp, cookie } = await setupMemberTopUpCase(15_780);
+
+    const loaded = (await pay.loader(
+      payLoaderArgs(
+        job.id,
+        { Cookie: cookie },
+        payTopUpUrl(job.id, topUp.id),
+      ),
+    )) as { kind?: string; clientSecret?: string };
+
+    expect(loaded.kind).toBe("topUp");
+    // 要素真的下发了（不是按「暂时无法付款」空着过）：secret 是这笔
+    // Top-up 自己 PI 的。
+    expect(topUp.paymentIntentId).toBeDefined();
+    const intent = await workerRouteState.gateway!.getPaymentIntent(
+      topUp.paymentIntentId!,
+    );
+    expect(loaded.clientSecret).toBe(intent.clientSecret);
+  });
+
+  it("Variation 补付：未授权额度的普通 Member 也能打开（Variation 不加额度门禁，ADR 0010）", async () => {
+    const { pay, commitLogin } = await loadPayRoute();
+    workerRouteState.stripePublishableKey = "pk_test_2352";
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await workerRouteState.repo!.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const org = await seedOrganization(workerRouteState.repo!);
+    const { job, topUp } = await seedPendingVariationTopUp({
+      requesterId: org.id,
+    });
+    await workerRouteState.repo!.addOrganizationMember({
+      orgId: org.id,
+      userId: "requester-2",
+      role: "member",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-2");
+
+    const loaded = (await pay.loader(
+      payLoaderArgs(
+        job.id,
+        { Cookie: cookie },
+        payTopUpUrl(job.id, topUp.id),
+      ),
+    )) as { kind?: string; topUpKind?: string; clientSecret?: string };
+
+    expect(loaded.kind).toBe("topUp");
+    expect(loaded.topUpKind).toBe("variation");
+    expect(loaded.clientSecret).toBeDefined();
+  });
+
   it("topUp 不属于这个 Job（另一张单的 pending Top-up）：404，页面请求和 .data 请求一样", async () => {
     const { pay, commitLogin } = await loadPayRoute();
     await seedWorkerRouteUsers(workerRouteState.repo!);
@@ -993,8 +1143,24 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 补付分支（#2123）", 
     const orgPending = await seedPendingPriceChangeTopUp({
       requesterId: org.id,
     });
+    // #2352：org 的普通 Member（未授权额度）走到付款权限门的 404 也要和
+    // 其他门禁完全一样。
+    await workerRouteState.repo!.createUser({
+      id: "requester-3",
+      phone: "+64210000010",
+      role: "requester",
+    });
+    await workerRouteState.repo!.addOrganizationMember({
+      orgId: org.id,
+      userId: "requester-3",
+      role: "member",
+    });
     const own = await commitLogin(new Request("http://x/"), "requester-1");
     const stranger = await commitLogin(new Request("http://x/"), "requester-2");
+    const unprivilegedMember = await commitLogin(
+      new Request("http://x/"),
+      "requester-3",
+    );
 
     const reference = await catchThrown(() =>
       pay.loader(payLoaderArgs(job.id, { Cookie: stranger })),
@@ -1005,6 +1171,7 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 补付分支（#2123）", 
       [appliedJob.id, topUp.id, own],
       [job.id, "not-a-uuid", own],
       [orgPending.job.id, orgPending.topUp.id, stranger],
+      [orgPending.job.id, orgPending.topUp.id, unprivilegedMember],
     ];
     for (const [jobId, topUpId, cookie] of cases) {
       const caught = await catchThrown(() =>
