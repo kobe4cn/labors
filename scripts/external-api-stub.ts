@@ -7,7 +7,8 @@
 // 默认对任何请求回 503（上游不可用）：适配器按 ADR 0011 的失败处理退回
 // 「不可用」，e2e 的业务结果和凭据没配时一样。需要成功响应的用例
 // （#1158 的补全候选）用 route(pathname, handler) 另注册；Stripe 退款
-// 接口用 routeStripeRefunds(stub)（#1573）；AddressFinder 的地址详情
+// 接口用 routeStripeRefunds(stub)（#1573），按退款号查单笔由控制路由
+// POST /__stub/stripe-refunds 登记后应答（#2197）；AddressFinder 的地址详情
 // 用 routeAddressFinderMetadata（scripts/address-finder-stub.ts，#1832）。
 //
 // 记录（跨进程经控制路由读，见 startExternalApiStub）：每条上游请求的
@@ -105,11 +106,65 @@ export function googleTranslateEnv(stub: ExternalApiStub): {
   };
 }
 
+/** 控制路由登记的一笔 Stripe 退款（#2197）：GET /v1/refunds/<id> 按它应答。 */
+interface StubbedStripeRefund {
+  id: string;
+  payment_intent: string;
+  amount: number;
+  status: string;
+}
+
+/** Stripe 退款号在路径上的前缀：GET /v1/refunds/<id> 是按号查单笔。 */
+const STRIPE_REFUND_PATH_PREFIX = "/v1/refunds/";
+/** 控制路由：e2e / smoke 用它往桩里登记一笔退款（#2197），不计入记录。 */
+const STRIPE_REFUNDS_CONTROL_PATH = "/__stub/stripe-refunds";
+
+/**
+ * 控制路由 POST /__stub/stripe-refunds 的请求体：JSON，四个字段都要有且
+ * 类型正确（amount 是正整数，单位分）——登记数据会原样进 GET 应答，形状
+ * 不对宁可拒绝，不让网关侧解析到垃圾。回登记好的对象；不合法回 undefined。
+ */
+function parseStubbedRefund(body: string): StubbedStripeRefund | undefined {
+  let payload: unknown;
+  try {
+    payload = JSON.parse(body);
+  } catch {
+    return undefined;
+  }
+  if (typeof payload !== "object" || payload === null) {
+    return undefined;
+  }
+  const {
+    id,
+    payment_intent: paymentIntent,
+    amount,
+    status,
+  } = payload as Record<string, unknown>;
+  if (
+    typeof id !== "string" ||
+    id === "" ||
+    typeof paymentIntent !== "string" ||
+    paymentIntent === "" ||
+    typeof amount !== "number" ||
+    !Number.isInteger(amount) ||
+    amount <= 0 ||
+    typeof status !== "string" ||
+    status === ""
+  ) {
+    return undefined;
+  }
+  return { id, payment_intent: paymentIntent, amount, status };
+}
+
 /**
  * 让桩应答 Stripe 的退款接口（#1573）：之后 POST /v1/refunds 回一笔 Stripe
  * 形状的成功退款——amount、payment_intent 取自请求体，id 是每个桩自增的
- * re_e2e_<n>。只给测试进程里的 Stripe 网关用（createStripeGateway 的
- * apiBase 指向桩）：服务进程的收款开关关着，不会打到这里。
+ * re_e2e_<n>。测试进程里的 Stripe 网关（createStripeGateway 的 apiBase
+ * 指向桩）用它发退款：e2e 是 advanceRefunds()。服务进程也指向桩
+ * （#2197），收款开关拦住的路径不发 refunds.create；不看开关的 webhook
+ * 退款（refundFailedJobPayment、refundTopUp）现有 e2e 走不到——将来走到
+ * 或收款开关打开，也会被这个成功桩接住（一律回成功，不会走到真 Stripe）。按退款号查单笔（GET
+ * /v1/refunds/<id>，#2197）不在路由表里，由控制路由登记的退款应答。
  */
 export function routeStripeRefunds(stub: ExternalApiStub): void {
   let nextId = 0;
@@ -138,8 +193,11 @@ export function startExternalApiStub(): Promise<ExternalApiStub> {
   // pathname 投影，GET /__stub/request-bodies 给出整条。
   const records: ExternalApiRequestRecord[] = [];
   const routes = new Map<string, ExternalApiRouteHandler>();
+  // 控制路由登记的 Stripe 退款（#2197）：桩进程内的 Map——桩是测试进程，
+  // 不受「Web 服务多实例」约束。GET /v1/refunds/<id> 按它应答。
+  const stripeRefunds = new Map<string, StubbedStripeRefund>();
   const server = createServer((req, res) => {
-    void handle(req, res, baseUrl, records, routes);
+    void handle(req, res, baseUrl, records, routes, stripeRefunds);
   });
   let closing: Promise<void> | undefined;
   let baseUrl = "";
@@ -177,10 +235,12 @@ async function handle(
   baseUrl: string,
   records: ExternalApiRequestRecord[],
   routes: ReadonlyMap<string, ExternalApiRouteHandler>,
+  // 控制路由要往里登记，不能收窄成 ReadonlyMap。
+  stripeRefunds: Map<string, StubbedStripeRefund>,
 ): Promise<void> {
   const url = parseUrl(req.url, baseUrl);
-  // 控制路由：给另一个进程（Playwright）读请求记录用，不计入记录。只认
-  // 两个控制路由的 GET，控制路径下的其余请求 404（不是上游不可用的 503）。
+  // 控制路由：给另一个进程（Playwright）读请求记录、登记退款用，不计入
+  // 记录。控制路径下的其余请求 404（不是上游不可用的 503）。
   if (url !== undefined && url.pathname.startsWith(CONTROL_PREFIX)) {
     if (req.method === "GET" && url.pathname === REQUESTS_PATH) {
       respondJson(
@@ -191,6 +251,26 @@ async function handle(
     }
     if (req.method === "GET" && url.pathname === REQUEST_BODIES_PATH) {
       respondJson(res, records);
+      return;
+    }
+    // 登记一笔退款（#2197）：读请求体的代码在控制分支之后，这个分支要
+    // 自己读。形状不对回 400，不登记。
+    if (req.method === "POST" && url.pathname === STRIPE_REFUNDS_CONTROL_PATH) {
+      let body: Buffer;
+      try {
+        body = await readBody(req);
+      } catch {
+        // 请求体没传完连接就断了：这条连接已经不可用，响应发不出去，直接销毁。
+        req.destroy();
+        return;
+      }
+      const refund = parseStubbedRefund(body.toString("utf8"));
+      if (refund === undefined) {
+        respondJson(res, { error: "invalid refund payload" }, 400);
+        return;
+      }
+      stripeRefunds.set(refund.id, refund);
+      respondJson(res, refund);
       return;
     }
     res.writeHead(404).end();
@@ -220,6 +300,30 @@ async function handle(
     body: body.toString("utf8"),
   });
 
+  // 按退款号查单笔（GET /v1/refunds/<id>，#2197）：路由表只认整段相等，
+  // 管不到带号的路径，在它之前按前缀单独匹配。查不到回 Stripe 的
+  // resource_missing——网关把它映射成「退款不存在」（手工抄错的退款号是
+  // 正常输入）；不能落到下面的 503，那会被当成上游不可用。只接 GET：
+  // POST /v1/refunds（整段）是 routeStripeRefunds 注册的成功桩，照走路由表。
+  if (
+    req.method === "GET" &&
+    url.pathname.startsWith(STRIPE_REFUND_PATH_PREFIX)
+  ) {
+    const refund = stripeRefunds.get(
+      url.pathname.slice(STRIPE_REFUND_PATH_PREFIX.length),
+    );
+    if (refund === undefined) {
+      respondJson(
+        res,
+        { error: { type: "invalid_request_error", code: "resource_missing" } },
+        404,
+      );
+      return;
+    }
+    respondJson(res, { object: "refund", ...refund });
+    return;
+  }
+
   const handler = routes.get(url.pathname);
   if (handler === undefined) {
     res
@@ -247,11 +351,15 @@ async function handle(
   res.writeHead(result.status ?? 200, headers).end(result.body);
 }
 
-/** 控制路由的应答：200 加 JSON（UTF-8），Content-Length 按字节算。 */
-function respondJson(res: ServerResponse, payload: unknown): void {
+/** 控制路由的应答：JSON（UTF-8），默认 200，Content-Length 按字节算。 */
+function respondJson(
+  res: ServerResponse,
+  payload: unknown,
+  status = 200,
+): void {
   const body = JSON.stringify(payload);
   res
-    .writeHead(200, {
+    .writeHead(status, {
       "Content-Type": "application/json; charset=utf-8",
       "Content-Length": Buffer.byteLength(body),
     })
