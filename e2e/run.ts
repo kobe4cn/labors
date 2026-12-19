@@ -525,12 +525,18 @@ async function main(): Promise<number> {
       // Customer / SetupIntent。三个必填项启动判定要求配（#1452），给测试
       // 前缀的假值；STRIPE_ALLOW_TEST_KEYS 置空 = 生产不放行测试 key，收款
       // 开关关闭：发布 503、付款页「暂时无法付款」、start 得 503，服务进程
-      // 不向 Stripe 发任何请求。每次发布被拒会多一条
-      // stripe-collection-disabled 告警日志，属预期。
+      // 不向 Stripe 发任何写请求。每次发布被拒会多一条
+      // stripe-collection-disabled 告警日志，属预期。唯一的例外是
+      // STRIPE_API_BASE 指向外部服务桩（#2197）：getRefund（运营端「登记
+      // 网关外退款」按退款号核对）不受收款开关限制，登记会向桩发
+      // GET /v1/refunds/<id>——桩上这条路由由 spec 经控制路由
+      // POST /__stub/stripe-refunds 登记，未登记的退款号回 404
+      // resource_missing（网关映射成「退款不存在」）。
       STRIPE_SECRET_KEY: "sk_test_e2e",
       STRIPE_PUBLISHABLE_KEY: "pk_test_e2e",
       STRIPE_WEBHOOK_SECRET: "whsec_e2e",
       STRIPE_ALLOW_TEST_KEYS: "",
+      STRIPE_API_BASE: apiStub.baseUrl,
       // PAYMENT_GATEWAY 显式置空（#1352，#1302 的 D1）：它是只给 Vitest 的
       // 支付替身开关（由 vite.config.ts 的 test.env 设），e2e 起的是生产
       // 服务，设了任何非空值都拒绝启动。置空后不受跑 e2e 的 shell 里有没有

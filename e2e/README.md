@@ -45,9 +45,12 @@ CI 和沙箱不需要 docker / MinIO。
 不要把请求体打进断言输出。
 
 Stripe 退款（#1573）：run.ts 用 `routeStripeRefunds(apiStub)` 给桩注册 `POST /v1/refunds`，
-按请求体回一笔成功退款。服务进程收款开关关着，不向 Stripe 发请求；退款由测试进程的
+按请求体回一笔成功退款。服务进程收款开关关着，唯一的 Stripe 请求是运营端「登记网关外
+退款」按退款号的查询（#2197：`STRIPE_API_BASE` 指向桩，`getRefund` 发
+`GET /v1/refunds/<id>`；桩上这笔退款由 spec 经控制路由 `POST /__stub/stripe-refunds`
+登记，未登记的退款号回 404 resource_missing）。退款发放本身仍由测试进程的
 `advanceRefunds()`（`e2e/support/db.ts`，Stripe 网关指向桩）推进到期规则时发出，场景在
-`e2e/refund-flow.spec.ts`。
+`e2e/refund-flow.spec.ts` 与 `e2e/refund-registration-scenario.spec.ts`。
 
 - Ctrl-C / SIGTERM 中断后同样清理（停服务、DROP 临时库、关 S3 桩和外部服务桩），清理
   完成才退出：SIGINT 退出码 130，SIGTERM 143。清理期间再收到一次信号会直接强退，
