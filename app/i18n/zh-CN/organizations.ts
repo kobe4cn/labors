@@ -1,5 +1,6 @@
 // 简体中文字典，/requester/organizations 与 Requester 导航「Organization」项的键
-//（organizations.*，#2177），与 en/organizations.ts 的键集合一致
+//（organizations.*，#2177）、注册页 /requester/organizations/new 的键
+//（organizations.new.*，#2178），与 en/organizations.ts 的键集合一致
 //（Record<keyof typeof enOrganizations, string> 强制齐全）。
 import enOrganizations from "../en/organizations";
 
@@ -12,6 +13,20 @@ const zhCN: Record<keyof typeof enOrganizations, string> = {
   "organizations.role.admin": "管理员",
   "organizations.role.member": "Member",
   "organizations.paymentMethodLink": "付款方式",
+  "organizations.new.metaTitle": "注册 Organization · Labors",
+  "organizations.new.title": "注册 Organization",
+  "organizations.new.description":
+    "注册后你将成为这个 Organization 的管理员。",
+  "organizations.new.field.name": "Organization 名称",
+  "organizations.new.field.nzbn": "NZBN",
+  "organizations.new.field.nzbnHelp": "13 位数字的新西兰商业编号（只校验格式）",
+  "organizations.new.field.gstNumber": "GST 号（可空）",
+  "organizations.new.field.gstNumberHelp": "8 或 9 位数字，已注册 GST 时填写",
+  "organizations.new.error.name": "请输入合法的 Organization 名称",
+  "organizations.new.error.nzbn": "NZBN 必须是 13 位数字",
+  "organizations.new.error.gstNumber": "GST 号必须是 8 或 9 位数字",
+  "organizations.new.submit": "注册",
+  "organizations.new.submitting": "注册中…",
 };
 
 export default zhCN;
