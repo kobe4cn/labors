@@ -521,6 +521,43 @@ describe("/requester/jobs/:jobId loader：本人的单", () => {
     expect(data.serviceFeeCents).toBe(900);
   });
 
+  // #2266：照片地址按 saveJobPhotoRefs 的顺序下发（ref 故意不按字典序
+  // 排，排序或倒序都会变红）；只下发拼好的 /photos/<ref>。
+  it("photoSrcs 按 saveJobPhotoRefs 的顺序下发 /photos/<ref>；没有照片的单为 []", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    const mine = await seedMyJob(repo);
+    const refs = [
+      "9b2c1e4a-0000-4000-8000-000000000003",
+      "1a2b3c4d-0000-4000-8000-000000000001",
+      "5e6f7a8b-0000-4000-8000-000000000002",
+    ];
+    await repo.saveJobPhotoRefs(mine.id, refs);
+    const bare = await repo.saveJob({
+      requesterId: "requester-1",
+      title: "No photos",
+      description: { text: "Nothing attached", lang: "en" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-10T08:00:00Z"),
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const withPhotos = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(mine.id, { Cookie: cookie }),
+    )) as { photoSrcs: string[] };
+    const withoutPhotos = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(bare.id, { Cookie: cookie }),
+    )) as { photoSrcs: string[] };
+
+    expect(withPhotos.photoSrcs).toEqual(refs.map((ref) => `/photos/${ref}`));
+    expect(withoutPhotos.photoSrcs).toEqual([]);
+  });
+
   // #1890 拆 1/2：地址行按四字段顺序拼好下发；坐标数值是隐私数据
   //（ADR 0017），连 JSON 序列化后的 loader 返回值里都不能出现——
   // 页面 HTML 与 .data 都由它序列化而来，锁住这里就锁住了两处。
@@ -1753,6 +1790,23 @@ describe("/requester/jobs/:jobId loader：404", () => {
     // #1912：Organization Member 代看（ADR 0007 走现有门）同样拿到地址行
     //（seedOpenJob 的四字段按 ", " 拼好；非送货单没有送达地址）。
     expect(data.pickupAddress).toBe("12 Main Street, Mt Wellington, Auckland, 1060");
+  });
+
+  it("Member 打开 Organization 的单：同样拿到按顺序的 photoSrcs（#2266）", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    const { job } = await seedOrgJob(true);
+    const refs = [
+      "c0ffee00-0000-4000-8000-000000000002",
+      "0badf00d-0000-4000-8000-000000000001",
+    ];
+    await workerRouteState.repo!.saveJobPhotoRefs(job.id, refs);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-2");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { photoSrcs: string[] };
+
+    expect(data.photoSrcs).toEqual(refs.map((ref) => `/photos/${ref}`));
   });
 
   it("admin 打开 Organization 的单：同样放行（本人不是 Job 的 requesterId）", async () => {

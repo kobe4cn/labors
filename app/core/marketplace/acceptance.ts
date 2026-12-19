@@ -38,6 +38,7 @@ import {
   sendSmsToRequesterSide,
 } from "./shared";
 import { TopUpAlreadyPendingError } from "./top-up-already-pending";
+import { cancelAndVoidTopUp } from "./top-up-void";
 
 /**
  * approveVariation 的结果（#2186，ADR 0018「先记待补付，到账再生效」）：
@@ -375,11 +376,14 @@ export async function autoRejectVariationDue(
  * 一次 Top-up（#1101：一轮推进只查一次，查库次数不随全表数据量
  * 增长），只碰 kind=variation、status=pending、assignmentId 与
  * variationIndex 都对得上被拒那条的；Price Change 的 Top-up 与别的
- * 状态不动。有 PI 的先取消：canceled → 作废；succeeded（取消前已
- * 扣款）→ 不动，Top-up 留 pending，晚到的钱由 confirmTopUp 全额退回
- *（#2185）；网关抛错只记告警、留 pending（PI 状态未知，留在 pending
- * 才能让晚到的钱走退回路径）。没 PI 的直接作废。取消段任何单条失败
- * 只记告警，不让整轮推进抛错（saveSystemState 照常落库）。
+ * 状态不动。逐笔走共用的 cancelAndVoidTopUp（#2293）：有 PI 的先取消
+ * 再作废，只作废仍是 pending 的那笔（#2326）；回 "paid"（取消前已
+ * 扣款）或 "stale"（作废前已转终态）都跳过、不告警。"paid" 的 Top-up
+ * 留 pending，Variation 已被拒，晚到的钱由 confirmTopUp 全额退回
+ *（#2185）；"stale" 的已不是 pending，不再动它。网关或
+ * 库抛错只记告警、留 pending（PI 状态未知，留在 pending 才能让晚到
+ * 的钱走退回路径）。单笔失败只记告警，不让整轮推进抛错
+ *（saveSystemState 照常落库）。
  */
 async function cancelRejectedVariationTopUps(
   ctx: MarketplaceContext,
@@ -417,18 +421,10 @@ async function cancelRejectedVariationTopUps(
     );
     for (const topUp of matching) {
       try {
-        if (topUp.paymentIntentId !== undefined) {
-          const outcome = await ctx.payments.cancelPaymentIntent(
-            topUp.paymentIntentId,
-          );
-          // 取消前已扣款成功：取消不了，Top-up 留 pending，晚到的钱由
-          // confirmTopUp 全额退回（#2185），这里不动
-          if (outcome.outcome === "succeeded") {
-            continue;
-          }
-        }
-        // 没 PI 的直接作废；取消成功的作废
-        await repo.voidTopUp(topUp.id);
+        // 共用步骤（#2293）：回 "paid"（取消前已扣款，留 pending 交给
+        // confirmTopUp 全额退回）或 "stale"（作废前已不是 pending）都
+        // 当跳过、不告警；网关或库的错原样上抛，落进下面的 catch
+        await cancelAndVoidTopUp(ctx, topUp);
       } catch (error) {
         // 告警只带 id 与错误名，不带错误 message（可能含隐私）
         const errorName = error instanceof Error ? error.name : typeof error;

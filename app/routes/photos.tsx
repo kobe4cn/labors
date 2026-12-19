@@ -8,7 +8,10 @@
 // 每次实时查库，ADR 0007，不缓存）；Dispute 记录里的说明照片
 // （#658，disputes.photoRefs）与质保期 Dispute 的说明照片（#1335，
 // warranty_disputes.photoRefs，#432 decided 第 5 条）都按对应
-// Assignment 的同一份 canViewAssignmentNow 放行；Worker Credential 的
+// Assignment 的同一份 canViewAssignmentNow 放行；Job 发布照片（#2266，
+// job_photos）按 app/core/job-photo-access.ts 的 canViewJobPhoto 放行
+//（本单 Requester、组织单的现任 Member、Operator，Worker 一律不放行，
+// Worker 的规则由 #1492 的下一张子票加）；Worker Credential 的
 // 证件照片（#496，worker_credentials.photoRef）只给 Operator
 //（general / finance 两档都放：审核 Credential 归普通运营），上传照片的 Worker 本人、别的
 // Worker、Requester 一律 404（#14 决定 4）。打回照片与返工前的历史
@@ -22,6 +25,7 @@ import type { Route } from "./+types/photos";
 import { requireUser } from "../auth/session.server";
 import { canViewAssignmentNow } from "../core/assignment-view";
 import { beforePhotoRefsOf } from "../core/before-photos";
+import { canViewJobPhoto } from "../core/job-photo-access";
 import {
   getServerDisputes,
   getServerWarrantyClaimStore,
@@ -57,7 +61,8 @@ export async function loader({ params, request }: Route.LoaderArgs) {
   //（#238 推翻 #49 B1 中打回照片不放行的规定；旧数据的
   // evidencePhotoRefs 可能没有，用 ?.）。Dispute 说明照片的查询
   //（findByPhotoRef，#658）、质保期 Dispute 说明照片的查询
-  //（findDisputeByPhotoRef，#1335）和证件照片的查询
+  //（findDisputeByPhotoRef，#1335）、Job 发布照片的查询
+  //（findJobIdByPhotoRef，#2266）和证件照片的查询
   //（findWorkerCredentialByPhotoRef，#496）各有自己的端口方法，见
   // 下面的授权分支。
   const repo = getServerRepository();
@@ -111,12 +116,24 @@ export async function loader({ params, request }: Route.LoaderArgs) {
         warrantyAssignment === undefined ||
         !(await canViewAssignmentNow(user, warrantyAssignment, isOrgMember))
       ) {
-        const credential =
-          user.role === "operator"
-            ? await repo.findWorkerCredentialByPhotoRef(ref)
-            : undefined;
-        if (credential === undefined) {
-          throw data(null, { status: 404 });
+        // Job 发布照片（#2266，#1492 拆 3/6）：按 ref 查一条 job_photos
+        // 记录（每请求固定 1 次），命中且 Job 存在、canViewJobPhoto 放行
+        //（本单 Requester、组织单的现任 Member、Operator）就取图；
+        // Worker 本票一律不放行。不放行或 Job 不存在时落到证件照分支，
+        // 最终与「不存在」同一个 404。
+        const jobId = await repo.findJobIdByPhotoRef(ref);
+        const job = jobId === undefined ? undefined : await repo.getJob(jobId);
+        if (
+          job === undefined ||
+          !(await canViewJobPhoto(user, job, isOrgMember))
+        ) {
+          const credential =
+            user.role === "operator"
+              ? await repo.findWorkerCredentialByPhotoRef(ref)
+              : undefined;
+          if (credential === undefined) {
+            throw data(null, { status: 404 });
+          }
         }
       }
     }

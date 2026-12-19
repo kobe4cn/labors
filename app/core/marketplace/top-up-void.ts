@@ -1,7 +1,7 @@
 // 「取消 PI 再作废」的共用步骤（#2293，ADR 0018「Job 状态一变就作废；
 // Requester 也可以自己放弃」）：Requester 主动放弃补付（abandonTopUp）
-// 调用它，之后的 due rule 子票复用；顺序照 Variation 过期作废
-// （acceptance.ts 目前仍是自己的一份内联实现，没有改走这里）。放独立模块：jobs.ts 已 import acceptance.ts，反向 import 会成环
+// 调用它，之后的 due rule 子票复用；Variation 过期作废
+//（acceptance.ts 的 cancelRejectedVariationTopUps）也走这里。放独立模块：jobs.ts 已 import acceptance.ts，反向 import 会成环
 // （与 top-up-already-pending.ts 拆出的原因相同）。
 
 import type { PaymentGateway, Repository, TopUp } from "../ports";
@@ -14,7 +14,7 @@ import type { PaymentGateway, Repository, TopUp } from "../ports";
  *   消不了）什么都不写、回 "paid"：钱已到网关，不得作废——Top-up 留
  *   pending，晚到的钱由 confirmTopUp 生效或全额退回（ADR 0018）。调用
  *   方据此决定是抛业务错（abandonTopUp）还是留给 confirmTopUp 兜底
- *   （Variation 过期作废）。
+ *   （cancelRejectedVariationTopUps）。
  * - 没有 PI（建 PI 前中断）直接尝试作废。
  * - 作废走 voidPendingTopUp（#2326）：只作废**仍是 pending** 的那笔，
  *   转不成功（到手快照已过时——同价改价沿用了这笔、到账转 applied，

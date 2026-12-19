@@ -1796,7 +1796,7 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         );
       }
       // 取消 PI 再作废是共用步骤（顺序照 Variation 过期作废，due rule
-      // 子票复用；acceptance.ts 目前仍是自己的一份内联实现）。取消回
+      // 子票复用）。取消回
       // succeeded 是 Requester 正在付款的竞态：绝不作废
       // （那笔钱会被 confirmTopUp 生效或全额退回），抛业务错；回
       // "stale" 是作废前这笔已不是 pending（同价改价沿用后到账转

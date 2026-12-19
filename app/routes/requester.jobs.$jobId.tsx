@@ -840,11 +840,18 @@ export async function loader({ request, params }: Route.LoaderArgs) {
               topUp.kind === "price_change" && topUp.status === "pending",
           ) ?? null)
       : null;
+  // Job 发布照片（#2266）：按 listJobPhotoRefs 的顺序（position 升序）
+  // 只下发拼好的地址；ref 已是 UUID，不另编码（同上面验收照片的拼法）。
+  // 本页的归属门已放行，/photos/:ref 再按 canViewJobPhoto 自己判一次。
+  const photoSrcs = (await repo.listJobPhotoRefs(job.id)).map(
+    (ref) => `/photos/${ref}`,
+  );
   return {
     lang,
     title: row.title,
     translatedTitle,
     description: job.description,
+    photoSrcs,
     translatedDescription,
     organizationName,
     status: row.status,
@@ -1816,6 +1823,7 @@ export default function RequesterJobDetailPage() {
     description,
     translatedTitle,
     translatedDescription,
+    photoSrcs,
     organizationName,
     status,
     isDelivery,
@@ -2229,6 +2237,25 @@ export default function RequesterJobDetailPage() {
           />
         </div>
       </Card>
+      {/* Job 发布照片（#2266）：不是现场证据，不加 PhotoWatermark；没有
+          照片的单整块不渲染。网格同打回照片（sm 以上两栏）。 */}
+      {photoSrcs.length > 0 && (
+        <Card>
+          <h2 className="text-base font-semibold">
+            {t(lang, "requester.jobDetail.photosTitle")}
+          </h2>
+          <div className="mt-3 grid gap-2 sm:grid-cols-2">
+            {photoSrcs.map((src, index) => (
+              <img
+                key={src}
+                src={src}
+                alt={`${t(lang, "requester.jobDetail.photoAlt")} ${index + 1}`}
+                className="h-auto w-full"
+              />
+            ))}
+          </div>
+        </Card>
+      )}
       {/* 已取消的单一律不渲染带「合计应付」的 PriceBreakdown（#783 的
           决定）：Grab 后取消（#893）金额由取消金额卡按账本分行列出，
           Grab 前取消只看下面的发布时金额卡（#695）与退款区（取消后服务
