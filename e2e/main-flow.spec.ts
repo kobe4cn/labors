@@ -369,6 +369,25 @@ async function expectDrawerLinesNoWrap(page: Page, drawer: Locator) {
 }
 
 /**
+ * 批次明细页已登记行的银行流水号（#2282，#2258 问题 4 选 A）：整段
+ * 不折行——元素的 white-space 是 nowrap、高度不超过单行行高。1280 宽下
+ * 「转账登记」列放不下时靠 DataTable 的 overflow-auto 容器横滚，流水号
+ * 不从中间断开。
+ */
+async function expectReferenceOneLine(reference: Locator) {
+  const check = await reference.evaluate((el) => {
+    const style = getComputedStyle(el);
+    return {
+      text: el.textContent,
+      nowrap: style.whiteSpace === "nowrap",
+      oneLine: el.getBoundingClientRect().height <= parseFloat(style.lineHeight),
+    };
+  });
+  expect(check.nowrap, String(check.text)).toBe(true);
+  expect(check.oneLine, String(check.text)).toBe(true);
+}
+
+/**
  * 付款方式页 action（#1319）被门禁挡下：状态码符合预期，并且不带
  * Set-Cookie（被拒的请求不能动会话 cookie）。
  *
@@ -14682,6 +14701,64 @@ test.describe.serial("主链路", () => {
     // 也不把表格撑出容器——1280 下容器不横滚（原视口即 1280 宽）。
     await expect.poll(() => overflowOf(tableWrap)).toBeLessThanOrEqual(0);
     await expect(line.locator("form")).toHaveCount(0);
+
+    // #2282（#2258 问题 4 选 A）：登记过 TX123 后照父票 Scenario 从入口走
+    // 一遍——/operator/payouts 点本批次历史行打开打款明细抽屉（这一行此刻
+    // 已是 Transferred，正是 #2258 报截断的场景），1280×800 下明细格不折行；
+    // 关抽屉点行末 P<seq> 链接回批次明细页，流水号 TX123 整段一行。en 存
+    // 一张 1280 宽截图，视口用完恢复，免得影响后面的步骤。
+    const scenarioViewport = page.viewportSize();
+    if (!scenarioViewport) {
+      throw new Error("operatorPage 需要固定视口：viewportSize() 为空");
+    }
+    await page.setViewportSize({ width: 1280, height: 800 });
+    try {
+      // 历史行按批次链接的 href 定位：语言切换不改 href，en / zh-CN 两段
+      // 都用这个办法找到本批次的行。
+      await page.goto("/operator/payouts");
+      expect(page.viewportSize()).toMatchObject({ width: 1280, height: 800 });
+      const historyRow = page
+        .locator("section")
+        .filter({ has: page.getByRole("heading", { name: "Payout history" }) })
+        .locator("tbody tr")
+        .filter({ has: page.locator(`a[href="${batchPath}"]`) });
+      await expect(historyRow).toHaveCount(1);
+      await historyRow.click();
+      const drawer = page.getByRole("dialog");
+      await expect(drawer).toBeVisible();
+      await expect(
+        drawer.getByRole("heading", { name: "Payout detail" }),
+      ).toBeVisible();
+      const drawerWorkerRow = drawer
+        .getByRole("row")
+        .filter({ hasText: "Worker 1" });
+      await expect(drawerWorkerRow).toHaveCount(1);
+      await expect(drawerWorkerRow.getByRole("cell").nth(3)).toHaveText(
+        "Transferred",
+      );
+      await expectDrawerLinesNoWrap(page, drawer);
+      await page.keyboard.press("Escape");
+      await expect(drawer).toBeHidden();
+
+      const batchLink = historyRow.getByRole("cell").nth(6).getByRole("link");
+      await expect(batchLink).toHaveCount(1);
+      await batchLink.click();
+      await expect(page).toHaveURL(new RegExp(`${batchPath}$`));
+      await expect(drawer).toBeHidden();
+      const referenceDd = page
+        .getByRole("table")
+        .locator("dd")
+        .filter({ hasText: "TX123" });
+      await expect(referenceDd).toHaveCount(1);
+      await expectReferenceOneLine(referenceDd);
+      await fullPageScreenshot(
+        page,
+        "test-results/payout-batch-reference-nowrap-1280-en.png",
+      );
+    } finally {
+      await page.setViewportSize(scenarioViewport);
+    }
+
     expect(await lineOf(payoutLineId)).toMatchObject({ status: "paid" });
     expect(await resultsOn(payoutLineId)).toMatchObject([
       {
@@ -14992,6 +15069,59 @@ test.describe.serial("主链路", () => {
       "银行 / 支行号不在登记范围内，打款前请人工核对",
     );
     expect(await resultsOn(thirdLineId)).toHaveLength(1);
+
+    // #2282：zh-CN 下把上面的场景再走一遍——抽屉里第三批已是「已转账」、
+    // 明细格不折行；批次页流水号 TX-BATCH 整段一行。存一张 zh-CN 的
+    // 1280 宽截图，看完切回 en，不把语言偏好漏给后面的步骤。
+    await page.setViewportSize({ width: 1280, height: 800 });
+    try {
+      const zhHistoryRow = page
+        .locator("section")
+        .filter({ has: page.getByRole("heading", { name: "打款历史" }) })
+        .locator("tbody tr")
+        .filter({ has: page.locator(`a[href="${thirdBatchPath}"]`) });
+      await switchLang(page, "zh-CN", "/operator/payouts");
+      await expect(page.locator("h1")).toHaveText("打款与对账");
+      expect(page.viewportSize()).toMatchObject({ width: 1280, height: 800 });
+      await expect(zhHistoryRow).toHaveCount(1);
+      await zhHistoryRow.click();
+      const drawer = page.getByRole("dialog");
+      await expect(drawer).toBeVisible();
+      await expect(
+        drawer.getByRole("heading", { name: "打款明细" }),
+      ).toBeVisible();
+      // 第三批的 Worker 是 #1295 用例新建的账号（没有 displayName），抽屉里
+      // 显示的是 id；批次只有一行，取首行断言状态，不按名字筛。
+      await expect(drawer.locator("tbody tr")).toHaveCount(1);
+      await expect(
+        drawer.locator("tbody tr").first().getByRole("cell").nth(3),
+      ).toHaveText("已转账");
+      await expectDrawerLinesNoWrap(page, drawer);
+      await page.keyboard.press("Escape");
+      await expect(drawer).toBeHidden();
+
+      const zhBatchLink = zhHistoryRow
+        .getByRole("cell")
+        .nth(6)
+        .getByRole("link");
+      await expect(zhBatchLink).toHaveCount(1);
+      await zhBatchLink.click();
+      await expect(page).toHaveURL(new RegExp(`${thirdBatchPath}$`));
+      await expect(drawer).toBeHidden();
+      const zhReferenceDd = page
+        .getByRole("table")
+        .locator("dd")
+        .filter({ hasText: "TX-BATCH" });
+      await expect(zhReferenceDd).toHaveCount(1);
+      await expectReferenceOneLine(zhReferenceDd);
+      await fullPageScreenshot(
+        page,
+        "test-results/payout-batch-reference-nowrap-1280-zh.png",
+      );
+    } finally {
+      await page.setViewportSize(scenarioViewport);
+    }
+
     await switchLang(page, "en", thirdBatchPath);
     await expect(thirdRow.getByRole("cell").nth(7)).toHaveText("Transferred");
 

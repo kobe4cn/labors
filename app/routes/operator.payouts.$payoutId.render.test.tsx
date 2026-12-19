@@ -604,6 +604,35 @@ describe("批次明细页：逐行登记（#1441）", () => {
     }
   });
 
+  // #2258 问题 4 拍板选 A：银行流水号整段不折行（#1607 当时给它 break-all
+  // 是为了不撑宽列，以 #2258 为准），1280px 下列放不下时靠 DataTable 的
+  // 横向滚动容器滚出来看。其余登记信息（操作人、登记时间、原因）照旧折行。
+  it("已登记行的银行流水号不折行：dd 带 whitespace-nowrap 和 font-mono、不带 break-all，表格外层是横向滚动容器", () => {
+    const html = renderBatch(WITH_LINES);
+
+    const rows = rowHtmls(html);
+    expect(rows).toHaveLength(2);
+    const cell = recordCell(rows[1]!);
+    // 登记格里包含 TX123 的 dd 恰好一个，nowrap 落在它身上。
+    const referenceDds = [
+      ...cell.matchAll(/<dd\b[^>]*class="([^"]*)"[^>]*>(.*?)<\/dd>/gs),
+    ].filter((dd) => textOf(dd[2]!) === "TX123");
+    expect(referenceDds).toHaveLength(1);
+    const classes = referenceDds[0]![1]!.split(/\s+/);
+    expect(classes).toContain("whitespace-nowrap");
+    expect(classes).toContain("font-mono");
+    expect(classes).not.toContain("break-all");
+
+    // 流水号撑宽的列从表格外层的横向滚动容器滚出来看，不是撑破页面。
+    const tableStart = html.indexOf("<table");
+    expect(tableStart).toBeGreaterThan(0);
+    const wrapOpen = html.lastIndexOf("<div", tableStart);
+    expect(wrapOpen).toBeGreaterThan(0);
+    expect(attrs(html.slice(wrapOpen, tableStart)).class).toContain(
+      "overflow-auto",
+    );
+  });
+
   it("已转账但不带流水号的行：只显示操作人与登记时间，没有空着的流水号一栏", () => {
     const { bankReference: _omitted, ...withoutReference } =
       WITH_LINES.lines[1]!.record!;

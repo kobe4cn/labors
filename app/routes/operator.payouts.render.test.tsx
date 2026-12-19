@@ -542,6 +542,17 @@ describe("打款页：抽屉明细表 1280 宽单元格不折行（#2281）", ()
         }
       }
 
+      // 列头也不折行：zh-CN 的「扣回」曾在 1280 宽被拆成上下两行（#2304
+      // 代理验收）。抽屉是页面里唯一带这四列的表，取它的 thead。
+      const thead = html.match(/<thead>(.*?)<\/thead>/s)![1]!;
+      const ths = [...thead.matchAll(/<th\b[^>]*>(.*?)<\/th>/gs)].map(
+        (m) => m[1]!,
+      );
+      expect(ths).toHaveLength(4);
+      for (const th of ths) {
+        expect(th).toMatch(/^<span class="whitespace-nowrap">/);
+      }
+
       // 表格放不下时由 DataTable 自己的横向滚动容器兜住，不撑破抽屉。
       expect(html).toMatch(/<div class="overflow-auto[^"]*"><table/);
     },
