@@ -19,8 +19,6 @@ import {
   parseBadFaithReasonField,
 } from "./bad-faith-reason";
 
-type ParseResult = { text?: string; error?: TextErrorCode };
-
 function errorOf(raw: unknown): TextErrorCode {
   const parsed = parseBadFaithReasonField(raw);
   expect(parsed).toHaveProperty("error");

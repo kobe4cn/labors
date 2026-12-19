@@ -287,11 +287,13 @@ export interface BadFaithFlagRevocation {
  * 校验 Bad-faith 标记 / 撤销的理由（外部输入；GLOSSARY「Bad-faith
  * Flag」：打标记须写明理由）：非空、不超过 500 字符、不含 C0 控制字符与
  * DEL 的单行文本，失败抛 DisputeVerdictError（本模块的输入不合法只有这
- * 一种错）。规则与 parseRecoveryReason 一致——理由是审计记录，照原文
- * 保存，不 trim、不做 CRLF 规范化，所以 TAB / LF / CR 也拒（表单层的
- * parseFreeText 会留这三个，core 不能 import app/form-text.ts，依赖方向
- * 见 invisible-chars.ts）；NUL 进 PostgreSQL 的 text 会直接抛错。长度
- * 上限与打回理由共用同一常量。
+ * 一种错）。表单层（#2175 的 parseBadFaithReasonField）先走
+ * parseStrictText：trim、拒 TAB / LF / CR 等控制字符，所以到得了这里的
+ * 值已 trimmed、没有可剥的空白；本函数仍是唯一规则源（防御性的同一
+ * 规则再挡一遍），不 trim、不做 CRLF 规范化——理由是审计记录，照提交
+ * 的原文保存。core 不能 import app/form-text.ts，依赖方向见
+ * invisible-chars.ts；NUL 进 PostgreSQL 的 text 会直接抛错。长度上限
+ * 与打回理由共用同一常量。
  */
 export function parseBadFaithReason(input: unknown): string {
   if (typeof input !== "string") {
