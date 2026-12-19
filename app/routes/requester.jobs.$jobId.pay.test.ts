@@ -223,8 +223,9 @@ async function seedPendingVariationTopUp(): Promise<{
   workerRouteState.instantPayment = false;
   // 开关关掉之后再取 marketplace：getServerMarketplace 每次按 state 现包，
   // 先取会拿到还包着即时到账的实例。
-  const marketplace = (await import("../core/marketplace.server"))
-    .getServerMarketplace();
+  const marketplace = (
+    await import("../core/marketplace.server")
+  ).getServerMarketplace();
   const grabbed = await marketplace.grab("worker-1", job.id);
   const checkedIn = await atCheckInOpen(workerRouteState.clock!, job, () =>
     marketplace.checkIn("worker-1", grabbed.id, {
@@ -236,7 +237,10 @@ async function seedPendingVariationTopUp(): Promise<{
     amount: 2_500,
     note: { text: "Stairs", lang: "en" },
   });
-  const result = await marketplace.approveVariation("requester-1", checkedIn.id);
+  const result = await marketplace.approveVariation(
+    "requester-1",
+    checkedIn.id,
+  );
   if (result.kind !== "topUpPending") {
     throw new Error(`expected topUpPending, got ${result.kind}`);
   }
@@ -1152,11 +1156,7 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 补付分支的 Job 状态
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
 
     const loaded = (await pay.loader(
-      payLoaderArgs(
-        job.id,
-        { Cookie: cookie },
-        payTopUpUrl(job.id, topUp.id),
-      ),
+      payLoaderArgs(job.id, { Cookie: cookie }, payTopUpUrl(job.id, topUp.id)),
     )) as {
       kind?: string;
       topUpAmountCents?: number;
@@ -1188,11 +1188,7 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 补付分支的 Job 状态
     // 对照组：取消前 pending 的那笔照常放行——下面的 404 是 cancelled
     // 挡的，不是门禁别处失败造成的。
     const before = (await pay.loader(
-      payLoaderArgs(
-        job.id,
-        { Cookie: cookie },
-        payTopUpUrl(job.id, topUp.id),
-      ),
+      payLoaderArgs(job.id, { Cookie: cookie }, payTopUpUrl(job.id, topUp.id)),
     )) as { kind?: string };
     expect(before.kind).toBe("topUp");
 
@@ -1215,6 +1211,28 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 补付分支的 Job 状态
       expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
     }
   });
+
+  it.each(["open", "expired", "completed", "pendingPayment"] as const)(
+    "Job 状态为 %s 时 pending 的 Variation Top-up 也 404：门禁只放行 grabbed（#2186 代理验收）",
+    async (status) => {
+      const { pay, commitLogin } = await loadPayRoute();
+      const { job, topUp } = await seedPendingVariationTopUp();
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+      await workerRouteState.repo!.updateJob({ ...job, status });
+
+      const caught = await catchThrown(() =>
+        pay.loader(
+          payLoaderArgs(
+            job.id,
+            { Cookie: cookie },
+            payTopUpUrl(job.id, topUp.id),
+          ),
+        ),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    },
+  );
 });
 
 /**
