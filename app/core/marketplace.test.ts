@@ -9982,6 +9982,37 @@ describe("Variation 提出（#18）", () => {
       expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
     });
 
+    it.each([
+      ["只有追加金额不同", { amount: 2_400 }],
+      ["只有 Service Fee 不同", { fee: 124 }],
+    ])(
+      "已有 pending 的 Variation Top-up %s：不沿用、抛 TopUpAlreadyPendingError，不建 PI（#2186 代理验收）",
+      async (_label, override) => {
+        const { marketplace, repo, payments, job, assignment } =
+          await pendingVariationOn("plumbing", { instantPayment: false });
+        // 本条 Variation 应记 2_500 + 125、序号 0；只改一项
+        const existing = await repo.savePendingTopUp({
+          jobId: job.id,
+          kind: "variation",
+          assignmentId: assignment.id,
+          variationIndex: 0,
+          amount: 2_500,
+          fee: 125,
+          ...override,
+        });
+        const createSpy = vi.spyOn(payments, "createTopUpPaymentIntent");
+
+        await expect(
+          marketplace.approveVariation("r1", assignment.id),
+        ).rejects.toBeInstanceOf(TopUpAlreadyPendingError);
+
+        expect(createSpy).not.toHaveBeenCalled();
+        expect(await repo.getTopUpsByJobIds([job.id])).toEqual(
+          new Map([[job.id, [existing]]]),
+        );
+      },
+    );
+
     it("零费率 Category 批准也固定写两笔：FEE 那笔金额为 0（不照 changeJobPrice 的差额为 0 不写）", async () => {
       const { marketplace, payments, job, assignment } =
         await pendingVariationOn(ZERO_FEE_CATEGORY_ID);
