@@ -1411,6 +1411,85 @@ test.describe.serial("主链路", () => {
     expect(requests.filter((pathname) => pathname.includes("?"))).toEqual([]);
   });
 
+  // #2301（票面 Browser check）：发布页确认步骤有照片控件（随发布那次
+  // multipart 请求提交，JPEG / PNG / WebP、可多选）和 Q5 提示（不拍门牌
+  // 等可定位内容），en / zh-CN 都有。生产构建没有支付网关，发布（intent=
+  // publish）在读照片之前就 503，走不到照片校验：带照片发布成功与各类
+  // 非法照片 400 回主表单回显由 requester.jobs.new.test.ts /
+  // requester.jobs.new.render.test.tsx 覆盖，开发服务上的发布由浏览器验收
+  // 覆盖。这里只看确认步骤的渲染与双语，断言完切回英文。
+  test("发布页：确认步骤有照片控件与「不要拍门牌」提示，en / zh-CN（#2301）", async () => {
+    const page = requesterPage!;
+
+    async function enterReview() {
+      await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
+      // 字段按 name 定位：zh-CN 下标签是中文，同一个函数两种语言都能用。
+      await page.locator('select[name="categoryId"]').selectOption("plumbing");
+      await page.locator('input[name="title"]').fill("Job photos e2e");
+      await page
+        .locator('textarea[name="description"]')
+        .fill("Review step shows the photo picker.");
+      await page.locator('input[name="addressStreet"]').fill("1 Main St");
+      await page.locator('input[name="addressSuburb"]').fill("Ōtāhuhu");
+      await page.locator('input[name="addressCity"]').fill("Auckland");
+      await page.locator('input[name="addressPostcode"]').fill("1062");
+      await page.locator('input[name="price"]').fill("150");
+      // 不带 submitter 的 requestSubmit() 没有 intent，走 review 分支：
+      // 只校验、不扣款、不写库（同 #1358 用例）。
+      const submitted = page.waitForResponse(
+        (response) =>
+          response.request().method() === "POST" &&
+          new URL(response.url()).pathname.startsWith("/requester/jobs/new"),
+      );
+      await page
+        .locator('form:has(input[name="price"])')
+        .evaluate((form) => (form as HTMLFormElement).requestSubmit());
+      expect((await submitted).status()).toBe(200);
+      await page.waitForLoadState("networkidle");
+    }
+
+    async function expectPhotoPicker(label: string, help: string) {
+      const photos = page.locator('input[name="photos"]');
+      await expect(photos).toHaveCount(1);
+      await expect(photos).toBeVisible();
+      await expect(photos).toHaveAttribute("type", "file");
+      await expect(photos).toHaveAttribute(
+        "accept",
+        "image/jpeg,image/png,image/webp",
+      );
+      await expect(photos).toHaveAttribute("multiple", "");
+      // 标签与提示按元素断言：<label for> 指向控件、提示挂在 aria-describedby。
+      await expect(page.getByLabel(label, { exact: true })).toHaveAttribute(
+        "name",
+        "photos",
+      );
+      await expect(photos).toHaveAccessibleDescription(help);
+      // 照片随发布那次请求提交：确认步骤的表单是 multipart。
+      await expect(
+        page.locator('form:has(input[name="photos"])'),
+      ).toHaveAttribute("enctype", "multipart/form-data");
+    }
+
+    await enterReview();
+    await expect(
+      page.getByText("Review your job", { exact: true }),
+    ).toBeVisible();
+    await expectPhotoPicker(
+      "Photos (optional, up to 5)",
+      "Don't photograph house numbers or anything else that could identify the exact address.",
+    );
+
+    await switchLang(page, "zh-CN", "/requester/jobs/new");
+    await enterReview();
+    await expect(page.getByText("确认发布", { exact: true })).toBeVisible();
+    await expectPhotoPicker(
+      "照片（选填，最多 5 张）",
+      "不要拍门牌等能定位到精确地址的内容。",
+    );
+
+    await switchLang(page, "en", "/requester/jobs/new");
+  });
+
   // #1833（ADR 0017）：选中地址候选后，表单带隐藏字段 addressLookupId（候选
   // id），发布时服务端按它回查、一致才存坐标；手改街道就清空 id。e2e/run.ts
   // 在桩上给专用查询词注册了候选和详情（e2e/support/address-candidate.ts），
