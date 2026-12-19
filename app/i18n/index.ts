@@ -22,6 +22,7 @@ import enOperatorWorkers from "./en/operator-workers";
 import enOrganizationPaymentMethod from "./en/organization-payment-method";
 import enOrganizations from "./en/organizations";
 import enRating from "./en/rating";
+import enRequesterWorkers from "./en/requester-workers";
 import enRequester from "./en/requester";
 import enWorker from "./en/worker";
 import enWorkerAutoGrab from "./en/worker-auto-grab";
@@ -50,6 +51,7 @@ import zhCnOperatorWorkers from "./zh-CN/operator-workers";
 import zhCnOrganizationPaymentMethod from "./zh-CN/organization-payment-method";
 import zhCnOrganizations from "./zh-CN/organizations";
 import zhCnRating from "./zh-CN/rating";
+import zhCnRequesterWorkers from "./zh-CN/requester-workers";
 import zhCnRequester from "./zh-CN/requester";
 import zhCnWorker from "./zh-CN/worker";
 import zhCnWorkerAutoGrab from "./zh-CN/worker-auto-grab";
@@ -74,6 +76,7 @@ const en = {
   ...enOperatorJobs,
   ...enOperatorWarranty,
   ...enOperatorWorkers,
+  ...enRequesterWorkers,
   ...enOperatorDisputes,
   ...enOperatorDisputeEvidence,
   ...enOperatorJobDetail,
@@ -104,6 +107,7 @@ const zhCN: Record<keyof typeof en, string> = {
   ...zhCnOperatorJobs,
   ...zhCnOperatorWarranty,
   ...zhCnOperatorWorkers,
+  ...zhCnRequesterWorkers,
   ...zhCnOperatorDisputes,
   ...zhCnOperatorDisputeEvidence,
   ...zhCnOperatorJobDetail,
