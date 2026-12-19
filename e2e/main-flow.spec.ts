@@ -9691,12 +9691,18 @@ test.describe.serial("主链路", () => {
       name: "Flag the requester for bad faith",
     });
     await badFaith.check();
-    // 勾选后理由框出现；不填理由直接提交。
+    // 勾选后理由框出现。#2175（票面 Browser check）：理由框是单行 input，
+    // 不是 textarea；只填空格提交（parseStrictText trim 后为空 → required）。
+    const reasonBox = rulingCard.getByLabel("Reason for the bad-faith flag");
+    await expect(reasonBox).toBeVisible();
+    expect(await reasonBox.evaluate((el) => el.tagName)).toBe("INPUT");
+    await reasonBox.fill("     ");
     await rulingCard.getByRole("button", { name: "Submit ruling" }).click();
 
-    // 表单报错、勾选保持、仍未裁决（裁决与 flag 事件都不写）。
+    // 表单报错、勾选保持、仍未裁决（裁决与 flag 事件都不写）。文案是
+    // 裁决 / 撤销理由共用的 required 键（#2175）。
     await expect(
-      rulingCard.getByText("Enter the reason for the bad-faith flag."),
+      rulingCard.getByText("Enter a reason for the bad-faith flag."),
     ).toBeVisible();
     await expect(badFaith).toBeChecked();
     await expect(rulingCard.getByText("Not ruled")).toBeVisible();

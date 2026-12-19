@@ -80,6 +80,15 @@ const zhCN: Record<keyof typeof enOperatorDisputeEvidence, string> = {
   "operator.disputeEvidence.form.badFaith.reason": "恶意发起理由",
   "operator.disputeEvidence.form.badFaith.reasonHelp":
     "纯文本，最多 500 字，不能含制表符或换行。",
+  // 理由的字段错误码（parseStrictText 的三种，#2175）：裁决表单与撤销
+  // 理由表单（#1324 拆 3/3）共用这一组键，措辞照
+  // requester.jobDetail.reject.error.reason.*，主语是恶意发起理由。
+  "operator.disputeEvidence.badFaithReason.error.required":
+    "请填写恶意发起理由。",
+  "operator.disputeEvidence.badFaithReason.error.invalidCharacters":
+    "理由不能包含制表符、换行等控制字符。",
+  "operator.disputeEvidence.badFaithReason.error.tooLong":
+    "理由不能超过 500 字。",
   // Bad-faith Flag 卡片（#2174，GLOSSARY「Bad-faith Flag」）：只读展示这单
   // 发单方（组织单就是 orgId）的标记 / 撤销记录与当前状态。理由只作审计
   // 记录，不展示给工人和发单方（#439 只做中性提示）。没有记录时只出
@@ -99,8 +108,8 @@ const zhCN: Record<keyof typeof enOperatorDisputeEvidence, string> = {
   "operator.disputeEvidence.form.error.invalid_kind": "请选择一种裁决。",
   "operator.disputeEvidence.form.error.invalid_percent":
     "工人份额请填大于 0、小于 100 的百分比，最多两位小数。",
-  "operator.disputeEvidence.form.error.badFaithReasonRequired":
-    "勾选了恶意发起就必须填写理由。",
+  // 只留给 core 的兜底路径（#2175：理由的错误在路由层按错误码逐个报，
+  // 这条走不到的路径保留笼统文案）。
   "operator.disputeEvidence.form.error.badFaithReasonInvalid":
     "理由包含不允许的字符或过长。",
   "operator.disputeEvidence.form.error.conflict":
