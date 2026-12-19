@@ -928,6 +928,38 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 补付分支（#2123）", 
     expect(loaded.clientSecret).toBe(intent.clientSecret);
   });
 
+  it("补付期间降过价的 stale Price Change 补付：未授权额度的普通 Member 仍 404（权限门在 stale 判断之前，不能从「已不能付款」探出补付存在；#2361 代理验收补充）", async () => {
+    const { pay, job, topUp, cookie } = await setupMemberTopUpCase(undefined);
+    if (topUp.kind !== "price_change") {
+      throw new Error("expected a price_change top-up");
+    }
+    // 降价走 Core（不调网关），pending 的 Top-up 原样留着、变成 stale。
+    const lowered = await (
+      await import("../core/marketplace.server")
+    )
+      .getServerMarketplace()
+      .changeJobPrice(job.requesterId, job.id, 11_000);
+    expect(lowered.kind).not.toBe("topUpPending");
+    const jobNow = await workerRouteState.repo!.getJob(job.id);
+    expect(jobNow!.price + topUp.amount).not.toBe(topUp.newPrice);
+    expect((await workerRouteState.repo!.getTopUp(topUp.id))?.status).toBe(
+      "pending",
+    );
+
+    for (const suffix of ["", ".data"]) {
+      const caught = await catchThrown(() =>
+        pay.loader(
+          payLoaderArgs(
+            job.id,
+            { Cookie: cookie },
+            payTopUpUrl(job.id, topUp.id, suffix),
+          ),
+        ),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    }
+  });
+
   it("Variation 补付：未授权额度的普通 Member 也能打开（Variation 不加额度门禁，ADR 0010）", async () => {
     const { pay, commitLogin } = await loadPayRoute();
     workerRouteState.stripePublishableKey = "pk_test_2352";
