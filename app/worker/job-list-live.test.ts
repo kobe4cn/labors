@@ -1,7 +1,8 @@
 // 抢单列表实时更新的纯逻辑测试（#2194，#1108 拆 4/5）：vitest 是 node
 // 环境没有 DOM，EventSource、document、定时器全部注入假件，用 fake
 // timers + advanceTimersByTime 断言 revalidate 调用次数——1 秒尾沿防抖、
-// 首次 open 不触发、重连成功与切回前台各补一次、环境不支持时不动。
+// 首次 open 不触发、重连成功与切回前台各补一次、环境不支持时不动；
+// 切到后台关连接、回到前台重连（#2250）。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -200,6 +201,113 @@ describe("createJobListLive", () => {
 
     deps.document.emit("visibilitychange");
     expect(deps.revalidate).toHaveBeenCalledTimes(2);
+  });
+
+  it("#2250：hidden 时关闭 EventSource，不重新加载，排着的防抖也不再触发", () => {
+    const deps = createDeps({
+      createEventSource: (url) => new FakeEventSource(url),
+    });
+    const live = createJobListLive(deps);
+    live.start();
+    const source = FakeEventSource.constructed[0];
+    source.emit("open");
+
+    // 防抖窗口里切到后台：关连接的同时清掉定时器，否则后台标签页仍会重新加载。
+    source.emit("message");
+    deps.document.setVisibility("hidden");
+    deps.document.emit("visibilitychange");
+
+    expect(source.closeCount).toBe(1);
+    expect(deps.revalidate).toHaveBeenCalledTimes(0);
+    vi.advanceTimersByTime(DEBOUNCE_MS * 5);
+    expect(deps.revalidate).toHaveBeenCalledTimes(0);
+    expect(FakeEventSource.constructed).toHaveLength(1);
+
+    // 已关的旧连接即使再派发事件也不再引起重新加载。
+    source.emit("open");
+    source.emit("message");
+    vi.advanceTimersByTime(DEBOUNCE_MS * 5);
+    expect(deps.revalidate).toHaveBeenCalledTimes(0);
+  });
+
+  it("#2250：hidden → visible 新建第 2 个 EventSource 并补一次重新加载；新连接首次 open 不再加载，第二次 open 才加载", () => {
+    const createEventSource = vi.fn((url: string) => new FakeEventSource(url));
+    const deps = createDeps({ createEventSource });
+    const live = createJobListLive(deps);
+    live.start();
+    const first = FakeEventSource.constructed[0];
+    first.emit("open");
+
+    deps.document.setVisibility("hidden");
+    deps.document.emit("visibilitychange");
+    expect(first.closeCount).toBe(1);
+
+    deps.document.setVisibility("visible");
+    deps.document.emit("visibilitychange");
+    expect(createEventSource).toHaveBeenCalledTimes(2);
+    expect(FakeEventSource.constructed).toHaveLength(2);
+    expect(FakeEventSource.constructed[1].url).toBe("/worker/job-list-events");
+    expect(deps.revalidate).toHaveBeenCalledTimes(1);
+
+    const second = FakeEventSource.constructed[1];
+    second.emit("open");
+    expect(deps.revalidate).toHaveBeenCalledTimes(1);
+    second.emit("open");
+    expect(deps.revalidate).toHaveBeenCalledTimes(2);
+
+    // 新连接的变化信号照常走防抖。
+    second.emit("message");
+    vi.advanceTimersByTime(DEBOUNCE_MS);
+    expect(deps.revalidate).toHaveBeenCalledTimes(3);
+    expect(second.closeCount).toBe(0);
+  });
+
+  it("#2250：连续两次 visible（中间没有 hidden）不建第二个 EventSource，各重新加载一次", () => {
+    const createEventSource = vi.fn((url: string) => new FakeEventSource(url));
+    const deps = createDeps({ createEventSource });
+    const live = createJobListLive(deps);
+    live.start();
+
+    deps.document.setVisibility("visible");
+    deps.document.emit("visibilitychange");
+    deps.document.emit("visibilitychange");
+
+    expect(createEventSource).toHaveBeenCalledTimes(1);
+    expect(FakeEventSource.constructed[0].closeCount).toBe(0);
+    expect(deps.revalidate).toHaveBeenCalledTimes(2);
+  });
+
+  it("#2250：在后台打开的页面仍先建连接（首次进入不变）", () => {
+    const deps = createDeps({
+      createEventSource: (url) => new FakeEventSource(url),
+      visibilityState: "hidden",
+    });
+    const live = createJobListLive(deps);
+    live.start();
+
+    expect(FakeEventSource.constructed).toHaveLength(1);
+    expect(deps.revalidate).toHaveBeenCalledTimes(0);
+  });
+
+  it("#2250：hidden 后 stop 不抛错、不重复 close；stop 后再 visible 不建连接", () => {
+    const deps = createDeps({
+      createEventSource: (url) => new FakeEventSource(url),
+    });
+    const live = createJobListLive(deps);
+    live.start();
+    const source = FakeEventSource.constructed[0];
+
+    deps.document.setVisibility("hidden");
+    deps.document.emit("visibilitychange");
+    expect(source.closeCount).toBe(1);
+
+    expect(() => live.stop()).not.toThrow();
+    expect(source.closeCount).toBe(1);
+
+    deps.document.setVisibility("visible");
+    deps.document.emit("visibilitychange");
+    expect(FakeEventSource.constructed).toHaveLength(1);
+    expect(deps.revalidate).toHaveBeenCalledTimes(0);
   });
 
   it("验收标准 3：环境没有 EventSource 时不建连接、不报错、不触发重新加载", () => {

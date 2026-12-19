@@ -10,9 +10,15 @@
 // 的 loader 判断；心跳是注释帧，浏览器不触发事件。EventSource 自己断线
 // 重连：error 什么都不做（更不能 close()，那会关掉浏览器自带的自动重连），
 // 重连成功表现为第二次及以后的 open，各补一次重新加载；首次 open 不触发，
-// 否则每次进页面都多跑一遍 loader。页面切回前台（visibilitychange →
-// visible）也补一次。环境没有 EventSource、连接失败时什么都不做，页面
-// 照常可用，列表仍是 loader 给的内容，手动刷新照常有效。
+// 否则每次进页面都多跑一遍 loader。
+//
+// 只有可见的标签页占连接（#2250）：页面切到后台（visibilitychange →
+// hidden）时关掉 EventSource 并清掉排着的防抖，回到前台（visible）再建
+// 新连接并补一次重新加载，补上后台期间漏掉的变化。这样同一 Worker 多开
+// 标签页碰不到服务端每用户 3 条的上限（#2193），不会连接轮转、页面反复
+// 刷新。新连接的首次 open 同样不触发（已经补过一次）。首次进入不看可见性，
+// 在后台打开的标签页也先建连接。环境没有 EventSource、连接失败时什么都
+// 不做，页面照常可用，列表仍是 loader 给的内容，手动刷新照常有效。
 
 export const DEBOUNCE_MS = 1000;
 
@@ -87,62 +93,87 @@ export function createJobListLive(deps: JobListLiveDeps): {
     }, DEBOUNCE_MS);
   };
 
-  const handleOpen = () => {
-    if (!opened) {
-      // 首次 open 不触发：连接建立不是变化。重连成功靠第二次及以后的
-      // open 识别，各补一次重新加载（服务端补发信号也会多这一次，无碍）。
-      opened = true;
+  const clearDebounce = () => {
+    if (debounceHandle !== undefined) {
+      deps.timers.clearTimeout(debounceHandle);
+      debounceHandle = undefined;
+    }
+  };
+
+  // 监听按连接各建一份、先比对是不是当前连接：hidden / stop 关掉的旧连接
+  // 万一还派发事件（关闭前已排队的），也不再引起重新加载。
+  const connect = () => {
+    if (eventSource !== undefined || deps.createEventSource === undefined) {
       return;
     }
-    deps.revalidate();
+    let source: EventSourceLike | undefined;
+    try {
+      source = deps.createEventSource(EVENT_SOURCE_URL);
+    } catch {
+      // 构造失败等同环境不支持：不建连接、不抛错。
+      source = undefined;
+    }
+    if (source === undefined) return;
+    const current = source;
+    eventSource = current;
+    // 每个新连接从「未 open」开始：否则切回前台补的那次加上新连接的首次
+    // open，会重新加载两次。
+    opened = false;
+
+    current.addEventListener("open", () => {
+      if (eventSource !== current) return;
+      if (!opened) {
+        // 首次 open 不触发：连接建立不是变化。重连成功靠第二次及以后的
+        // open 识别，各补一次重新加载（服务端补发信号也会多这一次，无碍）。
+        opened = true;
+        return;
+      }
+      deps.revalidate();
+    });
+    current.addEventListener("message", () => {
+      if (eventSource !== current) return;
+      revalidateAfterDebounce();
+    });
+    // error 什么都不做：EventSource 自己会自动重连，close() 会把它关掉；
+    // 401/403 或非 event-stream 时浏览器直接 CLOSED 不再重试，页面保持
+    // loader 给的内容，手动刷新照常有效。只有 hidden 和 stop 才 close。
+    current.addEventListener("error", () => {
+      // 故意空：见上注释。
+    });
   };
 
-  const handleMessage = () => {
-    revalidateAfterDebounce();
-  };
-
-  // error 什么都不做：EventSource 自己会自动重连，close() 会把它关掉；
-  // 401/403 或非 event-stream 时浏览器直接 CLOSED 不再重试，页面保持
-  // loader 给的内容，手动刷新照常有效。
-  const handleError = () => {
-    // 故意空：见上注释。
+  const disconnect = () => {
+    eventSource?.close();
+    eventSource = undefined;
+    opened = false;
+    clearDebounce();
   };
 
   const handleVisibilityChange = () => {
-    if (deps.document?.visibilityState === "visible") {
-      deps.revalidate();
+    switch (deps.document?.visibilityState) {
+      case "hidden":
+        disconnect();
+        break;
+      case "visible":
+        connect();
+        deps.revalidate();
+        break;
+      default:
+        break;
     }
   };
 
   const start = () => {
     if (started) return;
     started = true;
-    if (deps.createEventSource !== undefined) {
-      try {
-        eventSource = deps.createEventSource(EVENT_SOURCE_URL);
-      } catch {
-        // 构造失败等同环境不支持：不建连接、不抛错。
-        eventSource = undefined;
-      }
-    }
-    if (eventSource !== undefined) {
-      eventSource.addEventListener("open", handleOpen);
-      eventSource.addEventListener("message", handleMessage);
-      eventSource.addEventListener("error", handleError);
-    }
+    connect();
     deps.document?.addEventListener("visibilitychange", handleVisibilityChange);
   };
 
   const stop = () => {
     if (!started) return;
     started = false;
-    eventSource?.close();
-    eventSource = undefined;
-    opened = false;
-    if (debounceHandle !== undefined) {
-      deps.timers.clearTimeout(debounceHandle);
-      debounceHandle = undefined;
-    }
+    disconnect();
     deps.document?.removeEventListener(
       "visibilitychange",
       handleVisibilityChange,

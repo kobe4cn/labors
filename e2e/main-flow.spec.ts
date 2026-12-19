@@ -4000,9 +4000,10 @@ test.describe.serial("主链路", () => {
   // 抢单列表实时更新（#2194，#1108 拆 4/5，票面 Browser check）：列表页连
   // /worker/job-list-events（200、text/event-stream），首次 open 不重新加载；
   // 1 秒内三次 pg_notify('job_opened') 只多一条 /worker/jobs.data；
-  // visibilityState 变 hidden 不加载、变回 visible 再多一条。另开一个同
-  // context 的标签页（共用 worker-1 的会话），用 init script 包一层
-  // EventSource 记录 open 次数——只有连上之后发的通知才会推到这条连接。
+  // visibilityState 变 hidden 时关掉连接、后台期间的通知不加载，变回
+  // visible 建新连接并多一条（#2250）。另开一个同 context 的标签页（共用
+  // worker-1 的会话），用 init script 包一层 EventSource 记录 open 次数和
+  // 实例——只有连上之后发的通知才会推到这条连接。
   // 无头浏览器切标签不改 visibilityState，所以直接改属性并派发事件。
   //
   // 「不该加载」的计数不能动作后立刻读（request 事件异步送回，改坏了也可能
@@ -4010,19 +4011,22 @@ test.describe.serial("主链路", () => {
   // 总数恰好为 N。同一页面的 request 事件按发出顺序送达，后一个请求的事件
   // 到了，之前多出来的请求事件一定已经在 dataRequests 里。后一个请求按记录
   // 时刻认（晚于正向动作开始的时刻），不会被多出来的那条冒充。
-  test("worker-1 可抢列表：收到变化信号防抖后重新加载一次，切回前台再加载一次（#2194）", async () => {
+  test("worker-1 可抢列表：收到变化信号防抖后重新加载一次，切到后台断开、切回前台重连再加载一次（#2194、#2250）", async () => {
     const page = await workerPage!.context().newPage();
     try {
       await page.addInitScript(() => {
         const w = window as unknown as {
           __jobListOpens: number;
+          __jobListSources: EventSource[];
           EventSource: typeof EventSource;
         };
         w.__jobListOpens = 0;
+        w.__jobListSources = [];
         const Native = w.EventSource;
         w.EventSource = class extends Native {
           constructor(url: string | URL, init?: EventSourceInit) {
             super(url, init);
+            w.__jobListSources.push(this);
             this.addEventListener("open", () => {
               w.__jobListOpens += 1;
             });
@@ -4081,18 +4085,40 @@ test.describe.serial("主链路", () => {
           document.dispatchEvent(new Event("visibilitychange"));
         }, state);
 
-      // 变 hidden 不触发：之后再来一次变化信号，等它防抖后的那条到达，
-      // 总数恰好 2（hidden 若误触发是 3）。用防抖请求当同步点，hidden 误触
-      // 发的请求比它早 1 秒以上发出，不会被后来的重新加载取消掉。
-      await setVisibility("hidden");
-      await pool.query("select pg_notify('job_opened', 'e2e')");
-      await waitForDataSince(Date.now() + 500);
-      await expect.poll(() => dataRequests.length).toBe(2);
+      const readSources = () =>
+        page.evaluate(() =>
+          (
+            window as unknown as { __jobListSources: EventSource[] }
+          ).__jobListSources.map((source) => source.readyState),
+        );
 
-      // 变回 visible 触发恰好一条。
+      // 变 hidden：唯一的连接被关掉（CLOSED = 2），后台期间再来的变化信号
+      // 没有连接接收。
+      await setVisibility("hidden");
+      await expect.poll(readSources).toEqual([2]);
+      await pool.query("select pg_notify('job_opened', 'e2e')");
+
+      // 变回 visible：建第二条连接、补一次重新加载；新连接的首次 open 不再
+      // 加载。
       const visibleSince = Date.now();
       await setVisibility("visible");
       await waitForDataSince(visibleSince);
+      await expect
+        .poll(() =>
+          page.evaluate(
+            () =>
+              (window as unknown as { __jobListOpens: number }).__jobListOpens,
+          ),
+        )
+        .toBe(2);
+      await expect.poll(readSources).toEqual([2, 1]);
+
+      // 同步点：新连接上再来一次信号，等它防抖后的那条到达，总数恰好 3
+      // （1 防抖 + 1 切回前台 + 1 这次）。hidden 没关连接时后台那次通知会
+      // 多一条，新连接首次 open 误触发也会多一条，都会是 4；它们都比这条
+      // 早发出，不会被后来的重新加载取消掉。
+      await pool.query("select pg_notify('job_opened', 'e2e')");
+      await waitForDataSince(Date.now() + 500);
       await expect.poll(() => dataRequests.length).toBe(3);
       await expect(
         page.locator(`a[href="/worker/jobs/${jobId}"]`),
@@ -10572,9 +10598,12 @@ test.describe.serial("主链路", () => {
       state.controller.abort();
       return state.text;
     });
-    // 只有固定变化帧（偶尔可能夹一帧心跳注释），不带 jobId 等业务数据。
+    // 先是连接注释帧（#2193），之后只有固定变化帧（偶尔可能夹一帧心跳
+    // 注释），不带 jobId 等业务数据。
     expect(received).not.toContain(fakeJobId);
-    expect(received).toMatch(/^(?:data: changed\n\n|: heartbeat\n\n)+$/);
+    expect(received).toMatch(
+      /^: connected\n\n(?:data: changed\n\n|: heartbeat\n\n)+$/,
+    );
   });
 
   // #374（原 #50「Payout 视图：Operator 侧」的 fixme 拆出的只读部分）：
