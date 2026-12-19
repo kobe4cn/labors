@@ -23,8 +23,15 @@ import { createRoutesStub } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { OperatorPermission } from "../core/ports";
+import { MAX_PAYMENT_LIMIT_CENTS } from "../core/payment-limit";
 import {
   allMaliciousStrings,
+  controlChars,
+  emptyAndLong,
+  fullWidthDigits,
+  nonAsciiLookalikes,
+  protocolAndAt,
+  slashBackslash,
   type MaliciousCase,
 } from "../test/malicious-inputs";
 import {
@@ -337,12 +344,14 @@ describe("/requester/organizations/:orgId/members loader：门禁", () => {
       ["requester-1", "admin"],
       ["requester-member", "member"],
     ]);
-    // 身份只带显示名与完整手机号（人已拍板的显示决定），不含别的字段。
+    // 身份只带显示名与完整手机号（人已拍板的显示决定），外加付款上限
+    //（#2181，未授权为 null），不含别的字段。
     expect(data.members[1]).toEqual({
       userId: "requester-member",
       role: "member",
       displayName: "有名字的成员",
       phone: "+64210000011",
+      paymentLimitCents: null,
     });
   });
 });
@@ -383,9 +392,15 @@ describe("/requester/organizations/:orgId/members：移除按钮与提示（#218
 
     expect(html).toContain(">Actions</th>");
     // 两行各一个移除表单：隐藏字段原样带本行 userId（管理员行也有，
-    // 最后一个管理员的 409 走它）。
-    expect(html.split('value="requester-1"').length - 1).toBe(1);
-    expect(html.split('value="requester-member"').length - 1).toBe(1);
+    // 最后一个管理员的 409 走它）。Member 行另有上限表单（#2181），
+    // 所以按行切开再数。
+    expect(html.split('name="intent" value="remove"').length - 1).toBe(2);
+    for (const userId of ["requester-1", "requester-member"]) {
+      const removeForm = rowHtml(html, userId).split(
+        'name="intent" value="remove"',
+      )[1]!;
+      expect(removeForm).toContain(`name="userId" value="${userId}"`);
+    }
     expect(html.split(">Remove</button>").length - 1).toBe(2);
     expect(Page).toBeDefined();
   });
@@ -897,4 +912,409 @@ describe("成员页响应头（#2288 代理验收）", () => {
       await import("./requester.organizations.$orgId.members");
     expect(headers()).toEqual({ "Cache-Control": "private, no-store" });
   });
+});
+
+// 5. 单人付款上限（#2181，#1478 拆 5/7；ADR 0010）：管理员在 Member 行按
+//    NZD 设置上限（换算成分交给 setOrganizationMemberPaymentLimit）、撤销
+//    回「未授权」；管理员行没有上限表单。非法输入 400 limitInvalid，非管理
+//    员 403，对管理员设上限 400——几种失败上限都不变。
+function setLimitForm(userId: string, limit: string): URLSearchParams {
+  return new URLSearchParams({ intent: "setLimit", userId, limit });
+}
+
+function revokeLimitForm(userId: string): URLSearchParams {
+  return new URLSearchParams({ intent: "revokeLimit", userId });
+}
+
+/** 成员当前的上限（分）；没有键（未授权）时 undefined。 */
+async function limitOf(
+  orgId: string,
+  userId: string,
+): Promise<number | undefined> {
+  const member = await workerRouteState.repo!.getOrganizationMember(
+    orgId,
+    userId,
+  );
+  if (member === undefined) {
+    throw new Error(`预期 ${userId} 是成员`);
+  }
+  return Object.hasOwn(member, "paymentLimitCents")
+    ? member.paymentLimitCents
+    : undefined;
+}
+
+/** 预先给 requester-member 设 NZ$300.00：失败用例断言「上限不变」时有非空的对照值。 */
+async function seedOrgWithLimit() {
+  const org = await seedOrgActors();
+  await workerRouteState.repo!.setOrganizationMemberPaymentLimit(
+    org.id,
+    "requester-member",
+    30_000,
+  );
+  return org;
+}
+
+/** 渲染结果里 data-member-row 为 userId 的那一行（tr）的 HTML。 */
+function rowHtml(html: string, userId: string): string {
+  const marker = `data-member-row="${userId}"`;
+  const parts = html.split(marker);
+  expect(parts.length - 1).toBe(1);
+  return parts[1]!.split("</tr>")[0]!;
+}
+
+describe("/requester/organizations/:orgId/members：付款上限的显示与表单（#2181）", () => {
+  it("loader 每行下发 paymentLimitCents：设了的是分，没设的与管理员是 null", async () => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgWithLimit();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = await loader(loaderArgs(org.id, { Cookie: cookie }));
+
+    expect(
+      data.members.map((row) => [row.userId, row.paymentLimitCents]),
+    ).toEqual([
+      ["requester-1", null],
+      ["requester-member", 30_000],
+    ]);
+  });
+
+  it("Member 行显示上限与「设置上限」「撤销」表单；管理员行存在且唯一，但没有上限表单", async () => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgWithLimit();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const html = renderPage(
+      org.id,
+      await loader(loaderArgs(org.id, { Cookie: cookie })),
+    );
+
+    expect(html).toContain(">Payment limit</th>");
+    const member = rowHtml(html, "requester-member");
+    expect(member).toContain('data-payment-limit="30000"');
+    expect(member).toContain(">NZ$300.00</span>");
+    expect(member).toContain('name="intent" value="setLimit"');
+    expect(member).toContain('name="limit"');
+    expect(member).toContain(">Set limit</button>");
+    expect(member).toContain('name="intent" value="revokeLimit"');
+    expect(member).toContain(">Revoke</button>");
+
+    const admin = rowHtml(html, "requester-1");
+    expect(admin).toContain('data-member-role="admin"');
+    expect(admin).not.toContain("setLimit");
+    expect(admin).not.toContain("revokeLimit");
+    expect(admin).not.toContain('name="limit"');
+  });
+
+  it("没设上限的 Member 显示「Not authorised」，没有撤销按钮", async () => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const html = renderPage(
+      org.id,
+      await loader(loaderArgs(org.id, { Cookie: cookie })),
+    );
+
+    const member = rowHtml(html, "requester-member");
+    expect(member).toContain('data-payment-limit="none"');
+    expect(member).toContain(">Not authorised</span>");
+    expect(member).toContain('name="intent" value="setLimit"');
+    expect(member).not.toContain("revokeLimit");
+  });
+
+  it("提示：设置 / 撤销成功、上限非法、操作失败各有文案", async () => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const hydration = await loader(loaderArgs(org.id, { Cookie: cookie }));
+
+    expect(renderPage(org.id, hydration, { limitSet: true })).toContain(
+      ">Payment limit updated</div>",
+    );
+    expect(renderPage(org.id, hydration, { limitRevoked: true })).toContain(
+      ">Payment limit revoked</div>",
+    );
+    expect(renderPage(org.id, hydration, { limitInvalid: true })).toContain(
+      ">Enter an amount in NZD between NZ$0.01 and NZ$2,000,000.00, with at most 2 decimal places</div>",
+    );
+    expect(renderPage(org.id, hydration, { limitFailed: true })).toContain(
+      ">Couldn&#x27;t update this member&#x27;s payment limit.</div>",
+    );
+  });
+});
+
+describe("/requester/organizations/:orgId/members action：设置与撤销付款上限（#2181）", () => {
+  it.each([
+    { input: "500", cents: 50_000 },
+    { input: "500.50", cents: 50_050 },
+    { input: "500.5", cents: 50_050 },
+    { input: "0.01", cents: 1 },
+  ])(
+    "管理员给 Member 设 $input NZD：limitSet，上限变成 $cents 分，页面这一行显示该上限",
+    async ({ input, cents }) => {
+      const { action, loader, commitLogin } = await loadRoute();
+      const org = await seedOrgActors();
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+      const result = dataOf(
+        await action(
+          actionArgs(org.id, setLimitForm("requester-member", input), {
+            cookie,
+          }),
+        ),
+      );
+
+      expect(result.init?.status ?? 200).toBe(200);
+      expect(result.data).toEqual({ limitSet: true });
+      expect(await limitOf(org.id, "requester-member")).toBe(cents);
+      const html = renderPage(
+        org.id,
+        await loader(loaderArgs(org.id, { Cookie: cookie })),
+      );
+      expect(rowHtml(html, "requester-member")).toContain(
+        `data-payment-limit="${cents}"`,
+      );
+    },
+  );
+
+  it("管理员撤销：limitRevoked，上限键消失，页面这一行变回「Not authorised」", async () => {
+    const { action, loader, commitLogin } = await loadRoute();
+    const org = await seedOrgWithLimit();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = dataOf(
+      await action(
+        actionArgs(org.id, revokeLimitForm("requester-member"), { cookie }),
+      ),
+    );
+
+    expect(result.data).toEqual({ limitRevoked: true });
+    expect(await limitOf(org.id, "requester-member")).toBeUndefined();
+    const html = renderPage(
+      org.id,
+      await loader(loaderArgs(org.id, { Cookie: cookie })),
+    );
+    expect(rowHtml(html, "requester-member")).toContain(
+      ">Not authorised</span>",
+    );
+  });
+
+  it.each([
+    { label: "设置", form: () => setLimitForm("requester-member", "500") },
+    { label: "撤销", form: () => revokeLimitForm("requester-member") },
+  ])(
+    "非管理员（同组织的普通 Member）$label：403 limitFailed，上限不变",
+    async ({ form }) => {
+      const { action, commitLogin } = await loadRoute();
+      const org = await seedOrgWithLimit();
+      const cookie = await commitLogin(
+        new Request("http://x/"),
+        "requester-member",
+      );
+
+      const result = dataOf(await action(actionArgs(org.id, form(), { cookie })));
+
+      expect(result.init?.status).toBe(403);
+      expect(result.data).toEqual({ limitFailed: true });
+      expect(await limitOf(org.id, "requester-member")).toBe(30_000);
+    },
+  );
+
+  it.each([
+    { label: "设置", form: () => setLimitForm("requester-member", "500") },
+    { label: "撤销", form: () => revokeLimitForm("requester-member") },
+  ])(
+    "非成员 Requester $label：403 limitFailed，上限不变",
+    async ({ form }) => {
+      const { action, commitLogin } = await loadRoute();
+      const org = await seedOrgWithLimit();
+      const cookie = await commitLogin(
+        new Request("http://x/"),
+        "requester-outsider",
+      );
+
+      const result = dataOf(await action(actionArgs(org.id, form(), { cookie })));
+
+      expect(result.init?.status).toBe(403);
+      expect(result.data).toEqual({ limitFailed: true });
+      expect(await limitOf(org.id, "requester-member")).toBe(30_000);
+    },
+  );
+
+  it("Worker 提交设置：403（角色门禁），上限不变", async () => {
+    const { action, commitLogin } = await loadRoute();
+    const org = await seedOrgWithLimit();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const caught = await catchThrown(() =>
+      action(
+        actionArgs(org.id, setLimitForm("requester-member", "500"), {
+          cookie,
+        }),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    expect(await limitOf(org.id, "requester-member")).toBe(30_000);
+  });
+
+  it.each([
+    { label: "设置", form: () => setLimitForm("requester-1", "500") },
+    { label: "撤销", form: () => revokeLimitForm("requester-1") },
+  ])(
+    "对管理员 $label 上限：400 limitInvalid，管理员仍没有上限键",
+    async ({ form }) => {
+      const { action, commitLogin } = await loadRoute();
+      const org = await seedOrgActors();
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+      const result = dataOf(await action(actionArgs(org.id, form(), { cookie })));
+
+      expect(result.init?.status).toBe(400);
+      expect(result.data).toEqual({ limitInvalid: true });
+      expect(await limitOf(org.id, "requester-1")).toBeUndefined();
+    },
+  );
+
+  it("给不是成员的用户设上限：404 limitFailed，不新增成员", async () => {
+    const { action, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = dataOf(
+      await action(
+        actionArgs(org.id, setLimitForm("requester-outsider", "500"), {
+          cookie,
+        }),
+      ),
+    );
+
+    expect(result.init?.status).toBe(404);
+    expect(result.data).toEqual({ limitFailed: true });
+    expect(await memberCount(org.id)).toBe(2);
+  });
+
+  it.each([
+    { label: "外站 Origin", origin: "https://evil.example" },
+    { label: "没有任何同源证据的头", origin: null },
+  ])("跨站 POST 设置上限（$label）：403 Response，上限不变", async ({ origin }) => {
+    const { action, commitLogin } = await loadRoute();
+    const org = await seedOrgWithLimit();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const caught = await catchThrown(() =>
+      action(
+        actionArgs(org.id, setLimitForm("requester-member", "500"), {
+          cookie,
+          origin,
+        }),
+      ),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(403);
+    expect(await limitOf(org.id, "requester-member")).toBe(30_000);
+  });
+});
+
+describe("/requester/organizations/:orgId/members action：非法上限输入（#2181）", () => {
+  async function expectRejected(body: URLSearchParams | FormData) {
+    const { action, commitLogin } = await loadRoute();
+    const org = await seedOrgWithLimit();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const write = vi.spyOn(
+      workerRouteState.repo!,
+      "setOrganizationMemberPaymentLimit",
+    );
+
+    const result = dataOf(await action(actionArgs(org.id, body, { cookie })));
+
+    expect(result.init?.status).toBe(400);
+    expect(result.data).toEqual({ limitInvalid: true });
+    expect(write).not.toHaveBeenCalled();
+    expect(await limitOf(org.id, "requester-member")).toBe(30_000);
+  }
+
+  const reject = ({ value }: MaliciousCase<string>) =>
+    expectRejected(setLimitForm("requester-member", value));
+
+  it.each(controlChars)("控制字符 $label：400，上限不变", reject);
+  it.each(slashBackslash)("反斜杠和斜杠组合 $label：400，上限不变", reject);
+  it.each(protocolAndAt)("协议和 @ 形式 $label：400，上限不变", reject);
+  it.each(nonAsciiLookalikes)("非 ASCII 近形字符 $label：400，上限不变", reject);
+  it.each(fullWidthDigits)("全角数字 $label：400，上限不变", reject);
+  it.each(emptyAndLong)("空串 / 空白 / 超长串 $label：400，上限不变", reject);
+  it.each([
+    { label: "// 开头", value: "//500" },
+    { label: "数字里夹控制字符", value: "50\t0" },
+    { label: "全角 ５００", value: "５００" },
+    { label: "首尾空白", value: " 500 " },
+    { label: "负数", value: "-1" },
+    { label: "0", value: "0" },
+    { label: "0.00", value: "0.00" },
+    { label: "超过两位小数", value: "500.505" },
+    { label: "超过 MAX_PAYMENT_LIMIT_CENTS（多 1 分）", value: "2000000.01" },
+    { label: "指数写法", value: "5e2" },
+    { label: "超长数字串", value: "9".repeat(10_000) },
+  ])("$label：400，上限不变", reject);
+
+  it("limit 键缺失：400，上限不变", async () => {
+    await expectRejected(
+      new URLSearchParams({ intent: "setLimit", userId: "requester-member" }),
+    );
+  });
+
+  it("limit 是 File（非字符串经 HTTP 可达的形态）：400，上限不变", async () => {
+    const form = new FormData();
+    form.set("intent", "setLimit");
+    form.set("userId", "requester-member");
+    form.set("limit", new File(["500"], "limit.txt", { type: "text/plain" }));
+    await expectRejected(form);
+  });
+
+  it("limit 重复出现（数组形态，哪怕只有一个合法值）：400，上限不变", async () => {
+    const body = setLimitForm("requester-member", "500");
+    body.append("limit", "600");
+    await expectRejected(body);
+  });
+
+  it("恰好等于 MAX_PAYMENT_LIMIT_CENTS（NZ$2,000,000.00）：放行", async () => {
+    const { action, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = dataOf(
+      await action(
+        actionArgs(org.id, setLimitForm("requester-member", "2000000"), {
+          cookie,
+        }),
+      ),
+    );
+
+    expect(result.data).toEqual({ limitSet: true });
+    expect(await limitOf(org.id, "requester-member")).toBe(
+      MAX_PAYMENT_LIMIT_CENTS,
+    );
+  });
+});
+
+describe("/requester/organizations/:orgId/members action：上限表单的恶意 userId（#2181）", () => {
+  it.each(allMaliciousStrings)(
+    "恶意 userId $label：设置与撤销都 403 limitFailed、不写库、上限不变",
+    async ({ value }: MaliciousCase<string>) => {
+      const { action, commitLogin } = await loadRoute();
+      const org = await seedOrgWithLimit();
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+      const write = vi.spyOn(
+        workerRouteState.repo!,
+        "setOrganizationMemberPaymentLimit",
+      );
+
+      for (const body of [setLimitForm(value, "500"), revokeLimitForm(value)]) {
+        const result = dataOf(await action(actionArgs(org.id, body, { cookie })));
+        expect(result.init?.status).toBe(403);
+        expect(result.data).toEqual({ limitFailed: true });
+      }
+      expect(write).not.toHaveBeenCalled();
+      expect(await limitOf(org.id, "requester-member")).toBe(30_000);
+    },
+  );
 });

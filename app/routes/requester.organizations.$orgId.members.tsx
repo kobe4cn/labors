@@ -3,7 +3,8 @@
 // 2026-12-19：成员页只有管理员能打开，管理员加人时本来就要核对完整号
 // 码），并按手机号把已注册的 Requester 加为 Member（不发邀请，未注册的
 // 号码直接拒绝），或移除成员行（核心层禁止移除最后一个管理员，沿用现有
-// 行为不另加兜底规则）。非管理员的 Member、非成员 Requester、Worker、
+// 行为不另加兜底规则）；Member 行还能按 NZD 设置、撤销单人付款上限
+//（#2181，ADR 0010；管理员不受上限约束，管理员行没有这两个操作）。非管理员的 Member、非成员 Requester、Worker、
 // Operator、不存在或形状非法的 orgId，访问页面与 .data 一律 403：布局
 // loader 与本页 loader 并行跑，.data 请求直达本页 loader，门禁在本模块里
 // 自己做，命令层（listOrganizationMembers / addOrganizationMember /
@@ -41,6 +42,7 @@ import { Button } from "../ui/button";
 import { Card } from "../ui/card";
 import { DataTable, type DataTableColumn } from "../ui/data-table";
 import { Field, Input } from "../ui/field";
+import { formatNzd, NZD_PREFIX, parseNzdToCents } from "../i18n/money";
 import { PageHeader } from "../ui/page-header";
 
 /** action 回给页面的提示标记：added / removed 成功，其余留在本页。 */
@@ -51,7 +53,28 @@ export type MembersActionData = {
   addFailed?: true;
   lastAdmin?: true;
   removeFailed?: true;
+  limitSet?: true;
+  limitRevoked?: true;
+  limitInvalid?: true;
+  limitFailed?: true;
 };
+
+/**
+ * 上限表单值（元）换成命令要的分数字符串（#2181）：limit 键必须恰好
+ * 出现一次且是字符串（缺失、File、重复键都算非法），再按
+ * parseNzdToCents 只认 ASCII 数字、最多两位小数的非负数。0、超过
+ * MAX_PAYMENT_LIMIT_CENTS 由命令层的 parsePaymentLimitCents 挡下（400），
+ * 这里不写第二份上下界。
+ */
+function limitCentsFromForm(form: FormData): string | null {
+  const values = form.getAll("limit");
+  const [raw] = values;
+  if (values.length !== 1 || typeof raw !== "string") {
+    return null;
+  }
+  const cents = parseNzdToCents(raw);
+  return cents === null ? null : String(cents);
+}
 
 export async function loader({ request, params }: Route.LoaderArgs) {
   // 顺序：未登录 302 → 非 requester 403 → 命令层校验 orgId 形状并实时查库
@@ -91,31 +114,37 @@ export async function action({ request, params }: Route.ActionArgs) {
   }
   const user = await requireRole(request, "requester");
   const form = await readFormData(request);
-  // intent=add（按手机号加人）与 intent=remove（移除成员行，#2180）；
-  // 缺 intent 或别的值是请求格式错，400 抛出，不进下面的失败映射。
+  // intent=add（按手机号加人）、intent=remove（移除成员行，#2180）、
+  // intent=setLimit / revokeLimit（单人付款上限，#2181）；缺 intent 或
+  // 别的值是请求格式错，400 抛出，不进下面的失败映射。
   const intent = form.get("intent");
-  if (intent !== "add" && intent !== "remove") {
+  if (
+    intent !== "add" &&
+    intent !== "remove" &&
+    intent !== "setLimit" &&
+    intent !== "revokeLimit"
+  ) {
     throw data(null, { status: 400 });
+  }
+  const commands = commandsFor(
+    user,
+    getServerMarketplace(),
+    getServerOrganizations(),
+  );
+  if (intent === "setLimit" || intent === "revokeLimit") {
+    return limitAction(commands, intent, params.orgId, form);
   }
   try {
     if (intent === "add") {
       // 手机号按不可信原样传给命令层：normalizePhone 在 core 里拒绝非字符串
       // （含 File）、控制字符、全角近形等一切不合法输入，路由层不写第二份校验。
-      await commandsFor(
-        user,
-        getServerMarketplace(),
-        getServerOrganizations(),
-      ).addOrganizationMember(params.orgId, form.get("phone"));
+      await commands.addOrganizationMember(params.orgId, form.get("phone"));
       return data<MembersActionData>({ added: true });
     }
     // 移除成员：userId 同样按不可信原样传给命令层，isPlausibleUserId
     // 在那里挡下非字符串与形状非法的值（403），路由层不写第二份校验。
     const userId = form.get("userId");
-    await commandsFor(
-      user,
-      getServerMarketplace(),
-      getServerOrganizations(),
-    ).removeOrganizationMember(params.orgId, userId);
+    await commands.removeOrganizationMember(params.orgId, userId);
     // 管理员移除了自己：已不是成员，留在本页 loader 重新校验只会落到
     // 403 错误页，改回「我的 Organization」列表（#2311 代理验收）。
     if (userId === user.id) {
@@ -149,16 +178,59 @@ export async function action({ request, params }: Route.ActionArgs) {
         return data<MembersActionData>({ removeFailed: true }, { status });
       }
     }
-    if (isErrorResponse(error)) {
-      throw error;
-    }
-    // 其余是意外错误：只记错误名（命令层错误信息可能带输入），回干净的 500。
-    console.error(
-      "organization members action failed",
-      error instanceof Error ? error.name : typeof error,
-    );
-    throw data(null, { status: 500 });
+    throw unexpectedActionError(error);
   }
+}
+
+/**
+ * 设置 / 撤销单人付款上限（#2181）。上限值先在这里换算并校验，非法直接
+ * 400、不调命令（不碰库）；权限、目标角色与上下界由命令层实时判断：
+ * 非管理员 403、目标不是 Member 404 → limitFailed（不区分，避免探测成员
+ * 表），对管理员设上限与超出上下界 400 → limitInvalid。失败都不写库。
+ */
+async function limitAction(
+  commands: ReturnType<typeof commandsFor>,
+  intent: "setLimit" | "revokeLimit",
+  orgId: string,
+  form: FormData,
+) {
+  const userId = form.get("userId");
+  try {
+    if (intent === "setLimit") {
+      const cents = limitCentsFromForm(form);
+      if (cents === null) {
+        return data<MembersActionData>({ limitInvalid: true }, { status: 400 });
+      }
+      await commands.setOrganizationMemberPaymentLimit(orgId, userId, cents);
+      return data<MembersActionData>({ limitSet: true });
+    }
+    await commands.revokeOrganizationMemberPaymentLimit(orgId, userId);
+    return data<MembersActionData>({ limitRevoked: true });
+  } catch (error) {
+    const status = thrownDataStatus(error);
+    if (status === 400) {
+      return data<MembersActionData>({ limitInvalid: true }, { status: 400 });
+    }
+    if (status === 403 || status === 404) {
+      return data<MembersActionData>({ limitFailed: true }, { status });
+    }
+    throw unexpectedActionError(error);
+  }
+}
+
+/**
+ * 映射之外的失败：已是 HTTP 错误响应的原样抛出；其余是意外错误，只记
+ * 错误名（命令层错误信息可能带输入），回干净的 500。
+ */
+function unexpectedActionError(error: unknown): unknown {
+  if (isErrorResponse(error)) {
+    return error;
+  }
+  console.error(
+    "organization members action failed",
+    error instanceof Error ? error.name : typeof error,
+  );
+  return data(null, { status: 500 });
 }
 
 function roleLabel(lang: Lang, role: "admin" | "member"): string {
@@ -168,6 +240,40 @@ function roleLabel(lang: Lang, role: "admin" | "member"): string {
     case "member":
       return t(lang, "organizations.role.member");
   }
+}
+
+/** 上限一栏的文字：管理员不受限；Member 显示金额或「未授权」。 */
+function PaymentLimitLabel({
+  lang,
+  role,
+  cents,
+}: {
+  lang: Lang;
+  role: "admin" | "member";
+  cents: number | null;
+}) {
+  if (role === "admin") {
+    return (
+      <span className="text-sm text-muted-foreground">
+        {t(lang, "organizations.members.limit.admin")}
+      </span>
+    );
+  }
+  if (cents === null) {
+    return (
+      <span
+        data-payment-limit="none"
+        className="text-sm text-muted-foreground"
+      >
+        {t(lang, "organizations.members.limit.none")}
+      </span>
+    );
+  }
+  return (
+    <span data-payment-limit={cents} className="tabular-nums">
+      {formatNzd(cents, lang)}
+    </span>
+  );
 }
 
 export default function OrganizationMembersPage() {
@@ -183,10 +289,13 @@ export default function OrganizationMembersPage() {
       ? navigation.formData.get("intent")
       : null;
   const adding = submittedIntent === "add";
-  const removingUserId =
-    submittedIntent === "remove" && navigation.formData !== undefined
-      ? navigation.formData.get("userId")
-      : null;
+  const submittedUserId =
+    navigation.formData !== undefined ? navigation.formData.get("userId") : null;
+  const removingUserId = submittedIntent === "remove" ? submittedUserId : null;
+  const settingLimitUserId =
+    submittedIntent === "setLimit" ? submittedUserId : null;
+  const revokingLimitUserId =
+    submittedIntent === "revokeLimit" ? submittedUserId : null;
 
   // actionData 只认对象：非对象值（如裸 Response 解析出的 ""）当作没有。
   const result = formResultOf(actionData);
@@ -196,7 +305,7 @@ export default function OrganizationMembersPage() {
       key: "member",
       header: t(lang, "organizations.members.column.member"),
       render: (row) => (
-        <span className="font-medium">
+        <span data-member-row={row.userId} className="font-medium">
           {row.displayName ?? t(lang, "organizations.members.noDisplayName")}
         </span>
       ),
@@ -216,6 +325,63 @@ export default function OrganizationMembersPage() {
         >
           {roleLabel(lang, row.role)}
         </span>
+      ),
+    },
+    {
+      key: "paymentLimit",
+      header: t(lang, "organizations.members.column.paymentLimit"),
+      render: (row) => (
+        <div className="flex flex-col gap-2">
+          <PaymentLimitLabel
+            lang={lang}
+            role={row.role}
+            cents={row.paymentLimitCents}
+          />
+          {row.role === "member" ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <Form method="post" className="flex items-center gap-2">
+                <input type="hidden" name="intent" value="setLimit" />
+                <input type="hidden" name="userId" value={row.userId} />
+                <span className="text-sm text-muted-foreground">
+                  {NZD_PREFIX}
+                </span>
+                <Input
+                  name="limit"
+                  inputMode="decimal"
+                  autoComplete="off"
+                  className="w-28"
+                  aria-label={t(lang, "organizations.members.limit.field")}
+                  // 格式校验在 action（parseNzdToCents）与命令层，控件不设限制。
+                />
+                <Button
+                  type="submit"
+                  variant="secondary"
+                  loading={settingLimitUserId === row.userId}
+                  loadingLabel={t(lang, "organizations.members.limit.saving")}
+                >
+                  {t(lang, "organizations.members.limit.set")}
+                </Button>
+              </Form>
+              {row.paymentLimitCents === null ? null : (
+                <Form method="post">
+                  <input type="hidden" name="intent" value="revokeLimit" />
+                  <input type="hidden" name="userId" value={row.userId} />
+                  <Button
+                    type="submit"
+                    variant="ghost"
+                    loading={revokingLimitUserId === row.userId}
+                    loadingLabel={t(
+                      lang,
+                      "organizations.members.limit.revoking",
+                    )}
+                  >
+                    {t(lang, "organizations.members.limit.revoke")}
+                  </Button>
+                </Form>
+              )}
+            </div>
+          ) : null}
+        </div>
       ),
     },
     {
@@ -269,6 +435,26 @@ export default function OrganizationMembersPage() {
       {result?.removeFailed ? (
         <Alert tone="destructive">
           {t(lang, "organizations.members.error.removeFailed")}
+        </Alert>
+      ) : null}
+      {result?.limitSet ? (
+        <Alert tone="success">
+          {t(lang, "organizations.members.limit.updated")}
+        </Alert>
+      ) : null}
+      {result?.limitRevoked ? (
+        <Alert tone="success">
+          {t(lang, "organizations.members.limit.revoked")}
+        </Alert>
+      ) : null}
+      {result?.limitInvalid ? (
+        <Alert tone="destructive">
+          {t(lang, "organizations.members.error.limitInvalid")}
+        </Alert>
+      ) : null}
+      {result?.limitFailed ? (
+        <Alert tone="destructive">
+          {t(lang, "organizations.members.error.limitFailed")}
         </Alert>
       ) : null}
       <DataTable
