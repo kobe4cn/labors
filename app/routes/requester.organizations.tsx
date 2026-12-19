@@ -61,6 +61,17 @@ export default function RequesterOrganizations() {
       <PageHeader
         title={t(lang, "organizations.title")}
         description={t(lang, "organizations.description")}
+        actions={
+          // 入口链接：写法同行内链接（#338），文案复用注册页标题键（同
+          // operator.categories 的「新增」，不另加 i18n 键），指向注册页
+          //（#2178）。
+          <Link
+            to="/requester/organizations/new"
+            className="inline-flex min-h-11 items-center font-medium text-primary hover:underline"
+          >
+            {t(lang, "organizations.new.title")}
+          </Link>
+        }
       />
       <Card>
         {organizations.length === 0 ? (
