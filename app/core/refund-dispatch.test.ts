@@ -5241,17 +5241,15 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
     // Fake 造不出 canceled（failRefund 只写 failed、seedExternalRefund
     // 不带 ledgerEntryId），mock 网关列表：canceled 的那笔必须是本 PI、
     // 带本分录 id——去掉状态过滤它会进合计、判一致，告警消失、测试变红
-    const listCalls = vi
-      .spyOn(payments, "listRefunds")
-      .mockResolvedValue([
-        {
-          id: "re_ext_2249_canceled",
-          paymentIntentId: intentId,
-          amount: 4_000,
-          status: "canceled",
-          ledgerEntryId: entry.id,
-        },
-      ]);
+    const listCalls = vi.spyOn(payments, "listRefunds").mockResolvedValue([
+      {
+        id: "re_ext_2249_canceled",
+        paymentIntentId: intentId,
+        amount: 4_000,
+        status: "canceled",
+        ledgerEntryId: entry.id,
+      },
+    ]);
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     payments.failNextRefund(new RefundAlreadyCompletedError());
     clock.advance(3_600_000);
