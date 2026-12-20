@@ -21,6 +21,7 @@ import {
   addressFinderEnv,
   type ExternalApiRouteHandler,
   googleTranslateEnv,
+  routeStripePaymentIntents,
   startExternalApiStub,
   type ExternalApiStub,
   routeStripeRefunds,
@@ -350,6 +351,105 @@ describe("外部服务桩：按退款号查单笔（#2197）", () => {
     const broken = await request("POST", "/__stub/stripe-refunds", "not json");
     expect(broken.status).toBe(400);
     expect((await request("GET", "/v1/refunds/re_e2e_reg_4")).status).toBe(404);
+  });
+});
+
+describe("外部服务桩：routeStripePaymentIntents 注册的 PaymentIntent 路由（#1994）", () => {
+  /** Stripe SDK 建 Top-up 意图时的请求体形状（form 编码，metadata 是带方括号的键）。 */
+  const intentForm =
+    "amount=3150&currency=nzd&transfer_group=job-1&" +
+    "metadata[jobId]=job-1&metadata[topUpId]=tu-1&allowed_payment_method_types[0]=card";
+
+  it("注册后 POST /v1/payment_intents 回 Stripe 形状的 requires_payment_method 意图：amount、currency、metadata 取自请求体，id 自增", async () => {
+    routeStripePaymentIntents(stub);
+    const first = await request("POST", "/v1/payment_intents", intentForm);
+    expect(first.status).toBe(200);
+    expect(first.headers.get("content-type")).toBe("application/json");
+    expect(await first.json()).toEqual({
+      id: "pi_e2e_1",
+      object: "payment_intent",
+      amount: 3150,
+      currency: "nzd",
+      status: "requires_payment_method",
+      client_secret: "cs_e2e_1_secret",
+      // metadata.jobId / metadata[topUpId] 原样带回（toPaymentIntentInfo
+      // 缺 jobId 会抛错）；allowed_payment_method_types 不是 metadata，不收。
+      metadata: { jobId: "job-1", topUpId: "tu-1" },
+      transfer_group: "job-1",
+    });
+    const second = await request(
+      "POST",
+      "/v1/payment_intents",
+      "amount=630&currency=nzd&metadata[jobId]=job-2",
+    );
+    const secondIntent = await second.json();
+    expect(secondIntent).toMatchObject({
+      id: "pi_e2e_2",
+      amount: 630,
+      metadata: { jobId: "job-2" },
+    });
+  });
+
+  it("建出的意图按号可查：GET /v1/payment_intents/<id> 原样应答 POST 存下的那份", async () => {
+    routeStripePaymentIntents(stub);
+    const created = await request("POST", "/v1/payment_intents", intentForm);
+    const { id } = (await created.json()) as { id: string };
+    const fetched = await request("GET", `/v1/payment_intents/${id}`);
+    expect(fetched.status).toBe(200);
+    expect(await fetched.json()).toEqual({
+      id: "pi_e2e_1",
+      object: "payment_intent",
+      amount: 3150,
+      currency: "nzd",
+      status: "requires_payment_method",
+      client_secret: "cs_e2e_1_secret",
+      metadata: { jobId: "job-1", topUpId: "tu-1" },
+      transfer_group: "job-1",
+    });
+  });
+
+  it("没存过的意图号回 404 resource_missing，不落 503（付款页 loader 把网关错误降级成「暂时无法付款」）", async () => {
+    routeStripePaymentIntents(stub);
+    const missing = await request("GET", "/v1/payment_intents/pi_e2e_missing");
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toEqual({
+      error: { type: "invalid_request_error", code: "resource_missing" },
+    });
+  });
+
+  it("按号查只接 GET：POST 带号的路径不是创建桩，照旧 503", async () => {
+    routeStripePaymentIntents(stub);
+    const posted = await request(
+      "POST",
+      "/v1/payment_intents/pi_e2e_1",
+      "amount=100",
+    );
+    expect(posted.status).toBe(503);
+  });
+
+  it("没有 routeStripePaymentIntents 时：POST 照旧 503（主服务收款关着，走不到），按号查没存过的号回 404 resource_missing", async () => {
+    const created = await request("POST", "/v1/payment_intents", intentForm);
+    expect(created.status).toBe(503);
+    const fetched = await request("GET", "/v1/payment_intents/pi_e2e_missing");
+    expect(fetched.status).toBe(404);
+    expect(await fetched.json()).toEqual({
+      error: { type: "invalid_request_error", code: "resource_missing" },
+    });
+  });
+
+  it("意图按桩实例隔离：别的桩建过的号，新桩上查不到", async () => {
+    routeStripePaymentIntents(stub);
+    await request("POST", "/v1/payment_intents", intentForm);
+    // 同进程先后起的多个桩（beforeEach 每个用例一个）：新桩的 Map 是空的。
+    const fresh = await startExternalApiStub();
+    try {
+      const fetched = await fetch(
+        fresh.baseUrl + "/v1/payment_intents/pi_e2e_1",
+      );
+      expect(fetched.status).toBe(404);
+    } finally {
+      await fresh.close();
+    }
   });
 });
 
