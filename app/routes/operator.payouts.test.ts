@@ -4,7 +4,8 @@
 //（展示串在服务端拼好；金额仍下发 cents，由组件的 Money 加 NZ$ 前缀）；
 // #375 的执行打款 action：拒绝路径一律不写库（withoutWrite 回归网）。
 // #1309 起 action 不再按网关可用性挡 503（建批不调网关，ADR 0015）；
-// state.production 只驱动替身的 isPaymentGatewayAvailable，留作回归网。
+// #2366 起只认 Fake 的「动钱开关」删了，正式模块和 mock 工厂都不再导出
+// 网关可用性；下面两条「网关不可用也照样成功」的用例改成只测建批 / 发奖励。
 // loader 的预览（previewPayout：能入批的 Worker + 缺银行账户的 Worker）、
 // 历史行按批次行统计与行状态也在这里测（#1309，ADR 0015）。
 // repository.server / marketplace.server 换成内存 fake，夹具（mock 工厂、共享
@@ -1030,7 +1031,7 @@ describe("/operator/payouts action：执行打款的门禁（#375）", () => {
     });
   });
 
-  it("网关不可用（生产环境）：Run payout 照样成功、不再 503，批次行全部是「待转账」（#1309，ADR 0015）", async () => {
+  it("Run payout 不调网关（建批不调网关，ADR 0015）：照样成功，批次行全部是「待转账」（#1309）", async () => {
     const { operatorPayouts, getServerMarketplace } = await loadRoutes();
     await acceptedJob(getServerMarketplace());
     await bankedWorker("w1", "+64210000012");
@@ -1039,10 +1040,6 @@ describe("/operator/payouts action：执行打款的门禁（#375）", () => {
       "+64210000004",
       "finance",
     );
-    // state.production 让替身的 isPaymentGatewayAvailable 返回 false。路由
-    // 已经不读网关可用性（建批不调网关），留着当回归网：有人把门禁加回
-    // action，这条就变红。
-    state.production = true;
 
     const result = (await operatorPayouts.action(
       actionArgs({ Cookie: cookie }),
@@ -1331,11 +1328,10 @@ describe("/operator/payouts action：发放 Additional Bonus（#1223）", () => 
     );
   });
 
-  it("网关不可用（生产环境）：grantBonus 仍成功；不带 intent 的 POST 不被当成 grantBonus，走打款分支", async () => {
+  it("grantBonus 成功；不带 intent 的 POST 不被当成 grantBonus，走打款分支", async () => {
     const { operatorPayouts } = await loadRoutes();
     const cookie = await loginFinance();
     await createWorker();
-    state.production = true;
 
     const result = (await operatorPayouts.action(
       actionArgs({ Cookie: cookie }, { body: bonusBody() }),
