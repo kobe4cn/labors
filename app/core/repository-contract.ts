@@ -4994,6 +4994,62 @@ export function repositoryContract(
       // 反例：checkedIn 且 Variation 仍 pending——不进结果（Job 还
       // grabbed 时仍可能到账生效，#2296）
       const variationPending = await checkedInWithVariationTopUp(repo, 15);
+      // 按 variation_index 取那一条 Variation，不是取最后一条（-> -1）
+      //（#2348 review）：下标 0 被拒后又追加了下标 1、仍 pending 的新
+      // Variation。把下标 0 改 rejected、追加下标 1 的 pending。
+      async function rejectFirstThenProposeAnother(base: {
+        assignment: Assignment;
+      }): Promise<Assignment> {
+        const next: Assignment = {
+          ...base.assignment,
+          variations: [
+            ...base.assignment.variations.map((variation) => ({
+              ...variation,
+              status: "rejected" as const,
+              respondedAt: new Date("2026-01-05T10:00:00.000Z"),
+            })),
+            {
+              amount: 900,
+              status: "pending",
+              note: { text: "Another room", lang: "en" },
+              proposedAt: new Date("2026-01-05T10:30:00.000Z"),
+            },
+          ],
+        };
+        const stored = await repo.transitionAssignment(
+          next,
+          preconditionOf("checkedIn", base.assignment),
+        );
+        expect(stored?.status).toBe("checkedIn");
+        expect(stored?.variations.map((v) => v.status)).toEqual([
+          "rejected",
+          "pending",
+        ]);
+        return next;
+      }
+      // Top-up 指向下标 0（已 rejected）：进结果——取最后一条会看到
+      // pending、漏掉它
+      const variationEarlierRejected = await checkedInWithVariationTopUp(
+        repo,
+        16,
+      );
+      await rejectFirstThenProposeAnother(variationEarlierRejected);
+      // 反例：Top-up 指向下标 1（pending），下标 0 是 rejected——不进
+      // 结果。下标 0 那笔先作废，再给下标 1 记一笔 pending
+      const variationLaterPending = await checkedInWithVariationTopUp(
+        repo,
+        17,
+      );
+      await rejectFirstThenProposeAnother(variationLaterPending);
+      expect(await repo.voidTopUp(variationLaterPending.topUp.id)).toBe(true);
+      const laterPendingTopUp = await repo.savePendingTopUp({
+        jobId: variationLaterPending.job.id,
+        kind: "variation",
+        assignmentId: variationLaterPending.assignment.id,
+        variationIndex: 1,
+        amount: 900,
+        fee: 48,
+      });
 
       const pending = await repo.listPendingTopUpsForInactiveJobs();
       // 按创建顺序排（saveJob 的编号即顺序）
@@ -5008,6 +5064,7 @@ export function repositoryContract(
         variationRejected.topUp.id,
         variationSubmitted.topUp.id,
         variationRegrabbed.topUp.id,
+        variationEarlierRejected.topUp.id,
       ]);
       expect(await repo.getTopUp(grabbed.topUp.id)).toEqual(pending[0]);
       // 沿用别的用例的写法：先 await 拿回 Top-up 再取 status
@@ -5023,6 +5080,10 @@ export function repositoryContract(
       );
       expect(pendingAssignment?.status).toBe("checkedIn");
       expect(pendingAssignment?.variations[0]?.status).toBe("pending");
+      // 指向下标 1（pending）的那笔也原样留在 pending
+      expect((await repo.getTopUp(laterPendingTopUp.id))?.status).toBe(
+        "pending",
+      );
     });
 
     it("voidTopUp：pending 与 applied 都能转 void；void 是终态、再转返回 false 且数据不变；id 不存在返回 false", async () => {
