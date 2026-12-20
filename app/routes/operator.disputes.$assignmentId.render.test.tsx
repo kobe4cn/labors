@@ -42,6 +42,9 @@ type LoaderData = {
     escalatedAt: string | null;
     verdictKind: DisputeVerdictKind | null;
     workerBps: number | null;
+    /** 页面读到的提交时刻（#2397 防ABA）：只在待财务确认时下发，确认时
+     *  原样带回给 action 比对；经 useSubmit 编程式提交，标记里看不到。 */
+    submittedAtIso: string | null;
   };
   canSubmitVerdict: boolean;
   canOrderRework: boolean;
@@ -128,6 +131,7 @@ const FULL: LoaderData = {
     escalatedAt: null,
     verdictKind: "payWorker",
     workerBps: null,
+    submittedAtIso: null,
   },
   canSubmitVerdict: false,
   canOrderRework: false,
@@ -220,6 +224,7 @@ function emptyData(lang: Lang): LoaderData {
       escalatedAt: null,
       verdictKind: null,
       workerBps: null,
+      submittedAtIso: null,
     },
     canSubmitVerdict: false,
     canOrderRework: false,
@@ -323,6 +328,8 @@ function pendingFinanceData(
       verdictKind: "payWorker",
       submittedBy: "Operator 2",
       submittedAt: "14 Dec, 13:30",
+      // 页面读到的提交时刻（#2397）：待财务确认才下发，确认时原样带回。
+      submittedAtIso: "2026-12-14T13:30:00.000Z",
       ...ruling,
     },
   };
@@ -1108,6 +1115,7 @@ describe("裁决状态区块（#1212，只读）", () => {
         escalatedAt: null,
         verdictKind: null,
         workerBps: null,
+        submittedAtIso: "2026-12-14T13:30:00.000Z",
       },
     });
     const section = sectionOf(html, "Ruling status");
@@ -1134,6 +1142,7 @@ describe("裁决状态区块（#1212，只读）", () => {
         escalatedAt: null,
         verdictKind: null,
         workerBps: null,
+        submittedAtIso: null,
       },
     });
     const section = sectionOf(html, "裁决状态");
@@ -1263,6 +1272,7 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
         escalatedAt: null,
         verdictKind: "split",
         workerBps: 1_234,
+        submittedAtIso: "2026-12-14T13:30:00.000Z",
       },
     });
     const section = sectionOf(html, "裁决状态");
@@ -1392,7 +1402,9 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
       /<input type="radio"[^>]*name="intent" checked="" value="split"/,
     );
     expect(section).toMatch(/name="workerPercent"[^>]*value="30"/);
-    expect(section).toContain("This dispute has already been ruled on");
+    expect(section).toContain(
+      "This dispute has already been confirmed, the ruling was rejected or changed",
+    );
     // 冲突提示提到裁决卡片层后只显示一遍（#1295）。
     expect(section.split('role="alert"').length - 1).toBe(1);
     // 预览三行：基数 / Worker / Requester，与确认时落账本同一算式
@@ -1435,7 +1447,7 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
   // .test.ts），这里只锁「看不到入口」与确认弹窗写明的对象与金额。
   // 另一位财务（selfSubmitted=false，#1609）：入口可用、不显示四眼原则的
   // 原因——先断言入口唯一、区块存在，后面的否定断言才不会空过（#1101）。
-  it("待财务确认 + finance：确认入口恰好一个，带两行资金去向与不可撤销提示", () => {
+  it("待财务确认 + finance：确认与驳回入口各恰好一个、都可用，带两行资金去向与两条提示", () => {
     const html = renderPage(pendingFinanceData("en", true));
     const section = sectionOf(html, "Ruling status");
 
@@ -1443,7 +1455,13 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
     expect(section).not.toContain('type="radio"');
     expect(countButtons(section, "Confirm ruling")).toBe(1);
     expect(countDisabledButtons(section, "Confirm ruling")).toBe(0);
+    // 驳回（#2397）：与确认并排、可用的次要按钮，提示写明不动钱。
+    expect(countButtons(section, "Reject ruling")).toBe(1);
+    expect(countDisabledButtons(section, "Reject ruling")).toBe(0);
     expect(section).not.toContain("A ruling you submitted must be confirmed");
+    expect(section).toContain(
+      "Rejecting returns the dispute to unruled so the operator can submit a new ruling. It does not move money.",
+    );
     // 全付 Worker：工人得到基数、发单方 0，与确认时落账本的分录同一算式。
     expect(section).toContain(">Worker receives</dt>");
     expect(section).toContain(">NZ$220.00</dd>");
@@ -1491,13 +1509,16 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
     expect(dialog).toContain(">NZ$154.00</dd>");
   });
 
-  it("待财务确认 + general：先断言裁决区块存在且唯一，再断言没有确认入口与弹窗", () => {
+  it("待财务确认 + general：先断言裁决区块存在且唯一，再断言没有确认、驳回入口与弹窗", () => {
     const html = renderPage(pendingFinanceData("en", false));
     expect(html.split(">Ruling status</h2>").length - 1).toBe(1);
     const section = sectionOf(html, "Ruling status");
 
     expect(section).toContain(">Pending finance confirmation</p>");
     expect(countButtons(section, "Confirm ruling")).toBe(0);
+    // 驳回（#2397）同样只有 finance 看得到。
+    expect(countButtons(section, "Reject ruling")).toBe(0);
+    expect(section).not.toContain("It does not move money");
     expect(html).not.toContain("<dialog");
     expect(html).not.toContain("Confirm and resolve");
     expect(html).not.toContain("Confirming writes this ruling");
@@ -1507,21 +1528,24 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
   // 入口仍恰好一个，但禁用、旁边写明原因；禁用的入口打不开弹窗，标记里
   // 就不该有确认弹窗。真正的门禁在 action（直接 POST 得 403，见同目录
   // .test.ts），这里只锁提交人看到的页面。
-  it("待财务确认 + 提交人本人（finance）：确认入口恰好一个且禁用，按钮旁写明要由另一位财务确认，没有确认弹窗", () => {
+  it("待财务确认 + 提交人本人（finance）：确认与驳回入口各恰好一个且都禁用，按钮旁写明要由另一位财务确认，没有确认弹窗", () => {
     const html = renderPage(pendingFinanceData("en", true, {}, true));
     const section = sectionOf(html, "Ruling status");
 
     expect(section).toContain(">Pending finance confirmation</p>");
     expect(countButtons(section, "Confirm ruling")).toBe(1);
     expect(countDisabledButtons(section, "Confirm ruling")).toBe(1);
-    // 原因是一个 <p>、恰好一个，紧跟在按钮后面、和按钮同一个容器。
+    // 驳回（#2397）同受四眼原则约束：入口在、禁用。
+    expect(countButtons(section, "Reject ruling")).toBe(1);
+    expect(countDisabledButtons(section, "Reject ruling")).toBe(1);
+    // 原因是一个 <p>、恰好一个，紧跟在两个按钮后面、同一个容器。
     expect(
       section.split(
         ">A ruling you submitted must be confirmed by another finance operator.</p>",
       ).length - 1,
     ).toBe(1);
     expect(section).toMatch(
-      /<div[^>]*><button[^>]*\sdisabled=""[^>]*>Confirm ruling<\/button><p[^>]*>A ruling you submitted must be confirmed by another finance operator\.<\/p><\/div>/,
+      /<div[^>]*><button[^>]*\sdisabled=""[^>]*>Confirm ruling<\/button><button[^>]*\sdisabled=""[^>]*>Reject ruling<\/button><p[^>]*>A ruling you submitted must be confirmed by another finance operator\.<\/p><\/div>/,
     );
     // 金额与不可撤销提示照常显示：提交人也要看得到自己裁的是什么。
     expect(section).toContain(">Worker receives</dt>");
@@ -1535,13 +1559,14 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
     expect(html).not.toContain("Confirm and resolve");
   });
 
-  it("已结案：即使 finance 也没有确认入口（先断言裁决区块存在、状态是已结案）", () => {
+  it("已结案：即使 finance 也没有确认、驳回入口（先断言裁决区块存在、状态是已结案）", () => {
     const html = renderPage({ ...FULL, isFinance: true });
     expect(html.split(">Ruling status</h2>").length - 1).toBe(1);
     const section = sectionOf(html, "Ruling status");
 
     expect(section).toContain(">Resolved</p>");
     expect(countButtons(section, "Confirm ruling")).toBe(0);
+    expect(countButtons(section, "Reject ruling")).toBe(0);
     expect(html).not.toContain("<dialog");
   });
 
@@ -1571,7 +1596,9 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
 
     expect(section).toContain(">Resolved</p>");
     expect(section.split('role="alert"').length - 1).toBe(1);
-    expect(section).toContain("This dispute has already been ruled on");
+    expect(section).toContain(
+      "This dispute has already been confirmed, the ruling was rejected or changed",
+    );
     expect(section).not.toContain('type="radio"');
     expect(countButtons(section, "Confirm ruling")).toBe(0);
   });
@@ -1584,6 +1611,23 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
 
     expect(section).toContain(">Pending finance confirmation</p>");
     expect(section.split('role="alert"').length - 1).toBe(1);
+  });
+
+  // 确认没带页面读到的提交时刻（#2397，400）：正常用户走不到（弹窗提交
+  // 总带回 loader 的值），渲染锁的是兜底 Alert；入口照常在，刷新后重试。
+  it("invalidSubmittedAt（400）：warning Alert 恰好一个，确认与驳回入口仍在", () => {
+    const html = renderPage(pendingFinanceData("en", true), {
+      error: "invalidSubmittedAt",
+    });
+    const section = sectionOf(html, "Ruling status");
+
+    expect(section).toContain(">Pending finance confirmation</p>");
+    expect(section.split('role="alert"').length - 1).toBe(1);
+    expect(section).toContain(
+      "This confirmation did not include the submitted time recorded when the page loaded.",
+    );
+    expect(countButtons(section, "Confirm ruling")).toBe(1);
+    expect(countButtons(section, "Reject ruling")).toBe(1);
   });
 });
 
@@ -1879,12 +1923,17 @@ describe("/operator/disputes/:assignmentId 渲染（zh-CN）", () => {
     );
   });
 
-  it("财务确认入口与弹窗用 zh-CN 文案（金额仍是 NZ$）", () => {
+  it("财务确认与驳回入口、弹窗用 zh-CN 文案（金额仍是 NZ$）", () => {
     const html = renderPage(pendingFinanceData("zh-CN", true));
     const section = sectionOf(html, "裁决状态");
 
     expect(section).toContain(">待财务确认</p>");
     expect(countButtons(section, "确认裁决")).toBe(1);
+    // 驳回（#2397）：zh-CN 文案与「不动钱」提示。
+    expect(countButtons(section, "驳回裁决")).toBe(1);
+    expect(section).toContain(
+      "驳回后裁决回到未裁决，由运营重新提交；驳回不动钱。",
+    );
     expect(section).toContain(">工人得到</dt>");
     expect(section).toContain(">NZ$220.00</dd>");
     expect(section).toContain(">退给发单方</dt>");
@@ -1902,13 +1951,14 @@ describe("/operator/disputes/:assignmentId 渲染（zh-CN）", () => {
     expect(countButtons(dialog, "确认结案")).toBe(1);
   });
 
-  it("提交人本人看到的确认入口禁用，原因用 zh-CN 文案，没有确认弹窗（#1609）", () => {
+  it("提交人本人看到的确认与驳回入口都禁用，原因用 zh-CN 文案，没有确认弹窗（#1609）", () => {
     const html = renderPage(pendingFinanceData("zh-CN", true, {}, true));
     const section = sectionOf(html, "裁决状态");
 
     expect(section).toContain(">待财务确认</p>");
     expect(countButtons(section, "确认裁决")).toBe(1);
     expect(countDisabledButtons(section, "确认裁决")).toBe(1);
+    expect(countDisabledButtons(section, "驳回裁决")).toBe(1);
     expect(
       section.split(">你提交的裁决需要另一位财务确认。</p>").length - 1,
     ).toBe(1);

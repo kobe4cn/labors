@@ -142,6 +142,9 @@ type VerdictFormError =
   | TextErrorCode
   // 只留给 core 的兜底路径：理由的错误路由层已全部挡住，走不到。
   | "badFaithReasonInvalid"
+  // 确认表单没带（或带了非法的）页面读到的提交时刻（#2397）：正常
+  // 用户走不到（隐藏字段由页面渲染），只有手工构造的请求会撞上。
+  | "invalidSubmittedAt"
   // 撤销表单的冲突键（#1324 拆 3/3）：当前不在标记状态（从未标记、已
   // 撤销过、并发撤销落败）。独立于裁决的 conflict——两个表单同页，
   // 提示不能混用。
@@ -259,6 +262,16 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       reworkOrdered: evidence.ruling.reworkOrdered,
       submittedBy: personName(evidence.ruling.submittedBy),
       submittedAt: formattedAt(evidence.ruling.submittedAt),
+      // 确认表单带回的提交时刻（#2397，防确认一个自己没看到的重新提交）：
+      // 只在待财务确认时下发。reworkOrdered 状态下 submittedAt 装的是
+      // Rework 留痕（见 app/operator/dispute-evidence.ts 的 rulingView），
+      // 不能拿来当裁决的提交时刻；下面的 submittedAt 是 formatDateTime
+      // 拼好的显示串，不能拿来回传。
+      submittedAtIso:
+        evidence.ruling.status === "pendingFinance" &&
+        evidence.ruling.submittedAt !== undefined
+          ? evidence.ruling.submittedAt.toISOString()
+          : null,
       confirmedBy: personName(evidence.ruling.confirmedBy),
       confirmedAt: formattedAt(evidence.ruling.confirmedAt),
       // 交终裁留痕（#1350）：没留痕（含老数据）两项下发 null，页面整块
@@ -404,11 +417,17 @@ function badFaithColumns(lang: Lang): DataTableColumn<BadFaithEventRow>[] {
 const FORM_KINDS = [...MONEY_KINDS, "rework"] as const;
 
 /**
- * action 接受的 intent 全集：裁决表单的四种加财务确认（#1295）加撤销
- * 标记（#1324 拆 3/3）。confirm 与 revokeBadFaith 不进 FORM_KINDS——那
- * 同时也是裁决表单渲染 radio 的清单。
+ * action 接受的 intent 全集：裁决表单的四种加财务确认（#1295）加驳回
+ * 待确认裁决（#2397）加撤销标记（#1324 拆 3/3）。confirm、rejectVerdict
+ * 与 revokeBadFaith 不进 FORM_KINDS——那同时也是裁决表单渲染 radio 的
+ * 清单。
  */
-const FORM_INTENTS = [...FORM_KINDS, "confirm", "revokeBadFaith"] as const;
+const FORM_INTENTS = [
+  ...FORM_KINDS,
+  "confirm",
+  "rejectVerdict",
+  "revokeBadFaith",
+] as const;
 
 /** action 的错误键全集（组件按 includes 防御序列化后的 actionData）。 */
 const FORM_ERRORS: readonly VerdictFormError[] = [
@@ -419,6 +438,7 @@ const FORM_ERRORS: readonly VerdictFormError[] = [
   "invalidCharacters",
   "tooLong",
   "badFaithReasonInvalid",
+  "invalidSubmittedAt",
   "revokeConflict",
 ];
 
@@ -522,16 +542,36 @@ export async function action({ request, params }: Route.ActionArgs) {
   // DisputeSelfConfirmationError → 这里 throw 403（同样交给 root
   // ErrorBoundary），不写账、不结案；这个检查在 core 里排在「已确认」
   // 判断之前，所以提交人对已结案的裁决再 POST 也是 403。已结案、还没
-  // 有可确认的裁决或 Assignment 已不在 disputed 时 core 抛
+  // 有可确认的裁决、页面读过之后裁决被驳回并重新提交（#2397：确认按
+  // 页面读到的那次提交记账）或 Assignment 已不在 disputed 时 core 抛
   // DisputeStateError → 409（都按 error.name 判断，不用 instanceof：理由
-  // 见下面提交裁决处的注释），不带 echo：确认表单没有可回填的输入。确认
-  // 表单不需要带回页面加载时的校验值：被确认的裁决写一次就不能改
-  //（submitVerdict 只在 verdict_kind 为空时写入），页面看到的不会变成
-  // 另一笔裁决；页面过期只有「已被别人确认」与「Assignment 已不在
-  // disputed」两种，都由 core 判 409、不写账。
+  // 见下面提交裁决处的注释），不带 echo：确认表单没有可回填的输入。
+  // 确认表单要带回页面读到的提交时刻（#2397，同安全与部署约定里「按
+  // 页面所见提交要带回关键值」）：被驳回并重新提交后，裁决真的会变成
+  // 另一笔，不带回就拦不住旧页面确认新裁决。缺失、重复键、非字符串或
+  // 解析不出时刻都在进 core 之前 400，没有任何副作用。
   if (kind === "confirm") {
+    const submittedAt = form.getAll("submittedAt");
+    const rawSubmittedAt =
+      submittedAt.length === 1 && typeof submittedAt[0] === "string"
+        ? submittedAt[0]
+        : undefined;
+    const expectedSubmittedAt =
+      rawSubmittedAt === undefined ? undefined : new Date(rawSubmittedAt);
+    if (
+      expectedSubmittedAt === undefined ||
+      Number.isNaN(expectedSubmittedAt.getTime())
+    ) {
+      return data(
+        { error: "invalidSubmittedAt" } satisfies VerdictFormResult,
+        { status: 400 },
+      );
+    }
     try {
-      await commands.confirmDisputeVerdict(params.assignmentId);
+      await commands.confirmDisputeVerdict(
+        params.assignmentId,
+        expectedSubmittedAt,
+      );
     } catch (error) {
       const errorName = error instanceof Error ? error.name : undefined;
       if (errorName === "DisputeSelfConfirmationError") {
@@ -546,6 +586,33 @@ export async function action({ request, params }: Route.ActionArgs) {
       throw error;
     }
     // PRG：重定向回本页，loader 重跑后裁决区块显示「已结案」与确认人。
+    return redirect(`/operator/disputes/${params.assignmentId}`);
+  }
+  // 驳回待确认裁决（#2397）：不动钱，把 Dispute 打回未裁决，运营可以
+  // 重新提交；被驳回的提交与驳回动作留痕（只存不显示，#433 的决定）。
+  // 错误映射照 confirm：命令层先 denyIfNotFinance（403 原样抛出）；
+  // 驳回人是提交人本人时 core 抛 DisputeSelfConfirmationError → throw
+  // 403；没有 Dispute、没提交过资金类裁决（含只下过 Rework）、已确认
+  // 或已被别人驳回时 core 抛 DisputeStateError → 409。驳回不带校验值：
+  // 可驳回的裁决在驳回时被原子清掉，不存在「驳回到另一笔」。
+  if (kind === "rejectVerdict") {
+    try {
+      await commands.rejectDisputeVerdict(params.assignmentId);
+    } catch (error) {
+      const errorName = error instanceof Error ? error.name : undefined;
+      if (errorName === "DisputeSelfConfirmationError") {
+        throw data(null, { status: 403 });
+      }
+      if (errorName === "DisputeStateError") {
+        return data(
+          { error: "conflict" } satisfies VerdictFormResult,
+          { status: 409 },
+        );
+      }
+      throw error;
+    }
+    // PRG：重定向回本页，loader 重跑后裁决回到未裁决、资金类裁决表单
+    // 重新出现。
     return redirect(`/operator/disputes/${params.assignmentId}`);
   }
   // 要求 Rework（#1294）：不动钱，不读 workerPercent——在读百分比之前
@@ -1054,11 +1121,16 @@ function SettlementRows({
  * pages/operator.md「通用」先过确认弹窗，写明工单、裁决内容与两行金额
  *（与落账本的 disputeSettlementEntries 同一条算法，见
  * dispute-verdict-form.ts 的 rulingSettlement），弹窗里点「确认结案」才
- * 提交 intent=confirm。门禁不在这里：非财务直接 POST 由命令层 403。
- * 四眼原则（#1512，#1609）：selfSubmitted（裁决是本人提交的）时入口禁
- * 用、按钮旁写明要由另一位财务确认，也不渲染确认弹窗（禁用的入口打不
- * 开它）。提交人绕过页面直接 POST 同样被拒：core 抛
- * DisputeSelfConfirmationError，action 映射成 403。
+ * 提交 intent=confirm，并带回页面读到的提交时刻（#2397：读之后被驳回
+ * 并重新提交的旧页面确认不了，core 判 409）。门禁不在这里：非财务直接
+ * POST 由命令层 403。四眼原则（#1512，#1609）：selfSubmitted（裁决是
+ * 本人提交的）时入口禁用、按钮旁写明要由另一位财务确认，也不渲染确认
+ * 弹窗（禁用的入口打不开它）。提交人绕过页面直接 POST 同样被拒：core
+ * 抛 DisputeSelfConfirmationError，action 映射成 403。「驳回」（#2397）
+ * 与确认并排：不动钱（不打确认弹窗），把裁决打回未裁决由运营重新提交；
+ * 同受四眼原则约束，selfSubmitted 时一并禁用。两个按钮各认各的提交：
+ * loading 只点亮发起本次导航的那个 intent（navigation.formData 带
+ * intent），不沾另一个的提交中状态。
  */
 function ConfirmRuling({
   lang,
@@ -1067,6 +1139,7 @@ function ConfirmRuling({
   workerBps,
   settlement,
   selfSubmitted,
+  submittedAtIso,
 }: {
   lang: Lang;
   title: string;
@@ -1074,10 +1147,15 @@ function ConfirmRuling({
   workerBps: number | null;
   settlement: { workerCents: number; requesterCents: number };
   selfSubmitted: boolean;
+  submittedAtIso: string | null;
 }) {
   const [open, setOpen] = useState(false);
   const navigation = useNavigation();
   const submit = useSubmit();
+  const submittingIntent =
+    navigation.state !== "idle" && navigation.formData instanceof FormData
+      ? navigation.formData.get("intent")
+      : null;
   return (
     <div className="mt-3 flex flex-col gap-3 border-t border-border pt-3">
       <SettlementRows lang={lang} settlement={settlement} />
@@ -1089,10 +1167,29 @@ function ConfirmRuling({
           type="button"
           disabled={selfSubmitted}
           onClick={() => setOpen(true)}
-          loading={navigation.state !== "idle"}
+          loading={submittingIntent === "confirm"}
           loadingLabel={t(lang, "operator.disputeEvidence.confirm.saving")}
         >
           {t(lang, "operator.disputeEvidence.confirm.submit")}
+        </Button>
+        {/* 驳回不带校验值：可驳回的裁决在驳回时被原子清掉，不存在「驳
+            到另一笔」（防ABA靠存储层，见 core 的 rejectVerdict）。 */}
+        <Button
+          type="button"
+          variant="secondary"
+          disabled={selfSubmitted}
+          onClick={() =>
+            // action 要显式给 "."（提交到本路由）：原因同 operator.payouts
+            //（不指定 action 时解析不出目标，POST 发不出去）。
+            submit(
+              { intent: "rejectVerdict" },
+              { method: "post", action: "." },
+            )
+          }
+          loading={submittingIntent === "rejectVerdict"}
+          loadingLabel={t(lang, "operator.disputeEvidence.confirm.rejecting")}
+        >
+          {t(lang, "operator.disputeEvidence.confirm.reject")}
         </Button>
         {selfSubmitted && (
           <p className="text-xs text-muted-foreground">
@@ -1100,6 +1197,9 @@ function ConfirmRuling({
           </p>
         )}
       </div>
+      <p className="text-xs text-muted-foreground">
+        {t(lang, "operator.disputeEvidence.confirm.rejectHint")}
+      </p>
       {!selfSubmitted && (
         <ConfirmDialog
           open={open}
@@ -1109,8 +1209,12 @@ function ConfirmRuling({
           cancelLabel={t(lang, "common.ui.cancel")}
           onConfirm={() =>
             // action 要显式给 "."（提交到本路由）：原因同 operator.payouts
-            //（不指定 action 时解析不出目标，POST 发不出去）。
-            submit({ intent: "confirm" }, { method: "post", action: "." })
+            //（不指定 action 时解析不出目标，POST 发不出去）。submittedAt
+            // 正常渲染态必有值；null（不该发生）给空串，由 action 判 400。
+            submit(
+              { intent: "confirm", submittedAt: submittedAtIso ?? "" },
+              { method: "post", action: "." },
+            )
           }
         >
           <p>
@@ -1424,6 +1528,11 @@ export default function OperatorDisputeEvidencePage() {
               {t(lang, "operator.disputeEvidence.form.error.conflict")}
             </Alert>
           )}
+          {result?.error === "invalidSubmittedAt" && (
+            <Alert tone="warning">
+              {t(lang, "operator.disputeEvidence.confirm.invalidSubmittedAt")}
+            </Alert>
+          )}
           {canSubmitRuling && splitBase !== null && (
             <VerdictForm
               lang={lang}
@@ -1440,6 +1549,7 @@ export default function OperatorDisputeEvidencePage() {
               workerBps={ruling.workerBps}
               settlement={settlement}
               selfSubmitted={selfSubmitted}
+              submittedAtIso={ruling.submittedAtIso}
             />
           )}
         </div>

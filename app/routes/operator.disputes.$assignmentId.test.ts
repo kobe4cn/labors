@@ -1392,12 +1392,18 @@ function verdictForm(
     badFaith?: boolean;
     badFaithReason?: string;
     badFaithRaw?: Array<string | File>;
+    submittedAt?: string;
   } = {},
 ): FormData {
   const form = new FormData();
   form.set("intent", fields.intent ?? "split");
   if (!fields.omitPercent) {
     form.set("workerPercent", fields.workerPercent ?? "30");
+  }
+  // 确认表单带回的提交时刻（#2397）：页面上是隐藏字段总带；undefined
+  // 就不带，用来测缺失得 400。
+  if (fields.submittedAt !== undefined) {
+    form.set("submittedAt", fields.submittedAt);
   }
   if (fields.badFaith) {
     form.set("badFaith", "on");
@@ -2151,6 +2157,30 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
     return createOperator("operator-3", "+64210000006", "finance");
   }
 
+  /** 确认表单：带页面读到的提交时刻（#2397，防确认自己没看到的重新提交）。 */
+  function confirmForm(submittedAtIso: string): FormData {
+    return verdictForm({
+      intent: "confirm",
+      omitPercent: true,
+      submittedAt: submittedAtIso,
+    });
+  }
+
+  /** 驳回表单：只带 intent（驳回靠存储层的原子操作防 ABA，不带校验值）。 */
+  function rejectForm(): FormData {
+    return verdictForm({ intent: "rejectVerdict", omitPercent: true });
+  }
+
+  /** 待财务确认时 loader 下发的提交时刻；拿不到说明造数没到位，直接失败。 */
+  function pendingSubmittedAtOf(data: {
+    ruling: { submittedAtIso: string | null };
+  }): string {
+    if (typeof data.ruling.submittedAtIso !== "string") {
+      throw new Error("待财务确认的 loader 必须带 submittedAtIso，造数没到位");
+    }
+    return data.ruling.submittedAtIso;
+  }
+
   it("loader 下发 isFinance：finance 为 true，general 为 false", async () => {
     const { route } = await loadRoute();
     const assignmentId = await seedDisputedAssignment();
@@ -2207,12 +2237,16 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
       const { route } = await loadRoute();
       const { assignmentId, general } = await seedPendingFinance(route);
       const ledgerBefore = await state.repo!.listLedgerEntries();
+      // 表单校验在命令层之前：带合法的提交时刻才能走到 403 的权限门禁。
+      const page = await route.loader(
+        loaderArgs(assignmentId, { Cookie: general }),
+      );
 
       const caught = await catchThrown(() =>
         route.action(
           actionArgs(
             assignmentId,
-            verdictForm({ intent: "confirm", omitPercent: true }),
+            confirmForm(pendingSubmittedAtOf(page)),
             { Cookie: general },
             {
               url: `http://x/operator/disputes/${assignmentId}${url === DATA_URL ? ".data" : ""}`,
@@ -2242,7 +2276,7 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
     "权限列为 %s 的 Operator POST %s（intent=confirm）：按 general 处理，抛出 403，账本不变",
     async (_label, url, permission) => {
       const { route } = await loadRoute();
-      const { assignmentId } = await seedPendingFinance(route);
+      const { assignmentId, general } = await seedPendingFinance(route);
       const dirtyCookie = await createOperator("operator-dirty", "+64219941098");
       const repo = state.repo!;
       const getUser = repo.getUser.bind(repo);
@@ -2253,12 +2287,15 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
           : { ...user, operatorPermission: permission as never };
       });
       const ledgerBefore = await state.repo!.listLedgerEntries();
+      const page = await route.loader(
+        loaderArgs(assignmentId, { Cookie: general }),
+      );
 
       const caught = await catchThrown(() =>
         route.action(
           actionArgs(
             assignmentId,
-            verdictForm({ intent: "confirm", omitPercent: true }),
+            confirmForm(pendingSubmittedAtOf(page)),
             { Cookie: dirtyCookie },
             {
               url: `http://x/operator/disputes/${assignmentId}${url === DATA_URL ? ".data" : ""}`,
@@ -2278,13 +2315,14 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
     const { route } = await loadRoute();
     const { assignmentId } = await seedPendingFinance(route, "split", "30");
     const finance = await financeCookie();
+    const page = await route.loader(
+      loaderArgs(assignmentId, { Cookie: finance }),
+    );
 
     const response = await route.action(
-      actionArgs(
-        assignmentId,
-        verdictForm({ intent: "confirm", omitPercent: true }),
-        { Cookie: finance },
-      ),
+      actionArgs(assignmentId, confirmForm(pendingSubmittedAtOf(page)), {
+        Cookie: finance,
+      }),
     );
 
     expect(response).toBeInstanceOf(Response);
@@ -2318,6 +2356,8 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
     expect(data.ruling.status).toBe("resolved");
     expect(data.ruling.confirmedBy).not.toBeNull();
     expect(data.ruling.confirmedAt).not.toBeNull();
+    // 提交时刻只在待财务确认时下发：已结案（含 reworkOrdered）给 null。
+    expect(data.ruling.submittedAtIso).toBeNull();
   });
 
   // —— 四眼原则 2/2（#1609）：提交人本人（finance）绕过页面直接 POST
@@ -2337,12 +2377,15 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
       const ledgerBefore = await state.repo!.listLedgerEntries();
       const recordBefore = await disputeRecord(assignmentId);
       expect(recordBefore?.submittedBy).toBe("operator-1");
+      const page = await route.loader(
+        loaderArgs(assignmentId, { Cookie: submitter }),
+      );
 
       const caught = await catchThrown(() =>
         route.action(
           actionArgs(
             assignmentId,
-            verdictForm({ intent: "confirm", omitPercent: true }),
+            confirmForm(pendingSubmittedAtOf(page)),
             { Cookie: submitter },
             {
               url: `http://x/operator/disputes/${assignmentId}${url === DATA_URL ? ".data" : ""}`,
@@ -2422,11 +2465,9 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
     expect(pending.selfSubmitted).toBe(true);
 
     await route.action(
-      actionArgs(
-        assignmentId,
-        verdictForm({ intent: "confirm", omitPercent: true }),
-        { Cookie: otherFinance },
-      ),
+      actionArgs(assignmentId, confirmForm(pendingSubmittedAtOf(pending)), {
+        Cookie: otherFinance,
+      }),
     );
     const resolved = await route.loader(
       loaderArgs(assignmentId, { Cookie: submitter }),
@@ -2444,13 +2485,14 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
       await financeCookie(),
     );
     const otherFinance = await otherFinanceCookie();
+    const page = await route.loader(
+      loaderArgs(assignmentId, { Cookie: otherFinance }),
+    );
 
     const response = await route.action(
-      actionArgs(
-        assignmentId,
-        verdictForm({ intent: "confirm", omitPercent: true }),
-        { Cookie: otherFinance },
-      ),
+      actionArgs(assignmentId, confirmForm(pendingSubmittedAtOf(page)), {
+        Cookie: otherFinance,
+      }),
     );
 
     expect(response).toBeInstanceOf(Response);
@@ -2493,12 +2535,13 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
       submitter,
     );
     const otherFinance = await otherFinanceCookie();
+    const page = await route.loader(
+      loaderArgs(assignmentId, { Cookie: otherFinance }),
+    );
     const confirmed = await route.action(
-      actionArgs(
-        assignmentId,
-        verdictForm({ intent: "confirm", omitPercent: true }),
-        { Cookie: otherFinance },
-      ),
+      actionArgs(assignmentId, confirmForm(pendingSubmittedAtOf(page)), {
+        Cookie: otherFinance,
+      }),
     );
     expect((confirmed as Response).status).toBe(302);
     const ledgerBefore = await state.repo!.listLedgerEntries();
@@ -2506,11 +2549,19 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
     expect(recordBefore?.submittedBy).toBe("operator-1");
     expect(recordBefore?.confirmedBy).toBe("operator-3");
 
+    // 提交时刻是路由层的表单校验（409 前的 400），core 又先按它做防ABA
+    // 比对（#2395，对不上是 409 不是 403），再排同人检查：所以这里带
+    // 记录里真实的提交时刻，让请求越过比对、落到同人检查上。提交时刻
+    // 对不上（旧页面）的 409 由下面的 it.each 覆盖。
     const caught = await catchThrown(() =>
       route.action(
         actionArgs(
           assignmentId,
-          verdictForm({ intent: "confirm", omitPercent: true }),
+          verdictForm({
+            intent: "confirm",
+            omitPercent: true,
+            submittedAt: recordBefore!.submittedAt!.toISOString(),
+          }),
           { Cookie: submitter },
         ),
       ),
@@ -2521,32 +2572,47 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
     expect(await disputeRecord(assignmentId)).toEqual(recordBefore);
   });
 
+  // 已结案后确认仍带可解析的提交时刻（结案后 loader 下发 null，这里用
+  // 任意合法值）：路由的表单校验放行，409 由 core 的「已确认」给出。
   it.each([
-    ["payWorker", verdictForm({ intent: "payWorker", omitPercent: true })],
+    [
+      "payWorker",
+      () => verdictForm({ intent: "payWorker", omitPercent: true }),
+    ],
     [
       "refundRequester",
-      verdictForm({ intent: "refundRequester", omitPercent: true }),
+      () => verdictForm({ intent: "refundRequester", omitPercent: true }),
     ],
-    ["split", verdictForm({ intent: "split", workerPercent: "30" })],
-    ["confirm", verdictForm({ intent: "confirm", omitPercent: true })],
+    ["split", () => verdictForm({ intent: "split", workerPercent: "30" })],
+    [
+      "confirm",
+      () =>
+        verdictForm({
+          intent: "confirm",
+          omitPercent: true,
+          submittedAt: "2026-01-01T00:00:00.000Z",
+        }),
+    ],
+    ["rejectVerdict", () => rejectForm()],
   ])(
     "已结案后再 POST intent=%s：409 conflict，账本与原裁决不变",
-    async (_label, body) => {
+    async (_label, makeBody) => {
       const { route } = await loadRoute();
       const { assignmentId } = await seedPendingFinance(route, "payWorker");
       const finance = await financeCookie();
+      const pending = await route.loader(
+        loaderArgs(assignmentId, { Cookie: finance }),
+      );
       await route.action(
-        actionArgs(
-          assignmentId,
-          verdictForm({ intent: "confirm", omitPercent: true }),
-          { Cookie: finance },
-        ),
+        actionArgs(assignmentId, confirmForm(pendingSubmittedAtOf(pending)), {
+          Cookie: finance,
+        }),
       );
       const ledgerBefore = await state.repo!.listLedgerEntries();
       const beforeRecord = await disputeRecord(assignmentId);
 
       const result = await route.action(
-        actionArgs(assignmentId, body, { Cookie: finance }),
+        actionArgs(assignmentId, makeBody(), { Cookie: finance }),
       );
 
       expect((result as { init?: ResponseInit }).init?.status).toBe(409);
@@ -2555,6 +2621,326 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
       );
       await expectLedgerUnchanged(ledgerBefore);
       expect(await disputeRecord(assignmentId)).toEqual(beforeRecord);
+    },
+  );
+
+  // —— 驳回待确认裁决（#2397）：只有 finance 能驳回（命令层
+  // denyIfNotFinance），驳回人不能是提交人本人（与确认同一条四眼规则）。
+  // 驳回后 Dispute 回到未裁决、资金类裁决表单重新出现；账本与状态不变。
+  // 已确认、未提交或已被别人驳回时 409 且什么都不写。
+  it("finance 驳回待确认裁决：302 回本页，裁决回到未裁决、资金类裁决表单重新出现，账本不变", async () => {
+    const { route } = await loadRoute();
+    const { assignmentId } = await seedPendingFinance(route, "split", "30");
+    const finance = await financeCookie();
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+
+    const response = await route.action(
+      actionArgs(assignmentId, rejectForm(), { Cookie: finance }),
+    );
+
+    expect(response).toBeInstanceOf(Response);
+    expect((response as Response).status).toBe(302);
+    expect((response as Response).headers.get("Location")).toBe(
+      `/operator/disputes/${assignmentId}`,
+    );
+    await expectLedgerUnchanged(ledgerBefore);
+    // 记录回到未裁决：裁决内容与提交留痕清掉，Assignment 仍 disputed。
+    const record = await disputeRecord(assignmentId);
+    expect(record?.verdictKind).toBeUndefined();
+    expect(record?.workerBps).toBeUndefined();
+    expect(record?.submittedBy).toBeUndefined();
+    expect(record?.submittedAt).toBeUndefined();
+    expect(record?.confirmedAt).toBeUndefined();
+    expect((await state.repo!.getAssignment(assignmentId))!.status).toBe(
+      "disputed",
+    );
+    // 驳回后 loader 再看：未裁决、可重新提交（资金类裁决表单出现）、
+    // 提交时刻不下发。
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: finance }),
+    );
+    expect(data.ruling.status).toBe("none");
+    expect(data.canSubmitVerdict).toBe(true);
+    expect(data.ruling.submittedAtIso).toBeNull();
+  });
+
+  it.each([PAGE_URL, DATA_URL])(
+    "general POST %s（intent=rejectVerdict）：抛出 403，账本不变，Dispute 仍待确认",
+    async (url) => {
+      const { route } = await loadRoute();
+      const { assignmentId, general } = await seedPendingFinance(route);
+      const ledgerBefore = await state.repo!.listLedgerEntries();
+
+      const caught = await catchThrown(() =>
+        route.action(
+          actionArgs(
+            assignmentId,
+            rejectForm(),
+            { Cookie: general },
+            {
+              url: `http://x/operator/disputes/${assignmentId}${url === DATA_URL ? ".data" : ""}`,
+            },
+          ),
+        ),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      await expectLedgerUnchanged(ledgerBefore);
+      const record = await disputeRecord(assignmentId);
+      expect(record?.verdictKind).toBe("payWorker");
+      expect(record?.confirmedAt).toBeUndefined();
+    },
+  );
+
+  it.each(
+    [
+      ["\"Finance\"（大小写不对）", "Finance"],
+      ["\" finance \"（带空白）", " finance "],
+      ["\"admin\"（非法值）", "admin"],
+      ["null（空值）", null],
+    ].flatMap(([label, permission]) =>
+      [PAGE_URL, DATA_URL].map((url) => [label, url, permission] as const),
+    ),
+  )(
+    "权限列为 %s 的 Operator POST %s（intent=rejectVerdict）：按 general 处理，抛出 403，账本不变",
+    async (_label, url, permission) => {
+      const { route } = await loadRoute();
+      const { assignmentId } = await seedPendingFinance(route);
+      const dirtyCookie = await createOperator("operator-dirty", "+64219941098");
+      const repo = state.repo!;
+      const getUser = repo.getUser.bind(repo);
+      vi.spyOn(repo, "getUser").mockImplementation(async (id) => {
+        const user = await getUser(id);
+        return user === undefined
+          ? user
+          : { ...user, operatorPermission: permission as never };
+      });
+      const ledgerBefore = await state.repo!.listLedgerEntries();
+
+      const caught = await catchThrown(() =>
+        route.action(
+          actionArgs(
+            assignmentId,
+            rejectForm(),
+            { Cookie: dirtyCookie },
+            {
+              url: `http://x/operator/disputes/${assignmentId}${url === DATA_URL ? ".data" : ""}`,
+            },
+          ),
+        ),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      await expectLedgerUnchanged(ledgerBefore);
+      const record = await disputeRecord(assignmentId);
+      expect(record?.verdictKind).toBe("payWorker");
+    },
+  );
+
+  // 四眼原则（驳回与确认同一条规则）：提交人本人驳回自己提交的裁决得
+  // 403，什么都不写。门禁在 core（DisputeSelfConfirmationError），路由层
+  // 映射成 403 而不是 500。
+  it.each([PAGE_URL, DATA_URL])(
+    "提交人本人（finance）POST %s（intent=rejectVerdict）：抛出 403，账本不变，Dispute 仍待确认",
+    async (url) => {
+      const { route } = await loadRoute();
+      const submitter = await financeCookie();
+      const { assignmentId } = await seedPendingFinance(
+        route,
+        "payWorker",
+        undefined,
+        submitter,
+      );
+      const ledgerBefore = await state.repo!.listLedgerEntries();
+      const recordBefore = await disputeRecord(assignmentId);
+      expect(recordBefore?.submittedBy).toBe("operator-1");
+
+      const caught = await catchThrown(() =>
+        route.action(
+          actionArgs(
+            assignmentId,
+            rejectForm(),
+            { Cookie: submitter },
+            {
+              url: `http://x/operator/disputes/${assignmentId}${url === DATA_URL ? ".data" : ""}`,
+            },
+          ),
+        ),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      await expectLedgerUnchanged(ledgerBefore);
+      expect(await disputeRecord(assignmentId)).toEqual(recordBefore);
+    },
+  );
+
+  // Worker / Requester 直接 POST 驳回同样 403（.data 请求与页面请求
+  // 走同一个 action，门禁不能只挡页面）。
+  it.each(
+    (
+      [
+        ["Worker", () => loginExisting("worker-1")],
+        ["Requester", () => loginExisting("requester-1")],
+      ] as Array<[string, () => Promise<string>]>
+    ).flatMap(([label, login]) =>
+      [PAGE_URL, DATA_URL].map((url) => [label, url, login] as const),
+    ),
+  )("%s POST %s（intent=rejectVerdict）：403，不写库", async (_label, url, login) => {
+    const { route } = await loadRoute();
+    const { assignmentId } = await seedPendingFinance(route);
+    const cookie = await login();
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs(
+          assignmentId,
+          rejectForm(),
+          { Cookie: cookie },
+          {
+            url: `http://x/operator/disputes/${assignmentId}${url === DATA_URL ? ".data" : ""}`,
+          },
+        ),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    await expectLedgerUnchanged(ledgerBefore);
+  });
+
+  it("裁决还没提交（disputed、无裁决）就驳回：409 conflict，账本不变，仍可提交裁决", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const finance = await financeCookie();
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+
+    const result = await route.action(
+      actionArgs(assignmentId, rejectForm(), { Cookie: finance }),
+    );
+
+    expect((result as { init?: ResponseInit }).init?.status).toBe(409);
+    expect((result as { data?: { error?: string } }).data?.error).toBe(
+      "conflict",
+    );
+    await expectLedgerUnchanged(ledgerBefore);
+    expect(await disputeRecord(assignmentId)).toBeUndefined();
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: finance }),
+    );
+    expect(data.ruling.status).toBe("none");
+    expect(data.canSubmitVerdict).toBe(true);
+  });
+
+  it("裁决已被另一位 finance 驳回后再驳回：409 conflict，账本不变", async () => {
+    const { route } = await loadRoute();
+    const { assignmentId } = await seedPendingFinance(route, "payWorker");
+    const otherFinance = await otherFinanceCookie();
+    const finance = await financeCookie();
+    // 第一位财务先驳回：记录回到未裁决。
+    const first = await route.action(
+      actionArgs(assignmentId, rejectForm(), { Cookie: otherFinance }),
+    );
+    expect((first as Response).status).toBe(302);
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+    const recordBefore = await disputeRecord(assignmentId);
+    expect(recordBefore?.verdictKind).toBeUndefined();
+
+    const result = await route.action(
+      actionArgs(assignmentId, rejectForm(), { Cookie: finance }),
+    );
+
+    expect((result as { init?: ResponseInit }).init?.status).toBe(409);
+    expect((result as { data?: { error?: string } }).data?.error).toBe(
+      "conflict",
+    );
+    await expectLedgerUnchanged(ledgerBefore);
+    expect(await disputeRecord(assignmentId)).toEqual(recordBefore);
+  });
+
+  // 旧页面确认（#2397 防ABA）：页面打开后裁决被驳回并重新提交，用旧
+  // 页面带的提交时刻确认得 409、不写账——core 按调用方读到的提交记账。
+  it("页面打开后裁决被驳回并重新提交，用旧页面带的提交时刻确认：409 conflict，账本不变", async () => {
+    const { route } = await loadRoute();
+    const { assignmentId, general } = await seedPendingFinance(route);
+    const finance = await financeCookie();
+    const stalePage = await route.loader(
+      loaderArgs(assignmentId, { Cookie: general }),
+    );
+    const staleSubmittedAt = pendingSubmittedAtOf(stalePage);
+
+    // finance 驳回，general 推进时间后重新提交（同一毫秒的重新提交与被
+    // 驳回那次提交时刻相同，getServerDisputes 每次请求新建
+    // FakeClock(new Date())，不推进时间拦不住旧页面）。
+    await route.action(
+      actionArgs(assignmentId, rejectForm(), { Cookie: finance }),
+    );
+    const advanced = new Date(Date.now() + 5_000);
+    vi.useFakeTimers();
+    vi.setSystemTime(advanced);
+    try {
+      await route.action(
+        actionArgs(
+          assignmentId,
+          verdictForm({ intent: "payWorker", omitPercent: true }),
+          { Cookie: general },
+        ),
+      );
+      const record = await disputeRecord(assignmentId);
+      expect(record?.submittedAt).toEqual(advanced);
+      const ledgerBefore = await state.repo!.listLedgerEntries();
+
+      const result = await route.action(
+        actionArgs(assignmentId, confirmForm(staleSubmittedAt), {
+          Cookie: finance,
+        }),
+      );
+
+      expect((result as { init?: ResponseInit }).init?.status).toBe(409);
+      expect((result as { data?: { error?: string } }).data?.error).toBe(
+        "conflict",
+      );
+      await expectLedgerUnchanged(ledgerBefore);
+      expect(record).toEqual(await disputeRecord(assignmentId));
+      expect(record?.confirmedAt).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // 确认表单的提交时刻是页面渲染的隐藏字段：缺失或不是合法时刻都在进
+  // core 之前 400（与本文件其他坏表单一致），没有任何副作用。
+  it.each([
+    ["缺 submittedAt", undefined],
+    ["submittedAt 为空串", ""],
+    ["submittedAt 不是日期", "not-a-date"],
+  ])(
+    "确认表单%s：400 invalidSubmittedAt，不写账、不结案",
+    async (_label, submittedAt) => {
+      const { route } = await loadRoute();
+      const { assignmentId } = await seedPendingFinance(route, "payWorker");
+      const finance = await financeCookie();
+      const ledgerBefore = await state.repo!.listLedgerEntries();
+
+      const result = await route.action(
+        actionArgs(
+          assignmentId,
+          verdictForm({
+            intent: "confirm",
+            omitPercent: true,
+            ...(submittedAt === undefined ? {} : { submittedAt }),
+          }),
+          { Cookie: finance },
+        ),
+      );
+
+      expect((result as { init?: ResponseInit }).init?.status).toBe(400);
+      expect(
+        (result as { data?: { error?: string } }).data?.error,
+      ).toBe("invalidSubmittedAt");
+      await expectLedgerUnchanged(ledgerBefore);
+      const record = await disputeRecord(assignmentId);
+      expect(record?.verdictKind).toBe("payWorker");
+      expect(record?.confirmedAt).toBeUndefined();
     },
   );
 });
