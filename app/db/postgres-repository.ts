@@ -3409,6 +3409,37 @@ export class PostgresRepository implements Repository {
     }));
   }
 
+  async listGatewayRefundVoidedReferences(
+    ledgerEntryIds: readonly string[],
+  ): Promise<Map<string, Set<string>>> {
+    // 非法 id 的整理见 plausibleIds（同 listGatewayRefundOutcomes）：脏 id
+    // （含 NUL 的串会让 PG 抛 500）按查无处理；整理后为空就不发 SQL，
+    // inArray 空数组也生成不了合法的 IN 列表
+    const plausible = plausibleIds(ledgerEntryIds);
+    const result = new Map<string, Set<string>>();
+    if (plausible.length === 0) {
+      return result;
+    }
+    // 一条 SQL（#1101）：gateway_refund_voids 同时存原路径与拆分路径的
+    // 作废记录（#2276 拍板：只追加不删行），同一分录多行时归组进一个集合
+    const rows = await this.db
+      .select({
+        ledgerEntryId: schema.gatewayRefundVoids.ledgerEntryId,
+        refundId: schema.gatewayRefundVoids.refundId,
+      })
+      .from(schema.gatewayRefundVoids)
+      .where(inArray(schema.gatewayRefundVoids.ledgerEntryId, plausible));
+    for (const row of rows) {
+      const refundIds = result.get(row.ledgerEntryId);
+      if (refundIds) {
+        refundIds.add(row.refundId);
+      } else {
+        result.set(row.ledgerEntryId, new Set([row.refundId]));
+      }
+    }
+    return result;
+  }
+
   async recordGatewayRefundEvent(
     input: GatewayRefundEventInput,
   ): Promise<GatewayRefundEventWriteResult> {

@@ -935,7 +935,7 @@ export const gatewayRefundVoids = pgTable("gateway_refund_voids", {
   ledgerEntryId: text("ledger_entry_id")
     .notNull()
     .references(() => ledgerEntries.id),
-  /** 被作废的那笔退款号（gateway_refunds 的 reference）。 */
+  /** 被作废的那笔退款号（原路径是 gateway_refunds 的 reference，拆分路径是 gateway_refund_parts 的 reference）。 */
   refundId: text("refund_id").notNull(),
   /** 被作废的退款金额（含 Service Fee，与 gateway_refunds 口径一致）。 */
   amount: cents("amount"),
@@ -946,7 +946,11 @@ export const gatewayRefundVoids = pgTable("gateway_refund_voids", {
   reason: text("reason").notNull(),
   /** 作废时刻。 */
   at: at("at"),
-});
+}, (table) => [
+  // 派发规则按分录批量查作废号识别重放的旧退款号（#2374）：不加索引
+  // 就随全表作废记录线性扫描
+  index("gateway_refund_voids_ledger_entry_id_idx").on(table.ledgerEntryId),
+]);
 
 /**
  * 退款差额（#1036）：退款分录超出 PaymentIntent 可退余额、没退出去的
