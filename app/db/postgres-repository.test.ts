@@ -2166,6 +2166,81 @@ describePg("网关退款拆分的作废与列表（PG 专属，#2343）", () => 
   });
 });
 
+// 按分录批量查已作废退款号（#2374）的 PG 专属部分：契约锁两边行为一致，
+// 这里锁查库次数——一次查询拿全部分录的作废号，不随分录数增长；空列表
+// 不发 SQL。作废记录直接种（append-only 表，INSERT 放行）。
+describePg("按分录批量查已作废退款号（PG 专属，#2374）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+  const RECORDED_AT = new Date("2026-06-02T09:00:00.000Z");
+  const VOID_AT = new Date("2026-06-03T10:00:00.000Z");
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  async function refundEntry(jobId = "job-vref") {
+    return repo.appendLedgerEntry({
+      at: RECORDED_AT,
+      from: `SECURED:${jobId}`,
+      to: "REQUESTER:requester-1",
+      amount: 12_345,
+      jobId,
+      memo: "Refund Secured Amount",
+    });
+  }
+
+  async function insertVoid(ledgerEntryId: string, refundId: string) {
+    await pool.query(
+      `INSERT INTO gateway_refund_voids
+         (id, ledger_entry_id, refund_id, amount, refunded_at, operator_id, reason, at)
+       VALUES ($1, $2, $3, 12345, $4, 'operator-9', 'refund.failed, redispatch', $4)`,
+      [crypto.randomUUID(), ledgerEntryId, refundId, VOID_AT],
+    );
+  }
+
+  it("查库次数是常数：多条分录也是 1 次，空列表 0 次", async () => {
+    const entryA = await refundEntry("job-vref-a");
+    const entryB = await refundEntry("job-vref-b");
+    await insertVoid(entryA.id, "re_vref_a");
+    await insertVoid(entryB.id, "re_vref_b");
+
+    const query = vi.spyOn(pool, "query");
+    try {
+      const both = await repo.listGatewayRefundVoidedReferences([
+        entryA.id,
+        entryB.id,
+      ]);
+      expect(both).toEqual(
+        new Map([
+          [entryA.id, new Set(["re_vref_a"])],
+          [entryB.id, new Set(["re_vref_b"])],
+        ]),
+      );
+      // 一条 IN 查询拿全部分录，不随分录数增长（#1101）
+      expect(query).toHaveBeenCalledTimes(1);
+
+      // 空列表直接返回，不发 SQL
+      expect(await repo.listGatewayRefundVoidedReferences([])).toEqual(
+        new Map(),
+      );
+      expect(query).toHaveBeenCalledTimes(1);
+    } finally {
+      query.mockRestore();
+    }
+  });
+});
+
 // Job 照片（#2264）的 PG 专属部分：两次写入都过了「本单已有照片」的预检
 // 时，后到的批量 insert 撞主键 (job_id, position)，要转成
 // JobPhotosAlreadySavedError 而不是脱敏后的原始错误。契约里的并发用例在

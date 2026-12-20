@@ -8802,6 +8802,156 @@ export function repositoryContract(
       );
     });
 
+    // #2374（refund.failed 重新派发的存储层）：按分录批量查已作废的退款
+    // 号，派发规则用它识别重放的旧退款号。原路径与拆分路径的作废记录都
+    // 在 gateway_refund_voids 上，一次查询按分录归组。
+    describe("按分录批量查已作废退款号（listGatewayRefundVoidedReferences）", () => {
+      const VOID_AT = new Date("2026-06-03T10:00:00.000Z");
+      const OLD_RECORDED_AT = new Date("2026-06-02T09:00:00.000Z");
+
+      /** 退款形状的分录（不经业务命令直接种），金额可覆盖。 */
+      async function refundEntry(jobId: string, amount: Cents = 12_345) {
+        return repo.appendLedgerEntry({
+          at: PUBLISHED_AT,
+          from: `SECURED:${jobId}`,
+          to: "REQUESTER:requester-1",
+          amount,
+          jobId,
+          memo: "Refund Secured Amount",
+        } satisfies NewLedgerEntry);
+      }
+
+      function voidInput(
+        ledgerEntryId: string,
+        refundId: string,
+      ): GatewayRefundVoidInput {
+        return {
+          ledgerEntryId,
+          refundId,
+          operatorId: "operator-1",
+          reason: "refund.failed, redispatch this entry",
+          at: VOID_AT,
+        };
+      }
+
+      function refundRow(
+        entry: { id: string },
+        jobId: string,
+        paymentIntentId: string,
+        reference: string,
+        createdAt: Date,
+        amount: Cents = 12_345,
+      ) {
+        return {
+          ledgerEntryId: entry.id,
+          jobId,
+          paymentIntentId,
+          amount,
+          reference,
+          createdAt,
+        };
+      }
+
+      it("两条分录各作废一笔（一条原路径、一条拆分 part）：各只拿到自己的退款号，别的分录的作废号不混进来", async () => {
+        // 原路径（gateway_refunds）
+        const entryA = await refundEntry("job-vref-a");
+        await repo.recordGatewayRefund(
+          refundRow(entryA, "job-vref-a", "pi_vref_a", "re_vref_a", OLD_RECORDED_AT),
+        );
+        // 拆分路径（gateway_refund_parts）
+        const entryB = await refundEntry("job-vref-b", 5_000);
+        await repo.recordGatewayRefundPart(
+          refundRow(entryB, "job-vref-b", "pi_vref_b", "re_vref_b", OLD_RECORDED_AT, 5_000),
+        );
+
+        expect(
+          await repo.voidGatewayRefund(voidInput(entryA.id, "re_vref_a")),
+        ).toBe(true);
+        expect(
+          await repo.voidGatewayRefund(voidInput(entryB.id, "re_vref_b")),
+        ).toBe(true);
+
+        // 两条路径的作废记录都在同一张表上，一次查询按分录归组
+        expect(
+          await repo.listGatewayRefundVoidedReferences([entryA.id, entryB.id]),
+        ).toEqual(
+          new Map([
+            [entryA.id, new Set(["re_vref_a"])],
+            [entryB.id, new Set(["re_vref_b"])],
+          ]),
+        );
+      });
+
+      it("同一分录作废两次（作废→重派→再作废）：两条退款号都在集合里，作废前的未作废行不算", async () => {
+        const entry = await refundEntry("job-vref-twice");
+        await repo.recordGatewayRefund(
+          refundRow(entry, "job-vref-twice", "pi_vref_twice", "re_vref_t1", OLD_RECORDED_AT),
+        );
+        expect(
+          await repo.voidGatewayRefund(voidInput(entry.id, "re_vref_t1")),
+        ).toBe(true);
+        // 重派后同一分录发出新退款号、再次作废
+        await repo.recordGatewayRefund(
+          refundRow(entry, "job-vref-twice", "pi_vref_twice", "re_vref_t2", VOID_AT),
+        );
+        expect(
+          await repo.voidGatewayRefund(voidInput(entry.id, "re_vref_t2")),
+        ).toBe(true);
+
+        expect(await repo.listGatewayRefundVoidedReferences([entry.id])).toEqual(
+          new Map([[entry.id, new Set(["re_vref_t1", "re_vref_t2"])]]),
+        );
+      });
+
+      it("空列表返回空 Map；不存在的分录 id 不报错也不进结果；未作废的分录不进结果", async () => {
+        expect(await repo.listGatewayRefundVoidedReferences([])).toEqual(
+          new Map(),
+        );
+
+        // 未作废的分录：列表里有它也拿不到作废号（没有作废记录）
+        const liveEntry = await refundEntry("job-vref-live");
+        await repo.recordGatewayRefund(
+          refundRow(liveEntry, "job-vref-live", "pi_vref_live", "re_vref_live", OLD_RECORDED_AT),
+        );
+        expect(
+          await repo.listGatewayRefundVoidedReferences([
+            "job-vref-missing",
+            liveEntry.id,
+          ]),
+        ).toEqual(new Map());
+
+        // 作废之后才出现在结果里；不存在的 id 仍不进结果
+        expect(
+          await repo.voidGatewayRefund(voidInput(liveEntry.id, "re_vref_live")),
+        ).toBe(true);
+        expect(
+          await repo.listGatewayRefundVoidedReferences([
+            "job-vref-missing",
+            liveEntry.id,
+          ]),
+        ).toEqual(new Map([[liveEntry.id, new Set(["re_vref_live"])]]));
+      });
+
+      it("列表里的非法形状 id（控制字符、斜杠、非 ASCII 近形字符）按查无处理，不抛错、不影响合法 id 的结果", async () => {
+        const entry = await refundEntry("job-vref-dirty");
+        await repo.recordGatewayRefund(
+          refundRow(entry, "job-vref-dirty", "pi_vref_dirty", "re_vref_dirty", OLD_RECORDED_AT),
+        );
+        expect(
+          await repo.voidGatewayRefund(voidInput(entry.id, "re_vref_dirty")),
+        ).toBe(true);
+
+        expect(
+          await repo.listGatewayRefundVoidedReferences([
+            "entry\u00001",
+            "entry/1",
+            "entry／1",
+            entry.id,
+          ]),
+        ).toEqual(new Map([[entry.id, new Set(["re_vref_dirty"])]]));
+      });
+    });
+
     // #1014：退款派发每轮的输入改为按条件查（listPendingRefundEntries），
     // 不再全表读账本和 gateway_refunds。口径：①形状同退款派发——jobId
     // 非空、to = REQUESTER:*、from = SECURED:* 或 FEE；②还没处理完——
