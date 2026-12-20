@@ -2461,7 +2461,7 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
   还在跑的服务就会直接写进去——事故切换必须**先停写**再改名和恢复。
 - **恢复点早于最新迁移时，先对新库跑迁移再核对 / 补录**：恢复出的库是
   备份时刻的表结构。恢复点早于 0085 / 0086（`gateway_refund_voids` 表、
-  `gateway_refunds` / `gateway_refund_parts` 的 `voided_at` 列，#2345、
+  `gateway_refunds` / `gateway_refund_parts` 的 `voided_at` 列，#2342、
   #2343）的备份没有它们，restore-check 的待派发退款一节和退款补录命令
   一上来就报 SQL 错误（列或表不存在）。先照部署工作流第 5 步同款的一
   次性迁移任务（`node build/scheduler/migrate-cli.js`）对新库跑一遍
