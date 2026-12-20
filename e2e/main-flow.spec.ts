@@ -8360,6 +8360,11 @@ test.describe.serial("主链路", () => {
     // 2. 提交完工凭证：先只选一张照片 → 400，照片字段下出现 tooFew 文案
     //    （Category 最少张数，#405）；再按两张照片 + 说明提交（Timeline
     //    已提交完工凭证变 done）。
+    // #2419：提交前完工照片控件下就提示本类别最少张数（general-repair
+    // 快照 minPhotos=2），与下面 tooFew 文案里的 N 同源。
+    await expect(
+      page.getByText("This category requires at least 2 completion photos."),
+    ).toBeVisible();
     await page.locator('input[name="photos"]').setInputFiles(PLACEHOLDER_PHOTO);
     await page
       .locator('textarea[name="note"]')
