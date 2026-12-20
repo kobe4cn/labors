@@ -9181,7 +9181,6 @@ describePg("PostgreSQL：命令层的非法 id 不冒成 PG 原始错误（#250 
     await expectForbidden("以 Org 名义发布的 orgId 含 NUL", () =>
       requester.publishJob({ ...orgPublishInput(), onBehalfOf: "a\u0000b" }),
     );
-    expect(payments.charges).toHaveLength(0);
   });
 
   it("orgId 含 NUL：发起绑定付款方式与读掩码也是 403，不是 PG 原始错误，不碰网关（#1242）", async () => {
@@ -9240,7 +9239,7 @@ describePg("PostgreSQL：命令层的非法 id 不冒成 PG 原始错误（#250 
     expect(job.requesterId).toBe(org.id);
     expect(job.publishedBy).toBe("requester-2");
     // 价格 10_000 + general-repair 的 Service Fee（5% + 30 分 = 530）：
-    // 发布只创建挂在 Job 上的收款意图，不再 charge。
+    // 发布只创建挂在 Job 上的收款意图。
     expect(payments.paymentIntents).toMatchObject([
       { jobId: job.id, amount: 10_530 },
     ]);

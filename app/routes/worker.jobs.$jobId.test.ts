@@ -1598,7 +1598,6 @@ describe("/worker/jobs/:jobId action：抢单", () => {
       `/worker/assignments/${assignments[0].id}`,
     );
     // Grab 不动钱（#49 决定 A1：抢单不调网关）。
-    expect(workerRouteState.gateway!.charges).toEqual([]);
     expect(await workerRouteState.repo!.listLedgerEntries()).toEqual([]);
   });
 
@@ -2187,7 +2186,6 @@ describe("/worker/jobs/:jobId action：抢单", () => {
     expect(caught).toBeInstanceOf(Response);
     expect((caught as Response).status).toBe(403);
     expect(await workerRouteState.repo!.listAssignments()).toEqual([]);
-    expect(workerRouteState.gateway!.charges).toEqual([]);
     const jobs = await workerRouteState.repo!.listJobs();
     expect(jobs.find((row) => row.id === job.id)?.status).toBe("open");
   });

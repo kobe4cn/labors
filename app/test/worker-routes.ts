@@ -57,7 +57,7 @@ export const workerRouteState = {
   // changeJobPrice；beforeEach 重置回 true，既有用例不受影响。
   instantPayment: true as boolean,
   clock: undefined as FakeClock | undefined,
-  // 网关提到共享 state：需要断言「跨站 POST 不扣款」时读 charges。
+  // 网关提到共享 state：需要断言「跨站 POST 不扣款」时读 paymentIntents。
   gateway: undefined as FakePaymentGateway | undefined,
   // Stripe 公钥开关（#1012）：付款页 loader 的 readStripePublishableKey
   // 从这取。默认 undefined（没配），要下发 client secret 的用例自己设。
@@ -213,7 +213,7 @@ export async function workerRouteMarketplaceModule() {
         workerRouteState.paymentCollectionTestMode,
     }),
     // #1012 付款页 loader 的两个入口：公钥由用例设（默认没配，loader
-    // 不该再调网关）；网关共享同一份 Fake（charges / paymentIntents 可断言）。
+    // 不该再调网关）；网关共享同一份 Fake（paymentIntents 可断言）。
     readStripePublishableKey: () => workerRouteState.stripePublishableKey,
     getServerPaymentGateway: () =>
       (workerRouteState.gateway ??= new FakePaymentGateway()),

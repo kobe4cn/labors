@@ -74,7 +74,7 @@ export class InMemoryLedgerStore
 
   /**
    * 测试钩子：让下一次真正要写账本时抛错（模拟存储故障），用于失败路径
-   * 测试（写法同 FakePaymentGateway.failNextCharge）。可选 skip 先放行
+   * 测试（写法同 FakePaymentGateway.failNextPaymentIntent）。可选 skip 先放行
    * 那么多次写入——失败落在第 skip+1 条上（#421：验证多条追加不留部分
    * 写入）。触发一次后自动复位；不传参时行为不变。
    */
