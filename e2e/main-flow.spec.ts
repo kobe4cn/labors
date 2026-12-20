@@ -8371,7 +8371,7 @@ test.describe.serial("主链路", () => {
     await page.getByRole("button", { name: "Submit evidence" }).click();
     await expect(
       page.getByText(
-        "Not enough photos. Please retake them following this category's requirements.",
+        "Not enough photos. This category requires at least 2 photos. Please retake them.",
       ),
     ).toBeVisible();
     // 状态没推进：Timeline 仍停在「提交完工凭证」这一步。
@@ -8958,7 +8958,7 @@ test.describe.serial("主链路", () => {
       await expect.poll(submittedLats).toEqual(["-36.86"]);
       await expect(
         page.getByText(
-          "Not enough photos. Please retake them following this category's requirements.",
+          "Not enough photos. This category requires at least 2 photos. Please retake them.",
         ),
       ).toBeVisible();
       await cancelE2eJob("requester-1", retryJob.id);
@@ -10476,17 +10476,17 @@ test.describe.serial("主链路", () => {
   });
 
   // 质保到期日（#329，票面 Browser check）：验收后的 Assignment 详情显示
-  // 到期日（NZ 本地日期，general-repair 快照 30 天）。具体数值由
-  // app/core/warranty.test.ts 的纯函数用例与路由 loader 用例覆盖，
-  // 这里断言标签与日期格式。
+  // 到期日（general-repair 快照 30 天）。具体数值由 app/core/warranty.test.ts
+  // 的纯函数用例与路由 loader 用例覆盖，这里断言标签与日期格式（#2419 起
+  // 与 Requester 端同款本地化格式，不再是原始 dayKey）。
   test("worker-1 验收后的工单详情：显示质保到期日（#329）", async () => {
     const page = workerPage!;
     await page.goto(`/worker/assignments/${assignmentId}`);
 
-    // 标签与日期是同一段落里的两个节点（段落文本「Warranty ends2027-xx-xx」），
+    // 标签与日期是同一段落里的两个节点（段落文本「Warranty ends17 Jan 2027」），
     // 断言分开写。
     await expect(page.getByText("Warranty ends")).toBeVisible();
-    await expect(page.getByText(/^\d{4}-\d{2}-\d{2}$/)).toBeVisible();
+    await expect(page.getByText(/^\d{1,2} [A-Za-z]{3} \d{4}$/)).toBeVisible();
     // 地址（#577）：Acceptance 之后只剩 suburb 和 city，街道与 postcode
     // 不再出现，电话仍然没有。地址值是 <span> 的完整文本，用 exact: true
     // 精确匹配：postcode 泄露（span 变成「…, Auckland, 1060」）时匹配不
