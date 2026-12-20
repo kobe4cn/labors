@@ -800,6 +800,7 @@ describe("refundDispatchRule（advanceToNow 注入 dueRules）", () => {
         paymentIntentId: first.intentId,
         amount: failedEntry.amount,
         reference: refunded.reference,
+        createdAt: expect.any(Date),
       },
     ]);
     // 补落以后不再有新告警（第一轮的一条 record failed、一条 deferred
@@ -1160,17 +1161,11 @@ describe("refundDispatchRule 封顶到 PaymentIntent 可退余额（决定 1B，
     const { job, intentId } = await publishPaid(marketplace, payments, "r1");
     const entry = await appendRefundEntry(repo, job.id, "r1", 4_000);
 
-    // 第一轮派发：InMemory 的 recordGatewayRefund 不传 createdAt 时取
-    // new Date()（PG 同样取应用时刻），把系统时间对齐到替身时钟，24 小时
-    // 窗口才从这一轮起算
+    // 第一轮派发：原路径落 gateway_refunds 的 createdAt 取派发时注入的
+    // now（与拆分路径一致），不再需要把系统时间对齐到替身时钟
     clock.advance(3_600_000);
     const issuedAt = clock.now();
-    vi.useFakeTimers({ toFake: ["Date"], now: issuedAt });
-    try {
-      await marketplace.advanceToNow();
-    } finally {
-      vi.useRealTimers();
-    }
+    await marketplace.advanceToNow();
     const [firstRecord] = await repo.listGatewayRefunds();
     expect(firstRecord).toMatchObject({
       ledgerEntryId: entry.id,
@@ -1206,6 +1201,7 @@ describe("refundDispatchRule 封顶到 PaymentIntent 可退余额（决定 1B，
     payments.expireIdempotencyKeys();
 
     clock.advance(3_600_000);
+    const reissuedAt = clock.now();
     await marketplace.advanceToNow();
 
     expect(refundCalls).toHaveBeenCalledTimes(2);
@@ -1216,9 +1212,11 @@ describe("refundDispatchRule 封顶到 PaymentIntent 可退余额（决定 1B，
     });
     const records = await repo.listGatewayRefunds();
     expect(records).toHaveLength(1);
+    // 重新派发落的新行同样取派发轮注入的 now
     expect(records[0]).toMatchObject({
       ledgerEntryId: entry.id,
       amount: 4_000,
+      createdAt: reissuedAt,
     });
     expect(records[0]!.reference).not.toBe(failedReference);
     expect(payments.refunds.map((refund) => refund.reference)).toEqual([
@@ -3200,6 +3198,87 @@ describe("按资金来源拆退款（ADR 0018）", () => {
     expect(error).not.toHaveBeenCalled();
   });
 
+  it("拆分路径某来源的 part 收到 failed 事件、满 24 小时作废后：下一轮只给这个来源按「分录 id:PI」重新退款并落新 part，其他来源不重复退；再下一轮不再退款（#2373）", async () => {
+    const { clock, repo, payments, marketplace, job, initialIntentId, splitEntry } =
+      await splitRefundThenFailInitialPart();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    // Y 那份在 helper 里已退成：它的 PI 之后不该再被调用
+    const topUpIntentId = payments.refunds[0]!.paymentIntentId;
+    // 失败的是首次付款那份 part：createdAt 取派发轮注入的 now
+    const failedPart = (await repo.listGatewayRefundParts([job.id])).find(
+      (part) => part.paymentIntentId === initialIntentId,
+    )!;
+    expect(failedPart.createdAt).toEqual(clock.now());
+
+    const refundCalls = vi.spyOn(payments, "refund");
+
+    // 作废之前：失败的 part 仍占着这条分录（parts 合计已满额），不重退
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(refundCalls).not.toHaveBeenCalled();
+
+    // 满 24 小时作废（按 part 的 createdAt 判）；Stripe 的幂等键此时已过期
+    clock.set(new Date(failedPart.createdAt.getTime() + 24 * 3_600_000));
+    await marketplace.voidGatewayRefund({
+      jobId: job.id,
+      ledgerEntryId: splitEntry.id,
+      refundId: failedPart.reference,
+      reason: "Refund failed on Stripe",
+      operatorId: "op-finance",
+    });
+    payments.expireIdempotencyKeys();
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 这一轮只补退首次付款那份：金额 1_738，幂等键是「分录 id:PI」；
+    // Y 没有再被调用
+    expect(refundCalls).toHaveBeenCalledTimes(1);
+    expect(refundCalls.mock.calls[0]?.[0]).toMatchObject({
+      paymentIntentId: initialIntentId,
+      amount: 1_738,
+      idempotencyKey: `${splitEntry.id}:${initialIntentId}`,
+      ledgerEntryId: splitEntry.id,
+    });
+    expect(
+      refundCalls.mock.calls.some(([input]) => input.paymentIntentId === topUpIntentId),
+    ).toBe(false);
+    // 旧 part 已作废（不在未作废 parts 里），新 part 落下、未作废
+    const parts = await repo.listGatewayRefundParts([job.id]);
+    expect(
+      parts.some((part) => part.reference === failedPart.reference),
+    ).toBe(false);
+    expect(parts).toHaveLength(2);
+    const newPart = parts.find(
+      (part) =>
+        part.paymentIntentId === initialIntentId &&
+        part.reference !== failedPart.reference,
+    )!;
+    expect(newPart).toMatchObject({
+      ledgerEntryId: splitEntry.id,
+      amount: 1_738,
+    });
+
+    // 再下一轮：分录的 parts 合计又满额，不再调网关
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(refundCalls).toHaveBeenCalledTimes(1);
+
+    // 作废的那笔不算已退：refunded 是 Y 1_262 和重新退的 1_738
+    const sources = (await repo.getJobFundingSources([job.id])).get(job.id)!;
+    expect(
+      sources.map((source) => [source.paymentIntentId, source.refunded]),
+    ).toEqual([
+      [topUpIntentId, 1_262],
+      [initialIntentId, 1_738],
+    ]);
+    // 跨过 Job 的时间窗口后到期规则会打自己的日志（与本用例无关）；退款
+    // 派发不应告警
+    expect(
+      error.mock.calls.filter(([message]) => String(message).includes("refund")),
+    ).toEqual([]);
+  });
+
   it("有 parts 的分录不再走原路径（防御）：来源集合里已经没有 Top-up 时也不调网关、不查付款记录（#2088）", async () => {
     const { clock, repo, payments, marketplace } = await setup();
     const paid = await publishPaid(marketplace, payments, "r1");
@@ -3362,6 +3441,8 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
         paymentIntentId: intentId,
         amount: 4_000,
         reference: gatewayReference,
+        // 补落记录的 createdAt 同样取派发轮注入的 now
+        createdAt: clock.now(),
       },
     ]);
     // 核对吞掉了「已全额退款」：没有 dispatch failed、没有告警
@@ -3535,6 +3616,7 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
         paymentIntentId: intentId,
         amount: 4_000,
         reference: "re_ext_2221_match",
+        createdAt: expect.any(Date),
       },
     ]);
     expect(refundErrorLines(error.mock.calls)).toHaveLength(0);
@@ -3614,6 +3696,7 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
         paymentIntentId: intentId,
         amount: 4_000,
         reference: `reconciled:${intentId}`,
+        createdAt: expect.any(Date),
       },
     ]);
     expect((await repo.listGatewayRefundOutcomes([job.id])).shortfalls).toEqual(
@@ -3661,6 +3744,7 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
         paymentIntentId: intentId,
         amount: 4_000,
         reference: `reconciled:${intentId}`,
+        createdAt: expect.any(Date),
       },
     ]);
     expect((await repo.listGatewayRefundOutcomes([job.id])).shortfalls).toEqual(
@@ -3712,6 +3796,7 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
         paymentIntentId: intentId,
         amount: 4_000,
         reference: "re_ext_2221_two_b",
+        createdAt: expect.any(Date),
       },
     ]);
     const refundedFor = async () =>
@@ -3829,6 +3914,7 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
         paymentIntentId: intentId,
         amount: 4_000,
         reference: `reconciled:${intentId}`,
+        createdAt: expect.any(Date),
       },
     ]);
   });
@@ -3876,6 +3962,7 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
         paymentIntentId: intentId,
         amount: 6_530,
         reference: "re_ext_2221_cap",
+        createdAt: expect.any(Date),
       },
     ]);
     // 封顶过的分录照常补写差额：entryAmount 8000、退了 6530、差 1470
@@ -3946,6 +4033,7 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
         paymentIntentId: intentId,
         amount: 4_000,
         reference: "re_ext_2221_round",
+        createdAt: expect.any(Date),
       },
     ]);
     expect(record.mock.calls[1]).toEqual([
@@ -3955,6 +4043,7 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
         paymentIntentId: intentId,
         amount: 4_000,
         reference: `reconciled:${intentId}`,
+        createdAt: expect.any(Date),
       },
     ]);
     // 第三条走正常派发（网关退成功、按自家退款号落记录），不进差额
@@ -4097,6 +4186,7 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
       paymentIntentId: intentId,
       amount: 2_530,
       reference: payments.refunds[1]!.reference,
+      createdAt: expect.any(Date),
     });
     expect(await repo.listGatewayRefundEntryIds()).toEqual(
       new Set([first.id, second.id]),
@@ -4586,6 +4676,7 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
         paymentIntentId: intentId,
         amount: 4_000,
         reference: "re_ext_2131_pending",
+        createdAt: expect.any(Date),
       },
     ]);
     expect((await repo.listGatewayRefundOutcomes([job.id])).shortfalls).toEqual(
@@ -4713,6 +4804,8 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
         paymentIntentId: intentId,
         amount: 4_000,
         reference: gatewayReference,
+        // 补落记录的 createdAt 同样取派发轮注入的 now
+        createdAt: clock.now(),
       },
     ]);
     expect((await repo.listGatewayRefundOutcomes([job.id])).shortfalls).toEqual(
@@ -4778,6 +4871,7 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
         paymentIntentId: intentId,
         amount: 4_000,
         reference: payments.refunds[0]!.reference,
+        createdAt: expect.any(Date),
       },
     ]);
     expect(await repo.listGatewayRefundEntryIds()).toEqual(new Set([entry.id]));

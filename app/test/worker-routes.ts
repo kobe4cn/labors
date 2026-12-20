@@ -62,9 +62,9 @@ export const workerRouteState = {
   // Stripe 公钥开关（#1012）：付款页 loader 的 readStripePublishableKey
   // 从这取。默认 undefined（没配），要下发 client secret 的用例自己设。
   stripePublishableKey: undefined as string | undefined,
-  // 支付网关可用性（#394）：requester 详情页的加价入口按它显隐
-  //（真实实现是「网关是 Fake」，#1452：只有 Vitest 经 PAYMENT_GATEWAY=fake
-  // 才是），测试里由用例驱动；默认可用。
+  // 支付网关可用性（#394）：requester 详情页的加价 / 批准入口 #1993 拆
+  // 1/3 起改读下面的收款开关，不再读它；替身与 state 留到后续票删
+  //（同 isPaymentGatewayAvailable）。测试里由用例驱动；默认可用。
   paymentAvailable: true,
   // 收款开关（#1452）：付款页 loader 的 isPaymentCollectionAvailable 从这取。
   // 默认可用（Vitest 的 Fake 网关恒可用），测试收款关闭的用例自己设 false。
@@ -206,7 +206,8 @@ export async function workerRouteMarketplaceModule() {
         ? withInstantPayment(marketplace)
         : marketplace;
     },
-    // #394 起 requester 详情页的加价入口读这个开关；由 state 驱动（默认 true）。
+    // #394 起 requester 详情页的加价入口读这个开关；#1993 拆 1/3 起改读
+    // isPaymentCollectionAvailable，留到后续票与 paymentAvailable 一起删。
     isPaymentGatewayAvailable: () => workerRouteState.paymentAvailable,
     // #1452 付款页 loader 先判收款开关，关着就不查公钥、不调网关。
     isPaymentCollectionAvailable: () => workerRouteState.paymentCollectionAvailable,
