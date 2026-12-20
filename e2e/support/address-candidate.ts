@@ -48,8 +48,8 @@ export const SLOW_CANDIDATE = {
   y: "-36.8741833",
 } as const;
 
-/** 缺 postcode 候选的查询词前缀与专用 pxid（#1158 拆 1/2）：metadata 不带
- *  postcode（上游乡村地址的形状），适配器按空串解析。 */
+/** 缺 postcode 候选的查询词前缀与专用 pxid（#1158 拆 1/2）：metadata 的
+ *  postcode 是空串（上游乡村地址没给 postcode 的形状），适配器解析成空串。 */
 export const PARTIAL_QUERY = "30 Partial";
 export const PARTIAL_CANDIDATE = {
   id: "2-.F.1W.p.e2e$partial",
