@@ -666,7 +666,7 @@ OIDC 部署角色（`infra/github-oidc.tf`）；task 角色的 `ssmmessages` 通
 | `…-ops-alert-topup-intent-mismatch` | 带 `topUpId` 的到账在库里查不到 Top-up 或 PI 为空 / 对不上，钱没自动退 | [小节](#告警-ops-alert-topup-intent-mismatch)：按 `topUpId` / `intentId` 对照 Stripe 后台与 `top_ups` 表，人工决定是否退款 | `infra/monitoring.tf` |
 | `…-ops-alert-topup-refund-error` | Top-up 到账不能生效时的自动全额退款抛错 | [小节](#告警-ops-alert-topup-refund-error)：按 `error=` 看原因，Stripe 侧查请求日志 | `infra/monitoring.tf` |
 | `…-ops-alert-variation-topup-cancel-failed` | Variation 超时被拒后取消 / 作废它名下待补付 Top-up 时抛错，Top-up 留 pending | [小节](#告警-ops-alert-variation-topup-cancel-failed)：按 `topUpId` / `intentId` 到 Stripe 后台看 PI 状态，未扣款就手动取消 | `infra/monitoring.tf` |
-| `…-ops-alert-topup-void-failed` | 调度规则作废 Job 状态已变的待补付 Top-up（Price Change：Job 不再 open；Variation：Job 不再 grabbed）时抛错，Top-up 留 pending | [小节](#告警-ops-alert-topup-void-failed)：按 `topUpId` / `intentId` 到 Stripe 后台看 PI 状态，未扣款就手动取消，下一轮调度会再试 | `infra/monitoring.tf` |
+| `…-ops-alert-topup-void-failed` | 调度规则作废来源已失效的待补付 Top-up（Price Change：Job 不再 open；Variation：所属 Assignment 不再 checkedIn 或那条 Variation 不再 pending）时抛错，Top-up 留 pending | [小节](#告警-ops-alert-topup-void-failed)：按 `topUpId` / `intentId` 到 Stripe 后台看 PI 状态，未扣款就手动取消，下一轮调度会再试 | `infra/monitoring.tf` |
 | `alb-5xx-ratio` | 5xx 占请求量比例连续 2 轮超阈值 | [小节](#告警-alb-5xx-ratio)：先区分 ELB 5xx（入口层）与 target 5xx（应用报错） | `infra/monitoring-alb.tf` |
 | `alb-unhealthy-hosts` | 有 target 连续 5 分钟不健康 | [小节](#告警-alb-unhealthy-hosts)：先查库与 Web 日志里的 `[healthz]` 失败行 | `infra/monitoring-alb.tf` |
 | `alb-no-healthy-hosts` | 健康 target 少于 1，整站请求会 5xx | [小节](#告警-alb-no-healthy-hosts)：查库、ECS 服务事件，必要时回滚最近部署 | `infra/monitoring-alb.tf` |
@@ -843,16 +843,17 @@ confirmTopUp 全额退回，不会让被拒的 Variation 生效。第一步处�
 `topUpId` 把 `top_ups` 记录作废；已扣款的等到账后的自动退款（失败会另报
 `topup-refund-error`）。没带 `intentId` 的是作废本身失败，先查数据库。
 带 `assignmentIds`（逗号分隔）而没有 `topUpId` 的，是批量查 Top-up 这一步就失败了：
-这些 Assignment 的 Variation 已按超时拒绝，但名下待补付的 Top-up 一张都没取消，之后
-的推进也不会再重试，按 Assignment id 到 `top_ups` 表找 kind=variation、status=pending
-的记录，逐张按上面的步骤处理。
+这些 Assignment 的 Variation 已按超时拒绝，但名下待补付的 Top-up 这一步一张都没取消。
+下一轮调度的作废规则会按「那条 Variation 不再 pending」把它们选中再作废（#2348），
+一般不用手动处理；下一轮之后还有 `topup-void-failed` 告警的，按那一节处理。
 
 ### 告警 `[ops-alert] topup-void-failed`
 
-Job 状态变了之后，调度规则取消它名下的待补付 Top-up 再作废：Price
+来源失效之后，调度规则取消它名下的待补付 Top-up 再作废：Price
 Change 的在 Job 不再 open（被 Grab、取消、过期）时（#2328），Variation
-的在 Job 不再 grabbed（被取消、过期，或 Worker 开始前放弃、Job 回到
-open）时（#2296）。有 PaymentIntent 的先向网关取消，
+的在所属 Assignment 不再 checkedIn（被拒、提交凭证、放弃）或那条
+Variation 不再 pending（批准 / 拒绝）时（#2296、#2348）——Job 是否仍
+grabbed 不再看：放弃后被重新 Grab 的单照作废。有 PaymentIntent 的先向网关取消，
 没有的直接作废。这一步对某张 Top-up 抛错时打这条告警（落在 scheduler
 组），不影响整轮推进，也不影响同一轮的其他 Top-up；告警带 `topUpId`、
 `kind`（price_change / variation），Variation 另带 `assignmentId`、

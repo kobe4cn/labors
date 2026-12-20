@@ -1936,16 +1936,25 @@ export class PostgresRepository implements Repository {
   }
 
   async listPendingTopUpsForInactiveJobs(): Promise<TopUp[]> {
-    // 调度规则的候选集（#2328、#2296）：一条 SELECT，只含 status =
-    // pending 的行（部分唯一索引已保证每个槽位最多一笔），innerJoin
-    // jobs 卡「Job 状态已与来源不匹配」——price_change 要 Job 不再
-    // open（被 Grab、取消、过期），variation 要 Job 不再 grabbed（被
-    // 取消、过期），结果集不随全表 Job 数增长。行映射同
-    // getTopUpsByJobIds，按 seq 排序。
+    // 调度规则的候选集（#2328、#2296、#2348）：一条 SELECT，只含
+    // status = pending 的行（部分唯一索引已保证每个槽位最多一笔），
+    // 按来源卡「来源已失效」——price_change 要 Job 不再 open（被
+    // Grab、取消、过期）；variation leftJoin assignments（按这笔
+    // Top-up 自己的 assignment_id，不是 Job 当前在用的那条
+    // Assignment）卡「Assignment 已不是 checkedIn，或按
+    // variation_index 取的那条 Variation 已不是 pending」：手动拒绝、
+    // 提交凭证、放弃后被重新 Grab 留下的待补付都进候选，Job 状态不再
+    // 参与。price_change 的行 assignment_id 为 NULL，join 不上、也不
+    // 走 variation 分支，不受影响。结果集不随全表 Job 数增长。行映射
+    // 同 getTopUpsByJobIds，按 seq 排序。
     const rows = await this.db
       .select({ topUp: schema.topUps })
       .from(schema.topUps)
       .innerJoin(schema.jobs, eq(schema.topUps.jobId, schema.jobs.id))
+      .leftJoin(
+        schema.assignments,
+        eq(schema.topUps.assignmentId, schema.assignments.id),
+      )
       .where(
         and(
           eq(schema.topUps.status, "pending"),
@@ -1956,7 +1965,12 @@ export class PostgresRepository implements Repository {
             ),
             and(
               eq(schema.topUps.kind, "variation"),
-              ne(schema.jobs.status, "grabbed"),
+              or(
+                ne(schema.assignments.status, "checkedIn"),
+                // 按 variation_index 取那一条（不是 -> -1 取最后
+                // 一条）：被拒后可能又提了新的 Variation。
+                sql`(${schema.assignments.variations} -> ${schema.topUps.variationIndex}) ->> 'status' is distinct from 'pending'`,
+              ),
             ),
           ),
         ),

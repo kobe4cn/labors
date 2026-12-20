@@ -15,6 +15,7 @@ import type {
   Rating,
   RatingSide,
   TierRule,
+  TopUp,
   Variation,
   WorkerTierStats,
 } from "../../ports";
@@ -45,6 +46,24 @@ function matchesPrecondition(
 /** 定位深拷贝：capturedAt 要新的 Date，其余是原始值（#165）。 */
 function copyGeoFix(location: GeoFix): GeoFix {
   return { ...location, capturedAt: new Date(location.capturedAt) };
+}
+
+/**
+ * Variation 待补付是否已失效（#2348，与 PG 的 leftJoin 条件同口径）：
+ * 所属 Assignment 已不是 checkedIn（被拒、提交凭证、放弃都算），或按
+ * variation_index 取的那一条已不是 pending（已批准 / 已拒绝；下标越界
+ * 同口径）。只看这一条，不取最后一条——被拒后可能又提了新的
+ * Variation。Job 状态不再参与：放弃后被重新 Grab 的单照作废。
+ * Assignment 查不到按失效处理，对齐 PG leftJoin 的 NULL 行。
+ */
+function isInactiveVariationTopUp(
+  topUp: { assignmentId: string; variationIndex: number },
+  byId: Map<string, Assignment>,
+): boolean {
+  const assignment = byId.get(topUp.assignmentId);
+  if (assignment === undefined) return true;
+  if (assignment.status !== "checkedIn") return true;
+  return assignment.variations[topUp.variationIndex]?.status !== "pending";
 }
 
 /** Variation 深拷贝（#18）：note 复制成新对象，三个时刻都要新的 Date。 */
@@ -273,6 +292,28 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
       throw error;
     }
     return copyAssignment(stored);
+  }
+
+  override async listPendingTopUpsForInactiveJobs(): Promise<TopUp[]> {
+    // 覆盖父类（#2348）：variation 候选按所属 Assignment / Variation
+    // 状态判断（见 isInactiveVariationTopUp），price_change 沿用父类
+    // 口径（Job 不再 open）。每次调用先建一次 id→Assignment 的 Map，
+    // 不按候选逐个查（#1101）；Map 按插入顺序迭代（对齐 PG 的
+    // ORDER BY seq）。
+    const byId = new Map(this.assignments.map((a) => [a.id, a] as const));
+    const result: TopUp[] = [];
+    for (const topUp of this.topUps.values()) {
+      if (topUp.status !== "pending") continue;
+      const job = this.jobs.get(topUp.jobId);
+      if (job === undefined) continue;
+      const inactive =
+        topUp.kind === "price_change"
+          ? this.isInactivePriceChangeTopUp(job)
+          : isInactiveVariationTopUp(topUp, byId);
+      if (!inactive) continue;
+      result.push(copyTopUp(topUp));
+    }
+    return result;
   }
 
   async applyVariationTopUp(
