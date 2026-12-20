@@ -843,9 +843,9 @@ confirmTopUp 全额退回，不会让被拒的 Variation 生效。第一步处�
 `topUpId` 把 `top_ups` 记录作废；已扣款的等到账后的自动退款（失败会另报
 `topup-refund-error`）。没带 `intentId` 的是作废本身失败，先查数据库。
 带 `assignmentIds`（逗号分隔）而没有 `topUpId` 的，是批量查 Top-up 这一步就失败了：
-这些 Assignment 的 Variation 已按超时拒绝，但名下待补付的 Top-up 一张都没取消，之后
-的推进也不会再重试，按 Assignment id 到 `top_ups` 表找 kind=variation、status=pending
-的记录，逐张按上面的步骤处理。
+这些 Assignment 的 Variation 已按超时拒绝，但名下待补付的 Top-up 这一步一张都没取消。
+下一轮调度的作废规则会按「那条 Variation 不再 pending」把它们选中再作废（#2348），
+一般不用手动处理；下一轮之后还有 `topup-void-failed` 告警的，按那一节处理。
 
 ### 告警 `[ops-alert] topup-void-failed`
 

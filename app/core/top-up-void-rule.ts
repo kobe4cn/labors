@@ -26,7 +26,7 @@ import type { PaymentGateway, Repository } from "./ports";
  * - "voided"：已作废。
  * - "paid"：网关说 PI 已扣款成功（Requester 正在付款的竞态），不作
  *   废，Top-up 留 pending，晚到的钱由 confirmTopUp / confirmVariationTopUp
- *   全额退回（Job 状态已变，不会再生效）（ADR 0018「到账不能生效就
+ *   全额退回（来源已失效，不会再生效）（ADR 0018「到账不能生效就
  *   退回」）。已知行为：网关已扣款、webhook 却一直不来的那笔，每一
  *   轮都会被选中、再调一次网关（不告警），本票不处理。
  * - "stale"：到手快照已过时（同价改价沿用了这笔、到账转 applied，
