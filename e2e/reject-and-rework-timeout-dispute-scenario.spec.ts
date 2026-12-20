@@ -27,7 +27,8 @@
 // 文件名按字母序排在 main-flow、payout-walkthrough 之后（workers: 1）：
 // 拆分结案会给没绑银行账户的 Worker 记 PAYABLE，排在前面会改坏 main-flow
 // #374 写死的「Payables waiting on a bank account」行数。两张单都在用例
-// 里确认结案，不给后面的 spec（refund-flow 等）留未结案的 Dispute 行。
+// 里确认结案，不给后面的 spec（requester-split-verdict-scenario、
+// resolved-dispute-badge-scenario 等）留未结案的 Dispute 行。
 //
 // 账号全走 2399 号段（+64212399xxx，目前没人用），不登录种子 operator-1
 // / operator-2：发码按号码限频 60 秒，main-flow 等文件已经登录过它们。
