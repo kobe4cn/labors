@@ -304,6 +304,19 @@ export interface LedgerRepository {
    */
   listVoidableGatewayRefunds(jobId: string): Promise<VoidableGatewayRefund[]>;
   /**
+   * 按分录 id 批量查出已作废的网关退款号（#2374，refund.failed 重新
+   * 派发的存储层）：gateway_refund_voids 里原路径（gateway_refunds）
+   * 与拆分路径（gateway_refund_parts）的作废记录都在这张表上，一次
+   * 查询返回「分录 id → 该分录作废记录里的退款号集合」。派发规则用它
+   * 识别重放的旧退款号（同一分录作废后重新派发、再登记同一个退款号）。
+   * 同一分录可以有多条作废记录（作废 → 重派 → 再作废），所以值是集合。
+   * 传空列表（或整理后没有合法 id）不查库、返回空 Map；不存在的分录 id
+   * 不在返回里。别的分录的作废号不混进来。顺序不作约定。
+   */
+  listGatewayRefundVoidedReferences(
+    ledgerEntryIds: readonly string[],
+  ): Promise<Map<string, Set<string>>>;
+  /**
    * 落一条 Stripe 退款事件（gateway_refund_events，#1996）：同一 refundId
    * 首次写入插入，返回 { previousStatus: undefined }；再写只更新 status
    * 与 updated_at——origin / amount / payment_intent_id 首次写入后不改，
