@@ -12,9 +12,13 @@
 // #374「Payables waiting on a bank account」写死的行数会多出 worker-2397
 // 的应付。只有 finance Operator 登录页面（号码 +64212397004，整场登录
 // 一次），general Operator 只走命令层、不占发码限频。
+//
+// #2414：旧页面驳回得 409 后，除账本外再直接查库核对——Dispute 记录与
+// 点击前完全相同（仍是新提交的待确认裁决），驳回留痕条数不变、最后一条
+// 是另一位财务驳回的那条：A 的旧页面驳回不落任何痕迹。
 import { expect, test } from "@playwright/test";
 
-import { repo } from "./support/db";
+import { disputes, pool, repo } from "./support/db";
 import {
   grabAndCheckIn,
   publishE2eJob,
@@ -48,6 +52,29 @@ const ACCOUNTS = {
 
 const JOB_TITLE = "E2E reject verdict scenario job";
 const SHOTS = "test-results/dispute-reject-verdict";
+
+/**
+ * 驳回留痕（#433 决定只存不显示，core 端口与门面都没有读接口）：直接查
+ * 表。seq 是 int8，pg 驱动原样回字符串；timestamptz 回 Date。同一个
+ * Assignment 两次读取行数与内容相同即视为留痕未变。
+ */
+async function verdictRejectionsFor(assignmentId: string) {
+  const { rows } = await pool.query<{
+    seq: string;
+    verdict_kind: string;
+    worker_bps: number | null;
+    submitted_by: string;
+    submitted_at: Date;
+    rejected_by: string;
+    rejected_at: Date;
+  }>(
+    "SELECT seq, verdict_kind, worker_bps, submitted_by, submitted_at, " +
+      "rejected_by, rejected_at FROM dispute_verdict_rejections " +
+      "WHERE assignment_id = $1 ORDER BY seq",
+    [assignmentId],
+  );
+  return rows;
+}
 
 test("证据页 finance 驳回待确认裁决：回到未裁决、资金类表单重新出现、账本不变；旧页面驳回重新提交的裁决得 409（#2407）；重新提交后确认结案（#2397）", async ({
   page,
@@ -143,6 +170,11 @@ test("证据页 finance 驳回待确认裁决：回到未裁决、资金类表�
     kind: "refundRequester",
   });
   const ledgerBeforeStaleReject = await repo.listLedgerEntries();
+  // #2414：点「Reject ruling」前先记下库里的 Dispute 记录与驳回留痕，
+  // 409 后逐字段核对 A 的旧页面驳回没落任何痕迹。
+  const recordBeforeStaleReject = await disputes().get(assignment.id);
+  expect(recordBeforeStaleReject).toBeDefined();
+  const rejectionsBeforeStaleReject = await verdictRejectionsFor(assignment.id);
   const staleReject = page.waitForResponse(
     (response) =>
       response.request().method() === "POST" &&
@@ -157,6 +189,18 @@ test("证据页 finance 驳回待确认裁决：回到未裁决、资金类表�
     }),
   ).toBeVisible();
   expect(await repo.listLedgerEntries()).toEqual(ledgerBeforeStaleReject);
+  // #2414：409 后直接查库核对——记录与点击前完全相同，仍是新提交的
+  // 待确认裁决（refundRequester、没有 confirmedAt）；驳回留痕条数不变，
+  // 最后一条是另一位财务驳回上一次提交的那条，没有 A 驳回新裁决的记录。
+  const recordAfterStaleReject = await disputes().get(assignment.id);
+  expect(recordAfterStaleReject).toEqual(recordBeforeStaleReject);
+  expect(recordAfterStaleReject?.verdictKind).toBe("refundRequester");
+  expect(recordAfterStaleReject?.confirmedAt).toBeUndefined();
+  const rejectionsAfterStaleReject = await verdictRejectionsFor(assignment.id);
+  expect(rejectionsAfterStaleReject).toEqual(rejectionsBeforeStaleReject);
+  expect(rejectionsAfterStaleReject.at(-1)?.rejected_by).toBe(
+    ACCOUNTS.otherFinanceOperator.id,
+  );
   await fullPageScreenshot(page, `${SHOTS}/02-stale-reject-conflict.png`);
 
   // 刷新后新提交的裁决仍待财务确认（没被旧页面驳回），冲突提示消失。
