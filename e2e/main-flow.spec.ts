@@ -20296,4 +20296,121 @@ test.describe.serial("主链路", () => {
       "128 Ponsonby Road, Ponsonby, Auckland, 1011",
     );
   });
+
+  // #2263（#1479 后续，票面 Browser check）：requester-1 在自己发布的
+  // Organization Job 上标记的 Worker，名单页也显示这张 Job 并能撤销。
+  // 发布页 UI 走不到（需要在线支付网关），Org 单由 publishE2eJob 发、
+  // 再把 publishedBy 补成 requester-1（与以 Organization 名义发布落库的
+  // 字段一致）。接单的是现建 Worker（资料同 #1620 的 worker3）：主链路
+  // 末尾 worker-1 已到并发上限，而且不碰 worker-1 的工单与收入合计；它
+  // 没给 requester-1 做过个人单，这张 Org 单就是它唯一的单。名单页此前
+  // 已清零：详情页收藏这位 Worker → 名单页这一行标题是该 Org 单、链到
+  // 详情页、有 Remove；中途把 requester-1 移出 Organization（先加第二个
+  // admin，否则唯一 admin 删不掉）→ 这一行显示「No job to show」、没有
+  // Remove（票面 Decisions 2）；重新加入后恢复 → 点 Remove 行消失。
+  // 整场结束时标记清零、requester-1 仍是 admin，Org 单已取消。
+  test("requester-1 名单页：自己发布的 Organization Job 上的标记显示该 Job 并可撤销，被移出时不显示（#2263）", async () => {
+    const page = requesterPage!;
+    const organization = await seedE2eOrganization("E2E Worker Marks Org Ltd");
+    const secondAdmin = await repo.createUser({
+      phone: "+64210002263",
+      role: "requester",
+      displayName: "E2E Marks Second Admin",
+    });
+    await repo.addOrganizationMember({
+      orgId: organization.id,
+      userId: secondAdmin.id,
+      role: "admin",
+    });
+    const marksWorker = await repo.createUser({
+      phone: "+64210002262",
+      role: "worker",
+    });
+    await repo.saveWorkerProfile({
+      userId: marksWorker.id,
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+      equipment: [...EQUIPMENT_IDS],
+    });
+    const published = await publishE2eJob(
+      organization.id,
+      "E2E org worker marks job",
+    );
+    const orgJob = await repo.updateJob({
+      ...published,
+      publishedBy: "requester-1",
+    });
+    await grab(marksWorker.id, orgJob.id);
+
+    await page.goto(`/requester/jobs/${orgJob.id}`);
+    await expect(
+      page.getByRole("heading", { name: "E2E org worker marks job" }),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Favorite this worker" }).click();
+    await expect(page.getByText("Favorited", { exact: true })).toBeVisible();
+
+    const rows = page.locator("tbody tr");
+    try {
+      await page.goto("/requester/workers");
+      await expect(rows).toHaveCount(1);
+      const row = rows.first();
+      await expect(row.locator("td").first()).toHaveText("Favorite");
+      const link = row.getByRole("link");
+      await expect(link).toHaveText("E2E org worker marks job");
+      await expect(link).toHaveAttribute(
+        "href",
+        `/requester/jobs/${orgJob.id}`,
+      );
+      await expect(row.getByRole("button", { name: "Remove" })).toBeVisible();
+
+      // 被移出：标记保留，这一行没有可显示的 Job、不给撤销。
+      expect(
+        await repo.removeOrganizationMember(organization.id, "requester-1"),
+      ).toBe("removed");
+      try {
+        await page.goto("/requester/workers");
+        await expect(rows).toHaveCount(1);
+        await expect(rows.first()).toContainText("No job to show");
+        await expect(rows.first().getByRole("link")).toHaveCount(0);
+        await expect(
+          rows.first().getByRole("button", { name: "Remove" }),
+        ).toHaveCount(0);
+      } finally {
+        await repo.addOrganizationMember({
+          orgId: organization.id,
+          userId: "requester-1",
+          role: "admin",
+        });
+      }
+
+      // 重新加入后恢复，点 Remove 撤销：回到名单页、行消失。
+      await page.goto("/requester/workers");
+      await expect(rows).toHaveCount(1);
+      await expect(rows.first().getByRole("link")).toHaveAttribute(
+        "href",
+        `/requester/jobs/${orgJob.id}`,
+      );
+      await rows.first().getByRole("button", { name: "Remove" }).click();
+      await expect(page).toHaveURL("/requester/workers");
+      await expect(rows).toHaveCount(0);
+      await expect(
+        page.getByText("You have not marked any workers yet."),
+      ).toBeVisible();
+    } finally {
+      await repo.removeRequesterMark("requester-1", marksWorker.id);
+    }
+
+    // 标记确实删了：详情页两个标记按钮回来。
+    await page.goto(`/requester/jobs/${orgJob.id}`);
+    await expect(
+      page.getByRole("button", { name: "Favorite this worker" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Block this worker" }),
+    ).toBeVisible();
+    // 取消这张未签到的 Org 单，不留在岗 Assignment。
+    await cancelE2eJob(organization.id, orgJob.id);
+  });
 });

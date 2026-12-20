@@ -430,12 +430,16 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
   async listLatestJobsForWorkers(
     ownerId: string,
     workerIds: readonly string[],
+    orgIds: readonly string[] = [],
   ): Promise<Map<string, { jobId: string; title: string; grabbedAt: Date }>> {
-    // 单次遍历（#1101：查库次数不随数据量分次查）。只认 requesterId
-    // 是这位 owner、abandonedAt 无值的 Assignment（口径同端口注释）；
-    // 没有 Job 的 Worker 不放键。数组是插入顺序，与 PG 的 seq 同序，
-    // Grab 时刻相同时按下标大的（后 Grab 的）打平，两个实现一致。
+    // 单次遍历（#1101：查库次数不随数据量分次查）。只认 abandonedAt
+    // 无值、且归属这位 owner 的 Assignment（口径同端口注释）：个人 Job
+    //（requesterId 是这位 owner），或本人发布的 Organization Job
+    //（#2263：requesterId 在调用方传入的 orgIds 里、publishedBy 是这位
+    // owner）。没有 Job 的 Worker 不放键。数组是插入顺序，与 PG 的 seq
+    // 同序，Grab 时刻相同时按下标大的（后 Grab 的）打平，两个实现一致。
     const ids = new Set(workerIds);
+    const orgSet = new Set(orgIds);
     const latest = new Map<
       string,
       { jobId: string; title: string; grabbedAt: Date }
@@ -443,10 +447,21 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
     for (let index = 0; index < this.assignments.length; index += 1) {
       const assignment = this.assignments[index];
       if (
-        assignment.requesterId !== ownerId ||
         assignment.abandonedAt !== undefined ||
         !ids.has(assignment.workerId)
       ) {
+        continue;
+      }
+      const job = this.jobs.get(assignment.jobId);
+      if (job === undefined) {
+        continue;
+      }
+      const isPersonal = assignment.requesterId === ownerId;
+      const isOrgPublishedByOwner =
+        !isPersonal &&
+        orgSet.has(assignment.requesterId) &&
+        job.publishedBy === ownerId;
+      if (!isPersonal && !isOrgPublishedByOwner) {
         continue;
       }
       const current = latest.get(assignment.workerId);
@@ -454,10 +469,6 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
         current !== undefined &&
         current.grabbedAt.getTime() > assignment.grabbedAt.getTime()
       ) {
-        continue;
-      }
-      const job = this.jobs.get(assignment.jobId);
-      if (job === undefined) {
         continue;
       }
       latest.set(assignment.workerId, {
