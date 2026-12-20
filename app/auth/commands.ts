@@ -66,7 +66,8 @@
 //   listRecoveries / writeOffRecovery / collectRecovery /
 //   markRecoveryCollecting（#1025，Recovery 处理，ADR 0012）/
 //   listRegistrableRefundEntries / registerExternalRefund（#2134，
-//   网关外退款登记，ADR 0018）——这些资金命令只有
+//   网关外退款登记，ADR 0018）/ voidGatewayRefund（#2345，作废
+//   failed / canceled 的网关退款）——这些资金命令只有
 //   财务权限能调，普通运营（含未设权限）和其他角色一律 403，
 //   advanceToNow 两种 Operator 权限都能调（ADR 0006，
 //   operator_permission 列见 #216）；getJob / listOpenJobs /
@@ -818,6 +819,18 @@ export interface Commands {
      * 解释——core 只认布尔 true，其他值一律按未确认拒绝。
      */
     acceptShortfall: boolean,
+  ): Promise<void>;
+  /**
+   * 网关退款作废（#2345，#2276 拆 4/5，ADR 0006）：只有财务 Operator
+   * 能调（denyIfNotFinance），操作者取会话用户、不从参数拿。core 校验
+   * 退款号属于该分录、最新事件 failed / canceled、满 24 小时，抛的
+   * GatewayRefundVoidError 原样抛给调用方，拒绝时不写库。
+   */
+  voidGatewayRefund(
+    jobId: unknown,
+    ledgerEntryId: unknown,
+    refundId: unknown,
+    reason: unknown,
   ): Promise<void>;
   /**
    * Ban 处理（#1938，GLOSSARY「Ban」，ADR 0006）：普通运营与财务都能调。
@@ -2087,6 +2100,19 @@ export function commandsFor(
         reason,
         operatorId: user.id,
         acceptShortfall,
+      });
+    },
+    async voidGatewayRefund(jobId, ledgerEntryId, refundId, reason) {
+      // 财务专属（#2345，ADR 0006）：作废会让派发规则重新退款，是资金
+      // 操作；先挡角色 / 权限再进 core（403 不 return，恶意输入到不了
+      // core），操作者取会话用户。
+      denyIfNotFinance();
+      return marketplace.voidGatewayRefund({
+        jobId,
+        ledgerEntryId,
+        refundId,
+        reason,
+        operatorId: user.id,
       });
     },
     async banWorker(workerId, input) {

@@ -1153,6 +1153,98 @@ describe("refundDispatchRule 封顶到 PaymentIntent 可退余额（决定 1B，
     expect(refundCalls).toHaveBeenCalledTimes(1);
   });
 
+  it("平台退款收到 failed 事件、满 24 小时后作废（#2345）：下一轮给这条分录按原路径发起新退款并落新行（网关幂等键已过期），再下一轮不再退款；网关退款调用合计恰好两次，refunded 只算新的那一笔", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const refundCalls = vi.spyOn(payments, "refund");
+    const { job, intentId } = await publishPaid(marketplace, payments, "r1");
+    const entry = await appendRefundEntry(repo, job.id, "r1", 4_000);
+
+    // 第一轮派发：InMemory 的 recordGatewayRefund 不传 createdAt 时取
+    // new Date()（PG 同样取应用时刻），把系统时间对齐到替身时钟，24 小时
+    // 窗口才从这一轮起算
+    clock.advance(3_600_000);
+    const issuedAt = clock.now();
+    vi.useFakeTimers({ toFake: ["Date"], now: issuedAt });
+    try {
+      await marketplace.advanceToNow();
+    } finally {
+      vi.useRealTimers();
+    }
+    const [firstRecord] = await repo.listGatewayRefunds();
+    expect(firstRecord).toMatchObject({
+      ledgerEntryId: entry.id,
+      amount: 4_000,
+      createdAt: issuedAt,
+    });
+    const failedReference = firstRecord!.reference;
+
+    payments.failRefund(failedReference);
+    await repo.recordGatewayRefundEvent({
+      refundId: failedReference,
+      paymentIntentId: intentId,
+      amount: 4_000,
+      origin: "platform",
+      status: "failed",
+      at: clock.now(),
+    });
+
+    // 作废之前：失败的那笔仍占着这条分录，不重发
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(refundCalls).toHaveBeenCalledTimes(1);
+
+    // 满 24 小时作废；Stripe 的幂等键此时已过期
+    clock.set(new Date(issuedAt.getTime() + 24 * 3_600_000));
+    await marketplace.voidGatewayRefund({
+      jobId: job.id,
+      ledgerEntryId: entry.id,
+      refundId: failedReference,
+      reason: "Refund failed on Stripe",
+      operatorId: "op-finance",
+    });
+    payments.expireIdempotencyKeys();
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect(refundCalls).toHaveBeenCalledTimes(2);
+    expect(refundCalls.mock.calls[1]?.[0]).toMatchObject({
+      paymentIntentId: intentId,
+      amount: 4_000,
+      idempotencyKey: entry.id,
+    });
+    const records = await repo.listGatewayRefunds();
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      ledgerEntryId: entry.id,
+      amount: 4_000,
+    });
+    expect(records[0]!.reference).not.toBe(failedReference);
+    expect(payments.refunds.map((refund) => refund.reference)).toEqual([
+      failedReference,
+      records[0]!.reference,
+    ]);
+
+    // 再下一轮：分录已有新的未作废行，不再调网关
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(refundCalls).toHaveBeenCalledTimes(2);
+
+    // 失败并作废的旧退款不算已退：refunded 只是新的那一笔
+    const sources = (await repo.getJobFundingSources([job.id])).get(job.id)!;
+    expect(sources).toHaveLength(1);
+    expect(sources[0]).toMatchObject({
+      paymentIntentId: intentId,
+      refunded: 4_000,
+    });
+    // 跨过 Job 的时间窗口后到期规则会打自己的日志（与本用例无关）；退款
+    // 派发不应告警
+    expect(
+      error.mock.calls.filter(([message]) => String(message).includes("refund")),
+    ).toEqual([]);
+  });
+
   it("可退余额为 0（上一轮已经全额退回）：不调网关、不写 gateway_refunds，只写 refundedAmount 为 0 的差额记录并告警一次；下一轮不再派发", async () => {
     const { clock, repo, payments, marketplace } = await setup();
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
