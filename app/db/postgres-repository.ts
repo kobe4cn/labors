@@ -1,4 +1,5 @@
 import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
+import { unionAll } from "drizzle-orm/pg-core";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
@@ -76,6 +77,7 @@ import type {
   User,
   UserRole,
   Variation,
+  VoidableGatewayRefund,
   WorkerBankAccount,
   WorkerBankAccountForPayout,
   WorkerBankAccountInput,
@@ -2012,7 +2014,13 @@ export class PostgresRepository implements Repository {
       this.db
         .select()
         .from(schema.gatewayRefundParts)
-        .where(inArray(schema.gatewayRefundParts.jobId, plausible)),
+        .where(
+          and(
+            inArray(schema.gatewayRefundParts.jobId, plausible),
+            // 已作废的 part 不算已退（#2343）：钱会随重新派发再退一次
+            isNull(schema.gatewayRefundParts.voidedAt),
+          ),
+        ),
       // 这些 Job 的资金来源 PI 上的退款事件（#2129）。退款号是否落过库
       // 在同一条 SQL 里用 EXISTS 全表判断（reference 不按 Job 筛），与
       // 派发规则、内存 fake 同口径；PI 范围用子查询圈定，不先查来源再查
@@ -2026,7 +2034,7 @@ export class PostgresRepository implements Repository {
           status: schema.gatewayRefundEvents.status,
           // 落库的判断不含已作废的退款（#2342）：作废行的退款号不在
           // 集合里，它的 failed 事件不再扣回金额（口径见 refund-ledger.ts）
-          recorded: sql<boolean>`(exists (select 1 from ${schema.gatewayRefunds} where ${schema.gatewayRefunds.reference} = ${schema.gatewayRefundEvents.refundId} and ${schema.gatewayRefunds.voidedAt} is null) or exists (select 1 from ${schema.gatewayRefundParts} where ${schema.gatewayRefundParts.reference} = ${schema.gatewayRefundEvents.refundId}))`,
+          recorded: sql<boolean>`(exists (select 1 from ${schema.gatewayRefunds} where ${schema.gatewayRefunds.reference} = ${schema.gatewayRefundEvents.refundId} and ${schema.gatewayRefunds.voidedAt} is null) or exists (select 1 from ${schema.gatewayRefundParts} where ${schema.gatewayRefundParts.reference} = ${schema.gatewayRefundEvents.refundId} and ${schema.gatewayRefundParts.voidedAt} is null))`,
         })
         .from(schema.gatewayRefundEvents)
         .where(
@@ -2596,6 +2604,7 @@ export class PostgresRepository implements Repository {
   async listLatestJobsForWorkers(
     ownerId: string,
     workerIds: readonly string[],
+    orgIds: readonly string[] = [],
   ): Promise<Map<string, { jobId: string; title: string; grabbedAt: Date }>> {
     const result = new Map<
       string,
@@ -2612,11 +2621,18 @@ export class PostgresRepository implements Repository {
     if (ids.length === 0) {
       return result;
     }
+    // orgIds 也先滤掉形状不合法的（#325，#2263）；滤完为空时不拼
+    // Organization 分支（inArray 空数组生成不了合法的 IN 列表），只按
+    // 个人 Job 查。
+    const orgs = orgIds.filter(isValidOrgId);
     // 一条查询（#1101：名单页一次取齐，查库次数不随 Worker 或 Job 数量
     // 增长）：DISTINCT ON (worker_id) 每位 Worker 留一条，排序 grabbed_at
     // 倒序、seq 倒序打平（seq 与写入顺序同序，即后 Grab 的赢）；只认
-    // requester_id 是这位 owner 且 abandoned_at IS NULL 的 Assignment，
-    // 放弃的那条必须排除（否则按 jobId 撤销标记会撤到别的 Worker）。
+    // abandoned_at IS NULL 且归属这位 owner 的 Assignment（口径同端口
+    // 注释）：个人 Job（requester_id 是这位 owner），或本人发布的
+    // Organization Job（#2263：requester_id 在调用方传入的 orgIds 里且
+    // published_by 是这位 owner）。放弃的那条必须排除（否则按 jobId
+    // 撤销标记会撤到别的 Worker）。
     const rows = await this.db
       .selectDistinctOn([schema.assignments.workerId], {
         workerId: schema.assignments.workerId,
@@ -2628,9 +2644,17 @@ export class PostgresRepository implements Repository {
       .innerJoin(schema.jobs, eq(schema.assignments.jobId, schema.jobs.id))
       .where(
         and(
-          eq(schema.assignments.requesterId, ownerId),
           isNull(schema.assignments.abandonedAt),
           inArray(schema.assignments.workerId, ids),
+          orgs.length > 0
+            ? or(
+                eq(schema.assignments.requesterId, ownerId),
+                and(
+                  inArray(schema.assignments.requesterId, orgs),
+                  eq(schema.jobs.publishedBy, ownerId),
+                ),
+              )
+            : eq(schema.assignments.requesterId, ownerId),
         ),
       )
       .orderBy(
@@ -2965,6 +2989,8 @@ export class PostgresRepository implements Repository {
     const partsFull = await this.db
       .select({ ledgerEntryId: schema.gatewayRefundParts.ledgerEntryId })
       .from(schema.gatewayRefundParts)
+      // 已作废的 part 不算已处理（#2343）：分录要回到待派发重新发
+      .where(isNull(schema.gatewayRefundParts.voidedAt))
       .innerJoin(
         schema.ledgerEntries,
         eq(schema.ledgerEntries.id, schema.gatewayRefundParts.ledgerEntryId),
@@ -3014,7 +3040,8 @@ export class PostgresRepository implements Repository {
           // 作废的行不算已处理（#2342）：分录回到待派发
           sql`not exists (select 1 from ${schema.gatewayRefunds} where ${schema.gatewayRefunds.ledgerEntryId} = ${entries.id} and ${schema.gatewayRefunds.voidedAt} is null)`,
           sql`not exists (select 1 from ${schema.gatewayRefundShortfalls} where ${schema.gatewayRefundShortfalls.ledgerEntryId} = ${entries.id})`,
-          sql`coalesce((select sum(${schema.gatewayRefundParts.amount}) from ${schema.gatewayRefundParts} where ${schema.gatewayRefundParts.ledgerEntryId} = ${entries.id}), 0) < ${entries.amount}`,
+          // 作废的 part 不算已退（#2343）：作废后合计不满额，分录回到待派发
+          sql`coalesce((select sum(${schema.gatewayRefundParts.amount}) from ${schema.gatewayRefundParts} where ${schema.gatewayRefundParts.ledgerEntryId} = ${entries.id} and ${schema.gatewayRefundParts.voidedAt} is null), 0) < ${entries.amount}`,
           sql`exists (select 1 from ${schema.jobPayments} where ${schema.jobPayments.jobId} = ${entries.jobId} and ${schema.jobPayments.paymentIntentId} is not null)`,
         ),
       )
@@ -3074,10 +3101,12 @@ export class PostgresRepository implements Repository {
   async voidGatewayRefund(input: GatewayRefundVoidInput): Promise<boolean> {
     // 作废与作废记录在同一个事务里（#2342）：条件 UPDATE 只命中该分录
     // 未作废、reference 等于传入退款号的那条（部分唯一索引保证未作废
-    // 行至多一条），影响行数为 1 才追加作废记录；命中 0 行（退款号不
-    // 匹配、已作废、本来就没发过）时两张表都不写、返回 false。并发
-    // 作废同一行：后到的 UPDATE 等锁、醒来后按已提交的新值重判条件，
-    // voided_at 已非空、命中 0 行，作废记录也只会有一条。
+    // 行至多一条），影响行数为 1 才追加作废记录；gateway_refunds 没有
+    // 匹配行时再找该分录未作废的 parts（#2343，Top-up 拆分路径），作废
+    // 记录的金额取 part 金额。两处都命中 0 行（退款号不匹配、已作废、
+    // 本来就没发过）时几张表都不写、返回 false。并发作废同一行：后到
+    // 的 UPDATE 等锁、醒来后按已提交的新值重判条件，voided_at 已非空、
+    // 命中 0 行，作废记录也只会有一条。
     try {
       return await this.db.transaction(async (tx) => {
         const voided = await tx
@@ -3094,16 +3123,53 @@ export class PostgresRepository implements Repository {
             amount: schema.gatewayRefunds.amount,
             createdAt: schema.gatewayRefunds.createdAt,
           });
-        if (voided.length !== 1) {
+        if (voided.length === 1) {
+          const record = voided[0]!;
+          await tx.insert(schema.gatewayRefundVoids).values({
+            id: crypto.randomUUID(),
+            ledgerEntryId: input.ledgerEntryId,
+            refundId: input.refundId,
+            amount: record.amount,
+            refundedAt: record.createdAt,
+            operatorId: input.operatorId,
+            reason: input.reason,
+            at: input.at,
+          });
+          return true;
+        }
+        // 拆分路径（Top-up）的退款号只落在 gateway_refund_parts：同一
+        // 事务里对 parts 做同样的条件 UPDATE，命中 1 行才写作废记录
+        const voidedParts = await tx
+          .update(schema.gatewayRefundParts)
+          .set({ voidedAt: input.at })
+          .where(
+            and(
+              eq(schema.gatewayRefundParts.ledgerEntryId, input.ledgerEntryId),
+              eq(schema.gatewayRefundParts.reference, input.refundId),
+              isNull(schema.gatewayRefundParts.voidedAt),
+            ),
+          )
+          .returning({
+            amount: schema.gatewayRefundParts.amount,
+            createdAt: schema.gatewayRefundParts.createdAt,
+          });
+        if (voidedParts.length === 0) {
           return false;
         }
-        const record = voided[0]!;
+        // 同一分录多条未作废 part 共用一个退款号是数据异常（#2359 代理
+        // 验收补充）：抛错让事务回滚，不能改了 voided_at 却不写作废记录
+        if (voidedParts.length > 1) {
+          throw new Error(
+            "voidGatewayRefund: multiple active gateway_refund_parts share this refund id",
+          );
+        }
+        const part = voidedParts[0]!;
         await tx.insert(schema.gatewayRefundVoids).values({
           id: crypto.randomUUID(),
           ledgerEntryId: input.ledgerEntryId,
           refundId: input.refundId,
-          amount: record.amount,
-          refundedAt: record.createdAt,
+          amount: part.amount,
+          refundedAt: part.createdAt,
           operatorId: input.operatorId,
           reason: input.reason,
           at: input.at,
@@ -3195,8 +3261,10 @@ export class PostgresRepository implements Repository {
     record: GatewayRefundPartRecord,
   ): Promise<GatewayRefundPartRecord> {
     // 同一 (ledgerEntryId, paymentIntentId) 重复落记录幂等：保留第一次
-    // 的记录，返回已落的那条（对齐内存 fake 的 Map 写入语义）。竞态下
-    // onConflictDoNothing 只返回空数组，再按两列查出已有那条
+    // 的记录，返回已落的那条（对齐内存 fake 的 Map 写入语义）。冲突
+    // 目标只算未作废行（ON CONFLICT 的 where 必须复现部分唯一索引的
+    // 谓词，#2343），作废后同一组键写出的是一条新记录。竞态下
+    // onConflictDoNothing 只返回空数组，再按两列查出未作废的那条
     const rows = await this.db
       .insert(schema.gatewayRefundParts)
       .values({
@@ -3212,6 +3280,7 @@ export class PostgresRepository implements Repository {
           schema.gatewayRefundParts.ledgerEntryId,
           schema.gatewayRefundParts.paymentIntentId,
         ],
+        where: sql`voided_at is null`,
       })
       .returning();
     if (rows.length > 0) {
@@ -3230,6 +3299,9 @@ export class PostgresRepository implements Repository {
             schema.gatewayRefundParts.paymentIntentId,
             record.paymentIntentId,
           ),
+          // 兜底只找未作废的行（#2343）：查到的是作废行时新插入一定
+          // 成功过，走不到这里
+          isNull(schema.gatewayRefundParts.voidedAt),
         ),
       );
     if (existing.length === 0) {
@@ -3249,17 +3321,78 @@ export class PostgresRepository implements Repository {
     if (plausible.length === 0) {
       return [];
     }
-    // 一条查询（#1101 查库次数约定）；顺序不是契约的一部分
+    // 一条查询（#1101 查库次数约定）；顺序不是契约的一部分。已作废的
+    // part 不返回（#2343），同 gateway_refunds 的 listGatewayRefunds
     const rows = await this.db
       .select()
       .from(schema.gatewayRefundParts)
-      .where(inArray(schema.gatewayRefundParts.jobId, plausible))
+      .where(
+        and(
+          inArray(schema.gatewayRefundParts.jobId, plausible),
+          isNull(schema.gatewayRefundParts.voidedAt),
+        ),
+      )
       .orderBy(
         asc(schema.gatewayRefundParts.createdAt),
         asc(schema.gatewayRefundParts.ledgerEntryId),
         asc(schema.gatewayRefundParts.paymentIntentId),
       );
     return rows.map(gatewayRefundPartFromRow);
+  }
+
+  async listVoidableGatewayRefunds(
+    jobId: string,
+  ): Promise<VoidableGatewayRefund[]> {
+    // 非法形状的 id 按查无处理、不发 SQL（含 NUL 的串会让 PG 抛 500）
+    if (!isPlausibleId(jobId)) {
+      return [];
+    }
+    // 一条 SQL（#1101）：refunds 与 parts 两路 UNION ALL，均按 job_id
+    // 过滤、均跳过已作废的行（#2343），各自按退款号 LEFT JOIN
+    // gateway_refund_events（refund_id 是主键、一个退款号只有一行，存
+    // 的就是最新状态，不用 LATERAL）取状态，没有事件时为 null。
+    // 顺序不是契约的一部分。
+    const events = schema.gatewayRefundEvents;
+    const refunds = this.db
+      .select({
+        ledgerEntryId: schema.gatewayRefunds.ledgerEntryId,
+        refundId: schema.gatewayRefunds.reference,
+        amount: schema.gatewayRefunds.amount,
+        createdAt: schema.gatewayRefunds.createdAt,
+        status: events.status,
+      })
+      .from(schema.gatewayRefunds)
+      .leftJoin(events, eq(events.refundId, schema.gatewayRefunds.reference))
+      .where(
+        and(
+          eq(schema.gatewayRefunds.jobId, jobId),
+          isNull(schema.gatewayRefunds.voidedAt),
+        ),
+      );
+    const parts = this.db
+      .select({
+        ledgerEntryId: schema.gatewayRefundParts.ledgerEntryId,
+        refundId: schema.gatewayRefundParts.reference,
+        amount: schema.gatewayRefundParts.amount,
+        createdAt: schema.gatewayRefundParts.createdAt,
+        status: events.status,
+      })
+      .from(schema.gatewayRefundParts)
+      .leftJoin(events, eq(events.refundId, schema.gatewayRefundParts.reference))
+      .where(
+        and(
+          eq(schema.gatewayRefundParts.jobId, jobId),
+          isNull(schema.gatewayRefundParts.voidedAt),
+        ),
+      );
+    const rows = await unionAll(refunds, parts);
+    return rows.map((row) => ({
+      ledgerEntryId: row.ledgerEntryId,
+      refundId: row.refundId,
+      amount: row.amount,
+      createdAt: row.createdAt,
+      status: row.status,
+    }));
   }
 
   async recordGatewayRefundEvent(
@@ -3381,6 +3514,7 @@ export class PostgresRepository implements Repository {
           union all
           select 1 from ${schema.gatewayRefundParts}
             where ${schema.gatewayRefundParts.ledgerEntryId} = ${input.ledgerEntryId}
+              and ${schema.gatewayRefundParts.voidedAt} is null
           limit 1
         `);
         if (recorded.rows.length > 0) {
@@ -3483,6 +3617,7 @@ export class PostgresRepository implements Repository {
           select 1 from ${schema.gatewayRefundParts}
             where ${schema.gatewayRefundParts.ledgerEntryId} = ${input.ledgerEntryId}
               and ${schema.gatewayRefundParts.paymentIntentId} = ${input.paymentIntentId}
+              and ${schema.gatewayRefundParts.voidedAt} is null
           limit 1
         `);
         if (recorded.rows.length > 0) {
@@ -3504,7 +3639,14 @@ export class PostgresRepository implements Repository {
             })
             .from(schema.gatewayRefundParts)
             .where(
-              eq(schema.gatewayRefundParts.ledgerEntryId, input.ledgerEntryId),
+              and(
+                eq(
+                  schema.gatewayRefundParts.ledgerEntryId,
+                  input.ledgerEntryId,
+                ),
+                // 作废的 part 不占已退金额（#2343）：作废后还能拆到这笔 PI
+                isNull(schema.gatewayRefundParts.voidedAt),
+              ),
             );
           if (
             (partsSoFar[0]?.total ?? 0) + input.amount >
@@ -3543,11 +3685,11 @@ export class PostgresRepository implements Repository {
       ) {
         return { ok: false, reason: "duplicateRefundId" };
       }
-      // 复合主键没起名，drizzle 生成的约束名是「表_列_列_pk」（0078 迁移）。
+      // 复合主键已换成部分唯一索引（0086 迁移，#2343），冲突映射跟上
       if (
         isUniqueViolationOn(
           error,
-          "gateway_refund_parts_ledger_entry_id_payment_intent_id_pk",
+          "gateway_refund_parts_active_unique",
         )
       ) {
         return { ok: false, reason: "alreadyRecorded" };
@@ -3592,6 +3734,7 @@ export class PostgresRepository implements Repository {
     const partsTotal = sql<number>`coalesce((
       select sum(${schema.gatewayRefundParts.amount}) from ${schema.gatewayRefundParts}
       where ${schema.gatewayRefundParts.ledgerEntryId} = ${outerId}
+        and ${schema.gatewayRefundParts.voidedAt} is null
     ), 0)::int`;
     const rows = await this.db
       .select({
@@ -3612,7 +3755,8 @@ export class PostgresRepository implements Repository {
           // 作废的行不算已处理（#2342）：分录回到可登记的候选里
           sql`not exists (select 1 from ${schema.gatewayRefunds} where ${schema.gatewayRefunds.ledgerEntryId} = ${entries.id} and ${schema.gatewayRefunds.voidedAt} is null)`,
           sql`not exists (select 1 from ${schema.gatewayRefundShortfalls} where ${schema.gatewayRefundShortfalls.ledgerEntryId} = ${entries.id})`,
-          sql`((${splitPath} and ${partsTotal} < ${entries.amount}) or (not ${splitPath} and not exists (select 1 from ${schema.gatewayRefundParts} where ${schema.gatewayRefundParts.ledgerEntryId} = ${entries.id})))`,
+          // 作废的 part 不算已登记（#2343）：作废后分录回到可登记的候选
+          sql`((${splitPath} and ${partsTotal} < ${entries.amount}) or (not ${splitPath} and not exists (select 1 from ${schema.gatewayRefundParts} where ${schema.gatewayRefundParts.ledgerEntryId} = ${entries.id} and ${schema.gatewayRefundParts.voidedAt} is null)))`,
         ),
       )
       .orderBy(entries.seq);

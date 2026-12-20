@@ -20,6 +20,7 @@ import type {
   GatewayRefundStatus,
   GatewayRefundVoidInput,
   LedgerRepository,
+  VoidableGatewayRefund,
 } from "../../ports";
 import type { Cents } from "../../money";
 import type { NewRecoveryAction, RecoveryAction } from "../../recovery-actions";
@@ -242,20 +243,51 @@ export class InMemoryLedgerStore
   }
 
   async voidGatewayRefund(input: GatewayRefundVoidInput): Promise<boolean> {
-    // 口径与 PG 一致：只作废该分录的未作废行，且 reference 必须是传入
-    // 的退款号；作废行已移出 Map（等于 voided_at 非空），查无即已作废
-    // 或本来就没发过。两处一起写（方法体同步，对齐 PG 的同一个事务）
+    // 口径与 PG 一致：先在该分录的未作废 gateway_refunds 行里找
+    // reference 匹配的；没有再找该分录未作废的 parts（#2343，Top-up
+    // 拆分路径），作废记录的金额取 part 金额。作废行移出 Map（等于
+    // voided_at 非空），两处都查无即退款号不匹配、已作废或本来就没
+    // 发过。几处一起写（方法体同步，对齐 PG 的同一个事务）
     const record = this.gatewayRefunds.get(input.ledgerEntryId);
-    if (record === undefined || record.reference !== input.refundId) {
+    if (record !== undefined && record.reference === input.refundId) {
+      this.gatewayRefunds.delete(input.ledgerEntryId);
+      this.voidedGatewayRefunds.push(record);
+      this.gatewayRefundVoids.push({
+        ...input,
+        id: crypto.randomUUID(),
+        amount: record.amount,
+        refundedAt: record.createdAt ?? new Date(),
+      });
+      return true;
+    }
+    const partKeys = [...this.gatewayRefundParts.entries()]
+      .filter(
+        ([, part]) =>
+          part.ledgerEntryId === input.ledgerEntryId &&
+          part.reference === input.refundId,
+      )
+      .map(([key]) => key);
+    if (partKeys.length === 0) {
       return false;
     }
-    this.gatewayRefunds.delete(input.ledgerEntryId);
-    this.voidedGatewayRefunds.push(record);
+    // 同一分录多条未作废 part 共用一个退款号是数据异常（#2359 代理验收
+    // 补充）：口径同 PG——抛错、什么都不动，不挑一条作废
+    if (partKeys.length > 1) {
+      throw new Error(
+        "voidGatewayRefund: multiple active gateway_refund_parts share this refund id",
+      );
+    }
+    const partKey = partKeys[0]!;
+    const part = this.gatewayRefundParts.get(partKey)!;
+    // 必须先从 Map 移除再进作废数组（#2343）：同一键（分录 + PI）作废
+    // 后还能写进新 part，留在 Map 里会被当成幂等的旧行返回
+    this.gatewayRefundParts.delete(partKey);
+    this.voidedGatewayRefundParts.push(part);
     this.gatewayRefundVoids.push({
       ...input,
       id: crypto.randomUUID(),
-      amount: record.amount,
-      refundedAt: record.createdAt ?? new Date(),
+      amount: part.amount,
+      refundedAt: part.createdAt,
     });
     return true;
   }
@@ -305,6 +337,17 @@ export class InMemoryLedgerStore
     GatewayRefundPartRecord
   >();
 
+  /**
+   * 已作废的退款拆分（gateway_refund_parts 里 voided_at 非空的行，
+   * #2343）。行不删（#2096 Q3=C）：PG 里留在表上、读路径按 voided_at
+   * 跳过，内存版对应地从 Map 移到这里，读 gatewayRefundParts 的地方
+   * （包括继承链上层的 listPendingRefundEntries / listRegistrableRefund
+   * Entries / getJobFundingSources / hasGatewayRecord）就自动跳过作废行，
+   * 不用各改一遍。退款号是否「已用过」的判断仍要算上它（同
+   * voidedGatewayRefunds）。
+   */
+  protected readonly voidedGatewayRefundParts: GatewayRefundPartRecord[] = [];
+
   async recordGatewayRefundPart(
     record: GatewayRefundPartRecord,
   ): Promise<GatewayRefundPartRecord> {
@@ -330,6 +373,38 @@ export class InMemoryLedgerStore
     return [...this.gatewayRefundParts.values()].filter((record) =>
       ids.has(record.jobId),
     );
+  }
+
+  async listVoidableGatewayRefunds(
+    jobId: string,
+  ): Promise<VoidableGatewayRefund[]> {
+    // 与 PG 同语义：非法形状的 id 按查无处理。gatewayRefunds /
+    // gatewayRefundParts 两个 Map 里都只有未作废的行（作废行移到了
+    // voidedGatewayRefunds / voidedGatewayRefundParts），状态取退款号的
+    // 事件（gateway_refund_events 的 key 就是退款号），没有事件为 null。
+    // 顺序不是契约的一部分。
+    if (!isPlausibleId(jobId)) {
+      return [];
+    }
+    const statusOf = (refundId: string): GatewayRefundStatus | null =>
+      this.gatewayRefundEvents.get(refundId)?.status ?? null;
+    const toVoidable = (
+      record: GatewayRefundRecord | GatewayRefundPartRecord,
+    ): VoidableGatewayRefund => ({
+      ledgerEntryId: record.ledgerEntryId,
+      refundId: record.reference,
+      amount: record.amount,
+      // PG 列 NOT NULL；GatewayRefundRecord 的 createdAt 类型上可省
+      // （写入时补），兜底取写入当时，同 voidGatewayRefund 的作废记录
+      createdAt: record.createdAt ?? new Date(),
+      status: statusOf(record.reference),
+    });
+    return [
+      ...[...this.gatewayRefunds.values()],
+      ...[...this.gatewayRefundParts.values()],
+    ]
+      .filter((record) => record.jobId === jobId)
+      .map(toVoidable);
   }
 
   /** 退款事件（gateway_refund_events 的内存版，#1996），key 是退款号。 */
@@ -419,8 +494,12 @@ export class InMemoryLedgerStore
       this.voidedGatewayRefunds.some(
         (record) => record.reference === input.refundId,
       ) ||
-      // 拆分路径（Top-up）的退款号只落在 gateway_refund_parts
+      // 拆分路径（Top-up）的退款号只落在 gateway_refund_parts；已作废
+      // 的 part 也算发到过网关（#2343），不能当作新的手工退款再登记
       [...this.gatewayRefundParts.values()].some(
+        (part) => part.reference === input.refundId,
+      ) ||
+      this.voidedGatewayRefundParts.some(
         (part) => part.reference === input.refundId,
       );
     if (refundIdTaken) {
@@ -469,6 +548,9 @@ export class InMemoryLedgerStore
         (record) => record.reference === input.refundId,
       ) ||
       [...this.gatewayRefundParts.values()].some(
+        (part) => part.reference === input.refundId,
+      ) ||
+      this.voidedGatewayRefundParts.some(
         (part) => part.reference === input.refundId,
       );
     if (refundIdTaken) {
