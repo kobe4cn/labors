@@ -935,7 +935,7 @@ export const gatewayRefundVoids = pgTable("gateway_refund_voids", {
   ledgerEntryId: text("ledger_entry_id")
     .notNull()
     .references(() => ledgerEntries.id),
-  /** 被作废的那笔退款号（gateway_refunds 的 reference）。 */
+  /** 被作废的那笔退款号（原路径是 gateway_refunds 的 reference，拆分路径是 gateway_refund_parts 的 reference）。 */
   refundId: text("refund_id").notNull(),
   /** 被作废的退款金额（含 Service Fee，与 gateway_refunds 口径一致）。 */
   amount: cents("amount"),

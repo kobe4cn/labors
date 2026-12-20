@@ -8856,12 +8856,25 @@ export function repositoryContract(
         // 原路径（gateway_refunds）
         const entryA = await refundEntry("job-vref-a");
         await repo.recordGatewayRefund(
-          refundRow(entryA, "job-vref-a", "pi_vref_a", "re_vref_a", OLD_RECORDED_AT),
+          refundRow(
+            entryA,
+            "job-vref-a",
+            "pi_vref_a",
+            "re_vref_a",
+            OLD_RECORDED_AT,
+          ),
         );
         // 拆分路径（gateway_refund_parts）
         const entryB = await refundEntry("job-vref-b", 5_000);
         await repo.recordGatewayRefundPart(
-          refundRow(entryB, "job-vref-b", "pi_vref_b", "re_vref_b", OLD_RECORDED_AT, 5_000),
+          refundRow(
+            entryB,
+            "job-vref-b",
+            "pi_vref_b",
+            "re_vref_b",
+            OLD_RECORDED_AT,
+            5_000,
+          ),
         );
 
         expect(
@@ -8881,33 +8894,45 @@ export function repositoryContract(
           ]),
         );
         // 只查一条分录时，另一条分录的作废号不能混进来
-        expect(await repo.listGatewayRefundVoidedReferences([entryA.id])).toEqual(
-          new Map([[entryA.id, new Set(["re_vref_a"])]]),
-        );
-        expect(await repo.listGatewayRefundVoidedReferences([entryB.id])).toEqual(
-          new Map([[entryB.id, new Set(["re_vref_b"])]]),
-        );
+        expect(
+          await repo.listGatewayRefundVoidedReferences([entryA.id]),
+        ).toEqual(new Map([[entryA.id, new Set(["re_vref_a"])]]));
+        expect(
+          await repo.listGatewayRefundVoidedReferences([entryB.id]),
+        ).toEqual(new Map([[entryB.id, new Set(["re_vref_b"])]]));
       });
 
-      it("同一分录作废两次（作废→重派→再作废）：两条退款号都在集合里，作废前的未作废行不算", async () => {
+      it("同一分录作废两次（作废→重派→再作废）：两条退款号都在集合里", async () => {
         const entry = await refundEntry("job-vref-twice");
         await repo.recordGatewayRefund(
-          refundRow(entry, "job-vref-twice", "pi_vref_twice", "re_vref_t1", OLD_RECORDED_AT),
+          refundRow(
+            entry,
+            "job-vref-twice",
+            "pi_vref_twice",
+            "re_vref_t1",
+            OLD_RECORDED_AT,
+          ),
         );
         expect(
           await repo.voidGatewayRefund(voidInput(entry.id, "re_vref_t1")),
         ).toBe(true);
         // 重派后同一分录发出新退款号、再次作废
         await repo.recordGatewayRefund(
-          refundRow(entry, "job-vref-twice", "pi_vref_twice", "re_vref_t2", VOID_AT),
+          refundRow(
+            entry,
+            "job-vref-twice",
+            "pi_vref_twice",
+            "re_vref_t2",
+            VOID_AT,
+          ),
         );
         expect(
           await repo.voidGatewayRefund(voidInput(entry.id, "re_vref_t2")),
         ).toBe(true);
 
-        expect(await repo.listGatewayRefundVoidedReferences([entry.id])).toEqual(
-          new Map([[entry.id, new Set(["re_vref_t1", "re_vref_t2"])]]),
-        );
+        expect(
+          await repo.listGatewayRefundVoidedReferences([entry.id]),
+        ).toEqual(new Map([[entry.id, new Set(["re_vref_t1", "re_vref_t2"])]]));
       });
 
       it("空列表返回空 Map；不存在的分录 id 不报错也不进结果；未作废的分录不进结果", async () => {
@@ -8918,7 +8943,13 @@ export function repositoryContract(
         // 未作废的分录：列表里有它也拿不到作废号（没有作废记录）
         const liveEntry = await refundEntry("job-vref-live");
         await repo.recordGatewayRefund(
-          refundRow(liveEntry, "job-vref-live", "pi_vref_live", "re_vref_live", OLD_RECORDED_AT),
+          refundRow(
+            liveEntry,
+            "job-vref-live",
+            "pi_vref_live",
+            "re_vref_live",
+            OLD_RECORDED_AT,
+          ),
         );
         expect(
           await repo.listGatewayRefundVoidedReferences([
@@ -8942,7 +8973,13 @@ export function repositoryContract(
       it("列表里的非法形状 id（控制字符、斜杠、非 ASCII 近形字符）按查无处理，不抛错、不影响合法 id 的结果", async () => {
         const entry = await refundEntry("job-vref-dirty");
         await repo.recordGatewayRefund(
-          refundRow(entry, "job-vref-dirty", "pi_vref_dirty", "re_vref_dirty", OLD_RECORDED_AT),
+          refundRow(
+            entry,
+            "job-vref-dirty",
+            "pi_vref_dirty",
+            "re_vref_dirty",
+            OLD_RECORDED_AT,
+          ),
         );
         expect(
           await repo.voidGatewayRefund(voidInput(entry.id, "re_vref_dirty")),
