@@ -1159,11 +1159,12 @@ Stripe，原路退回该 Job 的 PaymentIntent（ADR 0010）。七条 `refund �
     两张表里已记录、后来失败或被取消的退款。失败的那笔回到可退余额，
     但它那条分录**不会自动重发**，见 ops-alert 的
     [「告警 `[ops-alert] refund-failed`」](#告警-ops-alert-refund-failed)。
-- **分录有了记录就不再派发**：`gateway_refunds`（已退）和
-  `gateway_refund_shortfalls`（退不出去的差额，终止状态）都以分录 id 为
-  主键，分录出现在其中任何一张里，规则就跳过、不再打日志。
-  `gateway_refund_parts` 以（分录 id + PaymentIntent id）为主键：同一条
-  分录的 parts 合计大于等于分录金额才算整条已处理；只拆了一部分的，下一
+- **分录有了记录就不再派发**：`gateway_refunds`（已退）每条分录最多一行
+  未作废的记录（`voided_at IS NULL` 上的部分唯一索引，作废行不算），
+  `gateway_refund_shortfalls`（退不出去的差额，终止状态）以分录 id 为
+  主键，分录有未作废的退款或有差额记录，规则就跳过、不再打日志。
+  `gateway_refund_parts` 每个（分录 id + PaymentIntent id）最多一行未作废
+  的记录：同一条分录未作废 parts 的合计大于等于分录金额才算整条已处理；只拆了一部分的，下一
   轮会接着拆没退过的来源。三张表都没有页面入口，要看记录只能查库。
 - **日志不带金额**：只有分录 id、Job id、PaymentIntent id（下文记作
   entry、job、paymentIntent），错误只写错误名（`error.name`）。Stripe SDK

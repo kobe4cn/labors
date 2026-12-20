@@ -9,8 +9,8 @@
 // listPendingRefundEntries（#1014）的形状条件同一口径：job_id 非空、
 // to_account 以 REQUESTER: 开头、
 // from_account 以 SECURED: 开头或等于 FEE。restore-check 与派发规则还会
-// 排除已处理过的分录（gateway_refunds / shortfalls 有行，#2087 起 parts
-// 合计满额也算已处理）。补录以 Stripe 退款为准，补的是前两张表缺的行；
+// 排除已处理过的分录（gateway_refunds 有未作废行或 shortfalls 有行，#2087
+// 起未作废 parts 合计满额也算已处理；作废行不算，#2344）。补录以 Stripe 退款为准，补的是前两张表缺的行；
 // 走按资金来源拆的路径（#2087）的分录直接拒绝——已有 gateway_refund_parts，
 // 或分录产生前这单已有生效的 Top-up（第一笔就没落下记录时还没有
 // parts）：每笔退款落在自己的 PaymentIntent 上，补录只能写首次付款的
@@ -19,7 +19,7 @@
 // 人工处理见 runbook「refund succeeded but record failed」。
 // 校验全部在事务里、写之前逐
 // 项做，任一不满足返回拒绝原因并回滚。写语句用普通 INSERT（不带
-// ON CONFLICT DO NOTHING）：主键撞上说明补录前后有并发写入（派发调度
+// ON CONFLICT DO NOTHING）：撞上未作废行的部分唯一索引说明补录前后有并发写入（派发调度
 // 已经起来了），静默跳过会让值班以为补成了，冲突要报出来。
 //
 // 接口取最小结构类型（query / release / connect / end，照 restore-check）：

@@ -14099,7 +14099,12 @@ describePg("backfillRefund：逐项校验与写入", () => {
 
     const result = await backfillRefund(
       pool,
-      { ledgerEntryId: "rb-e1", refundId: "re_test_after_void", amount: 11000, refundedAt: REFUND_AT },
+      {
+        ledgerEntryId: "rb-e1",
+        refundId: "re_test_after_void",
+        amount: 11000,
+        refundedAt: REFUND_AT,
+      },
       { confirm: true },
     );
 
@@ -14122,16 +14127,28 @@ describePg("backfillRefund：逐项校验与写入", () => {
 
     const result = await backfillRefund(
       pool,
-      { ledgerEntryId: "rb-e1", refundId: "re_test_after_part_void", amount: 11000, refundedAt: REFUND_AT },
+      {
+        ledgerEntryId: "rb-e1",
+        refundId: "re_test_after_part_void",
+        amount: 11000,
+        refundedAt: REFUND_AT,
+      },
       { confirm: true },
     );
 
     expect(result).toMatchObject({ ok: true, dryRun: false });
     expect(
-      (await pool.query("SELECT ledger_entry_id, reference FROM gateway_refunds")).rows,
-    ).toEqual([{ ledger_entry_id: "rb-e1", reference: "re_test_after_part_void" }]);
+      (
+        await pool.query(
+          "SELECT ledger_entry_id, reference FROM gateway_refunds",
+        )
+      ).rows,
+    ).toEqual([
+      { ledger_entry_id: "rb-e1", reference: "re_test_after_part_void" },
+    ]);
     expect(
-      (await pool.query("SELECT count(*)::int AS n FROM gateway_refund_parts")).rows[0].n,
+      (await pool.query("SELECT count(*)::int AS n FROM gateway_refund_parts"))
+        .rows[0].n,
     ).toBe(1);
   });
 
@@ -14156,7 +14173,12 @@ describePg("backfillRefund：逐项校验与写入", () => {
 
       const result = await backfillRefund(
         pool,
-        { ledgerEntryId: "rb-e1", refundId: "re_test_mixed", amount: 11000, refundedAt: REFUND_AT },
+        {
+          ledgerEntryId: "rb-e1",
+          refundId: "re_test_mixed",
+          amount: 11000,
+          refundedAt: REFUND_AT,
+        },
         { confirm: true },
       );
 
