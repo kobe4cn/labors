@@ -1323,6 +1323,54 @@ describe("refundDispatchRule 封顶到 PaymentIntent 可退余额（决定 1B，
     ).not.toContain(entry.id);
   });
 
+  it("重放已作废旧退款号不标 uncertain（#2389 代理验收补充）：同一 PaymentIntent 上后面的分录本轮照常派发、落记录", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { job, intentId } = await publishPaid(marketplace, payments, "r1");
+    const entry = await appendRefundEntry(repo, job.id, "r1", 4_000);
+
+    clock.advance(3_600_000);
+    const issuedAt = clock.now();
+    await marketplace.advanceToNow();
+    const [firstRecord] = await repo.listGatewayRefunds();
+    const failedReference = firstRecord!.reference;
+    payments.failRefund(failedReference);
+    await repo.recordGatewayRefundEvent({
+      refundId: failedReference,
+      paymentIntentId: intentId,
+      amount: 4_000,
+      origin: "platform",
+      status: "failed",
+      at: clock.now(),
+    });
+    clock.set(new Date(issuedAt.getTime() + 24 * 3_600_000));
+    await marketplace.voidGatewayRefund({
+      jobId: job.id,
+      ledgerEntryId: entry.id,
+      refundId: failedReference,
+      reason: "Refund failed on Stripe",
+      operatorId: "op-finance",
+    });
+    // 同一 PaymentIntent 上、排在被重放分录之后的另一条分录
+    const later = await appendRefundEntry(repo, job.id, "r1", 500, clock.now());
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    const records = await repo.listGatewayRefunds();
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      ledgerEntryId: later.id,
+      paymentIntentId: intentId,
+      amount: 500,
+    });
+    const pending = (await repo.listPendingRefundEntries(100)).map(
+      (item) => item.id,
+    );
+    expect(pending).toContain(entry.id);
+    expect(pending).not.toContain(later.id);
+  });
+
   it("可退余额为 0（上一轮已经全额退回）：不调网关、不写 gateway_refunds，只写 refundedAmount 为 0 的差额记录并告警一次；下一轮不再派发", async () => {
     const { clock, repo, payments, marketplace } = await setup();
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -3427,6 +3475,53 @@ describe("按资金来源拆退款（ADR 0018）", () => {
     expect(
       error.mock.calls.filter((call) => call[0] === alertLine),
     ).toHaveLength(1);
+  });
+
+  it("拆分路径重放已作废旧退款号不标 uncertain（#2389 代理验收补充）：同一 PaymentIntent 上后面的拆分分录本轮照常派发、落 part", async () => {
+    const {
+      clock,
+      repo,
+      payments,
+      marketplace,
+      job,
+      initialIntentId,
+      splitEntry,
+    } = await splitRefundThenFailInitialPart();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const failedPart = (await repo.listGatewayRefundParts([job.id])).find(
+      (part) => part.paymentIntentId === initialIntentId,
+    )!;
+    clock.set(new Date(failedPart.createdAt.getTime() + 24 * 3_600_000));
+    await marketplace.voidGatewayRefund({
+      jobId: job.id,
+      ledgerEntryId: splitEntry.id,
+      refundId: failedPart.reference,
+      reason: "Refund failed on Stripe",
+      operatorId: "op-finance",
+    });
+    // 同样走拆分（产生在 Top-up 生效之后）：Y 已退满，只能从首次付款退
+    const laterEntry = await appendRefundEntry(
+      repo,
+      job.id,
+      "r1",
+      500,
+      clock.now(),
+    );
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    const laterParts = (await repo.listGatewayRefundParts([job.id])).filter(
+      (part) => part.ledgerEntryId === laterEntry.id,
+    );
+    expect(
+      laterParts.map((part) => [part.paymentIntentId, part.amount]),
+    ).toEqual([[initialIntentId, 500]]);
+    const pending = (await repo.listPendingRefundEntries(100)).map(
+      (item) => item.id,
+    );
+    expect(pending).toContain(splitEntry.id);
+    expect(pending).not.toContain(laterEntry.id);
   });
 
   it("有 parts 的分录不再走原路径（防御）：来源集合里已经没有 Top-up 时也不调网关、不查付款记录（#2088）", async () => {
