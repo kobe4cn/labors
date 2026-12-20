@@ -896,10 +896,10 @@ PaymentIntent 上、还在平台账户里，Requester 没收到。webhook 收到
 
   ```sql
   SELECT 'refunds' AS source, ledger_entry_id, job_id, amount
-  FROM gateway_refunds WHERE reference = '<refundId>'
+  FROM gateway_refunds WHERE reference = '<refundId>' AND voided_at IS NULL
   UNION ALL
   SELECT 'parts', ledger_entry_id, job_id, amount
-  FROM gateway_refund_parts WHERE reference = '<refundId>';
+  FROM gateway_refund_parts WHERE reference = '<refundId>' AND voided_at IS NULL;
   ```
 
   两张表都查不到的是 `origin=external`（没有分录可挂）。钱怎么补给
@@ -1159,11 +1159,12 @@ Stripe，原路退回该 Job 的 PaymentIntent（ADR 0010）。七条 `refund �
     两张表里已记录、后来失败或被取消的退款。失败的那笔回到可退余额，
     但它那条分录**不会自动重发**，见 ops-alert 的
     [「告警 `[ops-alert] refund-failed`」](#告警-ops-alert-refund-failed)。
-- **分录有了记录就不再派发**：`gateway_refunds`（已退）和
-  `gateway_refund_shortfalls`（退不出去的差额，终止状态）都以分录 id 为
-  主键，分录出现在其中任何一张里，规则就跳过、不再打日志。
-  `gateway_refund_parts` 以（分录 id + PaymentIntent id）为主键：同一条
-  分录的 parts 合计大于等于分录金额才算整条已处理；只拆了一部分的，下一
+- **分录有了记录就不再派发**：`gateway_refunds`（已退）每条分录最多一行
+  未作废的记录（`voided_at IS NULL` 上的部分唯一索引，作废行不算），
+  `gateway_refund_shortfalls`（退不出去的差额，终止状态）以分录 id 为
+  主键，分录有未作废的退款或有差额记录，规则就跳过、不再打日志。
+  `gateway_refund_parts` 每个（分录 id + PaymentIntent id）最多一行未作废
+  的记录：同一条分录未作废 parts 的合计大于等于分录金额才算整条已处理；只拆了一部分的，下一
   轮会接着拆没退过的来源。三张表都没有页面入口，要看记录只能查库。
 - **日志不带金额**：只有分录 id、Job id、PaymentIntent id（下文记作
   entry、job、paymentIntent），错误只写错误名（`error.name`）。Stripe SDK
@@ -1236,7 +1237,7 @@ refund succeeded but record failed for entry <entryId> (job <jobId>, paymentInte
     ```sql
     SELECT ledger_entry_id, job_id, payment_intent_id, amount, reference, created_at
     FROM gateway_refunds
-    WHERE payment_intent_id = '<paymentIntentId>';
+    WHERE payment_intent_id = '<paymentIntentId>' AND voided_at IS NULL;
     ```
 
   - 同一条 entry 连续多轮出现：记录一直落不下，按错误名查库这边的原因，
@@ -1373,7 +1374,7 @@ refund shortfall record failed for entry <entryId> (job <jobId>, paymentIntent <
          l.amount, r.amount, l.amount - r.amount, now()
   FROM gateway_refunds r
   JOIN ledger_entries l ON l.id = r.ledger_entry_id
-  WHERE r.ledger_entry_id = '<entryId>';
+  WHERE r.ledger_entry_id = '<entryId>' AND r.voided_at IS NULL;
   ```
 
   补完之后这条分录照样不再派发，差额按 `refund capped` 的办法人工处理。
@@ -1432,11 +1433,11 @@ refund dispatch batch stalled for entry <entryId> (<n> entries this round): no e
     AND e.to_account LIKE 'REQUESTER:%'
     AND (e.from_account LIKE 'SECURED:%' OR e.from_account = 'FEE')
     AND NOT EXISTS (SELECT 1 FROM gateway_refunds r
-                    WHERE r.ledger_entry_id = e.id)
+                    WHERE r.ledger_entry_id = e.id AND r.voided_at IS NULL)
     AND NOT EXISTS (SELECT 1 FROM gateway_refund_shortfalls s
                     WHERE s.ledger_entry_id = e.id)
     AND coalesce((SELECT sum(p.amount) FROM gateway_refund_parts p
-                  WHERE p.ledger_entry_id = e.id), 0) < e.amount
+                  WHERE p.ledger_entry_id = e.id AND p.voided_at IS NULL), 0) < e.amount
     AND EXISTS (SELECT 1 FROM job_payments j
                 WHERE j.job_id = e.job_id
                   AND j.payment_intent_id IS NOT NULL)
@@ -2850,6 +2851,7 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
    UNION ALL SELECT 'gateway_refunds', count(*) FROM gateway_refunds
    UNION ALL SELECT 'gateway_refund_shortfalls', count(*) FROM gateway_refund_shortfalls
    UNION ALL SELECT 'gateway_refund_parts', count(*) FROM gateway_refund_parts
+   UNION ALL SELECT 'gateway_refund_voids', count(*) FROM gateway_refund_voids
    UNION ALL SELECT 'recovery_actions', count(*) FROM recovery_actions
    UNION ALL SELECT 'additional_bonuses', count(*) FROM additional_bonuses
    UNION ALL SELECT 'worker_bank_accounts', count(*) FROM worker_bank_accounts
@@ -2994,9 +2996,9 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
    WHERE e.job_id IS NOT NULL
      AND e.to_account LIKE 'REQUESTER:%'
      AND (e.from_account LIKE 'SECURED:%' OR e.from_account = 'FEE')
-     AND NOT EXISTS (SELECT 1 FROM gateway_refunds r WHERE r.ledger_entry_id = e.id)
+     AND NOT EXISTS (SELECT 1 FROM gateway_refunds r WHERE r.ledger_entry_id = e.id AND r.voided_at IS NULL)
      AND NOT EXISTS (SELECT 1 FROM gateway_refund_shortfalls s WHERE s.ledger_entry_id = e.id)
-     AND (SELECT coalesce(sum(p.amount),0) FROM gateway_refund_parts p WHERE p.ledger_entry_id = e.id) < e.amount
+     AND (SELECT coalesce(sum(p.amount),0) FROM gateway_refund_parts p WHERE p.ledger_entry_id = e.id AND p.voided_at IS NULL) < e.amount
    ORDER BY e.seq;
    ```
 

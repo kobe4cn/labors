@@ -975,10 +975,16 @@ export const gatewayRefundShortfalls = pgTable("gateway_refund_shortfalls", {
 /**
  * 退款按资金来源退的拆分（#2042，ADR 0018）：一条退款分录退到哪几笔
  * PaymentIntent、各退多少。一条分录可能拆到首次付款和几笔 Top-up 上，
- * gateway_refunds 以 ledger_entry_id 为主键只能记一笔，拆分记这里；
- * 主键 (ledger_entry_id, payment_intent_id)，同一分录同一笔付款只退一次。
+ * gateway_refunds 以 ledger_entry_id 为主键只能记一笔，拆分记这里。
  * gateway_refunds 的结构和已有数据不动（#1491 的决定）。job_id 不加
  * 外键，与 gateway_refunds 同口径。
+ *
+ * 「同一分录同一笔付款一条未作废 part」由部分唯一索引约束（#2343，
+ * 口径同 gateway_refunds 的 voided_at）：UNIQUE (ledger_entry_id,
+ * payment_intent_id) WHERE voided_at IS NULL——part 作废后同一分录、
+ * 同一笔付款能再写进新的 part。表上因此没有主键，「一个 (分录, PI)
+ * 一行」的假设只对未作废行成立。作废的审计（谁、何时、为什么）与
+ * gateway_refunds 一起记 gateway_refund_voids。
  */
 export const gatewayRefundParts = pgTable("gateway_refund_parts", {
   ledgerEntryId: text("ledger_entry_id")
@@ -990,8 +996,13 @@ export const gatewayRefundParts = pgTable("gateway_refund_parts", {
   amount: cents("amount"),
   reference: text("reference").notNull(),
   createdAt: at("created_at"),
+  /** 作废时刻（#2343）：非空即这条 part 已作废，所有读路径跳过。 */
+  voidedAt: timestamp("voided_at", { withTimezone: true, mode: "date" }),
 }, (table) => [
-  primaryKey({ columns: [table.ledgerEntryId, table.paymentIntentId] }),
+  // 只约束未作废行：作废行不参与唯一，同一分录作废后能写进新的 part
+  uniqueIndex("gateway_refund_parts_active_unique")
+    .on(table.ledgerEntryId, table.paymentIntentId)
+    .where(sql`voided_at is null`),
   // 同 gateway_refunds_reference_idx：EXISTS 按退款号比对（#2130）
   index("gateway_refund_parts_reference_idx").on(table.reference),
 ]);

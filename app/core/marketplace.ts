@@ -40,6 +40,10 @@ import {
   type RefundRegistrationCommands,
 } from "./marketplace/refund-registration";
 import {
+  createRefundVoidCommands,
+  type RefundVoidCommands,
+} from "./marketplace/refund-void";
+import {
   createWorkerBanCommands,
   isWorkerBanError,
   WorkerBanError,
@@ -76,6 +80,12 @@ export {
   isRefundRegistrationError,
   parseStripeRefundId,
 } from "./marketplace/refund-registration";
+export {
+  GatewayRefundVoidError,
+  isGatewayRefundVoidError,
+  voidableAt,
+  type GatewayRefundVoidErrorCode,
+} from "./marketplace/refund-void";
 export { isWorkerBanError, WorkerBanError } from "./marketplace/worker-ban";
 export type {
   AcceptanceCommands,
@@ -88,6 +98,7 @@ export type {
   RecoveryCommands,
   RecoverySummary,
   RefundRegistrationCommands,
+  RefundVoidCommands,
   RequesterMarkCommands,
   WorkerBanCommands,
   WorkerBanWriteResult,
@@ -103,6 +114,7 @@ export interface Marketplace
     PayoutCommands,
     RecoveryCommands,
     RefundRegistrationCommands,
+    RefundVoidCommands,
     RequesterMarkCommands,
     WorkerBanCommands {}
 
@@ -117,6 +129,7 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
     ...createPayoutCommands(ctx),
     ...createRecoveryActionCommands(ctx),
     ...createRefundRegistrationCommands(ctx),
+    ...createRefundVoidCommands(ctx),
     ...createRequesterMarkCommands(ctx),
     ...createWorkerBanCommands(ctx),
   };
