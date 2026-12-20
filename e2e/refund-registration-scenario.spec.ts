@@ -5,6 +5,12 @@
 // 列表消失；普通运营打开同一详情页看不到入口。只写 e2e 与桩的接线，不
 // 改正式代码。
 //
+// #2277（#2096 拆 6/6）把 #2096 Scenario 的三条分支收齐在本文件：Top-up
+// 拆分路径（#2309 用例）、部分退款差额确认（#2334 用例）、refund.failed
+// 满 24 小时后作废并重新派发（本票用例）；普通运营直开登记页 403 补在
+// #2197 用例末尾。作废分支的时间推进是把 gateway_refunds.created_at 拨回
+// 25 小时——Web 进程用真实墙钟，共享的 system_state 不能注入未来时刻。
+//
 // 夹具 publishE2eJob + cancelE2eJob（Grab 前取消）：账本落两条待派发的
 // 退款分录（工单价格、平台服务费，#2139）——调度没推进，分录就停在待
 // 登记列表里。登记的退款号先经桩的控制路由（POST /__stub/stripe-refunds，
@@ -15,14 +21,16 @@
 // 独有的 id / 号段；桩记录跨用例累积，只断言本用例前后的增量。退款号与
 // 原因只出现在断言里，不打进别的日志。
 import { expect, test, type Page } from "@playwright/test";
+import Stripe from "stripe";
 
 import type { LedgerEntry } from "../app/core/ledger";
-import { pool, repo } from "./support/db";
+import { advanceRefunds, pool, repo } from "./support/db";
 import {
   cancelE2eJob,
   changeE2eJobPrice,
   publishE2eJob,
 } from "./support/flow";
+import { cardOf } from "./support/detail-rows";
 import { registerStubRefund, stubRequests } from "./support/external-api-stub";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
@@ -249,6 +257,22 @@ test("退款登记入口场景：财务 Operator 从详情页入口登记站外�
   await expect(
     page.getByRole("link", { name: "Register external refunds" }),
   ).toHaveCount(0);
+
+  // #2277：普通运营直接打开登记页——页面请求 403 错误页、.data 请求直达
+  // loader 同样 403（门禁在登记页 loader 自己的 requireOperator 上）；
+  // 财务那笔登记不受影响，库里仍只有一条登记。
+  const refundsPath = `/operator/jobs/${job.id}/refunds`;
+  const forbidden = await page.goto(refundsPath);
+  expect(forbidden?.status()).toBe(403);
+  await expect(
+    page.getByRole("heading", { name: "You don't have access to this page" }),
+  ).toBeVisible();
+  const origin = new URL(page.url()).origin;
+  const forbiddenData = await page.request.get(
+    `${origin}${refundsPath}.data`,
+  );
+  expect(forbiddenData.status()).toBe(403);
+  expect(await refundRegistrationsFor(job.id)).toHaveLength(1);
 });
 
 // #2309：拆分路径（退款前 Top-up 已生效）的号段 +64210000216 起。
@@ -773,4 +797,196 @@ test("部分退款登记场景：退款少于分录时确认框切差额确认�
   await dialog.getByRole("button", { name: "取消" }).click();
   await expect(dialog).toHaveCount(0);
   await switchLang(page, "en", `/operator/jobs/${job.id}/refunds`);
+});
+
+// #2277：refund.failed 作废并重新派发分支（#2371 的入口），号段 +64210000242。
+const VOID_FINANCE_OPERATOR_PHONE = "+64210000242";
+
+/** gateway_refunds 里这条分录的行（含已作废的），按写入先后排。 */
+async function gatewayRefundRowsOf(ledgerEntryId: string) {
+  const { rows } = await pool.query<{
+    reference: string;
+    amount: string;
+    voided: boolean;
+  }>(
+    "SELECT reference, amount::text AS amount, voided_at IS NOT NULL AS voided " +
+      "FROM gateway_refunds WHERE ledger_entry_id = $1 ORDER BY created_at",
+    [ledgerEntryId],
+  );
+  return rows.map((row) => ({ ...row, amount: Number(row.amount) }));
+}
+
+/** 作废记录表里这条分录的行。 */
+async function refundVoidsOf(ledgerEntryId: string) {
+  const { rows } = await pool.query<{
+    refund_id: string;
+    amount: string;
+    operator_id: string;
+    reason: string;
+  }>(
+    "SELECT refund_id, amount::text AS amount, operator_id, reason " +
+      "FROM gateway_refund_voids WHERE ledger_entry_id = $1",
+    [ledgerEntryId],
+  );
+  return rows.map((row) => ({ ...row, amount: Number(row.amount) }));
+}
+
+test("作废并重新派发场景：已派发的退款收到 refund.failed，满 24 小时后财务在登记页作废，分录回到待登记、下一轮重新派发（#2277）", async ({
+  page,
+}) => {
+  // 付款后、Grab 前取消，推进一轮把两条退款分录发到桩（桩回 succeeded、
+  // 自增退款号），gateway_refunds 各落一行。
+  const job = await publishE2eJob("requester-1", "E2E refund void job");
+  await cancelE2eJob("requester-1", job.id);
+  const paymentIntent = await paidIntentOf(job.id);
+  const priceEntry = await refundEntryOf(job.id, "Refund Secured Amount");
+  await advanceRefunds();
+  const dispatched = await gatewayRefundRowsOf(priceEntry.id);
+  expect(dispatched).toEqual([
+    { reference: expect.any(String), amount: priceEntry.amount, voided: false },
+  ]);
+  const failedRefundId = dispatched[0]!.reference;
+
+  // 异步失败：用服务进程同一个 STRIPE_WEBHOOK_SECRET 签一条 refund.failed
+  //（metadata 带分录 id，记为 platform），POST 到真实 webhook 路由。
+  const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET ?? "whsec_e2e";
+  const payload = JSON.stringify({
+    id: `evt_e2e_2277_${Date.now().toString(36)}`,
+    object: "event",
+    type: "refund.failed",
+    created: Math.floor(Date.now() / 1000),
+    data: {
+      object: {
+        id: failedRefundId,
+        object: "refund",
+        payment_intent: paymentIntent,
+        amount: priceEntry.amount,
+        status: "failed",
+        metadata: { ledgerEntryId: priceEntry.id },
+      },
+    },
+  });
+  const webhook = await page.request.post("/payments/stripe/webhook", {
+    headers: {
+      "content-type": "application/json",
+      "stripe-signature": Stripe.webhooks.generateTestHeaderString({
+        payload,
+        secret: webhookSecret,
+      }),
+    },
+    data: payload,
+  });
+  expect(webhook.status()).toBe(200);
+
+  // 财务 Operator 从详情页入口进登记页：「失败的退款」里有这一行，状态
+  // Failed；派发不到 24 小时，按钮禁用并说明何时可作废。
+  await repo.createUser({
+    id: "operator-2277-finance",
+    phone: VOID_FINANCE_OPERATOR_PHONE,
+    role: "operator",
+    operatorPermission: "finance",
+  });
+  await login(page, VOID_FINANCE_OPERATOR_PHONE, `/operator/jobs/${job.id}`);
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText(job.title);
+  await page.getByRole("link", { name: "Register external refunds" }).click();
+  await expect(page).toHaveURL(new RegExp(`/operator/jobs/${job.id}/refunds$`));
+  const failedTitle = page.getByRole("heading", {
+    name: "Failed refunds",
+    exact: true,
+  });
+  await expect(failedTitle).toHaveCount(1);
+  const failedCard = cardOf(page, "Failed refunds");
+  const failedRow = failedCard.getByRole("row").filter({
+    hasText: failedRefundId,
+  });
+  await expect(failedRow).toHaveCount(1);
+  await expect(failedRow).toContainText("Failed");
+  await expect(failedRow).toContainText(nzd(priceEntry.amount));
+  const voidButton = failedRow.getByRole("button", {
+    name: "Void and re-dispatch",
+  });
+  await expect(voidButton).toBeDisabled();
+  await expect(
+    failedRow.getByText(
+      /^The refund was issued less than 24 hours ago\. It can be voided after .+\.$/,
+    ),
+  ).toBeVisible();
+  // 两条分录都已派发、有网关记录：待登记列表为空（工单价格行还没回来）。
+  await expect(
+    page.getByText("No refund entries to register", { exact: true }),
+  ).toBeVisible();
+  await fullPageScreenshot(
+    page,
+    "test-results/refund-registration-2277-01-failed-too-early-desktop-en.png",
+  );
+  expect(await refundVoidsOf(priceEntry.id)).toEqual([]);
+
+  // 时间推进：Web 进程用真实墙钟，把这笔退款的 created_at 拨回 25 小时
+  //（等价于派发后过了 25 小时），刷新后按钮可用、不再有说明。
+  await pool.query(
+    "UPDATE gateway_refunds SET created_at = created_at - interval '25 hours' " +
+      "WHERE reference = $1 AND voided_at IS NULL",
+    [failedRefundId],
+  );
+  await page.reload();
+  await expect(failedRow).toHaveCount(1);
+  await expect(voidButton).toBeEnabled();
+  await expect(
+    failedRow.getByText(/less than 24 hours ago/),
+  ).toHaveCount(0);
+
+  // 点「作废并重新派发」，确认框里填原因并确认：看到已作废提示，这一行
+  // 从失败列表消失，工单价格分录回到待登记列表。
+  const reason = "Refund failed at the bank; re-dispatching";
+  await voidButton.click();
+  const dialog = page.getByRole("dialog");
+  await expect(
+    dialog.getByRole("heading", { name: "Confirm void" }),
+  ).toBeVisible();
+  await dialog.getByLabel("Reason", { exact: true }).fill(reason);
+  await dialog.getByRole("button", { name: "Confirm void" }).click();
+  await expect(
+    failedCard.getByRole("status").filter({
+      hasText: "Voided. The next dispatch round will refund it again.",
+    }),
+  ).toBeVisible();
+  await expect(dialog).toHaveCount(0);
+  await expect(failedRow).toHaveCount(0);
+  await expect(
+    failedCard.getByText("No failed refunds", { exact: true }),
+  ).toBeVisible();
+  await entryRow(page, "Job price");
+  await fullPageScreenshot(
+    page,
+    "test-results/refund-registration-2277-02-voided-desktop-en.png",
+  );
+  expect(await gatewayRefundRowsOf(priceEntry.id)).toEqual([
+    { reference: failedRefundId, amount: priceEntry.amount, voided: true },
+  ]);
+  expect(await refundVoidsOf(priceEntry.id)).toEqual([
+    {
+      refund_id: failedRefundId,
+      amount: priceEntry.amount,
+      operator_id: "operator-2277-finance",
+      reason,
+    },
+  ]);
+
+  // 下一轮派发重新退这条分录：新退款号落一行未作废记录，刷新后工单价格
+  // 行又离开待登记列表。
+  await advanceRefunds();
+  const redispatched = await gatewayRefundRowsOf(priceEntry.id);
+  expect(redispatched).toEqual([
+    { reference: failedRefundId, amount: priceEntry.amount, voided: true },
+    { reference: expect.any(String), amount: priceEntry.amount, voided: false },
+  ]);
+  expect(redispatched[1]!.reference).not.toBe(failedRefundId);
+  await page.reload();
+  await expect(failedTitle).toHaveCount(1);
+  await expect(
+    failedCard.getByText("No failed refunds", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("No refund entries to register", { exact: true }),
+  ).toBeVisible();
 });
