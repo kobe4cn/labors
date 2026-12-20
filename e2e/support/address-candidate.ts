@@ -2,7 +2,12 @@
 // 服务桩上注册 autocomplete / metadata 两条路由，main-flow 用同一组常量
 // 断言。只对专用查询词和专用 pxid 应答，别的请求照旧 503（上游不可用），
 // 「上游 503 时候选为 0、resolve unavailable」那几个用例不受影响。
-// 这个模块不读环境变量（run.ts 和测试进程都会 import）。
+// #1158 拆 1/2 起按查询词前缀多脚本几类响应：慢响应（在途时间可控）、缺
+// postcode、键盘流程（≥2 条字段完整）——三类都是纯测试数据，仍走真实的
+// 适配器，不在正式代码里加 fake。这个模块不读环境变量（run.ts 和测试
+// 进程都会 import）。
+
+import { setTimeout as delay } from "node:timers/promises";
 
 import type { ExternalApiStub } from "../../scripts/external-api-stub";
 
@@ -25,38 +30,161 @@ export const CANDIDATE_FIELDS = {
 export const CANDIDATE_LAT = "-36.8761833";
 export const CANDIDATE_LNG = "174.7611833";
 
+/** 慢响应的查询词前缀（#1158 拆 1/2）：autocomplete 延迟 SLOW_DELAY_MS
+ *  后才回，在途时间可控。延迟必须小于适配器的超时 3000（app/address/
+ *  addressfinder.server.ts 的 DEFAULT_TIMEOUT_MS），否则适配器按超时
+ *  处理成 unavailable，桩白等。 */
+export const SLOW_QUERY = "20 Slowpoke";
+export const SLOW_DELAY_MS = 2000;
+/** 慢响应的候选：label 用新地址，和 10 Lookup 的旧候选区分开。 */
+export const SLOW_CANDIDATE = {
+  id: "2-.F.1W.p.e2e$slow",
+  label: "20 Slowpoke Street, Mount Eden, Auckland 1024",
+  street: "20 Slowpoke Street",
+  suburb: "Mount Eden",
+  city: "Auckland",
+  postcode: "1024",
+  x: "174.7631833",
+  y: "-36.8741833",
+} as const;
+
+/** 缺 postcode 候选的查询词前缀与专用 pxid（#1158 拆 1/2）：metadata 的
+ *  postcode 是空串（上游乡村地址没给 postcode 的形状），适配器解析成空串。 */
+export const PARTIAL_QUERY = "30 Partial";
+export const PARTIAL_CANDIDATE = {
+  id: "2-.F.1W.p.e2e$partial",
+  label: "30 Partial Street, Mount Eden, Auckland",
+  street: "30 Partial Street",
+  suburb: "Mount Eden",
+  city: "Auckland",
+  postcode: "",
+  x: "174.7621833",
+  y: "-36.8731833",
+} as const;
+
+/** 键盘流程（#1157）的查询词前缀：两条字段完整的候选，方向键在它们之间
+ *  移动高亮。suburb / city 用 LINZ 表里有的规范名。 */
+export const KEYBOARD_QUERY = "40 Keyboard";
+export const KEYBOARD_CANDIDATES = [
+  {
+    id: "2-.F.1W.p.e2e$kb1",
+    label: "40 Keyboard Avenue, Mount Eden, Auckland 1024",
+    street: "40 Keyboard Avenue",
+    suburb: "Mount Eden",
+    city: "Auckland",
+    postcode: "1024",
+    x: "174.7612833",
+    y: "-36.8751833",
+  },
+  {
+    id: "2-.F.1W.p.e2e$kb2",
+    label: "42 Keyboard Avenue, Mount Eden, Auckland 1024",
+    street: "42 Keyboard Avenue",
+    suburb: "Mount Eden",
+    city: "Auckland",
+    postcode: "1024",
+    x: "174.7613833",
+    y: "-36.8752833",
+  },
+] as const;
+
+/**
+ * 一条候选在 autocomplete 响应里的形状。pxid 过 parseLookupId 的规则
+ * （可打印 ASCII、无空白）。
+ */
+function completionOf(candidate: { id: string; label: string }): {
+  a: string;
+  pxid: string;
+} {
+  return { a: candidate.label, pxid: candidate.id };
+}
+
+/**
+ * 一条候选在 metadata 响应里的形状：pxid 由 handler 回显，a 是完整地址，
+ * 坐标 x = 经度、y = 纬度（#1832 按上游文档核实）。postcode 为空串就是
+ * 「上游没给」（乡村地址常见），适配器按空串解析。
+ */
+function metadataOf(candidate: {
+  id: string;
+  label: string;
+  suburb: string;
+  city: string;
+  postcode: string;
+  x: string;
+  y: string;
+}): Record<string, string> {
+  return {
+    a: candidate.label,
+    suburb: candidate.suburb,
+    city: candidate.city,
+    postcode: candidate.postcode,
+    x: candidate.x,
+    y: candidate.y,
+  };
+}
+
+/** 原有候选拼成 handler 用的形状（上面的常量是给 main-flow 断言的）。 */
+const LEGACY_CANDIDATE = {
+  id: CANDIDATE_ID,
+  label: CANDIDATE_LABEL,
+  suburb: CANDIDATE_FIELDS.suburb,
+  city: CANDIDATE_FIELDS.city,
+  postcode: CANDIDATE_FIELDS.postcode,
+  x: CANDIDATE_LNG,
+  y: CANDIDATE_LAT,
+} as const;
+
+/** 没匹配上的查询词 / pxid：照旧按上游不可用回 503。 */
 const UNAVAILABLE = {
   status: 503,
   contentType: "text/plain; charset=utf-8",
-  body: "外部服务桩：只对 #1833 的专用候选应答",
+  body: "外部服务桩：地址补全只对专用查询词 / 专用 pxid 应答（#1833 起），其余按上游不可用回 503",
 };
+
+/** 专用 pxid → metadata 详情：handler 按它查，查不到回 UNAVAILABLE。 */
+const METADATA_BY_PXID: Map<string, Record<string, string>> = new Map(
+  [LEGACY_CANDIDATE, SLOW_CANDIDATE, PARTIAL_CANDIDATE, ...KEYBOARD_CANDIDATES].map(
+    (candidate) => [candidate.id, metadataOf(candidate)] as const,
+  ),
+);
 
 export function routeLookupIdCandidate(stub: ExternalApiStub): void {
   stub.route("/api/nz/address/autocomplete", ({ url }) => {
     const q = url.searchParams.get("q") ?? "";
-    if (!q.startsWith(CANDIDATE_QUERY)) return UNAVAILABLE;
-    return {
-      contentType: "application/json",
-      body: JSON.stringify({
-        completions: [{ a: CANDIDATE_LABEL, pxid: CANDIDATE_ID }],
-        success: true,
-      }),
-    };
+    if (q.startsWith(CANDIDATE_QUERY)) {
+      return completions([LEGACY_CANDIDATE]);
+    }
+    if (q.startsWith(SLOW_QUERY)) {
+      // 慢响应：真等满 SLOW_DELAY_MS 再回（stub 的 handle 会 await
+      // handler），e2e / 单测据此量在途时间。
+      return delay(SLOW_DELAY_MS).then(() => completions([SLOW_CANDIDATE]));
+    }
+    if (q.startsWith(PARTIAL_QUERY)) {
+      return completions([PARTIAL_CANDIDATE]);
+    }
+    if (q.startsWith(KEYBOARD_QUERY)) {
+      return completions([...KEYBOARD_CANDIDATES]);
+    }
+    return UNAVAILABLE;
   });
   stub.route("/api/nz/address/metadata", ({ url }) => {
-    if (url.searchParams.get("pxid") !== CANDIDATE_ID) return UNAVAILABLE;
+    const pxid = url.searchParams.get("pxid") ?? "";
+    const candidate = METADATA_BY_PXID.get(pxid);
+    if (candidate === undefined) return UNAVAILABLE;
     return {
       contentType: "application/json",
-      body: JSON.stringify({
-        pxid: CANDIDATE_ID,
-        a: CANDIDATE_LABEL,
-        suburb: CANDIDATE_FIELDS.suburb,
-        city: CANDIDATE_FIELDS.city,
-        postcode: CANDIDATE_FIELDS.postcode,
-        x: CANDIDATE_LNG,
-        y: CANDIDATE_LAT,
-        success: true,
-      }),
+      body: JSON.stringify({ pxid, ...candidate, success: true }),
     };
   });
+}
+
+/** autocomplete 的 JSON 应答体。 */
+function completions(candidates: Array<{ id: string; label: string }>) {
+  return {
+    contentType: "application/json",
+    body: JSON.stringify({
+      completions: candidates.map(completionOf),
+      success: true,
+    }),
+  };
 }
