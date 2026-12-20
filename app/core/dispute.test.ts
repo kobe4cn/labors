@@ -36,7 +36,8 @@ import {
 import type { DisputeStore } from "./dispute";
 import { MAX_CLAIM_DESCRIPTION_LENGTH } from "./warranty-claim";
 import { checkInOpensAt } from "./check-in-rejected";
-import type { Assignment, Job } from "./ports";
+import type { Assignment, AssignmentPrecondition, Job } from "./ports";
+import { matchesAssignmentPrecondition } from "./marketplace/shared";
 import { disputeStoreContract } from "./dispute-contract";
 
 describe("parseWorkerBps", () => {
@@ -548,12 +549,74 @@ describe("validateDisputeStatement（外部输入，#1374：说明可以分行�
 });
 
 disputeStoreContract("InMemoryDisputeStore", async () => {
-  // 每条用例新建一对 store / repo：make 本身就是 reset，无需额外清理
+  // 每条用例新建一套桩：账本走真实仓库，Assignment 走按 id 存的 Map 桩
+  //（契约用例没有发布 / Grab 流程，真实仓库建不出 assignment-1/2）。
+  const SEED_TIME = new Date("2026-12-11T07:00:00.000Z");
   const repo = new InMemoryRepository();
+  const assignments = new Map<string, Assignment>();
+  const seedAssignment = (id: string, status: Assignment["status"]): void => {
+    assignments.set(id, {
+      id,
+      jobId: `job-${id}`,
+      workerId: "worker-1",
+      requesterId: "requester-1",
+      status,
+      grabbedAt: SEED_TIME,
+      variations: [],
+      rejections: [],
+      // 带 disputedAt：disputed 的种子要与真实 disputed 单一致，
+      // preconditionOf("disputed", …) 的 disputed 条件才放行
+      disputedAt: new Date(SEED_TIME.getTime() - 60_000),
+    });
+  };
+  // confirmWithEntries / orderReworkAndReject 的原子写入要读 Assignment
+  // 现状并按前置条件转移，桩实现同一口径的检查
+  const repoStub = {
+    appendLedgerEntry: repo.appendLedgerEntry.bind(repo),
+    getAssignment: async (id: string): Promise<Assignment | undefined> => {
+      const found = assignments.get(id);
+      if (found === undefined) return undefined;
+      return {
+        ...found,
+        rejections: [...found.rejections],
+        variations: [...found.variations],
+        disputedAt: found.disputedAt === undefined ? undefined : new Date(found.disputedAt),
+      };
+    },
+    transitionAssignment: async (
+      next: Assignment,
+      expected: AssignmentPrecondition,
+    ): Promise<Assignment | undefined> => {
+      const found = assignments.get(next.id);
+      if (found === undefined || !matchesAssignmentPrecondition(found, expected)) {
+        return undefined;
+      }
+      const moved: Assignment = {
+        ...next,
+        rejections: [...next.rejections],
+        variations: [...next.variations],
+        disputedAt: next.disputedAt === undefined ? undefined : new Date(next.disputedAt),
+      };
+      assignments.set(next.id, moved);
+      return { ...moved };
+    },
+  };
   return {
-    store: new InMemoryDisputeStore(repo),
+    store: new InMemoryDisputeStore(repoStub),
     ledger: () => repo.listLedgerEntries(),
-    reset: async () => {},
+    reset: async () => {
+      assignments.clear();
+      seedAssignment("assignment-1", "disputed");
+      seedAssignment("assignment-2", "disputed");
+    },
+    setAssignmentStatus: async (id, status) => {
+      const found = assignments.get(id);
+      if (found === undefined) {
+        throw new Error(`assignment ${id} is not seeded`);
+      }
+      assignments.set(id, { ...found, status: status as Assignment["status"] });
+    },
+    assignmentStatus: async (id) => assignments.get(id)?.status,
   };
 });
 
@@ -1050,15 +1113,16 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     expect(stored.disputedAt).toEqual(disputed.disputedAt);
   });
 
-  // 留痕与转移 Assignment 不是同一个事务：转移没成功时门面撤回刚写下的
-  // 留痕（#1295，#1294 验收后续），不留「disputed 且已下 Rework」的半截
-  // 状态——那会让证据页误显示「Rework 后终裁」、也不能再下 Rework。
-  it("Rework 留痕后转移 Assignment 返回 undefined（并发下已被推进）：抛 DisputeStateError，留痕撤回、Assignment 与账本不动，之后还能再下 Rework", async () => {
+  // 留痕与转移 Assignment 由存储层在同一事务里原子完成（#785）：门面把
+  // 「新方法返回 undefined」映射成 DisputeStateError，不会有「disputed
+  // 且已下 Rework」的半截状态——那会让证据页误显示「Rework 后终裁」、
+  // 也不能再下 Rework。
+  it("原子 Rework 返回 undefined（并发下被推进或已下过）：抛 DisputeStateError，留痕与 Assignment 都不动，之后还能再下 Rework", async () => {
     const ctx = await disputedCtx();
-    const { disputes, repo } = ctx;
-    // 模拟门面读到 disputed 之后、条件转移之前，Assignment 已被别的写入推进
+    const { disputes, repo, store } = ctx;
+    // 模拟存储层拿锁后发现前置不符（并发下 Assignment 已被推进）：整体不写
     const spy = vi
-      .spyOn(repo, "transitionAssignment")
+      .spyOn(store, "orderReworkAndReject")
       .mockResolvedValueOnce(undefined);
 
     await expect(
@@ -1076,7 +1140,7 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     expect(stored.status).toBe("disputed");
     expect(await repo.listLedgerEntries()).toHaveLength(LEDGER_AFTER_PUBLISH);
 
-    // 这一次 Rework 没有生效：仍可重新下，这次转移成功
+    // 这一次 Rework 没有生效：仍可重新下，这次成功
     const again = await disputes.orderRework("operator-2", ctx.assignmentId);
     expect(again.reworkOrderedBy).toBe("operator-2");
     const rejected = await repo.getAssignment(ctx.assignmentId);
@@ -1084,12 +1148,12 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     expect(rejected.status).toBe("rejected");
   });
 
-  it("Rework 留痕后转移 Assignment 抛错：原始错误冒出（不被撤回盖住），留痕撤回、Assignment 与账本不动", async () => {
+  it("原子 Rework 存储层抛错：原始错误冒出，留痕与 Assignment 都不动", async () => {
     const ctx = await disputedCtx();
-    const { disputes, repo } = ctx;
+    const { disputes, repo, store } = ctx;
     const boom = new Error("connection terminated");
     const spy = vi
-      .spyOn(repo, "transitionAssignment")
+      .spyOn(store, "orderReworkAndReject")
       .mockRejectedValueOnce(boom);
 
     await expect(

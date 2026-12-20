@@ -19,6 +19,8 @@ import {
   type DisputeVerdictSubmission,
 } from "../core/dispute";
 import { isPlausibleId } from "../core/ids";
+import { matchesAssignmentPrecondition } from "../core/marketplace/shared";
+import type { AssignmentPrecondition } from "../core/ports";
 import * as schema from "./schema";
 import { isUniqueViolationOn, ledgerValues } from "./postgres-repository";
 
@@ -27,9 +29,12 @@ import { isUniqueViolationOn, ledgerValues } from "./postgres-repository";
  * 行为对齐 InMemoryDisputeStore：listAll 按 seq（插入顺序）返回；条件更新
  * 按返回行数判断成败（#325 先例：形状不对的 id 不碰数据库，含 NUL 的 id
  * 会让 PG 抛 500）。「每个 Assignment 至多一条 Dispute」的并发最终防线是
- * assignment_id 主键，插入撞 23505 转成与内存实现相同的业务错误。前置
- * 条件只比「已提交 / 已确认」的单向状态位（见 DisputeStore 端口注释），
- * 不需要防同一状态两次出现。
+ * assignment_id 主键，插入撞 23505 转成与内存实现相同的业务错误。裁决
+ * 提交与确认的前置只比「已提交 / 已确认」的单向状态位（见 DisputeStore
+ * 端口注释）；Rework 是跨表的原子写入（#785：锁 assignments 行 → 写
+ * disputes 留痕 → 条件转移到 rejected），确认侧同样先锁 assignments 行
+ * 并要求仍是 disputed。两边加锁顺序都是先 assignments 后 disputes，
+ * 反着来会死锁。
  */
 
 type Db = NodePgDatabase<typeof schema>;
@@ -51,6 +56,39 @@ async function lockFlagEventsOf(tx: Tx, requesterId: string): Promise<void> {
   await tx.execute(
     sql`select pg_advisory_xact_lock(${BAD_FAITH_FLAG_LOCK_NAMESPACE}, hashtext(${requesterId}))`,
   );
+}
+
+/**
+ * 事务内锁住 Assignment 行（FOR UPDATE）并读出原子写入要核对的状态
+ * （#785）：orderReworkAndReject 用全量前置字段、confirmWithEntries 只看
+ * status。FOR UPDATE 的行锁到事务结束才放，锁内读到的就是最新提交值，
+ * 并发的推进（Rework 退回、72h 自动 Acceptance）要么已在锁前提交（这里
+ * 看得到）、要么等在本查询上。锁不到行（Assignment 不存在）返回
+ * undefined，按 fail-closed 处理。
+ */
+async function lockAssignmentStatus(
+  tx: Tx,
+  assignmentId: string,
+): Promise<
+  | {
+      status: typeof schema.assignments.$inferSelect["status"];
+      rejections: typeof schema.assignments.$inferSelect["rejections"];
+      variations: typeof schema.assignments.$inferSelect["variations"];
+      disputedAt: typeof schema.assignments.$inferSelect["disputedAt"];
+    }
+  | undefined
+> {
+  const rows = await tx
+    .select({
+      status: schema.assignments.status,
+      rejections: schema.assignments.rejections,
+      variations: schema.assignments.variations,
+      disputedAt: schema.assignments.disputedAt,
+    })
+    .from(schema.assignments)
+    .where(eq(schema.assignments.id, assignmentId))
+    .for("update");
+  return rows[0];
 }
 
 function recordFromRow(row: DisputeRow): DisputeRecord {
@@ -239,29 +277,52 @@ export class PostgresDisputeStore implements DisputeStore {
     });
   }
 
-  async orderRework(
+  async orderReworkAndReject(
     assignmentId: string,
     order: DisputeReworkOrder,
+    expected: AssignmentPrecondition,
   ): Promise<DisputeRecord | undefined> {
     if (!isPlausibleId(assignmentId)) return undefined;
-    // 前置：还没下过 Rework（rework_ordered_at 为空，同一个 Dispute 只能
-    // 一次）且没提交过任何裁决（verdict_kind 为空）。并发下第二个
-    // UPDATE 被行锁挡住，放行后重新判前置条件得 0 行，返回 undefined
-    const rows = await this.db
-      .update(schema.disputes)
-      .set({
-        reworkOrderedBy: order.reworkOrderedBy,
-        reworkOrderedAt: order.reworkOrderedAt,
-      })
-      .where(
-        and(
-          eq(schema.disputes.assignmentId, assignmentId),
-          isNull(schema.disputes.reworkOrderedAt),
-          isNull(schema.disputes.verdictKind),
-        ),
-      )
-      .returning();
-    return rows[0] === undefined ? undefined : recordFromRow(rows[0]);
+    // 原子 Rework（#785）：一个事务里锁 Assignment → 写留痕 → 转移到
+    // rejected，任一步不满足整体不写。先锁 assignments 行再碰 disputes
+    // 行（与 confirmWithEntries 同一顺序，反着来会死锁）。
+    return this.db.transaction(async (tx) => {
+      const locked = await lockAssignmentStatus(tx, assignmentId);
+      if (
+        locked === undefined ||
+        // 按锁内读到的 Assignment 现状核对 expected，不按调用方的旧快照
+        // 放行（语义同 updateAssignmentWhere 的条件）
+        !matchesAssignmentPrecondition(locked, expected)
+      ) {
+        return undefined;
+      }
+      // 还没下过 Rework（rework_ordered_at 为空，同一个 Dispute 只能
+      // 一次）且没提交过任何裁决（verdict_kind 为空）。并发下第二个
+      // UPDATE 被行锁挡住，放行后重新判前置条件得 0 行，返回 undefined
+      const rows = await tx
+        .update(schema.disputes)
+        .set({
+          reworkOrderedBy: order.reworkOrderedBy,
+          reworkOrderedAt: order.reworkOrderedAt,
+        })
+        .where(
+          and(
+            eq(schema.disputes.assignmentId, assignmentId),
+            isNull(schema.disputes.reworkOrderedAt),
+            isNull(schema.disputes.verdictKind),
+          ),
+        )
+        .returning();
+      if (rows[0] === undefined) return undefined;
+      // 行已在本事务里锁住、前置已核对，直接改状态即可：保留 disputedAt
+      //（#547：Rework 后不能再发起第二次 Dispute），不加打回条目、不写
+      // verdictKind / resolvedAt、不动账本
+      await tx
+        .update(schema.assignments)
+        .set({ status: "rejected" })
+        .where(eq(schema.assignments.id, assignmentId));
+      return recordFromRow(rows[0]);
+    });
   }
 
   async recordEscalation(
@@ -288,28 +349,6 @@ export class PostgresDisputeStore implements DisputeStore {
     return rows[0] === undefined ? undefined : recordFromRow(rows[0]);
   }
 
-  async clearReworkOrder(
-    assignmentId: string,
-    order: DisputeReworkOrder,
-  ): Promise<boolean> {
-    if (!isPlausibleId(assignmentId)) return false;
-    // 条件带上 who 与 when（只撤回同一次写下的留痕，防 ABA），且之后没
-    // 提交过裁决；并发下别的写入改过留痕时得 0 行，返回 false。
-    const rows = await this.db
-      .update(schema.disputes)
-      .set({ reworkOrderedBy: null, reworkOrderedAt: null })
-      .where(
-        and(
-          eq(schema.disputes.assignmentId, assignmentId),
-          eq(schema.disputes.reworkOrderedBy, order.reworkOrderedBy),
-          eq(schema.disputes.reworkOrderedAt, order.reworkOrderedAt),
-          isNull(schema.disputes.verdictKind),
-        ),
-      )
-      .returning({ assignmentId: schema.disputes.assignmentId });
-    return rows[0] !== undefined;
-  }
-
   async confirmWithEntries(
     assignmentId: string,
     confirm: DisputeVerdictConfirmation,
@@ -323,6 +362,12 @@ export class PostgresDisputeStore implements DisputeStore {
     // 败诉事件（#437）也在同一事务里：主键去重只是兜底，正常路径唯一
     // 的写入机会就在这个条件 UPDATE 成功之后。
     return this.db.transaction(async (tx) => {
+      // 同一事务里先锁 assignments 行并要求仍是 disputed（#785）：与
+      // Rework 的原子转移谁先拿到锁谁生效——单子已退回 rejected 时确认
+      // 在这里挡下，账本一条不多。escalate（#549）回 disputed 之后
+      // rework_ordered_at 已设，不影响这里（确认不看 Rework 留痕）。
+      const locked = await lockAssignmentStatus(tx, assignmentId);
+      if (locked?.status !== "disputed") return undefined;
       const rows = await tx
         .update(schema.disputes)
         .set({
