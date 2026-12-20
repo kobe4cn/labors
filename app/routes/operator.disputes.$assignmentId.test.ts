@@ -680,7 +680,7 @@ describe("/operator/disputes/:assignmentId loader：名字口径（#1690）", ()
 
 // 交终裁留痕（#1350）：escalate 写入的 escalatedBy / escalatedAt 进
 // ruling 下发（结案后不清空）；老数据（#1349 之前 escalate 只改状态）
-// 两项下发 null，页面只出 #1294 的推断提示。
+// 两项下发 null，页面显示返工超时提示（#2398，已接受的同形）。
 describe("/operator/disputes/:assignmentId loader：交终裁留痕（#1350）", () => {
   /**
    * 交终裁留痕照 #1349 的存储层写入路径补：门面的 escalate 要先走完

@@ -4,8 +4,10 @@
 // 拆分预览的金额拆法（splitPreview，对照 core 的 disputeSettlementEntries
 // ——页面预览与确认时落账本是同一条规则）、可提交判定
 //（canSubmitVerdict，disputed 且未裁决才出表单）、能否要求 Rework
-//（canOrderRework，没下过才允许）、Rework 后终裁提示
-//（escalatedAfterRework，靠 reworkOrdered 加状态推断，不新增字段）。
+//（canOrderRework，没下过才允许）、Rework 后两种来源的提示
+//（escalatedAfterRework 只认 escalate 留痕，reworkExpiredToOperator
+//认返工超时退回，都按 reworkOrdered 加 escalatedAt 有无区分，不新增
+//字段，#2398）。
 // 路由接线与门禁在 app/routes/operator.disputes.$assignmentId.test.ts。
 import { describe, expect, it } from "vitest";
 
@@ -19,6 +21,7 @@ import {
   canOrderRework,
   canSubmitVerdict,
   escalatedAfterRework,
+  reworkExpiredToOperator,
   rulingSettlement,
 } from "./dispute-verdict-form";
 import {
@@ -266,19 +269,28 @@ describe("canOrderRework", () => {
 });
 
 describe("escalatedAfterRework", () => {
-  // 两次打回自动进 Dispute 的单子没有 reworkOrderedAt：不显示提示。
+  // #2398 起只认 Requester 交终裁的留痕（#1349 写入的 escalatedAt）：
+  // escalatedAt 为空的单子（返工超时自动退回、老数据）不显示交终裁
+  // 提示，归 reworkExpiredToOperator。escalatedAt 传页面下发的显示串，
+  // 没 escalate 过为 null。
   it("disputed 但没下过 Rework：false（两次打回自动进 Dispute）", () => {
-    expect(escalatedAfterRework("disputed", false)).toBe(false);
+    expect(escalatedAfterRework("disputed", false, null)).toBe(false);
+    expect(escalatedAfterRework("disputed", false, "14 Dec, 16:05")).toBe(
+      false,
+    );
   });
 
-  // 提示条件只看「disputed + 下过 Rework」，不看裁决状态：资金裁决
-  // 提交后、待财务确认期间（status 是 pendingFinance）提示不消失。
-  it("disputed 且下过 Rework：true（escalate 回来待终裁；已提交资金裁决待确认也一样）", () => {
-    expect(escalatedAfterRework("disputed", true)).toBe(true);
+  // 提示条件只看「disputed + 下过 Rework + 有 escalate 留痕」，不看
+  // 裁决状态：资金裁决提交后、待财务确认期间（status 是 pendingFinance）
+  // 提示不消失。
+  it("disputed 且下过 Rework：escalatedAt 有值 true、为空 false（空的是返工超时退回）", () => {
+    expect(escalatedAfterRework("disputed", true, "14 Dec, 16:05")).toBe(true);
+    expect(escalatedAfterRework("disputed", true, null)).toBe(false);
   });
 
-  it("下了 Rework 但 Assignment 还在 rejected（没 escalate）：false", () => {
-    expect(escalatedAfterRework("rejected", true)).toBe(false);
+  it("下了 Rework 但 Assignment 还在 rejected：false（留痕有无都一样）", () => {
+    expect(escalatedAfterRework("rejected", true, "14 Dec, 16:05")).toBe(false);
+    expect(escalatedAfterRework("rejected", true, null)).toBe(false);
   });
 
   it("其他状态（已结案等）：false", () => {
@@ -289,7 +301,45 @@ describe("escalatedAfterRework", () => {
       "accepted",
       "withdrawn",
     ] as const) {
-      expect(escalatedAfterRework(status, true)).toBe(false);
+      expect(escalatedAfterRework(status, true, "14 Dec, 16:05")).toBe(false);
+    }
+  });
+});
+
+describe("reworkExpiredToOperator（#2398 返工超时退回的提示）", () => {
+  // autoDisputeDue 把 Rework 满 48 小时未重交的 Assignment 退回
+  // disputed、Dispute 记录一个字段都不写：disputed + 下过 Rework +
+  // escalatedAt 为空即是返工超时退回。与 escalatedAfterRework 互斥。
+  it("disputed 且下过 Rework 且 escalatedAt 为空：true", () => {
+    expect(reworkExpiredToOperator("disputed", true, null)).toBe(true);
+  });
+
+  it("escalatedAt 有值：false（Requester 交终裁，提示归 escalatedAfterRework）", () => {
+    expect(reworkExpiredToOperator("disputed", true, "14 Dec, 16:05")).toBe(
+      false,
+    );
+  });
+
+  it("disputed 但没下过 Rework：false（两次打回自动进 Dispute）", () => {
+    expect(reworkExpiredToOperator("disputed", false, null)).toBe(false);
+  });
+
+  it("下了 Rework 但还在 rejected（返工中，还没到期）：false", () => {
+    expect(reworkExpiredToOperator("rejected", true, null)).toBe(false);
+    expect(reworkExpiredToOperator("rejected", true, "14 Dec, 16:05")).toBe(
+      false,
+    );
+  });
+
+  it("其他状态（已结案等）：false", () => {
+    for (const status of [
+      "grabbed",
+      "checkedIn",
+      "evidenceSubmitted",
+      "accepted",
+      "withdrawn",
+    ] as const) {
+      expect(reworkExpiredToOperator(status, true, null)).toBe(false);
     }
   });
 });
