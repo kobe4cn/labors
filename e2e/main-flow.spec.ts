@@ -15628,14 +15628,14 @@ test.describe.serial("主链路", () => {
       rulingCard.getByRole("radio", { name: "Order Rework" }),
     ).toHaveCount(0);
 
-    // zh-CN：同一张单切语言再断言一次，完后切回 en 不漏偏好。
+    // zh-CN：同一张单切语言再断言一次，完后切回 en 不漏偏好。断言用页面
+    // 级 locator：上面的 rulingCard 是按英文标题「Ruling status」定位的，
+    // 切语言后标题跟着翻译，用它找 zh 文案必然落空。
     await switchLang(page, "zh-CN", `/operator/disputes/${assignment.id}`);
-    await expect(
-      rulingCard.getByText("返工期限已过，已退回运营终裁。"),
-    ).toHaveCount(1);
-    await expect(
-      rulingCard.getByText("这单 Dispute 曾被要求返工"),
-    ).toHaveCount(0);
+    await expect(page.getByText("返工期限已过，已退回运营终裁。")).toHaveCount(
+      1,
+    );
+    await expect(page.getByText("这单 Dispute 曾被要求返工")).toHaveCount(0);
     await switchLang(page, "en", `/operator/disputes/${assignment.id}`);
   });
 

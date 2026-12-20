@@ -167,6 +167,13 @@ export async function advanceRefunds(): Promise<void> {
     notifier: new FakeNotifier(),
     photos: e2ePhotoStore(),
     sms: new FakeSmsSender(),
+    // Dispute 存储照生产组装（app/core/marketplace.server.ts）注入（#2398
+    // 代理验收补充）：内置的 autoDisputeDue 靠 listReworkExpiring 找
+    // Rework 满 48 小时未重交的候选，不注入时 context 兜底按「没有候选」
+    // 空转（app/core/marketplace/context.ts），#2396 的自动退回在推进里
+    // 永远不触发。其余用例不受影响：Rework 都在本轮内下达（48 小时内），
+    // 只有显式 backdateReworkOrder 的单会被退回。
+    disputes: new PostgresDisputeStore(pool),
     // 派发上限放大（#2361 代理验收补充）：e2e 共用一个库，前面用例留下的
     // 退款分录（没有付款记录等每轮都跳过的）一直占着生产默认的每轮 50
     // 条名额，用例一多，「推进一次两笔都发出」的断言就会把后面的分录挤到
