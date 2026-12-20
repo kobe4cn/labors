@@ -21,7 +21,6 @@
 // 独有的 id / 号段；桩记录跨用例累积，只断言本用例前后的增量。退款号与
 // 原因只出现在断言里，不打进别的日志。
 import { expect, test, type Page } from "@playwright/test";
-import Stripe from "stripe";
 
 import type { LedgerEntry } from "../app/core/ledger";
 import { advanceRefunds, pool, repo } from "./support/db";
@@ -35,6 +34,7 @@ import { registerStubRefund, stubRequests } from "./support/external-api-stub";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
 import { fullPageScreenshot } from "./support/screenshot";
+import { postStripeWebhookEvent } from "./support/stripe-webhook";
 
 // 发码 60 秒限频：两个账号都现建、各只登录一次。号段 +64210000214 起，
 // 不与别的 spec 共用。
@@ -849,34 +849,20 @@ test("作废并重新派发场景：已派发的退款收到 refund.failed，满
 
   // 异步失败：用服务进程同一个 STRIPE_WEBHOOK_SECRET 签一条 refund.failed
   //（metadata 带分录 id，记为 platform），POST 到真实 webhook 路由。
-  const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET ?? "whsec_e2e";
-  const payload = JSON.stringify({
+  const webhookStatus = await postStripeWebhookEvent(page.request, {
     id: `evt_e2e_2277_${Date.now().toString(36)}`,
-    object: "event",
     type: "refund.failed",
     created: Math.floor(Date.now() / 1000),
-    data: {
-      object: {
-        id: failedRefundId,
-        object: "refund",
-        payment_intent: paymentIntent,
-        amount: priceEntry.amount,
-        status: "failed",
-        metadata: { ledgerEntryId: priceEntry.id },
-      },
+    object: {
+      id: failedRefundId,
+      object: "refund",
+      payment_intent: paymentIntent,
+      amount: priceEntry.amount,
+      status: "failed",
+      metadata: { ledgerEntryId: priceEntry.id },
     },
   });
-  const webhook = await page.request.post("/payments/stripe/webhook", {
-    headers: {
-      "content-type": "application/json",
-      "stripe-signature": Stripe.webhooks.generateTestHeaderString({
-        payload,
-        secret: webhookSecret,
-      }),
-    },
-    data: payload,
-  });
-  expect(webhook.status()).toBe(200);
+  expect(webhookStatus).toBe(200);
 
   // 财务 Operator 从详情页入口进登记页：「失败的退款」里有这一行，状态
   // Failed；派发不到 24 小时，按钮禁用并说明何时可作废。
