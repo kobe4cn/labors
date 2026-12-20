@@ -169,6 +169,46 @@ test("证据页 finance 驳回待确认裁决：回到未裁决、资金类表�
   ).toHaveCount(1);
   await expect(rulingCard.getByRole("alert")).toHaveCount(0);
 
+  // #2412：手工构造的驳回请求不带 submittedAt（页面正常走不到）→ 400，
+  // 卡片里显示确认、驳回通用的提示（不再只说「这次确认」）；裁决仍待
+  // 财务确认、账本不动。用页面内的原生表单提交（整页 POST 回本路由）。
+  const ledgerBeforeInvalidReject = await repo.listLedgerEntries();
+  const invalidReject = page.waitForResponse(
+    (response) =>
+      response.request().method() === "POST" &&
+      response.url().includes(`/operator/disputes/${assignment.id}`),
+  );
+  await page.evaluate(() => {
+    const form = document.createElement("form");
+    form.method = "post";
+    form.action = window.location.pathname;
+    const input = document.createElement("input");
+    input.type = "hidden";
+    input.name = "intent";
+    input.value = "rejectVerdict";
+    form.appendChild(input);
+    document.body.appendChild(form);
+    form.submit();
+  });
+  expect((await invalidReject).status()).toBe(400);
+  await expect(
+    rulingCard.getByRole("alert").filter({
+      hasText:
+        "This request did not include the submitted time recorded when the page loaded. Reload the page and try again.",
+    }),
+  ).toBeVisible();
+  await expect(
+    rulingCard.getByText("Pending finance confirmation"),
+  ).toBeVisible();
+  expect(await repo.listLedgerEntries()).toEqual(ledgerBeforeInvalidReject);
+  await fullPageScreenshot(
+    page,
+    `${SHOTS}/02b-reject-without-submitted-at.png`,
+  );
+  // 不用 reload：刷新整页 POST 的结果页会重发 POST，改为重新打开证据页。
+  await page.goto(`/operator/disputes/${assignment.id}`);
+  await expect(rulingCard.getByRole("alert")).toHaveCount(0);
+
   await rulingCard.getByRole("button", { name: "Confirm ruling" }).click();
   const dialog = page.getByRole("dialog");
   await expect(dialog).toBeVisible();
