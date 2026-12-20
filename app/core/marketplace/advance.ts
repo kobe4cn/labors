@@ -40,7 +40,8 @@ export function createAdvanceCommands(ctx: MarketplaceContext): AdvanceCommands 
             return;
           }
         }
-        // 内置规则（72 小时自动 Acceptance、48 小时自动 Dispute、剩 12
+        // 内置规则（72 小时自动 Acceptance、48 小时自动 Dispute 与
+        // Rework 满 48 小时未重交自动退回 disputed（#2396）、剩 12
         // 小时验收提醒、2 小时 Variation 超时拒绝、过期前 24 小时加价
         // 提醒）在注入的 dueRules 之前执行；加价提醒排在最后：同一轮里
         // 注册了 Time Window 过期（#391）的 Job 也是先提醒再过期

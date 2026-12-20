@@ -1,4 +1,14 @@
-import { and, asc, desc, eq, isNotNull, isNull, ne, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  isNotNull,
+  isNull,
+  lte,
+  ne,
+  sql,
+} from "drizzle-orm";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
@@ -183,6 +193,23 @@ export class PostgresDisputeStore implements DisputeStore {
     const rows = await this.db
       .select()
       .from(schema.disputes)
+      .orderBy(asc(schema.disputes.seq));
+    return rows.map(recordFromRow);
+  }
+
+  async listReworkExpiring(cutoff: Date): Promise<DisputeRecord[]> {
+    // 一次查出（#2396）：过滤全在 WHERE 里，候选数不引发逐单补查
+    const rows = await this.db
+      .select()
+      .from(schema.disputes)
+      .where(
+        and(
+          isNotNull(schema.disputes.reworkOrderedAt),
+          lte(schema.disputes.reworkOrderedAt, cutoff),
+          isNull(schema.disputes.verdictKind),
+          isNull(schema.disputes.confirmedAt),
+        ),
+      )
       .orderBy(asc(schema.disputes.seq));
     return rows.map(recordFromRow);
   }

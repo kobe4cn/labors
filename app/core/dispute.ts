@@ -507,6 +507,13 @@ export interface DisputeStore {
   /** 全部记录，按插入顺序返回。 */
   listAll(): Promise<DisputeRecord[]>;
   /**
+   * Rework 下达后到期的候选（#2396）：rework_ordered_at 已设且
+   * <= cutoff、还没提交裁决（verdict_kind 为空）且未确认（confirmed_at
+   * 为空）的记录。advanceToNow 的自动退回用它一次查出候选，查库次数
+   * 不随返工中的单子数增长；按插入顺序返回。
+   */
+  listReworkExpiring(cutoff: Date): Promise<DisputeRecord[]>;
+  /**
    * 按 photoRefs 里的一个 ref 查记录（#658：/photos/:ref 的 Dispute
    * 授权分支）：完整相等才算命中（不是子串匹配），命中返回副本，
    * 没有（含 ref 是别的 ref 的前缀）返回 undefined。
@@ -687,6 +694,18 @@ export class InMemoryDisputeStore implements DisputeStore {
 
   async listAll(): Promise<DisputeRecord[]> {
     return this.records.map(copyDisputeRecord);
+  }
+
+  async listReworkExpiring(cutoff: Date): Promise<DisputeRecord[]> {
+    return this.records
+      .filter(
+        (record) =>
+          record.reworkOrderedAt !== undefined &&
+          record.reworkOrderedAt.getTime() <= cutoff.getTime() &&
+          record.verdictKind === undefined &&
+          record.confirmedAt === undefined,
+      )
+      .map(copyDisputeRecord);
   }
 
   async findByPhotoRef(ref: string): Promise<DisputeRecord | undefined> {

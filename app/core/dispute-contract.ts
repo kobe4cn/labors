@@ -485,6 +485,72 @@ export function disputeStoreContract(
       expect(await handle.assignmentStatus("assignment-1")).toBe("rejected");
     });
 
+    it("listReworkExpiring：下过 Rework、没提交裁决也没确认的记录按 <= cutoff 查出（#2396 验收标准 2）", async () => {
+      await store.create(newRecord("assignment-1"));
+      await store.orderReworkAndReject(
+        "assignment-1",
+        { reworkOrderedBy: "operator-1", reworkOrderedAt: SUBMITTED_AT },
+        disputedPrecondition(),
+      );
+      // 差 1ms 到 cutoff：不算到期（rework_ordered_at <= cutoff 才返回）
+      expect(
+        await store.listReworkExpiring(new Date(SUBMITTED_AT.getTime() - 1)),
+      ).toEqual([]);
+      // 恰好到 cutoff：算到期
+      expect(await store.listReworkExpiring(SUBMITTED_AT)).toEqual([
+        expect.objectContaining({ assignmentId: "assignment-1" }),
+      ]);
+    });
+
+    it("listReworkExpiring：没下过 Rework、已提交裁决、已确认的记录都不返回（#2396 验收标准 2）", async () => {
+      const farFuture = new Date("2999-01-01T00:00:00.000Z");
+      await store.create(newRecord("assignment-1"));
+      // 没下过 Rework：rework_ordered_at 为空
+      expect(await store.listReworkExpiring(farFuture)).toEqual([]);
+
+      await store.orderReworkAndReject(
+        "assignment-1",
+        { reworkOrderedBy: "operator-1", reworkOrderedAt: SUBMITTED_AT },
+        disputedPrecondition(),
+      );
+      expect(await store.listReworkExpiring(farFuture)).toHaveLength(1);
+
+      // 提交裁决（verdict_kind 非空）后不再返回
+      await store.submitVerdict("assignment-1", {
+        verdictKind: "payWorker",
+        submittedBy: "operator-1",
+        submittedAt: RESUBMITTED_AT,
+      });
+      expect(await store.listReworkExpiring(farFuture)).toEqual([]);
+
+      // 已确认（confirmed_at 非空）的记录同样不返回：照 #549 escalate
+      // 的路径把 Assignment 送回 disputed，确认才写得进
+      await store.create(newRecord("assignment-2"));
+      await store.orderReworkAndReject(
+        "assignment-2",
+        { reworkOrderedBy: "operator-1", reworkOrderedAt: SUBMITTED_AT },
+        disputedPrecondition(),
+      );
+      await handle.setAssignmentStatus("assignment-2", "evidenceSubmitted");
+      await handle.setAssignmentStatus("assignment-2", "disputed");
+      await store.submitVerdict("assignment-2", {
+        verdictKind: "refundRequester",
+        submittedBy: "operator-2",
+        submittedAt: RESUBMITTED_AT,
+      });
+      const confirmed = await store.confirmWithEntries(
+        "assignment-2",
+        {
+          confirmedBy: "operator-finance",
+          confirmedAt: CONFIRMED_AT,
+          resolvedAt: CONFIRMED_AT,
+        },
+        settlementEntries(newRecord("assignment-2")),
+      );
+      expect(confirmed?.confirmedAt).toEqual(CONFIRMED_AT);
+      expect(await store.listReworkExpiring(farFuture)).toEqual([]);
+    });
+
     it("recordEscalation：没有交过终裁时写入留痕，其余字段不变（#1349 验收标准 1）", async () => {
       await store.create(newRecord("assignment-1"));
       // 先下过 Rework（escalate 的前置），留痕照写

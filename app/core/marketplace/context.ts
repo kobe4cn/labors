@@ -31,13 +31,15 @@ export interface MarketplaceDeps {
   dueRules?: Array<(now: Date) => Promise<void>>;
   /**
    * Dispute 记录的读取（#587）：rateAssignment 判断 disputed 的单是否
-   * 结案要读它；getReliability 读该 Worker 的败诉事件（#897）。可
-   * 选——缺省兜底成「永远查不到记录、没有败诉事件」，disputed 的单
-   * 一律视为未结案、不可评（fail-closed，口径同 #576
-   * getJobContact：缺依赖就拒绝，不跳过检查；accepted 的单不读它，
-   * 不受影响）。生产由 marketplace.server.ts 传 Postgres 适配器。
+   * 结案要读它；getReliability 读该 Worker 的败诉事件（#897）；
+   * autoDisputeDue 用 listReworkExpiring 一次查出 Rework 到期的候选
+   *（#2396）。可选——缺省兜底成「永远查不到记录、没有败诉事件、没有
+   * Rework 到期的候选」，disputed 的单一律视为未结案、不可评
+   *（fail-closed，口径同 #576 getJobContact：缺依赖就拒绝，不跳过
+   * 检查；accepted 的单不读它，不受影响）。生产由
+   * marketplace.server.ts 传 Postgres 适配器。
    */
-  disputes?: Pick<DisputeStore, "get" | "lossEventsForWorker">;
+  disputes?: Pick<DisputeStore, "get" | "lossEventsForWorker" | "listReworkExpiring">;
   /**
    * Recovery 事件的读取（#1047）：getReliability 与 grab 的 Reliability
    * 拦截读该 Worker 拒绝返修 / 返修超时的事件。可选——缺省兜底成
@@ -61,7 +63,7 @@ export interface MarketplaceContext {
   readonly photos: PhotoStore;
   readonly dueRules: ReadonlyArray<(now: Date) => Promise<void>>;
   /** 见 MarketplaceDeps.disputes（#587、#897）：必填，缺省已在组装时兜底。 */
-  readonly disputes: Pick<DisputeStore, "get" | "lossEventsForWorker">;
+  readonly disputes: Pick<DisputeStore, "get" | "lossEventsForWorker" | "listReworkExpiring">;
   /** 见 MarketplaceDeps.recoveries（#1047）：必填，缺省已在组装时兜底。 */
   readonly recoveries: Pick<WarrantyClaimStore, "recoveryEventsForWorker">;
 }
@@ -85,6 +87,9 @@ export function createMarketplaceContext(
         get: async () => undefined,
         // #897：没注入 Dispute 存储时按「没有败诉事件」处理，不抛错。
         lossEventsForWorker: async () => [],
+        // #2396：没注入时按「没有 Rework 到期的候选」处理，自动退回
+        // 空转（不抛错），已有的行为不变。
+        listReworkExpiring: async () => [],
       },
     recoveries:
       deps.recoveries ?? {

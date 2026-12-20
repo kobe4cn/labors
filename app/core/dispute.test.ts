@@ -18,6 +18,7 @@ import {
 } from "./fakes";
 import { withInstantPayment } from "./fakes/instant-payment";
 import { balances, type LedgerEntry } from "./ledger";
+import { REWORK_WINDOW_MS } from "./acceptance";
 import { createMarketplace } from "./marketplace";
 import { preconditionOf } from "./marketplace/shared";
 import {
@@ -661,19 +662,36 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     // #657：说明所附照片走独立仓库（与 marketplace 各一个，ref 从 photo-1
     // 起数），断言照片内容的用例直接读它。
     const photos = new InMemoryPhotoStore();
+    // marketplace 命令（raiseDispute 等）自己的通知渠道（#1781）：
+    // 断言自动退回不发 disputeOpened 时读它（#2396）
+    const marketplaceNotifier = new FakeNotifier();
     const marketplace = withInstantPayment(createMarketplace({
       clock,
       repo,
       payments: new FakePaymentGateway(),
-      notifier: new FakeNotifier(),
+      // 与 Dispute 门面的通知渠道分开（见下）：断言 raiseDispute /
+      // 自动退回发的 disputeOpened 不被门面的事件混入
+      notifier: marketplaceNotifier,
       photos: new InMemoryPhotoStore(),
       sms: new FakeSmsSender(),
+      // 与生产同构（#2396）：autoDisputeDue 读同一个 Dispute 存储拿
+      // Rework 到期的候选，advanceToNow 的自动退回走得到真实记录
+      disputes: store,
     }));
     // Dispute 门面的通知走自己的假渠道（与 marketplace 的分开）：断言
     // escalate / confirmVerdict 发的事件不被 raiseDispute 等造数通知混入
     const notifier = new FakeNotifier();
     const disputes = createDisputes({ clock, repo, store, photos, notifier });
-    return { clock, repo, store, photos, marketplace, disputes, notifier };
+    return {
+      clock,
+      repo,
+      store,
+      photos,
+      marketplace,
+      disputes,
+      notifier,
+      marketplaceNotifier,
+    };
   }
 
   interface Ctx extends Awaited<ReturnType<typeof setup>> {
@@ -1225,6 +1243,82 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     expect(confirmed.resolvedAt).toBeDefined();
     expect((await repo.listLedgerEntries()).length).toBeGreaterThan(
       LEDGER_AFTER_PUBLISH,
+    );
+  });
+
+  it("Rework 满 48 小时未重交：advanceToNow 自动退回 disputed（disputedAt 不改写、不发通知、不写账），资金裁决照常终裁，再下 Rework 被挡（#2396 验收标准 3）", async () => {
+    const ctx = await disputedCtx();
+    const {
+      disputes,
+      marketplace,
+      repo,
+      store,
+      clock,
+      marketplaceNotifier,
+      assignment,
+    } = ctx;
+
+    const ordered = await disputes.orderRework("operator-1", ctx.assignmentId);
+    const reworkOrderedAt = ordered.reworkOrderedAt;
+    assertDefined(reworkOrderedAt);
+    // raiseDispute 按 ADR 0007 展开收件人：Requester 与 Worker 各一条
+    // disputeOpened。记下推进前的条数，自动退回不再追加
+    const disputeOpenedBefore = marketplaceNotifier.items.filter(
+      (n) => n.event.kind === "disputeOpened",
+    ).length;
+    // 下 Rework 后 Worker 一直没有重新提交：时钟走到期满
+    clock.advance(REWORK_WINDOW_MS);
+    await marketplace.advanceToNow();
+
+    // 自动退回：disputed、沿用原 disputedAt（还是同一次 Dispute，#547）
+    const reverted = await repo.getAssignment(ctx.assignmentId);
+    assertDefined(reverted);
+    expect(reverted.status).toBe("disputed");
+    expect(reverted.disputedAt).toEqual(assignment.disputedAt);
+    // 不写账本（资金留在 SECURED，ADR 0004）
+    expect(await repo.listLedgerEntries()).toHaveLength(LEDGER_AFTER_PUBLISH);
+    // 不发通知（#433 的 sandcastle:decided）：disputeOpened 还是
+    // raiseDispute 发的那几条，自动退回不再追加
+    expect(
+      marketplaceNotifier.items.filter((n) => n.event.kind === "disputeOpened"),
+    ).toHaveLength(disputeOpenedBefore);
+    // 记录原样：留痕还在、裁决与确认都空，退回不是第二次 Dispute
+    const record = await store.get(ctx.assignmentId);
+    assertDefined(record);
+    expect(record.reworkOrderedAt).toEqual(reworkOrderedAt);
+    expect(record.verdictKind).toBeUndefined();
+    expect(record.confirmedAt).toBeUndefined();
+
+    // 退回后再下 Rework 仍被挡：同一个 Dispute 只能 Rework 一次
+    await expect(
+      disputes.orderRework("operator-2", ctx.assignmentId),
+    ).rejects.toThrow(DisputeStateError);
+    // 状态没有因被挡的第二次 Rework 变化
+    expect((await repo.getAssignment(ctx.assignmentId))?.status).toBe(
+      "disputed",
+    );
+
+    // Operator 提交资金类裁决（全退 Requester）……
+    const submitted = await disputes.submitMoneyVerdict(
+      "operator-2",
+      ctx.assignmentId,
+      { kind: "refundRequester" },
+    );
+    expect(submitted.verdictKind).toBe("refundRequester");
+    // ……财务（另一位）确认后照常结案写账本
+    const confirmed = await disputes.confirmVerdict(
+      "operator-finance",
+      ctx.assignmentId,
+    );
+    expect(confirmed.resolvedAt).toBeDefined();
+    const entries = await repo.listLedgerEntries();
+    expect(entries.length).toBeGreaterThan(LEDGER_AFTER_PUBLISH);
+    expect(entries).toContainEqual(
+      expect.objectContaining({
+        from: `SECURED:${ctx.job.id}`,
+        to: `REQUESTER:${assignment.requesterId}`,
+        memo: "Dispute: Refund Requester",
+      }),
     );
   });
 
