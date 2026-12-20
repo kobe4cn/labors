@@ -4,8 +4,9 @@
 // 批准后 Worker 从通知页点通知，直达 Assignment 详情看到「Variation
 // approved」；#1778 / #1534 的决定：newJobAvailable 直达 Job 详情。
 //
-// 批准要支付网关，e2e 服务跑在生产构建上没有网关（isPaymentGatewayAvailable()
-// 为 false），Job 详情的「Approve」按钮不渲染、action 也会拒绝——所以
+// 批准要经支付网关，e2e 服务跑在生产构建上没配 Stripe 收款（收款开关
+// isPaymentCollectionAvailable() 为 false，动钱入口也按它放行，#2365），
+// Job 详情的「Approve」按钮不渲染、action 也会拒绝——所以
 // Requester 一侧只断言走到 #variation、区块里「Reject」可见且「Approve」
 // 数量为 0，批准由测试进程直调 approveVariationWithInboxE2e（通知照生产
 // 组装写库），页面上点「Approve」等接上网关后在 #1817 补（#1786 的

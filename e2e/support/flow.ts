@@ -617,8 +617,9 @@ export async function raiseE2eWarrantyDisputeWithPhoto(
 
 /**
  * Requester 批准待批准的 Variation（#602）：批准要经支付网关补付，e2e
- * 服务跑在生产构建上没有网关（isPaymentGatewayAvailable() 为 false），
- * 详情页不渲染「Approve」按钮（loader 的 paymentAvailable），所以由测试
+ * 服务跑在生产构建上没配 Stripe 收款（收款开关关着，动钱入口也按它
+ * 放行，#2365），详情页不渲染「Approve」按钮（loader 的 paymentAvailable），
+ * 所以由测试
  * 进程直调真实 approveVariation（fake 网关补付、真实账本落库），UI 只
  * 断言批准后的展示；拒绝不需要网关，仍走页面按钮。批准只记待补付
  *（#2186，ADR 0018），e2e 夹具包了 withInstantPayment：补付立即到账
