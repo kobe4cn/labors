@@ -665,7 +665,7 @@ OIDC 部署角色（`infra/github-oidc.tf`）；task 角色的 `ssmmessages` 通
 | `…-ops-alert-stripe-webhook-signature-invalid` | webhook 签名验证失败（阈值 10，零星几行多半是扫描器） | [小节](#告警-ops-alert-stripe-webhook-signature-invalid)：持续出现时核对 `STRIPE_WEBHOOK_SECRET` | `infra/monitoring.tf` |
 | `…-ops-alert-topup-intent-mismatch` | 带 `topUpId` 的到账在库里查不到 Top-up 或 PI 为空 / 对不上，钱没自动退 | [小节](#告警-ops-alert-topup-intent-mismatch)：按 `topUpId` / `intentId` 对照 Stripe 后台与 `top_ups` 表，人工决定是否退款 | `infra/monitoring.tf` |
 | `…-ops-alert-topup-refund-error` | Top-up 到账不能生效时的自动全额退款抛错 | [小节](#告警-ops-alert-topup-refund-error)：按 `error=` 看原因，Stripe 侧查请求日志 | `infra/monitoring.tf` |
-| `…-ops-alert-variation-topup-cancel-failed` | Variation 超时被拒后取消 / 作废它名下待补付 Top-up 时抛错，Top-up 留 pending | [小节](#告警-ops-alert-variation-topup-cancel-failed)：按 `topUpId` / `intentId` 到 Stripe 后台看 PI 状态，未扣款就手动取消 | `infra/monitoring.tf` |
+| `…-ops-alert-variation-topup-cancel-failed` | Variation 被拒（调度超时推进、Requester 手动拒绝、提交凭证时超时视为拒绝）后取消 / 作废它名下待补付 Top-up 时抛错，Top-up 留 pending | [小节](#告警-ops-alert-variation-topup-cancel-failed)：按 `topUpId` / `intentId` 到 Stripe 后台看 PI 状态，未扣款就手动取消 | `infra/monitoring.tf` |
 | `…-ops-alert-topup-void-failed` | 调度规则作废来源已失效的待补付 Top-up（Price Change：Job 不再 open；Variation：所属 Assignment 不再 checkedIn 或那条 Variation 不再 pending）时抛错，Top-up 留 pending | [小节](#告警-ops-alert-topup-void-failed)：按 `topUpId` / `intentId` 到 Stripe 后台看 PI 状态，未扣款就手动取消，下一轮调度会再试 | `infra/monitoring.tf` |
 | `alb-5xx-ratio` | 5xx 占请求量比例连续 2 轮超阈值 | [小节](#告警-alb-5xx-ratio)：先区分 ELB 5xx（入口层）与 target 5xx（应用报错） | `infra/monitoring-alb.tf` |
 | `alb-unhealthy-hosts` | 有 target 连续 5 分钟不健康 | [小节](#告警-alb-unhealthy-hosts)：先查库与 Web 日志里的 `[healthz]` 失败行 | `infra/monitoring-alb.tf` |
@@ -833,17 +833,19 @@ webhook 回 500，Stripe 会重投、修好前每轮重试。重投时自动再�
 
 ### 告警 `[ops-alert] variation-topup-cancel-failed`
 
-Variation 超时被拒后（#2278），推进时间顺带取消它名下待补付的 Top-up：
-有 PaymentIntent 的先向网关取消再作废，没有的直接作废。这一步对某张
-Top-up 抛错时打这条告警（取消在推进时间里做，多半落 scheduler 组），
-不影响整轮推进；告警带 `topUpId`、有 PI 时带 `intentId`，`error=` 只是
+Variation 被拒后取消它名下待补付的 Top-up（#2278、#2349），入口有三处：
+调度推进把超时的 pending 就地拒绝（多半落 scheduler 组）；Requester 在
+详情页手动拒绝；Worker 提交完工凭证时超时的 pending 被视为拒绝（这两处
+跟着命令落 web 组）。三处同一口径：有 PaymentIntent 的先向网关取消再
+作废，没有的直接作废。这一步对某张 Top-up 抛错时打这条告警，不影响
+拒绝 / 提交凭证本身；告警带 `topUpId`、有 PI 时带 `intentId`，`error=` 只是
 错误类名。这张 Top-up 留在 pending：PI 状态未知，晚到的钱仍会由
 confirmTopUp 全额退回，不会让被拒的 Variation 生效。第一步处理：按
 `intentId` 到 Stripe 后台看这笔 PI——还没扣款就在后台手动取消，再按
 `topUpId` 把 `top_ups` 记录作废；已扣款的等到账后的自动退款（失败会另报
 `topup-refund-error`）。没带 `intentId` 的是作废本身失败，先查数据库。
 带 `assignmentIds`（逗号分隔）而没有 `topUpId` 的，是批量查 Top-up 这一步就失败了：
-这些 Assignment 的 Variation 已按超时拒绝，但名下待补付的 Top-up 这一步一张都没取消。
+这些 Assignment 的 Variation 已被拒绝，但名下待补付的 Top-up 这一步一张都没取消。
 下一轮调度的作废规则会按「那条 Variation 不再 pending」把它们选中再作废（#2348），
 一般不用手动处理；下一轮之后还有 `topup-void-failed` 告警的，按那一节处理。
 

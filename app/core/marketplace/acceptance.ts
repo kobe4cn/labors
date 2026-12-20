@@ -384,8 +384,14 @@ export async function autoRejectVariationDue(
  * 库抛错只记告警、留 pending（PI 状态未知，留在 pending 才能让晚到
  * 的钱走退回路径）。单笔失败只记告警，不让整轮推进抛错
  *（saveSystemState 照常落库）。
+ *
+ * 调用方有三处，口径一致（#2349 拆 2/2）：超时推进
+ * （autoRejectVariationDue）、Requester 手动拒绝（rejectVariation）、
+ * 提交完工凭证把超时 pending 就地拒绝（submitCompletionEvidence）。
+ * 后两处只传一条，且都在转移成功之后调用：转移没落库（并发条件下
+ * 更新落空）绝不能作废。本函数不抛错，调用方不必再包 try。
  */
-async function cancelRejectedVariationTopUps(
+export async function cancelRejectedVariationTopUps(
   ctx: MarketplaceContext,
   rejected: readonly Assignment[],
 ): Promise<void> {
@@ -717,6 +723,11 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
           `notification variationResponded ${next.id}: ${errorName}`,
         );
       }
+      // 名下待补付的 Variation Top-up 同步作废（#2349）：拒绝后这笔
+      // 补付再也不能生效，不等调度规则（topUpVoidRule，#2348）兜底。
+      // 放在通知之后：helper 不抛错（失败只发告警），作废失败不挡
+      // 通知、也不影响拒绝本身。
+      await cancelRejectedVariationTopUps(ctx, [next]);
       return next;
     },
 
