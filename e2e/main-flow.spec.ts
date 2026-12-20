@@ -21,7 +21,6 @@ import {
   type Page,
 } from "@playwright/test";
 import { createCookie } from "react-router";
-import Stripe from "stripe";
 
 import { PRESET_CATEGORIES, snapshotOf } from "../app/core/category";
 import { assertCents } from "../app/core/money";
@@ -67,6 +66,7 @@ import { login } from "./support/login";
 import { submitNativeForm } from "./support/native-form";
 import { clickNav } from "./support/navigation";
 import { fullPageScreenshot } from "./support/screenshot";
+import { postStripeWebhookEvent } from "./support/stripe-webhook";
 import {
   abandon,
   approveVariationE2e,
@@ -3360,40 +3360,24 @@ test.describe.serial("主链路", () => {
   // 上下文 POST 到真实的 webhook 路由。
   test("Top-up 到账 webhook：带 topUpId 的 succeeded 改价记两笔、重放不重复记账，failed / canceled 什么都不动（#2039）", async () => {
     const page = requesterPage!;
-    const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET ?? "whsec_e2e";
-    const postIntentEvent = async (
+    const postIntentEvent = (
       type: string,
       intentId: string,
       metadata: Record<string, string>,
       eventId: string,
-    ) => {
-      const payload = JSON.stringify({
+    ) =>
+      postStripeWebhookEvent(page.request, {
         id: eventId,
-        object: "event",
         type,
-        data: {
-          object: {
-            id: intentId,
-            object: "payment_intent",
-            amount: 3150,
-            currency: "nzd",
-            customer: null,
-            metadata,
-          },
+        object: {
+          id: intentId,
+          object: "payment_intent",
+          amount: 3150,
+          currency: "nzd",
+          customer: null,
+          metadata,
         },
       });
-      const response = await page.request.post("/payments/stripe/webhook", {
-        headers: {
-          "content-type": "application/json",
-          "stripe-signature": Stripe.webhooks.generateTestHeaderString({
-            payload,
-            secret: webhookSecret,
-          }),
-        },
-        data: payload,
-      });
-      return response.status();
-    };
     const ledgerOf = async (jobId: string) =>
       (await repo.listLedgerEntries())
         .filter((entry) => entry.jobId === jobId)
@@ -3512,28 +3496,15 @@ test.describe.serial("主链路", () => {
   // 单测 app/routes/payments.stripe.webhook.test.ts 断言。
   test("Stripe 退款 webhook：网关外退款计入、派发按余额封顶，refund.failed 落 failed 不重发，不可信事件体不写库（#2130）", async () => {
     const page = requesterPage!;
-    const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET ?? "whsec_e2e";
     let eventSeq = 0;
-    const postRefundEvent = async (type: string, refund: unknown) => {
+    const postRefundEvent = (type: string, refund: unknown) => {
       eventSeq += 1;
-      const payload = JSON.stringify({
+      return postStripeWebhookEvent(page.request, {
         id: `evt_e2e_refund_${eventSeq}`,
-        object: "event",
         type,
         created: Math.floor(Date.now() / 1000),
-        data: { object: refund },
+        object: refund,
       });
-      const response = await page.request.post("/payments/stripe/webhook", {
-        headers: {
-          "content-type": "application/json",
-          "stripe-signature": Stripe.webhooks.generateTestHeaderString({
-            payload,
-            secret: webhookSecret,
-          }),
-        },
-        data: payload,
-      });
-      return response.status();
     };
     const eventOf = async (refundId: string) =>
       (await repo.listGatewayRefundEvents()).find(
