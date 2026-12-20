@@ -2209,7 +2209,19 @@ describePg("按分录批量查已作废退款号（PG 专属，#2374）", () => 
     );
   }
 
-  it("查库次数是常数：多条分录也是 1 次，空列表 0 次", async () => {
+  it("迁移给 gateway_refund_voids(ledger_entry_id) 建了索引", async () => {
+    const { rows } = await pool.query<{ indexdef: string }>(
+      `SELECT indexdef FROM pg_indexes
+        WHERE tablename = 'gateway_refund_voids'
+          AND indexname = 'gateway_refund_voids_ledger_entry_id_idx'`,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0].indexdef).toBe(
+      "CREATE INDEX gateway_refund_voids_ledger_entry_id_idx ON public.gateway_refund_voids USING btree (ledger_entry_id)",
+    );
+  });
+
+  it("查库次数是常数：1 条和多条分录都是 1 次，空列表 0 次", async () => {
     const entryA = await refundEntry("job-vref-a");
     const entryB = await refundEntry("job-vref-b");
     await insertVoid(entryA.id, "re_vref_a");
@@ -2217,6 +2229,12 @@ describePg("按分录批量查已作废退款号（PG 专属，#2374）", () => 
 
     const query = vi.spyOn(pool, "query");
     try {
+      expect(await repo.listGatewayRefundVoidedReferences([entryA.id])).toEqual(
+        new Map([[entryA.id, new Set(["re_vref_a"])]]),
+      );
+      expect(query).toHaveBeenCalledTimes(1);
+      query.mockClear();
+
       const both = await repo.listGatewayRefundVoidedReferences([
         entryA.id,
         entryB.id,
