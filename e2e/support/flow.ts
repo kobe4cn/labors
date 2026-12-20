@@ -544,6 +544,18 @@ export function confirmMoneyVerdict(
 }
 
 /**
+ * finance Operator 驳回待确认的资金类裁决（#2407 的旧页面冲突支线）：
+ * 走 core 门面，不带校验值，裁决回到未裁决、不动账本。驳回人不能是
+ * 提交人本人（四眼原则）。
+ */
+export function rejectMoneyVerdict(
+  financeOperatorId: string,
+  assignmentId: string,
+) {
+  return disputes().rejectVerdict(financeOperatorId, assignmentId);
+}
+
+/**
  * Worker 带说明与一张照片发起 Dispute（#658 的 Dispute 照片门禁）：发起
  * Dispute 的页面还没有，走真实的命令层 commandsFor(worker).raiseDispute
  * ——与服务端同一套校验、同一个 S3 桩上传（e2ePhotoStore）、同一张

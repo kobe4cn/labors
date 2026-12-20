@@ -19,6 +19,7 @@ import {
   grabAndCheckIn,
   publishE2eJob,
   raiseE2eDisputeWithPhoto,
+  rejectMoneyVerdict,
   rejectOnce,
   submitEvidence,
   submitMoneyVerdict,
@@ -36,12 +37,19 @@ const ACCOUNTS = {
     role: "operator",
     operatorPermission: "finance",
   },
+  // 另一位 finance（#2407）：只走命令层，在旧页面打开期间驳回裁决。
+  otherFinanceOperator: {
+    id: "operator-2397-finance-2",
+    phone: "+64212397005",
+    role: "operator",
+    operatorPermission: "finance",
+  },
 } as const;
 
 const JOB_TITLE = "E2E reject verdict scenario job";
 const SHOTS = "test-results/dispute-reject-verdict";
 
-test("证据页 finance 驳回待确认裁决：回到未裁决、资金类表单重新出现、账本不变；重新提交后确认结案（#2397）", async ({
+test("证据页 finance 驳回待确认裁决：回到未裁决、资金类表单重新出现、账本不变；旧页面驳回重新提交的裁决得 409（#2407）；重新提交后确认结案（#2397）", async ({
   page,
 }) => {
   for (const account of Object.values(ACCOUNTS)) {
@@ -126,6 +134,41 @@ test("证据页 finance 驳回待确认裁决：回到未裁决、资金类表�
     rulingCard.locator("dd").filter({ hasText: "Refund requester in full" }),
   ).toHaveCount(1);
 
+  // #2407（票面 Browser check 2）：旧页面打开期间，另一位财务驳回、
+  // general 重新提交（仍是 refundRequester，见文件头），旧页面带的是上一次
+  // 提交的时刻——点「驳回」得 409，显示冲突提示，不驳回自己没看到过的新
+  // 裁决；账本不动。
+  await rejectMoneyVerdict(ACCOUNTS.otherFinanceOperator.id, assignment.id);
+  await submitMoneyVerdict(ACCOUNTS.operator.id, assignment.id, {
+    kind: "refundRequester",
+  });
+  const ledgerBeforeStaleReject = await repo.listLedgerEntries();
+  const staleReject = page.waitForResponse(
+    (response) =>
+      response.request().method() === "POST" &&
+      response.url().includes(`/operator/disputes/${assignment.id}`),
+  );
+  await rulingCard.getByRole("button", { name: "Reject ruling" }).click();
+  expect((await staleReject).status()).toBe(409);
+  await expect(
+    rulingCard.getByRole("alert").filter({
+      hasText:
+        "This dispute has already been confirmed, the ruling was rejected or changed, or it is no longer disputed. Reload the page to see the current state.",
+    }),
+  ).toBeVisible();
+  expect(await repo.listLedgerEntries()).toEqual(ledgerBeforeStaleReject);
+  await fullPageScreenshot(page, `${SHOTS}/02-stale-reject-conflict.png`);
+
+  // 刷新后新提交的裁决仍待财务确认（没被旧页面驳回），冲突提示消失。
+  await page.reload();
+  await expect(
+    rulingCard.getByText("Pending finance confirmation"),
+  ).toBeVisible();
+  await expect(
+    rulingCard.locator("dd").filter({ hasText: "Refund requester in full" }),
+  ).toHaveCount(1);
+  await expect(rulingCard.getByRole("alert")).toHaveCount(0);
+
   await rulingCard.getByRole("button", { name: "Confirm ruling" }).click();
   const dialog = page.getByRole("dialog");
   await expect(dialog).toBeVisible();
@@ -145,5 +188,5 @@ test("证据页 finance 驳回待确认裁决：回到未裁决、资金类表�
   await expect(
     rulingCard.getByRole("button", { name: "Reject ruling" }),
   ).toHaveCount(0);
-  await fullPageScreenshot(page, `${SHOTS}/02-confirmed-resolved.png`);
+  await fullPageScreenshot(page, `${SHOTS}/03-confirmed-resolved.png`);
 });
