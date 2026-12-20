@@ -46,7 +46,7 @@ import {
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
   clock: undefined as FakeClock | undefined,
-  // 网关提到共享 state：断言「生产配置下不扣款」要读 charges（打回 3）。
+  // 网关提到共享 state：断言「生产配置下不扣款」要读 paymentIntents（打回 3）。
   gateway: undefined as FakePaymentGateway | undefined,
   production: false,
   // #1010：收款开关（isPaymentCollectionAvailable 的替身值）。生产语义由
@@ -486,9 +486,8 @@ describe("/requester/jobs/new action：金额精度、上限与控制字符在�
 
     expect(result.init.status).toBe(400);
     expect(result.data.errors[field]).toBe(code);
-    expect(state.gateway!.charges).toEqual([]);
-    // 发布扣款走 PaymentIntent（#694），charges 恒为空；要证明「扣款前
-    // 拒绝」必须断言 paymentIntents 也为空（#525）。
+    // 发布扣款走 PaymentIntent（#694）；要证明「扣款前拒绝」必须断言
+    // paymentIntents 为空（#525）。
     expect(state.gateway!.paymentIntents).toEqual([]);
     expect(await state.repo!.listJobs()).toEqual([]);
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
@@ -507,7 +506,6 @@ describe("/requester/jobs/new action：金额精度、上限与控制字符在�
     expect(result.init.status).toBe(400);
     expect(result.data.errors.price).toBe("priceNotPositive");
     expect(result.data.values.price).toBe("0");
-    expect(state.gateway!.charges).toEqual([]);
     expect(state.gateway!.paymentIntents).toEqual([]);
     expect(await state.repo!.listJobs()).toEqual([]);
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
@@ -532,7 +530,6 @@ describe("/requester/jobs/new action：金额精度、上限与控制字符在�
     expect(result.init.status).toBe(400);
     expect(result.data.errors.title).toBe("invalidCharacters");
     expect(result.data.values.title).toBe("\uFFFD");
-    expect(state.gateway!.charges).toEqual([]);
     expect(state.gateway!.paymentIntents).toEqual([]);
     expect(await state.repo!.listJobs()).toEqual([]);
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
@@ -674,7 +671,6 @@ describe("/requester/jobs/new action：Core 拒绝发布（#225）", () => {
       expect(result.init.status).toBe(400);
       expect(result.data.errors).toEqual({ [field]: code });
       expect(result.data.values).toEqual(values);
-      expect(state.gateway!.charges).toEqual([]);
       expect(await state.repo!.listJobs()).toEqual([]);
       expect(await state.repo!.listLedgerEntries()).toEqual([]);
     },
@@ -714,7 +710,6 @@ describe("/requester/jobs/new action：Core 拒绝 categoryId（#305）", () => 
     expect(result.data.errors).toEqual({ categoryId: "required" });
     // 其他输入原样保留（400 回填）。
     expect(result.data.values.title).toBe("Garden tidy-up");
-    expect(state.gateway!.charges).toEqual([]);
     expect(await state.repo!.listJobs()).toEqual([]);
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
   });
@@ -753,7 +748,6 @@ describe("/requester/jobs/new action：Core 拒绝 categoryId（#305）", () => 
 
     expect(result.init.status).toBe(400);
     expect(result.data.errors).toEqual({ categoryId: code });
-    expect(state.gateway!.charges).toEqual([]);
     expect(await state.repo!.listJobs()).toEqual([]);
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
   });
@@ -774,7 +768,6 @@ describe("/requester/jobs/new action：Core 拒绝 categoryId（#305）", () => 
 
     expect(result.init.status).toBe(400);
     expect(result.data.errors).toEqual({ categoryId: "categoryUnavailable" });
-    expect(state.gateway!.charges).toEqual([]);
     expect(await state.repo!.listJobs()).toEqual([]);
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
   });
@@ -830,7 +823,6 @@ describe("/requester/jobs/new action：门禁", () => {
     expect((caught as Response).status).toBe(403);
     expect(await state.repo!.listJobs()).toEqual([]);
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
-    expect(state.gateway!.charges).toEqual([]);
   });
 
   it("只带外站 Referer（无 Origin）的 POST：抛出 403，不发单、不扣款、不记账（#226）", async () => {
@@ -859,7 +851,6 @@ describe("/requester/jobs/new action：门禁", () => {
     expect((caught as Response).status).toBe(403);
     expect(await state.repo!.listJobs()).toEqual([]);
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
-    expect(state.gateway!.charges).toEqual([]);
   });
 
   it("收款不可用（生产没配 Stripe 密钥，#1179 起含配错的情况）POST：503，不写库、不扣款、不记账、不建 PaymentIntent", async () => {
@@ -883,7 +874,6 @@ describe("/requester/jobs/new action：门禁", () => {
     expect(result.data.paymentsUnavailable).toBe(true);
     expect(await state.repo!.listJobs()).toEqual([]);
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
-    expect(state.gateway!.charges).toEqual([]);
     expect(createIntent).not.toHaveBeenCalled();
   });
 
@@ -941,10 +931,9 @@ describe("/requester/jobs/new action：门禁", () => {
     expect(response.headers.get("Location")).toBe(
       `/requester/jobs/${job.id}/pay`,
     );
-    // 收款走 createPaymentIntent（#694），不走 charge；确认由 webhook 做，
+    // 收款走 createPaymentIntent（#694）；确认由 webhook 做，
     // 这里没记账。
     expect(state.gateway!.paymentIntents).toHaveLength(1);
-    expect(state.gateway!.charges).toEqual([]);
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
   });
 });
@@ -976,7 +965,6 @@ describe("/requester/jobs/new action：畸形请求体（#326）", () => {
     expect((caught as { init?: ResponseInit }).init?.status).toBe(400);
     expect(await state.repo!.listJobs()).toEqual([]);
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
-    expect(state.gateway!.charges).toEqual([]);
     expect(state.gateway!.paymentIntents).toEqual([]);
   });
 
@@ -1003,7 +991,6 @@ describe("/requester/jobs/new action：畸形请求体（#326）", () => {
     expect((caught as { init?: ResponseInit }).init?.status).toBe(400);
     expect(await state.repo!.listJobs()).toEqual([]);
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
-    expect(state.gateway!.charges).toEqual([]);
     expect(state.gateway!.paymentIntents).toEqual([]);
   });
 
@@ -1025,7 +1012,6 @@ describe("/requester/jobs/new action：畸形请求体（#326）", () => {
     expect((caught as { init?: ResponseInit }).init?.status).toBe(400);
     expect(await state.repo!.listJobs()).toEqual([]);
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
-    expect(state.gateway!.charges).toEqual([]);
     expect(state.gateway!.paymentIntents).toEqual([]);
   });
 });
@@ -1105,7 +1091,6 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
         favorite: false,
         priority: false,
       });
-      expect(state.gateway!.charges).toEqual([]);
       expect(await state.repo!.listJobs()).toEqual([]);
       expect(await state.repo!.listLedgerEntries()).toEqual([]);
     },
@@ -1154,7 +1139,6 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
     });
     // 确认步骤不动库：候选判断只读，不建单、不扣款。
     expect(await state.repo!.listJobs()).toEqual([]);
-    expect(state.gateway!.charges).toEqual([]);
   });
 
   it("intent=review：选了本人可发布的 Organization 时按 Organization 的 Favorite 估算；别人的 Organization 不按它算（#1434，#1128 后续）", async () => {
@@ -1244,7 +1228,6 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
       priority: false,
     });
     expect(await state.repo!.listJobs()).toEqual([]);
-    expect(state.gateway!.charges).toEqual([]);
   });
 
   it("intent=review：Priority 候选口径同发布，要持有 Category 预置的 Credential（#2171 代理验收补充）", async () => {
@@ -1349,7 +1332,6 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
     expect(await favoriteFlag()).toBe(true);
     // 确认步骤不动库：候选判断只读，不建单、不扣款。
     expect(await state.repo!.listJobs()).toEqual([]);
-    expect(state.gateway!.charges).toEqual([]);
   });
 
   // #2217：确认步骤的候选口径与发布一致，排除生效中 Ban 的 Worker
@@ -1486,7 +1468,6 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
         });
         // 确认步骤不动库：不建单、不扣款。
         expect(await state.repo!.listJobs()).toEqual([]);
-        expect(state.gateway!.charges).toEqual([]);
       },
     );
 
@@ -1513,7 +1494,6 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
           priority: candidate,
         });
         expect(await state.repo!.listJobs()).toEqual([]);
-        expect(state.gateway!.charges).toEqual([]);
       },
     );
 
@@ -1613,7 +1593,6 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
     expect(result.init.status).toBe(400);
     expect(result.data.errors.price).toBe("invalidPrice");
     expect(result.data.values.price).toBe("abc");
-    expect(state.gateway!.charges).toEqual([]);
   });
 
   it("intent=edit（返回修改价格）：返回 { edit }（200）带回原值，不扣款、不建单", async () => {
@@ -1646,7 +1625,6 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
       onBehalfOf: "",
       addressLookupId: "",
     });
-    expect(state.gateway!.charges).toEqual([]);
     expect(await state.repo!.listJobs()).toEqual([]);
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
   });
@@ -1667,7 +1645,6 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
     expect(publish.init.status).toBe(503);
     expect(publish.data.paymentsUnavailable).toBe(true);
     // 全程无副作用。
-    expect(state.gateway!.charges).toEqual([]);
     expect(await state.repo!.listJobs()).toEqual([]);
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
   });
@@ -1797,7 +1774,6 @@ describe("/requester/jobs/new action：地址四字段（#382）", () => {
       expect(result.data.values[field]).toBe(
         value instanceof File ? "" : value,
       );
-      expect(state.gateway!.charges).toEqual([]);
       expect(await state.repo!.listJobs()).toEqual([]);
       expect(await state.repo!.listLedgerEntries()).toEqual([]);
     },
@@ -1846,7 +1822,6 @@ describe("/requester/jobs/new action：地址四字段（#382）", () => {
       expect(result.data.outOfArea).toBe(outOfArea);
       expect(result.data.review.addressSuburb).toBe(suburb);
       expect(result.data.review.addressCity).toBe(city);
-      expect(state.gateway!.charges).toEqual([]);
       expect(await state.repo!.listJobs()).toEqual([]);
       expect(await state.repo!.listLedgerEntries()).toEqual([]);
     },
@@ -2395,7 +2370,6 @@ describe("/requester/jobs/new action：requiredEquipment 多选（#383）", () =
       });
       // 勾选值带回（回填复选框用）。
       expect(result.data.requiredEquipment).toEqual(values);
-      expect(state.gateway!.charges).toEqual([]);
       expect(await state.repo!.listJobs()).toEqual([]);
       expect(await state.repo!.listLedgerEntries()).toEqual([]);
     },
@@ -2422,7 +2396,6 @@ describe("/requester/jobs/new action：requiredEquipment 多选（#383）", () =
     });
     // File 在回填通道里丢掉（复选不了任何框），得到空数组。
     expect(result.data.requiredEquipment).toEqual([]);
-    expect(state.gateway!.charges).toEqual([]);
     expect(await state.repo!.listJobs()).toEqual([]);
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
   });
@@ -2452,7 +2425,6 @@ describe("/requester/jobs/new action：requiredEquipment 多选（#383）", () =
       // review / edit 的 values 记录不含多选键（另走通道）。
       const values = result.data[key] as Record<string, unknown>;
       expect("requiredEquipment" in values).toBe(false);
-      expect(state.gateway!.charges).toEqual([]);
       expect(await state.repo!.listJobs()).toEqual([]);
     },
   );
@@ -2571,7 +2543,6 @@ describe("/requester/jobs/new action：requiredCredentials 多选（#500）", ()
       });
       // 勾选值带回（回填复选框用）。
       expect(result.data.requiredCredentials).toEqual(values);
-      expect(state.gateway!.charges).toEqual([]);
       expect(await state.repo!.listJobs()).toEqual([]);
       expect(await state.repo!.listLedgerEntries()).toEqual([]);
     },
@@ -2601,7 +2572,6 @@ describe("/requester/jobs/new action：requiredCredentials 多选（#500）", ()
       requiredCredentials: "credentialInvalid",
     });
     expect(result.data.requiredCredentials).toEqual(["gasfitter"]);
-    expect(state.gateway!.charges).toEqual([]);
     expect(await state.repo!.listJobs()).toEqual([]);
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
   });
@@ -2627,7 +2597,6 @@ describe("/requester/jobs/new action：requiredCredentials 多选（#500）", ()
     });
     // File 在回填通道里丢掉（复选不了任何框），得到空数组。
     expect(result.data.requiredCredentials).toEqual([]);
-    expect(state.gateway!.charges).toEqual([]);
     expect(await state.repo!.listJobs()).toEqual([]);
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
   });
@@ -2660,7 +2629,6 @@ describe("/requester/jobs/new action：requiredCredentials 多选（#500）", ()
       // review / edit 的 values 记录不含多选键（另走通道）。
       const values = result.data[key] as Record<string, unknown>;
       expect("requiredCredentials" in values).toBe(false);
-      expect(state.gateway!.charges).toEqual([]);
       expect(await state.repo!.listJobs()).toEqual([]);
     },
   );
@@ -2783,7 +2751,6 @@ describe("/requester/jobs/new action：送货字段（#598）", () => {
     expect(result.data.values.cargoSize).toBe("2 boxes");
     expect(result.data.values.cargoWeightKg).toBe("20");
     expect(result.data.requiredEquipment).toEqual(["ute"]);
-    expect(state.gateway!.charges).toEqual([]);
     expect(await state.repo!.listJobs()).toEqual([]);
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
   });
@@ -2834,7 +2801,6 @@ describe("/requester/jobs/new action：送货字段（#598）", () => {
     });
     expect(result.data.values.pickupReference).toBe("PM-48213");
     expect(result.data.values.dropoffStreet).toBe("128 Ponsonby Road");
-    expect(state.gateway!.charges).toEqual([]);
     expect(await state.repo!.listJobs()).toEqual([]);
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
   });
@@ -2865,7 +2831,6 @@ describe("/requester/jobs/new action：送货字段（#598）", () => {
     // 取货地址来自 validForm（deliveryForm 不改这四字段），原样回填。
     expect(result.data.values.addressStreet).toBe("1 Main St");
     expect(result.data.values.pickupReference).toBe("PM-48213");
-    expect(state.gateway!.charges).toEqual([]);
     expect(await state.repo!.listJobs()).toEqual([]);
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
   });
@@ -2891,7 +2856,6 @@ describe("/requester/jobs/new action：送货字段（#598）", () => {
     expect(result.data.review.pickupReference).toBe("PM-48213");
     expect(result.data.review.cargoSize).toBe("2 boxes");
     expect(result.data.review.cargoWeightKg).toBe("20");
-    expect(state.gateway!.charges).toEqual([]);
     expect(await state.repo!.listJobs()).toEqual([]);
   });
 });

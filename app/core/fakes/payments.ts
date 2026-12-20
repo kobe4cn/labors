@@ -29,11 +29,6 @@ import type {
   SetupIntentInfo,
 } from "../ports";
 
-export interface ChargeCall {
-  requesterId: string;
-  amount: Cents;
-}
-
 export interface PayoutCall {
   workerId: string;
   amount: Cents;
@@ -69,13 +64,12 @@ interface FakePaymentIntent extends PaymentIntentInfo {
 }
 
 /**
- * 记录调用、可配置让下一次 charge / createPaymentIntent 失败的假支付网关。
+ * 记录调用、可配置让下一次 createPaymentIntent 失败的假支付网关。
  * 收款意图按 jobId（首次付款）与 topUpId（Top-up，#1986）两套键分别去重
  * 实现幂等，与 Stripe 的幂等键语义对齐：同键不同参数（金额）的重放抛错
  * 而不是静默返回旧意图。
  */
 export class FakePaymentGateway implements PaymentGateway {
-  readonly charges: ChargeCall[] = [];
   readonly payouts: PayoutCall[] = [];
   readonly paymentIntents: FakePaymentIntent[] = [];
   readonly refunds: RefundCall[] = [];
@@ -89,7 +83,6 @@ export class FakePaymentGateway implements PaymentGateway {
   readonly paymentMethods = new Map<string, PaymentMethodSummary>();
   /** 付款方式 id → 当前挂着的 Customer；解绑即删除（#1243）。 */
   private readonly paymentMethodCustomers = new Map<string, string>();
-  private shouldFailNextCharge = false;
   private shouldFailNextPaymentIntent = false;
   /** #1122 的离线扣款旋钮：只作用于下一次带 customer 的创建。 */
   private nextOffSessionDeclineCode: string | undefined;
@@ -105,11 +98,6 @@ export class FakePaymentGateway implements PaymentGateway {
    * 两者分开记。
    */
   private readonly refundsById = new Map<string, GatewayRefundInfo>();
-
-  /** 让下一次 charge 抛错，用于测失败路径。 */
-  failNextCharge(): void {
-    this.shouldFailNextCharge = true;
-  }
 
   /** 让下一次 createPaymentIntent 抛错，用于测失败路径。 */
   failNextPaymentIntent(): void {
@@ -143,18 +131,6 @@ export class FakePaymentGateway implements PaymentGateway {
    */
   requireActionNextOffSessionPayment(): void {
     this.nextOffSessionRequiresAction = true;
-  }
-
-  async charge(
-    requesterId: string,
-    amount: Cents,
-  ): Promise<{ reference: string }> {
-    if (this.shouldFailNextCharge) {
-      this.shouldFailNextCharge = false;
-      throw new Error("payment gateway charge failed");
-    }
-    this.charges.push({ requesterId, amount });
-    return { reference: `charge-${this.nextReference++}` };
   }
 
   async payout(

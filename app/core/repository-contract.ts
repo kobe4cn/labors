@@ -8935,6 +8935,57 @@ export function repositoryContract(
         ).toEqual(new Map([[entry.id, new Set(["re_vref_t1", "re_vref_t2"])]]));
       });
 
+      // #2375（#2384 代理验收补充）：重放的两种形态
+      it("同一分录同一个退款号被作废两次（重放旧号落了记录又被作废）：集合里只有这一个号", async () => {
+        const entry = await refundEntry("job-vref-replay");
+        const row = refundRow(
+          entry,
+          "job-vref-replay",
+          "pi_vref_replay",
+          "re_vref_replay",
+          OLD_RECORDED_AT,
+        );
+        await repo.recordGatewayRefund(row);
+        expect(
+          await repo.voidGatewayRefund(voidInput(entry.id, "re_vref_replay")),
+        ).toBe(true);
+        // 幂等键未过期，网关重放旧号又被落成一行、再次作废
+        await repo.recordGatewayRefund({ ...row, createdAt: VOID_AT });
+        expect(
+          await repo.voidGatewayRefund(voidInput(entry.id, "re_vref_replay")),
+        ).toBe(true);
+
+        expect(
+          await repo.listGatewayRefundVoidedReferences([entry.id]),
+        ).toEqual(new Map([[entry.id, new Set(["re_vref_replay"])]]));
+      });
+
+      it("传入重复的分录 id：结果与只传一次相同", async () => {
+        const entry = await refundEntry("job-vref-dup");
+        await repo.recordGatewayRefundPart(
+          refundRow(
+            entry,
+            "job-vref-dup",
+            "pi_vref_dup",
+            "re_vref_dup",
+            OLD_RECORDED_AT,
+          ),
+        );
+        expect(
+          await repo.voidGatewayRefund(voidInput(entry.id, "re_vref_dup")),
+        ).toBe(true);
+
+        const once = await repo.listGatewayRefundVoidedReferences([entry.id]);
+        expect(once).toEqual(new Map([[entry.id, new Set(["re_vref_dup"])]]));
+        expect(
+          await repo.listGatewayRefundVoidedReferences([
+            entry.id,
+            entry.id,
+            entry.id,
+          ]),
+        ).toEqual(once);
+      });
+
       it("空列表返回空 Map；不存在的分录 id 不报错也不进结果；未作废的分录不进结果", async () => {
         expect(await repo.listGatewayRefundVoidedReferences([])).toEqual(
           new Map(),

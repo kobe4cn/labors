@@ -48,9 +48,9 @@ import { refundedByIntent as computeRefundedByIntent } from "./refund-ledger";
  * getJobFundingSources 排好），每笔最多退到它剩下的金额（含本轮已退）。
  * 拆分的幂等键是「分录 id:PaymentIntent id」，网关侧 metadata 仍带分录
  * id；成功后只写 gateway_refund_parts、不写 gateway_refunds（同一笔钱
- * 只记一次）。以前「加价 / Variation 走 charge，钱不在 PaymentIntent
- * 上」的封顶缺口已由 #1992 按资金来源处理：首次付款与每笔 Top-up 各是
- * 一个来源、各自封顶，分录超出所有来源合计的部分才记差额。
+ * 只记一次）。以前「加价 / Variation 的补扣走网关扣款，钱不在
+ * PaymentIntent 上」的封顶缺口已由 #1992 按资金来源处理：首次付款与每笔
+ * Top-up 各是一个来源、各自封顶，分录超出所有来源合计的部分才记差额。
  *
  * 中途失败的续退（#2088）：网关抛错（钱可能其实已退）或落记录失败时，
  * 那笔 PaymentIntent 本轮按已退金额不确定处理（见 uncertain），本轮
@@ -133,6 +133,33 @@ export function refundDispatchRule(deps: {
       string,
       { total: Cents; intents: Set<string> }
     >();
+    // 本轮分录已作废的退款号（#2375），一轮一次批量查（#1101）。作废并
+    // 重新派发后重新退款沿用原来的幂等键，Stripe 的键还没清理时网关原样
+    // 返回那笔已失败的旧退款号：没有新退款发出、钱没退，不能当成功落记
+    // 录（落了就又是一条未作废的失败退款）。识别到就打告警、这条分录留
+    // 在待派发，等键过期后下一轮真正重发
+    const voidedReferencesByEntry =
+      await deps.repo.listGatewayRefundVoidedReferences(
+        due.map((entry) => entry.id),
+      );
+    // 网关返回的退款号是这条分录已作废的那笔时返回 true 并告警。告警只带
+    // 三个 id，金额、退款号都不写；不累加本轮已退、不标 uncertain（重放
+    // 不动钱，同一 PaymentIntent 后面的分录照常派发）、不算推进
+    const isReplayedVoidedRefund = (
+      entry: LedgerEntry & { jobId: string },
+      intentId: string,
+      reference: string,
+    ): boolean => {
+      if (!voidedReferencesByEntry.get(entry.id)?.has(reference)) {
+        return false;
+      }
+      opsAlert("refund-replayed-voided", {
+        ledgerEntryId: entry.id,
+        jobId: entry.jobId,
+        paymentIntentId: intentId,
+      });
+      return true;
+    };
     const gatewayRefundParts = await deps.repo.listGatewayRefundParts(jobIds);
     for (const part of gatewayRefundParts) {
       const aggregated = partsByEntry.get(part.ledgerEntryId) ?? {
@@ -514,6 +541,11 @@ export function refundDispatchRule(deps: {
           uncertain.add(source.paymentIntentId);
           throw error;
         }
+        // 重放的是已作废的旧退款号：本轮放弃这条分录剩下的来源（只按来
+        // 源顺序的前缀推进，同 uncertain 的道理），不写 part
+        if (isReplayedVoidedRefund(entry, source.paymentIntentId, reference)) {
+          return;
+        }
         // 网关一成功就先累计：同一 PaymentIntent 后面的封顶（两条路径
         // 都算）按扣掉这笔算
         roundRefundedByIntent.set(
@@ -716,6 +748,10 @@ export function refundDispatchRule(deps: {
           // PaymentIntent 剩下的分录，再抛给分录级的兜底告警
           uncertain.add(paymentIntentId);
           throw error;
+        }
+        // 重放的是已作废的旧退款号：不写 gateway_refunds、不写差额
+        if (isReplayedVoidedRefund(entry, paymentIntentId, reference)) {
+          continue;
         }
         // 网关一成功就先累计进本轮已退（#1996）：同一 PaymentIntent 后面
         // 的分录（两条路径都算）按扣掉这笔之后的余额封顶；落库数留给下
