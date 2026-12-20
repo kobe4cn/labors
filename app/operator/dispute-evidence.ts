@@ -105,8 +105,10 @@ export type DisputeRulingStatus =
  * 已要求 Rework 的提交人 / 提交时间是打回的留痕（Rework 不写裁决字段，
  * 不动钱）。`escalatedBy` / `escalatedAt` 是 Requester 交终裁的留痕
  *（#1349 写入、#1350 显示）：escalate 之后状态正是 none，所以 none 也有
- * 可能带这两项，页面按 `escalatedAt` 有没有值决定渲染；老数据两项为空
- * （#1294 的推断提示兜底）。`verdictKind` / `workerBps` 是已提交的
+ * 可能带这两项，页面按 `escalatedAt` 有没有值决定渲染；两项为空的单子
+ * （#2398）是返工超时退回——autoDisputeDue 不写 Dispute 记录——页面
+ * 显示返工超时提示（#1349 之前的老 escalate 数据同形，已接受）。
+ * `verdictKind` / `workerBps` 是已提交的
  * 资金类裁决内容（#1293：待确认 / 已结案时页面显示裁的是什么）；
  * `reworkOrdered` 是「这单曾要求 Rework」的标记——escalate 回 disputed、
  * 仍未裁决时状态名是未裁决，页面靠它说明为什么还要终裁。

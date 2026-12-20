@@ -286,6 +286,33 @@ export async function backdateLatestVariation(
 }
 
 /**
+ * 把一张 Assignment 的 Rework 下达时刻挪到过去（#2398）：48 小时到期从
+ * reworkOrderedAt 起算（isDisputeReworkExpired，比较用 >=），e2e 的时钟
+ * 是真实墙钟、不能把共享时钟推到未来（system_state 全库共享），只能挪
+ * 下达时刻——ms 取 REWORK_WINDOW_MS 加余量。disputes 表的
+ * rework_ordered_at 是 timestamptz，只改本单这一列；Assignment 状态与
+ * Dispute 记录的其余字段不碰——退回 disputed 留给推进里的
+ * autoDisputeDue，用例才能断言退回与「escalatedAt 仍为空」是推进做出
+ * 来的。行数按「Dispute 记录是否存在」解释：没改到行抛错（写法照
+ * backdateLatestVariation）。
+ */
+export async function backdateReworkOrder(
+  assignmentId: string,
+  ms: number,
+): Promise<void> {
+  const orderedAt = new Date(Date.now() - ms);
+  const result = await pool.query(
+    "update disputes set rework_ordered_at = $2 where assignment_id = $1",
+    [assignmentId, orderedAt],
+  );
+  if (result.rowCount !== 1) {
+    throw new Error(
+      `backdateReworkOrder 没有改到 Dispute 记录（rowCount=${result.rowCount}）`,
+    );
+  }
+}
+
+/**
  * 把一张 Job 的 Time Window 挪到过去（#1574，#1501 拆 2/3）：开工时间 2
  * 小时前、结束时间 1 小时前，下一次 advanceRefunds() 时过期规则判它到期
  *（条件：open 且 now >= start，app/core/job-expiry.ts）。publishJob 不接受

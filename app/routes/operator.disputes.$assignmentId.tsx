@@ -19,10 +19,13 @@
 // 四眼原则（#1512，#1609）：资金类裁决的确认人不能是提交人本人——提交
 // 人看到的「确认裁决」按钮禁用并写明原因，绕过页面直接 POST 由 core
 // 拒绝（DisputeSelfConfirmationError）、这里映射成 403，不写账、不结案。
-// Rework 后经 escalate 回 disputed 的单子显示「Rework 后终裁」提示，
-// 靠 reworkOrderedAt 与 Assignment 状态推断（#1294，不新增字段）；
-// #1349 起 escalate 还会写留痕 escalatedAt / escalatedBy，#1350 把交终裁
-// 的人与时间一并显示，老数据（留痕为空）只出推断提示。
+// Rework 后回到 disputed 的单子按来源区分两种提示（#1294、#2398，
+// 都不新增字段，按 escalatedAt 有无互斥）：Requester 交终裁显示
+//「Rework 后终裁」提示——#1349 起 escalate 写留痕 escalatedAt /
+// escalatedBy，#1350 把交终裁的人与时间一并显示；Rework 满 48 小时
+// 未重交被 autoDisputeDue 自动退回的单子不写 Dispute 记录，显示
+//「返工期限已过，已退回 Operator 终裁」提示（#1349 之前没写留痕的
+// 老 escalate 数据同形，已接受）。
 // 普通运营和财务都放行（ADR 0006：非资金功能不区分档位）；布局 loader
 // 虽然也调了 requireOperator，但两个 loader 并行执行，本页必须自己挡。
 import { useState } from "react";
@@ -66,6 +69,7 @@ import {
   canSubmitVerdict,
   escalatedAfterRework,
   parseWorkerPercent,
+  reworkExpiredToOperator,
   rulingSettlement,
   splitPreview,
 } from "../operator/dispute-verdict-form";
@@ -1460,14 +1464,15 @@ export default function OperatorDisputeEvidencePage() {
       </div>
 
       {/* 裁决状态区块（#1212 只读区块；#1293 加裁决内容与表单；#1294
-          区分 Rework 后终裁；#1350 加交终裁人与时间）：状态名；有裁决的
-          三种状态带裁决内容与提交 / 确认留痕，还没有的值显示「—」。未裁决
-          时记录里没有裁决留痕，不渲染这些行；「disputed + 下过 Rework」时
-          显示 Rework 后终裁的提示（老数据没有交终裁留痕，靠 reworkOrdered
-          与状态推断兜底；资金裁决提交后待确认期间提示也不消失）。交终裁
-          的人与时间只在 escalate 写过留痕（#1349）时单独渲染，没留痕整块
-          不出现。表单只在 disputed 且未裁决
-          且拆分基数可读时出现；待财务确认时 finance 另有确认入口
+          区分 Rework 后终裁；#1350 加交终裁人与时间；#2398 区分提示的
+          来源）：状态名；有裁决的三种状态带裁决内容与提交 / 确认留痕，
+          还没有的值显示「—」。未裁决时记录里没有裁决留痕，不渲染这些行；
+          「disputed + 下过 Rework」时两条提示按 escalatedAt 有无互斥——
+          有留痕是 Requester 交终裁（「Rework 后终裁」提示），没留痕是
+          返工超时退回（「返工期限已过」提示，含老数据）；资金裁决提交后
+          待确认期间提示也不消失。交终裁的人与时间只在 escalate 写过
+          留痕（#1349）时单独渲染，没留痕整块不出现。表单只在 disputed
+          且未裁决且拆分基数可读时出现；待财务确认时 finance 另有确认入口
           （#1295），提交与确认的 409 冲突提示在这里只显示一遍。 */}
       <Card>
         <CardTitle>{t(lang, "operator.disputeEvidence.section.ruling")}</CardTitle>
@@ -1475,9 +1480,14 @@ export default function OperatorDisputeEvidencePage() {
           <p className="text-sm font-medium">
             {t(lang, `operator.disputeEvidence.ruling.status.${ruling.status}`)}
           </p>
-          {escalatedAfterRework(status, ruling.reworkOrdered) && (
+          {escalatedAfterRework(status, ruling.reworkOrdered, ruling.escalatedAt) && (
             <p className="text-xs text-muted-foreground">
               {t(lang, "operator.disputeEvidence.ruling.reworkHint")}
+            </p>
+          )}
+          {reworkExpiredToOperator(status, ruling.reworkOrdered, ruling.escalatedAt) && (
+            <p className="text-xs text-muted-foreground">
+              {t(lang, "operator.disputeEvidence.ruling.reworkExpiredHint")}
             </p>
           )}
           {/* 交终裁人与时间（#1350）：单独一个 <dl>——下面的 <dl> 只在

@@ -67,6 +67,10 @@ export default {
   "operator.disputeEvidence.ruling.workerShare": "Worker share",
   "operator.disputeEvidence.ruling.reworkHint":
     "A Rework was ordered for this dispute; the Requester escalated it back and it awaits a final ruling from an Operator.",
+  // #2398: Rework past its 48-hour deadline auto-returns to disputed
+  // without an escalation record; the page shows this hint instead.
+  "operator.disputeEvidence.ruling.reworkExpiredHint":
+    "The Rework deadline passed without resubmission; this dispute is back with an Operator for a final ruling.",
   "operator.disputeEvidence.form.kindLabel": "Ruling",
   "operator.disputeEvidence.form.kind.payWorker": "Pay worker in full",
   "operator.disputeEvidence.form.kind.refundRequester":

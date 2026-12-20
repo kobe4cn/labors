@@ -263,10 +263,12 @@ function submittableData(lang: Lang): LoaderData {
 }
 
 /**
- * Rework 后经 escalate 回 disputed 的视图：canSubmitVerdict 仍是 true
- *（状态按 none 处理），但 Rework 已下过一次、选项必须消失。
+ * 返工超时退回 disputed 的视图（#2398）：下过 Rework、escalatedAt 为空
+ *（autoDisputeDue 退回不写 Dispute 记录；#1349 之前的老 escalate 数据
+ * 同形）。canSubmitVerdict 仍是 true（状态按 none 处理），但 Rework 已
+ * 下过一次、选项必须消失；页面显示返工超时提示。
  */
-function escalatedAfterReworkData(lang: Lang): LoaderData {
+function reworkExpiredData(lang: Lang): LoaderData {
   return {
     ...submittableData(lang),
     ruling: { ...submittableData(lang).ruling, reworkOrdered: true },
@@ -277,9 +279,9 @@ function escalatedAfterReworkData(lang: Lang): LoaderData {
 /** 交终裁留痕已写（#1350）：escalate 后仍未裁决，两项有值待渲染。 */
 function escalatedData(lang: Lang): LoaderData {
   return {
-    ...escalatedAfterReworkData(lang),
+    ...reworkExpiredData(lang),
     ruling: {
-      ...escalatedAfterReworkData(lang).ruling,
+      ...reworkExpiredData(lang).ruling,
       escalatedBy: "Requester 1",
       escalatedAt: "14 Dec, 16:05",
     },
@@ -1197,16 +1199,22 @@ describe("交终裁留痕（#1350）", () => {
     expect(section).toMatch(/<dd[^>]*>2026年12月14日 16:05<\/dd>/);
   });
 
-  it("escalate 后仍未裁决：推断提示与两行同时出现", () => {
+  it("escalate 后仍未裁决：交终裁提示与两行同时出现，没有返工超时提示", () => {
     const html = renderPage(escalatedData("en"));
     const section = sectionOf(html, "Ruling status");
 
     expect(section).toContain(">Not ruled</p>");
-    expect(section).toContain("A Rework was ordered for this dispute");
+    // #2398：交终裁提示恰好一条，且与返工超时提示互斥不同现。
+    expect(
+      section.split("A Rework was ordered for this dispute").length - 1,
+    ).toBe(1);
+    expect(section).not.toContain(
+      "The Rework deadline passed without resubmission",
+    );
     expect(section.match(/<dt[^>]*>Escalated by<\/dt>/g)).toHaveLength(1);
   });
 
-  it("结案后留痕不清空：两行仍渲染（推断提示随 Assignment 离开 disputed 消失）", () => {
+  it("结案后留痕不清空：两行仍渲染（两种提示都随 Assignment 离开 disputed 消失）", () => {
     const html = renderPage({
       ...escalatedData("en"),
       // 结案后 Assignment 已离开 disputed（提示以它为准，#1294）；
@@ -1230,11 +1238,8 @@ describe("交终裁留痕（#1350）", () => {
     expect(section.match(/<dd[^>]*>Requester 1<\/dd>/g)).toHaveLength(1);
   });
 
-  it.each([
-    ["两次打回自动进 Dispute（没下过 Rework）", submittableData("en")],
-    ["老数据（下过 Rework、escalate 没写留痕）", escalatedAfterReworkData("en")],
-  ])("%s：裁决区存在但不渲染这两行，也没有「—」空位", (_name, data) => {
-    const html = renderPage(data);
+  it("两次打回自动进 Dispute（没下过 Rework）：裁决区存在但不渲染这两行，也没有「—」空位", () => {
+    const html = renderPage(submittableData("en"));
     const section = sectionOf(html, "Ruling status");
 
     // 先断言裁决区存在且唯一，否定断言才有定位（#1101）。
@@ -1244,6 +1249,40 @@ describe("交终裁留痕（#1350）", () => {
     expect(section).not.toContain("Escalated at");
     // 没值整块不渲染：不出现「—」占位（#1293 的空位计数不受影响）。
     expect(section.match(/<dd[^>]*>—<\/dd>/g)).toBeNull();
+  });
+
+  // #2398：escalatedAt 为空的单子（返工超时自动退回；#1349 之前没写
+  // 留痕的老 escalate 数据同形）整块不渲染这两行，改显示返工超时提示、
+  // 不显示交终裁提示。
+  it("escalatedAt 为空（返工超时退回 / 老数据）：渲染返工超时提示，不渲染这两行与交终裁提示", () => {
+    const html = renderPage(reworkExpiredData("en"));
+    const section = sectionOf(html, "Ruling status");
+
+    expect(html.split(">Ruling status</h2>").length - 1).toBe(1);
+    expect(section).toContain(">Not ruled</p>");
+    // 两条提示互斥：先断言返工超时提示恰好一条，否定交终裁提示才有定位。
+    expect(
+      section.split(
+        "The Rework deadline passed without resubmission; this dispute is back with an Operator for a final ruling.",
+      ).length - 1,
+    ).toBe(1);
+    expect(section).not.toContain("A Rework was ordered for this dispute");
+    expect(section).not.toContain("Escalated by");
+    expect(section).not.toContain("Escalated at");
+    expect(section.match(/<dd[^>]*>—<\/dd>/g)).toBeNull();
+  });
+
+  // zh-CN 同口径：返工超时提示用「返工期限已过，已退回运营终裁」。
+  it("escalatedAt 为空（zh-CN）：渲染返工超时提示，不渲染交终裁提示", () => {
+    const html = renderPage(reworkExpiredData("zh-CN"));
+    const section = sectionOf(html, "裁决状态");
+
+    expect(section).toContain(">未裁决</p>");
+    expect(
+      section.split("返工期限已过，已退回运营终裁。").length - 1,
+    ).toBe(1);
+    expect(section).not.toContain("这单 Dispute 曾被要求返工");
+    expect(section).not.toContain("交终裁人");
   });
 });
 
@@ -1281,16 +1320,23 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
     expect(section).toContain(">按比例拆分 · 工人份额 12.34%</dd>");
   });
 
-  // #1294：「Rework 后交 Operator 终裁」提示只看「disputed + 下过
-  // Rework」，不看裁决状态；两次打回进 Dispute 的单子不显示。
-  it("escalate 回 disputed：提示行出现；资金裁决提交后待确认期间提示也不消失", () => {
-    const base = escalatedAfterReworkData("en");
+  // #1294、#2398：回 disputed 的单子按 escalatedAt 有无互斥显示两种
+  // 提示之一，都不看裁决状态——资金裁决提交后待确认期间提示不消失；
+  // 两次打回进 Dispute 的单子（没下过 Rework）两种都不显示。
+  it("escalate 回 disputed：交终裁提示出现、返工超时提示不存在，资金类表单在；待确认期间提示也不消失", () => {
+    const base = escalatedData("en");
 
-    // 仍未裁决：提示 + 资金类表单（没有 Rework 选项，下面单独断言）。
+    // 仍未裁决：交终裁提示 + 资金类表单（没有 Rework 选项，下面单独断言）。
     const html = renderPage(base);
     const section = sectionOf(html, "Ruling status");
     expect(section).toContain(">Not ruled</p>");
-    expect(section).toContain("A Rework was ordered for this dispute");
+    expect(
+      section.split("A Rework was ordered for this dispute").length - 1,
+    ).toBe(1);
+    expect(section).not.toContain(
+      "The Rework deadline passed without resubmission",
+    );
+    expect(section).toContain(">Pay worker in full</span>");
 
     // 已提交资金裁决、待财务确认：状态名变，提示不消失。
     const pending = renderPage({
@@ -1305,7 +1351,44 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
     });
     const pendingSection = sectionOf(pending, "Ruling status");
     expect(pendingSection).toContain(">Pending finance confirmation</p>");
-    expect(pendingSection).toContain("A Rework was ordered for this dispute");
+    expect(
+      pendingSection.split("A Rework was ordered for this dispute").length - 1,
+    ).toBe(1);
+  });
+
+  it("返工超时退回 disputed：返工超时提示出现、交终裁提示不存在，资金类表单照常在；待确认期间提示也不消失", () => {
+    const base = reworkExpiredData("en");
+
+    // 仍未裁决：返工超时提示 + 资金类表单照常出现（没有 Rework 选项）。
+    const html = renderPage(base);
+    const section = sectionOf(html, "Ruling status");
+    expect(section).toContain(">Not ruled</p>");
+    expect(
+      section.split(
+        "The Rework deadline passed without resubmission; this dispute is back with an Operator for a final ruling.",
+      ).length - 1,
+    ).toBe(1);
+    expect(section).not.toContain("A Rework was ordered for this dispute");
+    expect(section).toContain(">Pay worker in full</span>");
+
+    // 已提交资金裁决、待财务确认：状态名变，提示不消失。
+    const pending = renderPage({
+      ...base,
+      canSubmitVerdict: false,
+      ruling: {
+        ...base.ruling,
+        status: "pendingFinance",
+        submittedBy: "Operator 2",
+        submittedAt: "14 Dec, 13:30",
+      },
+    });
+    const pendingSection = sectionOf(pending, "Ruling status");
+    expect(pendingSection).toContain(">Pending finance confirmation</p>");
+    expect(
+      pendingSection.split(
+        "The Rework deadline passed without resubmission; this dispute is back with an Operator for a final ruling.",
+      ).length - 1,
+    ).toBe(1);
   });
 
   it("两次打回自动进 Dispute（没下过 Rework）：不出现提示", () => {
@@ -1313,23 +1396,31 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
     const section = sectionOf(html, "Ruling status");
 
     expect(section).toContain(">Not ruled</p>");
+    // 先断言裁决区唯一，两种提示都不显示（否定断言才有定位，#1101）。
+    expect(html.split(">Ruling status</h2>").length - 1).toBe(1);
     expect(section).not.toContain("A Rework was ordered for this dispute");
+    expect(section).not.toContain(
+      "The Rework deadline passed without resubmission",
+    );
   });
 
-  it("下了 Rework 还在 rejected（没 escalate）：不出现提示", () => {
-    const base = escalatedAfterReworkData("en");
+  it("下了 Rework 还在 rejected（返工中，未超时）：两种提示都不出现", () => {
+    const base = reworkExpiredData("en");
     const html = renderPage({
       ...base,
       status: "rejected",
       canSubmitVerdict: false,
       splitBase: null,
-      // 没 escalate：状态名是「已要求 Rework」而不是未裁决。
+      // 返工中：状态名是「已要求 Rework」而不是未裁决。
       ruling: { ...base.ruling, status: "reworkOrdered" },
     });
     const section = sectionOf(html, "Ruling status");
 
     expect(section).toContain(">Rework ordered</p>");
     expect(section).not.toContain("A Rework was ordered for this dispute");
+    expect(section).not.toContain(
+      "The Rework deadline passed without resubmission",
+    );
   });
 
   it("可提交状态：表单出现，三个资金类选项加 Rework 是 required radio，没有默认选中", () => {
@@ -1352,8 +1443,8 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
     expect(section).toContain(">Submit ruling</button>");
   });
 
-  it("Rework 已下过（escalate 回 disputed）：只剩三个资金类选项，没有 Rework radio", () => {
-    const html = renderPage(escalatedAfterReworkData("en"));
+  it("Rework 已下过（回 disputed，交终裁或超时退回都一样）：只剩三个资金类选项，没有 Rework radio", () => {
+    const html = renderPage(reworkExpiredData("en"));
     const section = sectionOf(html, "Ruling status");
 
     // 先断言表单存在且三个资金类选项齐全（否定断言才有定位，#1101）。
@@ -1651,7 +1742,7 @@ describe("裁决表单的「恶意发起」勾选框（#1323）", () => {
   });
 
   it("选了 Rework（409 回填）：勾选框不出现（flag 只随资金类裁决写）", () => {
-    const html = renderPage(escalatedAfterReworkData("en"), {
+    const html = renderPage(reworkExpiredData("en"), {
       error: "conflict",
       echo: { intent: "rework", workerPercent: "", badFaithChecked: false },
     });

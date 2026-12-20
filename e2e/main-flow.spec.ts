@@ -37,10 +37,12 @@ import { roundDistanceKm } from "../app/core/distance-rounding";
 import { haversineKm } from "../app/core/geo";
 import { lookupSuburb } from "../app/core/nz-suburbs";
 import { tierForWorker } from "../app/core/tier";
+import { REWORK_WINDOW_MS } from "../app/core/acceptance";
 import { maskNzBankAccount } from "../app/worker/bank-account";
 import { decryptBankAccountNumber } from "../app/worker/bank-account-crypto.server";
 import {
   advanceRefunds,
+  backdateReworkOrder,
   e2ePhotoStore,
   marketplace,
   moveJobStartToSoon,
@@ -15565,6 +15567,76 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("heading", { level: 1 }).getByText("Evidence submitted"),
     ).toBeVisible();
+  });
+
+  // #2398（票面 Browser check）：Rework 满 48 小时未重交被推进自动退回
+  // disputed 后，Operator 证据页显示「返工期限已过，已退回运营终裁」，
+  // 不显示「Rework 后交终裁」提示（那条只认 escalate 留痕），资金类裁决
+  // 表单照常出现。en / zh-CN 各断言一次。独立造单：新 Worker 不占
+  // worker-1 / worker-2 的 Tier 并发，也不碰后面的 Reliability 断言；
+  // Dispute 照 Worker 发起的入口造（#1213 的命令层），Operator 下
+  // Rework 后把 rework_ordered_at 挪到窗口外加 1 分钟余量，推进一轮让
+  // autoDisputeDue 退回——退回只改 Assignment 状态、不写 Dispute 记录，
+  // escalatedAt 仍为空，这正是返工超时与交终裁的区分。排在 #1960 之前：
+  // 那条给 worker-2 下 Ban（本条不用它）。advanceRefunds 扫全库，此刻
+  // 只有本单的 rework_ordered_at 超窗（其余都是本轮内下达的）。
+  test("返工超时退回：证据页显示返工超时提示、没有交终裁提示，资金裁决表单在（#2398）", async () => {
+    // 手机号接在 main-flow 已占的 0…161–166 段后面（一场 e2e 手机号唯一，
+    // logout.spec 的约定）。
+    const worker = await repo.createUser({
+      phone: "+64210000167",
+      role: "worker",
+    });
+    const job = await publishE2eJob(
+      "requester-1",
+      "E2E rework expired dispute job",
+    );
+    const assignment = await grabAndCheckIn(worker.id, job.id);
+    await submitEvidence(worker.id, assignment.id);
+    await rejectOnce("requester-1", assignment.id);
+    await raiseE2eDisputeWithPhoto(worker.id, assignment.id);
+    await orderRework("operator-2", assignment.id);
+    await backdateReworkOrder(assignment.id, REWORK_WINDOW_MS + 60_000);
+    // 推进一轮：autoDisputeDue 把本单退回 disputed（#2396 的规则）。
+    await advanceRefunds();
+    await expectJobStatus(requesterPage!, job.id, "In dispute");
+
+    const page = operatorPage!;
+    await page.goto(`/operator/disputes/${assignment.id}`);
+    const rulingCard = page
+      .getByRole("heading", { name: "Ruling status" })
+      .locator("..");
+
+    // en：返工超时提示恰好一条；交终裁提示与交终裁人 / 时间两行都不出现
+    //（先断言本条提示在，否定断言才有定位，#1101）。
+    await expect(
+      rulingCard.getByText(
+        "The Rework deadline passed without resubmission; this dispute is back with an Operator for a final ruling.",
+      ),
+    ).toHaveCount(1);
+    await expect(
+      rulingCard.getByText("A Rework was ordered for this dispute"),
+    ).toHaveCount(0);
+    await expect(
+      rulingCard.getByText("Escalated by", { exact: true }),
+    ).toHaveCount(0);
+    // 资金类裁决表单照常出现，且没有 Rework 选项（每个 Dispute 只下一次）。
+    await expect(
+      rulingCard.getByRole("radio", { name: "Pay worker in full" }),
+    ).toBeVisible();
+    await expect(
+      rulingCard.getByRole("radio", { name: "Order Rework" }),
+    ).toHaveCount(0);
+
+    // zh-CN：同一张单切语言再断言一次，完后切回 en 不漏偏好。
+    await switchLang(page, "zh-CN", `/operator/disputes/${assignment.id}`);
+    await expect(
+      rulingCard.getByText("返工期限已过，已退回运营终裁。"),
+    ).toHaveCount(1);
+    await expect(
+      rulingCard.getByText("这单 Dispute 曾被要求返工"),
+    ).toHaveCount(0);
+    await switchLang(page, "en", `/operator/disputes/${assignment.id}`);
   });
 
   // #1960（票面 Browser check），#1971 起改从列表入口与事先评估断言：

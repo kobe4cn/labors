@@ -57,6 +57,10 @@ const zhCN: Record<keyof typeof enOperatorDisputeEvidence, string> = {
   "operator.disputeEvidence.ruling.workerShare": "工人份额",
   "operator.disputeEvidence.ruling.reworkHint":
     "这单 Dispute 曾被要求返工，现重新回到 Dispute 中，仍待最终裁决。",
+  // #2398：Rework 满 48 小时未重交自动退回 disputed，没有交终裁留痕，
+  // 页面改显示这条提示（与 reworkHint 互斥）。
+  "operator.disputeEvidence.ruling.reworkExpiredHint":
+    "返工期限已过，已退回运营终裁。",
   // #1294 起 form.kindLabel 覆盖 Rework 选项，不再只是资金类，故从
   // 「资金类裁决」改为「裁决」（与 en 的 "Ruling" 同步）；Rework 相关
   // 译名不变，仍用「返工」。
