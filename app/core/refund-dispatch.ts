@@ -133,6 +133,33 @@ export function refundDispatchRule(deps: {
       string,
       { total: Cents; intents: Set<string> }
     >();
+    // 本轮分录已作废的退款号（#2375），一轮一次批量查（#1101）。作废并
+    // 重新派发后重新退款沿用原来的幂等键，Stripe 的键还没清理时网关原样
+    // 返回那笔已失败的旧退款号：没有新退款发出、钱没退，不能当成功落记
+    // 录（落了就又是一条未作废的失败退款）。识别到就打告警、这条分录留
+    // 在待派发，等键过期后下一轮真正重发
+    const voidedReferencesByEntry =
+      await deps.repo.listGatewayRefundVoidedReferences(
+        due.map((entry) => entry.id),
+      );
+    // 网关返回的退款号是这条分录已作废的那笔时返回 true 并告警。告警只带
+    // 三个 id，金额、退款号都不写；不累加本轮已退、不标 uncertain（重放
+    // 不动钱，同一 PaymentIntent 后面的分录照常派发）、不算推进
+    const isReplayedVoidedRefund = (
+      entry: LedgerEntry & { jobId: string },
+      intentId: string,
+      reference: string,
+    ): boolean => {
+      if (!voidedReferencesByEntry.get(entry.id)?.has(reference)) {
+        return false;
+      }
+      opsAlert("refund-replayed-voided", {
+        ledgerEntryId: entry.id,
+        jobId: entry.jobId,
+        paymentIntentId: intentId,
+      });
+      return true;
+    };
     const gatewayRefundParts = await deps.repo.listGatewayRefundParts(jobIds);
     for (const part of gatewayRefundParts) {
       const aggregated = partsByEntry.get(part.ledgerEntryId) ?? {
@@ -514,6 +541,11 @@ export function refundDispatchRule(deps: {
           uncertain.add(source.paymentIntentId);
           throw error;
         }
+        // 重放的是已作废的旧退款号：本轮放弃这条分录剩下的来源（只按来
+        // 源顺序的前缀推进，同 uncertain 的道理），不写 part
+        if (isReplayedVoidedRefund(entry, source.paymentIntentId, reference)) {
+          return;
+        }
         // 网关一成功就先累计：同一 PaymentIntent 后面的封顶（两条路径
         // 都算）按扣掉这笔算
         roundRefundedByIntent.set(
@@ -716,6 +748,10 @@ export function refundDispatchRule(deps: {
           // PaymentIntent 剩下的分录，再抛给分录级的兜底告警
           uncertain.add(paymentIntentId);
           throw error;
+        }
+        // 重放的是已作废的旧退款号：不写 gateway_refunds、不写差额
+        if (isReplayedVoidedRefund(entry, paymentIntentId, reference)) {
+          continue;
         }
         // 网关一成功就先累计进本轮已退（#1996）：同一 PaymentIntent 后面
         // 的分录（两条路径都算）按扣掉这笔之后的余额封顶；落库数留给下
