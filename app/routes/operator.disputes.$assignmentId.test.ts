@@ -1393,7 +1393,7 @@ function verdictForm(
     badFaithReason?: string;
     badFaithRaw?: Array<string | File>;
     submittedAt?: string;
-    submittedAtRaw?: Array<string>;
+    submittedAtRaw?: Array<string | File>;
   } = {},
 ): FormData {
   const form = new FormData();
@@ -1406,8 +1406,8 @@ function verdictForm(
   if (fields.submittedAt !== undefined) {
     form.set("submittedAt", fields.submittedAt);
   }
-  // 重复键的提交时刻（#2407 的 400 用例）：页面上是单值隐藏字段，只有
-  // raw 入口能造出同键两个值。
+  // 重复键或 File 值的提交时刻（#2407 / #2413 的 400 用例）：页面上是
+  // 单值隐藏字段，只有 raw 入口能造出同键两个值或非字符串值。
   if (fields.submittedAtRaw !== undefined) {
     for (const value of fields.submittedAtRaw) {
       form.append("submittedAt", value);
@@ -2690,14 +2690,29 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
     "general POST %s（intent=rejectVerdict）：抛出 403，账本不变，Dispute 仍待确认",
     async (url) => {
       const { route } = await loadRoute();
-      const { assignmentId, general } = await seedPendingFinance(route);
+      // 提交人是 finance（operator-1）：general 的 403 必须由 finance 权
+      // 限检查挡下（#2413），不能靠四眼原则——提交人是 general 自己的话，
+      // core 先比对提交时刻再做四眼检查，撤掉 denyIfNotFinance 后用假时
+      // 刻只会得 409，拦不住权限回归。
+      const { assignmentId, general } = await seedPendingFinance(
+        route,
+        "payWorker",
+        undefined,
+        await financeCookie(),
+      );
       const ledgerBefore = await state.repo!.listLedgerEntries();
+
+      // 驳回人 general 用页面拿到的真实提交时刻：撤掉权限检查后这里会得
+      // 302（驳回成功），用例变红。
+      const page = await route.loader(
+        loaderArgs(assignmentId, { Cookie: general }),
+      );
 
       const caught = await catchThrown(() =>
         route.action(
           actionArgs(
             assignmentId,
-            rejectForm(),
+            rejectForm(pendingSubmittedAtOf(page)),
             { Cookie: general },
             {
               url: `http://x/operator/disputes/${assignmentId}${url === DATA_URL ? ".data" : ""}`,
@@ -2948,7 +2963,7 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
     ["缺 submittedAt", undefined],
     ["submittedAt 为空串", ""],
     ["submittedAt 不是日期", "not-a-date"],
-  ])(
+  ] as Array<[string, string | undefined]>)(
     "确认表单%s：400 invalidSubmittedAt，不写账、不结案",
     async (_label, submittedAt) => {
       const { route } = await loadRoute();
@@ -2978,6 +2993,73 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
       expect(record?.confirmedAt).toBeUndefined();
     },
   );
+
+  // 重复键与非字符串值（#2413）：路由用 getAll 解析，要求恰好一个字符串
+  // 值。重复键的第一个值用页面读到的真实时刻——回退成 form.get 只取第
+  // 一个值时会被接受并得 302，用例变红；File 值挡非字符串值混进解析。
+  it("确认表单 submittedAt 带两个合法时刻（第一个是页面真实值）：400 invalidSubmittedAt，不写账、不结案", async () => {
+    const { route } = await loadRoute();
+    const { assignmentId } = await seedPendingFinance(route, "payWorker");
+    const finance = await financeCookie();
+    const page = await route.loader(
+      loaderArgs(assignmentId, { Cookie: finance }),
+    );
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+
+    const result = await route.action(
+      actionArgs(
+        assignmentId,
+        verdictForm({
+          intent: "confirm",
+          omitPercent: true,
+          submittedAtRaw: [
+            pendingSubmittedAtOf(page),
+            "2026-01-02T00:00:00.000Z",
+          ],
+        }),
+        { Cookie: finance },
+      ),
+    );
+
+    expect((result as { init?: ResponseInit }).init?.status).toBe(400);
+    expect((result as { data?: { error?: string } }).data?.error).toBe(
+      "invalidSubmittedAt",
+    );
+    await expectLedgerUnchanged(ledgerBefore);
+    const record = await disputeRecord(assignmentId);
+    expect(record?.verdictKind).toBe("payWorker");
+    expect(record?.confirmedAt).toBeUndefined();
+  });
+
+  it("确认表单 submittedAt 是 File：400 invalidSubmittedAt，不写账、不结案", async () => {
+    const { route } = await loadRoute();
+    const { assignmentId } = await seedPendingFinance(route, "payWorker");
+    const finance = await financeCookie();
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+
+    const result = await route.action(
+      actionArgs(
+        assignmentId,
+        verdictForm({
+          intent: "confirm",
+          omitPercent: true,
+          submittedAtRaw: [
+            new File(["2026-01-01T00:00:00.000Z"], "t.txt"),
+          ],
+        }),
+        { Cookie: finance },
+      ),
+    );
+
+    expect((result as { init?: ResponseInit }).init?.status).toBe(400);
+    expect((result as { data?: { error?: string } }).data?.error).toBe(
+      "invalidSubmittedAt",
+    );
+    await expectLedgerUnchanged(ledgerBefore);
+    const record = await disputeRecord(assignmentId);
+    expect(record?.verdictKind).toBe("payWorker");
+    expect(record?.confirmedAt).toBeUndefined();
+  });
 
   // 旧页面驳回（#2407 防ABA，与确认同一条防护）：页面打开后裁决被驳回
   // 并重新提交，用旧页面带的提交时刻驳回得 409、不写留痕——core 按调
@@ -3047,8 +3129,7 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
     ["缺 submittedAt", undefined],
     ["submittedAt 为空串", ""],
     ["submittedAt 不是日期", "not-a-date"],
-    ["submittedAt 带两个值", ["a", "b"]],
-  ] as Array<[string, string | Array<string> | undefined]>)(
+  ] as Array<[string, string | undefined]>)(
     "驳回表单%s：400 invalidSubmittedAt，不写账、不驳回",
     async (_label, submittedAt) => {
       const { route } = await loadRoute();
@@ -3058,12 +3139,8 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
       const fields: Parameters<typeof verdictForm>[0] = {
         intent: "rejectVerdict",
         omitPercent: true,
+        ...(submittedAt === undefined ? {} : { submittedAt }),
       };
-      if (Array.isArray(submittedAt)) {
-        fields.submittedAtRaw = submittedAt;
-      } else if (submittedAt !== undefined) {
-        fields.submittedAt = submittedAt;
-      }
 
       const result = await route.action(
         actionArgs(assignmentId, verdictForm(fields), { Cookie: finance }),
@@ -3080,6 +3157,74 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
       expect(state.disputeStore!.allVerdictRejections()).toEqual([]);
     },
   );
+
+  // 重复键与非字符串值（#2413，写法同上面确认那组）：路由用 getAll 解析，
+  // 要求恰好一个字符串值。重复键的第一个值用页面读到的真实时刻——回退成
+  // form.get 只取第一个值时会被接受并得 302，用例变红；File 值挡非字符
+  // 串值混进解析。
+  it("驳回表单 submittedAt 带两个合法时刻（第一个是页面真实值）：400 invalidSubmittedAt，不写账、不驳回", async () => {
+    const { route } = await loadRoute();
+    const { assignmentId } = await seedPendingFinance(route, "payWorker");
+    const finance = await financeCookie();
+    const page = await route.loader(
+      loaderArgs(assignmentId, { Cookie: finance }),
+    );
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+
+    const result = await route.action(
+      actionArgs(
+        assignmentId,
+        verdictForm({
+          intent: "rejectVerdict",
+          omitPercent: true,
+          submittedAtRaw: [
+            pendingSubmittedAtOf(page),
+            "2026-01-02T00:00:00.000Z",
+          ],
+        }),
+        { Cookie: finance },
+      ),
+    );
+
+    expect((result as { init?: ResponseInit }).init?.status).toBe(400);
+    expect((result as { data?: { error?: string } }).data?.error).toBe(
+      "invalidSubmittedAt",
+    );
+    await expectLedgerUnchanged(ledgerBefore);
+    const record = await disputeRecord(assignmentId);
+    expect(record?.verdictKind).toBe("payWorker");
+    expect(record?.submittedAt).toBeDefined();
+    expect(state.disputeStore!.allVerdictRejections()).toEqual([]);
+  });
+
+  it("驳回表单 submittedAt 是 File：400 invalidSubmittedAt，不写账、不驳回", async () => {
+    const { route } = await loadRoute();
+    const { assignmentId } = await seedPendingFinance(route, "payWorker");
+    const finance = await financeCookie();
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+
+    const result = await route.action(
+      actionArgs(
+        assignmentId,
+        verdictForm({
+          intent: "rejectVerdict",
+          omitPercent: true,
+          submittedAtRaw: [new File(["2026-01-01T00:00:00.000Z"], "t.txt")],
+        }),
+        { Cookie: finance },
+      ),
+    );
+
+    expect((result as { init?: ResponseInit }).init?.status).toBe(400);
+    expect((result as { data?: { error?: string } }).data?.error).toBe(
+      "invalidSubmittedAt",
+    );
+    await expectLedgerUnchanged(ledgerBefore);
+    const record = await disputeRecord(assignmentId);
+    expect(record?.verdictKind).toBe("payWorker");
+    expect(record?.submittedAt).toBeDefined();
+    expect(state.disputeStore!.allVerdictRejections()).toEqual([]);
+  });
 });
 
 describe("/operator/disputes/:assignmentId action：裁决表单的「恶意发起」勾选（#1323）", () => {
