@@ -108,13 +108,6 @@ const otherGatewayErrors = [
 ];
 
 describe("createStripeGateway（不需要密钥的行为）", () => {
-  it("charge 抛错：改价、加价的补扣不在 #23 范围内", async () => {
-    const gateway = createStripeGateway("sk_test_构造不调用 API");
-    await expect(gateway.charge("requester-1", 1_000)).rejects.toThrow(
-      /Stripe 适配器不支持 charge/,
-    );
-  });
-
   it("payout 抛错：真实 Payout 见 #24", async () => {
     const gateway = createStripeGateway("sk_test_构造不调用 API");
     await expect(gateway.payout("worker-1", 1_000)).rejects.toThrow(

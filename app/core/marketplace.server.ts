@@ -122,7 +122,7 @@ function usesFakePaymentGateway(): boolean {
 /**
  * 支付网关的服务端单例（#1010 接线，ADR 0010；#1452 起 dev 和生产同一条
  * 路）：PAYMENT_GATEWAY=fake（只有 Vitest）用 Fake；否则 dev 和生产都用
- * Stripe 适配器（只实现收款相关方法，charge / payout 调用即抛）。三个
+ * Stripe 适配器（只实现收款相关方法，payout 调用即抛）。三个
  * STRIPE 变量由启动判定保证已配；这里缺 STRIPE_SECRET_KEY 仍抛错兜底，
  * 只点名变量。懒加载：Stripe 客户端构造时不联网，但 env 要调用时才读。
  * 只是一个无状态的 SDK 客户端（多实例约束），不缓存 PaymentIntent 或

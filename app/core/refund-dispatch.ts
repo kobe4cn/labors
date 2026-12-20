@@ -48,9 +48,9 @@ import { refundedByIntent as computeRefundedByIntent } from "./refund-ledger";
  * getJobFundingSources 排好），每笔最多退到它剩下的金额（含本轮已退）。
  * 拆分的幂等键是「分录 id:PaymentIntent id」，网关侧 metadata 仍带分录
  * id；成功后只写 gateway_refund_parts、不写 gateway_refunds（同一笔钱
- * 只记一次）。以前「加价 / Variation 走 charge，钱不在 PaymentIntent
- * 上」的封顶缺口已由 #1992 按资金来源处理：首次付款与每笔 Top-up 各是
- * 一个来源、各自封顶，分录超出所有来源合计的部分才记差额。
+ * 只记一次）。以前「加价 / Variation 的补扣走网关扣款，钱不在
+ * PaymentIntent 上」的封顶缺口已由 #1992 按资金来源处理：首次付款与每笔
+ * Top-up 各是一个来源、各自封顶，分录超出所有来源合计的部分才记差额。
  *
  * 中途失败的续退（#2088）：网关抛错（钱可能其实已退）或落记录失败时，
  * 那笔 PaymentIntent 本轮按已退金额不确定处理（见 uncertain），本轮
