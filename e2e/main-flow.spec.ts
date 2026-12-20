@@ -19,6 +19,7 @@ import {
   type APIResponse,
   type Locator,
   type Page,
+  type Request,
 } from "@playwright/test";
 import { createCookie } from "react-router";
 
@@ -62,6 +63,11 @@ import {
   CANDIDATE_QUERY,
   KEYBOARD_CANDIDATES,
   KEYBOARD_QUERY,
+  PARTIAL_CANDIDATE,
+  PARTIAL_QUERY,
+  SLOW_CANDIDATE,
+  SLOW_DELAY_MS,
+  SLOW_QUERY,
 } from "./support/address-candidate";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
@@ -1892,6 +1898,185 @@ test.describe.serial("主链路", () => {
     // closeSuggestions 清空候选——options 随之从 DOM 移除。
     await expect(options).toHaveCount(0);
     await expectNoCoordinates(page);
+  });
+
+  // #1158 拆 2/2 的两条用例与下面的提示文案常量共用取货地址定位：街道
+  // combobox 与候选 listbox 的可访问名随界面语言变（zh-CN 下送达组叫
+  // 「送达街道地址」「送达地址候选」，exact 才不会撞上）。
+  function pickupAddress(page: Page, lang: "en" | "zh-CN") {
+    return {
+      street: page.getByRole("combobox", {
+        name: lang === "en" ? "Street address" : "街道地址",
+        exact: true,
+      }),
+      listbox: page.getByRole("listbox", {
+        name: lang === "en" ? "Address suggestions" : "候选地址",
+        includeHidden: true,
+      }),
+    };
+  }
+  // 地址补全提示的全文（#1156，#1236 验收时存活的两个页面层变异都是文案
+  // 级的）：按全文断言而不是 contains 一个词，文案互换的变异才抓得住。
+  const INCOMPLETE_EN =
+    "We couldn't complete the address automatically. Please fill in the missing fields.";
+  const UNMATCHED_EN =
+    "We couldn't recognise the suburb automatically. Please fill it in manually.";
+  const INCOMPLETE_ZH = "没能自动补全地址，请手动填写缺少的部分。";
+  const UNMATCHED_ZH = "没能自动识别城区，请手动填写。";
+
+  // #1158 拆 2/2 / #1155：suggest 慢请求在途时下拉收起、不显示旧候选。
+  // 上一轮候选在响应回来前留在 state 里，新一轮 suggest 在途时
+  // shouldShowSuggestions 按 inFlight 收起（#1098 拆 1）——下拉收起但旧
+  // option 仍在 DOM：断 aria-expanded=false、listbox 隐藏、旧 option 还在
+  //（旧 option 不断 toBeHidden：变异下响应回来后它被移出 DOM，会空过）。
+  test("发布页：地址候选慢请求在途时下拉收起、不显示旧候选（#1155）", async () => {
+    const page = requesterPage!;
+    await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
+    const { street, listbox } = pickupAddress(page, "en");
+    const oldOption = listbox.getByRole("option", {
+      name: CANDIDATE_LABEL,
+      includeHidden: true,
+    });
+    const slowOption = listbox.getByRole("option", {
+      name: SLOW_CANDIDATE.label,
+    });
+
+    /** 等 pickup 的 suggest 请求发出（fragment 是 q 里的无空白片段）。
+     *  fetcher 提交走单一 fetch 的 /requester/address-lookup.data，pathname
+     *  按 startsWith 比对（同上面 #1833 用 waitForResponse 的写法）。 */
+    function suggestSent(fragment: string): Promise<Request> {
+      return page.waitForRequest(
+        (request) =>
+          request.method() === "POST" &&
+          new URL(request.url()).pathname.startsWith(
+            "/requester/address-lookup",
+          ) &&
+          (request.postData() ?? "").includes(fragment),
+      );
+    }
+
+    // 先用 10 Lookup 调出一轮旧候选：下拉开着、旧候选可见。
+    await street.fill(CANDIDATE_QUERY);
+    await expect(oldOption).toBeVisible();
+
+    // 换成慢查询：防抖（300ms）后请求发出、桩 2 秒后才响应。防抖期间
+    // 街道值不等于已提交 query、下拉本来就收起，必须先等请求发出再断言
+    // 在途收起。
+    const sent = suggestSent("Slowpoke");
+    await street.fill(SLOW_QUERY);
+    await sent;
+    await expect(street).toHaveAttribute("aria-expanded", "false");
+    await expect(listbox).toBeHidden();
+    await expect(oldOption).toHaveCount(1);
+
+    // 票面截图：慢请求在途、下拉收起（en）。截图（拉视口 + fullPage）
+    // 要在 2 秒在途窗口内完成。
+    await fullPageScreenshot(
+      page,
+      "test-results/new-job-2393-slow-inflight-en.png",
+    );
+
+    // 慢响应回来：列表重新展开显示新候选，旧候选不在 DOM 里了。
+    await expect(slowOption).toBeVisible({ timeout: SLOW_DELAY_MS + 500 });
+    await expect(street).toHaveAttribute("aria-expanded", "true");
+    await expect(oldOption).toHaveCount(0);
+
+    // zh-CN：切语言回发布页重走一遍在途收起，截中文图。
+    await switchLang(page, "zh-CN", "/requester/jobs/new");
+    const zh = pickupAddress(page, "zh-CN");
+    const zhOldOption = zh.listbox.getByRole("option", {
+      name: CANDIDATE_LABEL,
+      includeHidden: true,
+    });
+    await zh.street.fill(CANDIDATE_QUERY);
+    await expect(zhOldOption).toBeVisible();
+    const zhSent = suggestSent("Slowpoke");
+    await zh.street.fill(SLOW_QUERY);
+    await zhSent;
+    await expect(zh.street).toHaveAttribute("aria-expanded", "false");
+    await expect(zh.listbox).toBeHidden();
+    await expect(zhOldOption).toHaveCount(1);
+    await fullPageScreenshot(
+      page,
+      "test-results/new-job-2393-slow-inflight-zh-CN.png",
+    );
+    await expect(
+      zh.listbox.getByRole("option", { name: SLOW_CANDIDATE.label }),
+    ).toBeVisible({ timeout: SLOW_DELAY_MS + 500 });
+
+    // 切回 en，不把语言偏好漏给后面的用例（同 #1612 的写法）。
+    await switchLang(page, "en", "/requester/jobs/new");
+    await expect(
+      page.getByText("Review your job", { exact: true }),
+    ).toHaveCount(0);
+  });
+
+  // #1158 拆 2/2 / #1156：选中缺 postcode 的候选——resolve ok 但字段不
+  // 完整，整组拒收（四框不动）并挂 incomplete 的通用提示，不是 unmatched
+  // 文案；之后在街道框继续输入，提示被清掉。「不论哪个键都显示 unmatched」
+  // 由 not.toHaveText(UNMATCHED) 抓，「onChange 不清提示」由 toHaveText("")
+  // 抓（见下面变异确认）。
+  test("发布页：选中缺 postcode 的候选显示通用提示，继续输入清掉（#1156）", async () => {
+    const page = requesterPage!;
+    await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
+    const { street } = pickupAddress(page, "en");
+    // 提示容器常驻、只切文字（#1071 部分 3）。生产构建下页面还有别的
+    // role=status（paymentsUnavailable 的 info Alert 是 div），取货提示是
+    // 默认类目下唯一的 p[role=status]。
+    const status = page.locator('p[role="status"]');
+    await expect(status).toHaveCount(1);
+    await expect(status).toHaveText("");
+    const partialOption = page.getByRole("option", {
+      name: PARTIAL_CANDIDATE.label,
+    });
+
+    // 选中缺 postcode 的候选：resolve ok 但缺字段整组拒收——街道仍是
+    // 查询词、其余三框保持选中前的空值，挂 incomplete 通用提示。
+    await street.fill(PARTIAL_QUERY);
+    await expect(partialOption).toBeVisible();
+    await partialOption.click();
+    await expect(status).toHaveText(INCOMPLETE_EN);
+    await expect(status).not.toHaveText(UNMATCHED_EN);
+    await expect(street).toHaveValue(PARTIAL_QUERY);
+    await expect(page.getByLabel("Suburb", { exact: true })).toHaveValue("");
+    await expect(page.getByLabel("City", { exact: true })).toHaveValue("");
+    await expect(page.getByLabel("Postcode", { exact: true })).toHaveValue("");
+
+    // 票面截图：缺 postcode 的通用提示（en）。
+    await fullPageScreenshot(
+      page,
+      "test-results/new-job-2393-partial-postcode-en.png",
+    );
+
+    // 街道框末尾继续输入：提示被清掉（onStreetChange 的 setHintKey）。
+    await street.press("End");
+    await street.pressSequentially("x");
+    await expect(status).toHaveText("");
+
+    // zh-CN：切语言回发布页重走一遍，status 显示中文 incomplete 文案，截
+    // 中文图。
+    await switchLang(page, "zh-CN", "/requester/jobs/new");
+    const zhStatus = page.locator('p[role="status"]');
+    await expect(zhStatus).toHaveCount(1);
+    const zhStreet = pickupAddress(page, "zh-CN").street;
+    await zhStreet.fill(PARTIAL_QUERY);
+    await page.getByRole("option", { name: PARTIAL_CANDIDATE.label }).click();
+    await expect(zhStatus).toHaveText(INCOMPLETE_ZH);
+    await expect(zhStatus).not.toHaveText(UNMATCHED_ZH);
+    await expect(zhStreet).toHaveValue(PARTIAL_QUERY);
+    await fullPageScreenshot(
+      page,
+      "test-results/new-job-2393-partial-postcode-zh-CN.png",
+    );
+    await zhStreet.press("End");
+    await zhStreet.pressSequentially("x");
+    await expect(zhStatus).toHaveText("");
+
+    // 切回 en，不把语言偏好漏给后面的用例（同 #1612 的写法）。
+    await switchLang(page, "en", "/requester/jobs/new");
+    await expect(
+      page.getByText("Review your job", { exact: true }),
+    ).toHaveCount(0);
   });
 
   // #1612（#1540 部分 2）：确认步骤的「Expected to go public」按这张单
