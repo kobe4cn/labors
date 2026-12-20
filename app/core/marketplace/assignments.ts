@@ -44,6 +44,7 @@ import {
 } from "../variation";
 import { VariationRejectedError } from "../variation-rejected";
 import { putPhoto, type MarketplaceContext, type PhotoUpload } from "./context";
+import { cancelRejectedVariationTopUps } from "./acceptance";
 import { preconditionOf, recipientsFor } from "./shared";
 
 /**
@@ -963,6 +964,14 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
         throw new Error(
           `assignment ${assignmentId} is no longer ${current.status}`,
         );
+      }
+      // 就地拒绝的那条 Variation 名下待补付 Top-up 同步作废（#2349，
+      // 与超时推进 #2278、手动拒绝同一口径）：只有这次转移里写过
+      // rejected 才有待补付可作废，Rework 重交（rejected 后再交）
+      // 不走进来。放在通知之前、helper 不抛错（失败只发告警）：
+      // 作废失败不影响提交凭证与后面的通知。
+      if (hasPendingVariation(current)) {
+        await cancelRejectedVariationTopUps(ctx, [next]);
       }
       // 提交（含 Rework 重交）落地后通知 Requester（#104 验收标准①）；
       // Organization 名下 Job 发给 Member 而不是 orgId（#187）。通知

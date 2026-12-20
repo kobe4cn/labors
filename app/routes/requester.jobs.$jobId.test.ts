@@ -6292,9 +6292,8 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
     const ledgerBefore = await jobLedger(job.id);
     try {
-      // 模拟「Stripe 网关、非 Fake」：动钱开关（Fake 才开）关着，收款
-      // 开关按真实实现给出 true（密钥配齐、dev 放行测试密钥）。
-      workerRouteState.paymentAvailable = false;
+      // 模拟「Stripe 网关、非 Fake」：收款开关按真实实现给出 true（密钥
+      // 配齐、dev 放行测试密钥）。
       workerRouteState.paymentCollectionAvailable =
         await realCollectionAvailableWithStripeGateway();
       expect(workerRouteState.paymentCollectionAvailable).toBe(true);
@@ -7411,9 +7410,8 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
     const ledgerBefore = await jobLedger(job.id);
     try {
-      // 模拟「Stripe 网关、非 Fake」：动钱开关关着，收款开关按真实实现
-      // 给出 true（密钥配齐、dev 放行测试密钥）。
-      workerRouteState.paymentAvailable = false;
+      // 模拟「Stripe 网关、非 Fake」：收款开关按真实实现给出 true（密钥
+      // 配齐、dev 放行测试密钥）。
       workerRouteState.paymentCollectionAvailable =
         await realCollectionAvailableWithStripeGateway();
       expect(workerRouteState.paymentCollectionAvailable).toBe(true);
@@ -9032,12 +9030,11 @@ describe("/requester/jobs/:jobId action：Organization 的单（Member 以 onBeh
 
   // #2124：加价跳付款页对 Organization 名义同样成立（admin 无单张上限，
   // onBehalfOf 进同一分支）。#1993 拆 1/3：入口改按收款开关，「Stripe
-  // 网关、非 Fake」（收款开关开、Fake 动钱开关关）时同样放行。
-  it("加价（关掉立即到账，收款开关开、Fake 开关关）：302 到这笔 Top-up 的付款页 ?topUp=，价格不动（onBehalfOf）", async () => {
+  // 网关、非 Fake」（收款开关开）时同样放行。
+  it("加价（关掉立即到账，收款开关开）：302 到这笔 Top-up 的付款页 ?topUp=，价格不动（onBehalfOf）", async () => {
     const { requesterJobDetail, marketplace, commitLogin } = await loadRoutes();
     const { job } = await seedOrgOpenJob(marketplace);
     workerRouteState.instantPayment = false;
-    workerRouteState.paymentAvailable = false;
     workerRouteState.paymentCollectionAvailable = true;
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
 

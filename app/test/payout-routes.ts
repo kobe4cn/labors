@@ -21,10 +21,6 @@ export const payoutRouteState = {
   clock: undefined as FakeClock | undefined,
   // 网关提到共享 state：网关中途失败的用例用 spy 注入 reject。
   gateway: undefined as FakePaymentGateway | undefined,
-  // 网关可用性由 state 驱动：loader / action 的网关分支用例切换它。
-  // #1309 起 action 不再按网关可用性挡 503（建批不调网关，ADR 0015）；
-  // 这个开关只驱动替身的 isPaymentGatewayAvailable，留作回归网。
-  production: false,
 };
 
 /** loader / action 抛出的重定向与 403 / 404 的捕获，沿用 Worker 路由夹具里那份。 */
@@ -40,7 +36,6 @@ export function resetPayoutRouteState(): void {
   payoutRouteState.repo = new InMemoryRepository();
   payoutRouteState.clock = new FakeClock(PAYOUT_ROUTE_NOW);
   payoutRouteState.gateway = new FakePaymentGateway();
-  payoutRouteState.production = false;
   const generalRepair = PRESET_CATEGORIES.find(
     (category) => category.id === "general-repair",
   );
@@ -84,9 +79,6 @@ export async function payoutRouteMarketplaceModule() {
         photos: new InMemoryPhotoStore(),
         sms: new FakeSmsSender(),
       })),
-    // 真实实现是「网关是 Fake」（#1452：只有 Vitest 经 PAYMENT_GATEWAY=fake
-    // 才是）；测试里由 state 驱动。
-    isPaymentGatewayAvailable: () => !payoutRouteState.production,
   };
 }
 

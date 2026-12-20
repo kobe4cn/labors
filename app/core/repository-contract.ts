@@ -4469,6 +4469,8 @@ export function repositoryContract(
      * 把待批准的 Variation 写进 Assignment（#2184，形态同
      * proposeVariation 之后：storage 层没有 propose 命令，直接条件写入）。
      * 金额用这笔 Top-up 的差额（grabbedJobWithVariationTopUp 的 1_500）。
+     * 前置状态取快照自己的状态：grabbed 与 checkedIn 的快照都能写
+     * （#2348）。
      */
     async function withPendingVariation(
       repo: Repository,
@@ -4488,10 +4490,38 @@ export function repositoryContract(
       expect(
         await repo.transitionAssignment(
           pending,
-          preconditionOf("grabbed", base.assignment),
+          preconditionOf(base.assignment.status, base.assignment),
         ),
       ).toEqual(pending);
       return pending;
+    }
+
+    /**
+     * checkedIn + 一条 pending Variation 的 Assignment（#2348，形态同
+     * checkIn / proposeVariation 之后；storage 层没有这两个命令，直接
+     * 条件写入），配一笔 pending 的 Variation Top-up。
+     */
+    async function checkedInWithVariationTopUp(
+      repo: Repository,
+      n: number,
+    ): Promise<{ job: Job; assignment: Assignment; topUp: TopUp }> {
+      const base = await grabbedJobWithVariationTopUp(repo, n);
+      const checkedIn: Assignment = {
+        ...base.assignment,
+        status: "checkedIn",
+        checkedInAt: new Date("2026-01-05T09:05:00.000Z"),
+        beforePhotoRef: `photo-before-${n}`,
+      };
+      expect(
+        await repo.transitionAssignment(
+          checkedIn,
+          preconditionOf("grabbed", base.assignment),
+        ),
+      ).toEqual(checkedIn);
+      const assignment = await withPendingVariation(repo, {
+        assignment: checkedIn,
+      });
+      return { job: base.job, assignment, topUp: base.topUp };
     }
 
     /** 到账生效要写的 Assignment：批准最新一条 Variation，respondedAt 写生效时刻。 */
@@ -4828,7 +4858,7 @@ export function repositoryContract(
       expect((await repo.getTopUpsByJobIds([])).size).toBe(0);
     });
 
-    it("listPendingTopUpsForInactiveJobs：一次查出 Job 状态已与其来源不匹配的 pending Top-up——price_change 要 Job 不再 open、variation 要 Job 不再 grabbed——按创建顺序；其余的不进结果（#2328、#2296）", async () => {
+    it("listPendingTopUpsForInactiveJobs：一次查出来源已失效的 pending Top-up——price_change 要 Job 不再 open、variation 按所属 Assignment / Variation 状态、Job 状态不再参与——按创建顺序；其余的不进结果（#2328、#2296、#2348）", async () => {
       // Job 状态四种：open 不进结果，grabbed / cancelled / expired 都进
       //（#1101 口径：整批候选一条查询，结果集不随全表 Job 数增长）。
       async function openToStatus(
@@ -4887,9 +4917,10 @@ export function repositoryContract(
       expect(
         await repo.markTopUpRefunded(refunded.topUp.id, "re_contract_2328"),
       ).toBe(true);
-      // Variation 的 pending Top-up：Job 不再 grabbed（cancelled /
-      // expired）的进结果；仍是 grabbed 的不进（Variation 在 Grab 之后
-      // 提出，Job 还 grabbed 时仍可能到账生效，#2296）
+      // Variation 的 pending Top-up（#2348）：按所属 Assignment /
+      // Variation 状态判断，Job 状态不再参与。claimOrFail 造出的
+      // Assignment 是 grabbed（还没签到就留下的待补付），Job 是
+      // grabbed / cancelled / expired / open 都进结果
       const variationGrabbed = await grabbedJobWithVariationTopUp(repo, 8);
       const variationCancelled = await grabbedJobWithVariationTopUp(repo, 9);
       const variationExpired = await grabbedJobWithVariationTopUp(repo, 10);
@@ -4899,6 +4930,126 @@ export function repositoryContract(
       //（Job 已不是 grabbed；#2340 代理验收补充）
       const variationReopened = await grabbedJobWithVariationTopUp(repo, 11);
       await grabbedToStatus(variationReopened, "open");
+      // Requester 手动拒绝：Variation 不再 pending（Assignment 还是
+      // checkedIn），进结果
+      const variationRejected = await checkedInWithVariationTopUp(repo, 12);
+      const rejected = await repo.transitionAssignment(
+        {
+          ...variationRejected.assignment,
+          variations: variationRejected.assignment.variations.map((variation) => ({
+            ...variation,
+            status: "rejected",
+            respondedAt: new Date("2026-01-05T10:00:00.000Z"),
+          })),
+        },
+        preconditionOf("checkedIn", variationRejected.assignment),
+      );
+      expect(rejected?.status).toBe("checkedIn");
+      expect(rejected?.variations[0]?.status).toBe("rejected");
+      // Worker 提交凭证（超时未批的 Variation 同一次转移里改 rejected，
+      // #811）：Assignment 不再 checkedIn，进结果
+      const variationSubmitted = await checkedInWithVariationTopUp(repo, 13);
+      const submittedAt = new Date("2026-01-05T11:40:00.000Z");
+      const submitted = await repo.transitionAssignment(
+        {
+          ...variationSubmitted.assignment,
+          status: "evidenceSubmitted",
+          evidence: {
+            photoRefs: ["photo-after-1", "photo-after-2"],
+            note: { text: "all done", lang: "en" },
+            submittedAt,
+          },
+          variations: variationSubmitted.assignment.variations.map(
+            (variation) => ({
+              ...variation,
+              status: "rejected",
+              respondedAt: submittedAt,
+            }),
+          ),
+        },
+        preconditionOf("checkedIn", variationSubmitted.assignment),
+      );
+      expect(submitted?.status).toBe("evidenceSubmitted");
+      expect(submitted?.variations[0]?.status).toBe("rejected");
+      // Worker 开始前放弃、Job 被别的 Worker 重新 Grab：A 的 Assignment
+      // 已 withdrawn、Job 又是 grabbed，进结果——只看 A 那笔 Top-up 的
+      // Assignment，不误伤重新 Grab 的 B
+      const variationRegrabbed = await checkedInWithVariationTopUp(repo, 14);
+      const withdrawn = await repo.transitionAssignment(
+        {
+          ...variationRegrabbed.assignment,
+          status: "withdrawn",
+          abandonedAt: new Date("2026-01-05T09:30:00.000Z"),
+        },
+        preconditionOf("checkedIn", variationRegrabbed.assignment),
+      );
+      expect(withdrawn?.status).toBe("withdrawn");
+      await grabbedToStatus(variationRegrabbed, "open");
+      const regrabbed = await claimOrFail(
+        repo,
+        variationRegrabbed.job.id,
+        "worker-14b",
+      );
+      expect(regrabbed.status).toBe("grabbed");
+      // 反例：checkedIn 且 Variation 仍 pending——不进结果（Job 还
+      // grabbed 时仍可能到账生效，#2296）
+      const variationPending = await checkedInWithVariationTopUp(repo, 15);
+      // 按 variation_index 取那一条 Variation，不是取最后一条（-> -1）
+      //（#2348 review）：下标 0 被拒后又追加了下标 1、仍 pending 的新
+      // Variation。把下标 0 改 rejected、追加下标 1 的 pending。
+      async function rejectFirstThenProposeAnother(base: {
+        assignment: Assignment;
+      }): Promise<Assignment> {
+        const next: Assignment = {
+          ...base.assignment,
+          variations: [
+            ...base.assignment.variations.map((variation) => ({
+              ...variation,
+              status: "rejected" as const,
+              respondedAt: new Date("2026-01-05T10:00:00.000Z"),
+            })),
+            {
+              amount: 900,
+              status: "pending",
+              note: { text: "Another room", lang: "en" },
+              proposedAt: new Date("2026-01-05T10:30:00.000Z"),
+            },
+          ],
+        };
+        const stored = await repo.transitionAssignment(
+          next,
+          preconditionOf("checkedIn", base.assignment),
+        );
+        expect(stored?.status).toBe("checkedIn");
+        expect(stored?.variations.map((v) => v.status)).toEqual([
+          "rejected",
+          "pending",
+        ]);
+        return next;
+      }
+      // Top-up 指向下标 0（已 rejected）：进结果——取最后一条会看到
+      // pending、漏掉它
+      const variationEarlierRejected = await checkedInWithVariationTopUp(
+        repo,
+        16,
+      );
+      await rejectFirstThenProposeAnother(variationEarlierRejected);
+      // 反例：Top-up 指向下标 1（pending），下标 0 是 rejected——不进
+      // 结果。下标 0 那笔先作废，再给下标 1 记一笔 pending
+      const variationLaterPending = await checkedInWithVariationTopUp(
+        repo,
+        17,
+      );
+      await rejectFirstThenProposeAnother(variationLaterPending);
+      expect(await repo.voidTopUp(variationLaterPending.topUp.id)).toBe(true);
+      const laterPendingTopUp = await repo.savePendingTopUp({
+        jobId: variationLaterPending.job.id,
+        kind: "variation",
+        assignmentId: variationLaterPending.assignment.id,
+        variationIndex: 1,
+        amount: 900,
+        fee: 48,
+      });
 
       const pending = await repo.listPendingTopUpsForInactiveJobs();
       // 按创建顺序排（saveJob 的编号即顺序）
@@ -4906,15 +5057,31 @@ export function repositoryContract(
         grabbed.topUp.id,
         cancelled.topUp.id,
         expired.topUp.id,
+        variationGrabbed.topUp.id,
         variationCancelled.topUp.id,
         variationExpired.topUp.id,
         variationReopened.topUp.id,
+        variationRejected.topUp.id,
+        variationSubmitted.topUp.id,
+        variationRegrabbed.topUp.id,
+        variationEarlierRejected.topUp.id,
       ]);
       expect(await repo.getTopUp(grabbed.topUp.id)).toEqual(pending[0]);
       // 沿用别的用例的写法：先 await 拿回 Top-up 再取 status
       //（await x?.status 会先在 Promise 上取 .status、恒为 undefined）
       expect((await repo.getTopUp(open.topUp.id))?.status).toBe("pending");
-      expect((await repo.getTopUp(variationGrabbed.topUp.id))?.status).toBe(
+      // 反例的待补付原样留在 pending，Assignment 还是 checkedIn、
+      // Variation 还是 pending
+      expect((await repo.getTopUp(variationPending.topUp.id))?.status).toBe(
+        "pending",
+      );
+      const pendingAssignment = await repo.getAssignment(
+        variationPending.assignment.id,
+      );
+      expect(pendingAssignment?.status).toBe("checkedIn");
+      expect(pendingAssignment?.variations[0]?.status).toBe("pending");
+      // 指向下标 1（pending）的那笔也原样留在 pending
+      expect((await repo.getTopUp(laterPendingTopUp.id))?.status).toBe(
         "pending",
       );
     });

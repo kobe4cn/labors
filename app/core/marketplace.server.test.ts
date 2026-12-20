@@ -398,7 +398,7 @@ describe("getServerMarketplace", () => {
     ["dev", false],
     ["生产", true],
   ] as const)(
-    "#1452：%s 不设开关、配三个测试假值——网关不是 Fake，动钱开关关；收款开关 dev 开、生产不放行测试 key 时关",
+    "#1452：%s 不设开关、配三个测试假值——网关不是 Fake；收款开关 dev 开、生产不放行测试 key 时关",
     async (_label, production) => {
       state.production = production;
       useStripeGateway();
@@ -407,7 +407,7 @@ describe("getServerMarketplace", () => {
       const mod = await import("./marketplace.server");
 
       expect(mod.getServerPaymentGateway()).not.toBeInstanceOf(FakePaymentGateway);
-      expect(mod.isPaymentGatewayAvailable()).toBe(false);
+      expect(state.stripeKeys).toEqual(["sk_test_fake"]);
       expect(mod.isPaymentCollectionAvailable()).toBe(!production);
       expect(mod.paymentCollectionStatus()).toEqual(
         production
@@ -427,7 +427,6 @@ describe("getServerMarketplace", () => {
       const { FakePaymentGateway } = await import("./fakes");
       const mod = await import("./marketplace.server");
 
-      expect(mod.isPaymentGatewayAvailable()).toBe(false);
       expect(mod.getServerPaymentGateway()).not.toBeInstanceOf(FakePaymentGateway);
       expect(state.stripeKeys).toEqual(["sk_test_fake"]);
     } finally {
@@ -444,7 +443,6 @@ describe("getServerMarketplace", () => {
       const { FakePaymentGateway } = await import("./fakes");
       const mod = await import("./marketplace.server");
 
-      expect(mod.isPaymentGatewayAvailable()).toBe(true);
       expect(mod.getServerPaymentGateway()).toBeInstanceOf(FakePaymentGateway);
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -970,27 +968,50 @@ describe("Stripe API 地址 STRIPE_API_BASE 的接线（#1451）", () => {
   );
 });
 
-describe("isPaymentGatewayAvailable（打回 3：动钱入口的开关）", () => {
-  it("只在 Fake 网关（PAYMENT_GATEWAY=fake）时 true；置空后 dev 和生产都 false（Stripe 适配器的 charge 调用即抛，#1452）", async () => {
+// #2366：只认 Fake 的动钱开关删了（动钱入口统一按收款开关，#2365），
+// 改成直接断言单例接的是哪种网关。
+describe("getServerPaymentGateway 接哪种网关", () => {
+  // 网关是单例：每换一种 PAYMENT_GATEWAY 都要 resetModules 再重新 import；
+  // FakePaymentGateway 也要在同一轮 reset 后从 ./fakes 取，instanceof 才
+  // 成立（写法同上面 #1010 的用例）。
+  async function importGateway(paymentGateway: string) {
+    vi.stubEnv("PAYMENT_GATEWAY", paymentGateway);
+    vi.resetModules();
+    const { FakePaymentGateway } = await import("./fakes");
     const mod = await import("./marketplace.server");
-    expect(mod.isPaymentGatewayAvailable()).toBe(true);
-    useStripeGateway();
+    return { FakePaymentGateway, mod };
+  }
+
+  it("PAYMENT_GATEWAY=fake（含两侧带空白）接 FakePaymentGateway；FAKE 不算，接 Stripe 适配器", async () => {
+    let { FakePaymentGateway, mod } = await importGateway("fake");
+    expect(mod.getServerPaymentGateway()).toBeInstanceOf(FakePaymentGateway);
+
+    ({ FakePaymentGateway, mod } = await importGateway(" fake\n"));
+    expect(mod.getServerPaymentGateway()).toBeInstanceOf(FakePaymentGateway);
+
     stubTestStripeKeys();
-    expect(mod.isPaymentGatewayAvailable()).toBe(false);
-    state.production = true;
-    expect(mod.isPaymentGatewayAvailable()).toBe(false);
+    ({ FakePaymentGateway, mod } = await importGateway("FAKE"));
+    expect(mod.getServerPaymentGateway()).not.toBeInstanceOf(FakePaymentGateway);
+    expect(state.stripeKeys).toEqual(["sk_test_fake"]);
   });
 
-  it("PAYMENT_GATEWAY 两侧带空白的 fake 也算 Fake；别的值不算", async () => {
-    const mod = await import("./marketplace.server");
-    vi.stubEnv("PAYMENT_GATEWAY", " fake\n");
-    expect(mod.isPaymentGatewayAvailable()).toBe(true);
-    vi.stubEnv("PAYMENT_GATEWAY", "FAKE");
-    expect(mod.isPaymentGatewayAvailable()).toBe(false);
+  it("PAYMENT_GATEWAY 置空：dev 和生产都接 Stripe 适配器，不是 Fake（#1452）", async () => {
+    useStripeGateway();
+    stubTestStripeKeys();
+
+    let { FakePaymentGateway, mod } = await importGateway("");
+    expect(mod.getServerPaymentGateway()).not.toBeInstanceOf(FakePaymentGateway);
+    expect(state.stripeKeys).toEqual(["sk_test_fake"]);
+
+    state.production = true;
+    ({ FakePaymentGateway, mod } = await importGateway(""));
+    expect(mod.getServerPaymentGateway()).not.toBeInstanceOf(FakePaymentGateway);
+    // stripeKeys 跨两轮累计：生产这轮又建了一次 Stripe 网关。
+    expect(state.stripeKeys).toEqual(["sk_test_fake", "sk_test_fake"]);
   });
 });
 
-describe("isPaymentCollectionAvailable（#1010：收款开关，与动钱开关分开）", () => {
+describe("isPaymentCollectionAvailable（#1010：收款开关）", () => {
   it("Fake 网关 true（Stripe 变量全空也是）；Stripe 网关：生产没配 false；只配一个或空串 false；生产配齐（live 前缀 + 回调密钥，#1179）true", async () => {
     const mod = await import("./marketplace.server");
     // Fake（beforeEach 已把四个变量 stub 成空串）。
@@ -1014,8 +1035,6 @@ describe("isPaymentCollectionAvailable（#1010：收款开关，与动钱开关�
     // 配齐回调密钥（live 前缀）：true。
     vi.stubEnv("STRIPE_WEBHOOK_SECRET", "whsec_fake");
     expect(mod.isPaymentCollectionAvailable()).toBe(true);
-    // 收款可用不代表动钱可用（#520 的 decided 决定）。
-    expect(mod.isPaymentGatewayAvailable()).toBe(false);
   });
 
   it("#1179：生产测试密钥默认拒绝（sk_test / pk_test、模式不一致都不开），STRIPE_ALLOW_TEST_KEYS 严格等于 \"true\" 才放行", async () => {

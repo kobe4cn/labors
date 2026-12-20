@@ -17,7 +17,8 @@
 // 都配、前缀模式一致、还要配了 STRIPE_WEBHOOK_SECRET，测试密钥在 dev
 // 视同放行、生产要 STRIPE_ALLOW_TEST_KEYS=true 显式放行；去掉首尾空白后
 // 为空的值当没配。配错（测试密钥、模式不一致、未知前缀）时发布入口发
-// 一次运营告警。动钱开关（isPaymentGatewayAvailable）只在 Fake 时打开。
+// 一次运营告警。#2365 起加价、批准 Variation 的动钱入口也按这个收款开关
+// 放行（原来只认 Fake 的动钱开关已删，#2366）。
 // #356：Warranty Claim 的 Postgres store 与 5 个工作日超时规则也在这里
 // 接线；#423：Dispute 的 Postgres store 与 Disputes 门面同样在这里接线
 // （命令层在 #424）；#393：#391 的 Job 过期规则注入 dueRules，
@@ -410,18 +411,6 @@ export function getServerOrganizations(): Organizations {
     });
   }
   return organizationsSingleton;
-}
-
-/**
- * 动钱的入口（Job 详情页加价、批准 Variation）是否可用（#520 的 decided
- * 决定：收款开关和动钱开关分开）。Stripe 适配器的 charge 调用即抛
- * （app/payments/stripe-gateway.server.ts），#1452 起 dev 和生产都用它，
- * 所以只有 Fake 网关（Vitest 的 PAYMENT_GATEWAY=fake）时可用，否则入口
- * 必须走「暂不可用」拦截，不然会从 503 变成 500。判断留在网关工厂这一层，
- * 路由不读环境（conventions：NODE_ENV 只在 env.server.ts）。
- */
-export function isPaymentGatewayAvailable(): boolean {
-  return usesFakePaymentGateway();
 }
 
 /**
