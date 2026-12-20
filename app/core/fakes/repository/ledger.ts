@@ -407,6 +407,31 @@ export class InMemoryLedgerStore
       .map(toVoidable);
   }
 
+  async listGatewayRefundVoidedReferences(
+    ledgerEntryIds: readonly string[],
+  ): Promise<Map<string, Set<string>>> {
+    // 与 PG 同语义：非法形状的 id 按查无处理，整理后为空直接返回空结果。
+    // gatewayRefundVoids 只追加（#2276 拍板：作废不删行），原路径与拆分
+    // 路径的作废记录都在里面，按分录归组退款号
+    const ids = new Set(ledgerEntryIds.filter(isPlausibleId));
+    const result = new Map<string, Set<string>>();
+    if (ids.size === 0) {
+      return result;
+    }
+    for (const row of this.gatewayRefundVoids) {
+      if (!ids.has(row.ledgerEntryId)) {
+        continue;
+      }
+      const refundIds = result.get(row.ledgerEntryId);
+      if (refundIds) {
+        refundIds.add(row.refundId);
+      } else {
+        result.set(row.ledgerEntryId, new Set([row.refundId]));
+      }
+    }
+    return result;
+  }
+
   /** 退款事件（gateway_refund_events 的内存版，#1996），key 是退款号。 */
   protected readonly gatewayRefundEvents = new Map<
     string,

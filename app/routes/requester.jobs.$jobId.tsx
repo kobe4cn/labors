@@ -87,7 +87,7 @@ import {
   getServerOrganizations,
   getServerWarrantyClaimStore,
   getServerWarrantyClaims,
-  isPaymentGatewayAvailable,
+  isPaymentCollectionAvailable,
 } from "../core/marketplace.server";
 import { isWithinWarranty, warrantyEndsAt } from "../core/warranty";
 import { workerPayableOnAcceptance } from "../core/payable";
@@ -468,7 +468,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   }
   // loader 数据要过 JSON 序列化：时间窗口在服务端格式化成展示串再下发。
   // #394：open（有 Assignment 时 row.status 已取 Assignment 的）才给
-  // 改价 / 取消入口；加价依赖网关，入口显隐由 paymentAvailable 下发。
+  // 改价 / 取消入口；加价 / 批准 Variation 依赖收款开关（#1993 拆 1/3
+  // 起与发布同一口径），入口显隐由 paymentAvailable 下发。
   // 取消 / 过期后的退款金额（#782、#1574、#1872）：Grab 前取消（没有
   // 未放弃的 Assignment）与没人抢、到点过期的单（开工前放弃回 open 的
   // 也算）显示同一张退款卡；Grab 后取消（ADR 0004：Service Fee 不退）
@@ -934,7 +935,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     cancelPhase: cancelGrabbed || row.status === "open" ? row.status : null,
     cancelCallOutFeeCents,
     cancelRefundCents,
-    paymentAvailable: isPaymentGatewayAvailable(),
+    paymentAvailable: isPaymentCollectionAvailable(),
     // 待补付（#2124）：id 拼付款页链接、newPrice 显示到账后生效的新价格；
     // 非 open 不查、不下发（null 时页面不渲染区块）。stale 是补付期间
     // 降过价（#2154）：按现价 + 差额已不等于 newPrice 判定（口径与付款
@@ -1014,7 +1015,7 @@ const KNOWN_INTENTS = new Set([
 ]);
 
 /** 改价的字段错误码：parsePrice 的三种之外，本页自有的四个（等于原价、
- * 网关未接入不能加价、以 Organization 名义加价没权限 #1038 决定 B、超
+ * 收款开关关着不能加价、以 Organization 名义加价没权限 #1038 决定 B、超
  * 本人单张上限 #867）。集中成一个类型，action 的返回与组件的回显共用。 */
 type PriceFieldErrorCode =
   | PublishErrorCode
@@ -1225,10 +1226,11 @@ export async function action({ request, params }: Route.ActionArgs) {
     if (parsed.cents === job.price) {
       return priceErrorData("priceUnchanged", priceValue);
     }
-    // 加价要先向网关补付：网关未接入（生产）时入口隐藏，服务端也要在
-    // 调命令前拦下——Core 的 charge 会抛「支付网关尚未接入」冒成 500。
-    // 降价只记账，生产也能用。
-    if (!isPaymentGatewayAvailable() && parsed.cents > job.price) {
+    // 加价要先补付差额（ADR 0018：Core 只记待补付，收款在付款页完成）：
+    // 收款开关关着（Stripe 密钥没配齐）时没有收款通道，待补付会一直
+    // 挂着，入口隐藏之外服务端也在调命令前拦下。降价只记账，开关关着
+    // 也能用。
+    if (!isPaymentCollectionAvailable() && parsed.cents > job.price) {
       return priceErrorData("priceIncreaseUnavailable", priceValue);
     }
     try {
@@ -1451,11 +1453,10 @@ export async function action({ request, params }: Route.ActionArgs) {
     ) {
       return data({ conflict: true, intent }, { status: 409 });
     }
-    // 批准要走网关建 PaymentIntent（#2186 起 ADR 0018 先记待补付）：
-    // 网关未接入（生产）时在调命令前拦下（同 changePrice 加价的思路），
-    // Core 的 createTopUpPaymentIntent 会抛错冒成 500。拒绝不碰网关，
-    // 不查。
-    if (intent === "approveVariation" && !isPaymentGatewayAvailable()) {
+    // 批准要先补付差额（#2186 起 ADR 0018 先记待补付，收款在付款页
+    // 完成）：收款开关关着时没有收款通道，在调命令前拦下（同
+    // changePrice 加价的思路），返回 503。拒绝不碰网关，不查。
+    if (intent === "approveVariation" && !isPaymentCollectionAvailable()) {
       throw data(null, { status: 503 });
     }
     try {
@@ -1980,7 +1981,7 @@ export default function RequesterJobDetailPage() {
   const [cancelOpen, setCancelOpen] = useState(false);
   // 放弃补付的确认（#2294）：涉及资金流向的不可逆操作，同样二次确认。
   const [abandonOpen, setAbandonOpen] = useState(false);
-  // 提交期间禁用改价与取消（#24 的并发双扣已由 #1491 / #2041 修掉：
+  // 提交期间禁用改价与取消（并发双扣已由 #1491 / #2041 修掉：
   // 加价只记待补付、PI 按幂等键建，重复提交不再各扣一次）：
   // ConfirmDialog 没有 pending 属性，在弹窗外先禁用触发按钮。
   const busy = navigation.state !== "idle";
@@ -1997,7 +1998,7 @@ export default function RequesterJobDetailPage() {
     parsedPrice !== undefined && "cents" in parsedPrice
       ? parsedPrice.cents
       : null;
-  // 加价在网关未接入时前后端都拦（action 同判定）：提示同一键、禁提交。
+  // 加价在收款开关关着时前后端都拦（action 同判定）：提示同一键、禁提交。
   const increaseUnavailable =
     parsedCents !== null && !paymentAvailable && parsedCents > jobPriceCents;
   // 服务端字段错误只在输入没变时回显（priceValue 是 action 收到的原值），
@@ -2564,9 +2565,9 @@ export default function RequesterJobDetailPage() {
       )}
       {/* 待批准的 Variation（#602）：追加金额、说明与批准要付的追加
           Service Fee 单独一行（ADR 0004 分列），批准 / 拒绝走 #601 的
-          action。没有 Category 快照（fee 为 null）或网关不可用时批准
-          走不通（action 是 503 / Core 抛错），只渲染「拒绝」；网关
-          不可用时按钮区上方另有一行说明（#1854）。 */}
+          action。没有 Category 快照（fee 为 null）或收款开关关着时批准
+          走不通（action 是 503），只渲染「拒绝」；开关关着时按钮区上方
+          另有一行说明（#1854）。 */}
       {/* 锚点加在包裹层（#1534 拆 2/9）：Card 不收 id，锚点优先级最高——
           点通知落在审批卡片上。 */}
       {variationActionable && variation !== null && (

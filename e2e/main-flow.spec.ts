@@ -8755,7 +8755,8 @@ test.describe.serial("主链路", () => {
   // Worker 在 UI 上提出 Variation、Requester 批准 / 拒绝（#399 / #602）：
   // 独立新工单（自己的 checkedIn 单，不动主链路的 assignmentId；本测试
   // 收尾把 Variation 批准 / 拒绝掉，不在主链上留 pending 卡住完工提交）。
-  // 提出不采集定位：普通表单直接提交；批准要网关，由测试进程直调。
+  // 提出不采集定位：普通表单直接提交；批准要收款开关打开（e2e 服务
+  // 关着），由测试进程直调。
   test("Worker 在 UI 上提出 Variation、Requester 批准 / 拒绝（#399 / #602）", async () => {
     const page = workerPage!;
     const variationJob = await publishE2eJob(
@@ -8828,8 +8829,11 @@ test.describe.serial("主链路", () => {
 
     // 4. Requester 详情页（#602）：待批准卡显示追加金额 NZ$50.00、说明
     //    原文、单独一行的追加 Service Fee NZ$2.50（只收比例部分：5%）。
-    //    e2e 服务是生产构建、没有支付网关，「Approve」不渲染（loader 的
-    //    paymentAvailable），只渲染「Reject」；价格区仍是发布时的两行。
+    //    e2e 服务是生产构建、STRIPE_ALLOW_TEST_KEYS 置空，收款开关关着
+    //    （#1993 拆 1/3 起入口与发布同一口径），「Approve」不渲染（loader
+    //    的 paymentAvailable），只渲染「Reject」；价格区仍是发布时的两行。
+    //    开关打开时卡片有「Approve」、没有下面那行说明，由 render 测试
+    //    与 dev 服务的浏览器验收覆盖（e2e 服务开不了收款开关）。
     const requester = requesterPage!;
     // #784 起取消确认框（未打开的 <dialog>）也渲染退款 / Service Fee 金额，
     // 金额断言只认页面上可见的那一份。
@@ -8864,7 +8868,7 @@ test.describe.serial("主链路", () => {
     await expect(
       requester.getByRole("button", { name: "Approve" }),
     ).toHaveCount(0);
-    // 网关不支持追加扣款时（e2e 服务没有支付网关），待批准卡片按钮区上方
+    // 收款开关关着时（e2e 服务的情形），待批准卡片按钮区上方
     // 有一行说明（#1854）：暂不支持在线批准，可以拒绝或走聊天。
     await expect(
       requester
@@ -8877,8 +8881,9 @@ test.describe.serial("主链路", () => {
     await expect(shown("NZ$120.00")).toBeVisible();
     await expect(shown("NZ$6.30")).toBeVisible();
 
-    // 4b. 生产入口仍关着（#2186，ADR 0018 先记待补付；由 #1993 打开）：
-    //    绕过 UI 在页面里同源 POST intent=approveVariation，网关不可用时
+    // 4b. 收款开关关着时入口仍拒（#2186，ADR 0018 先记待补付；#1993 拆
+    //    1/3 起入口判定改用收款开关）：
+    //    绕过 UI 在页面里同源 POST intent=approveVariation，开关关着时
     //    action 在调命令前回 503，不记 Top-up、不跳付款页；刷新后 Variation
     //    仍是待批准，「Reject」还在。
     const approveStatus = await requester.evaluate(async (jobId) => {
@@ -8905,7 +8910,7 @@ test.describe.serial("主链路", () => {
       requester.getByText("Approved additional amount"),
     ).toHaveCount(0);
 
-    // 5. 批准（#602）：UI 按钮要网关，由测试进程直调真实
+    // 5. 批准（#602）：UI 按钮要收款开关打开，由测试进程直调真实
     //    approveVariation（support/flow 夹具的通行做法），断言批准后的展示：
     //    Job 价格 NZ$120.00、发布时 Service Fee NZ$6.30、已批准的追加
     //    金额 NZ$50.00、追加的 Service Fee NZ$2.50 四行分开，没有合并成
@@ -12422,14 +12427,16 @@ test.describe.serial("主链路", () => {
     await expect(page).toHaveURL(
       new RegExp(`/operator/jobs/${jobId}/refunds$`),
     );
-    await expect(
-      page.getByRole("heading", {
-        level: 2,
-        name: "External refund registration",
-      }),
-    ).toBeVisible();
+    const registrationHeading = page.getByRole("heading", {
+      level: 2,
+      name: "External refund registration",
+    });
+    await expect(registrationHeading).toBeVisible();
 
-    const rows = page.getByRole("main").locator("tbody tr");
+    // 只数登记表所在 Card 的行（标题的父元素就是 Card）：同页还有
+    // 「失败的退款」区块（#2371），其空状态也渲染成一行 tbody tr。
+    const registrationCard = registrationHeading.locator("..");
+    const rows = registrationCard.locator("tbody tr");
     await expect(rows).toHaveCount(2);
     // #2196：摘要列按分录来源显示本地化标签，不出现 memo 原文。
     await expect(
@@ -12481,6 +12488,127 @@ test.describe.serial("主链路", () => {
     await expect(dialog).toBeHidden();
     await expect(rows).toHaveCount(2);
     await expect(securedRow).toHaveCount(1);
+  });
+
+  // #2371（票面 Browser check）：登记页「失败的退款」区块与作废。网关
+  // failed / canceled 事件只有真实 Stripe webhook 才会来，这里直接落库造
+  // 数：上面那张单的工单价格分录落一笔 25 小时前发出、最新状态 failed 的
+  // 平台退款，平台服务费分录落一笔 1 小时前发出、canceled 的。finance
+  // （operator-1，沿用上一步会话）：区块正好两行；1 小时前那行按钮禁用并
+  // 写明可作废时间；25 小时前那行填原因确认作废，出现成功提示、该行从
+  // 区块消失，库里置了 voided_at 并追加一条作废记录。general Operator 的
+  // 403 已由上面 #2094 的用例覆盖（同一 loader 门禁）。
+  test("失败的退款：不满 24 小时按钮禁用，满 24 小时的填原因作废后从区块消失（#2371）", async () => {
+    const page = operatorPage!;
+    const jobId = refundRegistrationJobId!;
+    const { rows: entries } = await pool.query<{ id: string; memo: string }>(
+      `select id, memo from ledger_entries
+        where job_id = $1 and memo in ('Refund Secured Amount', 'Refund Service Fee')`,
+      [jobId],
+    );
+    const entryOf = (memo: string) => {
+      const found = entries.find((entry) => entry.memo === memo);
+      if (found === undefined) {
+        throw new Error(`夹具缺少退款分录：${memo}`);
+      }
+      return found.id;
+    };
+    const hour = 60 * 60 * 1000;
+    const oldRefundId = `re_e2e2371_old_${Date.now()}`;
+    const newRefundId = `re_e2e2371_new_${Date.now()}`;
+    const seeds = [
+      {
+        ledgerEntryId: entryOf("Refund Secured Amount"),
+        refundId: oldRefundId,
+        amount: assertCents(12000),
+        at: new Date(Date.now() - 25 * hour),
+        status: "failed" as const,
+      },
+      {
+        ledgerEntryId: entryOf("Refund Service Fee"),
+        refundId: newRefundId,
+        amount: assertCents(630),
+        at: new Date(Date.now() - 1 * hour),
+        status: "canceled" as const,
+      },
+    ];
+    for (const seed of seeds) {
+      await repo.recordGatewayRefund({
+        ledgerEntryId: seed.ledgerEntryId,
+        jobId,
+        paymentIntentId: "pi_e2e2371",
+        amount: seed.amount,
+        reference: seed.refundId,
+        createdAt: seed.at,
+      });
+      await repo.recordGatewayRefundEvent({
+        refundId: seed.refundId,
+        paymentIntentId: "pi_e2e2371",
+        amount: seed.amount,
+        origin: "platform",
+        status: seed.status,
+        at: seed.at,
+      });
+    }
+
+    await page.goto(`/operator/jobs/${jobId}`);
+    await page.getByRole("link", { name: "Register external refunds" }).click();
+    await expect(page).toHaveURL(
+      new RegExp(`/operator/jobs/${jobId}/refunds$`),
+    );
+    const failedHeading = page.getByRole("heading", {
+      level: 2,
+      name: "Failed refunds",
+    });
+    await expect(failedHeading).toBeVisible();
+    // 标题的父元素就是区块 Card（同上面登记表的数法）。
+    const failedCard = failedHeading.locator("..");
+    const failedRows = failedCard.locator("tbody tr");
+    await expect(failedRows).toHaveCount(2);
+    const oldRow = failedRows.filter({ hasText: oldRefundId });
+    const newRow = failedRows.filter({ hasText: newRefundId });
+    await expect(oldRow).toContainText("NZ$120.00");
+    await expect(oldRow).toContainText("Failed");
+    await expect(newRow).toContainText("NZ$6.30");
+    await expect(newRow).toContainText("Canceled");
+
+    // 1 小时前那行：按钮禁用，旁边写明可作废时间。
+    const voidName = "Void and re-dispatch";
+    await expect(newRow.getByRole("button", { name: voidName })).toBeDisabled();
+    await expect(newRow).toContainText(
+      /less than 24 hours ago\. It can be voided after .+\./,
+    );
+    // 25 小时前那行：按钮可用，点开确认框。
+    const oldButton = oldRow.getByRole("button", { name: voidName });
+    await expect(oldButton).toBeEnabled();
+    await oldButton.click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText(oldRefundId);
+    await expect(dialog).toContainText("NZ$120.00");
+    await dialog
+      .getByRole("textbox", { name: "Reason" })
+      .fill("Card closed, redispatch the refund");
+    await dialog.getByRole("button", { name: "Confirm void" }).click();
+
+    await expect(dialog).toBeHidden();
+    await expect(
+      failedCard.getByText("Voided. The next dispatch round will refund it again."),
+    ).toBeVisible();
+    await expect(failedRows).toHaveCount(1);
+    await expect(oldRow).toHaveCount(0);
+    await expect(newRow).toHaveCount(1);
+
+    const voided = await pool.query<{ voided_at: Date | null }>(
+      `select voided_at from gateway_refunds where reference = $1`,
+      [oldRefundId],
+    );
+    expect(voided.rows[0]?.voided_at).not.toBeNull();
+    const voids = await pool.query<{ operator_id: string }>(
+      `select operator_id from gateway_refund_voids where refund_id = $1`,
+      [oldRefundId],
+    );
+    expect(voids.rows.map((row) => row.operator_id)).toEqual(["operator-1"]);
   });
 
   // 账号页（#1030，Operator）：Operator 外壳（operator-1，finance）也能

@@ -18,13 +18,17 @@ import { describe, expect, it } from "vitest";
 
 const source = readFileSync(new URL("../e2e/run.ts", import.meta.url), "utf8");
 
-/** 起生产服务进程的那次 ProdServer.start 调用的参数：服务进程的 env 只在这里构造。 */
+/**
+ * 生产服务进程的 env 对象：#1994 起它先构造成 `const serverEnv`（收款实例照抄
+ * 它只改三处），再交给 ProdServer.start("labors-e2e", port, serverEnv)。
+ * 截取范围：从 serverEnv 的声明到这次 start 调用。
+ */
 function serverStartCall(): string {
-  const start = source.indexOf('ProdServer.start("labors-e2e"');
+  const start = source.indexOf("const serverEnv: NodeJS.ProcessEnv = {");
   // 定位不到就让断言失败：否则 indexOf 返回 -1，下面的断言会空过。
   expect(start).toBeGreaterThan(-1);
-  // 以服务就绪日志为终点，不找 "});"：env 对象里以后出现嵌套的 "});" 会提前截断。
-  const end = source.indexOf("console.log(`生产服务就绪", start);
+  // 以 start 调用为终点，不找 "};"：env 对象里以后出现嵌套的 "};" 会提前截断。
+  const end = source.indexOf('ProdServer.start("labors-e2e", port, serverEnv)', start);
   expect(end).toBeGreaterThan(start);
   return source.slice(start, end);
 }
