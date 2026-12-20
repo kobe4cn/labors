@@ -623,8 +623,15 @@ export interface Commands {
    * 本人（与确认同一条四眼规则），core 抛 DisputeSelfConfirmationError、
    * 原样抛出。没有 Dispute、未提交裁决、已确认的裁决驳回时 core 抛
    * DisputeStateError、什么都不写。
+   *
+   * expectedSubmittedAt（#2407，可选）：调用方读到的提交时刻，透传给
+   * core——读到之后裁决被驳回并重新提交时，驳回抛 DisputeStateError、
+   * 留痕不写（防页面过期）；不传时 core 按自己读到的提交驳回。
    */
-  rejectDisputeVerdict(assignmentId: string): Promise<DisputeRecord>;
+  rejectDisputeVerdict(
+    assignmentId: string,
+    expectedSubmittedAt?: Date,
+  ): Promise<DisputeRecord>;
   /** Requester 注册 Organization，创建者自动成为管理员（ADR 0007）。 */
   registerOrganization(input: OrganizationRegisterInput): Promise<Organization>;
   /** 管理员按手机号把已注册的 requester 直接加为 Member。 */
@@ -2008,13 +2015,19 @@ export function commandsFor(
         expectedSubmittedAt,
       );
     },
-    async rejectDisputeVerdict(assignmentId) {
+    async rejectDisputeVerdict(assignmentId, expectedSubmittedAt) {
       // 只有财务能驳回（#2395，与确认同一条 ADR 0006：动裁决留痕的四眼
       // 决定归财务）；先挡角色 / 权限，再看 disputes 有没有接，最后进
       // core。四眼原则（驳回人不能是提交人本人）在 core 的门面和存储层
-      // 自己判断，这层不读记录、不重复检查。
+      // 自己判断，这层不读记录、不重复检查。expectedSubmittedAt 透传给
+      // core（#2407）：按调用方读到的提交驳回，读之后被驳回并重新提交
+      // 的旧页面驳回不了。
       denyIfNotFinance();
-      return denyIfNoDisputes().rejectVerdict(user.id, assignmentId);
+      return denyIfNoDisputes().rejectVerdict(
+        user.id,
+        assignmentId,
+        expectedSubmittedAt,
+      );
     },
     async runPayout() {
       denyIfNotFinance();

@@ -1237,10 +1237,16 @@ export interface Disputes {
    * DisputeSelfConfirmationError。没有记录、没提交裁决（含 Rework）、
    * 已确认、Assignment 不在 disputed、或读到的提交已被驳回并重新提交
    * （提交时刻对不上）时抛 DisputeStateError，什么都不写。
+   *
+   * expectedSubmittedAt（#2407，可选）：按页面读到的那次提交驳回，写法
+   * 同 confirmVerdict 的同名参数。传入值与当前记录的提交时刻不等（读到
+   * 之后被驳回并重新提交）时抛 DisputeStateError、什么都不写；不传时
+   * 行为不变（按存储层此刻锁内读到的提交驳回）。
    */
   rejectVerdict(
     financeOperatorId: string,
     assignmentId: string,
+    expectedSubmittedAt?: Date,
   ): Promise<DisputeRecord>;
   /**
    * Operator 附理由撤销某 Requester 的 Bad-faith 标记（#438 拆 1/3，
@@ -1628,7 +1634,7 @@ export function createDisputes(deps: DisputesDeps): Disputes {
       return next;
     },
 
-    async rejectVerdict(financeOperatorId, assignmentId) {
+    async rejectVerdict(financeOperatorId, assignmentId, expectedSubmittedAt) {
       const record = await store.get(assignmentId);
       if (record === undefined) {
         throw new DisputeStateError(assignmentId, "no dispute record");
@@ -1644,6 +1650,20 @@ export function createDisputes(deps: DisputesDeps): Disputes {
       if (record.confirmedAt !== undefined) {
         throw new DisputeStateError(assignmentId, "verdict already confirmed");
       }
+      // 按读到的那次提交驳回（#2407 防ABA）：传入的提交时刻与刚读到的
+      // 不等（读到之后被驳回并重新提交，或读的就是旧快照）时，直接拒绝
+      // ——不进存储层，驳回留痕不写。写法同 confirmVerdict 的守卫（排
+      // 在四眼检查之前）。
+      if (
+        expectedSubmittedAt !== undefined &&
+        (record.submittedAt === undefined ||
+          record.submittedAt.getTime() !== expectedSubmittedAt.getTime())
+      ) {
+        throw new DisputeStateError(
+          assignmentId,
+          "verdict was resubmitted after it was read",
+        );
+      }
       // 四眼原则（同确认一条规则）：驳回人不能是提交人本人。按刚读到的
       // 记录做快速检查，权威判断在存储层的原子操作里（rejectSubmitted），
       // 记录是旧快照时由下面 undefined 的重读分支兜住。
@@ -1655,7 +1675,9 @@ export function createDisputes(deps: DisputesDeps): Disputes {
         throw new DisputeStateError(assignmentId, "verdict submission is incomplete");
       }
       const next = await store.rejectSubmitted(assignmentId, {
-        expectedSubmittedAt: record.submittedAt,
+        // 没传时按刚读到的提交驳回（守卫已保证非空）；传了且守卫放行
+        // 说明与读到的一致
+        expectedSubmittedAt: expectedSubmittedAt ?? record.submittedAt,
         rejectedBy: financeOperatorId,
         rejectedAt: clock.now(),
       });

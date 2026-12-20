@@ -596,8 +596,31 @@ export async function action({ request, params }: Route.ActionArgs) {
   // 或已被别人驳回时 core 抛 DisputeStateError → 409。驳回不带校验值：
   // 可驳回的裁决在驳回时被原子清掉，不存在「驳回到另一笔」。
   if (kind === "rejectVerdict") {
+    // 带回页面读到的提交时刻（#2407，写法同 confirm）：页面打开后裁决
+    // 被驳回并重新提交时，旧页面驳回不了自己没看到过的新裁决（core
+    // 比对提交时刻，DisputeStateError → 409）。缺失、重复键、非字符串
+    // 或解析不出时刻在进 core 之前 400，没有任何副作用。
+    const submittedAt = form.getAll("submittedAt");
+    const rawSubmittedAt =
+      submittedAt.length === 1 && typeof submittedAt[0] === "string"
+        ? submittedAt[0]
+        : undefined;
+    const expectedSubmittedAt =
+      rawSubmittedAt === undefined ? undefined : new Date(rawSubmittedAt);
+    if (
+      expectedSubmittedAt === undefined ||
+      Number.isNaN(expectedSubmittedAt.getTime())
+    ) {
+      return data(
+        { error: "invalidSubmittedAt" } satisfies VerdictFormResult,
+        { status: 400 },
+      );
+    }
     try {
-      await commands.rejectDisputeVerdict(params.assignmentId);
+      await commands.rejectDisputeVerdict(
+        params.assignmentId,
+        expectedSubmittedAt,
+      );
     } catch (error) {
       const errorName = error instanceof Error ? error.name : undefined;
       if (errorName === "DisputeSelfConfirmationError") {
@@ -1182,7 +1205,9 @@ function ConfirmRuling({
             // action 要显式给 "."（提交到本路由）：原因同 operator.payouts
             //（不指定 action 时解析不出目标，POST 发不出去）。
             submit(
-              { intent: "rejectVerdict" },
+              // submittedAt 同确认表单（#2407）：页面读到的那次提交；null
+              //（不该发生）给空串，由 action 判 400。
+              { intent: "rejectVerdict", submittedAt: submittedAtIso ?? "" },
               { method: "post", action: "." },
             )
           }

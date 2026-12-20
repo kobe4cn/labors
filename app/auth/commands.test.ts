@@ -6739,6 +6739,55 @@ describe("Dispute 裁决命令（#424）", () => {
     );
   });
 
+  it("rejectDisputeVerdict 按读到的提交驳回（#2407 验收标准 2）：读到之后被驳回并重新提交，旧提交时刻的驳回抛 DisputeStateError、留痕不写；当前时刻照常驳回", async () => {
+    const { repo, marketplace, disputes, clock, disputeStore } = setup();
+    const assignmentId = await disputedAssignmentId(marketplace);
+    const submitter = commandsFor(
+      { ...USERS.operator, id: "operator-2", operatorPermission: "general" },
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+    const financeOperator = commandsFor(
+      { ...USERS.operator, operatorPermission: "finance" },
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+    await submitter.submitDisputeVerdict(assignmentId, { kind: "payWorker" });
+    const read = await disputes.get(assignmentId);
+    const readSubmittedAt = read?.submittedAt;
+    expect(readSubmittedAt).toBeInstanceOf(Date);
+    // 读之后：另一位财务驳回、时钟走一步、重新提交（提交时刻已变）
+    await financeOperator.rejectDisputeVerdict(assignmentId);
+    clock.advance(60_000);
+    await submitter.submitDisputeVerdict(assignmentId, { kind: "payWorker" });
+    const ledgerBefore = await repo.listLedgerEntries();
+    const trailsBefore = await disputeStore.allVerdictRejections();
+    expect(trailsBefore).toHaveLength(1);
+
+    // 不透传就等于按 core 自己读到的新提交驳回，会成功：这条用例锁住
+    // 参数确实传到了 core
+    await expect(
+      financeOperator.rejectDisputeVerdict(assignmentId, readSubmittedAt),
+    ).rejects.toBeInstanceOf(DisputeStateError);
+    expect(await repo.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await disputeStore.allVerdictRejections()).toEqual(trailsBefore);
+    const pending = await disputes.get(assignmentId);
+    expect(pending?.verdictKind).toBe("payWorker");
+    expect(pending?.submittedAt).toEqual(clock.now());
+
+    // 传入当前提交时刻：照常驳回、留痕
+    const rejected = await financeOperator.rejectDisputeVerdict(
+      assignmentId,
+      clock.now(),
+    );
+    expect(rejected.submittedAt).toBeUndefined();
+    expect(await disputeStore.allVerdictRejections()).toHaveLength(2);
+  });
+
   it("未接 disputes 的四参 commandsFor，四个裁决命令对任何角色一律 403", async () => {
     const { marketplace, warrantyClaims } = setup();
     const callers = [

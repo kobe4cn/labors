@@ -1825,6 +1825,56 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     expect(await repo.listLedgerEntries()).toEqual(ledgerBefore);
   });
 
+  it("rejectVerdict 按读到的提交驳回（#2407 验收标准 1）：读到之后被驳回并重新提交，传旧提交时刻的驳回抛「resubmitted」的 DisputeStateError、记录与留痕不变；传当前提交时刻的驳回照常成功", async () => {
+    const { disputes, repo, store, clock, assignmentId } = await disputedCtx();
+    await disputes.submitMoneyVerdict("operator-1", assignmentId, {
+      kind: "refundRequester" as const,
+    });
+    const read = await store.get(assignmentId);
+    assertDefined(read);
+    const readSubmittedAt = read.submittedAt;
+    assertDefined(readSubmittedAt);
+    // 读之后：另一位财务驳回、Operator 重新提交（时刻已走）
+    await disputes.rejectVerdict("operator-finance", assignmentId);
+    clock.advance(60_000);
+    await disputes.submitMoneyVerdict("operator-2", assignmentId, {
+      kind: "refundRequester" as const,
+    });
+    const ledgerBefore = await repo.listLedgerEntries();
+    // 旧页面读到的提交已被驳回并重新提交：留痕此刻只有第一次驳回那一条
+    const trailsBefore = store.allVerdictRejections();
+    expect(trailsBefore).toHaveLength(1);
+
+    const error = await rejectionOf(
+      disputes.rejectVerdict("operator-finance", assignmentId, readSubmittedAt),
+    );
+    expect(error).toBeInstanceOf(DisputeStateError);
+    expect(error).not.toBeInstanceOf(DisputeSelfConfirmationError);
+    // 门面守卫在进存储层之前就拒绝：完整固定文案（去掉守卫会落到存储
+    // 层拒绝后的重读分支，文案变成「not pending confirmation」）
+    expect(error.message).toBe(
+      `dispute on assignment ${assignmentId} does not allow this operation: verdict was resubmitted after it was read`,
+    );
+    // 记录不变：仍是重新提交的那笔，待确认
+    const pending = await store.get(assignmentId);
+    expect(pending?.submittedBy).toBe("operator-2");
+    expect(pending?.submittedAt).toEqual(clock.now());
+    expect(pending?.confirmedAt).toBeUndefined();
+    // 账本不变，失败驳回不写留痕
+    expect(await repo.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(store.allVerdictRejections()).toEqual(trailsBefore);
+
+    // 传入当前提交时刻：照常驳回
+    const rejected = await disputes.rejectVerdict(
+      "operator-finance",
+      assignmentId,
+      clock.now(),
+    );
+    expect(rejected.submittedAt).toBeUndefined();
+    expect(rejected.confirmedAt).toBeUndefined();
+    expect(store.allVerdictRejections()).toHaveLength(2);
+  });
+
   it("confirmVerdict 按读到的提交记账（#2395 验收标准 3）：读到之后被驳回并重新提交，传旧提交时刻的确认抛 DisputeStateError、账本与败诉事件不写；传当前提交时刻的确认照常成功", async () => {
     const { disputes, repo, store, clock, assignmentId } = await disputedCtx();
     await disputes.submitMoneyVerdict("operator-1", assignmentId, {
