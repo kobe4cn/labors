@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import type { DisputeRecord, DisputeStore } from "./dispute";
 import { DisputeAlreadyExistsError, DisputeStateError } from "./dispute";
 import type { LedgerEntry, NewLedgerEntry } from "./ledger";
+import type { AssignmentPrecondition } from "./ports";
 
 /**
  * DisputeStore 契约用例：同一套用例分别跑 InMemoryDisputeStore
@@ -16,11 +17,18 @@ import type { LedgerEntry, NewLedgerEntry } from "./ledger";
  * 每个用例拿一个干净的存储：make 建实例，reset 清掉上一条用例留下的
  * 数据。ledger 读同一份账本（confirmWithEntries 要原子记账）：内存实现传
  * InMemoryRepository，PG 适配器传共享同一 pool 的 PostgresRepository。
+ * Assignment 读写走各自实现的真实途径：内存 harness 用按 id 存的桩，
+ * PG harness 直接 SQL。setAssignmentStatus 模拟并发推进 / escalate 的
+ * 状态变化，不经过 store。
  */
 export interface DisputeStoreHandle {
   store: DisputeStore;
   ledger: () => Promise<LedgerEntry[]>;
   reset: () => Promise<void>;
+  /** 直接改 Assignment 的状态（模拟 Rework 之外的推进，如 escalate）。 */
+  setAssignmentStatus(id: string, status: string): Promise<void>;
+  /** 读 Assignment 的当前状态；没有该行返回 undefined。 */
+  assignmentStatus(id: string): Promise<string | undefined>;
 }
 
 const SUBMITTED_AT = new Date("2026-12-11T08:00:00.000Z");
@@ -37,6 +45,21 @@ function newRecord(assignmentId: string): DisputeRecord {
     assignmentId,
     jobId: `job-${assignmentId}`,
     photoRefs: [],
+  };
+}
+
+/**
+ * 原子 Rework（#785）的 expected：reset 种下的 Assignment（disputed、
+ * disputedAt 已设、rejections / variations 都空）对应的快照条件。语义同
+ * preconditionOf("disputed", 快照)。
+ */
+function disputedPrecondition(): AssignmentPrecondition {
+  return {
+    status: "disputed",
+    rejections: 0,
+    variations: 0,
+    variationPending: false,
+    disputed: true,
   };
 }
 
@@ -259,36 +282,49 @@ export function disputeStoreContract(
       expect(created.verdictKind).toBeUndefined();
     });
 
-    it("orderRework：没下过且没提交过裁决时写入留痕，其余字段不变（#548 验收标准 2）", async () => {
+    it("orderReworkAndReject：没下过且没提交过裁决时原子写入——留痕落档、Assignment 退回 rejected（#548 验收标准 2，#785 改原子）", async () => {
       const created = await store.create(newRecord("assignment-1"));
-      const next = await store.orderRework("assignment-1", {
-        reworkOrderedBy: "operator-1",
-        reworkOrderedAt: SUBMITTED_AT,
-      });
+      const next = await store.orderReworkAndReject(
+        "assignment-1",
+        {
+          reworkOrderedBy: "operator-1",
+          reworkOrderedAt: SUBMITTED_AT,
+        },
+        disputedPrecondition(),
+      );
       expect(next).toEqual({
         ...created,
         reworkOrderedBy: "operator-1",
         reworkOrderedAt: SUBMITTED_AT,
       });
       expect(await store.get("assignment-1")).toEqual(next);
+      // 同一次写入里 Assignment 已退回 rejected，没有「留痕已写、尚未
+      // 转移」的中间状态
+      expect(await handle.assignmentStatus("assignment-1")).toBe("rejected");
     });
 
-    it("orderRework：已有 Rework、已提交裁决或记录不存在时返回 undefined，不改动（#548 验收标准 2）", async () => {
+    it("orderReworkAndReject：已有 Rework、已提交裁决或记录不存在时返回 undefined，留痕与状态都不动（#548 验收标准 2，#785 改原子）", async () => {
       await store.create(newRecord("assignment-1"));
-      await store.orderRework("assignment-1", {
+      const first = {
         reworkOrderedBy: "operator-1",
         reworkOrderedAt: SUBMITTED_AT,
-      });
-      // 同一个 Dispute 只能 Rework 一次（换一个 Operator 也不行）
+      };
       expect(
-        await store.orderRework("assignment-1", {
-          reworkOrderedBy: "operator-2",
-          reworkOrderedAt: SUBMITTED_AT,
-        }),
+        await store.orderReworkAndReject("assignment-1", first, disputedPrecondition()),
+      ).toBeDefined();
+      // 同一个 Dispute 只能 Rework 一次（换一个 Operator 也不行）：状态
+      // 已是 rejected，第二次连留痕都改不了
+      expect(
+        await store.orderReworkAndReject(
+          "assignment-1",
+          { reworkOrderedBy: "operator-2", reworkOrderedAt: SUBMITTED_AT },
+          disputedPrecondition(),
+        ),
       ).toBeUndefined();
       expect((await store.get("assignment-1"))?.reworkOrderedBy).toBe(
         "operator-1",
       );
+      expect(await handle.assignmentStatus("assignment-1")).toBe("rejected");
 
       // 已提交过资金类裁决（终局方向已定）：不能再下 Rework
       await store.create(newRecord("assignment-2"));
@@ -298,124 +334,165 @@ export function disputeStoreContract(
         submittedAt: SUBMITTED_AT,
       });
       expect(
-        await store.orderRework("assignment-2", {
-          reworkOrderedBy: "operator-1",
-          reworkOrderedAt: SUBMITTED_AT,
-        }),
+        await store.orderReworkAndReject(
+          "assignment-2",
+          { reworkOrderedBy: "operator-1", reworkOrderedAt: SUBMITTED_AT },
+          disputedPrecondition(),
+        ),
       ).toBeUndefined();
       expect((await store.get("assignment-2"))?.reworkOrderedAt).toBeUndefined();
+      expect(await handle.assignmentStatus("assignment-2")).toBe("disputed");
 
-      // 记录不存在
+      // 记录不存在（Assignment 也在不在都一样，不碰）
       expect(
-        await store.orderRework("assignment-3", {
-          reworkOrderedBy: "operator-1",
-          reworkOrderedAt: SUBMITTED_AT,
-        }),
+        await store.orderReworkAndReject(
+          "assignment-3",
+          { reworkOrderedBy: "operator-1", reworkOrderedAt: SUBMITTED_AT },
+          disputedPrecondition(),
+        ),
       ).toBeUndefined();
     });
 
-    // 撤回 Rework 留痕（#1295，#1294 验收后续）：门面在转移 Assignment 没
-    // 成功时调它，避免留下「disputed 且已下 Rework」的半截状态。
-    it("clearReworkOrder：留痕还是同一次下的且没提交过裁决时清掉并返回 true，之后可以再下 Rework", async () => {
+    it("orderReworkAndReject：Assignment 不是 disputed 时不写——留痕和状态都不动（#785 验收标准 3）", async () => {
       await store.create(newRecord("assignment-1"));
-      const order = {
-        reworkOrderedBy: "operator-1",
-        reworkOrderedAt: SUBMITTED_AT,
-      };
-      await store.orderRework("assignment-1", order);
-
-      expect(await store.clearReworkOrder("assignment-1", order)).toBe(true);
-      const cleared = await store.get("assignment-1");
-      expect(cleared).toBeDefined();
-      expect(cleared?.reworkOrderedBy).toBeUndefined();
-      expect(cleared?.reworkOrderedAt).toBeUndefined();
-      // 清掉的只是 Rework 留痕：记录还在、其余字段不变。
-      expect(cleared?.verdictKind).toBeUndefined();
-
-      // 撤回后这一次 Rework 没有生效，可以重新下（换了 Operator 也行）
+      await handle.setAssignmentStatus("assignment-1", "accepted");
       expect(
-        await store.orderRework("assignment-1", {
-          reworkOrderedBy: "operator-2",
-          reworkOrderedAt: SUBMITTED_AT,
-        }),
-      ).toBeDefined();
-      expect((await store.get("assignment-1"))?.reworkOrderedBy).toBe(
-        "operator-2",
-      );
+        await store.orderReworkAndReject(
+          "assignment-1",
+          { reworkOrderedBy: "operator-1", reworkOrderedAt: SUBMITTED_AT },
+          disputedPrecondition(),
+        ),
+      ).toBeUndefined();
+      expect((await store.get("assignment-1"))?.reworkOrderedBy).toBeUndefined();
+      expect((await store.get("assignment-1"))?.reworkOrderedAt).toBeUndefined();
+      expect(await handle.assignmentStatus("assignment-1")).toBe("accepted");
     });
 
-    it("clearReworkOrder：留痕不是同一次下的、之后提交过裁决或记录不存在时返回 false，不改动", async () => {
+    it("原子 Rework 成功：resolvedAt / confirmedAt 仍为空——Rework 不算结案（#660 审查附加项，#785 验收标准 3）", async () => {
       await store.create(newRecord("assignment-1"));
-      await store.orderRework("assignment-1", {
-        reworkOrderedBy: "operator-1",
-        reworkOrderedAt: SUBMITTED_AT,
-      });
-      // 换了 Operator：不是同一次下的，不清（条件带上 who 与 when，防 ABA）
       expect(
-        await store.clearReworkOrder("assignment-1", {
-          reworkOrderedBy: "operator-2",
-          reworkOrderedAt: SUBMITTED_AT,
-        }),
-      ).toBe(false);
-      // 同一个 Operator、别的时间：也不是同一次
-      expect(
-        await store.clearReworkOrder("assignment-1", {
-          reworkOrderedBy: "operator-1",
-          reworkOrderedAt: new Date(SUBMITTED_AT.getTime() + 1),
-        }),
-      ).toBe(false);
-      expect((await store.get("assignment-1"))?.reworkOrderedBy).toBe(
-        "operator-1",
-      );
+        await store.orderReworkAndReject(
+          "assignment-1",
+          { reworkOrderedBy: "operator-1", reworkOrderedAt: SUBMITTED_AT },
+          disputedPrecondition(),
+        ),
+      ).toBeDefined();
+      const record = await store.get("assignment-1");
+      expect(record?.reworkOrderedAt).toEqual(SUBMITTED_AT);
+      expect(record?.resolvedAt).toBeUndefined();
+      expect(record?.confirmedAt).toBeUndefined();
+    });
 
-      // 留痕之后提交过裁决：不能连裁决一起当成「没下过」
-      await store.create(newRecord("assignment-2"));
-      const later = { reworkOrderedBy: "operator-1", reworkOrderedAt: SUBMITTED_AT };
-      await store.orderRework("assignment-2", later);
-      await store.submitVerdict("assignment-2", {
-        verdictKind: "payWorker",
+    it("Rework 的原子转移已提交之后再确认资金类裁决：确认失败，账本、败诉事件、confirmedAt / resolvedAt 都不动（#785 验收标准 3）", async () => {
+      await store.create(newRecord("assignment-1"));
+      // 先原子 Rework：留痕与转移一起提交，Assignment 退回 rejected
+      expect(
+        await store.orderReworkAndReject(
+          "assignment-1",
+          { reworkOrderedBy: "operator-2", reworkOrderedAt: SUBMITTED_AT },
+          disputedPrecondition(),
+        ),
+      ).toBeDefined();
+      // store 层仍允许 Rework 之后另一路提交裁决（只比 verdictKind，
+      // #778 的时序）：严格并发下确认必须由 Assignment 检查挡住
+      await store.submitVerdict("assignment-1", {
+        verdictKind: "refundRequester",
         submittedBy: "operator-1",
         submittedAt: SUBMITTED_AT,
       });
-      expect(await store.clearReworkOrder("assignment-2", later)).toBe(false);
-      const kept = await store.get("assignment-2");
-      expect(kept).toBeDefined();
-      expect(kept?.reworkOrderedBy).toBe("operator-1");
-      expect(kept?.verdictKind).toBe("payWorker");
 
-      // 记录不存在
-      expect(await store.clearReworkOrder("assignment-404", later)).toBe(false);
+      const before = await handle.ledger();
+      const next = await store.confirmWithEntries(
+        "assignment-1",
+        {
+          confirmedBy: "operator-finance",
+          confirmedAt: CONFIRMED_AT,
+          resolvedAt: CONFIRMED_AT,
+        },
+        settlementEntries(newRecord("assignment-1")),
+        // 全退裁决本该带的败诉事件：确认失败时同样不落
+        { workerId: "worker-1", assignmentId: "assignment-1", at: CONFIRMED_AT },
+      );
+      expect(next).toBeUndefined();
+      expect(await handle.ledger()).toEqual(before);
+      const record = await store.get("assignment-1");
+      expect(record?.confirmedAt).toBeUndefined();
+      expect(record?.resolvedAt).toBeUndefined();
+      expect(await store.lossEventsForWorker("worker-1")).toEqual([]);
     });
 
-    it("并发两次 orderRework：恰好一次成功，留痕只有一份（#548 验收标准 2）", async () => {
+    it("Assignment 离开 disputed 再回到 disputed（模拟 #549 escalate）之后确认资金类裁决：照常成功，Rework 留痕不挡确认（#785 验收标准 3）", async () => {
+      await store.create(newRecord("assignment-1"));
+      // 先下过 Rework（escalate 的前置）：留痕已写、Assignment 退回 rejected
+      expect(
+        await store.orderReworkAndReject(
+          "assignment-1",
+          { reworkOrderedBy: "operator-1", reworkOrderedAt: SUBMITTED_AT },
+          disputedPrecondition(),
+        ),
+      ).toBeDefined();
+      // 返工提交证据 → escalate 送回 disputed：rework_ordered_at 已设，
+      // 确认不比 Rework 留痕，只比 Assignment 仍是 disputed
+      await handle.setAssignmentStatus("assignment-1", "evidenceSubmitted");
+      await handle.setAssignmentStatus("assignment-1", "disputed");
+      await store.submitVerdict("assignment-1", {
+        verdictKind: "payWorker",
+        submittedBy: "operator-1",
+        submittedAt: RESUBMITTED_AT,
+      });
+
+      const entries = settlementEntries(newRecord("assignment-1"));
+      const next = await store.confirmWithEntries(
+        "assignment-1",
+        {
+          confirmedBy: "operator-finance",
+          confirmedAt: CONFIRMED_AT,
+          resolvedAt: CONFIRMED_AT,
+        },
+        entries,
+      );
+      expect(next?.confirmedAt).toEqual(CONFIRMED_AT);
+      expect(next?.resolvedAt).toEqual(CONFIRMED_AT);
+      expect(await handle.ledger()).toEqual([
+        expect.objectContaining(entries[0]!),
+        expect.objectContaining(entries[1]!),
+      ]);
+    });
+
+    it("并发两次 orderReworkAndReject：恰好一次成功，留痕只有一份、状态只退一次（#548 验收标准 2，#785 改原子）", async () => {
       await store.create(newRecord("assignment-1"));
       const results = await Promise.allSettled([
-        store.orderRework("assignment-1", {
-          reworkOrderedBy: "operator-1",
-          reworkOrderedAt: SUBMITTED_AT,
-        }),
-        store.orderRework("assignment-1", {
-          reworkOrderedBy: "operator-2",
-          reworkOrderedAt: SUBMITTED_AT,
-        }),
+        store.orderReworkAndReject(
+          "assignment-1",
+          { reworkOrderedBy: "operator-1", reworkOrderedAt: SUBMITTED_AT },
+          disputedPrecondition(),
+        ),
+        store.orderReworkAndReject(
+          "assignment-1",
+          { reworkOrderedBy: "operator-2", reworkOrderedAt: SUBMITTED_AT },
+          disputedPrecondition(),
+        ),
       ]);
       expect(
         results.filter((r) => r.status === "fulfilled" && r.value !== undefined),
       ).toHaveLength(1);
       expect(results.filter((r) => r.status === "rejected")).toHaveLength(0);
-      // 留痕只有一份，落在先到的那个 Operator 名下
+      // 留痕只有一份，落在先到的那个 Operator 名下；后到的一方失败、
+      // 什么都不写，状态停在 rejected
       const record = await store.get("assignment-1");
       expect(["operator-1", "operator-2"]).toContain(record?.reworkOrderedBy);
       expect(record?.reworkOrderedAt).toEqual(SUBMITTED_AT);
+      expect(await handle.assignmentStatus("assignment-1")).toBe("rejected");
     });
 
     it("recordEscalation：没有交过终裁时写入留痕，其余字段不变（#1349 验收标准 1）", async () => {
       await store.create(newRecord("assignment-1"));
       // 先下过 Rework（escalate 的前置），留痕照写
-      await store.orderRework("assignment-1", {
-        reworkOrderedBy: "operator-1",
-        reworkOrderedAt: SUBMITTED_AT,
-      });
+      await store.orderReworkAndReject(
+        "assignment-1",
+        { reworkOrderedBy: "operator-1", reworkOrderedAt: SUBMITTED_AT },
+        disputedPrecondition(),
+      );
       // 写之前的快照：比对「其余字段不变」不能拿写之后读出的值
       const before = await store.get("assignment-1");
       const next = await store.recordEscalation("assignment-1", {

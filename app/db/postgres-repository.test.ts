@@ -11191,10 +11191,10 @@ describePg("PostgresDisputeStore（#423）", () => {
    */
   async function seedContractAssignments() {
     await pool.query(
-      `INSERT INTO assignments (id, job_id, worker_id, requester_id, status, grabbed_at)
+      `INSERT INTO assignments (id, job_id, worker_id, requester_id, status, grabbed_at, disputed_at)
        VALUES
-         ('assignment-1', 'job-1', 'worker-1', 'requester-1', 'disputed', $1),
-         ('assignment-2', 'job-2', 'worker-1', 'requester-1', 'disputed', $1)`,
+         ('assignment-1', 'job-1', 'worker-1', 'requester-1', 'disputed', $1, $1),
+         ('assignment-2', 'job-2', 'worker-1', 'requester-1', 'disputed', $1, $1)`,
       [DISPUTE_NOW],
     );
   }
@@ -11204,6 +11204,23 @@ describePg("PostgresDisputeStore（#423）", () => {
     // confirmWithEntries 写下的账：用共享同一 pool 的仓库读。
     ledger: () => new PostgresRepository(pool).listLedgerEntries(),
     reset: seedContractAssignments,
+    // 契约用例没有发布 / Grab 流程，Assignment 行按 id 直接 SQL 读写
+    setAssignmentStatus: async (id, status) => {
+      const result = await pool.query(
+        "UPDATE assignments SET status = $2 WHERE id = $1",
+        [id, status],
+      );
+      if (result.rowCount === 0) {
+        throw new Error(`assignment ${id} is not seeded`);
+      }
+    },
+    assignmentStatus: async (id) => {
+      const { rows } = await pool.query<{ status: string }>(
+        "SELECT status FROM assignments WHERE id = $1",
+        [id],
+      );
+      return rows[0]?.status;
+    },
   }));
 
   it("「同一人」的判断在条件 UPDATE 里、不先读再写（#1608 验收标准 3）：确认的 UPDATE 等行锁期间提交人被改成确认人本人，放行后重新判定，返回 undefined、账本与确认留痕都不动", async () => {
@@ -11283,6 +11300,95 @@ describePg("PostgresDisputeStore（#423）", () => {
         expect(after?.confirmedAt).toBeUndefined();
         expect(after?.resolvedAt).toBeUndefined();
         expect(await ledger.listLedgerEntries()).toEqual(ledgerBefore);
+      } finally {
+        if (!released) {
+          await locker.query("ROLLBACK").catch(() => {});
+        }
+        locker.release();
+        // 行锁放开后确认才结束：不论成败都等它，不留悬空的事务
+        await outcome?.catch(() => {});
+      }
+    } finally {
+      await Promise.all([poolB.end(), lockerPool.end()]);
+    }
+  });
+
+  it("确认先等 Assignment 行锁、放行后按最新状态重新判定（#785 验收标准 2）：锁期间原子 Rework 把单子退回 rejected，确认看到非 disputed 返回 undefined，账本与确认留痕都不动", async () => {
+    await seedContractAssignments();
+    await store.create({ assignmentId: "assignment-1", jobId: "job-1", photoRefs: [] });
+    await store.submitVerdict("assignment-1", {
+      verdictKind: "payWorker",
+      submittedBy: "operator-2",
+      submittedAt: DISPUTE_NOW,
+    });
+    const ledger = new PostgresRepository(pool);
+    const ledgerBefore = await ledger.listLedgerEntries();
+    // 确认走独立的连接池并带 application_name（写法同上面的四眼用例）
+    const APP = "dispute-confirm-assignment-lock";
+    const poolB = new Pool({
+      connectionString: pgTestUrl(),
+      max: 1,
+      application_name: APP,
+    });
+    const lockerPool = new Pool({ connectionString: pgTestUrl(), max: 1 });
+    const entry: NewLedgerEntry = {
+      at: DISPUTE_NOW,
+      from: "SECURED:job-1",
+      to: "PAYABLE:worker-1",
+      amount: 10_000,
+      jobId: "job-1",
+      memo: "Dispute: Pay Worker",
+    };
+    const CONFIRMED_AT = new Date("2026-12-11T09:00:00.000Z");
+    type ConfirmOutcome =
+      | { ok: true; value: DisputeRecord | undefined }
+      | { ok: false; error: unknown };
+    try {
+      const storeB = new PostgresDisputeStore(poolB);
+      // 预热连接（写法同 #247 的并发用例）：冷启动建连接的耗时会错开并发
+      await poolB.query("select 1");
+      const locker = await lockerPool.connect();
+      let outcome: Promise<ConfirmOutcome> | undefined;
+      let released = false;
+      try {
+        // 模拟原子 Rework 先拿到锁：退回 rejected 已提交、确认才来。
+        // 先 BEGIN 持锁不提交，确认的锁查询卡在行锁上，才说明加锁在
+        // 事务开头、和 Rework 转移用同一把锁
+        await locker.query("BEGIN");
+        await locker.query(
+          `UPDATE assignments SET status = 'rejected' WHERE id = 'assignment-1'`,
+        );
+        outcome = storeB
+          .confirmWithEntries(
+            "assignment-1",
+            { confirmedBy: "operator-finance", confirmedAt: CONFIRMED_AT, resolvedAt: CONFIRMED_AT },
+            [entry],
+            { workerId: "worker-1", assignmentId: "assignment-1", at: CONFIRMED_AT },
+          )
+          .then(
+            (value) => ({ ok: true as const, value }),
+            (error: unknown) => ({ ok: false as const, error }),
+          );
+        await vi.waitFor(async () => {
+          const { rows } = await pool.query<{ n: number }>(
+            `SELECT count(*)::int AS n FROM pg_stat_activity
+             WHERE application_name = $1 AND wait_event_type = 'Lock'`,
+            [APP],
+          );
+          expect(rows[0].n).toBe(1);
+        }, { timeout: 5_000 });
+        await locker.query("COMMIT");
+        released = true;
+
+        // 放行后按最新提交的 status 重新判定：已不是 disputed，拒绝，
+        // 账本、败诉事件与确认留痕都不写
+        expect(await outcome).toEqual({ ok: true, value: undefined });
+        const after = await store.get("assignment-1");
+        expect(after?.submittedAt).toEqual(DISPUTE_NOW);
+        expect(after?.confirmedAt).toBeUndefined();
+        expect(after?.resolvedAt).toBeUndefined();
+        expect(await ledger.listLedgerEntries()).toEqual(ledgerBefore);
+        expect(await store.lossEventsForWorker("worker-1")).toEqual([]);
       } finally {
         if (!released) {
           await locker.query("ROLLBACK").catch(() => {});
