@@ -1837,6 +1837,87 @@ describe("/operator/jobs/:jobId/refunds action：作废的门禁（#2371）", ()
     },
   );
 
+  // 坏表单也必须先 403（#2386 代理验收补充）：合法表单会被命令层
+  // denyIfNotFinance 兜住，锁不住路由层的财务门禁；作废分支若挪到
+  // requireOperator 之前或换成不带 "finance" 的门禁，这里会拿到 400。
+  it.each(
+    [
+      [
+        "Worker",
+        () => createUserAndLogin("worker-1", "+64210000002", "worker"),
+      ],
+      [
+        "Requester",
+        () => createUserAndLogin("requester-1", "+64210000001", "requester"),
+      ],
+      ["general Operator", () => generalCookie()],
+      [
+        "未设权限的 Operator",
+        () => createOperator("operator-none", "+64219941099"),
+      ],
+    ].flatMap(([label, login]) =>
+      [
+        ["缺 confirmed", { dropConfirmed: true }],
+        ["空原因", { reason: "" }],
+      ].map(
+        ([formLabel, fields]) => [label, formLabel, login, fields] as const,
+      ),
+    ),
+  )(
+    "%s 提交坏的作废表单（%s）：仍是 403，不写库",
+    async (_label, _formLabel, login, fields) => {
+      const { route } = await loadRoutes();
+      const { jobId } = await setupPaidJob();
+      const target = await seedVoidableRefund(jobId, "failed", 25);
+      const cookie = await (login as () => Promise<string>)();
+
+      await withoutWrite(async () => {
+        const caught = await catchThrown(() =>
+          route.action(
+            actionArgs(
+              jobId,
+              voidForm({
+                ledgerEntryId: target.entryId,
+                refundId: target.refundId,
+                ...(fields as { dropConfirmed?: boolean; reason?: string }),
+              }),
+              { Cookie: cookie },
+            ),
+          ),
+        );
+        expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      });
+    },
+  );
+
+  // 跨 Job（#2386 代理验收补充）：URL 是 B，表单里的分录和退款号属于
+  // A，core 按 B 的可作废列表找不到这一行，409 且 A 的退款不被作废。
+  it("URL 的 Job 与表单里的分录、退款号不是同一张：409 refundNotVoidable，不写库", async () => {
+    const { route } = await loadRoutes();
+    const { jobId: jobA } = await setupPaidJob();
+    const { jobId: jobB } = await setupPaidJob();
+    const target = await seedVoidableRefund(jobA, "failed", 25);
+    const cookie = await financeCookie();
+
+    await withoutWrite(async () => {
+      const result = (await route.action(
+        actionArgs(
+          jobB,
+          voidForm({
+            ledgerEntryId: target.entryId,
+            refundId: target.refundId,
+          }),
+          { Cookie: cookie },
+        ),
+      )) as ActionData;
+      expect(result.data).toEqual({
+        intent: "void",
+        error: "refundNotVoidable",
+      });
+      expect(result.init?.status).toBe(409);
+    });
+  });
+
   it("finance Operator 作废 POST：不被门禁挡（走到 core 的校验）", async () => {
     const { route } = await loadRoutes();
     const { jobId } = await setupPaidJob();
