@@ -10,7 +10,12 @@
 // 金额，金额不符的提示按 entry.path 选口径。财务门禁（ADR 0006）：布局 loader 只
 // 挡非 Operator，这里 loader / action 都自己 requireOperator(request,
 // "finance")；普通运营访问 403。
-import { useEffect, useState } from "react";
+// #2371：新增「失败的退款」区块（listVoidableGatewayRefunds 里最新状态
+// failed / canceled 的退款）与作废 action（intent=void 分流，同
+// operator.open-phases 的双表单分流写法）：满 24 小时（voidableAt）才能
+// 作废，作废走 voidGatewayRefund（core 锁内校验并写 gateway_refund_voids
+// 加审计），分录回到待登记、下一轮派发重新退款。
+import { useEffect, useRef, useState } from "react";
 import {
   data,
   Link,
@@ -22,6 +27,10 @@ import type { Route } from "./+types/operator.jobs.$jobId.refunds";
 import { commandsFor } from "../auth/commands";
 import { requireOperator } from "../auth/session.server";
 import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
+import {
+  isGatewayRefundVoidError,
+  voidableAt,
+} from "../core/marketplace";
 import { isRefundRegistrationError } from "../core/marketplace/refund-registration";
 import { getServerMarketplace } from "../core/marketplace.server";
 import type { Cents } from "../core/money";
@@ -33,6 +42,7 @@ import { rejectCrossSitePost } from "../http.server";
 import { t } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
+import { fillTemplate } from "../i18n/template";
 import { singleString } from "../operator/category-form";
 import { loadOperatorJobDetail } from "../operator/job-detail";
 import { Alert } from "../ui/alert";
@@ -61,6 +71,30 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   }
   const commands = commandsFor(user, getServerMarketplace());
   const entries = await commands.listRegistrableRefundEntries(params.jobId);
+  // 失败的退款（#2371）：按 Job 一次查出未作废的网关退款（含 parts），
+  // 只留最新状态 failed / canceled 的行。voidable 与可作废时刻由服务端
+  // 按 voidableAt 算好下发，客户端不自己拿「当前时刻」判断。
+  const now = new Date();
+  const voidableRefunds = await getServerRepository().listVoidableGatewayRefunds(
+    params.jobId,
+  );
+  const failedRefunds = voidableRefunds
+    .filter(
+      (refund): refund is typeof refund & { status: "failed" | "canceled" } =>
+        refund.status === "failed" || refund.status === "canceled",
+    )
+    .map((refund) => {
+      const voidableFrom = voidableAt(refund.createdAt);
+      return {
+        ledgerEntryId: refund.ledgerEntryId,
+        refundId: refund.refundId,
+        amount: refund.amount,
+        at: formatDateTime(refund.createdAt, lang),
+        status: refund.status,
+        voidable: now.getTime() >= voidableFrom.getTime(),
+        voidableAt: voidableFrom.toISOString(),
+      };
+    });
   return {
     lang,
     jobId: params.jobId,
@@ -78,6 +112,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       registeredAmount: entry.registeredAmount,
       remainingAmount: entry.remainingAmount,
     })),
+    failedRefunds,
   };
 }
 
@@ -163,6 +198,104 @@ function formResultOf(
   return field === undefined ? { error } : { error, field };
 }
 
+/** 作废 action（#2371）返回的错误码：core 的 GatewayRefundVoidError 八个
+ *  code，加路由层的 unconfirmed 门禁和 parseStrictText 的三个 reason 错误。
+ *  与登记的 REGISTRATION_FORM_ERRORS 是两套（invalidInput、invalidReason
+ *  只是同名，结果形状带 intent 区分，互不混用）。 */
+const VOID_FORM_ERRORS = [
+  "unconfirmed",
+  "invalidInput",
+  "invalidReason",
+  "refundNotVoidable",
+  "hasShortfall",
+  "noRefundEvent",
+  "refundNotFailed",
+  "tooEarly",
+  "alreadyVoided",
+  "required",
+  "invalidCharacters",
+  "tooLong",
+] as const;
+
+export type VoidRefundFormError = (typeof VOID_FORM_ERRORS)[number];
+
+export type VoidRefundFormResult = {
+  intent: "void";
+  error: VoidRefundFormError;
+  field?: "reason";
+};
+
+/** 作废 actionData 过了序列化，error 只能当字面量读（同 formResultOf）。 */
+function voidResultOf(actionData: unknown): VoidRefundFormResult | undefined {
+  if (typeof actionData !== "object" || actionData === null) {
+    return undefined;
+  }
+  const raw = actionData as { intent: unknown; error: unknown; field?: unknown };
+  if (raw.intent !== "void" || typeof raw.error !== "string") {
+    return undefined;
+  }
+  if (!(VOID_FORM_ERRORS as readonly string[]).includes(raw.error)) {
+    return undefined;
+  }
+  const error = raw.error as VoidRefundFormError;
+  return raw.field === "reason" ? { intent: "void", error, field: "reason" } : { intent: "void", error };
+}
+
+/** 作废的错误文案：switch 显式映射错误码到固定话术。core 的 invalidReason
+ *  与路由层 parseStrictText 的三类原因错误都落在原因字段下，共用登记
+ *  页的原因文案（同一种校验全仓只有一份文案）。 */
+export function voidFormErrorMessage(
+  lang: "en" | "zh-CN",
+  error: VoidRefundFormError,
+): string {
+  switch (error) {
+    case "unconfirmed":
+      return t(lang, "operator.refundRegistration.voidError.unconfirmed");
+    case "invalidInput":
+      return t(lang, "operator.refundRegistration.voidError.invalidInput");
+    case "refundNotVoidable":
+      return t(lang, "operator.refundRegistration.voidError.refundNotVoidable");
+    case "hasShortfall":
+      return t(lang, "operator.refundRegistration.voidError.hasShortfall");
+    case "noRefundEvent":
+      return t(lang, "operator.refundRegistration.voidError.noRefundEvent");
+    case "refundNotFailed":
+      return t(lang, "operator.refundRegistration.voidError.refundNotFailed");
+    case "tooEarly":
+      return t(lang, "operator.refundRegistration.voidError.tooEarly");
+    case "alreadyVoided":
+      return t(lang, "operator.refundRegistration.voidError.alreadyVoided");
+    case "invalidReason":
+    case "required":
+      return t(lang, "operator.refundRegistration.form.reasonRequired");
+    case "invalidCharacters":
+      return t(lang, "operator.refundRegistration.form.reasonInvalidCharacters");
+    case "tooLong":
+      return t(lang, "operator.refundRegistration.form.reasonTooLong");
+  }
+}
+
+/** 作废提交结果的错误落位：原因字段错误、表单级错误（同
+ *  registrationFormErrors 的口径）。 */
+export function voidFormErrors(
+  result: VoidRefundFormResult | undefined,
+  lang: "en" | "zh-CN",
+): { reasonError: string | undefined; formError: string | undefined } {
+  if (result === undefined) {
+    return { reasonError: undefined, formError: undefined };
+  }
+  return {
+    reasonError:
+      result.field === "reason"
+        ? voidFormErrorMessage(lang, result.error)
+        : undefined,
+    formError:
+      result.field === undefined
+        ? voidFormErrorMessage(lang, result.error)
+        : undefined,
+  };
+}
+
 export async function action({ request, params }: Route.ActionArgs) {
   // 检查顺序固定：跨站 → 权限 → 表单 → core，任何拒绝都发生在写库之前。
   // 403 要 throw 交给 root ErrorBoundary：return 裸 Response 会变成
@@ -173,6 +306,65 @@ export async function action({ request, params }: Route.ActionArgs) {
   }
   const user = await requireOperator(request, "finance");
   const form = await readFormData(request);
+  // 作废分支（#2371，intent=void；分流写法照 operator.open-phases）：
+  // 门禁顺序与登记一致——confirmed 门禁、原因清洗都在进 core 之前，任何
+  // 拒绝都发生在写库之前；缺省（没有 intent）走下面的原登记分支。
+  if (singleString(form, "intent") === "void") {
+    if (singleString(form, "confirmed") !== "yes") {
+      return data(
+        {
+          intent: "void",
+          error: "unconfirmed",
+        } satisfies VoidRefundFormResult,
+        { status: 400 },
+      );
+    }
+    // 原因先在路由层清洗（同登记分支：parseStrictText 比 core 严），原因
+    // 不进任何日志（#1307）。
+    const voidReason = parseStrictText(
+      singleString(form, "reason") ?? "",
+      MAX_REJECTION_REASON_LENGTH,
+    );
+    if ("error" in voidReason) {
+      return data(
+        {
+          intent: "void",
+          error: voidReason.error,
+          field: "reason",
+        } satisfies VoidRefundFormResult,
+        { status: 400 },
+      );
+    }
+    const voidEntryId = singleString(form, "ledgerEntryId") ?? "";
+    const voidRefundId = singleString(form, "refundId") ?? "";
+    const commands = commandsFor(user, getServerMarketplace());
+    try {
+      await commands.voidGatewayRefund(
+        params.jobId,
+        voidEntryId,
+        voidRefundId,
+        voidReason.text,
+      );
+      return data(null);
+    } catch (error) {
+      // core 的业务拒绝：校验和写库都在锁里，拒绝时两张表都没落。不满
+      // 24 小时、状态不对、已作废这类状态冲突用 409，输入不合法（表单
+      // 字段已保证是字符串，invalidInput / invalidReason 正常到不了）用
+      // 400。文案在组件里按 code 映射固定话术，不回显用户输入。
+      if (isGatewayRefundVoidError(error)) {
+        const status =
+          error.code === "invalidInput" || error.code === "invalidReason"
+            ? 400
+            : 409;
+        const result: VoidRefundFormResult =
+          error.code === "invalidReason"
+            ? { intent: "void", error: error.code, field: "reason" }
+            : { intent: "void", error: error.code };
+        return data(result, { status });
+      }
+      throw error;
+    }
+  }
   // 二次确认是服务端门禁：confirmed 不是严格相等的 "yes"（缺、空串、
   // 别的值、重复键）一律 400，不进 core、不写库。前端首提交只弹确认框，
   // 用户在框里确认后才带 confirmed=yes 真正提交。
@@ -896,8 +1088,356 @@ export function RegistrationTable({
   );
 }
 
+/**
+ * 一条失败的退款（#2371）：最新网关事件为 failed / canceled 的退款。时间
+ * 展示串服务端按语言拼好；voidable 与可作废时刻都由服务端按 voidableAt
+ * 算好下发，客户端不自己拿「当前时刻」判断（判定口径只有 core 一份）。
+ */
+export type FailedRefundRow = {
+  ledgerEntryId: string;
+  refundId: string;
+  amount: Cents;
+  at: string;
+  status: "failed" | "canceled";
+  /** 当前时刻已满 24 小时：行按钮可用的唯一依据。 */
+  voidable: boolean;
+  /** 可作废时刻（ISO）：未满 24 小时的行在按钮下显示它。 */
+  voidableAt: string;
+};
+
+function failedStatusLabel(
+  status: FailedRefundRow["status"],
+  lang: "en" | "zh-CN",
+): string {
+  return t(
+    lang,
+    status === "failed"
+      ? "operator.refundRegistration.failed.status.failed"
+      : "operator.refundRegistration.failed.status.canceled",
+  );
+}
+
+/**
+ * 失败的退款表：分录时间、退款号、金额、网关状态与每行的「作废并重新
+ * 派发」按钮。没满 24 小时的行按钮禁用，按钮下写明可作废时刻（文案里的
+ * {time} 占位在页面替换）；busy（作废提交进行中）时行按钮全部禁用。
+ * 抽成导出的展示组件：静态渲染测试没有 jsdom，禁用态靠 busy 与行数据
+ * 直接渲染断言，不靠浏览器事件。
+ */
+export function FailedRefundsTable({
+  rows,
+  lang,
+  busy,
+  onVoid,
+}: {
+  rows: FailedRefundRow[];
+  lang: "en" | "zh-CN";
+  busy: boolean;
+  onVoid: (row: FailedRefundRow) => void;
+}) {
+  const columns: DataTableColumn<FailedRefundRow>[] = [
+    {
+      key: "at",
+      header: t(lang, "operator.refundRegistration.column.at"),
+      render: (row) => (
+        <span className="whitespace-nowrap tabular-nums">{row.at}</span>
+      ),
+    },
+    {
+      key: "refundId",
+      header: t(lang, "operator.refundRegistration.failed.column.refundId"),
+      render: (row) => row.refundId,
+    },
+    {
+      key: "amount",
+      header: t(lang, "operator.refundRegistration.column.amount"),
+      align: "right",
+      render: (row) => <Money cents={row.amount} lang={lang} />,
+    },
+    {
+      key: "status",
+      header: t(lang, "operator.refundRegistration.failed.column.status"),
+      render: (row) => failedStatusLabel(row.status, lang),
+    },
+    {
+      key: "actions",
+      header: t(lang, "operator.refundRegistration.column.actions"),
+      render: (row) => (
+        <div className="flex flex-col items-start gap-1">
+          <Button
+            type="button"
+            variant="secondary"
+            disabled={busy || !row.voidable}
+            onClick={() => onVoid(row)}
+          >
+            {t(lang, "operator.refundRegistration.failed.action")}
+          </Button>
+          {!row.voidable ? (
+            <p className="text-xs text-muted-foreground">
+              {fillTemplate(
+                t(lang, "operator.refundRegistration.failed.voidableFrom"),
+                { time: formatDateTime(new Date(row.voidableAt), lang) },
+              )}
+            </p>
+          ) : null}
+        </div>
+      ),
+    },
+  ];
+
+  return (
+    <DataTable
+      columns={columns}
+      rows={rows}
+      getRowKey={(row) => row.refundId}
+      empty={
+        <EmptyState
+          icon={<Banknote size={24} />}
+          title={t(lang, "operator.refundRegistration.failed.empty")}
+        />
+      }
+    />
+  );
+}
+
+/**
+ * 作废确认框里的退款信息：金额、退款号与网关状态（涉及资金的操作必须
+ * 二次确认，MASTER.md 第 7 节）。抽成导出的展示组件：静态渲染测试没有
+ * jsdom，弹窗要靠浏览器事件才打开，直接渲染它断言 <dt>/<dd>。
+ */
+export function VoidConfirmDetails({
+  target,
+  lang,
+}: {
+  target: FailedRefundRow;
+  lang: "en" | "zh-CN";
+}) {
+  return (
+    <dl className="flex flex-col gap-1 rounded-control bg-muted p-3 text-sm">
+      <div className="flex gap-3">
+        <dt className="shrink-0 text-muted-foreground">
+          {t(lang, "operator.refundRegistration.form.entryAmount")}
+        </dt>
+        <dd className="tabular-nums font-semibold">
+          <Money cents={target.amount} lang={lang} />
+        </dd>
+      </div>
+      <div className="flex gap-3">
+        <dt className="shrink-0 text-muted-foreground">
+          {t(lang, "operator.refundRegistration.confirm.refundId")}
+        </dt>
+        <dd className="break-all font-semibold">{target.refundId}</dd>
+      </div>
+      <div className="flex gap-3">
+        <dt className="shrink-0 text-muted-foreground">
+          {t(lang, "operator.refundRegistration.failed.confirm.status")}
+        </dt>
+        <dd className="font-semibold">{failedStatusLabel(target.status, lang)}</dd>
+      </div>
+    </dl>
+  );
+}
+
+/**
+ * 作废确认框：确认信息、原因输入与确认 / 取消。只在选中某一行时挂载
+ * （同 RegistrationForm 的匿名 fetcher：每次打开都是全新实例，上一次的
+ * 原因和错误不串到下一次）。原因必填在前端挡（同登记表单）；确认提交
+ * 后框留在原地——服务端拒绝的错误显示在框内，成功时父组件按 fetcher
+ * 的 idle + null 关框并显示成功提示。
+ */
+function VoidConfirmDialog({
+  target,
+  lang,
+  submitting,
+  serverReasonError,
+  serverFormError,
+  attempted,
+  onSubmit,
+  onDismiss,
+}: {
+  target: FailedRefundRow;
+  lang: "en" | "zh-CN";
+  submitting: boolean;
+  /** 服务端落在原因字段下的错误（field=reason）。 */
+  serverReasonError: string | undefined;
+  /** 服务端的表单级错误。 */
+  serverFormError: string | undefined;
+  /** 本次打开是否已发起过提交：fetcher.data 在区块层跨打开存活，没
+   *  提交过的新弹框不显示上一次的错误。 */
+  attempted: boolean;
+  onSubmit: (reason: string) => void;
+  onDismiss: () => void;
+}) {
+  // 受控的原因输入：ConfirmDialog 的确认按钮点下后会重挂弹窗（见下），
+  // 只有不放在弹窗子树里的 state 才带得住已填的原因。
+  const [reason, setReason] = useState("");
+  // 首次确认时前端查出的原因必填错误（服务端还没见到这次提交）。
+  const [clientReasonError, setClientReasonError] = useState<
+    string | undefined
+  >(undefined);
+  const reasonError =
+    clientReasonError ?? (attempted ? serverReasonError : undefined);
+  const formError = attempted ? serverFormError : undefined;
+  // ConfirmDialog 的确认按钮点下后会在组件里无条件 close()。这里要
+  // 「框留在原地」：置 ref，onOpenChange(false) 里 bump key 重挂一个新
+  // 弹窗顶回去（open 恒为 true，重挂即重新 showModal）。取消 / Esc 与
+  // 提交结束后的关框都走父组件的 onDismiss / 卸载，不经这条路径。
+  const blockCloseRef = useRef(false);
+  const [nonce, setNonce] = useState(0);
+
+  return (
+    <ConfirmDialog
+      key={nonce}
+      open
+      onOpenChange={(next) => {
+        if (next) {
+          return;
+        }
+        if (blockCloseRef.current) {
+          // 确认触发的 close：框留在原地（前端必填错误或提交进行中）。
+          blockCloseRef.current = false;
+          setNonce((n) => n + 1);
+          return;
+        }
+        if (submitting) {
+          // 提交进行中不允许关（Esc / 取消）：结果还没回来，错误与成功
+          // 都要以这个框为落点。
+          setNonce((n) => n + 1);
+          return;
+        }
+        onDismiss();
+      }}
+      title={t(lang, "operator.refundRegistration.failed.confirm.title")}
+      confirmLabel={t(
+        lang,
+        "operator.refundRegistration.failed.confirm.button",
+      )}
+      cancelLabel={t(lang, "common.ui.cancel")}
+      onConfirm={() => {
+        if (reason.trim() === "") {
+          blockCloseRef.current = true;
+          setClientReasonError(
+            t(lang, "operator.refundRegistration.form.reasonRequired"),
+          );
+          return;
+        }
+        setClientReasonError(undefined);
+        blockCloseRef.current = true;
+        onSubmit(reason);
+      }}
+    >
+      <div className="flex flex-col gap-3">
+        {formError ? <Alert tone="destructive">{formError}</Alert> : null}
+        <VoidConfirmDetails target={target} lang={lang} />
+        <Field
+          label={t(lang, "operator.refundRegistration.form.reason")}
+          error={reasonError}
+          disabled={submitting}
+        >
+          {(control) => (
+            <Input
+              {...control}
+              name="reason"
+              type="text"
+              maxLength={MAX_REJECTION_REASON_LENGTH}
+              autoComplete="off"
+              value={reason}
+              onChange={(event) => setReason(event.target.value)}
+            />
+          )}
+        </Field>
+      </div>
+    </ConfirmDialog>
+  );
+}
+
+/**
+ * 「失败的退款」区块（#2371）：表格 + 作废确认框 + 成功提示。fetcher 放
+ * 在区块层：成功是 idle + data 为 null（data(null)），此时 loader 已因
+ * 重验证少这一行——关框、显示成功提示；服务端拒绝时框留在原地显示错误。
+ */
+function FailedRefundsSection({
+  rows,
+  lang,
+}: {
+  rows: FailedRefundRow[];
+  lang: "en" | "zh-CN";
+}) {
+  const fetcher = useFetcher<typeof action>();
+  // 正在作废的行（弹框开着）；null 关框。
+  const [target, setTarget] = useState<FailedRefundRow | null>(null);
+  // 作废成功提示（这一行已因 loader 重验证从列表消失）。
+  const [voided, setVoided] = useState(false);
+  // 本次打开是否已发起过提交：见 VoidConfirmDialog 的 attempted。
+  const [attempted, setAttempted] = useState(false);
+  const submitting = fetcher.state !== "idle";
+  const { reasonError: serverReasonError, formError } = voidFormErrors(
+    voidResultOf(fetcher.data),
+    lang,
+  );
+
+  useEffect(() => {
+    if (fetcher.state === "idle" && fetcher.data === null) {
+      setTarget(null);
+      setVoided(true);
+    }
+  }, [fetcher.state, fetcher.data]);
+
+  return (
+    <Card>
+      <CardTitle>{t(lang, "operator.refundRegistration.failed.title")}</CardTitle>
+      {voided && (
+        <div className="mt-3">
+          <Alert tone="success">
+            {t(lang, "operator.refundRegistration.failed.success")}
+          </Alert>
+        </div>
+      )}
+      <div className="mt-3">
+        <FailedRefundsTable
+          rows={rows}
+          lang={lang}
+          busy={submitting}
+          onVoid={(row) => {
+            setTarget(row);
+            setVoided(false);
+            setAttempted(false);
+          }}
+        />
+      </div>
+      {target !== null && (
+        <VoidConfirmDialog
+          target={target}
+          lang={lang}
+          submitting={submitting}
+          serverReasonError={serverReasonError}
+          serverFormError={formError}
+          attempted={attempted}
+          onSubmit={(reason) => {
+            setAttempted(true);
+            // action 要显式给 "."（提交到本路由）：不指定 action 时解析不
+            // 出目标，POST 发不出去（同登记表单）。
+            fetcher.submit(
+              {
+                intent: "void",
+                ledgerEntryId: target.ledgerEntryId,
+                refundId: target.refundId,
+                reason,
+                confirmed: "yes",
+              },
+              { method: "post", action: "." },
+            );
+          }}
+          onDismiss={() => setTarget(null)}
+        />
+      )}
+    </Card>
+  );
+}
+
 export default function OperatorRefundRegistrationPage() {
-  const { lang, jobId, jobTitle, entries } = useLoaderData<typeof loader>();
+  const { lang, jobId, jobTitle, entries, failedRefunds } =
+    useLoaderData<typeof loader>();
   // 表单卡片里正在登记的分录；null 关卡片。
   const [selected, setSelected] = useState<EntryRow | null>(null);
   // 登记成功提示（分录列表已因 loader 重验证少一条）。
@@ -951,6 +1491,9 @@ export default function OperatorRefundRegistrationPage() {
           />
         </div>
       </Card>
+      {/* 失败的退款区块（#2371）：作废后这一行从列表消失，下一轮派发
+          会把分录重新当待登记。 */}
+      <FailedRefundsSection rows={failedRefunds} lang={lang} />
       {/* 登记表单卡片：分录从列表消失（登记成功）后 selected 一起关掉。 */}
       {selected !== null && (
         <Card>

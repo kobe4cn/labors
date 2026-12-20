@@ -11,15 +11,21 @@ import { describe, expect, it } from "vitest";
 
 import {
   default as OperatorRefundRegistrationPage,
+  FailedRefundsTable,
   formErrorMessage,
   RegistrationConfirmDetails,
   RegistrationFormSummary,
   registrationFormErrors,
   RegistrationTable,
   ShortfallConfirmDetails,
+  VoidConfirmDetails,
+  voidFormErrorMessage,
   type EntryRow,
+  type FailedRefundRow,
 } from "./operator.jobs.$jobId.refunds";
-import { buttonTagsByName } from "../test/markup";
+import { formatDateTime } from "../i18n/datetime";
+import { t } from "../i18n";
+import { buttonTagsByName, headingTagsByName } from "../test/markup";
 import type { Lang } from "../i18n";
 
 const ENTRIES: EntryRow[] = [
@@ -55,11 +61,37 @@ const SPLIT_ENTRY: EntryRow = {
   remainingAmount: 9_720,
 };
 
+// 失败的退款（#2371）：一条已满 24 小时（按钮可用）、一条未满（按钮禁用
+// 且要显示可作废时刻）。voidableAt 定死时刻，期望的可作废时间串用同一个
+// formatDateTime 现算，测试不自己拼日期格式。
+const VOID_READY: FailedRefundRow = {
+  ledgerEntryId: "entry-1",
+  refundId: "re_void_ready1",
+  amount: 5_000,
+  at: "19 Dec, 8:00 pm",
+  status: "failed",
+  voidable: true,
+  voidableAt: "2026-12-19T20:00:00.000Z",
+};
+const VOID_WAIT: FailedRefundRow = {
+  ledgerEntryId: "entry-2",
+  refundId: "re_void_wait_1",
+  amount: 5_000,
+  at: "19 Dec, 8:00 pm",
+  status: "canceled",
+  voidable: false,
+  voidableAt: "2026-12-21T09:30:00.000Z",
+};
+const VOID_ROWS: FailedRefundRow[] = [VOID_READY, VOID_WAIT];
+
 const BASE = {
   lang: "en" as Lang,
   jobId: "job-1",
   jobTitle: "Move a fridge",
   entries: ENTRIES,
+  // 失败的退款区块（#2371）：页面级用例默认空（空状态），带行的用例
+  // 单独传 VOID_ROWS。
+  failedRefunds: [] as FailedRefundRow[],
 };
 
 function render(overrides: Partial<typeof BASE> = {}): string {
@@ -470,5 +502,216 @@ describe("/operator/jobs/:jobId/refunds 渲染（#2094、#2196）", () => {
     expect(formErrorMessage("zh-CN", "entryNotRegistrable", "split")).toBe(
       "这条分录已有网关记录、已登记完或已不存在。请刷新列表。",
     );
+  });
+});
+
+describe("/operator/jobs/:jobId/refunds 渲染：失败的退款区块（#2371）", () => {
+  it("en：表头按元素齐（时间 / 退款号 / 金额 / 状态 / 操作），行显示退款号与网关状态；可作废行的按钮可用且不显示时刻", () => {
+    const html = renderToStaticMarkup(
+      <FailedRefundsTable
+        rows={VOID_ROWS}
+        lang="en"
+        busy={false}
+        onVoid={() => {}}
+      />,
+    );
+    // 表头逐个按元素断言（不是整页 contains：漏了一列要能失败）。
+    expect(html.match(/<th[^>]*>Recorded at<\/th>/)).toHaveLength(1);
+    expect(html.match(/<th[^>]*>Refund id<\/th>/)).toHaveLength(1);
+    expect(html.match(/<th[^>]*>Amount<\/th>/)).toHaveLength(1);
+    expect(html.match(/<th[^>]*>Status<\/th>/)).toHaveLength(1);
+    expect(html.match(/<th[^>]*>Actions<\/th>/)).toHaveLength(1);
+    // 行内容：退款号、状态、金额。
+    expect(cellTags(html, "re_void_ready1")).toHaveLength(1);
+    expect(cellTags(html, "re_void_wait_1")).toHaveLength(1);
+    expect(cellTags(html, "Failed")).toHaveLength(1);
+    expect(cellTags(html, "Canceled")).toHaveLength(1);
+    expect(html).toContain("NZ$50.00");
+    // 两条行按钮：可作废的那条可用；未满 24 小时的禁用且带可作废时刻。
+    const buttons = buttonTagsByName(html, "Void and re-dispatch");
+    expect(buttons).toHaveLength(2);
+    const readyRows = rowsContaining(html, "re_void_ready1");
+    expect(readyRows).toHaveLength(1);
+    expect(readyRows[0]!.match(/<button\b[^>]*disabled/g)).toBeNull();
+    expect(readyRows[0]!).not.toContain("less than 24 hours ago");
+    const waitRows = rowsContaining(html, "re_void_wait_1");
+    expect(waitRows).toHaveLength(1);
+    expect(waitRows[0]!.match(/<button\b[^>]*disabled/)).toHaveLength(1);
+    expect(waitRows[0]!).toContain(
+      "The refund was issued less than 24 hours ago.",
+    );
+    expect(waitRows[0]!).toContain(
+      `It can be voided after ${formatDateTime(new Date(VOID_WAIT.voidableAt), "en")}.`,
+    );
+  });
+
+  it("zh-CN：表头与行内容按中文显示，未满 24 小时的行写明可作废时刻", () => {
+    const html = renderToStaticMarkup(
+      <FailedRefundsTable
+        rows={VOID_ROWS}
+        lang="zh-CN"
+        busy={false}
+        onVoid={() => {}}
+      />,
+    );
+    expect(html.match(/<th[^>]*>记账时间<\/th>/)).toHaveLength(1);
+    expect(html.match(/<th[^>]*>退款号<\/th>/)).toHaveLength(1);
+    expect(html.match(/<th[^>]*>金额<\/th>/)).toHaveLength(1);
+    expect(html.match(/<th[^>]*>状态<\/th>/)).toHaveLength(1);
+    expect(html.match(/<th[^>]*>操作<\/th>/)).toHaveLength(1);
+    expect(cellTags(html, "失败")).toHaveLength(1);
+    expect(cellTags(html, "已取消")).toHaveLength(1);
+    const buttons = buttonTagsByName(html, "作废并重新派发");
+    expect(buttons).toHaveLength(2);
+    const readyRows = rowsContaining(html, "re_void_ready1");
+    expect(readyRows[0]!.match(/<button\b[^>]*disabled/g)).toBeNull();
+    const waitRows = rowsContaining(html, "re_void_wait_1");
+    expect(waitRows[0]!.match(/<button\b[^>]*disabled/)).toHaveLength(1);
+    expect(waitRows[0]!).toContain("退款发出还不到 24 小时，");
+    expect(waitRows[0]!).toContain(
+      `${formatDateTime(new Date(VOID_WAIT.voidableAt), "zh-CN")} 后可作废。`,
+    );
+  });
+
+  it("busy=true：作废提交进行中，每行的「作废并重新派发」按钮都禁用", () => {
+    const html = renderToStaticMarkup(
+      <FailedRefundsTable
+        rows={VOID_ROWS}
+        lang="en"
+        busy
+        onVoid={() => {}}
+      />,
+    );
+    const buttons = buttonTagsByName(html, "Void and re-dispatch");
+    expect(buttons).toHaveLength(2);
+    for (const button of buttons) {
+      expect(button).toMatch(/<button\b[^>]*disabled/);
+    }
+  });
+
+  it("en / zh-CN：作废确认框的 dl 显示金额、退款号与网关状态", () => {
+    const en = renderToStaticMarkup(
+      <VoidConfirmDetails target={VOID_READY} lang="en" />,
+    );
+    expect(dtCount(en, "Entry amount")).toBe(1);
+    expect(ddAfter(en, "Entry amount")).toBe("NZ$50.00");
+    expect(dtCount(en, "Refund id")).toBe(1);
+    expect(ddAfter(en, "Refund id")).toBe("re_void_ready1");
+    expect(dtCount(en, "Gateway status")).toBe(1);
+    expect(ddAfter(en, "Gateway status")).toBe("Failed");
+
+    const zh = renderToStaticMarkup(
+      <VoidConfirmDetails target={VOID_WAIT} lang="zh-CN" />,
+    );
+    expect(dtCount(zh, "分录金额")).toBe(1);
+    expect(ddAfter(zh, "分录金额")).toBe("NZ$50.00");
+    expect(dtCount(zh, "退款号")).toBe(1);
+    expect(ddAfter(zh, "退款号")).toBe("re_void_wait_1");
+    expect(dtCount(zh, "网关状态")).toBe(1);
+    expect(ddAfter(zh, "网关状态")).toBe("已取消");
+  });
+
+  it("作废错误码到固定文案：en / zh-CN 完整文案（含 hasShortfall 讲明按 runbook 人工处理）", () => {
+    expect(voidFormErrorMessage("en", "unconfirmed")).toBe(
+      "Confirm the void before submitting.",
+    );
+    expect(voidFormErrorMessage("en", "invalidInput")).toBe(
+      "Invalid request. Refresh and try again.",
+    );
+    expect(voidFormErrorMessage("en", "refundNotVoidable")).toBe(
+      "This refund can no longer be voided. Refresh the list.",
+    );
+    const enShortfall = voidFormErrorMessage("en", "hasShortfall");
+    expect(enShortfall).toContain("unrefunded shortfall record");
+    expect(enShortfall).toContain("runbook");
+    expect(voidFormErrorMessage("en", "noRefundEvent")).toBe(
+      "No gateway event exists for this refund. Refresh the list.",
+    );
+    expect(voidFormErrorMessage("en", "refundNotFailed")).toBe(
+      "This refund is no longer failed or canceled. Refresh the list.",
+    );
+    expect(voidFormErrorMessage("en", "tooEarly")).toBe(
+      "The refund was issued less than 24 hours ago. It can be voided 24 hours after it was issued.",
+    );
+    expect(voidFormErrorMessage("en", "alreadyVoided")).toBe(
+      "This refund has already been voided.",
+    );
+    // core 的 invalidReason 与路由层 parseStrictText 的三类原因错误共用
+    // 登记页的原因文案。
+    expect(voidFormErrorMessage("en", "invalidReason")).toBe(
+      "A reason is required.",
+    );
+    expect(voidFormErrorMessage("en", "required")).toBe(
+      "A reason is required.",
+    );
+    expect(voidFormErrorMessage("en", "invalidCharacters")).toBe(
+      "The reason contains characters that are not allowed.",
+    );
+    expect(voidFormErrorMessage("en", "tooLong")).toBe(
+      "The reason is too long.",
+    );
+
+    expect(voidFormErrorMessage("zh-CN", "unconfirmed")).toBe(
+      "请先确认作废再提交。",
+    );
+    expect(voidFormErrorMessage("zh-CN", "invalidInput")).toBe(
+      "请求不合法。请刷新后重试。",
+    );
+    expect(voidFormErrorMessage("zh-CN", "refundNotVoidable")).toBe(
+      "这笔退款现在不能作废了。请刷新列表。",
+    );
+    expect(voidFormErrorMessage("zh-CN", "hasShortfall")).toBe(
+      "这条分录有未退差额记录，作废后不会重新退款，请按 runbook 人工处理。",
+    );
+    expect(voidFormErrorMessage("zh-CN", "noRefundEvent")).toBe(
+      "查不到这笔退款的网关事件。请刷新列表。",
+    );
+    expect(voidFormErrorMessage("zh-CN", "refundNotFailed")).toBe(
+      "这笔退款已不是失败或已取消状态。请刷新列表。",
+    );
+    expect(voidFormErrorMessage("zh-CN", "tooEarly")).toBe(
+      "退款发出还不到 24 小时，满 24 小时后才能作废。",
+    );
+    expect(voidFormErrorMessage("zh-CN", "alreadyVoided")).toBe(
+      "这笔退款已经作废过了。",
+    );
+    expect(voidFormErrorMessage("zh-CN", "invalidReason")).toBe(
+      "必须填写原因。",
+    );
+    expect(voidFormErrorMessage("zh-CN", "required")).toBe("必须填写原因。");
+    expect(voidFormErrorMessage("zh-CN", "invalidCharacters")).toBe(
+      "原因包含不允许的字符。",
+    );
+    expect(voidFormErrorMessage("zh-CN", "tooLong")).toBe("原因太长了。");
+    // 作废成功的提示文案（提交成功后区块顶部的 success Alert）。
+    expect(t("en", "operator.refundRegistration.failed.success")).toBe(
+      "Voided. The next dispatch round will refund it again.",
+    );
+    expect(t("zh-CN", "operator.refundRegistration.failed.success")).toBe(
+      "已作废，下一轮派发会重新退款。",
+    );
+  });
+
+  it("页面级 en：区块标题与空状态在，没有失败的退款时没有行按钮", () => {
+    const html = render();
+    expect(html).toContain("Failed refunds");
+    expect(html).toContain("No failed refunds");
+    expect(buttonTagsByName(html, "Void and re-dispatch")).toHaveLength(0);
+  });
+
+  it("页面级 en / zh-CN：带行时区块显示行与按钮，标题按语言显示", () => {
+    const en = render({ failedRefunds: VOID_ROWS });
+    expect(headingTagsByName(en, 2, "Failed refunds")).toHaveLength(1);
+    expect(buttonTagsByName(en, "Void and re-dispatch")).toHaveLength(2);
+    const zh = render({ lang: "zh-CN", failedRefunds: VOID_ROWS });
+    expect(headingTagsByName(zh, 2, "失败的退款")).toHaveLength(1);
+    expect(buttonTagsByName(zh, "作废并重新派发")).toHaveLength(2);
+    expect(zh).not.toContain("没有失败的退款");
+  });
+
+  it("页面级 zh-CN：空状态显示 没有失败的退款", () => {
+    const html = render({ lang: "zh-CN" });
+    expect(html).toContain("没有失败的退款");
+    expect(buttonTagsByName(html, "作废并重新派发")).toHaveLength(0);
   });
 });

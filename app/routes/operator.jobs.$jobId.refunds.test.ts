@@ -22,9 +22,17 @@ import {
 } from "../core/fakes";
 import type {
   ExternalRefundRegistration,
+  GatewayRefundPartRecord,
   GatewayRefundStatus,
+  GatewayRefundVoidInput,
 } from "../core/ports";
+import type { Cents } from "../core/money";
 import { formatDateTime } from "../i18n/datetime";
+import {
+  controlChars,
+  emptyAndLong,
+  nonStrings,
+} from "../test/malicious-inputs";
 
 /** 测试用的仓库：暴露 protected 的审计记录列表（口径同
  * refund-registration.test.ts，不改端口、在测试文件里写子类出口）。 */
@@ -32,6 +40,17 @@ class TestRepository extends InMemoryRepository {
   /** 审计表 gateway_refund_registrations 的测试出口。 */
   externalRefundRegistrationList(): readonly ExternalRefundRegistration[] {
     return this.externalRefundRegistrations;
+  }
+
+  /** 作废记录 gateway_refund_voids 的测试出口（#2371，口径同
+   * refund-void.test.ts 的 voidList）。 */
+  voidList(): readonly GatewayRefundVoidInput[] {
+    return [...this.gatewayRefundVoids];
+  }
+
+  /** 未作废的退款拆分 gateway_refund_parts 的测试出口。 */
+  partList(): readonly GatewayRefundPartRecord[] {
+    return [...this.gatewayRefundParts.values()];
   }
 }
 
@@ -137,18 +156,23 @@ async function catchThrown(fn: () => Promise<unknown>) {
   return caught;
 }
 
-/** 拒绝路径的写库回归网：跑完一次调用，账本、gateway_refunds 与审计登记
- *  三处都没写（防回归成先写库后判权限 / 先记账后拒绝）。 */
+/** 拒绝路径的写库回归网：跑完一次调用，账本、gateway_refunds、审计登记、
+ *  作废记录与退款拆分五处都没写（防回归成先写库后判权限 / 先记账后拒绝；
+ *  #2371 起加上 gateway_refund_voids 与 gateway_refund_parts）。 */
 async function withoutWrite(fn: () => Promise<unknown>) {
   const ledger = await state.repo!.listLedgerEntries();
   const refunds = await state.repo!.listGatewayRefunds();
   const registrations = [...state.repo!.externalRefundRegistrationList()];
+  const voids = [...state.repo!.voidList()];
+  const parts = [...state.repo!.partList()];
   await fn();
   expect(await state.repo!.listLedgerEntries()).toEqual(ledger);
   expect(await state.repo!.listGatewayRefunds()).toEqual(refunds);
   expect([...state.repo!.externalRefundRegistrationList()]).toEqual(
     registrations,
   );
+  expect([...state.repo!.voidList()]).toEqual(voids);
+  expect([...state.repo!.partList()]).toEqual(parts);
 }
 
 /** 建一个非 Operator 账号并登录，返回 Cookie。 */
@@ -336,6 +360,68 @@ function refundForm(
   if (fields.acceptShortfall !== undefined) {
     form.set("acceptShortfall", fields.acceptShortfall);
   }
+  if (!fields.dropConfirmed) {
+    form.set("confirmed", fields.confirmed ?? "yes");
+  }
+  return form;
+}
+
+/** 造一条平台退款（gateway_refunds）加可选的指定状态退款事件，挂在
+ *  jobId 名下的一条（可复用已有）分录上（口径同 refund-void.test.ts 的
+ *  seedRefund）。createdAt 相对真实当前时间往回拨：路由的「当前时刻」
+ *  用 new Date()（FakeClock 管不到 loader 的 voidable 计算），满 / 不满
+ *  24 小时全靠这个拨回去的量；core 的 24 小时判断用的是注入的
+ *  FakeClock，所以这里把它也 set 到真实当前时刻，两条时间线对齐。 */
+async function seedVoidableRefund(
+  jobId: string,
+  status: GatewayRefundStatus | null,
+  hoursAgo: number,
+  reuseEntryId?: string,
+) {
+  const entryId = reuseEntryId ?? (await appendRefundEntry(jobId)).id;
+  const refundId = refundIdLike();
+  const createdAt = new Date(Date.now() - hoursAgo * 60 * 60 * 1000);
+  state.clock!.set(new Date());
+  await state.repo!.recordGatewayRefund({
+    ledgerEntryId: entryId,
+    jobId,
+    paymentIntentId: "pi_void",
+    amount: 5_000,
+    reference: refundId,
+    createdAt,
+  });
+  if (status !== null) {
+    await state.repo!.recordGatewayRefundEvent({
+      refundId,
+      paymentIntentId: "pi_void",
+      amount: 5_000,
+      origin: "platform",
+      status,
+      at: createdAt,
+    });
+  }
+  return { entryId, refundId, createdAt };
+}
+
+/** 一份作废表单（intent=void，默认全合法）。 */
+function voidForm(
+  fields: {
+    ledgerEntryId?: string;
+    refundId?: string;
+    reason?: string;
+    confirmed?: string;
+    dropConfirmed?: boolean;
+    /** 缺省带 intent=void；去掉后同一份表单走原登记分支。 */
+    dropIntent?: boolean;
+  } = {},
+): FormData {
+  const form = new FormData();
+  if (!fields.dropIntent) {
+    form.set("intent", "void");
+  }
+  form.set("ledgerEntryId", fields.ledgerEntryId ?? "entry-x");
+  form.set("refundId", fields.refundId ?? "re_abc123");
+  form.set("reason", fields.reason ?? REASON);
   if (!fields.dropConfirmed) {
     form.set("confirmed", fields.confirmed ?? "yes");
   }
@@ -1567,5 +1653,696 @@ describe("/operator/jobs/:jobId/refunds 拆分路径的已登记 / 剩余金额�
       loaderArgs(jobId, { Cookie: cookie }),
     );
     expect(afterSecond.entries).toEqual([]);
+  });
+});
+
+describe("/operator/jobs/:jobId/refunds loader：失败的退款区块（#2371）", () => {
+  it("只列最新状态 failed / canceled 的退款，行带退款号、金额、时间、状态、voidable 与 voidableAt（ISO）", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    // 满 24 小时的 failed 与不满 24 小时的 canceled 都列；succeeded、
+    // 还没有事件的行和别的 Job 的退款不列。
+    const failedOld = await seedVoidableRefund(jobId, "failed", 25);
+    const canceledNew = await seedVoidableRefund(jobId, "canceled", 1);
+    await seedVoidableRefund(jobId, "succeeded", 30);
+    await seedVoidableRefund(jobId, null, 30);
+    // 别的 Job（不建整张已付款 Job，jobId 不存在列表里就轮不到）：
+    await seedVoidableRefund(randomUUID(), "failed", 30);
+    const cookie = await financeCookie();
+
+    const data = await route.loader(loaderArgs(jobId, { Cookie: cookie }));
+
+    // toEqual 整对象比对：多出别的键（或漏掉 status）都会失败。
+    expect(data.failedRefunds).toEqual([
+      {
+        ledgerEntryId: failedOld.entryId,
+        refundId: failedOld.refundId,
+        amount: 5_000,
+        at: formatDateTime(failedOld.createdAt, "en"),
+        status: "failed",
+        voidable: true,
+        voidableAt: new Date(failedOld.createdAt.getTime() + 24 * 60 * 60 * 1000).toISOString(),
+      },
+      {
+        ledgerEntryId: canceledNew.entryId,
+        refundId: canceledNew.refundId,
+        amount: 5_000,
+        at: formatDateTime(canceledNew.createdAt, "en"),
+        status: "canceled",
+        voidable: false,
+        voidableAt: new Date(canceledNew.createdAt.getTime() + 24 * 60 * 60 * 1000).toISOString(),
+      },
+    ]);
+  });
+
+  it("没有 failed / canceled 退款时 failedRefunds 为空数组", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const cookie = await financeCookie();
+
+    const data = await route.loader(loaderArgs(jobId, { Cookie: cookie }));
+
+    expect(data.failedRefunds).toEqual([]);
+  });
+});
+
+describe("/operator/jobs/:jobId/refunds action：作废的门禁（#2371）", () => {
+  // 拒绝路径都先落一条可作废的退款：任何「先写库后拒绝」的回归都会被
+  // withoutWrite 抓住（现在也覆盖作废记录与 parts 两张表）。
+  it("未登录：302 到登录页，不写库", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedVoidableRefund(jobId, "failed", 25);
+
+    await withoutWrite(async () => {
+      const caught = await catchThrown(() =>
+        route.action(
+          actionArgs(
+            jobId,
+            voidForm({ ledgerEntryId: target.entryId, refundId: target.refundId }),
+          ),
+        ),
+      );
+      expect(caught).toBeInstanceOf(Response);
+      const response = caught as Response;
+      expect(response.status).toBe(302);
+      expect(response.headers.get("Location")).toMatch(/^\/login\?redirectTo=/);
+    });
+  });
+
+  it.each([
+    ["Worker", () => createUserAndLogin("worker-1", "+64210000002", "worker")],
+    [
+      "Requester",
+      () => createUserAndLogin("requester-1", "+64210000001", "requester"),
+    ],
+    ["general Operator", () => generalCookie()],
+    [
+      "未设权限的 Operator",
+      () => createOperator("operator-none", "+64219941099"),
+    ],
+  ])("%s 作废 POST：403，不写库", async (_label, login) => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedVoidableRefund(jobId, "failed", 25);
+    const cookie = await login();
+
+    await withoutWrite(async () => {
+      const caught = await catchThrown(() =>
+        route.action(
+          actionArgs(
+            jobId,
+            voidForm({ ledgerEntryId: target.entryId, refundId: target.refundId }),
+            { Cookie: cookie },
+          ),
+        ),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    });
+  });
+
+  it.each([
+    ["Worker", () => createUserAndLogin("worker-1", "+64210000002", "worker")],
+    [
+      "Requester",
+      () => createUserAndLogin("requester-1", "+64210000001", "requester"),
+    ],
+    ["general Operator", () => generalCookie()],
+  ])("%s 用 .data 请求作废 POST：同样 403，不写库", async (_label, login) => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedVoidableRefund(jobId, "failed", 25);
+    const cookie = await login();
+
+    await withoutWrite(async () => {
+      const caught = await catchThrown(() =>
+        route.action(
+          actionArgs(
+            jobId,
+            voidForm({ ledgerEntryId: target.entryId, refundId: target.refundId }),
+            { Cookie: cookie },
+            { url: dataUrl(jobId) },
+          ),
+        ),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    });
+  });
+
+  // 权限列脏值：绕过 createUser 的 fail-closed 校验（模拟库里已有的脏
+  // 数据）。requireOperator 必须严格比较 "finance"，页面与 .data 都挡。
+  it.each(
+    [
+      ['"Finance"（大小写不对）', "Finance"],
+      ['" finance "（带空白）', " finance "],
+      ['"admin"（非法值）', "admin"],
+      ["null（空值）", null],
+    ].flatMap(([label, permission]) =>
+      [pageUrl("job-x"), dataUrl("job-x")].map(
+        (url) => [label, url, permission] as const,
+      ),
+    ),
+  )(
+    "权限列为 %s 的 Operator 作废 POST %s：403，不写库",
+    async (_label, url, permission) => {
+      const { route } = await loadRoutes();
+      const { jobId } = await setupPaidJob();
+      const target = await seedVoidableRefund(jobId, "failed", 25);
+      const cookie = await createOperator("operator-dirty", "+64219941098");
+      const repo = state.repo!;
+      const getUser = repo.getUser.bind(repo);
+      vi.spyOn(repo, "getUser").mockImplementation(async (id) => {
+        const user = await getUser(id);
+        return user === undefined
+          ? user
+          : { ...user, operatorPermission: permission as never };
+      });
+
+      await withoutWrite(async () => {
+        const caught = await catchThrown(() =>
+          route.action(
+            actionArgs(
+              jobId,
+              voidForm({
+                ledgerEntryId: target.entryId,
+                refundId: target.refundId,
+              }),
+              { Cookie: cookie },
+              { url },
+            ),
+          ),
+        );
+        expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      });
+    },
+  );
+
+  it("finance Operator 作废 POST：不被门禁挡（走到 core 的校验）", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedVoidableRefund(jobId, "failed", 1);
+    const cookie = await financeCookie();
+
+    // 1 小时前的退款 core 会按 tooEarly 拒：门禁放行了（没被 403 挡），
+    // 说明权限判断在 core 之前已过。
+    const result = (await route.action(
+      actionArgs(
+        jobId,
+        voidForm({ ledgerEntryId: target.entryId, refundId: target.refundId }),
+        { Cookie: cookie },
+      ),
+    )) as ActionData;
+
+    expect(result.data).toEqual({ intent: "void", error: "tooEarly" });
+    expect(result.init?.status).toBe(409);
+  });
+
+  it("跨站 POST（外站 Origin）作废：抛出 403，不写库", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedVoidableRefund(jobId, "failed", 25);
+    const cookie = await financeCookie();
+
+    await withoutWrite(async () => {
+      const caught = await catchThrown(() =>
+        route.action(
+          actionArgs(
+            jobId,
+            voidForm({ ledgerEntryId: target.entryId, refundId: target.refundId }),
+            { Cookie: cookie, Origin: "http://evil" },
+          ),
+        ),
+      );
+      expect((caught as Response).status).toBe(403);
+    });
+  });
+
+  it("只带外站 Referer（无 Origin）的作废 POST：同样抛出 403，不写库", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedVoidableRefund(jobId, "failed", 25);
+    const cookie = await financeCookie();
+
+    await withoutWrite(async () => {
+      const caught = await catchThrown(() =>
+        route.action(
+          actionArgs(
+            jobId,
+            voidForm({ ledgerEntryId: target.entryId, refundId: target.refundId }),
+            { Cookie: cookie, Referer: "http://evil" },
+            { noOrigin: true },
+          ),
+        ),
+      );
+      expect((caught as Response).status).toBe(403);
+    });
+  });
+
+  it("未登录 + 外站 Origin 的作废 POST：403 而不是 302（跨站检查在权限之前）", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedVoidableRefund(jobId, "failed", 25);
+
+    await withoutWrite(async () => {
+      const caught = await catchThrown(() =>
+        route.action(
+          actionArgs(
+            jobId,
+            voidForm({ ledgerEntryId: target.entryId, refundId: target.refundId }),
+            { Origin: "http://evil" },
+          ),
+        ),
+      );
+      expect((caught as Response).status).toBe(403);
+    });
+  });
+
+  it("不带任何来源头的作废 POST：403，不写库", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedVoidableRefund(jobId, "failed", 25);
+    const cookie = await financeCookie();
+
+    await withoutWrite(async () => {
+      const caught = await catchThrown(() =>
+        route.action(
+          actionArgs(
+            jobId,
+            voidForm({ ledgerEntryId: target.entryId, refundId: target.refundId }),
+            { Cookie: cookie },
+            { noOrigin: true },
+          ),
+        ),
+      );
+      expect((caught as Response).status).toBe(403);
+    });
+  });
+});
+
+describe("/operator/jobs/:jobId/refunds action：作废的 confirmed 门禁与登记分支不受影响（#2371）", () => {
+  it.each([
+    ["缺 confirmed", { dropConfirmed: true }],
+    ["confirmed 空串", { confirmed: "" }],
+    ["confirmed 大小写变体 YES", { confirmed: "YES" }],
+    ["confirmed 是别的值 no", { confirmed: "no" }],
+  ])("作废 %s：400 unconfirmed，不进 core、不写库", async (_label, fields) => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedVoidableRefund(jobId, "failed", 25);
+    const cookie = await financeCookie();
+
+    await withoutWrite(async () => {
+      const result = (await route.action(
+        actionArgs(
+          jobId,
+          voidForm({
+            ledgerEntryId: target.entryId,
+            refundId: target.refundId,
+            ...fields,
+          }),
+          { Cookie: cookie },
+        ),
+      )) as ActionData;
+
+      expect(result.data).toEqual({ intent: "void", error: "unconfirmed" });
+      expect(result.init?.status).toBe(400);
+    });
+  });
+
+  // intent 不带或缺省走原登记分支：同一份表单去掉 intent 后，返回的是
+  // 登记分支的结果形状（没有 intent 键），登记动作不受作废分支影响。
+  it("不带 intent 的同一份表单走原登记分支：unconfirmed 结果不带 intent 键", async () => {
+    const { route } = await loadRoutes();
+    const { jobId, entryId } = await seedRegistrable();
+    const cookie = await financeCookie();
+
+    const result = (await route.action(
+      actionArgs(
+        jobId,
+        voidForm({ ledgerEntryId: entryId, dropIntent: true, dropConfirmed: true }),
+        { Cookie: cookie },
+      ),
+    )) as ActionData;
+
+    expect(result.data).toEqual({ error: "unconfirmed" });
+    expect(result.init?.status).toBe(400);
+  });
+});
+
+describe("/operator/jobs/:jobId/refunds action：作废原因的不可信输入（#2371）", () => {
+  // parseStrictText 先 trim 判空再查控制字符：TAB / LF / CR / VT / FF 单独
+  // 出现时 trim 即空，按 required 拒；NUL / DEL 单独和夹在可见字符中间的
+  // 形态按 invalidCharacters 拒。
+  const controlCharCases = controlChars.map(({ label, value }) => ({
+    label,
+    value,
+    error: value.trim() === "" ? "required" : "invalidCharacters",
+  }));
+
+  it.each(controlCharCases)(
+    "原因含控制字符（$label）：400 $error 加字段错误，不写库",
+    async ({ value, error }) => {
+      const { route } = await loadRoutes();
+      const { jobId } = await setupPaidJob();
+      const target = await seedVoidableRefund(jobId, "failed", 25);
+      const cookie = await financeCookie();
+
+      await withoutWrite(async () => {
+        const result = (await route.action(
+          actionArgs(
+            jobId,
+            voidForm({
+              ledgerEntryId: target.entryId,
+              refundId: target.refundId,
+              reason: value,
+            }),
+            { Cookie: cookie },
+          ),
+        )) as ActionData;
+
+        expect(result.data).toEqual({
+          intent: "void",
+          error,
+          field: "reason",
+        });
+        expect(result.init?.status).toBe(400);
+      });
+    },
+  );
+
+  it.each(emptyAndLong)(
+    "原因 $label：400，不写库",
+    async ({ value }) => {
+      const { route } = await loadRoutes();
+      const { jobId } = await setupPaidJob();
+      const target = await seedVoidableRefund(jobId, "failed", 25);
+      const cookie = await financeCookie();
+      const error = value.trim() === "" ? "required" : "tooLong";
+
+      await withoutWrite(async () => {
+        const result = (await route.action(
+          actionArgs(
+            jobId,
+            voidForm({
+              ledgerEntryId: target.entryId,
+              refundId: target.refundId,
+              reason: value,
+            }),
+            { Cookie: cookie },
+          ),
+        )) as ActionData;
+
+        expect(result.data).toEqual({
+          intent: "void",
+          error,
+          field: "reason",
+        });
+        expect(result.init?.status).toBe(400);
+      });
+    },
+  );
+
+  // 表单编码里的非字符串只有 File 一种形态（FormData 的值只有 string 与
+  // File）：nonStrings 的每个用例都以 File 提交。不能当成「没填」放行，
+  // 否则原因传 File 会作废成功。
+  it.each(nonStrings)(
+    "原因是 $label（以 File 提交）：400 required 加字段错误，不写库",
+    async () => {
+      const { route } = await loadRoutes();
+      const { jobId } = await setupPaidJob();
+      const target = await seedVoidableRefund(jobId, "failed", 25);
+      const cookie = await financeCookie();
+      const form = voidForm({
+        ledgerEntryId: target.entryId,
+        refundId: target.refundId,
+      });
+      form.set("reason", new File(["evil"], "evil.txt"));
+
+      await withoutWrite(async () => {
+        const result = (await route.action(
+          actionArgs(jobId, form, { Cookie: cookie }),
+        )) as ActionData;
+
+        expect(result.data).toEqual({
+          intent: "void",
+          error: "required",
+          field: "reason",
+        });
+        expect(result.init?.status).toBe(400);
+      });
+    },
+  );
+});
+
+describe("/operator/jobs/:jobId/refunds action：作废 core 拒绝码的映射（#2371）", () => {
+  it("不满 24 小时（failed，1 小时前）：409 tooEarly，不写库", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedVoidableRefund(jobId, "failed", 1);
+    const cookie = await financeCookie();
+
+    await withoutWrite(async () => {
+      const result = (await route.action(
+        actionArgs(
+          jobId,
+          voidForm({ ledgerEntryId: target.entryId, refundId: target.refundId }),
+          { Cookie: cookie },
+        ),
+      )) as ActionData;
+
+      expect(result.data).toEqual({ intent: "void", error: "tooEarly" });
+      expect(result.init?.status).toBe(409);
+    });
+  });
+
+  it("最新事件不是 failed / canceled（succeeded）：409 refundNotFailed，不写库", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedVoidableRefund(jobId, "succeeded", 25);
+    const cookie = await financeCookie();
+
+    await withoutWrite(async () => {
+      const result = (await route.action(
+        actionArgs(
+          jobId,
+          voidForm({ ledgerEntryId: target.entryId, refundId: target.refundId }),
+          { Cookie: cookie },
+        ),
+      )) as ActionData;
+
+      expect(result.data).toEqual({ intent: "void", error: "refundNotFailed" });
+      expect(result.init?.status).toBe(409);
+    });
+  });
+
+  it("退款号还没有任何网关事件：409 noRefundEvent，不写库", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedVoidableRefund(jobId, null, 25);
+    const cookie = await financeCookie();
+
+    await withoutWrite(async () => {
+      const result = (await route.action(
+        actionArgs(
+          jobId,
+          voidForm({ ledgerEntryId: target.entryId, refundId: target.refundId }),
+          { Cookie: cookie },
+        ),
+      )) as ActionData;
+
+      expect(result.data).toEqual({ intent: "void", error: "noRefundEvent" });
+      expect(result.init?.status).toBe(409);
+    });
+  });
+
+  it("退款号不在该 Job 该分录的未作废退款里（抄错）：409 refundNotVoidable，不写库", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedVoidableRefund(jobId, "failed", 25);
+    const cookie = await financeCookie();
+
+    await withoutWrite(async () => {
+      const result = (await route.action(
+        actionArgs(
+          jobId,
+          voidForm({ ledgerEntryId: target.entryId, refundId: refundIdLike() }),
+          { Cookie: cookie },
+        ),
+      )) as ActionData;
+
+      expect(result.data).toEqual({
+        intent: "void",
+        error: "refundNotVoidable",
+      });
+      expect(result.init?.status).toBe(409);
+    });
+  });
+
+  it("已作废过（校验读到未作废、存储层已作废）：409 alreadyVoided，作废记录只有一条", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedVoidableRefund(jobId, "failed", 25);
+    const cookie = await financeCookie();
+
+    // 已作废的行离开 listVoidableGatewayRefunds，重复提交通常走
+    // refundNotVoidable（单独用例在下面）；alreadyVoided 是校验与写库
+    // 之间的并发窗口（校验读到未作废、存储层发现已作废），照
+    // refund-void.test.ts 用「校验时返回旧列表」模拟——旧列表要在第一次
+    // 作废之前取，作废之后行已移走。
+    const stale = await state.repo!.listVoidableGatewayRefunds(jobId);
+    const repo = state.repo!;
+    vi.spyOn(repo, "listVoidableGatewayRefunds").mockResolvedValue(stale);
+
+    const first = (await route.action(
+      actionArgs(
+        jobId,
+        voidForm({ ledgerEntryId: target.entryId, refundId: target.refundId }),
+        { Cookie: cookie },
+      ),
+    )) as ActionData;
+    expect(first.data).toBeNull();
+
+    await withoutWrite(async () => {
+      const result = (await route.action(
+        actionArgs(
+          jobId,
+          voidForm({ ledgerEntryId: target.entryId, refundId: target.refundId }),
+          { Cookie: cookie },
+        ),
+      )) as ActionData;
+
+      expect(result.data).toEqual({ intent: "void", error: "alreadyVoided" });
+      expect(result.init?.status).toBe(409);
+      expect(state.repo!.voidList()).toHaveLength(1);
+    });
+  });
+
+  it("作废后再提交（行已离开未作废列表）：409 refundNotVoidable，不写库", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedVoidableRefund(jobId, "failed", 25);
+    const cookie = await financeCookie();
+
+    const first = (await route.action(
+      actionArgs(
+        jobId,
+        voidForm({ ledgerEntryId: target.entryId, refundId: target.refundId }),
+        { Cookie: cookie },
+      ),
+    )) as ActionData;
+    expect(first.data).toBeNull();
+
+    await withoutWrite(async () => {
+      const result = (await route.action(
+        actionArgs(
+          jobId,
+          voidForm({ ledgerEntryId: target.entryId, refundId: target.refundId }),
+          { Cookie: cookie },
+        ),
+      )) as ActionData;
+
+      expect(result.data).toEqual({
+        intent: "void",
+        error: "refundNotVoidable",
+      });
+      expect(result.init?.status).toBe(409);
+      expect(state.repo!.voidList()).toHaveLength(1);
+    });
+  });
+
+  // hasShortfall（#2346 验收 5 的页面部分）：分录有退款差额记录（封顶后
+  // 的部分退款），作废后不会重新派发，拒绝并给出按 runbook 人工处理的
+  // 完整文案（en / zh-CN）。
+  it("分录有退款差额记录：409 hasShortfall，不写库；en / zh-CN 完整文案写明按 runbook 人工处理", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedVoidableRefund(jobId, "failed", 25);
+    await state.repo!.recordGatewayRefundShortfall({
+      ledgerEntryId: target.entryId,
+      jobId,
+      paymentIntentId: "pi_void",
+      entryAmount: 8_000 as Cents,
+      refundedAmount: 5_000 as Cents,
+      shortfall: 3_000 as Cents,
+    });
+    const cookie = await financeCookie();
+
+    await withoutWrite(async () => {
+      const result = (await route.action(
+        actionArgs(
+          jobId,
+          voidForm({ ledgerEntryId: target.entryId, refundId: target.refundId }),
+          { Cookie: cookie },
+        ),
+      )) as ActionData;
+
+      expect(result.data).toEqual({ intent: "void", error: "hasShortfall" });
+      expect(result.init?.status).toBe(409);
+    });
+
+    const { t } = await import("../i18n");
+    expect(
+      t("en", "operator.refundRegistration.voidError.hasShortfall"),
+    ).toContain("unrefunded shortfall record");
+    expect(
+      t("en", "operator.refundRegistration.voidError.hasShortfall"),
+    ).toContain("runbook");
+    expect(
+      t("zh-CN", "operator.refundRegistration.voidError.hasShortfall"),
+    ).toBe("这条分录有未退差额记录，作废后不会重新退款，请按 runbook 人工处理。");
+  });
+});
+
+describe("/operator/jobs/:jobId/refunds action：作废成功（#2371）", () => {
+  it("满 24 小时的 failed 退款作废成功：作废记录带执行人与原因，区块里这一行消失", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedVoidableRefund(jobId, "failed", 25);
+    const cookie = await financeCookie();
+
+    const result = (await route.action(
+      actionArgs(
+        jobId,
+        voidForm({ ledgerEntryId: target.entryId, refundId: target.refundId }),
+        { Cookie: cookie },
+      ),
+    )) as ActionData;
+
+    // data(null) 没带 init；成功与否看作废记录与 loader 的区块。
+    expect(result.data).toBeNull();
+    const voids = state.repo!.voidList();
+    expect(voids).toHaveLength(1);
+    expect(voids[0]).toMatchObject({
+      ledgerEntryId: target.entryId,
+      refundId: target.refundId,
+      operatorId: "operator-1",
+      reason: REASON,
+    });
+    // 区块里这一行消失（loader 重新查未作废的退款）。
+    const data = await route.loader(loaderArgs(jobId, { Cookie: cookie }));
+    expect(data.failedRefunds).toEqual([]);
+    // 作废后派发规则会把这条分录重新当待登记（预期行为，#2371 Watch out），
+    // 这里只确认这个前提成立，不给「登记列表」加断言。
+    expect(
+      (await route.loader(loaderArgs(jobId, { Cookie: cookie }))).entries,
+    ).toHaveLength(1);
+  });
+
+  it("canceled 且满 24 小时的退款同样作废成功", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedVoidableRefund(jobId, "canceled", 25);
+    const cookie = await financeCookie();
+
+    const result = (await route.action(
+      actionArgs(
+        jobId,
+        voidForm({ ledgerEntryId: target.entryId, refundId: target.refundId }),
+        { Cookie: cookie },
+      ),
+    )) as ActionData;
+
+    expect(result.data).toBeNull();
+    expect(state.repo!.voidList()).toHaveLength(1);
   });
 });
