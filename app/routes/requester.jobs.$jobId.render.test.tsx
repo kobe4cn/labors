@@ -2471,6 +2471,41 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     expect(card).not.toContain("退款处理中");
   });
 
+  // #2335：只有差额（已退 0、处理中 0）时只出差额行，不出 NZ$0.00 的
+  // 已退行——NZ$0.00 已退行只留给两格都是 0、没有退款分录的情况。
+  it("Grab 后取消、只有差额记录（已退为 0）：只出差额行，不出 NZ$0.00 已退行（#2335）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "cancelled",
+      canEdit: false,
+      canCancel: false,
+      postGrabCancel: {
+        refundCents: 12000,
+        callOutFeeCents: 0,
+        serviceFeeCents: 630,
+        refundedCents: 0,
+        processingCents: 0,
+        notAutoRefundedCents: 12000,
+      },
+    });
+
+    const cards = cardContents(html).filter((segment) =>
+      segment.includes("Amounts after cancelling"),
+    );
+    expect(cards).toHaveLength(1);
+    const card = cards[0]!;
+    const rows =
+      card.match(/<div class="flex items-baseline[^"]*">[\s\S]*?<\/div>/g) ??
+      [];
+    const shortfallRow = rows.find((row) =>
+      row.includes("Job price shortfall"),
+    );
+    expect(shortfallRow).toBeDefined();
+    expect(shortfallRow).toContain("NZ$120.00");
+    expect(rows.some((row) => row.includes("Job price refunded"))).toBe(false);
+    expect(card).not.toContain("Job price refund processing");
+  });
+
   // Call-out Fee ≥ 托管净额时账本里没有 "Refund" 分录，两格都是 0：
   // 照现状只显示一行 NZ$0.00 的已退行，不撑出处理中行（#1876）。
   it("Grab 后取消、没有退款分录（两格都是 0）：只显示 NZ$0.00 已退行，没有处理中行（#1876）", () => {
@@ -4513,6 +4548,49 @@ describe("/requester/jobs/:jobId 渲染：过期单的退款卡（#1574）", () 
     ]);
     expect(card).not.toContain("退款处理中");
     expect(html).not.toContain("处理中 NZ$");
+  });
+
+  // #2335 Watch out：只有差额记录、refundedAmount 为 0 的行（已退 0、
+  // 处理中 0）只进差额卡，不能落进 Refunded 区。
+  it("en：只有差额记录、已退为 0 的行只进「Refund shortfall」卡，不出「Refunded」卡（#2335）", () => {
+    const html = renderDetail({
+      ...EXPIRED_REFUNDED,
+      refund: {
+        jobPrice: { refundedCents: 0, processingCents: 0, notAutoRefundedCents: 12000 },
+        serviceFee: { refundedCents: 0, processingCents: 630, notAutoRefundedCents: 0 },
+      },
+    });
+
+    const card = refundCard(html, "Refund shortfall");
+    expect(textsOf(card, "div")).toContain("Job price");
+    expect(textsOf(card, "p")).toEqual([
+      "Refunded NZ$0.00; NZ$120.00 will not be refunded automatically.",
+    ]);
+    expect(textsOf(html, "h2")).not.toContain("Refunded");
+    expect(priceRows(refundCard(html, "Refund processing"))).toEqual([
+      ["Service Fee", "NZ$6.30"],
+    ]);
+  });
+
+  // 同上，但 Service Fee 已全额退、Refunded 卡会出现：已退为 0 的差额行
+  // 不能混进 Refunded 卡成一行 NZ$0.00（上一条 Refunded 卡不出现，锁
+  // 不住分组过滤，#2335 review）。
+  it("en：只有差额记录、已退为 0 的行不进「Refunded」卡（Service Fee 已退满时）（#2335）", () => {
+    const html = renderDetail({
+      ...EXPIRED_REFUNDED,
+      refund: {
+        jobPrice: { refundedCents: 0, processingCents: 0, notAutoRefundedCents: 12000 },
+        serviceFee: { refundedCents: 630, processingCents: 0, notAutoRefundedCents: 0 },
+      },
+    });
+
+    expect(textsOf(refundCard(html, "Refund shortfall"), "p")).toEqual([
+      "Refunded NZ$0.00; NZ$120.00 will not be refunded automatically.",
+    ]);
+    expect(priceRows(refundCard(html, "Refunded"))).toEqual([
+      ["Service Fee", "NZ$6.30"],
+    ]);
+    expect(textsOf(html, "h2")).not.toContain("Refund processing");
   });
 
   it("zh-CN：网关退款还没派发时显示「退款处理中」与说明句，不显示「已退款」（#1875）", () => {
