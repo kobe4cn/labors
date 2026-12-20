@@ -41,10 +41,11 @@ import { isUniqueViolationOn, ledgerValues } from "./postgres-repository";
  * 会让 PG 抛 500）。「每个 Assignment 至多一条 Dispute」的并发最终防线是
  * assignment_id 主键，插入撞 23505 转成与内存实现相同的业务错误。裁决
  * 提交与确认的前置只比「已提交 / 已确认」的单向状态位（见 DisputeStore
- * 端口注释）；Rework 是跨表的原子写入（#785：锁 assignments 行 → 写
- * disputes 留痕 → 条件转移到 rejected），确认侧同样先锁 assignments 行
- * 并要求仍是 disputed。两边加锁顺序都是先 assignments 后 disputes，
- * 反着来会死锁。
+ * 端口注释；驳回例外，#2395：submit 留痕可被另一位财务驳回清空、同一
+ * 列再写一次，驳回与确认都按读到的提交时刻做条件）；Rework 是跨表的
+ * 原子写入（#785：锁 assignments 行 → 写 disputes 留痕 → 条件转移到
+ * rejected），确认与驳回侧同样先锁 assignments 行并要求仍是 disputed。
+ * 两边加锁顺序都是先 assignments 后 disputes，反着来会死锁。
  */
 
 type Db = NodePgDatabase<typeof schema>;
@@ -407,6 +408,10 @@ export class PostgresDisputeStore implements DisputeStore {
             eq(schema.disputes.assignmentId, assignmentId),
             isNotNull(schema.disputes.submittedAt),
             isNull(schema.disputes.confirmedAt),
+            // 按读到的那次提交记账（#2395 防ABA）：提交时刻与传入的
+            // expectedSubmittedAt 相等才写——读与写之间裁决被驳回并
+            // 重新提交的旧快照在这里得 0 行，账本一条不多。
+            eq(schema.disputes.submittedAt, confirm.expectedSubmittedAt),
             // 四眼原则（#1512，#1608）：确认人不能是提交人。判断写进这条
             // 条件 UPDATE、不先读再写，与写确认留痕、记账是同一个原子
             // 操作。submitted_by 为 NULL 时 <> 的结果是 NULL，UPDATE 同样
@@ -428,6 +433,70 @@ export class PostgresDisputeStore implements DisputeStore {
         });
       }
       return recordFromRow(rows[0]);
+    });
+  }
+
+  async rejectSubmitted(
+    assignmentId: string,
+    rejection: {
+      expectedSubmittedAt: Date;
+      rejectedBy: string;
+      rejectedAt: Date;
+    },
+  ): Promise<DisputeRecord | undefined> {
+    if (!isPlausibleId(assignmentId)) return undefined;
+    // 驳回与确认、Rework 是同一个排队口径（#785）：一个事务里先锁
+    // assignments 行并要求仍是 disputed，再动 disputes 行（顺序反了会
+    // 死锁）。确认抢先写入、Rework 已退回 rejected 时都在这里挡下。
+    return this.db.transaction(async (tx) => {
+      const locked = await lockAssignmentStatus(tx, assignmentId);
+      if (locked?.status !== "disputed") return undefined;
+      // 清空之后旧值就没了，留痕必须在清列前取：FOR UPDATE 拿住
+      // disputes 行再读，读到的是最新提交值，前置在锁内核对（写法同
+      // lockAssignmentStatus 的注释）。
+      const current = await tx
+        .select()
+        .from(schema.disputes)
+        .where(eq(schema.disputes.assignmentId, assignmentId))
+        .for("update");
+      const row = current[0];
+      if (
+        row === undefined ||
+        row.verdictKind === null ||
+        row.submittedAt === null ||
+        row.confirmedAt !== null ||
+        // 按读到的那次提交驳回（#2395 防ABA）：提交时刻与传入的期望值
+        // 不等（读到之后被驳回并重新提交）时拒绝。四眼原则：驳回人不能
+        // 是提交人本人；submitted_by 为 NULL 时按拒绝处理（fail-closed）。
+        row.submittedBy === null ||
+        row.submittedBy === rejection.rejectedBy ||
+        row.submittedAt.getTime() !== rejection.expectedSubmittedAt.getTime()
+      ) {
+        return undefined;
+      }
+      // 插入留痕与清空四列必须在同一个事务里（安全与部署约定）：不能
+      // 出现留痕没写但列已清空（那次提交就无迹可查）、或留痕写了但列
+      // 还在（驳回没生效却留了痕）。
+      await tx.insert(schema.disputeVerdictRejections).values({
+        assignmentId,
+        verdictKind: row.verdictKind,
+        workerBps: row.workerBps,
+        submittedBy: row.submittedBy,
+        submittedAt: row.submittedAt,
+        rejectedBy: rejection.rejectedBy,
+        rejectedAt: rejection.rejectedAt,
+      });
+      const cleared = await tx
+        .update(schema.disputes)
+        .set({
+          verdictKind: null,
+          workerBps: null,
+          submittedBy: null,
+          submittedAt: null,
+        })
+        .where(eq(schema.disputes.assignmentId, assignmentId))
+        .returning();
+      return cleared[0] === undefined ? undefined : recordFromRow(cleared[0]);
     });
   }
 

@@ -1,6 +1,11 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
-import type { DisputeRecord, DisputeStore } from "./dispute";
+import type {
+  DisputeRecord,
+  DisputeStore,
+  DisputeVerdictConfirmation,
+  DisputeVerdictRejection,
+} from "./dispute";
 import { DisputeAlreadyExistsError, DisputeStateError } from "./dispute";
 import type { LedgerEntry, NewLedgerEntry } from "./ledger";
 import type { AssignmentPrecondition } from "./ports";
@@ -29,6 +34,11 @@ export interface DisputeStoreHandle {
   setAssignmentStatus(id: string, status: string): Promise<void>;
   /** 读 Assignment 的当前状态；没有该行返回 undefined。 */
   assignmentStatus(id: string): Promise<string | undefined>;
+  /**
+   * 读全部驳回留痕（#2395：只插入表，port 上没有读——#433 决定留痕只存
+   * 不显示，业务代码读不到；这里走各实现自己的测试读法，按写入顺序）。
+   */
+  verdictRejections: () => Promise<DisputeVerdictRejection[]>;
 }
 
 const SUBMITTED_AT = new Date("2026-12-11T08:00:00.000Z");
@@ -83,6 +93,36 @@ function settlementEntries(record: DisputeRecord): NewLedgerEntry[] {
       memo: "Dispute: Split Requester Share",
     },
   ];
+}
+
+/**
+ * 确认留痕（#2395 起确认按读到的那次提交记账：expectedSubmittedAt 带
+ * 提交时刻）。默认确认人是另一位财务 operator-finance；四眼用例传提交
+ * 人本人。
+ */
+function confirmFor(
+  submittedAt: Date,
+  confirmedBy = "operator-finance",
+): DisputeVerdictConfirmation {
+  return {
+    confirmedBy,
+    confirmedAt: CONFIRMED_AT,
+    resolvedAt: CONFIRMED_AT,
+    expectedSubmittedAt: submittedAt,
+  };
+}
+
+/** 驳回动作的留痕输入：驳回人是另一位财务 operator-finance。 */
+function rejectionFor(expectedSubmittedAt: Date): {
+  expectedSubmittedAt: Date;
+  rejectedBy: string;
+  rejectedAt: Date;
+} {
+  return {
+    expectedSubmittedAt,
+    rejectedBy: "operator-finance",
+    rejectedAt: REVOKED_AT,
+  };
 }
 
 export function disputeStoreContract(
@@ -404,11 +444,7 @@ export function disputeStoreContract(
       const before = await handle.ledger();
       const next = await store.confirmWithEntries(
         "assignment-1",
-        {
-          confirmedBy: "operator-finance",
-          confirmedAt: CONFIRMED_AT,
-          resolvedAt: CONFIRMED_AT,
-        },
+        confirmFor(SUBMITTED_AT),
         settlementEntries(newRecord("assignment-1")),
         // 全退裁决本该带的败诉事件：确认失败时同样不落
         { workerId: "worker-1", assignmentId: "assignment-1", at: CONFIRMED_AT },
@@ -444,11 +480,8 @@ export function disputeStoreContract(
       const entries = settlementEntries(newRecord("assignment-1"));
       const next = await store.confirmWithEntries(
         "assignment-1",
-        {
-          confirmedBy: "operator-finance",
-          confirmedAt: CONFIRMED_AT,
-          resolvedAt: CONFIRMED_AT,
-        },
+        // 重新提交后的那次：expectedSubmittedAt 与库里一致才写
+        confirmFor(RESUBMITTED_AT),
         entries,
       );
       expect(next?.confirmedAt).toEqual(CONFIRMED_AT);
@@ -634,11 +667,7 @@ export function disputeStoreContract(
 
       const next = await store.confirmWithEntries(
         "assignment-1",
-        {
-          confirmedBy: "operator-finance",
-          confirmedAt: CONFIRMED_AT,
-          resolvedAt: CONFIRMED_AT,
-        },
+        confirmFor(SUBMITTED_AT),
         entries,
       );
 
@@ -657,11 +686,7 @@ export function disputeStoreContract(
       await store.create(newRecord("assignment-1"));
       const before = await handle.ledger();
       const entries = settlementEntries(newRecord("assignment-1"));
-      const confirm = {
-        confirmedBy: "operator-finance",
-        confirmedAt: CONFIRMED_AT,
-        resolvedAt: CONFIRMED_AT,
-      };
+      const confirm = confirmFor(SUBMITTED_AT);
 
       // 未提交
       expect(await store.confirmWithEntries("assignment-1", confirm, entries)).toBeUndefined();
@@ -694,11 +719,7 @@ export function disputeStoreContract(
 
       const next = await store.confirmWithEntries(
         "assignment-1",
-        {
-          confirmedBy: "operator-1",
-          confirmedAt: CONFIRMED_AT,
-          resolvedAt: CONFIRMED_AT,
-        },
+        confirmFor(SUBMITTED_AT, "operator-1"),
         entries,
         { workerId: "worker-1", assignmentId: "assignment-1", at: CONFIRMED_AT },
       );
@@ -718,6 +739,259 @@ export function disputeStoreContract(
       expect(await store.lossEventsForWorker("worker-1")).toEqual([]);
     });
 
+    // ---- 驳回待确认的资金类裁决（#2395，#433 决定 A 的四眼原则）----
+
+    it("rejectSubmitted：待确认的资金类裁决被驳回，submit 四列清空、被驳回的那次提交连同驳回人写进只插入的留痕表；账本、败诉事件、Bad-faith 标记与 Rework / escalate 留痕都不变", async () => {
+      // Rework / escalate 留痕先在（escalate 后重新提交裁决的真实时序），
+      // 驳回只清 submit 四列，不碰它们
+      await store.create({
+        ...newRecord("assignment-1"),
+        reworkOrderedBy: "operator-1",
+        reworkOrderedAt: SUBMITTED_AT,
+        escalatedBy: "requester-1",
+        escalatedAt: RESUBMITTED_AT,
+      });
+      // 带着裁决提交给本单 Requester 打 Bad-faith 标记：驳回不撤标记
+      //（撤标记走已有的 revokeBadFaithFlag）
+      await store.submitVerdict(
+        "assignment-1",
+        {
+          verdictKind: "split",
+          workerBps: 7_000,
+          submittedBy: "operator-1",
+          submittedAt: SUBMITTED_AT,
+        },
+        { requesterId: "requester-1", reason: FLAG_REASON },
+      );
+      const before = await handle.ledger();
+
+      const next = await store.rejectSubmitted(
+        "assignment-1",
+        rejectionFor(SUBMITTED_AT),
+      );
+      expect(next?.verdictKind).toBeUndefined();
+      expect(next?.workerBps).toBeUndefined();
+      expect(next?.submittedBy).toBeUndefined();
+      expect(next?.submittedAt).toBeUndefined();
+      expect(next?.reworkOrderedBy).toBe("operator-1");
+      expect(next?.reworkOrderedAt).toEqual(SUBMITTED_AT);
+      expect(next?.escalatedBy).toBe("requester-1");
+      expect(next?.escalatedAt).toEqual(RESUBMITTED_AT);
+      expect(next?.confirmedAt).toBeUndefined();
+      expect(await store.get("assignment-1")).toEqual(next);
+      // 留痕表恰好一行：被驳回的那次提交原样照抄 + 驳回人与时刻
+      expect(await handle.verdictRejections()).toEqual([
+        {
+          assignmentId: "assignment-1",
+          verdictKind: "split",
+          workerBps: 7_000,
+          submittedBy: "operator-1",
+          submittedAt: SUBMITTED_AT,
+          rejectedBy: "operator-finance",
+          rejectedAt: REVOKED_AT,
+        },
+      ]);
+      // 账本不动、败诉事件不记、Bad-faith 标记不撤
+      expect(await handle.ledger()).toEqual(before);
+      expect(await store.lossEventsForWorker("worker-1")).toEqual([]);
+      const flagEvents = await store.badFaithFlagEventsFor("requester-1");
+      expect(flagEvents).toHaveLength(1);
+      expect(flagEvents[0]?.action).toBe("flag");
+    });
+
+    it("rejectSubmitted：没有记录、未提交、提交时刻对不上、已确认或 Assignment 不在 disputed 时返回 undefined，留痕表与记录都不动", async () => {
+      await store.create(newRecord("assignment-1"));
+      const rejectionsBefore = await handle.verdictRejections();
+      const entries = settlementEntries(newRecord("assignment-1"));
+
+      // 记录不存在
+      expect(
+        await store.rejectSubmitted("assignment-2", rejectionFor(SUBMITTED_AT)),
+      ).toBeUndefined();
+      // 未提交裁决
+      expect(
+        await store.rejectSubmitted("assignment-1", rejectionFor(SUBMITTED_AT)),
+      ).toBeUndefined();
+      // 提交时刻对不上（读到之后被驳回并重新提交的旧快照）
+      await store.submitVerdict("assignment-1", {
+        verdictKind: "payWorker",
+        submittedBy: "operator-1",
+        submittedAt: SUBMITTED_AT,
+      });
+      expect(
+        await store.rejectSubmitted("assignment-1", rejectionFor(RESUBMITTED_AT)),
+      ).toBeUndefined();
+      // 已确认（终局）：确认之后驳回整体不写
+      await store.confirmWithEntries(
+        "assignment-1",
+        confirmFor(SUBMITTED_AT),
+        entries,
+      );
+      expect(
+        await store.rejectSubmitted("assignment-1", rejectionFor(SUBMITTED_AT)),
+      ).toBeUndefined();
+      const confirmed = await store.get("assignment-1");
+      expect(confirmed?.verdictKind).toBe("payWorker");
+      expect(confirmed?.confirmedAt).toEqual(CONFIRMED_AT);
+      expect(confirmed?.submittedAt).toEqual(SUBMITTED_AT);
+      // Assignment 不在 disputed（Rework 已退回 rejected）
+      await store.create(newRecord("assignment-2"));
+      await store.submitVerdict("assignment-2", {
+        verdictKind: "payWorker",
+        submittedBy: "operator-1",
+        submittedAt: SUBMITTED_AT,
+      });
+      await handle.setAssignmentStatus("assignment-2", "rejected");
+      expect(
+        await store.rejectSubmitted("assignment-2", rejectionFor(SUBMITTED_AT)),
+      ).toBeUndefined();
+      expect(
+        (await store.get("assignment-2"))?.verdictKind,
+      ).toBe("payWorker");
+
+      // 全程留痕表一行没多、账本只多了确认那一次的分录
+      expect(await handle.verdictRejections()).toEqual(rejectionsBefore);
+      expect(await handle.ledger()).toHaveLength(entries.length);
+    });
+
+    it("rejectSubmitted：提交人本人驳回返回 undefined，什么都不写（与确认同一条四眼规则，#2395）", async () => {
+      await store.create(newRecord("assignment-1"));
+      await store.submitVerdict("assignment-1", {
+        verdictKind: "refundRequester",
+        submittedBy: "operator-1",
+        submittedAt: SUBMITTED_AT,
+      });
+      const before = await handle.ledger();
+
+      expect(
+        await store.rejectSubmitted("assignment-1", {
+          expectedSubmittedAt: SUBMITTED_AT,
+          rejectedBy: "operator-1",
+          rejectedAt: REVOKED_AT,
+        }),
+      ).toBeUndefined();
+      const record = await store.get("assignment-1");
+      expect(record?.verdictKind).toBe("refundRequester");
+      expect(record?.submittedBy).toBe("operator-1");
+      expect(record?.submittedAt).toEqual(SUBMITTED_AT);
+      expect(await handle.verdictRejections()).toEqual([]);
+      expect(await handle.ledger()).toEqual(before);
+    });
+
+    it("驳回后回到未裁决：没下过 Rework 的单子可以下 Rework，也可以重新提交资金类裁决（#2395）", async () => {
+      await store.create(newRecord("assignment-1"));
+      await store.submitVerdict("assignment-1", {
+        verdictKind: "payWorker",
+        submittedBy: "operator-1",
+        submittedAt: SUBMITTED_AT,
+      });
+      expect(
+        await store.rejectSubmitted("assignment-1", rejectionFor(SUBMITTED_AT)),
+      ).toBeDefined();
+      // 驳回清空 verdict_kind 后，orderReworkAndReject 的前置（verdict_kind
+      // 与 Rework 留痕为空）重新成立
+      expect(
+        await store.orderReworkAndReject(
+          "assignment-1",
+          { reworkOrderedBy: "operator-1", reworkOrderedAt: REVOKED_AT },
+          disputedPrecondition(),
+        ),
+      ).toBeDefined();
+      // store 层提交只比 verdictKind（#778 的时序）：驳回后可以重新提交
+      const resubmitted = await store.submitVerdict("assignment-1", {
+        verdictKind: "split",
+        workerBps: 3_000,
+        submittedBy: "operator-2",
+        submittedAt: RESUBMITTED_AT,
+      });
+      expect(resubmitted?.verdictKind).toBe("split");
+      expect(resubmitted?.submittedAt).toEqual(RESUBMITTED_AT);
+    });
+
+    it("同一个 Dispute 反复驳回：每次的留痕各占一行，不回改也不覆盖（#2395 只插入）", async () => {
+      await store.create(newRecord("assignment-1"));
+      await store.submitVerdict("assignment-1", {
+        verdictKind: "payWorker",
+        submittedBy: "operator-1",
+        submittedAt: SUBMITTED_AT,
+      });
+      expect(
+        await store.rejectSubmitted("assignment-1", rejectionFor(SUBMITTED_AT)),
+      ).toBeDefined();
+      await store.submitVerdict("assignment-1", {
+        verdictKind: "split",
+        workerBps: 5_000,
+        submittedBy: "operator-2",
+        submittedAt: RESUBMITTED_AT,
+      });
+      expect(
+        await store.rejectSubmitted("assignment-1", rejectionFor(RESUBMITTED_AT)),
+      ).toBeDefined();
+      const rejections = await handle.verdictRejections();
+      expect(rejections).toHaveLength(2);
+      expect(rejections[0]).toMatchObject({
+        verdictKind: "payWorker",
+        submittedBy: "operator-1",
+        rejectedBy: "operator-finance",
+      });
+      expect(rejections[1]).toMatchObject({
+        verdictKind: "split",
+        workerBps: 5_000,
+        submittedBy: "operator-2",
+        rejectedBy: "operator-finance",
+      });
+    });
+
+    it("confirmWithEntries 按读到的提交记账（#2395 防ABA）：读到之后被驳回并重新提交，带旧提交时刻的确认失败且账本、败诉事件、确认留痕都不变；带新提交时刻的确认照常成功", async () => {
+      await store.create(newRecord("assignment-1"));
+      await store.submitVerdict("assignment-1", {
+        verdictKind: "refundRequester",
+        submittedBy: "operator-1",
+        submittedAt: SUBMITTED_AT,
+      });
+      // 门面读到的是 SUBMITTED_AT 那次提交：随后被驳回并重新提交
+      expect(
+        await store.rejectSubmitted("assignment-1", rejectionFor(SUBMITTED_AT)),
+      ).toBeDefined();
+      await store.submitVerdict("assignment-1", {
+        verdictKind: "refundRequester",
+        submittedBy: "operator-2",
+        submittedAt: RESUBMITTED_AT,
+      });
+      const before = await handle.ledger();
+      const entries = settlementEntries(newRecord("assignment-1"));
+
+      // 旧快照确认：expectedSubmittedAt 与库里不一致，整体不写
+      const stale = await store.confirmWithEntries(
+        "assignment-1",
+        confirmFor(SUBMITTED_AT),
+        entries,
+        // 全退裁决本该带的败诉事件：确认失败时同样不落
+        { workerId: "worker-1", assignmentId: "assignment-1", at: CONFIRMED_AT },
+      );
+      expect(stale).toBeUndefined();
+      expect(await handle.ledger()).toEqual(before);
+      expect(await store.lossEventsForWorker("worker-1")).toEqual([]);
+      const pending = await store.get("assignment-1");
+      expect(pending?.confirmedAt).toBeUndefined();
+      expect(pending?.resolvedAt).toBeUndefined();
+      expect(pending?.submittedAt).toEqual(RESUBMITTED_AT);
+
+      // 同一张单按新提交时刻确认：照常成功、记账
+      const next = await store.confirmWithEntries(
+        "assignment-1",
+        confirmFor(RESUBMITTED_AT),
+        entries,
+        { workerId: "worker-1", assignmentId: "assignment-1", at: CONFIRMED_AT },
+      );
+      expect(next?.confirmedAt).toEqual(CONFIRMED_AT);
+      expect(next?.submittedBy).toBe("operator-2");
+      expect(await handle.ledger()).toHaveLength(before.length + entries.length);
+      expect(await store.lossEventsForWorker("worker-1")).toEqual([
+        { workerId: "worker-1", assignmentId: "assignment-1", at: CONFIRMED_AT },
+      ]);
+    });
+
     it("confirmWithEntries：提交人缺失的记录（对应 PG 的 submitted_by 为 NULL）同样返回 undefined——四眼无从核对，按拒绝处理（#1608）", async () => {
       await store.create({
         ...newRecord("assignment-1"),
@@ -729,11 +1003,7 @@ export function disputeStoreContract(
 
       const next = await store.confirmWithEntries(
         "assignment-1",
-        {
-          confirmedBy: "operator-finance",
-          confirmedAt: CONFIRMED_AT,
-          resolvedAt: CONFIRMED_AT,
-        },
+        confirmFor(SUBMITTED_AT),
         entries,
       );
 
@@ -756,11 +1026,7 @@ export function disputeStoreContract(
       });
       const before = await handle.ledger();
       const entries = settlementEntries(newRecord("assignment-1"));
-      const confirm = {
-        confirmedBy: "operator-finance",
-        confirmedAt: CONFIRMED_AT,
-        resolvedAt: CONFIRMED_AT,
-      };
+      const confirm = confirmFor(SUBMITTED_AT);
 
       const results = await Promise.allSettled([
         store.confirmWithEntries("assignment-1", confirm, entries),
@@ -793,11 +1059,7 @@ export function disputeStoreContract(
 
       const next = await store.confirmWithEntries(
         "assignment-1",
-        {
-          confirmedBy: "operator-finance",
-          confirmedAt: CONFIRMED_AT,
-          resolvedAt: CONFIRMED_AT,
-        },
+        confirmFor(SUBMITTED_AT),
         settlementEntries(newRecord("assignment-1")),
         lossEvent,
       );
@@ -808,11 +1070,7 @@ export function disputeStoreContract(
       expect(
         await store.confirmWithEntries(
           "assignment-1",
-          {
-            confirmedBy: "operator-finance",
-            confirmedAt: CONFIRMED_AT,
-            resolvedAt: CONFIRMED_AT,
-          },
+          confirmFor(SUBMITTED_AT),
           [],
           lossEvent,
         ),
@@ -830,11 +1088,7 @@ export function disputeStoreContract(
       });
       await store.confirmWithEntries(
         "assignment-1",
-        {
-          confirmedBy: "operator-finance",
-          confirmedAt: CONFIRMED_AT,
-          resolvedAt: CONFIRMED_AT,
-        },
+        confirmFor(SUBMITTED_AT),
         settlementEntries(newRecord("assignment-1")),
       );
       expect(await store.lossEventsForWorker("worker-1")).toEqual([]);
@@ -843,11 +1097,7 @@ export function disputeStoreContract(
     it("并发两次 confirmWithEntries 各带 lossEvent：恰好一条败诉事件（#437 验收标准 1）", async () => {
       await submitRefundVerdict("assignment-1");
       const entries = settlementEntries(newRecord("assignment-1"));
-      const confirm = {
-        confirmedBy: "operator-finance",
-        confirmedAt: CONFIRMED_AT,
-        resolvedAt: CONFIRMED_AT,
-      };
+      const confirm = confirmFor(SUBMITTED_AT);
 
       const results = await Promise.allSettled([
         store.confirmWithEntries("assignment-1", confirm, entries, lossEvent),
@@ -863,11 +1113,7 @@ export function disputeStoreContract(
       await submitRefundVerdict("assignment-1");
       await store.confirmWithEntries(
         "assignment-1",
-        {
-          confirmedBy: "operator-finance",
-          confirmedAt: CONFIRMED_AT,
-          resolvedAt: CONFIRMED_AT,
-        },
+        confirmFor(SUBMITTED_AT),
         settlementEntries(newRecord("assignment-1")),
         lossEvent,
       );
@@ -882,11 +1128,7 @@ export function disputeStoreContract(
         await submitRefundVerdict(assignmentId);
         await store.confirmWithEntries(
           assignmentId,
-          {
-            confirmedBy: "operator-finance",
-            confirmedAt: CONFIRMED_AT,
-            resolvedAt: CONFIRMED_AT,
-          },
+          confirmFor(SUBMITTED_AT),
           settlementEntries(newRecord(assignmentId)),
           { workerId: "worker-1", assignmentId, at: CONFIRMED_AT },
         );

@@ -602,9 +602,12 @@ disputeStoreContract("InMemoryDisputeStore", async () => {
       return { ...moved };
     },
   };
+  const store = new InMemoryDisputeStore(repoStub);
   return {
-    store: new InMemoryDisputeStore(repoStub),
+    store,
     ledger: () => repo.listLedgerEntries(),
+    // 驳回留痕读内存里那只插入数组（#433 决定只存不显示，port 上没有读）
+    verdictRejections: async () => store.allVerdictRejections(),
     reset: async () => {
       assignments.clear();
       seedAssignment("assignment-1", "disputed");
@@ -1686,6 +1689,182 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     const error = await rejectionOf(guarded.confirmVerdict("operator-1", assignmentId));
     expect(error).toBeInstanceOf(DisputeSelfConfirmationError);
     expect(reads).toBe(0);
+  });
+
+  // ---- 驳回待确认的资金类裁决（#2395，#433 决定 A 的四眼原则）----
+
+  it("另一位财务驳回待确认的资金类裁决：回到未裁决、可以重新提交；账本、败诉事件都不变（#2395 验收标准 1）", async () => {
+    const { disputes, repo, store, assignmentId } = await disputedCtx();
+    await disputes.submitMoneyVerdict("operator-1", assignmentId, {
+      kind: "payWorker" as const,
+    });
+    const ledgerAfterSubmit = await repo.listLedgerEntries();
+
+    const rejected = await disputes.rejectVerdict(
+      "operator-finance",
+      assignmentId,
+    );
+    expect(rejected.verdictKind).toBeUndefined();
+    expect(rejected.workerBps).toBeUndefined();
+    expect(rejected.submittedBy).toBeUndefined();
+    expect(rejected.submittedAt).toBeUndefined();
+    // 确认与 Rework 留痕本来就没设，驳回不补写
+    expect(rejected.confirmedAt).toBeUndefined();
+    expect(rejected.reworkOrderedAt).toBeUndefined();
+    expect(await store.get(assignmentId)).toEqual(rejected);
+    expect(await repo.listLedgerEntries()).toEqual(ledgerAfterSubmit);
+    expect(await store.lossEventsForWorker("w1")).toEqual([]);
+
+    // 回到未裁决：换一个人重新提交资金类裁决成功
+    const resubmitted = await disputes.submitMoneyVerdict("operator-2", assignmentId, {
+      kind: "split" as const,
+      workerBps: 7_000,
+    });
+    expect(resubmitted.verdictKind).toBe("split");
+    expect(resubmitted.submittedBy).toBe("operator-2");
+  });
+
+  it("驳回留痕只存不显示：被驳回的那次提交连同驳回人进了只插入的留痕表，反复驳回各占一行（#2395 验收标准 1）", async () => {
+    const { disputes, store, clock, assignmentId } = await disputedCtx();
+    await disputes.submitMoneyVerdict("operator-1", assignmentId, {
+      kind: "refundRequester" as const,
+    });
+    await disputes.rejectVerdict("operator-finance", assignmentId);
+    clock.advance(60_000);
+    await disputes.submitMoneyVerdict("operator-2", assignmentId, {
+      kind: "payWorker" as const,
+    });
+    await disputes.rejectVerdict("operator-1", assignmentId);
+
+    const rejections = store.allVerdictRejections();
+    expect(rejections).toHaveLength(2);
+    expect(rejections[0]).toMatchObject({
+      assignmentId,
+      verdictKind: "refundRequester",
+      submittedBy: "operator-1",
+      rejectedBy: "operator-finance",
+    });
+    expect(rejections[1]).toMatchObject({
+      assignmentId,
+      verdictKind: "payWorker",
+      submittedBy: "operator-2",
+      rejectedBy: "operator-1",
+    });
+  });
+
+  it("提交人本人驳回自己的提交：抛 DisputeSelfConfirmationError（不是 DisputeStateError），记录与账本不变（#2395 验收标准 2）", async () => {
+    const { disputes, repo, store, assignmentId } = await disputedCtx();
+    const submitted = await disputes.submitMoneyVerdict("operator-1", assignmentId, {
+      kind: "payWorker" as const,
+    });
+    const ledgerBefore = await repo.listLedgerEntries();
+
+    const error = await rejectionOf(
+      disputes.rejectVerdict("operator-1", assignmentId),
+    );
+    expect(error).toBeInstanceOf(DisputeSelfConfirmationError);
+    expect(error.name).toBe("DisputeSelfConfirmationError");
+    expect(error).not.toBeInstanceOf(DisputeStateError);
+    expect(await store.get(assignmentId)).toEqual(submitted);
+    expect(await repo.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(store.allVerdictRejections()).toEqual([]);
+  });
+
+  it("没有 Dispute、未提交裁决、已确认的裁决驳回：抛 DisputeStateError，留痕表与账本什么都不写（#2395 验收标准 2）", async () => {
+    const { disputes, repo, store, assignmentId } = await disputedCtx();
+    const ledgerAfterPublish = await repo.listLedgerEntries();
+
+    // 还没有 Dispute 记录（raiseDispute 只推进 Assignment）
+    await expect(
+      disputes.rejectVerdict("operator-finance", assignmentId),
+    ).rejects.toThrow(DisputeStateError);
+    // 有记录但没提交裁决
+    await disputes.ensure(assignmentId);
+    await expect(
+      disputes.rejectVerdict("operator-finance", assignmentId),
+    ).rejects.toThrow(DisputeStateError);
+    // 已确认（终局）
+    await disputes.submitMoneyVerdict("operator-1", assignmentId, {
+      kind: "payWorker" as const,
+    });
+    await disputes.confirmVerdict("operator-finance", assignmentId);
+    const afterConfirm = await repo.listLedgerEntries();
+    await expect(
+      disputes.rejectVerdict("operator-2", assignmentId),
+    ).rejects.toThrow(DisputeStateError);
+    const record = await disputes.get(assignmentId);
+    assertDefined(record);
+    expect(record.verdictKind).toBe("payWorker");
+    expect(record.confirmedBy).toBe("operator-finance");
+    expect(store.allVerdictRejections()).toEqual([]);
+    // 全程只有确认那次写账
+    expect(await repo.listLedgerEntries()).toEqual(afterConfirm);
+    expect(afterConfirm).toHaveLength(ledgerAfterPublish.length + 1);
+  });
+
+  it("Rework 裁决不可驳回：照旧抛 DisputeStateError 而不是 DisputeSelfConfirmationError，留痕表与账本不变（#2395）", async () => {
+    const { disputes, repo, store, clock, assignmentId } = await disputedCtx();
+    // Dispute 记录是惰性建的：先 ensure 一条，再照 #1608 的做法走存储
+    // 直接提交 Rework（门面还不能提交 Rework，#423）
+    await disputes.ensure(assignmentId);
+    await store.submitVerdict(assignmentId, {
+      verdictKind: "rework",
+      submittedBy: "operator-1",
+      submittedAt: clock.now(),
+    });
+    const ledgerBefore = await repo.listLedgerEntries();
+
+    const error = await rejectionOf(
+      disputes.rejectVerdict("operator-1", assignmentId),
+    );
+    expect(error).toBeInstanceOf(DisputeStateError);
+    expect(error).not.toBeInstanceOf(DisputeSelfConfirmationError);
+    const record = await store.get(assignmentId);
+    expect(record?.verdictKind).toBe("rework");
+    expect(store.allVerdictRejections()).toEqual([]);
+    expect(await repo.listLedgerEntries()).toEqual(ledgerBefore);
+  });
+
+  it("confirmVerdict 按读到的提交记账（#2395 验收标准 3）：读到之后被驳回并重新提交，传旧提交时刻的确认抛 DisputeStateError、账本与败诉事件不写；传当前提交时刻的确认照常成功", async () => {
+    const { disputes, repo, store, clock, assignmentId } = await disputedCtx();
+    await disputes.submitMoneyVerdict("operator-1", assignmentId, {
+      kind: "refundRequester" as const,
+    });
+    const read = await store.get(assignmentId);
+    assertDefined(read);
+    const readSubmittedAt = read.submittedAt;
+    assertDefined(readSubmittedAt);
+    // 读之后：另一位财务驳回、Operator 重新提交（时刻已走）
+    await disputes.rejectVerdict("operator-finance", assignmentId);
+    clock.advance(60_000);
+    await disputes.submitMoneyVerdict("operator-2", assignmentId, {
+      kind: "refundRequester" as const,
+    });
+    const ledgerBefore = await repo.listLedgerEntries();
+
+    const error = await rejectionOf(
+      disputes.confirmVerdict("operator-finance", assignmentId, readSubmittedAt),
+    );
+    expect(error).toBeInstanceOf(DisputeStateError);
+    expect(error).not.toBeInstanceOf(DisputeSelfConfirmationError);
+    expect(await repo.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await store.lossEventsForWorker("w1")).toEqual([]);
+    const pending = await store.get(assignmentId);
+    expect(pending?.confirmedAt).toBeUndefined();
+    expect(pending?.resolvedAt).toBeUndefined();
+    expect(pending?.submittedAt).toEqual(clock.now());
+
+    // 传入当前提交时刻：照常确认、记账
+    const confirmed = await disputes.confirmVerdict(
+      "operator-finance",
+      assignmentId,
+      clock.now(),
+    );
+    expect(confirmed.confirmedBy).toBe("operator-finance");
+    expect(confirmed.submittedBy).toBe("operator-2");
+    expect(await repo.listLedgerEntries()).toHaveLength(
+      ledgerBefore.length + 1,
+    );
   });
 
   it("没有 Dispute 记录就确认：抛 DisputeStateError，不记账", async () => {

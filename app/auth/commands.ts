@@ -121,15 +121,17 @@
 //   删除，Operator 只能经质保期 Dispute 的提交与另一位财务的确认退款；core 抛的错（WarrantyClaimAccessError、描述校验错）
 //   照 raiseDispute 的先例原样抛出，不在这层转 403——Assignment / Claim
 //   级的当事人判断在 core。
-// - Dispute 的四个命令（#424 资金类两个，#548 Rework 一个，#549 Requester
-//   交终裁一个）走第五个参数 disputes（服务端从 getServerDisputes() 拿）：
-//   submitDisputeVerdict 与 orderDisputeRework 两种 Operator 权限都能调
-//   （#22 决定 2A），confirmDisputeVerdict 只有财务权限能调
-//   （denyIfNotFinance），escalateDispute 只有 Requester 能调（返工提交
-//   证据后交 Operator 终裁）；不传时一律 403。core 抛的错
+// - Dispute 的五个命令（#424 资金类两个，#548 Rework 一个，#549 Requester
+//   交终裁一个，#2395 驳回一个）走第五个参数 disputes（服务端从
+//   getServerDisputes() 拿）：submitDisputeVerdict 与 orderDisputeRework
+//   两种 Operator 权限都能调（#22 决定 2A），confirmDisputeVerdict 与
+//   rejectDisputeVerdict 只有财务权限能调（denyIfNotFinance；驳回与确认
+//   同一条四眼规则——提交人本人不能驳回自己的提交），escalateDispute
+//   只有 Requester 能调（返工提交证据后交 Operator 终裁）；不传时一律
+//   403。core 抛的错
 //   （DisputeVerdictError、DisputeStateError，以及四眼原则的
-//   DisputeSelfConfirmationError——提交人本人确认自己的资金类裁决，
-//   #1512 / #1608）同样原样抛出。
+//   DisputeSelfConfirmationError——提交人本人确认或驳回自己的资金类
+//   裁决，#1512 / #1608 / #2395）同样原样抛出。
 //   getJob 也读 disputes 做地址裁剪（#426）：Dispute 结案
 //   （resolvedAt 已设）后本单 Worker 只剩 Suburb 和城市；不传时
 //   不查记录，行为与接之前一致。getJobContact 则必须传 disputes
@@ -603,8 +605,26 @@ export interface Commands {
    * 权限）和其他角色 403。四眼原则（#1512，#1608）：确认人不能是提交
    * 这份裁决的人本人，同一个 finance 先提交再确认时 core 抛
    * DisputeSelfConfirmationError、原样抛出，账本与记录都不变。
+   *
+   * expectedSubmittedAt（#2395，可选）：调用方读到的提交时刻。页面按
+   * 读到的提交展示后用户据此确认的，把它带回来透传给 core——读到之后
+   * 裁决被驳回并重新提交时，确认抛 DisputeStateError、不写账本（防
+   * 页面过期，见安全与部署约定）；不传时 core 按自己读到的提交记账。
    */
-  confirmDisputeVerdict(assignmentId: string): Promise<DisputeRecord>;
+  confirmDisputeVerdict(
+    assignmentId: string,
+    expectedSubmittedAt?: Date,
+  ): Promise<DisputeRecord>;
+  /**
+   * 财务 Operator 驳回待确认的资金类裁决（#2395，#433 决定 A 的四眼
+   * 原则）：驳回后 Dispute 回到未裁决、可以重新提交，被驳回的那次提交
+   * 连同驳回动作留痕（只存不显示），账本、败诉事件、Bad-faith 标记都
+   * 不变。普通运营（含未设权限）和其他角色 403；驳回人不能是提交人
+   * 本人（与确认同一条四眼规则），core 抛 DisputeSelfConfirmationError、
+   * 原样抛出。没有 Dispute、未提交裁决、已确认的裁决驳回时 core 抛
+   * DisputeStateError、什么都不写。
+   */
+  rejectDisputeVerdict(assignmentId: string): Promise<DisputeRecord>;
   /** Requester 注册 Organization，创建者自动成为管理员（ADR 0007）。 */
   registerOrganization(input: OrganizationRegisterInput): Promise<Organization>;
   /** 管理员按手机号把已注册的 requester 直接加为 Member。 */
@@ -1974,13 +1994,27 @@ export function commandsFor(
     async orderDisputeRework(assignmentId) {
       return orderDisputeRework(assignmentId);
     },
-    async confirmDisputeVerdict(assignmentId) {
+    async confirmDisputeVerdict(assignmentId, expectedSubmittedAt) {
       // 只有财务能确认（#22 决定 2A）：确认即写账本，归财务（ADR 0006）；
       // 先挡角色 / 权限，再看 disputes 有没有接，最后进 core。四眼原则
       // （#1512，#1608：确认人不能是提交人）在 core 的门面和存储层自己
-      // 判断，这层不读记录、不重复检查。
+      // 判断，这层不读记录、不重复检查。expectedSubmittedAt 透传给 core
+      //（#2395）：按调用方读到的提交记账，读之后被驳回并重新提交的旧
+      // 页面确认不了。
       denyIfNotFinance();
-      return denyIfNoDisputes().confirmVerdict(user.id, assignmentId);
+      return denyIfNoDisputes().confirmVerdict(
+        user.id,
+        assignmentId,
+        expectedSubmittedAt,
+      );
+    },
+    async rejectDisputeVerdict(assignmentId) {
+      // 只有财务能驳回（#2395，与确认同一条 ADR 0006：动裁决留痕的四眼
+      // 决定归财务）；先挡角色 / 权限，再看 disputes 有没有接，最后进
+      // core。四眼原则（驳回人不能是提交人本人）在 core 的门面和存储层
+      // 自己判断，这层不读记录、不重复检查。
+      denyIfNotFinance();
+      return denyIfNoDisputes().rejectVerdict(user.id, assignmentId);
     },
     async runPayout() {
       denyIfNotFinance();

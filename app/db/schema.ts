@@ -618,6 +618,57 @@ export const disputes = pgTable(
 );
 
 /**
+ * 被驳回的裁决提交留痕（#2395，GLOSSARY「Dispute」）：另一位财务权限的
+ * Operator 驳回待确认的资金类裁决时，把被驳回的那次提交（种类、拆分
+ * 比例、提交人、提交时刻）连同驳回人、驳回时刻原样写进来，再清空
+ * disputes 表上的 submit 四列——两步在驳回的同一个事务里，这份表是那次
+ * 提交唯一的留痕去处。一个 Dispute 可以反复「驳回 → 重新提交 → 再驳回」
+ *（assignment_id 不是主键），表只插入不回改（只插入触发器在迁移 0088
+ * 里手写，写法同 bad_faith_flag_events 的 0057）。#433 决定：留痕只存
+ * 不显示，core 端口上没有读，页面读不到。
+ */
+export const disputeVerdictRejections = pgTable(
+  "dispute_verdict_rejections",
+  {
+    seq: bigserial("seq", { mode: "number" }).primaryKey(),
+    assignmentId: text("assignment_id")
+      .notNull()
+      .references(() => assignments.id),
+    verdictKind: text("verdict_kind").$type<DisputeVerdictKind>().notNull(),
+    /** 拆分比例（基点，1–9999）；只有 verdict_kind = 'split' 时非空。 */
+    workerBps: integer("worker_bps"),
+    submittedBy: text("submitted_by").notNull(),
+    submittedAt: timestamp("submitted_at", {
+      withTimezone: true,
+      mode: "date",
+    }).notNull(),
+    rejectedBy: text("rejected_by").notNull(),
+    rejectedAt: timestamp("rejected_at", {
+      withTimezone: true,
+      mode: "date",
+    }).notNull(),
+  },
+  (table) => [
+    // 按 Assignment 读一个 Dispute 的驳回历史并按发生顺序。
+    index("dispute_verdict_rejections_assignment_id_seq_idx").on(
+      table.assignmentId,
+      table.seq,
+    ),
+    // 存储层兜底（#216）：只认四种裁决，worker_bps 与提交时的口径一致
+    //（parseWorkerBps 的 1–9999，NULL = 非 split 裁决），防绕过 core
+    // 直接写库。
+    check(
+      "dispute_verdict_rejections_verdict_kind_check",
+      sql`${table.verdictKind} in ('payWorker', 'refundRequester', 'split', 'rework')`,
+    ),
+    check(
+      "dispute_verdict_rejections_worker_bps_check",
+      sql`${table.workerBps} is null or ${table.workerBps} between 1 and 9999`,
+    ),
+  ],
+);
+
+/**
  * Dispute 败诉事件（#437，GLOSSARY「Reliability」）：裁决全退 Requester
  * 确认时给 Worker 记一条，与确认留痕在同一个事务里写入；扣分权重由
  * #19 的 Reliability 计算读取。Dispute 没有独立 id，assignment_id 就是

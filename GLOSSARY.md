@@ -140,7 +140,7 @@ _Avoid_: 返修（返修指 Warranty Claim）、Redo
 _Avoid_: Complaint、售后
 
 **Dispute**:
-Requester 和 Worker 对验收或质保有分歧、提交 Operator 裁决的事项；Acceptance 阶段的 Dispute 按 Assignment 记录，每个 Assignment 至多一次，质保期 Dispute 按 Warranty Claim 记录，每个 Claim 至多一次；裁决可以是全付 Worker、全退 Requester、按比例拆分或要求 Rework，裁决为终局。资金类裁决（全付、全退、拆分）提交后由另一位财务权限的 Operator 确认才生效并写账本，提交人本人不能确认自己提交的裁决（四眼原则）。以资金类裁决（全付、全退、拆分）结案的 Assignment 不进入质保期，也不由 Guarantee 赔付；裁决为 Rework 的，返工经 Acceptance 后照常进入质保期。
+Requester 和 Worker 对验收或质保有分歧、提交 Operator 裁决的事项；Acceptance 阶段的 Dispute 按 Assignment 记录，每个 Assignment 至多一次，质保期 Dispute 按 Warranty Claim 记录，每个 Claim 至多一次；裁决可以是全付 Worker、全退 Requester、按比例拆分或要求 Rework，裁决为终局。资金类裁决（全付、全退、拆分）提交后由另一位财务权限的 Operator 确认才生效并写账本，提交人本人不能确认自己提交的裁决（四眼原则）；确认之前，另一位财务权限的 Operator 也可以驳回待确认的裁决，驳回后回到未裁决、可以重新提交，驳回留审计记录，「裁决为终局」指确认生效之后。以资金类裁决（全付、全退、拆分）结案的 Assignment 不进入质保期，也不由 Guarantee 赔付；裁决为 Rework 的，返工经 Acceptance 后照常进入质保期。
 _Avoid_: 投诉、Complaint、Claim
 
 **Bad-faith Flag**:
