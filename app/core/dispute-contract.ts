@@ -573,11 +573,7 @@ export function disputeStoreContract(
       });
       const confirmed = await store.confirmWithEntries(
         "assignment-2",
-        {
-          confirmedBy: "operator-finance",
-          confirmedAt: CONFIRMED_AT,
-          resolvedAt: CONFIRMED_AT,
-        },
+        confirmFor(RESUBMITTED_AT),
         settlementEntries(newRecord("assignment-2")),
       );
       expect(confirmed?.confirmedAt).toEqual(CONFIRMED_AT);
