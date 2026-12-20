@@ -138,6 +138,40 @@ async function checkedInWithPendingVariationTopUp(
   };
 }
 
+/**
+ * 网关取消一律抛错时跑 fn（#2348 review）：「拒绝 / 提交凭证后 Top-up
+ * 仍 pending」的前提这样造，不依赖 #2341 另一张子票（拒绝 / 提交凭证
+ * 时就作废待补付）是否已合并——那张合并后取消失败照样留 pending。告警
+ * 用 console.error spy 吞掉；fn 结束后两个 spy 都 restore。
+ */
+async function withGatewayCancelFailing<T>(
+  payments: FakePaymentGateway,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const cancelSpy = vi
+    .spyOn(payments, "cancelPaymentIntent")
+    .mockRejectedValue(new Error("boom"));
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    return await fn();
+  } finally {
+    cancelSpy.mockRestore();
+    error.mockRestore();
+  }
+}
+
+/** 规则跑之前显式断言：Top-up 仍 pending、PI 仍未取消（#2348 review）。 */
+async function expectTopUpStillPending(
+  repo: InMemoryRepository,
+  payments: FakePaymentGateway,
+  seed: { topUpId: string; paymentIntentId: string },
+): Promise<void> {
+  expect((await repo.getTopUp(seed.topUpId))?.status).toBe("pending");
+  expect((await payments.getPaymentIntent(seed.paymentIntentId)).status).toBe(
+    "requires_payment_method",
+  );
+}
+
 describe("topUpVoidRule（advanceToNow 注入 dueRules）", () => {
   it("Job 被 Grab 后：待补付转 void，网关 PI 取消，Worker 看到的价格仍是旧价", async () => {
     const { clock, repo, payments, marketplace } = await setup();
@@ -315,7 +349,10 @@ describe("topUpVoidRule（advanceToNow 注入 dueRules）", () => {
       "r2",
       "w2",
     );
-    await marketplace.rejectVariation("r2", variation.assignmentId);
+    await withGatewayCancelFailing(payments, () =>
+      marketplace.rejectVariation("r2", variation.assignmentId),
+    );
+    await expectTopUpStillPending(repo, payments, variation);
     const counted = countingProxy(repo);
     counted.reset();
 
@@ -569,10 +606,14 @@ describe("topUpVoidRule（advanceToNow 注入 dueRules）", () => {
       "w2",
     );
 
-    const rejected = await marketplace.rejectVariation("r1", seed.assignmentId);
+    const rejected = await withGatewayCancelFailing(payments, () =>
+      marketplace.rejectVariation("r1", seed.assignmentId),
+    );
     // 手动拒绝不改 Assignment 状态：只把那条 Variation 改 rejected
     expect(rejected.status).toBe("checkedIn");
     expect(rejected.variations[0]?.status).toBe("rejected");
+    // 规则跑之前待补付还在：作废只能来自规则
+    await expectTopUpStillPending(repo, payments, seed);
 
     await topUpVoidRule({ repo, payments })(clock.now());
 
@@ -598,10 +639,8 @@ describe("topUpVoidRule（advanceToNow 注入 dueRules）", () => {
     // 拨过 2 小时回应窗口（从提出时刻起算）：超时的 pending 视为拒绝，
     // 提交才被放行
     clock.set(new Date("2026-12-09T12:00:00.000Z"));
-    const submitted = await marketplace.submitCompletionEvidence(
-      "w1",
-      seed.assignmentId,
-      {
+    const submitted = await withGatewayCancelFailing(payments, () =>
+      marketplace.submitCompletionEvidence("w1", seed.assignmentId, {
         photos: [
           {
             data: new TextEncoder().encode("after-photo-1"),
@@ -613,10 +652,12 @@ describe("topUpVoidRule（advanceToNow 注入 dueRules）", () => {
           },
         ],
         note: { text: "Fridge moved.", lang: "en" },
-      },
+      }),
     );
     expect(submitted.status).toBe("evidenceSubmitted");
     expect(submitted.variations[0]?.status).toBe("rejected");
+    // 规则跑之前待补付还在：作废只能来自规则
+    await expectTopUpStillPending(repo, payments, seed);
 
     await topUpVoidRule({ repo, payments })(clock.now());
 
@@ -658,7 +699,10 @@ describe("topUpVoidRule（advanceToNow 注入 dueRules）", () => {
   it("Variation 被拒后待补付被作废、钱才到账：confirmVariationTopUp 全额退回，Variation 保持 rejected、账本不变、不发批准通知（#2348）", async () => {
     const { clock, repo, payments, marketplace, notifier } = await setup();
     const seed = await checkedInWithPendingVariationTopUp(marketplace, clock);
-    await marketplace.rejectVariation("r1", seed.assignmentId);
+    await withGatewayCancelFailing(payments, () =>
+      marketplace.rejectVariation("r1", seed.assignmentId),
+    );
+    await expectTopUpStillPending(repo, payments, seed);
     await topUpVoidRule({ repo, payments })(clock.now());
     expect((await repo.getTopUp(seed.topUpId))?.status).toBe("void");
     const ledgerBefore = await marketplace.getLedger();
