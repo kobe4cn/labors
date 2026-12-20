@@ -83,7 +83,11 @@ import { PostgresTranslationCache } from "./postgres-translation-cache";
 import { PostgresWarrantyClaimStore } from "./postgres-warranty-claim-store";
 import { PostgresDisputeStore } from "./postgres-dispute-store";
 import { PostgresNotifier } from "./postgres-notifier";
-import { DisputeAlreadyExistsError, type DisputeRecord } from "../core/dispute";
+import {
+  DisputeAlreadyExistsError,
+  type DisputeRecord,
+  type DisputeVerdictRejection,
+} from "../core/dispute";
 import { disputeStoreContract } from "../core/dispute-contract";
 import { workerBanContract } from "../core/worker-ban-contract";
 import {
@@ -11203,6 +11207,30 @@ describePg("PostgresDisputeStore（#423）", () => {
     store,
     // confirmWithEntries 写下的账：用共享同一 pool 的仓库读。
     ledger: () => new PostgresRepository(pool).listLedgerEntries(),
+    // 驳回留痕只存不显示（#433 决定，port 上没有读）：契约用例直接 SQL
+    // 读表，可空列 NULL 读回时不带该键（对齐 recordFromRow）。
+    verdictRejections: async (): Promise<DisputeVerdictRejection[]> => {
+      const { rows } = await pool.query<{
+        assignment_id: string;
+        verdict_kind: DisputeVerdictRejection["verdictKind"];
+        worker_bps: number | null;
+        submitted_by: string;
+        submitted_at: Date;
+        rejected_by: string;
+        rejected_at: Date;
+      }>(
+        "SELECT assignment_id, verdict_kind, worker_bps, submitted_by, submitted_at, rejected_by, rejected_at FROM dispute_verdict_rejections ORDER BY seq",
+      );
+      return rows.map((row) => ({
+        assignmentId: row.assignment_id,
+        verdictKind: row.verdict_kind,
+        ...(row.worker_bps === null ? {} : { workerBps: row.worker_bps }),
+        submittedBy: row.submitted_by,
+        submittedAt: row.submitted_at,
+        rejectedBy: row.rejected_by,
+        rejectedAt: row.rejected_at,
+      }));
+    },
     reset: seedContractAssignments,
     // 契约用例没有发布 / Grab 流程，Assignment 行按 id 直接 SQL 读写
     setAssignmentStatus: async (id, status) => {
@@ -11273,7 +11301,7 @@ describePg("PostgresDisputeStore（#423）", () => {
         outcome = storeB
           .confirmWithEntries(
             "assignment-1",
-            { confirmedBy: "operator-1", confirmedAt: CONFIRMED_AT, resolvedAt: CONFIRMED_AT },
+            { confirmedBy: "operator-1", confirmedAt: CONFIRMED_AT, resolvedAt: CONFIRMED_AT, expectedSubmittedAt: DISPUTE_NOW },
             [entry],
           )
           .then(
@@ -11361,7 +11389,7 @@ describePg("PostgresDisputeStore（#423）", () => {
         outcome = storeB
           .confirmWithEntries(
             "assignment-1",
-            { confirmedBy: "operator-finance", confirmedAt: CONFIRMED_AT, resolvedAt: CONFIRMED_AT },
+            { confirmedBy: "operator-finance", confirmedAt: CONFIRMED_AT, resolvedAt: CONFIRMED_AT, expectedSubmittedAt: DISPUTE_NOW },
             [entry],
             { workerId: "worker-1", assignmentId: "assignment-1", at: CONFIRMED_AT },
           )
