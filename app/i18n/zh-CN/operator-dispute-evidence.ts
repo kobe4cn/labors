@@ -148,7 +148,7 @@ const zhCN: Record<keyof typeof enOperatorDisputeEvidence, string> = {
   "operator.disputeEvidence.confirm.rejectHint":
     "驳回后裁决回到未裁决，由运营重新提交；驳回不动钱。",
   "operator.disputeEvidence.confirm.invalidSubmittedAt":
-    "这次确认没有带上页面打开时记录的提交时刻，请刷新页面后重新确认。",
+    "这次操作没有带上页面打开时记录的提交时刻，请刷新页面后重试。",
   "operator.disputeEvidence.variationStatus.pending": "待批准",
   "operator.disputeEvidence.variationStatus.approved": "已批准",
   "operator.disputeEvidence.variationStatus.rejected": "已拒绝",

@@ -164,7 +164,7 @@ export default {
   "operator.disputeEvidence.confirm.rejectHint":
     "Rejecting returns the dispute to unruled so the operator can submit a new ruling. It does not move money.",
   "operator.disputeEvidence.confirm.invalidSubmittedAt":
-    "This confirmation did not include the submitted time recorded when the page loaded. Reload the page and confirm again.",
+    "This request did not include the submitted time recorded when the page loaded. Reload the page and try again.",
   "operator.disputeEvidence.variationStatus.pending": "Pending approval",
   "operator.disputeEvidence.variationStatus.approved": "Approved",
   "operator.disputeEvidence.variationStatus.rejected": "Rejected",

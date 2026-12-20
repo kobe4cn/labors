@@ -582,6 +582,9 @@ export async function action({ request, params }: Route.ActionArgs) {
         throw data(null, { status: 403 });
       }
       if (errorName === "DisputeStateError") {
+        // 409 后不自动刷新（#2408 上人已拍板选 A）：保留旧页面和冲突
+        // 提示，让财务先看清自己刚才对哪份裁决操作，再刷新处理新提交；
+        // 与提交裁决的 409 处理一致（同样返回 conflict，不刷新）。
         return data(
           { error: "conflict" } satisfies VerdictFormResult,
           { status: 409 },
@@ -597,8 +600,7 @@ export async function action({ request, params }: Route.ActionArgs) {
   // 错误映射照 confirm：命令层先 denyIfNotFinance（403 原样抛出）；
   // 驳回人是提交人本人时 core 抛 DisputeSelfConfirmationError → throw
   // 403；没有 Dispute、没提交过资金类裁决（含只下过 Rework）、已确认
-  // 或已被别人驳回时 core 抛 DisputeStateError → 409。驳回不带校验值：
-  // 可驳回的裁决在驳回时被原子清掉，不存在「驳回到另一笔」。
+  // 或已被别人驳回时 core 抛 DisputeStateError → 409。
   if (kind === "rejectVerdict") {
     // 带回页面读到的提交时刻（#2407，写法同 confirm）：页面打开后裁决
     // 被驳回并重新提交时，旧页面驳回不了自己没看到过的新裁决（core
@@ -631,6 +633,9 @@ export async function action({ request, params }: Route.ActionArgs) {
         throw data(null, { status: 403 });
       }
       if (errorName === "DisputeStateError") {
+        // 409 后不自动刷新（#2408 上人已拍板选 A）：保留旧页面和冲突
+        // 提示，让财务先看清自己刚才对哪份裁决操作，再刷新处理新提交；
+        // 与提交裁决的 409 处理一致（同样返回 conflict，不刷新）。
         return data(
           { error: "conflict" } satisfies VerdictFormResult,
           { status: 409 },
@@ -1199,8 +1204,8 @@ function ConfirmRuling({
         >
           {t(lang, "operator.disputeEvidence.confirm.submit")}
         </Button>
-        {/* 驳回不带校验值：可驳回的裁决在驳回时被原子清掉，不存在「驳
-            到另一笔」（防ABA靠存储层，见 core 的 rejectVerdict）。 */}
+        {/* 驳回带页面所见的 submittedAtIso（#2407）：读之后被驳回并重
+            新提交 → 409。 */}
         <Button
           type="button"
           variant="secondary"
