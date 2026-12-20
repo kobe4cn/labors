@@ -887,8 +887,9 @@ PaymentIntent 上、还在平台账户里，Requester 没收到。webhook 收到
 - **系统已经做了的**：失败的金额已从这个 PaymentIntent 的已退金额里扣
   回来（口径见下面「退款派发告警（#863）」的「已退金额」），同一
   PaymentIntent 之后的退款分录按加回来的余额封顶。**不会自动重新退**：
-  这条分录的 `gateway_refunds` / `gateway_refund_parts` 记录还在，派发
-  规则照旧跳过它（人的决定，#1996）。
+  这条分录的 `gateway_refunds` / `gateway_refund_parts` 记录还在，作废
+  前派发规则照旧跳过它（人的决定，#1996）；要让它重新派发，走下面
+  [「作废并重新派发」](#作废并重新派发)。
 - **字段**：`refundId` 是 Stripe 退款号，`origin=platform` 表示退款
   metadata 带 `ledgerEntryId`，是退款派发规则发出的；`origin=external`
   表示没带：Stripe 后台手工退款，或 `pf-refund:` / `topup-refund:` 幂等键
@@ -907,12 +908,47 @@ PaymentIntent 上、还在平台账户里，Requester 没收到。webhook 收到
 
   两张表都查不到的是 `origin=external`（没有分录可挂）。钱怎么补给
   Requester 由人决定，系统里没有入口。要让规则按原路径重发一条
-  `origin=platform` 的分录：等首次退款满 24 小时（Stripe 幂等键过期）后
-  删掉它的 `gateway_refunds` 记录，下一轮按原幂等键重新派发；在
-  `gateway_refund_parts` 里的（拆分路径）不要删，交负责人处理。
+  `origin=platform` 的分录：等首次退款满 24 小时（Stripe 幂等键过期）
+  后，在登记页对该分录点「作废并重新派发」，下一轮按原幂等键重新派发；
+  在 `gateway_refund_parts` 里的（拆分路径）也走同一个入口。前提、后果
+  与会被拒的情况见下面
+  [「作废并重新派发」](#作废并重新派发)。
 - **前提**：Stripe 控制台里这个 webhook endpoint 必须订阅
   `refund.created`、`refund.updated`、`refund.failed` 三个事件，少订一个
   就收不到对应的退款状态，既不计入也不告警（见「已知对账缺口」）。
+
+#### 作废并重新派发
+
+failed / canceled 的退款不用删库行（人的决定，#2096 Q3：加作废标记、
+不删行）：财务 Operator 在登记页把这笔退款作废，分录回到待派发，退款
+派发规则下一轮按原路径重新退款。
+
+- **入口**：运营端这张 Job 详情页 → 点「登记网关外退款」进入的登记页
+  （`/operator/jobs/<jobId>/refunds`）→「失败的退款」区块 → 选中这笔
+  退款、点「作废并重新派发」、填原因。原路径的 `gateway_refunds` 和
+  拆分路径的 `gateway_refund_parts` 走同一个入口，不手写 SQL 删行。
+- **前提**：三个条件都满足才放行，少一个入口都会拒绝：
+  - 距退款发出满 24 小时（按记录的 `created_at` 到调用时刻现算，
+    #2276 Q2）——Stripe 幂等键 24 小时后失效，提前作废会让重新派发
+    拿回失败的旧退款号。
+  - 这笔退款最新的事件是 failed 或 canceled；succeeded、pending 的不是
+    失败，还没有任何退款事件的也拒。
+  - 退款号还在该分录的未作废退款里；已经作废过的不在「失败的退款」
+    区块里，选不到。
+- **操作后会发生什么**：那条退款行落上 `voided_at`（原路径是
+  `gateway_refunds` 的行，拆分路径是 `gateway_refund_parts` 的行），
+  并写一条作废记录进 `gateway_refund_voids`（谁、为什么、什么时候，
+  只增不改的审计表）；下一轮派发规则把这条分录当待派发，按原幂等键
+  重新退款，成功后落一条**新的**退款记录（新退款号，作废行不算数、
+  由未作废行的部分唯一索引放行）。
+- **会被拒：分录有退款差额记录**（`gateway_refund_shortfalls`，封顶后
+  的部分退款）：入口直接拒绝（`hasShortfall`），这不是入口坏了。差额是
+  终止状态，派发规则把有差额记录的分录当已处理，作废之后也不会重新
+  派发，放行只会让财务以为重新退款了、实际钱一直没退。这种分录不走
+  作废：差额按
+  [「告警 `refund capped`」](#告警-refund-capped) 的办法人工补退；从
+  备份恢复出的新库上「一分没退、只有差额」的分录补录命令也补不了、
+  列为未决项交负责人（见「恢复后的外部资金对账（事故切换）」）。
 
 ### 告警 `[ops-alert] refund-reconcile-mismatch`
 
@@ -1149,17 +1185,19 @@ Stripe，原路退回该 Job 的 PaymentIntent（ADR 0010）。七条 `refund �
 
 - **已退金额**分两条路径算：
   - 原路径：只算 `gateway_refunds` 里这个
-    PaymentIntent 的记录（`amount` 之和）。可退余额 = PaymentIntent 实收
+    PaymentIntent 的**未作废**记录（`voided_at IS NULL`，`amount` 之和）。
+    可退余额 = PaymentIntent 实收
     （`job_payments` 的 price + fee）− 已退金额 − 本轮前面分录刚退的；
     分录比余额多的只退余额。
   - 拆分路径：拆出来的每笔退款只写 `gateway_refund_parts`，
     不写 `gateway_refunds`。每个来源的可退余额 = 这笔来源的实收 − 已退
     （这个 PaymentIntent 在 `gateway_refunds` 与 `gateway_refund_parts`
-    两张表里的合计）− 本轮已退。
+    两张表里**未作废**记录的合计）− 本轮已退。
   - 两条路径的「已退」都再按 `gateway_refund_events`（webhook 收到的
     Stripe 退款事件，#2130）调整（#2129）：加上网关外退款（`origin` 为
-    `external`、没失败、退款号不在两张退款表的 `reference` 里），减去
-    两张表里已记录、后来失败或被取消的退款。失败的那笔回到可退余额，
+    `external`、没失败、退款号不在两张退款表未作废记录的 `reference`
+    里），减去
+    两张表里已记录（未作废的）、后来失败或被取消的退款。失败的那笔回到可退余额，
     但它那条分录**不会自动重发**，见 ops-alert 的
     [「告警 `[ops-alert] refund-failed`」](#告警-ops-alert-refund-failed)。
 - **分录有了记录就不再派发**：`gateway_refunds`（已退）每条分录最多一行
@@ -1291,7 +1329,7 @@ refund succeeded but record failed for entry <entryId> (job <jobId>, paymentInte
 
     入口会拒的情况和对应的处理：
 
-    1. 列表里选不到这条分录：它已有 `gateway_refunds` 或差额记录（有
+    1. 列表里选不到这条分录：它已有未作废的 `gateway_refunds` 或差额记录（有
        差额记录、确要补 part 的用上面的 SQL 手写，`refund-reconcile-mismatch`
        告警「第一步处理」和「已知对账缺口」第 1 条就是这么补）、或拆分
        路径已登满（不用再补）、或原路径分录上出现了 parts（脏数据，交
@@ -1361,8 +1399,8 @@ refund capped for entry <entryId> (job <jobId>, paymentIntent <paymentIntentId>)
 refund shortfall record failed for entry <entryId> (job <jobId>, paymentIntent <paymentIntentId>): <错误名>
 ```
 
-- **之后的行为**：不往外抛。下一轮这条分录已经在 `gateway_refunds` 里，
-  规则直接跳过，差额记录不会再补，也不会再告警——这一行日志是差额唯一的
+- **之后的行为**：不往外抛。下一轮这条分录已经有未作废的 `gateway_refunds`
+  记录，规则直接跳过，差额记录不会再补，也不会再告警——这一行日志是差额唯一的
   痕迹。
 - **字段**：entry、job、paymentIntent 和错误名。一分没退时差额记录写不成
   不走这一行：错误直接抛出，按 `refund dispatch failed` 告警，下一轮重试。
@@ -1453,8 +1491,9 @@ refund dispatch batch stalled for entry <entryId> (<n> entries this round): no e
   「`refund succeeded but record failed`」一节补记录；差额记录没写成的
   照「`refund shortfall record failed`」一节补差额；Stripe 拒绝或调用
   出错的照「`refund dispatch failed`」一节查原因。
-- **自动恢复**：分录进了 `gateway_refunds` / `gateway_refund_shortfalls`
-  （拆分路径的 parts 合计满额也算，见本节开头「分录有了记录就不再
+- **自动恢复**：分录有了未作废的 `gateway_refunds` 记录 /
+  `gateway_refund_shortfalls` 差额记录
+  （拆分路径的未作废 parts 合计满额也算，见本节开头「分录有了记录就不再
   派发」）就不再被上面的查询查出；下一轮只要有分录推进、或待派发分录
   取不满 50 条，告警自动消失，派发自动恢复，不用重启调度进程。
 - **`refund deferred`**：被挡分录常见的一条，两种文案含义不同：
@@ -1464,7 +1503,7 @@ refund dispatch batch stalled for entry <entryId> (<n> entries this round): no e
     refund deferred for entry <entryId> (paymentIntent <一个或多个 PaymentIntent id，逗号分隔>): entry already has refund parts, waiting for manual handling
     ```
 
-    这条分录已有 `gateway_refund_parts`（拆分路径落下的），但按「路径按
+    这条分录已有未作废的 `gateway_refund_parts`（拆分路径落下的），但按「路径按
     分录定」（见本节开头）本轮判到了原路径上。正常数据走不到这一支，是
     防御分支：改走原路径会把幂等键从「分录 id:PaymentIntent id」变回
     分录 id，网关侧会把同一条分录再退一次，所以规则整条跳过——不调
@@ -1497,7 +1536,7 @@ refund dispatch batch stalled for entry <entryId> (<n> entries this round): no e
   2. 否则合计里恰好有一笔金额相等的网关外退款时，用它的退款号——
      条件是状态 succeeded / pending、没带分录 id（不是规则退的那笔）、
      挂在本 PaymentIntent 上、金额等于这次要退的（封顶后）金额、退款号
-     不是已有落库记录的 reference（含 #2093 手工登记过的、本轮更前面的
+     不是已有未作废落库记录的 reference（作废行不算；含 #2093 手工登记过的、本轮更前面的
      分录刚用掉的）、也没有作为网关外退款事件（`gateway_refund_events`
      origin=external）落过库——状态有效的已计入账上已退，不可能是凑出
      这次要退的那笔钱；已 failed 的取了会被当失败的落库退款减掉。两种
@@ -1553,7 +1592,7 @@ refund dispatch batch stalled for entry <entryId> (<n> entries this round): no e
      下面的办法手工补记录。这时分录已经有差额记录，运营端「登记网关外
      退款」入口不收（待登记列表只列 `gateway_refunds`、
      `gateway_refund_parts`、`gateway_refund_shortfalls` 三张表都还没有
-     记录的分录），只能直接写库：整单退的补 `gateway_refunds`，`amount`
+     记录的分录——前两张按未作废行算，作废行不算），只能直接写库：整单退的补 `gateway_refunds`，`amount`
      （单位是分）和 `reference` 照 Stripe 上那笔退款填，`payment_intent_id`
      填告警的 `sourcePaymentIntentId`（原路径和 `paymentIntentId` 相同）：
 
@@ -1665,9 +1704,10 @@ canceled 的 `refund.updated`），把状态写进 `gateway_refund_events`，已
   分录）。
 - **处理**：由人决定怎么补退，系统里没有入口（登记入口只收已成功的
   退款，`refund.failed` 暂不支持，见 #2096）。要让规则重发这条
-  分录，删掉它的 `gateway_refunds` 记录，下一轮会按原幂等键重新派发；
-  幂等键还在 24 小时有效期内时重放拿回的还是原来那一笔，所以要等首次
-  退款满 24 小时之后再删。
+  分录，等首次退款满 24 小时——幂等键还在 24 小时有效期内时重放拿回
+  的还是原来那一笔——之后在登记页对该分录点「作废并重新派发」，下一
+  轮会按原幂等键重新派发；不删 `gateway_refunds` 行，前提与后果见
+  [「作废并重新派发」](#作废并重新派发)。
 
 ## 地址补全配置（#441、#1358、#1360）
 
@@ -2422,6 +2462,14 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
   deleted"，实例会重启）；用原 identifier 恢复出的新库沿用原主机名，
   `DATABASE_URL` 的主机部分不用改。也正因为这样，新库一变成 available，
   还在跑的服务就会直接写进去——事故切换必须**先停写**再改名和恢复。
+- **恢复点早于最新迁移时，先对新库跑迁移再核对 / 补录**：恢复出的库是
+  备份时刻的表结构。恢复点早于 0085 / 0086（`gateway_refund_voids` 表、
+  `gateway_refunds` / `gateway_refund_parts` 的 `voided_at` 列，#2342、
+  #2343）的备份没有它们，restore-check 的待派发退款一节和退款补录命令
+  一上来就报 SQL 错误（列或表不存在）。先照部署工作流第 5 步同款的一
+  次性迁移任务（`node build/scheduler/migrate-cli.js`）对新库跑一遍
+  迁移：事故切换恢复出的新库沿用原主机名，任务定义里的连接串不用改；
+  演练库 endpoint 不同，连接串要指到演练库。
 - **连接：一次性任务跑 `db:restore-check`（#1803）**：RDS 安全组只放行
   ECS 任务，infra 里没有堡垒机，镜像里也没有 psql，人连不上库；ECS Exec
   只用于建运营账号（见上文「创建第一个运营账号（#1710）」的
@@ -2528,7 +2576,9 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
    `--storage-type` 默认 gp3，不一定和源库相同，不一致的项在事故切换第
    4 步要显式带上，
    发现了就在 #1755 回帖里写明。
-2. 按上面「连接」的 run-task 示例跑 `db:restore-check` 核对，步骤与比对
+2. 恢复点早于最新迁移时，先对新库跑一遍迁移再核对（原因与办法见上面
+   「恢复前先知道的几件事」）。然后按上面「连接」的 run-task 示例跑
+   `db:restore-check` 核对，步骤与比对
    方法见下面「恢复后核对清单」；「新库」是演练库，「旧库」是生产库。
    新库那一次的 `--host` 填演练库的 endpoint（`aws rds describe-db-instances --db-instance-identifier <project>-<environment>-db-drill --query 'DBInstances[0].Endpoint.Address' --output text`），
    旧库那一次的 `--host` 填 `db_endpoint`、`--max-seq` 填新库的
@@ -2679,7 +2729,9 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
    - 只有自动备份不可用、但留有快照时才从快照恢复：
      `aws rds restore-db-instance-from-db-snapshot --db-instance-identifier <project>-<environment>-db --db-snapshot-identifier <快照 id> …`，
      其余参数同上。
-5. **核对**：按上面「连接」的 run-task 示例跑 `db:restore-check`，步骤
+5. **核对**：恢复点早于最新迁移时，先对新库跑一遍迁移再核对（原因与
+   办法见上面「恢复前先知道的几件事」）。然后按上面「连接」的 run-task
+   示例跑 `db:restore-check`，步骤
    照下面「恢复后核对清单」：「新库」是恢复出的
    `<project>-<environment>-db`（沿用原主机名，`--host` 填 `db_endpoint`
    的值），「旧库」是 `-retired`（endpoint 用 describe-db-instances 查；
@@ -2958,7 +3010,7 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
    的：`pending` 的现在就当已退处理，事后变成 `failed` / `canceled` 再
    交负责人；`failed`、`canceled` 的没退成，不补录。
    逐笔看 metadata 里的 `ledgerEntryId`：
-   - **新库里有这条分录、但没有 `gateway_refunds` 记录**：先在新库按
+   - **新库里有这条分录、但没有未作废的 `gateway_refunds` 记录**：先在新库按
      「退款派发告警（#863）」一节「路径按分录定」的查询判断这条分录走哪条路径。
      原路径：先核对 Stripe 上这笔退款所在的 PaymentIntent 等于新库这单
      `job_payments.payment_intent_id`（补录只会记在首次付款上）；不相等的
@@ -2970,7 +3022,7 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
      拆分路径：补录命令会拒绝，也不该补。本节往新库写只走补录任务，拆分
      路径没有受控的写入通道，列为**未决项**：写明分录、Stripe 退款 id、
      所在 PaymentIntent 与金额（新库 `gateway_refund_parts` 里已有同一
-     退款 id 的不用列），交负责人决定。
+     退款 id 的未作废记录不用列），交负责人决定。
    - **新库里没有这条分录**（取消、降价、过期、Dispute 等发生在恢复点
      之后）：**未决项**。这单的钱在新库里还记在 `SECURED:`，调度一起来
      可能照常推进、再退一次或把钱付给 Worker。在未决项清单里写明 Job、
@@ -3101,8 +3153,8 @@ RDS 的自动备份只能恢复成**一个新的实例**，不能原地覆盖旧
       三个列表都必须是空；还有残留就逐个 detach，清零为止。
 
    「一分没退、只有差额」的 shortfall（分录被封顶：
-   `gateway_refund_shortfalls` 里有行、`gateway_refunds` 里没有）**命令
-   补不了**——补录以 Stripe 退款为准，没有退款就没有可补的行，列为
+   `gateway_refund_shortfalls` 里有行、`gateway_refunds` 里没有未作废的
+   行）**命令补不了**——补录以 Stripe 退款为准，没有退款就没有可补的行，列为
    **未决项**交负责人。
 
    Stripe 的幂等键只保留 24 小时，过期后重放会真的再退一次，**不能指望

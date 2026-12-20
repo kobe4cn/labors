@@ -16,9 +16,9 @@
 // 专用主机，不受它影响；本适配器目前用不到这些接口，以后接入时要另想
 // 怎么指向替身。
 //
-// charge（改价的补扣）与 payout（真实 Payout，#24）不在 #23 范围内，调用
-// 直接抛错，不做任何替代实现；加价补付（Top-up）不走 charge，走
-// createTopUpPaymentIntent 的在线付款（#1491 / #1986，ADR 0018）。
+// payout（真实 Payout，#24）不在 #23 范围内，调用直接抛错，不做任何替代
+// 实现；加价补付（Top-up）走 createTopUpPaymentIntent 的在线付款
+//（#1491 / #1986，ADR 0018）。
 
 import Stripe from "stripe";
 
@@ -330,12 +330,6 @@ export function createStripeGateway(
   const stripe = new Stripe(secretKey, apiBase === undefined ? {} : stripeConfigFor(apiBase));
 
   return {
-    async charge() {
-      throw new Error(
-        "Stripe 适配器不支持 charge：改价、加价的补扣不在 #23 范围内",
-      );
-    },
-
     async payout() {
       throw new Error("Stripe 适配器不支持 payout：真实 Payout 见 #24");
     },

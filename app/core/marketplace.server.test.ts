@@ -120,7 +120,7 @@ vi.mock("../db/postgres-dispute-store", async () => {
 // #1010：Stripe 适配器工厂换成记录调用的替身：记下传入的 secret key；
 // #1451：第二个参数（可选的 apiBase）也记下来、原样透传给真工厂；
 // 用例置了 stripeStub 就返回它（断言 Marketplace 真的用这个网关收款），
-// 没置就委托真工厂（构造不联网，charge / payout 直接抛「不支持」）。
+// 没置就委托真工厂（构造不联网，payout 直接抛「不支持」）。
 // 绝不发真实 Stripe 请求：要调 createPaymentIntent 的用例都必须置替身。
 vi.mock("../payments/stripe-gateway.server", async (importOriginal) => {
   const actual =
@@ -373,11 +373,11 @@ describe("getServerMarketplace", () => {
       expect(withKey.getServerPaymentGateway()).toBe(
         withKey.getServerPaymentGateway(),
       );
-      // charge / payout 在 Stripe 适配器里直接抛「不支持」（构造不联网，
-      // 抛错也不联网）：用错误文案区分接线到了 Stripe。
+      // payout 在 Stripe 适配器里直接抛「不支持」（构造不联网，抛错也
+      // 不联网）：用错误文案区分接线到了 Stripe。
       await expect(
-        withKey.getServerPaymentGateway().charge("requester-1", 1000),
-      ).rejects.toThrow(/Stripe 适配器不支持 charge/);
+        withKey.getServerPaymentGateway().payout("worker-1", 1000),
+      ).rejects.toThrow(/Stripe 适配器不支持 payout/);
 
       // 空串当没配：改回空串再重置模块（beforeEach 不会在用例中途重跑）。
       vi.stubEnv("STRIPE_SECRET_KEY", "");
@@ -458,7 +458,6 @@ describe("getServerMarketplace", () => {
     const notUsed = (): Promise<never> =>
       Promise.reject(new Error("本用例不应调用"));
     state.stripeStub = {
-      charge: notUsed,
       payout: notUsed,
       getPaymentIntent: notUsed,
       findSucceededPaymentIntentByJob: notUsed,
@@ -1822,7 +1821,6 @@ describe("待付款超时对账规则的服务端组装（#1033）", () => {
     const notUsed = (): Promise<never> =>
       Promise.reject(new Error("本用例不应调用"));
     state.stripeStub = {
-      charge: notUsed,
       payout: notUsed,
       refund: async (input: RefundInput) => {
         refundCalls.push(input);
@@ -1937,7 +1935,6 @@ describe("离线扣款 PaymentIntent 重放补存规则的服务端组装（#112
     const notUsed = (): Promise<never> =>
       Promise.reject(new Error("本用例不应调用"));
     state.stripeStub = {
-      charge: notUsed,
       payout: notUsed,
       refund: async (input: RefundInput) => {
         refundCalls.push(input);
@@ -2048,7 +2045,6 @@ describe("离线扣款 PaymentIntent 重放补存规则的服务端组装（#112
     const notUsed = (): Promise<never> =>
       Promise.reject(new Error("本用例不应调用"));
     state.stripeStub = {
-      charge: notUsed,
       payout: notUsed,
       refund: notUsed,
       getRefund: notUsed,

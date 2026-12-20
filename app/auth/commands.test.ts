@@ -1464,7 +1464,6 @@ describe("命令门面的角色收口", () => {
       amount: 5000,
       note: { text: "Tap needs replacing.", lang: "en" },
     });
-    const chargesBefore = payments.charges.length;
 
     const approved = await requester.approveVariation(assignment.id);
 
@@ -1479,8 +1478,7 @@ describe("命令门面的角色收口", () => {
     expect(approved.assignment.variations[0]).toMatchObject({
       status: "approved",
     });
-    // 不再 charge（#2186：批准只记待补付，补付走 Top-up 的 PI）。
-    expect(payments.charges).toHaveLength(chargesBefore);
+    // 不扣款（#2186：批准只记待补付，补付走 Top-up 的 PI）。
     // 账本两笔：Variation 进 SECURED、Variation Service Fee 进 FEE
     //（到账由 confirmTopUp 记，#2185）。
     const memos = (await repo.listLedgerEntries()).map((e) => e.memo);
@@ -1506,7 +1504,6 @@ describe("命令门面的角色收口", () => {
       amount: 5000,
       note: { text: "Tap needs replacing.", lang: "en" },
     });
-    const chargesBefore = payments.charges.length;
     const ledgerBefore = (await repo.listLedgerEntries()).length;
 
     const rejected = await requester.rejectVariation(assignment.id);
@@ -1515,7 +1512,6 @@ describe("命令门面的角色收口", () => {
     expect(rejected.variations).toHaveLength(1);
     expect(rejected.variations[0]).toMatchObject({ status: "rejected" });
     // 拒绝不动钱：不扣款、不记账（ADR 0004：Grab 之后 Service Fee 不退）。
-    expect(payments.charges).toHaveLength(chargesBefore);
     expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
   });
 
@@ -7524,7 +7520,7 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     expect(job.requesterId).toBe(org.id);
     expect(job.publishedBy).toBe("requester-2");
     // 「共享付款方」做到这一步：REQUESTER:<orgId> 账户记账的是
-    // Organization（ADR 0007），真实付款绑定归 #23。发布不再 charge，
+    // Organization（ADR 0007），真实付款绑定归 #23。发布不扣款，
     // 只创建挂在 Job 上的收款意图（金额 = 价格 + Service Fee）。
     expect(payments.paymentIntents).toMatchObject([
       { jobId: job.id, amount: 10_530 },
@@ -7698,9 +7694,7 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     // B 不带 onBehalfOf：个人身份不是这张 Job 的 Requester，Core 拒绝
     //（同 accept，抛普通 Error；页面按 user.id 过滤，组织单进不来），
     // 不扣款。
-    const chargesAtStart = payments.charges.length;
     await expect(b.approveVariation(first.id)).rejects.toThrow();
-    expect(payments.charges).toHaveLength(chargesAtStart);
     const approved = await b.approveVariation(first.id, { onBehalfOf: org.id });
     if (approved.kind !== "approved") {
       throw new Error(`expected approved, got ${approved.kind}`);
@@ -7723,7 +7717,6 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
       role: "requester",
     });
     const c = commandsFor(userC, marketplace);
-    const chargesBefore = payments.charges.length;
     const ledgerBefore = (await repo.listLedgerEntries()).length;
     await expectForbidden("被移除的 B 以 org 名义批准", () =>
       b.approveVariation(third.id, { onBehalfOf: org.id }),
@@ -7734,7 +7727,6 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     await expectForbidden("非 Member 以 org 名义批准", () =>
       c.approveVariation(third.id, { onBehalfOf: org.id }),
     );
-    expect(payments.charges).toHaveLength(chargesBefore);
     expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
     expect(
       (await repo.getAssignment(third.id))!.variations.at(-1),
@@ -7767,10 +7759,9 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
         { onBehalfOf: org.id },
       ),
     );
-    // 拒绝时不产生任何副作用：Job 数、网关不动（发布也不 charge），
+    // 拒绝时不产生任何副作用：Job 数、网关不动（发布也不扣款），
     // Assignment 原样。
     expect((await repo.listJobs()).length).toBe(jobsBefore);
-    expect(payments.charges).toHaveLength(0);
     expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
       "evidenceSubmitted",
     );
@@ -7973,7 +7964,6 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
       } as unknown as OnBehalfOfOpts),
     );
     // 失败无副作用：不扣款、不记账、价格不变。
-    expect(payments.charges).toEqual([]);
     // 加价走 Top-up（#2041）：被拒时也没有建 Top-up 的 PaymentIntent。
     expect(payments.paymentIntents.filter((i) => i.topUpId !== undefined)).toEqual([]);
     expect((await marketplace.getLedger())).toHaveLength(ledgerBefore);
@@ -7986,8 +7976,7 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     }));
     expect(changed.price).toBe(12_000);
     // 加价走 Top-up 的 PaymentIntent（#2041）：价差 2_000 + Service Fee
-    // 差额 100，不再离线 charge。
-    expect(payments.charges).toEqual([]);
+    // 差额 100。
     expect(
       payments.paymentIntents
         .filter((intent) => intent.topUpId !== undefined)
@@ -8000,7 +7989,6 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
       onBehalfOf: org.id,
     }));
     expect(lowered.price).toBe(6_000);
-    expect(payments.charges).toEqual([]);
     expect(
       payments.paymentIntents.filter((intent) => intent.topUpId !== undefined),
     ).toHaveLength(1);
@@ -8051,9 +8039,8 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     expect(approved.assignment.variations.at(-1)).toMatchObject({
       status: "approved",
     });
-    // 不 charge（#2186：批准只记待补付，补付走 Top-up 的 PI），账本两
+    // 不扣款（#2186：批准只记待补付，补付走 Top-up 的 PI），账本两
     // 笔：补付进 SECURED、追加费进 FEE（Fake 网关立即到账，#693）。
-    expect(payments.charges).toHaveLength(0);
     expect(await marketplace.getLedger()).toHaveLength(ledgerBefore + 2);
 
     // 第二笔：累计 = 10_530 + 已批准 2_100 + 本笔 2_100 = 14_730，
@@ -8071,7 +8058,6 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     expect(second.assignment.variations.at(-1)).toMatchObject({
       status: "approved",
     });
-    expect(payments.charges).toHaveLength(0);
     expect(await marketplace.getLedger()).toHaveLength(ledgerBefore + 4);
   });
 
@@ -8100,9 +8086,8 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     expect(approved.assignment.variations.at(-1)).toMatchObject({
       status: "approved",
     });
-    // 不 charge（#2186：批准只记待补付，补付走 Top-up 的 PI），账本两
+    // 不扣款（#2186：批准只记待补付，补付走 Top-up 的 PI），账本两
     // 笔：补付进 SECURED、追加费进 FEE（Fake 网关立即到账，#693）。
-    expect(payments.charges).toHaveLength(0);
     expect(await marketplace.getLedger()).toHaveLength(ledgerBefore + 2);
   });
 
@@ -8120,7 +8105,6 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     );
     // 无副作用：没扣款、没记账、价格不变（删掉命令层的 0 上限或 403
     // 映射，这里的任何一个断言都会变红）。
-    expect(payments.charges).toEqual([]);
     // 加价走 Top-up（#2041）：被拒时也没有建 Top-up 的 PaymentIntent。
     expect(payments.paymentIntents.filter((i) => i.topUpId !== undefined)).toEqual([]);
     expect(await marketplace.getLedger()).toHaveLength(ledgerBefore);
@@ -8131,7 +8115,6 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
       onBehalfOf: org.id,
     }));
     expect(lowered.price).toBe(9_000);
-    expect(payments.charges).toEqual([]);
   });
 
   it("以 Organization 名义加价时两次查询之间被移出 Organization（成员校验通过、取上限时成员行已消失）：403，不扣款、不记账、价格不变（#1137 验收补）", async () => {
@@ -8160,7 +8143,6 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     await expectForbidden("取上限时已不是 Member 的加价", () =>
       b.changeJobPrice(job.id, 12_000, { onBehalfOf: org.id }),
     );
-    expect(payments.charges).toEqual([]);
     // 加价走 Top-up（#2041）：被拒时也没有建 Top-up 的 PaymentIntent。
     expect(payments.paymentIntents.filter((i) => i.topUpId !== undefined)).toEqual([]);
     expect(await marketplace.getLedger()).toHaveLength(ledgerBefore);
@@ -8265,7 +8247,6 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
       c.hideJob(orgJob.id, { onBehalfOf: org.id }),
     );
     // 无副作用：不扣款、价格不变、账本不动、hiddenAt 没写。
-    expect(payments.charges).toEqual([]);
     expect(payments.paymentIntents.filter((i) => i.topUpId !== undefined)).toEqual([]);
     expect((await marketplace.getJob(orgJob.id))?.price).toBe(10_000);
     expect((await marketplace.getJob(orgJob.id))?.hiddenAt).toBeUndefined();
@@ -9098,7 +9079,6 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     );
     // 被挡下的调用没有副作用：没发布 Job、没扣款。
     expect(await repo.listJobs()).toHaveLength(0);
-    expect(payments.charges).toHaveLength(0);
   });
 
   it("Organization 的 Job 列表：两个 Member 各以组织名义发一单、各再发一单个人 Job，任一 Member 和管理员都恰好列出那两单组织 Job（AC1）", async () => {
