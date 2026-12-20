@@ -60,6 +60,8 @@ import {
   CANDIDATE_LAT,
   CANDIDATE_LNG,
   CANDIDATE_QUERY,
+  KEYBOARD_CANDIDATES,
+  KEYBOARD_QUERY,
 } from "./support/address-candidate";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
@@ -1780,6 +1782,115 @@ test.describe.serial("主链路", () => {
     await expect(
       page.locator('form input[name="dropoffLookupId"]'),
     ).toHaveValue("");
+    await expectNoCoordinates(page);
+  });
+
+  // #1158 拆 1/2 / #1157：键盘走一遍选中流程——方向键在两条候选间移动
+  // 高亮（bg-muted，与 hover 同色但 class 上要区分开）、Enter 选中回填、
+  // Tab 不停在候选上（候选项 li 无 tabIndex，失焦收起、焦点落到下一个
+  // 字段）。桩的 40 Keyboard 前缀回两条字段完整的候选；Enter 后 resolve
+  // 回填四字段，表单照常带到候选 id（只走到 review 前：生产构建没有
+  // 支付网关，发布 POST 是 503）。
+  test("发布页：地址候选键盘选中——方向键高亮、Enter 回填、Tab 落到下一个字段（#1157）", async () => {
+    const page = requesterPage!;
+    // 自己登录（60 秒限频下本账号上一次发码在很早之前；单独 grep 跑这条
+    // 用例时 serial 前面的登录没跑，不能靠夹具的现成会话）。
+    await login(page, REQUESTER_PHONE, "/requester/jobs/new");
+    await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
+
+    const street = page.getByRole("combobox", {
+      name: "Street address",
+      exact: true,
+    });
+    // 下拉容器常驻 DOM、收起时带 hidden 类：按 includeHidden 定位（同
+    // #1358 用例），toBeHidden 才是在断言「容器在、只是收起」。
+    const listbox = page.getByRole("listbox", {
+      name: "Address suggestions",
+      includeHidden: true,
+    });
+    const options = listbox.getByRole("option");
+    const firstOption = options.nth(0);
+    const secondOption = options.nth(1);
+    // 高亮项的 class 断言：bg-muted 必须是独立的 class（不能误中
+    // hover:bg-muted——候选项常带这个 hover 色）。
+    const HIGHLIGHT = /(^|\s)bg-muted(\s|$)/;
+
+    await street.fill(KEYBOARD_QUERY);
+    await expect(listbox).toHaveCount(1);
+    await expect(listbox).toBeVisible();
+    await expect(options).toHaveCount(KEYBOARD_CANDIDATES.length);
+    // 初始没有高亮项（activeIndex 从 -1 起）。
+    await expect(firstOption).not.toHaveClass(HIGHLIGHT);
+    await expect(secondOption).not.toHaveClass(HIGHLIGHT);
+
+    // fill 把焦点放进街道框，但 CDP 聚焦路径下的可信 keydown 可能送不到
+    // 页面（工具怪癖，见打款页抽屉用例）：用真实点击落焦点，再断言一次
+    // 焦点（往返也让聚焦提交落定）。
+    await street.click();
+    await expect(street).toBeFocused();
+
+    // 第一条高亮；第一下按键偶发丢失（上面的聚焦怪癖）时再按一次：丢失
+    // 的话高亮还停在「无」，重按落到第一条。
+    await page.keyboard.press("ArrowDown");
+    await expect(firstOption).toHaveClass(HIGHLIGHT, { timeout: 1500 }).catch(
+      async () => {
+        await page.keyboard.press("ArrowDown");
+      },
+    );
+    await expect(firstOption).toHaveClass(HIGHLIGHT);
+
+    // 再按一次：高亮移到第二条，第一条不再带 bg-muted。同样丢失再补。
+    await page.keyboard.press("ArrowDown");
+    await expect(secondOption).toHaveClass(HIGHLIGHT, { timeout: 1500 }).catch(
+      async () => {
+        await page.keyboard.press("ArrowDown");
+      },
+    );
+    await expect(secondOption).toHaveClass(HIGHLIGHT);
+    await expect(firstOption).not.toHaveClass(HIGHLIGHT);
+
+    // Enter 选中高亮项：下拉收起（aria-expanded=false），resolve 回填
+    // 街道、Suburb、City、Postcode，表单带上该候选的 id。第一下按键丢失
+    // 时再按一下（高亮还停在第二条，重按结果相同）；下拉已经关上的话不
+    // 补按——没有 preventDefault 的 Enter 会触发表单隐式提交。
+    await page.keyboard.press("Enter");
+    await expect(street).toHaveAttribute("aria-expanded", "false", {
+      timeout: 1500,
+    }).catch(async () => {
+      if ((await street.getAttribute("aria-expanded")) === "true") {
+        await page.keyboard.press("Enter");
+      }
+    });
+    await expect(street).toHaveAttribute("aria-expanded", "false");
+    await expect(listbox).toBeHidden();
+    await expect(street).toHaveValue(KEYBOARD_CANDIDATES[1].street);
+    await expect(page.getByLabel("Suburb", { exact: true })).toHaveValue(
+      KEYBOARD_CANDIDATES[1].suburb,
+    );
+    await expect(page.getByLabel("City", { exact: true })).toHaveValue(
+      KEYBOARD_CANDIDATES[1].city,
+    );
+    await expect(page.getByLabel("Postcode", { exact: true })).toHaveValue(
+      KEYBOARD_CANDIDATES[1].postcode,
+    );
+    await expect(
+      page.locator('form input[name="addressLookupId"]'),
+    ).toHaveValue(KEYBOARD_CANDIDATES[1].id);
+
+    // 重新调出候选再按 Tab：候选项没有 tabIndex，焦点不停在候选上——
+    // 失焦收起下拉，焦点直接落到 Suburb 输入框。值加尾随空格避开受控
+    // 组件对相同值的 onChange 去重（trim 后查询词不变）。
+    await street.fill(`${KEYBOARD_QUERY} `);
+    await expect(options).toHaveCount(KEYBOARD_CANDIDATES.length);
+    await expect(street).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(
+      page.getByLabel("Suburb", { exact: true }),
+    ).toBeFocused();
+    await expect(listbox).toBeHidden();
+    // 焦点不停在候选上（候选项 li 无 tabIndex）：Tab 失焦触发收起，
+    // closeSuggestions 清空候选——options 随之从 DOM 移除。
+    await expect(options).toHaveCount(0);
     await expectNoCoordinates(page);
   });
 
