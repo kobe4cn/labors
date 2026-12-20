@@ -22,6 +22,12 @@ export type GatewayRefundVoidErrorCode =
    * 或已经作废过（作废行不在 listVoidableGatewayRefunds 里）。
    */
   | "refundNotVoidable"
+  /**
+   * 这条分录有退款差额记录（gateway_refund_shortfalls，封顶后的部分
+   * 退款）：差额是终止状态，派发规则把有差额记录的分录当已处理，作废
+   * 之后也不会重新派发（#2368 代理验收补充），只能按 runbook 人工处理。
+   */
+  | "hasShortfall"
   /** 这个退款号还没有任何网关退款事件（不知道它是否失败）。 */
   | "noRefundEvent"
   /** 最新事件不是 failed / canceled（succeeded、pending 等）。 */
@@ -125,6 +131,20 @@ export function createRefundVoidCommands(
           throw new GatewayRefundVoidError(
             "refundNotVoidable",
             "refund is not an active refund of this ledger entry",
+          );
+        }
+        // 有差额记录的分录作废后不会重新派发（listPendingRefundEntries 排除
+        // gateway_refund_shortfalls 里的分录），放行会让财务以为已经重新
+        // 退款，实际钱一直没退回去：直接拒绝（#2368 代理验收补充）。
+        const { shortfalls } = await repo.listGatewayRefundOutcomes([jobId]);
+        if (
+          shortfalls.some(
+            (shortfall) => shortfall.ledgerEntryId === ledgerEntryId,
+          )
+        ) {
+          throw new GatewayRefundVoidError(
+            "hasShortfall",
+            "ledger entry has a refund shortfall and will not be re-dispatched",
           );
         }
         if (refund.status === null) {

@@ -19,6 +19,7 @@ import {
 import type { GatewayRefundStatus } from "../ports/payments";
 import type { GatewayRefundVoidInput } from "../ports";
 import { createMarketplace, type Marketplace } from "../marketplace";
+import { assertCents } from "../money";
 import {
   type GatewayRefundVoidErrorCode,
   type VoidGatewayRefundInput,
@@ -274,6 +275,39 @@ describe("voidGatewayRefund：拒绝时两张表都不变", () => {
     await marketplace.voidGatewayRefund(voidInput(target));
     vi.spyOn(repo, "listVoidableGatewayRefunds").mockResolvedValue(stale);
     await expectRejected(marketplace, repo, voidInput(target), "alreadyVoided");
+  });
+
+  // #2368 代理验收补充：封顶后的部分退款落了差额记录，派发规则把这条
+  // 分录当已处理，作废后不会重新派发；命令要拒绝，不能让财务以为已重派。
+  it("分录有退款差额记录（封顶后的部分退款）：hasShortfall", async () => {
+    const { clock, repo, marketplace } = setup();
+    const target = await seedRefund(repo, "failed");
+    await repo.recordGatewayRefundShortfall({
+      ledgerEntryId: target.ledgerEntryId,
+      jobId: target.jobId,
+      paymentIntentId: "pi_void",
+      entryAmount: assertCents(8000),
+      refundedAmount: assertCents(5000),
+      shortfall: assertCents(3000),
+    });
+    clock.advance(48 * HOUR);
+    await expectRejected(marketplace, repo, voidInput(target), "hasShortfall");
+  });
+
+  it("同一 Job 别的分录有差额记录：不影响本分录作废", async () => {
+    const { clock, repo, marketplace } = setup();
+    const target = await seedRefund(repo, "failed");
+    await repo.recordGatewayRefundShortfall({
+      ledgerEntryId: randomUUID(),
+      jobId: target.jobId,
+      paymentIntentId: "pi_void",
+      entryAmount: assertCents(8000),
+      refundedAmount: assertCents(5000),
+      shortfall: assertCents(3000),
+    });
+    clock.advance(24 * HOUR);
+    await marketplace.voidGatewayRefund(voidInput(target));
+    expect(repo.voidList()).toHaveLength(1);
   });
 
   it("退款号属于别的 Job：refundNotVoidable", async () => {
