@@ -8,8 +8,9 @@
 // 「不可用」，e2e 的业务结果和凭据没配时一样。需要成功响应的用例
 // （#1158 的补全候选）用 route(pathname, handler) 另注册；Stripe 退款
 // 接口用 routeStripeRefunds(stub)（#1573），按退款号查单笔由控制路由
-// POST /__stub/stripe-refunds 登记后应答（#2197）；AddressFinder 的地址详情
-// 用 routeAddressFinderMetadata（scripts/address-finder-stub.ts，#1832）。
+// POST /__stub/stripe-refunds 登记后应答（#2197）；Stripe 的 PaymentIntent
+// 创建与按号查（#1994）用 routeStripePaymentIntents(stub)；AddressFinder 的
+// 地址详情用 routeAddressFinderMetadata（scripts/address-finder-stub.ts，#1832）。
 //
 // 记录（跨进程经控制路由读，见 startExternalApiStub）：每条上游请求的
 // 方法、pathname 和原始请求体。仍然不记查询串和请求头——查询串里有
@@ -70,6 +71,12 @@ export interface ExternalApiStub {
   readonly requests: readonly string[];
   /** 给一个 pathname 注册处理函数（整段相等才算命中），之后的请求交给它。 */
   route(pathname: string, handler: ExternalApiRouteHandler): void;
+  /**
+   * routeStripePaymentIntents 建出的意图（#1994）：POST /v1/payment_intents
+   * 时写入，GET /v1/payment_intents/<id> 的前缀分支按它应答。按桩实例一份
+   *（同退款登记的 Map）：同进程先后起的多个桩互不可见。
+   */
+  readonly stripePaymentIntents: Map<string, StubbedStripePaymentIntent>;
   close(): Promise<void>;
 }
 
@@ -118,6 +125,28 @@ interface StubbedStripeRefund {
 const STRIPE_REFUND_PATH_PREFIX = "/v1/refunds/";
 /** 控制路由：e2e / smoke 用它往桩里登记一笔退款（#2197），不计入记录。 */
 const STRIPE_REFUNDS_CONTROL_PATH = "/__stub/stripe-refunds";
+
+/** Stripe PaymentIntent 号在路径上的前缀：GET /v1/payment_intents/<id> 按号查（#1994）。 */
+const STRIPE_PAYMENT_INTENT_PATH_PREFIX = "/v1/payment_intents/";
+
+/**
+ * routeStripePaymentIntents 建出的那笔 PaymentIntent（#1994）：字段照
+ * Stripe 的形状（snake_case），网关侧 toPaymentIntentInfo 直接读
+ * metadata.jobId、status、client_secret。
+ */
+export interface StubbedStripePaymentIntent {
+  id: string;
+  object: "payment_intent";
+  amount: number;
+  currency: string;
+  status: string;
+  client_secret: string | null;
+  metadata: Record<string, string>;
+  transfer_group: string | null;
+}
+
+/** Stripe 的 metadata 以 metadata[<键>] 进表单请求体；这里只收顶层键。 */
+const STRIPE_METADATA_FORM_KEY = /^metadata\[([^\[\]]+)\]$/;
 
 /**
  * 控制路由 POST /__stub/stripe-refunds 的请求体：JSON，四个字段都要有且
@@ -185,6 +214,49 @@ export function routeStripeRefunds(stub: ExternalApiStub): void {
 }
 
 /**
+ * 让桩应答 Stripe 的 PaymentIntent 接口（#1994）：POST /v1/payment_intents
+ * 回一笔 requires_payment_method 的意图——amount、currency、transfer_group
+ * 取自请求体，metadata[<键>] 原样收进 metadata（metadata.jobId 必须带回，
+ * 不然网关侧 toPaymentIntentInfo 抛错），id 是每个桩自增的 pi_e2e_<n>，
+ * 建出的意图存进本文件的 stripePaymentIntents；GET /v1/payment_intents/<id>
+ * 按号查这笔（前缀分支在 handle 里）。e2e 的收款实例用它们走通 Top-up：
+ * 加价 action 建 intent（createTopUpPaymentIntent），付款页 loader 查
+ * intent（getPaymentIntent）下发 client secret；到账仍由测试进程调
+ * confirmTopUp 模拟 webhook，不在浏览器里确认。没注册本函数时 POST 照旧
+ * 503——主服务收款关着走不到这条路径，现有「上游 503」类用例不受影响。
+ */
+export function routeStripePaymentIntents(stub: ExternalApiStub): void {
+  let nextId = 0;
+  stub.route("/v1/payment_intents", ({ body }) => {
+    const form = new URLSearchParams(body.toString("utf8"));
+    const metadata: Record<string, string> = {};
+    for (const [key, value] of form) {
+      const match = STRIPE_METADATA_FORM_KEY.exec(key);
+      const metadataKey = match?.[1];
+      if (metadataKey !== undefined) {
+        metadata[metadataKey] = value;
+      }
+    }
+    nextId += 1;
+    const intent: StubbedStripePaymentIntent = {
+      id: `pi_e2e_${nextId}`,
+      object: "payment_intent",
+      amount: Number(form.get("amount")),
+      currency: form.get("currency") ?? "nzd",
+      status: "requires_payment_method",
+      client_secret: `cs_e2e_${nextId}_secret`,
+      metadata,
+      transfer_group: form.get("transfer_group"),
+    };
+    stub.stripePaymentIntents.set(intent.id, intent);
+    return {
+      contentType: "application/json",
+      body: JSON.stringify(intent),
+    };
+  });
+}
+
+/**
  * 起桩：监听 127.0.0.1 的随机端口（不对外网暴露）。close() 由调用方在
  * 清理路径上负责调——包括失败和被信号中断的路径，否则 runner 退不干净。
  */
@@ -196,8 +268,11 @@ export function startExternalApiStub(): Promise<ExternalApiStub> {
   // 控制路由登记的 Stripe 退款（#2197）：桩进程内的 Map——桩是测试进程，
   // 不受「Web 服务多实例」约束。GET /v1/refunds/<id> 按它应答。
   const stripeRefunds = new Map<string, StubbedStripeRefund>();
+  // routeStripePaymentIntents 建出的 PaymentIntent（#1994）：同一份给
+  // handle 的按号查分支和 POST 路由（经 stub 对象）。
+  const stripePaymentIntents = new Map<string, StubbedStripePaymentIntent>();
   const server = createServer((req, res) => {
-    void handle(req, res, baseUrl, records, routes, stripeRefunds);
+    void handle(req, res, baseUrl, records, routes, stripeRefunds, stripePaymentIntents);
   });
   let closing: Promise<void> | undefined;
   let baseUrl = "";
@@ -222,6 +297,7 @@ export function startExternalApiStub(): Promise<ExternalApiStub> {
         route: (pathname, handler) => {
           routes.set(pathname, handler);
         },
+        stripePaymentIntents,
         // 可以重复调：第二次直接返回第一次的 Promise，不会再碰已经关掉的 server。
         close: () => (closing ??= closeServer(server)),
       });
@@ -237,6 +313,8 @@ async function handle(
   routes: ReadonlyMap<string, ExternalApiRouteHandler>,
   // 控制路由要往里登记，不能收窄成 ReadonlyMap。
   stripeRefunds: Map<string, StubbedStripeRefund>,
+  // routeStripePaymentIntents 往里写建出的意图，同样不能收窄成 ReadonlyMap。
+  stripePaymentIntents: Map<string, StubbedStripePaymentIntent>,
 ): Promise<void> {
   const url = parseUrl(req.url, baseUrl);
   // 控制路由：给另一个进程（Playwright）读请求记录、登记退款用，不计入
@@ -321,6 +399,31 @@ async function handle(
       return;
     }
     respondJson(res, { object: "refund", ...refund });
+    return;
+  }
+
+  // 按意图号查单笔（GET /v1/payment_intents/<id>，#1994）：同退款号一段，
+  // 路由表只认整段相等，在它之前按前缀单独匹配。应答 POST 时存下的那份；
+  // 没存过的号回 Stripe 的 resource_missing（付款页 loader 把网关错误降级
+  // 成「暂时无法付款」），不能落到下面的 503，那会被当成上游不可用。只接
+  // GET：POST /v1/payment_intents（整段）是 routeStripePaymentIntents 注册
+  // 的创建桩，照走路由表。
+  if (
+    req.method === "GET" &&
+    url.pathname.startsWith(STRIPE_PAYMENT_INTENT_PATH_PREFIX)
+  ) {
+    const intent = stripePaymentIntents.get(
+      url.pathname.slice(STRIPE_PAYMENT_INTENT_PATH_PREFIX.length),
+    );
+    if (intent === undefined) {
+      respondJson(
+        res,
+        { error: { type: "invalid_request_error", code: "resource_missing" } },
+        404,
+      );
+      return;
+    }
+    respondJson(res, intent);
     return;
   }
 

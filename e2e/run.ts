@@ -55,6 +55,7 @@ import {
 import {
   addressFinderEnv,
   googleTranslateEnv,
+  routeStripePaymentIntents,
   routeStripeRefunds,
   startExternalApiStub,
   type ExternalApiStub,
@@ -370,14 +371,19 @@ async function main(): Promise<number> {
   let apiStub: ExternalApiStub | undefined;
   let port: number | undefined;
   let server: ProdServer | undefined;
+  // 收款打开的第二个实例（#1994，#1491 决定 A）：主服务一个字不改，Top-up
+  // 走通的 e2e 跑在它上面。
+  let paymentPort: number | undefined;
+  let paymentServer: ProdServer | undefined;
   let exitCode = 1;
 
   // 清理只跑一次（once）：Ctrl-C 时 serve / playwright 子进程和本进程同
   // 一个进程组，runInherit 会返回非 0，main 的 finally 和信号处理器会同时
-  // 开始清理。顺序：停服务 → 断开连接池 → 只在本次新建库时 DROP（复用库
+  // 开始清理。顺序：停两个服务 → 断开连接池 → 只在本次新建库时 DROP（复用库
   // 不删）→ 关 S3 桩。信号处理器通过模块级 runCleanup 拿到它。
   const cleanup = once(async () => {
     await server?.stop();
+    await paymentServer?.stop();
     // try 中段（迁移 seed 完成后）可能已经 end 过一次，再调会 reject，
     // 必须带 catch。
     await pool?.end().catch(() => {});
@@ -442,6 +448,9 @@ async function main(): Promise<number> {
     // 发布页选中候选的 e2e（#1833）：只对专用查询 / 专用 pxid 应答，其余
     // 请求照旧 503，「上游 503」那几个用例不受影响。
     routeLookupIdCandidate(apiStub);
+    // PaymentIntent 的创建与按号查（#1994）：收款实例上的加价 action 建
+    // intent、付款页 loader 查 intent。主服务收款关着，走不到这条路径。
+    routeStripePaymentIntents(apiStub);
     port = await freePort();
     // baseURL 必须是 localhost（Chromium 只对 localhost 放宽 Secure cookie），
     // APP_ORIGIN 构建时写进 allowedActionOrigins，所以先定端口再构建。
@@ -487,7 +496,10 @@ async function main(): Promise<number> {
     }
     console.log(`生产构建完成（APP_ORIGIN=${appOrigin}）`);
 
-    server = await ProdServer.start("labors-e2e", port, {
+    // 主服务的环境：下面的收款实例（#1994）照抄这份，只改 PORT、APP_ORIGIN
+    // 和 STRIPE_ALLOW_TEST_KEYS 三处，其余逐项共用——同一个库、同一把
+    // SESSION_SECRET、同一个 S3 桩。
+    const serverEnv: NodeJS.ProcessEnv = {
       ...process.env,
       NODE_ENV: "production",
       HOST: "127.0.0.1",
@@ -549,8 +561,31 @@ async function main(): Promise<number> {
       // 密钥都拒绝启动。显式给一把合法的测试密钥，跑 e2e 的 shell 里导出的
       // 值混不进来。
       BANK_ACCOUNT_ENCRYPTION_KEYS: PRODUCTION_BANK_ACCOUNT_KEYS,
-    });
+    };
+    server = await ProdServer.start("labors-e2e", port, serverEnv);
     console.log(`生产服务就绪：${appOrigin}`);
+
+    // 收款打开的第二个实例（#1994，#1491 决定 A）：主服务不动（main-flow
+    // 的「生产构建没有支付网关」靠它），Top-up 走通的 e2e（E2E_PAYMENT_
+    // BASE_URL）用它加价、付款、Worker 看新价。只改三处：PORT、APP_ORIGIN、
+    // STRIPE_ALLOW_TEST_KEYS="true"——测试 key 显式放行后
+    // isPaymentCollectionAvailable 为真，加价才走得到建 PI；PAYMENT_GATEWAY
+    // 仍置空、STRIPE_API_BASE 仍指向桩，到账由测试进程调 confirmTopUp 模拟
+    // webhook，不连外网。不用重新 build：同源 POST 本来就过，allowedAction
+    // Origins 只是额外放行（构建时写的是主服务的 origin）。
+    paymentPort = await freePort();
+    const paymentAppOrigin = `http://localhost:${paymentPort}`;
+    paymentServer = await ProdServer.start(
+      "labors-e2e-payment",
+      paymentPort,
+      {
+        ...serverEnv,
+        PORT: String(paymentPort),
+        APP_ORIGIN: paymentAppOrigin,
+        STRIPE_ALLOW_TEST_KEYS: "true",
+      },
+    );
+    console.log(`收款实例就绪：${paymentAppOrigin}`);
 
     // 测试进程要拿同一套 SESSION_SECRET / DATABASE_URL / S3_*：
     // SESSION_SECRET 在 import app/auth/* 之前就必须就位，验证码哈希才与
@@ -559,12 +594,15 @@ async function main(): Promise<number> {
     // 记录（GET /__stub/requests），断言上游请求确实打到了桩上。
     // BANK_ACCOUNT_ENCRYPTION_KEYS（#1461）：spec 直接调 repo.saveWorkerBankAccount
     // 写库，加密要用和服务进程同一把密钥，否则服务端解密会失败。
+    // E2E_PAYMENT_BASE_URL（#1994）：收款实例的地址，Top-up 走通的 spec
+    // 用它当 baseURL。
     exitCode = await runInherit(
       "npx",
       ["playwright", "test", ...process.argv.slice(2)],
       {
         ...process.env,
         E2E_BASE_URL: appOrigin,
+        E2E_PAYMENT_BASE_URL: paymentAppOrigin,
         SESSION_SECRET: sessionSecret,
         DATABASE_URL: databaseUrl,
         ...s3Env(s3Stub),
@@ -576,6 +614,13 @@ async function main(): Promise<number> {
       process.stderr.write(
         `\n服务端日志（playwright 退出码 ${exitCode}）：\n${tailServerLog(server.log())}\n`,
       );
+      // 收款实例是 Top-up 用例的 baseURL，它的日志一并给出（主服务日志
+      // 常常与失败无关——用例可能全程没碰主服务）。
+      if (paymentServer) {
+        process.stderr.write(
+          `\n收款实例日志：\n${tailServerLog(paymentServer.log())}\n`,
+        );
+      }
     }
     return exitCode;
   } catch (error) {
