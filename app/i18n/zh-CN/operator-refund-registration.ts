@@ -84,6 +84,41 @@ const zhCN: Record<keyof typeof enOperatorRefundRegistration, string> = {
     "这条分录已有网关退款、差额或拆分记录。",
   "operator.refundRegistration.error.gatewayUnavailable":
     "支付网关暂不可用。请稍后重试。",
+  // #2371：「失败的退款」区块与作废 action。列的是最新网关事件为
+  // failed / canceled 的退款（listVoidableGatewayRefunds）；退款发出满
+  // 24 小时（voidableAt）才能作废，作废后分录回到待登记、下一轮派发
+  // 重新退款。
+  "operator.refundRegistration.failed.title": "失败的退款",
+  "operator.refundRegistration.failed.column.refundId": "退款号",
+  "operator.refundRegistration.failed.column.status": "状态",
+  "operator.refundRegistration.failed.status.failed": "失败",
+  "operator.refundRegistration.failed.status.canceled": "已取消",
+  "operator.refundRegistration.failed.action": "作废并重新派发",
+  "operator.refundRegistration.failed.voiding": "作废中…",
+  "operator.refundRegistration.failed.empty": "没有失败的退款",
+  "operator.refundRegistration.failed.voidableFrom":
+    "退款发出还不到 24 小时，{time} 后可作废。",
+  "operator.refundRegistration.failed.success": "已作废，下一轮派发会重新退款。",
+  "operator.refundRegistration.failed.confirm.title": "确认作废",
+  "operator.refundRegistration.failed.confirm.status": "网关状态",
+  "operator.refundRegistration.failed.confirm.button": "确认作废",
+  // 错误文案按作废错误码取固定话术：不回显用户输入和网关原文。原因校验
+  // 的三条复用登记的 form.reason*；hasShortfall 必须讲明这条分录作废后
+  // 不会重新退款、要按 runbook 人工处理。
+  "operator.refundRegistration.voidError.unconfirmed": "请先确认作废再提交。",
+  "operator.refundRegistration.voidError.invalidInput":
+    "请求不合法。请刷新后重试。",
+  "operator.refundRegistration.voidError.refundNotVoidable":
+    "这笔退款现在不能作废了。请刷新列表。",
+  "operator.refundRegistration.voidError.hasShortfall":
+    "这条分录有未退差额记录，作废后不会重新退款，请按 runbook 人工处理。",
+  "operator.refundRegistration.voidError.noRefundEvent":
+    "查不到这笔退款的网关事件。请刷新列表。",
+  "operator.refundRegistration.voidError.refundNotFailed":
+    "这笔退款已不是失败或已取消状态。请刷新列表。",
+  "operator.refundRegistration.voidError.tooEarly":
+    "退款发出还不到 24 小时，满 24 小时后才能作废。",
+  "operator.refundRegistration.voidError.alreadyVoided": "这笔退款已经作废过了。",
 };
 
 export default zhCN;
