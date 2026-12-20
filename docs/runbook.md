@@ -659,6 +659,7 @@ OIDC 部署角色（`infra/github-oidc.tf`）；task 角色的 `ssmmessages` 通
 | `…-ops-alert-payment-reconcile-no-intent` | 超时对账时记录与网关都没有已扣款的意图 | [小节](#告警-ops-alert-payment-reconcile-no-intent)：确认没扣款就让它走正常的过期失败 | `infra/monitoring.tf` |
 | `…-ops-alert-refund-failed` | Stripe 上一笔退款失败或被取消，钱回到 PaymentIntent、Requester 没收到 | [小节](#告警-ops-alert-refund-failed)：按 `refundId` 到 Stripe 后台看失败原因，人工决定怎么补退 | `infra/monitoring.tf` |
 | `…-ops-alert-refund-reconcile-mismatch` | 重放撞「已全额退款」后向网关核对，对不上账，差额已终止待人工 | [小节](#告警-ops-alert-refund-reconcile-mismatch)：按 `paymentIntentId` 对照 Stripe 后台与两张退款表，缺记录补记录、对不上写差额 | `infra/monitoring.tf` |
+| `…-ops-alert-refund-replayed-voided` | 作废并重新派发后 Stripe 幂等键还没清理，网关重放了已作废的旧退款号；本轮没退款、没落记录，分录留在待派发 | [小节](#告警-ops-alert-refund-replayed-voided)：确认 Stripe 后台没有新退款，通常等键过期后自动恢复，持续超过约 48 小时找 Stripe 支持 | `infra/monitoring.tf` |
 | `…-ops-alert-scheduler-health-error` | 健康检查命令自己抛错（多半连不上库） | [小节](#告警-ops-alert-scheduler-health-error)：先查数据库连通性与迁移 | `infra/monitoring.tf` |
 | `…-ops-alert-scheduler-unhealthy` | 调度进程没在推进（连续 2 次不健康） | [小节](#告警-ops-alert-scheduler-unhealthy)：看 scheduler 任务数与 `system_state.last_advanced_at` | `infra/monitoring.tf` |
 | `…-ops-alert-stripe-collection-disabled` | 收款开关因配置错误被关掉 | [小节](#告警-ops-alert-stripe-collection-disabled)：按 `reason=` 换上正确的 live 密钥并重启 | `infra/monitoring.tf` |
@@ -949,6 +950,31 @@ failed / canceled 的退款不用删库行（人的决定，#2096 Q3：加作废
   [「告警 `refund capped`」](#告警-refund-capped) 的办法人工补退；从
   备份恢复出的新库上「一分没退、只有差额」的分录补录命令也补不了、
   列为未决项交负责人（见「恢复后的外部资金对账（事故切换）」）。
+
+### 告警 `[ops-alert] refund-replayed-voided`
+
+[「作废并重新派发」](#作废并重新派发)之后，退款派发规则重新退款沿用
+原来的幂等键（原路径是分录 id，拆分路径是 `分录 id:PaymentIntent id`）。
+Stripe 的幂等键至少 24 小时后才可能被清理，键还在时网关原样返回那笔
+已失败的旧退款号——没有新退款发出。派发规则认出返回的退款号在这条
+分录的作废记录（`gateway_refund_voids`）里时打这条告警（#2375），落
+scheduler 组：
+
+```
+[ops-alert] refund-replayed-voided ledgerEntryId=<entryId> jobId=<jobId> paymentIntentId=<paymentIntentId>
+```
+
+- **字段**：分录、Job、本次调网关的 PaymentIntent 三个 id；金额、退款号
+  不进日志，旧退款号按 `ledgerEntryId` 查 `gateway_refund_voids`。
+- **系统已经做了的**：本轮这条分录没退款、不写 `gateway_refunds` /
+  `gateway_refund_parts`、不写差额，分录留在待派发；拆分路径放弃这条
+  分录本轮剩下的来源（已退成的来源不再退）。同一 PaymentIntent 上的其他
+  分录照常派发。**会每轮重复打**，直到 Stripe 清理该幂等键、下一轮真正
+  发出新退款并落新记录。
+- **第一步处理**：拿 `paymentIntentId` 到 Stripe 后台确认没有新的退款
+  （只有那笔失败的旧退款）。通常不用处理，等键过期后自动恢复；持续超过
+  约 48 小时还在打，找 Stripe 支持确认幂等键状态。不要手写 SQL 补退款
+  记录。
 
 ### 告警 `[ops-alert] refund-reconcile-mismatch`
 
