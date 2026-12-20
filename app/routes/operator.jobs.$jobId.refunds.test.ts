@@ -2283,10 +2283,9 @@ describe("/operator/jobs/:jobId/refunds action：作废 core 拒绝码的映射�
     const { t } = await import("../i18n");
     expect(
       t("en", "operator.refundRegistration.voidError.hasShortfall"),
-    ).toContain("unrefunded shortfall record");
-    expect(
-      t("en", "operator.refundRegistration.voidError.hasShortfall"),
-    ).toContain("runbook");
+    ).toBe(
+      "This entry has an unrefunded shortfall record; it will not be refunded again after voiding. Please handle it manually according to the runbook.",
+    );
     expect(
       t("zh-CN", "operator.refundRegistration.voidError.hasShortfall"),
     ).toBe("这条分录有未退差额记录，作废后不会重新退款，请按 runbook 人工处理。");
