@@ -2974,15 +2974,28 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，en）", () => {
     // 两个按钮各自带 hidden intent（#601 的 action 分发）。
     expect(html).toContain('name="intent" value="approveVariation"');
     expect(html).toContain('name="intent" value="rejectVariation"');
-    // 网关可用（paymentAvailable true）：「批准」恰好 1 个，不显示
-    // 「暂不支持在线批准」说明（#1854）。
-    expect(html.match(/>Approve<\/button>/g)).toHaveLength(1);
-    expect(html).toContain(">Reject</button>");
-    const paragraphs = textsOf(html, "p");
+    // 收款开关可用（paymentAvailable true）：待批准卡片先确认存在且
+    // 唯一（#1101），卡内「批准」恰好 1 个、不显示「暂不支持在线批准」
+    // 说明（#1854；#1993 拆 1/3 起开关打开时说明自然隐藏）。
+    const cards = cardContents(html).filter((card) =>
+      card.includes("Variation from the worker"),
+    );
+    expect(cards).toHaveLength(1);
+    const card = cards[0];
+    expect(card.match(/>Approve<\/button>/g)).toHaveLength(1);
+    expect(card).toContain(">Reject</button>");
+    const paragraphs = textsOf(card, "p").map((text) =>
+      text.replaceAll("&#x27;", "'").replaceAll("&amp;", "&"),
+    );
     // textsOf 确实抓到了这张卡里的 <p>（否定断言不空过，#1101）。
     expect(paragraphs).toContain("Details");
+    // 说明整句不存在（不是碰巧没匹配到子串）。
     expect(
-      paragraphs.filter((text) => text.includes("isn&#x27;t available yet")),
+      paragraphs.filter(
+        (text) =>
+          text ===
+          "Approving additional payment online isn't available yet. You can reject it, or use Chat to talk it through with the worker.",
+      ),
     ).toHaveLength(0);
     // 两个表单都带回这条 Variation 的序号（#602 验收：页面过期不按新那条扣款）。
     expect(
@@ -3043,7 +3056,7 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，en）", () => {
     expect(html).not.toContain("The English version is binding.");
   });
 
-  it("网关不可用（paymentAvailable false）：按钮区上方显示「暂不支持在线批准」说明，不渲染「批准」，「拒绝」仍在", () => {
+  it("收款开关关着（paymentAvailable false）：按钮区上方显示「暂不支持在线批准」说明，不渲染「批准」，「拒绝」仍在", () => {
     const html = renderDetail({ ...PENDING, paymentAvailable: false });
 
     // 否定断言之前先确认待批准卡片存在且唯一（#1101）。
