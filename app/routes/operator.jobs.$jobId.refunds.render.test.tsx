@@ -18,8 +18,10 @@ import {
   registrationFormErrors,
   RegistrationTable,
   ShortfallConfirmDetails,
+  VoidConfirmBody,
   VoidConfirmDetails,
   voidFormErrorMessage,
+  voidFormErrors,
   type EntryRow,
   type FailedRefundRow,
 } from "./operator.jobs.$jobId.refunds";
@@ -147,6 +149,22 @@ function statusTexts(html: string): string[] {
     ...html.matchAll(
       /<div role="status"[^>]*>[\s\S]*?<div class="text-sm">(?:<p class="font-semibold">[\s\S]*?<\/p>)?<div>([\s\S]*?)<\/div>/g,
     ),
+  ].map((match) => match[1]!);
+}
+
+/** 打断性提示（Alert tone="destructive" → role="alert"）各自的正文。 */
+function alertTexts(html: string): string[] {
+  return [
+    ...html.matchAll(
+      /<div role="alert"[^>]*>[\s\S]*?<div class="text-sm">(?:<p class="font-semibold">[\s\S]*?<\/p>)?<div>([\s\S]*?)<\/div>/g,
+    ),
+  ].map((match) => match[1]!);
+}
+
+/** 字段错误（Field 的 error → <p aria-live="polite">）各自的正文。 */
+function fieldErrorTexts(html: string): string[] {
+  return [
+    ...html.matchAll(/<p\b[^>]*aria-live="polite"[^>]*>([\s\S]*?)<\/p>/g),
   ].map((match) => match[1]!);
 }
 
@@ -610,6 +628,41 @@ describe("/operator/jobs/:jobId/refunds 渲染：失败的退款区块（#2371�
     expect(dtCount(zh, "网关状态")).toBe(1);
     expect(ddAfter(zh, "网关状态")).toBe("已取消");
   });
+
+  it.each([
+    [
+      "en",
+      "Reason",
+      "This entry has an unrefunded shortfall record; it will not be refunded again after voiding. Please handle it manually according to the runbook.",
+    ],
+    [
+      "zh-CN",
+      "原因",
+      "这条分录有未退差额记录，作废后不会重新退款，请按 runbook 人工处理。",
+    ],
+  ] as const)(
+    "%s：hasShortfall 在作废确认框里显示为表单级 Alert，完整文案，不落在原因字段下",
+    (lang, reasonLabel, message) => {
+      const { formError, reasonError } = voidFormErrors(
+        { intent: "void", error: "hasShortfall" },
+        lang,
+      );
+      const html = renderToStaticMarkup(
+        <VoidConfirmBody
+          target={VOID_READY}
+          lang={lang}
+          formError={formError}
+          reasonError={reasonError}
+          submitting={false}
+        />,
+      );
+      expect(alertTexts(html)).toEqual([message]);
+      // 原因字段确实渲染出来了，再断言它下面没有错误（否定断言先定位）。
+      expect(html.match(new RegExp(`<label[^>]*>${reasonLabel}</label>`, "g"))).toHaveLength(1);
+      expect(fieldErrorTexts(html)).toEqual([]);
+      expect(html.split(message).length - 1).toBe(1);
+    },
+  );
 
   it("作废错误码到固定文案：en / zh-CN 完整文案（含 hasShortfall 讲明按 runbook 人工处理）", () => {
     expect(voidFormErrorMessage("en", "unconfirmed")).toBe(

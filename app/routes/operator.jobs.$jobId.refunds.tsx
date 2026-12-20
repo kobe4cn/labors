@@ -1239,6 +1239,53 @@ export function VoidConfirmDetails({
 }
 
 /**
+ * 作废确认框的框体：表单级错误（Alert）、退款信息与原因输入。抽成导出的
+ * 展示组件（同 VoidConfirmDetails）：静态渲染测试打不开弹窗，直接渲染它
+ * 按元素断言错误落在 Alert 还是原因字段下。
+ */
+export function VoidConfirmBody({
+  target,
+  lang,
+  formError,
+  reasonError,
+  submitting,
+  reason = "",
+  onReasonChange = () => {},
+}: {
+  target: FailedRefundRow;
+  lang: "en" | "zh-CN";
+  formError: string | undefined;
+  reasonError: string | undefined;
+  submitting: boolean;
+  reason?: string;
+  onReasonChange?: (reason: string) => void;
+}) {
+  return (
+    <div className="flex flex-col gap-3">
+      {formError ? <Alert tone="destructive">{formError}</Alert> : null}
+      <VoidConfirmDetails target={target} lang={lang} />
+      <Field
+        label={t(lang, "operator.refundRegistration.form.reason")}
+        error={reasonError}
+        disabled={submitting}
+      >
+        {(control) => (
+          <Input
+            {...control}
+            name="reason"
+            type="text"
+            maxLength={MAX_REJECTION_REASON_LENGTH}
+            autoComplete="off"
+            value={reason}
+            onChange={(event) => onReasonChange(event.target.value)}
+          />
+        )}
+      </Field>
+    </div>
+  );
+}
+
+/**
  * 作废确认框：确认信息、原因输入与确认 / 取消。只在选中某一行时挂载
  * （同 RegistrationForm 的匿名 fetcher：每次打开都是全新实例，上一次的
  * 原因和错误不串到下一次）。原因必填在前端挡（同登记表单）；确认提交
@@ -1326,31 +1373,19 @@ function VoidConfirmDialog({
         onSubmit(reason);
       }}
     >
-      <div className="flex flex-col gap-3">
-        {formError ? <Alert tone="destructive">{formError}</Alert> : null}
-        <VoidConfirmDetails target={target} lang={lang} />
-        <Field
-          label={t(lang, "operator.refundRegistration.form.reason")}
-          error={reasonError}
-          disabled={submitting}
-        >
-          {(control) => (
-            <Input
-              {...control}
-              name="reason"
-              type="text"
-              maxLength={MAX_REJECTION_REASON_LENGTH}
-              autoComplete="off"
-              value={reason}
-              onChange={(event) => {
-                setReason(event.target.value);
-                // 填了原因就撤掉上次确认留下的前端必填提示，不等下次确认。
-                setClientReasonError(undefined);
-              }}
-            />
-          )}
-        </Field>
-      </div>
+      <VoidConfirmBody
+        target={target}
+        lang={lang}
+        formError={formError}
+        reasonError={reasonError}
+        submitting={submitting}
+        reason={reason}
+        onReasonChange={(next) => {
+          setReason(next);
+          // 填了原因就撤掉上次确认留下的前端必填提示，不等下次确认。
+          setClientReasonError(undefined);
+        }}
+      />
     </ConfirmDialog>
   );
 }
