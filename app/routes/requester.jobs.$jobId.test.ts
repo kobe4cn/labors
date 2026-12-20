@@ -7031,7 +7031,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
       expect(result.init.status).toBe(409);
       expect(result.data).toEqual({ conflict: true, intent });
       expect(await latestVariationStatus(assignment.id)).toBe("pending");
-        expect(topUpIntentCount()).toBe(0);
+      expect(topUpIntentCount()).toBe(0);
       expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
     },
   );
@@ -7099,7 +7099,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
       expect(result.data.conflict).toBe(true);
       expect(result.data.intent).toBe(intent);
       expect(await assignmentStatus(grabbed.id)).toBe("checkedIn");
-        expect(topUpIntentCount()).toBe(0);
+      expect(topUpIntentCount()).toBe(0);
       expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
     },
   );
@@ -7125,7 +7125,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
       expect(result.init.status).toBe(409);
       expect(result.data.conflict).toBe(true);
       expect(result.data.intent).toBe(intent);
-        expect(topUpIntentCount()).toBe(intentsBefore);
+      expect(topUpIntentCount()).toBe(intentsBefore);
       expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
     },
   );
@@ -7149,7 +7149,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
       expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe(
         "open",
       );
-        expect(topUpIntentCount()).toBe(0);
+      expect(topUpIntentCount()).toBe(0);
       expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
     },
   );
@@ -7175,7 +7175,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
 
       expect(result.init.status).toBe(409);
       expect(result.data).toEqual({ conflict: true, intent: "approveVariation" });
-        expect(topUpIntentCount()).toBe(0);
+      expect(topUpIntentCount()).toBe(0);
       expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
     } finally {
       vi.useRealTimers();
@@ -7506,7 +7506,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
           (await workerRouteState.repo!.listAssignments())[0].id,
         ))!.variations.at(-1)?.status,
       ).toBe("pending");
-        expect(topUpIntentCount()).toBe(0);
+      expect(topUpIntentCount()).toBe(0);
       expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
     },
   );
@@ -9449,7 +9449,7 @@ describe("/requester/jobs/:jobId action：Organization 的单（Member 以 onBeh
       );
       if (intent === "approveVariation") {
         // 批准不再直接扣款：补付走 Top-up PI（Fake 网关立即到账）。
-            expect(topUpIntentCount()).toBe(1);
+        expect(topUpIntentCount()).toBe(1);
       }
     },
   );
