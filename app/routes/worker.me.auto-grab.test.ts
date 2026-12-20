@@ -185,6 +185,7 @@ async function makeWorker1Eligible(): Promise<void> {
 function stubReliability40(): void {
   workerRouteState.disputesStub = {
     get: async () => undefined,
+    listReworkExpiring: async () => [],
     lossEventsForWorker: async (workerId) =>
       workerId === "worker-1"
         ? Array.from({ length: 3 }, (_, i) => ({

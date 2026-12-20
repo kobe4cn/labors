@@ -11,6 +11,7 @@ import {
   AdditionalBonusWorkerNotFoundError,
 } from "./additional-bonus";
 import type { MarketplaceDeps, PublishJobInput } from "./marketplace";
+import { InMemoryDisputeStore } from "./dispute";
 import {
   JobNotHideableError,
   TopUpAlreadyPaidError,
@@ -5723,6 +5724,8 @@ describe("Abandonment（#631）", () => {
 function lossEventsStub(count: number): MarketplaceDeps["disputes"] {
   return {
     get: async () => undefined,
+    // 桩只管败诉事件（#897）；Rework 到期候选按空处理（#2396）
+    listReworkExpiring: async () => [],
     lossEventsForWorker: async (workerId) =>
       workerId === "w1"
         ? Array.from({ length: count }, (_, i) => ({
@@ -13843,8 +13846,8 @@ describe("每个 Assignment 至多一次 Dispute：返工期间挡住发起、�
    * 打回发生在 NOW，1 分钟后进过 Dispute；rejections 仍是打回那一条，
    * 不加守卫时 nextAfterRejection / isReworkExpired 都会再进 Dispute。
    */
-  async function rejectedAfterDispute() {
-    const ctx = await rejectedAssignment();
+  async function rejectedAfterDispute(options?: SetupOptions) {
+    const ctx = await rejectedAssignment(options);
     ctx.clock.advance(60 * 1000);
     await ctx.repo.transitionAssignment(
       { ...ctx.rejected, disputedAt: ctx.clock.now() },
@@ -13853,9 +13856,44 @@ describe("每个 Assignment 至多一次 Dispute：返工期间挡住发起、�
     return ctx;
   }
 
+  /**
+   * rejectedAfterDispute 之上再下 Rework 留痕（#2396）：往注入的
+   * Dispute 存储种一条带 reworkOrderedAt 的记录（重交时序测试只需记录
+   * 本身，Rework 裁决的门面链路在 dispute.test.ts 走全）。下达时刻取
+   * 进 Dispute 后 1 分钟：reworkOrderedAt 比 rejectedAt 晚 2 分钟，
+   * 「rejectedAt 起算已满、reworkOrderedAt 起算未满」的窗口有 60 秒宽。
+   */
+  async function reworkOrderedAfterDispute(options?: SetupOptions) {
+    const store = new InMemoryDisputeStore();
+    const ctx = await rejectedAfterDispute({ ...options, disputes: store });
+    // 下达晚 1 分钟：reworkOrderedAt 比 rejectedAt 晚 2 分钟
+    ctx.clock.advance(60 * 1000);
+    const reworkOrderedAt = ctx.clock.now();
+    await store.create({
+      assignmentId: ctx.rejected.id,
+      jobId: ctx.rejected.jobId,
+      photoRefs: [],
+      reworkOrderedBy: "operator-1",
+      reworkOrderedAt,
+    });
+    return { ...ctx, store, reworkOrderedAt };
+  }
+
+  /** 断言该单没被自动退回：仍在 rejected、disputedAt 是进 Dispute 那次。 */
+  async function expectStillRejected(
+    marketplace: Awaited<ReturnType<typeof setup>>["marketplace"],
+    rejected: { id: string; disputedAt?: Date },
+  ) {
+    const current = await marketplace.getAssignment(rejected.id);
+    expect(current?.status).toBe("rejected");
+    expect(current?.disputedAt?.getTime()).toBe(
+      CHECK_IN_OPEN_AT.getTime() + 60 * 1000,
+    );
+  }
+
   /** rejectedAfterDispute 之上再让 Worker 重交（evidenceSubmitted、rejections 已 1 条）。 */
-  async function resubmittedAfterDispute() {
-    const ctx = await rejectedAfterDispute();
+  async function resubmittedAfterDispute(options?: SetupOptions) {
+    const ctx = await rejectedAfterDispute(options);
     const resubmitted = await ctx.marketplace.submitCompletionEvidence(
       "w1",
       ctx.rejected.id,
@@ -13867,18 +13905,156 @@ describe("每个 Assignment 至多一次 Dispute：返工期间挡住发起、�
     return { ...ctx, resubmitted };
   }
 
-  it("带 disputedAt 的 rejected 满 48 小时：advanceToNow 跳过、仍是 rejected、disputedAt 不被改写、账本不变", async () => {
+  it("带 disputedAt 的 rejected：rejectedAt 起算满 48 小时但 reworkOrderedAt 起算未满，advanceToNow 仍跳过、不退回（#2396）", async () => {
+    const { marketplace, clock, rejected } = await reworkOrderedAfterDispute();
+
+    // 时钟走到「距 Rework 下达差 60 秒」：距最后一次打回（再早 2 分钟）
+    // 已满 48 小时，isReworkExpired 已算到期——按 rejectedAt 起算会让
+    // Rework 一下达就已到期（orderRework 不追加打回条目），按
+    // reworkOrderedAt 起算未满，仍跳过
+    clock.advance(REWORK_WINDOW_MS - 60 * 1000);
+    await marketplace.advanceToNow();
+
+    await expectStillRejected(marketplace, rejected);
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("带 disputedAt、没下过 Rework（没有记录）的 rejected 满 48 小时：advanceToNow 照 #547 跳过、不退回", async () => {
     const { marketplace, clock, rejected } = await rejectedAfterDispute();
 
     clock.advance(REWORK_WINDOW_MS + 60 * 60 * 1000);
     await marketplace.advanceToNow();
 
+    await expectStillRejected(marketplace, rejected);
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("Rework 下达满 48 小时（恰好 >= 边界）未重交：advanceToNow 退回 disputed，disputedAt 不改写、账本不变、不发通知、留痕不动（#2396 验收标准 1）", async () => {
+    const { marketplace, clock, rejected, notifier, store, reworkOrderedAt } =
+      await reworkOrderedAfterDispute();
+
+    // 时钟现在就停在 reworkOrderedAt：走满 48 小时，恰好 >= 边界
+    clock.advance(REWORK_WINDOW_MS);
+    await marketplace.advanceToNow();
+
     const current = await marketplace.getAssignment(rejected.id);
-    expect(current?.status).toBe("rejected");
+    expect(current?.status).toBe("disputed");
+    // disputedAt 沿用进 Dispute 那次的值（还是同一次 Dispute，#547），
+    // 不是本次推进的时刻
+    expect(current?.disputedAt?.getTime()).toBe(
+      CHECK_IN_OPEN_AT.getTime() + 60 * 1000,
+    );
+    // 不写账本（资金留在 SECURED，ADR 0004）
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+    // 自动退回不发通知（#433 的 sandcastle:decided）：造数没发过
+    // disputeOpened，推进后也没有
+    expect(
+      notifier.items.filter((n) => n.event.kind === "disputeOpened"),
+    ).toHaveLength(0);
+    // 记录上的 Rework 留痕原样保留：之后还能提交资金类裁决
+    const record = await store.get(rejected.id);
+    expect(record?.reworkOrderedAt).toEqual(reworkOrderedAt);
+    expect(record?.verdictKind).toBeUndefined();
+    expect(record?.confirmedAt).toBeUndefined();
+  });
+
+  it("Rework 下达差 1 毫秒满 48 小时：不退回、仍是 rejected（#2396 验收标准 1）", async () => {
+    const { marketplace, clock, rejected } = await reworkOrderedAfterDispute();
+
+    // 时钟现在就停在 reworkOrderedAt：差 1 毫秒不满 48 小时
+    clock.advance(REWORK_WINDOW_MS - 1);
+    await marketplace.advanceToNow();
+
+    await expectStillRejected(marketplace, rejected);
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("Rework 期限内已重新提交（状态离开 rejected）：满 48 小时也不退回，照验收流程走（#2396 验收标准 1）", async () => {
+    const store = new InMemoryDisputeStore();
+    const { marketplace, clock, resubmitted } = await resubmittedAfterDispute({
+      disputes: store,
+    });
+    // 下达时刻取重交那一刻：期限内已重交，规则不得再碰这张单
+    const reworkOrderedAt = resubmitted.evidence?.submittedAt;
+    assert(reworkOrderedAt !== undefined);
+    await store.create({
+      assignmentId: resubmitted.id,
+      jobId: resubmitted.jobId,
+      photoRefs: [],
+      reworkOrderedBy: "operator-1",
+      reworkOrderedAt,
+    });
+
+    // 重交发生在 reworkOrderedAt（= disputedAt）同一时刻：时钟走满 48
+    // 小时，重交距自动 Acceptance 的 72 小时还远
+    clock.advance(REWORK_WINDOW_MS);
+    await marketplace.advanceToNow();
+
+    const current = await marketplace.getAssignment(resubmitted.id);
+    expect(current?.status).toBe("evidenceSubmitted");
     expect(current?.disputedAt?.getTime()).toBe(
       CHECK_IN_OPEN_AT.getTime() + 60 * 1000,
     );
     expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("两张返工中的单子同一轮到期都退回：候选恰好一次查出，不随单子数逐条查（#2396 验收标准 2）", async () => {
+    // helper 自建并注入的存储：seed 第二条记录与 spy 都得用同一个实例
+    const ctx = await reworkOrderedAfterDispute();
+    const store = ctx.store;
+    // 同一 setup 里推进第二张单到「进过 Dispute、被退回返工」：换 w2
+    // 抓（同一 Worker 持有的 in-progress 单与窗口重叠时 Grab 被拒）
+    const job2 = await ctx.marketplace.publishJob(publishInput("r1"));
+    const grabbed2 = await ctx.marketplace.grab("w2", job2.id);
+    await ctx.marketplace.checkIn("w2", grabbed2.id, {
+      beforePhotos: [withCapture("before-photo-bytes-2")],
+    });
+    const submitted2 = await ctx.marketplace.submitCompletionEvidence(
+      "w2",
+      grabbed2.id,
+      {
+        photos: [withCapture("after-photo-bytes-3"), withCapture("after-photo-bytes-4")],
+        note: { text: "Done again.", lang: "en" },
+      },
+    );
+    const rejected2 = await ctx.marketplace.reject("r1", submitted2.id, {
+      reason: { text: "Still broken.", lang: "en" },
+      photos: ["rejection-photo-bytes-2"],
+    });
+    const disputed2At = ctx.clock.now();
+    await ctx.repo.transitionAssignment(
+      { ...rejected2, disputedAt: disputed2At },
+      preconditionOf("rejected", rejected2),
+    );
+    await store.create({
+      assignmentId: rejected2.id,
+      jobId: rejected2.jobId,
+      photoRefs: [],
+      reworkOrderedBy: "operator-1",
+      reworkOrderedAt: disputed2At,
+    });
+
+    const spy = vi.spyOn(store, "listReworkExpiring");
+    // 两个 Job 都发布过：账本条数按推进前取（退回不写账，条数不变）。
+    // 时钟停在第二条的 reworkOrderedAt：走满 48 小时两条恰好同时到期
+    const ledgerBefore = await ctx.marketplace.getLedger();
+    ctx.clock.advance(REWORK_WINDOW_MS);
+    await ctx.marketplace.advanceToNow();
+
+    expect(spy).toHaveBeenCalledTimes(1);
+    spy.mockRestore();
+    for (const [rejected, disputedAt] of [
+      [ctx.rejected, new Date(CHECK_IN_OPEN_AT.getTime() + 60 * 1000)],
+      [rejected2, disputed2At],
+    ] as const) {
+      const current = await ctx.marketplace.getAssignment(rejected.id);
+      expect(current?.status).toBe("disputed");
+      // disputedAt 各自沿用进 Dispute 那次的值
+      expect(current?.disputedAt?.getTime()).toBe(disputedAt.getTime());
+    }
+    expect(await ctx.marketplace.getLedger()).toHaveLength(
+      ledgerBefore.length,
+    );
   });
 
   it("带 disputedAt 的 rejected：Worker 再调 raiseDispute 抛错、状态不变", async () => {

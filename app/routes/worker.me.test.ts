@@ -597,6 +597,7 @@ describe("/worker/me loader：Reliability 卡片（#635）", () => {
     // 只给 worker-1 三条，at 都在 T0。
     workerRouteState.disputesStub = {
       get: async () => undefined,
+      listReworkExpiring: async () => [],
       lossEventsForWorker: async (workerId) =>
         workerId === "worker-1"
           ? Array.from({ length: 3 }, (_, i) => ({

@@ -87,7 +87,10 @@ export const workerRouteState = {
   // createMarketplace（getServerDisputes 不受影响，仍用完整 store）——
   // 只需要固定 lossEventsForWorker 的返回时用，写法照
   // app/core/marketplace.test.ts 的 lossEventsStub。
-  disputesStub: undefined as Pick<DisputeStore, "get" | "lossEventsForWorker"> | undefined,
+  disputesStub: undefined as Pick<
+    DisputeStore,
+    "get" | "lossEventsForWorker" | "listReworkExpiring"
+  > | undefined,
   // Warranty Recovery 事件桩（#1048）：设了就传给 createMarketplace 的
   // recoveries——只需要固定 recoveryEventsForWorker 的返回时用，写法同
   // disputesStub。
