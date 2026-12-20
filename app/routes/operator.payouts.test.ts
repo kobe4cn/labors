@@ -4,8 +4,8 @@
 //（展示串在服务端拼好；金额仍下发 cents，由组件的 Money 加 NZ$ 前缀）；
 // #375 的执行打款 action：拒绝路径一律不写库（withoutWrite 回归网）。
 // #1309 起 action 不再按网关可用性挡 503（建批不调网关，ADR 0015）；
-// #2366 起「动钱开关」删了，marketplace 的 mock 工厂不再提供网关可用性：
-// 路由再读它只会拿到 undefined，回归网由这条结构保证。
+// #2366 起只认 Fake 的「动钱开关」删了，正式模块和 mock 工厂都不再导出
+// 网关可用性；下面两条「网关不可用也照样成功」的用例改成只测建批 / 发奖励。
 // loader 的预览（previewPayout：能入批的 Worker + 缺银行账户的 Worker）、
 // 历史行按批次行统计与行状态也在这里测（#1309，ADR 0015）。
 // repository.server / marketplace.server 换成内存 fake，夹具（mock 工厂、共享
