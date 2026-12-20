@@ -1715,7 +1715,7 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
     expect(section).toContain(">Pending finance confirmation</p>");
     expect(section.split('role="alert"').length - 1).toBe(1);
     expect(section).toContain(
-      "This confirmation did not include the submitted time recorded when the page loaded.",
+      "This request did not include the submitted time recorded when the page loaded.",
     );
     expect(countButtons(section, "Confirm ruling")).toBe(1);
     expect(countButtons(section, "Reject ruling")).toBe(1);
