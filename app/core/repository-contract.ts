@@ -8880,6 +8880,13 @@ export function repositoryContract(
             [entryB.id, new Set(["re_vref_b"])],
           ]),
         );
+        // 只查一条分录时，另一条分录的作废号不能混进来
+        expect(await repo.listGatewayRefundVoidedReferences([entryA.id])).toEqual(
+          new Map([[entryA.id, new Set(["re_vref_a"])]]),
+        );
+        expect(await repo.listGatewayRefundVoidedReferences([entryB.id])).toEqual(
+          new Map([[entryB.id, new Set(["re_vref_b"])]]),
+        );
       });
 
       it("同一分录作废两次（作废→重派→再作废）：两条退款号都在集合里，作废前的未作废行不算", async () => {
