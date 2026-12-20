@@ -124,7 +124,7 @@ const zhCN: Record<keyof typeof enOperatorDisputeEvidence, string> = {
   "operator.disputeEvidence.form.error.badFaithReasonInvalid":
     "理由包含不允许的字符或过长。",
   "operator.disputeEvidence.form.error.conflict":
-    "这单 Dispute 已有裁决、或已不在 Dispute 中，请刷新页面查看最新状态。",
+    "这单 Dispute 的裁决已被确认、或已被驳回或改过、或已不在 Dispute 中，请刷新页面查看最新状态。",
   // 撤销特有的冲突键（#1324 拆 3/3）：与裁决的 conflict 分开——两个表单
   // 同页，提示不能混用。
   "operator.disputeEvidence.form.error.revokeConflict":
@@ -139,6 +139,12 @@ const zhCN: Record<keyof typeof enOperatorDisputeEvidence, string> = {
     "确认后会按这条裁决写账本并结案，不可撤销。",
   "operator.disputeEvidence.confirm.selfSubmitted":
     "你提交的裁决需要另一位财务确认。",
+  "operator.disputeEvidence.confirm.reject": "驳回裁决",
+  "operator.disputeEvidence.confirm.rejecting": "驳回中",
+  "operator.disputeEvidence.confirm.rejectHint":
+    "驳回后裁决回到未裁决，由运营重新提交；驳回不动钱。",
+  "operator.disputeEvidence.confirm.invalidSubmittedAt":
+    "这次确认没有带上页面打开时记录的提交时刻，请刷新页面后重新确认。",
   "operator.disputeEvidence.variationStatus.pending": "待批准",
   "operator.disputeEvidence.variationStatus.approved": "已批准",
   "operator.disputeEvidence.variationStatus.rejected": "已拒绝",

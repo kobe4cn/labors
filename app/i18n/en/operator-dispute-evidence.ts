@@ -140,7 +140,7 @@ export default {
   "operator.disputeEvidence.form.error.badFaithReasonInvalid":
     "The reason contains characters that are not allowed or is too long.",
   "operator.disputeEvidence.form.error.conflict":
-    "This dispute has already been ruled on or is no longer disputed. Reload the page to see the current state.",
+    "This dispute has already been confirmed, the ruling was rejected or changed, or it is no longer disputed. Reload the page to see the current state.",
   // Revoke-specific conflict (#1324, part 3/3): separate from the ruling's
   // conflict — the two forms share the page, the notices must not mix.
   "operator.disputeEvidence.form.error.revokeConflict":
@@ -155,6 +155,12 @@ export default {
     "Confirming writes this ruling to the ledger and resolves the dispute. It cannot be undone.",
   "operator.disputeEvidence.confirm.selfSubmitted":
     "A ruling you submitted must be confirmed by another finance operator.",
+  "operator.disputeEvidence.confirm.reject": "Reject ruling",
+  "operator.disputeEvidence.confirm.rejecting": "Rejecting",
+  "operator.disputeEvidence.confirm.rejectHint":
+    "Rejecting returns the dispute to unruled so the operator can submit a new ruling. It does not move money.",
+  "operator.disputeEvidence.confirm.invalidSubmittedAt":
+    "This confirmation did not include the submitted time recorded when the page loaded. Reload the page and confirm again.",
   "operator.disputeEvidence.variationStatus.pending": "Pending approval",
   "operator.disputeEvidence.variationStatus.approved": "Approved",
   "operator.disputeEvidence.variationStatus.rejected": "Rejected",

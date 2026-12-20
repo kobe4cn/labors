@@ -1,0 +1,149 @@
+// Dispute 后续 2/5（#2397，票面 E2E）：Operator 证据页 finance「驳回」待
+// 确认的资金类裁决。general Operator 提交全额付 Worker 的裁决后，finance
+// 打开证据页，「确认」旁出现「驳回」；点「驳回」回到证据页，裁决回到未
+// 裁决、资金类裁决表单重新出现，账本不动（驳回不写分录）。general 重新
+// 提交裁决，finance 重新打开页面点「确认结案」到已结案——确认带上页面读
+// 到的那次提交的时刻（#2397 防ABA），重新打开后拿到的是新提交的时刻，
+// 确认成功、按新裁决记账。
+//
+// 造数走 flow.ts 夹具（写法同 requester-split-verdict-scenario）。文件名
+// 按字母序排在 main-flow 之前（workers: 1）：重新提交的裁决必须是
+// refundRequester——只退发单方、不给 Worker 记 PAYABLE，否则 main-flow
+// #374「Payables waiting on a bank account」写死的行数会多出 worker-2397
+// 的应付。只有 finance Operator 登录页面（号码 +64212397004，整场登录
+// 一次），general Operator 只走命令层、不占发码限频。
+import { expect, test } from "@playwright/test";
+
+import { repo } from "./support/db";
+import {
+  grabAndCheckIn,
+  publishE2eJob,
+  raiseE2eDisputeWithPhoto,
+  rejectOnce,
+  submitEvidence,
+  submitMoneyVerdict,
+} from "./support/flow";
+import { login } from "./support/login";
+import { fullPageScreenshot } from "./support/screenshot";
+
+const ACCOUNTS = {
+  requester: { id: "requester-2397", phone: "+64212397001", role: "requester" },
+  worker: { id: "worker-2397", phone: "+64212397002", role: "worker" },
+  operator: { id: "operator-2397", phone: "+64212397003", role: "operator" },
+  financeOperator: {
+    id: "operator-2397-finance",
+    phone: "+64212397004",
+    role: "operator",
+    operatorPermission: "finance",
+  },
+} as const;
+
+const JOB_TITLE = "E2E reject verdict scenario job";
+const SHOTS = "test-results/dispute-reject-verdict";
+
+test("证据页 finance 驳回待确认裁决：回到未裁决、资金类表单重新出现、账本不变；重新提交后确认结案（#2397）", async ({
+  page,
+}) => {
+  for (const account of Object.values(ACCOUNTS)) {
+    await repo.createUser(account);
+  }
+  await repo.updateUserDisplayName(
+    ACCOUNTS.financeOperator.id,
+    "Ops Finance 2397",
+  );
+  const job = await publishE2eJob(ACCOUNTS.requester.id, JOB_TITLE);
+  const assignment = await grabAndCheckIn(ACCOUNTS.worker.id, job.id);
+  await submitEvidence(ACCOUNTS.worker.id, assignment.id);
+  await rejectOnce(ACCOUNTS.requester.id, assignment.id);
+  await raiseE2eDisputeWithPhoto(ACCOUNTS.worker.id, assignment.id);
+  // general Operator 提交资金类裁决（夹具直调）：待财务确认、不动账本。
+  await submitMoneyVerdict(ACCOUNTS.operator.id, assignment.id, {
+    kind: "payWorker",
+  });
+
+  const ledgerBeforeReject = await repo.listLedgerEntries();
+  await login(
+    page,
+    ACCOUNTS.financeOperator.phone,
+    `/operator/disputes/${assignment.id}`,
+  );
+
+  // 裁决状态卡：标题是 h2，卡片是它的父元素（写法同 #1295 的用例）。
+  const rulingCard = page
+    .getByRole("heading", { name: "Ruling status" })
+    .locator("..");
+  await expect(rulingCard).toHaveCount(1);
+  await expect(
+    rulingCard.getByText("Pending finance confirmation"),
+  ).toBeVisible();
+  // 确认与驳回并排（#2397）：finance 两个入口各恰好一个，驳回带「不动钱」
+  // 的提示。
+  await expect(
+    rulingCard.getByRole("button", { name: "Confirm ruling" }),
+  ).toHaveCount(1);
+  const rejectTrigger = rulingCard.getByRole("button", {
+    name: "Reject ruling",
+  });
+  await expect(rejectTrigger).toHaveCount(1);
+  await expect(
+    rulingCard.getByText(
+      "Rejecting returns the dispute to unruled so the operator can submit a new ruling. It does not move money.",
+    ),
+  ).toBeVisible();
+
+  // 点「驳回」：提交 intent=rejectVerdict 后回证据页，裁决显示未裁决、
+  // 资金类裁决表单重新出现，确认与驳回入口消失。
+  await rejectTrigger.click();
+  await expect(rulingCard.getByText("Not ruled", { exact: true })).toBeVisible();
+  await expect(
+    rulingCard.getByRole("button", { name: "Submit ruling" }),
+  ).toBeVisible();
+  await expect(
+    rulingCard.getByRole("button", { name: "Confirm ruling" }),
+  ).toHaveCount(0);
+  await expect(
+    rulingCard.getByRole("button", { name: "Reject ruling" }),
+  ).toHaveCount(0);
+  // 驳回不动钱：账本与驳回前完全一致（验收标准 1 的账本不变）。
+  expect(await repo.listLedgerEntries()).toEqual(ledgerBeforeReject);
+  await fullPageScreenshot(page, `${SHOTS}/01-rejected-back-to-unruled.png`);
+
+  // general Operator 重新提交（夹具直调）：refundRequester 只退发单方、
+  // 不给 Worker 记 PAYABLE（见文件头）。
+  await submitMoneyVerdict(ACCOUNTS.operator.id, assignment.id, {
+    kind: "refundRequester",
+  });
+
+  // 重新打开证据页（reload 重跑 loader）：拿到新裁决与它页面的提交时刻，
+  // 「确认」带回的就是这次读到的时刻（防ABA的正路径）。裁决内容行按
+  // <dd> 断言——关闭态也渲染的确认弹窗里有同样的裁决文案，整卡 getByText
+  // 会撞到两个元素。
+  await page.reload();
+  await expect(
+    rulingCard.getByText("Pending finance confirmation"),
+  ).toBeVisible();
+  await expect(
+    rulingCard.locator("dd").filter({ hasText: "Refund requester in full" }),
+  ).toHaveCount(1);
+
+  await rulingCard.getByRole("button", { name: "Confirm ruling" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText(JOB_TITLE);
+  await expect(dialog).toContainText("Refund requester in full");
+  await expect(dialog).toContainText("NZ$120.00");
+  await dialog.getByRole("button", { name: "Confirm and resolve" }).click();
+
+  // 已结案：状态名、确认留痕（displayName 口径）都按新裁决显示，确认与
+  // 驳回入口不再出现。
+  await expect(rulingCard.getByText("Resolved", { exact: true })).toBeVisible();
+  const confirmedByRow = rulingCard
+    .locator("dt", { hasText: /^Confirmed by$/ })
+    .locator("..");
+  await expect(confirmedByRow).toHaveCount(1);
+  await expect(confirmedByRow.locator("dd")).toHaveText("Ops Finance 2397");
+  await expect(
+    rulingCard.getByRole("button", { name: "Reject ruling" }),
+  ).toHaveCount(0);
+  await fullPageScreenshot(page, `${SHOTS}/02-confirmed-resolved.png`);
+});
