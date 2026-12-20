@@ -2404,12 +2404,14 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
       },
     });
 
-    const card = cardContents(html).find((segment) =>
+    // 先断言取消金额卡恰好一张，再在卡里按行断言（#2335 review）。
+    const cards = cardContents(html).filter((segment) =>
       segment.includes("Amounts after cancelling"),
     );
-    expect(card).toBeDefined();
+    expect(cards).toHaveLength(1);
+    const card = cards[0]!;
     const rows =
-      card!.match(/<div class="flex items-baseline[^"]*">[\s\S]*?<\/div>/g) ??
+      card.match(/<div class="flex items-baseline[^"]*">[\s\S]*?<\/div>/g) ??
       [];
     const refundedRow = rows.find((row) =>
       row.includes("Job price refunded"),
@@ -2426,6 +2428,47 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     expect(shortfallRow).not.toContain("NZ$90.00");
     // 处理中行不再出现（去掉 processingCents 归 0 的拆分这条会红）。
     expect(card).not.toContain("Job price refund processing");
+  });
+
+  it("zh-CN：Grab 后取消、部分退款（差额记录）：已退行与终态差额行分开，没有处理中行（#2335）", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "cancelled",
+        canEdit: false,
+        canCancel: false,
+        postGrabCancel: {
+          refundCents: 12000,
+          callOutFeeCents: 0,
+          serviceFeeCents: 630,
+          refundedCents: 9000,
+          processingCents: 0,
+          notAutoRefundedCents: 3000,
+        },
+      },
+      "zh-CN",
+    );
+
+    const cards = cardContents(html).filter((segment) =>
+      textsOf(segment, "h2").includes("取消后的金额"),
+    );
+    expect(cards).toHaveLength(1);
+    const card = cards[0]!;
+    const rows =
+      card.match(/<div class="flex items-baseline[^"]*">[\s\S]*?<\/div>/g) ??
+      [];
+    const refundedRow = rows.find((row) => row.includes("退回工单价格"));
+    expect(refundedRow).toBeDefined();
+    expect(refundedRow).toContain("NZ$90.00");
+    expect(refundedRow).not.toContain("NZ$30.00");
+    const shortfallRow = rows.find((row) =>
+      row.includes("工单价格差额（不会自动退回）"),
+    );
+    expect(shortfallRow).toBeDefined();
+    expect(shortfallRow).toContain("NZ$30.00");
+    expect(shortfallRow).not.toContain("NZ$90.00");
+    expect(card).not.toContain("工单价格退款处理中");
+    expect(card).not.toContain("退款处理中");
   });
 
   // Call-out Fee ≥ 托管净额时账本里没有 "Refund" 分录，两格都是 0：
