@@ -695,9 +695,10 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
     async rejectVariation(requesterId, assignmentId) {
       const current = await repo.getAssignment(assignmentId);
       ensureVariationRespondable(current, assignmentId, requesterId);
-      // 拒绝不读 Job（没有 Category 快照的旧 Job 也能拒绝）、不碰
-      // payments、不写账本：Grab 之后 Service Fee 一律不退（ADR 0004），
-      // 0 元的「拒绝」账目也不写（#18 的决定）。
+      // 拒绝不读 Job（没有 Category 快照的旧 Job 也能拒绝）、不扣款、
+      // 不写账本：Grab 之后 Service Fee 一律不退（ADR 0004），0 元的
+      // 「拒绝」账目也不写（#18 的决定）。唯一碰 payments 的是转移成功后
+      // 取消名下待补付 Top-up 的 PI（#2349，见下）。
       const now = clock.now();
       const next = await repo.transitionAssignment(
         respondToLatestVariation(current, "rejected", now),
