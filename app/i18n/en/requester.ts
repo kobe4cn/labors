@@ -360,6 +360,14 @@ export default {
   "requester.jobDetail.refundProcessing.title": "Refund processing",
   "requester.jobDetail.refundProcessing.note":
     "Your refund has been submitted and usually arrives within a few minutes to a few business days.",
+  // 差额记录是终止状态（#2335 拍板：推翻 #1852 的「差额按处理中显示」，
+  // 见 #2096 Q2：等人工处理、不重试）：单独成卡，每行先出分录标签，再
+  // 出已退与差额两个金额（fillTemplate 填充，分开写不合并，ADR 0004）。
+  // 标题不与 "Refunded" / "Refund processing" 相同，e2e 按 exact: true
+  // 区分三张卡。
+  "requester.jobDetail.refundShortfall.title": "Refund shortfall",
+  "requester.jobDetail.refundShortfall.line":
+    "Refunded {refunded}; {shortfall} will not be refunded automatically.",
   // Grab 后取消的金额卡（#893）：金额全部取自账本，不用「结算」
   // （GLOSSARY 把 Settlement 列为 Avoid）；标题不含 "Refunded"，
   // e2e 靠它断言退款区出现 0 次。分行展示，不加合计（ADR 0004 第 4 条）。
@@ -369,6 +377,10 @@ export default {
   // "Refunded"，退款还没派发时不许显示「Refunded」（#1852）。
   "requester.jobDetail.postGrabCancel.refundProcessing":
     "Job price refund processing",
+  // 差额记录的终态行（#2335）：不会自动退回的部分，与已退 / 处理中
+  // 两行分开，各自带金额。
+  "requester.jobDetail.postGrabCancel.refundShortfall":
+    "Job price shortfall (will not be refunded automatically)",
   "requester.jobDetail.postGrabCancel.callOutFee": "Call-out Fee (paid to worker)",
   "requester.jobDetail.postGrabCancel.serviceFeeKept":
     "Service Fee (not refunded)",
@@ -380,6 +392,10 @@ export default {
     "The worker abandoned this job after the start time. The job price has been refunded; the Service Fee is not refunded. You can re-publish it with the same details.",
   "requester.jobDetail.republish.hintProcessing":
     "The worker abandoned this job after the start time. Your job price refund is being processed; the Service Fee is not refunded. You can re-publish it with the same details.",
+  // 差额是终态（#2335）：partial 变体——已退与差额两个金额由页面用
+  // fillTemplate 填充（分开写，不合并成一个总数，ADR 0004）。
+  "requester.jobDetail.republish.hintShortfall":
+    "The worker abandoned this job after the start time. {refunded} of the job price has been refunded; {shortfall} will not be refunded automatically. The Service Fee is not refunded. You can re-publish it with the same details.",
   "requester.jobDetail.republish.link": "Re-publish this job",
   // 支付失败的单只读（#1414，#695 决定 Q2=A）：提示、「从我的单里隐藏」
   // 按钮、去发布页的链接；409 的冲突文案单独一条（不落到 editConflict）。

@@ -1,6 +1,6 @@
 // refundLineDisplay（#1875）：详情页退款区一行按网关结果显示
-// Refunded / Refund processing 的金额拆分。写法同 cancel-settlement.test.ts
-// 的「refundCardAmounts（#1872）」。
+// Refunded / Refund processing / 差额终态的金额拆分。写法同
+// cancel-settlement.test.ts 的「refundCardAmounts（#1872）」。
 import { describe, expect, it } from "vitest";
 
 import { InMemoryRepository } from "../core/fakes";
@@ -33,6 +33,7 @@ describe("refundLineDisplay（#1875）", () => {
     expect(refundLineDisplay(12000)).toEqual({
       refundedCents: 0,
       processingCents: 12000,
+      notAutoRefundedCents: 0,
     });
   });
 
@@ -40,6 +41,7 @@ describe("refundLineDisplay（#1875）", () => {
     expect(refundLineDisplay(12000, refund())).toEqual({
       refundedCents: 12000,
       processingCents: 0,
+      notAutoRefundedCents: 0,
     });
   });
 
@@ -47,30 +49,43 @@ describe("refundLineDisplay（#1875）", () => {
     expect(refundLineDisplay(12000, refund({ amount: 11000 }))).toEqual({
       refundedCents: 11000,
       processingCents: 1000,
+      notAutoRefundedCents: 0,
     });
   });
 
-  it("有 refund + shortfall（部分退款封顶，#1036）：已退部分 Refunded、差额处理中", () => {
+  it("有 refund + shortfall（部分退款封顶，#1036）：已退部分 Refunded、差额是终态不算处理中（#2335）", () => {
     expect(
       refundLineDisplay(12000, refund({ amount: 9000 }), shortfall({
         entryAmount: 12000,
         refundedAmount: 9000,
         shortfall: 3000,
       })),
-    ).toEqual({ refundedCents: 9000, processingCents: 3000 });
+    ).toEqual({ refundedCents: 9000, processingCents: 0, notAutoRefundedCents: 3000 });
   });
 
-  it("只有 shortfall、refundedAmount 为 0（可退余额为 0）：全部处理中", () => {
+  it("只有 shortfall、refundedAmount 为 0（可退余额为 0）：全部按终态显示，不显示处理中（#2335）", () => {
     expect(refundLineDisplay(12000, undefined, shortfall())).toEqual({
       refundedCents: 0,
-      processingCents: 12000,
+      processingCents: 0,
+      notAutoRefundedCents: 12000,
     });
+  });
+
+  it("差额已为 0 的 shortfall 记录（补登后差额清零）：全部 Refunded，不出终态金额（#2335）", () => {
+    expect(
+      refundLineDisplay(
+        12000,
+        refund({ amount: 12000 }),
+        shortfall({ refundedAmount: 12000, shortfall: 0 }),
+      ),
+    ).toEqual({ refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 });
   });
 
   it("网关退款金额大于应退：已退封顶为应退金额，处理中为 0（#1875 验收补）", () => {
     expect(refundLineDisplay(12000, refund({ amount: 15000 }))).toEqual({
       refundedCents: 12000,
       processingCents: 0,
+      notAutoRefundedCents: 0,
     });
   });
 
@@ -81,10 +96,10 @@ describe("refundLineDisplay（#1875）", () => {
         refund({ amount: 9000 }),
         shortfall({ refundedAmount: 8000 }),
       ),
-    ).toEqual({ refundedCents: 8000, processingCents: 4000 });
+    ).toEqual({ refundedCents: 8000, processingCents: 0, notAutoRefundedCents: 4000 });
   });
 
-  it("网关外登记的部分退款（registerExternalRefund 带 shortfall，#2274）：按登记写出的记录显示已退部分 Refunded、差额处理中", async () => {
+  it("网关外登记的部分退款（registerExternalRefund 带 shortfall，#2274）：按登记写出的记录显示已退部分，差额按终态（#2335）", async () => {
     const repo = new InMemoryRepository();
     expect(
       await repo.registerExternalRefund({
@@ -104,12 +119,17 @@ describe("refundLineDisplay（#1875）", () => {
     expect(shortfalls).toHaveLength(1);
     expect(refundLineDisplay(12000, refunds[0], shortfalls[0])).toEqual({
       refundedCents: 9900,
-      processingCents: 2100,
+      processingCents: 0,
+      notAutoRefundedCents: 2100,
     });
   });
 
-  it("0 元行（没有退款分录的 Service Fee）：两格都是 0，不显示处理中", () => {
-    expect(refundLineDisplay(0)).toEqual({ refundedCents: 0, processingCents: 0 });
+  it("0 元行（没有退款分录的 Service Fee）：三格都是 0，不显示处理中", () => {
+    expect(refundLineDisplay(0)).toEqual({
+      refundedCents: 0,
+      processingCents: 0,
+      notAutoRefundedCents: 0,
+    });
   });
 
   describe("按资金来源拆退的 parts 合计（#2090）", () => {
@@ -117,17 +137,19 @@ describe("refundLineDisplay（#1875）", () => {
       expect(refundLineDisplay(12000, undefined, undefined, 12000)).toEqual({
         refundedCents: 12000,
         processingCents: 0,
+        notAutoRefundedCents: 0,
       });
     });
 
-    it("parts 合计不足（某笔 PI 还没退）：差额显示处理中", () => {
+    it("parts 合计不足（某笔 PI 还没退）：差额显示处理中，不误判成终态（#2335）", () => {
       expect(refundLineDisplay(12000, undefined, undefined, 7000)).toEqual({
         refundedCents: 7000,
         processingCents: 5000,
+        notAutoRefundedCents: 0,
       });
     });
 
-    it("parts 与 shortfall 同时存在：以 shortfall.refundedAmount 为准", () => {
+    it("parts 与 shortfall 同时存在：以 shortfall.refundedAmount 为准，差额按终态（#2335）", () => {
       expect(
         refundLineDisplay(
           12000,
@@ -135,13 +157,14 @@ describe("refundLineDisplay（#1875）", () => {
           shortfall({ refundedAmount: 9000, shortfall: 3000 }),
           12000,
         ),
-      ).toEqual({ refundedCents: 9000, processingCents: 3000 });
+      ).toEqual({ refundedCents: 9000, processingCents: 0, notAutoRefundedCents: 3000 });
     });
 
     it("parts 合计超过分录金额：已退封顶为分录金额", () => {
       expect(refundLineDisplay(12000, undefined, undefined, 15000)).toEqual({
         refundedCents: 12000,
         processingCents: 0,
+        notAutoRefundedCents: 0,
       });
     });
   });
