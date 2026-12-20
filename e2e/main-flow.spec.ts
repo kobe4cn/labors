@@ -8656,7 +8656,8 @@ test.describe.serial("主链路", () => {
   // Worker 在 UI 上提出 Variation、Requester 批准 / 拒绝（#399 / #602）：
   // 独立新工单（自己的 checkedIn 单，不动主链路的 assignmentId；本测试
   // 收尾把 Variation 批准 / 拒绝掉，不在主链上留 pending 卡住完工提交）。
-  // 提出不采集定位：普通表单直接提交；批准要网关，由测试进程直调。
+  // 提出不采集定位：普通表单直接提交；批准要收款开关打开（e2e 服务
+  // 关着），由测试进程直调。
   test("Worker 在 UI 上提出 Variation、Requester 批准 / 拒绝（#399 / #602）", async () => {
     const page = workerPage!;
     const variationJob = await publishE2eJob(
@@ -8729,8 +8730,11 @@ test.describe.serial("主链路", () => {
 
     // 4. Requester 详情页（#602）：待批准卡显示追加金额 NZ$50.00、说明
     //    原文、单独一行的追加 Service Fee NZ$2.50（只收比例部分：5%）。
-    //    e2e 服务是生产构建、没有支付网关，「Approve」不渲染（loader 的
-    //    paymentAvailable），只渲染「Reject」；价格区仍是发布时的两行。
+    //    e2e 服务是生产构建、STRIPE_ALLOW_TEST_KEYS 置空，收款开关关着
+    //    （#1993 拆 1/3 起入口与发布同一口径），「Approve」不渲染（loader
+    //    的 paymentAvailable），只渲染「Reject」；价格区仍是发布时的两行。
+    //    开关打开时卡片有「Approve」、没有下面那行说明，由 render 测试
+    //    与 dev 服务的浏览器验收覆盖（e2e 服务开不了收款开关）。
     const requester = requesterPage!;
     // #784 起取消确认框（未打开的 <dialog>）也渲染退款 / Service Fee 金额，
     // 金额断言只认页面上可见的那一份。
@@ -8765,7 +8769,7 @@ test.describe.serial("主链路", () => {
     await expect(
       requester.getByRole("button", { name: "Approve" }),
     ).toHaveCount(0);
-    // 网关不支持追加扣款时（e2e 服务没有支付网关），待批准卡片按钮区上方
+    // 收款开关关着时（e2e 服务的情形），待批准卡片按钮区上方
     // 有一行说明（#1854）：暂不支持在线批准，可以拒绝或走聊天。
     await expect(
       requester
@@ -8778,8 +8782,9 @@ test.describe.serial("主链路", () => {
     await expect(shown("NZ$120.00")).toBeVisible();
     await expect(shown("NZ$6.30")).toBeVisible();
 
-    // 4b. 生产入口仍关着（#2186，ADR 0018 先记待补付；由 #1993 打开）：
-    //    绕过 UI 在页面里同源 POST intent=approveVariation，网关不可用时
+    // 4b. 收款开关关着时入口仍拒（#2186，ADR 0018 先记待补付；#1993 拆
+    //    1/3 起入口判定改用收款开关）：
+    //    绕过 UI 在页面里同源 POST intent=approveVariation，开关关着时
     //    action 在调命令前回 503，不记 Top-up、不跳付款页；刷新后 Variation
     //    仍是待批准，「Reject」还在。
     const approveStatus = await requester.evaluate(async (jobId) => {
@@ -8806,7 +8811,7 @@ test.describe.serial("主链路", () => {
       requester.getByText("Approved additional amount"),
     ).toHaveCount(0);
 
-    // 5. 批准（#602）：UI 按钮要网关，由测试进程直调真实
+    // 5. 批准（#602）：UI 按钮要收款开关打开，由测试进程直调真实
     //    approveVariation（support/flow 夹具的通行做法），断言批准后的展示：
     //    Job 价格 NZ$120.00、发布时 Service Fee NZ$6.30、已批准的追加
     //    金额 NZ$50.00、追加的 Service Fee NZ$2.50 四行分开，没有合并成
