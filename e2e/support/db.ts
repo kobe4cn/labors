@@ -90,14 +90,10 @@ export function marketplace() {
   );
 }
 
-/**
- * 站内通知真实落库的 Marketplace（#1780）：同 marketplace()，但 notifier
- * 照生产组装（app/core/marketplace.server.ts）用 SmsNotifier 包
- * PostgresNotifier——通知写进同一个库，Worker 的通知页读得到；短信出口
- * 是 FakeSmsSender，一并返回给调用方断言「没发短信」。用于批准 Variation
- * 这类要网关、UI 走不到、又要看站内通知的步骤。
- */
-export function marketplaceWithInbox() {
+// 站内通知照生产组装（app/core/marketplace.server.ts）：SmsNotifier 包
+// PostgresNotifier，通知写进同一个库，Worker 的通知页读得到；短信出口是
+// FakeSmsSender。clock 与 marketplace 共用同一个，所以一并返回。
+function inboxNotifier() {
   const clock = { now: () => new Date() };
   const sms = new FakeSmsSender();
   const notifier = new SmsNotifier({
@@ -106,6 +102,18 @@ export function marketplaceWithInbox() {
     users: repo,
     clock,
   });
+  return { clock, sms, notifier };
+}
+
+/**
+ * 站内通知真实落库的 Marketplace（#1780）：同 marketplace()，但 notifier
+ * 照生产组装（app/core/marketplace.server.ts）用 SmsNotifier 包
+ * PostgresNotifier——通知写进同一个库，Worker 的通知页读得到；短信出口
+ * 是 FakeSmsSender，一并返回给调用方断言「没发短信」。用于批准 Variation
+ * 这类要网关、UI 走不到、又要看站内通知的步骤。
+ */
+export function marketplaceWithInbox() {
+  const { clock, sms, notifier } = inboxNotifier();
   const commands = withInstantPayment(
     createMarketplace({
       clock,
@@ -182,14 +190,7 @@ export async function advanceRefunds(): Promise<void> {
  * backwards），同一毫秒内的第二次调用直接返回、不执行规则。
  */
 export async function advanceAutoGrab(): Promise<void> {
-  const clock = { now: () => new Date() };
-  const sms = new FakeSmsSender();
-  const notifier = new SmsNotifier({
-    inner: new PostgresNotifier(pool),
-    sms,
-    users: repo,
-    clock,
-  });
+  const { clock, sms, notifier } = inboxNotifier();
   let m: ReturnType<typeof createMarketplace>;
   m = createMarketplace({
     clock,
@@ -214,14 +215,7 @@ export async function advanceAutoGrab(): Promise<void> {
  * 会在别人复用时意外确认到账。
  */
 function variationTopUpMarketplace() {
-  const clock = { now: () => new Date() };
-  const sms = new FakeSmsSender();
-  const notifier = new SmsNotifier({
-    inner: new PostgresNotifier(pool),
-    sms,
-    users: repo,
-    clock,
-  });
+  const { clock, sms, notifier } = inboxNotifier();
   return createMarketplace({
     clock,
     repo,
