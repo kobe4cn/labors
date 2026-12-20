@@ -844,6 +844,15 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByText("Failed to send the text message. Please try again in a minute."),
     ).toBeVisible({ timeout: 15_000 });
+    // #2418：开发环境发码失败会进验证码步骤并提示用 dev-login-code-cli 取码；
+    // 生产构建（e2e 跑的就是）行为不变——停在填手机号这一步，没有验证码输入框，
+    // 也没有开发环境的提示。dev 分支由 app/routes/login.test.ts、
+    // login.render.test.tsx 锁住。
+    await expect(page.getByLabel("Mobile number")).toBeVisible();
+    await expect(page.locator('input[name="code"]')).toHaveCount(0);
+    await expect(page.locator("body")).not.toContainText(
+      /dev-login-code-cli|dev environment/i,
+    );
     await page.unroute(loginPost);
 
     await login(page, REQUESTER_PHONE, "/requester/jobs");
