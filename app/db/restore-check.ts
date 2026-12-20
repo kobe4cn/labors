@@ -33,7 +33,7 @@ export interface RestoreCheckOptions {
   keyVersion?: number;
 }
 
-/** 行数核对的 15 张表，照 runbook「恢复后核对清单」第 1 步原文，固定顺序。 */
+/** 行数核对的 16 张表，照 runbook「恢复后核对清单」第 1 步原文，固定顺序。 */
 const ROW_COUNT_TABLES = [
   "users",
   "jobs",
@@ -46,6 +46,7 @@ const ROW_COUNT_TABLES = [
   "gateway_refunds",
   "gateway_refund_shortfalls",
   "gateway_refund_parts",
+  "gateway_refund_voids",
   "recovery_actions",
   "additional_bonuses",
   "worker_bank_accounts",
@@ -102,7 +103,7 @@ export async function runRestoreCheck(
   const maxSeqWhere = maxSeq === undefined ? "" : " WHERE seq <= $1";
   const maxSeqParams = maxSeq === undefined ? [] : [maxSeq];
 
-  // 第 1 步：行数核对（15 张表 UNION ALL，ORDER BY t）。
+  // 第 1 步：行数核对（16 张表 UNION ALL，ORDER BY t）。
   const rowCountSql =
     ROW_COUNT_TABLES.map(
       (table, index) =>
@@ -136,14 +137,14 @@ export async function runRestoreCheck(
     ).rows,
   });
 
-  // 「恢复后的外部资金对账」第 1 类：待派发的退款分录（无网关退款、
-  // 无差额记录、按资金来源拆的 parts 合计不满额——拆满额即整条已处理，
+  // 「恢复后的外部资金对账」第 1 类：待派发的退款分录（无未作废的网关
+  // 退款、无差额记录、按资金来源拆的未作废 parts 合计不满额——拆满额即整条已处理，
   // 只拆一部分的还在续退，仍算待派发），按 seq 排序，照 runbook 原文。
   sections.push({
     title: SECTION_TITLES.pendingRefund,
     rows: (
       await client.query(
-        `SELECT e.id, e.job_id, e.amount, e.at FROM ledger_entries e WHERE e.job_id IS NOT NULL AND e.to_account LIKE 'REQUESTER:%' AND (e.from_account LIKE 'SECURED:%' OR e.from_account = 'FEE') AND NOT EXISTS (SELECT 1 FROM gateway_refunds r WHERE r.ledger_entry_id = e.id) AND NOT EXISTS (SELECT 1 FROM gateway_refund_shortfalls s WHERE s.ledger_entry_id = e.id) AND (SELECT coalesce(sum(p.amount),0) FROM gateway_refund_parts p WHERE p.ledger_entry_id = e.id) < e.amount ORDER BY e.seq`,
+        `SELECT e.id, e.job_id, e.amount, e.at FROM ledger_entries e WHERE e.job_id IS NOT NULL AND e.to_account LIKE 'REQUESTER:%' AND (e.from_account LIKE 'SECURED:%' OR e.from_account = 'FEE') AND NOT EXISTS (SELECT 1 FROM gateway_refunds r WHERE r.ledger_entry_id = e.id AND r.voided_at IS NULL) AND NOT EXISTS (SELECT 1 FROM gateway_refund_shortfalls s WHERE s.ledger_entry_id = e.id) AND (SELECT coalesce(sum(p.amount),0) FROM gateway_refund_parts p WHERE p.ledger_entry_id = e.id AND p.voided_at IS NULL) < e.amount ORDER BY e.seq`,
       )
     ).rows,
   });
