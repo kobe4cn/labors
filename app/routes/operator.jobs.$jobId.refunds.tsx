@@ -1342,7 +1342,11 @@ function VoidConfirmDialog({
               maxLength={MAX_REJECTION_REASON_LENGTH}
               autoComplete="off"
               value={reason}
-              onChange={(event) => setReason(event.target.value)}
+              onChange={(event) => {
+                setReason(event.target.value);
+                // 填了原因就撤掉上次确认留下的前端必填提示，不等下次确认。
+                setClientReasonError(undefined);
+              }}
             />
           )}
         </Field>
