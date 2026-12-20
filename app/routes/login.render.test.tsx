@@ -295,3 +295,69 @@ describe("/login 渲染：dev 取码提示（#1610）", () => {
     expect(html).not.toContain("服务器日志");
   });
 });
+
+// 短信未发出的开发提示（#2418）：开发环境发码短信失败仍进验证码步骤，
+// action 带回 notice: "sms_failed_dev"，步骤顶部用非 destructive 的 Alert
+// 提示用 dev-login-code-cli 取码，原 devHint 保留。标记只由 action 在
+// 非生产环境写进返回值，页面按有无 notice 渲染，生产走不到。
+describe("/login 渲染：验证码步骤的短信未发出提示（#2418）", () => {
+  const CODE_STEP = {
+    step: "code",
+    phone: "+64210000001",
+    redirectTo: "/",
+    notice: "sms_failed_dev",
+  };
+  const CASES: { lang: Lang; notice: string }[] = [
+    {
+      lang: "en",
+      notice:
+        "The text message was not sent (dev environment). Get the code with dev-login-code-cli and enter it below.",
+    },
+    {
+      lang: "zh-CN",
+      notice: "短信没有发出去（开发环境），请用 dev-login-code-cli 取码后填入。",
+    },
+  ];
+
+  /** 先确认渲染的是验证码步骤，避免否定断言在别的步骤空过（写法同上）。 */
+  function expectCodeStep(html: string) {
+    expect(html.match(/<input[^>]*name="code"/g)).toHaveLength(1);
+  }
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it.each(CASES)("$lang：验证码步骤顶部显示短信未发出提示，dev 取码提示保留", ({ lang, notice }) => {
+    vi.stubEnv("DEV", true);
+
+    const html = renderWithActionData(CODE_STEP, lang);
+
+    expectCodeStep(html);
+    // 提示是一个非 destructive 的 Alert（warning → role="alert"）：整页只有
+    // 这一个，文案完整出现，且在验证码输入框之前（步骤顶部）。
+    expect(html.match(/role="alert"/g)).toHaveLength(1);
+    expect(html).toContain(notice);
+    expect(html.indexOf(notice)).toBeLessThan(html.indexOf('name="code"'));
+    // 原 devHint 保留：两条提示各自一条，devHint 在验证码输入框下面。
+    expect(html).toContain('data-testid="login-dev-hint"');
+    expect(html.indexOf('data-testid="login-dev-hint"')).toBeGreaterThan(
+      html.indexOf('name="code"'),
+    );
+  });
+
+  it("action 不带 notice 的验证码步骤：不显示短信未发出提示", () => {
+    vi.stubEnv("DEV", true);
+
+    const html = renderWithActionData({
+      step: "code",
+      phone: "+64210000001",
+      redirectTo: "/",
+    });
+
+    expectCodeStep(html);
+    expect(html).not.toContain("短信没有发出去");
+    expect(html).not.toContain("was not sent");
+    expect(html).not.toContain('role="alert"');
+  });
+});
