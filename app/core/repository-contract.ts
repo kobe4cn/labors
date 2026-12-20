@@ -1560,14 +1560,21 @@ export function repositoryContract(
     // 每个用例的窗口错开（[9,12) 与 [13,14)），绕开同一 Worker 不能
     // 同时持有重叠 Time Window 的 Grab 拦截。
     const at = (hhmm: string) => new Date(`2026-01-05T${hhmm}:00.000Z`);
+    // #2263：Organization 的 id（形状符合 app/core/ids.ts 的
+    // ORG_ID_PATTERN）与其另一成员的 user id，造 Org Job 用。
+    const ORG_ID = "a4b3c2d1-e5f6-4a7b-8c9d-0e1f2a3b4c5d";
+    const OTHER_ORG_ID = "b5c4d3e2-f1a0-4b8c-9d0e-1f2a3b4c5d6e";
     async function saveJobFor(
       n: number,
       owner: string,
       startHour: number,
+      publishedBy?: string,
     ): Promise<Job> {
       return repo.saveJob({
         ...newJobWithWindow(n, startHour, startHour + 1),
         requesterId: owner,
+        // Organization 名义发布时的经办 Member（个人发布不带该键）。
+        ...(publishedBy === undefined ? {} : { publishedBy }),
       });
     }
     async function abandon(claimed: Assignment, abandonedAt: Date): Promise<void> {
@@ -1685,6 +1692,98 @@ export function repositoryContract(
       expect(latest.size).toBe(1);
       expect(await repo.listLatestJobsForWorkers("requester-1", [])).toEqual(
         new Map(),
+      );
+    });
+
+    // #2263：owner 在 Organization 名下发布（publishedBy = owner）的
+    // Job 也算「最近一张」，归属看 orgIds（调用方按当前成员关系传入）。
+    it("listLatestJobsForWorkers 本人发布的 Organization Job 与个人 Job 混排取最近一张（#2263）", async () => {
+      const personalEarly = await saveJobFor(1, "requester-1", 9);
+      const orgLater = await saveJobFor(2, ORG_ID, 13, "requester-1");
+      const orgEarly = await saveJobFor(3, ORG_ID, 9, "requester-1");
+      const personalLater = await saveJobFor(4, "requester-1", 13);
+      expect(
+        await repo.claimJob(personalEarly.id, "worker-1", at("08:00")),
+      ).toBeDefined();
+      expect(
+        await repo.claimJob(orgLater.id, "worker-1", at("08:20")),
+      ).toBeDefined();
+      expect(
+        await repo.claimJob(orgEarly.id, "worker-2", at("08:10")),
+      ).toBeDefined();
+      expect(
+        await repo.claimJob(personalLater.id, "worker-2", at("08:30")),
+      ).toBeDefined();
+
+      const latest = await repo.listLatestJobsForWorkers(
+        "requester-1",
+        ["worker-1", "worker-2"],
+        [ORG_ID],
+      );
+      // worker-1：Org Job 后 Grab → 最近一张是 Org Job；worker-2：个人
+      // Job 后 Grab → 个人 Job 胜。两种归属在同一排序里按 grabbedAt 取最新。
+      expect(latest.get("worker-1")).toEqual({
+        jobId: orgLater.id,
+        title: "Job 2",
+        grabbedAt: at("08:20"),
+      });
+      expect(latest.get("worker-2")).toEqual({
+        jobId: personalLater.id,
+        title: "Job 4",
+        grabbedAt: at("08:30"),
+      });
+    });
+
+    it("listLatestJobsForWorkers 其他成员发布的 Organization Job 不算（#2263）", async () => {
+      const otherPublished = await saveJobFor(1, ORG_ID, 9, "requester-2");
+      expect(
+        await repo.claimJob(otherPublished.id, "worker-1", at("08:00")),
+      ).toBeDefined();
+      const latest = await repo.listLatestJobsForWorkers(
+        "requester-1",
+        ["worker-1"],
+        [ORG_ID],
+      );
+      expect(latest.has("worker-1")).toBe(false);
+      expect(latest.size).toBe(0);
+    });
+
+    it("listLatestJobsForWorkers orgIds 不含该 Organization 时其 Job 不算，orgIds 为空时只算个人 Job（#2263）", async () => {
+      const personal = await saveJobFor(1, "requester-1", 9);
+      const orgJob = await saveJobFor(2, ORG_ID, 13, "requester-1");
+      expect(
+        await repo.claimJob(personal.id, "worker-1", at("08:00")),
+      ).toBeDefined();
+      expect(
+        await repo.claimJob(orgJob.id, "worker-1", at("08:20")),
+      ).toBeDefined();
+      const personalOnly = new Map([
+        ["worker-1", { jobId: personal.id, title: "Job 1", grabbedAt: at("08:00") }],
+      ]);
+
+      // 不传 orgIds（旧口径）与传空数组：都只算个人 Job。
+      expect(
+        await repo.listLatestJobsForWorkers("requester-1", ["worker-1"]),
+      ).toEqual(personalOnly);
+      expect(
+        await repo.listLatestJobsForWorkers("requester-1", ["worker-1"], []),
+      ).toEqual(personalOnly);
+      // orgIds 只含别的 Organization：该 Org Job 仍不算。
+      expect(
+        await repo.listLatestJobsForWorkers("requester-1", ["worker-1"], [
+          OTHER_ORG_ID,
+        ]),
+      ).toEqual(personalOnly);
+      // orgIds 含该 Organization：Org Job 是最近一张。
+      expect(
+        await repo.listLatestJobsForWorkers("requester-1", ["worker-1"], [
+          OTHER_ORG_ID,
+          ORG_ID,
+        ]),
+      ).toEqual(
+        new Map([
+          ["worker-1", { jobId: orgJob.id, title: "Job 2", grabbedAt: at("08:20") }],
+        ]),
       );
     });
 

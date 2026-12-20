@@ -325,6 +325,12 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.refundProcessing.title": "退款处理中",
   "requester.jobDetail.refundProcessing.note":
     "退款已提交，通常几分钟到几个工作日到账。",
+  // 差额记录是终止状态（#2335 拍板：推翻 #1852 的「差额按处理中显示」）：
+  // 单独成卡，每行先出分录标签，再出已退与差额两个金额（fillTemplate
+  // 填充，分开写不合并）。标题不与「已退款」/「退款处理中」相同。
+  "requester.jobDetail.refundShortfall.title": "退款差额",
+  "requester.jobDetail.refundShortfall.line":
+    "已退 {refunded}，差额 {shortfall} 不会自动退回。",
   // Grab 后取消的金额卡（#893）：金额全部取自账本，不用「结算」
   // （GLOSSARY 把 Settlement 列为 Avoid）；分行展示，不加合计
   // （ADR 0004 第 4 条）。
@@ -332,6 +338,10 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.postGrabCancel.refund": "退回工单价格",
   // 网关还没退（或差额没退出去）时的同一行（#1876）。
   "requester.jobDetail.postGrabCancel.refundProcessing": "工单价格退款处理中",
+  // 差额记录的终态行（#2335）：不会自动退回的部分，与已退 / 处理中
+  // 两行分开，各自带金额。
+  "requester.jobDetail.postGrabCancel.refundShortfall":
+    "工单价格差额（不会自动退回）",
   "requester.jobDetail.postGrabCancel.callOutFee": "Call-out Fee（付给工人）",
   "requester.jobDetail.postGrabCancel.serviceFeeKept": "平台服务费（不退）",
   // 开工后 Abandonment 过期的单（#637）：提示 + 「重新发布」链接（带
@@ -341,6 +351,10 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "工人在开工后放弃了这单，工单价格已退回，平台服务费不退；可以一键重新发布",
   "requester.jobDetail.republish.hintProcessing":
     "工人在开工后放弃了这单，工单价格退款处理中，平台服务费不退；可以一键重新发布",
+  // 差额是终态（#2335）：partial 变体——已退与差额两个金额由页面用
+  // fillTemplate 填充（分开写，不合并成一个总数）。
+  "requester.jobDetail.republish.hintShortfall":
+    "工人在开工后放弃了这单，工单价格已退 {refunded}，差额 {shortfall} 不会自动退回，平台服务费不退；可以一键重新发布",
   "requester.jobDetail.republish.link": "重新发布",
   // 支付失败的单只读（#1414，#695 决定 Q2=A）：提示、「从我的单里隐藏」
   // 按钮、去发布页的链接；409 的冲突文案单独一条（不落到 editConflict）。

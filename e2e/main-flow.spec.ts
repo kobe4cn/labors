@@ -3253,6 +3253,105 @@ test.describe.serial("主链路", () => {
     await expect(listRow.getByRole("cell").nth(4)).toContainText("NZ$5.80");
   });
 
+  // 退款差额按终态显示（#2335 Browser check）：差额记录是终止状态，不会
+  // 自动补退，Requester 详情页单独成「Refund shortfall」卡，写已退与差额
+  // 两个金额，不再算进「Refund processing」。夹具发一张单、Grab 前取消
+  //（账本两条退款分录），直写网关结果：平台服务费全额退出（gateway_refunds），
+  // 工单价格只退 NZ$80.00、差额 NZ$40.00（gateway_refunds +
+  // gateway_refund_shortfalls，同派发封顶的写法）。先 zh-CN 再 English，
+  // 结束时切回 English 不影响后面的用例。
+  test("详情页：退款差额按终态显示「已退 X，差额 Y 不会自动退回」，不算处理中（#2335）", async () => {
+    const page = requesterPage!;
+    const job = await publishE2eJob("requester-1", "E2E refund shortfall job");
+    await cancelE2eJob("requester-1", job.id);
+    const entries = (await repo.listLedgerEntries()).filter(
+      (entry) => entry.jobId === job.id,
+    );
+    const priceEntry = entries.find(
+      (entry) => entry.memo === "Refund Secured Amount",
+    );
+    const feeEntry = entries.find((entry) => entry.memo === "Refund Service Fee");
+    if (priceEntry === undefined || feeEntry === undefined) {
+      throw new Error("取消后账本里缺工单价格 / 平台服务费的退款分录");
+    }
+    const paymentIntentId =
+      (await repo.getJobPayment(job.id))?.paymentIntentId ?? "pi_e2e_2335";
+    await repo.recordGatewayRefund({
+      ledgerEntryId: feeEntry.id,
+      jobId: job.id,
+      paymentIntentId,
+      amount: assertCents(feeEntry.amount),
+      reference: "re_e2e_2335_fee",
+    });
+    await repo.recordGatewayRefund({
+      ledgerEntryId: priceEntry.id,
+      jobId: job.id,
+      paymentIntentId,
+      amount: assertCents(8000),
+      reference: "re_e2e_2335_price",
+    });
+    await repo.recordGatewayRefundShortfall({
+      ledgerEntryId: priceEntry.id,
+      jobId: job.id,
+      paymentIntentId,
+      entryAmount: assertCents(priceEntry.amount),
+      refundedAmount: assertCents(8000),
+      shortfall: assertCents(priceEntry.amount - 8000),
+    });
+
+    const detailPath = `/requester/jobs/${job.id}`;
+    await page.goto(detailPath);
+    if (page.url().includes("/login")) {
+      await login(page, REQUESTER_PHONE, detailPath);
+    }
+    try {
+      await switchLang(page, "zh-CN", detailPath);
+      const zhHeading = page.getByRole("heading", {
+        name: "退款差额",
+        exact: true,
+      });
+      await expect(zhHeading).toHaveCount(1);
+      const zhCard = zhHeading.locator("..");
+      await expect(zhCard).toContainText("工单价格");
+      await expect(zhCard).toContainText(
+        "已退 NZ$80.00，差额 NZ$40.00 不会自动退回。",
+      );
+      await expect(page.getByText("退款处理中", { exact: true })).toHaveCount(0);
+      // 平台服务费全额退出，进「已退款」卡。
+      const zhRefunded = page.getByRole("heading", {
+        name: "已退款",
+        exact: true,
+      });
+      await expect(zhRefunded).toHaveCount(1);
+      await expect(zhRefunded.locator("..")).toContainText("NZ$6.30");
+      await expect(zhRefunded.locator("..")).not.toContainText("工单价格");
+
+      await switchLang(page, "en", detailPath);
+      const enHeading = page.getByRole("heading", {
+        name: "Refund shortfall",
+        exact: true,
+      });
+      await expect(enHeading).toHaveCount(1);
+      const enCard = enHeading.locator("..");
+      await expect(enCard).toContainText("Job price");
+      await expect(enCard).toContainText(
+        "Refunded NZ$80.00; NZ$40.00 will not be refunded automatically.",
+      );
+      await expect(
+        page.getByText("Refund processing", { exact: true }),
+      ).toHaveCount(0);
+      const enRefunded = page.getByRole("heading", {
+        name: "Refunded",
+        exact: true,
+      });
+      await expect(enRefunded).toHaveCount(1);
+      await expect(enRefunded.locator("..")).toContainText("Service Fee");
+      await expect(enRefunded.locator("..")).not.toContainText("Job price");
+    } finally {
+      await switchLang(page, "en", detailPath);
+    }
+  });
+
   // Price Change 的 Top-up 到账（#2039，#1987 拆 3/5，ADR 0018）：e2e 跑
   // 生产构建、不连 Stripe，从 UI 走不到补付；夹具直写库造 pending 的
   // Top-up 并补写 intent（同 marketplace.test.ts 的造法，不经
@@ -20300,5 +20399,122 @@ test.describe.serial("主链路", () => {
     await expect(dropoffRow.locator("span")).toHaveText(
       "128 Ponsonby Road, Ponsonby, Auckland, 1011",
     );
+  });
+
+  // #2263（#1479 后续，票面 Browser check）：requester-1 在自己发布的
+  // Organization Job 上标记的 Worker，名单页也显示这张 Job 并能撤销。
+  // 发布页 UI 走不到（需要在线支付网关），Org 单由 publishE2eJob 发、
+  // 再把 publishedBy 补成 requester-1（与以 Organization 名义发布落库的
+  // 字段一致）。接单的是现建 Worker（资料同 #1620 的 worker3）：主链路
+  // 末尾 worker-1 已到并发上限，而且不碰 worker-1 的工单与收入合计；它
+  // 没给 requester-1 做过个人单，这张 Org 单就是它唯一的单。名单页此前
+  // 已清零：详情页收藏这位 Worker → 名单页这一行标题是该 Org 单、链到
+  // 详情页、有 Remove；中途把 requester-1 移出 Organization（先加第二个
+  // admin，否则唯一 admin 删不掉）→ 这一行显示「No job to show」、没有
+  // Remove（票面 Decisions 2）；重新加入后恢复 → 点 Remove 行消失。
+  // 整场结束时标记清零、requester-1 仍是 admin，Org 单已取消。
+  test("requester-1 名单页：自己发布的 Organization Job 上的标记显示该 Job 并可撤销，被移出时不显示（#2263）", async () => {
+    const page = requesterPage!;
+    const organization = await seedE2eOrganization("E2E Worker Marks Org Ltd");
+    const secondAdmin = await repo.createUser({
+      phone: "+64210002263",
+      role: "requester",
+      displayName: "E2E Marks Second Admin",
+    });
+    await repo.addOrganizationMember({
+      orgId: organization.id,
+      userId: secondAdmin.id,
+      role: "admin",
+    });
+    const marksWorker = await repo.createUser({
+      phone: "+64210002262",
+      role: "worker",
+    });
+    await repo.saveWorkerProfile({
+      userId: marksWorker.id,
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+      equipment: [...EQUIPMENT_IDS],
+    });
+    const published = await publishE2eJob(
+      organization.id,
+      "E2E org worker marks job",
+    );
+    const orgJob = await repo.updateJob({
+      ...published,
+      publishedBy: "requester-1",
+    });
+    await grab(marksWorker.id, orgJob.id);
+
+    await page.goto(`/requester/jobs/${orgJob.id}`);
+    await expect(
+      page.getByRole("heading", { name: "E2E org worker marks job" }),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Favorite this worker" }).click();
+    await expect(page.getByText("Favorited", { exact: true })).toBeVisible();
+
+    const rows = page.locator("tbody tr");
+    try {
+      await page.goto("/requester/workers");
+      await expect(rows).toHaveCount(1);
+      const row = rows.first();
+      await expect(row.locator("td").first()).toHaveText("Favorite");
+      const link = row.getByRole("link");
+      await expect(link).toHaveText("E2E org worker marks job");
+      await expect(link).toHaveAttribute(
+        "href",
+        `/requester/jobs/${orgJob.id}`,
+      );
+      await expect(row.getByRole("button", { name: "Remove" })).toBeVisible();
+
+      // 被移出：标记保留，这一行没有可显示的 Job、不给撤销。
+      expect(
+        await repo.removeOrganizationMember(organization.id, "requester-1"),
+      ).toBe("removed");
+      try {
+        await page.goto("/requester/workers");
+        await expect(rows).toHaveCount(1);
+        await expect(rows.first()).toContainText("No job to show");
+        await expect(rows.first().getByRole("link")).toHaveCount(0);
+        await expect(
+          rows.first().getByRole("button", { name: "Remove" }),
+        ).toHaveCount(0);
+      } finally {
+        await repo.addOrganizationMember({
+          orgId: organization.id,
+          userId: "requester-1",
+          role: "admin",
+        });
+      }
+
+      // 重新加入后恢复，点 Remove 撤销：回到名单页、行消失。
+      await page.goto("/requester/workers");
+      await expect(rows).toHaveCount(1);
+      await expect(rows.first().getByRole("link")).toHaveAttribute(
+        "href",
+        `/requester/jobs/${orgJob.id}`,
+      );
+      await rows.first().getByRole("button", { name: "Remove" }).click();
+      await expect(page).toHaveURL("/requester/workers");
+      await expect(rows).toHaveCount(0);
+      await expect(
+        page.getByText("You have not marked any workers yet."),
+      ).toBeVisible();
+    } finally {
+      await repo.removeRequesterMark("requester-1", marksWorker.id);
+    }
+
+    // 标记确实删了：详情页两个标记按钮回来。
+    await page.goto(`/requester/jobs/${orgJob.id}`);
+    await expect(
+      page.getByRole("button", { name: "Favorite this worker" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Block this worker" }),
+    ).toBeVisible();
+    // 取消这张未签到的 Org 单，不留在岗 Assignment。
+    await cancelE2eJob(organization.id, orgJob.id);
   });
 });
