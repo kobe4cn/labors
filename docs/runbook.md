@@ -942,6 +942,11 @@ failed / canceled 的退款不用删库行（人的决定，#2096 Q3：加作废
   只增不改的审计表）；下一轮派发规则把这条分录当待派发，按原幂等键
   重新退款，成功后落一条**新的**退款记录（新退款号，作废行不算数、
   由未作废行的部分唯一索引放行）。
+- **作废后重新派发撞上旧退款号**：满 24 小时只是幂等键「可能」被清理，
+  Stripe 不保证准点清。重新派发时键还在，网关原样返回已作废的旧退款号，
+  这时打 `[ops-alert] refund-replayed-voided`、本轮不退款、分录留在待
+  派发，等键清理后自动重新退款。看到它怎么处理、什么时候不用管，见
+  [「告警 `[ops-alert] refund-replayed-voided`」](#告警-ops-alert-refund-replayed-voided)。
 - **会被拒：分录有退款差额记录**（`gateway_refund_shortfalls`，封顶后
   的部分退款）：入口直接拒绝（`hasShortfall`），这不是入口坏了。差额是
   终止状态，派发规则把有差额记录的分录当已处理，作废之后也不会重新
@@ -975,6 +980,20 @@ scheduler 组：
   （只有那笔失败的旧退款）。通常不用处理，等键过期后自动恢复；持续超过
   约 48 小时还在打，找 Stripe 支持确认幂等键状态。不要手写 SQL 补退款
   记录。
+- **告警只通知一次，要按日志逐条确认**：CloudWatch 指标按 key 汇总、
+  不按分录分维度，告警只在状态切换时通知。幂等键清理前告警会一直停在
+  ALARM，期间别的分录新出现的重放不会再发通知——值班要按日志里出现的
+  全部 `ledgerEntryId` 逐条确认，不能只看触发通知的那一条。
+- **同时出现 `refund dispatch batch stalled`**：一批取满上限（默认 50
+  条）又全被重放挡住、本轮没有任何分录推进时，会同时打
+  [「告警 `refund dispatch batch stalled`」](#告警-refund-dispatch-batch-stalled)，
+  属同一原因，按本节处理即可。
+- **金额变了时不打本告警**：键还没清理、但重派金额和第一次不同（期间同一
+  PaymentIntent 的其他分录用掉了余额）时，Stripe 报幂等参数不一致，走的是
+  [「告警 `refund dispatch failed`」](#告警-refund-dispatch-failed)，
+  不打本告警；同一 PaymentIntent 本轮剩下的分录被跳过
+  （打 `refund deferred`）。处理同样是等键过期（原路径的键是分录 id，拆分
+  路径是 `分录 id:PaymentIntent id`），过期后下一轮按新金额正常退款。
 
 ### 告警 `[ops-alert] refund-reconcile-mismatch`
 
