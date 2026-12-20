@@ -90,14 +90,10 @@ export function marketplace() {
   );
 }
 
-/**
- * 站内通知真实落库的 Marketplace（#1780）：同 marketplace()，但 notifier
- * 照生产组装（app/core/marketplace.server.ts）用 SmsNotifier 包
- * PostgresNotifier——通知写进同一个库，Worker 的通知页读得到；短信出口
- * 是 FakeSmsSender，一并返回给调用方断言「没发短信」。用于批准 Variation
- * 这类要网关、UI 走不到、又要看站内通知的步骤。
- */
-export function marketplaceWithInbox() {
+// 站内通知照生产组装（app/core/marketplace.server.ts）：SmsNotifier 包
+// PostgresNotifier，通知写进同一个库，Worker 的通知页读得到；短信出口是
+// FakeSmsSender。clock 与 marketplace 共用同一个，所以一并返回。
+function inboxNotifier() {
   const clock = { now: () => new Date() };
   const sms = new FakeSmsSender();
   const notifier = new SmsNotifier({
@@ -106,6 +102,18 @@ export function marketplaceWithInbox() {
     users: repo,
     clock,
   });
+  return { clock, sms, notifier };
+}
+
+/**
+ * 站内通知真实落库的 Marketplace（#1780）：同 marketplace()，但 notifier
+ * 照生产组装（app/core/marketplace.server.ts）用 SmsNotifier 包
+ * PostgresNotifier——通知写进同一个库，Worker 的通知页读得到；短信出口
+ * 是 FakeSmsSender，一并返回给调用方断言「没发短信」。用于批准 Variation
+ * 这类要网关、UI 走不到、又要看站内通知的步骤。
+ */
+export function marketplaceWithInbox() {
+  const { clock, sms, notifier } = inboxNotifier();
   const commands = withInstantPayment(
     createMarketplace({
       clock,
@@ -182,14 +190,7 @@ export async function advanceRefunds(): Promise<void> {
  * backwards），同一毫秒内的第二次调用直接返回、不执行规则。
  */
 export async function advanceAutoGrab(): Promise<void> {
-  const clock = { now: () => new Date() };
-  const sms = new FakeSmsSender();
-  const notifier = new SmsNotifier({
-    inner: new PostgresNotifier(pool),
-    sms,
-    users: repo,
-    clock,
-  });
+  const { clock, sms, notifier } = inboxNotifier();
   let m: ReturnType<typeof createMarketplace>;
   m = createMarketplace({
     clock,
@@ -201,6 +202,87 @@ export async function advanceAutoGrab(): Promise<void> {
     dueRules: [autoGrabRule({ repo, notifier, settle: () => m })],
   });
   await m.advanceToNow();
+}
+
+/**
+ * Variation 补付场景共用的组装（#2188，#1989 拆 5/5）：网关用 refundGateway()
+ * 指向的外部服务桩——推进里取消补付 PI、晚到到账的退回都要打到它（Fake
+ * 网关的 refund 只认自己发的 intent id，对桩建的 pi_e2e_<n> 会抛错）；桩
+ * 没有「取消 PI」的路由，推进的取消会失败、留 pending，属预期。notifier
+ * 照 marketplaceWithInbox 用 SmsNotifier 包 PostgresNotifier——超时拒绝的
+ * 站内通知要写库，Worker 的通知页才看得到。不包 withInstantPayment：这里
+ * 只调推进与 confirmTopUp，不调 publishJob / approveVariation，包了反而
+ * 会在别人复用时意外确认到账。
+ */
+function variationTopUpMarketplace() {
+  const { clock, sms, notifier } = inboxNotifier();
+  return createMarketplace({
+    clock,
+    repo,
+    payments: refundGateway(),
+    notifier,
+    photos: e2ePhotoStore(),
+    sms,
+  });
+}
+
+/**
+ * 推进一步，把超时的待批准 Variation 按拒绝处理（#2188）：2 小时窗口的
+ * 到期判定是 advanceToNow 内置的 autoRejectVariationDue，它随后经
+ * cancelRejectedVariationTopUps 取消该笔补付的 PI 并作废。时钟只用真实
+ * 墙钟（system_state 是共享的：注入未来时间会让之后的推进抛 clock moved
+ * backwards），同一毫秒内的第二次调用直接返回、不执行规则。到期判定扫
+ * 全库的 Assignment：超时的 pending Variation 只有本 spec 用
+ * backdateLatestVariation 造，不会动到前面用例的单。
+ */
+export async function advanceVariationTimeout(): Promise<void> {
+  await variationTopUpMarketplace().advanceToNow();
+}
+
+/**
+ * 晚到到账（#2188，#2185）：补付的钱在不能生效时（Variation 已被超时
+ * 拒绝 / 这笔已作废）由 confirmTopUp 全额退回——webhook 同一命令。退款
+ * 不写账本分录、不发批准通知，Variation 状态与账本不动；Top-up 转
+ * refunded，桩的退款号写进记录。
+ */
+export async function confirmLateTopUp(
+  topUpId: string,
+  paymentIntentId: string,
+): Promise<void> {
+  await variationTopUpMarketplace().confirmTopUp(topUpId, paymentIntentId);
+}
+
+/**
+ * 把一张 Assignment 最后一条 Variation 的提出时刻挪到过去（#2188）：2
+ * 小时回应窗口从 proposedAt 起算（isVariationExpired，比较用 >=），e2e
+ * 的时钟是真实墙钟、不能把共享时钟推到未来（system_state 全库共享），
+ * 只能挪提出时刻——ms 取 VARIATION_RESPONSE_WINDOW_MS 加余量。
+ * variations jsonb 里 proposedAt 是 ISO 字符串（读回见
+ * app/db/postgres-repository.ts 的 variationsFromJson），用 jsonb_set 只
+ * 改最后一项。状态与待补付不碰——拒绝、作废与退回都留给推进规则和
+ * confirmLateTopUp，用例才能断言它们是推进做出来的。行数按「Assignment
+ * 是否存在且有 Variation」解释：没改到行抛错（写法照 moveJobStartToPast）。
+ */
+export async function backdateLatestVariation(
+  assignmentId: string,
+  ms: number,
+): Promise<void> {
+  const proposedAt = new Date(Date.now() - ms).toISOString();
+  const result = await pool.query(
+    `update assignments set variations = jsonb_set(
+       variations,
+       array[(jsonb_array_length(variations) - 1)::text, 'proposedAt'],
+       to_jsonb($2::text),
+       true
+     )
+     where id = $1 and jsonb_array_length(variations) > 0`,
+    [assignmentId, proposedAt],
+  );
+  if (result.rowCount !== 1) {
+    throw new Error(
+      `backdateLatestVariation 没有改到 Variation（rowCount=${result.rowCount}）`,
+    );
+  }
 }
 
 /**
