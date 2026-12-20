@@ -617,6 +617,13 @@
       "when": 1797735021211,
       "tag": "0087_familiar_captain_midlands",
       "breakpoints": true
+    },
+    {
+      "idx": 88,
+      "version": "7",
+      "when": 1797757654369,
+      "tag": "0088_graceful_black_bolt",
+      "breakpoints": true
     }
   ]
 }

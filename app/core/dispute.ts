@@ -31,7 +31,9 @@ import type {
  * 与页面在 #424 起，本票只有 core 与存储。#22 人工决定：Dispute 单独
  * 建表不往 assignments 加列；资金类裁决确认后 Assignment 仍停在
  * disputed、不写 acceptedAt，结案由 resolvedAt 表示；待确认的裁决
- * 不能修改或驳回。
+ * 不能修改，但可被另一位财务权限的 Operator 驳回（#2395，#433 决定 A
+ * 的四眼原则）：驳回清空提交留痕、回到未裁决，被驳回的那次提交连同
+ * 驳回动作写进只插入的留痕表。
  *
  * 拆分基数 = workerPayableOnAcceptance(Job 价格 + 已批准 Variation)，
  * 不含 Service Fee。已批准 Variation 的补付在批准时记入
@@ -196,11 +198,37 @@ export interface DisputeVerdictSubmission {
   submittedAt: Date;
 }
 
-/** 财务确认的留痕：confirmedAt 与 resolvedAt 同一时刻（确认即结案）。 */
+/**
+ * 财务确认的留痕：confirmedAt 与 resolvedAt 同一时刻（确认即结案）。
+ * expectedSubmittedAt（#2395）：确认按「读到的那次提交」记账——命令层
+ * 读记录、算分录与存储层写确认之间有时间窗，窗里裁决可以被另一位财务
+ * 驳回并重新提交，expectedSubmittedAt 与库里的 submitted_at 不相等时
+ * 条件 UPDATE 得 0 行、整体不写（防 ABA，同 Assignment 的打回次数）。
+ */
 export interface DisputeVerdictConfirmation {
   confirmedBy: string;
   confirmedAt: Date;
   resolvedAt: Date;
+  expectedSubmittedAt: Date;
+}
+
+/**
+ * 被驳回的那次裁决提交连同驳回动作的留痕（#2395，#433 决定：只存不
+ * 显示）：驳回清空 disputes 表上的 submit 四列，这份留痕是那次提交
+ * 唯一的去处。一个 Dispute 可以反复「驳回 → 重新提交 → 再驳回」，表
+ * 只插入、不更新不删除，没有独立 id，以 assignmentId + seq 标识。
+ */
+export interface DisputeVerdictRejection {
+  assignmentId: string;
+  /** 被驳回的那次提交：裁决种类与拆分比例原样照抄。 */
+  verdictKind: DisputeVerdictKind;
+  /** 只有 verdictKind === "split" 时有值。 */
+  workerBps?: number;
+  submittedBy: string;
+  submittedAt: Date;
+  /** 驳回的另一位财务权限 Operator 与驳回时刻。 */
+  rejectedBy: string;
+  rejectedAt: Date;
 }
 
 /** Rework 指令的留痕（#548）：立即生效，不写裁决、不动账本。 */
@@ -492,10 +520,13 @@ function parseDisputePhotos(photos: unknown): PhotoUpload[] {
 
 /**
  * Dispute 记录存储端口：内存 fake 给测试，PostgreSQL 适配器在 app/db/。
- * 裁决提交与确认只比「裁决 / 确认」的单向状态位：verdict_kind、
- * confirmed_at 一旦写入不再清空，同一状态不会出现两次，只比状态值就
- * 足以防并发覆盖（同 WarrantyClaimUpdate 的理由，不需要 Assignment
- * 那样的辅助计数）。Rework 不是单列条件更新而是原子操作（#785）：
+ * 裁决提交与确认只比「裁决 / 确认」的单向状态位：confirmed_at 一旦
+ * 写入不再清空，同一状态不会出现两次，只比状态值就足以防并发覆盖
+ * （同 WarrantyClaimUpdate 的理由，不需要 Assignment 那样的辅助计数）。
+ * 例外是驳回（#2395）：确认前 verdict_kind 等 submit 留痕可被另一位
+ * 财务驳回清空、之后同一列可以再写一次，所以驳回与确认都按「读到的
+ * 那次提交」做条件（submitted_at 相等），读和写之间被驳回并重新提交
+ * 的旧快照写不进去（防 ABA）。Rework 不是单列条件更新而是原子操作（#785）：
  * 同一个事务里锁 Assignment、写留痕、按前置条件把 Assignment 转到
  * rejected——确认侧同样在同一事务里锁 Assignment 并要求仍是
  * disputed，谁先拿到锁谁生效，后到的一方失败、什么都不写。
@@ -591,6 +622,28 @@ export interface DisputeStore {
     lossEvent?: DisputeLossEvent,
   ): Promise<DisputeRecord | undefined>;
   /**
+   * 驳回待确认的资金类裁决（#2395，#433 决定 A 的四眼原则）：一个原子
+   * 写入里锁住该 Assignment（同 confirmWithEntries 的锁，谁先拿到锁谁
+   * 生效——Rework 已退回 rejected、或确认已抢先写入时都在这里挡下）、
+   * 只有记录已提交（verdict_kind 非空）、未确认（confirmed_at 为空）、
+   * submitted_at 与 expectedSubmittedAt 相等且提交人不是驳回人本人
+   * （submitted_by <> rejectedBy，四眼；为 NULL 同样拒绝）时，把被驳回
+   * 的那次提交（种类、拆分比例、提交人、提交时刻）连同驳回人、驳回
+   * 时刻写进只插入的留痕表，再清空 verdict_kind、worker_bps、
+   * submitted_by、submitted_at 四列，返回清空后的记录。前置不满足或
+   * 记录不存在时返回 undefined，留痕表和 disputes 都不动。expected-
+   * SubmittedAt 按调用方读到的提交时刻核对：读到之后被驳回并重新提交
+   * 的旧快照写不进去（确认侧同一条规则，见 DisputeVerdictConfirmation）。
+   */
+  rejectSubmitted(
+    assignmentId: string,
+    rejection: {
+      expectedSubmittedAt: Date;
+      rejectedBy: string;
+      rejectedAt: Date;
+    },
+  ): Promise<DisputeRecord | undefined>;
+  /**
    * 读该 Worker 的全部败诉事件，按写入顺序升序（#437）。id 形状不合法
    * （isPlausibleId 不过）时返回空数组，不碰存储。
    */
@@ -620,6 +673,8 @@ export interface DisputeStore {
 export class InMemoryDisputeStore implements DisputeStore {
   private readonly records: DisputeRecord[] = [];
   private readonly lossEvents: DisputeLossEvent[] = [];
+  /** 被驳回的裁决提交留痕（#2395，只插入；对齐 PG 的 dispute_verdict_rejections）。 */
+  private readonly verdictRejections: DisputeVerdictRejection[] = [];
   /** Bad-faith Flag 事件（全平台共用一个 seq，对齐 PG 的单个序列）。 */
   private readonly flagEvents: BadFaithFlagEvent[] = [];
   private nextFlagSeq = 1;
@@ -834,10 +889,14 @@ export class InMemoryDisputeStore implements DisputeStore {
         found === undefined ||
         found.submittedAt === undefined ||
         found.confirmedAt !== undefined ||
+        // 防ABA（#2395）：确认按读到的那次提交记账——expectedSubmittedAt
+        // 与锁内读到的提交时刻不等（读到之后被驳回并重新提交）时拒绝，
+        // 与 PG 条件里的 submitted_at = 期望值一致。锁内 find 到下面写
+        // confirmedBy 之间没有 await，判断与写入本身原子。
+        found.submittedAt.getTime() !== confirm.expectedSubmittedAt.getTime() ||
         // 四眼原则（#1512，#1608）：确认人不能是提交人。提交人缺失同样
         // 拒绝，与 PG 的 submitted_by <> confirmedBy 对 NULL 得 NULL、
-        // UPDATE 得 0 行一致。锁内 find 到下面写 confirmedBy 之间没有
-        // await，判断与写入本身原子。
+        // UPDATE 得 0 行一致。
         found.submittedBy === undefined ||
         found.submittedBy === confirm.confirmedBy
       ) {
@@ -868,6 +927,79 @@ export class InMemoryDisputeStore implements DisputeStore {
       }
       return copyDisputeRecord(found);
     });
+  }
+
+  async rejectSubmitted(
+    assignmentId: string,
+    rejection: {
+      expectedSubmittedAt: Date;
+      rejectedBy: string;
+      rejectedAt: Date;
+    },
+  ): Promise<DisputeRecord | undefined> {
+    // 没传 repo 时 fail-closed（对齐 PG 上 Assignment 行不存在的行为，
+    // 写法同 confirmWithEntries）：驳回与确认、Rework 排先后要锁
+    // Assignment，锁不了就整体不写
+    if (this.repo === undefined) return undefined;
+    const repo = this.repo;
+    return this.withAssignmentLock(assignmentId, async () => {
+      // 与 confirmWithEntries / orderReworkAndReject 同一把锁（#785）：
+      // Assignment 已被 Rework 退回 rejected、或确认已抢先写入时在这里
+      // 挡下
+      const stored = await repo.getAssignment(assignmentId);
+      if (stored?.status !== "disputed") {
+        return undefined;
+      }
+      const found = this.find(assignmentId);
+      if (
+        found === undefined ||
+        found.verdictKind === undefined ||
+        found.submittedAt === undefined ||
+        found.confirmedAt !== undefined ||
+        // 按读到的那次提交驳回（#2395 防ABA）：提交时刻对不上（读到
+        // 之后被驳回并重新提交）时拒绝，与 PG 条件里的 submitted_at =
+        // 期望值一致。锁内 find 到下面清列之间没有 await，判断与写入
+        // 本身原子。
+        found.submittedAt.getTime() !== rejection.expectedSubmittedAt.getTime() ||
+        // 四眼原则：驳回人不能是提交人本人。提交人缺失同样拒绝，与 PG
+        // 的 submitted_by <> rejectedBy 对 NULL 得 NULL 一致。
+        found.submittedBy === undefined ||
+        found.submittedBy === rejection.rejectedBy
+      ) {
+        return undefined;
+      }
+      // 被驳回的那次提交原样留进只插入的表（同一原子写入里：清列成功
+      // 而留痕没写、或反过来，都不允许），seq 用数组长度即可——内存里
+      // 没有 bigserial，测试只关心条数与内容
+      this.verdictRejections.push({
+        assignmentId,
+        verdictKind: found.verdictKind,
+        ...(found.workerBps === undefined
+          ? {}
+          : { workerBps: found.workerBps }),
+        submittedBy: found.submittedBy,
+        submittedAt: new Date(found.submittedAt),
+        rejectedBy: rejection.rejectedBy,
+        rejectedAt: new Date(rejection.rejectedAt),
+      });
+      found.verdictKind = undefined;
+      delete found.workerBps;
+      found.submittedBy = undefined;
+      found.submittedAt = undefined;
+      return copyDisputeRecord(found);
+    });
+  }
+
+  /**
+   * 读全部驳回留痕（只给测试的契约用例用：#433 决定留痕只存不显示，
+   * port 上没有读，业务代码读不到）。
+   */
+  allVerdictRejections(): DisputeVerdictRejection[] {
+    return this.verdictRejections.map((rejection) => ({
+      ...rejection,
+      submittedAt: new Date(rejection.submittedAt),
+      rejectedAt: new Date(rejection.rejectedAt),
+    }));
   }
 
   async lossEventsForWorker(workerId: string): Promise<DisputeLossEvent[]> {
@@ -1065,8 +1197,29 @@ export interface Disputes {
    * DisputeSelfConfirmationError，账本、记录、Assignment 都不变（推翻
    * #22 决定 2A 里「同一个 finance 可以先提交再确认」）。Rework 不走
    * 确认，照旧抛 DisputeStateError。其余前置不符同样抛 DisputeStateError。
+   *
+   * expectedSubmittedAt（#2395，可选）：按读到的那次提交记账。命令层
+   * 读记录 → 存储层写确认之间有时间窗，传读记录时的 submittedAt 进去，
+   * 窗里裁决被驳回并重新提交时确认失败、抛 DisputeStateError、不写
+   * 账本与确认留痕；不传时按存储层此刻锁内读到的提交记账（读与写的
+   * 窗口只剩门面内部那几步）。
    */
   confirmVerdict(
+    financeOperatorId: string,
+    assignmentId: string,
+    expectedSubmittedAt?: Date,
+  ): Promise<DisputeRecord>;
+  /**
+   * 财务驳回待确认的资金类裁决（#2395，#433 决定 A 的四眼原则）：驳回
+   * 后 Dispute 回到未裁决（submit 四列清空、Rework / escalate 留痕
+   * 保留），可以重新提交资金类裁决；被驳回的那次提交连同驳回动作写进
+   * 只插入的留痕表（只存不显示），账本、败诉事件、Bad-faith 标记都不
+   * 变。驳回人不能是提交人本人（同确认一条四眼规则）：是本人时抛
+   * DisputeSelfConfirmationError。没有记录、没提交裁决（含 Rework）、
+   * 已确认、Assignment 不在 disputed、或读到的提交已被驳回并重新提交
+   * （提交时刻对不上）时抛 DisputeStateError，什么都不写。
+   */
+  rejectVerdict(
     financeOperatorId: string,
     assignmentId: string,
   ): Promise<DisputeRecord>;
@@ -1351,7 +1504,7 @@ export function createDisputes(deps: DisputesDeps): Disputes {
       return moved;
     },
 
-    async confirmVerdict(financeOperatorId, assignmentId) {
+    async confirmVerdict(financeOperatorId, assignmentId, expectedSubmittedAt) {
       const record = await store.get(assignmentId);
       if (record === undefined) {
         throw new DisputeStateError(assignmentId, "no dispute record");
@@ -1362,6 +1515,20 @@ export function createDisputes(deps: DisputesDeps): Disputes {
         throw new DisputeStateError(
           assignmentId,
           "no money verdict pending confirmation",
+        );
+      }
+      // 按读到的那次提交记账（#2395 防ABA）：传入的提交时刻与刚读到的
+      // 不等（读到之后被驳回并重新提交，或读的就是旧快照）时，直接拒绝
+      // ——不进存储层，账本与确认留痕都不写。提交时刻缺失的数据残缺
+      // 记录无从核对，同样拒绝。
+      if (
+        record.submittedAt === undefined ||
+        (expectedSubmittedAt !== undefined &&
+          record.submittedAt.getTime() !== expectedSubmittedAt.getTime())
+      ) {
+        throw new DisputeStateError(
+          assignmentId,
+          "verdict was resubmitted after it was read",
         );
       }
       // 四眼原则（#1512，#1608）：确认人不能是提交人本人。这里是按
@@ -1405,15 +1572,23 @@ export function createDisputes(deps: DisputesDeps): Disputes {
           : undefined;
       const next = await store.confirmWithEntries(
         assignmentId,
-        { confirmedBy: financeOperatorId, confirmedAt: at, resolvedAt: at },
+        {
+          confirmedBy: financeOperatorId,
+          confirmedAt: at,
+          resolvedAt: at,
+          // 按读到的那次提交记账（#2395）：调用方没传就用刚读到的提交
+          // 时刻（上面的守卫已保证非空），存储层在锁内核对
+          expectedSubmittedAt: expectedSubmittedAt ?? record.submittedAt,
+        },
         entries,
         lossEvent,
       );
       if (next === undefined) {
-        // 存储层拒绝：已确认过（终局）、还没提交、并发下同时确认，或
-        // 四眼原则。最后一种只有读到的记录是旧快照时才会走到这里（上面
-        // 的快速检查已经放行），重读一次区分——路由按 error.name 把它和
-        // 「状态不允许」分开映射，不能笼统抛 DisputeStateError。
+        // 存储层拒绝：已确认过（终局）、还没提交、并发下同时确认、提交
+        // 时刻对不上（读之后被驳回并重新提交），或四眼原则。最后一种
+        // 只有读到的记录是旧快照时才会走到这里（上面的快速检查已经放
+        // 行），重读一次区分——路由按 error.name 把它和「状态不允许」
+        // 分开映射，不能笼统抛 DisputeStateError。
         const latest = await store.get(assignmentId);
         if (latest?.submittedBy === financeOperatorId) {
           throw new DisputeSelfConfirmationError(assignmentId);
@@ -1431,6 +1606,54 @@ export function createDisputes(deps: DisputesDeps): Disputes {
         assignment,
         "disputeResolved",
       );
+      return next;
+    },
+
+    async rejectVerdict(financeOperatorId, assignmentId) {
+      const record = await store.get(assignmentId);
+      if (record === undefined) {
+        throw new DisputeStateError(assignmentId, "no dispute record");
+      }
+      // 只有资金类裁决可驳回：没提交过（含只下过 Rework——立即生效、
+      // 不写 verdictKind）或已确认（终局）都没有可驳回的东西
+      if (record.verdictKind === undefined || record.verdictKind === "rework") {
+        throw new DisputeStateError(
+          assignmentId,
+          "no money verdict pending confirmation",
+        );
+      }
+      if (record.confirmedAt !== undefined) {
+        throw new DisputeStateError(assignmentId, "verdict already confirmed");
+      }
+      // 四眼原则（同确认一条规则）：驳回人不能是提交人本人。按刚读到的
+      // 记录做快速检查，权威判断在存储层的原子操作里（rejectSubmitted），
+      // 记录是旧快照时由下面 undefined 的重读分支兜住。
+      if (record.submittedBy === financeOperatorId) {
+        throw new DisputeSelfConfirmationError(assignmentId);
+      }
+      // 提交时刻缺失的数据残缺记录无从按「读到的提交」驳回，拒绝
+      if (record.submittedAt === undefined) {
+        throw new DisputeStateError(assignmentId, "verdict submission is incomplete");
+      }
+      const next = await store.rejectSubmitted(assignmentId, {
+        expectedSubmittedAt: record.submittedAt,
+        rejectedBy: financeOperatorId,
+        rejectedAt: clock.now(),
+      });
+      if (next === undefined) {
+        // 存储层拒绝：没有记录、未提交、已确认、Assignment 不在
+        // disputed、提交时刻对不上，或四眼原则。最后一种只有读到的记录
+        // 是旧快照时才会走到这里（上面的快速检查已经放行），重读一次
+        // 区分——路由按 error.name 把它和「状态不允许」分开映射。
+        const latest = await store.get(assignmentId);
+        if (latest?.submittedBy === financeOperatorId) {
+          throw new DisputeSelfConfirmationError(assignmentId);
+        }
+        throw new DisputeStateError(
+          assignmentId,
+          "verdict is not pending confirmation",
+        );
+      }
       return next;
     },
 
