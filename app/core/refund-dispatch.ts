@@ -693,6 +693,9 @@ export function refundDispatchRule(deps: {
                     paymentIntentId: intentId,
                     amount: toRefund,
                     reference,
+                    // 与拆分路径一致：createdAt 取本轮注入的时间，
+                    // 满 24 小时作废的判断才对得上派发时钟
+                    createdAt: now,
                   }),
               });
             } catch (reconcileError) {
@@ -731,6 +734,8 @@ export function refundDispatchRule(deps: {
             paymentIntentId,
             amount: toRefund,
             reference,
+            // 与拆分路径一致：createdAt 取本轮注入的时间
+            createdAt: now,
           });
           // 落库成功才算推进；退款成功但落记录失败不算（下一轮重放）
           advanced = true;

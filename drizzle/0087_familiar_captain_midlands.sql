@@ -1,0 +1,1 @@
+CREATE INDEX "gateway_refund_voids_ledger_entry_id_idx" ON "gateway_refund_voids" USING btree ("ledger_entry_id");

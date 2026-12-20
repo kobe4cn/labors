@@ -384,8 +384,14 @@ export async function autoRejectVariationDue(
  * 库抛错只记告警、留 pending（PI 状态未知，留在 pending 才能让晚到
  * 的钱走退回路径）。单笔失败只记告警，不让整轮推进抛错
  *（saveSystemState 照常落库）。
+ *
+ * 调用方有三处，口径一致（#2349 拆 2/2）：超时推进
+ * （autoRejectVariationDue）、Requester 手动拒绝（rejectVariation）、
+ * 提交完工凭证把超时 pending 就地拒绝（submitCompletionEvidence）。
+ * 后两处只传一条，且都在转移成功之后调用：转移没落库（并发条件下
+ * 更新落空）绝不能作废。本函数不抛错，调用方不必再包 try。
  */
-async function cancelRejectedVariationTopUps(
+export async function cancelRejectedVariationTopUps(
   ctx: MarketplaceContext,
   rejected: readonly Assignment[],
 ): Promise<void> {
@@ -399,8 +405,9 @@ async function cancelRejectedVariationTopUps(
     topUpsByJob = await repo.getTopUpsByJobIds(jobIds);
   } catch (error) {
     // 查不出来就没法取消：全部留在 pending，晚到的钱由 confirmTopUp
-    // 退回兜底。这些 Variation 已不再是 pending，之后的推进不会再选中、
-    // 不会重试，所以按同一个 key 告警交人工（#2290 代理验收），带被拒
+    // 退回兜底。这些 Variation 已不再是 pending，本规则之后不会再选中；
+    // 下一轮由调度的作废规则（topUpVoidRule，#2348）兜底作废。仍按同一
+    // 个 key 告警留痕（#2290 代理验收），带被拒
     // 的 Assignment id；只写错误类型：message 可能含隐私
     const errorName = error instanceof Error ? error.name : typeof error;
     opsAlert("variation-topup-cancel-failed", {
@@ -688,9 +695,10 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
     async rejectVariation(requesterId, assignmentId) {
       const current = await repo.getAssignment(assignmentId);
       ensureVariationRespondable(current, assignmentId, requesterId);
-      // 拒绝不读 Job（没有 Category 快照的旧 Job 也能拒绝）、不碰
-      // payments、不写账本：Grab 之后 Service Fee 一律不退（ADR 0004），
-      // 0 元的「拒绝」账目也不写（#18 的决定）。
+      // 拒绝不读 Job（没有 Category 快照的旧 Job 也能拒绝）、不扣款、
+      // 不写账本：Grab 之后 Service Fee 一律不退（ADR 0004），0 元的
+      // 「拒绝」账目也不写（#18 的决定）。唯一碰 payments 的是转移成功后
+      // 取消名下待补付 Top-up 的 PI（#2349，见下）。
       const now = clock.now();
       const next = await repo.transitionAssignment(
         respondToLatestVariation(current, "rejected", now),
@@ -716,6 +724,11 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
           `notification variationResponded ${next.id}: ${errorName}`,
         );
       }
+      // 名下待补付的 Variation Top-up 同步作废（#2349）：拒绝后这笔
+      // 补付再也不能生效，不等调度规则（topUpVoidRule，#2348）兜底。
+      // 放在通知之后：helper 不抛错（失败只发告警），作废失败不挡
+      // 通知、也不影响拒绝本身。
+      await cancelRejectedVariationTopUps(ctx, [next]);
       return next;
     },
 

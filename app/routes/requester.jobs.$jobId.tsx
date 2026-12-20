@@ -87,7 +87,7 @@ import {
   getServerOrganizations,
   getServerWarrantyClaimStore,
   getServerWarrantyClaims,
-  isPaymentGatewayAvailable,
+  isPaymentCollectionAvailable,
 } from "../core/marketplace.server";
 import { isWithinWarranty, warrantyEndsAt } from "../core/warranty";
 import { workerPayableOnAcceptance } from "../core/payable";
@@ -116,6 +116,7 @@ import { isPlausibleId } from "../core/ids";
 import { formatDayKey, formatDateTime, formatTimeWindow } from "../i18n/datetime";
 import { formatNzd } from "../i18n/money";
 import { getLang } from "../i18n/lang.server";
+import { fillTemplate } from "../i18n/template";
 import {
   abandonedAfterStart,
   abandonmentRefundLine,
@@ -278,9 +279,10 @@ interface GatewayRefundOutcomes {
 }
 
 /**
- * 一条退款分录按网关结果拆成 Refunded / Refund processing 两格（#1875）。
- * 分录 id 未知（没有退款分录）时不去配对，按无网关记录处理；网关原始
- * 记录不出这个函数，只有两格金额往下走（#1875 约定）。
+ * 一条退款分录按网关结果拆成 Refunded / Refund processing / 终态差额
+ * 三格（#1875，#2335）。分录 id 未知（没有退款分录）时不去配对，按无
+ * 网关记录处理；网关原始记录不出这个函数，只有三格金额往下走（#1875
+ * 约定）。
  */
 function refundLineOf(
   line: RefundCardLine,
@@ -466,15 +468,18 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   }
   // loader 数据要过 JSON 序列化：时间窗口在服务端格式化成展示串再下发。
   // #394：open（有 Assignment 时 row.status 已取 Assignment 的）才给
-  // 改价 / 取消入口；加价依赖网关，入口显隐由 paymentAvailable 下发。
+  // 改价 / 取消入口；加价 / 批准 Variation 依赖收款开关（#1993 拆 1/3
+  // 起与发布同一口径），入口显隐由 paymentAvailable 下发。
   // 取消 / 过期后的退款金额（#782、#1574、#1872）：Grab 前取消（没有
   // 未放弃的 Assignment）与没人抢、到点过期的单（开工前放弃回 open 的
   // 也算）显示同一张退款卡；Grab 后取消（ADR 0004：Service Fee 不退）
   // 与开工后放弃而过期的单不下发——改由下面的 postGrabCancel 按账本
   // 显示，或只给重新发布的退款提示。金额与分录 id 都由 refundCardAmounts
   // 算（与 My jobs 列表两格同一口径）；每行再按网关结果拆成 Refunded /
-  // Refund processing 两格（#1875，#1852 拆 4/6）：账本记了退款分录、
-  // 网关还没退时显示处理中。
+  // Refund processing / 终态差额三格（#1875，#2335）：账本记了退款分录、
+  // 网关还没退时显示处理中；有差额记录的行不再算处理中（#2335 拍板：
+  // 终态，推翻 #1852 的「差额按处理中显示」），差额按 notAutoRefundedCents
+  // 下发、页面按「不会自动退回」显示。
   const refundCard = refundCardAmounts(job, assignments, ledger);
   // Grab 后取消的金额卡（#893）：有未放弃的 Assignment 且 Job 已取消
   //（#963 起免责退出的单 Job 同样是 cancelled，自动进来；Abandonment
@@ -525,10 +530,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     if (postGrabCancelBase === null) return null;
     let refundedCents = 0;
     let processingCents = 0;
+    let notAutoRefundedCents = 0;
     for (const line of postGrabCancelBase.refundLines) {
       const display = refundLineOf(line, outcomes);
       refundedCents += display.refundedCents;
       processingCents += display.processingCents;
+      notAutoRefundedCents += display.notAutoRefundedCents;
     }
     return {
       refundCents: postGrabCancelBase.refundCents,
@@ -536,23 +543,40 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       serviceFeeCents: row.serviceFeeCents,
       refundedCents,
       processingCents,
+      notAutoRefundedCents,
     };
   })();
-  // 开工后放弃的退款提示（#1876）：有网关记录且差额退完（两格都是 0，
-  // processingCents 不大于 0）才说「已退回」；还没有网关记录、或只退了
-  // 部分（shortfall），提示处理中（#1852 拍板：不新增「部分已退」文案，
-  // processingCents > 0 即处理中）。没有退款分录（托管净额 0）同样按
-  // 已退处理——没有钱在途，不夸大成处理中。
-  const abandonedAfterStartHint = abandoned
-    ? {
-        processing: (() => {
-          const line = abandonmentRefundLine(job.id, ledger);
-          return line !== null
-            ? refundLineOf(line, outcomes).processingCents > 0
-            : false;
-        })(),
-      }
-    : null;
+  // 开工后放弃的退款提示（#1876，#2335）：网关还在退（processingCents
+  // 大于 0）提示处理中；有差额记录（终态，#2335 拍板：推翻 #1852 的
+  // 「差额按处理中显示」）提示 partial，把已退与差额两个金额一并下发，
+  // 页面按「不会自动退回」写；退完（两格都是 0 且没有差额）才恢复
+  // 「已退回」。没有退款分录（托管净额 0）同样按已退处理——没有钱
+  // 在途，不夸大成处理中。
+  const abandonedAfterStartHint = (() => {
+    if (!abandoned) return null;
+    const line = abandonmentRefundLine(job.id, ledger);
+    if (line === null) {
+      return {
+        status: "refunded" as const,
+        refundedCents: 0,
+        notAutoRefundedCents: 0,
+      };
+    }
+    const display = refundLineOf(line, outcomes);
+    let status: "refunded" | "processing" | "partial";
+    if (display.processingCents > 0) {
+      status = "processing";
+    } else if (display.notAutoRefundedCents > 0) {
+      status = "partial";
+    } else {
+      status = "refunded";
+    }
+    return {
+      status,
+      refundedCents: display.refundedCents,
+      notAutoRefundedCents: display.notAutoRefundedCents,
+    };
+  })();
   // 发布时金额（#695 拆 4d-4，#1412）：Grab 前取消的单显示发布那一刻的
   // Job 价格与 Service Fee，让 Requester 看到「当初付了多少」。条件不能
   // 只看 refundCard：没人抢、到点过期的单也有退款卡（#1574），不在本票
@@ -911,7 +935,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     cancelPhase: cancelGrabbed || row.status === "open" ? row.status : null,
     cancelCallOutFeeCents,
     cancelRefundCents,
-    paymentAvailable: isPaymentGatewayAvailable(),
+    paymentAvailable: isPaymentCollectionAvailable(),
     // 待补付（#2124）：id 拼付款页链接、newPrice 显示到账后生效的新价格；
     // 非 open 不查、不下发（null 时页面不渲染区块）。stale 是补付期间
     // 降过价（#2154）：按现价 + 差额已不等于 newPrice 判定（口径与付款
@@ -991,7 +1015,7 @@ const KNOWN_INTENTS = new Set([
 ]);
 
 /** 改价的字段错误码：parsePrice 的三种之外，本页自有的四个（等于原价、
- * 网关未接入不能加价、以 Organization 名义加价没权限 #1038 决定 B、超
+ * 收款开关关着不能加价、以 Organization 名义加价没权限 #1038 决定 B、超
  * 本人单张上限 #867）。集中成一个类型，action 的返回与组件的回显共用。 */
 type PriceFieldErrorCode =
   | PublishErrorCode
@@ -1202,10 +1226,11 @@ export async function action({ request, params }: Route.ActionArgs) {
     if (parsed.cents === job.price) {
       return priceErrorData("priceUnchanged", priceValue);
     }
-    // 加价要先向网关补付：网关未接入（生产）时入口隐藏，服务端也要在
-    // 调命令前拦下——Core 的 charge 会抛「支付网关尚未接入」冒成 500。
-    // 降价只记账，生产也能用。
-    if (!isPaymentGatewayAvailable() && parsed.cents > job.price) {
+    // 加价要先补付差额（ADR 0018：Core 只记待补付，收款在付款页完成）：
+    // 收款开关关着（Stripe 密钥没配齐）时没有收款通道，待补付会一直
+    // 挂着，入口隐藏之外服务端也在调命令前拦下。降价只记账，开关关着
+    // 也能用。
+    if (!isPaymentCollectionAvailable() && parsed.cents > job.price) {
       return priceErrorData("priceIncreaseUnavailable", priceValue);
     }
     try {
@@ -1428,11 +1453,10 @@ export async function action({ request, params }: Route.ActionArgs) {
     ) {
       return data({ conflict: true, intent }, { status: 409 });
     }
-    // 批准要走网关建 PaymentIntent（#2186 起 ADR 0018 先记待补付）：
-    // 网关未接入（生产）时在调命令前拦下（同 changePrice 加价的思路），
-    // Core 的 createTopUpPaymentIntent 会抛错冒成 500。拒绝不碰网关，
-    // 不查。
-    if (intent === "approveVariation" && !isPaymentGatewayAvailable()) {
+    // 批准要先补付差额（#2186 起 ADR 0018 先记待补付，收款在付款页
+    // 完成）：收款开关关着时没有收款通道，在调命令前拦下（同
+    // changePrice 加价的思路），返回 503。拒绝不碰网关，不查。
+    if (intent === "approveVariation" && !isPaymentCollectionAvailable()) {
       throw data(null, { status: 503 });
     }
     try {
@@ -1957,7 +1981,7 @@ export default function RequesterJobDetailPage() {
   const [cancelOpen, setCancelOpen] = useState(false);
   // 放弃补付的确认（#2294）：涉及资金流向的不可逆操作，同样二次确认。
   const [abandonOpen, setAbandonOpen] = useState(false);
-  // 提交期间禁用改价与取消（#24 的并发双扣已由 #1491 / #2041 修掉：
+  // 提交期间禁用改价与取消（并发双扣已由 #1491 / #2041 修掉：
   // 加价只记待补付、PI 按幂等键建，重复提交不再各扣一次）：
   // ConfirmDialog 没有 pending 属性，在弹窗外先禁用触发按钮。
   const busy = navigation.state !== "idle";
@@ -1974,7 +1998,7 @@ export default function RequesterJobDetailPage() {
     parsedPrice !== undefined && "cents" in parsedPrice
       ? parsedPrice.cents
       : null;
-  // 加价在网关未接入时前后端都拦（action 同判定）：提示同一键、禁提交。
+  // 加价在收款开关关着时前后端都拦（action 同判定）：提示同一键、禁提交。
   const increaseUnavailable =
     parsedCents !== null && !paymentAvailable && parsedCents > jobPriceCents;
   // 服务端字段错误只在输入没变时回显（priceValue 是 action 收到的原值），
@@ -2027,12 +2051,13 @@ export default function RequesterJobDetailPage() {
     serviceFee: t(lang, "common.term.serviceFee"),
     total: totalLabel,
   };
-  // 退款区两区（#1875，#1852 拆 4/6）：已退的行显示 Refunded，网关
-  // 还在处理的行显示 Refund processing；同一行部分退款时两区各出一行，
-  // 金额各取一格，分开展示、不加合计行（ADR 0004）。没有已退行时
-  // Refunded 区整区不渲染（退款还没派发时不许显示「Refunded」）；
-  // 两格都是 0 的行（如没有退款分录的 0 元 Service Fee）跟着 Refunded
-  // 区按现状显示，不显示成「处理中 NZ$0」。
+  // 退款区三区（#1875，#2335）：已退的行显示 Refunded，网关还在处理的
+  // 行显示 Refund processing；有差额记录的行（终态，#2335）单独成一类，
+  // 按「已退 X、差额 Y 不会自动退回」显示两个金额。每行只进一个区，
+  // 分开展示、不加合计行（ADR 0004）。没有已退行时 Refunded 区整区
+  // 不渲染（退款还没派发时不许显示「Refunded」）；两格都是 0 的行
+  //（如没有退款分录的 0 元 Service Fee）跟着 Refunded 区按现状显示，
+  // 不显示成「处理中 NZ$0」。
   const refundCardLines =
     refund === null
       ? []
@@ -2040,15 +2065,42 @@ export default function RequesterJobDetailPage() {
           { label: priceLabels.jobPrice, ...refund.jobPrice },
           { label: priceLabels.serviceFee, ...refund.serviceFee },
         ];
-  const refundedRefundLines = refundCardLines.filter(
-    (line) => line.refundedCents > 0 || line.processingCents === 0,
+  const partialRefundLines = refundCardLines.filter(
+    (line) => line.notAutoRefundedCents > 0,
   );
-  const showRefundedCard = refundCardLines.some(
+  const refundedRefundLines = refundCardLines.filter(
+    (line) =>
+      line.notAutoRefundedCents === 0 &&
+      (line.refundedCents > 0 || line.processingCents === 0),
+  );
+  const showRefundedCard = refundedRefundLines.some(
     (line) => line.refundedCents > 0,
   );
   const processingRefundLines = refundCardLines.filter(
-    (line) => line.processingCents > 0,
+    (line) => line.notAutoRefundedCents === 0 && line.processingCents > 0,
   );
+  // 开工后放弃的提示按终态三分（#1876，#2335）：差额（partial）把已退
+  // 与差额两个金额填进文案（fillTemplate + formatNzd），分开写不合并
+  //（ADR 0004）。
+  let abandonedAfterStartHintText: string | undefined = undefined;
+  if (abandonedAfterStart !== null) {
+    if (abandonedAfterStart.status === "processing") {
+      abandonedAfterStartHintText = t(
+        lang,
+        "requester.jobDetail.republish.hintProcessing",
+      );
+    } else if (abandonedAfterStart.status === "partial") {
+      abandonedAfterStartHintText = fillTemplate(
+        t(lang, "requester.jobDetail.republish.hintShortfall"),
+        {
+          refunded: formatNzd(abandonedAfterStart.refundedCents, lang),
+          shortfall: formatNzd(abandonedAfterStart.notAutoRefundedCents, lang),
+        },
+      );
+    } else {
+      abandonedAfterStartHintText = t(lang, "requester.jobDetail.republish.hint");
+    }
+  }
 
   // 评分表单（#591）的字段错误：分数只有 invalid 一个错误码。fieldErrors
   // 是改价 / 评分两套的联合（键不重叠），按 score 键收窄（运行时语义同
@@ -2513,9 +2565,9 @@ export default function RequesterJobDetailPage() {
       )}
       {/* 待批准的 Variation（#602）：追加金额、说明与批准要付的追加
           Service Fee 单独一行（ADR 0004 分列），批准 / 拒绝走 #601 的
-          action。没有 Category 快照（fee 为 null）或网关不可用时批准
-          走不通（action 是 503 / Core 抛错），只渲染「拒绝」；网关
-          不可用时按钮区上方另有一行说明（#1854）。 */}
+          action。没有 Category 快照（fee 为 null）或收款开关关着时批准
+          走不通（action 是 503），只渲染「拒绝」；开关关着时按钮区上方
+          另有一行说明（#1854）。 */}
       {/* 锚点加在包裹层（#1534 拆 2/9）：Card 不收 id，锚点优先级最高——
           点通知落在审批卡片上。 */}
       {variationActionable && variation !== null && (
@@ -2777,8 +2829,8 @@ export default function RequesterJobDetailPage() {
       )}
       {/* Grab 前取消成功（302 回本页、loader 重读）后，以及没人抢、到点
           过期的单（#1574）显示退款金额：Job 价格与 Service Fee 分两行
-          （ADR 0004），净额来自账本；按网关结果拆成 Refunded 与
-          Refund processing 两区（#1875）。 */}
+          （ADR 0004），净额来自账本；按网关结果拆成 Refunded、终态差额
+          与 Refund processing 三区（#1875，#2335）。 */}
       {showRefundedCard && (
         <Card>
           <h2 className="text-base font-semibold">
@@ -2792,6 +2844,34 @@ export default function RequesterJobDetailPage() {
               >
                 <span className="text-muted-foreground">{line.label}</span>
                 <Money cents={line.refundedCents} lang={lang} />
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
+      {/* 差额（#2335）：差额记录是终止状态，不会自动补退（端口注释、
+          #2096 Q2）——单独成卡，每行先出分录标签，再出已退与差额两个
+          金额（fillTemplate 填充，分开写不合并，ADR 0004）。文案只说
+          「不会自动退回」，不承诺人工跟进；差额表分不出来源，登记入口
+          写的和派发封顶写的同一套文案（#2335 拍板）。 */}
+      {partialRefundLines.length > 0 && (
+        <Card>
+          <h2 className="text-base font-semibold">
+            {t(lang, "requester.jobDetail.refundShortfall.title")}
+          </h2>
+          <div className="mt-2 text-sm">
+            {partialRefundLines.map((line) => (
+              <div key={line.label} className="py-1.5">
+                <div className="text-muted-foreground">{line.label}</div>
+                <p>
+                  {fillTemplate(
+                    t(lang, "requester.jobDetail.refundShortfall.line"),
+                    {
+                      refunded: formatNzd(line.refundedCents, lang),
+                      shortfall: formatNzd(line.notAutoRefundedCents, lang),
+                    },
+                  )}
+                </p>
               </div>
             ))}
           </div>
@@ -2822,10 +2902,11 @@ export default function RequesterJobDetailPage() {
           Worker 的 Call-out Fee、不退的 Service Fee 各一行，金额全部
           取自账本（loader 的 postGrabCancel），不加合计行（ADR 0004
           第 4 条）。Call-out Fee 为 0（没 Check-in 就取消）时不出该行。
-          退回的 Job 价格按网关结果拆两行（#1876，#1852 拆 5）：网关退了
-          的部分显示已退金额；还没退（或只退了部分）的另显示处理中行，
-          和退款卡同一规则；两格都是 0（Call-out Fee ≥ 托管净额，没有
-          退款分录）照旧只显示 NZ$0.00 的已退行。 */}
+          退回的 Job 价格按网关结果拆行（#1876，#2335）：网关退了的
+          部分显示已退金额；还没退的另显示处理中行，和退款卡同一规则；
+          有差额记录的（终态，#2335 拍板）再多一行差额金额，不算处理中；
+          两格都是 0（Call-out Fee ≥ 托管净额，没有退款分录）照旧只显示
+          NZ$0.00 的已退行。 */}
       {postGrabCancel !== null && (
         <Card>
           <h2 className="text-base font-semibold">
@@ -2833,12 +2914,21 @@ export default function RequesterJobDetailPage() {
           </h2>
           <div className="mt-2 text-sm">
             {(postGrabCancel.refundedCents > 0 ||
-              postGrabCancel.processingCents === 0) && (
+              (postGrabCancel.processingCents === 0 &&
+                postGrabCancel.notAutoRefundedCents === 0)) && (
               <div className="flex items-baseline justify-between gap-4 py-1.5">
                 <span className="text-muted-foreground">
                   {t(lang, "requester.jobDetail.postGrabCancel.refund")}
                 </span>
                 <Money cents={postGrabCancel.refundedCents} lang={lang} />
+              </div>
+            )}
+            {postGrabCancel.notAutoRefundedCents > 0 && (
+              <div className="flex items-baseline justify-between gap-4 py-1.5">
+                <span className="text-muted-foreground">
+                  {t(lang, "requester.jobDetail.postGrabCancel.refundShortfall")}
+                </span>
+                <Money cents={postGrabCancel.notAutoRefundedCents} lang={lang} />
               </div>
             )}
             {postGrabCancel.processingCents > 0 && (
@@ -2869,17 +2959,16 @@ export default function RequesterJobDetailPage() {
       {/* 重新发布（#637）：过期单给「重新发布」链接（发布页按 ?from=
           预填原内容，日期 / 时段重新选）；开工后 Abandonment 过期的另外
           提示退款说明（工单价格与 Service Fee 分开写，ADR 0004）。网关
-          退款还没派发（或只退了部分）时提示处理中（#1876，#1852 拆 5），
-          不在钱没退全时说「已退回」。开工前放弃、之后没人抢而过期的单
-          只显示链接。Organization Member 代看的单不显示链接（loader 的
-          canRepublish 已挡），退款提示照常显示。 */}
+          还在退时提示处理中、有差额记录时按终态写已退与差额（#1876，
+          #2335 拍板：推翻 #1852 的「差额按处理中显示」），不在钱没退全
+          时说「已退回」。开工前放弃、之后没人抢而过期的单只显示链接。
+          Organization Member 代看的单不显示链接（loader 的 canRepublish
+          已挡），退款提示照常显示。 */}
       {(canRepublish || abandonedAfterStart !== null) && (
         <Card>
-          {abandonedAfterStart !== null && (
+          {abandonedAfterStartHintText !== undefined && (
             <p className="text-sm text-muted-foreground">
-              {abandonedAfterStart.processing
-                ? t(lang, "requester.jobDetail.republish.hintProcessing")
-                : t(lang, "requester.jobDetail.republish.hint")}
+              {abandonedAfterStartHintText}
             </p>
           )}
           {canRepublish && (
