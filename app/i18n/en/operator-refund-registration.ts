@@ -96,4 +96,44 @@ export default {
     "This entry already has a gateway refund, shortfall or split record.",
   "operator.refundRegistration.error.gatewayUnavailable":
     "The payment gateway is unavailable. Try again later.",
+  // "Failed refunds" block and the void action (#2371): gateway refunds whose
+  // latest event is failed / canceled, listed by listVoidableGatewayRefunds.
+  // A row is voidable 24 hours after the refund was issued (voidableAt);
+  // voiding moves it aside so the dispatch rules re-refund the entry.
+  "operator.refundRegistration.failed.title": "Failed refunds",
+  "operator.refundRegistration.failed.column.refundId": "Refund id",
+  "operator.refundRegistration.failed.column.status": "Status",
+  "operator.refundRegistration.failed.status.failed": "Failed",
+  "operator.refundRegistration.failed.status.canceled": "Canceled",
+  "operator.refundRegistration.failed.action": "Void and re-dispatch",
+  "operator.refundRegistration.failed.voiding": "Voiding…",
+  "operator.refundRegistration.failed.empty": "No failed refunds",
+  "operator.refundRegistration.failed.voidableFrom":
+    "The refund was issued less than 24 hours ago. It can be voided after {time}.",
+  "operator.refundRegistration.failed.success":
+    "Voided. The next dispatch round will refund it again.",
+  "operator.refundRegistration.failed.confirm.title": "Confirm void",
+  "operator.refundRegistration.failed.confirm.status": "Gateway status",
+  "operator.refundRegistration.failed.confirm.button": "Confirm void",
+  // Error messages keyed by the void error code (plus the route-level
+  // unconfirmed gate and invalidInput). Fixed copy only: user input and
+  // gateway messages are never echoed back. The reason errors reuse the
+  // registration's form.reason* keys; hasShortfall must tell the operator
+  // that this entry will NOT be re-refunded and needs manual handling.
+  "operator.refundRegistration.voidError.unconfirmed":
+    "Confirm the void before submitting.",
+  "operator.refundRegistration.voidError.invalidInput":
+    "Invalid request. Refresh and try again.",
+  "operator.refundRegistration.voidError.refundNotVoidable":
+    "This refund can no longer be voided. Refresh the list.",
+  "operator.refundRegistration.voidError.hasShortfall":
+    "This entry has an unrefunded shortfall record; it will not be refunded again after voiding. Please handle it manually according to the runbook.",
+  "operator.refundRegistration.voidError.noRefundEvent":
+    "No gateway event exists for this refund. Refresh the list.",
+  "operator.refundRegistration.voidError.refundNotFailed":
+    "This refund is no longer failed or canceled. Refresh the list.",
+  "operator.refundRegistration.voidError.tooEarly":
+    "The refund was issued less than 24 hours ago. It can be voided 24 hours after it was issued.",
+  "operator.refundRegistration.voidError.alreadyVoided":
+    "This refund has already been voided.",
 };
