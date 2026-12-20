@@ -1,6 +1,8 @@
-// Dispute 命令（Worker 发起）与 48 小时自动 Dispute 到期规则（#466 从 marketplace.ts 拆出）。
+// Dispute 命令（Worker 发起）与 48 小时到期规则：首次打回的自动 Dispute
+//（#103）与 Rework 满 48 小时未重交的自动退回（#2396，#466 从 marketplace.ts 拆出）。
 
-import { isReworkExpired } from "../acceptance";
+import { isReworkExpired, REWORK_WINDOW_MS } from "../acceptance";
+import type { DisputeRecord } from "../dispute";
 import type { Assignment } from "../ports";
 import type { MarketplaceContext } from "./context";
 import {
@@ -41,37 +43,93 @@ export interface DisputeCommands {
 }
 
 /**
- * 48 小时自动 Dispute（#103）：advanceToNow 内置规则，在 autoAcceptDue
- * 之后、注入的 dueRules 之前执行，两条内置规则互不依赖。
+ * Rework 下达满 48 小时未重交的到期判定（#2396）：从 Rework 裁决下达
+ * 时刻（reworkOrderedAt）起算，不是最后一次 rejectedAt——orderRework
+ * 不追加打回条目（dispute.ts 的 orderReworkAndReject），按 rejectedAt
+ * 算 Rework 一下达就已到期。只认仍在 rejected、带 disputedAt（进过
+ * Dispute，#547）、记录没提交过裁决也没确认的单子；到期用 >=（与
+ * 72 小时规则一致）。候选记录先经 listReworkExpiring 按这三个记录条件
+ * 一次查出，这里再判一遍是防御非法状态（口径同 isAcceptanceDue）。
+ */
+export function isDisputeReworkExpired(
+  assignment: Assignment,
+  record: Pick<
+    DisputeRecord,
+    "reworkOrderedAt" | "verdictKind" | "confirmedAt"
+  >,
+  now: Date,
+): boolean {
+  if (assignment.status !== "rejected") {
+    return false;
+  }
+  if (assignment.disputedAt === undefined) {
+    return false;
+  }
+  if (
+    record.reworkOrderedAt === undefined ||
+    record.verdictKind !== undefined ||
+    record.confirmedAt !== undefined
+  ) {
+    return false;
+  }
+  return now.getTime() - record.reworkOrderedAt.getTime() >= REWORK_WINDOW_MS;
+}
+
+/**
+ * 48 小时到期规则（advanceToNow 内置，在 autoAcceptDue 之后、注入的
+ * dueRules 之前执行，内置规则互不依赖）。两条互不重叠，按 disputedAt
+ * 分流：
+ * - 首次打回（没有 disputedAt，#103）：isReworkExpired 到期即自动
+ *   Dispute，记 disputedAt，发站内通知（#1781）。
+ * - 进过 Dispute 被退回返工的（带 disputedAt，#547）：不再自动进第二次
+ *   Dispute；Rework 下达满 48 小时仍未重交的自动退回 disputed（#2396），
+ *   交给 Operator 用资金类裁决终裁。disputedAt 不改写（还是同一次
+ *   Dispute）、不写账本（资金留在 SECURED，ADR 0004）、不发通知
+ *  （#433 的 sandcastle:decided）。
  * transitionAssignment 返回 undefined 说明并发下已被别人推进（Worker
  * 发起 Dispute、Rework 重交等），跳过而不是抛错中断整个推进。
- * 与 autoAcceptDue 不同：不写账本（资金留在 SECURED，ADR 0004），
- * 发站内通知（#1781）。
  */
 export async function autoDisputeDue(
   ctx: MarketplaceContext,
   now: Date,
 ): Promise<void> {
   const { repo } = ctx;
+  // Rework 到期的候选一次查出（#2396）：不按单逐条查 Dispute 记录，
+  // 查库次数不随返工中的单子数增长；按 assignmentId 建索引只是内存
+  // 查找，不产生查库。
+  const expiringById = new Map(
+    (await ctx.disputes.listReworkExpiring(now)).map((record) => [
+      record.assignmentId,
+      record,
+    ]),
+  );
   for (const current of await repo.listAssignments()) {
-    if (!isReworkExpired(current, now)) {
+    if (current.disputedAt === undefined) {
+      // 首次打回满 48 小时未重交：自动 Dispute（#103）
+      if (!isReworkExpired(current, now)) {
+        continue;
+      }
+      const next = await repo.transitionAssignment(
+        { ...current, status: "disputed", disputedAt: now },
+        preconditionOf("rejected", current),
+      );
+      // 通知只跟落库成功的那一次推进：返回 undefined（并发下已被别人
+      // 推进）时不发，见函数头注释
+      if (next !== undefined) {
+        await notifyDisputeOpened(ctx, next);
+      }
       continue;
     }
-    // 每个 Assignment 至多一次 Dispute（#547）：进过 Dispute 后被 Rework
-    // 退回返工的，返工窗口照算（isReworkExpired 只看 rejected 与最后
-    // rejectedAt），到期不再自动进第二次 Dispute
-    if (current.disputedAt !== undefined) {
+    // 带 disputedAt 的 rejected 是返工中的单子：满 48 小时未重交自动
+    // 退回（#2396）；没下过 Rework（没有到期候选）的照旧跳过（#547）
+    const record = expiringById.get(current.id);
+    if (record === undefined || !isDisputeReworkExpired(current, record, now)) {
       continue;
     }
-    const next = await repo.transitionAssignment(
-      { ...current, status: "disputed", disputedAt: now },
+    await repo.transitionAssignment(
+      { ...current, status: "disputed" },
       preconditionOf("rejected", current),
     );
-    // 通知只跟落库成功的那一次推进：返回 undefined（并发下已被别人
-    // 推进）时不发，见函数头注释
-    if (next !== undefined) {
-      await notifyDisputeOpened(ctx, next);
-    }
   }
 }
 
