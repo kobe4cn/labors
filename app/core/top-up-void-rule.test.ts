@@ -1,7 +1,9 @@
-// topUpVoidRule 的调度行为（#2328 拆 3、#2296 拆 4，ADR 0018「Job
-// 状态一变就作废」）：Price Change 的 pending Top-up 在 Job 已不是
-// open（被 Grab、取消、过期）、Variation 的 pending Top-up 在 Job 已
-// 不是 grabbed（被取消、过期）时，由调度规则「取消 PI 再作废」。规则
+// topUpVoidRule 的调度行为（#2328 拆 3、#2296 拆 4、#2348，ADR 0018
+// 「来源失效就作废」）：Price Change 的 pending Top-up 在 Job 已不是
+// open（被 Grab、取消、过期）、Variation 的 pending Top-up 在所属
+// Assignment 已不是 checkedIn（被拒、提交凭证、放弃）或那条 Variation
+// 已不是 pending（批准 / 拒绝）时——Job 状态不再参与——由调度规则
+// 「取消 PI 再作废」。规则
 // 经 createMarketplace 的 dueRules 注入，在 advanceToNow 的
 // exclusive("advance") 锁里执行；单测直接调规则函数（结构同
 // job-expiry.test.ts），过期的场景走 advanceToNow 验证同一轮里先过
@@ -305,6 +307,15 @@ describe("topUpVoidRule（advanceToNow 注入 dueRules）", () => {
     for (let i = 0; i < 3; i++) {
       await paidOpenJobWithPendingTopUp(marketplace);
     }
+    // Variation 的候选同轮也在里面：checkedIn、Variation 被拒的那笔
+    //（#2348）
+    const variation = await checkedInWithPendingVariationTopUp(
+      marketplace,
+      clock,
+      "r2",
+      "w2",
+    );
+    await marketplace.rejectVariation("r2", variation.assignmentId);
     const counted = countingProxy(repo);
     counted.reset();
 
@@ -313,8 +324,9 @@ describe("topUpVoidRule（advanceToNow 注入 dueRules）", () => {
     expect(counted.calls.listPendingTopUpsForInactiveJobs).toBe(1);
     expect(counted.calls.listJobs).toBeUndefined();
     expect(counted.calls.getTopUpsByJobIds).toBeUndefined();
-    // open Job 的待补付不动，被 Grab 的转 void（顺带锁住候选筛选）
-    expect(counted.calls.voidPendingTopUp).toBe(1);
+    // open Job 的待补付不动，被 Grab 的与 Variation 被拒的转 void
+    //（顺带锁住候选筛选）
+    expect(counted.calls.voidPendingTopUp).toBe(2);
   });
 
   it("Job 在补付期间被 Grab、之后补付才到账：Top-up 先 void、到账转 refunded，价格与账本不变（#482，ADR 0018）", async () => {
@@ -542,5 +554,146 @@ describe("topUpVoidRule（advanceToNow 注入 dueRules）", () => {
     expect(
       (await payments.getPaymentIntent(seed.paymentIntentId)).status,
     ).toBe("canceled");
+  });
+
+  it("Variation 被 Requester 拒绝：待补付转 void、网关 PI 取消；checkedIn 且 Variation 仍 pending 的对照不作废（#2348）", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const seed = await checkedInWithPendingVariationTopUp(marketplace, clock);
+    // 对照：另一张 checkedIn、Variation 仍 pending 的（Job 还 grabbed
+    // 时仍可能到账生效）。换 w2——w1 在前一张单里有进行中的
+    // Assignment、时间窗重叠抢不了
+    const pending = await checkedInWithPendingVariationTopUp(
+      marketplace,
+      clock,
+      "r2",
+      "w2",
+    );
+
+    const rejected = await marketplace.rejectVariation("r1", seed.assignmentId);
+    // 手动拒绝不改 Assignment 状态：只把那条 Variation 改 rejected
+    expect(rejected.status).toBe("checkedIn");
+    expect(rejected.variations[0]?.status).toBe("rejected");
+
+    await topUpVoidRule({ repo, payments })(clock.now());
+
+    expect((await repo.getTopUp(seed.topUpId))?.status).toBe("void");
+    expect(
+      (await payments.getPaymentIntent(seed.paymentIntentId)).status,
+    ).toBe("canceled");
+    // 对照原样：Top-up 仍 pending、Assignment 仍 checkedIn、Variation
+    // 仍 pending、PI 未动
+    expect((await repo.getTopUp(pending.topUpId))?.status).toBe("pending");
+    const untouched = await repo.getAssignment(pending.assignmentId);
+    assert(untouched !== undefined);
+    expect(untouched.status).toBe("checkedIn");
+    expect(untouched.variations[0]?.status).toBe("pending");
+    expect(
+      (await payments.getPaymentIntent(pending.paymentIntentId)).status,
+    ).toBe("requires_payment_method");
+  });
+
+  it("Worker 提交完工凭证、超时未批的 Variation 同一次转移里改 rejected：Assignment 是 evidenceSubmitted、Variation 是 rejected，待补付转 void（#2348）", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const seed = await checkedInWithPendingVariationTopUp(marketplace, clock);
+    // 拨过 2 小时回应窗口（从提出时刻起算）：超时的 pending 视为拒绝，
+    // 提交才被放行
+    clock.set(new Date("2026-12-09T12:00:00.000Z"));
+    const submitted = await marketplace.submitCompletionEvidence(
+      "w1",
+      seed.assignmentId,
+      {
+        photos: [
+          {
+            data: new TextEncoder().encode("after-photo-1"),
+            capturedAt: clock.now(),
+          },
+          {
+            data: new TextEncoder().encode("after-photo-2"),
+            capturedAt: clock.now(),
+          },
+        ],
+        note: { text: "Fridge moved.", lang: "en" },
+      },
+    );
+    expect(submitted.status).toBe("evidenceSubmitted");
+    expect(submitted.variations[0]?.status).toBe("rejected");
+
+    await topUpVoidRule({ repo, payments })(clock.now());
+
+    expect((await repo.getTopUp(seed.topUpId))?.status).toBe("void");
+    expect(
+      (await payments.getPaymentIntent(seed.paymentIntentId)).status,
+    ).toBe("canceled");
+    // Job 没被规则动：Worker 仍在验收流程里
+    expect((await marketplace.getJob(seed.jobId))?.status).toBe("grabbed");
+  });
+
+  it("Worker 开始前放弃、Job 被别的 Worker 重新 Grab：留下的待补付转 void（A 的 Assignment 是 withdrawn、Job 又是 grabbed）（#2348）", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const seed = await checkedInWithPendingVariationTopUp(marketplace, clock);
+
+    const abandoned = await marketplace.abandon("w1", seed.assignmentId);
+    expect(abandoned.status).toBe("withdrawn");
+    // 别的 Worker 重新 Grab：Job 又是 grabbed——旧口径「Job 不是
+    // grabbed」下这笔漏掉，#2348 补上
+    const regrabbed = await marketplace.grab("w2", seed.jobId);
+    expect(regrabbed.status).toBe("grabbed");
+    expect((await marketplace.getJob(seed.jobId))?.status).toBe("grabbed");
+
+    await topUpVoidRule({ repo, payments })(clock.now());
+
+    // 作废只看 A 那笔 Top-up 自己的 Assignment：B 的新 Assignment 不被
+    // 误伤，Job 也不动
+    expect((await repo.getTopUp(seed.topUpId))?.status).toBe("void");
+    expect(
+      (await payments.getPaymentIntent(seed.paymentIntentId)).status,
+    ).toBe("canceled");
+    const bAssignment = await repo.getAssignment(regrabbed.id);
+    assert(bAssignment !== undefined);
+    expect(bAssignment.status).toBe("grabbed");
+    expect(bAssignment.variations).toEqual([]);
+    expect((await marketplace.getJob(seed.jobId))?.status).toBe("grabbed");
+  });
+
+  it("Variation 被拒后待补付被作废、钱才到账：confirmVariationTopUp 全额退回，Variation 保持 rejected、账本不变、不发批准通知（#2348）", async () => {
+    const { clock, repo, payments, marketplace, notifier } = await setup();
+    const seed = await checkedInWithPendingVariationTopUp(marketplace, clock);
+    await marketplace.rejectVariation("r1", seed.assignmentId);
+    await topUpVoidRule({ repo, payments })(clock.now());
+    expect((await repo.getTopUp(seed.topUpId))?.status).toBe("void");
+    const ledgerBefore = await marketplace.getLedger();
+    const notificationsBefore = notifier.items.length;
+
+    // 之后钱才到账（Requester 那边已扣款）：void 的补付全额退回
+    await payments.succeed(seed.paymentIntentId);
+    await marketplace.confirmTopUp(seed.topUpId, seed.paymentIntentId);
+
+    expect(payments.refunds).toHaveLength(1);
+    const refund = payments.refunds[0];
+    assert(refund !== undefined);
+    expect(refund.paymentIntentId).toBe(seed.paymentIntentId);
+    // 差额 1_500 + Service Fee 75，原路全额退回、无分录（钱从没入账）
+    expect(refund.amount).toBe(1_575);
+    expect(refund.idempotencyKey).toBe(`topup-refund:${seed.topUpId}`);
+    expect(refund.ledgerEntryId).toBeNull();
+    // Variation 不批准：保持 rejected（Assignment 仍是 checkedIn）
+    const assignment = await repo.getAssignment(seed.assignmentId);
+    assert(assignment !== undefined);
+    expect(assignment.status).toBe("checkedIn");
+    expect(assignment.variations[0]?.status).toBe("rejected");
+    // 账本不变：到账只退款，不加分录
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+    // 不发批准通知：从作废到退款一条通知都没加；已有的 variationResponded
+    // 只有 rejectVariation 落下的那条拒绝（approved: false），没有批准的
+    expect(notifier.items).toHaveLength(notificationsBefore);
+    expect(
+      notifier.items.filter(
+        (n) =>
+          n.event.kind === "variationResponded" && n.event.approved === true,
+      ),
+    ).toHaveLength(0);
+    const topUp = await repo.getTopUp(seed.topUpId);
+    expect(topUp?.status).toBe("refunded");
+    expect(topUp?.refundReference).toBe(refund.reference);
   });
 });
