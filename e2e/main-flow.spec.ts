@@ -12323,14 +12323,16 @@ test.describe.serial("主链路", () => {
     await expect(page).toHaveURL(
       new RegExp(`/operator/jobs/${jobId}/refunds$`),
     );
-    await expect(
-      page.getByRole("heading", {
-        level: 2,
-        name: "External refund registration",
-      }),
-    ).toBeVisible();
+    const registrationHeading = page.getByRole("heading", {
+      level: 2,
+      name: "External refund registration",
+    });
+    await expect(registrationHeading).toBeVisible();
 
-    const rows = page.getByRole("main").locator("tbody tr");
+    // 只数登记表所在 Card 的行（标题的父元素就是 Card）：同页还有
+    // 「失败的退款」区块（#2371），其空状态也渲染成一行 tbody tr。
+    const registrationCard = registrationHeading.locator("..");
+    const rows = registrationCard.locator("tbody tr");
     await expect(rows).toHaveCount(2);
     // #2196：摘要列按分录来源显示本地化标签，不出现 memo 原文。
     await expect(
