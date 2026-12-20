@@ -430,7 +430,9 @@ describe("purgeExpiredLocations", () => {
 
   it("Rework 裁决不算结案（不写 resolvedAt）：满 90 天后定位仍不清（#548 审查补充）", async () => {
     const repo = new InMemoryRepository();
-    const disputes = new InMemoryDisputeStore();
+    // 原子 Rework（#785）要经仓库锁 Assignment、转移状态：不传 repo 时
+    // fail-closed 返回 undefined，下不成 Rework
+    const disputes = new InMemoryDisputeStore(repo);
     const reworked = await assignmentWithLocations(
       repo,
       1,

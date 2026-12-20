@@ -33,6 +33,32 @@ export function preconditionOf(
 }
 
 /**
+ * 存储里实际锁到的 Assignment 是否仍满足前置条件（#785）：与上面的
+ * preconditionOf 一组——一个按快照造条件，一个按锁内的现状核对。
+ * PostgreSQL 适配器在条件 UPDATE 里比同一条件（updateAssignmentWhere），
+ * 锁行后改在 JS 里比就用这个函数，两处口径只有一份。
+ */
+export function matchesAssignmentPrecondition(
+  stored: {
+    status: AssignmentStatus;
+    rejections: { length: number };
+    variations: { status?: string }[];
+    disputedAt?: Date | null;
+  },
+  expected: AssignmentPrecondition,
+): boolean {
+  const lastVariation = stored.variations.at(-1);
+  return (
+    stored.status === expected.status &&
+    stored.rejections.length === expected.rejections &&
+    stored.variations.length === expected.variations &&
+    (lastVariation?.status === "pending") === expected.variationPending &&
+    (stored.disputedAt !== null && stored.disputedAt !== undefined) ===
+      expected.disputed
+  );
+}
+
+/**
  * 手动与自动 Acceptance 共用的完成逻辑：状态转移、SECURED→PAYABLE
  * 记账、给 Worker 发 jobAccepted 事件（auto 区分手动 / 自动推进）。
  * 转移失败（并发下别人先验收完）返回 undefined，由调用方决定抛错
