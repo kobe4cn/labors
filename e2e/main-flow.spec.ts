@@ -65,6 +65,7 @@ import {
   CANDIDATE_QUERY,
   KEYBOARD_CANDIDATES,
   KEYBOARD_QUERY,
+  NO_MATCH_QUERY,
   PARTIAL_CANDIDATE,
   PARTIAL_QUERY,
   SLOW_CANDIDATE,
@@ -1336,6 +1337,53 @@ test.describe.serial("主链路", () => {
     ).toHaveText("Plumbing");
   });
 
+  // #2450：取货 / 送达两个街道框的输入说明，中英齐全，经 aria-describedby
+  // 关联到输入框——按可访问描述断言，不在页面里搜字。
+  test("发布页：取货 / 送达街道框带输入说明，经 aria-describedby 关联，en / zh-CN（#2450）", async () => {
+    const page = requesterPage!;
+    const cases = [
+      {
+        lang: "en" as const,
+        pickup: "Street address",
+        dropoff: "Drop-off street address",
+        help: "Type the street number and name, e.g. 120 Great South Road, then pick from the list. Business names aren't supported.",
+      },
+      {
+        lang: "zh-CN" as const,
+        pickup: "街道地址",
+        dropoff: "送达街道地址",
+        help: "输入门牌号和街道名，例如 120 Great South Road，然后从列表中选择。不支持商家名称。",
+      },
+    ];
+
+    for (const c of cases) {
+      if (c.lang === "en") {
+        await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
+      } else {
+        await switchLang(page, "zh-CN", "/requester/jobs/new");
+        await expect(page.getByText("时间与地点")).toBeVisible();
+      }
+      const pickup = page.getByRole("combobox", {
+        name: c.pickup,
+        exact: true,
+      });
+      await expect(pickup).toHaveAccessibleDescription(c.help);
+
+      await page.locator('select[name="categoryId"]').selectOption("delivery");
+      const dropoff = page.getByRole("combobox", {
+        name: c.dropoff,
+        exact: true,
+      });
+      await expect(dropoff).toHaveAccessibleDescription(c.help);
+    }
+
+    // 切回英文，等页面稳定再往下走（同 #598 的写法）。
+    await switchLang(page, "en", "/requester/jobs/new");
+    await expect(
+      page.locator('select[name="categoryId"] option[value="plumbing"]'),
+    ).toHaveText("Plumbing");
+  });
+
   // #1358（#1302 的 E2）：e2e 的服务进程配了假的 ADDRESSFINDER_* 凭据、上游
   // 指向 e2e/run.ts 起的进程内外部服务桩（一律 503），所以补全是开启的：
   // 发布页出现补全界面，输入后候选为 0，手填地址照常进入发布前的 review
@@ -2088,6 +2136,96 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByText("Review your job", { exact: true }),
     ).toHaveCount(0);
+  });
+
+  // #2451：suggest 返回 ok 但 0 条候选时，街道框下常驻的 role=status 显示
+  // 「没有找到」提示；继续输入（出现候选）、清空后消失；失焦后仍在（提示
+  // 正是让用户去填下面各栏）；送达组同样有。按全文断言，文案换错抓得住。
+  const NO_MATCH_EN =
+    "No matching address found. Try a different spelling, or fill in the fields below manually.";
+  const NO_MATCH_ZH =
+    "没有找到匹配的地址，可以换个写法，或直接手动填写下面各栏。";
+
+  test("发布页：地址补全 0 条候选时显示「没有找到」提示，出现候选或清空后消失，取货送达都有（#2451）", async () => {
+    const page = requesterPage!;
+    await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
+    const { street, listbox } = pickupAddress(page, "en");
+    const status = page.locator('p[role="status"]');
+    await expect(status).toHaveCount(1);
+    await expect(status).toHaveText("");
+
+    await street.fill(NO_MATCH_QUERY);
+    await expect(status).toHaveText(NO_MATCH_EN);
+    await expect(street).toHaveAttribute("aria-expanded", "false");
+    // 失焦去填下面各栏：提示仍在。
+    await page.getByLabel("Suburb", { exact: true }).focus();
+    await expect(status).toHaveText(NO_MATCH_EN);
+    await fullPageScreenshot(page, "test-results/new-job-2451-no-match-en.png");
+
+    // 改输有候选的词：候选出现，提示消失。
+    await street.fill(KEYBOARD_QUERY);
+    await expect(
+      listbox.getByRole("option", { name: KEYBOARD_CANDIDATES[0].label }),
+    ).toBeVisible();
+    await expect(status).toHaveText("");
+
+    // 回到 0 条，再清空：提示先出现，清空后消失。
+    await street.fill(NO_MATCH_QUERY);
+    await expect(status).toHaveText(NO_MATCH_EN);
+    await street.fill("");
+    await expect(status).toHaveText("");
+
+    // 送达组：delivery 类目下多一个 p[role=status]，取货在前、送达在后。
+    await page.getByLabel("Category").selectOption("delivery");
+    await expect(status).toHaveCount(2);
+    const dropoffStatus = status.nth(1);
+    await expect(dropoffStatus).toHaveText("");
+    await page
+      .getByRole("combobox", { name: "Drop-off street address" })
+      .fill(NO_MATCH_QUERY);
+    await expect(dropoffStatus).toHaveText(NO_MATCH_EN);
+    // 只挂在送达组，取货组不受影响。
+    await expect(status.nth(0)).toHaveText("");
+
+    // zh-CN：文案走中文字典。
+    await switchLang(page, "zh-CN", "/requester/jobs/new");
+    const zhStatus = page.locator('p[role="status"]');
+    await expect(zhStatus).toHaveCount(1);
+    await pickupAddress(page, "zh-CN").street.fill(NO_MATCH_QUERY);
+    await expect(zhStatus).toHaveText(NO_MATCH_ZH);
+    await fullPageScreenshot(
+      page,
+      "test-results/new-job-2451-no-match-zh-CN.png",
+    );
+
+    // 切回 en，不把语言偏好漏给后面的用例（同 #1612 的写法）。
+    await switchLang(page, "en", "/requester/jobs/new");
+    await expect(
+      page.getByText("Review your job", { exact: true }),
+    ).toHaveCount(0);
+  });
+
+  // #2451 反例：上游 503（unavailable）时维持现状，不显示「没有找到」
+  // （#2443 的 decided 评论）。先等这次 suggest 响应回来、网络空闲，再断言
+  // 唯一的 live region 仍为空，不在响应之前就空过。
+  test("发布页：地址补全上游 503 时不显示「没有找到」提示（#2451）", async () => {
+    const page = requesterPage!;
+    await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
+    const { street } = pickupAddress(page, "en");
+    const status = page.locator('p[role="status"]');
+    await expect(status).toHaveCount(1);
+
+    const suggest = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname.startsWith("/requester/address-lookup"),
+    );
+    await street.fill("1 Queen");
+    expect((await suggest).status()).toBe(200);
+    await page.waitForLoadState("networkidle");
+    await expect(status).toHaveCount(1);
+    await expect(status).toHaveText("");
+    await expect(status).not.toHaveText(NO_MATCH_EN);
   });
 
   // #1612（#1540 部分 2）：确认步骤的「Expected to go public」按这张单
@@ -5786,6 +5924,97 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 抢单页地图打底（#2453）：可抢列表 loader 的开放单行带取货 suburb
+  // 中心点 pickupCenter、返回值带常驻区域中心点 homeCenter（worker-1
+  // 常驻 Ōtāhuhu）。坐标来自 suburb 中心点大表，不是 Job 的门牌坐标：
+  // 给送货单补上与中心点不同的四个坐标，断言行值等于 lookupSuburb 现算
+  // 的中心点，loader 数据里不出现门牌坐标与送达 suburb 的中心点；详情页
+  // loader 不带这两个字段。读的是客户端路由的 loaderData（.data 同源）。
+  test("worker-1 可抢列表 loader：开放单行带取货 suburb 中心点、带常驻区域中心点，不是门牌坐标（#2453）", async () => {
+    const job = await publishE2eJob(
+      "requester-1",
+      "E2E pickup center delivery job",
+      "delivery",
+    );
+    const doorCoords = {
+      addressLat: -36.912345,
+      addressLng: 174.678901,
+      dropoffLat: -36.851234,
+      dropoffLng: 174.763321,
+    };
+    await setJobCoords(job.id, doorCoords);
+    const pickupCenter = lookupSuburb("Mount Wellington", "Auckland");
+    const homeCenter = lookupSuburb("Ōtāhuhu", "Auckland");
+    const dropoffCenter = lookupSuburb("Ponsonby", "Auckland");
+    expect(pickupCenter).toBeDefined();
+    expect(homeCenter).toBeDefined();
+    expect(dropoffCenter).toBeDefined();
+    const page = workerPage!;
+    type Center = { lat: number; lng: number };
+    type ListData = {
+      homeCenter: Center | null;
+      rows: { id: string; pickupCenter?: Center }[];
+    };
+    const loaderData = (routeId: string) =>
+      page.evaluate(
+        (id) =>
+          (
+            window as unknown as {
+              __reactRouterDataRouter?: {
+                state: { loaderData: Record<string, unknown> };
+              };
+            }
+          ).__reactRouterDataRouter?.state.loaderData[id] ?? null,
+        routeId,
+      );
+    try {
+      await page.goto("/worker/jobs");
+      // 单跑（--grep）时前面的登录步骤没跑，这里补登录。
+      if (page.url().includes("/login")) {
+        await login(page, WORKER_PHONE, "/worker/jobs");
+      }
+      await expect(page).toHaveURL(/\/worker\/jobs$/);
+      const card = page.locator(`a[href="/worker/jobs/${job.id}"]`);
+      await expect(card).toHaveCount(1);
+      await expect(card).toContainText("~3 km to pickup");
+
+      // 等 hydrate 完成、客户端路由拿到 loaderData。
+      await expect.poll(() => loaderData("routes/worker.jobs")).not.toBeNull();
+      const data = (await loaderData("routes/worker.jobs")) as ListData;
+      expect(data.homeCenter).toEqual(homeCenter);
+      const rows = data.rows.filter((row) => row.id === job.id);
+      expect(rows).toHaveLength(1);
+      expect(rows[0].pickupCenter).toEqual(pickupCenter);
+      // 列表里每一行都带中心点（可见性已要求 suburb 查得到，ADR 0009）。
+      for (const row of data.rows) {
+        expect(row).toHaveProperty("pickupCenter");
+      }
+      const serialized = JSON.stringify(data);
+      for (const value of Object.values(doorCoords)) {
+        expect(serialized).not.toContain(String(value));
+      }
+      // 送达 suburb 的中心点本票不下发（#2428 合并前送达区域不可见）。
+      // 只看这一行：别的用例可能留下取货在 Ponsonby 的单。
+      expect(JSON.stringify(rows[0])).not.toContain(
+        String(dropoffCenter!.lat),
+      );
+
+      // 详情页 loader 不带 pickupCenter / homeCenter。
+      await page.goto(`/worker/jobs/${job.id}`);
+      await expect
+        .poll(() => loaderData("routes/worker.jobs.$jobId"))
+        .not.toBeNull();
+      const detail = (await loaderData("routes/worker.jobs.$jobId")) as Record<
+        string,
+        unknown
+      >;
+      expect(detail).not.toHaveProperty("pickupCenter");
+      expect(detail).not.toHaveProperty("homeCenter");
+    } finally {
+      await cancelE2eJob("requester-1", job.id);
+    }
+  });
+
   // 排序切换（#1829，票面验收标准 3）：worker-1 常驻 Ōtāhuhu，先发
   // Mount Wellington 单、再发 Ōtāhuhu 单（后发布 → 开始更晚、距离更近
   // <1 km）——默认按开始时间 Mt Wellington 在前，按距离反过来。列表里
@@ -7201,6 +7430,15 @@ test.describe.serial("主链路", () => {
     await expect(card).toBeVisible();
     await expect(card).toContainText("E2E main flow job");
     await expect(page.getByText("进行中")).toBeVisible();
+
+    // #2475：失败的译文不写缓存（下次请求重试）——上面已经走过一次可抢
+    // 列表、上游 503；再打开一次，增量里仍有翻译请求打到桩上（缓存若
+    // 记下了失败，这次就不会再请求），标题照常显示原文。
+    const requestsBefore = await stubRequests();
+    await page.goto("/worker/jobs");
+    await expect(page.getByText("E2E main flow job")).toBeVisible();
+    const requests = (await stubRequests()).slice(requestsBefore.length);
+    expect(requests).toContain("/language/translate/v2");
 
     await switchLang(page, "en", "/worker/jobs");
     await expect(page.getByText("E2E main flow job")).toBeVisible();
@@ -14125,6 +14363,140 @@ test.describe.serial("主链路", () => {
     await page.reload();
     await expect(suburb).toHaveValue("Ōtāhuhu");
     await expect(radius).toHaveValue("15");
+  });
+
+  // #2459（资料页城区选择 1/4）：Worker 专用的城区名单资源路由
+  // /worker/suburbs（只收 POST，城市不进 URL）。在浏览器里带各角色的会话
+  // 直接 fetch：未登录 401、Requester / general Operator 403、跨站来源 403；
+  // worker-1 按城市拿到 LINZ 城区名（Auckland 含 Manukau City Centre、不含
+  // Takanini 的 Conifer Grove），大小写与首尾空格不影响，非法城市空列表，
+  // 只回名称、Cache-Control: private, no-store。再在资料页伪造提交不存在
+  // 的组合 Manukau + Auckland：action 400、字段报 notFound、不写库。放在
+  // #384 之后：此时资料是 Ōtāhuhu / Auckland / 15km，本用例不改资料。
+  const SUBURBS_PATH = "/worker/suburbs";
+  async function postSuburbs(page: Page, cities: string[]) {
+    return page.evaluate(
+      async ({ path, cities }) => {
+        const out: {
+          city: string;
+          status: number;
+          cacheControl: string | null;
+          body: unknown;
+        }[] = [];
+        for (const city of cities) {
+          const form = new FormData();
+          form.set("city", city);
+          const response = await fetch(path, { method: "POST", body: form });
+          const text = await response.text();
+          out.push({
+            city,
+            status: response.status,
+            cacheControl: response.headers.get("cache-control"),
+            body: text === "" ? null : JSON.parse(text),
+          });
+        }
+        return out;
+      },
+      { path: SUBURBS_PATH, cities },
+    );
+  }
+
+  test("城区名单接口：未登录 401、Requester 与 Operator 403、跨站 403，Worker 按城市拿 LINZ 城区名；资料页伪造 Manukau + Auckland 仍 notFound（#2459）", async ({
+    browser,
+  }) => {
+    const anonymous = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const anonPage = await anonymous.newPage();
+      await anonPage.goto("/login");
+      const anon = await postSuburbs(anonPage, ["Auckland"]);
+      expect(anon.map((r) => [r.status, r.body])).toEqual([[401, null]]);
+    } finally {
+      await anonymous.close();
+    }
+
+    const requester = requesterPage!;
+    await requester.goto("/requester/jobs");
+    if (requester.url().includes("/login")) {
+      await login(requester, REQUESTER_PHONE, "/requester/jobs");
+    }
+    expect(
+      (await postSuburbs(requester, ["Auckland"])).map((r) => [r.status, r.body]),
+    ).toEqual([[403, null]]);
+
+    const operator = operatorPage!;
+    await operator.goto("/operator/jobs");
+    if (operator.url().includes("/login")) {
+      await login(operator, "+64210000005", "/operator/jobs");
+    }
+    expect(
+      (await postSuburbs(operator, ["Auckland"])).map((r) => [r.status, r.body]),
+    ).toEqual([[403, null]]);
+
+    const page = workerPage!;
+    await page.goto("/worker/me");
+    if (page.url().includes("/login")) {
+      await login(page, WORKER_PHONE, "/worker/me");
+    }
+
+    // 跨站：带 worker-1 会话 cookie、但 Origin 是别的站点 → 403 无 body。
+    const crossSite = await page.request.post(SUBURBS_PATH, {
+      form: { city: "Auckland" },
+      headers: { Origin: "https://evil.example" },
+    });
+    expect(crossSite.status()).toBe(403);
+    expect(await crossSite.text()).not.toContain("Manukau");
+
+    const results = await postSuburbs(page, [
+      "Auckland",
+      "auckland",
+      " Auckland ",
+      "Atlantis",
+      "<script>alert(1)</script>",
+      "",
+    ]);
+    for (const r of results) {
+      expect(r.status, r.city).toBe(200);
+      expect(r.cacheControl, r.city).toBe("private, no-store");
+      expect(Object.keys(r.body as object), r.city).toEqual(["suburbs"]);
+    }
+    const auckland = (results[0].body as { suburbs: unknown[] }).suburbs;
+    expect(auckland.length).toBeGreaterThan(100);
+    expect(auckland.every((s) => typeof s === "string")).toBe(true);
+    expect(auckland).toContain("Manukau City Centre");
+    expect(auckland).toContain("Ōtāhuhu");
+    expect(auckland).not.toContain("Conifer Grove");
+    expect(new Set(auckland).size).toBe(auckland.length);
+    expect(results[1].body).toEqual(results[0].body);
+    expect(results[2].body).toEqual(results[0].body);
+    for (const r of results.slice(3)) {
+      expect(r.body, r.city).toEqual({ suburbs: [] });
+    }
+
+    // 资料页伪造不存在的组合：Manukau 不是 LINZ 城区名（只有 Manukau City
+    // Centre 等），action 400、字段下报 notFound，刷新后资料不变。
+    const suburb = page.getByLabel("Home suburb");
+    await expect(suburb).toHaveValue("Ōtāhuhu");
+    await suburb.fill("Manukau");
+    await page.getByLabel("City").fill("Auckland");
+    const actionResponse = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST"
+        && new URL(response.url()).pathname.startsWith("/worker/me"),
+    );
+    await page
+      .getByRole("form", { name: "Service area", exact: true })
+      .getByRole("button", { name: "Save", exact: true })
+      .click();
+    expect((await actionResponse).status()).toBe(400);
+    await expect(
+      page.getByText("We couldn't find this suburb and city combination."),
+    ).toBeVisible();
+    await expect(suburb).toHaveAttribute("aria-invalid", "true");
+    await page.reload();
+    await expect(suburb).toHaveValue("Ōtāhuhu");
+    await expect(page.getByLabel("City")).toHaveValue("Auckland");
   });
 
   // #651（/worker/me 短信推送卡片）：第二张独立表单——免打扰时段与

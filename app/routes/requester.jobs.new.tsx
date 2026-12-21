@@ -57,6 +57,7 @@ import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
 import { nzLocalToUtc } from "../i18n/nz-time";
 import { useAddressAutocomplete } from "../requester/address-autocomplete";
+import type { AddressHintKey } from "../requester/address-autofill";
 import { AddressSuggestionList } from "../requester/address-suggestion-list";
 import {
   expectedPublicAt,
@@ -1130,6 +1131,9 @@ export default function RequesterNewJobPage() {
               <Field
                 label={t(lang, "requester.postJob.field.addressStreet")}
                 error={errorText("addressStreet")}
+                // 输入说明（#2450）：Field 把 help 渲染成 `${id}-help`
+                // 并合进 aria-describedby，经 control 铺到 Input 上。
+                help={t(lang, "requester.postJob.address.streetHelp")}
               >
                 {(control) => (
                   <Input
@@ -1141,6 +1145,8 @@ export default function RequesterNewJobPage() {
                     autoComplete="off"
                     value={pickupAddress.street}
                     onChange={pickupAddress.onStreetChange}
+                    // 候选列表被软键盘 / TabBar 遮住时滚动定位用（#2452）。
+                    ref={pickupAddress.streetRef}
                     // combobox 语义（#1071 部分 3）：aria 属性与 control 的
                     // id / aria-describedby / aria-invalid 不冲突，放在
                     // {...control} 之后合进来。
@@ -1179,7 +1185,7 @@ export default function RequesterNewJobPage() {
                   文案）。#1071 部分 3：role=status 容器常驻、只切换文字
                   ——条件挂载的 live region 读屏常常不播报。 */}
               <p role="status" className="text-[13px] text-muted-foreground">
-                {pickupAddress.hintKey ? t(lang, pickupAddress.hintKey) : ""}
+                {addressStatusText(lang, pickupAddress)}
               </p>
               <div className="grid gap-4 sm:grid-cols-[repeat(auto-fit,minmax(8.5rem,1fr))]">
                 <Field
@@ -1256,6 +1262,8 @@ export default function RequesterNewJobPage() {
                   <Field
                     label={t(lang, "requester.postJob.field.dropoffStreet")}
                     error={errorText("dropoffStreet")}
+                    // 输入说明（#2450）：与取货街道共用同一段文案。
+                    help={t(lang, "requester.postJob.address.streetHelp")}
                   >
                     {(control) => (
                       <Input
@@ -1265,6 +1273,7 @@ export default function RequesterNewJobPage() {
                         autoComplete="off"
                         value={dropoffAddress.street}
                         onChange={dropoffAddress.onStreetChange}
+                        ref={dropoffAddress.streetRef}
                         // combobox 语义（#1834）：aria 属性与 {...control}
                         // 不冲突，放在它之后；写法与上面的取货街道一致。
                         role="combobox"
@@ -1298,9 +1307,7 @@ export default function RequesterNewJobPage() {
                     role="status"
                     className="text-[13px] text-muted-foreground"
                   >
-                    {dropoffAddress.hintKey
-                      ? t(lang, dropoffAddress.hintKey)
-                      : ""}
+                    {addressStatusText(lang, dropoffAddress)}
                   </p>
                   <div className="grid gap-4 sm:grid-cols-[repeat(auto-fit,minmax(8.5rem,1fr))]">
                     <Field
@@ -1610,6 +1617,20 @@ export default function RequesterNewJobPage() {
       </Form>
     </div>
   );
+}
+
+/**
+ * 街道框下常驻 role=status 的文字（#2451）：resolve 的补全提示（hintKey）
+ * 优先——它说的是刚选中的候选，比「没有找到」更具体；其次是 suggest
+ * 0 条的「没有找到」；都没有时为空串（容器常驻，只切换文字）。
+ */
+function addressStatusText(
+  lang: Lang,
+  address: { hintKey: AddressHintKey | undefined; noMatch: boolean },
+): string {
+  if (address.hintKey) return t(lang, address.hintKey);
+  if (address.noMatch) return t(lang, "requester.postJob.address.noMatch");
+  return "";
 }
 
 /**

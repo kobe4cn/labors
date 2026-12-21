@@ -1166,6 +1166,17 @@ export class PostgresRepository implements Repository {
     return rows.map(jobFromRow);
   }
 
+  async listOpenJobs(): Promise<Job[]> {
+    // where 先滤掉非 open 再按 seq 排（#2472）：结果与 listJobs 按 open
+    // 过滤后一致，但全表数据量大时不再把非 open 的行读进内存。
+    const rows = await this.db
+      .select()
+      .from(schema.jobs)
+      .where(eq(schema.jobs.status, "open"))
+      .orderBy(schema.jobs.seq);
+    return rows.map(jobFromRow);
+  }
+
   async listCategories(): Promise<Category[]> {
     // sortOrder 为主，同序按 id 升序兜底（对齐 fake 的第二排序键，#266）。
     const rows = await this.db

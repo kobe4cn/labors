@@ -98,6 +98,7 @@ import {
   startExternalApiStub,
   type ExternalApiStub,
 } from "./external-api-stub";
+import { findSuburbTableLeaks } from "./client-bundle-leak";
 import { s3Env, startS3Stub, type S3Stub } from "./s3-stub";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -896,6 +897,9 @@ async function checkAddressLeak(port: number): Promise<void> {
       // 403、Worker 200 推流（getUrl 对 text/event-stream 按空 body 结算），
       // 帧里只有变化信号、不含业务数据。
       "/worker/job-list-events",
+      // Worker 资料页城区选择的城区名单接口（#2459）：只收 POST，GET 405
+      // 无 body；Worker 会话 POST 城市返回 LINZ 城区名，不含街道与坐标。
+      "/worker/suburbs",
       "/worker/assignments",
       "/worker/assignments/x",
       "/worker/me",
@@ -1689,6 +1693,17 @@ async function main(): Promise<void> {
         + `content-type ${JSON.stringify(asset.headers["content-type"] ?? null)}`,
     );
   }
+
+  // 客户端 bundle 不含 suburb 大表（#2459）：递归扫 build/client 下全部文件
+  // （含 assets 及嵌套目录，不限 .js），细节见 scripts/client-bundle-leak.ts。
+  const bundleHits = await findSuburbTableLeaks(join(ROOT, "build", "client"));
+  check(
+    "build/client 的全部文件都不含 LINZ suburb 表特征串（#2459）",
+    bundleHits.length === 0,
+    bundleHits.length === 0
+      ? "未泄露"
+      : `特征串出现在 ${bundleHits.join("、")}：suburb 表被静态 import 进了客户端模块`,
+  );
   const favicon = await getUrl(port, "/favicon.ico");
   check(
     "GET /favicon.ico → 200（不被兜底路由吞掉）",
