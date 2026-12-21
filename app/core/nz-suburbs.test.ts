@@ -10,7 +10,12 @@ import {
 } from "./nz-suburbs";
 import {
   allMaliciousStrings,
+  controlChars,
+  emptyAndLong,
+  nonAsciiLookalikes,
   nonStrings,
+  protocolAndAt,
+  slashBackslash,
 } from "../test/malicious-inputs";
 
 /**
@@ -354,7 +359,23 @@ describe("listSuburbsForCity（#2459）", () => {
 });
 
 describe("listSuburbsForCity × 恶意输入用例集（city 参数）", () => {
-  it.each(allMaliciousStrings)("$label：一律返回空列表", ({ value }) => {
+  it.each(controlChars)("控制字符 $label：返回空列表", ({ value }) => {
+    expect(listSuburbsForCity(value)).toEqual([]);
+  });
+
+  it.each(slashBackslash)("斜杠 / 反斜杠 $label：返回空列表", ({ value }) => {
+    expect(listSuburbsForCity(value)).toEqual([]);
+  });
+
+  it.each(protocolAndAt)("协议 / @ $label：返回空列表", ({ value }) => {
+    expect(listSuburbsForCity(value)).toEqual([]);
+  });
+
+  it.each(nonAsciiLookalikes)("非 ASCII 近形 $label：返回空列表", ({ value }) => {
+    expect(listSuburbsForCity(value)).toEqual([]);
+  });
+
+  it.each(emptyAndLong)("空串 / 空白 / 超长 $label：返回空列表", ({ value }) => {
     expect(listSuburbsForCity(value)).toEqual([]);
   });
 
