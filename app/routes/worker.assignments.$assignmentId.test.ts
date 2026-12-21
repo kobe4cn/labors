@@ -21,6 +21,7 @@ import { createRoutesStub } from "react-router";
 
 import type { Marketplace } from "../core/marketplace";
 import { checkInOpensAt } from "../core/check-in-rejected";
+import { DEFAULT_MIN_PHOTOS } from "../core/photo-limits";
 import { preconditionOf } from "../core/marketplace/shared";
 import { MAX_DISPUTE_PHOTOS } from "../core/dispute";
 import { MAX_PHOTO_BYTES } from "../worker/evidence-form";
@@ -29,7 +30,7 @@ import {
   RecordingTranslator,
 } from "../core/fakes/translation";
 import { respondToLatestVariation } from "../core/variation";
-import type { Assignment, Translator } from "../core/ports";
+import type { Assignment, CategorySnapshot, Translator } from "../core/ports";
 // #1569 返修区块：store 读回 Claim 的类型（与 resetModules 前后的模块实例无关，只用类型）。
 import type { WarrantyClaim } from "../core/warranty-claim";
 import type { TranslateContent } from "../core/translation";
@@ -1113,8 +1114,8 @@ describe("/worker/assignments/:assignmentId loader：Dispute 结案后的时间�
   );
 });
 
-describe("/worker/assignments/:assignmentId loader：质保到期日（#329）", () => {
-  it("accepted：下发质保到期日 = Acceptance 的 NZ 本地日期 + 快照天数（moving 7 天）", async () => {
+describe("/worker/assignments/:assignmentId loader：质保到期日（#329，#2419 本地化）", () => {
+  it("accepted（en）：下发质保到期日 = Acceptance 的 NZ 本地日期 + 快照天数（moving 7 天），与 Requester 端同款本地化格式", async () => {
     const { loader, commitLogin, marketplace } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const accepted = await seedAcceptedAssignment(marketplace);
@@ -1126,8 +1127,26 @@ describe("/worker/assignments/:assignmentId loader：质保到期日（#329）",
 
     expect(result.status).toBe("accepted");
     // accept 发生在 FakeClock 的 2027-01-10T08:00Z（NZ 10 Jan 21:00，
-    // NZDT +13）：NZ 本地日期 2027-01-10 + 7 天 = 2027-01-17。
-    expect(result.warrantyEndDate).toBe("2027-01-17");
+    // NZDT +13）：NZ 本地日期 2027-01-10 + 7 天 = 2027-01-17；#2419 起
+    // 不再下发原始 dayKey，按阅读者语言本地化（en-NZ「17 Jan 2027」，
+    // 与 Requester 端 request.jobs.$jobId 的 formatDayKey 同一款）。
+    expect(result.warrantyEndDate).toBe("17 Jan 2027");
+  });
+
+  it("accepted（zh-CN）：同一到期日按中文字典格式「2027年1月17日」（#2419）", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const accepted = await seedAcceptedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const langCookie = await serializeLangCookie("zh-CN");
+
+    const result = (await loader(
+      assignmentLoaderArgs(accepted.id, {
+        Cookie: `${cookie}; ${langCookie}`,
+      }),
+    )) as { warrantyEndDate: string | null };
+
+    expect(result.warrantyEndDate).toBe("2027年1月17日");
   });
 
   it("未 accepted（grabbed）：不下发质保到期日（null，页面不显示）", async () => {
@@ -1142,6 +1161,58 @@ describe("/worker/assignments/:assignmentId loader：质保到期日（#329）",
 
     expect(result.status).toBe("grabbed");
     expect(result.warrantyEndDate).toBe(null);
+  });
+});
+
+describe("/worker/assignments/:assignmentId loader：完工最少照片数（#2419）", () => {
+  /** 与 seedGrabbedAssignment 同构：用指定的 Category 快照种一张已抢的
+   *  单（minPhotos 的取值只用这条路径，不推进状态）。 */
+  async function seedGrabbedWithSnapshot(category: CategorySnapshot) {
+    const job = await seedOpenJob(workerRouteState.repo!, category);
+    const assignment = await workerRouteState.repo!.claimJob(
+      job.id,
+      "worker-1",
+      new Date("2027-01-10T09:00:00Z"),
+    );
+    return assignment!;
+  }
+
+  it("有 Category 快照：下发快照的 minPhotos（3 张，不是默认值）", async () => {
+    const { loader, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // 快照的 minPhotos 改成 3：与默认值 2 区分，锁「取快照」而不是
+    // 碰巧回落默认。
+    const assignment = await seedGrabbedWithSnapshot({
+      ...snapshotOfPreset("moving"),
+      minPhotos: 3,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as { minPhotos: number };
+
+    expect(result.minPhotos).toBe(3);
+  });
+
+  it("旧 Job 没有 Category 快照：下发默认值 DEFAULT_MIN_PHOTOS（2）", async () => {
+    const { loader, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!, undefined, {
+      legacy: true,
+    });
+    const assignment = await workerRouteState.repo!.claimJob(
+      job.id,
+      "worker-1",
+      new Date("2027-01-10T09:00:00Z"),
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(assignment!.id, { Cookie: cookie }),
+    )) as { minPhotos: number };
+
+    expect(result.minPhotos).toBe(DEFAULT_MIN_PHOTOS);
   });
 });
 
@@ -5787,6 +5858,9 @@ function renderPage(
      *  且 Job 存了精确坐标时下发；缺省 null（旧用例不核对）。 */
     checkInTarget?: { lat: number; lng: number } | null;
     evidenceTarget?: { lat: number; lng: number } | null;
+    /** #2419 完工最少照片数（loader 按 Category 快照下发）；缺省
+     *  DEFAULT_MIN_PHOTOS（旧 Job 无快照的回落值）。 */
+    minPhotos?: number;
     actionData?: unknown;
   },
 ): string {
@@ -5852,6 +5926,8 @@ function renderPage(
             // #1903 提交前定位核对的对比点（缺省 null，旧用例不核对）。
             checkInTarget: hydration.checkInTarget ?? null,
             evidenceTarget: hydration.evidenceTarget ?? null,
+            // #2419 完工最少照片数（缺省 DEFAULT_MIN_PHOTOS）。
+            minPhotos: hydration.minPhotos ?? DEFAULT_MIN_PHOTOS,
           },
         },
         actionData: { page: hydration.actionData },
@@ -5978,7 +6054,8 @@ describe("/worker/assignments/:assignmentId 页面：照片证据被拒的字段
 
   it.each([
     // tooFew 出现在签到表单（#408）；完工张数已由 Core 检查（#405）。
-    ["grabbed", "zh-CN", "tooFew", "照片张数不够，请按本类目要求补拍。"],
+    // #2419 起文案带本类别最少张数（缺省 minPhotos=2，{n} 已替换）。
+    ["grabbed", "zh-CN", "tooFew", "照片张数不够，本类目至少需要 2 张，请补拍。"],
     // 拍摄时间两类出现在完工表单。
     [
       "checkedIn",
@@ -5992,7 +6069,7 @@ describe("/worker/assignments/:assignmentId 页面：照片证据被拒的字段
       "grabbed",
       "en",
       "tooFew",
-      "Not enough photos. Please retake them following this category",
+      "Not enough photos. This category requires at least 2 photos.",
     ],
     [
       "checkedIn",
@@ -6017,6 +6094,64 @@ describe("/worker/assignments/:assignmentId 页面：照片证据被拒的字段
       expect(html).toContain('aria-invalid="true"');
     },
   );
+});
+
+describe("/worker/assignments/:assignmentId 页面：完工最少照片数（#2419）", () => {
+  it("checkedIn（en）：完工凭据区的照片控件旁显示本类别最少张数（快照 3 张）", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "checkedIn",
+      lang: "en",
+      minPhotos: 3,
+    });
+
+    // 提示按元素断言（Field 的 help <p>，#1101）：全页恰好一段。
+    const hint = "This category requires at least 3 completion photos.";
+    expect(paragraphTagsByText(html, hint)).toHaveLength(1);
+    // 出现在完工照片控件（name="photos"）之后、同一表单里。
+    expect(html.indexOf('name="photos"')).toBeGreaterThan(-1);
+    expect(html.indexOf(hint)).toBeGreaterThan(html.indexOf('name="photos"'));
+  });
+
+  it("grabbed：签到表单不显示最少张数提示", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "grabbed",
+      lang: "en",
+      minPhotos: 3,
+    });
+
+    expect(paragraphTagsByText(html, "This category requires")).toHaveLength(0);
+  });
+
+  it("checkedIn（zh-CN）：提示用中文字典文案，不出现英文（#2419）", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "checkedIn",
+      lang: "zh-CN",
+      minPhotos: 2,
+    });
+
+    expect(paragraphTagsByText(html, "本类目至少需要 2 张完工照片。")).toHaveLength(1);
+    expect(html).not.toContain("This category requires");
+  });
+
+  it("checkedIn（zh-CN）tooFew 被拒：错误文案带快照张数 N=3，不是写死的默认值", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "checkedIn",
+      lang: "zh-CN",
+      minPhotos: 3,
+      actionData: { fieldErrors: { photo: "tooFew" } },
+    });
+
+    // {n} 按 loader 下发的 minPhotos 替换：插值没接（或回落默认值）时
+    // 这段找不到，断言变红。
+    expect(
+      paragraphTagsByText(html, "照片张数不够，本类目至少需要 3 张，请补拍。"),
+    ).toHaveLength(1);
+    expect(html).not.toContain("{n}");
+  });
 });
 
 describe("/worker/assignments/:assignmentId 页面：Variation（#399）", () => {

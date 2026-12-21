@@ -99,6 +99,9 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.checkIn.opensAt": "可在 {time} 后签到",
   "worker.assignment.evidence.title": "提交完工凭证",
   "worker.assignment.evidence.photoLabel": "完工照片",
+  // 完工最少张数的提交前提示（#2419）：{n} 由调用方按 Category 快照的
+  // minPhotos 替换（t 不支持插值，写法同 checkIn.opensAt 的 {time}）。
+  "worker.assignment.evidence.minPhotos": "本类目至少需要 {n} 张完工照片。",
   "worker.assignment.evidence.noteLabel": "完工说明",
   "worker.assignment.evidence.submit": "提交完工凭证",
   // 现场拍照输入（#411）：「已拍 N 张」拆成前后两段，数字单独渲染
@@ -138,8 +141,9 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.error.photo.invalid": "照片字段无效。",
   "worker.assignment.error.photo.tooMany": "最多 10 张照片。",
   "worker.assignment.error.photo.tooLarge": "每张照片不超过 10 MB。",
-  // Core 拒绝照片证据（#404）：文案不写死张数、不拼提交值
-  "worker.assignment.error.photo.tooFew": "照片张数不够，请按本类目要求补拍。",
+  // Core 拒绝照片证据（#404）：不拼提交值。tooFew 的文案带本类别最少
+  // 张数（#2419）：{n} 由调用方按 Category 快照的 minPhotos 替换。
+  "worker.assignment.error.photo.tooFew": "照片张数不够，本类目至少需要 {n} 张，请补拍。",
   "worker.assignment.error.photo.capturedOutOfWindow":
     "照片的拍摄时间不在允许范围内，请重拍。",
   "worker.assignment.error.photo.capturedAtMissing": "照片缺少拍摄时间，请重拍。",
