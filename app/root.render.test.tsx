@@ -330,6 +330,23 @@ describe("语言切换条：下拉按 lang 选中（#1208）", () => {
   });
 });
 
+// 语言下拉手机宽度 16px（#2423）：iOS Safari 对 <16px 的控件聚焦时自动放大。
+// 它不走 field 的 CONTROL_CLASS（那串带 w-full，会把顶栏下拉撑满），自己写字号类；
+// 把 class 拆成数组断言，sm:text-sm 本身含 text-sm，整段 toContain 否定会空过。
+describe("语言切换条：下拉手机宽度 16px（#2423）", () => {
+  it("select#lang 的 class 含 text-base、sm:text-sm，不含单独的 text-sm", () => {
+    const html = renderApp({ lang: "en", homePath: "/", loggedIn: false });
+    const selects = [...html.matchAll(/<select[^>]*>/g)].map(([tag]) => tag);
+    expect(selects).toHaveLength(1);
+    expect(selects[0]).toContain('id="lang"');
+    const classes = selects[0].match(/class="([^"]*)"/)?.[1]?.split(/\s+/) ?? [];
+
+    expect(classes).toContain("text-base");
+    expect(classes).toContain("sm:text-sm");
+    expect(classes).not.toContain("text-sm");
+  });
+});
+
 describe("语言切换条：账号页入口（#1030）", () => {
   it("已登录：出现指向 /account 的链接（每条文案只出现一次）", () => {
     const html = renderApp({ lang: "en", homePath: "/", loggedIn: true });

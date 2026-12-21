@@ -69,12 +69,14 @@ function LanguageSwitcher({ lang, loggedIn }: { lang: Lang; loggedIn: boolean })
         >
           {t(lang, "common.switcher.lang")}
         </label>
+        {/* 字号 text-base、sm: 起回落 text-sm：手机宽度 16px，防 iOS Safari 聚焦
+            自动放大（#2423）。不复用 CONTROL_CLASS，那串带 w-full 会把顶栏下拉撑满。 */}
         <select
           key={lang}
           id="lang"
           name="lang"
           defaultValue={lang}
-          className="min-h-11 cursor-pointer rounded-control border border-input bg-card px-3 text-sm text-foreground"
+          className="min-h-11 cursor-pointer rounded-control border border-input bg-card px-3 text-base sm:text-sm text-foreground"
         >
           {SUPPORTED_LANGS.map((supported) => (
             <option key={supported} value={supported}>

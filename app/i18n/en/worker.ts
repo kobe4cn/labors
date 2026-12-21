@@ -107,6 +107,10 @@ export default {
   "worker.assignment.checkIn.opensAt": "Check-in opens at {time}",
   "worker.assignment.evidence.title": "Completion evidence",
   "worker.assignment.evidence.photoLabel": "Completion photos",
+  // 完工最少张数的提交前提示（#2419）：{n} 由调用方按 Category 快照的
+  // minPhotos 替换（t 不支持插值，写法同 checkIn.opensAt 的 {time}）。
+  "worker.assignment.evidence.minPhotos":
+    "This category requires at least {n} completion photos.",
   "worker.assignment.evidence.noteLabel": "Note",
   "worker.assignment.evidence.submit": "Submit evidence",
   // 现场拍照输入（#411）：「已拍 N 张」拆成前后两段，数字单独渲染
@@ -147,9 +151,10 @@ export default {
   "worker.assignment.error.photo.invalid": "The photo field is invalid.",
   "worker.assignment.error.photo.tooMany": "At most 10 photos.",
   "worker.assignment.error.photo.tooLarge": "Each photo must be 10 MB or smaller.",
-  // Core 拒绝照片证据（#404）：文案不写死张数、不拼提交值
+  // Core 拒绝照片证据（#404）：不拼提交值。tooFew 的文案带本类别最少
+  // 张数（#2419）：{n} 由调用方按 Category 快照的 minPhotos 替换。
   "worker.assignment.error.photo.tooFew":
-    "Not enough photos. Please retake them following this category's requirements.",
+    "Not enough photos. This category requires at least {n} photos. Please retake them.",
   "worker.assignment.error.photo.capturedOutOfWindow":
     "The photos were taken outside the allowed time. Please retake them.",
   "worker.assignment.error.photo.capturedAtMissing":
