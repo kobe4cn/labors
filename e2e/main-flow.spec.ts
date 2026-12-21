@@ -65,6 +65,7 @@ import {
   CANDIDATE_QUERY,
   KEYBOARD_CANDIDATES,
   KEYBOARD_QUERY,
+  NO_MATCH_QUERY,
   PARTIAL_CANDIDATE,
   PARTIAL_QUERY,
   SLOW_CANDIDATE,
@@ -1336,6 +1337,53 @@ test.describe.serial("主链路", () => {
     ).toHaveText("Plumbing");
   });
 
+  // #2450：取货 / 送达两个街道框的输入说明，中英齐全，经 aria-describedby
+  // 关联到输入框——按可访问描述断言，不在页面里搜字。
+  test("发布页：取货 / 送达街道框带输入说明，经 aria-describedby 关联，en / zh-CN（#2450）", async () => {
+    const page = requesterPage!;
+    const cases = [
+      {
+        lang: "en" as const,
+        pickup: "Street address",
+        dropoff: "Drop-off street address",
+        help: "Type the street number and name, e.g. 120 Great South Road, then pick from the list. Business names aren't supported.",
+      },
+      {
+        lang: "zh-CN" as const,
+        pickup: "街道地址",
+        dropoff: "送达街道地址",
+        help: "输入门牌号和街道名，例如 120 Great South Road，然后从列表中选择。不支持商家名称。",
+      },
+    ];
+
+    for (const c of cases) {
+      if (c.lang === "en") {
+        await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
+      } else {
+        await switchLang(page, "zh-CN", "/requester/jobs/new");
+        await expect(page.getByText("时间与地点")).toBeVisible();
+      }
+      const pickup = page.getByRole("combobox", {
+        name: c.pickup,
+        exact: true,
+      });
+      await expect(pickup).toHaveAccessibleDescription(c.help);
+
+      await page.locator('select[name="categoryId"]').selectOption("delivery");
+      const dropoff = page.getByRole("combobox", {
+        name: c.dropoff,
+        exact: true,
+      });
+      await expect(dropoff).toHaveAccessibleDescription(c.help);
+    }
+
+    // 切回英文，等页面稳定再往下走（同 #598 的写法）。
+    await switchLang(page, "en", "/requester/jobs/new");
+    await expect(
+      page.locator('select[name="categoryId"] option[value="plumbing"]'),
+    ).toHaveText("Plumbing");
+  });
+
   // #1358（#1302 的 E2）：e2e 的服务进程配了假的 ADDRESSFINDER_* 凭据、上游
   // 指向 e2e/run.ts 起的进程内外部服务桩（一律 503），所以补全是开启的：
   // 发布页出现补全界面，输入后候选为 0，手填地址照常进入发布前的 review
@@ -2088,6 +2136,96 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByText("Review your job", { exact: true }),
     ).toHaveCount(0);
+  });
+
+  // #2451：suggest 返回 ok 但 0 条候选时，街道框下常驻的 role=status 显示
+  // 「没有找到」提示；继续输入（出现候选）、清空后消失；失焦后仍在（提示
+  // 正是让用户去填下面各栏）；送达组同样有。按全文断言，文案换错抓得住。
+  const NO_MATCH_EN =
+    "No matching address found. Try a different spelling, or fill in the fields below manually.";
+  const NO_MATCH_ZH =
+    "没有找到匹配的地址，可以换个写法，或直接手动填写下面各栏。";
+
+  test("发布页：地址补全 0 条候选时显示「没有找到」提示，出现候选或清空后消失，取货送达都有（#2451）", async () => {
+    const page = requesterPage!;
+    await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
+    const { street, listbox } = pickupAddress(page, "en");
+    const status = page.locator('p[role="status"]');
+    await expect(status).toHaveCount(1);
+    await expect(status).toHaveText("");
+
+    await street.fill(NO_MATCH_QUERY);
+    await expect(status).toHaveText(NO_MATCH_EN);
+    await expect(street).toHaveAttribute("aria-expanded", "false");
+    // 失焦去填下面各栏：提示仍在。
+    await page.getByLabel("Suburb", { exact: true }).focus();
+    await expect(status).toHaveText(NO_MATCH_EN);
+    await fullPageScreenshot(page, "test-results/new-job-2451-no-match-en.png");
+
+    // 改输有候选的词：候选出现，提示消失。
+    await street.fill(KEYBOARD_QUERY);
+    await expect(
+      listbox.getByRole("option", { name: KEYBOARD_CANDIDATES[0].label }),
+    ).toBeVisible();
+    await expect(status).toHaveText("");
+
+    // 回到 0 条，再清空：提示先出现，清空后消失。
+    await street.fill(NO_MATCH_QUERY);
+    await expect(status).toHaveText(NO_MATCH_EN);
+    await street.fill("");
+    await expect(status).toHaveText("");
+
+    // 送达组：delivery 类目下多一个 p[role=status]，取货在前、送达在后。
+    await page.getByLabel("Category").selectOption("delivery");
+    await expect(status).toHaveCount(2);
+    const dropoffStatus = status.nth(1);
+    await expect(dropoffStatus).toHaveText("");
+    await page
+      .getByRole("combobox", { name: "Drop-off street address" })
+      .fill(NO_MATCH_QUERY);
+    await expect(dropoffStatus).toHaveText(NO_MATCH_EN);
+    // 只挂在送达组，取货组不受影响。
+    await expect(status.nth(0)).toHaveText("");
+
+    // zh-CN：文案走中文字典。
+    await switchLang(page, "zh-CN", "/requester/jobs/new");
+    const zhStatus = page.locator('p[role="status"]');
+    await expect(zhStatus).toHaveCount(1);
+    await pickupAddress(page, "zh-CN").street.fill(NO_MATCH_QUERY);
+    await expect(zhStatus).toHaveText(NO_MATCH_ZH);
+    await fullPageScreenshot(
+      page,
+      "test-results/new-job-2451-no-match-zh-CN.png",
+    );
+
+    // 切回 en，不把语言偏好漏给后面的用例（同 #1612 的写法）。
+    await switchLang(page, "en", "/requester/jobs/new");
+    await expect(
+      page.getByText("Review your job", { exact: true }),
+    ).toHaveCount(0);
+  });
+
+  // #2451 反例：上游 503（unavailable）时维持现状，不显示「没有找到」
+  // （#2443 的 decided 评论）。先等这次 suggest 响应回来、网络空闲，再断言
+  // 唯一的 live region 仍为空，不在响应之前就空过。
+  test("发布页：地址补全上游 503 时不显示「没有找到」提示（#2451）", async () => {
+    const page = requesterPage!;
+    await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
+    const { street } = pickupAddress(page, "en");
+    const status = page.locator('p[role="status"]');
+    await expect(status).toHaveCount(1);
+
+    const suggest = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname.startsWith("/requester/address-lookup"),
+    );
+    await street.fill("1 Queen");
+    expect((await suggest).status()).toBe(200);
+    await page.waitForLoadState("networkidle");
+    await expect(status).toHaveCount(1);
+    await expect(status).toHaveText("");
+    await expect(status).not.toHaveText(NO_MATCH_EN);
   });
 
   // #1612（#1540 部分 2）：确认步骤的「Expected to go public」按这张单
@@ -5758,6 +5896,23 @@ test.describe.serial("主链路", () => {
       await expect(deliveryCard).toContainText("Pickup to drop-off ~11 km");
       // 送达地址字段 Grab 前裁剪：SSR HTML（含 loader 数据）里没有 Ponsonby。
       expect(await page.content()).not.toContain("Ponsonby");
+      // #2428（ADR 0019）：命令层放开送达 suburb / city 后，客户端导航拉的
+      // 列表与详情 loader 数据里仍没有送达街道门牌、邮编和 Pickup
+      // Reference（这两页的卡片 / 详情显示由 #2429 / #2430 接上）。
+      for (const path of [
+        "/worker/jobs.data",
+        `/worker/jobs/${deliveryJob.id}.data`,
+      ]) {
+        const data = await page.evaluate(
+          (url) => fetch(url).then((response) => response.text()),
+          path,
+        );
+        // 先确认拿到的是这张单的 loader 数据，再断言没有受限字段。
+        expect(data).toContain("E2E distance delivery job");
+        expect(data).not.toContain("128 Ponsonby Road");
+        expect(data).not.toContain("PM-48213");
+        expect(data).not.toContain('"1011"');
+      }
 
       await switchLang(page, "zh-CN", "/worker/jobs");
       await expect(card).toContainText("约 3 km");
@@ -10441,19 +10596,36 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
     await dialog.getByRole("button", { name: "Confirm", exact: true }).click();
 
-    // 确认后状态到 Accepted，验收区与「确认验收」按钮整块消失。断言留在
-    // 本页用 web-first 等待（POST + 重验证由路由自己完成）：这里 goto 会
-    // 抢在提交 fetch 发出前打断路由导航，POST 被浏览器取消、状态不推进。
+    // 确认后状态到 Accepted，验收卡与「确认验收」按钮消失；原位置换成
+    // 只读「Completion evidence」块（#2437）：照片两栏与完工说明还在，
+    // 距离行与打回表单不再出现。断言留在本页用 web-first 等待（POST +
+    // 重验证由路由自己完成）：这里 goto 会抢在提交 fetch 发出前打断路由
+    // 导航，POST 被浏览器取消、状态不推进。
     await expect(
       page.getByRole("heading", { level: 1 }).getByText("Accepted", {
         exact: true,
       }),
     ).toBeVisible();
     await expect(
-      page.getByRole("heading", { name: "After completion" }),
+      page.getByRole("heading", { level: 2, name: "Completion evidence" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("region", { name: "After completion", exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("All done, photos attached."),
+    ).toBeVisible();
+    // 待验收时验收卡里的两条距离行（#1901）随验收卡一起消失：只读块
+    // 不渲染距离（ADR 0017）。两种文案都挡：exact 是「m / km away」、
+    // estimate 是「about X km (estimated by suburb)」。
+    await expect(
+      page.getByText(/ m away| km away|estimated by suburb/),
     ).toHaveCount(0);
     await expect(
       page.getByRole("button", { name: "Confirm acceptance" }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Reject and request rework" }),
     ).toHaveCount(0);
   });
 
