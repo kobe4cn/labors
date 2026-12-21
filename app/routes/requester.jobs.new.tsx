@@ -62,6 +62,7 @@ import {
   expectedPublicAt,
   type PublicPhaseCandidates,
 } from "../requester/expected-public-at";
+import { clearFieldErrors } from "../requester/field-error-clearing";
 import { priceGuideHint, type PriceGuideRange } from "../requester/price-guide";
 import {
   parseRepublishFrom,
@@ -754,6 +755,34 @@ export default function RequesterNewJobPage() {
     field: PublishField | DeliveryField,
     fallback = "",
   ): string => values?.[field] ?? prefill?.[field] ?? fallback;
+  // 这次 actionData 之后用户改过的字段（#2424）：400 回包的错误只来自上
+  // 一次提交，改了字段就立即不再显示这个字段的错误，不用等下一次提交。
+  // actionData 的引用只在新的 action 返回时才变，按引用比较、渲染期重置
+  //（React 的 render-phase update，同一组件内条件触发）：下一次提交返回
+  // 新 actionData 时清空，新错误按新结果显示。
+  const [cleared, setCleared] = useState<{
+    source: typeof actionData;
+    fields: PublishErrorField[];
+  }>({ source: actionData, fields: [] });
+  if (cleared.source !== actionData) {
+    setCleared({ source: actionData, fields: [] });
+  }
+  const changedFields =
+    cleared.source === actionData ? cleared.fields : [];
+  const markChanged = (field: PublishErrorField) => {
+    setCleared(({ source, fields }) => ({
+      source,
+      fields: fields.includes(field) ? fields : [...fields, field],
+    }));
+  };
+  // 显示用的错误（#2424）：clearFieldErrors 按改过的字段去掉 400 回包里
+  // 的键；地址组（取货 / 送达各四列）任一列改动整组清——Core 把地址整组
+  // 各报成一个键、coreFieldToFormField 挂到街道上，不清整组的话改 suburb
+  // 清不掉挂在街道上的错误。
+  const visibleErrors =
+    formResult !== undefined && "errors" in formResult
+      ? clearFieldErrors(formResult.errors, changedFields)
+      : undefined;
   const errorText = (
     field: PublishErrorField,
   ): string | undefined => {
@@ -762,9 +791,7 @@ export default function RequesterNewJobPage() {
     // categoryId 的 required / categoryRequired（#316 Core 必填兜底）用
     // category 字段自己的文案（#305）。
     const code: PublishErrorCode | PublishJobRejectedCode | undefined =
-      formResult !== undefined && "errors" in formResult
-        ? formResult.errors[field]
-        : undefined;
+      visibleErrors?.[field];
     if (code === undefined) {
       return undefined;
     }
@@ -825,6 +852,9 @@ export default function RequesterNewJobPage() {
     },
     initialLookupId: values?.addressLookupId ?? "",
     clearsLookupId: { street: true, suburb: true, city: false, postcode: true },
+    // 用户改了任一取货地址列（或选中候选）就记一笔（#2424）：整组展开、
+    // 清掉取货地址上的错误，见 markChanged / clearFieldErrors。
+    onEdit: () => markChanged("addressStreet"),
   });
   const dropoffAddress = useAddressAutocomplete({
     initial: {
@@ -835,6 +865,8 @@ export default function RequesterNewJobPage() {
     },
     initialLookupId: values?.dropoffLookupId ?? "",
     clearsLookupId: { street: true, suburb: true, city: true, postcode: true },
+    // 同取货组：改动记 street 一笔，清错时展开成送达四列（#2424）。
+    onEdit: () => markChanged("dropoffStreet"),
   });
   // 送货类（#598，#12 的决定 1）：Category 受控值是 delivery 时才渲染
   // 送货字段组（条件渲染，不用 CSS 隐藏——改选别的 Category 后请求体里
@@ -861,15 +893,14 @@ export default function RequesterNewJobPage() {
     priceCents !== null && selected !== undefined
       ? serviceFeeFor(priceCents, selected.serviceFeeRate)
       : 0;
-  // 显示优先级：客户端错误码优先；客户端没有错误时，只在输入和 400 回填
-  // 值相同（还没改过）时才显示服务端的价格错误——改对价格后旧错误不再
-  // 挂着。Field.error 只放一条字符串。
-  let priceErrorText: string | undefined;
-  if (clientPriceError !== undefined) {
-    priceErrorText = t(lang, `requester.postJob.error.${clientPriceError}`);
-  } else if (price === fieldValue("price")) {
-    priceErrorText = errorText("price");
-  }
+  // 显示优先级（#2424 起统一走一套）：客户端错误码优先；服务端的价格
+  // 错误经 errorText——价格框 onChange 已 markChanged，改过价格后旧错误
+  // 不再挂着（原先另有一份「与 400 回填值比较」的写法，两套叠加会互相
+  // 出错，只留这一套）。Field.error 只放一条字符串。
+  const priceErrorText =
+    clientPriceError !== undefined
+      ? t(lang, `requester.postJob.error.${clientPriceError}`)
+      : errorText("price");
 
   // Price Guide（#395）：所选 Category 配了区间时，价格框下方实时显示
   // 区间；低于下限时同处显示偏低提示（含百分比，四舍五入到整数）。价格
@@ -985,7 +1016,10 @@ export default function RequesterNewJobPage() {
                     {...control}
                     name="categoryId"
                     value={categoryId}
-                    onChange={(event) => setCategoryId(event.target.value)}
+                    onChange={(event) => {
+                      markChanged("categoryId");
+                      setCategoryId(event.target.value);
+                    }}
                   >
                     <option value="">
                       {t(lang, "category.field.placeholder")}
@@ -1007,6 +1041,7 @@ export default function RequesterNewJobPage() {
                     {...control}
                     name="title"
                     defaultValue={fieldValue("title")}
+                    onChange={() => markChanged("title")}
                   />
                 )}
               </Field>
@@ -1019,6 +1054,7 @@ export default function RequesterNewJobPage() {
                     {...control}
                     name="description"
                     defaultValue={fieldValue("description")}
+                    onChange={() => markChanged("description")}
                   />
                 )}
               </Field>
@@ -1040,7 +1076,10 @@ export default function RequesterNewJobPage() {
                     type="date"
                     name="date"
                     value={date}
-                    onChange={(event) => setDate(event.target.value)}
+                    onChange={(event) => {
+                      markChanged("date");
+                      setDate(event.target.value);
+                    }}
                   />
                 )}
               </Field>
@@ -1054,7 +1093,10 @@ export default function RequesterNewJobPage() {
                     type="time"
                     name="start"
                     value={start}
-                    onChange={(event) => setStart(event.target.value)}
+                    onChange={(event) => {
+                      markChanged("start");
+                      setStart(event.target.value);
+                    }}
                   />
                 )}
               </Field>
@@ -1068,6 +1110,7 @@ export default function RequesterNewJobPage() {
                     type="time"
                     name="end"
                     defaultValue={fieldValue("end", defaults.end)}
+                    onChange={() => markChanged("end")}
                   />
                 )}
               </Field>
@@ -1311,6 +1354,7 @@ export default function RequesterNewJobPage() {
                   </div>
                   <Field
                     label={t(lang, "requester.postJob.field.pickupReference")}
+                    help={t(lang, "requester.postJob.field.pickupReference.help")}
                     error={errorText("pickupReference")}
                   >
                     {(control) => (
@@ -1319,12 +1363,14 @@ export default function RequesterNewJobPage() {
                         name="pickupReference"
                         maxLength={64}
                         defaultValue={fieldValue("pickupReference")}
+                        onChange={() => markChanged("pickupReference")}
                       />
                     )}
                   </Field>
                   <div className="grid gap-4 sm:grid-cols-[repeat(auto-fit,minmax(8.5rem,1fr))]">
                     <Field
                       label={t(lang, "requester.postJob.field.cargoSize")}
+                      help={t(lang, "requester.postJob.field.cargoSize.help")}
                       error={errorText("cargoSize")}
                     >
                       {(control) => (
@@ -1333,11 +1379,13 @@ export default function RequesterNewJobPage() {
                           name="cargoSize"
                           maxLength={MAX_CARGO_SIZE_LENGTH}
                           defaultValue={fieldValue("cargoSize")}
+                          onChange={() => markChanged("cargoSize")}
                         />
                       )}
                     </Field>
                     <Field
                       label={t(lang, "requester.postJob.field.cargoWeightKg")}
+                      help={t(lang, "requester.postJob.field.cargoWeightKg.help")}
                       error={errorText("cargoWeightKg")}
                     >
                       {(control) => (
@@ -1347,6 +1395,7 @@ export default function RequesterNewJobPage() {
                           maxLength={5}
                           inputMode="numeric"
                           defaultValue={fieldValue("cargoWeightKg")}
+                          onChange={() => markChanged("cargoWeightKg")}
                         />
                       )}
                     </Field>
@@ -1373,6 +1422,7 @@ export default function RequesterNewJobPage() {
                       name="requiredEquipment"
                       value={id}
                       defaultChecked={checkedEquipment.includes(id)}
+                      onChange={() => markChanged("requiredEquipment")}
                       className="size-4 accent-primary"
                     />
                     {t(lang, `common.equipment.${id}`)}
@@ -1411,6 +1461,7 @@ export default function RequesterNewJobPage() {
                       name="requiredCredentials"
                       value={type.id}
                       defaultChecked={checkedCredentials.includes(type.id)}
+                      onChange={() => markChanged("requiredCredentials")}
                       className="size-4 accent-primary"
                     />
                     {type.name}
@@ -1438,7 +1489,10 @@ export default function RequesterNewJobPage() {
                     {...control}
                     name="onBehalfOf"
                     value={publishAs}
-                    onChange={(event) => setPublishAs(event.target.value)}
+                    onChange={(event) => {
+                      markChanged("onBehalfOf");
+                      setPublishAs(event.target.value);
+                    }}
                   >
                     <option value="">
                       {t(lang, "requester.postJob.publishAs.personal")}
@@ -1476,7 +1530,10 @@ export default function RequesterNewJobPage() {
                     {...control}
                     name="price"
                     value={price}
-                    onChange={(event) => setPrice(event.target.value)}
+                    onChange={(event) => {
+                      markChanged("price");
+                      setPrice(event.target.value);
+                    }}
                     onBlur={() => setPriceTouched(true)}
                   />
                 )}

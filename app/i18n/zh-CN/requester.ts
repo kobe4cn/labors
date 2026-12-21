@@ -66,7 +66,7 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // aria-label。
   "requester.postJob.address.privacyNote":
     "你在这里输入的地址会发送给 AddressFinder 用于联想候选。",
-  "requester.postJob.address.unmatched": "没能自动识别城区，请手动填写。",
+  "requester.postJob.address.unmatched": "没能自动识别城区或城市，请手动填写。",
   "requester.postJob.address.incomplete":
     "没能自动补全地址，请手动填写缺少的部分。",
   "requester.postJob.address.suggestionsLabel": "候选地址",
@@ -79,8 +79,15 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.postJob.field.dropoffCity": "送达城市",
   "requester.postJob.field.dropoffPostcode": "送达邮编",
   "requester.postJob.field.pickupReference": "提货单号",
+  // 三个送货字段的格式提示（#2424，decided：必填写进 help 前缀，不加原生
+  // required、不改 label）。
+  "requester.postJob.field.pickupReference.help":
+    "必填。只能用字母、数字、空格和 . _ # -，最多 64 个字符。",
   "requester.postJob.field.cargoSize": "货物尺寸",
+  "requester.postJob.field.cargoSize.help": "必填。最多 100 个字符。",
   "requester.postJob.field.cargoWeightKg": "重量（kg）",
+  "requester.postJob.field.cargoWeightKg.help":
+    "必填。整数公斤，1–10000，只填数字（例如 5）。",
   // 所需 Credential（#500）：类型名来自数据库（ADR 0008），只有标签与
   // 说明走字典。
   "requester.postJob.field.requiredCredentials": "所需资质",

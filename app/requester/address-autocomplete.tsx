@@ -47,6 +47,12 @@ export interface UseAddressAutocompleteOptions {
   initialLookupId: string;
   /** 手改哪个字段清候选 id（见模块注释：取货与送达不同）。 */
   clearsLookupId: ClearsLookupId;
+  /**
+   * 用户改了这一组地址（四个字段的 onChange、选中候选）时回调（#2424）：
+   * 发布页用它记「改过的字段」，立即清掉这组地址上的提交错误。resolve
+   * 回查的自动回填不是用户改动，不调它——那一下不该清错误。
+   */
+  onEdit?: () => void;
 }
 
 /**
@@ -60,6 +66,7 @@ export function useAddressAutocomplete({
   initial,
   initialLookupId,
   clearsLookupId,
+  onEdit,
 }: UseAddressAutocompleteOptions) {
   const [street, setStreet] = useState(initial.street);
   const [suburb, setSuburb] = useState(initial.suburb);
@@ -209,6 +216,8 @@ export function useAddressAutocomplete({
   // 供发布时服务端回查。
   const selectSuggestion = (suggestion: AddressSuggestion) => {
     closeSuggestions();
+    // 选中候选也算用户改了地址（#2424）：立即清掉这组地址上的提交错误。
+    onEdit?.();
     setLookupId(suggestion.id);
     resolveSnapshotRef.current = {
       addressStreet: street,
@@ -249,24 +258,29 @@ export function useAddressAutocomplete({
   };
   // 手改字段的 onChange：street 另清提示与高亮（候选列表马上会被新一轮
   // 查询替换）；其余字段照发布页原行为只动值，id 是否清由 clearsLookupId
-  // 决定（见模块注释：取货 city 不清、送达四个都清）。
+  // 决定（见模块注释：取货 city 不清、送达四个都清）。每次手改都回调
+  // onEdit（#2424：发布页据此立即清掉这组地址的提交错误）。
   const onStreetChange = (event: ChangeEvent<HTMLInputElement>) => {
     setStreet(event.target.value);
     setHintKey(undefined);
     setActiveIndex(-1);
     if (clearsLookupId.street) setLookupId("");
+    onEdit?.();
   };
   const onSuburbChange = (event: ChangeEvent<HTMLInputElement>) => {
     setSuburb(event.target.value);
     if (clearsLookupId.suburb) setLookupId("");
+    onEdit?.();
   };
   const onCityChange = (event: ChangeEvent<HTMLInputElement>) => {
     setCity(event.target.value);
     if (clearsLookupId.city) setLookupId("");
+    onEdit?.();
   };
   const onPostcodeChange = (event: ChangeEvent<HTMLInputElement>) => {
     setPostcode(event.target.value);
     if (clearsLookupId.postcode) setLookupId("");
+    onEdit?.();
   };
   return {
     street,

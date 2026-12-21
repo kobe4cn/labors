@@ -71,7 +71,7 @@ export default {
   "requester.postJob.address.privacyNote":
     "Addresses you type here are sent to AddressFinder to suggest matches.",
   "requester.postJob.address.unmatched":
-    "We couldn't recognise the suburb automatically. Please fill it in manually.",
+    "We couldn't recognise the suburb or city automatically. Please fill them in manually.",
   "requester.postJob.address.incomplete":
     "We couldn't complete the address automatically. Please fill in the missing fields.",
   "requester.postJob.address.suggestionsLabel": "Address suggestions",
@@ -85,8 +85,17 @@ export default {
   "requester.postJob.field.dropoffCity": "Drop-off city",
   "requester.postJob.field.dropoffPostcode": "Drop-off postcode",
   "requester.postJob.field.pickupReference": "Pickup reference",
+  // 三个送货字段的格式提示（#2424，decided：必填写进 help 前缀，不加原生
+  // required、不改 label）。数字与 Core 共用的常量一致（PICKUP_REFERENCE、
+  // MAX_CARGO_SIZE_LENGTH、MIN/MAX_CARGO_WEIGHT_KG）。
+  "requester.postJob.field.pickupReference.help":
+    "Required. Letters, numbers, spaces and . _ # - only (up to 64).",
   "requester.postJob.field.cargoSize": "Size",
+  "requester.postJob.field.cargoSize.help":
+    "Required. Up to 100 characters.",
   "requester.postJob.field.cargoWeightKg": "Weight (kg)",
+  "requester.postJob.field.cargoWeightKg.help":
+    "Required. Whole kilograms, 1–10000 (digits only, e.g. 5).",
   // 所需 Credential（#500）：类型名来自数据库（ADR 0008），只有标签与
   // 说明走字典。
   "requester.postJob.field.requiredCredentials": "Required credentials",
