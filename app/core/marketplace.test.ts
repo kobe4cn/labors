@@ -2373,6 +2373,56 @@ describe("开放阶段访问判定 openPhaseAccessFor / requesterMarkFor（#742�
     expect(favBatch.get(window.id)).toEqual({ kind: "open" });
   });
 
+  // #2474 验收补测：标记按每张 Job 自己的 requesterId 取，不能串到别的
+  // Requester 的单上——r1 的 Favorite 不能让 r2 专属期内的单对他放开
+  //（可见性门禁）。两张都在专属期内，r1 标 favorite、r2 无标记；r2 的
+  // 单排在前面，取错 key（比如拿第一张的 requesterId）会让两张同判。
+  it("批量版：多个 Requester 时标记按各自 requesterId 取，不串单", async () => {
+    const { repo, marketplace } = await setup();
+    const other = await marketplace.publishJob({
+      ...publishInput("r2"),
+      address: {
+        street: "2/15 Queen St",
+        suburb: "Ōtāhuhu",
+        city: "Auckland",
+        postcode: "1062",
+      },
+    });
+    await repo.saveJobOpenPhase(other.id, {
+      favoriteUntil: new Date(NOW.getTime() + 30 * 60_000),
+      priorityUntil: new Date(NOW.getTime() + 40 * 60_000),
+    });
+    const fav = await jobWithPhase(repo, marketplace); // r1，专属期内
+    expect([other.requesterId, fav.requesterId]).toEqual(["r2", "r1"]);
+
+    const marks = new Map<string, "favorite" | undefined>([
+      ["r2", undefined],
+      ["r1", "favorite"],
+    ]);
+    const batch = await marketplace.openPhaseAccessForJobs(
+      [other, fav],
+      "w-fav",
+      marks,
+    );
+    expect(batch.get(other.id)).toEqual({ kind: "hidden" });
+    expect(batch.get(fav.id)).toEqual({ kind: "open" });
+
+    // 反过来排也一样（不依赖顺序）。
+    const reversed = await marketplace.openPhaseAccessForJobs(
+      [fav, other],
+      "w-fav",
+      marks,
+    );
+    expect(reversed).toEqual(batch);
+    // 与逐张调单张版一致。
+    await expect(
+      marketplace.openPhaseAccessFor(other, "w-fav", undefined),
+    ).resolves.toEqual({ kind: "hidden" });
+    await expect(
+      marketplace.openPhaseAccessFor(fav, "w-fav", "favorite"),
+    ).resolves.toEqual({ kind: "open" });
+  });
+
   it("批量版：专属期内判 hidden 不读 Tier（与单张版同一省查口径，#2474）", async () => {
     const { repo, marketplace } = await setup();
     const exclusive = await jobWithPhase(repo, marketplace);
