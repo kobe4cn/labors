@@ -243,8 +243,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     evidence.ruling.reworkOrdered,
   );
   // Dispute 说明与聊天正文按阅读者语言取译文（#810）：逐条串行 await
-  //（#806 的决定：getOrCreate 在事务里占着连接调翻译服务，并发会把连接
-  // 池占满）。同语言、翻译失败（记 `console.error`）都返回 undefined，
+  //（#806 的决定；#2475 起翻译不再占数据库连接，串行仍保留）。同语言、翻译失败（记 `console.error`）都返回 undefined，
   // 页面照常只显示原文（#28 人的决定）；没有说明（dispute 为 undefined）
   // 时不调翻译。
   const translateContent = getServerContentTranslator();
