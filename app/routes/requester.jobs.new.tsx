@@ -1145,6 +1145,8 @@ export default function RequesterNewJobPage() {
                     autoComplete="off"
                     value={pickupAddress.street}
                     onChange={pickupAddress.onStreetChange}
+                    // 候选列表被软键盘 / TabBar 遮住时滚动定位用（#2452）。
+                    ref={pickupAddress.streetRef}
                     // combobox 语义（#1071 部分 3）：aria 属性与 control 的
                     // id / aria-describedby / aria-invalid 不冲突，放在
                     // {...control} 之后合进来。
@@ -1271,6 +1273,7 @@ export default function RequesterNewJobPage() {
                         autoComplete="off"
                         value={dropoffAddress.street}
                         onChange={dropoffAddress.onStreetChange}
+                        ref={dropoffAddress.streetRef}
                         // combobox 语义（#1834）：aria 属性与 {...control}
                         // 不冲突，放在它之后；写法与上面的取货街道一致。
                         role="combobox"
