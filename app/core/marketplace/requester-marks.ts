@@ -8,7 +8,11 @@
 import { isPlausibleUserId } from "../ids";
 import { openPhaseAccess, type OpenPhaseAccess } from "../open-phase-access";
 import type { Job, Repository } from "../ports";
-import type { RequesterMark, RequesterMarkKind } from "../ports/open-phase";
+import type {
+  JobOpenPhase,
+  RequesterMark,
+  RequesterMarkKind,
+} from "../ports/open-phase";
 import { tierForWorkerOnce, type TierMemo } from "../tier";
 import type { MarketplaceContext } from "./context";
 
@@ -97,12 +101,54 @@ export interface RequesterMarkCommands {
     mark: RequesterMarkKind | undefined,
     tierMemo?: TierMemo,
   ): Promise<OpenPhaseAccess>;
+  /**
+   * 批量版（#2474）：一次取出这批 Job 的阶段记录（repo.listJobOpenPhases，
+   * #2077：查库次数是常数，不随开放单数增长），再逐张套用与
+   * openPhaseAccessFor 相同的判定（同一个 now、同一个 tierMemo，结果
+   * 与逐张调单张版一致）。marks 按 requesterId → 标记（调用方批量查好
+   * 传入；被 Block 的单在调用方就滤掉，不进 jobs、不查阶段）。没有阶段
+   * 记录的 Job 判 open，同样进返回的 Map（jobId → 结果）。
+   */
+  openPhaseAccessForJobs(
+    jobs: readonly Job[],
+    workerId: string,
+    marks: ReadonlyMap<string, RequesterMarkKind | undefined>,
+    tierMemo?: TierMemo,
+  ): Promise<Map<string, OpenPhaseAccess>>;
 }
 
 export function createRequesterMarkCommands(
   ctx: MarketplaceContext,
 ): RequesterMarkCommands {
   const { repo } = ctx;
+
+  // 拿到 phase 之后的判定（#2474 抽出，单张 / 批量共用，两条路结果
+  // 一致）：Tier 只在 Priority Window 内、非 Favorite 时参与判定，其余
+  // 时段传 false 即可（openPhaseAccess 不会看它），省掉 tierForWorker
+  // 的 3 次库查——可抢列表里每张 Job 都要走这里。tierMemo 让同一个
+  // 请求里多张 Job 共用一次判定（#1050）。
+  async function accessFromPhase(
+    phase: JobOpenPhase | undefined,
+    now: Date,
+    workerId: string,
+    mark: RequesterMarkKind | undefined,
+    tierMemo?: TierMemo,
+  ): Promise<OpenPhaseAccess> {
+    if (phase === undefined) {
+      return { kind: "open" };
+    }
+    const inPriorityWindow =
+      now >= phase.favoriteUntil && now < phase.priorityUntil;
+    let tierAllowsPriority = false;
+    if (inPriorityWindow && mark !== "favorite") {
+      const { tier } = await tierForWorkerOnce(repo, workerId, now, tierMemo);
+      tierAllowsPriority = tier === "senior" || tier === "certified";
+    }
+    return openPhaseAccess(phase, now, {
+      isFavorite: mark === "favorite",
+      tierAllowsPriority,
+    });
+  }
 
   return {
     async markWorker(ownerId, workerId, kind) {
@@ -121,25 +167,27 @@ export function createRequesterMarkCommands(
     },
     async openPhaseAccessFor(job, workerId, mark, tierMemo) {
       const phase = await repo.getJobOpenPhase(job.id);
+      return accessFromPhase(phase, ctx.clock.now(), workerId, mark, tierMemo);
+    },
+    async openPhaseAccessForJobs(jobs, workerId, marks, tierMemo) {
+      // 一次批量读阶段（#2077 端口、#1101：查库次数是常数，不随开放
+      // 单数增长），逐张套用同一个判定。
+      const phases = await repo.listJobOpenPhases(jobs.map((job) => job.id));
       const now = ctx.clock.now();
-      if (phase === undefined) {
-        return { kind: "open" };
+      const accesses = new Map<string, OpenPhaseAccess>();
+      for (const job of jobs) {
+        accesses.set(
+          job.id,
+          await accessFromPhase(
+            phases.get(job.id),
+            now,
+            workerId,
+            marks.get(job.requesterId),
+            tierMemo,
+          ),
+        );
       }
-      // Tier 只在 Priority Window 内、非 Favorite 时参与判定：其余时段
-      // 传 false 即可（openPhaseAccess 不会看它），省掉 tierForWorker 的
-      // 3 次库查——可抢列表里每张 Job 都要走这里。tierMemo 让同一个
-      // 请求里多张 Job 共用一次判定（#1050）。
-      const inPriorityWindow =
-        now >= phase.favoriteUntil && now < phase.priorityUntil;
-      let tierAllowsPriority = false;
-      if (inPriorityWindow && mark !== "favorite") {
-        const { tier } = await tierForWorkerOnce(repo, workerId, now, tierMemo);
-        tierAllowsPriority = tier === "senior" || tier === "certified";
-      }
-      return openPhaseAccess(phase, now, {
-        isFavorite: mark === "favorite",
-        tierAllowsPriority,
-      });
+      return accesses;
     },
   };
 }

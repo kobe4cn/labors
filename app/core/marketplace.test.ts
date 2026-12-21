@@ -2314,6 +2314,86 @@ describe("开放阶段访问判定 openPhaseAccessFor / requesterMarkFor（#742�
     }
   });
 
+  // #2474：批量版与单张版共用同一判定（accessFromPhase），「结果与逐张
+  // 调单张版一致」是列表行为不变的前提。三种阶段状态（专属期 /
+  // Priority Window / 无阶段记录）各一张，先比整份结果、再逐格核对语义。
+  it("批量版 openPhaseAccessForJobs 与逐张调单张版结果一致", async () => {
+    const { repo, marketplace } = await setup();
+    const exclusive = await jobWithPhase(repo, marketplace); // 专属期内
+    const window = await jobWithPhase(repo, marketplace);
+    // 第二张覆盖写阶段记录：专属期已过、Priority Window 还在。
+    await repo.saveJobOpenPhase(window.id, {
+      favoriteUntil: new Date(NOW.getTime() - 10 * 60_000),
+      priorityUntil: new Date(NOW.getTime() + 10 * 60_000),
+    });
+    // 无阶段记录的 Job（旧 Job 口径，publishJob 会写阶段记录、saveJob
+    // 直建才造得出这个形状）：直接公开。
+    const legacy = await repo.saveJob({
+      requesterId: "r1",
+      title: "Move a fridge",
+      description: { text: "Fridge move", lang: "en" },
+      price: 10_000,
+      timeWindow: validTimeWindow(),
+      status: "open",
+      publishedAt: NOW,
+    });
+    const jobs = [exclusive, window, legacy];
+
+    const batch = await marketplace.openPhaseAccessForJobs(
+      jobs,
+      "w-other",
+      new Map([["r1", undefined]]),
+    );
+    const single = new Map(
+      await Promise.all(
+        jobs.map(
+          async (job) =>
+            [
+              job.id,
+              await marketplace.openPhaseAccessFor(job, "w-other", undefined),
+            ] as const,
+        ),
+      ),
+    );
+    expect(batch).toEqual(single);
+    expect(batch.get(exclusive.id)).toEqual({ kind: "hidden" });
+    expect(batch.get(window.id)).toEqual({
+      kind: "waiting",
+      opensAt: new Date(NOW.getTime() + 10 * 60_000),
+    });
+    expect(batch.get(legacy.id)).toEqual({ kind: "open" });
+
+    // Favorite 专属期内是 open（逐级放开），同样与单张版一致。
+    const favBatch = await marketplace.openPhaseAccessForJobs(
+      jobs,
+      "w-fav",
+      new Map([["r1", "favorite" as const]]),
+    );
+    expect(favBatch.get(exclusive.id)).toEqual({ kind: "open" });
+    expect(favBatch.get(window.id)).toEqual({ kind: "open" });
+  });
+
+  it("批量版：专属期内判 hidden 不读 Tier（与单张版同一省查口径，#2474）", async () => {
+    const { repo, marketplace } = await setup();
+    const exclusive = await jobWithPhase(repo, marketplace);
+    const tierReads = [
+      vi.spyOn(repo, "listTierRules"),
+      vi.spyOn(repo, "workerTierStats"),
+      vi.spyOn(repo, "listWorkerCredentials"),
+    ];
+
+    const result = await marketplace.openPhaseAccessForJobs(
+      [exclusive],
+      "w-other",
+      new Map([["r1", undefined]]),
+    );
+    expect(result.get(exclusive.id)).toEqual({ kind: "hidden" });
+    for (const read of tierReads) {
+      expect(read).not.toHaveBeenCalled();
+      read.mockRestore();
+    }
+  });
+
   it("Priority Window 内：senior / certified 是 open、newcomer / skilled 是 waiting（opensAt = priorityUntil）、Favorite 不读 Tier 也是 open", async () => {
     const { repo, clock, marketplace } = await setup();
     const job = await jobWithPhase(repo, marketplace);

@@ -20,6 +20,7 @@ import { roundDistanceKm } from "../core/distance-rounding";
 import { haversineKm } from "../core/geo";
 import { lookupSuburb } from "../core/nz-suburbs";
 import { DEFAULT_TIER_RULES } from "../core/tier";
+import { countingProxy } from "../test/counting-proxy";
 import {
   catchThrown,
   resetWorkerRouteState,
@@ -872,6 +873,115 @@ describe("/worker/jobs loader：开放阶段（#744）", () => {
     expect(visible.rows.map((row) => row.id)).toEqual([job.id]);
     // 专属期内的 Favorite 是 open（逐级放开），没有开放时刻。
     expect(visible.rows[0].opensAt).toBe(null);
+  });
+
+  // #2474（#1101）：loader 查库次数不随开放单数增长——开放阶段判定整批
+  // 一次（listJobOpenPhases 1 次），不再逐张 getJobOpenPhase。两种情况
+  // 各带非 open 的干扰单（不进 listOpenJobs，5 张的情况再多一张），
+  // 证明计数与开放单数、历史单数都无关。单必须同属 requester-1：
+  // mark / rating 等按 Requester 各查一次，Requester 一多计数就涨。
+  it("查库次数不随开放单数增长：1 张和 5 张 Priority Window 单时整份 repo 调用相同，listJobOpenPhases 1 次、getJobOpenPhase 0 次", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedPriorityWindowJob(0);
+    // 干扰单：grabbed 的单不进 listOpenJobs，造它的调用也不该影响计数。
+    await seedOpenJob(workerRouteState.repo!, undefined, {
+      status: "grabbed",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 造数的调用不计入：换上 proxy 后每次跑 loader 之前清零，跑完断言
+    // 整份调用表（getServerMarketplace 每次都从 state 读 repo）。
+    const repoCounted = countingProxy(workerRouteState.repo!);
+    workerRouteState.repo = repoCounted.proxy;
+    const runLoader = async () => {
+      repoCounted.reset();
+      const result = (await loader(
+        jobsLoaderArgs({ Cookie: cookie }),
+      )) as { rows: Array<Record<string, unknown>> };
+      return result;
+    };
+
+    const withOneRows = await runLoader();
+    // 计数断言前先断言列表内容：1 张、waiting（带 opensAt）——列表为空
+    // 时计数断言会空过。
+    expect(withOneRows.rows).toHaveLength(1);
+    expect(withOneRows.rows[0].opensAt).toBe(PRIORITY_UNTIL);
+    const withOne = { ...repoCounted.calls };
+
+    // 5 张的情况各自再带一张干扰单：非 open 单数（1 → 2）也变了，计数
+    // 仍不该变。造它的调用在下次 runLoader 的 reset() 里清掉。
+    await seedOpenJob(workerRouteState.repo!, undefined, {
+      status: "grabbed",
+      slot: 9,
+    });
+
+    const more: Job[] = [];
+    for (let slot = 1; slot < 5; slot++) {
+      more.push(await seedPriorityWindowJob(slot));
+    }
+    const withFiveRows = await runLoader();
+    expect(withFiveRows.rows).toHaveLength(5);
+    expect(
+      withFiveRows.rows.map((row) => String(row.opensAt)),
+    ).toEqual(Array(5).fill(PRIORITY_UNTIL));
+    const withFive = { ...repoCounted.calls };
+
+    // 整份调用表相同：不随开放单数（1 → 5）与总单数（干扰单）增长。
+    expect(withOne).toEqual(withFive);
+    // 明确锁定关键三项（open 单数、批量阶段查询、逐张查询）。
+    expect(withFive.listOpenJobs).toBe(1);
+    expect(withFive.listJobOpenPhases).toBe(1);
+    expect(Object.hasOwn(withFive, "getJobOpenPhase")).toBe(false);
+    expect(more).toHaveLength(4);
+  });
+
+  it("被 Block 的单不查阶段：部分被 Block 时 listJobOpenPhases 入参不含被 Block 的单，全被 Block 时不发阶段查询（#2474 保持先 Block 再阶段）", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // requester-1 的两张（会被 Block）+ requester-2 的一张（不被 Block，
+    // 无阶段记录判 open）。
+    await seedPriorityWindowJob(0);
+    await seedPriorityWindowJob(1);
+    const open = await seedOpenJob(workerRouteState.repo!, undefined, {
+      requesterId: "requester-2",
+      slot: 5,
+    });
+    await workerRouteState.repo!.setRequesterMark(
+      "requester-1",
+      "worker-1",
+      "block",
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 部分被 Block：requester-1 的单按不存在滤掉（#874），requester-2
+    // 的仍在；阶段查询整批一次、入参只含未 Block 的单（先 Block 再
+    // 阶段的口径，#742：被 Block 的 Worker 不读阶段记录）。
+    const listPhases = vi.spyOn(workerRouteState.repo!, "listJobOpenPhases");
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as { rows: Array<Record<string, unknown>> };
+    expect(result.rows.map((row) => row.id)).toEqual([open.id]);
+    expect(listPhases).toHaveBeenCalledTimes(1);
+    expect(listPhases.mock.calls[0][0]).toEqual([open.id]);
+    listPhases.mockRestore();
+
+    // 全被 Block：一张不剩，阶段查询整个不发。
+    await workerRouteState.repo!.setRequesterMark(
+      "requester-2",
+      "worker-1",
+      "block",
+    );
+    const repoCounted = countingProxy(workerRouteState.repo!);
+    workerRouteState.repo = repoCounted.proxy;
+    repoCounted.reset();
+    const empty = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as { rows: Array<Record<string, unknown>> };
+    expect(empty.rows).toHaveLength(0);
+    expect(repoCounted.calls.listJobOpenPhases).toBeUndefined();
+    expect(repoCounted.calls.getRequesterMark).toBe(2);
+    expect(repoCounted.calls.listOpenJobs).toBe(1);
   });
 });
 
