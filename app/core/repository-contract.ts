@@ -1311,6 +1311,72 @@ export function repositoryContract(
       ]);
     });
 
+    it("listOpenJobs 只返回 open 的 Job，顺序与 listJobs 按 open 过滤后一致", async () => {
+      const first = await repo.saveJob(newJob(1));
+      await repo.saveJob({ ...newJob(2), status: "grabbed" });
+      const third = await repo.saveJob(newJob(3));
+      await repo.saveJob({ ...newJob(4), status: "cancelled" });
+      await repo.saveJob({ ...newJob(5), status: "expired" });
+      await repo.saveJob({ ...newJob(6), status: "pendingPayment" });
+
+      const open = await repo.listOpenJobs();
+      expect(open.map((j) => j.id)).toEqual([first.id, third.id]);
+      expect(open.every((j) => j.status === "open")).toBe(true);
+      // 顺序语义与 listJobs 对齐：listOpenJobs 恰好等于 listJobs 的 open 子集。
+      expect(open).toEqual(
+        (await repo.listJobs()).filter((j) => j.status === "open"),
+      );
+    });
+
+    it("listOpenJobs：open 单改过内容后排位不变，返回更新后的内容", async () => {
+      const first = await repo.saveJob(newJob(1));
+      const second = await repo.saveJob(newJob(2));
+      const third = await repo.saveJob(newJob(3));
+      await repo.updateJob({ ...second, title: "Job 2 (revised)" });
+
+      const open = await repo.listOpenJobs();
+      expect(open.map((j) => j.id)).toEqual([first.id, second.id, third.id]);
+      expect(open.map((j) => j.title)).toEqual([
+        "Job 1",
+        "Job 2 (revised)",
+        "Job 3",
+      ]);
+    });
+
+    it("listOpenJobs：从别的状态改回 open 的单按原 seq 出现", async () => {
+      const first = await repo.saveJob(newJob(1));
+      const second = await repo.saveJob(newJob(2));
+      const third = await repo.saveJob(newJob(3));
+      await repo.updateJob({ ...second, status: "grabbed" });
+      expect((await repo.listOpenJobs()).map((j) => j.id)).toEqual([
+        first.id,
+        third.id,
+      ]);
+
+      // fake 的 Map 覆盖保留插入位置，PG 的 UPDATE 不动 seq：改回 open
+      // 后排回原位，不排到末尾。
+      await repo.updateJob({ ...second, status: "open" });
+      expect((await repo.listOpenJobs()).map((j) => j.id)).toEqual([
+        first.id,
+        second.id,
+        third.id,
+      ]);
+    });
+
+    it("listOpenJobs 返回副本：改返回值不动存储", async () => {
+      const saved = await repo.saveJob(newJob(1));
+      const listed = await repo.listOpenJobs();
+      const first = listed[0];
+      if (first === undefined) throw new Error("前置：open 单要读得到");
+      first.title = "改了标题";
+      first.price = 1;
+      first.description.text = "改了描述";
+
+      const again = await repo.listOpenJobs();
+      expect(again.map((j) => j.id)).toEqual([saved.id]);
+      expect(again[0]).toEqual(saved);
+    });
+
     it("updateJob 更新不存在的 Job 抛 not found", async () => {
       const job = await repo.saveJob(newJob(1));
       await expect(
