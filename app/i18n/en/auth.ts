@@ -13,6 +13,8 @@ export default {
   "auth.code.sentTo": "Enter the 6-digit code sent to",
   "auth.code.devHint":
     'Dev environment: get the code with npx tsx scripts/dev-login-code-cli.ts "<phone>".',
+  "auth.code.smsFailedDevNotice":
+    "The text message was not sent (dev environment). Get the code with dev-login-code-cli and enter it below.",
   "auth.code.submit": "Log in",
   "auth.code.changePhone": "Use a different number",
   "auth.role.title": "Choose your role",

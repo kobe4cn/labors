@@ -55,6 +55,12 @@ function lastCode(sms: FakeSmsSender): string {
   return match[1];
 }
 
+// loadRoutes 里 vi.resetModules 会重跑模块图：SmsSendError 必须在
+// resetModules 之后动态 import，和路由拿到同一个类对象，instanceof 才成立。
+async function loadSmsSendError() {
+  return (await import("../sms/aws-sms-sender")).SmsSendError;
+}
+
 // body 收宽到 BodyInit：除了表单，还要能发畸形请求体的原始字节（#326）。
 // POST 默认带同站 Origin：#1067 起无 Origin/Referer 的 POST 会被 403，
 // 正常路径的用例不该撞上它；noOrigin 供「只带外站 Referer」的用例去掉
@@ -203,16 +209,17 @@ describe("/login action：老号码登录", () => {
   });
 });
 
-describe("/login action：发码时短信发送失败（#900）", () => {
-  // loadRoutes 里 vi.resetModules 会重跑模块图：SmsSendError 必须在
-  // resetModules 之后动态 import，和路由拿到同一个类对象，instanceof 才成立。
-  async function loadSmsSendError() {
-    return (await import("../sms/aws-sms-sender")).SmsSendError;
-  }
-
+describe("/login action：发码时短信发送失败，生产环境维持 503（#900、#2418）", () => {
   // FakeSmsSender 没有失败开关，用 spy 让 sendSms 拒绝；spy 的入参里有
   // E.164 号码和含验证码的短信原文，正好当日志断言的敏感数据样本。
   it("SmsSendError：503 + error: sms_failed，日志只打错误名（不含号码和验证码）", async () => {
+    // #2418 起开发环境发码失败会进验证码步骤，503 只属于生产分支：
+    // 用 NODE_ENV=production 锁住（isProduction() 调用时才读，stub 来得及）。
+    // 生产还要求 APP_ORIGIN（同源检查用）和 SESSION_SECRET（OTP 哈希用），
+    // 值对齐 postForm 的 Origin，任意非空即可。
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("APP_ORIGIN", "http://x");
+    vi.stubEnv("SESSION_SECRET", "test-secret");
     const { login } = await loadRoutes();
     const SmsSendError = await loadSmsSendError();
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -257,6 +264,9 @@ describe("/login action：发码时短信发送失败（#900）", () => {
   });
 
   it("失败后挑战保留：同号码 60 秒内重发得到 400 too_soon，不放宽重发限制", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("APP_ORIGIN", "http://x");
+    vi.stubEnv("SESSION_SECRET", "test-secret");
     const { login } = await loadRoutes();
     const SmsSendError = await loadSmsSendError();
     vi.spyOn(console, "error").mockImplementation(() => {});
@@ -305,6 +315,107 @@ describe("/login action：发码时短信发送失败（#900）", () => {
 
     expect(caught).toBeInstanceOf(Error);
     expect((caught as Error).message).toBe("db down");
+  });
+});
+
+// 开发环境（#2418）：占位凭据发不出短信是常态，发码失败仍进验证码步骤，
+// 让人用 scripts/dev-login-code-cli.ts 取码；生产维持 503（上一个 describe）。
+// vitest 默认环境不是 production，正好落在开发分支，不用 stub。
+describe("/login action：开发环境发码短信失败仍进验证码步骤（#2418）", () => {
+  it("SmsSendError：200 + step code + notice: sms_failed_dev，不带 error，日志仍只打错误名（不含号码和验证码）", async () => {
+    const { login } = await loadRoutes();
+    const SmsSendError = await loadSmsSendError();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const sendSpy = vi
+      .spyOn(state.sms!, "sendSms")
+      .mockRejectedValue(new SmsSendError("ThrottlingException", 429));
+
+    const failed = dataOf(
+      await login.action(
+        postForm<LoginRoute.ActionArgs>(
+          "/login",
+          new URLSearchParams({ intent: "request", phone: WORKER_PHONE }),
+        ),
+      ),
+    );
+
+    expect(failed.init!.status).toBe(200);
+    expect(failed.data).toEqual({
+      step: "code",
+      phone: WORKER_PHONE,
+      redirectTo: "/",
+      notice: "sms_failed_dev",
+    });
+
+    // 日志脱敏对开发分支同样生效（AC：日志仍只打错误名）：spy 入参里有
+    // E.164 号码和含验证码的短信原文，都不能出现在日志里。
+    const [e164Phone, message] = sendSpy.mock.calls[0] as [string, string];
+    const codeMatch = message.match(/(\d{6})/);
+    if (!codeMatch) {
+      throw new Error("短信里找不到 6 位验证码");
+    }
+    expect(errorSpy.mock.calls).toEqual([["login requestCode: SmsSendError"]]);
+    const logged = errorSpy.mock.calls
+      .flat()
+      .map((part) => (typeof part === "string" ? part : JSON.stringify(part)))
+      .join("\n");
+    expect(logged).not.toContain(WORKER_PHONE);
+    expect(logged).not.toContain(e164Phone);
+    expect(logged).not.toContain(codeMatch[1]);
+    expect(logged).not.toContain(message);
+  });
+
+  it("短信失败后挑战已落库：推过 60 秒重发限制再发码（脚本的做法），取得的码能验过并登录", async () => {
+    const { login } = await loadRoutes();
+    const SmsSendError = await loadSmsSendError();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const sendSpy = vi
+      .spyOn(state.sms!, "sendSms")
+      .mockRejectedValue(new SmsSendError("InternalServerException", 500));
+    await login.action(
+      postForm<LoginRoute.ActionArgs>(
+        "/login",
+        new URLSearchParams({ intent: "request", phone: WORKER_PHONE }),
+      ),
+    );
+
+    // 模拟 dev-login-code-cli 的 issueLoginCode：同一条 Repository 上重新
+    // requestCode（短信出口恢复成能交出明文码的 FakeSmsSender），时钟推过
+    // 60 秒重发限制，新挑战覆盖发码失败的那条。
+    state.clock!.set(new Date("2026-12-09T08:01:01.000Z"));
+    sendSpy.mockRestore();
+    const reissued = dataOf(
+      await login.action(
+        postForm<LoginRoute.ActionArgs>(
+          "/login",
+          new URLSearchParams({ intent: "request", phone: WORKER_PHONE }),
+        ),
+      ),
+    );
+    expect(reissued.data).toEqual({
+      step: "code",
+      phone: WORKER_PHONE,
+      redirectTo: "/",
+    });
+
+    const verified = (await login.action(
+      postForm<LoginRoute.ActionArgs>(
+        "/login",
+        new URLSearchParams({
+          intent: "verify",
+          phone: WORKER_PHONE,
+          code: lastCode(state.sms!),
+        }),
+      ),
+    )) as Response;
+
+    expect(verified.status).toBe(302);
+    expect(verified.headers.get("Location")).toBe("/worker/jobs");
   });
 });
 

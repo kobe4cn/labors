@@ -13,6 +13,7 @@ const zhCN: Record<keyof typeof enAuth, string> = {
   "auth.code.title": "输入验证码",
   "auth.code.sentTo": "输入发到以下手机号的 6 位验证码",
   "auth.code.devHint": "开发环境：用 npx tsx scripts/dev-login-code-cli.ts \"<手机号>\" 取码。",
+  "auth.code.smsFailedDevNotice": "短信没有发出去（开发环境），请用 dev-login-code-cli 取码后填入。",
   "auth.code.submit": "登录",
   "auth.code.changePhone": "换个手机号",
   "auth.role.title": "选择你的角色",
