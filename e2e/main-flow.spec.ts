@@ -7202,6 +7202,15 @@ test.describe.serial("主链路", () => {
     await expect(card).toContainText("E2E main flow job");
     await expect(page.getByText("进行中")).toBeVisible();
 
+    // #2475：失败的译文不写缓存（下次请求重试）——上面已经走过一次可抢
+    // 列表、上游 503；再打开一次，增量里仍有翻译请求打到桩上（缓存若
+    // 记下了失败，这次就不会再请求），标题照常显示原文。
+    const requestsBefore = await stubRequests();
+    await page.goto("/worker/jobs");
+    await expect(page.getByText("E2E main flow job")).toBeVisible();
+    const requests = (await stubRequests()).slice(requestsBefore.length);
+    expect(requests).toContain("/language/translate/v2");
+
     await switchLang(page, "en", "/worker/jobs");
     await expect(page.getByText("E2E main flow job")).toBeVisible();
   });
