@@ -452,6 +452,63 @@ describe("/worker/jobs loader：可抢列表", () => {
         ]);
       }
     });
+
+    // #2426 验收 2（UAT 看不出排序变化的回归锁）：三张单的开始时间升序
+    // 与距离升序正好相反——先发 Ponsonby（约 14 km）、再发 Mt Wellington
+    // （约 3.5 km）、最后发 Ōtāhuhu（常驻区，<1 km），切到按距离后顺序
+    // 互为倒序。距离用 lookupSuburb + haversineKm 先确认夹具严格递减，
+    // 断言才锁得住「按距离排序」本身。
+    it("三张单：开始时间升序与距离升序正好相反，切换后顺序互为倒序（#2426）", async () => {
+      const { loader, commitLogin } = await loadJobs();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const far = await seedOpenJob(workerRouteState.repo!, undefined, {
+        slot: 0,
+      });
+      const mid = await seedOpenJob(workerRouteState.repo!, undefined, {
+        slot: 1,
+      });
+      const near = await seedOpenJob(workerRouteState.repo!, undefined, {
+        slot: 2,
+      });
+      await workerRouteState.repo!.updateJob({
+        ...far,
+        addressSuburb: "Ponsonby",
+      });
+      // mid 保持种子地址 Mt Wellington；near 改到常驻区 Ōtāhuhu。
+      await workerRouteState.repo!.updateJob({
+        ...near,
+        addressSuburb: "Ōtāhuhu",
+      });
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      // 夹具自检：三张单离常驻区严格递减（远 > 中 > 近），否则下面的
+      // 顺序断言锁的不是距离排序。
+      const home = lookupSuburb("Ōtāhuhu", "Auckland")!;
+      const kmOf = (suburb: string) =>
+        haversineKm(home, lookupSuburb(suburb, "Auckland")!);
+      expect(kmOf("Ponsonby")).toBeGreaterThan(kmOf("Mt Wellington"));
+      expect(kmOf("Mt Wellington")).toBeGreaterThan(kmOf("Ōtāhuhu"));
+
+      const byStart = (await loader(
+        jobsLoaderArgs({ Cookie: cookie }),
+      )) as { rows: Array<{ id: string }>; sort: string };
+      const byDistance = (await loader(
+        jobsLoaderArgs({ Cookie: cookie }, "?sort=distance"),
+      )) as { rows: Array<{ id: string }>; sort: string };
+
+      expect(byStart.sort).toBe("start");
+      expect(byStart.rows.map((row) => row.id)).toEqual([
+        far.id,
+        mid.id,
+        near.id,
+      ]);
+      expect(byDistance.sort).toBe("distance");
+      expect(byDistance.rows.map((row) => row.id)).toEqual([
+        near.id,
+        mid.id,
+        far.id,
+      ]);
+    });
   });
 
   it("没有可抢单：返回空列表", async () => {
@@ -775,19 +832,24 @@ describe("/worker 入口（worker.index）", () => {
 // profileIncomplete，页面据此显示引导提示与空列表文案。种子的 worker-1
 // 资料完整（suburb + 全部 Category），worker-3 没存过资料（整行不存在）。
 describe("/worker/jobs loader：资料未填全（#1535）", () => {
-  it("资料完整（有 suburb、有 Category）：profileIncomplete false", async () => {
+  it("资料完整（有 suburb、有 Category）：profileIncomplete false，homeArea 带常驻区域（#2426）", async () => {
     const { loader, commitLogin } = await loadJobs();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
     const result = (await loader(
       jobsLoaderArgs({ Cookie: cookie }),
-    )) as { profileIncomplete: boolean };
+    )) as { profileIncomplete: boolean; homeArea: unknown };
 
     expect(result.profileIncomplete).toBe(false);
+    // 距离说明（#2426）的常驻区域：种子资料常驻 Ōtāhuhu / Auckland。
+    expect(result.homeArea).toEqual({
+      suburb: "Ōtāhuhu",
+      city: "Auckland",
+    });
   });
 
-  it("没存过资料：profileIncomplete true", async () => {
+  it("没存过资料：profileIncomplete true，homeArea null（#2426）", async () => {
     const { loader, commitLogin } = await loadJobs();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     await seedOtherWorker();
@@ -795,9 +857,10 @@ describe("/worker/jobs loader：资料未填全（#1535）", () => {
 
     const result = (await loader(
       jobsLoaderArgs({ Cookie: cookie }),
-    )) as { profileIncomplete: boolean };
+    )) as { profileIncomplete: boolean; homeArea: unknown };
 
     expect(result.profileIncomplete).toBe(true);
+    expect(result.homeArea).toBeNull();
   });
 
   it("Category 一个都没勾（categoryIds 空数组）：profileIncomplete true", async () => {

@@ -177,6 +177,14 @@ export async function loader({ request }: Route.LoaderArgs) {
     rows,
     profileIncomplete,
     sort,
+    // 距离说明（#2426）：排序切换上方注明距离按常驻区域估算，带当前
+    // 常驻区域。home_suburb 是 notNull，没有资料（undefined）就是没填；
+    // trim 后为空的串同样当没填（isWorkerProfileComplete 同一口径）。
+    // 只下发给查看者本人的页面（位置隐私数据），不写日志。
+    homeArea:
+      profile === undefined || profile.homeSuburb.trim() === ""
+        ? null
+        : { suburb: profile.homeSuburb, city: profile.homeCity },
     // 被 Ban 的提示（#2010）：只下发理由与到期（operatorId / bannedAt
     // 是 Operator 侧审计数据，不离开服务端），形状照 /worker/me（#2009），
     // expiresAt 转 ISO 供组件按界面语言格式化。被 Ban 时列表照常显示
@@ -204,9 +212,8 @@ const SORT_OPTIONS = [
 ] as const;
 
 export default function WorkerJobsPage() {
-  const { lang, rows, profileIncomplete, sort, ban } = useLoaderData<
-    typeof loader
-  >();
+  const { lang, rows, profileIncomplete, sort, ban, homeArea } =
+    useLoaderData<typeof loader>();
 
   // 实时更新（#2194，#1108 拆 4/5）：浏览器端连变化信号通道（#2192），
   // 收到信号防抖后重跑列表 loader，数据仍由本 loader 判断谁能看到什么。
@@ -224,6 +231,13 @@ export default function WorkerJobsPage() {
           {t(lang, "worker.jobs.profileIncomplete.link")}
         </Link>
       </p>
+      {/* 没有常驻区域（#2426）：距离说明没法算，提示补一句；链接沿用
+          上面那个（不另放第二个指向同一页的链接，#2426 decided）。 */}
+      {homeArea === null && (
+        <p className="mt-1">
+          {t(lang, "worker.jobs.distanceNote.noHomeArea")}
+        </p>
+      )}
     </Alert>
   ) : null;
   // 被 Ban 的暂停接单提示（#2010）：与「我的」页同一个组件（#2009），
@@ -260,6 +274,17 @@ export default function WorkerJobsPage() {
     <div className="flex flex-col gap-3">
       {banNotice}
       {hint}
+      {/* 距离说明（#2426）：排序按 suburb 中心点距离排（#1829，ADR 0009 /
+          ADR 0017），注明估算口径并带上当前常驻区域，「按距离」才有可
+          解释的依据；没有常驻区域时列表必为空（isJobVisibleToWorker 对
+          无资料返回 false）、走不到这里，提示并进上面的 hint。 */}
+      {homeArea !== null && (
+        <p data-testid="distance-note" className="text-sm text-muted-foreground">
+          {t(lang, "worker.jobs.distanceNote")
+            .split("{area}")
+            .join(`${homeArea.suburb}, ${homeArea.city}`)}
+        </p>
+      )}
       {/* 排序切换（#1829）：纯 GET 导航（链接换 ?sort=），当前项高亮 +
           aria-current，写法同 operator.jobs 的筛选条。空列表不渲染（上面
           提前返回）。切到默认项回不带参数的地址，避免两个等价 URL。 */}

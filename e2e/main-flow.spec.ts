@@ -5897,6 +5897,45 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 距离说明与详情距离（#2426，票面验收标准 3 的 375px 截图）：列表
+  // 排序切换上方注明距离按常驻地址估算并带常驻区域（worker-1 常驻
+  // Ōtāhuhu，说明文字中英都含它，按 testid 定位不挑语言），详情页地点
+  // 行下方有到取货点的大约距离；两页各截一张 375px 整页图。视口在
+  // finally 里恢复（写法照上面的 #1829 375px 用例）。
+  test("worker-1 375px：列表距离说明带常驻区域，详情页显示到取货点距离（#2426）", async () => {
+    const job = await publishE2eJob("requester-1", "E2E distance note job");
+    const page = workerPage!;
+    const original = page.viewportSize();
+    try {
+      await page.setViewportSize({ width: 375, height: 812 });
+      await page.goto("/worker/me");
+      await clickNav(page, /^Worker main navigation$/, /^Jobs$/);
+      await expect(page).toHaveURL(/\/worker\/jobs$/);
+
+      // 列表：说明可见、带常驻区域 Ōtāhuhu（en/zh 文案都含它）。
+      const note = page.getByTestId("distance-note");
+      await expect(note).toBeVisible();
+      await expect(note).toContainText("Ōtāhuhu");
+      await fullPageScreenshot(page, "test-results/worker-jobs-2426-note-375.png");
+
+      // 详情：地点行下方的到取货点距离可见（en「~3 km」、zh「约 3 km」
+      // 都含 km），单号说明一行不挑语言。
+      await page.goto(`/worker/jobs/${job.id}`);
+      const distance = page.getByTestId("job-distance");
+      await expect(distance).toBeVisible();
+      await expect(distance).toContainText("km");
+      await fullPageScreenshot(
+        page,
+        "test-results/worker-job-detail-2426-distance-375.png",
+      );
+    } finally {
+      if (original) {
+        await page.setViewportSize(original);
+      }
+      await cancelE2eJob("requester-1", job.id);
+    }
+  });
+
   // Organization 名义发布的 Job（#748，票面 Browser check）：可抢列表与
   // 详情显示 Organization 名称和它的整体评分，不显示发布的 Member。夹具
   // 造 Organization（requester-1 当 admin Member）并以 orgId 发布；这张单
