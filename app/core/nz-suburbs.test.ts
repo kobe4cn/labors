@@ -3,6 +3,8 @@ import { describe, expect, it } from "vitest";
 import {
   NZ_SUBURB_CENTROIDS,
   buildCentroidIndex,
+  listCities,
+  listSuburbsForCity,
   lookupSuburb,
   resolveSuburb,
 } from "./nz-suburbs";
@@ -271,5 +273,92 @@ describe("resolveSuburb × 恶意输入用例集（city 参数）", () => {
 
   it.each(nonStrings)("$label：一律返回 undefined，不抛错", ({ value }) => {
     expect(resolveSuburb("Ōtāhuhu", value)).toBeUndefined();
+  });
+});
+
+describe("listCities（#2459）", () => {
+  it("六个大城市依次排在最前", () => {
+    expect(listCities().slice(0, 6)).toEqual([
+      "Auckland",
+      "Wellington",
+      "Christchurch",
+      "Hamilton",
+      "Tauranga",
+      "Dunedin",
+    ]);
+  });
+
+  it("覆盖表里的全部城镇名且无重复（返回原始 LINZ 名）", () => {
+    const cities = listCities();
+    const expected = [...new Set(NZ_SUBURB_CENTROIDS.map((entry) => entry.city))];
+    expect(cities).toHaveLength(expected.length);
+    expect(new Set(cities)).toEqual(new Set(expected));
+  });
+
+  it("六个大城市之后按字母排序，且不再含大城市", () => {
+    const rest = listCities().slice(6);
+    expect(rest).toEqual([...rest].sort());
+    expect(rest).not.toContain("Auckland");
+    expect(rest).not.toContain("Dunedin");
+  });
+
+  it("返回副本：调用方乱序不影响后续调用", () => {
+    listCities().reverse();
+    expect(listCities().slice(0, 2)).toEqual(["Auckland", "Wellington"]);
+  });
+});
+
+describe("listSuburbsForCity（#2459）", () => {
+  it("Auckland：完整覆盖表里 city 为 Auckland 的 suburb，去重按字母排序，只含名称", () => {
+    const expected = [
+      ...new Set(
+        NZ_SUBURB_CENTROIDS
+          .filter((entry) => entry.city === "Auckland")
+          .map((entry) => entry.suburb),
+      ),
+    ].sort();
+    const suburbs = listSuburbsForCity("Auckland");
+    expect(suburbs).toEqual(expected);
+    expect(suburbs).toContain("Manukau City Centre");
+    // Conifer Grove 的所属城镇是 Takanini：不在 Auckland 名单里。
+    expect(suburbs).not.toContain("Conifer Grove");
+  });
+
+  it("归一化匹配：auckland / AUCKLAND / 首尾带空白同 Auckland", () => {
+    const expected = listSuburbsForCity("Auckland");
+    expect(listSuburbsForCity("auckland")).toEqual(expected);
+    expect(listSuburbsForCity("AUCKLAND")).toEqual(expected);
+    expect(listSuburbsForCity("  Auckland  ")).toEqual(expected);
+  });
+
+  it("Takanini：只含 Conifer Grove（city 字段精确匹配，不用地方政府名扩充）", () => {
+    expect(listSuburbsForCity("Takanini")).toEqual(["Conifer Grove"]);
+  });
+
+  it("表里没有的城市返回空列表", () => {
+    expect(listSuburbsForCity("Atlantis")).toEqual([]);
+  });
+
+  it("返回副本：调用方乱序不影响后续调用", () => {
+    listSuburbsForCity("Auckland").reverse();
+    expect(listSuburbsForCity("Auckland")).toEqual(
+      [
+        ...new Set(
+          NZ_SUBURB_CENTROIDS
+            .filter((entry) => entry.city === "Auckland")
+            .map((entry) => entry.suburb),
+        ),
+      ].sort(),
+    );
+  });
+});
+
+describe("listSuburbsForCity × 恶意输入用例集（city 参数）", () => {
+  it.each(allMaliciousStrings)("$label：一律返回空列表", ({ value }) => {
+    expect(listSuburbsForCity(value)).toEqual([]);
+  });
+
+  it.each(nonStrings)("$label：一律返回空列表，不抛错", ({ value }) => {
+    expect(listSuburbsForCity(value)).toEqual([]);
   });
 });

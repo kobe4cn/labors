@@ -151,6 +151,12 @@ export default [
   // 资源路由不走它，未登录 401 / 非 Worker 403 由接口自己挡（先例是上面
   // 的 requester/address-lookup）。
   route("worker/job-list-events", "routes/worker.job-list-events.ts"),
+  // Worker 资料页城区选择的城区名单接口（#2459，城区选择 1/4）：资源
+  // 路由，POST 城市返回 LINZ 城区名，没有页面组件；页面接入由 #2460 接
+  // 上。同样登记在 Worker 布局之外：布局 loader 是页面门禁，资源路由不
+  // 走它，未登录 401 / 非 Worker 403 由接口自己挡（先例是上面的
+  // worker/job-list-events 与 requester/address-lookup）。
+  route("worker/suburbs", "routes/worker.suburbs.ts"),
   layout("routes/worker.tsx", [
     route("worker/jobs", "routes/worker.jobs.tsx"),
     route("worker/jobs/:jobId", "routes/worker.jobs.$jobId.tsx"),

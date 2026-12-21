@@ -282,3 +282,59 @@ function uniqueInRegion(
   );
   return inRegion ? unique.entry : undefined;
 }
+
+/**
+ * 资料页「先选城市、再选城区」的名单接口（#2459，城区选择 1/4）：城市
+ * 只认表里的所属城镇名（LINZ major name——Petone 的城市是 Lower Hutt
+ * 不是 Wellington），城区只按 city 字段精确匹配，不用地方政府名或大区
+ * 名扩充。表是模块级只读数据，两个名单模块加载时各算一次缓存（静态
+ * 只读表，不是跨请求业务状态）。
+ */
+
+/** 资料页城市下拉固定排最前的六个大城市，其余按字母排序。 */
+const FRONT_CITIES: readonly string[] = [
+  "Auckland",
+  "Wellington",
+  "Christchurch",
+  "Hamilton",
+  "Tauranga",
+  "Dunedin",
+];
+
+const CITY_LIST: readonly string[] = (() => {
+  const cities = [...new Set(NZ_SUBURB_ROWS.map((row) => row[1]))];
+  const front = FRONT_CITIES.filter((city) => cities.includes(city));
+  const rest = cities.filter((city) => !front.includes(city)).sort();
+  return [...front, ...rest];
+})();
+
+/** 城市名单：去重，六个大城市依次排最前，其余按字母排序。返回副本。 */
+export function listCities(): string[] {
+  return [...CITY_LIST];
+}
+
+const SUBURBS_BY_CITY: ReadonlyMap<string, readonly string[]> = (() => {
+  const byCity = new Map<string, Set<string>>();
+  for (const [suburb, city] of NZ_SUBURB_ROWS) {
+    const key = normalizeSuburbName(city);
+    if (key === undefined) continue;
+    const suburbs = byCity.get(key) ?? new Set<string>();
+    suburbs.add(suburb);
+    byCity.set(key, suburbs);
+  }
+  return new Map(
+    [...byCity].map(([key, suburbs]) => [key, [...suburbs].sort()]),
+  );
+})();
+
+/**
+ * 按城市返回城区名（#2459）：city 先归一化再比较（auckland / Auckland /
+ * 首尾带空白同结果），返回原始 LINZ 规范名，去重后按字母排序，只含
+ * 名称、不带坐标。非法输入（非字符串、空串、控制字符等）按普通打错字
+ * 处理，一律返回空列表，不泄露校验细节。返回副本。
+ */
+export function listSuburbsForCity(city: unknown): string[] {
+  const key = normalizeSuburbName(city);
+  if (key === undefined) return [];
+  return [...(SUBURBS_BY_CITY.get(key) ?? [])];
+}
