@@ -3,7 +3,11 @@
 export default {
   // Language switcher
   "common.switcher.lang": "Language",
+  // 只用于 noscript 退路（#2440）
   "common.switcher.submit": "Switch",
+  // 选项显示语言自身的名称，不随界面语言翻译（#2440）
+  "common.switcher.option.en": "English",
+  "common.switcher.option.zh-CN": "中文",
   "common.lang.en": "English",
   "common.lang.zh-CN": "简体中文",
   // Punctuation（标点也走字典，避免英文界面出现全角符号）

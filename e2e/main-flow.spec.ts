@@ -570,13 +570,19 @@ test.describe.serial("主链路", () => {
     ).toHaveAttribute("href", "/login");
     // 模板的 React Router 宣传块已随 app/welcome/ 删除。
     await expect(page.getByText("React Router")).toHaveCount(0);
-    // 语言切换只有两个选项：English 和简体中文（#584）。
+    // 语言切换只有两个选项，选项显示语言自身的名称，不随界面语言翻译（#584、#2440）。
     const langSelect = page.getByLabel("Language");
     await expect(langSelect.locator("option")).toHaveCount(2);
     await expect(langSelect.locator("option")).toHaveText([
       "English",
-      "简体中文",
+      "中文",
     ]);
+    // 选中即切换（#2440）：水合后的页面上没有可见的「切换」按钮。noscript
+    // 里的退路在启用 JS 的浏览器里是纯文本，角色查询找不到它；若水合失败
+    // React 把 noscript 子树客户端渲染出来，这里就会变红。
+    await expect(
+      page.getByRole("button", { name: /Switch|切换/ }),
+    ).toHaveCount(0);
 
     await switchLang(page, "zh-CN", "/");
     await expect(page.getByRole("heading", { level: 1 })).toHaveText(
@@ -594,7 +600,7 @@ test.describe.serial("主链路", () => {
 
   // #1717：公开法务页 /privacy、/terms 未登录可访问，正文来自 app/legal，
   // draft 时顶部有「待律师定稿」标记。排在 Requester 登录之前（此刻没有会话）；
-  // 用页顶的语言切换（下拉 + Switch）切中文，断言完切回英文。
+  // 用页顶的语言切换（选中即切换，#2440）切中文，断言完切回英文。
   test("法务页：未登录打开 /privacy 与 /terms，200、待定稿标记，语言切换生效（#1717）", async () => {
     const page = requesterPage!;
     const privacy = await page.goto("/privacy");
@@ -612,7 +618,6 @@ test.describe.serial("主链路", () => {
     }
 
     await page.getByLabel("Language").selectOption("zh-CN");
-    await page.getByRole("button", { name: "Switch" }).click();
     await expect(page.getByRole("heading", { level: 1 })).toHaveText(
       "隐私政策",
     );
@@ -665,7 +670,6 @@ test.describe.serial("主链路", () => {
     ).toHaveAttribute("href", "/terms");
 
     await page.getByLabel("Language").selectOption("zh-CN");
-    await page.getByRole("button", { name: "Switch" }).click();
     await expect(page.getByRole("heading", { level: 1 })).toHaveText(
       "隐私政策",
     );
@@ -689,8 +693,8 @@ test.describe.serial("主链路", () => {
   test("账号页：未登录没有 Account 入口，直接访问跳登录页（#1030）", async () => {
     const page = requesterPage!;
     await page.goto("/");
-    // 语言切换条本身在（Switch 按钮可见），再断言没有 Account 链接。
-    await expect(page.getByRole("button", { name: "Switch" })).toBeVisible();
+    // 语言切换条本身在（带 aria-label 的下拉可见，#2440），再断言没有 Account 链接。
+    await expect(page.getByLabel("Language")).toBeVisible();
     await expect(page.getByRole("link", { name: "Account" })).toHaveCount(0);
 
     await page.goto("/account");
@@ -943,14 +947,14 @@ test.describe.serial("主链路", () => {
   // 语言下拉跟上 root loader 返回的 lang（#1208）：下拉是非受控 select，
   // defaultValue 只在挂载时取一次。同一个文档里 root loader 重新校验出另一种
   // 语言时（zh-CN 用户在新浏览器登录、或提交任意表单之后），文案和
-  // <html lang> 都换了，下拉却停在挂载时的值，一点「切换」就退回旧语言。
-  // 复现要点有两个：root 不重挂载（打标记证明全程是同一个文档）；lang 的
-  // 变化不经过下拉自己的表单（直接改 users.lang）。触发重新校验用提交账号页
-  // 的表单（姓名留空，不改数据）：action 之后所有 loader 都重验证；只换路径
-  // 的 <Link>（下面点 Account 进账号页那一下）不会重验证 root loader。
+  // <html lang> 都换了，下拉却停在挂载时的值（select 按 lang 重挂载修掉，
+  // #2440）。复现要点有两个：root 不重挂载（打标记证明全程是同一个文档）；
+  // lang 的变化不经过下拉自己的表单（直接改 users.lang）。触发重新校验用
+  // 提交账号页的表单（姓名留空，不改数据）：action 之后所有 loader 都重验证；
+  // 只换路径的 <Link>（下面点 Account 进账号页那一下）不会重验证 root loader。
   // 沿用前面用例留下的登录态（发码有 60 秒限频，同一账号不重复登录），所以
   // 单独跑要带上登录用例：npm run e2e -- -g "Requester 登录|1208"。
-  test("语言下拉跟得上 users.lang：客户端提交后与 html lang 一致，未提交前可改，点「切换」写回偏好（#1208）", async () => {
+  test("语言下拉跟得上 users.lang：客户端提交后与 html lang 一致，选中即切换写回偏好（#1208、#2440）", async () => {
     const page = requesterPage!;
     // 下拉在 root 的语言切换条上，全页只有一个 #lang。
     const langSelect = page.locator("#lang");
@@ -987,19 +991,15 @@ test.describe.serial("主链路", () => {
       await saveButton.click();
       await saving;
 
-      // 页面已是中文（切换条的标签也换了），下拉跟着是 zh-CN（验收标准 1）。
+      // 页面已是中文（切换条的 aria-label 也换了），下拉跟着是 zh-CN（验收标准 1）。
       await expect(html).toHaveAttribute("lang", "zh-CN");
       expect(await sameDocument()).toBe(true);
-      await expect(page.locator('label[for="lang"]')).toHaveText("语言");
+      await expect(langSelect).toHaveAttribute("aria-label", "语言");
       await expect(langSelect).toHaveValue("zh-CN");
 
-      // 选了别的语言、还没点「切换」：下拉显示所选值，页面语言不变（验收标准 2）。
+      // 选中即切换（#2440）：选 en 立即提交，不用点「切换」——偏好写回
+      // users.lang，跳回原页 /account，页面回到英文，全程还是同一个文档。
       await langSelect.selectOption("en");
-      await expect(langSelect).toHaveValue("en");
-      await expect(html).toHaveAttribute("lang", "zh-CN");
-
-      // 点「切换」：偏好写回 users.lang，跳回原页 /account，页面回到英文。
-      await page.getByRole("button", { name: "切换", exact: true }).click();
       await expect(html).toHaveAttribute("lang", "en");
       await expect(page).toHaveURL(/\/account$/);
       await expect(langSelect).toHaveValue("en");
@@ -5178,7 +5178,7 @@ test.describe.serial("主链路", () => {
     // zh-CN；本票断言的是英文 403 文案，先走真实的 /lang action 切回英文
     //（support/lang 的原生表单提交）。
     await switchLang(page, "en");
-    await expect(page.getByText("Language", { exact: true })).toBeVisible();
+    await expect(page.getByLabel("Language")).toBeVisible();
 
     const response = await page.goto("/requester/jobs");
     expect(response?.status()).toBe(403);
