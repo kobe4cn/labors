@@ -649,6 +649,42 @@ describe("AWS 短信：开发和生产都要求 3 个必填项，origination 可
   );
 });
 
+// #2470：SMS_ALLOWLIST（短信白名单）只给开发和验收用，生产配了任何非空
+// 值都拒绝启动（同 Q1 的 PAYMENT_GATEWAY，方向相反的规则：设了就违规）。
+// 非生产配置是它的本意，放行；空串、只有空白按「没配」算（configured()），
+// 生产也放行。
+describe("生产环境拒绝设置短信白名单 SMS_ALLOWLIST（#2470）", () => {
+  const SMS_ALLOWLIST_MESSAGE =
+    "生产环境不允许设置 SMS_ALLOWLIST：短信白名单是开发和验收用的开关" +
+    "（名单外号码不发短信），设了任何非空值都拒绝启动。";
+
+  it.each([
+    ["一个号码", "+64210000001"],
+    ["多个号码", "+64210000001,0210000002"],
+    ["非法值", "not-a-phone"],
+    ["前后带空白", " +64210000001 "],
+  ])("生产 + SMS_ALLOWLIST（%s）：拒绝，报错只点名变量、不回显值", (_label, value) => {
+    const verdict = evaluate(true, productionEnv({ SMS_ALLOWLIST: value }));
+
+    expect(verdict).toEqual({ ok: false, errors: [SMS_ALLOWLIST_MESSAGE] });
+    expect(JSON.stringify(verdict)).not.toContain(value);
+  });
+
+  it("非生产 + SMS_ALLOWLIST 配了：放行（白名单本来就在开发和验收用）", () => {
+    expect(
+      evaluate(false, developmentEnv({ SMS_ALLOWLIST: "+64210000001" })),
+    ).toEqual(OK);
+  });
+
+  it.each([
+    ["没配", undefined],
+    ["空串", ""],
+    ["只有空白", " \t "],
+  ])("生产 + SMS_ALLOWLIST %s：放行（按没配算）", (_label, value) => {
+    expect(evaluate(true, productionEnv({ SMS_ALLOWLIST: value }))).toEqual(OK);
+  });
+});
+
 // #1360（#1302 的 D3，ADR 0016）：地址补全的 2 个凭据开发和生产是同一条
 // 规则，缺任何一个都拒绝启动——没有「全不配就关闭补全」的退路，发布页
 // 的补全恒开启。不设 skipWhen：PAYMENT_GATEWAY=fake 只和支付有关。

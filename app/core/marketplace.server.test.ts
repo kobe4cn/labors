@@ -264,12 +264,14 @@ afterEach(() => {
 // 用例默认就配好 3 个假值（可选的 origination 留空串），要测缺配置的用例
 // 再调 stubMissingSmsEnv()。4 个变量都要 stub 成非 undefined：留 undefined
 // 的话 getServerSmsSender 会从宿主机 .env 读进值，结果取决于开发者本地
-// 的 .env。
+// 的 .env。SMS_ALLOWLIST 同理给空串（#2470：非生产时它为 undefined 也会
+// 读 .env）。
 function stubFakeSmsEnv(): void {
   vi.stubEnv("AWS_SMS_REGION", "ap-southeast-2");
   vi.stubEnv("AWS_SMS_ACCESS_KEY_ID", "test-key");
   vi.stubEnv("AWS_SMS_SECRET_ACCESS_KEY", "test-secret");
   vi.stubEnv("AWS_SMS_ORIGINATION_IDENTITY", "");
+  vi.stubEnv("SMS_ALLOWLIST", "");
 }
 
 /** 全不配（4 个变量都是空串）：给测「缺配置」的用例用。 */
@@ -277,6 +279,7 @@ function stubMissingSmsEnv(): void {
   for (const name of SMS_ENV_VARS) {
     vi.stubEnv(name, "");
   }
+  vi.stubEnv("SMS_ALLOWLIST", "");
 }
 
 /**

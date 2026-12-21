@@ -176,6 +176,13 @@ const EXEMPT: {
     evidenceIn: ["vite.config.ts", "playwright.config.ts"],
   },
   {
+    pattern: "SMS_ALLOWLIST",
+    prefix: false,
+    reason:
+      "开发和验收专用的短信白名单（#2470，名单外号码不发短信），只在非生产生效；生产设了它由启动判定拒绝、模板不设行。运行时是 process.env[SMS_ALLOWLIST_ENV_VAR] 动态读取，扫描看不到字面量",
+    evidenceIn: ["app/config/external-services.ts"],
+  },
+  {
     pattern: "CI",
     prefix: false,
     reason: "仓库代码不读，由 CI 平台自行注入；列在这里说明它不是上线配置",
