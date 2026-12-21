@@ -958,6 +958,53 @@ describe("/requester/jobs/new 渲染：送达地址联想补全（#1834）", () 
   });
 });
 
+// #2450：取货 / 送达两个街道框的输入说明（告诉 Requester 填「门牌号 +
+// 街道名」并从列表选，不支持商家名称），中英齐全并经 aria-describedby
+// 关联到输入框。断言落在 describedby 指向的元素上（#1101），不在整段
+// HTML 里搜字；无错误时 describedby 只指向帮助段落，可以整串相等。
+describe("/requester/jobs/new 渲染：街道框输入说明（#2450）", () => {
+  const EN_STREET_HELP =
+    "Type the street number and name, e.g. 120 Great South Road, then pick from the list. Business names aren't supported.";
+  const ZH_STREET_HELP =
+    "输入门牌号和街道名，例如 120 Great South Road，然后从列表中选择。不支持商家名称。";
+
+  it("en：取货街道框的帮助文案经 aria-describedby 完整关联", () => {
+    const html = renderNewJob(true, "en", { errors: {} });
+
+    expect(
+      unescapeEntities(descriptionByLabel(html, "Street address") ?? ""),
+    ).toBe(EN_STREET_HELP);
+  });
+
+  it("zh-CN：取货街道框的帮助文案是中文", () => {
+    const html = renderNewJob(true, "zh-CN", { errors: {} });
+
+    expect(descriptionByLabel(html, "街道地址")).toBe(ZH_STREET_HELP);
+  });
+
+  it("选 Delivery（en）：送达街道框带同样的帮助文案", () => {
+    const html = renderNewJob(true, "en", {
+      errors: {},
+      values: { categoryId: "delivery" },
+    });
+
+    expect(
+      unescapeEntities(
+        descriptionByLabel(html, "Drop-off street address") ?? "",
+      ),
+    ).toBe(EN_STREET_HELP);
+  });
+
+  it("选 Delivery（zh-CN）：送达街道框带中文帮助文案", () => {
+    const html = renderNewJob(true, "zh-CN", {
+      errors: {},
+      values: { categoryId: "delivery" },
+    });
+
+    expect(descriptionByLabel(html, "送达街道地址")).toBe(ZH_STREET_HELP);
+  });
+});
+
 // #383：所需 Equipment 多选。四个复选框按 EQUIPMENT_IDS 渲染、显示名走
 // common 字典（Worker 设置页之后共用）；400 的勾选值经单独的
 // requiredEquipment 通道回显；确认步骤把勾选值渲染成 hidden 字段。

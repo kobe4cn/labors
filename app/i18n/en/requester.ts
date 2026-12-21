@@ -78,6 +78,10 @@ export default {
   // 送达候选列表的 aria-label（#1834）：不能含 Address suggestions——
   // Playwright 的 name 按子串匹配，含了会让取货列表的选择器撞上两个。
   "requester.postJob.address.dropoffSuggestionsLabel": "Drop-off suggestions",
+  // 街道框输入说明（#2450）：取货 / 送达共用；文案不能含 Address
+  // suggestions，理由同上。
+  "requester.postJob.address.streetHelp":
+    "Type the street number and name, e.g. 120 Great South Road, then pick from the list. Business names aren't supported.",
   // 送货字段（#598）：送达地址四字段的 label 与取货地址区分（watch-out：
   // 同名会让按 label 文本找元素的断言撞车）。
   "requester.postJob.field.dropoffStreet": "Drop-off street address",
