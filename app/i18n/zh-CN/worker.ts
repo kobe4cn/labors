@@ -97,6 +97,9 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // 签到未开放时的提示（#1619，GLOSSARY「Check-in」）：{time} 由调用方
   // 替换（t 不支持插值，写法同 workerOpenPhase.opensInMinutes 的 {minutes}）。
   "worker.assignment.checkIn.opensAt": "可在 {time} 后签到",
+  // 签到未开放时 Alert 的正文（#2425）：解释为什么现在不能拍照、签到。
+  "worker.assignment.checkIn.notOpenReason":
+    "签到在时间窗口开始前 1 小时开放，届时才能拍开工照片并签到。",
   "worker.assignment.evidence.title": "提交完工凭证",
   "worker.assignment.evidence.photoLabel": "完工照片",
   // 完工最少张数的提交前提示（#2419）：{n} 由调用方按 Category 快照的
@@ -188,6 +191,9 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.pickUp.submit": "取货",
   // 取货未开放时的提示（#1619）：{time} 由调用方替换，写法同 checkIn.opensAt。
   "worker.assignment.pickUp.opensAt": "可在 {time} 后取货",
+  // 取货未开放时 Alert 的正文（#2425）：写法同 checkIn.notOpenReason。
+  "worker.assignment.pickUp.notOpenReason":
+    "取货在时间窗口开始前 1 小时开放，届时才能拍取货照片并取货。",
   "worker.assignment.pickUp.photoLabel": "取货照片",
   "worker.assignment.pickupPhoto.title": "取货照片",
   "worker.assignment.pickedUpAt": "取货时间",

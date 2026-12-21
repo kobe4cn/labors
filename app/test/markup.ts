@@ -45,6 +45,20 @@ export function buttonTagsByName(html: string, name: string): string[] {
   return tags;
 }
 
+/** name 属性等于 name 的 <input> 开标签（input 自闭合、没有可访问名文字，
+ *  按 name 属性而不是文字找）：调用方从开标签里断言 type、disabled、
+ *  required 等属性。调用方先断言列表恰好一个，否定断言才有定位；name
+ *  里不要写会被 HTML 转义的字符（& < > " '），同 linkHrefsByName。 */
+export function inputTagsByName(html: string, name: string): string[] {
+  const tags: string[] = [];
+  for (const match of html.matchAll(/<input\b([^>]*?)\/?>/g)) {
+    if (new RegExp(`name="${name}"`).test(match[1]!)) {
+      tags.push(match[0]);
+    }
+  }
+  return tags;
+}
+
 /** 代替 Playwright 的 getByRole("heading", { level, name })：返回文字等于
  *  name 的 <h{level}> 整段标记（开标签到 </h{level}>）。level 限定标题级别
  *  （页标题 h1、分组小节 h2 不会混）；可访问名的算法与限制同
