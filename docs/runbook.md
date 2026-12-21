@@ -272,9 +272,12 @@ Worker 抢单列表页通过 `/worker/job-list-events`（SSE）接收「有变�
 - **断线与退出**：LISTEN 断开后每 5 秒重连一次，重连成功给本实例所有
   SSE 连接补发一次变化信号（日志 `[pg-listen] job_opened 断线重连成功，
   补发一次变化信号`）；首连失败记一条 `[pg-listen] job_opened 连接失
-  败，稍后重试：…`，SSE 连接照常保持。实例收到 SIGTERM / SIGINT（ECS 滚
-  动更新）时主动关闭所有 SSE 连接和 LISTEN，浏览器自动重连到别的实例并
-  重新加载列表，不用等 ECS 的 stopTimeout 强杀。
+  败，稍后重试：…`，SSE 连接照常保持。滚动部署 / 缩容时 ECS 先把旧任务
+  从 target group 摘下，ALB 最多等 `deregistration_delay`（60 秒，
+  #2469）就掐断仍开着的 SSE，然后才发 SIGTERM，应用再关掉残留的 SSE
+  和 LISTEN（#2193）——收尾是同步的，远在 Fargate stopTimeout（默认
+  30 秒）到点之前完成。Worker 侧的预期表现：SSE 断开、自动重连到新任
+  务、重连成功补刷新一次列表，不会漏单。
 - **怎么确认生产构建下信号能及时送达**：`npm run smoke:prod`（带
   `DATABASE_URL`）的 `[12/12]` 一步用 Worker 会话连上接口、发一条
   `NOTIFY`，3 秒内读不到 `data: changed` 就失败——多半是 compression 或
