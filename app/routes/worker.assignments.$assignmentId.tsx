@@ -77,6 +77,7 @@ import {
 } from "../core/variation";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
+import { DEFAULT_MIN_PHOTOS } from "../core/photo-limits";
 import { warrantyEndsAt } from "../core/warranty";
 import {
   MAX_CLAIM_DESCRIPTION_LENGTH,
@@ -92,6 +93,7 @@ import { t, type Lang } from "../i18n";
 import {
   formatCheckInOpensAt,
   formatDateTime,
+  formatDayKey,
   formatTimeWindow,
 } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
@@ -287,10 +289,18 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // （#1279，没有时不放键）；定位（如有）经 geoFixData 串行化。
   // 质保到期日（#329）同样在服务端算好：只在已验收（accepted）时下发，
   // 天数取自 Job 发布时的 Category 快照，无质保时为 null（页面不显示）。
-  const warrantyEndDate =
+  // #2419 起按阅读者语言本地化（与 Requester 端同一 formatDayKey），
+  // 不再下发原始 dayKey。
+  const warrantyEndsOn =
     assignment.status === "accepted" && assignment.acceptedAt !== undefined
       ? warrantyEndsAt(assignment.acceptedAt, job.category?.warrantyDays)
       : null;
+  const warrantyEndDate =
+    warrantyEndsOn === null ? null : formatDayKey(warrantyEndsOn, lang);
+  // 完工凭据的最少张数（#2419）：与服务端校验同一个来源——Job 发布时的
+  // Category 快照（Core 的 submitCompletionEvidence 用同一个表达式，
+  // #405），旧 Job 没有快照回落 DEFAULT_MIN_PHOTOS。
+  const minPhotos = job.category?.minPhotos ?? DEFAULT_MIN_PHOTOS;
   // 可评状态（#849）：accepted，或 disputed 且 Dispute 已结案——判定复用
   // Core 的 isRatable，路由不另写口径。进过 Dispute（disputedAt 有值）就
   // 读一次记录（get 返回 Promise，必须 await），评分判定与下面的裁决视图
@@ -554,6 +564,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
           },
     lastRejection,
     warrantyEndDate,
+    minPhotos,
     myRating,
     canRate,
     canRaiseDispute,
@@ -1504,7 +1515,7 @@ function WarrantyClaimsCard({
 }
 
 export default function WorkerAssignmentPage() {
-  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, warrantyClaims, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, approvedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, pickupMapUrl, dropoffMapUrl, cargoSize, cargoWeightKg, pickedUpAt, assignmentId, canCheckIn, checkInOpensAtText, checkInTarget, evidenceTarget } =
+  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, minPhotos, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, warrantyClaims, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, approvedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, pickupMapUrl, dropoffMapUrl, cargoSize, cargoWeightKg, pickedUpAt, assignmentId, canCheckIn, checkInOpensAtText, checkInTarget, evidenceTarget } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const submit = useSubmit();
@@ -1564,12 +1575,31 @@ export default function WorkerAssignmentPage() {
   const showCheckInHint = !canCheckIn || checkInTooEarlyOpensAtText !== null;
 
   // 字段错误文案：错误码是固定集合，字典 key 直接拼（同发布页的写法）。
-  const photoError =
+  // tooFew 的文案带本类别最少张数（#2419）：{n} 在这里按 loader 下发的
+  // minPhotos 替换（t 不支持插值，写法同 checkInOpensAtHint）——取值来
+  // 自 Category 快照，不是提交值。UI 上只有完工表单真能收到 tooFew
+  // （签到表单 0 张被浏览器 required 挡下，Core 只在伪造请求时才拒）。
+  const photoFieldError =
     fieldErrors !== undefined &&
     "photo" in fieldErrors &&
     fieldErrors.photo !== undefined
-      ? t(lang, `worker.assignment.error.photo.${fieldErrors.photo}`)
+      ? fieldErrors.photo
       : undefined;
+  let photoError: string | undefined;
+  if (photoFieldError === undefined) {
+    photoError = undefined;
+  } else {
+    const text = t(lang, `worker.assignment.error.photo.${photoFieldError}`);
+    photoError =
+      photoFieldError === "tooFew"
+        ? text.split("{n}").join(String(minPhotos))
+        : text;
+  }
+  // 完工凭据区的最少张数提示（#2419）：N 与服务端校验同源（loader 下发
+  // 的 minPhotos），提交前就告诉 Worker 要拍几张。
+  const evidenceMinPhotosHint = t(lang, "worker.assignment.evidence.minPhotos")
+    .split("{n}")
+    .join(String(minPhotos));
   const noteError =
     fieldErrors !== undefined &&
     "note" in fieldErrors &&
@@ -2110,6 +2140,7 @@ export default function WorkerAssignmentPage() {
             >
               <Field
                 label={t(lang, "worker.assignment.evidence.photoLabel")}
+                help={evidenceMinPhotosHint}
                 error={photoError}
               >
                 {(control) => (

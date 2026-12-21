@@ -48,6 +48,24 @@
     outline-offset: 2px;
   }
 
+  /*
+   * 原生日期 / 时间框（#2423）：iOS 自带固有最小宽度，375px 下会撑出
+   * 父容器。appearance-none 收掉（min-width 也由 field.tsx CONTROL_CLASS
+   * 的 min-w-0 兜一层），::-webkit-date-and-time-value 按起点对齐——
+   * 不去掉的话 iOS 上文字居中、收窄后错位。只挑 date / time：
+   * checkbox、file 的原生样式不动。
+   */
+  input[type="date"],
+  input[type="time"] {
+    appearance: none;
+    min-width: 0;
+  }
+
+  input[type="date"]::-webkit-date-and-time-value,
+  input[type="time"]::-webkit-date-and-time-value {
+    text-align: start;
+  }
+
   @media (prefers-reduced-motion: reduce) {
     *,
     *::before,

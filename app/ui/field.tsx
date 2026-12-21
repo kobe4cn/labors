@@ -8,9 +8,12 @@ import { useId } from "react";
 import { ChevronDown } from "./icons";
 
 // 表单控件共用的底子：44px 触控高度、8px 圆角、input 描边、card 底。
+// 字号 text-base（16px）、sm: 起回落 text-sm：iOS Safari 对 <16px 的输入框
+// 聚焦时自动放大页面、输完缩不回去，所以手机宽度必须 16px（#2423）；
+// min-w-0 / max-w-full 让控件在并排网格里能收缩、不撑出容器。
 // MoneyInput（./money-input）也复用这一串，避免两处各写一份。
 export const CONTROL_CLASS =
-  "w-full min-h-11 rounded-control border border-input bg-card px-3 text-sm text-foreground";
+  "w-full min-h-11 min-w-0 max-w-full rounded-control border border-input bg-card px-3 text-base sm:text-sm text-foreground";
 
 /** Field 经 render prop 交给调用方铺到控件上的关联属性。 */
 export type FieldControlProps = {
@@ -41,7 +44,9 @@ export function Field({
     [helpId, errorId].filter(Boolean).join(" ") || undefined;
 
   return (
-    <div>
+    // min-w-0：Field 是并排网格（日期 / 时间一行、地址行）的格子，默认
+    // min-width:auto 会被日期时间框的固有宽度撑开、挤破卡片（#2423）。
+    <div className="min-w-0">
       <label
         htmlFor={id}
         className={`mb-1.5 block text-sm font-medium ${disabled ? "text-muted-foreground" : ""}`}
