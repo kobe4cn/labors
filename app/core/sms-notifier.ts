@@ -6,6 +6,7 @@
 // 免打扰时段内直接丢弃，不排队、不起定时器补发（多实例部署，安全与部署约定）。
 import type { Lang } from "../i18n";
 import { isInQuietHours } from "./quiet-hours";
+import { smsFailureLabel } from "./sms-failure-label";
 import type {
   Clock,
   Notification,
@@ -105,14 +106,16 @@ export class SmsNotifier implements Notifier {
       }
       await this.deps.sms.sendSms(user.phone, message);
     } catch (error) {
-      // 日志只写错误类型，不打 error.message、不打手机号：短信渠道的
-      // 错误文本常带收件号码（写法对齐 marketplace/shared.ts 的口径）。
-      const errorName = error instanceof Error ? error.name : typeof error;
+      // 日志只写错误名和 AWS Reason 枚举（smsFailureLabel），不打
+      // error.message、不打手机号：短信渠道的错误文本常带收件号码
+      //（写法对齐 marketplace/shared.ts 的口径）。
       const target =
         event.kind === "newJobAvailable"
           ? `job ${event.jobId}`
           : `assignment ${event.assignmentId}`;
-      console.error(`${event.kind} sms failed for ${target}: ${errorName}`);
+      console.error(
+        `${event.kind} sms failed for ${target}: ${smsFailureLabel(error)}`,
+      );
     }
   }
 

@@ -3,6 +3,7 @@ import {
   SendTextMessageCommand,
 } from "@aws-sdk/client-pinpoint-sms-voice-v2";
 
+import { SMS_FAILURE_REASON_PATTERN } from "../core/sms-failure-label";
 import type { SmsSender } from "../core/ports";
 
 /**
@@ -60,20 +61,36 @@ export function createAwsSmsClient(
 }
 
 /**
- * AWS 短信发送失败：只带 SDK 错误的 name 和 HTTP 状态码，不带原
- * message 和 cause——app/entry.server.tsx 的 handleError 会原样打印
- * 非 Drizzle 错误的 message 和 stack，而 SDK 的错误信息可能回显
- * 手机号或短信内容（验证码）。
+ * AWS 短信发送失败：只带 SDK 错误的 name、HTTP 状态码和 Reason 枚举，
+ * 不带原 message 和 cause——app/entry.server.tsx 的 handleError 会
+ * 原样打印非 Drizzle 错误的 message 和 stack，而 SDK 的错误信息可能
+ * 回显手机号或短信内容（验证码）。Reason 是 AWS 定义的固定枚举（沙盒
+ * 未验证号码、月度花费上限等），由 toSmsSendError 过正则后才传入。
  */
+function describeFailure(
+  sdkErrorName: string,
+  httpStatusCode?: number,
+  reason?: string,
+): string {
+  const details: string[] = [];
+  if (httpStatusCode !== undefined) {
+    details.push(`HTTP ${httpStatusCode}`);
+  }
+  if (reason !== undefined) {
+    details.push(reason);
+  }
+  return details.length === 0
+    ? `AWS 短信发送失败：${sdkErrorName}`
+    : `AWS 短信发送失败：${sdkErrorName}（${details.join("，")}）`;
+}
+
 export class SmsSendError extends Error {
   constructor(
     readonly sdkErrorName: string,
     readonly httpStatusCode?: number,
+    readonly reason?: string,
   ) {
-    super(
-      `AWS 短信发送失败：${sdkErrorName}` +
-        (httpStatusCode === undefined ? "" : `（HTTP ${httpStatusCode}）`),
-    );
+    super(describeFailure(sdkErrorName, httpStatusCode, reason));
     this.name = "SmsSendError";
   }
 }
@@ -111,10 +128,15 @@ export class AwsSmsSender implements SmsSender {
   }
 }
 
-/** 从未知形状的 SDK 错误里只提取 name 和 $metadata.httpStatusCode。 */
+/**
+ * 从未知形状的 SDK 错误里只提取 name、$metadata.httpStatusCode 和
+ * Reason。Reason 通过 SMS_FAILURE_REASON_PATTERN 才带上；message、
+ * ResourceId、Fields[].Message 等字段可能回显号码或验证码，一律不读。
+ */
 function toSmsSendError(err: unknown): SmsSendError {
   let sdkErrorName = "UnknownError";
   let httpStatusCode: number | undefined;
+  let reason: string | undefined;
   if (typeof err === "object" && err !== null) {
     const name: unknown = (err as { name?: unknown }).name;
     if (typeof name === "string" && name !== "") {
@@ -129,6 +151,13 @@ function toSmsSendError(err: unknown): SmsSendError {
         httpStatusCode = status;
       }
     }
+    const reasonValue: unknown = (err as { Reason?: unknown }).Reason;
+    if (
+      typeof reasonValue === "string" &&
+      SMS_FAILURE_REASON_PATTERN.test(reasonValue)
+    ) {
+      reason = reasonValue;
+    }
   }
-  return new SmsSendError(sdkErrorName, httpStatusCode);
+  return new SmsSendError(sdkErrorName, httpStatusCode, reason);
 }

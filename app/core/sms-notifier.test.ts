@@ -876,6 +876,51 @@ describe("SmsNotifier（#647）", () => {
       expect(logged).not.toContain(PHONE);
     });
 
+    it("sendSms 抛带 AWS Reason 的 SmsSendError：日志带上 Reason 枚举，仍不写手机号和 message", async () => {
+      const h = make();
+      await h.repo.createUser({
+        id: "worker-1",
+        phone: PHONE,
+        role: "worker",
+      });
+      const error = vi
+        .spyOn(console, "error")
+        .mockImplementation(() => {});
+      // core 不能 import 适配器：按 name 伪造同形状的错误（helper 按
+      // name 判定）。message 里故意放手机号，断言日志没把它带出去。
+      const sms: SmsSender = {
+        sendSms: async () => {
+          throw Object.assign(
+            new Error(`ConflictException ${PHONE} code 123456`),
+            {
+              name: "SmsSendError",
+              reason: "MONTHLY_SPEND_LIMIT_REACHED_FOR_TEXT",
+            },
+          );
+        },
+      };
+      const notifier = new SmsNotifier({
+        inner: h.inner,
+        sms,
+        users: h.repo,
+        clock: h.clock,
+      });
+
+      await expect(
+        notifier.publish("worker-1", { kind: "newJobAvailable", jobId: "job-1" }),
+      ).resolves.toBeUndefined();
+
+      expect(h.inner.items.map((n) => n.event)).toEqual([
+        { kind: "newJobAvailable", jobId: "job-1" },
+      ]);
+      expect(error).toHaveBeenCalledTimes(1);
+      expect(error.mock.calls[0]).toEqual([
+        "newJobAvailable sms failed for job job-1: SmsSendError (MONTHLY_SPEND_LIMIT_REACHED_FOR_TEXT)",
+      ]);
+      const logged = JSON.stringify(error.mock.calls);
+      expect(logged).not.toContain(PHONE);
+    });
+
     it("evidenceRejected 手机号为空 / 用户不存在：跳过短信，publish 不抛错，站内通知仍写入", async () => {
       const h = make();
       await h.repo.createUser({
