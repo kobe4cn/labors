@@ -164,6 +164,8 @@ describe("AwsSmsSender", () => {
     expect(smsError.message).toBe(
       "AWS 短信发送失败：ConflictException（MONTHLY_SPEND_LIMIT_REACHED_FOR_TEXT）",
     );
+    expect(smsError.message).not.toContain(phone);
+    expect(smsError.message).not.toContain(message);
   });
 
   it.each([
