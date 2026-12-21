@@ -56,11 +56,13 @@ vi.mock("../db/repository.server", async () => {
 
 // 4 个变量都要 stub 成非 undefined：留 undefined 的话 getServerSmsSender
 // 会从宿主机 .env 读进值（设成 ""，空字符串按「没配」处理；origination
-// 可选，空串就是「没配」）。
+// 可选，空串就是「没配」）。SMS_ALLOWLIST 同理（#2470：非生产时它为
+// undefined 也会读 .env）。
 function stubEmptySmsEnv(): void {
   for (const name of SMS_ENV_VARS) {
     vi.stubEnv(name, "");
   }
+  vi.stubEnv("SMS_ALLOWLIST", "");
 }
 
 /** 3 个必填项给假值；origination 保持空串（可选，按没配处理）。 */

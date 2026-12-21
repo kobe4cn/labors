@@ -1,7 +1,11 @@
 import { existsSync } from "node:fs";
 
-import { SMS_REQUIRED_ENV_VARS } from "../config/external-services";
+import {
+  SMS_ALLOWLIST_ENV_VAR,
+  SMS_REQUIRED_ENV_VARS,
+} from "../config/external-services";
 import type { SmsSender } from "../core/ports";
+import { isProduction } from "../env.server";
 import { AwsSmsSender, createAwsSmsClient } from "./aws-sms-sender";
 import { AllowlistSmsSender, smsAllowlistFromEnv } from "./sms-allowlist";
 
@@ -48,11 +52,15 @@ export function getServerSmsSender(): SmsSender {
   // Vite dev 不把非 VITE_ 前缀的变量放进 process.env，本地开发从 .env 读
   //（写法同 photo-store.server.ts）。只看 3 个必填项、只在 undefined 时读：
   // origination 平时就不配，不能因为它去读 .env；测试把值 stub 成 "" 时
-  // 不能被本地 .env 覆盖。
-  if (
-    SMS_REQUIRED_ENV_VARS.some((name) => process.env[name] === undefined) &&
-    existsSync(".env")
-  ) {
+  // 不能被本地 .env 覆盖。非生产时 SMS_ALLOWLIST 为 undefined 也要读
+  //（#2470）：AWS 变量在 shell 里 export、名单只写在 .env 时，不读的话
+  // 名单悄悄失效、照常发给任意号码。loadEnvFile 不覆盖已有的键。
+  const missingRequired = SMS_REQUIRED_ENV_VARS.some(
+    (name) => process.env[name] === undefined,
+  );
+  const missingAllowlist =
+    !isProduction() && process.env[SMS_ALLOWLIST_ENV_VAR] === undefined;
+  if ((missingRequired || missingAllowlist) && existsSync(".env")) {
     process.loadEnvFile(".env");
   }
   const region = trimSmsEnv("AWS_SMS_REGION");

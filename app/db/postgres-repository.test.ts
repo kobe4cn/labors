@@ -8122,11 +8122,13 @@ describePg("服务端 Marketplace 组装的 Job 过期接线（#393）", () => {
     await truncateAll(pool);
     // 组装经 getServerSmsSender 读 AWS_SMS_*（#1454：开发和生产都要求 3 个
     // 必填项，没有日志退路）。4 个变量都显式给值：留 undefined 的话它会去读
-    // 宿主机的 .env，CI 里没有这个文件、开发者本地可能有。
+    // 宿主机的 .env，CI 里没有这个文件、开发者本地可能有。SMS_ALLOWLIST
+    // 同理（#2470：非生产时它为 undefined 也会读 .env），给空串即「没配」。
     vi.stubEnv("AWS_SMS_REGION", "ap-southeast-2");
     vi.stubEnv("AWS_SMS_ACCESS_KEY_ID", "test-key");
     vi.stubEnv("AWS_SMS_SECRET_ACCESS_KEY", "test-secret");
     vi.stubEnv("AWS_SMS_ORIGINATION_IDENTITY", "");
+    vi.stubEnv("SMS_ALLOWLIST", "");
     // 照片存储只有 S3 一条路（#1357，#1302 的 D3）：组装经 getServerPhotoStore
     // 读 4 个必填的 S3_*，指向本 describe 的 beforeAll 起的进程内桩
     //（E1）。同样 5 个变量都显式给值，不去读宿主机的 .env。
