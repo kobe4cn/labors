@@ -1,7 +1,7 @@
 // pg 连接池参数解析的单元测试（#2463）：两个可选变量未设 / 空白回落默
 // 认值，非法值抛错且错误信息只含变量名与规则、不回显原值（写法照
-// scheduler.server.test.ts 的 parseAdvanceIntervalMs）。规则去掉就会绿：
-// 删掉校验分支后 0、负数、超上限等用例全部通过不了断言。
+// scheduler.server.test.ts 的 parseAdvanceIntervalMs）。规则去掉就会变红：
+// 删掉校验分支后 0、负数、超上限等用例都过不了断言。
 import { describe, expect, it } from "vitest";
 
 import {
