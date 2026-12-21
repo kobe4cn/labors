@@ -211,6 +211,38 @@ node -e "console.log('1:'+require('crypto').randomBytes(32).toString('base64'))"
 守着）：上线时照它逐个填进 `${project}/${environment}/app` 这份 JSON
 secret 的对应键（写法见 `infra/README.md`「写 secret」一步）。
 
+## 短信发送失败的 Reason（#2468）
+
+Web 进程与调度进程里短信发送失败的日志都只带错误名和 AWS 的 `Reason`
+枚举，不带号码和短信内容（隐私红线），长得像：
+
+```text
+expiry reminder send failed for job <jobId>: SmsSendError (MONTHLY_SPEND_LIMIT_REACHED_FOR_TEXT)
+newJobAvailable sms failed for job <jobId>: SmsSendError (DESTINATION_PHONE_NUMBER_NOT_VERIFIED)
+login requestCode: SmsSendError (DESTINATION_PHONE_NUMBER_NOT_VERIFIED)
+```
+
+括号里的 `Reason` 是 AWS 定义的固定枚举，逐个对照处理（改完配置不用
+改代码，重试即可）：
+
+- `DESTINATION_PHONE_NUMBER_NOT_VERIFIED`：账号还在沙盒里，目标号码
+  没验证。先在 AWS 控制台（End User Messaging → Sandbox）验证目标
+  号码；要给任意号码发短信就提交出沙盒申请。
+- `MONTHLY_SPEND_LIMIT_REACHED_FOR_TEXT`：当月短信花费到了账号的
+  Spend limit。在控制台（SNS → Text messaging / End User Messaging）
+  调高 Monthly spend limit，或向 AWS 申请提额。
+- `DESTINATION_COUNTRY_BLOCKED` 等其他枚举：按 AWS 文档
+  「Reason codes」逐条对照；常见的是目的国没开通或被账号屏蔽。
+
+验证某条配置是否生效，可以用 AWS CLI 对单个号码干跑（不真发）：
+
+```sh
+aws pinpoint-sms-voice-v2 send-text-message \
+  --region "$AWS_SMS_REGION" \
+  --destination-phone-number "+64…" \
+  --message-body "dry run" --dry-run
+```
+
 ## 部署（#1424）
 
 生产部署走 GitHub Actions 的 `.github/workflows/deploy.yml`（只能手动触
@@ -436,7 +468,8 @@ npm run scheduler
     退出，下一轮照常跑。#796 起生产短信用 AWS（3 个必填的 `AWS_SMS_*`
     配齐，见「环境变量」），带
     短信的到期规则在短信发送失败（如凭据失效）时会报这一行，进程同样
-    不退出。
+    不退出；各条规则自己的 `… sms failed …: SmsSendError (REASON)`
+    日志见「短信发送失败的 Reason（#2468）」。
   - 退款派发规则的告警单独成行、不以 `[advance]` 开头，行首是
     `refund dispatch failed`、`refund succeeded but record failed`、
     `refund capped`、`refund shortfall record failed`、`refund deferred`、
