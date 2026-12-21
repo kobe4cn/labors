@@ -87,6 +87,8 @@ export const KEYBOARD_CANDIDATES = [
     y: "-36.8752833",
   },
 ] as const;
+/** 上游正常但 0 条候选（#2451）：发布页街道框下显示「没有找到」提示。 */
+export const NO_MATCH_QUERY = "50 Nomatch";
 
 /**
  * 一条候选在 autocomplete 响应里的形状。pxid 过 parseLookupId 的规则
@@ -164,6 +166,9 @@ export function routeLookupIdCandidate(stub: ExternalApiStub): void {
     }
     if (q.startsWith(KEYBOARD_QUERY)) {
       return completions([...KEYBOARD_CANDIDATES]);
+    }
+    if (q.startsWith(NO_MATCH_QUERY)) {
+      return completions([]);
     }
     return UNAVAILABLE;
   });

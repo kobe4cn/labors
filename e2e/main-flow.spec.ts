@@ -65,6 +65,7 @@ import {
   CANDIDATE_QUERY,
   KEYBOARD_CANDIDATES,
   KEYBOARD_QUERY,
+  NO_MATCH_QUERY,
   PARTIAL_CANDIDATE,
   PARTIAL_QUERY,
   SLOW_CANDIDATE,
@@ -2135,6 +2136,96 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByText("Review your job", { exact: true }),
     ).toHaveCount(0);
+  });
+
+  // #2451：suggest 返回 ok 但 0 条候选时，街道框下常驻的 role=status 显示
+  // 「没有找到」提示；继续输入（出现候选）、清空后消失；失焦后仍在（提示
+  // 正是让用户去填下面各栏）；送达组同样有。按全文断言，文案换错抓得住。
+  const NO_MATCH_EN =
+    "No matching address found. Try a different spelling, or fill in the fields below manually.";
+  const NO_MATCH_ZH =
+    "没有找到匹配的地址，可以换个写法，或直接手动填写下面各栏。";
+
+  test("发布页：地址补全 0 条候选时显示「没有找到」提示，出现候选或清空后消失，取货送达都有（#2451）", async () => {
+    const page = requesterPage!;
+    await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
+    const { street, listbox } = pickupAddress(page, "en");
+    const status = page.locator('p[role="status"]');
+    await expect(status).toHaveCount(1);
+    await expect(status).toHaveText("");
+
+    await street.fill(NO_MATCH_QUERY);
+    await expect(status).toHaveText(NO_MATCH_EN);
+    await expect(street).toHaveAttribute("aria-expanded", "false");
+    // 失焦去填下面各栏：提示仍在。
+    await page.getByLabel("Suburb", { exact: true }).focus();
+    await expect(status).toHaveText(NO_MATCH_EN);
+    await fullPageScreenshot(page, "test-results/new-job-2451-no-match-en.png");
+
+    // 改输有候选的词：候选出现，提示消失。
+    await street.fill(KEYBOARD_QUERY);
+    await expect(
+      listbox.getByRole("option", { name: KEYBOARD_CANDIDATES[0].label }),
+    ).toBeVisible();
+    await expect(status).toHaveText("");
+
+    // 回到 0 条，再清空：提示先出现，清空后消失。
+    await street.fill(NO_MATCH_QUERY);
+    await expect(status).toHaveText(NO_MATCH_EN);
+    await street.fill("");
+    await expect(status).toHaveText("");
+
+    // 送达组：delivery 类目下多一个 p[role=status]，取货在前、送达在后。
+    await page.getByLabel("Category").selectOption("delivery");
+    await expect(status).toHaveCount(2);
+    const dropoffStatus = status.nth(1);
+    await expect(dropoffStatus).toHaveText("");
+    await page
+      .getByRole("combobox", { name: "Drop-off street address" })
+      .fill(NO_MATCH_QUERY);
+    await expect(dropoffStatus).toHaveText(NO_MATCH_EN);
+    // 只挂在送达组，取货组不受影响。
+    await expect(status.nth(0)).toHaveText("");
+
+    // zh-CN：文案走中文字典。
+    await switchLang(page, "zh-CN", "/requester/jobs/new");
+    const zhStatus = page.locator('p[role="status"]');
+    await expect(zhStatus).toHaveCount(1);
+    await pickupAddress(page, "zh-CN").street.fill(NO_MATCH_QUERY);
+    await expect(zhStatus).toHaveText(NO_MATCH_ZH);
+    await fullPageScreenshot(
+      page,
+      "test-results/new-job-2451-no-match-zh-CN.png",
+    );
+
+    // 切回 en，不把语言偏好漏给后面的用例（同 #1612 的写法）。
+    await switchLang(page, "en", "/requester/jobs/new");
+    await expect(
+      page.getByText("Review your job", { exact: true }),
+    ).toHaveCount(0);
+  });
+
+  // #2451 反例：上游 503（unavailable）时维持现状，不显示「没有找到」
+  // （#2443 的 decided 评论）。先等这次 suggest 响应回来、网络空闲，再断言
+  // 唯一的 live region 仍为空，不在响应之前就空过。
+  test("发布页：地址补全上游 503 时不显示「没有找到」提示（#2451）", async () => {
+    const page = requesterPage!;
+    await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
+    const { street } = pickupAddress(page, "en");
+    const status = page.locator('p[role="status"]');
+    await expect(status).toHaveCount(1);
+
+    const suggest = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname.startsWith("/requester/address-lookup"),
+    );
+    await street.fill("1 Queen");
+    expect((await suggest).status()).toBe(200);
+    await page.waitForLoadState("networkidle");
+    await expect(status).toHaveCount(1);
+    await expect(status).toHaveText("");
+    await expect(status).not.toHaveText(NO_MATCH_EN);
   });
 
   // #1612（#1540 部分 2）：确认步骤的「Expected to go public」按这张单
