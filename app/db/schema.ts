@@ -139,8 +139,10 @@ export const jobs = pgTable("jobs", {
   addressPostcode: text("address_postcode"),
   /**
    * 送货类 Job 的送达地址与 Pickup Reference（#473）：全部可空——非
-   * 送货类 Job 和旧 Job 都是 NULL。隐私数据（Grab 前对 Worker 不下发，
-   * 见 app/core/job-view.ts），不进日志和错误信息。
+   * 送货类 Job 和旧 Job 都是 NULL。隐私数据（分级见 app/core/
+   * job-view.ts：街道门牌、邮编、Pickup Reference 抢单前不下发；
+   * suburb / city 在「Worker 浏览开放中的 Job」时可见，ADR 0019），
+   * 不进日志和错误信息。
    */
   dropoffStreet: text("dropoff_street"),
   dropoffSuburb: text("dropoff_suburb"),

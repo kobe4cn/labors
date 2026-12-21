@@ -5758,6 +5758,23 @@ test.describe.serial("主链路", () => {
       await expect(deliveryCard).toContainText("Pickup to drop-off ~11 km");
       // 送达地址字段 Grab 前裁剪：SSR HTML（含 loader 数据）里没有 Ponsonby。
       expect(await page.content()).not.toContain("Ponsonby");
+      // #2428（ADR 0019）：命令层放开送达 suburb / city 后，客户端导航拉的
+      // 列表与详情 loader 数据里仍没有送达街道门牌、邮编和 Pickup
+      // Reference（这两页的卡片 / 详情显示由 #2429 / #2430 接上）。
+      for (const path of [
+        "/worker/jobs.data",
+        `/worker/jobs/${deliveryJob.id}.data`,
+      ]) {
+        const data = await page.evaluate(
+          (url) => fetch(url).then((response) => response.text()),
+          path,
+        );
+        // 先确认拿到的是这张单的 loader 数据，再断言没有受限字段。
+        expect(data).toContain("E2E distance delivery job");
+        expect(data).not.toContain("128 Ponsonby Road");
+        expect(data).not.toContain("PM-48213");
+        expect(data).not.toContain('"1011"');
+      }
 
       await switchLang(page, "zh-CN", "/worker/jobs");
       await expect(card).toContainText("约 3 km");

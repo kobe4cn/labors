@@ -8,9 +8,10 @@
  * 估算，两个 suburb 中心点。不显示精确坐标对应的距离（ADR 0017：
  * Grab 前只按 suburb 中心点算）。
  *
- * 只用 suburb 级数据，调用方不能从这里拿到 street / postcode / 送达
- * 地址字段——dropoffSuburb / dropoffCity 是 restricted（app/core/
- * job-view.ts），本函数在裁剪前、服务端调用，往返回值里只写数字。
+ * 只用 suburb 级数据，调用方不能从这里拿到 street / postcode / 门牌级
+ * 坐标——本函数在裁剪前、服务端调用，往返回值里只写数字（ADR 0019 起
+ * 送达 suburb / city 在浏览开放 Job 时对 Worker 可见，但街道门牌、
+ * 邮编、Pickup Reference 仍是 restricted，见 app/core/job-view.ts）。
  *
  * 本模块带着 nz-suburbs 大表，只能在服务端动态 import()（app/auth/
  * commands.ts 的 visibleOpenJobsForWorker）；路由和 i18n 只引用

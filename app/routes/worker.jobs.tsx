@@ -57,10 +57,11 @@ type OpenJobRow = {
   /**
    * 大约距离（#1828，ADR 0009 / ADR 0017）：命令层用 suburb 中心点算的
    * km，loader 在服务端取整后才下发（整公里或「<1」，文案在渲染时做）。
-   * 原始浮点不能下发：取货 suburb 公开，精确的取货到送达距离能在公开的
-   * suburb 中心点表里唯一反推出送达 suburb。任一 suburb 查不到中心点时是
-   * null（卡片不渲染距离——这种 Job 本来不可见，只是兜底）。只带数字，
-   * 不带地址字段（street / postcode / 送达地址不下发）。
+   * 取整只为展示（ADR 0019 起送达 suburb / city 在浏览开放 Job 时对
+   * Worker 可见，原始浮点不再有防反推的必要），原始 km 留在服务端。
+   * 任一 suburb 查不到中心点时是 null（卡片不渲染距离——这种 Job 本来
+   * 不可见，只是兜底）。只带数字，不带地址字段（street / postcode 不
+   * 下发；送达 suburb / city 由 #2429 的列表卡片子票接上）。
    */
   distanceKm: RoundedDistanceKm | null;
   /** 送货单的取货到送达估算（#1828，同样已取整）：非送货单或查不到中心点是 null。 */
@@ -142,8 +143,8 @@ export async function loader({ request }: Route.LoaderArgs) {
       count: entry.requesterRating.count,
     },
     // 大约距离（#1828）：命令层在地址裁剪前算好，这里在服务端取整后
-    // 才下发（原始浮点能反推送达 suburb，见 OpenJobRow 注释）；没写的键
-    // （suburb 查不到中心点）落 null，卡片不渲染距离。
+    // 才下发（取整只为展示，见 OpenJobRow 注释）；没写的键（suburb 查
+    // 不到中心点）落 null，卡片不渲染距离。
     distanceKm:
       entry.toJobKm === undefined ? null : roundDistanceKm(entry.toJobKm),
     pickupToDropoffKm:

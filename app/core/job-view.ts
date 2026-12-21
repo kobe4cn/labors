@@ -5,6 +5,8 @@
 //   前完整（要去干活），之后只剩 Suburb 和城市。免责退出的单 Job 也
 //   已转 cancelled（#963），但判定只看 Assignment，不看 Job 状态；
 // - 其他所有人（含别的 Worker、别的 Requester）：只剩 Suburb 和城市。
+// 例外只有一档：Worker 浏览开放中的 Job 时另可看到送达 suburb / 城市
+//（jobViewForOpenJobBrowsing，ADR 0019），其余送达字段照旧 restricted。
 // 纯函数：不改入参，裁剪是删键（不是赋 undefined），让调用方用
 // hasProperty 就能判断字段是否可见。
 import type { DisputeRecord } from "./dispute";
@@ -31,9 +33,11 @@ export const JOB_FIELD_ACCESS: Record<keyof Job, "public" | "restricted"> = {
   addressSuburb: "public",
   addressCity: "public",
   addressPostcode: "restricted",
-  // 送货类字段（#473，#12 决定 5）：Pickup Reference 和送达地址四字段
-  // （含 suburb、city）Grab 前对 Worker 一律不下发，与取货地址的分级
-  // 无关；尺寸和重量公开，Worker 靠它们判断能不能拉。
+  // 送货类字段（#473，#12 决定 5）：Pickup Reference 和送达地址的街道
+  // 门牌、邮编 Grab 前对 Worker 不下发，与取货地址的分级无关；尺寸和
+  // 重量公开，Worker 靠它们判断能不能拉。suburb、city 在「Worker 浏览
+  // 开放中的 Job」时对 Worker 可见（jobViewForOpenJobBrowsing，ADR
+  // 0019），其余档位仍按 restricted。
   dropoffStreet: "restricted",
   dropoffSuburb: "restricted",
   dropoffCity: "restricted",
@@ -112,4 +116,39 @@ export function jobViewFor(
 function isPublicJobField(key: string): boolean {
   const access: Readonly<Record<string, string>> = JOB_FIELD_ACCESS;
   return Object.hasOwn(access, key) && access[key] === "public";
+}
+
+/**
+ * 「Worker 浏览开放中的 Job」视图（ADR 0019，#2428，用户 2026-12-21
+ * 拍板见 #2427）：在 jobViewFor 的裁剪之上，对被裁剪过的视图补回送达
+ * suburb / 城市——Worker 抢单前就要判断这单顺不顺路，只有区域级信息
+ * 可见（ADR 0017）。只放宽这一档：街道门牌、邮编、Pickup Reference、
+ * 坐标仍按分级表 restricted；Acceptance、Dispute 结案、免责退出、
+ * 放弃、取消之后的档位不变（Job 不是 open 就不补，#473 其余口径不变）。
+ * 非 Worker（含别的 Requester）与 jobViewFor 相同；本单在岗 Worker 等
+ * 拿到完整视图的查看者原样返回（jobViewFor 返回同一对象，没有要补的
+ * 键）。补回用条件展开：Job 本身没有的键（非送货单）不补 undefined，
+ * 保持「删键不是赋 undefined」的形状约定。
+ */
+export function jobViewForOpenJobBrowsing(
+  viewer: User,
+  job: Job,
+  assignment: Assignment | undefined,
+  dispute?: Pick<DisputeRecord, "resolvedAt">,
+): Job {
+  const view = jobViewFor(viewer, job, assignment, dispute);
+  // 只放宽 Worker 的浏览：非 Worker（含别的 Requester）与 jobViewFor
+  // 相同；完整视图（本单在岗 Worker 等同一个对象）没有要补的键；
+  // Job 不是开放状态不补（Acceptance、退出、结案、放弃、取消之后
+  // 不下发送达字段，#473 其余口径不变）。
+  if (viewer.role !== "worker" || view === job || job.status !== "open") {
+    return view;
+  }
+  return {
+    ...view,
+    ...(job.dropoffSuburb === undefined
+      ? {}
+      : { dropoffSuburb: job.dropoffSuburb }),
+    ...(job.dropoffCity === undefined ? {} : { dropoffCity: job.dropoffCity }),
+  };
 }

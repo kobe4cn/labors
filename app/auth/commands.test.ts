@@ -73,6 +73,8 @@ import { workerEarnings } from "../worker/earnings";
 import {
   saveWorkerBankAccountFixture,
   saveWorkerProfileFixture,
+  seedOpenJob,
+  snapshotOfPreset,
 } from "../test/worker-routes";
 import {
   allMaliciousStrings,
@@ -1974,8 +1976,9 @@ describe("命令门面的角色收口", () => {
 
   // #1828：可抢列表每行带大约距离（原始 km，suburb 中心点估算，取整
   // 在展示层）。普通单只有 toJobKm；送货单按取货点算 toJobKm、另有
-  // pickupToDropoffKm；返回里不带送达地址字段（restricted，#473）。
-  it("listOpenJobsWithRequesterRating：普通单带 toJobKm，送货单另有 pickupToDropoffKm；返回里没有送达地址字段（#1828）", async () => {
+  // pickupToDropoffKm；行里的 Job 走 ADR 0019 的浏览视图（送达
+  // suburb / city 可见，街道门牌与 Pickup Reference 仍裁掉）。
+  it("listOpenJobsWithRequesterRating：普通单带 toJobKm，送货单另有 pickupToDropoffKm；送货单行带送达 suburb/city、不带街道门牌与 Pickup Reference（#1828，ADR 0019）", async () => {
     const { repo, marketplace } = setup();
     await saveWorkerProfileFixture(repo, "worker-1");
     const worker = commandsFor(USERS.worker, marketplace);
@@ -2040,12 +2043,19 @@ describe("命令门面的角色收口", () => {
       ),
       6,
     );
-    // 否定断言：返回值里没有送达地址与取货凭证（restricted 字段不下发）。
+    // ADR 0019：送货单行带送达区域（suburb / city），Worker 抢单前
+    // 能判断方向；街道门牌与取货凭证仍不下发。
+    expect(delivery?.job.dropoffSuburb).toBe("Ponsonby");
+    expect(delivery?.job.dropoffCity).toBe("Auckland");
     const deliveryText = JSON.stringify(delivery);
-    expect(deliveryText).not.toContain("Ponsonby");
+    expect(deliveryText).not.toContain("128 Ponsonby Road");
     expect(deliveryText).not.toContain("PM-48213");
     expect(Object.keys(delivery?.job ?? {})).toEqual(
-      expect.not.arrayContaining(["dropoffSuburb", "dropoffCity", "pickupReference"]),
+      expect.not.arrayContaining([
+        "dropoffStreet",
+        "dropoffPostcode",
+        "pickupReference",
+      ]),
     );
   });
 
@@ -3484,10 +3494,12 @@ describe("命令门面的角色收口", () => {
     });
   });
 
-  // 送货字段（#473）：Pickup Reference 和送达地址四字段对没 Grab 的
-  // Worker 不下发（restricted，#12 决定 5），尺寸和重量公开。发布命令
-  // 还不接收这些字段（#474），用 repo 直接存一张 delivery 类 open Job。
-  it("没 Grab 的 Worker 通过 getJob / listOpenJobs 拿不到 Pickup Reference 和送达地址；本单 Worker（Acceptance 前）、Requester、Operator 拿得到；cargoSize / cargoWeightKg 公开（#473）", async () => {
+  // 送货字段（#473）：Pickup Reference 和送达地址的街道门牌、邮编对没
+  // Grab 的 Worker 不下发（restricted，#12 决定 5），尺寸和重量公开；
+  // 送达 suburb / city 只在「Worker 浏览开放中的 Job」的视图可见
+  //（ADR 0019），getJob 默认档位照旧不下发。发布命令还不接收这些字段
+  //（#474），用 repo 直接存一张 delivery 类 open Job。
+  it("没 Grab 的 Worker 通过 getJob 拿不到 Pickup Reference 和送达地址；listOpenJobs 按 ADR 0019 带送达 suburb/city、仍拿不到街道门牌与 Pickup Reference；本单 Worker（Acceptance 前）、Requester、Operator 拿得到；cargoSize / cargoWeightKg 公开（#473）", async () => {
     const { repo, marketplace } = setup();
     await saveWorkerProfileFixture(repo, "worker-1");
     const worker = commandsFor(USERS.worker, marketplace);
@@ -3538,14 +3550,23 @@ describe("命令门面的角色收口", () => {
       cargoWeightKg: 12,
     });
 
-    // listOpenJobs 同一条 Job，同样裁剪、cargo 保留。
+    // listOpenJobs 走浏览视图（ADR 0019）：suburb / city 可见，街道
+    // 门牌、邮编、Pickup Reference 仍裁掉，cargo 保留。
     const open = await worker.listOpenJobs();
     expect(open).toHaveLength(1);
-    for (const key of RESTRICTED) {
+    const OPEN_RESTRICTED = [
+      "pickupReference",
+      "dropoffStreet",
+      "dropoffPostcode",
+    ] as const;
+    for (const key of OPEN_RESTRICTED) {
       expect(open[0], key).not.toHaveProperty(key);
     }
     expect(JSON.stringify(open)).not.toContain("PKG-772019");
+    expect(JSON.stringify(open)).not.toContain("88 Anzac Ave");
     expect(open[0]).toMatchObject({
+      dropoffSuburb: "Auckland Central",
+      dropoffCity: "Auckland",
       cargoSize: "Fits in a station wagon",
       cargoWeightKg: 12,
     });
@@ -3567,6 +3588,61 @@ describe("命令门面的角色收口", () => {
     await expect(operator.getJob(job.id)).resolves.toMatchObject({
       pickupReference: "PKG-772019",
       dropoffStreet: "88 Anzac Ave",
+    });
+  });
+
+  // getJob 的显式选项（#2428，ADR 0019，详情页子票 #2430 接上）：未
+  // Grab 的 Worker 看开放中的 Job 时补回送达 suburb / city，街道门牌、
+  // 邮编、Pickup Reference、坐标仍裁掉；Grab 之后选项不收窄完整视图。
+  it("getJob 带 openJobBrowsing：未 Grab 的 Worker 看开放中的 Job 带送达 suburb/city、不带街道门牌与 Pickup Reference；Grab 后仍完整（#2428）", async () => {
+    const { repo, marketplace } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const worker = commandsFor(USERS.worker, marketplace);
+    const job = await seedOpenJob(repo, snapshotOfPreset("delivery"), {
+      delivery: {
+        dropoff: {
+          street: "128 Ponsonby Road",
+          suburb: "Ponsonby",
+          city: "Auckland",
+          postcode: "1011",
+        },
+        pickupReference: "PM-48213",
+        cargoSize: "12 lengths of 4.8 m timber",
+        cargoWeightKg: 180,
+      },
+    });
+
+    const view = await worker.getJob(job.id, { openJobBrowsing: true });
+    // 带送达区域，不带门牌级字段（坐标 ADR 0017 绝不下发）。
+    expect(view).toMatchObject({
+      dropoffSuburb: "Ponsonby",
+      dropoffCity: "Auckland",
+      cargoSize: "12 lengths of 4.8 m timber",
+    });
+    for (const key of [
+      "dropoffStreet",
+      "dropoffPostcode",
+      "pickupReference",
+      "dropoffLat",
+      "dropoffLng",
+    ] as const) {
+      expect(view, key).not.toHaveProperty(key);
+    }
+    const viewText = JSON.stringify(view);
+    expect(viewText).not.toContain("128 Ponsonby Road");
+    expect(viewText).not.toContain("PM-48213");
+
+    // Grab 之后（Acceptance 前）选项不收窄完整视图：本单 Worker 拿全部
+    // 送货字段，与不带选项一致。
+    await worker.grab(job.id);
+    await expect(
+      worker.getJob(job.id, { openJobBrowsing: true }),
+    ).resolves.toMatchObject({
+      dropoffStreet: "128 Ponsonby Road",
+      dropoffSuburb: "Ponsonby",
+      dropoffCity: "Auckland",
+      dropoffPostcode: "1011",
+      pickupReference: "PM-48213",
     });
   });
 

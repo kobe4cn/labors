@@ -10,7 +10,7 @@ import { describe, expect, it } from "vitest";
 
 import type { DisputeRecord } from "./dispute";
 import type { Assignment, Job, User, UserRole } from "./ports";
-import { JOB_FIELD_ACCESS, jobViewFor } from "./job-view";
+import { JOB_FIELD_ACCESS, jobViewFor, jobViewForOpenJobBrowsing } from "./job-view";
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
 
@@ -307,6 +307,8 @@ describe("jobViewFor", () => {
     delete job.newJobPushedAt; // restricted（#825 新增），同上
     delete job.hiddenAt; // restricted（#1409 新增），同上
     delete job.dropoffStreet; // restricted（#473 新增），同上
+    // suburb / city 仍是分级表的 restricted（ADR 0019 只在浏览开放 Job
+    // 的视图补回，jobViewFor 不变），同上。
     delete job.dropoffSuburb;
     delete job.dropoffCity;
     delete job.dropoffPostcode;
@@ -353,6 +355,107 @@ describe("jobViewFor", () => {
     expect(jobViewFor(OPERATOR, job, withdrawn)).toHaveProperty(
       "addressStreet",
       "2/15 Queen St",
+    );
+  });
+});
+
+// 浏览视图（ADR 0019，#2428）：jobViewForOpenJobBrowsing 只在
+// jobViewFor 之上给「Worker 浏览开放中的 Job」补回送达 suburb / 城市。
+describe("jobViewForOpenJobBrowsing", () => {
+  it("抢单前的 Worker 浏览开放 Job：带 dropoffSuburb / dropoffCity，街道门牌、邮编、Pickup Reference、坐标仍裁掉（ADR 0019）", () => {
+    const job = jobWithAddress();
+    expect(job.status).toBe("open");
+
+    const view = jobViewForOpenJobBrowsing(OTHER_WORKER, job, undefined);
+
+    expect(view).toMatchObject({
+      dropoffSuburb: "Auckland Central",
+      dropoffCity: "Auckland",
+      // 主地址的档位不变：street / postcode 照旧裁掉。
+      addressSuburb: "Ōtāhuhu",
+      addressCity: "Auckland",
+    });
+    for (const key of [
+      "addressStreet",
+      "addressPostcode",
+      "dropoffStreet",
+      "dropoffPostcode",
+      "pickupReference",
+      "dropoffLat",
+      "dropoffLng",
+    ] as const) {
+      expect(view, key).not.toHaveProperty(key);
+    }
+    // 不改入参：原 Job 的送达字段原样还在。
+    expect(job).toMatchObject({ dropoffSuburb: "Auckland Central" });
+  });
+
+  it.each([
+    { viewerLabel: "Operator", viewer: OPERATOR },
+    { viewerLabel: "本单 Requester", viewer: REQUESTER },
+    { viewerLabel: "别的 Requester", viewer: OTHER_REQUESTER },
+  ])("非 Worker（$viewerLabel）：结果与 jobViewFor 相同", ({ viewer }) => {
+    const job = jobWithAddress();
+
+    expect(jobViewForOpenJobBrowsing(viewer, job, undefined)).toEqual(
+      jobViewFor(viewer, job, undefined),
+    );
+  });
+
+  it.each([
+    {
+      label: "grabbed（本单 Worker，Acceptance 前完整）",
+      status: "grabbed" as const,
+      viewer: WORKER,
+      assignment: assignmentFor("worker-1"),
+      full: true,
+    },
+    {
+      label: "cancelled（免责退出的本单 Worker，只剩 Suburb 和城市）",
+      status: "cancelled" as const,
+      viewer: WORKER,
+      assignment: withdrawnAssignmentFor("worker-1"),
+      full: false,
+    },
+    {
+      label: "expired（无 Assignment 的 Worker）",
+      status: "expired" as const,
+      viewer: OTHER_WORKER,
+      assignment: undefined,
+      full: false,
+    },
+  ])("Job 不是开放状态（$label）：结果与 jobViewFor 相同", ({ status, viewer, assignment, full }) => {
+    const job = { ...jobWithAddress(), status };
+
+    const view = jobViewForOpenJobBrowsing(viewer, job, assignment);
+
+    expect(view).toEqual(jobViewFor(viewer, job, assignment));
+    // 被裁剪的档位不因选项外的新视图而补回（grabbed 的完整视图本来
+    // 就带这些键，jobViewFor 相同即可）。
+    if (!full) {
+      expect(view).not.toHaveProperty("dropoffSuburb");
+      expect(view).not.toHaveProperty("dropoffCity");
+    }
+  });
+
+  it("非送货单（没有送达字段）补回后不多出任何键", () => {
+    const job = jobWithAddress();
+    delete job.dropoffStreet;
+    delete job.dropoffSuburb;
+    delete job.dropoffCity;
+    delete job.dropoffPostcode;
+    delete job.dropoffLat;
+    delete job.dropoffLng;
+    delete job.pickupReference;
+
+    const view = jobViewForOpenJobBrowsing(OTHER_WORKER, job, undefined);
+
+    expect(view).not.toHaveProperty("dropoffSuburb");
+    expect(view).not.toHaveProperty("dropoffCity");
+    // 不新增 Job 本身没有的键（补 undefined 也不行，调用方按 hasProperty
+    // 判断可见性）。
+    expect(Object.keys(view).every((key) => Object.hasOwn(job, key))).toBe(
+      true,
     );
   });
 });
