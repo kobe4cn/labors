@@ -1,6 +1,11 @@
 import { existsSync } from "node:fs";
 import { Pool } from "pg";
 
+import {
+  DEFAULT_CONNECTION_TIMEOUT_MS,
+  DEFAULT_POOL_MAX,
+  parsePoolConfig,
+} from "./pool-config";
 import { PostgresRepository } from "./postgres-repository";
 
 /**
@@ -23,12 +28,22 @@ let singletonPool: Pool | undefined;
  * 密码，不能打印整个错误对象、pool.options 或 url。文案用中性表述
  * （#257）：error 事件不保证有 code，也不一定真是空闲连接断开，缺省时
  * 不拼「unknown」、不断言原因，避免误导排查。
+ *
+ * 池参数（#2463）：不传 opts 时保持默认 max 10、建连超时 5000。生产按
+ * 「实例数 × max + LISTEN + 调度 ≤ RDS max_connections」的容量估算调
+ * （docs/runbook.md「pg 连接池容量估算」），走环境变量经 getServerPool
+ * 传入；直连入口（迁移、恢复演练、退款补录等 CLI）不传 opts，用默认值。
  */
-export function createServerPool(url: string): Pool {
+export function createServerPool(
+  url: string,
+  opts?: { max?: number; connectionTimeoutMillis?: number },
+): Pool {
   const pool = new Pool({
     connectionString: url,
-    // 网络黑洞（防火墙丢包等）时取连接 5 秒内失败，请求拿到 500 而不是挂起。
-    connectionTimeoutMillis: 5000,
+    max: opts?.max ?? DEFAULT_POOL_MAX,
+    // 网络黑洞（防火墙丢包等）时取连接在超时内失败，请求拿到 500 而不是挂起。
+    connectionTimeoutMillis:
+      opts?.connectionTimeoutMillis ?? DEFAULT_CONNECTION_TIMEOUT_MS,
   });
   pool.on("error", (err: Error & { code?: string }) => {
     const suffix =
@@ -68,7 +83,17 @@ export function getServerPool(): Pool {
   if (singletonPool) {
     return singletonPool;
   }
-  singletonPool = createServerPool(getDatabaseUrl());
+  // 池参数从环境变量解析（#2463）：先 getDatabaseUrl()（没设 DATABASE_URL
+  // 且本地有 .env 时会把 .env 载入 process.env），再读这两个可选变量，本
+  // 地开发写在 .env 里同样生效。非法值在第一次 getServerPool() 时抛错。
+  // 变量必须写成 env 访问的字面量：app/env-production-example.test.ts
+  // 靠扫描这些字面量对清单，漏一个就是上线少配一个。
+  const url = getDatabaseUrl();
+  const poolConfig = parsePoolConfig({
+    PG_POOL_MAX: process.env.PG_POOL_MAX,
+    PG_CONNECTION_TIMEOUT_MS: process.env.PG_CONNECTION_TIMEOUT_MS,
+  });
+  singletonPool = createServerPool(url, poolConfig);
   return singletonPool;
 }
 
