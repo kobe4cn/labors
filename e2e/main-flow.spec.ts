@@ -14559,11 +14559,13 @@ test.describe.serial("主链路", () => {
     }
 
     // 资料页伪造不存在的组合：Manukau 不是 LINZ 城区名（只有 Manukau City
-    // Centre 等），action 400、字段下报 notFound，刷新后资料不变。
+    // Centre 等），action 400、字段下报 notFound，刷新后资料不变。#2460 起
+    // 城市是下拉（已是 Auckland，#384 未改），只在城区 combobox 里输入
+    // 查不到的写法，不点候选、直接保存。
     const suburb = page.getByLabel("Home suburb");
     await expect(suburb).toHaveValue("Ōtāhuhu");
+    await expect(page.getByLabel("City")).toHaveValue("Auckland");
     await suburb.fill("Manukau");
-    await page.getByLabel("City").fill("Auckland");
     const actionResponse = page.waitForResponse(
       (response) =>
         response.request().method() === "POST"
