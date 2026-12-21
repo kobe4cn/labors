@@ -16,6 +16,7 @@ import {
   getCurrentUser,
   safeRedirectTo,
 } from "../auth/session.server";
+import { isProduction } from "../env.server";
 import { readFormData } from "../form.server";
 import { formResultOf } from "../form-result";
 import { rejectCrossSitePost } from "../http.server";
@@ -48,6 +49,9 @@ interface ActionData {
   // sms_failed 只在路由层产生（OtpService 遇到发送失败是抛 SmsSendError，
   // 不放进返回值），其余原因沿用 OtpService 的失败原因。
   error?: RequestFailReason | VerifyFailReason | "sms_failed";
+  // 开发环境发码短信失败的标记（#2418）：不算错误，仍进验证码步骤，顶部
+  // 提示用 dev-login-code-cli 取码。只有 action 在非生产环境才写这个值。
+  notice?: "sms_failed_dev";
 }
 
 const ERROR_KEYS: Record<
@@ -109,11 +113,25 @@ export async function action({ request }: Route.ActionArgs) {
       result = await otp.requestCode(phone);
     } catch (error) {
       // 只把短信发送失败（凭据错 / 限流 / 超时，AwsSmsSender 归一到
-      // SmsSendError）转成可理解的 503；挑战已落库、60 秒重发限制不变
+      // SmsSendError）转成可理解的结果；挑战已落库、60 秒重发限制不变
       //（#671 的决定）。日志只打错误名，不打 message 或整个 error 对象；
       // 其他异常（组装、配置、数据库）照常抛给 handleError 脱敏，不吞成 503。
       if (error instanceof SmsSendError) {
         console.error(`login requestCode: ${error.name}`);
+        // 开发环境占位凭据发不出短信是常态（#2418）：仍进验证码步骤，
+        // 提示用 dev-login-code-cli 取码（先落库再发短信，脚本推过 60 秒
+        // 重发限制后重发会覆盖这条挑战）；生产维持 503 停在手机号步骤。
+        if (!isProduction()) {
+          return data<ActionData>(
+            {
+              step: "code",
+              phone,
+              redirectTo,
+              notice: "sms_failed_dev",
+            },
+            { status: 200 },
+          );
+        }
         return data<ActionData>(
           { step: "phone", redirectTo, error: "sms_failed" },
           { status: 503 },
@@ -217,14 +235,21 @@ function CodeStep({
   phone,
   redirectTo,
   error,
+  notice,
 }: {
   lang: Lang;
   phone: string;
   redirectTo: string;
   error?: ActionData["error"];
+  notice?: ActionData["notice"];
 }) {
   return (
     <div className="flex flex-col gap-4">
+      {/* 开发环境短信没发出去的提示（#2418）在步骤顶部，warning 不是
+          destructive：登录还能继续，只是要走脚本取码。 */}
+      {notice === "sms_failed_dev" ? (
+        <Alert tone="warning">{t(lang, "auth.code.smsFailedDevNotice")}</Alert>
+      ) : null}
       {error ? (
         <Alert tone="destructive">{t(lang, ERROR_KEYS[error])}</Alert>
       ) : null}
@@ -335,6 +360,7 @@ function renderStep(
             phone={phone}
             redirectTo={redirectTo}
             error={actionData?.error}
+            notice={actionData?.notice}
           />
         );
       }
