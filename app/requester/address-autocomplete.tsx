@@ -29,6 +29,7 @@ import {
   type ResolvedAddressFields,
 } from "./address-autofill";
 import { isNoMatchResult } from "./address-no-match";
+import { listBottomHidden } from "./address-list-visibility";
 
 /** 四个地址字段的值（发布页受控 input 的值；键按语义，不绑表单字段名）。 */
 export interface AddressFieldValues {
@@ -61,7 +62,8 @@ export interface UseAddressAutocompleteOptions {
  * 四个受控值 + 各字段的 onChange（按 clearsLookupId 清 id；street 另清
  * 提示与高亮）、候选 id、street 的 combobox 属性来源（onStreetKeyDown /
  * closeSuggestions）、下拉 props（listId / suggestions / activeIndex /
- * suggestionsOpen / selectSuggestion）与补全提示键。
+ * suggestionsOpen / selectSuggestion）、补全提示键，以及要绑到街道框上的
+ * streetRef（#2452 键盘下的候选滚动）。
  */
 export function useAddressAutocomplete({
   initial,
@@ -220,6 +222,38 @@ export function useAddressAutocomplete({
     noMatchQuery,
     suggestFetcher.state !== "idle",
   );
+  // 街道框 ref（#2452）：候选列表落到软键盘 / TabBar 下面时，滚动用它
+  // 定位，调用方把它绑在街道 <Input> 上。
+  const streetRef = useRef<HTMLInputElement>(null);
+  // 手机软键盘弹出后可见区域只剩上半屏（#2452）：候选下拉从收起变展开的
+  // 那一刻，若列表底部已落出可见区（visualViewport 被键盘顶小，或被 main
+  // 之外的 TabBar 遮住），把街道框滚到可视区上方，前几条候选就看得见。
+  // 焦点留在街道框不劫持，用户继续输入仍落在原处。只在 false→true 判断
+  // 一次，免得每输入一个字就跳。列表此前是 display:none（AddressSuggestionList
+  // 收起时 hidden），effect 在渲染之后跑才能读到真实的 rect。真正的滚动
+  // 容器是内层 <main class="overflow-y-auto">，scrollIntoView 由它接手；
+  // window.scrollTo 滚的是外层 document，滚不到。
+  const prevSuggestionsOpenRef = useRef(false);
+  useEffect(() => {
+    const wasOpen = prevSuggestionsOpenRef.current;
+    prevSuggestionsOpenRef.current = suggestionsOpen;
+    if (wasOpen || !suggestionsOpen) return;
+    const list = document.getElementById(listId);
+    if (list === null) return;
+    // visualViewport 的底边是键盘上方的可见底边（offsetTop + height）；
+    // 老浏览器没有它时回落到 innerHeight。再与内层 main 的底边取小：
+    // TabBar 在 main 之外，只看视口会漏掉被 TabBar 遮住的列表。
+    const viewport = window.visualViewport;
+    const visualBottom = viewport
+      ? viewport.offsetTop + viewport.height
+      : window.innerHeight;
+    const main = streetRef.current?.closest("main");
+    const mainBottom = main?.getBoundingClientRect().bottom ?? visualBottom;
+    const listBottom = list.getBoundingClientRect().bottom;
+    if (listBottomHidden(listBottom, Math.min(visualBottom, mainBottom))) {
+      streetRef.current?.scrollIntoView({ block: "start" });
+    }
+  }, [suggestionsOpen, listId]);
   // 用户主动关闭下拉（选中候选、Esc、失焦）：清空候选并让 query 记录
   // 失效——在途的 suggest 返回后 shouldShowSuggestions 不成立，下拉不再
   // 弹出来（#1071 部分 1、3）。suggest / resolve 返回的 effect 不调它，
@@ -306,6 +340,7 @@ export function useAddressAutocomplete({
     suburb,
     city,
     postcode,
+    streetRef,
     onStreetChange,
     onSuburbChange,
     onCityChange,
