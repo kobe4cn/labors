@@ -52,7 +52,7 @@ export function buttonTagsByName(html: string, name: string): string[] {
 export function inputTagsByName(html: string, name: string): string[] {
   const tags: string[] = [];
   for (const match of html.matchAll(/<input\b([^>]*?)\/?>/g)) {
-    if (new RegExp(`name="${name}"`).test(match[1]!)) {
+    if (new RegExp(`(?:^|\\s)name="${name}"`).test(match[1]!)) {
       tags.push(match[0]);
     }
   }
