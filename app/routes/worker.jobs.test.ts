@@ -150,12 +150,14 @@ describe("/worker/jobs loader：可抢列表", () => {
     expect("addressPostcode" in row).toBe(false);
   });
 
-  // #1828：行带大约距离（原始 km，suburb 中心点估算，取整在渲染层）。
-  // 普通单只有 distanceKm；送货单按取货点算并带 pickupToDropoffKm、
-  // isDelivery true。命令层按 ADR 0019 已在行 Job 里带送达 suburb /
-  // city，本页的行是逐字段列的（conventions：不整体下发 Job），卡片
-  // 显示由 #2429 接上，这里行仍不带送达地址键与取货凭证。
-  it("Worker 登录：普通单行带 distanceKm 与 isDelivery false；送货单行另有 pickupToDropoffKm，行里没有送达地址字段（#1828）", async () => {
+  // #1828 + #2429（ADR 0019）：行带大约距离（原始 km，suburb 中心点估算，
+  // 服务端取整——取整只为展示，原始浮点不再是防反推的设计依据，但仍是
+  // 内部估算值，不随行下发）。普通单只有 distanceKm；送货单按取货点算
+  // 并带 pickupToDropoffKm、isDelivery true。命令层按 ADR 0019 已在行
+  // Job 里带送达 suburb / city，本页的行逐字段列（conventions：不整体
+  // 下发 Job）：送货行带这两个区域字段，街道门牌、邮编、Pickup
+  // Reference 仍是 restricted，不进行数据。页面请求与 .data 请求同价。
+  it("Worker 登录：普通单行带 distanceKm 与 isDelivery false；送货单行另有 pickupToDropoffKm 与送达 suburb / city，行里没有送达街道、邮编与取货凭证（#1828、#2429）", async () => {
     const { loader, commitLogin } = await loadJobs();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     // 两张单都取货 Mt Wellington（seedOpenJob 默认地址）：普通单 +
@@ -181,54 +183,72 @@ describe("/worker/jobs loader：可抢列表", () => {
     );
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
-    const result = (await loader(jobsLoaderArgs({ Cookie: cookie }))) as {
-      rows: Array<Record<string, unknown>>;
-    };
+    // 页面请求与 .data 请求同价（照 #510 防泄露回归对两个 URL 循环）。
+    for (const query of ["", ".data"]) {
+      const result = (await loader(
+        jobsLoaderArgs({ Cookie: cookie }, query),
+      )) as {
+        rows: Array<Record<string, unknown>>;
+      };
 
-    // 先确认两行都在且唯一，再做否定断言。
-    expect(result.rows).toHaveLength(2);
-    const normalRows = result.rows.filter((r) => r.id === normal.id);
-    const deliveryRows = result.rows.filter((r) => r.id === delivery.id);
-    expect(normalRows).toHaveLength(1);
-    expect(deliveryRows).toHaveLength(1);
-    const normalRow = normalRows[0];
-    const deliveryRow = deliveryRows[0];
+      // 先确认两行都在且唯一，再做否定断言。
+      expect(result.rows).toHaveLength(2);
+      const normalRows = result.rows.filter((r) => r.id === normal.id);
+      const deliveryRows = result.rows.filter((r) => r.id === delivery.id);
+      expect(normalRows).toHaveLength(1);
+      expect(deliveryRows).toHaveLength(1);
+      const normalRow = normalRows[0];
+      const deliveryRow = deliveryRows[0];
 
-    const otahuhu = lookupSuburb("Ōtāhuhu", "Auckland")!;
-    const mtWellington = lookupSuburb("Mt Wellington", "Auckland")!;
-    const ponsonby = lookupSuburb("Ponsonby", "Auckland")!;
-    // 普通单：isDelivery false，只有 distanceKm——服务端已取整（原始浮点
-    // 能在公开的 suburb 中心点表里反推送达 suburb，不能下发）。
-    expect(normalRow.isDelivery).toBe(false);
-    expect(normalRow.distanceKm).toBe(
-      roundDistanceKm(haversineKm(otahuhu, mtWellington)),
-    );
-    expect(Number.isInteger(normalRow.distanceKm)).toBe(true);
-    expect(normalRow.pickupToDropoffKm).toBe(null);
-    // 送货单：距离按取货点（与可见性同一个点）算，另带取货到送达估算。
-    expect(deliveryRow.isDelivery).toBe(true);
-    expect(deliveryRow.distanceKm).toBe(
-      roundDistanceKm(haversineKm(otahuhu, mtWellington)),
-    );
-    // 取货到送达：只下发整公里（11），不下发 11.309… 这样的原始浮点。
-    expect(deliveryRow.pickupToDropoffKm).toBe(
-      roundDistanceKm(haversineKm(mtWellington, ponsonby)),
-    );
-    expect(Number.isInteger(deliveryRow.pickupToDropoffKm)).toBe(true);
-    expect(JSON.stringify(result.rows)).not.toContain(
-      String(haversineKm(mtWellington, ponsonby)),
-    );
-    // 否定断言：送达地址与取货凭证不进行数据（restricted 字段不下发）。
-    const rowsText = JSON.stringify(result.rows);
-    expect(rowsText).not.toContain("Ponsonby");
-    expect(rowsText).not.toContain("PM-48213");
-    expect(Object.keys(deliveryRow)).toEqual(
-      expect.not.arrayContaining([
-        "dropoffSuburb",
-        "dropoffCity",
-        "pickupReference",
-      ]),
-    );
+      const otahuhu = lookupSuburb("Ōtāhuhu", "Auckland")!;
+      const mtWellington = lookupSuburb("Mt Wellington", "Auckland")!;
+      const ponsonby = lookupSuburb("Ponsonby", "Auckland")!;
+      // 普通单：isDelivery false，只有 distanceKm——服务端已取整（取整
+      // 只为展示：ADR 0019 起送达 suburb / city 对浏览开放 Job 的 Worker
+      // 可见，原始浮点不再有防反推的必要，但原始 km 仍留在服务端）。
+      expect(normalRow.isDelivery).toBe(false);
+      expect(normalRow.distanceKm).toBe(
+        roundDistanceKm(haversineKm(otahuhu, mtWellington)),
+      );
+      expect(Number.isInteger(normalRow.distanceKm)).toBe(true);
+      expect(normalRow.pickupToDropoffKm).toBe(null);
+      // 送达区域（#2429，ADR 0019）：只有送货单带，普通单两项是 null
+      //（两个键都写，不省略——行的键集合与送货单一致）。
+      expect(normalRow.dropoffSuburb).toBe(null);
+      expect(normalRow.dropoffCity).toBe(null);
+      // 送货单：距离按取货点（与可见性同一个点）算，另带取货到送达估算。
+      expect(deliveryRow.isDelivery).toBe(true);
+      expect(deliveryRow.distanceKm).toBe(
+        roundDistanceKm(haversineKm(otahuhu, mtWellington)),
+      );
+      // 取货到送达：只下发整公里（11），不下发 11.309… 这样的原始浮点。
+      expect(deliveryRow.pickupToDropoffKm).toBe(
+        roundDistanceKm(haversineKm(mtWellington, ponsonby)),
+      );
+      expect(Number.isInteger(deliveryRow.pickupToDropoffKm)).toBe(true);
+      expect(JSON.stringify(result.rows)).not.toContain(
+        String(haversineKm(mtWellington, ponsonby)),
+      );
+      // 送达区域（#2429，ADR 0019）：送货行带放开的两个区域字段。
+      expect(deliveryRow.dropoffSuburb).toBe("Ponsonby");
+      expect(deliveryRow.dropoffCity).toBe("Auckland");
+      expect(Object.keys(deliveryRow)).toEqual(
+        expect.arrayContaining(["dropoffSuburb", "dropoffCity"]),
+      );
+      // 否定断言：街道门牌、邮编与取货凭证仍是 restricted，不进行数据
+      //（restricted 字段不下发；区域字段的放开见 ADR 0019）。
+      const rowsText = JSON.stringify(result.rows);
+      expect(rowsText).not.toContain("128 Ponsonby Road");
+      expect(rowsText).not.toContain("1011");
+      expect(rowsText).not.toContain("PM-48213");
+      expect(Object.keys(deliveryRow)).toEqual(
+        expect.not.arrayContaining([
+          "pickupReference",
+          "dropoffStreet",
+          "dropoffPostcode",
+        ]),
+      );
+    }
   });
 
   // #2453：行带取货 suburb 中心点（地图 / 「使用当前位置」打底）。坐标

@@ -5881,13 +5881,22 @@ test.describe.serial("主链路", () => {
     }
   });
 
-  // 大约距离（#1828，票面 Browser check）：worker-1 常驻 Ōtāhuhu，夹具单在
-  // Mount Wellington——suburb 中心点估算约 3.48 km，卡片「~3 km」；送货单
-  // 取货 Mount Wellington、送达 Ponsonby（约 11.31 km），卡片写明「to
-  // pickup」并另显示「Pickup to drop-off ~11 km」，送达 suburb 不下发。
-  // 数值口径以 app/core/job-distance.test.ts 为准。送货单验完即取消，
+  // 大约距离（#1828，票面 Browser check）+ 取货 / 送达区域（#2429，ADR
+  // 0019）：worker-1 常驻 Ōtāhuhu，普通单取货 Mount Wellington——suburb
+  // 中心点估算约 3.48 km，卡片「~3 km」；送货单取货 Mount Wellington、
+  // 送达 Ponsonby（约 11.31 km），卡片写明「to pickup」并另显示
+  //「Pickup to drop-off ~11 km」，区域级标明「Pickup: … → Drop-off: …」，
+  // 街道门牌、邮编与 Pickup Reference 仍不下发。
+  // 数值口径以 app/core/job-distance.test.ts 为准。两张单验完即取消，
   // 不影响后面按列表断言的用例。
-  test("worker-1 可抢列表：卡片显示大约距离，送货单写明到取货点，中英文（#1828）", async () => {
+  test("worker-1 可抢列表：卡片显示大约距离与取货 / 送达区域，送货单写明到取货点，中英文（#1828、#2429）", async () => {
+    // 两张单都在本用例里发（写法同下面的排序用例）：普通单默认取货
+    // Mount Wellington（离常驻 Ōtāhuhu 约 3.5 km）。不借用前面的夹具
+    // jobId——单跑（--grep）时那个用例没跑，jobId 是空串。
+    const normalJob = await publishE2eJob(
+      "requester-1",
+      "E2E distance normal job",
+    );
     const deliveryJob = await publishE2eJob(
       "requester-1",
       "E2E distance delivery job",
@@ -5896,10 +5905,16 @@ test.describe.serial("主链路", () => {
     const page = workerPage!;
     try {
       await page.goto("/worker/me");
+      // 单跑（--grep）时前面的登录步骤没跑，这里补登录（写法同下面
+      // #2453 用例）：没会话时 /worker/me 会重定向到登录页，Worker
+      // 导航不存在，clickNav 会空等。
+      if (page.url().includes("/login")) {
+        await login(page, WORKER_PHONE, "/worker/me");
+      }
       await clickNav(page, /^Worker main navigation$/, /^Jobs$/);
       await expect(page).toHaveURL(/\/worker\/jobs$/);
 
-      const card = page.locator(`a[href="/worker/jobs/${jobId}"]`);
+      const card = page.locator(`a[href="/worker/jobs/${normalJob.id}"]`);
       await expect(card).toHaveCount(1);
       await expect(card).toContainText("~3 km");
       await expect(card).not.toContainText("to pickup");
@@ -5909,14 +5924,22 @@ test.describe.serial("主链路", () => {
         `a[href="/worker/jobs/${deliveryJob.id}"]`,
       );
       await expect(deliveryCard).toHaveCount(1);
-      await expect(deliveryCard).toContainText("Mount Wellington, Auckland");
+      // 取货 / 送达区域（#2429，ADR 0019）：卡片标明两段区域，取货段
+      // 含取货 suburb / 城市，送达段含放开的送达 suburb / 城市。
+      await expect(deliveryCard).toContainText(
+        "Pickup: Mount Wellington, Auckland",
+      );
+      await expect(deliveryCard).toContainText("Drop-off: Ponsonby, Auckland");
       await expect(deliveryCard).toContainText("~3 km to pickup");
       await expect(deliveryCard).toContainText("Pickup to drop-off ~11 km");
-      // 送达地址字段 Grab 前裁剪：SSR HTML（含 loader 数据）里没有 Ponsonby。
-      expect(await page.content()).not.toContain("Ponsonby");
-      // #2428（ADR 0019）：命令层放开送达 suburb / city 后，客户端导航拉的
-      // 列表与详情 loader 数据里仍没有送达街道门牌、邮编和 Pickup
-      // Reference（这两页的卡片 / 详情显示由 #2429 / #2430 接上）。
+      // 街道门牌、Pickup Reference 仍是 restricted：SSR HTML（含 loader
+      // 数据）里没有（送达区域本身已放开，见上面的卡片断言）。
+      const content = await page.content();
+      expect(content).not.toContain("128 Ponsonby Road");
+      expect(content).not.toContain("PM-48213");
+      // #2428（ADR 0019）+ #2429：命令层放开送达 suburb / city，列表卡片
+      // 已显示送达区域；客户端导航拉的列表与详情 loader 数据里仍没有送达
+      // 街道门牌、邮编和 Pickup Reference（详情页的显示由 #2430 接上）。
       for (const path of [
         "/worker/jobs.data",
         `/worker/jobs/${deliveryJob.id}.data`,
@@ -5936,8 +5959,14 @@ test.describe.serial("主链路", () => {
       await expect(card).toContainText("约 3 km");
       await expect(deliveryCard).toContainText("约 3 km 到取货点");
       await expect(deliveryCard).toContainText("取货到送达约 11 km");
+      // #2429：中文界面标明取货 / 送达区域，没有英文标签残留。
+      await expect(deliveryCard).toContainText(
+        "取货：Mount Wellington, Auckland",
+      );
+      await expect(deliveryCard).toContainText("送达：Ponsonby, Auckland");
     } finally {
       await switchLang(page, "en", "/worker/jobs");
+      await cancelE2eJob("requester-1", normalJob.id);
       await cancelE2eJob("requester-1", deliveryJob.id);
     }
   });
@@ -6011,7 +6040,8 @@ test.describe.serial("主链路", () => {
       for (const value of Object.values(doorCoords)) {
         expect(serialized).not.toContain(String(value));
       }
-      // 送达 suburb 的中心点本票不下发（#2428 合并前送达区域不可见）。
+      // 送达侧不下发任何坐标（#2429 起送达 suburb / city 文本已放开，
+      // 坐标仍按 ADR 0017 restricted，行上只有取货 suburb 中心点）。
       // 只看这一行：别的用例可能留下取货在 Ponsonby 的单。
       expect(JSON.stringify(rows[0])).not.toContain(
         String(dropoffCenter!.lat),

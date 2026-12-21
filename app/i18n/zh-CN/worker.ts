@@ -29,6 +29,10 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.jobs.distanceUnder1": "<1 km",
   "worker.jobs.distanceToPickup": "到取货点",
   "worker.jobs.pickupToDropoff": "取货到送达{distance}",
+  // 卡片第二行的取货 / 送达区域标签（#2429），键与 en/worker.ts 一一
+  // 对应；区域串是数据（suburb、城市名），不翻译。
+  "worker.jobs.pickupArea": "取货：{area}",
+  "worker.jobs.dropoffArea": "送达：{area}",
   // 列表的排序切换（#1829），键与 en/worker.ts 一一对应。
   "worker.jobs.sort.label": "排序",
   "worker.jobs.sort.start": "按开始时间",

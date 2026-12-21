@@ -1,8 +1,9 @@
 // Worker 的可抢工单列表（#235，design-system/labors/pages/worker.md
 // 「工单卡片」）：数据经 commandsFor 走查询门面——Grab 前地址按查看者
-// 裁剪，只有区 / 城市（#164）。手机优先，一列卡片：标题 + 到手金额，
-// 第二行区 / 城市、大约距离（#1828，suburb 中心点估算；送货单写明
-// 「到取货点」并另显示「取货到送达」估算）与时间窗口，Organization
+// 裁剪，只有区 / 城市（#164；送货单的送达 suburb / city 由 ADR 0019
+// 放开，#2429 起卡片标明取货 → 送达）。手机优先，一列卡片：标题 + 到手
+// 金额，第二行区 / 城市、大约距离（#1828，suburb 中心点估算；送货单
+// 写明「到取货点」并另显示「取货到送达」估算）与时间窗口，Organization
 // 名义发布的单带 Organization 名称行（#748，ADR 0007，不显示发布的
 // Member），第三行 Requester 评分（#490，聚合 { average, count }，
 // 无评分显示「暂无评分」）；整张卡链接到详情页，卡片上不放抢单按钮
@@ -61,13 +62,22 @@ type OpenJobRow = {
    * Worker 可见，原始浮点不再有防反推的必要），原始 km 留在服务端。
    * 任一 suburb 查不到中心点时是 null（卡片不渲染距离——这种 Job 本来
    * 不可见，只是兜底）。只带数字，不带地址字段（street / postcode 不
-   * 下发；送达 suburb / city 由 #2429 的列表卡片子票接上）。
+   * 下发；送达 suburb / city 已由 #2429 接上，见下面的 dropoffSuburb /
+   * dropoffCity）。
    */
   distanceKm: RoundedDistanceKm | null;
   /** 送货单的取货到送达估算（#1828，同样已取整）：非送货单或查不到中心点是 null。 */
   pickupToDropoffKm: RoundedDistanceKm | null;
   /** 送货单（#1828）：距离按取货点算，卡片写明「到取货点」。 */
   isDelivery: boolean;
+  /**
+   * 送达区域（#2429，ADR 0019）：Worker 浏览开放 Job 时放开的只有区域
+   * 级两列，街道门牌、邮编、Pickup Reference 仍是 restricted，不下发。
+   * 逐字段列（conventions：不整体下发 Job）；非送货单或 Job 没有该字段
+   * 时是 null——两个键都写、写 null，不省略（行的键集合不随送货与否变化）。
+   */
+  dropoffSuburb: string | null;
+  dropoffCity: string | null;
   /**
    * Priority Window 内 Tier 不够时的开放时刻（#744，ISO 字符串，卡片
    * 显示「X 分钟后开放」）：可抢（含 Favorite / Tier 够 / 公开阶段）是
@@ -172,6 +182,11 @@ export async function loader({ request }: Route.LoaderArgs) {
           ? null
           : roundDistanceKm(entry.pickupToDropoffKm),
       isDelivery: entry.job.category?.categoryId === "delivery",
+      // 送达区域（#2429，ADR 0019）：命令层已按浏览视图放开（平铺在
+      // job 上，不是嵌套对象），逐字段带上；没有的字段（非送货单）写
+      // null，不省略键。
+      dropoffSuburb: entry.job.dropoffSuburb ?? null,
+      dropoffCity: entry.job.dropoffCity ?? null,
       // waiting 行带开放时刻（#744），其余行 null：ISO 下发（loader 数据
       // 要过 JSON 序列化），分钟数留给组件渲染时现算。
       opensAt: entry.opensAt === undefined ? null : entry.opensAt.toISOString(),
@@ -343,6 +358,11 @@ export default function WorkerJobsPage() {
           const location = [row.addressSuburb, row.addressCity]
             .filter((part) => part !== null && part !== "")
             .join(", ");
+          // 送达区域（#2429）：与地点同一拼法（「suburb, city」，空段
+          // 过滤），非送货单（两项都 null）拼出空串，回落显示地点。
+          const dropoffArea = [row.dropoffSuburb, row.dropoffCity]
+            .filter((part) => part !== null && part !== "")
+            .join(", ");
           return (
             <li key={row.id}>
               {/* 整张卡是一个链接：卡片上不放抢单按钮，进详情后再抢。 */}
@@ -361,7 +381,28 @@ export default function WorkerJobsPage() {
                     </span>
                   </CardHeader>
                   <p className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
-                    {location && <span>{location}</span>}
+                    {/* 第二行地点（#235 / #1828 / #2429，ADR 0019）：非
+                        送货单显示地点；送货单标明「取货：… → 送达：…」，
+                        区域串 split/join 填进文案（t 不支持插值，写法同
+                        上面的距离说明）。送货行拿不到区域（两段全空）
+                        时回落显示地点。 */}
+                    {row.isDelivery && dropoffArea !== "" ? (
+                      <>
+                        <span>
+                          {t(lang, "worker.jobs.pickupArea")
+                            .split("{area}")
+                            .join(location)}
+                        </span>
+                        {" → "}
+                        <span>
+                          {t(lang, "worker.jobs.dropoffArea")
+                            .split("{area}")
+                            .join(dropoffArea)}
+                        </span>
+                      </>
+                    ) : (
+                      location && <span>{location}</span>
+                    )}
                     {/* 大约距离（#1828，design-system/labors/pages/worker.md
                         第二行：地点、距离、开始时间）：suburb 中心点估算，
                         loader 已取整；查不到中心点（distanceKm null）整段
