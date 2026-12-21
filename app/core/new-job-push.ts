@@ -14,7 +14,11 @@
 // 调用方传 opts.newlyOpenSince（刚跨过的边界）时按「边界前一刻是否
 // 已有资格」差集筛，只推新获得资格的 Worker。#875 再跳过被该 Job 的 Requester 标为
 // Block 的 Worker（组织名义的 Block 也算），「Requester 本人不推」同时
-// 比对以 Organization 名义发布的 Member（publishedBy）。选人条件集中在
+// 比对以 Organization 名义发布的 Member（publishedBy）。#2456 再跳过
+// 生效中的 Ban：任何开放阶段都不发（GLOSSARY「Ban」，与 Grab、
+// Auto-Grab Rule、开放阶段候选人的口径一致，#747 / #2215）。Ban 期间
+// 推过的 Job 已占推送名额（写了 newJobPushedAt），解除或到期后不补推
+// 那张单，只有之后的新单恢复推送。选人条件集中在
 // shouldPush，后续的过滤直接加在那里。
 //
 // 本模块静态 import worker-visibility（连带 nz-suburbs 约 234KB 数据表）：
@@ -43,10 +47,11 @@ export const NEW_JOB_PUSH_DAILY_LIMIT = Number.POSITIVE_INFINITY;
 
 /**
  * 候选判定（#881 起集中在这）：发布的 Requester 本人、可见性、免打扰、
- * Block 四道内存判断，加上 Credential、开放阶段资格两道查库过滤，都
- * 通过才值得抢推送名额。内存判断在前，只有全过的 Worker 才查库（N+1
- * 只发生在 Job 有 Credential 要求、或处于 Priority Window 且 Worker 不是
- * Favorite 时）；#875 的 Block 过滤就在这几道内存判断里，没有另写一套。
+ * Block、生效中的 Ban 五道内存判断，加上 Credential、开放阶段资格两道
+ * 查库过滤，都通过才值得抢推送名额。内存判断在前，只有全过的 Worker
+ * 才查库（N+1 只发生在 Job 有 Credential 要求、或处于 Priority Window
+ * 且 Worker 不是 Favorite 时）；#875 的 Block、#2456 的 Ban 过滤就在
+ * 这几道内存判断里，没有另写一套。
  */
 async function shouldPush(
   deps: { repo: Repository },
@@ -55,6 +60,7 @@ async function shouldPush(
   now: Date,
   phase: JobOpenPhase | undefined,
   mark: RequesterMarkKind | undefined,
+  banned: boolean,
 ): Promise<boolean> {
   // Job 的 Requester 自己不推（哪怕资料匹配）。以 Organization 名义发布
   // 时 requesterId 是 orgId，拦不住发布的 Member，所以再比 publishedBy
@@ -76,6 +82,12 @@ async function shouldPush(
   // Favorite，公开阶段或没有阶段记录时对谁都放行。标记每次推送现查、
   // 不缓存（多实例约束）。
   if (mark === "block") return false;
+  // 生效中的 Ban 不推（#2456，GLOSSARY「Ban」）：任何开放阶段都不发，
+  // 与 Grab、Auto-Grab Rule、开放阶段候选人（#747 / #2215）同口径——
+  // Ban 期间推一张抢不了的单只会白花短信钱。放查库之前：被 Ban 的人
+  // 不触发后面的 Credential、Tier 查询。批量名单在 pushNewJob 里整轮
+  // 查一次（listWorkersWithBan），不逐人查。
+  if (banned) return false;
   // 缺所需有效 Credential 的不推（#881）：与可抢列表（#718）、Grab
   //（#624）同口径——没有记录、pending、rejected、过期都算缺，免得推一
   // 张根本抢不了的单。不要求 Credential 的 Job 完全不查库，推送范围
@@ -117,15 +129,26 @@ export async function pushNewJob(
   job: Job,
   opts?: { newlyOpenSince?: Date },
 ): Promise<number> {
-  const [profiles, phase, marks] = await Promise.all([
+  const [profiles, phase, marks, workersWithBan] = await Promise.all([
     deps.repo.listWorkerProfiles(),
     deps.repo.getJobOpenPhase(job.id),
     // 标记的 owner 与 marketplace.requesterMarkFor(job.requesterId, …)
     // 同口径（ADR 0007）。
     deps.repo.listRequesterMarks(job.requesterId),
+    // 生效中的 Ban 批量查（#2456）：一次调用，查库次数不随 Worker 数
+    // 增长（开放阶段候选人 #2215 同款）。放在循环外：查询失败整轮抛
+    // 错，由规则下轮重试，与 listWorkerProfiles 的处理一致。
+    deps.repo.listWorkersWithBan(deps.clock.now()),
   ]);
   const markByWorker = new Map(
     marks.map((mark) => [mark.workerId, mark.kind] as const),
+  );
+  // 生效中的 Ban（#2456）：整轮共用一份名单，判定口径与候选人一致
+  //（ban !== null，activeBanFromEvents：最后一条事件是 ban 且未到期）。
+  const bannedWorkerIds = new Set(
+    workersWithBan
+      .filter((worker) => worker.ban !== null)
+      .map((worker) => worker.id),
   );
   let sent = 0;
   for (const profile of profiles) {
@@ -139,6 +162,7 @@ export async function pushNewJob(
           now,
           phase,
           markByWorker.get(profile.userId),
+          bannedWorkerIds.has(profile.userId),
         ))
       ) {
         continue;

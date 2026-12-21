@@ -2,7 +2,7 @@
 // claimJobPush 去重后发 newJobAvailable。可见性三条件各留一条「只改
 // 一个字段就收不到」的用例（夹具沿用 worker-visibility.test.ts 的基准
 // Job + Profile：Mount Eden → Ōtāhuhu 约 10.51 km）。
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { localDayKey } from "../i18n/datetime";
 import { FakeClock, FakeNotifier, InMemoryRepository } from "./fakes";
@@ -1005,5 +1005,274 @@ describe("pushNewJob", () => {
         .filter((n) => n.userId === publisher.id)
         .map((n) => n.event),
     ).toEqual([{ kind: "newJobAvailable", jobId: "job-2" }]);
+  });
+
+  // ---- #2456：生效中的 Ban 期间不发新单推送（GLOSSARY「Ban」：Ban 期间
+  // 不能 Grab、Auto-Grab Rule 不触发、不进 Priority Window，#747 / #2215
+  // 已在抢单、自动抢单、开放阶段候选人拦住，推送同口径）。批量查 Ban
+  //（listWorkersWithBan 一次调用），不逐人查。Ban 期间推送过的 Job 已
+  // 占了推送名额（写了 newJobPushedAt），解除 Ban 后不补推这张单，只有
+  // 之后的新单恢复推送 ----
+
+  /** 造一个带资料的真实 Worker（listWorkersWithBan 只列 role=worker 的
+   * users：必须先建用户再存资料，只存资料的 id 不会被 Ban 判到）。 */
+  async function createWorker(
+    repo: InMemoryRepository,
+    phone: string,
+  ): Promise<string> {
+    const user = await repo.createUser({ phone, role: "worker" });
+    await repo.saveWorkerProfile(baseProfile({ userId: user.id }));
+    return user.id;
+  }
+
+  it("生效中的 Ban 不推：不抢推送名额、不发通知，未被 Ban 的 Worker 照常收到（#2456）", async () => {
+    const repo = new InMemoryRepository();
+    const requester = await repo.createUser({
+      phone: "+64211000001",
+      role: "requester",
+    });
+    const banned = await createWorker(repo, "+64211000002");
+    const other = await createWorker(repo, "+64211000003");
+    const operator = await repo.createUser({
+      phone: "+64211000004",
+      role: "operator",
+    });
+    expect(
+      await repo.banWorker({
+        workerId: banned,
+        operatorId: operator.id,
+        reason: "test ban",
+        expiresAt: null,
+        at: NOW,
+      }),
+    ).toBe(true);
+    const claimedFor = recordClaims(repo);
+    const notifier = new FakeNotifier();
+    // 没有阶段记录：开放阶段判断对所有匹配 Worker 放行，只能靠 Ban 拦。
+    const job = baseJob({ requesterId: requester.id });
+
+    const sent = await pushNewJob(
+      { repo, notifier, clock: new FakeClock(NOW) },
+      job,
+    );
+
+    expect(sent).toBe(1);
+    expect(notifier.items.map((n) => n.userId)).toEqual([other]);
+    expect(notifier.items.map((n) => n.event)).toEqual([
+      { kind: "newJobAvailable", jobId: job.id },
+    ]);
+    // 被 Ban 的 Worker 连推送名额都不抢、不写推送记录（同 Block、免打扰）。
+    expect(claimedFor).toEqual([other]);
+  });
+
+  it("已到期的 Ban 照推：到期那一刻起不再拦（activeBanFromEvents 口径）（#2456）", async () => {
+    const repo = new InMemoryRepository();
+    const requester = await repo.createUser({
+      phone: "+64211000001",
+      role: "requester",
+    });
+    const banned = await createWorker(repo, "+64211000002");
+    const operator = await repo.createUser({
+      phone: "+64211000004",
+      role: "operator",
+    });
+    expect(
+      await repo.banWorker({
+        workerId: banned,
+        operatorId: operator.id,
+        reason: "test ban",
+        expiresAt: new Date(NOW.getTime() + 10 * 60_000),
+        at: NOW,
+      }),
+    ).toBe(true);
+    const notifier = new FakeNotifier();
+
+    // 推送时刻已过到期时间（边界按「到期那一刻起不再拦」）。
+    const sent = await pushNewJob(
+      { repo, notifier, clock: new FakeClock(new Date(NOW.getTime() + 10 * 60_000)) },
+      baseJob({ requesterId: requester.id }),
+    );
+
+    expect(sent).toBe(1);
+    expect(notifier.items.map((n) => n.userId)).toEqual([banned]);
+  });
+
+  it("Ban 已解除照推（#2456）", async () => {
+    const repo = new InMemoryRepository();
+    const requester = await repo.createUser({
+      phone: "+64211000001",
+      role: "requester",
+    });
+    const banned = await createWorker(repo, "+64211000002");
+    const operator = await repo.createUser({
+      phone: "+64211000004",
+      role: "operator",
+    });
+    expect(
+      await repo.banWorker({
+        workerId: banned,
+        operatorId: operator.id,
+        reason: "test ban",
+        expiresAt: null,
+        at: NOW,
+      }),
+    ).toBe(true);
+    expect(
+      await repo.unbanWorker({
+        workerId: banned,
+        operatorId: operator.id,
+        reason: "test unban",
+        at: new Date(NOW.getTime() + 5 * 60_000),
+      }),
+    ).toBe(true);
+    const notifier = new FakeNotifier();
+
+    const sent = await pushNewJob(
+      { repo, notifier, clock: new FakeClock(new Date(NOW.getTime() + 10 * 60_000)) },
+      baseJob({ requesterId: requester.id }),
+    );
+
+    expect(sent).toBe(1);
+    expect(notifier.items.map((n) => n.userId)).toEqual([banned]);
+  });
+
+  it("Priority Window 内生效中的 Ban 不推：任何开放阶段都不发，也不查 Tier（#2456）", async () => {
+    const repo = new InMemoryRepository();
+    const requester = await repo.createUser({
+      phone: "+64211000001",
+      role: "requester",
+    });
+    const banned = await createWorker(repo, "+64211000002");
+    const other = await createWorker(repo, "+64211000003");
+    const operator = await repo.createUser({
+      phone: "+64211000004",
+      role: "operator",
+    });
+    await repo.banWorker({
+      workerId: banned,
+      operatorId: operator.id,
+      reason: "test ban",
+      expiresAt: null,
+      at: NOW,
+    });
+    // 两人都是 senior：不看 Ban 的话 Priority Window 内两人都有资格。
+    const tierQueried: string[] = [];
+    repo.workerTierStats = async (workerId) => {
+      tierQueried.push(workerId);
+      return statsFor(50, 4.5);
+    };
+    await repo.saveJobOpenPhase("job-1", basePhase());
+    const notifier = new FakeNotifier();
+    // 推送时刻 = favoriteUntil：Priority Window 内非 Favorite 要查 Tier
+    // 才知道有没有资格。
+    const clock = new FakeClock(new Date(NOW.getTime() + 30 * 60_000));
+
+    const sent = await pushNewJob(
+      { repo, notifier, clock },
+      baseJob({ requesterId: requester.id }),
+    );
+
+    expect(sent).toBe(1);
+    expect(notifier.items.map((n) => n.userId)).toEqual([other]);
+    // 对照组确实被查过 Tier，下面「被 Ban 者没查」不是空过。
+    expect(tierQueried).toContain(other);
+    expect(tierQueried.filter((id) => id === banned)).toEqual([]);
+  });
+
+  it("批量查 Ban：listWorkersWithBan 整轮 1 次，不逐人查 activeBanFor（#2456）", async () => {
+    const repo = new InMemoryRepository();
+    const requester = await repo.createUser({
+      phone: "+64211000001",
+      role: "requester",
+    });
+    const operator = await repo.createUser({
+      phone: "+64211000004",
+      role: "operator",
+    });
+    const bannedA = await createWorker(repo, "+64211000002");
+    const bannedB = await createWorker(repo, "+64211000005");
+    const plainC = await createWorker(repo, "+64211000006");
+    const plainD = await createWorker(repo, "+64211000007");
+    for (const worker of [bannedA, bannedB]) {
+      expect(
+        await repo.banWorker({
+          workerId: worker,
+          operatorId: operator.id,
+          reason: "test ban",
+          expiresAt: null,
+          at: NOW,
+        }),
+      ).toBe(true);
+    }
+    const notifier = new FakeNotifier();
+
+    const banBatch = vi.spyOn(repo, "listWorkersWithBan");
+    const perWorker = vi.spyOn(repo, "activeBanFor");
+    const sent = await pushNewJob(
+      { repo, notifier, clock: new FakeClock(NOW) },
+      baseJob({ requesterId: requester.id }),
+    );
+
+    // 候选判定只批量查一次 Ban：查库次数不随 Worker 数增长（#2215 同款）。
+    expect(banBatch).toHaveBeenCalledTimes(1);
+    expect(perWorker).not.toHaveBeenCalled();
+    expect(sent).toBe(2);
+    expect(notifier.items.map((n) => n.userId).sort()).toEqual(
+      [plainC, plainD].sort(),
+    );
+  });
+
+  it("Ban 判断在查库之前：被 Ban 的 Worker 不查 Credential（#2456）", async () => {
+    const repo = new InMemoryRepository();
+    const requester = await repo.createUser({
+      phone: "+64211000001",
+      role: "requester",
+    });
+    const banned = await createWorker(repo, "+64211000002");
+    const other = await createWorker(repo, "+64211000003");
+    const operator = await repo.createUser({
+      phone: "+64211000004",
+      role: "operator",
+    });
+    await repo.banWorker({
+      workerId: banned,
+      operatorId: operator.id,
+      reason: "test ban",
+      expiresAt: null,
+      at: NOW,
+    });
+    // 两人都持有效 plumber：不看 Ban 的话两人都会被查 Credential 并收到。
+    for (const [index, worker] of [banned, other].entries()) {
+      await repo.createWorkerCredential({
+        id: `wc-2456-${worker}`,
+        workerId: worker,
+        typeId: "plumber",
+        licenceNumber: `PL-2456-${index}`,
+        photoRef: `photo-2456-${index}`,
+        status: "verified",
+        expiresAt: new Date(NOW.getTime() + 90 * 24 * 3600_000),
+        reviewedBy: "operator-1",
+        reviewedAt: NOW,
+        submittedAt: NOW,
+      });
+    }
+    const credentialQueried: string[] = [];
+    const originalCredentials = repo.listWorkerCredentials.bind(repo);
+    repo.listWorkerCredentials = async (workerId) => {
+      credentialQueried.push(workerId);
+      return originalCredentials(workerId);
+    };
+    const notifier = new FakeNotifier();
+
+    const sent = await pushNewJob(
+      { repo, notifier, clock: new FakeClock(NOW) },
+      baseJob({ requesterId: requester.id, requiredCredentials: ["plumber"] }),
+    );
+
+    expect(sent).toBe(1);
+    expect(notifier.items.map((n) => n.userId)).toEqual([other]);
+    // 对照组确实被查过，下面「被 Ban 者没查」不是空过。
+    expect(credentialQueried).toContain(other);
+    expect(credentialQueried.filter((id) => id === banned)).toEqual([]);
   });
 });
