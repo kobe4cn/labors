@@ -28,7 +28,7 @@
 
 ## Grab 之前不用精确坐标
 
-接单列表的“约 X km”**始终**按 ADR 0009 的 suburb 中心点计算，即使 Job 存了精确坐标也一样。Grab 之前精确到百米的距离，结合 Worker 自己的位置，能反推出大致门牌，等于绕开“Grab 之前只给 suburb”（Spec 第 41 条、#40）。精确坐标只在 Grab 之后用于定位核对和导航。
+接单列表的“约 X km”**始终**按 ADR 0009 的 suburb 中心点计算，即使 Job 存了精确坐标也一样。Grab 之前精确到百米的距离，结合 Worker 自己的位置，能反推出大致门牌，等于绕开“Grab 之前只给 suburb”（Spec 第 41 条、#40）。精确坐标只在 Grab 之后用于定位核对和导航。（修订：[ADR 0020](0020-worker-jobs-map-view.md) 允许 Worker 一侧的起点换成浏览器里的设备当前位置，Job 一侧仍只用 suburb 中心点。）
 
 ## 保存期限
 
