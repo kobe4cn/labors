@@ -53,22 +53,25 @@ export async function loader({ request }: Route.LoaderArgs) {
 //
 // 下拉是非受控 select，defaultValue 只在挂载时取一次。root 不重挂载而 lang
 // 变了时（登录后、任意 action 之后所有 loader 重新校验），文案和 <html lang>
-// 都换了，下拉却停在挂载时的值，一点「切换」就退回旧语言（#1208）。所以
-// select 按 lang 加 key：lang 变化时重挂载（代价是失焦），lang 没变时保留
-// 用户选了还没提交的值。不要改成受控 value + 本地 state：lang 变化时还得
+// 都换了，下拉却停在挂载时的值。所以 select 按 lang 加 key：lang 变化时
+// 重挂载（代价是失焦），让非受控 select 的选中项和当前语言一致；lang 没变时
+// 保留用户选了还没提交的值。不要改成受控 value + 本地 state：lang 变化时还得
 // 再同步一次本地 state，容易漏。
+//
+// 选中即切换（#2440）：onChange 里选到另一种语言立即 requestSubmit()，没有
+// 可见的「切换」按钮。仍用 RR 的 <Form>（不要 fetcher、不要 form.submit()，
+// 后者会绕过客户端路由整页提交），禁用 JS 时退化成原生表单提交，<noscript>
+// 里的按钮兜底提交（React 不水合 noscript 内容，里面不放有状态的东西）。
+// 水合完成之前改下拉不会提交，这段空窗可以接受——禁 JS 时有 noscript 按钮。
+// 平台差异（#2440 decided 评论）：Windows/Linux 的 Chrome 在收起的下拉上按
+// 上下方向键会直接触发 change，也就直接提交切换；macOS 和手机要打开弹出
+// 列表确认后才触发。只有两种语言，误触一次切过去再选回来即可。
 function LanguageSwitcher({ lang, loggedIn }: { lang: Lang; loggedIn: boolean }) {
   const { pathname, search } = useLocation();
   return (
     <div className="flex flex-none items-center justify-end gap-3 bg-muted px-4 py-1.5">
       <Form method="post" action="/lang" className="flex items-center gap-3">
         <input type="hidden" name="redirectTo" value={`${pathname}${search}`} />
-        <label
-          htmlFor="lang"
-          className="text-sm text-muted-foreground"
-        >
-          {t(lang, "common.switcher.lang")}
-        </label>
         {/* 字号 text-base、sm: 起回落 text-sm：手机宽度 16px，防 iOS Safari 聚焦
             自动放大（#2423）。不复用 CONTROL_CLASS，那串带 w-full 会把顶栏下拉撑满。 */}
         <select
@@ -76,17 +79,27 @@ function LanguageSwitcher({ lang, loggedIn }: { lang: Lang; loggedIn: boolean })
           id="lang"
           name="lang"
           defaultValue={lang}
+          aria-label={t(lang, "common.switcher.lang")}
+          onChange={(e) => {
+            if (e.currentTarget.value !== lang) {
+              e.currentTarget.form?.requestSubmit();
+            }
+          }}
           className="min-h-11 cursor-pointer rounded-control border border-input bg-card px-3 text-base sm:text-sm text-foreground"
         >
           {SUPPORTED_LANGS.map((supported) => (
             <option key={supported} value={supported}>
-              {t(lang, `common.lang.${supported}`)}
+              {t(lang, `common.switcher.option.${supported}`)}
             </option>
           ))}
         </select>
-        <Button type="submit" variant="secondary">
-          {t(lang, "common.switcher.submit")}
-        </Button>
+        {/* noscript 退路（#2440）：禁用 JS 时 onChange 不触发，靠这个按钮提交。
+            启用 JS 的浏览器把 noscript 内容当纯文本，按钮不可见、不可点。 */}
+        <noscript>
+          <Button type="submit" variant="secondary">
+            {t(lang, "common.switcher.submit")}
+          </Button>
+        </noscript>
       </Form>
       {/* 账号页入口（#1030）：只在已登录时出现，放在 /lang 的 Form 之外，
           免得点它把语言一起提交；可点元素 ≥ 44px（#52）。错误页拿不到

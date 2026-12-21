@@ -258,9 +258,7 @@ test("Worker：种子 worker-1 从抢单列表点进详情页看到同一张已�
   // 「Photos」「Job photo 1」），先走真实的 /lang action 切回英文（写法同
   // main-flow）。switchLang 跳回 /，再落到角色首页（抢单列表）。
   await switchLang(workerPage, "en");
-  await expect(
-    workerPage.getByText("Language", { exact: true }),
-  ).toBeVisible();
+  await expect(workerPage.getByLabel("Language")).toBeVisible();
   await expect(workerPage).toHaveURL(/\/worker\/jobs$/);
   forbidDirectNavigation(workerPage);
   await clickNav(workerPage, /Worker main navigation/, /^Jobs$/);

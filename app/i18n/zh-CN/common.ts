@@ -5,7 +5,11 @@ import enCommon from "../en/common";
 const zhCN: Record<keyof typeof enCommon, string> = {
   // 语言切换器
   "common.switcher.lang": "语言",
+  // 只用于 noscript 退路（#2440）
   "common.switcher.submit": "切换",
+  // 选项显示语言自身的名称，不随界面语言翻译（#2440）；值与 en 相同
+  "common.switcher.option.en": "English",
+  "common.switcher.option.zh-CN": "中文",
   "common.lang.en": "English",
   "common.lang.zh-CN": "简体中文",
   // Punctuation（标点也走字典，避免英文界面出现全角符号）
