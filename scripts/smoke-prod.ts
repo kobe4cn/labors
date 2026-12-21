@@ -98,6 +98,7 @@ import {
   startExternalApiStub,
   type ExternalApiStub,
 } from "./external-api-stub";
+import { findSuburbTableLeaks } from "./client-bundle-leak";
 import { s3Env, startS3Stub, type S3Stub } from "./s3-stub";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -1693,21 +1694,11 @@ async function main(): Promise<void> {
     );
   }
 
-  // 客户端 bundle 不含 suburb 大表（#2459）：nz-suburbs 靠所有调用方动态
-  // import 才没进客户端包，把表（或任何引用它的模块）静态 import 进客户端
-  // 模块时这条变红。递归读 build/client 全部 .js 产物（含嵌套目录）比对
-  // 特征串：选两个冷门的城区名，普通的「Auckland」会撞上业务文案。
-  const clientJsNames = (await readdir(join(ROOT, "build", "client"), { recursive: true }))
-    .filter((name) => name.endsWith(".js"));
-  const bundleHits: string[] = [];
-  for (const name of clientJsNames) {
-    const text = await readFile(join(ROOT, "build", "client", name), "utf8");
-    if (text.includes("Manukau Heads") || text.includes("Conifer Grove")) {
-      bundleHits.push(name);
-    }
-  }
+  // 客户端 bundle 不含 suburb 大表（#2459）：递归扫 build/client 下全部文件
+  // （含 assets 及嵌套目录，不限 .js），细节见 scripts/client-bundle-leak.ts。
+  const bundleHits = await findSuburbTableLeaks(join(ROOT, "build", "client"));
   check(
-    "build/client 的全部 .js 产物都不含 LINZ suburb 表特征串（#2459）",
+    "build/client 的全部文件都不含 LINZ suburb 表特征串（#2459）",
     bundleHits.length === 0,
     bundleHits.length === 0
       ? "未泄露"
