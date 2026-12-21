@@ -1046,6 +1046,33 @@ export function targetGroupHealthCheckViolations(tf: string): string[] {
 }
 
 /**
+ * 目标组显式设置较短的 deregistration_delay（1–120 秒）：Worker 抢单页
+ * 的 SSE 长连接不会自己结束，默认 300 秒会把滚动部署 / 缩容时的每个旧
+ * 任务拖满（#2469）。
+ */
+export function targetGroupDeregistrationDelayViolations(tf: string): string[] {
+  const blocks = resourceBlocks(tf, "aws_lb_target_group");
+  if (blocks.length === 0) return ["没有 aws_lb_target_group"];
+  const violations: string[] = [];
+  for (const block of blocks) {
+    const match = /\bderegistration_delay\s*=\s*(\d+)\b/.exec(block.body);
+    if (match === null) {
+      violations.push(
+        `${block.name}：没有设 deregistration_delay（默认 300 秒会被 SSE 长连接拖满）`,
+      );
+      continue;
+    }
+    const delay = Number(match[1]);
+    if (delay < 1 || delay > 120) {
+      violations.push(
+        `${block.name}：deregistration_delay 取 ${delay} 秒，要在 1–120 之间（默认的 300 秒会被 SSE 长连接拖满）`,
+      );
+    }
+  }
+  return violations;
+}
+
+/**
  * web_min_tasks 必须在 validation 里要求 >= 2：多实例约定，缩回单实例
  * 就会在部署与故障时断服。
  */
@@ -1880,6 +1907,12 @@ describe("infra/ 约定：应用运行层（3b：ECR / ALB / ECS / Secrets Manag
     expect(targetGroupHealthCheckViolations(readTfSources())).toEqual([]);
   });
 
+  it("目标组显式设置较短的 deregistration_delay", () => {
+    expect(targetGroupDeregistrationDelayViolations(readTfSources())).toEqual(
+      [],
+    );
+  });
+
   it("80 监听器 301 跳 HTTPS，443 监听器挂 ACM 证书转发 web", () => {
     const tf = readTfSources();
     expect(httpListenerViolations(tf)).toEqual([]);
@@ -2616,6 +2649,45 @@ describe("3b 约定坏样例（去掉对应检查就要变红）", () => {
       ].join("\n"),
       targetGroupHealthCheckViolations,
       "健康检查路径不是 /healthz",
+    ],
+    [
+      "目标组没写 deregistration_delay",
+      [
+        'resource "aws_lb_target_group" "web" {',
+        '  name        = "tg"',
+        "  port        = 3000",
+        '  protocol    = "HTTP"',
+        '  target_type = "ip"',
+        "  vpc_id      = aws_vpc.main.id",
+        "",
+        "  health_check {",
+        '    path    = "/healthz"',
+        '    matcher = "200"',
+        "  }",
+        "}",
+      ].join("\n"),
+      targetGroupDeregistrationDelayViolations,
+      "没有设 deregistration_delay",
+    ],
+    [
+      "目标组 deregistration_delay 写回默认的 300 秒",
+      [
+        'resource "aws_lb_target_group" "web" {',
+        '  name                 = "tg"',
+        "  port                 = 3000",
+        '  protocol             = "HTTP"',
+        '  target_type          = "ip"',
+        "  vpc_id               = aws_vpc.main.id",
+        "  deregistration_delay = 300",
+        "",
+        "  health_check {",
+        '    path    = "/healthz"',
+        '    matcher = "200"',
+        "  }",
+        "}",
+      ].join("\n"),
+      targetGroupDeregistrationDelayViolations,
+      "1–120",
     ],
     [
       "80 监听器直接转发不跳 HTTPS",

@@ -9,12 +9,24 @@ resource "aws_lb" "app" {
 
 # 健康检查打 /healthz（连不上库或查库超时返回 503）：库挂了会把全部 Web
 # 任务摘掉，interval 15 / unhealthy_threshold 5 是有意放宽，别收紧。
+# deregistration_delay 取 60（#2469）：滚动部署 / 缩容时 ECS 先把任务从
+# 目标组摘掉，ALB 等排空（连接自然结束，或到 deregistration_delay 掐断）
+# 过完才发 SIGTERM。Worker 抢单页的 SSE 长连接不会自己结束，默认 300 秒
+# 会把每个旧任务拖满，部署和缩容明显变慢。取 60 秒是和 ALB 默认
+# idle_timeout（这里没设）对齐：证据照片 multipart 直接经服务端上传、
+# 没有大小上限也不压缩（每单最多 10 张），60 秒覆盖弱网下摘除那一刻正
+# 在传的请求。到点 ALB 掐断仍开着的 SSE，浏览器自动重连到新任务并在重
+# 连成功时补刷新一次，不会漏单。Web 容器没设 stopTimeout（Fargate 默认
+# 30 秒）是有意不改：SIGTERM 在排空之后才发，应用收尾只剩残留请求
+# （#2193 的 SSE / LISTEN 关闭是同步的），30 秒足够。health_check 块
+# 维持上面的放宽不动。
 resource "aws_lb_target_group" "web" {
-  name        = "${var.project}-${var.environment}-web"
-  port        = var.app_port
-  protocol    = "HTTP"
-  target_type = "ip"
-  vpc_id      = aws_vpc.main.id
+  name                 = "${var.project}-${var.environment}-web"
+  port                 = var.app_port
+  protocol             = "HTTP"
+  target_type          = "ip"
+  vpc_id               = aws_vpc.main.id
+  deregistration_delay = 60
 
   health_check {
     path                = "/healthz"

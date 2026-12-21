@@ -124,7 +124,12 @@ function isPublicJobField(key: string): boolean {
  * suburb / 城市——Worker 抢单前就要判断这单顺不顺路，只有区域级信息
  * 可见（ADR 0017）。只放宽这一档：街道门牌、邮编、Pickup Reference、
  * 坐标仍按分级表 restricted；Acceptance、Dispute 结案、免责退出、
- * 放弃、取消之后的档位不变（Job 不是 open 就不补，#473 其余口径不变）。
+ * 取消之后的档位不变（Job 已不是 open 就不补，#473 其余口径不变）。
+ * 「放弃」不属于这批状态：放弃后 Job 回到 open，放弃的 Worker 再看
+ * 这单拿不到 assignment——派单页（worker.assignments.$assignmentId）
+ * 调的是默认 getJob（不带 openJobBrowsing，走 jobViewFor），而
+ * visibleJobAndAssignment 里的 getAssignmentForJob 跳过已放弃的记录
+ *（#892），于是按「别的 Worker」裁剪，看到的正是本视图的档位。
  * 非 Worker（含别的 Requester）与 jobViewFor 相同；本单在岗 Worker 等
  * 拿到完整视图的查看者原样返回（jobViewFor 返回同一对象，没有要补的
  * 键）。补回用条件展开：Job 本身没有的键（非送货单）不补 undefined，
@@ -139,8 +144,11 @@ export function jobViewForOpenJobBrowsing(
   const view = jobViewFor(viewer, job, assignment, dispute);
   // 只放宽 Worker 的浏览：非 Worker（含别的 Requester）与 jobViewFor
   // 相同；完整视图（本单在岗 Worker 等同一个对象）没有要补的键；
-  // Job 不是开放状态不补（Acceptance、退出、结案、放弃、取消之后
-  // 不下发送达字段，#473 其余口径不变）。
+  // Job 不是开放状态不补（Acceptance、退出、结案、取消之后不下发
+  // 送达字段，#473 其余口径不变）。「放弃」不算这一类：放弃后 Job
+  // 回到 open，派单页走默认 getJob、getAssignmentForJob 又跳过已放弃
+  // 的记录（#892），放弃的 Worker 拿不到 assignment，按「别的
+  // Worker」裁剪——本视图就是它看到的档位。
   if (viewer.role !== "worker" || view === job || job.status !== "open") {
     return view;
   }

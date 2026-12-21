@@ -570,18 +570,42 @@ test.describe.serial("主链路", () => {
     ).toHaveAttribute("href", "/login");
     // 模板的 React Router 宣传块已随 app/welcome/ 删除。
     await expect(page.getByText("React Router")).toHaveCount(0);
-    // 语言切换只有两个选项：English 和简体中文（#584）。
+    // 语言切换只有两个选项，选项显示语言自身的名称，不随界面语言翻译（#584、#2440）。
     const langSelect = page.getByLabel("Language");
     await expect(langSelect.locator("option")).toHaveCount(2);
     await expect(langSelect.locator("option")).toHaveText([
       "English",
-      "简体中文",
+      "中文",
     ]);
+    // 选中即切换（#2440）：水合后的页面上没有可见的「切换」按钮。noscript
+    // 里的退路在启用 JS 的浏览器里是纯文本，角色查询找不到它；若水合失败
+    // React 把 noscript 子树客户端渲染出来，这里就会变红。
+    await expect(
+      page.getByRole("button", { name: /Switch|切换/ }),
+    ).toHaveCount(0);
+    await expect(langSelect).toHaveValue("en");
 
-    await switchLang(page, "zh-CN", "/");
+    // 选中即切换（#2440 Browser check）：带查询串打开首页，等水合完（水合前
+    // 改下拉不会提交），在下拉里选「中文」，不点任何按钮页面就换成中文；
+    // 路径和查询串不变，下拉选中 zh-CN，aria-label 换成「语言」。
+    await page.goto("/?from=e2e");
+    await page.waitForLoadState("networkidle");
+    await page.getByLabel("Language").selectOption("zh-CN");
+    await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
+    await expect(page).toHaveURL(/\/\?from=e2e$/);
+    const zhSelect = page.getByLabel("语言");
+    await expect(zhSelect).toHaveValue("zh-CN");
+    await expect(zhSelect).toHaveAttribute("aria-label", "语言");
     await expect(page.getByRole("heading", { level: 1 })).toHaveText(
       "欢迎使用 Labors",
     );
+    // 键盘可操作：从页首按 Tab 第一个落到语言下拉，全局 :focus-visible 的
+    // 焦点环（实线 outline）可见。
+    await page.goto("/");
+    await page.waitForLoadState("networkidle");
+    await page.keyboard.press("Tab");
+    await expect(zhSelect).toBeFocused();
+    await expect(zhSelect).toHaveCSS("outline-style", "solid");
     await expect(
       page.getByRole("link", { name: "登录" }),
     ).toHaveAttribute("href", "/login");
@@ -594,7 +618,7 @@ test.describe.serial("主链路", () => {
 
   // #1717：公开法务页 /privacy、/terms 未登录可访问，正文来自 app/legal，
   // draft 时顶部有「待律师定稿」标记。排在 Requester 登录之前（此刻没有会话）；
-  // 用页顶的语言切换（下拉 + Switch）切中文，断言完切回英文。
+  // 用页顶的语言切换（选中即切换，#2440）切中文，断言完切回英文。
   test("法务页：未登录打开 /privacy 与 /terms，200、待定稿标记，语言切换生效（#1717）", async () => {
     const page = requesterPage!;
     const privacy = await page.goto("/privacy");
@@ -612,7 +636,6 @@ test.describe.serial("主链路", () => {
     }
 
     await page.getByLabel("Language").selectOption("zh-CN");
-    await page.getByRole("button", { name: "Switch" }).click();
     await expect(page.getByRole("heading", { level: 1 })).toHaveText(
       "隐私政策",
     );
@@ -665,7 +688,6 @@ test.describe.serial("主链路", () => {
     ).toHaveAttribute("href", "/terms");
 
     await page.getByLabel("Language").selectOption("zh-CN");
-    await page.getByRole("button", { name: "Switch" }).click();
     await expect(page.getByRole("heading", { level: 1 })).toHaveText(
       "隐私政策",
     );
@@ -689,8 +711,8 @@ test.describe.serial("主链路", () => {
   test("账号页：未登录没有 Account 入口，直接访问跳登录页（#1030）", async () => {
     const page = requesterPage!;
     await page.goto("/");
-    // 语言切换条本身在（Switch 按钮可见），再断言没有 Account 链接。
-    await expect(page.getByRole("button", { name: "Switch" })).toBeVisible();
+    // 语言切换条本身在（带 aria-label 的下拉可见，#2440），再断言没有 Account 链接。
+    await expect(page.getByLabel("Language")).toBeVisible();
     await expect(page.getByRole("link", { name: "Account" })).toHaveCount(0);
 
     await page.goto("/account");
@@ -943,14 +965,14 @@ test.describe.serial("主链路", () => {
   // 语言下拉跟上 root loader 返回的 lang（#1208）：下拉是非受控 select，
   // defaultValue 只在挂载时取一次。同一个文档里 root loader 重新校验出另一种
   // 语言时（zh-CN 用户在新浏览器登录、或提交任意表单之后），文案和
-  // <html lang> 都换了，下拉却停在挂载时的值，一点「切换」就退回旧语言。
-  // 复现要点有两个：root 不重挂载（打标记证明全程是同一个文档）；lang 的
-  // 变化不经过下拉自己的表单（直接改 users.lang）。触发重新校验用提交账号页
-  // 的表单（姓名留空，不改数据）：action 之后所有 loader 都重验证；只换路径
-  // 的 <Link>（下面点 Account 进账号页那一下）不会重验证 root loader。
+  // <html lang> 都换了，下拉却停在挂载时的值（select 按 lang 重挂载修掉，
+  // #2440）。复现要点有两个：root 不重挂载（打标记证明全程是同一个文档）；
+  // lang 的变化不经过下拉自己的表单（直接改 users.lang）。触发重新校验用
+  // 提交账号页的表单（姓名留空，不改数据）：action 之后所有 loader 都重验证；
+  // 只换路径的 <Link>（下面点 Account 进账号页那一下）不会重验证 root loader。
   // 沿用前面用例留下的登录态（发码有 60 秒限频，同一账号不重复登录），所以
   // 单独跑要带上登录用例：npm run e2e -- -g "Requester 登录|1208"。
-  test("语言下拉跟得上 users.lang：客户端提交后与 html lang 一致，未提交前可改，点「切换」写回偏好（#1208）", async () => {
+  test("语言下拉跟得上 users.lang：客户端提交后与 html lang 一致，选中即切换写回偏好（#1208、#2440）", async () => {
     const page = requesterPage!;
     // 下拉在 root 的语言切换条上，全页只有一个 #lang。
     const langSelect = page.locator("#lang");
@@ -987,19 +1009,15 @@ test.describe.serial("主链路", () => {
       await saveButton.click();
       await saving;
 
-      // 页面已是中文（切换条的标签也换了），下拉跟着是 zh-CN（验收标准 1）。
+      // 页面已是中文（切换条的 aria-label 也换了），下拉跟着是 zh-CN（验收标准 1）。
       await expect(html).toHaveAttribute("lang", "zh-CN");
       expect(await sameDocument()).toBe(true);
-      await expect(page.locator('label[for="lang"]')).toHaveText("语言");
+      await expect(langSelect).toHaveAttribute("aria-label", "语言");
       await expect(langSelect).toHaveValue("zh-CN");
 
-      // 选了别的语言、还没点「切换」：下拉显示所选值，页面语言不变（验收标准 2）。
+      // 选中即切换（#2440）：选 en 立即提交，不用点「切换」——偏好写回
+      // users.lang，跳回原页 /account，页面回到英文，全程还是同一个文档。
       await langSelect.selectOption("en");
-      await expect(langSelect).toHaveValue("en");
-      await expect(html).toHaveAttribute("lang", "zh-CN");
-
-      // 点「切换」：偏好写回 users.lang，跳回原页 /account，页面回到英文。
-      await page.getByRole("button", { name: "切换", exact: true }).click();
       await expect(html).toHaveAttribute("lang", "en");
       await expect(page).toHaveURL(/\/account$/);
       await expect(langSelect).toHaveValue("en");
@@ -5178,7 +5196,7 @@ test.describe.serial("主链路", () => {
     // zh-CN；本票断言的是英文 403 文案，先走真实的 /lang action 切回英文
     //（support/lang 的原生表单提交）。
     await switchLang(page, "en");
-    await expect(page.getByText("Language", { exact: true })).toBeVisible();
+    await expect(page.getByLabel("Language")).toBeVisible();
 
     const response = await page.goto("/requester/jobs");
     expect(response?.status()).toBe(403);
@@ -5863,13 +5881,22 @@ test.describe.serial("主链路", () => {
     }
   });
 
-  // 大约距离（#1828，票面 Browser check）：worker-1 常驻 Ōtāhuhu，夹具单在
-  // Mount Wellington——suburb 中心点估算约 3.48 km，卡片「~3 km」；送货单
-  // 取货 Mount Wellington、送达 Ponsonby（约 11.31 km），卡片写明「to
-  // pickup」并另显示「Pickup to drop-off ~11 km」，送达 suburb 不下发。
-  // 数值口径以 app/core/job-distance.test.ts 为准。送货单验完即取消，
+  // 大约距离（#1828，票面 Browser check）+ 取货 / 送达区域（#2429，ADR
+  // 0019）：worker-1 常驻 Ōtāhuhu，普通单取货 Mount Wellington——suburb
+  // 中心点估算约 3.48 km，卡片「~3 km」；送货单取货 Mount Wellington、
+  // 送达 Ponsonby（约 11.31 km），卡片写明「to pickup」并另显示
+  //「Pickup to drop-off ~11 km」，区域级标明「Pickup: … → Drop-off: …」，
+  // 街道门牌、邮编与 Pickup Reference 仍不下发。
+  // 数值口径以 app/core/job-distance.test.ts 为准。两张单验完即取消，
   // 不影响后面按列表断言的用例。
-  test("worker-1 可抢列表：卡片显示大约距离，送货单写明到取货点，中英文（#1828）", async () => {
+  test("worker-1 可抢列表：卡片显示大约距离与取货 / 送达区域，送货单写明到取货点，中英文（#1828、#2429）", async () => {
+    // 两张单都在本用例里发（写法同下面的排序用例）：普通单默认取货
+    // Mount Wellington（离常驻 Ōtāhuhu 约 3.5 km）。不借用前面的夹具
+    // jobId——单跑（--grep）时那个用例没跑，jobId 是空串。
+    const normalJob = await publishE2eJob(
+      "requester-1",
+      "E2E distance normal job",
+    );
     const deliveryJob = await publishE2eJob(
       "requester-1",
       "E2E distance delivery job",
@@ -5878,10 +5905,16 @@ test.describe.serial("主链路", () => {
     const page = workerPage!;
     try {
       await page.goto("/worker/me");
+      // 单跑（--grep）时前面的登录步骤没跑，这里补登录（写法同下面
+      // #2453 用例）：没会话时 /worker/me 会重定向到登录页，Worker
+      // 导航不存在，clickNav 会空等。
+      if (page.url().includes("/login")) {
+        await login(page, WORKER_PHONE, "/worker/me");
+      }
       await clickNav(page, /^Worker main navigation$/, /^Jobs$/);
       await expect(page).toHaveURL(/\/worker\/jobs$/);
 
-      const card = page.locator(`a[href="/worker/jobs/${jobId}"]`);
+      const card = page.locator(`a[href="/worker/jobs/${normalJob.id}"]`);
       await expect(card).toHaveCount(1);
       await expect(card).toContainText("~3 km");
       await expect(card).not.toContainText("to pickup");
@@ -5891,14 +5924,22 @@ test.describe.serial("主链路", () => {
         `a[href="/worker/jobs/${deliveryJob.id}"]`,
       );
       await expect(deliveryCard).toHaveCount(1);
-      await expect(deliveryCard).toContainText("Mount Wellington, Auckland");
+      // 取货 / 送达区域（#2429，ADR 0019）：卡片标明两段区域，取货段
+      // 含取货 suburb / 城市，送达段含放开的送达 suburb / 城市。
+      await expect(deliveryCard).toContainText(
+        "Pickup: Mount Wellington, Auckland",
+      );
+      await expect(deliveryCard).toContainText("Drop-off: Ponsonby, Auckland");
       await expect(deliveryCard).toContainText("~3 km to pickup");
       await expect(deliveryCard).toContainText("Pickup to drop-off ~11 km");
-      // 送达地址字段 Grab 前裁剪：SSR HTML（含 loader 数据）里没有 Ponsonby。
-      expect(await page.content()).not.toContain("Ponsonby");
-      // #2428（ADR 0019）：命令层放开送达 suburb / city 后，客户端导航拉的
-      // 列表与详情 loader 数据里仍没有送达街道门牌、邮编和 Pickup
-      // Reference（这两页的卡片 / 详情显示由 #2429 / #2430 接上）。
+      // 街道门牌、Pickup Reference 仍是 restricted：SSR HTML（含 loader
+      // 数据）里没有（送达区域本身已放开，见上面的卡片断言）。
+      const content = await page.content();
+      expect(content).not.toContain("128 Ponsonby Road");
+      expect(content).not.toContain("PM-48213");
+      // #2428（ADR 0019）+ #2429：命令层放开送达 suburb / city，列表卡片
+      // 已显示送达区域；客户端导航拉的列表与详情 loader 数据里仍没有送达
+      // 街道门牌、邮编和 Pickup Reference（详情页的显示由 #2430 接上）。
       for (const path of [
         "/worker/jobs.data",
         `/worker/jobs/${deliveryJob.id}.data`,
@@ -5918,8 +5959,14 @@ test.describe.serial("主链路", () => {
       await expect(card).toContainText("约 3 km");
       await expect(deliveryCard).toContainText("约 3 km 到取货点");
       await expect(deliveryCard).toContainText("取货到送达约 11 km");
+      // #2429：中文界面标明取货 / 送达区域，没有英文标签残留。
+      await expect(deliveryCard).toContainText(
+        "取货：Mount Wellington, Auckland",
+      );
+      await expect(deliveryCard).toContainText("送达：Ponsonby, Auckland");
     } finally {
       await switchLang(page, "en", "/worker/jobs");
+      await cancelE2eJob("requester-1", normalJob.id);
       await cancelE2eJob("requester-1", deliveryJob.id);
     }
   });
@@ -5993,7 +6040,8 @@ test.describe.serial("主链路", () => {
       for (const value of Object.values(doorCoords)) {
         expect(serialized).not.toContain(String(value));
       }
-      // 送达 suburb 的中心点本票不下发（#2428 合并前送达区域不可见）。
+      // 送达侧不下发任何坐标（#2429 起送达 suburb / city 文本已放开，
+      // 坐标仍按 ADR 0017 restricted，行上只有取货 suburb 中心点）。
       // 只看这一行：别的用例可能留下取货在 Ponsonby 的单。
       expect(JSON.stringify(rows[0])).not.toContain(
         String(dropoffCenter!.lat),
