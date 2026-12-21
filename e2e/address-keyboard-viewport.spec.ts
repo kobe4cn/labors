@@ -39,7 +39,10 @@ const ACCOUNT = {
 } as const;
 const SCREENSHOT_DIR = "test-results/2452";
 
-/** 第一条候选的盒子要完整落在近似键盘的视口（0–VIEWPORT.height）内。 */
+/** 第一条候选的盒子要完整落在近似键盘的视口（0–VIEWPORT.height）内。
+ *  用 expect.poll 轮询：滚动发生在 React passive effect（paint 之后），
+ *  一次性读 box 可能读到滚动前的位置；去掉实现时条件恒 false、poll 超时
+ *  变红，不会空过。 */
 async function expectFirstOptionInViewport(
   page: Page,
   listboxName: string,
@@ -50,10 +53,13 @@ async function expectFirstOptionInViewport(
   await expect(options).toHaveCount(2);
   const first = options.nth(0);
   await expect(first).toBeVisible();
-  const box = await first.boundingBox();
-  expect(box).not.toBeNull();
-  expect(box!.y).toBeGreaterThanOrEqual(0);
-  expect(box!.y + box!.height).toBeLessThanOrEqual(VIEWPORT.height);
+  await expect
+    .poll(async () => {
+      const box = await first.boundingBox();
+      if (box === null) return false;
+      return box.y >= 0 && box.y + box.height <= VIEWPORT.height;
+    })
+    .toBe(true);
 }
 
 let page: Page;
