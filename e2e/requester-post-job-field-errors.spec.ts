@@ -70,9 +70,10 @@ test("发单页：送货字段格式提示；提交被拒后修改字段，红�
     await login(page, "+64210000001", "/");
   }
   // 本用例断言英文文案；requester-1 的语言可能被别的 spec 切过，走真实的
-  // /lang action 切回英文（写法同 main-flow）。
-  await switchLang(page, "en");
-  await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
+  // /lang action 切回英文，直接跳到发单页（写法同 main-flow）：先跳回 /
+  // 再 goto 会撞上首页的二次跳转（CI 两次 net::ERR_ABORTED）。
+  await switchLang(page, "en", "/requester/jobs/new");
+  await page.waitForLoadState("networkidle");
   await page
     .locator('select[name="categoryId"]')
     .selectOption("delivery");
