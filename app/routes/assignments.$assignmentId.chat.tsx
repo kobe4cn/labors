@@ -89,8 +89,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     }
   }
   // 按阅读者语言逐条取译文：逐条串行（for…of + await，不用 Promise.all）——
-  // getOrCreate 在事务里占着连接调 Google，并发会把连接池占满（#806 的
-  // decided 评论）。同语言、翻译失败（记 `console.error`）都返回
+  // #806 的 decided 评论；#2475 起翻译不再占数据库连接，串行仍保留。同语言、翻译失败（记 `console.error`）都返回
   // undefined，页面照常只显示原文。
   const translateContent = getServerContentTranslator();
   const translated: Array<string | undefined> = [];

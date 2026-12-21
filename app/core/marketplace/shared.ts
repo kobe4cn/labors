@@ -8,6 +8,7 @@ import type {
   Notifier,
   Repository,
 } from "../ports";
+import { smsFailureLabel } from "../sms-failure-label";
 import { hasPendingVariation } from "../variation";
 import type { MarketplaceContext } from "./context";
 
@@ -190,8 +191,9 @@ export async function adminsOf(
  * 收件人用户或手机号不存在：跳过这个收件人，不改发（#187 决定：与个人
  * Requester 行为一致）、不抛错（不中断其他规则）。每个收件人单独
  * try/catch，一个失败不挡其他收件人。
- * 日志只写调用方给的 label（job / assignment id）与错误类型，不写手机号
- * （隐私红线）；不打印 error.message：短信服务商的错误文本常带收件号码。
+ * 日志只写调用方给的 label（job / assignment id）与错误名、AWS Reason
+ * 枚举（smsFailureLabel），不写手机号（隐私红线）；不打印 error.message：
+ * 短信服务商的错误文本常带收件号码。
  * message 由调用方保证不带手机号等个人数据。
  */
 export async function sendSmsToRequesterSide(
@@ -212,8 +214,7 @@ export async function sendSmsToRequesterSide(
     try {
       await sms.sendSms(requester.phone, message);
     } catch (error) {
-      const errorName = error instanceof Error ? error.name : typeof error;
-      console.error(`${failureLogLabel}: ${errorName}`);
+      console.error(`${failureLogLabel}: ${smsFailureLabel(error)}`);
       continue;
     }
     sentAny = true;

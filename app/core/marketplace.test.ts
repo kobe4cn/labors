@@ -3605,6 +3605,24 @@ function capture<T>(
 }
 
 describe("listOpenJobs / grab", () => {
+  it("listOpenJobs 走 repo.listOpenJobs，不再 listJobs 全表后内存过滤（#2473）", async () => {
+    const { marketplace, repo } = await setup();
+    await marketplace.publishJob(publishInput("r1"));
+    await marketplace.publishJob(publishInput("r2"));
+    // 基线：open 子集（含顺序）在 spy 之前取，避免污染调用计数
+    const all = await repo.listJobs();
+    const listOpenJobs = vi.spyOn(repo, "listOpenJobs");
+    const listJobs = vi.spyOn(repo, "listJobs");
+
+    const open = await marketplace.listOpenJobs();
+
+    expect(listOpenJobs).toHaveBeenCalledTimes(1);
+    expect(listJobs).not.toHaveBeenCalled();
+    expect(open.map((j) => j.id)).toEqual(
+      all.filter((j) => j.status === "open").map((j) => j.id),
+    );
+  });
+
   it("listOpenJobs 列出已发布的 open Job", async () => {
     const { marketplace } = await setup();
     const a = await marketplace.publishJob(publishInput("r1"));
@@ -14728,6 +14746,43 @@ describe("过期前 24 小时加价提醒（advanceToNow，#392）", () => {
     ctx.clock.advance(3600_000);
     await ctx.marketplace.advanceToNow();
     expect(inner.sent).toHaveLength(1);
+  });
+
+  it("短信发送失败带 AWS Reason：日志是 label 加 SmsSendError (REASON)，不带手机号、不打 error.message（#2468）", async () => {
+    const inner = new FakeSmsSender();
+    // core 不能 import 适配器：按 name 伪造同形状的错误（helper 按
+    // name 判定）。message 里故意放手机号，断言日志没把它带出去。
+    const flaky: SmsSender = {
+      async sendSms(phone, message) {
+        throw Object.assign(new Error(`ConflictException ${phone} ${message}`), {
+          name: "SmsSendError",
+          reason: "DESTINATION_PHONE_NUMBER_NOT_VERIFIED",
+        });
+      },
+    };
+    const ctx = await setup({ sms: flaky });
+    await ensureRequester(ctx, "r1");
+    const job = await ctx.marketplace.publishJob(publishInput("r1"));
+    const phone = (await ctx.repo.getUser("r1"))?.phone;
+    expect(phone).toBeTruthy();
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    await expect(ctx.marketplace.advanceToNow()).resolves.toBeUndefined();
+    // 日志只写 job id、错误名与 AWS Reason 枚举：完整断言文案和调用次数，
+    // 手机号与 error.message（ConflictException 开头）都不出现
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(error).toHaveBeenCalledWith(
+      `expiry reminder send failed for job ${job.id}: SmsSendError (DESTINATION_PHONE_NUMBER_NOT_VERIFIED)`,
+    );
+    const logged = error.mock.calls.flat().join(" ");
+    expect(logged).not.toContain(phone);
+    expect(logged).not.toContain("ConflictException");
+    error.mockRestore();
+    // 一条都没送达：不记时间（否则下次不会重试）
+    expect(
+      (await ctx.marketplace.getJob(job.id))?.expiryReminderSentAt,
+    ).toBeUndefined();
+    expect(inner.sent).toEqual([]);
   });
 
   it("一个 Job 记时间时仓库抛错不影响其他 Job：失败的下次推进重试，日志只写 job id 与错误类型（验收标准②）", async () => {

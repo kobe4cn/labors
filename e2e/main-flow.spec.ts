@@ -7461,6 +7461,15 @@ test.describe.serial("主链路", () => {
     await expect(card).toContainText("E2E main flow job");
     await expect(page.getByText("进行中")).toBeVisible();
 
+    // #2475：失败的译文不写缓存（下次请求重试）——上面已经走过一次可抢
+    // 列表、上游 503；再打开一次，增量里仍有翻译请求打到桩上（缓存若
+    // 记下了失败，这次就不会再请求），标题照常显示原文。
+    const requestsBefore = await stubRequests();
+    await page.goto("/worker/jobs");
+    await expect(page.getByText("E2E main flow job")).toBeVisible();
+    const requests = (await stubRequests()).slice(requestsBefore.length);
+    expect(requests).toContain("/language/translate/v2");
+
     await switchLang(page, "en", "/worker/jobs");
     await expect(page.getByText("E2E main flow job")).toBeVisible();
   });
@@ -14384,6 +14393,140 @@ test.describe.serial("主链路", () => {
     await page.reload();
     await expect(suburb).toHaveValue("Ōtāhuhu");
     await expect(radius).toHaveValue("15");
+  });
+
+  // #2459（资料页城区选择 1/4）：Worker 专用的城区名单资源路由
+  // /worker/suburbs（只收 POST，城市不进 URL）。在浏览器里带各角色的会话
+  // 直接 fetch：未登录 401、Requester / general Operator 403、跨站来源 403；
+  // worker-1 按城市拿到 LINZ 城区名（Auckland 含 Manukau City Centre、不含
+  // Takanini 的 Conifer Grove），大小写与首尾空格不影响，非法城市空列表，
+  // 只回名称、Cache-Control: private, no-store。再在资料页伪造提交不存在
+  // 的组合 Manukau + Auckland：action 400、字段报 notFound、不写库。放在
+  // #384 之后：此时资料是 Ōtāhuhu / Auckland / 15km，本用例不改资料。
+  const SUBURBS_PATH = "/worker/suburbs";
+  async function postSuburbs(page: Page, cities: string[]) {
+    return page.evaluate(
+      async ({ path, cities }) => {
+        const out: {
+          city: string;
+          status: number;
+          cacheControl: string | null;
+          body: unknown;
+        }[] = [];
+        for (const city of cities) {
+          const form = new FormData();
+          form.set("city", city);
+          const response = await fetch(path, { method: "POST", body: form });
+          const text = await response.text();
+          out.push({
+            city,
+            status: response.status,
+            cacheControl: response.headers.get("cache-control"),
+            body: text === "" ? null : JSON.parse(text),
+          });
+        }
+        return out;
+      },
+      { path: SUBURBS_PATH, cities },
+    );
+  }
+
+  test("城区名单接口：未登录 401、Requester 与 Operator 403、跨站 403，Worker 按城市拿 LINZ 城区名；资料页伪造 Manukau + Auckland 仍 notFound（#2459）", async ({
+    browser,
+  }) => {
+    const anonymous = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const anonPage = await anonymous.newPage();
+      await anonPage.goto("/login");
+      const anon = await postSuburbs(anonPage, ["Auckland"]);
+      expect(anon.map((r) => [r.status, r.body])).toEqual([[401, null]]);
+    } finally {
+      await anonymous.close();
+    }
+
+    const requester = requesterPage!;
+    await requester.goto("/requester/jobs");
+    if (requester.url().includes("/login")) {
+      await login(requester, REQUESTER_PHONE, "/requester/jobs");
+    }
+    expect(
+      (await postSuburbs(requester, ["Auckland"])).map((r) => [r.status, r.body]),
+    ).toEqual([[403, null]]);
+
+    const operator = operatorPage!;
+    await operator.goto("/operator/jobs");
+    if (operator.url().includes("/login")) {
+      await login(operator, "+64210000005", "/operator/jobs");
+    }
+    expect(
+      (await postSuburbs(operator, ["Auckland"])).map((r) => [r.status, r.body]),
+    ).toEqual([[403, null]]);
+
+    const page = workerPage!;
+    await page.goto("/worker/me");
+    if (page.url().includes("/login")) {
+      await login(page, WORKER_PHONE, "/worker/me");
+    }
+
+    // 跨站：带 worker-1 会话 cookie、但 Origin 是别的站点 → 403 无 body。
+    const crossSite = await page.request.post(SUBURBS_PATH, {
+      form: { city: "Auckland" },
+      headers: { Origin: "https://evil.example" },
+    });
+    expect(crossSite.status()).toBe(403);
+    expect(await crossSite.text()).not.toContain("Manukau");
+
+    const results = await postSuburbs(page, [
+      "Auckland",
+      "auckland",
+      " Auckland ",
+      "Atlantis",
+      "<script>alert(1)</script>",
+      "",
+    ]);
+    for (const r of results) {
+      expect(r.status, r.city).toBe(200);
+      expect(r.cacheControl, r.city).toBe("private, no-store");
+      expect(Object.keys(r.body as object), r.city).toEqual(["suburbs"]);
+    }
+    const auckland = (results[0].body as { suburbs: unknown[] }).suburbs;
+    expect(auckland.length).toBeGreaterThan(100);
+    expect(auckland.every((s) => typeof s === "string")).toBe(true);
+    expect(auckland).toContain("Manukau City Centre");
+    expect(auckland).toContain("Ōtāhuhu");
+    expect(auckland).not.toContain("Conifer Grove");
+    expect(new Set(auckland).size).toBe(auckland.length);
+    expect(results[1].body).toEqual(results[0].body);
+    expect(results[2].body).toEqual(results[0].body);
+    for (const r of results.slice(3)) {
+      expect(r.body, r.city).toEqual({ suburbs: [] });
+    }
+
+    // 资料页伪造不存在的组合：Manukau 不是 LINZ 城区名（只有 Manukau City
+    // Centre 等），action 400、字段下报 notFound，刷新后资料不变。
+    const suburb = page.getByLabel("Home suburb");
+    await expect(suburb).toHaveValue("Ōtāhuhu");
+    await suburb.fill("Manukau");
+    await page.getByLabel("City").fill("Auckland");
+    const actionResponse = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST"
+        && new URL(response.url()).pathname.startsWith("/worker/me"),
+    );
+    await page
+      .getByRole("form", { name: "Service area", exact: true })
+      .getByRole("button", { name: "Save", exact: true })
+      .click();
+    expect((await actionResponse).status()).toBe(400);
+    await expect(
+      page.getByText("We couldn't find this suburb and city combination."),
+    ).toBeVisible();
+    await expect(suburb).toHaveAttribute("aria-invalid", "true");
+    await page.reload();
+    await expect(suburb).toHaveValue("Ōtāhuhu");
+    await expect(page.getByLabel("City")).toHaveValue("Auckland");
   });
 
   // #651（/worker/me 短信推送卡片）：第二张独立表单——免打扰时段与
