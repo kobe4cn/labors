@@ -15,6 +15,10 @@ import type { SmsSender } from "../core/ports";
 import { emptyAndLong } from "~/test/malicious-inputs";
 import { AwsSmsSender } from "./aws-sms-sender";
 import {
+  AllowlistSmsSender,
+  SmsNotAllowlistedError,
+} from "./sms-allowlist";
+import {
   SMS_ENV_VARS,
   SMS_REQUIRED_ENV_VARS,
   closeServerSmsSender,
@@ -41,20 +45,26 @@ const REQUIRED_FAKE_VALUES = {
 } as const;
 const ORIGINATION = "pool-076d";
 
-// 4 个变量都要 stub 成非 undefined：留 undefined 的话 getServerSmsSender 会
-// 从宿主机 .env 读进值（设成 ""，空字符串按「没配」处理）。
+// 4 个变量和 SMS_ALLOWLIST 都要 stub 成非 undefined：留 undefined 的话
+// getServerSmsSender 会从宿主机 .env 读进值（设成 ""，空字符串按「没配」处理；
+// 非生产时 SMS_ALLOWLIST 为 undefined 也会触发读 .env，#2470）。
 function stubEmptySmsEnv(): void {
   for (const name of SMS_ENV_VARS) {
     vi.stubEnv(name, "");
   }
+  vi.stubEnv("SMS_ALLOWLIST", "");
 }
 
-/** 3 个必填项给假值；origination 默认空串（可选，按没配处理）。 */
+/**
+ * 3 个必填项给假值；origination 默认空串（可选，按没配处理）。SMS_ALLOWLIST
+ * 设成 ""（没配）：留 undefined 的话非生产会去读宿主机 .env 里的名单。
+ */
 function stubConfiguredSmsEnv(originationIdentity: string = ""): void {
   for (const [name, value] of Object.entries(REQUIRED_FAKE_VALUES)) {
     vi.stubEnv(name, value);
   }
   vi.stubEnv("AWS_SMS_ORIGINATION_IDENTITY", originationIdentity);
+  vi.stubEnv("SMS_ALLOWLIST", "");
 }
 
 /** 调 getServerSmsSender，返回抛出的错误（没抛则用例直接失败）。 */
@@ -108,6 +118,7 @@ async function sendAndCaptureInput(
 
 afterEach(async () => {
   vi.unstubAllEnvs();
+  vi.restoreAllMocks();
   await closeServerSmsSender();
 });
 
@@ -246,6 +257,87 @@ describe("getServerSmsSender", () => {
     return closeServerSmsSender().then(() => {
       expect(getServerSmsSender()).not.toBe(first);
     });
+  });
+
+  // 短信白名单（#2470）：非生产配了 SMS_ALLOWLIST 时包一层 AllowlistSmsSender，
+  // 名单外的号码在这里就被拦下，不调 AWS；没配时行为不变。
+  it("配了 SMS_ALLOWLIST（非生产）：返回包了一层的 AllowlistSmsSender，名单外号码不调 AWS", async () => {
+    stubConfiguredSmsEnv();
+    vi.stubEnv("SMS_ALLOWLIST", "+64210000001");
+
+    const sender = getServerSmsSender();
+    expect(sender).toBeInstanceOf(AllowlistSmsSender);
+
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const send = vi
+      .spyOn(PinpointSMSVoiceV2Client.prototype, "send")
+      .mockImplementation(async () => ({}) as never);
+    try {
+      await expect(
+        sender.sendSms("+64210000002", "x"),
+      ).rejects.toBeInstanceOf(SmsNotAllowlistedError);
+      expect(send).not.toHaveBeenCalled();
+      // 名单内照常交给内层（走真实 AWS 适配器）。
+      await sender.sendSms("+64210000001", "x");
+      expect(send).toHaveBeenCalledOnce();
+    } finally {
+      send.mockRestore();
+    }
+  });
+
+  it("没配 SMS_ALLOWLIST：返回原样的 AwsSmsSender（行为不变）", () => {
+    stubConfiguredSmsEnv();
+
+    expect(getServerSmsSender()).toBeInstanceOf(AwsSmsSender);
+  });
+
+  it("SMS_ALLOWLIST 只写在 .env（AWS 变量也在 .env）：loadEnvFile 之后才读名单，不漏读", () => {
+    // AWS 必填项留一个 undefined 触发读 .env；loadEnvFile 模拟 .env 同时
+    // 提供 AWS_SMS_REGION 和 SMS_ALLOWLIST（真实环境只有 shell 变量时，
+    // 名单只写在 .env 也要能读到）。
+    stubConfiguredSmsEnv();
+    vi.stubEnv("AWS_SMS_REGION", undefined);
+    const loadEnvFile = vi.spyOn(process, "loadEnvFile").mockImplementation(() => {
+      vi.stubEnv("AWS_SMS_REGION", REQUIRED_FAKE_VALUES.AWS_SMS_REGION);
+      vi.stubEnv("SMS_ALLOWLIST", "+64210000001");
+    });
+
+    try {
+      expect(getServerSmsSender()).toBeInstanceOf(AllowlistSmsSender);
+    } finally {
+      loadEnvFile.mockRestore();
+    }
+  });
+
+  it("AWS 3 个必填项都在 process.env、SMS_ALLOWLIST 只在 .env：仍然读到名单，返回 AllowlistSmsSender", async () => {
+    // 开发者在 shell 里 export 了 AWS_SMS_*，名单只写在 .env：不能因为
+    // AWS 变量齐了就不读 .env，否则名单悄悄失效、照常发给任意号码。
+    stubConfiguredSmsEnv();
+    vi.stubEnv("SMS_ALLOWLIST", undefined);
+    const loadEnvFile = vi.spyOn(process, "loadEnvFile").mockImplementation(() => {
+      vi.stubEnv("SMS_ALLOWLIST", "+64210000001");
+    });
+
+    const sender = getServerSmsSender();
+    expect(loadEnvFile).toHaveBeenCalledWith(".env");
+    expect(sender).toBeInstanceOf(AllowlistSmsSender);
+
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const send = vi
+      .spyOn(PinpointSMSVoiceV2Client.prototype, "send")
+      .mockImplementation(async () => ({}) as never);
+    await expect(sender.sendSms("+64210000002", "x")).rejects.toBeInstanceOf(
+      SmsNotAllowlistedError,
+    );
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("生产环境：即使配了 SMS_ALLOWLIST 也不包白名单（启动判定在 config 层拒绝）", () => {
+    stubConfiguredSmsEnv();
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("SMS_ALLOWLIST", "+64210000001");
+
+    expect(getServerSmsSender()).toBeInstanceOf(AwsSmsSender);
   });
 
   it.each(
