@@ -254,6 +254,9 @@ export default {
     "We are waiting for the payment confirmation. This page updates automatically — it usually takes only a few seconds.",
   // 工单详情的验收区（#239）：只在待验收（evidenceSubmitted）时出现。
   "requester.jobDetail.acceptance.title": "Review and accept",
+  // 已验收后的只读完工凭证块（#2437）：规范译名 terms.ts「Completion
+  // Evidence」；小标题沿用 acceptance.before / .after / .note。
+  "requester.jobDetail.completionEvidence.title": "Completion evidence",
   "requester.jobDetail.acceptance.before": "Before start",
   "requester.jobDetail.acceptance.after": "After completion",
   "requester.jobDetail.acceptance.note": "Completion note",

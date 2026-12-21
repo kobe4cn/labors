@@ -11,7 +11,11 @@ import RequesterJobDetailPage from "./requester.jobs.$jobId";
 import type { Lang } from "../i18n";
 import type { BadgeStatus } from "../ui/status-badge";
 import type { WarrantyClaimStatus } from "../core/warranty-claim";
-import { headingTagsByName, linkHrefsByName } from "../test/markup";
+import {
+  buttonTagsByName,
+  headingTagsByName,
+  linkHrefsByName,
+} from "../test/markup";
 
 /** 退款卡下发数据（#1875）：每行按网关结果拆 Refunded / Refund
  *  processing 两格，只有金额、没有网关原始记录。 */
@@ -161,6 +165,9 @@ const DETAIL_BASE = {
   warranty: null as WarrantyView | null,
   // #1614 loader 新增：本单全部打回记录，按打回先后（空数组时整块不渲染）。
   rejections: [] as RejectionView[],
+  // #2437 loader 新增：已验收（accepted）的只读完工凭证数据（照片两栏 +
+  // 完工说明）；其他状态是 null，整块不渲染。
+  completionEvidence: null as CompletionEvidenceData | null,
 };
 
 /** #1614 loader 下发的一条打回记录：原因原文与原文语言、按阅读者语言
@@ -250,6 +257,34 @@ const ACCEPTANCE = {
   // 一次的单是 dispute / 1，再提交直接进 Dispute）。
   rejectionRound: "first" as "first" | "dispute",
   rejectionCount: 0,
+};
+
+/** #2437 loader 下发的已验收只读完工凭证：照片两栏与完工说明的口径同
+ * ACCEPTANCE（GeoFix 已串行化、拍摄时间键是照片 src），没有验收卡的
+ * 距离行、Worker 应付与表单字段（ADR 0017：距离行不进只读块）。 */
+type CompletionEvidenceData = {
+  beforePhotoSrcs: string[];
+  checkInLocation: SerializedGeoFixData | undefined;
+  evidencePhotoSrcs: string[];
+  photoCapturedAt: Record<string, string>;
+  noteText: string;
+  translatedNoteText?: string;
+  evidenceLocation: SerializedGeoFixData | undefined;
+};
+
+/** 已验收（accepted）的只读凭证夹具：开工前 1 张（旧数据没有拍摄
+ * 时间）、完工 2 张，与 loader 测试的 seedAcceptedJob 张数一致。 */
+const COMPLETION_EVIDENCE: CompletionEvidenceData = {
+  beforePhotoSrcs: ["/photos/before-1"],
+  checkInLocation: undefined,
+  evidencePhotoSrcs: ["/photos/evidence-1", "/photos/evidence-2"],
+  photoCapturedAt: {
+    "/photos/evidence-1": "2026-12-09T08:45:00.000Z",
+    "/photos/evidence-2": "2026-12-09T08:45:00.000Z",
+  },
+  noteText: "All done.",
+  translatedNoteText: undefined,
+  evidenceLocation: undefined,
 };
 
 type DetailData = typeof DETAIL_BASE & { acceptance: typeof ACCEPTANCE | null };
@@ -1509,6 +1544,99 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，en）", () => {
       "This job can no longer be rejected here. Refresh to see the latest status.",
     );
     expect(html).not.toContain("can no longer be accepted here");
+  });
+});
+
+/** 已验收（accepted）的整页数据（#2437）：验收区已随 acceptance 为
+ * null 消失，只读完工凭证块显示。 */
+const ACCEPTED: DetailData = {
+  ...DETAIL,
+  status: "accepted",
+  canEdit: false,
+  canCancel: false,
+  completionEvidence: COMPLETION_EVIDENCE,
+};
+
+/** 含只读凭证块标题的 Card 段：按 Card 断言「块存在且唯一」，避免别的
+ * 区块碰巧出现同样的词（#1101：否定断言之前先确认目标定位得到）。 */
+function completionEvidenceCardsOf(html: string, title: string): string[] {
+  return cardContents(html).filter(
+    (card) => headingTagsByName(card, 2, title).length === 1,
+  );
+}
+
+describe("/requester/jobs/:jobId 渲染：已验收的只读完工凭证（#2437，en）", () => {
+  // 待验收的对照数据（写法同验收区 describe 的 PENDING）。
+  const PENDING: DetailData = {
+    ...DETAIL,
+    status: "evidenceSubmitted",
+    canEdit: false,
+    canCancel: false,
+    acceptance: ACCEPTANCE,
+  };
+
+  it("已验收：只读块恰好一个，标题按 <h2> 断言，两栏照片张数与说明都在", () => {
+    const html = renderDetail(ACCEPTED);
+
+    // 只读块存在且唯一（先定位，再做否定断言）。
+    const blocks = completionEvidenceCardsOf(html, "Completion evidence");
+    expect(blocks).toHaveLength(1);
+    // 两栏小标题沿用验收卡的文案（acceptance.before / .after / .note）。
+    expect(html).toContain("Before start");
+    expect(html).toContain("After completion");
+    expect(html).toContain("Completion note");
+    // 张数与 loader 下发一致：开工前 1 张、完工 2 张，各出现一次。
+    expect(html.match(/src="\/photos\/before-1"/g)).toHaveLength(1);
+    expect(html.match(/src="\/photos\/evidence-[12]"/g)).toHaveLength(2);
+    expect(html).toContain("All done.");
+    // 水印沿用（拍摄时间 + 未提供定位）：开工前照片是旧数据没有拍摄
+    // 时间，只显示「未提供定位」。
+    expect(watermarkTexts(html)).toEqual({
+      "/photos/before-1": "Location not provided",
+      "/photos/evidence-1": "9 Dec 2026, 9:45 pm · Location not provided",
+      "/photos/evidence-2": "9 Dec 2026, 9:45 pm · Location not provided",
+    });
+    // 只读块没有验收卡的距离行（ADR 0017：距离只在验收时核对）。
+    expect(blocks[0]).not.toMatch(/ k?m away</);
+    expect(blocks[0]).not.toContain("Location Mismatch");
+  });
+
+  it("已验收：块里没有确认验收按钮和打回表单", () => {
+    const html = renderDetail(ACCEPTED);
+
+    // 先断言只读块存在且唯一（#1101），再断言页面里没有任何验收 /
+    // 打回操作。
+    expect(completionEvidenceCardsOf(html, "Completion evidence")).toHaveLength(
+      1,
+    );
+    expect(buttonTagsByName(html, "Confirm acceptance")).toEqual([]);
+    expect(rejectFormHtml(html)).toBeUndefined();
+  });
+
+  it("待验收：验收卡存在且唯一，「完工凭证」只读块不出现", () => {
+    const html = renderDetail(PENDING);
+
+    // 先断言验收卡存在且唯一，再断言只读块不存在。
+    const acceptanceCards = cardContents(html).filter(
+      (card) => headingTagsByName(card, 2, "Review and accept").length === 1,
+    );
+    expect(acceptanceCards).toHaveLength(1);
+    expect(completionEvidenceCardsOf(html, "Completion evidence")).toEqual([]);
+  });
+});
+
+describe("/requester/jobs/:jobId 渲染：已验收的只读完工凭证（#2437，zh-CN）", () => {
+  it("已验收：区块标题是「完工凭证」，照片与说明照常显示，没有验收操作", () => {
+    const html = renderDetail(ACCEPTED, "zh-CN");
+
+    const blocks = completionEvidenceCardsOf(html, "完工凭证");
+    expect(blocks).toHaveLength(1);
+    expect(html).toContain("开工前");
+    expect(html).toContain("完工后");
+    expect(html).toContain("完工说明");
+    expect(html).toContain("All done.");
+    expect(buttonTagsByName(html, "确认验收")).toEqual([]);
+    expect(rejectFormHtml(html)).toBeUndefined();
   });
 });
 

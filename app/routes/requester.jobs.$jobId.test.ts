@@ -2242,6 +2242,119 @@ describe("/requester/jobs/:jobId loader：待验收数据（#239）", () => {
   });
 });
 
+/** loader 下发的已验收只读完工凭证（#2437）：照片 src 与定位的形状同
+ * acceptance（GeoFix 已串行化、capturedAt 是 ISO 字符串）；没有验收卡
+ * 的距离行、金额与表单字段。 */
+type CompletionEvidenceData = {
+  beforePhotoSrcs: string[];
+  checkInLocation:
+    | { lat: number; lng: number; accuracyM: number; capturedAt: string }
+    | null;
+  evidencePhotoSrcs: string[];
+  photoCapturedAt: Record<string, string>;
+  noteText: string;
+  translatedNoteText?: string;
+  evidenceLocation:
+    | { lat: number; lng: number; accuracyM: number; capturedAt: string }
+    | null;
+};
+
+describe("/requester/jobs/:jobId loader：已验收的只读完工凭证（#2437）", () => {
+  it("accepted：下发开工前 1 张、完工 2 张照片 src、拍摄时间、定位与完工说明；acceptance 为 null", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedAcceptedJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      acceptance: AcceptanceData | null;
+      completionEvidence: CompletionEvidenceData | null;
+    };
+
+    // 已验收不出验收和打回表单：acceptance 仍是 null（已有用例依赖）。
+    expect(result.acceptance).toBeNull();
+    expect(result.completionEvidence).not.toBeNull();
+    const evidence = result.completionEvidence!;
+    // 张数与库里一致：种子里开工前 1 张、完工 2 张。
+    expect(evidence.beforePhotoSrcs).toEqual(
+      assignment.beforePhotoRefs!.map((ref) => `/photos/${ref}`),
+    );
+    expect(evidence.evidencePhotoSrcs).toEqual(
+      assignment.evidence!.photoRefs.map((ref) => `/photos/${ref}`),
+    );
+    // 定位要过 JSON 序列化：capturedAt 是 ISO 字符串，不是 Date。
+    expect(evidence.checkInLocation).toEqual({
+      ...CHECK_IN_LOCATION,
+      capturedAt: "2027-01-10T07:00:00.000Z",
+    });
+    expect(evidence.evidenceLocation).toEqual({
+      ...EVIDENCE_LOCATION,
+      capturedAt: "2027-01-10T07:30:00.000Z",
+    });
+    // 每张照片自己的拍摄时间（#412）：键是照片 src、值是 ISO 字符串，
+    // 口径与验收卡一致（Check-in 照片在开放签到时刻拍）。
+    const capturedIso = workerRouteState.clock!.now().toISOString();
+    expect(evidence.photoCapturedAt).toEqual({
+      [`/photos/${assignment.beforePhotoRefs![0]}`]: checkInOpensAt(
+        job.timeWindow,
+      ).toISOString(),
+      ...Object.fromEntries(
+        assignment.evidence!.photoRefs.map((ref) => [
+          `/photos/${ref}`,
+          capturedIso,
+        ]),
+      ),
+    });
+    expect(evidence.noteText).toBe("All done.");
+    // 只读块没有验收卡的定位核对行、Worker 应付与表单字段（ADR 0017：
+    // 距离行不进只读块）。
+    const json = JSON.stringify(result.completionEvidence);
+    expect(json).not.toContain("Distance");
+    expect(json).not.toContain("payableCents");
+    expect(json).not.toContain("canReject");
+  });
+
+  it("evidenceSubmitted：completionEvidence 为 null，acceptance 照旧下发", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job } = await seedEvidenceSubmitted(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      acceptance: AcceptanceData | null;
+      completionEvidence: CompletionEvidenceData | null;
+    };
+
+    expect(result.acceptance).not.toBeNull();
+    expect(result.completionEvidence).toBeNull();
+  });
+
+  it("accepted、阅读者语言与说明原文不同：完工说明带译文，Translator 多收到说明这一次调用", async () => {
+    const translator = new RecordingTranslator();
+    mockTranslation.translator = translator;
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job } = await seedAcceptedJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const langCookie = await serializeLangCookie("zh-CN");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: `${cookie}; ${langCookie}` }),
+    )) as { completionEvidence: CompletionEvidenceData | null };
+
+    expect(result.completionEvidence!.noteText).toBe("All done.");
+    expect(result.completionEvidence!.translatedNoteText).toBe(
+      "[zh-CN] All done.",
+    );
+    // 标题、描述之外只多说明这一次翻译调用（串行，#806）。
+    expect(translator.calls.at(-1)).toEqual({
+      text: "All done.",
+      toLang: "zh-CN",
+    });
+  });
+});
+
 /** loader 下发的裁决状态形状（#824；只放算好的种类和退款 cents）。 */
 type DisputeData =
   | { kind: "awaitingOperator" }
