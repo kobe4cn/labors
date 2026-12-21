@@ -72,7 +72,8 @@
 //   advanceToNow 两种 Operator 权限都能调（ADR 0006，
 //   operator_permission 列见 #216）；getJob / listOpenJobs /
 //   getAssignment 所有登录用户都可调，其中 getJob / listOpenJobs 返回的
-//   地址按查看者裁剪（#164：Grab 前只给 Suburb 和城市，见
+//   地址按查看者裁剪（#164：Grab 前只给 Suburb 和城市；送达 suburb /
+//   city 在「Worker 浏览开放中的 Job」时可见，ADR 0019，见
 //   app/core/job-view.ts），getAssignment 按查看者裁剪定位、照片与备注
 //   （#167、#236，见 app/core/assignment-view.ts）；Organization 名下
 //   工单对 Member（含管理员）返回完整数据（#1135，成员关系实时查）。
@@ -179,7 +180,7 @@ import type { LedgerEntry } from "../core/ledger";
 import type { Cents } from "../core/money";
 import type { PayoutBatchResultCounts } from "../core/payout-result";
 import type { PayoutPlanLine } from "../core/payout-summary";
-import { jobViewFor } from "../core/job-view";
+import { jobViewFor, jobViewForOpenJobBrowsing } from "../core/job-view";
 import {
   GrabRejectedError,
   isPaymentLimitExceededError,
@@ -899,8 +900,15 @@ export interface Commands {
    * 同样按不存在处理（#581）。Worker 的可抢列表还隐藏缺所需有效
    * Credential 的 Job（#718）：getJob 不受此过滤（详情页直开仍可见），
    * grab 照旧 credentialMissing（#624）。Operator / Requester 不受影响。
+   * 送达地址的 suburb / city 只在「Worker 浏览开放中的 Job」时可见
+   * （ADR 0019）：listOpenJobs 的 Worker 分支与带 openJobBrowsing 选项
+   * 的 getJob 走 jobViewForOpenJobBrowsing（街道门牌、邮编、Pickup
+   * Reference、坐标仍 restricted）；不带选项的 getJob 行为不变。
    */
-  getJob(id: string): Promise<Job | undefined>;
+  getJob(
+    id: string,
+    opts?: { openJobBrowsing?: boolean },
+  ): Promise<Job | undefined>;
   /**
    * Worker 取本单的联系方式（#508）：地址四字段加联系电话。必须传
    * disputes（#576：联系方式是敏感数据，缺依赖就拒绝，不传时一律
@@ -1373,8 +1381,10 @@ export function commandsFor(
    * 开放阶段判定（#742）的结果一起带出，waiting 行的开放时刻由
    * listOpenJobsWithRequesterRating 透出，这里不额外查阶段记录。
    * #1828 起顺路算每个可见 Job 的大约距离（纯查表 + 算术，不加查库），
-   * 在 jobViewFor 裁剪前算（裁剪会删掉送货单的送达 suburb），两个命令
-   * 共用一次。
+   * 在裁剪前算（裁剪视图不保证带全地址字段），两个命令共用一次。
+   * #2428（ADR 0019）起行里的 Job 走 jobViewForOpenJobBrowsing：Worker
+   * 浏览开放 Job 看得到送达 suburb / city，街道门牌、邮编、Pickup
+   * Reference、坐标仍不下发。
    */
   async function visibleOpenJobsForWorker(): Promise<
     Array<{
@@ -1455,10 +1465,12 @@ export function commandsFor(
       }
     }
     return allowed.map((row) => ({
-      job: jobViewFor(user, row.job, undefined),
+      // 浏览视图（ADR 0019）：Worker 看开放中的 Job 补回送达 suburb /
+      // city，街道门牌、邮编、Pickup Reference、坐标仍裁掉。
+      job: jobViewForOpenJobBrowsing(user, row.job, undefined),
       access: row.access,
-      // 大约距离（#1828）：用裁剪前的原始 Job 算（送达 suburb 是
-      // restricted，裁剪后就没了），返回值里只有数字，不带地址字段。
+      // 大约距离（#1828）：用裁剪前的原始 Job 算（裁剪视图不保证带全
+      // 地址字段），jobDistancesKm 只往返回值里写数字。
       ...jobDistancesKm(profile, row.job),
     }));
   }
@@ -2198,7 +2210,7 @@ export function commandsFor(
         ? null
         : { reason: ban.reason, expiresAt: ban.expiresAt };
     },
-    async getJob(id) {
+    async getJob(id, opts) {
       const visible = await visibleJobAndAssignment(id);
       if (visible === undefined) {
         return undefined;
@@ -2210,7 +2222,11 @@ export function commandsFor(
         disputes !== undefined && assignment !== undefined
           ? await disputes.get(assignment.id)
           : undefined;
-      return jobViewFor(user, job, assignment, dispute);
+      // openJobBrowsing（ADR 0019）：Worker 浏览开放中的 Job 时补回送达
+      // suburb / city，默认行为不变（派单页等走默认档位）。
+      return opts?.openJobBrowsing === true
+        ? jobViewForOpenJobBrowsing(user, job, assignment, dispute)
+        : jobViewFor(user, job, assignment, dispute);
     },
     async getJobContact(jobId) {
       const job = await jobIfContactVisible(jobId);
@@ -2306,7 +2322,8 @@ export function commandsFor(
           ...(access.kind === "waiting" ? { opensAt: access.opensAt } : {}),
           // 大约距离（#1828）：visibleOpenJobsForWorker 在裁剪前算好，
           // 这里只透出数字；查不到中心点的键照原样不写（取整与文案在
-          // 展示层），dropoff 等 restricted 字段不进返回值。
+          // 展示层）。job 行按 ADR 0019 带送达 suburb / city（浏览开放
+          // Job 的 Worker），街道门牌、邮编、Pickup Reference 仍不下发。
           ...(row.toJobKm === undefined ? {} : { toJobKm: row.toJobKm }),
           ...(row.pickupToDropoffKm === undefined
             ? {}

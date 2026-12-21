@@ -151,7 +151,9 @@ describe("/worker/jobs loader：可抢列表", () => {
 
   // #1828：行带大约距离（原始 km，suburb 中心点估算，取整在渲染层）。
   // 普通单只有 distanceKm；送货单按取货点算并带 pickupToDropoffKm、
-  // isDelivery true；行里不下发送达地址字段（restricted，#473）。
+  // isDelivery true。命令层按 ADR 0019 已在行 Job 里带送达 suburb /
+  // city，本页的行是逐字段列的（conventions：不整体下发 Job），卡片
+  // 显示由 #2429 接上，这里行仍不带送达地址键与取货凭证。
   it("Worker 登录：普通单行带 distanceKm 与 isDelivery false；送货单行另有 pickupToDropoffKm，行里没有送达地址字段（#1828）", async () => {
     const { loader, commitLogin } = await loadJobs();
     await seedWorkerRouteUsers(workerRouteState.repo!);
