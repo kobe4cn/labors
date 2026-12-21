@@ -1,15 +1,15 @@
 // 架构守卫（#2454，ADR 0020）：distance.ts 是距离计算的客户端统一入口，
 // 它的静态 import 图（含动态 import()）里不能出现 nz-suburbs 大表——
 // 任何一条路径连上大表，整表就会被打进客户端 bundle。从入口递归解析
-// 相对与 ~/ 说明符；扫描正则与 stripComments 写法照
-// no-fakes-in-production.test.ts。另对确实带着大表的 job-distance.ts
+// 相对与 ~/ 说明符；扫描规则与 no-fakes-in-production.test.ts 共用
+// app/import-specifiers.ts。另对确实带着大表的 job-distance.ts
 // 跑同一遍遍历、断言能找到大表，证明守卫不是空过；对 distance.ts 临时
 // 加一条指向 nz-suburbs 的 import，本文件就会变红。
 import { readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join, posix } from "node:path";
 import { describe, expect, it } from "vitest";
-import { stripComments } from "~/ui/raw-colors";
+import { importSpecifiers } from "~/import-specifiers";
 import { haversineKm, roundDistanceKm } from "./distance";
 import * as geo from "./geo";
 import * as rounding from "./distance-rounding";
@@ -18,32 +18,6 @@ const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
 
 // 大表本体与它的数据文件，以仓库根相对路径（/ 分隔）表示。
 const NZ_SUBURB_TABLES = ["app/core/nz-suburbs.ts", "app/core/nz-suburbs.data.ts"];
-
-// 引用形式有 5 类（import 常是多行写法，{ 和 from 不在同一行，不能按行
-// grep，必须在整份源码上匹配）：import [type] … from "…"、无绑定的副作用
-// import "…"、export [type] {…} from "…"、export * from "…"、动态 import("…")。
-const IMPORT_FROM =
-  /\bimport\s*(?:type\b\s*)?(?:([\w$]+)\s*,\s*)?(?:\{([^}]*)\}|\*\s*as\s+([\w$]+)|([\w$]+))\s*from\s*["']([^"']+)["']/g;
-const SIDE_EFFECT_IMPORT = /\bimport\s*["']([^"']+)["']/g;
-const EXPORT_FROM = /\bexport\s*(?:type\b\s*)?\{([^}]*)\}\s*from\s*["']([^"']+)["']/g;
-const EXPORT_ALL = /\bexport\s*(?:type\b\s*)?\*\s*(?:as\s+[\w$]+\s*)?from\s*["']([^"']+)["']/g;
-const DYNAMIC_IMPORT = /\bimport\s*\(\s*["'`]([^"'`$]+)["'`]\s*\)/g;
-
-// 去注释后的整份源码里出现过的说明符（含裸包名，按出现顺序去重）。
-// 匹配前先 stripComments：注释里提到 "nz-suburbs" 不算引用。
-function importSpecifiers(source: string): string[] {
-  const code = stripComments(source);
-  const specifiers: string[] = [];
-  const push = (specifier: string | undefined) => {
-    if (specifier !== undefined && !specifiers.includes(specifier)) specifiers.push(specifier);
-  };
-  for (const match of code.matchAll(IMPORT_FROM)) push(match[5]);
-  for (const match of code.matchAll(SIDE_EFFECT_IMPORT)) push(match[1]);
-  for (const match of code.matchAll(EXPORT_FROM)) push(match[2]);
-  for (const match of code.matchAll(EXPORT_ALL)) push(match[1]);
-  for (const match of code.matchAll(DYNAMIC_IMPORT)) push(match[1]);
-  return specifiers;
-}
 
 // 只跟仓库内路径：~/ 别名（指向 app/）和 ./ ../ 相对说明符；裸说明符是
 // 包名（react、vitest…），不可能指向仓库内。
