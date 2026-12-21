@@ -827,6 +827,13 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
     return [...this.jobs.values()].map(copyJob);
   }
 
+  async listOpenJobs(): Promise<Job[]> {
+    // Map 保留插入顺序，顺序自然与 seq 一致（对齐 PG 按 seq 排）。
+    return [...this.jobs.values()]
+      .filter((job) => job.status === "open")
+      .map(copyJob);
+  }
+
   async updateJob(job: Job): Promise<Job> {
     const previous = this.jobs.get(job.id);
     if (previous === undefined) {
