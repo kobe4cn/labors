@@ -1311,6 +1311,72 @@ export function repositoryContract(
       ]);
     });
 
+    it("listOpenJobs 只返回 open 的 Job，顺序与 listJobs 按 open 过滤后一致", async () => {
+      const first = await repo.saveJob(newJob(1));
+      await repo.saveJob({ ...newJob(2), status: "grabbed" });
+      const third = await repo.saveJob(newJob(3));
+      await repo.saveJob({ ...newJob(4), status: "cancelled" });
+      await repo.saveJob({ ...newJob(5), status: "expired" });
+      await repo.saveJob({ ...newJob(6), status: "pendingPayment" });
+
+      const open = await repo.listOpenJobs();
+      expect(open.map((j) => j.id)).toEqual([first.id, third.id]);
+      expect(open.every((j) => j.status === "open")).toBe(true);
+      // 顺序语义与 listJobs 对齐：listOpenJobs 恰好等于 listJobs 的 open 子集。
+      expect(open).toEqual(
+        (await repo.listJobs()).filter((j) => j.status === "open"),
+      );
+    });
+
+    it("listOpenJobs：open 单改过内容后排位不变，返回更新后的内容", async () => {
+      const first = await repo.saveJob(newJob(1));
+      const second = await repo.saveJob(newJob(2));
+      const third = await repo.saveJob(newJob(3));
+      await repo.updateJob({ ...second, title: "Job 2 (revised)" });
+
+      const open = await repo.listOpenJobs();
+      expect(open.map((j) => j.id)).toEqual([first.id, second.id, third.id]);
+      expect(open.map((j) => j.title)).toEqual([
+        "Job 1",
+        "Job 2 (revised)",
+        "Job 3",
+      ]);
+    });
+
+    it("listOpenJobs：从别的状态改回 open 的单按原 seq 出现", async () => {
+      const first = await repo.saveJob(newJob(1));
+      const second = await repo.saveJob(newJob(2));
+      const third = await repo.saveJob(newJob(3));
+      await repo.updateJob({ ...second, status: "grabbed" });
+      expect((await repo.listOpenJobs()).map((j) => j.id)).toEqual([
+        first.id,
+        third.id,
+      ]);
+
+      // fake 的 Map 覆盖保留插入位置，PG 的 UPDATE 不动 seq：改回 open
+      // 后排回原位，不排到末尾。
+      await repo.updateJob({ ...second, status: "open" });
+      expect((await repo.listOpenJobs()).map((j) => j.id)).toEqual([
+        first.id,
+        second.id,
+        third.id,
+      ]);
+    });
+
+    it("listOpenJobs 返回副本：改返回值不动存储", async () => {
+      const saved = await repo.saveJob(newJob(1));
+      const listed = await repo.listOpenJobs();
+      const first = listed[0];
+      if (first === undefined) throw new Error("前置：open 单要读得到");
+      first.title = "改了标题";
+      first.price = 1;
+      first.description.text = "改了描述";
+
+      const again = await repo.listOpenJobs();
+      expect(again.map((j) => j.id)).toEqual([saved.id]);
+      expect(again[0]).toEqual(saved);
+    });
+
     it("updateJob 更新不存在的 Job 抛 not found", async () => {
       const job = await repo.saveJob(newJob(1));
       await expect(
@@ -1989,6 +2055,47 @@ export function repositoryContract(
       expect((await repo.getJob(succeeded[0].job.id))?.status).toBe("grabbed");
       expect((await repo.getJob(rejected[0].job.id))?.status).toBe("open");
       expect(await repo.listAssignments()).toHaveLength(1);
+    });
+
+    it("20 个不同 Worker 并发 claimJob 同一张 open 单（Promise.all）：恰好 1 人成功、其余 resolve 为 undefined，只有 1 条 Assignment（#2464）", async () => {
+      // 先并发读几次预热 PG 连接池：否则后几个 claim 要现建连接，
+      // 第一个事务提交前它们还没连上，实际没有交错（#1432 同款写法）。
+      await Promise.all(Array.from({ length: 10 }, () => repo.listJobs()));
+      const job = await repo.saveJob(newJob(1));
+      const ledgerBefore = (await repo.listLedgerEntries()).length;
+      const workers = Array.from({ length: 20 }, (_, i) => `worker-${i}`);
+      const results = await Promise.all(
+        workers.map((workerId) =>
+          repo
+            .claimJob(job.id, workerId, GRABBED_AT)
+            .then(
+              (value) => ({ ok: true as const, value }),
+              (error: unknown) => ({ ok: false as const, error }),
+            ),
+        ),
+      );
+
+      // 任何一个 reject 都算失败：Grab 被规则拒绝才抛 GrabRejectedError，
+      // 单已被抢只 resolve undefined。变异把 PG claimJob 里两处
+      // status = 'open' 条件（FOR UPDATE 的 where 与条件 UPDATE 的 where）
+      // 同时去掉后，后到的人撞部分唯一索引抛 23505，靠这条变红。
+      const rejected = results.filter((r) => !r.ok);
+      expect(rejected).toHaveLength(0);
+      const winners = results.filter(
+        (r): r is { ok: true; value: Assignment } =>
+          r.ok && r.value !== undefined,
+      );
+      expect(winners).toHaveLength(1);
+      const winner = winners[0].value;
+      expect(workers).toContain(winner.workerId);
+      expect(winner.jobId).toBe(job.id);
+      expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+      const assignments = (await repo.listAssignments()).filter(
+        (a) => a.jobId === job.id,
+      );
+      expect(assignments).toHaveLength(1);
+      expect(assignments[0].workerId).toBe(winner.workerId);
+      expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
     });
 
     // #979：零长度窗口 [s,s) 是空集，与任何窗口都不重叠（windowsOverlap

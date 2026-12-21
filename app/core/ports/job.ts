@@ -336,6 +336,12 @@ export interface JobRepository {
   getJobTitles(ids: readonly string[]): Promise<Map<string, string>>;
   listJobs(): Promise<Job[]>;
   /**
+   * 只返回 status 为 open 的 Job，按 seq（插入顺序）排：与 listJobs()
+   * 按 open 过滤后的结果一致（#2472）。抢单列表用它在数据库侧先把非
+   * open 的单滤掉，不把全表读进内存再过滤。
+   */
+  listOpenJobs(): Promise<Job[]>;
+  /**
    * 用传入的 Job 整体覆盖同 id 的记录；Job 不存在时抛错。整体覆盖但不碰
    * 坐标：坐标只在发布时写入一次（#1831），90 天定位清理清空后，拿着旧
    * Job 对象写回不能把已清掉的坐标又写回来。

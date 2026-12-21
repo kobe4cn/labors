@@ -70,9 +70,10 @@ export function startScheduler(opts: {
 
 /**
  * 连库检查 SELECT 1 的查询超时（#1742）：pg 的 query_timeout 只在查询
- * 卡住（连接被挂起的查询占用、表被锁）时兜底；加上建连的 5 秒
- * （createServerPool 的 connectionTimeoutMillis），总预算约 7 秒，小于
- * ECS 容器 healthCheck 的 timeout = 10（infra/ecs.tf）。
+ * 卡住（连接被挂起的查询占用、表被锁）时兜底；加上建连的默认 5 秒
+ * （createServerPool 的 connectionTimeoutMillis，可配但上限 7000，
+ * #2463），总预算不超过 9 秒，小于 ECS 容器 healthCheck 的
+ * timeout = 10（infra/ecs.tf）。
  */
 export const SCHEDULER_DB_CHECK_TIMEOUT_MS = 2000;
 

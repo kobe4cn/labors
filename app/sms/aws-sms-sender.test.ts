@@ -109,6 +109,129 @@ describe("AwsSmsSender", () => {
     expect((smsError as { cause?: unknown }).cause).toBeUndefined();
   });
 
+  // #2468：AWS 的 Reason 是固定枚举（沙盒未验证号码、月度花费上限等），
+  // 不含号码和内容，可以进日志——否则配置类故障只能人工复现。
+  it("SDK 错误带合法 Reason：SmsSendError 的 message 和 reason 字段都带上它", async () => {
+    const phone = "+64211234567";
+    const message = "Your Labors verification code is 123456";
+    const sdkError = Object.assign(
+      new Error(`ConflictException: ${phone} ${message}`),
+      {
+        $metadata: { httpStatusCode: 409 },
+        Reason: "DESTINATION_PHONE_NUMBER_NOT_VERIFIED",
+      },
+    );
+    sdkError.name = "ConflictException";
+    const client = new FakeSmsClient();
+    client.send = () => Promise.reject(sdkError);
+
+    let caught: unknown;
+    try {
+      await new AwsSmsSender(client, "pool-076d").sendSms(phone, message);
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(SmsSendError);
+    const smsError = caught as SmsSendError;
+    expect(smsError.reason).toBe("DESTINATION_PHONE_NUMBER_NOT_VERIFIED");
+    expect(smsError.message).toBe(
+      "AWS 短信发送失败：ConflictException（HTTP 409，DESTINATION_PHONE_NUMBER_NOT_VERIFIED）",
+    );
+    expect(smsError.message).not.toContain(phone);
+    expect(smsError.message).not.toContain(message);
+  });
+
+  it("SDK 错误带 Reason 但没有 HTTP 状态码：message 只带 Reason", async () => {
+    const phone = "+64211234567";
+    const message = "Your Labors verification code is 123456";
+    const sdkError = Object.assign(new Error(`e: ${phone} ${message}`), {
+      Reason: "MONTHLY_SPEND_LIMIT_REACHED_FOR_TEXT",
+    });
+    sdkError.name = "ConflictException";
+    const client = new FakeSmsClient();
+    client.send = () => Promise.reject(sdkError);
+
+    let caught: unknown;
+    try {
+      await new AwsSmsSender(client, "pool-076d").sendSms(phone, message);
+    } catch (err) {
+      caught = err;
+    }
+
+    const smsError = caught as SmsSendError;
+    expect(smsError.reason).toBe("MONTHLY_SPEND_LIMIT_REACHED_FOR_TEXT");
+    expect(smsError.message).toBe(
+      "AWS 短信发送失败：ConflictException（MONTHLY_SPEND_LIMIT_REACHED_FOR_TEXT）",
+    );
+    expect(smsError.message).not.toContain(phone);
+    expect(smsError.message).not.toContain(message);
+  });
+
+  it.each([
+    ["含小写字母", "destination_phone_number_not_verified"],
+    ["含空格", "HAS SPACE"],
+    ["纯数字串（模拟号码）", "64211234567"],
+    ["65 个字符的超长串", "A".repeat(65)],
+    ["非字符串（数字）", 409],
+    ["非字符串（对象）", { code: "REASON" }],
+  ])(
+    "SDK 错误的 Reason 不合法（%s）：丢弃，message 与没有 Reason 时一致",
+    async (_label, reason) => {
+      const phone = "+64211234567";
+      const message = "Your Labors verification code is 123456";
+      const sdkError = Object.assign(
+        new Error(`ConflictException: ${phone} ${message}`),
+        { $metadata: { httpStatusCode: 409 }, Reason: reason },
+      );
+      sdkError.name = "ConflictException";
+      const client = new FakeSmsClient();
+      client.send = () => Promise.reject(sdkError);
+
+      let caught: unknown;
+      try {
+        await new AwsSmsSender(client, "pool-076d").sendSms(phone, message);
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(caught).toBeInstanceOf(SmsSendError);
+      const smsError = caught as SmsSendError;
+      expect(smsError.reason).toBeUndefined();
+      expect(smsError.message).toBe(
+        "AWS 短信发送失败：ConflictException（HTTP 409）",
+      );
+      // Reason 被丢弃时原 message 里的号码与内容同样不能带出来。
+      expect(smsError.message).not.toContain(phone);
+      expect(smsError.message).not.toContain(message);
+      expect(smsError.message).not.toContain("123456");
+    },
+  );
+
+  it("SDK 错误没有 Reason：文案与现在一致（只有 name 和 HTTP 状态码）", async () => {
+    const sdkError = Object.assign(new Error("ValidationException: boom"), {
+      $metadata: { httpStatusCode: 400 },
+    });
+    sdkError.name = "ValidationException";
+    const client = new FakeSmsClient();
+    client.send = () => Promise.reject(sdkError);
+    const sender = new AwsSmsSender(client, "pool-076d");
+
+    let caught: unknown;
+    try {
+      await sender.sendSms("+64211234567", "code 123456");
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(SmsSendError);
+    const smsError = caught as SmsSendError;
+    expect(smsError.reason).toBeUndefined();
+    expect(smsError.message).toBe(
+      "AWS 短信发送失败：ValidationException（HTTP 400）",
+    );
+  });
+
   it("SDK 错误没带 name 或 $metadata.httpStatusCode 时回落到占位名 / undefined", async () => {
     // 普通 Error（name 是 "Error"，没有 $metadata）。
     const client = new FakeSmsClient();

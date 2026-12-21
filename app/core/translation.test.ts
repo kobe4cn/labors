@@ -12,7 +12,11 @@ import {
   RecordingTranslator,
 } from "./fakes/translation";
 import type { Translator } from "./ports";
-import { createContentTranslator, sourceHashOf } from "./translation";
+import {
+  cacheKeyOf,
+  createContentTranslator,
+  sourceHashOf,
+} from "./translation";
 
 /** 翻译失败时那一行错误日志：与 translation.ts 逐字对应，这里写死，不从实现 import。 */
 function failureLog(category: string): string {
@@ -40,7 +44,7 @@ describe("createContentTranslator", () => {
     // 判断删了测试也照样绿（PR #915 审查的变异检验）。
     const translator = new RecordingTranslator();
     const cache = new InMemoryTranslationCache();
-    const getOrCreate = vi.spyOn(cache, "getOrCreate");
+    const getMany = vi.spyOn(cache, "getMany");
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const translateContent = createContentTranslator(translator, cache);
 
@@ -48,7 +52,7 @@ describe("createContentTranslator", () => {
       translateContent({ text: "你好", lang: "zh-CN" }, "zh-CN"),
     ).resolves.toBeUndefined();
     expect(translator.calls).toHaveLength(0);
-    expect(getOrCreate).not.toHaveBeenCalled();
+    expect(getMany).not.toHaveBeenCalled();
     // 没调翻译就没有失败，不记错误日志。
     expect(error).not.toHaveBeenCalled();
     error.mockRestore();
@@ -57,7 +61,7 @@ describe("createContentTranslator", () => {
   it('"zh" 与 "zh-CN" 视为同语言：不调用 Translator，返回 undefined', async () => {
     const translator = new RecordingTranslator();
     const cache = new InMemoryTranslationCache();
-    const getOrCreate = vi.spyOn(cache, "getOrCreate");
+    const getMany = vi.spyOn(cache, "getMany");
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const translateContent = createContentTranslator(translator, cache);
 
@@ -65,7 +69,7 @@ describe("createContentTranslator", () => {
       translateContent({ text: "你好", lang: "zh" }, "zh-CN"),
     ).resolves.toBeUndefined();
     expect(translator.calls).toHaveLength(0);
-    expect(getOrCreate).not.toHaveBeenCalled();
+    expect(getMany).not.toHaveBeenCalled();
     // 没调翻译就没有失败，不记错误日志。
     expect(error).not.toHaveBeenCalled();
     error.mockRestore();
@@ -225,42 +229,68 @@ describe("createContentTranslator", () => {
     error.mockRestore();
   });
 
-  it("译文缓存抛错（数据库连不上）同样显示原文、记一行：类别是缓存的错误名，不带它的 message（可能带正文）", async () => {
+  it("查缓存（getMany）抛错（数据库连不上）时显示原文、console.error 恰好 1 次：类别是缓存的错误名，不带它的 message，也不调 Translator", async () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const translator = new RecordingTranslator();
-    const translateContent = createContentTranslator(translator, {
-      getOrCreate: async () => {
-        throw new Error("boom-cache 修剪树篱");
-      },
-    });
+    const cache = new InMemoryTranslationCache();
+    vi.spyOn(cache, "getMany").mockRejectedValue(new Error("boom-cache 修剪树篱"));
+    const put = vi.spyOn(cache, "put");
+    const translateContent = createContentTranslator(translator, cache);
 
     await expect(
       translateContent({ text: "修剪树篱", lang: "zh-CN" }, "en"),
     ).resolves.toBeUndefined();
     expect(error.mock.calls).toEqual([[failureLog("Error")]]);
-
-    // 缓存没坏时同一段内容能翻出来（错误不是 translator 造成的）。
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(translator.calls).toHaveLength(0);
+    expect(put).not.toHaveBeenCalled();
     error.mockRestore();
-    const healthy = createContentTranslator(
-      translator,
-      new InMemoryTranslationCache(),
-    );
+  });
+
+  it("写缓存（put）抛错时仍返回已拿到的译文，console.error 恰好 1 次、整行等于固定文案，不带它的 message", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const translator = new RecordingTranslator();
+    const cache = new InMemoryTranslationCache();
+    const put = vi
+      .spyOn(cache, "put")
+      .mockRejectedValue(new Error("boom-put 修剪树篱"));
+    const translateContent = createContentTranslator(translator, cache);
+
     await expect(
-      healthy({ text: "修剪树篱", lang: "zh-CN" }, "en"),
+      translateContent({ text: "修剪树篱", lang: "zh-CN" }, "en"),
     ).resolves.toBe("[en] 修剪树篱");
+    expect(error.mock.calls).toEqual([["译文缓存写入失败，本次照常显示译文（Error）"]]);
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(put).toHaveBeenCalledTimes(1);
+    expect(translator.calls).toHaveLength(1);
+    error.mockRestore();
+  });
+
+  it("没命中时先查一次缓存、再调 Translator、成功后写入一次（getMany 的键与 put 的参数一致）", async () => {
+    const translator = new RecordingTranslator();
+    const cache = new InMemoryTranslationCache();
+    const getMany = vi.spyOn(cache, "getMany");
+    const put = vi.spyOn(cache, "put");
+    const translateContent = createContentTranslator(translator, cache);
+    const hash = sourceHashOf({ text: "修剪树篱", lang: "zh-CN" });
+
+    await translateContent({ text: "修剪树篱", lang: "zh-CN" }, "en");
+
+    expect(getMany.mock.calls).toEqual([[[{ sourceHash: hash, targetLang: "en" }]]]);
+    expect(put.mock.calls).toEqual([[hash, "en", "[en] 修剪树篱"]]);
   });
 
   it("失败的结果不写缓存：下次同样内容会再调一次 Translator", async () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const translator = new FlakyTranslator(1);
-    const translateContent = createContentTranslator(
-      translator,
-      new InMemoryTranslationCache(),
-    );
+    const cache = new InMemoryTranslationCache();
+    const put = vi.spyOn(cache, "put");
+    const translateContent = createContentTranslator(translator, cache);
 
     await expect(
       translateContent({ text: "修剪树篱", lang: "zh-CN" }, "en"),
     ).resolves.toBeUndefined();
+    expect(put).not.toHaveBeenCalled();
     const retried = await translateContent(
       { text: "修剪树篱", lang: "zh-CN" },
       "en",
@@ -286,5 +316,11 @@ describe("sourceHashOf", () => {
 
     expect(sourceHashOf({ text: "修剪树篱吧", lang: "zh-CN" })).not.toBe(base);
     expect(sourceHashOf({ text: "修剪树篱", lang: "en" })).not.toBe(base);
+  });
+});
+
+describe("cacheKeyOf", () => {
+  it("sourceHash 与 targetLang 用冒号拼成键", () => {
+    expect(cacheKeyOf("abc", "zh-CN")).toBe("abc:zh-CN");
   });
 });

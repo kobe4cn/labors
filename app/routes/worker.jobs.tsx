@@ -57,10 +57,11 @@ type OpenJobRow = {
   /**
    * 大约距离（#1828，ADR 0009 / ADR 0017）：命令层用 suburb 中心点算的
    * km，loader 在服务端取整后才下发（整公里或「<1」，文案在渲染时做）。
-   * 原始浮点不能下发：取货 suburb 公开，精确的取货到送达距离能在公开的
-   * suburb 中心点表里唯一反推出送达 suburb。任一 suburb 查不到中心点时是
-   * null（卡片不渲染距离——这种 Job 本来不可见，只是兜底）。只带数字，
-   * 不带地址字段（street / postcode / 送达地址不下发）。
+   * 取整只为展示（ADR 0019 起送达 suburb / city 在浏览开放 Job 时对
+   * Worker 可见，原始浮点不再有防反推的必要），原始 km 留在服务端。
+   * 任一 suburb 查不到中心点时是 null（卡片不渲染距离——这种 Job 本来
+   * 不可见，只是兜底）。只带数字，不带地址字段（street / postcode 不
+   * 下发；送达 suburb / city 由 #2429 的列表卡片子票接上）。
    */
   distanceKm: RoundedDistanceKm | null;
   /** 送货单的取货到送达估算（#1828，同样已取整）：非送货单或查不到中心点是 null。 */
@@ -79,6 +80,15 @@ type OpenJobRow = {
    * 都返回 undefined，此时不写这个键，卡片照常显示原标题。
    */
   translatedTitle?: string;
+  /**
+   * 取货 suburb 的中心点（#2453，ADR 0009 / ADR 0017）：给后面的「使用
+   * 当前位置」与地图视图打底。坐标一律来自 suburb 中心点大表，不是 Job
+   * 存的门牌坐标（addressLat / addressLng 是 restricted，Grab 前不下发，
+   * ADR 0017）。suburb 查不到中心点时不写这个键（写法同 translatedTitle，
+   * 不要写 undefined / null）——列表里的单可见性已要求 suburb 查得到，
+   * 缺键只是兜底。
+   */
+  pickupCenter?: { lat: number; lng: number };
 };
 
 export async function loader({ request }: Route.LoaderArgs) {
@@ -124,41 +134,53 @@ export async function loader({ request }: Route.LoaderArgs) {
   // 再排（不改门面返回的数组），rows 与下面的翻译循环必须用同一个排好
   // 的数组，译文才跟得上行的位置。
   const sorted = sortOpenJobs(jobs, sort);
+  // suburb 中心点大表（#2453）带全量 LINZ 数据，只能动态 import，路由
+  // 文件不能静态引入（不进客户端 bundle，写法同 requester.jobs.$jobId
+  // 的 acceptanceDistanceRow）。查表是纯内存操作，不加查库。
+  const { lookupSuburb } = await import("../core/nz-suburbs");
   // loader 数据要过 JSON 序列化：时间窗口在服务端格式化成展示串再下发；
   // 字段逐个列（conventions：不整体下发 Job），requesterRating 只带
   // average / count（不带评分人 id 或单条评分）。
-  const rows: OpenJobRow[] = sorted.map((entry) => ({
-    id: entry.job.id,
-    title: entry.job.title,
-    status: "open",
-    priceCents: entry.job.price,
-    timeWindowText: formatTimeWindow(entry.job.timeWindow, lang),
-    addressSuburb: entry.job.addressSuburb ?? null,
-    addressCity: entry.job.addressCity ?? null,
-    organizationName:
-      organizationNames.get(entry.job.requesterId) ?? null,
-    requesterRating: {
-      average: entry.requesterRating.average,
-      count: entry.requesterRating.count,
-    },
-    // 大约距离（#1828）：命令层在地址裁剪前算好，这里在服务端取整后
-    // 才下发（原始浮点能反推送达 suburb，见 OpenJobRow 注释）；没写的键
-    // （suburb 查不到中心点）落 null，卡片不渲染距离。
-    distanceKm:
-      entry.toJobKm === undefined ? null : roundDistanceKm(entry.toJobKm),
-    pickupToDropoffKm:
-      entry.pickupToDropoffKm === undefined
-        ? null
-        : roundDistanceKm(entry.pickupToDropoffKm),
-    isDelivery: entry.job.category?.categoryId === "delivery",
-    // waiting 行带开放时刻（#744），其余行 null：ISO 下发（loader 数据
-    // 要过 JSON 序列化），分钟数留给组件渲染时现算。
-    opensAt: entry.opensAt === undefined ? null : entry.opensAt.toISOString(),
-  }));
+  const rows: OpenJobRow[] = sorted.map((entry) => {
+    // 取货 suburb 中心点（#2453）：用行上的 suburb / city 查表（就是
+    // 可见性判定用的同一对值），查不到不写键（见 OpenJobRow 注释）。
+    const pickupCenter = lookupSuburb(
+      entry.job.addressSuburb,
+      entry.job.addressCity,
+    );
+    return {
+      id: entry.job.id,
+      title: entry.job.title,
+      status: "open",
+      priceCents: entry.job.price,
+      timeWindowText: formatTimeWindow(entry.job.timeWindow, lang),
+      addressSuburb: entry.job.addressSuburb ?? null,
+      addressCity: entry.job.addressCity ?? null,
+      organizationName:
+        organizationNames.get(entry.job.requesterId) ?? null,
+      requesterRating: {
+        average: entry.requesterRating.average,
+        count: entry.requesterRating.count,
+      },
+      // 大约距离（#1828）：命令层在地址裁剪前算好，这里在服务端取整后
+      // 才下发（取整只为展示，见 OpenJobRow 注释）；没写的键（suburb 查
+      // 不到中心点）落 null，卡片不渲染距离。
+      distanceKm:
+        entry.toJobKm === undefined ? null : roundDistanceKm(entry.toJobKm),
+      pickupToDropoffKm:
+        entry.pickupToDropoffKm === undefined
+          ? null
+          : roundDistanceKm(entry.pickupToDropoffKm),
+      isDelivery: entry.job.category?.categoryId === "delivery",
+      // waiting 行带开放时刻（#744），其余行 null：ISO 下发（loader 数据
+      // 要过 JSON 序列化），分钟数留给组件渲染时现算。
+      opensAt: entry.opensAt === undefined ? null : entry.opensAt.toISOString(),
+      ...(pickupCenter === undefined ? {} : { pickupCenter }),
+    };
+  });
   // 标题按阅读者语言带译文（#808）：原文语言沿用描述的语言（与 #807
   // 详情页一致，代拍板）。逐条串行（for…of + await，不用 Promise.all）——
-  // 缓存的 getOrCreate 在事务里占着连接调 Google，并发会把连接池占满
-  //（#806 的 decided 评论）。translateContent 不抛错：同语言、翻译失败
+  // #806 的 decided 评论；#2475 起翻译不再占数据库连接，串行仍保留。translateContent 不抛错：同语言、翻译失败
   //（记 `console.error`）都返回 undefined，行不写 translatedTitle 键、
   // 卡片照常显示原标题。列表卡片不放「查看原文」（详情页 #807 可看），
   // 也不用 TranslatedText 组件（带机器翻译标记，列表不需要）。
@@ -185,6 +207,15 @@ export async function loader({ request }: Route.LoaderArgs) {
       profile === undefined || profile.homeSuburb.trim() === ""
         ? null
         : { suburb: profile.homeSuburb, city: profile.homeCity },
+    // 常驻区域中心点（#2453，ADR 0009 / ADR 0017）：给后面的「使用当前
+    // 位置」与地图视图打底。坐标来自 suburb 中心点大表，不是任何门牌
+    // 坐标；没存资料、suburb 为空或资料里的 suburb 查不到中心点（表外
+    // 地名）时 null。常驻 suburb 属位置隐私，只下发给查看者本人，不写
+    // 日志。
+    homeCenter:
+      profile === undefined || profile.homeSuburb.trim() === ""
+        ? null
+        : (lookupSuburb(profile.homeSuburb, profile.homeCity) ?? null),
     // 被 Ban 的提示（#2010）：只下发理由与到期（operatorId / bannedAt
     // 是 Operator 侧审计数据，不离开服务端），形状照 /worker/me（#2009），
     // expiresAt 转 ISO 供组件按界面语言格式化。被 Ban 时列表照常显示

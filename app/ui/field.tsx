@@ -82,10 +82,13 @@ export function Field({
   );
 }
 
+// props 用 ComponentProps（不是 WithoutRef）：发布页街道框要把 ref 绑到
+// 输入框上做候选列表的滚动定位（#2452），React 19 下 ref 走 props 透传，
+// 旧类型把 ref 排除掉了。
 export function Input({
   className = "",
   ...rest
-}: React.ComponentPropsWithoutRef<"input">) {
+}: React.ComponentProps<"input">) {
   return (
     <input
       className={`${CONTROL_CLASS} aria-[invalid=true]:border-destructive disabled:bg-muted ${className}`}

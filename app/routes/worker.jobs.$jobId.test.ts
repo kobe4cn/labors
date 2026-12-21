@@ -245,6 +245,9 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
     // Grab 前的地址裁剪（#164）：street / postcode 不在 loader 数据里。
     expect("addressStreet" in result).toBe(false);
     expect("addressPostcode" in result).toBe(false);
+    // #2453：suburb 中心点只下发到可抢列表行，详情页 loader 没有。
+    expect("pickupCenter" in result).toBe(false);
+    expect("homeCenter" in result).toBe(false);
   });
 
   it("Worker 登录：页面请求与 .data 请求的详情都不含未 Grab Job 的街道与 requester 电话特征串（#510 防泄露回归）", async () => {
