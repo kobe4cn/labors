@@ -263,6 +263,45 @@ describe("/login action：发码时短信发送失败，生产环境维持 503�
     expect(errorSpy.mock.calls).toEqual([["login requestCode: SmsSendError"]]);
   });
 
+  it("SmsSendError 带 AWS Reason：日志是 SmsSendError (REASON)，仍不含号码和验证码（#2468）", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("APP_ORIGIN", "http://x");
+    vi.stubEnv("SESSION_SECRET", "test-secret");
+    const { login } = await loadRoutes();
+    const SmsSendError = await loadSmsSendError();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(state.sms!, "sendSms").mockRejectedValue(
+      new SmsSendError(
+        "ConflictException",
+        409,
+        "MONTHLY_SPEND_LIMIT_REACHED_FOR_TEXT",
+      ),
+    );
+
+    const failed = dataOf(
+      await login.action(
+        postForm<LoginRoute.ActionArgs>(
+          "/login",
+          new URLSearchParams({ intent: "request", phone: WORKER_PHONE }),
+        ),
+      ),
+    );
+
+    // 生产行为不变：仍 503 停在手机号步骤。
+    expect(failed.init!.status).toBe(503);
+    expect(failed.data).toEqual({
+      step: "phone",
+      redirectTo: "/",
+      error: "sms_failed",
+    });
+    // 完整断言唯一一条日志：错误名后带 AWS Reason 枚举，没有别的字段。
+    expect(errorSpy.mock.calls).toEqual([
+      ["login requestCode: SmsSendError (MONTHLY_SPEND_LIMIT_REACHED_FOR_TEXT)"],
+    ]);
+    const logged = errorSpy.mock.calls.flat().join("\n");
+    expect(logged).not.toContain(WORKER_PHONE);
+  });
+
   it("失败后挑战保留：同号码 60 秒内重发得到 400 too_soon，不放宽重发限制", async () => {
     vi.stubEnv("NODE_ENV", "production");
     vi.stubEnv("APP_ORIGIN", "http://x");
