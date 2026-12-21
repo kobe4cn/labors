@@ -81,6 +81,12 @@ function renderJobs(
   sort: JobSort = "start",
   /** 被 Ban 的提示（#2010）：loader 下发的 ban（形状照 /worker/me），默认没被 Ban。 */
   ban: WorkerBanView | null = null,
+  /** 距离说明（#2426）：loader 下发的常驻区域，默认有（与 worker-1
+   *  种子资料一致）；null 时排序条旁不渲染说明、hint 里出补填提示。 */
+  homeArea: { suburb: string; city: string } | null = {
+    suburb: "Ōtāhuhu",
+    city: "Auckland",
+  },
 ): string {
   const Stub = createRoutesStub([
     {
@@ -104,7 +110,14 @@ function renderJobs(
       hydrationData={{
         loaderData: {
           "routes/worker": { lang },
-          "routes/worker.jobs": { lang, rows, profileIncomplete, sort, ban },
+          "routes/worker.jobs": {
+            lang,
+            rows,
+            profileIncomplete,
+            sort,
+            ban,
+            homeArea,
+          },
         },
       }}
     />,
@@ -434,6 +447,89 @@ describe("/worker/jobs 资料未填全的引导（#1535）", () => {
     expect(html).not.toContain("Profile incomplete");
     expect(html).not.toContain("Finish your profile to see matched jobs");
     expect(linkHrefsByName(html, "Complete your profile")).toEqual([]);
+  });
+});
+
+// #2426：排序切换上方注明距离按常驻区域估算（ADR 0009 / 0017，suburb
+// 中心点），说明里带当前常驻区域；没有常驻区域（homeArea null，即没有
+// Worker 资料）时列表必为空、排序条不渲染，提示并进资料未填全的 hint，
+// 复用里面现成的 /worker/me 链接（#2426 decided，不另放第二个链接）。
+describe("/worker/jobs 渲染：距离说明（#2426）", () => {
+  const NOTE_EN = "Distances are estimated from your home area:";
+  const NOTE_ZH = "距离按你的常驻地址估算：";
+
+  it("有常驻区域：排序切换上方一行说明带 Ōtāhuhu, Auckland，恰好一次", () => {
+    const html = renderJobs(ROWS);
+
+    // 先断言存在且唯一（#1101），再看位置：说明在排序切换条（nav
+    // aria-label="Sort"）之前。
+    expect(html.match(new RegExp(NOTE_EN, "g"))).toHaveLength(1);
+    expect(html.match(/Ōtāhuhu, Auckland/g)).toHaveLength(1);
+    const noteAt = html.indexOf(NOTE_EN);
+    const navAt = html.indexOf('aria-label="Sort"');
+    expect(noteAt).toBeGreaterThan(-1);
+    expect(noteAt).toBeLessThan(navAt);
+    // 卡片照常渲染。
+    expect(html).toContain("Garden tidy-up");
+  });
+
+  it("?sort=distance：说明照常显示（排序只影响顺序）", () => {
+    const html = renderJobs(ROWS, "en", false, "distance");
+
+    expect(html.match(new RegExp(NOTE_EN, "g"))).toHaveLength(1);
+    expect(html).toContain("Ōtāhuhu, Auckland");
+  });
+
+  it("zh-CN：说明是「距离按你的常驻地址估算：Ōtāhuhu, Auckland」", () => {
+    const html = renderJobs(ROWS, "zh-CN");
+
+    expect(html.match(new RegExp(NOTE_ZH, "g"))).toHaveLength(1);
+    expect(html.match(/Ōtāhuhu, Auckland/g)).toHaveLength(1);
+    expect(html).not.toContain(NOTE_EN);
+  });
+
+  it("homeArea null（没填常驻地址）：排序条旁不渲染说明，hint 里出补填提示，链接仍只有 /worker/me 一个", () => {
+    const html = renderJobs(ROWS, "en", true, "start", null, null);
+
+    // 列表有单（rows 非空）时 hint 照常渲染：补填提示出现在 hint 里。
+    expect(html).toContain("Profile incomplete");
+    expect(html).toContain(
+      "Add your home address to see estimated distances.",
+    );
+    // 排序条旁的说明不渲染。
+    expect(html).not.toContain(NOTE_EN);
+    // 复用 hint 现成的链接：按可访问名恰好一个（底栏还有自己的 Me
+    // 链接，整页数 href 会数上它），没有第二个指向同一页的链接。
+    expect(linkHrefsByName(html, "Complete your profile")).toEqual([
+      "/worker/me",
+    ]);
+  });
+
+  it("homeArea null + 空列表：空状态分支的 hint 里同样出补填提示", () => {
+    const html = renderJobs([], "zh-CN", true, "start", null, null);
+
+    expect(html).toContain("资料未填全");
+    expect(html).toContain("填写常驻地址后才能估算距离。");
+    expect(html).not.toContain(NOTE_ZH);
+    expect(linkHrefsByName(html, "去完善资料")).toEqual(["/worker/me"]);
+  });
+
+  it("homeArea null + 资料因缺 Category 未填全：hint 只有补填提示，没有距离说明", () => {
+    // 资料未填全也可能常驻区域已填（homeArea 非 null，缺的是 Category）：
+    // 此时 hint 里不出补填提示，排序条旁的说明照常。
+    const withHome = renderJobs([], "en", true, "start", null, {
+      suburb: "Ōtāhuhu",
+      city: "Auckland",
+    });
+    expect(withHome).not.toContain(
+      "Add your home address to see estimated distances.",
+    );
+    expect(withHome).toContain("Profile incomplete");
+
+    const html = renderJobs([], "en", true, "start", null, null);
+    expect(html).toContain(
+      "Add your home address to see estimated distances.",
+    );
   });
 });
 

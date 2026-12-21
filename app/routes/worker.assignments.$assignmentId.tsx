@@ -100,6 +100,7 @@ import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
 import { getServerContentTranslator } from "../translate/translator.server";
 import { MachineTranslatedMark, TranslatedText } from "../ui/translated-text";
+import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
 import { ConfirmDialog } from "../ui/dialog";
@@ -1223,7 +1224,6 @@ function GeoLocatingForm({
   locatingLabel,
   children,
   submitDisabled = false,
-  hint,
   lang,
   target = null,
 }: {
@@ -1234,8 +1234,6 @@ function GeoLocatingForm({
   /** 提交按钮的常驻禁用条件（#1619 签到未开放）；采集定位的临时禁用
    *  与它叠加。evidence 表单不用。 */
   submitDisabled?: boolean;
-  /** 禁用原因提示（#1619 可签到时间），渲染在按钮上方；不传不渲染。 */
-  hint?: string;
   /** 弹框文案的语言（#1903 的确认框在本组件里渲染）。 */
   lang: Lang;
   /** 提交前定位核对的对比点（#1903）：loader 在 Worker 看得到完整地址
@@ -1358,10 +1356,6 @@ function GeoLocatingForm({
         <input type="hidden" name="location.accuracyM" />
         <input type="hidden" name="location.capturedAt" />
         {children}
-        {/* 禁用原因提示（#1619）：说明为什么按钮置灰，写法同上面的定位提示。 */}
-        {hint !== undefined && (
-          <p className="text-[13px] text-muted-foreground">{hint}</p>
-        )}
         <Button
           type="submit"
           disabled={locating || submitDisabled || navigation.state !== "idle"}
@@ -2077,7 +2071,21 @@ export default function WorkerAssignmentPage() {
                 : "worker.assignment.checkIn.title",
             )}
           </h3>
-          <div className="mt-2">
+          {/* 签到未开放（#1619）时的提示放在卡片顶部（#2425：原来只是按钮
+              上方的一行小字，手机上容易看不到，用户以为拍照坏了）：Alert
+              说明开放时间（title）与现在不能签到、拍照的原因（正文）。400
+              打回时（canCheckIn 已 true）提示也显示，但拍照与按钮可用。 */}
+          <div className="mt-2 flex flex-col gap-3">
+            {showCheckInHint && (
+              <Alert tone="warning" title={checkInOpensAtHint}>
+                {t(
+                  lang,
+                  isDelivery
+                    ? "worker.assignment.pickUp.notOpenReason"
+                    : "worker.assignment.checkIn.notOpenReason",
+                )}
+              </Alert>
+            )}
             <GeoLocatingForm
               intent="checkIn"
               submitLabel={t(
@@ -2091,10 +2099,10 @@ export default function WorkerAssignmentPage() {
               // 提交前定位核对（#1903）：施工单对比 Job 地址，送货单
               // 取货对比取货地址。
               target={checkInTarget}
-              // 未到可签到时间（#1619）：按钮置灰并提示可签到时间；400
-              // 打回时提示也显示（showCheckInHint，按钮此刻可用）。
+              // 未到可签到时间（#1619）：按钮置灰；#2425 起照片也不让拍
+              //（禁用条件用 canCheckIn，不是 showCheckInHint——400 打回时
+              // 提示显示，但拍照与按钮都可用）。
               submitDisabled={!canCheckIn}
-              hint={showCheckInHint ? checkInOpensAtHint : undefined}
             >
               <Field
                 label={t(
@@ -2104,6 +2112,7 @@ export default function WorkerAssignmentPage() {
                     : "worker.assignment.checkIn.photoLabel",
                 )}
                 error={photoError}
+                disabled={!canCheckIn}
               >
                 {(control) => (
                   <CameraPhotoInput name="photo" lang={lang} required {...control} />

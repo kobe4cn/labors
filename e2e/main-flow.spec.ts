@@ -5914,6 +5914,45 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 距离说明与详情距离（#2426，票面验收标准 3 的 375px 截图）：列表
+  // 排序切换上方注明距离按常驻地址估算并带常驻区域（worker-1 常驻
+  // Ōtāhuhu，说明文字中英都含它，按 testid 定位不挑语言），详情页地点
+  // 行下方有到取货点的大约距离；两页各截一张 375px 整页图。视口在
+  // finally 里恢复（写法照上面的 #1829 375px 用例）。
+  test("worker-1 375px：列表距离说明带常驻区域，详情页显示到取货点距离（#2426）", async () => {
+    const job = await publishE2eJob("requester-1", "E2E distance note job");
+    const page = workerPage!;
+    const original = page.viewportSize();
+    try {
+      await page.setViewportSize({ width: 375, height: 812 });
+      await page.goto("/worker/me");
+      await clickNav(page, /^Worker main navigation$/, /^Jobs$/);
+      await expect(page).toHaveURL(/\/worker\/jobs$/);
+
+      // 列表：说明可见、带常驻区域 Ōtāhuhu（en/zh 文案都含它）。
+      const note = page.getByTestId("distance-note");
+      await expect(note).toBeVisible();
+      await expect(note).toContainText("Ōtāhuhu");
+      await fullPageScreenshot(page, "test-results/worker-jobs-2426-note-375.png");
+
+      // 详情：地点行下方的到取货点距离可见（en「~3 km」、zh「约 3 km」
+      // 都含 km），单号说明一行不挑语言。
+      await page.goto(`/worker/jobs/${job.id}`);
+      const distance = page.getByTestId("job-distance");
+      await expect(distance).toBeVisible();
+      await expect(distance).toContainText("km");
+      await fullPageScreenshot(
+        page,
+        "test-results/worker-job-detail-2426-distance-375.png",
+      );
+    } finally {
+      if (original) {
+        await page.setViewportSize(original);
+      }
+      await cancelE2eJob("requester-1", job.id);
+    }
+  });
+
   // Organization 名义发布的 Job（#748，票面 Browser check）：可抢列表与
   // 详情显示 Organization 名称和它的整体评分，不显示发布的 Member。夹具
   // 造 Organization（requester-1 当 admin Member）并以 orgId 发布；这张单
@@ -10267,9 +10306,13 @@ test.describe.serial("主链路", () => {
     await expect(items.nth(3)).not.toHaveAttribute("aria-current");
     await expect(items.nth(4)).toContainText("Paid out");
     await expect(items.nth(4)).not.toHaveAttribute("aria-current");
-    // 顶部位置：Timeline 在 Time Window 卡片上方。
+    // 顶部位置：Timeline 在 Time Window 卡片上方。限定 Time Window 开头
+    // 的 <p>（getByText 的宽松子串匹配会连签到提示 Alert 的正文也命中——
+    // 里面同样有「time window」一词，#2425）。
     const timelineBox = await page.locator("ol").boundingBox();
-    const windowBox = await page.getByText("Time Window").boundingBox();
+    const windowBox = await page
+      .locator("p", { hasText: /^Time Window/ })
+      .boundingBox();
     expect(timelineBox!.y).toBeLessThan(windowBox!.y);
 
     // 2. grabAndCheckIn 另造一张单（checkedIn）：已签到 done 带时间，
@@ -20668,6 +20711,12 @@ test.describe.serial("主链路", () => {
       });
       await expect(checkInButton).toHaveCount(1);
       await expect(checkInButton).toBeDisabled();
+      // #2425：签到未开放时开工照片也不能拍——可见的拍照控件水合后是一
+      // 个 sr-only 的 file input（带 disabled），可见按钮是它的 label；
+      // getByLabel 只命中这一个带 label 的 input（提交用的 name="photo"
+      // 隐藏 input 没有 label，也不带 disabled）。
+      const photoInput = page.getByLabel("Photo before starting");
+      await expect(photoInput).toBeDisabled();
       await expect(
         page.getByText(
           /^Check-in opens at (\d{1,2} [A-Za-z]{3} 20\d\d, )?\d{1,2}:\d{2} [ap]m$/,
@@ -20680,7 +20729,7 @@ test.describe.serial("主链路", () => {
       );
 
       // zh-CN：切语言（redirectTo 详情页）断言置灰与中文提示，交桌面与
-      // 390 手机截图；finally 恢复视口并切回 en。
+      // 375 手机截图（#2425 起票面要 375px 视口）；finally 恢复视口并切回 en。
       const originalViewport = page.viewportSize();
       try {
         await switchLang(page, "zh-CN", detailPath);
@@ -20699,11 +20748,11 @@ test.describe.serial("主链路", () => {
           "test-results/worker-1620-check-in-locked-zh-CN.png",
         );
 
-        // 截图 3：390 宽手机（改视口走响应式布局）。
-        await page.setViewportSize({ width: 390, height: 844 });
+        // 截图 3：375 宽手机（改视口走响应式布局）。
+        await page.setViewportSize({ width: 375, height: 812 });
         await fullPageScreenshot(
           page,
-          "test-results/worker-1620-check-in-locked-zh-CN-390.png",
+          "test-results/worker-1620-check-in-locked-zh-CN-375.png",
         );
       } finally {
         if (originalViewport) {
@@ -20712,13 +20761,21 @@ test.describe.serial("主链路", () => {
         await switchLang(page, "en", detailPath);
       }
 
-      // 挪到 30 分钟后（可签到时刻已过）刷新：按钮可用、提示消失（按钮
-      // 已断言唯一，否定断言不会空过）。
+      // 挪到 30 分钟后（可签到时刻已过）刷新：按钮可用、提示消失、开工
+      // 照片恢复可拍（#2425；按钮已断言唯一，否定断言不会空过），交
+      // 已开放状态的 375 手机截图。
       await moveJobStartToSoon(windowJob.id, 30);
       await page.reload();
       await expect(checkInButton).toHaveCount(1);
       await expect(checkInButton).toBeEnabled();
+      await expect(photoInput).toBeEnabled();
       await expect(page.getByText(/^Check-in opens at /)).toHaveCount(0);
+      // 截图 4：375 宽手机，已开放状态（照片与按钮都可用、无 Alert）。
+      await page.setViewportSize({ width: 375, height: 812 });
+      await fullPageScreenshot(
+        page,
+        "test-results/worker-1620-check-in-open-en-375.png",
+      );
 
       // 上传 Before Photo 签到（写法同 #320 的签到步）：徽章显示 Checked
       // in。「Checked in」在 Timeline 里也出现，限定 PageHeader 的 h1 内

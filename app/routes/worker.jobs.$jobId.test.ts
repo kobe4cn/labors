@@ -18,6 +18,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { Route } from "./+types/worker.jobs.$jobId";
 import type { Route as JobsRoute } from "./+types/worker.jobs";
 import { DEFAULT_TIER_RULES } from "../core/tier";
+import { roundDistanceKm } from "../core/distance-rounding";
+import { haversineKm } from "../core/geo";
+import { lookupSuburb } from "../core/nz-suburbs";
 import type { Job } from "../core/ports";
 import {
   InMemoryTranslationCache,
@@ -328,6 +331,74 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
 
     expect(result.cargoSize).toBe(null);
     expect(result.cargoWeightKg).toBe(null);
+  });
+
+  // #2426：到取货点的大约距离与列表卡片同一口径（ADR 0009 / 0017，
+  // suburb 中心点），loader 取整后下发；isDelivery 决定文案写不写
+  // 「到取货点」（与列表卡片一致）。
+  it("到取货点的大约距离：worker-1（Ōtāhuhu）看 Mt Wellington 单，distanceKm 与 roundDistanceKm(haversineKm) 一致（#2426）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await detail.loader(
+      detailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { distanceKm: unknown; isDelivery: boolean };
+
+    const home = lookupSuburb("Ōtāhuhu", "Auckland")!;
+    const pickup = lookupSuburb("Mt Wellington", "Auckland")!;
+    expect(result.distanceKm).toBe(roundDistanceKm(haversineKm(home, pickup)));
+    // 普通单：只显示距离，不带「到取货点」。
+    expect(result.isDelivery).toBe(false);
+  });
+
+  it("送货单：isDelivery true，distanceKm 同口径按取货 suburb 算（#2426）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(
+      workerRouteState.repo!,
+      snapshotOfPreset("delivery"),
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await detail.loader(
+      detailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { distanceKm: unknown; isDelivery: boolean };
+
+    expect(result.isDelivery).toBe(true);
+    const home = lookupSuburb("Ōtāhuhu", "Auckland")!;
+    const pickup = lookupSuburb("Mt Wellington", "Auckland")!;
+    expect(result.distanceKm).toBe(roundDistanceKm(haversineKm(home, pickup)));
+  });
+
+  it("没有 Worker 资料的本单 Worker：distanceKm null（页面整段不渲染，#2426）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // 没资料的 Worker 对所有 open 单不可见（#387），但直接经仓库层
+    // claimJob 成为本单 Worker 后走「本单 Worker 例外」能打开详情——
+    // 此时 getWorkerProfile 是 undefined，距离算不出来。
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await workerRouteState.repo!.createUser({
+      id: "worker-noprofile",
+      phone: "+64210000020",
+      role: "worker",
+    });
+    await workerRouteState.repo!.claimJob(
+      job.id,
+      "worker-noprofile",
+      new Date("2027-01-10T09:00:00Z"),
+    );
+    const cookie = await commitLogin(
+      new Request("http://x/"),
+      "worker-noprofile",
+    );
+
+    const result = (await detail.loader(
+      detailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { distanceKm: unknown };
+
+    expect(result.distanceKm).toBe(null);
   });
 
   it("loader 读 Job 时把 disputes 接进 commandsFor（#426）：getServerDisputes 被调用、页面照常加载", async () => {
