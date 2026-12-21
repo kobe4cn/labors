@@ -332,6 +332,115 @@ describe("/worker/jobs loader：可抢列表", () => {
     );
   });
 
+  // #2455：送货行再带送达 suburb 中心点 dropoffCenter（地图弹出卡片 /
+  // 按当前位置算到送达点距离打底）。口径同 pickupCenter（#2453）：坐标
+  // 一律来自 suburb 中心点大表（ADR 0009），不是 Job 存的送达门牌坐标
+  //（dropoffLat / dropoffLng 是 restricted，ADR 0017）——种子的送达门牌
+  // 坐标与中心点不同，断言行里的值等于中心点、rows 里不出现门牌坐标。
+  it("Worker 登录：送货单行带送达 suburb 中心点 dropoffCenter，等于 suburb 中心点、不含送达门牌坐标（#2455）", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const coords = { dropoffLat: -36.851234, dropoffLng: 174.763321 };
+    const center = lookupSuburb("Ponsonby", "Auckland")!;
+    // 夹具自检：送达门牌坐标与 suburb 中心点不同，否则下面的断言锁不住
+    //「下发的是中心点、不是门牌坐标」。
+    expect(coords.dropoffLat).not.toBe(center.lat);
+    expect(coords.dropoffLng).not.toBe(center.lng);
+    await seedOpenJob(workerRouteState.repo!, snapshotOfPreset("delivery"), {
+      delivery: {
+        dropoff: {
+          street: "128 Ponsonby Road",
+          suburb: "Ponsonby",
+          city: "Auckland",
+          postcode: "1011",
+        },
+        pickupReference: "PM-48213",
+        cargoSize: "12 lengths of 4.8 m timber",
+        cargoWeightKg: 180,
+      },
+      coords,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(jobsLoaderArgs({ Cookie: cookie }))) as {
+      rows: Array<Record<string, unknown>>;
+    };
+
+    // 先确认这一行存在且唯一，再做否定断言（#1101）。
+    expect(result.rows).toHaveLength(1);
+    const row = result.rows[0]!;
+    expect(row.dropoffCenter).toEqual(center);
+    expect(Object.keys(row.dropoffCenter as object).sort()).toEqual([
+      "lat",
+      "lng",
+    ]);
+    // 送达门牌坐标（restricted，ADR 0017）不进 loader 数据：序列化后的
+    // rows 里两个值都不出现。
+    const rowsText = JSON.stringify(result.rows);
+    expect(rowsText).not.toContain(String(coords.dropoffLat));
+    expect(rowsText).not.toContain(String(coords.dropoffLng));
+  });
+
+  // 送达 suburb 查不到中心点时行不带 dropoffCenter（#2455）：可见性只看
+  // 取货 suburb（ADR 0009「任一 suburb 查不到都不可见」里的「任一」是
+  // 距离估算用到的两个点，送达点只在送货单的 pickupToDropoffKm 里、查
+  // 不到只落 null），所以这张单仍进列表——缺键是真实分支，不是兜底。
+  it("送达 suburb 查不到中心点的送货单仍进列表，行不带 dropoffCenter（#2455）", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(
+      workerRouteState.repo!,
+      snapshotOfPreset("delivery"),
+      {
+        delivery: {
+          dropoff: {
+            street: "20 Takanini Place",
+            suburb: "Takanini",
+            city: "Christchurch",
+            postcode: "2112",
+          },
+          pickupReference: "PM-48214",
+          cargoSize: "12 lengths of 4.8 m timber",
+          cargoWeightKg: 180,
+        },
+      },
+    );
+    // 夹具自检：这对 suburb / city 查不到中心点（nz-suburbs 宁可少展示）。
+    expect(lookupSuburb("Takanini", "Christchurch")).toBeUndefined();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(jobsLoaderArgs({ Cookie: cookie }))) as {
+      rows: Array<Record<string, unknown>>;
+    };
+
+    // 先确认这一行存在且唯一，再断言缺键（#1101）。
+    const rows = result.rows.filter((r) => r.id === job.id);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!).not.toHaveProperty("dropoffCenter");
+    // 取货中心点不受影响（可见性只看取货 suburb）：缺的只是送达中心点。
+    expect(rows[0]!.pickupCenter).toEqual(
+      lookupSuburb("Mt Wellington", "Auckland"),
+    );
+  });
+
+  it("非送货单行不带 dropoffCenter（#2455）", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // 默认 Category 是 general-repair（非送货单）：Job 视图上没有
+    // dropoffSuburb / dropoffCity，行也不带送达中心点。
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(jobsLoaderArgs({ Cookie: cookie }))) as {
+      rows: Array<Record<string, unknown>>;
+    };
+
+    // 先确认这一行存在且唯一，再断言缺键（#1101）。
+    const rows = result.rows.filter((r) => r.id === job.id);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!).not.toHaveProperty("dropoffCenter");
+  });
+
   it("Worker 登录：页面请求与 .data 请求的可抢列表都不含未 Grab Job 的街道与 requester 电话特征串（#510 防泄露回归）", async () => {
     const { loader, commitLogin } = await loadJobs();
     await seedWorkerRouteUsers(workerRouteState.repo!);

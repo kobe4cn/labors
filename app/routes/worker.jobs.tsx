@@ -99,6 +99,15 @@ type OpenJobRow = {
    * 缺键只是兜底。
    */
   pickupCenter?: { lat: number; lng: number };
+  /**
+   * 送达 suburb 的中心点（#2455，ADR 0009 / ADR 0017 / ADR 0019）：给
+   * 地图弹出卡片与按当前位置算到送达点的距离打底。坐标一律来自 suburb
+   * 中心点大表，不是 Job 存的送达门牌坐标（dropoffLat / dropoffLng 是
+   * restricted，Grab 前不下发，ADR 0017）。只有送货单有（与 isDelivery
+   * 同口径）；送达 suburb 查不到中心点时不写这个键（写法同 pickupCenter，
+   * 不要写 undefined / null）。
+   */
+  dropoffCenter?: { lat: number; lng: number };
 };
 
 export async function loader({ request }: Route.LoaderArgs) {
@@ -158,6 +167,14 @@ export async function loader({ request }: Route.LoaderArgs) {
       entry.job.addressSuburb,
       entry.job.addressCity,
     );
+    // 送货单与否照命令层的口径（category 是 delivery，见下面 isDelivery）。
+    const isDelivery = entry.job.category?.categoryId === "delivery";
+    // 送达 suburb 中心点（#2455）：只有送货单查（与 isDelivery 同口径，
+    // 非送货单 Job 视图上没有 dropoffSuburb / dropoffCity），用行上放开
+    // 的区域两列查表，查不到不写键（见 OpenJobRow 注释）。
+    const dropoffCenter = isDelivery
+      ? lookupSuburb(entry.job.dropoffSuburb, entry.job.dropoffCity)
+      : undefined;
     return {
       id: entry.job.id,
       title: entry.job.title,
@@ -181,7 +198,7 @@ export async function loader({ request }: Route.LoaderArgs) {
         entry.pickupToDropoffKm === undefined
           ? null
           : roundDistanceKm(entry.pickupToDropoffKm),
-      isDelivery: entry.job.category?.categoryId === "delivery",
+      isDelivery,
       // 送达区域（#2429，ADR 0019）：命令层已按浏览视图放开（平铺在
       // job 上，不是嵌套对象），逐字段带上；没有的字段（非送货单）写
       // null，不省略键。
@@ -191,6 +208,7 @@ export async function loader({ request }: Route.LoaderArgs) {
       // 要过 JSON 序列化），分钟数留给组件渲染时现算。
       opensAt: entry.opensAt === undefined ? null : entry.opensAt.toISOString(),
       ...(pickupCenter === undefined ? {} : { pickupCenter }),
+      ...(dropoffCenter === undefined ? {} : { dropoffCenter }),
     };
   });
   // 标题按阅读者语言带译文（#808）：原文语言沿用描述的语言（与 #807

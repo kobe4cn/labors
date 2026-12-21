@@ -6007,13 +6007,15 @@ test.describe.serial("主链路", () => {
     }
   });
 
-  // 抢单页地图打底（#2453）：可抢列表 loader 的开放单行带取货 suburb
-  // 中心点 pickupCenter、返回值带常驻区域中心点 homeCenter（worker-1
-  // 常驻 Ōtāhuhu）。坐标来自 suburb 中心点大表，不是 Job 的门牌坐标：
-  // 给送货单补上与中心点不同的四个坐标，断言行值等于 lookupSuburb 现算
-  // 的中心点，loader 数据里不出现门牌坐标与送达 suburb 的中心点；详情页
-  // loader 不带这两个字段。读的是客户端路由的 loaderData（.data 同源）。
-  test("worker-1 可抢列表 loader：开放单行带取货 suburb 中心点、带常驻区域中心点，不是门牌坐标（#2453）", async () => {
+  // 抢单页地图打底（#2453、#2455）：可抢列表 loader 的开放单行带取货
+  // suburb 中心点 pickupCenter、送货行再带送达 suburb 中心点
+  // dropoffCenter（#2455，ADR 0019 放开送达区域之后），返回值带常驻区域
+  // 中心点 homeCenter（worker-1 常驻 Ōtāhuhu）。坐标来自 suburb 中心点
+  // 大表，不是 Job 的门牌坐标：给送货单补上与中心点不同的四个坐标，断言
+  // 行值等于 lookupSuburb 现算的中心点，loader 数据里不出现门牌坐标；
+  // 详情页 loader 不带这些字段。读的是客户端路由的 loaderData（.data
+  // 同源）。
+  test("worker-1 可抢列表 loader：开放单行带取货 suburb 中心点、送货行带送达 suburb 中心点，带常驻区域中心点，不是门牌坐标（#2453、#2455）", async () => {
     const job = await publishE2eJob(
       "requester-1",
       "E2E pickup center delivery job",
@@ -6036,7 +6038,7 @@ test.describe.serial("主链路", () => {
     type Center = { lat: number; lng: number };
     type ListData = {
       homeCenter: Center | null;
-      rows: { id: string; pickupCenter?: Center }[];
+      rows: { id: string; pickupCenter?: Center; dropoffCenter?: Center }[];
     };
     const loaderData = (routeId: string) =>
       page.evaluate(
@@ -6076,12 +6078,10 @@ test.describe.serial("主链路", () => {
       for (const value of Object.values(doorCoords)) {
         expect(serialized).not.toContain(String(value));
       }
-      // 送达侧不下发任何坐标（#2429 起送达 suburb / city 文本已放开，
-      // 坐标仍按 ADR 0017 restricted，行上只有取货 suburb 中心点）。
-      // 只看这一行：别的用例可能留下取货在 Ponsonby 的单。
-      expect(JSON.stringify(rows[0])).not.toContain(
-        String(dropoffCenter!.lat),
-      );
+      // 送货行带送达 suburb 中心点（#2455，ADR 0019）：行值等于 suburb
+      // 中心点大表现算值，不是送达门牌坐标（上面 serialized 的循环已挡
+      // dropoffLat / dropoffLng）。
+      expect(rows[0].dropoffCenter).toEqual(dropoffCenter);
 
       // 详情页 loader 不带 pickupCenter / homeCenter。
       await page.goto(`/worker/jobs/${job.id}`);
