@@ -93,7 +93,8 @@
 //   grab 与不存在同样 undefined / 404，本单 Worker 例外（自己已接下的
 //   那一单仍可见，#738 的决定）；Requester / Operator 不受影响。
 //   Favorite 专属期内其他 Worker 同口径（#742，判定在 marketplace 的
-//   openPhaseAccessFor，mark 查询与 Block 共用）：非 Favorite 看不到、
+//   openPhaseAccessFor，列表走批量版 openPhaseAccessForJobs（#2474），
+//   mark 查询与 Block 共用）：非 Favorite 看不到、
 //   grab 404；Priority Window 内的 waiting 仍可见（列表 / 详情不藏），
 //   但 Grab 被拒 openPhase（#1049）；本单 Worker 例外同样适用。
 //   getJobContact 只有 Worker 能调（#508）：
@@ -1428,39 +1429,47 @@ export function commandsFor(
     // 处理）：按 job.requesterId 查标记（与标记的 owner 同口径，ADR
     // 0007——Organization 的标记写进来就自动对 Member 发布的 Job 生效）。
     // #742 起同一次查询还要喂开放阶段判定（favorite / block / 无标记），
-    // 所以缓存的是标记本身。同一请求里每个 requesterId 只查一次：局部
-    // Map 存进行中的 Promise；不跨请求缓存（多实例约定，取消 Block 要
-    // 立即生效）。
-    const marks = new Map<string, Promise<RequesterMarkKind | undefined>>();
-    const markOf = (
-      requesterId: string,
-    ): Promise<RequesterMarkKind | undefined> => {
-      let mark = marks.get(requesterId);
-      if (mark === undefined) {
-        mark = marketplace.requesterMarkFor(requesterId, user.id);
-        marks.set(requesterId, mark);
-      }
-      return mark;
-    };
-    const allowed: Array<{ job: Job; access: OpenPhaseAccess }> = [];
-    for (const job of visible) {
-      const mark = await markOf(job.requesterId);
-      // 先 Block 再阶段（#742）：block 直接滤掉（不查阶段记录，省一次
-      // 库查）；hidden（Favorite 专属期内的非 Favorite）同样按不存在
-      // 滤掉；waiting（Priority Window）仍可见，Grab 在下面的 grab 命令
-      // 里拒绝（#1049）。#744 起判定结果留给调用方
-      //（listOpenJobsWithRequesterRating 用 waiting 行的 opensAt），
-      // 列表不再为提示单独查阶段记录。
-      if (mark === "block") {
-        continue;
-      }
-      const access = await marketplace.openPhaseAccessFor(
-        job,
+    // 所以缓存的是标记本身。#2474 起先整批取齐：visible 里去重后的
+    // requesterId 并发一次查（同一 Requester 的多张 Job 只查一次标记），
+    // 放进局部 Map；不跨请求缓存（多实例约定，取消 Block 要立即生效）。
+    const requesterIds = [...new Set(visible.map((job) => job.requesterId))];
+    const markValues = await Promise.all(
+      requesterIds.map((requesterId) =>
+        marketplace.requesterMarkFor(requesterId, user.id),
+      ),
+    );
+    const marks = new Map<string, RequesterMarkKind | undefined>();
+    requesterIds.forEach((requesterId, index) => {
+      marks.set(requesterId, markValues[index]);
+    });
+    // 先 Block 再阶段（#742）：block 直接滤掉（#874，ADR 0009），不进
+    // 批量阶段查询——被 Block 的单不查阶段记录。
+    const unblocked = visible.filter(
+      (job) => marks.get(job.requesterId) !== "block",
+    );
+    // 开放阶段判定整批一次（#2474，判定本体与单张版共用同一实现）：
+    // 不再逐张 getJobOpenPhase，查库次数不随可见单数增长。hidden
+    //（Favorite 专属期内的非 Favorite）按不存在滤掉；waiting（Priority
+    // Window）仍可见，Grab 在下面的 grab 命令里拒绝（#1049）。#744 起
+    // 判定结果留给调用方（listOpenJobsWithRequesterRating 用 waiting 行
+    // 的 opensAt），列表不为提示单独查阶段记录。一张没剩（全被 Block 或
+    // 没有可见单）时不发阶段查询。
+    let accesses: Map<string, OpenPhaseAccess>;
+    if (unblocked.length === 0) {
+      accesses = new Map();
+    } else {
+      accesses = await marketplace.openPhaseAccessForJobs(
+        unblocked,
         user.id,
-        mark,
+        marks,
         tierMemo,
       );
-      if (access.kind !== "hidden") {
+    }
+    const allowed: Array<{ job: Job; access: OpenPhaseAccess }> = [];
+    // 按 visible 原来的顺序（listOpenJobs 的顺序）丢掉 Block 与 hidden。
+    for (const job of visible) {
+      const access = accesses.get(job.id);
+      if (access !== undefined && access.kind !== "hidden") {
         allowed.push({ job, access });
       }
     }
