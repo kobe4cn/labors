@@ -1991,6 +1991,47 @@ export function repositoryContract(
       expect(await repo.listAssignments()).toHaveLength(1);
     });
 
+    it("20 个不同 Worker 并发 claimJob 同一张 open 单（Promise.all）：恰好 1 人成功、其余 resolve 为 undefined，只有 1 条 Assignment（#2464）", async () => {
+      // 先并发读几次预热 PG 连接池：否则后几个 claim 要现建连接，
+      // 第一个事务提交前它们还没连上，实际没有交错（#1432 同款写法）。
+      await Promise.all(Array.from({ length: 10 }, () => repo.listJobs()));
+      const job = await repo.saveJob(newJob(1));
+      const ledgerBefore = (await repo.listLedgerEntries()).length;
+      const workers = Array.from({ length: 20 }, (_, i) => `worker-${i}`);
+      const results = await Promise.all(
+        workers.map((workerId) =>
+          repo
+            .claimJob(job.id, workerId, GRABBED_AT)
+            .then(
+              (value) => ({ ok: true as const, value }),
+              (error: unknown) => ({ ok: false as const, error }),
+            ),
+        ),
+      );
+
+      // 任何一个 reject 都算失败：Grab 被规则拒绝才抛 GrabRejectedError，
+      // 单已被抢只 resolve undefined。变异把 PG claimJob 里两处
+      // status = 'open' 条件（FOR UPDATE 的 where 与条件 UPDATE 的 where）
+      // 同时去掉后，后到的人撞部分唯一索引抛 23505，靠这条变红。
+      const rejected = results.filter((r) => !r.ok);
+      expect(rejected).toHaveLength(0);
+      const winners = results.filter(
+        (r): r is { ok: true; value: Assignment } =>
+          r.ok && r.value !== undefined,
+      );
+      expect(winners).toHaveLength(1);
+      const winner = winners[0].value;
+      expect(workers).toContain(winner.workerId);
+      expect(winner.jobId).toBe(job.id);
+      expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+      const assignments = (await repo.listAssignments()).filter(
+        (a) => a.jobId === job.id,
+      );
+      expect(assignments).toHaveLength(1);
+      expect(assignments[0].workerId).toBe(winner.workerId);
+      expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
+    });
+
     // #979：零长度窗口 [s,s) 是空集，与任何窗口都不重叠（windowsOverlap
     // 的语义）：两个方向各钉一条——目标是零长度单、已有的是零长度单。
     // 发布路径会拒绝零长度窗口，但仓库层不设防（jobs 表无 CHECK），
