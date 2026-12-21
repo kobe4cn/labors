@@ -1041,6 +1041,7 @@ export default function RequesterNewJobPage() {
                     {...control}
                     name="title"
                     defaultValue={fieldValue("title")}
+                    onChange={() => markChanged("title")}
                   />
                 )}
               </Field>
@@ -1053,6 +1054,7 @@ export default function RequesterNewJobPage() {
                     {...control}
                     name="description"
                     defaultValue={fieldValue("description")}
+                    onChange={() => markChanged("description")}
                   />
                 )}
               </Field>
@@ -1108,6 +1110,7 @@ export default function RequesterNewJobPage() {
                     type="time"
                     name="end"
                     defaultValue={fieldValue("end", defaults.end)}
+                    onChange={() => markChanged("end")}
                   />
                 )}
               </Field>
@@ -1419,6 +1422,7 @@ export default function RequesterNewJobPage() {
                       name="requiredEquipment"
                       value={id}
                       defaultChecked={checkedEquipment.includes(id)}
+                      onChange={() => markChanged("requiredEquipment")}
                       className="size-4 accent-primary"
                     />
                     {t(lang, `common.equipment.${id}`)}
@@ -1457,6 +1461,7 @@ export default function RequesterNewJobPage() {
                       name="requiredCredentials"
                       value={type.id}
                       defaultChecked={checkedCredentials.includes(type.id)}
+                      onChange={() => markChanged("requiredCredentials")}
                       className="size-4 accent-primary"
                     />
                     {type.name}

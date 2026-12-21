@@ -3,7 +3,8 @@
 // （400）后改某个字段，这个字段的红框和错误文案立即消失，别的字段的错误
 // 还在；地址组任一列改动清掉同组四列。
 //
-// 提交被拒用「非空但非法」的值（送达 postcode 填 abc、重量填 5kg）：
+// 提交被拒用「非空但非法」的值（送达 postcode 填 abc、重量填 5kg、标题
+// 超长 121 字符）：
 // e2e 的生产构建没有支付网关，合法值会一路走到发布（503），走不到
 // 400 那条路；不带 submitter 的 requestSubmit() 没有 intent，跳过
 // 支付开关直接表单校验（写法同 job-photos-scenario）。400 不写库，
@@ -89,9 +90,11 @@ test("发单页：送货字段格式提示；提交被拒后修改字段，红�
   }
   await fullPageScreenshot(page, `${SHOTS}/requester-2424-help-375-en.png`);
 
-  // ---- 填表提交：除送达 postcode（abc）与重量（5kg）外全部合法，400 只
-  // 挂这两个字段。 ----
-  await page.locator('input[name="title"]').fill("E2E field error clearing");
+  // ---- 填表提交：除标题（超长）、送达 postcode（abc）与重量（5kg）外全部
+  // 合法，400 只挂这三个字段。 ----
+  // 标题填 121 个字符（超过 MAX_TITLE_LENGTH = 120，输入框没有 maxLength），
+  // 让 title 也挂上 tooLong，验证非送货字段的改动同样清错（review 第 1 条）。
+  await page.locator('input[name="title"]').fill("T".repeat(121));
   await page
     .locator('textarea[name="description"]')
     .fill("Submit with two invalid delivery fields, then fix them.");
@@ -118,8 +121,8 @@ test("发单页：送货字段格式提示；提交被拒后修改字段，红�
   expect((await submitted).status()).toBe(400);
   await page.waitForLoadState("networkidle");
 
-  // ---- 被拒后：送达 postcode（非法值）与重量（5kg）各有红框和错误文案；
-  // 合法的字段保持现状（送达另外三列与 title 没有错误）。----
+  // ---- 被拒后：标题（超长）、送达 postcode（非法值）与重量（5kg）各有红框
+  // 和错误文案；合法的字段保持现状（送达另外三列没有错误）。----
   // 先记下错误段落 id（存在且有 -error 关联），改完字段后按 id 断言段落
   // 消失——否定断言先立存在（#1101）。
   const postcodeErrorId = await errorIdOf("dropoffPostcode");
@@ -136,7 +139,13 @@ test("发单页：送货字段格式提示；提交被拒后修改字段，红�
   const weightError = page.locator(`p[id="${weightErrorId}"]`);
   await expect(weightError).toHaveCount(1);
   await expect(weightError).toHaveText(DELIVERY_INVALID_EN);
-  for (const name of ["dropoffStreet", "dropoffSuburb", "dropoffCity", "title"] as const) {
+  const titleErrorId = await errorIdOf("title");
+  expect(titleErrorId, "title 应有错误段落关联").toBeDefined();
+  const titleInput = page.locator('input[name="title"]');
+  await expect(titleInput).toHaveAttribute("aria-invalid", "true");
+  const titleError = page.locator(`p[id="${titleErrorId}"]`);
+  await expect(titleError).toHaveCount(1);
+  for (const name of ["dropoffStreet", "dropoffSuburb", "dropoffCity"] as const) {
     await expect(
       page.locator(`input[name="${name}"]`),
       `${name} 是合法值，不应有红框`,
@@ -153,6 +162,15 @@ test("发单页：送货字段格式提示；提交被拒后修改字段，红�
     ).not.toHaveAttribute("aria-invalid", "true");
   }
   await expect(postcodeError).toHaveCount(0);
+  await expect(weightInput).toHaveAttribute("aria-invalid", "true");
+  await expect(weightError).toHaveCount(1);
+  await expect(titleInput).toHaveAttribute("aria-invalid", "true");
+  await expect(titleError).toHaveCount(1);
+
+  // ---- 改标题：标题的红框和错误文案消失，重量的错误还在。 ----
+  await titleInput.fill("E2E field error clearing");
+  await expect(titleInput).not.toHaveAttribute("aria-invalid", "true");
+  await expect(titleError).toHaveCount(0);
   await expect(weightInput).toHaveAttribute("aria-invalid", "true");
   await expect(weightError).toHaveCount(1);
 
