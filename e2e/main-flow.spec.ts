@@ -1336,6 +1336,53 @@ test.describe.serial("主链路", () => {
     ).toHaveText("Plumbing");
   });
 
+  // #2450：取货 / 送达两个街道框的输入说明，中英齐全，经 aria-describedby
+  // 关联到输入框——按可访问描述断言，不在页面里搜字。
+  test("发布页：取货 / 送达街道框带输入说明，经 aria-describedby 关联，en / zh-CN（#2450）", async () => {
+    const page = requesterPage!;
+    const cases = [
+      {
+        lang: "en" as const,
+        pickup: "Street address",
+        dropoff: "Drop-off street address",
+        help: "Type the street number and name, e.g. 120 Great South Road, then pick from the list. Business names aren't supported.",
+      },
+      {
+        lang: "zh-CN" as const,
+        pickup: "街道地址",
+        dropoff: "送达街道地址",
+        help: "输入门牌号和街道名，例如 120 Great South Road，然后从列表中选择。不支持商家名称。",
+      },
+    ];
+
+    for (const c of cases) {
+      if (c.lang === "en") {
+        await page.goto("/requester/jobs/new", { waitUntil: "networkidle" });
+      } else {
+        await switchLang(page, "zh-CN", "/requester/jobs/new");
+        await expect(page.getByText("时间与地点")).toBeVisible();
+      }
+      const pickup = page.getByRole("combobox", {
+        name: c.pickup,
+        exact: true,
+      });
+      await expect(pickup).toHaveAccessibleDescription(c.help);
+
+      await page.locator('select[name="categoryId"]').selectOption("delivery");
+      const dropoff = page.getByRole("combobox", {
+        name: c.dropoff,
+        exact: true,
+      });
+      await expect(dropoff).toHaveAccessibleDescription(c.help);
+    }
+
+    // 切回英文，等页面稳定再往下走（同 #598 的写法）。
+    await switchLang(page, "en", "/requester/jobs/new");
+    await expect(
+      page.locator('select[name="categoryId"] option[value="plumbing"]'),
+    ).toHaveText("Plumbing");
+  });
+
   // #1358（#1302 的 E2）：e2e 的服务进程配了假的 ADDRESSFINDER_* 凭据、上游
   // 指向 e2e/run.ts 起的进程内外部服务桩（一律 503），所以补全是开启的：
   // 发布页出现补全界面，输入后候选为 0，手填地址照常进入发布前的 review
