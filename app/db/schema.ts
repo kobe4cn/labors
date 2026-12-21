@@ -229,6 +229,12 @@ export const jobs = pgTable("jobs", {
   uniqueIndex("jobs_submission_token_unique")
     .on(table.submissionToken)
     .where(sql`submission_token IS NOT NULL`),
+  // Grab 列表（#2473）只取 status = 'open' 的单、按 seq 排序；部分索引
+  // 只收开放单，历史单（绝大多数非 open）不进索引，表再大也不用扫全表。
+  // 写法同 assignments_auto_grabbed_at_idx。
+  index("jobs_open_seq_idx")
+    .on(table.seq)
+    .where(sql`status = 'open'`),
 ]);
 
 /**
