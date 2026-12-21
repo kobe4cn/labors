@@ -5786,6 +5786,97 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 抢单页地图打底（#2453）：可抢列表 loader 的开放单行带取货 suburb
+  // 中心点 pickupCenter、返回值带常驻区域中心点 homeCenter（worker-1
+  // 常驻 Ōtāhuhu）。坐标来自 suburb 中心点大表，不是 Job 的门牌坐标：
+  // 给送货单补上与中心点不同的四个坐标，断言行值等于 lookupSuburb 现算
+  // 的中心点，loader 数据里不出现门牌坐标与送达 suburb 的中心点；详情页
+  // loader 不带这两个字段。读的是客户端路由的 loaderData（.data 同源）。
+  test("worker-1 可抢列表 loader：开放单行带取货 suburb 中心点、带常驻区域中心点，不是门牌坐标（#2453）", async () => {
+    const job = await publishE2eJob(
+      "requester-1",
+      "E2E pickup center delivery job",
+      "delivery",
+    );
+    const doorCoords = {
+      addressLat: -36.912345,
+      addressLng: 174.678901,
+      dropoffLat: -36.851234,
+      dropoffLng: 174.763321,
+    };
+    await setJobCoords(job.id, doorCoords);
+    const pickupCenter = lookupSuburb("Mount Wellington", "Auckland");
+    const homeCenter = lookupSuburb("Ōtāhuhu", "Auckland");
+    const dropoffCenter = lookupSuburb("Ponsonby", "Auckland");
+    expect(pickupCenter).toBeDefined();
+    expect(homeCenter).toBeDefined();
+    expect(dropoffCenter).toBeDefined();
+    const page = workerPage!;
+    type Center = { lat: number; lng: number };
+    type ListData = {
+      homeCenter: Center | null;
+      rows: { id: string; pickupCenter?: Center }[];
+    };
+    const loaderData = (routeId: string) =>
+      page.evaluate(
+        (id) =>
+          (
+            window as unknown as {
+              __reactRouterDataRouter?: {
+                state: { loaderData: Record<string, unknown> };
+              };
+            }
+          ).__reactRouterDataRouter?.state.loaderData[id] ?? null,
+        routeId,
+      );
+    try {
+      await page.goto("/worker/jobs");
+      // 单跑（--grep）时前面的登录步骤没跑，这里补登录。
+      if (page.url().includes("/login")) {
+        await login(page, WORKER_PHONE, "/worker/jobs");
+      }
+      await expect(page).toHaveURL(/\/worker\/jobs$/);
+      const card = page.locator(`a[href="/worker/jobs/${job.id}"]`);
+      await expect(card).toHaveCount(1);
+      await expect(card).toContainText("~3 km to pickup");
+
+      // 等 hydrate 完成、客户端路由拿到 loaderData。
+      await expect.poll(() => loaderData("routes/worker.jobs")).not.toBeNull();
+      const data = (await loaderData("routes/worker.jobs")) as ListData;
+      expect(data.homeCenter).toEqual(homeCenter);
+      const rows = data.rows.filter((row) => row.id === job.id);
+      expect(rows).toHaveLength(1);
+      expect(rows[0].pickupCenter).toEqual(pickupCenter);
+      // 列表里每一行都带中心点（可见性已要求 suburb 查得到，ADR 0009）。
+      for (const row of data.rows) {
+        expect(row).toHaveProperty("pickupCenter");
+      }
+      const serialized = JSON.stringify(data);
+      for (const value of Object.values(doorCoords)) {
+        expect(serialized).not.toContain(String(value));
+      }
+      // 送达 suburb 的中心点本票不下发（#2428 合并前送达区域不可见）。
+      // 只看这一行：别的用例可能留下取货在 Ponsonby 的单。
+      expect(JSON.stringify(rows[0])).not.toContain(
+        String(dropoffCenter!.lat),
+      );
+
+      // 详情页 loader 不带 pickupCenter / homeCenter。
+      await page.goto(`/worker/jobs/${job.id}`);
+      await expect
+        .poll(() => loaderData("routes/worker.jobs.$jobId"))
+        .not.toBeNull();
+      const detail = (await loaderData("routes/worker.jobs.$jobId")) as Record<
+        string,
+        unknown
+      >;
+      expect(detail).not.toHaveProperty("pickupCenter");
+      expect(detail).not.toHaveProperty("homeCenter");
+    } finally {
+      await cancelE2eJob("requester-1", job.id);
+    }
+  });
+
   // 排序切换（#1829，票面验收标准 3）：worker-1 常驻 Ōtāhuhu，先发
   // Mount Wellington 单、再发 Ōtāhuhu 单（后发布 → 开始更晚、距离更近
   // <1 km）——默认按开始时间 Mt Wellington 在前，按距离反过来。列表里
