@@ -49,7 +49,10 @@ import { formatTimeWindow } from "../i18n/datetime";
 import { formatRating } from "../i18n/rating-format";
 // 距离文案（#2426）：只引 distance-format / distance-rounding，不引
 // job-distance（nz-suburbs 大表由 loader 动态 import，不进客户端 bundle）。
-import { formatDistanceKm } from "../i18n/distance-format";
+import {
+  formatDistanceKm,
+  formatPickupToDropoffKm,
+} from "../i18n/distance-format";
 import { roundDistanceKm } from "../core/distance-rounding";
 import { getLang } from "../i18n/lang.server";
 import { getServerContentTranslator } from "../translate/translator.server";
@@ -95,7 +98,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     undefined,
     disputes,
   );
-  const job = await commands.getJob(params.jobId);
+  // 浏览口径（#2430，ADR 0019）：未 Grab 的 Worker 看开放中的 Job 时
+  // 补回送达的 suburb / city（街道门牌、邮编、Pickup Reference、坐标
+  // 仍 restricted）；其他角色与本单 Worker 拿到的视图不变。action 里
+  // 的 getJob 不带这个选项——抢单资格与 409 判断不受浏览口径影响。
+  const job = await commands.getJob(params.jobId, { openJobBrowsing: true });
   if (job === undefined) {
     throw data(null, { status: 404 });
   }
@@ -206,15 +213,15 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     lang,
   );
   const translatedDescription = await translateContent(job.description, lang);
-  // 到取货点的大约距离（#2426）：与列表卡片同一口径（ADR 0009 / ADR
-  // 0017，suburb 中心点估算），loader 在服务端取整后才下发，原始浮点
-  // 不进 loader 数据。本模块带 nz-suburbs 大表，只能动态 import（照列表
-  // loader 的写法）。getJob 返回的是裁剪后的 Job，只用 toJobKm（取货
-  // suburb 公开，送达 suburb 不参与）；查不到中心点（含没有常驻资料）
-  // 是 null，页面整段不渲染。常驻地址是位置隐私数据：只算给查看者
-  // 本人，不写日志。
+  // 到取货点的大约距离与送货单的取货到送达估算（#2426 / #2430）：与
+  // 列表卡片同一口径（ADR 0009 / ADR 0017，suburb 中心点估算），loader
+  // 在服务端取整后才下发，原始浮点不进 loader 数据。本模块带
+  // nz-suburbs 大表，只能动态 import（照列表 loader 的写法）。#2430 起
+  // getJob 带浏览口径，送达 suburb / city 已补回，两个距离都算得出来；
+  // 查不到中心点（含没有常驻资料）对应键缺失，下发 null 后整段不渲染。
+  // 常驻地址是位置隐私数据：只算给查看者本人，不写日志。
   const { jobDistancesKm } = await import("../core/job-distance");
-  const { toJobKm } = jobDistancesKm(profile, job);
+  const { toJobKm, pickupToDropoffKm } = jobDistancesKm(profile, job);
   // 字段逐个列（conventions：不整体下发 Job）；时间窗口在服务端格式化。
   // 质保天数来自发布时的 Category 快照（#329）：没有快照的旧 Job 下发
   // null（页面显示「无质保」），N = 0 原样下发、同样显示「无质保」。
@@ -239,9 +246,18 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // 渲染时做，送货单写明「到取货点」（isDelivery）。
     distanceKm: toJobKm === undefined ? null : roundDistanceKm(toJobKm),
     isDelivery: job.category?.categoryId === "delivery",
+    // 送达区域（#2430，ADR 0019）：浏览口径只补回 suburb / city，逐个
+    // 字段下发；街道门牌、邮编、Pickup Reference 仍 restricted，不出现
+    // 在 loader 数据里（Job 已不是 open / 非送货单两键缺失，下发 null）。
+    dropoffSuburb: job.dropoffSuburb ?? null,
+    dropoffCity: job.dropoffCity ?? null,
+    // 取货到送达的估算距离（#2430，已取整）：非送货单或送达 suburb 查
+    // 不到中心点是 null，页面不渲染距离行。
+    pickupToDropoffKm:
+      pickupToDropoffKm === undefined ? null : roundDistanceKm(pickupToDropoffKm),
     // 货物尺寸和重量（#689）：公开字段（JOB_FIELD_ACCESS），Worker 靠它们
-    // 判断能不能拉；Pickup Reference 与送达地址是 restricted，jobViewFor
-    // 已裁掉，这里也不逐个下发。
+    // 判断能不能拉；Pickup Reference 与送达街道门牌、邮编是 restricted，
+    // 浏览口径也不放开，这里不下发。
     cargoSize: job.cargoSize ?? null,
     cargoWeightKg: job.cargoWeightKg ?? null,
     // 逐字段写（conventions）：只下发聚合，不带评分人 id 或单条评分。
@@ -378,6 +394,9 @@ export default function WorkerJobDetailPage() {
     warrantyDays,
     distanceKm,
     isDelivery,
+    dropoffSuburb,
+    dropoffCity,
+    pickupToDropoffKm,
     cargoSize,
     cargoWeightKg,
     requesterRating,
@@ -423,6 +442,11 @@ export default function WorkerJobDetailPage() {
   const location = [addressSuburb, addressCity]
     .filter((part) => part !== null && part !== "")
     .join(", ");
+  // 送达区域（#2430）：与列表卡片同一拼法（「suburb, city」，空段
+  // 过滤），非送货单或 Job 已不是 open（两项 null）拼出空串，行不渲染。
+  const dropoffArea = [dropoffSuburb, dropoffCity]
+    .filter((part) => part !== null && part !== "")
+    .join(", ");
 
   return (
     // min-h-full：内容不足一屏时也撑满外壳的滚动容器，mt-auto 才能把
@@ -453,9 +477,20 @@ export default function WorkerJobDetailPage() {
             {timeWindowText}
           </span>
         </p>
+        {/* 地点行（#2430，ADR 0019）：送货单标明这是取货区域（复用列表
+            卡片 #2429 的「Pickup: {area}」文案，两边同一措辞）；非送货
+            单保持原样。 */}
         {location && (
           <p className="mt-1 text-sm text-muted-foreground">
-            <span className="text-foreground">{location}</span>
+            {isDelivery ? (
+              <span data-testid="job-pickup-area" className="text-foreground">
+                {t(lang, "worker.jobs.pickupArea")
+                  .split("{area}")
+                  .join(location)}
+              </span>
+            ) : (
+              <span className="text-foreground">{location}</span>
+            )}
           </p>
         )}
         {/* 到取货点的大约距离（#2426）：与列表卡片同一口径——送货单写明
@@ -474,6 +509,29 @@ export default function WorkerJobDetailPage() {
                     "worker.jobs.distanceToPickup",
                   )}`
                 : formatDistanceKm(lang, distanceKm)}
+            </span>
+          </p>
+        )}
+        {/* 送达区域与取货到送达距离（#2430，ADR 0019 / 0017）：只有
+            开放中的送货单有（两项 null 时不渲染）；文案复用列表卡片
+            #2429 的键，两边同一措辞。距离 loader 已取整，nowrap 防止
+            数字与单位断行。 */}
+        {isDelivery && dropoffArea !== "" && (
+          <p className="mt-1 text-sm text-muted-foreground">
+            <span data-testid="job-dropoff-area" className="text-foreground">
+              {t(lang, "worker.jobs.dropoffArea")
+                .split("{area}")
+                .join(dropoffArea)}
+            </span>
+          </p>
+        )}
+        {isDelivery && pickupToDropoffKm !== null && (
+          <p className="mt-1 text-sm text-muted-foreground">
+            <span
+              data-testid="job-pickup-to-dropoff"
+              className="whitespace-nowrap tabular-nums"
+            >
+              {formatPickupToDropoffKm(lang, pickupToDropoffKm)}
             </span>
           </p>
         )}

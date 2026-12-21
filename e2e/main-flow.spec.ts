@@ -5889,7 +5889,7 @@ test.describe.serial("主链路", () => {
   // 街道门牌、邮编与 Pickup Reference 仍不下发。
   // 数值口径以 app/core/job-distance.test.ts 为准。两张单验完即取消，
   // 不影响后面按列表断言的用例。
-  test("worker-1 可抢列表：卡片显示大约距离与取货 / 送达区域，送货单写明到取货点，中英文（#1828、#2429）", async () => {
+  test("worker-1 可抢列表与详情：卡片与详情页显示大约距离与取货 / 送达区域、取货到送达距离，中英文（#1828、#2429、#2430）", async () => {
     // 两张单都在本用例里发（写法同下面的排序用例）：普通单默认取货
     // Mount Wellington（离常驻 Ōtāhuhu 约 3.5 km）。不借用前面的夹具
     // jobId——单跑（--grep）时那个用例没跑，jobId 是空串。
@@ -5955,6 +5955,31 @@ test.describe.serial("主链路", () => {
         expect(data).not.toContain('"1011"');
       }
 
+      // 详情页（#2430，ADR 0019）：送货单地点行标明「Pickup」，另有送达
+      // 区域与取货到送达距离两行；按 data-testid 逐个元素断言。页面与
+      // 详情 loader 数据（上面的 .data 循环）都没有送达街道门牌、邮编和
+      // Pickup Reference。
+      await page.goto(`/worker/jobs/${deliveryJob.id}`);
+      await expect(page.getByTestId("job-pickup-area")).toHaveText(
+        "Pickup: Mount Wellington, Auckland",
+      );
+      await expect(page.getByTestId("job-dropoff-area")).toHaveText(
+        "Drop-off: Ponsonby, Auckland",
+      );
+      await expect(page.getByTestId("job-pickup-to-dropoff")).toHaveText(
+        "Pickup to drop-off ~11 km",
+      );
+      const detailContent = await page.content();
+      expect(detailContent).not.toContain("128 Ponsonby Road");
+      expect(detailContent).not.toContain("PM-48213");
+      expect(detailContent).not.toContain("dropoffPostcode");
+      // 非送货单详情：地点照旧，没有取货标签、送达行和取货到送达距离。
+      await page.goto(`/worker/jobs/${normalJob.id}`);
+      await expect(page.getByText("Mount Wellington, Auckland")).toBeVisible();
+      await expect(page.getByTestId("job-pickup-area")).toHaveCount(0);
+      await expect(page.getByTestId("job-dropoff-area")).toHaveCount(0);
+      await expect(page.getByTestId("job-pickup-to-dropoff")).toHaveCount(0);
+
       await switchLang(page, "zh-CN", "/worker/jobs");
       await expect(card).toContainText("约 3 km");
       await expect(deliveryCard).toContainText("约 3 km 到取货点");
@@ -5964,6 +5989,17 @@ test.describe.serial("主链路", () => {
         "取货：Mount Wellington, Auckland",
       );
       await expect(deliveryCard).toContainText("送达：Ponsonby, Auckland");
+      // #2430：中文详情页同样三行，没有英文标签残留。
+      await page.goto(`/worker/jobs/${deliveryJob.id}`);
+      await expect(page.getByTestId("job-pickup-area")).toHaveText(
+        "取货：Mount Wellington, Auckland",
+      );
+      await expect(page.getByTestId("job-dropoff-area")).toHaveText(
+        "送达：Ponsonby, Auckland",
+      );
+      await expect(page.getByTestId("job-pickup-to-dropoff")).toHaveText(
+        "取货到送达约 11 km",
+      );
     } finally {
       await switchLang(page, "en", "/worker/jobs");
       await cancelE2eJob("requester-1", normalJob.id);

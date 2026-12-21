@@ -375,6 +375,93 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
     expect(result.distanceKm).toBe(roundDistanceKm(haversineKm(home, pickup)));
   });
 
+  // #2430：Grab 前 Worker 浏览开放送货单（getJob 带 openJobBrowsing，
+  // ADR 0019）能拿到送达区域（只有 suburb / city）与取货到送达的估算
+  // 距离（服务端取整后下发，ADR 0017）；送达街道门牌、邮编键与
+  // Pickup Reference 仍 restricted，页面请求与 .data 请求都不出现。
+  it("送货类 Job：页面请求与 .data 请求都下发送达区域与取货到送达距离，不含送达街道、邮编键与 Pickup Reference（#2430）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(
+      workerRouteState.repo!,
+      snapshotOfPreset("delivery"),
+      {
+        delivery: {
+          dropoff: {
+            street: "128 Ponsonby Road",
+            suburb: "Ponsonby",
+            city: "Auckland",
+            postcode: "1011",
+          },
+          pickupReference: "PM-48213",
+          cargoSize: "12 lengths of 4.8 m timber",
+          cargoWeightKg: 180,
+        },
+      },
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const pickup = lookupSuburb("Mt Wellington", "Auckland")!;
+    const dropoff = lookupSuburb("Ponsonby", "Auckland")!;
+    const expectedKm = roundDistanceKm(haversineKm(pickup, dropoff));
+
+    for (const url of [
+      `http://x/worker/jobs/${job.id}`,
+      `http://x/worker/jobs/${job.id}.data`,
+    ]) {
+      const result = (await detail.loader({
+        request: new Request(url, { headers: { Cookie: cookie } }),
+        params: { jobId: job.id },
+        context: {},
+      } as Route.LoaderArgs)) as {
+        dropoffSuburb: string | null;
+        dropoffCity: string | null;
+        pickupToDropoffKm: unknown;
+      };
+      expect(result.dropoffSuburb).toBe("Ponsonby");
+      expect(result.dropoffCity).toBe("Auckland");
+      expect(result.pickupToDropoffKm).toBe(expectedKm);
+      const text = JSON.stringify(result);
+      expect(text).not.toContain("128 Ponsonby Road");
+      expect(text).not.toContain("PM-48213");
+      // 邮编 1011 太短，搜字符串会误判：断言 loaderData 没有这个键。
+      expect(result).not.toHaveProperty("dropoffPostcode");
+    }
+  });
+
+  // #2430：Job 被抢走 / 已不是 open 时 getJob 不再走 openJobBrowsing，
+  // 送达区域和取货到送达距离都不下发（页面两行都不渲染的数据来源）。
+  it("非开放状态（本单 Worker 之外的 Worker 看 grabbed 单）：dropoffSuburb 与 pickupToDropoffKm 都是 null（#2430）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(
+      workerRouteState.repo!,
+      snapshotOfPreset("delivery"),
+      {
+        status: "grabbed",
+        delivery: {
+          dropoff: {
+            street: "128 Ponsonby Road",
+            suburb: "Ponsonby",
+            city: "Auckland",
+            postcode: "1011",
+          },
+          pickupReference: "PM-48213",
+          cargoSize: "12 lengths of 4.8 m timber",
+          cargoWeightKg: 180,
+        },
+      },
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await detail.loader(
+      detailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { dropoffSuburb: unknown; pickupToDropoffKm: unknown };
+
+    expect(result.dropoffSuburb).toBe(null);
+    expect(result.pickupToDropoffKm).toBe(null);
+  });
+
   it("没有 Worker 资料的本单 Worker：distanceKm null（页面整段不渲染，#2426）", async () => {
     const { detail, commitLogin } = await loadRoutes();
     await seedWorkerRouteUsers(workerRouteState.repo!);

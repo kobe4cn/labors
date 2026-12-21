@@ -41,6 +41,11 @@ const DETAIL = {
   // 卡片同一口径）。
   distanceKm: null as RoundedDistanceKm | null,
   isDelivery: false,
+  // 送达区域与取货到送达距离（#2430）：非送货单三项都是 null；Job
+  // 已不是 open / 送达 suburb 查不到中心点时也是 null（行不渲染）。
+  dropoffSuburb: null as string | null,
+  dropoffCity: null as string | null,
+  pickupToDropoffKm: null as RoundedDistanceKm | null,
   // Requester 评分（#593）：loader 总会下发 { average, count }。
   requesterRating: { average: null as number | null, count: 0 },
   // Organization 名称（#748）：loader 总会下发，个人 Requester 的单是 null。
@@ -65,6 +70,12 @@ const DELIVERY = {
   ...DETAIL,
   cargoSize: "12 lengths of 4.8 m timber",
   cargoWeightKg: 180,
+  // 送货单（#2430）：取货区域沿用地点（Mount Eden, Auckland），送达
+  // 区域与取整后的取货到送达估算距离有值。
+  isDelivery: true,
+  dropoffSuburb: "Ponsonby",
+  dropoffCity: "Auckland",
+  pickupToDropoffKm: 6 as RoundedDistanceKm,
 };
 
 function renderDetail(
@@ -202,6 +213,83 @@ describe("/worker/jobs/:jobId 渲染（en）", () => {
       "zh-CN",
     );
     expect(delivery.match(/约 3 km 到取货点/g)).toHaveLength(1);
+  });
+
+  // #2430：送货单详情按元素显示取货、送达两个区域与取货到送达距离。
+  // renderToStaticMarkup 拿不到 DOM，用正则取出整个 data-testid 元素，
+  // 先 toHaveLength(1) 确认存在且唯一，再比对文案（写法同上面按钮的
+  // disabledButtons）。
+  it("送货单：地点行带取货标签，送达与取货到送达各一行（#2430）", () => {
+    const html = renderDetail(DELIVERY);
+
+    const testidElements = (testid: string): string[] =>
+      html.match(
+        new RegExp(`<span[^>]*data-testid="${testid}"[^>]*>[\\s\\S]*?</span>`, "g"),
+      ) ?? [];
+
+    // 取货区域（地点行）：「Pickup: <取货区域>」。
+    const pickup = testidElements("job-pickup-area");
+    expect(pickup).toHaveLength(1);
+    expect(pickup[0]).toContain("Pickup: Mount Eden, Auckland");
+
+    // 送达区域：独立一行「Drop-off: <送达 suburb>, <city>」。
+    const dropoff = testidElements("job-dropoff-area");
+    expect(dropoff).toHaveLength(1);
+    expect(dropoff[0]).toContain("Drop-off: Ponsonby, Auckland");
+
+    // 取货到送达距离：取整后的值（~6 km），文案用 formatPickupToDropoffKm。
+    const toDropoff = testidElements("job-pickup-to-dropoff");
+    expect(toDropoff).toHaveLength(1);
+    expect(toDropoff[0]).toContain("Pickup to drop-off ~6 km");
+
+    // 送达行在取货标签行之后。
+    expect(html.indexOf("job-dropoff-area")).toBeGreaterThan(
+      html.indexOf("job-pickup-area"),
+    );
+  });
+
+  it("zh-CN：送货单显示「取货：…」「送达：…」「取货到送达约 6 km」（#2430）", () => {
+    const html = renderDetail(DELIVERY, "zh-CN");
+
+    const testidElements = (testid: string): string[] =>
+      html.match(
+        new RegExp(`<span[^>]*data-testid="${testid}"[^>]*>[\\s\\S]*?</span>`, "g"),
+      ) ?? [];
+
+    const pickup = testidElements("job-pickup-area");
+    expect(pickup).toHaveLength(1);
+    expect(pickup[0]).toContain("取货：Mount Eden, Auckland");
+
+    const dropoff = testidElements("job-dropoff-area");
+    expect(dropoff).toHaveLength(1);
+    expect(dropoff[0]).toContain("送达：Ponsonby, Auckland");
+
+    const toDropoff = testidElements("job-pickup-to-dropoff");
+    expect(toDropoff).toHaveLength(1);
+    expect(toDropoff[0]).toContain("取货到送达约 6 km");
+  });
+
+  it("非送货单：地点照旧，不渲染取货标签与送达两行（#2430）", () => {
+    const html = renderDetail(DETAIL);
+
+    // 先断言地点存在，再断言三个 testid 都没有。
+    expect(html).toContain("Mount Eden, Auckland");
+    expect(html).not.toContain('data-testid="job-pickup-area"');
+    expect(html).not.toContain('data-testid="job-dropoff-area"');
+    expect(html).not.toContain('data-testid="job-pickup-to-dropoff"');
+  });
+
+  it("送货单但送达区域缺失（Job 已不是 open / suburb 查不到中心点）：只有取货标签，没有送达与距离行（#2430）", () => {
+    const html = renderDetail({
+      ...DELIVERY,
+      dropoffSuburb: null,
+      dropoffCity: null,
+      pickupToDropoffKm: null,
+    });
+
+    expect(html).toContain("Pickup: Mount Eden, Auckland");
+    expect(html).not.toContain('data-testid="job-dropoff-area"');
+    expect(html).not.toContain('data-testid="job-pickup-to-dropoff"');
   });
 
   it("所需 Credential（#501）：列表非空时显示标题并逐项列出名称；不要求的单整块不显示", () => {
