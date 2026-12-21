@@ -82,6 +82,10 @@ export default {
   // suggestions，理由同上。
   "requester.postJob.address.streetHelp":
     "Type the street number and name, e.g. 120 Great South Road, then pick from the list. Business names aren't supported.",
+  // 地址补全 0 条候选（#2451）：只放进街道框下的 role=status，不进
+  // streetHelp；文案不能含 Address suggestions，理由同上。
+  "requester.postJob.address.noMatch":
+    "No matching address found. Try a different spelling, or fill in the fields below manually.",
   // 送货字段（#598）：送达地址四字段的 label 与取货地址区分（watch-out：
   // 同名会让按 label 文本找元素的断言撞车）。
   "requester.postJob.field.dropoffStreet": "Drop-off street address",

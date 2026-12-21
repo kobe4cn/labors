@@ -28,6 +28,7 @@ import {
   type AddressHintKey,
   type ResolvedAddressFields,
 } from "./address-autofill";
+import { isNoMatchResult } from "./address-no-match";
 
 /** 四个地址字段的值（发布页受控 input 的值；键按语义，不绑表单字段名）。 */
 export interface AddressFieldValues {
@@ -88,6 +89,10 @@ export function useAddressAutocomplete({
   // combobox 高亮项（#1071 部分 3）：-1 表示无高亮；候选刷新、重新输入、
   // 选中、Esc、失焦时重置。
   const [activeIndex, setActiveIndex] = useState(-1);
+  // 返回 0 条候选的那次 suggest 的 query（#2451）；undefined 即无提示。
+  const [noMatchQuery, setNoMatchQuery] = useState<string | undefined>(
+    undefined,
+  );
   // 选中候选后 resolve 会改写 street，别让 suggest 效应立刻拿完整地址再
   // 查一轮候选（下拉刚关上又弹出来）：跳过紧随其后的那一次。
   const skipNextSuggestRef = useRef(false);
@@ -110,6 +115,7 @@ export function useAddressAutocomplete({
     const query = street.trim();
     if (query.length < 3) {
       setSuggestions([]);
+      setNoMatchQuery(undefined);
       setActiveIndex(-1);
       return;
     }
@@ -135,6 +141,9 @@ export function useAddressAutocomplete({
   useEffect(() => {
     if (suggestData === undefined) return;
     setSuggestions(parseSuggestions(suggestData));
+    setNoMatchQuery(
+      isNoMatchResult(suggestData) ? lastSuggestQueryRef.current : undefined,
+    );
     setActiveIndex(-1);
   }, [suggestData]);
   // resolve 返回：ok 时把四个字段写进 state（suburb / 城市已是 LINZ 中心点
@@ -202,6 +211,15 @@ export function useAddressAutocomplete({
       lastSuggestQueryRef.current,
       suggestFetcher.state !== "idle",
     );
+  // 「没有找到」提示（#2451）与下拉同一套时效条件（在途、晚到、街道已改
+  // 都不显示），但比对的是「返回 0 条的那次 query」而不是
+  // lastSuggestQueryRef：失焦 / Esc 会让后者失效，而提示正是叫用户离开
+  // 街道框去手动填下面各栏，不能一失焦就没了。
+  const noMatch = shouldShowSuggestions(
+    street,
+    noMatchQuery,
+    suggestFetcher.state !== "idle",
+  );
   // 用户主动关闭下拉（选中候选、Esc、失焦）：清空候选并让 query 记录
   // 失效——在途的 suggest 返回后 shouldShowSuggestions 不成立，下拉不再
   // 弹出来（#1071 部分 1、3）。suggest / resolve 返回的 effect 不调它，
@@ -263,6 +281,7 @@ export function useAddressAutocomplete({
   const onStreetChange = (event: ChangeEvent<HTMLInputElement>) => {
     setStreet(event.target.value);
     setHintKey(undefined);
+    setNoMatchQuery(undefined);
     setActiveIndex(-1);
     if (clearsLookupId.street) setLookupId("");
     onEdit?.();
@@ -297,6 +316,7 @@ export function useAddressAutocomplete({
     suggestionsOpen,
     activeIndex,
     hintKey,
+    noMatch,
     selectSuggestion,
     onStreetKeyDown,
     closeSuggestions,

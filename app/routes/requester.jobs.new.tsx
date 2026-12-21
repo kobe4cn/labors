@@ -57,6 +57,7 @@ import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
 import { nzLocalToUtc } from "../i18n/nz-time";
 import { useAddressAutocomplete } from "../requester/address-autocomplete";
+import type { AddressHintKey } from "../requester/address-autofill";
 import { AddressSuggestionList } from "../requester/address-suggestion-list";
 import {
   expectedPublicAt,
@@ -1182,7 +1183,7 @@ export default function RequesterNewJobPage() {
                   文案）。#1071 部分 3：role=status 容器常驻、只切换文字
                   ——条件挂载的 live region 读屏常常不播报。 */}
               <p role="status" className="text-[13px] text-muted-foreground">
-                {pickupAddress.hintKey ? t(lang, pickupAddress.hintKey) : ""}
+                {addressStatusText(lang, pickupAddress)}
               </p>
               <div className="grid gap-4 sm:grid-cols-[repeat(auto-fit,minmax(8.5rem,1fr))]">
                 <Field
@@ -1303,9 +1304,7 @@ export default function RequesterNewJobPage() {
                     role="status"
                     className="text-[13px] text-muted-foreground"
                   >
-                    {dropoffAddress.hintKey
-                      ? t(lang, dropoffAddress.hintKey)
-                      : ""}
+                    {addressStatusText(lang, dropoffAddress)}
                   </p>
                   <div className="grid gap-4 sm:grid-cols-[repeat(auto-fit,minmax(8.5rem,1fr))]">
                     <Field
@@ -1615,6 +1614,20 @@ export default function RequesterNewJobPage() {
       </Form>
     </div>
   );
+}
+
+/**
+ * 街道框下常驻 role=status 的文字（#2451）：resolve 的补全提示（hintKey）
+ * 优先——它说的是刚选中的候选，比「没有找到」更具体；其次是 suggest
+ * 0 条的「没有找到」；都没有时为空串（容器常驻，只切换文字）。
+ */
+function addressStatusText(
+  lang: Lang,
+  address: { hintKey: AddressHintKey | undefined; noMatch: boolean },
+): string {
+  if (address.hintKey) return t(lang, address.hintKey);
+  if (address.noMatch) return t(lang, "requester.postJob.address.noMatch");
+  return "";
 }
 
 /**
