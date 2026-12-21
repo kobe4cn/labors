@@ -200,7 +200,8 @@ node -e "console.log('1:'+require('crypto').randomBytes(32).toString('base64'))"
 - **可选**：`AWS_SMS_ORIGINATION_IDENTITY`、`S3_REGION`、
   `ADVANCE_STALE_AFTER_MS`；`STRIPE_ALLOW_TEST_KEYS` 只给预发布联调；
   三个 `*_API_BASE` 生产正常运行不要配。
-- **生产都不要配**：`PAYMENT_GATEWAY`。
+- **生产都不要配**：`PAYMENT_GATEWAY`；`SMS_ALLOWLIST`（短信白名单，
+  #2470，只给开发和验收用，生产设了启动判定拒绝）。
 - **不用配**：`NODE_ENV`（镜像固定为 production）。
 
 根目录的 `.env.production.example` 是这份清单的空模板（只有变量名和

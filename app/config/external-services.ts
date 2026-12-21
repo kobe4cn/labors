@@ -12,6 +12,9 @@
 // 目前的规则：
 // - Q1：PAYMENT_GATEWAY 是只给自动化测试（Vitest，由 vite.config.ts 的
 //   test.env 统一设）用的支付替身开关，生产环境设了任何非空值都拒绝启动。
+// - 短信白名单 SMS_ALLOWLIST（#2470）：只给开发和验收用的开关（名单外
+//   号码不发短信，运行时在 app/sms/sms-allowlist.ts），生产环境设了任何
+//   非空值都拒绝启动（同 Q1 的方向：设了就违规）。
 // - D2：开发和生产的差别只在 key——非生产环境遇到 Stripe 正式 key
 //   （STRIPE_SECRET_KEY 以 sk_live_ 或受限正式 key 的 rk_live_ 开头、
 //   STRIPE_PUBLISHABLE_KEY 以 pk_live_ 开头）拒绝启动，和 #1118「生产拒绝
@@ -125,6 +128,14 @@ export const SMS_REQUIRED_ENV_VARS = [
   "AWS_SMS_ACCESS_KEY_ID",
   "AWS_SMS_SECRET_ACCESS_KEY",
 ] as const;
+
+/**
+ * 短信白名单的变量名（#2470）：可选，只给开发和验收环境用。运行时读取
+ *（app/sms/sms-sender.server.ts 组装时经 app/sms/sms-allowlist.ts 的
+ * smsAllowlistFromEnv）和启动判定（生产设了就违规，见 RULES）都用这一个
+ * 名字；由 sms 模块 import，本文件不反向 import app/sms/*（见文件头注释）。
+ */
+export const SMS_ALLOWLIST_ENV_VAR = "SMS_ALLOWLIST";
 
 /** 短信必填项的规则：没配就拒绝（入参已过 configured()，空串、只有空白都是 undefined）。 */
 function smsRequiredRule(variable: string, scope: Scope): Rule {
@@ -279,6 +290,14 @@ const RULES: readonly Rule[] = [
     message:
       "生产环境不允许设置 PAYMENT_GATEWAY：它是只给自动化测试（Vitest）用的支付替身开关，" +
       "设了任何非空值都拒绝启动。",
+  },
+  {
+    scope: "production",
+    variable: SMS_ALLOWLIST_ENV_VAR,
+    violated: isSet,
+    message:
+      "生产环境不允许设置 SMS_ALLOWLIST：短信白名单是开发和验收用的开关" +
+      "（名单外号码不发短信），设了任何非空值都拒绝启动。",
   },
   {
     scope: "development",

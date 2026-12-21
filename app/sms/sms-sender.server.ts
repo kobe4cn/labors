@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { SMS_REQUIRED_ENV_VARS } from "../config/external-services";
 import type { SmsSender } from "../core/ports";
 import { AwsSmsSender, createAwsSmsClient } from "./aws-sms-sender";
+import { AllowlistSmsSender, smsAllowlistFromEnv } from "./sms-allowlist";
 
 /**
  * 服务端短信出口单例（#668）：页面统一从这里拿 SmsSender。
@@ -11,6 +12,9 @@ import { AwsSmsSender, createAwsSmsClient } from "./aws-sms-sender";
  * 缺任何一个都抛错、点名缺的变量，没有日志退路——验证码不进日志。
  * AWS_SMS_ORIGINATION_IDENTITY 可选：没配（空串、只有空白）时请求里不带
  * OriginationIdentity，走共享池；配了传 trim 后的值。
+ * 非生产环境还可配 SMS_ALLOWLIST（#2470，逗号分隔的号码）：配了它，名单
+ * 外的号码不调 AWS、按「未发送」抛错（sms-allowlist.ts），名单内仍走真实
+ * AWS；没配时行为不变，生产配了它由启动判定拒绝、这里也不生效。
  *
  * 顶层不读环境变量、不建客户端：路由模块在 `npm run build` 时会被静态
  * 执行（collect exports），建客户端的话没配 AWS_SMS 连 build 都过不了
@@ -69,7 +73,18 @@ export function getServerSmsSender(): SmsSender {
   });
   // 没配（trim 后为空）传 undefined：AwsSmsSender 这时请求里不带
   // OriginationIdentity 这个键。
-  singleton = new AwsSmsSender(singletonClient, originationIdentity || undefined);
+  const awsSender = new AwsSmsSender(
+    singletonClient,
+    originationIdentity || undefined,
+  );
+  // 短信白名单（#2470）：非生产配了 SMS_ALLOWLIST 时包一层，名单外的
+  // 号码不调 AWS。要在上面的 loadEnvFile 之后取（名单只写在 .env、AWS
+  // 变量也在 .env 时靠它读到）；生产 smsAllowlistFromEnv 返回 undefined
+  //（生产配了这个变量由 app/config/external-services.ts 的启动判定拒绝），
+  // 不在模块顶层读、不单独缓存，close 后重新组装才反映新的 env。
+  const allowlist = smsAllowlistFromEnv();
+  singleton =
+    allowlist === undefined ? awsSender : new AllowlistSmsSender(awsSender, allowlist);
   return singleton;
 }
 
