@@ -1130,6 +1130,9 @@ export default function RequesterNewJobPage() {
               <Field
                 label={t(lang, "requester.postJob.field.addressStreet")}
                 error={errorText("addressStreet")}
+                // 输入说明（#2450）：Field 把 help 渲染成 `${id}-help`
+                // 并合进 aria-describedby，经 control 铺到 Input 上。
+                help={t(lang, "requester.postJob.address.streetHelp")}
               >
                 {(control) => (
                   <Input
@@ -1256,6 +1259,8 @@ export default function RequesterNewJobPage() {
                   <Field
                     label={t(lang, "requester.postJob.field.dropoffStreet")}
                     error={errorText("dropoffStreet")}
+                    // 输入说明（#2450）：与取货街道共用同一段文案。
+                    help={t(lang, "requester.postJob.address.streetHelp")}
                   >
                     {(control) => (
                       <Input
