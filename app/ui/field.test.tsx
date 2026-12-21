@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import { Field, Input, Select, Textarea } from "./field";
+import { MoneyInput } from "./money-input";
 
 function renderField(node: React.ReactElement) {
   return renderToStaticMarkup(node);
@@ -169,5 +170,60 @@ describe("控件基础样式", () => {
       </Field>,
     );
     expect(html).toContain("aria-[invalid=true]:border-destructive");
+  });
+
+  // #2423：手机宽度下控件字号不小于 16px（text-base，sm: 起回落 text-sm），
+  // 不然 iOS Safari 聚焦 <16px 输入框会自动放大页面、输完缩不回去；
+  // min-w-0 / max-w-full 让控件在并排网格里能收缩、不撑出容器。
+  // 断言从控件标签的 class 拆成数组逐个比：不能在整段 HTML 上 toContain——
+  // `sm:text-sm` 本身含 `text-sm`，否定断言会空过（#1101）。
+  function controlClasses(
+    html: string,
+    tag: "input" | "textarea" | "select",
+  ): string[] {
+    const count = html.match(new RegExp(`<${tag}\\b`, "g"))?.length ?? 0;
+    expect(count).toBe(1);
+    const match = html.match(new RegExp(`<${tag}\\b[^>]*class="([^"]+)"`));
+    if (!match) throw new Error(`<${tag}> not found in ${html}`);
+    return match[1].split(/\s+/);
+  }
+
+  function expectMobileFriendly(node: React.ReactElement, tag: "input" | "textarea" | "select"): void {
+    const classes = controlClasses(renderToStaticMarkup(node), tag);
+    expect(classes).toContain("text-base");
+    expect(classes).toContain("sm:text-sm");
+    expect(classes).toContain("min-w-0");
+    expect(classes).toContain("max-w-full");
+    expect(classes).not.toContain("text-sm");
+  }
+
+  it("Input 手机宽度 16px、桌面回落 text-sm、可收缩", () => {
+    expectMobileFriendly(<Input />, "input");
+  });
+
+  it("Textarea 手机宽度 16px、桌面回落 text-sm、可收缩", () => {
+    expectMobileFriendly(<Textarea />, "textarea");
+  });
+
+  it("Select 手机宽度 16px、桌面回落 text-sm、可收缩", () => {
+    expectMobileFriendly(
+      <Select>
+        <option value="a">A</option>
+      </Select>,
+      "select",
+    );
+  });
+
+  it("MoneyInput 手机宽度 16px、桌面回落 text-sm、可收缩", () => {
+    expectMobileFriendly(<MoneyInput />, "input");
+  });
+
+  it("Field 外层容器带 min-w-0，在并排网格里能收缩", () => {
+    const html = renderField(
+      <Field label="Job title">
+        {(control) => <Input {...control} />}
+      </Field>,
+    );
+    expect(html).toMatch(/^<div class="min-w-0">/);
   });
 });
