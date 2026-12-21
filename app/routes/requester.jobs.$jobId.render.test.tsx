@@ -1634,6 +1634,8 @@ describe("/requester/jobs/:jobId 渲染：已验收的只读完工凭证（#2437
     expect(html).toContain("开工前");
     expect(html).toContain("完工后");
     expect(html).toContain("完工说明");
+    expect(html.match(/src="\/photos\/before-1"/g)).toHaveLength(1);
+    expect(html.match(/src="\/photos\/evidence-[12]"/g)).toHaveLength(2);
     expect(html).toContain("All done.");
     expect(buttonTagsByName(html, "确认验收")).toEqual([]);
     expect(rejectFormHtml(html)).toBeUndefined();
