@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   closeServerRepository,
   createServerPool,
+  getServerPool,
   getServerRepository,
 } from "./repository.server";
 
@@ -28,9 +29,56 @@ describe("getServerRepository", () => {
     expect(message).toContain("DATABASE_URL");
     expect(message).toContain("db:migrate");
   });
+
+  // #2463：getServerPool 把解析出的池参数传进 createServerPool。单例在
+  // afterEach 里 closeServerRepository 重建，stub 的 env 不会漏到别的用例。
+  it("getServerPool 读 PG_POOL_MAX / PG_CONNECTION_TIMEOUT_MS，传给连接池", () => {
+    vi.stubEnv("DATABASE_URL", "postgres://u:p@127.0.0.1:1/x");
+    vi.stubEnv("PG_POOL_MAX", "4");
+    vi.stubEnv("PG_CONNECTION_TIMEOUT_MS", "3000");
+
+    const pool = getServerPool();
+    expect(pool.options.max).toBe(4);
+    expect(pool.options.connectionTimeoutMillis).toBe(3000);
+  });
+
+  it("getServerPool 没配池参数时保持默认 10 / 5000", () => {
+    vi.stubEnv("DATABASE_URL", "postgres://u:p@127.0.0.1:1/x");
+    vi.stubEnv("PG_POOL_MAX", undefined);
+    vi.stubEnv("PG_CONNECTION_TIMEOUT_MS", undefined);
+
+    const pool = getServerPool();
+    expect(pool.options.max).toBe(10);
+    expect(pool.options.connectionTimeoutMillis).toBe(5000);
+  });
+
+  it("getServerPool 配了非法池参数时抛错，信息点名变量", () => {
+    vi.stubEnv("DATABASE_URL", "postgres://u:p@127.0.0.1:1/x");
+    vi.stubEnv("PG_POOL_MAX", "0");
+
+    expect(() => getServerPool()).toThrow(
+      "PG_POOL_MAX 非法：必须是十进制正整数（每个进程的连接池上限）",
+    );
+  });
 });
 
 describe("createServerPool", () => {
+  it("传 opts 时池参数用传入值；不传时保持默认 max 10、建连超时 5000（#2463）", () => {
+    const configured = createServerPool("postgres://u:p@127.0.0.1:1/x", {
+      max: 7,
+      connectionTimeoutMillis: 3000,
+    });
+    expect(configured.options.max).toBe(7);
+    expect(configured.options.connectionTimeoutMillis).toBe(3000);
+
+    const defaulted = createServerPool("postgres://u:p@127.0.0.1:1/x");
+    expect(defaulted.options.max).toBe(10);
+    expect(defaulted.options.connectionTimeoutMillis).toBe(5000);
+
+    void defaulted.end();
+    void configured.end();
+  });
+
   it("连不上数据库时查询在超时内 reject（不挂起），之后仍能关池", async () => {
     // 端口 1 上没有服务，连接被立刻拒绝；如果取连接的超时失效或没设，
     // 本用例会因 Vitest 默认的 5 秒测试超时变红。

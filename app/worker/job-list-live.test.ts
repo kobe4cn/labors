@@ -7,7 +7,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   createJobListLive,
-  DEBOUNCE_MS,
+  debounceDelayMs,
+  DEBOUNCE_BASE_MS,
+  DEBOUNCE_JITTER_MS,
   type EventSourceLike,
   globalTimers,
 } from "./job-list-live";
@@ -73,6 +75,8 @@ function createFakeDocument(visibilityState: string) {
 function createDeps(options?: {
   createEventSource?: (url: string) => EventSourceLike | undefined;
   visibilityState?: string;
+  /** 缺省注入固定 0：抖动窗口落在下沿，原有时刻断言不变。 */
+  random?: () => number;
 }) {
   const revalidate = vi.fn();
   const document = createFakeDocument(options?.visibilityState ?? "visible");
@@ -81,6 +85,7 @@ function createDeps(options?: {
       ? {}
       : { createEventSource: options.createEventSource }),
     revalidate,
+    random: options?.random ?? (() => 0),
     timers: { setTimeout, clearTimeout },
     document,
   };
@@ -116,7 +121,7 @@ describe("createJobListLive", () => {
     live.start();
 
     FakeEventSource.constructed[0].emit("open");
-    vi.advanceTimersByTime(DEBOUNCE_MS * 2);
+    vi.advanceTimersByTime(DEBOUNCE_BASE_MS * 2);
 
     expect(deps.revalidate).toHaveBeenCalledTimes(0);
   });
@@ -127,6 +132,7 @@ describe("createJobListLive", () => {
       createEventSource: (url) => new FakeEventSource(url),
       revalidate,
       timers: { setTimeout, clearTimeout },
+      random: () => 0,
     });
     live.start();
     FakeEventSource.constructed[0].emit("open");
@@ -151,14 +157,58 @@ describe("createJobListLive", () => {
       createEventSource: (url) => new FakeEventSource(url),
       revalidate,
       timers: { setTimeout, clearTimeout },
+      random: () => 0,
     });
     live.start();
     const source = FakeEventSource.constructed[0];
 
     source.emit("message");
-    vi.advanceTimersByTime(DEBOUNCE_MS - 1);
+    vi.advanceTimersByTime(DEBOUNCE_BASE_MS - 1);
     source.emit("message");
-    vi.advanceTimersByTime(DEBOUNCE_MS - 1);
+    vi.advanceTimersByTime(DEBOUNCE_BASE_MS - 1);
+    expect(revalidate).toHaveBeenCalledTimes(0);
+
+    vi.advanceTimersByTime(1);
+    expect(revalidate).toHaveBeenCalledTimes(1);
+  });
+
+  it("验收标准 1：刷新时刻落在抖动区间内——random 固定 0.5 时 1500ms 才重新加载", () => {
+    const revalidate = vi.fn();
+    const live = createJobListLive({
+      createEventSource: (url) => new FakeEventSource(url),
+      revalidate,
+      timers: { setTimeout, clearTimeout },
+      random: () => 0.5,
+    });
+    live.start();
+    const source = FakeEventSource.constructed[0];
+
+    source.emit("message");
+    vi.advanceTimersByTime(1499);
+    expect(revalidate).toHaveBeenCalledTimes(0);
+
+    vi.advanceTimersByTime(1);
+    expect(revalidate).toHaveBeenCalledTimes(1);
+  });
+
+  it("验收标准 1：尾沿重置重新取随机数——第二个信号按新抽到的时长等待", () => {
+    const revalidate = vi.fn();
+    const draws = [0.5, 0];
+    const live = createJobListLive({
+      createEventSource: (url) => new FakeEventSource(url),
+      revalidate,
+      timers: { setTimeout, clearTimeout },
+      random: () => draws.shift() ?? 0,
+    });
+    live.start();
+    const source = FakeEventSource.constructed[0];
+
+    // 第一个信号抽到 0.5：窗口 1500ms；窗口里来了第二个信号，重新抽到
+    // 0：从重置点起等 1000ms，而不是沿用原来的 1500ms。
+    source.emit("message");
+    vi.advanceTimersByTime(1499);
+    source.emit("message");
+    vi.advanceTimersByTime(999);
     expect(revalidate).toHaveBeenCalledTimes(0);
 
     vi.advanceTimersByTime(1);
@@ -219,14 +269,14 @@ describe("createJobListLive", () => {
 
     expect(source.closeCount).toBe(1);
     expect(deps.revalidate).toHaveBeenCalledTimes(0);
-    vi.advanceTimersByTime(DEBOUNCE_MS * 5);
+    vi.advanceTimersByTime(DEBOUNCE_BASE_MS * 5);
     expect(deps.revalidate).toHaveBeenCalledTimes(0);
     expect(FakeEventSource.constructed).toHaveLength(1);
 
     // 已关的旧连接即使再派发事件也不再引起重新加载。
     source.emit("open");
     source.emit("message");
-    vi.advanceTimersByTime(DEBOUNCE_MS * 5);
+    vi.advanceTimersByTime(DEBOUNCE_BASE_MS * 5);
     expect(deps.revalidate).toHaveBeenCalledTimes(0);
   });
 
@@ -257,7 +307,7 @@ describe("createJobListLive", () => {
 
     // 新连接的变化信号照常走防抖。
     second.emit("message");
-    vi.advanceTimersByTime(DEBOUNCE_MS);
+    vi.advanceTimersByTime(DEBOUNCE_BASE_MS);
     expect(deps.revalidate).toHaveBeenCalledTimes(3);
     expect(second.closeCount).toBe(0);
   });
@@ -319,7 +369,7 @@ describe("createJobListLive", () => {
     expect(deps.revalidate).toHaveBeenCalledTimes(0);
 
     // 等过防抖窗口也不会有变化（没有任何信号来源）。
-    vi.advanceTimersByTime(DEBOUNCE_MS * 5);
+    vi.advanceTimersByTime(DEBOUNCE_BASE_MS * 5);
     expect(deps.revalidate).toHaveBeenCalledTimes(0);
   });
 
@@ -337,7 +387,7 @@ describe("createJobListLive", () => {
     expect(source.closeCount).toBe(0);
     expect(revalidate).toHaveBeenCalledTimes(0);
 
-    vi.advanceTimersByTime(DEBOUNCE_MS * 5);
+    vi.advanceTimersByTime(DEBOUNCE_BASE_MS * 5);
     expect(revalidate).toHaveBeenCalledTimes(0);
   });
 
@@ -359,7 +409,7 @@ describe("createJobListLive", () => {
     live.stop();
 
     expect(source.closeCount).toBe(1);
-    vi.advanceTimersByTime(DEBOUNCE_MS * 5);
+    vi.advanceTimersByTime(DEBOUNCE_BASE_MS * 5);
     expect(deps.revalidate).toHaveBeenCalledTimes(1);
 
     deps.document.setVisibility("visible");
@@ -367,8 +417,20 @@ describe("createJobListLive", () => {
     expect(deps.revalidate).toHaveBeenCalledTimes(1);
   });
 
-  it("常量锁定：变化信号防抖 1 秒（1 秒内多个信号只重新加载一次）", () => {
-    expect(DEBOUNCE_MS).toBe(1000);
+  it("常量锁定：防抖基准 1 秒、抖动上限 1 秒（刷新窗口 [1000, 2000) 毫秒）", () => {
+    expect(DEBOUNCE_BASE_MS).toBe(1000);
+    expect(DEBOUNCE_JITTER_MS).toBe(1000);
+  });
+});
+
+describe("debounceDelayMs", () => {
+  it.each([
+    { label: "random 取 0：窗口下沿", random: 0, expected: 1000 },
+    { label: "random 取 0.5：窗口中点", random: 0.5, expected: 1500 },
+    { label: "random 取 0.999999：窗口上沿之内", random: 0.999999, expected: 1999 },
+    { label: "random 取 1（random() 正常取不到，越界也不超上沿）", random: 1, expected: 2000 },
+  ])("$label：等待 $expected 毫秒", ({ random, expected }) => {
+    expect(debounceDelayMs(() => random)).toBe(expected);
   });
 });
 
@@ -402,6 +464,8 @@ describe("globalTimers", () => {
       createEventSource: (url) => new FakeEventSource(url),
       revalidate: () => undefined,
       timers,
+      // 抖动不参与本用例的断言：固定抽 0，落点才是基准 1 秒。
+      random: () => 0,
     });
     live.start();
     const es = FakeEventSource.constructed.at(-1)!;
@@ -409,7 +473,11 @@ describe("globalTimers", () => {
       es.emit("message");
       es.emit("message");
     }).not.toThrow();
-    expect(calls).toEqual([`set:${DEBOUNCE_MS}`, "clear:42", `set:${DEBOUNCE_MS}`]);
+    expect(calls).toEqual([
+      `set:${DEBOUNCE_BASE_MS}`,
+      "clear:42",
+      `set:${DEBOUNCE_BASE_MS}`,
+    ]);
     live.stop();
   });
 });
