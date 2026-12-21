@@ -73,6 +73,14 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // 送达候选列表的 aria-label（#1834）：不能含「候选地址」——Playwright
   // 的 name 按子串匹配，含了会让取货列表的选择器撞上两个。
   "requester.postJob.address.dropoffSuggestionsLabel": "送达地址候选",
+  // 街道框输入说明（#2450）：取货 / 送达共用；文案不能含「候选地址」，
+  // 理由同上。
+  "requester.postJob.address.streetHelp":
+    "输入门牌号和街道名，例如 120 Great South Road，然后从列表中选择。不支持商家名称。",
+  // 地址补全 0 条候选（#2451）：只放进街道框下的 role=status，不进
+  // streetHelp；文案不能含「候选地址」，理由同上。
+  "requester.postJob.address.noMatch":
+    "没有找到匹配的地址，可以换个写法，或直接手动填写下面各栏。",
   // 送货字段（#598）：Pickup Reference 按 GLOSSARY 译「提货单号」。
   "requester.postJob.field.dropoffStreet": "送达街道地址",
   "requester.postJob.field.dropoffSuburb": "送达城区",
@@ -227,6 +235,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "正在等待支付结果确认，通常只需几秒，页面会自动更新，无需手动刷新。",
   // 工单详情的验收区（#239）：只在待验收（evidenceSubmitted）时出现。
   "requester.jobDetail.acceptance.title": "对比照片并验收",
+  // 已验收后的只读完工凭证块（#2437）：规范译名 terms.ts「Completion
+  // Evidence」；小标题沿用 acceptance.before / .after / .note。
+  "requester.jobDetail.completionEvidence.title": "完工凭证",
   "requester.jobDetail.acceptance.before": "开工前",
   "requester.jobDetail.acceptance.after": "完工后",
   "requester.jobDetail.acceptance.note": "完工说明",

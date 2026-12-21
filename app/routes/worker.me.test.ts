@@ -995,6 +995,31 @@ describe("/worker/me action：非法输入 400 不写库", () => {
       .toMatchObject({ homeSuburb: "Ōtāhuhu", radiusKm: 50 });
   });
 
+  it("伪造不存在的城区 / 城市组合（Manukau + Auckland）：homeSuburb = notFound，不写库（#2459）", async () => {
+    const { action, commitLogin } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // Manukau 本身不在 LINZ 表里（表里是 Manukau City Centre），城市填
+    // 合法的 Auckland 也查不到：城名列表接口放行的名字仍可能组合不出来。
+    const fd = validForm();
+    fd.set("homeSuburb", "Manukau");
+    fd.set("homeCity", "Auckland");
+    const result = (await action(
+      meActionArgs(fd, { Cookie: cookie }),
+    )) as ActionData;
+
+    expect(result.init?.status).toBe(400);
+    expect(result.data?.errors?.homeSuburb).toBe("notFound");
+    expect(result.data?.values).toMatchObject({
+      homeSuburb: "Manukau",
+      homeCity: "Auckland",
+    });
+    // 不写库：仍是种子值。
+    expect(await workerRouteState.repo!.getWorkerProfile("worker-1"))
+      .toMatchObject({ homeSuburb: "Ōtāhuhu", radiusKm: 50 });
+  });
+
   it("半径 0 / 201：outOfRange，不写库", async () => {
     const { action, commitLogin } = await loadMe();
     await seedWorkerRouteUsers(workerRouteState.repo!);

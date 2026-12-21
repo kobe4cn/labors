@@ -78,6 +78,14 @@ export default {
   // 送达候选列表的 aria-label（#1834）：不能含 Address suggestions——
   // Playwright 的 name 按子串匹配，含了会让取货列表的选择器撞上两个。
   "requester.postJob.address.dropoffSuggestionsLabel": "Drop-off suggestions",
+  // 街道框输入说明（#2450）：取货 / 送达共用；文案不能含 Address
+  // suggestions，理由同上。
+  "requester.postJob.address.streetHelp":
+    "Type the street number and name, e.g. 120 Great South Road, then pick from the list. Business names aren't supported.",
+  // 地址补全 0 条候选（#2451）：只放进街道框下的 role=status，不进
+  // streetHelp；文案不能含 Address suggestions，理由同上。
+  "requester.postJob.address.noMatch":
+    "No matching address found. Try a different spelling, or fill in the fields below manually.",
   // 送货字段（#598）：送达地址四字段的 label 与取货地址区分（watch-out：
   // 同名会让按 label 文本找元素的断言撞车）。
   "requester.postJob.field.dropoffStreet": "Drop-off street address",
@@ -254,6 +262,9 @@ export default {
     "We are waiting for the payment confirmation. This page updates automatically — it usually takes only a few seconds.",
   // 工单详情的验收区（#239）：只在待验收（evidenceSubmitted）时出现。
   "requester.jobDetail.acceptance.title": "Review and accept",
+  // 已验收后的只读完工凭证块（#2437）：规范译名 terms.ts「Completion
+  // Evidence」；小标题沿用 acceptance.before / .after / .note。
+  "requester.jobDetail.completionEvidence.title": "Completion evidence",
   "requester.jobDetail.acceptance.before": "Before start",
   "requester.jobDetail.acceptance.after": "After completion",
   "requester.jobDetail.acceptance.note": "Completion note",

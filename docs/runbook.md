@@ -138,6 +138,8 @@ git grep -nE 'process\.env' -- app scripts ':!*.test.ts'
 | `PAYMENT_GATEWAY` | 支付替身开关，只给 Vitest | 字面 fake | ——（生产不提供） | 两者（同一判定） | 反向：生产设了任何非空白值启动即失败 |
 | `ADVANCE_INTERVAL_MS` | 调度推进间隔毫秒 | 正整数（≤2147483647） | 自己 | 仅调度进程 | 可选，默认 60000；空串或非法值启动失败、退出码 1 |
 | `ADVANCE_STALE_AFTER_MS` | 健康检查的过期阈值毫秒 | 正整数 | 自己 | 两者（Web /healthz、scheduler:health） | 可选，默认 600000；空串或非法值：/healthz 返回 500、scheduler:health 退出码 1 |
+| `PG_POOL_MAX` | pg 连接池上限：Web 与调度进程各一个池 | 正整数 | 自己 | 两者 | 可选，默认 10；非法值在第一次取连接（`getServerPool()`）时抛错。容量估算见「Worker 抢单列表 SSE」的「pg 连接池容量估算」 |
+| `PG_CONNECTION_TIMEOUT_MS` | 从池取连接（建连）的超时毫秒 | 正整数（≤ 7000） | 自己 | 两者 | 可选，默认 5000；非法值或超过 7000 在第一次取连接时抛错 |
 | `NODE_ENV` | 生产判定（`isProduction()`） | 镜像运行阶段固定 production | Dockerfile 设置 | 两者 | 部署时不用配，也不要改 |
 
 ### 从哪里取得、怎么生成
@@ -198,8 +200,9 @@ node -e "console.log('1:'+require('crypto').randomBytes(32).toString('base64'))"
   关系）、`HOST` / `PORT`。
 - **仅调度进程**：`ADVANCE_INTERVAL_MS`。
 - **可选**：`AWS_SMS_ORIGINATION_IDENTITY`、`S3_REGION`、
-  `ADVANCE_STALE_AFTER_MS`；`STRIPE_ALLOW_TEST_KEYS` 只给预发布联调；
-  三个 `*_API_BASE` 生产正常运行不要配。
+  `ADVANCE_STALE_AFTER_MS`、`PG_POOL_MAX` / `PG_CONNECTION_TIMEOUT_MS`
+  （Web 和调度都读，不配用默认 10 / 5000）；`STRIPE_ALLOW_TEST_KEYS`
+  只给预发布联调；三个 `*_API_BASE` 生产正常运行不要配。
 - **生产都不要配**：`PAYMENT_GATEWAY`。
 - **不用配**：`NODE_ENV`（镜像固定为 production）。
 
@@ -268,7 +271,9 @@ Worker 抢单列表页通过 `/worker/job-list-events`（SSE）接收「有变�
   也不会高频轮转（#2251）；这个值会留在那个 EventSource 上，它之后的普
   通断线也要 60 秒才重连，回到前台时新建的连接不受影响。抢单列表页切到
   后台会断开 SSE，后台标签页不占连接（#2250）。每个 Web 实例多占数据库
-  1 条连接（LISTEN），扩实例数时把它算进 RDS 连接上限。
+  1 条连接（LISTEN），扩实例数时把它算进 RDS 连接上限。池上限
+  （`PG_POOL_MAX`）与 RDS 连接总容量的核对方法见下面
+  「pg 连接池容量估算（#2463）」。
 - **断线与退出**：LISTEN 断开后每 5 秒重连一次，重连成功给本实例所有
   SSE 连接补发一次变化信号（日志 `[pg-listen] job_opened 断线重连成功，
   补发一次变化信号`）；首连失败记一条 `[pg-listen] job_opened 连接失
@@ -279,6 +284,33 @@ Worker 抢单列表页通过 `/worker/job-list-events`（SSE）接收「有变�
   `DATABASE_URL`）的 `[12/12]` 一步用 Worker 会话连上接口、发一条
   `NOTIFY`，3 秒内读不到 `data: changed` 就失败——多半是 compression 或
   中间层在缓冲输出。
+
+### pg 连接池容量估算（#2463）
+
+Web 和调度进程各自维护一个 pg 连接池，上限由 `PG_POOL_MAX` 配（默认
+10）；每个 Web 实例另有 1 条 LISTEN 连接（独立的 pg Client，不占池），
+调度进程同样 1 条。扩实例数、调池上限或升 RDS 规格之前，按下式核对总
+连接数（`rds-connections-high` 告警的阈值是 max_connections 的 80%）：
+
+```
+web_max_tasks × (PG_POOL_MAX + 1 条 LISTEN)
+  + 调度进程 (PG_POOL_MAX + 1 条 LISTEN)
+  + 同时跑的 oneoff 任务 × 10（oneoff 各建一个默认池）
+  ≤ max_connections × 0.8（告警阈值）
+```
+
+- 数据来源：max_connections 按规格登记在 `infra/monitoring-rds.tf` 的
+  `rds_max_connections`（micro 79、small 191、medium 402；上线后用
+  `SHOW max_connections;` 的实测值回填，见「告警 `rds-connections-high`」）；
+  `web_min_tasks` / `web_max_tasks` 在 `infra/variables.tf`（默认 2 / 4）。
+- 例：micro（阈值 63）跑 4 个 Web 任务、`PG_POOL_MAX` 用默认 10：
+  4 × 11 + 11 = 55，还没超；再赶上跑一个 oneoff 任务（默认池 10）就是
+  65，已超过 63。这时要么把 `PG_POOL_MAX` 调小，要么升 RDS 规格。
+- `PG_CONNECTION_TIMEOUT_MS` 有上限 7000ms（解析时强制，更大直接抛
+  错）：调度进程的连库检查预算是「建连超时 + SELECT 1 的 2 秒
+  （`SCHEDULER_DB_CHECK_TIMEOUT_MS`）」，要留在 ECS 健康检查的 10 秒内；
+  调大它会把这个预算顶爆，健康检查开始随机失败。LISTEN 连接自己的
+  `CONNECT_TIMEOUT_MS` 固定 5000、不跟随这个变量。
 
 ## 回滚（#1424）
 
@@ -1121,9 +1153,11 @@ max_connections 是 PG 默认公式 `LEAST(DBInstanceClassMemory/9531392, 5000)`
 第三方实测）。
 上线后第一件事：连上实例跑 `SHOW max_connections;`，与登记值不同就把
 实测值回填进 `rds_max_connections` 再 apply。
-第一步处理：数一下连接从哪来——Web 每个任务的 pg Pool 默认 10 个连接
-×任务数，加上调度进程与 oneoff 任务的连接，与 max_connections 核对；
-连接确实快耗尽就调小 Pool、缩任务数或升实例规格，升规格要同步登记表。
+第一步处理：数一下连接从哪来——Web 每个任务的 pg Pool 上限
+`PG_POOL_MAX`（默认 10）×任务数，加上调度进程与 oneoff 任务的连接，与
+max_connections 核对（算式见「Worker 抢单列表 SSE」的
+「pg 连接池容量估算」）；连接确实快耗尽就调小 `PG_POOL_MAX`、缩任务数
+或升实例规格，升规格要同步登记表。
 
 ## Stripe 收款配置（#1180）
 

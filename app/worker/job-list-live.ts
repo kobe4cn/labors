@@ -20,7 +20,24 @@
 // 在后台打开的标签页也先建连接。环境没有 EventSource、连接失败时什么都
 // 不做，页面照常可用，列表仍是 loader 给的内容，手动刷新照常有效。
 
-export const DEBOUNCE_MS = 1000;
+// 收到信号后的等待 = 基准防抖 + 随机抖动，区间 [1000, 2000) 毫秒。抖动的
+// 依据（#2463，第三轮联合 UAT 本地压测）：每发一张新单，SSE 中枢给所有在
+// 线 Worker 发信号，固定 1 秒防抖让所有人同一时刻刷新列表，形成整齐的请
+// 求尖峰；本机 200 条同时建立的连接撞上 accept 队列上限（22–27 个
+// ECONNRESET），加 0–200ms 抖动后错误归零。把抖动上限放宽到 1 秒能把尖
+// 峰摊得更平；最长 2 秒仍远小于 e2e 等变化信号的 LIVE_TIMEOUT_MS = 10_000
+// （e2e/worker-job-list-live.spec.ts）。
+export const DEBOUNCE_BASE_MS = 1000;
+export const DEBOUNCE_JITTER_MS = 1000;
+
+/**
+ * 收到信号后的等待毫秒数：BASE + floor(random() × JITTER)，random 返回
+ * [0, 1)。每次设定时器都调用一次（尾沿重置也是一次设定，会重新取随机
+ * 数——第二个信号把窗口重置成新抽到的时长，而不是沿用第一次的）。
+ */
+export function debounceDelayMs(random: () => number): number {
+  return DEBOUNCE_BASE_MS + Math.floor(random() * DEBOUNCE_JITTER_MS);
+}
 
 /** #2192 的变化信号通道（Worker 200；未登录 401、非 Worker 403）。 */
 const EVENT_SOURCE_URL = "/worker/job-list-events";
@@ -71,6 +88,11 @@ export type JobListLiveDeps = {
   revalidate: () => void;
   timers: JobListLiveTimers;
   document?: JobListLiveDocument;
+  /**
+   * 抖动随机源，返回 [0, 1)：缺省用 Math.random，测试注入固定值或固定
+   * 序列得到确定结果（先例：core/auto-grab-order.ts 的 defaultRandom）。
+   */
+  random?: () => number;
 };
 
 export function createJobListLive(deps: JobListLiveDeps): {
@@ -82,7 +104,9 @@ export function createJobListLive(deps: JobListLiveDeps): {
   let opened = false;
   let debounceHandle: unknown = undefined;
 
-  // 1 秒尾沿防抖：每个信号把定时器重置，1 秒内不再来信号才重新加载。
+  // 带抖动的尾沿防抖：每个信号把定时器重置（重置时重新抽抖动），窗口内
+  // 不再来信号才重新加载。抖动只在浏览器端加（服务端不做防抖、不加定时
+  // 器，PROJECT.md「安全与部署 → 推送连接」），把同时刷新的请求尖峰摊开。
   const revalidateAfterDebounce = () => {
     if (debounceHandle !== undefined) {
       deps.timers.clearTimeout(debounceHandle);
@@ -90,7 +114,7 @@ export function createJobListLive(deps: JobListLiveDeps): {
     debounceHandle = deps.timers.setTimeout(() => {
       debounceHandle = undefined;
       deps.revalidate();
-    }, DEBOUNCE_MS);
+    }, debounceDelayMs(deps.random ?? Math.random));
   };
 
   const clearDebounce = () => {
