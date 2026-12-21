@@ -583,11 +583,29 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("button", { name: /Switch|切换/ }),
     ).toHaveCount(0);
+    await expect(langSelect).toHaveValue("en");
 
-    await switchLang(page, "zh-CN", "/");
+    // 选中即切换（#2440 Browser check）：带查询串打开首页，等水合完（水合前
+    // 改下拉不会提交），在下拉里选「中文」，不点任何按钮页面就换成中文；
+    // 路径和查询串不变，下拉选中 zh-CN，aria-label 换成「语言」。
+    await page.goto("/?from=e2e");
+    await page.waitForLoadState("networkidle");
+    await page.getByLabel("Language").selectOption("zh-CN");
+    await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
+    await expect(page).toHaveURL(/\/\?from=e2e$/);
+    const zhSelect = page.getByLabel("语言");
+    await expect(zhSelect).toHaveValue("zh-CN");
+    await expect(zhSelect).toHaveAttribute("aria-label", "语言");
     await expect(page.getByRole("heading", { level: 1 })).toHaveText(
       "欢迎使用 Labors",
     );
+    // 键盘可操作：从页首按 Tab 第一个落到语言下拉，全局 :focus-visible 的
+    // 焦点环（实线 outline）可见。
+    await page.goto("/");
+    await page.waitForLoadState("networkidle");
+    await page.keyboard.press("Tab");
+    await expect(zhSelect).toBeFocused();
+    await expect(zhSelect).toHaveCSS("outline-style", "solid");
     await expect(
       page.getByRole("link", { name: "登录" }),
     ).toHaveAttribute("href", "/login");
