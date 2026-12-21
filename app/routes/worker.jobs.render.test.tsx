@@ -35,6 +35,9 @@ const ROWS: Array<{
   pickupToDropoffKm: RoundedDistanceKm | null;
   /** 送货单（#1828）：距离按取货点算，卡片写明「到取货点」。 */
   isDelivery: boolean;
+  /** 送达区域（#2429，ADR 0019）：非送货单是 null（键不省略）。 */
+  dropoffSuburb: string | null;
+  dropoffCity: string | null;
   /** Priority Window 的开放时刻（#744）：可抢是 null。 */
   opensAt: string | null;
   /** 标题按阅读者语言的译文（#808）：没有译文时没有这个键。 */
@@ -53,6 +56,8 @@ const ROWS: Array<{
     distanceKm: 8,
     pickupToDropoffKm: null,
     isDelivery: false,
+    dropoffSuburb: null,
+    dropoffCity: null,
     opensAt: null,
   },
   {
@@ -68,6 +73,8 @@ const ROWS: Array<{
     distanceKm: null,
     pickupToDropoffKm: null,
     isDelivery: false,
+    dropoffSuburb: null,
+    dropoffCity: null,
     opensAt: null,
   },
 ];
@@ -292,6 +299,59 @@ describe("/worker/jobs 渲染：大约距离（#1828）", () => {
     expect(html.match(/约 3 km 到取货点/g)).toHaveLength(1);
     expect(html.match(/取货到送达约 11 km/g)).toHaveLength(1);
     expect(html).not.toContain("to pickup");
+  });
+});
+
+// #2429（ADR 0019）：送货单卡片分别标明取货与送达区域（ADR 0017 的
+// 区域精度，street / postcode 仍不下发）；非送货单照旧只显示地点。
+// renderToStaticMarkup 拿 HTML 字符串，「按元素断言」用整段
+// <span>…</span> 的正则并先数匹配次数为 1，不在整页 HTML 里搜词空过
+//（#1101）。
+describe("/worker/jobs 渲染：取货与送达区域（#2429）", () => {
+  const deliveryRow = {
+    ...ROWS[0],
+    isDelivery: true,
+    distanceKm: 3 as const,
+    pickupToDropoffKm: 11 as const,
+    dropoffSuburb: "Ponsonby",
+    dropoffCity: "Auckland",
+  };
+
+  it("送货单（en）：卡片按元素显示 Pickup / Drop-off 两个区域 span，各恰好一次，两个距离照显示", () => {
+    const html = renderJobs([deliveryRow]);
+
+    expect(html.match(/href="\/worker\/jobs\/job-1"/g)).toHaveLength(1);
+    expect(html.match(/<span>Pickup: Mount Eden, Auckland<\/span>/g))
+      .toHaveLength(1);
+    expect(html.match(/<span>Drop-off: Ponsonby, Auckland<\/span>/g))
+      .toHaveLength(1);
+    expect(html.match(/~3 km to pickup/g)).toHaveLength(1);
+    expect(html.match(/Pickup to drop-off ~11 km/g)).toHaveLength(1);
+    // 街道门牌（restricted）不在卡片上。
+    expect(html).not.toContain("128 Ponsonby Road");
+  });
+
+  it("送货单（zh-CN）：标签是「取货：」「送达：」，没有英文标签残留", () => {
+    const html = renderJobs([deliveryRow], "zh-CN");
+
+    expect(html.match(/href="\/worker\/jobs\/job-1"/g)).toHaveLength(1);
+    expect(html.match(/<span>取货：Mount Eden, Auckland<\/span>/g))
+      .toHaveLength(1);
+    expect(html.match(/<span>送达：Ponsonby, Auckland<\/span>/g))
+      .toHaveLength(1);
+    expect(html.match(/约 3 km 到取货点/g)).toHaveLength(1);
+    expect(html.match(/取货到送达约 11 km/g)).toHaveLength(1);
+    expect(html).not.toContain("Pickup");
+    expect(html).not.toContain("Drop-off");
+  });
+
+  it("非送货单：地点 span 唯一存在，不出现送达标签", () => {
+    const html = renderJobs([ROWS[0]]);
+
+    expect(html.match(/href="\/worker\/jobs\/job-1"/g)).toHaveLength(1);
+    expect(html.match(/<span>Mount Eden, Auckland<\/span>/g)).toHaveLength(1);
+    expect(html).not.toContain("Drop-off");
+    expect(html).not.toContain("送达：");
   });
 });
 

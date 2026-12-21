@@ -12,7 +12,8 @@ Worker 在抢单列表里看送货单时，只能看到取货地址的区域（s
 
 - 抢单列表（`visibleOpenJobsForWorker`）与详情命令 `getJob` 的显式选项 `openJobBrowsing` 走这个视图。
 - `jobViewFor` 的全局字段分级表不动。其余一切可见性照旧：
-  - Acceptance、Dispute 结案、免责退出、放弃、取消之后的档位不变——这些状态下 Worker 看到的送达字段不变（Job 已不是 open，不补）。
+  - Acceptance、Dispute 结案、免责退出、取消之后的档位不变——这些状态下 Job 已不是 open，Worker 看到的送达字段不变（不补）。
+  - 「放弃」不在其中：放弃后 Job 回到 open，放弃的 Worker 再看这单按「别的 Worker」裁剪——派单页走默认 `getJob`（不带 `openJobBrowsing`），`getAssignmentForJob` 又跳过已放弃的记录（#892），拿不到 assignment，看到的正是本决定的浏览档位。
   - Requester / Operator 走 `listOpenJobs` 非 Worker 分支时看到的字段不变；别的 Job 状态下与 [ADR 0009](0009-service-area-suburb-centroids.md)「Job 地址只在成交后对接单 Worker 下发」的隐私口径一致。
 
 本决定取代 #473 / #12 决定 5 里「送达地址四字段（含 suburb、city）Grab 前对 Worker 一律不下发」的口径。那条决定没有写成 ADR，只记在 `job-view.ts` 的分级表注释里，这里一并改掉。它其余的口径（Pickup Reference、街道门牌、邮编 Grab 前不下发；尺寸和重量公开）不变。
