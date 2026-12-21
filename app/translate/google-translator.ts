@@ -37,7 +37,7 @@ export interface GoogleTranslatorOptions {
    * 不传用官方地址。必须是接线处经 parseApiBaseUrl 校验过的 URL。
    */
   apiBase?: URL;
-  /** 请求超时，默认 5000：译文缓存在 advisory lock 里等这次请求，要短。 */
+  /** 请求超时，默认 5000：页面串行等这次请求（不占数据库连接），要短。 */
   timeoutMs?: number;
 }
 

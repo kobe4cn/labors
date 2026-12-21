@@ -370,8 +370,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       ? (await repo.getJobPayment(job.id))?.status === "pending"
       : false;
   // 内容翻译（#807）：标题 / 描述 / 完工说明按阅读者语言取译文，逐个
-  // 串行 await（#806 的决定：getOrCreate 在事务里占着连接调翻译服务，
-  // 并发会占满连接池）。同语言、翻译失败（记 `console.error`）都返回
+  // 串行 await（#806 的决定；#2475 起翻译不再占数据库连接，串行仍保留）。同语言、翻译失败（记 `console.error`）都返回
   // undefined，页面照常显示原文（#28 人的决定）。标题语言沿用描述的
   // 语言：jobs 表的标题没有语言字段（#28 评论的代拍板）。
   const translateContent = getServerContentTranslator();
