@@ -21,4 +21,5 @@ PC 与手机都要完整可用。PC 顶栏导航，手机底部标签栏。
 - Worker 卡片：头像首字母、名字、Tier、Rating。
 - Timeline 同 Worker 端。
 - **待验收时**：完工凭证区（开工前 / 完工后照片对比、完工说明 TranslatedText），下方两个按钮：「确认验收」（primary）与「提出问题」（secondary，后续票接 Rework / Dispute）。确认验收需二次确认弹窗，写明「将向 Worker 支付 NZ$X」。
+- **已验收后**：同一位置换成只读「完工凭证」块（Completion evidence）：照片两栏与完工说明沿用待验收时的样子，距离行与确认 / 打回操作不再出现（#2437）。
 - 提示自动验收倒计时：「72 小时内未处理将自动验收」。

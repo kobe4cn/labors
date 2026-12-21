@@ -10458,19 +10458,36 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
     await dialog.getByRole("button", { name: "Confirm", exact: true }).click();
 
-    // 确认后状态到 Accepted，验收区与「确认验收」按钮整块消失。断言留在
-    // 本页用 web-first 等待（POST + 重验证由路由自己完成）：这里 goto 会
-    // 抢在提交 fetch 发出前打断路由导航，POST 被浏览器取消、状态不推进。
+    // 确认后状态到 Accepted，验收卡与「确认验收」按钮消失；原位置换成
+    // 只读「Completion evidence」块（#2437）：照片两栏与完工说明还在，
+    // 距离行与打回表单不再出现。断言留在本页用 web-first 等待（POST +
+    // 重验证由路由自己完成）：这里 goto 会抢在提交 fetch 发出前打断路由
+    // 导航，POST 被浏览器取消、状态不推进。
     await expect(
       page.getByRole("heading", { level: 1 }).getByText("Accepted", {
         exact: true,
       }),
     ).toBeVisible();
     await expect(
-      page.getByRole("heading", { name: "After completion" }),
+      page.getByRole("heading", { level: 2, name: "Completion evidence" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("region", { name: "After completion", exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("All done, photos attached."),
+    ).toBeVisible();
+    // 待验收时验收卡里的两条距离行（#1901）随验收卡一起消失：只读块
+    // 不渲染距离（ADR 0017）。两种文案都挡：exact 是「m / km away」、
+    // estimate 是「about X km (estimated by suburb)」。
+    await expect(
+      page.getByText(/ m away| km away|estimated by suburb/),
     ).toHaveCount(0);
     await expect(
       page.getByRole("button", { name: "Confirm acceptance" }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Reject and request rework" }),
     ).toHaveCount(0);
   });
 

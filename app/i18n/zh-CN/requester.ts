@@ -227,6 +227,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "正在等待支付结果确认，通常只需几秒，页面会自动更新，无需手动刷新。",
   // 工单详情的验收区（#239）：只在待验收（evidenceSubmitted）时出现。
   "requester.jobDetail.acceptance.title": "对比照片并验收",
+  // 已验收后的只读完工凭证块（#2437）：规范译名 terms.ts「Completion
+  // Evidence」；小标题沿用 acceptance.before / .after / .note。
+  "requester.jobDetail.completionEvidence.title": "完工凭证",
   "requester.jobDetail.acceptance.before": "开工前",
   "requester.jobDetail.acceptance.after": "完工后",
   "requester.jobDetail.acceptance.note": "完工说明",
