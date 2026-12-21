@@ -7,7 +7,7 @@ import { createRoutesStub } from "react-router";
 import { describe, expect, it } from "vitest";
 
 import RequesterNewJobPage from "./requester.jobs.new";
-import type { Lang } from "../i18n";
+import { t, type Lang } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
 import {
   alertTexts,
@@ -1077,11 +1077,13 @@ describe("/requester/jobs/new 渲染：送货字段（#598）", () => {
   }
 
   /** 按可见 label 文本找字段控件的 id（Field 的 label for 指向控件 id，
-   * 错误段落 id 是 `${id}-error`）。找不到直接抛错，别让后续断言拿
-   * undefined 静默通过。 */
+   * 错误段落 id 是 `${id}-error`、help 段落是 `${id}-help`）。找不到直接
+   * 抛错，别让后续断言拿 undefined 静默通过。label 先转义再进正则：精确
+   * 匹配原文，别让「Weight (kg)」的括号当成分组。 */
   function fieldIdByLabel(html: string, label: string): string {
+    const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const id = html.match(
-      new RegExp(`<label[^>]*for="([^"]+)"[^>]*>${label}</label>`),
+      new RegExp(`<label[^>]*for="([^"]+)"[^>]*>${escaped}</label>`),
     )?.[1];
     if (!id) throw new Error(`label not found in html: ${label}`);
     return id;
@@ -1115,6 +1117,61 @@ describe("/requester/jobs/new 渲染：送货字段（#598）", () => {
     // 尺寸是单行 input 不是 Textarea（#597 验收：trim 前查不可见字符，
     // 粘贴的结尾换行会被 Textarea 拒）。
     expect(html).not.toMatch(/<textarea[^>]*name="cargoSize"/);
+  });
+
+  it("三个送货字段各渲染带必填前缀的格式提示（挂在对应字段的 -help 段落）", () => {
+    const html = renderNewJob(true, "en", {
+      errors: {},
+      values: { categoryId: "delivery" },
+    });
+
+    // help 按 Field 的 help 段落（id 后缀 -help）与 label 配对断言（写法
+    // 同上面按 -error 段落断言错误文案）：不在整段 HTML 里搜字——别的
+    // 字段碰巧出现同样的词时漏渲染也测不出来。文案里的数字与 Core 共用
+    // 的常量一致（PICKUP_REFERENCE 的 64、MAX_CARGO_SIZE_LENGTH 的 100、
+    // MIN/MAX_CARGO_WEIGHT_KG 的 1–10000）。
+    const helpByLabel: Array<[string, string]> = [
+      [
+        "Pickup reference",
+        "Required. Letters, numbers, spaces and . _ # - only (up to 64).",
+      ],
+      ["Size", "Required. Up to 100 characters."],
+      [
+        "Weight (kg)",
+        "Required. Whole kilograms, 1–10000 (digits only, e.g. 5).",
+      ],
+    ];
+    for (const [label, help] of helpByLabel) {
+      const id = fieldIdByLabel(html, label);
+      const helpStart = html.indexOf(`<p id="${id}-help"`);
+      expect(helpStart).toBeGreaterThanOrEqual(0);
+      expect(html.slice(helpStart, html.indexOf("</p>", helpStart))).toContain(
+        help,
+      );
+    }
+    // 重量框用数字软键盘（#2424；maxLength 的 5 已在上面断言过）。
+    expect(inputTag(html, "cargoWeightKg")).toContain('inputMode="numeric"');
+  });
+
+  it("zh-CN：三个送货字段的格式提示是中文；unmatched 文案把城市也写进去", () => {
+    const html = renderNewJob(true, "zh-CN", {
+      errors: {},
+      values: { categoryId: "delivery" },
+    });
+
+    expect(html).toContain(
+      "必填。只能用字母、数字、空格和 . _ # -，最多 64 个字符。",
+    );
+    expect(html).toContain("必填。最多 100 个字符。");
+    expect(html).toContain("必填。整数公斤，1–10000，只填数字（例如 5）。");
+    // unmatched 的提示在地址回查返回后才挂（hook 的 state），静态渲染
+    // 到不了：按字典键断言文案内容——suburb 之外城市也要写进去（#2424）。
+    expect(t("zh-CN", "requester.postJob.address.unmatched")).toBe(
+      "没能自动识别城区或城市，请手动填写。",
+    );
+    expect(t("en", "requester.postJob.address.unmatched")).toBe(
+      "We couldn't recognise the suburb or city automatically. Please fill them in manually.",
+    );
   });
 
   it("选 Plumbing：不渲染送货输入框与两个地址小标题，取货地址四字段照常", () => {
