@@ -28,6 +28,8 @@ import {
   type AddressHintKey,
   type ResolvedAddressFields,
 } from "./address-autofill";
+import { isNoMatchResult } from "./address-no-match";
+import { listBottomHidden } from "./address-list-visibility";
 
 /** 四个地址字段的值（发布页受控 input 的值；键按语义，不绑表单字段名）。 */
 export interface AddressFieldValues {
@@ -60,7 +62,8 @@ export interface UseAddressAutocompleteOptions {
  * 四个受控值 + 各字段的 onChange（按 clearsLookupId 清 id；street 另清
  * 提示与高亮）、候选 id、street 的 combobox 属性来源（onStreetKeyDown /
  * closeSuggestions）、下拉 props（listId / suggestions / activeIndex /
- * suggestionsOpen / selectSuggestion）与补全提示键。
+ * suggestionsOpen / selectSuggestion）、补全提示键，以及要绑到街道框上的
+ * streetRef（#2452 键盘下的候选滚动）。
  */
 export function useAddressAutocomplete({
   initial,
@@ -88,6 +91,10 @@ export function useAddressAutocomplete({
   // combobox 高亮项（#1071 部分 3）：-1 表示无高亮；候选刷新、重新输入、
   // 选中、Esc、失焦时重置。
   const [activeIndex, setActiveIndex] = useState(-1);
+  // 返回 0 条候选的那次 suggest 的 query（#2451）；undefined 即无提示。
+  const [noMatchQuery, setNoMatchQuery] = useState<string | undefined>(
+    undefined,
+  );
   // 选中候选后 resolve 会改写 street，别让 suggest 效应立刻拿完整地址再
   // 查一轮候选（下拉刚关上又弹出来）：跳过紧随其后的那一次。
   const skipNextSuggestRef = useRef(false);
@@ -110,6 +117,7 @@ export function useAddressAutocomplete({
     const query = street.trim();
     if (query.length < 3) {
       setSuggestions([]);
+      setNoMatchQuery(undefined);
       setActiveIndex(-1);
       return;
     }
@@ -135,6 +143,9 @@ export function useAddressAutocomplete({
   useEffect(() => {
     if (suggestData === undefined) return;
     setSuggestions(parseSuggestions(suggestData));
+    setNoMatchQuery(
+      isNoMatchResult(suggestData) ? lastSuggestQueryRef.current : undefined,
+    );
     setActiveIndex(-1);
   }, [suggestData]);
   // resolve 返回：ok 时把四个字段写进 state（suburb / 城市已是 LINZ 中心点
@@ -202,6 +213,47 @@ export function useAddressAutocomplete({
       lastSuggestQueryRef.current,
       suggestFetcher.state !== "idle",
     );
+  // 「没有找到」提示（#2451）与下拉同一套时效条件（在途、晚到、街道已改
+  // 都不显示），但比对的是「返回 0 条的那次 query」而不是
+  // lastSuggestQueryRef：失焦 / Esc 会让后者失效，而提示正是叫用户离开
+  // 街道框去手动填下面各栏，不能一失焦就没了。
+  const noMatch = shouldShowSuggestions(
+    street,
+    noMatchQuery,
+    suggestFetcher.state !== "idle",
+  );
+  // 街道框 ref（#2452）：候选列表落到软键盘 / TabBar 下面时，滚动用它
+  // 定位，调用方把它绑在街道 <Input> 上。
+  const streetRef = useRef<HTMLInputElement>(null);
+  // 手机软键盘弹出后可见区域只剩上半屏（#2452）：候选下拉从收起变展开的
+  // 那一刻，若列表底部已落出可见区（visualViewport 被键盘顶小，或被 main
+  // 之外的 TabBar 遮住），把街道框滚到可视区上方，前几条候选就看得见。
+  // 焦点留在街道框不劫持，用户继续输入仍落在原处。只在 false→true 判断
+  // 一次，免得每输入一个字就跳。列表此前是 display:none（AddressSuggestionList
+  // 收起时 hidden），effect 在渲染之后跑才能读到真实的 rect。真正的滚动
+  // 容器是内层 <main class="overflow-y-auto">，scrollIntoView 由它接手；
+  // window.scrollTo 滚的是外层 document，滚不到。
+  const prevSuggestionsOpenRef = useRef(false);
+  useEffect(() => {
+    const wasOpen = prevSuggestionsOpenRef.current;
+    prevSuggestionsOpenRef.current = suggestionsOpen;
+    if (wasOpen || !suggestionsOpen) return;
+    const list = document.getElementById(listId);
+    if (list === null) return;
+    // visualViewport 的底边是键盘上方的可见底边（offsetTop + height）；
+    // 老浏览器没有它时回落到 innerHeight。再与内层 main 的底边取小：
+    // TabBar 在 main 之外，只看视口会漏掉被 TabBar 遮住的列表。
+    const viewport = window.visualViewport;
+    const visualBottom = viewport
+      ? viewport.offsetTop + viewport.height
+      : window.innerHeight;
+    const main = streetRef.current?.closest("main");
+    const mainBottom = main?.getBoundingClientRect().bottom ?? visualBottom;
+    const listBottom = list.getBoundingClientRect().bottom;
+    if (listBottomHidden(listBottom, Math.min(visualBottom, mainBottom))) {
+      streetRef.current?.scrollIntoView({ block: "start" });
+    }
+  }, [suggestionsOpen, listId]);
   // 用户主动关闭下拉（选中候选、Esc、失焦）：清空候选并让 query 记录
   // 失效——在途的 suggest 返回后 shouldShowSuggestions 不成立，下拉不再
   // 弹出来（#1071 部分 1、3）。suggest / resolve 返回的 effect 不调它，
@@ -263,6 +315,7 @@ export function useAddressAutocomplete({
   const onStreetChange = (event: ChangeEvent<HTMLInputElement>) => {
     setStreet(event.target.value);
     setHintKey(undefined);
+    setNoMatchQuery(undefined);
     setActiveIndex(-1);
     if (clearsLookupId.street) setLookupId("");
     onEdit?.();
@@ -287,6 +340,7 @@ export function useAddressAutocomplete({
     suburb,
     city,
     postcode,
+    streetRef,
     onStreetChange,
     onSuburbChange,
     onCityChange,
@@ -297,6 +351,7 @@ export function useAddressAutocomplete({
     suggestionsOpen,
     activeIndex,
     hintKey,
+    noMatch,
     selectSuggestion,
     onStreetKeyDown,
     closeSuggestions,
