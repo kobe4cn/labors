@@ -624,6 +624,13 @@
       "when": 1797757654369,
       "tag": "0088_graceful_black_bolt",
       "breakpoints": true
+    },
+    {
+      "idx": 89,
+      "version": "7",
+      "when": 1797856370355,
+      "tag": "0089_jobs_open_seq_idx",
+      "breakpoints": true
     }
   ]
 }

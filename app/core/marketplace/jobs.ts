@@ -1549,8 +1549,8 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
     },
 
     async listOpenJobs() {
-      const jobs = await repo.listJobs();
-      return jobs.filter((job) => job.status === "open");
+      // 只查 open 单（#2473）：不再把整张 jobs 表读进内存再过滤。
+      return repo.listOpenJobs();
     },
 
     async cancelJob(requesterId, jobId) {
