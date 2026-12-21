@@ -16,7 +16,7 @@ test.describe.serial("错误页", () => {
     // /lang 的 action 写 users.lang，跳回 /。
     await switchLang(page, "zh-CN");
     // 跳回 / 后语言条随 root loader 的 lang 一起变中文。
-    await expect(page.getByText("语言", { exact: true })).toBeVisible();
+    await expect(page.getByLabel("语言")).toBeVisible();
 
     // 页面里向不存在的地址发同源 POST：等导航响应拿到状态码，再断言
     // 错误页文案与 <html lang>。

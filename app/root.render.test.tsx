@@ -316,17 +316,56 @@ function langOptions(html: string) {
 describe("语言切换条：下拉按 lang 选中（#1208）", () => {
   it.each([
     { lang: "en" as Lang, selectedLabel: "English" },
-    { lang: "zh-CN" as Lang, selectedLabel: "简体中文" },
+    { lang: "zh-CN" as Lang, selectedLabel: "中文" },
   ])("lang=$lang：只有 $selectedLabel 选项带 selected", ({ lang, selectedLabel }) => {
     const html = renderApp({ lang, homePath: "/", loggedIn: true });
     const options = langOptions(html);
 
+    // 选项显示语言自身的名称，不随界面语言翻译（#2440）：两种界面语言下
+    // 选项文案都是 English / 中文，变的只有选中项。
     expect(options).toEqual([
       { value: "en", selected: lang === "en", label: "English" },
-      { value: "zh-CN", selected: lang === "zh-CN", label: "简体中文" },
+      { value: "zh-CN", selected: lang === "zh-CN", label: "中文" },
     ]);
     // 下拉存在、两个选项都在（上面没有抛），再数整页：selected 只此一处。
     expect(html.split(" selected").length).toBe(2);
+  });
+});
+
+// 选中即切换（#2440）：可见的「语言」label 改成 select 的 aria-label，
+// 「切换」按钮只留在 noscript 退路里。SSR 输出的是真实 HTML，noscript 里的
+// 按钮会出现在标记里，否定断言前先把 noscript 整段剥掉。
+describe("语言切换条：选中即切换（#2440）", () => {
+  it.each([
+    { lang: "en" as Lang, switcherAriaLabel: "Language" },
+    { lang: "zh-CN" as Lang, switcherAriaLabel: "语言" },
+  ])(
+    "lang=$lang：select 的可访问名是「$switcherAriaLabel」，页面上没有可见 label",
+    ({ lang, switcherAriaLabel }) => {
+      const html = renderApp({ lang, homePath: "/", loggedIn: false });
+      const selects = [...html.matchAll(/<select[^>]*>/g)].map(([tag]) => tag);
+      expect(selects).toHaveLength(1);
+      expect(selects[0]).toContain(`aria-label="${switcherAriaLabel}"`);
+      expect(html).not.toContain("<label");
+      expect(html).not.toContain('for="lang"');
+    },
+  );
+
+  it("noscript 退路里恰有 1 个 Switch 按钮，noscript 之外没有可见的「切换」按钮", () => {
+    const html = renderApp({ lang: "en", homePath: "/", loggedIn: false });
+    const noscripts = [...html.matchAll(/<noscript>([\s\S]*?)<\/noscript>/g)].map(
+      ([, inner]) => inner,
+    );
+    // 先断言 noscript 存在且恰有 1 个按钮，下面的否定断言才不空过。
+    expect(noscripts).toHaveLength(1);
+    expect(noscripts[0].split("<button").length - 1).toBe(1);
+    expect(noscripts[0]).toContain(">Switch<");
+
+    const withoutNoscript = html.replace(
+      /<noscript>[\s\S]*?<\/noscript>/g,
+      "",
+    );
+    expect(withoutNoscript).not.toContain(">Switch<");
   });
 });
 
@@ -355,11 +394,11 @@ describe("语言切换条：账号页入口（#1030）", () => {
     expect(html).toContain("Account");
   });
 
-  it("未登录：语言切换条还在（Switch 按钮在），但没有 /account 链接", () => {
+  it("未登录：语言切换条还在（带 aria-label 的下拉在），但没有 /account 链接", () => {
     const html = renderApp({ lang: "en", homePath: "/", loggedIn: false });
 
     // 先断言切换条本身渲染了，再断言没有入口——定位不到时 not 断言会空过。
-    expect(html).toContain(">Switch<");
+    expect(html).toContain('aria-label="Language"');
     expect(html).not.toContain('href="/account"');
   });
 });

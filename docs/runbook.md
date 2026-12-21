@@ -138,6 +138,8 @@ git grep -nE 'process\.env' -- app scripts ':!*.test.ts'
 | `PAYMENT_GATEWAY` | 支付替身开关，只给 Vitest | 字面 fake | ——（生产不提供） | 两者（同一判定） | 反向：生产设了任何非空白值启动即失败 |
 | `ADVANCE_INTERVAL_MS` | 调度推进间隔毫秒 | 正整数（≤2147483647） | 自己 | 仅调度进程 | 可选，默认 60000；空串或非法值启动失败、退出码 1 |
 | `ADVANCE_STALE_AFTER_MS` | 健康检查的过期阈值毫秒 | 正整数 | 自己 | 两者（Web /healthz、scheduler:health） | 可选，默认 600000；空串或非法值：/healthz 返回 500、scheduler:health 退出码 1 |
+| `PG_POOL_MAX` | pg 连接池上限：Web 与调度进程各一个池 | 正整数 | 自己 | 两者 | 可选，默认 10；非法值在第一次取连接（`getServerPool()`）时抛错。容量估算见「Worker 抢单列表 SSE」的「pg 连接池容量估算」 |
+| `PG_CONNECTION_TIMEOUT_MS` | 从池取连接（建连）的超时毫秒 | 正整数（≤ 7000） | 自己 | 两者 | 可选，默认 5000；非法值或超过 7000 在第一次取连接时抛错 |
 | `NODE_ENV` | 生产判定（`isProduction()`） | 镜像运行阶段固定 production | Dockerfile 设置 | 两者 | 部署时不用配，也不要改 |
 
 ### 从哪里取得、怎么生成
@@ -198,8 +200,9 @@ node -e "console.log('1:'+require('crypto').randomBytes(32).toString('base64'))"
   关系）、`HOST` / `PORT`。
 - **仅调度进程**：`ADVANCE_INTERVAL_MS`。
 - **可选**：`AWS_SMS_ORIGINATION_IDENTITY`、`S3_REGION`、
-  `ADVANCE_STALE_AFTER_MS`；`STRIPE_ALLOW_TEST_KEYS` 只给预发布联调；
-  三个 `*_API_BASE` 生产正常运行不要配。
+  `ADVANCE_STALE_AFTER_MS`、`PG_POOL_MAX` / `PG_CONNECTION_TIMEOUT_MS`
+  （Web 和调度都读，不配用默认 10 / 5000）；`STRIPE_ALLOW_TEST_KEYS`
+  只给预发布联调；三个 `*_API_BASE` 生产正常运行不要配。
 - **生产都不要配**：`PAYMENT_GATEWAY`；`SMS_ALLOWLIST`（短信白名单，
   #2470，只给开发和验收用，生产设了启动判定拒绝）。
 - **不用配**：`NODE_ENV`（镜像固定为 production）。
@@ -208,6 +211,38 @@ node -e "console.log('1:'+require('crypto').randomBytes(32).toString('base64'))"
 中文注释，一个值都不写；写法由 `app/env-production-example.test.ts`
 守着）：上线时照它逐个填进 `${project}/${environment}/app` 这份 JSON
 secret 的对应键（写法见 `infra/README.md`「写 secret」一步）。
+
+## 短信发送失败的 Reason（#2468）
+
+Web 进程与调度进程里短信发送失败的日志都只带错误名和 AWS 的 `Reason`
+枚举，不带号码和短信内容（隐私红线），长得像：
+
+```text
+expiry reminder send failed for job <jobId>: SmsSendError (MONTHLY_SPEND_LIMIT_REACHED_FOR_TEXT)
+newJobAvailable sms failed for job <jobId>: SmsSendError (DESTINATION_PHONE_NUMBER_NOT_VERIFIED)
+login requestCode: SmsSendError (DESTINATION_PHONE_NUMBER_NOT_VERIFIED)
+```
+
+括号里的 `Reason` 是 AWS 定义的固定枚举，逐个对照处理（改完配置不用
+改代码，重试即可）：
+
+- `DESTINATION_PHONE_NUMBER_NOT_VERIFIED`：账号还在沙盒里，目标号码
+  没验证。先在 AWS 控制台（End User Messaging → Sandbox）验证目标
+  号码；要给任意号码发短信就提交出沙盒申请。
+- `MONTHLY_SPEND_LIMIT_REACHED_FOR_TEXT`：当月短信花费到了账号的
+  Spend limit。在控制台（SNS → Text messaging / End User Messaging）
+  调高 Monthly spend limit，或向 AWS 申请提额。
+- `DESTINATION_COUNTRY_BLOCKED` 等其他枚举：按 AWS 文档
+  「Reason codes」逐条对照；常见的是目的国没开通或被账号屏蔽。
+
+验证某条配置是否生效，可以用 AWS CLI 对单个号码干跑（不真发）：
+
+```sh
+aws pinpoint-sms-voice-v2 send-text-message \
+  --region "$AWS_SMS_REGION" \
+  --destination-phone-number "+64…" \
+  --message-body "dry run" --dry-run
+```
 
 ## 部署（#1424）
 
@@ -269,17 +304,49 @@ Worker 抢单列表页通过 `/worker/job-list-events`（SSE）接收「有变�
   也不会高频轮转（#2251）；这个值会留在那个 EventSource 上，它之后的普
   通断线也要 60 秒才重连，回到前台时新建的连接不受影响。抢单列表页切到
   后台会断开 SSE，后台标签页不占连接（#2250）。每个 Web 实例多占数据库
-  1 条连接（LISTEN），扩实例数时把它算进 RDS 连接上限。
+  1 条连接（LISTEN），扩实例数时把它算进 RDS 连接上限。池上限
+  （`PG_POOL_MAX`）与 RDS 连接总容量的核对方法见下面
+  「pg 连接池容量估算（#2463）」。
 - **断线与退出**：LISTEN 断开后每 5 秒重连一次，重连成功给本实例所有
   SSE 连接补发一次变化信号（日志 `[pg-listen] job_opened 断线重连成功，
   补发一次变化信号`）；首连失败记一条 `[pg-listen] job_opened 连接失
-  败，稍后重试：…`，SSE 连接照常保持。实例收到 SIGTERM / SIGINT（ECS 滚
-  动更新）时主动关闭所有 SSE 连接和 LISTEN，浏览器自动重连到别的实例并
-  重新加载列表，不用等 ECS 的 stopTimeout 强杀。
+  败，稍后重试：…`，SSE 连接照常保持。滚动部署 / 缩容时 ECS 先把旧任务
+  从 target group 摘下，ALB 最多等 `deregistration_delay`（60 秒，
+  #2469）就掐断仍开着的 SSE，然后才发 SIGTERM，应用再关掉残留的 SSE
+  和 LISTEN（#2193）——收尾是同步的，远在 Fargate stopTimeout（默认
+  30 秒）到点之前完成。Worker 侧的预期表现：SSE 断开、自动重连到新任
+  务、重连成功补刷新一次列表，不会漏单。
 - **怎么确认生产构建下信号能及时送达**：`npm run smoke:prod`（带
   `DATABASE_URL`）的 `[12/12]` 一步用 Worker 会话连上接口、发一条
   `NOTIFY`，3 秒内读不到 `data: changed` 就失败——多半是 compression 或
   中间层在缓冲输出。
+
+### pg 连接池容量估算（#2463）
+
+Web 和调度进程各自维护一个 pg 连接池，上限由 `PG_POOL_MAX` 配（默认
+10）；每个 Web 实例另有 1 条 LISTEN 连接（独立的 pg Client，不占池），
+调度进程同样 1 条。扩实例数、调池上限或升 RDS 规格之前，按下式核对总
+连接数（`rds-connections-high` 告警的阈值是 max_connections 的 80%）：
+
+```
+web_max_tasks × (PG_POOL_MAX + 1 条 LISTEN)
+  + 调度进程 (PG_POOL_MAX + 1 条 LISTEN)
+  + 同时跑的 oneoff 任务 × 10（oneoff 各建一个默认池）
+  ≤ max_connections × 0.8（告警阈值）
+```
+
+- 数据来源：max_connections 按规格登记在 `infra/monitoring-rds.tf` 的
+  `rds_max_connections`（micro 79、small 191、medium 402；上线后用
+  `SHOW max_connections;` 的实测值回填，见「告警 `rds-connections-high`」）；
+  `web_min_tasks` / `web_max_tasks` 在 `infra/variables.tf`（默认 2 / 4）。
+- 例：micro（阈值 63）跑 4 个 Web 任务、`PG_POOL_MAX` 用默认 10：
+  4 × 11 + 11 = 55，还没超；再赶上跑一个 oneoff 任务（默认池 10）就是
+  65，已超过 63。这时要么把 `PG_POOL_MAX` 调小，要么升 RDS 规格。
+- `PG_CONNECTION_TIMEOUT_MS` 有上限 7000ms（解析时强制，更大直接抛
+  错）：调度进程的连库检查预算是「建连超时 + SELECT 1 的 2 秒
+  （`SCHEDULER_DB_CHECK_TIMEOUT_MS`）」，要留在 ECS 健康检查的 10 秒内；
+  调大它会把这个预算顶爆，健康检查开始随机失败。LISTEN 连接自己的
+  `CONNECT_TIMEOUT_MS` 固定 5000、不跟随这个变量。
 
 ## 回滚（#1424）
 
@@ -405,7 +472,8 @@ npm run scheduler
     退出，下一轮照常跑。#796 起生产短信用 AWS（3 个必填的 `AWS_SMS_*`
     配齐，见「环境变量」），带
     短信的到期规则在短信发送失败（如凭据失效）时会报这一行，进程同样
-    不退出。
+    不退出；各条规则自己的 `… sms failed …: SmsSendError (REASON)`
+    日志见「短信发送失败的 Reason（#2468）」。
   - 退款派发规则的告警单独成行、不以 `[advance]` 开头，行首是
     `refund dispatch failed`、`refund succeeded but record failed`、
     `refund capped`、`refund shortfall record failed`、`refund deferred`、
@@ -1122,9 +1190,11 @@ max_connections 是 PG 默认公式 `LEAST(DBInstanceClassMemory/9531392, 5000)`
 第三方实测）。
 上线后第一件事：连上实例跑 `SHOW max_connections;`，与登记值不同就把
 实测值回填进 `rds_max_connections` 再 apply。
-第一步处理：数一下连接从哪来——Web 每个任务的 pg Pool 默认 10 个连接
-×任务数，加上调度进程与 oneoff 任务的连接，与 max_connections 核对；
-连接确实快耗尽就调小 Pool、缩任务数或升实例规格，升规格要同步登记表。
+第一步处理：数一下连接从哪来——Web 每个任务的 pg Pool 上限
+`PG_POOL_MAX`（默认 10）×任务数，加上调度进程与 oneoff 任务的连接，与
+max_connections 核对（算式见「Worker 抢单列表 SSE」的
+「pg 连接池容量估算」）；连接确实快耗尽就调小 `PG_POOL_MAX`、缩任务数
+或升实例规格，升规格要同步登记表。
 
 ## Stripe 收款配置（#1180）
 

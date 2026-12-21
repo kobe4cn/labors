@@ -16,6 +16,7 @@ import {
   getCurrentUser,
   safeRedirectTo,
 } from "../auth/session.server";
+import { smsFailureLabel } from "../core/sms-failure-label";
 import { isProduction } from "../env.server";
 import { readFormData } from "../form.server";
 import { formResultOf } from "../form-result";
@@ -114,10 +115,11 @@ export async function action({ request }: Route.ActionArgs) {
     } catch (error) {
       // 只把短信发送失败（凭据错 / 限流 / 超时，AwsSmsSender 归一到
       // SmsSendError）转成可理解的结果；挑战已落库、60 秒重发限制不变
-      //（#671 的决定）。日志只打错误名，不打 message 或整个 error 对象；
-      // 其他异常（组装、配置、数据库）照常抛给 handleError 脱敏，不吞成 503。
+      //（#671 的决定）。日志只打错误名和 AWS Reason 枚举，不打 message
+      // 或整个 error 对象；其他异常（组装、配置、数据库）照常抛给
+      // handleError 脱敏，不吞成 503。
       if (error instanceof SmsSendError) {
-        console.error(`login requestCode: ${error.name}`);
+        console.error(`login requestCode: ${smsFailureLabel(error)}`);
         // 开发环境占位凭据发不出短信是常态（#2418）：仍进验证码步骤，
         // 提示用 dev-login-code-cli 取码（先落库再发短信，脚本推过 60 秒
         // 重发限制后重发会覆盖这条挑战）；生产维持 503 停在手机号步骤。

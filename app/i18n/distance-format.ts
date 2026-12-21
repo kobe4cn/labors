@@ -1,7 +1,8 @@
 // 距离展示的公共工具（#1828）：入参是 loader 在服务端取整后的结果
-// （distance-rounding.ts 的 RoundedDistanceKm）——原始浮点不下发客户端：
-// 取货 suburb 公开，精确的「取货到送达」距离能在公开的 suburb 中心点
-// 表里唯一反推出送达 suburb（restricted，ADR 0017）。只引
+// （distance-rounding.ts 的 RoundedDistanceKm）。取整只服务于展示
+//（原始浮点不下发客户端，原始 km 留在服务端）——ADR 0019 起送达
+// suburb / city 在「Worker 浏览开放 Job」时可见，它不再是防反推手段，
+// 只是没有按小数展示距离的需求。只引
 // distance-rounding，不引 job-distance（nz-suburbs 大表不能进客户端
 // bundle，见该文件头注释）。
 import type { Lang } from "./index";

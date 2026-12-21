@@ -370,8 +370,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       ? (await repo.getJobPayment(job.id))?.status === "pending"
       : false;
   // 内容翻译（#807）：标题 / 描述 / 完工说明按阅读者语言取译文，逐个
-  // 串行 await（#806 的决定：getOrCreate 在事务里占着连接调翻译服务，
-  // 并发会占满连接池）。同语言、翻译失败（记 `console.error`）都返回
+  // 串行 await（#806 的决定；#2475 起翻译不再占数据库连接，串行仍保留）。同语言、翻译失败（记 `console.error`）都返回
   // undefined，页面照常显示原文（#28 人的决定）。标题语言沿用描述的
   // 语言：jobs 表的标题没有语言字段（#28 评论的代拍板）。
   const translateContent = getServerContentTranslator();
@@ -380,8 +379,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     lang,
   );
   const translatedDescription = await translateContent(job.description, lang);
+  // 已验收（accepted）也走这段（#2437）：只读完工凭证块沿用译文 /
+  // 原文展示，条件与 acceptance 一致（要求 evidence 存在）。
   const translatedNoteText =
-    assignment?.status === "evidenceSubmitted" &&
+    (assignment?.status === "evidenceSubmitted" ||
+      assignment?.status === "accepted") &&
     assignment.evidence !== undefined
       ? await translateContent(assignment.evidence.note, lang)
       : undefined;
@@ -437,6 +439,28 @@ export async function loader({ request, params }: Route.LoaderArgs) {
           // action 与当前值比对，不一致 409（页面上看到的是哪一轮就按哪
           // 一轮提交，不按新状态直接执行）。
           rejectionCount: assignment.rejections.length,
+        }
+      : null;
+  // 已验收的只读完工凭证（#2437）：acceptance 只在待验收时有值，已验收
+  // 后整块消失；这里另发一份数据给只读块，照片两栏和完工说明沿用验收
+  // 卡的写法（照片 src、定位串行化、拍摄时间都同一口径）。不下发验收卡
+  // 的距离行（ADR 0017：距离只在验收时核对）、Worker 应付与打回表单
+  // 字段——只读块里没有这些操作。不要改 acceptance：它为 null 就表示
+  // 「不出验收和打回表单」。
+  const completionEvidence =
+    assignment?.status === "accepted" && assignment.evidence !== undefined
+      ? {
+          beforePhotoSrcs: beforePhotoRefsOf(assignment).map(
+            (ref) => `/photos/${ref}`,
+          ),
+          checkInLocation: geoFixData(assignment.checkInLocation),
+          evidencePhotoSrcs: assignment.evidence.photoRefs.map(
+            (ref) => `/photos/${ref}`,
+          ),
+          noteText: assignment.evidence.note.text,
+          translatedNoteText,
+          evidenceLocation: geoFixData(assignment.evidence.location),
+          photoCapturedAt: photoCapturedAtData(assignment),
         }
       : null;
   // 打回记录（#1614）：本单全部打回按先后下发——Worker 端只看最新一条，
@@ -914,6 +938,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     approvedVariationCents,
     variationServiceFeeCents,
     acceptance,
+    // 已验收的只读完工凭证（#2437）：null 时整块不渲染。
+    completionEvidence,
     // 打回记录（#1614）：空数组时页面不渲染「打回记录」块。
     rejections,
     myRating,
@@ -1911,6 +1937,104 @@ function AcceptanceDistanceRow({
   return null;
 }
 
+/** 验收卡与已验收只读凭证块（#2437）共用的照片两栏 + 完工说明：照片
+ * src、定位、拍摄时间与说明的口径完全一致。定位核对行（#1901）只在
+ * 验收卡有——只读块不下发距离（ADR 0017），不传两个 distance 就不渲染。
+ * 照片两栏并排（#407）：sm 以上左 Before、右 After，窄屏上下排；栏内
+ * 单列。没有 Check-in 照片时不渲染左栏（进入待验收前都已签到）。 */
+function CompletionEvidencePhotos({
+  lang,
+  beforePhotoSrcs,
+  checkInLocation,
+  checkInDistance,
+  evidencePhotoSrcs,
+  evidenceLocation,
+  evidenceDistance,
+  photoCapturedAt,
+  noteText,
+  translatedNoteText,
+}: {
+  lang: Lang;
+  beforePhotoSrcs: string[];
+  checkInLocation: SerializedGeoFix | undefined;
+  checkInDistance?: AcceptanceDistanceData;
+  evidencePhotoSrcs: string[];
+  evidenceLocation: SerializedGeoFix | undefined;
+  evidenceDistance?: AcceptanceDistanceData;
+  photoCapturedAt: Record<string, string>;
+  noteText: string;
+  translatedNoteText: string | undefined;
+}) {
+  return (
+    <>
+      <div className="grid gap-4 sm:grid-cols-2">
+        {beforePhotoSrcs.length > 0 && (
+          <section
+            aria-label={t(lang, "requester.jobDetail.acceptance.before")}
+          >
+            <h3 className="text-sm font-medium">
+              {t(lang, "requester.jobDetail.acceptance.before")}
+            </h3>
+            <div className="mt-2 flex flex-col gap-2">
+              {beforePhotoSrcs.map((src) => (
+                <PhotoWatermark
+                  key={src}
+                  src={src}
+                  alt={t(lang, "requester.jobDetail.acceptance.before")}
+                  location={toGeoFix(checkInLocation)}
+                  lang={lang}
+                  // 没有定位时对 Requester 显示「未提供定位」（#49 决定 4）。
+                  showNoLocation={true}
+                  capturedAt={toCapturedAt(photoCapturedAt, src)}
+                />
+              ))}
+            </div>
+            {/* 定位核对行（#1901）：没有定位时照片水印已显示
+                「未提供定位」，这一行自己不渲染。 */}
+            {checkInDistance !== undefined && (
+              <AcceptanceDistanceRow lang={lang} check={checkInDistance} />
+            )}
+          </section>
+        )}
+        <section aria-label={t(lang, "requester.jobDetail.acceptance.after")}>
+          <h3 className="text-sm font-medium">
+            {t(lang, "requester.jobDetail.acceptance.after")}
+          </h3>
+          <div className="mt-2 flex flex-col gap-2">
+            {evidencePhotoSrcs.map((src) => (
+              <PhotoWatermark
+                key={src}
+                src={src}
+                alt={t(lang, "requester.jobDetail.acceptance.after")}
+                location={toGeoFix(evidenceLocation)}
+                lang={lang}
+                showNoLocation={true}
+                capturedAt={toCapturedAt(photoCapturedAt, src)}
+              />
+            ))}
+          </div>
+          {evidenceDistance !== undefined && (
+            <AcceptanceDistanceRow lang={lang} check={evidenceDistance} />
+          )}
+        </section>
+      </div>
+      <section>
+        <h3 className="text-sm font-medium">
+          {t(lang, "requester.jobDetail.acceptance.note")}
+        </h3>
+        {/* 完工说明的原文收进 <details>（#807），原文始终可查看（#5）。 */}
+        <div className="mt-1 text-sm">
+          <TranslatedText
+            lang={lang}
+            original={noteText}
+            translated={translatedNoteText}
+          />
+        </div>
+      </section>
+    </>
+  );
+}
+
 export default function RequesterJobDetailPage() {
   const {
     lang,
@@ -1936,6 +2060,7 @@ export default function RequesterJobDetailPage() {
     approvedVariationCents,
     variationServiceFeeCents,
     acceptance,
+    completionEvidence,
     rejections,
     myRating,
     canRate,
@@ -3056,83 +3181,18 @@ export default function RequesterJobDetailPage() {
             {t(lang, "requester.jobDetail.acceptance.title")}
           </h2>
           <div className="mt-3 flex flex-col gap-5">
-            {/* 照片两栏并排（#407）：sm 以上左 Before、右 After，窄屏上下排；
-                栏内单列（after 原来的 sm:grid-cols-2 会叠出两层两列）。
-                没有 Check-in 照片时不渲染左栏（进入待验收前都已签到）。 */}
-            <div className="grid gap-4 sm:grid-cols-2">
-              {acceptance.beforePhotoSrcs.length > 0 && (
-                <section
-                  aria-label={t(lang, "requester.jobDetail.acceptance.before")}
-                >
-                  <h3 className="text-sm font-medium">
-                    {t(lang, "requester.jobDetail.acceptance.before")}
-                  </h3>
-                  <div className="mt-2 flex flex-col gap-2">
-                    {acceptance.beforePhotoSrcs.map((src) => (
-                      <PhotoWatermark
-                        key={src}
-                        src={src}
-                        alt={t(lang, "requester.jobDetail.acceptance.before")}
-                        location={toGeoFix(acceptance.checkInLocation)}
-                        lang={lang}
-                        // 没有定位时对 Requester 显示「未提供定位」（#49 决定 4）。
-                        showNoLocation={true}
-                        capturedAt={toCapturedAt(
-                          acceptance.photoCapturedAt,
-                          src,
-                        )}
-                      />
-                    ))}
-                  </div>
-                  {/* 定位核对行（#1901）：没有定位时照片水印已显示
-                      「未提供定位」，这一行自己不渲染。 */}
-                  <AcceptanceDistanceRow
-                    lang={lang}
-                    check={acceptance.checkInDistance}
-                  />
-                </section>
-              )}
-              <section
-                aria-label={t(lang, "requester.jobDetail.acceptance.after")}
-              >
-                <h3 className="text-sm font-medium">
-                  {t(lang, "requester.jobDetail.acceptance.after")}
-                </h3>
-                <div className="mt-2 flex flex-col gap-2">
-                  {acceptance.evidencePhotoSrcs.map((src) => (
-                    <PhotoWatermark
-                      key={src}
-                      src={src}
-                      alt={t(lang, "requester.jobDetail.acceptance.after")}
-                      location={toGeoFix(acceptance.evidenceLocation)}
-                      lang={lang}
-                      showNoLocation={true}
-                      capturedAt={toCapturedAt(
-                        acceptance.photoCapturedAt,
-                        src,
-                      )}
-                    />
-                  ))}
-                </div>
-                <AcceptanceDistanceRow
-                  lang={lang}
-                  check={acceptance.evidenceDistance}
-                />
-              </section>
-            </div>
-            <section>
-              <h3 className="text-sm font-medium">
-                {t(lang, "requester.jobDetail.acceptance.note")}
-              </h3>
-              {/* 完工说明的原文收进 <details>（#807），原文始终可查看（#5）。 */}
-              <div className="mt-1 text-sm">
-                <TranslatedText
-                  lang={lang}
-                  original={acceptance.noteText}
-                  translated={acceptance.translatedNoteText}
-                />
-              </div>
-            </section>
+            <CompletionEvidencePhotos
+              lang={lang}
+              beforePhotoSrcs={acceptance.beforePhotoSrcs}
+              checkInLocation={acceptance.checkInLocation}
+              checkInDistance={acceptance.checkInDistance}
+              evidencePhotoSrcs={acceptance.evidencePhotoSrcs}
+              evidenceLocation={acceptance.evidenceLocation}
+              evidenceDistance={acceptance.evidenceDistance}
+              photoCapturedAt={acceptance.photoCapturedAt}
+              noteText={acceptance.noteText}
+              translatedNoteText={acceptance.translatedNoteText}
+            />
             {/* primary 不用 accent：accent 只给 Worker 抢单（MASTER.md 第 4 节）。 */}
             <div className="flex flex-wrap items-center gap-3">
               <Button
@@ -3254,6 +3314,29 @@ export default function RequesterJobDetailPage() {
               </span>
             </p>
           </ConfirmDialog>
+        </Card>
+      )}
+      {/* 已验收的只读完工凭证（#2437）：放在验收区的位置——验收区已随
+          acceptance 为 null 消失，这里只剩照片两栏与完工说明，没有确认
+          验收、打回等任何操作。质保、返修等后续阶段 Assignment 一直是
+          accepted，这个块始终显示。 */}
+      {completionEvidence !== null && (
+        <Card>
+          <h2 className="text-base font-semibold">
+            {t(lang, "requester.jobDetail.completionEvidence.title")}
+          </h2>
+          <div className="mt-3 flex flex-col gap-5">
+            <CompletionEvidencePhotos
+              lang={lang}
+              beforePhotoSrcs={completionEvidence.beforePhotoSrcs}
+              checkInLocation={completionEvidence.checkInLocation}
+              evidencePhotoSrcs={completionEvidence.evidencePhotoSrcs}
+              evidenceLocation={completionEvidence.evidenceLocation}
+              photoCapturedAt={completionEvidence.photoCapturedAt}
+              noteText={completionEvidence.noteText}
+              translatedNoteText={completionEvidence.translatedNoteText}
+            />
+          </div>
         </Card>
       )}
       {/* 打回记录（#1614）：Requester 自己打回过的每一次都在这里，内容和

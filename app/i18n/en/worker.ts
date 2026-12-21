@@ -34,6 +34,10 @@ export default {
   // 估算。{distance} 是同语言 formatDistanceKm 的结果（带「~」或「<1」）。
   "worker.jobs.distanceToPickup": "to pickup",
   "worker.jobs.pickupToDropoff": "Pickup to drop-off {distance}",
+  // 卡片第二行的取货 / 送达区域标签（#2429，ADR 0019）：{area} 是
+  // 「suburb, city」（t 不支持插值，渲染时 split/join）。
+  "worker.jobs.pickupArea": "Pickup: {area}",
+  "worker.jobs.dropoffArea": "Drop-off: {area}",
   // 列表的排序切换（#1829）：当前项带 aria-current，label 是切换条的
   // 可访问名（nav aria-label）。
   "worker.jobs.sort.label": "Sort",

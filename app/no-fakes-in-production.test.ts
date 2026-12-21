@@ -6,22 +6,12 @@ import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join, posix, relative, sep } from "node:path";
 import { describe, expect, it } from "vitest";
+import { DYNAMIC_IMPORT, EXPORT_ALL, EXPORT_FROM, IMPORT_FROM, SIDE_EFFECT_IMPORT } from "./import-specifiers";
 import { stripComments } from "./ui/raw-colors";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
 const appDir = new URL("./", import.meta.url);
 const scriptsDir = new URL("../scripts/", import.meta.url);
-
-// 引用形式有 5 类（import 常是多行写法，{ 和 from 不在同一行，不能按行 grep，
-// 必须在整份源码上匹配）：import [type] {…} / * as x / 默认名 [,{…}] from "…"、
-// 无绑定的副作用 import "…"、export [type] {…} from "…"、export * from "…"、
-// 动态 import("…")。
-const IMPORT_FROM =
-  /\bimport\s*(?:type\b\s*)?(?:([\w$]+)\s*,\s*)?(?:\{([^}]*)\}|\*\s*as\s+([\w$]+)|([\w$]+))\s*from\s*["']([^"']+)["']/g;
-const SIDE_EFFECT_IMPORT = /\bimport\s*["']([^"']+)["']/g;
-const EXPORT_FROM = /\bexport\s*(?:type\b\s*)?\{([^}]*)\}\s*from\s*["']([^"']+)["']/g;
-const EXPORT_ALL = /\bexport\s*(?:type\b\s*)?\*\s*(?:as\s+[\w$]+\s*)?from\s*["']([^"']+)["']/g;
-const DYNAMIC_IMPORT = /\bimport\s*\(\s*["'`]([^"'`$]+)["'`]\s*\)/g;
 
 export type FakesImport = { file: string; statement: string; names: string[] };
 

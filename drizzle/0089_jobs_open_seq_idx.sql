@@ -1,0 +1,1 @@
+CREATE INDEX "jobs_open_seq_idx" ON "jobs" USING btree ("seq") WHERE status = 'open';

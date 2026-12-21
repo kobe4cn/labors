@@ -23,6 +23,7 @@ import { DEFAULT_TIER_RULES } from "../core/tier";
 import {
   catchThrown,
   resetWorkerRouteState,
+  saveWorkerProfileFixture,
   seedClaimedAssignment,
   seedOpenJob,
   snapshotOfPreset,
@@ -149,10 +150,14 @@ describe("/worker/jobs loader：可抢列表", () => {
     expect("addressPostcode" in row).toBe(false);
   });
 
-  // #1828：行带大约距离（原始 km，suburb 中心点估算，取整在渲染层）。
-  // 普通单只有 distanceKm；送货单按取货点算并带 pickupToDropoffKm、
-  // isDelivery true；行里不下发送达地址字段（restricted，#473）。
-  it("Worker 登录：普通单行带 distanceKm 与 isDelivery false；送货单行另有 pickupToDropoffKm，行里没有送达地址字段（#1828）", async () => {
+  // #1828 + #2429（ADR 0019）：行带大约距离（原始 km，suburb 中心点估算，
+  // 服务端取整——取整只为展示，原始浮点不再是防反推的设计依据，但仍是
+  // 内部估算值，不随行下发）。普通单只有 distanceKm；送货单按取货点算
+  // 并带 pickupToDropoffKm、isDelivery true。命令层按 ADR 0019 已在行
+  // Job 里带送达 suburb / city，本页的行逐字段列（conventions：不整体
+  // 下发 Job）：送货行带这两个区域字段，街道门牌、邮编、Pickup
+  // Reference 仍是 restricted，不进行数据。页面请求与 .data 请求同价。
+  it("Worker 登录：普通单行带 distanceKm 与 isDelivery false；送货单行另有 pickupToDropoffKm 与送达 suburb / city，行里没有送达街道、邮编与取货凭证（#1828、#2429）", async () => {
     const { loader, commitLogin } = await loadJobs();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     // 两张单都取货 Mt Wellington（seedOpenJob 默认地址）：普通单 +
@@ -178,53 +183,151 @@ describe("/worker/jobs loader：可抢列表", () => {
     );
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
+    // 页面请求与 .data 请求同价（照 #510 防泄露回归对两个 URL 循环）。
+    for (const query of ["", ".data"]) {
+      const result = (await loader(
+        jobsLoaderArgs({ Cookie: cookie }, query),
+      )) as {
+        rows: Array<Record<string, unknown>>;
+      };
+
+      // 先确认两行都在且唯一，再做否定断言。
+      expect(result.rows).toHaveLength(2);
+      const normalRows = result.rows.filter((r) => r.id === normal.id);
+      const deliveryRows = result.rows.filter((r) => r.id === delivery.id);
+      expect(normalRows).toHaveLength(1);
+      expect(deliveryRows).toHaveLength(1);
+      const normalRow = normalRows[0];
+      const deliveryRow = deliveryRows[0];
+
+      const otahuhu = lookupSuburb("Ōtāhuhu", "Auckland")!;
+      const mtWellington = lookupSuburb("Mt Wellington", "Auckland")!;
+      const ponsonby = lookupSuburb("Ponsonby", "Auckland")!;
+      // 普通单：isDelivery false，只有 distanceKm——服务端已取整（取整
+      // 只为展示：ADR 0019 起送达 suburb / city 对浏览开放 Job 的 Worker
+      // 可见，原始浮点不再有防反推的必要，但原始 km 仍留在服务端）。
+      expect(normalRow.isDelivery).toBe(false);
+      expect(normalRow.distanceKm).toBe(
+        roundDistanceKm(haversineKm(otahuhu, mtWellington)),
+      );
+      expect(Number.isInteger(normalRow.distanceKm)).toBe(true);
+      expect(normalRow.pickupToDropoffKm).toBe(null);
+      // 送达区域（#2429，ADR 0019）：只有送货单带，普通单两项是 null
+      //（两个键都写，不省略——行的键集合与送货单一致）。
+      expect(normalRow.dropoffSuburb).toBe(null);
+      expect(normalRow.dropoffCity).toBe(null);
+      // 送货单：距离按取货点（与可见性同一个点）算，另带取货到送达估算。
+      expect(deliveryRow.isDelivery).toBe(true);
+      expect(deliveryRow.distanceKm).toBe(
+        roundDistanceKm(haversineKm(otahuhu, mtWellington)),
+      );
+      // 取货到送达：只下发整公里（11），不下发 11.309… 这样的原始浮点。
+      expect(deliveryRow.pickupToDropoffKm).toBe(
+        roundDistanceKm(haversineKm(mtWellington, ponsonby)),
+      );
+      expect(Number.isInteger(deliveryRow.pickupToDropoffKm)).toBe(true);
+      expect(JSON.stringify(result.rows)).not.toContain(
+        String(haversineKm(mtWellington, ponsonby)),
+      );
+      // 送达区域（#2429，ADR 0019）：送货行带放开的两个区域字段。
+      expect(deliveryRow.dropoffSuburb).toBe("Ponsonby");
+      expect(deliveryRow.dropoffCity).toBe("Auckland");
+      expect(Object.keys(deliveryRow)).toEqual(
+        expect.arrayContaining(["dropoffSuburb", "dropoffCity"]),
+      );
+      // 否定断言：街道门牌、邮编与取货凭证仍是 restricted，不进行数据
+      //（restricted 字段不下发；区域字段的放开见 ADR 0019）。
+      const rowsText = JSON.stringify(result.rows);
+      expect(rowsText).not.toContain("128 Ponsonby Road");
+      expect(rowsText).not.toContain("1011");
+      expect(rowsText).not.toContain("PM-48213");
+      expect(Object.keys(deliveryRow)).toEqual(
+        expect.not.arrayContaining([
+          "pickupReference",
+          "dropoffStreet",
+          "dropoffPostcode",
+        ]),
+      );
+    }
+  });
+
+  // #2453：行带取货 suburb 中心点（地图 / 「使用当前位置」打底）。坐标
+  // 一律来自 suburb 中心点大表（ADR 0009），不是 Job 存的门牌坐标
+  //（ADR 0017：Grab 前不下发精确坐标）——种子的门牌坐标与中心点不同，
+  // 断言行里的值等于中心点、整个 rows 里不出现门牌坐标。只有开放单行带
+  // 这个键：loader 顶层返回与不在列表里的非 open 单都没有。
+  it("Worker 登录：开放单行带取货 suburb 中心点 pickupCenter，等于 suburb 中心点、不含门牌坐标（#2453）", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const coords = { addressLat: -36.864, addressLng: 174.774 };
+    const center = lookupSuburb("Mt Wellington", "Auckland")!;
+    // 夹具自检：门牌坐标与 suburb 中心点不同，否则下面的断言锁不住
+    //「下发的是中心点、不是门牌坐标」。
+    expect(coords.addressLat).not.toBe(center.lat);
+    expect(coords.addressLng).not.toBe(center.lng);
+    const job = await seedOpenJob(workerRouteState.repo!, undefined, {
+      coords,
+    });
+    // 非 open 单（#581 的待付款单，同带门牌坐标）不进列表：中心点只在
+    // 开放单行。
+    await seedOpenJob(workerRouteState.repo!, undefined, {
+      slot: 1,
+      status: "pendingPayment",
+      coords,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
     const result = (await loader(jobsLoaderArgs({ Cookie: cookie }))) as {
       rows: Array<Record<string, unknown>>;
     };
 
-    // 先确认两行都在且唯一，再做否定断言。
-    expect(result.rows).toHaveLength(2);
-    const normalRows = result.rows.filter((r) => r.id === normal.id);
-    const deliveryRows = result.rows.filter((r) => r.id === delivery.id);
-    expect(normalRows).toHaveLength(1);
-    expect(deliveryRows).toHaveLength(1);
-    const normalRow = normalRows[0];
-    const deliveryRow = deliveryRows[0];
-
-    const otahuhu = lookupSuburb("Ōtāhuhu", "Auckland")!;
-    const mtWellington = lookupSuburb("Mt Wellington", "Auckland")!;
-    const ponsonby = lookupSuburb("Ponsonby", "Auckland")!;
-    // 普通单：isDelivery false，只有 distanceKm——服务端已取整（原始浮点
-    // 能在公开的 suburb 中心点表里反推送达 suburb，不能下发）。
-    expect(normalRow.isDelivery).toBe(false);
-    expect(normalRow.distanceKm).toBe(
-      roundDistanceKm(haversineKm(otahuhu, mtWellington)),
-    );
-    expect(Number.isInteger(normalRow.distanceKm)).toBe(true);
-    expect(normalRow.pickupToDropoffKm).toBe(null);
-    // 送货单：距离按取货点（与可见性同一个点）算，另带取货到送达估算。
-    expect(deliveryRow.isDelivery).toBe(true);
-    expect(deliveryRow.distanceKm).toBe(
-      roundDistanceKm(haversineKm(otahuhu, mtWellington)),
-    );
-    // 取货到送达：只下发整公里（11），不下发 11.309… 这样的原始浮点。
-    expect(deliveryRow.pickupToDropoffKm).toBe(
-      roundDistanceKm(haversineKm(mtWellington, ponsonby)),
-    );
-    expect(Number.isInteger(deliveryRow.pickupToDropoffKm)).toBe(true);
-    expect(JSON.stringify(result.rows)).not.toContain(
-      String(haversineKm(mtWellington, ponsonby)),
-    );
-    // 否定断言：送达地址与取货凭证不进行数据（restricted 字段不下发）。
+    // 先确认这一行存在且唯一，再做否定断言（#1101）。
+    expect(result.rows).toHaveLength(1);
+    const row = result.rows[0]!;
+    expect(row.id).toBe(job.id);
+    expect(row.pickupCenter).toEqual(center);
+    expect(Object.keys(row.pickupCenter as object).sort()).toEqual([
+      "lat",
+      "lng",
+    ]);
+    // 只出现在开放单行：loader 顶层返回没有这个键。
+    expect("pickupCenter" in result).toBe(false);
+    // 门牌坐标（restricted，ADR 0017）不进 loader 数据：序列化后的
+    // rows 里两个值都不出现。
     const rowsText = JSON.stringify(result.rows);
-    expect(rowsText).not.toContain("Ponsonby");
-    expect(rowsText).not.toContain("PM-48213");
-    expect(Object.keys(deliveryRow)).toEqual(
-      expect.not.arrayContaining([
-        "dropoffSuburb",
-        "dropoffCity",
-        "pickupReference",
-      ]),
+    expect(rowsText).not.toContain(String(coords.addressLat));
+    expect(rowsText).not.toContain(String(coords.addressLng));
+  });
+
+  // #2453 的缺键分支只是兜底：suburb 查不到中心点的单在可见性判定
+  //（isJobVisibleToWorker，ADR 0009「任一 suburb 查不到都不可见」）就
+  // 被滤掉了，列表里根本不会出现没有中心点的行——这里锁的是这条前提，
+  // 查不到的 Job 对所有 Worker 不可见，列表里的行都带 pickupCenter。
+  it("取货 suburb 查不到中心点的单不进列表：可见性先滤掉，出现的行都带 pickupCenter（#2453）", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const visible = await seedOpenJob(workerRouteState.repo!);
+    // Takanini 属 Auckland，city 给 Christchurch 对不上大区（nz-suburbs
+    // 宁可少展示）：可见性判定查不到中心点。
+    const hidden = await seedOpenJob(workerRouteState.repo!, undefined, {
+      slot: 1,
+    });
+    await workerRouteState.repo!.updateJob({
+      ...hidden,
+      addressSuburb: "Takanini",
+      addressCity: "Christchurch",
+    });
+    expect(lookupSuburb("Takanini", "Christchurch")).toBeUndefined();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(jobsLoaderArgs({ Cookie: cookie }))) as {
+      rows: Array<Record<string, unknown>>;
+    };
+
+    expect(result.rows).toHaveLength(1);
+    expect(result.rows[0]!.id).toBe(visible.id);
+    expect(result.rows[0]!.pickupCenter).toEqual(
+      lookupSuburb("Mt Wellington", "Auckland"),
     );
   });
 
@@ -839,7 +942,11 @@ describe("/worker/jobs loader：资料未填全（#1535）", () => {
 
     const result = (await loader(
       jobsLoaderArgs({ Cookie: cookie }),
-    )) as { profileIncomplete: boolean; homeArea: unknown };
+    )) as {
+      profileIncomplete: boolean;
+      homeArea: unknown;
+      homeCenter: unknown;
+    };
 
     expect(result.profileIncomplete).toBe(false);
     // 距离说明（#2426）的常驻区域：种子资料常驻 Ōtāhuhu / Auckland。
@@ -847,9 +954,16 @@ describe("/worker/jobs loader：资料未填全（#1535）", () => {
       suburb: "Ōtāhuhu",
       city: "Auckland",
     });
+    // 常驻区域中心点（#2453）：等于 suburb 中心点大表里的值，只有
+    // lat / lng 两个键。
+    expect(result.homeCenter).toEqual(lookupSuburb("Ōtāhuhu", "Auckland"));
+    expect(Object.keys(result.homeCenter as object).sort()).toEqual([
+      "lat",
+      "lng",
+    ]);
   });
 
-  it("没存过资料：profileIncomplete true，homeArea null（#2426）", async () => {
+  it("没存过资料：profileIncomplete true，homeArea null（#2426），homeCenter 也 null（#2453）", async () => {
     const { loader, commitLogin } = await loadJobs();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     await seedOtherWorker();
@@ -857,10 +971,71 @@ describe("/worker/jobs loader：资料未填全（#1535）", () => {
 
     const result = (await loader(
       jobsLoaderArgs({ Cookie: cookie }),
-    )) as { profileIncomplete: boolean; homeArea: unknown };
+    )) as { profileIncomplete: boolean; homeArea: unknown; homeCenter: unknown };
 
     expect(result.profileIncomplete).toBe(true);
     expect(result.homeArea).toBeNull();
+    expect(result.homeCenter).toBeNull();
+  });
+
+  // #2453：资料存了但常驻 suburb 是空白：homeArea 与 homeCenter 都是 null
+  //（不拿空 suburb 去查中心点）。
+  it("常驻 suburb 为空白：homeArea null，homeCenter null（#2453）", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await workerRouteState.repo!.createUser({
+      id: "worker-6",
+      phone: "+64210000016",
+      role: "worker",
+    });
+    await saveWorkerProfileFixture(workerRouteState.repo!, "worker-6", {
+      suburb: "  ",
+      city: "Auckland",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-6");
+
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as { homeArea: unknown; homeCenter: unknown };
+
+    expect(result.homeArea).toBeNull();
+    expect(result.homeCenter).toBeNull();
+  });
+
+  // #2453：资料里的 suburb 查不到中心点（表外地名，这里 city 对不上大区）
+  // 时 homeCenter 也是 null——homeArea 仍带原值（说明文案要用），列表为空
+  //（常驻 suburb 查不到中心点时任何单都不可见，ADR 0009）。
+  it("常驻 suburb 查不到中心点：homeCenter null，homeArea 仍带原值（#2453）", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    expect(lookupSuburb("Takanini", "Christchurch")).toBeUndefined();
+    await workerRouteState.repo!.createUser({
+      id: "worker-5",
+      phone: "+64210000015",
+      role: "worker",
+    });
+    await saveWorkerProfileFixture(workerRouteState.repo!, "worker-5", {
+      suburb: "Takanini",
+      city: "Christchurch",
+    });
+    // 有一张 Mt Wellington 的开放单，但常驻 suburb 查不到中心点：不可见。
+    await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-5");
+
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as {
+      rows: Array<Record<string, unknown>>;
+      homeArea: unknown;
+      homeCenter: unknown;
+    };
+
+    expect(result.rows).toHaveLength(0);
+    expect(result.homeArea).toEqual({
+      suburb: "Takanini",
+      city: "Christchurch",
+    });
+    expect(result.homeCenter).toBeNull();
   });
 
   it("Category 一个都没勾（categoryIds 空数组）：profileIncomplete true", async () => {
