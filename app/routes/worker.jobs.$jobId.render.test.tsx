@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import WorkerLayout from "./worker";
 import WorkerJobDetailPage from "./worker.jobs.$jobId";
+import type { RoundedDistanceKm } from "../core/distance-rounding";
 import { headingTagsByName } from "../test/markup";
 import type { GrabRejectedCode } from "../core/marketplace";
 import type { Lang } from "../i18n";
@@ -35,6 +36,11 @@ const DETAIL = {
   addressSuburb: "Mount Eden",
   addressCity: "Auckland",
   warrantyDays: 7 as number | null,
+  // 到取货点的大约距离（#2426，loader 已取整）：查不到中心点是 null，
+  // 页面整段不渲染；isDelivery 决定文案写不写「到取货点」（与列表
+  // 卡片同一口径）。
+  distanceKm: null as RoundedDistanceKm | null,
+  isDelivery: false,
   // Requester 评分（#593）：loader 总会下发 { average, count }。
   requesterRating: { average: null as number | null, count: 0 },
   // Organization 名称（#748）：loader 总会下发，个人 Requester 的单是 null。
@@ -153,6 +159,49 @@ describe("/worker/jobs/:jobId 渲染（en）", () => {
     const none = renderDetail({ ...DETAIL, warrantyDays: 0 });
     expect(none).toContain("No warranty");
     expect(none).not.toContain("7 days");
+  });
+
+  // #2426：到取货点的大约距离在地点行下方，与列表卡片同一口径；
+  // 查不到中心点（null）整段不渲染。
+  it("distanceKm 有值：地点行下方一行「~3 km」，恰好一次；null 整段不渲染（#2426）", () => {
+    const html = renderDetail({ ...DETAIL, distanceKm: 3 });
+
+    // 先断言存在且唯一，再看位置：地点行之后、质保行之前。
+    expect(html.match(/~3 km/g)).toHaveLength(1);
+    const locationAt = html.indexOf("Mount Eden, Auckland");
+    const distanceAt = html.indexOf("~3 km");
+    const warrantyAt = html.indexOf("Warranty");
+    expect(locationAt).toBeGreaterThan(-1);
+    expect(distanceAt).toBeGreaterThan(locationAt);
+    expect(distanceAt).toBeLessThan(warrantyAt);
+
+    // null（查不到中心点 / 没有常驻资料）：整段不渲染。
+    const none = renderDetail(DETAIL);
+    expect(none).toContain("Mount Eden, Auckland");
+    expect(none).not.toContain('data-testid="job-distance"');
+    expect(none).not.toContain("~3 km");
+  });
+
+  it("送货单（isDelivery）：距离写明 to pickup（#2426，与列表卡片同一口径）", () => {
+    const html = renderDetail({ ...DETAIL, distanceKm: 3, isDelivery: true });
+
+    expect(html.match(/~3 km to pickup/g)).toHaveLength(1);
+    // 普通单不带「到取货点」。
+    const plain = renderDetail({ ...DETAIL, distanceKm: 3 });
+    expect(plain.match(/~3 km/g)).toHaveLength(1);
+    expect(plain).not.toContain("to pickup");
+  });
+
+  it("zh-CN：普通单「约 3 km」，送货单「约 3 km 到取货点」（#2426）", () => {
+    const plain = renderDetail({ ...DETAIL, distanceKm: 3 }, "zh-CN");
+    expect(plain.match(/约 3 km/g)).toHaveLength(1);
+    expect(plain).not.toContain("到取货点");
+
+    const delivery = renderDetail(
+      { ...DETAIL, distanceKm: 3, isDelivery: true },
+      "zh-CN",
+    );
+    expect(delivery.match(/约 3 km 到取货点/g)).toHaveLength(1);
   });
 
   it("所需 Credential（#501）：列表非空时显示标题并逐项列出名称；不要求的单整块不显示", () => {

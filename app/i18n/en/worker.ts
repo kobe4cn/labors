@@ -39,6 +39,14 @@ export default {
   "worker.jobs.sort.label": "Sort",
   "worker.jobs.sort.start": "Start time",
   "worker.jobs.sort.distance": "Distance",
+  // 距离说明（#2426）：排序切换上方一行注明估算口径，{area} 填当前常驻
+  // 区域（「suburb, city」；t 不支持插值，渲染时 split/join）。没有常驻
+  // 区域（没有 Worker 资料）时列表必为空、排序条不渲染，noHomeArea 并进
+  // 资料未填全的 hint（复用 hint 里现成的 /worker/me 链接，不另放一个）。
+  "worker.jobs.distanceNote":
+    "Distances are estimated from your home area: {area}",
+  "worker.jobs.distanceNote.noHomeArea":
+    "Add your home address to see estimated distances.",
   // 工单详情（#235）：「抢单」是全站唯一的 accent 按钮
   "worker.jobDetail.metaTitle": "Job details · Labors",
   "worker.jobDetail.youReceive": "You receive",

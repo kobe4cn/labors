@@ -33,6 +33,9 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.jobs.sort.label": "排序",
   "worker.jobs.sort.start": "按开始时间",
   "worker.jobs.sort.distance": "按距离",
+  // 距离说明（#2426），键与 en/worker.ts 一一对应。
+  "worker.jobs.distanceNote": "距离按你的常驻地址估算：{area}",
+  "worker.jobs.distanceNote.noHomeArea": "填写常驻地址后才能估算距离。",
   // 工单详情（#235）：「抢单」是全站唯一的 accent 按钮
   "worker.jobDetail.metaTitle": "工单详情 · Labors",
   "worker.jobDetail.youReceive": "到手金额",

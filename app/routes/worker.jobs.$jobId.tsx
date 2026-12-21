@@ -47,6 +47,10 @@ import {
 import { t, type Lang, type MessageKey } from "../i18n";
 import { formatTimeWindow } from "../i18n/datetime";
 import { formatRating } from "../i18n/rating-format";
+// 距离文案（#2426）：只引 distance-format / distance-rounding，不引
+// job-distance（nz-suburbs 大表由 loader 动态 import，不进客户端 bundle）。
+import { formatDistanceKm } from "../i18n/distance-format";
+import { roundDistanceKm } from "../core/distance-rounding";
 import { getLang } from "../i18n/lang.server";
 import { getServerContentTranslator } from "../translate/translator.server";
 import { TranslatedText } from "../ui/translated-text";
@@ -149,12 +153,17 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // operator.credentials.tsx），查不到的类型回落显示 id。只带类型 id 和
   // 名称，不带 Worker 的执照号、证件照片之类信息。
   const repository = getServerRepository();
-  const credentialTypes = await repository.listCredentialTypes();
   // Organization 名称（#748，ADR 0007）：Organization 单的 requesterId 就是
   // orgId，查到就下发 name（不显示发布的 Member）；个人 Requester 查不到
   // Organization，下发 null。只下发 name，nzbn / gstNumber 不进 loader
   // 数据。直接读 Organization 不违反 conventions 的「不直接读 Job」。
-  const organization = await repository.getOrganization(job.requesterId);
+  // Worker 常驻资料（#2426）：算到取货点距离用，固定多查 1 次（按 userId
+  // 取一行，不随数据量增长），三条互不依赖的查询并行走。
+  const [credentialTypes, organization, profile] = await Promise.all([
+    repository.listCredentialTypes(),
+    repository.getOrganization(job.requesterId),
+    repository.getWorkerProfile(user.id),
+  ]);
   // Job 发布照片（#2268，#1492 拆 5/6）：详情页的可见口径
   //（visibleJobAndAssignment）比照片宽（缺 Credential、Favorite
   // 专属期等的 Worker 打得开详情，#1492 评论 Q1–Q3），照片按
@@ -197,6 +206,15 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     lang,
   );
   const translatedDescription = await translateContent(job.description, lang);
+  // 到取货点的大约距离（#2426）：与列表卡片同一口径（ADR 0009 / ADR
+  // 0017，suburb 中心点估算），loader 在服务端取整后才下发，原始浮点
+  // 不进 loader 数据。本模块带 nz-suburbs 大表，只能动态 import（照列表
+  // loader 的写法）。getJob 返回的是裁剪后的 Job，只用 toJobKm（取货
+  // suburb 公开，送达 suburb 不参与）；查不到中心点（含没有常驻资料）
+  // 是 null，页面整段不渲染。常驻地址是位置隐私数据：只算给查看者
+  // 本人，不写日志。
+  const { jobDistancesKm } = await import("../core/job-distance");
+  const { toJobKm } = jobDistancesKm(profile, job);
   // 字段逐个列（conventions：不整体下发 Job）；时间窗口在服务端格式化。
   // 质保天数来自发布时的 Category 快照（#329）：没有快照的旧 Job 下发
   // null（页面显示「无质保」），N = 0 原样下发、同样显示「无质保」。
@@ -217,6 +235,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     addressSuburb: job.addressSuburb ?? null,
     addressCity: job.addressCity ?? null,
     warrantyDays: job.category?.warrantyDays ?? null,
+    // 到取货点的大约距离（#2426，已取整）：与列表卡片同一口径；文案在
+    // 渲染时做，送货单写明「到取货点」（isDelivery）。
+    distanceKm: toJobKm === undefined ? null : roundDistanceKm(toJobKm),
+    isDelivery: job.category?.categoryId === "delivery",
     // 货物尺寸和重量（#689）：公开字段（JOB_FIELD_ACCESS），Worker 靠它们
     // 判断能不能拉；Pickup Reference 与送达地址是 restricted，jobViewFor
     // 已裁掉，这里也不逐个下发。
@@ -354,6 +376,8 @@ export default function WorkerJobDetailPage() {
     addressSuburb,
     addressCity,
     warrantyDays,
+    distanceKm,
+    isDelivery,
     cargoSize,
     cargoWeightKg,
     requesterRating,
@@ -432,6 +456,25 @@ export default function WorkerJobDetailPage() {
         {location && (
           <p className="mt-1 text-sm text-muted-foreground">
             <span className="text-foreground">{location}</span>
+          </p>
+        )}
+        {/* 到取货点的大约距离（#2426）：与列表卡片同一口径——送货单写明
+            「到取货点」（距离按取货点算），别的单只显示距离；查不到中心
+            点（含没有常驻资料，null）整段不渲染。loader 已取整（原始
+            浮点不下发，ADR 0017），nowrap 防止数字与单位断行。 */}
+        {distanceKm !== null && (
+          <p className="mt-1 text-sm text-muted-foreground">
+            <span
+              data-testid="job-distance"
+              className="whitespace-nowrap tabular-nums"
+            >
+              {isDelivery
+                ? `${formatDistanceKm(lang, distanceKm)} ${t(
+                    lang,
+                    "worker.jobs.distanceToPickup",
+                  )}`
+                : formatDistanceKm(lang, distanceKm)}
+            </span>
           </p>
         )}
         {/* 质保期（#329）：抢单前就能看到该 Category 的质保天数；
