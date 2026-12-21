@@ -29,6 +29,8 @@ export function newJobPushRule(deps: {
   repo: Repository;
   notifier: Notifier;
   clock: Clock;
+  /** 短信白名单的谓词（#2471），可省；原样透传 pushNewJob。 */
+  smsAllows?: (phone: string) => boolean;
 }): (now: Date) => Promise<void> {
   return async (now: Date) => {
     const due = (await deps.repo.listJobs()).filter(

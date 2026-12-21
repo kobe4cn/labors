@@ -65,6 +65,8 @@ export function openPhasePushRule(deps: {
   clock: Clock;
   /** 跨过边界的 Job 在推送完成后的信号回调（#1231），可省（测试纯推送）。 */
   onPhaseAdvanced?: (jobId: string) => Promise<void>;
+  /** 短信白名单的谓词（#2471），可省；原样透传 pushNewJob。 */
+  smsAllows?: (phone: string) => boolean;
 }): (now: Date) => Promise<void> {
   return async (now: Date) => {
     // 在 exclusive("advance") 锁里、saveSystemState 之前执行：读到的

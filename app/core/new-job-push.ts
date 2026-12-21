@@ -18,7 +18,13 @@
 // 生效中的 Ban：任何开放阶段都不发（GLOSSARY「Ban」，与 Grab、
 // Auto-Grab Rule、开放阶段候选人的口径一致，#747 / #2215）。Ban 期间
 // 推过的 Job 已占推送名额（写了 newJobPushedAt），解除或到期后不补推
-// 那张单，只有之后的新单恢复推送。选人条件集中在
+// 那张单，只有之后的新单恢复推送。#2471 再按短信白名单整条跳过名单外
+// 的 Worker（可选 deps.smsAllows，marketplace.server.ts 用
+// smsAllowlistFromEnv 组装；core 不依赖 sms 适配器层，只收谓词）：放在
+// 抢推送名额之前——不写推送记录、不占当日上限、也不发站内
+// newJobAvailable（SmsNotifier 包着站内渠道，不跳过会每轮重复推）。
+// 名单只配在开发和验收环境（生产配了由启动判定拒绝），不传谓词时行为
+// 完全不变、也不查号码。选人条件集中在
 // shouldPush，后续的过滤直接加在那里。
 //
 // 本模块静态 import worker-visibility（连带 nz-suburbs 约 234KB 数据表）：
@@ -125,7 +131,13 @@ async function shouldPush(
  * 挡住——他们差集判定为「已有资格」）。
  */
 export async function pushNewJob(
-  deps: { repo: Repository; notifier: Notifier; clock: Clock },
+  deps: {
+    repo: Repository;
+    notifier: Notifier;
+    clock: Clock;
+    /** 短信白名单的谓词（#2471），可省；号码按 User.phone 的 E.164 原值传入。 */
+    smsAllows?: (phone: string) => boolean;
+  },
   job: Job,
   opts?: { newlyOpenSince?: Date },
 ): Promise<number> {
@@ -140,6 +152,16 @@ export async function pushNewJob(
     // 错，由规则下轮重试，与 listWorkerProfiles 的处理一致。
     deps.repo.listWorkersWithBan(deps.clock.now()),
   ]);
+  // 白名单按号码过滤（#2471）：号码在 users 表上，WorkerProfile 没有
+  // phone，循环里拿不到——整轮一次批量查（getUsersByIds），查库次数不
+  // 随 Worker 数增长；没配名单时不查库。
+  const smsAllows = deps.smsAllows;
+  const usersById =
+    smsAllows === undefined
+      ? undefined
+      : await deps.repo.getUsersByIds(
+          profiles.map((profile) => profile.userId),
+        );
   const markByWorker = new Map(
     marks.map((mark) => [mark.workerId, mark.kind] as const),
   );
@@ -183,6 +205,13 @@ export async function pushNewJob(
           new Date(newlyOpenSince.getTime() - 1),
         );
         if (alreadyOpen) continue;
+      }
+      // 名单外整条跳过（#2471）：放在 newlyOpenSince 判定之后、抢名额
+      // 之前——不写推送记录（claimJobPush）、不占当日上限、不发站内
+      // newJobAvailable。查不到用户按名单外处理。
+      if (smsAllows !== undefined && usersById !== undefined) {
+        const user = usersById.get(profile.userId);
+        if (user === undefined || !smsAllows(user.phone)) continue;
       }
       const claimed = await deps.repo.claimJobPush({
         jobId: job.id,

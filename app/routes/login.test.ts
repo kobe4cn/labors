@@ -404,6 +404,55 @@ describe("/login action：开发环境发码短信失败仍进验证码步骤（
     expect(logged).not.toContain(message);
   });
 
+  it("SmsNotAllowlistedError（#2471）：名单外号码请求验证码按「未发送」走同一开发分支——200 + step code + notice sms_failed_dev，不带 error，日志只打错误名", async () => {
+    const { login } = await loadRoutes();
+    // SmsNotAllowlistedError 继承 SmsSendError（#2470），要和路由拿到同
+    // 一个类对象 instanceof 才成立：同样在 resetModules 之后动态 import。
+    const { SmsNotAllowlistedError } = await import("../sms/sms-allowlist");
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const sendSpy = vi
+      .spyOn(state.sms!, "sendSms")
+      .mockRejectedValue(new SmsNotAllowlistedError());
+
+    const failed = dataOf(
+      await login.action(
+        postForm<LoginRoute.ActionArgs>(
+          "/login",
+          new URLSearchParams({ intent: "request", phone: WORKER_PHONE }),
+        ),
+      ),
+    );
+
+    // 名单外是「未发送」不是错误：进入填码步骤、带开发提示，挑战照常
+    // 落库（60 秒重发限制不变），不用 503 也不报 500。
+    expect(failed.init!.status).toBe(200);
+    expect(failed.data).toEqual({
+      step: "code",
+      phone: WORKER_PHONE,
+      redirectTo: "/",
+      notice: "sms_failed_dev",
+    });
+
+    // 日志只打错误名（smsFailureLabel 对子类返回 name）：比对完整文案与
+    // 调用次数，号码和验证码不进日志。
+    const [e164Phone, message] = sendSpy.mock.calls[0] as [string, string];
+    const codeMatch = message.match(/(\d{6})/);
+    if (!codeMatch) {
+      throw new Error("短信里找不到 6 位验证码");
+    }
+    expect(errorSpy.mock.calls).toEqual([
+      ["login requestCode: SmsNotAllowlistedError"],
+    ]);
+    const logged = errorSpy.mock.calls
+      .flat()
+      .map((part) => (typeof part === "string" ? part : JSON.stringify(part)))
+      .join("\n");
+    expect(logged).not.toContain(WORKER_PHONE);
+    expect(logged).not.toContain(e164Phone);
+    expect(logged).not.toContain(codeMatch[1]);
+    expect(logged).not.toContain(message);
+  });
+
   it("短信失败后挑战已落库：推过 60 秒重发限制再发码（脚本的做法），取得的码能验过并登录", async () => {
     const { login } = await loadRoutes();
     const SmsSendError = await loadSmsSendError();

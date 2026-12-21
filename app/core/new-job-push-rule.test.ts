@@ -34,7 +34,10 @@ const END = new Date("2026-12-10T12:00:00.000Z");
 const NEW_JOB_SMS_EN =
   "A new job is available to grab. Open Labors to check details.";
 
-async function setup() {
+async function setup(options: {
+  /** 短信白名单的谓词（#2471），传给 newJobPushRule。 */
+  smsAllows?: (phone: string) => boolean;
+} = {}) {
   const clock = new FakeClock(NOW);
   const repo = new InMemoryRepository();
   const pushNotifier = new FakeNotifier();
@@ -62,6 +65,7 @@ async function setup() {
           clock,
         }),
         clock,
+        smsAllows: options.smsAllows,
       }),
     ],
   });
@@ -159,6 +163,32 @@ describe("newJobPushRule（advanceToNow 注入 dueRules）", () => {
     expect(sms.sent).toEqual([
       { phone: "+64210000002", message: NEW_JOB_SMS_EN },
     ]);
+  });
+
+  it("短信白名单（#2471）：传了 smsAllows 时名单外的 Worker 没有推送记录（claimJobPush 不被调用），站内和短信都不发；名单内的照常", async () => {
+    const insidePhone = "+64210000002";
+    const { repo, marketplace, pushNotifier, sms } = await setup({
+      smsAllows: (phone) => phone === insidePhone,
+    });
+    const requester = await repo.createUser({
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const inside = await workerWithProfile(repo, insidePhone);
+    const outside = await workerWithProfile(repo, "+64210000003");
+    const job = await marketplace.publishJob(publishInput(requester.id));
+    const claimedFor: string[] = [];
+    const originalClaim = repo.claimJobPush.bind(repo);
+    repo.claimJobPush = async (input) => {
+      claimedFor.push(input.workerId);
+      return originalClaim(input);
+    };
+
+    await marketplace.advanceToNow();
+
+    expect(claimedFor).toEqual([inside.id]);
+    expect(pushNotifier.items.map((n) => n.userId)).toEqual([inside.id]);
+    expect(sms.sent).toEqual([{ phone: insidePhone, message: NEW_JOB_SMS_EN }]);
   });
 
   it("只发布、不推进：谁都收不到，Job 上也没有 newJobPushedAt", async () => {
