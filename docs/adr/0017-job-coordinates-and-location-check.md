@@ -2,7 +2,7 @@
 
 本决定（2026-12-15）修订 [ADR 0011](0011-address-autocomplete-addressfinder.md) 里“不用 AddressFinder 的坐标”一句，也推翻 #20 决定 1-C 里“不存 Job 门牌级坐标”的部分。[ADR 0009](0009-service-area-suburb-centroids.md) 的 Service Area 判定不变。
 
-首发不在页面里嵌地图（不接地图服务、不要 key）。和位置有关的功能只有三项：
+首发不在页面里嵌地图（不接地图服务、不要 key）（已被 [ADR 0020](0020-worker-jobs-map-view.md) 修订）。和位置有关的功能只有三项：
 
 - **导航**：Grab 之后，详细地址旁加“在地图中打开”，跳转通用 Google Maps 链接（`https://www.google.com/maps/search/?api=1&query=<地址>`），装了 App 的手机会直接打开 App。送货类的取货、送达地址各一个链接。链接只跟着详细地址出现：Grab 之前没有，Acceptance 之后 Worker 只剩 suburb（#40），链接也随之消失。Operator 证据页上的 Check-in 和完工定位同样做成链接。地址只在用户点击时才发给 Google，服务端不调用 Google。
 - **列表距离**：Worker 接单列表显示“约 X km”，可按距离排序（#1510）。
@@ -36,7 +36,7 @@ Job 坐标和门牌地址一样是隐私数据，跟 Check-in 定位走同一条
 
 ## 考虑过的其他方案
 
-- **页面内嵌地图**：要接地图服务、付费、管理 key，Grab 之前还得做隐私模糊。Worker 真正需要的是导航，跳转手机地图就够了。等用户反馈再考虑。
+- **页面内嵌地图**：要接地图服务、付费、管理 key，Grab 之前还得做隐私模糊。Worker 真正需要的是导航，跳转手机地图就够了。等用户反馈再考虑（已被 [ADR 0020](0020-worker-jobs-map-view.md) 修订）。
 - **浏览器提交坐标**：可以被伪造，见上。
 - **服务端拿文字地址调 AddressFinder 的地址核验接口换坐标**：手动输入的地址也能拿到坐标，但要多接一个接口，可能另外收费。先不做；手动输入的比例高再说。
 - **定位不符就拦截**：手机定位在室内或信号差时会偏几百米，拦截会误伤正常工作的 Worker。
