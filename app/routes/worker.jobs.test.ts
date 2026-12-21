@@ -958,6 +958,30 @@ describe("/worker/jobs loader：资料未填全（#1535）", () => {
     expect(result.homeCenter).toBeNull();
   });
 
+  // #2453：资料存了但常驻 suburb 是空白：homeArea 与 homeCenter 都是 null
+  //（不拿空 suburb 去查中心点）。
+  it("常驻 suburb 为空白：homeArea null，homeCenter null（#2453）", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await workerRouteState.repo!.createUser({
+      id: "worker-6",
+      phone: "+64210000016",
+      role: "worker",
+    });
+    await saveWorkerProfileFixture(workerRouteState.repo!, "worker-6", {
+      suburb: "  ",
+      city: "Auckland",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-6");
+
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as { homeArea: unknown; homeCenter: unknown };
+
+    expect(result.homeArea).toBeNull();
+    expect(result.homeCenter).toBeNull();
+  });
+
   // #2453：资料里的 suburb 查不到中心点（表外地名，这里 city 对不上大区）
   // 时 homeCenter 也是 null——homeArea 仍带原值（说明文案要用），列表为空
   //（常驻 suburb 查不到中心点时任何单都不可见，ADR 0009）。
