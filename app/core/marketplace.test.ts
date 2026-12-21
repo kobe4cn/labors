@@ -3605,6 +3605,24 @@ function capture<T>(
 }
 
 describe("listOpenJobs / grab", () => {
+  it("listOpenJobs 走 repo.listOpenJobs，不再 listJobs 全表后内存过滤（#2473）", async () => {
+    const { marketplace, repo } = await setup();
+    await marketplace.publishJob(publishInput("r1"));
+    await marketplace.publishJob(publishInput("r2"));
+    // 基线：open 子集（含顺序）在 spy 之前取，避免污染调用计数
+    const all = await repo.listJobs();
+    const listOpenJobs = vi.spyOn(repo, "listOpenJobs");
+    const listJobs = vi.spyOn(repo, "listJobs");
+
+    const open = await marketplace.listOpenJobs();
+
+    expect(listOpenJobs).toHaveBeenCalledTimes(1);
+    expect(listJobs).not.toHaveBeenCalled();
+    expect(open.map((j) => j.id)).toEqual(
+      all.filter((j) => j.status === "open").map((j) => j.id),
+    );
+  });
+
   it("listOpenJobs 列出已发布的 open Job", async () => {
     const { marketplace } = await setup();
     const a = await marketplace.publishJob(publishInput("r1"));
