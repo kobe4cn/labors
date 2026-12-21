@@ -66,7 +66,13 @@ import {
   workerRouteState,
 } from "../test/worker-routes";
 // 页面测试里按可访问名找链接（vitest 没有 DOM，代替 getByRole）。
-import { buttonTagsByName, formTags, linkHrefsByName } from "../test/markup";
+import {
+  alertTexts,
+  buttonTagsByName,
+  formTags,
+  inputTagsByName,
+  linkHrefsByName,
+} from "../test/markup";
 // zh-CN 阅读者的 lang cookie（值是签名的，不能手拼 lang=zh-CN）。
 import { serializeLangCookie } from "../i18n/lang.server";
 import { formatCheckInOpensAt } from "../i18n/datetime";
@@ -2032,11 +2038,20 @@ describe("/worker/assignments/:assignmentId 页面：送货信息与取货（#69
   });
 });
 
-// 签到未开放（#1619）：loader 下发 canCheckIn / checkInOpensAtText，页面
-// 把签到（送货单是取货）按钮置灰并提示可签到时间。按钮与提示都按元素
-// 断言（buttonTagsByName / paragraphTagsByText），不在整段 HTML 里搜词。
+// 签到未开放（#1619；#2425 起提示移到签到卡片顶部、照片也一起禁用）：
+// loader 下发 canCheckIn / checkInOpensAtText，页面把签到（送货单是取货）
+// 照片与按钮置灰，卡片顶部出 warning Alert（title 是开放时间、正文是
+// 为什么现在不能拍）。按钮、照片与 Alert 都按元素断言
+// （buttonTagsByName / inputTagsByName / alertTexts），不在整段 HTML 里搜词。
 describe("/worker/assignments/:assignmentId 页面：签到未开放的置灰与提示（#1619）", () => {
   const OPENS_AT_TEXT = "12 Jan 2027, 8:00 am";
+  const ZH_OPENS_AT_TEXT = "2027年1月12日 08:00";
+  const EN_REASON =
+    "Check-in opens 1 hour before the time window starts. You can take the start photo and check in then.";
+  const EN_PICKUP_REASON =
+    "Pick-up opens 1 hour before the time window starts. You can take the pickup photo and pick up then.";
+  const ZH_REASON = "签到在时间窗口开始前 1 小时开放，届时才能拍开工照片并签到。";
+  const ZH_PICKUP_REASON = "取货在时间窗口开始前 1 小时开放，届时才能拍取货照片并取货。";
   // 送货单的水合字段（#690 渲染用例的 DELIVERY_HYDRATION 在那个 describe
   // 里，这里取它的关键字段：置灰断言只看取货按钮与提示）。
   const DELIVERY_GRABBED = {
@@ -2045,7 +2060,7 @@ describe("/worker/assignments/:assignmentId 页面：签到未开放的置灰与
     isDelivery: true,
   };
 
-  it("en 普通单：早于可签到时间时签到按钮 disabled 且显示提示", async () => {
+  it("en 普通单：早于可签到时间时签到照片与按钮都 disabled，顶部 Alert 提示开放时间与原因", async () => {
     const { Page } = await loadAssignment();
     const html = renderPage(Page, {
       status: "grabbed",
@@ -2057,11 +2072,18 @@ describe("/worker/assignments/:assignmentId 页面：签到未开放的置灰与
     const buttons = buttonTagsByName(html, "Check in");
     expect(buttons).toHaveLength(1);
     expect(buttons[0]).toMatch(/\bdisabled/);
-    const hints = paragraphTagsByText(html, `Check-in opens at ${OPENS_AT_TEXT}`);
-    expect(hints).toHaveLength(1);
+    // 静态渲染（hydrate 前）拍照的 file input 带 name="photo"：未开放时
+    // 也禁用，不让用户白拍（#2425）。
+    const photos = inputTagsByName(html, "photo");
+    expect(photos).toHaveLength(1);
+    expect(photos[0]).toMatch(/\bdisabled="/);
+    const alerts = alertTexts(html);
+    expect(alerts).toEqual([
+      { title: `Check-in opens at ${OPENS_AT_TEXT}`, body: EN_REASON },
+    ]);
   });
 
-  it("en 普通单：到点后按钮可用、不显示提示", async () => {
+  it("en 普通单：到点后照片与按钮可用、没有 Alert", async () => {
     const { Page } = await loadAssignment();
     const html = renderPage(Page, {
       status: "grabbed",
@@ -2073,12 +2095,13 @@ describe("/worker/assignments/:assignmentId 页面：签到未开放的置灰与
     const buttons = buttonTagsByName(html, "Check in");
     expect(buttons).toHaveLength(1);
     expect(buttons[0]).not.toMatch(/\bdisabled/);
-    expect(
-      paragraphTagsByText(html, `Check-in opens at ${OPENS_AT_TEXT}`),
-    ).toHaveLength(0);
+    const photos = inputTagsByName(html, "photo");
+    expect(photos).toHaveLength(1);
+    expect(photos[0]).not.toMatch(/\bdisabled="/);
+    expect(alertTexts(html)).toEqual([]);
   });
 
-  it("en 送货单：取货按钮置灰且提示 Pick-up opens at", async () => {
+  it("en 送货单：取货照片与按钮置灰，顶部 Alert 提示 Pick-up opens at 与原因", async () => {
     const { Page } = await loadAssignment();
     const html = renderPage(Page, {
       ...DELIVERY_GRABBED,
@@ -2089,45 +2112,61 @@ describe("/worker/assignments/:assignmentId 页面：签到未开放的置灰与
     const buttons = buttonTagsByName(html, "Pick up");
     expect(buttons).toHaveLength(1);
     expect(buttons[0]).toMatch(/\bdisabled/);
-    const hints = paragraphTagsByText(html, `Pick-up opens at ${OPENS_AT_TEXT}`);
-    expect(hints).toHaveLength(1);
+    const photos = inputTagsByName(html, "photo");
+    expect(photos).toHaveLength(1);
+    expect(photos[0]).toMatch(/\bdisabled="/);
+    const alerts = alertTexts(html);
+    expect(alerts).toEqual([
+      { title: `Pick-up opens at ${OPENS_AT_TEXT}`, body: EN_PICKUP_REASON },
+    ]);
   });
 
-  it("zh-CN 普通单：签到按钮置灰且显示「可在 … 后签到」", async () => {
+  it("zh-CN 普通单：签到照片与按钮置灰，顶部 Alert 提示「可在 … 后签到」与原因", async () => {
     const { Page } = await loadAssignment();
     const html = renderPage(Page, {
       status: "grabbed",
       lang: "zh-CN",
       canCheckIn: false,
-      checkInOpensAtText: "2027年1月12日 08:00",
+      checkInOpensAtText: ZH_OPENS_AT_TEXT,
     });
 
     const buttons = buttonTagsByName(html, "提交签到");
     expect(buttons).toHaveLength(1);
     expect(buttons[0]).toMatch(/\bdisabled/);
-    const hints = paragraphTagsByText(html, "可在 2027年1月12日 08:00 后签到");
-    expect(hints).toHaveLength(1);
+    const photos = inputTagsByName(html, "photo");
+    expect(photos).toHaveLength(1);
+    expect(photos[0]).toMatch(/\bdisabled="/);
+    const alerts = alertTexts(html);
+    expect(alerts).toEqual([
+      { title: `可在 ${ZH_OPENS_AT_TEXT} 后签到`, body: ZH_REASON },
+    ]);
   });
 
-  it("zh-CN 送货单：取货按钮置灰且显示「可在 … 后取货」", async () => {
+  it("zh-CN 送货单：取货照片与按钮置灰，顶部 Alert 提示「可在 … 后取货」与原因", async () => {
     const { Page } = await loadAssignment();
     const html = renderPage(Page, {
       ...DELIVERY_GRABBED,
       lang: "zh-CN",
       canCheckIn: false,
-      checkInOpensAtText: "2027年1月12日 08:00",
+      checkInOpensAtText: ZH_OPENS_AT_TEXT,
     });
 
     const buttons = buttonTagsByName(html, "取货");
     expect(buttons).toHaveLength(1);
     expect(buttons[0]).toMatch(/\bdisabled/);
-    const hints = paragraphTagsByText(html, "可在 2027年1月12日 08:00 后取货");
-    expect(hints).toHaveLength(1);
+    const photos = inputTagsByName(html, "photo");
+    expect(photos).toHaveLength(1);
+    expect(photos[0]).toMatch(/\bdisabled="/);
+    const alerts = alertTexts(html);
+    expect(alerts).toEqual([
+      { title: `可在 ${ZH_OPENS_AT_TEXT} 后取货`, body: ZH_PICKUP_REASON },
+    ]);
   });
 
   // 页面与 Core 的时钟有毫秒级不一致：页面已放行（canCheckIn true）时
-  // Core 仍可能拒——400 带回的可签到时间也显示同样的提示，按钮此刻可用。
-  it("Core 拒过早签到（400 带 checkInOpensAtText）：canCheckIn 已为 true 时也显示同样的提示", async () => {
+  // Core 仍可能拒——400 带回的可签到时间也显示同样的提示，但照片与按钮
+  // 此刻都可用（禁用条件用 canCheckIn，不是 showCheckInHint）。
+  it("Core 拒过早签到（400 带 checkInOpensAtText）：canCheckIn 已为 true 时显示提示但照片与按钮可用", async () => {
     const { Page } = await loadAssignment();
     const html = renderPage(Page, {
       status: "grabbed",
@@ -2140,8 +2179,13 @@ describe("/worker/assignments/:assignmentId 页面：签到未开放的置灰与
     const buttons = buttonTagsByName(html, "Check in");
     expect(buttons).toHaveLength(1);
     expect(buttons[0]).not.toMatch(/\bdisabled/);
-    const hints = paragraphTagsByText(html, `Check-in opens at ${OPENS_AT_TEXT}`);
-    expect(hints).toHaveLength(1);
+    const photos = inputTagsByName(html, "photo");
+    expect(photos).toHaveLength(1);
+    expect(photos[0]).not.toMatch(/\bdisabled="/);
+    const alerts = alertTexts(html);
+    expect(alerts).toEqual([
+      { title: `Check-in opens at ${OPENS_AT_TEXT}`, body: EN_REASON },
+    ]);
   });
 });
 

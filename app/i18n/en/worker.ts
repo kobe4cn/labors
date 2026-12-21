@@ -105,6 +105,9 @@ export default {
   // 签到未开放时的提示（#1619，GLOSSARY「Check-in」）：{time} 由调用方
   // 替换（t 不支持插值，写法同 workerOpenPhase.opensInMinutes 的 {minutes}）。
   "worker.assignment.checkIn.opensAt": "Check-in opens at {time}",
+  // 签到未开放时 Alert 的正文（#2425）：解释为什么现在不能拍照、签到。
+  "worker.assignment.checkIn.notOpenReason":
+    "Check-in opens 1 hour before the time window starts. You can take the start photo and check in then.",
   "worker.assignment.evidence.title": "Completion evidence",
   "worker.assignment.evidence.photoLabel": "Completion photos",
   // 完工最少张数的提交前提示（#2419）：{n} 由调用方按 Category 快照的
@@ -207,6 +210,9 @@ export default {
   "worker.assignment.pickUp.submit": "Pick up",
   // 取货未开放时的提示（#1619）：{time} 由调用方替换，写法同 checkIn.opensAt。
   "worker.assignment.pickUp.opensAt": "Pick-up opens at {time}",
+  // 取货未开放时 Alert 的正文（#2425）：写法同 checkIn.notOpenReason。
+  "worker.assignment.pickUp.notOpenReason":
+    "Pick-up opens 1 hour before the time window starts. You can take the pickup photo and pick up then.",
   "worker.assignment.pickUp.photoLabel": "Photo at pickup",
   "worker.assignment.pickupPhoto.title": "Photo at pickup",
   "worker.assignment.pickedUpAt": "Picked up",
