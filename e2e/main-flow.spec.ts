@@ -6374,14 +6374,16 @@ test.describe.serial("主链路", () => {
       );
       expect(leaked).toEqual([]);
 
-      // zh-CN：重新进页后点按钮，按钮与标注都是中文。
+      // zh-CN：切语言是整页跳转，会话内保持（#2498）从 sessionStorage
+      // 恢复定位——不点按钮也已按当前位置，且不再请求定位；再点一次按
+      // 钮，按钮与标注都是中文。
       await switchLang(page, "zh-CN", "/worker/jobs?sort=distance");
       const zhButton = page.getByRole("button", {
         name: "使用当前位置",
         exact: true,
       });
       await expect(zhButton).toBeVisible();
-      await expect(note).toContainText("常驻地址");
+      await expect(note).toHaveText("按当前位置");
       await zhButton.click();
       await expect(note).toHaveText("按当前位置");
       await expect(mwCard.getByTestId("job-distance")).toHaveText(
@@ -6392,6 +6394,11 @@ test.describe.serial("主链路", () => {
       );
     } finally {
       await context.clearPermissions();
+      // workerPage 是后续用例共用的标签页：清掉会话内保存的定位
+      // （#2498），后面的用例仍按常驻区域估算。
+      await page.evaluate(() =>
+        sessionStorage.removeItem("labors.worker.currentLocation"),
+      );
       await switchLang(page, "en", "/worker/jobs");
       await cancelE2eJob("requester-1", mountWellingtonJob.id);
       await cancelE2eJob("requester-1", otahuhuJob.id);
