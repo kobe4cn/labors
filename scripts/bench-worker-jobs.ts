@@ -326,15 +326,15 @@ function getJobsData(
           const body = Buffer.concat(chunks).toString("utf8");
           const ok =
             status === 200 && expectedTexts.every((text) => body.includes(text));
-          resolve({
-            latencyMs,
-            ok,
-            problem: ok
-              ? ""
-              : status === 200
-                ? "响应体里没有期望文本"
-                : `HTTP ${status}`,
-          });
+          let problem: string;
+          if (ok) {
+            problem = "";
+          } else if (status === 200) {
+            problem = "响应体里没有期望文本";
+          } else {
+            problem = `HTTP ${status}`;
+          }
+          resolve({ latencyMs, ok, problem });
         });
       },
     );
