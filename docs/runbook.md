@@ -129,6 +129,7 @@ git grep -nE 'process\.env' -- app scripts ':!*.test.ts'
 | `STRIPE_WEBHOOK_SECRET` | 回调验签，缺了回调推不动付款 | Stripe webhook 签发 | Stripe 控制台 webhook 设置或 stripe listen | 两者 | 缺了启动即失败；收款开关也要求它（#1179） |
 | `STRIPE_ALLOW_TEST_KEYS` | 预发布在生产配置上用测试密钥联调的放行开关 | 字面 true | 自己 | 仅 Web（发布路径的收款判定） | 可选：不配即关；生产 live 不应设，联调完去掉（#1179） |
 | `STRIPE_API_BASE` | Stripe SDK 请求地址（只给本机替身） | https 主机或本机 http 地址，不带路径、查询 | 自己（一般不配） | 两者 | 可选：不配用官方地址；配了不合规启动即失败（#1451） |
+| `LINZ_BASEMAPS_API_KEY` | 抢单页地图的 LINZ Basemaps 底图 key（浏览器可见、绑定域名，不是密钥；和 `LINZ_API_KEY` 不是同一个 key） | LINZ 签发，生产用 Developer key | 人工在 LINZ Basemaps 申请（#2449） | 仅 Web | 可选：不配不拦启动，抢单页地图降级（#2573，ADR 0020） |
 | `ADDRESSFINDER_KEY` | 地址补全凭据之一 | AddressFinder 签发 | AddressFinder 控制台 | 两者 | 两个凭据缺一个启动即失败；补全没有关闭退路（#1360） |
 | `ADDRESSFINDER_SECRET` | 地址补全凭据之二 | 同上 | AddressFinder 控制台 | 两者 | 同上 |
 | `ADDRESSFINDER_API_BASE` | 补全上游地址（只给本机替身） | 规则同 `STRIPE_API_BASE` | 自己（一般不配） | 两者 | 可选：不配用官方地址；不合规启动即失败（#1358） |

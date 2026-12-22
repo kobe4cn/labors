@@ -46,6 +46,7 @@ locals {
     { name = "AWS_SMS_REGION", value = var.sms_region },
     { name = "AWS_SMS_ORIGINATION_IDENTITY", value = var.sms_origination_identity },
     { name = "STRIPE_PUBLISHABLE_KEY", value = var.stripe_publishable_key },
+    { name = "LINZ_BASEMAPS_API_KEY", value = var.linz_basemaps_api_key },
     { name = "NODE_ENV", value = "production" },
   ]
 
