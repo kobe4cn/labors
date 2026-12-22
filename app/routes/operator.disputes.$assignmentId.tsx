@@ -50,6 +50,7 @@ import type { AssignmentStatus, VariationStatus } from "../core/ports";
 import { commandsFor } from "../auth/commands";
 import {
   getServerDisputes,
+  getServerIdentityVerificationStore,
   getServerMarketplace,
 } from "../core/marketplace.server";
 import { getServerChat } from "../core/chat.server";
@@ -58,12 +59,14 @@ import { t, type Lang } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
+import { fillTemplate } from "../i18n/template";
 import {
   loadDisputeEvidence,
   type LocationCheckView,
   type MapPoint,
 } from "../operator/dispute-evidence";
 import { loadUserNames } from "../operator/user-names";
+import { workerAvatarSrc } from "../photos/avatar-src";
 import {
   canOrderRework,
   canSubmitVerdict,
@@ -90,6 +93,7 @@ import { ConfirmDialog } from "../ui/dialog";
 import { EmptyState } from "../ui/empty-state";
 import { Field, Input } from "../ui/field";
 import { PageHeader } from "../ui/page-header";
+import { WorkerAvatar } from "../ui/worker-avatar";
 import { disputeBadgeStatus } from "../ui/dispute-badge";
 import { StatusBadge } from "../ui/status-badge";
 import { TextLabel } from "../ui/text-label";
@@ -196,10 +200,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   //（#1350）、Bad-faith Flag 的操作人与聊天发送人按 displayName → 种子
   // 预置名 → id 本身取。提交 / 确认人可能缺省（未裁决、Rework），交终裁
   // 人可能没留痕（老数据），undefined 不进集合；聊天发送人可能是 Worker、
-  // Requester 或组织 Member，三类 id 都进同一次批量集合。
+  // Requester 或组织 Member，三类 id 都进同一次批量集合。本单 Worker
+  // 的名字（头像 alt，#2522）也并进这一次，不另查。
   const nameOf = await loadUserNames(
     getServerRepository(),
     [
+      evidence.workerId,
       ...(evidence.ruling.submittedBy === undefined
         ? []
         : [evidence.ruling.submittedBy]),
@@ -251,6 +257,13 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     evidence.dispute === undefined
       ? undefined
       : await translateContent(evidence.dispute.statement, lang);
+  // 本单 Worker 头像（#2522，ADR 0021）：Operator 不受 Requester 的 7 天
+  // 窗口限制，有通过的核验就显示；链接直接由核验记录的 selfieRef 拼成，
+  // 不把 ref 复制进 Dispute 的照片字段。
+  const workerAvatar = await workerAvatarSrc(
+    getServerIdentityVerificationStore(),
+    evidence.workerId,
+  );
   const chatTranslated: Array<string | undefined> = [];
   for (const message of evidence.chat) {
     chatTranslated.push(await translateContent(message.body, lang));
@@ -260,6 +273,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     assignmentId: evidence.assignmentId,
     title: evidence.title,
     status: evidence.status,
+    // 没有通过的核验时为 null，页面不渲染头像。
+    workerAvatarSrc: workerAvatar,
+    workerName: nameOf(evidence.workerId),
     ruling: {
       status: evidence.ruling.status,
       reworkOrdered: evidence.ruling.reworkOrdered,
@@ -1425,6 +1441,8 @@ export default function OperatorDisputeEvidencePage() {
     assignmentId,
     title,
     status,
+    workerAvatarSrc,
+    workerName,
     ruling,
     badFaithRevoked,
     badFaithActive,
@@ -1485,6 +1503,15 @@ export default function OperatorDisputeEvidencePage() {
           Assignment 仍是 disputed（#22 决定 2A），徽章看裁决记录的
           resolvedAt（ruling.status）换成共用的 disputeResolved（#2165）。 */}
       <div className="flex items-center gap-2">
+        {/* 本单 Worker 头像（#2522）：有通过的核验才显示。 */}
+        {workerAvatarSrc !== null && (
+          <WorkerAvatar
+            src={workerAvatarSrc}
+            alt={fillTemplate(t(lang, "identity.avatar.alt"), {
+              name: workerName,
+            })}
+          />
+        )}
         <StatusBadge
           status={badgeStatus}
           label={t(lang, `common.status.${badgeStatus}`)}

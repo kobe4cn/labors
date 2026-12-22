@@ -2,7 +2,12 @@
 // 顺序不限），同名有多个时都返回，名字要完全相等，找不到是空数组。
 import { describe, expect, it } from "vitest";
 
-import { buttonTagsByName, formTags, linkHrefsByName } from "./markup";
+import {
+  buttonTagsByName,
+  formTags,
+  imgSrcsByName,
+  linkHrefsByName,
+} from "./markup";
 
 describe("linkHrefsByName", () => {
   // 取自页面渲染结果的几种形状：按钮样式的链接（class 在 href 前 / 后
@@ -81,5 +86,27 @@ describe("buttonTagsByName / formTags", () => {
     expect(formTags("<div><button type=\"submit\">Go</button></div>")).toEqual(
       [],
     );
+  });
+});
+
+describe("imgSrcsByName", () => {
+  it("按 alt 找 img，返回 src 列表；alt 不同或没有 alt 的不算", () => {
+    const html =
+      '<div><img src="/photos/a" alt="Worker profile photo" class="x"/>' +
+      '<img alt="Other" src="/photos/b">' +
+      '<img src="/photos/c"/>' +
+      '<img class="y" alt="Worker profile photo" src="/photos/d"></div>';
+
+    expect(imgSrcsByName(html, "Worker profile photo")).toEqual([
+      "/photos/a",
+      "/photos/d",
+    ]);
+    expect(imgSrcsByName(html, "Worker")).toEqual([]);
+  });
+
+  it("data-alt 之类的属性不当 alt", () => {
+    expect(
+      imgSrcsByName('<img data-alt="Worker" src="/x"/>', "Worker"),
+    ).toEqual([]);
   });
 });
