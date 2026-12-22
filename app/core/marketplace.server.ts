@@ -41,6 +41,7 @@
 // app/db/repository.server.ts）——store、claims 两个单例都必须懒加载。
 import { existsSync } from "node:fs";
 
+import { normalizePhone } from "../auth/otp";
 import { parseApiBaseUrl } from "../config/api-base-url";
 import { selectsFakePaymentGateway } from "../config/external-services";
 import { startupEnv } from "../config/startup-env.server";
@@ -52,6 +53,7 @@ import { isProduction } from "../env.server";
 import { evaluateStripeCollection } from "../payments/stripe-config";
 import { createStripeGateway } from "../payments/stripe-gateway.server";
 import { getServerPhotoStore } from "../photos/photo-store.server";
+import { smsAllowlistFromEnv } from "../sms/sms-allowlist";
 import { getServerSmsSender } from "../sms/sms-sender.server";
 import type { Notifier, PaymentGateway } from "./ports";
 import { FakePaymentGateway } from "./fakes";
@@ -201,6 +203,17 @@ export function getServerMarketplace(): Marketplace {
   // chat.server 与通知页直接拿的是不带短信的站内渠道。sms 在建池之前
   // 先取：缺 AWS 短信配置的错误不能落到连接池建好之后才报。
   const sms = getServerSmsSender();
+  // 短信白名单（#2471）：必须在 getServerSmsSender 之后取——是它按需
+  // loadEnvFile(".env")，提前调会读不到只写在 .env 里的名单，过滤悄悄
+  // 失效。与发送器同一次组装读一份、同一口径（Set 里是 normalizePhone
+  // 后的 E.164，比较前同样规范化），不另加缓存（多实例约定）。配了名单
+  // 时名单外的 Worker 在抢推送名额之前整条跳过（smsAllows 透传给两条
+  // 推送规则）；没配（undefined，含生产）不传谓词，行为不变。
+  const smsAllowlist = smsAllowlistFromEnv();
+  const smsAllows =
+    smsAllowlist === undefined
+      ? undefined
+      : (phone: string) => smsAllowlist.has(normalizePhone(phone) ?? "");
   // #826：SmsNotifier 提成局部变量，createMarketplace 的 notifier: 与
   // 下面的 newJobPushRule 共用同一个实例（推送与站内通知一条短信出口）。
   const notifier = new SmsNotifier({
@@ -288,6 +301,8 @@ export function getServerMarketplace(): Marketplace {
         repo: getServerRepository(),
         notifier,
         clock: serverClock,
+        // #2471：没配名单时是 undefined，pushNewJob 不查号码、行为不变。
+        smsAllows,
       }),
       // #652 拆 2/3（#1230）：Job 进入下一开放阶段（只靠时间推进，库里
       // 没有写入）时给新获得资格的匹配 Worker 补推。排在新 Job 推送之后：
@@ -304,6 +319,8 @@ export function getServerMarketplace(): Marketplace {
         clock: serverClock,
         onPhaseAdvanced: (jobId) =>
           notifyJobListChanged(getServerPool(), jobId),
+        // #2471：同上，与首轮推送共用同一个名单谓词。
+        smsAllows,
       }),
       // #1956：暂停通知规则排在自动抢单之前（见上）。notifier 与
       // autoGrabRule 共用同一个 SmsNotifier（autoGrabPaused 站内通知一条

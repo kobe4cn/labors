@@ -37,7 +37,10 @@ const FAVORITE_UNTIL = new Date(NOW.getTime() + 30 * 60_000);
 const PRIORITY_UNTIL = new Date(NOW.getTime() + 40 * 60_000);
 const minutes = (base: Date, n: number) => new Date(base.getTime() + n * 60_000);
 
-async function setup() {
+async function setup(options: {
+  /** 短信白名单的谓词（#2471），传给 openPhasePushRule。 */
+  smsAllows?: (phone: string) => boolean;
+} = {}) {
   const clock = new FakeClock(NOW);
   const repo = new InMemoryRepository();
   const notifier = new FakeNotifier();
@@ -59,12 +62,15 @@ async function setup() {
     photos: new InMemoryPhotoStore(),
     sms: new FakeSmsSender(),
     dueRules: [
-      newJobPushRule({ repo, notifier, clock }),
+      // smsAllows 两条规则都透传（与 marketplace.server.ts 的接线一致）：
+      // 首轮推送归 newJobPushRule，补推归 openPhasePushRule。
+      newJobPushRule({ repo, notifier, clock, smsAllows: options.smsAllows }),
       openPhasePushRule({
         repo,
         notifier,
         clock,
         onPhaseAdvanced: (jobId) => handleAdvanced(jobId),
+        smsAllows: options.smsAllows,
       }),
     ],
   });
@@ -228,6 +234,49 @@ describe("openPhasePushRule（advanceToNow 注入 dueRules）", () => {
     expect(advanced).toEqual([job.id, job.id]);
     // 阶段推进只补推，不动首轮的推送标记。
     expect((await marketplace.getJob(job.id))?.newJobPushedAt).toEqual(NOW);
+  });
+
+  it("短信白名单（#2471）：传了 smsAllows 时，名单外的 Worker 没有推送记录（claimJobPush 不被调用）——首轮的 Favorite 被跳过，补推轮里名单内的照常补推", async () => {
+    const insidePhone = "+64210000003";
+    const { clock, repo, marketplace, notifier } = await setup({
+      smsAllows: (phone) => phone === insidePhone,
+    });
+    const requester = await repo.createUser({
+      phone: "+64210000001",
+      role: "requester",
+    });
+    // outside 是 Favorite（专属期有资格）、inside 是 certified
+    //（Priority Window 才新获得资格）：首轮挡住名单外的 Favorite，
+    // 补推轮挡不住名单内的 certified。
+    const outside = await workerWithProfile(repo, "+64210000002");
+    const inside = await workerWithProfile(repo, insidePhone);
+    certifyWorker(repo, inside.id);
+    // outsideCertified 与 inside 同为 certified、同在 Priority Window 才
+    // 新获得资格，只是不在名单里：补推轮只有 openPhasePushRule 透传的
+    // smsAllows 能挡住他（守住这条透传，#2471）。
+    const outsideCertified = await workerWithProfile(repo, "+64210000004");
+    certifyWorker(repo, outsideCertified.id);
+    await repo.setRequesterMark(requester.id, outside.id, "favorite");
+    const claimedFor = claimSpy(repo);
+    const job = await marketplace.publishJob(publishInput(requester.id));
+    expect(await repo.getJobOpenPhase(job.id)).toEqual({
+      favoriteUntil: FAVORITE_UNTIL,
+      priorityUntil: PRIORITY_UNTIL,
+    });
+
+    // 第一轮（发布时刻，专属期）：名单外的 Favorite 整条跳过——不抢
+    // 名额、不写推送记录、不发通知；inside 没资格，本来就不推。
+    await marketplace.advanceToNow();
+    expect(recipients(notifier)).toEqual([]);
+    expect(claimedFor).toEqual([]);
+
+    // 第二轮（Priority Window 内）：inside 与 outsideCertified 同时新获得
+    // 资格，名单内的照常补推，名单外的没有推送记录。
+    clock.set(minutes(FAVORITE_UNTIL, 5));
+    await marketplace.advanceToNow();
+    expect(recipients(notifier)).toEqual([inside.id]);
+    expect(claimedFor).toEqual([inside.id]);
+    expect(claimedFor).not.toContain(outsideCertified.id);
   });
 
   it("一次拨过两个边界：新获得资格的每人只收到一条（b0 取最早的边界，差集按它前一刻判定）", async () => {
