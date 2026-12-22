@@ -138,6 +138,11 @@ export function Layout({ children }: { children: React.ReactNode }) {
           name="viewport"
           content="width=device-width, initial-scale=1, viewport-fit=cover"
         />
+        {/* 品牌图标：现代浏览器用 SVG，老浏览器回落 /favicon.ico（16/32/48），
+            iOS 添加到主屏幕用 180px 的 apple-touch-icon。 */}
+        <link rel="icon" href="/favicon.ico" sizes="any" />
+        <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+        <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
         <Meta />
         <Links />
       </head>
