@@ -1,6 +1,7 @@
 // 内存 Repository 的 Category 与 Credential 类型部分（#466 从 fakes.ts 拆出）。
 
 import { PRESET_CATEGORIES } from "../../category";
+import { DEFAULT_NO_SHOW_GRACE_MINUTES } from "../../no-show";
 import { PRESET_CREDENTIAL_TYPES } from "../../credential-type";
 import type {
   Category,
@@ -10,6 +11,23 @@ import type {
   CredentialType,
 } from "../../ports";
 import { InMemoryLedgerStore } from "./ledger";
+
+/**
+ * No-show 宽限分钟数的写入语义与 PG 侧 categoryValues 对齐（#2544）：
+ * 输入带值原样落；不带字段时新建落默认 30、覆盖保存保留已有值（PG 是
+ * 不写键——插入走列默认，更新不动该列），让两种后端读回一致。
+ */
+function withNoShowGrace(
+  category: Category,
+  existing: Category | undefined,
+): Category {
+  if (category.noShowGraceMinutes !== undefined) return category;
+  return {
+    ...category,
+    noShowGraceMinutes:
+      existing?.noShowGraceMinutes ?? DEFAULT_NO_SHOW_GRACE_MINUTES,
+  };
+}
 
 /** Category 的嵌套结构（费率、Price Guide、names）也要复制，防止外部改到存储。 */
 function copyCategory(category: Category): Category {
@@ -36,7 +54,12 @@ export class InMemoryCategoryStore extends InMemoryLedgerStore implements Catego
    * 业务测试不用先 seed 就能读预置（reset 也不清，预置是长期数据）。
    */
   protected readonly categories = new Map<string, Category>(
-    PRESET_CATEGORIES.map((category) => [category.id, copyCategory(category)]),
+    // 预置行补上宽限分钟默认 30（#2544）：与迁移 0092 回填后的 PG 状态
+    // 一致，预置定义本身不带该字段。
+    PRESET_CATEGORIES.map((category) => [
+      category.id,
+      copyCategory(withNoShowGrace(category, undefined)),
+    ]),
   );
 
   async listCategories(): Promise<Category[]> {
@@ -60,7 +83,9 @@ export class InMemoryCategoryStore extends InMemoryLedgerStore implements Catego
   }
 
   async saveCategory(category: Category): Promise<Category> {
-    const stored = copyCategory(category);
+    const stored = copyCategory(
+      withNoShowGrace(category, this.categories.get(category.id)),
+    );
     this.categories.set(category.id, stored);
     return copyCategory(stored);
   }
@@ -70,7 +95,8 @@ export class InMemoryCategoryStore extends InMemoryLedgerStore implements Catego
     if (this.categories.has(category.id)) {
       return { ok: false, reason: "duplicate-id" };
     }
-    const stored = copyCategory(category);
+    // 只插入：不带字段按新建落默认（对齐 PG 的列默认值）。
+    const stored = copyCategory(withNoShowGrace(category, undefined));
     this.categories.set(category.id, stored);
     return { ok: true, category: copyCategory(stored) };
   }

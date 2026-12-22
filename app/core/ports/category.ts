@@ -30,6 +30,12 @@ export interface CategoryParams {
   evidenceType: CategoryEvidenceType;
   /** Credential 类型 id，接单所需（#183）：不设时 Worker 无此门槛。 */
   requiredCredential?: string;
+  /**
+   * No-show 宽限分钟数（#2544）：可选——迁移前的存量行和未带字段的
+   * 内存对象没有它，读取一律走 noShowGraceMinutesOf 兜底 30
+   * （core/no-show.ts），不直接读字段。
+   */
+  noShowGraceMinutes?: number;
 }
 
 /**

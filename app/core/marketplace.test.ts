@@ -1184,6 +1184,8 @@ describe("publishJob", () => {
       serviceFeeRate: { bps: 400, fixed: 50 },
       evidenceType: "before-after",
       active: true,
+      // NOT NULL 列（#2544）：createCategory 读回总是带值，显式写 30 才能整对象相等。
+      noShowGraceMinutes: 30,
     };
     expect(await repo.createCategory(category)).toEqual({
       ok: true,

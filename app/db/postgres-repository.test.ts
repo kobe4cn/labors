@@ -4260,7 +4260,13 @@ describePg("categories 预置（迁移写入）", () => {
     const presets = (await repo.listCategories()).filter((c) =>
       presetIds.has(c.id),
     );
-    expect(presets).toEqual([...PRESET_CATEGORIES]);
+    // 迁移 0092 给已有行回填 No-show 宽限分钟默认 30（#2544）：预置
+    // 定义本身不带该字段，读回都带默认值。
+    const withGrace = PRESET_CATEGORIES.map((c) => ({
+      ...c,
+      noShowGraceMinutes: 30,
+    }));
+    expect(presets).toEqual(withGrace);
   });
 
   // 上一条只按预置 id 过滤，查不出迁移多插的行；这条要求除契约测试
@@ -4271,7 +4277,10 @@ describePg("categories 预置（迁移写入）", () => {
       (c) => !c.id.startsWith("test-"),
     );
     expect(rows).toHaveLength(15);
-    expect(rows).toEqual([...PRESET_CATEGORIES]);
+    // No-show 宽限分钟（#2544）：迁移 0092 回填默认 30，读回都带。
+    expect(rows).toEqual(
+      PRESET_CATEGORIES.map((c) => ({ ...c, noShowGraceMinutes: 30 })),
+    );
     // 迁移 0015 只加列不回填：预置 15 行的名称继续走 i18n 字典，
     // 读回不该有 names 键（#361）。迁移 0035 加列（#716）、0037 给四个
     // 持牌类预置写接单所需 Credential（#717），其余 11 行不设；
@@ -4313,6 +4322,54 @@ describePg("categories 预置（迁移写入）", () => {
     ).rejects.toMatchObject({
       cause: { code: "23514", constraint: "categories_evidence_type_check" },
     });
+  });
+});
+
+// #2544 No-show 宽限分钟：迁移 0092 只新增带默认值的列，存量行与迁移前
+// 形态的 INSERT 都靠列默认值得到 30；读取兜底见 core/no-show.ts。
+describePg("PostgresRepository categories No-show 宽限分钟（迁移兼容）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("迁移前的存量行（不带该列的 INSERT）读回 noShowGraceMinutes 是 30", async () => {
+    const id = `test-${crypto.randomUUID()}`;
+    // 模拟迁移前的存量行：INSERT 不写新列——ADD COLUMN ... DEFAULT 30
+    // NOT NULL 对存量行回填 30，迁移前形态的 INSERT 由列默认值补 30。
+    await pool.query(
+      `INSERT INTO categories (id, sort_order, call_out_fee, min_photos, warranty_days, fee_bps, fee_fixed, evidence_type)
+       VALUES ($1, 99, 0, 1, 0, 0, 0, 'before-after')`,
+      [id],
+    );
+    expect(await repo.getCategory(id)).toMatchObject({
+      id,
+      noShowGraceMinutes: 30,
+    });
+  });
+
+  it("新列形状：no_show_grace_minutes 为 integer、NOT NULL、默认 30", async () => {
+    const result = await pool.query<{
+      data_type: string;
+      is_nullable: string;
+      column_default: string | null;
+    }>(
+      `SELECT data_type, is_nullable, column_default
+       FROM information_schema.columns
+       WHERE table_name = 'categories'
+         AND column_name = 'no_show_grace_minutes'`,
+    );
+    expect(result.rows).toEqual([
+      { data_type: "integer", is_nullable: "NO", column_default: "30" },
+    ]);
   });
 });
 
