@@ -5,6 +5,8 @@ import type {
   DisputeStore,
   DisputeVerdictConfirmation,
   DisputeVerdictRejection,
+  NoShowVerdictEvent,
+  NoShowVerdictKind,
 } from "./dispute";
 import { DisputeAlreadyExistsError, DisputeStateError } from "./dispute";
 import type { LedgerEntry, NewLedgerEntry } from "./ledger";
@@ -39,6 +41,11 @@ export interface DisputeStoreHandle {
    * 不显示，业务代码读不到；这里走各实现自己的测试读法，按写入顺序）。
    */
   verdictRejections: () => Promise<DisputeVerdictRejection[]>;
+  /**
+   * 读全部 No-show 裁定审计事件（#2559：只插入表，port 上没有读，业务
+   * 代码读不到；走各实现自己的测试读法，按写入顺序）。
+   */
+  noShowVerdictEvents: () => Promise<NoShowVerdictEvent[]>;
 }
 
 const SUBMITTED_AT = new Date("2026-12-11T08:00:00.000Z");
@@ -123,6 +130,31 @@ function rejectionFor(expectedSubmittedAt: Date): {
     rejectedBy: "operator-finance",
     rejectedAt: REVOKED_AT,
   };
+}
+
+/** No-show 判定时刻（reset 种下的 withdrawn 单带这个值，#2533 decided D1）。 */
+const NO_SHOW_AT = new Date("2026-12-11T07:30:00.000Z");
+/** 裁定 No-show 申诉的时刻（不与提交资金裁决的时刻复用，便于逐字段断言）。 */
+const NO_SHOW_RESOLVED_AT = new Date("2026-12-11T12:00:00.000Z");
+
+/** No-show 申诉的示例记录：开在 reset 种下的 withdrawn + noShowAt 单上。 */
+function noShowAppealRecord(assignmentId: string): DisputeRecord {
+  return {
+    assignmentId,
+    jobId: `job-${assignmentId}`,
+    raisedBy: "worker-1",
+    statement: { text: "I arrived but check-in failed.", lang: "en" },
+    photoRefs: [],
+  };
+}
+
+/** No-show 裁定输入：operatorId 与时刻由用例给（逐字段断言用）。 */
+function noShowResolution(
+  verdict: NoShowVerdictKind,
+  operatorId: string,
+  at: Date,
+): { verdict: NoShowVerdictKind; operatorId: string; at: Date } {
+  return { verdict, operatorId, at };
 }
 
 export function disputeStoreContract(
@@ -1408,6 +1440,157 @@ export function disputeStoreContract(
           at: RESUBMITTED_AT,
         }),
       ]);
+    });
+
+    it("openNoShowAppeal：withdrawn + noShowAt 的 Assignment 开出 kind = noShow 的单并原样读回（#2559）", async () => {
+      const record = noShowAppealRecord("assignment-3");
+      const opened = await store.openNoShowAppeal(record);
+      expect(opened).toEqual({ ...record, kind: "noShow" });
+      expect(await store.get("assignment-3")).toEqual(opened);
+      // 还没裁定：不出现裁决字段（verdictKind 属于 rejection 单）
+      expect(await store.get("assignment-3")).not.toHaveProperty("verdictKind");
+      // 账本不变（No-show 不动钱）
+      expect(await handle.ledger()).toEqual([]);
+    });
+
+    it("openNoShowAppeal：同一 Assignment 已有记录（rejection 或 noShow）抛 DisputeAlreadyExistsError", async () => {
+      // withdrawn + noShowAt 的单上已有 rejection 单：前置过了，主键挡下
+      await store.create(newRecord("assignment-3"));
+      await expect(
+        store.openNoShowAppeal(noShowAppealRecord("assignment-3")),
+      ).rejects.toThrow(DisputeAlreadyExistsError);
+      expect(await store.get("assignment-3")).toEqual(newRecord("assignment-3"));
+
+      await store.openNoShowAppeal(noShowAppealRecord("assignment-4"));
+      await expect(
+        store.openNoShowAppeal(noShowAppealRecord("assignment-4")),
+      ).rejects.toThrow(DisputeAlreadyExistsError);
+    });
+
+    it("openNoShowAppeal：Assignment 非 withdrawn、没有 noShowAt、不存在或 id 形状不合法时不开（返回 undefined）", async () => {
+      // disputed（缺 noShowAt）
+      expect(
+        await store.openNoShowAppeal(noShowAppealRecord("assignment-1")),
+      ).toBeUndefined();
+      // withdrawn 但缺 noShowAt
+      await handle.setAssignmentStatus("assignment-2", "withdrawn");
+      expect(
+        await store.openNoShowAppeal(noShowAppealRecord("assignment-2")),
+      ).toBeUndefined();
+      // 不存在 / 形状不合法（含 NUL）
+      expect(
+        await store.openNoShowAppeal(noShowAppealRecord("assignment-missing")),
+      ).toBeUndefined();
+      expect(
+        await store.openNoShowAppeal({
+          ...noShowAppealRecord("a\0b"),
+          assignmentId: "a\0b",
+        }),
+      ).toBeUndefined();
+      // 都没开出来，审计表也空
+      expect(await store.get("assignment-1")).toBeUndefined();
+      expect(await store.get("assignment-2")).toBeUndefined();
+      expect(await handle.noShowVerdictEvents()).toEqual([]);
+    });
+
+    it("resolveNoShowAppeal：两种裁定写 verdict、提交留痕与 resolvedAt，不写 confirmed_*，审计表各一行（#2559）", async () => {
+      const opened = await store.openNoShowAppeal(
+        noShowAppealRecord("assignment-3"),
+      );
+      const resolved = await store.resolveNoShowAppeal(
+        "assignment-3",
+        noShowResolution("noShowOverturned", "operator-1", NO_SHOW_RESOLVED_AT),
+      );
+      expect(resolved).toEqual({
+        ...opened,
+        kind: "noShow",
+        noShowVerdict: "noShowOverturned",
+        submittedBy: "operator-1",
+        submittedAt: NO_SHOW_RESOLVED_AT,
+        resolvedAt: NO_SHOW_RESOLVED_AT,
+      });
+      expect(await store.get("assignment-3")).toEqual(resolved);
+      // 一步裁定（decided E3）：不写资金裁决的字段，没有待财务确认的中间态
+      expect(resolved?.confirmedBy).toBeUndefined();
+      expect(resolved?.confirmedAt).toBeUndefined();
+      expect(resolved?.verdictKind).toBeUndefined();
+
+      const second = await store.openNoShowAppeal(
+        noShowAppealRecord("assignment-4"),
+      );
+      const upheld = await store.resolveNoShowAppeal(
+        "assignment-4",
+        noShowResolution("noShowUpheld", "operator-2", NO_SHOW_RESOLVED_AT),
+      );
+      expect(upheld).toEqual({
+        ...second,
+        kind: "noShow",
+        noShowVerdict: "noShowUpheld",
+        submittedBy: "operator-2",
+        submittedAt: NO_SHOW_RESOLVED_AT,
+        resolvedAt: NO_SHOW_RESOLVED_AT,
+      });
+      // 审计表各一行，逐字段断言（与裁定同一写入里落库）
+      expect(await handle.noShowVerdictEvents()).toEqual([
+        {
+          assignmentId: "assignment-3",
+          verdictKind: "noShowOverturned",
+          operatorId: "operator-1",
+          at: NO_SHOW_RESOLVED_AT,
+        },
+        {
+          assignmentId: "assignment-4",
+          verdictKind: "noShowUpheld",
+          operatorId: "operator-2",
+          at: NO_SHOW_RESOLVED_AT,
+        },
+      ]);
+      // 账本不变
+      expect(await handle.ledger()).toEqual([]);
+    });
+
+    it("resolveNoShowAppeal：已裁定、kind = rejection、记录不存在或 id 形状不合法时返回 undefined，审计表不变（#2559）", async () => {
+      await store.openNoShowAppeal(noShowAppealRecord("assignment-3"));
+      await store.resolveNoShowAppeal(
+        "assignment-3",
+        noShowResolution("noShowOverturned", "operator-1", NO_SHOW_RESOLVED_AT),
+      );
+      const before = await handle.noShowVerdictEvents();
+      // 已裁过（终局）：换一种裁定也不行
+      expect(
+        await store.resolveNoShowAppeal(
+          "assignment-3",
+          noShowResolution("noShowUpheld", "operator-2", RESUBMITTED_AT),
+        ),
+      ).toBeUndefined();
+      // kind = rejection 的单不走 No-show 裁定
+      await store.create(newRecord("assignment-1"));
+      expect(
+        await store.resolveNoShowAppeal(
+          "assignment-1",
+          noShowResolution("noShowUpheld", "operator-2", RESUBMITTED_AT),
+        ),
+      ).toBeUndefined();
+      // 记录不存在 / 形状不合法（含 NUL）
+      expect(
+        await store.resolveNoShowAppeal(
+          "assignment-missing",
+          noShowResolution("noShowUpheld", "operator-2", RESUBMITTED_AT),
+        ),
+      ).toBeUndefined();
+      expect(
+        await store.resolveNoShowAppeal(
+          "a\0b",
+          noShowResolution("noShowUpheld", "operator-2", RESUBMITTED_AT),
+        ),
+      ).toBeUndefined();
+      // 审计表不变，rejection 单原样、noShow 单停在第一次裁定
+      expect(await handle.noShowVerdictEvents()).toEqual(before);
+      expect(await store.get("assignment-1")).toEqual(newRecord("assignment-1"));
+      const still = await store.get("assignment-3");
+      expect(still?.noShowVerdict).toBe("noShowOverturned");
+      expect(still?.submittedBy).toBe("operator-1");
+      expect(still?.submittedAt).toEqual(NO_SHOW_RESOLVED_AT);
     });
   });
 }

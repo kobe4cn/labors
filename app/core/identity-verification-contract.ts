@@ -196,6 +196,52 @@ export function identityVerificationStoreContract(
       expect(latest?.rejectReason).toBeUndefined();
     });
 
+    it("review 通过带 expiresOn：覆盖提交时的有效期（#2591 验收标准 2）", async () => {
+      await store.submit(submissionFor("worker-1", "iv-1"));
+      const result = await store.review("iv-1", {
+        verified: true,
+        reviewerId: "operator-1",
+        at: REVIEWED_AT,
+        legalNameEnc: LEGAL_NAME_ENC,
+        idNumberEnc: ID_NUMBER_ENC,
+        expiresOn: "2028-06-30",
+      });
+      expect(result.ok).toBe(true);
+      const latest = await store.latestFor("worker-1");
+      expect(latest?.status).toBe("verified");
+      // Operator 改的有效期落到记录上，提交时的证件到期日被覆盖。
+      expect(latest?.expiresOn).toBe("2028-06-30");
+    });
+
+    it("review 通过不带 expiresOn：保留提交时的有效期", async () => {
+      await store.submit(submissionFor("worker-1", "iv-1"));
+      const result = await store.review("iv-1", {
+        verified: true,
+        reviewerId: "operator-1",
+        at: REVIEWED_AT,
+        legalNameEnc: LEGAL_NAME_ENC,
+        idNumberEnc: ID_NUMBER_ENC,
+      });
+      expect(result.ok).toBe(true);
+      expect((await store.latestFor("worker-1"))?.expiresOn).toBe("2027-06-30");
+    });
+
+    it("review 驳回带 expiresOn：不改记录的有效期（#2591 验收标准 2）", async () => {
+      await store.submit(submissionFor("worker-1", "iv-1"));
+      const result = await store.review("iv-1", {
+        verified: false,
+        reason: REJECT_REASON,
+        reviewerId: "operator-1",
+        at: REVIEWED_AT,
+        expiresOn: "2028-06-30",
+      });
+      expect(result.ok).toBe(true);
+      const latest = await store.latestFor("worker-1");
+      expect(latest?.status).toBe("rejected");
+      // 驳回不通过：传入的 expiresOn 被忽略，记录还是提交时的有效期。
+      expect(latest?.expiresOn).toBe("2027-06-30");
+    });
+
     it("review 驳回：写下理由，两项密文仍为空", async () => {
       await store.submit(submissionFor("worker-1", "iv-1"));
       const result = await store.review("iv-1", {

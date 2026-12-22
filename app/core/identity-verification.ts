@@ -69,6 +69,11 @@ export interface IdentityVerificationReview {
   at: Date;
   legalNameEnc?: string;
   idNumberEnc?: string;
+  /**
+   * Operator 改判的有效期（YYYY-MM-DD，#2591）：通过时写入、覆盖提交时的
+   * 证件到期日；不给就保留提交时的值。驳回时忽略（不会写进记录）。
+   */
+  expiresOn?: string;
 }
 
 /**
@@ -109,11 +114,12 @@ export interface IdentityVerificationStore {
   /** 全部待审核记录，按提交顺序（seq 升序）返回。 */
   listPending(): Promise<IdentityVerification[]>;
   /**
-   * 审核 pending 记录：通过时写两项密文 + 审核人 + 时刻，驳回时写
-   * 理由（密文仍为空，传入的密文一律不存）。记录不存在返回
-   * not-found，已终态返回 not-pending，通过但缺任一项密文（含空串）
-   * 返回 missing-ciphertext 且记录保持 pending；缺密文的校验先于
-   * not-found / not-pending（入参校验在查记录之前）。
+   * 审核 pending 记录：通过时写两项密文 + 审核人 + 时刻，带 expiresOn 时
+   * 覆盖记录的有效期（不给保留提交时的值，#2591）；驳回时写理由
+   *（密文仍为空，传入的密文一律不存，expiresOn 忽略不改有效期）。记录
+   * 不存在返回 not-found，已终态返回 not-pending，通过但缺任一项密文
+   *（含空串）返回 missing-ciphertext 且记录保持 pending；缺密文的校验
+   * 先于 not-found / not-pending（入参校验在查记录之前）。
    */
   review(id: string, review: IdentityVerificationReview): Promise<IdentityVerificationWriteResult>;
   /**
@@ -394,6 +400,8 @@ export class InMemoryIdentityVerificationStore implements IdentityVerificationSt
     if (review.verified) {
       found.legalNameEnc = review.legalNameEnc;
       found.idNumberEnc = review.idNumberEnc;
+      // Operator 改判的有效期（#2591）：给了才覆盖，不给保留提交时的值。
+      if (review.expiresOn !== undefined) found.expiresOn = review.expiresOn;
     } else if (review.reason !== undefined) {
       found.rejectReason = review.reason;
     }

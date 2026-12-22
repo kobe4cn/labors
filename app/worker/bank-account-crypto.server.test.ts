@@ -25,9 +25,12 @@ import {
   bankAccountKeysProblem,
   ciphertextKeyVersion,
   decryptBankAccountNumber,
+  decryptSensitiveText,
   encryptBankAccountNumber,
+  encryptSensitiveText,
   readBankAccountKeys,
 } from "./bank-account-crypto.server";
+import { isBankAccountCiphertextShape } from "./bank-account-ciphertext";
 
 // 本文件不读宿主机 .env：「未配置」用例会走到 loadEnvFile 分支，本机 .env
 // 填了真密钥时用例会失败、断言 diff 还会打印出密钥（写法同
@@ -1216,6 +1219,247 @@ describe("userId 不是合法的用户 id：加密、解密都抛固定文案", 
       expectFixedError(
         () => decryptBankAccountNumber(asString(value), VALID_V1),
         BAD_USER_ID,
+      );
+    },
+  );
+});
+
+// ---- 敏感文本通用加解密（#2591）------------------------------------------
+// 法定姓名、证件号一类的敏感文本走与银行账号同一套密钥和密文格式（AAD 同
+// 为 userId），但明文不限于银行账号：只挡非字符串、trim 后为空和超过上限。
+// 报错文案单独一族（语义上不是银行账号），同样固定、不带明文、没有 cause。
+
+const SENSITIVE_BAD_USER_ID = "敏感文本加解密失败：userId 不是合法的用户 id";
+const SENSITIVE_REJECTED_PLAINTEXT =
+  "敏感文本加密失败：明文必须是 1 到 200 字符的文本，纯空白也不行";
+const SENSITIVE_MALFORMED_CIPHERTEXT = "敏感文本解密失败：密文格式不对";
+const SENSITIVE_UNKNOWN_KEY_VERSION =
+  "敏感文本解密失败：密文用的密钥版本没有配置";
+const SENSITIVE_AUTH_FAILED =
+  "敏感文本解密失败：密钥不对、密文被篡改，或不属于这个用户";
+
+const NAME_PLAINTEXT = "Jane Doe";
+const ID_PLAINTEXT = "ZL123456";
+const SENSITIVE_TEXTS = [NAME_PLAINTEXT, "李四", ID_PLAINTEXT];
+/** 一份格式合法的 v1 敏感文本密文：用测试密钥 v1、给 USER 加密 NAME_PLAINTEXT。 */
+const VALID_SENSITIVE_V1 = forgeCiphertext({
+  key: KEY_BYTES.v1,
+  plaintext: NAME_PLAINTEXT,
+  aad: USER_AAD,
+});
+
+describe("encryptSensitiveText / decryptSensitiveText：往返与密文格式（#2591 验收标准 1）", () => {
+  it.each(SENSITIVE_TEXTS)("文本 %s：加密后再解密，得到原文", (text) => {
+    useKeys(KEY_V1);
+    const ciphertext = encryptSensitiveText(USER, text);
+    expect(ciphertextKeyVersion(ciphertext)).toBe(1);
+    expect(decryptSensitiveText(USER, ciphertext)).toBe(text);
+  });
+
+  it("手工造的敏感文本密文（同一格式、同一 AAD）也解得回", () => {
+    useKeys(KEY_V1);
+    expect(decryptSensitiveText(USER, VALID_SENSITIVE_V1)).toBe(NAME_PLAINTEXT);
+  });
+
+  it("轮换后用新密钥加密：密文带新版本号，旧密文仍用排在后面的旧密钥解", () => {
+    useKeys(KEY_V1);
+    const before = encryptSensitiveText(USER, NAME_PLAINTEXT);
+    useKeys(`${KEY_V2},${KEY_V1}`);
+    const after = encryptSensitiveText(USER, ID_PLAINTEXT);
+    expect(ciphertextKeyVersion(after)).toBe(2);
+    expect(decryptSensitiveText(USER, before)).toBe(NAME_PLAINTEXT);
+    expect(decryptSensitiveText(USER, after)).toBe(ID_PLAINTEXT);
+  });
+
+  it("密文与银行账号同一格式：iv 12 字节、tag 16 字节、密文段与明文等长（UTF-8 字节），各段都是规范的 base64", () => {
+    useKeys(`${KEY_V2},${KEY_V1}`);
+    const text = "李四"; // 多字节文本：等长按 UTF-8 字节算
+    const parts = encryptSensitiveText(USER, text).split(":");
+    expect(parts).toHaveLength(4);
+    const [prefix = "", ivText = "", tagText = "", dataText = ""] = parts;
+    expect(prefix).toBe("v2");
+    const expected: readonly [string, number][] = [
+      [ivText, 12],
+      [tagText, 16],
+      [dataText, Buffer.byteLength(text)],
+    ];
+    for (const [segment, bytes] of expected) {
+      const decoded = Buffer.from(segment, "base64");
+      expect(decoded).toHaveLength(bytes);
+      expect(decoded.toString("base64")).toBe(segment);
+    }
+  });
+
+  it("密文里不含明文的任一 4 位以上片段", () => {
+    useKeys(KEY_V1);
+    randomSource.iv = FIXED_IV;
+    for (const text of SENSITIVE_TEXTS) {
+      expectNoFragments("密文", encryptSensitiveText(USER, text), [text]);
+    }
+  });
+
+  it("换 userId（AAD）解密失败：抛固定文案，错误里不带明文和密文", () => {
+    useKeys(KEY_V1);
+    const ciphertext = encryptSensitiveText(USER, NAME_PLAINTEXT);
+    expectCryptoError(
+      () => decryptSensitiveText("worker-2", ciphertext),
+      SENSITIVE_AUTH_FAILED,
+      [NAME_PLAINTEXT, ciphertext],
+    );
+  });
+
+  it("密文被篡改：tag、密文段各改一个字符，解密都失败且错误里不带明文", () => {
+    useKeys(KEY_V1);
+    const ciphertext = encryptSensitiveText(USER, NAME_PLAINTEXT);
+    const [prefix = "", iv = "", tag = "", data = ""] = ciphertext.split(":");
+    const others = ["A", "B", "C"];
+    const swap = (text: string) =>
+      replaceAt(text, 0, others.find((ch) => ch !== text[0]) ?? "X");
+    for (const tampered of [
+      `${prefix}:${iv}:${swap(tag)}:${data}`,
+      `${prefix}:${iv}:${tag}:${swap(data)}`,
+    ]) {
+      expectCryptoError(
+        () => decryptSensitiveText(USER, tampered),
+        SENSITIVE_AUTH_FAILED,
+        [NAME_PLAINTEXT, ciphertext],
+      );
+    }
+  });
+
+  it("明文 200 字符（上限）能往返，201 字符被拒且错误里不带这段输入", () => {
+    useKeys(KEY_V1);
+    const atLimit = "a".repeat(200);
+    const ciphertext = encryptSensitiveText(USER, atLimit);
+    expect(decryptSensitiveText(USER, ciphertext)).toBe(atLimit);
+    const overLimit = `${atLimit}a`;
+    expectCryptoError(
+      () => encryptSensitiveText(USER, overLimit),
+      SENSITIVE_REJECTED_PLAINTEXT,
+      [overLimit],
+    );
+  });
+
+  it("敏感文本的密文过得了 missingCiphertextOf 的形状检查：银行账号密文格式正则认它", () => {
+    useKeys(KEY_V1);
+    expect(isBankAccountCiphertextShape(encryptSensitiveText(USER, NAME_PLAINTEXT))).toBe(
+      true,
+    );
+  });
+
+  it("别的类别不当恶意输入拦：只有 trim 后为空的（如单个换行）被拒，其余照样往返（字段级校验在调用方）", () => {
+    useKeys(KEY_V1);
+    const validButOdd = [
+      ...controlChars,
+      ...slashBackslash,
+      ...protocolAndAt,
+      ...nonAsciiLookalikes,
+    ];
+    for (const { label, value } of validButOdd) {
+      if (value.trim() === "") {
+        expectCryptoError(
+          () => encryptSensitiveText(USER, value),
+          SENSITIVE_REJECTED_PLAINTEXT,
+          [value],
+        );
+        continue;
+      }
+      const ciphertext = encryptSensitiveText(USER, value);
+      expect(decryptSensitiveText(USER, ciphertext), label).toBe(value);
+    }
+  });
+});
+
+describe("encryptSensitiveText × 恶意输入用例集（明文，#2591 验收标准 1）", () => {
+  it.each(emptyAndLong)(
+    "$label：一律抛固定文案，错误里不带这段输入",
+    ({ value }) => {
+      useKeys(KEY_V1);
+      expectCryptoError(
+        () => encryptSensitiveText(USER, value),
+        SENSITIVE_REJECTED_PLAINTEXT,
+        [value],
+      );
+    },
+  );
+
+  it.each(nonStringsPlus(NAME_PLAINTEXT))(
+    "$label：一律抛固定文案，不会被转成字符串放行",
+    ({ value }) => {
+      useKeys(KEY_V1);
+      expectFixedError(
+        () => encryptSensitiveText(USER, asString(value)),
+        SENSITIVE_REJECTED_PLAINTEXT,
+      );
+    },
+  );
+});
+
+describe("decryptSensitiveText × 恶意输入用例集（密文）", () => {
+  describe.each(STRING_CATEGORIES)("%s", (_category, cases) => {
+    it.each(cases)("$label：一律抛「密文格式不对」，错误里不带这段输入", ({ value }) => {
+      useKeys(KEY_V1);
+      expectCryptoError(
+        () => decryptSensitiveText(USER, value),
+        SENSITIVE_MALFORMED_CIPHERTEXT,
+        [value],
+      );
+    });
+  });
+
+  it.each(nonStringsPlus(VALID_SENSITIVE_V1))(
+    "$label：一律抛「密文格式不对」，不会被转成字符串放行",
+    ({ value }) => {
+      useKeys(KEY_V1);
+      expectFixedError(
+        () => decryptSensitiveText(USER, asString(value)),
+        SENSITIVE_MALFORMED_CIPHERTEXT,
+      );
+    },
+  );
+
+  it("版本号合法但没配置：抛固定文案，不是「密文格式不对」", () => {
+    useKeys(KEY_V1);
+    const future = forgeCiphertext({
+      key: KEY_BYTES.v1,
+      plaintext: NAME_PLAINTEXT,
+      aad: USER_AAD,
+      version: 9,
+    });
+    expectCryptoError(
+      () => decryptSensitiveText(USER, future),
+      SENSITIVE_UNKNOWN_KEY_VERSION,
+      [NAME_PLAINTEXT, future],
+    );
+  });
+});
+
+describe("敏感文本加解密 × userId 不是合法的用户 id", () => {
+  const runs = [
+    ["加密", (userId: string) => encryptSensitiveText(userId, NAME_PLAINTEXT)],
+    ["解密", (userId: string) => decryptSensitiveText(userId, VALID_SENSITIVE_V1)],
+  ] as const;
+
+  describe.each(STRING_CATEGORIES)("%s", (_category, cases) => {
+    for (const [verb, run] of runs) {
+      it.each(cases)(`${verb} $label：抛「userId 不是合法的用户 id」`, ({ value }) => {
+        useKeys(KEY_V1);
+        expectFixedError(() => run(value), SENSITIVE_BAD_USER_ID);
+      });
+    }
+  });
+
+  it.each(nonStringsPlus(USER))(
+    "$label：加密、解密都抛「userId 不是合法的用户 id」",
+    ({ value }) => {
+      useKeys(KEY_V1);
+      expectFixedError(
+        () => encryptSensitiveText(asString(value), NAME_PLAINTEXT),
+        SENSITIVE_BAD_USER_ID,
+      );
+      expectFixedError(
+        () => decryptSensitiveText(asString(value), VALID_SENSITIVE_V1),
+        SENSITIVE_BAD_USER_ID,
       );
     },
   );

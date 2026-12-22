@@ -555,7 +555,11 @@ disputeStoreContract("InMemoryDisputeStore", async () => {
   const SEED_TIME = new Date("2026-12-11T07:00:00.000Z");
   const repo = new InMemoryRepository();
   const assignments = new Map<string, Assignment>();
-  const seedAssignment = (id: string, status: Assignment["status"]): void => {
+  const seedAssignment = (
+    id: string,
+    status: Assignment["status"],
+    extra: Partial<Assignment> = {},
+  ): void => {
     assignments.set(id, {
       id,
       jobId: `job-${id}`,
@@ -567,7 +571,10 @@ disputeStoreContract("InMemoryDisputeStore", async () => {
       rejections: [],
       // 带 disputedAt：disputed 的种子要与真实 disputed 单一致，
       // preconditionOf("disputed", …) 的 disputed 条件才放行
-      disputedAt: new Date(SEED_TIME.getTime() - 60_000),
+      ...(status === "disputed"
+        ? { disputedAt: new Date(SEED_TIME.getTime() - 60_000) }
+        : {}),
+      ...extra,
     });
   };
   // confirmWithEntries / orderReworkAndReject 的原子写入要读 Assignment
@@ -608,10 +615,19 @@ disputeStoreContract("InMemoryDisputeStore", async () => {
     ledger: () => repo.listLedgerEntries(),
     // 驳回留痕读内存里那只插入数组（#433 决定只存不显示，port 上没有读）
     verdictRejections: async () => store.allVerdictRejections(),
+    // No-show 裁定审计事件同上（#2559，只存不显示，port 上没有读）
+    noShowVerdictEvents: async () => store.allNoShowVerdictEvents(),
     reset: async () => {
       assignments.clear();
       seedAssignment("assignment-1", "disputed");
       seedAssignment("assignment-2", "disputed");
+      // No-show 申诉（#2559）的种子：withdrawn + noShowAt（decided D1）
+      seedAssignment("assignment-3", "withdrawn", {
+        noShowAt: new Date(SEED_TIME.getTime() - 30_000),
+      });
+      seedAssignment("assignment-4", "withdrawn", {
+        noShowAt: new Date(SEED_TIME.getTime() - 30_000),
+      });
     },
     setAssignmentStatus: async (id, status) => {
       const found = assignments.get(id);
