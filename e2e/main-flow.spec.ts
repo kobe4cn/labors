@@ -12873,15 +12873,67 @@ test.describe.serial("主链路", () => {
       role: "member",
     });
 
-    // 核验记录：两张照片放进同一个 S3 桩，记录走真实 PG store。
+    // 核验记录：两张照片放进同一个 S3 桩，记录走真实 PG store。审核
+    // 通过：Requester 只能看当前头像（seq 最大的 verified 记录的自拍，
+    // #2597），pending 的自拍对 Requester 是 404。
     const photos = e2ePhotoStore();
     const idRef = await photos.put(PLACEHOLDER_JPEG_PHOTO.buffer, "image/jpeg");
     const selfieRef = await photos.put(
       PLACEHOLDER_JPEG_PHOTO.buffer,
       "image/jpeg",
     );
-    const submitted = await new PostgresIdentityVerificationStore(pool).submit({
-      id: crypto.randomUUID(),
+    const identity = new PostgresIdentityVerificationStore(pool);
+    // #2597：当前头像之外的三种自拍——先通过一条（之后被替代的旧头像）、
+    // 再驳回一条，当前头像那条最后通过；待审核的那条在当前头像之后提交。
+    // 这三张对 Requester 都是 404，对 Operator 都是 200。
+    const reviewEnc = {
+      legalNameEnc:
+        "v1:AAAAAAAAAAAAAAAA:BBBBBBBBBBBBBBBBBBBBBB==:U2VlZExlZ2FsTmFtZUNpcGhlcnRleHQ=",
+      idNumberEnc:
+        "v2:CCCCCCCCCCCCCCCC:DDDDDDDDDDDDDDDDDDDDDD==:U2VlZElkTnVtYmVyQ2lwaGVydGV4dA==",
+    };
+    const submitSelfie = async (
+      outcome: "verified" | "rejected" | "pending",
+    ) => {
+      const id = crypto.randomUUID();
+      const ref = await photos.put(PLACEHOLDER_JPEG_PHOTO.buffer, "image/jpeg");
+      const result = await identity.submit({
+        id,
+        workerId: worker.id,
+        documentType: "passport",
+        expiresOn: "2030-01-01",
+        idPhotoRef: await photos.put(
+          PLACEHOLDER_JPEG_PHOTO.buffer,
+          "image/jpeg",
+        ),
+        selfieRef: ref,
+        submittedAt: new Date(),
+      });
+      expect(result.ok).toBe(true);
+      if (outcome === "verified") {
+        const review = await identity.review(id, {
+          verified: true,
+          reviewerId: "operator-1",
+          at: new Date(),
+          ...reviewEnc,
+        });
+        expect(review.ok).toBe(true);
+      } else if (outcome === "rejected") {
+        const review = await identity.review(id, {
+          verified: false,
+          reviewerId: "operator-1",
+          at: new Date(),
+          reason: "selfie blurry",
+        });
+        expect(review.ok).toBe(true);
+      }
+      return ref;
+    };
+    const supersededSelfieRef = await submitSelfie("verified");
+    const rejectedSelfieRef = await submitSelfie("rejected");
+    const recordId = crypto.randomUUID();
+    const submitted = await identity.submit({
+      id: recordId,
       workerId: worker.id,
       documentType: "passport",
       expiresOn: "2030-01-01",
@@ -12890,6 +12942,18 @@ test.describe.serial("主链路", () => {
       submittedAt: new Date(),
     });
     expect(submitted.ok).toBe(true);
+    const reviewed = await identity.review(recordId, {
+      verified: true,
+      reviewerId: "operator-1",
+      at: new Date(),
+      legalNameEnc:
+        "v1:AAAAAAAAAAAAAAAA:BBBBBBBBBBBBBBBBBBBBBB==:U2VlZExlZ2FsTmFtZUNpcGhlcnRleHQ=",
+      idNumberEnc:
+        "v2:CCCCCCCCCCCCCCCC:DDDDDDDDDDDDDDDDDDDDDD==:U2VlZElkTnVtYmVyQ2lwaGVydGV4dA==",
+    });
+    expect(reviewed.ok).toBe(true);
+    const pendingSelfieRef = await submitSelfie("pending");
+    expect(await identity.currentAvatarRef(worker.id)).toBe(selfieRef);
 
     // 个人单（requester）与 Organization 单（member 可见）各一张，专用
     // Worker 都 Grab。新号在 Favorite / Priority Window 内只能等待，压到
@@ -12964,6 +13028,22 @@ test.describe.serial("主链路", () => {
         expect(res.status()).toBe(404);
         expect(await res.text()).not.toContain(worker.id);
         expect(await statusOf(page, selfieRef, ".data")).toBe(404);
+      }
+
+      // #2597：窗口内的 Requester / Member 只看当前头像；被替代的旧头像、
+      // 被驳回、待审核的自拍一律 404（页面与 .data），Operator 都 200。
+      for (const ref of [
+        supersededSelfieRef,
+        rejectedSelfieRef,
+        pendingSelfieRef,
+      ]) {
+        for (const page of [requesterOwn, orgMember]) {
+          expect(await statusOf(page, ref)).toBe(404);
+          expect(await statusOf(page, ref, ".data")).toBe(404);
+        }
+        const res = await operator.request.get(`/photos/${ref}`);
+        expect(res.status()).toBe(200);
+        expect(res.headers()["content-type"]).toBe("image/jpeg");
       }
 
       // 验收窗口：验收后 6 天 23 小时仍 200，第 8 天 404；还原成 grabbed。
