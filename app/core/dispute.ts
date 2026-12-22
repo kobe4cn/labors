@@ -54,6 +54,61 @@ export type MoneyVerdictKind =
   | "refundRequester"
   | "split";
 
+/**
+ * Dispute 的两种来路（#2559）：rejection 是验收打回的 Dispute（本文件
+ * 其余命令走的都是它），noShow 是 Worker 对 No-show 判定的误判申诉
+ *（GLOSSARY「No-show」：实际到场但未能 Check-in）。存储上共用 disputes
+ * 表的同一行（assignment_id 还是主键），kind 列区分。
+ */
+export type DisputeKind = "rejection" | "noShow";
+
+/**
+ * No-show 申诉的两种裁定（#2559）：误判成立（撤销该次 Reliability 扣分，
+ * 撤销由 #2561 接上）与不成立。**不要并进 DisputeVerdictKind**——没有
+ * 穷尽检查，并进去后运营裁定表单、settlement switch、Requester 状态
+ * 文案会在运行时悄悄走错分支而编译不报错。
+ */
+export type NoShowVerdictKind = "noShowOverturned" | "noShowUpheld";
+
+const NO_SHOW_VERDICT_KINDS: readonly string[] = [
+  "noShowOverturned",
+  "noShowUpheld",
+];
+
+/** 收窄：值是两种 No-show 裁定之一（disputes 行 kind = noShow 时的 verdict）。 */
+export function isNoShowVerdictKind(
+  value: unknown,
+): value is NoShowVerdictKind {
+  return NO_SHOW_VERDICT_KINDS.includes(value as string);
+}
+
+const REJECTION_VERDICT_KINDS: readonly string[] = [
+  "payWorker",
+  "refundRequester",
+  "split",
+  "rework",
+];
+
+/** 收窄：值是四种资金 / Rework 裁定之一（disputes 行 kind = rejection 时的 verdict）。 */
+export function isDisputeVerdictKind(
+  value: unknown,
+): value is DisputeVerdictKind {
+  return REJECTION_VERDICT_KINDS.includes(value as string);
+}
+
+/**
+ * 一条 No-show 裁定的审计事件（#2559，只插入；对齐 PG 的
+ * no_show_verdict_events）：与裁定写入在同一个事务里落库，No-show 不动
+ * 钱、不走四眼，但撤销扣分（#2561）要以这份记录为准。
+ */
+export interface NoShowVerdictEvent {
+  assignmentId: string;
+  verdictKind: NoShowVerdictKind;
+  /** 裁定的 Operator。 */
+  operatorId: string;
+  at: Date;
+}
+
 /** 裁决输入不合法：workerBps 缺失、非整数或不在 1–9999。 */
 export class DisputeVerdictError extends Error {
   constructor(reason: string) {
@@ -164,6 +219,11 @@ export function disputeSettlementEntries(
 export interface DisputeRecord {
   assignmentId: string;
   jobId: string;
+  /**
+   * Dispute 的来路（#2559）：只在 noShow 行带这个键，缺省即 rejection——
+   * 既有「原样读回」的契约与测试字面量都不用改。
+   */
+  kind?: DisputeKind;
   /** 发起人（可空：ensure 惰性建出的空记录还没有发起人，填写命令在后续票）。 */
   raisedBy?: string;
   /** Requester 的说明（原文 + 原文语言）；填写命令在后续票。 */
@@ -178,6 +238,11 @@ export interface DisputeRecord {
   escalatedAt?: Date;
   /** 已提交的裁决（#22 人工决定 2A：general 和 finance 都能提交）；未提交时 undefined。 */
   verdictKind?: DisputeVerdictKind;
+  /**
+   * No-show 申诉的裁定（#2559，kind = noShow 时用这个字段，不用
+   * verdictKind）；未裁定时 undefined。
+   */
+  noShowVerdict?: NoShowVerdictKind;
   /** 拆分比例（基点）；只有 verdictKind === "split" 时有值。 */
   workerBps?: number;
   submittedBy?: string;
@@ -651,6 +716,33 @@ export interface DisputeStore {
     },
   ): Promise<DisputeRecord | undefined>;
   /**
+   * 开一条 No-show 误判申诉（#2559，GLOSSARY「No-show」）：一个原子写入
+   * 里锁住该 Assignment、只有它处于 withdrawn 且 noShowAt 有值（#2533
+   * decided D1：No-show = withdrawn + noShowAt）时才插入 kind = noShow
+   * 的记录（kind 按方法语义写死，取 record 的其余字段）并返回新值。
+   * Assignment 不是 withdrawn、没有 noShowAt 或不存在时返回 undefined，
+   * 什么都不写。同一 Assignment 已有记录（任何 kind）时抛
+   * DisputeAlreadyExistsError（并发下由主键保证，同 create）。
+   */
+  openNoShowAppeal(record: DisputeRecord): Promise<DisputeRecord | undefined>;
+  /**
+   * 裁定 No-show 误判申诉（#2559）：只有该 Assignment 的记录 kind =
+   * noShow 且还没裁过（noShowVerdict 为空）时才写入 verdict、提交留痕
+   *（submitted_by / submitted_at）与 resolvedAt = at 并返回新值——
+   * No-show 不动钱、不走财务四眼，一步写完；不写 confirmed_*、不产生
+   * 账本分录（resolvedAt 不写会被 disputeRulingStatus 显示成「待财务
+   * 确认」）。裁定与审计事件在同一个写入里落库（对齐 PG 的同一事务）。
+   * 记录不存在、kind 是 rejection 或已裁过时返回 undefined，什么都不写。
+   */
+  resolveNoShowAppeal(
+    assignmentId: string,
+    resolution: {
+      verdict: NoShowVerdictKind;
+      operatorId: string;
+      at: Date;
+    },
+  ): Promise<DisputeRecord | undefined>;
+  /**
    * 读该 Worker 的全部败诉事件，按写入顺序升序（#437）。id 形状不合法
    * （isPlausibleId 不过）时返回空数组，不碰存储。
    */
@@ -682,6 +774,8 @@ export class InMemoryDisputeStore implements DisputeStore {
   private readonly lossEvents: DisputeLossEvent[] = [];
   /** 被驳回的裁决提交留痕（#2395，只插入；对齐 PG 的 dispute_verdict_rejections）。 */
   private readonly verdictRejections: DisputeVerdictRejection[] = [];
+  /** No-show 裁定的审计事件（#2559，只插入；对齐 PG 的 no_show_verdict_events）。 */
+  private readonly noShowVerdictEvents: NoShowVerdictEvent[] = [];
   /** Bad-faith Flag 事件（全平台共用一个 seq，对齐 PG 的单个序列）。 */
   private readonly flagEvents: BadFaithFlagEvent[] = [];
   private nextFlagSeq = 1;
@@ -1010,6 +1104,71 @@ export class InMemoryDisputeStore implements DisputeStore {
   }
 
   /**
+   * 开一条 No-show 误判申诉（#2559）：前置在 Assignment 上（withdrawn +
+   * noShowAt），检查要跨 await（getAssignment），锁法同
+   * orderReworkAndReject / confirmWithEntries。没传 repo 时 fail-closed
+   * 返回 undefined（对齐 PG 上 Assignment 行不存在的行为，写法同
+   * rejectSubmitted）。
+   */
+  async openNoShowAppeal(
+    record: DisputeRecord,
+  ): Promise<DisputeRecord | undefined> {
+    if (this.repo === undefined) return undefined;
+    const repo = this.repo;
+    return this.withAssignmentLock(record.assignmentId, async () => {
+      const stored = await repo.getAssignment(record.assignmentId);
+      if (stored?.status !== "withdrawn" || stored.noShowAt === undefined) {
+        return undefined;
+      }
+      if (this.find(record.assignmentId) !== undefined) {
+        throw new DisputeAlreadyExistsError(record.assignmentId);
+      }
+      // kind 按方法语义写死：走这个入口开出来的都是 noShow 单
+      const saved = copyDisputeRecord({ ...record, kind: "noShow" });
+      this.records.push(saved);
+      return copyDisputeRecord(saved);
+    });
+  }
+
+  /**
+   * 裁定 No-show 误判申诉（#2559）：条件只在 disputes 行上（kind =
+   * noShow 且没裁过），没有 await、判断与写入本身原子，锁法同
+   * submitVerdict（不需要锁 Assignment）。
+   */
+  async resolveNoShowAppeal(
+    assignmentId: string,
+    resolution: {
+      verdict: NoShowVerdictKind;
+      operatorId: string;
+      at: Date;
+    },
+  ): Promise<DisputeRecord | undefined> {
+    const found = this.find(assignmentId);
+    if (
+      found === undefined ||
+      found.kind !== "noShow" ||
+      found.noShowVerdict !== undefined
+    ) {
+      return undefined;
+    }
+    found.noShowVerdict = resolution.verdict;
+    found.submittedBy = resolution.operatorId;
+    found.submittedAt = new Date(resolution.at);
+    // 一步写完（decided E3）：不动钱、不走四眼，resolvedAt 必须有值，
+    // 否则 disputeRulingStatus 会显示成「待财务确认」；不写 confirmed_*
+    found.resolvedAt = new Date(resolution.at);
+    // 审计事件与裁定在同一步里落（对应 PG 适配器的同一事务）：上面的
+    // 条件没过时已经返回，走不到这里
+    this.noShowVerdictEvents.push({
+      assignmentId,
+      verdictKind: resolution.verdict,
+      operatorId: resolution.operatorId,
+      at: new Date(resolution.at),
+    });
+    return copyDisputeRecord(found);
+  }
+
+  /**
    * 读全部驳回留痕（只给测试的契约用例用：#433 决定留痕只存不显示，
    * port 上没有读，业务代码读不到）。
    */
@@ -1018,6 +1177,14 @@ export class InMemoryDisputeStore implements DisputeStore {
       ...rejection,
       submittedAt: new Date(rejection.submittedAt),
       rejectedAt: new Date(rejection.rejectedAt),
+    }));
+  }
+
+  /** 读全部 No-show 裁定审计事件（同 allVerdictRejections，只给契约用例用）。 */
+  allNoShowVerdictEvents(): NoShowVerdictEvent[] {
+    return this.noShowVerdictEvents.map((event) => ({
+      ...event,
+      at: new Date(event.at),
     }));
   }
 

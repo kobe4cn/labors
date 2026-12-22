@@ -95,6 +95,7 @@ import {
   DisputeAlreadyExistsError,
   type DisputeRecord,
   type DisputeVerdictRejection,
+  type NoShowVerdictEvent,
 } from "../core/dispute";
 import { disputeStoreContract } from "../core/dispute-contract";
 import {
@@ -11547,10 +11548,12 @@ describePg("PostgresDisputeStore（#423）", () => {
    */
   async function seedContractAssignments() {
     await pool.query(
-      `INSERT INTO assignments (id, job_id, worker_id, requester_id, status, grabbed_at, disputed_at)
+      `INSERT INTO assignments (id, job_id, worker_id, requester_id, status, grabbed_at, disputed_at, no_show_at)
        VALUES
-         ('assignment-1', 'job-1', 'worker-1', 'requester-1', 'disputed', $1, $1),
-         ('assignment-2', 'job-2', 'worker-1', 'requester-1', 'disputed', $1, $1)`,
+         ('assignment-1', 'job-1', 'worker-1', 'requester-1', 'disputed', $1, $1, NULL),
+         ('assignment-2', 'job-2', 'worker-1', 'requester-1', 'disputed', $1, $1, NULL),
+         ('assignment-3', 'job-3', 'worker-1', 'requester-1', 'withdrawn', $1, NULL, $1),
+         ('assignment-4', 'job-4', 'worker-1', 'requester-1', 'withdrawn', $1, NULL, $1)`,
       [DISPUTE_NOW],
     );
   }
@@ -11583,6 +11586,24 @@ describePg("PostgresDisputeStore（#423）", () => {
         rejectedAt: row.rejected_at,
       }));
     },
+    // No-show 裁定审计事件只存不显示（#2559，port 上没有读）：契约用例
+    // 直接 SQL 读表，按写入顺序。
+    noShowVerdictEvents: async (): Promise<NoShowVerdictEvent[]> => {
+      const { rows } = await pool.query<{
+        assignment_id: string;
+        verdict_kind: NoShowVerdictEvent["verdictKind"];
+        operator_id: string;
+        at: Date;
+      }>(
+        "SELECT assignment_id, verdict_kind, operator_id, at FROM no_show_verdict_events ORDER BY seq",
+      );
+      return rows.map((row) => ({
+        assignmentId: row.assignment_id,
+        verdictKind: row.verdict_kind,
+        operatorId: row.operator_id,
+        at: row.at,
+      }));
+    },
     reset: seedContractAssignments,
     // 契约用例没有发布 / Grab 流程，Assignment 行按 id 直接 SQL 读写
     setAssignmentStatus: async (id, status) => {
@@ -11602,6 +11623,80 @@ describePg("PostgresDisputeStore（#423）", () => {
       return rows[0]?.status;
     },
   }));
+
+  it("disputes.kind 列 NOT NULL、默认 'rejection'（#2559）：已有行由默认值回填", async () => {
+    const result = await pool.query<{
+      column_name: string;
+      data_type: string;
+      is_nullable: string;
+      column_default: string | null;
+    }>(
+      `SELECT column_name, data_type, is_nullable, column_default
+       FROM information_schema.columns
+       WHERE table_schema = 'public' AND table_name = 'disputes'
+         AND column_name = 'kind'`,
+    );
+    expect(result.rows).toEqual([
+      {
+        column_name: "kind",
+        data_type: "text",
+        is_nullable: "NO",
+        column_default: "'rejection'::text",
+      },
+    ]);
+  });
+
+  it("disputes 约束（#2559）：非法 kind、非法 verdict 得 23514；六个合法 verdict 都能写入", async () => {
+    await pool.query(
+      `INSERT INTO assignments (id, job_id, worker_id, requester_id, status, grabbed_at)
+       SELECT 'd-a-' || g, 'job-d-' || g, 'worker-1', 'requester-1', 'withdrawn', now()
+       FROM generate_series(1, 12) AS g`,
+    );
+    const insert = (
+      n: number,
+      kind: string,
+      verdict: string | null,
+    ): Promise<unknown> =>
+      pool.query(
+        "INSERT INTO disputes (assignment_id, job_id, kind, verdict_kind) VALUES ($1, $2, $3, $4)",
+        [`d-a-${n}`, `job-d-${n}`, kind, verdict],
+      );
+    // 非法 kind（近形写法不认）
+    await expect(insert(1, "no_show", null)).rejects.toMatchObject({
+      code: "23514",
+      constraint: "disputes_kind_check",
+    });
+    // 非法 verdict：旧集合外、新集合外的值都不认。两条 CHECK 互相独立，
+    // kind 与 verdict 的组合（如 rejection + noShowOverturned）约束不挡，
+    // 一致性由写入路径保证（openNoShowAppeal / resolveNoShowAppeal）。
+    await expect(insert(2, "rejection", "overturned")).rejects.toMatchObject({
+      code: "23514",
+      constraint: "disputes_verdict_kind_check",
+    });
+    // 六个合法 verdict 都能写入（存储层兜底的集合）
+    const verdicts = [
+      "payWorker",
+      "refundRequester",
+      "split",
+      "rework",
+      "noShowOverturned",
+      "noShowUpheld",
+    ];
+    for (const [i, verdict] of verdicts.entries()) {
+      await insert(5 + i, i < 4 ? "rejection" : "noShow", verdict);
+    }
+    const stored = await pool.query<{ kind: string; verdict_kind: string }>(
+      "SELECT kind, verdict_kind FROM disputes WHERE assignment_id LIKE 'd-a-%' ORDER BY seq",
+    );
+    expect(stored.rows).toEqual([
+      { kind: "rejection", verdict_kind: "payWorker" },
+      { kind: "rejection", verdict_kind: "refundRequester" },
+      { kind: "rejection", verdict_kind: "split" },
+      { kind: "rejection", verdict_kind: "rework" },
+      { kind: "noShow", verdict_kind: "noShowOverturned" },
+      { kind: "noShow", verdict_kind: "noShowUpheld" },
+    ]);
+  });
 
   it("「同一人」的判断在条件 UPDATE 里、不先读再写（#1608 验收标准 3）：确认的 UPDATE 等行锁期间提交人被改成确认人本人，放行后重新判定，返回 undefined、账本与确认留痕都不动", async () => {
     await seedContractAssignments();
