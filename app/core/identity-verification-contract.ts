@@ -240,6 +240,27 @@ export function identityVerificationStoreContract(
       }
     });
 
+    it("缺密文的通过先于查库校验：对已驳回的记录返回 missing-ciphertext 且记录不变", async () => {
+      await store.submit(submissionFor("worker-1", "iv-1"));
+      const rejected = await store.review("iv-1", {
+        verified: false,
+        reason: REJECT_REASON,
+        reviewerId: "operator-1",
+        at: REVIEWED_AT,
+      });
+      expect(rejected.ok).toBe(true);
+      const again = await store.review("iv-1", {
+        verified: true,
+        reviewerId: "operator-1",
+        at: REVIEWED_AT,
+        legalNameEnc: LEGAL_NAME_ENC,
+      });
+      expect(again).toEqual({ ok: false, error: "missing-ciphertext" });
+      if (rejected.ok) {
+        expectSameRecord(await store.latestFor("worker-1"), rejected.record);
+      }
+    });
+
     it("review 不存在的记录返回 not-found", async () => {
       expect(await store.review("iv-missing", {
         verified: true,

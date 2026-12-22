@@ -95,7 +95,8 @@ export interface IdentityVerificationStore {
    * 审核 pending 记录：通过时写两项密文 + 审核人 + 时刻，驳回时写
    * 理由（密文仍为空，传入的密文一律不存）。记录不存在返回
    * not-found，已终态返回 not-pending，通过但缺任一项密文（含空串）
-   * 返回 missing-ciphertext 且记录保持 pending。
+   * 返回 missing-ciphertext 且记录保持 pending；缺密文的校验先于
+   * not-found / not-pending（入参校验在查记录之前）。
    */
   review(id: string, review: IdentityVerificationReview): Promise<IdentityVerificationWriteResult>;
 }
@@ -186,11 +187,12 @@ export class InMemoryIdentityVerificationStore implements IdentityVerificationSt
     id: string,
     review: IdentityVerificationReview,
   ): Promise<IdentityVerificationWriteResult> {
+    // 入参校验先于查记录（对齐 PG 实现）：缺密文的通过一律 missing-ciphertext。
+    const missing = missingCiphertextOf(review);
+    if (missing !== undefined) return { ok: false, error: missing };
     const found = this.find(id);
     if (found === undefined) return { ok: false, error: "not-found" };
     if (found.status !== "pending") return { ok: false, error: "not-pending" };
-    const missing = missingCiphertextOf(review);
-    if (missing !== undefined) return { ok: false, error: missing };
     found.status = review.verified ? "verified" : "rejected";
     found.reviewedBy = review.reviewerId;
     found.reviewedAt = new Date(review.at.getTime());

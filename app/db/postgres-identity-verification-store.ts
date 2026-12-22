@@ -112,9 +112,10 @@ export class PostgresIdentityVerificationStore implements IdentityVerificationSt
     id: string,
     review: IdentityVerificationReview,
   ): Promise<IdentityVerificationWriteResult> {
-    if (!isPlausibleId(id)) return { ok: false, error: "not-found" };
+    // 入参校验先于查库（对齐内存实现）：缺密文的通过一律 missing-ciphertext。
     const missing = missingCiphertextOf(review);
     if (missing !== undefined) return { ok: false, error: missing };
+    if (!isPlausibleId(id)) return { ok: false, error: "not-found" };
     // 驳回时不存密文（传入的密文一律不落库），通过时才写两项密文。
     const changes = review.verified
       ? {
