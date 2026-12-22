@@ -40,6 +40,9 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // 距离说明（#2426），键与 en/worker.ts 一一对应。
   "worker.jobs.distanceNote": "距离按你的常驻地址估算：{area}",
   "worker.jobs.distanceNote.noHomeArea": "填写常驻地址后才能估算距离。",
+  // 「使用当前位置」（#2497），键与 en/worker.ts 一一对应。
+  "worker.jobs.useCurrentLocation": "使用当前位置",
+  "worker.jobs.distanceBasis.current": "按当前位置",
   // 工单详情（#235）：「抢单」是全站唯一的 accent 按钮
   "worker.jobDetail.metaTitle": "工单详情 · Worko",
   "worker.jobDetail.youReceive": "到手金额",
