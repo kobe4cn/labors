@@ -75,7 +75,12 @@ import type {
 import { JobPhotosAlreadySavedError } from "../core/ports";
 import { repositoryContract } from "../core/repository-contract";
 import { createChat } from "../core/chat";
-import { cacheKeyOf, createContentTranslator } from "../core/translation";
+import {
+  cacheKeyOf,
+  createBatchContentTranslator,
+  createContentTranslator,
+  sourceHashOf,
+} from "../core/translation";
 import { commandsFor, type PublishJobCommand } from "../auth/commands";
 import { createOrganizations } from "../core/organization";
 import { JOB_OPENED_CHANNEL, notifyJobListChanged } from "./job-events";
@@ -5501,6 +5506,71 @@ describePg("PostgresTranslationCache", () => {
       expect(calls).toBe(2);
     } finally {
       error.mockRestore();
+    }
+  });
+
+  // 列表一页批量取译文（#2476）：已有译文的行一次 SELECT 取出，查库
+  // 次数固定为 1，不随行数增长；全部命中时不调 Translator。
+  it("批量取 1 行已缓存标题：查库 1 次、不调 Translator、译文正确", async () => {
+    await cache.put(
+      sourceHashOf({ text: "Only title", lang: "en" }),
+      "zh-CN",
+      "[zh-CN] Only title",
+    );
+    let translatorCalls = 0;
+    const translateMany = createBatchContentTranslator(
+      {
+        translate: async () => {
+          translatorCalls += 1;
+          return "不应翻";
+        },
+      },
+      cache,
+    );
+    const query = vi.spyOn(pool, "query");
+    try {
+      const results = await translateMany(
+        [{ text: "Only title", lang: "en" }],
+        "zh-CN",
+      );
+      expect(results).toEqual(["[zh-CN] Only title"]);
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(translatorCalls).toBe(0);
+    } finally {
+      query.mockRestore();
+    }
+  });
+
+  it("批量取 5 行已缓存标题：查库仍是 1 次、不调 Translator、译文按输入顺序落位", async () => {
+    const titles = ["Title one", "Title two", "Title three", "Title four", "Title five"];
+    for (const title of titles) {
+      await cache.put(
+        sourceHashOf({ text: title, lang: "en" }),
+        "zh-CN",
+        `[zh-CN] ${title}`,
+      );
+    }
+    let translatorCalls = 0;
+    const translateMany = createBatchContentTranslator(
+      {
+        translate: async () => {
+          translatorCalls += 1;
+          return "不应翻";
+        },
+      },
+      cache,
+    );
+    const query = vi.spyOn(pool, "query");
+    try {
+      const results = await translateMany(
+        titles.map((title) => ({ text: title, lang: "en" })),
+        "zh-CN",
+      );
+      expect(results).toEqual(titles.map((title) => `[zh-CN] ${title}`));
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(translatorCalls).toBe(0);
+    } finally {
+      query.mockRestore();
     }
   });
 });
