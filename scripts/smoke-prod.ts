@@ -868,6 +868,8 @@ async function checkAddressLeak(port: number): Promise<void> {
       "/operator/reconciliation",
       "/operator/credential-types",
       "/operator/credentials",
+      // 身份核验审核队列（#2517）：列表 + 驳回表单，门禁一并挡非 Operator。
+      "/operator/identity",
       "/operator/tiers",
       "/operator/open-phases",
       // Job 列表页（#839，运营人工核对 1a）与详情页（#706）；财务的
@@ -1218,6 +1220,8 @@ async function checkMalformedIds(port: number, server: ProdServer): Promise<void
       "/operator/categories/plumbing",
       "/operator/credential-types",
       "/operator/credentials",
+      // 身份核验审核队列的驳回表单（#2517）。
+      "/operator/identity",
     ];
     for (const path of operatorFormPaths) {
       const crossOrigin = await postForm(port, path, {

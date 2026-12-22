@@ -48,6 +48,8 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.jobs.map.radiusLabel": "半径",
   "worker.jobs.map.radiusOption": "{km} 公里",
   "worker.jobs.map.clusterLabel": "{area} 有 {count} 张单",
+  // 中文没有单复数，与 clusterLabel 同文案；英文版用单数（见 en/worker.ts）。
+  "worker.jobs.map.clusterLabelOne": "{area} 有 {count} 张单",
   "worker.jobs.map.closeCards": "关闭",
   "worker.jobs.map.loading": "地图加载中…",
   "worker.jobs.map.unplaced": "{count} 张单的区域没法标在地图上，请在列表里查看",

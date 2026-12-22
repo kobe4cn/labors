@@ -559,6 +559,7 @@ describe("/operator 外壳渲染：质保入口（#1545）", () => {
     ).toEqual([
       ["/operator/jobs", false],
       ["/operator/credentials", false],
+      ["/operator/identity", false],
       ["/operator/disputes", false],
       ["/operator/warranty-claims", true],
       ["/operator/workers", false],
@@ -577,6 +578,7 @@ describe("/operator 外壳渲染：质保入口（#1545）", () => {
     ).toEqual([
       ["/operator/jobs", false],
       ["/operator/credentials", false],
+      ["/operator/identity", false],
       ["/operator/disputes", false],
       ["/operator/warranty-claims", true],
       ["/operator/workers", false],
@@ -641,6 +643,7 @@ describe("/operator 外壳渲染：Worker 入口（#1940）", () => {
     ).toEqual([
       ["/operator/jobs", false],
       ["/operator/credentials", false],
+      ["/operator/identity", false],
       ["/operator/disputes", false],
       ["/operator/warranty-claims", false],
       ["/operator/workers", true],
@@ -659,6 +662,7 @@ describe("/operator 外壳渲染：Worker 入口（#1940）", () => {
     ).toEqual([
       ["/operator/jobs", false],
       ["/operator/credentials", false],
+      ["/operator/identity", false],
       ["/operator/disputes", false],
       ["/operator/warranty-claims", false],
       ["/operator/workers", true],

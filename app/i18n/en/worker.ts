@@ -58,6 +58,8 @@ export default {
   "worker.jobs.map.radiusLabel": "Radius",
   "worker.jobs.map.radiusOption": "{km} km",
   "worker.jobs.map.clusterLabel": "{count} jobs in {area}",
+  // count=1 时用单数（#2599 review：英文单复数要正确）；中文没有单复数，两个键同文案。
+  "worker.jobs.map.clusterLabelOne": "{count} job in {area}",
   "worker.jobs.map.closeCards": "Close",
   "worker.jobs.map.loading": "Loading map…",
   "worker.jobs.map.unplaced":
