@@ -1220,13 +1220,13 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 补付分支（#2123）", 
       const title = (loaderData: unknown) =>
         pay.meta({ loaderData } as unknown as Route.MetaArgs);
       expect(title({ kind: "topUp", lang: "en" })).toEqual([
-        { title: "Pay the top-up · Labors" },
+        { title: "Pay the top-up · Worko" },
       ]);
       expect(title({ kind: "initial", lang: "en" })).toEqual([
-        { title: "Pay for this job · Labors" },
+        { title: "Pay for this job · Worko" },
       ]);
       expect(title(undefined)).toEqual([
-        { title: "Pay for this job · Labors" },
+        { title: "Pay for this job · Worko" },
       ]);
     });
   });

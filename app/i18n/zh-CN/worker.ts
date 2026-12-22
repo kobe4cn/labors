@@ -6,7 +6,7 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.shell.title": "可抢工单",
   "worker.shell.navLabel": "工人主导航",
   // 可抢列表（#235）
-  "worker.jobs.metaTitle": "抢单 · Labors",
+  "worker.jobs.metaTitle": "抢单 · Worko",
   "worker.jobs.empty.title": "现在没有可抢的工单",
   "worker.jobs.empty.description": "新工单会出现在这里，记得常回来看看。",
   // 资料未填全的引导（#1535）：键与 en/worker.ts 一一对应。
@@ -41,7 +41,7 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.jobs.distanceNote": "距离按你的常驻地址估算：{area}",
   "worker.jobs.distanceNote.noHomeArea": "填写常驻地址后才能估算距离。",
   // 工单详情（#235）：「抢单」是全站唯一的 accent 按钮
-  "worker.jobDetail.metaTitle": "工单详情 · Labors",
+  "worker.jobDetail.metaTitle": "工单详情 · Worko",
   "worker.jobDetail.youReceive": "到手金额",
   "worker.jobDetail.descriptionTitle": "工作内容",
   // Job 发布照片区块（#2268）：标题与每张图的 alt（带序号拼，写法同
@@ -95,7 +95,7 @@ const zhCN: Record<keyof typeof enWorker, string> = {
     "价格已变更，请确认新价格后再抢。",
   "worker.jobDetail.applyCredentials": "去申请资质",
   // Assignment 详情（#235 最小版：标题 + 状态 + 时间窗口）
-  "worker.assignment.metaTitle": "我的工单 · Labors",
+  "worker.assignment.metaTitle": "我的工单 · Worko",
   "worker.assignment.backToAssignments": "返回我的工单",
   // 到场签到 / 完工凭证（#320）
   "worker.assignment.checkIn.title": "到场签到",
@@ -287,7 +287,7 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // 说明。
   "worker.assignment.dispute.status.statementTitle": "你提交的 Dispute 说明",
   // 我的工单列表（#300）：进行中 / 已完成两个分段
-  "worker.assignments.metaTitle": "我的工单 · Labors",
+  "worker.assignments.metaTitle": "我的工单 · Worko",
   "worker.assignments.title": "我的工单",
   "worker.assignments.inProgress": "进行中",
   "worker.assignments.completed": "已完成",
@@ -302,7 +302,7 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // Warranty Claim（只认 open 状态，与详情页返修区块的状态文案不同义）
   "worker.assignments.warrantyPending": "返修申请待处理",
   // Worker 设置页（#384）：类目 / 设备 / Service Area（常驻 suburb + 半径）
-  "worker.me.metaTitle": "我的设置 · Labors",
+  "worker.me.metaTitle": "我的设置 · Worko",
   "worker.me.title": "我的设置",
   "worker.me.description": "你的类目、设备与接单范围决定你能看到哪些工单。",
   "worker.me.section.serviceArea": "接单范围",
@@ -403,7 +403,7 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // GLOSSARY「资金」一节：锁定中 / 待打款 / 未结 Recovery / 已打款累计；
   // 转账中与行状态的说法照运营侧 operator.payouts.lineStatus.*（#1705）。
   // Recovery 措辞参照 worker.assignments.recovery.*。
-  "worker.earnings.metaTitle": "收入 · Labors",
+  "worker.earnings.metaTitle": "收入 · Worko",
   "worker.earnings.title": "收入",
   "worker.earnings.locked": "锁定中",
   "worker.earnings.payable": "待打款",

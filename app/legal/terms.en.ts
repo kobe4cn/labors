@@ -11,7 +11,7 @@ const termsEn: LegalDoc = {
       heading: "About these terms",
       paragraphs: [
         "Placeholder text: this draft is awaiting final legal review and will be replaced with the lawyer-approved version.",
-        "These terms govern the use of the Labors platform, where Requesters post jobs with a fixed price and Workers grab and complete them.",
+        "These terms govern the use of the Worko platform, where Requesters post jobs with a fixed price and Workers grab and complete them.",
       ],
     },
     {

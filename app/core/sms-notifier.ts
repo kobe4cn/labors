@@ -23,8 +23,8 @@ import type {
  * 打开应用，拿 jobId 再查）。
  */
 const NEW_JOB_SMS: Record<Lang, string> = {
-  en: "A new job is available to grab. Open Labors to check details.",
-  "zh-CN": "有新的工单可以抢啦，打开 Labors 查看详情。",
+  en: "A new job is available to grab. Open Worko to check details.",
+  "zh-CN": "有新的工单可以抢啦，打开 Worko 查看详情。",
 };
 
 /**
@@ -33,8 +33,8 @@ const NEW_JOB_SMS: Record<Lang, string> = {
  * 同样不带链接、Job 标题、打回原因、地址、电话。
  */
 const EVIDENCE_REJECTED_SMS: Record<Lang, string> = {
-  en: "Your completion evidence was rejected. Open Labors to check details.",
-  "zh-CN": "你提交的完工凭证已被打回，打开 Labors 查看详情。",
+  en: "Your completion evidence was rejected. Open Worko to check details.",
+  "zh-CN": "你提交的完工凭证已被打回，打开 Worko 查看详情。",
 };
 
 /**
@@ -43,8 +43,8 @@ const EVIDENCE_REJECTED_SMS: Record<Lang, string> = {
  * 只发站内通知（#1114 的 decided 评论），没有对应短信文案。
  */
 const AUTO_GRABBED_SMS: Record<Lang, string> = {
-  en: "Your Auto-Grab Rule grabbed a job for you. Open Labors to check details.",
-  "zh-CN": "你的 Auto-Grab Rule 已为你抢到工单，打开 Labors 查看详情。",
+  en: "Your Auto-Grab Rule grabbed a job for you. Open Worko to check details.",
+  "zh-CN": "你的 Auto-Grab Rule 已为你抢到工单，打开 Worko 查看详情。",
 };
 
 export interface SmsNotifierDeps {

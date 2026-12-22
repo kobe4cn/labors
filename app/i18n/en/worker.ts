@@ -4,7 +4,7 @@ export default {
   "worker.shell.title": "Jobs",
   "worker.shell.navLabel": "Worker main navigation",
   // 可抢列表（#235）
-  "worker.jobs.metaTitle": "Jobs · Labors",
+  "worker.jobs.metaTitle": "Jobs · Worko",
   "worker.jobs.empty.title": "No open jobs right now",
   "worker.jobs.empty.description":
     "New jobs will appear here — check back soon.",
@@ -52,7 +52,7 @@ export default {
   "worker.jobs.distanceNote.noHomeArea":
     "Add your home address to see estimated distances.",
   // 工单详情（#235）：「抢单」是全站唯一的 accent 按钮
-  "worker.jobDetail.metaTitle": "Job details · Labors",
+  "worker.jobDetail.metaTitle": "Job details · Worko",
   "worker.jobDetail.youReceive": "You receive",
   "worker.jobDetail.descriptionTitle": "Description",
   // Job 发布照片区块（#2268）：标题与每张图的 alt（带序号拼，写法同
@@ -108,7 +108,7 @@ export default {
     "The price has changed. Please review the new price before grabbing.",
   "worker.jobDetail.applyCredentials": "Apply for credentials",
   // Assignment 详情（#235 最小版：标题 + 状态 + 时间窗口）
-  "worker.assignment.metaTitle": "Assignment · Labors",
+  "worker.assignment.metaTitle": "Assignment · Worko",
   "worker.assignment.backToAssignments": "Back to my assignments",
   // 到场签到 / 完工凭证（#320）
   "worker.assignment.checkIn.title": "Check in",
@@ -328,7 +328,7 @@ export default {
   // 说明，按阅读者语言显示译文（「机器翻译」「查看原文」用 common）。
   "worker.assignment.dispute.status.statementTitle": "Your dispute statement",
   // 我的工单列表（#300）：进行中 / 已完成两个分段
-  "worker.assignments.metaTitle": "My assignments · Labors",
+  "worker.assignments.metaTitle": "My assignments · Worko",
   "worker.assignments.title": "My assignments",
   "worker.assignments.inProgress": "In progress",
   "worker.assignments.completed": "Completed",
@@ -344,7 +344,7 @@ export default {
   // Warranty Claim（只认 open 状态，与详情页返修区块的状态文案不同义）
   "worker.assignments.warrantyPending": "Warranty Claim pending",
   // Worker 设置页（#384）：类目 / 设备 / Service Area（常驻 suburb + 半径）
-  "worker.me.metaTitle": "My settings · Labors",
+  "worker.me.metaTitle": "My settings · Worko",
   "worker.me.title": "My settings",
   "worker.me.description":
     "Your categories, equipment and service area decide which jobs you can see.",
@@ -455,7 +455,7 @@ export default {
   // 收入页（#686 拆 1/3）：汇总五个数与本人的 Payout 记录。Recovery
   // 措辞参照 worker.assignments.recovery.*；转账中与行状态的说法照运营
   // 侧 operator.payouts.lineStatus.*（#1705），卡片名不与已有卡重名。
-  "worker.earnings.metaTitle": "Earnings · Labors",
+  "worker.earnings.metaTitle": "Earnings · Worko",
   "worker.earnings.title": "Earnings",
   "worker.earnings.locked": "Locked in assignments",
   "worker.earnings.payable": "Ready for payout",

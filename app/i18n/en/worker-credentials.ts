@@ -1,7 +1,7 @@
 // English dictionary, keys for the Worker credentials page (worker.credentials.*).
 // Key sets across languages are kept identical via Record<MessageKey, string>.
 export default {
-  "worker.credentials.metaTitle": "My credentials · Labors",
+  "worker.credentials.metaTitle": "My credentials · Worko",
   "worker.credentials.title": "My credentials",
   "worker.credentials.description":
     "Submit licence and vetting applications, and keep track of their expiry.",

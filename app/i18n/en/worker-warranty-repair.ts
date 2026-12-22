@@ -7,7 +7,7 @@
 // across languages are kept identical via Record<keyof typeof
 // enWorkerWarrantyRepair, string>.
 const enWorkerWarrantyRepair = {
-  "worker.warrantyRepair.metaTitle": "Warranty repair · Labors",
+  "worker.warrantyRepair.metaTitle": "Warranty repair · Worko",
   "worker.warrantyRepair.title": "Warranty repair",
   "worker.warrantyRepair.job": "Job",
   "worker.warrantyRepair.suburb": "Suburb",

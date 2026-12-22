@@ -2,7 +2,7 @@
 // 不能写死在组件里。从 no-hardcoded-text 守卫抽出的纯函数，供它直测与扫描复用。
 // 走 TypeScript AST 而不是正则逐行扫：注释、{...} 表达式、泛型、单独成行的布尔
 // 属性名都不会被当成文本；带替换的模板字面量（TemplateExpression）不扫。
-// 品牌名 Labors 与登录页手机号占位符 021 000 0002 在允许清单里：前者是品牌标记、
+// 品牌名 Worko 与登录页手机号占位符 021 000 0002 在允许清单里：前者是品牌标记、
 // 后者是三语一致的示例号码，都不随语言变（#507 方案 C）。
 import ts from "typescript";
 
@@ -12,7 +12,7 @@ const HAS_LETTER = /\p{L}/u;
 // 这里只列会读给用户听的四个属性。
 const SCANNED_ATTRIBUTES = new Set(["aria-label", "placeholder", "title", "alt"]);
 
-const ALLOWED_TEXTS = new Set(["Labors", "021 000 0002"]);
+const ALLOWED_TEXTS = new Set(["Worko", "021 000 0002"]);
 
 function isHardcodedText(text: string): boolean {
   const trimmed = text.trim();

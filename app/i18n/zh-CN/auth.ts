@@ -3,9 +3,9 @@
 import enAuth from "../en/auth";
 
 const zhCN: Record<keyof typeof enAuth, string> = {
-  "auth.login.metaTitle": "登录 · Labors",
+  "auth.login.metaTitle": "登录 · Worko",
   "auth.login.title": "登录",
-  "auth.login.description": "用手机号登录 Labors，发布工单或抢单。",
+  "auth.login.description": "用手机号登录 Worko，发布工单或抢单。",
   "auth.phone.label": "手机号",
   "auth.phone.help": "新西兰手机号，如 021 000 0002",
   "auth.requestCode.submit": "获取验证码",
@@ -17,7 +17,7 @@ const zhCN: Record<keyof typeof enAuth, string> = {
   "auth.code.submit": "登录",
   "auth.code.changePhone": "换个手机号",
   "auth.role.title": "选择你的角色",
-  "auth.role.description": "这个手机号还没注册，你想怎么使用 Labors？",
+  "auth.role.description": "这个手机号还没注册，你想怎么使用 Worko？",
   "auth.role.requester": "发单方——发布一口价工单",
   "auth.role.worker": "工人——抢单并完成工单",
   "auth.error.invalid_phone": "请输入合法的手机号，如 021 000 0002。",

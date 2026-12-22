@@ -163,7 +163,7 @@ describe("ErrorBoundary：zh-CN 文案", () => {
 
 describe("ErrorBoundary：错误页标题用 h1 并设置页面标题（#221）", () => {
   // 四类 × 中英文：标题文字在 <h1> 里（类名 font-semibold 不变），页面标题
-  // 「<错误标题> · Labors」。renderToStaticMarkup 不做提升，<title> 原地
+  // 「<错误标题> · Worko」。renderToStaticMarkup 不做提升，<title> 原地
   // 序列化（真机 SSR 由 React 19 提升到 <head>）；撇号转义成 &#x27;。
   it.each([
     {
@@ -223,12 +223,12 @@ describe("ErrorBoundary：错误页标题用 h1 并设置页面标题（#221）"
       status: "500",
     },
   ])(
-    "$kind：标题在 h1 里、页面标题「<错误标题> · Labors」",
+    "$kind：标题在 h1 里、页面标题「<错误标题> · Worko」",
     ({ error, lang, heading, status }) => {
       const html = renderBoundary(error, lang);
 
       expect(html).toMatch(new RegExp(`<h1[^>]*>${heading}</h1>`));
-      expect(html).toContain(`<title>${heading} · Labors</title>`);
+      expect(html).toContain(`<title>${heading} · Worko</title>`);
       // 状态码那行保持 <p>，不变成第二个标题。
       expect(html).toMatch(new RegExp(`<p[^>]*>${status}</p>`));
     },
@@ -241,7 +241,7 @@ describe("ErrorBoundary：root loader 数据取不到时回落英文", () => {
 
     expect(html).toContain("Page not found");
     expect(html).not.toContain("页面不存在");
-    expect(html).toContain("<title>Page not found · Labors</title>");
+    expect(html).toContain("<title>Page not found · Worko</title>");
   });
 
   it("root loader 失败时 403 的回首页链接回落 /", () => {

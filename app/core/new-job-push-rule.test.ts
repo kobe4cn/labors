@@ -32,7 +32,7 @@ const END = new Date("2026-12-10T12:00:00.000Z");
 
 /** 新 Job 推送短信的英文默认文案（SmsNotifier，#16 人的决定：不带细节）。 */
 const NEW_JOB_SMS_EN =
-  "A new job is available to grab. Open Labors to check details.";
+  "A new job is available to grab. Open Worko to check details.";
 
 async function setup(options: {
   /** 短信白名单的谓词（#2471），传给 newJobPushRule。 */

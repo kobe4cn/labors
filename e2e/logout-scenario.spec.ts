@@ -32,7 +32,7 @@ const CHAT_WORKER_PHONE = "+64210000160";
 
 /** zh-CN 文案（common.home.*、common.ui.signOut、common.nav.worker.me、
  *  worker.shell.navLabel）写死字面量、不引字典：改了措辞这里要变红。 */
-const ZH_HOME_TITLE = "欢迎使用 Labors";
+const ZH_HOME_TITLE = "欢迎使用 Worko";
 const ZH_LOG_IN = "登录";
 const ZH_SIGN_OUT = "退出登录";
 const ZH_ME = "我的";
@@ -45,7 +45,7 @@ async function expectSignedOutHome(
 ): Promise<void> {
   await expect(page).toHaveURL("/");
   await expect(page.getByRole("heading", { level: 1 })).toHaveText(
-    lang === "zh-CN" ? ZH_HOME_TITLE : "Welcome to Labors",
+    lang === "zh-CN" ? ZH_HOME_TITLE : "Welcome to Worko",
   );
   const loginLink = page.getByRole("link", {
     name: lang === "zh-CN" ? ZH_LOG_IN : "Log in",

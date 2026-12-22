@@ -13,7 +13,7 @@ const privacyEn: LegalDoc = {
       heading: "About this policy",
       paragraphs: [
         "Placeholder text: this draft is awaiting final legal review and will be replaced with the lawyer-approved version.",
-        "This policy describes how Labors collects, uses, stores and protects personal information under the New Zealand Privacy Act 2020.",
+        "This policy describes how Worko collects, uses, stores and protects personal information under the New Zealand Privacy Act 2020.",
       ],
     },
     {

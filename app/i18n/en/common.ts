@@ -188,9 +188,9 @@ export default {
   "common.equipment.van": "Van",
   "common.equipment.trailer": "Trailer",
   // Public home page (#572): title, intro, and the link to /login.
-  "common.home.metaTitle": "Labors",
-  "common.home.title": "Welcome to Labors",
+  "common.home.metaTitle": "Worko",
+  "common.home.title": "Welcome to Worko",
   "common.home.description":
-    "Labors connects Requesters with skilled Workers in New Zealand.",
+    "Worko connects Requesters with skilled Workers in New Zealand.",
   "common.home.login": "Log in",
 } as const;

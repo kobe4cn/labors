@@ -11,7 +11,7 @@
 import type { Cents } from "../core/money";
 import type { Payout, PayoutBatchLineForExport } from "../core/ports";
 
-export const PAYOUT_PARTICULARS = "Labors";
+export const PAYOUT_PARTICULARS = "Worko";
 export const PAYOUT_CODE = "Payout";
 
 const CSV_HEADER =

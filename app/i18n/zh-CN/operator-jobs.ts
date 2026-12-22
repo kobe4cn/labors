@@ -5,7 +5,7 @@
 import enOperatorJobs from "../en/operator-jobs";
 
 const zhCN: Record<keyof typeof enOperatorJobs, string> = {
-  "operator.jobs.metaTitle": "工单 · Labors",
+  "operator.jobs.metaTitle": "工单 · Worko",
   "operator.jobs.title": "工单",
   "operator.jobs.description": "平台全部工单，最新的在最前面，供人工核对。",
   "operator.jobs.filterLabel": "按状态筛选",

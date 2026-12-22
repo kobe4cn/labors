@@ -6,7 +6,7 @@ import enWorkerAutoGrab from "../en/worker-auto-grab";
 
 const zhCN: Record<keyof typeof enWorkerAutoGrab, string> = {
   "worker.me.autoGrabLink": "Auto-Grab Rule",
-  "worker.autoGrab.metaTitle": "Auto-Grab Rule · Labors",
+  "worker.autoGrab.metaTitle": "Auto-Grab Rule · Worko",
   "worker.autoGrab.title": "Auto-Grab Rule",
   "worker.autoGrab.description": "设置系统替你自动抢开放工单的条件。",
   // 地区条件

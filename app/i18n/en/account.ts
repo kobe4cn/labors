@@ -1,7 +1,7 @@
 // English dictionary, keys for /account (account.*).
 // Key sets across languages are kept identical via Record<MessageKey, string>.
 export default {
-  "account.metaTitle": "Account · Labors",
+  "account.metaTitle": "Account · Worko",
   "account.title": "Account",
   "account.description":
     "Your display name is optional and only visible to you and Operators.",

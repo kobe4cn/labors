@@ -6,7 +6,7 @@ import type enOperatorRefundRegistration from "../en/operator-refund-registratio
 // 「按分录逐条退款」讲清楚，避免整单金额一次退掉；金额口径分普通分录
 // （等于分录）和拆分登记的分录（逐笔取较小值，#2309）两种。
 const zhCN: Record<keyof typeof enOperatorRefundRegistration, string> = {
-  "operator.refundRegistration.metaTitle": "网关外退款登记 · Labors",
+  "operator.refundRegistration.metaTitle": "网关外退款登记 · Worko",
   "operator.refundRegistration.title": "网关外退款登记",
   "operator.refundRegistration.description":
     "本工单账本里还没登记完的退款分录，请按 Stripe 退款号逐笔登记；分录金额全部登记后从列表消失。",

@@ -143,7 +143,7 @@ export function OperatorShell({
                   .filter(Boolean)
                   .join(" ")}
               >
-                Labors
+                Worko
               </span>
               {badgeLabel !== undefined && (
                 <span

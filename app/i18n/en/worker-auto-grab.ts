@@ -3,7 +3,7 @@
 // Key sets across languages are kept identical via Record<MessageKey, string>.
 export default {
   "worker.me.autoGrabLink": "Auto-Grab Rule",
-  "worker.autoGrab.metaTitle": "Auto-Grab Rule · Labors",
+  "worker.autoGrab.metaTitle": "Auto-Grab Rule · Worko",
   "worker.autoGrab.title": "Auto-Grab Rule",
   "worker.autoGrab.description":
     "Set the conditions the system uses to grab open Jobs for you automatically.",

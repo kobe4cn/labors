@@ -6,7 +6,7 @@
 // note, rejection reason, dispute statement, chat bodies) is shown as
 // written — no page-level labels needed for it.
 export default {
-  "operator.disputeEvidence.metaTitle": "Dispute evidence · Labors",
+  "operator.disputeEvidence.metaTitle": "Dispute evidence · Worko",
   "operator.disputeEvidence.title": "Dispute evidence",
   "operator.disputeEvidence.description":
     "Read-only history of this assignment for the decision: evidence, Rework, variations, dispute and chat.",

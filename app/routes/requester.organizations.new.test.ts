@@ -704,8 +704,8 @@ describe("/requester/organizations/new meta", () => {
           title?: string;
         }[]
       )[0]?.title;
-    expect(title("zh-CN")).toBe("注册 Organization · Labors");
-    expect(title("en")).toBe("Register an Organization · Labors");
-    expect(title(undefined)).toBe("Register an Organization · Labors");
+    expect(title("zh-CN")).toBe("注册 Organization · Worko");
+    expect(title("en")).toBe("Register an Organization · Worko");
+    expect(title(undefined)).toBe("Register an Organization · Worko");
   });
 });
