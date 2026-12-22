@@ -20,9 +20,8 @@
 //
 // 账号本文件专用（worker-2498 / requester-2498），不碰种子 worker-1。
 // 发码 60 秒限频：只在第一个 context 登录一次，第二个 context 复用
-// storageState（同一账号）。stub 的调用计数记在 sessionStorage（键
-// e2e.geoCalls，跨文档持久——往返详情页后仍能断言总次数），不与应用的
-// 键冲突；列表是所有 spec 共用的，卡片一律按 href 定位、只比较自己发的
+// storageState（同一账号）。定位 stub 与不外泄断言在
+// support/geolocation.ts（#2578 抽出）；列表是所有 spec 共用的，卡片一律按 href 定位、只比较自己发的
 // 两张卡的相对顺序。en 是新账号默认语言，zh-CN 用 switchLang 走真实的
 // /lang action，每个 zh 用例收尾恢复 en（users.lang 全账号共享）。
 import {
@@ -44,6 +43,16 @@ import { cancelE2eJob, publishE2eJob } from "./support/flow";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
 import { clickNav, forbidDirectNavigation } from "./support/navigation";
+import {
+  armNextFix,
+  assertNoCoordinateLeak,
+  collectRequests,
+  geoCalls,
+  stubGeolocation,
+  type CollectedRequest,
+  type E2eFix,
+  type RawFix,
+} from "./support/geolocation";
 import { fullPageScreenshot } from "./support/screenshot";
 
 const WORKER = {
@@ -61,14 +70,6 @@ const MOBILE = { width: 390, height: 844 };
 const MW_JOB_TITLE = "E2E current location 2498 Mount Wellington job";
 const OTA_JOB_TITLE = "E2E current location 2498 Ōtāhuhu job";
 
-/** 伪造定位的坐标形状（写法同 location-mismatch-scenario / main-flow）。 */
-type E2eFix = { latitude: number; longitude: number; accuracy: number };
-/** e2e.nextFix 的序列化形状：坐标可写成 "NaN" / "Infinity"（#2577）。 */
-type RawFix = {
-  latitude: number | string;
-  longitude: number | string;
-  accuracy: number | string;
-};
 
 const EN = {
   nav: /Worker main navigation/,
@@ -118,165 +119,6 @@ const DEVICE_FIX: E2eFix = {
   accuracy: 10,
 };
 
-/**
- * 伪造定位（写法照 location-mismatch-scenario 的 addInitScript stub）：
- * 按调用次序发 coordsByCall 里的坐标，没配到的那次按 code 1 拒绝。调用
- * 次数记进 sessionStorage（跨文档持久）；点击前往 sessionStorage 放
- * e2e.nextFix 可让下一次调用成功返回这组坐标（模拟「换一个给定位的
- * stub」再点一次）。
- */
-async function stubGeolocation(
-  page: Page,
-  coordsByCall: Record<number, E2eFix | undefined>,
-): Promise<void> {
-  await page.addInitScript(
-    ({ coordsByCall }: { coordsByCall: Record<number, E2eFix | undefined> }) => {
-      Object.defineProperty(Navigator.prototype, "geolocation", {
-        configurable: true,
-        get: () => ({
-          getCurrentPosition(
-            success: PositionCallback,
-            error?: PositionErrorCallback | null,
-          ) {
-            const calls =
-              Number(sessionStorage.getItem("e2e.geoCalls") ?? "0") + 1;
-            sessionStorage.setItem("e2e.geoCalls", String(calls));
-            const raw = sessionStorage.getItem("e2e.nextFix");
-            sessionStorage.removeItem("e2e.nextFix");
-            // e2e.nextFix 由测试自己写入，形状固定（RawFix）；坐标可以是
-            // "NaN" / "Infinity" 字符串（JSON 表达不了非有限数），在这里
-            // 经 Number() 还原成真正的非有限数字（#2577）。
-            const parsed =
-              raw === null ? undefined : (JSON.parse(raw) as RawFix);
-            const fix: E2eFix | undefined =
-              parsed === undefined
-                ? coordsByCall[calls]
-                : {
-                    latitude: Number(parsed.latitude),
-                    longitude: Number(parsed.longitude),
-                    accuracy: Number(parsed.accuracy),
-                  };
-            setTimeout(() => {
-              if (fix === undefined) {
-                error?.({
-                  code: 1,
-                  message: "denied",
-                } as GeolocationPositionError);
-              } else {
-                success({
-                  coords: fix,
-                  timestamp: Date.now(),
-                } as GeolocationPosition);
-              }
-            }, 0);
-          },
-        }),
-      });
-    },
-    { coordsByCall },
-  );
-}
-
-/** stub 的调用总次数（sessionStorage 持久，跨排序切换与详情往返）。 */
-const geoCalls = (page: Page) =>
-  page.evaluate(() => Number(sessionStorage.getItem("e2e.geoCalls") ?? "0"));
-
-/** 「下一次调用给定位」的一次性坐标（stub 读取后即清掉）。 */
-const armNextFix = (page: Page, fix: RawFix = DEVICE_FIX): Promise<void> =>
-  page.evaluate((next) => {
-    sessionStorage.setItem("e2e.nextFix", JSON.stringify(next));
-  }, fix);
-
-interface CollectedRequest {
-  url: string;
-  postData: string | null;
-  headers: Record<string, string>;
-}
-
-/** 收集整个 context 的所有请求（不外泄断言的原始材料）。 */
-function collectRequests(
-  context: BrowserContext,
-  into: CollectedRequest[],
-): void {
-  context.on("request", (request) => {
-    let postData: string | null = null;
-    try {
-      postData = request.postData();
-    } catch {
-      postData = "(unreadable body)";
-    }
-    into.push({
-      url: request.url(),
-      postData,
-      headers: request.headers(),
-    });
-  });
-}
-
-/** 断言用的坐标字符串：lat / lng 的原始字符串与 toFixed(2..6)。 */
-function coordNeedles(fix: { lat: number; lng: number }): string[] {
-  const needles = new Set<string>();
-  for (const value of [fix.lat, fix.lng]) {
-    needles.add(String(value));
-    for (let digits = 2; digits <= 6; digits++) {
-      needles.add(value.toFixed(digits));
-    }
-  }
-  return [...needles];
-}
-
-/**
- * 坐标不外泄（#2498 验收 2）：所有收集到的请求（URL、POST 数据、每个
- * 头）与 page.url()、页面上的 a[href] / form[action] / input 值都不含
- * 坐标。断言前先确认非空过：请求数 > 0；requireJobsData 时还要求至少
- * 一条列表 .data 请求（客户端导航真的发生过）。
- */
-async function assertNoCoordinateLeak(
-  page: Page,
-  requests: CollectedRequest[],
-  requireJobsData: boolean,
-): Promise<void> {
-  expect(requests.length).toBeGreaterThan(0);
-  const jobsDataCount = requests.filter((request) =>
-    request.url.includes("/worker/jobs.data"),
-  ).length;
-  if (requireJobsData) {
-    expect(jobsDataCount).toBeGreaterThanOrEqual(1);
-  }
-  const needles = coordNeedles(MW_CENTER);
-  for (const request of requests) {
-    for (const needle of needles) {
-      expect(request.url).not.toContain(needle);
-      if (request.postData !== null) {
-        expect(request.postData).not.toContain(needle);
-      }
-      for (const value of Object.values(request.headers)) {
-        expect(value).not.toContain(needle);
-      }
-    }
-  }
-  for (const needle of needles) {
-    expect(page.url()).not.toContain(needle);
-  }
-  const leaked = await page.evaluate(
-    ({ needles }: { needles: string[] }) =>
-      [
-        ...document.querySelectorAll("a[href], form[action], input"),
-      ]
-        .map((el) =>
-          [
-            el.getAttribute("href"),
-            el.getAttribute("action"),
-            (el as HTMLInputElement).value,
-          ]
-            .filter((v): v is string => typeof v === "string")
-            .join("\n"),
-        )
-        .filter((text) => needles.some((needle) => text.includes(needle))),
-    { needles },
-  );
-  expect(leaked).toEqual([]);
-}
 
 /** 自己发的两张卡的定位器与卡片距离元素（列表共用，按 href 找）。 */
 const mwCard = (page: Page) => page.locator(`a[href="/worker/jobs/${mwJobId}"]`);
@@ -422,7 +264,7 @@ test("拒绝定位（en，390×844）：按钮下出一句提示，距离与说�
   await expect(otaDistance(deniedPage)).toHaveText(HOME_OTA_EN);
   await expect(mwDistance(deniedPage)).toHaveText(HOME_MW_EN);
 
-  await assertNoCoordinateLeak(deniedPage, deniedRequests, false);
+  await assertNoCoordinateLeak(deniedPage, deniedRequests, false, MW_CENTER);
   expect(deniedPageErrors).toEqual([]);
 
   await takeShot(testInfo, "worker-2498-denied-390-en.png", deniedPage);
@@ -448,7 +290,7 @@ test("拒绝定位（zh-CN，390×844）：同一句提示是中文；截图（#
   await expect(otaDistance(deniedPage)).toHaveText(HOME_OTA_ZH);
   await expect(mwDistance(deniedPage)).toHaveText(HOME_MW_ZH);
 
-  await assertNoCoordinateLeak(deniedPage, deniedRequests, false);
+  await assertNoCoordinateLeak(deniedPage, deniedRequests, false, MW_CENTER);
   expect(deniedPageErrors).toEqual([]);
 
   await takeShot(testInfo, "worker-2498-denied-390-zh-CN.png", deniedPage);
@@ -466,7 +308,7 @@ test("失败后再成功：提示清掉、距离与「按距离」改按当前�
   await expect(page.getByTestId("location-failed")).toHaveText(EN.failed);
   // 「换一个给 Mount Wellington 中心点的 stub」再点：成功 → 提示清掉，
   // 距离改按当前位置。
-  await armNextFix(page);
+  await armNextFix(page, DEVICE_FIX);
   await button.click();
   await expect(page.getByTestId("location-failed")).toHaveCount(0);
   await expect(page.getByTestId("distance-note")).toHaveText(EN.noteCurrent);
@@ -480,7 +322,7 @@ test("失败后再成功：提示清掉、距离与「按距离」改按当前�
   await expect(page.getByTestId("distance-note")).toHaveText(EN.noteCurrent);
   await expect.poll(() => orderGap(page, mwJobId, otaJobId)).toBeLessThan(0);
 
-  await assertNoCoordinateLeak(page, deniedRequests, true);
+  await assertNoCoordinateLeak(page, deniedRequests, true, MW_CENTER);
   expect(deniedPageErrors).toEqual([]);
 });
 
@@ -532,7 +374,7 @@ test("给定位（en，390×844）：距离与排序改按当前位置，切排�
   await expect(otaDistance(page)).toHaveText(CURRENT_OTA_EN);
   await expect.poll(() => geoCalls(page)).toBe(1);
 
-  await assertNoCoordinateLeak(page, grantedRequests, true);
+  await assertNoCoordinateLeak(page, grantedRequests, true, MW_CENTER);
   expect(grantedPageErrors).toEqual([]);
 
   await takeShot(testInfo, "worker-2498-current-390-en.png", page);
@@ -551,7 +393,7 @@ test("给定位（zh-CN，390×844）：整页跳转（切语言）后从 sessio
   await expect(mwDistance(page)).toHaveText(CURRENT_MW_ZH);
   await expect(otaDistance(page)).toHaveText(CURRENT_OTA_ZH);
 
-  await assertNoCoordinateLeak(page, grantedRequests, true);
+  await assertNoCoordinateLeak(page, grantedRequests, true, MW_CENTER);
   expect(grantedPageErrors).toEqual([]);
 
   await takeShot(testInfo, "worker-2498-current-390-zh-CN.png", page);
@@ -608,7 +450,7 @@ test("改回常驻地址（en，390×844）：距离、标注、排序回到常�
   await expect.poll(() => geoCalls(page)).toBe(1);
 
   // 再点「使用当前位置」：重新请求一次定位，成功后切回当前位置版本。
-  await armNextFix(page);
+  await armNextFix(page, DEVICE_FIX);
   await currentButton.click();
   await expect(note).toHaveText(EN.noteCurrent);
   await expect(mwDistance(page)).toHaveText(CURRENT_MW_EN);
@@ -628,7 +470,7 @@ test("改回常驻地址（en，390×844）：距离、标注、排序回到常�
   for (const { label, fix, calls } of badFixes) {
     await test.step(label, async () => {
       if ((await homeButton.count()) === 0) {
-        await armNextFix(page);
+        await armNextFix(page, DEVICE_FIX);
         await currentButton.click();
         await expect(note).toHaveText(EN.noteCurrent);
       }
@@ -653,7 +495,7 @@ test("改回常驻地址（en，390×844）：距离、标注、排序回到常�
     });
   }
 
-  await assertNoCoordinateLeak(page, grantedRequests, true);
+  await assertNoCoordinateLeak(page, grantedRequests, true, MW_CENTER);
   expect(grantedPageErrors).toEqual([]);
 });
 
@@ -680,7 +522,7 @@ test("无 JS：SSR 常驻区域版本——没有按钮、没有提示（#2498�
     await expect(otaDistance(noJs)).toHaveText(HOME_OTA_EN);
     await expect(mwDistance(noJs)).toHaveText(HOME_MW_EN);
 
-    await assertNoCoordinateLeak(noJs, noJsRequests, false);
+    await assertNoCoordinateLeak(noJs, noJsRequests, false, MW_CENTER);
   } finally {
     await noJsContext.close();
   }
