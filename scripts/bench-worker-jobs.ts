@@ -58,6 +58,7 @@ import {
   type ExternalApiStub,
 } from "./external-api-stub";
 import { s3Env, startS3Stub, type S3Stub } from "./s3-stub";
+import { isPgErrorCode, truncateAllTables } from "./reuse-db";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
@@ -246,41 +247,6 @@ function withDatabase(url: string, database: string): string {
   const parsed = new URL(url);
   parsed.pathname = `/${database}`;
   return parsed.toString();
-}
-
-function isPgErrorCode(error: unknown, code: string): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    (error as { code?: unknown }).code === code
-  );
-}
-
-/** e2e 同款：复用库时迁移写过的配置表不清，测试留下的 test- 行要删。 */
-const PRESERVED_TABLES = new Set([
-  "categories",
-  "credential_types",
-  "open_phase_config",
-  "tier_rules",
-]);
-
-async function truncateAllTables(pool: Pool): Promise<void> {
-  const { rows } = await pool.query<{ tablename: string }>(
-    "SELECT tablename FROM pg_tables WHERE schemaname = 'public'",
-  );
-  const tables = rows
-    .map((row) => row.tablename)
-    .filter((name) => !PRESERVED_TABLES.has(name))
-    .map((name) => `"${name}"`)
-    .join(", ");
-  if (tables === "") {
-    return;
-  }
-  await pool.query(`TRUNCATE TABLE ${tables} RESTART IDENTITY CASCADE`);
-  // 复用库同时是 Vitest 的测试库：test- 前缀的类目与 Credential 类型
-  // 不进上面的清空，留下来会进 Worker 的资料/可见范围（写法同 e2e/run.ts）。
-  await pool.query("DELETE FROM categories WHERE id LIKE 'test-%'");
-  await pool.query("DELETE FROM credential_types WHERE id LIKE 'test-%'");
 }
 
 /** pg_stat_activity 采样：本库的锁等待与 active 峰值。 */
