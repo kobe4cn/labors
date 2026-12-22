@@ -199,7 +199,10 @@ describe.each([
 
 describe("/worker 外壳渲染：顶栏通知铃铛（#836）", () => {
   it("布局数据带 unreadCount: 2 时，顶栏有指向通知页的链接，aria-label 带未读数、角标显示 2", () => {
-    const html = renderLayout("en", "/worker/jobs", { lang: "en", unreadCount: 2 });
+    const html = renderLayout("en", "/worker/jobs", {
+      lang: "en",
+      unreadCount: 2,
+    });
 
     expect(html).toContain('href="/worker/notifications"');
     expect(html).toContain('aria-label="Notifications (2 unread)"');
@@ -220,8 +223,12 @@ describe("/worker 外壳渲染：顶栏通知铃铛（#836）", () => {
 
     expect(html).toContain('href="/worker/notifications"');
     expect(html).toContain('aria-label="通知"');
-    // 角标的 bg-primary 在 Worker 外壳里唯一（底栏选中项是 text-primary）。
-    expect(html).not.toContain("bg-primary");
+    // 只看通知链接内部：顶栏品牌 W 方块也用 bg-primary，不能拿整页判断。
+    const bell = html.slice(
+      html.indexOf('aria-label="通知"'),
+      html.indexOf("</a>", html.indexOf('aria-label="通知"')),
+    );
+    expect(bell).not.toContain("bg-primary");
   });
 });
 

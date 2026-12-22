@@ -3,6 +3,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
+import { BRAND_INITIAL } from "./brand";
 import { Bell, Briefcase, ClipboardList, Globe, User, Wallet } from "./icons";
 import type { NavItem } from "./nav";
 import { WorkerShell } from "./shell-worker";
@@ -49,6 +50,21 @@ function renderShell() {
 }
 
 describe("WorkerShell", () => {
+  it("顶栏左侧有品牌标识（W 方块 + Worko），h1 仍是当前屏幕标题", () => {
+    const html = renderShell();
+    const header = html.slice(
+      html.indexOf("<header"),
+      html.indexOf("</header>"),
+    );
+
+    expect(header).toContain(`>${BRAND_INITIAL}</span>Worko</span>`);
+    expect(header).toContain("bg-primary");
+    // 品牌在标题之前；页面唯一的 h1 只装标题，不含品牌名。
+    expect(header.indexOf("Worko")).toBeLessThan(header.indexOf("<h1"));
+    expect(html.match(/<h1[^>]*>([^<]*)<\/h1>/)?.[1]).toBe("Jobs");
+    expect(html.match(/<h1/g)).toHaveLength(1);
+  });
+
   it("底部标签栏四项文字都在，当前项有 aria-current 与 text-primary", () => {
     const html = renderShell();
 
@@ -116,8 +132,6 @@ describe("WorkerShell", () => {
   });
 
   it("导航带可区分的 aria-label", () => {
-    expect(renderShell()).toContain(
-      'aria-label="Worker main navigation"',
-    );
+    expect(renderShell()).toContain('aria-label="Worker main navigation"');
   });
 });
