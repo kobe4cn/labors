@@ -16,7 +16,12 @@
 // Worker Credential 的
 // 证件照片（#496，worker_credentials.photoRef）只给 Operator
 //（general / finance 两档都放：审核 Credential 归普通运营），上传照片的 Worker 本人、别的
-// Worker、Requester 一律 404（#14 决定 4）。打回照片与返工前的历史
+// Worker、Requester 一律 404（#14 决定 4）；身份核验照片（#2515，
+// ADR 0021）分两种：证件照（idPhotoRef）同样只给 Operator，Worker
+// 本人也不给（父票 #2510 decided 第 4 条）；自拍（selfieRef，即对外
+// 头像）给 Operator，Requester（含 Organization 的 Member）只在
+// selfieWindowOpen 的窗口内、对该 Worker 有一条自己能看到的
+// Assignment 时放行，Worker 本人一律不给。打回照片与返工前的历史
 // 完工照片也放行：#238 的产品决定，推翻 #49 决定 B1 中「打回照片不
 // 放行」那一句，历史完工照片靠打回时快照的 evidencePhotoRefs 保留
 // 引用（#321）；「无权」和「不存在」都返回同一个 404，不泄露 ref
@@ -33,9 +38,11 @@ import {
 } from "../core/job-photo-access";
 import {
   getServerDisputes,
+  getServerIdentityVerificationStore,
   getServerWarrantyClaimStore,
 } from "../core/marketplace.server";
 import { photoResponseContentType } from "../core/photo-content-type";
+import { selfieWindowOpen } from "../core/selfie-access";
 import { getServerRepository } from "../db/repository.server";
 import { isValidPhotoRef } from "../photos/photo-ref";
 import { getServerPhotoStore } from "../photos/photo-store.server";
@@ -95,7 +102,10 @@ export async function loader({ params, request }: Route.LoaderArgs) {
   // canViewAssignmentNow）就放行。再不行只有 Operator 能走证件照片分支
   //（#496）：按 worker_credentials.photoRef 查一条记录，命中放行
   //（#14 决定 4）；非 Operator 不调仓库方法，与查不到一样走同一个
-  // 404，不泄露 ref 是否存在。
+  // 404，不泄露 ref 是否存在。都查不到再走身份核验照片分支
+  //（#2515）：按核验记录的 photo ref 查一条记录（每请求固定 1 次），
+  // 证件照只给 Operator、自拍按窗口放行（规则见下面的分支注释），
+  // 记录里的两项密文不下发、拒绝时也不带 workerId。
   if (
     referencing === undefined ||
     !(await canViewAssignmentNow(user, referencing, isOrgMember))
@@ -156,7 +166,59 @@ export async function loader({ params, request }: Route.LoaderArgs) {
               ? await repo.findWorkerCredentialByPhotoRef(ref)
               : undefined;
           if (credential === undefined) {
-            throw data(null, { status: 404 });
+            // 身份核验照片（#2515，ADR 0021）：findByPhotoRef 不按
+            // 查看者过滤（#2540 验收补充），授权在这里自己做。记录只
+            // 读 workerId 与 kind：legalNameEnc / idNumberEnc 两项密文
+            // 不 return、不进 data、不打日志。
+            const verification =
+              await getServerIdentityVerificationStore().findByPhotoRef(ref);
+            if (verification === null) {
+              throw data(null, { status: 404 });
+            }
+            const { record, kind } = verification;
+            if (kind === "id") {
+              // 证件照：只给 Operator（general / finance 两档都放），
+              // Worker 本人也不给（父票 #2510 decided 第 4 条，比
+              // Credential 证件照更严的一种，放开也容易）。
+              if (user.role !== "operator") {
+                throw data(null, { status: 404 });
+              }
+            } else if (
+              user.role === "operator" ||
+              (user.role === "requester" && user.id !== record.workerId)
+            ) {
+              // 自拍：Operator 一律放行；Requester（含 Organization
+              // 的 Member）按窗口放行。Worker 本人不行（父票 #2510
+              // decided 第 4 条），其余角色（别的 Worker）也不行。
+              if (user.role === "requester") {
+                // 复用引用扫描已取的 assignments（不额外查库）：先按
+                // workerId 内存筛，再用窗口纯函数预筛（disputed 的单
+                // 才查 Dispute 取 resolvedAt，每条最多 1 次），最后按
+                // canViewAssignmentNow 判当事人（本单 Requester /
+                // Organization 的现任 Member），命中一条就放行。
+                const now = new Date();
+                let allowed = false;
+                for (const a of assignments) {
+                  if (a.workerId !== record.workerId) continue;
+                  const dispute =
+                    a.status === "disputed"
+                      ? await getServerDisputes().get(a.id)
+                      : undefined;
+                  if (!selfieWindowOpen(a, dispute?.resolvedAt, now)) {
+                    continue;
+                  }
+                  if (await canViewAssignmentNow(user, a, isOrgMember)) {
+                    allowed = true;
+                    break;
+                  }
+                }
+                if (!allowed) {
+                  throw data(null, { status: 404 });
+                }
+              }
+            } else {
+              throw data(null, { status: 404 });
+            }
           }
         }
       }
