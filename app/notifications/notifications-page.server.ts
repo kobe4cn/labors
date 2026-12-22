@@ -13,6 +13,7 @@ import { data, redirect } from "react-router";
 import { isPlausibleId } from "../core/ids";
 import { getServerNotifier } from "../core/marketplace.server";
 import type { NotificationEvent, User } from "../core/ports";
+import { RELIABILITY_CONFIG } from "../core/reliability";
 import { getServerRepository } from "../db/repository.server";
 import { t, type Lang } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
@@ -76,6 +77,8 @@ function jobIdForTitle(event: NotificationEvent): string | undefined {
     case "disputeResolved":
     case "assignmentAbandoned":
     case "assignmentAbandonedExpired":
+    case "assignmentNoShowWorker":
+    case "assignmentNoShow":
       return event.jobId;
     case "autoGrabbed":
       // 自动抢到（#1951）的文案插 Job 标题（loadNotificationsPage 已把
@@ -127,10 +130,19 @@ function textFor(
     case "disputeResolved":
     case "assignmentAbandoned":
     case "assignmentAbandonedExpired":
+    case "assignmentNoShow":
     case "autoGrabbed":
       return template
         .split("{title}")
         .join(titles.get(event.jobId) ?? event.jobId);
+    case "assignmentNoShowWorker":
+      // 扣分数取自 RELIABILITY_CONFIG（#2612）：不进 params，改了配置
+      // 文案跟着变，旧通知也按当前配置显示。
+      return template
+        .split("{title}")
+        .join(titles.get(event.jobId) ?? event.jobId)
+        .split("{points}")
+        .join(String(RELIABILITY_CONFIG.deductions.noShow));
     case "chatMessage": {
       // #1785：查到标题才换带标题的文案；回落不能照搬上面
       // titles.get(jobId) ?? jobId 的写法——那会把回落文案插成 Job

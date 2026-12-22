@@ -226,6 +226,31 @@ export function notifierContract(
         },
         expected: { kind: "assignmentAbandonedExpired", jobId: "job-ab2", assignmentId: "a-ab2" },
       },
+      // No-show 的两个 kind（#2612，ADR 0022）：只留 jobId 与
+      // assignmentId，扣分数、地址、电话一概不落库。
+      {
+        kind: "assignmentNoShowWorker",
+        event: {
+          kind: "assignmentNoShowWorker",
+          jobId: "job-ns1",
+          assignmentId: "a-ns1",
+          points: 40,
+          address: "1 Queen St",
+          phone: "0210000002",
+        },
+        expected: { kind: "assignmentNoShowWorker", jobId: "job-ns1", assignmentId: "a-ns1" },
+      },
+      {
+        kind: "assignmentNoShow",
+        event: {
+          kind: "assignmentNoShow",
+          jobId: "job-ns2",
+          assignmentId: "a-ns2",
+          points: 40,
+          phone: "0210000002",
+        },
+        expected: { kind: "assignmentNoShow", jobId: "job-ns2", assignmentId: "a-ns2" },
+      },
       // 自动抢单的两个 kind（#1951）：autoGrabbed 只留 jobId 与
       // assignmentId；autoGrabPaused 没有 params，多余的分数、地址、
       // 电话一概不落库（#27 的红线）。
@@ -381,6 +406,26 @@ export function notifierContract(
         kind: "assignmentAbandonedExpired",
         label: "assignmentId 是 null",
         event: { kind: "assignmentAbandonedExpired", jobId: "job-ab2", assignmentId: null },
+      },
+      {
+        kind: "assignmentNoShowWorker",
+        label: "缺 assignmentId",
+        event: { kind: "assignmentNoShowWorker", jobId: "job-ns1" },
+      },
+      {
+        kind: "assignmentNoShowWorker",
+        label: "jobId 是数字",
+        event: { kind: "assignmentNoShowWorker", jobId: 42, assignmentId: "a-ns1" },
+      },
+      {
+        kind: "assignmentNoShow",
+        label: "缺 assignmentId",
+        event: { kind: "assignmentNoShow", jobId: "job-ns2" },
+      },
+      {
+        kind: "assignmentNoShow",
+        label: "缺 jobId",
+        event: { kind: "assignmentNoShow", assignmentId: "a-ns2" },
       },
       {
         kind: "autoGrabbed",

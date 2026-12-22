@@ -873,6 +873,60 @@ describe("新通知 kind（#1778）：Requester 一侧的双语文案", () => {
   });
 });
 
+describe("No-show 通知（#2612）：Requester 一侧的双语文案", () => {
+  /**
+   * 共用 loader 直测（写法照上面 #1778 describe 的 textsOf）：造一个
+   * 真实 Job（标题 "Garden tidy-up"），发 assignmentNoShow 一条、
+   * jobId 不存在的一条（回落编号）。返回文案（reverse 后按 publish 顺序）。
+   */
+  async function textsOf(lang: "en" | "zh-CN") {
+    vi.resetModules();
+    const { loadNotificationsPage } = await import(
+      "../notifications/notifications-page.server"
+    );
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const notifier = getServerNotifier() as FakeNotifier;
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await publish(notifier, "requester-1", {
+      kind: "assignmentNoShow",
+      jobId: job.id,
+      assignmentId: "asg-ns",
+    });
+    await publish(notifier, "requester-1", {
+      kind: "assignmentNoShow",
+      jobId: "job-gone",
+      assignmentId: "asg-ns-gone",
+    });
+    const user: User = {
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+      sessionVersion: 0,
+      createdAt: new Date(),
+    };
+    const data = await loadNotificationsPage(
+      user,
+      lang,
+      new URL("http://x/requester/notifications"),
+    );
+    return data.rows.map((row) => row.text).reverse();
+  }
+
+  it("en：完整文案带 Job 标题，标题取不到时回落 Job 编号", async () => {
+    expect(await textsOf("en")).toEqual([
+      'The Worker did not arrive on time for job "Garden tidy-up". Please go to the job details to decide what to do.',
+      'The Worker did not arrive on time for job "job-gone". Please go to the job details to decide what to do.',
+    ]);
+  });
+
+  it("zh-CN：完整文案带 Job 标题（Worker 照译名表写「工人」）", async () => {
+    expect(await textsOf("zh-CN")).toEqual([
+      "工单「Garden tidy-up」的工人未按时到场，请到工单详情处理。",
+      "工单「job-gone」的工人未按时到场，请到工单详情处理。",
+    ]);
+  });
+});
+
 describe("/requester/notifications action：门禁", () => {
   it("未登录：302 到 /login", async () => {
     const { action } = await loadNotifications();
@@ -1213,6 +1267,23 @@ describe("/requester/notifications action：标记已读并跳转", () => {
 
     expect(result.status).toBe(302);
     expect(result.headers.get("Location")).toBe("/requester/jobs/job-abe");
+    expect(await notifier.unreadCount("requester-1")).toBe(0);
+  });
+
+  it("assignmentNoShow：302 到 /requester/jobs/:jobId，仍标记已读（#2612）", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "requester-1", {
+      kind: "assignmentNoShow",
+      jobId: "job-ns",
+      assignmentId: "asg-ns",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe("/requester/jobs/job-ns");
     expect(await notifier.unreadCount("requester-1")).toBe(0);
   });
 
