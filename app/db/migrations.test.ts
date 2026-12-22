@@ -511,3 +511,58 @@ describe("迁移白名单只放行 0086 的那一句 DROP CONSTRAINT（#2343）"
     expect(create).toBeLessThan(drop);
   });
 });
+
+describe("迁移白名单只放行 0095 的那一句 DROP INDEX（#2555）", () => {
+  const whitelistedSql = [
+    'CREATE UNIQUE INDEX "assignments_job_id_live_unique" ON "assignments" USING btree ("job_id") WHERE abandoned_at IS NULL AND no_show_at IS NULL;--> statement-breakpoint',
+    'DROP INDEX "assignments_job_id_active_unique";',
+  ].join("\n");
+
+  it("白名单句子在 0095_ 文件里放行（先建新索引后删旧索引）", () => {
+    expect(forbiddenIn("0095_anything.sql", whitelistedSql)).toEqual([]);
+  });
+
+  it("同一句换一个文件名就失败（0064_ 的 DROP INDEX 白名单不串用）", () => {
+    for (const file of ["0096_next_one.sql", "0064_anything.sql"]) {
+      const violations = forbiddenIn(file, whitelistedSql);
+      expect(violations.length).toBeGreaterThan(0);
+      expect(violations.join("；")).toContain("DROP");
+    }
+  });
+
+  it("换一个索引名、改大小写或加 IF EXISTS 都失败", () => {
+    for (const sql of [
+      whitelistedSql.replace('"assignments_job_id_active_unique"', '"assignments_pkey"'),
+      whitelistedSql.replace("DROP INDEX", "drop index"),
+      whitelistedSql.replace("DROP INDEX", "DROP INDEX IF EXISTS"),
+    ]) {
+      expect(forbiddenIn("0095_anything.sql", sql).length).toBeGreaterThan(0);
+    }
+  });
+
+  it("白名单文件里另有一条 DROP TABLE 也失败", () => {
+    const sql = `${whitelistedSql}\n--> statement-breakpoint\nDROP TABLE "assignments";`;
+    expect(forbiddenIn("0095_anything.sql", sql).length).toBeGreaterThan(0);
+  });
+
+  it("真实的 0095 迁移依赖白名单，新索引带两项条件，且先建新索引后删旧索引", () => {
+    const files = migrationFiles().filter((name) => name.startsWith("0095_"));
+    expect(files, "drizzle/ 下应有且只有一个 0095_ 迁移").toHaveLength(1);
+    const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
+    expect(forbiddenIn(files[0], sql)).toEqual([]);
+    expect(forbiddenIn("0099_not_whitelisted.sql", sql).length).toBeGreaterThan(0);
+    // 新索引的条件是 abandoned_at 与 no_show_at 两项（#2533 D3）
+    expect(sql).toContain(
+      'CREATE UNIQUE INDEX "assignments_job_id_live_unique"',
+    );
+    expect(sql).toContain(
+      "WHERE abandoned_at IS NULL AND no_show_at IS NULL",
+    );
+    // 先接上新索引再拆旧索引，唯一性全程不落空
+    const create = sql.indexOf('CREATE UNIQUE INDEX "assignments_job_id_live_unique"');
+    const drop = sql.indexOf('DROP INDEX "assignments_job_id_active_unique"');
+    expect(create).toBeGreaterThan(-1);
+    expect(drop).toBeGreaterThan(-1);
+    expect(create).toBeLessThan(drop);
+  });
+});
