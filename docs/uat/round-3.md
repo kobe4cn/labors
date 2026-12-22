@@ -8,7 +8,7 @@
 
 第二轮之后新上的功能都在本轮：Organization（成员、付款上限、组织付款方式）、改价与补付（Top-up）、Variation、取消退款、Dispute 四眼裁决（普通运营提交、财务确认或驳回）、质保 Claim 与另派返修、Recovery、Ban、Auto-Grab Rule、Tier 与开放阶段、Worker 列表实时刷新、外部退款登记、对账页、中文界面和机器翻译。
 
-**不发真实短信**：本地环境的短信凭据故意填假值，所有短信都会失败、只记日志。验证码用脚本取（5.2）。和用户一起正式走 UAT 时，如果要测真实短信，再单独换凭据和号码。
+**短信默认不发真实**：本地环境的短信凭据故意填假值（第 4 节），所有短信都会失败、只记日志；`SMS_ALLOWLIST` 没配时名单过滤不生效，每条短信都走到 AWS、失败只记日志。验证码用脚本取（5.2）。和用户一起正式走 UAT 时，如果要发真短信：换成真实 AWS 沙箱凭据，并把用户的真实号码写进 `SMS_ALLOWLIST`（见第 4 节，#2471）——名单内的号码走真实 AWS，名单外的号码不调 AWS、新单推送整条跳过。
 
 ## 1. 原则：复用现有容器，不新起容器
 
@@ -57,10 +57,19 @@ S3_ACCESS_KEY_ID=<同开发>
 S3_SECRET_ACCESS_KEY=<同开发>
 S3_BUCKET=labors-uat-r3-photos
 
-# 开发环境不配就启动不了。故意填假值：所有短信都发送失败，不会给演示号码发真短信。
+# 开发环境不配就启动不了。短信有两种配法：
+# ① 默认（本地自查）：下面三行 AWS 配置故意填假值，所有短信都发送失败、
+#    只记日志，不会给演示号码发真短信；验证码用脚本取（5.2），
+#    SMS_ALLOWLIST 留空。
+# ② 和用户正式走 UAT（#2471）：三行 AWS 换成真实 AWS 沙箱凭据（沙箱只能
+#    发到已在沙箱里验证过的号码，用户的真实号码要先验证），并把用户的
+#    真实号码写进 SMS_ALLOWLIST（逗号分隔）——名单内的号码才发得出去，
+#    名单外的号码不调 AWS，登录进填码步骤（取码仍用脚本）、新单推送
+#    整条跳过。
 AWS_SMS_REGION=ap-southeast-2
 AWS_SMS_ACCESS_KEY_ID=UAT_DUMMY_NO_REAL_SMS
 AWS_SMS_SECRET_ACCESS_KEY=UAT_DUMMY_NO_REAL_SMS
+SMS_ALLOWLIST=
 
 # 真实外部服务（测试账号）
 ADDRESSFINDER_KEY=<同开发>
@@ -98,7 +107,7 @@ stripe listen \
   --forward-to localhost:5173/payments/stripe/webhook
 ```
 
-调度日志里每条推送都会有 `sms failed …: SmsSendError`，这是假短信凭据的预期结果，不是问题。
+调度日志里每条推送都会有 `sms failed …: SmsSendError`，这是默认假短信凭据（第 4 节 ①）的预期结果，不是问题。换成联合 UAT 配置（真凭据 + `SMS_ALLOWLIST`，第 4 节 ②）后：名单内的 Worker 发真短信、不再有这条报错；名单外的 Worker 在抢名额之前就被跳过，日志里连推送记录都没有（不发、不占当日上限，#2471）。
 
 ### 5.3 登录与取验证码
 
@@ -387,7 +396,7 @@ psql postgres://crm:crm@localhost:5432/labors_uat_r3 -c \
 | J15 | 质保 Claim 超时 | 提出后 5 个 NZ 工作日（不算公共假日）原 Worker 没提交返修 | 状态 "Warranty Claim timed out"，进 `/operator/warranty-claims`（"Timed out"）；原 Worker 扣 10 分 | `warranty_claims.raised_at` |
 | J16 | 另派返修超时 | 指派后 5 个工作日仍是 "Assigned" | 返修单变成 "Timed out"，Claim 回到队列 | `warranty_repairs.assigned_at` |
 | J17 | Recovery 滞留 | 最近一次扣回后满 90 天 | Claim 变成 "Recovery of the refund escalated" | 账本时间 |
-| J18 | 短信 | 所有推送和提醒 | 短信是假配置，每次都失败只记日志（`… sms failed …: SmsSendError`）；核对同一事件不会无限重试 | — |
+| J18 | 短信 | 所有推送和提醒 | 默认假凭据（第 4 节 ①）：每次都失败只记日志（`… sms failed …: SmsSendError`），核对同一事件不会无限重试。联合 UAT 配置（②）：名单内的号码收到真短信，名单外的号码不发送、不写推送记录、不占每日上限（#2471） | — |
 
 ### 未找到实现
 

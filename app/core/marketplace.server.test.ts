@@ -54,6 +54,13 @@ const state = vi.hoisted(() => ({
   // #1452 的 .env 用例：startupEnv 读这个路径的 .env，代替 process.chdir
   // （Stryker 在 worker 线程里跑 vitest，worker 里不支持 chdir）。
   dotenvPath: undefined as string | undefined,
+  // #2471：两条推送规则收到的 deps（smsAllows 接线）。
+  newJobPushRuleDeps: [] as Parameters<
+    typeof import("./new-job-push-rule").newJobPushRule
+  >[0][],
+  openPhasePushRuleDeps: [] as Parameters<
+    typeof import("./open-phase-push-rule").openPhasePushRule
+  >[0][],
 }));
 
 vi.mock("../config/startup-env.server", async (importOriginal) => {
@@ -223,6 +230,34 @@ vi.mock("./marketplace", async (importOriginal) => {
   };
 });
 
+// #2471：记录两条推送规则收到的 deps 后委托真实现（规则照常跑，既有
+// 的 dueRules 接线用例不受影响）。
+vi.mock("./new-job-push-rule", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./new-job-push-rule")>();
+  return {
+    newJobPushRule: (
+      deps: Parameters<typeof actual.newJobPushRule>[0],
+    ) => {
+      state.newJobPushRuleDeps.push(deps);
+      return actual.newJobPushRule(deps);
+    },
+  };
+});
+
+vi.mock("./open-phase-push-rule", async (importOriginal) => {
+  const actual = await importOriginal<
+    typeof import("./open-phase-push-rule")
+  >();
+  return {
+    openPhasePushRule: (
+      deps: Parameters<typeof actual.openPhasePushRule>[0],
+    ) => {
+      state.openPhasePushRuleDeps.push(deps);
+      return actual.openPhasePushRule(deps);
+    },
+  };
+});
+
 vi.mock("./fakes/instant-payment", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("./fakes/instant-payment")>();
@@ -250,6 +285,8 @@ beforeEach(() => {
   state.stripeOptions = [];
   state.stripeStub = undefined;
   state.dotenvPath = undefined;
+  state.newJobPushRuleDeps = [];
+  state.openPhasePushRuleDeps = [];
   stubFakeSmsEnv();
   stubStripeEnv();
   vi.resetModules();
@@ -2487,4 +2524,56 @@ describe("getServerOrganizations", () => {
     );
   });
 
+});
+
+// 短信白名单的推送接线（#2471）：组装时读一份 smsAllowlistFromEnv，
+// 两条推送规则共用同一个谓词；没配名单（undefined，含生产）不传，行为
+// 不变。谓词的比较口径：User.phone 的 E.164 原值先过 normalizePhone。
+describe("短信白名单的推送接线（#2471）", () => {
+  it("配了 SMS_ALLOWLIST：两条推送规则收到同一个 smsAllows 谓词，号码规范化后与名单比较", async () => {
+    vi.stubEnv("SMS_ALLOWLIST", "+64210000001, 0210000002");
+    const { getServerMarketplace } = await import("./marketplace.server");
+    getServerMarketplace();
+
+    expect(state.newJobPushRuleDeps).toHaveLength(1);
+    expect(state.openPhasePushRuleDeps).toHaveLength(1);
+    const newJobAllows = state.newJobPushRuleDeps[0]!.smsAllows;
+    const openPhaseAllows = state.openPhasePushRuleDeps[0]!.smsAllows;
+    expect(typeof newJobAllows).toBe("function");
+    expect(typeof openPhaseAllows).toBe("function");
+    // 同一次组装读出来的同一份名单：两个谓词对同一个号码判定一致。
+    for (const phone of [
+      "+64210000001",
+      "021 000 0002", // 名单第二项按本地写法配，规范化后命中
+      "+64219999999", // 名单外
+      "not-a-phone", // 过不了 normalizePhone，按名单外处理
+    ]) {
+      expect(newJobAllows!(phone)).toBe(openPhaseAllows!(phone));
+    }
+    expect(newJobAllows!("+64210000001")).toBe(true);
+    expect(newJobAllows!("0210000002")).toBe(true);
+    expect(newJobAllows!("+64219999999")).toBe(false);
+    expect(newJobAllows!("not-a-phone")).toBe(false);
+  });
+
+  it("没配名单（SMS_ALLOWLIST 为空串）：两条推送规则不收 smsAllows，推送行为不变", async () => {
+    // beforeEach 已把 SMS_ALLOWLIST stub 成空串（按没配名单算）。
+    const { getServerMarketplace } = await import("./marketplace.server");
+    getServerMarketplace();
+
+    expect(state.newJobPushRuleDeps).toHaveLength(1);
+    expect(state.openPhasePushRuleDeps).toHaveLength(1);
+    expect(state.newJobPushRuleDeps[0]!.smsAllows).toBeUndefined();
+    expect(state.openPhasePushRuleDeps[0]!.smsAllows).toBeUndefined();
+  });
+
+  it("生产环境配了 SMS_ALLOWLIST 也不传 smsAllows：smsAllowlistFromEnv 兜底返回 undefined（启动判定已拒绝生产配置）", async () => {
+    state.production = true;
+    vi.stubEnv("SMS_ALLOWLIST", "+64210000001");
+    const { getServerMarketplace } = await import("./marketplace.server");
+    getServerMarketplace();
+
+    expect(state.newJobPushRuleDeps[0]!.smsAllows).toBeUndefined();
+    expect(state.openPhasePushRuleDeps[0]!.smsAllows).toBeUndefined();
+  });
 });
