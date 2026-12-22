@@ -22,7 +22,7 @@ Worker 主动点「使用当前位置」后浏览器才取定位；定位只在�
 
 ## 底图用 LINZ Basemaps
 
-- 用 LINZ Basemaps 的栅格 XYZ 瓦片（WebMercatorQuad 投影，topographic 样式），免费。
+- 用 LINZ Basemaps 的栅格 XYZ 瓦片（WebMercatorQuad 投影，topo-raster 图层，即 NZ Topo50 栅格地形图），免费。LINZ 的 topographic 样式只提供矢量瓦片，栅格 .png 请求返回 404，所以不用它（联合 UAT 用真实 key 实测后更正）。
 - 界面上必须**明显标注 CC BY 4.0** 来源，并链接 LINZ 的署名页。
 - key 分两级：开发和验收用标准 key（90 天过期、每月 100 万次瓦片请求）；生产用人工申请的 Developer key（免费、不限量、不过期、绑定域名），申请由 #2449（人做）落地。
 - 现有 `LINZ_API_KEY` 是 LINZ 数据服务（NZ Suburbs 等数据集）的 key，**不能用于底图**；底图另设单独的 key 配置。
