@@ -4933,6 +4933,75 @@ test.describe.serial("主链路", () => {
     await expect(row.getByText("Withdrawn", { exact: true })).toHaveCount(0);
   });
 
+  // No-show 后取消（#2602，票面 Browser check；ADR 0022）：Worker 被判
+  // No-show（Assignment 转 withdrawn、写 noShowAt，Job 仍 grabbed）后，
+  // 详情页照旧有「Cancel job」；确认框换成全额退款文案，Job 价格与
+  // Service Fee 各一行（ADR 0004 分开展示）。确认后 Job 变 Cancelled、
+  // 取消按钮消失，账本把 SECURED 与 FEE 都退回 Requester。没有 No-show
+  // 种子数据：把 Time Window 挪到 2 小时前，跑一轮 noShowRule 造数据。
+  test("No-show 后取消：确认框写明全额退款（Job 价格与 Service Fee 两行），取消后 Cancelled 且两笔都退（#2602）", async () => {
+    const page = requesterPage!;
+    const job = await publishE2eJob("requester-1", "E2E no-show cancel job");
+    // 现建 Worker 抢单：withdrawn Assignment 会进 Worker 的「已完成」列表，
+    // 不弄脏共享的 worker-1（同上面 Grab 后取消的用例）。
+    const grabber = await repo.createUser({
+      phone: "+64210002602",
+      role: "worker",
+    });
+    const assignment = await grab(grabber.id, job.id);
+    const moved = await pool.query(
+      "update jobs set time_window_start = now() - interval '2 hours', time_window_end = now() + interval '3 hours' where id = $1",
+      [job.id],
+    );
+    expect(moved.rowCount).toBe(1);
+    await noShowRule({ repo: rawRepo })(new Date());
+    const judged = await repo.getAssignment(assignment.id);
+    expect(judged?.status).toBe("withdrawn");
+    expect(judged?.noShowAt).toBeInstanceOf(Date);
+    expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+
+    // 1. 已判 No-show 的单：取消入口在。
+    await page.goto(`/requester/jobs/${job.id}`);
+    const cancelButton = page.getByRole("button", { name: "Cancel job" });
+    await expect(cancelButton).toBeVisible();
+
+    // 2. 确认框：全额退款正文，Job 价格与 Service Fee 两行退回金额。
+    await cancelButton.click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toBeVisible();
+    await expect(
+      dialog.getByText(
+        "The worker was marked as a no-show. Cancelling will refund everything you paid for this job:",
+      ),
+    ).toBeVisible();
+    await expect(
+      dialog.getByText("Job price (refunded)", { exact: true }).locator(".."),
+    ).toContainText("NZ$120.00");
+    await expect(
+      dialog.getByText("Service Fee (refunded)", { exact: true }).locator(".."),
+    ).toContainText("NZ$6.30");
+    await expect(dialog).not.toContainText("the Service Fee is not refunded");
+
+    // 3. 确认取消：标题徽章变 Cancelled，取消按钮消失。
+    await dialog.getByRole("button", { name: "Cancel job" }).click();
+    await expect(
+      page
+        .getByRole("heading", { level: 1 })
+        .getByText("Cancelled", { exact: true }),
+    ).toBeVisible();
+    await expect(cancelButton).toHaveCount(0);
+
+    // 账本：SECURED 与 FEE 各退一笔给 Requester，金额等于托管与服务费。
+    expect((await repo.getJob(job.id))?.status).toBe("cancelled");
+    const refunds = (await repo.listLedgerEntries())
+      .filter((entry) => entry.jobId === job.id && entry.to === "REQUESTER:requester-1")
+      .map((entry) => ({ from: entry.from, amount: entry.amount, memo: entry.memo }));
+    expect(refunds).toEqual([
+      { from: `SECURED:${job.id}`, amount: 12000, memo: "Refund Secured Amount" },
+      { from: "FEE", amount: 630, memo: "Refund Service Fee" },
+    ]);
+  });
+
   test("不存在的 jobId 与别的 Requester 的 Job：都是 404 错误页", async () => {
     const page = requesterPage!;
     const missing = await page.goto("/requester/jobs/does-not-exist");
@@ -9660,6 +9729,42 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("Reliability −40", { exact: true })).toBeVisible();
     await expect(page.getByText("已放弃")).toHaveCount(0);
     await expect(page.getByRole("button", { name: "提交签到" })).toHaveCount(0);
+
+    // 5. 「我的任务」列表的 No-show 徽章（#2551，票面 Browser check）：
+    //    Completed 组里这张单的卡片恰好一张，徽章是 "No-show"，不再是
+    //    "Withdrawn"；切到中文同一张卡仍是 "No-show"，不是「已退出」。
+    //    对照（放弃的单在列表仍显示 Withdrawn / 已退出）由 #631 放弃
+    //    用例的既有断言覆盖。上面规则把两张挪过截止的单都判了 No-show，
+    //    这里按 href 只看其中一张卡。上一步停在中文详情页，先切回英文
+    //    打开列表。
+    await switchLang(page, "en", "/worker/assignments");
+    const completedGroup = page.locator("section", {
+      has: page.getByRole("heading", { name: "Completed" }),
+    });
+    const noShowListCard = completedGroup.locator(
+      `a[href="/worker/assignments/${lateAssignment.id}"]`,
+    );
+    await expect(noShowListCard).toHaveCount(1);
+    await expect(
+      noShowListCard.getByText("No-show", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      noShowListCard.getByText("Withdrawn", { exact: true }),
+    ).toHaveCount(0);
+    await switchLang(page, "zh-CN", "/worker/assignments");
+    const completedGroupZh = page.locator("section", {
+      has: page.getByRole("heading", { name: "已完成" }),
+    });
+    const noShowListCardZh = completedGroupZh.locator(
+      `a[href="/worker/assignments/${lateAssignment.id}"]`,
+    );
+    await expect(noShowListCardZh).toHaveCount(1);
+    await expect(
+      noShowListCardZh.getByText("No-show", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      noShowListCardZh.getByText("已退出", { exact: true }),
+    ).toHaveCount(0);
     await switchLang(page, "en", "/worker/assignments");
     } finally {
       await context.close();

@@ -5261,6 +5261,162 @@ describe("cancelJob：Grab 后取消（#19）", () => {
   });
 });
 
+describe("cancelJob：No-show 后取消并全额退款（#2602，ADR 0022）", () => {
+  /**
+   * 发布（plumbing：费率 5% + $0.30，FEE 530 才有得退）→ Grab → 拨过
+   * No-show 截止并跑一轮 noShowRule 判定。照「No-show 判定后再签到被拒
+   * …（#2547）」造：窗口 12-09 08:00–12:00Z，默认宽限 30 分钟，09:00
+   * 判定。没有 No-show 种子数据，测试里自己跑 noShowRule。
+   */
+  async function noShowJudgedPlumbingAssignment() {
+    const ctx = await setup();
+    await grantPlumberCredential(ctx.repo);
+    const job = await ctx.marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+    const assignment = await ctx.marketplace.grab("w1", job.id);
+    const judgedAt = new Date("2026-12-09T09:00:00.000Z");
+    ctx.clock.set(judgedAt);
+    await noShowRule({ repo: ctx.repo })(ctx.clock.now());
+    const judged = await ctx.marketplace.getAssignment(assignment.id);
+    expect(judged?.status).toBe("withdrawn");
+    expect(judged?.noShowAt?.getTime()).toBe(judgedAt.getTime());
+    return { ...ctx, job, assignment, judgedAt };
+  }
+
+  it("取消已判 No-show 的单：Job 转 cancelled，SECURED 与 FEE 全额退给 Requester，状态与分录同事务、账本借贷平衡", async () => {
+    const { marketplace, clock, job, assignment, judgedAt } =
+      await noShowJudgedPlumbingAssignment();
+    const cancelledAt = clock.now();
+
+    const cancelled = await marketplace.cancelJob("r1", job.id);
+
+    expect(cancelled).toEqual({ ...job, status: "cancelled" });
+    expect(await marketplace.getJob(job.id)).toEqual(cancelled);
+    // Assignment 原样保留 withdrawn：noShowAt 不动、不写 abandonedAt。
+    const after = await marketplace.getAssignment(assignment.id);
+    expect(after).toMatchObject({ status: "withdrawn" });
+    expect(after?.noShowAt?.getTime()).toBe(judgedAt.getTime());
+    expect(after?.abandonedAt).toBeUndefined();
+    // 两笔退款（refundEntriesForJob）：SECURED 与 FEE 各一笔、都退给
+    // Requester；不是 Grab 后取消的那笔普通「Refund」。
+    const entries = await marketplace.getLedger();
+    expect(entries.filter((e) => e.memo === "Refund Secured Amount")).toEqual([
+      expect.objectContaining({
+        at: cancelledAt,
+        from: `SECURED:${job.id}`,
+        to: "REQUESTER:r1",
+        amount: 10_000,
+        jobId: job.id,
+      }),
+    ]);
+    expect(entries.filter((e) => e.memo === "Refund Service Fee")).toEqual([
+      expect.objectContaining({
+        at: cancelledAt,
+        from: "FEE",
+        to: "REQUESTER:r1",
+        amount: 530,
+        jobId: job.id,
+      }),
+    ]);
+    expect(entries.filter((e) => e.memo === "Refund")).toEqual([]);
+    expect(entries.filter((e) => e.memo === "Call-out Fee")).toEqual([]);
+    // 借贷平衡：SECURED 与 FEE 归零。
+    const accountBalances = balances(entries);
+    expect(accountBalances.get(`SECURED:${job.id}`)).toBe(0);
+    expect(accountBalances.get("FEE")).toBe(0);
+    let sumOfAll = 0;
+    for (const balance of accountBalances.values()) {
+      sumOfAll += balance;
+    }
+    expect(sumOfAll).toBe(0);
+  });
+
+  it("重复取消：第二次抛错、不追加分录（ABA，#2602）", async () => {
+    const { marketplace, job } = await noShowJudgedPlumbingAssignment();
+    await marketplace.cancelJob("r1", job.id);
+    const ledgerLengthAfterFirst = (await marketplace.getLedger()).length;
+
+    await expect(marketplace.cancelJob("r1", job.id)).rejects.toThrow(
+      `job ${job.id} in status cancelled cannot be cancelled by requester r1`,
+    );
+    expect(await marketplace.getLedger()).toHaveLength(ledgerLengthAfterFirst);
+  });
+
+  it("并发取消（Promise.all）：恰好一方成功、分录只写一次（#2602）", async () => {
+    const { marketplace, job } = await noShowJudgedPlumbingAssignment();
+
+    const [first, second] = await Promise.all([
+      capture(marketplace.cancelJob("r1", job.id)),
+      capture(marketplace.cancelJob("r1", job.id)),
+    ]);
+    if (first.ok === second.ok) {
+      throw new Error("expected exactly one of the two cancels to succeed");
+    }
+    expect((await marketplace.getJob(job.id))?.status).toBe("cancelled");
+    // 恰好两笔：Refund Secured Amount + Refund Service Fee，各一笔。
+    const entries = await marketplace.getLedger();
+    expect(
+      entries.filter((e) => e.memo === "Refund Secured Amount"),
+    ).toHaveLength(1);
+    expect(
+      entries.filter((e) => e.memo === "Refund Service Fee"),
+    ).toHaveLength(1);
+    // 落败的一方报并发冲突（cancelJob 的通用文案，transition 返回
+    // undefined 转的错）。
+    if (first.ok) {
+      expect(second.ok).toBe(false);
+      expect(
+        second.ok === false &&
+          second.error instanceof Error &&
+          /concurrent state change/.test(second.error.message),
+      ).toBe(true);
+    } else {
+      expect(second.ok).toBe(true);
+      expect(
+        first.error instanceof Error &&
+          /concurrent state change/.test(first.error.message),
+      ).toBe(true);
+    }
+  });
+
+  it("No-show 后被重新 Grab 再取消：走 Grab 后原规则（Refund 不退 FEE），只动新 Assignment（#2598）", async () => {
+    const { marketplace, clock, repo, job } =
+      await noShowJudgedPlumbingAssignment();
+    // 重新放出（#2557 的页面做的事，这里照 #2598 契约测试直接改 Job
+    // 状态）：No-show 行不占唯一索引位，另一个 Worker 能再 Grab。当前
+    // Assignment 是新的 grabbed 行，不是 No-show 行——取消必须挑最新
+    // 一条（findLast 口径），否则会按 No-show 全退 FEE。
+    await repo.updateJob({ ...job, status: "open" });
+    await grantPlumberCredential(repo, "w2");
+    const reggrabbed = await marketplace.grab("w2", job.id);
+    clock.advance(60_000);
+
+    const cancelled = await marketplace.cancelJob("r1", job.id);
+
+    expect(cancelled.status).toBe("cancelled");
+    // 新 Assignment 转 withdrawn、不写 abandonedAt / noShowAt；No-show
+    // 行保持原样。
+    const after = await marketplace.getAssignment(reggrabbed.id);
+    expect(after).toMatchObject({ status: "withdrawn" });
+    expect(after?.abandonedAt).toBeUndefined();
+    expect(after?.noShowAt).toBeUndefined();
+    // Grab 后 Service Fee 不退（ADR 0004）：只有普通「Refund」一笔，
+    // FEE 保持 530。
+    const entries = await marketplace.getLedger();
+    expect(entries.filter((e) => e.memo === "Refund")).toEqual([
+      expect.objectContaining({
+        from: `SECURED:${job.id}`,
+        to: "REQUESTER:r1",
+        amount: 10_000,
+      }),
+    ]);
+    expect(entries.filter((e) => e.memo.startsWith("Refund "))).toEqual([]);
+    expect(balances(entries).get("FEE")).toBe(530);
+  });
+});
+
 describe("Abandonment（#631）", () => {
   /** 发布（plumbing：费率 5% + $0.30）→ Grab，AC2 的费率断言用。 */
   async function grabbedPlumbingAssignment() {

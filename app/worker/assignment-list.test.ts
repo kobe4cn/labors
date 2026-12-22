@@ -117,6 +117,7 @@ describe("workerAssignmentRows：按状态分组", () => {
       titleLang: "en",
       status: "grabbed",
       isDelivery: false,
+      noShow: false,
     });
     expect(rows.completed[0]).toEqual({
       id: "a-6",
@@ -124,7 +125,50 @@ describe("workerAssignmentRows：按状态分组", () => {
       titleLang: "en",
       status: "accepted",
       isDelivery: false,
+      noShow: false,
     });
+  });
+});
+
+describe("workerAssignmentRows：No-show 标记（#2551）", () => {
+  // 同一时刻创建，排除排序干扰，只看 noShow。
+  const at = new Date("2027-01-11T08:00:00Z");
+  /** withdrawn 且可带 noShowAt / abandonedAt 的 Assignment。 */
+  const withdrawnAssignment = (
+    id: string,
+    jobId: string,
+    extra: Partial<Assignment> = {},
+  ): Assignment => ({
+    ...assignment(id, jobId, "withdrawn", at),
+    ...extra,
+  });
+
+  it("noShowAt 有值的 withdrawn 行 noShow: true", () => {
+    const rows = workerAssignmentRows(
+      "worker-1",
+      [job("job-1", "Never checked in")],
+      [withdrawnAssignment("a-1", "job-1", { noShowAt: at })],
+    );
+
+    // 先确认这一行在已完成组且恰好一条（withdrawn 归已完成），
+    // 再按行断言标记（#1101）。
+    expect(rows.completed.map((row) => row.id)).toEqual(["a-1"]);
+    expect(rows.completed[0]?.noShow).toBe(true);
+  });
+
+  it("只有 abandonedAt 的 withdrawn 行和 grabbed 行都是 noShow: false（普通 Abandonment 不标 No-show）", () => {
+    const rows = workerAssignmentRows(
+      "worker-1",
+      [job("job-1", "Gave up in time"), job("job-2", "Still working")],
+      [
+        withdrawnAssignment("a-1", "job-1", { abandonedAt: at }),
+        assignment("a-2", "job-2", "grabbed", at),
+      ],
+    );
+
+    expect(rows.completed.map((row) => row.id)).toEqual(["a-1"]);
+    expect(rows.completed[0]?.noShow).toBe(false);
+    expect(rows.inProgress[0]?.noShow).toBe(false);
   });
 });
 

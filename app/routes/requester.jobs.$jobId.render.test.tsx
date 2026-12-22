@@ -64,9 +64,16 @@ const DETAIL_BASE = {
   // checkedIn 时显示；预估金额（Call-out Fee / 退回）只在 grabbed /
   // checkedIn 下发，open 时确认块照旧用价格明细两行。
   canCancel: true,
+  // #2602 loader 新增：已判 No-show 的 grabbed 单走全额退款确认块
+  //（Job 价格与 Service Fee 两行退回金额）；false 时确认块按 #784 的
+  // Grab 后 / open 文案。
+  cancelNoShow: false,
   cancelCheckedIn: false,
   cancelCallOutFeeCents: null as number | null,
   cancelRefundCents: null as number | null,
+  // #2602 loader 新增：No-show 全退确认块的 Service Fee 行（账本 FEE
+  // 净额；Job 价格行复用 cancelRefundCents 的 SECURED 净额）。
+  cancelFeeNetCents: null as number | null,
   paymentAvailable: true,
   refund: null as RefundCardData | null,
   // #893 loader 新增：Grab 后取消的金额卡（只有未放弃 Assignment 的
@@ -2277,6 +2284,40 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     expect(html).toContain("NZ$9.00");
   });
 
+  it("No-show 后取消：确认块是全退正文，Job 价格与 Service Fee 两行退回金额（#2602，ADR 0004 / 0022）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "withdrawn",
+      canEdit: false,
+      canCancel: true,
+      cancelNoShow: true,
+      cancelCheckedIn: false,
+      cancelCallOutFeeCents: 0,
+      cancelRefundCents: 12000,
+      cancelFeeNetCents: 630,
+    });
+
+    // 入口按钮 + 关着的确认块的确认按钮各一次（同 #784 的口径）。
+    expect(html.match(/>Cancel job</g)).toHaveLength(2);
+    expect(html).not.toContain("New job price");
+    // 全退正文：不是「Service Fee 不退」的 Grab 后文案。
+    expect(
+      textsOf(html, "p").map((p) => p.replaceAll("&#x27;", "'")),
+    ).toContain(
+      "The worker was marked as a no-show. Cancelling will refund everything you paid for this job:",
+    );
+    expect(html).not.toContain("the Service Fee is not refunded:");
+    expect(html).not.toContain("Call-out Fee");
+    // 两行退回金额按元素断言：label + tabular 金额对（#1101）。
+    const rows = priceRows(html).filter(([label]) =>
+      label === "Job price (refunded)" || label === "Service Fee (refunded)",
+    );
+    expect(rows).toEqual([
+      ["Job price (refunded)", "NZ$120.00"],
+      ["Service Fee (refunded)", "NZ$6.30"],
+    ]);
+  });
+
   it("已取消：不渲染改价表单与取消入口，徽章换成 Cancelled", () => {
     const html = renderDetail(CANCELLED);
 
@@ -2784,6 +2825,40 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，zh-CN）", ()
     expect(html).toContain("退回工单价格");
     expect(html).toContain("NZ$80.00");
     expect(html).toContain("平台服务费（不退）");
+  });
+
+  it("No-show 后取消：确认块是全退正文，两行退回金额（#2602，ADR 0004 / 0022）", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "withdrawn",
+        canEdit: false,
+        canCancel: true,
+        cancelNoShow: true,
+        cancelCheckedIn: false,
+        cancelCallOutFeeCents: 0,
+        cancelRefundCents: 12000,
+        cancelFeeNetCents: 630,
+      },
+      "zh-CN",
+    );
+
+    expect(html.match(/>取消工单</g)).toHaveLength(2);
+    // 全退正文：不是「平台服务费不退」的 Grab 后文案。
+    expect(textsOf(html, "p")).toContain(
+      "工人已被判 No-show（未到场）。取消将全额退还这一单已支付的金额：",
+    );
+    expect(html).not.toContain("平台服务费不退");
+    expect(html).not.toContain("Call-out Fee");
+    // 两行退回金额按元素断言（#1101）。
+    const rows = priceRows(html).filter(
+      ([label]) =>
+        label === "工单价格（退回）" || label === "平台服务费（退回）",
+    );
+    expect(rows).toEqual([
+      ["工单价格（退回）", "NZ$120.00"],
+      ["平台服务费（退回）", "NZ$6.30"],
+    ]);
   });
 
   it("已取消：退款区的中文标题与两行金额", () => {
