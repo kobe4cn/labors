@@ -20,6 +20,7 @@ locals {
   # 与代码里每个 opsAlert("<key>") 一一对应，一行一个。scheduler-unhealthy
   # / scheduler-health-error 是 #1741 的健康检查打出来的（health CLI）。
   ops_alert_keys = [
+    "no-show-failed",
     "payment-failed-refund-error",
     "payment-failed-refunded",
     "payment-fallback-mismatch",

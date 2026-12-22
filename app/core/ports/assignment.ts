@@ -3,6 +3,7 @@
 import type { NewLedgerEntry } from "../ledger";
 import type { Cents } from "../money";
 import type { GeoFix, LocalizedText } from "./common";
+import type { Job } from "./job";
 
 /**
  * Assignment 的状态流转（GLOSSARY：Assignment）：
@@ -139,6 +140,14 @@ export interface Assignment {
    * Grab）。
    */
   abandonedAt?: Date;
+  /**
+   * No-show 判定时刻（#2546，GLOSSARY「No-show」、ADR 0022）：有值即
+   * 这条 Assignment 因 No-show 进入 withdrawn（Time Window 开始 + 该
+   * Category 宽限分钟数已过仍未 Check-in）。与 abandonedAt 互斥：
+   * No-show 不写 abandonedAt，Job 保持 grabbed 等 Requester 处理。
+   * 没有值时读回不带这个键。
+   */
+  noShowAt?: Date;
   /**
    * 自动抢到（Auto Grab）的成交时刻（ADR 0014「上限和间隔怎么算」，
    * #1997）：claimJob 带 { auto: true } 时写入，手动 Grab 不写、读回
@@ -391,6 +400,25 @@ export interface AssignmentRepository {
   listAbandonedWorkers(
     jobIds: readonly string[],
   ): Promise<Array<{ jobId: string; workerId: string }>>;
+  /**
+   * No-show 规则（#2546）的候选粗筛，一条查询（#1101：查库次数是常数，
+   * 不随全表 Job / Assignment 数增长）：Assignment 仍是 grabbed（没
+   * Check-in）、noShowAt 与 abandonedAt 都为空，所属 Job 仍是 grabbed
+   * 且 Time Window 开始 <= now（当刻算在内）。精确截止（开始 + 该
+   * Category 宽限分钟数）由规则按 noShowDeadline 再算，这里不读宽限。
+   * 按 Assignment 写入顺序（PG 的 seq）返回。
+   */
+  listOverdueGrabbedAssignments(
+    now: Date,
+  ): Promise<Array<{ assignment: Assignment; job: Job }>>;
+  /**
+   * 还没处理的 No-show（#2546，供 #2547 之后的 Requester 处理流程
+   * 用），一条查询（#1101）：noShowAt 有值、abandonedAt 为空、所属
+   * Job 仍是 grabbed，并且同一 Job 上没有比它更新（写入更晚，PG 按
+   * seq）的 Assignment——Job 重新放出、被别人 Grab 后，旧的 No-show
+   * 行不再被选中。按写入顺序返回。
+   */
+  listUnresolvedNoShows(): Promise<Array<{ assignment: Assignment; job: Job }>>;
   /**
    * 一次查出这些 Worker 给这位 owner 做过的最近一张 Job（#2259，
    * Requester 的 Favorite / Block 名单页用）：只认 abandonedAt 无值且
