@@ -5278,7 +5278,9 @@ describe("cancelJob：No-show 后取消并全额退款（#2602，ADR 0022）", (
     const assignment = await ctx.marketplace.grab("w1", job.id);
     const judgedAt = new Date("2026-12-09T09:00:00.000Z");
     ctx.clock.set(judgedAt);
-    await noShowRule({ repo: ctx.repo })(ctx.clock.now());
+    await noShowRule({ repo: ctx.repo, notifier: new FakeNotifier() })(
+      ctx.clock.now(),
+    );
     const judged = await ctx.marketplace.getAssignment(assignment.id);
     expect(judged?.status).toBe("withdrawn");
     expect(judged?.noShowAt?.getTime()).toBe(judgedAt.getTime());

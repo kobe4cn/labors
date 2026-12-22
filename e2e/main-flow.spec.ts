@@ -4955,7 +4955,9 @@ test.describe.serial("主链路", () => {
       [job.id],
     );
     expect(moved.rowCount).toBe(1);
-    await noShowRule({ repo: rawRepo })(new Date());
+    await noShowRule({ repo: rawRepo, notifier: new FakeNotifier() })(
+      new Date(),
+    );
     const judged = await repo.getAssignment(assignment.id);
     expect(judged?.status).toBe("withdrawn");
     expect(judged?.noShowAt).toBeInstanceOf(Date);
