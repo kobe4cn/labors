@@ -18,7 +18,9 @@ import {
   InMemoryRepository,
 } from "./fakes";
 import { withInstantPayment } from "./fakes/instant-payment";
+import { localDayKey } from "../i18n/datetime";
 import { createMarketplace, type PublishJobInput } from "./marketplace";
+import type { VerifiedWorkers } from "./new-job-push";
 import { paymentReconcileRule } from "./payment-reconcile";
 import type { AutoGrabRule, NewJob, WorkerProfile } from "./ports";
 import {
@@ -70,7 +72,13 @@ function ruleRepoCounting(
   });
 }
 
-async function setup(options: { withPaymentReconcile?: boolean } = {}) {
+async function setup(
+  options: {
+    withPaymentReconcile?: boolean;
+    /** 身份核验门禁谓词（#2568）：不传就不注入，规则不过滤。 */
+    verifiedWorkers?: VerifiedWorkers;
+  } = {},
+) {
   const clock = new FakeClock(NOW);
   const repo = new InMemoryRepository();
   // 规则这轮查了几次全表 Job 与开放阶段：提前返回后两个都是 0（#2076）。
@@ -120,6 +128,7 @@ async function setup(options: { withPaymentReconcile?: boolean } = {}) {
             return marketplace.getReliability(workerId);
           },
         }),
+        verifiedWorkers: options.verifiedWorkers,
       }),
     ],
   });
@@ -1636,5 +1645,115 @@ describe("autoGrabRule（advanceToNow 注入 dueRules）", () => {
       expect.objectContaining({ workerId: worker.id, status: "grabbed" }),
     ]);
     errorLog.mockRestore();
+  });
+});
+
+// 身份核验门禁（#2568，ADR 0021）：Auto-Grab 直接调 settle().grab、不经
+// 命令层的核验门槛，规则自己筛掉核验没通过的 Worker；谓词每轮只调一次。
+describe("autoGrabRule 跳过核验没通过的 Worker（#2568）", () => {
+  /** 只放行 allowed 里的 Worker 的谓词替身，记下每次调用的参数。 */
+  function verifiedOnly(allowed: () => readonly string[]) {
+    return vi.fn<VerifiedWorkers>(async (ids) => {
+      const set = new Set(allowed());
+      return new Set(ids.filter((id) => set.has(id)));
+    });
+  }
+
+  it("核验没通过的 Worker 不触发：不查他的 Reliability、不对他调 grab、没有他的 Assignment、没收到 autoGrabbed；同一轮已核验的 Worker 照常成交", async () => {
+    let verifiedIds: string[] = [];
+    const verifiedWorkers = verifiedOnly(() => verifiedIds);
+    const { clock, repo, marketplace, autoNotifier, reliabilityCalls, grabCalls } =
+      await setup({ verifiedWorkers });
+    const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
+    // 未核验的是 senior、已核验的是 skilled：不筛核验时 senior 按 Tier
+    // 排在前面会先被尝试并成交，下面的断言才挡得住。
+    const unverified = await workerWithProfile(repo, "+64210000002");
+    const verified = await workerWithProfile(repo, "+64210000003");
+    await giveCompletedJobs(repo, unverified.id, requester.id, 50, 5);
+    await giveCompletedJobs(repo, verified.id, requester.id, 10, 5);
+    for (const worker of [unverified, verified]) {
+      await repo.saveAutoGrabRule(ruleFor(worker.id));
+    }
+    verifiedIds = [verified.id];
+    const job = await marketplace.publishJob(publishInput(requester.id));
+
+    const at = new Date(NOW.getTime() + MANUAL_DEADLINE_MS);
+    clock.set(at);
+    await marketplace.advanceToNow();
+
+    // 先钉住已核验的 Worker 确实被查过、成交了，而且只有他一位。
+    expect(reliabilityCalls).toContain(verified.id);
+    expect(grabCalls).toEqual([verified.id]);
+    expect(await assignmentsFor(repo, job.id)).toEqual([
+      expect.objectContaining({ workerId: verified.id, jobId: job.id }),
+    ]);
+    expect(autoNotifier.items.map((n) => n.userId)).toEqual([verified.id]);
+    // 再逐一断言未核验的 Worker：没查 Reliability、没调 grab、全表没有
+    // 他的 Assignment（造 Tier 用的历史单除外——历史单的 Job 不是这张）。
+    expect(reliabilityCalls).not.toContain(unverified.id);
+    expect(grabCalls).not.toContain(unverified.id);
+    expect(
+      (await repo.listAssignments()).filter(
+        (a) => a.workerId === unverified.id && a.jobId === job.id,
+      ),
+    ).toEqual([]);
+    // 谓词收到的是全部规则的 Worker，today 是奥克兰本地日。
+    expect(verifiedWorkers).toHaveBeenCalledTimes(1);
+    const [ids, today] = verifiedWorkers.mock.calls[0]!;
+    expect([...ids].sort()).toEqual([unverified.id, verified.id].sort());
+    expect(today).toBe(localDayKey(at));
+  });
+
+  it("1 条规则时每轮只调一次 verifiedWorkers", async () => {
+    const verifiedWorkers = verifiedOnly(() => []);
+    const { clock, repo, marketplace } = await setup({ verifiedWorkers });
+    const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
+    const worker = await workerWithProfile(repo, "+64210000002");
+    await repo.saveAutoGrabRule(ruleFor(worker.id));
+    // 两张到期 Job：调用次数也不随 Job 数增长。
+    await marketplace.publishJob(publishInput(requester.id));
+    await marketplace.publishJob(publishInput(requester.id));
+
+    clock.set(new Date(NOW.getTime() + MANUAL_DEADLINE_MS));
+    await marketplace.advanceToNow();
+
+    expect(verifiedWorkers).toHaveBeenCalledTimes(1);
+    expect(verifiedWorkers.mock.calls[0]![0]).toEqual([worker.id]);
+  });
+
+  it("3 条规则时每轮也只调一次 verifiedWorkers，一次传入 3 位 Worker", async () => {
+    const verifiedWorkers = verifiedOnly(() => []);
+    const { clock, repo, marketplace } = await setup({ verifiedWorkers });
+    const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
+    const workers = [
+      await workerWithProfile(repo, "+64210000002"),
+      await workerWithProfile(repo, "+64210000003"),
+      await workerWithProfile(repo, "+64210000004"),
+    ];
+    for (const worker of workers) {
+      await repo.saveAutoGrabRule(ruleFor(worker.id));
+    }
+    await marketplace.publishJob(publishInput(requester.id));
+    await marketplace.publishJob(publishInput(requester.id));
+
+    clock.set(new Date(NOW.getTime() + MANUAL_DEADLINE_MS));
+    await marketplace.advanceToNow();
+
+    expect(verifiedWorkers).toHaveBeenCalledTimes(1);
+    expect([...verifiedWorkers.mock.calls[0]![0]].sort()).toEqual(
+      workers.map((w) => w.id).sort(),
+    );
+  });
+
+  it("没有启用的规则时整轮提前返回，一次都不调 verifiedWorkers", async () => {
+    const verifiedWorkers = verifiedOnly(() => []);
+    const { clock, repo, marketplace } = await setup({ verifiedWorkers });
+    const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
+    await marketplace.publishJob(publishInput(requester.id));
+
+    clock.set(new Date(NOW.getTime() + MANUAL_DEADLINE_MS));
+    await marketplace.advanceToNow();
+
+    expect(verifiedWorkers).not.toHaveBeenCalled();
   });
 });

@@ -6,7 +6,8 @@
 // 跳转表 redirect（jobAccepted / evidenceRejected →
 // Assignment 详情，chatMessage → 直达聊天页 /assignments/:id/chat（#1530），
 // newJobAvailable → 直达 /worker/jobs/:jobId（#1534 的决定），
-// #1778 的六类新事件按票面跳转表，jobGrabbed / evidenceSubmitted → 回
+// #1778 的六类新事件按票面跳转表，身份核验结果 → /worker/identity（#2516），
+// jobGrabbed / evidenceSubmitted → 回
 // 本页）。#655（通知
 // 页翻页）：满 20 条且还有更早的时给 olderHref（?before=<第 20 条 id>）；
 // 非法游标一律回落第一页。#994：翻页中点没有目标页的通知，302 回本页
@@ -36,6 +37,10 @@ import {
   workerRouteRepositoryModule,
   workerRouteState,
 } from "../test/worker-routes";
+import {
+  notificationTexts,
+  renderNotificationsPage,
+} from "../test/notifications-render";
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
 vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
@@ -52,6 +57,7 @@ async function loadNotifications() {
   return {
     loader: route.loader,
     action: route.action,
+    Page: route.default,
     commitLogin,
     notifier: getServerNotifier() as FakeNotifier,
   };
@@ -634,6 +640,108 @@ describe("Ban 通知（#2011）：Worker 一侧的双语文案", () => {
   });
 });
 
+describe("身份核验通知（#2516）：Worker 一侧的双语文案", () => {
+  /**
+   * 共用 loader 直测（写法照上面 Ban describe 的 textsOf）：发一条
+   * 通过、一条驳回，返回文案（新的在前 → reverse 后按 publish 顺序）。
+   * 事件只带 verificationId 与 verified，文案里两者都不出现，不需要
+   * 造 Job。
+   */
+  async function textsOf(lang: "en" | "zh-CN") {
+    vi.resetModules();
+    const { loadNotificationsPage } = await import(
+      "../notifications/notifications-page.server"
+    );
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const notifier = getServerNotifier() as FakeNotifier;
+    await publish(notifier, "worker-1", {
+      kind: "identityVerificationReviewed",
+      verificationId: "idv-ok",
+      verified: true,
+    });
+    await publish(notifier, "worker-1", {
+      kind: "identityVerificationReviewed",
+      verificationId: "idv-no",
+      verified: false,
+    });
+    const user: User = {
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+      sessionVersion: 0,
+      createdAt: new Date(),
+    };
+    const data = await loadNotificationsPage(
+      user,
+      lang,
+      new URL("http://x/worker/notifications"),
+    );
+    return { texts: data.rows.map((row) => row.text).reverse() };
+  }
+
+  it("en：逐条完整文案", async () => {
+    const { texts } = await textsOf("en");
+    expect(texts).toEqual([
+      "Your identity verification has been approved.",
+      "Your identity verification was rejected. See the reason and submit again.",
+    ]);
+  });
+
+  it("zh-CN：逐条完整文案", async () => {
+    const { texts } = await textsOf("zh-CN");
+    expect(texts).toEqual([
+      "你的身份核验已通过。",
+      "你的身份核验已被驳回，请查看理由后重新提交。",
+    ]);
+  });
+
+  it("两种文案都不含驳回理由、verificationId 这类业务数据（#27 红线）", async () => {
+    const { texts } = await textsOf("en");
+    // 空列表会让不含断言白白通过：先钉住两条都在。
+    expect(texts).toHaveLength(2);
+    for (const text of texts) {
+      expect(text).not.toContain("idv-");
+      expect(text).not.toContain("blurry");
+      expect(text).not.toContain("+64");
+    }
+  });
+
+  it("页面组件：通过与驳回两条通知的文案按元素各渲染一次（#1101、#2516）", async () => {
+    const { Page } = await loadNotifications();
+    const html = renderNotificationsPage("/worker/notifications", Page, {
+      lang: "zh-CN",
+      rows: [
+        {
+          id: "2",
+          text: "你的身份核验已被驳回，请查看理由后重新提交。",
+          read: false,
+          createdAt: "2027/1/12 09:00",
+        },
+        {
+          id: "1",
+          text: "你的身份核验已通过。",
+          read: true,
+          createdAt: "2027/1/11 09:00",
+        },
+      ],
+      unread: 1,
+      olderHref: null,
+      before: null,
+    });
+
+    // 按元素（<li> 里的文案 span）取出，恰好两条；每条文案各出现一次
+    //（先钉住存在且唯一，漏渲染或重复渲染都会变红）。
+    const texts = notificationTexts(html);
+    expect(texts).toHaveLength(2);
+    expect(
+      texts.filter((t) => t === "你的身份核验已通过。"),
+    ).toHaveLength(1);
+    expect(
+      texts.filter((t) => t === "你的身份核验已被驳回，请查看理由后重新提交。"),
+    ).toHaveLength(1);
+  });
+});
+
 describe("/worker/notifications loader：翻页（before 游标，#655）", () => {
   /** 给 worker-1 造 count 条通知，返回按发布顺序的 id 数组。 */
   async function seedNotifications(notifier: FakeNotifier, count: number) {
@@ -1103,6 +1211,23 @@ describe("/worker/notifications action：标记已读并跳转", () => {
 
     expect(result.status).toBe(302);
     expect(result.headers.get("Location")).toBe("/worker/credentials");
+    expect(await notifier.unreadCount("worker-1")).toBe(0);
+  });
+
+  it("identityVerificationReviewed：302 到 /worker/identity，仍标记已读（#2516）", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "worker-1", {
+      kind: "identityVerificationReviewed",
+      verificationId: "idv-1",
+      verified: false,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe("/worker/identity");
     expect(await notifier.unreadCount("worker-1")).toBe(0);
   });
 

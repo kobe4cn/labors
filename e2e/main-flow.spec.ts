@@ -26,6 +26,7 @@ import { createCookie } from "react-router";
 import { PRESET_CATEGORIES, snapshotOf } from "../app/core/category";
 import { assertCents } from "../app/core/money";
 import { EQUIPMENT_IDS } from "../app/core/equipment";
+import { DEFAULT_NO_SHOW_GRACE_MINUTES } from "../app/core/no-show";
 import type { Assignment, GeoFix } from "../app/core/ports";
 import { PostgresIdentityVerificationStore } from "../app/db/postgres-identity-verification-store";
 import {
@@ -181,6 +182,10 @@ const IV_OUTSIDER_PHONE = "+642100025153";
 const IV_ORG_ADMIN_PHONE = "+642100025154";
 // #2541 身份核验状态页的专用号：现建的 Worker，没有任何核验记录。
 const IV_STATUS_WORKER_PHONE = "+642100025410";
+// #2519 抢单身份核验门槛的专用号：现建的 Worker，从未提交核验开始。
+const IV_GRAB_WORKER_PHONE = "+642100025190";
+// #2542 身份核验提交表单的专用号：现建的 Worker，没有任何核验记录。
+const IV_SUBMIT_WORKER_PHONE = "+642100025420";
 // #1610：从没发过码的临时号（不在 seed / 夹具里，也没有用例给它发码）。
 // 登录页验证码步骤的用例拿它提交错误验证码，action 回 no_challenge：不写
 // 库、不计尝试次数，用几次都不影响别的账号。
@@ -6360,7 +6365,13 @@ test.describe.serial("主链路", () => {
         .toBeLessThan(0);
 
       await button.click();
-      await expect(note).toHaveText("by current location");
+      // #2577：说明行换成完整句子，按钮换成「改回常驻地址」。
+      await expect(note).toHaveText(
+        "Distances are estimated from your current location",
+      );
+      await expect(
+        page.getByRole("button", { name: "Use home address", exact: true }),
+      ).toBeVisible();
       await expect(mwCard.getByTestId("job-distance")).toHaveText(
         "<1 km · by current location",
       );
@@ -6387,23 +6398,69 @@ test.describe.serial("主链路", () => {
       expect(leaked).toEqual([]);
 
       // zh-CN：切语言是整页跳转，会话内保持（#2498）从 sessionStorage
-      // 恢复定位——不点按钮也已按当前位置，且不再请求定位；再点一次按
-      // 钮，按钮与标注都是中文。
+      // 恢复定位——不点按钮也已按当前位置，且不再请求定位；说明行、
+      // 「改回常驻地址」按钮（#2577）与卡片标注都是中文。
       await switchLang(page, "zh-CN", "/worker/jobs?sort=distance");
-      const zhButton = page.getByRole("button", {
-        name: "使用当前位置",
+      const zhHomeButton = page.getByRole("button", {
+        name: "改回常驻地址",
         exact: true,
       });
-      await expect(zhButton).toBeVisible();
-      await expect(note).toHaveText("按当前位置");
-      await zhButton.click();
-      await expect(note).toHaveText("按当前位置");
+      await expect(zhHomeButton).toBeVisible();
+      await expect(note).toHaveText("距离按你的当前位置估算");
       await expect(mwCard.getByTestId("job-distance")).toHaveText(
         "<1 km · 按当前位置",
       );
       await expect(otaCard.getByTestId("job-distance")).toHaveText(
         "约 3 km · 按当前位置",
       );
+
+      // 「改回常驻地址」（#2577 Browser check）：切语言是整页跳转，计数器
+      // 要重装；改回只动浏览器状态——说明行回到常驻句子、卡片标注消失、
+      // 「按距离」回到常驻顺序、sessionStorage 清掉，不请求定位。
+      await installCounter();
+      expect(await geoCalls()).toBe(0);
+      await zhHomeButton.click();
+      const zhCurrentButton = page.getByRole("button", {
+        name: "使用当前位置",
+        exact: true,
+      });
+      await expect(zhCurrentButton).toBeVisible();
+      await expect(zhHomeButton).toHaveCount(0);
+      await expect(note).toHaveText("距离按你的常驻地址估算：Ōtāhuhu, Auckland");
+      await expect(otaCard.getByTestId("job-distance")).toHaveText("<1 km");
+      await expect(mwCard.getByTestId("job-distance")).toHaveText("约 3 km");
+      await expect
+        .poll(() => orderGap(otahuhuJob.id, mountWellingtonJob.id))
+        .toBeLessThan(0);
+      expect(
+        await page.evaluate(() =>
+          sessionStorage.getItem("labors.worker.currentLocation"),
+        ),
+      ).toBeNull();
+
+      // 往返详情页（站内跳转，计数器还在）：仍是常驻版本，不重新请求定位。
+      await mwCard.click();
+      await expect(page).toHaveURL(
+        new RegExp(`/worker/jobs/${mountWellingtonJob.id}$`),
+      );
+      await page.goBack();
+      await expect(page).toHaveURL(/\/worker\/jobs\?sort=distance$/);
+      await expect(zhCurrentButton).toBeVisible();
+      await expect(note).toHaveText("距离按你的常驻地址估算：Ōtāhuhu, Auckland");
+      await expect(mwCard.getByTestId("job-distance")).toHaveText("约 3 km");
+      expect(await geoCalls()).toBe(0);
+
+      // 再点「使用当前位置」：重新请求一次定位，切回当前位置版本。
+      await zhCurrentButton.click();
+      await expect(note).toHaveText("距离按你的当前位置估算");
+      await expect(zhHomeButton).toBeVisible();
+      await expect(mwCard.getByTestId("job-distance")).toHaveText(
+        "<1 km · 按当前位置",
+      );
+      await expect
+        .poll(() => orderGap(mountWellingtonJob.id, otahuhuJob.id))
+        .toBeLessThan(0);
+      expect(await geoCalls()).toBe(1);
     } finally {
       await context.clearPermissions();
       // workerPage 是后续用例共用的标签页：清掉会话内保存的定位
@@ -8066,9 +8123,15 @@ test.describe.serial("主链路", () => {
   // （E2E_REUSE_DB=1）下 categories 表还不会被清空。所以开场把 Plumbing
   // 重置成迁移预置值（保证初始值是 80.00），收场（finally）再恢复，不把
   // 改动漏给后面的步骤或下一次运行。
+  // #2545：预置 Category 不带 noShowGraceMinutes，saveCategory 缺省时
+  // 保留旧值，所以重置 / 恢复要显式带上默认 30。
+  const plumbingPreset = {
+    ...plumbing,
+    noShowGraceMinutes: DEFAULT_NO_SHOW_GRACE_MINUTES,
+  };
   test("Operator 编辑 Category：改 Plumbing 的 Call-out Fee，合法值保存、负数被挡", async () => {
     const page = operatorPage!;
-    await repo.saveCategory(plumbing);
+    await repo.saveCategory(plumbingPreset);
     try {
       await login(page, "+64210000005", "/operator/categories");
 
@@ -8134,8 +8197,30 @@ test.describe.serial("主链路", () => {
       await plumbingRow.getByRole("link", { name: "Edit" }).click();
       await expect(page).toHaveURL(/\/operator\/categories\/plumbing$/);
       await expect(requiredCredential).toHaveValue("plumber");
+
+      // #2545（票面 Browser check）：No-show 宽限分钟数。初始显示 30；
+      // 改成 45 保存跳回列表，再进编辑页显示 45、仓储读回 45；填 -5
+      // 保存留在编辑页、字段报错，重进编辑页仍是 45。
+      const grace = page.getByLabel("No-show grace (minutes)");
+      await expect(grace).toHaveValue("30");
+      await grace.fill("45");
+      await page.getByRole("button", { name: "Save changes" }).click();
+      await expect(page).toHaveURL(/\/operator\/categories$/);
+      await plumbingRow.getByRole("link", { name: "Edit" }).click();
+      await expect(page).toHaveURL(/\/operator\/categories\/plumbing$/);
+      await expect(grace).toHaveValue("45");
+      expect((await repo.getCategory("plumbing"))?.noShowGraceMinutes).toBe(45);
+
+      await grace.fill("-5");
+      await page.getByRole("button", { name: "Save changes" }).click();
+      await expect(page.getByText("Enter a valid value.")).toBeVisible();
+      await expect(page).toHaveURL(/\/operator\/categories\/plumbing$/);
+      await expect(grace).toHaveAttribute("aria-invalid", "true");
+      await page.goto("/operator/categories/plumbing");
+      await expect(grace).toHaveValue("45");
+      expect((await repo.getCategory("plumbing"))?.noShowGraceMinutes).toBe(45);
     } finally {
-      await repo.saveCategory(plumbing);
+      await repo.saveCategory(plumbingPreset);
     }
   });
 
@@ -22168,6 +22253,237 @@ test.describe.serial("主链路", () => {
       ]);
       await expect(page.getByTestId("identity-status")).toHaveText("未提交");
       await expect(page.locator("img")).toHaveCount(0);
+    } finally {
+      await context.close();
+    }
+  });
+
+  // #2519（身份核验 7/14）：手动 Grab 的身份核验门槛。现建的 Worker（rawRepo，
+  // 不带 #2518 的自动核验）依次处于未提交、待审核、已驳回：详情页都显示
+  // 「抢单前请先完成身份核验」与指向 /worker/identity 的链接，按钮禁用，
+  // 直接 POST 得 409 identityUnverified，Job 仍 open、没有 Assignment。
+  // 核验通过后同一个 Worker 在页面上点 Grab 进派单页；再写一条更新的、
+  // 已过期的通过记录，新的 Grab 又被拦，但已持有的 Assignment 照常签到、
+  // 提交凭证，派单页状态随之变化。拒绝码与四种状态的单测见
+  // app/auth/commands.test.ts、worker.jobs.$jobId 路由 / 渲染测试。
+  test("抢单身份核验门槛：未提交 / 待审核 / 已驳回被拒，通过后能抢，过期后再拦但已持有的单照常推进（#2519）", async ({
+    browser,
+  }) => {
+    const worker = await rawRepo.createUser({
+      phone: IV_GRAB_WORKER_PHONE,
+      role: "worker",
+    });
+    await repo.saveWorkerProfile({
+      userId: worker.id,
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+      equipment: [...EQUIPMENT_IDS],
+    });
+    const store = new PostgresIdentityVerificationStore(pool);
+    const submitIdentity = async (expiresOn: string) => {
+      const submitted = await store.submit({
+        id: crypto.randomUUID(),
+        workerId: worker.id,
+        documentType: "passport",
+        expiresOn,
+        idPhotoRef: `e2e-2519-id-${crypto.randomUUID()}`,
+        selfieRef: `e2e-2519-selfie-${crypto.randomUUID()}`,
+        submittedAt: new Date(),
+      });
+      if (!submitted.ok) throw new Error(`submit: ${submitted.error}`);
+      return submitted.record.id;
+    };
+    const reviewIdentity = async (id: string, verified: boolean) => {
+      const reviewed = await store.review(id, {
+        verified,
+        reviewerId: "operator-1",
+        at: new Date(),
+        ...(verified
+          ? {
+              legalNameEnc:
+                "v1:AAAAAAAAAAAAAAAA:BBBBBBBBBBBBBBBBBBBBBB==:RTJlTGVnYWxOYW1l",
+              idNumberEnc:
+                "v2:CCCCCCCCCCCCCCCC:DDDDDDDDDDDDDDDDDDDDDD==:RTJlSWROdW1iZXI=",
+            }
+          : { reason: "Photo is blurry" }),
+      });
+      if (!reviewed.ok) throw new Error(`review: ${reviewed.error}`);
+    };
+    const assignmentCount = async (jobId: string) => {
+      const { rows } = await pool.query<{ n: string }>(
+        "select count(*)::text as n from assignments where job_id = $1",
+        [jobId],
+      );
+      return Number(rows[0].n);
+    };
+
+    const job = await publishE2eJob("requester-1", "E2E identity grab gate job");
+    const laterJob = await publishE2eJob(
+      "requester-1",
+      "E2E identity grab gate later job",
+    );
+    // 新号在 Favorite / Priority Window 内只能等待：整个用例压到 0，结束还原
+    //（写法同 #2515 的身份核验照片用例）。
+    const openPhase = await repo.getOpenPhaseConfig();
+    await repo.saveOpenPhaseConfig({
+      ...openPhase,
+      favoriteMinutes: 0,
+      priorityMinutes: 0,
+    });
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const page = await context.newPage();
+      const expectBlocked = async (jobId: string, lang: "en" | "zh-CN" = "en") => {
+        const response = await page.goto(`/worker/jobs/${jobId}`);
+        expect(response?.status()).toBe(200);
+        const alert = page.getByRole("alert");
+        await expect(alert).toHaveCount(1);
+        await expect(alert).toContainText(
+          lang === "en"
+            ? "Verify your identity before you grab jobs."
+            : "抢单前请先完成身份核验。",
+        );
+        const link = alert.getByRole("link", {
+          name: lang === "en" ? "Go to identity verification" : "去身份核验",
+        });
+        await expect(link).toHaveCount(1);
+        await expect(link).toHaveAttribute("href", "/worker/identity");
+        await expect(
+          page.getByRole("button", {
+            name: lang === "en" ? "Grab this job" : "抢单",
+          }),
+        ).toBeDisabled();
+        // 绕过禁用按钮直接 POST：命令层同样拦下。
+        const posted = await page.evaluate(
+          async ({ path, price }) => {
+            const form = new FormData();
+            form.set("expectedPrice", price);
+            const res = await fetch(`${path}.data`, { method: "POST", body: form });
+            return { status: res.status, body: await res.text() };
+          },
+          { path: `/worker/jobs/${jobId}`, price: String(job.price) },
+        );
+        expect(posted.status).toBe(409);
+        expect(posted.body).toContain("identityUnverified");
+        expect((await repo.getJob(jobId))?.status).toBe("open");
+        expect(await assignmentCount(jobId)).toBe(0);
+      };
+
+      // 未提交（en 与 zh-CN）。
+      await login(page, IV_GRAB_WORKER_PHONE, `/worker/jobs/${job.id}`);
+      await expectBlocked(job.id);
+      await switchLang(page, "zh-CN", `/worker/jobs/${job.id}`);
+      await expectBlocked(job.id, "zh-CN");
+      await switchLang(page, "en", `/worker/jobs/${job.id}`);
+
+      // 待审核。
+      const pendingId = await submitIdentity("2099-12-31");
+      await expectBlocked(job.id);
+      // 已驳回。
+      await reviewIdentity(pendingId, false);
+      await expectBlocked(job.id);
+
+      // 核验通过：同一个 Worker 点 Grab 进派单页。
+      await reviewIdentity(await submitIdentity("2099-12-31"), true);
+      await page.goto(`/worker/jobs/${job.id}`);
+      await expect(page.getByRole("alert")).toHaveCount(0);
+      await page.getByRole("button", { name: "Grab this job" }).click();
+      await expect(page).toHaveURL(/\/worker\/assignments\/[^/]+$/);
+      const assignmentId = page.url().split("/").pop() as string;
+      expect((await repo.getAssignment(assignmentId))?.status).toBe("grabbed");
+
+      // 证件过期（更新的一条通过记录，有效期早于今天）：新的 Grab 被拦。
+      await reviewIdentity(await submitIdentity("2000-01-01"), true);
+      await expectBlocked(laterJob.id);
+
+      // 已持有的 Assignment 照常推进：签到 → checkedIn，提交凭证 →
+      // evidenceSubmitted，派单页状态徽章随之变化。
+      await checkIn(worker.id, assignmentId);
+      expect((await repo.getAssignment(assignmentId))?.status).toBe("checkedIn");
+      await submitEvidence(worker.id, assignmentId);
+      expect((await repo.getAssignment(assignmentId))?.status).toBe(
+        "evidenceSubmitted",
+      );
+      await page.goto(`/worker/assignments/${assignmentId}`);
+      await expect(
+        page.getByRole("heading", { level: 1, name: /E2E identity grab gate job/ }),
+      ).toContainText("Evidence submitted");
+    } finally {
+      await context.close();
+      await repo.saveOpenPhaseConfig(openPhase);
+    }
+  });
+
+  // #2542（身份核验 2b/14）：/worker/identity 的提交表单。新 Worker 看到表单、
+  // 状态「未提交」；跳过浏览器原生 required 校验、不带照片提交，服务端回
+  // 缺照片的错误文案，状态不变；切到 zh-CN 后表单与错误文案是中文；选
+  // 「新西兰驾照」、填晚于今天的有效期、上传证件照和自拍提交，状态变「待
+  // 审核」、提交按钮消失，页面不放 <img>。照片过大 / 不是图片、证件类型与
+  // 有效期的非法输入、已有 pending 再提交 400、非 Worker 403、返回不含 ref
+  // 由 app/routes/worker.identity.test.tsx、app/worker/identity-form.test.ts
+  // 与 app/test/malicious-inputs.test.ts 覆盖。
+  test("身份核验提交表单：缺照片报错，提交后变「待审核」、表单消失，zh-CN 显示中文（#2542）", async ({
+    browser,
+  }) => {
+    // rawRepo：repo 建 Worker 会自动附一条 verified 记录（#2518）。
+    await rawRepo.createUser({ phone: IV_SUBMIT_WORKER_PHONE, role: "worker" });
+    const context = await browser.newContext({ baseURL: process.env.E2E_BASE_URL });
+    try {
+      const page = await context.newPage();
+      await login(page, IV_SUBMIT_WORKER_PHONE, "/worker/identity");
+      await expect(page.getByTestId("identity-status")).toHaveText("Not submitted");
+      const submitButton = page.getByRole("button", { name: "Submit for review" });
+      await expect(submitButton).toBeVisible();
+      await expect(page.getByLabel("Document type")).toBeVisible();
+      await expect(page.getByLabel("ID expiry date")).toBeVisible();
+
+      // 证件类型与有效期填好、不选照片；关掉原生 required 校验让请求真正到
+      // 服务端，验的是 action 的缺照片错误。
+      const expiresOn = `${new Date().getFullYear() + 3}-06-30`;
+      const identityForm = page.locator('form[enctype="multipart/form-data"]');
+      await page.getByLabel("Document type").selectOption("nz_driver_licence");
+      await page.getByLabel("ID expiry date").fill(expiresOn);
+      await identityForm.evaluate((form: HTMLFormElement) => {
+        form.noValidate = true;
+      });
+      await submitButton.click();
+      await expect(page.getByText("Add a photo of your ID.")).toBeVisible();
+      await expect(page.getByText("Add a selfie.")).toBeVisible();
+      await expect(page.getByTestId("identity-status")).toHaveText("Not submitted");
+
+      // zh-CN：表单与服务端错误文案是中文（同样跳过原生校验、空表单提交）。
+      await switchLang(page, "zh-CN", "/worker/identity");
+      await expect(page.getByTestId("identity-status")).toHaveText("未提交");
+      await expect(page.getByRole("heading", { name: "提交证件" })).toBeVisible();
+      const zhSubmit = page.getByRole("button", { name: "提交审核" });
+      await identityForm.evaluate((form: HTMLFormElement) => {
+        form.noValidate = true;
+      });
+      await zhSubmit.click();
+      await expect(page.getByText("请选择有效的证件类型。")).toBeVisible();
+      await expect(page.getByText("请填写有效且未过期的证件有效期。")).toBeVisible();
+      await expect(page.getByText("请上传证件照。")).toBeVisible();
+      await expect(page.getByText("请上传本人自拍。")).toBeVisible();
+      await expect(page.getByTestId("identity-status")).toHaveText("未提交");
+
+      // 合法提交：新西兰驾照、晚于今天的有效期、证件照与自拍。
+      await page.getByLabel("证件类型").selectOption("nz_driver_licence");
+      await page.getByLabel("证件有效期").fill(expiresOn);
+      await page.locator('input[name="idPhoto"]').setInputFiles(PLACEHOLDER_PHOTO);
+      await page
+        .locator('input[name="selfie"]')
+        .setInputFiles({ ...PLACEHOLDER_PHOTO, name: "selfie.png" });
+      await zhSubmit.click();
+      await expect(page.getByTestId("identity-status")).toHaveText("待审核");
+      await expect(zhSubmit).toHaveCount(0);
+      await expect(identityForm).toHaveCount(0);
+      await expect(page.getByText("新西兰驾照")).toBeVisible();
+      await expect(page.locator("img")).toHaveCount(0);
+      await expect(page.locator('a[href*="/photos"]')).toHaveCount(0);
     } finally {
       await context.close();
     }

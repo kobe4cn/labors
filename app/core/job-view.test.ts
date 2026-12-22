@@ -69,6 +69,9 @@ function jobWithAddress(): Job {
     expiryReminderAttempts: 2,
     newJobPushedAt: new Date("2026-12-08T20:05:00.000Z"),
     hiddenAt: new Date("2026-12-08T20:10:00.000Z"),
+    // 重新放出两列（#2554）：restricted，完整视图才给，裁剪视图删键。
+    reopenedAt: new Date("2026-12-08T20:15:00.000Z"),
+    originalTimeWindowEnd: new Date("2026-12-09T12:00:00.000Z"),
   };
 }
 
@@ -283,6 +286,22 @@ describe("jobViewFor", () => {
     );
   });
 
+  it("重新放出两列是 restricted：无权限查看者的裁剪视图里没有该键（#2554）", () => {
+    const view = jobViewFor(OTHER_WORKER, jobWithAddress(), undefined);
+
+    expect(view).not.toHaveProperty("reopenedAt");
+    expect(view).not.toHaveProperty("originalTimeWindowEnd");
+    // Operator 与本单 Requester 的完整视图保留这两个键
+    expect(jobViewFor(OPERATOR, jobWithAddress(), undefined)).toHaveProperty(
+      "reopenedAt",
+      new Date("2026-12-08T20:15:00.000Z"),
+    );
+    expect(jobViewFor(REQUESTER, jobWithAddress(), undefined)).toHaveProperty(
+      "originalTimeWindowEnd",
+      new Date("2026-12-09T12:00:00.000Z"),
+    );
+  });
+
   it("不改入参：裁剪后原 Job 的四个地址字段都还在", () => {
     const job = jobWithAddress();
     jobViewFor(OTHER_WORKER, job, undefined);
@@ -306,6 +325,8 @@ describe("jobViewFor", () => {
     delete job.expiryReminderAttempts; // restricted（#1533 新增），同上
     delete job.newJobPushedAt; // restricted（#825 新增），同上
     delete job.hiddenAt; // restricted（#1409 新增），同上
+    delete job.reopenedAt; // restricted（#2554 新增），同上
+    delete job.originalTimeWindowEnd; // restricted（#2554 新增），同上
     delete job.dropoffStreet; // restricted（#473 新增），同上
     // suburb / city 仍是分级表的 restricted（ADR 0019 只在浏览开放 Job
     // 的视图补回，jobViewFor 不变），同上。

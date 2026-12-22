@@ -79,6 +79,8 @@ export const EMPTY_NEW_CATEGORY_VALUES: NewCategoryValues = {
   feePercent: "",
   feeFixed: "",
   evidenceType: "",
+  // 新建页不提交这个键（#2545 decided A），只为满足 CategoryField 的键集。
+  noShowGraceMinutes: "",
 };
 
 export function parseNewCategoryForm(form: FormData): NewCategoryFormResult {

@@ -10,11 +10,13 @@ import {
 } from "./grab-eligibility";
 import type { GrabRejectedCode } from "./marketplace/assignments";
 
-// 票面优先级（#746，Ban 的顺位由 #1971 补上）：Ban > Credential >
+// 票面优先级（#746，Ban 的顺位由 #1971 补上，身份核验由 #2519 补上）：
+// Ban > 身份核验 > Credential >
 // Reliability > 并发上限 > 开放阶段。suspended 与 reliabilityLow 同属
 // Reliability 档、suspended 在前（同 grab 的口径）。
 const EXPECTED_ORDER: readonly GrabRejectedCode[] = [
   "banned",
+  "identityUnverified",
   "credentialMissing",
   "suspended",
   "reliabilityLow",
@@ -57,7 +59,7 @@ describe("primaryGrabBlocker（#746）", () => {
     ).toBe("credentialMissing");
   });
 
-  it("七个原因同时成立（逆序入参）：返回最前面的 banned", () => {
+  it("八个原因同时成立（逆序入参）：返回最前面的 banned", () => {
     expect(primaryGrabBlocker([...EXPECTED_ORDER].reverse())).toBe("banned");
   });
 });

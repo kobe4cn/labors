@@ -42,6 +42,14 @@ export type NotificationEvent =
   | { kind: "disputeOpened"; jobId: string; assignmentId: string }
   | { kind: "disputeResolved"; jobId: string; assignmentId: string }
   | { kind: "credentialReviewed"; credentialId: string; verified: boolean }
+  // 身份核验的审核结果（#2516）：只带 verificationId 与 verified，
+  // 不带驳回理由和证件信息（#27 的红线，理由在核验页上看）。发出
+  // 事件的审核 action 由 #2517 接上，本票只做类型、存取、文案与跳转。
+  | {
+      kind: "identityVerificationReviewed";
+      verificationId: string;
+      verified: boolean;
+    }
   | { kind: "assignmentAbandoned"; jobId: string; assignmentId: string }
   | { kind: "assignmentAbandonedExpired"; jobId: string; assignmentId: string }
   // 自动抢单的两个站内事件（#1951，#1114 拆 3/9，ADR 0014）：autoGrabbed
@@ -183,6 +191,16 @@ export function pickNotificationEvent(
           event.kind,
           "credentialId",
           event.credentialId,
+        ),
+        verified: requireBoolean(event.kind, "verified", event.verified),
+      };
+    case "identityVerificationReviewed":
+      return {
+        kind: event.kind,
+        verificationId: requireString(
+          event.kind,
+          "verificationId",
+          event.verificationId,
         ),
         verified: requireBoolean(event.kind, "verified", event.verified),
       };

@@ -70,6 +70,9 @@ export const JOB_FIELD_ACCESS: Record<keyof Job, "public" | "restricted"> = {
   // 支付失败的单被 Requester 隐藏的时间（#1409）：发布者自己的操作记录，
   // 只对本单 Requester 与 Operator 有意义，对其他查看者不对外。
   hiddenAt: "restricted",
+  // 重新放出两列（#2554）：平台运营内部数据，同 newJobPushedAt 不对外。
+  reopenedAt: "restricted",
+  originalTimeWindowEnd: "restricted",
 };
 /**
  * 返回按查看者裁剪过地址的 Job。可见时原样返回同一个对象，
