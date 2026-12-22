@@ -1280,16 +1280,19 @@ describe("pushNewJob", () => {
   // 之前整条跳过——不写推送记录、不占当日上限、不发站内通知。名单以
   // 谓词注入（core 不依赖 sms 适配器层，marketplace.server.ts 用
   // smsAllowlistFromEnv 组装）；User.phone 已是 E.164，谓词按原值比较。
+  // 记录 claimJobPush 收到的 workerId（#2471 与 #2567 的「不写推送
+  // 记录」共用）：被整条跳过的 Worker 不该出现在这里。
+  async function claimSpied(repo: InMemoryRepository): Promise<string[]> {
+    const claimedFor: string[] = [];
+    const original = repo.claimJobPush.bind(repo);
+    repo.claimJobPush = async (input) => {
+      claimedFor.push(input.workerId);
+      return original(input);
+    };
+    return claimedFor;
+  }
+
   describe("smsAllows（#2471 短信白名单）", () => {
-    async function claimSpied(repo: InMemoryRepository): Promise<string[]> {
-      const claimedFor: string[] = [];
-      const original = repo.claimJobPush.bind(repo);
-      repo.claimJobPush = async (input) => {
-        claimedFor.push(input.workerId);
-        return original(input);
-      };
-      return claimedFor;
-    }
 
     it("配了名单：名单外的 Worker 不写推送记录（claimJobPush 不被调用）、不发通知、不计入 sent；名单内的照常", async () => {
       const repo = new InMemoryRepository();
@@ -1404,6 +1407,147 @@ describe("pushNewJob", () => {
       );
 
       expect(getUsersByIds).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("verifiedWorkers（#2567 身份核验门禁）", () => {
+    it("核验没通过的 Worker 整条跳过：不发通知、不写推送记录；同一批里已核验的照常收到", async () => {
+      const repo = new InMemoryRepository();
+      const verified = await repo.createUser({
+        phone: "+64210000001",
+        role: "worker",
+      });
+      const unverified = await repo.createUser({
+        phone: "+64210000002",
+        role: "worker",
+      });
+      await repo.saveWorkerProfile(baseProfile({ userId: verified.id }));
+      await repo.saveWorkerProfile(baseProfile({ userId: unverified.id }));
+      const claimedFor = await claimSpied(repo);
+      const notifier = new FakeNotifier();
+      const verifiedWorkers = vi.fn(
+        async (_ids: readonly string[], _today: string) =>
+          new Set([verified.id]),
+      );
+
+      const sent = await pushNewJob(
+        { repo, notifier, clock: new FakeClock(NOW), verifiedWorkers },
+        baseJob(),
+      );
+
+      expect(sent).toBe(1);
+      // 未核验的：没有站内通知、没有推送记录（claimJobPush 没对他调用）。
+      expect(notifier.items.map((n) => n.userId)).toEqual([verified.id]);
+      expect(claimedFor).toEqual([verified.id]);
+      // 批量查询收到的 id 是全部候选 Worker（含未核验的），判定留给谓词。
+      expect([...verifiedWorkers.mock.calls[0]![0]].sort()).toEqual(
+        [verified.id, unverified.id].sort(),
+      );
+    });
+
+    it("核验没通过的 Worker 不占当日上限：dailySmsLimit 1 被跳过后核验通过，同一天下一张 Job 照常收到", async () => {
+      const repo = new InMemoryRepository();
+      const worker = await repo.createUser({
+        phone: "+64210000001",
+        role: "worker",
+      });
+      await repo.saveWorkerProfile(
+        baseProfile({ userId: worker.id, dailySmsLimit: 1 }),
+      );
+      const claimedFor = await claimSpied(repo);
+      const clock = new FakeClock(NOW);
+      const verifiedWorkers = vi.fn(
+        async (_ids: readonly string[], _today: string) => new Set<string>(),
+      );
+
+      // 第一轮核验没通过：整条跳过，当日名额不被消耗、无推送记录。
+      const sentSkipped = await pushNewJob(
+        { repo, notifier: new FakeNotifier(), clock, verifiedWorkers },
+        baseJob(),
+      );
+      expect(sentSkipped).toBe(0);
+      expect(claimedFor).toEqual([]);
+
+      // 同一天第二轮核验已通过：dailySmsLimit 1 还没用掉，照常推送。
+      verifiedWorkers.mockImplementation(async () => new Set([worker.id]));
+      const notifier = new FakeNotifier();
+      const sent = await pushNewJob(
+        { repo, notifier, clock, verifiedWorkers },
+        baseJob({ id: "job-2" }),
+      );
+      expect(sent).toBe(1);
+      expect(notifier.items.map((n) => n.event)).toEqual([
+        { kind: "newJobAvailable", jobId: "job-2" },
+      ]);
+    });
+
+    it("verifiedWorkers 整轮只调一次，不随候选数增长：1 个候选与 3 个候选各 toHaveBeenCalledTimes(1)", async () => {
+      const makeRepoWithWorkers = async (count: number) => {
+        const repo = new InMemoryRepository();
+        for (let i = 0; i < count; i += 1) {
+          const worker = await repo.createUser({
+            phone: `+6421000000${i + 1}`,
+            role: "worker",
+          });
+          await repo.saveWorkerProfile(baseProfile({ userId: worker.id }));
+        }
+        return repo;
+      };
+
+      // 1 个候选。
+      const one = await makeRepoWithWorkers(1);
+      const verifiedWorkersOne = vi.fn(
+        async (ids: readonly string[], _today: string) => new Set(ids),
+      );
+      await pushNewJob(
+        {
+          repo: one,
+          notifier: new FakeNotifier(),
+          clock: new FakeClock(NOW),
+          verifiedWorkers: verifiedWorkersOne,
+        },
+        baseJob(),
+      );
+      expect(verifiedWorkersOne).toHaveBeenCalledTimes(1);
+
+      // 3 个候选。
+      const three = await makeRepoWithWorkers(3);
+      const verifiedWorkersThree = vi.fn(
+        async (ids: readonly string[], _today: string) => new Set(ids),
+      );
+      await pushNewJob(
+        {
+          repo: three,
+          notifier: new FakeNotifier(),
+          clock: new FakeClock(NOW),
+          verifiedWorkers: verifiedWorkersThree,
+        },
+        baseJob(),
+      );
+      expect(verifiedWorkersThree).toHaveBeenCalledTimes(1);
+    });
+
+    it("传入的 today 等于 localDayKey(clock.now())：UTC 日期与奥克兰本地日跨日时按本地日（证件到期当天口径一致）", async () => {
+      const repo = new InMemoryRepository();
+      const worker = await repo.createUser({
+        phone: "+64210000001",
+        role: "worker",
+      });
+      await repo.saveWorkerProfile(baseProfile({ userId: worker.id }));
+      // 12 月的 12:00 UTC 是奥克兰（UTC+13）次日凌晨 1 点：toISOString
+      // 的日期与 localDayKey 差一天，写错口径这条会红。
+      const now = new Date("2026-12-08T12:00:00.000Z");
+      const clock = new FakeClock(now);
+      const verifiedWorkers = vi.fn(
+        async (ids: readonly string[], _today: string) => new Set(ids),
+      );
+
+      await pushNewJob(
+        { repo, notifier: new FakeNotifier(), clock, verifiedWorkers },
+        baseJob(),
+      );
+
+      expect(verifiedWorkers.mock.calls[0]![1]).toBe(localDayKey(now));
     });
   });
 });
