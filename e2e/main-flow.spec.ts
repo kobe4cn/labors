@@ -14585,6 +14585,96 @@ test.describe.serial("主链路", () => {
     await expect(page.getByLabel("City")).toHaveValue("Auckland");
   });
 
+  // #2460（资料页城区选择 2/4）：票面 Browser check，视口 390×844。
+  // 旧资料的小写写法 otahuhu / auckland 回填成规范名并选中、不改直接保存
+  // 成功；换城市清空城区、城区名单只含所选城市；Auckland 下输入 manu
+  // 选中 Manukau City Centre 保存，抢单列表的常驻区域说明随之变化。
+  // 收尾把资料恢复成 Ōtāhuhu / Auckland，不影响后面的用例。
+  test("Worker 资料页：先选城市再选城区，旧写法回填规范名，换城市清空城区（#2460）", async () => {
+    const page = workerPage!;
+    await login(page, WORKER_PHONE, "/worker/me");
+    const original = page.viewportSize();
+    await page.setViewportSize({ width: 390, height: 844 });
+    try {
+      await pool.query(
+        `update worker_profiles set home_suburb = 'otahuhu', home_city = 'auckland' where user_id = 'worker-1'`,
+      );
+      await page.goto("/worker/me");
+      const city = page.getByLabel("City");
+      const suburb = page.getByLabel("Home suburb");
+      // 水合后城市是下拉、城区是 combobox；回填成规范名。
+      await expect(suburb).toHaveAttribute("role", "combobox");
+      await expect(city).toHaveValue("Auckland");
+      await expect(suburb).toHaveValue("Ōtāhuhu");
+      const profileSave = page
+        .getByRole("form", { name: "Service area", exact: true })
+        .getByRole("button", { name: "Save", exact: true });
+      await profileSave.click();
+      await expect(page.getByText("Saved.", { exact: true })).toBeVisible();
+      const saved = await pool.query<{ home_suburb: string; home_city: string }>(
+        `select home_suburb, home_city from worker_profiles where user_id = 'worker-1'`,
+      );
+      expect(saved.rows[0]).toEqual({ home_suburb: "Ōtāhuhu", home_city: "Auckland" });
+
+      // 换 Wellington：城区清空；输入 te 出现 Te Aro，不出现 Auckland 城区。
+      const options = page
+        .getByRole("listbox", { name: "Suburb options" })
+        .getByRole("option");
+      const suburbsResponse = page.waitForResponse(
+        (r) => new URL(r.url()).pathname.startsWith("/worker/suburbs"),
+      );
+      await city.selectOption("Wellington");
+      await expect(suburb).toHaveValue("");
+      await suburbsResponse;
+      await suburb.fill("te");
+      await expect(options.filter({ hasText: /^Te Aro$/ })).toBeVisible();
+      await expect(options.filter({ hasText: /^Ōtāhuhu$/ })).toHaveCount(0);
+      await expect(options.filter({ hasText: /^Mount Wellington$/ })).toHaveCount(0);
+
+      // 换回 Auckland，输入 manu，选中 Manukau City Centre 保存。
+      const aucklandResponse = page.waitForResponse(
+        (r) => new URL(r.url()).pathname.startsWith("/worker/suburbs"),
+      );
+      await city.selectOption("Auckland");
+      await expect(suburb).toHaveValue("");
+      await aucklandResponse;
+      await suburb.fill("manu");
+      const manukau = options.filter({ hasText: /^Manukau City Centre$/ });
+      await expect(manukau).toBeVisible();
+      await expect(options.filter({ hasText: /^Te Aro$/ })).toHaveCount(0);
+      await manukau.click();
+      await expect(suburb).toHaveValue("Manukau City Centre");
+      // 上一次保存的「Saved.」还在页面上：等这次资料表单的 POST 回来再查库。
+      const secondSave = page.waitForResponse(
+        (r) =>
+          r.request().method() === "POST"
+          && new URL(r.url()).pathname.startsWith("/worker/me"),
+      );
+      await profileSave.click();
+      expect((await secondSave).status()).toBe(200);
+      await expect(page.getByText("Saved.", { exact: true })).toBeVisible();
+
+      // 存的是 LINZ 规范名，距离估算（lookupSuburb）查得到中心点。主链路
+      // 走到这里时通常没有开放单，抢单列表空状态不显示常驻区域说明，
+      // 列表里的距离由浏览器验收（演示数据）覆盖，这里只断言写库。
+      const manukauSaved = await pool.query<{ home_suburb: string; home_city: string }>(
+        `select home_suburb, home_city from worker_profiles where user_id = 'worker-1'`,
+      );
+      expect(manukauSaved.rows[0]).toEqual({
+        home_suburb: "Manukau City Centre",
+        home_city: "Auckland",
+      });
+      expect(lookupSuburb("Manukau City Centre", "Auckland")).toBeDefined();
+    } finally {
+      await pool.query(
+        `update worker_profiles set home_suburb = 'Ōtāhuhu', home_city = 'Auckland' where user_id = 'worker-1'`,
+      );
+      if (original) {
+        await page.setViewportSize(original);
+      }
+    }
+  });
+
   // #651（/worker/me 短信推送卡片）：第二张独立表单——免打扰时段与
   // 每日短信上限。收尾在 #384 的资料表单测试之后：先设偏好、再改资料，
   // 验证两张表单互不覆盖；25:00 挡格式不写库；清空变回不限；zh-CN 有
