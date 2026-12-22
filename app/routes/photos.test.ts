@@ -1495,6 +1495,46 @@ describe("/photos/:ref loader：身份核验自拍", () => {
     expect(await catchStatus(routes, selfieRef, cookie)).toBe(404);
   });
 
+  it("跨单：同一 Worker 给本 Requester 的单已超窗、给别人的单在窗内：本 Requester 404，别人 200（窗口与当事人必须落在同一条 Assignment 上）", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    const { selfieRef } = await seedSelfie();
+    await seedSelfieAssignment({
+      status: "accepted",
+      acceptedAt: acceptedOutOfWindow(),
+    });
+    await seedSelfieAssignment({
+      requesterId: "requester-2",
+      status: "grabbed",
+    });
+    const mine = await routes.commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+    const other = await routes.commitLogin(
+      new Request("http://x/"),
+      "requester-2",
+    );
+
+    expect(await catchStatus(routes, selfieRef, mine)).toBe(404);
+    const response = await routes.loader(loadPhoto(selfieRef, other));
+    expect(response.status).toBe(200);
+  });
+
+  it("被移出 Organization 的前 Member 在窗口内读组织单 Worker 的自拍：404，存储的 get 没被调用（成员关系实时查，ADR 0007）", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    const orgId = await seedOrganization();
+    const { selfieRef } = await seedSelfie();
+    await seedSelfieAssignment({ requesterId: orgId, status: "grabbed" });
+    await state.repo!.removeOrganizationMember(orgId, "org-m1");
+    const cookie = await routes.commitLogin(new Request("http://x/"), "org-m1");
+    const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+
+    expect(await catchStatus(routes, selfieRef, cookie)).toBe(404);
+    expect(getSpy).not.toHaveBeenCalled();
+  });
+
   it("withdrawn（免责退出，abandonedAt 无值）的单：本单 Requester 也 404", async () => {
     stubS3Env();
     routes = await loadRoutes();
