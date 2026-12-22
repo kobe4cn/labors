@@ -10,7 +10,7 @@ import type {
  * IdentityVerificationStore 契约用例：同一套用例分别跑
  * InMemoryIdentityVerificationStore（app/core/identity-verification.test.ts）
  * 和 PostgresIdentityVerificationStore
- * （app/db/postgres-identity-verification-store.test.ts），证明两个实现
+ * （app/db/postgres-repository.test.ts，#129 守卫只允许该文件连测试库），证明两个实现
  * 行为一致（本票验收标准，照 disputeStoreContract 的先例）。本文件不是
  * 测试文件（名字不带 .test.），由各实现的测试文件调用。
  */
