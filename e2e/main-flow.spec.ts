@@ -19206,6 +19206,7 @@ test.describe.serial("主链路", () => {
     let expectedNav = [
       "/operator/jobs",
       "/operator/credentials",
+      "/operator/identity",
       "/operator/disputes",
       "/operator/warranty-claims",
       "/operator/workers",
@@ -19215,6 +19216,7 @@ test.describe.serial("主链路", () => {
       expectedNav = [
         "/operator/jobs",
         "/operator/credentials",
+        "/operator/identity",
         "/operator/disputes",
         "/operator/warranty-claims",
         "/operator/workers",
