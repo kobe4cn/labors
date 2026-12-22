@@ -188,6 +188,23 @@ export function notifierContract(
         },
       },
       {
+        // 驳回（verified: false，#2517）同样只留声明的字段：读回后不得
+        // 显示成「已通过」（verified 字段丢不得）。
+        kind: "identityVerificationReviewed",
+        event: {
+          kind: "identityVerificationReviewed",
+          verificationId: "idv-2",
+          verified: false,
+          reason: "Photo is blurry",
+          idNumber: "NZ-123456",
+        },
+        expected: {
+          kind: "identityVerificationReviewed",
+          verificationId: "idv-2",
+          verified: false,
+        },
+      },
+      {
         kind: "assignmentAbandoned",
         event: {
           kind: "assignmentAbandoned",
