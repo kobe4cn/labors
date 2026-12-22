@@ -32,6 +32,7 @@ export default {
   "operator.categoryEdit.field.priceGuideHelp":
     "Leave both ends blank to publish this category without a price guide.",
   "operator.categoryEdit.field.warrantyDays": "Warranty (days)",
+  "operator.categoryEdit.field.noShowGraceMinutes": "No-show grace (minutes)",
   "operator.categoryEdit.field.feePercent": "Service Fee (%)",
   "operator.categoryEdit.field.feeFixed": "Service Fee (fixed)",
   "operator.categoryEdit.field.evidenceType": "Completion evidence",

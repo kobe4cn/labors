@@ -14,9 +14,7 @@
 // #994：翻页中点没有目标页的通知，302 回本页且保留 before；恶意 /
 // 重复 before 回落不带参数的通知页。mock 夹具复用 app/test/worker-routes.ts。
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { createElement, type ComponentType } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
-import { createRoutesStub } from "react-router";
+import type { ComponentType } from "react";
 
 import type { FakeNotifier } from "../core/fakes";
 import type { NotificationEvent, User } from "../core/ports";
@@ -29,6 +27,10 @@ import {
   protocolAndAt,
   slashBackslash,
 } from "../test/malicious-inputs";
+import {
+  notificationTexts,
+  renderNotificationsPage as sharedRenderNotificationsPage,
+} from "../test/notifications-render";
 import {
   catchThrown,
   resetWorkerRouteState,
@@ -1493,33 +1495,10 @@ function renderNotificationsPage(
     before: string | null;
   },
 ): string {
-  const Stub = createRoutesStub([
-    {
-      id: "page",
-      path: "/requester/notifications",
-      Component: Page,
-    },
-  ]);
-  return renderToStaticMarkup(
-    createElement(Stub, {
-      initialEntries: ["/requester/notifications"],
-      hydrationData: { loaderData: { page: hydration } },
-    }),
-  );
-}
-
-/**
- * 页面上每条通知各自的文案（NotificationList 把文案放在每个 <li> 里的
- * <span class="min-w-0">），按元素取出：断言文案落在通知条目上，不在
- * 整段 HTML 里搜字（#1101）。引号与 & 在 HTML 里被转义，这里还原成
- * 字典里的原文。条目找不到时是空串，让比对定义失败而不是空过。
- */
-function notificationTexts(html: string): string[] {
-  return [...html.matchAll(/<li\b[^>]*>([\s\S]*?)<\/li>/g)].map((m) =>
-    (m[1].match(/<span class="min-w-0">([^<]*)<\/span>/)?.[1] ?? "")
-      .replaceAll("&quot;", '"')
-      .replaceAll("&#x27;", "'")
-      .replaceAll("&amp;", "&"),
+  return sharedRenderNotificationsPage(
+    "/requester/notifications",
+    Page,
+    hydration,
   );
 }
 

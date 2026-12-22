@@ -4,12 +4,17 @@
 // 状态元素显示对应文字（按 data-testid 抓元素，不在整段 HTML 里搜字）；
 // 已驳回显示驳回理由；loader 返回不含证件照 / 自拍 ref 与密文；zh-CN 下
 // 状态元素是中文。mock 夹具见 app/test/worker-routes.ts。
+// action（#2542）：合法提交写 pending、存两张照片、redirect，返回不含
+// ref；已有 pending / 校验失败一律 400 + 错误码，不写记录、不存照片；
+// Requester / Operator 403；跨站 403。表单只在没有 pending 时渲染。
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createElement, type ComponentType } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 
 import type { InMemoryIdentityVerificationStore } from "../core/identity-verification";
+import { InMemoryPhotoStore } from "../core/fakes/photo-store";
+import { MAX_PHOTO_BYTES } from "../worker/evidence-form";
 import {
   ID_NUMBER_ENC,
   LEGAL_NAME_ENC,
@@ -28,8 +33,17 @@ import {
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
 vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
 
+// photo-store.server 的 mock：getServerPhotoStore 返回共享实例，puts 记录
+// 每次 put（断言失败路径不存照片；写法同 worker.credentials.test.ts）。
+const photoState = { store: undefined as InMemoryPhotoStore | undefined };
+vi.mock("../photos/photo-store.server", () => ({
+  getServerPhotoStore: () => (photoState.store ??= new InMemoryPhotoStore()),
+  closeServerPhotoStore: async () => {},
+}));
+
 beforeEach(async () => {
   resetWorkerRouteState();
+  photoState.store = new InMemoryPhotoStore();
   await seedWorkerRouteUsers(workerRouteState.repo!);
 });
 
@@ -48,6 +62,7 @@ async function loadPage() {
   );
   return {
     loader: route.loader,
+    action: route.action,
     Page: route.default,
     commitLogin,
     store: getServerIdentityVerificationStore() as InMemoryIdentityVerificationStore,
@@ -191,14 +206,17 @@ const SCENARIOS: {
 ];
 
 /** createRoutesStub 渲染整页（hydrationData 注入 loaderData）。 */
-function renderPage(Page: ComponentType, loaderData: unknown): string {
+function renderPage(Page: ComponentType, loaderData: unknown, actionData?: unknown): string {
   const Stub = createRoutesStub([
     { id: "page", path: "/worker/identity", Component: Page },
   ]);
   return renderToStaticMarkup(
     createElement(Stub, {
       initialEntries: ["/worker/identity"],
-      hydrationData: { loaderData: { page: loaderData } },
+      hydrationData: {
+        loaderData: { page: loaderData },
+        ...(actionData === undefined ? {} : { actionData: { page: actionData } }),
+      },
     }),
   );
 }
@@ -340,5 +358,252 @@ describe("/worker/identity：驳回理由与他人记录", () => {
 
     expect(data.status).toBe("none");
     expect(data.latest).toBeNull();
+  });
+});
+
+/** action 的 args：multipart POST 到本页，Origin 默认同站。 */
+function actionArgs(fd: FormData, headers: Record<string, string> = {}): Route.ActionArgs {
+  return {
+    request: new Request("http://x/worker/identity", {
+      method: "post",
+      headers: { Origin: "http://x", ...headers },
+      body: fd,
+    }),
+    params: {},
+    context: {},
+  } as Route.ActionArgs;
+}
+
+function image(bytes = 3, type = "image/jpeg", name = "a.jpg"): File {
+  return new File([new Uint8Array(bytes)], name, { type });
+}
+
+/** 合法提交的 FormData；值为 null 的字段不放。 */
+function submitForm(overrides: Record<string, FormDataEntryValue | null> = {}): FormData {
+  const fields: Record<string, FormDataEntryValue | null> = {
+    documentType: "nz_driver_licence",
+    expiresOn: VALID_UNTIL,
+    idPhoto: image(3, "image/jpeg", "licence.jpg"),
+    selfie: image(2, "image/png", "me.png"),
+    ...overrides,
+  };
+  const fd = new FormData();
+  for (const [key, value] of Object.entries(fields)) {
+    if (value !== null) fd.append(key, value);
+  }
+  return fd;
+}
+
+type ActionResult = { data: unknown; init: ResponseInit | null };
+
+describe("/worker/identity action：提交", () => {
+  it("合法提交：写一条 pending（类型与有效期对）、存两张照片、302 回本页，返回不含 ref", async () => {
+    const { action, commitLogin, store } = await loadPage();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(actionArgs(submitForm(), { Cookie: cookie }));
+
+    expect(result).toBeInstanceOf(Response);
+    expect((result as Response).status).toBe(302);
+    expect((result as Response).headers.get("Location")).toBe("/worker/identity");
+    const latest = await store.latestFor("worker-1");
+    expect(latest).toMatchObject({
+      status: "pending",
+      documentType: "nz_driver_licence",
+      expiresOn: VALID_UNTIL,
+    });
+    const puts = photoState.store!.puts;
+    expect(puts).toHaveLength(2);
+    expect(puts.map((put) => put.contentType)).toEqual(["image/jpeg", "image/png"]);
+    expect([latest!.idPhotoRef, latest!.selfieRef]).toEqual(puts.map((put) => put.ref));
+    const body = `${await (result as Response).text()}${JSON.stringify([...(result as Response).headers])}`;
+    for (const put of puts) {
+      expect(body).not.toContain(put.ref);
+    }
+  });
+
+  it("提交后 loader 状态「待审核」、表单不再渲染", async () => {
+    const { action, loader, Page, commitLogin } = await loadPage();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const before = renderPage(Page, await loader(loaderArgs(cookie)));
+    expect(before.match(/<form/g)).toHaveLength(1);
+
+    await action(actionArgs(submitForm(), { Cookie: cookie }));
+
+    const data = await loader(loaderArgs(cookie));
+    expect(data.status).toBe("pending");
+    expect(data.canSubmit).toBe(false);
+    const html = renderPage(Page, data);
+    expect(textsOf(html, "identity-status")).toEqual(["Under review"]);
+    expect(html).not.toContain("<form");
+  });
+
+  it("已通过的 Worker 可以重新提交：新记录 pending，旧的通过仍有效", async () => {
+    const { action, loader, commitLogin, store } = await loadPage();
+    const first = await submit(store);
+    await approve(store, first.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(actionArgs(submitForm({ documentType: "passport" }), { Cookie: cookie }));
+
+    expect((result as Response).status).toBe(302);
+    expect((await store.latestFor("worker-1"))?.status).toBe("pending");
+    const data = await loader(loaderArgs(cookie));
+    expect(data.status).toBe("verified");
+    expect(data.pendingResubmission).toBe(true);
+  });
+
+  it.each([
+    ["待审核", false],
+    ["已通过且新提交待审核", true],
+  ])("已有 pending（%s）：400 alreadyPending（表单级），不写记录、不存照片", async (_label, verifiedFirst) => {
+    const { action, commitLogin, store } = await loadPage();
+    if (verifiedFirst) {
+      const first = await submit(store);
+      await approve(store, first.id);
+    }
+    const pending = await submit(store);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await action(actionArgs(submitForm(), { Cookie: cookie }))) as ActionResult;
+
+    expect(result.init?.status).toBe(400);
+    expect(result.data).toEqual({ errors: { form: "alreadyPending" } });
+    expect((await store.latestFor("worker-1"))?.id).toBe(pending.id);
+    expect(photoState.store!.puts).toHaveLength(0);
+  });
+
+  it("并发兜底：查完 pending 后 submit 撞上 already-pending，400 alreadyPending，刚存的照片删掉", async () => {
+    const { action, commitLogin, store } = await loadPage();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    vi.spyOn(store, "submit").mockResolvedValueOnce({ ok: false, error: "already-pending" });
+
+    const result = (await action(actionArgs(submitForm(), { Cookie: cookie }))) as ActionResult;
+
+    expect(result.init?.status).toBe(400);
+    expect(result.data).toEqual({ errors: { form: "alreadyPending" } });
+    expect(await store.latestFor("worker-1")).toBeUndefined();
+    for (const put of photoState.store!.puts) {
+      expect(await photoState.store!.get(put.ref)).toBeUndefined();
+    }
+    expect(photoState.store!.puts).toHaveLength(2);
+  });
+
+  it.each([
+    ["缺证件照", { idPhoto: null }, { idPhoto: "idPhotoMissing" }],
+    ["缺自拍", { selfie: null }, { selfie: "selfieMissing" }],
+    ["证件照过大", { idPhoto: image(MAX_PHOTO_BYTES + 1) }, { idPhoto: "photoTooLarge" }],
+    ["自拍不是图片", { selfie: image(3, "text/html", "x.html") }, { selfie: "notImage" }],
+    ["证件类型不在白名单", { documentType: "national_id" }, { documentType: "documentTypeInvalid" }],
+    ["有效期格式不合法", { expiresOn: "31/12/2099" }, { expiresOn: "expiresOnInvalid" }],
+    ["有效期是过去", { expiresOn: EXPIRED_ON }, { expiresOn: "expiresOnInvalid" }],
+  ] as const)("%s：400 对应错误码，不写记录、不存照片", async (_label, overrides, errors) => {
+    const { action, commitLogin, store } = await loadPage();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await action(actionArgs(submitForm(overrides), { Cookie: cookie }))) as ActionResult;
+
+    expect(result.init?.status).toBe(400);
+    expect(result.data).toEqual({ errors });
+    expect(await store.latestFor("worker-1")).toBeUndefined();
+    expect(photoState.store!.puts).toHaveLength(0);
+  });
+
+  it("Requester / Operator POST：403，不写记录、不存照片", async () => {
+    const { action, commitLogin, store } = await loadPage();
+    for (const userId of ["requester-1", "operator-1"]) {
+      const cookie = await commitLogin(new Request("http://x/"), userId);
+
+      const caught = await catchThrown(() => action(actionArgs(submitForm(), { Cookie: cookie })));
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      expect(await store.latestFor(userId)).toBeUndefined();
+    }
+    expect(photoState.store!.puts).toHaveLength(0);
+  });
+
+  it("跨站 POST（外站 Origin）：抛出 403，不写记录、不存照片", async () => {
+    const { action, commitLogin, store } = await loadPage();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const caught = await catchThrown(() =>
+      action(actionArgs(submitForm(), { Cookie: cookie, Origin: "https://evil.example" })),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(403);
+    expect(await store.latestFor("worker-1")).toBeUndefined();
+    expect(photoState.store!.puts).toHaveLength(0);
+  });
+});
+
+describe("/worker/identity 组件：表单显示与错误提示", () => {
+  it.each([
+    ["未提交", true],
+    ["待审核", false],
+    ["已通过", true],
+    ["已通过且新提交待审核", false],
+    ["已驳回", true],
+    ["已过期", true],
+  ])("%s：表单渲染 = %s", async (name, shown) => {
+    const scenario = SCENARIOS.find((item) => item.name === name)!;
+    const { loader, Page, commitLogin, store } = await loadPage();
+    await scenario.seed(store);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const data = await loader(loaderArgs(cookie));
+
+    const html = renderPage(Page, data);
+
+    expect(data.canSubmit).toBe(shown);
+    expect((html.match(/<form/g) ?? []).length).toBe(shown ? 1 : 0);
+    expect((html.match(/<input [^>]*type="file"/g) ?? []).length).toBe(shown ? 2 : 0);
+  });
+
+  const formPage = {
+    lang: "en",
+    status: "none",
+    pendingResubmission: false,
+    canSubmit: true,
+    latest: null,
+    rejectReason: null,
+  };
+
+  /** 表单级 role=alert 段落的文本（字段错误不走 role=alert）。 */
+  function alertTexts(html: string): string[] {
+    return Array.from(html.matchAll(/<p role="alert"[^>]*>([^<]*)</g), (match) => match[1]!);
+  }
+
+  it.each([
+    ["en", "Add a photo of your ID.", "Choose an image file.", "Choose a valid document type.", "Enter a valid expiry date that hasn&#x27;t passed."],
+    ["zh-CN", "请上传证件照。", "请选择图片文件。", "请选择有效的证件类型。", "请填写有效且未过期的证件有效期。"],
+  ])("字段错误（%s）显示在对应字段下（aria-invalid），不出现表单级 role=alert", async (lang, idPhoto, selfie, documentType, expiresOn) => {
+    const { Page } = await loadPage();
+
+    const html = renderPage(Page, { ...formPage, lang }, {
+      errors: {
+        idPhoto: "idPhotoMissing",
+        selfie: "notImage",
+        documentType: "documentTypeInvalid",
+        expiresOn: "expiresOnInvalid",
+      },
+    });
+
+    for (const text of [idPhoto, selfie, documentType, expiresOn]) {
+      expect(html).toMatch(new RegExp(`id="[^"]+-error"[^>]*>${text.replace(/[.?]/g, "\\$&")}<`));
+    }
+    expect(html.match(/aria-invalid="true"/g)).toHaveLength(4);
+    expect(alertTexts(html)).toEqual([]);
+  });
+
+  it.each([
+    ["en", "You already have a submission under review."],
+    ["zh-CN", "你已有一份提交正在审核。"],
+  ])("表单级错误 alreadyPending（%s）用 role=alert 显示，不挂到任何字段", async (lang, text) => {
+    const { Page } = await loadPage();
+
+    const html = renderPage(Page, { ...formPage, lang }, { errors: { form: "alreadyPending" } });
+
+    expect(alertTexts(html)).toEqual([text]);
+    expect(html).not.toContain('aria-invalid="true"');
   });
 });

@@ -216,6 +216,23 @@ export const jobs = pgTable("jobs", {
     mode: "date",
   }),
   /**
+   * 重新放出的时刻（#2554，No-show 后 Requester 把过期的单再放出）：
+   * NULL = 旧 Job / 未重新放出。可空列（不能用 notNull 的 at() 助手），
+   * 写法照上面的 newJobPushedAt。
+   */
+  reopenedAt: timestamp("reopened_at", {
+    withTimezone: true,
+    mode: "date",
+  }),
+  /**
+   * 第一次延长前的 Time Window 结束时间（#2554）：重新放出的单再延长
+   * 时，上限按它算。NULL = 旧 Job / 未重新放出。
+   */
+  originalTimeWindowEnd: timestamp("original_time_window_end", {
+    withTimezone: true,
+    mode: "date",
+  }),
+  /**
    * 支付失败的单被 Requester 隐藏的时间（#1409，#695 决定 Q2=A）：
    * NULL = 没隐藏。只经 hideFailedJob 条件写入（paymentFailed 且还是
    * NULL 时），jobColumns 不含这一列——整体覆盖不碰它、保留已存的值。

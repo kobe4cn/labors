@@ -31,6 +31,7 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.categoryEdit.field.priceGuideMax": "参考价（上限）",
   "operator.categoryEdit.field.priceGuideHelp": "两端都留空表示该 Category 不设参考价。",
   "operator.categoryEdit.field.warrantyDays": "质保期（天）",
+  "operator.categoryEdit.field.noShowGraceMinutes": "No-show 宽限（分钟）",
   "operator.categoryEdit.field.feePercent": "平台服务费（百分比）",
   "operator.categoryEdit.field.feeFixed": "平台服务费（固定额）",
   "operator.categoryEdit.field.evidenceType": "完工凭证",
