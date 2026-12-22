@@ -383,7 +383,7 @@ test("拒绝定位（en，390×844）：按钮下出一句提示，距离与说�
   const button = deniedPage.getByTestId("use-current-location");
   // 按钮挂载后才渲染：它可见即已水合，stub 计数是最终的。
   await expect(button).toBeVisible();
-  expect(await geoCalls(deniedPage)).toBe(0);
+  await expect.poll(() => geoCalls(deniedPage)).toBe(0);
   await expect(deniedPage.getByTestId("location-failed")).toHaveCount(0);
 
   const note = deniedPage.getByTestId("distance-note");
@@ -395,7 +395,7 @@ test("拒绝定位（en，390×844）：按钮下出一句提示，距离与说�
   const failed = deniedPage.getByTestId("location-failed");
   await expect(failed).toHaveCount(1);
   await expect(failed).toHaveText(EN.failed);
-  expect(await geoCalls(deniedPage)).toBe(1);
+  await expect.poll(() => geoCalls(deniedPage)).toBe(1);
   // 常驻区域估算照旧：说明与两张卡的距离和点之前一致。
   await expect(note).toContainText("Ōtāhuhu");
   await expect(otaDistance(deniedPage)).toHaveText(HOME_OTA_EN);
@@ -412,7 +412,7 @@ test("拒绝定位（zh-CN，390×844）：同一句提示是中文；截图（#
   // 整页跳转后组件重新挂载：storage 里没有定位 → 无提示、距离照旧。
   const button = deniedPage.getByTestId("use-current-location");
   await expect(button).toBeVisible();
-  expect(await geoCalls(deniedPage)).toBe(1);
+  await expect.poll(() => geoCalls(deniedPage)).toBe(1);
   await expect(deniedPage.getByTestId("location-failed")).toHaveCount(0);
   await expect(deniedPage.getByTestId("distance-note")).toContainText("常驻地址");
   await expect(otaDistance(deniedPage)).toHaveText(HOME_OTA_ZH);
@@ -422,7 +422,7 @@ test("拒绝定位（zh-CN，390×844）：同一句提示是中文；截图（#
   const failed = deniedPage.getByTestId("location-failed");
   await expect(failed).toHaveCount(1);
   await expect(failed).toHaveText(ZH.failed);
-  expect(await geoCalls(deniedPage)).toBe(2);
+  await expect.poll(() => geoCalls(deniedPage)).toBe(2);
   await expect(deniedPage.getByTestId("distance-note")).toContainText("常驻地址");
   await expect(otaDistance(deniedPage)).toHaveText(HOME_OTA_ZH);
   await expect(mwDistance(deniedPage)).toHaveText(HOME_MW_ZH);
@@ -451,7 +451,7 @@ test("失败后再成功：提示清掉、距离与「按距离」改按当前�
   await expect(page.getByTestId("distance-note")).toHaveText(EN.basis);
   await expect(mwDistance(page)).toHaveText(CURRENT_MW_EN);
   await expect(otaDistance(page)).toHaveText(CURRENT_OTA_EN);
-  expect(await geoCalls(page)).toBe(4);
+  await expect.poll(() => geoCalls(page)).toBe(4);
 
   // 「按距离」按当前位置重排：Mount Wellington 单（<1 km）排到前面。
   await page.getByRole("link", { name: EN.sortDistance, exact: true }).click();
@@ -468,7 +468,7 @@ test("给定位（en，390×844）：距离与排序改按当前位置，切排�
   await clickNav(page, EN.nav, EN.jobsItem);
   const button = page.getByTestId("use-current-location");
   await expect(button).toBeVisible();
-  expect(await geoCalls(page)).toBe(0);
+  await expect.poll(() => geoCalls(page)).toBe(0);
   await expect(page.getByTestId("location-failed")).toHaveCount(0);
 
   const note = page.getByTestId("distance-note");
@@ -486,7 +486,7 @@ test("给定位（en，390×844）：距离与排序改按当前位置，切排�
   await expect(mwDistance(page)).toHaveText(CURRENT_MW_EN);
   await expect(otaDistance(page)).toHaveText(CURRENT_OTA_EN);
   await expect.poll(() => orderGap(page, mwJobId, otaJobId)).toBeLessThan(0);
-  expect(await geoCalls(page)).toBe(1);
+  await expect.poll(() => geoCalls(page)).toBe(1);
   await expect(page.getByTestId("location-failed")).toHaveCount(0);
 
   // 会话内保持：切回「按开始时间」（<Link> 改 ?sort=，组件不重挂）。
@@ -494,7 +494,7 @@ test("给定位（en，390×844）：距离与排序改按当前位置，切排�
   await expect(page).toHaveURL(/\/worker\/jobs$/);
   await expect(note).toHaveText(EN.basis);
   await expect(mwDistance(page)).toHaveText(CURRENT_MW_EN);
-  expect(await geoCalls(page)).toBe(1);
+  await expect.poll(() => geoCalls(page)).toBe(1);
 
   // 往返详情页：列表组件重新挂载，从 sessionStorage 恢复，不再请求定位。
   await mwCard(page).click();
@@ -503,7 +503,7 @@ test("给定位（en，390×844）：距离与排序改按当前位置，切排�
   await expect(note).toHaveText(EN.basis);
   await expect(mwDistance(page)).toHaveText(CURRENT_MW_EN);
   await expect(otaDistance(page)).toHaveText(CURRENT_OTA_EN);
-  expect(await geoCalls(page)).toBe(1);
+  await expect.poll(() => geoCalls(page)).toBe(1);
 
   await assertNoCoordinateLeak(page, grantedRequests, true);
   expect(grantedPageErrors).toEqual([]);
@@ -519,7 +519,7 @@ test("给定位（zh-CN，390×844）：整页跳转（切语言）后从 sessio
   await expect(page.getByTestId("use-current-location")).toBeVisible();
   await expect(page.getByTestId("distance-note")).toHaveText(ZH.basis);
   await expect(page.getByTestId("location-failed")).toHaveCount(0);
-  expect(await geoCalls(page)).toBe(1);
+  await expect.poll(() => geoCalls(page)).toBe(1);
   await expect(mwDistance(page)).toHaveText(CURRENT_MW_ZH);
   await expect(otaDistance(page)).toHaveText(CURRENT_OTA_ZH);
 
@@ -537,7 +537,7 @@ test("给定位（zh-CN，390×844）：整页跳转（切语言）后从 sessio
   await expect(page.getByTestId("distance-note")).toContainText("常驻地址");
   await expect(otaDistance(page)).toHaveText(HOME_OTA_ZH);
   await expect(mwDistance(page)).toHaveText(HOME_MW_ZH);
-  expect(await geoCalls(page)).toBe(2);
+  await expect.poll(() => geoCalls(page)).toBe(2);
   expect(
     await page.evaluate(() =>
       sessionStorage.getItem("labors.worker.currentLocation"),
