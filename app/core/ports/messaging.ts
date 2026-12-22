@@ -52,6 +52,11 @@ export type NotificationEvent =
     }
   | { kind: "assignmentAbandoned"; jobId: string; assignmentId: string }
   | { kind: "assignmentAbandonedExpired"; jobId: string; assignmentId: string }
+  // No-show 的两个站内事件（#2612，ADR 0022）：assignmentNoShowWorker
+  // 发给本单 Worker，assignmentNoShow 发给 Requester。只带 jobId 与
+  // assignmentId，扣分数由文案从 RELIABILITY_CONFIG 取，不进 params。
+  | { kind: "assignmentNoShowWorker"; jobId: string; assignmentId: string }
+  | { kind: "assignmentNoShow"; jobId: string; assignmentId: string }
   // 自动抢单的两个站内事件（#1951，#1114 拆 3/9，ADR 0014）：autoGrabbed
   // 是系统替 Worker 抢到 Job（直接成交，不需要确认），带 jobId 与
   // assignmentId；autoGrabPaused 是规则因 Reliability 掉到门槛以下被自动
@@ -215,6 +220,17 @@ export function pickNotificationEvent(
         ),
       };
     case "assignmentAbandonedExpired":
+      return {
+        kind: event.kind,
+        jobId: requireString(event.kind, "jobId", event.jobId),
+        assignmentId: requireString(
+          event.kind,
+          "assignmentId",
+          event.assignmentId,
+        ),
+      };
+    case "assignmentNoShowWorker":
+    case "assignmentNoShow":
       return {
         kind: event.kind,
         jobId: requireString(event.kind, "jobId", event.jobId),
