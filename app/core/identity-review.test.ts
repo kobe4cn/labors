@@ -18,6 +18,9 @@ import { FakeNotifier } from "./fakes";
 import {
   controlChars,
   emptyAndLong,
+  fullWidthDigits,
+  invisibleAndBidi,
+  invisibleFormatting,
   nonAsciiLookalikes,
   nonStrings,
   protocolAndAt,
@@ -230,6 +233,63 @@ describe("parseRejectionReason × 恶意输入用例集", () => {
   });
 
   it.each(nonAsciiLookalikes)("$label：放行且原样保留", ({ value }) => {
+    expect(parseRejectionReason(value)).toEqual({ text: value.trim() });
+  });
+
+  // 驳回理由会显示给 Worker：双向控制符（RLO 等）、零宽字符、C1、单独
+  // 代理能冒充或混淆展示文本，不得原样放行。同 publish-form.test.ts 按
+  // 结果分组：只剩不可见字符（label 以「（单独）」结尾）判空剥离后为空，
+  // 按 required 断言（#289）；夹在文字里的单独代理报 invalidCharacters；
+  // 开头的 BOM 被 JS trim 当空白去掉（#310 决定 3a），落库值不含 BOM。
+  const invisibleOnlyRequired = invisibleAndBidi.filter(({ label }) =>
+    label.endsWith("（单独）"),
+  );
+  const invisibleRejected = invisibleAndBidi.filter(
+    ({ label }) => !label.endsWith("（单独）") && !label.includes("BOM"),
+  );
+  const leadingBom = invisibleAndBidi.filter(({ label }) =>
+    label.includes("BOM"),
+  );
+
+  it("invisibleAndBidi 三组覆盖全部用例、每组非空", () => {
+    expect(invisibleOnlyRequired.length).toBeGreaterThan(0);
+    expect(invisibleRejected.length).toBeGreaterThan(0);
+    expect(leadingBom).toHaveLength(1);
+    expect(
+      invisibleOnlyRequired.length + invisibleRejected.length + leadingBom.length,
+    ).toBe(invisibleAndBidi.length);
+  });
+
+  it.each(invisibleOnlyRequired)(
+    "$label：只剩不可见字符，error: required",
+    ({ value }) => {
+      expect(parseRejectionReason(value)).toEqual({ error: "required" });
+    },
+  );
+
+  it.each(invisibleRejected)(
+    "$label：error: invalidCharacters，不抛错",
+    ({ value }) => {
+      expect(parseRejectionReason(value)).toEqual({
+        error: "invalidCharacters",
+      });
+    },
+  );
+
+  it.each(leadingBom)("$label：BOM 被 trim 掉，落库值不含 U+FEFF", ({ value }) => {
+    expect(parseRejectionReason(value)).toEqual({ text: "Acme" });
+  });
+
+  it.each(invisibleFormatting)("$label：校验失败，不抛错", ({ value }) => {
+    expect(parseRejectionReason(value)).toEqual(
+      value.trim() === ""
+        ? { error: "required" }
+        : { error: "invalidCharacters" },
+    );
+  });
+
+  // 全角数字是可见文本：理由是自由文本，不按号码校验，放行且原样保留。
+  it.each(fullWidthDigits)("$label：放行且原样保留", ({ value }) => {
     expect(parseRejectionReason(value)).toEqual({ text: value.trim() });
   });
 
