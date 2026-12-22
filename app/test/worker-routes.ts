@@ -24,6 +24,7 @@ import {
   type WarrantyClaims,
 } from "../core/warranty-claim";
 import { normalizeDeliveryFields } from "../core/delivery-job";
+import { InMemoryIdentityVerificationStore } from "../core/identity-verification";
 import { EQUIPMENT_IDS } from "../core/equipment";
 import {
   createOrganizations,
@@ -83,6 +84,9 @@ export const workerRouteState = {
   // WarrantyClaims 单例（#1542）：getServerWarrantyClaims 懒建在这，与 repo
   // 同轮重置——requester 详情页 action 的 commandsFor 从这里取。
   warrantyClaims: undefined as WarrantyClaims | undefined,
+  // 身份核验记录 store（#2541）：getServerIdentityVerificationStore 的 mock
+  // 懒建在这，用例往里 submit / review 造数据，与 repo 同轮重置。
+  identityStore: undefined as InMemoryIdentityVerificationStore | undefined,
   // marketplace 的 disputes 依赖桩（#635）：设了就代替 disputeStore 传给
   // createMarketplace（getServerDisputes 不受影响，仍用完整 store）——
   // 只需要固定 lossEventsForWorker 的返回时用，写法照
@@ -134,6 +138,7 @@ export function resetWorkerRouteState(): void {
   workerRouteState.disputeStore = undefined;
   workerRouteState.warrantyClaimStore = undefined;
   workerRouteState.warrantyClaims = undefined;
+  workerRouteState.identityStore = undefined;
   workerRouteState.disputesStub = undefined;
   workerRouteState.recoveriesStub = undefined;
   workerRouteState.notifier = new FakeNotifier();
@@ -270,6 +275,9 @@ export async function workerRouteMarketplaceModule() {
         new InMemoryWarrantyClaimStore(
           workerRouteState.repo ??= new InMemoryRepository(),
         )),
+    // #2541：Worker 身份核验页 loader 读核验状态；正式内存实现（不在 core/fakes）。
+    getServerIdentityVerificationStore: () =>
+      (workerRouteState.identityStore ??= new InMemoryIdentityVerificationStore()),
     // #767 拆 2+3：requester 详情页 action 的 commandsFor 传 organizations
     //（onBehalfOf 实时查成员关系）；与生产同构：单例、与 marketplace
     // 共享 clock 和 repo。

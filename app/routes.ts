@@ -172,6 +172,9 @@ export default [
     // Worker 的 Credential 页（#620）：列表、到期提醒与提交申请；
     // 导航入口由 #502 接上。
     route("worker/credentials", "routes/worker.credentials.tsx"),
+    // Worker 的身份核验页（#2541 只读状态；提交表单由 #2514 接上，
+    // 导航入口由 #2520 接上）。
+    route("worker/identity", "routes/worker.identity.tsx"),
     // Worker 的通知列表页（#654，站内通知 4b）。
     route("worker/notifications", "routes/worker.notifications.tsx"),
     // Worker 的收入页（#686 拆 1/3）：汇总四个数与本人的 Payout 记录；

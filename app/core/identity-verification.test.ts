@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  identityStatusFromLatest,
   identityStatusOf,
   InMemoryIdentityVerificationStore,
   type IdentityVerification,
@@ -153,5 +154,49 @@ describe("identityStatusOf", () => {
       TODAY,
     );
     expect(summary).toEqual({ status: "verified", avatarRef: "identity/selfie-3.jpg" });
+  });
+});
+
+/** 只凭最新一条与 verifiedWorkerIds 推导（#2541 Worker 核验页）。 */
+describe("identityStatusFromLatest", () => {
+  it("没有记录且不在已通过集合：none", () => {
+    expect(identityStatusFromLatest(undefined, false)).toEqual({ status: "none" });
+  });
+
+  it("最新一条 pending、未通过过：pending", () => {
+    expect(identityStatusFromLatest({ status: "pending" }, false)).toEqual({
+      status: "pending",
+    });
+  });
+
+  it("最新一条 rejected、未通过：rejected", () => {
+    expect(identityStatusFromLatest({ status: "rejected" }, false)).toEqual({
+      status: "rejected",
+    });
+  });
+
+  it("最新一条 verified 但不在已通过集合（已过期）：expired", () => {
+    expect(identityStatusFromLatest({ status: "verified" }, false)).toEqual({
+      status: "expired",
+    });
+  });
+
+  it("在已通过集合、最新一条 verified：verified，不带 pendingResubmission", () => {
+    expect(identityStatusFromLatest({ status: "verified" }, true)).toEqual({
+      status: "verified",
+    });
+  });
+
+  it("在已通过集合、最新一条 pending（重新提交）：verified 且 pendingResubmission", () => {
+    expect(identityStatusFromLatest({ status: "pending" }, true)).toEqual({
+      status: "verified",
+      pendingResubmission: true,
+    });
+  });
+
+  it("在已通过集合、最新一条 rejected（重新提交被驳回）：仍是 verified", () => {
+    expect(identityStatusFromLatest({ status: "rejected" }, true)).toEqual({
+      status: "verified",
+    });
   });
 });

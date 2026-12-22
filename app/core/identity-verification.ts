@@ -252,6 +252,34 @@ export function identityStatusOf(
     : { status, avatarRef: latestVerified.selfieRef };
 }
 
+/**
+ * 只有「最新一条记录」和「是否在 verifiedWorkerIds 里」时推导状态（#2541，
+ * Worker 核验页用：端口没有按 Worker 列出全部记录的方法，两次查询就够）。
+ * 与 identityStatusOf 同口径：verified 由 verifiedWorkerIds 判定（含有效期），
+ * 此时最新一条是 pending 带 pendingResubmission；否则看最新一条——没有 →
+ * none、pending → pending、rejected → rejected、verified（不在有效集合里，
+ * 即已过期）→ expired。不推导头像（头像走 currentAvatarRef）。
+ */
+export function identityStatusFromLatest(
+  latest: Pick<IdentityVerification, "status"> | undefined,
+  verified: boolean,
+): Omit<IdentityStatusSummary, "avatarRef"> {
+  if (verified) {
+    return latest?.status === "pending"
+      ? { status: "verified", pendingResubmission: true }
+      : { status: "verified" };
+  }
+  if (latest === undefined) return { status: "none" };
+  switch (latest.status) {
+    case "pending":
+      return { status: "pending" };
+    case "rejected":
+      return { status: "rejected" };
+    case "verified":
+      return { status: "expired" };
+  }
+}
+
 /** 记录副本（内存实现存取都返回副本，Date 也复制，写法同 dispute.ts）。 */
 function copyOf(record: IdentityVerification): IdentityVerification {
   return {
