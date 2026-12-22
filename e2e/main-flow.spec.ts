@@ -6459,12 +6459,19 @@ test.describe.serial("主链路", () => {
       // 半径按钮：点 10 km / 50 km 各自变成选中态。弹出框开着时切半径
       // 先关掉弹出框（#2575 review：fitBounds 改了缩放，开着的弹出框顶部
       // 会滑到画布上沿外被裁掉）——进循环前弹出框是开着的。
-      // 缩放级别读当前瓦片层（z-index 等于 maxZoom 18 的那层）瓦片地址里
-      // 的 z；瓦片请求虽被挡掉，img 的 src 仍在。
+      // 缩放级别读当前瓦片层瓦片地址里的 z；瓦片请求虽被挡掉，img 的
+      // src 仍在。当前层是 z-index 最大的那层（Leaflet 把它设成图层
+      // maxZoom，其余层更低）——不写死数值，图层 maxZoom 调整不影响。
       const tileZoom = () =>
         frame.locator(".leaflet-tile-container").evaluateAll((levels) => {
-          const current = levels.find(
-            (level) => (level as HTMLElement).style.zIndex === "18",
+          const zIndexOf = (level: Element) =>
+            Number((level as HTMLElement).style.zIndex || "-1");
+          const current = levels.reduce<Element | undefined>(
+            (top, level) =>
+              top === undefined || zIndexOf(level) > zIndexOf(top)
+                ? level
+                : top,
+            undefined,
           );
           const src = current?.querySelector("img")?.getAttribute("src") ?? "";
           const match = /WebMercatorQuad\/(\d+)\//.exec(src);
