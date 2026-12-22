@@ -631,6 +631,13 @@
       "when": 1797856370355,
       "tag": "0089_jobs_open_seq_idx",
       "breakpoints": true
+    },
+    {
+      "idx": 90,
+      "version": "7",
+      "when": 1797908665199,
+      "tag": "0090_worker_identity_verifications",
+      "breakpoints": true
     }
   ]
 }

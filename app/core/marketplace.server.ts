@@ -47,6 +47,7 @@ import { selectsFakePaymentGateway } from "../config/external-services";
 import { startupEnv } from "../config/startup-env.server";
 import { PostgresWarrantyClaimStore } from "../db/postgres-warranty-claim-store";
 import { PostgresDisputeStore } from "../db/postgres-dispute-store";
+import { PostgresIdentityVerificationStore } from "../db/postgres-identity-verification-store";
 import { PostgresNotifier } from "../db/postgres-notifier";
 import { getServerPool, getServerRepository } from "../db/repository.server";
 import { isProduction } from "../env.server";
@@ -59,6 +60,7 @@ import type { Notifier, PaymentGateway } from "./ports";
 import { FakePaymentGateway } from "./fakes";
 import { withInstantPayment } from "./fakes/instant-payment";
 import { createDisputes, type Disputes, type DisputeStore } from "./dispute";
+import type { IdentityVerificationStore } from "./identity-verification";
 import { jobExpiryRule } from "./job-expiry";
 import { topUpVoidRule } from "./top-up-void-rule";
 import { paymentIntentReplayRule } from "./payment-intent-replay";
@@ -386,6 +388,23 @@ function getServerDisputeStore(): DisputeStore {
     disputeStoreSingleton = new PostgresDisputeStore(getServerPool());
   }
   return disputeStoreSingleton;
+}
+
+let identityVerificationStoreSingleton: IdentityVerificationStore | undefined;
+
+/**
+ * IdentityVerificationStore 的服务端单例（#2530）：Postgres 适配器，与
+ * Repository 共享 getServerPool 的同一个连接池；写法同
+ * getServerDisputeStore。命令层接入由 #2514（Worker 提交）与 #2517
+ * （Operator 审核）接上。
+ */
+export function getServerIdentityVerificationStore(): IdentityVerificationStore {
+  if (identityVerificationStoreSingleton === undefined) {
+    identityVerificationStoreSingleton = new PostgresIdentityVerificationStore(
+      getServerPool(),
+    );
+  }
+  return identityVerificationStoreSingleton;
 }
 
 let disputesSingleton: Disputes | undefined;

@@ -89,6 +89,7 @@ import { PostgresChatStore } from "./postgres-chat-store";
 import { PostgresTranslationCache } from "./postgres-translation-cache";
 import { PostgresWarrantyClaimStore } from "./postgres-warranty-claim-store";
 import { PostgresDisputeStore } from "./postgres-dispute-store";
+import { PostgresIdentityVerificationStore } from "./postgres-identity-verification-store";
 import { PostgresNotifier } from "./postgres-notifier";
 import {
   DisputeAlreadyExistsError,
@@ -96,6 +97,7 @@ import {
   type DisputeVerdictRejection,
 } from "../core/dispute";
 import { disputeStoreContract } from "../core/dispute-contract";
+import { identityVerificationStoreContract } from "../core/identity-verification-contract";
 import { workerBanContract } from "../core/worker-ban-contract";
 import {
   activeBanFromEvents,
@@ -11836,6 +11838,75 @@ describePg("PostgresDisputeStore（#423）", () => {
     expect(indexNames).toContain("bad_faith_flag_events_requester_id_seq_idx");
     expect(nodeTypes).not.toContain("Seq Scan");
     expect(nodeTypes).not.toContain("Sort");
+  });
+});
+
+// 身份核验存储（#2530，父票 #2513）：PG 契约接在唯一允许连测试库的
+// 本文件里（#129 守卫），InMemory 同一套用例在
+// identity-verification-contract.ts；直接对库插入的两条用例验证
+// 部分唯一索引与 verified 必须带密文的 CHECK 兜底。
+describePg("PostgresIdentityVerificationStore（#2530）", () => {
+  let pool: Pool;
+  let store: PostgresIdentityVerificationStore;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    store = new PostgresIdentityVerificationStore(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  /** 契约用例的 worker 有 users 外键，先插两行 Worker 用户。 */
+  async function seedContractWorkers() {
+    await pool.query(
+      `INSERT INTO users (id, phone, role, created_at) VALUES
+         ('worker-1', '+6421000001', 'worker', now()),
+         ('worker-2', '+6421000002', 'worker', now())`,
+    );
+  }
+
+  identityVerificationStoreContract("PostgresIdentityVerificationStore", async () => ({
+    store,
+    reset: seedContractWorkers,
+  }));
+
+  it("部分唯一索引兜并发：直接插第二条 pending 撞 23505", async () => {
+    await seedContractWorkers();
+    const first = await store.submit({
+      id: "iv-1",
+      workerId: "worker-1",
+      documentType: "nz_driver_licence",
+      expiresOn: "2027-06-30",
+      idPhotoRef: "identity/id-photo-iv-1.jpg",
+      selfieRef: "identity/selfie-iv-1.jpg",
+      submittedAt: new Date("2026-12-11T08:00:00.000Z"),
+    });
+    expect(first.ok).toBe(true);
+    await expect(
+      pool.query(
+        `INSERT INTO worker_identity_verifications
+           (id, worker_id, document_type, expires_on, id_photo_ref, selfie_ref, status, submitted_at)
+         VALUES ('iv-2', 'worker-1', 'passport', '2027-01-31', 'p.jpg', 's.jpg', 'pending', now())`,
+      ),
+    ).rejects.toMatchObject({ code: "23505" });
+  });
+
+  it("verified_needs_ciphertext 的 CHECK：直接插已通过但缺密文的行被拒", async () => {
+    await seedContractWorkers();
+    await expect(
+      pool.query(
+        `INSERT INTO worker_identity_verifications
+           (id, worker_id, document_type, expires_on, id_photo_ref, selfie_ref, status, submitted_at)
+         VALUES ('iv-3', 'worker-1', 'passport', '2027-01-31', 'p.jpg', 's.jpg', 'verified', now())`,
+      ),
+    ).rejects.toMatchObject({ code: "23514" });
   });
 });
 

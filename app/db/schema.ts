@@ -4,6 +4,7 @@ import {
   bigserial,
   boolean,
   check,
+  date,
   doublePrecision,
   index,
   integer,
@@ -20,6 +21,10 @@ import {
 import type { Lang } from "../i18n";
 import type { EquipmentId } from "../core/equipment";
 import type { BadFaithFlagAction, DisputeVerdictKind } from "../core/dispute";
+import type {
+  IdentityDocumentType,
+  IdentityVerificationStatus,
+} from "../core/identity-verification";
 import type { WorkerBanAction } from "../core/worker-ban-state";
 import type { GatewayRefundStatus, NotificationEvent } from "../core/ports";
 import type { RequesterMarkKind } from "../core/ports/open-phase";
@@ -1678,6 +1683,72 @@ export const workerCredentials = pgTable(
     index("worker_credentials_worker_id_idx").on(table.workerId),
     uniqueIndex("worker_credentials_one_pending_per_type")
       .on(table.workerId, table.typeId)
+      .where(sql`status = 'pending'`),
+  ],
+);
+
+/**
+ * Worker 身份核验记录（#2513 拆 1/3，#2530）：记录只追加——重新提交是
+ * 再写一条新记录，状态不回退（同 workerCredentials 的口径）。姓名与
+ * 证件号只存密文（legal_name_enc / id_number_enc），审核通过时才写入，
+ * 加解密在命令层（#2517，银行账号同一套密钥）；证件照 / 自拍 ref 与
+ * 密文都是隐私数据，不进日志。部分唯一索引挡「同一 Worker 重复
+ * pending」的并发写入；expires_on 是 YYYY-MM-DD 的新西兰当地日，
+ * 过期不改写本表（读取时判定，#2531）。
+ */
+export const workerIdentityVerifications = pgTable(
+  "worker_identity_verifications",
+  {
+    id: text("id").primaryKey(),
+    workerId: text("worker_id")
+      .notNull()
+      .references(() => users.id),
+    documentType: text("document_type")
+      .$type<IdentityDocumentType>()
+      .notNull(),
+    expiresOn: date("expires_on", { mode: "string" }).notNull(),
+    idPhotoRef: text("id_photo_ref").notNull(),
+    selfieRef: text("selfie_ref").notNull(),
+    // 存储层兜底：状态只在白名单里；verified 必须带两项密文
+    // （pending / rejected 不带，存储命令已保证）。
+    status: text("status").$type<IdentityVerificationStatus>().notNull(),
+    rejectReason: text("reject_reason"),
+    reviewedBy: text("reviewed_by"),
+    reviewedAt: timestamp("reviewed_at", { withTimezone: true, mode: "date" }),
+    submittedAt: at("submitted_at"),
+    idPhotoDeletedAt: timestamp("id_photo_deleted_at", {
+      withTimezone: true,
+      mode: "date",
+    }),
+    legalNameEnc: text("legal_name_enc"),
+    idNumberEnc: text("id_number_enc"),
+    seq: bigserial("seq", { mode: "number" }).notNull().unique(),
+  },
+  (table) => [
+    check(
+      "worker_identity_verifications_document_type_check",
+      sql`${table.documentType} in ('nz_driver_licence', 'passport')`,
+    ),
+    check(
+      "worker_identity_verifications_status_check",
+      sql`${table.status} in ('pending', 'verified', 'rejected')`,
+    ),
+    check(
+      "worker_identity_verifications_verified_needs_ciphertext",
+      sql`${table.status} <> 'verified' OR (${table.legalNameEnc} IS NOT NULL AND ${table.idNumberEnc} IS NOT NULL)`,
+    ),
+    index("worker_identity_verifications_worker_id_seq_idx").on(
+      table.workerId,
+      table.seq,
+    ),
+    index("worker_identity_verifications_id_photo_ref_idx").on(table.idPhotoRef),
+    index("worker_identity_verifications_selfie_ref_idx").on(table.selfieRef),
+    // #2524 的保留规则按「未删证件照」找候选，部分索引只收未删的行。
+    index("worker_identity_verifications_id_photo_not_deleted_idx")
+      .on(table.idPhotoDeletedAt)
+      .where(sql`id_photo_deleted_at IS NULL`),
+    uniqueIndex("worker_identity_verifications_one_pending_per_worker")
+      .on(table.workerId)
       .where(sql`status = 'pending'`),
   ],
 );
