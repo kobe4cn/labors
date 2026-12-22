@@ -29,6 +29,7 @@ import {
   ID_NUMBER_ENC,
   LEGAL_NAME_ENC,
 } from "../core/identity-verification-contract";
+import { IDENTITY_VALID_UNTIL, seedIdentityRecord } from "./identity-fixtures";
 import { EQUIPMENT_IDS } from "../core/equipment";
 import {
   createOrganizations,
@@ -352,6 +353,24 @@ export async function saveWorkerBankAccountFixture(
  * Job 都看不到，路由测试就没法测详情 / 抢单本身了。幂等：已存在的
  * 账号跳过（#767 拆 2+3 的 Organization 用例先建账号再造单，推进夹具
  * 内部还会再调一次，重复 create 会撞手机号唯一约束）。 */
+/**
+ * 给 Worker 写一条已通过的身份核验记录（#2519：详情页接上手动 Grab 的
+ * 身份核验门槛后，Grab 用例要先种这条）。不放进 seedWorkerRouteUsers：
+ * worker.identity.test.tsx 也用它，并断言默认状态为未提交。
+ */
+export async function seedVerifiedIdentity(
+  workerId: string,
+  expiresOn: string = IDENTITY_VALID_UNTIL,
+): Promise<void> {
+  workerRouteState.identityStore ??= new InMemoryIdentityVerificationStore();
+  await seedIdentityRecord(
+    workerRouteState.identityStore,
+    workerId,
+    "verified",
+    expiresOn,
+  );
+}
+
 export async function seedWorkerRouteUsers(
   repo: InMemoryRepository,
 ): Promise<void> {

@@ -24,7 +24,13 @@
 // 查，且同一轮里同一个 Worker 只算一次（本轮 RoundData 内复用，#2076）。
 // 没有启用的规则时整轮提前返回，连全表 Job 都不读（#2076）。单张 Job
 // 兜住异常只记日志：一条失败不拖垮同一轮的其他 Job（安全与部署约定）。
+//
+// 身份核验没通过的 Worker 不自动派（#2568，ADR 0021）：自动成交直接调
+// settle().grab，不经过命令层的核验门槛，所以必须在这里筛。可选
+// deps.verifiedWorkers 每轮按全部规则的 Worker 批量查一次；没注入时不
+// 过滤（只给不关心核验的测试用，生产接线必注入）。
 
+import { localDayKey } from "../i18n/datetime";
 import { autoGrabEligibility } from "./auto-grab-eligibility";
 import { autoGrabLimitReached } from "./auto-grab-limits";
 import { autoGrabRuleMatches } from "./auto-grab-match";
@@ -36,6 +42,7 @@ import {
 import { qualifiedCategoryIds } from "./auto-grab-rule-categories";
 import { isCredentialValid } from "./credential";
 import { jobDistancesKm } from "./job-distance";
+import type { VerifiedWorkers } from "./new-job-push";
 import { isGrabRejectedError } from "./marketplace/assignments";
 import type { Marketplace } from "./marketplace";
 import { openPhaseAccess } from "./open-phase-access";
@@ -96,6 +103,8 @@ interface RoundData {
   config: AutoGrabConfig;
   rules: AutoGrabRule[];
   banned: ReadonlySet<string>;
+  /** 本轮核验通过的 Worker（#2568）；undefined 表示没注入谓词、不过滤。 */
+  verified: ReadonlySet<string> | undefined;
   profileByUser: ReadonlyMap<string, WorkerProfile>;
   tierInputByUser: ReadonlyMap<string, WorkerTierInput>;
   tierRules: TierRule[];
@@ -128,6 +137,11 @@ export function autoGrabRule(deps: {
   settle: () => Pick<Marketplace, "grab" | "getReliability">;
   /** 注入固定随机源得到确定顺序（测试用）；缺省 Math.random。 */
   random?: () => number;
+  /**
+   * 身份核验门禁（#2568）：按规则的 Worker id 批量返回核验通过的集合，
+   * today 是 localDayKey(now) 的奥克兰本地日。不注入就不过滤。
+   */
+  verifiedWorkers?: VerifiedWorkers;
 }): (now: Date) => Promise<void> {
   const random = deps.random ?? defaultRandom;
   return async (now: Date) => {
@@ -150,16 +164,28 @@ export function autoGrabRule(deps: {
         ),
     );
     // 批量读数据，每样每轮只查一次（查库次数不随数据量增长）。
-    const [jobs, profiles, tierInputs, tierRules, categories, workersWithBan, autoGrabRecords] =
-      await Promise.all([
-        deps.repo.listJobs(),
-        deps.repo.listWorkerProfiles(),
-        deps.repo.listWorkerTierInputs(),
-        deps.repo.listTierRules(),
-        deps.repo.listCategories(),
-        deps.repo.listWorkersWithBan(now),
-        deps.repo.listAutoGrabsSince(since),
-      ]);
+    const [
+      jobs,
+      profiles,
+      tierInputs,
+      tierRules,
+      categories,
+      workersWithBan,
+      autoGrabRecords,
+      verified,
+    ] = await Promise.all([
+      deps.repo.listJobs(),
+      deps.repo.listWorkerProfiles(),
+      deps.repo.listWorkerTierInputs(),
+      deps.repo.listTierRules(),
+      deps.repo.listCategories(),
+      deps.repo.listWorkersWithBan(now),
+      deps.repo.listAutoGrabsSince(since),
+      deps.verifiedWorkers?.(
+        rules.map((rule) => rule.workerId),
+        localDayKey(now),
+      ),
+    ]);
     // listAutoGrabsSince 按成交时刻升序返回，追加建组保持升序。
     const autoGrabs = new Map<string, Date[]>();
     for (const record of autoGrabRecords) {
@@ -178,6 +204,7 @@ export function autoGrabRule(deps: {
           .filter((worker) => worker.ban !== null)
           .map((worker) => worker.id),
       ),
+      verified,
       profileByUser: new Map(profiles.map((profile) => [profile.userId, profile])),
       tierInputByUser: new Map(tierInputs.map((input) => [input.userId, input])),
       tierRules,
@@ -298,6 +325,8 @@ async function autoGrabJob(input: {
   for (const rule of data.rules) {
     const workerId = rule.workerId;
     if (data.banned.has(workerId)) continue;
+    // 核验没通过的不派（#2568）：在查 Reliability、调 grab 之前挡掉。
+    if (data.verified !== undefined && !data.verified.has(workerId)) continue;
     if (workerId === job.requesterId) continue;
     // 放弃过这张 Job 的不再自动派（#1999，ADR 0014「放弃后回到可抢」）：
     // 放弃可能是想退出这张单，派回去等于没收他的放弃；手动 Grab 走

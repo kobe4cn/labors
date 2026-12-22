@@ -892,6 +892,77 @@ describe("/worker/jobs/:jobId 渲染：不能 Grab 的原因事先评估（#746�
   });
 });
 
+/** 页面里指向 /worker/identity 的链接元素（连文案，#2519）：先
+ *  toHaveLength(1) 确认链接存在且唯一，再看它的文案。 */
+function identityLinks(html: string): string[] {
+  return html.match(/<a\b[^>]*href="\/worker\/identity"[^>]*>[\s\S]*?<\/a>/g) ?? [];
+}
+
+/** role="alert" 提示框切片（到抢单按钮为止），先断言恰一条再切。 */
+function alertBlock(html: string): string {
+  expect(html.match(/role="alert"/g)).toHaveLength(1);
+  return html.slice(html.indexOf('role="alert"'), html.indexOf("<button"));
+}
+
+describe("/worker/jobs/:jobId 渲染：身份核验未通过（identityUnverified，#2519）", () => {
+  const CASES: {
+    lang: Lang;
+    message: string;
+    linkText: string;
+    otherReason: string;
+  }[] = [
+    {
+      lang: "en",
+      message: "Verify your identity before you grab jobs.",
+      linkText: "Go to identity verification",
+      otherReason: "You don&#x27;t have the credentials",
+    },
+    {
+      lang: "zh-CN",
+      message: "抢单前请先完成身份核验。",
+      linkText: "去身份核验",
+      otherReason: "你没有这张单要求的资质",
+    },
+  ];
+
+  it.each(CASES)(
+    "$lang：action 409 显示核验文案与去 /worker/identity 的链接，按钮仍可点",
+    ({ lang, message, linkText, otherReason }) => {
+      const html = renderDetail(DETAIL, lang, {
+        grabRejected: "identityUnverified",
+      });
+
+      const alert = alertBlock(html);
+      expect(alert.match(/<p\b[^>]*>([^<]*)<\/p>/)?.[1]).toBe(message);
+      const links = identityLinks(alert);
+      expect(links).toHaveLength(1);
+      expect(links[0]).toContain(`>${linkText}</a>`);
+      expect(alert).not.toContain(otherReason);
+      expect(html.match(/<form[^>]*method="post"/g)).toHaveLength(1);
+      expect(html).not.toMatch(/<button[^>]*disabled/);
+    },
+  );
+
+  it.each(CASES)(
+    "$lang：loader 事先评估下发 identityUnverified → 按钮禁用、无 form、一条核验提示与链接",
+    ({ lang, message, linkText, otherReason }) => {
+      const html = renderDetail(
+        { ...DETAIL, grabBlocker: "identityUnverified" },
+        lang,
+      );
+
+      const alert = alertBlock(html);
+      expect(alert.match(/<p\b[^>]*>([^<]*)<\/p>/)?.[1]).toBe(message);
+      const links = identityLinks(alert);
+      expect(links).toHaveLength(1);
+      expect(links[0]).toContain(`>${linkText}</a>`);
+      expect(alert).not.toContain(otherReason);
+      expect(disabledButtons(html)).toHaveLength(1);
+      expect(html).not.toContain("<form");
+    },
+  );
+});
+
 describe("/worker/jobs/:jobId 渲染（zh-CN）", () => {
   it("中文文案与到手金额显示", () => {
     const html = renderDetail(DETAIL, "zh-CN");

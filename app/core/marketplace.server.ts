@@ -357,6 +357,10 @@ export function getServerMarketplace(): Marketplace {
         repo: getServerRepository(),
         notifier,
         settle: () => assembled,
+        // #2568：核验没通过的 Worker 不自动派（Auto-Grab 直接调 grab、
+        // 不经命令层门槛）。与推送规则同一个门禁闭包（懒取 store）。
+        verifiedWorkers: (ids, today) =>
+          getServerIdentityVerificationStore().verifiedWorkerIds(ids, today),
       }),
     ],
   });

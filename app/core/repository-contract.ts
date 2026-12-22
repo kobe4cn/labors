@@ -813,6 +813,78 @@ export function repositoryContract(
       expect(await repo.getJob(plain.id)).toEqual(bare);
     });
 
+    it("saveJob 没给 reopenedAt（旧 Job / 未重新放出）时读回没有该键；transitionOpenJobWithEntries 写入、updateJob 清空都生效（#2554）", async () => {
+      const plain = await repo.saveJob(newJob(12));
+      expect("reopenedAt" in plain).toBe(false);
+      expect(await repo.getJob(plain.id)).toEqual(plain);
+
+      // 重新放出经条件更新记时间（#2554）：entries 为空，只改 Job 行
+      const reopenedAt = new Date("2026-01-04T09:10:00.000Z");
+      const reopened = await repo.transitionOpenJobWithEntries(
+        { ...plain, reopenedAt },
+        { status: "open", price: plain.price },
+        [],
+      );
+      expect(reopened).toEqual({ ...plain, reopenedAt });
+      expect(await repo.getJob(plain.id)).toEqual(reopened);
+      if (reopened === undefined) {
+        throw new Error("transitionOpenJobWithEntries 意外返回 undefined");
+      }
+
+      // 改读回副本的时间不影响存储（存取都复制，copyJob 深拷贝）
+      const fetched = await repo.getJob(plain.id);
+      expect(fetched?.reopenedAt).toEqual(reopenedAt);
+      if (fetched !== undefined) {
+        fetched.reopenedAt = new Date("2026-01-04T10:10:00.000Z");
+      }
+      expect(await repo.getJob(plain.id)).toEqual(reopened);
+
+      // 带值整体覆盖也写进库
+      expect(await repo.updateJob(reopened)).toEqual(reopened);
+      expect(await repo.getJob(plain.id)).toEqual(reopened);
+
+      // 不带该键再整体覆盖：列清回 NULL，键消失（与旧 Job 形态对齐）
+      const bare: Job = { ...plain };
+      expect(await repo.updateJob(bare)).toEqual(bare);
+      expect(await repo.getJob(plain.id)).toEqual(bare);
+    });
+
+    it("saveJob 没给 originalTimeWindowEnd（旧 Job / 未重新放出）时读回没有该键；transitionOpenJobWithEntries 写入、updateJob 清空都生效（#2554）", async () => {
+      const plain = await repo.saveJob(newJob(13));
+      expect("originalTimeWindowEnd" in plain).toBe(false);
+      expect(await repo.getJob(plain.id)).toEqual(plain);
+
+      // 重新放出时记第一次延长前的原结束时间（#2554）：entries 为空，只改 Job 行
+      const originalEnd = new Date("2026-01-05T12:00:00.000Z");
+      const withOriginal = await repo.transitionOpenJobWithEntries(
+        { ...plain, originalTimeWindowEnd: originalEnd },
+        { status: "open", price: plain.price },
+        [],
+      );
+      expect(withOriginal).toEqual({ ...plain, originalTimeWindowEnd: originalEnd });
+      expect(await repo.getJob(plain.id)).toEqual(withOriginal);
+      if (withOriginal === undefined) {
+        throw new Error("transitionOpenJobWithEntries 意外返回 undefined");
+      }
+
+      // 改读回副本的时间不影响存储（存取都复制，copyJob 深拷贝）
+      const fetched = await repo.getJob(plain.id);
+      expect(fetched?.originalTimeWindowEnd).toEqual(originalEnd);
+      if (fetched !== undefined) {
+        fetched.originalTimeWindowEnd = new Date("2026-01-05T13:00:00.000Z");
+      }
+      expect(await repo.getJob(plain.id)).toEqual(withOriginal);
+
+      // 带值整体覆盖也写进库
+      expect(await repo.updateJob(withOriginal)).toEqual(withOriginal);
+      expect(await repo.getJob(plain.id)).toEqual(withOriginal);
+
+      // 不带该键再整体覆盖：列清回 NULL，键消失（与旧 Job 形态对齐）
+      const bare: Job = { ...plain };
+      expect(await repo.updateJob(bare)).toEqual(bare);
+      expect(await repo.getJob(plain.id)).toEqual(bare);
+    });
+
     it("saveJob 没给 expiryReminderAttempts（旧 Job）时读回没有该键；transitionOpenJobWithEntries 写入、updateJob 保留都生效（#1533 拆 1/4）", async () => {
       const plain = await repo.saveJob(newJob(7));
       expect("expiryReminderAttempts" in plain).toBe(false);

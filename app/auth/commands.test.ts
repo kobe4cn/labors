@@ -68,7 +68,13 @@ import {
   WarrantyDisputeVerdictStateError,
   WarrantyPeriodEndedError,
 } from "../core/warranty-claim";
+import { InMemoryIdentityVerificationStore } from "../core/identity-verification";
+import { localDayKey } from "../i18n/datetime";
 import { requesterJobRows } from "../requester/job-rows";
+import {
+  IDENTITY_EXPIRED_ON,
+  seedIdentityRecord,
+} from "../test/identity-fixtures";
 import { workerEarnings } from "../worker/earnings";
 import {
   saveWorkerBankAccountFixture,
@@ -10947,5 +10953,163 @@ describe("listMyOrganizations：「我的 Organization」列表（#2177）", () 
     await expectForbidden("两参调用列我的 Organization", () =>
       commandsFor(USERS.requester, marketplace).listMyOrganizations(),
     );
+  });
+});
+
+describe("手动 Grab 的身份核验门槛（#2519，ADR 0021）", () => {
+  async function seedIdentityGate() {
+    const ctx = setup();
+    await saveWorkerProfileFixture(ctx.repo, "worker-1");
+    const identity = new InMemoryIdentityVerificationStore();
+    const worker = commandsFor(
+      USERS.worker,
+      ctx.marketplace,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      identity,
+    );
+    const job = await openJob(ctx.marketplace, true);
+    ctx.notifier.items.length = 0;
+    return { ...ctx, identity, worker, job };
+  }
+
+  async function expectIdentityRejected(
+    worker: Commands,
+    jobId: string,
+  ): Promise<void> {
+    await expect(worker.grabBlockerFor(jobId)).resolves.toEqual({
+      code: "identityUnverified",
+    });
+    const rejection = await worker.grab(jobId).then(
+      () => {
+        throw new Error("expected the unverified grab to be rejected");
+      },
+      (error: unknown) => error,
+    );
+    expect(isGrabRejectedError(rejection)).toBe(true);
+    if (isGrabRejectedError(rejection)) {
+      expect(rejection.code).toBe("identityUnverified");
+      expect(rejection.missing).toBeUndefined();
+    }
+  }
+
+  const UNVERIFIED: {
+    name: string;
+    seed: (store: InMemoryIdentityVerificationStore) => Promise<void>;
+  }[] = [
+    { name: "未提交", seed: async () => {} },
+    {
+      name: "待审核",
+      seed: (store) => seedIdentityRecord(store, "worker-1", "pending"),
+    },
+    {
+      name: "已驳回",
+      seed: (store) => seedIdentityRecord(store, "worker-1", "rejected"),
+    },
+    {
+      name: "已过期",
+      seed: (store) =>
+        seedIdentityRecord(store, "worker-1", "verified", IDENTITY_EXPIRED_ON),
+    },
+  ];
+
+  it.each(UNVERIFIED)(
+    "$name：grabBlockerFor 与 grab 都报 identityUnverified，Job 仍 open、没有 Assignment、不发 jobGrabbed",
+    async ({ seed }) => {
+      const { repo, notifier, identity, worker, job } = await seedIdentityGate();
+      await seed(identity);
+
+      await expectIdentityRejected(worker, job.id);
+      expect((await repo.getJob(job.id))?.status).toBe("open");
+      expect(await repo.listAssignments()).toEqual([]);
+      expect(
+        notifier.items.filter((n) => n.event.kind === "jobGrabbed"),
+      ).toEqual([]);
+    },
+  );
+
+  it("核验通过后同一个 Worker 能正常 Grab", async () => {
+    const { repo, identity, worker, job } = await seedIdentityGate();
+    await expectIdentityRejected(worker, job.id);
+
+    await seedIdentityRecord(identity, "worker-1", "verified");
+    await expect(worker.grabBlockerFor(job.id)).resolves.toBeUndefined();
+    const assignment = await worker.grab(job.id);
+    expect(assignment.status).toBe("grabbed");
+    expect(assignment.workerId).toBe("worker-1");
+    expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+  });
+
+  it("有效期当天仍算通过：expiresOn 为新西兰今天时能 Grab", async () => {
+    const { identity, worker, job } = await seedIdentityGate();
+    await seedIdentityRecord(
+      identity,
+      "worker-1",
+      "verified",
+      localDayKey(new Date()),
+    );
+    const assignment = await worker.grab(job.id);
+    expect(assignment.status).toBe("grabbed");
+  });
+
+  it("证件过期后新的 Grab 被拒，已持有的 Assignment 照常推进到交付", async () => {
+    const { repo, marketplace, identity, worker, job } =
+      await seedIdentityGate();
+    await seedIdentityRecord(identity, "worker-1", "verified");
+    const assignment = await worker.grab(job.id);
+    expect(assignment.status).toBe("grabbed");
+
+    // 更新的一条通过记录已过期：最新 verified 记录决定是否通过。
+    await seedIdentityRecord(
+      identity,
+      "worker-1",
+      "verified",
+      IDENTITY_EXPIRED_ON,
+    );
+    const second = await openJob(marketplace, true);
+    await expectIdentityRejected(worker, second.id);
+    expect((await repo.getJob(second.id))?.status).toBe("open");
+
+    openCheckInClock(job);
+    const checkedIn = await worker.checkIn(assignment.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    expect(checkedIn.status).toBe("checkedIn");
+    expect((await repo.getAssignment(assignment.id))?.status).toBe("checkedIn");
+    const submitted = await worker.submitCompletionEvidence(assignment.id, {
+      photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
+      note: { text: "Fridge moved downstairs.", lang: "en" },
+    });
+    expect(submitted.status).toBe("evidenceSubmitted");
+    expect((await repo.getAssignment(assignment.id))?.status).toBe(
+      "evidenceSubmitted",
+    );
+  });
+
+  it("不传 identity 时不拦：没有任何核验记录也能 Grab", async () => {
+    const { repo, marketplace } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const worker = commandsFor(USERS.worker, marketplace);
+    const job = await openJob(marketplace, true);
+    await expect(worker.grabBlockerFor(job.id)).resolves.toBeUndefined();
+    const assignment = await worker.grab(job.id);
+    expect(assignment.status).toBe("grabbed");
+  });
+
+  it("被 Ban 且未核验：报 banned（Ban 优先级更高）", async () => {
+    const { repo, worker, job } = await seedIdentityGate();
+    await createWorker(repo, "worker-1", "+64210000002");
+    await repo.banWorker({
+      workerId: "worker-1",
+      operatorId: "operator-1",
+      reason: "Repeated no-shows after acceptance",
+      expiresAt: null,
+      at: NOW,
+    });
+    await expect(worker.grabBlockerFor(job.id)).resolves.toEqual({
+      code: "banned",
+    });
   });
 });

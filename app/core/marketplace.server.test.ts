@@ -63,7 +63,22 @@ const state = vi.hoisted(() => ({
   openPhasePushRuleDeps: [] as Parameters<
     typeof import("./open-phase-push-rule").openPhasePushRule
   >[0][],
+  // #2568：autoGrabRule 收到的 deps（verifiedWorkers 接线）。
+  autoGrabRuleDeps: [] as Parameters<
+    typeof import("./auto-grab-rule").autoGrabRule
+  >[0][],
 }));
+
+vi.mock("./auto-grab-rule", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./auto-grab-rule")>();
+  return {
+    ...actual,
+    autoGrabRule: (deps: Parameters<typeof actual.autoGrabRule>[0]) => {
+      state.autoGrabRuleDeps.push(deps);
+      return actual.autoGrabRule(deps);
+    },
+  };
+});
 
 vi.mock("../config/startup-env.server", async (importOriginal) => {
   const actual =
@@ -127,7 +142,7 @@ vi.mock("../db/postgres-dispute-store", async () => {
 });
 
 // Postgres 版核验 store 同样换成内存实现（#2567）：组装给两条推送规则
-// 的 verifiedWorkers 闭包调到的就是这个单例，构造时登记实例，测试里好
+// 与 autoGrabRule（#2568）的 verifiedWorkers 闭包调到的就是这个单例，构造时登记实例，测试里好
 // 拿到它往里放核验记录。
 vi.mock("../db/postgres-identity-verification-store", async () => {
   const { InMemoryIdentityVerificationStore } = await import(
@@ -307,6 +322,7 @@ beforeEach(() => {
   state.dotenvPath = undefined;
   state.newJobPushRuleDeps = [];
   state.openPhasePushRuleDeps = [];
+  state.autoGrabRuleDeps = [];
   stubFakeSmsEnv();
   stubStripeEnv();
   vi.resetModules();
@@ -2421,6 +2437,9 @@ describe("自动抢单规则的服务端组装（#2000）", () => {
     });
     await giveCompletedJobs(state.repo!, worker.id, historyRequester.id, 10, 4.0);
     await state.repo!.saveAutoGrabRule(ruleFor(worker.id));
+    // 生产接线给 autoGrabRule 注入了 verifiedWorkers（#2568）：匹配
+    // Worker 已核验才会被自动派。
+    await verifyWorkerInStore(worker.id);
 
     // 奥克兰本地周六 09:00–10:00、同一本地日；start 距发布 36 小时，
     // 不会触发过期前 24 小时的加价提醒。
@@ -2631,10 +2650,11 @@ describe("短信白名单的推送接线（#2471）", () => {
   });
 });
 
-// 身份核验门禁的推送接线（#2567）：两条推送规则都注入 verifiedWorkers，
+// 身份核验门禁的接线（#2567 推送、#2568 Auto-Grab）：两条推送规则与
+// autoGrabRule 都注入 verifiedWorkers，
 // 闭包懒取 store（组装时不能调用，否则多建一次池，上面「懒加载」用例
 // 的 poolCalls 计数会红）；调用经换成内存实现的 PG 适配器转到 store。
-describe("身份核验门禁的推送接线（#2567）", () => {
+describe("身份核验门禁的接线（#2567、#2568）", () => {
   it("两条推送规则都注入 verifiedWorkers，调用转到 IdentityVerificationStore.verifiedWorkerIds", async () => {
     const { getServerMarketplace } = await import("./marketplace.server");
     getServerMarketplace();
@@ -2653,6 +2673,21 @@ describe("身份核验门禁的推送接线（#2567）", () => {
     ).resolves.toEqual(new Set(["worker-verified"]));
     await expect(
       openPhaseVerified!(["worker-verified", "worker-none"], "2026-12-22"),
+    ).resolves.toEqual(new Set(["worker-verified"]));
+  });
+
+  it("autoGrabRule 注入 verifiedWorkers，调用转到 IdentityVerificationStore.verifiedWorkerIds（#2568）", async () => {
+    const { getServerMarketplace } = await import("./marketplace.server");
+    getServerMarketplace();
+
+    expect(state.autoGrabRuleDeps).toHaveLength(1);
+    const autoGrabVerified = state.autoGrabRuleDeps[0]!.verifiedWorkers;
+    expect(typeof autoGrabVerified).toBe("function");
+
+    await verifyWorkerInStore("worker-verified");
+
+    await expect(
+      autoGrabVerified!(["worker-verified", "worker-none"], "2026-12-22"),
     ).resolves.toEqual(new Set(["worker-verified"]));
   });
 });

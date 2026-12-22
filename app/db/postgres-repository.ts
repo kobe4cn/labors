@@ -268,6 +268,14 @@ function jobFromRow(row: JobRow): Job {
   if (row.hiddenAt !== null) {
     job.hiddenAt = row.hiddenAt;
   }
+  // 重新放出的时刻（#2554）；未重新放出 / 旧 Job 不放键。
+  if (row.reopenedAt !== null) {
+    job.reopenedAt = row.reopenedAt;
+  }
+  // 第一次延长前的 Time Window 结束时间（#2554）；未重新放出 / 旧 Job 不放键。
+  if (row.originalTimeWindowEnd !== null) {
+    job.originalTimeWindowEnd = row.originalTimeWindowEnd;
+  }
   return job;
 }
 
@@ -671,6 +679,9 @@ function jobColumns(job: NewJob | Job) {
     // ?? 0 而不是 undefined：notNull 列，不带键的旧 Job 写 0（#1533）。
     expiryReminderAttempts: job.expiryReminderAttempts ?? 0,
     newJobPushedAt: job.newJobPushedAt ?? null,
+    // 重新放出两列（#2554）：没给就写 NULL，理由同上面 requiredEquipment。
+    reopenedAt: job.reopenedAt ?? null,
+    originalTimeWindowEnd: job.originalTimeWindowEnd ?? null,
   };
 }
 

@@ -196,6 +196,8 @@ import type { ActiveBan, WorkerBanEvent } from "../core/worker-ban-state";
 // #746：多个不能 Grab 的原因只显示一个——展示优先级的取舍在纯函数里，
 // 命令层（grabBlockerFor / grab）负责把原因收集全后交给它取一个。
 import { primaryGrabBlocker } from "../core/grab-eligibility";
+import type { IdentityVerificationStore } from "../core/identity-verification";
+import { localDayKey } from "../i18n/datetime";
 import type { Organizations } from "../core/organization";
 import {
   LastOrganizationAdminError,
@@ -386,7 +388,8 @@ export interface Commands {
   /**
    * Worker 按一口价 Grab。expectedPrice 是 Worker 看到的价格（#961）：
    * 与 Job 当前价格不一致时 Core 抛 GrabRejectedError(priceChanged)，
-   * 不传则不比价；400 校验在 #855。
+   * 不传则不比价；400 校验在 #855。接了 identity 时身份核验未通过的
+   * Worker 被拒 identityUnverified（#2519），已持有的 Assignment 不受影响。
    */
   grab(jobId: string, opts?: { expectedPrice?: Cents }): Promise<Assignment>;
   /**
@@ -1118,7 +1121,8 @@ function hiddenFromWorker(job: Job): boolean {
  * warrantyClaims 未接时（#356）Claim 的命令同样一律 403；disputes
  * 未接时（#424、#548、#549）四个 Dispute 命令同样一律 403，getJobContact
  * 也一律 undefined（#576）；chat 未接时（#105）两个聊天命令同样
- * 一律 403。 */
+ * 一律 403。identity 未接时（#2519）手动 Grab 不做身份核验门槛；接了
+ * 就在 grab / grabBlockerFor 里拦下核验未通过的 Worker（ADR 0021）。 */
 export function commandsFor(
   user: User,
   marketplace: Marketplace,
@@ -1126,7 +1130,22 @@ export function commandsFor(
   warrantyClaims?: WarrantyClaims,
   disputes?: Disputes,
   chat?: Chat,
+  identity?: IdentityVerificationStore,
 ): Commands {
+  // 身份核验门槛（#2519，ADR 0021）：只拦新的手动 Grab，已持有的
+  // Assignment 的后续命令不碰。「今天」按新西兰日期，有效期当天仍算通过；
+  // Marketplace 不暴露 clock，只能用当前时刻（同 worker.identity.tsx）。
+  async function identityVerified(): Promise<boolean> {
+    if (identity === undefined) {
+      return true;
+    }
+    const verified = await identity.verifiedWorkerIds(
+      [user.id],
+      localDayKey(new Date()),
+    );
+    return verified.has(user.id);
+  }
+
   function denyIfNot(...roles: UserRole[]): void {
     if (!roles.includes(user.role)) {
       throw data(null, { status: 403 });
@@ -1707,6 +1726,9 @@ export function commandsFor(
       const blockers = await marketplace.grabBlockersFor(user.id, jobId, {
         tierMemo,
       });
+      if (!(await identityVerified())) {
+        blockers.codes.push("identityUnverified");
+      }
       if (access.kind === "waiting") {
         // #1049：Priority Window 内 Tier 不够（waiting）的 Worker 看得到
         // 这张单，Grab 被拒 openPhase；原因码并入同一张优先级表取唯一
@@ -1743,6 +1765,9 @@ export function commandsFor(
         tierMemo,
       });
       const codes = [...blockers.codes];
+      if (!(await identityVerified())) {
+        codes.push("identityUnverified");
+      }
       if (access.kind === "waiting") {
         codes.push("openPhase");
       }
