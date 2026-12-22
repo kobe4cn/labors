@@ -14438,7 +14438,10 @@ test.describe.serial("主链路", () => {
       page.getByRole("checkbox", { name: "Car", exact: true }),
     ).not.toBeChecked();
 
-    // suburb 查不到：字段下报错，不写库——刷新后仍是已保存的值。
+    // suburb 查不到：字段下报错，不写库——刷新后仍是已保存的值。#2460
+    // 起水合后城区换成 combobox（挂载时按回填重置值）：等水合完再输入，
+    // 否则水合前填进 SSR 输入框的字会被换掉。
+    await expect(suburb).toHaveAttribute("role", "combobox");
     await suburb.fill("Nowhere");
     await profileSave.click();
     await expect(
@@ -14565,6 +14568,7 @@ test.describe.serial("主链路", () => {
     const suburb = page.getByLabel("Home suburb");
     await expect(suburb).toHaveValue("Ōtāhuhu");
     await expect(page.getByLabel("City")).toHaveValue("Auckland");
+    await expect(suburb).toHaveAttribute("role", "combobox");
     await suburb.fill("Manukau");
     const actionResponse = page.waitForResponse(
       (response) =>
