@@ -23,7 +23,7 @@
 // 不能再调 repo.exclusive，否则死锁；pushNewJob 里的 claimJobPush 用
 // 另一个 advisory 命名空间，没有问题。
 import type { Clock, Notifier, Repository } from "./ports";
-import { pushNewJob } from "./new-job-push";
+import { pushNewJob, type VerifiedWorkers } from "./new-job-push";
 
 export function newJobPushRule(deps: {
   repo: Repository;
@@ -31,6 +31,8 @@ export function newJobPushRule(deps: {
   clock: Clock;
   /** 短信白名单的谓词（#2471），可省；原样透传 pushNewJob。 */
   smsAllows?: (phone: string) => boolean;
+  /** 身份核验门禁的谓词（#2567），可省；原样透传 pushNewJob。 */
+  verifiedWorkers?: VerifiedWorkers;
 }): (now: Date) => Promise<void> {
   return async (now: Date) => {
     const due = (await deps.repo.listJobs()).filter(

@@ -306,6 +306,10 @@ export function getServerMarketplace(): Marketplace {
         clock: serverClock,
         // #2471：没配名单时是 undefined，pushNewJob 不查号码、行为不变。
         smsAllows,
+        // #2567：核验没通过的 Worker 不推。必须懒取 store（闭包）：
+        // 组装时就调用会多建一次池，直接传方法引用会丢 this。
+        verifiedWorkers: (ids, today) =>
+          getServerIdentityVerificationStore().verifiedWorkerIds(ids, today),
       }),
       // #652 拆 2/3（#1230）：Job 进入下一开放阶段（只靠时间推进，库里
       // 没有写入）时给新获得资格的匹配 Worker 补推。排在新 Job 推送之后：
@@ -324,6 +328,9 @@ export function getServerMarketplace(): Marketplace {
           notifyJobListChanged(getServerPool(), jobId),
         // #2471：同上，与首轮推送共用同一个名单谓词。
         smsAllows,
+        // #2567：同上，与首轮推送共用同一个门禁闭包（懒取 store）。
+        verifiedWorkers: (ids, today) =>
+          getServerIdentityVerificationStore().verifiedWorkerIds(ids, today),
       }),
       // #2524：Worker 最后一次活动满 12 个月后删除证件照（ADR 0021 的
       // 保留规则）。只删照片对象、写删除时刻，不动自拍与核验记录；每个
