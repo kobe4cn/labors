@@ -160,9 +160,31 @@ describe("S3 桩：HTTP 契约（fetch 直接请求）", () => {
     ).toBe(404);
   });
 
+  it("DELETE /<bucket>/<key> 回 204，再 GET 回 404", async () => {
+    const put = await fetch(objectUrl(stub.bucket, "photo.bin"), {
+      method: "PUT",
+      body: BYTES,
+    });
+    expect(put.status).toBe(200);
+
+    const del = await fetch(objectUrl(stub.bucket, "photo.bin"), {
+      method: "DELETE",
+    });
+    expect(del.status).toBe(204);
+
+    expect((await fetch(objectUrl(stub.bucket, "photo.bin"))).status).toBe(404);
+  });
+
+  it("DELETE 不存在的 key 也回 204（幂等，S3 DeleteObject 的语义）", async () => {
+    const del = await fetch(objectUrl(stub.bucket, "missing.bin"), {
+      method: "DELETE",
+    });
+    expect(del.status).toBe(204);
+  });
+
   it.each([
-    ["DELETE", "/some-bucket/photo.bin", 405],
     ["POST", "/some-bucket/photo.bin", 405],
+    ["PATCH", "/some-bucket/photo.bin", 405],
     ["GET", "/some-bucket", 400],
     ["PUT", "/", 400],
   ])("不支持的请求 %s %s 回 %i", async (method, path, status) => {
@@ -172,6 +194,9 @@ describe("S3 桩：HTTP 契约（fetch 直接请求）", () => {
     });
 
     expect(response.status).toBe(status);
+    if (status === 405) {
+      expect(response.headers.get("allow")).toBe("GET, PUT, DELETE");
+    }
   });
 });
 
