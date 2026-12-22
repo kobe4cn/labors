@@ -41,6 +41,13 @@ function isValidFix(value: unknown): value is LatLng {
   );
 }
 
+/** 把不可信的坐标（浏览器 Geolocation 回调、读回的存储值）收成干净的
+ * LatLng：只放行有限且在范围内的数字，只带出 lat / lng 两个字段；不合格
+ * 返回 null，由调用方按「没有定位」处理（#2577）。 */
+export function toValidLatLng(value: unknown): LatLng | null {
+  return isValidFix(value) ? { lat: value.lat, lng: value.lng } : null;
+}
+
 /** 读会话内保存的定位；没有或坏值都返回 null（坏值同时清掉）。 */
 export function readCurrentLocation(storage?: Storage): LatLng | null {
   let raw: string | null;
