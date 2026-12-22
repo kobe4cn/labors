@@ -251,6 +251,11 @@ describe("openPhasePushRule（advanceToNow 注入 dueRules）", () => {
     const outside = await workerWithProfile(repo, "+64210000002");
     const inside = await workerWithProfile(repo, insidePhone);
     certifyWorker(repo, inside.id);
+    // outsideCertified 与 inside 同为 certified、同在 Priority Window 才
+    // 新获得资格，只是不在名单里：补推轮只有 openPhasePushRule 透传的
+    // smsAllows 能挡住他（守住这条透传，#2471）。
+    const outsideCertified = await workerWithProfile(repo, "+64210000004");
+    certifyWorker(repo, outsideCertified.id);
     await repo.setRequesterMark(requester.id, outside.id, "favorite");
     const claimedFor = claimSpy(repo);
     const job = await marketplace.publishJob(publishInput(requester.id));
@@ -265,11 +270,13 @@ describe("openPhasePushRule（advanceToNow 注入 dueRules）", () => {
     expect(recipients(notifier)).toEqual([]);
     expect(claimedFor).toEqual([]);
 
-    // 第二轮（Priority Window 内）：inside 新获得资格，名单内照常补推。
+    // 第二轮（Priority Window 内）：inside 与 outsideCertified 同时新获得
+    // 资格，名单内的照常补推，名单外的没有推送记录。
     clock.set(minutes(FAVORITE_UNTIL, 5));
     await marketplace.advanceToNow();
     expect(recipients(notifier)).toEqual([inside.id]);
     expect(claimedFor).toEqual([inside.id]);
+    expect(claimedFor).not.toContain(outsideCertified.id);
   });
 
   it("一次拨过两个边界：新获得资格的每人只收到一条（b0 取最早的边界，差集按它前一刻判定）", async () => {
