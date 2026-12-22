@@ -6360,7 +6360,13 @@ test.describe.serial("主链路", () => {
         .toBeLessThan(0);
 
       await button.click();
-      await expect(note).toHaveText("by current location");
+      // #2577：说明行换成完整句子，按钮换成「改回常驻地址」。
+      await expect(note).toHaveText(
+        "Distances are estimated from your current location",
+      );
+      await expect(
+        page.getByRole("button", { name: "Use home address", exact: true }),
+      ).toBeVisible();
       await expect(mwCard.getByTestId("job-distance")).toHaveText(
         "<1 km · by current location",
       );
@@ -6387,17 +6393,15 @@ test.describe.serial("主链路", () => {
       expect(leaked).toEqual([]);
 
       // zh-CN：切语言是整页跳转，会话内保持（#2498）从 sessionStorage
-      // 恢复定位——不点按钮也已按当前位置，且不再请求定位；再点一次按
-      // 钮，按钮与标注都是中文。
+      // 恢复定位——不点按钮也已按当前位置，且不再请求定位；说明行、
+      // 「改回常驻地址」按钮（#2577）与卡片标注都是中文。
       await switchLang(page, "zh-CN", "/worker/jobs?sort=distance");
-      const zhButton = page.getByRole("button", {
-        name: "使用当前位置",
+      const zhHomeButton = page.getByRole("button", {
+        name: "改回常驻地址",
         exact: true,
       });
-      await expect(zhButton).toBeVisible();
-      await expect(note).toHaveText("按当前位置");
-      await zhButton.click();
-      await expect(note).toHaveText("按当前位置");
+      await expect(zhHomeButton).toBeVisible();
+      await expect(note).toHaveText("距离按你的当前位置估算");
       await expect(mwCard.getByTestId("job-distance")).toHaveText(
         "<1 km · 按当前位置",
       );
