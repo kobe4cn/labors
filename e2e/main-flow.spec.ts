@@ -6267,6 +6267,137 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 「使用当前位置」（#2497 票面 Browser check，拿到定位的路径）：进页
+  // 不请求定位（init 脚本给 getCurrentPosition 计数，进页为 0）、距离按
+  // 常驻 Ōtāhuhu；点按钮后距离改按设备坐标现算并标「按当前位置」，「按
+  // 距离」按新距离由近到远，URL 只有 ?sort=distance、链接里没有坐标。
+  // 设备坐标放在 Mount Wellington 中心点：默认夹具单（Mount Wellington）
+  // 变成 <1 km、Ōtāhuhu 单约 3 km，排序和按常驻地址时正好相反。定位权
+  // 限只给 workerPage 的 context，finally 里收回（后面的签到用例不受影
+  // 响）。zh-CN 下按钮与标注是中文。
+  test("worker-1 可抢列表：点「使用当前位置」后距离与按距离排序改按当前位置，en / zh-CN（#2497）", async () => {
+    const mountWellingtonJob = await publishE2eJob(
+      "requester-1",
+      "E2E current location Mount Wellington job",
+    );
+    const otahuhuJob = await publishE2eJob(
+      "requester-1",
+      "E2E current location Ōtāhuhu job",
+      "general-repair",
+      undefined,
+      undefined,
+      { suburb: "Ōtāhuhu", city: "Auckland" },
+    );
+    const device = lookupSuburb("Mount Wellington", "Auckland");
+    if (device === undefined) throw new Error("Mount Wellington 没有中心点");
+    const page = workerPage!;
+    const context = page.context();
+    const cardHrefs = () =>
+      page.evaluate(() =>
+        [...document.querySelectorAll("ul a[href^='/worker/jobs/']")].map(
+          (a) => a.getAttribute("href"),
+        ),
+      );
+    const orderGap = async (first: string, second: string) => {
+      const hrefs = await cardHrefs();
+      const at = (id: string) => hrefs.indexOf(`/worker/jobs/${id}`);
+      expect(at(first)).toBeGreaterThanOrEqual(0);
+      expect(at(second)).toBeGreaterThanOrEqual(0);
+      return at(first) - at(second);
+    };
+    const geoCalls = () =>
+      page.evaluate(
+        () => (window as unknown as { __geoCalls?: number }).__geoCalls,
+      );
+    // 只在本页装计数器（不改 context 的 init 脚本，免得影响后面的用例）。
+    const installCounter = () =>
+      page.evaluate(() => {
+        const w = window as unknown as { __geoCalls?: number };
+        if (w.__geoCalls !== undefined) return;
+        w.__geoCalls = 0;
+        const geo = navigator.geolocation;
+        const original = geo.getCurrentPosition.bind(geo);
+        geo.getCurrentPosition = (...args) => {
+          w.__geoCalls = (w.__geoCalls ?? 0) + 1;
+          return original(...args);
+        };
+      });
+    try {
+      await context.grantPermissions(["geolocation"]);
+      await context.setGeolocation({
+        latitude: device.lat,
+        longitude: device.lng,
+      });
+      await page.goto("/worker/jobs?sort=distance");
+      const mwCard = page.locator(`a[href="/worker/jobs/${mountWellingtonJob.id}"]`);
+      const otaCard = page.locator(`a[href="/worker/jobs/${otahuhuJob.id}"]`);
+      const button = page.getByRole("button", {
+        name: "Use current location",
+        exact: true,
+      });
+      // 按钮挂载后才渲染：它可见即已 hydrate，再装计数器。
+      await expect(button).toBeVisible();
+      await installCounter();
+      expect(await geoCalls()).toBe(0);
+      const note = page.getByTestId("distance-note");
+      await expect(note).toContainText("Ōtāhuhu");
+      await expect(otaCard.getByTestId("job-distance")).toHaveText("<1 km");
+      await expect(mwCard.getByTestId("job-distance")).toHaveText("~3 km");
+      await expect
+        .poll(() => orderGap(otahuhuJob.id, mountWellingtonJob.id))
+        .toBeLessThan(0);
+
+      await button.click();
+      await expect(note).toHaveText("by current location");
+      await expect(mwCard.getByTestId("job-distance")).toHaveText(
+        "<1 km · by current location",
+      );
+      await expect(otaCard.getByTestId("job-distance")).toHaveText(
+        "~3 km · by current location",
+      );
+      await expect
+        .poll(() => orderGap(mountWellingtonJob.id, otahuhuJob.id))
+        .toBeLessThan(0);
+      expect(await geoCalls()).toBe(1);
+      // 坐标不进 URL、链接或表单。
+      await expect(page).toHaveURL(/\/worker\/jobs\?sort=distance$/);
+      const leaked = await page.evaluate(
+        ({ lat, lng }) =>
+          [...document.querySelectorAll("a[href], form[action]")]
+            .map((el) => el.getAttribute("href") ?? el.getAttribute("action") ?? "")
+            .filter(
+              (url) =>
+                url.includes(String(lat).slice(0, 6)) ||
+                url.includes(String(lng).slice(0, 6)),
+            ),
+        { lat: device.lat, lng: device.lng },
+      );
+      expect(leaked).toEqual([]);
+
+      // zh-CN：重新进页后点按钮，按钮与标注都是中文。
+      await switchLang(page, "zh-CN", "/worker/jobs?sort=distance");
+      const zhButton = page.getByRole("button", {
+        name: "使用当前位置",
+        exact: true,
+      });
+      await expect(zhButton).toBeVisible();
+      await expect(note).toContainText("常驻地址");
+      await zhButton.click();
+      await expect(note).toHaveText("按当前位置");
+      await expect(mwCard.getByTestId("job-distance")).toHaveText(
+        "<1 km · 按当前位置",
+      );
+      await expect(otaCard.getByTestId("job-distance")).toHaveText(
+        "约 3 km · 按当前位置",
+      );
+    } finally {
+      await context.clearPermissions();
+      await switchLang(page, "en", "/worker/jobs");
+      await cancelE2eJob("requester-1", mountWellingtonJob.id);
+      await cancelE2eJob("requester-1", otahuhuJob.id);
+    }
+  });
+
   // Organization 名义发布的 Job（#748，票面 Browser check）：可抢列表与
   // 详情显示 Organization 名称和它的整体评分，不显示发布的 Member。夹具
   // 造 Organization（requester-1 当 admin Member）并以 orgId 发布；这张单

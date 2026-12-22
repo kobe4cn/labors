@@ -10,6 +10,7 @@
 //（避免误触，抢单只在详情页底部操作栏）。列表上方有按开始时间 / 按
 // 距离的排序切换（#1829，选择记在 URL 参数里），筛选条、标签由后续
 // 子票补。
+import { useEffect, useMemo, useState } from "react";
 import { Link, useLoaderData } from "react-router";
 import type { Route } from "./+types/worker.jobs";
 
@@ -31,8 +32,12 @@ import { getServerBatchContentTranslator } from "../translate/translator.server"
 import { isWorkerProfileComplete } from "../worker/profile-completeness";
 import { WorkerBanNotice } from "../worker/ban-notice";
 import { parseJobSort, sortOpenJobs } from "../worker/open-job-sort";
+import { applyCurrentLocation } from "../worker/current-location-distance";
+import type { LatLng } from "../core/distance";
+import { requestLocation } from "../worker/request-location";
 import { useJobListLive } from "../worker/use-job-list-live";
 import { Alert } from "../ui/alert";
+import { Button } from "../ui/button";
 import { Briefcase } from "../ui/icons";
 import { Card, CardHeader, CardTitle } from "../ui/card";
 import { EmptyState } from "../ui/empty-state";
@@ -290,6 +295,25 @@ export default function WorkerJobsPage() {
   // hook 必须在下面的 rows.length === 0 提前 return 之前调用。
   useJobListLive();
 
+  // 「使用当前位置」（#2497，ADR 0020）：定位只放组件状态，不上传服务
+  // 器——不进 URL、表单、fetcher、日志。初始 null：SSR 与客户端首帧都
+  // 渲染服务端的常驻区域版本（hydration 一致），进页不弹定位授权。
+  const [position, setPosition] = useState<LatLng | null>(null);
+  // 「使用当前位置」按钮只在挂载后渲染（票面：没开 JS 时页面照常是
+  // 服务端渲染的常驻区域版本）；渲染期不读 navigator（SSR 会报错，
+  // hydration 也不一致）。
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => {
+    setMounted(true);
+  }, []);
+  // 拿到定位后现算距离与排序（#2497）：纯函数见 current-location-distance。
+  // SSE 刷新（上面的 useJobListLive）只会整体替换 rows、不卸载组件，
+  // memo 依赖 rows 自动重算，不另存算好的副本。
+  const located = useMemo(
+    () => applyCurrentLocation(rows, position, sort),
+    [rows, position, sort],
+  );
+
   // 资料未填全的引导（#1535）：按资料状态显示，不看列表是否为空——
   // 填全前即使列表有单（少见，资料决定可见性）也要提示。链接文字避开
   // 底栏的「Me」/「我的」，避免页面级 exact 定位撞车。
@@ -344,16 +368,51 @@ export default function WorkerJobsPage() {
     <div className="flex flex-col gap-3">
       {banNotice}
       {hint}
-      {/* 距离说明（#2426）：排序按 suburb 中心点距离排（#1829，ADR 0009 /
-          ADR 0017），注明估算口径并带上当前常驻区域，「按距离」才有可
-          解释的依据；没有常驻区域时列表必为空（isJobVisibleToWorker 对
-          无资料返回 false）、走不到这里，提示并进上面的 hint。 */}
+      {/* 距离说明（#2426 / #2497）：拿到定位时改标口径「按当前位置」，
+          没有时照旧注明按常驻区域估算并带上当前常驻区域，「按距离」才
+          有可解释的依据；没有常驻区域时列表必为空（isJobVisibleToWorker
+          对无资料返回 false）、走不到这里，提示并进上面的 hint。 */}
       {homeArea !== null && (
         <p data-testid="distance-note" className="text-sm text-muted-foreground">
-          {t(lang, "worker.jobs.distanceNote")
-            .split("{area}")
-            .join(`${homeArea.suburb}, ${homeArea.city}`)}
+          {located.basis === "current"
+            ? t(lang, "worker.jobs.distanceBasis.current")
+            : t(lang, "worker.jobs.distanceNote")
+                .split("{area}")
+                .join(`${homeArea.suburb}, ${homeArea.city}`)}
         </p>
+      )}
+      {/* 「使用当前位置」（#2497，ADR 0020）：Worker 点了按钮浏览器才
+          请求定位，按钮只在挂载后渲染（SSR 输出没有它，进页不弹授权）。
+          拿不到定位（拒绝 / 不可用 / 超时）保持常驻区域版本，提示由
+          #2446 的第二张子票做。浏览器给的位置也是不可信输入：校验是
+          有限数字才进状态；坐标只进组件状态，不进 URL / 表单 / fetcher
+          / 日志（ADR 0020「设备定位不上传服务器」）。requestLocation 的
+          done 只调一次，晚到的回调不会覆盖已更新的状态。 */}
+      {mounted && (
+        <div>
+          <Button
+            type="button"
+            variant="secondary"
+            size="md"
+            data-testid="use-current-location"
+            onClick={() => {
+              requestLocation(navigator.geolocation, (fix) => {
+                if (fix === undefined) return;
+                const { latitude, longitude } = fix.coords;
+                if (
+                  typeof latitude === "number" &&
+                  Number.isFinite(latitude) &&
+                  typeof longitude === "number" &&
+                  Number.isFinite(longitude)
+                ) {
+                  setPosition({ lat: latitude, lng: longitude });
+                }
+              });
+            }}
+          >
+            {t(lang, "worker.jobs.useCurrentLocation")}
+          </Button>
+        </div>
       )}
       {/* 排序切换（#1829）：纯 GET 导航（链接换 ?sort=），当前项高亮 +
           aria-current，写法同 operator.jobs 的筛选条。空列表不渲染（上面
@@ -378,7 +437,7 @@ export default function WorkerJobsPage() {
         ))}
       </nav>
       <ul className="flex flex-col gap-3">
-        {rows.map((row) => {
+        {located.rows.map((row) => {
           const location = [row.addressSuburb, row.addressCity]
             .filter((part) => part !== null && part !== "")
             .join(", ");
@@ -387,6 +446,24 @@ export default function WorkerJobsPage() {
           const dropoffArea = [row.dropoffSuburb, row.dropoffCity]
             .filter((part) => part !== null && part !== "")
             .join(", ");
+          // 距离文案（#1828 / #2497）：送货单的距离按取货点算，写明
+          // 「到取货点」；缺中心点（distanceKm null）整段不渲染。拿到
+          // 定位时拼上「按当前位置」标注（同一文本节点，整段不断行）。
+          let distanceText: string | null = null;
+          if (row.distanceKm !== null) {
+            if (row.isDelivery) {
+              distanceText = `${formatDistanceKm(lang, row.distanceKm)} ${t(
+                lang,
+                "worker.jobs.distanceToPickup",
+              )}`;
+            } else {
+              distanceText = formatDistanceKm(lang, row.distanceKm);
+            }
+          }
+          const basisText =
+            located.basis === "current"
+              ? t(lang, "worker.jobs.distanceBasis.current")
+              : null;
           return (
             <li key={row.id}>
               {/* 整张卡是一个链接：卡片上不放抢单按钮，进详情后再抢。 */}
@@ -427,25 +504,20 @@ export default function WorkerJobsPage() {
                     ) : (
                       location && <span>{location}</span>
                     )}
-                    {/* 大约距离（#1828，design-system/labors/pages/worker.md
-                        第二行：地点、距离、开始时间）：suburb 中心点估算，
-                        loader 已取整；查不到中心点（distanceKm null）整段
-                        不渲染。送货单的距离按取货点算，写明「到取货点」；
-                        「取货到送达」是另一个估算值。nowrap 防止数字与
-                        单位断行。 */}
-                    {row.distanceKm !== null && (
+                    {/* 大约距离（#1828 / #2497，design-system/labors/pages/
+                        worker.md 第二行：地点、距离、开始时间）：没有定位
+                        时是 suburb 中心点估算（loader 已取整），拿到定位
+                        后是按当前位置现算的值并带「按当前位置」标注；查
+                        不到中心点（distanceKm null）整段不渲染。「取货到
+                        送达」是另一个估算值。nowrap 防止数字与单位断行。 */}
+                    {distanceText !== null && (
                       <span
                         data-testid="job-distance"
                         className="whitespace-nowrap tabular-nums"
                       >
-                        {/* 送货单的距离按取货点算：同一文本节点拼「到取货
-                            点」，整段不断行（大约距离 + 单位之间也不换行）。 */}
-                        {row.isDelivery
-                          ? `${formatDistanceKm(lang, row.distanceKm)} ${t(
-                              lang,
-                              "worker.jobs.distanceToPickup",
-                            )}`
-                          : formatDistanceKm(lang, row.distanceKm)}
+                        {basisText === null
+                          ? distanceText
+                          : `${distanceText} · ${basisText}`}
                       </span>
                     )}
                     {row.isDelivery && row.pickupToDropoffKm !== null && (
