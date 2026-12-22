@@ -51,6 +51,12 @@ const en = {
     'The assignment for job "{title}" was abandoned and the job is open to grab again.',
   "notifications.event.assignmentAbandonedExpired":
     'The Worker abandoned job "{title}" after the Time Window started. The job has expired and will not reopen for grabbing.',
+  // No-show 的两条通知（#2611，#2549 拆 7a）：扣分数不进事件 params
+  //（params 只放 id / 布尔值），{points} 由渲染时替换。
+  "notifications.event.assignmentNoShowWorker":
+    'You were marked as a No-show on job "{title}". {points} points were deducted from your Reliability.',
+  "notifications.event.assignmentNoShow":
+    'The Worker did not arrive on time for job "{title}". Please go to the job details to decide what to do.',
   // 自动抢单的两个事件（#1951，#1114 拆 3/9）：autoGrabbed 插 Job 标题；
   // autoGrabPaused 不带业务数据，不写具体的 Reliability 分数（与设置页
   // 「已暂停」的说法一致：Reliability 回到门槛后自动恢复生效）。
