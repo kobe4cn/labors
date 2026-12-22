@@ -7,7 +7,7 @@ import type { LegalDoc } from "./index";
 const privacyEn: LegalDoc = {
   status: "draft",
   title: "Privacy Policy",
-  updated: "2026-12-16",
+  updated: "2026-12-22",
   sections: [
     {
       heading: "About this policy",
@@ -35,6 +35,9 @@ const privacyEn: LegalDoc = {
       paragraphs: [
         "We collect photos that you upload to the platform, such as photos showing the state of a job.",
         "Photos are stored in our object storage and used as evidence of the work done, for acceptance and for resolving disputes between Requesters and Workers.",
+        "To verify a Worker's identity we also collect a photo of their identity document (a New Zealand driver licence or passport), a selfie, and the document's type and expiry date; when a review is approved we also record the legal name and document number shown on the document. We collect these to verify each Worker's identity before they can grab jobs, to prevent impersonation, and to resolve disputes.",
+        "Identity document photos, legal names and document numbers can be seen only by our platform operations staff: Requesters and Workers cannot see identity document photos — not even the Worker who submitted one. The selfie is used as the Worker's in-app avatar, and the Requester of that assignment can see it from the moment the assignment is grabbed until 7 days after acceptance; outside that window, nobody outside our operations staff can see it.",
+        "We keep identity document photos for as long as a Worker's account exists and remains active, and a scheduled process deletes them 12 months after the Worker's last activity; we do not delete them while the Worker is marked as under investigation, or has an open Dispute or Warranty Claim. The exact retention period will be confirmed by our lawyer before launch. After deletion we keep the verification outcome, the document type and expiry date, the legal name and document number, and the review records; the selfie stays as the Worker's avatar.",
       ],
     },
     {
