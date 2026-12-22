@@ -1,11 +1,15 @@
 // Worker 的身份核验页 /worker/identity（#2541，身份核验 2a/14）：本票只做
 // 只读状态——未提交 / 待审核 / 已通过 / 已通过且新提交待审核 / 已驳回（附
-// 理由）/ 已过期；提交表单由 #2514 接上，导航入口由 #2520 接上。
+// 理由）/ 已过期；导航入口由 #2520 接上。
+// 提交表单（#2542，2b/14）：没有 pending 记录时显示（含已通过——ADR 0021
+// 换头像只能重新提交核验，审核期间旧的通过仍有效，#2510），有 pending
+// 时不显示、action 也拒绝。action 先校验全部字段、再查 pending、最后才
+// 存照片（避免孤儿对象），失败一律 400 + 错误码，actionData 不带 ref。
 // loader 最多两次查询（latestFor + verifiedWorkerIds，与全表数据量无关），
 // 状态口径见 identityStatusFromLatest。证件照、自拍、头像 ref 与姓名 /
 // 证件号密文都是隐私数据：按白名单下发，页面不放 <img> 或 /photos 链接
 // （GLOSSARY「Identity Verification」：Worker 只能看到自己的核验状态）。
-import { useLoaderData } from "react-router";
+import { data, Form, redirect, useActionData, useLoaderData, useNavigation } from "react-router";
 import type { Route } from "./+types/worker.identity";
 
 import { requireRole } from "../auth/session.server";
@@ -15,11 +19,17 @@ import {
   type IdentityStatusSummary,
 } from "../core/identity-verification";
 import { getServerIdentityVerificationStore } from "../core/marketplace.server";
+import { readFormData } from "../form.server";
+import { rejectCrossSitePost } from "../http.server";
 import { t } from "../i18n";
 import { formatDayKey, localDayKey } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
+import { getServerPhotoStore } from "../photos/photo-store.server";
+import { Button } from "../ui/button";
 import { Card, CardHeader, CardTitle } from "../ui/card";
+import { Field, Input, Select } from "../ui/field";
 import { PageHeader } from "../ui/page-header";
+import { parseIdentityForm, type IdentityFormErrors } from "../worker/identity-form";
 
 type IdentityPageStatus = IdentityStatusSummary["status"];
 
@@ -38,6 +48,8 @@ export async function loader({ request }: Route.LoaderArgs) {
   return {
     lang,
     status: summary.status,
+    // 同一 Worker 至多一条 pending，且只可能是最新一条。
+    canSubmit: latest?.status !== "pending",
     pendingResubmission: summary.pendingResubmission === true,
     latest:
       latest === undefined
@@ -48,6 +60,54 @@ export async function loader({ request }: Route.LoaderArgs) {
     rejectReason:
       summary.status === "rejected" ? (latest?.rejectReason ?? null) : null,
   };
+}
+
+export async function action({ request }: Route.ActionArgs) {
+  // 跨站 POST 不能存照片、写记录：先挡来源再读请求体、再 requireRole。
+  // 403 throw 给 root ErrorBoundary（#226，写法同 worker.credentials）。
+  const forbidden = rejectCrossSitePost(request);
+  if (forbidden) {
+    throw forbidden;
+  }
+  const user = await requireRole(request, "worker");
+  const form = await readFormData(request);
+  const now = new Date();
+  const parsed = await parseIdentityForm(form, now);
+  if (!parsed.ok) {
+    return data({ errors: parsed.errors }, { status: 400 });
+  }
+  const alreadyPending = data(
+    { errors: { form: "alreadyPending" } satisfies IdentityFormErrors },
+    { status: 400 },
+  );
+  const store = getServerIdentityVerificationStore();
+  // 先查 pending 再存照片：被拒的提交不留下没有记录引用的对象。
+  const latest = await store.latestFor(user.id);
+  if (latest?.status === "pending") {
+    return alreadyPending;
+  }
+  const photos = getServerPhotoStore();
+  const idPhotoRef = await photos.put(parsed.value.idPhoto.data, parsed.value.idPhoto.contentType);
+  const selfieRef = await photos.put(parsed.value.selfie.data, parsed.value.selfie.contentType);
+  const result = await store.submit({
+    id: crypto.randomUUID(),
+    workerId: user.id,
+    documentType: parsed.value.documentType,
+    expiresOn: parsed.value.expiresOn,
+    idPhotoRef,
+    selfieRef,
+    submittedAt: now,
+  });
+  if (!result.ok) {
+    // 并发兜底：两次提交同时通过了上面的检查，后到的撞上 pending 唯一
+    // 约束。刚存的两张照片没有记录引用，删掉（删除幂等，失败不影响结论）。
+    await Promise.allSettled([photos.delete(idPhotoRef), photos.delete(selfieRef)]);
+    if (result.error === "already-pending") {
+      return alreadyPending;
+    }
+    throw new Error(`identity submit failed: ${result.error}`);
+  }
+  return redirect("/worker/identity");
 }
 
 export function meta({ loaderData }: Route.MetaArgs) {
@@ -84,9 +144,17 @@ const DOCUMENT_TYPE_KEY: Record<IdentityDocumentType, `identity.documentType.${I
 };
 
 export default function WorkerIdentityPage() {
-  const { lang, status, pendingResubmission, latest, rejectReason } =
+  const { lang, status, pendingResubmission, canSubmit, latest, rejectReason } =
     useLoaderData<typeof loader>();
+  const actionData = useActionData<typeof action>();
+  const navigation = useNavigation();
+  const submitting =
+    navigation.state === "submitting" && navigation.formMethod === "POST";
   const keys = statusKeys(status, pendingResubmission);
+  // action 失败只回错误码（不带提交值），映射到字段下或表单级的文案。
+  const errors: IdentityFormErrors = actionData?.errors ?? {};
+  const errorText = (code: IdentityFormErrors[keyof IdentityFormErrors]) =>
+    code === undefined ? undefined : t(lang, `identity.form.error.${code}`);
 
   return (
     <div className="flex flex-col gap-6">
@@ -135,6 +203,85 @@ export default function WorkerIdentityPage() {
               <dd className="mt-0.5 tabular-nums">{formatDayKey(latest.expiresOn, lang)}</dd>
             </div>
           </dl>
+        </Card>
+      )}
+      {canSubmit && (
+        // 只有文件控件，不回显已选的证件照和自拍（隐私，页面不放 <img>）。
+        <Card>
+          <CardTitle>
+            {t(lang, latest === null ? "identity.form.title" : "identity.form.resubmitTitle")}
+          </CardTitle>
+          <Form method="post" encType="multipart/form-data" className="mt-4">
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field
+                label={t(lang, "identity.form.documentType")}
+                error={errorText(errors.documentType)}
+              >
+                {(control) => (
+                  <Select name="documentType" required {...control}>
+                    <option value="">{t(lang, "identity.form.documentTypePlaceholder")}</option>
+                    <option value="nz_driver_licence">
+                      {t(lang, DOCUMENT_TYPE_KEY.nz_driver_licence)}
+                    </option>
+                    <option value="passport">{t(lang, DOCUMENT_TYPE_KEY.passport)}</option>
+                  </Select>
+                )}
+              </Field>
+              <Field
+                label={t(lang, "identity.form.expiresOn")}
+                help={t(lang, "identity.form.expiresOnHelp")}
+                error={errorText(errors.expiresOn)}
+              >
+                {(control) => <Input {...control} type="date" name="expiresOn" required />}
+              </Field>
+              <Field
+                label={t(lang, "identity.form.idPhoto")}
+                help={t(lang, "identity.form.idPhotoHelp")}
+                error={errorText(errors.idPhoto)}
+              >
+                {(control) => (
+                  <Input
+                    {...control}
+                    type="file"
+                    name="idPhoto"
+                    // 与服务端 safePhotoContentType 白名单一致（#319）。
+                    accept="image/jpeg,image/png,image/webp,image/heic,image/heif"
+                    required
+                  />
+                )}
+              </Field>
+              <Field
+                label={t(lang, "identity.form.selfie")}
+                help={t(lang, "identity.form.selfieHelp")}
+                error={errorText(errors.selfie)}
+              >
+                {(control) => (
+                  <Input
+                    {...control}
+                    type="file"
+                    name="selfie"
+                    accept="image/jpeg,image/png,image/webp,image/heic,image/heif"
+                    required
+                  />
+                )}
+              </Field>
+            </div>
+            {/* 表单级错误（已有 pending）：不属于单个字段。 */}
+            {errors.form !== undefined && (
+              <p role="alert" className="mt-4 text-sm text-destructive">
+                {errorText(errors.form)}
+              </p>
+            )}
+            <div className="mt-4">
+              <Button
+                type="submit"
+                loading={submitting}
+                loadingLabel={t(lang, "identity.form.submitting")}
+              >
+                {t(lang, "identity.form.submit")}
+              </Button>
+            </div>
+          </Form>
         </Card>
       )}
     </div>

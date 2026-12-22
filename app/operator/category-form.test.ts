@@ -14,12 +14,13 @@ import {
   emptyAndLong,
   fullWidthDigits,
   nonAsciiLookalikes,
+  nonStrings,
   protocolAndAt,
   slashBackslash,
   type MaliciousCase,
 } from "../test/malicious-inputs";
 
-/** 一份全部合法的表单（覆盖八个字段，含 Price Guide 两端）。 */
+/** 一份全部合法的表单（覆盖九个字段，含 Price Guide 两端）。 */
 function validForm(): FormData {
   const form = new FormData();
   form.set("callOutFee", "90");
@@ -30,6 +31,7 @@ function validForm(): FormData {
   form.set("feePercent", "5.25");
   form.set("feeFixed", "0.50");
   form.set("evidenceType", "before-after");
+  form.set("noShowGraceMinutes", "45");
   return form;
 }
 
@@ -312,7 +314,117 @@ describe("parseCategoryForm：全部合法", () => {
         warrantyDays: 30,
         serviceFeeRate: { bps: 525, fixed: 50 },
         evidenceType: "before-after",
+        noShowGraceMinutes: 45,
       },
     });
+  });
+});
+
+// No-show 宽限分钟数（#2545）：不进 ALL_FIELDS——它是「缺键不报错」的
+// 可选字段（新建类别页不提交，见本票 sandcastle:decided 评论），放进
+// 矩阵会改变「缺字段」类用例的语义。有键时与其他整数字段同样严格。
+describe("parseCategoryForm：noShowGraceMinutes", () => {
+  function graceForm(value: string): FormData {
+    const form = validForm();
+    form.set("noShowGraceMinutes", value);
+    return form;
+  }
+
+  function expectGraceError(form: FormData, code: "invalid" | "outOfRange"): void {
+    const result = parseCategoryForm(form);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.noShowGraceMinutes).toBe(code);
+      // 只有这个字段出错：其余字段合法，错误不外溢。
+      expect(Object.keys(result.errors)).toEqual(["noShowGraceMinutes"]);
+    }
+  }
+
+  it.each([
+    { value: "0", minutes: 0 },
+    { value: "30", minutes: 30 },
+    { value: "240", minutes: 240 },
+  ])("合法值 $value：params.noShowGraceMinutes 为 $minutes", ({ value, minutes }) => {
+    const result = parseCategoryForm(graceForm(value));
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.params.noShowGraceMinutes).toBe(minutes);
+    }
+  });
+
+  it("超过上限 241：落 outOfRange", () => {
+    expectGraceError(graceForm("241"), "outOfRange");
+  });
+
+  it.each(["-5", "-0", "4.5", "45.0", "+45", "1e2", "0x10", " 45", "45 ", "1000"])(
+    "负数 / 小数 / 其他非整数形式 %s：落 invalid",
+    (value) => {
+      expectGraceError(graceForm(value), "invalid");
+    },
+  );
+
+  it.each(controlChars)("控制字符 $label：落 invalid 并原样回填", ({ value }) => {
+    expectGraceError(graceForm(value), "invalid");
+    const result = parseCategoryForm(graceForm(value));
+    if (!result.ok) {
+      expect(result.values.noShowGraceMinutes).toBe(value);
+    }
+  });
+
+  it.each([
+    ...nonAsciiLookalikes,
+    ...fullWidthDigits,
+    { label: "全角数字 ４５", value: "４５" },
+    { label: "阿拉伯-印度数字 ٤٥", value: "٤٥" },
+  ])("非 ASCII 近形字符 $label：落 invalid", ({ value }) => {
+    expectGraceError(graceForm(value), "invalid");
+  });
+
+  it.each(emptyAndLong)("空串 / 空白 / 超长 $label：落 invalid（空串不当缺键）", ({ value }) => {
+    expectGraceError(graceForm(value), "invalid");
+  });
+
+  // FormData 只装得下字符串与 File：nonStrings 里的标量经浏览器提交时
+  // 已被字符串化（"null"、"[object Object]"），数组则表现为同名键重复。
+  // 所以按 FormData 能出现的形态逐条映射；「只有一个合法值的数组」
+  // 映射成合法值与另一项并存，必须整体判 invalid、不能挑出合法值放行。
+  it.each(
+    nonStrings.map(({ label, value }) => ({
+      label,
+      entries: Array.isArray(value)
+        ? ["45", ...value.map((item) => String(item))]
+        : [typeof value === "symbol" ? new File(["evil"], "evil.txt") : String(value), "45"],
+    })),
+  )("非字符串 $label（以同名键重复提交）：落 invalid", ({ entries }) => {
+    const form = validForm();
+    form.delete("noShowGraceMinutes");
+    for (const entry of entries) {
+      form.append("noShowGraceMinutes", entry);
+    }
+    expectGraceError(form, "invalid");
+  });
+
+  it.each([
+    { label: "File 值", entries: [new File(["45"], "45.txt")] },
+    { label: "合法值提交两次 [45, 45]", entries: ["45", "45"] },
+  ])("$label：落 invalid", ({ entries }) => {
+    const form = validForm();
+    form.delete("noShowGraceMinutes");
+    for (const entry of entries) {
+      form.append("noShowGraceMinutes", entry);
+    }
+    expectGraceError(form, "invalid");
+  });
+
+  it("表单完全没有这个键：ok 且 params 不带 noShowGraceMinutes（仓储保留旧值）", () => {
+    const form = validForm();
+    form.delete("noShowGraceMinutes");
+
+    const result = parseCategoryForm(form);
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect("noShowGraceMinutes" in result.params).toBe(false);
+    }
   });
 });
