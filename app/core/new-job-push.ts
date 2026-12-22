@@ -122,6 +122,15 @@ async function shouldPush(
 }
 
 /**
+ * 身份核验门禁的谓词（#2567）：按候选 Worker id 批量返回「当前核验通过」
+ * 的集合，today 是 localDayKey 的奥克兰本地日。两条推送规则原样透传。
+ */
+export type VerifiedWorkers = (
+  ids: readonly string[],
+  today: string,
+) => Promise<ReadonlySet<string>>;
+
+/**
  * 给一个已发布的 Job 推送新 Job 通知：可见性判定通过、且在推送时刻
  * 所处开放阶段里有资格 Grab 的 Worker 每人一条 newJobAvailable（#652
  * 拆 1/3）。阶段与 Requester 标记在循环前各查一次（整轮共用一份），
@@ -135,15 +144,6 @@ async function shouldPush(
  * （边界前一刻有资格但被免打扰跳过的人，#16 决定不补发，也从这里
  * 挡住——他们差集判定为「已有资格」）。
  */
-/**
- * 身份核验门禁的谓词（#2567）：按候选 Worker id 批量返回「当前核验通过」
- * 的集合，today 是 localDayKey 的奥克兰本地日。两条推送规则原样透传。
- */
-export type VerifiedWorkers = (
-  ids: readonly string[],
-  today: string,
-) => Promise<ReadonlySet<string>>;
-
 export async function pushNewJob(
   deps: {
     repo: Repository;
