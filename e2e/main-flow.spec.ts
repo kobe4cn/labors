@@ -6396,11 +6396,20 @@ test.describe.serial("主链路", () => {
       );
       // 弹出框按渲染后的卡片排版（#2575 浏览器验收问题 1：曾按空内容算成
       // 约 97px 宽、卡片被裁切）：宽度足够放下卡片，且不超出 390px 屏幕。
-      const popupBox = await frame.locator(".leaflet-popup").boundingBox();
-      expect(popupBox).not.toBeNull();
-      expect(popupBox!.width).toBeGreaterThanOrEqual(240);
-      expect(popupBox!.x).toBeGreaterThanOrEqual(0);
-      expect(popupBox!.x + popupBox!.width).toBeLessThanOrEqual(390);
+      // 弹出后 Leaflet 还会按新尺寸重排、autoPan 平移地图，位置要等它停
+      // 下来再量（web-first 轮询，不用固定延时）。
+      const popupBox = async () => {
+        const box = await frame.locator(".leaflet-popup").boundingBox();
+        return box === null
+          ? null
+          : { x: Math.round(box.x), right: Math.round(box.x + box.width), width: box.width };
+      };
+      await expect
+        .poll(async () => {
+          const box = await popupBox();
+          return box !== null && box.width >= 240 && box.x >= 0 && box.right <= 390;
+        }, { message: "弹出框宽度 ≥240 且整个落在 390px 屏幕内", timeout: 5000 })
+        .toBe(true);
       const popupA = popup.locator(`a[href="/worker/jobs/${jobA.id}"]`);
       const popupB = popup.locator(`a[href="/worker/jobs/${jobB.id}"]`);
       await expect(popupA.getByTestId("job-distance")).toHaveText(distanceA);
