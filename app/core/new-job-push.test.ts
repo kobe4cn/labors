@@ -1275,4 +1275,135 @@ describe("pushNewJob", () => {
     expect(credentialQueried).toContain(other);
     expect(credentialQueried.filter((id) => id === banned)).toEqual([]);
   });
+
+  // 短信白名单（2/2，#2471）：配了名单时名单外的 Worker 在抢推送名额
+  // 之前整条跳过——不写推送记录、不占当日上限、不发站内通知。名单以
+  // 谓词注入（core 不依赖 sms 适配器层，marketplace.server.ts 用
+  // smsAllowlistFromEnv 组装）；User.phone 已是 E.164，谓词按原值比较。
+  describe("smsAllows（#2471 短信白名单）", () => {
+    async function claimSpied(repo: InMemoryRepository): Promise<string[]> {
+      const claimedFor: string[] = [];
+      const original = repo.claimJobPush.bind(repo);
+      repo.claimJobPush = async (input) => {
+        claimedFor.push(input.workerId);
+        return original(input);
+      };
+      return claimedFor;
+    }
+
+    it("配了名单：名单外的 Worker 不写推送记录（claimJobPush 不被调用）、不发通知、不计入 sent；名单内的照常", async () => {
+      const repo = new InMemoryRepository();
+      const inside = await repo.createUser({
+        phone: "+64210000001",
+        role: "worker",
+      });
+      const outside = await repo.createUser({
+        phone: "+64210000002",
+        role: "worker",
+      });
+      await repo.saveWorkerProfile(baseProfile({ userId: inside.id }));
+      await repo.saveWorkerProfile(baseProfile({ userId: outside.id }));
+      const claimedFor = await claimSpied(repo);
+      const notifier = new FakeNotifier();
+      const clock = new FakeClock(NOW);
+
+      const sent = await pushNewJob(
+        {
+          repo,
+          notifier,
+          clock,
+          smsAllows: (phone) => phone === "+64210000001",
+        },
+        baseJob(),
+      );
+
+      expect(sent).toBe(1);
+      expect(claimedFor).toEqual([inside.id]);
+      expect(notifier.items.map((n) => n.userId)).toEqual([inside.id]);
+    });
+
+    it("名单外的 Worker 不占当日上限：dailySmsLimit 1 被跳过后，名单放进他，同一天下一张 Job 照常收到", async () => {
+      const repo = new InMemoryRepository();
+      const worker = await repo.createUser({
+        phone: "+64210000001",
+        role: "worker",
+      });
+      await repo.saveWorkerProfile(
+        baseProfile({ userId: worker.id, dailySmsLimit: 1 }),
+      );
+      const clock = new FakeClock(NOW);
+
+      // 第一轮名单里没有他：整条跳过，当日名额不被消耗。
+      const sentSkipped = await pushNewJob(
+        { repo, notifier: new FakeNotifier(), clock, smsAllows: () => false },
+        baseJob(),
+      );
+      expect(sentSkipped).toBe(0);
+
+      // 同一天第二轮名单放进他：dailySmsLimit 1 还没用掉，照常推送。
+      const notifier = new FakeNotifier();
+      const sent = await pushNewJob(
+        {
+          repo,
+          notifier,
+          clock,
+          smsAllows: (phone) => phone === "+64210000001",
+        },
+        baseJob({ id: "job-2" }),
+      );
+      expect(sent).toBe(1);
+      expect(notifier.items.map((n) => n.event)).toEqual([
+        { kind: "newJobAvailable", jobId: "job-2" },
+      ]);
+    });
+
+    it("没配名单（不传 smsAllows）：行为不变，两人都推，且不查用户号码（getUsersByIds 不被调用）", async () => {
+      const repo = new InMemoryRepository();
+      const a = await repo.createUser({
+        phone: "+64210000001",
+        role: "worker",
+      });
+      const b = await repo.createUser({
+        phone: "+64210000002",
+        role: "worker",
+      });
+      await repo.saveWorkerProfile(baseProfile({ userId: a.id }));
+      await repo.saveWorkerProfile(baseProfile({ userId: b.id }));
+      const getUsersByIds = vi.spyOn(repo, "getUsersByIds");
+      const notifier = new FakeNotifier();
+
+      const sent = await pushNewJob(
+        { repo, notifier, clock: new FakeClock(NOW) },
+        baseJob(),
+      );
+
+      expect(sent).toBe(2);
+      expect(notifier.items.map((n) => n.userId).sort()).toEqual(
+        [a.id, b.id].sort(),
+      );
+      expect(getUsersByIds).not.toHaveBeenCalled();
+    });
+
+    it("配了名单：号码整轮一次批量查（getUsersByIds 只调一次），查库次数不随 Worker 数增长", async () => {
+      const repo = new InMemoryRepository();
+      for (const phone of ["+64210000001", "+64210000002", "+64210000003"]) {
+        const worker = await repo.createUser({ phone, role: "worker" });
+        await repo.saveWorkerProfile(baseProfile({ userId: worker.id }));
+      }
+      const getUsersByIds = vi.spyOn(repo, "getUsersByIds");
+      const notifier = new FakeNotifier();
+
+      await pushNewJob(
+        {
+          repo,
+          notifier,
+          clock: new FakeClock(NOW),
+          smsAllows: (phone) => phone === "+64210000001",
+        },
+        baseJob(),
+      );
+
+      expect(getUsersByIds).toHaveBeenCalledTimes(1);
+    });
+  });
 });
