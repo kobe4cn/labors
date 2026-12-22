@@ -74,9 +74,11 @@ function actionArgs(
   categoryId: string,
   body: BodyInit,
   headers: Record<string, string> = {},
+  // 保存表单的 .data POST 同样走本 action（#2545 门禁用例）。
+  url = `http://x/operator/categories/${categoryId}`,
 ): Route.ActionArgs {
   return {
-    request: new Request(`http://x/operator/categories/${categoryId}`, {
+    request: new Request(url, {
       method: "post",
       body,
       headers: { Origin: "http://x", ...headers },
@@ -97,6 +99,7 @@ function editForm(overrides: Record<string, string> = {}): FormData {
   form.set("feePercent", "5.25");
   form.set("feeFixed", "0.50");
   form.set("evidenceType", "before-after");
+  form.set("noShowGraceMinutes", "45");
   for (const [name, value] of Object.entries(overrides)) {
     form.set(name, value);
   }
@@ -289,9 +292,15 @@ describe("/operator/categories/:categoryId action：合法保存", () => {
         evidenceType: "before-after",
         // 预置的接单门槛（#717）：编辑表单不碰这个字段，保存后保留。
         requiredCredential: "plumber",
-        // 编辑表单还没有宽限分钟入口（#2545 接上），保存保留预置回填的 30（#2544）。
-        noShowGraceMinutes: 30,
+        // 预置回填 30（#2544），表单改成 45（#2545）。
+        noShowGraceMinutes: 45,
       });
+
+      // 重新打开编辑页：输入框回填 45。
+      const reopened = (await route.loader(
+        loaderArgs("plumbing", { Cookie: cookie }),
+      )) as { values: Record<string, string> };
+      expect(reopened.values.noShowGraceMinutes).toBe("45");
     },
   );
 
@@ -299,16 +308,19 @@ describe("/operator/categories/:categoryId action：合法保存", () => {
     const { route, commitLogin } = await loadRoute();
     const cookie = await loginOperator(commitLogin, "general");
     const before = (await state.repo!.getCategory("plumbing"))!;
-    await state.repo!.saveCategory({ ...before, noShowGraceMinutes: 45 });
+    await state.repo!.saveCategory({ ...before, noShowGraceMinutes: 60 });
+    // 旧表单 / 新建页不提交这个键（#2545 decided A）。
+    const form = editForm();
+    form.delete("noShowGraceMinutes");
 
     const response = (await route.action(
-      actionArgs("plumbing", editForm(), { Cookie: cookie }),
+      actionArgs("plumbing", form, { Cookie: cookie }),
     )) as Response;
 
     expect(response.status).toBe(302);
     expect(
       (await state.repo!.getCategory("plumbing"))?.noShowGraceMinutes,
-    ).toBe(45);
+    ).toBe(60);
   });
 
   it("保存参数保留已有的 names：不被写成空（#361 遗留、#362）", async () => {
@@ -390,6 +402,7 @@ describe("/operator/categories/:categoryId action：门禁", () => {
       role: "worker",
     });
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const before = await state.repo!.getCategory("plumbing");
 
     const caught = await catchThrown(() =>
       route.action(actionArgs("plumbing", editForm(), { Cookie: cookie })),
@@ -397,6 +410,9 @@ describe("/operator/categories/:categoryId action：门禁", () => {
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
     expect((await state.repo!.getCategory("plumbing"))!.callOutFee).toBe(8000);
+    // 宽限分钟数（#2545）同样不变：表单里的 45 没有写进去。
+    expect(await state.repo!.getCategory("plumbing")).toEqual(before);
+    expect(before!.noShowGraceMinutes).toBe(30);
   });
 
   it("Requester 登录：同样 403", async () => {
@@ -407,12 +423,59 @@ describe("/operator/categories/:categoryId action：门禁", () => {
       role: "requester",
     });
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const before = await state.repo!.getCategory("plumbing");
 
     const caught = await catchThrown(() =>
       route.action(actionArgs("plumbing", editForm(), { Cookie: cookie })),
     );
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    expect(await state.repo!.getCategory("plumbing")).toEqual(before);
+    expect(before!.noShowGraceMinutes).toBe(30);
+  });
+
+  it("未登录：302 到登录页，Category 不变（#2545）", async () => {
+    const { route } = await loadRoute();
+    const before = await state.repo!.getCategory("plumbing");
+
+    const caught = await catchThrown(() =>
+      route.action(actionArgs("plumbing", editForm())),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    const response = caught as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(
+      "/login?redirectTo=%2Foperator%2Fcategories%2Fplumbing",
+    );
+    expect(await state.repo!.getCategory("plumbing")).toEqual(before);
+    expect(before!.noShowGraceMinutes).toBe(30);
+  });
+
+  // 保存表单的 .data POST 与页面 POST 走同一个 action，门禁不能只挡页面。
+  it.each([
+    { role: "worker", id: "worker-1", phone: "+64210000002" },
+    { role: "requester", id: "requester-1", phone: "+64210000001" },
+  ] as const)("$role 用 .data POST 保存：403，Category 不变（#2545）", async ({ role, id, phone }) => {
+    const { route, commitLogin } = await loadRoute();
+    await state.repo!.createUser({ id, phone, role });
+    const cookie = await commitLogin(new Request("http://x/"), id);
+    const before = await state.repo!.getCategory("plumbing");
+
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs(
+          "plumbing",
+          editForm(),
+          { Cookie: cookie },
+          "http://x/operator/categories/plumbing.data",
+        ),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    expect(await state.repo!.getCategory("plumbing")).toEqual(before);
+    expect(before!.noShowGraceMinutes).toBe(30);
   });
 
   it("跨站 POST：403，且不产生任何副作用（Category 不变）", async () => {
@@ -597,6 +660,51 @@ describe("/operator/categories/:categoryId action：非法 intent", () => {
     { label: "未知值 delete", value: "delete" },
   ])("$label：400，不写库", async ({ value }) => {
     await expectRejected(value);
+  });
+});
+
+describe("/operator/categories/:categoryId action：非法宽限分钟数（#2545）", () => {
+  // 每类挑代表值验证路由接线；逐类别的完整矩阵在 category-form.test.ts。
+  it.each([
+    { label: "负数 -5", value: "-5", code: "invalid" },
+    { label: "小数 4.5", value: "4.5", code: "invalid" },
+    { label: "超上限 241", value: "241", code: "outOfRange" },
+    { label: "控制字符 4<TAB>5", value: "4\t5", code: "invalid" },
+    { label: "全角数字 ４５", value: "４５", code: "invalid" },
+    { label: "空串", value: "", code: "invalid" },
+    { label: "只有空白", value: " ", code: "invalid" },
+    { label: "超长串", value: "4".repeat(10_000), code: "invalid" },
+  ] as const)("$label：400，错误落在 noShowGraceMinutes，Category 不变", async ({ value, code }) => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+    const before = await state.repo!.getCategory("plumbing");
+
+    const result = (await route.action(
+      actionArgs("plumbing", editForm({ noShowGraceMinutes: value }), {
+        Cookie: cookie,
+      }),
+    )) as { data: { errors: Record<string, string>; values: Record<string, string> }; init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.errors).toEqual({ noShowGraceMinutes: code });
+    expect(result.data.values.noShowGraceMinutes).toBe(value);
+    expect(await state.repo!.getCategory("plumbing")).toEqual(before);
+  });
+
+  it("只有一个合法值的数组（同名键 45 提交两次）：400，Category 不变", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+    const before = await state.repo!.getCategory("plumbing");
+    const form = editForm();
+    form.append("noShowGraceMinutes", "45");
+
+    const result = (await route.action(
+      actionArgs("plumbing", form, { Cookie: cookie }),
+    )) as { data: { errors: Record<string, string> }; init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.errors).toEqual({ noShowGraceMinutes: "invalid" });
+    expect(await state.repo!.getCategory("plumbing")).toEqual(before);
   });
 });
 
@@ -843,6 +951,8 @@ describe("/operator/categories/:categoryId loader", () => {
       feePercent: "5",
       feeFixed: "0.30",
       evidenceType: "before-after",
+      // 预置类别由迁移回填 30（#2544）。
+      noShowGraceMinutes: "30",
     });
   });
 

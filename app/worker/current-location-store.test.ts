@@ -6,8 +6,10 @@ import { describe, expect, it } from "vitest";
 import {
   clearCurrentLocation,
   readCurrentLocation,
+  toValidLatLng,
   writeCurrentLocation,
 } from "./current-location-store";
+import { nonStrings } from "../test/malicious-inputs";
 
 const KEY = "labors.worker.currentLocation";
 const FIX = { lat: -36.909, lng: 174.9033 };
@@ -151,5 +153,47 @@ describe("没有可用 storage（node 环境、没有 window）", () => {
   it("不传 storage：写和清都不抛", () => {
     expect(() => writeCurrentLocation(FIX)).not.toThrow();
     expect(() => clearCurrentLocation()).not.toThrow();
+  });
+});
+
+// #2577：浏览器 Geolocation 回调给的坐标也是不可信输入（扩展 / 测试桩可能
+// 给 NaN、Infinity、越界值），页面先过 toValidLatLng，返回 null 按定位失败
+// 处理、不写存储。与读回 sessionStorage 用同一份校验。
+describe("toValidLatLng", () => {
+  it("合法值原样返回（含边界 ±90 / ±180）", () => {
+    for (const fix of [
+      FIX,
+      { lat: 90, lng: 180 },
+      { lat: -90, lng: -180 },
+      { lat: 0, lng: 0 },
+    ]) {
+      expect(toValidLatLng(fix)).toEqual(fix);
+    }
+  });
+
+  it("只取 lat / lng，多余字段不带出", () => {
+    expect(toValidLatLng({ ...FIX, accuracy: 5 })).toEqual(FIX);
+  });
+
+  it.each([
+    { label: "lat 是 NaN", value: { lat: Number.NaN, lng: 174.9 } },
+    { label: "lng 是 NaN", value: { lat: -36.9, lng: Number.NaN } },
+    { label: "lat 是 Infinity", value: { lat: Infinity, lng: 174.9 } },
+    { label: "lat 是 -Infinity", value: { lat: -Infinity, lng: 174.9 } },
+    { label: "lng 是 Infinity", value: { lat: -36.9, lng: Infinity } },
+    { label: "lng 是 -Infinity", value: { lat: -36.9, lng: -Infinity } },
+    { label: "lat 越界（>90）", value: { lat: 90.0001, lng: 1 } },
+    { label: "lat 越界（<-90）", value: { lat: -90.0001, lng: 1 } },
+    { label: "lng 越界（>180）", value: { lat: 1, lng: 180.0001 } },
+    { label: "lng 越界（<-180）", value: { lat: 1, lng: -180.0001 } },
+    { label: "坐标是字符串数字", value: { lat: "-36.9", lng: "174.9" } },
+    { label: "缺 lng", value: { lat: -36.9 } },
+    { label: "空对象", value: {} },
+  ])("$label：返回 null", ({ value }) => {
+    expect(toValidLatLng(value)).toBeNull();
+  });
+
+  it.each(nonStrings)("非对象输入（$label）：返回 null", ({ value }) => {
+    expect(toValidLatLng(value)).toBeNull();
   });
 });

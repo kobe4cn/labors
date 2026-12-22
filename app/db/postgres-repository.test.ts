@@ -11234,6 +11234,8 @@ describePg("PostgresNotifier（#538）", () => {
         ('n-dr-null', 'u1', 'disputeResolved', '{"jobId":null,"assignmentId":"a-1"}'::jsonb, now()),
         ('n-cr-miss', 'u1', 'credentialReviewed', '{"credentialId":"cred-1"}'::jsonb, now()),
         ('n-cr-num', 'u1', 'credentialReviewed', '{"credentialId":42,"verified":true}'::jsonb, now()),
+        ('n-idv-miss', 'u1', 'identityVerificationReviewed', '{"verified":true}'::jsonb, now()),
+        ('n-idv-str', 'u1', 'identityVerificationReviewed', '{"verificationId":"idv-1","verified":"yes"}'::jsonb, now()),
         ('n-ab-num', 'u1', 'assignmentAbandoned', '{"jobId":"job-1","assignmentId":42}'::jsonb, now()),
         ('n-abe-miss', 'u1', 'assignmentAbandonedExpired', '{"assignmentId":"a-1"}'::jsonb, now()),
         ('n-ag-miss', 'u1', 'autoGrabbed', '{"jobId":"job-1"}'::jsonb, now())`,
@@ -11246,7 +11248,7 @@ describePg("PostgresNotifier（#538）", () => {
       ).toEqual([{ kind: "chatMessage", assignmentId: "a-1" }]);
       // 日志只有行 id 和原因类别，不含 params 内容。各行同一 now() 插入，
       // 读回顺序不定，排序后比对。
-      expect(error).toHaveBeenCalledTimes(9);
+      expect(error).toHaveBeenCalledTimes(11);
       expect(error.mock.calls.map((call) => call[0]).sort()).toEqual(
         [
           "notification row n-vp-num: badParams",
@@ -11255,6 +11257,8 @@ describePg("PostgresNotifier（#538）", () => {
           "notification row n-dr-null: badParams",
           "notification row n-cr-miss: badParams",
           "notification row n-cr-num: badParams",
+          "notification row n-idv-miss: badParams",
+          "notification row n-idv-str: badParams",
           "notification row n-ab-num: badParams",
           "notification row n-abe-miss: badParams",
           "notification row n-ag-miss: badParams",
@@ -11278,6 +11282,12 @@ describePg("PostgresNotifier（#538）", () => {
       { kind: "disputeOpened", jobId: "job-1", assignmentId: "a-1" },
       { kind: "disputeResolved", jobId: "job-1", assignmentId: "a-1" },
       { kind: "credentialReviewed", credentialId: "cred-1", verified: false },
+      // 身份核验的审核结果（#2516）：只带 verificationId 与 verified。
+      {
+        kind: "identityVerificationReviewed",
+        verificationId: "idv-1",
+        verified: true,
+      },
       { kind: "assignmentAbandoned", jobId: "job-1", assignmentId: "a-1" },
       { kind: "assignmentAbandonedExpired", jobId: "job-1", assignmentId: "a-1" },
       // 自动抢单的两个 kind（#1951）：autoGrabPaused 没有 params。
@@ -11305,6 +11315,11 @@ describePg("PostgresNotifier（#538）", () => {
         assignmentId: "a-1",
       },
       { kind: "assignmentAbandoned", jobId: "job-1", assignmentId: "a-1" },
+      {
+        kind: "identityVerificationReviewed",
+        verificationId: "idv-1",
+        verified: true,
+      },
       { kind: "credentialReviewed", credentialId: "cred-1", verified: false },
       { kind: "disputeResolved", jobId: "job-1", assignmentId: "a-1" },
       { kind: "disputeOpened", jobId: "job-1", assignmentId: "a-1" },

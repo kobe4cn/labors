@@ -52,6 +52,10 @@ import {
 } from "../worker/bank-account";
 import { isBankAccountCiphertextShape } from "../worker/bank-account-ciphertext";
 import { isRegisteredNzBankBranch } from "../worker/nz-bank-branches";
+import {
+  parseIdentityDocumentType,
+  parseIdentityExpiresOn,
+} from "../worker/identity-form";
 import { parseFreeText, parseStrictText } from "../form-text";
 import {
   DisputeVerdictError,
@@ -1371,5 +1375,83 @@ describe("地区旗 emoji 被拒（#1513）", () => {
       ok: true,
       value: `Kiwi ${NZ_FLAG} fruit`,
     });
+  });
+});
+
+// Worker 身份核验表单（#2542）：证件类型只认两个取值整串，有效期只认
+// 晚于 NZ 今天的 YYYY-MM-DD 整串。除了用例集原值，每类再把恶意片段拼在
+// 合法值前后——单看原值时「整串匹配」碰巧就会挡住，拼上合法值才能证明
+// 不 trim、不做前缀 / 包含匹配（去掉整串检查这些用例会变红）。
+const identityCategories = [
+  ["controlChars", controlChars],
+  ["slashBackslash", slashBackslash],
+  ["protocolAndAt", protocolAndAt],
+  ["nonAsciiLookalikes", nonAsciiLookalikes],
+  ["emptyAndLong", emptyAndLong],
+] as const;
+
+function aroundValid(valid: string, cases: readonly { label: string; value: unknown }[]) {
+  // 空串拼上合法值就是合法值本身，只测原值。
+  return cases.flatMap(({ label, value }) =>
+    value === ""
+      ? [{ label, value }]
+      : [
+          { label, value },
+          { label: `${label}（拼在合法值后）`, value: `${valid}${String(value)}` },
+          { label: `${label}（拼在合法值前）`, value: `${String(value)}${valid}` },
+        ],
+  );
+}
+
+describe("parseIdentityDocumentType × 恶意输入用例集", () => {
+  it("合法值原样通过（对照组）", () => {
+    expect(parseIdentityDocumentType("nz_driver_licence")).toBe("nz_driver_licence");
+    expect(parseIdentityDocumentType("passport")).toBe("passport");
+  });
+
+  describe.each(identityCategories)("%s", (_name, cases) => {
+    it.each(aroundValid("passport", cases))("$label：校验失败", ({ value }) => {
+      expect(parseIdentityDocumentType(value)).toBeNull();
+    });
+  });
+
+  it.each(nonStrings)("nonStrings $label：校验失败，不抛错", ({ value }) => {
+    expect(parseIdentityDocumentType(value)).toBeNull();
+  });
+
+  it.each([
+    { label: "大小写不同", value: "Passport" },
+    { label: "全角字母", value: "ｐａｓｓｐｏｒｔ" },
+    { label: "合法值数组", value: ["passport"] },
+  ])("$label：校验失败", ({ value }) => {
+    expect(parseIdentityDocumentType(value)).toBeNull();
+  });
+});
+
+describe("parseIdentityExpiresOn × 恶意输入用例集", () => {
+  const now = new Date("2026-12-11T05:00:00Z"); // NZ 2026-12-11（NZDT）
+
+  it("晚于今天的合法日期原样返回；今天与更早校验失败（对照组）", () => {
+    expect(parseIdentityExpiresOn("2027-01-01", now)).toBe("2027-01-01");
+    expect(parseIdentityExpiresOn("2026-12-11", now)).toBeNull();
+    expect(parseIdentityExpiresOn("2026-12-10", now)).toBeNull();
+  });
+
+  describe.each(identityCategories)("%s", (_name, cases) => {
+    it.each(aroundValid("2027-01-01", cases))("$label：校验失败", ({ value }) => {
+      expect(parseIdentityExpiresOn(value, now)).toBeNull();
+    });
+  });
+
+  it.each(nonStrings)("nonStrings $label：校验失败，不抛错", ({ value }) => {
+    expect(parseIdentityExpiresOn(value, now)).toBeNull();
+  });
+
+  it.each([
+    { label: "全角数字", value: "２０２７-０１-０１" },
+    { label: "不存在的日期", value: "2027-02-30" },
+    { label: "斜杠分隔", value: "2027/01/01" },
+  ])("$label：校验失败", ({ value }) => {
+    expect(parseIdentityExpiresOn(value, now)).toBeNull();
   });
 });
