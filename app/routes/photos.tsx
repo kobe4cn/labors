@@ -19,9 +19,10 @@
 // Worker、Requester 一律 404（#14 决定 4）；身份核验照片（#2515，
 // ADR 0021）分两种：证件照（idPhotoRef）同样只给 Operator，Worker
 // 本人也不给（父票 #2510 decided 第 4 条）；自拍（selfieRef，即对外
-// 头像）给 Operator，Requester（含 Organization 的 Member）只在
-// selfieWindowOpen 的窗口内、对该 Worker 有一条自己能看到的
-// Assignment 时放行，Worker 本人一律不给。打回照片与返工前的历史
+// 头像）给 Operator（含被驳回、待审核、已被替代的旧自拍），
+// Requester（含 Organization 的 Member）只能看当前头像（currentAvatarRef，
+// #2597），且只在 selfieWindowOpen 的窗口内、对该 Worker 有一条自己
+// 能看到的 Assignment 时放行，Worker 本人一律不给。打回照片与返工前的历史
 // 完工照片也放行：#238 的产品决定，推翻 #49 决定 B1 中「打回照片不
 // 放行」那一句，历史完工照片靠打回时快照的 evidencePhotoRefs 保留
 // 引用（#321）；「无权」和「不存在」都返回同一个 404，不泄露 ref
@@ -191,6 +192,18 @@ export async function loader({ params, request }: Route.LoaderArgs) {
               // 的 Member）按窗口放行。Worker 本人不行（父票 #2510
               // decided 第 4 条），其余角色（别的 Worker）也不行。
               if (user.role === "requester") {
+                // 只放行当前头像（#2597）：被驳回、待审核、已被替代的
+                // 旧自拍只给 Operator。按 ref 比、不看 record.status：
+                // 重新提交可能复用当前头像的 ref，此时 findByPhotoRef
+                // 返回的是新的 pending 记录，但这张仍是头像。只在
+                // Requester 分支里查，且先于窗口判断与存储 get。
+                const avatarRef =
+                  await getServerIdentityVerificationStore().currentAvatarRef(
+                    record.workerId,
+                  );
+                if (ref !== avatarRef) {
+                  throw data(null, { status: 404 });
+                }
                 // 复用引用扫描已取的 assignments（不额外查库）：先按
                 // workerId 内存筛，再用窗口纯函数预筛（disputed 的单
                 // 才查 Dispute 取 resolvedAt，每条最多 1 次），最后按

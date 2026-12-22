@@ -12692,15 +12692,19 @@ test.describe.serial("主链路", () => {
       role: "member",
     });
 
-    // 核验记录：两张照片放进同一个 S3 桩，记录走真实 PG store。
+    // 核验记录：两张照片放进同一个 S3 桩，记录走真实 PG store。审核
+    // 通过：Requester 只能看当前头像（seq 最大的 verified 记录的自拍，
+    // #2597），pending 的自拍对 Requester 是 404。
     const photos = e2ePhotoStore();
     const idRef = await photos.put(PLACEHOLDER_JPEG_PHOTO.buffer, "image/jpeg");
     const selfieRef = await photos.put(
       PLACEHOLDER_JPEG_PHOTO.buffer,
       "image/jpeg",
     );
-    const submitted = await new PostgresIdentityVerificationStore(pool).submit({
-      id: crypto.randomUUID(),
+    const identity = new PostgresIdentityVerificationStore(pool);
+    const recordId = crypto.randomUUID();
+    const submitted = await identity.submit({
+      id: recordId,
       workerId: worker.id,
       documentType: "passport",
       expiresOn: "2030-01-01",
@@ -12709,6 +12713,16 @@ test.describe.serial("主链路", () => {
       submittedAt: new Date(),
     });
     expect(submitted.ok).toBe(true);
+    const reviewed = await identity.review(recordId, {
+      verified: true,
+      reviewerId: "operator-1",
+      at: new Date(),
+      legalNameEnc:
+        "v1:AAAAAAAAAAAAAAAA:BBBBBBBBBBBBBBBBBBBBBB==:U2VlZExlZ2FsTmFtZUNpcGhlcnRleHQ=",
+      idNumberEnc:
+        "v2:CCCCCCCCCCCCCCCC:DDDDDDDDDDDDDDDDDDDDDD==:U2VlZElkTnVtYmVyQ2lwaGVydGV4dA==",
+    });
+    expect(reviewed.ok).toBe(true);
 
     // 个人单（requester）与 Organization 单（member 可见）各一张，专用
     // Worker 都 Grab。新号在 Favorite / Priority Window 内只能等待，压到
