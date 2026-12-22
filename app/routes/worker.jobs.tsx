@@ -34,6 +34,7 @@ import { WorkerBanNotice } from "../worker/ban-notice";
 import { parseJobSort, sortOpenJobs } from "../worker/open-job-sort";
 import { applyCurrentLocation } from "../worker/current-location-distance";
 import {
+  clearCurrentLocation,
   readCurrentLocation,
   writeCurrentLocation,
 } from "../worker/current-location-store";
@@ -400,9 +401,11 @@ export default function WorkerJobsPage() {
       )}
       {/* 「使用当前位置」（#2497，ADR 0020）：Worker 点了按钮浏览器才
           请求定位，按钮只在挂载后渲染（SSR 输出没有它，进页不弹授权）。
-          拿不到定位（拒绝 / 不可用 / 超时 / 不支持）保持常驻区域版本，
+          拿不到定位（拒绝 / 不可用 / 超时 / 不支持）回到常驻区域版本——
+          之前拿到过的定位也作废，组件状态与 sessionStorage 一并清掉——
           按钮下出一句 info 提示（#2498），页面不报错；拿到后写进
-          sessionStorage 保持到会话结束。浏览器给的位置也是不可信输入：
+          sessionStorage 保持到会话结束，提示随之消失；从 sessionStorage
+          恢复时不出提示。浏览器给的位置也是不可信输入：
           校验是有限数字才进状态；坐标只进组件状态与 sessionStorage，
           不进 URL / 表单 / fetcher / 日志（ADR 0020「设备定位不上传
           服务器」）。requestLocation 的 done 只调一次，晚到的回调不会
@@ -417,6 +420,10 @@ export default function WorkerJobsPage() {
             onClick={() => {
               requestLocation(navigator.geolocation, (fix) => {
                 if (fix === undefined) {
+                  // 之前成功过（或从 sessionStorage 恢复）也一并作废：页面
+                  // 回到常驻区域估算，和提示「仍按常驻地址估算」一致。
+                  setPosition(null);
+                  clearCurrentLocation();
                   setLocationFailed(true);
                   return;
                 }

@@ -9,7 +9,9 @@
 //    用 sessionStorage 放一次性的成功坐标模拟）；
 // 3. 给定位：卡片标「按当前位置」、「按距离」按当前位置由近到远，切换
 //    排序、往返详情页（重新挂载）后从 sessionStorage 恢复、定位 stub
-//    整场只被调用 1 次；en / zh-CN 各留 390×844 截图；
+//    整场只被调用 1 次；en / zh-CN 各留 390×844 截图；zh 截图后在
+//    「按当前位置」页上再点一次被拒绝：提示出现，距离与说明回到常驻
+//    估算，sessionStorage 里的定位清掉；
 // 4. 不外泄：整场用 context 的 request 事件收集所有请求（URL、POST
 //    数据、头），断言坐标（原始字符串与 toFixed(2..6)）不出现在任何
 //    请求里，page.url() 与页面上的 a[href] / form[action] / input 值
@@ -525,6 +527,24 @@ test("给定位（zh-CN，390×844）：整页跳转（切语言）后从 sessio
   expect(grantedPageErrors).toEqual([]);
 
   await takeShot(testInfo, "worker-2498-current-390-zh-CN.png", page);
+
+  // 已是「按当前位置」时再点一次、这次被拒绝（stub 第 2 次调用按 code 1
+  // 拒绝）：提示出现，距离与说明回到常驻估算，存下的定位清掉——卡片和
+  // 提示说法一致（#2498 review）。
+  await page.getByTestId("use-current-location").click();
+  await expect(page.getByTestId("location-failed")).toHaveCount(1);
+  await expect(page.getByTestId("location-failed")).toHaveText(ZH.failed);
+  await expect(page.getByTestId("distance-note")).toContainText("常驻地址");
+  await expect(otaDistance(page)).toHaveText(HOME_OTA_ZH);
+  await expect(mwDistance(page)).toHaveText(HOME_MW_ZH);
+  expect(await geoCalls(page)).toBe(2);
+  expect(
+    await page.evaluate(() =>
+      sessionStorage.getItem("labors.worker.currentLocation"),
+    ),
+  ).toBeNull();
+  expect(grantedPageErrors).toEqual([]);
+
   // 收尾恢复 en（无 JS 用例断言英文文案）。
   await switchLang(page, "en", "/worker/jobs");
 });
