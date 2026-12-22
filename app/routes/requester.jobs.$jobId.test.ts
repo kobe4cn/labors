@@ -33,6 +33,7 @@ import type { Translator } from "../core/ports";
 // Core 靠 name 兜底识别（isRatingAlreadyExistsError），无需同实例。
 import { RatingAlreadyExistsError } from "../core/ports";
 import { preconditionOf } from "../core/marketplace/shared";
+import { noShowRule } from "../core/no-show-rule";
 import { VariationRejectedError } from "../core/variation-rejected";
 import { checkInOpensAt } from "../core/check-in-rejected";
 import type { TranslateContent } from "../core/translation";
@@ -5294,6 +5295,140 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe(
       "cancelled",
     );
+  });
+});
+
+describe("/requester/jobs/:jobId：No-show 后取消（#2602）", () => {
+  /** 发布（general-repair：费率 5% + $0.30，FEE 630）→ Grab → 拨过
+   *  No-show 截止（窗口开始 2027-01-11T20:00Z + 默认宽限 30 分钟）并跑
+   *  一轮 noShowRule 判定。没有 No-show 种子数据，照 marketplace.test.ts
+   *  「No-show 判定后再签到被拒…（#2547）」的写法自己造。 */
+  async function noShowJudgedJob() {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    workerRouteState.clock!.set(new Date("2027-01-11T20:30:00Z"));
+    await noShowRule({ repo: workerRouteState.repo! })(
+      workerRouteState.clock!.now(),
+    );
+    const judged = await workerRouteState.repo!.getAssignment(grabbed.id);
+    expect(judged?.status).toBe("withdrawn");
+    expect(judged?.noShowAt).toBeDefined();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    return { requesterJobDetail, commitLogin, marketplace, job, grabbed, cookie };
+  }
+
+  it("已判 No-show 的 grabbed 单：loader 下发 canCancel true、cancelNoShow true，金额为 SECURED / FEE 净额两笔", async () => {
+    const { requesterJobDetail, job, cookie } = await noShowJudgedJob();
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      canCancel: boolean;
+      cancelNoShow: boolean;
+      cancelCheckedIn: boolean;
+      cancelCallOutFeeCents: number | null;
+      cancelRefundCents: number | null;
+      cancelFeeNetCents: number | null;
+      cancelPhase: string | null;
+    };
+
+    expect(data.canCancel).toBe(true);
+    expect(data.cancelNoShow).toBe(true);
+    // Worker 没 Check-in：Call-out Fee 为 0，SECURED 净额整笔退、FEE
+    // 净额另退（与 Core 的 cancelNoShowJob 的 refundEntriesForJob 一致）。
+    expect(data.cancelCheckedIn).toBe(false);
+    expect(data.cancelCallOutFeeCents).toBe(0);
+    expect(data.cancelRefundCents).toBe(12000);
+    expect(data.cancelFeeNetCents).toBe(630);
+    // 确认块带回的阶段：No-show 单的 row.status 是 withdrawn，原样带回，
+    // action 与自己比对（一致就不 409）。
+    expect(data.cancelPhase).toBe("withdrawn");
+  });
+
+  it("不是本人的 No-show 单照旧 404，不下发取消数据", async () => {
+    const { requesterJobDetail, commitLogin, job } = await noShowJudgedJob();
+    await workerRouteState.repo!.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const otherCookie = await commitLogin(
+      new Request("http://x/"),
+      "requester-2",
+    );
+
+    const caught = await catchThrown(() =>
+      requesterJobDetail.loader(
+        getDetailLoaderArgs(job.id, { Cookie: otherCookie }),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    // 404 不带该单的任何内容。
+    expect(JSON.stringify(caught)).not.toContain(job.id);
+  });
+
+  it("提交取消：302，Job 变 cancelled，SECURED 与 FEE 全额退；之后 loader 的 postGrabCancel 是 null（#2602）", async () => {
+    const { requesterJobDetail, marketplace, job, cookie } =
+      await noShowJudgedJob();
+
+    const cancelled = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "cancel", cancelPhase: "withdrawn" },
+        { Cookie: cookie },
+      ),
+    )) as Response;
+    expect(cancelled.status).toBe(302);
+
+    // Core 的取消结果：Job cancelled、SECURED 与 FEE 各退一笔（分录的
+    // from/to 路由在 Core 的 cancelNoShowJob 测试里已逐字段断言）。
+    expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe(
+      "cancelled",
+    );
+    expect(await jobLedger(job.id)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          memo: "Refund Secured Amount",
+          amount: 12000,
+        }),
+        expect.objectContaining({
+          memo: "Refund Service Fee",
+          amount: 630,
+        }),
+      ]),
+    );
+
+    // 取消后的页面：没有「退款 0」的 Grab 后取消金额卡（postGrabCancel
+    // 按 noShowAt 排除），正确的退款卡由下一张子票补。
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { status: string; postGrabCancel: unknown; refund: unknown };
+    expect(data.status).toBe("cancelled");
+    expect(data.postGrabCancel).toBeNull();
+    expect(data.refund).toBeNull();
+  });
+
+  it("页面过期：打开后单已取消，提交取消返回 409 且没有新分录（#2602）", async () => {
+    const { requesterJobDetail, marketplace, job, cookie } =
+      await noShowJudgedJob();
+    // 打开页面后（另一个请求里）单已被取消：cancelPhase 还是 withdrawn，
+    // row.status 变成 cancelled，比对不一致 → 409，无新副作用。
+    await marketplace.cancelJob("requester-1", job.id);
+    const ledgerCountBefore = (await jobLedger(job.id)).length;
+
+    const stale = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "cancel", cancelPhase: "withdrawn" },
+        { Cookie: cookie },
+      ),
+    )) as { init: ResponseInit; data: { conflict: boolean; intent?: string } };
+
+    expect(stale.init.status).toBe(409);
+    expect(stale.data).toEqual({ conflict: true, intent: "cancelStale" });
+    expect(await jobLedger(job.id)).toHaveLength(ledgerCountBefore);
   });
 });
 

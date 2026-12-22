@@ -387,6 +387,9 @@ export default {
   // 我的工单列表：「质保待处理」徽章（#1570）——这一单有等 Worker 回应的
   // Warranty Claim（只认 open 状态，与详情页返修区块的状态文案不同义）
   "worker.assignments.warrantyPending": "Warranty Claim pending",
+  // 我的工单列表：No-show 徽章（#2551）——被判 No-show 的单不再显示成
+  // Withdrawn；GLOSSARY「No-show」中文也保留英文，不写「缺席 / 未到场」
+  "worker.assignments.noShow": "No-show",
   // Worker 设置页（#384）：类目 / 设备 / Service Area（常驻 suburb + 半径）
   "worker.me.metaTitle": "My settings · Worko",
   "worker.me.title": "My settings",

@@ -19,6 +19,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/worker.assignments";
 import { RecordingTranslator } from "../core/fakes/translation";
+import { preconditionOf } from "../core/marketplace/shared";
 import { sourceHashOf } from "../core/translation";
 import { InMemoryWarrantyClaimStore } from "../core/warranty-claim";
 import { countingProxy } from "../test/counting-proxy";
@@ -944,5 +945,59 @@ describe("/worker/assignments loader：返修分组（#1594）", () => {
     expect(withThree.calls).toEqual({ listByWorker: 1, listRepairsByWorker: 1 });
     expect(withOne.getJobCalls).toBe(0);
     expect(withThree.getJobCalls).toBe(0);
+  });
+});
+
+describe("/worker/assignments loader：No-show 标记（#2551）", () => {
+  it("noShowAt 有值的 withdrawn 行带 noShow: true，只有 abandonedAt 的行不写这个键", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignments();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // slot 错开时间窗（#479：同一 Worker 抢重叠单会被拦截）。
+    const noShowJob = await seedOpenJob(workerRouteState.repo!);
+    const abandonedJob = await seedOpenJob(
+      workerRouteState.repo!,
+      undefined,
+      { slot: 1 },
+    );
+    const noShowAssignment = await marketplace.grab("worker-1", noShowJob.id);
+    const abandonedAssignment = await marketplace.grab(
+      "worker-1",
+      abandonedJob.id,
+    );
+    // 主链路推进不到宽限截止，No-show 与 Abandonment 都按条件更新造
+    // （写法同 e2e #2548 用例）：两者 status 都是 withdrawn，靠
+    // noShowAt / abandonedAt 区分（GLOSSARY「Abandonment 不能叫 No-show」）。
+    const noShowRow = await workerRouteState.repo!.transitionAssignment(
+      { ...noShowAssignment, status: "withdrawn", noShowAt: new Date() },
+      preconditionOf("grabbed", noShowAssignment),
+    );
+    const abandonedRow = await workerRouteState.repo!.transitionAssignment(
+      { ...abandonedAssignment, status: "withdrawn", abandonedAt: new Date() },
+      preconditionOf("grabbed", abandonedAssignment),
+    );
+    expect(noShowRow?.status).toBe("withdrawn");
+    expect(abandonedRow?.status).toBe("withdrawn");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(loaderArgs({ Cookie: cookie }))) as unknown as {
+      completed: Array<Record<string, unknown>>;
+    };
+
+    // 两行都归已完成组、恰好各一条（否定断言不空过，#1101），再按行
+    // 断言：No-show 行只多 noShow 这一个键，Abandonment 行没有它。
+    expect(result.completed).toHaveLength(2);
+    const rowOf = new Map(result.completed.map((row) => [row.id, row]));
+    expect(rowOf.has(noShowAssignment.id)).toBe(true);
+    expect(rowOf.has(abandonedAssignment.id)).toBe(true);
+    expect(rowOf.get(noShowAssignment.id)).toEqual({
+      id: noShowAssignment.id,
+      title: "Garden tidy-up",
+      status: "withdrawn",
+      isDelivery: false,
+      noShow: true,
+    });
+    expect(
+      Object.hasOwn(rowOf.get(abandonedAssignment.id)!, "noShow"),
+    ).toBe(false);
   });
 });

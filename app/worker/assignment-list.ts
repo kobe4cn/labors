@@ -3,7 +3,8 @@
 // jobs / assignments 汇总。放 app/worker/ 而非 core（ADR 0005：core 保持
 // 领域核心；页面汇总逻辑是展示层关注点）。行只带 id / title / status /
 // isDelivery——Assignment 里的 evidence（照片 ref、备注、定位）等
-// 隐私字段不下发。
+// 隐私字段不下发。#2551：行带 noShow——被判 No-show 的单（noShowAt 有值）
+// 徽章换专用文案，不再显示成普通 Abandonment 的「已退出」。
 import type { Assignment, AssignmentStatus, Job } from "../core/ports";
 
 /** 列表页的一行（只带展示需要的字段）。 */
@@ -22,6 +23,12 @@ export interface WorkerAssignmentRow {
    * 非送货与没类目的 Job 都算 false。
    */
   isDelivery: boolean;
+  /**
+   * 是否被判 No-show（#2551，GLOSSARY「No-show」）：按 noShowAt 有无值
+   * 判，不按 status——No-show 与普通 Abandonment 的 status 都是
+   * withdrawn，二者靠 noShowAt / abandonedAt 区分。
+   */
+  noShow: boolean;
 }
 
 /**
@@ -71,6 +78,7 @@ export function workerAssignmentRows(
       titleLang: entry.lang,
       status: a.status,
       isDelivery: entry.isDelivery,
+      noShow: a.noShowAt !== undefined,
     };
     if (isInProgress(a.status)) {
       inProgress.push(row);

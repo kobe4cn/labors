@@ -19,7 +19,9 @@ import { opsAlert } from "../ops-alert";
 import { canPayTopUp, exceedsPaymentLimit } from "../payment-limit";
 import { PaymentIntentConflictError, RefundAlreadyCompletedError } from "../ports";
 import type {
+  Assignment,
   CategorySnapshot,
+  Clock,
   CredentialType,
   Job,
   JobPayment,
@@ -47,7 +49,12 @@ import {
   notifyVariationApproved,
   variationApprovalEntries,
 } from "./acceptance";
-import { adminsOf, preconditionOf, recipientsFor } from "./shared";
+import {
+  adminsOf,
+  currentAssignmentForJob,
+  preconditionOf,
+  recipientsFor,
+} from "./shared";
 import { PublishJobRejectedError } from "../publish-job-rejected";
 import {
   MAX_DESCRIPTION_LENGTH,
@@ -507,7 +514,10 @@ export interface JobCommands {
    * Check-in 前 Job 价格全额退、Check-in 后先按 callOutFeeFor 付
    * Call-out Fee 给 Worker（#18 / #402 的规则，封顶托管净额），余额
    * 退 Requester；Service Fee 一律不退（ADR 0004：以 Grab 为界）。
-   * 金额都按账本净额算（批准过 Variation 后会大于 job.price）。
+   * 例外（#2602，ADR 0022）：Worker 已被判 No-show（当前 Assignment
+   * 是 withdrawn + noShowAt）时走 cancelNoShowJob——SECURED 与 FEE
+   * 都全额退给 Requester。金额都按账本净额算（批准过 Variation 后会
+   * 大于 job.price）。
    * 退款在支付网关接入（#24）前只记账、不调网关（#11 人的决定）。
    * 已取消 / 不存在 / 别人的 Job、已提交凭证（evidenceSubmitted）及
    * 之后的 Assignment 状态抛错；与 Grab、完工提交等并发时只有一方
@@ -702,6 +712,44 @@ export interface JobCommands {
     reason?: PaymentFailureReason,
     charged?: ChargedAmount,
   ): Promise<void>;
+}
+
+/**
+ * 取消一张已判 No-show 的 grabbed Job（#2602，ADR 0022）：SECURED 与
+ * FEE 按账本净额全额退给 Requester——ADR 0004 边界 1 的例外，Worker
+ * 没有履约（没 Check-in），Grab 后「Service Fee 一律不退」在这里不
+ * 适用。refundEntriesForJob 按净额生成反向分录（净额为 0 的不生成，
+ * 批准过 Variation 的多退少补都从账本算）；Assignment 原样保留
+ * withdrawn（next 不改字段），Job 转 cancelled 与分录在同一个事务里
+ * 落库（transitionAssignmentAndJobWithEntries，ADR 0022 决定 3）。
+ * 条件更新按 preconditionOf("withdrawn", snapshot)：Job 离开 grabbed
+ * 只会发生一次，重复提交或与再 Grab、并发取消相撞时返回 undefined，
+ * 这里转成 concurrent state change 错误（与 cancelJob 同文案）。
+ * #2553 的自动取消规则复用这个函数。
+ */
+export async function cancelNoShowJob(
+  job: Job,
+  assignment: Assignment,
+  deps: { repo: Repository; clock: Clock },
+): Promise<Job> {
+  const entries = refundEntriesForJob(
+    job,
+    job.requesterId,
+    await deps.repo.listLedgerEntries(),
+    deps.clock.now(),
+  );
+  const next = await deps.repo.transitionAssignmentAndJobWithEntries(
+    assignment,
+    preconditionOf("withdrawn", assignment),
+    "cancelled",
+    entries,
+  );
+  if (next === undefined) {
+    throw new Error(
+      `job ${job.id} cannot be cancelled by requester ${job.requesterId}: concurrent state change`,
+    );
+  }
+  return { ...job, status: "cancelled" };
 }
 
 export function createJobCommands(ctx: MarketplaceContext): JobCommands {
@@ -1567,20 +1615,29 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         // Grab 后取消（#19）：Assignment 转 withdrawn、不写 abandonedAt
         //（区别于 #629 的放弃回 open），Job 转 cancelled。getAssignmentForJob
         // 是 AssignmentCommands 的方法、这里调不到，所以按同一口径（跳过
-        // abandonedAt 有值的旧记录）自己从 listAssignments 里过滤。
-        const active = (await repo.listAssignments()).find(
-          (candidate) =>
-            candidate.jobId === job.id && candidate.abandonedAt === undefined,
+        // abandonedAt 有值的旧记录）从 listAssignments 里取当前 Assignment
+        //（#2602：一张 Job 可能同时有 No-show 行和新 Grab 行，取最后
+        // 一条，见 currentAssignmentForJob）。
+        const active = currentAssignmentForJob(
+          await repo.listAssignments(),
+          job.id,
         );
         if (
           active === undefined ||
-          (active.status !== "grabbed" && active.status !== "checkedIn")
+          (active.status !== "grabbed" &&
+            active.status !== "checkedIn" &&
+            // No-show 例外（#2602，ADR 0022）：withdrawn + noShowAt 的
+            // 行整单取消、含 Service Fee 全额退款。
+            !(active.status === "withdrawn" && active.noShowAt !== undefined))
         ) {
           throw new Error(
             `job ${jobId} cannot be cancelled by requester ${requesterId}: assignment in status ${
               active === undefined ? "missing" : active.status
             }`,
           );
+        }
+        if (active.status === "withdrawn") {
+          return cancelNoShowJob(job, active, { repo, clock });
         }
         // 金额从账本净额算（netForJob），不按 job.price、也不做
         // assertSecuredMatchesPrice：批准过 Variation 后托管净额会大于
