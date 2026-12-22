@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 
 import {
+  DeleteObjectCommand,
   GetObjectCommand,
   PutObjectCommand,
   S3Client,
@@ -92,6 +93,15 @@ export class S3PhotoStore implements PhotoStore {
       data: await output.Body.transformToByteArray(),
       contentType: readContentType(output),
     };
+  }
+
+  async delete(ref: string): Promise<void> {
+    if (!isValidPhotoRef(ref)) {
+      return;
+    }
+    await this.deps.client.send(
+      new DeleteObjectCommand({ Bucket: this.deps.bucket, Key: ref }),
+    );
   }
 }
 

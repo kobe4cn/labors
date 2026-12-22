@@ -3,8 +3,9 @@
 // S3PhotoStore（PutObject / GetObject）——CI 与 Sandcastle 沙箱不需要
 // docker / MinIO，沙箱也连不到宿主机上的对象存储。
 //
-// 只实现 path-style 的 PUT /<bucket>/<key> 与 GET /<bucket>/<key>：对象存在
-// 内存 Map 里，不校验签名、不落盘，桩随 runner 进程退出而消失。这是测试
+// 只实现 path-style 的 PUT /<bucket>/<key>、GET /<bucket>/<key> 与
+// DELETE /<bucket>/<key>：对象存在内存 Map 里，不校验签名、不落盘，
+// 桩随 runner 进程退出而消失。这是测试
 // runner 进程而不是 Web 进程，进程内状态不受「Web 服务多实例」的约束。
 // 测试见 scripts/s3-stub.test.ts。
 import { createHash } from "node:crypto";
@@ -95,8 +96,12 @@ async function handle(
   res: ServerResponse,
   objects: Map<string, StoredObject>,
 ): Promise<void> {
-  if (req.method !== "PUT" && req.method !== "GET") {
-    res.writeHead(405, { Allow: "GET, PUT" }).end();
+  if (
+    req.method !== "PUT" &&
+    req.method !== "GET" &&
+    req.method !== "DELETE"
+  ) {
+    res.writeHead(405, { Allow: "GET, PUT, DELETE" }).end();
     return;
   }
   const key = objectKey(req.url);
@@ -104,6 +109,12 @@ async function handle(
     res
       .writeHead(400, { "Content-Type": "text/plain" })
       .end("S3 桩只支持 /<bucket>/<key>");
+    return;
+  }
+  if (req.method === "DELETE") {
+    // S3 的 DeleteObject 幂等：key 不存在也回成功，桩照这个语义回 204。
+    objects.delete(key);
+    res.writeHead(204).end();
     return;
   }
   if (req.method === "PUT") {

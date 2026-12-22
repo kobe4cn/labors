@@ -33,4 +33,8 @@ export class InMemoryPhotoStore implements PhotoStore {
   ): Promise<{ data: Uint8Array; contentType?: string } | undefined> {
     return this.entries.get(ref);
   }
+
+  async delete(ref: string): Promise<void> {
+    this.entries.delete(ref);
+  }
 }

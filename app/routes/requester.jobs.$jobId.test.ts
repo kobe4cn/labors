@@ -3484,6 +3484,9 @@ class ScriptedPhotoStore implements PhotoStore {
   get(ref: string) {
     return this.inner.get(ref);
   }
+  delete(ref: string) {
+    return this.inner.delete(ref);
+  }
 }
 
 describe("/requester/jobs/:jobId loader：打回表单数据（#768 / #990）", () => {
