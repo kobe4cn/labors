@@ -26,7 +26,8 @@ import { createCookie } from "react-router";
 import { PRESET_CATEGORIES, snapshotOf } from "../app/core/category";
 import { assertCents } from "../app/core/money";
 import { EQUIPMENT_IDS } from "../app/core/equipment";
-import type { GeoFix } from "../app/core/ports";
+import type { Assignment, GeoFix } from "../app/core/ports";
+import { PostgresIdentityVerificationStore } from "../app/db/postgres-identity-verification-store";
 import {
   formatDateTime,
   formatDayKey,
@@ -169,6 +170,14 @@ const WORKER3_PHONE = "+64210000089";
 // seed 只建 requester-1（app/db/seed.ts）：现建第二个 Requester，用来断言
 // 「别人的单」对 requester-1 是 404。号码取 E.164 且不在 seed 里。
 const OTHER_REQUESTER_PHONE = "+64210000099";
+// #2515 身份核验照片用例的专用号：Worker、本单 Requester、Organization
+// Member、无关 Requester（各登录一次，不与别的用例共用），以及不登录的
+// Organization 管理员。
+const IV_WORKER_PHONE = "+642100025150";
+const IV_REQUESTER_PHONE = "+642100025151";
+const IV_MEMBER_PHONE = "+642100025152";
+const IV_OUTSIDER_PHONE = "+642100025153";
+const IV_ORG_ADMIN_PHONE = "+642100025154";
 // #1610：从没发过码的临时号（不在 seed / 夹具里，也没有用例给它发码）。
 // 登录页验证码步骤的用例拿它提交错误验证码，action 回 no_challenge：不写
 // 库、不计尝试次数，用几次都不影响别的账号。
@@ -12412,6 +12421,192 @@ test.describe.serial("主链路", () => {
       .toBeGreaterThan(0);
     expect(page.url()).toBe(`${origin}/operator/disputes/${assignment.id}`);
     await reworkOriginal.close();
+  });
+
+  // #2515（身份核验 3/14）：/photos/:ref 的身份核验照片分支。证件照只给
+  // Operator，Worker 本人、别的 Worker、Requester 一律 404；自拍（头像）
+  // 给 Operator，Requester（含 Organization 的 Member）只在这个 Worker
+  // 有一条自己能看到的 Assignment、且在 selfieWindowOpen 窗口内时 200，
+  // 验收后第 8 天起、abandoned（withdrawn）的单、无关 Requester 都 404，
+  // Worker 本人也 404。账号全是本用例专用号（…25150–25154），不弄脏种子
+  // 账号的列表与金额；验收窗口不走真实验收（会记账、改 Payout 相关断言），
+  // 改 assignments 两列模拟后还原，最后两张单都由 Worker 开工前放弃、
+  // Requester 取消，不留 open 单。两档 Operator、disputed 窗口与恶意 ref
+  // 由 app/routes/photos.test.ts、app/core/selfie-access.test.ts 覆盖。
+  test("身份核验照片：证件照只给 Operator，自拍按窗口给本单 Requester 与 Organization Member（#2515）", async ({
+    browser,
+  }) => {
+    const worker = await repo.createUser({ phone: IV_WORKER_PHONE, role: "worker" });
+    const requester = await repo.createUser({
+      phone: IV_REQUESTER_PHONE,
+      role: "requester",
+    });
+    const member = await repo.createUser({ phone: IV_MEMBER_PHONE, role: "requester" });
+    await repo.createUser({ phone: IV_OUTSIDER_PHONE, role: "requester" });
+    // 常驻 Ōtāhuhu 到默认地址（Mount Wellington）约 3.5 km，类目含夹具默认
+    // 的 general-repair，Grab 走得通。
+    await repo.saveWorkerProfile({
+      userId: worker.id,
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      categoryIds: ["general-repair"],
+      equipment: [...EQUIPMENT_IDS],
+    });
+    // Organization 的管理员也用专用号（不登录）：seedE2eOrganization 让
+    // requester-1 当管理员，会多出一个组织、组织单进它的列表。
+    const orgAdmin = await repo.createUser({
+      phone: IV_ORG_ADMIN_PHONE,
+      role: "requester",
+    });
+    const org = await repo.createOrganizationWithAdmin(
+      {
+        name: "E2E Identity Verification Org Ltd",
+        nzbn: "9429035681278",
+        createdAt: new Date(),
+      },
+      orgAdmin.id,
+    );
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: member.id,
+      role: "member",
+    });
+
+    // 核验记录：两张照片放进同一个 S3 桩，记录走真实 PG store。
+    const photos = e2ePhotoStore();
+    const idRef = await photos.put(PLACEHOLDER_JPEG_PHOTO.buffer, "image/jpeg");
+    const selfieRef = await photos.put(
+      PLACEHOLDER_JPEG_PHOTO.buffer,
+      "image/jpeg",
+    );
+    const submitted = await new PostgresIdentityVerificationStore(pool).submit({
+      id: crypto.randomUUID(),
+      workerId: worker.id,
+      documentType: "passport",
+      expiresOn: "2030-01-01",
+      idPhotoRef: idRef,
+      selfieRef,
+      submittedAt: new Date(),
+    });
+    expect(submitted.ok).toBe(true);
+
+    // 个人单（requester）与 Organization 单（member 可见）各一张，专用
+    // Worker 都 Grab。新号在 Favorite / Priority Window 内只能等待，压到
+    // 0 抢完立即还原（写法同 dropoff-area-before-grab）。
+    const personalJob = await publishE2eJob(requester.id, "E2E identity selfie job");
+    const orgJob = await publishE2eJob(org.id, "E2E identity selfie org job");
+    const openPhase = await repo.getOpenPhaseConfig();
+    await repo.saveOpenPhaseConfig({
+      ...openPhase,
+      favoriteMinutes: 0,
+      priorityMinutes: 0,
+    });
+    const [personal, orgAssignment] = await (async () => {
+      try {
+        return [
+          await grab(worker.id, personalJob.id),
+          await grab(worker.id, orgJob.id),
+        ] as const;
+      } finally {
+        await repo.saveOpenPhaseConfig(openPhase);
+      }
+    })();
+
+    const contexts = await Promise.all(
+      [0, 1, 2, 3].map(() =>
+        browser.newContext({ baseURL: process.env.E2E_BASE_URL }),
+      ),
+    );
+    try {
+      const [workerSelf, requesterOwn, orgMember, outsider] = await Promise.all(
+        contexts.map((c) => c.newPage()),
+      );
+      await login(workerSelf, IV_WORKER_PHONE, "/worker/jobs");
+      await login(requesterOwn, IV_REQUESTER_PHONE, "/requester/jobs");
+      await login(orgMember, IV_MEMBER_PHONE, "/requester/jobs");
+      await login(outsider, IV_OUTSIDER_PHONE, "/requester/jobs");
+      // 单跑（--grep）时前面的登录步骤没跑：落在 /login 才补登录。
+      const operator = operatorPage!;
+      await operator.goto("/operator/categories");
+      if (operator.url().includes("/login")) {
+        await login(operator, "+64210000005", "/operator/categories");
+      }
+      const otherWorker = worker2Page!;
+      await otherWorker.goto("/worker/jobs");
+      if (otherWorker.url().includes("/login")) {
+        await login(otherWorker, WORKER2_PHONE, "/worker/jobs");
+      }
+
+      const statusOf = async (page: Page, ref: string, suffix = "") =>
+        (await page.request.get(`/photos/${ref}${suffix}`)).status();
+
+      // 证件照：Operator 200（真的是那张图），其余一律 404（页面与 .data）。
+      const operatorId = await operator.request.get(`/photos/${idRef}`);
+      expect(operatorId.status()).toBe(200);
+      expect(operatorId.headers()["content-type"]).toBe("image/jpeg");
+      for (const page of [workerSelf, otherWorker, requesterOwn, orgMember]) {
+        expect(await statusOf(page, idRef)).toBe(404);
+        expect(await statusOf(page, idRef, ".data")).toBe(404);
+      }
+
+      // 自拍：Operator、本单 Requester、Organization 单的 Member 200；
+      // Worker 本人、别的 Worker、无关 Requester 404。拒绝时响应不带
+      // workerId（body 只有 null）。
+      for (const page of [operator, requesterOwn, orgMember]) {
+        const res = await page.request.get(`/photos/${selfieRef}`);
+        expect(res.status()).toBe(200);
+        expect(res.headers()["content-type"]).toBe("image/jpeg");
+      }
+      expect(await statusOf(requesterOwn, selfieRef, ".data")).toBe(200);
+      for (const page of [workerSelf, otherWorker, outsider]) {
+        const res = await page.request.get(`/photos/${selfieRef}`);
+        expect(res.status()).toBe(404);
+        expect(await res.text()).not.toContain(worker.id);
+        expect(await statusOf(page, selfieRef, ".data")).toBe(404);
+      }
+
+      // 验收窗口：验收后 6 天 23 小时仍 200，第 8 天 404；还原成 grabbed。
+      const setAccepted = (ago: string) =>
+        pool.query(
+          `update assignments set status = 'accepted',
+             accepted_at = now() - $2::interval where id = $1`,
+          [personal.id, ago],
+        );
+      try {
+        await setAccepted("6 days 23 hours");
+        expect(await statusOf(requesterOwn, selfieRef)).toBe(200);
+        await setAccepted("8 days");
+        expect(await statusOf(requesterOwn, selfieRef)).toBe(404);
+      } finally {
+        await pool.query(
+          `update assignments set status = 'grabbed', accepted_at = null
+            where id = $1`,
+          [personal.id],
+        );
+      }
+      expect(await statusOf(requesterOwn, selfieRef)).toBe(200);
+
+      // Organization 单开工前放弃（withdrawn + abandonedAt）：Member 404；
+      // 个人单仍在岗，本单 Requester 仍 200。再放弃个人单：Requester 404。
+      await abandon(worker.id, orgAssignment.id);
+      expect(await statusOf(orgMember, selfieRef)).toBe(404);
+      expect(await statusOf(requesterOwn, selfieRef)).toBe(200);
+      await abandon(worker.id, personal.id);
+      expect(await statusOf(requesterOwn, selfieRef)).toBe(404);
+      // Operator 不受窗口影响。
+      expect(await statusOf(operator, selfieRef)).toBe(200);
+    } finally {
+      for (const context of contexts) await context.close();
+      // 放弃后两张单回到 open：取消掉，不留在别的 Worker 的可抢列表里。
+      for (const [requesterId, job] of [
+        [requester.id, personalJob],
+        [org.id, orgJob],
+      ] as const) {
+        const current = await repo.getJob(job.id);
+        if (current?.status === "open") await cancelE2eJob(requesterId, job.id);
+      }
+    }
   });
 
   // #1323（票面 Browser check）：证据页裁决表单的「恶意发起」勾选框与
