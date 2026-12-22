@@ -10,6 +10,9 @@
 // recoveryOutstanding 一个数字，见 loader 注释）。
 // #1570：有 open 状态 Warranty Claim 的单在卡片上带「质保待处理」徽章
 //（点进详情页是 #1569 的返修区块）；Claim 只按 Worker 一次查回。
+// #2551：被判 No-show 的单（noShowAt 有值）卡片徽章换 No-show 文案，
+// 不再显示成普通 Abandonment 的「已退出」；status 仍是 withdrawn、
+// 徽章色调不变，分组也不变（withdrawn 归已完成）。
 // #1594：另有「返修」分组——指派给本人、还在进行中（assigned /
 // submitted）的返修单，链到返修单页 /worker/warranty-repairs/:claimId。
 // 被另派的 Worker 在 assignments 表里没有这张 Job 的行，所以这一组单独
@@ -65,6 +68,11 @@ type AssignmentListRow = {
    * 这个键（同 translatedTitle），Claim 的说明等内容不下发。
    */
   hasOpenWarrantyClaim?: boolean;
+  /**
+   * 被判 No-show（#2551）：noShowAt 有值的 withdrawn 单。只在为 true 时
+   * 写这个键（同 hasOpenWarrantyClaim），普通 Abandonment 的行不带。
+   */
+  noShow?: true;
 };
 
 /**
@@ -138,6 +146,9 @@ export async function loader({ request }: Route.LoaderArgs) {
       if (pendingWarrantyAssignmentIds.has(row.id)) {
         listRow.hasOpenWarrantyClaim = true;
       }
+      if (row.noShow) {
+        listRow.noShow = true;
+      }
       return listRow;
     });
   const inProgress = toListRows(rows.inProgress, 0);
@@ -185,6 +196,21 @@ export function meta({ loaderData }: Route.MetaArgs) {
   ];
 }
 
+/**
+ * 卡片状态徽章的文字（#2551）：No-show 单用专用文案（status 仍是
+ * withdrawn，徽章色调与图标不变），其余沿用「送货 + checkedIn → 取货
+ * 文案（#1060）」与状态字典的两级选择。
+ */
+function badgeLabel(row: AssignmentListRow, lang: Lang): string {
+  if (row.noShow) {
+    return t(lang, "worker.assignments.noShow");
+  }
+  if (row.isDelivery && row.status === "checkedIn") {
+    return t(lang, "common.status.pickedUp");
+  }
+  return t(lang, `common.status.${row.status}`);
+}
+
 /** 一个分段：小节标题 + 卡片列表，没有记录时显示这组的空状态。 */
 function Section({
   lang,
@@ -216,16 +242,7 @@ function Section({
                     </span>
                     {/* shrink-0：窄屏下标题换行、徽章保持单行（390 验收）。 */}
                     <span className="shrink-0">
-                      <StatusBadge
-                        status={row.status}
-                        // 送货类的 Check-in 是取货（#1060）：徽章与详情页
-                        // 一致，只有 checkedIn 这一档换取货文案，其余照旧。
-                        label={
-                          row.isDelivery && row.status === "checkedIn"
-                            ? t(lang, "common.status.pickedUp")
-                            : t(lang, `common.status.${row.status}`)
-                        }
-                      />
+                      <StatusBadge status={row.status} label={badgeLabel(row, lang)} />
                     </span>
                   </div>
                   {/* 质保待处理（#1570）：Claim 状态不是 AssignmentStatus，

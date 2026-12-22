@@ -11,6 +11,8 @@
 // renderToStaticMarkup 查串），布局与页面两层一起挂进 stub。
 // #1570：行带 hasOpenWarrantyClaim 时卡片出「质保待处理」徽章（en / zh-CN
 // 各测），不带的行不出。
+// #2551：被判 No-show 的行（noShow）徽章是「No-show」，普通 Abandonment
+// 的 withdrawn 行仍是「Withdrawn / 已退出」（en / zh-CN 各测）。
 // #1594：loader 下发进行中的返修单（repairs）时页面最前出「返修」分组
 //（小节标题恰好一个、每张卡整卡链到返修单页）；repairs 为空时整块
 //（含标题）不渲染。
@@ -25,8 +27,9 @@ import { headingTagsByName } from "../test/markup";
 
 // 与 worker.assignments.tsx loader 下发的行结构一致（titleLang 不下发，
 // 有译文时多一个 translatedTitle，#808；isDelivery 可选——旧夹具不带，
-// 视同非送货；hasOpenWarrantyClaim 只在为 true 时带，#1570）。路由下发
-// 行要求 isDelivery: boolean，这里放宽给夹具用。
+// 视同非送货；hasOpenWarrantyClaim 只在为 true 时带，#1570；noShow 同样
+// 只在为 true 时带，#2551）。路由下发行要求 isDelivery: boolean，这里
+// 放宽给夹具用。
 type Row = {
   id: string;
   title: string;
@@ -34,6 +37,7 @@ type Row = {
   isDelivery?: boolean;
   translatedTitle?: string;
   hasOpenWarrantyClaim?: boolean;
+  noShow?: true;
 };
 
 // #1594：与 loader 下发的返修行一致（claimId / title / fee / status；loader
@@ -98,6 +102,23 @@ function renderAssignments(
       }}
     />,
   );
+}
+
+/**
+ * 按卡片上的详情链接（整张卡是一个 <a>）把渲染结果切成每张卡的片段
+ * （片段从本卡链接之后到下一卡链接之前），用来断言徽章落在哪张卡里。
+ * 返回顺序即卡片渲染顺序；侧栏导航的 /worker/assignments 不带 id，不切。
+ */
+function cardsOf(html: string): { id: string; markup: string }[] {
+  // split 带捕获组：[链接前, id₁, 片段₁, id₂, 片段₂, …]
+  const parts = html.split(
+    /<a [^>]*href="\/worker\/assignments\/([^"]+)"[^>]*>/,
+  );
+  const cards: { id: string; markup: string }[] = [];
+  for (let i = 1; i < parts.length; i += 2) {
+    cards.push({ id: parts[i]!, markup: parts[i + 1]! });
+  }
+  return cards;
 }
 
 /** 否定断言之前先确认页面确实渲染了：页标题至少一个、两个固定分组的小节
@@ -253,23 +274,6 @@ describe("/worker/assignments 质保待处理徽章（#1570）", () => {
   const BADGE_RE =
     /<span data-testid="warranty-pending-badge"[^>]*>(?:<svg[\s\S]*?<\/svg>)?([^<]*)<\/span>/g;
 
-  /**
-   * 按卡片上的详情链接（整张卡是一个 <a>）把渲染结果切成每张卡的片段
-   * （片段从本卡链接之后到下一卡链接之前），用来断言徽章落在哪张卡里。
-   * 返回顺序即卡片渲染顺序；侧栏导航的 /worker/assignments 不带 id，不切。
-   */
-  function cardsOf(html: string): { id: string; markup: string }[] {
-    // split 带捕获组：[链接前, id₁, 片段₁, id₂, 片段₂, …]
-    const parts = html.split(
-      /<a [^>]*href="\/worker\/assignments\/([^"]+)"[^>]*>/,
-    );
-    const cards: { id: string; markup: string }[] = [];
-    for (let i = 1; i < parts.length; i += 2) {
-      cards.push({ id: parts[i]!, markup: parts[i + 1]! });
-    }
-    return cards;
-  }
-
   it("en：有 open Claim 的那一行出「Warranty Claim pending」徽章，没有的行不出", () => {
     const html = renderAssignments([], WITH_OPEN_CLAIM);
 
@@ -303,6 +307,51 @@ describe("/worker/assignments 质保待处理徽章（#1570）", () => {
 
     expect(cardsOf(html).map((card) => card.id)).toEqual(["a-1", "a-2"]);
     expect(html).not.toContain('data-testid="warranty-pending-badge"');
+  });
+});
+
+describe("/worker/assignments No-show 徽章（#2551）", () => {
+  // 两张 withdrawn 的单：第一张被判 No-show（行带 noShow），第二张是
+  // 普通 Abandonment。两者 status 都是 withdrawn，徽章只靠 noShow 区分；
+  // withdrawn 归 Completed 组（夹具放 completed 组传入）。
+  const WITHDRAWN: Row[] = [
+    { id: "a-noshow", title: "Never checked in", status: "withdrawn", noShow: true },
+    { id: "a-abandoned", title: "Gave up in time", status: "withdrawn" },
+  ];
+
+  /** StatusBadge 徽章元素（带图标的圆角 span）的文案，顺序即出现顺序。
+   *  质保待处理徽章外形同类，但本组夹具不带 Claim，不会混进来。 */
+  function statusBadgesOf(markup: string): string[] {
+    return [
+      ...markup.matchAll(
+        /<span class="[^"]*inline-flex[^"]*">(?:<svg[\s\S]*?<\/svg>)?([^<]*)<\/span>/g,
+      ),
+    ].map((match) => match[1]!);
+  }
+
+  it("en：No-show 卡的徽章是 No-show，Abandonment 卡仍是 Withdrawn", () => {
+    const html = renderAssignments([], WITHDRAWN);
+
+    // 否定断言之前先确认两张卡都渲染了、恰好各一张（#1101）。
+    const cards = cardsOf(html);
+    expect(cards.map((card) => card.id)).toEqual(["a-noshow", "a-abandoned"]);
+
+    // 徽章按元素断言：No-show 卡恰好一个且文案换掉；Abandonment 卡
+    // 保持原状态文案、不含 No-show。
+    expect(statusBadgesOf(cards[0]!.markup)).toEqual(["No-show"]);
+    expect(statusBadgesOf(cards[1]!.markup)).toEqual(["Withdrawn"]);
+    expect(cards[1]!.markup).not.toContain(">No-show<");
+  });
+
+  it("zh-CN：No-show 卡的徽章仍是 No-show，Abandonment 卡是「已退出」", () => {
+    const html = renderAssignments([], WITHDRAWN, "zh-CN");
+
+    const cards = cardsOf(html);
+    expect(cards.map((card) => card.id)).toEqual(["a-noshow", "a-abandoned"]);
+
+    expect(statusBadgesOf(cards[0]!.markup)).toEqual(["No-show"]);
+    expect(statusBadgesOf(cards[1]!.markup)).toEqual(["已退出"]);
+    expect(cards[1]!.markup).not.toContain(">No-show<");
   });
 });
 
