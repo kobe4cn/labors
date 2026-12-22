@@ -180,7 +180,10 @@ function eventFromRow(row: NotificationRow): RowParse {
         ? { ok: true, event: { kind: row.kind, jobId, assignmentId } }
         : { ok: false, reason: "badParams" };
     }
-    case "assignmentAbandonedExpired": {
+    case "assignmentAbandonedExpired":
+    // No-show 的两个 kind（#2612）与放弃同形：只有 jobId 与 assignmentId。
+    case "assignmentNoShowWorker":
+    case "assignmentNoShow": {
       const { jobId, assignmentId } = row.params;
       const valid =
         typeof jobId === "string" && typeof assignmentId === "string";

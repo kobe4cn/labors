@@ -11239,7 +11239,9 @@ describePg("PostgresNotifier（#538）", () => {
         ('n-idv-str', 'u1', 'identityVerificationReviewed', '{"verificationId":"idv-1","verified":"yes"}'::jsonb, now()),
         ('n-ab-num', 'u1', 'assignmentAbandoned', '{"jobId":"job-1","assignmentId":42}'::jsonb, now()),
         ('n-abe-miss', 'u1', 'assignmentAbandonedExpired', '{"assignmentId":"a-1"}'::jsonb, now()),
-        ('n-ag-miss', 'u1', 'autoGrabbed', '{"jobId":"job-1"}'::jsonb, now())`,
+        ('n-ag-miss', 'u1', 'autoGrabbed', '{"jobId":"job-1"}'::jsonb, now()),
+        ('n-nsw-miss', 'u1', 'assignmentNoShowWorker', '{"jobId":"job-1"}'::jsonb, now()),
+        ('n-ns-num', 'u1', 'assignmentNoShow', '{"jobId":42,"assignmentId":"a-1"}'::jsonb, now())`,
     );
 
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -11249,7 +11251,7 @@ describePg("PostgresNotifier（#538）", () => {
       ).toEqual([{ kind: "chatMessage", assignmentId: "a-1" }]);
       // 日志只有行 id 和原因类别，不含 params 内容。各行同一 now() 插入，
       // 读回顺序不定，排序后比对。
-      expect(error).toHaveBeenCalledTimes(11);
+      expect(error).toHaveBeenCalledTimes(13);
       expect(error.mock.calls.map((call) => call[0]).sort()).toEqual(
         [
           "notification row n-vp-num: badParams",
@@ -11263,6 +11265,8 @@ describePg("PostgresNotifier（#538）", () => {
           "notification row n-ab-num: badParams",
           "notification row n-abe-miss: badParams",
           "notification row n-ag-miss: badParams",
+          "notification row n-nsw-miss: badParams",
+          "notification row n-ns-num: badParams",
         ].sort(),
       );
     } finally {
@@ -11297,6 +11301,9 @@ describePg("PostgresNotifier（#538）", () => {
       // Ban 的两个 kind（#2011）：没有 params（理由、到期日不进通知）。
       { kind: "workerBanned" },
       { kind: "workerUnbanned" },
+      // No-show 的两个 kind（#2612）：只带 jobId 与 assignmentId。
+      { kind: "assignmentNoShowWorker", jobId: "job-1", assignmentId: "a-1" },
+      { kind: "assignmentNoShow", jobId: "job-2", assignmentId: "a-2" },
     ];
     for (const event of events) {
       await notifier.publish("u1", event);
@@ -11306,6 +11313,8 @@ describePg("PostgresNotifier（#538）", () => {
       (n) => n.event,
     );
     expect(written).toEqual([
+      { kind: "assignmentNoShow", jobId: "job-2", assignmentId: "a-2" },
+      { kind: "assignmentNoShowWorker", jobId: "job-1", assignmentId: "a-1" },
       { kind: "workerUnbanned" },
       { kind: "workerBanned" },
       { kind: "autoGrabPaused" },
