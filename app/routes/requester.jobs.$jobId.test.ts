@@ -4124,7 +4124,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     const grabbed = await marketplace.grab("worker-1", job.id);
     // 推进时钟到时间窗内再带定位签到（写法同 #893 的 postGrabCancel
     // 用例）：签到时刻落在 [start, end] 且带定位才拿得到 Call-out Fee。
-    workerRouteState.clock!.advance(36.5 * 3600_000);
+    workerRouteState.clock!.advance(36.25 * 3600_000);
     await marketplace.checkIn("worker-1", grabbed.id, {
       beforePhotos: [withCapture(new Uint8Array([1]))],
       location: {
@@ -5100,7 +5100,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     // 落在 [start, end] 且带定位才拿得到 Call-out Fee（callOutFeeFor），
     // 写法照 worker.assignments.$assignmentId.test.ts 的
     // seedSecuredCheckedInAssignment({ checkInInWindowWithLocation })。
-    workerRouteState.clock!.advance(36.5 * 3600_000);
+    workerRouteState.clock!.advance(36.25 * 3600_000);
     await marketplace.checkIn("worker-1", grabbed.id, {
       beforePhotos: [withCapture(new Uint8Array([1]))],
       location: {
@@ -5189,7 +5189,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     const grabbed = await marketplace.grab("worker-1", job.id);
     // 把时钟推进到时间窗内（2027-01-11T20:30Z）再带定位签到：签到时间
     // 落在 [start, end] 且带定位才拿得到 Call-out Fee（写法同上一条 #893）。
-    workerRouteState.clock!.advance(36.5 * 3600_000);
+    workerRouteState.clock!.advance(36.25 * 3600_000);
     await marketplace.checkIn("worker-1", grabbed.id, {
       beforePhotos: [withCapture(new Uint8Array([1]))],
       location: {
@@ -6767,7 +6767,7 @@ describe("/requester/jobs/:jobId：取消确认块的阶段核对（#784 审查�
     marketplace: Marketplace,
     assignmentId: string,
   ) {
-    workerRouteState.clock!.advance(36.5 * 3600_000);
+    workerRouteState.clock!.advance(36.25 * 3600_000);
     await marketplace.checkIn("worker-1", assignmentId, {
       beforePhotos: [withCapture(new Uint8Array([1]))],
       location: {
