@@ -55,6 +55,10 @@ export function workerShellState(pathname: string): WorkerShellState {
   if (pathname.startsWith("/worker/credentials")) {
     return { activeKey: "me", titleKey: "worker.credentials.title" };
   }
+  // 身份核验页（#2541）：入口在「我的」页（#2520 接上），同 credentials 归「我的」。
+  if (pathname.startsWith("/worker/identity")) {
+    return { activeKey: "me", titleKey: "identity.title" };
+  }
   // 返修单页（#1593）：入口是「我的工单」列表里的返修分组（#1594），
   // 归「我的工单」，否则会落到兜底的「抢单」。
   if (
