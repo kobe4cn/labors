@@ -92,25 +92,127 @@ export function createContentTranslator(
       return undefined;
     }
     const sourceHash = sourceHashOf(content);
-    let translated: string;
     try {
       const hits = await cache.getMany([{ sourceHash, targetLang: to }]);
       const hit = hits.get(cacheKeyOf(sourceHash, to));
       if (hit !== undefined) {
         return hit;
       }
-      translated = await translator.translate(content.text, to);
     } catch (err) {
       console.error(`内容翻译失败，显示原文（${failureCategoryOf(err)}）`);
       return undefined;
     }
-    try {
-      await cache.put(sourceHash, to, translated);
-    } catch (err) {
-      console.error(
-        `译文缓存写入失败，本次照常显示译文（${failureCategoryOf(err)}）`,
-      );
-    }
-    return translated;
+    return translateAndCache(translator, cache, sourceHash, content.text, to);
   };
+}
+
+/** 列表一页调用的批量翻译签名（#2476）：结果按输入顺序一一对应。 */
+export type TranslateContentMany = (
+  contents: ReadonlyArray<LocalizedText>,
+  to: string,
+) => Promise<Array<string | undefined>>;
+
+/**
+ * 组装批量版 translateContent（#2476，#2462）：一页所有标题的已有译文
+ * 一次 cache.getMany 取出（查库次数固定为 1，不随行数增长；全部行与
+ * 阅读者同语言时不查库），缺译文的键仍逐条串行调 translator——#806 的
+ * 决定不变，翻译请求期间不占数据库连接。同一段内容在一页里出现多次
+ * （含 zh 与 zh-CN 两种写法）按 sourceHash 去重，只翻一次、回填所有行。
+ * 降级与单条版一致：getMany 抛错整批返回 undefined、只记一次日志、不调
+ * translator；单个键翻译失败只有该键的行是 undefined、每键恰好记一次；
+ * put 抛错另记一行、本页仍拿到译文。错误日志不带 Key 和正文。
+ */
+export function createBatchContentTranslator(
+  translator: Translator,
+  cache: TranslationCache,
+): TranslateContentMany {
+  return async (contents, to) => {
+    const results: Array<string | undefined> = new Array(contents.length).fill(
+      undefined,
+    );
+    // 需要翻译的键按 sourceHash 去重：同语言的行不进 pending（结果留
+    // undefined），同键的多行记下下标，拿到译文后一起回填。
+    const pending = new Map<
+      string,
+      { sourceHash: string; text: string; indexes: Array<number> }
+    >();
+    for (const [index, content] of contents.entries()) {
+      if (normalizeSourceLang(content.lang) === to) {
+        continue;
+      }
+      const sourceHash = sourceHashOf(content);
+      const entry = pending.get(sourceHash);
+      if (entry === undefined) {
+        pending.set(sourceHash, { sourceHash, text: content.text, indexes: [index] });
+      } else {
+        entry.indexes.push(index);
+      }
+    }
+    if (pending.size === 0) {
+      return results;
+    }
+    let hits: Map<string, string>;
+    try {
+      hits = await cache.getMany(
+        [...pending.values()].map(({ sourceHash }) => ({
+          sourceHash,
+          targetLang: to,
+        })),
+      );
+    } catch (err) {
+      console.error(`内容翻译失败，显示原文（${failureCategoryOf(err)}）`);
+      return results;
+    }
+    // 缺译文的键逐条串行（for…of + await，不用 Promise.all，#806）。
+    for (const [sourceHash, entry] of pending) {
+      const hit = hits.get(cacheKeyOf(sourceHash, to));
+      if (hit !== undefined) {
+        for (const index of entry.indexes) {
+          results[index] = hit;
+        }
+        continue;
+      }
+      const translated = await translateAndCache(
+        translator,
+        cache,
+        sourceHash,
+        entry.text,
+        to,
+      );
+      if (translated !== undefined) {
+        for (const index of entry.indexes) {
+          results[index] = translated;
+        }
+      }
+    }
+    return results;
+  };
+}
+
+/**
+ * 翻译一条并写缓存（单条版与批量版共用）：翻译失败记一行日志、返回
+ * undefined（不写缓存，下次重试）；写缓存失败另记一行、仍返回译文。
+ */
+async function translateAndCache(
+  translator: Translator,
+  cache: TranslationCache,
+  sourceHash: string,
+  text: string,
+  to: string,
+): Promise<string | undefined> {
+  let translated: string;
+  try {
+    translated = await translator.translate(text, to);
+  } catch (err) {
+    console.error(`内容翻译失败，显示原文（${failureCategoryOf(err)}）`);
+    return undefined;
+  }
+  try {
+    await cache.put(sourceHash, to, translated);
+  } catch (err) {
+    console.error(
+      `译文缓存写入失败，本次照常显示译文（${failureCategoryOf(err)}）`,
+    );
+  }
+  return translated;
 }

@@ -6,7 +6,12 @@ import {
   translateRequiredMessage,
 } from "../config/external-services";
 import type { Translator } from "../core/ports";
-import { createContentTranslator, type TranslateContent } from "../core/translation";
+import {
+  createBatchContentTranslator,
+  createContentTranslator,
+  type TranslateContent,
+  type TranslateContentMany,
+} from "../core/translation";
 import { PostgresTranslationCache } from "../db/postgres-translation-cache";
 import { getServerPool } from "../db/repository.server";
 import { GoogleTranslator } from "./google-translator";
@@ -36,6 +41,7 @@ import { GoogleTranslator } from "./google-translator";
 
 let translatorSingleton: Translator | undefined;
 let contentTranslatorSingleton: TranslateContent | undefined;
+let batchContentTranslatorSingleton: TranslateContentMany | undefined;
 
 // 上游地址 GOOGLE_TRANSLATE_API_BASE 先去首尾空白、只有空白按没配：
 // parseApiBaseUrl 只把 undefined 和空串当没配，原样传一个带空白的合法
@@ -90,8 +96,25 @@ export function getServerContentTranslator(): TranslateContent {
   return contentTranslatorSingleton;
 }
 
+/**
+ * 组装列表一页用的批量 translateContent（#2476）：与单条版共用
+ * getServerTranslator() 和同一个连接池上的 PostgresTranslationCache。
+ * 懒加载单例，写法同 getServerContentTranslator；批量版只减少取缓存的
+ * 查库次数，不另建进程内缓存（多实例约定，#2462）。
+ */
+export function getServerBatchContentTranslator(): TranslateContentMany {
+  if (batchContentTranslatorSingleton === undefined) {
+    batchContentTranslatorSingleton = createBatchContentTranslator(
+      getServerTranslator(),
+      new PostgresTranslationCache(getServerPool()),
+    );
+  }
+  return batchContentTranslatorSingleton;
+}
+
 /** 测试用：清掉单例，下次重新读 env 组装。 */
 export function closeServerTranslator(): void {
   translatorSingleton = undefined;
   contentTranslatorSingleton = undefined;
+  batchContentTranslatorSingleton = undefined;
 }

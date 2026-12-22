@@ -19,6 +19,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/worker.assignments";
 import { RecordingTranslator } from "../core/fakes/translation";
+import { sourceHashOf } from "../core/translation";
 import { InMemoryWarrantyClaimStore } from "../core/warranty-claim";
 import { countingProxy } from "../test/counting-proxy";
 import {
@@ -504,6 +505,62 @@ describe("/worker/assignments loader：标题译文（#808）", () => {
       ["内容翻译失败，显示原文（Error）"],
     ]);
     error.mockRestore();
+  });
+
+  // #2476：两组标题拼成一个数组一次批量查缓存，inProgress 与 completed
+  // 都有行时查库次数仍固定为 1，且不逐条调 Translator。
+  it("两组都有行且已缓存：loader 只批量查一次缓存（getManyCalls 1），译文正确落到两组各行，不调 Translator", async () => {
+    const translator = new RecordingTranslator();
+    workerRouteState.translation.translator = translator;
+    const { loader, commitLogin, marketplace } = await loadAssignments();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const open = await seedOpenJob(workerRouteState.repo!);
+    await marketplace.grab("worker-1", open.id);
+    await seedAcceptedAssignment(marketplace, "House cleaning", 1);
+    // 已译的两组标题各预置进缓存。
+    const titles = ["Garden tidy-up", "House cleaning"];
+    const cache = workerRouteState.translation.cache!;
+    for (const title of titles) {
+      await cache.put(
+        sourceHashOf({ text: title, lang: "en" }),
+        "zh-CN",
+        `[zh-CN] ${title}`,
+      );
+    }
+    await workerRouteState.repo!.updateUserLang("worker-1", "zh-CN");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      inProgress: Array<{ title: string; translatedTitle?: string }>;
+      completed: Array<{ title: string; translatedTitle?: string }>;
+    };
+
+    expect(result.inProgress[0].title).toBe("Garden tidy-up");
+    expect(result.inProgress[0].translatedTitle).toBe("[zh-CN] Garden tidy-up");
+    expect(result.completed[0].title).toBe("House cleaning");
+    expect(result.completed[0].translatedTitle).toBe("[zh-CN] House cleaning");
+    expect(cache.getManyCalls).toBe(1);
+    expect(translator.calls).toHaveLength(0);
+  });
+
+  it("两组都有行且都缺译文：两组标题一起逐条串行调 Translator（maxInFlight 1）", async () => {
+    const translator = new RecordingTranslator();
+    workerRouteState.translation.translator = translator;
+    const { loader, commitLogin, marketplace } = await loadAssignments();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const open = await seedOpenJob(workerRouteState.repo!);
+    await marketplace.grab("worker-1", open.id);
+    await seedAcceptedAssignment(marketplace, "House cleaning", 1);
+    await workerRouteState.repo!.updateUserLang("worker-1", "zh-CN");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    await loader(loaderArgs({ Cookie: cookie }));
+
+    expect(translator.calls).toEqual([
+      { text: "Garden tidy-up", toLang: "zh-CN" },
+      { text: "House cleaning", toLang: "zh-CN" },
+    ]);
+    expect(translator.maxInFlight).toBe(1);
   });
 });
 
