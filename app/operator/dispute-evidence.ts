@@ -277,6 +277,11 @@ export interface DisputeEvidence {
    * 打在它身上（#2174）。Assignment 读出时已带上，不为此再查一次。
    */
   requesterId: string;
+  /**
+   * 这单的 Worker：页头头像（#2522）按它查当前通过的核验自拍、名字并进
+   * 同一次批量取名。Assignment 读出时已带上，不为此再查一次。
+   */
+  workerId: string;
   ruling: DisputeRulingView;
   evidence?: EvidenceView;
   rejections: RejectionView[];
@@ -353,6 +358,7 @@ export async function loadDisputeEvidence(
     title: titles.get(assignment.jobId) ?? assignment.jobId,
     status: assignment.status,
     requesterId: assignment.requesterId,
+    workerId: assignment.workerId,
     ruling: rulingView(record, assignment.status),
     splitBase:
       job === undefined

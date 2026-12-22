@@ -15,6 +15,7 @@ import {
   buttonTagsByName,
   headingTagsByName,
   linkHrefsByName,
+  imgSrcsByName,
 } from "../test/markup";
 
 /** 退款卡下发数据（#1875）：每行按网关结果拆 Refunded / Refund
@@ -138,6 +139,8 @@ const DETAIL_BASE = {
   // workerMark 是当前标记（互斥，后写覆盖），未标记是 null。
   canMarkWorker: false,
   workerMark: null as "favorite" | "block" | null,
+  // #2522 loader 新增：可见窗口内且有通过的核验时是 /photos/<ref>。
+  workerAvatarSrc: null as string | null,
   // 页面过期防护：本单 Assignment 条数，标记表单原样带回。
   markWorkerSeq: 1,
   // #602 loader 新增：Variation 展示数据（没有 Variation 时全为空；
@@ -4259,6 +4262,36 @@ describe("/requester/jobs/:jobId 渲染：Worker 标记卡（#739，en）", () =
       "This worker can no longer be marked here. Refresh to see the latest status.",
     );
     expect(html).not.toContain("can&#x27;t be changed or cancelled here");
+  });
+});
+
+describe("/requester/jobs/:jobId 渲染：Worker 头像（#2522）", () => {
+  const GRABBED: DetailData = {
+    ...DETAIL,
+    status: "grabbed",
+    canEdit: false,
+    canMarkWorker: true,
+  };
+  const SRC = "/photos/6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b";
+
+  it.each([
+    ["en", "Worker profile photo", "This worker"],
+    ["zh-CN", "工人头像", "这位工人"],
+  ] as const)(
+    "%s：workerAvatarSrc 有值时 Worker 卡里有头像 img，src 就是下发的地址",
+    (lang, alt, title) => {
+      const html = renderDetail({ ...GRABBED, workerAvatarSrc: SRC }, lang);
+
+      expect(headingTagsByName(html, 2, title)).toHaveLength(1);
+      expect(imgSrcsByName(html, alt)).toEqual([SRC]);
+    },
+  );
+
+  it("workerAvatarSrc 为 null：Worker 卡仍在，但没有头像 img", () => {
+    const html = renderDetail({ ...GRABBED, workerAvatarSrc: null });
+
+    expect(headingTagsByName(html, 2, "This worker")).toHaveLength(1);
+    expect(imgSrcsByName(html, "Worker profile photo")).toEqual([]);
   });
 });
 
