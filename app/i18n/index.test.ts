@@ -580,7 +580,7 @@ describe("No-show 通知文案（#2611）", () => {
       "你在工单「{title}」上被判定 No-show，Reliability 扣 {points} 分。",
     );
     expect(t("zh-CN", "notifications.event.assignmentNoShow")).toBe(
-      "工人未按时到场工单「{title}」，请到工单详情处理。",
+      "工单「{title}」的工人未按时到场，请到工单详情处理。",
     );
   });
 });

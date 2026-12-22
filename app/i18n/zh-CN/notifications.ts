@@ -47,7 +47,7 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   // No-show 的两条通知（#2611）。No-show、Reliability 照 GLOSSARY 保留英文，
   // Worker 照译名表写「工人」；{points} 由渲染时替换。
   "notifications.event.assignmentNoShowWorker": "你在工单「{title}」上被判定 No-show，Reliability 扣 {points} 分。",
-  "notifications.event.assignmentNoShow": "工人未按时到场工单「{title}」，请到工单详情处理。",
+  "notifications.event.assignmentNoShow": "工单「{title}」的工人未按时到场，请到工单详情处理。",
   // 自动抢单的两个事件（#1951，#1114 拆 3/9）。术语照译名表：Auto-Grab
   // Rule、Reliability 保留英文，Grab → 抢单。autoGrabbed 插 Job 标题；
   // autoGrabPaused 不带业务数据、不写具体的 Reliability 分数（最后一句
