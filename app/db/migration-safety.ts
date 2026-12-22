@@ -72,7 +72,8 @@ const FORBIDDEN: ReadonlyArray<[string, RegExp]> = [
  *   disputes_verdict_kind_check，同名 ADD 六个取值的超集（#2559 新增
  *   No-show 裁定 noShowOverturned / noShowUpheld，已有四种不动）。改
  *   CHECK 必须先 DROP 同名约束再 ADD（PostgreSQL 不支持直接改 CHECK 的
- *   取值），同一迁移里两条语句相邻、放在一个事务里执行，中途不会出现
+ *   取值），两条语句在同一迁移里、放在一个事务里执行（DROP 在 ADD 之
+ *   前，中间隔着 drizzle 生成的加列 / 建索引语句），提交前不会出现
  *   无约束窗口；只新增取值、不改已有行，已有行的 verdict 都在旧集合里、
  *   仍在超集内，不会迁移失败。
  */
