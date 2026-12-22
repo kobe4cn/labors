@@ -6,7 +6,7 @@
 import enOperatorDisputes from "../en/operator-disputes";
 
 const zhCN: Record<keyof typeof enOperatorDisputes, string> = {
-  "operator.disputes.metaTitle": "Dispute · Labors",
+  "operator.disputes.metaTitle": "Dispute · Worko",
   "operator.disputes.title": "Dispute",
   "operator.disputes.description":
     "等待运营裁决的工单、返工还没走完的工单，以及未结案的质保期 Dispute。",

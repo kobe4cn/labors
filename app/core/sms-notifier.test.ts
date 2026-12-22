@@ -17,15 +17,15 @@ import type { SmsSender, WorkerProfile } from "./ports";
 import { SmsNotifier } from "./sms-notifier";
 
 // 固定文案的预期值：不带链接，不含 Job 标题、打回原因、地址、电话（#16 / #1178）。
-const EN = "A new job is available to grab. Open Labors to check details.";
-const ZH_CN = "有新的工单可以抢啦，打开 Labors 查看详情。";
+const EN = "A new job is available to grab. Open Worko to check details.";
+const ZH_CN = "有新的工单可以抢啦，打开 Worko 查看详情。";
 const EVIDENCE_REJECTED_EN =
-  "Your completion evidence was rejected. Open Labors to check details.";
-const EVIDENCE_REJECTED_ZH_CN = "你提交的完工凭证已被打回，打开 Labors 查看详情。";
+  "Your completion evidence was rejected. Open Worko to check details.";
+const EVIDENCE_REJECTED_ZH_CN = "你提交的完工凭证已被打回，打开 Worko 查看详情。";
 const AUTO_GRABBED_EN =
-  "Your Auto-Grab Rule grabbed a job for you. Open Labors to check details.";
+  "Your Auto-Grab Rule grabbed a job for you. Open Worko to check details.";
 const AUTO_GRABBED_ZH_CN =
-  "你的 Auto-Grab Rule 已为你抢到工单，打开 Labors 查看详情。";
+  "你的 Auto-Grab Rule 已为你抢到工单，打开 Worko 查看详情。";
 
 // 2026-12-08T08:00:00Z = Pacific/Auckland 21:00（夏令时 UTC+13，照 new-job-push.test.ts）。
 const NOW = new Date("2026-12-08T08:00:00.000Z");

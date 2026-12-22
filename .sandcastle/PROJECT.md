@@ -2,7 +2,7 @@
 
 ## 概况
 
-Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口价的 Job，Worker 按价 Grab 并完成，平台托管资金、按阶段打款。领域术语以根目录 `GLOSSARY.md` 为准。
+Worko：面向新西兰市场的劳务撮合平台。Requester 发布带一口价的 Job，Worker 按价 Grab 并完成，平台托管资金、按阶段打款。领域术语以根目录 `GLOSSARY.md` 为准。
 
 代码已走出 create-react-router 模板阶段，现有能力：
 

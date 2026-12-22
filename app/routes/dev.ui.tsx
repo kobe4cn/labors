@@ -94,7 +94,7 @@ export async function loader({ request }: Route.LoaderArgs) {
 
 export function meta({ loaderData }: Route.MetaArgs) {
   return [
-    { title: `${t(loaderData?.lang ?? "en", "common.devUi.title")} · Labors` },
+    { title: `${t(loaderData?.lang ?? "en", "common.devUi.title")} · Worko` },
   ];
 }
 

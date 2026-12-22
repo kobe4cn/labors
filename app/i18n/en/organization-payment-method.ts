@@ -2,7 +2,7 @@
 // (organizationPaymentMethod.*).
 // Key sets across languages are kept identical via Record<MessageKey, string>.
 export default {
-  "organizationPaymentMethod.metaTitle": "Payment method · Labors",
+  "organizationPaymentMethod.metaTitle": "Payment method · Worko",
   "organizationPaymentMethod.title": "Payment method",
   "organizationPaymentMethod.description":
     "Saved payment method for this Organization.",

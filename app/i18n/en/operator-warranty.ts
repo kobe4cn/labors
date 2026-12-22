@@ -12,7 +12,7 @@
 // names Job / Assignment statuses, where open / accepted mean something else.
 export default {
   "common.nav.operator.warranty": "Warranty claims",
-  "operator.warranty.metaTitle": "Warranty claims · Labors",
+  "operator.warranty.metaTitle": "Warranty claims · Worko",
   // Queue list page: read-only.
   "operator.warranty.title": "Warranty claims",
   "operator.warranty.description":
@@ -27,7 +27,7 @@ export default {
   "operator.warranty.claimStatus.timedOut": "Timed out",
   "operator.warranty.claimStatus.reassigned": "Reassigned",
   // Detail page: the claim and its latest reassigned repair.
-  "operator.warranty.detail.metaTitle": "Warranty claim · Labors",
+  "operator.warranty.detail.metaTitle": "Warranty claim · Worko",
   "operator.warranty.detail.title": "Warranty claim",
   "operator.warranty.detail.back": "Back to warranty claims",
   "operator.warranty.detail.claim": "Claim",
@@ -75,7 +75,7 @@ export default {
   "operator.warranty.form.error.invalid_intent":
     "The form wasn't submitted correctly. Refresh the page and try again.",
   // Warranty-dispute evidence page (#2025): read-only, keyed by claimId.
-  "operator.warranty.dispute.metaTitle": "Warranty dispute · Labors",
+  "operator.warranty.dispute.metaTitle": "Warranty dispute · Worko",
   "operator.warranty.dispute.title": "Warranty dispute",
   "operator.warranty.dispute.description": "Claim description",
   "operator.warranty.dispute.worker": "Original Worker",

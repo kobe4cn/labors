@@ -315,7 +315,7 @@ describe("批次明细页：表格", () => {
     expect(html).toContain("Payout batch P3");
   });
 
-  it("每行按 loader 下发值显示行号、户名、完整账号、金额、Labors、Payout、P<seq>-<行号>、状态", () => {
+  it("每行按 loader 下发值显示行号、户名、完整账号、金额、Worko、Payout、P<seq>-<行号>、状态", () => {
     const html = renderBatch(WITH_LINES);
 
     // 先断言行数，再比单元格：行漏渲染时下面的比对会变红。
@@ -328,7 +328,7 @@ describe("批次明细页：表格", () => {
         "Demo Worker",
         "12-3456-0000000-001",
         "NZ$123.45",
-        "Labors",
+        "Worko",
         "Payout",
         "P3-1",
         "Pending transfer",
@@ -339,7 +339,7 @@ describe("批次明细页：表格", () => {
         "Li, Ming",
         "12-3456-0000002-000",
         "NZ$55.00",
-        "Labors",
+        "Worko",
         "Payout",
         "P3-2",
         "Transferred",

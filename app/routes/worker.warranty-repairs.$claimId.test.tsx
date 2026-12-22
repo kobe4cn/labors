@@ -1051,7 +1051,7 @@ describe("action 出错后回到页面", () => {
 
 /** 本页的字典键与中英文案（含 #1594 要用的两个列表键），全部钉住。 */
 const PINNED_TEXTS: ReadonlyArray<readonly [string, string, string]> = [
-  ["worker.warrantyRepair.metaTitle", "Warranty repair · Labors", "返修单 · Labors"],
+  ["worker.warrantyRepair.metaTitle", "Warranty repair · Worko", "返修单 · Worko"],
   ["worker.warrantyRepair.title", "Warranty repair", "返修单"],
   ["worker.warrantyRepair.job", "Job", "工单"],
   ["worker.warrantyRepair.suburb", "Suburb", "所在城区"],
@@ -1128,7 +1128,7 @@ describe("文案与说明翻译（验收标准 3）", () => {
       description: DESCRIPTION,
     });
     expect(meta({ loaderData: body })).toEqual([
-      { title: "Warranty repair · Labors" },
+      { title: "Warranty repair · Worko" },
     ]);
 
     const html = await renderPage(Page, body);
@@ -1171,7 +1171,7 @@ describe("文案与说明翻译（验收标准 3）", () => {
       description: DESCRIPTION,
       translated: `[zh-CN] ${DESCRIPTION}`,
     });
-    expect(meta({ loaderData: body })).toEqual([{ title: "返修单 · Labors" }]);
+    expect(meta({ loaderData: body })).toEqual([{ title: "返修单 · Worko" }]);
 
     const html = await renderPage(Page, body);
     for (const text of [

@@ -13,7 +13,7 @@ import enOperatorWarranty from "../en/operator-warranty";
 
 const zhCN: Record<keyof typeof enOperatorWarranty, string> = {
   "common.nav.operator.warranty": "质保",
-  "operator.warranty.metaTitle": "返修申请 · Labors",
+  "operator.warranty.metaTitle": "返修申请 · Worko",
   "operator.warranty.title": "返修申请",
   "operator.warranty.description":
     "等待运营处理的质保返修请求：原工人拒绝、超时未响应，或已另派工人返修。",
@@ -26,7 +26,7 @@ const zhCN: Record<keyof typeof enOperatorWarranty, string> = {
   "operator.warranty.claimStatus.refused": "已拒绝",
   "operator.warranty.claimStatus.timedOut": "超时",
   "operator.warranty.claimStatus.reassigned": "已另派",
-  "operator.warranty.detail.metaTitle": "返修申请 · Labors",
+  "operator.warranty.detail.metaTitle": "返修申请 · Worko",
   "operator.warranty.detail.title": "返修申请",
   "operator.warranty.detail.back": "返回返修申请队列",
   "operator.warranty.detail.claim": "申请",
@@ -74,7 +74,7 @@ const zhCN: Record<keyof typeof enOperatorWarranty, string> = {
   "operator.warranty.form.error.invalid_intent":
     "表单提交不正确，请刷新页面后重试。",
   // 质保期 Dispute 证据页（#2025）：只读，以 claimId 为键。
-  "operator.warranty.dispute.metaTitle": "质保期 Dispute · Labors",
+  "operator.warranty.dispute.metaTitle": "质保期 Dispute · Worko",
   "operator.warranty.dispute.title": "质保期 Dispute",
   "operator.warranty.dispute.description": "返修申请说明",
   "operator.warranty.dispute.worker": "原工人",

@@ -1,5 +1,5 @@
 // Requester 应用外壳（MASTER.md 第 6 节，PC + 手机响应式）：
-// md: 以上是 64px 顶栏（Labors 标识、导航、常驻 primary「发布工单」、用户菜单），
+// md: 以上是 64px 顶栏（Worko 标识、导航、常驻 primary「发布工单」、用户菜单），
 // 用户菜单之后可带「退出登录」（传 signOutLabel 才有，#1526）；
 // md: 以下隐藏顶栏导航、显示底部 4 项标签栏；内容区最大 1200px 居中。
 // layout="mobile" 强制只渲染手机布局——展示页的窄预览框宽度触发不了 md: 断点，
@@ -85,7 +85,7 @@ export function RequesterShell({
           <span className="flex h-7 w-7 items-center justify-center rounded-control bg-primary text-sm text-on-primary">
             {BRAND_INITIAL}
           </span>
-          Labors
+          Worko
         </span>
         {!forceMobile && (
           <nav

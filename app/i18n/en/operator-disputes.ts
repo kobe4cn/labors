@@ -2,7 +2,7 @@
 // (operator.disputes.*). Key sets across languages are kept identical via
 // Record<keyof typeof en, string>. Status names reuse common.status.*.
 export default {
-  "operator.disputes.metaTitle": "Disputes · Labors",
+  "operator.disputes.metaTitle": "Disputes · Worko",
   // Operator disputes list page (#1210, dispute 7a/10): read-only. Since
   // #2027 both phases live here: acceptance-stage rows and open
   // warranty-period disputes, told apart by the Stage column.

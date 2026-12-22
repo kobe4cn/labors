@@ -52,7 +52,7 @@ describe("/login 渲染", () => {
 
     expect(html).toContain("Choose your role");
     expect(html.indexOf("Choose your role")).toBeLessThan(
-      html.indexOf("This number is new to Labors"),
+      html.indexOf("This number is new to Worko"),
     );
   });
 

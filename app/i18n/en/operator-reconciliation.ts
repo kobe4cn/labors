@@ -5,7 +5,7 @@
 // only: the page shows what each group means to finance, not the ledger
 // account ids.
 export default {
-  "operator.reconciliation.metaTitle": "Reconciliation · Labors",
+  "operator.reconciliation.metaTitle": "Reconciliation · Worko",
   "operator.reconciliation.title": "Reconciliation",
   "operator.reconciliation.description":
     "Ledger balances checked against payout batch lines and Recovery items. A group that does not add up is flagged in red.",

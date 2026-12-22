@@ -5,12 +5,12 @@
 // (#1718: footer + login step) are already included so #1718 does not have to
 // touch these files again.
 export default {
-  "legal.privacy.metaTitle": "Privacy Policy · Labors",
+  "legal.privacy.metaTitle": "Privacy Policy · Worko",
   "legal.privacy.metaDescription":
-    "How Labors collects, uses and protects your personal information.",
-  "legal.terms.metaTitle": "Terms of Service · Labors",
+    "How Worko collects, uses and protects your personal information.",
+  "legal.terms.metaTitle": "Terms of Service · Worko",
   "legal.terms.metaDescription":
-    "The terms that apply when you use Labors to post or grab jobs.",
+    "The terms that apply when you use Worko to post or grab jobs.",
   "legal.updated": "Last updated",
   "legal.draftBanner.title": "Awaiting final legal review",
   "legal.draftBanner.body":

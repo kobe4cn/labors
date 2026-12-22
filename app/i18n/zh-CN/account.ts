@@ -3,7 +3,7 @@
 import enAccount from "../en/account";
 
 const zhCN: Record<keyof typeof enAccount, string> = {
-  "account.metaTitle": "账号 · Labors",
+  "account.metaTitle": "账号 · Worko",
   "account.title": "账号",
   "account.description": "姓名选填，只有本人和运营人员可以看到。",
   "account.name.label": "姓名",

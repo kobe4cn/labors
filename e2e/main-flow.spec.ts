@@ -563,7 +563,7 @@ test.describe.serial("主链路", () => {
     const page = requesterPage!;
     await page.goto("/");
     await expect(page.getByRole("heading", { level: 1 })).toHaveText(
-      "Welcome to Labors",
+      "Welcome to Worko",
     );
     await expect(
       page.getByRole("link", { name: "Log in" }),
@@ -597,7 +597,7 @@ test.describe.serial("主链路", () => {
     await expect(zhSelect).toHaveValue("zh-CN");
     await expect(zhSelect).toHaveAttribute("aria-label", "语言");
     await expect(page.getByRole("heading", { level: 1 })).toHaveText(
-      "欢迎使用 Labors",
+      "欢迎使用 Worko",
     );
     // 键盘可操作：从页首按 Tab 第一个落到语言下拉，全局 :focus-visible 的
     // 焦点环（实线 outline）可见。
@@ -612,7 +612,7 @@ test.describe.serial("主链路", () => {
 
     await switchLang(page, "en", "/");
     await expect(page.getByRole("heading", { level: 1 })).toHaveText(
-      "Welcome to Labors",
+      "Welcome to Worko",
     );
   });
 
@@ -702,7 +702,7 @@ test.describe.serial("主链路", () => {
 
     await switchLang(page, "en", "/");
     await expect(page.getByRole("heading", { level: 1 })).toHaveText(
-      "Welcome to Labors",
+      "Welcome to Worko",
     );
   });
 
@@ -4117,7 +4117,7 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("heading", { name: "Pay the top-up" }),
     ).toBeVisible();
-    await expect(page).toHaveTitle("Pay the top-up · Labors");
+    await expect(page).toHaveTitle("Pay the top-up · Worko");
     await expect(
       page.getByText("Top-up amount", { exact: true }).locator(".."),
     ).toContainText("NZ$30.00");
@@ -7303,13 +7303,13 @@ test.describe.serial("主链路", () => {
     // #2317（票面 Browser check）：标签页标题与 h1 同一用词；zh-CN 下 h1 /
     // 标题是「收藏与拉黑」。走真实 /lang action 切语言，断言完切回英文，
     // 不把语言偏好漏给后面的步骤。
-    await expect(page).toHaveTitle("Favorites & blocks · Labors");
+    await expect(page).toHaveTitle("Favorites & blocks · Worko");
     await switchLang(page, "zh-CN", "/requester/workers");
     try {
       await expect(
         page.getByRole("heading", { level: 1, name: "收藏与拉黑" }),
       ).toBeVisible();
-      await expect(page).toHaveTitle("收藏与拉黑 · Labors");
+      await expect(page).toHaveTitle("收藏与拉黑 · Worko");
     } finally {
       await switchLang(page, "en", "/requester/workers");
     }
@@ -7850,7 +7850,7 @@ test.describe.serial("主链路", () => {
     await page.goto("/worker/jobs");
     // 先确认列表页本身渲染成功（loader 正常时才有这个 title），否定断言
     // 才不会在报错页上空过。
-    await expect(page).toHaveTitle("Jobs · Labors");
+    await expect(page).toHaveTitle("Jobs · Worko");
     const card = page.locator(`a[href="/worker/jobs/${job.id}"]`);
     await expect(card).toHaveCount(0);
   });
@@ -13602,7 +13602,7 @@ test.describe.serial("主链路", () => {
     await expect(drawer).toBeHidden();
 
     // 明细页按元素断言：九列表头齐全（#1441 起末列是「转账登记」）；worker-1
-    // 一行前八格依次是行号、建批时的户名快照、完整账号、实付、Labors /
+    // 一行前八格依次是行号、建批时的户名快照、完整账号、实付、Worko /
     // Payout / P<seq>-1、「待转账」；表下合计 = 批次行之和。
     await expect(page.locator("h1")).toHaveText(`Payout batch P${payout.seq}`);
     const batchTables = page.getByRole("table");
@@ -13627,7 +13627,7 @@ test.describe.serial("主链路", () => {
       "Worker 1",
       "12-3456-0000001-000",
       "NZ$107.66",
-      "Labors",
+      "Worko",
       "Payout",
       `P${payout.seq}-1`,
       "Pending transfer",
@@ -13712,7 +13712,7 @@ test.describe.serial("主链路", () => {
           line.accountName,
           line.accountNumber,
           `${Math.trunc(line.amount / 100)}.${String(line.amount % 100).padStart(2, "0")}`,
-          "Labors",
+          "Worko",
           "Payout",
           `P${payout.seq}-${line.lineNo}`,
         ].join(","),

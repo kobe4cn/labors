@@ -3,7 +3,7 @@
 // kept identical via Record<keyof typeof en, string> in the zh-CN file.
 export default {
   "operator.refundRegistration.metaTitle":
-    "External refund registration · Labors",
+    "External refund registration · Worko",
   "operator.refundRegistration.title": "External refund registration",
   "operator.refundRegistration.description":
     "Ledger refund entries of this job that are not fully registered yet. Register each refund by its Stripe refund id; an entry leaves the list once its whole amount is registered.",

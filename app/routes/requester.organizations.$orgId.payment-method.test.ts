@@ -546,13 +546,13 @@ describe("/requester/organizations/:orgId/payment-method：掩码数据与页面
       }) as unknown as Route.MetaArgs;
 
     expect(meta(metaArgs({ lang: "zh-CN", paymentMethod: null, publishableKey: undefined }))).toEqual([
-      { title: "付款方式 · Labors" },
+      { title: "付款方式 · Worko" },
     ]);
     expect(meta(metaArgs({ lang: "en", paymentMethod: null, publishableKey: undefined }))).toEqual([
-      { title: "Payment method · Labors" },
+      { title: "Payment method · Worko" },
     ]);
     expect(meta(metaArgs(undefined))).toEqual([
-      { title: "Payment method · Labors" },
+      { title: "Payment method · Worko" },
     ]);
   });
 });

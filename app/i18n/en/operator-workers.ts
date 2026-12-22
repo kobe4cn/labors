@@ -8,7 +8,7 @@
 // across languages are kept identical via Record<keyof typeof en, string>.
 export default {
   // List page (#2013): read-only table of every worker.
-  "operator.workers.metaTitle": "Workers · Labors",
+  "operator.workers.metaTitle": "Workers · Worko",
   "operator.workers.title": "Workers",
   "operator.workers.description":
     "Every worker on the platform with their current ban status.",
@@ -42,7 +42,7 @@ export default {
   "operator.workers.form.error.not_banned":
     "This worker is not currently banned.",
   // Ban history detail page (#2015): events in order, one row each.
-  "operator.workers.detail.metaTitle": "Ban history · Labors",
+  "operator.workers.detail.metaTitle": "Ban history · Worko",
   "operator.workers.detail.title": "Ban history",
   "operator.workers.detail.back": "Back to workers",
   "operator.workers.detail.column.action": "Action",

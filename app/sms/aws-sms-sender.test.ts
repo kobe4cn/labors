@@ -29,14 +29,14 @@ describe("AwsSmsSender", () => {
 
     await sender.sendSms(
       "+64211234567",
-      "Your Labors verification code is 123456",
+      "Your Worko verification code is 123456",
     );
 
     expect(client.commands).toHaveLength(1);
     expect(client.commands[0]).toBeInstanceOf(SendTextMessageCommand);
     expect(client.commands[0]!.input).toEqual({
       DestinationPhoneNumber: "+64211234567",
-      MessageBody: "Your Labors verification code is 123456",
+      MessageBody: "Your Worko verification code is 123456",
       OriginationIdentity: "pool-076d",
       MessageType: "TRANSACTIONAL",
     });
@@ -79,7 +79,7 @@ describe("AwsSmsSender", () => {
 
   it("SDK 抛错时抛 SmsSendError：只带 name 和 httpStatusCode，不含手机号和短信内容", async () => {
     const phone = "+64211234567";
-    const message = "Your Labors verification code is 123456";
+    const message = "Your Worko verification code is 123456";
     // SDK 的错误 message 可能回显请求参数：故意把手机号和内容放进去，
     // 断言包装后不会带出来（handleError 会原样打印错误的 message）。
     const sdkError = Object.assign(
@@ -113,7 +113,7 @@ describe("AwsSmsSender", () => {
   // 不含号码和内容，可以进日志——否则配置类故障只能人工复现。
   it("SDK 错误带合法 Reason：SmsSendError 的 message 和 reason 字段都带上它", async () => {
     const phone = "+64211234567";
-    const message = "Your Labors verification code is 123456";
+    const message = "Your Worko verification code is 123456";
     const sdkError = Object.assign(
       new Error(`ConflictException: ${phone} ${message}`),
       {
@@ -144,7 +144,7 @@ describe("AwsSmsSender", () => {
 
   it("SDK 错误带 Reason 但没有 HTTP 状态码：message 只带 Reason", async () => {
     const phone = "+64211234567";
-    const message = "Your Labors verification code is 123456";
+    const message = "Your Worko verification code is 123456";
     const sdkError = Object.assign(new Error(`e: ${phone} ${message}`), {
       Reason: "MONTHLY_SPEND_LIMIT_REACHED_FOR_TEXT",
     });
@@ -179,7 +179,7 @@ describe("AwsSmsSender", () => {
     "SDK 错误的 Reason 不合法（%s）：丢弃，message 与没有 Reason 时一致",
     async (_label, reason) => {
       const phone = "+64211234567";
-      const message = "Your Labors verification code is 123456";
+      const message = "Your Worko verification code is 123456";
       const sdkError = Object.assign(
         new Error(`ConflictException: ${phone} ${message}`),
         { $metadata: { httpStatusCode: 409 }, Reason: reason },

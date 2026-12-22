@@ -6,7 +6,7 @@
 import enRequesterWorkers from "../en/requester-workers";
 
 const zhCN: Record<keyof typeof enRequesterWorkers, string> = {
-  "requester.workers.metaTitle": "收藏与拉黑 · Labors",
+  "requester.workers.metaTitle": "收藏与拉黑 · Worko",
   "requester.workers.title": "收藏与拉黑",
   "requester.workers.description":
     "你标记过的工人，按他们给你做过的最近一张工单列出。",

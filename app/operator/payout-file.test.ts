@@ -82,7 +82,7 @@ describe("payoutReference", () => {
     expect(payoutReference(3, 1)).toBe("P3-1");
     expect(payoutReference(12, 7)).toBe("P12-7");
     // 常量本身也都在 12 字符以内
-    expect(PAYOUT_PARTICULARS).toBe("Labors");
+    expect(PAYOUT_PARTICULARS).toBe("Worko");
     expect(PAYOUT_CODE).toBe("Payout");
     expect(PAYOUT_PARTICULARS.length).toBeLessThanOrEqual(12);
     expect(PAYOUT_CODE.length).toBeLessThanOrEqual(12);
@@ -177,7 +177,7 @@ describe("buildPayoutCsv", () => {
     expect(rows.map((row) => row[2])).toEqual(["0.00", "0.05", "123.45", "1000.00"]);
   });
 
-  it("行数和内容与批次行逐一对应：户名、完整账号、Labors、Payout、P<seq>-<行号>", () => {
+  it("行数和内容与批次行逐一对应：户名、完整账号、Worko、Payout、P<seq>-<行号>", () => {
     const csv = buildPayoutCsv({ seq: 7 }, LINES);
     const [header, ...rows] = parseCsv(csv);
     expect(header).toEqual([
@@ -189,8 +189,8 @@ describe("buildPayoutCsv", () => {
       "Reference",
     ]);
     expect(rows).toEqual([
-      ["Demo Worker", "12-3456-0000000-001", "123.45", "Labors", "Payout", "P7-1"],
-      ["Worker 2", "12-3456-0000002-000", "5.00", "Labors", "Payout", "P7-2"],
+      ["Demo Worker", "12-3456-0000000-001", "123.45", "Worko", "Payout", "P7-1"],
+      ["Worker 2", "12-3456-0000002-000", "5.00", "Worko", "Payout", "P7-2"],
     ]);
   });
 

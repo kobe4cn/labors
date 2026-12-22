@@ -9,7 +9,7 @@ import enOperatorWorkers from "../en/operator-workers";
 
 const zhCN: Record<keyof typeof enOperatorWorkers, string> = {
   // 列表页（#2013）：全部 Worker 的只读表格。
-  "operator.workers.metaTitle": "工人 · Labors",
+  "operator.workers.metaTitle": "工人 · Worko",
   "operator.workers.title": "工人",
   "operator.workers.description": "平台上的全部工人及其当前 Ban 状态。",
   "operator.workers.column.worker": "工人",
@@ -40,7 +40,7 @@ const zhCN: Record<keyof typeof enOperatorWorkers, string> = {
   "operator.workers.form.error.already_banned": "该工人已被 Ban。",
   "operator.workers.form.error.not_banned": "该工人当前未被 Ban。",
   // Ban 历史详情页（#2015）：按发生顺序，一条一行。
-  "operator.workers.detail.metaTitle": "Ban 历史 · Labors",
+  "operator.workers.detail.metaTitle": "Ban 历史 · Worko",
   "operator.workers.detail.title": "Ban 历史",
   "operator.workers.detail.back": "返回列表",
   "operator.workers.detail.column.action": "动作",

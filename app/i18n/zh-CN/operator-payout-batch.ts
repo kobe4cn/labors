@@ -6,7 +6,7 @@
 import enOperatorPayoutBatch from "../en/operator-payout-batch";
 
 const zhCN: Record<keyof typeof enOperatorPayoutBatch, string> = {
-  "operator.payoutBatch.metaTitle": "打款批次 · Labors",
+  "operator.payoutBatch.metaTitle": "打款批次 · Worko",
   "operator.payoutBatch.title": "打款批次",
   "operator.payoutBatch.description":
     "按行转账到表内账号（建批时记录的快照），或下载 CSV 上传网银做批量付款。",

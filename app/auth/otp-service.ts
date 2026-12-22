@@ -76,7 +76,7 @@ export function createOtpService(deps: {
     if (!saved) {
       return { ok: false, reason: "too_soon" };
     }
-    await sms.sendSms(phone, `Your Labors verification code is ${code}`);
+    await sms.sendSms(phone, `Your Worko verification code is ${code}`);
     return { ok: true };
   }
 

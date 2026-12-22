@@ -311,7 +311,7 @@ describe("对账页：四组三列", () => {
     expect(
       meta({ loaderData: { lang: "en" } } as Parameters<typeof meta>[0])[0]
         .title,
-    ).toBe("Reconciliation · Labors");
+    ).toBe("Reconciliation · Worko");
     expect(html).toContain("<h1 class=\"text-2xl font-semibold\">Reconciliation</h1>");
   });
 });
