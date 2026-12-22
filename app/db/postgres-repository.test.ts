@@ -12003,6 +12003,217 @@ describePg("PostgresIdentityVerificationStore（#2530）", () => {
       query.mockRestore();
     }
   });
+
+  // 证件照保留规则的跨表口径（#2524）：「最后一次活动」与「未结案件」
+  // 涉及 assignments / disputes / warranty_claims / warranty_disputes /
+  // warranty_repairs 五张表，InMemory 实现拿不到，只在 PG 用例覆盖。
+  // 审核时间固定为 seedVerification 写的 2026-12-11T09:00Z：满 12 个月
+  // 的 cutoff 用 2030 年（一切更早的时间都到期）。
+  const FAR_CUTOFF = new Date("2030-01-01T00:00:00.000Z");
+
+  /** 直接插一条 Assignment（造「最后一次活动」与 Dispute / Claim 外键用）。 */
+  async function seedAssignment(
+    id: string,
+    workerId: string,
+    status: string,
+    times: { acceptedAt?: Date; disputedAt?: Date; abandonedAt?: Date } = {},
+  ): Promise<void> {
+    await pool.query(
+      `INSERT INTO assignments
+         (id, job_id, worker_id, requester_id, status, grabbed_at, accepted_at, disputed_at, abandoned_at, variations)
+       VALUES ($1, $2, $3, 'requester-1', $4, $5, $6, $7, $8, '[]'::jsonb)`,
+      [
+        id,
+        `job-${id}`,
+        workerId,
+        status,
+        new Date("2026-02-01T00:00:00.000Z"),
+        times.acceptedAt ?? null,
+        times.disputedAt ?? null,
+        times.abandonedAt ?? null,
+      ],
+    );
+  }
+
+  /** 插一张指定状态的 Warranty Claim（assignment 外键要 Assignment 行）。 */
+  async function seedWarrantyClaim(
+    id: string,
+    assignmentId: string,
+    workerId: string,
+    status: string,
+    closedAt?: Date,
+  ): Promise<void> {
+    await pool.query(
+      `INSERT INTO warranty_claims
+         (id, assignment_id, job_id, requester_id, worker_id, description, status, raised_at, closed_at)
+       VALUES ($1, $2, $3, 'requester-1', $4, '{"en":"fix it"}'::jsonb, $5, $6, $7)`,
+      [
+        id,
+        assignmentId,
+        `job-${assignmentId}`,
+        workerId,
+        status,
+        new Date("2026-03-02T00:00:00.000Z"),
+        closedAt ?? null,
+      ],
+    );
+  }
+
+  it("只有审核时间的 Worker：cutoff ≥ 审核时间（恰好相等也算）进候选，差一天不进；按 workerId 升序、遵守 limit", async () => {
+    await seedContractWorkers();
+    await seedVerification("iv-1", "worker-2", true, "2030-06-30");
+    await seedVerification("iv-2", "worker-1", true, "2030-06-30");
+    await seedVerification("iv-3", "worker-3", true, "2030-06-30");
+    // cutoff 恰好等于审核时间（≤ 即到期，边界相等算满 12 个月）
+    expect(
+      await store.idPhotoPurgeDueWorkerIds(
+        new Date("2026-12-11T09:00:00.000Z"),
+        10,
+      ),
+    ).toEqual(["worker-1", "worker-2", "worker-3"]);
+    // 差一天：不进候选
+    expect(
+      await store.idPhotoPurgeDueWorkerIds(
+        new Date("2026-12-10T09:00:00.000Z"),
+        10,
+      ),
+    ).toEqual([]);
+    expect(
+      await store.idPhotoPurgeDueWorkerIds(
+        new Date("2026-12-11T09:00:00.000Z"),
+        2,
+      ),
+    ).toEqual(["worker-1", "worker-2"]);
+  });
+
+  it("Assignment 验收时间比审核时间晚：最后一次活动取最大值——cutoff 落在验收之前不删，越过验收之后删除", async () => {
+    await seedContractWorkers();
+    await seedVerification("iv-1", "worker-1", true, "2030-06-30");
+    // 验收时间 2027-01-10 比审核时间（2026-12-11）晚：最后一次活动取两者最大
+    await seedAssignment("a-1", "worker-1", "accepted", {
+      acceptedAt: new Date("2027-01-10T00:00:00.000Z"),
+    });
+    // cutoff 已过审核时间（审核满 12 个月）、还没到验收时间（最后一次
+    // 活动不满 12 个月）：不删
+    expect(
+      await store.idPhotoPurgeDueWorkerIds(
+        new Date("2027-01-09T00:00:00.000Z"),
+        10,
+      ),
+    ).toEqual([]);
+    // cutoff 到了验收时间（恰好相等）：删
+    expect(
+      await store.idPhotoPurgeDueWorkerIds(
+        new Date("2027-01-10T00:00:00.000Z"),
+        10,
+      ),
+    ).toEqual(["worker-1"]);
+  });
+
+  it("未结 Dispute 不删（没有 disputes 行与 resolved_at 为空都算未结）；结案满 12 个月后删除", async () => {
+    await seedContractWorkers();
+    await seedVerification("iv-1", "worker-1", true, "2030-06-30");
+    await seedAssignment("a-1", "worker-1", "disputed", {
+      disputedAt: new Date("2026-06-01T00:00:00.000Z"),
+    });
+    // disputed 但还没有 disputes 行：算未结，不删
+    expect(await store.idPhotoPurgeDueWorkerIds(FAR_CUTOFF, 10)).toEqual([]);
+    // disputes 行有了但没结案（resolved_at 为空）：不删
+    await pool.query(
+      `INSERT INTO disputes (assignment_id, job_id) VALUES ('a-1', 'job-a-1')`,
+    );
+    expect(await store.idPhotoPurgeDueWorkerIds(FAR_CUTOFF, 10)).toEqual([]);
+    // 结案：resolved_at 满 12 个月后进候选
+    await pool.query(
+      `UPDATE disputes SET resolved_at = $1 WHERE assignment_id = 'a-1'`,
+      [new Date("2026-01-01T00:00:00.000Z")],
+    );
+    expect(await store.idPhotoPurgeDueWorkerIds(FAR_CUTOFF, 10)).toEqual([
+      "worker-1",
+    ]);
+  });
+
+  it("未结 Warranty Claim（open）不删；closed 满 12 个月后删除", async () => {
+    await seedContractWorkers();
+    await seedVerification("iv-1", "worker-1", true, "2030-06-30");
+    await seedAssignment("a-1", "worker-1", "accepted", {
+      acceptedAt: new Date("2026-03-01T00:00:00.000Z"),
+    });
+    await seedWarrantyClaim("wc-1", "a-1", "worker-1", "open");
+    expect(await store.idPhotoPurgeDueWorkerIds(FAR_CUTOFF, 10)).toEqual([]);
+    await pool.query(
+      `UPDATE warranty_claims SET status = 'closed', closed_at = $1 WHERE id = 'wc-1'`,
+      [new Date("2026-04-01T00:00:00.000Z")],
+    );
+    expect(await store.idPhotoPurgeDueWorkerIds(FAR_CUTOFF, 10)).toEqual([
+      "worker-1",
+    ]);
+  });
+
+  it("未结质保期 Dispute（warranty_disputes.resolved_at 为空）不删；结案后删除", async () => {
+    await seedContractWorkers();
+    await seedVerification("iv-1", "worker-1", true, "2030-06-30");
+    await seedAssignment("a-1", "worker-1", "accepted", {
+      acceptedAt: new Date("2026-03-01T00:00:00.000Z"),
+    });
+    // Claim 本身已关（closed_at 满 12 个月），挡住它的是质保期 Dispute
+    await seedWarrantyClaim("wc-1", "a-1", "worker-1", "closed",
+      new Date("2025-06-01T00:00:00.000Z"));
+    await pool.query(
+      `INSERT INTO warranty_disputes (id, claim_id, assignment_id, job_id, raised_by, raised_at, statement)
+       VALUES ('wd-1', 'wc-1', 'a-1', 'job-a-1', 'requester-1', $1, '{"en":"bad repair"}'::jsonb)`,
+      [new Date("2025-06-02T00:00:00.000Z")],
+    );
+    expect(await store.idPhotoPurgeDueWorkerIds(FAR_CUTOFF, 10)).toEqual([]);
+    await pool.query(
+      `UPDATE warranty_disputes SET resolved_at = $1 WHERE id = 'wd-1'`,
+      [new Date("2025-07-01T00:00:00.000Z")],
+    );
+    expect(await store.idPhotoPurgeDueWorkerIds(FAR_CUTOFF, 10)).toEqual([
+      "worker-1",
+    ]);
+  });
+
+  it("另派返修单进行中（assigned / submitted）的 Worker 不删；completed 满 12 个月后删除", async () => {
+    await seedContractWorkers();
+    await seedVerification("iv-1", "worker-1", true, "2030-06-30");
+    await seedAssignment("a-1", "worker-1", "accepted", {
+      acceptedAt: new Date("2026-03-01T00:00:00.000Z"),
+    });
+    // Claim 已关（closed_at 满 12 个月），挡住它的是进行中的返修单
+    await seedWarrantyClaim("wc-1", "a-1", "worker-1", "closed",
+      new Date("2025-01-01T00:00:00.000Z"));
+    await pool.query(
+      `INSERT INTO warranty_repairs (id, claim_id, job_id, worker_id, fee, status, assigned_by, assigned_at)
+       VALUES ('wr-1', 'wc-1', 'job-a-1', 'worker-1', 5000, 'assigned', 'operator-1', $1)`,
+      [new Date("2025-02-01T00:00:00.000Z")],
+    );
+    expect(await store.idPhotoPurgeDueWorkerIds(FAR_CUTOFF, 10)).toEqual([]);
+    await pool.query(
+      `UPDATE warranty_repairs SET status = 'completed', completed_at = $1 WHERE id = 'wr-1'`,
+      [new Date("2025-03-01T00:00:00.000Z")],
+    );
+    expect(await store.idPhotoPurgeDueWorkerIds(FAR_CUTOFF, 10)).toEqual([
+      "worker-1",
+    ]);
+  });
+
+  it("idPhotoPurgeDueWorkerIds 查库次数是常数：候选一条 SQL，不随 Worker 数增长", async () => {
+    await seedContractWorkers();
+    await seedVerification("iv-1", "worker-1", true, "2030-06-30");
+    await seedVerification("iv-2", "worker-2", true, "2030-06-30");
+    await seedVerification("iv-3", "worker-3", true, "2030-06-30");
+    const query = vi.spyOn(pool, "query");
+    try {
+      expect(
+        await store.idPhotoPurgeDueWorkerIds(FAR_CUTOFF, 200),
+      ).toEqual(["worker-1", "worker-2", "worker-3"]);
+      // 候选一条 SQL；之后才对到期的 Worker 逐个查待删照片（每批最多 200）。
+      expect(query).toHaveBeenCalledTimes(1);
+    } finally {
+      query.mockRestore();
+    }
+  });
 });
 
 // #629：abandoned_at 存储与放宽后的唯一约束——每个 Job 至多一条
