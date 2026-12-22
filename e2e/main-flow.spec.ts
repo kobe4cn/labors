@@ -6217,9 +6217,10 @@ test.describe.serial("主链路", () => {
   // 列表 / 地图切换（#2574）：默认列表高亮、URL 不带 view；点「Map」进
   // ?view=map、卡片列表不渲染；刷新不丢；切排序保留 view、切视图保留
   // sort；点「List」回默认地址、卡片回来；zh-CN 下切换项是「列表」「地
-  // 图」。e2e 服务没配 LINZ_BASEMAPS_API_KEY 时是「Map unavailable」降级
-  // 提示、没有地图容器；本地 .env 配了 key 时（readBasemapKey 会读 .env）
-  // 改断言地图容器里恰好一个指向 LINZ 署名页的「CC BY 4.0」链接。本用
+  // 图」。e2e/run.ts 固定给 e2e 服务配了 LINZ_BASEMAPS_API_KEY（#2575），
+  // 所以这里实际走地图容器分支：断言容器里恰好一个指向 LINZ 署名页的
+  // 「CC BY 4.0」链接。没配 key 的「Map unavailable」降级分支在 e2e 里
+  // 不再走到，降级提示由 app/routes/worker.jobs.render.test.tsx 覆盖。本用
   // 例用一张单（空列表也显示切换条，#2575 起）。
   test("worker-1 可抢列表：列表 / 地图切换，URL 记住视图并与排序互相保留（#2574）", async () => {
     const job = await publishE2eJob("requester-1", "E2E map view toggle job");
@@ -6309,9 +6310,10 @@ test.describe.serial("主链路", () => {
   });
 
   // 地图本体（#2575 Browser check）：列表视图和其他页面不加载 leaflet，
-  // 切到地图后才加载。e2e 服务没配 LINZ_BASEMAPS_API_KEY（CI）时地图视
-  // 图是降级提示，同样不加载 leaflet；配了 key 时（本地 .env 或启动时带
-  // 环境变量）接着断言：Leaflet 容器、Mount Wellington 聚合点的数字等于
+  // 切到地图后才加载。e2e/run.ts 固定给 e2e 服务配了假 key
+  // LINZ_BASEMAPS_API_KEY=e2e-test-key（门槛和 CI 都走地图分支，不读
+  // .env），瓦片请求在本用例里用 page.route 挡掉、不连外网。接着断言：
+  // Leaflet 容器、Mount Wellington 聚合点的数字等于
   // 列表里该区域的单数、点开后弹出框里的卡片与列表同一份距离文案、半径
   // 按钮切换选中态、点弹出卡片进详情能看到抢单按钮。
   test("worker-1 可抢列表：地图按需加载 Leaflet、suburb 聚合点与弹出卡片（#2575）", async () => {
@@ -6326,6 +6328,9 @@ test.describe.serial("主链路", () => {
       }
     };
     page.on("request", onRequest);
+    // 底图瓦片（LINZ）一律挡掉：假 key 拿不到瓦片，也不依赖外网。
+    const blockTiles = (route: { abort(): Promise<void> }) => route.abort();
+    await page.route("https://basemaps.linz.govt.nz/**", blockTiles);
     try {
       // 其他页面与列表视图：不请求含 leaflet 的 chunk。
       await page.goto("/worker/me");
@@ -6355,16 +6360,9 @@ test.describe.serial("主链路", () => {
       await viewNav.getByRole("link", { name: "Map", exact: true }).click();
       await expect(page).toHaveURL(/\/worker\/jobs\?view=map$/);
       const frame = page.getByTestId("job-map");
-      const unavailable = page.getByTestId("job-map-unavailable");
-      await expect(frame.or(unavailable)).toHaveCount(1);
-      if ((await frame.count()) === 0) {
-        // 没配 key：降级提示，不加载 Leaflet。
-        await page.waitForLoadState("networkidle");
-        expect(leafletRequests).toEqual([]);
-        return;
-      }
+      await expect(page.getByTestId("job-map-unavailable")).toHaveCount(0);
 
-      // 配了 key：切到地图后才加载 Leaflet，容器与署名出现。
+      // 切到地图后才加载 Leaflet，容器与署名出现。
       await expect(frame.locator(".leaflet-container")).toBeVisible();
       // 生产构建里 Leaflet 打进懒加载的 job-map-view-*.js / .css（chunk
       // 名不含 leaflet），dev 下是 node_modules/.vite/deps/leaflet.js——
@@ -6439,6 +6437,7 @@ test.describe.serial("主链路", () => {
       ).toBeVisible();
     } finally {
       page.off("request", onRequest);
+      await page.unroute("https://basemaps.linz.govt.nz/**", blockTiles);
       if (originalViewport !== null) {
         await page.setViewportSize(originalViewport);
       }
