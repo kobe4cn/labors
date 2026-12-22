@@ -416,6 +416,8 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // Recovery 扣分（#1048）：拒绝返修 / 返修超时，原因照 warranty 的 cause。
   "worker.me.reliability.recoveryRefused": "拒绝返修",
   "worker.me.reliability.recoveryTimedOut": "返修超时",
+  // No-show（#2548）：中文正文也直接用 No-show（GLOSSARY），分数不写进文案。
+  "worker.me.reliability.noShow": "No-show",
   "worker.me.reliability.suspendedBefore": "暂停抢单至",
   "worker.me.reliability.low": "Reliability 过低，暂时不能抢单。",
   // 「我的 Credential」链接与提醒标记（#761）：标记在有记录处于提醒期或

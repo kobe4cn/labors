@@ -50,6 +50,7 @@ import {
 } from "./marketplace/expiry-reminder";
 import { ACCEPTANCE_REMINDER_MAX_ATTEMPTS } from "./marketplace/acceptance";
 import { preconditionOf } from "./marketplace/shared";
+import { RELIABILITY_CONFIG } from "./reliability";
 import {
   CATEGORY_ID,
   createMarketplace,
@@ -6110,6 +6111,57 @@ describe("getReliability（#897）", () => {
       score: 100,
       factors: [],
       grabBlock: undefined,
+    });
+  });
+
+  it("No-show 计入（#2548）：noShowAt 有值的 withdrawn 记录只算一条 noShow、不算 Abandonment，扣 RELIABILITY_CONFIG.deductions.noShow", async () => {
+    const { marketplace, repo, clock, assignment } = await grabbedAssignment();
+    // No-show 行由规则写入（no-show-rule：到点未 Check-in，status 转
+    // withdrawn、写 noShowAt，与 abandonedAt 互斥）；测试直接用
+    // transitionAssignment 造同一形状。
+    const noShowAt = clock.now();
+    const current = await marketplace.getAssignment(assignment.id);
+    if (current === undefined) {
+      throw new Error("前置 assignment 不存在");
+    }
+    await repo.transitionAssignment(
+      { ...current, status: "withdrawn", noShowAt },
+      preconditionOf("grabbed", current),
+    );
+
+    const assessment = await marketplace.getReliability("w1");
+
+    expect(assessment.score).toBe(100 - RELIABILITY_CONFIG.deductions.noShow);
+    // factors 恰好一条 noShow：不读 Job 分档、也不产生 abandonment 事件。
+    expect(assessment.factors).toEqual([
+      {
+        kind: "noShow",
+        at: noShowAt,
+        deduction: RELIABILITY_CONFIG.deductions.noShow,
+        assignmentId: assignment.id,
+      },
+    ]);
+  });
+
+  it("noShowAt 与 abandonedAt 同时有值：只算 No-show、不算 Abandonment（#2548）", async () => {
+    const { marketplace, repo, clock, assignment } = await grabbedAssignment();
+    const noShowAt = clock.now();
+    const current = await marketplace.getAssignment(assignment.id);
+    if (current === undefined) {
+      throw new Error("前置 assignment 不存在");
+    }
+    await repo.transitionAssignment(
+      { ...current, status: "withdrawn", noShowAt, abandonedAt: noShowAt },
+      preconditionOf("grabbed", current),
+    );
+
+    const assessment = await marketplace.getReliability("w1");
+
+    expect(assessment.factors).toHaveLength(1);
+    expect(assessment.factors[0]).toMatchObject({
+      kind: "noShow",
+      assignmentId: assignment.id,
+      at: noShowAt,
     });
   });
 });

@@ -25,6 +25,7 @@ import { createCookie } from "react-router";
 
 import { PRESET_CATEGORIES, snapshotOf } from "../app/core/category";
 import { assertCents } from "../app/core/money";
+import { preconditionOf } from "../app/core/marketplace/shared";
 import { EQUIPMENT_IDS } from "../app/core/equipment";
 import { DEFAULT_NO_SHOW_GRACE_MINUTES } from "../app/core/no-show";
 import { noShowRule } from "../app/core/no-show-rule";
@@ -9233,10 +9234,23 @@ test.describe.serial("主链路", () => {
   // 开始前签到）。这里把开始时间挪到 2 小时前：规则还没跑时页面点「Check
   // in」得 409、显示冲突文案，Assignment 仍是 grabbed、没写照片和定位；
   // 跑一轮 noShowRule 判定后再 POST 签到仍是 409，单子停在 withdrawn。
-  test("截止后签到被拒：规则没跑与已判 No-show 都返回 409，不写照片与定位（#2547）", async () => {
-    const page = workerPage!;
+  // 用现建的 Worker、单开浏览器上下文（#2548 起 No-show 扣 40 Reliability：
+  // 用 worker-1 会让它后面的 Reliability 断言和 Grab 都受影响）。
+  test("截止后签到被拒：规则没跑与已判 No-show 都返回 409，不写照片与定位（#2547）", async ({
+    browser,
+  }) => {
+    const lateWorker = await repo.createUser({
+      phone: "+64210025471",
+      role: "worker",
+    });
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    try {
+    await login(page, "+64210025471", "/worker/assignments");
     const lateJob = await publishE2eJob("requester-1", "E2E no-show late job");
-    const lateAssignment = await grab("worker-1", lateJob.id);
+    const lateAssignment = await grab(lateWorker.id, lateJob.id);
     const moved = await pool.query(
       "update jobs set time_window_start = now() - interval '2 hours', time_window_end = now() + interval '1 hour' where id = $1",
       [lateJob.id],
@@ -9312,6 +9326,9 @@ test.describe.serial("主链路", () => {
     await page.reload();
     await expect(page.locator("h1 span span")).toHaveText("Withdrawn");
     await expect(checkInButton).toHaveCount(0);
+    } finally {
+      await context.close();
+    }
   });
 
   // 送货类 Assignment 详情（#690，票面 Browser check）：本单 Worker 在
@@ -10440,6 +10457,57 @@ test.describe.serial("主链路", () => {
       tierCard.locator(`div:has(> dt:text-is("${label}")) > dd`);
     await expect(stat("Current tier")).toHaveText("Newcomer");
     await expect(stat("Concurrent job limit")).toHaveText("10");
+  });
+
+  // No-show 计入 Reliability（#2548 票面 Browser check 的主链路版）：专门
+  // 的 Worker（不动 worker-1 的分数，后面的用例还要它能 Grab）夹具抢一单，
+  // 再照 no-show-rule 的写法把这条 Assignment 转 withdrawn、写 noShowAt
+  // （主链路推进不到宽限截止，规则本身由单测覆盖）。「我的」页 Reliability
+  // 卡片：分数 100 − 40 = 60，扣分记录恰好一条「No-show · 日期 · −40」；
+  // 切到中文同一行仍是 No-show 与 −40。
+  test("「我的」页 Reliability：No-show 扣 40，明细一行 No-show −40，中英文（#2548）", async ({
+    browser,
+  }) => {
+    const worker = await repo.createUser({
+      phone: "+64210025481",
+      role: "worker",
+    });
+    const job = await publishE2eJob("requester-1", "E2E no-show reliability job");
+    const assignment = await grab(worker.id, job.id);
+    await repo.transitionAssignment(
+      { ...assignment, status: "withdrawn", noShowAt: new Date() },
+      preconditionOf("grabbed", assignment),
+    );
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    try {
+      await login(page, "+64210025481", "/worker/me");
+      const card = page
+        .getByRole("heading", { level: 2, name: "Reliability", exact: true })
+        .locator("..");
+      const rows = card.locator("li");
+      await expect(rows).toHaveCount(1);
+      await expect(rows.first()).toHaveText(
+        `No-show · ${formatDayKey(localDayKey(new Date()), "en")} · −40`,
+      );
+      await expect(card).toContainText("60");
+
+      await switchLang(page, "zh-CN", "/worker/me");
+      await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
+      const zhRows = page
+        .getByRole("heading", { level: 2, name: "Reliability", exact: true })
+        .locator("..")
+        .locator("li");
+      await expect(zhRows).toHaveCount(1);
+      await expect(zhRows.first()).toHaveText(
+        `No-show · ${formatDayKey(localDayKey(new Date()), "zh-CN")} · −40`,
+      );
+    } finally {
+      await context.close();
+    }
   });
 
   // 开始后放弃通知 Requester（#1825 浏览器验收沉淀，真实触发）：夹具发一张
