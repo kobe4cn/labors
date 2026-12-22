@@ -1238,6 +1238,49 @@ describe("/worker/me action：非法输入 400 不写库", () => {
     expect(saved!.categoryIds).toHaveLength(15);
   });
 
+  it("渲染 categoryIds = invalid 的 400 回显：每个工种复选框都标 aria-invalid 并指向同一条错误，Equipment 复选框不标（#2465）", async () => {
+    const { loader, action, commitLogin, Page } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const plumbing = (await workerRouteState.repo!.getCategory("plumbing"))!;
+    await workerRouteState.repo!.saveCategory({ ...plumbing, active: false });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const fd = validForm();
+    fd.set("categoryIds", "plumbing");
+    const bad = (await action(
+      meActionArgs(fd, { Cookie: cookie }),
+    )) as ActionData;
+    expect(bad.init?.status).toBe(400);
+    expect(bad.data?.errors?.categoryIds).toBe("invalid");
+    const loaded = await loader(meLoaderArgs({ Cookie: cookie }));
+
+    const html = renderMe(Page, loaded, bad.data);
+
+    // 工种复选框：先确认存在（别的字段这轮都没错），再逐个断言标记——
+    // focusFirstError 聚焦第一个带 aria-invalid 的控件（#1101：先存在
+    // 再断言，下面的断言才不空过）。
+    const categoryBoxes = html.match(/<input[^>]*name="categoryIds"[^>]*>/g);
+    expect(categoryBoxes!.length).toBeGreaterThanOrEqual(1);
+    for (const box of categoryBoxes!) {
+      expect(box).toContain('aria-invalid="true"');
+      expect(box).toContain('aria-describedby="worker-me-categories-error"');
+    }
+    // aria-describedby 指向的段落真的在页面上，文案就是组级错误那条。
+    const errorBlocks = html.match(
+      /<p[^>]*id="worker-me-categories-error"[^>]*>[^<]*<\/p>/g,
+    );
+    expect(errorBlocks).toHaveLength(1);
+    expect(errorBlocks![0]).toContain("This value is invalid.");
+
+    // Equipment 复选框存在且都不带 aria-invalid：工种出错不标 Equipment，
+    // 焦点不会跳错区块。
+    const equipmentBoxes = html.match(/<input[^>]*name="equipment"[^>]*>/g);
+    expect(equipmentBoxes!.length).toBeGreaterThanOrEqual(1);
+    for (const box of equipmentBoxes!) {
+      expect(box).not.toContain("aria-invalid");
+    }
+  });
+
   it("未知 Equipment：equipment = invalid，不写库", async () => {
     const { action, commitLogin } = await loadMe();
     await seedWorkerRouteUsers(workerRouteState.repo!);

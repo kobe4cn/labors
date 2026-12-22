@@ -75,6 +75,7 @@ import { Button } from "../ui/button";
 import { Card, CardTitle } from "../ui/card";
 import { Field, Input, Select } from "../ui/field";
 import { PageHeader } from "../ui/page-header";
+import { useFocusFirstError } from "../ui/use-focus-first-error";
 import {
   bankEchoValue,
   MAX_BANK_ACCOUNT_NAME_LENGTH,
@@ -521,6 +522,17 @@ export default function WorkerMePage() {
   const bankSaved =
     actionData != null && actionData.intent === "bank" && "saved" in actionData;
 
+  // 保存失败时滚动并聚焦本表单第一个出错字段（#2465）：trigger 各自用
+  // 上面按 intent 收窄过的 failure，不能传整个 actionData——一张表单出错
+  // 会把焦点带去别的表单。哪个字段错了由 aria-invalid 表达（Field 的
+  // error prop、下面复选框组的组级错误），hook 不认识具体字段。
+  const profileFormRef = useRef<HTMLFormElement>(null);
+  const smsFormRef = useRef<HTMLFormElement>(null);
+  const bankFormRef = useRef<HTMLFormElement>(null);
+  useFocusFirstError(profileFormRef, profileFailure);
+  useFocusFirstError(smsFormRef, smsFailure);
+  useFocusFirstError(bankFormRef, bankFailure);
+
   // 银行账户表单（#1306，ADR 0015；#1613）：400 时两个框都回填 Worker
   // 自己这次刚提交、没通过校验的原串（没写库；已保存的账号仍然只显示
   // 掩码）。账号框是受控的，保存成功后清掉 Worker 刚敲的原串——此后页面
@@ -670,7 +682,11 @@ export default function WorkerMePage() {
         <TierCard lang={lang} tier={tier} />
       </section>
       <ReliabilityCard lang={lang} reliability={reliability} />
-      <Form method="post" aria-label={t(lang, "worker.me.section.serviceArea")}>
+      <Form
+        ref={profileFormRef}
+        method="post"
+        aria-label={t(lang, "worker.me.section.serviceArea")}
+      >
         <div className="flex flex-col gap-6">
           <Card>
             <CardTitle>{t(lang, "worker.me.section.serviceArea")}</CardTitle>
@@ -787,6 +803,17 @@ export default function WorkerMePage() {
                       name="categoryIds"
                       value={category.id}
                       defaultChecked={filled.categoryIds.includes(category.id)}
+                      // 组级错误标在每个选项上：aria-invalid 是
+                      // focusFirstError（#2465）的聚焦目标，读屏也播报
+                      // （写法同 worker.assignments.$assignmentId 的评分组）。
+                      aria-invalid={
+                        categoryError !== undefined ? "true" : undefined
+                      }
+                      aria-describedby={
+                        categoryError !== undefined
+                          ? "worker-me-categories-error"
+                          : undefined
+                      }
                       className="size-4 accent-primary"
                     />
                     {category.name}
@@ -794,7 +821,10 @@ export default function WorkerMePage() {
                 ))}
               </div>
               {categoryError !== undefined && (
-                <p className="mt-1.5 text-[13px] text-destructive">
+                <p
+                  id="worker-me-categories-error"
+                  className="mt-1.5 text-[13px] text-destructive"
+                >
                   {categoryError}
                 </p>
               )}
@@ -817,6 +847,14 @@ export default function WorkerMePage() {
                       name="equipment"
                       value={id}
                       defaultChecked={filled.equipment.includes(id)}
+                      aria-invalid={
+                        equipmentError !== undefined ? "true" : undefined
+                      }
+                      aria-describedby={
+                        equipmentError !== undefined
+                          ? "worker-me-equipment-error"
+                          : undefined
+                      }
                       className="size-4 accent-primary"
                     />
                     {t(lang, `common.equipment.${id}`)}
@@ -824,7 +862,10 @@ export default function WorkerMePage() {
                 ))}
               </div>
               {equipmentError !== undefined && (
-                <p className="mt-1.5 text-[13px] text-destructive">
+                <p
+                  id="worker-me-equipment-error"
+                  className="mt-1.5 text-[13px] text-destructive"
+                >
                   {equipmentError}
                 </p>
               )}
@@ -848,7 +889,11 @@ export default function WorkerMePage() {
       </Form>
       {/* 短信推送（#651）：独立的表单卡片——与资料表单分开提交，资料表单
           的 400 回显不会被这张卡片打乱，反之亦然。 */}
-      <Form method="post" aria-label={t(lang, "worker.me.sms.section")}>
+      <Form
+        ref={smsFormRef}
+        method="post"
+        aria-label={t(lang, "worker.me.sms.section")}
+      >
         <input type="hidden" name="intent" value="sms-preferences" />
         <Card>
           <CardTitle>{t(lang, "worker.me.sms.section")}</CardTitle>
@@ -924,7 +969,11 @@ export default function WorkerMePage() {
       {/* 收款银行账户（#1306，ADR 0015）：与另外两张表单分开提交。已存
           的账户只显示户名和掩码，账号输入框不预填；校验失败时两个框回填
           Worker 刚提交的原串（#1613）。 */}
-      <Form method="post" aria-label={t(lang, "worker.me.bank.section")}>
+      <Form
+        ref={bankFormRef}
+        method="post"
+        aria-label={t(lang, "worker.me.bank.section")}
+      >
         <input type="hidden" name="intent" value="bank-account" />
         <Card>
           <CardTitle>{t(lang, "worker.me.bank.section")}</CardTitle>
