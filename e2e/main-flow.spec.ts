@@ -6402,11 +6402,32 @@ test.describe.serial("主链路", () => {
           ? null
           : { x: Math.round(box.x), right: Math.round(box.x + box.width), width: box.width };
       };
+      // 缩放控件「+ / −」（z-index 800）不能压在弹出框上（#2575 review：
+      // 390px 下曾挡住标题开头的数字）：两者的 boundingBox 不相交。
+      const zoomOverlapsPopup = async () => {
+        const zoom = await frame.locator(".leaflet-control-zoom").boundingBox();
+        const pop = await frame.locator(".leaflet-popup").boundingBox();
+        if (zoom === null || pop === null) {
+          return true;
+        }
+        return (
+          zoom.x < pop.x + pop.width &&
+          pop.x < zoom.x + zoom.width &&
+          zoom.y < pop.y + pop.height &&
+          pop.y < zoom.y + zoom.height
+        );
+      };
       await expect
         .poll(async () => {
           const box = await popupBox();
-          return box !== null && box.width >= 240 && box.x >= 0 && box.right <= 390;
-        }, { message: "弹出框宽度 ≥240 且整个落在 390px 屏幕内", timeout: 5000 })
+          return (
+            box !== null &&
+            box.width >= 240 &&
+            box.x >= 0 &&
+            box.right <= 390 &&
+            !(await zoomOverlapsPopup())
+          );
+        }, { message: "弹出框宽度 ≥240、整个落在 390px 屏幕内且不被缩放控件压住", timeout: 5000 })
         .toBe(true);
       const popupA = popup.locator(`a[href="/worker/jobs/${jobA.id}"]`);
       const popupB = popup.locator(`a[href="/worker/jobs/${jobB.id}"]`);

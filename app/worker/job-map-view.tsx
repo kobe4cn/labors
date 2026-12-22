@@ -168,7 +168,15 @@ export default function JobMapView({
       }
     };
     el.addEventListener("mousedown", focusWithoutScroll, true);
-    const map = L.map(el, { attributionControl: false, maxZoom: 18 });
+    // 缩放控件「+ / −」移到左下（#2575 review）：默认在左上角、z-index
+    // 800，390px 下压住弹出框左上角（标题开头的数字被挡）。左下没有署名
+    // （署名在右下），也很少和朝上展开的弹出框重叠。
+    const map = L.map(el, {
+      attributionControl: false,
+      zoomControl: false,
+      maxZoom: 18,
+    });
+    L.control.zoom({ position: "bottomleft" }).addTo(map);
     // 建图时先给一个视野（新西兰全境），地图立即进入 loaded 状态：未设
     // 视野的地图上 addTo 的图层会被推迟到 whenReady，随后读图层几何
     // （如 Circle#getBounds）会抛 layerPointToLatLng 错误、整页崩溃
