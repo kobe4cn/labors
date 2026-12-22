@@ -102,6 +102,8 @@ export const categories = pgTable(
     names: jsonb("names").$type<Record<string, string>>(),
     /** 接单所需的 Credential 类型 id（#183）：NULL 表示无门槛；只加列不回填（#716）。 */
     requiredCredential: text("required_credential"),
+    /** No-show 宽限分钟数（#2544）：迁移回填 30，读取兜底也在 core/no-show.ts。 */
+    noShowGraceMinutes: integer("no_show_grace_minutes").notNull().default(30),
   },
   // 存储层兜底（#198）：evidence_type 只允许两种取值，写法照 system_state。
   (table) => [

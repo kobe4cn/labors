@@ -55,6 +55,11 @@ function renderLayout(
         },
         { id: "routes/worker.me", path: "me", Component: () => null },
         {
+          id: "routes/worker.identity",
+          path: "identity",
+          Component: () => null,
+        },
+        {
           id: "routes/worker.credentials",
           path: "credentials",
           Component: () => null,
@@ -179,6 +184,7 @@ describe.each([
   ["en", "/worker/assignments", "Assignments"],
   ["en", "/worker/assignments/a1", "Assignments"],
   ["en", "/worker/credentials", "My credentials"],
+  ["en", "/worker/identity", "Identity verification"],
   ["en", "/worker/earnings", "Earnings"],
   ["en", "/worker/notifications", "Notifications"],
   ["en", "/worker/jobs", "Jobs"],
@@ -186,6 +192,7 @@ describe.each([
   ["zh-CN", "/worker/assignments", "我的工单"],
   ["zh-CN", "/worker/assignments/a1", "我的工单"],
   ["zh-CN", "/worker/credentials", "我的资质"],
+  ["zh-CN", "/worker/identity", "身份核验"],
   ["zh-CN", "/worker/earnings", "收入"],
   ["zh-CN", "/worker/jobs", "可抢工单"],
   ["zh-CN", "/worker/jobs/j1", "可抢工单"],
@@ -244,6 +251,13 @@ describe("workerShellState：pathname → 当前项与标题键（#797）", () =
     expect(workerShellState("/worker/credentials")).toEqual({
       activeKey: "me",
       titleKey: "worker.credentials.title",
+    });
+  });
+
+  it("/worker/identity 归「我的」，标题是身份核验（#2541）", () => {
+    expect(workerShellState("/worker/identity")).toEqual({
+      activeKey: "me",
+      titleKey: "identity.title",
     });
   });
 

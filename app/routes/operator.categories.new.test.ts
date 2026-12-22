@@ -161,6 +161,8 @@ describe("/operator/categories/new action：合法提交", () => {
         warrantyDays: 30,
         serviceFeeRate: { bps: 525, fixed: 50 },
         evidenceType: "before-after",
+        // 表单还没有这个入口（#2545 接上），新建落默认 30（#2544）。
+        noShowGraceMinutes: 30,
       });
     },
   );
