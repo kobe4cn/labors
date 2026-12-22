@@ -2,7 +2,12 @@
 // 只测百分位与汇总的计算。最近秩口径：第 ceil(p/100·n) 个（升序）。
 import { describe, expect, it } from "vitest";
 
-import { percentile, summarize, translatedOf } from "./bench-worker-jobs";
+import {
+  percentile,
+  poolMaxFromEnv,
+  summarize,
+  translatedOf,
+} from "./bench-worker-jobs";
 
 describe("percentile", () => {
   it("空数组返回 undefined", () => {
@@ -70,5 +75,20 @@ describe("summarize", () => {
 describe("translatedOf", () => {
   it("给原文加可区分的前缀，.data 里的译文与原文分得开", () => {
     expect(translatedOf("Bench job 001")).toBe("译 Bench job 001");
+  });
+});
+
+describe("poolMaxFromEnv", () => {
+  it("未设置或空串时用默认 10", () => {
+    expect(poolMaxFromEnv(undefined)).toBe(10);
+    expect(poolMaxFromEnv("")).toBe(10);
+  });
+
+  it("正整数原样返回", () => {
+    expect(poolMaxFromEnv("25")).toBe(25);
+  });
+
+  it.each(["abc", "0", "-3", "1.5"])("值为 %s 时抛出说明 PG_POOL_MAX 不合法的错误", (raw) => {
+    expect(() => poolMaxFromEnv(raw)).toThrow(/PG_POOL_MAX/);
   });
 });

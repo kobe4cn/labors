@@ -384,12 +384,27 @@ function numberArg(names: readonly string[], fallback: number): number {
   return fallback;
 }
 
+/**
+ * 环境变量 PG_POOL_MAX → 连接池上限：未设置（或空串）用默认 10；
+ * 有值就必须是正整数，否则在建库之前就抛错，不把 NaN / 0 传给服务端。
+ */
+export function poolMaxFromEnv(raw: string | undefined): number {
+  if (raw === undefined || raw === "") {
+    return 10;
+  }
+  const value = Number(raw);
+  if (Number.isSafeInteger(value) && value > 0) {
+    return value;
+  }
+  throw new Error(`环境变量 PG_POOL_MAX 不合法：必须是正整数，收到 ${raw}`);
+}
+
 async function main(): Promise<number> {
   const workerCount = numberArg(["--workers", "-w"], 200);
   const jobCount = numberArg(["--jobs", "-j"], 20);
   const poolMax = numberArg(
     ["--pool-max"],
-    process.env.PG_POOL_MAX ? Number(process.env.PG_POOL_MAX) : 10,
+    poolMaxFromEnv(process.env.PG_POOL_MAX),
   );
 
   console.log(
