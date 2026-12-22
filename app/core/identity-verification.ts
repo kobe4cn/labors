@@ -107,7 +107,9 @@ export interface IdentityVerificationStore {
    * 按 photo ref 查核验记录（#2515 的 /photos 访问控制用）：ref 形状
    * 不合格（非 UUID）直接返回 null，不查记录。kind 按命中列判：
    * idPhotoRef → "id"，selfieRef → "selfie"；同一 ref 出现在多条记录
-   * 时取 seq 最大的一条。没命中返回 null。
+   * 时取 seq 最大的一条。没命中返回 null。不按查看者过滤：返回的
+   * 记录属于 record.workerId，调用方必须自己按 workerId / kind / 角色
+   * 做授权，且不要把记录里的两项密文下发。
    */
   findByPhotoRef(
     ref: string,
@@ -121,8 +123,8 @@ export interface IdentityVerificationStore {
   currentAvatarRef(workerId: string): Promise<string | null>;
   /**
    * 批量查「当前核验通过」的 Worker id（#2519 抢单门槛、#2521 推送 /
-   * Auto-Grab 用）：有一条 verified 且 expiresOn >= today 的记录就算
-   * 通过（重新提交待审核 / 被驳回期间旧的通过仍有效）。与对每个
+   * Auto-Grab 用）：最新一条 verified 记录的 expiresOn >= today 才算
+   * 通过（新证件取代旧证件；重新提交待审核 / 被驳回期间旧的通过仍有效）。与对每个
    * Worker 调 identityStatusOf 的结论一致；形状不合格的 id 按没有处理。
    */
   verifiedWorkerIds(ids: readonly string[], today: string): Promise<Set<string>>;
@@ -163,8 +165,9 @@ export interface IdentityStatusSummary {
  * 已通过的 Worker 重新提交后、待审核 / 被驳回期间，旧的通过仍然有效，
  * 头像也继续用旧自拍。Worker 的全部记录（记录只追加）里：
  *
- * - 有任一条 verified 且 expiresOn >= today → verified；此时最新一条
- *   是 pending 则带 pendingResubmission。
+ * - 最新一条 verified（seq 最大）的 expiresOn >= today → verified；此时
+ *   最新一条记录是 pending 则带 pendingResubmission。新证件取代旧证件：
+ *   更早的 verified 有效期再长也不看（PG 的 verifiedWorkerIds 同口径）。
  * - 否则看最新一条（seq 最大）：pending → pending、rejected →
  *   rejected、verified（已过期）→ expired；没有记录 → none。
  *

@@ -470,6 +470,17 @@ export function identityVerificationStoreContract(
       );
     });
 
+    it("verifiedWorkerIds：以最新一条 verified 为准，旧证件有效期更长也不算（PR #2540 审查）", async () => {
+      await verify(store, "worker-1", "iv-1", { expiresOn: "2030-01-01" });
+      await verify(store, "worker-1", "iv-2", { expiresOn: EXPIRES_YESTERDAY });
+      // 反过来：旧证件已过期、新证件有效 → 通过。
+      await verify(store, "worker-2", "iv-3", { expiresOn: EXPIRES_YESTERDAY });
+      await verify(store, "worker-2", "iv-4", { expiresOn: "2030-01-01" });
+      expect(await store.verifiedWorkerIds(["worker-1", "worker-2"], TODAY)).toEqual(
+        new Set(["worker-2"]),
+      );
+    });
+
     it("verifiedWorkerIds：空数组返回空集；形状不合格的 id 按没有处理", async () => {
       await verify(store, "worker-1", "iv-1");
       expect(await store.verifiedWorkerIds([], TODAY)).toEqual(new Set());

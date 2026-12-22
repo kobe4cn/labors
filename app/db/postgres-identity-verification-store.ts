@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gte, inArray, or } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, or } from "drizzle-orm";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
@@ -226,22 +226,34 @@ export class PostgresIdentityVerificationStore implements IdentityVerificationSt
     const wanted = ids.filter((id) => isPlausibleId(id));
     const verified = new Set<string>();
     if (wanted.length === 0) return verified;
-    let rows: { workerId: string }[];
+    // 口径同 identityStatusOf：每个 Worker 以**最新一条（seq 最大）
+    // verified 记录**为准，只看这条的有效期——新证件取代旧证件，旧证件
+    // 有效期再长也不算（PR #2540 审查）。DISTINCT ON 取每个 Worker 最新
+    // 一条 verified，过期过滤放在取完之后，仍只发一条 SQL。
+    let rows: { workerId: string; expiresOn: string }[];
     try {
       rows = await this.db
-        .selectDistinct({ workerId: schema.workerIdentityVerifications.workerId })
+        .selectDistinctOn([schema.workerIdentityVerifications.workerId], {
+          workerId: schema.workerIdentityVerifications.workerId,
+          expiresOn: schema.workerIdentityVerifications.expiresOn,
+        })
         .from(schema.workerIdentityVerifications)
         .where(
           and(
             inArray(schema.workerIdentityVerifications.workerId, [...wanted]),
             eq(schema.workerIdentityVerifications.status, "verified"),
-            gte(schema.workerIdentityVerifications.expiresOn, today),
           ),
+        )
+        .orderBy(
+          asc(schema.workerIdentityVerifications.workerId),
+          desc(schema.workerIdentityVerifications.seq),
         );
     } catch (error) {
       throw redactedDbError("findVerifiedWorkerIds", error);
     }
-    for (const row of rows) verified.add(row.workerId);
+    for (const row of rows) {
+      if (row.expiresOn >= today) verified.add(row.workerId);
+    }
     return verified;
   }
 }
