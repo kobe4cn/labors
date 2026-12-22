@@ -49,6 +49,7 @@ import {
   marketplace,
   moveJobStartToSoon,
   pool,
+  rawRepo,
   repo,
   setJobCoords,
   warrantyClaims,
@@ -178,6 +179,8 @@ const IV_REQUESTER_PHONE = "+642100025151";
 const IV_MEMBER_PHONE = "+642100025152";
 const IV_OUTSIDER_PHONE = "+642100025153";
 const IV_ORG_ADMIN_PHONE = "+642100025154";
+// #2541 身份核验状态页的专用号：现建的 Worker，没有任何核验记录。
+const IV_STATUS_WORKER_PHONE = "+642100025410";
 // #1610：从没发过码的临时号（不在 seed / 夹具里，也没有用例给它发码）。
 // 登录页验证码步骤的用例拿它提交错误验证码，action 回 no_challenge：不写
 // 库、不计尝试次数，用几次都不影响别的账号。
@@ -22002,5 +22005,45 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
     // 取消这张未签到的 Org 单，不留在岗 Assignment。
     await cancelE2eJob(organization.id, orgJob.id);
+  });
+
+  // #2541（身份核验 2a/14）：Worker 的身份核验状态页 /worker/identity。
+  // 现建的 Worker 没有核验记录（种子账号与 repo 现建的 Worker 都由 #2518
+  // 设为已核验），页面标题
+  // 是身份核验、状态「未提交」，页面不放任何 <img>；切到 zh-CN 标题与状态
+  // 文字变中文。另外五种状态、loader 不下发 photo ref 与非 Worker 403 由
+  // app/routes/worker.identity.test.tsx 覆盖。
+  test("身份核验状态页：新 Worker 看到「未提交」，没有图片，zh-CN 显示中文（#2541）", async ({
+    browser,
+  }) => {
+    // rawRepo：repo 建 Worker 会自动附一条 verified 记录（#2518），这里要的是
+    // 没有任何核验记录的新 Worker。
+    await rawRepo.createUser({ phone: IV_STATUS_WORKER_PHONE, role: "worker" });
+    const context = await browser.newContext({ baseURL: process.env.E2E_BASE_URL });
+    try {
+      const page = await context.newPage();
+      await login(page, IV_STATUS_WORKER_PHONE, "/worker/identity");
+      await expect(page.locator("html")).toHaveAttribute("lang", "en");
+      // 两个 h1：外壳顶栏标题（workerShellState 的 identity.title）与页面标题。
+      await expect(page.getByRole("heading", { level: 1 })).toHaveText([
+        "Identity verification",
+        "Identity verification",
+      ]);
+      await expect(page.getByTestId("identity-status")).toHaveText("Not submitted");
+      await expect(page.locator("img")).toHaveCount(0);
+      await expect(page.locator('a[href*="/photos"]')).toHaveCount(0);
+
+      await switchLang(page, "zh-CN", "/worker/identity");
+      await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
+      // 两个 h1：外壳顶栏标题（workerShellState 的 identity.title）与页面标题。
+      await expect(page.getByRole("heading", { level: 1 })).toHaveText([
+        "身份核验",
+        "身份核验",
+      ]);
+      await expect(page.getByTestId("identity-status")).toHaveText("未提交");
+      await expect(page.locator("img")).toHaveCount(0);
+    } finally {
+      await context.close();
+    }
   });
 });
