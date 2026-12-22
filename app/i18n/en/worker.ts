@@ -56,6 +56,10 @@ export default {
   // 距离与说明行标注口径（distanceBasis.current，拼在距离文案后面）。
   "worker.jobs.useCurrentLocation": "Use current location",
   "worker.jobs.distanceBasis.current": "by current location",
+  // 拿不到定位（拒绝 / 不可用 / 超时 / 不支持）的一句提示（#2498）：常驻
+  // 区域估算照旧，页面不报错；info Alert（role="status"）挂在按钮下。
+  "worker.jobs.currentLocationFailed":
+    "Couldn't get your location — distances are still estimated from your home area.",
   // 工单详情（#235）：「抢单」是全站唯一的 accent 按钮
   "worker.jobDetail.metaTitle": "Job details · Worko",
   "worker.jobDetail.youReceive": "You receive",
