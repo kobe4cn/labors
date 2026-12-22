@@ -25,7 +25,7 @@ _Avoid_: 公司号、Company number、Business ID
 _Avoid_: Staff、Employee、Sub-account
 
 **Worker**:
-在平台上抢单并亲自完成 Job 的个人。
+在平台上抢单并亲自完成 Job 的个人。抢单前须通过身份核验。
 _Avoid_: Labor、工人、师傅、Provider、Contractor
 
 **Operator**:
@@ -35,6 +35,10 @@ _Avoid_: Admin、客服、Staff
 **Credential**:
 Worker 经平台核验的资质或背景认证，如持牌电工、持牌水管工、持牌燃气工、Police Vetting。Job 可以要求其中零到多项：缺少其中任一项有效（已核验且未过期）Credential 的 Worker 在可抢列表里看不到该 Job，直接打开详情仍可见，Grab 被拒，也收不到该 Job 的新单推送；这一点与 Equipment 不同，缺 Equipment 时连详情也看不到。
 _Avoid_: Certificate、License（作为统称时）、Badge
+
+**Identity Verification**:
+平台对 Worker 本人身份的统一核验：Worker 提交有效证件照（新西兰驾照或护照）、本人自拍和证件有效期，Operator 人工比对两张照片后通过或驳回，通过时录入证件上的法定姓名和证件号码。它与 Credential 的区别：Credential 由 Job 按需要求，证明资质；身份核验是所有抢单的统一前提，证明「这个人就是本人」，核验记录只有 Operator 可见（Worker 只能看到自己的核验状态）。ADR 0010 里的「身份核验」指 Stripe onboarding 的 KYC，不是这个概念。
+_Avoid_: 实名认证、KYC
 
 **Tier**:
 Worker 的能力与经验等级，由完成单数、评分和 Credential 决定，决定能否进入 Priority Window 以及可同时持有的 Assignment 上限。

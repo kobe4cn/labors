@@ -82,5 +82,33 @@ export function photoStoreContract(
       expect(await store.get("../x")).toBeUndefined();
       expect(await store.get("photo-1/../../etc/passwd")).toBeUndefined();
     });
+
+    it("delete 之后 get 返回 undefined", async () => {
+      const ref = await store.put(new Uint8Array([3]));
+      // 先确认确实存进去了，下面的 undefined 不是本来就没存上。
+      expect(await store.get(ref)).toBeDefined();
+
+      await store.delete(ref);
+
+      expect(await store.get(ref)).toBeUndefined();
+    });
+
+    it("delete 不存在的 ref 不报错（幂等）：删两次、删未知 ref 都照常 resolve", async () => {
+      await expect(
+        store.delete("00000000-0000-4000-8000-000000000000"),
+      ).resolves.toBeUndefined();
+
+      const ref = await store.put(new Uint8Array([4]));
+      await store.delete(ref);
+      await expect(store.delete(ref)).resolves.toBeUndefined();
+      expect(await store.get(ref)).toBeUndefined();
+    });
+
+    it("delete 非法 ref（路径穿越等）不抛错", async () => {
+      await expect(store.delete("../x")).resolves.toBeUndefined();
+      await expect(
+        store.delete("photo-1/../../etc/passwd"),
+      ).resolves.toBeUndefined();
+    });
   });
 }
