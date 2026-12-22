@@ -394,6 +394,8 @@ describe("parseNewCategoryForm：合法提交", () => {
         feePercent: "5.25",
         feeFixed: "0.50",
         evidenceType: "before-after",
+        // 新建页不提交宽限分钟数（#2545 decided A）：回填键在、值为空，params 不带。
+        noShowGraceMinutes: "",
       },
     });
   });

@@ -26,6 +26,7 @@ const LOADER_DATA = {
     feePercent: "5",
     feeFixed: "0.00",
     evidenceType: "pickup-delivery",
+    noShowGraceMinutes: "30",
   },
 };
 
@@ -76,5 +77,52 @@ describe("/operator/categories/:categoryId 渲染：actionData 防御（#226）"
 
     expect(html).toMatch(/name="callOutFee"[^>]*value="99999999"|value="99999999"[^>]*name="callOutFee"/);
     expect(html).toContain("This value is outside the allowed range.");
+  });
+});
+
+// No-show 宽限分钟数（#2545）：按元素断言——取出 name="noShowGraceMinutes"
+// 的唯一 <input>，再用它的 id 找 <label for>，不在整段 HTML 里搜字。
+describe("/operator/categories/:categoryId 渲染：No-show 宽限分钟数（#2545）", () => {
+  function graceInput(html: string): string {
+    const inputs = html.match(/<input[^>]*name="noShowGraceMinutes"[^>]*>/g) ?? [];
+    expect(inputs).toHaveLength(1);
+    return inputs[0]!;
+  }
+
+  function labelFor(html: string, input: string): string {
+    const id = /id="([^"]+)"/.exec(input)?.[1];
+    expect(id).toBeDefined();
+    const labels = [...html.matchAll(/<label[^>]*for="([^"]+)"[^>]*>(.*?)<\/label>/g)]
+      .filter((match) => match[1] === id)
+      .map((match) => match[2]);
+    expect(labels).toHaveLength(1);
+    return labels[0]!;
+  }
+
+  it("首次进入：输入框回填 30、数字键盘，标签按语言取（en）", () => {
+    const html = renderEditPage();
+    const input = graceInput(html);
+
+    expect(input).toContain('value="30"');
+    expect(input).toContain('inputMode="numeric"');
+    expect(labelFor(html, input)).toBe("No-show grace (minutes)");
+  });
+
+  it("400 时回填用户输入，宽限字段下显示固定错误文案", () => {
+    const html = renderEditPage({
+      errors: { noShowGraceMinutes: "invalid" },
+      values: { ...LOADER_DATA.values, noShowGraceMinutes: "-5" },
+    });
+    const input = graceInput(html);
+
+    expect(input).toContain('value="-5"');
+    expect(input).toContain('aria-invalid="true"');
+    // 错误段落通过 aria-describedby 挂在这个输入框上，文案是固定的 invalid 文案。
+    const describedBy = /aria-describedby="([^"]+)"/.exec(input)?.[1] ?? "";
+    const errorTexts = describedBy
+      .split(" ")
+      .flatMap((id) => [...html.matchAll(/<p[^>]*id="([^"]+)"[^>]*>(.*?)<\/p>/g)].filter((m) => m[1] === id))
+      .map((match) => match[2]);
+    expect(errorTexts).toEqual(["Enter a valid value."]);
   });
 });
