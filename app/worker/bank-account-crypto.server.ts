@@ -1,11 +1,16 @@
 // Worker 银行账号的应用层加密（#1329 拆 1/5，#1376；ADR 0015「考虑过的其他
 // 方案」）：AES-256-GCM，密文自带密钥版本号，并以 userId 作 AAD——密文被换
-// 到别人的行上、或被改动过，解密都会失败。本票只提供模块、暂不接入仓库：
-// 写入加密（#1377）与轮换脚本（#1378）都调这里。
+// 到别人的行上、或被改动过，解密都会失败。仓库写入银行账号（#1377）与
+// 轮换脚本 app/db/reencrypt-bank-accounts.ts（#1378）都调这里。
 //
 // 同一套密钥与密文格式也对外提供通用的敏感文本加解密（#2591：法定姓名、
 // 证件号，ADR 0021「法定姓名与证件号码加密保存」）：encryptSensitiveText /
-// decryptSensitiveText，明文不做字段级校验，其余行为与银行账号相同。
+// decryptSensitiveText。与银行账号的区别有两处：明文不做字段级校验；AAD
+// 带字段域（#2608，identity:legal_name:<userId> / identity:id_number:<userId>），
+// 同一用户的银行账号密文或另一个字段的密文被复制过来都解不出，不会把账号
+// 当成姓名显示。身份核验这两列与银行账号共用密钥 BANK_ACCOUNT_ENCRYPTION_KEYS，
+// 轮换同样归 reencrypt-bank-accounts 负责——但它目前还不处理这两列，由
+// #2607 的下一张子票接上；在那之前删旧密钥会让这两列解不开。
 //
 // 密钥来自环境变量 BANK_ACCOUNT_ENCRYPTION_KEYS，逗号分隔的
 // <版本>:<32 字节 base64>：第一项是当前加密用的密钥，其余项只用于解密
@@ -102,10 +107,18 @@ function parseCiphertext(ciphertext: unknown): ParsedCiphertext | undefined {
   return { version, iv, tag, data };
 }
 
-/** AAD：userId 的形状检查用路由参数同一份（isPlausibleUserId），不是 id 形状的串直接拒绝。 */
-function aadFor(userId: unknown, badUserIdMessage: string): Buffer {
+/**
+ * AAD：userId 的形状检查用路由参数同一份（isPlausibleUserId），不是 id 形状
+ * 的串直接拒绝。prefix 是敏感文本的字段域；银行账号不传，AAD 字节就是
+ * userId 本身——改了它已有的银行账号密文全部解不开。
+ */
+function aadFor(
+  userId: unknown,
+  badUserIdMessage: string,
+  prefix = "",
+): Buffer {
   if (!isPlausibleUserId(userId)) throw new Error(badUserIdMessage);
-  return Buffer.from(userId, "utf8");
+  return Buffer.from(`${prefix}${userId}`, "utf8");
 }
 
 /**
@@ -194,9 +207,21 @@ export function decryptBankAccountNumber(
 
 // ---- 敏感文本（#2591：法定姓名、证件号）----------------------------------
 
-// 与银行账号同一套密钥和密文格式（AAD 同为 userId），reencrypt-bank-accounts
-// 之后能按同一方式识别与轮换；但明文不限于银行账号。报错文案单独一族：
-// 语义上不是银行账号，同样固定、不带明文、没有 cause，本模块不打日志。
+// 与银行账号同一套密钥和密文格式，reencrypt-bank-accounts 之后能按同一方式
+// 识别与轮换；但明文不限于银行账号，AAD 带字段域（#2608）。报错文案单独
+// 一族：语义上不是银行账号，同样固定、不带明文、没有 cause，本模块不打日志。
+
+/** 敏感文本的字段域：决定 AAD 前缀，一个字段的密文换到另一个字段解不出。 */
+export type SensitiveTextField = "legalName" | "idNumber";
+
+const SENSITIVE_FIELD_AAD_PREFIX: Readonly<Record<SensitiveTextField, string>> =
+  {
+    legalName: "identity:legal_name:",
+    idNumber: "identity:id_number:",
+  };
+
+const SENSITIVE_UNKNOWN_FIELD =
+  "敏感文本加解密失败：字段域只能是 legalName 或 idNumber";
 const SENSITIVE_BAD_USER_ID = "敏感文本加解密失败：userId 不是合法的用户 id";
 /** 敏感文本的明文长度上限：姓名和证件号远用不满，超长的一律拒绝。 */
 const SENSITIVE_TEXT_MAX_CHARS = 200;
@@ -208,15 +233,35 @@ const SENSITIVE_AUTH_FAILED =
   "敏感文本解密失败：密钥不对、密文被篡改，或不属于这个用户";
 
 /**
- * 加密任意敏感文本（#2591：法定姓名、证件号）：密钥、密文格式和 AAD 都与
- * 银行账号相同，但明文不做字段级校验——姓名、证件号长什么样由调用方把关，
- * 这里只挡非字符串、trim 后为空和超过上限的输入（长度有界，密文不含明文）。
+ * 字段域对应的 AAD（`<域前缀><userId>`）。field 在运行时仍要查：调用方可能
+ * 绕过类型传进别的值，查不到就抛固定文案（不带输入）。用 Object.hasOwn，
+ * 不让 "toString" 一类原型上的键混过去。
+ */
+function sensitiveAadFor(field: unknown, userId: unknown): Buffer {
+  if (!isSensitiveTextField(field)) throw new Error(SENSITIVE_UNKNOWN_FIELD);
+  const prefix = SENSITIVE_FIELD_AAD_PREFIX[field];
+  return aadFor(userId, SENSITIVE_BAD_USER_ID, prefix);
+}
+
+function isSensitiveTextField(value: unknown): value is SensitiveTextField {
+  return (
+    typeof value === "string" &&
+    Object.hasOwn(SENSITIVE_FIELD_AAD_PREFIX, value)
+  );
+}
+
+/**
+ * 加密任意敏感文本（#2591：法定姓名、证件号）：密钥和密文格式与银行账号
+ * 相同，AAD 是 `<字段域前缀><userId>`（#2608）；明文不做字段级校验——姓名、
+ * 证件号长什么样由调用方把关，这里只挡非字符串、trim 后为空和超过上限的
+ * 输入（长度有界，密文不含明文）。
  */
 export function encryptSensitiveText(
-  userId: string,
-  plaintext: string,
+  field: SensitiveTextField,
+  userId: unknown,
+  plaintext: unknown,
 ): string {
-  const aad = aadFor(userId, SENSITIVE_BAD_USER_ID);
+  const aad = sensitiveAadFor(field, userId);
   if (
     typeof plaintext !== "string" ||
     plaintext.trim() === "" ||
@@ -228,14 +273,16 @@ export function encryptSensitiveText(
 }
 
 /**
- * 解密 encryptSensitiveText 的密文：按密文前缀的版本号挑密钥，以 userId 作
- * AAD。失败模式与解密银行账号相同，一律抛敏感文本这一族的固定文案。
+ * 解密 encryptSensitiveText 的密文：按密文前缀的版本号挑密钥，以
+ * `<字段域前缀><userId>` 作 AAD——银行账号密文、另一个字段的密文都会认证
+ * 失败。失败模式与解密银行账号相同，一律抛敏感文本这一族的固定文案。
  */
 export function decryptSensitiveText(
-  userId: string,
-  ciphertext: string,
+  field: SensitiveTextField,
+  userId: unknown,
+  ciphertext: unknown,
 ): string {
-  const aad = aadFor(userId, SENSITIVE_BAD_USER_ID);
+  const aad = sensitiveAadFor(field, userId);
   const parsed = parseCiphertext(ciphertext);
   if (!parsed) throw new Error(SENSITIVE_MALFORMED_CIPHERTEXT);
   const key = readBankAccountKeys().all.get(parsed.version);
