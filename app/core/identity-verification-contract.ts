@@ -101,7 +101,9 @@ function expectSameRecord(
   expect(actual?.reviewedBy).toBe(expected.reviewedBy);
   expect(actual?.reviewedAt?.getTime()).toBe(expected.reviewedAt?.getTime());
   expect(actual?.submittedAt.getTime()).toBe(expected.submittedAt.getTime());
-  expect(actual?.idPhotoDeletedAt).toBe(expected.idPhotoDeletedAt);
+  // 两边都是 Date 时 toBe 必然失败，按时刻比较（#2532 起 markIdPhotoDeleted
+  // 会写这个字段，同一条用例要在两个实现上都比对它）。
+  expect(actual?.idPhotoDeletedAt?.getTime()).toBe(expected.idPhotoDeletedAt?.getTime());
   expect(actual?.legalNameEnc).toBe(expected.legalNameEnc);
   expect(actual?.idNumberEnc).toBe(expected.idNumberEnc);
 }
@@ -487,6 +489,130 @@ export function identityVerificationStoreContract(
       expect(await store.verifiedWorkerIds(["../worker-1", "worker-1"], TODAY)).toEqual(
         new Set(["worker-1"]),
       );
+    });
+
+    // 证件照待删查询与「调查中，暂停删除」标记（#2532）：给 #2524 的删除
+    // 调度与 #2527 的页面用，本票只做存储，不做调度与页面。
+    describe("证件照待删查询与暂停删除标记（#2532）", () => {
+      const DELETED_AT = new Date("2027-12-11T10:00:00.000Z");
+      const LATER_AT = new Date("2027-12-11T11:00:00.000Z");
+      const HOLD_AT = new Date("2026-12-20T08:00:00.000Z");
+      const HOLD_AT_2 = new Date("2026-12-21T09:00:00.000Z");
+
+      it("listWorkersWithUndeletedIdPhotos：未删证件照的 Worker 去重、按 workerId 升序、遵守 limit", async () => {
+        await verify(store, "worker-1", "iv-1");
+        await store.submit(submissionFor("worker-1", "iv-2")); // 同一 Worker 两条未删记录
+        await verify(store, "worker-2", "iv-3");
+        await verify(store, "worker-3", "iv-4");
+        expect(await store.listWorkersWithUndeletedIdPhotos(10)).toEqual([
+          "worker-1",
+          "worker-2",
+          "worker-3",
+        ]);
+        expect(await store.listWorkersWithUndeletedIdPhotos(2)).toEqual([
+          "worker-1",
+          "worker-2",
+        ]);
+      });
+
+      it("listWorkersWithUndeletedIdPhotos：证件照全删的 Worker 不出现", async () => {
+        await verify(store, "worker-1", "iv-1");
+        await store.submit(submissionFor("worker-1", "iv-2"));
+        await verify(store, "worker-2", "iv-3");
+        await store.markIdPhotoDeleted("iv-1", DELETED_AT);
+        await store.markIdPhotoDeleted("iv-2", DELETED_AT);
+        expect(await store.listWorkersWithUndeletedIdPhotos(10)).toEqual(["worker-2"]);
+      });
+
+      it("undeletedIdPhotosFor：返回该 Worker 全部未删证件照的 {id, idPhotoRef}，按 seq 升序", async () => {
+        await verify(store, "worker-1", "iv-1");
+        await store.submit(submissionFor("worker-1", "iv-2"));
+        await verify(store, "worker-2", "iv-3");
+        expect(await store.undeletedIdPhotosFor("worker-1")).toEqual([
+          { id: "iv-1", idPhotoRef: "identity/id-photo-iv-1.jpg" },
+          { id: "iv-2", idPhotoRef: "identity/id-photo-iv-2.jpg" },
+        ]);
+      });
+
+      it("undeletedIdPhotosFor：没有记录 / 形状不合格的 workerId 返回空数组", async () => {
+        await verify(store, "worker-1", "iv-1");
+        expect(await store.undeletedIdPhotosFor("worker-2")).toEqual([]);
+        expect(await store.undeletedIdPhotosFor("../worker-1")).toEqual([]);
+      });
+
+      it("markIdPhotoDeleted：写 id_photo_deleted_at，这条记录不再出现在两个待删查询里，自拍 ref 与其余字段不变", async () => {
+        const approved = await verify(store, "worker-1", "iv-1");
+        await store.markIdPhotoDeleted("iv-1", DELETED_AT);
+        const after = await store.latestFor("worker-1");
+        expect(after?.idPhotoDeletedAt?.getTime()).toBe(DELETED_AT.getTime());
+        // 只写删除时刻：idPhotoRef / selfieRef / 状态 / 密文等其余字段不变
+        // （ADR 0021：删除后核验结果与审核记录都保留）。
+        expectSameRecord(after, { ...approved, idPhotoDeletedAt: DELETED_AT });
+        expect(await store.listWorkersWithUndeletedIdPhotos(10)).toEqual([]);
+        expect(await store.undeletedIdPhotosFor("worker-1")).toEqual([]);
+      });
+
+      it("markIdPhotoDeleted：对已删记录不覆盖第一次的删除时间；对不存在的 id 静默返回", async () => {
+        await verify(store, "worker-1", "iv-1");
+        await store.markIdPhotoDeleted("iv-1", DELETED_AT);
+        await store.markIdPhotoDeleted("iv-1", LATER_AT);
+        expect((await store.latestFor("worker-1"))?.idPhotoDeletedAt?.getTime()).toBe(
+          DELETED_AT.getTime(),
+        );
+        await expect(
+          store.markIdPhotoDeleted("no-such-id", DELETED_AT),
+        ).resolves.toBeUndefined();
+      });
+
+      it("setRetentionHold：之后 retentionHoldFor 返回 reason / by / at；再次 set 覆盖为新值", async () => {
+        await store.setRetentionHold("worker-1", {
+          reason: "Dispute under investigation",
+          by: "operator-1",
+          at: HOLD_AT,
+        });
+        expect(await store.retentionHoldFor("worker-1")).toEqual({
+          reason: "Dispute under investigation",
+          by: "operator-1",
+          at: HOLD_AT,
+        });
+        await store.setRetentionHold("worker-1", {
+          reason: "Updated: police request",
+          by: "operator-2",
+          at: HOLD_AT_2,
+        });
+        expect(await store.retentionHoldFor("worker-1")).toEqual({
+          reason: "Updated: police request",
+          by: "operator-2",
+          at: HOLD_AT_2,
+        });
+      });
+
+      it("retentionHoldFor：没有标记 / 形状不合格的 workerId 返回 null；读出的 Date 改动不影响存储", async () => {
+        expect(await store.retentionHoldFor("worker-1")).toBeNull();
+        expect(await store.retentionHoldFor("../worker-1")).toBeNull();
+        await store.setRetentionHold("worker-1", {
+          reason: "Dispute under investigation",
+          by: "operator-1",
+          at: HOLD_AT,
+        });
+        const hold = await store.retentionHoldFor("worker-1");
+        if (hold === null) throw new Error("hold 应该存在");
+        hold.at.setTime(0);
+        expect((await store.retentionHoldFor("worker-1"))?.at.getTime()).toBe(
+          HOLD_AT.getTime(),
+        );
+      });
+
+      it("clearRetentionHold：之后返回 null；对没有标记的 Worker clear 不报错", async () => {
+        await store.setRetentionHold("worker-1", {
+          reason: "Dispute under investigation",
+          by: "operator-1",
+          at: HOLD_AT,
+        });
+        await store.clearRetentionHold("worker-1");
+        expect(await store.retentionHoldFor("worker-1")).toBeNull();
+        await expect(store.clearRetentionHold("worker-2")).resolves.toBeUndefined();
+      });
     });
   });
 }

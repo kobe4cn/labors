@@ -1,7 +1,8 @@
 /**
  * 身份核验（Identity Verification，#2513 拆 1/3：本文件做记录的写入、
- * 基本读取与状态推导（identityStatusOf，#2531），证件照删除与「调查
- * 中，暂停删除」由 #2532 做）。GLOSSARY 里暂无本词条：Worker 提交
+ * 基本读取、状态推导（identityStatusOf，#2531），以及证件照待删查询、
+ * 删除标记与「调查中，暂停删除」标记（#2532）；删除调度与保留规则由
+ * #2524 做，标记页面由 #2527 做）。GLOSSARY 里暂无本词条：Worker 提交
  * 证件照与自拍、Operator 审核，通过后 Worker 才能继续 Grab（#2519
  * 接门槛）。
  *
@@ -39,7 +40,7 @@ export interface IdentityVerification {
   reviewedBy?: string;
   reviewedAt?: Date;
   submittedAt: Date;
-  /** 证件照删除时刻（#2524 的保留规则写，本票只存列）。 */
+  /** 证件照删除时刻（#2524 的保留规则经 markIdPhotoDeleted 写，只写时间戳，不清 ref）。 */
   idPhotoDeletedAt?: Date;
   /** 姓名密文；只有已通过的记录带。 */
   legalNameEnc?: string;
@@ -85,6 +86,18 @@ export type IdentityVerificationWriteResult =
         | "not-found";
     };
 
+/**
+ * Worker 级「调查中，暂停删除」标记（#2532，ADR 0021）：有标记期间该
+ * Worker 的证件照不按保留规则删除（删除调度由 #2524 做，页面由 #2527
+ * 做）。reason 由 Operator 填写、可能含个人信息，不进日志和错误信息。
+ */
+export interface RetentionHold {
+  reason: string;
+  /** 设置标记的 Operator user id。 */
+  by: string;
+  at: Date;
+}
+
 export interface IdentityVerificationStore {
   /**
    * 提交新记录（pending）。该 Worker 已有 pending 记录时返回
@@ -128,6 +141,33 @@ export interface IdentityVerificationStore {
    * Worker 调 identityStatusOf 的结论一致；形状不合格的 id 按没有处理。
    */
   verifiedWorkerIds(ids: readonly string[], today: string): Promise<Set<string>>;
+  /**
+   * 还有未删证件照的 Worker id（#2524 的删除调度找候选）：任一条记录
+   * idPhotoDeletedAt 为空就算，去重后按 workerId 升序截 limit。
+   * limit 不是正整数（含非有限数、小数）返回空数组。
+   */
+  listWorkersWithUndeletedIdPhotos(limit: number): Promise<string[]>;
+  /**
+   * 该 Worker 全部未删证件照记录的 {id, idPhotoRef}（记录只追加，pending /
+   * rejected / verified 都算），按 seq 升序。形状不合格的 workerId 按
+   * 「没有」处理，返回空数组。
+   */
+  undeletedIdPhotosFor(workerId: string): Promise<{ id: string; idPhotoRef: string }[]>;
+  /**
+   * 写证件照删除时刻（ADR 0021：只写时间戳，不清 id_photo_ref，核验结果
+   * 与审核记录都保留）。对已删的记录不覆盖第一次的删除时间（调度重试
+   * 不改写审计信息）；对不存在的 id 静默返回（幂等）。
+   */
+  markIdPhotoDeleted(id: string, at: Date): Promise<void>;
+  /**
+   * 设置「调查中，暂停删除」标记：每个 Worker 至多一条，再次 set 覆盖为
+   * 新值（页面允许改原因，#2527）。
+   */
+  setRetentionHold(workerId: string, hold: RetentionHold): Promise<void>;
+  /** 取消标记；没有标记时不报错。 */
+  clearRetentionHold(workerId: string): Promise<void>;
+  /** 当前标记；没有标记或形状不合格的 workerId 返回 null。 */
+  retentionHoldFor(workerId: string): Promise<RetentionHold | null>;
 }
 
 /** 通过审核必须带的两项密文缺任一项（undefined、空串、纯空白都算缺），
@@ -234,6 +274,7 @@ function copyOf(record: IdentityVerification): IdentityVerification {
  */
 export class InMemoryIdentityVerificationStore implements IdentityVerificationStore {
   private readonly records: IdentityVerification[] = [];
+  private readonly holds = new Map<string, RetentionHold>();
   private nextSeq = 1;
 
   /** 同步查找：检查与写入之间没有 await，没有交错点。 */
@@ -360,5 +401,55 @@ export class InMemoryIdentityVerificationStore implements IdentityVerificationSt
       }
     }
     return verified;
+  }
+
+  async listWorkersWithUndeletedIdPhotos(limit: number): Promise<string[]> {
+    if (!Number.isInteger(limit) || limit <= 0) return [];
+    const workerIds = new Set<string>();
+    for (const record of this.records) {
+      if (record.idPhotoDeletedAt === undefined) workerIds.add(record.workerId);
+    }
+    // 去重后按 workerId 升序再截 limit（与 PG 的 DISTINCT + ORDER BY 同序）。
+    return [...workerIds].sort().slice(0, limit);
+  }
+
+  async undeletedIdPhotosFor(
+    workerId: string,
+  ): Promise<{ id: string; idPhotoRef: string }[]> {
+    if (!isPlausibleId(workerId)) return [];
+    // records 即 seq 顺序（保存顺序），与 PG 的 ORDER BY seq 一致。
+    return this.records
+      .filter(
+        (record) =>
+          record.workerId === workerId && record.idPhotoDeletedAt === undefined,
+      )
+      .map((record) => ({ id: record.id, idPhotoRef: record.idPhotoRef }));
+  }
+
+  async markIdPhotoDeleted(id: string, at: Date): Promise<void> {
+    // find 是同步查找：形状不合格的 id 查不到，和不存在一样静默返回。
+    const found = this.find(id);
+    if (found === undefined || found.idPhotoDeletedAt !== undefined) return;
+    found.idPhotoDeletedAt = new Date(at.getTime());
+  }
+
+  async setRetentionHold(workerId: string, hold: RetentionHold): Promise<void> {
+    this.holds.set(workerId, {
+      reason: hold.reason,
+      by: hold.by,
+      at: new Date(hold.at.getTime()),
+    });
+  }
+
+  async clearRetentionHold(workerId: string): Promise<void> {
+    this.holds.delete(workerId);
+  }
+
+  async retentionHoldFor(workerId: string): Promise<RetentionHold | null> {
+    if (!isPlausibleId(workerId)) return null;
+    const hold = this.holds.get(workerId);
+    if (hold === undefined) return null;
+    // 存取都复制 Date（写法同 copyOf）。
+    return { reason: hold.reason, by: hold.by, at: new Date(hold.at.getTime()) };
   }
 }
