@@ -25,6 +25,7 @@ import { createCookie } from "react-router";
 
 import { PRESET_CATEGORIES, snapshotOf } from "../app/core/category";
 import { assertCents } from "../app/core/money";
+import { preconditionOf } from "../app/core/marketplace/shared";
 import { EQUIPMENT_IDS } from "../app/core/equipment";
 import { DEFAULT_NO_SHOW_GRACE_MINUTES } from "../app/core/no-show";
 import type { Assignment, GeoFix } from "../app/core/ports";
@@ -10347,6 +10348,57 @@ test.describe.serial("主链路", () => {
       tierCard.locator(`div:has(> dt:text-is("${label}")) > dd`);
     await expect(stat("Current tier")).toHaveText("Newcomer");
     await expect(stat("Concurrent job limit")).toHaveText("10");
+  });
+
+  // No-show 计入 Reliability（#2548 票面 Browser check 的主链路版）：专门
+  // 的 Worker（不动 worker-1 的分数，后面的用例还要它能 Grab）夹具抢一单，
+  // 再照 no-show-rule 的写法把这条 Assignment 转 withdrawn、写 noShowAt
+  // （主链路推进不到宽限截止，规则本身由单测覆盖）。「我的」页 Reliability
+  // 卡片：分数 100 − 40 = 60，扣分记录恰好一条「No-show · 日期 · −40」；
+  // 切到中文同一行仍是 No-show 与 −40。
+  test("「我的」页 Reliability：No-show 扣 40，明细一行 No-show −40，中英文（#2548）", async ({
+    browser,
+  }) => {
+    const worker = await repo.createUser({
+      phone: "+64210025481",
+      role: "worker",
+    });
+    const job = await publishE2eJob("requester-1", "E2E no-show reliability job");
+    const assignment = await grab(worker.id, job.id);
+    await repo.transitionAssignment(
+      { ...assignment, status: "withdrawn", noShowAt: new Date() },
+      preconditionOf("grabbed", assignment),
+    );
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    try {
+      await login(page, "+64210025481", "/worker/me");
+      const card = page
+        .getByRole("heading", { level: 2, name: "Reliability", exact: true })
+        .locator("..");
+      const rows = card.locator("li");
+      await expect(rows).toHaveCount(1);
+      await expect(rows.first()).toHaveText(
+        `No-show · ${formatDayKey(localDayKey(new Date()), "en")} · −40`,
+      );
+      await expect(card).toContainText("60");
+
+      await switchLang(page, "zh-CN", "/worker/me");
+      await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
+      const zhRows = page
+        .getByRole("heading", { level: 2, name: "Reliability", exact: true })
+        .locator("..")
+        .locator("li");
+      await expect(zhRows).toHaveCount(1);
+      await expect(zhRows.first()).toHaveText(
+        `No-show · ${formatDayKey(localDayKey(new Date()), "zh-CN")} · −40`,
+      );
+    } finally {
+      await context.close();
+    }
   });
 
   // 开始后放弃通知 Requester（#1825 浏览器验收沉淀，真实触发）：夹具发一张
