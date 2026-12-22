@@ -1,0 +1,164 @@
+import { and, asc, desc, eq } from "drizzle-orm";
+import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
+import type { Pool } from "pg";
+
+import {
+  type IdentityVerification,
+  missingCiphertextOf,
+  type IdentityVerificationReview,
+  type IdentityVerificationStore,
+  type IdentityVerificationSubmission,
+  type IdentityVerificationWriteResult,
+} from "../core/identity-verification";
+import { isPlausibleId } from "../core/ids";
+import * as schema from "./schema";
+import { isUniqueViolationOn, redactedDbError } from "./postgres-repository";
+
+/**
+ * IdentityVerificationStore 的 PostgreSQL 适配器（ADR 0005：Drizzle 只
+ * 出现在 app/db/）。行为对齐 InMemoryIdentityVerificationStore：列表按
+ * seq 返回；「同一 Worker 至多一条 pending」的并发最终防线是部分唯一
+ * 索引，插入撞 23505 转成与内存实现相同的 already-pending 结果；
+ * review 用「WHERE id AND status='pending'」的条件更新，影响 0 行时再
+ * 区分 not-found 与 not-pending。id 形状不对（含 NUL 的路由参数会让 PG
+ * 抛 invalid byte sequence 的 500）按「没有」处理（#325 口径）。
+ */
+
+type Db = NodePgDatabase<typeof schema>;
+type Row = typeof schema.workerIdentityVerifications.$inferSelect;
+
+function recordFromRow(row: Row): IdentityVerification {
+  // 可空列 NULL 表示没有该值，读回时不带该键（对齐内存实现）。
+  const record: IdentityVerification = {
+    id: row.id,
+    workerId: row.workerId,
+    documentType: row.documentType,
+    expiresOn: row.expiresOn,
+    idPhotoRef: row.idPhotoRef,
+    selfieRef: row.selfieRef,
+    status: row.status,
+    submittedAt: row.submittedAt,
+    seq: row.seq,
+  };
+  if (row.rejectReason !== null) record.rejectReason = row.rejectReason;
+  if (row.reviewedBy !== null) record.reviewedBy = row.reviewedBy;
+  if (row.reviewedAt !== null) record.reviewedAt = row.reviewedAt;
+  if (row.idPhotoDeletedAt !== null) record.idPhotoDeletedAt = row.idPhotoDeletedAt;
+  if (row.legalNameEnc !== null) record.legalNameEnc = row.legalNameEnc;
+  if (row.idNumberEnc !== null) record.idNumberEnc = row.idNumberEnc;
+  return record;
+}
+
+export class PostgresIdentityVerificationStore implements IdentityVerificationStore {
+  private readonly db: Db;
+
+  constructor(pool: Pool) {
+    this.db = drizzle(pool, { schema });
+  }
+
+  async submit(
+    input: IdentityVerificationSubmission,
+  ): Promise<IdentityVerificationWriteResult> {
+    try {
+      const rows = await this.db
+        .insert(schema.workerIdentityVerifications)
+        .values({
+          id: input.id,
+          workerId: input.workerId,
+          documentType: input.documentType,
+          expiresOn: input.expiresOn,
+          idPhotoRef: input.idPhotoRef,
+          selfieRef: input.selfieRef,
+          status: "pending",
+          submittedAt: input.submittedAt,
+        })
+        .returning();
+      return { ok: true, record: recordFromRow(rows[0]) };
+    } catch (error) {
+      if (
+        isUniqueViolationOn(
+          error,
+          "worker_identity_verifications_one_pending_per_worker",
+        )
+      ) {
+        return { ok: false, error: "already-pending" };
+      }
+      // 原始 DrizzleQueryError 的 message / stack 带证件照 ref（#1307）。
+      throw redactedDbError("submitIdentityVerification", error);
+    }
+  }
+
+  async latestFor(workerId: string): Promise<IdentityVerification | undefined> {
+    if (!isPlausibleId(workerId)) return undefined;
+    const rows = await this.db
+      .select()
+      .from(schema.workerIdentityVerifications)
+      .where(eq(schema.workerIdentityVerifications.workerId, workerId))
+      .orderBy(desc(schema.workerIdentityVerifications.seq))
+      .limit(1);
+    return rows[0] === undefined ? undefined : recordFromRow(rows[0]);
+  }
+
+  async listPending(): Promise<IdentityVerification[]> {
+    const rows = await this.db
+      .select()
+      .from(schema.workerIdentityVerifications)
+      .where(eq(schema.workerIdentityVerifications.status, "pending"))
+      .orderBy(asc(schema.workerIdentityVerifications.seq));
+    return rows.map(recordFromRow);
+  }
+
+  async review(
+    id: string,
+    review: IdentityVerificationReview,
+  ): Promise<IdentityVerificationWriteResult> {
+    // 入参校验先于查库（对齐内存实现）：缺密文的通过一律 missing-ciphertext。
+    const missing = missingCiphertextOf(review);
+    if (missing !== undefined) return { ok: false, error: missing };
+    if (!isPlausibleId(id)) return { ok: false, error: "not-found" };
+    // 驳回时不存密文（传入的密文一律不落库），通过时才写两项密文。
+    const changes = review.verified
+      ? {
+          status: "verified" as const,
+          reviewedBy: review.reviewerId,
+          reviewedAt: review.at,
+          legalNameEnc: review.legalNameEnc,
+          idNumberEnc: review.idNumberEnc,
+          rejectReason: null,
+        }
+      : {
+          status: "rejected" as const,
+          reviewedBy: review.reviewerId,
+          reviewedAt: review.at,
+          rejectReason: review.reason ?? null,
+          legalNameEnc: null,
+          idNumberEnc: null,
+        };
+    let rows: Row[];
+    try {
+      rows = await this.db
+        .update(schema.workerIdentityVerifications)
+        .set(changes)
+        .where(
+          and(
+            eq(schema.workerIdentityVerifications.id, id),
+            eq(schema.workerIdentityVerifications.status, "pending"),
+          ),
+        )
+        .returning();
+    } catch (error) {
+      // 原始 DrizzleQueryError 的 message / stack 带两项密文（#1307）。
+      throw redactedDbError("reviewIdentityVerification", error);
+    }
+    if (rows[0] !== undefined) return { ok: true, record: recordFromRow(rows[0]) };
+    // 条件更新影响 0 行：记录不存在，或已终态（另一事务先审完）。
+    const existing = await this.db
+      .select({ id: schema.workerIdentityVerifications.id })
+      .from(schema.workerIdentityVerifications)
+      .where(eq(schema.workerIdentityVerifications.id, id))
+      .limit(1);
+    return existing[0] === undefined
+      ? { ok: false, error: "not-found" }
+      : { ok: false, error: "not-pending" };
+  }
+}

@@ -1050,7 +1050,7 @@ class RedactedDbError extends Error {
  * constraint 在 DrizzleQueryError 本身或 cause 上，两层都看（同
  * isPgViolationOn）；原错误不挂 cause，免得被整只打进日志。
  */
-function redactedDbError(operation: string, error: unknown): RedactedDbError {
+export function redactedDbError(operation: string, error: unknown): RedactedDbError {
   let candidate: unknown = error;
   for (
     let depth = 0;
