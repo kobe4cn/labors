@@ -336,6 +336,9 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // 我的工单列表：「质保待处理」徽章（#1570）——这一单有等 Worker 回应的
   // Warranty Claim（只认 open 状态，与详情页返修区块的状态文案不同义）
   "worker.assignments.warrantyPending": "返修申请待处理",
+  // 我的工单列表：No-show 徽章（#2551）——被判 No-show 的单不再显示成
+  // 「已退出」；No-show 照 GLOSSARY 保留英文（同 worker.me.reliability.noShow）
+  "worker.assignments.noShow": "No-show",
   // Worker 设置页（#384）：类目 / 设备 / Service Area（常驻 suburb + 半径）
   "worker.me.metaTitle": "我的设置 · Worko",
   "worker.me.title": "我的设置",

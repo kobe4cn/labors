@@ -9653,6 +9653,40 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("Reliability −40", { exact: true })).toBeVisible();
     await expect(page.getByText("已放弃")).toHaveCount(0);
     await expect(page.getByRole("button", { name: "提交签到" })).toHaveCount(0);
+
+    // 5. 「我的任务」列表的 No-show 徽章（#2551，票面 Browser check）：
+    //    Completed 组里这张单的卡片恰好一张，徽章是 "No-show"，不再是
+    //    "Withdrawn"；切到中文同一张卡仍是 "No-show"，不是「已退出」。
+    //    对照（放弃的单在列表仍显示 Withdrawn / 已退出）由 #631 放弃
+    //    用例的既有断言覆盖。上面规则把两张挪过截止的单都判了 No-show，
+    //    这里按 href 只看其中一张卡。
+    const completedGroup = page.locator("section", {
+      has: page.getByRole("heading", { name: "Completed" }),
+    });
+    const noShowListCard = completedGroup.locator(
+      `a[href="/worker/assignments/${lateAssignment.id}"]`,
+    );
+    await expect(noShowListCard).toHaveCount(1);
+    await expect(
+      noShowListCard.getByText("No-show", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      noShowListCard.getByText("Withdrawn", { exact: true }),
+    ).toHaveCount(0);
+    await switchLang(page, "zh-CN", "/worker/assignments");
+    const completedGroupZh = page.locator("section", {
+      has: page.getByRole("heading", { name: "已完成" }),
+    });
+    const noShowListCardZh = completedGroupZh.locator(
+      `a[href="/worker/assignments/${lateAssignment.id}"]`,
+    );
+    await expect(noShowListCardZh).toHaveCount(1);
+    await expect(
+      noShowListCardZh.getByText("No-show", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      noShowListCardZh.getByText("已退出", { exact: true }),
+    ).toHaveCount(0);
     await switchLang(page, "en", "/worker/assignments");
     } finally {
       await context.close();
