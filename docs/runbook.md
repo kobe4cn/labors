@@ -129,6 +129,7 @@ git grep -nE 'process\.env' -- app scripts ':!*.test.ts'
 | `STRIPE_WEBHOOK_SECRET` | 回调验签，缺了回调推不动付款 | Stripe webhook 签发 | Stripe 控制台 webhook 设置或 stripe listen | 两者 | 缺了启动即失败；收款开关也要求它（#1179） |
 | `STRIPE_ALLOW_TEST_KEYS` | 预发布在生产配置上用测试密钥联调的放行开关 | 字面 true | 自己 | 仅 Web（发布路径的收款判定） | 可选：不配即关；生产 live 不应设，联调完去掉（#1179） |
 | `STRIPE_API_BASE` | Stripe SDK 请求地址（只给本机替身） | https 主机或本机 http 地址，不带路径、查询 | 自己（一般不配） | 两者 | 可选：不配用官方地址；配了不合规启动即失败（#1451） |
+| `LINZ_BASEMAPS_API_KEY` | 抢单页地图的 LINZ Basemaps 底图 key（浏览器可见、绑定域名，不是密钥；和 `LINZ_API_KEY` 不是同一个 key） | LINZ 签发，生产用 Developer key | 人工在 LINZ Basemaps 申请（#2449） | 仅 Web | 可选：不配不拦启动，抢单页地图降级（#2573，ADR 0020） |
 | `ADDRESSFINDER_KEY` | 地址补全凭据之一 | AddressFinder 签发 | AddressFinder 控制台 | 两者 | 两个凭据缺一个启动即失败；补全没有关闭退路（#1360） |
 | `ADDRESSFINDER_SECRET` | 地址补全凭据之二 | 同上 | AddressFinder 控制台 | 两者 | 同上 |
 | `ADDRESSFINDER_API_BASE` | 补全上游地址（只给本机替身） | 规则同 `STRIPE_API_BASE` | 自己（一般不配） | 两者 | 可选：不配用官方地址；不合规启动即失败（#1358） |
@@ -716,6 +717,7 @@ OIDC 部署角色（`infra/github-oidc.tf`）；task 角色的 `ssmmessages` 通
 
 | 告警名 | 含义 | 第一步处理 | 所在 tf 文件 |
 | --- | --- | --- | --- |
+| `…-ops-alert-no-show-failed` | 调度规则把过了宽限还没 Check-in 的 Assignment 判为 No-show（转 withdrawn、写 noShowAt）时写库抛错，这条 Assignment 留在 grabbed | [小节](#告警-ops-alert-no-show-failed)：按 `error=` 看原因，下一轮调度会再试；同一 `assignmentId` 连续多轮出现再查数据库 | `infra/monitoring.tf` |
 | `…-ops-alert-payment-failed-refund-error` | 付款失败后的自动全额退款抛错 | [小节](#告警-ops-alert-payment-failed-refund-error)：按 `error=` 看原因，Stripe 侧查请求日志 | `infra/monitoring.tf` |
 | `…-ops-alert-payment-failed-refunded` | 付款失败后钱又到账，已自动全额退回 | [小节](#告警-ops-alert-payment-failed-refunded)：不用处理，留作对账证据 | `infra/monitoring.tf` |
 | `…-ops-alert-payment-fallback-mismatch` | 无 intent 时按事件补写，金额/币种/customer 对不上 | [小节](#告警-ops-alert-payment-fallback-mismatch)：到 Stripe 后台核对，不是本单的钱原路退款 | `infra/monitoring.tf` |
@@ -767,6 +769,17 @@ metric filter（oneoff 任务也写 scheduler 组），聚合计数；5 分钟�
 主题 ARN，到 SNS 控制台核对订阅状态。
 
 各 key 的含义与第一步处理：
+
+### 告警 `[ops-alert] no-show-failed`
+
+No-show 判定（#2546，GLOSSARY「No-show」、ADR 0022）：调度推进时，Time
+Window 开始 + 该 Category 宽限分钟数已过、仍是 grabbed（没 Check-in）的
+Assignment 转 withdrawn 并写 `noShowAt`。对某一条写库抛错时打这条告警（落
+scheduler 组），其余 Assignment 照常判定；告警带 `assignmentId`、`jobId`，
+`error=` 只是错误类名（不带 message，可能含隐私）。这条 Assignment 留在
+grabbed、账本不动，下一轮调度会再试。第一步处理：按 `error=` 看原因（多半是
+数据库问题）；同一 `assignmentId` 连续多轮出现才需要人工介入，先查数据库连通性
+与这条 Assignment 的当前状态。
 
 ### 告警 `[ops-alert] stripe-collection-disabled`
 

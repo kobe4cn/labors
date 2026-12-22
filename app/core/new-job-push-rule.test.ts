@@ -37,6 +37,11 @@ const NEW_JOB_SMS_EN =
 async function setup(options: {
   /** 短信白名单的谓词（#2471），传给 newJobPushRule。 */
   smsAllows?: (phone: string) => boolean;
+  /** 身份核验门禁的谓词（#2567），传给 newJobPushRule。 */
+  verifiedWorkers?: (
+    ids: readonly string[],
+    today: string,
+  ) => Promise<ReadonlySet<string>>;
 } = {}) {
   const clock = new FakeClock(NOW);
   const repo = new InMemoryRepository();
@@ -66,6 +71,7 @@ async function setup(options: {
         }),
         clock,
         smsAllows: options.smsAllows,
+        verifiedWorkers: options.verifiedWorkers,
       }),
     ],
   });
@@ -189,6 +195,37 @@ describe("newJobPushRule（advanceToNow 注入 dueRules）", () => {
     expect(claimedFor).toEqual([inside.id]);
     expect(pushNotifier.items.map((n) => n.userId)).toEqual([inside.id]);
     expect(sms.sent).toEqual([{ phone: insidePhone, message: NEW_JOB_SMS_EN }]);
+  });
+
+  it("身份核验门禁（#2567）：传了 verifiedWorkers 时未核验的 Worker 没有推送记录（claimJobPush 不被调用），站内和短信都不发；已核验的照常", async () => {
+    // 谓词按这个集合判定，Worker 建好后把已核验的 id 放进去。
+    const verifiedIds = new Set<string>();
+    const { repo, marketplace, pushNotifier, sms } = await setup({
+      verifiedWorkers: async (ids) =>
+        new Set([...ids].filter((id) => verifiedIds.has(id))),
+    });
+    const requester = await repo.createUser({
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const inside = await workerWithProfile(repo, "+64210000002");
+    verifiedIds.add(inside.id);
+    const outside = await workerWithProfile(repo, "+64210000003");
+    const job = await marketplace.publishJob(publishInput(requester.id));
+    const claimedFor: string[] = [];
+    const originalClaim = repo.claimJobPush.bind(repo);
+    repo.claimJobPush = async (input) => {
+      claimedFor.push(input.workerId);
+      return originalClaim(input);
+    };
+
+    await marketplace.advanceToNow();
+
+    expect(claimedFor).toEqual([inside.id]);
+    expect(pushNotifier.items.map((n) => n.userId)).toEqual([inside.id]);
+    expect(sms.sent).toEqual([
+      { phone: "+64210000002", message: NEW_JOB_SMS_EN },
+    ]);
   });
 
   it("只发布、不推进：谁都收不到，Job 上也没有 newJobPushedAt", async () => {

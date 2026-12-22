@@ -1662,6 +1662,132 @@ export function repositoryContract(
       expect(await repo.listAbandonedWorkers([])).toEqual([]);
     });
 
+    it("listOverdueGrabbedAssignments 粗筛 Time Window 已开始、仍 grabbed 的 Assignment：开始当刻在内、早 1ms 不算，open / 已 Check-in / 已判 No-show / 已放弃 / 窗口未开始的都不在（#2546）", async () => {
+      const start = new Date("2026-01-05T09:00:00.000Z");
+      // job1：仍 grabbed，候选。
+      const job1 = await repo.saveJob(newJob(1));
+      const a1 = await claimOrFail(repo, job1.id, "worker-1");
+      // job2：没人 Grab（open）。
+      await repo.saveJob(newJob(2));
+      // job3：已 Check-in。
+      const job3 = await repo.saveJob(newJob(3));
+      const a3 = await claimOrFail(repo, job3.id, "worker-3");
+      expect(
+        await repo.transitionAssignment(
+          { ...a3, status: "checkedIn", checkedInAt: start },
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toBeDefined();
+      // job4：已判过 No-show（withdrawn + noShowAt），Job 仍 grabbed。
+      const job4 = await repo.saveJob(newJob(4));
+      const a4 = await claimOrFail(repo, job4.id, "worker-4");
+      expect(
+        await repo.transitionAssignment(
+          { ...a4, status: "withdrawn", noShowAt: start },
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toEqual({ ...a4, status: "withdrawn", noShowAt: start });
+      // job5：已放弃，Job 回 open。
+      const job5 = await repo.saveJob(newJob(5));
+      const a5 = await claimOrFail(repo, job5.id, "worker-5");
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          { ...a5, status: "withdrawn", abandonedAt: start },
+          preWithoutVariations("grabbed", 0),
+          "open",
+          [],
+        ),
+      ).toBeDefined();
+      // job6：10:00 才开始。
+      const job6 = await repo.saveJob(newJobWithWindow(6, 10, 12));
+      const a6 = await claimOrFail(repo, job6.id, "worker-6");
+
+      const grabbed1 = await repo.getJob(job1.id);
+      const grabbed6 = await repo.getJob(job6.id);
+      expect(
+        await repo.listOverdueGrabbedAssignments(new Date(start.getTime() - 1)),
+      ).toEqual([]);
+      expect(await repo.listOverdueGrabbedAssignments(start)).toEqual([
+        { assignment: a1, job: grabbed1 },
+      ]);
+      expect(
+        await repo.listOverdueGrabbedAssignments(new Date("2026-01-05T10:00:00.000Z")),
+      ).toEqual([
+        { assignment: a1, job: grabbed1 },
+        { assignment: a6, job: grabbed6 },
+      ]);
+    });
+
+    it("listUnresolvedNoShows 一次查出未处理的 No-show：Job 已离开 grabbed 的、带 abandonedAt 的、同一 Job 上有更新 Assignment 的旧行都不在（#2546）", async () => {
+      const at = new Date("2026-01-05T09:30:00.000Z");
+      // job1：普通 No-show，Job 仍 grabbed，在结果里。
+      const job1 = await repo.saveJob(newJob(1));
+      const a1 = await claimOrFail(repo, job1.id, "worker-1");
+      const noShow1 = await repo.transitionAssignment(
+        { ...a1, status: "withdrawn", noShowAt: at },
+        preWithoutVariations("grabbed", 0),
+      );
+      expect(noShow1).toEqual({ ...a1, status: "withdrawn", noShowAt: at });
+      // job2：No-show 后 Job 已被取消（离开 grabbed）。
+      const job2 = await repo.saveJob(newJob(2));
+      const a2 = await claimOrFail(repo, job2.id, "worker-2");
+      const noShow2 = await repo.transitionAssignment(
+        { ...a2, status: "withdrawn", noShowAt: at },
+        preWithoutVariations("grabbed", 0),
+      );
+      if (noShow2 === undefined) throw new Error("job2 的 No-show 没写成");
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          noShow2,
+          preconditionOf("withdrawn", noShow2),
+          "cancelled",
+          [],
+        ),
+      ).toBeDefined();
+      // job3：旧行 a3 写着 noShowAt，同一 Job 上有更新的 b3。造法受
+      // assignments_job_id_active_unique（abandoned_at IS NULL 至多一条）
+      // 约束：a3 先放弃让出索引位，b3 Grab 后放弃（Job 留 grabbed），再
+      // 把 a3 改成 No-show 并清掉 abandonedAt。
+      const job3 = await repo.saveJob(newJob(3));
+      const a3 = await claimOrFail(repo, job3.id, "worker-3");
+      const abandoned3 = await repo.transitionAssignmentAndJobWithEntries(
+        { ...a3, status: "withdrawn", abandonedAt: at },
+        preWithoutVariations("grabbed", 0),
+        "open",
+        [],
+      );
+      if (abandoned3 === undefined) throw new Error("a3 放弃没写成");
+      const b3 = await claimOrFail(repo, job3.id, "worker-4");
+      expect(
+        await repo.transitionAssignment(
+          { ...b3, status: "withdrawn", abandonedAt: at },
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toBeDefined();
+      const { abandonedAt: _cleared, ...a3WithoutAbandon } = abandoned3;
+      expect(
+        await repo.transitionAssignment(
+          { ...a3WithoutAbandon, noShowAt: at },
+          preconditionOf("withdrawn", abandoned3),
+        ),
+      ).toEqual({ ...a3, status: "withdrawn", noShowAt: at });
+      // job4：noShowAt 与 abandonedAt 都有值（已按放弃处理过）。
+      const job4 = await repo.saveJob(newJob(4));
+      const a4 = await claimOrFail(repo, job4.id, "worker-5");
+      expect(
+        await repo.transitionAssignment(
+          { ...a4, status: "withdrawn", noShowAt: at, abandonedAt: at },
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toBeDefined();
+
+      expect(await repo.getJob(job3.id)).toMatchObject({ status: "grabbed" });
+      expect(await repo.getJob(job4.id)).toMatchObject({ status: "grabbed" });
+      expect(await repo.listUnresolvedNoShows()).toEqual([
+        { assignment: noShow1, job: await repo.getJob(job1.id) },
+      ]);
+    });
+
     // #2259：Favorite / Block 名单页按 owner 一次查出每位 Worker 最近
     // 一张 Job。口径见端口注释：requesterId 是这位 owner、abandonedAt
     // 无值才算，同刻按后 Grab 的（seq 大者）打平；放弃的那条必须排除，

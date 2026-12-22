@@ -24,7 +24,12 @@
 // 抢推送名额之前——不写推送记录、不占当日上限、也不发站内
 // newJobAvailable（SmsNotifier 包着站内渠道，不跳过会每轮重复推）。
 // 名单只配在开发和验收环境（生产配了由启动判定拒绝），不传谓词时行为
-// 完全不变、也不查号码。选人条件集中在
+// 完全不变、也不查号码。#2567 再按身份核验（ADR 0021）跳过：核验当前
+// 没通过的 Worker 不推（可选 deps.verifiedWorkers，marketplace.server.ts
+// 注入 getServerIdentityVerificationStore().verifiedWorkerIds；core 不
+// 依赖核验存储层，只收谓词），同样放在抢推送名额之前——不写推送记录、
+// 不占当日上限、也不发站内 newJobAvailable；没注入时行为不变、不查核验
+// 记录。选人条件集中在
 // shouldPush，后续的过滤直接加在那里。
 //
 // 本模块静态 import worker-visibility（连带 nz-suburbs 约 234KB 数据表）：
@@ -117,6 +122,15 @@ async function shouldPush(
 }
 
 /**
+ * 身份核验门禁的谓词（#2567）：按候选 Worker id 批量返回「当前核验通过」
+ * 的集合，today 是 localDayKey 的奥克兰本地日。两条推送规则原样透传。
+ */
+export type VerifiedWorkers = (
+  ids: readonly string[],
+  today: string,
+) => Promise<ReadonlySet<string>>;
+
+/**
  * 给一个已发布的 Job 推送新 Job 通知：可见性判定通过、且在推送时刻
  * 所处开放阶段里有资格 Grab 的 Worker 每人一条 newJobAvailable（#652
  * 拆 1/3）。阶段与 Requester 标记在循环前各查一次（整轮共用一份），
@@ -137,6 +151,12 @@ export async function pushNewJob(
     clock: Clock;
     /** 短信白名单的谓词（#2471），可省；号码按 User.phone 的 E.164 原值传入。 */
     smsAllows?: (phone: string) => boolean;
+    /**
+     * 身份核验门禁的谓词（#2567，ADR 0021），可省：按候选 Worker id
+     * 批量查「当前核验通过」的集合（today 是 localDayKey 的奥克兰本地
+     * 日，expiresOn >= today 算通过）。不注入时不过滤、也不查核验记录。
+     */
+    verifiedWorkers?: VerifiedWorkers;
   },
   job: Job,
   opts?: { newlyOpenSince?: Date },
@@ -162,6 +182,19 @@ export async function pushNewJob(
       : await deps.repo.getUsersByIds(
           profiles.map((profile) => profile.userId),
         );
+  // 核验门禁按 id 批量查（#2567）：核验记录在核验存储上，WorkerProfile
+  // 没有这个字段，循环里拿不到——整轮一次批量查（verifiedWorkers），
+  // 查库次数不随 Worker 数增长；没注入时不查。today 用 localDayKey
+  // （奥克兰本地日）：与 Grab 门槛的 verifiedWorkerIds 同一判定口径，
+  // 证件到期当天跨 UTC 日不会判错。查询失败整轮抛错，由规则下轮重试。
+  const verifiedWorkers = deps.verifiedWorkers;
+  const verified =
+    verifiedWorkers === undefined
+      ? undefined
+      : await verifiedWorkers(
+          profiles.map((profile) => profile.userId),
+          localDayKey(deps.clock.now()),
+        );
   const markByWorker = new Map(
     marks.map((mark) => [mark.workerId, mark.kind] as const),
   );
@@ -175,6 +208,10 @@ export async function pushNewJob(
   let sent = 0;
   for (const profile of profiles) {
     try {
+      // 未核验的整条跳过（#2567）：放在 shouldPush 与 claimJobPush 之前
+      // ——不发短信、不发站内 newJobAvailable、不写推送记录、不占当日
+      // 上限；名单整轮共用一份。
+      if (verified !== undefined && !verified.has(profile.userId)) continue;
       const now = deps.clock.now();
       if (
         !(await shouldPush(
