@@ -716,6 +716,7 @@ OIDC 部署角色（`infra/github-oidc.tf`）；task 角色的 `ssmmessages` 通
 
 | 告警名 | 含义 | 第一步处理 | 所在 tf 文件 |
 | --- | --- | --- | --- |
+| `…-ops-alert-no-show-failed` | 调度规则把过了宽限还没 Check-in 的 Assignment 判为 No-show（转 withdrawn、写 noShowAt）时写库抛错，这条 Assignment 留在 grabbed | [小节](#告警-ops-alert-no-show-failed)：按 `error=` 看原因，下一轮调度会再试；同一 `assignmentId` 连续多轮出现再查数据库 | `infra/monitoring.tf` |
 | `…-ops-alert-payment-failed-refund-error` | 付款失败后的自动全额退款抛错 | [小节](#告警-ops-alert-payment-failed-refund-error)：按 `error=` 看原因，Stripe 侧查请求日志 | `infra/monitoring.tf` |
 | `…-ops-alert-payment-failed-refunded` | 付款失败后钱又到账，已自动全额退回 | [小节](#告警-ops-alert-payment-failed-refunded)：不用处理，留作对账证据 | `infra/monitoring.tf` |
 | `…-ops-alert-payment-fallback-mismatch` | 无 intent 时按事件补写，金额/币种/customer 对不上 | [小节](#告警-ops-alert-payment-fallback-mismatch)：到 Stripe 后台核对，不是本单的钱原路退款 | `infra/monitoring.tf` |
@@ -767,6 +768,17 @@ metric filter（oneoff 任务也写 scheduler 组），聚合计数；5 分钟�
 主题 ARN，到 SNS 控制台核对订阅状态。
 
 各 key 的含义与第一步处理：
+
+### 告警 `[ops-alert] no-show-failed`
+
+No-show 判定（#2546，GLOSSARY「No-show」、ADR 0022）：调度推进时，Time
+Window 开始 + 该 Category 宽限分钟数已过、仍是 grabbed（没 Check-in）的
+Assignment 转 withdrawn 并写 `noShowAt`。对某一条写库抛错时打这条告警（落
+scheduler 组），其余 Assignment 照常判定；告警带 `assignmentId`、`jobId`，
+`error=` 只是错误类名（不带 message，可能含隐私）。这条 Assignment 留在
+grabbed、账本不动，下一轮调度会再试。第一步处理：按 `error=` 看原因（多半是
+数据库问题）；同一 `assignmentId` 连续多轮出现才需要人工介入，先查数据库连通性
+与这条 Assignment 的当前状态。
 
 ### 告警 `[ops-alert] stripe-collection-disabled`
 
