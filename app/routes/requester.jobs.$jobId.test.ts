@@ -33,6 +33,7 @@ import type { Translator } from "../core/ports";
 // Core 靠 name 兜底识别（isRatingAlreadyExistsError），无需同实例。
 import { RatingAlreadyExistsError } from "../core/ports";
 import { preconditionOf } from "../core/marketplace/shared";
+import { noShowAutoCancelAt } from "../core/no-show-auto-cancel";
 import { noShowRule } from "../core/no-show-rule";
 import { VariationRejectedError } from "../core/variation-rejected";
 import { checkInOpensAt } from "../core/check-in-rejected";
@@ -5401,13 +5402,83 @@ describe("/requester/jobs/:jobId：No-show 后取消（#2602）", () => {
     );
 
     // 取消后的页面：没有「退款 0」的 Grab 后取消金额卡（postGrabCancel
-    // 按 noShowAt 排除），正确的退款卡由下一张子票补。
+    // 按 noShowAt 排除）；退款卡换成两行全退（#2603，refundCardAmounts
+    // 把 No-show 行视为非当前 Assignment），金额与取消前确认块一致。
     const data = (await requesterJobDetail.loader(
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
-    )) as { status: string; postGrabCancel: unknown; refund: unknown };
+    )) as {
+      status: string;
+      postGrabCancel: unknown;
+      refund: {
+        jobPrice: { refundedCents: number };
+        serviceFee: { refundedCents: number };
+      } | null;
+    };
     expect(data.status).toBe("cancelled");
     expect(data.postGrabCancel).toBeNull();
-    expect(data.refund).toBeNull();
+    // 网关还没退（测试里没有退款派发记录）：两行都是处理中，金额各是
+    // SECURED / FEE 净额（页面显示 Refund processing 区）。
+    expect(data.refund).toEqual({
+      jobPrice: {
+        refundedCents: 0,
+        processingCents: 12000,
+        notAutoRefundedCents: 0,
+      },
+      serviceFee: {
+        refundedCents: 0,
+        processingCents: 630,
+        notAutoRefundedCents: 0,
+      },
+    });
+  });
+
+  it("已判 No-show 的 grabbed 单：loader 下发 noShow 卡数据（判定时间、自动取消时限、两行退款金额）（#2603）", async () => {
+    const { requesterJobDetail, job, cookie, grabbed } = await noShowJudgedJob();
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      noShow: {
+        noShowAtText: string;
+        autoCancelAtText: string;
+        refundCents: number;
+        serviceFeeCents: number;
+      } | null;
+    };
+
+    // 判定时间来自 noShowAt（noShowRule 跑的时钟时刻），自动取消时限是
+    // min(noShowAt + 2h, timeWindow.end)。判定在 2027-01-11T20:30Z，窗口
+    // 结束在 22:00Z：+2h 的 22:30Z 晚于窗口结束，取 22:00Z。
+    expect(data.noShow).toEqual({
+      noShowAtText: expect.any(String),
+      autoCancelAtText: expect.any(String),
+      refundCents: 12000,
+      serviceFeeCents: 630,
+    });
+    const judged = await workerRouteState.repo!.getAssignment(grabbed.id);
+    const expectedAutoCancelAt = noShowAutoCancelAt(
+      judged!.noShowAt!,
+      (await workerRouteState.repo!.getJob(job.id))!,
+    );
+    expect(data.noShow?.autoCancelAtText).toBe(
+      formatDateTime(expectedAutoCancelAt, "en"),
+    );
+    expect(data.noShow?.noShowAtText).toBe(
+      formatDateTime(judged!.noShowAt!, "en"),
+    );
+  });
+
+  it("没有 No-show 的 grabbed 单：noShow 是 null，不显示卡片（#2603）", async () => {
+    const { requesterJobDetail, marketplace, commitLogin } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    await marketplace.grab("worker-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { noShow: unknown };
+
+    expect(data.noShow).toBeNull();
   });
 
   it("页面过期：打开后单已取消，提交取消返回 409 且没有新分录（#2602）", async () => {
