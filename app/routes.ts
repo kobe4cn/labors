@@ -135,6 +135,9 @@ export default [
     // Credential 审核队列（#497）：待审核申请，通过 / 驳回，
     // 导航入口由 #14 的最后一张子票接上。
     route("operator/credentials", "routes/operator.credentials.tsx"),
+    // 身份核验审核队列（#2517，身份核验 5b/14）：待审核核验，本票先做
+    // 驳回，「通过」由下一张子票接上。
+    route("operator/identity", "routes/operator.identity.tsx"),
     // Operator 的 Worker 列表页（#2013，Ban 1c-1）：只读。下 Ban / 解除
     // 表单由 #2014 加；导航入口由 #1940 接上。
     route("operator/workers", "routes/operator.workers.tsx"),
