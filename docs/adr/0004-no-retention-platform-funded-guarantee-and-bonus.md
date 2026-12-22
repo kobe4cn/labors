@@ -26,6 +26,7 @@ Requester 看到的价格由两部分组成：Job 价格，即 Worker 到手的�
 1. Service Fee 付款后即为平台收入，不按单留存，不会因为某个 Worker 的履约情况退给 Requester 或补给 Worker。
    - 补充（2026-12，#11 / #19）：Grab 之前 Job 还没有成交，不存在「Worker 的履约情况」。Job 过期或在 Grab 前取消时，Service Fee 随 Job 价格一起退还；Grab 前改价时按新价格重算、多退少补。Grab 之后（含 Requester 取消、Worker Abandonment、拒绝 Variation）Service Fee 一律不退（例外见下条）。
    - 例外（2026-12，#777）：Worker 在 Time Window 开始前 Abandonment 时 Job 回到 open、当下无人 Grab，之后被 Requester 取消或到点自动过期，都按「Grab 之前」处理，Service Fee 随 Job 价格一起退还（人已拍板，见 #777 决定评论）。理由：Requester 最终没有得到服务，也不是 Requester 的原因；回到 open 就等于没被 Grab。是否退还只看 Job 当前是否处于已 Grab 状态，期间被别人重新 Grab 后再取消，照旧不退；退的是 Requester 自己付的 Service Fee，不按单留存，也不因 Worker 履约而退补，不构成上面边界 1 所指的「按单留存或退还」。
+   - 例外（2026-12，No-show，#2533）：Worker Grab 后到点未 Check-in 被判 No-show 时，其后的取消——Requester 主动取消、不处理时系统自动取消、重新放出后无人 Grab 过期——全额退款，包含 Service Fee，差额由平台承担（人已拍板，见 [ADR 0022](0022-no-show-full-refund-including-service-fee.md)）。理由与上一条例外相同：Requester 没有得到服务，也不是 Requester 的原因；退的仍是 Requester 自己支付的 Service Fee，不按单留存，也不因 Worker 履约而退补，不构成上面边界 1 所指的「按单留存或退还」。
 2. Additional Bonus 不和单个 Job 的金额挂钩，不能是"每单 X% 在质保期满后返还"。Bonus 按周期或按 Tier 计算，平台有权调整规则。
 3. Guarantee 由平台的自有资金支付，不从 Worker 的未结金额中预扣。
 4. 价格透明：Requester 能看到 Job 价格和 Service Fee 分别是多少；以 Worker 名义开具的 buyer-created tax invoice 金额等于 Job 价格。
