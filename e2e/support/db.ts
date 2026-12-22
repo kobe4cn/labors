@@ -24,6 +24,7 @@ import type { PaymentGateway, PhotoStore } from "../../app/core/ports";
 import { createStripeGateway } from "../../app/payments/stripe-gateway.server";
 import { createS3Client, S3PhotoStore } from "../../app/photos/s3-photo-store";
 import { PostgresRepository } from "../../app/db/postgres-repository";
+import { ensureSeedVerified, pgSeedIdentity } from "../../app/db/seed-identity";
 import { PostgresDisputeStore } from "../../app/db/postgres-dispute-store";
 import { PostgresWarrantyClaimStore } from "../../app/db/postgres-warranty-claim-store";
 import { PostgresNotifier } from "../../app/db/postgres-notifier";
@@ -37,8 +38,31 @@ if (!databaseUrl) {
 /** 测试进程共用的连接池；进程退出时由 playwright 自动收尾。 */
 export const pool = new Pool({ connectionString: databaseUrl });
 
-/** 走真实 PostgreSQL 适配器的 Repository（ADR 0005：服务端不回退 fake）。 */
-export const repo = new PostgresRepository(pool);
+/**
+ * e2e 测试进程用的 Repository（ADR 0005：服务端不回退 fake）：建 Worker
+ * 时附带一条 verified 且未过期的核验记录（#2518，写法与 seed 一致、幂
+ * 等）——抢单门槛（#2519）上线后现有 e2e 照常能抢。建 Requester /
+ * Operator 不写核验记录。
+ */
+class E2eRepository extends PostgresRepository {
+  async createUser(
+    input: Parameters<PostgresRepository["createUser"]>[0],
+  ): ReturnType<PostgresRepository["createUser"]> {
+    const user = await super.createUser(input);
+    if (input.role === "worker") {
+      await ensureSeedVerified(pgSeedIdentity(pool), user.id, new Date());
+    }
+    return user;
+  }
+}
+
+export const repo = new E2eRepository(pool);
+
+/**
+ * 不写核验记录的直连出口：给要造「未核验」Worker 的场景 e2e 用（#2526）
+ * ——从这里建用户，别让 repo 的自动核验把场景前提覆盖掉。
+ */
+export const rawRepo = new PostgresRepository(pool);
 
 // 测试进程共用的 S3 客户端：marketplace() / disputes() 每次调用都取一份
 // 照片存储，各建客户端的话每个都会留一条到桩的 keep-alive 连接到进程结束。

@@ -8,7 +8,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { InMemoryRepository } from "../core/fakes";
 import { PRESET_CATEGORIES } from "../core/category";
 import { EQUIPMENT_IDS } from "../core/equipment";
+import { InMemoryIdentityVerificationStore } from "../core/identity-verification";
+import { localDayKey } from "../i18n/datetime";
 import { ACCOUNTS, seed } from "./seed";
+import type { SeedIdentity } from "./seed-identity";
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -124,6 +127,54 @@ describe("seed", () => {
           String(msg).includes(expectedPath),
         ),
       ).toBe(true);
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  it("传入 SeedIdentity：worker 各得一条 verified、未过期且证件照已删的记录，requester / operator 不写，重复执行幂等（#2518）", async () => {
+    const repo = new InMemoryRepository();
+    const store = new InMemoryIdentityVerificationStore();
+    // 记录 markIdPhotoDeleted 的调用：只在「提交并通过」之后发生，
+    // 调用次数与参数由此反推出每个 Worker 恰好一条记录、第二遍不再写。
+    const deleted: { recordId: string; at: Date }[] = [];
+    const identity: SeedIdentity = {
+      store,
+      markIdPhotoDeleted: async (recordId, at) => {
+        deleted.push({ recordId, at });
+      },
+    };
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    try {
+      const now = new Date();
+      await seed(repo, ACCOUNTS, identity);
+      await seed(repo, ACCOUNTS, identity);
+
+      const today = localDayKey(now);
+      const worker1 = await store.latestFor("worker-1");
+      const worker2 = await store.latestFor("worker-2");
+      // 两遍合计恰好 2 次 = 首遍每个 Worker 写一条、第二遍幂等跳过。
+      expect(deleted).toHaveLength(2);
+      expect(worker1?.status).toBe("verified");
+      expect(worker2?.status).toBe("verified");
+      // 到期日是今天加 5 年，晚于今天（未过期）。
+      expect(worker1 && worker1.expiresOn > today).toBe(true);
+      expect(worker2 && worker2.expiresOn > today).toBe(true);
+      // 批量判定恰好两个种子 Worker 通过：requester / operator 没有记录。
+      expect(
+        await store.verifiedWorkerIds(
+          ["worker-1", "worker-2", "requester-1", "operator-1", "operator-2"],
+          today,
+        ),
+      ).toEqual(new Set(["worker-1", "worker-2"]));
+      expect(await store.latestFor("requester-1")).toBeUndefined();
+      expect(await store.latestFor("operator-1")).toBeUndefined();
+      // 置证件照已删用的正是这两条记录的 id。
+      expect(deleted.map((call) => call.recordId).sort()).toEqual(
+        [worker1?.id, worker2?.id].sort(),
+      );
+      expect(await store.listPending()).toEqual([]);
     } finally {
       logSpy.mockRestore();
     }
