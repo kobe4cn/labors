@@ -147,17 +147,27 @@ export async function assertNoCoordinateLeak(
     expect(jobsDataCount).toBeGreaterThanOrEqual(1);
   }
   const needles = coordNeedles(device);
+  // 先收集命中项再一次断言（#2576）：地图视图一场有数百个瓦片请求，
+  // 逐个 expect 会产生数万个 trace 步骤、拖爆用例超时；命中项里带上
+  // 位置与坐标串，失败时一眼看出是哪条请求泄露。
+  const requestLeaks: string[] = [];
   for (const request of requests) {
-    for (const needle of needles) {
-      expect(request.url).not.toContain(needle);
-      if (request.postData !== null) {
-        expect(request.postData).not.toContain(needle);
-      }
-      for (const value of Object.values(request.headers)) {
-        expect(value).not.toContain(needle);
+    const fields: Array<[string, string]> = [["url", request.url]];
+    if (request.postData !== null) {
+      fields.push(["postData", request.postData]);
+    }
+    for (const [name, value] of Object.entries(request.headers)) {
+      fields.push([`header ${name}`, value]);
+    }
+    for (const [where, value] of fields) {
+      for (const needle of needles) {
+        if (value.includes(needle)) {
+          requestLeaks.push(`${request.url} ${where} 含 ${needle}`);
+        }
       }
     }
   }
+  expect(requestLeaks).toEqual([]);
   for (const needle of needles) {
     expect(page.url()).not.toContain(needle);
   }
