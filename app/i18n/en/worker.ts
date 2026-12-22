@@ -56,6 +56,11 @@ export default {
   // 距离与说明行标注口径（distanceBasis.current，拼在距离文案后面）。
   "worker.jobs.useCurrentLocation": "Use current location",
   "worker.jobs.distanceBasis.current": "by current location",
+  // 已用当前位置时的完整说明行与「改回常驻地址」按钮（#2566 / #2577）：
+  // 只在挂载后、拿到定位时渲染；改回后说明行回到上面的 distanceNote。
+  "worker.jobs.distanceNote.current":
+    "Distances are estimated from your current location",
+  "worker.jobs.useHomeLocation": "Use home address",
   // 拿不到定位（拒绝 / 不可用 / 超时 / 不支持）的一句提示（#2498）：常驻
   // 区域估算照旧，页面不报错；info Alert（role="status"）挂在按钮下。
   "worker.jobs.currentLocationFailed":
