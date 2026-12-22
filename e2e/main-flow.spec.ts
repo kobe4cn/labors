@@ -6308,6 +6308,113 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 地图本体（#2575 Browser check）：列表视图和其他页面不加载 leaflet，
+  // 切到地图后才加载。e2e 服务没配 LINZ_BASEMAPS_API_KEY（CI）时地图视
+  // 图是降级提示，同样不加载 leaflet；配了 key 时（本地 .env 或启动时带
+  // 环境变量）接着断言：Leaflet 容器、Mount Wellington 聚合点的数字等于
+  // 列表里该区域的单数、点开后弹出框里的卡片与列表同一份距离文案、半径
+  // 按钮切换选中态、点弹出卡片进详情能看到抢单按钮。
+  test("worker-1 可抢列表：地图按需加载 Leaflet、suburb 聚合点与弹出卡片（#2575）", async () => {
+    const jobA = await publishE2eJob("requester-1", "E2E map cluster job A");
+    const jobB = await publishE2eJob("requester-1", "E2E map cluster job B");
+    const page = workerPage!;
+    const leafletRequests: string[] = [];
+    const onRequest = (request: { url(): string }) => {
+      if (/leaflet|job-map-view/i.test(request.url())) {
+        leafletRequests.push(request.url());
+      }
+    };
+    page.on("request", onRequest);
+    try {
+      // 其他页面与列表视图：不请求含 leaflet 的 chunk。
+      await page.goto("/worker/me");
+      // 顶栏和正文各有一个「My settings」标题，等正文那个出现。
+      await expect(
+        page.getByRole("heading", { name: "My settings", exact: true }).last(),
+      ).toBeVisible();
+      await clickNav(page, /^Worker main navigation$/, /^Jobs$/);
+      await expect(page).toHaveURL(/\/worker\/jobs$/);
+      const cardA = page.locator(`ul a[href="/worker/jobs/${jobA.id}"]`);
+      const cardB = page.locator(`ul a[href="/worker/jobs/${jobB.id}"]`);
+      await expect(cardA).toHaveCount(1);
+      await expect(cardB).toHaveCount(1);
+      await page.waitForLoadState("networkidle");
+      expect(leafletRequests).toEqual([]);
+
+      // 列表里的距离文案与 Mount Wellington 取货单数（弹出框要对得上）。
+      const distanceA = await cardA.getByTestId("job-distance").innerText();
+      const distanceB = await cardB.getByTestId("job-distance").innerText();
+      const mwCount = await page
+        .locator("ul a[href^='/worker/jobs/']")
+        .filter({ hasText: "Mount Wellington, Auckland" })
+        .count();
+      expect(mwCount).toBeGreaterThanOrEqual(2);
+
+      const viewNav = page.getByRole("navigation", { name: "View", exact: true });
+      await viewNav.getByRole("link", { name: "Map", exact: true }).click();
+      await expect(page).toHaveURL(/\/worker\/jobs\?view=map$/);
+      const frame = page.getByTestId("job-map");
+      const unavailable = page.getByTestId("job-map-unavailable");
+      await expect(frame.or(unavailable)).toHaveCount(1);
+      if ((await frame.count()) === 0) {
+        // 没配 key：降级提示，不加载 Leaflet。
+        await page.waitForLoadState("networkidle");
+        expect(leafletRequests).toEqual([]);
+        return;
+      }
+
+      // 配了 key：切到地图后才加载 Leaflet，容器与署名出现。
+      await expect(frame.locator(".leaflet-container")).toBeVisible();
+      expect(leafletRequests.some((url) => /leaflet/i.test(url))).toBe(true);
+      await expect(page.getByTestId("job-map-attribution")).toContainText(
+        "CC BY 4.0",
+      );
+
+      // Mount Wellington 聚合点：数字等于列表里该区域的单数。
+      const cluster = frame.getByRole("img", {
+        name: `${mwCount} jobs in Mount Wellington, Auckland`,
+        exact: true,
+      });
+      await expect(cluster).toHaveText(String(mwCount));
+      await cluster.click();
+      const popup = frame.locator(".leaflet-popup-content");
+      await expect(popup.locator("a[href^='/worker/jobs/']")).toHaveCount(
+        mwCount,
+      );
+      const popupA = popup.locator(`a[href="/worker/jobs/${jobA.id}"]`);
+      const popupB = popup.locator(`a[href="/worker/jobs/${jobB.id}"]`);
+      await expect(popupA.getByTestId("job-distance")).toHaveText(distanceA);
+      await expect(popupB.getByTestId("job-distance")).toHaveText(distanceB);
+      await expect(popupA.getByTestId("job-price")).toBeVisible();
+
+      // 半径按钮：点 10 km / 50 km 各自变成选中态。
+      const radius = frame.getByRole("group", { name: "Radius", exact: true });
+      for (const km of [10, 50]) {
+        const button = radius.getByRole("button", {
+          name: `${km} km`,
+          exact: true,
+        });
+        await button.click();
+        await expect(button).toHaveAttribute("aria-pressed", "true");
+        await expect(
+          radius.locator("button[aria-pressed='true']"),
+        ).toHaveCount(1);
+      }
+
+      // 弹出卡片进详情：看到抢单按钮。
+      await cluster.click();
+      await popupA.click();
+      await expect(page).toHaveURL(new RegExp(`/worker/jobs/${jobA.id}$`));
+      await expect(
+        page.getByRole("button", { name: "Grab this job" }),
+      ).toBeVisible();
+    } finally {
+      page.off("request", onRequest);
+      await cancelE2eJob("requester-1", jobA.id);
+      await cancelE2eJob("requester-1", jobB.id);
+    }
+  });
+
   // 375px 视口（#1829，票面验收标准 2）：手机宽度下卡片第二行的距离
   // 不换行（nowrap）、不挤掉价格——断言距离元素高度只有一行（text-sm
   // 单行 20px，换行会到 40px）、价格元素可见，并按票面 Browser check
