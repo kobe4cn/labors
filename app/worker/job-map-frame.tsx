@@ -37,24 +37,29 @@ export function JobMapFrame({
       </Card>
     );
   }
-  // 高度先给固定占位，下一张子票接 Leaflet 时再定。
+  // 高度按手机屏算（#2575）：外壳头部 + 底部 TabBar 约 6.25rem，页面里
+  // 地图上方还有切换条等约 4.25rem——地图基本占满剩下的滚动区（竖屏时
+  // 半径按钮 / 提示条在框内由视图本体排）。窄窗口兜底 min-h-80。
   return (
     <div
       data-testid="job-map"
-      className="relative h-96 overflow-hidden rounded-card border border-border bg-muted"
+      className="relative h-[calc(100dvh-10.5rem)] min-h-80 overflow-hidden rounded-card border border-border bg-muted"
     >
       {children}
-      {/* z-[1000]：压在下一张子票的 Leaflet 图层（pane 最高约 z-index 700）之上。 */}
+      {/* z-[1000]：压在 Leaflet 图层（pane 最高约 z-index 700）之上。
+          署名链接（CC BY 4.0）是可点的 <a>（#2599 review：触控区只有
+          文字本身约 16px 太小）——内边距放到链接上（px-2 py-2，触控区
+          高约 40px），段落自身只留左 / 纵向内边距，整体仍贴右下角。 */}
       <p
         data-testid="job-map-attribution"
-        className="absolute right-0 bottom-0 z-[1000] rounded-tl-md bg-card/90 px-2 py-0.5 text-xs text-muted-foreground"
+        className="absolute right-0 bottom-0 z-[1000] rounded-tl-md bg-card/90 py-0.5 pl-2 text-xs text-muted-foreground"
       >
         {t(lang, "worker.jobs.map.attributionPrefix")}{" "}
         <a
           href={LINZ_ATTRIBUTION_URL}
           target="_blank"
           rel="noopener noreferrer"
-          className="text-primary underline"
+          className="inline-block px-2 py-2 text-primary underline"
         >
           {t(lang, "worker.jobs.map.attribution")}
         </a>

@@ -1,0 +1,80 @@
+// 抢单页地图视图的纯函数（#2575，ADR 0020）：suburb 聚合分组、半径解析、
+// 地图中心选择、LINZ 底图瓦片地址。只从 core/distance 引类型——静态
+// import 图不能出现 leaflet 或 nz-suburbs 大表（守卫见
+// app/worker/job-map-bundle.test.ts：leaflet 只允许 job-map-view.tsx
+// 直接 import，且只在地图视图按需加载）。
+import type { LatLng } from "../core/distance";
+
+/** 半径圈的可选档位（km）：默认 20。 */
+export const RADIUS_OPTIONS = [10, 20, 50] as const;
+
+export type RadiusKm = (typeof RADIUS_OPTIONS)[number];
+
+/** 同一个 suburb 中心点的一组行（key 就是中心点的 `${lat},${lng}`）。 */
+export interface SuburbGroup<Row> {
+  key: string;
+  center: LatLng;
+  rows: Row[];
+}
+
+/**
+ * 按取货 suburb 中心点分组（图钉落在 suburb 中心点，ADR 0009 / ADR 0020；
+ * 行上没有门牌坐标——ADR 0017，Grab 前不下发）。保持输入顺序：组按首次
+ * 出现排，组内行按输入顺序排；缺 pickupCenter 的行不上地图，计入
+ * unplaced（地图下方提示去列表查看）。行原样进组（弹出卡片和列表共用
+ * 同一行对象，距离口径一致），center 就是组内行的 pickupCenter 本体。
+ */
+export function groupBySuburb<Row extends { pickupCenter?: LatLng }>(
+  rows: readonly Row[],
+): { groups: Array<SuburbGroup<Row>>; unplaced: number } {
+  const groups: Array<SuburbGroup<Row>> = [];
+  const byKey = new Map<string, SuburbGroup<Row>>();
+  let unplaced = 0;
+  for (const row of rows) {
+    const center = row.pickupCenter;
+    if (center === undefined) {
+      unplaced += 1;
+      continue;
+    }
+    const key = `${center.lat},${center.lng}`;
+    const existing = byKey.get(key);
+    if (existing === undefined) {
+      const group: SuburbGroup<Row> = { key, center, rows: [row] };
+      byKey.set(key, group);
+      groups.push(group);
+    } else {
+      existing.rows.push(row);
+    }
+  }
+  return { groups, unplaced };
+}
+
+/**
+ * 半径档位解析（不可信来源的兜底）：只有 10 / 20 / 50 原样返回，其余
+ * （别的数字、字符串、空串、超长串、非字符串、数组）一律回落默认 20。
+ */
+export function parseRadiusKm(raw: unknown): RadiusKm {
+  return raw === 10 || raw === 20 || raw === 50 ? raw : 20;
+}
+
+/**
+ * 地图中心（ADR 0020）：有当前位置以当前位置为中心（和「使用当前位置」
+ * 共用同一份 position），否则以常驻区域为中心；两者都没有返回 null，
+ * 由视图缩放到能看到所有图钉（没有图钉时新西兰全境）。
+ */
+export function mapCenter(
+  position: LatLng | null,
+  homeCenter: LatLng | null,
+): LatLng | null {
+  return position ?? homeCenter;
+}
+
+/**
+ * LINZ Basemaps 栅格 XYZ 瓦片地址（WebMercatorQuad，topographic）。
+ * key 是浏览器可见的公开底图 key（#2573，ADR 0020），必须 URL 编码：
+ * key 里的 & / # 等字符不能串进查询参数。除 {z}/{x}/{y} 与 api 外
+ * 不带任何坐标参数（ADR 0020：定位只在浏览器里当视图中心）。
+ */
+export function basemapTileUrl(key: string): string {
+  return `https://basemaps.linz.govt.nz/v1/tiles/topographic/WebMercatorQuad/{z}/{x}/{y}.png?api=${encodeURIComponent(key)}`;
+}

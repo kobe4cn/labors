@@ -6219,8 +6219,8 @@ test.describe.serial("主链路", () => {
   // sort；点「List」回默认地址、卡片回来；zh-CN 下切换项是「列表」「地
   // 图」。e2e 服务没配 LINZ_BASEMAPS_API_KEY 时是「Map unavailable」降级
   // 提示、没有地图容器；本地 .env 配了 key 时（readBasemapKey 会读 .env）
-  // 改断言地图容器里恰好一个指向 LINZ 署名页的「CC BY 4.0」链接。至少
-  // 要有一张单，空列表不显示切换条。
+  // 改断言地图容器里恰好一个指向 LINZ 署名页的「CC BY 4.0」链接。本用
+  // 例用一张单（空列表也显示切换条，#2575 起）。
   test("worker-1 可抢列表：列表 / 地图切换，URL 记住视图并与排序互相保留（#2574）", async () => {
     const job = await publishE2eJob("requester-1", "E2E map view toggle job");
     const page = workerPage!;
