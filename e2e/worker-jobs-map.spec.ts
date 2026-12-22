@@ -182,6 +182,46 @@ async function clustersOverlap(a: Locator, b: Locator): Promise<boolean> {
   );
 }
 
+/** 地图当前视野的快照：缩放动画、视野变换、瓦片集合与加载状态。 */
+async function mapSnapshot(frame: Locator): Promise<{ idle: boolean; key: string }> {
+  return frame.evaluate((el) => {
+    const tiles = [...el.querySelectorAll<HTMLImageElement>("img.leaflet-tile")];
+    const animating = el.querySelectorAll(".leaflet-zoom-anim").length > 0;
+    const loaded =
+      tiles.length > 0 &&
+      tiles.every((tile) => tile.classList.contains("leaflet-tile-loaded"));
+    const key = JSON.stringify([
+      el.querySelector<HTMLElement>(".leaflet-proxy")?.style.transform,
+      el.querySelector<HTMLElement>(".leaflet-map-pane")?.style.transform,
+      tiles.map((tile) => new URL(tile.src).pathname).sort(),
+    ]);
+    return { idle: !animating && loaded, key };
+  });
+}
+
+/**
+ * 等地图停稳：没有缩放动画、瓦片都加载完，并且相隔 300 ms 两次读到的
+ * 视野一样（Leaflet 的缩放动画结束靠 250 ms 定时器 + 下一帧，瓦片在
+ * moveend 之后才换级别）。动画进行中 Leaflet 会丢掉「+」的点击，截图也
+ * 会截到半截动画，所以截图和点缩放之前都要等。changedFrom 给了时还要求
+ * 视野和它不同（刚点过缩放，等新视野出来）。
+ */
+async function waitForMapIdle(frame: Locator, changedFrom?: string): Promise<string> {
+  let last = "";
+  await expect
+    .poll(
+      async () => {
+        const { idle, key } = await mapSnapshot(frame);
+        const settled = idle && key === last && key !== changedFrom;
+        last = key;
+        return settled;
+      },
+      { intervals: [300] },
+    )
+    .toBe(true);
+  return last;
+}
+
 /** 读 PNG 的 IHDR 宽高：截图必须是 390×844 视口截图，不能被拉成细长条。 */
 async function pngSize(file: string): Promise<{ width: number; height: number }> {
   const png = await readFile(file);
@@ -324,6 +364,8 @@ async function walkMapView(
   }
   // 底图真的请求了瓦片，并被拦下（不访问外网）。
   await expect.poll(() => tileRequests).toBeGreaterThan(tilesBefore);
+  // 半径圈的 fitBounds 是带动画的缩放：停稳再截、再往下点。
+  await waitForMapIdle(frame);
   await takeShot(testInfo, `worker-2576-map-390-${lang}.png`, page, frame, [
     attributionLinks,
     radius,
@@ -346,25 +388,14 @@ async function walkMapView(
   // Ellerslie 的图钉几乎叠在一起，像用户一样点地图左下角「+」放大到分开
   // （中心点在两者之间，放大后都还在视野里），外框不能重叠。
   const zoomIn = frame.locator(".leaflet-control-zoom-in");
+  let view = await waitForMapIdle(frame);
   for (
     let step = 0;
     step < 4 && (await clustersOverlap(penroseCluster, ellerslieCluster));
     step += 1
   ) {
-    // 放大动画晚一帧才开始：等聚合点位置变了、并且连续两次读到的一样
-    // （动画结束）再判断，不然读到的还是放大前的外框。
-    const before = JSON.stringify(await penroseCluster.boundingBox());
     await zoomIn.click();
-    let last = before;
-    await expect
-      .poll(async () => {
-        const now = JSON.stringify(await penroseCluster.boundingBox());
-        const settled = now !== before && now === last;
-        last = now;
-        return settled;
-      })
-      .toBe(true);
-    await expect(frame.locator(".leaflet-zoom-anim")).toHaveCount(0);
+    view = await waitForMapIdle(frame, view);
   }
   expect(await clustersOverlap(penroseCluster, ellerslieCluster)).toBe(false);
   await takeShot(testInfo, `worker-2576-cluster-390-${lang}.png`, page, penroseCluster, [
@@ -399,6 +430,8 @@ async function walkMapView(
       penroseDistance(lang, copy),
     );
   }
+  // 弹出框打开会 autoPan 平移地图：停稳再截。
+  await waitForMapIdle(frame);
   await takeShot(testInfo, `worker-2576-popup-390-${lang}.png`, page, popup, [
     // 卡片列表在弹出框里限高（max-h-72）内部滚动，390×844 下只放得下
     // 第一张整卡；第二张靠上面按元素的断言，不要求在截图里。
@@ -411,7 +444,7 @@ async function walkMapView(
   await expect(radiusButton(20)).toHaveAttribute("aria-pressed", "false");
   await expect(radius.locator("button[aria-pressed='true']")).toHaveCount(1);
   await expect(popup).toHaveCount(0);
-  await expect(frame.locator(".leaflet-zoom-anim")).toHaveCount(0);
+  await waitForMapIdle(frame);
   await takeShot(testInfo, `worker-2576-radius-390-${lang}.png`, page, radius, [
     attributionLinks,
   ]);
