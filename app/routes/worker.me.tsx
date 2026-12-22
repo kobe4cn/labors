@@ -51,7 +51,14 @@ import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
 import { credentialAttention } from "../core/credential-attention";
 import { EQUIPMENT_IDS } from "../core/equipment";
-import { getServerMarketplace } from "../core/marketplace.server";
+import {
+  loadIdentityStatus,
+  type IdentityStatusSummary,
+} from "../core/identity-verification";
+import {
+  getServerIdentityVerificationStore,
+  getServerMarketplace,
+} from "../core/marketplace.server";
 import {
   RELIABILITY_CONFIG,
   type AbandonmentSeverity,
@@ -168,6 +175,7 @@ export async function loader({ request }: Route.LoaderArgs) {
     reliabilityAssessment,
     bankAccount,
     ban,
+    identity,
   ] = await Promise.all([
     repo.getWorkerProfile(user.id),
     repo.listCategories(),
@@ -178,6 +186,13 @@ export async function loader({ request }: Route.LoaderArgs) {
     // 被 Ban 的提示（#2009）：是否生效由命令层按 marketplace 的 clock
     // 判定（不拿本页的 now，测试才拨得动钟）；到期那一刻起不再算 Ban。
     commandsFor(user, getServerMarketplace()).myActiveBan(),
+    // 身份核验入口的状态（#2520）：latestFor + verifiedWorkerIds 各 1 次，
+    // 与核验页同口径；today 用本地日（expiresOn < today 才算过期）。
+    loadIdentityStatus(
+      getServerIdentityVerificationStore(),
+      user.id,
+      localDayKey(now),
+    ),
   ]);
   // 城区选择（#2460，资料页城区选择 2/4）：城市全量名单 + 回填城市的
   // 城区名单随资料一起下发，水合后城市换下拉、城区换可过滤 combobox。
@@ -263,6 +278,10 @@ export async function loader({ request }: Route.LoaderArgs) {
             expiresAt:
               ban.expiresAt === null ? null : ban.expiresAt.toISOString(),
           },
+    // 身份核验入口（#2520）：只下发状态与「重新提交待审核」布尔，不带
+    // 记录、照片 ref 与驳回理由。
+    identityStatus: identity.status,
+    identityPendingResubmission: identity.pendingResubmission === true,
     // tierProgress 只按当前档规则取并发上限，传 tierForWorker 带回的
     // 这一条即可；仓库缺当前档时传空数组，由它兜底 DEFAULT_TIER_RULES。
     tier: tierProgress(assessment, assessment.rule ? [assessment.rule] : []),
@@ -465,12 +484,35 @@ export function meta({ loaderData }: Route.MetaArgs) {
   return [{ title: t(loaderData?.lang ?? "en", "worker.me.metaTitle") }];
 }
 
+/** 「我的」页核验入口旁的状态文字（#2520）：重新提交待审核单独一句。 */
+function identityStatusKey(
+  status: IdentityStatusSummary["status"],
+  pendingResubmission: boolean,
+) {
+  switch (status) {
+    case "none":
+      return "identity.status.none";
+    case "pending":
+      return "identity.status.pending";
+    case "verified":
+      return pendingResubmission
+        ? "identity.status.verifiedPendingResubmission"
+        : "identity.status.verified";
+    case "rejected":
+      return "identity.status.rejected";
+    case "expired":
+      return "identity.status.expired";
+  }
+}
+
 export default function WorkerMePage() {
   // credentialAttention 在这里是 loader 下发的布尔（判定在服务端），
   // 改名避免遮蔽上面 import 的同名纯函数。
   const {
     lang,
     ban,
+    identityStatus,
+    identityPendingResubmission,
     tier,
     reliability,
     profile,
@@ -666,6 +708,16 @@ export default function WorkerMePage() {
             {t(lang, "worker.me.credentialsAttention")}
           </span>
         )}
+        {/* 身份核验入口（#2520）：链接旁显示当前状态，状态在 loader 推导。 */}
+        <Link
+          to="/worker/identity"
+          className="font-semibold text-primary hover:underline"
+        >
+          {t(lang, "identity.me.entry")}
+        </Link>
+        <span data-testid="identity-status" className="text-sm text-muted-foreground">
+          {t(lang, identityStatusKey(identityStatus, identityPendingResubmission))}
+        </span>
         {/* Auto-Grab Rule 入口（#1907）：条件在独立子页设置。 */}
         <Link
           to="/worker/me/auto-grab"

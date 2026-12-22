@@ -289,6 +289,24 @@ export function identityStatusFromLatest(
   }
 }
 
+/**
+ * 按 Worker 查当前核验状态（#2520 抢单列表横幅、「我的」页入口用）：
+ * 固定两次并行查询（latestFor + verifiedWorkerIds），不随 Job 或用户数量
+ * 增长，与核验页同口径（#2520 的 sandcastle:decided 评论）。today 必传：
+ * expiresOn < today 才算过期。核验页还要用 latest 本身，不走这里。
+ */
+export async function loadIdentityStatus(
+  store: IdentityVerificationStore,
+  workerId: string,
+  today: string,
+): Promise<Omit<IdentityStatusSummary, "avatarRef">> {
+  const [latest, verified] = await Promise.all([
+    store.latestFor(workerId),
+    store.verifiedWorkerIds([workerId], today),
+  ]);
+  return identityStatusFromLatest(latest, verified.has(workerId));
+}
+
 /** 记录副本（内存实现存取都返回副本，Date 也复制，写法同 dispute.ts）。 */
 function copyOf(record: IdentityVerification): IdentityVerification {
   return {

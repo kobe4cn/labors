@@ -8,13 +8,14 @@ import { createRoutesStub } from "react-router";
 import { describe, expect, it } from "vitest";
 
 import type { Lang } from "../i18n";
-import { linkHrefsByName } from "../test/markup";
+import { headingTagsByName, imgSrcsByName, linkHrefsByName } from "../test/markup";
 import OperatorWorkerBanHistoryPage from "./operator.workers.$id";
 
 /** 与 loader 下发一致：行串已拼好，页面上不再取名字或格式化时间。 */
 type LoaderData = {
   lang: Lang;
   workerName: string;
+  avatarSrc: string | null;
   rows: Array<{
     actionLabel: string;
     operatorName: string;
@@ -62,7 +63,7 @@ function renderPage(data: LoaderData): string {
 
 describe("/operator/workers/:id 详情页：返回列表链接（#1940）", () => {
   it("en：页头有唯一「Back to workers」链接，指向 /operator/workers", () => {
-    const html = renderPage({ lang: "en", workerName: "Ban Target 1940", rows: ROWS });
+    const html = renderPage({ lang: "en", workerName: "Ban Target 1940", avatarSrc: null, rows: ROWS });
 
     // 断言整个列表：恰好一个、地址是列表页。
     expect(linkHrefsByName(html, "Back to workers")).toEqual(["/operator/workers"]);
@@ -72,9 +73,40 @@ describe("/operator/workers/:id 详情页：返回列表链接（#1940）", () =
     const html = renderPage({
       lang: "zh-CN",
       workerName: "Ban Target 1940",
+      avatarSrc: null,
       rows: ROWS,
     });
 
     expect(linkHrefsByName(html, "返回列表")).toEqual(["/operator/workers"]);
+  });
+});
+
+describe("/operator/workers/:id 详情页：Worker 头像（#2522）", () => {
+  const SRC = "/photos/6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b";
+
+  it.each([
+    ["en", "Profile photo of Ban Target 1940"],
+    ["zh-CN", "Ban Target 1940 的头像"],
+  ] as const)("%s：avatarSrc 有值时有头像 img，alt 带 Worker 名字", (lang, alt) => {
+    const html = renderPage({
+      lang,
+      workerName: "Ban Target 1940",
+      avatarSrc: SRC,
+      rows: ROWS,
+    });
+
+    expect(imgSrcsByName(html, alt)).toEqual([SRC]);
+  });
+
+  it("avatarSrc 为 null：页头仍在，没有头像 img", () => {
+    const html = renderPage({
+      lang: "en",
+      workerName: "Ban Target 1940",
+      avatarSrc: null,
+      rows: ROWS,
+    });
+
+    expect(headingTagsByName(html, 1, "Ban history")).toHaveLength(1);
+    expect(imgSrcsByName(html, "Profile photo of Ban Target 1940")).toEqual([]);
   });
 });

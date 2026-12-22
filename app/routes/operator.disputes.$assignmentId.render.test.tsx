@@ -21,6 +21,7 @@ import type { Lang } from "../i18n";
 import type { AssignmentStatus, VariationStatus } from "../core/ports";
 import type { DisputeRulingStatus } from "../operator/dispute-evidence";
 import type { DisputeVerdictKind } from "../core/dispute";
+import { headingTagsByName, imgSrcsByName } from "../test/markup";
 
 // 与 operator.disputes.$assignmentId.tsx loader 下发的结构一致（日期、
 // 金额、发送人已在服务端拼好；照片只有 /photos/<ref> 的 src；拆分基数
@@ -30,6 +31,8 @@ type LoaderData = {
   assignmentId: string;
   title: string;
   status: AssignmentStatus;
+  workerAvatarSrc: string | null;
+  workerName: string;
   ruling: {
     status: DisputeRulingStatus;
     reworkOrdered: boolean;
@@ -114,6 +117,8 @@ const FULL: LoaderData = {
   assignmentId: "asg-1",
   title: "Steam-clean lounge carpet",
   status: "disputed",
+  workerAvatarSrc: null,
+  workerName: "Alice",
   // 定位核对（#1902）：都没超 500 米，FULL 的定位区块不出现偏离标记
   //（标记在各状态的用例里单独给）。
   locationCheck: {
@@ -213,6 +218,8 @@ function emptyData(lang: Lang): LoaderData {
     assignmentId: "asg-empty",
     title: "Water-blast exterior walls",
     status: "rejected",
+    workerAvatarSrc: null,
+    workerName: "Bob",
     ruling: {
       status: "none",
       reworkOrdered: false,
@@ -2145,5 +2152,25 @@ describe("/operator/disputes/:assignmentId 渲染：名字口径（#1690）", ()
 
     expect(chatSenders(html)).toEqual(["王大锤", "worker-chat"]);
     expect(sectionOf(html, "Chat history")).not.toContain("Unknown user");
+  });
+});
+
+describe("/operator/disputes/:assignmentId 渲染：Worker 头像（#2522）", () => {
+  const SRC = "/photos/6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b";
+
+  it.each([
+    ["en", "Profile photo of Alice"],
+    ["zh-CN", "Alice 的头像"],
+  ] as const)("%s：workerAvatarSrc 有值时有头像 img，alt 带 Worker 名字", (lang, alt) => {
+    const html = renderPage({ ...FULL, lang, workerAvatarSrc: SRC });
+
+    expect(imgSrcsByName(html, alt)).toEqual([SRC]);
+  });
+
+  it("workerAvatarSrc 为 null：页头仍在，没有头像 img", () => {
+    const html = renderPage({ ...FULL, workerAvatarSrc: null });
+
+    expect(headingTagsByName(html, 1, FULL.title)).toHaveLength(1);
+    expect(imgSrcsByName(html, "Profile photo of Alice")).toEqual([]);
   });
 });
