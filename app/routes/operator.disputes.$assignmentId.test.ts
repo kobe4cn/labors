@@ -21,6 +21,11 @@ import {
 } from "../core/dispute";
 import type { InMemoryChatStore } from "../core/chat";
 import { InMemoryRepository } from "../core/fakes";
+import { InMemoryIdentityVerificationStore } from "../core/identity-verification";
+import {
+  ID_NUMBER_ENC,
+  LEGAL_NAME_ENC,
+} from "../core/identity-verification-contract";
 import {
   InMemoryTranslationCache,
   RecordingTranslator,
@@ -43,6 +48,8 @@ const state = vi.hoisted(() => ({
   // beforeEach 清掉即与 repo 同轮换新（写法同 app/routes/photos.test.ts）。
   disputeStore: undefined as InMemoryDisputeStore | undefined,
   chatStore: undefined as InMemoryChatStore | undefined,
+  // 头像（#2522）：getServerIdentityVerificationStore 与用例造数共用。
+  identityStore: undefined as InMemoryIdentityVerificationStore | undefined,
 }));
 
 // 内容翻译（#810）：写法照 worker.assignments.$assignmentId.test.ts——
@@ -94,7 +101,12 @@ vi.mock("../core/marketplace.server", async () => {
     FakeSmsSender,
     InMemoryPhotoStore,
   } = await import("../core/fakes");
+  const { InMemoryIdentityVerificationStore } = await import(
+    "../core/identity-verification"
+  );
   return {
+    getServerIdentityVerificationStore: () =>
+      (state.identityStore ??= new InMemoryIdentityVerificationStore()),
     getServerDisputes: () => {
       const repo = state.repo!;
       return createDisputes({
@@ -297,6 +309,7 @@ beforeEach(() => {
   state.repo = new InMemoryRepository();
   state.disputeStore = undefined;
   state.chatStore = undefined;
+  state.identityStore = new InMemoryIdentityVerificationStore();
   // 默认 RecordingTranslator：多数用例只关心「没有译文」；要断言调用
   // 次数 / 替换抛错实现的用例在 loader 第一次调用之前自己换。
   mockTranslation.translator = new RecordingTranslator();
@@ -561,6 +574,74 @@ describe("/operator/disputes/:assignmentId loader：权限门禁", () => {
 // 名字口径（#1690，#1689 同款）：裁决的提交 / 确认人与聊天发送人按
 // displayName → 种子预置名 → id 本身取，helper 是
 // app/operator/user-names.ts 的 loadUserNames。
+describe("/operator/disputes/:assignmentId loader：Worker 头像（#2522）", () => {
+  const SELFIE_REF = "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b";
+
+  /** worker-1 一条核验记录；verified 为 true 时再审核通过。 */
+  async function seedIdentity(verified: boolean): Promise<void> {
+    const store = state.identityStore!;
+    const submitted = await store.submit({
+      id: "iv-avatar-1",
+      workerId: "worker-1",
+      documentType: "passport",
+      expiresOn: "2030-01-01",
+      idPhotoRef: "0f8fad5b-d9cb-469f-a165-70867728950e",
+      selfieRef: SELFIE_REF,
+      submittedAt: new Date("2026-12-01T00:00:00Z"),
+    });
+    if (!submitted.ok) throw new Error("seedIdentity: submit failed");
+    if (!verified) return;
+    const reviewed = await store.review("iv-avatar-1", {
+      verified: true,
+      reviewerId: "operator-a",
+      at: new Date("2026-12-02T00:00:00Z"),
+      legalNameEnc: LEGAL_NAME_ENC,
+      idNumberEnc: ID_NUMBER_ENC,
+    });
+    if (!reviewed.ok) throw new Error("seedIdentity: review failed");
+  }
+
+  it.each(["general", "finance"] as const)(
+    "%s Operator：本单 Worker 有通过的核验时下发头像地址与 Worker 名字",
+    async (permission) => {
+      const { route } = await loadRoute();
+      const assignmentId = await seedDisputedAssignment();
+      await state.repo!.updateUserDisplayName("worker-1", "Alice");
+      await seedIdentity(true);
+      const cookie = await createOperator(
+        "operator-view",
+        "+64219941096",
+        permission,
+      );
+
+      const data = await route.loader(
+        loaderArgs(assignmentId, { Cookie: cookie }),
+      );
+
+      expect(data.workerAvatarSrc).toBe(`/photos/${SELFIE_REF}`);
+      expect(data.workerName).toBe("Alice");
+    },
+  );
+
+  it("只有待审核的核验（没有 verified）：workerAvatarSrc 为 null", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    await seedIdentity(false);
+    const cookie = await createOperator(
+      "operator-view",
+      "+64219941096",
+      "general",
+    );
+
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: cookie }),
+    );
+
+    expect(data.assignmentId).toBe(assignmentId);
+    expect(data.workerAvatarSrc).toBeNull();
+  });
+});
+
 describe("/operator/disputes/:assignmentId loader：名字口径（#1690）", () => {
   /** 提交一笔资金类裁决并由另一位财务确认（四眼原则），留痕两类操作人。 */
   async function submitAndConfirm(assignmentId: string): Promise<void> {

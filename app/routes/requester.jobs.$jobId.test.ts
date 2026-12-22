@@ -17,6 +17,11 @@ import { createRoutesStub } from "react-router";
 
 import type { Marketplace } from "../core/marketplace";
 import { InMemoryRepository, InMemoryPhotoStore } from "../core/fakes";
+import { InMemoryIdentityVerificationStore } from "../core/identity-verification";
+import {
+  ID_NUMBER_ENC,
+  LEGAL_NAME_ENC,
+} from "../core/identity-verification-contract";
 import {
   InMemoryTranslationCache,
   RecordingTranslator,
@@ -8685,6 +8690,141 @@ describe("/requester/jobs/:jobId loader：Favorite / Block 标记（#739）", ()
     await workerRouteState
       .repo!.setRequesterMark("requester-1", "worker-1", "block");
     expect((await load()).workerMark).toBe("block");
+  });
+});
+
+describe("/requester/jobs/:jobId loader：Worker 头像（#2522）", () => {
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const HOUR_MS = 60 * 60 * 1000;
+  const SELFIE_REF = "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b";
+
+  /** worker-1 一条核验记录；verified 为 true 时再审核通过。 */
+  async function seedIdentity(verified: boolean) {
+    const store = (workerRouteState.identityStore ??=
+      new InMemoryIdentityVerificationStore());
+    const submitted = await store.submit({
+      id: "iv-avatar-1",
+      workerId: "worker-1",
+      documentType: "nz_driver_licence",
+      expiresOn: "2030-01-01",
+      idPhotoRef: "0f8fad5b-d9cb-469f-a165-70867728950e",
+      selfieRef: SELFIE_REF,
+      submittedAt: new Date("2027-01-01T00:00:00Z"),
+    });
+    if (!submitted.ok) throw new Error("seedIdentity: submit failed");
+    if (!verified) return;
+    const reviewed = await store.review("iv-avatar-1", {
+      verified: true,
+      reviewerId: "operator-general",
+      at: new Date("2027-01-02T00:00:00Z"),
+      legalNameEnc: LEGAL_NAME_ENC,
+      idNumberEnc: ID_NUMBER_ENC,
+    });
+    if (!reviewed.ok) throw new Error(`seedIdentity: review failed ${reviewed.error}`);
+  }
+
+  /** 把这张 Assignment 推成 accepted，acceptedAt 取给定时刻。 */
+  async function acceptAt(assignment: Assignment, acceptedAt: Date) {
+    const saved = await workerRouteState.repo!.transitionAssignment(
+      { ...assignment, status: "accepted", acceptedAt },
+      preconditionOf(assignment.status, assignment),
+    );
+    if (saved === undefined) throw new Error("acceptAt: transition failed");
+  }
+
+  type AvatarData = { canMarkWorker: boolean; workerAvatarSrc: string | null };
+
+  it("本单 Requester 在 Grab 后：workerAvatarSrc 为 /photos/<selfieRef>，不下发 workerId", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    await seedIdentity(true);
+    const job = await publishMyJob(marketplace);
+    await marketplace.grab("worker-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as AvatarData;
+
+    expect(data.canMarkWorker).toBe(true);
+    expect(data.workerAvatarSrc).toBe(`/photos/${SELFIE_REF}`);
+    // 头像是 ADR 0021 的唯一例外：仍不下发 workerId 等身份信息。
+    expect(JSON.stringify(data)).not.toContain("worker-1");
+  });
+
+  it("Organization Member 打开被 Grab 的组织单：同样看到头像", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    await seedIdentity(true);
+    const { org, job } = await seedOrgJob(true);
+    await marketplace.grab("worker-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-2");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as AvatarData & { organizationName: string | null };
+
+    // 前提：走的是 Member 代看的放行路径。
+    expect(data.organizationName).toBe(org.name);
+    expect(data.workerAvatarSrc).toBe(`/photos/${SELFIE_REF}`);
+  });
+
+  it("验收后 6 天 23 小时：窗口内，仍有头像", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    await seedIdentity(true);
+    const job = await publishMyJob(marketplace);
+    const assignment = await marketplace.grab("worker-1", job.id);
+    await acceptAt(assignment, new Date(Date.now() - (7 * DAY_MS - HOUR_MS)));
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as AvatarData;
+
+    expect(data.workerAvatarSrc).toBe(`/photos/${SELFIE_REF}`);
+  });
+
+  it("验收后第 8 天：Worker 区块仍在，但 workerAvatarSrc 为 null", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    await seedIdentity(true);
+    const job = await publishMyJob(marketplace);
+    const assignment = await marketplace.grab("worker-1", job.id);
+    await acceptAt(assignment, new Date(Date.now() - 8 * DAY_MS));
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as AvatarData;
+
+    expect(data.canMarkWorker).toBe(true);
+    expect(data.workerAvatarSrc).toBeNull();
+  });
+
+  it("还没被 Grab 的 Job：workerAvatarSrc 为 null", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    await seedIdentity(true);
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as AvatarData;
+
+    expect(data.canMarkWorker).toBe(false);
+    expect(data.workerAvatarSrc).toBeNull();
+  });
+
+  it("Worker 只有待审核的核验（没有 verified）：workerAvatarSrc 为 null", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    await seedIdentity(false);
+    const job = await publishMyJob(marketplace);
+    await marketplace.grab("worker-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as AvatarData;
+
+    expect(data.canMarkWorker).toBe(true);
+    expect(data.workerAvatarSrc).toBeNull();
   });
 });
 

@@ -8,21 +8,29 @@
 // 在服务端按语言拼好；不下发手机号（ADR 0013）。到期日的显示口径同列表页：
 // 到期时刻是「最后有效日次日的 NZ 00:00」，显示 Operator 定的那一天要往前
 // 退 1 毫秒再取日期。页头有返回列表的链接（#1940），写法照 Claim 详情页。
+// 页头旁显示 Worker 头像（#2522，ADR 0021）：Operator 不受 Requester 的
+// 7 天窗口限制，有通过的核验就显示。
 import { Link, data, useLoaderData } from "react-router";
 import type { Route } from "./+types/operator.workers.$id";
 
 import { commandsFor } from "../auth/commands";
 import { requireOperator } from "../auth/session.server";
 import { isWorkerBanError } from "../core/marketplace";
-import { getServerMarketplace } from "../core/marketplace.server";
+import {
+  getServerIdentityVerificationStore,
+  getServerMarketplace,
+} from "../core/marketplace.server";
 import type { WorkerBanEvent } from "../core/worker-ban-state";
 import { getServerRepository } from "../db/repository.server";
 import { t, type Lang } from "../i18n";
 import { formatDateTime, localDayKey } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
+import { fillTemplate } from "../i18n/template";
 import { loadUserNames } from "../operator/user-names";
+import { workerAvatarSrc } from "../photos/avatar-src";
 import { DataTable, type DataTableColumn } from "../ui/data-table";
 import { PageHeader } from "../ui/page-header";
+import { WorkerAvatar } from "../ui/worker-avatar";
 
 /** 历史一行：动作、操作人姓名、时间、理由、到期日已在服务端按语言拼好。 */
 type HistoryRow = {
@@ -59,10 +67,16 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     [params.id, ...events.map((event) => event.operatorId)],
     lang,
   );
+  // 头像在 404 门之后查（id 已确认是 Worker）；没有通过的核验时为 null。
+  const avatarSrc = await workerAvatarSrc(
+    getServerIdentityVerificationStore(),
+    params.id,
+  );
   // 逐行下发拼好的展示串：行里没有手机号，也没有 User 对象。
   return {
     lang,
     workerName: nameOf(params.id),
+    avatarSrc,
     rows: events.map((event) => historyRowOf(lang, event, nameOf)),
   };
 }
@@ -97,7 +111,7 @@ export function meta({ loaderData }: Route.MetaArgs) {
 }
 
 export default function OperatorWorkerBanHistoryPage() {
-  const { lang, workerName, rows } = useLoaderData<typeof loader>();
+  const { lang, workerName, avatarSrc, rows } = useLoaderData<typeof loader>();
   // seq 是全平台共用序号，不下发；行 key 在组件里按位置生成。
   const keyedRows = rows.map((row, index) => ({ ...row, key: index }));
   const columns: DataTableColumn<(typeof keyedRows)[number]>[] = [
@@ -132,19 +146,31 @@ export default function OperatorWorkerBanHistoryPage() {
 
   return (
     <div className="flex flex-col gap-6">
-      <PageHeader
-        title={t(lang, "operator.workers.detail.title")}
-        // Worker 名给运营对照（照 Claim 详情页把 Claim id 放在标题旁）。
-        description={workerName}
-        actions={
-          <Link
-            to="/operator/workers"
-            className="inline-flex min-h-11 items-center font-medium text-primary hover:underline"
-          >
-            {t(lang, "operator.workers.detail.back")}
-          </Link>
-        }
-      />
+      <div className="flex items-start gap-4">
+        {avatarSrc !== null && (
+          <WorkerAvatar
+            src={avatarSrc}
+            alt={fillTemplate(t(lang, "identity.avatar.alt"), {
+              name: workerName,
+            })}
+          />
+        )}
+        <div className="min-w-0 flex-1">
+          <PageHeader
+            title={t(lang, "operator.workers.detail.title")}
+            // Worker 名给运营对照（照 Claim 详情页把 Claim id 放在标题旁）。
+            description={workerName}
+            actions={
+              <Link
+                to="/operator/workers"
+                className="inline-flex min-h-11 items-center font-medium text-primary hover:underline"
+              >
+                {t(lang, "operator.workers.detail.back")}
+              </Link>
+            }
+          />
+        </div>
+      </div>
       <DataTable
         columns={columns}
         rows={keyedRows}
