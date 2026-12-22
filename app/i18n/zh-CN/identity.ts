@@ -75,6 +75,10 @@ export default {
   "identity.review.error.idNumberMissing": "请填写证件号码。",
   "identity.review.error.expiresOnInvalid": "请填写有效的有效期。",
   "identity.review.error.reasonMissing": "请填写驳回理由。",
+  "identity.review.error.reasonTooLong": "驳回理由不能超过 500 个字符。",
+  "identity.review.error.legalNameTooLong": "法定姓名不能超过 200 个字符。",
+  "identity.review.error.idNumberTooLong": "证件号码不能超过 200 个字符。",
+  "identity.review.error.invalidCharacters": "请删除控制字符或不可见字符。",
   "identity.review.error.notPending": "这份提交已经审核过了，请刷新查看最新状态。",
   // ── 抢单被拒（#2519） ──
   "identity.grab.rejected": "抢单前请先完成身份核验。",

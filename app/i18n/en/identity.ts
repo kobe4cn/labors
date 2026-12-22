@@ -88,6 +88,14 @@ export default {
   "identity.review.error.idNumberMissing": "Enter the ID number.",
   "identity.review.error.expiresOnInvalid": "Enter a valid expiry date.",
   "identity.review.error.reasonMissing": "Enter a reason for rejection.",
+  "identity.review.error.reasonTooLong":
+    "The reason must be 500 characters or fewer.",
+  "identity.review.error.legalNameTooLong":
+    "The legal name must be 200 characters or fewer.",
+  "identity.review.error.idNumberTooLong":
+    "The ID number must be 200 characters or fewer.",
+  "identity.review.error.invalidCharacters":
+    "Remove control characters or invisible characters.",
   "identity.review.error.notPending":
     "This submission has already been reviewed. Reload to see the latest.",
   // ── Grab 被拒（#2519） ──
