@@ -139,8 +139,11 @@ export function RequesterShell({
           )}
         </div>
       </header>
-      {/* data-scroll-reset（#160）：pathname 变化时由 root 布局归零，见 scroll-reset.tsx。 */}
-      <main className="min-h-0 flex-1 overflow-y-auto" data-scroll-reset>
+      {/* data-scroll-reset（#160）：pathname 变化时由 root 布局归零，见 scroll-reset.tsx。
+          relative（#2507）：main 是页面里 legend.sr-only 等绝对定位元素的
+          定位祖先，缺定位时 sr-only 的位置按内容高度算，会把 html 的
+          scrollHeight 撑过视口、整页拖出底部空白（同 shell-worker）。 */}
+      <main className="relative min-h-0 flex-1 overflow-y-auto" data-scroll-reset>
         <div className="mx-auto max-w-[1200px] px-4 py-6 md:px-6">
           {children}
         </div>
