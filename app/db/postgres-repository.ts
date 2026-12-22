@@ -354,6 +354,9 @@ function categoryFromRow(row: CategoryRow): Category {
     serviceFeeRate: { bps: row.feeBps, fixed: row.feeFixed },
     evidenceType: row.evidenceType,
     active: row.active,
+    // NOT NULL DEFAULT 30（迁移 0092 回填）：读回总是带值；旧存量对象
+    // 没有该键的场景由 noShowGraceMinutesOf 兜底（core/no-show.ts）。
+    noShowGraceMinutes: row.noShowGraceMinutes,
   };
   if (row.priceGuideMin !== null && row.priceGuideMax !== null) {
     category.priceGuide = { min: row.priceGuideMin, max: row.priceGuideMax };
@@ -388,6 +391,11 @@ function categoryValues(category: Category) {
     active: category.active,
     names: category.names ?? null,
     requiredCredential: category.requiredCredential ?? null,
+    // 不带字段时不写键（区别于上面的可空列写 NULL）：插入走列默认值
+    // 30，saveCategory 覆盖保存保留已有值、不悄悄改回默认（#2544）。
+    ...(category.noShowGraceMinutes === undefined
+      ? {}
+      : { noShowGraceMinutes: category.noShowGraceMinutes }),
   };
 }
 

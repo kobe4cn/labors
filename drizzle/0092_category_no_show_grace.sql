@@ -1,0 +1,1 @@
+ALTER TABLE "categories" ADD COLUMN "no_show_grace_minutes" integer DEFAULT 30 NOT NULL;

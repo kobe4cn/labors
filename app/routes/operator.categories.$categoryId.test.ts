@@ -289,9 +289,27 @@ describe("/operator/categories/:categoryId action：合法保存", () => {
         evidenceType: "before-after",
         // 预置的接单门槛（#717）：编辑表单不碰这个字段，保存后保留。
         requiredCredential: "plumber",
+        // 编辑表单还没有宽限分钟入口（#2545 接上），保存保留预置回填的 30（#2544）。
+        noShowGraceMinutes: 30,
       });
     },
   );
+
+  it("编辑保存不带 noShowGraceMinutes：保留已有值不重置回默认（#2544，表单入口 #2545 接上）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+    const before = (await state.repo!.getCategory("plumbing"))!;
+    await state.repo!.saveCategory({ ...before, noShowGraceMinutes: 45 });
+
+    const response = (await route.action(
+      actionArgs("plumbing", editForm(), { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    expect(
+      (await state.repo!.getCategory("plumbing"))?.noShowGraceMinutes,
+    ).toBe(45);
+  });
 
   it("保存参数保留已有的 names：不被写成空（#361 遗留、#362）", async () => {
     const { route, commitLogin } = await loadRoute();
