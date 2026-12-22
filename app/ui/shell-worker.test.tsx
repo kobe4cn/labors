@@ -3,6 +3,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
+import { BRAND_INITIAL } from "./brand";
 import { Bell, Briefcase, ClipboardList, Globe, User, Wallet } from "./icons";
 import type { NavItem } from "./nav";
 import { WorkerShell } from "./shell-worker";
@@ -49,6 +50,21 @@ function renderShell() {
 }
 
 describe("WorkerShell", () => {
+  it("顶栏左侧有品牌标识（W 方块 + Worko），h1 仍是当前屏幕标题", () => {
+    const html = renderShell();
+    const header = html.slice(
+      html.indexOf("<header"),
+      html.indexOf("</header>"),
+    );
+
+    expect(header).toContain(`>${BRAND_INITIAL}</span>Worko</span>`);
+    expect(header).toContain("bg-primary");
+    // 品牌在标题之前；页面唯一的 h1 只装标题，不含品牌名。
+    expect(header.indexOf("Worko")).toBeLessThan(header.indexOf("<h1"));
+    expect(html.match(/<h1[^>]*>([^<]*)<\/h1>/)?.[1]).toBe("Jobs");
+    expect(html.match(/<h1/g)).toHaveLength(1);
+  });
+
   it("底部标签栏四项文字都在，当前项有 aria-current 与 text-primary", () => {
     const html = renderShell();
 
@@ -96,12 +112,19 @@ describe("WorkerShell", () => {
     expect(outer).toContain("h-full");
     expect(outer).toContain("flex-col");
 
-    // 中间滚动区：包着 children 的那层 div，位于 TabBar 之前。
-    const middleStart = html.indexOf('<div class="min-h-0');
+    // 中间滚动区：包着 children 的那层 div，位于 TabBar 之前（#2507 起
+    // class 带 relative，锚点不写死类名顺序）。
+    const middleStart = html.search(/<div class="[^"]*\bmin-h-0\b/);
     expect(middleStart).toBeGreaterThan(0);
     const middleClass = html.slice(middleStart, html.indexOf(">", middleStart));
     expect(middleClass).toContain("flex-1");
     expect(middleClass).toContain("overflow-y-auto");
+    // 滚动容器自己带定位（#2507）：页面里 legend.sr-only 等绝对定位元素
+    // 的定位祖先必须落回滚动容器，否则位置按内容高度算，会把 html 的
+    // scrollHeight 撑过视口、整页拖出底部空白。按拆分后的类名整词断言，
+    // relative 碰巧出现在别的类名里不会误绿。
+    const middleClassName = middleClass.match(/class="([^"]*)"/)?.[1] ?? "";
+    expect(middleClassName.split(/\s+/)).toContain("relative");
     expect(html.indexOf("Sample content")).toBeGreaterThan(middleStart);
 
     // TabBar 在中间区域之后：中间区先占满剩余高度，导航才能贴底。
@@ -109,8 +132,6 @@ describe("WorkerShell", () => {
   });
 
   it("导航带可区分的 aria-label", () => {
-    expect(renderShell()).toContain(
-      'aria-label="Worker main navigation"',
-    );
+    expect(renderShell()).toContain('aria-label="Worker main navigation"');
   });
 });
