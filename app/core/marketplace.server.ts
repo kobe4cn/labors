@@ -29,7 +29,7 @@
 // 规则排在 Job 过期规则之前，兜底对齐网关与本地状态；#863：#862 的退款
 // 派发规则注入 dueRules，排在 Job 过期规则之后，同一轮里过期产生的退款
 // 分录当轮原路退回 PaymentIntent；#2000：#1953 的自动抢单规则
-// （autoGrabRule）也注入 dueRules，排在十三条规则的最后——同一轮里对账、
+// （autoGrabRule）也注入 dueRules，排在十四条规则的最后——同一轮里对账、
 // 过期、推送先跑完，已过期 / 已被抢的 Job 不会再自动抢，手动时段
 // （manualGrabMinutes）内也不抢。#1956：Reliability 掉到门槛以下的暂停
 // 通知规则（autoGrabPauseRule）排在自动抢单之前，同一轮里先把暂停通知
@@ -63,6 +63,7 @@ import { createDisputes, type Disputes, type DisputeStore } from "./dispute";
 import type { IdentityVerificationStore } from "./identity-verification";
 import { identityPhotoPurgeRule } from "./identity-photo-purge";
 import { jobExpiryRule } from "./job-expiry";
+import { noShowRule } from "./no-show-rule";
 import { topUpVoidRule } from "./top-up-void-rule";
 import { paymentIntentReplayRule } from "./payment-intent-replay";
 import { paymentReconcileRule } from "./payment-reconcile";
@@ -250,11 +251,13 @@ export function getServerMarketplace(): Marketplace {
     // #1114 的暂停通知规则（#1956 接线）、#2328 拆 3 / #2296 拆 4 的
     // 补付作废规则（topUpVoidRule：Job 状态已与其来源不匹配的 pending
     // Top-up——Price Change 的 Job 不再 open、Variation 的 Job 不再
-    // grabbed——「取消 PI 再作废」）：都在
+    // grabbed——「取消 PI 再作废」）、#2533 的 No-show 判定规则
+    // （noShowRule：过了截止仍未 Check-in 的 Assignment 转 withdrawn 并写
+    // noShowAt，#2547 接线，排在退款派发规则之前）：都在
     // advanceToNow 的 exclusive("advance") 锁里执行，规则内部不能再包
     // repo.exclusive。store 与
     // getServerWarrantyClaims 用同一个单例，repo 与 getServerRepository
-    // 共享账本。十三条规则里重放补存排在超时
+    // 共享账本。十四条规则里重放补存排在超时
     // 对账之前：24 小时内补上 intent id 后，同一轮对账规则可以直接按
     // getPaymentIntent 接着处理；对账规则排在 Job 过期规则之前：Time Window
     // 已开始的超时单这一轮先确认成 open 并记账、再被过期规则转 expired 整单
@@ -299,6 +302,13 @@ export function getServerMarketplace(): Marketplace {
       // 发规则之前，Top-up 作废不写退款分录（晚到的钱由 confirmTopUp
       // 退），两者谁先谁后互不影响。
       topUpVoidRule({ repo: getServerRepository(), payments }),
+      // #2547：No-show 判定规则（Time Window 开始 + 宽限分钟数已过、仍是
+      // grabbed 的 Assignment 转 withdrawn 并写 noShowAt，Job 保持 grabbed
+      // 等 Requester 处理，账本不动）。排在退款派发规则之前：同一轮里
+      // 它只改 Assignment 状态、不写退款分录，与前后规则谁先谁后互不
+      // 影响；ADR 0022 的 No-show 全额退款接入后，当轮写出的分录当轮
+      // 就能被退款派发规则带走。
+      noShowRule({ repo: getServerRepository() }),
       refundDispatchRule({ repo: getServerRepository(), payments }),
       newJobPushRule({
         repo: getServerRepository(),

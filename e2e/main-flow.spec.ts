@@ -27,6 +27,7 @@ import { PRESET_CATEGORIES, snapshotOf } from "../app/core/category";
 import { assertCents } from "../app/core/money";
 import { EQUIPMENT_IDS } from "../app/core/equipment";
 import { DEFAULT_NO_SHOW_GRACE_MINUTES } from "../app/core/no-show";
+import { noShowRule } from "../app/core/no-show-rule";
 import type { Assignment, GeoFix } from "../app/core/ports";
 import { PostgresIdentityVerificationStore } from "../app/db/postgres-identity-verification-store";
 import {
@@ -6214,6 +6215,100 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 列表 / 地图切换（#2574）：默认列表高亮、URL 不带 view；点「Map」进
+  // ?view=map、卡片列表不渲染；刷新不丢；切排序保留 view、切视图保留
+  // sort；点「List」回默认地址、卡片回来；zh-CN 下切换项是「列表」「地
+  // 图」。e2e 服务没配 LINZ_BASEMAPS_API_KEY 时是「Map unavailable」降级
+  // 提示、没有地图容器；本地 .env 配了 key 时（readBasemapKey 会读 .env）
+  // 改断言地图容器里恰好一个指向 LINZ 署名页的「CC BY 4.0」链接。至少
+  // 要有一张单，空列表不显示切换条。
+  test("worker-1 可抢列表：列表 / 地图切换，URL 记住视图并与排序互相保留（#2574）", async () => {
+    const job = await publishE2eJob("requester-1", "E2E map view toggle job");
+    const page = workerPage!;
+    const card = page.locator(`ul a[href="/worker/jobs/${job.id}"]`);
+    const viewNav = page.getByRole("navigation", { name: "View", exact: true });
+    const listLink = viewNav.getByRole("link", { name: "List", exact: true });
+    const mapLink = viewNav.getByRole("link", { name: "Map", exact: true });
+    /** 地图视图的两种状态恰好出现一种，并按出现的那种断言内容。 */
+    const expectMapView = async () => {
+      await expect(card).toHaveCount(0);
+      const frame = page.getByTestId("job-map");
+      const unavailable = page.getByTestId("job-map-unavailable");
+      await expect(frame.or(unavailable)).toHaveCount(1);
+      if ((await frame.count()) === 1) {
+        const links = frame.locator(
+          'a[href="https://www.linz.govt.nz/linz-copyrights"]',
+        );
+        await expect(links).toHaveCount(1);
+        await expect(links).toHaveText("CC BY 4.0");
+        await expect(page.getByTestId("job-map-attribution")).toContainText(
+          "© Toitū Te Whenua LINZ",
+        );
+      } else {
+        await expect(
+          unavailable.getByText("Map unavailable", { exact: true }),
+        ).toBeVisible();
+      }
+    };
+    try {
+      await page.goto("/worker/me");
+      await clickNav(page, /^Worker main navigation$/, /^Jobs$/);
+      await expect(page).toHaveURL(/\/worker\/jobs$/);
+      await expect(card).toHaveCount(1);
+      await expect(listLink).toHaveAttribute("aria-current", "page");
+      await expect(mapLink).not.toHaveAttribute("aria-current", "page");
+
+      // 点「Map」：?view=map，卡片不再显示，地图视图（降级或容器）出现。
+      await mapLink.click();
+      await expect(page).toHaveURL(/\/worker\/jobs\?view=map$/);
+      await expect(mapLink).toHaveAttribute("aria-current", "page");
+      await expectMapView();
+
+      // 刷新后仍是地图视图（选择只记在 URL）。
+      await page.reload();
+      await expect(page).toHaveURL(/\/worker\/jobs\?view=map$/);
+      await expect(mapLink).toHaveAttribute("aria-current", "page");
+      await expectMapView();
+
+      // 切「Distance」排序：URL 同时带 sort 与 view；视图切换项保留 sort。
+      await page.getByRole("link", { name: "Distance", exact: true }).click();
+      await expect(page).toHaveURL(/\/worker\/jobs\?sort=distance&view=map$/);
+      await expectMapView();
+      await expect(listLink).toHaveAttribute(
+        "href",
+        "/worker/jobs?sort=distance",
+      );
+
+      // 点「List」：回到列表、保留 sort，卡片回来；再切回默认排序，地址
+      // 不带任何参数（默认值不写进 URL）。
+      await listLink.click();
+      await expect(page).toHaveURL(/\/worker\/jobs\?sort=distance$/);
+      await expect(card).toHaveCount(1);
+      await expect(listLink).toHaveAttribute("aria-current", "page");
+      await page.getByRole("link", { name: "Start time", exact: true }).click();
+      await expect(page).toHaveURL(/\/worker\/jobs$/);
+      await expect(card).toHaveCount(1);
+
+      // 非法值（全角近形字符）回落列表。
+      await page.goto("/worker/jobs?view=%EF%BD%8D%EF%BD%81%EF%BD%90");
+      await expect(card).toHaveCount(1);
+      await expect(listLink).toHaveAttribute("aria-current", "page");
+
+      // zh-CN：切换项为「列表」「地图」，当前项仍是列表。
+      await switchLang(page, "zh-CN", "/worker/jobs");
+      const zhNav = page.getByRole("navigation", { name: "视图", exact: true });
+      await expect(
+        zhNav.getByRole("link", { name: "列表", exact: true }),
+      ).toHaveAttribute("aria-current", "page");
+      await expect(
+        zhNav.getByRole("link", { name: "地图", exact: true }),
+      ).toHaveAttribute("href", "/worker/jobs?view=map");
+    } finally {
+      await switchLang(page, "en", "/worker/jobs");
+      await cancelE2eJob("requester-1", job.id);
+    }
+  });
+
   // 375px 视口（#1829，票面验收标准 2）：手机宽度下卡片第二行的距离
   // 不换行（nowrap）、不挤掉价格——断言距离元素高度只有一行（text-sm
   // 单行 20px，换行会到 40px）、价格元素可见，并按票面 Browser check
@@ -9125,6 +9220,92 @@ test.describe.serial("主链路", () => {
     expect(photo.headers()["content-type"]).toBe(
       PLACEHOLDER_JPEG_PHOTO.mimeType,
     );
+  });
+
+  // No-show 截止后签到被拒（#2547）：截止 = Time Window 开始 + 宽限（预置
+  // Category 30 分钟）。宽限内签到成功由上面 #320 的用例覆盖（挪近后在
+  // 开始前签到）。这里把开始时间挪到 2 小时前：规则还没跑时页面点「Check
+  // in」得 409、显示冲突文案，Assignment 仍是 grabbed、没写照片和定位；
+  // 跑一轮 noShowRule 判定后再 POST 签到仍是 409，单子停在 withdrawn。
+  test("截止后签到被拒：规则没跑与已判 No-show 都返回 409，不写照片与定位（#2547）", async () => {
+    const page = workerPage!;
+    const lateJob = await publishE2eJob("requester-1", "E2E no-show late job");
+    const lateAssignment = await grab("worker-1", lateJob.id);
+    const moved = await pool.query(
+      "update jobs set time_window_start = now() - interval '2 hours', time_window_end = now() + interval '1 hour' where id = $1",
+      [lateJob.id],
+    );
+    expect(moved.rowCount).toBe(1);
+
+    // 1. 已过截止、规则还没跑：按钮仍可点（提示文案归 #2550），提交得 409。
+    await page.goto(`/worker/assignments/${lateAssignment.id}`);
+    const checkInButton = page.getByRole("button", {
+      name: "Check in",
+      exact: true,
+    });
+    await expect(checkInButton).toBeEnabled();
+    await page.locator('input[name="photo"]').setInputFiles(PLACEHOLDER_JPEG_PHOTO);
+    const rejected = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname.startsWith(
+          `/worker/assignments/${lateAssignment.id}`,
+        ),
+    );
+    await checkInButton.click();
+    expect((await rejected).status()).toBe(409);
+    await expect(
+      page.getByText(
+        "This assignment can no longer accept this. Please refresh the page.",
+      ),
+    ).toBeVisible();
+    const afterFirst = await repo.getAssignment(lateAssignment.id);
+    expect(afterFirst?.status).toBe("grabbed");
+    expect(afterFirst?.checkedInAt).toBeUndefined();
+    expect(afterFirst?.beforePhotoRefs).toBeUndefined();
+    expect(afterFirst?.checkInLocation).toBeUndefined();
+    expect(afterFirst?.noShowAt).toBeUndefined();
+
+    // 2. 跑一轮 No-show 规则（生产里在调度进程的 advanceToNow 里跑）：
+    //    判定 No-show，单子转 withdrawn。
+    await noShowRule({ repo: rawRepo })(new Date());
+    const judged = await repo.getAssignment(lateAssignment.id);
+    expect(judged?.status).toBe("withdrawn");
+    expect(judged?.noShowAt).toBeInstanceOf(Date);
+
+    // 3. 判定后再提交签到（与 UI 同形的 multipart）：仍是 409 冲突，不是
+    //    500；Assignment 不变。
+    const again = await page.evaluate(
+      async ({ base64, mimeType }) => {
+        const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+        const fd = new FormData();
+        fd.append("intent", "checkIn");
+        fd.append("photo", new File([bytes], "late.jpg", { type: mimeType }));
+        fd.append("photoCapturedAt", String(Date.now()));
+        const response = await fetch(location.pathname, {
+          method: "POST",
+          body: fd,
+        });
+        return { status: response.status, body: await response.text() };
+      },
+      {
+        base64: PLACEHOLDER_JPEG_PHOTO.buffer.toString("base64"),
+        mimeType: PLACEHOLDER_JPEG_PHOTO.mimeType,
+      },
+    );
+    expect(again.status).toBe(409);
+    expect(again.body).toContain(
+      "This assignment can no longer accept this. Please refresh the page.",
+    );
+    const afterSecond = await repo.getAssignment(lateAssignment.id);
+    expect(afterSecond?.status).toBe("withdrawn");
+    expect(afterSecond?.checkedInAt).toBeUndefined();
+    expect(afterSecond?.beforePhotoRefs).toBeUndefined();
+    expect(afterSecond?.checkInLocation).toBeUndefined();
+    // 刷新后签到表单消失，状态徽标是 Withdrawn。
+    await page.reload();
+    await expect(page.locator("h1 span span")).toHaveText("Withdrawn");
+    await expect(checkInButton).toHaveCount(0);
   });
 
   // 送货类 Assignment 详情（#690，票面 Browser check）：本单 Worker 在

@@ -12522,24 +12522,26 @@ describePg("PostgresIdentityVerificationStore（#2530）", () => {
   });
 });
 
-// #629：abandoned_at 存储与放宽后的唯一约束——每个 Job 至多一条
-// 「未放弃」的 Assignment 由部分唯一索引 assignments_job_id_active_unique
-// （WHERE abandoned_at IS NULL）保证，已放弃（abandoned_at 非空）的不
-// 占位，Job 能再被 Grab。用裸 SQL 插入，直接对着库验证约束行为。
-describePg("PostgresRepository abandoned_at 与部分唯一索引（#629）", () => {
+// #629、#2555：abandoned_at / no_show_at 存储与放宽后的唯一约束——每个
+// Job 至多一条「在岗」的 Assignment 由部分唯一索引
+// assignments_job_id_live_unique（WHERE abandoned_at IS NULL AND
+// no_show_at IS NULL）保证，已放弃或已判 No-show 的都不占位，Job 能再被
+// Grab。用裸 SQL 插入，直接对着库验证约束行为。
+describePg("PostgresRepository abandoned_at / no_show_at 与部分唯一索引（#629、#2555）", () => {
   let pool: Pool;
   let repo: PostgresRepository;
 
-  /** 裸 SQL 插一条 Assignment（默认未放弃）。 */
+  /** 裸 SQL 插一条 Assignment（默认在岗：两个时刻都不写）。 */
   async function insertAssignment(
     id: string,
     jobId: string,
     abandonedAt?: Date,
+    noShowAt?: Date,
   ): Promise<void> {
     await pool.query(
-      `INSERT INTO assignments (id, job_id, worker_id, requester_id, status, grabbed_at, variations, rejections, abandoned_at)
-       VALUES ($1, $2, 'worker-1', 'requester-1', 'withdrawn', $3, '[]'::jsonb, '[]'::jsonb, $4)`,
-      [id, jobId, GRAB_AT, abandonedAt ?? null],
+      `INSERT INTO assignments (id, job_id, worker_id, requester_id, status, grabbed_at, variations, rejections, abandoned_at, no_show_at)
+       VALUES ($1, $2, 'worker-1', 'requester-1', 'withdrawn', $3, '[]'::jsonb, '[]'::jsonb, $4, $5)`,
+      [id, jobId, GRAB_AT, abandonedAt ?? null, noShowAt ?? null],
     );
   }
 
@@ -12557,7 +12559,7 @@ describePg("PostgresRepository abandoned_at 与部分唯一索引（#629）", ()
     await pool.end();
   });
 
-  it("两条 abandoned_at IS NULL 的 Assignment 指向同一 Job 撞 assignments_job_id_active_unique", async () => {
+  it("两条在岗（abandoned_at 与 no_show_at 都为空）的 Assignment 指向同一 Job 撞 assignments_job_id_live_unique", async () => {
     await insertAssignment("a-1", "job-1");
     let caught: unknown;
     try {
@@ -12565,9 +12567,9 @@ describePg("PostgresRepository abandoned_at 与部分唯一索引（#629）", ()
     } catch (error) {
       caught = error;
     }
-    expect(caught, "第二条未放弃的 Assignment 不该插得进去").toBeDefined();
+    expect(caught, "第二条在岗的 Assignment 不该插得进去").toBeDefined();
     expect(
-      isUniqueViolationOn(caught, "assignments_job_id_active_unique"),
+      isUniqueViolationOn(caught, "assignments_job_id_live_unique"),
     ).toBe(true);
   });
 
@@ -12579,6 +12581,50 @@ describePg("PostgresRepository abandoned_at 与部分唯一索引（#629）", ()
       ["job-1"],
     );
     expect(rows.rows.map((row) => row.id)).toEqual(["a-1", "a-2"]);
+  });
+
+  it("其中一条有 no_show_at 时不撞：已判 No-show 的不占唯一索引位（#2555）", async () => {
+    await insertAssignment(
+      "a-1",
+      "job-1",
+      undefined,
+      new Date("2026-01-05T10:00:00.000Z"),
+    );
+    await insertAssignment("a-2", "job-1");
+    const rows = await pool.query<{
+      id: string;
+      abandoned_at: Date | null;
+      no_show_at: Date | null;
+    }>(
+      "SELECT id, abandoned_at, no_show_at FROM assignments WHERE job_id = $1 ORDER BY seq",
+      ["job-1"],
+    );
+    expect(rows.rows.map((row) => row.id)).toEqual(["a-1", "a-2"]);
+    expect(rows.rows[0].abandoned_at).toBeNull();
+    expect(rows.rows[0].no_show_at?.getTime()).toBe(
+      new Date("2026-01-05T10:00:00.000Z").getTime(),
+    );
+    expect(rows.rows[1].abandoned_at).toBeNull();
+    expect(rows.rows[1].no_show_at).toBeNull();
+  });
+
+  it("迁移 0095 给 assignments 建了带两项条件的部分唯一索引，旧索引已删（#2555）", async () => {
+    const { rows } = await pool.query<{ indexdef: string }>(
+      `SELECT indexdef FROM pg_indexes
+        WHERE tablename = 'assignments'
+          AND indexname = 'assignments_job_id_live_unique'`,
+    );
+    expect(rows).toHaveLength(1);
+    // PG 会把条件规范化成双括号形式
+    expect(rows[0].indexdef).toContain(
+      "WHERE ((abandoned_at IS NULL) AND (no_show_at IS NULL))",
+    );
+    const gone = await pool.query(
+      `SELECT 1 FROM pg_indexes
+        WHERE tablename = 'assignments'
+          AND indexname = 'assignments_job_id_active_unique'`,
+    );
+    expect(gone.rows).toHaveLength(0);
   });
 
   it("裸 SQL 插入的旧行（不带 abandoned_at）读回不带这个键，有值的读回带", async () => {
@@ -12657,7 +12703,8 @@ describePg("withdrawAfterRejectedVariation 并发（两个连接，#815）", () 
       },
     });
     const assignment = await market.grab("w1", job.id);
-    const checkedInAt = new Date("2026-12-09T09:00:00.000Z");
+    // No-show 截止（开始 + 30 分钟宽限）之前的窗口内时刻（#2547）
+    const checkedInAt = new Date("2026-12-09T08:15:00.000Z");
     clock.set(checkedInAt);
     // 照片带拍摄时间（#666）：取 clock.now()（= checkedInAt），在核对窗口内
     await market.checkIn("w1", assignment.id, {

@@ -8,7 +8,8 @@
 // Member），第三行 Requester 评分（#490，聚合 { average, count }，
 // 无评分显示「暂无评分」）；整张卡链接到详情页，卡片上不放抢单按钮
 //（避免误触，抢单只在详情页底部操作栏）。列表上方有按开始时间 / 按
-// 距离的排序切换（#1829，选择记在 URL 参数里），筛选条、标签由后续
+// 距离的排序切换（#1829，选择记在 URL 参数里）与列表 / 地图视图切换
+//（#2574，?view=map；地图视图见 worker/job-map-frame），筛选条、标签由后续
 // 子票补。
 import { useEffect, useMemo, useState } from "react";
 import { Link, useLoaderData } from "react-router";
@@ -37,6 +38,9 @@ import { isWorkerProfileComplete } from "../worker/profile-completeness";
 import { WorkerBanNotice } from "../worker/ban-notice";
 import { WorkerIdentityNotice } from "../worker/identity-notice";
 import { parseJobSort, sortOpenJobs } from "../worker/open-job-sort";
+import { jobsHref, parseJobView } from "../worker/job-view";
+import { JobMapFrame } from "../worker/job-map-frame";
+import { readBasemapKey } from "../worker/basemap-config.server";
 import { applyCurrentLocation } from "../worker/current-location-distance";
 import {
   clearCurrentLocation,
@@ -131,7 +135,10 @@ export async function loader({ request }: Route.LoaderArgs) {
   const user = await requireRole(request, "worker");
   // 排序选择只放 URL（#1829，多实例约定不存 session / cookie）：默认按
   // 开始时间，?sort=distance 按距离由近到远；非法值回落按开始时间。
-  const sort = parseJobSort(new URL(request.url).searchParams.get("sort"));
+  const searchParams = new URL(request.url).searchParams;
+  const sort = parseJobSort(searchParams.get("sort"));
+  // 列表 / 地图视图（#2574）同样只放 URL：只有精确的 ?view=map 是地图。
+  const view = parseJobView(searchParams.get("view"));
   // user 已取到，经 opts 传入（不重复读会话），写法同 /worker/assignments。
   const lang = await getLang(request, { user });
   const marketplace = getServerMarketplace();
@@ -260,6 +267,11 @@ export async function loader({ request }: Route.LoaderArgs) {
     rows,
     profileIncomplete,
     sort,
+    view,
+    // 底图 key（#2574，ADR 0020）：浏览器可见、绑定域名的公开 key，瓦片
+    // URL 必须在浏览器里拼，所以下发；没配为 null，地图视图降级提示。
+    // 不写日志，也不下发 LINZ_API_KEY（数据服务 key）。
+    basemapKey: readBasemapKey(),
     // 距离说明（#2426）：排序切换上方注明距离按常驻区域估算，带当前
     // 常驻区域。home_suburb 是 notNull，没有资料（undefined）就是没填；
     // trim 后为空的串同样当没填（isWorkerProfileComplete 同一口径）。
@@ -299,16 +311,24 @@ export function meta({ loaderData }: Route.MetaArgs) {
   return [{ title: t(loaderData.lang, "worker.jobs.metaTitle") }];
 }
 
-/** 排序切换的两个选项（#1829）：默认项不带 ?sort=start，避免两个等价
- * URL（刷新、分享都只回一个地址）；当前项的判断见下面的切换条。 */
-const SORT_OPTIONS = [
-  { value: "start", href: "/worker/jobs" },
-  { value: "distance", href: "/worker/jobs?sort=distance" },
-] as const;
+/** 排序切换的两个选项（#1829）与视图切换的两个选项（#2574）：href 由
+ * jobsHref 按另一项的当前值拼，默认值不写进 URL（避免两个等价 URL）；
+ * 当前项的判断见下面的切换条。 */
+const SORT_OPTIONS = ["start", "distance"] as const;
+const VIEW_OPTIONS = ["list", "map"] as const;
 
 export default function WorkerJobsPage() {
-  const { lang, rows, profileIncomplete, sort, ban, identity, homeArea } =
-    useLoaderData<typeof loader>();
+  const {
+    lang,
+    rows,
+    profileIncomplete,
+    sort,
+    view,
+    basemapKey,
+    ban,
+    identity,
+    homeArea,
+  } = useLoaderData<typeof loader>();
 
   // 实时更新（#2194，#1108 拆 4/5）：浏览器端连变化信号通道（#2192），
   // 收到信号防抖后重跑列表 loader，数据仍由本 loader 判断谁能看到什么。
@@ -506,164 +526,190 @@ export default function WorkerJobsPage() {
       >
         {SORT_OPTIONS.map((option) => (
           <Link
-            key={option.value}
-            to={option.href}
-            aria-current={sort === option.value ? "page" : undefined}
-            className={`inline-flex min-h-11 items-center rounded-control border px-4 text-sm font-medium ${
-              sort === option.value
-                ? "border-primary bg-info-soft text-primary"
-                : "border-border text-muted-foreground hover:text-foreground"
-            }`}
+            key={option}
+            to={jobsHref({ sort: option, view })}
+            aria-current={sort === option ? "page" : undefined}
+            className={toggleClass(sort === option)}
           >
-            {t(lang, `worker.jobs.sort.${option.value}`)}
+            {t(lang, `worker.jobs.sort.${option}`)}
           </Link>
         ))}
       </nav>
-      <ul className="flex flex-col gap-3">
-        {located.rows.map((row) => {
-          const location = [row.addressSuburb, row.addressCity]
-            .filter((part) => part !== null && part !== "")
-            .join(", ");
-          // 送达区域（#2429）：与地点同一拼法（「suburb, city」，空段
-          // 过滤），非送货单（两项都 null）拼出空串，回落显示地点。
-          const dropoffArea = [row.dropoffSuburb, row.dropoffCity]
-            .filter((part) => part !== null && part !== "")
-            .join(", ");
-          // 距离文案（#1828 / #2497）：送货单的距离按取货点算，写明
-          // 「到取货点」；缺中心点（distanceKm null）整段不渲染。拿到
-          // 定位时拼上「按当前位置」标注（同一文本节点，整段不断行）。
-          let distanceText: string | null = null;
-          if (row.distanceKm !== null) {
-            if (row.isDelivery) {
-              distanceText = `${formatDistanceKm(lang, row.distanceKm)} ${t(
-                lang,
-                "worker.jobs.distanceToPickup",
-              )}`;
-            } else {
-              distanceText = formatDistanceKm(lang, row.distanceKm);
+      {/* 列表 / 地图切换（#2574）：写法同上面的排序条，切视图保留当前
+          sort。地图视图没配底图 key 时，这里的「列表」就是切回去的链接。 */}
+      <nav
+        aria-label={t(lang, "worker.jobs.view.label")}
+        className="flex flex-wrap gap-2"
+      >
+        {VIEW_OPTIONS.map((option) => (
+          <Link
+            key={option}
+            to={jobsHref({ sort, view: option })}
+            aria-current={view === option ? "page" : undefined}
+            className={toggleClass(view === option)}
+          >
+            {t(lang, `worker.jobs.view.${option}`)}
+          </Link>
+        ))}
+      </nav>
+      {view === "map" ? (
+        <JobMapFrame lang={lang} basemapKey={basemapKey} />
+      ) : (
+        <ul className="flex flex-col gap-3">
+          {located.rows.map((row) => {
+            const location = [row.addressSuburb, row.addressCity]
+              .filter((part) => part !== null && part !== "")
+              .join(", ");
+            // 送达区域（#2429）：与地点同一拼法（「suburb, city」，空段
+            // 过滤），非送货单（两项都 null）拼出空串，回落显示地点。
+            const dropoffArea = [row.dropoffSuburb, row.dropoffCity]
+              .filter((part) => part !== null && part !== "")
+              .join(", ");
+            // 距离文案（#1828 / #2497）：送货单的距离按取货点算，写明
+            // 「到取货点」；缺中心点（distanceKm null）整段不渲染。拿到
+            // 定位时拼上「按当前位置」标注（同一文本节点，整段不断行）。
+            let distanceText: string | null = null;
+            if (row.distanceKm !== null) {
+              if (row.isDelivery) {
+                distanceText = `${formatDistanceKm(lang, row.distanceKm)} ${t(
+                  lang,
+                  "worker.jobs.distanceToPickup",
+                )}`;
+              } else {
+                distanceText = formatDistanceKm(lang, row.distanceKm);
+              }
             }
-          }
-          const basisText =
-            located.basis === "current"
-              ? t(lang, "worker.jobs.distanceBasis.current")
-              : null;
-          return (
-            <li key={row.id}>
-              {/* 整张卡是一个链接：卡片上不放抢单按钮，进详情后再抢。 */}
-              <Link to={`/worker/jobs/${row.id}`} className="block">
-                <Card className="transition-colors hover:border-primary">
-                  <CardHeader>
-                    {/* 标题带译文时显示译文（#808），原文进详情页（#807）看。 */}
-                    <CardTitle className="line-clamp-2">
-                      {row.translatedTitle ?? row.title}
-                    </CardTitle>
-                    <span
-                      data-testid="job-price"
-                      className="text-base font-semibold tabular-nums"
-                    >
-                      <Money cents={row.priceCents} lang={lang} />
-                    </span>
-                  </CardHeader>
-                  <p className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
-                    {/* 第二行地点（#235 / #1828 / #2429，ADR 0019）：非
-                        送货单显示地点；送货单标明「取货：… → 送达：…」，
-                        区域串 split/join 填进文案（t 不支持插值，写法同
-                        上面的距离说明）。送货行拿不到区域（两段全空）
-                        时回落显示地点。 */}
-                    {row.isDelivery && dropoffArea !== "" ? (
-                      <>
-                        <span>
-                          {t(lang, "worker.jobs.pickupArea")
-                            .split("{area}")
-                            .join(location)}
-                        </span>
-                        {" → "}
-                        <span>
-                          {t(lang, "worker.jobs.dropoffArea")
-                            .split("{area}")
-                            .join(dropoffArea)}
-                        </span>
-                      </>
-                    ) : (
-                      location && <span>{location}</span>
-                    )}
-                    {/* 大约距离（#1828 / #2497，design-system/labors/pages/
-                        worker.md 第二行：地点、距离、开始时间）：没有定位
-                        时是 suburb 中心点估算（loader 已取整），拿到定位
-                        后是按当前位置现算的值并带「按当前位置」标注；查
-                        不到中心点（distanceKm null）整段不渲染。「取货到
-                        送达」是另一个估算值。nowrap 防止数字与单位断行。 */}
-                    {distanceText !== null && (
+            const basisText =
+              located.basis === "current"
+                ? t(lang, "worker.jobs.distanceBasis.current")
+                : null;
+            return (
+              <li key={row.id}>
+                {/* 整张卡是一个链接：卡片上不放抢单按钮，进详情后再抢。 */}
+                <Link to={`/worker/jobs/${row.id}`} className="block">
+                  <Card className="transition-colors hover:border-primary">
+                    <CardHeader>
+                      {/* 标题带译文时显示译文（#808），原文进详情页（#807）看。 */}
+                      <CardTitle className="line-clamp-2">
+                        {row.translatedTitle ?? row.title}
+                      </CardTitle>
                       <span
-                        data-testid="job-distance"
-                        className="whitespace-nowrap tabular-nums"
+                        data-testid="job-price"
+                        className="text-base font-semibold tabular-nums"
                       >
-                        {basisText === null
-                          ? distanceText
-                          : `${distanceText} · ${basisText}`}
+                        <Money cents={row.priceCents} lang={lang} />
                       </span>
-                    )}
-                    {row.isDelivery && row.pickupToDropoffKm !== null && (
-                      <span className="whitespace-nowrap tabular-nums">
-                        {formatPickupToDropoffKm(lang, row.pickupToDropoffKm)}
-                      </span>
-                    )}
-                    <span className="tabular-nums">{row.timeWindowText}</span>
-                  </p>
-                  {/* Priority Window（#744）：Tier 不够的 Worker 可见但还
-                      不能抢，卡片带「X 分钟后开放」。分钟数渲染时现算
-                      （loader 只下发 opensAt，#744 的 decided 评论），
-                      suppressHydrationWarning 兜跨分钟边界的 ±1 差异。 */}
-                  {row.opensAt !== null && (
-                    <p
-                      suppressHydrationWarning
-                      className="mt-1 text-sm text-muted-foreground"
-                    >
-                      {t(lang, "workerOpenPhase.opensInMinutes")
-                        .split("{minutes}")
-                        .join(
-                          String(
-                            minutesUntilOpen(new Date(row.opensAt), new Date()),
-                          ),
-                        )}
+                    </CardHeader>
+                    <p className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
+                      {/* 第二行地点（#235 / #1828 / #2429，ADR 0019）：非
+                          送货单显示地点；送货单标明「取货：… → 送达：…」，
+                          区域串 split/join 填进文案（t 不支持插值，写法同
+                          上面的距离说明）。送货行拿不到区域（两段全空）
+                          时回落显示地点。 */}
+                      {row.isDelivery && dropoffArea !== "" ? (
+                        <>
+                          <span>
+                            {t(lang, "worker.jobs.pickupArea")
+                              .split("{area}")
+                              .join(location)}
+                          </span>
+                          {" → "}
+                          <span>
+                            {t(lang, "worker.jobs.dropoffArea")
+                              .split("{area}")
+                              .join(dropoffArea)}
+                          </span>
+                        </>
+                      ) : (
+                        location && <span>{location}</span>
+                      )}
+                      {/* 大约距离（#1828 / #2497，design-system/labors/pages/
+                          worker.md 第二行：地点、距离、开始时间）：没有定位
+                          时是 suburb 中心点估算（loader 已取整），拿到定位
+                          后是按当前位置现算的值并带「按当前位置」标注；查
+                          不到中心点（distanceKm null）整段不渲染。「取货到
+                          送达」是另一个估算值。nowrap 防止数字与单位断行。 */}
+                      {distanceText !== null && (
+                        <span
+                          data-testid="job-distance"
+                          className="whitespace-nowrap tabular-nums"
+                        >
+                          {basisText === null
+                            ? distanceText
+                            : `${distanceText} · ${basisText}`}
+                        </span>
+                      )}
+                      {row.isDelivery && row.pickupToDropoffKm !== null && (
+                        <span className="whitespace-nowrap tabular-nums">
+                          {formatPickupToDropoffKm(lang, row.pickupToDropoffKm)}
+                        </span>
+                      )}
+                      <span className="tabular-nums">{row.timeWindowText}</span>
                     </p>
-                  )}
-                  {/* Organization 名称（#748，ADR 0007）：Organization 名义
-                      发布的单显示名称、不显示发布的 Member；个人单
-                      organizationName 是 null，整行不渲染。名称是用户内容
-                      原样显示，不加文案键（企业名不走译名表）。 */}
-                  {row.organizationName !== null && (
+                    {/* Priority Window（#744）：Tier 不够的 Worker 可见但还
+                        不能抢，卡片带「X 分钟后开放」。分钟数渲染时现算
+                        （loader 只下发 opensAt，#744 的 decided 评论），
+                        suppressHydrationWarning 兜跨分钟边界的 ±1 差异。 */}
+                    {row.opensAt !== null && (
+                      <p
+                        suppressHydrationWarning
+                        className="mt-1 text-sm text-muted-foreground"
+                      >
+                        {t(lang, "workerOpenPhase.opensInMinutes")
+                          .split("{minutes}")
+                          .join(
+                            String(
+                              minutesUntilOpen(new Date(row.opensAt), new Date()),
+                            ),
+                          )}
+                      </p>
+                    )}
+                    {/* Organization 名称（#748，ADR 0007）：Organization 名义
+                        发布的单显示名称、不显示发布的 Member；个人单
+                        organizationName 是 null，整行不渲染。名称是用户内容
+                        原样显示，不加文案键（企业名不走译名表）。 */}
+                    {row.organizationName !== null && (
+                      <p className="mt-1 text-sm text-muted-foreground">
+                        <span className="text-foreground">{row.organizationName}</span>
+                      </p>
+                    )}
+                    {/* Requester 评分（#490，卡片第三行，写法同详情页
+                        worker.jobs.$jobId）：平均分一位小数（formatRating 收
+                        number，null 先挡掉）+ 条数；无评分整句「暂无评分」。
+                        数字与单位分开渲染（t 不支持插值），括号用
+                        common.punct 的语言内标点。 */}
                     <p className="mt-1 text-sm text-muted-foreground">
-                      <span className="text-foreground">{row.organizationName}</span>
+                      {t(lang, "worker.jobDetail.requesterRating")}
+                      {row.requesterRating.average !== null ? (
+                        <span className="ml-2 text-foreground tabular-nums">
+                          {formatRating(row.requesterRating.average, lang)}
+                          {t(lang, "common.punct.openParen")}
+                          {row.requesterRating.count}{" "}
+                          {t(lang, "worker.jobDetail.ratingCountUnit")}
+                          {t(lang, "common.punct.closeParen")}
+                        </span>
+                      ) : (
+                        <span className="ml-2 text-foreground">
+                          {t(lang, "worker.jobDetail.noRating")}
+                        </span>
+                      )}
                     </p>
-                  )}
-                  {/* Requester 评分（#490，卡片第三行，写法同详情页
-                      worker.jobs.$jobId）：平均分一位小数（formatRating 收
-                      number，null 先挡掉）+ 条数；无评分整句「暂无评分」。
-                      数字与单位分开渲染（t 不支持插值），括号用
-                      common.punct 的语言内标点。 */}
-                  <p className="mt-1 text-sm text-muted-foreground">
-                    {t(lang, "worker.jobDetail.requesterRating")}
-                    {row.requesterRating.average !== null ? (
-                      <span className="ml-2 text-foreground tabular-nums">
-                        {formatRating(row.requesterRating.average, lang)}
-                        {t(lang, "common.punct.openParen")}
-                        {row.requesterRating.count}{" "}
-                        {t(lang, "worker.jobDetail.ratingCountUnit")}
-                        {t(lang, "common.punct.closeParen")}
-                      </span>
-                    ) : (
-                      <span className="ml-2 text-foreground">
-                        {t(lang, "worker.jobDetail.noRating")}
-                      </span>
-                    )}
-                  </p>
-                </Card>
-              </Link>
-            </li>
-          );
-        })}
-      </ul>
+                  </Card>
+                </Link>
+              </li>
+            );
+          })}
+        </ul>
+      )}
     </div>
   );
+}
+
+/** 切换条（排序、视图）的链接样式：当前项高亮。 */
+function toggleClass(current: boolean): string {
+  return `inline-flex min-h-11 items-center rounded-control border px-4 text-sm font-medium ${
+    current
+      ? "border-primary bg-info-soft text-primary"
+      : "border-border text-muted-foreground hover:text-foreground"
+  }`;
 }

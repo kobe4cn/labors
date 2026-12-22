@@ -137,7 +137,7 @@ export interface Assignment {
    * Abandonment（#19、#629）的时刻：仅 Abandonment 写入；有值即这条
    * Assignment 进入 withdrawn 的原因是 Abandonment。旧数据没有这个
    * 值，读回不带这个键（有值时不占 Job 的唯一索引位，Job 可再被
-   * Grab）。
+   * Grab；No-show 的 noShowAt 有值时同样不占位，#2555）。
    */
   abandonedAt?: Date;
   /**
@@ -366,7 +366,7 @@ export interface AssignmentRepository {
    * id / Job 不存在）就整体不写、返回 undefined——Job 不会被单独改
    * 状态。Abandonment 走它把 Assignment 置为 withdrawn + abandonedAt：
    * Time Window 开始前 Job 回 open（此后别的 Worker 可再 Grab，靠
-   * 部分唯一索引 assignments_job_id_active_unique 兜底），开始后
+   * 部分唯一索引 assignments_job_id_live_unique 兜底），开始后
    * jobTo 为 expired、退 Secured Amount 净额（含已批准的 Variation）的账本分录一并落库；免责退出
    * （withdrawAfterRejectedVariation，#963）也走它，jobTo 传
    * "cancelled"：Job 不重新开放、直接终态；PostgreSQL 适配器

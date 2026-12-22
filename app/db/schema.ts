@@ -249,7 +249,7 @@ export const jobs = pgTable("jobs", {
   submissionToken: text("submission_token"),
 }, (table) => [
   // 部分唯一索引：NULL 不参与唯一（历史行与不带令牌的发布全为 NULL）。
-  // 写法同 assignments_job_id_active_unique。
+  // 写法同 assignments_job_id_live_unique。
   uniqueIndex("jobs_submission_token_unique")
     .on(table.submissionToken)
     .where(sql`submission_token IS NOT NULL`),
@@ -390,10 +390,11 @@ export const assignments = pgTable(
     id: text("id").primaryKey(),
     seq: bigserial("seq", { mode: "number" }).notNull().unique(),
     /**
-     * 一个 Job 至多一条未放弃的 Assignment（#629 起放宽：Abandonment
-     * 后同一个 Job 能被别的 Worker 再 Grab）。由表级部分唯一索引
-     * assignments_job_id_active_unique（WHERE abandoned_at IS NULL）
-     * 保证，不再用列级 unique 约束。
+     * 一个 Job 至多一条在岗的 Assignment（#629 起放宽：Abandonment、
+     * #2555 起再放宽：No-show 后同一个 Job 能被别的 Worker 再 Grab）。
+     * 由表级部分唯一索引 assignments_job_id_live_unique（WHERE
+     * abandoned_at IS NULL AND no_show_at IS NULL）保证，不再用列级
+     * unique 约束。
      */
     jobId: text("job_id").notNull(),
     workerId: text("worker_id").notNull(),
@@ -461,7 +462,7 @@ export const assignments = pgTable(
      */
     abandonedAt: timestamp("abandoned_at", { withTimezone: true, mode: "date" }),
     // No-show 判定时刻（#2546）：有值即因 No-show 进入 withdrawn。可空、
-    // 不参与 assignments_job_id_active_unique（#2533 D3，由 #2555 重建）。
+    // 不参与 assignments_job_id_live_unique（#2533 D3，#2555 放宽）。
     noShowAt: timestamp("no_show_at", { withTimezone: true, mode: "date" }),
     /**
      * 自动抢到（Auto Grab）的成交时刻（#1997，ADR 0014「上限和间隔
@@ -474,12 +475,15 @@ export const assignments = pgTable(
     }),
   },
   (table) => [
-    // 每个 Job 至多一条未放弃的 Assignment（#629）：写法同
+    // 每个 Job 至多一条在岗的 Assignment：Abandonment（#629）与
+    // No-show（#2533 D3，#2555）的行都不再占位，Job 可再被 Grab。写法同
     // warranty_claims_one_open_per_assignment 的部分唯一索引；迁移
-    // 0030 先建它、再删旧的 assignments_job_id_unique 列级约束。
-    uniqueIndex("assignments_job_id_active_unique")
+    // 0030 先建旧索引（只放宽到 abandoned_at 非空的行）、再删旧的
+    // assignments_job_id_unique 列级约束，0095 换成下面这个（先建
+    // assignments_job_id_live_unique 再删旧索引）。
+    uniqueIndex("assignments_job_id_live_unique")
       .on(table.jobId)
-      .where(sql`abandoned_at IS NULL`),
+      .where(sql`abandoned_at IS NULL AND no_show_at IS NULL`),
     // listAutoGrabsSince（#1997）按 auto_grabbed_at 取一段时间内的自动
     // 成交，调度进程每轮都查（#1998）；部分索引只收自动单（手动 Grab
     // 为 NULL），表再大也不用扫全表。

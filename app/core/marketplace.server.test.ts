@@ -1830,6 +1830,72 @@ describe("退款派发规则的服务端组装（#863）", () => {
   });
 });
 
+describe("No-show 规则的服务端组装（#2547）", () => {
+  // serverClock 读系统时间，同 #393：只 fake Date 推时间。
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("生产的 dueRules 注入了 noShowRule（排在 topUpVoidRule 之后、refundDispatchRule 之前）：advanceToNow 把过了截止仍未 Check-in 的 Assignment 同一轮判成 withdrawn + noShowAt，Job 保持 grabbed、账本不动", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-10T08:00:00.000Z"));
+    const { getServerMarketplace } = await import("./marketplace.server");
+    const marketplace = getServerMarketplace();
+    await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const job = await publishOpenJob(marketplace);
+    await succeedPayment(job.id);
+    const assignment = await marketplace.grab("worker-1", job.id);
+    expect(assignment.status).toBe("grabbed");
+
+    // 拨到 Time Window 开始（09:00）+ 30 分钟默认宽限 = 截止整点：
+    // noShowRule 在同一轮 advanceToNow 里把没 Check-in 的 Assignment 判成
+    // No-show。没接进 dueRules（或落到了下一轮）的话，断言的 withdrawn /
+    // noShowAt 要等下一轮才出现。
+    vi.setSystemTime(new Date("2026-12-10T09:30:00.000Z"));
+    await marketplace.advanceToNow();
+
+    const judged = await marketplace.getAssignment(assignment.id);
+    expect(judged?.status).toBe("withdrawn");
+    expect(judged?.noShowAt?.getTime()).toBe(
+      new Date("2026-12-10T09:30:00.000Z").getTime(),
+    );
+    // Job 保持 grabbed 等 Requester 处理（#2546），账本不动（ADR 0022 的
+    // No-show 全额退款是后续票）
+    expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+    const refunds = (await marketplace.getLedger()).filter((entry) =>
+      entry.memo.startsWith("Refund"),
+    );
+    expect(refunds).toHaveLength(0);
+  });
+
+  it("宽限期内（截止整点之前）不判 No-show：Assignment 保持 grabbed、不写 noShowAt", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-10T08:00:00.000Z"));
+    const { getServerMarketplace } = await import("./marketplace.server");
+    const marketplace = getServerMarketplace();
+    await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const job = await publishOpenJob(marketplace);
+    await succeedPayment(job.id);
+    const assignment = await marketplace.grab("worker-1", job.id);
+
+    // 截止（09:00 + 30 分钟）前 1ms：还没到宽限，不判
+    vi.setSystemTime(new Date("2026-12-10T09:29:59.999Z"));
+    await marketplace.advanceToNow();
+
+    const judged = await marketplace.getAssignment(assignment.id);
+    expect(judged?.status).toBe("grabbed");
+    expect(judged?.noShowAt).toBeUndefined();
+  });
+});
+
 describe("补付作废规则的服务端组装（#2328）", () => {
   // serverClock 读系统时间，同 #393：只 fake Date 推时间。
   afterEach(() => {
