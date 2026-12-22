@@ -148,6 +148,20 @@ export default function JobMapView({
   const [mapReady, setMapReady] = useState(0);
 
   const groups = useMemo(() => groupBySuburb(rows), [rows]);
+  // 按视野缩放的 effect 只依赖中心点的原始值（#2575 review）：
+  // useJobListLive 推送后 loader 重跑，路由传进来的 center 是新对象、
+  // 坐标没变；按引用依赖会让半径圈 effect 重跑 fitBounds，把用户手动
+  // 平移 / 缩放过的视野拉回初始视野。
+  const centerLat = center?.lat ?? null;
+  const centerLng = center?.lng ?? null;
+  const hasCenter = centerLat !== null && centerLng !== null;
+  // 没有中心点时视野按什么定过（每张新地图重置）：null 还没定，"nz"
+  // 按新西兰全境，"pins" 按图钉。之后 groups 变化（推送刷新）不再
+  // fitBounds，只有第一次拿到图钉时按图钉缩放一次。
+  const autoFitRef = useRef<{ map: number; fitted: "nz" | "pins" | null }>({
+    map: 0,
+    fitted: null,
+  });
 
   // 建图（只在浏览器里跑；SSR 不会加载本模块）。卸载时 map.remove()，
   // 不留定时器与监听（多实例约定：地图相关全部在浏览器里）。
@@ -238,30 +252,47 @@ export default function JobMapView({
     };
   }, [groups, lang, mapReady]);
 
-  // 有中心点：画半径圈并缩放到刚好容下（center 或半径变化时重画）。
+  // 有中心点：画半径圈并缩放到刚好容下（中心点坐标或半径变化时重画；
+  // 推送刷新只换了 center 对象、坐标不变时不重跑）。
   useEffect(() => {
     const map = mapRef.current;
-    if (map === null || center === null) {
+    if (map === null || centerLat === null || centerLng === null) {
       return;
     }
-    const circle = L.circle([center.lat, center.lng], {
+    const circleCenter = { lat: centerLat, lng: centerLng };
+    const circle = L.circle([centerLat, centerLng], {
       radius: radiusKm * 1000,
     });
     circle.addTo(map);
     // 范围用纯函数算，不读 circle.getBounds()（依赖图层已挂到地图上）。
-    map.fitBounds(radiusBounds(center, radiusKm), { padding: [24, 24] });
+    map.fitBounds(radiusBounds(circleCenter, radiusKm), { padding: [24, 24] });
     return () => {
       circle.remove();
     };
-  }, [center, radiusKm, mapReady]);
+  }, [centerLat, centerLng, radiusKm, mapReady]);
 
-  // 没有中心点：缩放到能看到所有图钉；没有图钉时显示新西兰全境。
+  // 没有中心点：第一次拿到图钉时缩放到能看到所有图钉；还没有图钉时
+  // 显示新西兰全境。之后 groups 变化（推送刷新）不再 fitBounds，不打断
+  // 用户手动调过的视野（#2575 review）。
   useEffect(() => {
     const map = mapRef.current;
-    if (map === null || center !== null) {
+    if (map === null) {
+      return;
+    }
+    const auto = autoFitRef.current;
+    if (auto.map !== mapReady) {
+      auto.map = mapReady;
+      auto.fitted = null;
+    }
+    if (hasCenter) {
+      // 有中心点时视野归半径圈管；中心点没了再按图钉 / 全境定一次。
+      auto.fitted = null;
       return;
     }
     if (groups.groups.length > 0) {
+      if (auto.fitted === "pins") {
+        return;
+      }
       map.fitBounds(
         L.latLngBounds(
           groups.groups.map(
@@ -270,10 +301,12 @@ export default function JobMapView({
         ),
         { padding: [24, 24] },
       );
-    } else {
+      auto.fitted = "pins";
+    } else if (auto.fitted === null) {
       map.fitBounds(nzBounds(), { padding: [24, 24] });
+      auto.fitted = "nz";
     }
-  }, [center, groups, mapReady]);
+  }, [hasCenter, groups, mapReady]);
 
   // 打开中的组被 SSE 刷新带走（行没了）：关掉弹出框，不留空弹窗。
   useEffect(() => {

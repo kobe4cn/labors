@@ -6319,6 +6319,7 @@ test.describe.serial("主链路", () => {
   test("worker-1 可抢列表：地图按需加载 Leaflet、suburb 聚合点与弹出卡片（#2575）", async () => {
     const jobA = await publishE2eJob("requester-1", "E2E map cluster job A");
     const jobB = await publishE2eJob("requester-1", "E2E map cluster job B");
+    let jobC: { id: string } | null = null;
     const page = workerPage!;
     const originalViewport = page.viewportSize();
     const leafletRequests: string[] = [];
@@ -6382,7 +6383,14 @@ test.describe.serial("主链路", () => {
       // 弹出：Leaflet 按下时给地图容器 focus，不能让外壳滚动区跟着滚走、
       // 让 click 落空（#2575 浏览器验收问题 2）。不先 scrollIntoView。
       await page.setViewportSize({ width: 390, height: 844 });
-      await page.reload();
+      // 等抢单列表 SSE 连上（后面要靠推送刷新验证地图视野不跳回）。
+      await Promise.all([
+        page.waitForResponse(
+          (response) =>
+            new URL(response.url()).pathname === "/worker/job-list-events",
+        ),
+        page.reload(),
+      ]);
       await expect(cluster).toHaveText(String(mwCount));
       const frameBox = await frame.boundingBox();
       expect(frameBox).not.toBeNull();
@@ -6453,8 +6461,47 @@ test.describe.serial("主链路", () => {
         ).toHaveCount(1);
       }
 
+      // 推送刷新不改用户调过的视野（#2575 review）：点「+」放大一级，
+      // 别人发布一张新单触发 useJobListLive 重新加载后，缩放级别不变
+      //（曾因 homeCenter 新对象让半径圈 effect 重跑 fitBounds、跳回初始
+      // 视野）。缩放级别读当前瓦片层（z-index 等于 maxZoom 18 的那层）
+      // 瓦片地址里的 z；瓦片请求虽被挡掉，img 的 src 仍在。
+      const tileZoom = () =>
+        frame.locator(".leaflet-tile-container").evaluateAll((levels) => {
+          const current = levels.find(
+            (level) => (level as HTMLElement).style.zIndex === "18",
+          );
+          const src = current?.querySelector("img")?.getAttribute("src") ?? "";
+          const match = /WebMercatorQuad\/(\d+)\//.exec(src);
+          return match === null ? null : Number(match[1]);
+        });
+      // 先等切 50 km 的 fitBounds 动画停下：隔 500ms 读两次相同才算稳。
+      let zoomBefore = 0;
+      await expect(async () => {
+        const first = await tileZoom();
+        await page.waitForTimeout(500);
+        expect(first).not.toBeNull();
+        expect(await tileZoom()).toBe(first);
+        zoomBefore = first!;
+      }).toPass({ timeout: 10_000 });
+      await frame.locator(".leaflet-control-zoom-in").click();
+      await expect.poll(tileZoom).toBe(zoomBefore + 1);
+      jobC = await publishE2eJob("requester-1", "E2E map cluster job C");
+      const clusterAfter = frame.getByRole("img", {
+        name: `${mwCount + 1} jobs in Mount Wellington, Auckland`,
+        exact: true,
+      });
+      await expect(clusterAfter).toHaveText(String(mwCount + 1), {
+        timeout: 10_000,
+      });
+      // 刷新后各 effect 已跑完；再等一会儿确认没有被 fitBounds 拉回。
+      await page.waitForLoadState("networkidle");
+      await expect
+        .poll(tileZoom, { message: "推送刷新后缩放级别不变" })
+        .toBe(zoomBefore + 1);
+
       // 弹出卡片进详情：看到抢单按钮。
-      await cluster.click();
+      await clusterAfter.click();
       await popupA.click();
       await expect(page).toHaveURL(new RegExp(`/worker/jobs/${jobA.id}$`));
       await expect(
@@ -6468,6 +6515,9 @@ test.describe.serial("主链路", () => {
       }
       await cancelE2eJob("requester-1", jobA.id);
       await cancelE2eJob("requester-1", jobB.id);
+      if (jobC !== null) {
+        await cancelE2eJob("requester-1", jobC.id);
+      }
     }
   });
 
