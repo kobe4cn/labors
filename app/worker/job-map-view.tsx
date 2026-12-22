@@ -29,6 +29,7 @@ import {
   basemapTileUrl,
   groupBySuburb,
   RADIUS_OPTIONS,
+  radiusBounds,
   type RadiusKm,
   type SuburbGroup,
 } from "./job-map";
@@ -151,6 +152,11 @@ export default function JobMapView({
       return;
     }
     const map = L.map(el, { attributionControl: false, maxZoom: 18 });
+    // 建图时先给一个视野（新西兰全境），地图立即进入 loaded 状态：未设
+    // 视野的地图上 addTo 的图层会被推迟到 whenReady，随后读图层几何
+    // （如 Circle#getBounds）会抛 layerPointToLatLng 错误、整页崩溃
+    // （#2575 验收回归）。下面的 effect 再按中心点 / 图钉调整视野。
+    map.fitBounds(nzBounds(), { padding: [24, 24] });
     L.tileLayer(basemapTileUrl(basemapKey), { maxZoom: 18 }).addTo(map);
     // 弹出框：复用同一个容器 div，点聚合点时 openOn 到对应位置；React
     // 用 createPortal 把该组的卡片列表渲染进这个 div（<Link> 仍在
@@ -215,7 +221,8 @@ export default function JobMapView({
       radius: radiusKm * 1000,
     });
     circle.addTo(map);
-    map.fitBounds(circle.getBounds(), { padding: [24, 24] });
+    // 范围用纯函数算，不读 circle.getBounds()（依赖图层已挂到地图上）。
+    map.fitBounds(radiusBounds(center, radiusKm), { padding: [24, 24] });
     return () => {
       circle.remove();
     };

@@ -13,6 +13,7 @@ import {
   mapCenter,
   parseRadiusKm,
   RADIUS_OPTIONS,
+  radiusBounds,
 } from "./job-map";
 
 // nz-suburbs.data.ts 里 Ponsonby / Auckland 的中心点（测试引用真实值，
@@ -187,5 +188,31 @@ describe("basemapTileUrl", () => {
     expect(encoded).toBe(encodeURIComponent(key));
     expect(encoded).not.toContain("&");
     expect(encoded).not.toContain("#");
+  });
+});
+
+// 半径圈的缩放范围不依赖 Leaflet 地图状态（#2575 验收回归：新建地图还没
+// 设视野时 circle.getBounds() 会抛 layerPointToLatLng，地图视图整页崩溃；
+// 改为用纯函数按中心点与半径算出范围再 fitBounds）。
+describe("radiusBounds", () => {
+  it("南北各偏半径对应的纬度、东西按纬度换算经度，中心点居中", () => {
+    for (const km of RADIUS_OPTIONS) {
+      const [[south, west], [north, east]] = radiusBounds(PONSONBY, km);
+      // 1° 纬度约 111.32 km。
+      expect(north - PONSONBY.lat).toBeCloseTo(km / 111.32, 2);
+      expect(PONSONBY.lat - south).toBeCloseTo(km / 111.32, 2);
+      const lngDelta = km / (111.32 * Math.cos((PONSONBY.lat * Math.PI) / 180));
+      expect(east - PONSONBY.lng).toBeCloseTo(lngDelta, 2);
+      expect(PONSONBY.lng - west).toBeCloseTo(lngDelta, 2);
+    }
+  });
+
+  it("半径越大范围越大（切换 10 / 20 / 50 km 时缩放会变）", () => {
+    const spans = RADIUS_OPTIONS.map((km) => {
+      const [[south], [north]] = radiusBounds(PONSONBY, km);
+      return north - south;
+    });
+    expect(spans[0]).toBeLessThan(spans[1] as number);
+    expect(spans[1]).toBeLessThan(spans[2] as number);
   });
 });

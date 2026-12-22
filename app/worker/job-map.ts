@@ -78,3 +78,25 @@ export function mapCenter(
 export function basemapTileUrl(key: string): string {
   return `https://basemaps.linz.govt.nz/v1/tiles/topographic/WebMercatorQuad/{z}/{x}/{y}.png?api=${encodeURIComponent(key)}`;
 }
+
+/** 1° 纬度对应的公里数（球面近似，地图缩放用，不参与距离口径）。 */
+const KM_PER_DEGREE_LAT = 111.32;
+
+/**
+ * 以 center 为中心、半径 km 的圆的外接经纬度范围 [[south, west], [north, east]]，
+ * 给地图 fitBounds 用（#2575）。纯计算、不依赖 Leaflet 地图状态——
+ * 新建的地图还没设视野时 L.Circle#getBounds() 会抛错（圈被推迟到
+ * whenReady 才真正加到地图上），地图视图因此整页崩溃。
+ */
+export function radiusBounds(
+  center: LatLng,
+  km: number,
+): [[number, number], [number, number]] {
+  const latDelta = km / KM_PER_DEGREE_LAT;
+  const lngDelta =
+    km / (KM_PER_DEGREE_LAT * Math.cos((center.lat * Math.PI) / 180));
+  return [
+    [center.lat - latDelta, center.lng - lngDelta],
+    [center.lat + latDelta, center.lng + lngDelta],
+  ];
+}
