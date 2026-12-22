@@ -124,8 +124,16 @@ describe("RequesterShell responsive", () => {
       expect.arrayContaining(["flex", "h-full", "flex-col"]),
     );
     const main = html.match(/<main class="([^"]*)"/)?.[1] ?? "";
+    // relative（#2507）：main 既是滚动容器也是 legend.sr-only 等绝对定位
+    // 元素的定位祖先，缺定位时 sr-only 会把 html 的 scrollHeight 撑过
+    // 视口、整页拖出底部空白（同 shell-worker 的滚动容器）。
     expect(main.split(/\s+/)).toEqual(
-      expect.arrayContaining(["min-h-0", "flex-1", "overflow-y-auto"]),
+      expect.arrayContaining([
+        "min-h-0",
+        "flex-1",
+        "overflow-y-auto",
+        "relative",
+      ]),
     );
     // 底部标签栏排在内容区之后，才会贴在视口最底部。
     expect(html.indexOf('aria-label="Requester mobile navigation"')).toBeGreaterThan(

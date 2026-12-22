@@ -96,12 +96,19 @@ describe("WorkerShell", () => {
     expect(outer).toContain("h-full");
     expect(outer).toContain("flex-col");
 
-    // 中间滚动区：包着 children 的那层 div，位于 TabBar 之前。
-    const middleStart = html.indexOf('<div class="min-h-0');
+    // 中间滚动区：包着 children 的那层 div，位于 TabBar 之前（#2507 起
+    // class 带 relative，锚点不写死类名顺序）。
+    const middleStart = html.search(/<div class="[^"]*\bmin-h-0\b/);
     expect(middleStart).toBeGreaterThan(0);
     const middleClass = html.slice(middleStart, html.indexOf(">", middleStart));
     expect(middleClass).toContain("flex-1");
     expect(middleClass).toContain("overflow-y-auto");
+    // 滚动容器自己带定位（#2507）：页面里 legend.sr-only 等绝对定位元素
+    // 的定位祖先必须落回滚动容器，否则位置按内容高度算，会把 html 的
+    // scrollHeight 撑过视口、整页拖出底部空白。按拆分后的类名整词断言，
+    // relative 碰巧出现在别的类名里不会误绿。
+    const middleClassName = middleClass.match(/class="([^"]*)"/)?.[1] ?? "";
+    expect(middleClassName.split(/\s+/)).toContain("relative");
     expect(html.indexOf("Sample content")).toBeGreaterThan(middleStart);
 
     // TabBar 在中间区域之后：中间区先占满剩余高度，导航才能贴底。
