@@ -42,6 +42,7 @@ import { isBadFaithFlagActive } from "../core/bad-faith-flag";
 import { readFormData } from "../form.server";
 import {
   getServerDisputes,
+  getServerIdentityVerificationStore,
   getServerMarketplace,
 } from "../core/marketplace.server";
 import { t, type Lang, type MessageKey } from "../i18n";
@@ -80,6 +81,9 @@ const GRAB_REJECTED_MESSAGE_KEYS: Record<GrabRejectedCode, MessageKey> = {
   // 单，文案放在 workerOpenPhase namespace（#743 的 Worker 侧开放阶段
   // 文案都进这里，含 #744 要用的 opensInMinutes）。
   openPhase: "workerOpenPhase.grabRejected",
+  // 身份核验未通过（#2519，ADR 0021）：文案在 identity namespace（#2514
+  // 预埋），提示框另给去 /worker/identity 的链接。
+  identityUnverified: "identity.grab.rejected",
 };
 
 export async function loader({ request, params }: Route.LoaderArgs) {
@@ -91,12 +95,15 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 城市。getJobRequesterRating（#593）也走同一份 commands：可见性判定
   // 与 getJob 共用，不在路由里直接调 ratingSummaryFor。
   const disputes = getServerDisputes();
+  // identity 接进 commandsFor（#2519）：grabBlockerFor 事先评估身份核验门槛。
   const commands = commandsFor(
     user,
     marketplace,
     undefined,
     undefined,
     disputes,
+    undefined,
+    getServerIdentityVerificationStore(),
   );
   // 浏览口径（#2430，ADR 0019）：未 Grab 的 Worker 看开放中的 Job 时
   // 补回送达的 suburb / city（街道门牌、邮编、Pickup Reference、坐标
@@ -301,12 +308,15 @@ export async function action({ request, params }: Route.ActionArgs) {
   const user = await requireRole(request, "worker");
   const marketplace = getServerMarketplace();
   // 404 检查同样走 getJob：disputes 接法与 loader 一致（#426）。
+  // identity 接进 commandsFor（#2519）：grab 拦下身份核验未通过的 Worker。
   const commands = commandsFor(
     user,
     marketplace,
     undefined,
     undefined,
     getServerDisputes(),
+    undefined,
+    getServerIdentityVerificationStore(),
   );
   if ((await commands.getJob(params.jobId)) === undefined) {
     throw data(null, { status: 404 });
@@ -815,9 +825,10 @@ function BottomAction({
 
 /** Grab 被拦的原因提示（#483 / #501 / #746）：warning Alert（自带
  *  role="alert"），credentialMissing 逐项列出缺少的 Credential 名称
- *  并给出去 /worker/credentials 申请的链接（#501），其余码显示单条
- *  文案。loader 事先评估（按钮禁用，#746）与 action 的 409（按钮保持
- *  可用）两处共用；名称由页面从 loader 的清单映射好传进来。 */
+ *  并给出去 /worker/credentials 申请的链接（#501），identityUnverified
+ *  给出去 /worker/identity 的链接（#2519），其余码显示单条文案。loader
+ *  事先评估（按钮禁用，#746）与 action 的 409（按钮保持可用）两处共用；
+ *  名称由页面从 loader 的清单映射好传进来。 */
 function GrabRejectedAlert({
   lang,
   code,
@@ -827,31 +838,43 @@ function GrabRejectedAlert({
   code: GrabRejectedCode;
   missingCredentials: { id: string; name: string }[] | undefined;
 }) {
-  return (
-    <Alert tone="warning">
-      {code === "credentialMissing" && missingCredentials !== undefined ? (
-        <>
-          <p>
-            {t(lang, GRAB_REJECTED_MESSAGE_KEYS[code])}
-            {t(lang, "common.punct.colon")}
-          </p>
-          <ul className="mt-1 list-disc pl-4">
-            {missingCredentials.map((credential) => (
-              <li key={credential.id}>{credential.name}</li>
-            ))}
-          </ul>
-          <Button
-            as="link"
-            to="/worker/credentials"
-            variant="secondary"
-            className="mt-2"
-          >
-            {t(lang, "worker.jobDetail.applyCredentials")}
-          </Button>
-        </>
-      ) : (
-        t(lang, GRAB_REJECTED_MESSAGE_KEYS[code])
-      )}
-    </Alert>
-  );
+  if (code === "credentialMissing" && missingCredentials !== undefined) {
+    return (
+      <Alert tone="warning">
+        <p>
+          {t(lang, GRAB_REJECTED_MESSAGE_KEYS[code])}
+          {t(lang, "common.punct.colon")}
+        </p>
+        <ul className="mt-1 list-disc pl-4">
+          {missingCredentials.map((credential) => (
+            <li key={credential.id}>{credential.name}</li>
+          ))}
+        </ul>
+        <Button
+          as="link"
+          to="/worker/credentials"
+          variant="secondary"
+          className="mt-2"
+        >
+          {t(lang, "worker.jobDetail.applyCredentials")}
+        </Button>
+      </Alert>
+    );
+  }
+  if (code === "identityUnverified") {
+    return (
+      <Alert tone="warning">
+        <p>{t(lang, GRAB_REJECTED_MESSAGE_KEYS[code])}</p>
+        <Button
+          as="link"
+          to="/worker/identity"
+          variant="secondary"
+          className="mt-2"
+        >
+          {t(lang, "identity.grab.link")}
+        </Button>
+      </Alert>
+    );
+  }
+  return <Alert tone="warning">{t(lang, GRAB_REJECTED_MESSAGE_KEYS[code])}</Alert>;
 }

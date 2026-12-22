@@ -42,6 +42,7 @@ import {
 import {
   catchThrown,
   resetWorkerRouteState,
+  seedVerifiedIdentity,
   saveWorkerProfileFixture,
   seedBadFaithFlag,
   seedClaimedAssignment,
@@ -54,6 +55,7 @@ import {
   workerRouteState,
   workerRouteTranslationModule,
 } from "../test/worker-routes";
+import { IDENTITY_EXPIRED_ON } from "../test/identity-fixtures";
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
 vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
@@ -101,8 +103,13 @@ vi.mock("../translate/translator.server", async () => {
   };
 });
 
-beforeEach(() => {
+beforeEach(async () => {
   resetWorkerRouteState();
+  // 手动 Grab 的身份核验门槛（#2519）：默认三个 Worker 都已核验通过，
+  // 门槛本身的用例自己换掉 identity store 的内容。
+  for (const workerId of ["worker-1", "worker-2", "worker-3"]) {
+    await seedVerifiedIdentity(workerId);
+  }
   // 默认 RecordingTranslator：多数用例只关心「没有译文」；要断言调用
   // 次数 / 替换抛错实现的用例在 loader 第一次调用之前自己换（#807）。
   mockTranslation.translator = new RecordingTranslator();
@@ -1318,6 +1325,74 @@ describe("/worker/jobs/:jobId loader：不能 Grab 的原因事先评估（#746�
       (await repo.listAssignments()).filter((a) => a.jobId === target.id),
     ).toHaveLength(0);
   });
+
+  // #2519：身份核验未通过（未提交 / 已过期）的 Worker：loader 事先评估
+  // 下发 identityUnverified，直接 POST 409 同码，Job 仍 open、无 Assignment；
+  // 核验通过的 worker-2 同一张单照常能抢。
+  it.each([
+    { name: "未提交", expiresOn: undefined },
+    { name: "已过期", expiresOn: IDENTITY_EXPIRED_ON },
+  ])(
+    "身份核验$name（#2519）：loader 下发 identityUnverified，直接 POST 409 同码，Job 仍 open、无 Assignment",
+    async ({ expiresOn }) => {
+      const { detail, commitLogin } = await loadRoutes();
+      const repo = workerRouteState.repo!;
+      await seedWorkerRouteUsers(repo);
+      // 换一个只含 worker-2 通过记录的 store：worker-1 默认未提交。
+      workerRouteState.identityStore = undefined;
+      await seedVerifiedIdentity("worker-2");
+      if (expiresOn !== undefined) {
+        await seedVerifiedIdentity("worker-1", expiresOn);
+      }
+      const target = await seedOpenJob(repo);
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      for (const url of [
+        `http://x/worker/jobs/${target.id}`,
+        `http://x/worker/jobs/${target.id}.data`,
+      ]) {
+        const result = (await detail.loader({
+          request: new Request(url, { headers: { Cookie: cookie } }),
+          params: { jobId: target.id },
+          context: {},
+        } as Route.LoaderArgs)) as Record<string, unknown>;
+        expect(result.grabBlocker).toBe("identityUnverified");
+        expect(result.missing).toBe(null);
+      }
+
+      for (const args of [
+        actionArgs(target.id, { Cookie: cookie }, { form: GRAB_FORM }),
+        actionDataArgs(target.id, cookie, GRAB_FORM),
+      ]) {
+        const result = (await detail.action(args)) as {
+          data: Record<string, unknown>;
+          init: ResponseInit;
+        };
+        expect(result.init.status).toBe(409);
+        expect(result.data).toEqual({ grabRejected: "identityUnverified" });
+      }
+      const jobs = await repo.listJobs();
+      expect(jobs.find((row) => row.id === target.id)?.status).toBe("open");
+      expect(
+        (await repo.listAssignments()).filter((a) => a.jobId === target.id),
+      ).toHaveLength(0);
+
+      // 核验通过的 worker-2 同一张单：loader 无原因，Grab 成功。
+      const cookie2 = await commitLogin(new Request("http://x/"), "worker-2");
+      const loaded = (await detail.loader(
+        detailLoaderArgs(target.id, { Cookie: cookie2 }),
+      )) as Record<string, unknown>;
+      expect(loaded.grabBlocker).toBe(null);
+      await detail
+        .action(actionArgs(target.id, { Cookie: cookie2 }, { form: GRAB_FORM }))
+        .catch((thrown: unknown) => thrown);
+      expect(
+        (await repo.listAssignments()).filter(
+          (a) => a.jobId === target.id && a.workerId === "worker-2",
+        ),
+      ).toHaveLength(1);
+    },
+  );
 
   it("可抢、没有任何原因：grabBlocker 与 missing 都是 null（页面渲染可点的抢单按钮）", async () => {
     const { detail, commitLogin } = await loadRoutes();

@@ -52,7 +52,8 @@ import { preconditionOf, recipientsFor } from "./shared";
  * 并发上限、#624 缺少 Job 要求的 Credential、#898 的 Reliability
  * 暂停期与低分、#961 的 Job 价格已变（期望价格与当前价不一致）、
  * #1049 的 Priority Window 内 Tier 不够（由命令层判定抛出）、
- * #747 的 Worker 被 Ban（#1960）。
+ * #747 的 Worker 被 Ban（#1960）、身份核验未通过（#2519，由命令层判定
+ * 抛出，ADR 0021）。
  */
 export type GrabRejectedCode =
   | "timeWindowOverlap"
@@ -62,7 +63,8 @@ export type GrabRejectedCode =
   | "reliabilityLow"
   | "priceChanged"
   | "openPhase"
-  | "banned";
+  | "banned"
+  | "identityUnverified";
 
 const GRAB_REJECT_MESSAGES: Record<GrabRejectedCode, string> = {
   timeWindowOverlap:
@@ -80,6 +82,8 @@ const GRAB_REJECT_MESSAGES: Record<GrabRejectedCode, string> = {
   openPhase:
     "job is still in its priority window for higher-tier workers",
   banned: "worker is banned from grabbing new jobs",
+  identityUnverified:
+    "worker has no current verified identity",
 };
 
 /**
