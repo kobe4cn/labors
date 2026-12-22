@@ -160,6 +160,15 @@ describe("notificationHref：Requester 的跳转表", () => {
     expect(notificationHref("requester", event)).toBeNull();
   });
 
+  it("identityVerificationReviewed：Requester → null（核验结果只发给 Worker，#2516）", () => {
+    const event: NotificationEvent = {
+      kind: "identityVerificationReviewed",
+      verificationId: "idv-35",
+      verified: false,
+    };
+    expect(notificationHref("requester", event)).toBeNull();
+  });
+
   it("autoGrabbed：Requester → null（自动抢到只发给 Worker，#1951）", () => {
     const event: NotificationEvent = {
       kind: "autoGrabbed",
@@ -287,6 +296,15 @@ describe("notificationHref：Worker 的跳转表", () => {
       verified: true,
     };
     expect(notificationHref("worker", event)).toBe("/worker/credentials");
+  });
+
+  it("identityVerificationReviewed → /worker/identity，verificationId 不进地址（#2516）", () => {
+    const event: NotificationEvent = {
+      kind: "identityVerificationReviewed",
+      verificationId: "idv-23",
+      verified: true,
+    };
+    expect(notificationHref("worker", event)).toBe("/worker/identity");
   });
 
   it("variationProposed：Worker → null（提议只发给 Requester，#1778）", () => {
@@ -495,6 +513,26 @@ describe("notificationTextKey：每种 kind 一个文案键", () => {
         verified: false,
       }),
     ).toBe("notifications.event.credentialReviewedRejected");
+  });
+
+  it("identityVerificationReviewed：verified true → 已通过键（#2516）", () => {
+    expect(
+      notificationTextKey({
+        kind: "identityVerificationReviewed",
+        verificationId: "idv",
+        verified: true,
+      }),
+    ).toBe("identity.notification.verified");
+  });
+
+  it("identityVerificationReviewed：verified false → 被驳回键（#2516）", () => {
+    expect(
+      notificationTextKey({
+        kind: "identityVerificationReviewed",
+        verificationId: "idv",
+        verified: false,
+      }),
+    ).toBe("identity.notification.rejected");
   });
 
   it("assignmentAbandoned（#1778）", () => {

@@ -173,6 +173,21 @@ export function notifierContract(
         expected: { kind: "credentialReviewed", credentialId: "cred-1", verified: false },
       },
       {
+        kind: "identityVerificationReviewed",
+        event: {
+          kind: "identityVerificationReviewed",
+          verificationId: "idv-1",
+          verified: true,
+          reason: "Photo is blurry",
+          idNumber: "NZ-123456",
+        },
+        expected: {
+          kind: "identityVerificationReviewed",
+          verificationId: "idv-1",
+          verified: true,
+        },
+      },
+      {
         kind: "assignmentAbandoned",
         event: {
           kind: "assignmentAbandoned",
@@ -315,6 +330,20 @@ export function notifierContract(
         kind: "credentialReviewed",
         label: "verified 是字符串",
         event: { kind: "credentialReviewed", credentialId: "cred-1", verified: "yes" },
+      },
+      {
+        kind: "identityVerificationReviewed",
+        label: "缺 verificationId",
+        event: { kind: "identityVerificationReviewed", verified: true },
+      },
+      {
+        kind: "identityVerificationReviewed",
+        label: "verified 是字符串",
+        event: {
+          kind: "identityVerificationReviewed",
+          verificationId: "idv-1",
+          verified: "yes",
+        },
       },
       {
         kind: "assignmentAbandoned",
