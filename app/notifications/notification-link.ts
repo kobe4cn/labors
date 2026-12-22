@@ -70,6 +70,16 @@ export function notificationHref(
       // 开始后放弃（#1825）只发给 Requester：Job 已过期、不会重新开放，
       // 回 Job 详情看状态；Worker 一侧收不到，保底回本页。
       return role === "requester" ? `/requester/jobs/${event.jobId}` : null;
+    case "assignmentNoShowWorker":
+      // No-show（#2612）发给本单 Worker：直达 Assignment 详情看扣分
+      // 与状态。Requester 一侧收不到，保底回本页。
+      return role === "worker"
+        ? `/worker/assignments/${event.assignmentId}`
+        : null;
+    case "assignmentNoShow":
+      // No-show（#2612）发给 Requester：回 Job 详情看状态；Worker 一侧
+      // 收不到，保底回本页。
+      return role === "requester" ? `/requester/jobs/${event.jobId}` : null;
     case "autoGrabbed":
       // 自动抢到（#1951）只发给本单 Worker：直达 Assignment 详情。
       // Requester 一侧收不到，保底回本页。
@@ -168,6 +178,10 @@ export function notificationTextKey(event: NotificationEvent): MessageKey {
       return "notifications.event.assignmentAbandoned";
     case "assignmentAbandonedExpired":
       return "notifications.event.assignmentAbandonedExpired";
+    case "assignmentNoShowWorker":
+      return "notifications.event.assignmentNoShowWorker";
+    case "assignmentNoShow":
+      return "notifications.event.assignmentNoShow";
     case "autoGrabbed":
       return "notifications.event.autoGrabbed";
     case "autoGrabPaused":

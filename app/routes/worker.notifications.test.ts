@@ -18,6 +18,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { FakeNotifier } from "../core/fakes";
 import type { NotificationEvent, User } from "../core/ports";
+import { RELIABILITY_CONFIG } from "../core/reliability";
 import type { Route } from "./+types/worker.notifications";
 import {
   allMaliciousStrings,
@@ -742,6 +743,68 @@ describe("身份核验通知（#2516）：Worker 一侧的双语文案", () => {
   });
 });
 
+describe("No-show 通知（#2612）：Worker 一侧的双语文案", () => {
+  /**
+   * 共用 loader 直测（写法照上面 #1951 describe 的 textsOf）：造一张
+   * 默认种子的 Job（标题 "Garden tidy-up"），发 assignmentNoShowWorker
+   * 一条、jobId 不存在的一条（回落编号）。扣分数取自
+   * RELIABILITY_CONFIG.deductions.noShow，期望值用该常量拼，改了配置
+   * 而文案写死数字时会变红。
+   */
+  async function textsOf(lang: "en" | "zh-CN") {
+    vi.resetModules();
+    const { loadNotificationsPage } = await import(
+      "../notifications/notifications-page.server"
+    );
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const notifier = getServerNotifier() as FakeNotifier;
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await publish(notifier, "worker-1", {
+      kind: "assignmentNoShowWorker",
+      jobId: job.id,
+      assignmentId: "asg-ns",
+    });
+    await publish(notifier, "worker-1", {
+      kind: "assignmentNoShowWorker",
+      jobId: "job-gone",
+      assignmentId: "asg-ns-gone",
+    });
+    const user: User = {
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+      sessionVersion: 0,
+      createdAt: new Date(),
+    };
+    const data = await loadNotificationsPage(
+      user,
+      lang,
+      new URL("http://x/worker/notifications"),
+    );
+    return data.rows.map((row) => row.text).reverse();
+  }
+
+  it("扣分数就是 RELIABILITY_CONFIG.deductions.noShow（40）", () => {
+    expect(RELIABILITY_CONFIG.deductions.noShow).toBe(40);
+  });
+
+  it("en：完整文案带 Job 标题与扣分数，标题取不到时回落 Job 编号", async () => {
+    const points = RELIABILITY_CONFIG.deductions.noShow;
+    expect(await textsOf("en")).toEqual([
+      `You were marked as a No-show on job "Garden tidy-up". ${points} points were deducted from your Reliability.`,
+      `You were marked as a No-show on job "job-gone". ${points} points were deducted from your Reliability.`,
+    ]);
+  });
+
+  it("zh-CN：完整文案带 Job 标题与扣分数（No-show / Reliability 保留英文）", async () => {
+    const points = RELIABILITY_CONFIG.deductions.noShow;
+    expect(await textsOf("zh-CN")).toEqual([
+      `你在工单「Garden tidy-up」上被判定 No-show，Reliability 扣 ${points} 分。`,
+      `你在工单「job-gone」上被判定 No-show，Reliability 扣 ${points} 分。`,
+    ]);
+  });
+});
+
 describe("/worker/notifications loader：翻页（before 游标，#655）", () => {
   /** 给 worker-1 造 count 条通知，返回按发布顺序的 id 数组。 */
   async function seedNotifications(notifier: FakeNotifier, count: number) {
@@ -1245,6 +1308,23 @@ describe("/worker/notifications action：标记已读并跳转", () => {
 
     expect(result.status).toBe(302);
     expect(result.headers.get("Location")).toBe("/worker/assignments/asg-ag");
+    expect(await notifier.unreadCount("worker-1")).toBe(0);
+  });
+
+  it("assignmentNoShowWorker：302 到 /worker/assignments/:assignmentId，仍标记已读（#2612）", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "worker-1", {
+      kind: "assignmentNoShowWorker",
+      jobId: "job-ns",
+      assignmentId: "asg-ns",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe("/worker/assignments/asg-ns");
     expect(await notifier.unreadCount("worker-1")).toBe(0);
   });
 
