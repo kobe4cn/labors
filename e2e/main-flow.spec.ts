@@ -192,6 +192,12 @@ const IV_SUBMIT_WORKER_PHONE = "+642100025420";
 // 的 ensureSeedVerified；不复用 worker-1，避开它的 60 秒发码限频）。
 const IV_BANNER_UNVERIFIED_PHONE = "+642100025200";
 const IV_BANNER_VERIFIED_PHONE = "+642100025201";
+// #2592 Operator 身份核验审核队列的专用号：现建的 Worker（rawRepo，没有核验
+// 记录，走 UI 提交一条待审核）与 general、finance 两档现建 Operator（不复用
+// operator-1 / operator-2，避开它们在别的用例里的 60 秒发码限频）。
+const IV_REVIEW_WORKER_PHONE = "+642100025920";
+const IV_REVIEW_GENERAL_OPERATOR_PHONE = "+642100025921";
+const IV_REVIEW_FINANCE_OPERATOR_PHONE = "+642100025922";
 // #1610：从没发过码的临时号（不在 seed / 夹具里，也没有用例给它发码）。
 // 登录页验证码步骤的用例拿它提交错误验证码，action 回 no_challenge：不写
 // 库、不计尝试次数，用几次都不影响别的账号。
@@ -22823,6 +22829,143 @@ test.describe.serial("主链路", () => {
       await expect(page.getByTestId("identity-status")).toHaveText("Verified");
     } finally {
       await verifiedContext.close();
+    }
+  });
+
+  // #2592（身份核验 5b/14）：Operator 身份核验审核队列 /operator/identity。
+  // 新 Worker 在 /worker/identity 提交一条核验；general Operator 点导航
+  // 「Identity verification」进入队列，这条记录的证件照与自拍两张 <img> 都
+  // 加载成功（naturalWidth > 0）；不填理由、只填空白点驳回都在理由字段上报
+  // 错，记录仍在队列；填理由驳回后记录离开队列；Worker 的通知页有一条
+  // 「未通过」的身份核验通知。finance Operator 能进入队列，Worker 打开页面与
+  // .data 都是 403。Requester 403、脏权限列、跨站 POST、理由的恶意输入、
+  // 通知失败不回滚与 loader 查库次数由 app/routes/operator.identity.test.ts
+  // 与 app/core/identity-review.test.ts 覆盖。
+  test("身份核验审核队列：Operator 并排看两张照片，空理由驳回报错，填理由驳回后离队、Worker 收到未通过通知（#2592）", async ({
+    browser,
+  }) => {
+    // rawRepo：repo 建 Worker 会自动附一条 verified 记录（#2518）。
+    const worker = await rawRepo.createUser({
+      phone: IV_REVIEW_WORKER_PHONE,
+      role: "worker",
+    });
+    await repo.createUser({
+      phone: IV_REVIEW_GENERAL_OPERATOR_PHONE,
+      role: "operator",
+      operatorPermission: "general",
+    });
+    await repo.createUser({
+      phone: IV_REVIEW_FINANCE_OPERATOR_PHONE,
+      role: "operator",
+      operatorPermission: "finance",
+    });
+
+    const workerContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const operatorContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const financeContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      // Worker 走 UI 提交一条待审核的核验。
+      const workerPage = await workerContext.newPage();
+      await login(workerPage, IV_REVIEW_WORKER_PHONE, "/worker/identity");
+      await expect(workerPage.getByTestId("identity-status")).toHaveText(
+        "Not submitted",
+      );
+      await workerPage.getByLabel("Document type").selectOption("nz_driver_licence");
+      await workerPage
+        .getByLabel("ID expiry date")
+        .fill(`${new Date().getFullYear() + 3}-06-30`);
+      await workerPage.locator('input[name="idPhoto"]').setInputFiles(PLACEHOLDER_PHOTO);
+      await workerPage
+        .locator('input[name="selfie"]')
+        .setInputFiles({ ...PLACEHOLDER_PHOTO, name: "selfie.png" });
+      await workerPage.getByRole("button", { name: "Submit for review" }).click();
+      await expect(workerPage.getByTestId("identity-status")).toHaveText(
+        "Under review",
+      );
+
+      // general Operator 从导航进入审核队列。
+      const operatorPage = await operatorContext.newPage();
+      await login(operatorPage, IV_REVIEW_GENERAL_OPERATOR_PHONE, "/operator/jobs");
+      await operatorPage
+        .getByRole("navigation", { name: "Operator main navigation" })
+        .getByRole("link", { name: "Identity verification" })
+        .click();
+      await expect(operatorPage).toHaveURL(/\/operator\/identity$/);
+      await expect(
+        operatorPage.getByRole("heading", { level: 1, name: "Identity verification" }),
+      ).toBeVisible();
+      // 队列里可能还有别的用例留下的待审记录：按 Worker（没有显示名时显示
+      // id）定位到这一条。
+      const row = operatorPage
+        .locator("main")
+        .locator("div")
+        .filter({ has: operatorPage.getByRole("button", { name: "Reject" }) })
+        .filter({ hasText: worker.id })
+        .last();
+      await expect(row).toHaveCount(1);
+      const idPhoto = row.getByRole("img", { name: "ID photo submitted by the Worker" });
+      const selfie = row.getByRole("img", { name: "Selfie submitted by the Worker" });
+      await expect(idPhoto).toHaveAttribute("src", /^\/photos\/[0-9a-f-]{36}$/);
+      await expect(selfie).toHaveAttribute("src", /^\/photos\/[0-9a-f-]{36}$/);
+      for (const image of [idPhoto, selfie]) {
+        await expect
+          .poll(() =>
+            image.evaluate(
+              (element: HTMLImageElement) => element.complete && element.naturalWidth,
+            ),
+          )
+          .toBeGreaterThan(0);
+      }
+
+      // 不填理由、只填空白点驳回：理由字段报错，记录仍在队列。
+      const reason = row.getByLabel("Reason for rejection");
+      const reject = row.getByRole("button", { name: "Reject" });
+      await reject.click();
+      await expect(row.getByText("Enter a reason for rejection.")).toBeVisible();
+      await expect(reason).toHaveAttribute("aria-invalid", "true");
+      await reason.fill("   ");
+      await reject.click();
+      await expect(row.getByText("Enter a reason for rejection.")).toBeVisible();
+      await expect(idPhoto).toBeVisible();
+
+      // 填理由驳回：记录离开队列。
+      await reason.fill("The ID photo is blurry. Please retake it.");
+      await reject.click();
+      await expect(operatorPage.locator("main").getByText(worker.id)).toHaveCount(0);
+      await expect(
+        operatorPage.getByRole("heading", { level: 1, name: "Identity verification" }),
+      ).toBeVisible();
+
+      // Worker 收到一条「未通过」的身份核验通知。
+      await workerPage.goto("/worker/notifications");
+      await expect(
+        workerPage.getByText(
+          "Your identity verification was rejected. See the reason and submit again.",
+        ),
+      ).toHaveCount(1);
+
+      // Worker 打开审核队列与 .data 都是 403。
+      const forbidden = await workerPage.goto("/operator/identity");
+      expect(forbidden?.status()).toBe(403);
+      const forbiddenData = await workerPage.request.get("/operator/identity.data");
+      expect(forbiddenData.status()).toBe(403);
+
+      // finance Operator 也能进入审核队列。
+      const financePage = await financeContext.newPage();
+      await login(financePage, IV_REVIEW_FINANCE_OPERATOR_PHONE, "/operator/identity");
+      await expect(
+        financePage.getByRole("heading", { level: 1, name: "Identity verification" }),
+      ).toBeVisible();
+    } finally {
+      await workerContext.close();
+      await operatorContext.close();
+      await financeContext.close();
     }
   });
 });
