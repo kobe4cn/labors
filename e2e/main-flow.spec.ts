@@ -6446,8 +6446,34 @@ test.describe.serial("主链路", () => {
       // 半径按钮：点 10 km / 50 km 各自变成选中态。弹出框开着时切半径
       // 先关掉弹出框（#2575 review：fitBounds 改了缩放，开着的弹出框顶部
       // 会滑到画布上沿外被裁掉）——进循环前弹出框是开着的。
+      // 缩放级别读当前瓦片层（z-index 等于 maxZoom 18 的那层）瓦片地址里
+      // 的 z；瓦片请求虽被挡掉，img 的 src 仍在。
+      const tileZoom = () =>
+        frame.locator(".leaflet-tile-container").evaluateAll((levels) => {
+          const current = levels.find(
+            (level) => (level as HTMLElement).style.zIndex === "18",
+          );
+          const src = current?.querySelector("img")?.getAttribute("src") ?? "";
+          const match = /WebMercatorQuad\/(\d+)\//.exec(src);
+          return match === null ? null : Number(match[1]);
+        });
+      // 等缩放动画停下再读：Leaflet 动画期间给 map pane 挂
+      // .leaflet-zoom-anim、结束时摘掉；读到的值收窄成 number。
+      const zoomAnim = frame.locator(".leaflet-zoom-anim");
+      const settledZoom = async (): Promise<number> => {
+        await expect(zoomAnim).toHaveCount(0);
+        await expect.poll(tileZoom).not.toBeNull();
+        const zoom = await tileZoom();
+        if (zoom === null) {
+          throw new Error("读不到当前瓦片层的缩放级别");
+        }
+        return zoom;
+      };
       const radius = frame.getByRole("group", { name: "Radius", exact: true });
       await expect(frame.locator(".leaflet-popup")).toHaveCount(1);
+      // 半径 fitBounds 的缩放动画在下一帧才开始：先等缩放级别朝预期方向
+      // 变了（10 km 放大、50 km 缩小），再等动画停下，不读到上一档的旧值。
+      let zoomPrev = await settledZoom();
       for (const km of [10, 50]) {
         const button = radius.getByRole("button", {
           name: `${km} km`,
@@ -6459,31 +6485,20 @@ test.describe.serial("主链路", () => {
         await expect(
           radius.locator("button[aria-pressed='true']"),
         ).toHaveCount(1);
+        const prev = zoomPrev;
+        if (km === 10) {
+          await expect.poll(tileZoom).toBeGreaterThan(prev);
+        } else {
+          await expect.poll(tileZoom).toBeLessThan(prev);
+        }
+        zoomPrev = await settledZoom();
       }
 
       // 推送刷新不改用户调过的视野（#2575 review）：点「+」放大一级，
       // 别人发布一张新单触发 useJobListLive 重新加载后，缩放级别不变
       //（曾因 homeCenter 新对象让半径圈 effect 重跑 fitBounds、跳回初始
-      // 视野）。缩放级别读当前瓦片层（z-index 等于 maxZoom 18 的那层）
-      // 瓦片地址里的 z；瓦片请求虽被挡掉，img 的 src 仍在。
-      const tileZoom = () =>
-        frame.locator(".leaflet-tile-container").evaluateAll((levels) => {
-          const current = levels.find(
-            (level) => (level as HTMLElement).style.zIndex === "18",
-          );
-          const src = current?.querySelector("img")?.getAttribute("src") ?? "";
-          const match = /WebMercatorQuad\/(\d+)\//.exec(src);
-          return match === null ? null : Number(match[1]);
-        });
-      // 先等切 50 km 的 fitBounds 动画停下：隔 500ms 读两次相同才算稳。
-      let zoomBefore = 0;
-      await expect(async () => {
-        const first = await tileZoom();
-        await page.waitForTimeout(500);
-        expect(first).not.toBeNull();
-        expect(await tileZoom()).toBe(first);
-        zoomBefore = first!;
-      }).toPass({ timeout: 10_000 });
+      // 视野）。
+      const zoomBefore = await settledZoom();
       await frame.locator(".leaflet-control-zoom-in").click();
       await expect.poll(tileZoom).toBe(zoomBefore + 1);
       jobC = await publishE2eJob("requester-1", "E2E map cluster job C");
@@ -6494,11 +6509,21 @@ test.describe.serial("主链路", () => {
       await expect(clusterAfter).toHaveText(String(mwCount + 1), {
         timeout: 10_000,
       });
-      // 刷新后各 effect 已跑完；再等一会儿确认没有被 fitBounds 拉回。
+      // 刷新后各 effect 已跑完。被 fitBounds 拉回时缩放动画要等下一帧才
+      // 开始、结束后才反映到瓦片层：所以先等动画状态结束，再在动画没在
+      // 跑的前提下连续读两次缩放级别都等于放大后的值，不让第一次读到
+      // 旧值就假通过。
       await page.waitForLoadState("networkidle");
-      await expect
-        .poll(tileZoom, { message: "推送刷新后缩放级别不变" })
-        .toBe(zoomBefore + 1);
+      await expect(async () => {
+        await expect(zoomAnim).toHaveCount(0, { timeout: 0 });
+        const first = await tileZoom();
+        await expect(zoomAnim).toHaveCount(0, { timeout: 0 });
+        const second = await tileZoom();
+        expect([first, second], "推送刷新后缩放级别不变").toEqual([
+          zoomBefore + 1,
+          zoomBefore + 1,
+        ]);
+      }).toPass({ timeout: 10_000 });
 
       // 弹出卡片进详情：看到抢单按钮。
       await clusterAfter.click();
