@@ -12016,7 +12016,12 @@ describePg("PostgresIdentityVerificationStore（#2530）", () => {
     id: string,
     workerId: string,
     status: string,
-    times: { acceptedAt?: Date; disputedAt?: Date; abandonedAt?: Date } = {},
+    times: {
+      grabbedAt?: Date;
+      acceptedAt?: Date;
+      disputedAt?: Date;
+      abandonedAt?: Date;
+    } = {},
   ): Promise<void> {
     await pool.query(
       `INSERT INTO assignments
@@ -12027,7 +12032,7 @@ describePg("PostgresIdentityVerificationStore（#2530）", () => {
         `job-${id}`,
         workerId,
         status,
-        new Date("2026-02-01T00:00:00.000Z"),
+        times.grabbedAt ?? new Date("2026-02-01T00:00:00.000Z"),
         times.acceptedAt ?? null,
         times.disputedAt ?? null,
         times.abandonedAt ?? null,
@@ -12105,6 +12110,30 @@ describePg("PostgresIdentityVerificationStore（#2530）", () => {
     expect(
       await store.idPhotoPurgeDueWorkerIds(
         new Date("2027-01-10T00:00:00.000Z"),
+        10,
+      ),
+    ).toEqual(["worker-1"]);
+  });
+
+  it("抢单时间算活动：抢过的单之后被取消（withdrawn、没有任何结束时间）也按 grabbed_at 计最后一次活动，不会早删", async () => {
+    await seedContractWorkers();
+    await seedVerification("iv-1", "worker-1", true, "2030-06-30");
+    // 审核 2026-12-11；2027-03-01 抢单，之后单被取消：没有 accepted_at /
+    // abandoned_at / Variation 退出时间，只剩 grabbed_at。
+    await seedAssignment("a-1", "worker-1", "withdrawn", {
+      grabbedAt: new Date("2027-03-01T00:00:00.000Z"),
+    });
+    // cutoff 过了审核时间、没到抢单时间：不删（漏算 grabbed_at 会在这里早删）
+    expect(
+      await store.idPhotoPurgeDueWorkerIds(
+        new Date("2027-02-28T00:00:00.000Z"),
+        10,
+      ),
+    ).toEqual([]);
+    // cutoff 到了抢单时间：删
+    expect(
+      await store.idPhotoPurgeDueWorkerIds(
+        new Date("2027-03-01T00:00:00.000Z"),
         10,
       ),
     ).toEqual(["worker-1"]);

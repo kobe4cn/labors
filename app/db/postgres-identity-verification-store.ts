@@ -286,7 +286,8 @@ export class PostgresIdentityVerificationStore implements IdentityVerificationSt
     // 那样有标记 / 未满期的 Worker 会永远占满每批 limit）。
     // 「最后一次活动」取该 Worker 下列时间的 GREATEST（PG 的 GREATEST
     // 忽略 NULL，空表聚合也是 NULL，全为 NULL 不删）：核验 reviewed_at、
-    // assignments 的 accepted_at / abandoned_at / 最后一条 Variation 的
+    // assignments 的 grabbed_at（抢过的单哪怕之后被取消、没有任何结束
+    // 时间，也算一次活动——只会晚删）/ accepted_at / abandoned_at / 最后一条 Variation 的
     // 退出时间（jsonb 里是 ISO 字符串，空数组 ->-1 为 NULL）、disputes
     // 的 resolved_at（经 assignments 找 worker）、warranty_claims 的
     // closed_at / responded_at、warranty_disputes 的 resolved_at（经
@@ -308,6 +309,8 @@ export class PostgresIdentityVerificationStore implements IdentityVerificationSt
            GROUP BY v.worker_id
            HAVING GREATEST(
                     MAX(v.reviewed_at),
+                    (SELECT MAX(a.grabbed_at) FROM assignments a
+                      WHERE a.worker_id = v.worker_id),
                     (SELECT MAX(a.accepted_at) FROM assignments a
                       WHERE a.worker_id = v.worker_id),
                     (SELECT MAX(a.abandoned_at) FROM assignments a
