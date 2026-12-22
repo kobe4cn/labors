@@ -22,10 +22,13 @@
 // Eden 发单），本文件只用没人用的 Penrose / Ellerslie 并只断言自己的单。
 // 设备坐标取 Penrose 与 Ellerslie 之间、不等于任何 suburb 中心点也不等于
 // 常驻区域中心点的一点，坐标字符串才断言得出来。
+import { readFile } from "node:fs/promises";
+
 import {
   expect,
   test,
   type BrowserContext,
+  type Locator,
   type Page,
   type TestInfo,
 } from "@playwright/test";
@@ -52,7 +55,6 @@ import {
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
 import { clickNav, forbidDirectNavigation } from "./support/navigation";
-import { fullPageScreenshot } from "./support/screenshot";
 
 const WORKER = {
   id: "worker-2576",
@@ -165,14 +167,48 @@ const COPY: Record<"en" | "zh-CN", Copy> = {
 const penroseDistance = (lang: Lang, copy: Copy) =>
   `${formatDistanceKm(lang, roundDistanceKm(haversineKm(DEVICE, PENROSE)))} · ${copy.basis}`;
 
-/** 390×844 全页截图：按票面命名存进 test-results 并挂成附件。 */
+/** 两个元素的外框是否相交（聚合点互相盖住时数字就看不见了）。 */
+async function clustersOverlap(a: Locator, b: Locator): Promise<boolean> {
+  const boxA = await a.boundingBox();
+  const boxB = await b.boundingBox();
+  if (boxA === null || boxB === null) {
+    throw new Error("聚合点没有外框（不可见）");
+  }
+  return (
+    boxA.x < boxB.x + boxB.width &&
+    boxB.x < boxA.x + boxA.width &&
+    boxA.y < boxB.y + boxB.height &&
+    boxB.y < boxA.y + boxA.height
+  );
+}
+
+/** 读 PNG 的 IHDR 宽高：截图必须是 390×844 视口截图，不能被拉成细长条。 */
+async function pngSize(file: string): Promise<{ width: number; height: number }> {
+  const png = await readFile(file);
+  return { width: png.readUInt32BE(16), height: png.readUInt32BE(20) };
+}
+
+/**
+ * 390×844 视口截图：按票面命名存进 test-results 并挂成附件。
+ * 不走 support/screenshot.ts 的整页截图：它按页面最大溢出量拉高视口，
+ * Leaflet 的 pane / 瓦片层溢出量极大，视口会被拉到几万像素、地图跟着拉
+ * 长，截出来是一条细长图。这里固定 390×844，先把 focus（地图、聚合点、
+ * 弹出框）滚进视口、确认 alsoVisible 也在视口里再截，并断言截图尺寸。
+ */
 async function takeShot(
   testInfo: TestInfo,
   name: string,
   page: Page,
+  focus: Locator,
+  alsoVisible: Locator[] = [],
 ): Promise<void> {
   const file = testInfo.outputPath(name);
-  await fullPageScreenshot(page, file);
+  await focus.scrollIntoViewIfNeeded();
+  for (const locator of [focus, ...alsoVisible]) {
+    await expect(locator).toBeInViewport();
+  }
+  await page.screenshot({ path: file });
+  expect(await pngSize(file), name).toEqual(MOBILE);
   await testInfo.attach(name.replace(/\.png$/, ""), {
     path: file,
     contentType: "image/png",
@@ -288,7 +324,10 @@ async function walkMapView(
   }
   // 底图真的请求了瓦片，并被拦下（不访问外网）。
   await expect.poll(() => tileRequests).toBeGreaterThan(tilesBefore);
-  await takeShot(testInfo, `worker-2576-map-390-${lang}.png`, page);
+  await takeShot(testInfo, `worker-2576-map-390-${lang}.png`, page, frame, [
+    attributionLinks,
+    radius,
+  ]);
 
   // 2. 聚合点：Penrose 两张单聚成「2」，Ellerslie 一张「1」。
   const penroseCluster = frame.getByRole("img", {
@@ -303,7 +342,34 @@ async function walkMapView(
   await expect(penroseCluster).toHaveText("2");
   await expect(ellerslieCluster).toHaveCount(1);
   await expect(ellerslieCluster).toHaveText("1");
-  await takeShot(testInfo, `worker-2576-cluster-390-${lang}.png`, page);
+  // 两个聚合点在截图里都要看得到数字：按半径圈定的缩放下 Penrose 和
+  // Ellerslie 的图钉几乎叠在一起，像用户一样点地图左下角「+」放大到分开
+  // （中心点在两者之间，放大后都还在视野里），外框不能重叠。
+  const zoomIn = frame.locator(".leaflet-control-zoom-in");
+  for (
+    let step = 0;
+    step < 4 && (await clustersOverlap(penroseCluster, ellerslieCluster));
+    step += 1
+  ) {
+    // 放大动画晚一帧才开始：等聚合点位置变了、并且连续两次读到的一样
+    // （动画结束）再判断，不然读到的还是放大前的外框。
+    const before = JSON.stringify(await penroseCluster.boundingBox());
+    await zoomIn.click();
+    let last = before;
+    await expect
+      .poll(async () => {
+        const now = JSON.stringify(await penroseCluster.boundingBox());
+        const settled = now !== before && now === last;
+        last = now;
+        return settled;
+      })
+      .toBe(true);
+    await expect(frame.locator(".leaflet-zoom-anim")).toHaveCount(0);
+  }
+  expect(await clustersOverlap(penroseCluster, ellerslieCluster)).toBe(false);
+  await takeShot(testInfo, `worker-2576-cluster-390-${lang}.png`, page, penroseCluster, [
+    ellerslieCluster,
+  ]);
 
   // 3. 弹出卡片：点 Penrose 聚合点，弹出框里恰好本文件那两张卡片。
   await penroseCluster.click();
@@ -333,7 +399,11 @@ async function walkMapView(
       penroseDistance(lang, copy),
     );
   }
-  await takeShot(testInfo, `worker-2576-popup-390-${lang}.png`, page);
+  await takeShot(testInfo, `worker-2576-popup-390-${lang}.png`, page, popup, [
+    // 卡片列表在弹出框里限高（max-h-72）内部滚动，390×844 下只放得下
+    // 第一张整卡；第二张靠上面按元素的断言，不要求在截图里。
+    popupCards.nth(0),
+  ]);
 
   // 4. 半径：点 10 km（中文「10 公里」），它选中、20 km 取消，弹出框关掉。
   await radiusButton(10).click();
@@ -342,7 +412,9 @@ async function walkMapView(
   await expect(radius.locator("button[aria-pressed='true']")).toHaveCount(1);
   await expect(popup).toHaveCount(0);
   await expect(frame.locator(".leaflet-zoom-anim")).toHaveCount(0);
-  await takeShot(testInfo, `worker-2576-radius-390-${lang}.png`, page);
+  await takeShot(testInfo, `worker-2576-radius-390-${lang}.png`, page, radius, [
+    attributionLinks,
+  ]);
 
   // 不外泄：先确认收集到了请求、有拦下的瓦片请求且也进了收集（防空过），
   // 再断言所有请求、地址与页面链接都不含设备坐标。
