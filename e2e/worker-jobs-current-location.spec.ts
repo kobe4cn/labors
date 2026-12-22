@@ -368,6 +368,9 @@ test("给定位（en，390×844）：距离与排序改按当前位置，切排�
   // 往返详情页：列表组件重新挂载，从 sessionStorage 恢复，不再请求定位。
   await mwCard(page).click();
   await expect(page).toHaveURL(new RegExp(`/worker/jobs/${mwJobId}$`));
+  // #2599 review：URL 到了就 goBack 会偶发竞态——先等详情页的目标元素
+  //（标题）出现，页面真的换好了再返回。
+  await expect(page.getByRole("heading", { name: MW_JOB_TITLE })).toBeVisible();
   await page.goBack();
   await expect(note).toHaveText(EN.noteCurrent);
   await expect(mwDistance(page)).toHaveText(CURRENT_MW_EN);
@@ -440,6 +443,9 @@ test("改回常驻地址（en，390×844）：距离、标注、排序回到常�
   // 往返详情页：仍是常驻版本，不重新请求定位。
   await mwCard(page).click();
   await expect(page).toHaveURL(new RegExp(`/worker/jobs/${mwJobId}$`));
+  // #2599 review：URL 到了就 goBack 会偶发竞态——先等详情页的目标元素
+  //（标题）出现，页面真的换好了再返回。
+  await expect(page.getByRole("heading", { name: MW_JOB_TITLE })).toBeVisible();
   await page.goBack();
   await expect(currentButton).toBeVisible();
   await expect(note).toContainText("Distances are estimated from your home area:");

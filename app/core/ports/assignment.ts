@@ -405,7 +405,9 @@ export interface AssignmentRepository {
    * 不随全表 Job / Assignment 数增长）：Assignment 仍是 grabbed（没
    * Check-in）、noShowAt 与 abandonedAt 都为空，所属 Job 仍是 grabbed
    * 且 Time Window 开始 <= now（当刻算在内）。精确截止（开始 + 该
-   * Category 宽限分钟数）由规则按 noShowDeadline 再算，这里不读宽限。
+   * Category 宽限分钟数；重新放出的 Job 是 grabbedAt + 60 分钟 + 宽限，
+   * #2556——重新放出时开始已过，粗筛不会漏）由规则按 noShowDeadline
+   * 再算，这里不读宽限。
    * 按 Assignment 写入顺序（PG 的 seq）返回。
    */
   listOverdueGrabbedAssignments(

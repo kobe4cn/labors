@@ -261,6 +261,9 @@ for (const device of DEVICES) {
         //    位置，不再请求定位。
         await mwCard(page).click();
         await expect(page).toHaveURL(new RegExp(`/worker/jobs/${mwJobId}$`));
+        // #2599 review：URL 到了就 goBack 会偶发竞态——先等详情页的目标元素
+        //（标题）出现，页面真的换好了再返回。
+        await expect(page.getByRole("heading", { name: MW_JOB_TITLE })).toBeVisible();
         await page.goBack();
         await expect(page).toHaveURL(/\/worker\/jobs\?sort=distance$/);
         await expect(homeButton).toHaveCount(1);
@@ -309,6 +312,9 @@ for (const device of DEVICES) {
         // 5. 往返详情页：仍是常驻版本，不请求定位。
         await otaCard(page).click();
         await expect(page).toHaveURL(new RegExp(`/worker/jobs/${otaJobId}$`));
+        // #2599 review：URL 到了就 goBack 会偶发竞态——先等详情页的目标元素
+        //（标题）出现，页面真的换好了再返回。
+        await expect(page.getByRole("heading", { name: OTA_JOB_TITLE })).toBeVisible();
         await page.goBack();
         await expect(page).toHaveURL(/\/worker\/jobs\?sort=distance$/);
         await expect(currentButton).toHaveCount(1);

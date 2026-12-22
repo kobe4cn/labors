@@ -141,6 +141,24 @@ describe("notificationHref：Requester 的跳转表", () => {
     expect(notificationHref("requester", event)).toBe("/requester/jobs/j-34");
   });
 
+  it("assignmentNoShow → /requester/jobs/:jobId（#2612）", () => {
+    const event: NotificationEvent = {
+      kind: "assignmentNoShow",
+      jobId: "j-35",
+      assignmentId: "a-35",
+    };
+    expect(notificationHref("requester", event)).toBe("/requester/jobs/j-35");
+  });
+
+  it("assignmentNoShowWorker：Requester → null（只发给本单 Worker，#2612）", () => {
+    const event: NotificationEvent = {
+      kind: "assignmentNoShowWorker",
+      jobId: "j-36",
+      assignmentId: "a-36",
+    };
+    expect(notificationHref("requester", event)).toBeNull();
+  });
+
   it("variationResponded：Requester → null（回复结果只发给 Worker，#1778）", () => {
     const event: NotificationEvent = {
       kind: "variationResponded",
@@ -330,6 +348,24 @@ describe("notificationHref：Worker 的跳转表", () => {
       kind: "assignmentAbandonedExpired",
       jobId: "j-26",
       assignmentId: "a-26",
+    };
+    expect(notificationHref("worker", event)).toBeNull();
+  });
+
+  it("assignmentNoShowWorker → /worker/assignments/:assignmentId（#2612）", () => {
+    const event: NotificationEvent = {
+      kind: "assignmentNoShowWorker",
+      jobId: "j-37",
+      assignmentId: "a-37",
+    };
+    expect(notificationHref("worker", event)).toBe("/worker/assignments/a-37");
+  });
+
+  it("assignmentNoShow：Worker → null（只发给 Requester，#2612）", () => {
+    const event: NotificationEvent = {
+      kind: "assignmentNoShow",
+      jobId: "j-38",
+      assignmentId: "a-38",
     };
     expect(notificationHref("worker", event)).toBeNull();
   });
@@ -553,6 +589,26 @@ describe("notificationTextKey：每种 kind 一个文案键", () => {
         assignmentId: "a",
       }),
     ).toBe("notifications.event.assignmentAbandonedExpired");
+  });
+
+  it("assignmentNoShowWorker（#2612）", () => {
+    expect(
+      notificationTextKey({
+        kind: "assignmentNoShowWorker",
+        jobId: "j",
+        assignmentId: "a",
+      }),
+    ).toBe("notifications.event.assignmentNoShowWorker");
+  });
+
+  it("assignmentNoShow（#2612）", () => {
+    expect(
+      notificationTextKey({
+        kind: "assignmentNoShow",
+        jobId: "j",
+        assignmentId: "a",
+      }),
+    ).toBe("notifications.event.assignmentNoShow");
   });
 
   it("autoGrabbed（#1951）", () => {

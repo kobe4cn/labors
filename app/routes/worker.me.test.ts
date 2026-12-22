@@ -17,6 +17,7 @@ import { InMemoryIdentityVerificationStore } from "../core/identity-verification
 
 import type { Route } from "./+types/worker.me";
 import { reviewWorkerCredential } from "../core/credential";
+import { preconditionOf } from "../core/marketplace/shared";
 import { DEFAULT_TIER_RULES } from "../core/tier";
 import type { Assignment } from "../core/ports";
 import { InMemoryRepository } from "../core/fakes";
@@ -601,6 +602,29 @@ describe("/worker/me loader：Reliability 卡片（#635）", () => {
     return assignmentIds;
   }
 
+  /** 一条 No-show 记录（#2548）：Grab 后由规则到点判 No-show——测试
+   * 直接用 transitionAssignment 写 noShowAt（status 转 withdrawn，与
+   * abandonedAt 互斥），同 app/core/marketplace.test.ts 的造数。返回
+   * assignmentId（隐私断言用）。 */
+  async function seedOneNoShow(): Promise<string> {
+    const { getServerMarketplace } = await import("../core/marketplace.server");
+    const marketplace = getServerMarketplace();
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    const current = await marketplace.getAssignment(grabbed.id);
+    if (current === undefined) {
+      throw new Error("前置 assignment 不存在");
+    }
+    const updated = await workerRouteState.repo!.transitionAssignment(
+      { ...current, status: "withdrawn", noShowAt: T0 },
+      preconditionOf("grabbed", current),
+    );
+    if (updated === undefined) {
+      throw new Error("前置条件不满足：assignment 不在 grabbed");
+    }
+    return grabbed.id;
+  }
+
   it("种子 worker-1：100 分、阈值 60、空列表显示空状态文案，无暂停 / 过低提示", async () => {
     const { loader, commitLogin, Page } = await loadMe();
     await seedWorkerRouteUsers(workerRouteState.repo!);
@@ -834,6 +858,65 @@ describe("/worker/me loader：Reliability 卡片（#635）", () => {
       `返修超时 · ${formatDayKey(localDayKey(T0), "zh-CN")} · −10`,
     );
     expect(html).not.toContain("Warranty repair refused");
+  });
+
+  it("No-show 扣分（#2548）：一条 noShow 记录 60 分，明细恰好一条「No-show −40」的 li，assignmentId 不下发", async () => {
+    const { loader, commitLogin, Page } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const assignmentId = await seedOneNoShow();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(meLoaderArgs({ Cookie: cookie }))) as {
+      reliability: LoaderReliability;
+    };
+
+    // No-show 扣 40（#2548）：100 − 40 = 60，仍不低于阈值 60；
+    // 1 次 < 3 次，不暂停。Recovery 的桩没设，没有别的扣分。
+    expect(result.reliability.score).toBe(60);
+    expect(result.reliability.grabBlock).toBeNull();
+    expect(result.reliability.suspendedUntil).toBeNull();
+    // 整条比对（验收标准 1）：序列化后只有 kind / at / deduction，
+    // 同时证明 assignmentId 没带出去。
+    expect(result.reliability.factors).toEqual([
+      { kind: "noShow", at: T0_DAY, deduction: 40 },
+    ]);
+    expect(JSON.stringify(result)).not.toContain(assignmentId);
+
+    // 按 <li> 元素断言（验收标准 3）：恰好一条含「No-show」且含「−40」。
+    const html = renderMe(Page, result);
+    expect(html).not.toContain("No deductions yet.");
+    const noShowRows = (html.match(/<li\b[\s\S]*?<\/li>/g) ?? []).filter(
+      (li) => visibleText(li).includes("No-show"),
+    );
+    expect(noShowRows).toHaveLength(1);
+    expect(visibleText(noShowRows[0])).toContain(`No-show · ${T0_DAY} · −40`);
+  });
+
+  it("中文界面：No-show 扣分显示「No-show −40」（#2548）", async () => {
+    const { loader, commitLogin, Page } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedOneNoShow();
+    await workerRouteState.repo!.updateUserLang("worker-1", "zh-CN");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(meLoaderArgs({ Cookie: cookie }))) as {
+      reliability: LoaderReliability;
+    };
+    const zhDay = formatDayKey(localDayKey(T0), "zh-CN");
+    expect(result.reliability.factors).toEqual([
+      { kind: "noShow", at: zhDay, deduction: 40 },
+    ]);
+
+    // 按 <li> 元素断言（验收标准 3，中文）：文案仍是「No-show」（GLOSSARY
+    // 中文正文不译），不是空状态、也没落进 Abandonment 档的文案。
+    const html = renderMe(Page, result);
+    expect(html).not.toContain("暂无扣分记录");
+    expect(html).not.toContain("轻度放弃");
+    const noShowRows = (html.match(/<li\b[\s\S]*?<\/li>/g) ?? []).filter(
+      (li) => visibleText(li).includes("No-show"),
+    );
+    expect(noShowRows).toHaveLength(1);
+    expect(visibleText(noShowRows[0])).toContain(`No-show · ${zhDay} · −40`);
   });
 
   it("中文界面：卡片与提示文案走字典，日期按 zh-CN 格式化", async () => {

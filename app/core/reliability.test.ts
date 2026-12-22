@@ -27,6 +27,10 @@ function abandonment(
   return { kind: "abandonment", severity, at, assignmentId };
 }
 
+function noShow(at: Date, assignmentId = "a1"): ReliabilityEvent {
+  return { kind: "noShow", at, assignmentId };
+}
+
 function disputeLoss(at: Date, assignmentId = "d1"): ReliabilityEvent {
   return { kind: "disputeLoss", at, assignmentId };
 }
@@ -87,6 +91,23 @@ describe("扣减", () => {
   it("Time Window 开始后（afterStart）扣 30 分，三档里最重", () => {
     const result = reliabilityFor([abandonment("afterStart", ago(10))], NOW);
     expect(result.score).toBe(70);
+  });
+
+  it("No-show 扣分取自 RELIABILITY_CONFIG.deductions.noShow，且重于开始后 Abandonment 的 30（#2548）", () => {
+    const result = reliabilityFor([noShow(ago(10))], NOW);
+    expect(result.score).toBe(100 - RELIABILITY_CONFIG.deductions.noShow);
+    expect(RELIABILITY_CONFIG.deductions.noShow).toBeGreaterThan(
+      RELIABILITY_CONFIG.deductions.afterStart,
+    );
+    // factors 同形：kind、时间、扣分与 assignmentId 逐项可查。
+    expect(result.factors).toEqual([
+      {
+        kind: "noShow",
+        at: ago(10),
+        deduction: RELIABILITY_CONFIG.deductions.noShow,
+        assignmentId: "a1",
+      },
+    ]);
   });
 
   it("Dispute 败诉每次扣 20 分", () => {
@@ -193,6 +214,30 @@ describe("暂停与到期恢复", () => {
     ];
     const result = reliabilityFor(events, NOW);
     expect(result.grabBlock).toBeUndefined();
+    expect(result.suspendedUntil).toBeUndefined();
+  });
+
+  it("7 天内 No-show 与 Abandonment 混合 3 次同样触发暂停 7 天（#2548）", () => {
+    const events = [
+      noShow(ago(24 * 6), "a1"),
+      abandonment("light", ago(24 * 5), "a2"),
+      noShow(ago(24 * 4), "a3"),
+    ];
+    const result = reliabilityFor(events, NOW);
+    expect(result.grabBlock).toBe("suspended");
+    expect(result.suspendedUntil).toEqual(
+      new Date(ago(24 * 4).getTime() + 7 * 24 * HOUR),
+    );
+  });
+
+  it("No-show 3 次里有一次在 7 天窗口外则不暂停（第 3 次在窗口外不计数）：不触发暂停，只按低分拦（#2548）", () => {
+    const events = [
+      noShow(ago(24 * 8), "a1"),
+      noShow(ago(24 * 5), "a2"),
+      noShow(ago(24 * 4), "a3"),
+    ];
+    const result = reliabilityFor(events, NOW);
+    expect(result.grabBlock).toBe("reliabilityLow");
     expect(result.suspendedUntil).toBeUndefined();
   });
 

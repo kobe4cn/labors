@@ -139,6 +139,7 @@ type ReliabilityView = {
         at: string;
         deduction: number;
       }
+    | { kind: "noShow"; at: string; deduction: number }
     | { kind: "disputeLoss"; at: string; deduction: number }
     | {
         kind: "recovery";
@@ -248,6 +249,9 @@ export async function loader({ request }: Route.LoaderArgs) {
             at,
             deduction: factor.deduction,
           };
+        case "noShow":
+          // 只取日期 / 扣分：assignmentId 不下发（同 Abandonment，隐私）。
+          return { kind: "noShow", at, deduction: factor.deduction };
         case "disputeLoss":
           return { kind: "disputeLoss", at, deduction: factor.deduction };
         case "recovery":
@@ -1204,6 +1208,8 @@ function reliabilityFactorKey(
   switch (factor.kind) {
     case "abandonment":
       return `worker.me.reliability.${factor.severity}`;
+    case "noShow":
+      return "worker.me.reliability.noShow";
     case "disputeLoss":
       return "worker.me.reliability.disputeLoss";
     case "recovery":
@@ -1219,8 +1225,8 @@ function reliabilityFactorKey(
 
 /**
  * 只读的 Reliability 卡片（#635）：分数、抢单阈值与逐条扣分记录
- * （Abandonment 分档 / Dispute 败诉 / Recovery 拒绝返修、返修超时，
- * 日期与扣分由 loader 下发）。暂停
+ * （Abandonment 分档 / No-show / Dispute 败诉 / Recovery 拒绝返修、
+ * 返修超时，日期与扣分由 loader 下发）。暂停
  * （带到期日）与过低提示按 grabBlock 显示、同一时间只显示一种（暂停
  * 优先的判定在 core 的 reliabilityFor，路由不重算）；数字与文案分开
  * 渲染（t 不支持插值，写法同 TierCard）。

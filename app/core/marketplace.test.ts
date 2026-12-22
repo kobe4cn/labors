@@ -50,6 +50,7 @@ import {
 } from "./marketplace/expiry-reminder";
 import { ACCEPTANCE_REMINDER_MAX_ATTEMPTS } from "./marketplace/acceptance";
 import { preconditionOf } from "./marketplace/shared";
+import { RELIABILITY_CONFIG } from "./reliability";
 import {
   CATEGORY_ID,
   createMarketplace,
@@ -6268,6 +6269,57 @@ describe("getReliability（#897）", () => {
       grabBlock: undefined,
     });
   });
+
+  it("No-show 计入（#2548）：noShowAt 有值的 withdrawn 记录只算一条 noShow、不算 Abandonment，扣 RELIABILITY_CONFIG.deductions.noShow", async () => {
+    const { marketplace, repo, clock, assignment } = await grabbedAssignment();
+    // No-show 行由规则写入（no-show-rule：到点未 Check-in，status 转
+    // withdrawn、写 noShowAt，与 abandonedAt 互斥）；测试直接用
+    // transitionAssignment 造同一形状。
+    const noShowAt = clock.now();
+    const current = await marketplace.getAssignment(assignment.id);
+    if (current === undefined) {
+      throw new Error("前置 assignment 不存在");
+    }
+    await repo.transitionAssignment(
+      { ...current, status: "withdrawn", noShowAt },
+      preconditionOf("grabbed", current),
+    );
+
+    const assessment = await marketplace.getReliability("w1");
+
+    expect(assessment.score).toBe(100 - RELIABILITY_CONFIG.deductions.noShow);
+    // factors 恰好一条 noShow：不读 Job 分档、也不产生 abandonment 事件。
+    expect(assessment.factors).toEqual([
+      {
+        kind: "noShow",
+        at: noShowAt,
+        deduction: RELIABILITY_CONFIG.deductions.noShow,
+        assignmentId: assignment.id,
+      },
+    ]);
+  });
+
+  it("noShowAt 与 abandonedAt 同时有值：只算 No-show、不算 Abandonment（#2548）", async () => {
+    const { marketplace, repo, clock, assignment } = await grabbedAssignment();
+    const noShowAt = clock.now();
+    const current = await marketplace.getAssignment(assignment.id);
+    if (current === undefined) {
+      throw new Error("前置 assignment 不存在");
+    }
+    await repo.transitionAssignment(
+      { ...current, status: "withdrawn", noShowAt, abandonedAt: noShowAt },
+      preconditionOf("grabbed", current),
+    );
+
+    const assessment = await marketplace.getReliability("w1");
+
+    expect(assessment.factors).toHaveLength(1);
+    expect(assessment.factors[0]).toMatchObject({
+      kind: "noShow",
+      assignmentId: assignment.id,
+      at: noShowAt,
+    });
+  });
 });
 
 describe("grab 按 Reliability 拦截（#898）", () => {
@@ -8597,6 +8649,29 @@ async function grabbedAssignment(options?: SetupOptions) {
   return { ...ctx, job, assignment };
 }
 
+/**
+ * 重新放出的单（#2556）：发布后直接写 reopenedAt 并把 Time Window 结束
+ * 延长两小时（命令由 #2557 加），时钟拨到 Time Window 开始之后的
+ * REOPEN_GRABBED_AT 再 Grab——grabbedAt 晚于开始，截止才按抢单时刻算。
+ */
+const REOPEN_GRABBED_AT = new Date("2026-12-09T10:00:00.000Z");
+async function reopenedGrabbedAssignment() {
+  const ctx = await setup();
+  const published = await ctx.marketplace.publishJob(publishInput("r1"));
+  const job = {
+    ...published,
+    reopenedAt: new Date("2026-12-09T09:00:00.000Z"),
+    timeWindow: {
+      start: published.timeWindow.start,
+      end: new Date("2026-12-09T14:00:00.000Z"),
+    },
+  };
+  await ctx.repo.updateJob(job);
+  ctx.clock.set(REOPEN_GRABBED_AT);
+  const assignment = await ctx.marketplace.grab("w1", job.id);
+  return { ...ctx, job, assignment };
+}
+
 /** 发布 → Grab → Check-in → 提交 Completion Evidence（status = evidenceSubmitted）。 */
 async function submittedAssignment(options?: SetupOptions) {
   const ctx = await grabbedAssignment(options);
@@ -9607,7 +9682,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     const { marketplace, assignment, clock, job } = await grabbedAssignment();
 
     // 测试窗口 08:00–12:00Z、默认宽限 30 分钟：截止 = 08:30Z
-    const deadline = noShowDeadline(job, DEFAULT_NO_SHOW_GRACE_MINUTES);
+    const deadline = noShowDeadline(job, assignment, DEFAULT_NO_SHOW_GRACE_MINUTES);
     expect(deadline.getTime()).toBe(
       new Date("2026-12-09T08:30:00.000Z").getTime(),
     );
@@ -9620,11 +9695,52 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     expect(checkedIn.checkedInAt?.getTime()).toBe(deadline.getTime() - 1);
   });
 
+  it("重新放出的单截止前 1ms 签到成功：截止 = grabbedAt + 60 分钟 + 默认宽限 30 分钟，晚于 Time Window 开始 + 宽限（#2556）", async () => {
+    const { marketplace, assignment, clock, job } =
+      await reopenedGrabbedAssignment();
+    expect(assignment.grabbedAt.getTime()).toBe(REOPEN_GRABBED_AT.getTime());
+
+    // 10:00Z 抢单 + 60 + 30 = 11:30Z；原规则（08:00Z + 30）早已过去
+    const deadline = noShowDeadline(job, assignment, DEFAULT_NO_SHOW_GRACE_MINUTES);
+    expect(deadline.getTime()).toBe(
+      new Date("2026-12-09T11:30:00.000Z").getTime(),
+    );
+    clock.set(new Date(deadline.getTime() - 1));
+
+    const checkedIn = await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    expect(checkedIn.status).toBe("checkedIn");
+    expect(checkedIn.checkedInAt?.getTime()).toBe(deadline.getTime() - 1);
+  });
+
+  it("重新放出的单到 grabbedAt + 60 分钟 + 宽限整点签到被拒：抛 CheckInPastNoShowDeadlineError、不上传、不推进（#2556）", async () => {
+    const { marketplace, photos, assignment, clock } =
+      await reopenedGrabbedAssignment();
+    const deadline = new Date("2026-12-09T11:30:00.000Z");
+    clock.set(deadline);
+
+    const rejected = await marketplace
+      .checkIn("w1", assignment.id, {
+        beforePhotos: [withCapture("before-photo-bytes")],
+      })
+      .catch((error: unknown) => error);
+    expect(rejected instanceof CheckInPastNoShowDeadlineError).toBe(true);
+    expect(
+      rejected instanceof Error ? rejected.message : undefined,
+    ).toBe(`check-in deadline passed at ${deadline.toISOString()}`);
+    expect(photos.puts).toEqual([]);
+    const after = await marketplace.getAssignment(assignment.id);
+    expect(after?.status).toBe("grabbed");
+    expect(after?.checkedInAt).toBeUndefined();
+    expect(after?.noShowAt).toBeUndefined();
+  });
+
   it("截止整点签到被拒：抛 CheckInPastNoShowDeadlineError、不上传、不推进、不写定位（#2547）", async () => {
     const { marketplace, photos, assignment, clock, job } =
       await grabbedAssignment();
 
-    const deadline = noShowDeadline(job, DEFAULT_NO_SHOW_GRACE_MINUTES);
+    const deadline = noShowDeadline(job, assignment, DEFAULT_NO_SHOW_GRACE_MINUTES);
     clock.set(deadline);
     const rejected = await marketplace
       .checkIn("w1", assignment.id, {
@@ -9669,7 +9785,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     // 发布、Grab 之后才改：签到读 Category 当前值、不读 Job 快照，与 noShowRule 一致
     await repo.saveCategory({ ...category, noShowGraceMinutes: 60 });
 
-    const deadline60 = noShowDeadline(job, 60);
+    const deadline60 = noShowDeadline(job, assignment, 60);
     clock.set(new Date(deadline60.getTime()));
     const rejected = await marketplace
       .checkIn("w1", assignment.id, {
@@ -9684,7 +9800,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
 
     // 默认 30 分钟的截止已过，但 Category 配了 60：仍在宽限内，签到放行
     const at = new Date(
-      noShowDeadline(job, DEFAULT_NO_SHOW_GRACE_MINUTES).getTime(),
+      noShowDeadline(job, assignment, DEFAULT_NO_SHOW_GRACE_MINUTES).getTime(),
     );
     clock.set(at);
     const checkedIn = await marketplace.checkIn("w1", assignment.id, {
@@ -9717,7 +9833,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       isCheckInPastNoShowDeadlineError(rejected)
         ? rejected.deadline.getTime()
         : undefined,
-    ).toBe(noShowDeadline(job, DEFAULT_NO_SHOW_GRACE_MINUTES).getTime());
+    ).toBe(noShowDeadline(job, assignment, DEFAULT_NO_SHOW_GRACE_MINUTES).getTime());
     expect(photos.puts).toEqual([]);
   });
 
@@ -9727,7 +9843,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     const job = await marketplace.publishJob(deliveryInput());
     const grabbed = await marketplace.grab("w1", job.id);
 
-    const deadline = noShowDeadline(job, DEFAULT_NO_SHOW_GRACE_MINUTES);
+    const deadline = noShowDeadline(job, grabbed, DEFAULT_NO_SHOW_GRACE_MINUTES);
     clock.set(new Date(deadline.getTime() - 1));
     const checkedIn = await marketplace.checkIn("w1", grabbed.id, {
       beforePhotos: [withCapture("pickup-photo-bytes")],
@@ -9742,7 +9858,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     const job = await marketplace.publishJob(deliveryInput());
     const grabbed = await marketplace.grab("w1", job.id);
 
-    const deadline = noShowDeadline(job, DEFAULT_NO_SHOW_GRACE_MINUTES);
+    const deadline = noShowDeadline(job, grabbed, DEFAULT_NO_SHOW_GRACE_MINUTES);
     clock.set(deadline);
     const rejected = await marketplace
       .checkIn("w1", grabbed.id, {
@@ -9786,7 +9902,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       isCheckInPastNoShowDeadlineError(rejected)
         ? rejected.deadline.getTime()
         : undefined,
-    ).toBe(noShowDeadline(job, DEFAULT_NO_SHOW_GRACE_MINUTES).getTime());
+    ).toBe(noShowDeadline(job, assignment, DEFAULT_NO_SHOW_GRACE_MINUTES).getTime());
     expect(photos.puts).toEqual([]);
     expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
       "grabbed",

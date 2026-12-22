@@ -343,8 +343,10 @@ export interface AssignmentCommands {
    * 读该 Worker 截至当前时刻的 Reliability（#897，GLOSSARY
    * 「Reliability」）：输入三类——该 Worker 所有 abandonedAt 有值的
    * Assignment（按对应 Job 的 timeWindow.start 用 abandonmentSeverity
-   * 分档）、Dispute 败诉事件（lossEventsForWorker，#437）加 Recovery
-   * 事件（recoveryEventsForWorker，拒绝返修重于返修超时，#1047）。
+   * 分档）、noShowAt 有值的 Assignment（No-show，#2548，与 abandonedAt
+   * 互斥，优先于 Abandonment）、Dispute 败诉事件
+   * （lossEventsForWorker，#437）加 Recovery 事件
+   * （recoveryEventsForWorker，拒绝返修重于返修超时，#1047）。
    * 只读查询、不缓存（多实例约束）：每次按 clock.now() 现算，恢复靠
    * 90 天窗口
    * 与暂停到期在读取时自动生效（#19 的决定：不起定时任务）。grabBlock
@@ -388,6 +390,7 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
    * #898 grab 的拦截与 #746 grabBlockersFor 共用）：只读查询，每次现算、
    * 不缓存（多实例约束）。Abandonment 一侧必须按 abandonedAt 筛（接口
    * 注释）：免责退出与 Grab 后取消也是 withdrawn、不写 abandonedAt。
+   * No-show 行按 noShowAt 筛（#2548），不读 Job 分档、不增加查库。
    * prefetchedAssignments 传入调用方已取的全量列表（#746：与并发上限 /
    * 时间窗评估共用一次 listAssignments，不重复全量读）。
    */
@@ -397,10 +400,22 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
   ): Promise<ReliabilityAssessment> {
     const events: ReliabilityEvent[] = [];
     for (const assignment of prefetchedAssignments ?? (await repo.listAssignments())) {
-      if (
-        assignment.workerId !== workerId ||
-        assignment.abandonedAt === undefined
-      ) {
+      if (assignment.workerId !== workerId) {
+        continue;
+      }
+      // No-show 行（#2548，status 为 withdrawn、noShowAt 有值，与
+      // abandonedAt 互斥）：按 noShowAt 计一条 noShow 事件后继续——
+      // 不读 Job 分档，也不产生 abandonment 事件；优先于 Abandonment，
+      // 同一行两列同时有值时只算 No-show。
+      if (assignment.noShowAt !== undefined) {
+        events.push({
+          kind: "noShow",
+          at: assignment.noShowAt,
+          assignmentId: assignment.id,
+        });
+        continue;
+      }
+      if (assignment.abandonedAt === undefined) {
         continue;
       }
       // 分档要按对应 Job 的 timeWindow.start；Job 读不到（防御性，
@@ -645,11 +660,12 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       if (job === undefined) {
         throw new Error(`job ${current.jobId} not found`);
       }
-      // No-show（#2547）：截止时刻 = Time Window 开始 + 宽限分钟数，宽限
+      // No-show（#2547）：截止时刻 = Time Window 开始 + 宽限分钟数（重新
+      // 放出的 Job 是 grabbedAt + 60 分钟 + 宽限，#2556），宽限
       // 读 Category 当前值（与 noShowRule 一致），没有 categoryId 或查
       // 不到时按默认 30 分钟。错误只带 deadline（由 Time Window 推出，
       // 不是提交值，#49 / #40 的定位隐私约定）。
-      const deadline = noShowDeadline(job, await noShowGraceFor(repo, job));
+      const deadline = noShowDeadline(job, current, await noShowGraceFor(repo, job));
       // 已判 No-show（noShowAt 有值，status 已是 withdrawn）：下面的状态
       // 检查只会抛无类型的普通 Error，调用方区分不了——赶在它之前抛
       // 固定错误。只拦本单 Worker；别人的单照旧走状态检查。

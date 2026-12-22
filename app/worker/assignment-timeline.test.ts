@@ -185,6 +185,39 @@ describe("assignmentTimeline：7 种状态的节点 state 与时间", () => {
     expect(times(items)).toEqual([true, false, false, false, false]);
     expect(items.some((item) => item.state === "current")).toBe(false);
   });
+
+  it("No-show（withdrawn，有 noShowAt）：已抢单之后插 done 的 No-show 节点带判定时刻，不显示放弃（#2550）", () => {
+    // #2547 到期规则判 No-show：签到从没发生过，noShowAt 与 abandonedAt
+    // 互斥。节点名不能是放弃，也不能把「已签到」标成 done。
+    const T_NO_SHOW = new Date("2027-01-09T21:30:00Z"); // 10 Jan 2027, 10:30 am
+    const a = assignmentIn("withdrawn");
+    delete a.checkedInAt;
+    a.noShowAt = T_NO_SHOW;
+
+    const en = assignmentTimeline(a, "en", false);
+    expect(en.map((item) => item.label)).toEqual([
+      "Grabbed",
+      "No-show",
+      "Checked in",
+      "Evidence submitted",
+      "Accepted",
+      "Paid out",
+    ]);
+    expect(states(en)).toEqual([
+      "done",
+      "done",
+      "upcoming",
+      "upcoming",
+      "upcoming",
+      "upcoming",
+    ]);
+    expect(en[1].time).toBe("10 Jan 2027, 10:30 am");
+    expect(en.some((item) => /abandon/i.test(item.label))).toBe(false);
+
+    const zh = assignmentTimeline(a, "zh-CN", false);
+    expect(zh[1].label).toBe("已判定 No-show");
+    expect(zh.some((item) => item.label.includes("放弃"))).toBe(false);
+  });
 });
 
 // #1174：打回节点（#1117）。第一次打回（Rework）在凭证步之前插「被打回」

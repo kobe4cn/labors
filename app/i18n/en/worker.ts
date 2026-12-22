@@ -58,6 +58,8 @@ export default {
   "worker.jobs.map.radiusLabel": "Radius",
   "worker.jobs.map.radiusOption": "{km} km",
   "worker.jobs.map.clusterLabel": "{count} jobs in {area}",
+  // count=1 时用单数（#2599 review：英文单复数要正确）；中文没有单复数，两个键同文案。
+  "worker.jobs.map.clusterLabelOne": "{count} job in {area}",
   "worker.jobs.map.closeCards": "Close",
   "worker.jobs.map.loading": "Loading map…",
   "worker.jobs.map.unplaced":
@@ -153,6 +155,15 @@ export default {
   // 签到未开放时 Alert 的正文（#2425）：解释为什么现在不能拍照、签到。
   "worker.assignment.checkIn.notOpenReason":
     "Check-in opens 1 hour before the time window starts. You can take the start photo and check in then.",
+  // No-show（#2550）：任务详情状态卡、时间线节点与截止后签到被拒的固定
+  // 提示。{n} 由调用方用 RELIABILITY_CONFIG 的扣分替换（t 不支持插值），
+  // 分数不写死在文案里。
+  "worker.assignment.noShow.title": "Marked as No-show",
+  "worker.assignment.noShow.markedAtLabel": "Marked at",
+  "worker.assignment.noShow.deduction": "Reliability −{n}",
+  "worker.assignment.noShow.timelineNode": "No-show",
+  "worker.assignment.noShow.checkInPastDeadline":
+    "The Check-in deadline has passed. This job has been marked as a No-show.",
   "worker.assignment.evidence.title": "Completion evidence",
   "worker.assignment.evidence.photoLabel": "Completion photos",
   // 完工最少张数的提交前提示（#2419）：{n} 由调用方按 Category 快照的
@@ -478,6 +489,8 @@ export default {
   // Recovery 扣分（#1048）：拒绝返修 / 返修超时，原因照 warranty 的 cause。
   "worker.me.reliability.recoveryRefused": "Warranty repair refused",
   "worker.me.reliability.recoveryTimedOut": "Warranty repair timed out",
+  // No-show（#2548）：中文正文也直接用 No-show（GLOSSARY），分数不写进文案。
+  "worker.me.reliability.noShow": "No-show",
   "worker.me.reliability.suspendedBefore": "You can't grab new jobs until",
   "worker.me.reliability.low":
     "Your Reliability score is too low to grab jobs.",

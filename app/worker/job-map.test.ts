@@ -1,0 +1,261 @@
+// 抢单页地图纯函数的单测（#2575，ADR 0020）：suburb 聚合分组（同一
+// suburb 合成一组、center 严格等于 pickupCenter、门牌坐标不出现）、
+// 半径档位解析（恶意输入回落默认 20）、地图中心优先级、底图瓦片地址
+// 对 key 做 URL 编码。写法照 current-location-distance.test.ts；中心点
+// 数据取 nz-suburbs.data.ts 的真实值（Ponsonby -36.8507, 174.7392）。
+import { describe, expect, it } from "vitest";
+
+import type { LatLng } from "../core/distance";
+import { emptyAndLong, nonStrings } from "../test/malicious-inputs";
+import {
+  basemapTileUrl,
+  clusterHeading,
+  groupBySuburb,
+  mapCenter,
+  parseRadiusKm,
+  RADIUS_OPTIONS,
+  radiusBounds,
+} from "./job-map";
+
+// nz-suburbs.data.ts 里 Ponsonby / Auckland 的中心点（测试引用真实值，
+// 与地图上的图钉同源）。
+const PONSONBY: LatLng = { lat: -36.8507, lng: 174.7392 };
+const MT_EDEN: LatLng = { lat: -36.8791, lng: 174.7685 };
+
+// 门牌坐标（ADR 0017：Grab 前不下发，行里本来没有这个字段）：和中心点
+// 不同源的值。分组结果序列化后不得出现它——图钉坐标只能是 pickupCenter。
+const DOOR: LatLng = { lat: -36.9001, lng: 174.9876 };
+
+type TestRow = {
+  id: string;
+  distanceKm: number | null;
+  pickupCenter?: LatLng;
+};
+
+function row(id: string, distanceKm: number | null, pickupCenter?: LatLng): TestRow {
+  return {
+    id,
+    distanceKm,
+    ...(pickupCenter === undefined ? {} : { pickupCenter }),
+  };
+}
+
+describe("groupBySuburb", () => {
+  it("同一 suburb 的两张单合成一组：数量为 2，center 严格等于组内行的 pickupCenter", () => {
+    const a = row("a", 3, PONSONBY);
+    const b = row("b", 5, PONSONBY);
+    const { groups, unplaced } = groupBySuburb([a, b]);
+
+    expect(groups).toHaveLength(1);
+    expect(unplaced).toBe(0);
+    expect(groups[0].rows).toHaveLength(2);
+    expect(groups[0].key).toBe(`${PONSONBY.lat},${PONSONBY.lng}`);
+    // 严格相等（本体引用）：图钉坐标就是 pickupCenter，不是别的来源。
+    expect(groups[0].center).toBe(a.pickupCenter);
+    expect(groups[0].center).toBe(b.pickupCenter);
+    expect(groups[0].center).toEqual(PONSONBY);
+  });
+
+  it("不同 suburb 分成不同组，组与组内行都保持输入顺序", () => {
+    const ponsonbyA = row("p1", 3, PONSONBY);
+    const mtEden = row("m1", 8, MT_EDEN);
+    const ponsonbyB = row("p2", 4, PONSONBY);
+    const { groups, unplaced } = groupBySuburb([ponsonbyA, mtEden, ponsonbyB]);
+
+    expect(unplaced).toBe(0);
+    expect(groups.map((group) => group.key)).toEqual([
+      `${PONSONBY.lat},${PONSONBY.lng}`,
+      `${MT_EDEN.lat},${MT_EDEN.lng}`,
+    ]);
+    expect(groups[0].rows.map((entry) => entry.id)).toEqual(["p1", "p2"]);
+    expect(groups[1].rows.map((entry) => entry.id)).toEqual(["m1"]);
+    expect(groups[1].center).toBe(mtEden.pickupCenter);
+  });
+
+  it("缺 pickupCenter 的行不上地图：计入 unplaced，不进任何组", () => {
+    const placed = row("p1", 3, PONSONBY);
+    const unplacedRow = row("u1", null);
+    const { groups, unplaced } = groupBySuburb([unplacedRow, placed]);
+
+    expect(unplaced).toBe(1);
+    expect(groups).toHaveLength(1);
+    expect(groups[0].rows.map((entry) => entry.id)).toEqual(["p1"]);
+  });
+
+  it("行数守恒：各组行数之和 + unplaced 等于输入行数", () => {
+    const rows = [
+      row("p1", 3, PONSONBY),
+      row("p2", 4, PONSONBY),
+      row("m1", 8, MT_EDEN),
+      row("u1", null),
+      row("u2", null),
+    ];
+    const { groups, unplaced } = groupBySuburb(rows);
+
+    const placedCount = groups.reduce((sum, group) => sum + group.rows.length, 0);
+    expect(placedCount + unplaced).toBe(rows.length);
+    expect(placedCount).toBe(3);
+    expect(unplaced).toBe(2);
+  });
+
+  it("组内行与输入是同一批对象，距离原样保留（列表和弹出卡片同一口径）", () => {
+    const a = row("a", 3, PONSONBY);
+    const b = row("b", 5, PONSONBY);
+    const { groups } = groupBySuburb([a, b]);
+
+    expect(groups[0].rows[0]).toBe(a);
+    expect(groups[0].rows[1]).toBe(b);
+    expect(groups[0].rows.map((entry) => entry.distanceKm)).toEqual([3, 5]);
+  });
+
+  it("分组结果不含门牌坐标：fixture 的门牌坐标与中心点不同，序列化后不出现", () => {
+    // 行的形状与路由下发的 OpenJobRow 一致：只有 pickupCenter，没有门牌
+    // 坐标字段（ADR 0017）。若分组或视图改从别的来源取坐标，序列化里
+    // 出现门牌坐标字符串时这条会红。
+    const a = row("a", 3, PONSONBY);
+    const b = row("b", 5, PONSONBY);
+    const { groups } = groupBySuburb([a, b]);
+
+    const serialized = JSON.stringify(groups);
+    expect(serialized).toContain(String(PONSONBY.lat));
+    expect(serialized).not.toContain(String(DOOR.lat));
+    expect(serialized).not.toContain(String(DOOR.lng));
+    expect(serialized).not.toContain("addressLat");
+    expect(serialized).not.toContain("addressLng");
+  });
+});
+
+describe("parseRadiusKm", () => {
+  it.each(RADIUS_OPTIONS)("%i km 原样返回", (km) => {
+    expect(parseRadiusKm(km)).toBe(km);
+  });
+
+  it.each<[string, unknown]>([
+    ["不是档位的数字", 15],
+    ["档位边界外的数字", 51],
+    ["小数", 10.5],
+    ["NaN", Number.NaN],
+    ["字符串形式的档位", "20"],
+    ["全角数字", "２０"],
+  ])("%s 回落默认 20", (_label, raw) => {
+    expect(parseRadiusKm(raw)).toBe(20);
+  });
+
+  it.each(nonStrings)("$label：回落默认 20", ({ value }) => {
+    expect(parseRadiusKm(value)).toBe(20);
+  });
+
+  it.each(emptyAndLong)("$label：回落默认 20", ({ value }) => {
+    expect(parseRadiusKm(value)).toBe(20);
+  });
+});
+
+describe("mapCenter", () => {
+  it("有当前位置：以当前位置为中心", () => {
+    const position: LatLng = { lat: -36.8485, lng: 174.7633 };
+    expect(mapCenter(position, PONSONBY)).toBe(position);
+  });
+
+  it("没有当前位置：以常驻区域为中心", () => {
+    expect(mapCenter(null, PONSONBY)).toBe(PONSONBY);
+  });
+
+  it("两者都没有：null，由视图缩放到所有图钉或新西兰全境", () => {
+    expect(mapCenter(null, null)).toBeNull();
+  });
+});
+
+describe("basemapTileUrl", () => {
+  it("拼出 LINZ topo-raster WebMercatorQuad 的 XYZ 地址，key 放进 api 参数", () => {
+    expect(basemapTileUrl("k1")).toBe(
+      "https://basemaps.linz.govt.nz/v1/tiles/topo-raster/WebMercatorQuad/{z}/{x}/{y}.png?api=k1",
+    );
+  });
+
+  it.each<[string, string]>([
+    ["含 & 的 key", "k1&zoom=1"],
+    ["含 # 的 key", "k1#fragment"],
+    ["含空格与问号的 key", "k1 ?"],
+    ["全角字符的 key", "k１"],
+  ])("%s：URL 编码后不串参数、只有查询串一个 ?", (_label, key) => {
+    const url = basemapTileUrl(key);
+    // 编码后 key 里的 & # ? 空格都不再是 URL 结构字符：? 只出现一次，
+    // api= 之后到串尾都是编码后的 key。
+    expect(url.split("?")).toHaveLength(2);
+    expect(url.startsWith(
+      "https://basemaps.linz.govt.nz/v1/tiles/topo-raster/WebMercatorQuad/{z}/{x}/{y}.png?api=",
+    )).toBe(true);
+    const encoded = url.slice(url.indexOf("api=") + "api=".length);
+    expect(encoded).toBe(encodeURIComponent(key));
+    expect(encoded).not.toContain("&");
+    expect(encoded).not.toContain("#");
+  });
+});
+
+// 半径圈的缩放范围不依赖 Leaflet 地图状态（#2575 验收回归：新建地图还没
+// 设视野时 circle.getBounds() 会抛 layerPointToLatLng，地图视图整页崩溃；
+// 改为用纯函数按中心点与半径算出范围再 fitBounds）。
+describe("radiusBounds", () => {
+  it("南北各偏半径对应的纬度、东西按纬度换算经度，中心点居中", () => {
+    for (const km of RADIUS_OPTIONS) {
+      const [[south, west], [north, east]] = radiusBounds(PONSONBY, km);
+      // 1° 纬度约 111.32 km。
+      expect(north - PONSONBY.lat).toBeCloseTo(km / 111.32, 2);
+      expect(PONSONBY.lat - south).toBeCloseTo(km / 111.32, 2);
+      const lngDelta = km / (111.32 * Math.cos((PONSONBY.lat * Math.PI) / 180));
+      expect(east - PONSONBY.lng).toBeCloseTo(lngDelta, 2);
+      expect(PONSONBY.lng - west).toBeCloseTo(lngDelta, 2);
+    }
+  });
+
+  it("半径越大范围越大（切换 10 / 20 / 50 km 时缩放会变）", () => {
+    const spans = RADIUS_OPTIONS.map((km) => {
+      const [[south], [north]] = radiusBounds(PONSONBY, km);
+      return north - south;
+    });
+    expect(spans[0]).toBeLessThan(spans[1] as number);
+    expect(spans[1]).toBeLessThan(spans[2] as number);
+  });
+});
+
+// 聚合点文案（#2614 代理验收：英文单数分支去掉后没有测试变红）。
+describe("clusterHeading", () => {
+  const group = (count: number) => ({
+    key: "mw",
+    center: { lat: -36.9, lng: 174.84 },
+    rows: Array.from({ length: count }, () => ({
+      addressSuburb: "Mount Wellington",
+      addressCity: "Auckland",
+    })),
+  });
+
+  it("en：1 张用单数 job", () => {
+    expect(clusterHeading(group(1), "en")).toBe(
+      "1 job in Mount Wellington, Auckland",
+    );
+  });
+
+  it("en：2 张用复数 jobs", () => {
+    expect(clusterHeading(group(2), "en")).toBe(
+      "2 jobs in Mount Wellington, Auckland",
+    );
+  });
+
+  it("zh-CN：单复数同一句", () => {
+    expect(clusterHeading(group(1), "zh-CN")).toBe(
+      "Mount Wellington, Auckland 有 1 张单",
+    );
+    expect(clusterHeading(group(3), "zh-CN")).toBe(
+      "Mount Wellington, Auckland 有 3 张单",
+    );
+  });
+
+  it("city 为空：区域只显示 suburb，不留多余逗号", () => {
+    const g = {
+      key: "x",
+      center: { lat: -36.9, lng: 174.84 },
+      rows: [{ addressSuburb: "Grey Lynn", addressCity: null }],
+    };
+    expect(clusterHeading(g, "en")).toBe("1 job in Grey Lynn");
+  });
+});

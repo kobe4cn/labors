@@ -21,9 +21,7 @@ export const EXPORT_ALL = /\bexport\s*(?:type\b\s*)?\*\s*(?:as\s+[\w$]+\s*)?from
 // 捕获组：1 说明符（只认字面量，模板字符串里带 ${} 的不算）。
 export const DYNAMIC_IMPORT = /\bimport\s*\(\s*["'`]([^"'`$]+)["'`]\s*\)/g;
 
-/** 去注释后的整份源码里出现过的说明符（含裸包名，按出现顺序去重）。 */
-export function importSpecifiers(source: string): string[] {
-  const code = stripComments(source);
+function collectSpecifiers(code: string, includeDynamic: boolean): string[] {
   const specifiers: string[] = [];
   const push = (specifier: string | undefined) => {
     if (specifier !== undefined && !specifiers.includes(specifier)) specifiers.push(specifier);
@@ -32,6 +30,21 @@ export function importSpecifiers(source: string): string[] {
   for (const match of code.matchAll(SIDE_EFFECT_IMPORT)) push(match[1]);
   for (const match of code.matchAll(EXPORT_FROM)) push(match[2]);
   for (const match of code.matchAll(EXPORT_ALL)) push(match[1]);
-  for (const match of code.matchAll(DYNAMIC_IMPORT)) push(match[1]);
+  if (includeDynamic) {
+    for (const match of code.matchAll(DYNAMIC_IMPORT)) push(match[1]);
+  }
   return specifiers;
+}
+
+/** 去注释后的整份源码里出现过的说明符（含裸包名，按出现顺序去重）。 */
+export function importSpecifiers(source: string): string[] {
+  return collectSpecifiers(stripComments(source), true);
+}
+
+/**
+ * 同 importSpecifiers，但不含动态 import("…")：静态 import 图守卫用
+ * （bundle 拆分守卫——动态 import 的目标不在静态 bundle 里，#2575）。
+ */
+export function staticImportSpecifiers(source: string): string[] {
+  return collectSpecifiers(stripComments(source), false);
 }
