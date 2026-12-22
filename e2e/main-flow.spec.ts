@@ -6435,14 +6435,18 @@ test.describe.serial("主链路", () => {
       await expect(popupB.getByTestId("job-distance")).toHaveText(distanceB);
       await expect(popupA.getByTestId("job-price")).toBeVisible();
 
-      // 半径按钮：点 10 km / 50 km 各自变成选中态。
+      // 半径按钮：点 10 km / 50 km 各自变成选中态。弹出框开着时切半径
+      // 先关掉弹出框（#2575 review：fitBounds 改了缩放，开着的弹出框顶部
+      // 会滑到画布上沿外被裁掉）——进循环前弹出框是开着的。
       const radius = frame.getByRole("group", { name: "Radius", exact: true });
+      await expect(frame.locator(".leaflet-popup")).toHaveCount(1);
       for (const km of [10, 50]) {
         const button = radius.getByRole("button", {
           name: `${km} km`,
           exact: true,
         });
         await button.click();
+        await expect(frame.locator(".leaflet-popup")).toHaveCount(0);
         await expect(button).toHaveAttribute("aria-pressed", "true");
         await expect(
           radius.locator("button[aria-pressed='true']"),

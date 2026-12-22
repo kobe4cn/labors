@@ -317,7 +317,15 @@ export default function JobMapView({
             key={km}
             type="button"
             aria-pressed={radiusKm === km}
-            onClick={() => setRadiusKm(km)}
+            onClick={() => {
+              // 切半径先关掉开着的弹出框（#2575 review）：半径圈 effect 的
+              // fitBounds 会改缩放，弹出框不跟着重新 autoPan，顶部会滑到
+              // 画布上沿外被裁掉。
+              if (km !== radiusKm) {
+                mapRef.current?.closePopup();
+              }
+              setRadiusKm(km);
+            }}
             className={radiusClass(radiusKm === km)}
           >
             {t(lang, "worker.jobs.map.radiusOption")
