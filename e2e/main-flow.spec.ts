@@ -9497,11 +9497,13 @@ test.describe.serial("主链路", () => {
   // No-show 截止后签到被拒（#2547）：截止 = Time Window 开始 + 宽限（预置
   // Category 30 分钟）。宽限内签到成功由上面 #320 的用例覆盖（挪近后在
   // 开始前签到）。这里把开始时间挪到 2 小时前：规则还没跑时页面点「Check
-  // in」得 409、显示冲突文案，Assignment 仍是 grabbed、没写照片和定位；
-  // 跑一轮 noShowRule 判定后再 POST 签到仍是 409，单子停在 withdrawn。
+  // in」得 409、显示固定提示（#2550，中英各一次，不显示通用冲突文案），
+  // Assignment 仍是 grabbed、没写照片和定位；跑一轮 noShowRule 判定后再
+  // POST 签到仍是 409，单子停在 withdrawn；刷新后详情页显示 No-show 状态
+  // 卡与时间线 No-show 节点（#2550），没有 Check-in 按钮和「已放弃」。
   // 用现建的 Worker、单开浏览器上下文（#2548 起 No-show 扣 40 Reliability：
   // 用 worker-1 会让它后面的 Reliability 断言和 Grab 都受影响）。
-  test("截止后签到被拒：规则没跑与已判 No-show 都返回 409，不写照片与定位（#2547）", async ({
+  test("截止后签到被拒：规则没跑与已判 No-show 都返回 409，不写照片与定位；No-show 状态卡与固定提示（#2547、#2550）", async ({
     browser,
   }) => {
     const lateWorker = await repo.createUser({
@@ -9516,13 +9518,22 @@ test.describe.serial("主链路", () => {
     await login(page, "+64210025471", "/worker/assignments");
     const lateJob = await publishE2eJob("requester-1", "E2E no-show late job");
     const lateAssignment = await grab(lateWorker.id, lateJob.id);
+    // 中文固定提示用第二张单（#2550）：publishE2eJob 错开时间窗，同一
+    // Worker 抢两张不冲突；两张都挪到截止之后。
+    const lateZhJob = await publishE2eJob("requester-1", "E2E no-show late job zh");
+    const lateZhAssignment = await grab(lateWorker.id, lateZhJob.id);
     const moved = await pool.query(
-      "update jobs set time_window_start = now() - interval '2 hours', time_window_end = now() + interval '1 hour' where id = $1",
-      [lateJob.id],
+      "update jobs set time_window_start = now() - interval '2 hours', time_window_end = now() + interval '1 hour' where id = any($1)",
+      [[lateJob.id, lateZhJob.id]],
     );
-    expect(moved.rowCount).toBe(1);
+    expect(moved.rowCount).toBe(2);
+    const genericConflictEn =
+      "This assignment can no longer accept this. Please refresh the page.";
+    const pastDeadlineEn =
+      "The Check-in deadline has passed. This job has been marked as a No-show.";
 
-    // 1. 已过截止、规则还没跑：按钮仍可点（提示文案归 #2550），提交得 409。
+    // 1. 已过截止、规则还没跑：按钮仍可点，提交得 409，显示固定提示
+    //    （#2550），不显示通用冲突文案。
     await page.goto(`/worker/assignments/${lateAssignment.id}`);
     const checkInButton = page.getByRole("button", {
       name: "Check in",
@@ -9539,17 +9550,44 @@ test.describe.serial("主链路", () => {
     );
     await checkInButton.click();
     expect((await rejected).status()).toBe(409);
-    await expect(
-      page.getByText(
-        "This assignment can no longer accept this. Please refresh the page.",
-      ),
-    ).toBeVisible();
+    await expect(page.getByRole("alert")).toHaveText(pastDeadlineEn);
+    await expect(page.getByText(genericConflictEn)).toHaveCount(0);
     const afterFirst = await repo.getAssignment(lateAssignment.id);
     expect(afterFirst?.status).toBe("grabbed");
     expect(afterFirst?.checkedInAt).toBeUndefined();
     expect(afterFirst?.beforePhotoRefs).toBeUndefined();
     expect(afterFirst?.checkInLocation).toBeUndefined();
     expect(afterFirst?.noShowAt).toBeUndefined();
+
+    // 1b. 切到中文，在第二张单上重复：显示中文固定提示（#2550 decided：
+    //     Check-in 按译名表译作「签到」），不显示中文通用冲突文案。
+    await switchLang(page, "zh-CN", `/worker/assignments/${lateZhAssignment.id}`);
+    const checkInButtonZh = page.getByRole("button", {
+      name: "提交签到",
+      exact: true,
+    });
+    await expect(checkInButtonZh).toBeEnabled();
+    await page.locator('input[name="photo"]').setInputFiles(PLACEHOLDER_JPEG_PHOTO);
+    const rejectedZh = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname.startsWith(
+          `/worker/assignments/${lateZhAssignment.id}`,
+        ),
+    );
+    await checkInButtonZh.click();
+    expect((await rejectedZh).status()).toBe(409);
+    await expect(page.getByRole("alert")).toHaveText(
+      "已超过签到截止时间，本单已判定 No-show",
+    );
+    await expect(
+      page.getByText("当前状态不能再进行这个操作，请刷新页面。"),
+    ).toHaveCount(0);
+    expect((await repo.getAssignment(lateZhAssignment.id))?.status).toBe(
+      "grabbed",
+    );
+    await switchLang(page, "en", `/worker/assignments/${lateAssignment.id}`);
+    await expect(checkInButton).toBeEnabled();
 
     // 2. 跑一轮 No-show 规则（生产里在调度进程的 advanceToNow 里跑）：
     //    判定 No-show，单子转 withdrawn。
@@ -9579,9 +9617,8 @@ test.describe.serial("主链路", () => {
       },
     );
     expect(again.status).toBe(409);
-    expect(again.body).toContain(
-      "This assignment can no longer accept this. Please refresh the page.",
-    );
+    expect(again.body).toContain(pastDeadlineEn);
+    expect(again.body).not.toContain(genericConflictEn);
     const afterSecond = await repo.getAssignment(lateAssignment.id);
     expect(afterSecond?.status).toBe("withdrawn");
     expect(afterSecond?.checkedInAt).toBeUndefined();
@@ -9590,7 +9627,33 @@ test.describe.serial("主链路", () => {
     // 刷新后签到表单消失，状态徽标是 Withdrawn。
     await page.reload();
     await expect(page.locator("h1 span span")).toHaveText("Withdrawn");
+    // 4. No-show 状态卡（#2550）：标题恰好一个，卡内有判定时间和
+    //    「Reliability −40」（扣分取自配置）；先确认卡在，再断言没有
+    //    Check-in 按钮。时间线有 No-show 节点、没有放弃节点。
+    const noShowHeading = page.getByRole("heading", {
+      name: "Marked as No-show",
+      exact: true,
+    });
+    await expect(noShowHeading).toHaveCount(1);
+    const noShowCard = page.locator("div", { has: noShowHeading }).last();
+    await expect(noShowCard.getByText(/^Marked at/)).toContainText(
+      /\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
+    );
+    await expect(noShowCard.getByText("Reliability −40", { exact: true })).toBeVisible();
     await expect(checkInButton).toHaveCount(0);
+    const timeline = page.getByRole("list").first();
+    await expect(timeline.getByText("No-show", { exact: true })).toBeVisible();
+    await expect(timeline.getByText("Abandoned", { exact: true })).toHaveCount(0);
+    // 中文：状态卡标题「已判定 No-show」、「判定时间」，时间线没有「已放弃」。
+    await switchLang(page, "zh-CN", `/worker/assignments/${lateAssignment.id}`);
+    await expect(
+      page.getByRole("heading", { name: "已判定 No-show", exact: true }),
+    ).toHaveCount(1);
+    await expect(page.getByText(/^判定时间/)).toBeVisible();
+    await expect(page.getByText("Reliability −40", { exact: true })).toBeVisible();
+    await expect(page.getByText("已放弃")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "提交签到" })).toHaveCount(0);
+    await switchLang(page, "en", "/worker/assignments");
     } finally {
       await context.close();
     }
