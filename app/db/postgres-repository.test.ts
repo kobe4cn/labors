@@ -11877,6 +11877,33 @@ describePg("PostgresIdentityVerificationStore（#2530）", () => {
     reset: seedContractWorkers,
   }));
 
+  it("submit 写库出错抛 RedactedDbError，message / stack 不带证件照 ref（#1307）", async () => {
+    const idPhotoRef = "identity/secret-id-photo-redact.jpg";
+    const selfieRef = "identity/secret-selfie-redact.jpg";
+    const caught = await store
+      .submit({
+        id: "iv-redact",
+        workerId: "no-such-worker",
+        documentType: "passport",
+        expiresOn: "2027-06-30",
+        idPhotoRef,
+        selfieRef,
+        submittedAt: new Date("2026-12-11T08:00:00.000Z"),
+      })
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+    expect(caught).toBeInstanceOf(Error);
+    const error = caught as Error & { code?: string };
+    expect(error.name).toBe("RedactedDbError");
+    expect(error.code).toBe("23503");
+    for (const text of [error.message, error.stack ?? ""]) {
+      expect(text).not.toContain(idPhotoRef);
+      expect(text).not.toContain(selfieRef);
+    }
+  });
+
   it("部分唯一索引兜并发：直接插第二条 pending 撞 23505", async () => {
     await seedContractWorkers();
     const first = await store.submit({

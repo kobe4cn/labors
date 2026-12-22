@@ -12,7 +12,7 @@ import {
 } from "../core/identity-verification";
 import { isPlausibleId } from "../core/ids";
 import * as schema from "./schema";
-import { isUniqueViolationOn } from "./postgres-repository";
+import { isUniqueViolationOn, redactedDbError } from "./postgres-repository";
 
 /**
  * IdentityVerificationStore 的 PostgreSQL 适配器（ADR 0005：Drizzle 只
@@ -83,7 +83,8 @@ export class PostgresIdentityVerificationStore implements IdentityVerificationSt
       ) {
         return { ok: false, error: "already-pending" };
       }
-      throw error;
+      // 原始 DrizzleQueryError 的 message / stack 带证件照 ref（#1307）。
+      throw redactedDbError("submitIdentityVerification", error);
     }
   }
 
@@ -132,16 +133,22 @@ export class PostgresIdentityVerificationStore implements IdentityVerificationSt
           legalNameEnc: null,
           idNumberEnc: null,
         };
-    const rows = await this.db
-      .update(schema.workerIdentityVerifications)
-      .set(changes)
-      .where(
-        and(
-          eq(schema.workerIdentityVerifications.id, id),
-          eq(schema.workerIdentityVerifications.status, "pending"),
-        ),
-      )
-      .returning();
+    let rows: Row[];
+    try {
+      rows = await this.db
+        .update(schema.workerIdentityVerifications)
+        .set(changes)
+        .where(
+          and(
+            eq(schema.workerIdentityVerifications.id, id),
+            eq(schema.workerIdentityVerifications.status, "pending"),
+          ),
+        )
+        .returning();
+    } catch (error) {
+      // 原始 DrizzleQueryError 的 message / stack 带两项密文（#1307）。
+      throw redactedDbError("reviewIdentityVerification", error);
+    }
     if (rows[0] !== undefined) return { ok: true, record: recordFromRow(rows[0]) };
     // 条件更新影响 0 行：记录不存在，或已终态（另一事务先审完）。
     const existing = await this.db
