@@ -4442,6 +4442,69 @@ describePg("PostgresRepository categories No-show 宽限分钟（迁移兼容）
   });
 });
 
+// 重新放出两列（#2554，迁移 0094）：只加可空列，不回填——旧 Job 读回
+// 不带两个键，新列 NULL。
+describePg("PostgresRepository jobs 重新放出两列（迁移兼容）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("迁移前的存量 Job（不写两列的 INSERT）读回没有 reopenedAt / originalTimeWindowEnd，库里两列为 NULL", async () => {
+    // 模拟迁移前的存量行：INSERT 不带两个新列（全 NULL）。
+    await pool.query(
+      `INSERT INTO jobs (id, requester_id, title, description, price, status, time_window_start, time_window_end, published_at)
+       VALUES ('legacy-reopen', 'requester-1', '搬桌子', '{"text":"搬桌子","lang":"zh-CN"}', 10000, 'open',
+               '2026-12-02T09:00:00Z', '2026-12-02T12:00:00Z', '2026-12-01T10:05:00Z')`,
+    );
+    const job = await repo.getJob("legacy-reopen");
+    // 先断言读得回：getJob 返回 undefined 时下面两条 not.toHaveProperty 会假通过
+    expect(job?.id).toBe("legacy-reopen");
+    expect(job).not.toHaveProperty("reopenedAt");
+    expect(job).not.toHaveProperty("originalTimeWindowEnd");
+
+    const row = await pool.query<{ reopened_at: string | null; original_time_window_end: string | null }>(
+      "SELECT reopened_at, original_time_window_end FROM jobs WHERE id = 'legacy-reopen'",
+    );
+    expect(row.rows).toEqual([
+      { reopened_at: null, original_time_window_end: null },
+    ]);
+  });
+
+  it("新列形状：reopened_at、original_time_window_end 都是可空的 timestamptz", async () => {
+    const result = await pool.query<{
+      column_name: string;
+      data_type: string;
+      is_nullable: string;
+    }>(
+      `SELECT column_name, data_type, is_nullable
+       FROM information_schema.columns
+       WHERE table_name = 'jobs'
+         AND column_name IN ('reopened_at', 'original_time_window_end')`,
+    );
+    expect(result.rows.sort((a, b) => a.column_name.localeCompare(b.column_name))).toEqual([
+      {
+        column_name: "original_time_window_end",
+        data_type: "timestamp with time zone",
+        is_nullable: "YES",
+      },
+      { column_name: "reopened_at", data_type: "timestamp with time zone", is_nullable: "YES" },
+    ]);
+  });
+});
+
 // 预置 Credential 类型由迁移写入（#492）：只跑迁移后五行就在库里，
 // 参数与代码常量 PRESET_CREDENTIAL_TYPES 完全一致。credential_types
 // 不进 truncateAll（验收标准 3）：预置是长期数据，测试之间保留；

@@ -41,6 +41,13 @@ export function copyJob(job: Job): Job {
     // hiddenAt（#1409）同理换新 Date：hideFailedJob 写入的时间不被调用方
     // 改副本时动到存储。
     ...(job.hiddenAt === undefined ? {} : { hiddenAt: new Date(job.hiddenAt) }),
+    // 重新放出两列（#2554）同理换新 Date：随 updateJob 整体写入。
+    ...(job.reopenedAt === undefined
+      ? {}
+      : { reopenedAt: new Date(job.reopenedAt) }),
+    ...(job.originalTimeWindowEnd === undefined
+      ? {}
+      : { originalTimeWindowEnd: new Date(job.originalTimeWindowEnd) }),
     ...(job.category === undefined
       ? {}
       : { category: copyCategorySnapshot(job.category) }),

@@ -130,6 +130,18 @@ export interface Job {
    * 按状态隐藏的列表过滤在调用方做（#695 后续子票）。
    */
   hiddenAt?: Date;
+  /**
+   * 重新放出的时刻（#2554，No-show 后 Requester 把过期的单再放出）：
+   * 缺键 / NULL = 旧 Job / 未重新放出。写入由重新放出命令接上（#2556），
+   * 本票只打通存取。
+   */
+  reopenedAt?: Date;
+  /**
+   * 第一次延长前的 Time Window 结束时间（#2554）：重新放出的单再延长
+   * 时，上限按它算，不按已延长后的结束时间。缺键 / NULL = 旧 Job /
+   * 未重新放出。写入由重新放出命令接上（#2556），本票只打通存取。
+   */
+  originalTimeWindowEnd?: Date;
 }
 
 /** 待持久化的 Job，id 由 Repository 分配。 */
