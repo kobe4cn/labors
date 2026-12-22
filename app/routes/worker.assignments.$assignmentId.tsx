@@ -62,6 +62,8 @@ import {
   checkInOpensAt,
   isCheckInTooEarlyError,
 } from "../core/check-in-rejected";
+// 截止后签到（#2547）：isCheckInPastNoShowDeadlineError 收口 Core 的拒绝。
+import { isCheckInPastNoShowDeadlineError } from "../core/no-show-errors";
 import { mapSearchUrl } from "../core/map-link";
 import type { Assignment, GeoFix, LocalizedText } from "../core/ports";
 import {
@@ -765,6 +767,20 @@ function checkInTooEarlyRejected(error: unknown, lang: Lang) {
 }
 
 /**
+ * Core 拒绝截止后签到（#2547，CheckInPastNoShowDeadlineError）：已判
+ * No-show、或已过截止但规则还没跑时，单子可能仍是 grabbed——allowsIntent
+ * 会放行并原样重抛成 500，所以必须在 conflictOrRethrow 之前判断。收口成
+ * 与状态冲突一致的 409 { conflict: true }（#2547 decided 选 A：不加新
+ * 文案，提示由 #2550 接），409 触发重新加载后页面按最新状态渲染。
+ */
+function checkInPastNoShowDeadlineRejected(error: unknown) {
+  if (!isCheckInPastNoShowDeadlineError(error)) {
+    return undefined;
+  }
+  return data({ conflict: true }, { status: 409 });
+}
+
+/**
  * Variation 表单的字段错误（#644）：金额码在表单层的三个价格码之外
  * 多一个 Core 的 cumulativeCapExceeded（#642），说明码多一个拿不到
  * 英文译文的 englishUnavailable（#932）。不改 variation-form
@@ -848,11 +864,12 @@ export async function action({ request, params }: Route.ActionArgs) {
       await commands.checkIn(params.assignmentId, parsed.input);
       return redirect(`/worker/assignments/${params.assignmentId}`);
     } catch (error) {
-      // 照片证据被拒先收口成 400，过早签到（#1619）也是 400；其余照旧
-      // 按状态判 409 或重抛。
+      // 照片证据被拒先收口成 400，过早签到（#1619）也是 400，截止后
+      // 签到（#2547）收口成 409；其余照旧按状态判 409 或重抛。
       return (
         evidenceRejected(error) ??
         checkInTooEarlyRejected(error, lang) ??
+        checkInPastNoShowDeadlineRejected(error) ??
         conflictOrRethrow(commands, params.assignmentId, "checkIn", error)
       );
     }

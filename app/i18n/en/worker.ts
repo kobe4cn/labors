@@ -480,6 +480,8 @@ export default {
   // Recovery 扣分（#1048）：拒绝返修 / 返修超时，原因照 warranty 的 cause。
   "worker.me.reliability.recoveryRefused": "Warranty repair refused",
   "worker.me.reliability.recoveryTimedOut": "Warranty repair timed out",
+  // No-show（#2548）：中文正文也直接用 No-show（GLOSSARY），分数不写进文案。
+  "worker.me.reliability.noShow": "No-show",
   "worker.me.reliability.suspendedBefore": "You can't grab new jobs until",
   "worker.me.reliability.low":
     "Your Reliability score is too low to grab jobs.",

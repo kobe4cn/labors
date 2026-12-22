@@ -27,6 +27,9 @@ import {
   type DisputeStore,
   type DisputeVerdictConfirmation,
   type DisputeVerdictSubmission,
+  isDisputeVerdictKind,
+  isNoShowVerdictKind,
+  type NoShowVerdictKind,
 } from "../core/dispute";
 import { isPlausibleId } from "../core/ids";
 import { matchesAssignmentPrecondition } from "../core/marketplace/shared";
@@ -86,6 +89,7 @@ async function lockAssignmentStatus(
       rejections: typeof schema.assignments.$inferSelect["rejections"];
       variations: typeof schema.assignments.$inferSelect["variations"];
       disputedAt: typeof schema.assignments.$inferSelect["disputedAt"];
+      noShowAt: typeof schema.assignments.$inferSelect["noShowAt"];
     }
   | undefined
 > {
@@ -95,6 +99,7 @@ async function lockAssignmentStatus(
       rejections: schema.assignments.rejections,
       variations: schema.assignments.variations,
       disputedAt: schema.assignments.disputedAt,
+      noShowAt: schema.assignments.noShowAt,
     })
     .from(schema.assignments)
     .where(eq(schema.assignments.id, assignmentId))
@@ -111,13 +116,25 @@ function recordFromRow(row: DisputeRow): DisputeRecord {
     jobId: row.jobId,
     photoRefs: [...row.photoRefs],
   };
+  if (row.kind === "noShow") {
+    // noShow 行（#2559）：kind 带出去、verdict 读进 noShowVerdict。
+    // rejection 行不带 kind（缺省即 rejection，契约的「原样读回」要求）。
+    record.kind = "noShow";
+    if (row.verdictKind !== null && isNoShowVerdictKind(row.verdictKind)) {
+      record.noShowVerdict = row.verdictKind;
+    }
+  } else if (
+    row.verdictKind !== null &&
+    isDisputeVerdictKind(row.verdictKind)
+  ) {
+    record.verdictKind = row.verdictKind;
+  }
   if (row.raisedBy !== null) record.raisedBy = row.raisedBy;
   if (row.statement !== null) record.statement = row.statement;
   if (row.reworkOrderedBy !== null) record.reworkOrderedBy = row.reworkOrderedBy;
   if (row.reworkOrderedAt !== null) record.reworkOrderedAt = row.reworkOrderedAt;
   if (row.escalatedBy !== null) record.escalatedBy = row.escalatedBy;
   if (row.escalatedAt !== null) record.escalatedAt = row.escalatedAt;
-  if (row.verdictKind !== null) record.verdictKind = row.verdictKind;
   if (row.workerBps !== null) record.workerBps = row.workerBps;
   if (row.submittedBy !== null) record.submittedBy = row.submittedBy;
   if (row.submittedAt !== null) record.submittedAt = row.submittedAt;
@@ -164,6 +181,9 @@ export class PostgresDisputeStore implements DisputeStore {
         .values({
           assignmentId: record.assignmentId,
           jobId: record.jobId,
+          // create 打开的是验收打回类 Dispute（#2559）：No-show 申诉走
+          // openNoShowAppeal 的前置检查，不走这里
+          kind: "rejection",
           raisedBy: record.raisedBy ?? null,
           statement: record.statement ?? null,
           photoRefs: [...record.photoRefs],
@@ -460,9 +480,18 @@ export class PostgresDisputeStore implements DisputeStore {
         .where(eq(schema.disputes.assignmentId, assignmentId))
         .for("update");
       const row = current[0];
+      // verdictKind 收窄（#2559）：列上允许六种取值后，驳回留痕表仍只收
+      // 四种资金 / Rework 裁定；No-show 单（kind = noShow）不走驳回，
+      // verdict 对不上四种的按没提交过处理（fail-closed）。
+      const verdictKind =
+        row !== undefined &&
+        row.verdictKind !== null &&
+        isDisputeVerdictKind(row.verdictKind)
+          ? row.verdictKind
+          : null;
       if (
         row === undefined ||
-        row.verdictKind === null ||
+        verdictKind === null ||
         row.submittedAt === null ||
         row.confirmedAt !== null ||
         // 按读到的那次提交驳回（#2395 防ABA）：提交时刻与传入的期望值
@@ -479,7 +508,7 @@ export class PostgresDisputeStore implements DisputeStore {
       // 还在（驳回没生效却留了痕）。
       await tx.insert(schema.disputeVerdictRejections).values({
         assignmentId,
-        verdictKind: row.verdictKind,
+        verdictKind,
         workerBps: row.workerBps,
         submittedBy: row.submittedBy,
         submittedAt: row.submittedAt,
@@ -497,6 +526,87 @@ export class PostgresDisputeStore implements DisputeStore {
         .where(eq(schema.disputes.assignmentId, assignmentId))
         .returning();
       return cleared[0] === undefined ? undefined : recordFromRow(cleared[0]);
+    });
+  }
+
+  async openNoShowAppeal(
+    record: DisputeRecord,
+  ): Promise<DisputeRecord | undefined> {
+    const assignmentId = record.assignmentId;
+    if (!isPlausibleId(assignmentId)) return undefined;
+    // 前置在 Assignment 上（withdrawn + noShowAt，#2533 decided D1）：
+    // 一个事务里先锁 assignments 行再插入（顺序同 rejectSubmitted /
+    // confirmWithEntries，反了会死锁）。Assignment 不是 withdrawn、没有
+    // noShowAt 或不存在时返回 undefined，什么都不写。
+    return this.db.transaction(async (tx) => {
+      const locked = await lockAssignmentStatus(tx, assignmentId);
+      if (locked?.status !== "withdrawn" || locked.noShowAt === null) {
+        return undefined;
+      }
+      try {
+        const rows = await tx
+          .insert(schema.disputes)
+          .values({
+            assignmentId,
+            jobId: record.jobId,
+            // kind 按方法语义写死：走这个入口开出来的都是 noShow 单
+            kind: "noShow",
+            raisedBy: record.raisedBy ?? null,
+            statement: record.statement ?? null,
+            photoRefs: [...record.photoRefs],
+          })
+          .returning();
+        return recordFromRow(rows[0]!);
+      } catch (error) {
+        // 并发下同一 Assignment 两条记录同时插入：主键只放一条过
+        //（同 create；同一单已有验收打回类 Dispute 时同样进这里）
+        if (isUniqueViolationOn(error, "disputes_pkey")) {
+          throw new DisputeAlreadyExistsError(assignmentId);
+        }
+        throw error;
+      }
+    });
+  }
+
+  async resolveNoShowAppeal(
+    assignmentId: string,
+    resolution: {
+      verdict: NoShowVerdictKind;
+      operatorId: string;
+      at: Date;
+    },
+  ): Promise<DisputeRecord | undefined> {
+    if (!isPlausibleId(assignmentId)) return undefined;
+    // 条件只在 disputes 行上（kind = noShow 且没裁过）：并发下第二个
+    // UPDATE 被行锁挡住，放行后重新判前置条件得 0 行，返回 undefined、
+    // 审计表一条不多。裁定与审计事件在同一个事务里（安全与部署约定：
+    // 不能裁定了审计没记）；No-show 不动钱，不写 confirmed_*、不碰
+    // 账本，也不需要锁 assignments。
+    return this.db.transaction(async (tx) => {
+      const rows = await tx
+        .update(schema.disputes)
+        .set({
+          verdictKind: resolution.verdict,
+          submittedBy: resolution.operatorId,
+          submittedAt: resolution.at,
+          resolvedAt: resolution.at,
+        })
+        .where(
+          and(
+            eq(schema.disputes.assignmentId, assignmentId),
+            eq(schema.disputes.kind, "noShow"),
+            isNull(schema.disputes.verdictKind),
+          ),
+        )
+        .returning();
+      if (rows[0] === undefined) return undefined;
+      await tx.insert(schema.noShowVerdictEvents).values({
+        assignmentId,
+        verdictKind: resolution.verdict,
+        operatorId: resolution.operatorId,
+        at: resolution.at,
+      });
+      return recordFromRow(rows[0]);
     });
   }
 

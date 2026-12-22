@@ -61,6 +61,21 @@ const FORBIDDEN: ReadonlyArray<[string, RegExp]> = [
  *   voided_at IS NULL 的部分唯一索引。同一迁移先建部分唯一索引再删旧
  *   主键（写法同 0085），未作废的行仍然每个 (分录, PI) 至多一条，中途
  *   也没有失去唯一约束的窗口。
+ * - 0095（#2555，#2533 的 sandcastle:decided D3）：删除 assignments 的
+ *   assignments_job_id_active_unique 部分唯一索引。删索引不删数据：
+ *   No-show（#2546）后的 Job 要求能被别的 Worker 再 Grab，被判 No-show
+ *   的行（no_show_at 非空、abandoned_at 为空）不能继续占位，索引换成
+ *   assignments_job_id_live_unique。同一迁移先建新索引再删旧索引
+ *   （写法同 0030/0085/0086），中途没有失去唯一约束的窗口；新条件只比
+ *   旧条件多一项 no_show_at IS NULL，只放宽到 No-show 行。
+ * - 0096（#2559，#2533 问题 3 人在票里决定允许放宽）：删除 disputes 的
+ *   disputes_verdict_kind_check，同名 ADD 六个取值的超集（#2559 新增
+ *   No-show 裁定 noShowOverturned / noShowUpheld，已有四种不动）。改
+ *   CHECK 必须先 DROP 同名约束再 ADD（PostgreSQL 不支持直接改 CHECK 的
+ *   取值），两条语句在同一迁移里、放在一个事务里执行（DROP 在 ADD 之
+ *   前，中间隔着 drizzle 生成的加列 / 建索引语句），提交前不会出现
+ *   无约束窗口；只新增取值、不改已有行，已有行的 verdict 都在旧集合里、
+ *   仍在超集内，不会迁移失败。
  */
 const WHITELIST: ReadonlyArray<{ filePrefix: string; statement: string }> = [
   {
@@ -119,6 +134,15 @@ const WHITELIST: ReadonlyArray<{ filePrefix: string; statement: string }> = [
     filePrefix: "0086_",
     statement:
       'ALTER TABLE "gateway_refund_parts" DROP CONSTRAINT "gateway_refund_parts_ledger_entry_id_payment_intent_id_pk"',
+  },
+  {
+    filePrefix: "0095_",
+    statement: 'DROP INDEX "assignments_job_id_active_unique"',
+  },
+  {
+    filePrefix: "0096_",
+    statement:
+      'ALTER TABLE "disputes" DROP CONSTRAINT "disputes_verdict_kind_check"',
   },
 ];
 

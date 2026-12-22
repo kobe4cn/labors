@@ -24,6 +24,10 @@ import { InMemoryDisputeStore } from "../core/dispute";
 import { FakeClock, InMemoryRepository } from "../core/fakes";
 import { PRESET_CATEGORIES, snapshotOf } from "../core/category";
 import type { InMemoryIdentityVerificationStore } from "../core/identity-verification";
+import {
+  ID_NUMBER_ENC,
+  LEGAL_NAME_ENC,
+} from "../core/identity-verification-contract";
 import type { Assignment } from "../core/ports";
 import { InMemoryWarrantyClaimStore } from "../core/warranty-claim";
 import { countingProxy } from "../test/counting-proxy";
@@ -1314,7 +1318,77 @@ describe("/photos/:ref loader：身份核验自拍", () => {
     if (!submitted.ok) {
       throw new Error("seedSelfie: submit failed");
     }
+    // 通过审核：Requester 只能看当前头像（seq 最大的 verified 记录的
+    // 自拍，#2597），pending 的自拍对 Requester 是 404。
+    await reviewSelfie("iv-selfie-1", true);
     return { selfieRef, bytes };
+  }
+
+  async function reviewSelfie(id: string, verified: boolean): Promise<void> {
+    const store = routes!.getServerIdentityVerificationStore();
+    const reviewed = await store.review(
+      id,
+      verified
+        ? {
+            verified: true,
+            reviewerId: "operator-general",
+            at: NOW,
+            legalNameEnc: LEGAL_NAME_ENC,
+            idNumberEnc: ID_NUMBER_ENC,
+          }
+        : {
+            verified: false,
+            reviewerId: "operator-general",
+            at: NOW,
+            reason: "blurry",
+          },
+    );
+    if (!reviewed.ok) {
+      throw new Error(`reviewSelfie: review ${id} failed`);
+    }
+  }
+
+  async function submitSelfie(id: string, selfieRef: string): Promise<void> {
+    const submitted = await routes!
+      .getServerIdentityVerificationStore()
+      .submit({
+        id,
+        workerId: "worker-1",
+        documentType: "nz_driver_licence",
+        expiresOn: "2030-01-01",
+        idPhotoRef: randomUUID(),
+        selfieRef,
+        submittedAt: NOW,
+      });
+    if (!submitted.ok) {
+      throw new Error(`submitSelfie: submit ${id} failed`);
+    }
+  }
+
+  /**
+   * worker-1 的四次提交（#2597）：旧 verified（已被替代）→ rejected →
+   * 当前 verified（头像）→ pending（最后造：同一 Worker 只能有一条
+   * pending）。每张自拍都是存储里的真 PNG。
+   */
+  async function seedSelfieHistory(): Promise<{
+    current: string;
+    superseded: string;
+    rejected: string;
+    pending: string;
+  }> {
+    const put = () => routes!.getServerPhotoStore().put(PNG_BYTES, "image/png");
+    const superseded = await put();
+    await submitSelfie("iv-old", superseded);
+    await reviewSelfie("iv-old", true);
+    const rejected = await put();
+    await submitSelfie("iv-rejected", rejected);
+    await reviewSelfie("iv-rejected", false);
+    const current = await put();
+    await submitSelfie("iv-current", current);
+    await reviewSelfie("iv-current", true);
+    const pending = await put();
+    await submitSelfie("iv-pending", pending);
+    return { current, superseded, rejected, pending };
   }
 
   /**
@@ -1698,6 +1772,104 @@ describe("/photos/:ref loader：身份核验自拍", () => {
 
     const response = await routes.loader(loadPhoto(selfieRef, cookie));
     expect(response.status).toBe(200);
+  });
+
+  describe("Requester 只看当前头像（#2597）", () => {
+    const VARIANTS = [
+      { variantLabel: "页面请求", suffix: undefined },
+      { variantLabel: ".data 请求", suffix: ".data" },
+    ] as const;
+
+    it.each(VARIANTS)(
+      "窗口内的本单 Requester（$variantLabel）：当前头像 200",
+      async ({ suffix }) => {
+        stubS3Env();
+        routes = await loadRoutes();
+        const { current } = await seedSelfieHistory();
+        await seedSelfieAssignment({ status: "grabbed" });
+        const cookie = await routes.commitLogin(
+          new Request("http://x/"),
+          "requester-1",
+        );
+
+        const response = await routes.loader(
+          loadPhoto(current, cookie, suffix),
+        );
+        expect(response.status).toBe(200);
+        expect(new Uint8Array(await response.arrayBuffer())).toEqual(
+          PNG_BYTES,
+        );
+      },
+    );
+
+    const STALE = [
+      { staleLabel: "rejected 记录的自拍", key: "rejected" },
+      { staleLabel: "pending 记录的自拍", key: "pending" },
+      { staleLabel: "已被替代的旧 verified 自拍", key: "superseded" },
+    ] as const;
+
+    it.each(
+      STALE.flatMap((s) => VARIANTS.map((v) => ({ ...s, ...v }))),
+    )(
+      "窗口内的本单 Requester 请求 $staleLabel（$variantLabel）：404，存储的 get 没被调用",
+      async ({ key, suffix }) => {
+        stubS3Env();
+        routes = await loadRoutes();
+        const refs = await seedSelfieHistory();
+        await seedSelfieAssignment({ status: "grabbed" });
+        const cookie = await routes.commitLogin(
+          new Request("http://x/"),
+          "requester-1",
+        );
+        const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+
+        expect(await catchStatus(routes, refs[key], cookie, suffix)).toBe(
+          404,
+        );
+        expect(getSpy).not.toHaveBeenCalled();
+      },
+    );
+
+    it("重新提交复用当前头像的 ref：记录虽是 pending，Requester 仍 200（按 ref 比，不看 status）", async () => {
+      stubS3Env();
+      routes = await loadRoutes();
+      const { selfieRef } = await seedSelfie();
+      await submitSelfie("iv-resubmit", selfieRef);
+      await seedSelfieAssignment({ status: "grabbed" });
+      const cookie = await routes.commitLogin(
+        new Request("http://x/"),
+        "requester-1",
+      );
+
+      const response = await routes.loader(loadPhoto(selfieRef, cookie));
+      expect(response.status).toBe(200);
+    });
+
+    it.each(OPERATOR_TIERS)(
+      "$viewerLabel 请求当前、rejected、pending、旧 verified 四张自拍：都 200",
+      async ({ userId }) => {
+        stubS3Env();
+        routes = await loadRoutes();
+        const refs = await seedSelfieHistory();
+        const cookie = await routes.commitLogin(
+          new Request("http://x/"),
+          userId,
+        );
+
+        for (const ref of [
+          refs.current,
+          refs.rejected,
+          refs.pending,
+          refs.superseded,
+        ]) {
+          const response = await routes.loader(loadPhoto(ref, cookie));
+          expect(response.status).toBe(200);
+          expect(new Uint8Array(await response.arrayBuffer())).toEqual(
+            PNG_BYTES,
+          );
+        }
+      },
+    );
   });
 });
 

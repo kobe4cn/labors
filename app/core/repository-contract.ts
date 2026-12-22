@@ -1817,9 +1817,9 @@ export function repositoryContract(
         ),
       ).toBeDefined();
       // job3：旧行 a3 写着 noShowAt，同一 Job 上有更新的 b3。造法受
-      // assignments_job_id_active_unique（abandoned_at IS NULL 至多一条）
-      // 约束：a3 先放弃让出索引位，b3 Grab 后放弃（Job 留 grabbed），再
-      // 把 a3 改成 No-show 并清掉 abandonedAt。
+      // assignments_job_id_live_unique（abandoned_at 与 no_show_at 都为
+      // 空的至多一条）约束：a3 先放弃让出索引位，b3 Grab 后放弃（Job 留
+      // grabbed），再把 a3 改成 No-show 并清掉 abandonedAt。
       const job3 = await repo.saveJob(newJob(3));
       const a3 = await claimOrFail(repo, job3.id, "worker-3");
       const abandoned3 = await repo.transitionAssignmentAndJobWithEntries(
@@ -4067,6 +4067,66 @@ export function repositoryContract(
       expect(await repo.getAssignment(second.id)).not.toHaveProperty(
         "abandonedAt",
       );
+    });
+
+    it("No-show 后 Job 回 open，另一个 Worker 能再 Grab；noShowAt 能读回，新 Assignment 没有这个键（#2555）", async () => {
+      const job = await repo.saveJob(newJob(1));
+      const claimed = await claimOrFail(repo, job.id, "worker-1");
+      const noShowAt = new Date("2026-01-05T10:00:00.000Z");
+      // No-show 判定（#2546 的写法）：Assignment 进 withdrawn +
+      // noShowAt，Job 留在 grabbed；这里再把 Job 改回 open，模拟
+      // Requester 重新放出（重新放出的页面在 #2557）。
+      const noShow = await repo.transitionAssignment(
+        { ...claimed, status: "withdrawn", noShowAt },
+        preWithoutVariations("grabbed", 0),
+      );
+      expect(noShow).toEqual({ ...claimed, status: "withdrawn", noShowAt });
+      expect(
+        await repo.updateJob({ ...job, status: "open" }),
+      ).toBeDefined();
+      expect((await repo.getJob(job.id))?.status).toBe("open");
+
+      // 同一个 Job 被另一个 Worker 再 Grab：No-show 的行不占唯一
+      // 索引位（assignments_job_id_live_unique）
+      const second = await claimOrFail(repo, job.id, "worker-2");
+      expect(second.workerId).toBe("worker-2");
+      expect(second.id).not.toBe(claimed.id);
+      expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+
+      // 读回：No-show 的那条带 noShowAt（且没有 abandonedAt），新抓的
+      // 两个键都没有
+      const read = await repo.getAssignment(claimed.id);
+      expect(read?.noShowAt?.getTime()).toBe(noShowAt.getTime());
+      expect(read).not.toHaveProperty("abandonedAt");
+      expect(await repo.getAssignment(second.id)).not.toHaveProperty(
+        "noShowAt",
+      );
+      expect(await repo.getAssignment(second.id)).not.toHaveProperty(
+        "abandonedAt",
+      );
+    });
+
+    it("同一 Job 已有一条在岗 Assignment 时 claimJob 被拒：Job 保持 open、没有新 Assignment（#2555）", async () => {
+      // 在岗 = 没有 abandonedAt 也没有 noShowAt：Grab 后用 updateJob 把
+      // Job 改回 open（模拟 Requester 在 No-show 判定前重新放出；真实
+      // 流程走不到这个状态，唯一索引兜底防并发与异常路径）。
+      const job = await repo.saveJob(newJob(1));
+      const claimed = await claimOrFail(repo, job.id, "worker-1");
+      expect(claimed.abandonedAt).toBeUndefined();
+      expect(claimed.noShowAt).toBeUndefined();
+      await repo.updateJob({ ...job, status: "open" });
+      expect((await repo.getJob(job.id))?.status).toBe("open");
+
+      // 撞唯一索引（InMemory 抛错模拟 PG 的 23505；PG 整事务回滚）
+      await expect(
+        repo.claimJob(job.id, "worker-2", GRABBED_AT),
+      ).rejects.toThrow();
+      // Job 仍是 open、该 Job 只有 claimed 这一条 Assignment
+      expect((await repo.getJob(job.id))?.status).toBe("open");
+      const all = (await repo.listAssignments()).filter(
+        (a) => a.jobId === job.id,
+      );
+      expect(all.map((a) => a.id)).toEqual([claimed.id]);
     });
 
     it("已放弃的旧 Assignment 不能再触发 Job 转移：条件写看库里的 abandonedAt，Job 仍是别人的 grabbed（#631 拆 4/4）", async () => {

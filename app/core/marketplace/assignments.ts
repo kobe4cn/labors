@@ -9,6 +9,9 @@ import { missingCredentials } from "../credential-requirement";
 import { validateCompletionNote } from "../completion-note";
 import { EvidenceRejectedError } from "../evidence-rejected";
 import { normalizeGeoFix } from "../geo-fix";
+import { DEFAULT_NO_SHOW_GRACE_MINUTES, noShowGraceMinutesOf } from "../no-show";
+import { CheckInPastNoShowDeadlineError } from "../no-show-errors";
+import { noShowDeadline } from "../no-show-rule";
 // InMemory 与 PostgreSQL 两个仓库实现共用的 Grab 限制纯函数（#479 起）：
 // grabBlockersFor 的时间窗比对与「进行中」口径用同一份，保证两边判定一致。
 import { IN_PROGRESS_STATUSES, windowsOverlap } from "../grab-limits";
@@ -17,9 +20,11 @@ import type { NewLedgerEntry } from "../ledger";
 import { assertCents, type Cents } from "../money";
 import type {
   Assignment,
+  Job,
   LocalizedText,
   Rating,
   RatingSide,
+  Repository,
 } from "../ports";
 import { checkCapturedAt } from "../photo-capture-time";
 import {
@@ -125,6 +130,22 @@ export function isGrabRejectedError(error: unknown): error is GrabRejectedError 
 }
 
 /**
+ * 该 Job 的 No-show 宽限分钟数（#2547）：读 Category 当前值（#2533 D2：
+ * 不读 Job 快照），与 noShowRule 的单条口径一致；没有 categoryId 或查
+ * 不到时按 DEFAULT_NO_SHOW_GRACE_MINUTES 兜底。
+ */
+async function noShowGraceFor(repo: Repository, job: Job): Promise<number> {
+  const categoryId = job.category?.categoryId;
+  if (categoryId === undefined) {
+    return DEFAULT_NO_SHOW_GRACE_MINUTES;
+  }
+  const category = await repo.getCategory(categoryId);
+  return category === undefined
+    ? DEFAULT_NO_SHOW_GRACE_MINUTES
+    : noShowGraceMinutesOf(category);
+}
+
+/**
  * 逐张核对照片拍摄时间（#409，缺拍摄时间改拒 #667）：有效期间是
  * grabbedAt 到服务端当前时刻、前后各容差 10 分钟（#20 人工决定 Q2）。
  * 任一张没有 capturedAt（含 Uint8Array / string 原始形式）抛
@@ -192,7 +213,12 @@ export interface AssignmentCommands {
    * 该 Assignment 的 Worker 到场 Check-in（附多张 Before Photo，至少 1
    * 张，#408）：grabbed → checkedIn。签到时刻早于 Time Window 开始前 1
    * 小时（开放时刻）抛 CheckInTooEarlyError（带 opensAt，#1618）——严格
-   * 早于才拒，恰在开放时刻放行，窗口已开始或已结束的迟到签到不拦；
+   * 早于才拒，恰在开放时刻放行，窗口已开始或已结束的迟到签到不拦
+   * （已过 No-show 截止的除外，见下）；已判 No-show（noShowAt 有值）
+   * 或已过截止（Time Window 开始 + 宽限分钟数，宽限读 Category 当前
+   * 值）但规则还没跑时抛 CheckInPastNoShowDeadlineError（带 deadline，
+   * #2547）——判定后的单子 status 已是 withdrawn，固定错误要在普通
+   * 的状态检查之前抛；
    * 0 张抛
    * EvidenceRejectedError("tooFewPhotos")；照片拍摄时间要落在
    * [grabbedAt − 10 分钟, 提交时刻 + 10 分钟] 内（#409）；缺拍摄时间（含
@@ -317,8 +343,10 @@ export interface AssignmentCommands {
    * 读该 Worker 截至当前时刻的 Reliability（#897，GLOSSARY
    * 「Reliability」）：输入三类——该 Worker 所有 abandonedAt 有值的
    * Assignment（按对应 Job 的 timeWindow.start 用 abandonmentSeverity
-   * 分档）、Dispute 败诉事件（lossEventsForWorker，#437）加 Recovery
-   * 事件（recoveryEventsForWorker，拒绝返修重于返修超时，#1047）。
+   * 分档）、noShowAt 有值的 Assignment（No-show，#2548，与 abandonedAt
+   * 互斥，优先于 Abandonment）、Dispute 败诉事件
+   * （lossEventsForWorker，#437）加 Recovery 事件
+   * （recoveryEventsForWorker，拒绝返修重于返修超时，#1047）。
    * 只读查询、不缓存（多实例约束）：每次按 clock.now() 现算，恢复靠
    * 90 天窗口
    * 与暂停到期在读取时自动生效（#19 的决定：不起定时任务）。grabBlock
@@ -362,6 +390,7 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
    * #898 grab 的拦截与 #746 grabBlockersFor 共用）：只读查询，每次现算、
    * 不缓存（多实例约束）。Abandonment 一侧必须按 abandonedAt 筛（接口
    * 注释）：免责退出与 Grab 后取消也是 withdrawn、不写 abandonedAt。
+   * No-show 行按 noShowAt 筛（#2548），不读 Job 分档、不增加查库。
    * prefetchedAssignments 传入调用方已取的全量列表（#746：与并发上限 /
    * 时间窗评估共用一次 listAssignments，不重复全量读）。
    */
@@ -371,10 +400,22 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
   ): Promise<ReliabilityAssessment> {
     const events: ReliabilityEvent[] = [];
     for (const assignment of prefetchedAssignments ?? (await repo.listAssignments())) {
-      if (
-        assignment.workerId !== workerId ||
-        assignment.abandonedAt === undefined
-      ) {
+      if (assignment.workerId !== workerId) {
+        continue;
+      }
+      // No-show 行（#2548，status 为 withdrawn、noShowAt 有值，与
+      // abandonedAt 互斥）：按 noShowAt 计一条 noShow 事件后继续——
+      // 不读 Job 分档，也不产生 abandonment 事件；优先于 Abandonment，
+      // 同一行两列同时有值时只算 No-show。
+      if (assignment.noShowAt !== undefined) {
+        events.push({
+          kind: "noShow",
+          at: assignment.noShowAt,
+          assignmentId: assignment.id,
+        });
+        continue;
+      }
+      if (assignment.abandonedAt === undefined) {
         continue;
       }
       // 分档要按对应 Job 的 timeWindow.start；Job 读不到（防御性，
@@ -613,6 +654,23 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       if (current === undefined) {
         throw new Error(`assignment ${assignmentId} not found`);
       }
+      // Job 提前到状态检查之前取（#2547）：No-show 截止时刻要由 Time
+      // Window 与宽限推出，已判定的拒绝要赶在状态检查之前发生。
+      const job = await repo.getJob(current.jobId);
+      if (job === undefined) {
+        throw new Error(`job ${current.jobId} not found`);
+      }
+      // No-show（#2547）：截止时刻 = Time Window 开始 + 宽限分钟数，宽限
+      // 读 Category 当前值（与 noShowRule 一致），没有 categoryId 或查
+      // 不到时按默认 30 分钟。错误只带 deadline（由 Time Window 推出，
+      // 不是提交值，#49 / #40 的定位隐私约定）。
+      const deadline = noShowDeadline(job, await noShowGraceFor(repo, job));
+      // 已判 No-show（noShowAt 有值，status 已是 withdrawn）：下面的状态
+      // 检查只会抛无类型的普通 Error，调用方区分不了——赶在它之前抛
+      // 固定错误。只拦本单 Worker；别人的单照旧走状态检查。
+      if (current.workerId === workerId && current.noShowAt !== undefined) {
+        throw new CheckInPastNoShowDeadlineError(deadline);
+      }
       if (current.status !== "grabbed" || current.workerId !== workerId) {
         throw new Error(
           `assignment ${assignmentId} in status ${current.status} cannot be checked in by worker ${workerId}`,
@@ -622,16 +680,20 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       // 整单拒绝。核对要在照片张数、拍摄时间、定位与上传之前，被拒时
       // 不留任何写入；错误只带 opensAt（由 Time Window 推出，不是提交
       // 值，#49 / #40 的定位隐私约定）。严格小于才拒：恰在开放时刻放
-      // 行，窗口已开始或已结束的迟到签到不拦（现状不变，签到是否落
-      // 在窗口内仍由 callOutFeeFor 判定）。送货类 Job 的取货走同一个
-      // 命令（取货时间就是 checkedInAt），规则自动适用。
-      const job = await repo.getJob(current.jobId);
-      if (job === undefined) {
-        throw new Error(`job ${current.jobId} not found`);
-      }
+      // 行，窗口已开始或已结束的迟到签到不拦——已过 No-show 截止的
+      // 除外（见下），签到是否落在窗口内仍由 callOutFeeFor 判定。
+      // 送货类 Job 的取货走同一个命令（取货时间就是 checkedInAt），
+      // 规则自动适用。
       const opensAt = checkInOpensAt(job.timeWindow);
       if (clock.now().getTime() < opensAt.getTime()) {
         throw new CheckInTooEarlyError(opensAt);
+      }
+      // 已过截止、规则还没跑（#2547）：同样拒绝，恰在截止整点即拒
+      // （>=）。检查在照片上传与写库（定位随 transitionAssignment 一起
+      // 写）之前：被拒时不写照片、不写定位。时刻用 clock.now()，不用
+      // Date.now()。
+      if (clock.now().getTime() >= deadline.getTime()) {
+        throw new CheckInPastNoShowDeadlineError(deadline);
       }
       // 张数上限与元素形状（#1404，与完工 #138 同一规则）在下限之前
       // 核对：先查上限再查下限，与完工先 validateCompletionPhotos 再查

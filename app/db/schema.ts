@@ -20,7 +20,12 @@ import {
 
 import type { Lang } from "../i18n";
 import type { EquipmentId } from "../core/equipment";
-import type { BadFaithFlagAction, DisputeVerdictKind } from "../core/dispute";
+import type {
+  BadFaithFlagAction,
+  DisputeKind,
+  DisputeVerdictKind,
+  NoShowVerdictKind,
+} from "../core/dispute";
 import type {
   IdentityDocumentType,
   IdentityVerificationStatus,
@@ -249,7 +254,7 @@ export const jobs = pgTable("jobs", {
   submissionToken: text("submission_token"),
 }, (table) => [
   // 部分唯一索引：NULL 不参与唯一（历史行与不带令牌的发布全为 NULL）。
-  // 写法同 assignments_job_id_active_unique。
+  // 写法同 assignments_job_id_live_unique。
   uniqueIndex("jobs_submission_token_unique")
     .on(table.submissionToken)
     .where(sql`submission_token IS NOT NULL`),
@@ -390,10 +395,11 @@ export const assignments = pgTable(
     id: text("id").primaryKey(),
     seq: bigserial("seq", { mode: "number" }).notNull().unique(),
     /**
-     * 一个 Job 至多一条未放弃的 Assignment（#629 起放宽：Abandonment
-     * 后同一个 Job 能被别的 Worker 再 Grab）。由表级部分唯一索引
-     * assignments_job_id_active_unique（WHERE abandoned_at IS NULL）
-     * 保证，不再用列级 unique 约束。
+     * 一个 Job 至多一条在岗的 Assignment（#629 起放宽：Abandonment、
+     * #2555 起再放宽：No-show 后同一个 Job 能被别的 Worker 再 Grab）。
+     * 由表级部分唯一索引 assignments_job_id_live_unique（WHERE
+     * abandoned_at IS NULL AND no_show_at IS NULL）保证，不再用列级
+     * unique 约束。
      */
     jobId: text("job_id").notNull(),
     workerId: text("worker_id").notNull(),
@@ -461,7 +467,7 @@ export const assignments = pgTable(
      */
     abandonedAt: timestamp("abandoned_at", { withTimezone: true, mode: "date" }),
     // No-show 判定时刻（#2546）：有值即因 No-show 进入 withdrawn。可空、
-    // 不参与 assignments_job_id_active_unique（#2533 D3，由 #2555 重建）。
+    // 不参与 assignments_job_id_live_unique（#2533 D3，#2555 放宽）。
     noShowAt: timestamp("no_show_at", { withTimezone: true, mode: "date" }),
     /**
      * 自动抢到（Auto Grab）的成交时刻（#1997，ADR 0014「上限和间隔
@@ -474,12 +480,15 @@ export const assignments = pgTable(
     }),
   },
   (table) => [
-    // 每个 Job 至多一条未放弃的 Assignment（#629）：写法同
+    // 每个 Job 至多一条在岗的 Assignment：Abandonment（#629）与
+    // No-show（#2533 D3，#2555）的行都不再占位，Job 可再被 Grab。写法同
     // warranty_claims_one_open_per_assignment 的部分唯一索引；迁移
-    // 0030 先建它、再删旧的 assignments_job_id_unique 列级约束。
-    uniqueIndex("assignments_job_id_active_unique")
+    // 0030 先建旧索引（只放宽到 abandoned_at 非空的行）、再删旧的
+    // assignments_job_id_unique 列级约束，0095 换成下面这个（先建
+    // assignments_job_id_live_unique 再删旧索引）。
+    uniqueIndex("assignments_job_id_live_unique")
       .on(table.jobId)
-      .where(sql`abandoned_at IS NULL`),
+      .where(sql`abandoned_at IS NULL AND no_show_at IS NULL`),
     // listAutoGrabsSince（#1997）按 auto_grabbed_at 取一段时间内的自动
     // 成交，调度进程每轮都查（#1998）；部分索引只收自动单（手动 Grab
     // 为 NULL），表再大也不用扫全表。
@@ -607,6 +616,9 @@ export const warrantyRepairs = pgTable(
  * 涉及资金的由财务确认（confirmed_*）后才写账本；resolved_at 是结案
  * 时刻（确认后 Assignment 仍停在 disputed、不写 acceptedAt，#22 人工
  * 决定）。说明 / 照片 / Rework 指令的填写命令在后续票，本票只有存储。
+ * kind 区分来路（#2559）：rejection 是验收打回的 Dispute，noShow 是
+ * Worker 对 No-show 判定的误判申诉——同一张表、同一列 verdict_kind，
+ * 两种裁定取值互不重叠（CHECK 不做跨列约束，写入路径保证一致）。
  */
 export const disputes = pgTable(
   "disputes",
@@ -616,6 +628,8 @@ export const disputes = pgTable(
       .references(() => assignments.id),
     seq: bigserial("seq", { mode: "number" }).notNull().unique(),
     jobId: text("job_id").notNull(),
+    /** Dispute 的来路（#2559）：验收打回（默认）或 No-show 误判申诉。 */
+    kind: text("kind").$type<DisputeKind>().notNull().default("rejection"),
     raisedBy: text("raised_by"),
     statement: jsonb("statement").$type<LocalizedText>(),
     photoRefs: jsonb("photo_refs").$type<string[]>().notNull().default([]),
@@ -631,7 +645,9 @@ export const disputes = pgTable(
       withTimezone: true,
       mode: "date",
     }),
-    verdictKind: text("verdict_kind").$type<DisputeVerdictKind>(),
+    verdictKind: text("verdict_kind").$type<
+      DisputeVerdictKind | NoShowVerdictKind
+    >(),
     /** 拆分比例（基点，1–9999）；只有 verdict_kind = 'split' 时非空。 */
     workerBps: integer("worker_bps"),
     submittedBy: text("submitted_by"),
@@ -644,10 +660,18 @@ export const disputes = pgTable(
     resolvedAt: timestamp("resolved_at", { withTimezone: true, mode: "date" }),
   },
   (table) => [
-    // 存储层兜底：verdict_kind 只在四种裁决里（NULL = 还没提交）
+    // 存储层兜底：verdict_kind 只在六种裁定里（NULL = 还没裁定）。
+    // #2559 起新增 No-show 的两种，已有四种不动（#2533 问题 3：只新增
+    // 取值的超集，迁移先 DROP 再 ADD 同名约束，放行见
+    // app/db/migration-safety.ts 的白名单）。
     check(
       "disputes_verdict_kind_check",
-      sql`${table.verdictKind} in ('payWorker', 'refundRequester', 'split', 'rework')`,
+      sql`${table.verdictKind} in ('payWorker', 'refundRequester', 'split', 'rework', 'noShowOverturned', 'noShowUpheld')`,
+    ),
+    // 存储层兜底（#2559）：kind 只认两种来路，防绕过 core 直接写库。
+    check(
+      "disputes_kind_check",
+      sql`${table.kind} in ('rejection', 'noShow')`,
     ),
   ],
 );
@@ -699,6 +723,42 @@ export const disputeVerdictRejections = pgTable(
     check(
       "dispute_verdict_rejections_worker_bps_check",
       sql`${table.workerBps} is null or ${table.workerBps} between 1 and 9999`,
+    ),
+  ],
+);
+
+/**
+ * No-show 裁定的审计事件（#2559，GLOSSARY「No-show」）：Operator 裁定
+ * Worker 的 No-show 误判申诉（误判成立 / 不成立）时写一条，与 disputes
+ * 行上的裁定写入在同一个事务里落库。只插入不回改（只插入触发器在迁移
+ * 0096 里手写，写法同 dispute_verdict_rejections 的 0088）；No-show 不动
+ * 钱、不走财务四眼，#2561 撤销 Reliability 扣分时以这份记录为准。
+ * assignment_id 设外键（每个 Assignment 至多一条申诉，disputes 主键
+ * 已保证），operator_id 不设：与 bad_faith_flag_events 同理。
+ */
+export const noShowVerdictEvents = pgTable(
+  "no_show_verdict_events",
+  {
+    seq: bigserial("seq", { mode: "number" }).primaryKey(),
+    assignmentId: text("assignment_id")
+      .notNull()
+      .references(() => assignments.id),
+    verdictKind: text("verdict_kind").$type<NoShowVerdictKind>().notNull(),
+    /** 裁定的 Operator。 */
+    operatorId: text("operator_id").notNull(),
+    at: at("at"),
+  },
+  (table) => [
+    // 按 Assignment 读一个申诉的裁定历史并按发生顺序：照
+    // dispute_verdict_rejections 的 (assignment_id, seq)。
+    index("no_show_verdict_events_assignment_id_seq_idx").on(
+      table.assignmentId,
+      table.seq,
+    ),
+    // 存储层兜底（#216）：只认两种 No-show 裁定，防绕过 core 直接写库。
+    check(
+      "no_show_verdict_events_verdict_kind_check",
+      sql`${table.verdictKind} in ('noShowOverturned', 'noShowUpheld')`,
     ),
   ],
 );

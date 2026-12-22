@@ -122,6 +122,8 @@ export class PostgresIdentityVerificationStore implements IdentityVerificationSt
     if (missing !== undefined) return { ok: false, error: missing };
     if (!isPlausibleId(id)) return { ok: false, error: "not-found" };
     // 驳回时不存密文（传入的密文一律不落库），通过时才写两项密文。
+    // expiresOn 只在通过时带（#2591）：给了才覆盖 expires_on，不给保留
+    // 提交时的值；驳回时忽略，不改有效期。
     const changes = review.verified
       ? {
           status: "verified" as const,
@@ -130,6 +132,9 @@ export class PostgresIdentityVerificationStore implements IdentityVerificationSt
           legalNameEnc: review.legalNameEnc,
           idNumberEnc: review.idNumberEnc,
           rejectReason: null,
+          ...(review.expiresOn !== undefined
+            ? { expiresOn: review.expiresOn }
+            : {}),
         }
       : {
           status: "rejected" as const,

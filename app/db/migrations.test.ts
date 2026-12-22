@@ -511,3 +511,119 @@ describe("迁移白名单只放行 0086 的那一句 DROP CONSTRAINT（#2343）"
     expect(create).toBeLessThan(drop);
   });
 });
+
+describe("迁移白名单只放行 0095 的那一句 DROP INDEX（#2555）", () => {
+  const whitelistedSql = [
+    'CREATE UNIQUE INDEX "assignments_job_id_live_unique" ON "assignments" USING btree ("job_id") WHERE abandoned_at IS NULL AND no_show_at IS NULL;--> statement-breakpoint',
+    'DROP INDEX "assignments_job_id_active_unique";',
+  ].join("\n");
+
+  it("白名单句子在 0095_ 文件里放行（先建新索引后删旧索引）", () => {
+    expect(forbiddenIn("0095_anything.sql", whitelistedSql)).toEqual([]);
+  });
+
+  it("同一句换一个文件名就失败（0064_ 的 DROP INDEX 白名单不串用）", () => {
+    for (const file of ["0096_next_one.sql", "0064_anything.sql"]) {
+      const violations = forbiddenIn(file, whitelistedSql);
+      expect(violations.length).toBeGreaterThan(0);
+      expect(violations.join("；")).toContain("DROP");
+    }
+  });
+
+  it("换一个索引名、改大小写或加 IF EXISTS 都失败", () => {
+    for (const sql of [
+      whitelistedSql.replace('"assignments_job_id_active_unique"', '"assignments_pkey"'),
+      whitelistedSql.replace("DROP INDEX", "drop index"),
+      whitelistedSql.replace("DROP INDEX", "DROP INDEX IF EXISTS"),
+    ]) {
+      expect(forbiddenIn("0095_anything.sql", sql).length).toBeGreaterThan(0);
+    }
+  });
+
+  it("白名单文件里另有一条 DROP TABLE 也失败", () => {
+    const sql = `${whitelistedSql}\n--> statement-breakpoint\nDROP TABLE "assignments";`;
+    expect(forbiddenIn("0095_anything.sql", sql).length).toBeGreaterThan(0);
+  });
+
+  it("真实的 0095 迁移依赖白名单，新索引带两项条件，且先建新索引后删旧索引", () => {
+    const files = migrationFiles().filter((name) => name.startsWith("0095_"));
+    expect(files, "drizzle/ 下应有且只有一个 0095_ 迁移").toHaveLength(1);
+    const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
+    expect(forbiddenIn(files[0], sql)).toEqual([]);
+    expect(forbiddenIn("0099_not_whitelisted.sql", sql).length).toBeGreaterThan(0);
+    // 新索引的条件是 abandoned_at 与 no_show_at 两项（#2533 D3）
+    expect(sql).toContain(
+      'CREATE UNIQUE INDEX "assignments_job_id_live_unique"',
+    );
+    expect(sql).toContain(
+      "WHERE abandoned_at IS NULL AND no_show_at IS NULL",
+    );
+    // 先接上新索引再拆旧索引，唯一性全程不落空
+    const create = sql.indexOf('CREATE UNIQUE INDEX "assignments_job_id_live_unique"');
+    const drop = sql.indexOf('DROP INDEX "assignments_job_id_active_unique"');
+    expect(create).toBeGreaterThan(-1);
+    expect(drop).toBeGreaterThan(-1);
+    expect(create).toBeLessThan(drop);
+  });
+});
+
+describe("迁移白名单只放行 0096 的那一句 DROP CONSTRAINT（#2559，#2533 问题 3 决定只新增取值）", () => {
+  const whitelistedSql = [
+    'ALTER TABLE "disputes" ADD COLUMN "kind" text DEFAULT \'rejection\' NOT NULL;--> statement-breakpoint',
+    'ALTER TABLE "disputes" DROP CONSTRAINT "disputes_verdict_kind_check";--> statement-breakpoint',
+    'ALTER TABLE "disputes" ADD CONSTRAINT "disputes_verdict_kind_check" CHECK ("disputes"."verdict_kind" in (\'payWorker\', \'refundRequester\', \'split\', \'rework\', \'noShowOverturned\', \'noShowUpheld\'));',
+  ].join("\n");
+
+  it("白名单句子在 0096_ 文件里放行（先 DROP 旧约束再同名 ADD 六个取值）", () => {
+    expect(forbiddenIn("0096_anything.sql", whitelistedSql)).toEqual([]);
+  });
+
+  it("同一句换一个文件名就失败（0085_ 的 DROP CONSTRAINT 白名单不串用）", () => {
+    for (const file of ["0097_next_one.sql", "0085_anything.sql"]) {
+      const violations = forbiddenIn(file, whitelistedSql);
+      expect(violations.length).toBeGreaterThan(0);
+      expect(violations.join("；")).toContain("DROP");
+    }
+  });
+
+  it("换一个约束名、改大小写或加 IF EXISTS 都失败", () => {
+    for (const sql of [
+      whitelistedSql.replace(
+        '"disputes_verdict_kind_check"',
+        '"disputes_kind_check"',
+      ),
+      whitelistedSql.replace("DROP CONSTRAINT", "drop constraint"),
+      whitelistedSql.replace("DROP CONSTRAINT", "DROP CONSTRAINT IF EXISTS"),
+    ]) {
+      expect(forbiddenIn("0096_anything.sql", sql).length).toBeGreaterThan(0);
+    }
+  });
+
+  it("白名单文件里另有一条 DROP TABLE 也失败", () => {
+    const sql = `${whitelistedSql}\n--> statement-breakpoint\nDROP TABLE "disputes";`;
+    expect(forbiddenIn("0096_anything.sql", sql).length).toBeGreaterThan(0);
+  });
+
+  it("真实的 0096 迁移依赖白名单，同名 DROP 在 ADD 之前，且 kind 列带默认值回填", () => {
+    const files = migrationFiles().filter((name) => name.startsWith("0096_"));
+    expect(files, "drizzle/ 下应有且只有一个 0096_ 迁移").toHaveLength(1);
+    const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
+    expect(forbiddenIn(files[0], sql)).toEqual([]);
+    expect(forbiddenIn("0099_not_whitelisted.sql", sql).length).toBeGreaterThan(0);
+    // kind 列 NOT NULL 带默认值：已有行自动回填 rejection，不写 UPDATE
+    expect(
+      sql.indexOf('ADD COLUMN "kind" text DEFAULT \'rejection\' NOT NULL'),
+    ).toBeGreaterThan(-1);
+    // 同一个约束名：先 DROP 旧的四种取值，再 ADD 六个取值的超集
+    const drop = sql.indexOf('DROP CONSTRAINT "disputes_verdict_kind_check"');
+    const add = sql.indexOf('ADD CONSTRAINT "disputes_verdict_kind_check"');
+    expect(drop).toBeGreaterThan(-1);
+    expect(add).toBeGreaterThan(drop);
+    // 只新增取值：已有四种原样保留，No-show 的两种是追加
+    expect(sql).toContain(
+      "('payWorker', 'refundRequester', 'split', 'rework', 'noShowOverturned', 'noShowUpheld')",
+    );
+    // 新审计表带只插入触发器（写法同 0088）
+    expect(sql).toContain("no_show_verdict_events is append-only");
+  });
+});

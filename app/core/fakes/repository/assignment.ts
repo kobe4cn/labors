@@ -229,6 +229,22 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
     if (limits !== undefined && inProgress >= limits.maxConcurrent) {
       throw new GrabRejectedError("concurrencyLimit");
     }
+    // #2555：同一 Job 至多一条在岗（没有 abandonedAt / noShowAt）的
+    // Assignment——被判 No-show 的那条不占位，Abandonment 的也不占
+    // （#629）。模拟 PG 撞唯一索引 23505（PG 适配器不转这个错误、
+    // 原样冒出，整事务回滚）：抛错时 Job 保持 open、不插新行。与置位
+    // 同在同步段（不能 await），并发的第二次 claim 也能看到第一次占的位。
+    for (const assignment of this.assignments) {
+      if (
+        assignment.jobId === jobId &&
+        assignment.abandonedAt === undefined &&
+        assignment.noShowAt === undefined
+      ) {
+        throw new Error(
+          `unique violation on assignments_job_id_live_unique: job ${jobId} already has a live assignment`,
+        );
+      }
+    }
     // 检查与置位之间不能 await（Grab 必须原子，ADR 0005）：
     // 同步段内完成，并发的第二次 claim 会看到 grabbed 而失败。
     this.jobs.set(jobId, { ...copyJob(job), status: "grabbed" });
