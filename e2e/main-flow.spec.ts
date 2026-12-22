@@ -22930,8 +22930,21 @@ test.describe.serial("主链路", () => {
       await expect(row.getByText("Enter a reason for rejection.")).toBeVisible();
       await expect(reason).toHaveAttribute("aria-invalid", "true");
       await reason.fill("   ");
-      await reject.click();
+      // 第一次的错误文案还在页面上：等到这次 POST 的响应并断言 400，
+      // 否则下面的 toBeVisible 不管第二次提交结果如何都会立刻通过。
+      await expect(reject).toBeEnabled();
+      const [whitespaceResponse] = await Promise.all([
+        operatorPage.waitForResponse(
+          (response) =>
+            response.url().includes("/operator/identity") &&
+            response.request().method() === "POST",
+        ),
+        reject.click(),
+      ]);
+      expect(whitespaceResponse.status()).toBe(400);
+      await expect(reject).toBeEnabled();
       await expect(row.getByText("Enter a reason for rejection.")).toBeVisible();
+      await expect(reason).toHaveAttribute("aria-invalid", "true");
       await expect(idPhoto).toBeVisible();
 
       // 填理由驳回：记录离开队列。
