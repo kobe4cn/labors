@@ -21,12 +21,14 @@ import { roundDistanceKm } from "../core/distance-rounding";
 import { haversineKm } from "../core/geo";
 import { lookupSuburb } from "../core/nz-suburbs";
 import { DEFAULT_TIER_RULES } from "../core/tier";
+import { InMemoryIdentityVerificationStore } from "../core/identity-verification";
 import { countingProxy } from "../test/counting-proxy";
 import {
   catchThrown,
   resetWorkerRouteState,
   saveWorkerProfileFixture,
   seedClaimedAssignment,
+  seedIdentityState,
   seedOpenJob,
   snapshotOfPreset,
   seedOrganization,
@@ -1449,5 +1451,82 @@ describe("/worker/jobs loader：Ban 提示（#2010）", () => {
       jobsLoaderArgs({ Cookie: cookie }),
     )) as { ban: unknown };
     expect(result.ban).toBeNull();
+  });
+});
+
+// #2520：未核验横幅。核验状态由 loadIdentityStatus 推导（latestFor +
+// verifiedWorkerIds 各 1 次，与核验页同口径），loader 只下发状态字符串。
+describe("/worker/jobs loader：未核验横幅的核验状态（#2520）", () => {
+  const CASES = [
+    { state: "none", expected: "none" },
+    { state: "pending", expected: "pending" },
+    { state: "rejected", expected: "rejected" },
+    { state: "expired", expected: "expired" },
+    { state: "verified", expected: "verified" },
+    // 已通过后重新提交待审核：旧的通过仍有效，算已核验。
+    { state: "verifiedPendingResubmission", expected: "verified" },
+  ] as const;
+
+  for (const { state, expected } of CASES) {
+    it(`核验记录为 ${state} 时下发 identity: "${expected}"（只有状态字符串）`, async () => {
+      const { loader, commitLogin } = await loadJobs();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      await seedIdentityState(state);
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      const result = (await loader(
+        jobsLoaderArgs({ Cookie: cookie }),
+      )) as { identity: unknown };
+
+      // 整值相等：下发记录对象、照片 ref 或驳回理由都会在这条变红。
+      expect(result.identity).toBe(expected);
+    });
+  }
+
+  it("别的 Worker 已核验不影响本人：仍是 none", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedOtherWorker();
+    await seedIdentityState("verified", "worker-2");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as { identity: unknown };
+
+    expect(result.identity).toBe("none");
+  });
+
+  it("核验状态查询次数固定：1 张和 5 张开放单时 latestFor 1 次、verifiedWorkerIds 1 次", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const counted = countingProxy(
+      (workerRouteState.identityStore ??=
+        new InMemoryIdentityVerificationStore()),
+    );
+    workerRouteState.identityStore = counted.proxy;
+    const runLoader = async () => {
+      counted.reset();
+      return (await loader(jobsLoaderArgs({ Cookie: cookie }))) as {
+        rows: unknown[];
+        identity: unknown;
+      };
+    };
+
+    const withOne = await runLoader();
+    // 先断言列表真的有单，计数断言才不会空过。
+    expect(withOne.rows).toHaveLength(1);
+    expect(withOne.identity).toBe("none");
+    expect({ ...counted.calls }).toEqual({ latestFor: 1, verifiedWorkerIds: 1 });
+
+    for (let slot = 1; slot < 5; slot++) {
+      await seedOpenJob(workerRouteState.repo!, undefined, { slot });
+    }
+    const withFive = await runLoader();
+    expect(withFive.rows).toHaveLength(5);
+    expect({ ...counted.calls }).toEqual({ latestFor: 1, verifiedWorkerIds: 1 });
   });
 });

@@ -11,10 +11,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import WorkerLayout from "./worker";
 import WorkerJobsPage from "./worker.jobs";
 import type { RoundedDistanceKm } from "../core/distance-rounding";
-import type { Lang } from "../i18n";
-import { linkHrefsByName, linkTagsByName } from "../test/markup";
+import { t, type Lang } from "../i18n";
+import { alertTexts, linkHrefsByName, linkTagsByName } from "../test/markup";
 import type { JobSort } from "../worker/open-job-sort";
 import type { WorkerBanView } from "../worker/ban-notice";
+import type { WorkerIdentityStatus } from "../worker/identity-notice";
 
 // 与 worker.jobs.tsx loader 下发的行结构一致（timeWindow 已格式化）。
 // 第一行有评分、第二行无评分（#490 的两种展示都覆盖）；两行都是个人
@@ -118,6 +119,8 @@ function renderJobs(
     suburb: "Ōtāhuhu",
     city: "Auckland",
   },
+  /** 未核验横幅（#2520）：loader 下发的核验状态，默认已核验（不出横幅）。 */
+  identity: WorkerIdentityStatus = "verified",
 ): string {
   const Stub = createRoutesStub([
     {
@@ -147,6 +150,7 @@ function renderJobs(
             profileIncomplete,
             sort,
             ban,
+            identity,
             homeArea,
           },
         },
@@ -762,5 +766,70 @@ describe("/worker/jobs 渲染：改回常驻地址（#2577）", () => {
     expect(html).not.toContain("use-home-location");
     expect(html).not.toContain("改回常驻地址");
     expect(html).not.toContain("距离按你的当前位置估算");
+  });
+});
+
+// #2520：核验没通过的 Worker 在抢单列表顶部看到横幅（WorkerIdentityNotice，
+// loader 下发 identity 状态字符串），写明原因并链接到 /worker/identity；
+// 已核验（含重新提交待审核，loader 已归为 verified）时不渲染。两个分支
+//（有单 / 空列表）都要有。
+describe("/worker/jobs 渲染：未核验横幅（#2520）", () => {
+  const LINK_NAME = { en: t("en", "identity.banner.link"), zh: t("zh-CN", "identity.banner.link") };
+  const CASES = [
+    { status: "none", key: "identity.banner.none" },
+    { status: "pending", key: "identity.banner.pending" },
+    { status: "rejected", key: "identity.banner.rejected" },
+    { status: "expired", key: "identity.banner.expired" },
+  ] as const;
+
+  for (const lang of ["en", "zh-CN"] as const) {
+    for (const { status, key } of CASES) {
+      it(`${lang}：${status} 时横幅恰好一处，原因文案对应、链接指向 /worker/identity，列表照常渲染`, () => {
+        const html = renderJobs(ROWS, lang, false, "start", null, undefined, status);
+
+        expect(html.match(/id="identity"/g)).toHaveLength(1);
+        // 横幅是页面上唯一的 role="alert"（没 Ban、资料已填全）。
+        const alerts = alertTexts(html);
+        expect(alerts).toHaveLength(1);
+        expect(alerts[0].body).toContain(t(lang, key));
+        expect(
+          linkHrefsByName(html, lang === "en" ? LINK_NAME.en : LINK_NAME.zh),
+        ).toEqual(["/worker/identity"]);
+        expect(html.match(/href="\/worker\/jobs\/job-1"/g)).toHaveLength(1);
+      });
+    }
+  }
+
+  it("verified：先断言列表已渲染，再断言没有横幅", () => {
+    const html = renderJobs(ROWS, "en", false, "start", null, undefined, "verified");
+
+    expect(html.match(/href="\/worker\/jobs\/job-1"/g)).toHaveLength(1);
+    expect(html.match(/id="identity"/g) ?? []).toHaveLength(0);
+    expect(linkHrefsByName(html, LINK_NAME.en)).toEqual([]);
+  });
+
+  it("空列表分支也有横幅：出现在空状态之前", () => {
+    const html = renderJobs([], "en", false, "start", null, undefined, "none");
+
+    expect(html.match(/id="identity"/g)).toHaveLength(1);
+    expect(linkHrefsByName(html, LINK_NAME.en)).toEqual(["/worker/identity"]);
+    const empty = html.indexOf("No open jobs right now");
+    expect(empty).toBeGreaterThan(html.indexOf('id="identity"'));
+  });
+
+  it("同时被 Ban：Ban 提示在前、横幅紧随其后", () => {
+    const html = renderJobs(
+      ROWS,
+      "en",
+      false,
+      "start",
+      { reason: "Under investigation", expiresAt: null },
+      undefined,
+      "pending",
+    );
+
+    const ban = html.indexOf('id="ban"');
+    expect(ban).toBeGreaterThan(-1);
+    expect(html.indexOf('id="identity"')).toBeGreaterThan(ban);
   });
 });
