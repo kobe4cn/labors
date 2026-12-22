@@ -49,6 +49,9 @@ const DISPUTED_LABEL_KEY = "common.status.disputed" as const;
 // 结案节点（#2150）与 Dispute 结案徽章（#2163）共用同一个键：同一个
 // 状态全站一个文案，不另立「争议已结案」之类的近义键。
 const DISPUTE_RESOLVED_LABEL_KEY = "common.status.disputeResolved" as const;
+// No-show 节点（#2550）：文案放 worker 字典，不进 common 的状态文案——
+// 标题旁的徽章仍是 withdrawn（#2550 decided 选 A）。
+const NO_SHOW_LABEL_KEY = "worker.assignment.noShow.timelineNode" as const;
 
 /**
  * 这次 Dispute 是不是「第二次打回直接带进」的（#1174）：Core 的
@@ -188,6 +191,16 @@ export function assignmentTimeline(
   // 「已验收」之前，这两个主线节点总在数组最后两个位置。
   if (disputeResolved) {
     steps.splice(steps.length - 2, 2);
+  }
+  // No-show（#2547 判定，#2550 展示）：签到前被到期规则判定，与 abandonedAt
+  // 互斥，所以不会和放弃、打回节点同时出现；紧跟「已抢单」插一个 done
+  // 节点带判定时刻，主线其余步骤保持 upcoming（同签到前 Abandonment）。
+  if (assignment.noShowAt !== undefined) {
+    steps.splice(1, 0, {
+      label: t(lang, NO_SHOW_LABEL_KEY),
+      state: "done",
+      time: formatDateTime(assignment.noShowAt, lang),
+    });
   }
   return steps;
 }

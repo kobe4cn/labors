@@ -55,7 +55,7 @@ import {
 import { isRatingRejectedError, isRatable } from "../core/rating";
 import { beforePhotoRefsOf } from "../core/before-photos";
 import { capturedAtByRef } from "../core/photo-captured-at";
-import { abandonmentSeverity } from "../core/reliability";
+import { abandonmentSeverity, RELIABILITY_CONFIG } from "../core/reliability";
 // 过早签到（#1619）：checkInOpensAt 判放行、isCheckInTooEarlyError 收口
 // Core 的拒绝，常量与错误类都只在 check-in-rejected 一处。
 import {
@@ -514,7 +514,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 400 带同样的提示（catch 里），这条不是纯展示。
   const now = new Date();
   const checkInOpens = checkInOpensAt(job.timeWindow);
-  const canCheckIn = now.getTime() >= checkInOpens.getTime();
+  // 已判 No-show（#2550）：status 已是 withdrawn，Check-in 卡片本就不渲染，
+  // 这里兜底——noShowAt 有值时一律不能签到。
+  const canCheckIn =
+    assignment.noShowAt === undefined &&
+    now.getTime() >= checkInOpens.getTime();
   // 提交前定位核对的对比点（#1903，ADR 0017）：Check-in（送货类是取货）
   // 与完工（送货类是送达）各一个，用 #1901 的 locationCheckTarget 选点。
   // 坐标是 restricted 字段，getJob 已按 jobViewFor 裁剪——Worker 看不到
@@ -534,6 +538,16 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // 同一天只写时间、跨天带日期（写法同 timeWindowText）。
     canCheckIn,
     checkInOpensAtText: formatCheckInOpensAt(checkInOpens, now, lang),
+    // No-show 状态卡（#2550）：判定时刻在服务端格式化（水合一致）；扣分
+    // 取自 RELIABILITY_CONFIG，不写死在文案里。没判 No-show 时都为 null。
+    noShowAtText:
+      assignment.noShowAt === undefined
+        ? null
+        : formatDateTime(assignment.noShowAt, lang),
+    noShowDeduction:
+      assignment.noShowAt === undefined
+        ? null
+        : RELIABILITY_CONFIG.deductions.noShow,
     // Check-in 照片两列合并（#407）：Assignment 上没有按照片区分的
     // 定位，全部共用同一个 checkInLocation；都没有时为 []。拍摄时间
     // （#412 / #1279）按 ref 查表，避免合并列表里旧单值列排在最前导致
@@ -770,14 +784,15 @@ function checkInTooEarlyRejected(error: unknown, lang: Lang) {
  * Core 拒绝截止后签到（#2547，CheckInPastNoShowDeadlineError）：已判
  * No-show、或已过截止但规则还没跑时，单子可能仍是 grabbed——allowsIntent
  * 会放行并原样重抛成 500，所以必须在 conflictOrRethrow 之前判断。收口成
- * 与状态冲突一致的 409 { conflict: true }（#2547 decided 选 A：不加新
- * 文案，提示由 #2550 接），409 触发重新加载后页面按最新状态渲染。
+ * 409（触发重新加载，页面按最新状态渲染），用专用键而不是通用的
+ * conflict：页面显示固定提示「已超过签到截止时间，本单已判定 No-show」
+ *（#2550），不同时显示通用冲突提示。
  */
 function checkInPastNoShowDeadlineRejected(error: unknown) {
   if (!isCheckInPastNoShowDeadlineError(error)) {
     return undefined;
   }
-  return data({ conflict: true }, { status: 409 });
+  return data({ checkInPastNoShowDeadline: true }, { status: 409 });
 }
 
 /**
@@ -1526,7 +1541,7 @@ function WarrantyClaimsCard({
 }
 
 export default function WorkerAssignmentPage() {
-  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, minPhotos, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, warrantyClaims, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, approvedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, pickupMapUrl, dropoffMapUrl, cargoSize, cargoWeightKg, pickedUpAt, assignmentId, canCheckIn, checkInOpensAtText, checkInTarget, evidenceTarget } =
+  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, minPhotos, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, warrantyClaims, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, approvedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, pickupMapUrl, dropoffMapUrl, cargoSize, cargoWeightKg, pickedUpAt, assignmentId, canCheckIn, checkInOpensAtText, noShowAtText, noShowDeduction, checkInTarget, evidenceTarget } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const submit = useSubmit();
@@ -1773,6 +1788,28 @@ export default function WorkerAssignmentPage() {
       <Card>
         <Timeline items={timeline} />
       </Card>
+      {/* No-show 状态卡（#2550）：时间线之后、时间窗口之前。只显示判定
+          时间与扣分，不额外显示地址、电话、Pickup Reference（No-show 后
+          联系信息已不可见，jobIfContactVisible）。{n} 在这里替换（t 不支持
+          插值，写法同 checkInOpensAtHint）。 */}
+      {noShowAtText !== null && noShowDeduction !== null && (
+        <Card>
+          <h3 className="text-base font-semibold">
+            {t(lang, "worker.assignment.noShow.title")}
+          </h3>
+          <p className="mt-2 text-sm text-muted-foreground">
+            {t(lang, "worker.assignment.noShow.markedAtLabel")}
+            <span className="ml-2 text-foreground tabular-nums">
+              {noShowAtText}
+            </span>
+          </p>
+          <p className="mt-1 text-sm font-medium text-destructive">
+            {t(lang, "worker.assignment.noShow.deduction")
+              .split("{n}")
+              .join(String(noShowDeduction))}
+          </p>
+        </Card>
+      )}
       <Card>
         <p className="text-sm text-muted-foreground">
           {t(lang, "common.term.timeWindow")}
@@ -1869,6 +1906,13 @@ export default function WorkerAssignmentPage() {
           {t(lang, "worker.assignment.error.conflict")}
         </p>
       )}
+      {/* 截止后签到被拒（#2550）：固定提示，代替通用冲突提示。 */}
+      {actionData !== undefined &&
+        "checkInPastNoShowDeadline" in actionData && (
+          <Alert tone="destructive">
+            {t(lang, "worker.assignment.noShow.checkInPastDeadline")}
+          </Alert>
+        )}
       {actionData !== undefined && "abandonSeverityChanged" in actionData && (
         <p className="text-sm text-destructive">
           {t(lang, "worker.assignment.abandon.severityChanged")}

@@ -437,14 +437,16 @@ describe("/worker/jobs 渲染：排序切换（#1829）", () => {
     expect(html).toContain('aria-label="排序"');
   });
 
-  it("空列表：不渲染排序切换条", () => {
+  it("空列表：空状态照常渲染，排序切换条也在（#2599 review：地图入口空列表时同样要能切）", () => {
     const html = renderJobs([], "en");
 
     // 先断言空状态渲染了（否定断言不空过，#1101）。
     expect(html).toContain("No open jobs right now");
-    expect(linkHrefsByName(html, "Start time")).toEqual([]);
-    expect(linkHrefsByName(html, "Distance")).toEqual([]);
-    expect(html).not.toContain('aria-label="Sort"');
+    expect(linkHrefsByName(html, "Start time")).toEqual(["/worker/jobs"]);
+    expect(linkHrefsByName(html, "Distance")).toEqual([
+      "/worker/jobs?sort=distance",
+    ]);
+    expect(html).toContain('aria-label="Sort"');
   });
 });
 
@@ -936,6 +938,18 @@ describe("/worker/jobs 渲染：列表 / 地图切换（#2574）", () => {
     expect(frame).toMatch(
       /data-testid="job-map-attribution"[^>]*>© Toitū Te Whenua LINZ <a href="https:\/\/www\.linz\.govt\.nz\/linz-copyrights" target="_blank" rel="noopener noreferrer"[^>]*>CC BY 4\.0<\/a><\/p><\/div>/,
     );
+  });
+
+  it("地图视图 SSR：lazy 的地图本体不渲染——没有加载占位、没有半径按钮（Leaflet 只在挂载后加载，#2575）", () => {
+    const html = renderView({ view: "map", basemapKey: "k1" });
+
+    // SSR 里 mounted 是 false，地图本体根本不进树，Suspense 的 fallback
+    // 也只在客户端切 lazy 时才出现；Leaflet 在模块顶层访问 window，若
+    // SSR 求值 renderToStaticMarkup 会直接抛错（那本身就算失败）。
+    expect(html).not.toContain("Loading map");
+    expect(html).not.toContain("地图加载中");
+    expect(html).not.toContain('data-testid="job-map-canvas"');
+    expect(html).not.toContain('aria-label="Radius"');
   });
 
   it("zh-CN：切换项为「列表」「地图」，降级标题为「地图暂不可用」", () => {
