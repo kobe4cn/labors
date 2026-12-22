@@ -11969,6 +11969,125 @@ test.describe.serial("主链路", () => {
     ).toHaveAttribute("href", `/operator/disputes/${disputeAssignmentId}`);
   });
 
+  // #2522（票面 Browser check）：Worker 头像就是核验通过的那张自拍。e2e
+  // 自动写的种子核验记录 selfieRef 不是 UUID（不会显示），这里给 worker-1
+  // 追加一条带真实照片的 verified 记录。Requester 详情页：disputed 未结案的
+  // 单（窗口内）Worker 区块里有头像、图片读得回来；主单（已验收）把
+  // acceptedAt 挪到 8 天前后区块仍在、头像消失（断言完还原，不影响后面的
+  // 质保等步骤）；还没被 Grab 的单没有 Worker 区块也没有头像。Operator 的
+  // Worker 详情页和 Dispute 证据页不受 7 天窗口限制，都有头像。
+  test("Worker 头像：Requester 详情页窗口内显示、验收后第 8 天消失，Operator Worker 详情与 Dispute 证据页显示（#2522）", async () => {
+    const photos = e2ePhotoStore();
+    const idRef = await photos.put(PLACEHOLDER_JPEG_PHOTO.buffer, "image/jpeg");
+    const selfieRef = await photos.put(
+      PLACEHOLDER_JPEG_PHOTO.buffer,
+      "image/jpeg",
+    );
+    const identity = new PostgresIdentityVerificationStore(pool);
+    const recordId = crypto.randomUUID();
+    const submitted = await identity.submit({
+      id: recordId,
+      workerId: "worker-1",
+      documentType: "passport",
+      expiresOn: "2030-01-01",
+      idPhotoRef: idRef,
+      selfieRef,
+      submittedAt: new Date(),
+    });
+    expect(submitted.ok).toBe(true);
+    const reviewed = await identity.review(recordId, {
+      verified: true,
+      reviewerId: "operator-1",
+      at: new Date(),
+      legalNameEnc:
+        "v1:AAAAAAAAAAAAAAAA:BBBBBBBBBBBBBBBBBBBBBB==:U2VlZExlZ2FsTmFtZUNpcGhlcnRleHQ=",
+      idNumberEnc:
+        "v2:CCCCCCCCCCCCCCCC:DDDDDDDDDDDDDDDDDDDDDD==:U2VlZElkTnVtYmVyQ2lwaGVydGV4dA==",
+    });
+    expect(reviewed.ok).toBe(true);
+    const avatarSrc = `/photos/${selfieRef}`;
+
+    // Requester：disputed 未结案的单在窗口内，Worker 区块里有头像。
+    const page = requesterPage!;
+    const avatar = page.getByRole("img", { name: "Worker profile photo" });
+    await page.goto(`/requester/jobs/${disputeJobId}`);
+    await expect(
+      page.getByRole("heading", { level: 2, name: "This worker" }),
+    ).toBeVisible();
+    await expect(avatar).toHaveCount(1);
+    await expect(avatar).toHaveAttribute("src", avatarSrc);
+    // 头像在 Worker 区块里：与区块标题同处一个容器。
+    await expect(
+      page
+        .getByRole("heading", { level: 2, name: "This worker" })
+        .locator("..")
+        .getByRole("img", { name: "Worker profile photo" }),
+    ).toHaveCount(1);
+    await expect
+      .poll(() =>
+        avatar.evaluate((el) => (el as HTMLImageElement).naturalWidth),
+      )
+      .toBeGreaterThan(0);
+    const photoResponse = await page.request.get(avatarSrc);
+    expect(photoResponse.status()).toBe(200);
+
+    // 主单已验收：窗口内有头像；acceptedAt 挪到 8 天前后区块仍在、头像消失。
+    await page.goto(`/requester/jobs/${jobId}`);
+    await expect(
+      page.getByRole("heading", { level: 2, name: "This worker" }),
+    ).toBeVisible();
+    await expect(avatar).toHaveAttribute("src", avatarSrc);
+    const original = await pool.query<{ accepted_at: Date }>(
+      "select accepted_at from assignments where id = $1",
+      [assignmentId],
+    );
+    const acceptedAt = original.rows[0]?.accepted_at;
+    expect(acceptedAt).toBeInstanceOf(Date);
+    try {
+      await pool.query(
+        "update assignments set accepted_at = now() - interval '8 days' where id = $1",
+        [assignmentId],
+      );
+      await page.reload();
+      await expect(
+        page.getByRole("heading", { level: 2, name: "This worker" }),
+      ).toBeVisible();
+      await expect(
+        page.getByRole("button", { name: "Favorite this worker" }),
+      ).toBeVisible();
+      await expect(avatar).toHaveCount(0);
+    } finally {
+      await pool.query(
+        "update assignments set accepted_at = $2 where id = $1",
+        [assignmentId, acceptedAt],
+      );
+    }
+
+    // 还没被 Grab 的单：没有 Worker 区块，也没有头像。用 requester-1 还
+    // 开着的 no-warranty 单（#689 造的），不另发单以免改动后面列表的行数。
+    expect(noWarrantyJobId).not.toBe("");
+    await page.goto(`/requester/jobs/${noWarrantyJobId}`);
+    await expect(
+      page.getByRole("heading", { name: "E2E no-warranty job" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("heading", { level: 2, name: "This worker" }),
+    ).toHaveCount(0);
+    await expect(avatar).toHaveCount(0);
+
+    // Operator：Worker 详情页与 Dispute 证据页都有头像（alt 带 Worker 名）。
+    const operator = operatorPage!;
+    const operatorAvatar = operator.getByRole("img", {
+      name: /^Profile photo of .+/,
+    });
+    await operator.goto("/operator/workers/worker-1");
+    await expect(operatorAvatar).toHaveCount(1);
+    await expect(operatorAvatar).toHaveAttribute("src", avatarSrc);
+    await operator.goto(`/operator/disputes/${disputeAssignmentId}`);
+    await expect(operatorAvatar).toHaveCount(1);
+    await expect(operatorAvatar).toHaveAttribute("src", avatarSrc);
+  });
+
   // #1211（票面 Browser check 1–5）：Operator Dispute 证据页（只读，历史
   // 区块）。同一张 disputed 单：完工证据是重交后的（旧照片在打回的快照
   // 里）；两次打回各带打回照片与旧完工照片；Variation / Dispute 说明 /
