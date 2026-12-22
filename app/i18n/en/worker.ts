@@ -51,6 +51,11 @@ export default {
     "Distances are estimated from your home area: {area}",
   "worker.jobs.distanceNote.noHomeArea":
     "Add your home address to see estimated distances.",
+  // 「使用当前位置」（#2497，ADR 0020）：Worker 点了按钮浏览器才取定位
+  // （进页不弹授权），拿到后距离与「按距离」排序改按当前位置算；卡片
+  // 距离与说明行标注口径（distanceBasis.current，拼在距离文案后面）。
+  "worker.jobs.useCurrentLocation": "Use current location",
+  "worker.jobs.distanceBasis.current": "by current location",
   // 工单详情（#235）：「抢单」是全站唯一的 accent 按钮
   "worker.jobDetail.metaTitle": "Job details · Worko",
   "worker.jobDetail.youReceive": "You receive",

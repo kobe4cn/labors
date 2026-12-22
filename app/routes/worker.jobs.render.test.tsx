@@ -42,6 +42,8 @@ const ROWS: Array<{
   opensAt: string | null;
   /** 标题按阅读者语言的译文（#808）：没有译文时没有这个键。 */
   translatedTitle?: string;
+  /** 取货 suburb 中心点（#2453）：查不到时不写这个键（写法同路由）。 */
+  pickupCenter?: { lat: number; lng: number };
 }> = [
   {
     id: "job-1",
@@ -76,6 +78,28 @@ const ROWS: Array<{
     dropoffSuburb: null,
     dropoffCity: null,
     opensAt: null,
+  },
+  // #2497：带取货 suburb 中心点的行（「使用当前位置」用它在浏览器里现算
+  // 距离）。SSR（挂载前）不点按钮、不用中心点：距离仍是服务端值；点击
+  // 流程留给 #2446 第二张子票的 e2e（项目没有 testing-library，
+  // renderToStaticMarkup 点不了按钮）。
+  {
+    id: "job-3",
+    title: "Fence repainting",
+    status: "open",
+    priceCents: 20000,
+    timeWindowText: "14 Jan 2027, 9:00 am – 11:00 am",
+    addressSuburb: "Ponsonby",
+    addressCity: "Auckland",
+    organizationName: null,
+    requesterRating: { average: 5, count: 2 },
+    distanceKm: null,
+    pickupToDropoffKm: null,
+    isDelivery: false,
+    dropoffSuburb: null,
+    dropoffCity: null,
+    opensAt: null,
+    pickupCenter: { lat: -36.8562, lng: 174.744 },
   },
 ];
 
@@ -659,5 +683,38 @@ describe("/worker/jobs 渲染：Ban 提示（#2010）", () => {
     expect(segment).toContain(UNTIL);
     // 空状态照常渲染。
     expect(html).toContain("No open jobs right now");
+  });
+});
+
+// #2497（ADR 0020）：「使用当前位置」按钮只在挂载后渲染——SSR 输出是
+// 常驻区域版本：没有按钮（没开 JS 也照常）、没有「按当前位置」口径，进
+// 页不弹定位授权。点击流程（点按钮 → 授权 → 距离变化、重排）
+// renderToStaticMarkup 点不了，留给 #2446 第二张子票的 e2e；拿到定位后
+// 的距离与排序由纯函数 current-location-distance.test.ts 覆盖。
+describe("/worker/jobs 渲染：使用当前位置按钮（#2497）", () => {
+  it("SSR（挂载前）不渲染按钮与「按当前位置」，说明行照旧按常驻区域", () => {
+    const html = renderJobs(ROWS);
+
+    // 先断言带中心点的行渲染了（否定断言不空过，#1101）。
+    expect(html.match(/href="\/worker\/jobs\/job-3"/g)).toHaveLength(1);
+    expect(html).not.toContain("<button");
+    expect(html).not.toContain("Use current location");
+    expect(html).not.toContain("by current location");
+    // 说明行仍是常驻区域口径（有定位时才会换成「按当前位置」）。
+    expect(
+      html.match(/Distances are estimated from your home area:/g),
+    ).toHaveLength(1);
+    // 卡片照常渲染（带 pickupCenter 的行走同一条渲染路径）。
+    expect(html).toContain("Fence repainting");
+  });
+
+  it("zh-CN：SSR 同样不渲染按钮与「按当前位置」", () => {
+    const html = renderJobs(ROWS, "zh-CN");
+
+    expect(html).toContain("Fence repainting");
+    expect(html).not.toContain("<button");
+    expect(html).not.toContain("使用当前位置");
+    expect(html).not.toContain("按当前位置");
+    expect(html.match(/距离按你的常驻地址估算：/g)).toHaveLength(1);
   });
 });
