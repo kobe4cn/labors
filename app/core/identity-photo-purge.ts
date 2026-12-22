@@ -23,11 +23,13 @@ const BATCH_SIZE = 200;
 
 /**
  * 「满 12 个月」的 cutoff：now 往前 12 个 UTC 日历月。2 月 29 日回退一年
- * 落到 3 月 1 日（JS setUTCFullYear 的行为）——只会晚删、不会早删。
+ * 时前一年没有 2 月 29 日，JS setUTCFullYear 会溢出到 3 月 1 日——那会让
+ * cutoff 变晚、删除提前一天，所以溢出时退回到 2 月 28 日（只会晚删）。
  */
 export function idPhotoPurgeCutoff(now: Date): Date {
   const cutoff = new Date(now.getTime());
   cutoff.setUTCFullYear(cutoff.getUTCFullYear() - 1);
+  if (cutoff.getUTCMonth() !== now.getUTCMonth()) cutoff.setUTCDate(0);
   return cutoff;
 }
 

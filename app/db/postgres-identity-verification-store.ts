@@ -311,8 +311,18 @@ export class PostgresIdentityVerificationStore implements IdentityVerificationSt
                     MAX(v.reviewed_at),
                     (SELECT MAX(a.grabbed_at) FROM assignments a
                       WHERE a.worker_id = v.worker_id),
+                    (SELECT MAX(a.checked_in_at) FROM assignments a
+                      WHERE a.worker_id = v.worker_id),
                     (SELECT MAX(a.accepted_at) FROM assignments a
                       WHERE a.worker_id = v.worker_id),
+                    -- 有些结束不在 Assignment / Warranty 上留时间：Requester
+                    -- 取消已抢的单（withdrawn，不写 abandoned_at）、Operator
+                    -- 直接改判 guaranteed。这些动作都会在该 Job 上记账，取
+                    -- Worker 做过的 Job 的最晚账目时间兜底（同 Job 上别人的
+                    -- 账目只会让删除更晚，不会更早）。
+                    (SELECT MAX(le.at) FROM ledger_entries le
+                       WHERE le.job_id IN (SELECT a.job_id FROM assignments a
+                                             WHERE a.worker_id = v.worker_id)),
                     (SELECT MAX(a.abandoned_at) FROM assignments a
                       WHERE a.worker_id = v.worker_id),
                     (SELECT MAX((a.variations -> -1 ->> 'withdrawnAt')::timestamptz)

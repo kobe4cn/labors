@@ -12018,6 +12018,7 @@ describePg("PostgresIdentityVerificationStore（#2530）", () => {
     status: string,
     times: {
       grabbedAt?: Date;
+      checkedInAt?: Date;
       acceptedAt?: Date;
       disputedAt?: Date;
       abandonedAt?: Date;
@@ -12025,8 +12026,8 @@ describePg("PostgresIdentityVerificationStore（#2530）", () => {
   ): Promise<void> {
     await pool.query(
       `INSERT INTO assignments
-         (id, job_id, worker_id, requester_id, status, grabbed_at, accepted_at, disputed_at, abandoned_at, variations)
-       VALUES ($1, $2, $3, 'requester-1', $4, $5, $6, $7, $8, '[]'::jsonb)`,
+         (id, job_id, worker_id, requester_id, status, grabbed_at, accepted_at, disputed_at, abandoned_at, variations, checked_in_at)
+       VALUES ($1, $2, $3, 'requester-1', $4, $5, $6, $7, $8, '[]'::jsonb, $9)`,
       [
         id,
         `job-${id}`,
@@ -12036,6 +12037,7 @@ describePg("PostgresIdentityVerificationStore（#2530）", () => {
         times.acceptedAt ?? null,
         times.disputedAt ?? null,
         times.abandonedAt ?? null,
+        times.checkedInAt ?? null,
       ],
     );
   }
@@ -12138,6 +12140,77 @@ describePg("PostgresIdentityVerificationStore（#2530）", () => {
       ),
     ).toEqual(["worker-1"]);
   });
+
+  it("Check-in 时间算活动：Check-in 晚于抢单与审核时，按 checked_in_at 计", async () => {
+    await seedContractWorkers();
+    await seedVerification("iv-1", "worker-1", true, "2030-06-30");
+    await seedAssignment("a-1", "worker-1", "withdrawn", {
+      grabbedAt: new Date("2027-03-01T00:00:00.000Z"),
+      checkedInAt: new Date("2027-04-01T00:00:00.000Z"),
+    });
+    expect(
+      await store.idPhotoPurgeDueWorkerIds(new Date("2027-03-31T00:00:00.000Z"), 10),
+    ).toEqual([]);
+    expect(
+      await store.idPhotoPurgeDueWorkerIds(new Date("2027-04-01T00:00:00.000Z"), 10),
+    ).toEqual(["worker-1"]);
+  });
+
+  it("Requester 取消已抢的单（withdrawn 不写结束时间）：按该 Job 上最晚的账目时间计，不会按抢单时间早删", async () => {
+    await seedContractWorkers();
+    await seedVerification("iv-1", "worker-1", true, "2030-06-30");
+    await seedAssignment("a-1", "worker-1", "withdrawn", {
+      grabbedAt: new Date("2027-03-01T00:00:00.000Z"),
+    });
+    // 取消在 2027-06-01 记账（Call-out Fee / 退款），Assignment 上不留时间
+    await pool.query(
+      `INSERT INTO ledger_entries (id, at, from_account, to_account, amount, job_id, memo)
+       VALUES ('le-2524-cancel', $1, 'SECURED:job-a-1', 'REQUESTER:requester-1', 15000, 'job-a-1', 'Refund Secured Amount')`,
+      [new Date("2027-06-01T00:00:00.000Z")],
+    );
+    // 别的 Job 上更晚的账目不算这个 Worker 的活动
+    await pool.query(
+      `INSERT INTO ledger_entries (id, at, from_account, to_account, amount, job_id, memo)
+       VALUES ('le-2524-other', $1, 'SECURED:job-x', 'REQUESTER:requester-1', 15000, 'job-x', 'Refund Secured Amount')`,
+      [new Date("2028-01-01T00:00:00.000Z")],
+    );
+    expect(
+      await store.idPhotoPurgeDueWorkerIds(new Date("2027-05-31T00:00:00.000Z"), 10),
+    ).toEqual([]);
+    expect(
+      await store.idPhotoPurgeDueWorkerIds(new Date("2027-06-01T00:00:00.000Z"), 10),
+    ).toEqual(["worker-1"]);
+  });
+
+  it("进行中的 Assignment（grabbed、未 abandoned）不删；abandoned 后按 abandoned_at 计", async () => {
+    await seedContractWorkers();
+    await seedVerification("iv-1", "worker-1", true, "2030-06-30");
+    await seedAssignment("a-1", "worker-1", "grabbed");
+    expect(await store.idPhotoPurgeDueWorkerIds(FAR_CUTOFF, 10)).toEqual([]);
+    await pool.query(
+      `UPDATE assignments SET abandoned_at = $1 WHERE id = 'a-1'`,
+      [new Date("2027-05-01T00:00:00.000Z")],
+    );
+    expect(
+      await store.idPhotoPurgeDueWorkerIds(new Date("2027-04-30T00:00:00.000Z"), 10),
+    ).toEqual([]);
+    expect(
+      await store.idPhotoPurgeDueWorkerIds(new Date("2027-05-01T00:00:00.000Z"), 10),
+    ).toEqual(["worker-1"]);
+  });
+
+  it.each(["reassigned", "recoveryEscalated"])(
+    "Warranty Claim 处于 %s 算未结，不删",
+    async (status) => {
+      await seedContractWorkers();
+      await seedVerification("iv-1", "worker-1", true, "2030-06-30");
+      await seedAssignment("a-1", "worker-1", "accepted", {
+        acceptedAt: new Date("2026-03-01T00:00:00.000Z"),
+      });
+      await seedWarrantyClaim("wc-1", "a-1", "worker-1", status);
+      expect(await store.idPhotoPurgeDueWorkerIds(FAR_CUTOFF, 10)).toEqual([]);
+    },
+  );
 
   it("未结 Dispute 不删（没有 disputes 行与 resolved_at 为空都算未结）；结案满 12 个月后删除", async () => {
     await seedContractWorkers();
