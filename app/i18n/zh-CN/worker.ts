@@ -48,6 +48,8 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.jobs.map.radiusLabel": "半径",
   "worker.jobs.map.radiusOption": "{km} 公里",
   "worker.jobs.map.clusterLabel": "{area} 有 {count} 张单",
+  // 中文没有单复数，与 clusterLabel 同文案；英文版用单数（见 en/worker.ts）。
+  "worker.jobs.map.clusterLabelOne": "{area} 有 {count} 张单",
   "worker.jobs.map.closeCards": "关闭",
   "worker.jobs.map.loading": "地图加载中…",
   "worker.jobs.map.unplaced": "{count} 张单的区域没法标在地图上，请在列表里查看",
@@ -130,6 +132,16 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // 签到未开放时 Alert 的正文（#2425）：解释为什么现在不能拍照、签到。
   "worker.assignment.checkIn.notOpenReason":
     "签到在时间窗口开始前 1 小时开放，届时才能拍开工照片并签到。",
+  // No-show（#2550）：任务详情状态卡、时间线节点与截止后签到被拒的固定
+  // 提示。{n} 由调用方用 RELIABILITY_CONFIG 的扣分替换（t 不支持插值），
+  // 分数不写死在文案里。Check-in 按译名表译成「签到」，No-show 保留英文
+  //（GLOSSARY，同 worker.me.reliability.noShow）。
+  "worker.assignment.noShow.title": "已判定 No-show",
+  "worker.assignment.noShow.markedAtLabel": "判定时间",
+  "worker.assignment.noShow.deduction": "Reliability −{n}",
+  "worker.assignment.noShow.timelineNode": "已判定 No-show",
+  "worker.assignment.noShow.checkInPastDeadline":
+    "已超过签到截止时间，本单已判定 No-show",
   "worker.assignment.evidence.title": "提交完工凭证",
   "worker.assignment.evidence.photoLabel": "完工照片",
   // 完工最少张数的提交前提示（#2419）：{n} 由调用方按 Category 快照的

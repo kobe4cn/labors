@@ -70,6 +70,7 @@ import {
   alertTexts,
   buttonTagsByName,
   formTags,
+  headingTagsByName,
   inputTagsByName,
   linkHrefsByName,
 } from "../test/markup";
@@ -3567,7 +3568,7 @@ describe("/worker/assignments/:assignmentId action：到场签到", () => {
     }
   });
 
-  it("截止后签到：真实 Core 拒 CheckInPastNoShowDeadlineError，409（conflict）不冒 500、不回显提交值、不进日志、不推进（#2547）", async () => {
+  it("截止后签到：真实 Core 拒 CheckInPastNoShowDeadlineError，409（checkInPastNoShowDeadline）不冒 500、不回显提交值、不进日志、不推进（#2547）", async () => {
     // 窗口 2027-01-11T20:00–22:00Z、默认宽限 30 分钟：截止 20:30Z。规则
     // 还没跑（路由测试的 dueRules 为空）时单子仍是 grabbed——conflict
     // OrRethrow 会原样重抛成 500，所以路由要在它之前把固定错误收口成
@@ -3591,12 +3592,12 @@ describe("/worker/assignments/:assignmentId action：到场签到", () => {
 
       const result = (await action(
         assignmentActionArgs(assignment.id, fd, { Cookie: cookie }),
-      )) as { data: { conflict: boolean }; init: ResponseInit };
+      )) as { data: Record<string, unknown>; init: ResponseInit };
 
-      // 收口成与状态冲突一致的 409（#2547 decided 选 A，提示文案由
-      // #2550 接）；409 触发重新加载，页面按最新状态渲染。
+      // 409 触发重新加载；专用键让页面显示 No-show 固定提示（#2550），
+      // 不带通用的 conflict 键（否则两段提示同时出现）。
       expect(result.init.status).toBe(409);
-      expect(result.data.conflict).toBe(true);
+      expect(result.data).toEqual({ checkInPastNoShowDeadline: true });
       // 409 响应不回显提交值：拍摄时间的毫秒串不进响应（#49 / #40）。
       expect(JSON.stringify(result)).not.toContain(String(capturedAt));
       for (const spy of spies) {
@@ -5941,6 +5942,9 @@ function renderPage(
     warrantyClaims?: WarrantyClaimView[];
     /** #1619 签到开放判定：缺省 true（已开放，旧用例按钮可用、无提示）。 */
     canCheckIn?: boolean;
+    /** #2550 No-show 状态卡：判定时刻串与扣分；缺省 null（不渲染）。 */
+    noShowAtText?: string | null;
+    noShowDeduction?: number | null;
     /** #1619 可签到时间文本（loader 下发的展示串）；缺省 "8:00 am"。 */
     checkInOpensAtText?: string;
     /** #1903 提交前定位核对的对比点：loader 只在 Worker 看得到完整地址
@@ -6012,6 +6016,9 @@ function renderPage(
             // #1619 签到开放判定（缺省已开放，旧用例按钮可用、无提示）。
             canCheckIn: hydration.canCheckIn ?? true,
             checkInOpensAtText: hydration.checkInOpensAtText ?? "8:00 am",
+            // #2550 No-show 状态卡（缺省 null，旧用例不渲染）。
+            noShowAtText: hydration.noShowAtText ?? null,
+            noShowDeduction: hydration.noShowDeduction ?? null,
             // #1903 提交前定位核对的对比点（缺省 null，旧用例不核对）。
             checkInTarget: hydration.checkInTarget ?? null,
             evidenceTarget: hydration.evidenceTarget ?? null,
@@ -10227,5 +10234,135 @@ describe("/worker/assignments/:assignmentId 页面：返修区块（#1569）", (
       ),
     ).toBe(1);
     expect(elementCount(html, "p", "这张返修申请已经回应过了，刷新页面查看最新状态。")).toBe(0);
+  });
+});
+
+// #2550 Worker 任务详情的 No-show 展示：loader 下发判定时刻串与扣分（取自
+// RELIABILITY_CONFIG），页面渲染状态卡、不渲染 Check-in；截止后签到被拒
+//（409 checkInPastNoShowDeadline）时显示固定提示、不显示通用冲突提示。
+describe("/worker/assignments/:assignmentId：No-show 状态卡与截止后签到提示（#2550）", () => {
+  const T_NO_SHOW = new Date("2027-01-11T20:30:00Z"); // 12 Jan 2027, 9:30 am NZDT
+
+  async function seedNoShow() {
+    const { assignment } = await seedGrabbedAssignment();
+    await workerRouteState.repo!.transitionAssignment(
+      { ...assignment, status: "withdrawn", noShowAt: T_NO_SHOW },
+      preconditionOf("grabbed", assignment),
+    );
+    return assignment;
+  }
+
+  it("loader：noShowAt 有值时下发判定时刻串与扣分 40、canCheckIn 为 false，时间线有 No-show 节点", async () => {
+    const { loader, commitLogin } = await loadAssignment();
+    const { RELIABILITY_CONFIG } = await import("../core/reliability");
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const assignment = await seedNoShow();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 页面时钟拨到签到已开放（窗口 20:00Z 开始，提前 1 小时开放）：
+    // canCheckIn 为 false 只能来自 noShowAt 兜底，不是签到尚未开放。
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2027-01-11T19:30:00Z"));
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    ).finally(() => vi.useRealTimers())) as {
+      status: string;
+      canCheckIn: boolean;
+      noShowAtText: string | null;
+      noShowDeduction: number | null;
+      timeline: Array<{ label: string; state: string; time?: string }>;
+    };
+
+    expect(result.status).toBe("withdrawn");
+    expect(result.noShowAtText).toBe("12 Jan 2027, 9:30 am");
+    expect(result.noShowDeduction).toBe(RELIABILITY_CONFIG.deductions.noShow);
+    expect(result.noShowDeduction).toBe(40);
+    expect(result.canCheckIn).toBe(false);
+    expect(result.timeline[1]).toEqual({
+      label: "No-show",
+      state: "done",
+      time: "12 Jan 2027, 9:30 am",
+    });
+  });
+
+  it("loader：没判 No-show 时两个字段都是 null", async () => {
+    const { loader, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as { noShowAtText: unknown; noShowDeduction: unknown };
+
+    expect(result.noShowAtText).toBeNull();
+    expect(result.noShowDeduction).toBeNull();
+  });
+
+  it.each([
+    {
+      lang: "en" as const,
+      title: "Marked as No-show",
+      markedAt: "Marked at",
+      time: "12 Jan 2027, 9:30 am",
+      checkIn: "Check in",
+    },
+    {
+      lang: "zh-CN" as const,
+      title: "已判定 No-show",
+      markedAt: "判定时间",
+      time: "2027年1月12日 09:30",
+      checkIn: "提交签到",
+    },
+  ])("页面（$lang）：显示 No-show 状态卡（标题、判定时间、Reliability −40），没有 Check-in 按钮", async ({ lang, title, markedAt, time, checkIn }) => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "withdrawn",
+      lang,
+      // 兜底：即使 canCheckIn 误为 true，withdrawn 也不渲染 Check-in。
+      canCheckIn: false,
+      noShowAtText: time,
+      noShowDeduction: 40,
+    });
+
+    const headings = headingTagsByName(html, 3, title);
+    expect(headings).toHaveLength(1);
+    const markedAtLines = [
+      ...html.matchAll(/<p\b[^>]*>([^<]*)<span\b[^>]*>([^<]*)<\/span><\/p>/g),
+    ].filter((m) => m[1] === markedAt);
+    expect(markedAtLines).toHaveLength(1);
+    expect(markedAtLines[0]![2]).toBe(time);
+    expect(html.match(/<p\b[^>]*>Reliability −40<\/p>/g)).toHaveLength(1);
+    expect(buttonTagsByName(html, checkIn)).toHaveLength(0);
+  });
+
+  it("页面：没判 No-show 时不渲染状态卡", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, { status: "grabbed", lang: "en" });
+
+    expect(buttonTagsByName(html, "Check in")).toHaveLength(1);
+    expect(headingTagsByName(html, 3, "Marked as No-show")).toHaveLength(0);
+  });
+
+  it.each([
+    {
+      lang: "en" as const,
+      text: "The Check-in deadline has passed. This job has been marked as a No-show.",
+    },
+    {
+      lang: "zh-CN" as const,
+      text: "已超过签到截止时间，本单已判定 No-show",
+    },
+  ])("截止后签到被拒（409 checkInPastNoShowDeadline，$lang）：显示固定提示，不显示通用冲突提示", async ({ lang, text }) => {
+    const { Page } = await loadAssignment();
+    const { t } = await import("../i18n");
+    const html = renderPage(Page, {
+      status: "grabbed",
+      lang,
+      actionData: { checkInPastNoShowDeadline: true },
+    });
+
+    expect(alertTexts(html)).toEqual([{ title: "", body: text }]);
+    expect(html).not.toContain(t(lang, "worker.assignment.error.conflict"));
   });
 });
