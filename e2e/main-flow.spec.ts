@@ -9659,7 +9659,9 @@ test.describe.serial("主链路", () => {
     //    "Withdrawn"；切到中文同一张卡仍是 "No-show"，不是「已退出」。
     //    对照（放弃的单在列表仍显示 Withdrawn / 已退出）由 #631 放弃
     //    用例的既有断言覆盖。上面规则把两张挪过截止的单都判了 No-show，
-    //    这里按 href 只看其中一张卡。
+    //    这里按 href 只看其中一张卡。上一步停在中文详情页，先切回英文
+    //    打开列表。
+    await switchLang(page, "en", "/worker/assignments");
     const completedGroup = page.locator("section", {
       has: page.getByRole("heading", { name: "Completed" }),
     });
