@@ -181,6 +181,8 @@ const IV_OUTSIDER_PHONE = "+642100025153";
 const IV_ORG_ADMIN_PHONE = "+642100025154";
 // #2541 身份核验状态页的专用号：现建的 Worker，没有任何核验记录。
 const IV_STATUS_WORKER_PHONE = "+642100025410";
+// #2519 抢单身份核验门槛的专用号：现建的 Worker，从未提交核验开始。
+const IV_GRAB_WORKER_PHONE = "+642100025190";
 // #1610：从没发过码的临时号（不在 seed / 夹具里，也没有用例给它发码）。
 // 登录页验证码步骤的用例拿它提交错误验证码，action 回 no_challenge：不写
 // 库、不计尝试次数，用几次都不影响别的账号。
@@ -22051,6 +22053,166 @@ test.describe.serial("主链路", () => {
       await expect(page.locator("img")).toHaveCount(0);
     } finally {
       await context.close();
+    }
+  });
+
+  // #2519（身份核验 7/14）：手动 Grab 的身份核验门槛。现建的 Worker（rawRepo，
+  // 不带 #2518 的自动核验）依次处于未提交、待审核、已驳回：详情页都显示
+  // 「抢单前请先完成身份核验」与指向 /worker/identity 的链接，按钮禁用，
+  // 直接 POST 得 409 identityUnverified，Job 仍 open、没有 Assignment。
+  // 核验通过后同一个 Worker 在页面上点 Grab 进派单页；再写一条更新的、
+  // 已过期的通过记录，新的 Grab 又被拦，但已持有的 Assignment 照常签到、
+  // 提交凭证，派单页状态随之变化。拒绝码与四种状态的单测见
+  // app/auth/commands.test.ts、worker.jobs.$jobId 路由 / 渲染测试。
+  test("抢单身份核验门槛：未提交 / 待审核 / 已驳回被拒，通过后能抢，过期后再拦但已持有的单照常推进（#2519）", async ({
+    browser,
+  }) => {
+    const worker = await rawRepo.createUser({
+      phone: IV_GRAB_WORKER_PHONE,
+      role: "worker",
+    });
+    await repo.saveWorkerProfile({
+      userId: worker.id,
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+      equipment: [...EQUIPMENT_IDS],
+    });
+    const store = new PostgresIdentityVerificationStore(pool);
+    const submitIdentity = async (expiresOn: string) => {
+      const submitted = await store.submit({
+        id: crypto.randomUUID(),
+        workerId: worker.id,
+        documentType: "passport",
+        expiresOn,
+        idPhotoRef: `e2e-2519-id-${crypto.randomUUID()}`,
+        selfieRef: `e2e-2519-selfie-${crypto.randomUUID()}`,
+        submittedAt: new Date(),
+      });
+      if (!submitted.ok) throw new Error(`submit: ${submitted.error}`);
+      return submitted.record.id;
+    };
+    const reviewIdentity = async (id: string, verified: boolean) => {
+      const reviewed = await store.review(id, {
+        verified,
+        reviewerId: "operator-1",
+        at: new Date(),
+        ...(verified
+          ? {
+              legalNameEnc:
+                "v1:AAAAAAAAAAAAAAAA:BBBBBBBBBBBBBBBBBBBBBB==:RTJlTGVnYWxOYW1l",
+              idNumberEnc:
+                "v2:CCCCCCCCCCCCCCCC:DDDDDDDDDDDDDDDDDDDDDD==:RTJlSWROdW1iZXI=",
+            }
+          : { reason: "Photo is blurry" }),
+      });
+      if (!reviewed.ok) throw new Error(`review: ${reviewed.error}`);
+    };
+    const assignmentCount = async (jobId: string) => {
+      const { rows } = await pool.query<{ n: string }>(
+        "select count(*)::text as n from assignments where job_id = $1",
+        [jobId],
+      );
+      return Number(rows[0].n);
+    };
+
+    const job = await publishE2eJob("requester-1", "E2E identity grab gate job");
+    const laterJob = await publishE2eJob(
+      "requester-1",
+      "E2E identity grab gate later job",
+    );
+    // 新号在 Favorite / Priority Window 内只能等待：整个用例压到 0，结束还原
+    //（写法同 #2515 的身份核验照片用例）。
+    const openPhase = await repo.getOpenPhaseConfig();
+    await repo.saveOpenPhaseConfig({
+      ...openPhase,
+      favoriteMinutes: 0,
+      priorityMinutes: 0,
+    });
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const page = await context.newPage();
+      const expectBlocked = async (jobId: string, lang: "en" | "zh-CN" = "en") => {
+        const response = await page.goto(`/worker/jobs/${jobId}`);
+        expect(response?.status()).toBe(200);
+        const alert = page.getByRole("alert");
+        await expect(alert).toHaveCount(1);
+        await expect(alert).toContainText(
+          lang === "en"
+            ? "Verify your identity before you grab jobs."
+            : "抢单前请先完成身份核验。",
+        );
+        const link = alert.getByRole("link", {
+          name: lang === "en" ? "Go to identity verification" : "去身份核验",
+        });
+        await expect(link).toHaveCount(1);
+        await expect(link).toHaveAttribute("href", "/worker/identity");
+        await expect(
+          page.getByRole("button", {
+            name: lang === "en" ? "Grab this job" : "抢单",
+          }),
+        ).toBeDisabled();
+        // 绕过禁用按钮直接 POST：命令层同样拦下。
+        const posted = await page.evaluate(
+          async ({ path, price }) => {
+            const form = new FormData();
+            form.set("expectedPrice", price);
+            const res = await fetch(`${path}.data`, { method: "POST", body: form });
+            return { status: res.status, body: await res.text() };
+          },
+          { path: `/worker/jobs/${jobId}`, price: String(job.price) },
+        );
+        expect(posted.status).toBe(409);
+        expect(posted.body).toContain("identityUnverified");
+        expect((await repo.getJob(jobId))?.status).toBe("open");
+        expect(await assignmentCount(jobId)).toBe(0);
+      };
+
+      // 未提交（en 与 zh-CN）。
+      await login(page, IV_GRAB_WORKER_PHONE, `/worker/jobs/${job.id}`);
+      await expectBlocked(job.id);
+      await switchLang(page, "zh-CN", `/worker/jobs/${job.id}`);
+      await expectBlocked(job.id, "zh-CN");
+      await switchLang(page, "en", `/worker/jobs/${job.id}`);
+
+      // 待审核。
+      const pendingId = await submitIdentity("2099-12-31");
+      await expectBlocked(job.id);
+      // 已驳回。
+      await reviewIdentity(pendingId, false);
+      await expectBlocked(job.id);
+
+      // 核验通过：同一个 Worker 点 Grab 进派单页。
+      await reviewIdentity(await submitIdentity("2099-12-31"), true);
+      await page.goto(`/worker/jobs/${job.id}`);
+      await expect(page.getByRole("alert")).toHaveCount(0);
+      await page.getByRole("button", { name: "Grab this job" }).click();
+      await expect(page).toHaveURL(/\/worker\/assignments\/[^/]+$/);
+      const assignmentId = page.url().split("/").pop() as string;
+      expect((await repo.getAssignment(assignmentId))?.status).toBe("grabbed");
+
+      // 证件过期（更新的一条通过记录，有效期早于今天）：新的 Grab 被拦。
+      await reviewIdentity(await submitIdentity("2000-01-01"), true);
+      await expectBlocked(laterJob.id);
+
+      // 已持有的 Assignment 照常推进：签到 → checkedIn，提交凭证 →
+      // evidenceSubmitted，派单页状态徽章随之变化。
+      await checkIn(worker.id, assignmentId);
+      expect((await repo.getAssignment(assignmentId))?.status).toBe("checkedIn");
+      await submitEvidence(worker.id, assignmentId);
+      expect((await repo.getAssignment(assignmentId))?.status).toBe(
+        "evidenceSubmitted",
+      );
+      await page.goto(`/worker/assignments/${assignmentId}`);
+      await expect(
+        page.getByRole("heading", { level: 1, name: /E2E identity grab gate job/ }),
+      ).toContainText("Evidence submitted");
+    } finally {
+      await context.close();
+      await repo.saveOpenPhaseConfig(openPhase);
     }
   });
 });
