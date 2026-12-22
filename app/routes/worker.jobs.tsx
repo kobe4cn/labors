@@ -12,7 +12,14 @@
 //（#1829，选择记在 URL 参数里）与列表 / 地图视图切换（#2574，?view=map；
 // 地图视图见 worker/job-map-frame 与 worker/job-map-view，Leaflet 只在
 // 地图视图按需加载，#2575），筛选条、标签由后续子票补。
-import { lazy, Suspense, useEffect, useMemo, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react";
 import { Link, useLoaderData } from "react-router";
 import type { Route } from "./+types/worker.jobs";
 
@@ -349,6 +356,53 @@ export default function WorkerJobsPage() {
     />
   );
 
+  // 切换条下面的主体：地图视图 / 空列表 / 列表三选一（不用嵌套三元）。
+  let body: ReactNode;
+  if (view === "map") {
+    // 地图视图（#2575，ADR 0020）：框架降级（没配 key）与地图本体都
+    // 在这里；Leaflet 只在挂载后经上面的 lazy 动态 import 加载，SSR
+    // 与首帧渲染空框架（挂载前的占位由框架的高度给足）。弹出卡片与
+    // 列表共用同一份 located.rows、同一张卡片组件、同一套距离口径
+    //（#2447 验收 1）；中心点有当前位置用当前位置，否则用常驻区域
+    //（mapCenter 纯函数）。位置与半径都只在浏览器里，不进 URL。
+    body = (
+      <JobMapFrame lang={lang} basemapKey={basemapKey}>
+        {basemapKey !== null && mounted && (
+          <Suspense
+            fallback={
+              <p className="p-4 text-sm text-muted-foreground">
+                {t(lang, "worker.jobs.map.loading")}
+              </p>
+            }
+          >
+            <JobMapView
+              rows={located.rows}
+              basis={located.basis}
+              center={mapCenter(position, homeCenter)}
+              lang={lang}
+              basemapKey={basemapKey}
+            />
+          </Suspense>
+        )}
+      </JobMapFrame>
+    );
+  } else if (rows.length === 0) {
+    body = emptyState;
+  } else {
+    body = (
+      <ul className="flex flex-col gap-3">
+        {located.rows.map((row) => (
+          <li key={row.id}>
+            {/* 卡片本体在 worker/open-job-card：列表和地图弹出框共用
+                同一个组件、同一份行（#2447 验收 1），距离口径由 basis
+                传入（#2497）。 */}
+            <OpenJobCard row={row} lang={lang} basis={located.basis} />
+          </li>
+        ))}
+      </ul>
+    );
+  }
+
   // 外壳滚动区不是 flex/gap 容器：提示、切换条、列表包一层 gap-3，
   // 切换条和第一张卡片之间的空隙与卡片间距一致（#1829 review）。
   return (
@@ -484,46 +538,7 @@ export default function WorkerJobsPage() {
           </Link>
         ))}
       </nav>
-      {view === "map" ? (
-        // 地图视图（#2575，ADR 0020）：框架降级（没配 key）与地图本体都
-        // 在这里；Leaflet 只在挂载后经上面的 lazy 动态 import 加载，SSR
-        // 与首帧渲染空框架（挂载前的占位由框架的高度给足）。弹出卡片与
-        // 列表共用同一份 located.rows、同一张卡片组件、同一套距离口径
-        //（#2447 验收 1）；中心点有当前位置用当前位置，否则用常驻区域
-        //（mapCenter 纯函数）。位置与半径都只在浏览器里，不进 URL。
-        <JobMapFrame lang={lang} basemapKey={basemapKey}>
-          {basemapKey !== null && mounted && (
-            <Suspense
-              fallback={
-                <p className="p-4 text-sm text-muted-foreground">
-                  {t(lang, "worker.jobs.map.loading")}
-                </p>
-              }
-            >
-              <JobMapView
-                rows={located.rows}
-                basis={located.basis}
-                center={mapCenter(position, homeCenter)}
-                lang={lang}
-                basemapKey={basemapKey}
-              />
-            </Suspense>
-          )}
-        </JobMapFrame>
-      ) : rows.length === 0 ? (
-        emptyState
-      ) : (
-        <ul className="flex flex-col gap-3">
-          {located.rows.map((row) => (
-            <li key={row.id}>
-              {/* 卡片本体在 worker/open-job-card：列表和地图弹出框共用
-                  同一个组件、同一份行（#2447 验收 1），距离口径由 basis
-                  传入（#2497）。 */}
-              <OpenJobCard row={row} lang={lang} basis={located.basis} />
-            </li>
-          ))}
-        </ul>
-      )}
+      {body}
     </div>
   );
 }
