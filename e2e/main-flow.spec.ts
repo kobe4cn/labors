@@ -26,6 +26,7 @@ import { createCookie } from "react-router";
 import { PRESET_CATEGORIES, snapshotOf } from "../app/core/category";
 import { assertCents } from "../app/core/money";
 import { EQUIPMENT_IDS } from "../app/core/equipment";
+import { DEFAULT_NO_SHOW_GRACE_MINUTES } from "../app/core/no-show";
 import type { Assignment, GeoFix } from "../app/core/ports";
 import { PostgresIdentityVerificationStore } from "../app/db/postgres-identity-verification-store";
 import {
@@ -8066,9 +8067,15 @@ test.describe.serial("主链路", () => {
   // （E2E_REUSE_DB=1）下 categories 表还不会被清空。所以开场把 Plumbing
   // 重置成迁移预置值（保证初始值是 80.00），收场（finally）再恢复，不把
   // 改动漏给后面的步骤或下一次运行。
+  // #2545：预置 Category 不带 noShowGraceMinutes，saveCategory 缺省时
+  // 保留旧值，所以重置 / 恢复要显式带上默认 30。
+  const plumbingPreset = {
+    ...plumbing,
+    noShowGraceMinutes: DEFAULT_NO_SHOW_GRACE_MINUTES,
+  };
   test("Operator 编辑 Category：改 Plumbing 的 Call-out Fee，合法值保存、负数被挡", async () => {
     const page = operatorPage!;
-    await repo.saveCategory(plumbing);
+    await repo.saveCategory(plumbingPreset);
     try {
       await login(page, "+64210000005", "/operator/categories");
 
@@ -8134,8 +8141,30 @@ test.describe.serial("主链路", () => {
       await plumbingRow.getByRole("link", { name: "Edit" }).click();
       await expect(page).toHaveURL(/\/operator\/categories\/plumbing$/);
       await expect(requiredCredential).toHaveValue("plumber");
+
+      // #2545（票面 Browser check）：No-show 宽限分钟数。初始显示 30；
+      // 改成 45 保存跳回列表，再进编辑页显示 45、仓储读回 45；填 -5
+      // 保存留在编辑页、字段报错，重进编辑页仍是 45。
+      const grace = page.getByLabel("No-show grace (minutes)");
+      await expect(grace).toHaveValue("30");
+      await grace.fill("45");
+      await page.getByRole("button", { name: "Save changes" }).click();
+      await expect(page).toHaveURL(/\/operator\/categories$/);
+      await plumbingRow.getByRole("link", { name: "Edit" }).click();
+      await expect(page).toHaveURL(/\/operator\/categories\/plumbing$/);
+      await expect(grace).toHaveValue("45");
+      expect((await repo.getCategory("plumbing"))?.noShowGraceMinutes).toBe(45);
+
+      await grace.fill("-5");
+      await page.getByRole("button", { name: "Save changes" }).click();
+      await expect(page.getByText("Enter a valid value.")).toBeVisible();
+      await expect(page).toHaveURL(/\/operator\/categories\/plumbing$/);
+      await expect(grace).toHaveAttribute("aria-invalid", "true");
+      await page.goto("/operator/categories/plumbing");
+      await expect(grace).toHaveValue("45");
+      expect((await repo.getCategory("plumbing"))?.noShowGraceMinutes).toBe(45);
     } finally {
-      await repo.saveCategory(plumbing);
+      await repo.saveCategory(plumbingPreset);
     }
   });
 
