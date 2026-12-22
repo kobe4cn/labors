@@ -30,6 +30,7 @@ import {
 import { isPlausibleUserId } from "../core/ids";
 import { isProduction } from "../env.server";
 import { parseNzBankAccount } from "./bank-account";
+import { BANK_ACCOUNT_CIPHERTEXT_PATTERN } from "./bank-account-ciphertext";
 import {
   decodeBase64,
   resolveBankAccountKeys,
@@ -71,9 +72,9 @@ export function readBankAccountKeys(): BankAccountKeys {
 
 // ---- 加解密 ------------------------------------------------------------
 
-/** `v<版本>:<iv>:<tag>:<密文>`：iv 12 字节正好 16 个 base64 字符，tag 16 字节是 22 个字符加 `==`。 */
-const CIPHERTEXT_PATTERN =
-  /^v([1-9][0-9]*):([A-Za-z0-9+/]{16}):([A-Za-z0-9+/]{22}==):([A-Za-z0-9+/]+={0,2})$/;
+// 密文格式判定（BANK_ACCOUNT_CIPHERTEXT_PATTERN）在同目录的
+// bank-account-ciphertext.ts：core 的 missingCiphertextOf 复用同一份，
+// 那个模块不能 import 带 .server 的本文件。
 
 interface ParsedCiphertext {
   version: number;
@@ -85,7 +86,7 @@ interface ParsedCiphertext {
 /** 严格解析密文；格式不对（含非字符串）返回 undefined。 */
 function parseCiphertext(ciphertext: unknown): ParsedCiphertext | undefined {
   if (typeof ciphertext !== "string") return undefined;
-  const match = CIPHERTEXT_PATTERN.exec(ciphertext);
+  const match = BANK_ACCOUNT_CIPHERTEXT_PATTERN.exec(ciphertext);
   if (!match) return undefined;
   const [, versionText, ivText, tagText, dataText] = match;
   const version = Number(versionText);

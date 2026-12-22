@@ -97,7 +97,11 @@ import {
   type DisputeVerdictRejection,
 } from "../core/dispute";
 import { disputeStoreContract } from "../core/dispute-contract";
-import { identityVerificationStoreContract } from "../core/identity-verification-contract";
+import {
+  ID_NUMBER_ENC,
+  identityVerificationStoreContract,
+  LEGAL_NAME_ENC,
+} from "../core/identity-verification-contract";
 import { workerBanContract } from "../core/worker-ban-contract";
 import {
   activeBanFromEvents,
@@ -11841,10 +11845,11 @@ describePg("PostgresDisputeStore（#423）", () => {
   });
 });
 
-// 身份核验存储（#2530，父票 #2513）：PG 契约接在唯一允许连测试库的
-// 本文件里（#129 守卫），InMemory 同一套用例在
-// identity-verification-contract.ts；直接对库插入的两条用例验证
-// 部分唯一索引与 verified 必须带密文的 CHECK 兜底。
+// 身份核验存储（#2530 写入与读取、#2531 状态推导与按 ref / 批量查询，
+// 父票 #2513）：PG 契约接在唯一允许连测试库的本文件里（#129 守卫），
+// InMemory 同一套用例在 identity-verification-contract.ts；直接对库
+// 插入的两条用例验证部分唯一索引与 verified 必须带密文的 CHECK 兜底，
+// verifiedWorkerIds 的查库次数用例验证批量查询只发一条 SQL。
 describePg("PostgresIdentityVerificationStore（#2530）", () => {
   let pool: Pool;
   let store: PostgresIdentityVerificationStore;
@@ -11863,13 +11868,42 @@ describePg("PostgresIdentityVerificationStore（#2530）", () => {
     await pool.end();
   });
 
-  /** 契约用例的 worker 有 users 外键，先插两行 Worker 用户。 */
+  /** 契约用例的 worker 有 users 外键，先插三行 Worker 用户。 */
   async function seedContractWorkers() {
     await pool.query(
       `INSERT INTO users (id, phone, role, created_at) VALUES
          ('worker-1', '+6421000001', 'worker', now()),
-         ('worker-2', '+6421000002', 'worker', now())`,
+         ('worker-2', '+6421000002', 'worker', now()),
+         ('worker-3', '+6421000003', 'worker', now())`,
     );
+  }
+
+  /** 提交一条核验记录，verified 时通过审核（写两项假密文）。 */
+  async function seedVerification(
+    id: string,
+    workerId: string,
+    verified: boolean,
+    expiresOn: string,
+  ): Promise<void> {
+    const submitted = await store.submit({
+      id,
+      workerId,
+      documentType: "nz_driver_licence",
+      expiresOn,
+      idPhotoRef: `identity/id-photo-${id}.jpg`,
+      selfieRef: `identity/selfie-${id}.jpg`,
+      submittedAt: new Date("2026-12-11T08:00:00.000Z"),
+    });
+    if (!submitted.ok) throw new Error("submit 应该成功");
+    if (!verified) return;
+    const reviewed = await store.review(id, {
+      verified: true,
+      reviewerId: "operator-1",
+      at: new Date("2026-12-11T09:00:00.000Z"),
+      legalNameEnc: LEGAL_NAME_ENC,
+      idNumberEnc: ID_NUMBER_ENC,
+    });
+    if (!reviewed.ok) throw new Error("review 应该成功");
   }
 
   identityVerificationStoreContract("PostgresIdentityVerificationStore", async () => ({
@@ -11934,6 +11968,38 @@ describePg("PostgresIdentityVerificationStore（#2530）", () => {
          VALUES ('iv-3', 'worker-1', 'passport', '2027-01-31', 'p.jpg', 's.jpg', 'verified', now())`,
       ),
     ).rejects.toMatchObject({ code: "23514" });
+  });
+
+  it("verifiedWorkerIds 查库次数是常数：传 1 个和 3 个 id 都只发一条 SQL，空数组不发", async () => {
+    await seedContractWorkers();
+    // worker-1 通过且有效期在「今天」之后；worker-2 已通过但昨天过期；
+    // worker-3 待审核——期望结果只有 worker-1。
+    const TODAY = "2027-01-15";
+    await seedVerification("iv-1", "worker-1", true, "2027-06-30");
+    await seedVerification("iv-2", "worker-2", true, "2027-01-14");
+    await seedVerification("iv-3", "worker-3", false, "2027-06-30");
+    const query = vi.spyOn(pool, "query");
+    try {
+      const one = await store.verifiedWorkerIds(["worker-1"], TODAY);
+      expect(one).toEqual(new Set(["worker-1"]));
+      expect(query).toHaveBeenCalledTimes(1);
+      query.mockClear();
+      const three = await store.verifiedWorkerIds(
+        ["worker-1", "worker-2", "worker-3", "worker-missing"],
+        TODAY,
+      );
+      expect(three).toEqual(new Set(["worker-1"]));
+      // 一条 WHERE worker_id IN (...) AND status='verified' AND expires_on >= today
+      // 查询拿全部，不随传入 id 数量增长（#1101）。
+      expect(query).toHaveBeenCalledTimes(1);
+      query.mockClear();
+      const empty = await store.verifiedWorkerIds([], TODAY);
+      expect(empty.size).toBe(0);
+      // 空数组直接返回空集，不发 SQL。
+      expect(query).toHaveBeenCalledTimes(0);
+    } finally {
+      query.mockRestore();
+    }
   });
 });
 

@@ -50,6 +50,7 @@ import {
   parseNzBankAccount,
   MAX_BANK_INPUT_ECHO_LENGTH,
 } from "../worker/bank-account";
+import { isBankAccountCiphertextShape } from "../worker/bank-account-ciphertext";
 import { isRegisteredNzBankBranch } from "../worker/nz-bank-branches";
 import { parseFreeText, parseStrictText } from "../form-text";
 import {
@@ -178,6 +179,18 @@ describe("isValidPhotoRef × 恶意输入用例集", () => {
   // 必须先过 typeof 关卡再跑正则。
   it.each(nonStrings)("$label：一律返回 false，不抛错", ({ value }) => {
     expect(isValidPhotoRef(value)).toBe(false);
+  });
+});
+
+describe("isBankAccountCiphertextShape × 恶意输入用例集", () => {
+  // 银行账号密文形状（#2531）：core 的 missingCiphertextOf 靠它挡明文，
+  // 每个 base64 段的长度与字符集都写死在正则里，恶意输入一律 false。
+  it.each(allMaliciousStrings)("$label：一律返回 false", ({ value }) => {
+    expect(isBankAccountCiphertextShape(value)).toBe(false);
+  });
+
+  it.each(nonStrings)("$label：一律返回 false，不抛错", ({ value }) => {
+    expect(isBankAccountCiphertextShape(value)).toBe(false);
   });
 });
 

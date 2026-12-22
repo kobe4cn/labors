@@ -1,8 +1,157 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  identityStatusOf,
+  InMemoryIdentityVerificationStore,
+  type IdentityVerification,
+} from "./identity-verification";
 import { identityVerificationStoreContract } from "./identity-verification-contract";
-import { InMemoryIdentityVerificationStore } from "./identity-verification";
 
 // 每条用例 make() 一个全新实例：内存状态互不串（PG 侧由 reset 清表）。
 identityVerificationStoreContract("InMemoryIdentityVerificationStore", async () => {
   const store = new InMemoryIdentityVerificationStore();
   return { store, reset: async () => {} };
+});
+
+/** 状态推导纯函数（#2531）：直接构造记录数组，seq 决定记录新旧。 */
+describe("identityStatusOf", () => {
+  // 写死的「今天」：过期判定是 expiresOn < today（字符串比较，YYYY-MM-DD）。
+  const TODAY = "2027-01-15";
+
+  /** 推导用记录：只填推导需要的字段，其余字段不影响结论。 */
+  function recordFor(
+    overrides: Partial<IdentityVerification> & { seq: number },
+  ): IdentityVerification {
+    return {
+      id: `iv-${overrides.seq}`,
+      workerId: "worker-1",
+      documentType: "nz_driver_licence",
+      expiresOn: "2027-06-30",
+      idPhotoRef: `identity/id-photo-${overrides.seq}.jpg`,
+      selfieRef: `identity/selfie-${overrides.seq}.jpg`,
+      status: "pending",
+      submittedAt: new Date("2026-12-11T08:00:00.000Z"),
+      ...overrides,
+    };
+  }
+
+  it("没有记录：none，不带头像", () => {
+    expect(identityStatusOf([], TODAY)).toEqual({ status: "none" });
+  });
+
+  it("待审核：最新一条 pending", () => {
+    expect(identityStatusOf([recordFor({ seq: 1 })], TODAY)).toEqual({
+      status: "pending",
+    });
+  });
+
+  it("已通过：verified 且未过期，头像取这条记录的自拍", () => {
+    expect(identityStatusOf([recordFor({ seq: 1, status: "verified" })], TODAY)).toEqual({
+      status: "verified",
+      avatarRef: "identity/selfie-1.jpg",
+    });
+  });
+
+  it("已驳回：最新一条 rejected 且没有通过记录，不带头像", () => {
+    expect(identityStatusOf([recordFor({ seq: 1, status: "rejected" })], TODAY)).toEqual({
+      status: "rejected",
+    });
+  });
+
+  it("已过期：最新一条 verified 但有效期是昨天（expiresOn < today）", () => {
+    const summary = identityStatusOf(
+      [recordFor({ seq: 1, status: "verified", expiresOn: "2027-01-14" })],
+      TODAY,
+    );
+    expect(summary.status).toBe("expired");
+    // 头像只要有一条 verified 记录（含已过期的）就带。
+    expect(summary.avatarRef).toBe("identity/selfie-1.jpg");
+  });
+
+  it("有效期当天仍算通过（expiresOn === today）", () => {
+    expect(
+      identityStatusOf(
+        [recordFor({ seq: 1, status: "verified", expiresOn: "2027-01-15" })],
+        TODAY,
+      ),
+    ).toEqual({ status: "verified", avatarRef: "identity/selfie-1.jpg" });
+  });
+
+  it("通过后重新提交待审核仍算通过，并带 pendingResubmission", () => {
+    const summary = identityStatusOf(
+      [
+        recordFor({ seq: 1, status: "verified" }),
+        recordFor({ seq: 2, status: "pending" }),
+      ],
+      TODAY,
+    );
+    expect(summary).toEqual({
+      status: "verified",
+      avatarRef: "identity/selfie-1.jpg",
+      pendingResubmission: true,
+    });
+  });
+
+  it("重新提交被驳回仍保留旧的通过（不带 pendingResubmission）", () => {
+    const summary = identityStatusOf(
+      [
+        recordFor({ seq: 1, status: "verified" }),
+        recordFor({ seq: 2, status: "rejected" }),
+      ],
+      TODAY,
+    );
+    expect(summary).toEqual({
+      status: "verified",
+      avatarRef: "identity/selfie-1.jpg",
+    });
+  });
+
+  it("当前头像取最新一条 verified 记录的 selfieRef（多条 verified）", () => {
+    const summary = identityStatusOf(
+      [
+        recordFor({ seq: 1, status: "verified", expiresOn: "2027-01-14" }),
+        recordFor({ seq: 2, status: "verified" }),
+      ],
+      TODAY,
+    );
+    expect(summary).toEqual({ status: "verified", avatarRef: "identity/selfie-2.jpg" });
+  });
+
+  it("记录不按 seq 排序也能推导：数组顺序不影响结论", () => {
+    const summary = identityStatusOf(
+      [
+        recordFor({ seq: 2, status: "pending" }),
+        recordFor({ seq: 1, status: "verified" }),
+      ],
+      TODAY,
+    );
+    expect(summary).toEqual({
+      status: "verified",
+      avatarRef: "identity/selfie-1.jpg",
+      pendingResubmission: true,
+    });
+  });
+
+  it("旧的通过已过期、重新提交待审核：状态回到 pending，头像仍是旧自拍", () => {
+    const summary = identityStatusOf(
+      [
+        recordFor({ seq: 1, status: "verified", expiresOn: "2027-01-14" }),
+        recordFor({ seq: 2 }),
+      ],
+      TODAY,
+    );
+    expect(summary).toEqual({ status: "pending", avatarRef: "identity/selfie-1.jpg" });
+  });
+
+  it("拒绝记录在有效通过之后不影响头像：头像仍取最新 verified", () => {
+    const summary = identityStatusOf(
+      [
+        recordFor({ seq: 1, status: "verified" }),
+        recordFor({ seq: 2, status: "rejected" }),
+        recordFor({ seq: 3, status: "verified" }),
+      ],
+      TODAY,
+    );
+    expect(summary).toEqual({ status: "verified", avatarRef: "identity/selfie-3.jpg" });
+  });
 });
