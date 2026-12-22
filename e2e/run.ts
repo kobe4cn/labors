@@ -512,6 +512,11 @@ async function main(): Promise<number> {
       // 密钥都拒绝启动。显式给一把合法的测试密钥，跑 e2e 的 shell 里导出的
       // 值混不进来。
       BANK_ACCOUNT_ENCRYPTION_KEYS: PRODUCTION_BANK_ACCOUNT_KEYS,
+      // 抢单页地图底图 key（#2575 review）：固定给一个假值，门槛和 CI 跑
+      // e2e 时地图视图走 Leaflet 分支（聚合点、弹出卡片、半径断言真的跑
+      // 到），不再因没配 key 落到降级提示。显式给值后 readBasemapKey 不读
+      // 本地 .env。瓦片请求由用到地图的 spec 用 page.route 挡掉，不连外网。
+      LINZ_BASEMAPS_API_KEY: "e2e-test-key",
     };
     server = await ProdServer.start("labors-e2e", port, serverEnv);
     console.log(`生产服务就绪：${appOrigin}`);

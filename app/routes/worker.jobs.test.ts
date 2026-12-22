@@ -1533,7 +1533,8 @@ describe("/worker/jobs loader：未核验横幅的核验状态（#2520）", () =
 
 // #2574：loader 下发视图（只有精确的 ?view=map 是地图，非法值的全类别
 // 由 app/worker/job-view.test.ts 覆盖）与底图 key（trim 后的值，没配为
-// null）。env 一律显式 stub 成字符串：undefined 时 readBasemapKey 会去读
+// null；#2575 起只在 ?view=map 时下发——列表视图用不到底图，key 不出
+// 页面）。env 一律显式 stub 成字符串：undefined 时 readBasemapKey 会去读
 // 工作目录的 .env，测试不能受宿主文件影响。
 describe("/worker/jobs loader：视图与底图 key（#2574）", () => {
   afterEach(() => {
@@ -1566,18 +1567,19 @@ describe("/worker/jobs loader：视图与底图 key（#2574）", () => {
     expect(result.basemapKey).toBeNull();
   });
 
-  it("配了 \"  k1  \"：basemapKey 为 trim 后的 \"k1\"", async () => {
+  it("配了 \"  k1  \" 但没带 ?view=map：basemapKey 不下发（只在地图视图下发，#2575 review）", async () => {
     vi.stubEnv("LINZ_BASEMAPS_API_KEY", "  k1  ");
     const result = await loadAs("");
 
-    expect(result.basemapKey).toBe("k1");
+    expect(result.basemapKey).toBeNull();
   });
 
-  it("?view=map：view 为 map，sort 不受影响", async () => {
-    vi.stubEnv("LINZ_BASEMAPS_API_KEY", "k1");
+  it("?view=map：view 为 map，basemapKey 为 trim 后的 key，sort 不受影响", async () => {
+    vi.stubEnv("LINZ_BASEMAPS_API_KEY", "  k1  ");
     const result = await loadAs("?sort=distance&view=map");
 
     expect(result.view).toBe("map");
+    expect(result.basemapKey).toBe("k1");
     expect(result.sort).toBe("distance");
   });
 

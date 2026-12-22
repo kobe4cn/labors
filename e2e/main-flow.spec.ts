@@ -6225,13 +6225,18 @@ test.describe.serial("主链路", () => {
   // 列表 / 地图切换（#2574）：默认列表高亮、URL 不带 view；点「Map」进
   // ?view=map、卡片列表不渲染；刷新不丢；切排序保留 view、切视图保留
   // sort；点「List」回默认地址、卡片回来；zh-CN 下切换项是「列表」「地
-  // 图」。e2e 服务没配 LINZ_BASEMAPS_API_KEY 时是「Map unavailable」降级
-  // 提示、没有地图容器；本地 .env 配了 key 时（readBasemapKey 会读 .env）
-  // 改断言地图容器里恰好一个指向 LINZ 署名页的「CC BY 4.0」链接。至少
-  // 要有一张单，空列表不显示切换条。
+  // 图」。e2e/run.ts 固定给 e2e 服务配了 LINZ_BASEMAPS_API_KEY（#2575），
+  // 所以这里实际走地图容器分支：断言容器里恰好一个指向 LINZ 署名页的
+  // 「CC BY 4.0」链接。没配 key 的「Map unavailable」降级分支在 e2e 里
+  // 不再走到，降级提示由 app/routes/worker.jobs.render.test.tsx 覆盖。本用
+  // 例用一张单（空列表也显示切换条，#2575 起）。
   test("worker-1 可抢列表：列表 / 地图切换，URL 记住视图并与排序互相保留（#2574）", async () => {
     const job = await publishE2eJob("requester-1", "E2E map view toggle job");
     const page = workerPage!;
+    // run.ts 固定配了假底图 key，点「Map」会请求 LINZ 瓦片：一律挡掉，
+    // 不连外网（#2614 代理验收）。
+    const blockTiles = (route: { abort(): Promise<void> }) => route.abort();
+    await page.route("https://basemaps.linz.govt.nz/**", blockTiles);
     const card = page.locator(`ul a[href="/worker/jobs/${job.id}"]`);
     const viewNav = page.getByRole("navigation", { name: "View", exact: true });
     const listLink = viewNav.getByRole("link", { name: "List", exact: true });
@@ -6312,7 +6317,267 @@ test.describe.serial("主链路", () => {
       ).toHaveAttribute("href", "/worker/jobs?view=map");
     } finally {
       await switchLang(page, "en", "/worker/jobs");
+      await page.unroute("https://basemaps.linz.govt.nz/**", blockTiles);
       await cancelE2eJob("requester-1", job.id);
+    }
+  });
+
+  // 地图本体（#2575 Browser check）：列表视图和其他页面不加载 leaflet，
+  // 切到地图后才加载。e2e/run.ts 固定给 e2e 服务配了假 key
+  // LINZ_BASEMAPS_API_KEY=e2e-test-key（门槛和 CI 都走地图分支，不读
+  // .env），瓦片请求在本用例里用 page.route 挡掉、不连外网。接着断言：
+  // Leaflet 容器、Mount Wellington 聚合点的数字等于
+  // 列表里该区域的单数、点开后弹出框里的卡片与列表同一份距离文案、半径
+  // 按钮切换选中态、点弹出卡片进详情能看到抢单按钮。
+  test("worker-1 可抢列表：地图按需加载 Leaflet、suburb 聚合点与弹出卡片（#2575）", async () => {
+    const jobA = await publishE2eJob("requester-1", "E2E map cluster job A");
+    const jobB = await publishE2eJob("requester-1", "E2E map cluster job B");
+    let jobC: { id: string } | null = null;
+    const page = workerPage!;
+    const originalViewport = page.viewportSize();
+    const leafletRequests: string[] = [];
+    const onRequest = (request: { url(): string }) => {
+      if (/leaflet|job-map-view/i.test(request.url())) {
+        leafletRequests.push(request.url());
+      }
+    };
+    page.on("request", onRequest);
+    // 底图瓦片（LINZ）一律挡掉：假 key 拿不到瓦片，也不依赖外网。
+    const blockTiles = (route: { abort(): Promise<void> }) => route.abort();
+    await page.route("https://basemaps.linz.govt.nz/**", blockTiles);
+    try {
+      // 其他页面与列表视图：不请求含 leaflet 的 chunk。
+      await page.goto("/worker/me");
+      // 顶栏和正文各有一个「My settings」标题，等正文那个出现。
+      await expect(
+        page.getByRole("heading", { name: "My settings", exact: true }).last(),
+      ).toBeVisible();
+      await clickNav(page, /^Worker main navigation$/, /^Jobs$/);
+      await expect(page).toHaveURL(/\/worker\/jobs$/);
+      const cardA = page.locator(`ul a[href="/worker/jobs/${jobA.id}"]`);
+      const cardB = page.locator(`ul a[href="/worker/jobs/${jobB.id}"]`);
+      await expect(cardA).toHaveCount(1);
+      await expect(cardB).toHaveCount(1);
+      await page.waitForLoadState("networkidle");
+      expect(leafletRequests).toEqual([]);
+
+      // 列表里的距离文案与 Mount Wellington 取货单数（弹出框要对得上）。
+      const distanceA = await cardA.getByTestId("job-distance").innerText();
+      const distanceB = await cardB.getByTestId("job-distance").innerText();
+      const mwCount = await page
+        .locator("ul a[href^='/worker/jobs/']")
+        .filter({ hasText: "Mount Wellington, Auckland" })
+        .count();
+      expect(mwCount).toBeGreaterThanOrEqual(2);
+
+      const viewNav = page.getByRole("navigation", { name: "View", exact: true });
+      await viewNav.getByRole("link", { name: "Map", exact: true }).click();
+      await expect(page).toHaveURL(/\/worker\/jobs\?view=map$/);
+      const frame = page.getByTestId("job-map");
+      await expect(page.getByTestId("job-map-unavailable")).toHaveCount(0);
+
+      // 切到地图后才加载 Leaflet，容器与署名出现。
+      await expect(frame.locator(".leaflet-container")).toBeVisible();
+      // 生产构建里 Leaflet 打进懒加载的 job-map-view-*.js / .css（chunk
+      // 名不含 leaflet），dev 下是 node_modules/.vite/deps/leaflet.js——
+      // 两种都算「切到地图后才加载」。
+      expect(leafletRequests.length).toBeGreaterThan(0);
+      await expect(page.getByTestId("job-map-attribution")).toContainText(
+        "CC BY 4.0",
+      );
+
+      // Mount Wellington 聚合点：数字等于列表里该区域的单数。
+      const cluster = frame.getByRole("img", {
+        name: `${mwCount} jobs in Mount Wellington, Auckland`,
+        exact: true,
+      });
+      await expect(cluster).toHaveText(String(mwCount));
+      // 地图下半截在首屏外时（390×844、页面在顶部），第一次点聚合点就要
+      // 弹出：Leaflet 按下时给地图容器 focus，不能让外壳滚动区跟着滚走、
+      // 让 click 落空（#2575 浏览器验收问题 2）。不先 scrollIntoView。
+      await page.setViewportSize({ width: 390, height: 844 });
+      // 等抢单列表 SSE 连上（后面要靠推送刷新验证地图视野不跳回）。
+      await Promise.all([
+        page.waitForResponse(
+          (response) =>
+            new URL(response.url()).pathname === "/worker/job-list-events",
+        ),
+        page.reload(),
+      ]);
+      await expect(cluster).toHaveText(String(mwCount));
+      const frameBox = await frame.boundingBox();
+      expect(frameBox).not.toBeNull();
+      expect(frameBox!.y + frameBox!.height).toBeGreaterThan(844);
+      await cluster.click();
+      const popup = frame.locator(".leaflet-popup-content");
+      await expect(popup.locator("a[href^='/worker/jobs/']")).toHaveCount(
+        mwCount,
+      );
+      // 弹出框按渲染后的卡片排版（#2575 浏览器验收问题 1：曾按空内容算成
+      // 约 97px 宽、卡片被裁切）：宽度足够放下卡片，且不超出 390px 屏幕。
+      // 弹出后 Leaflet 还会按新尺寸重排、autoPan 平移地图，位置要等它停
+      // 下来再量（web-first 轮询，不用固定延时）。
+      const popupBox = async () => {
+        const box = await frame.locator(".leaflet-popup").boundingBox();
+        return box === null
+          ? null
+          : { x: Math.round(box.x), right: Math.round(box.x + box.width), width: box.width };
+      };
+      // 缩放控件「+ / −」（z-index 800）不能压在弹出框上（#2575 review：
+      // 390px 下曾挡住标题开头的数字）：两者的 boundingBox 不相交。
+      const zoomOverlapsPopup = async () => {
+        const zoom = await frame.locator(".leaflet-control-zoom").boundingBox();
+        const pop = await frame.locator(".leaflet-popup").boundingBox();
+        if (zoom === null || pop === null) {
+          return true;
+        }
+        return (
+          zoom.x < pop.x + pop.width &&
+          pop.x < zoom.x + zoom.width &&
+          zoom.y < pop.y + pop.height &&
+          pop.y < zoom.y + zoom.height
+        );
+      };
+      await expect
+        .poll(async () => {
+          const box = await popupBox();
+          return (
+            box !== null &&
+            box.width >= 240 &&
+            box.x >= 0 &&
+            box.right <= 390 &&
+            !(await zoomOverlapsPopup())
+          );
+        }, { message: "弹出框宽度 ≥240、整个落在 390px 屏幕内且不被缩放控件压住", timeout: 5000 })
+        .toBe(true);
+      const popupA = popup.locator(`a[href="/worker/jobs/${jobA.id}"]`);
+      const popupB = popup.locator(`a[href="/worker/jobs/${jobB.id}"]`);
+      await expect(popupA.getByTestId("job-distance")).toHaveText(distanceA);
+      await expect(popupB.getByTestId("job-distance")).toHaveText(distanceB);
+      await expect(popupA.getByTestId("job-price")).toBeVisible();
+
+      // 半径按钮：点 10 km / 50 km 各自变成选中态。弹出框开着时切半径
+      // 先关掉弹出框（#2575 review：fitBounds 改了缩放，开着的弹出框顶部
+      // 会滑到画布上沿外被裁掉）——进循环前弹出框是开着的。
+      // 缩放级别读当前瓦片层（z-index 等于 maxZoom 18 的那层）瓦片地址里
+      // 的 z；瓦片请求虽被挡掉，img 的 src 仍在。
+      const tileZoom = () =>
+        frame.locator(".leaflet-tile-container").evaluateAll((levels) => {
+          const current = levels.find(
+            (level) => (level as HTMLElement).style.zIndex === "18",
+          );
+          const src = current?.querySelector("img")?.getAttribute("src") ?? "";
+          const match = /WebMercatorQuad\/(\d+)\//.exec(src);
+          return match === null ? null : Number(match[1]);
+        });
+      // 等缩放动画停下再读：Leaflet 动画期间给 map pane 挂
+      // .leaflet-zoom-anim、结束时摘掉；读到的值收窄成 number。
+      const zoomAnim = frame.locator(".leaflet-zoom-anim");
+      const settledZoom = async (): Promise<number> => {
+        await expect(zoomAnim).toHaveCount(0);
+        await expect.poll(tileZoom).not.toBeNull();
+        const zoom = await tileZoom();
+        if (zoom === null) {
+          throw new Error("读不到当前瓦片层的缩放级别");
+        }
+        return zoom;
+      };
+      const radius = frame.getByRole("group", { name: "Radius", exact: true });
+      await expect(frame.locator(".leaflet-popup")).toHaveCount(1);
+      // 半径 fitBounds 的缩放动画在下一帧才开始：先等缩放级别朝预期方向
+      // 变了（10 km 放大、50 km 缩小），再等动画停下，不读到上一档的旧值。
+      let zoomPrev = await settledZoom();
+      for (const km of [10, 50]) {
+        const button = radius.getByRole("button", {
+          name: `${km} km`,
+          exact: true,
+        });
+        await button.click();
+        await expect(frame.locator(".leaflet-popup")).toHaveCount(0);
+        await expect(button).toHaveAttribute("aria-pressed", "true");
+        await expect(
+          radius.locator("button[aria-pressed='true']"),
+        ).toHaveCount(1);
+        const prev = zoomPrev;
+        if (km === 10) {
+          await expect.poll(tileZoom).toBeGreaterThan(prev);
+        } else {
+          await expect.poll(tileZoom).toBeLessThan(prev);
+        }
+        zoomPrev = await settledZoom();
+      }
+
+      // 键盘打开聚合点（#2614 代理验收：Leaflet 图钉有 role=button 和
+      // tabindex，但 Enter 只派发 keypress、不转 click）：聚焦图钉按 Enter
+      // 弹出同一组卡片，再点卡片里的「Close」关掉。
+      // has 里的定位器相对图钉本身求值，不能带外层 frame 前缀。
+      const clusterButton = frame.locator(".leaflet-marker-icon").filter({
+        has: page.getByRole("img", {
+          name: `${mwCount} jobs in Mount Wellington, Auckland`,
+          exact: true,
+        }),
+      });
+      await expect(clusterButton).toHaveAttribute("role", "button");
+      await clusterButton.focus();
+      await page.keyboard.press("Enter");
+      await expect(popup.locator("a[href^='/worker/jobs/']")).toHaveCount(
+        mwCount,
+      );
+      await frame
+        .locator(".leaflet-popup")
+        .getByRole("button", { name: "Close", exact: true })
+        .click();
+      await expect(frame.locator(".leaflet-popup")).toHaveCount(0);
+
+      // 推送刷新不改用户调过的视野（#2575 review）：点「+」放大一级，
+      // 别人发布一张新单触发 useJobListLive 重新加载后，缩放级别不变
+      //（曾因 homeCenter 新对象让半径圈 effect 重跑 fitBounds、跳回初始
+      // 视野）。
+      const zoomBefore = await settledZoom();
+      await frame.locator(".leaflet-control-zoom-in").click();
+      await expect.poll(tileZoom).toBe(zoomBefore + 1);
+      jobC = await publishE2eJob("requester-1", "E2E map cluster job C");
+      const clusterAfter = frame.getByRole("img", {
+        name: `${mwCount + 1} jobs in Mount Wellington, Auckland`,
+        exact: true,
+      });
+      await expect(clusterAfter).toHaveText(String(mwCount + 1), {
+        timeout: 10_000,
+      });
+      // 刷新后各 effect 已跑完。被 fitBounds 拉回时缩放动画要等下一帧才
+      // 开始、结束后才反映到瓦片层：所以先等动画状态结束，再在动画没在
+      // 跑的前提下连续读两次缩放级别都等于放大后的值，不让第一次读到
+      // 旧值就假通过。
+      await page.waitForLoadState("networkidle");
+      await expect(async () => {
+        await expect(zoomAnim).toHaveCount(0, { timeout: 0 });
+        const first = await tileZoom();
+        await expect(zoomAnim).toHaveCount(0, { timeout: 0 });
+        const second = await tileZoom();
+        expect([first, second], "推送刷新后缩放级别不变").toEqual([
+          zoomBefore + 1,
+          zoomBefore + 1,
+        ]);
+      }).toPass({ timeout: 10_000 });
+
+      // 弹出卡片进详情：看到抢单按钮。
+      await clusterAfter.click();
+      await popupA.click();
+      await expect(page).toHaveURL(new RegExp(`/worker/jobs/${jobA.id}$`));
+      await expect(
+        page.getByRole("button", { name: "Grab this job" }),
+      ).toBeVisible();
+    } finally {
+      page.off("request", onRequest);
+      await page.unroute("https://basemaps.linz.govt.nz/**", blockTiles);
+      if (originalViewport !== null) {
+        await page.setViewportSize(originalViewport);
+      }
+      await cancelE2eJob("requester-1", jobA.id);
+      await cancelE2eJob("requester-1", jobB.id);
+      if (jobC !== null) {
+        await cancelE2eJob("requester-1", jobC.id);
+      }
     }
   });
 
