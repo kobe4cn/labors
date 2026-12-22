@@ -19,24 +19,31 @@ import { InMemoryRepository } from "../core/fakes";
 import type { Repository } from "../core/ports";
 
 import { ACCOUNTS, type SeedAccount } from "./seed";
+import type { SeedIdentity } from "./seed-identity";
 import { applySeedPhoneOverrides } from "./seed-phone-overrides";
 
 // 连库、读 .env 都换成替身：seed-cli.ts 在 import 时就调它们，替身的引用
 // 放在 vi.hoisted 里，mock 工厂和用例拿到的是同一批。
 const mocks = vi.hoisted(() => ({
   getServerRepository: vi.fn<() => Repository>(),
+  getServerPool: vi.fn<() => object>(),
   closeServerRepository: vi.fn<() => Promise<void>>(),
   startupEnv: vi.fn<
     (env?: Record<string, string | undefined>, dotenvPath?: string) => Record<string, string | undefined>
   >(),
-  seed: vi.fn<(repo: Repository, accounts?: SeedAccount[]) => Promise<void>>(),
+  seed: vi.fn<(repo: Repository, accounts?: SeedAccount[], identity?: SeedIdentity) => Promise<void>>(),
+  pgSeedIdentity: vi.fn<(pool: object) => SeedIdentity>(),
 }));
 
 vi.mock("./repository.server", () => ({
   getServerRepository: mocks.getServerRepository,
+  getServerPool: mocks.getServerPool,
   closeServerRepository: mocks.closeServerRepository,
 }));
 vi.mock("../config/startup-env.server", () => ({ startupEnv: mocks.startupEnv }));
+// seed-identity 也换成替身：断言的是 CLI 的组装（getServerPool 传给了
+// pgSeedIdentity、返回值原样传给 seed），不真建 drizzle 实例。
+vi.mock("./seed-identity", () => ({ pgSeedIdentity: mocks.pgSeedIdentity }));
 // ACCOUNTS 等保持原样，只把 seed 换成替身：这里断言的是 CLI 传给它的参数。
 vi.mock("./seed", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./seed")>();
@@ -78,13 +85,22 @@ describe("seed-cli：SEED_PHONE_* 覆盖在连库之前判定（进程内，连�
   let repo: InMemoryRepository;
   let spies: ReturnType<typeof spyConsole>;
   let previousExitCode: typeof process.exitCode;
+  // getServerPool / pgSeedIdentity 的替身返回值：断言 CLI 把前者传给后者、
+  // 后者的返回值原样传给 seed 当第三参。
+  const poolStub = {};
+  const identityStub: SeedIdentity = {
+    store: {} as SeedIdentity["store"],
+    markIdPhotoDeleted: async () => {},
+  };
 
   beforeEach(() => {
     repo = new InMemoryRepository();
     mocks.getServerRepository.mockReset().mockReturnValue(repo);
+    mocks.getServerPool.mockReset().mockReturnValue(poolStub);
     mocks.closeServerRepository.mockReset().mockResolvedValue(undefined);
     mocks.startupEnv.mockReset().mockReturnValue({});
     mocks.seed.mockReset();
+    mocks.pgSeedIdentity.mockReset().mockReturnValue(identityStub);
     spies = spyConsole();
     previousExitCode = process.exitCode;
   });
@@ -102,7 +118,10 @@ describe("seed-cli：SEED_PHONE_* 覆盖在连库之前判定（进程内，连�
     expect(mocks.startupEnv).toHaveBeenCalledTimes(1);
     expect(mocks.startupEnv).toHaveBeenCalledWith();
     expect(mocks.seed).toHaveBeenCalledTimes(1);
-    expect(mocks.seed.mock.calls[0]).toEqual([repo, ACCOUNTS]);
+    expect(mocks.seed.mock.calls[0]).toEqual([repo, ACCOUNTS, identityStub]);
+    // 种子 Worker 的核验记录（#2518）：getServerPool 的池传给了 pgSeedIdentity。
+    expect(mocks.pgSeedIdentity).toHaveBeenCalledTimes(1);
+    expect(mocks.pgSeedIdentity).toHaveBeenCalledWith(poolStub);
     expect(spies.log).not.toHaveBeenCalled();
     expect(spies.error).not.toHaveBeenCalled();
     expect(process.exitCode).not.toBe(1);
@@ -118,7 +137,7 @@ describe("seed-cli：SEED_PHONE_* 覆盖在连库之前判定（进程内，连�
     await runCli();
 
     expect(mocks.seed).toHaveBeenCalledTimes(1);
-    expect(mocks.seed.mock.calls[0]).toEqual([repo, ACCOUNTS]);
+    expect(mocks.seed.mock.calls[0]).toEqual([repo, ACCOUNTS, identityStub]);
     expect(spies.log).not.toHaveBeenCalled();
     expect(spies.error).not.toHaveBeenCalled();
   });
@@ -187,7 +206,7 @@ describe("seed-cli：SEED_PHONE_* 覆盖在连库之前判定（进程内，连�
 
     await runCli();
 
-    expect(mocks.seed.mock.calls[0]).toEqual([repo, ACCOUNTS]);
+    expect(mocks.seed.mock.calls[0]).toEqual([repo, ACCOUNTS, identityStub]);
     expect(spies.log.mock.calls).toEqual([[HINT]]);
   });
 

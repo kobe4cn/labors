@@ -1754,6 +1754,21 @@ export const workerIdentityVerifications = pgTable(
 );
 
 /**
+ * 「调查中，暂停删除」标记（#2532，ADR 0021）：每个 Worker 至多一行
+ * （worker_id 主键），有行就暂停该 Worker 证件照的自动删除（保留规则由
+ * #2524 执行，标记页面由 #2527 做）。reason 由 Operator 填写、可能含
+ * 个人信息，不进日志和错误信息；set_by 按票面不加外键。
+ */
+export const workerIdentityRetentionHolds = pgTable("worker_identity_retention_holds", {
+  workerId: text("worker_id")
+    .primaryKey()
+    .references(() => users.id),
+  reason: text("reason").notNull(),
+  setBy: text("set_by").notNull(),
+  setAt: at("set_at"),
+});
+
+/**
  * 开放阶段配置（#735，GLOSSARY「Favorite」「Priority Window」）：单行表
  * （id 固定 1，写法同 system_state），默认值由迁移写入（同 tier_rules），
  * 不进 truncateAll。分钟数的取值范围由命令层校验，这里只兜底 ≥ 0。

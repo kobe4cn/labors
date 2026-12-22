@@ -134,6 +134,8 @@ import {
   getServerRepository,
 } from "./repository.server";
 import { ACCOUNTS, seed } from "./seed";
+import { ensureSeedVerified, pgSeedIdentity } from "./seed-identity";
+import { localDayKey } from "../i18n/datetime";
 import { commitLogin, getCurrentUser } from "../auth/session.server";
 import type { Route as HomeRoute } from "../routes/+types/home";
 import { loader as homeLoader } from "../routes/home";
@@ -15619,5 +15621,55 @@ describePg("notifyJobListChanged 发出 job_opened NOTIFY（#1231）", () => {
     } finally {
       await client.end();
     }
+  });
+});
+
+// 种子 / e2e 的核验记录写入（#2518）：ensureSeedVerified 经 pgSeedIdentity
+// 落库。放在唯一允许连测试库的本文件（#129 守卫）——实现指引写的
+// seed-identity.test.ts 会踩守卫，见本票 sandcastle:decided 评论。
+describePg("seed 的核验记录（#2518：ensureSeedVerified / pgSeedIdentity）", () => {
+  let pool: Pool;
+  let identity: ReturnType<typeof pgSeedIdentity>;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    identity = pgSeedIdentity(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("ensureSeedVerified 写一条 verified、未过期且证件照已删的记录，再调一次不新增（幂等）", async () => {
+    // worker_id 有指向 users 的外键：先建 Worker（写法照上面的契约夹具）。
+    await pool.query(
+      "INSERT INTO users (id, phone, role, created_at) VALUES ('seed-identity-worker-1', '+6421000001', 'worker', now())",
+    );
+    const now = new Date();
+    await ensureSeedVerified(identity, "seed-identity-worker-1", now);
+
+    const today = localDayKey(now);
+    const latest = await identity.store.latestFor("seed-identity-worker-1");
+    expect(latest?.status).toBe("verified");
+    // 到期日是今天加 5 年，晚于今天（未过期）。
+    expect(latest && latest.expiresOn > today).toBe(true);
+    // 占位 photo ref 是非 UUID 的固定值（seed- 前缀 + Worker id）。
+    expect(latest?.idPhotoRef).toBe("seed-id-photo-seed-identity-worker-1");
+    expect(latest?.selfieRef).toBe("seed-selfie-seed-identity-worker-1");
+    // markIdPhotoDeleted 落库：id_photo_deleted_at 已置上。
+    expect(latest?.idPhotoDeletedAt).toBeDefined();
+
+    // 幂等：已是 verified 且未过期，再调一次不提交新记录。
+    await ensureSeedVerified(identity, "seed-identity-worker-1", new Date());
+    const count = await pool.query(
+      "SELECT count(*)::int AS n FROM worker_identity_verifications WHERE worker_id = $1",
+      ["seed-identity-worker-1"],
+    );
+    expect(count.rows[0].n).toBe(1);
   });
 });
