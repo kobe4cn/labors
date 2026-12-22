@@ -614,5 +614,82 @@ export function identityVerificationStoreContract(
         await expect(store.clearRetentionHold("worker-2")).resolves.toBeUndefined();
       });
     });
+
+    // 证件照保留规则的到期候选查询（#2524）：只涉及核验与标记两块数据
+    // （最后一次活动这里只看审核时间、案件排除只看待审核），跨表口径
+    // （Assignment / Dispute / Warranty）在 PG 专属用例里覆盖。
+    describe("证件照删除到期 Worker 查询（#2524）", () => {
+      // verify 用的审核时间是 REVIEWED_AT（2026-12-11T09:00Z）：满 12
+      // 个月的 cutoff 就取它（恰好相等也算到期，≤ 即删）；「差一天」取
+      // 一天前的同刻。
+      const DUE_CUTOFF = new Date(REVIEWED_AT.getTime());
+      const ONE_DAY_SHORT = new Date(REVIEWED_AT.getTime() - 86_400_000);
+
+      it("满 12 个月（最后一次活动 ≤ cutoff）的 Worker 进候选，按 workerId 升序、遵守 limit", async () => {
+        await verify(store, "worker-2", "iv-2");
+        await verify(store, "worker-1", "iv-1");
+        await verify(store, "worker-3", "iv-3");
+        expect(await store.idPhotoPurgeDueWorkerIds(DUE_CUTOFF, 10)).toEqual([
+          "worker-1",
+          "worker-2",
+          "worker-3",
+        ]);
+        expect(await store.idPhotoPurgeDueWorkerIds(DUE_CUTOFF, 2)).toEqual([
+          "worker-1",
+          "worker-2",
+        ]);
+      });
+
+      it("差一天不满 12 个月（最后一次活动 > cutoff）的不动", async () => {
+        await verify(store, "worker-1", "iv-1");
+        expect(await store.idPhotoPurgeDueWorkerIds(ONE_DAY_SHORT, 10)).toEqual(
+          [],
+        );
+      });
+
+      it("有「调查中」标记的不动；clearRetentionHold 后下一轮进候选", async () => {
+        await verify(store, "worker-1", "iv-1");
+        await store.setRetentionHold("worker-1", {
+          reason: "Dispute under investigation",
+          by: "operator-1",
+          at: new Date("2026-12-20T08:00:00.000Z"),
+        });
+        expect(await store.idPhotoPurgeDueWorkerIds(DUE_CUTOFF, 10)).toEqual([]);
+        await store.clearRetentionHold("worker-1");
+        expect(await store.idPhotoPurgeDueWorkerIds(DUE_CUTOFF, 10)).toEqual([
+          "worker-1",
+        ]);
+      });
+
+      it("有待审核核验的不动：没审过的和通过后重新提交待审核的都算", async () => {
+        await verify(store, "worker-1", "iv-1");
+        // 通过后重新提交（新 pending 记录）：同样不删。
+        await store.submit(submissionFor("worker-1", "iv-2"));
+        expect(await store.idPhotoPurgeDueWorkerIds(DUE_CUTOFF, 10)).toEqual([]);
+        // 只有 pending（reviewedAt 全空）的 Worker：同样不在候选里。
+        await store.submit(submissionFor("worker-2", "iv-3"));
+        expect(await store.idPhotoPurgeDueWorkerIds(DUE_CUTOFF, 10)).toEqual([]);
+      });
+
+      it("证件照已删过的不动；同一 Worker 还有未删记录时仍是候选", async () => {
+        await verify(store, "worker-1", "iv-1");
+        await store.markIdPhotoDeleted("iv-1", new Date("2027-12-11T10:00:00.000Z"));
+        expect(await store.idPhotoPurgeDueWorkerIds(DUE_CUTOFF, 10)).toEqual([]);
+        // 重新提交并通过的第二条记录还没删：Worker 仍是候选。
+        await verify(store, "worker-1", "iv-2");
+        expect(await store.idPhotoPurgeDueWorkerIds(DUE_CUTOFF, 10)).toEqual([
+          "worker-1",
+        ]);
+      });
+
+      it("limit 不是正整数（0、负数、小数、非有限数）返回空数组", async () => {
+        await verify(store, "worker-1", "iv-1");
+        for (const limit of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+          expect(await store.idPhotoPurgeDueWorkerIds(DUE_CUTOFF, limit)).toEqual(
+            [],
+          );
+        }
+      });
+    });
   });
 }

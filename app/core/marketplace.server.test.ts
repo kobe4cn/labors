@@ -1390,10 +1390,11 @@ describe("Warranty Claim 的服务端组装（#356）", () => {
     expect(state.poolCalls).toBe(1);
     expect(mod.getServerWarrantyClaims()).toBe(claims);
     // 同理 getServerMarketplace 也复用单例（且与 claims 共享同一个池）；
-    // 组装时经 getServerNotifier（#538）和 getServerDisputeStore（#587
-    // 评分要读 Dispute 记录）再各取一次池，计数加到 3。
+    // 组装时经 getServerNotifier（#538）、getServerDisputeStore（#587
+    // 评分要读 Dispute 记录）和 getServerIdentityVerificationStore（#2524
+    // 证件照删除规则）再各取一次池，计数加到 4。
     expect(mod.getServerMarketplace()).toBe(mod.getServerMarketplace());
-    expect(state.poolCalls).toBe(3);
+    expect(state.poolCalls).toBe(4);
   });
 
   it("生产的 dueRules 注入了超时规则：advanceToNow 把满 5 个工作日的 open Claim 标成 timedOut", async () => {

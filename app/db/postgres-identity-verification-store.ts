@@ -53,8 +53,11 @@ function recordFromRow(row: Row): IdentityVerification {
 
 export class PostgresIdentityVerificationStore implements IdentityVerificationStore {
   private readonly db: Db;
+  /** idPhotoPurgeDueWorkerIds 的一条聚合 SQL 直接用 pool 发（#2524）。 */
+  private readonly pool: Pool;
 
   constructor(pool: Pool) {
+    this.pool = pool;
     this.db = drizzle(pool, { schema });
   }
 
@@ -273,6 +276,114 @@ export class PostgresIdentityVerificationStore implements IdentityVerificationSt
       throw redactedDbError("listWorkersWithUndeletedIdPhotos", error);
     }
     return rows.map((row) => row.workerId);
+  }
+
+  async idPhotoPurgeDueWorkerIds(cutoff: Date, limit: number): Promise<string[]> {
+    // PG 的 LIMIT 只收整数，非正整数在两边都按「没有」处理（与内存实现一致）。
+    if (!Number.isInteger(limit) || limit <= 0) return [];
+    // 一条 SQL 同时算出「最后一次活动」并排除不该删的 Worker（#1101：
+    // 查库次数是常数，不随 Worker 数增长；也不是先取一批再逐个查——
+    // 那样有标记 / 未满期的 Worker 会永远占满每批 limit）。
+    // 「最后一次活动」取该 Worker 下列时间的 GREATEST（PG 的 GREATEST
+    // 忽略 NULL，空表聚合也是 NULL，全为 NULL 不删）：核验 reviewed_at、
+    // assignments 的 grabbed_at（抢过的单哪怕之后被取消、没有任何结束
+    // 时间，也算一次活动——只会晚删）/ accepted_at / abandoned_at / 最后一条 Variation 的
+    // 退出时间（jsonb 里是 ISO 字符串，空数组 ->-1 为 NULL）、disputes
+    // 的 resolved_at（经 assignments 找 worker）、warranty_claims 的
+    // closed_at / responded_at、warranty_disputes 的 resolved_at（经
+    // claim 的 worker_id）、另派返修 warranty_repairs 的 completed_at /
+    // ended_at（按返修 Worker）。未结案件（有任一行命中就整人排除）：
+    // 「调查中」标记、待审核核验、进行中的 Assignment、disputed 但没有
+    // disputes 行或 resolved_at 为空的 Assignment、状态不属于 closed /
+    // refused / timedOut / guaranteed 的 Warranty Claim（open /
+    // accepted / repairSubmitted / reassigned / recoveryEscalated 都算
+    // 未结）、状态为 assigned / submitted 的返修单、resolved_at 为空的
+    // 质保期 Dispute（#2524 的 sandcastle:decided 口径：宽口径只会晚
+    // 删、不会误删）。
+    let workerIds: string[];
+    try {
+      const result = await this.pool.query<{ worker_id: string }>(
+        `SELECT v.worker_id
+           FROM worker_identity_verifications v
+           WHERE v.id_photo_deleted_at IS NULL
+           GROUP BY v.worker_id
+           HAVING GREATEST(
+                    MAX(v.reviewed_at),
+                    (SELECT MAX(a.grabbed_at) FROM assignments a
+                      WHERE a.worker_id = v.worker_id),
+                    (SELECT MAX(a.checked_in_at) FROM assignments a
+                      WHERE a.worker_id = v.worker_id),
+                    (SELECT MAX(a.accepted_at) FROM assignments a
+                      WHERE a.worker_id = v.worker_id),
+                    -- 有些结束不在 Assignment / Warranty 上留时间：Requester
+                    -- 取消已抢的单（withdrawn，不写 abandoned_at）、Operator
+                    -- 直接改判 guaranteed。这些动作都会在该 Job 上记账，取
+                    -- Worker 做过的 Job 的最晚账目时间兜底（同 Job 上别人的
+                    -- 账目只会让删除更晚，不会更早）。
+                    (SELECT MAX(le.at) FROM ledger_entries le
+                       WHERE le.job_id IN (SELECT a.job_id FROM assignments a
+                                             WHERE a.worker_id = v.worker_id)),
+                    (SELECT MAX(a.abandoned_at) FROM assignments a
+                      WHERE a.worker_id = v.worker_id),
+                    (SELECT MAX((a.variations -> -1 ->> 'withdrawnAt')::timestamptz)
+                       FROM assignments a WHERE a.worker_id = v.worker_id),
+                    (SELECT MAX(d.resolved_at) FROM disputes d
+                       JOIN assignments a ON a.id = d.assignment_id
+                       WHERE a.worker_id = v.worker_id),
+                    (SELECT MAX(c.closed_at) FROM warranty_claims c
+                       WHERE c.worker_id = v.worker_id),
+                    (SELECT MAX(c.responded_at) FROM warranty_claims c
+                       WHERE c.worker_id = v.worker_id),
+                    (SELECT MAX(wd.resolved_at) FROM warranty_disputes wd
+                       JOIN warranty_claims c ON c.id = wd.claim_id
+                       WHERE c.worker_id = v.worker_id),
+                    (SELECT MAX(r.completed_at) FROM warranty_repairs r
+                       WHERE r.worker_id = v.worker_id),
+                    (SELECT MAX(r.ended_at) FROM warranty_repairs r
+                       WHERE r.worker_id = v.worker_id)
+                  ) <= $1
+             AND NOT EXISTS (
+                   SELECT 1 FROM worker_identity_retention_holds h
+                     WHERE h.worker_id = v.worker_id)
+             AND NOT EXISTS (
+                   SELECT 1 FROM worker_identity_verifications p
+                     WHERE p.worker_id = v.worker_id AND p.reviewed_at IS NULL)
+             AND NOT EXISTS (
+                   SELECT 1 FROM assignments a
+                     WHERE a.worker_id = v.worker_id
+                       AND a.abandoned_at IS NULL
+                       AND a.status IN ('grabbed', 'checkedIn',
+                                        'evidenceSubmitted', 'rejected'))
+             AND NOT EXISTS (
+                   SELECT 1 FROM assignments a
+                     LEFT JOIN disputes d ON d.assignment_id = a.id
+                     WHERE a.worker_id = v.worker_id
+                       AND a.status = 'disputed'
+                       AND d.resolved_at IS NULL)
+             AND NOT EXISTS (
+                   SELECT 1 FROM warranty_claims c
+                     WHERE c.worker_id = v.worker_id
+                       AND c.status NOT IN ('closed', 'refused', 'timedOut',
+                                            'guaranteed'))
+             AND NOT EXISTS (
+                   SELECT 1 FROM warranty_repairs r
+                     WHERE r.worker_id = v.worker_id
+                       AND r.status IN ('assigned', 'submitted'))
+             AND NOT EXISTS (
+                   SELECT 1 FROM warranty_disputes wd
+                     JOIN warranty_claims c ON c.id = wd.claim_id
+                     WHERE c.worker_id = v.worker_id
+                       AND wd.resolved_at IS NULL)
+           ORDER BY v.worker_id
+           LIMIT $2`,
+        [cutoff, limit],
+      );
+      workerIds = result.rows.map((row) => row.worker_id);
+    } catch (error) {
+      // 原始错误的 message / stack 可能带证件照 ref，一律脱敏（#1307）。
+      throw redactedDbError("idPhotoPurgeDueWorkerIds", error);
+    }
+    return workerIds;
   }
 
   async undeletedIdPhotosFor(
