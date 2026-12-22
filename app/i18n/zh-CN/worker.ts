@@ -43,6 +43,8 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // 「使用当前位置」（#2497），键与 en/worker.ts 一一对应。
   "worker.jobs.useCurrentLocation": "使用当前位置",
   "worker.jobs.distanceBasis.current": "按当前位置",
+  // 拿不到定位的一句提示（#2498），键与 en/worker.ts 一一对应。
+  "worker.jobs.currentLocationFailed": "没拿到当前位置，距离仍按常驻地址估算。",
   // 工单详情（#235）：「抢单」是全站唯一的 accent 按钮
   "worker.jobDetail.metaTitle": "工单详情 · Worko",
   "worker.jobDetail.youReceive": "到手金额",
