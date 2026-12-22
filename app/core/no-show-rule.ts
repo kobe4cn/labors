@@ -6,17 +6,35 @@
 // 迟到的 Check-in 由 #2547 做。规则跑在 advanceToNow 的
 // exclusive("advance") 锁里，内部不能再调 repo.exclusive；时刻只用传入
 // 的 now。送货类在取货点 Check-in 走同一个 checkIn（状态同样离开
-// grabbed），不用特判。
+// grabbed），不用特判。重新放出的 Job（reopenedAt 有值，#2556）截止改为
+// 抢单时刻 + 60 分钟路程 + 宽限：原 Time Window 开始早已过去，新 Worker
+// 要从抢单起算（#2533「延长 Time Window」、ADR 0022）。
 
 import { preconditionOf } from "./marketplace/shared";
 import { DEFAULT_NO_SHOW_GRACE_MINUTES, noShowGraceMinutesOf } from "./no-show";
 import { opsAlert } from "./ops-alert";
-import type { Job, Repository } from "./ports";
+import type { Assignment, Job, Repository } from "./ports";
 
 const MS_PER_MINUTE = 60_000;
 
-/** No-show 截止时刻 = Time Window 开始 + 宽限分钟数（#2547 复用）。 */
-export function noShowDeadline(job: Job, graceMinutes: number): Date {
+/** 重新放出后抢到单的 Worker 赶到现场的固定路程分钟数（#2556）。 */
+export const REOPEN_TRAVEL_MINUTES = 60;
+
+/**
+ * No-show 截止时刻（#2547 Check-in 拒绝复用同一个）：一般是 Time Window
+ * 开始 + 宽限分钟数；重新放出的 Job 是 grabbedAt + 60 分钟 + 宽限（#2556）。
+ */
+export function noShowDeadline(
+  job: Job,
+  assignment: Pick<Assignment, "grabbedAt">,
+  graceMinutes: number,
+): Date {
+  if (job.reopenedAt !== undefined) {
+    return new Date(
+      assignment.grabbedAt.getTime() +
+        (REOPEN_TRAVEL_MINUTES + graceMinutes) * MS_PER_MINUTE,
+    );
+  }
   return new Date(job.timeWindow.start.getTime() + graceMinutes * MS_PER_MINUTE);
 }
 
@@ -47,7 +65,7 @@ export function noShowRule(deps: {
       const grace =
         (categoryId === undefined ? undefined : graceByCategory.get(categoryId)) ??
         DEFAULT_NO_SHOW_GRACE_MINUTES;
-      if (now.getTime() < noShowDeadline(job, grace).getTime()) {
+      if (now.getTime() < noShowDeadline(job, assignment, grace).getTime()) {
         continue;
       }
       try {

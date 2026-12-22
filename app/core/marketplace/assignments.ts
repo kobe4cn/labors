@@ -660,11 +660,12 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       if (job === undefined) {
         throw new Error(`job ${current.jobId} not found`);
       }
-      // No-show（#2547）：截止时刻 = Time Window 开始 + 宽限分钟数，宽限
+      // No-show（#2547）：截止时刻 = Time Window 开始 + 宽限分钟数（重新
+      // 放出的 Job 是 grabbedAt + 60 分钟 + 宽限，#2556），宽限
       // 读 Category 当前值（与 noShowRule 一致），没有 categoryId 或查
       // 不到时按默认 30 分钟。错误只带 deadline（由 Time Window 推出，
       // 不是提交值，#49 / #40 的定位隐私约定）。
-      const deadline = noShowDeadline(job, await noShowGraceFor(repo, job));
+      const deadline = noShowDeadline(job, current, await noShowGraceFor(repo, job));
       // 已判 No-show（noShowAt 有值，status 已是 withdrawn）：下面的状态
       // 检查只会抛无类型的普通 Error，调用方区分不了——赶在它之前抛
       // 固定错误。只拦本单 Worker；别人的单照旧走状态检查。
