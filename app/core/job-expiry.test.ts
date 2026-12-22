@@ -328,3 +328,90 @@ describe("jobExpiryRule（advanceToNow 注入 dueRules）", () => {
     ).toHaveLength(4);
   });
 });
+
+describe("jobExpiryRule：重新放出的 Job（#2556）", () => {
+  /** 延长后的 Time Window 结束：比发布时的 12:00Z 晚两小时。 */
+  const EXTENDED_END = new Date("2026-12-09T14:00:00.000Z");
+
+  // 命令由 #2557 加：这里发布后直接写 reopenedAt 与延长后的结束时刻，
+  // 不改 price（过期规则的 ABA 检查比托管净额与 price）。
+  async function reopened(ctx: Awaited<ReturnType<typeof setup>>) {
+    const published = await ctx.marketplace.publishJob(publishInput("r1"));
+    const job = {
+      ...published,
+      reopenedAt: new Date("2026-12-09T09:00:00.000Z"),
+      timeWindow: { start: START, end: EXTENDED_END },
+    };
+    await ctx.repo.updateJob(job);
+    return job;
+  }
+
+  it("Time Window 开始已过、延长后的结束前 1 毫秒不动：仍是 open、账本不追加", async () => {
+    const ctx = await setup();
+    const job = await reopened(ctx);
+
+    ctx.clock.set(START);
+    await ctx.marketplace.advanceToNow();
+    ctx.clock.set(new Date(EXTENDED_END.getTime() - 1));
+    await ctx.marketplace.advanceToNow();
+
+    expect((await ctx.marketplace.getJob(job.id))?.status).toBe("open");
+    expect(await ctx.marketplace.getLedger()).toHaveLength(2);
+  });
+
+  it("到延长后的 Time Window 结束仍无人 Grab：expired，SECURED 与 FEE 各一笔全退 REQUESTER，与状态同一次条件写入、借贷平衡", async () => {
+    const ctx = await setup();
+    const job = await reopened(ctx);
+    const write = vi.spyOn(ctx.repo, "transitionOpenJobWithEntries");
+
+    ctx.clock.set(EXTENDED_END);
+    await ctx.marketplace.advanceToNow();
+
+    expect((await ctx.marketplace.getJob(job.id))?.status).toBe("expired");
+    const entries = await ctx.marketplace.getLedger();
+    expect(entries).toHaveLength(4);
+    expect(entries[2]).toMatchObject({
+      at: EXTENDED_END,
+      from: `SECURED:${job.id}`,
+      to: "REQUESTER:r1",
+      amount: 10_000,
+      jobId: job.id,
+      memo: "Refund Secured Amount",
+    });
+    expect(entries[3]).toMatchObject({
+      at: EXTENDED_END,
+      from: "FEE",
+      to: "REQUESTER:r1",
+      amount: 530,
+      jobId: job.id,
+      memo: "Refund Service Fee",
+    });
+    // 状态与两笔退款经同一次 transitionOpenJobWithEntries（一个事务）落地
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write.mock.calls[0]?.[0]).toMatchObject({ id: job.id, status: "expired" });
+    expect(write.mock.calls[0]?.[2]).toMatchObject([
+      { from: `SECURED:${job.id}`, to: "REQUESTER:r1", amount: 10_000 },
+      { from: "FEE", to: "REQUESTER:r1", amount: 530 },
+    ]);
+    expect(write.mock.calls[0]?.[1]).toEqual({ status: "open", price: 10_000 });
+
+    const after = balances(entries);
+    expect(after.get(`SECURED:${job.id}`)).toBe(0);
+    expect(after.get("FEE")).toBe(0);
+    expect(after.get("REQUESTER:r1")).toBe(0);
+    expect([...after.values()].reduce((sum, amount) => sum + amount, 0)).toBe(0);
+  });
+
+  it("连推两次只退一次", async () => {
+    const ctx = await setup();
+    const job = await reopened(ctx);
+
+    ctx.clock.set(EXTENDED_END);
+    await ctx.marketplace.advanceToNow();
+    ctx.clock.advance(3_600_000);
+    await ctx.marketplace.advanceToNow();
+
+    expect((await ctx.marketplace.getJob(job.id))?.status).toBe("expired");
+    expect(await ctx.marketplace.getLedger()).toHaveLength(4);
+  });
+});

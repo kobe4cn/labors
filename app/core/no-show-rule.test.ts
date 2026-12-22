@@ -7,7 +7,7 @@ import { describe, expect, it, vi } from "vitest";
 import { checkInOpensAt } from "./check-in-rejected";
 import type { PublishJobInput } from "./marketplace";
 import { createMarketplace } from "./marketplace";
-import { noShowDeadline, noShowRule } from "./no-show-rule";
+import { noShowDeadline, noShowRule, REOPEN_TRAVEL_MINUTES } from "./no-show-rule";
 import {
   FakeClock,
   FakeNotifier,
@@ -85,6 +85,27 @@ async function grabbed(
   return { job, assignment };
 }
 
+/**
+ * 重新放出的单（#2556）：发布后写 reopenedAt、延长 Time Window 结束（命令
+ * 由 #2557 加），时钟拨到开始之后的 REOPEN_GRABBED_AT 再 Grab。
+ */
+const REOPEN_GRABBED_AT = new Date(START.getTime() + 2 * 60 * MINUTE);
+/** 10:00Z 抢单 + 60 分钟路程 + 默认宽限 30 分钟。 */
+const REOPEN_DEADLINE = new Date(REOPEN_GRABBED_AT.getTime() + 90 * MINUTE);
+
+async function reopenedGrabbed(ctx: ReturnType<typeof setup>) {
+  const published = await ctx.marketplace.publishJob(publishInput("moving"));
+  const job = {
+    ...published,
+    reopenedAt: new Date(START.getTime() + 60 * MINUTE),
+    timeWindow: { start: START, end: new Date("2026-12-09T14:00:00.000Z") },
+  };
+  await ctx.repo.updateJob(job);
+  ctx.clock.set(REOPEN_GRABBED_AT);
+  const assignment = await ctx.marketplace.grab("w1", job.id);
+  return { job, assignment };
+}
+
 async function checkIn(ctx: ReturnType<typeof setup>, assignmentId: string) {
   ctx.clock.set(new Date(checkInOpensAt({ start: START, end: START }).getTime() + MINUTE));
   const photo = (text: string) => ({
@@ -104,12 +125,47 @@ describe("noShowDeadline", () => {
   it("截止时刻 = Time Window 开始 + 宽限分钟数（宽限 0 即开始时刻）", async () => {
     const ctx = setup();
     const job = await ctx.marketplace.publishJob(publishInput("moving"));
-    expect(noShowDeadline(job, 30)).toEqual(DEFAULT_DEADLINE);
-    expect(noShowDeadline(job, 0)).toEqual(START);
+    expect(noShowDeadline(job, { grabbedAt: NOW }, 30)).toEqual(DEFAULT_DEADLINE);
+    expect(noShowDeadline(job, { grabbedAt: NOW }, 0)).toEqual(START);
+  });
+
+  it("重新放出的单：截止 = grabbedAt + 60 分钟 + 宽限（宽限 0 即 grabbedAt + 60），不看 Time Window 开始（#2556）", async () => {
+    const ctx = setup();
+    const { job, assignment } = await reopenedGrabbed(ctx);
+    expect(REOPEN_TRAVEL_MINUTES).toBe(60);
+    expect(noShowDeadline(job, assignment, 30)).toEqual(REOPEN_DEADLINE);
+    expect(noShowDeadline(job, assignment, 0)).toEqual(
+      new Date(REOPEN_GRABBED_AT.getTime() + 60 * MINUTE),
+    );
   });
 });
 
 describe("noShowRule", () => {
+  it("重新放出的单截止前 1 毫秒不动：开始 + 宽限早已过，仍是 grabbed、没有 noShowAt（#2556）", async () => {
+    const ctx = setup();
+    const { assignment } = await reopenedGrabbed(ctx);
+
+    await ctx.rule(new Date(REOPEN_DEADLINE.getTime() - 1));
+
+    const after = await assignmentOf(ctx.repo, assignment.id);
+    expect(after?.status).toBe("grabbed");
+    expect(after).not.toHaveProperty("noShowAt");
+  });
+
+  it("重新放出的单到 grabbedAt + 60 分钟 + 宽限判定：withdrawn、noShowAt = now，Job 仍 grabbed，账本不追加（#2556）", async () => {
+    const ctx = setup();
+    const { job, assignment } = await reopenedGrabbed(ctx);
+    const ledgerBefore = await ctx.marketplace.getLedger();
+
+    await ctx.rule(REOPEN_DEADLINE);
+
+    const after = await assignmentOf(ctx.repo, assignment.id);
+    expect(after?.status).toBe("withdrawn");
+    expect(after?.noShowAt).toEqual(REOPEN_DEADLINE);
+    expect((await ctx.marketplace.getJob(job.id))?.status).toBe("grabbed");
+    expect(await ctx.marketplace.getLedger()).toEqual(ledgerBefore);
+  });
+
   it("截止前 1 毫秒不动：仍是 grabbed、没有 noShowAt", async () => {
     const ctx = setup();
     const { assignment } = await grabbed(ctx);

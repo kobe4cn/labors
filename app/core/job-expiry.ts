@@ -1,8 +1,14 @@
 import { netForJob, refundEntriesForJob } from "./job-refund";
-import type { Repository } from "./ports";
+import type { Job, Repository } from "./ports";
+
+function expiresAt(job: Job): Date {
+  return job.reopenedAt === undefined ? job.timeWindow.start : job.timeWindow.end;
+}
 
 /**
- * Time Window 开始仍无人 Grab 的 Job 自动过期（#391）：status 变
+ * Time Window 开始仍无人 Grab 的 Job 自动过期（#391）；重新放出的 Job
+ * （reopenedAt 有值，#2556）开始早已过去，改为到（可能延长后的）Time
+ * Window 结束仍无人 Grab 才过期，退款同样整单含 Service Fee。status 变
  * expired，Job 价格连同 Service Fee 按账本净额整单退还（网关接入 #24
  * 前只记账；#11 人的决定 A：过期整单退含 Service Fee）。注入
  * createMarketplace 的 dueRules，在 advanceToNow 的
@@ -26,7 +32,7 @@ export function jobExpiryRule(deps: {
     const due = (await deps.repo.listJobs()).filter(
       (job) =>
         job.status === "open" &&
-        now.getTime() >= job.timeWindow.start.getTime(),
+        now.getTime() >= expiresAt(job).getTime(),
     );
     if (due.length === 0) {
       return;
