@@ -44,7 +44,10 @@ import { sourceHashOf } from "../app/core/translation";
 import { tierForWorker } from "../app/core/tier";
 import { REWORK_WINDOW_MS } from "../app/core/acceptance";
 import { maskNzBankAccount } from "../app/worker/bank-account";
-import { decryptBankAccountNumber } from "../app/worker/bank-account-crypto.server";
+import {
+  decryptBankAccountNumber,
+  decryptSensitiveText,
+} from "../app/worker/bank-account-crypto.server";
 import {
   advanceRefunds,
   backdateReworkOrder,
@@ -199,6 +202,11 @@ const IV_BANNER_VERIFIED_PHONE = "+642100025201";
 const IV_REVIEW_WORKER_PHONE = "+642100025920";
 const IV_REVIEW_GENERAL_OPERATOR_PHONE = "+642100025921";
 const IV_REVIEW_FINANCE_OPERATOR_PHONE = "+642100025922";
+// #2593 Operator 审核通过的专用号：现建的 Worker（rawRepo，没有核验记录，
+// 走 UI 提交一条待审核）与现建的 general Operator（不复用上面 #2592 的号，
+// 避开 60 秒发码限频）。
+const IV_APPROVE_WORKER_PHONE = "+642100025930";
+const IV_APPROVE_OPERATOR_PHONE = "+642100025931";
 // #1610：从没发过码的临时号（不在 seed / 夹具里，也没有用例给它发码）。
 // 登录页验证码步骤的用例拿它提交错误验证码，action 回 no_challenge：不写
 // 库、不计尝试次数，用几次都不影响别的账号。
@@ -23377,6 +23385,147 @@ test.describe.serial("主链路", () => {
       await workerContext.close();
       await operatorContext.close();
       await financeContext.close();
+    }
+  });
+
+  // #2593（身份核验 5c/14）：Operator 在 /operator/identity 审核通过。新
+  // Worker 在 /worker/identity 提交一条核验（此时抢单页有未核验横幅）；
+  // general Operator 看到通过表单的有效期默认是 Worker 填的值；清空有效期、
+  // 姓名、证件号点通过，三个字段各自报错（400），记录仍在队列；改填另一个
+  // 未来有效期、法定姓名、证件号码后通过，记录离开队列。查库：两列是密文、
+  // 不含明文，用当前密钥（按字段域、workerId 作 AAD）解得回原文，有效期是
+  // Operator 改过的值。Worker 通知页有一条「已通过」的身份核验通知，抢单页
+  // 不再有未核验横幅。有效期非法格式 / 今天 / 过期、姓名与证件号的恶意输入、
+  // 通知失败不回滚、日志不含明文由 app/core/identity-review.test.ts 与
+  // app/routes/operator.identity.test.ts 覆盖。
+  test("身份核验审核通过：有效期默认 Worker 填的值，空字段各自报错，通过后离队、两列加密入库、Worker 收到已通过通知且横幅消失（#2593）", async ({
+    browser,
+  }) => {
+    // rawRepo：repo 建 Worker 会自动附一条 verified 记录（#2518）。
+    const worker = await rawRepo.createUser({
+      phone: IV_APPROVE_WORKER_PHONE,
+      role: "worker",
+    });
+    await repo.createUser({
+      phone: IV_APPROVE_OPERATOR_PHONE,
+      role: "operator",
+      operatorPermission: "general",
+    });
+    const submittedExpiry = `${new Date().getFullYear() + 3}-06-30`;
+    const correctedExpiry = `${new Date().getFullYear() + 4}-03-15`;
+    const legalName = "Aroha Approve E2E";
+    const idNumber = "ZX2593E2E";
+
+    const workerContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const operatorContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      // Worker 走 UI 提交一条待审核的核验；抢单页有未核验横幅。
+      const workerPage = await workerContext.newPage();
+      await login(workerPage, IV_APPROVE_WORKER_PHONE, "/worker/identity");
+      await workerPage.getByLabel("Document type").selectOption("nz_driver_licence");
+      await workerPage.getByLabel("ID expiry date").fill(submittedExpiry);
+      await workerPage.locator('input[name="idPhoto"]').setInputFiles(PLACEHOLDER_PHOTO);
+      await workerPage
+        .locator('input[name="selfie"]')
+        .setInputFiles({ ...PLACEHOLDER_PHOTO, name: "selfie.png" });
+      await workerPage.getByRole("button", { name: "Submit for review" }).click();
+      await expect(workerPage.getByTestId("identity-status")).toHaveText(
+        "Under review",
+      );
+      await workerPage.goto("/worker/jobs");
+      await expect(workerPage.locator("#identity")).toBeVisible();
+
+      const operatorPage = await operatorContext.newPage();
+      await login(operatorPage, IV_APPROVE_OPERATOR_PHONE, "/operator/identity");
+      // 队列里可能还有别的用例留下的待审记录：按 Worker（没有显示名时显示
+      // id）定位到这一条。
+      const row = operatorPage
+        .locator("main")
+        .locator("div")
+        .filter({ has: operatorPage.getByRole("button", { name: "Approve" }) })
+        .filter({ hasText: worker.id })
+        .last();
+      await expect(row).toHaveCount(1);
+      const expiry = row.getByLabel("Expiry date", { exact: true });
+      const name = row.getByLabel("Legal name on ID");
+      const number = row.getByLabel("ID number");
+      const approve = row.getByRole("button", { name: "Approve" });
+      await expect(expiry).toHaveValue(submittedExpiry);
+
+      // 清空三项点通过：三个字段各自报错，记录仍在队列。
+      await expiry.fill("");
+      await name.fill("");
+      await number.fill("");
+      const [emptyResponse] = await Promise.all([
+        operatorPage.waitForResponse(
+          (response) =>
+            response.url().includes("/operator/identity") &&
+            response.request().method() === "POST",
+        ),
+        approve.click(),
+      ]);
+      expect(emptyResponse.status()).toBe(400);
+      await expect(row.getByText("Enter a valid expiry date.")).toBeVisible();
+      await expect(row.getByText("Enter the legal name on the ID.")).toBeVisible();
+      await expect(row.getByText("Enter the ID number.")).toBeVisible();
+      for (const input of [expiry, name, number]) {
+        await expect(input).toHaveAttribute("aria-invalid", "true");
+      }
+      await expect(operatorPage.locator("main").getByText(worker.id)).toHaveCount(1);
+
+      // 改填另一个未来有效期、法定姓名、证件号码后通过：记录离开队列。
+      await expiry.fill(correctedExpiry);
+      await name.fill(legalName);
+      await number.fill(idNumber);
+      await approve.click();
+      await expect(operatorPage.locator("main").getByText(worker.id)).toHaveCount(0);
+      await expect(
+        operatorPage.getByRole("heading", { level: 1, name: "Identity verification" }),
+      ).toBeVisible();
+
+      // 查库：两列是密文、不含明文，解得回原文；有效期是 Operator 改过的值。
+      const stored = await pool.query<{
+        status: string;
+        expires_on: string;
+        legal_name_enc: string;
+        id_number_enc: string;
+      }>(
+        `SELECT status, to_char(expires_on, 'YYYY-MM-DD') AS expires_on,
+                legal_name_enc, id_number_enc
+           FROM worker_identity_verifications
+          WHERE worker_id = $1`,
+        [worker.id],
+      );
+      expect(stored.rows).toHaveLength(1);
+      const record = stored.rows[0]!;
+      expect(record.status).toBe("verified");
+      expect(record.expires_on).toBe(correctedExpiry);
+      expect(record.legal_name_enc).not.toContain(legalName);
+      expect(record.id_number_enc).not.toContain(idNumber);
+      expect(decryptSensitiveText("legalName", worker.id, record.legal_name_enc)).toBe(
+        legalName,
+      );
+      expect(decryptSensitiveText("idNumber", worker.id, record.id_number_enc)).toBe(
+        idNumber,
+      );
+
+      // Worker 收到一条「已通过」的身份核验通知；抢单页不再有未核验横幅。
+      await workerPage.goto("/worker/notifications");
+      await expect(
+        workerPage.getByText("Your identity verification has been approved."),
+      ).toHaveCount(1);
+      await workerPage.goto("/worker/jobs");
+      await expect(
+        workerPage.getByRole("heading", { level: 1, name: "Jobs" }),
+      ).toBeVisible();
+      await expect(workerPage.locator("#identity")).toHaveCount(0);
+    } finally {
+      await workerContext.close();
+      await operatorContext.close();
     }
   });
 });
