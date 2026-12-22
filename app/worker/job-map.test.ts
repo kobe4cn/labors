@@ -166,9 +166,9 @@ describe("mapCenter", () => {
 });
 
 describe("basemapTileUrl", () => {
-  it("拼出 LINZ topographic WebMercatorQuad 的 XYZ 地址，key 放进 api 参数", () => {
+  it("拼出 LINZ topo-raster WebMercatorQuad 的 XYZ 地址，key 放进 api 参数", () => {
     expect(basemapTileUrl("k1")).toBe(
-      "https://basemaps.linz.govt.nz/v1/tiles/topographic/WebMercatorQuad/{z}/{x}/{y}.png?api=k1",
+      "https://basemaps.linz.govt.nz/v1/tiles/topo-raster/WebMercatorQuad/{z}/{x}/{y}.png?api=k1",
     );
   });
 
@@ -183,7 +183,7 @@ describe("basemapTileUrl", () => {
     // api= 之后到串尾都是编码后的 key。
     expect(url.split("?")).toHaveLength(2);
     expect(url.startsWith(
-      "https://basemaps.linz.govt.nz/v1/tiles/topographic/WebMercatorQuad/{z}/{x}/{y}.png?api=",
+      "https://basemaps.linz.govt.nz/v1/tiles/topo-raster/WebMercatorQuad/{z}/{x}/{y}.png?api=",
     )).toBe(true);
     const encoded = url.slice(url.indexOf("api=") + "api=".length);
     expect(encoded).toBe(encodeURIComponent(key));

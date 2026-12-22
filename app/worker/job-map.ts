@@ -71,13 +71,15 @@ export function mapCenter(
 }
 
 /**
- * LINZ Basemaps 栅格 XYZ 瓦片地址（WebMercatorQuad，topographic）。
+ * LINZ Basemaps 栅格 XYZ 瓦片地址（WebMercatorQuad，topo-raster 即 NZ Topo50 栅格图）。
+ * LINZ 的 topographic 只有矢量瓦片（.pbf），栅格 .png 请求返回 404，所以 Leaflet
+ * 栅格图层用 topo-raster（联合 UAT 用真实 key 实测）。
  * key 是浏览器可见的公开底图 key（#2573，ADR 0020），必须 URL 编码：
  * key 里的 & / # 等字符不能串进查询参数。除 {z}/{x}/{y} 与 api 外
  * 不带任何坐标参数（ADR 0020：定位只在浏览器里当视图中心）。
  */
 export function basemapTileUrl(key: string): string {
-  return `https://basemaps.linz.govt.nz/v1/tiles/topographic/WebMercatorQuad/{z}/{x}/{y}.png?api=${encodeURIComponent(key)}`;
+  return `https://basemaps.linz.govt.nz/v1/tiles/topo-raster/WebMercatorQuad/{z}/{x}/{y}.png?api=${encodeURIComponent(key)}`;
 }
 
 /** 1° 纬度对应的公里数（球面近似，地图缩放用，不参与距离口径）。 */
