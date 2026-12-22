@@ -36,6 +36,7 @@ import { nzLocalToUtc } from "../app/i18n/nz-time";
 import { roundDistanceKm } from "../app/core/distance-rounding";
 import { haversineKm } from "../app/core/geo";
 import { lookupSuburb } from "../app/core/nz-suburbs";
+import { sourceHashOf } from "../app/core/translation";
 import { tierForWorker } from "../app/core/tier";
 import { REWORK_WINDOW_MS } from "../app/core/acceptance";
 import { maskNzBankAccount } from "../app/worker/bank-account";
@@ -7525,6 +7526,46 @@ test.describe.serial("主链路", () => {
     expect(requests).toContain("/language/translate/v2");
 
     await switchLang(page, "en", "/worker/jobs");
+    await expect(page.getByText("E2E main flow job")).toBeVisible();
+  });
+
+  // 列表标题译文批量读取（#2476）：一页标题的已有译文一次批量取缓存。
+  // E2E 的翻译上游是回 503 的桩，拿不到真译文；这里直接往译文缓存表
+  // 预置「E2E main flow job」en→zh-CN 的译文，Worker 切中文打开两个
+  // 列表，卡片显示缓存里的译文（命中缓存不调上游）。查库次数固定为 1
+  // 由 postgres-repository.test.ts「批量取 1 行 / 5 行已缓存标题」与
+  // 两个路由测试的 getManyCalls 断言覆盖。结束删掉这条缓存、切回英文，
+  // 不影响后面断言英文标题的用例。
+  test("worker-1 切中文后：两个列表的标题显示缓存里的译文（#2476）", async () => {
+    const page = workerPage!;
+    const translated = "【E2E 译文】主链路工单";
+    const sourceHash = sourceHashOf({ text: "E2E main flow job", lang: "en" });
+    await pool.query(
+      `insert into content_translations (source_hash, target_lang, translated, created_at)
+       values ($1, 'zh-CN', $2, now())
+       on conflict (source_hash, target_lang) do update set translated = excluded.translated`,
+      [sourceHash, translated],
+    );
+    try {
+      await switchLang(page, "zh-CN", "/worker/jobs");
+      await expect(page.getByText(translated)).toBeVisible();
+      await expect(page.getByText("E2E main flow job")).toHaveCount(0);
+
+      await page.goto("/worker/assignments");
+      const card = page.locator(
+        `a[href="/worker/assignments/${assignmentId}"]`,
+      );
+      await expect(card).toBeVisible();
+      await expect(card).toContainText(translated);
+      await expect(card).not.toContainText("E2E main flow job");
+      await expect(page.getByText("进行中")).toBeVisible();
+    } finally {
+      await pool.query(
+        `delete from content_translations where source_hash = $1 and target_lang = 'zh-CN'`,
+        [sourceHash],
+      );
+      await switchLang(page, "en", "/worker/jobs");
+    }
     await expect(page.getByText("E2E main flow job")).toBeVisible();
   });
 

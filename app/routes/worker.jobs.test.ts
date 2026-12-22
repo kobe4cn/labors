@@ -15,6 +15,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Route } from "./+types/worker.jobs";
 import type { Route as IndexRoute } from "./+types/worker.index";
 import { RecordingTranslator } from "../core/fakes/translation";
+import { sourceHashOf } from "../core/translation";
 import type { Job } from "../core/ports";
 import { roundDistanceKm } from "../core/distance-rounding";
 import { haversineKm } from "../core/geo";
@@ -831,6 +832,68 @@ describe("/worker/jobs loader：标题译文（#808）", () => {
     // 一次翻译失败恰好记一行 console.error，文案固定、不带正文（#1361）。
     expect(error.mock.calls).toEqual([["内容翻译失败，显示原文（Error）"]]);
     error.mockRestore();
+  });
+
+  // #2476：一页标题的已有译文一次批量查缓存，查库次数固定为 1、不随
+  // 行数增长，且不再逐条调 Translator。
+  it("多行已缓存：loader 只批量查一次缓存（getManyCalls 1），译文正确落到各行，不调 Translator", async () => {
+    const translator = new RecordingTranslator();
+    workerRouteState.translation.translator = translator;
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const titles = ["Garden tidy-up", "House cleaning", "Fence painting"];
+    for (const [slot, title] of titles.entries()) {
+      await seedOpenJob(workerRouteState.repo!, undefined, {
+        slot,
+        content: { title, text: "Fix things", lang: "en" },
+      });
+    }
+    const cache = workerRouteState.translation.cache!;
+    for (const title of titles) {
+      await cache.put(
+        sourceHashOf({ text: title, lang: "en" }),
+        "zh-CN",
+        `[zh-CN] ${title}`,
+      );
+    }
+    await workerRouteState.repo!.updateUserLang("worker-1", "zh-CN");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(jobsLoaderArgs({ Cookie: cookie }))) as {
+      rows: Array<{ title: string; translatedTitle?: string }>;
+    };
+
+    expect(result.rows).toHaveLength(3);
+    expect(result.rows.map((row) => row.translatedTitle)).toEqual(
+      titles.map((title) => `[zh-CN] ${title}`),
+    );
+    expect(cache.getManyCalls).toBe(1);
+    expect(translator.calls).toHaveLength(0);
+  });
+
+  it("多行都缺译文：逐条串行调 Translator（maxInFlight 1），各行译文正确", async () => {
+    const translator = new RecordingTranslator();
+    workerRouteState.translation.translator = translator;
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const titles = ["Garden tidy-up", "House cleaning", "Fence painting"];
+    for (const [slot, title] of titles.entries()) {
+      await seedOpenJob(workerRouteState.repo!, undefined, {
+        slot,
+        content: { title, text: "Fix things", lang: "en" },
+      });
+    }
+    await workerRouteState.repo!.updateUserLang("worker-1", "zh-CN");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(jobsLoaderArgs({ Cookie: cookie }))) as {
+      rows: Array<{ title: string; translatedTitle?: string }>;
+    };
+
+    expect(result.rows.map((row) => row.translatedTitle)).toEqual(
+      titles.map((title) => `[zh-CN] ${title}`),
+    );
+    expect(translator.maxInFlight).toBe(1);
   });
 });
 

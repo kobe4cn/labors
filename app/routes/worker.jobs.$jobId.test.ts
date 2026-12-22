@@ -27,7 +27,10 @@ import {
   RecordingTranslator,
 } from "../core/fakes/translation";
 import type { Translator } from "../core/ports";
-import type { TranslateContent } from "../core/translation";
+import type {
+  TranslateContent,
+  TranslateContentMany,
+} from "../core/translation";
 import {
   controlChars,
   emptyAndLong,
@@ -66,11 +69,18 @@ const mockTranslation = vi.hoisted(
     translator: Translator | undefined;
     cache: InMemoryTranslationCache | undefined;
     content: TranslateContent | undefined;
-  } => ({ translator: undefined, cache: undefined, content: undefined }),
+    contentMany: TranslateContentMany | undefined;
+  } => ({
+    translator: undefined,
+    cache: undefined,
+    content: undefined,
+    contentMany: undefined,
+  }),
 );
 
 vi.mock("../translate/translator.server", async () => {
-  const { createContentTranslator } = await import("../core/translation");
+  const { createBatchContentTranslator, createContentTranslator } =
+    await import("../core/translation");
   return {
     getServerContentTranslator: () => {
       mockTranslation.content ??= createContentTranslator(
@@ -78,6 +88,15 @@ vi.mock("../translate/translator.server", async () => {
         mockTranslation.cache ?? new InMemoryTranslationCache(),
       );
       return mockTranslation.content;
+    },
+    // 列表路由（worker.jobs）的 loader 走批量版（#2476）：mock 模块也要
+    // 导出，缺了会报 "No export defined on the mock"。
+    getServerBatchContentTranslator: () => {
+      mockTranslation.contentMany ??= createBatchContentTranslator(
+        mockTranslation.translator ?? new RecordingTranslator(),
+        mockTranslation.cache ?? new InMemoryTranslationCache(),
+      );
+      return mockTranslation.contentMany;
     },
   };
 });
@@ -89,6 +108,7 @@ beforeEach(() => {
   mockTranslation.translator = new RecordingTranslator();
   mockTranslation.cache = new InMemoryTranslationCache();
   mockTranslation.content = undefined;
+  mockTranslation.contentMany = undefined;
 });
 
 /** 详情路由 + 列表路由（验「抢单后列表不再有」）+ 登录，同一轮 registry。 */

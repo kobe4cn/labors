@@ -29,7 +29,7 @@ import {
 import { getServerRepository } from "../db/repository.server";
 import { t, type Lang } from "../i18n";
 import { getLang } from "../i18n/lang.server";
-import { getServerContentTranslator } from "../translate/translator.server";
+import { getServerBatchContentTranslator } from "../translate/translator.server";
 import { Alert } from "../ui/alert";
 import { Card } from "../ui/card";
 import { EmptyState } from "../ui/empty-state";
@@ -104,41 +104,44 @@ export async function loader({ request }: Route.LoaderArgs) {
       .map((claim) => claim.assignmentId),
   );
   // 标题按阅读者语言带译文（#808）：行带原文语言 titleLang（取自
-  // job.description.lang，与 #807 详情页一致）。逐条串行（for…of +
-  // await，不用 Promise.all）——#806 的 decided 评论；
-  // #2475 起翻译不再占数据库连接，串行仍保留。translateContent
-  // 不抛错：同语言、翻译失败（记 `console.error`）都返回 undefined，
-  // 行不写 translatedTitle 键、卡片照常显示原标题。列表卡片不放
-  // 「查看原文」（详情页 #807 可看），也不用 TranslatedText 组件
-  //（带机器翻译标记）。
-  const translateContent = getServerContentTranslator();
-  const translateRows = async (
+  // job.description.lang，与 #807 详情页一致）。两组标题拼成一个数组，
+  // 已有译文一次批量查缓存（查库次数固定为 1，不随行数增长；全部行与
+  // 阅读者同语言时不查库，#2476），缺译文的键逐条串行调 Google、不占
+  // 数据库连接（#806 的 decided 评论；#2475 起翻译不再占连接，串行仍
+  // 保留）。translateMany 不抛错：同语言、翻译失败（记 `console.error`）
+  // 对应的结果都是 undefined，行不写 translatedTitle 键、卡片照常显示
+  // 原标题。列表卡片不放「查看原文」（详情页 #807 可看），也不用
+  // TranslatedText 组件（带机器翻译标记）。
+  const translateMany = getServerBatchContentTranslator();
+  const translatedTitles = await translateMany(
+    [...rows.inProgress, ...rows.completed].map((row) => ({
+      text: row.title,
+      lang: row.titleLang,
+    })),
+    lang,
+  );
+  const toListRows = (
     group: WorkerAssignmentRow[],
-  ): Promise<AssignmentListRow[]> => {
-    const listRows: AssignmentListRow[] = [];
-    for (const row of group) {
+    offset: number,
+  ): AssignmentListRow[] =>
+    group.map((row, index) => {
       const listRow: AssignmentListRow = {
         id: row.id,
         title: row.title,
         status: row.status,
         isDelivery: row.isDelivery,
       };
-      const translated = await translateContent(
-        { text: row.title, lang: row.titleLang },
-        lang,
-      );
+      const translated = translatedTitles[offset + index];
       if (translated !== undefined) {
         listRow.translatedTitle = translated;
       }
       if (pendingWarrantyAssignmentIds.has(row.id)) {
         listRow.hasOpenWarrantyClaim = true;
       }
-      listRows.push(listRow);
-    }
-    return listRows;
-  };
-  const inProgress = await translateRows(rows.inProgress);
-  const completed = await translateRows(rows.completed);
+      return listRow;
+    });
+  const inProgress = toListRows(rows.inProgress, 0);
+  const completed = toListRows(rows.completed, rows.inProgress.length);
   // 返修分组（#1594）：只留进行中（assigned / submitted）的返修单，store
   // 已按 seq 倒序（最新派的在前）。标题从上面同一次取回的 jobs 按 jobId
   // 拿（不在循环里再查 Job）；Job 已不存在的跳过。标题不翻译：返修单页

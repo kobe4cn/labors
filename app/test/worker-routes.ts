@@ -33,7 +33,7 @@ import {
   InMemoryTranslationCache,
   RecordingTranslator,
 } from "../core/fakes/translation";
-import type { TranslateContent } from "../core/translation";
+import type { TranslateContent, TranslateContentMany } from "../core/translation";
 import type {
   Assignment,
   CategorySnapshot,
@@ -113,6 +113,9 @@ export const workerRouteState = {
     translator: undefined as Translator | undefined,
     cache: undefined as InMemoryTranslationCache | undefined,
     content: undefined as TranslateContent | undefined,
+    // 批量版（#2476）：与 content 共用同一份 translator / cache，
+    // getManyCalls 才数得清「一页一次批量查」。
+    contentMany: undefined as TranslateContentMany | undefined,
   },
 };
 
@@ -138,6 +141,7 @@ export function resetWorkerRouteState(): void {
   workerRouteState.translation.translator = new RecordingTranslator();
   workerRouteState.translation.cache = new InMemoryTranslationCache();
   workerRouteState.translation.content = undefined;
+  workerRouteState.translation.contentMany = undefined;
 }
 
 /** repository.server 的 mock 工厂（各测试文件的 vi.mock 里包一层）。 */
@@ -150,10 +154,11 @@ export async function workerRouteRepositoryModule() {
 }
 
 /** translator.server 的 mock 工厂（各测试文件的 vi.mock 里包一层，
- * #806 / #808）：createContentTranslator 加内存缓存，translator / cache
- * 与 memo 都挂在 workerRouteState.translation 上。 */
+ * #806 / #808 / #2476）：createContentTranslator 与批量版都加内存缓存，
+ * translator / cache 与 memo 都挂在 workerRouteState.translation 上。 */
 export async function workerRouteTranslationModule() {
-  const { createContentTranslator } = await import("../core/translation");
+  const { createBatchContentTranslator, createContentTranslator } =
+    await import("../core/translation");
   return {
     getServerContentTranslator: (): TranslateContent => {
       const { translation } = workerRouteState;
@@ -162,6 +167,14 @@ export async function workerRouteTranslationModule() {
         translation.cache ?? new InMemoryTranslationCache(),
       );
       return translation.content;
+    },
+    getServerBatchContentTranslator: (): TranslateContentMany => {
+      const { translation } = workerRouteState;
+      translation.contentMany ??= createBatchContentTranslator(
+        translation.translator ?? new RecordingTranslator(),
+        translation.cache ?? new InMemoryTranslationCache(),
+      );
+      return translation.contentMany;
     },
   };
 }
