@@ -11,8 +11,12 @@
 // 法照 operator.credentials.test.ts。
 import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createElement, type ComponentType } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createRoutesStub } from "react-router";
 
 import type { Route } from "./+types/operator.identity";
+import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
 import { FakeNotifier, InMemoryRepository } from "../core/fakes";
 import { InMemoryIdentityVerificationStore } from "../core/identity-verification";
 import { countingProxy } from "../test/counting-proxy";
@@ -390,6 +394,37 @@ describe("/operator/identity loader：队列内容", () => {
     const serialized = JSON.stringify(rows);
     expect(serialized).not.toContain("legalNameEnc");
     expect(serialized).not.toContain("idNumberEnc");
+  });
+
+  it("驳回理由是单行控件（与 parseStrictText 单行规则一致，换行会被拒），maxLength 取 MAX_REJECTION_REASON_LENGTH", async () => {
+    await seedPending();
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+    const loaderData = await route.loader(loaderArgs({ Cookie: cookie }));
+    const Stub = createRoutesStub([
+      {
+        id: "page",
+        path: "/operator/identity",
+        Component: route.default as ComponentType,
+      },
+    ]);
+    const markup = renderToStaticMarkup(
+      createElement(Stub, {
+        initialEntries: ["/operator/identity"],
+        hydrationData: { loaderData: { page: loaderData } },
+      }),
+    );
+
+    // 目标存在且唯一：恰好一个 name="reason" 的控件，且是单行 <input>。
+    const controls = markup.match(
+      /<(input|textarea)\b[^>]*name="reason"[^>]*>/g,
+    );
+    expect(controls).toHaveLength(1);
+    expect(controls![0]).toMatch(/^<input\b/);
+    expect(controls![0]).toContain(
+      `maxLength="${MAX_REJECTION_REASON_LENGTH}"`,
+    );
+    expect(markup).not.toContain("<textarea");
   });
 
   it("查库次数固定：待审行的 Worker 一次批量取回，getUsersByIds / listPending 各只调 1 次，不随行数增长", async () => {

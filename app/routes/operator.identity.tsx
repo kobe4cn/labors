@@ -20,6 +20,7 @@ import {
 import type { Route } from "./+types/operator.identity";
 
 import { requireOperator } from "../auth/session.server";
+import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
 import { rejectIdentityVerification } from "../core/identity-review";
 import type { IdentityDocumentType } from "../core/identity-verification";
 import {
@@ -37,7 +38,7 @@ import { loadUserNames } from "../operator/user-names";
 import { Button } from "../ui/button";
 import { Card, CardHeader, CardTitle } from "../ui/card";
 import { EmptyState } from "../ui/empty-state";
-import { Field, Textarea } from "../ui/field";
+import { Field, Input } from "../ui/field";
 import { PageHeader } from "../ui/page-header";
 import { Camera } from "../ui/icons";
 
@@ -272,11 +273,11 @@ export default function OperatorIdentityPage() {
                     }
                   >
                     {(control) => (
-                      <Textarea
+                      <Input
                         {...control}
                         name="reason"
                         autoComplete="off"
-                        maxLength={500}
+                        maxLength={MAX_REJECTION_REASON_LENGTH}
                       />
                     )}
                   </Field>
