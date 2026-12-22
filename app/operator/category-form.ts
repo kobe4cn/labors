@@ -5,6 +5,7 @@
 // 23514 变 5xx。不 trim：首尾带空白一律判错（#180 决定评论 2），所有
 // 字段行为一致。范围上限是 #8 决定评论里的占位值。
 import { MAX_JOB_PRICE_CENTS, type Cents } from "../core/money";
+import { MAX_NO_SHOW_GRACE_MINUTES } from "../core/no-show";
 import type { CategoryEvidenceType, CategoryParams } from "../core/ports";
 import { parseNzdToCents } from "../i18n/money";
 
@@ -16,7 +17,8 @@ export type CategoryField =
   | "warrantyDays"
   | "feePercent"
   | "feeFixed"
-  | "evidenceType";
+  | "evidenceType"
+  | "noShowGraceMinutes";
 
 export type CategoryErrorCode =
   | "invalid"
@@ -62,7 +64,15 @@ const EMPTY_VALUES: Record<CategoryField, string> = {
   feePercent: "",
   feeFixed: "",
   evidenceType: "",
+  noShowGraceMinutes: "",
 };
+
+/**
+ * 可选字段（#2545）：表单里完全没有这个键时不报错、params 也不带，
+ * 仓储保留旧值 / 新建取列默认 30——新建类别页不提交它（本票
+ * sandcastle:decided 评论选 A）。有键时照常严格校验，空串不算缺键。
+ */
+const OPTIONAL_FIELDS: ReadonlySet<CategoryField> = new Set(["noShowGraceMinutes"]);
 
 /**
  * 取一个字段：必须恰好一个值且是字符串。File 上传、同名字段重复提交
@@ -137,6 +147,9 @@ export function parseCategoryForm(form: FormData): CategoryFormResult {
   // 字符串原样进 values 供 400 回填。
   const raws: Partial<Record<CategoryField, string>> = {};
   for (const name of Object.keys(EMPTY_VALUES) as CategoryField[]) {
+    if (OPTIONAL_FIELDS.has(name) && !form.has(name)) {
+      continue;
+    }
     const raw = singleString(form, name);
     if (raw === null) {
       errors[name] = "invalid";
@@ -182,6 +195,13 @@ export function parseCategoryForm(form: FormData): CategoryFormResult {
       : parseSmallInt(raws.warrantyDays, MAX_WARRANTY_DAYS);
   if (warrantyDays && "error" in warrantyDays) {
     errors.warrantyDays = warrantyDays.error;
+  }
+  const noShowGraceMinutes =
+    raws.noShowGraceMinutes === undefined
+      ? undefined
+      : parseSmallInt(raws.noShowGraceMinutes, MAX_NO_SHOW_GRACE_MINUTES);
+  if (noShowGraceMinutes && "error" in noShowGraceMinutes) {
+    errors.noShowGraceMinutes = noShowGraceMinutes.error;
   }
   if (raws.evidenceType === undefined) {
     // 已在第一遍记 invalid。
@@ -242,6 +262,9 @@ export function parseCategoryForm(form: FormData): CategoryFormResult {
     serviceFeeRate: { bps: feePercent.value, fixed: feeFixed.value },
     evidenceType: raws.evidenceType as CategoryEvidenceType,
   };
+  if (noShowGraceMinutes !== undefined && "value" in noShowGraceMinutes) {
+    params.noShowGraceMinutes = noShowGraceMinutes.value;
+  }
   if (minCents !== undefined && maxCents !== undefined) {
     params.priceGuide = { min: minCents, max: maxCents };
   }
