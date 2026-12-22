@@ -560,3 +560,27 @@ describe("categoryDisplayName：取名回退 i18n → names → key（#362 / ADR
     );
   });
 });
+
+// #2611：两种 No-show 通知的文案在每种语言下都带渲染时要替换的占位，
+// 漏写 {title} / {points} 时通知里会缺 Job 标题或扣分数。
+describe("No-show 通知文案（#2611）", () => {
+  it.each(SUPPORTED_LANGS)("%s 的 Worker 通知带 {title} 与 {points}", (lang) => {
+    const message = dictionaries[lang]["notifications.event.assignmentNoShowWorker"];
+    expect(message).toContain("{title}");
+    expect(message).toContain("{points}");
+  });
+
+  it.each(SUPPORTED_LANGS)("%s 的 Requester 通知带 {title}", (lang) => {
+    const message = dictionaries[lang]["notifications.event.assignmentNoShow"];
+    expect(message).toContain("{title}");
+  });
+
+  it("zh-CN 文案照 GLOSSARY 与译名表写 No-show、Reliability、工人、工单", () => {
+    expect(t("zh-CN", "notifications.event.assignmentNoShowWorker")).toBe(
+      "你在工单「{title}」上被判定 No-show，Reliability 扣 {points} 分。",
+    );
+    expect(t("zh-CN", "notifications.event.assignmentNoShow")).toBe(
+      "工人未按时到场工单「{title}」，请到工单详情处理。",
+    );
+  });
+});

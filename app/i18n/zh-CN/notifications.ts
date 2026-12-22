@@ -44,6 +44,10 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   "notifications.event.credentialReviewedRejected": "你的 Credential 已被驳回，请更新后重新提交。",
   "notifications.event.assignmentAbandoned": "工人已放弃承接的工单「{title}」，工单重新开放抢单。",
   "notifications.event.assignmentAbandonedExpired": "工人在时间窗口开始后放弃了工单「{title}」，工单已过期，不会重新开放抢单。",
+  // No-show 的两条通知（#2611）。No-show、Reliability 照 GLOSSARY 保留英文，
+  // Worker 照译名表写「工人」；{points} 由渲染时替换。
+  "notifications.event.assignmentNoShowWorker": "你在工单「{title}」上被判定 No-show，Reliability 扣 {points} 分。",
+  "notifications.event.assignmentNoShow": "工人未按时到场工单「{title}」，请到工单详情处理。",
   // 自动抢单的两个事件（#1951，#1114 拆 3/9）。术语照译名表：Auto-Grab
   // Rule、Reliability 保留英文，Grab → 抢单。autoGrabbed 插 Job 标题；
   // autoGrabPaused 不带业务数据、不写具体的 Reliability 分数（最后一句
