@@ -17,7 +17,7 @@
 //   缩放到能看到所有图钉，没有图钉时显示新西兰全境。
 // - 定位与视图坐标不上传服务器（ADR 0020）：瓦片 URL 只带 {z}/{x}/{y}
 //   与 api（见 job-map.ts 的 basemapTileUrl），不带任何坐标参数。
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import * as L from "leaflet";
 import "leaflet/dist/leaflet.css";
@@ -37,6 +37,11 @@ import { OpenJobCard, type OpenJobRow } from "./open-job-card";
 
 /** 弹出框内容宽度上限（390px 手机视口下不超出屏幕，#2447）。 */
 const POPUP_MAX_WIDTH = 300;
+/**
+ * 弹出框内容宽度下限：卡片标题、价格、时间窗口、距离能排开（Leaflet
+ * 默认 50px 太窄）；加上弹出框内边距在 390px 视口下仍不超出屏幕。
+ */
+const POPUP_MIN_WIDTH = 260;
 /** 聚合点徽章的尺寸（px）：圆形，中心对准 pickupCenter。 */
 const CLUSTER_SIZE = 40;
 
@@ -151,6 +156,18 @@ export default function JobMapView({
     if (el === null) {
       return;
     }
+    // 按下地图时 Leaflet 的键盘处理器会 focus 地图容器（不带
+    // preventScroll）：地图下半截在首屏外时，浏览器为把容器滚进可视区
+    // 会滚动外壳滚动区（Leaflet 只还原 window 的滚动），按下与松开落在
+    // 不同位置、第一次点聚合点点不开（#2575 浏览器验收问题 2）。在捕获
+    // 阶段抢先用 preventScroll 给容器 focus；Leaflet 看到已聚焦就不再
+    // focus。必须在 L.map() 之前挂上，保证先于 Leaflet 的监听执行。
+    const focusWithoutScroll = () => {
+      if (document.activeElement !== el) {
+        el.focus({ preventScroll: true });
+      }
+    };
+    el.addEventListener("mousedown", focusWithoutScroll, true);
     const map = L.map(el, { attributionControl: false, maxZoom: 18 });
     // 建图时先给一个视野（新西兰全境），地图立即进入 loaded 状态：未设
     // 视野的地图上 addTo 的图层会被推迟到 whenReady，随后读图层几何
@@ -166,6 +183,7 @@ export default function JobMapView({
     const popup = L.popup({
       closeButton: false,
       maxWidth: POPUP_MAX_WIDTH,
+      minWidth: POPUP_MIN_WIDTH,
       autoPanPadding: [12, 12],
     }).setContent(popupDiv);
     map.on("popupclose", () => setOpenKey(null));
@@ -174,6 +192,7 @@ export default function JobMapView({
     popupDivRef.current = popupDiv;
     setMapReady((n) => n + 1);
     return () => {
+      el.removeEventListener("mousedown", focusWithoutScroll, true);
       map.off();
       map.remove();
       mapRef.current = null;
@@ -263,6 +282,17 @@ export default function JobMapView({
     openKey === null
       ? null
       : (groups.groups.find((group) => group.key === openKey) ?? null);
+
+  // 弹出框在 openOn 时内容还是空 div，Leaflet 按空内容算了宽度和位置
+  // （约 97px 宽、卡片被裁切、可能超出地图上沿）。portal 把卡片渲染进去
+  // 之后（layout effect 在浏览器绘制前跑）让 Leaflet 按实际内容重新排版、
+  // 定位并 autoPan（#2575 浏览器验收问题 1）。
+  useLayoutEffect(() => {
+    if (openGroup === null) {
+      return;
+    }
+    popupRef.current?.update();
+  }, [openGroup, basis, lang]);
 
   return (
     // 撑满框架（job-map-frame 的定高容器）：上方半径按钮、中间地图、

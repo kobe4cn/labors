@@ -6318,6 +6318,7 @@ test.describe.serial("主链路", () => {
     const jobA = await publishE2eJob("requester-1", "E2E map cluster job A");
     const jobB = await publishE2eJob("requester-1", "E2E map cluster job B");
     const page = workerPage!;
+    const originalViewport = page.viewportSize();
     const leafletRequests: string[] = [];
     const onRequest = (request: { url(): string }) => {
       if (/leaflet|job-map-view/i.test(request.url())) {
@@ -6379,15 +6380,27 @@ test.describe.serial("主链路", () => {
         exact: true,
       });
       await expect(cluster).toHaveText(String(mwCount));
-      // 地图下半截在首屏外时，第一次按下聚合点会让焦点落到 marker、外壳
-      // 滚动区随之滚动，click 落空（#2575 浏览器验收记为 ❌，待修）。这里
-      // 先把地图框整个滚进可视区再点，只验弹出框内容；修好后可去掉这行。
-      await frame.evaluate((el) => el.scrollIntoView({ block: "end" }));
+      // 地图下半截在首屏外时（390×844、页面在顶部），第一次点聚合点就要
+      // 弹出：Leaflet 按下时给地图容器 focus，不能让外壳滚动区跟着滚走、
+      // 让 click 落空（#2575 浏览器验收问题 2）。不先 scrollIntoView。
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.reload();
+      await expect(cluster).toHaveText(String(mwCount));
+      const frameBox = await frame.boundingBox();
+      expect(frameBox).not.toBeNull();
+      expect(frameBox!.y + frameBox!.height).toBeGreaterThan(844);
       await cluster.click();
       const popup = frame.locator(".leaflet-popup-content");
       await expect(popup.locator("a[href^='/worker/jobs/']")).toHaveCount(
         mwCount,
       );
+      // 弹出框按渲染后的卡片排版（#2575 浏览器验收问题 1：曾按空内容算成
+      // 约 97px 宽、卡片被裁切）：宽度足够放下卡片，且不超出 390px 屏幕。
+      const popupBox = await frame.locator(".leaflet-popup").boundingBox();
+      expect(popupBox).not.toBeNull();
+      expect(popupBox!.width).toBeGreaterThanOrEqual(240);
+      expect(popupBox!.x).toBeGreaterThanOrEqual(0);
+      expect(popupBox!.x + popupBox!.width).toBeLessThanOrEqual(390);
       const popupA = popup.locator(`a[href="/worker/jobs/${jobA.id}"]`);
       const popupB = popup.locator(`a[href="/worker/jobs/${jobB.id}"]`);
       await expect(popupA.getByTestId("job-distance")).toHaveText(distanceA);
@@ -6417,6 +6430,9 @@ test.describe.serial("主链路", () => {
       ).toBeVisible();
     } finally {
       page.off("request", onRequest);
+      if (originalViewport !== null) {
+        await page.setViewportSize(originalViewport);
+      }
       await cancelE2eJob("requester-1", jobA.id);
       await cancelE2eJob("requester-1", jobB.id);
     }
