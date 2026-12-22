@@ -14,6 +14,8 @@ import type { RoundedDistanceKm } from "../core/distance-rounding";
 import { t, type Lang } from "../i18n";
 import { alertTexts, linkHrefsByName, linkTagsByName } from "../test/markup";
 import type { JobSort } from "../worker/open-job-sort";
+import { jobsHref, type JobView } from "../worker/job-view";
+import { LINZ_ATTRIBUTION_URL } from "../worker/job-map-frame";
 import type { WorkerBanView } from "../worker/ban-notice";
 import type { WorkerIdentityStatus } from "../worker/identity-notice";
 
@@ -121,6 +123,10 @@ function renderJobs(
   },
   /** 未核验横幅（#2520）：loader 下发的核验状态，默认已核验（不出横幅）。 */
   identity: WorkerIdentityStatus = "verified",
+  /** 视图（#2574）：loader 下发的当前视图，默认列表。 */
+  view: JobView = "list",
+  /** 底图 key（#2574）：loader 下发，默认没配（null）。 */
+  basemapKey: string | null = null,
 ): string {
   const Stub = createRoutesStub([
     {
@@ -139,7 +145,7 @@ function renderJobs(
   return renderToStaticMarkup(
     <Stub
       initialEntries={[
-        sort === "distance" ? "/worker/jobs?sort=distance" : "/worker/jobs",
+        jobsHref({ sort, view }),
       ]}
       hydrationData={{
         loaderData: {
@@ -149,6 +155,8 @@ function renderJobs(
             rows,
             profileIncomplete,
             sort,
+            view,
+            basemapKey,
             ban,
             identity,
             homeArea,
@@ -831,5 +839,115 @@ describe("/worker/jobs 渲染：未核验横幅（#2520）", () => {
     const ban = html.indexOf('id="ban"');
     expect(ban).toBeGreaterThan(-1);
     expect(html.indexOf('id="identity"')).toBeGreaterThan(ban);
+  });
+});
+
+// #2574：列表 / 地图切换（写法同排序条）、地图框架、LINZ CC BY 4.0 署名
+// 与没配底图 key 时的降级提示。view 来自 loaderData（组件不再解析
+// location.search）。
+describe("/worker/jobs 渲染：列表 / 地图切换（#2574）", () => {
+  /** 列表 <ul> 的开标签（卡片列表唯一的 <ul>）。 */
+  const LIST_UL = /<ul class="flex flex-col gap-3">/g;
+  const renderView = (
+    opts: {
+      lang?: Lang;
+      sort?: JobSort;
+      view?: JobView;
+      basemapKey?: string | null;
+    } = {},
+  ) =>
+    renderJobs(
+      ROWS,
+      opts.lang ?? "en",
+      false,
+      opts.sort ?? "start",
+      null,
+      { suburb: "Ōtāhuhu", city: "Auckland" },
+      "verified",
+      opts.view ?? "list",
+      opts.basemapKey ?? null,
+    );
+
+  it("默认（列表）：两项 href 不带默认值，List 带 aria-current，Map 没有", () => {
+    const html = renderView();
+
+    expect(linkHrefsByName(html, "List")).toEqual(["/worker/jobs"]);
+    expect(linkHrefsByName(html, "Map")).toEqual(["/worker/jobs?view=map"]);
+    expect(linkTagsByName(html, "List")).toHaveLength(1);
+    expect(linkTagsByName(html, "List")[0]).toContain('aria-current="page"');
+    expect(linkTagsByName(html, "Map")).toHaveLength(1);
+    expect(linkTagsByName(html, "Map")[0]).not.toContain("aria-current");
+    // 列表视图渲染列表 <ul>（下面地图视图断言「没有 <ul>」用同一定位器）。
+    expect(html.match(LIST_UL)).toHaveLength(1);
+    expect(html).not.toContain('data-testid="job-map"');
+  });
+
+  it("?sort=distance：切视图的链接保留 sort", () => {
+    const html = renderView({ sort: "distance" });
+
+    expect(linkHrefsByName(html, "List")).toEqual([
+      "/worker/jobs?sort=distance",
+    ]);
+    expect(linkHrefsByName(html, "Map")).toEqual([
+      "/worker/jobs?sort=distance&amp;view=map", // 标记里 & 转义为 &amp;
+    ]);
+  });
+
+  it("?view=map：切排序的链接保留 view，Map 带 aria-current", () => {
+    const html = renderView({ view: "map" });
+
+    expect(linkHrefsByName(html, "Start time")).toEqual([
+      "/worker/jobs?view=map",
+    ]);
+    expect(linkHrefsByName(html, "Distance")).toEqual([
+      "/worker/jobs?sort=distance&amp;view=map", // 标记里 & 转义为 &amp;
+    ]);
+    expect(linkTagsByName(html, "Map")).toHaveLength(1);
+    expect(linkTagsByName(html, "Map")[0]).toContain('aria-current="page"');
+    expect(linkTagsByName(html, "List")[0]).not.toContain("aria-current");
+  });
+
+  it("地图视图、没配 key：降级提示，不渲染地图容器和列表，切回列表的链接可用", () => {
+    const html = renderView({ view: "map", basemapKey: null });
+
+    expect(
+      html.match(/<p class="font-semibold">Map unavailable<\/p>/g),
+    ).toHaveLength(1);
+    expect(html).toContain(
+      "The map can&#x27;t be shown right now. The list still works.",
+    );
+    expect(html.match(/data-testid="job-map-unavailable"/g)).toHaveLength(1);
+    expect(html.match(/data-testid="job-map"/g)).toBeNull();
+    expect(html.match(LIST_UL)).toBeNull();
+    expect(linkHrefsByName(html, "CC BY 4.0")).toEqual([]);
+    expect(linkHrefsByName(html, "List")).toEqual(["/worker/jobs"]);
+  });
+
+  it("地图视图、配了 key：地图容器内恰好一个指向 LINZ 署名页的 CC BY 4.0 链接", () => {
+    const html = renderView({ view: "map", basemapKey: "k1" });
+
+    expect(html.match(/data-testid="job-map"/g)).toHaveLength(1);
+    expect(html.match(LIST_UL)).toBeNull();
+    expect(html).not.toContain("Map unavailable");
+    expect(linkHrefsByName(html, "CC BY 4.0")).toEqual([LINZ_ATTRIBUTION_URL]);
+    expect(LINZ_ATTRIBUTION_URL).toBe("https://www.linz.govt.nz/linz-copyrights");
+    // 署名在地图容器内部：容器开标签之后、署名段落里有版权方与链接。
+    const frame = html.slice(html.indexOf('data-testid="job-map"'));
+    expect(frame).toMatch(
+      /data-testid="job-map-attribution"[^>]*>© Toitū Te Whenua LINZ <a href="https:\/\/www\.linz\.govt\.nz\/linz-copyrights" target="_blank" rel="noopener noreferrer"[^>]*>CC BY 4\.0<\/a><\/p><\/div>/,
+    );
+  });
+
+  it("zh-CN：切换项为「列表」「地图」，降级标题为「地图暂不可用」", () => {
+    const list = renderView({ lang: "zh-CN" });
+    expect(linkHrefsByName(list, "列表")).toEqual(["/worker/jobs"]);
+    expect(linkHrefsByName(list, "地图")).toEqual(["/worker/jobs?view=map"]);
+
+    const map = renderView({ lang: "zh-CN", view: "map" });
+    expect(
+      map.match(/<p class="font-semibold">地图暂不可用<\/p>/g),
+    ).toHaveLength(1);
+    expect(map).toContain("地图暂时无法显示，列表照常可用。");
+    expect(map.match(/<nav aria-label="视图"/g)).toHaveLength(1);
   });
 });

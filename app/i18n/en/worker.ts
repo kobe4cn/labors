@@ -43,6 +43,25 @@ export default {
   "worker.jobs.sort.label": "Sort",
   "worker.jobs.sort.start": "Start time",
   "worker.jobs.sort.distance": "Distance",
+  // 列表 / 地图视图切换与地图视图（#2574，ADR 0020）：一次加齐，接 Leaflet
+  // 的下一张子票不再改字典。占位符渲染时 split/join：{km} 半径公里数、
+  // {count} 张数、{area} 区域名。attribution 是 LINZ 署名链接的文字，
+  // attributionPrefix 是它前面的版权方。
+  "worker.jobs.view.label": "View",
+  "worker.jobs.view.list": "List",
+  "worker.jobs.view.map": "Map",
+  "worker.jobs.map.unavailableTitle": "Map unavailable",
+  "worker.jobs.map.unavailableDescription":
+    "The map can't be shown right now. The list still works.",
+  "worker.jobs.map.attribution": "CC BY 4.0",
+  "worker.jobs.map.attributionPrefix": "© Toitū Te Whenua LINZ",
+  "worker.jobs.map.radiusLabel": "Radius",
+  "worker.jobs.map.radiusOption": "{km} km",
+  "worker.jobs.map.clusterLabel": "{count} jobs in {area}",
+  "worker.jobs.map.closeCards": "Close",
+  "worker.jobs.map.loading": "Loading map…",
+  "worker.jobs.map.unplaced":
+    "{count} jobs can't be placed on the map — see the list",
   // 距离说明（#2426）：排序切换上方一行注明估算口径，{area} 填当前常驻
   // 区域（「suburb, city」；t 不支持插值，渲染时 split/join）。没有常驻
   // 区域（没有 Worker 资料）时列表必为空、排序条不渲染，noHomeArea 并进
