@@ -10,7 +10,7 @@
 // 显示原标题）。
 // mock 夹具见 app/test/worker-routes.ts（写法源自 app/routes/requester.jobs.test.ts /
 // requester.jobs.$jobId.test.ts）。
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/worker.jobs";
 import type { Route as IndexRoute } from "./+types/worker.index";
@@ -1529,4 +1529,65 @@ describe("/worker/jobs loader：未核验横幅的核验状态（#2520）", () =
     expect(withFive.rows).toHaveLength(5);
     expect({ ...counted.calls }).toEqual({ latestFor: 1, verifiedWorkerIds: 1 });
   });
+});
+
+// #2574：loader 下发视图（只有精确的 ?view=map 是地图，非法值的全类别
+// 由 app/worker/job-view.test.ts 覆盖）与底图 key（trim 后的值，没配为
+// null）。env 一律显式 stub 成字符串：undefined 时 readBasemapKey 会去读
+// 工作目录的 .env，测试不能受宿主文件影响。
+describe("/worker/jobs loader：视图与底图 key（#2574）", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  async function loadAs(query: string) {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    return (await loader(jobsLoaderArgs({ Cookie: cookie }, query))) as {
+      view: unknown;
+      basemapKey: unknown;
+      sort: unknown;
+    };
+  }
+
+  it("没配 key（空串）：basemapKey 为 null；不带 ?view：view 为 list", async () => {
+    vi.stubEnv("LINZ_BASEMAPS_API_KEY", "");
+    const result = await loadAs("");
+
+    expect(result.basemapKey).toBeNull();
+    expect(result.view).toBe("list");
+  });
+
+  it("key 只有空白：basemapKey 为 null", async () => {
+    vi.stubEnv("LINZ_BASEMAPS_API_KEY", "   ");
+    const result = await loadAs("");
+
+    expect(result.basemapKey).toBeNull();
+  });
+
+  it("配了 \"  k1  \"：basemapKey 为 trim 后的 \"k1\"", async () => {
+    vi.stubEnv("LINZ_BASEMAPS_API_KEY", "  k1  ");
+    const result = await loadAs("");
+
+    expect(result.basemapKey).toBe("k1");
+  });
+
+  it("?view=map：view 为 map，sort 不受影响", async () => {
+    vi.stubEnv("LINZ_BASEMAPS_API_KEY", "k1");
+    const result = await loadAs("?sort=distance&view=map");
+
+    expect(result.view).toBe("map");
+    expect(result.sort).toBe("distance");
+  });
+
+  it.each(["?view=MAP", "?view=%EF%BD%8D%EF%BD%81%EF%BD%90", "?view=map%09", "?view="])(
+    "%s：view 回落 list",
+    async (query) => {
+      vi.stubEnv("LINZ_BASEMAPS_API_KEY", "k1");
+      const result = await loadAs(query);
+
+      expect(result.view).toBe("list");
+    },
+  );
 });
