@@ -14,6 +14,7 @@ import { PayoutLineAlreadySettledError } from "./payout-result";
 import type { NewPayoutBatchLine } from "./ports";
 import { PRESET_CATEGORIES, snapshotOf } from "./category";
 import { PRESET_CREDENTIAL_TYPES } from "./credential-type";
+import { noShowGraceMinutesOf } from "./no-show";
 import type { NewLedgerEntry } from "./ledger";
 import { maskNzBankAccount } from "../worker/bank-account";
 import { isGrabRejectedError } from "./marketplace/assignments";
@@ -841,10 +842,12 @@ export function repositoryContract(
       const list = await repo.listCategories();
       const presetIds = new Set(PRESET_CATEGORIES.map((c) => c.id));
       for (const preset of PRESET_CATEGORIES) {
-        expect(
-          list.find((c) => c.id === preset.id),
-          preset.id,
-        ).toEqual(preset);
+        // 预置定义不带 noShowGraceMinutes（#2544）：PG 迁移 0092 回填 30，
+        // fake 构造时补同值，读回都带默认。
+        expect(list.find((c) => c.id === preset.id), preset.id).toEqual({
+          ...preset,
+          noShowGraceMinutes: 30,
+        });
       }
       // 只看预置行的顺序：自建的 test- 行不该插进去打断 1–15。
       expect(list.filter((c) => presetIds.has(c.id)).map((c) => c.id)).toEqual(
@@ -883,6 +886,8 @@ export function repositoryContract(
         evidenceType: "before-after",
         requiredCredential: "plumber",
         active: true,
+        // NOT NULL 列（#2544）：读回总是带值，fixtures 显式写 30 才能整对象相等。
+        noShowGraceMinutes: 30,
       };
       expect(await repo.saveCategory(category)).toEqual(category);
       expect(await repo.getCategory(id)).toEqual(category);
@@ -902,6 +907,7 @@ export function repositoryContract(
         serviceFeeRate: { bps: 300, fixed: 0 },
         evidenceType: "before-after",
         active: false,
+        noShowGraceMinutes: 30,
       };
       expect(await repo.saveCategory(updated)).toEqual(updated);
       const read = await repo.getCategory(id);
@@ -924,6 +930,7 @@ export function repositoryContract(
         serviceFeeRate: { bps: 300, fixed: 0 },
         evidenceType: "before-after",
         active: true,
+        noShowGraceMinutes: 30,
       };
       expect(await repo.createCategory(category)).toEqual({
         ok: true,
@@ -956,6 +963,42 @@ export function repositoryContract(
         }),
       ).toEqual({ ok: false, reason: "duplicate-id" });
       expect(await repo.getCategory("plumbing")).toEqual(plumbing);
+    });
+
+    // #2544：宽限分钟数不传时新建读回默认 30（PG 列默认值 / fake 同语义），
+    // 保存 45 读回 45；再覆盖保存不带字段保留 45（PG 不写键、不动该列），
+    // 不能悄悄改回默认。
+    it("No-show 宽限分钟：新建不传读回 30，保存 45 读回 45，再覆盖不传保留 45", async () => {
+      const id = `test-${crypto.randomUUID()}`;
+      const base: Category = {
+        id,
+        sortOrder: 902,
+        callOutFee: 4_000,
+        minPhotos: 2,
+        warrantyDays: 7,
+        serviceFeeRate: { bps: 300, fixed: 0 },
+        evidenceType: "before-after",
+        active: true,
+      };
+      const created = await repo.createCategory(base);
+      if (!created.ok) {
+        throw new Error("新建 Category 应成功");
+      }
+      expect(created.category.noShowGraceMinutes).toBe(30);
+      expect(noShowGraceMinutesOf(created.category)).toBe(30);
+      expect((await repo.getCategory(id))?.noShowGraceMinutes).toBe(30);
+
+      const saved = await repo.saveCategory({ ...base, noShowGraceMinutes: 45 });
+      expect(saved.noShowGraceMinutes).toBe(45);
+      expect((await repo.getCategory(id))?.noShowGraceMinutes).toBe(45);
+      expect(
+        (await repo.listCategories()).find((c) => c.id === id)
+          ?.noShowGraceMinutes,
+      ).toBe(45);
+
+      const overwritten = await repo.saveCategory(base);
+      expect(overwritten.noShowGraceMinutes).toBe(45);
+      expect((await repo.getCategory(id))?.noShowGraceMinutes).toBe(45);
     });
 
     it("saveJob 带不存在的 categoryId 抛 CategoryNotFoundError，且不落库", async () => {

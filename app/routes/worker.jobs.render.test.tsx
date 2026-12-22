@@ -718,3 +718,20 @@ describe("/worker/jobs 渲染：使用当前位置按钮（#2497）", () => {
     expect(html.match(/距离按你的常驻地址估算：/g)).toHaveLength(1);
   });
 });
+
+// #2498：失败提示只来自点击后的失败回调，SSR 输出（hydration 首帧一致）
+// 一律没有；从 sessionStorage 恢复的路径在 effect 里，也不碰这条渲染。
+// distance-note 唯一是否定断言不空过的前提（#1101）。
+describe("/worker/jobs 渲染：定位失败提示（#2498）", () => {
+  it("SSR（挂载前）不渲染失败提示，说明行唯一且照常渲染", () => {
+    const html = renderJobs(ROWS);
+
+    expect(html.match(/data-testid="distance-note"/g)).toHaveLength(1);
+    expect(html).not.toContain("location-failed");
+    // 文案没接上（键名漏译会原样渲染出来）也不会被误当成已有提示。
+    expect(html).not.toContain("currentLocationFailed");
+    expect(html).not.toContain("Couldn");
+    // 说明行本身照常在（提示是加在按钮区的，不动它）。
+    expect(html).toContain("Distances are estimated from your home area:");
+  });
+});

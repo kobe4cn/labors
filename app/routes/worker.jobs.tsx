@@ -33,6 +33,11 @@ import { isWorkerProfileComplete } from "../worker/profile-completeness";
 import { WorkerBanNotice } from "../worker/ban-notice";
 import { parseJobSort, sortOpenJobs } from "../worker/open-job-sort";
 import { applyCurrentLocation } from "../worker/current-location-distance";
+import {
+  clearCurrentLocation,
+  readCurrentLocation,
+  writeCurrentLocation,
+} from "../worker/current-location-store";
 import type { LatLng } from "../core/distance";
 import { requestLocation } from "../worker/request-location";
 import { useJobListLive } from "../worker/use-job-list-live";
@@ -295,16 +300,29 @@ export default function WorkerJobsPage() {
   // hook 必须在下面的 rows.length === 0 提前 return 之前调用。
   useJobListLive();
 
-  // 「使用当前位置」（#2497，ADR 0020）：定位只放组件状态，不上传服务
-  // 器——不进 URL、表单、fetcher、日志。初始 null：SSR 与客户端首帧都
-  // 渲染服务端的常驻区域版本（hydration 一致），进页不弹定位授权。
+  // 「使用当前位置」（#2497，ADR 0020）：定位不上传服务器——不进 URL、
+  // 表单、fetcher、日志；组件状态之外只在浏览器端 sessionStorage 里保
+  // 一份（#2498，见 current-location-store），同一次会话里切排序、往返
+  // 详情页不再重复授权。初始 null：SSR 与客户端首帧都渲染服务端的常驻
+  // 区域版本（hydration 一致），进页不弹定位授权。
   const [position, setPosition] = useState<LatLng | null>(null);
+  // 拿不到定位（拒绝 / 不可用 / 超时 / 不支持）的一句提示（#2498）：
+  // 常驻区域估算照旧；只在点击后的失败回调里置 true，从 sessionStorage
+  // 恢复不算失败，成功后清掉。
+  const [locationFailed, setLocationFailed] = useState(false);
   // 「使用当前位置」按钮只在挂载后渲染（票面：没开 JS 时页面照常是
   // 服务端渲染的常驻区域版本）；渲染期不读 navigator（SSR 会报错，
   // hydration 也不一致）。
   const [mounted, setMounted] = useState(false);
   useEffect(() => {
     setMounted(true);
+    // 会话内保持（#2498）：重新挂载（往返详情页、切排序返回）时从
+    // sessionStorage 恢复上次的定位；坏值在这里被当作没有并清掉。
+    // 恢复路径不置失败标志——没有发生新的一次失败。
+    const saved = readCurrentLocation();
+    if (saved !== null) {
+      setPosition(saved);
+    }
   }, []);
   // 拿到定位后现算距离与排序（#2497）：纯函数见 current-location-distance。
   // SSE 刷新（上面的 useJobListLive）只会整体替换 rows、不卸载组件，
@@ -383,11 +401,15 @@ export default function WorkerJobsPage() {
       )}
       {/* 「使用当前位置」（#2497，ADR 0020）：Worker 点了按钮浏览器才
           请求定位，按钮只在挂载后渲染（SSR 输出没有它，进页不弹授权）。
-          拿不到定位（拒绝 / 不可用 / 超时）保持常驻区域版本，提示由
-          #2446 的第二张子票做。浏览器给的位置也是不可信输入：校验是
-          有限数字才进状态；坐标只进组件状态，不进 URL / 表单 / fetcher
-          / 日志（ADR 0020「设备定位不上传服务器」）。requestLocation 的
-          done 只调一次，晚到的回调不会覆盖已更新的状态。 */}
+          拿不到定位（拒绝 / 不可用 / 超时 / 不支持）回到常驻区域版本——
+          之前拿到过的定位也作废，组件状态与 sessionStorage 一并清掉——
+          按钮下出一句 info 提示（#2498），页面不报错；拿到后写进
+          sessionStorage 保持到会话结束，提示随之消失；从 sessionStorage
+          恢复时不出提示。浏览器给的位置也是不可信输入：
+          校验是有限数字才进状态；坐标只进组件状态与 sessionStorage，
+          不进 URL / 表单 / fetcher / 日志（ADR 0020「设备定位不上传
+          服务器」）。requestLocation 的 done 只调一次，晚到的回调不会
+          覆盖已更新的状态。 */}
       {mounted && (
         <div>
           <Button
@@ -397,7 +419,14 @@ export default function WorkerJobsPage() {
             data-testid="use-current-location"
             onClick={() => {
               requestLocation(navigator.geolocation, (fix) => {
-                if (fix === undefined) return;
+                if (fix === undefined) {
+                  // 之前成功过（或从 sessionStorage 恢复）也一并作废：页面
+                  // 回到常驻区域估算，和提示「仍按常驻地址估算」一致。
+                  setPosition(null);
+                  clearCurrentLocation();
+                  setLocationFailed(true);
+                  return;
+                }
                 const { latitude, longitude } = fix.coords;
                 if (
                   typeof latitude === "number" &&
@@ -405,13 +434,25 @@ export default function WorkerJobsPage() {
                   typeof longitude === "number" &&
                   Number.isFinite(longitude)
                 ) {
-                  setPosition({ lat: latitude, lng: longitude });
+                  const fixLatLng = { lat: latitude, lng: longitude };
+                  setPosition(fixLatLng);
+                  writeCurrentLocation(fixLatLng);
+                  setLocationFailed(false);
                 }
               });
             }}
           >
             {t(lang, "worker.jobs.useCurrentLocation")}
           </Button>
+          {/* 失败提示（#2498）：info 用 role="status"，不打断读屏；常驻
+              说明（上面 distance-note）与服务端距离照旧。 */}
+          {locationFailed && (
+            <div className="mt-2" data-testid="location-failed">
+              <Alert tone="info">
+                {t(lang, "worker.jobs.currentLocationFailed")}
+              </Alert>
+            </div>
+          )}
         </div>
       )}
       {/* 排序切换（#1829）：纯 GET 导航（链接换 ?sort=），当前项高亮 +
