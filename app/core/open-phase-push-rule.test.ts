@@ -40,6 +40,11 @@ const minutes = (base: Date, n: number) => new Date(base.getTime() + n * 60_000)
 async function setup(options: {
   /** 短信白名单的谓词（#2471），传给 openPhasePushRule。 */
   smsAllows?: (phone: string) => boolean;
+  /** 身份核验门禁的谓词（#2567），传给两条推送规则。 */
+  verifiedWorkers?: (
+    ids: readonly string[],
+    today: string,
+  ) => Promise<ReadonlySet<string>>;
 } = {}) {
   const clock = new FakeClock(NOW);
   const repo = new InMemoryRepository();
@@ -62,15 +67,22 @@ async function setup(options: {
     photos: new InMemoryPhotoStore(),
     sms: new FakeSmsSender(),
     dueRules: [
-      // smsAllows 两条规则都透传（与 marketplace.server.ts 的接线一致）：
-      // 首轮推送归 newJobPushRule，补推归 openPhasePushRule。
-      newJobPushRule({ repo, notifier, clock, smsAllows: options.smsAllows }),
+      // smsAllows、verifiedWorkers 两条规则都透传（与 marketplace.server.ts
+      // 的接线一致）：首轮推送归 newJobPushRule，补推归 openPhasePushRule。
+      newJobPushRule({
+        repo,
+        notifier,
+        clock,
+        smsAllows: options.smsAllows,
+        verifiedWorkers: options.verifiedWorkers,
+      }),
       openPhasePushRule({
         repo,
         notifier,
         clock,
         onPhaseAdvanced: (jobId) => handleAdvanced(jobId),
         smsAllows: options.smsAllows,
+        verifiedWorkers: options.verifiedWorkers,
       }),
     ],
   });
@@ -277,6 +289,43 @@ describe("openPhasePushRule（advanceToNow 注入 dueRules）", () => {
     expect(recipients(notifier)).toEqual([inside.id]);
     expect(claimedFor).toEqual([inside.id]);
     expect(claimedFor).not.toContain(outsideCertified.id);
+  });
+
+  it("身份核验门禁（#2567）：传了 verifiedWorkers 时，未核验的没有推送记录（claimJobPush 不被调用）——首轮的 Favorite 被跳过，补推轮里已核验的照常补推", async () => {
+    // 谓词按这个集合判定，Worker 建好后把已核验的 id 放进去。
+    const verifiedIds = new Set<string>();
+    const { clock, repo, marketplace, notifier } = await setup({
+      verifiedWorkers: async (ids) =>
+        new Set([...ids].filter((id) => verifiedIds.has(id))),
+    });
+    const requester = await repo.createUser({
+      phone: "+64210000001",
+      role: "requester",
+    });
+    // unverified 是 Favorite（专属期有资格）、verified 是 certified
+    //（Priority Window 才新获得资格）：首轮挡住未核验的 Favorite，
+    // 补推轮放行已核验的 certified。
+    const unverified = await workerWithProfile(repo, "+64210000002");
+    const verified = await workerWithProfile(repo, "+64210000003");
+    certifyWorker(repo, verified.id);
+    verifiedIds.add(verified.id);
+    await repo.setRequesterMark(requester.id, unverified.id, "favorite");
+    const claimedFor = claimSpy(repo);
+    const job = await marketplace.publishJob(publishInput(requester.id));
+
+    // 第一轮（发布时刻，专属期）：未核验的 Favorite 整条跳过——不抢
+    // 名额、不写推送记录、不发通知；verified 没资格，本来就不推。
+    await marketplace.advanceToNow();
+    expect(recipients(notifier)).toEqual([]);
+    expect(claimedFor).toEqual([]);
+
+    // 第二轮（Priority Window 内）：verified 新获得资格且已核验，照常
+    // 补推；未核验的 Favorite 即使到了开放阶段也不补推。
+    clock.set(minutes(FAVORITE_UNTIL, 5));
+    await marketplace.advanceToNow();
+    expect(recipients(notifier)).toEqual([verified.id]);
+    expect(claimedFor).toEqual([verified.id]);
+    expect(claimedFor).not.toContain(unverified.id);
   });
 
   it("一次拨过两个边界：新获得资格的每人只收到一条（b0 取最早的边界，差集按它前一刻判定）", async () => {
