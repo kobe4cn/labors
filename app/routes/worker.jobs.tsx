@@ -36,6 +36,7 @@ import { applyCurrentLocation } from "../worker/current-location-distance";
 import {
   clearCurrentLocation,
   readCurrentLocation,
+  toValidLatLng,
   writeCurrentLocation,
 } from "../worker/current-location-store";
 import type { LatLng } from "../core/distance";
@@ -386,14 +387,16 @@ export default function WorkerJobsPage() {
     <div className="flex flex-col gap-3">
       {banNotice}
       {hint}
-      {/* 距离说明（#2426 / #2497）：拿到定位时改标口径「按当前位置」，
+      {/* 距离说明（#2426 / #2497 / #2577）：拿到定位时换成完整句子「距离
+          按你的当前位置估算」（只会在挂载后出现：position 只在 effect 和
+          点击回调里置值，SSR 与首帧都是常驻句子），
           没有时照旧注明按常驻区域估算并带上当前常驻区域，「按距离」才
           有可解释的依据；没有常驻区域时列表必为空（isJobVisibleToWorker
           对无资料返回 false）、走不到这里，提示并进上面的 hint。 */}
       {homeArea !== null && (
         <p data-testid="distance-note" className="text-sm text-muted-foreground">
           {located.basis === "current"
-            ? t(lang, "worker.jobs.distanceBasis.current")
+            ? t(lang, "worker.jobs.distanceNote.current")
             : t(lang, "worker.jobs.distanceNote")
                 .split("{area}")
                 .join(`${homeArea.suburb}, ${homeArea.city}`)}
@@ -406,44 +409,63 @@ export default function WorkerJobsPage() {
           按钮下出一句 info 提示（#2498），页面不报错；拿到后写进
           sessionStorage 保持到会话结束，提示随之消失；从 sessionStorage
           恢复时不出提示。浏览器给的位置也是不可信输入：
-          校验是有限数字才进状态；坐标只进组件状态与 sessionStorage，
+          经 toValidLatLng 校验是有限且在范围内的数字才进状态（#2577）；坐标只进组件状态与 sessionStorage，
           不进 URL / 表单 / fetcher / 日志（ADR 0020「设备定位不上传
           服务器」）。requestLocation 的 done 只调一次，晚到的回调不会
           覆盖已更新的状态。 */}
       {mounted && (
         <div>
-          <Button
-            type="button"
-            variant="secondary"
-            size="md"
-            data-testid="use-current-location"
-            onClick={() => {
-              requestLocation(navigator.geolocation, (fix) => {
-                if (fix === undefined) {
-                  // 之前成功过（或从 sessionStorage 恢复）也一并作废：页面
-                  // 回到常驻区域估算，和提示「仍按常驻地址估算」一致。
-                  setPosition(null);
-                  clearCurrentLocation();
-                  setLocationFailed(true);
-                  return;
-                }
-                const { latitude, longitude } = fix.coords;
-                if (
-                  typeof latitude === "number" &&
-                  Number.isFinite(latitude) &&
-                  typeof longitude === "number" &&
-                  Number.isFinite(longitude)
-                ) {
-                  const fixLatLng = { lat: latitude, lng: longitude };
+          {located.basis === "current" ? (
+            // 「改回常驻地址」（#2577）：只动浏览器状态——清组件状态和
+            // sessionStorage，距离与排序由 applyCurrentLocation(null) 直接
+            // 回到服务端下发的常驻版本，不发请求。
+            <Button
+              type="button"
+              variant="secondary"
+              size="md"
+              data-testid="use-home-location"
+              onClick={() => {
+                setPosition(null);
+                clearCurrentLocation();
+                setLocationFailed(false);
+              }}
+            >
+              {t(lang, "worker.jobs.useHomeLocation")}
+            </Button>
+          ) : (
+            <Button
+              type="button"
+              variant="secondary"
+              size="md"
+              data-testid="use-current-location"
+              onClick={() => {
+                requestLocation(navigator.geolocation, (fix) => {
+                  // 拿不到定位，或浏览器给的坐标不是有限的、在范围内的
+                  // 数字（#2577）：都按失败处理。之前成功过（或从
+                  // sessionStorage 恢复）也一并作废：页面回到常驻区域
+                  // 估算，和提示「仍按常驻地址估算」一致。
+                  const fixLatLng =
+                    fix === undefined
+                      ? null
+                      : toValidLatLng({
+                          lat: fix.coords.latitude,
+                          lng: fix.coords.longitude,
+                        });
+                  if (fixLatLng === null) {
+                    setPosition(null);
+                    clearCurrentLocation();
+                    setLocationFailed(true);
+                    return;
+                  }
                   setPosition(fixLatLng);
                   writeCurrentLocation(fixLatLng);
                   setLocationFailed(false);
-                }
-              });
-            }}
-          >
-            {t(lang, "worker.jobs.useCurrentLocation")}
-          </Button>
+                });
+              }}
+            >
+              {t(lang, "worker.jobs.useCurrentLocation")}
+            </Button>
+          )}
           {/* 失败提示（#2498）：info 用 role="status"，不打断读屏；常驻
               说明（上面 distance-note）与服务端距离照旧。 */}
           {locationFailed && (

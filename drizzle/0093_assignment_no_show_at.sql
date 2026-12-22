@@ -1,0 +1,1 @@
+ALTER TABLE "assignments" ADD COLUMN "no_show_at" timestamp with time zone;

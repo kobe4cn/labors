@@ -1,5 +1,5 @@
-import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
-import { unionAll } from "drizzle-orm/pg-core";
+import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, notExists, or, sql } from "drizzle-orm";
+import { alias, unionAll } from "drizzle-orm/pg-core";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
@@ -480,6 +480,7 @@ function assignmentFromRow(row: AssignmentRow): Assignment {
   if (row.acceptedAt !== null) assignment.acceptedAt = row.acceptedAt;
   // Abandonment（#629）的时刻：旧数据 NULL 不放键
   if (row.abandonedAt !== null) assignment.abandonedAt = row.abandonedAt;
+  if (row.noShowAt !== null) assignment.noShowAt = row.noShowAt;
   // 自动成交时刻（#1997）：手动 Grab 为 NULL，不放键
   if (row.autoGrabbedAt !== null) assignment.autoGrabbedAt = row.autoGrabbedAt;
   return assignment;
@@ -2536,6 +2537,8 @@ export class PostgresRepository implements Repository {
         acceptedAt: next.acceptedAt ?? null,
         // Abandonment（#629）：不带时写 NULL（整体覆盖语义，同上）
         abandonedAt: next.abandonedAt ?? null,
+        // No-show（#2546）：不带时写 NULL（整体覆盖语义，同上）
+        noShowAt: next.noShowAt ?? null,
         // 自动成交时刻（#1997）：整体覆盖语义同上。调用方的 next 都从
         // 存储读出、带着这一列，状态推进（含放弃转 withdrawn）原样写
         // 回；成交后没有任何命令会清它。
@@ -2632,6 +2635,65 @@ export class PostgresRepository implements Repository {
       )
       .orderBy(schema.assignments.jobId, schema.assignments.seq);
     return rows;
+  }
+
+  async listOverdueGrabbedAssignments(
+    now: Date,
+  ): Promise<Array<{ assignment: Assignment; job: Job }>> {
+    // 一条查询（#1101，口径见端口注释）：只做粗筛，宽限由规则再算。
+    const rows = await this.db
+      .select({ assignment: schema.assignments, job: schema.jobs })
+      .from(schema.assignments)
+      .innerJoin(schema.jobs, eq(schema.assignments.jobId, schema.jobs.id))
+      .where(
+        and(
+          eq(schema.assignments.status, "grabbed"),
+          isNull(schema.assignments.noShowAt),
+          isNull(schema.assignments.abandonedAt),
+          eq(schema.jobs.status, "grabbed"),
+          lte(schema.jobs.timeWindowStart, now),
+        ),
+      )
+      .orderBy(schema.assignments.seq);
+    return rows.map((row) => ({
+      assignment: assignmentFromRow(row.assignment),
+      job: jobFromRow(row.job),
+    }));
+  }
+
+  async listUnresolvedNoShows(): Promise<
+    Array<{ assignment: Assignment; job: Job }>
+  > {
+    // 一条查询（#1101）：NOT EXISTS 排除同一 Job 上 seq 更大的行——Job
+    // 重新放出、被别人 Grab 后旧的 No-show 行不再被选中（端口注释）。
+    const newer = alias(schema.assignments, "newer_assignment");
+    const rows = await this.db
+      .select({ assignment: schema.assignments, job: schema.jobs })
+      .from(schema.assignments)
+      .innerJoin(schema.jobs, eq(schema.assignments.jobId, schema.jobs.id))
+      .where(
+        and(
+          isNotNull(schema.assignments.noShowAt),
+          isNull(schema.assignments.abandonedAt),
+          eq(schema.jobs.status, "grabbed"),
+          notExists(
+            this.db
+              .select({ one: sql`1` })
+              .from(newer)
+              .where(
+                and(
+                  eq(newer.jobId, schema.assignments.jobId),
+                  gt(newer.seq, schema.assignments.seq),
+                ),
+              ),
+          ),
+        ),
+      )
+      .orderBy(schema.assignments.seq);
+    return rows.map((row) => ({
+      assignment: assignmentFromRow(row.assignment),
+      job: jobFromRow(row.job),
+    }));
   }
 
   async listLatestJobsForWorkers(

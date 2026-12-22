@@ -735,3 +735,32 @@ describe("/worker/jobs 渲染：定位失败提示（#2498）", () => {
     expect(html).toContain("Distances are estimated from your home area:");
   });
 });
+
+// #2577：「改回常驻地址」按钮和「距离按你的当前位置估算」整句只在挂载后、
+// 拿到定位时渲染；SSR 输出（没开 JS / hydration 首帧）必须是常驻版本。
+// 点击流程在 e2e/worker-jobs-current-location.spec.ts。
+describe("/worker/jobs 渲染：改回常驻地址（#2577）", () => {
+  it("en：SSR 没有改回按钮与当前位置整句，说明行仍是常驻句子", () => {
+    const html = renderJobs(ROWS);
+
+    expect(html.match(/data-testid="distance-note"/g)).toHaveLength(1);
+    expect(
+      html.match(/Distances are estimated from your home area:/g),
+    ).toHaveLength(1);
+    expect(html).not.toContain("use-home-location");
+    expect(html).not.toContain("Use home address");
+    expect(html).not.toContain("estimated from your current location");
+    expect(html).not.toContain("useHomeLocation");
+    expect(html).not.toContain("distanceNote.current");
+  });
+
+  it("zh-CN：SSR 同样没有「改回常驻地址」与「距离按你的当前位置估算」", () => {
+    const html = renderJobs(ROWS, "zh-CN");
+
+    expect(html.match(/data-testid="distance-note"/g)).toHaveLength(1);
+    expect(html.match(/距离按你的常驻地址估算：/g)).toHaveLength(1);
+    expect(html).not.toContain("use-home-location");
+    expect(html).not.toContain("改回常驻地址");
+    expect(html).not.toContain("距离按你的当前位置估算");
+  });
+});

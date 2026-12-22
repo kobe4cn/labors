@@ -443,6 +443,9 @@ export const assignments = pgTable(
      * 唯一索引位（Job 可再被 Grab）；旧数据全为 NULL，读回不带键。
      */
     abandonedAt: timestamp("abandoned_at", { withTimezone: true, mode: "date" }),
+    // No-show 判定时刻（#2546）：有值即因 No-show 进入 withdrawn。可空、
+    // 不参与 assignments_job_id_active_unique（#2533 D3，由 #2555 重建）。
+    noShowAt: timestamp("no_show_at", { withTimezone: true, mode: "date" }),
     /**
      * 自动抢到（Auto Grab）的成交时刻（#1997，ADR 0014「上限和间隔
      * 怎么算」）：调度进程代抢成交时写入，手动 Grab 保持 NULL。每天

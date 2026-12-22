@@ -1488,6 +1488,75 @@ describePg("listAutoGrabsSince 查库次数（PG 专属，#1997）", () => {
   });
 });
 
+// No-show 规则（#2546）每轮各调一次 listOverdueGrabbedAssignments 与
+// listUnresolvedNoShows，#1101：查库次数是常数，不随 Job / Assignment 数增长。
+describePg("No-show 查询的查库次数（PG 专属，#2546）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  /** 造 count 张 grabbed 的 Job（每张不同 Worker），偶数下标判成 No-show。 */
+  async function seed(from: number, count: number): Promise<void> {
+    for (let n = from; n < from + count; n += 1) {
+      const job = await repo.saveJob({
+        requesterId: "requester-1",
+        title: `Job ${n}`,
+        description: { text: "d", lang: "en" },
+        price: 10_000,
+        timeWindow: {
+          start: new Date("2026-01-05T09:00:00.000Z"),
+          end: new Date("2026-01-05T12:00:00.000Z"),
+        },
+        status: "open",
+        publishedAt: new Date("2026-01-01T08:00:00.000Z"),
+      });
+      const claimed = await repo.claimJob(job.id, `worker-${n}`, new Date("2026-01-05T08:30:00.000Z"));
+      if (claimed === undefined) throw new Error(`claim ${n} 失败`);
+      if (n % 2 === 0) {
+        const written = await repo.transitionAssignment(
+          { ...claimed, status: "withdrawn", noShowAt: new Date("2026-01-05T09:30:00.000Z") },
+          { status: "grabbed", rejections: 0, variations: 0, variationPending: false, disputed: false },
+        );
+        if (written === undefined) throw new Error(`No-show ${n} 没写成`);
+      }
+    }
+  }
+
+  async function countQueries(run: () => Promise<unknown[]>, expectedRows: number) {
+    const query = vi.spyOn(pool, "query");
+    try {
+      expect(await run()).toHaveLength(expectedRows);
+      expect(query).toHaveBeenCalledTimes(1);
+    } finally {
+      query.mockRestore();
+    }
+  }
+
+  it("两条查询各一次查库，Job / Assignment 从 2 条增到 8 条仍是一次", async () => {
+    const now = new Date("2026-01-05T10:00:00.000Z");
+    await seed(0, 2);
+    await countQueries(() => repo.listOverdueGrabbedAssignments(now), 1);
+    await countQueries(() => repo.listUnresolvedNoShows(), 1);
+
+    await seed(2, 6);
+    await countQueries(() => repo.listOverdueGrabbedAssignments(now), 4);
+    await countQueries(() => repo.listUnresolvedNoShows(), 4);
+  });
+});
+
 // 网关外退款登记（#1995 拆 2/5）的 PG 专属部分：只追加触发器（手写在
 // 迁移 0080，不进 snapshot，只能靠用例锁住）、审计行内容、列表查库次数，
 // 以及并发时预检没看到、插入撞唯一约束 / 主键也映射成业务结果。

@@ -1,6 +1,7 @@
 // Category 编辑页（#180，运营后台 2/3）：Operator（普通运营和财务都放行）
 // 修改 Call-out Fee、最少照片、Price Guide、质保期、Service Fee 费率与
-// 证据类型。修改只影响之后发布的 Job——已发布 Job 的快照在发布时写入，
+// 证据类型（#2545 起含 No-show 宽限分钟数）。修改只影响之后发布的
+// Job——已发布 Job 的快照在发布时写入，
 // 这里只 saveCategory，不回写旧 Job（快照端到端由 #265 验收）。
 // #337 起同页停用 / 重新启用：停用后不能再选来发布新 Job（Core 拒绝、
 // 发布页下拉过滤），已有 Job 不受影响。
@@ -13,6 +14,7 @@ import { data, Form, redirect, useActionData, useLoaderData, useNavigation } fro
 import type { Route } from "./+types/operator.categories.$categoryId";
 
 import { requireOperator } from "../auth/session.server";
+import { noShowGraceMinutesOf } from "../core/no-show";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { formResultOf } from "../form-result";
@@ -93,6 +95,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       feePercent: bpsToInput(category.serviceFeeRate.bps),
       feeFixed: centsToInput(category.serviceFeeRate.fixed),
       evidenceType: category.evidenceType,
+      noShowGraceMinutes: String(noShowGraceMinutesOf(category)),
     } satisfies Record<CategoryField, string>,
   };
 }
@@ -291,6 +294,19 @@ export default function OperatorCategoryEditPage() {
                   name="warrantyDays"
                   inputMode="numeric"
                   defaultValue={filled.warrantyDays}
+                />
+              )}
+            </Field>
+            <Field
+              label={t(lang, "operator.categoryEdit.field.noShowGraceMinutes")}
+              error={errorFor("noShowGraceMinutes")}
+            >
+              {(control) => (
+                <Input
+                  {...control}
+                  name="noShowGraceMinutes"
+                  inputMode="numeric"
+                  defaultValue={filled.noShowGraceMinutes}
                 />
               )}
             </Field>
