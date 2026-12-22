@@ -272,7 +272,7 @@ function expectedCsv(
         line.accountName,
         line.accountNumber,
         `${Math.trunc(line.amount / 100)}.${String(line.amount % 100).padStart(2, "0")}`,
-        "Labors",
+        "Worko",
         "Payout",
         `P${payout.seq}-${line.lineNo}`,
       ].join(","),
@@ -541,7 +541,7 @@ test.describe.serial("打款走通检查", () => {
             await expect(cells.nth(1)).toHaveText(bank.accountName);
             await expect(cells.nth(2)).toHaveText(bank.accountNumber);
             await expect(cells.nth(3)).toHaveText("NZ$120.00");
-            await expect(cells.nth(4)).toHaveText("Labors");
+            await expect(cells.nth(4)).toHaveText("Worko");
             await expect(cells.nth(5)).toHaveText("Payout");
             await expect(cells.nth(6)).toHaveText(`P${seq}-${line!.lineNo}`);
             await expect(cells.nth(7)).toHaveText("Pending transfer");
@@ -693,7 +693,7 @@ test.describe.serial("打款走通检查", () => {
             expect(csvRows).toContainEqual(
               expect.stringMatching(
                 new RegExp(
-                  `^${name},${account},120\\.00,Labors,Payout,P${payoutBatch1!.seq}-\\d+$`,
+                  `^${name},${account},120\\.00,Worko,Payout,P${payoutBatch1!.seq}-\\d+$`,
                 ),
               ),
             );
@@ -867,7 +867,7 @@ test.describe.serial("打款走通检查", () => {
             WORKERS.workerB.bank.accountName,
             WORKERS.workerB.bank.accountNumber,
             "NZ$120.00",
-            "Labors",
+            "Worko",
             "Payout",
             `P${payoutBatch2!.seq}-1`,
             "Pending transfer",

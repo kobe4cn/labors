@@ -5,7 +5,7 @@
 import enOperatorReconciliation from "../en/operator-reconciliation";
 
 const zhCN: Record<keyof typeof enOperatorReconciliation, string> = {
-  "operator.reconciliation.metaTitle": "对账 · Labors",
+  "operator.reconciliation.metaTitle": "对账 · Worko",
   "operator.reconciliation.title": "对账",
   "operator.reconciliation.description":
     "账本余额对照打款批次行和 Recovery 各分项，对不上的组标红。",

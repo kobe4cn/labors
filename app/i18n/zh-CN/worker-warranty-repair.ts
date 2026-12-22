@@ -8,7 +8,7 @@
 import enWorkerWarrantyRepair from "../en/worker-warranty-repair";
 
 const zhCN: Record<keyof typeof enWorkerWarrantyRepair, string> = {
-  "worker.warrantyRepair.metaTitle": "返修单 · Labors",
+  "worker.warrantyRepair.metaTitle": "返修单 · Worko",
   "worker.warrantyRepair.title": "返修单",
   "worker.warrantyRepair.job": "工单",
   "worker.warrantyRepair.suburb": "所在城区",

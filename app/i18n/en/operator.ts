@@ -5,7 +5,7 @@ export default {
   // Preset operator display names (#8: names live in the dictionary, keyed by user id)
   "operator.user.operator-2": "Operator 2",
   // Category list page (#179, read-only)
-  "operator.categories.metaTitle": "Categories · Labors",
+  "operator.categories.metaTitle": "Categories · Worko",
   "operator.categories.title": "Categories",
   "operator.categories.description":
     "Job categories maintained by the platform, shown in list order.",
@@ -21,7 +21,7 @@ export default {
   "operator.categories.empty": "No categories yet.",
   "operator.categories.edit": "Edit",
   // Category edit page (#180)
-  "operator.categoryEdit.metaTitle": "Edit category · Labors",
+  "operator.categoryEdit.metaTitle": "Edit category · Worko",
   "operator.categoryEdit.description":
     "Changes apply to Jobs published after saving; existing Jobs keep the parameters captured when they were published.",
   "operator.categoryEdit.section.parameters": "Parameters",
@@ -57,7 +57,7 @@ export default {
     "Choose a credential type from the list.",
   // Category 新增页（#364）。参数字段的标签和错误码复用
   // operator.categoryEdit.*，这里只有标识部分（id / 名称）的键。
-  "operator.categoryNew.metaTitle": "New category · Labors",
+  "operator.categoryNew.metaTitle": "New category · Worko",
   "operator.categoryNew.title": "New category",
   "operator.categoryNew.description":
     "Creates an enabled category listed after the existing ones; it can be selected right away when publishing Jobs.",
@@ -80,7 +80,7 @@ export default {
   // Credential type maintenance page (#493, Credential 2/11): list, add form
   // and activate / deactivate buttons; the nav entry lands with the last
   // sub-ticket of #14, so keys live under their own prefix.
-  "operator.credentialTypes.metaTitle": "Credential types · Labors",
+  "operator.credentialTypes.metaTitle": "Credential types · Worko",
   "operator.credentialTypes.title": "Credential types",
   "operator.credentialTypes.description":
     "Maintains the Credential types Workers can hold; deactivating hides a type from new use without deleting it.",
@@ -111,7 +111,7 @@ export default {
   // Credential review queue (#497, Credential 6/11): pending applications,
   // approve with an expiry date or reject; the nav entry lands with the last
   // sub-ticket of #14, so keys live under their own prefix.
-  "operator.credentials.metaTitle": "Credential review · Labors",
+  "operator.credentials.metaTitle": "Credential review · Worko",
   "operator.credentials.title": "Credential review",
   "operator.credentials.description":
     "Pending Credential applications from Workers, oldest first.",
@@ -143,7 +143,7 @@ export default {
   // app/operator/tier-form.ts; the page and route land with the next
   // sub-ticket, so only the copy is added here. navLink is for #485
   // (Operator shell navigation).
-  "operator.tiers.metaTitle": "Tier rules · Labors",
+  "operator.tiers.metaTitle": "Tier rules · Worko",
   "operator.tiers.title": "Tier rules",
   "operator.tiers.description":
     "Sets the promotion thresholds and the concurrent Assignment limit for each Worker tier.",
@@ -170,7 +170,7 @@ export default {
   // gateway-unavailable notice and the test-payout badge: Run payout builds
   // a pending-transfer batch in production too, and Workers without a bank
   // account are listed separately.
-  "operator.payouts.metaTitle": "Payouts · Labors",
+  "operator.payouts.metaTitle": "Payouts · Worko",
   "operator.payouts.title": "Payouts & reconciliation",
   "operator.payouts.description":
     "Pays every accepted, unpaid Job price to its Worker in one batch.",
@@ -260,7 +260,7 @@ export default {
   // Recovery processing page (#1026, ADR 0012): one row per Worker with an
   // outstanding recovery balance; write-off / collection / collecting come
   // from RecoveryActionKind. The drawer holds one form per operation.
-  "operator.recoveries.metaTitle": "Recovery · Labors",
+  "operator.recoveries.metaTitle": "Recovery · Worko",
   "operator.recoveries.title": "Recovery",
   "operator.recoveries.description":
     "Workers with an outstanding recovery balance and the latest action taken on each.",

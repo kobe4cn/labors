@@ -2,7 +2,7 @@
 // （MASTER.md 第 5 节「双语规则」）。匹配逻辑在 ./hardcoded-text 的
 // findHardcodedText（TypeScript AST）：JSX 文本节点与 aria-label / placeholder /
 // title / alt 的字符串字面量含字母或汉字即命中。
-// 允许清单只有品牌名 Labors 和登录页手机号占位符 021 000 0002（#507 方案 C：
+// 允许清单只有品牌名 Worko 和登录页手机号占位符 021 000 0002（#507 方案 C：
 // 与语言无关的标记 / 示例，不进字典也不扩大允许清单）。
 // 测试文件（*.test.tsx / *.spec.tsx）不扫：它们不渲染进页面，夹具字符串是有意
 // 硬编码的（见 isScannedFile）。
@@ -102,8 +102,8 @@ describe("findHardcodedText", () => {
     { label: "JSX 块注释", source: "{/* 中文注释 */}" },
     { label: "className 属性", source: '<div className="text-sm" />' },
     { label: "value 属性", source: '<input value="request" />' },
-    { label: "带替换的模板字面量", source: "const t = <title>{`${x} · Labors`}</title>;" },
-    { label: "允许清单里的品牌名", source: "<span>Labors</span>" },
+    { label: "带替换的模板字面量", source: "const t = <title>{`${x} · Worko`}</title>;" },
+    { label: "允许清单里的品牌名", source: "<span>Worko</span>" },
     { label: "允许清单里的登录页手机号占位符", source: '<input placeholder="021 000 0002" />' },
     { label: "多行 JSX 里单独一行的布尔属性", source: "const el = (\n  <input\n    disabled\n  />\n);" },
     { label: "表达式里的比较字符串", source: '<p>{x === "conflict" && y}</p>' },

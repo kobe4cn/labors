@@ -57,7 +57,7 @@ describe("dev/ui meta", () => {
     const data = await loader(requestWithCookie());
     const metas = meta({ loaderData: data } as Route.MetaArgs);
 
-    expect(metas).toContainEqual({ title: "UI components · Labors" });
+    expect(metas).toContainEqual({ title: "UI components · Worko" });
   });
 });
 

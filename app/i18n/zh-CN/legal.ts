@@ -4,10 +4,10 @@
 import enLegal from "../en/legal";
 
 const zhCN: Record<keyof typeof enLegal, string> = {
-  "legal.privacy.metaTitle": "隐私政策 · Labors",
-  "legal.privacy.metaDescription": "Labors 如何收集、使用和保护你的个人信息。",
-  "legal.terms.metaTitle": "服务条款 · Labors",
-  "legal.terms.metaDescription": "在 Labors 发布工单或抢单需要遵守的条款。",
+  "legal.privacy.metaTitle": "隐私政策 · Worko",
+  "legal.privacy.metaDescription": "Worko 如何收集、使用和保护你的个人信息。",
+  "legal.terms.metaTitle": "服务条款 · Worko",
+  "legal.terms.metaDescription": "在 Worko 发布工单或抢单需要遵守的条款。",
   "legal.updated": "更新日期",
   "legal.draftBanner.title": "待律师定稿",
   "legal.draftBanner.body": "当前文案是占位草稿，上线前会替换为律师审定的正式版本。",

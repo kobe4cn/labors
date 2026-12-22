@@ -8,7 +8,7 @@
 // Key sets across languages are kept identical via Record<MessageKey, string>.
 export default {
   "organizations.nav": "Organization",
-  "organizations.metaTitle": "My Organizations · Labors",
+  "organizations.metaTitle": "My Organizations · Worko",
   "organizations.title": "My Organizations",
   "organizations.description":
     "Organizations you belong to and your role in each.",
@@ -18,12 +18,12 @@ export default {
   "organizations.paymentMethodLink": "Payment method",
   "organizations.jobsLink": "Jobs",
   "organizations.membersLink": "Members",
-  "organizations.jobs.metaTitle": "Organization jobs · Labors",
+  "organizations.jobs.metaTitle": "Organization jobs · Worko",
   "organizations.jobs.title": "Organization jobs",
   "organizations.jobs.description":
     "All jobs published under this Organization, newest first.",
   "organizations.jobs.empty": "No jobs in this Organization yet",
-  "organizations.members.metaTitle": "Organization members · Labors",
+  "organizations.members.metaTitle": "Organization members · Worko",
   "organizations.members.title": "Organization members",
   "organizations.members.description":
     "Everyone in this Organization. Add registered Requesters by phone number.",
@@ -76,7 +76,7 @@ export default {
     "Admins are not subject to a payment limit",
   "organizations.members.error.limitFailed":
     "Couldn't update this member's payment limit.",
-  "organizations.new.metaTitle": "Register an Organization · Labors",
+  "organizations.new.metaTitle": "Register an Organization · Worko",
   "organizations.new.title": "Register an Organization",
   "organizations.new.description":
     "You will be the admin of the Organization you register.",

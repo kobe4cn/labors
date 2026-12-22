@@ -6,7 +6,7 @@
 import enOperatorJobDetail from "../en/operator-job-detail";
 
 const zhCN: Record<keyof typeof enOperatorJobDetail, string> = {
-  "operator.jobDetail.metaTitle": "工单 · Labors",
+  "operator.jobDetail.metaTitle": "工单 · Worko",
   "operator.jobDetail.description": "只读的工单详情，供运营电话核对使用。",
   "operator.jobDetail.backToList": "返回工单列表",
   // 财务 Operator 专属入口，去网关外退款登记页（#2094）。

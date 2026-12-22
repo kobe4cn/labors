@@ -10,7 +10,7 @@ import enOrganizations from "../en/organizations";
 
 const zhCN: Record<keyof typeof enOrganizations, string> = {
   "organizations.nav": "Organization",
-  "organizations.metaTitle": "我的 Organization · Labors",
+  "organizations.metaTitle": "我的 Organization · Worko",
   "organizations.title": "我的 Organization",
   "organizations.description": "你所属的 Organization 以及你在其中的角色。",
   "organizations.empty": "你还没有加入任何 Organization",
@@ -19,12 +19,12 @@ const zhCN: Record<keyof typeof enOrganizations, string> = {
   "organizations.paymentMethodLink": "付款方式",
   "organizations.jobsLink": "工单",
   "organizations.membersLink": "成员",
-  "organizations.jobs.metaTitle": "Organization 工单 · Labors",
+  "organizations.jobs.metaTitle": "Organization 工单 · Worko",
   "organizations.jobs.title": "Organization 工单",
   "organizations.jobs.description":
     "这个 Organization 名下发布的全部工单，最新的在最前面。",
   "organizations.jobs.empty": "这个 Organization 还没有工单",
-  "organizations.members.metaTitle": "Organization 成员 · Labors",
+  "organizations.members.metaTitle": "Organization 成员 · Worko",
   "organizations.members.title": "Organization 成员",
   "organizations.members.description":
     "这个 Organization 的全部成员，可按手机号把已注册的发单方加进来。",
@@ -75,7 +75,7 @@ const zhCN: Record<keyof typeof enOrganizations, string> = {
     "管理员不受付款上限约束，不能设置或撤销",
   "organizations.members.error.limitFailed":
     "未能更新该成员的付款上限。",
-  "organizations.new.metaTitle": "注册 Organization · Labors",
+  "organizations.new.metaTitle": "注册 Organization · Worko",
   "organizations.new.title": "注册 Organization",
   "organizations.new.description":
     "注册后你将成为这个 Organization 的管理员。",

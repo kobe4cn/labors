@@ -4,7 +4,7 @@
 import enOrganizationPaymentMethod from "../en/organization-payment-method";
 
 const zhCN: Record<keyof typeof enOrganizationPaymentMethod, string> = {
-  "organizationPaymentMethod.metaTitle": "付款方式 · Labors",
+  "organizationPaymentMethod.metaTitle": "付款方式 · Worko",
   "organizationPaymentMethod.title": "付款方式",
   "organizationPaymentMethod.description":
     "当前 Organization 已绑定的付款方式。",

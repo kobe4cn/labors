@@ -6,7 +6,7 @@
 // operator.ts. Particulars / Code / Reference are bank upload column names and
 // are not translated.
 export default {
-  "operator.payoutBatch.metaTitle": "Payout batch · Labors",
+  "operator.payoutBatch.metaTitle": "Payout batch · Worko",
   "operator.payoutBatch.title": "Payout batch",
   "operator.payoutBatch.description":
     "Pay each line to the account shown (recorded when the batch was created), or download the CSV and upload it to your bank for batch payment.",

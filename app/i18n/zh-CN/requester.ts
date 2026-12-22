@@ -5,7 +5,7 @@ import enRequester from "../en/requester";
 const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.shell.navLabel": "发单方主导航",
   "requester.shell.mobileNavLabel": "发单方手机导航",
-  "requester.jobs.metaTitle": "我的工单 · Labors",
+  "requester.jobs.metaTitle": "我的工单 · Worko",
   "requester.jobs.title": "我的工单",
   // 列表含同一 Organization 其他 Member 发的单（#985、#1102），副标题不再
   // 只说「你发布的」：#1163 改成涵盖组织单的说法。Organization 按术语表当
@@ -25,7 +25,7 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.status.grabbed": "已有工人接单",
   "requester.status.withdrawn": "工人已退出",
   // 发布工单页（#168）
-  "requester.postJob.metaTitle": "发布工单 · Labors",
+  "requester.postJob.metaTitle": "发布工单 · Worko",
   "requester.postJob.title": "发布工单",
   "requester.postJob.description":
     "定好一口价和时间窗口——先抢单的工人拿到这一单。",
@@ -209,7 +209,7 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // suburb 查不到中心点的超范围提示（#382）：只提示、不拦发布。
   "requester.postJob.review.outOfAreaTitle": "该地址不在可匹配范围内",
   "requester.postJob.review.outOfAreaBody": "工人可能看不到这一单。",
-  "requester.jobDetail.metaTitle": "工单详情 · Labors",
+  "requester.jobDetail.metaTitle": "工单详情 · Worko",
   "requester.jobDetail.descriptionTitle": "工单描述",
   "requester.jobDetail.photosTitle": "照片",
   "requester.jobDetail.photoAlt": "工单照片",
@@ -520,7 +520,7 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // （common.term.*、common.price.total，同详情页的 priceLabels）。
   // #1012 起 Payment Element 与提示也走字典（提交按钮 / 提交中 / 通用
   // 错误 / 暂时无法付款）。
-  "requester.pay.metaTitle": "支付这一单 · Labors",
+  "requester.pay.metaTitle": "支付这一单 · Worko",
   "requester.pay.title": "支付这一单",
   "requester.pay.description": "付款前请核对以下金额。",
   "requester.pay.submit": "立即支付",
@@ -530,7 +530,7 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // Top-up 补付分支（#2123，#1988 拆 1/3）：付款页带 ?topUp= 时显示差额
   // 与 Service Fee 差额两行（ADR 0004 分开列），标题与首次付款分开；
   // 译名按 GLOSSARY，Top-up 写「补付」，Service Fee 写「平台服务费」。
-  "requester.pay.topUp.metaTitle": "补付差额 · Labors",
+  "requester.pay.topUp.metaTitle": "补付差额 · Worko",
   "requester.pay.topUp.title": "补付差额",
   "requester.pay.topUp.amountLabel": "补付金额",
   "requester.pay.topUp.serviceFeeLabel": "补付的平台服务费",

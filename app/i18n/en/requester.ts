@@ -3,7 +3,7 @@
 export default {
   "requester.shell.navLabel": "Requester main navigation",
   "requester.shell.mobileNavLabel": "Requester mobile navigation",
-  "requester.jobs.metaTitle": "My jobs · Labors",
+  "requester.jobs.metaTitle": "My jobs · Worko",
   "requester.jobs.title": "My jobs",
   // 列表含同一 Organization 其他 Member 发的单（#985、#1102），副标题不再
   // 只说「你发布的」：#1163 改成涵盖组织单的说法。
@@ -28,7 +28,7 @@ export default {
   "requester.status.grabbed": "Worker assigned",
   "requester.status.withdrawn": "Worker withdrew",
   // 发布工单页（#168）
-  "requester.postJob.metaTitle": "Post a job · Labors",
+  "requester.postJob.metaTitle": "Post a job · Worko",
   "requester.postJob.title": "Post a job",
   "requester.postJob.description":
     "Set a fixed price and time window — first worker to grab it gets the job.",
@@ -236,7 +236,7 @@ export default {
     "This address may be outside the matching area",
   "requester.postJob.review.outOfAreaBody":
     "Workers may not be able to see this job.",
-  "requester.jobDetail.metaTitle": "Job details · Labors",
+  "requester.jobDetail.metaTitle": "Job details · Worko",
   "requester.jobDetail.descriptionTitle": "Description",
   // Job 发布照片区块（#2266）：alt 后面由页面拼序号（从 1 起）。
   "requester.jobDetail.photosTitle": "Photos",
@@ -586,7 +586,7 @@ export default {
   // （common.term.*、common.price.total，同详情页的 priceLabels）。
   // #1012 起 Payment Element 与提示也走字典（提交按钮 / 提交中 / 通用
   // 错误 / 暂时无法付款）。
-  "requester.pay.metaTitle": "Pay for this job · Labors",
+  "requester.pay.metaTitle": "Pay for this job · Worko",
   "requester.pay.title": "Pay for this job",
   "requester.pay.description": "Check the amounts below before you pay.",
   "requester.pay.submit": "Pay now",
@@ -598,7 +598,7 @@ export default {
   // Top-up 补付分支（#2123，#1988 拆 1/3）：付款页带 ?topUp= 时显示差额
   // 与 Service Fee 差额两行（ADR 0004 分开列），标题与首次付款分开；
   // 译名按 GLOSSARY，Top-up 写「补付」（zh-CN 同）。
-  "requester.pay.topUp.metaTitle": "Pay the top-up · Labors",
+  "requester.pay.topUp.metaTitle": "Pay the top-up · Worko",
   "requester.pay.topUp.title": "Pay the top-up",
   "requester.pay.topUp.amountLabel": "Top-up amount",
   "requester.pay.topUp.serviceFeeLabel": "Service Fee for the top-up",

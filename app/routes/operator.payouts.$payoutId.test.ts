@@ -460,9 +460,9 @@ describe("/operator/payouts/:payoutId 明细页：财务", () => {
     );
     expect(csvRows(body)).toEqual([
       CSV_HEADER,
-      "Worker worker-1,12-3456-0000001-000,100.00,Labors,Payout,P1-1",
-      '"Li, Ming",99-8888-7777777-000,55.00,Labors,Payout,P1-2',
-      '"Wang, Lei",12-9999-0000003-000,33.00,Labors,Payout,P1-3',
+      "Worker worker-1,12-3456-0000001-000,100.00,Worko,Payout,P1-1",
+      '"Li, Ming",99-8888-7777777-000,55.00,Worko,Payout,P1-2',
+      '"Wang, Lei",12-9999-0000003-000,33.00,Worko,Payout,P1-3',
       "",
     ]);
   });
@@ -497,7 +497,7 @@ describe("/operator/payouts/:payoutId/csv 付款文件：财务", () => {
     expect(response.headers.get("Cache-Control")).toBe("no-store");
   });
 
-  it("UTF-8 带 BOM，表头之后每行对应一批次行：户名、完整账号、两位小数金额、Labors、Payout、P<seq>-<行号>", async () => {
+  it("UTF-8 带 BOM，表头之后每行对应一批次行：户名、完整账号、两位小数金额、Worko、Payout、P<seq>-<行号>", async () => {
     const { cookie, payoutCsv, payout, batch } = await seedTwoLineBatch();
 
     const { bytes, body } = await readCsv(
@@ -518,7 +518,7 @@ describe("/operator/payouts/:payoutId/csv 付款文件：财务", () => {
           line.accountName === "Li, Ming" ? '"Li, Ming"' : line.accountName,
           line.accountNumber,
           formatNzd(line.amount, "en").slice("NZ$".length),
-          "Labors",
+          "Worko",
           "Payout",
           `P${payout.seq}-${line.lineNo}`,
         ].join(","),
@@ -526,8 +526,8 @@ describe("/operator/payouts/:payoutId/csv 付款文件：财务", () => {
     );
     expect([...rows.slice(1, -1)].sort()).toEqual(
       [
-        '"Li, Ming",12-3456-0000002-000,55.00,Labors,Payout,P1-2',
-        "Worker worker-1,12-3456-0000001-000,100.00,Labors,Payout,P1-1",
+        '"Li, Ming",12-3456-0000002-000,55.00,Worko,Payout,P1-2',
+        "Worker worker-1,12-3456-0000001-000,100.00,Worko,Payout,P1-1",
       ].sort(),
     );
   });
@@ -574,7 +574,7 @@ describe("/operator/payouts/:payoutId/csv 付款文件：财务", () => {
     );
     expect(csvRows((await readCsv(response)).body)).toEqual([
       CSV_HEADER,
-      "Worker batch-worker-1,12-3456-0000001-000,70.00,Labors,Payout,P2-1",
+      "Worker batch-worker-1,12-3456-0000001-000,70.00,Worko,Payout,P2-1",
       "",
     ]);
   });

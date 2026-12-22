@@ -50,7 +50,7 @@ test("未登录访问 /：200 介绍页，登录链接去 /login", async ({ page
   const home = await page.goto("/");
   expect(home?.status()).toBe(200);
   await expect(page.getByRole("heading", { level: 1 })).toHaveText(
-    "Welcome to Labors",
+    "Welcome to Worko",
   );
   await expect(page.getByRole("link", { name: "Log in" })).toHaveAttribute(
     "href",
@@ -74,7 +74,7 @@ test("角色值是白名单外的脏值：登录落回 /，/ 是 200 介绍页�
     const home = await page.goto("/");
     expect(home?.status()).toBe(200);
     await expect(page.getByRole("heading", { level: 1 })).toHaveText(
-      "Welcome to Labors",
+      "Welcome to Worko",
     );
     await expect(page.getByRole("link", { name: "Log in" })).toHaveAttribute(
       "href",
@@ -86,7 +86,7 @@ test("角色值是白名单外的脏值：登录落回 /，/ 是 200 介绍页�
     await page.goto("/login");
     await expect(page).toHaveURL("/");
     await expect(page.getByRole("heading", { level: 1 })).toHaveText(
-      "Welcome to Labors",
+      "Welcome to Worko",
     );
   } finally {
     await pool.query(`DELETE FROM users WHERE id = $1`, ["e2e-dirty-role"]);

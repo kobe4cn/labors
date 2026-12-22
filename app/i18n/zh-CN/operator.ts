@@ -6,7 +6,7 @@ import enOperator from "../en/operator";
 const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.shell.navLabel": "运营主导航",
   "operator.user.operator-2": "运营 2",
-  "operator.categories.metaTitle": "Category · Labors",
+  "operator.categories.metaTitle": "Category · Worko",
   "operator.categories.title": "Category",
   "operator.categories.description": "平台维护的工单 Category，按列表顺序展示。",
   "operator.categories.column.name": "Category",
@@ -21,7 +21,7 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.categories.empty": "还没有 Category。",
   "operator.categories.edit": "编辑",
   // Category 编辑页（#180）
-  "operator.categoryEdit.metaTitle": "编辑 Category · Labors",
+  "operator.categoryEdit.metaTitle": "编辑 Category · Worko",
   "operator.categoryEdit.description":
     "修改只影响之后发布的工单；已发布的工单仍按发布时保存的参数计算。",
   "operator.categoryEdit.section.parameters": "参数",
@@ -53,7 +53,7 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.categoryEdit.error.requiredCredential": "请从列表中选择资质类型。",
   // Category 新增页（#364）。参数字段的标签和错误码复用
   // operator.categoryEdit.*；Category 按术语表保留英文。
-  "operator.categoryNew.metaTitle": "新增 Category · Labors",
+  "operator.categoryNew.metaTitle": "新增 Category · Worko",
   "operator.categoryNew.title": "新增 Category",
   "operator.categoryNew.description":
     "新建的 Category 立即启用并排在现有 Category 最后，发布工单时马上可以选中。",
@@ -75,7 +75,7 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.categoryNew.error.nameTooLong": "名称不能超过 80 个字符。",
   // Credential 类型维护页（#493，Credential 2/11）：列表、新增表单与
   // 启用 / 停用按钮；导航入口由 #14 的最后一张子票接上。
-  "operator.credentialTypes.metaTitle": "资质类型 · Labors",
+  "operator.credentialTypes.metaTitle": "资质类型 · Worko",
   "operator.credentialTypes.title": "资质类型",
   "operator.credentialTypes.description":
     "维护工人可以持有的资质类型；停用只是不再被新使用，不会删除。",
@@ -105,7 +105,7 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.credentialTypes.error.nameTooLong": "名称不能超过 80 个字符。",
   // Credential 审核队列（#497，Credential 6/11）：待审核申请，通过要填
   // 到期日，驳回不填；导航入口由 #14 的最后一张子票接上。
-  "operator.credentials.metaTitle": "资质审核 · Labors",
+  "operator.credentials.metaTitle": "资质审核 · Worko",
   "operator.credentials.title": "资质审核",
   "operator.credentials.description":
     "工人提交的待审核资质申请，按提交时间从早到晚排。",
@@ -133,7 +133,7 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   // Tier 规则页（#603，Rating、Tier 与 Grab 限制 6a/11）：表单解析在
   // app/operator/tier-form.ts，页面与路由在后一张子票，这里只加文案；
   // navLink 给 #485（Operator 外壳导航）用。
-  "operator.tiers.metaTitle": "Tier 规则 · Labors",
+  "operator.tiers.metaTitle": "Tier 规则 · Worko",
   "operator.tiers.title": "Tier 规则",
   "operator.tiers.description":
     "设置四个工人 Tier 各自的晋升条件与并发接单上限。",
@@ -155,7 +155,7 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   // 2/3（#375）加执行按钮与确认弹窗。5/10（#1309，ADR 0015）去掉网关未接入
   // 提示和「测试打款」徽章：生产环境也能执行打款、生成「待转账」批次，
   // 缺银行账户的 Worker 单独列出。
-  "operator.payouts.metaTitle": "打款与对账 · Labors",
+  "operator.payouts.metaTitle": "打款与对账 · Worko",
   "operator.payouts.title": "打款与对账",
   "operator.payouts.description":
     "把所有已验收、未打款的工单价格一次打给对应工人。",
@@ -234,7 +234,7 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   // Recovery 处理页（#1026，ADR 0012）：有未结欠款的工人一行一条；
   // 核销 / 收回 / 催收中对应 RecoveryActionKind，译名按 ADR 0012。
   // 抽屉里每种处理各一个表单。"Recovery" 保留英文（同 worker.ts）。
-  "operator.recoveries.metaTitle": "Recovery 处理 · Labors",
+  "operator.recoveries.metaTitle": "Recovery 处理 · Worko",
   "operator.recoveries.title": "Recovery 处理",
   "operator.recoveries.description":
     "有未结 Recovery 欠款的工人，以及每笔欠款最近一次的处理记录。",

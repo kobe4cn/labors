@@ -4,7 +4,7 @@
 // 与 Tier 规则页的「Tier」同样保留英文术语）。#1896 加
 // operator.openPhases.autoGrab.*：同一页的自动抢单平台参数（ADR 0014）。
 const zhCN = {
-  "operator.openPhases.metaTitle": "开放阶段 · Labors",
+  "operator.openPhases.metaTitle": "开放阶段 · Worko",
   "operator.openPhases.title": "开放阶段",
   "operator.openPhases.description":
     "设置新发布的工单先只对该发单方收藏的工人开放多久、再只对高等级工人开放多久，之后才对所有人公开。",

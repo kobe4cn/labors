@@ -1,7 +1,7 @@
 // English dictionary, keys for the Operator jobs list page (operator.jobs.*).
 // Key sets across languages are kept identical via Record<MessageKey, string>.
 export default {
-  "operator.jobs.metaTitle": "Jobs · Labors",
+  "operator.jobs.metaTitle": "Jobs · Worko",
   // Job list page (#839, manual ops review 1a): read-only; detail page is #706.
   "operator.jobs.title": "Jobs",
   "operator.jobs.description":

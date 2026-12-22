@@ -474,14 +474,14 @@ describe("/requester/workers：h1 与 meta title（#2317）", () => {
     expect(h1s(renderPage(data))).toEqual(["收藏与拉黑"]);
   });
 
-  it("meta title：en「Favorites & blocks · Labors」，zh-CN「收藏与拉黑 · Labors」", () => {
+  it("meta title：en「Favorites & blocks · Worko」，zh-CN「收藏与拉黑 · Worko」", () => {
     const metasOf = (lang: "en" | "zh-CN") =>
       route.meta({
         loaderData: { lang, rows: [] },
         matches: [],
       } as unknown as Route.MetaArgs);
-    expect(metasOf("en")).toEqual([{ title: "Favorites & blocks · Labors" }]);
-    expect(metasOf("zh-CN")).toEqual([{ title: "收藏与拉黑 · Labors" }]);
+    expect(metasOf("en")).toEqual([{ title: "Favorites & blocks · Worko" }]);
+    expect(metasOf("zh-CN")).toEqual([{ title: "收藏与拉黑 · Worko" }]);
   });
 });
 

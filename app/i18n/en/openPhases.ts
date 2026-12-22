@@ -6,7 +6,7 @@
 // #1896 加 operator.openPhases.autoGrab.*：同一页的自动抢单平台参数
 // （ADR 0014，字段与范围见 app/operator/auto-grab-form.ts）。
 const en = {
-  "operator.openPhases.metaTitle": "Open phases · Labors",
+  "operator.openPhases.metaTitle": "Open phases · Worko",
   "operator.openPhases.title": "Open phases",
   "operator.openPhases.description":
     "Sets how long a new Job stays open only to the requester's Favorite workers, and then to higher-tier workers, before it becomes open to everyone.",

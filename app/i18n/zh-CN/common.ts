@@ -185,10 +185,10 @@ const zhCN: Record<keyof typeof enCommon, string> = {
   "common.equipment.van": "厢式货车",
   "common.equipment.trailer": "Trailer",
   // 公共首页（#572）：标题、介绍与去登录的链接。
-  "common.home.metaTitle": "Labors",
-  "common.home.title": "欢迎使用 Labors",
+  "common.home.metaTitle": "Worko",
+  "common.home.title": "欢迎使用 Worko",
   "common.home.description":
-    "Labors 为新西兰的发单方与熟练工人牵线搭桥。",
+    "Worko 为新西兰的发单方与熟练工人牵线搭桥。",
   "common.home.login": "登录",
 };
 

@@ -7,7 +7,7 @@
 import enOperatorDisputeEvidence from "../en/operator-dispute-evidence";
 
 const zhCN: Record<keyof typeof enOperatorDisputeEvidence, string> = {
-  "operator.disputeEvidence.metaTitle": "Dispute 证据 · Labors",
+  "operator.disputeEvidence.metaTitle": "Dispute 证据 · Worko",
   "operator.disputeEvidence.title": "Dispute 证据",
   "operator.disputeEvidence.description":
     "这单工单裁决所需的只读历史：完工凭证、打回、Variation、Dispute 说明与聊天。",

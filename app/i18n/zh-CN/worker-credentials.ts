@@ -4,7 +4,7 @@
 import enWorkerCredentials from "../en/worker-credentials";
 
 const zhCN: Record<keyof typeof enWorkerCredentials, string> = {
-  "worker.credentials.metaTitle": "我的资质 · Labors",
+  "worker.credentials.metaTitle": "我的资质 · Worko",
   "worker.credentials.title": "我的资质",
   "worker.credentials.description": "提交执照与背景审查申请，并留意到期时间。",
   // 空状态

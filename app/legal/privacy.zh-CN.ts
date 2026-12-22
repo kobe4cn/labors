@@ -11,7 +11,7 @@ const privacyZhCn: LegalDoc = {
       heading: "关于本政策",
       paragraphs: [
         "占位文案：本稿待律师定稿，定稿后将替换为律师审定的正式版本。",
-        "本政策依据新西兰《2020 年隐私法》（Privacy Act 2020）说明 Labors 如何收集、使用、存储和保护个人信息。",
+        "本政策依据新西兰《2020 年隐私法》（Privacy Act 2020）说明 Worko 如何收集、使用、存储和保护个人信息。",
       ],
     },
     {

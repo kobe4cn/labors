@@ -1,10 +1,10 @@
 // English dictionary, keys for /login (auth.*).
 // Key sets across languages are kept identical via Record<MessageKey, string>.
 export default {
-  "auth.login.metaTitle": "Log in · Labors",
+  "auth.login.metaTitle": "Log in · Worko",
   "auth.login.title": "Log in",
   "auth.login.description":
-    "Use your mobile number to post or grab jobs on Labors.",
+    "Use your mobile number to post or grab jobs on Worko.",
   "auth.phone.label": "Mobile number",
   "auth.phone.help": "New Zealand mobile, e.g. 021 000 0002",
   "auth.requestCode.submit": "Send code",
@@ -18,7 +18,7 @@ export default {
   "auth.code.submit": "Log in",
   "auth.code.changePhone": "Use a different number",
   "auth.role.title": "Choose your role",
-  "auth.role.description": "This number is new to Labors. How will you use it?",
+  "auth.role.description": "This number is new to Worko. How will you use it?",
   "auth.role.requester": "Requester — post jobs with a fixed price",
   "auth.role.worker": "Worker — grab and complete jobs",
   "auth.error.invalid_phone":

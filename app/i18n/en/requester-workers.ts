@@ -4,7 +4,7 @@
 // requester — never the worker's name or phone (ADR 0013). Key sets across
 // languages are kept identical via Record<keyof typeof en, string>.
 export default {
-  "requester.workers.metaTitle": "Favorites & blocks · Labors",
+  "requester.workers.metaTitle": "Favorites & blocks · Worko",
   "requester.workers.title": "Favorites & blocks",
   "requester.workers.description":
     "Workers you have marked, shown by the latest job they did for you.",
