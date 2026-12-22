@@ -55,6 +55,7 @@ import type { Route } from "./+types/requester.jobs.$jobId";
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
 import {
+  currentAssignmentForJob,
   isTopUpAlreadyPaidError,
   isTopUpAlreadyPendingError,
 } from "../core/marketplace";
@@ -335,12 +336,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 验收数据（#239）在 404 门之后取：照片 / 定位 / 完工说明只给本单
   // Requester。其余状态为 null，页面不渲染验收区、不显示确认按钮。
   // assignmentId 不下发：accept 由 action 在服务端按 jobId 找。#629 之后
-  // 一张 Job 可能有多条 Assignment：只看未放弃的那条（和 cancelJob 的
-  // 找法一致）。聊天入口（#1529）只下发拼好的链接（chatHref），同样
-  // 不另外下发裸的 assignmentId。
-  const assignment = assignments.find(
-    (a) => a.jobId === job.id && a.abandonedAt === undefined,
-  );
+  // 一张 Job 可能有多条 Assignment：只看未放弃的最后一条（#2602 的
+  // currentAssignmentForJob，和 cancelJob 的找法一致）。聊天入口（#1529）
+  // 只下发拼好的链接（chatHref），同样不另外下发裸的 assignmentId。
+  const assignment = currentAssignmentForJob(assignments, job.id);
   // 重新发布（#637）：只有本人的单且已过期才给链接——发布页只在
   // requesterId === user.id 时按 ?from= 预填，Organization Member 代看的
   // 单不显示链接，点了只会看到空表单。提示只在开工后 Abandonment 过期
@@ -511,12 +510,17 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const refundCard = refundCardAmounts(job, assignments, ledger);
   // Grab 后取消的金额卡（#893）：有未放弃的 Assignment 且 Job 已取消
   //（#963 起免责退出的单 Job 同样是 cancelled，自动进来；Abandonment
-  // 回 open 的不算）。金额全部取自账本——批准过 Variation 的单托管净额大于
+  // 回 open 的不算）。No-show 后取消的单不算（#2602）：那笔走的是
+  // 全额退款（含 Service Fee），postGrabCancelAmounts 只认普通「Refund」
+  // 分录、会显示「退款 0」，正确的退款卡由下一张子票补。
+  // 金额全部取自账本——批准过 Variation 的单托管净额大于
   // job.price，不能按价格推算；Service Fee 用 row.serviceFeeCents（账本
   // FEE 净额，含追加部分），Grab 后一律不退（ADR 0004）。退回的每笔
   // 分录在 refundLines 里（#1876），下面按网关结果拆成两格金额。
   const postGrabCancelBase =
-    row.status === "cancelled" && assignment !== undefined
+    row.status === "cancelled" &&
+    assignment !== undefined &&
+    assignment.noShowAt === undefined
       ? postGrabCancelAmounts(job.id, ledger)
       : null;
   // 开工后放弃（#631）：决定重新发布区要不要退款提示；#1876 起提示按
@@ -617,19 +621,28 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       ? originalAmountsFor(job.id, await repo.getJobPayment(job.id), ledger)
       : null;
   // Grab 后取消的预估金额（#784）：只在 Assignment 处于 grabbed /
-  // checkedIn 时下发（row.status 就是未放弃 Assignment 的状态），open
-  // 时确认块照旧用 Job 价格 / Service Fee 两行，金额为 null。算法必须与
-  // Core 的 cancelJob（Grab 后分支）一致：托管净额按账本算（批准过
-  // Variation 的单净额大于 job.price，不能按价格推算），Call-out Fee 只
-  // 在已 Check-in 时可能非零（callOutFeeFor：签到带定位且时刻落在时间窗
-  // 内，内部已按 job.price 封顶），再按托管净额封顶；余额退回。不要复用
+  // checkedIn，或已判 No-show（#2602：withdrawn + noShowAt 的当前
+  // Assignment，Job 还停在 grabbed）时下发；open 时确认块照旧用 Job
+  // 价格 / Service Fee 两行，金额为 null。算法必须与 Core 的
+  // cancelJob（Grab 后分支）一致：托管净额按账本算（批准过 Variation
+  // 的单净额大于 job.price，不能按价格推算），Call-out Fee 只在已
+  // Check-in 时可能非零（callOutFeeFor：签到带定位且时刻落在时间窗
+  // 内，内部已按 job.price 封顶），再按托管净额封顶；余额退回。No-show
+  // 时全额退：Call-out Fee 恒为 0（Worker 没 Check-in），Service Fee
+  // 的净额另下发给确认块的两行金额（ADR 0004 分开展示）。不要复用
   // postGrabCancel——那是取消之后从账本分录汇总的结果，不能当取消前的
   // 预估。
-  const cancelGrabbed = row.status === "grabbed" || row.status === "checkedIn";
+  const cancelNoShow =
+    job.status === "grabbed" &&
+    assignment !== undefined &&
+    assignment.status === "withdrawn" &&
+    assignment.noShowAt !== undefined;
+  const cancelGrabbed =
+    cancelNoShow || row.status === "grabbed" || row.status === "checkedIn";
   const cancelCheckedIn = row.status === "checkedIn";
-  const cancelSecuredNet = cancelGrabbed
-    ? netForJob(job.id, ledger).securedNet
-    : null;
+  const cancelNets = cancelGrabbed ? netForJob(job.id, ledger) : null;
+  const cancelSecuredNet = cancelNets?.securedNet ?? null;
+  const cancelFeeNetCents = cancelNets?.feeNet ?? null;
   const cancelCallOutFeeCents =
     cancelGrabbed && assignment !== undefined && cancelSecuredNet !== null
       ? Math.min(
@@ -973,15 +986,22 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     warranty,
     canEdit: row.status === "open",
     // 取消入口（#784）：open（Grab 前）与 Assignment 处于 grabbed /
-    // checkedIn（Grab 后）都可取消；预估金额只在前者之外的两种状态下发。
+    // checkedIn（Grab 后）、已判 No-show（#2602）都可取消；预估金额只在
+    // open 之外的几种状态下发。
     canCancel: cancelGrabbed || row.status === "open",
+    // No-show 全额退（#2602）：确认框换全退正文与两行金额，action 侧
+    // 不需要单独分支（Core 的 cancelJob 自己分派）。
+    cancelNoShow,
     cancelCheckedIn,
     // 确认块按这个阶段算的金额（#784 审查）：提交时带回，action 发现
     // 阶段已变（如打开页面后 Worker 才 Check-in）就 409 重读，不按旧
-    // 金额确认新结算。
+    // 金额确认新结算。No-show 时 row.status 是 withdrawn，原样带回。
     cancelPhase: cancelGrabbed || row.status === "open" ? row.status : null,
     cancelCallOutFeeCents,
     cancelRefundCents,
+    // No-show 全退确认块的两行金额之一（#2602）：Service Fee 按账本
+    // FEE 净额（Job 价格行复用 cancelRefundCents = SECURED 净额）。
+    cancelFeeNetCents,
     paymentAvailable: isPaymentCollectionAvailable(),
     // 待补付（#2124）：id 拼付款页链接、newPrice 显示到账后生效的新价格；
     // 非 open 不查、不下发（null 时页面不渲染区块）。stale 是补付期间
@@ -1388,20 +1408,21 @@ export async function action({ request, params }: Route.ActionArgs) {
       // message：重读 Job 和未放弃的 Assignment，按与 canCancel 相同的
       // 口径判断已经不能取消才 409（evidenceSubmitted 时 Job 仍是
       // grabbed，只看 Job 状态会把别的错误也吞成 409，#784）；仍可取消
-      //（如下游其他故障）→ 原样抛出。
+      //（如下游其他故障）→ 原样抛出。当前 Assignment 取未放弃的最后
+      // 一条（#2602，与 cancelJob 一致），已判 No-show 的也算可取消。
       const [latestJob, latestAssignments] = await Promise.all([
         repo.getJob(job.id),
         repo.listAssignments(),
       ]);
-      const latestActive = latestAssignments.find(
-        (a) => a.jobId === job.id && a.abandonedAt === undefined,
-      );
+      const latestActive = currentAssignmentForJob(latestAssignments, job.id);
       const stillCancellable =
         latestJob !== undefined &&
         (latestJob.status === "open" ||
           (latestJob.status === "grabbed" &&
             (latestActive?.status === "grabbed" ||
-              latestActive?.status === "checkedIn")));
+              latestActive?.status === "checkedIn" ||
+              (latestActive?.status === "withdrawn" &&
+                latestActive?.noShowAt !== undefined))));
       if (!stillCancellable) {
         return editConflictData("cancel");
       }
@@ -2093,10 +2114,12 @@ export default function RequesterJobDetailPage() {
     warranty,
     canEdit,
     canCancel,
+    cancelNoShow,
     cancelCheckedIn,
     cancelPhase,
     cancelCallOutFeeCents,
     cancelRefundCents,
+    cancelFeeNetCents,
     paymentAvailable,
     pendingTopUp,
     refund,
@@ -2886,11 +2909,43 @@ export default function RequesterJobDetailPage() {
                 submit(formData, { method: "post", action: "." });
               }}
             >
-              {/* Grab 后（#784）：按 Check-in 前后写明资金后果，金额行复用
+              {/* No-show（#2602，ADR 0022）：全额退款——Job 价格与
+                  Service Fee 各一行，金额按账本净额（批准过 Variation 的
+                  单净额大于 job.price），分开展示（ADR 0004）。 */}
+              {cancelNoShow ? (
+                <>
+                  <p>
+                    {t(
+                      lang,
+                      "requester.jobDetail.cancelJob.noShowRefundBody",
+                    )}
+                  </p>
+                  <div className="mt-2 flex flex-col gap-1">
+                    <div className="flex items-baseline justify-between gap-4">
+                      <span>
+                        {t(
+                          lang,
+                          "requester.jobDetail.cancelJob.noShowJobPriceRefunded",
+                        )}
+                      </span>
+                      <Money cents={cancelRefundCents ?? 0} lang={lang} />
+                    </div>
+                    <div className="flex items-baseline justify-between gap-4">
+                      <span>
+                        {t(
+                          lang,
+                          "requester.jobDetail.cancelJob.noShowServiceFeeRefunded",
+                        )}
+                      </span>
+                      <Money cents={cancelFeeNetCents ?? 0} lang={lang} />
+                    </div>
+                  </div>
+                </>
+              ) : /* Grab 后（#784）：按 Check-in 前后写明资金后果，金额行复用
                   取消后金额卡的标签（取消结算卡，#893）——确认时看到的行
                   就是取消后页面上的行；Service Fee 不退（ADR 0004）。Call-out
-                  Fee 为 0（没签到 / 签到没带定位）时不出该行，同结算卡。 */}
-              {cancelCallOutFeeCents !== null && cancelRefundCents !== null ? (
+                  Fee 为 0（没签到 / 签到没带定位）时不出该行，同结算卡。 */
+              cancelCallOutFeeCents !== null && cancelRefundCents !== null ? (
                 <>
                   <p>
                     {t(

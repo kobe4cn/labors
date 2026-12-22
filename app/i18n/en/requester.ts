@@ -371,6 +371,15 @@ export default {
     "The worker hasn't checked in yet. Cancelling will refund the job price held for this job; the Service Fee is not refunded:",
   "requester.jobDetail.cancelJob.afterCheckInBody":
     "The worker has checked in. Cancelling will pay the Call-out Fee for the visit to the worker and refund the rest; the Service Fee is not refunded:",
+  // No-show 后取消的确认框正文（#2602，ADR 0022）：Worker 没有履约，
+  // Service Fee 一并全额退（ADR 0004 边界 1 的例外）。下面跟 Job 价格
+  // 与 Service Fee 两行退回金额（分开展示，ADR 0004）。
+  "requester.jobDetail.cancelJob.noShowRefundBody":
+    "The worker was marked as a no-show. Cancelling will refund everything you paid for this job:",
+  "requester.jobDetail.cancelJob.noShowJobPriceRefunded":
+    "Job price (refunded)",
+  "requester.jobDetail.cancelJob.noShowServiceFeeRefunded":
+    "Service Fee (refunded)",
   // 发布时金额卡（#695 拆 4d-4）：Grab 前取消的单显示发布那一刻的价格。
   "requester.jobDetail.originalAmounts.title": "Amount at publish",
   // 取消后的退款金额区标题。

@@ -34,6 +34,26 @@ export function preconditionOf(
 }
 
 /**
+ * 一张 Job 的当前 Assignment（#2602）：`abandonedAt === undefined` 的
+ * 行里取最后一条。#2598 放宽唯一索引后，一张 Job 可能同时有 No-show
+ * 行和新 Grab 行（两条都没写 abandonedAt）；listAssignments 按 seq
+ * 排序返回，最后一条是最新一次成交。取消、页面找「当前 Assignment」
+ * 都用这个口径，不要再另写 .find。
+ */
+export function currentAssignmentForJob(
+  assignments: readonly Assignment[],
+  jobId: string,
+): Assignment | undefined {
+  let current: Assignment | undefined;
+  for (const candidate of assignments) {
+    if (candidate.jobId === jobId && candidate.abandonedAt === undefined) {
+      current = candidate;
+    }
+  }
+  return current;
+}
+
+/**
  * 存储里实际锁到的 Assignment 是否仍满足前置条件（#785）：与上面的
  * preconditionOf 一组——一个按快照造条件，一个按锁内的现状核对。
  * PostgreSQL 适配器在条件 UPDATE 里比同一条件（updateAssignmentWhere），
