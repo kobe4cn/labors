@@ -30,7 +30,7 @@
 // 不拖垮同一轮的其他 Job（安全与部署约定）。
 import type { Clock, Notifier, Repository } from "./ports";
 import type { JobOpenPhase } from "./ports/open-phase";
-import { pushNewJob } from "./new-job-push";
+import { pushNewJob, type VerifiedWorkers } from "./new-job-push";
 
 /**
  * 一张 Job 在这一轮 (from, now] 里最早跨过的阶段边界，没有返回
@@ -68,10 +68,7 @@ export function openPhasePushRule(deps: {
   /** 短信白名单的谓词（#2471），可省；原样透传 pushNewJob。 */
   smsAllows?: (phone: string) => boolean;
   /** 身份核验门禁的谓词（#2567），可省；原样透传 pushNewJob。 */
-  verifiedWorkers?: (
-    ids: readonly string[],
-    today: string,
-  ) => Promise<ReadonlySet<string>>;
+  verifiedWorkers?: VerifiedWorkers;
 }): (now: Date) => Promise<void> {
   return async (now: Date) => {
     // 在 exclusive("advance") 锁里、saveSystemState 之前执行：读到的
