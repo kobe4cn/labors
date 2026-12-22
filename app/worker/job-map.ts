@@ -4,6 +4,7 @@
 // app/worker/job-map-bundle.test.ts：leaflet 只允许 job-map-view.tsx
 // 直接 import，且只在地图视图按需加载）。
 import type { LatLng } from "../core/distance";
+import { t, type Lang } from "../i18n";
 
 /** 半径圈的可选档位（km）：默认 20。 */
 export const RADIUS_OPTIONS = [10, 20, 50] as const;
@@ -99,4 +100,42 @@ export function radiusBounds(
     [center.lat - latDelta, center.lng - lngDelta],
     [center.lat + latDelta, center.lng + lngDelta],
   ];
+}
+
+/** 聚合点文案只用到的区域字段（OpenJobRow 的子集）。 */
+export interface AreaRow {
+  addressSuburb: string | null;
+  addressCity: string | null;
+}
+
+/** 组的区域文案（「suburb, city」，拼法同卡片第二行；取组内第一行的区域）。 */
+function areaText(group: SuburbGroup<AreaRow>): string {
+  const first = group.rows[0];
+  if (first === undefined) {
+    return "";
+  }
+  return [first.addressSuburb, first.addressCity]
+    .filter((part) => part !== null && part !== "")
+    .join(", ");
+}
+
+/**
+ * 聚合点的可见与读屏文案（#2447）：{count} jobs in {area}；英文单数
+ * 用 clusterLabelOne（#2599 review：count=1 时单复数要正确），中文没有
+ * 单复数、两个键同文案。
+ */
+export function clusterHeading(
+  group: SuburbGroup<AreaRow>,
+  lang: Lang,
+): string {
+  const count = group.rows.length;
+  const key =
+    count === 1
+      ? "worker.jobs.map.clusterLabelOne"
+      : "worker.jobs.map.clusterLabel";
+  return t(lang, key)
+    .split("{count}")
+    .join(String(count))
+    .split("{area}")
+    .join(areaText(group));
 }

@@ -27,6 +27,7 @@ import { t, type Lang } from "../i18n";
 import type { DistanceBasis } from "./current-location-distance";
 import {
   basemapTileUrl,
+  clusterHeading,
   groupBySuburb,
   RADIUS_OPTIONS,
   radiusBounds,
@@ -66,35 +67,6 @@ function escapeHtml(text: string): string {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
-}
-
-/** 组的区域文案（「suburb, city」，拼法同卡片第二行；取组内第一行的区域）。 */
-function areaText(group: SuburbGroup<OpenJobRow>): string {
-  const first = group.rows[0];
-  if (first === undefined) {
-    return "";
-  }
-  return [first.addressSuburb, first.addressCity]
-    .filter((part) => part !== null && part !== "")
-    .join(", ");
-}
-
-/**
- * 聚合点的可见与读屏文案（#2447）：{count} jobs in {area}；英文单数
- * 用 clusterLabelOne（#2599 review：count=1 时单复数要正确），中文没有
- * 单复数、两个键同文案。
- */
-function clusterHeading(group: SuburbGroup<OpenJobRow>, lang: Lang): string {
-  const count = group.rows.length;
-  const key =
-    count === 1
-      ? "worker.jobs.map.clusterLabelOne"
-      : "worker.jobs.map.clusterLabel";
-  return t(lang, key)
-    .split("{count}")
-    .join(String(count))
-    .split("{area}")
-    .join(areaText(group));
 }
 
 /** 聚合点图标（divIcon，不用 Leaflet 默认图钉图片——打包后路径会失效）。 */
@@ -235,7 +207,7 @@ export default function JobMapView({
       const marker = L.marker(group.center, {
         icon: clusterIcon(group, lang),
       });
-      marker.on("click", () => {
+      const open = () => {
         const popup = popupRef.current;
         if (popup === null) {
           return;
@@ -243,6 +215,18 @@ export default function JobMapView({
         popup.setLatLng(group.center);
         popup.openOn(map);
         setOpenKey(group.key);
+      };
+      marker.on("click", open);
+      // 键盘：Leaflet 给图钉加了 role="button" 和 tabindex=0，但 Enter /
+      // 空格只派发 keypress、不转成 click（只有 bindPopup 自带处理，这里
+      // 用的是共享 popup）。不补这一条，读屏和键盘用户聚焦到聚合点也打不开
+      // 卡片（#2614 代理验收）。
+      marker.on("keypress", (event: L.LeafletKeyboardEvent) => {
+        const key = event.originalEvent.key;
+        if (key === "Enter" || key === " ") {
+          event.originalEvent.preventDefault();
+          open();
+        }
       });
       layer.addLayer(marker);
     }

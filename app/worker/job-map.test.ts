@@ -9,6 +9,7 @@ import type { LatLng } from "../core/distance";
 import { emptyAndLong, nonStrings } from "../test/malicious-inputs";
 import {
   basemapTileUrl,
+  clusterHeading,
   groupBySuburb,
   mapCenter,
   parseRadiusKm,
@@ -214,5 +215,47 @@ describe("radiusBounds", () => {
     });
     expect(spans[0]).toBeLessThan(spans[1] as number);
     expect(spans[1]).toBeLessThan(spans[2] as number);
+  });
+});
+
+// 聚合点文案（#2614 代理验收：英文单数分支去掉后没有测试变红）。
+describe("clusterHeading", () => {
+  const group = (count: number) => ({
+    key: "mw",
+    center: { lat: -36.9, lng: 174.84 },
+    rows: Array.from({ length: count }, () => ({
+      addressSuburb: "Mount Wellington",
+      addressCity: "Auckland",
+    })),
+  });
+
+  it("en：1 张用单数 job", () => {
+    expect(clusterHeading(group(1), "en")).toBe(
+      "1 job in Mount Wellington, Auckland",
+    );
+  });
+
+  it("en：2 张用复数 jobs", () => {
+    expect(clusterHeading(group(2), "en")).toBe(
+      "2 jobs in Mount Wellington, Auckland",
+    );
+  });
+
+  it("zh-CN：单复数同一句", () => {
+    expect(clusterHeading(group(1), "zh-CN")).toBe(
+      "Mount Wellington, Auckland 有 1 张单",
+    );
+    expect(clusterHeading(group(3), "zh-CN")).toBe(
+      "Mount Wellington, Auckland 有 3 张单",
+    );
+  });
+
+  it("city 为空：区域只显示 suburb，不留多余逗号", () => {
+    const g = {
+      key: "x",
+      center: { lat: -36.9, lng: 174.84 },
+      rows: [{ addressSuburb: "Grey Lynn", addressCity: null }],
+    };
+    expect(clusterHeading(g, "en")).toBe("1 job in Grey Lynn");
   });
 });

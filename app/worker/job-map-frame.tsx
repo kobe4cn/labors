@@ -48,18 +48,19 @@ export function JobMapFrame({
       {children}
       {/* z-[1000]：压在 Leaflet 图层（pane 最高约 z-index 700）之上。
           署名链接（CC BY 4.0）是可点的 <a>（#2599 review：触控区只有
-          文字本身约 16px 太小）——内边距放到链接上（px-2 py-2，触控区
-          高约 40px），段落自身只留左 / 纵向内边距，整体仍贴右下角。 */}
+          文字本身约 16px 太小）——链接用 inline-flex + min-h-11 撑到 44px
+          高（py-2 配 text-xs 只有 32px，#2614 代理验收量过），段落自身
+          只留左内边距，整体仍贴右下角。 */}
       <p
         data-testid="job-map-attribution"
-        className="absolute right-0 bottom-0 z-[1000] rounded-tl-md bg-card/90 py-0.5 pl-2 text-xs text-muted-foreground"
+        className="absolute right-0 bottom-0 z-[1000] rounded-tl-md bg-card/90 pl-2 text-xs text-muted-foreground"
       >
         {t(lang, "worker.jobs.map.attributionPrefix")}{" "}
         <a
           href={LINZ_ATTRIBUTION_URL}
           target="_blank"
           rel="noopener noreferrer"
-          className="inline-block px-2 py-2 text-primary underline"
+          className="inline-flex min-h-11 items-center px-2 text-primary underline"
         >
           {t(lang, "worker.jobs.map.attribution")}
         </a>

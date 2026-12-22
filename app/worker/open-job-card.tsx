@@ -9,7 +9,6 @@ import { Link } from "react-router";
 
 import type { RoundedDistanceKm } from "../core/distance-rounding";
 import { t, type Lang } from "../i18n";
-import { formatTimeWindow } from "../i18n/datetime";
 import { formatDistanceKm, formatPickupToDropoffKm } from "../i18n/distance-format";
 import { formatRating } from "../i18n/rating-format";
 import { minutesUntilOpen } from "../core/open-phase-access";

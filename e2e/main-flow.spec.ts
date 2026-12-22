@@ -6227,6 +6227,10 @@ test.describe.serial("主链路", () => {
   test("worker-1 可抢列表：列表 / 地图切换，URL 记住视图并与排序互相保留（#2574）", async () => {
     const job = await publishE2eJob("requester-1", "E2E map view toggle job");
     const page = workerPage!;
+    // run.ts 固定配了假底图 key，点「Map」会请求 LINZ 瓦片：一律挡掉，
+    // 不连外网（#2614 代理验收）。
+    const blockTiles = (route: { abort(): Promise<void> }) => route.abort();
+    await page.route("https://basemaps.linz.govt.nz/**", blockTiles);
     const card = page.locator(`ul a[href="/worker/jobs/${job.id}"]`);
     const viewNav = page.getByRole("navigation", { name: "View", exact: true });
     const listLink = viewNav.getByRole("link", { name: "List", exact: true });
@@ -6307,6 +6311,7 @@ test.describe.serial("主链路", () => {
       ).toHaveAttribute("href", "/worker/jobs?view=map");
     } finally {
       await switchLang(page, "en", "/worker/jobs");
+      await page.unroute("https://basemaps.linz.govt.nz/**", blockTiles);
       await cancelE2eJob("requester-1", job.id);
     }
   });
@@ -6495,6 +6500,28 @@ test.describe.serial("主链路", () => {
         }
         zoomPrev = await settledZoom();
       }
+
+      // 键盘打开聚合点（#2614 代理验收：Leaflet 图钉有 role=button 和
+      // tabindex，但 Enter 只派发 keypress、不转 click）：聚焦图钉按 Enter
+      // 弹出同一组卡片，再点卡片里的「Close」关掉。
+      // has 里的定位器相对图钉本身求值，不能带外层 frame 前缀。
+      const clusterButton = frame.locator(".leaflet-marker-icon").filter({
+        has: page.getByRole("img", {
+          name: `${mwCount} jobs in Mount Wellington, Auckland`,
+          exact: true,
+        }),
+      });
+      await expect(clusterButton).toHaveAttribute("role", "button");
+      await clusterButton.focus();
+      await page.keyboard.press("Enter");
+      await expect(popup.locator("a[href^='/worker/jobs/']")).toHaveCount(
+        mwCount,
+      );
+      await frame
+        .locator(".leaflet-popup")
+        .getByRole("button", { name: "Close", exact: true })
+        .click();
+      await expect(frame.locator(".leaflet-popup")).toHaveCount(0);
 
       // 推送刷新不改用户调过的视野（#2575 review）：点「+」放大一级，
       // 别人发布一张新单触发 useJobListLive 重新加载后，缩放级别不变
