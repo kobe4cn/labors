@@ -17,10 +17,14 @@ import type { Route } from "./+types/worker.jobs";
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
 import { getServerRepository } from "../db/repository.server";
-import { getServerMarketplace } from "../core/marketplace.server";
+import { loadIdentityStatus } from "../core/identity-verification";
+import {
+  getServerIdentityVerificationStore,
+  getServerMarketplace,
+} from "../core/marketplace.server";
 import { minutesUntilOpen } from "../core/open-phase-access";
 import { t } from "../i18n";
-import { formatTimeWindow } from "../i18n/datetime";
+import { formatTimeWindow, localDayKey } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { formatRating } from "../i18n/rating-format";
 import { formatDistanceKm, formatPickupToDropoffKm } from "../i18n/distance-format";
@@ -31,6 +35,7 @@ import {
 import { getServerBatchContentTranslator } from "../translate/translator.server";
 import { isWorkerProfileComplete } from "../worker/profile-completeness";
 import { WorkerBanNotice } from "../worker/ban-notice";
+import { WorkerIdentityNotice } from "../worker/identity-notice";
 import { parseJobSort, sortOpenJobs } from "../worker/open-job-sort";
 import { applyCurrentLocation } from "../worker/current-location-distance";
 import {
@@ -144,10 +149,16 @@ export async function loader({ request }: Route.LoaderArgs) {
   // 一行，不随数据量增长），每次 loader 现算，不在客户端缓存。与 Ban
   // 提示（#2010）并行查：是否被 Ban 由命令层 myActiveBan 按 marketplace
   // 的 clock 判定（不拿本页的时刻，测试才拨得动钟；到期那一刻起不再算
-  // Ban），固定多查 1 次，不随 Job 数增长。
-  const [profile, ban] = await Promise.all([
+  // Ban），固定多查 1 次，不随 Job 数增长。核验状态（#2520）同样并行：
+  // latestFor + verifiedWorkerIds 各 1 次，与核验页同口径。
+  const [profile, ban, identity] = await Promise.all([
     repository.getWorkerProfile(user.id),
     commandsFor(user, marketplace).myActiveBan(),
+    loadIdentityStatus(
+      getServerIdentityVerificationStore(),
+      user.id,
+      localDayKey(new Date()),
+    ),
   ]);
   const profileIncomplete = !isWorkerProfileComplete(profile);
   const organizationNames = new Map(
@@ -278,6 +289,9 @@ export async function loader({ request }: Route.LoaderArgs) {
             expiresAt:
               ban.expiresAt === null ? null : ban.expiresAt.toISOString(),
           },
+    // 未核验横幅（#2520）：只下发状态字符串，不带记录、照片 ref、驳回
+    // 理由。「已通过、重新提交待审核」已归为 verified，不显示横幅。
+    identity: identity.status,
   };
 }
 
@@ -293,7 +307,7 @@ const SORT_OPTIONS = [
 ] as const;
 
 export default function WorkerJobsPage() {
-  const { lang, rows, profileIncomplete, sort, ban, homeArea } =
+  const { lang, rows, profileIncomplete, sort, ban, identity, homeArea } =
     useLoaderData<typeof loader>();
 
   // 实时更新（#2194，#1108 拆 4/5）：浏览器端连变化信号通道（#2192），
@@ -357,6 +371,8 @@ export default function WorkerJobsPage() {
   // 放在页面最顶部（两个分支都在）；ban 为 null（没 Ban / 已解除 /
   // 已到期）时组件返回 null。
   const banNotice = <WorkerBanNotice lang={lang} ban={ban} />;
+  // 未核验横幅（#2520）：紧跟 Ban 提示，两个分支都在；verified 时为 null。
+  const identityNotice = <WorkerIdentityNotice lang={lang} status={identity} />;
 
   if (rows.length === 0) {
     const emptyKeys = profileIncomplete
@@ -368,16 +384,19 @@ export default function WorkerJobsPage() {
           title: "worker.jobs.empty.title",
           description: "worker.jobs.empty.description",
         } as const;
+    // 未核验横幅（#2520）与资料提示可能同时出现：包一层 gap-3，提示之间
+    // 不贴在一起（与有单分支同一间距）。
     return (
-      <>
+      <div className="flex flex-col gap-3">
         {banNotice}
+        {identityNotice}
         {hint}
         <EmptyState
           icon={<Briefcase size={24} />}
           title={t(lang, emptyKeys.title)}
           description={t(lang, emptyKeys.description)}
         />
-      </>
+      </div>
     );
   }
 
@@ -386,6 +405,7 @@ export default function WorkerJobsPage() {
   return (
     <div className="flex flex-col gap-3">
       {banNotice}
+      {identityNotice}
       {hint}
       {/* 距离说明（#2426 / #2497 / #2577）：拿到定位时换成完整句子「距离
           按你的当前位置估算」（只会在挂载后出现：position 只在 effect 和

@@ -25,6 +25,10 @@ import {
 } from "../core/warranty-claim";
 import { normalizeDeliveryFields } from "../core/delivery-job";
 import { InMemoryIdentityVerificationStore } from "../core/identity-verification";
+import {
+  ID_NUMBER_ENC,
+  LEGAL_NAME_ENC,
+} from "../core/identity-verification-contract";
 import { IDENTITY_VALID_UNTIL, seedIdentityRecord } from "./identity-fixtures";
 import { EQUIPMENT_IDS } from "../core/equipment";
 import {
@@ -715,5 +719,75 @@ export async function seedBadFaithFlag(
     throw new Error(
       `seedBadFaithFlag: verdict on ${assignmentId} not submitted`,
     );
+  }
+}
+
+/**
+ * 按「页面上看到的核验状态」造核验记录（#2520 抢单列表横幅、「我的」页
+ * 入口的测试共用）：走 store 的 submit / review，与真实流程同口径。
+ * verifiedPendingResubmission 是先通过、再重新提交待审核；expired 是证件
+ * 有效期早于今天的通过。none 不写任何记录。
+ */
+export type SeededIdentityState =
+  | "none"
+  | "pending"
+  | "rejected"
+  | "verified"
+  | "verifiedPendingResubmission"
+  | "expired";
+
+export async function seedIdentityState(
+  state: SeededIdentityState,
+  workerId = "worker-1",
+): Promise<void> {
+  const store = (workerRouteState.identityStore ??=
+    new InMemoryIdentityVerificationStore());
+  let seq = 0;
+  const submit = async (expiresOn: string) => {
+    seq += 1;
+    const id = `iv-${workerId}-${seq}`;
+    const result = await store.submit({
+      id,
+      workerId,
+      documentType: "nz_driver_licence",
+      expiresOn,
+      idPhotoRef: `identity/${id}-id.jpg`,
+      selfieRef: `identity/${id}-selfie.jpg`,
+      submittedAt: new Date("2027-01-01T00:00:00Z"),
+    });
+    if (!result.ok) throw new Error(`seedIdentityState: submit ${id} failed`);
+    return id;
+  };
+  const review = async (id: string, verified: boolean) => {
+    const result = await store.review(id, {
+      verified,
+      reviewerId: "operator-1",
+      at: new Date("2027-01-02T00:00:00Z"),
+      ...(verified
+        ? { legalNameEnc: LEGAL_NAME_ENC, idNumberEnc: ID_NUMBER_ENC }
+        : { reason: "Photo is too blurry" }),
+    });
+    if (!result.ok) throw new Error(`seedIdentityState: review ${id} failed`);
+  };
+  const VALID_UNTIL = "2099-12-31";
+  switch (state) {
+    case "none":
+      return;
+    case "pending":
+      await submit(VALID_UNTIL);
+      return;
+    case "rejected":
+      await review(await submit(VALID_UNTIL), false);
+      return;
+    case "verified":
+      await review(await submit(VALID_UNTIL), true);
+      return;
+    case "verifiedPendingResubmission":
+      await review(await submit(VALID_UNTIL), true);
+      await submit(VALID_UNTIL);
+      return;
+    case "expired":
+      await review(await submit("2020-01-01"), true);
+      return;
   }
 }

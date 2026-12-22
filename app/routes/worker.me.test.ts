@@ -12,6 +12,8 @@ import { createElement, type ComponentType } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 import { linkHrefsByName } from "../test/markup";
+import { countingProxy } from "../test/counting-proxy";
+import { InMemoryIdentityVerificationStore } from "../core/identity-verification";
 
 import type { Route } from "./+types/worker.me";
 import { reviewWorkerCredential } from "../core/credential";
@@ -21,6 +23,7 @@ import { InMemoryRepository } from "../core/fakes";
 import {
   catchThrown,
   resetWorkerRouteState,
+  seedIdentityState,
   seedOpenJob,
   seedWorkerRouteUsers,
   saveWorkerProfileFixture,
@@ -2687,6 +2690,75 @@ describe("/worker/me 渲染：「我的 Credential」链接与提醒标记（#76
 
     expect(html).toContain("My credentials");
     expect(html).not.toContain("Needs attention");
+  });
+});
+
+// #2520：「我的」页的身份核验入口：链接指向 /worker/identity，旁边是
+// 当前状态文字（identity.status.*，重新提交待审核单独一句）。状态由
+// loadIdentityStatus 推导，loader 只下发状态与布尔。
+describe("/worker/me 渲染：身份核验入口（#2520）", () => {
+  const CASES = [
+    { state: "none", key: "identity.status.none" },
+    { state: "pending", key: "identity.status.pending" },
+    { state: "rejected", key: "identity.status.rejected" },
+    { state: "expired", key: "identity.status.expired" },
+    { state: "verified", key: "identity.status.verified" },
+    {
+      state: "verifiedPendingResubmission",
+      key: "identity.status.verifiedPendingResubmission",
+    },
+  ] as const;
+
+  /** 状态文字所在的 <span>（按 data-testid 定位，整页搜字会撞上别处）。 */
+  function statusTexts(html: string): string[] {
+    return [
+      ...html.matchAll(/<span data-testid="identity-status"[^>]*>([^<]*)<\/span>/g),
+    ].map((match) => match[1]);
+  }
+
+  for (const lang of ["en", "zh-CN"] as const) {
+    for (const { state, key } of CASES) {
+      it(`${lang}：核验记录为 ${state} 时，入口链接指向 /worker/identity，状态文字是「${t(lang, key)}」`, async () => {
+        const { loader, commitLogin, Page } = await loadMe();
+        await seedWorkerRouteUsers(workerRouteState.repo!);
+        await seedIdentityState(state);
+        const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+        const data = (await loader(meLoaderArgs({ Cookie: cookie }))) as Record<
+          string,
+          unknown
+        >;
+
+        const html = renderMe(Page, { ...data, lang });
+
+        expect(linkHrefsByName(html, t(lang, "identity.me.entry"))).toEqual([
+          "/worker/identity",
+        ]);
+        expect(statusTexts(html)).toEqual([t(lang, key)]);
+      });
+    }
+  }
+
+  it("loader 只下发状态与布尔，不带核验记录；查询次数 latestFor 1 次、verifiedWorkerIds 1 次", async () => {
+    const { loader, commitLogin } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedIdentityState("verifiedPendingResubmission");
+    const counted = countingProxy(
+      (workerRouteState.identityStore ??=
+        new InMemoryIdentityVerificationStore()),
+    );
+    workerRouteState.identityStore = counted.proxy;
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const data = (await loader(meLoaderArgs({ Cookie: cookie }))) as Record<
+      string,
+      unknown
+    >;
+
+    expect(data.identityStatus).toBe("verified");
+    expect(data.identityPendingResubmission).toBe(true);
+    // 整页数据里不出现核验记录的照片 ref（夹具的 ref 以 identity/ 开头）。
+    expect(JSON.stringify(data)).not.toContain("identity/");
+    expect({ ...counted.calls }).toEqual({ latestFor: 1, verifiedWorkerIds: 1 });
   });
 });
 

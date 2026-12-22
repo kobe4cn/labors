@@ -4,9 +4,15 @@ import {
   identityStatusFromLatest,
   identityStatusOf,
   InMemoryIdentityVerificationStore,
+  loadIdentityStatus,
   type IdentityVerification,
 } from "./identity-verification";
-import { identityVerificationStoreContract } from "./identity-verification-contract";
+import { countingProxy } from "../test/counting-proxy";
+import {
+  ID_NUMBER_ENC,
+  identityVerificationStoreContract,
+  LEGAL_NAME_ENC,
+} from "./identity-verification-contract";
 
 // 每条用例 make() 一个全新实例：内存状态互不串（PG 侧由 reset 清表）。
 identityVerificationStoreContract("InMemoryIdentityVerificationStore", async () => {
@@ -198,5 +204,89 @@ describe("identityStatusFromLatest", () => {
     expect(identityStatusFromLatest({ status: "rejected" }, true)).toEqual({
       status: "verified",
     });
+  });
+});
+
+/** 按 Worker 查当前状态（#2520）：两次并行查询，today 决定是否过期。 */
+describe("loadIdentityStatus", () => {
+  const TODAY = "2027-01-15";
+
+  async function submitFor(
+    store: InMemoryIdentityVerificationStore,
+    id: string,
+    expiresOn = "2027-06-30",
+  ) {
+    const result = await store.submit({
+      id,
+      workerId: "worker-1",
+      documentType: "nz_driver_licence",
+      expiresOn,
+      idPhotoRef: `identity/${id}-id.jpg`,
+      selfieRef: `identity/${id}-selfie.jpg`,
+      submittedAt: new Date("2027-01-01T00:00:00Z"),
+    });
+    if (!result.ok) throw new Error("submit 应该成功");
+  }
+
+  async function reviewOf(store: InMemoryIdentityVerificationStore, id: string, verified: boolean) {
+    const result = await store.review(id, {
+      verified,
+      reviewerId: "op-1",
+      at: new Date("2027-01-02T00:00:00Z"),
+      ...(verified ? { legalNameEnc: LEGAL_NAME_ENC, idNumberEnc: ID_NUMBER_ENC } : { reason: "模糊" }),
+    });
+    if (!result.ok) throw new Error("review 应该成功");
+  }
+
+  it("没有记录：none", async () => {
+    const store = new InMemoryIdentityVerificationStore();
+    expect(await loadIdentityStatus(store, "worker-1", TODAY)).toEqual({ status: "none" });
+  });
+
+  it("已提交待审核：pending", async () => {
+    const store = new InMemoryIdentityVerificationStore();
+    await submitFor(store, "iv-1");
+    expect(await loadIdentityStatus(store, "worker-1", TODAY)).toEqual({ status: "pending" });
+  });
+
+  it("被驳回：rejected", async () => {
+    const store = new InMemoryIdentityVerificationStore();
+    await submitFor(store, "iv-1");
+    await reviewOf(store, "iv-1", false);
+    expect(await loadIdentityStatus(store, "worker-1", TODAY)).toEqual({ status: "rejected" });
+  });
+
+  it("通过且未过期：verified", async () => {
+    const store = new InMemoryIdentityVerificationStore();
+    await submitFor(store, "iv-1");
+    await reviewOf(store, "iv-1", true);
+    expect(await loadIdentityStatus(store, "worker-1", TODAY)).toEqual({ status: "verified" });
+  });
+
+  it("通过但证件有效期早于 today：expired；有效期就是 today 仍算 verified", async () => {
+    const store = new InMemoryIdentityVerificationStore();
+    await submitFor(store, "iv-1", TODAY);
+    await reviewOf(store, "iv-1", true);
+    expect(await loadIdentityStatus(store, "worker-1", TODAY)).toEqual({ status: "verified" });
+    expect(await loadIdentityStatus(store, "worker-1", "2027-01-16")).toEqual({
+      status: "expired",
+    });
+  });
+
+  it("已通过后重新提交待审核：verified 且 pendingResubmission", async () => {
+    const store = new InMemoryIdentityVerificationStore();
+    await submitFor(store, "iv-1");
+    await reviewOf(store, "iv-1", true);
+    await submitFor(store, "iv-2");
+    expect(await loadIdentityStatus(store, "worker-1", TODAY)).toEqual({
+      status: "verified",
+      pendingResubmission: true,
+    });
+  });
+
+  it("只查 latestFor、verifiedWorkerIds 各一次，且只查这个 Worker", async () => {
+    const counting = countingProxy(new InMemoryIdentityVerificationStore());
+    await loadIdentityStatus(counting.proxy, "worker-1", TODAY);
+    expect(counting.calls).toEqual({ latestFor: 1, verifiedWorkerIds: 1 });
   });
 });
