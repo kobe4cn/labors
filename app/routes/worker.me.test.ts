@@ -23,6 +23,7 @@ import {
   resetWorkerRouteState,
   seedOpenJob,
   seedWorkerRouteUsers,
+  saveWorkerProfileFixture,
   workerRouteMarketplaceModule,
   workerRouteRepositoryModule,
   workerRouteState,
@@ -189,6 +190,9 @@ type LoaderProfile = {
     dailySmsLimit: string;
   };
   categories: { id: string; name: string }[];
+  /** 城区选择（#2460）：城市全量名单与回填城市的城区名单。 */
+  cities: string[];
+  suburbs: string[];
 };
 
 /** loader 下发的 tier 形状（#489，tierProgress 的返回）。 */
@@ -375,6 +379,107 @@ describe("/worker/me loader：当前资料", () => {
 
     expect(result.categories.map((c) => c.id)).not.toContain("plumbing");
     expect(result.categories).toHaveLength(14);
+  });
+});
+
+describe("/worker/me loader：城区选择回填（#2460）", () => {
+  it("旧写法回填规范名：otahuhu/auckland 下发 Ōtāhuhu/Auckland，名单是 Auckland 的城区（验收标准 3）", async () => {
+    const { loader, commitLogin } = await loadMe();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    // 旧资料：库里存的是大小写不同、没有长音符号的写法。
+    await saveWorkerProfileFixture(repo, "worker-1", {
+      suburb: "otahuhu",
+      city: "auckland",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      meLoaderArgs({ Cookie: cookie }),
+    )) as LoaderProfile;
+
+    expect(result.profile.homeSuburb).toBe("Ōtāhuhu");
+    expect(result.profile.homeCity).toBe("Auckland");
+    // 城市名单：前六项按固定顺序（Auckland、Wellington、Christchurch、
+    // Hamilton、Tauranga、Dunedin），其余按字母排。
+    expect(result.cities.slice(0, 6)).toEqual([
+      "Auckland",
+      "Wellington",
+      "Christchurch",
+      "Hamilton",
+      "Tauranga",
+      "Dunedin",
+    ]);
+    // 城区名单：只含回填城市（Auckland）的 LINZ 城区——规范名、已排序，
+    // 不含其他城市的城区。
+    expect(result.suburbs).toContain("Ōtāhuhu");
+    expect(result.suburbs).toContain("Manukau City Centre");
+    expect(result.suburbs).not.toContain("Te Aro");
+    expect(result.suburbs).toEqual([...result.suburbs].sort());
+  });
+
+  it("查不到的组合：资料原样回填、城区名单为空，城市名单照常下发", async () => {
+    const { loader, commitLogin } = await loadMe();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    await saveWorkerProfileFixture(repo, "worker-1", {
+      suburb: "Nowhere",
+      city: "Auckland",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      meLoaderArgs({ Cookie: cookie }),
+    )) as LoaderProfile;
+
+    expect(result.profile.homeSuburb).toBe("Nowhere");
+    expect(result.profile.homeCity).toBe("Auckland");
+    expect(result.suburbs).toEqual([]);
+    expect(result.cities.slice(0, 1)).toEqual(["Auckland"]);
+  });
+
+  it("没资料的 Worker：回填空串、suburbs 为空、cities 照常下发", async () => {
+    const { loader, commitLogin } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await workerRouteState.repo!.createUser({
+      id: "worker-3",
+      phone: "+64210000007",
+      role: "worker",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-3");
+
+    const result = (await loader(
+      meLoaderArgs({ Cookie: cookie }),
+    )) as LoaderProfile;
+
+    expect(result.profile.homeSuburb).toBe("");
+    expect(result.profile.homeCity).toBe("");
+    expect(result.suburbs).toEqual([]);
+    expect(result.cities).toContain("Auckland");
+    expect(result.cities.length).toBeGreaterThan(1);
+  });
+
+  it("SSR：水合前仍渲染 homeSuburb / homeCity 两个 Input（不开 JS 照旧提交），没有下拉", async () => {
+    const { loader, commitLogin, Page } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      meLoaderArgs({ Cookie: cookie }),
+    )) as LoaderProfile;
+    const html = renderMe(Page, result);
+
+    // 两个原生 Input 在 SSR 里带回填值（水合后才换成下拉 / combobox）。
+    const suburbInput = html.match(/<input[^>]*name="homeSuburb"[^>]*>/);
+    expect(suburbInput).not.toBeNull();
+    expect(suburbInput?.[0]).toContain('value="Ōtāhuhu"');
+    const cityInput = html.match(/<input[^>]*name="homeCity"[^>]*>/);
+    expect(cityInput).not.toBeNull();
+    expect(cityInput?.[0]).toContain('value="Auckland"');
+    // 水合前没有下拉控件：城市不是 select、城区不是 listbox（输入已存在，
+    // 否定断言不空过）。
+    expect(html).not.toContain("<select");
+    expect(html).not.toContain('role="listbox"');
   });
 });
 
@@ -967,6 +1072,76 @@ describe("/worker/me action：保存", () => {
         homeCity: "Auckland",
         radiusKm: 50,
       });
+  });
+});
+
+describe("/worker/me shouldRevalidate：拉城区名单不重跑 loader（#2460）", () => {
+  it("formAction 是 /worker/suburbs 时不重跑，其余按默认", async () => {
+    const route = await import("./worker.me");
+    const base = {
+      defaultShouldRevalidate: true,
+    } as Parameters<typeof route.shouldRevalidate>[0];
+    expect(
+      route.shouldRevalidate({ ...base, formAction: "/worker/suburbs" }),
+    ).toBe(false);
+    expect(route.shouldRevalidate({ ...base, formAction: "/worker/me" })).toBe(
+      true,
+    );
+    expect(
+      route.shouldRevalidate({
+        ...base,
+        formAction: "/worker/me",
+        defaultShouldRevalidate: false,
+      }),
+    ).toBe(false);
+  });
+});
+
+describe("/worker/me action：城区选择保存（#2460）", () => {
+  it("combobox 提交规范名 Manukau City Centre + Auckland：保存成功写库，中心点查得到（验收标准 1）", async () => {
+    const { action, commitLogin } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const fd = validForm();
+    fd.set("homeSuburb", "Manukau City Centre");
+    fd.set("homeCity", "Auckland");
+    const result = (await action(
+      meActionArgs(fd, { Cookie: cookie }),
+    )) as ActionData;
+
+    expect(result.data?.saved).toBe(true);
+    expect(result.init?.status).toBeUndefined();
+    const saved = await workerRouteState.repo!.getWorkerProfile("worker-1");
+    expect(saved).toMatchObject({
+      homeSuburb: "Manukau City Centre",
+      homeCity: "Auckland",
+    });
+    // 抢单列表的距离按城区中心点估算（ADR 0009）：保存的规范名必须
+    // 查得到中心点，否则这个 Worker 从此看不到任何 Job。
+    const { resolveSuburb } = await import("../core/nz-suburbs");
+    expect(
+      resolveSuburb(saved!.homeSuburb, saved!.homeCity),
+    ).toBeDefined();
+  });
+
+  it("旧写法 otahuhu/auckland 原样保存：成功（大小写、长音符号由查表兜住，验收标准 3）", async () => {
+    const { action, commitLogin } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const fd = validForm();
+    fd.set("homeSuburb", "otahuhu");
+    fd.set("homeCity", "auckland");
+    const result = (await action(
+      meActionArgs(fd, { Cookie: cookie }),
+    )) as ActionData;
+
+    expect(result.data?.saved).toBe(true);
+    // 保存的是提交原文（校验只挡查不到的组合，不改写大小写）；下次打开
+    // 页面时由 loader 解析成规范名回填。
+    expect(await workerRouteState.repo!.getWorkerProfile("worker-1"))
+      .toMatchObject({ homeSuburb: "otahuhu", homeCity: "auckland" });
   });
 });
 

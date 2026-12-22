@@ -353,6 +353,12 @@ export default {
   "worker.me.section.equipment": "Equipment",
   "worker.me.field.homeSuburb": "Home suburb",
   "worker.me.field.homeCity": "City",
+  // 城区选择（#2460）：水合后城市换下拉、城区换可过滤 combobox 的新文案
+  "worker.me.field.homeCityPlaceholder": "Choose a city",
+  "worker.me.field.homeSuburbFilterHelp":
+    "Choose a city first, then type to filter suburbs",
+  "worker.me.field.homeSuburbNoMatch": "No matching suburb",
+  "worker.me.field.homeSuburbOptions": "Suburb options",
   "worker.me.field.radiusKm": "Service radius (km)",
   "worker.me.field.radiusKmHelp":
     "You'll see jobs whose suburb is within this distance of your home suburb.",

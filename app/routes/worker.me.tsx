@@ -34,14 +34,16 @@
 //（共用组件 app/worker/ban-notice.tsx，接单列表 #2010 复用）：命令层
 // myActiveBan 按 marketplace 的 clock 判定是否生效，loader 只下发理由
 // 与到期日（operatorId 不离开服务端），解除或到期后不渲染。
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Form,
   Link,
   data,
   useActionData,
+  useFetcher,
   useLoaderData,
   useNavigation,
+  type ShouldRevalidateFunctionArgs,
 } from "react-router";
 import type { Route } from "./+types/worker.me";
 
@@ -71,7 +73,7 @@ import { getLang } from "../i18n/lang.server";
 import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Card, CardTitle } from "../ui/card";
-import { Field, Input } from "../ui/field";
+import { Field, Input, Select } from "../ui/field";
 import { PageHeader } from "../ui/page-header";
 import {
   bankEchoValue,
@@ -81,6 +83,11 @@ import {
 } from "../worker/bank-account";
 import { isRegisteredNzBankBranch } from "../worker/nz-bank-branches";
 import { WorkerBanNotice } from "../worker/ban-notice";
+import {
+  SuburbCombobox,
+  applyCityChange,
+  matchOption,
+} from "../worker/suburb-combobox";
 import {
   MAX_PROFILE_TEXT_LENGTH,
   parseWorkerProfileForm,
@@ -171,9 +178,23 @@ export async function loader({ request }: Route.LoaderArgs) {
     // 判定（不拿本页的 now，测试才拨得动钟）；到期那一刻起不再算 Ban。
     commandsFor(user, getServerMarketplace()).myActiveBan(),
   ]);
+  // 城区选择（#2460，资料页城区选择 2/4）：城市全量名单 + 回填城市的
+  // 城区名单随资料一起下发，水合后城市换下拉、城区换可过滤 combobox。
+  // nz-suburbs 动态 import（同 profile-form：模块没有 .server 后缀，
+  // 静态 import 会把约 234KB 表数据带进客户端包，smoke:prod 的 bundle
+  // 特征串检查会红）。
+  const { listCities, listSuburbsForCity, resolveSuburb } = await import(
+    "../core/nz-suburbs"
+  );
+  // 旧写法回填前先解析成 LINZ 规范名（大小写不同、带长音符号的写法都能
+  // 选中对应项）。注意第 2、3 档匹配可能改写 city（Petone + Wellington
+  // 解析成 Lower Hutt），回填一律用返回的 city，否则城市下拉选不中。
+  // 查不到的组合退回原值、城区名单为空——页面照旧手动输入，保存仍走
+  // action 的 lookupSuburb 校验。
+  const resolvedHome = resolveSuburb(profile?.homeSuburb, profile?.homeCity);
   const values: ProfileValues = {
-    homeSuburb: profile?.homeSuburb ?? "",
-    homeCity: profile?.homeCity ?? "",
+    homeSuburb: resolvedHome?.suburb ?? profile?.homeSuburb ?? "",
+    homeCity: resolvedHome?.city ?? profile?.homeCity ?? "",
     radiusKm: profile === undefined ? "" : String(profile.radiusKm),
     categoryIds: profile?.categoryIds ?? [],
     equipment: profile?.equipment ?? [],
@@ -248,6 +269,12 @@ export async function loader({ request }: Route.LoaderArgs) {
     // 只下发布尔：记录本身（photoRef、licenceNumber 是隐私数据）不离开
     // 服务端，标记的判定规则见 credentialAttention（#761）。
     credentialAttention: credentialAttention(credentials, now),
+    // 城区选择（#2460）：城市名单（六个大城市排最前，其余按字母序）与
+    // 回填城市的城区名单（只含名称、不带坐标）。名单只经 loaderData 与
+    // /worker/suburbs 下发，不写进客户端模块的常量（Watch out）。
+    cities: listCities(),
+    suburbs:
+      resolvedHome === undefined ? [] : listSuburbsForCity(resolvedHome.city),
     profile: values,
     // 收款银行账户（#1306，ADR 0015）：只下发户名和掩码。完整账号是
     // 隐私数据，只有财务路由和导出能读，不进 loaderData（它会被序列化
@@ -419,6 +446,19 @@ function smsPreferenceKeys(
   return keys;
 }
 
+// 换城市拉城区名单（#2460）是 fetcher 往 /worker/suburbs 发 POST：React
+// Router 默认在任何 action 之后重跑页面 loader，这里资料没变，白查一轮库。
+// 只跳过这一种提交，资料表单、银行卡等本页 action 仍按默认重跑。
+export function shouldRevalidate({
+  formAction,
+  defaultShouldRevalidate,
+}: ShouldRevalidateFunctionArgs) {
+  if (formAction === "/worker/suburbs") {
+    return false;
+  }
+  return defaultShouldRevalidate;
+}
+
 export function meta({ loaderData }: Route.MetaArgs) {
   // 403 时框架不走本模块的 meta，loaderData 回退默认语言 en。
   return [{ title: t(loaderData?.lang ?? "en", "worker.me.metaTitle") }];
@@ -436,6 +476,10 @@ export default function WorkerMePage() {
     categories,
     bankAccount,
     credentialAttention: attention,
+    // 城区选择（#2460）：城市全量名单与回填城市的城区名单（loader 已把
+    // 旧写法解析成规范名，名字里的城区属于 savedCity 那个城市）。
+    cities,
+    suburbs: savedSuburbs,
   } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
@@ -526,6 +570,67 @@ export default function WorkerMePage() {
     return code === undefined ? undefined : t(lang, `worker.me.error.${code}`);
   };
 
+  // 城区选择（#2460）：水合后城市换成下拉、城区换成可过滤 combobox；SSR
+  // 与水合前仍是两个原生 Input（不开 JS 照旧整页提交，服务端校验不变）。
+  // 选中值只在挂载时从回填算一次（写法同上面的 draftAccountNumber：挂载
+  // 后不跟着 loaderData / actionData 改——带 JS 提交后框里就是 Worker
+  // 刚提交的值）。400 回显的是用户原文，可能不在名单里：按名单不区分
+  // 大小写（含长音符号）匹配，匹配到换规范写法，匹配不到原样显示在输入框。
+  const [hydrated, setHydrated] = useState(false);
+  useEffect(() => {
+    setHydrated(true);
+  }, []);
+  const [initialSelection] = useState(() => ({
+    city: matchOption(cities, filled.homeCity) ?? "",
+    suburb: matchOption(savedSuburbs, filled.homeSuburb) ?? filled.homeSuburb,
+  }));
+  const [cityDraft, setCityDraft] = useState(initialSelection.city);
+  const [suburbDraft, setSuburbDraft] = useState(initialSelection.suburb);
+  // 换城市拉新名单：/worker/suburbs 只有 action，POST 城市返回该城市的
+  // 城区名（城区名单来自用户资料页，同照片一样只给当前会话，不进共享
+  // 缓存）。没选城市不发请求（接口对空城市返回空名单，白拉一次）。
+  const suburbsFetcher = useFetcher<{ suburbs: string[] }>();
+  // 响应只带名单、不带城市：归属按最近一次提交的城市记（同一 fetcher 的
+  // 再次 submit 会取代在途请求，响应只会是最后一次提交的）。到达后记进
+  // state（ref 不触发重渲染，名单要在响应一到就换上）。
+  const requestedCityRef = useRef<string | null>(null);
+  const [fetchedSuburbs, setFetchedSuburbs] = useState<{
+    city: string;
+    suburbs: readonly string[];
+  } | null>(null);
+  useEffect(() => {
+    const city = requestedCityRef.current;
+    if (suburbsFetcher.data !== undefined && city !== null) {
+      setFetchedSuburbs({ city, suburbs: suburbsFetcher.data.suburbs });
+    }
+  }, [suburbsFetcher.data]);
+  const pickCity = (nextCity: string) => {
+    const next = applyCityChange(
+      { city: cityDraft, suburb: suburbDraft },
+      nextCity,
+    );
+    setCityDraft(next.city);
+    setSuburbDraft(next.suburb);
+    if (nextCity !== "") {
+      requestedCityRef.current = nextCity;
+      suburbsFetcher.submit(
+        { city: nextCity },
+        { method: "post", action: "/worker/suburbs" },
+      );
+    }
+  };
+  // 请求失败时名单回退到「仍是挂载城市才有的 loader 名单」——不拿旧城市
+  // 的名单冒充新城市，页面照旧手动输入，保存照样过 action 的服务端校验。
+  let suburbOptions: readonly string[];
+  if (cityDraft === "" || suburbsFetcher.state !== "idle") {
+    // 没选城市，或换城市后的名单还在路上：不拿旧城市的名单冒充。
+    suburbOptions = [];
+  } else if (fetchedSuburbs !== null && fetchedSuburbs.city === cityDraft) {
+    suburbOptions = fetchedSuburbs.suburbs;
+  } else {
+    suburbOptions = cityDraft === initialSelection.city ? savedSuburbs : [];
+  }
+
   return (
     <div className="flex flex-col gap-6">
       <PageHeader
@@ -570,33 +675,80 @@ export default function WorkerMePage() {
           <Card>
             <CardTitle>{t(lang, "worker.me.section.serviceArea")}</CardTitle>
             <div className="mt-4 grid gap-4 sm:grid-cols-2">
-              <Field
-                label={t(lang, "worker.me.field.homeSuburb")}
-                error={errorFor("homeSuburb")}
-              >
-                {(control) => (
-                  <Input
-                    {...control}
-                    name="homeSuburb"
-                    autoComplete="off"
-                    maxLength={MAX_PROFILE_TEXT_LENGTH}
-                    defaultValue={filled.homeSuburb}
-                  />
-                )}
-              </Field>
+              {/* 城区选择（#2460）：水合后城市换下拉、城区换可过滤
+                  combobox（结构见 suburb-combobox.tsx）；SSR 与水合前仍是
+                  两个原生 Input（不开 JS 照旧整页提交，提交字段名不变，
+                  服务端校验不变）。换城市清空已选城区并拉新名单，名单
+                  过滤与无匹配提示的文案由 t() 传入。城市排在城区前面：
+                  与「先选城市，再输入城区名筛选」的提示顺序一致。 */}
               <Field
                 label={t(lang, "worker.me.field.homeCity")}
                 error={errorFor("homeCity")}
               >
-                {(control) => (
-                  <Input
-                    {...control}
-                    name="homeCity"
-                    autoComplete="off"
-                    maxLength={MAX_PROFILE_TEXT_LENGTH}
-                    defaultValue={filled.homeCity}
-                  />
-                )}
+                {(control) =>
+                  hydrated ? (
+                    <Select
+                      {...control}
+                      name="homeCity"
+                      value={cityDraft}
+                      onChange={(event) => pickCity(event.target.value)}
+                    >
+                      {/* 没选城市时的占位项：值为空串，提交空串走原有
+                          校验（required）。 */}
+                      <option value="">
+                        {t(lang, "worker.me.field.homeCityPlaceholder")}
+                      </option>
+                      {cities.map((cityName) => (
+                        <option key={cityName} value={cityName}>
+                          {cityName}
+                        </option>
+                      ))}
+                    </Select>
+                  ) : (
+                    <Input
+                      {...control}
+                      name="homeCity"
+                      autoComplete="off"
+                      maxLength={MAX_PROFILE_TEXT_LENGTH}
+                      defaultValue={filled.homeCity}
+                    />
+                  )
+                }
+              </Field>
+              <Field
+                label={t(lang, "worker.me.field.homeSuburb")}
+                help={
+                  hydrated
+                    ? t(lang, "worker.me.field.homeSuburbFilterHelp")
+                    : undefined
+                }
+                error={errorFor("homeSuburb")}
+              >
+                {(control) =>
+                  hydrated ? (
+                    <SuburbCombobox
+                      {...control}
+                      name="homeSuburb"
+                      value={suburbDraft}
+                      onChange={setSuburbDraft}
+                      suburbs={suburbOptions}
+                      maxLength={MAX_PROFILE_TEXT_LENGTH}
+                      listLabel={t(lang, "worker.me.field.homeSuburbOptions")}
+                      noMatchText={t(
+                        lang,
+                        "worker.me.field.homeSuburbNoMatch",
+                      )}
+                    />
+                  ) : (
+                    <Input
+                      {...control}
+                      name="homeSuburb"
+                      autoComplete="off"
+                      maxLength={MAX_PROFILE_TEXT_LENGTH}
+                      defaultValue={filled.homeSuburb}
+                    />
+                  )
+                }
               </Field>
               <Field
                 label={t(lang, "worker.me.field.radiusKm")}

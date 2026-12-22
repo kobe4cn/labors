@@ -310,6 +310,11 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.me.section.equipment": "设备",
   "worker.me.field.homeSuburb": "常驻城区",
   "worker.me.field.homeCity": "城市",
+  // 城区选择（#2460）：水合后城市换下拉、城区换可过滤 combobox 的新文案
+  "worker.me.field.homeCityPlaceholder": "选择城市",
+  "worker.me.field.homeSuburbFilterHelp": "先选城市，再输入城区名筛选",
+  "worker.me.field.homeSuburbNoMatch": "没有匹配的城区",
+  "worker.me.field.homeSuburbOptions": "城区选项",
   "worker.me.field.radiusKm": "接单半径（km）",
   "worker.me.field.radiusKmHelp":
     "工单城区距你的常驻城区在这个距离内时，你才能看到它。",

@@ -80,9 +80,18 @@ test("新 Worker 看到资料引导，填完资料后提示消失（#1535）", a
   await expect(page).toHaveURL(/\/worker\/me$/);
 
   // 填资料：Te Aro / Wellington、半径 5、勾第一个 Category，保存不跳转，
-  // 页面显示 Saved.（/worker/me 保存后不跳转，票面 Watch out）。
-  await page.getByLabel("Home suburb").fill("Te Aro");
-  await page.getByLabel("City").fill("Wellington");
+  // 页面显示 Saved.（/worker/me 保存后不跳转，票面 Watch out）。#2460 起
+  // 先选城市再选城区：城市是下拉（selectOption），城区在 combobox 里输入
+  // 过滤、从候选里选中（换城市会清空已选城区，所以城市先选）。
+  await page.getByLabel("City").selectOption("Wellington");
+  const suburbBox = page.getByLabel("Home suburb");
+  await suburbBox.fill("Te Aro");
+  // 在城区 listbox 里精确匹配：城市下拉也有 role=option（如 Te Aroha）。
+  await page
+    .getByRole("listbox", { name: "Suburb options" })
+    .getByRole("option", { name: "Te Aro", exact: true })
+    .click();
+  await expect(suburbBox).toHaveValue("Te Aro");
   await page.getByLabel("Service radius (km)").fill("5");
   await page.locator('input[name="categoryIds"]').first().check();
   const profileSave = page
