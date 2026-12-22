@@ -5,8 +5,9 @@
 import { startupEnv } from "../config/startup-env.server";
 import { isProduction } from "../env.server";
 
-import { closeServerRepository, getServerRepository } from "./repository.server";
+import { closeServerRepository, getServerPool, getServerRepository } from "./repository.server";
 import { ACCOUNTS, seed } from "./seed";
+import { pgSeedIdentity } from "./seed-identity";
 import {
   applySeedPhoneOverrides,
   readSeedPhoneOverride,
@@ -29,7 +30,9 @@ if (isProduction()) {
     if (ACCOUNTS.some((account) => readSeedPhoneOverride(env, account.id) !== undefined)) {
       console.log("SEED_PHONE_* 只对还没创建的账号生效");
     }
-    await seed(getServerRepository(), accounts);
+    // 种子 Worker 置成已核验（#2518）：pool 与 getServerRepository 共用
+    // 同一个单例，closeServerRepository 一并收尾。
+    await seed(getServerRepository(), accounts, pgSeedIdentity(getServerPool()));
   } catch (error) {
     // 打印 message 即可：seed 与 getServerRepository 的错误信息都不含连接串，
     // 手机号覆盖的报错只写变量名、不回显号码。

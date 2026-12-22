@@ -12,6 +12,8 @@ import type { OperatorPermission, Repository, UserRole } from "../core/ports";
 
 import { isProduction } from "../env.server";
 
+import { ensureSeedVerified, type SeedIdentity } from "./seed-identity";
+
 export type SeedAccount = {
   id: string;
   phone: string;
@@ -51,6 +53,9 @@ export const DEMO_ORGANIZATION = {
 export async function seed(
   repo: Repository,
   accounts: SeedAccount[] = ACCOUNTS,
+  // 种子 Worker 置成已核验（#2518）：不传时行为不变（无核验记录），
+  // InMemory 版 seed 用例与 PG seed 用例（#129）都不传。
+  identity?: SeedIdentity,
 ): Promise<void> {
   if (isProduction()) {
     // 错误信息只说原因，不带 DATABASE_URL 等配置值。
@@ -98,6 +103,12 @@ export async function seed(
         categoryIds: PRESET_CATEGORIES.map((category) => category.id),
         equipment: [...EQUIPMENT_IDS],
       });
+      // 种子 Worker 即演示账号：置成已核验（#2518），#2519 的抢单门槛
+      // 上线后演示照常能抢单。放在 saveWorkerProfile 之后——核验记录的
+      // worker_id 有指向 users 的外键，账号得先在。
+      if (identity !== undefined) {
+        await ensureSeedVerified(identity, account.id, new Date());
+      }
     }
   }
   // 演示 Organization（#1316）：只在本次种子包含 requester-1 时幂等建立，

@@ -42,6 +42,7 @@ import { Client, Pool } from "pg";
 
 import { runMigrations } from "../app/db/migrate";
 import { seed } from "../app/db/seed";
+import { pgSeedIdentity } from "../app/db/seed-identity";
 import { DEFAULT_TIER_RULES } from "../app/core/tier";
 import type { TierRule } from "../app/core/ports";
 import { PostgresRepository } from "../app/db/postgres-repository";
@@ -411,7 +412,9 @@ async function main(): Promise<number> {
     }
     await runMigrations(pool);
     const seedRepo = new PostgresRepository(pool);
-    await seed(seedRepo);
+    // 种子 Worker 置成已核验（#2518）：抢单门槛（#2519）上线后 e2e 的
+    // worker-1 / worker-2 照常能抢。
+    await seed(seedRepo, undefined, pgSeedIdentity(pool));
     // 放宽前先拍快照（必须在 runMigrations 之后：迁移才建出四档默认行；
     // seed 不写 tier_rules，前后取都一样），复用库的 cleanup 按它恢复，
     // 没取到才写回默认。
