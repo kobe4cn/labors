@@ -9503,6 +9503,41 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     expect(after?.noShowAt).toBeUndefined();
   });
 
+  it("截止读 Category 当前宽限：发布后改成 60 分钟，默认截止（+30）时签到放行、+60 整点被拒（#2547，#2533 D2）", async () => {
+    const { marketplace, repo, assignment, clock, job } =
+      await grabbedAssignment();
+    const categoryId = job.category?.categoryId;
+    if (categoryId === undefined) throw new Error("fixture job has no category");
+    const category = await repo.getCategory(categoryId);
+    if (category === undefined) throw new Error("preset category missing");
+    // 发布、Grab 之后才改：签到读 Category 当前值、不读 Job 快照，与 noShowRule 一致
+    await repo.saveCategory({ ...category, noShowGraceMinutes: 60 });
+
+    const deadline60 = noShowDeadline(job, 60);
+    clock.set(new Date(deadline60.getTime()));
+    const rejected = await marketplace
+      .checkIn("w1", assignment.id, {
+        beforePhotos: [withCapture("before-photo-bytes")],
+      })
+      .catch((error: unknown) => error);
+    expect(
+      isCheckInPastNoShowDeadlineError(rejected)
+        ? rejected.deadline.getTime()
+        : undefined,
+    ).toBe(deadline60.getTime());
+
+    // 默认 30 分钟的截止已过，但 Category 配了 60：仍在宽限内，签到放行
+    const at = new Date(
+      noShowDeadline(job, DEFAULT_NO_SHOW_GRACE_MINUTES).getTime(),
+    );
+    clock.set(at);
+    const checkedIn = await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    expect(checkedIn.status).toBe("checkedIn");
+    expect(checkedIn.checkedInAt?.getTime()).toBe(at.getTime());
+  });
+
   it("No-show 判定后再签到被拒：withdrawn 状态下抛 CheckInPastNoShowDeadlineError，不是普通 Error（#2547）", async () => {
     const { marketplace, repo, photos, assignment, clock, job } =
       await grabbedAssignment();
