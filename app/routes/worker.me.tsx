@@ -679,7 +679,42 @@ export default function WorkerMePage() {
                   combobox（结构见 suburb-combobox.tsx）；SSR 与水合前仍是
                   两个原生 Input（不开 JS 照旧整页提交，提交字段名不变，
                   服务端校验不变）。换城市清空已选城区并拉新名单，名单
-                  过滤与无匹配提示的文案由 t() 传入。 */}
+                  过滤与无匹配提示的文案由 t() 传入。城市排在城区前面：
+                  与「先选城市，再输入城区名筛选」的提示顺序一致。 */}
+              <Field
+                label={t(lang, "worker.me.field.homeCity")}
+                error={errorFor("homeCity")}
+              >
+                {(control) =>
+                  hydrated ? (
+                    <Select
+                      {...control}
+                      name="homeCity"
+                      value={cityDraft}
+                      onChange={(event) => pickCity(event.target.value)}
+                    >
+                      {/* 没选城市时的占位项：值为空串，提交空串走原有
+                          校验（required）。 */}
+                      <option value="">
+                        {t(lang, "worker.me.field.homeCityPlaceholder")}
+                      </option>
+                      {cities.map((cityName) => (
+                        <option key={cityName} value={cityName}>
+                          {cityName}
+                        </option>
+                      ))}
+                    </Select>
+                  ) : (
+                    <Input
+                      {...control}
+                      name="homeCity"
+                      autoComplete="off"
+                      maxLength={MAX_PROFILE_TEXT_LENGTH}
+                      defaultValue={filled.homeCity}
+                    />
+                  )
+                }
+              </Field>
               <Field
                 label={t(lang, "worker.me.field.homeSuburb")}
                 help={
@@ -711,40 +746,6 @@ export default function WorkerMePage() {
                       autoComplete="off"
                       maxLength={MAX_PROFILE_TEXT_LENGTH}
                       defaultValue={filled.homeSuburb}
-                    />
-                  )
-                }
-              </Field>
-              <Field
-                label={t(lang, "worker.me.field.homeCity")}
-                error={errorFor("homeCity")}
-              >
-                {(control) =>
-                  hydrated ? (
-                    <Select
-                      {...control}
-                      name="homeCity"
-                      value={cityDraft}
-                      onChange={(event) => pickCity(event.target.value)}
-                    >
-                      {/* 没选城市时的占位项：值为空串，提交空串走原有
-                          校验（required）。 */}
-                      <option value="">
-                        {t(lang, "worker.me.field.homeCityPlaceholder")}
-                      </option>
-                      {cities.map((cityName) => (
-                        <option key={cityName} value={cityName}>
-                          {cityName}
-                        </option>
-                      ))}
-                    </Select>
-                  ) : (
-                    <Input
-                      {...control}
-                      name="homeCity"
-                      autoComplete="off"
-                      maxLength={MAX_PROFILE_TEXT_LENGTH}
-                      defaultValue={filled.homeCity}
                     />
                   )
                 }

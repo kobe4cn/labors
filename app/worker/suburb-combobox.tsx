@@ -12,7 +12,7 @@
 // 下拉关掉，#1071 部分 3）。
 // 过滤与回填匹配大小写、长音符号都不敏感：LINZ 规范名带 macron，键盘
 // 打不出 ō，输入 otahuhu 也要能搜到并回填成 Ōtāhuhu。
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import type { KeyboardEvent } from "react";
 
 import { nextActiveIndex } from "../requester/address-autofill";
@@ -150,7 +150,9 @@ export function SuburbOptionList({
       id={listId}
       role="listbox"
       aria-label={label}
-      className="mt-1 flex flex-col overflow-hidden rounded-control border border-input bg-card"
+      // 限高可滚动：一个城市的城区可达上百项（Auckland 约 175），
+      // 不限高会把整页撑开、把下面的字段推出屏幕。
+      className="mt-1 flex max-h-64 flex-col overflow-y-auto rounded-control border border-input bg-card"
     >
       {options.map((suburb, index) => (
         <li
@@ -163,7 +165,8 @@ export function SuburbOptionList({
           onMouseDown={(event) => event.preventDefault()}
           onClick={() => onSelect(suburb)}
           // 方向键高亮要看得见：与 hover 同色（写法同 AddressSuggestionList）。
-          className={`cursor-pointer px-3 py-2 text-left text-sm hover:bg-muted ${index === activeIndex ? "bg-muted" : ""}`}
+          // min-h-11：触控目标不低于 44px。
+          className={`flex min-h-11 cursor-pointer items-center px-3 py-2 text-left text-sm hover:bg-muted ${index === activeIndex ? "bg-muted" : ""}`}
         >
           {suburb}
         </li>
@@ -189,6 +192,14 @@ export function SuburbCombobox({
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
   const { options, showNoMatch } = suburbDropdown(suburbs, value);
+  // 列表限高可滚动后，方向键移到视野外的选项要跟着滚进来（jsdom 没有
+  // scrollIntoView，用可选调用）。
+  useEffect(() => {
+    if (!open || activeIndex < 0) return;
+    document
+      .getElementById(`${listId}-option-${activeIndex}`)
+      ?.scrollIntoView?.({ block: "nearest" });
+  }, [open, activeIndex, listId]);
 
   const select = (suburb: string) => {
     onChange(suburb);
