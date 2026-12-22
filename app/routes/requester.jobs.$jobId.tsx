@@ -83,6 +83,7 @@ import {
 } from "../core/warranty-claim";
 import {
   getServerDisputes,
+  getServerIdentityVerificationStore,
   getServerMarketplace,
   getServerOrganizations,
   getServerWarrantyClaimStore,
@@ -92,6 +93,7 @@ import {
 import { isWithinWarranty, warrantyEndsAt } from "../core/warranty";
 import { workerPayableOnAcceptance } from "../core/payable";
 import { roundDistanceKm } from "../core/distance-rounding";
+import { selfieWindowOpen } from "../core/selfie-access";
 import type { LatLng } from "../core/geo";
 import {
   locationCheck,
@@ -110,6 +112,7 @@ import { netForJob } from "../core/job-refund";
 import { canPayTopUp } from "../core/payment-limit";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
+import { workerAvatarSrc as loadWorkerAvatarSrc } from "../photos/avatar-src";
 import { rejectCrossSitePost } from "../http.server";
 import { t, type Lang } from "../i18n";
 import { isPlausibleId } from "../core/ids";
@@ -156,6 +159,7 @@ import { MoneyInput } from "../ui/money-input";
 import { Money } from "../ui/money";
 import { PageHeader } from "../ui/page-header";
 import { VariationNoteText } from "../ui/variation-note-text";
+import { WorkerAvatar } from "../ui/worker-avatar";
 import { PhotoWatermark } from "../ui/photo-watermark";
 import { PriceBreakdown } from "../ui/price-breakdown";
 import { disputeBadgeStatus } from "../ui/dispute-badge";
@@ -739,8 +743,23 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 单才有这张卡（canMarkWorker，布尔开关 + 可空值的写法同 canRate /
   // myRating），Grab 后取消的单（Assignment withdrawn 但未放弃）也算。
   // 标记每次请求现查、不缓存（多实例部署）；不下发 workerId 或其他
-  // Worker 信息，owner 是会话用户（个人名义，Organization 归 #740）。
+  // Worker 信息（唯一例外是下面的头像），owner 是会话用户（个人名义，
+  // Organization 归 #740）。
   const canMarkWorker = assignment !== undefined;
+  // Worker 头像（#2522，ADR 0021「头像的可见窗口」）：ADR 0013 / #739 /
+  // #874 下 Requester 页不暴露 Worker 身份，头像是唯一例外，只下发拼好
+  // 的 /photos/<selfieRef>，不带 workerId 或名字。窗口判断与 /photos 的
+  // 自拍授权复用同一个 selfieWindowOpen，用同一条未放弃的 Assignment 和
+  // 同一个 disputeRecord；窗口关着（含 withdrawn 但未放弃的单）就不查
+  // 核验记录。
+  const workerAvatarSrc =
+    assignment !== undefined &&
+    selfieWindowOpen(assignment, disputeRecord?.resolvedAt, new Date())
+      ? await loadWorkerAvatarSrc(
+          getServerIdentityVerificationStore(),
+          assignment.workerId,
+        )
+      : null;
   // 页面过期防护（PROJECT.md「防页面过期」）：页面不显示是哪位 Worker，
   // 原 Worker 放弃、别人重新接单后，旧页面上的按钮会落到新接单的人身上。
   // 表单带回本单 Assignment 的条数（每次 Grab 新增一条，放弃的旧记录
@@ -947,6 +966,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     canMarkWorker,
     workerMark,
     markWorkerSeq,
+    // 头像窗口外、没有通过的核验时为 null，卡里不渲染头像（#2522）。
+    workerAvatarSrc,
     dispute,
     // 质保区块（#1542）：未验收或没有质保时为 null，页面不渲染区块。
     warranty,
@@ -2067,6 +2088,7 @@ export default function RequesterJobDetailPage() {
     canMarkWorker,
     workerMark,
     markWorkerSeq,
+    workerAvatarSrc,
     dispute,
     warranty,
     canEdit,
@@ -3647,12 +3669,21 @@ export default function RequesterJobDetailPage() {
           未放弃，与评分分支同口径）。Favorite 与 Block 互斥（后写覆盖），
           未标记时给两个按钮、已标记时只显示当前状态和「取消」；标 Block
           不影响这张已接下的单（#874 的设计）。文案不带 Worker 名字
-          （User 没有姓名字段，loader 也不下发 Worker 信息）。 */}
+          （loader 不下发 Worker 名字等身份信息）。唯一例外是头像
+          （#2522，ADR 0021）：可见窗口内才有，alt 用不带名字的通用文案。 */}
       {canMarkWorker && (
         <Card>
-          <h2 className="text-base font-semibold">
-            {t(lang, "requester.jobDetail.workerMark.title")}
-          </h2>
+          <div className="flex items-center gap-3">
+            {workerAvatarSrc !== null && (
+              <WorkerAvatar
+                src={workerAvatarSrc}
+                alt={t(lang, "identity.avatar.altFallback")}
+              />
+            )}
+            <h2 className="text-base font-semibold">
+              {t(lang, "requester.jobDetail.workerMark.title")}
+            </h2>
+          </div>
           {workerMark === null ? (
             <div className="mt-3 flex flex-wrap gap-2">
               <Form method="post">

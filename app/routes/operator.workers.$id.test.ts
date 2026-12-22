@@ -9,11 +9,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/operator.workers.$id";
 import { InMemoryRepository } from "../core/fakes";
+import { InMemoryIdentityVerificationStore } from "../core/identity-verification";
+import {
+  ID_NUMBER_ENC,
+  LEGAL_NAME_ENC,
+} from "../core/identity-verification-contract";
 import { serializeLangCookie } from "../i18n/lang.server";
 import { countingProxy } from "../test/counting-proxy";
 
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
+  identityStore: undefined as InMemoryIdentityVerificationStore | undefined,
 }));
 
 vi.mock("../db/repository.server", async () => {
@@ -33,7 +39,13 @@ vi.mock("../core/marketplace.server", async () => {
     InMemoryPhotoStore,
     InMemoryRepository,
   } = await import("../core/fakes");
+  const { InMemoryIdentityVerificationStore } = await import(
+    "../core/identity-verification"
+  );
   return {
+    // 头像（#2522）：与用例造数共用同一个 store。
+    getServerIdentityVerificationStore: () =>
+      (state.identityStore ??= new InMemoryIdentityVerificationStore()),
     getServerMarketplace: () =>
       createMarketplace({
         clock: { now: () => NOW },
@@ -61,6 +73,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(NOW);
   state.repo = new InMemoryRepository();
+  state.identityStore = new InMemoryIdentityVerificationStore();
 });
 
 afterEach(() => {
@@ -209,6 +222,7 @@ type HistoryRow = {
 type LoaderData = {
   lang: "en" | "zh-CN";
   workerName: string;
+  avatarSrc: string | null;
   rows: HistoryRow[];
 };
 
@@ -518,5 +532,56 @@ describe("/operator/workers/:id loader：查库次数固定", () => {
     expect(counted.calls.getUser).toBe(2);
     expect(counted.calls.listWorkerBanEvents).toBe(1);
     expect(counted.calls.getUsersByIds).toBe(1);
+  });
+});
+
+describe("/operator/workers/:id loader：Worker 头像（#2522）", () => {
+  const SELFIE_REF = "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b";
+
+  /** WORKER_ID 一条核验记录；verified 为 true 时再审核通过。 */
+  async function seedIdentity(verified: boolean): Promise<void> {
+    const store = state.identityStore!;
+    const submitted = await store.submit({
+      id: "iv-avatar-1",
+      workerId: WORKER_ID,
+      documentType: "passport",
+      expiresOn: "2030-01-01",
+      idPhotoRef: "0f8fad5b-d9cb-469f-a165-70867728950e",
+      selfieRef: SELFIE_REF,
+      submittedAt: new Date("2026-12-01T00:00:00Z"),
+    });
+    if (!submitted.ok) throw new Error("seedIdentity: submit failed");
+    if (!verified) return;
+    const reviewed = await store.review("iv-avatar-1", {
+      verified: true,
+      reviewerId: "operator-a",
+      at: new Date("2026-12-02T00:00:00Z"),
+      legalNameEnc: LEGAL_NAME_ENC,
+      idNumberEnc: ID_NUMBER_ENC,
+    });
+    if (!reviewed.ok) throw new Error("seedIdentity: review failed");
+  }
+
+  it.each(["general", "finance"] as const)(
+    "%s Operator：有通过的核验时 avatarSrc 为 /photos/<selfieRef>",
+    async (permission) => {
+      await seedWorkers(state.repo!);
+      await seedIdentity(true);
+
+      const data = await loadDetail(permission);
+
+      expect(data.workerName).toBe("Worker 2");
+      expect(data.avatarSrc).toBe(`/photos/${SELFIE_REF}`);
+    },
+  );
+
+  it("只有待审核的核验（没有 verified）：avatarSrc 为 null", async () => {
+    await seedWorkers(state.repo!);
+    await seedIdentity(false);
+
+    const data = await loadDetail("general");
+
+    expect(data.workerName).toBe("Worker 2");
+    expect(data.avatarSrc).toBeNull();
   });
 });

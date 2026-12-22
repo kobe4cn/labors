@@ -86,7 +86,8 @@ export function operatorJobRows(
 /**
  * Job 当前的（未放弃的）Assignment：写法同 app/requester/job-rows.ts
  *（与 cancelJob 的找法一致）。#629 之后一张 Job 可能有多条 Assignment，
- * 已放弃的不算；部分唯一索引 assignments_job_id_active_unique 保证最多一条。
+ * 已放弃的不算；#2555 之后已判 No-show 的行也同时满足这个找法，等重新
+ * 放出的票（#2557 起）再排除，本票不改行为。
  */
 function currentAssignment(
   job: Job,

@@ -59,6 +59,22 @@ export function inputTagsByName(html: string, name: string): string[] {
   return tags;
 }
 
+/** 代替 Playwright 的 getByRole("img", { name })：返回 alt 等于 name 的
+ *  <img> 的 src 列表（img 的可访问名就是 alt）。调用方断言整个列表：正例
+ *  是「恰好一个、src 是什么」，找不到是空数组（否定断言先确认所在区块
+ *  渲染出来了）。name 与 src 里不要写会被 HTML 转义的字符，同
+ *  linkHrefsByName。 */
+export function imgSrcsByName(html: string, name: string): string[] {
+  const srcs: string[] = [];
+  for (const match of html.matchAll(/<img\b([^>]*?)\/?>/g)) {
+    const alt = /(?:^|\s)alt="([^"]*)"/.exec(match[1]!)?.[1];
+    if (alt === name) {
+      srcs.push(/(?:^|\s)src="([^"]*)"/.exec(match[1]!)?.[1] ?? "");
+    }
+  }
+  return srcs;
+}
+
 /** 代替 Playwright 的 getByRole("heading", { level, name })：返回文字等于
  *  name 的 <h{level}> 整段标记（开标签到 </h{level}>）。level 限定标题级别
  *  （页标题 h1、分组小节 h2 不会混）；可访问名的算法与限制同
