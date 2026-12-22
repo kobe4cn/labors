@@ -4470,6 +4470,8 @@ describePg("PostgresRepository jobs 重新放出两列（迁移兼容）", () =>
                '2026-12-02T09:00:00Z', '2026-12-02T12:00:00Z', '2026-12-01T10:05:00Z')`,
     );
     const job = await repo.getJob("legacy-reopen");
+    // 先断言读得回：getJob 返回 undefined 时下面两条 not.toHaveProperty 会假通过
+    expect(job?.id).toBe("legacy-reopen");
     expect(job).not.toHaveProperty("reopenedAt");
     expect(job).not.toHaveProperty("originalTimeWindowEnd");
 
