@@ -68,6 +68,13 @@ const FORBIDDEN: ReadonlyArray<[string, RegExp]> = [
  *   assignments_job_id_live_unique。同一迁移先建新索引再删旧索引
  *   （写法同 0030/0085/0086），中途没有失去唯一约束的窗口；新条件只比
  *   旧条件多一项 no_show_at IS NULL，只放宽到 No-show 行。
+ * - 0096（#2559，#2533 问题 3 人在票里决定允许放宽）：删除 disputes 的
+ *   disputes_verdict_kind_check，同名 ADD 六个取值的超集（#2559 新增
+ *   No-show 裁定 noShowOverturned / noShowUpheld，已有四种不动）。改
+ *   CHECK 必须先 DROP 同名约束再 ADD（PostgreSQL 不支持直接改 CHECK 的
+ *   取值），同一迁移里两条语句相邻、放在一个事务里执行，中途不会出现
+ *   无约束窗口；只新增取值、不改已有行，已有行的 verdict 都在旧集合里、
+ *   仍在超集内，不会迁移失败。
  */
 const WHITELIST: ReadonlyArray<{ filePrefix: string; statement: string }> = [
   {
@@ -130,6 +137,11 @@ const WHITELIST: ReadonlyArray<{ filePrefix: string; statement: string }> = [
   {
     filePrefix: "0095_",
     statement: 'DROP INDEX "assignments_job_id_active_unique"',
+  },
+  {
+    filePrefix: "0096_",
+    statement:
+      'ALTER TABLE "disputes" DROP CONSTRAINT "disputes_verdict_kind_check"',
   },
 ];
 
