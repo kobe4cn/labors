@@ -1,12 +1,13 @@
 // Reliability 的核心计算（#630，GLOSSARY「Reliability」）：Worker 的履约
-// 可靠度由 Abandonment、Dispute 败诉和 Recovery（拒绝返修 / 返修超时，
-// #1047）记录决定，过低时限制 Grab，与 Tier 相互独立。本模块只做默认
-// 配置（#19 决定评论第 2 条）与纯计算：不读存储、不存状态、不起定时器
-//（多实例约束），恢复（扣分过 90 天窗口、暂停到期）都在读取时按传入的
-// now 重算。扣分是固定权重，不从 Job 价格或任何金额推导（ADR 0004 的
-// 边界：Recovery 扣分只按事件计数，欠款金额不影响分数）。调用方用
-// dispute.ts 的 lossEventsForWorker 读出 Dispute 败诉事件、warranty-claim
-// 的 recoveryEventsForWorker 读出 Recovery 事件后喂给 reliabilityFor。
+// 可靠度由 Abandonment、No-show（到点未 Check-in，#2548）、Dispute 败诉
+// 和 Recovery（拒绝返修 / 返修超时，#1047）记录决定，过低时限制 Grab，
+// 与 Tier 相互独立。本模块只做默认配置（#19 决定评论第 2 条）与纯计算：
+// 不读存储、不存状态、不起定时器（多实例约束），恢复（扣分过 90 天
+// 窗口、暂停到期）都在读取时按传入的 now 重算。扣分是固定权重，不从
+// Job 价格或任何金额推导（ADR 0004 的边界：Recovery 扣分只按事件计数，
+// 欠款金额不影响分数）。调用方用 dispute.ts 的 lossEventsForWorker 读出
+// Dispute 败诉事件、warranty-claim 的 recoveryEventsForWorker 读出
+// Recovery 事件后喂给 reliabilityFor。
 
 /** Abandonment 按发生时间分三档：开工前 ≥24 小时、开工前 <24 小时、Time Window 开始后。 */
 export type AbandonmentSeverity = "light" | "heavy" | "afterStart";
@@ -18,6 +19,8 @@ export interface ReliabilityConfig {
     readonly light: number;
     readonly heavy: number;
     readonly afterStart: number;
+    /** No-show（到点未 Check-in，#2548）：重于开始后 Abandonment。 */
+    readonly noShow: number;
     readonly disputeLoss: number;
     /** 拒绝返修（Recovery）：重于返修超时（#1047）。 */
     readonly recoveryRefused: number;
@@ -39,6 +42,7 @@ export const RELIABILITY_CONFIG: ReliabilityConfig = {
     light: 5,
     heavy: 15,
     afterStart: 30,
+    noShow: 40,
     disputeLoss: 20,
     recoveryRefused: 20,
     recoveryTimedOut: 10,
@@ -48,7 +52,7 @@ export const RELIABILITY_CONFIG: ReliabilityConfig = {
   suspension: { count: 3, withinDays: 7, durationDays: 7 },
 };
 
-/** 计入 Reliability 的事件：Abandonment（带档位）、Dispute 败诉或 Recovery（拒绝返修 / 返修超时，#1047）。 */
+/** 计入 Reliability 的事件：Abandonment（带档位）、No-show（#2548）、Dispute 败诉或 Recovery（拒绝返修 / 返修超时，#1047）。 */
 export type ReliabilityEvent =
   | {
       kind: "abandonment";
@@ -56,6 +60,7 @@ export type ReliabilityEvent =
       at: Date;
       assignmentId: string;
     }
+  | { kind: "noShow"; at: Date; assignmentId: string }
   | { kind: "disputeLoss"; at: Date; assignmentId: string }
   | {
       kind: "recovery";
@@ -73,6 +78,7 @@ export type ReliabilityFactor =
       deduction: number;
       assignmentId: string;
     }
+  | { kind: "noShow"; at: Date; deduction: number; assignmentId: string }
   | { kind: "disputeLoss"; at: Date; deduction: number; assignmentId: string }
   | {
       kind: "recovery";
@@ -117,6 +123,8 @@ function deductionFor(
   switch (event.kind) {
     case "abandonment":
       return config.deductions[event.severity];
+    case "noShow":
+      return config.deductions.noShow;
     case "disputeLoss":
       return config.deductions.disputeLoss;
     case "recovery":
@@ -129,10 +137,11 @@ function deductionFor(
 /**
  * 按事件列表算 Worker 截止 now 的 Reliability：只统计 now 前
  * lookbackDays 天之内的事件（过期的扣分自动恢复），分数最低到 0；最近
- * suspension.withinDays 天内 Abandonment 达到 suspension.count 次就暂停
- * 到最近一次后满 suspension.durationDays 天（到期自动恢复，Dispute 败诉
- * 与 Recovery 都不计入暂停）；暂停期内的 grabBlock 是 "suspended"，优先
- * 于低分的 "reliabilityLow"（分数低于 minScoreToGrab）。
+ * suspension.withinDays 天内 Abandonment 与 No-show 合计达到
+ * suspension.count 次就暂停到最近一次后满 suspension.durationDays 天
+ * （到期自动恢复，Dispute 败诉与 Recovery 都不计入暂停）；暂停期内的
+ * grabBlock 是 "suspended"，优先于低分的 "reliabilityLow"（分数低于
+ * minScoreToGrab）。
  */
 export function reliabilityFor(
   events: readonly ReliabilityEvent[],
@@ -160,6 +169,14 @@ export function reliabilityFor(
           assignmentId: event.assignmentId,
         });
         break;
+      case "noShow":
+        factors.push({
+          kind: "noShow",
+          at: event.at,
+          deduction,
+          assignmentId: event.assignmentId,
+        });
+        break;
       case "disputeLoss":
         factors.push({
           kind: "disputeLoss",
@@ -181,11 +198,12 @@ export function reliabilityFor(
   }
   score = Math.max(0, score);
 
-  // 暂停只看 Abandonment 事件（Dispute 败诉、Recovery 都不触发）。达标时最近一次
-  // Abandonment 必然在窗口内，暂停到它之后满 durationDays 天。
+  // 暂停只看 Abandonment 与 No-show 事件（#2548：No-show 同样计入；
+  // Dispute 败诉、Recovery 都不触发）。达标时最近一次必然在窗口内，
+  // 暂停到它之后满 durationDays 天。
   const suspensionCutoff = nowMs - config.suspension.withinDays * DAY_MS;
   const suspendableAt = recent
-    .filter((event) => event.kind === "abandonment")
+    .filter((event) => event.kind === "abandonment" || event.kind === "noShow")
     .map((event) => event.at.getTime())
     .filter((at) => at >= suspensionCutoff);
   let suspendedUntil: Date | undefined;
