@@ -23,6 +23,8 @@ import type { Route } from "./+types/photos";
 import { InMemoryDisputeStore } from "../core/dispute";
 import { FakeClock, InMemoryRepository } from "../core/fakes";
 import { PRESET_CATEGORIES, snapshotOf } from "../core/category";
+import type { InMemoryIdentityVerificationStore } from "../core/identity-verification";
+import type { Assignment } from "../core/ports";
 import { InMemoryWarrantyClaimStore } from "../core/warranty-claim";
 import { countingProxy } from "../test/counting-proxy";
 import { saveWorkerProfileFixture } from "../test/worker-routes";
@@ -60,6 +62,10 @@ const state = vi.hoisted(() => ({
   // getServerWarrantyClaimStore 与测试共用同一个——测试经门面造数
   //（raise → Worker refuse → raiseDispute），照片由门面上传进真实存储。
   warrantyClaimStore: undefined as InMemoryWarrantyClaimStore | undefined,
+  // #2515：身份核验照片授权分支用的 store，mock 的
+  // getServerIdentityVerificationStore 与测试共用同一个——测试用
+  // store.submit 造核验记录，照片 ref 由测试先传进 PhotoStore。
+  identityStore: undefined as InMemoryIdentityVerificationStore | undefined,
 }));
 
 vi.mock("../db/repository.server", async () => {
@@ -80,6 +86,9 @@ vi.mock("../core/marketplace.server", async () => {
   const { createDisputes } = await import("../core/dispute");
   const { InMemoryDisputeStore } = await import("../core/dispute");
   const { FakeClock, InMemoryPhotoStore } = await import("../core/fakes");
+  const { InMemoryIdentityVerificationStore } = await import(
+    "../core/identity-verification"
+  );
   const { InMemoryWarrantyClaimStore } = await import(
     "../core/warranty-claim"
   );
@@ -99,6 +108,10 @@ vi.mock("../core/marketplace.server", async () => {
       (state.warrantyClaimStore ??= new InMemoryWarrantyClaimStore(
         state.repo!,
       )),
+    // #2515：photos loader 的身份核验照片分支与测试造数共用这一份
+    // 单例（写法同上面的 disputeStore）。
+    getServerIdentityVerificationStore: () =>
+      (state.identityStore ??= new InMemoryIdentityVerificationStore()),
   };
 });
 
@@ -149,6 +162,8 @@ async function loadRoutes() {
     closeServerPhotoStore: photoStore.closeServerPhotoStore,
     getServerDisputes: marketplace.getServerDisputes,
     getServerWarrantyClaimStore: marketplace.getServerWarrantyClaimStore,
+    getServerIdentityVerificationStore:
+      marketplace.getServerIdentityVerificationStore,
   };
 }
 
@@ -317,6 +332,7 @@ beforeEach(async () => {
   // store 与 repo 同轮重置：旧 store 持有旧 repo 的记录数组。
   state.disputeStore = undefined;
   state.warrantyClaimStore = undefined;
+  state.identityStore = undefined;
   for (const user of TEST_USERS) {
     await state.repo.createUser(user);
   }
@@ -1106,6 +1122,518 @@ describe("/photos/:ref loader：Credential 证件照片", () => {
       expect(await catchStatus(routes, ref, cookie, ".data")).toBe(404);
     },
   );
+});
+
+// 身份核验照片（#2515，ADR 0021）：核验记录的证件照（idPhotoRef）只给
+// Operator（general / finance 两档都放），上传者本人 Worker、别的
+// Worker、Requester 一律 404（父票 #2510 decided 第 4 条：Worker 本人
+// 也看不到自己的证件照，比 Credential 证件照更严）。记录审核成
+// verified 并写入两项密文，给「密文不下发」一个真实的载体。任何
+// Assignment 都不引用这些照片，授权只能走身份核验分支。
+describe("/photos/:ref loader：身份核验证件照", () => {
+  /** 两档 Operator × 证件照片：都放行。 */
+  const OPERATOR_TIERS = [
+    { viewerLabel: "Operator general", userId: "operator-general" },
+    { viewerLabel: "Operator finance", userId: "operator-finance" },
+  ] as const;
+
+  /** 三类非 Operator × 已知证件照 ref：一律 404。 */
+  const NON_OPERATORS = [
+    { viewerLabel: "上传者本人 Worker", userId: "worker-1" },
+    { viewerLabel: "别的 Worker", userId: "worker-2" },
+    { viewerLabel: "Requester", userId: "requester-1" },
+  ] as const;
+
+  /**
+   * worker-1 的一条核验记录引用两张照片：返回证件照 ref（selfieRef
+   * 的授权见下一个 describe）。submit 后立刻 review 成 verified 并写
+   * 两项密文。
+   */
+  async function seedIdentityPhotos(): Promise<{
+    idRef: string;
+    selfieRef: string;
+    bytes: Uint8Array;
+  }> {
+    const bytes = PNG_BYTES;
+    const idRef = await routes!.getServerPhotoStore().put(bytes, "image/png");
+    const selfieRef = await routes!
+      .getServerPhotoStore()
+      .put(bytes, "image/png");
+    const store = routes!.getServerIdentityVerificationStore();
+    const submitted = await store.submit({
+      id: "iv-route-1",
+      workerId: "worker-1",
+      documentType: "nz_driver_licence",
+      expiresOn: "2030-01-01",
+      idPhotoRef: idRef,
+      selfieRef,
+      submittedAt: NOW,
+    });
+    if (!submitted.ok) {
+      throw new Error("seedIdentityPhotos: submit failed");
+    }
+    const reviewed = await store.review("iv-route-1", {
+      verified: true,
+      reviewerId: "operator-general",
+      at: NOW,
+      legalNameEnc: "v1:AAAAAAAAAAAAAAAA:BBBBBBBBBBBBBBBBBBBBBB==:TGVnYWxOYW1l",
+      idNumberEnc: "v1:AAAAAAAAAAAAAAAA:BBBBBBBBBBBBBBBBBBBBBB==:SWROYW1iZXI",
+    });
+    if (!reviewed.ok) {
+      throw new Error("seedIdentityPhotos: review failed");
+    }
+    return { idRef, selfieRef, bytes };
+  }
+
+  it.each(OPERATOR_TIERS)(
+    "$viewerLabel 读证件照片：200、原字节和 contentType（#2515）",
+    async ({ userId }) => {
+      stubS3Env();
+      routes = await loadRoutes();
+      const { idRef, bytes } = await seedIdentityPhotos();
+      const cookie = await routes.commitLogin(
+        new Request("http://x/"),
+        userId,
+      );
+
+      const response = await routes.loader(loadPhoto(idRef, cookie));
+
+      expect(response.status).toBe(200);
+      expect(response.headers.get("Content-Type")).toBe("image/png");
+      expect(response.headers.get("Cache-Control")).toBe("private, no-store");
+      expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+    },
+  );
+
+  it.each(OPERATOR_TIERS)(
+    "$viewerLabel 用 .data 请求读证件照片：同样 200、原字节（门禁不能只挡页面）",
+    async ({ userId }) => {
+      stubS3Env();
+      routes = await loadRoutes();
+      const { idRef, bytes } = await seedIdentityPhotos();
+      const cookie = await routes.commitLogin(
+        new Request("http://x/"),
+        userId,
+      );
+
+      const response = await routes.loader(loadPhoto(idRef, cookie, ".data"));
+
+      expect(response.status).toBe(200);
+      expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+    },
+  );
+
+  it.each(NON_OPERATORS)(
+    "$viewerLabel 用已知证件照 ref：404，与「不存在」不可区分；存储的 get 没被调用",
+    async ({ userId }) => {
+      stubS3Env();
+      routes = await loadRoutes();
+      const { idRef } = await seedIdentityPhotos();
+      const cookie = await routes.commitLogin(
+        new Request("http://x/"),
+        userId,
+      );
+      const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+      // 记录按 ref 查得到（拒绝按角色发生，不是查不到）。
+      const findSpy = vi.spyOn(state.identityStore!, "findByPhotoRef");
+
+      expect(await catchStatus(routes, idRef, cookie)).toBe(404);
+      // 与「不存在」不可区分：对同一用户，已知 ref 与随机 ref 都是 404。
+      expect(await catchStatus(routes, randomUUID(), cookie)).toBe(404);
+      expect(findSpy).toHaveBeenCalledTimes(2);
+      expect(findSpy).toHaveBeenNthCalledWith(1, idRef);
+      expect(getSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(NON_OPERATORS)(
+    "$viewerLabel 用 .data 请求已知证件照 ref：同样 404（与「不存在」不可区分）",
+    async ({ userId }) => {
+      stubS3Env();
+      routes = await loadRoutes();
+      const { idRef } = await seedIdentityPhotos();
+      const cookie = await routes.commitLogin(
+        new Request("http://x/"),
+        userId,
+      );
+
+      expect(await catchStatus(routes, idRef, cookie, ".data")).toBe(404);
+    },
+  );
+});
+
+// 身份核验自拍（#2515，父票 #2510 拍板、ADR 0021）：selfieRef（对外
+// 头像）给 Operator；Requester（含同一 Organization 的 Member）只在
+// selfieWindowOpen 的窗口内、对该 Worker 有一条自己能看到的
+// Assignment 时放行；Worker 本人、别的 Worker、窗口外 / withdrawn /
+// abandoned 的单、无关 Requester 一律 404。窗口的边界数学在
+// app/core/selfie-access.test.ts（−1ms / +1ms），这里锁路由侧的接线：
+// 按窗口预筛、disputed 的单查 Dispute 取 resolvedAt、当事人判断走
+// canViewAssignmentNow。
+describe("/photos/:ref loader：身份核验自拍", () => {
+  const OPERATOR_TIERS = [
+    { viewerLabel: "Operator general", userId: "operator-general" },
+    { viewerLabel: "Operator finance", userId: "operator-finance" },
+  ] as const;
+
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const HOUR_MS = 60 * 60 * 1000;
+
+  /** 验收后 6 天 23 小时：还在 7×24h 窗口内（差 1 小时到终点）。 */
+  function acceptedInWindow(): Date {
+    return new Date(Date.now() - (7 * DAY_MS - HOUR_MS));
+  }
+
+  /** 验收后第 8 天：窗口已关（超过终点 1 天）。 */
+  function acceptedOutOfWindow(): Date {
+    return new Date(Date.now() - 8 * DAY_MS);
+  }
+
+  /**
+   * worker-1 的一条核验记录，返回自拍 ref（selfieRef 指向刚传进存储
+   * 的真 PNG；idPhotoRef 用随机 ref，不参与本 describe）。
+   */
+  async function seedSelfie(): Promise<{
+    selfieRef: string;
+    bytes: Uint8Array;
+  }> {
+    const bytes = PNG_BYTES;
+    const selfieRef = await routes!
+      .getServerPhotoStore()
+      .put(bytes, "image/png");
+    const store = routes!.getServerIdentityVerificationStore();
+    const submitted = await store.submit({
+      id: "iv-selfie-1",
+      workerId: "worker-1",
+      documentType: "nz_driver_licence",
+      expiresOn: "2030-01-01",
+      idPhotoRef: randomUUID(),
+      selfieRef,
+      submittedAt: NOW,
+    });
+    if (!submitted.ok) {
+      throw new Error("seedSelfie: submit failed");
+    }
+    return { selfieRef, bytes };
+  }
+
+  /**
+   * worker-1 的一条 Assignment（不引用任何照片 ref，授权只能走身份
+   * 核验分支），按参数造状态与时间。requesterId 缺省是 requester-1；
+   * 传 orgId 时先 seedOrganization()。返回 assignmentId 与 jobId，
+   * disputed 用例按 id 查 Dispute。
+   */
+  async function seedSelfieAssignment(options: {
+    workerId?: string;
+    requesterId?: string;
+    status?: Assignment["status"];
+    acceptedAt?: Date;
+    abandonedAt?: Date;
+  }): Promise<{ assignmentId: string; jobId: string }> {
+    const repo = state.repo!;
+    const workerId = options.workerId ?? "worker-1";
+    const job = await repo.saveJob({
+      requesterId: options.requesterId ?? "requester-1",
+      title: "Fridge move",
+      description: { text: "Move the fridge downstairs", lang: "en" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: NOW,
+    });
+    const claimed = await repo.claimJob(job.id, workerId, NOW);
+    if (claimed === undefined) {
+      throw new Error("seedSelfieAssignment: claimJob failed");
+    }
+    const saved = await repo.transitionAssignment(
+      {
+        ...claimed,
+        ...(options.status === undefined ? {} : { status: options.status }),
+        ...(options.acceptedAt === undefined
+          ? {}
+          : { acceptedAt: options.acceptedAt }),
+        ...(options.abandonedAt === undefined
+          ? {}
+          : { abandonedAt: options.abandonedAt }),
+      },
+      {
+        status: "grabbed",
+        rejections: 0,
+        variations: 0,
+        variationPending: false,
+        disputed: false,
+      },
+    );
+    if (saved === undefined) {
+      throw new Error("seedSelfieAssignment: transitionAssignment failed");
+    }
+    return { assignmentId: saved.id, jobId: saved.jobId };
+  }
+
+  it("本单 Requester 在 Grab 后（未验收）：200、原字节", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    const { selfieRef, bytes } = await seedSelfie();
+    await seedSelfieAssignment({ status: "grabbed" });
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+
+    const response = await routes.loader(loadPhoto(selfieRef, cookie));
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Content-Type")).toBe("image/png");
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+  });
+
+  it("本单 Requester 在验收后第 7 天内（差 1 小时到终点）：200", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    const { selfieRef } = await seedSelfie();
+    await seedSelfieAssignment({
+      status: "accepted",
+      acceptedAt: acceptedInWindow(),
+    });
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+
+    const response = await routes.loader(loadPhoto(selfieRef, cookie));
+    expect(response.status).toBe(200);
+  });
+
+  it("本单 Requester 在验收后第 8 天起：404，存储的 get 没被调用", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    const { selfieRef } = await seedSelfie();
+    await seedSelfieAssignment({
+      status: "accepted",
+      acceptedAt: acceptedOutOfWindow(),
+    });
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+    const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+
+    expect(await catchStatus(routes, selfieRef, cookie)).toBe(404);
+    expect(await catchStatus(routes, randomUUID(), cookie)).toBe(404);
+    expect(getSpy).not.toHaveBeenCalled();
+  });
+
+  it("本单 Requester 用 .data 请求在窗口内读：同样 200（门禁不能只挡页面）", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    const { selfieRef, bytes } = await seedSelfie();
+    await seedSelfieAssignment({ status: "grabbed" });
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+
+    const response = await routes.loader(
+      loadPhoto(selfieRef, cookie, ".data"),
+    );
+
+    expect(response.status).toBe(200);
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+  });
+
+  it("本单 Requester 用 .data 请求在验收后第 8 天：同样 404", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    const { selfieRef } = await seedSelfie();
+    await seedSelfieAssignment({
+      status: "accepted",
+      acceptedAt: acceptedOutOfWindow(),
+    });
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+
+    expect(await catchStatus(routes, selfieRef, cookie, ".data")).toBe(404);
+  });
+
+  it.each([
+    { viewerLabel: "Organization 的普通 Member", userId: "org-m1" },
+    { viewerLabel: "Organization 的管理员", userId: "org-admin" },
+  ])("$viewerLabel 在窗口内看组织单 Worker 的自拍：200", async ({ userId }) => {
+    stubS3Env();
+    routes = await loadRoutes();
+    const orgId = await seedOrganization();
+    const { selfieRef } = await seedSelfie();
+    await seedSelfieAssignment({ requesterId: orgId, status: "grabbed" });
+    const cookie = await routes.commitLogin(new Request("http://x/"), userId);
+
+    const response = await routes.loader(loadPhoto(selfieRef, cookie));
+    expect(response.status).toBe(200);
+  });
+
+  it("无关 Requester 在窗口内也 404（放行要求本单当事人或 Member）", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    const { selfieRef } = await seedSelfie();
+    await seedSelfieAssignment({ status: "grabbed" });
+    // 无关 Requester 自己另有一条窗口内的单（Worker 不同）：候选按
+    // record.workerId 筛，这条不参与，漏掉这个筛会让本用例变红。
+    await seedSelfieAssignment({
+      workerId: "worker-2",
+      requesterId: "requester-2",
+      status: "grabbed",
+    });
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "requester-2",
+    );
+
+    expect(await catchStatus(routes, selfieRef, cookie)).toBe(404);
+  });
+
+  it("withdrawn（免责退出，abandonedAt 无值）的单：本单 Requester 也 404", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    const { selfieRef } = await seedSelfie();
+    await seedSelfieAssignment({ status: "withdrawn" });
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+
+    expect(await catchStatus(routes, selfieRef, cookie)).toBe(404);
+  });
+
+  it("abandoned（withdrawn + abandonedAt）的单：本单 Requester 也 404", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    const { selfieRef } = await seedSelfie();
+    await seedSelfieAssignment({
+      status: "withdrawn",
+      abandonedAt: new Date(Date.now() - 2 * DAY_MS),
+    });
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+
+    expect(await catchStatus(routes, selfieRef, cookie)).toBe(404);
+  });
+
+  it.each([
+    { viewerLabel: "上传者本人 Worker", userId: "worker-1" },
+    { viewerLabel: "别的 Worker", userId: "worker-2" },
+  ])("$viewerLabel 看自拍：404（Worker 一律不给，含本人）", async ({
+    userId,
+  }) => {
+    stubS3Env();
+    routes = await loadRoutes();
+    const { selfieRef } = await seedSelfie();
+    // 单在窗口内：拒绝按角色发生，不是窗口关了。
+    await seedSelfieAssignment({ status: "grabbed" });
+    const cookie = await routes.commitLogin(new Request("http://x/"), userId);
+
+    expect(await catchStatus(routes, selfieRef, cookie)).toBe(404);
+  });
+
+  it("上传者本人 Worker 用 .data 请求：同样 404", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    const { selfieRef } = await seedSelfie();
+    await seedSelfieAssignment({ status: "grabbed" });
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "worker-1",
+    );
+
+    expect(await catchStatus(routes, selfieRef, cookie, ".data")).toBe(404);
+  });
+
+  it.each(OPERATOR_TIERS)(
+    "$viewerLabel 不受窗口限制：验收后第 8 天也 200",
+    async ({ userId }) => {
+      stubS3Env();
+      routes = await loadRoutes();
+      const { selfieRef } = await seedSelfie();
+      await seedSelfieAssignment({
+        status: "accepted",
+        acceptedAt: acceptedOutOfWindow(),
+      });
+      const cookie = await routes.commitLogin(
+        new Request("http://x/"),
+        userId,
+      );
+
+      const response = await routes.loader(loadPhoto(selfieRef, cookie));
+      expect(response.status).toBe(200);
+    },
+  );
+
+  it("Operator general 用 .data 请求：同样 200", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    const { selfieRef, bytes } = await seedSelfie();
+    await seedSelfieAssignment({ status: "grabbed" });
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "operator-general",
+    );
+
+    const response = await routes.loader(
+      loadPhoto(selfieRef, cookie, ".data"),
+    );
+
+    expect(response.status).toBe(200);
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+  });
+
+  it("disputed 已结案超窗的单：本单 Requester 404（resolvedAt 按 Dispute 记录取）", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    const { selfieRef } = await seedSelfie();
+    const { assignmentId, jobId } = await seedSelfieAssignment({
+      status: "disputed",
+    });
+    routes.getServerDisputes();
+    vi.spyOn(state.disputeStore!, "get").mockResolvedValue({
+      assignmentId,
+      jobId,
+      photoRefs: [],
+      resolvedAt: new Date(Date.now() - 8 * DAY_MS),
+    });
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+
+    expect(await catchStatus(routes, selfieRef, cookie)).toBe(404);
+  });
+
+  it("disputed 未结案的单：本单 Requester 200（窗口等结案）", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    const { selfieRef } = await seedSelfie();
+    const { assignmentId, jobId } = await seedSelfieAssignment({
+      status: "disputed",
+    });
+    routes.getServerDisputes();
+    vi.spyOn(state.disputeStore!, "get").mockResolvedValue({
+      assignmentId,
+      jobId,
+      photoRefs: [],
+    });
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+
+    const response = await routes.loader(loadPhoto(selfieRef, cookie));
+    expect(response.status).toBe(200);
+  });
 });
 
 // Dispute 说明照片（#658）：ref 只在 disputes.photoRefs 里、任何
@@ -2155,6 +2683,7 @@ describe("/photos/:ref loader × 恶意 ref 用例集", () => {
   let findSpy: ReturnType<typeof vi.spyOn> | undefined;
   let warrantyFindSpy: ReturnType<typeof vi.spyOn> | undefined;
   let jobPhotoFindSpy: ReturnType<typeof vi.spyOn> | undefined;
+  let identityFindSpy: ReturnType<typeof vi.spyOn> | undefined;
 
   /**
    * 当事人已登录、Assignment 已引用照片：挡在 ref 校验和授权之间，
@@ -2184,6 +2713,9 @@ describe("/photos/:ref loader × 恶意 ref 用例集", () => {
     );
     // Job 照片的查询（#2266）同样不能先于 ref 校验（#2336 代理验收补充）。
     jobPhotoFindSpy = vi.spyOn(state.repo!, "findJobIdByPhotoRef");
+    // 身份核验照片的查询（#2515）同样不能先于 ref 校验。
+    routes.getServerIdentityVerificationStore();
+    identityFindSpy = vi.spyOn(state.identityStore!, "findByPhotoRef");
     return { cookie, getSpy };
   }
 
@@ -2197,6 +2729,7 @@ describe("/photos/:ref loader × 恶意 ref 用例集", () => {
     expect(findSpy).not.toHaveBeenCalled();
     expect(warrantyFindSpy).not.toHaveBeenCalled();
     expect(jobPhotoFindSpy).not.toHaveBeenCalled();
+    expect(identityFindSpy).not.toHaveBeenCalled();
   }
 
   it.each(controlChars)("$label：404 且不读存储", async ({ value }) => {
