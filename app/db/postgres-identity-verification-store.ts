@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, or } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, or } from "drizzle-orm";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
@@ -9,6 +9,7 @@ import {
   type IdentityVerificationStore,
   type IdentityVerificationSubmission,
   type IdentityVerificationWriteResult,
+  type RetentionHold,
 } from "../core/identity-verification";
 import { isPlausibleId } from "../core/ids";
 import { isValidPhotoRef } from "../photos/photo-ref";
@@ -255,5 +256,125 @@ export class PostgresIdentityVerificationStore implements IdentityVerificationSt
       if (row.expiresOn >= today) verified.add(row.workerId);
     }
     return verified;
+  }
+
+  async listWorkersWithUndeletedIdPhotos(limit: number): Promise<string[]> {
+    // PG 的 LIMIT 只收整数，非正整数在两边都按「没有」处理（与内存实现一致）。
+    if (!Number.isInteger(limit) || limit <= 0) return [];
+    let rows: { workerId: string }[];
+    try {
+      rows = await this.db
+        .selectDistinct({ workerId: schema.workerIdentityVerifications.workerId })
+        .from(schema.workerIdentityVerifications)
+        .where(isNull(schema.workerIdentityVerifications.idPhotoDeletedAt))
+        .orderBy(asc(schema.workerIdentityVerifications.workerId))
+        .limit(limit);
+    } catch (error) {
+      throw redactedDbError("listWorkersWithUndeletedIdPhotos", error);
+    }
+    return rows.map((row) => row.workerId);
+  }
+
+  async undeletedIdPhotosFor(
+    workerId: string,
+  ): Promise<{ id: string; idPhotoRef: string }[]> {
+    if (!isPlausibleId(workerId)) return [];
+    let rows: { id: string; idPhotoRef: string }[];
+    try {
+      rows = await this.db
+        .select({
+          id: schema.workerIdentityVerifications.id,
+          idPhotoRef: schema.workerIdentityVerifications.idPhotoRef,
+        })
+        .from(schema.workerIdentityVerifications)
+        .where(
+          and(
+            eq(schema.workerIdentityVerifications.workerId, workerId),
+            isNull(schema.workerIdentityVerifications.idPhotoDeletedAt),
+          ),
+        )
+        .orderBy(asc(schema.workerIdentityVerifications.seq));
+    } catch (error) {
+      // message / stack 可能带证件照 ref，一律脱敏（#1307）。
+      throw redactedDbError("undeletedIdPhotosFor", error);
+    }
+    return rows;
+  }
+
+  async markIdPhotoDeleted(id: string, at: Date): Promise<void> {
+    // 形状不对的 id（含 NUL 会让 PG 抛 invalid byte sequence 的 500）和
+    // 不存在的 id 一样静默返回（幂等，#325 口径）。
+    if (!isPlausibleId(id)) return;
+    try {
+      // id_photo_deleted_at IS NULL 条件：对已删记录不覆盖第一次的时间
+      // （调度重试不改写审计信息）。
+      await this.db
+        .update(schema.workerIdentityVerifications)
+        .set({ idPhotoDeletedAt: at })
+        .where(
+          and(
+            eq(schema.workerIdentityVerifications.id, id),
+            isNull(schema.workerIdentityVerifications.idPhotoDeletedAt),
+          ),
+        );
+    } catch (error) {
+      throw redactedDbError("markIdPhotoDeleted", error);
+    }
+  }
+
+  async setRetentionHold(workerId: string, hold: RetentionHold): Promise<void> {
+    try {
+      // upsert：每个 Worker 至多一条标记，再次 set 覆盖为新值（写法同
+      // postgres-dispute-store.ts 的 ensure）。
+      await this.db
+        .insert(schema.workerIdentityRetentionHolds)
+        .values({
+          workerId,
+          reason: hold.reason,
+          setBy: hold.by,
+          setAt: hold.at,
+        })
+        .onConflictDoUpdate({
+          target: schema.workerIdentityRetentionHolds.workerId,
+          set: { reason: hold.reason, setBy: hold.by, setAt: hold.at },
+        });
+    } catch (error) {
+      // reason 可能含个人信息，原始错误的 message / stack 一律脱敏。
+      throw redactedDbError("setRetentionHold", error);
+    }
+  }
+
+  async clearRetentionHold(workerId: string): Promise<void> {
+    if (!isPlausibleId(workerId)) return;
+    try {
+      await this.db
+        .delete(schema.workerIdentityRetentionHolds)
+        .where(eq(schema.workerIdentityRetentionHolds.workerId, workerId));
+    } catch (error) {
+      throw redactedDbError("clearRetentionHold", error);
+    }
+  }
+
+  async retentionHoldFor(workerId: string): Promise<RetentionHold | null> {
+    if (!isPlausibleId(workerId)) return null;
+    let rows: { reason: string; setBy: string; setAt: Date }[];
+    try {
+      rows = await this.db
+        .select({
+          reason: schema.workerIdentityRetentionHolds.reason,
+          setBy: schema.workerIdentityRetentionHolds.setBy,
+          setAt: schema.workerIdentityRetentionHolds.setAt,
+        })
+        .from(schema.workerIdentityRetentionHolds)
+        .where(eq(schema.workerIdentityRetentionHolds.workerId, workerId))
+        .limit(1);
+    } catch (error) {
+      // reason 可能含个人信息，原始错误的 message / stack 一律脱敏。
+      throw redactedDbError("retentionHoldFor", error);
+    }
+    const row = rows[0];
+    return row === undefined
+      ? null
+      : { reason: row.reason, by: row.setBy, at: row.setAt };
   }
 }
