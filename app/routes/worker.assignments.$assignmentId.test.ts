@@ -3113,9 +3113,9 @@ async function seedSecuredCheckedInAssignment(
   const grabbed = await marketplace.grab("worker-1", job.id);
   if (options.checkInInWindowWithLocation) {
     // #403 拆 2/2：Call-out Fee 非 0 的数据——把时钟推进到时间窗内
-    // （2027-01-11T20:30Z）再带定位签到（callOutFeeFor 要求
+    // （2027-01-11T20:15Z，No-show 截止之前，#2547）再带定位签到（callOutFeeFor 要求
     // checkedInAt 落在 [start, end] 且带定位）。
-    workerRouteState.clock!.advance(36.5 * 3600_000);
+    workerRouteState.clock!.advance(36.25 * 3600_000);
     return marketplace.checkIn("worker-1", grabbed.id, {
       beforePhotos: [withCapture(new Uint8Array([1]))],
       location: {
@@ -3558,6 +3558,51 @@ describe("/worker/assignments/:assignmentId action：到场签到", () => {
         expect(spy).not.toHaveBeenCalled();
       }
       // 失败路径无副作用：Assignment 仍是 grabbed。
+      expect(await assignmentStatus(assignment.id)).toBe("grabbed");
+    } finally {
+      for (const spy of spies) {
+        spy.mockRestore();
+      }
+      vi.useRealTimers();
+    }
+  });
+
+  it("截止后签到：真实 Core 拒 CheckInPastNoShowDeadlineError，409（conflict）不冒 500、不回显提交值、不进日志、不推进（#2547）", async () => {
+    // 窗口 2027-01-11T20:00–22:00Z、默认宽限 30 分钟：截止 20:30Z。规则
+    // 还没跑（路由测试的 dueRules 为空）时单子仍是 grabbed——conflict
+    // OrRethrow 会原样重抛成 500，所以路由要在它之前把固定错误收口成
+    // 409。路由用 new Date()、Core 用 FakeClock：两边一起拨到截止之后，
+    // 真实 Core 在照片检查之前先抛。
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2027-01-11T20:31:00Z"));
+    workerRouteState.clock!.set(new Date("2027-01-11T20:31:00Z"));
+    const spies = [
+      vi.spyOn(console, "log"),
+      vi.spyOn(console, "error"),
+      vi.spyOn(console, "warn"),
+    ];
+    try {
+      const { action, commitLogin } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const { assignment } = await seedGrabbedAssignment();
+      const capturedAt = workerRouteState.clock!.now().getTime();
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+      const fd = checkInForm();
+
+      const result = (await action(
+        assignmentActionArgs(assignment.id, fd, { Cookie: cookie }),
+      )) as { data: { conflict: boolean }; init: ResponseInit };
+
+      // 收口成与状态冲突一致的 409（#2547 decided 选 A，提示文案由
+      // #2550 接）；409 触发重新加载，页面按最新状态渲染。
+      expect(result.init.status).toBe(409);
+      expect(result.data.conflict).toBe(true);
+      // 409 响应不回显提交值：拍摄时间的毫秒串不进响应（#49 / #40）。
+      expect(JSON.stringify(result)).not.toContain(String(capturedAt));
+      for (const spy of spies) {
+        expect(spy).not.toHaveBeenCalled();
+      }
+      // 失败路径无副作用：Assignment 仍是 grabbed（规则还没跑、未判定）。
       expect(await assignmentStatus(assignment.id)).toBe("grabbed");
     } finally {
       for (const spy of spies) {
@@ -6823,7 +6868,7 @@ describe("/worker/assignments/:assignmentId action：放弃这单（#631 6/9）"
     const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
     // 两边时钟一起推进到时间窗内（start 2027-01-11T20:00Z，推进 36.5h
     // → 20:30Z）：开工后放弃。
-    workerRouteState.clock!.advance(36.5 * 3600_000);
+    workerRouteState.clock!.advance(36.25 * 3600_000);
     vi.setSystemTime(workerRouteState.clock!.now());
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
     const entriesBefore = (
@@ -6880,7 +6925,7 @@ describe("/worker/assignments/:assignmentId action：放弃这单（#631 6/9）"
     const { action, commitLogin, marketplace } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
-    workerRouteState.clock!.advance(36.5 * 3600_000);
+    workerRouteState.clock!.advance(36.25 * 3600_000);
     vi.setSystemTime(workerRouteState.clock!.now());
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
