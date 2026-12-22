@@ -168,7 +168,14 @@ export default function JobMapView({
     // （如 Circle#getBounds）会抛 layerPointToLatLng 错误、整页崩溃
     // （#2575 验收回归）。下面的 effect 再按中心点 / 图钉调整视野。
     map.fitBounds(nzBounds(), { padding: [24, 24] });
-    L.tileLayer(basemapTileUrl(basemapKey), { maxZoom: 18 }).addTo(map);
+    // 高清屏（devicePixelRatio > 1）取下一级瓦片、按半尺寸铺（detectRetina）：
+    // topo-raster 只有 256px 瓦片、没有 @2x，原样放大在手机上发虚（UAT 反馈）。
+    // Leaflet 在高清屏上会把图层 maxZoom 减 1，所以这里给 19：地图最大
+    // 18 级时取的是 19 级瓦片（LINZ 实测到 20 级都有）；普通屏不受影响。
+    L.tileLayer(basemapTileUrl(basemapKey), {
+      maxZoom: 19,
+      detectRetina: true,
+    }).addTo(map);
     // 弹出框：复用同一个容器 div，点聚合点时 openOn 到对应位置；React
     // 用 createPortal 把该组的卡片列表渲染进这个 div（<Link> 仍在
     // Router 上下文里，走客户端路由）。Leaflet 自带的关闭按钮关掉，
