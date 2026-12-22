@@ -181,6 +181,8 @@ const IV_OUTSIDER_PHONE = "+642100025153";
 const IV_ORG_ADMIN_PHONE = "+642100025154";
 // #2541 身份核验状态页的专用号：现建的 Worker，没有任何核验记录。
 const IV_STATUS_WORKER_PHONE = "+642100025410";
+// #2542 身份核验提交表单的专用号：现建的 Worker，没有任何核验记录。
+const IV_SUBMIT_WORKER_PHONE = "+642100025420";
 // #1610：从没发过码的临时号（不在 seed / 夹具里，也没有用例给它发码）。
 // 登录页验证码步骤的用例拿它提交错误验证码，action 回 no_challenge：不写
 // 库、不计尝试次数，用几次都不影响别的账号。
@@ -22049,6 +22051,77 @@ test.describe.serial("主链路", () => {
       ]);
       await expect(page.getByTestId("identity-status")).toHaveText("未提交");
       await expect(page.locator("img")).toHaveCount(0);
+    } finally {
+      await context.close();
+    }
+  });
+
+  // #2542（身份核验 2b/14）：/worker/identity 的提交表单。新 Worker 看到表单、
+  // 状态「未提交」；跳过浏览器原生 required 校验、不带照片提交，服务端回
+  // 缺照片的错误文案，状态不变；切到 zh-CN 后表单与错误文案是中文；选
+  // 「新西兰驾照」、填晚于今天的有效期、上传证件照和自拍提交，状态变「待
+  // 审核」、提交按钮消失，页面不放 <img>。照片过大 / 不是图片、证件类型与
+  // 有效期的非法输入、已有 pending 再提交 400、非 Worker 403、返回不含 ref
+  // 由 app/routes/worker.identity.test.tsx、app/worker/identity-form.test.ts
+  // 与 app/test/malicious-inputs.test.ts 覆盖。
+  test("身份核验提交表单：缺照片报错，提交后变「待审核」、表单消失，zh-CN 显示中文（#2542）", async ({
+    browser,
+  }) => {
+    // rawRepo：repo 建 Worker 会自动附一条 verified 记录（#2518）。
+    await rawRepo.createUser({ phone: IV_SUBMIT_WORKER_PHONE, role: "worker" });
+    const context = await browser.newContext({ baseURL: process.env.E2E_BASE_URL });
+    try {
+      const page = await context.newPage();
+      await login(page, IV_SUBMIT_WORKER_PHONE, "/worker/identity");
+      await expect(page.getByTestId("identity-status")).toHaveText("Not submitted");
+      const submitButton = page.getByRole("button", { name: "Submit for review" });
+      await expect(submitButton).toBeVisible();
+      await expect(page.getByLabel("Document type")).toBeVisible();
+      await expect(page.getByLabel("ID expiry date")).toBeVisible();
+
+      // 证件类型与有效期填好、不选照片；关掉原生 required 校验让请求真正到
+      // 服务端，验的是 action 的缺照片错误。
+      const expiresOn = `${new Date().getFullYear() + 3}-06-30`;
+      const identityForm = page.locator('form[enctype="multipart/form-data"]');
+      await page.getByLabel("Document type").selectOption("nz_driver_licence");
+      await page.getByLabel("ID expiry date").fill(expiresOn);
+      await identityForm.evaluate((form: HTMLFormElement) => {
+        form.noValidate = true;
+      });
+      await submitButton.click();
+      await expect(page.getByText("Add a photo of your ID.")).toBeVisible();
+      await expect(page.getByText("Add a selfie.")).toBeVisible();
+      await expect(page.getByTestId("identity-status")).toHaveText("Not submitted");
+
+      // zh-CN：表单与服务端错误文案是中文（同样跳过原生校验、空表单提交）。
+      await switchLang(page, "zh-CN", "/worker/identity");
+      await expect(page.getByTestId("identity-status")).toHaveText("未提交");
+      await expect(page.getByRole("heading", { name: "提交证件" })).toBeVisible();
+      const zhSubmit = page.getByRole("button", { name: "提交审核" });
+      await identityForm.evaluate((form: HTMLFormElement) => {
+        form.noValidate = true;
+      });
+      await zhSubmit.click();
+      await expect(page.getByText("请选择有效的证件类型。")).toBeVisible();
+      await expect(page.getByText("请填写有效且未过期的证件有效期。")).toBeVisible();
+      await expect(page.getByText("请上传证件照。")).toBeVisible();
+      await expect(page.getByText("请上传本人自拍。")).toBeVisible();
+      await expect(page.getByTestId("identity-status")).toHaveText("未提交");
+
+      // 合法提交：新西兰驾照、晚于今天的有效期、证件照与自拍。
+      await page.getByLabel("证件类型").selectOption("nz_driver_licence");
+      await page.getByLabel("证件有效期").fill(expiresOn);
+      await page.locator('input[name="idPhoto"]').setInputFiles(PLACEHOLDER_PHOTO);
+      await page
+        .locator('input[name="selfie"]')
+        .setInputFiles({ ...PLACEHOLDER_PHOTO, name: "selfie.png" });
+      await zhSubmit.click();
+      await expect(page.getByTestId("identity-status")).toHaveText("待审核");
+      await expect(zhSubmit).toHaveCount(0);
+      await expect(identityForm).toHaveCount(0);
+      await expect(page.getByText("新西兰驾照")).toBeVisible();
+      await expect(page.locator("img")).toHaveCount(0);
+      await expect(page.locator('a[href*="/photos"]')).toHaveCount(0);
     } finally {
       await context.close();
     }
