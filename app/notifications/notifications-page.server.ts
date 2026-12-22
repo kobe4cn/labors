@@ -85,10 +85,12 @@ function jobIdForTitle(event: NotificationEvent): string | undefined {
       return event.jobId;
     // autoGrabPaused（#1951）不带业务数据，文案没有占位符；
     // credentialReviewed 只带 credentialId（资质页自己展示状态），同样不插。
-    // workerBanned / workerUnbanned（#2011）同样不带业务数据（理由与
-    // 到期日在「我的」页显示），不插。
+    // identityVerificationReviewed 只带 verificationId（核验页自己展示
+    // 状态，#2516），同样不插。workerBanned / workerUnbanned（#2011）
+    // 同样不带业务数据（理由与到期日在「我的」页显示），不插。
     case "autoGrabPaused":
     case "credentialReviewed":
+    case "identityVerificationReviewed":
     case "workerBanned":
     case "workerUnbanned":
       return undefined;
@@ -144,10 +146,13 @@ function textFor(
     }
     // credentialReviewed 没有占位符（不带类型名、执照号和照片，
     // #1778）：直接出文案。autoGrabPaused 同样没有占位符（不带
-    // Reliability 分数等业务数据，#1951）。workerBanned / workerUnbanned
-    // 同样不带业务数据（理由与到期日在「我的」页显示，#2011）。
+    // Reliability 分数等业务数据，#1951）。identityVerificationReviewed
+    // 同样没有占位符（不带驳回理由，#2516）。workerBanned /
+    // workerUnbanned 同样不带业务数据（理由与到期日在「我的」页显示，
+    // #2011）。
     case "autoGrabPaused":
     case "credentialReviewed":
+    case "identityVerificationReviewed":
     case "workerBanned":
     case "workerUnbanned":
       return template;

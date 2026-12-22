@@ -57,6 +57,11 @@ export function notificationHref(
       // 核验结果只发给 Worker：回资质列表看状态（页面自己逐条展示，
       // credentialId 不进地址）。Requester 收不到，保底回本页。
       return role === "worker" ? "/worker/credentials" : null;
+    case "identityVerificationReviewed":
+      // 身份核验结果（#2516）只发给 Worker：回核验页看状态；驳回理由
+      // 不进通知也不进地址（#27 的红线，核验页自己展示），verificationId
+      // 不进地址。Requester 收不到，保底回本页。
+      return role === "worker" ? "/worker/identity" : null;
     case "assignmentAbandoned":
       // 放弃（Abandonment，#1778）只发给 Requester：Job 重新回到可抢
       // 状态，回 Job 详情。
@@ -153,6 +158,12 @@ export function notificationTextKey(event: NotificationEvent): MessageKey {
       return event.verified
         ? "notifications.event.credentialReviewedVerified"
         : "notifications.event.credentialReviewedRejected";
+    case "identityVerificationReviewed":
+      // 已通过 / 被驳回各一条文案（文案在 #2514 预埋到 identity 命名
+      // 空间）；不带驳回理由（#2516，理由在核验页上看）。
+      return event.verified
+        ? "identity.notification.verified"
+        : "identity.notification.rejected";
     case "assignmentAbandoned":
       return "notifications.event.assignmentAbandoned";
     case "assignmentAbandonedExpired":

@@ -158,6 +158,20 @@ function eventFromRow(row: NotificationRow): RowParse {
         ? { ok: true, event: { kind: row.kind, credentialId, verified } }
         : { ok: false, reason: "badParams" };
     }
+    case "identityVerificationReviewed": {
+      // verificationId 对的是哪次身份核验提交，缺了就没有可信的详情；
+      // 驳回理由、证件信息本来就不进事件（#27 的红线，#2516），理由在
+      // 核验页上看。
+      const { verificationId, verified } = row.params;
+      const valid =
+        typeof verificationId === "string" && typeof verified === "boolean";
+      return valid
+        ? {
+            ok: true,
+            event: { kind: row.kind, verificationId, verified },
+          }
+        : { ok: false, reason: "badParams" };
+    }
     case "assignmentAbandoned": {
       const { jobId, assignmentId } = row.params;
       const valid =
