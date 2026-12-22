@@ -8,6 +8,7 @@ import {
   Banknote,
   Briefcase,
   Building2,
+  Camera,
   ClipboardList,
   Plus,
   Receipt,
@@ -126,7 +127,8 @@ export function requesterNavItems(lang: Lang): {
 /**
  * Operator 侧栏：顺序照 app/routes/dev.ui.tsx 的 operatorNav（jobs、
  * credentials、disputes、payouts 在 config 之前）；Jobs（#840）、资质审核
- * （credentials）、Dispute（#1292）、质保（#1545，紧接 Dispute 之后）与
+ * （credentials）、身份核验（identity，#2517，紧接资质审核之后）、
+ * Dispute（#1292）、质保（#1545，紧接 Dispute 之后）与
  * Worker（#1940，紧接质保之后）两档 Operator 都显示，财务专属入口
  *（Payouts 与 Recovery，#375、#1027）只对 finance 显示、排在 Worker 之后，
  * 权限判断（user.operatorPermission === "finance"，未设按 general，
@@ -145,6 +147,13 @@ export function operatorNavItems(lang: Lang, isFinance: boolean): NavItem[] {
     label: t(lang, "common.nav.operator.credentials"),
     icon: ShieldCheck,
     to: "/operator/credentials",
+  });
+  // 身份核验审核（#2517）：与资质审核一样两档 Operator 都显示。
+  nav.push({
+    key: "identity",
+    label: t(lang, "identity.review.nav"),
+    icon: Camera,
+    to: "/operator/identity",
   });
   nav.push({
     key: "disputes",
