@@ -8497,6 +8497,9 @@ function gatedPhotoStore() {
     get(ref) {
       return inner.get(ref);
     },
+    delete(ref) {
+      return inner.delete(ref);
+    },
   };
   return { store, arm: () => (armed = true), release, blockedPutStarted };
 }

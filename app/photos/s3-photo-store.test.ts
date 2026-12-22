@@ -1,4 +1,5 @@
 import {
+  DeleteObjectCommand,
   GetObjectCommand,
   PutObjectCommand,
 } from "@aws-sdk/client-s3";
@@ -19,6 +20,7 @@ class FakeS3Client implements S3LikeClient {
   readonly commands: (
     | PutObjectCommand
     | GetObjectCommand
+    | DeleteObjectCommand
   )[] = [];
   private objects = new Map<
     string,
@@ -26,7 +28,7 @@ class FakeS3Client implements S3LikeClient {
   >();
 
   send(
-    command: PutObjectCommand | GetObjectCommand,
+    command: PutObjectCommand | GetObjectCommand | DeleteObjectCommand,
   ): Promise<Record<string, unknown>> {
     this.commands.push(command);
     if (command instanceof PutObjectCommand) {
@@ -39,6 +41,14 @@ class FakeS3Client implements S3LikeClient {
         contentType: ContentType,
       });
       return Promise.resolve({ Bucket });
+    }
+    if (command instanceof DeleteObjectCommand) {
+      const { Key } = command.input;
+      if (Key === undefined) {
+        throw new Error("DeleteObjectCommand 缺 Key");
+      }
+      this.objects.delete(Key);
+      return Promise.resolve({});
     }
     const { Key } = command.input;
     if (Key === undefined) {
@@ -157,6 +167,33 @@ describe("S3PhotoStore", () => {
   it("非法 ref（路径穿越等）返回 undefined，且不发起请求", async () => {
     const { store, client } = makeStore();
     expect(await store.get("../x")).toBeUndefined();
+    expect(client.commands).toHaveLength(0);
+  });
+
+  it("delete 用 DeleteObjectCommand 按同一 Bucket 和 Key 删，之后 get 返回 undefined", async () => {
+    const { store, client } = makeStore();
+    const ref = await store.put(new Uint8Array([1]));
+    client.commands.length = 0;
+
+    await store.delete(ref);
+
+    const del = client.commands[0];
+    expect(del).toBeInstanceOf(DeleteObjectCommand);
+    expect(del?.input).toEqual({ Bucket: "photos-test", Key: ref });
+    expect(await store.get(ref)).toBeUndefined();
+  });
+
+  it("delete 不存在的合法 ref 不报错（DeleteObject 幂等）", async () => {
+    const { store } = makeStore();
+    await expect(
+      store.delete("00000000-0000-4000-8000-000000000000"),
+    ).resolves.toBeUndefined();
+  });
+
+  it("delete 非法 ref（路径穿越等）不发请求、不抛错", async () => {
+    const { store, client } = makeStore();
+    await store.delete("../x");
+    await store.delete("photo-1/../../etc/passwd");
     expect(client.commands).toHaveLength(0);
   });
 
