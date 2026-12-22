@@ -3,6 +3,10 @@
 // 到别人的行上、或被改动过，解密都会失败。本票只提供模块、暂不接入仓库：
 // 写入加密（#1377）与轮换脚本（#1378）都调这里。
 //
+// 同一套密钥与密文格式也对外提供通用的敏感文本加解密（#2591：法定姓名、
+// 证件号，ADR 0021「法定姓名与证件号码加密保存」）：encryptSensitiveText /
+// decryptSensitiveText，明文不做字段级校验，其余行为与银行账号相同。
+//
 // 密钥来自环境变量 BANK_ACCOUNT_ENCRYPTION_KEYS，逗号分隔的
 // <版本>:<32 字节 base64>：第一项是当前加密用的密钥，其余项只用于解密
 //（轮换时把新密钥放第一项、旧密钥留在后面，重新加密跑完再删）。
@@ -99,9 +103,56 @@ function parseCiphertext(ciphertext: unknown): ParsedCiphertext | undefined {
 }
 
 /** AAD：userId 的形状检查用路由参数同一份（isPlausibleUserId），不是 id 形状的串直接拒绝。 */
-function aadFor(userId: unknown): Buffer {
-  if (!isPlausibleUserId(userId)) throw new Error(BAD_USER_ID);
+function aadFor(userId: unknown, badUserIdMessage: string): Buffer {
+  if (!isPlausibleUserId(userId)) throw new Error(badUserIdMessage);
   return Buffer.from(userId, "utf8");
+}
+
+/**
+ * AES-256-GCM 加密主体（银行账号与敏感文本共用）：随机 96 位 iv——同一把
+ * 密钥下的加密次数远不到 2^32 条，碰撞概率可忽略；不能用计数器（多实例、
+ * 没有共享状态）。返回 `v<版本>:<iv>:<tag>:<密文>`。
+ */
+function encryptWithAesGcm(
+  current: { version: number; key: Buffer },
+  aad: Buffer,
+  plaintext: string,
+): string {
+  const iv = randomBytes(IV_BYTES);
+  const cipher = createCipheriv("aes-256-gcm", current.key, iv, {
+    authTagLength: TAG_BYTES,
+  });
+  cipher.setAAD(aad);
+  const data = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `v${current.version}:${iv.toString("base64")}:${tag.toString("base64")}:${data.toString("base64")}`;
+}
+
+/**
+ * AES-256-GCM 解密主体（共用）：key 按 parsed.version 挑好，aad 用于认证。
+ * GCM 的 final() 在 tag 对不上时抛错：密钥不对、密文被改、userId 不匹配
+ * 都是这一种。Node 的原始错误可能带 buffer 信息，换成调用方给的固定文案
+ * 再抛（不带明文、密文片段或密钥，也没有 cause），不会返回乱码。
+ */
+function decryptWithAesGcm(
+  key: Buffer,
+  aad: Buffer,
+  parsed: ParsedCiphertext,
+  authFailedMessage: string,
+): string {
+  try {
+    const decipher = createDecipheriv("aes-256-gcm", key, parsed.iv, {
+      authTagLength: TAG_BYTES,
+    });
+    decipher.setAAD(aad);
+    decipher.setAuthTag(parsed.tag);
+    return Buffer.concat([
+      decipher.update(parsed.data),
+      decipher.final(),
+    ]).toString("utf8");
+  } catch {
+    throw new Error(authFailedMessage);
+  }
 }
 
 /**
@@ -115,23 +166,13 @@ export function encryptBankAccountNumber(
   userId: string,
   plaintext: string,
 ): string {
-  const aad = aadFor(userId);
+  const aad = aadFor(userId, BAD_USER_ID);
   if (typeof plaintext !== "string") throw new Error(REJECTED_PLAINTEXT);
   const parsed = parseNzBankAccount(plaintext);
   if (!parsed.ok || parsed.value !== plaintext) {
     throw new Error(REJECTED_PLAINTEXT);
   }
-  const { current } = readBankAccountKeys();
-  // 随机 96 位 iv：同一把密钥下的加密次数远不到 2^32 条，碰撞概率可忽略；
-  // 不能用计数器（多实例、没有共享状态）。
-  const iv = randomBytes(IV_BYTES);
-  const cipher = createCipheriv("aes-256-gcm", current.key, iv, {
-    authTagLength: TAG_BYTES,
-  });
-  cipher.setAAD(aad);
-  const data = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
-  const tag = cipher.getAuthTag();
-  return `v${current.version}:${iv.toString("base64")}:${tag.toString("base64")}:${data.toString("base64")}`;
+  return encryptWithAesGcm(readBankAccountKeys().current, aad, plaintext);
 }
 
 /**
@@ -143,27 +184,63 @@ export function decryptBankAccountNumber(
   userId: string,
   ciphertext: string,
 ): string {
-  const aad = aadFor(userId);
+  const aad = aadFor(userId, BAD_USER_ID);
   const parsed = parseCiphertext(ciphertext);
   if (!parsed) throw new Error(MALFORMED_CIPHERTEXT);
   const key = readBankAccountKeys().all.get(parsed.version);
   if (!key) throw new Error(UNKNOWN_KEY_VERSION);
-  try {
-    const decipher = createDecipheriv("aes-256-gcm", key, parsed.iv, {
-      authTagLength: TAG_BYTES,
-    });
-    decipher.setAAD(aad);
-    decipher.setAuthTag(parsed.tag);
-    const plaintext = Buffer.concat([
-      decipher.update(parsed.data),
-      decipher.final(),
-    ]);
-    return plaintext.toString("utf8");
-  } catch {
-    // GCM 的 final() 在 tag 对不上时抛错：密钥不对、密文被改、userId 不匹配
-    // 都是这一种。Node 的原始错误可能带 buffer 信息，换成固定文案再抛。
-    throw new Error(AUTH_FAILED);
+  return decryptWithAesGcm(key, aad, parsed, AUTH_FAILED);
+}
+
+// ---- 敏感文本（#2591：法定姓名、证件号）----------------------------------
+
+// 与银行账号同一套密钥和密文格式（AAD 同为 userId），reencrypt-bank-accounts
+// 之后能按同一方式识别与轮换；但明文不限于银行账号。报错文案单独一族：
+// 语义上不是银行账号，同样固定、不带明文、没有 cause，本模块不打日志。
+const SENSITIVE_BAD_USER_ID = "敏感文本加解密失败：userId 不是合法的用户 id";
+/** 敏感文本的明文长度上限：姓名和证件号远用不满，超长的一律拒绝。 */
+const SENSITIVE_TEXT_MAX_CHARS = 200;
+const SENSITIVE_REJECTED_PLAINTEXT = `敏感文本加密失败：明文必须是 1 到 ${SENSITIVE_TEXT_MAX_CHARS} 字符的文本，纯空白也不行`;
+const SENSITIVE_MALFORMED_CIPHERTEXT = "敏感文本解密失败：密文格式不对";
+const SENSITIVE_UNKNOWN_KEY_VERSION =
+  "敏感文本解密失败：密文用的密钥版本没有配置";
+const SENSITIVE_AUTH_FAILED =
+  "敏感文本解密失败：密钥不对、密文被篡改，或不属于这个用户";
+
+/**
+ * 加密任意敏感文本（#2591：法定姓名、证件号）：密钥、密文格式和 AAD 都与
+ * 银行账号相同，但明文不做字段级校验——姓名、证件号长什么样由调用方把关，
+ * 这里只挡非字符串、trim 后为空和超过上限的输入（长度有界，密文不含明文）。
+ */
+export function encryptSensitiveText(
+  userId: string,
+  plaintext: string,
+): string {
+  const aad = aadFor(userId, SENSITIVE_BAD_USER_ID);
+  if (
+    typeof plaintext !== "string" ||
+    plaintext.trim() === "" ||
+    plaintext.length > SENSITIVE_TEXT_MAX_CHARS
+  ) {
+    throw new Error(SENSITIVE_REJECTED_PLAINTEXT);
   }
+  return encryptWithAesGcm(readBankAccountKeys().current, aad, plaintext);
+}
+
+/**
+ * 解密 encryptSensitiveText 的密文：按密文前缀的版本号挑密钥，以 userId 作
+ * AAD。失败模式与解密银行账号相同，一律抛敏感文本这一族的固定文案。
+ */
+export function decryptSensitiveText(
+  userId: string,
+  ciphertext: string,
+): string {
+  const aad = aadFor(userId, SENSITIVE_BAD_USER_ID);
+  const parsed = parseCiphertext(ciphertext);
+  if (!parsed) throw new Error(SENSITIVE_MALFORMED_CIPHERTEXT);
+  const key = readBankAccountKeys().all.get(parsed.version);
+  if (!key) throw new Error(SENSITIVE_UNKNOWN_KEY_VERSION);
+  return decryptWithAesGcm(key, aad, parsed, SENSITIVE_AUTH_FAILED);
 }
 
 /**
