@@ -184,6 +184,11 @@ const IV_ORG_ADMIN_PHONE = "+642100025154";
 const IV_STATUS_WORKER_PHONE = "+642100025410";
 // #2542 身份核验提交表单的专用号：现建的 Worker，没有任何核验记录。
 const IV_SUBMIT_WORKER_PHONE = "+642100025420";
+// #2520 抢单列表未核验横幅的专用号：未核验 Worker（rawRepo 现建，没有核验
+// 记录）与已核验 Worker（repo 现建，自动附 verified 记录，同种子 worker-1
+// 的 ensureSeedVerified；不复用 worker-1，避开它的 60 秒发码限频）。
+const IV_BANNER_UNVERIFIED_PHONE = "+642100025200";
+const IV_BANNER_VERIFIED_PHONE = "+642100025201";
 // #1610：从没发过码的临时号（不在 seed / 夹具里，也没有用例给它发码）。
 // 登录页验证码步骤的用例拿它提交错误验证码，action 回 no_challenge：不写
 // 库、不计尝试次数，用几次都不影响别的账号。
@@ -22205,6 +22210,77 @@ test.describe.serial("主链路", () => {
       await expect(page.locator('a[href*="/photos"]')).toHaveCount(0);
     } finally {
       await context.close();
+    }
+  });
+
+  // #2520（身份核验 8/14）：抢单列表顶部的未核验横幅与「我的」页核验入口。
+  // 资料填好、没有核验记录的 Worker 在 /worker/jobs 顶部看到「先完成身份
+  // 核验」横幅（#identity），点「Verify now」到 /worker/identity；「我的」页
+  // 有指向 /worker/identity 的入口，状态文字「Not submitted」。已核验 Worker
+  // 打开列表：先断言列表标题已渲染，再断言横幅不存在。待审核 / 已驳回 /
+  // 已过期的横幅文案、「已核验、重新提交待审核」无横幅与 loader 查询次数
+  // 由 app/worker/identity-notice.test.tsx、app/routes/worker.jobs.test.ts、
+  // app/routes/worker.jobs.render.test.tsx 与 app/routes/worker.me.test.ts 覆盖。
+  test("抢单列表未核验横幅链到核验页，「我的」页有核验入口，已核验 Worker 没有横幅（#2520）", async ({
+    browser,
+  }) => {
+    const profileOf = (userId: string) => ({
+      userId,
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+      equipment: [...EQUIPMENT_IDS],
+    });
+    // rawRepo：repo 建 Worker 会自动附一条 verified 记录（#2518）。
+    const unverified = await rawRepo.createUser({
+      phone: IV_BANNER_UNVERIFIED_PHONE,
+      role: "worker",
+    });
+    await rawRepo.saveWorkerProfile(profileOf(unverified.id));
+    const verified = await repo.createUser({
+      phone: IV_BANNER_VERIFIED_PHONE,
+      role: "worker",
+    });
+    await repo.saveWorkerProfile(profileOf(verified.id));
+
+    const context = await browser.newContext({ baseURL: process.env.E2E_BASE_URL });
+    try {
+      const page = await context.newPage();
+      await login(page, IV_BANNER_UNVERIFIED_PHONE, "/worker/jobs");
+      const banner = page.locator("#identity");
+      await expect(banner).toBeVisible();
+      await expect(banner).toContainText(
+        "Verify your identity to start grabbing jobs.",
+      );
+      const verifyNow = banner.getByRole("link", { name: "Verify now" });
+      await expect(verifyNow).toHaveAttribute("href", "/worker/identity");
+      await verifyNow.click();
+      await expect(page).toHaveURL(/\/worker\/identity$/);
+      await expect(page.getByTestId("identity-status")).toHaveText("Not submitted");
+
+      await page.goto("/worker/me");
+      const entry = page.getByRole("link", { name: "Identity verification" });
+      await expect(entry).toHaveAttribute("href", "/worker/identity");
+      await expect(page.getByTestId("identity-status")).toHaveText("Not submitted");
+    } finally {
+      await context.close();
+    }
+
+    const verifiedContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const page = await verifiedContext.newPage();
+      await login(page, IV_BANNER_VERIFIED_PHONE, "/worker/jobs");
+      await expect(
+        page.getByRole("heading", { level: 1, name: "Jobs" }),
+      ).toBeVisible();
+      await expect(page.locator("#identity")).toHaveCount(0);
+      await page.goto("/worker/me");
+      await expect(page.getByTestId("identity-status")).toHaveText("Verified");
+    } finally {
+      await verifiedContext.close();
     }
   });
 });
