@@ -148,6 +148,15 @@ export interface IdentityVerificationStore {
    */
   listWorkersWithUndeletedIdPhotos(limit: number): Promise<string[]>;
   /**
+   * 证件照保留规则到期的 Worker id（#2524，ADR 0021）：有未删证件照、
+   * 最后一次活动 ≤ cutoff、无「调查中」标记、无待审核核验、无未结案件
+   * （进行中的 Assignment、未结 Dispute、未结 Warranty Claim / 返修单 /
+   * 质保期 Dispute）的 workerId，按 workerId 升序截 limit。「最后一次
+   * 活动」与「未结案件」的跨表口径以 PG 实现为准。limit 不是正整数
+   * （含非有限数、小数）返回空数组。
+   */
+  idPhotoPurgeDueWorkerIds(cutoff: Date, limit: number): Promise<string[]>;
+  /**
    * 该 Worker 全部未删证件照记录的 {id, idPhotoRef}（记录只追加，pending /
    * rejected / verified 都算），按 seq 升序。形状不合格的 workerId 按
    * 「没有」处理，返回空数组。
@@ -411,6 +420,43 @@ export class InMemoryIdentityVerificationStore implements IdentityVerificationSt
     }
     // 去重后按 workerId 升序再截 limit（与 PG 的 DISTINCT + ORDER BY 同序）。
     return [...workerIds].sort().slice(0, limit);
+  }
+
+  async idPhotoPurgeDueWorkerIds(cutoff: Date, limit: number): Promise<string[]> {
+    if (!Number.isInteger(limit) || limit <= 0) return [];
+    // 内存实现拿不到 Assignment / Dispute / Warranty 数据（构造函数没有
+    // repo）：「最后一次活动」只取该 Worker 各条核验 reviewedAt 的最大
+    // 值，暂停标记用自己的 holds；跨表口径（Assignment / Dispute /
+    // Warranty 的活动时间与未结状态）以 PG 实现为准，由 PG 专属测试覆盖。
+    const lastReviewedAt = new Map<string, Date>();
+    const hasPending = new Set<string>();
+    for (const record of this.records) {
+      if (record.reviewedAt === undefined) {
+        hasPending.add(record.workerId);
+        continue;
+      }
+      const known = lastReviewedAt.get(record.workerId);
+      if (known === undefined || record.reviewedAt > known) {
+        lastReviewedAt.set(record.workerId, record.reviewedAt);
+      }
+    }
+    const due: string[] = [];
+    for (const [workerId, reviewedAt] of lastReviewedAt) {
+      // 待审核（含重新提交待审核）与有标记的不删；证件照已全删的也不
+      // 是候选。
+      if (hasPending.has(workerId) || this.holds.has(workerId)) continue;
+      if (
+        !this.records.some(
+          (record) =>
+            record.workerId === workerId && record.idPhotoDeletedAt === undefined,
+        )
+      ) {
+        continue;
+      }
+      // 最后一次活动恰好等于 cutoff 也算到期（≤）。
+      if (reviewedAt.getTime() <= cutoff.getTime()) due.push(workerId);
+    }
+    return due.sort().slice(0, limit);
   }
 
   async undeletedIdPhotosFor(
