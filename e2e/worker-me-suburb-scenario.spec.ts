@@ -365,9 +365,11 @@ test.describe.serial("资料页城区选择场景（#2466）", () => {
       await profileForm
         .getByRole("button", { name: EN.save, exact: true })
         .click();
+      // 先等整页 POST 返回的新文档把城区标成 invalid，再读 aria-describedby：
+      // 否则可能读到提交前旧文档上的属性（没有报错 id）。
+      await expect(suburbInput).toHaveAttribute("aria-invalid", "true");
       const suburbError = await fieldError(suburbInput);
       await expect(suburbError).toContainText(EN.notFound);
-      await expect(suburbInput).toHaveAttribute("aria-invalid", "true");
     } finally {
       await noJsContext.close();
     }
