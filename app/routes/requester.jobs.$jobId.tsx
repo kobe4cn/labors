@@ -2941,11 +2941,13 @@ export default function RequesterJobDetailPage() {
                     </div>
                   </div>
                 </>
-              ) : /* Grab 后（#784）：按 Check-in 前后写明资金后果，金额行复用
+              ) : null}
+              {/* Grab 后（#784）：按 Check-in 前后写明资金后果，金额行复用
                   取消后金额卡的标签（取消结算卡，#893）——确认时看到的行
                   就是取消后页面上的行；Service Fee 不退（ADR 0004）。Call-out
-                  Fee 为 0（没签到 / 签到没带定位）时不出该行，同结算卡。 */
-              cancelCallOutFeeCents !== null && cancelRefundCents !== null ? (
+                  Fee 为 0（没签到 / 签到没带定位）时不出该行，同结算卡。 */}
+              {!cancelNoShow &&
+                (cancelCallOutFeeCents !== null && cancelRefundCents !== null ? (
                 <>
                   <p>
                     {t(
@@ -2999,7 +3001,7 @@ export default function RequesterJobDetailPage() {
                     </div>
                   </div>
                 </>
-              )}
+              ))}
             </ConfirmDialog>
           )}
         </Card>
