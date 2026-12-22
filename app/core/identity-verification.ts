@@ -1,8 +1,9 @@
 /**
- * 身份核验（Identity Verification，#2513 拆 1/3：本文件只做记录的写入
- * 与基本读取，状态推导由 #2531 做，证件照删除与「调查中，暂停删除」
- * 由 #2532 做）。GLOSSARY 里暂无本词条：Worker 提交证件照与自拍、
- * Operator 审核，通过后 Worker 才能继续 Grab（#2519 接门槛）。
+ * 身份核验（Identity Verification，#2513 拆 1/3：本文件做记录的写入、
+ * 基本读取与状态推导（identityStatusOf，#2531），证件照删除与「调查
+ * 中，暂停删除」由 #2532 做）。GLOSSARY 里暂无本词条：Worker 提交
+ * 证件照与自拍、Operator 审核，通过后 Worker 才能继续 Grab（#2519
+ * 接门槛）。
  *
  * 记录只追加：重新提交是再写一条新记录，状态不回退；同一个 Worker
  * 至多一条 pending（PG 由部分唯一索引兜并发，内存实现行为一致）。
@@ -10,6 +11,9 @@
  * 同一套密钥，加解密由 #2517 做），存储层只存密文不做加解密，通过
  * 审核时才写入；证件照 ref 与密文都是隐私数据，不进日志和错误信息。
  */
+import { isPlausibleId } from "./ids";
+import { isValidPhotoRef } from "../photos/photo-ref";
+import { isBankAccountCiphertextShape } from "../worker/bank-account-ciphertext";
 
 /** 证件类型：新西兰驾照或护照。 */
 export type IdentityDocumentType = "nz_driver_licence" | "passport";
@@ -22,7 +26,7 @@ export interface IdentityVerification {
   id: string;
   workerId: string;
   documentType: IdentityDocumentType;
-  /** 证件到期日，YYYY-MM-DD（新西兰当地日，localDayKey）；过期判定在 #2531。 */
+  /** 证件到期日，YYYY-MM-DD（新西兰当地日，localDayKey）；过期判定见 identityStatusOf。 */
   expiresOn: string;
   /** 证件照 ref（S3 对象引用，隐私数据）。 */
   idPhotoRef: string;
@@ -99,18 +103,110 @@ export interface IdentityVerificationStore {
    * not-found / not-pending（入参校验在查记录之前）。
    */
   review(id: string, review: IdentityVerificationReview): Promise<IdentityVerificationWriteResult>;
+  /**
+   * 按 photo ref 查核验记录（#2515 的 /photos 访问控制用）：ref 形状
+   * 不合格（非 UUID）直接返回 null，不查记录。kind 按命中列判：
+   * idPhotoRef → "id"，selfieRef → "selfie"；同一 ref 出现在多条记录
+   * 时取 seq 最大的一条。没命中返回 null。
+   */
+  findByPhotoRef(
+    ref: string,
+  ): Promise<{ record: IdentityVerification; kind: "id" | "selfie" } | null>;
+  /**
+   * 当前头像 ref：seq 最大的一条 verified 记录的 selfieRef（含已过期
+   * 的通过——重新提交待审核期间继续用旧自拍，#2510 的
+   * sandcastle:decided 评论；与 identityStatusOf 的 avatarRef 一致）。
+   * 没有 verified 记录返回 null。
+   */
+  currentAvatarRef(workerId: string): Promise<string | null>;
+  /**
+   * 批量查「当前核验通过」的 Worker id（#2519 抢单门槛、#2521 推送 /
+   * Auto-Grab 用）：有一条 verified 且 expiresOn >= today 的记录就算
+   * 通过（重新提交待审核 / 被驳回期间旧的通过仍有效）。与对每个
+   * Worker 调 identityStatusOf 的结论一致；形状不合格的 id 按没有处理。
+   */
+  verifiedWorkerIds(ids: readonly string[], today: string): Promise<Set<string>>;
 }
 
-/** 通过审核必须带的两项密文缺任一项（undefined、空串、纯空白都算缺）。 */
+/** 通过审核必须带的两项密文缺任一项（undefined、空串、纯空白都算缺），
+ * 或不符合银行账号密文格式（防止上层误把明文传进 Store；存储层只存
+ * 密文不做加解密，这里只看格式）。 */
 export function missingCiphertextOf(
   review: IdentityVerificationReview,
 ): "missing-ciphertext" | undefined {
   const has = (value: string | undefined): boolean =>
-    typeof value === "string" && value.trim() !== "";
+    typeof value === "string" &&
+    value.trim() !== "" &&
+    isBankAccountCiphertextShape(value);
   if (review.verified && (!has(review.legalNameEnc) || !has(review.idNumberEnc))) {
     return "missing-ciphertext";
   }
   return undefined;
+}
+
+/** Worker 当前核验状态的推导结果（identityStatusOf 的返回值）。 */
+export interface IdentityStatusSummary {
+  status: "none" | "pending" | "verified" | "rejected" | "expired";
+  /**
+   * 当前头像：seq 最大的一条 verified 记录的 selfieRef（含已过期的
+   * 通过）；没有 verified 记录时不带。
+   */
+  avatarRef?: string;
+  /** 仅 status 为 verified 时可能出现：最新一条是 pending（重新提交待审核，旧的通过仍有效）。 */
+  pendingResubmission?: boolean;
+}
+
+/**
+ * 由核验记录推导 Worker 当前的核验状态与当前头像（#2531）。细则来自
+ * #2510 的 sandcastle:decided 评论：未提交 → 待审核 → 已通过 / 已驳回，
+ * 证件过期视为未通过（expires_on < today 即过期，有效期当天仍算有效）；
+ * 已通过的 Worker 重新提交后、待审核 / 被驳回期间，旧的通过仍然有效，
+ * 头像也继续用旧自拍。Worker 的全部记录（记录只追加）里：
+ *
+ * - 有任一条 verified 且 expiresOn >= today → verified；此时最新一条
+ *   是 pending 则带 pendingResubmission。
+ * - 否则看最新一条（seq 最大）：pending → pending、rejected →
+ *   rejected、verified（已过期）→ expired；没有记录 → none。
+ *
+ * avatarRef 只要有一条 verified 记录（含已过期的）就带。records 可能
+ * 不按 seq 排序，本函数自己按 seq 比较，不依赖数组顺序。
+ */
+export function identityStatusOf(
+  records: readonly IdentityVerification[],
+  today: string,
+): IdentityStatusSummary {
+  let latest: IdentityVerification | undefined;
+  let latestVerified: IdentityVerification | undefined;
+  for (const record of records) {
+    if (latest === undefined || record.seq > latest.seq) latest = record;
+    if (
+      record.status === "verified" &&
+      (latestVerified === undefined || record.seq > latestVerified.seq)
+    ) {
+      latestVerified = record;
+    }
+  }
+  if (latest === undefined) return { status: "none" };
+  if (latestVerified !== undefined && latestVerified.expiresOn >= today) {
+    const summary: IdentityStatusSummary = {
+      status: "verified",
+      avatarRef: latestVerified.selfieRef,
+    };
+    if (latest.status === "pending") summary.pendingResubmission = true;
+    return summary;
+  }
+  let status: IdentityStatusSummary["status"];
+  if (latest.status === "pending") {
+    status = "pending";
+  } else if (latest.status === "rejected") {
+    status = "rejected";
+  } else {
+    // 最新一条 verified 但走到这里：没有有效的 verified，即已过期。
+    status = "expired";
+  }
+  return latestVerified === undefined
+    ? { status }
+    : { status, avatarRef: latestVerified.selfieRef };
 }
 
 /** 记录副本（内存实现存取都返回副本，Date 也复制，写法同 dispute.ts）。 */
@@ -203,5 +299,63 @@ export class InMemoryIdentityVerificationStore implements IdentityVerificationSt
       found.rejectReason = review.reason;
     }
     return { ok: true, record: copyOf(found) };
+  }
+
+  async findByPhotoRef(
+    ref: string,
+  ): Promise<{ record: IdentityVerification; kind: "id" | "selfie" } | null> {
+    if (!isValidPhotoRef(ref)) return null;
+    let found: IdentityVerification | undefined;
+    let kind: "id" | "selfie" = "id";
+    for (const record of this.records) {
+      // 同一 ref 出现在多条记录时取 seq 最大的一条（对齐 PG 适配器的
+      // ORDER BY seq DESC LIMIT 1）。
+      if (found !== undefined && record.seq <= found.seq) continue;
+      if (record.idPhotoRef === ref) {
+        found = record;
+        kind = "id";
+      } else if (record.selfieRef === ref) {
+        found = record;
+        kind = "selfie";
+      }
+    }
+    if (found === undefined) return null;
+    return { record: copyOf(found), kind };
+  }
+
+  async currentAvatarRef(workerId: string): Promise<string | null> {
+    if (!isPlausibleId(workerId)) return null;
+    let best: IdentityVerification | undefined;
+    for (const record of this.records) {
+      if (record.workerId !== workerId || record.status !== "verified") continue;
+      if (best === undefined || record.seq > best.seq) best = record;
+    }
+    return best === undefined ? null : best.selfieRef;
+  }
+
+  async verifiedWorkerIds(
+    ids: readonly string[],
+    today: string,
+  ): Promise<Set<string>> {
+    const wanted = ids.filter((id) => isPlausibleId(id));
+    const verified = new Set<string>();
+    if (wanted.length === 0) return verified;
+    // 按 Worker 分组后复用状态推导纯函数，保证与 PG 的 SQL 结论一致。
+    const recordsByWorker = new Map<string, IdentityVerification[]>();
+    for (const record of this.records) {
+      if (!wanted.includes(record.workerId)) continue;
+      const group = recordsByWorker.get(record.workerId);
+      if (group === undefined) {
+        recordsByWorker.set(record.workerId, [record]);
+      } else {
+        group.push(record);
+      }
+    }
+    for (const [workerId, records] of recordsByWorker) {
+      if (identityStatusOf(records, today).status === "verified") {
+        verified.add(workerId);
+      }
+    }
+    return verified;
   }
 }

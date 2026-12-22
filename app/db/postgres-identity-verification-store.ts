@@ -1,4 +1,4 @@
-import { and, asc, desc, eq } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, or } from "drizzle-orm";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
@@ -11,6 +11,7 @@ import {
   type IdentityVerificationWriteResult,
 } from "../core/identity-verification";
 import { isPlausibleId } from "../core/ids";
+import { isValidPhotoRef } from "../photos/photo-ref";
 import * as schema from "./schema";
 import { isUniqueViolationOn, redactedDbError } from "./postgres-repository";
 
@@ -160,5 +161,87 @@ export class PostgresIdentityVerificationStore implements IdentityVerificationSt
     return existing[0] === undefined
       ? { ok: false, error: "not-found" }
       : { ok: false, error: "not-pending" };
+  }
+
+  async findByPhotoRef(
+    ref: string,
+  ): Promise<{ record: IdentityVerification; kind: "id" | "selfie" } | null> {
+    // ref 形状不对（含 NUL 会让 PG 抛 invalid byte sequence 的 500）按
+    // 「没有」处理（#325 口径）。用 isValidPhotoRef 而不是 isPlausibleId：
+    // ref 是 UUID 形状，后者不放行 ref 里的 / 和 .。
+    if (!isValidPhotoRef(ref)) return null;
+    let rows: Row[];
+    try {
+      rows = await this.db
+        .select()
+        .from(schema.workerIdentityVerifications)
+        .where(
+          or(
+            eq(schema.workerIdentityVerifications.idPhotoRef, ref),
+            eq(schema.workerIdentityVerifications.selfieRef, ref),
+          ),
+        )
+        // 同一 ref 出现在多条记录（重新提交复用同一上传 ref）时取最新一条。
+        .orderBy(desc(schema.workerIdentityVerifications.seq))
+        .limit(1);
+    } catch (error) {
+      // 原始 DrizzleQueryError 的 message / stack 带证件照 ref（#1307）。
+      throw redactedDbError("findIdentityVerificationByPhotoRef", error);
+    }
+    const row = rows[0];
+    if (row === undefined) return null;
+    return {
+      record: recordFromRow(row),
+      kind: row.idPhotoRef === ref ? "id" : "selfie",
+    };
+  }
+
+  async currentAvatarRef(workerId: string): Promise<string | null> {
+    if (!isPlausibleId(workerId)) return null;
+    let rows: { selfieRef: string }[];
+    try {
+      rows = await this.db
+        .select({ selfieRef: schema.workerIdentityVerifications.selfieRef })
+        .from(schema.workerIdentityVerifications)
+        .where(
+          and(
+            eq(schema.workerIdentityVerifications.workerId, workerId),
+            eq(schema.workerIdentityVerifications.status, "verified"),
+          ),
+        )
+        .orderBy(desc(schema.workerIdentityVerifications.seq))
+        .limit(1);
+    } catch (error) {
+      throw redactedDbError("findIdentityVerificationAvatarRef", error);
+    }
+    return rows[0]?.selfieRef ?? null;
+  }
+
+  async verifiedWorkerIds(
+    ids: readonly string[],
+    today: string,
+  ): Promise<Set<string>> {
+    // 形状不合格的 id 按没有处理：只发一条 SQL，查库次数不随传入的
+    // id 数量增长（#1101）。
+    const wanted = ids.filter((id) => isPlausibleId(id));
+    const verified = new Set<string>();
+    if (wanted.length === 0) return verified;
+    let rows: { workerId: string }[];
+    try {
+      rows = await this.db
+        .selectDistinct({ workerId: schema.workerIdentityVerifications.workerId })
+        .from(schema.workerIdentityVerifications)
+        .where(
+          and(
+            inArray(schema.workerIdentityVerifications.workerId, [...wanted]),
+            eq(schema.workerIdentityVerifications.status, "verified"),
+            gte(schema.workerIdentityVerifications.expiresOn, today),
+          ),
+        );
+    } catch (error) {
+      throw redactedDbError("findVerifiedWorkerIds", error);
+    }
+    for (const row of rows) verified.add(row.workerId);
+    return verified;
   }
 }
