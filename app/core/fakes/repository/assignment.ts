@@ -11,6 +11,7 @@ import type {
   AssignmentPrecondition,
   AssignmentRepository,
   GeoFix,
+  Job,
   NewRating,
   Rating,
   RatingSide,
@@ -154,6 +155,10 @@ function copyAssignment(assignment: Assignment): Assignment {
     ...(assignment.abandonedAt === undefined
       ? {}
       : { abandonedAt: new Date(assignment.abandonedAt) }),
+    // No-show 时刻（#2546）只在有值时拷贝，没有时不放键
+    ...(assignment.noShowAt === undefined
+      ? {}
+      : { noShowAt: new Date(assignment.noShowAt) }),
     // 自动成交时刻（#1997）只在有值时拷贝（新 Date），手动单不放键
     ...(assignment.autoGrabbedAt === undefined
       ? {}
@@ -466,6 +471,59 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
       }
     }
     return abandoned;
+  }
+
+  async listOverdueGrabbedAssignments(
+    now: Date,
+  ): Promise<Array<{ assignment: Assignment; job: Job }>> {
+    // 单次遍历（#1101），口径同 PG 与端口注释；数组是插入顺序，与 seq 同序。
+    const overdue: Array<{ assignment: Assignment; job: Job }> = [];
+    for (const assignment of this.assignments) {
+      if (
+        assignment.status !== "grabbed" ||
+        assignment.noShowAt !== undefined ||
+        assignment.abandonedAt !== undefined
+      ) {
+        continue;
+      }
+      const job = this.jobs.get(assignment.jobId);
+      if (
+        job === undefined ||
+        job.status !== "grabbed" ||
+        job.timeWindow.start.getTime() > now.getTime()
+      ) {
+        continue;
+      }
+      overdue.push({ assignment: copyAssignment(assignment), job: copyJob(job) });
+    }
+    return overdue;
+  }
+
+  async listUnresolvedNoShows(): Promise<
+    Array<{ assignment: Assignment; job: Job }>
+  > {
+    // 单次遍历（#1101）：倒着走，先记下每个 Job 已见过的最新一行，
+    // 同一 Job 上有更新行的旧 No-show 不选（同 PG 的 NOT EXISTS）。
+    const seenJobs = new Set<string>();
+    const unresolved: Array<{ assignment: Assignment; job: Job }> = [];
+    for (let index = this.assignments.length - 1; index >= 0; index -= 1) {
+      const assignment = this.assignments[index];
+      const hasNewer = seenJobs.has(assignment.jobId);
+      seenJobs.add(assignment.jobId);
+      if (
+        hasNewer ||
+        assignment.noShowAt === undefined ||
+        assignment.abandonedAt !== undefined
+      ) {
+        continue;
+      }
+      const job = this.jobs.get(assignment.jobId);
+      if (job === undefined || job.status !== "grabbed") {
+        continue;
+      }
+      unresolved.push({ assignment: copyAssignment(assignment), job: copyJob(job) });
+    }
+    return unresolved.reverse();
   }
 
   async listLatestJobsForWorkers(
