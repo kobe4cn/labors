@@ -21,6 +21,7 @@ log_retention_days       = 30
 ecr_keep_images          = 20
 sms_region               = "ap-southeast-2"
 sms_origination_identity = ""
+linz_basemaps_api_key    = ""
 
 # 3c：数据层（RDS / S3）。生产建议 db_multi_az = true（成本约翻倍），
 # 预算紧可先 false；桶名换成自己的全局唯一名。

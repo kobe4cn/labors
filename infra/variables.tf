@@ -221,6 +221,12 @@ variable "sms_origination_identity" {
   default     = ""
 }
 
+variable "linz_basemaps_api_key" {
+  description = "LINZ Basemaps 底图 key（浏览器可见、绑定域名，不是密钥；可选，没配时抢单页地图降级）。"
+  type        = string
+  default     = ""
+}
+
 variable "stripe_publishable_key" {
   description = "Stripe 可公开的 publishable key，不是密钥；真正的密钥在 secret 里。"
   type        = string

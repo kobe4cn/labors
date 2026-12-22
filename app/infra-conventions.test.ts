@@ -726,6 +726,110 @@ export function secretKeysMisplaced(tf: string): string[] {
 }
 
 /**
+ * 浏览器可见的公开 key（如 LINZ Basemaps 底图 key，#2573、ADR 0020）走明文
+ * environment、不进 Secrets Manager：必须在 ecs.tf 的 app_environment 里取同名小写
+ * variable，不能在 secrets.tf 的 secret_keys 里；variable 带 default = ""（可选，没配时
+ * 地图降级、不拦 plan）。解析不到时返回违规（fail-closed）。
+ */
+export function publicEnvVarViolations(
+  tf: string,
+  variablesTf: string,
+  envName: string,
+): string[] {
+  const varName = envName.toLowerCase();
+  const lists = new Map<string, string>();
+  for (const match of tf.matchAll(LOCAL_LIST_BLOCK)) {
+    lists.set(match[1], match[2]);
+  }
+  const secretBody = lists.get("secret_keys");
+  const environmentBody = lists.get("app_environment");
+  if (secretBody === undefined || environmentBody === undefined) {
+    return ["locals.secret_keys / locals.app_environment 解析不到"];
+  }
+  const violations: string[] = [];
+  const entry = new RegExp(
+    `\\{\\s*name\\s*=\\s*"${envName}",\\s*value\\s*=\\s*var\\.${varName}\\s*\\}`,
+  );
+  if (!entry.test(environmentBody)) {
+    violations.push(`app_environment 缺 ${envName} = var.${varName}`);
+  }
+  const secretKeys = [...secretBody.matchAll(QUOTED_STRING)].map((m) => m[1]);
+  if (secretKeys.includes(envName)) {
+    violations.push(`${envName} 出现在 secret_keys`);
+  }
+  const variable = [...variablesTf.matchAll(VARIABLE_BLOCK)].find(
+    (match) => match[1] === varName,
+  );
+  if (variable === undefined) {
+    violations.push(`variables.tf 缺 variable "${varName}"`);
+  } else if (!/^\s*default\s*=\s*""\s*$/m.test(variable[2])) {
+    violations.push(`variable "${varName}" 没有 default = ""`);
+  }
+  return violations;
+}
+
+describe("infra/ 约定：LINZ_BASEMAPS_API_KEY 是公开 key，走明文 environment（#2573）", () => {
+  const ENV = "LINZ_BASEMAPS_API_KEY";
+  const ENTRY_LINE =
+    '    { name = "LINZ_BASEMAPS_API_KEY", value = var.linz_basemaps_api_key },\n';
+
+  function readVariablesTf(): string {
+    return readFileSync(new URL("variables.tf", infraUrl), "utf8");
+  }
+
+  it("infra/ 真实文件：在 app_environment 里、不在 secret_keys 里，variable 带 default = \"\"", () => {
+    expect(publicEnvVarViolations(readTfSources(), readVariablesTf(), ENV)).toEqual([]);
+  });
+
+  it("去掉 ecs.tf 里那一行就报缺", () => {
+    const tf = readTfSources();
+    expect(tf).toContain(ENTRY_LINE);
+    expect(
+      publicEnvVarViolations(tf.replace(ENTRY_LINE, ""), readVariablesTf(), ENV),
+    ).toEqual(["app_environment 缺 LINZ_BASEMAPS_API_KEY = var.linz_basemaps_api_key"]);
+  });
+
+  it("放进 secret_keys 就报错", () => {
+    const tf = readTfSources().replace(
+      "  secret_keys = [\n",
+      `  secret_keys = [\n    "${ENV}",\n`,
+    );
+    expect(publicEnvVarViolations(tf, readVariablesTf(), ENV)).toEqual([
+      "LINZ_BASEMAPS_API_KEY 出现在 secret_keys",
+    ]);
+  });
+
+  it("variable 没有 default = \"\"、或整块缺失时报错", () => {
+    const variables = readVariablesTf();
+    const block =
+      /variable "linz_basemaps_api_key" \{[\s\S]*?\n\}\n/.exec(variables)?.[0];
+    expect(block).toBeDefined();
+    const noDefault = variables.replace(
+      block ?? "",
+      (block ?? "").replace(/^\s*default\s*=\s*""\n/m, ""),
+    );
+    expect(noDefault).not.toBe(variables);
+    expect(publicEnvVarViolations(readTfSources(), noDefault, ENV)).toEqual([
+      'variable "linz_basemaps_api_key" 没有 default = ""',
+    ]);
+    expect(
+      publicEnvVarViolations(readTfSources(), variables.replace(block ?? "", ""), ENV),
+    ).toEqual(['variables.tf 缺 variable "linz_basemaps_api_key"']);
+  });
+
+  it("EXPECTED_SECRET_KEYS 仍是 12 个、不含 LINZ_BASEMAPS_API_KEY", () => {
+    expect(EXPECTED_SECRET_KEYS).toHaveLength(12);
+    expect(EXPECTED_SECRET_KEYS).not.toContain(ENV);
+  });
+
+  it("locals 解析不到时 fail-closed", () => {
+    expect(publicEnvVarViolations("", readVariablesTf(), ENV)).toEqual([
+      "locals.secret_keys / locals.app_environment 解析不到",
+    ]);
+  });
+});
+
+/**
  * secret_keys 与期望的 12 个键的差集：缺哪个、多哪个。
  * 解析不到时返回违规（fail-closed），不能静默放行。
  */
