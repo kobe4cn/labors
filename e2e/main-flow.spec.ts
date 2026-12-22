@@ -6362,7 +6362,13 @@ test.describe.serial("主链路", () => {
         .toBeLessThan(0);
 
       await button.click();
-      await expect(note).toHaveText("by current location");
+      // #2577：说明行换成完整句子，按钮换成「改回常驻地址」。
+      await expect(note).toHaveText(
+        "Distances are estimated from your current location",
+      );
+      await expect(
+        page.getByRole("button", { name: "Use home address", exact: true }),
+      ).toBeVisible();
       await expect(mwCard.getByTestId("job-distance")).toHaveText(
         "<1 km · by current location",
       );
@@ -6389,23 +6395,69 @@ test.describe.serial("主链路", () => {
       expect(leaked).toEqual([]);
 
       // zh-CN：切语言是整页跳转，会话内保持（#2498）从 sessionStorage
-      // 恢复定位——不点按钮也已按当前位置，且不再请求定位；再点一次按
-      // 钮，按钮与标注都是中文。
+      // 恢复定位——不点按钮也已按当前位置，且不再请求定位；说明行、
+      // 「改回常驻地址」按钮（#2577）与卡片标注都是中文。
       await switchLang(page, "zh-CN", "/worker/jobs?sort=distance");
-      const zhButton = page.getByRole("button", {
-        name: "使用当前位置",
+      const zhHomeButton = page.getByRole("button", {
+        name: "改回常驻地址",
         exact: true,
       });
-      await expect(zhButton).toBeVisible();
-      await expect(note).toHaveText("按当前位置");
-      await zhButton.click();
-      await expect(note).toHaveText("按当前位置");
+      await expect(zhHomeButton).toBeVisible();
+      await expect(note).toHaveText("距离按你的当前位置估算");
       await expect(mwCard.getByTestId("job-distance")).toHaveText(
         "<1 km · 按当前位置",
       );
       await expect(otaCard.getByTestId("job-distance")).toHaveText(
         "约 3 km · 按当前位置",
       );
+
+      // 「改回常驻地址」（#2577 Browser check）：切语言是整页跳转，计数器
+      // 要重装；改回只动浏览器状态——说明行回到常驻句子、卡片标注消失、
+      // 「按距离」回到常驻顺序、sessionStorage 清掉，不请求定位。
+      await installCounter();
+      expect(await geoCalls()).toBe(0);
+      await zhHomeButton.click();
+      const zhCurrentButton = page.getByRole("button", {
+        name: "使用当前位置",
+        exact: true,
+      });
+      await expect(zhCurrentButton).toBeVisible();
+      await expect(zhHomeButton).toHaveCount(0);
+      await expect(note).toHaveText("距离按你的常驻地址估算：Ōtāhuhu, Auckland");
+      await expect(otaCard.getByTestId("job-distance")).toHaveText("<1 km");
+      await expect(mwCard.getByTestId("job-distance")).toHaveText("约 3 km");
+      await expect
+        .poll(() => orderGap(otahuhuJob.id, mountWellingtonJob.id))
+        .toBeLessThan(0);
+      expect(
+        await page.evaluate(() =>
+          sessionStorage.getItem("labors.worker.currentLocation"),
+        ),
+      ).toBeNull();
+
+      // 往返详情页（站内跳转，计数器还在）：仍是常驻版本，不重新请求定位。
+      await mwCard.click();
+      await expect(page).toHaveURL(
+        new RegExp(`/worker/jobs/${mountWellingtonJob.id}$`),
+      );
+      await page.goBack();
+      await expect(page).toHaveURL(/\/worker\/jobs\?sort=distance$/);
+      await expect(zhCurrentButton).toBeVisible();
+      await expect(note).toHaveText("距离按你的常驻地址估算：Ōtāhuhu, Auckland");
+      await expect(mwCard.getByTestId("job-distance")).toHaveText("约 3 km");
+      expect(await geoCalls()).toBe(0);
+
+      // 再点「使用当前位置」：重新请求一次定位，切回当前位置版本。
+      await zhCurrentButton.click();
+      await expect(note).toHaveText("距离按你的当前位置估算");
+      await expect(zhHomeButton).toBeVisible();
+      await expect(mwCard.getByTestId("job-distance")).toHaveText(
+        "<1 km · 按当前位置",
+      );
+      await expect
+        .poll(() => orderGap(mountWellingtonJob.id, otahuhuJob.id))
+        .toBeLessThan(0);
+      expect(await geoCalls()).toBe(1);
     } finally {
       await context.clearPermissions();
       // workerPage 是后续用例共用的标签页：清掉会话内保存的定位

@@ -63,6 +63,12 @@ const OTA_JOB_TITLE = "E2E current location 2498 Ōtāhuhu job";
 
 /** 伪造定位的坐标形状（写法同 location-mismatch-scenario / main-flow）。 */
 type E2eFix = { latitude: number; longitude: number; accuracy: number };
+/** e2e.nextFix 的序列化形状：坐标可写成 "NaN" / "Infinity"（#2577）。 */
+type RawFix = {
+  latitude: number | string;
+  longitude: number | string;
+  accuracy: number | string;
+};
 
 const EN = {
   nav: /Worker main navigation/,
@@ -70,6 +76,9 @@ const EN = {
   sortDistance: "Distance",
   sortStart: "Start time",
   basis: "by current location",
+  noteCurrent: "Distances are estimated from your current location",
+  useHome: "Use home address",
+  useCurrent: "Use current location",
   failed:
     "Couldn't get your location — distances are still estimated from your home area.",
 };
@@ -77,6 +86,8 @@ const ZH = {
   nav: /工人主导航/,
   jobsItem: /^抢单$/,
   basis: "按当前位置",
+  noteCurrent: "距离按你的当前位置估算",
+  useHome: "改回常驻地址",
   failed: "没拿到当前位置，距离仍按常驻地址估算。",
 };
 
@@ -132,9 +143,19 @@ async function stubGeolocation(
             sessionStorage.setItem("e2e.geoCalls", String(calls));
             const raw = sessionStorage.getItem("e2e.nextFix");
             sessionStorage.removeItem("e2e.nextFix");
-            // e2e.nextFix 由测试自己写入，形状固定（E2eFix）。
-            const fix =
-              raw === null ? coordsByCall[calls] : (JSON.parse(raw) as E2eFix);
+            // e2e.nextFix 由测试自己写入，形状固定（RawFix）；坐标可以是
+            // "NaN" / "Infinity" 字符串（JSON 表达不了非有限数），在这里
+            // 经 Number() 还原成真正的非有限数字（#2577）。
+            const parsed =
+              raw === null ? undefined : (JSON.parse(raw) as RawFix);
+            const fix: E2eFix | undefined =
+              parsed === undefined
+                ? coordsByCall[calls]
+                : {
+                    latitude: Number(parsed.latitude),
+                    longitude: Number(parsed.longitude),
+                    accuracy: Number(parsed.accuracy),
+                  };
             setTimeout(() => {
               if (fix === undefined) {
                 error?.({
@@ -161,10 +182,10 @@ const geoCalls = (page: Page) =>
   page.evaluate(() => Number(sessionStorage.getItem("e2e.geoCalls") ?? "0"));
 
 /** 「下一次调用给定位」的一次性坐标（stub 读取后即清掉）。 */
-const armNextFix = (page: Page): Promise<void> =>
-  page.evaluate((fix) => {
-    sessionStorage.setItem("e2e.nextFix", JSON.stringify(fix));
-  }, DEVICE_FIX);
+const armNextFix = (page: Page, fix: RawFix = DEVICE_FIX): Promise<void> =>
+  page.evaluate((next) => {
+    sessionStorage.setItem("e2e.nextFix", JSON.stringify(next));
+  }, fix);
 
 interface CollectedRequest {
   url: string;
@@ -448,7 +469,7 @@ test("失败后再成功：提示清掉、距离与「按距离」改按当前�
   await armNextFix(page);
   await button.click();
   await expect(page.getByTestId("location-failed")).toHaveCount(0);
-  await expect(page.getByTestId("distance-note")).toHaveText(EN.basis);
+  await expect(page.getByTestId("distance-note")).toHaveText(EN.noteCurrent);
   await expect(mwDistance(page)).toHaveText(CURRENT_MW_EN);
   await expect(otaDistance(page)).toHaveText(CURRENT_OTA_EN);
   await expect.poll(() => geoCalls(page)).toBe(4);
@@ -456,7 +477,7 @@ test("失败后再成功：提示清掉、距离与「按距离」改按当前�
   // 「按距离」按当前位置重排：Mount Wellington 单（<1 km）排到前面。
   await page.getByRole("link", { name: EN.sortDistance, exact: true }).click();
   await expect(page).toHaveURL(/\/worker\/jobs\?sort=distance$/);
-  await expect(page.getByTestId("distance-note")).toHaveText(EN.basis);
+  await expect(page.getByTestId("distance-note")).toHaveText(EN.noteCurrent);
   await expect.poll(() => orderGap(page, mwJobId, otaJobId)).toBeLessThan(0);
 
   await assertNoCoordinateLeak(page, deniedRequests, true);
@@ -482,17 +503,23 @@ test("给定位（en，390×844）：距离与排序改按当前位置，切排�
   await expect.poll(() => orderGap(page, otaJobId, mwJobId)).toBeLessThan(0);
 
   await button.click();
-  await expect(note).toHaveText(EN.basis);
+  await expect(note).toHaveText(EN.noteCurrent);
   await expect(mwDistance(page)).toHaveText(CURRENT_MW_EN);
   await expect(otaDistance(page)).toHaveText(CURRENT_OTA_EN);
   await expect.poll(() => orderGap(page, mwJobId, otaJobId)).toBeLessThan(0);
   await expect.poll(() => geoCalls(page)).toBe(1);
   await expect(page.getByTestId("location-failed")).toHaveCount(0);
+  // #2577：按钮换成「改回常驻地址」，触控高度不小于 44px。
+  const homeButton = page.getByTestId("use-home-location");
+  await expect(homeButton).toHaveCount(1);
+  await expect(homeButton).toHaveText(EN.useHome);
+  await expect(page.getByTestId("use-current-location")).toHaveCount(0);
+  expect((await homeButton.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);
 
   // 会话内保持：切回「按开始时间」（<Link> 改 ?sort=，组件不重挂）。
   await page.getByRole("link", { name: EN.sortStart, exact: true }).click();
   await expect(page).toHaveURL(/\/worker\/jobs$/);
-  await expect(note).toHaveText(EN.basis);
+  await expect(note).toHaveText(EN.noteCurrent);
   await expect(mwDistance(page)).toHaveText(CURRENT_MW_EN);
   await expect.poll(() => geoCalls(page)).toBe(1);
 
@@ -500,7 +527,7 @@ test("给定位（en，390×844）：距离与排序改按当前位置，切排�
   await mwCard(page).click();
   await expect(page).toHaveURL(new RegExp(`/worker/jobs/${mwJobId}$`));
   await page.goBack();
-  await expect(note).toHaveText(EN.basis);
+  await expect(note).toHaveText(EN.noteCurrent);
   await expect(mwDistance(page)).toHaveText(CURRENT_MW_EN);
   await expect(otaDistance(page)).toHaveText(CURRENT_OTA_EN);
   await expect.poll(() => geoCalls(page)).toBe(1);
@@ -516,8 +543,9 @@ test("给定位（zh-CN，390×844）：整页跳转（切语言）后从 sessio
   await switchLang(page, "zh-CN", "/worker/jobs");
   // 全页导航后组件重新挂载：定位从 sessionStorage 恢复——仍是「按当前
   // 位置」，stub 计数不变（恢复路径不请求定位、不出失败提示）。
-  await expect(page.getByTestId("use-current-location")).toBeVisible();
-  await expect(page.getByTestId("distance-note")).toHaveText(ZH.basis);
+  await expect(page.getByTestId("use-home-location")).toHaveText(ZH.useHome);
+  await expect(page.getByTestId("use-current-location")).toHaveCount(0);
+  await expect(page.getByTestId("distance-note")).toHaveText(ZH.noteCurrent);
   await expect(page.getByTestId("location-failed")).toHaveCount(0);
   await expect.poll(() => geoCalls(page)).toBe(1);
   await expect(mwDistance(page)).toHaveText(CURRENT_MW_ZH);
@@ -528,25 +556,105 @@ test("给定位（zh-CN，390×844）：整页跳转（切语言）后从 sessio
 
   await takeShot(testInfo, "worker-2498-current-390-zh-CN.png", page);
 
-  // 已是「按当前位置」时再点一次、这次被拒绝（stub 第 2 次调用按 code 1
-  // 拒绝）：提示出现，距离与说明回到常驻估算，存下的定位清掉——卡片和
-  // 提示说法一致（#2498 review）。
-  await page.getByTestId("use-current-location").click();
-  await expect(page.getByTestId("location-failed")).toHaveCount(1);
-  await expect(page.getByTestId("location-failed")).toHaveText(ZH.failed);
-  await expect(page.getByTestId("distance-note")).toContainText("常驻地址");
-  await expect(otaDistance(page)).toHaveText(HOME_OTA_ZH);
-  await expect(mwDistance(page)).toHaveText(HOME_MW_ZH);
-  await expect.poll(() => geoCalls(page)).toBe(2);
-  expect(
-    await page.evaluate(() =>
-      sessionStorage.getItem("labors.worker.currentLocation"),
-    ),
-  ).toBeNull();
-  expect(grantedPageErrors).toEqual([]);
-
-  // 收尾恢复 en（无 JS 用例断言英文文案）。
+  // 收尾恢复 en（下一条改回常驻地址用例与无 JS 用例断言英文文案）。
+  // #2577 起已用当前位置时没有「使用当前位置」按钮，「当前位置下再点
+  // 被拒绝」走不到；拒绝路径由上面的拒绝定位用例覆盖。
   await switchLang(page, "en", "/worker/jobs");
+});
+
+test("改回常驻地址（en，390×844）：距离、标注、排序回到常驻版本，清掉存储，往返详情页不再请求定位；再点使用当前位置重新请求；非有限 / 越界坐标按失败处理（#2577）", async () => {
+  const page = grantedPage;
+  // 上一条用例收尾切回 en（整页跳转），从 sessionStorage 恢复成当前位置版本。
+  const note = page.getByTestId("distance-note");
+  const homeButton = page.getByTestId("use-home-location");
+  const currentButton = page.getByTestId("use-current-location");
+  await expect(homeButton).toHaveText(EN.useHome);
+  await expect(note).toHaveText(EN.noteCurrent);
+  await expect.poll(() => geoCalls(page)).toBe(1);
+
+  // 切「按距离」：当前位置口径下 Mount Wellington 单在前。
+  await page.getByRole("link", { name: EN.sortDistance, exact: true }).click();
+  await expect(page).toHaveURL(/\/worker\/jobs\?sort=distance$/);
+  await expect.poll(() => orderGap(page, mwJobId, otaJobId)).toBeLessThan(0);
+
+  await homeButton.click();
+  // 说明行、两张卡的距离（不带「· by current location」）与顺序都回到常驻版本。
+  await expect(note).toContainText("Distances are estimated from your home area:");
+  await expect(note).toContainText("Ōtāhuhu");
+  await expect(otaDistance(page)).toHaveText(HOME_OTA_EN);
+  await expect(mwDistance(page)).toHaveText(HOME_MW_EN);
+  await expect.poll(() => orderGap(page, otaJobId, mwJobId)).toBeLessThan(0);
+  // 按钮换回「使用当前位置」，没有失败提示，存储被清掉，没有请求定位。
+  await expect(currentButton).toHaveText(EN.useCurrent);
+  await expect(homeButton).toHaveCount(0);
+  await expect(page.getByTestId("location-failed")).toHaveCount(0);
+  await expect
+    .poll(() =>
+      page.evaluate(() => sessionStorage.getItem("labors.worker.currentLocation")),
+    )
+    .toBeNull();
+  await expect.poll(() => geoCalls(page)).toBe(1);
+
+  // 往返详情页：仍是常驻版本，不重新请求定位。
+  await mwCard(page).click();
+  await expect(page).toHaveURL(new RegExp(`/worker/jobs/${mwJobId}$`));
+  await page.goBack();
+  await expect(currentButton).toBeVisible();
+  await expect(note).toContainText("Distances are estimated from your home area:");
+  await expect(otaDistance(page)).toHaveText(HOME_OTA_EN);
+  await expect(mwDistance(page)).toHaveText(HOME_MW_EN);
+  await expect.poll(() => orderGap(page, otaJobId, mwJobId)).toBeLessThan(0);
+  await expect(homeButton).toHaveCount(0);
+  await expect.poll(() => geoCalls(page)).toBe(1);
+
+  // 再点「使用当前位置」：重新请求一次定位，成功后切回当前位置版本。
+  await armNextFix(page);
+  await currentButton.click();
+  await expect(note).toHaveText(EN.noteCurrent);
+  await expect(mwDistance(page)).toHaveText(CURRENT_MW_EN);
+  await expect(otaDistance(page)).toHaveText(CURRENT_OTA_EN);
+  await expect.poll(() => orderGap(page, mwJobId, otaJobId)).toBeLessThan(0);
+  await expect(homeButton).toHaveCount(1);
+  await expect.poll(() => geoCalls(page)).toBe(2);
+
+  // 浏览器给出非有限 / 越界坐标：按定位失败处理——出失败提示、常驻版本、
+  // 不写存储。每一步先回到「当前位置」再点改回（改回会清掉上一步的失败
+  // 提示），让「点之前没有提示、点之后出现」这一变化可断言。
+  const badFixes: { label: string; fix: RawFix; calls: number }[] = [
+    { label: "lat 是 NaN", fix: { latitude: "NaN", longitude: MW_CENTER.lng, accuracy: 10 }, calls: 3 },
+    { label: "lng 是 Infinity", fix: { latitude: MW_CENTER.lat, longitude: "Infinity", accuracy: 10 }, calls: 5 },
+    { label: "lat 越界（91）", fix: { latitude: 91, longitude: MW_CENTER.lng, accuracy: 10 }, calls: 7 },
+  ];
+  for (const { label, fix, calls } of badFixes) {
+    await test.step(label, async () => {
+      if ((await homeButton.count()) === 0) {
+        await armNextFix(page);
+        await currentButton.click();
+        await expect(note).toHaveText(EN.noteCurrent);
+      }
+      await homeButton.click();
+      await expect(currentButton).toBeVisible();
+      await expect(page.getByTestId("location-failed")).toHaveCount(0);
+      await armNextFix(page, fix);
+      await currentButton.click();
+      await expect.poll(() => geoCalls(page)).toBe(calls);
+      const failed = page.getByTestId("location-failed");
+      await expect(failed).toHaveCount(1);
+      await expect(failed).toHaveText(EN.failed);
+      await expect(note).toContainText("Ōtāhuhu");
+      await expect(otaDistance(page)).toHaveText(HOME_OTA_EN);
+      await expect(mwDistance(page)).toHaveText(HOME_MW_EN);
+      await expect(homeButton).toHaveCount(0);
+      expect(
+        await page.evaluate(() =>
+          sessionStorage.getItem("labors.worker.currentLocation"),
+        ),
+      ).toBeNull();
+    });
+  }
+
+  await assertNoCoordinateLeak(page, grantedRequests, true);
+  expect(grantedPageErrors).toEqual([]);
 });
 
 test("无 JS：SSR 常驻区域版本——没有按钮、没有提示（#2498）", async ({ browser }) => {
@@ -566,6 +674,7 @@ test("无 JS：SSR 常驻区域版本——没有按钮、没有提示（#2498�
     await expect(note).toHaveCount(1);
     await expect(note).toContainText("Ōtāhuhu");
     await expect(noJs.getByTestId("use-current-location")).toHaveCount(0);
+    await expect(noJs.getByTestId("use-home-location")).toHaveCount(0);
     await expect(noJs.getByTestId("location-failed")).toHaveCount(0);
     // 卡片照常渲染，距离是常驻估算。
     await expect(otaDistance(noJs)).toHaveText(HOME_OTA_EN);
