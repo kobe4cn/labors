@@ -1613,6 +1613,31 @@ describe("/photos/:ref loader：身份核验自拍", () => {
     expect(await catchStatus(routes, selfieRef, cookie)).toBe(404);
   });
 
+  it("disputed 已结案、结案后 6 天 23 小时：本单 Requester 200（页面和 .data）", async () => {
+    stubS3Env();
+    routes = await loadRoutes();
+    const { selfieRef } = await seedSelfie();
+    const { assignmentId, jobId } = await seedSelfieAssignment({
+      status: "disputed",
+    });
+    routes.getServerDisputes();
+    vi.spyOn(state.disputeStore!, "get").mockResolvedValue({
+      assignmentId,
+      jobId,
+      photoRefs: [],
+      resolvedAt: new Date(Date.now() - 6 * DAY_MS - 23 * 60 * 60 * 1000),
+    });
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+
+    const page = await routes.loader(loadPhoto(selfieRef, cookie));
+    expect(page.status).toBe(200);
+    const data = await routes.loader(loadPhoto(selfieRef, cookie, ".data"));
+    expect(data.status).toBe(200);
+  });
+
   it("disputed 未结案的单：本单 Requester 200（窗口等结案）", async () => {
     stubS3Env();
     routes = await loadRoutes();
