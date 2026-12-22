@@ -27,6 +27,7 @@ import { PRESET_CATEGORIES, snapshotOf } from "../app/core/category";
 import { assertCents } from "../app/core/money";
 import { EQUIPMENT_IDS } from "../app/core/equipment";
 import { DEFAULT_NO_SHOW_GRACE_MINUTES } from "../app/core/no-show";
+import { noShowRule } from "../app/core/no-show-rule";
 import type { Assignment, GeoFix } from "../app/core/ports";
 import { PostgresIdentityVerificationStore } from "../app/db/postgres-identity-verification-store";
 import {
@@ -9221,6 +9222,92 @@ test.describe.serial("主链路", () => {
     );
   });
 
+  // No-show 截止后签到被拒（#2547）：截止 = Time Window 开始 + 宽限（预置
+  // Category 30 分钟）。宽限内签到成功由上面 #320 的用例覆盖（挪近后在
+  // 开始前签到）。这里把开始时间挪到 2 小时前：规则还没跑时页面点「Check
+  // in」得 409、显示冲突文案，Assignment 仍是 grabbed、没写照片和定位；
+  // 跑一轮 noShowRule 判定后再 POST 签到仍是 409，单子停在 withdrawn。
+  test("截止后签到被拒：规则没跑与已判 No-show 都返回 409，不写照片与定位（#2547）", async () => {
+    const page = workerPage!;
+    const lateJob = await publishE2eJob("requester-1", "E2E no-show late job");
+    const lateAssignment = await grab("worker-1", lateJob.id);
+    const moved = await pool.query(
+      "update jobs set time_window_start = now() - interval '2 hours', time_window_end = now() + interval '1 hour' where id = $1",
+      [lateJob.id],
+    );
+    expect(moved.rowCount).toBe(1);
+
+    // 1. 已过截止、规则还没跑：按钮仍可点（提示文案归 #2550），提交得 409。
+    await page.goto(`/worker/assignments/${lateAssignment.id}`);
+    const checkInButton = page.getByRole("button", {
+      name: "Check in",
+      exact: true,
+    });
+    await expect(checkInButton).toBeEnabled();
+    await page.locator('input[name="photo"]').setInputFiles(PLACEHOLDER_JPEG_PHOTO);
+    const rejected = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname.startsWith(
+          `/worker/assignments/${lateAssignment.id}`,
+        ),
+    );
+    await checkInButton.click();
+    expect((await rejected).status()).toBe(409);
+    await expect(
+      page.getByText(
+        "This assignment can no longer accept this. Please refresh the page.",
+      ),
+    ).toBeVisible();
+    const afterFirst = await repo.getAssignment(lateAssignment.id);
+    expect(afterFirst?.status).toBe("grabbed");
+    expect(afterFirst?.checkedInAt).toBeUndefined();
+    expect(afterFirst?.beforePhotoRefs).toBeUndefined();
+    expect(afterFirst?.checkInLocation).toBeUndefined();
+    expect(afterFirst?.noShowAt).toBeUndefined();
+
+    // 2. 跑一轮 No-show 规则（生产里在调度进程的 advanceToNow 里跑）：
+    //    判定 No-show，单子转 withdrawn。
+    await noShowRule({ repo: rawRepo })(new Date());
+    const judged = await repo.getAssignment(lateAssignment.id);
+    expect(judged?.status).toBe("withdrawn");
+    expect(judged?.noShowAt).toBeInstanceOf(Date);
+
+    // 3. 判定后再提交签到（与 UI 同形的 multipart）：仍是 409 冲突，不是
+    //    500；Assignment 不变。
+    const again = await page.evaluate(
+      async ({ base64, mimeType }) => {
+        const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+        const fd = new FormData();
+        fd.append("intent", "checkIn");
+        fd.append("photo", new File([bytes], "late.jpg", { type: mimeType }));
+        fd.append("photoCapturedAt", String(Date.now()));
+        const response = await fetch(location.pathname, {
+          method: "POST",
+          body: fd,
+        });
+        return { status: response.status, body: await response.text() };
+      },
+      {
+        base64: PLACEHOLDER_JPEG_PHOTO.buffer.toString("base64"),
+        mimeType: PLACEHOLDER_JPEG_PHOTO.mimeType,
+      },
+    );
+    expect(again.status).toBe(409);
+    expect(again.body).toContain(
+      "This assignment can no longer accept this. Please refresh the page.",
+    );
+    const afterSecond = await repo.getAssignment(lateAssignment.id);
+    expect(afterSecond?.status).toBe("withdrawn");
+    expect(afterSecond?.checkedInAt).toBeUndefined();
+    expect(afterSecond?.beforePhotoRefs).toBeUndefined();
+    expect(afterSecond?.checkInLocation).toBeUndefined();
+    // 刷新后签到表单消失，状态徽标是 Withdrawn。
+    await page.reload();
+    await expect(page.locator("h1 span span")).toHaveText("Withdrawn");
+    await expect(checkInButton).toHaveCount(0);
+  });
+
   // 送货类 Assignment 详情（#690，票面 Browser check）：本单 Worker 在
   // Acceptance 之前看到提货单号、送达地址、尺寸、重量；Check-in 区块
   // 换成「Pick up」，取货后照片卡显示取货照片与取货时间。非送货单的
@@ -12786,15 +12873,67 @@ test.describe.serial("主链路", () => {
       role: "member",
     });
 
-    // 核验记录：两张照片放进同一个 S3 桩，记录走真实 PG store。
+    // 核验记录：两张照片放进同一个 S3 桩，记录走真实 PG store。审核
+    // 通过：Requester 只能看当前头像（seq 最大的 verified 记录的自拍，
+    // #2597），pending 的自拍对 Requester 是 404。
     const photos = e2ePhotoStore();
     const idRef = await photos.put(PLACEHOLDER_JPEG_PHOTO.buffer, "image/jpeg");
     const selfieRef = await photos.put(
       PLACEHOLDER_JPEG_PHOTO.buffer,
       "image/jpeg",
     );
-    const submitted = await new PostgresIdentityVerificationStore(pool).submit({
-      id: crypto.randomUUID(),
+    const identity = new PostgresIdentityVerificationStore(pool);
+    // #2597：当前头像之外的三种自拍——先通过一条（之后被替代的旧头像）、
+    // 再驳回一条，当前头像那条最后通过；待审核的那条在当前头像之后提交。
+    // 这三张对 Requester 都是 404，对 Operator 都是 200。
+    const reviewEnc = {
+      legalNameEnc:
+        "v1:AAAAAAAAAAAAAAAA:BBBBBBBBBBBBBBBBBBBBBB==:U2VlZExlZ2FsTmFtZUNpcGhlcnRleHQ=",
+      idNumberEnc:
+        "v2:CCCCCCCCCCCCCCCC:DDDDDDDDDDDDDDDDDDDDDD==:U2VlZElkTnVtYmVyQ2lwaGVydGV4dA==",
+    };
+    const submitSelfie = async (
+      outcome: "verified" | "rejected" | "pending",
+    ) => {
+      const id = crypto.randomUUID();
+      const ref = await photos.put(PLACEHOLDER_JPEG_PHOTO.buffer, "image/jpeg");
+      const result = await identity.submit({
+        id,
+        workerId: worker.id,
+        documentType: "passport",
+        expiresOn: "2030-01-01",
+        idPhotoRef: await photos.put(
+          PLACEHOLDER_JPEG_PHOTO.buffer,
+          "image/jpeg",
+        ),
+        selfieRef: ref,
+        submittedAt: new Date(),
+      });
+      expect(result.ok).toBe(true);
+      if (outcome === "verified") {
+        const review = await identity.review(id, {
+          verified: true,
+          reviewerId: "operator-1",
+          at: new Date(),
+          ...reviewEnc,
+        });
+        expect(review.ok).toBe(true);
+      } else if (outcome === "rejected") {
+        const review = await identity.review(id, {
+          verified: false,
+          reviewerId: "operator-1",
+          at: new Date(),
+          reason: "selfie blurry",
+        });
+        expect(review.ok).toBe(true);
+      }
+      return ref;
+    };
+    const supersededSelfieRef = await submitSelfie("verified");
+    const rejectedSelfieRef = await submitSelfie("rejected");
+    const recordId = crypto.randomUUID();
+    const submitted = await identity.submit({
+      id: recordId,
       workerId: worker.id,
       documentType: "passport",
       expiresOn: "2030-01-01",
@@ -12803,6 +12942,18 @@ test.describe.serial("主链路", () => {
       submittedAt: new Date(),
     });
     expect(submitted.ok).toBe(true);
+    const reviewed = await identity.review(recordId, {
+      verified: true,
+      reviewerId: "operator-1",
+      at: new Date(),
+      legalNameEnc:
+        "v1:AAAAAAAAAAAAAAAA:BBBBBBBBBBBBBBBBBBBBBB==:U2VlZExlZ2FsTmFtZUNpcGhlcnRleHQ=",
+      idNumberEnc:
+        "v2:CCCCCCCCCCCCCCCC:DDDDDDDDDDDDDDDDDDDDDD==:U2VlZElkTnVtYmVyQ2lwaGVydGV4dA==",
+    });
+    expect(reviewed.ok).toBe(true);
+    const pendingSelfieRef = await submitSelfie("pending");
+    expect(await identity.currentAvatarRef(worker.id)).toBe(selfieRef);
 
     // 个人单（requester）与 Organization 单（member 可见）各一张，专用
     // Worker 都 Grab。新号在 Favorite / Priority Window 内只能等待，压到
@@ -12877,6 +13028,22 @@ test.describe.serial("主链路", () => {
         expect(res.status()).toBe(404);
         expect(await res.text()).not.toContain(worker.id);
         expect(await statusOf(page, selfieRef, ".data")).toBe(404);
+      }
+
+      // #2597：窗口内的 Requester / Member 只看当前头像；被替代的旧头像、
+      // 被驳回、待审核的自拍一律 404（页面与 .data），Operator 都 200。
+      for (const ref of [
+        supersededSelfieRef,
+        rejectedSelfieRef,
+        pendingSelfieRef,
+      ]) {
+        for (const page of [requesterOwn, orgMember]) {
+          expect(await statusOf(page, ref)).toBe(404);
+          expect(await statusOf(page, ref, ".data")).toBe(404);
+        }
+        const res = await operator.request.get(`/photos/${ref}`);
+        expect(res.status()).toBe(200);
+        expect(res.headers()["content-type"]).toBe("image/jpeg");
       }
 
       // 验收窗口：验收后 6 天 23 小时仍 200，第 8 天 404；还原成 grabbed。

@@ -12798,7 +12798,8 @@ describePg("withdrawAfterRejectedVariation 并发（两个连接，#815）", () 
       },
     });
     const assignment = await market.grab("w1", job.id);
-    const checkedInAt = new Date("2026-12-09T09:00:00.000Z");
+    // No-show 截止（开始 + 30 分钟宽限）之前的窗口内时刻（#2547）
+    const checkedInAt = new Date("2026-12-09T08:15:00.000Z");
     clock.set(checkedInAt);
     // 照片带拍摄时间（#666）：取 clock.now()（= checkedInAt），在核对窗口内
     await market.checkIn("w1", assignment.id, {
