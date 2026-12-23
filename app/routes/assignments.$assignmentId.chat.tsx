@@ -30,7 +30,7 @@ import { commandsFor } from "../auth/commands";
 import { requireUser } from "../auth/session.server";
 import { chatReadOnlyReason, validateChatBody, type ChatReadOnlyReason } from "../core/chat";
 import { getServerChat } from "../core/chat.server";
-import { getServerMarketplace } from "../core/marketplace.server";
+import { getServerDisputes, getServerMarketplace } from "../core/marketplace.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
 import { t, type MessageKey } from "../i18n";
@@ -60,6 +60,19 @@ const readOnlyTextKey: Record<ChatReadOnlyReason, MessageKey> = {
   noShow: "chat.readOnly.noShow",
   jobCancelled: "chat.readOnly.jobCancelled",
 };
+
+// No-show 误判成立（申诉裁定 noShowOverturned，#2731）后聊天仍只读
+//（#2685 口径不变，chatReadOnlyReason 不看 Dispute），但提示不再是
+// 「被判 No-show」——工人已不在这张单上；裁定维持或未裁定仍是原键。
+function readOnlyTextKeyFor(
+  reason: ChatReadOnlyReason,
+  noShowOverturned: boolean,
+): MessageKey {
+  if (reason === "noShow" && noShowOverturned) {
+    return "chat.readOnly.noShowOverturned";
+  }
+  return readOnlyTextKey[reason];
+}
 
 export async function loader({ request, params }: Route.LoaderArgs) {
   const user = await requireUser(request);
@@ -93,6 +106,13 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       ? null
       : chatReadOnlyReason(assignment, job?.status);
   const readOnly = readOnlyReason !== null;
+  // No-show 误判是否成立（#2731）：只影响提示文案（readOnlyTextKeyFor），
+  // 不影响只读与否。reason 为 noShow 时为此多读一次 Dispute 记录（每次
+  // 请求固定 1 次，不随全表数据量增长）；其余原因不读，恒 false。
+  const noShowOverturned =
+    readOnlyReason === "noShow" &&
+    (await getServerDisputes().get(params.assignmentId))?.noShowVerdict ===
+      "noShowOverturned";
   const isParty = assignment !== undefined && user.role !== "operator";
   // 返回详情的链接（#1528）：地址只由服务端读到的 Assignment 按角色拼，
   // 不接受请求里的地址。能走到这里的一定过了 listChatMessages 的可见性
@@ -133,6 +153,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     readOnly,
     // 只读原因（#2685）：渲染按原因选提示文案；canSend=true 时为 null。
     readOnlyReason,
+    // No-show 误判是否成立（#2731）：文案见 readOnlyTextKeyFor；只在
+    // reason 为 noShow 时可能为 true，其余原因恒 false。
+    noShowOverturned,
     backHref,
     messages: messages.map((message, index) => ({
       id: message.id,
@@ -219,6 +242,7 @@ export default function AssignmentChatPage() {
     canSend,
     readOnly,
     readOnlyReason,
+    noShowOverturned,
     messages,
     backHref,
   } = useLoaderData<typeof loader>();
@@ -282,11 +306,12 @@ export default function AssignmentChatPage() {
           </ul>
         </Card>
       )}
-      {/* 只读后不渲染发送表单，提示按原因选文案（#2685；Operator 只是没有
-          表单，同样看得到原因提示）。 */}
+      {/* 只读后不渲染发送表单，提示按原因选文案（#2685；No-show 误判成立
+          换成「工人已不在这张单上」，#2731；Operator 只是没有表单，同样
+          看得到原因提示）。 */}
       {readOnly && readOnlyReason !== null && (
         <p className="text-sm text-muted-foreground">
-          {t(lang, readOnlyTextKey[readOnlyReason])}
+          {t(lang, readOnlyTextKeyFor(readOnlyReason, noShowOverturned))}
         </p>
       )}
       {/* 发送撞上只读（409）：revalidate 前还不知道原因，先用通用的只读

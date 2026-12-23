@@ -91,6 +91,10 @@ _Avoid_: 提货码、Order number、PO
 平台统一维护的 Job 工作类别，如送货、搬运、家政清洁、园艺、一般维修、开锁，以及水、电、燃气等持牌类；决定质保期、Call-out Fee、凭证要求（含完工照片的最少张数，默认 2 张）和接单所需的 Credential。名称来源：预置类目的文案在 i18n 字典，运营后台新增的类目名称存在 `categories.names`（ADR 0008）。预置的接单所需 Credential：开锁 locksmith→Police Vetting、水暖 plumbing→plumber、电工 electrical→electrician、燃气 gasfitting→gasfitter，其余预置不设（发布时并进 Job 的 requiredCredentials）。
 _Avoid_: 工种、Skill、Tag、Service type
 
+**Category Group**:
+把 Category 归成的 5 个展示大类（运输搬运、清洁、户外园艺、维修安装、持证工种），只用于地图标注的配色、图标与读屏文案（app/worker/category-group.ts，#2724）；不影响任何业务规则——质保期、Credential、Call-out Fee 等仍按 Category 判定。没有 Category 快照或不在 5 组里的 Category 显示为中性「其他」。
+_Avoid_: 大类目、分类、Group、类目组
+
 **Price Guide**:
 平台根据历史成交价和指导价，对某类 Job 给出的参考价格区间，用于提示 Requester 出价是否偏低。
 _Avoid_: 报价、Quote、Estimate

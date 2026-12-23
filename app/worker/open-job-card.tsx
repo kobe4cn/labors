@@ -49,6 +49,13 @@ export type OpenJobRow = {
   /** 送货单（#1828）：距离按取货点算，卡片写明「到取货点」。 */
   isDelivery: boolean;
   /**
+   * 预置 Category id（#2724）：地图标注按 Category 归类的大类着色加
+   * 图标（app/worker/category-group.ts，GLOSSARY 的 Category Group），
+   * 列表卡片不用它。没有 Category 快照的 legacy 单（#387：对 Worker
+   * 不可见，只是兜底）是 null。
+   */
+  categoryId: string | null;
+  /**
    * 送达区域（#2429，ADR 0019）：Worker 浏览开放 Job 时放开的只有区域
    * 级两列，街道门牌、邮编、Pickup Reference 仍是 restricted，不下发。
    * 逐字段列（conventions：不整体下发 Job）；非送货单或 Job 没有该字段

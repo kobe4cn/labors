@@ -211,6 +211,8 @@ describe("/worker/jobs loader：可抢列表", () => {
       // 只为展示：ADR 0019 起送达 suburb / city 对浏览开放 Job 的 Worker
       // 可见，原始浮点不再有防反推的必要，但原始 km 仍留在服务端）。
       expect(normalRow.isDelivery).toBe(false);
+      // Category id（#2724）：地图标注按大类着色用，行上原样带 id。
+      expect(normalRow.categoryId).toBe("general-repair");
       expect(normalRow.distanceKm).toBe(
         roundDistanceKm(haversineKm(otahuhu, mtWellington)),
       );
@@ -222,6 +224,7 @@ describe("/worker/jobs loader：可抢列表", () => {
       expect(normalRow.dropoffCity).toBe(null);
       // 送货单：距离按取货点（与可见性同一个点）算，另带取货到送达估算。
       expect(deliveryRow.isDelivery).toBe(true);
+      expect(deliveryRow.categoryId).toBe("delivery");
       expect(deliveryRow.distanceKm).toBe(
         roundDistanceKm(haversineKm(otahuhu, mtWellington)),
       );

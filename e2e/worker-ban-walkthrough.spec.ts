@@ -555,6 +555,11 @@ test.describe.serial("Ban 走通检查", () => {
         const submitButton = worker.getByRole("button", {
           name: "Submit evidence",
         });
+        // 动文件控件前等 hydrate 翻面（#2642）：客户端导航进来翻面还没完
+        // 成，翻面前在原生 input 上设的文件会在重建后整个丢掉。
+        await expect(
+          worker.getByText("Take photo", { exact: true }),
+        ).toBeVisible();
         await worker
           .locator('input[name="photos"]')
           .setInputFiles([PLACEHOLDER_PHOTO, PLACEHOLDER_PHOTO]);

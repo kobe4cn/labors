@@ -6977,12 +6977,20 @@ test.describe.serial("主链路", () => {
           .getByRole("link", { name: "CC BY 4.0" }),
       ).toHaveAttribute("href", "https://www.linz.govt.nz/linz-copyrights");
 
-      // Mount Wellington 聚合点：数字等于列表里该区域的单数。
+      // Mount Wellington 聚合点：数字等于列表里该区域的单数。标注
+      // （#2724）按 Category 大类着色加图标，aria-label 在旧的
+      // 「{n} jobs in {area}」后面接大类名——数量要精确（跟列表一致），
+      // 大类名整段跑正则前缀（主链路里都是 general-repair 单，但同库
+      // 其他场景留下的单不归本用例管）。
       const cluster = frame.getByRole("img", {
-        name: `${mwCount} jobs in Mount Wellington, Auckland`,
-        exact: true,
+        name: new RegExp(`^${mwCount} jobs in Mount Wellington, Auckland:`),
       });
       await expect(cluster).toHaveText(String(mwCount));
+      // 标注触控区不小于 44×44 CSS px（#2724 验收：CLUSTER_SIZE 40 → 44）。
+      const clusterBox = await cluster.boundingBox();
+      expect(clusterBox).not.toBeNull();
+      expect(clusterBox!.width).toBeGreaterThanOrEqual(44);
+      expect(clusterBox!.height).toBeGreaterThanOrEqual(44);
       // 地图下半截在首屏外时（页面在顶部），第一次点聚合点就要弹出：
       // Leaflet 按下时给地图容器 focus，不能让外壳滚动区跟着滚走、让
       // click 落空（#2575 浏览器验收问题 2）。不先 scrollIntoView。
@@ -7118,8 +7126,7 @@ test.describe.serial("主链路", () => {
       // has 里的定位器相对图钉本身求值，不能带外层 frame 前缀。
       const clusterButton = frame.locator(".leaflet-marker-icon").filter({
         has: page.getByRole("img", {
-          name: `${mwCount} jobs in Mount Wellington, Auckland`,
-          exact: true,
+          name: new RegExp(`^${mwCount} jobs in Mount Wellington, Auckland:`),
         }),
       });
       await expect(clusterButton).toHaveAttribute("role", "button");
@@ -7152,8 +7159,7 @@ test.describe.serial("主链路", () => {
       await expect.poll(tileZoom).toBe(zoomBefore);
       jobC = await publishE2eJob("requester-1", "E2E map cluster job C");
       const clusterAfter = frame.getByRole("img", {
-        name: `${mwCount + 1} jobs in Mount Wellington, Auckland`,
-        exact: true,
+        name: new RegExp(`^${mwCount + 1} jobs in Mount Wellington, Auckland:`),
       });
       await expect(clusterAfter).toHaveText(String(mwCount + 1), {
         timeout: 10_000,
@@ -7255,7 +7261,7 @@ test.describe.serial("主链路", () => {
         page.getByRole("button", { name: "10 km", exact: true }),
       ).toHaveAttribute("aria-pressed", "true");
       const cluster = frame.getByRole("img", {
-        name: /in Mount Wellington, Auckland$/,
+        name: /^\d+ jobs? in Mount Wellington, Auckland/,
       });
       await expect(cluster).toBeVisible();
 
@@ -7324,7 +7330,8 @@ test.describe.serial("主链路", () => {
       const noGlFrame = noGlPage.getByTestId("job-map");
       await expect(noGlFrame.locator(".leaflet-container")).toBeVisible();
       await expect(
-        noGlFrame.getByRole("img", { name: /in Mount Wellington, Auckland$/ }),
+        // aria-label 后面还接大类名（#2724），锚回数与前缀即可。
+        noGlFrame.getByRole("img", { name: /^\d+ jobs? in Mount Wellington, Auckland/ }),
       ).toBeVisible();
       await expect(
         noGlFrame.locator(".leaflet-tile-container img").first(),
@@ -10238,6 +10245,9 @@ test.describe.serial("主链路", () => {
     //    变 done）。
     await expect(items.nth(1)).toHaveAttribute("aria-current", "step");
     // 一次多选 2 张开工前照片（#408）：照片输入带 multiple。
+    // 动文件控件前等 hydrate 翻面（#2642）：翻面前在原生 input 上设的文件
+    // 会在重建后整个丢掉。
+    await expect(page.getByText("Take photo", { exact: true })).toBeVisible();
     await page.locator('input[name="photo"]').setInputFiles([
       PLACEHOLDER_JPEG_PHOTO,
       { ...PLACEHOLDER_JPEG_PHOTO, name: "placeholder-2.jpg" },
@@ -10677,6 +10687,9 @@ test.describe.serial("主链路", () => {
 
     // 取货：交一张取货照片（浏览器不给定位权限，不带定位照常提交）。
     const items = page.locator("ol li");
+    // 动文件控件前等 hydrate 翻面（#2642）：翻面前在原生 input 上设的文件
+    // 会在重建后整个丢掉。
+    await expect(page.getByText("Take photo", { exact: true })).toBeVisible();
     await page
       .locator('input[name="photo"]')
       .setInputFiles(PLACEHOLDER_JPEG_PHOTO);
@@ -10943,6 +10956,9 @@ test.describe.serial("主链路", () => {
         );
 
       // 1. 定位成功 + 说明只有空白 → 400 字段错误；这次提交带了 lat。
+      // 动文件控件前等 hydrate 翻面（#2642）：goto 后翻面还没完成，翻面前
+      // 在原生 input 上设的文件会在重建后整个丢掉。
+      await expect(page.getByText("Take photo", { exact: true })).toBeVisible();
       await page.locator('input[name="photos"]').setInputFiles([
         PLACEHOLDER_PHOTO,
         PLACEHOLDER_PHOTO,
@@ -23670,6 +23686,9 @@ test.describe.serial("主链路", () => {
       // 上传 Before Photo 签到（写法同 #320 的签到步）：徽章显示 Checked
       // in。「Checked in」在 Timeline 里也出现，限定 PageHeader 的 h1 内
       // 的状态徽章，不用全页 getByText。
+      // 动文件控件前等 hydrate 翻面（#2642）：reload 后翻面还没完成，翻面
+      // 前在原生 input 上设的文件会在重建后整个丢掉。
+      await expect(page.getByText("Take photo", { exact: true })).toBeVisible();
       await page
         .locator('input[name="photo"]')
         .setInputFiles(PLACEHOLDER_JPEG_PHOTO);
