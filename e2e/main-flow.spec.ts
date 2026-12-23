@@ -6831,12 +6831,20 @@ test.describe.serial("主链路", () => {
           .getByRole("link", { name: "CC BY 4.0" }),
       ).toHaveAttribute("href", "https://www.linz.govt.nz/linz-copyrights");
 
-      // Mount Wellington 聚合点：数字等于列表里该区域的单数。
+      // Mount Wellington 聚合点：数字等于列表里该区域的单数。标注
+      // （#2724）按 Category 大类着色加图标，aria-label 在旧的
+      // 「{n} jobs in {area}」后面接大类名——数量要精确（跟列表一致），
+      // 大类名整段跑正则前缀（主链路里都是 general-repair 单，但同库
+      // 其他场景留下的单不归本用例管）。
       const cluster = frame.getByRole("img", {
-        name: `${mwCount} jobs in Mount Wellington, Auckland`,
-        exact: true,
+        name: new RegExp(`^${mwCount} jobs in Mount Wellington, Auckland:`),
       });
       await expect(cluster).toHaveText(String(mwCount));
+      // 标注触控区不小于 44×44 CSS px（#2724 验收：CLUSTER_SIZE 40 → 44）。
+      const clusterBox = await cluster.boundingBox();
+      expect(clusterBox).not.toBeNull();
+      expect(clusterBox!.width).toBeGreaterThanOrEqual(44);
+      expect(clusterBox!.height).toBeGreaterThanOrEqual(44);
       // 地图下半截在首屏外时（页面在顶部），第一次点聚合点就要弹出：
       // Leaflet 按下时给地图容器 focus，不能让外壳滚动区跟着滚走、让
       // click 落空（#2575 浏览器验收问题 2）。不先 scrollIntoView。
@@ -6972,8 +6980,7 @@ test.describe.serial("主链路", () => {
       // has 里的定位器相对图钉本身求值，不能带外层 frame 前缀。
       const clusterButton = frame.locator(".leaflet-marker-icon").filter({
         has: page.getByRole("img", {
-          name: `${mwCount} jobs in Mount Wellington, Auckland`,
-          exact: true,
+          name: new RegExp(`^${mwCount} jobs in Mount Wellington, Auckland:`),
         }),
       });
       await expect(clusterButton).toHaveAttribute("role", "button");
@@ -7006,8 +7013,7 @@ test.describe.serial("主链路", () => {
       await expect.poll(tileZoom).toBe(zoomBefore);
       jobC = await publishE2eJob("requester-1", "E2E map cluster job C");
       const clusterAfter = frame.getByRole("img", {
-        name: `${mwCount + 1} jobs in Mount Wellington, Auckland`,
-        exact: true,
+        name: new RegExp(`^${mwCount + 1} jobs in Mount Wellington, Auckland:`),
       });
       await expect(clusterAfter).toHaveText(String(mwCount + 1), {
         timeout: 10_000,
@@ -7109,7 +7115,7 @@ test.describe.serial("主链路", () => {
         page.getByRole("button", { name: "10 km", exact: true }),
       ).toHaveAttribute("aria-pressed", "true");
       const cluster = frame.getByRole("img", {
-        name: /in Mount Wellington, Auckland$/,
+        name: /^\d+ jobs? in Mount Wellington, Auckland/,
       });
       await expect(cluster).toBeVisible();
 
@@ -7178,7 +7184,8 @@ test.describe.serial("主链路", () => {
       const noGlFrame = noGlPage.getByTestId("job-map");
       await expect(noGlFrame.locator(".leaflet-container")).toBeVisible();
       await expect(
-        noGlFrame.getByRole("img", { name: /in Mount Wellington, Auckland$/ }),
+        // aria-label 后面还接大类名（#2724），锚回数与前缀即可。
+        noGlFrame.getByRole("img", { name: /^\d+ jobs? in Mount Wellington, Auckland/ }),
       ).toBeVisible();
       await expect(
         noGlFrame.locator(".leaflet-tile-container img").first(),

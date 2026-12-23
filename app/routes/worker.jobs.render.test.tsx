@@ -47,6 +47,8 @@ const ROWS: Array<{
   pickupToDropoffKm: RoundedDistanceKm | null;
   /** 送货单（#1828）：距离按取货点算，卡片写明「到取货点」。 */
   isDelivery: boolean;
+  /** 预置 Category id（#2724）：地图标注按大类着色用，本页不渲染。 */
+  categoryId: string | null;
   /** 送达区域（#2429，ADR 0019）：非送货单是 null（键不省略）。 */
   dropoffSuburb: string | null;
   dropoffCity: string | null;
@@ -70,6 +72,7 @@ const ROWS: Array<{
     distanceKm: 8,
     pickupToDropoffKm: null,
     isDelivery: false,
+    categoryId: "gardening",
     dropoffSuburb: null,
     dropoffCity: null,
     opensAt: null,
@@ -87,6 +90,7 @@ const ROWS: Array<{
     distanceKm: null,
     pickupToDropoffKm: null,
     isDelivery: false,
+    categoryId: "house-cleaning",
     dropoffSuburb: null,
     dropoffCity: null,
     opensAt: null,
@@ -108,6 +112,7 @@ const ROWS: Array<{
     distanceKm: null,
     pickupToDropoffKm: null,
     isDelivery: false,
+    categoryId: "painting",
     dropoffSuburb: null,
     dropoffCity: null,
     opensAt: null,

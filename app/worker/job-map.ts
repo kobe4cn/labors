@@ -178,9 +178,13 @@ export interface AreaRow {
   addressCity: string | null;
 }
 
-/** 组的区域文案（「suburb, city」，拼法同卡片第二行；取组内第一行的区域）。 */
-function areaText(group: SuburbGroup<AreaRow>): string {
-  const first = group.rows[0];
+/**
+ * 区域文案（「suburb, city」，拼法同卡片第二行；取第一行的区域）。
+ * #2724 起导出：地图标注的 aria-label（category-group.ts）与聚合点
+ * 标题（clusterHeading）共用同一拼法。
+ */
+export function areaText(rows: readonly AreaRow[]): string {
+  const first = rows[0];
   if (first === undefined) {
     return "";
   }
@@ -207,5 +211,5 @@ export function clusterHeading(
     .split("{count}")
     .join(String(count))
     .split("{area}")
-    .join(areaText(group));
+    .join(areaText(group.rows));
 }

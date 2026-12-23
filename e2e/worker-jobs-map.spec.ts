@@ -116,6 +116,8 @@ interface Copy {
   attributionPrefix: string;
   penroseCluster: string;
   ellerslieCluster: string;
+  penroseMarker: string;
+  ellerslieMarker: string;
   close: string;
   unplaced: RegExp;
 }
@@ -135,8 +137,12 @@ const COPY: Record<"en" | "zh-CN", Copy> = {
     radius: (km) => `${km} km`,
     attribution: "CC BY 4.0",
     attributionPrefix: "© Toitū Te Whenua LINZ",
+    // cluster* 是弹出框标题（clusterHeading，不带大类名）；marker* 是
+    // 地图标注的 aria-label（#2724：后面接大类名）。
     penroseCluster: "2 jobs in Penrose, Auckland",
     ellerslieCluster: "1 job in Ellerslie, Auckland",
+    penroseMarker: "2 jobs in Penrose, Auckland: Repair & install",
+    ellerslieMarker: "1 job in Ellerslie, Auckland: Repair & install",
     close: "Close",
     unplaced: /^\d+ jobs can't be placed on the map — see the list$/,
   },
@@ -156,6 +162,8 @@ const COPY: Record<"en" | "zh-CN", Copy> = {
     attributionPrefix: "© Toitū Te Whenua LINZ",
     penroseCluster: "Penrose, Auckland 有 2 张单",
     ellerslieCluster: "Ellerslie, Auckland 有 1 张单",
+    penroseMarker: "Penrose, Auckland 有 2 张单：维修安装",
+    ellerslieMarker: "Ellerslie, Auckland 有 1 张单：维修安装",
     close: "关闭",
     unplaced: /^\d+ 张单的区域没法标在地图上，请在列表里查看$/,
   },
@@ -281,22 +289,26 @@ async function walkMapView(
     radius,
   ]);
 
-  // 2. 聚合点：Penrose 两张单聚成「2」，Ellerslie 一张「1」。
+  // 2. 聚合点（#2724）：Penrose 两张单（general-repair）聚成单类标注、
+  // 右上角数量角标「2」；Ellerslie 一张单没有数字，只显示大类图标。
   const penroseCluster = frame.getByRole("img", {
-    name: copy.penroseCluster,
+    name: copy.penroseMarker,
     exact: true,
   });
   const ellerslieCluster = frame.getByRole("img", {
-    name: copy.ellerslieCluster,
+    name: copy.ellerslieMarker,
     exact: true,
   });
   await expect(penroseCluster).toHaveCount(1);
-  await expect(penroseCluster).toHaveText("2");
+  await expect(penroseCluster.locator(".jm-badge")).toHaveText("2");
+  await expect(penroseCluster.locator(".jm-pin")).toHaveCount(1);
   await expect(ellerslieCluster).toHaveCount(1);
-  await expect(ellerslieCluster).toHaveText("1");
-  // 两个聚合点在截图里都要看得到数字：按半径圈定的缩放下 Penrose 和
-  // Ellerslie 的图钉几乎叠在一起，像用户一样点地图左下角「+」放大到分开
-  // （中心点在两者之间，放大后都还在视野里），外框不能重叠。
+  // 单类 1 单不显示数字：先断言图标元素存在，再断言没有角标。
+  await expect(ellerslieCluster.locator(".jm-pin")).toHaveCount(1);
+  await expect(ellerslieCluster.locator(".jm-badge")).toHaveCount(0);
+  // 两个聚合点在截图里都要看得到类型标识：按半径圈定的缩放下 Penrose
+  // 和 Ellerslie 的图钉几乎叠在一起，像用户一样点地图左下角「+」放大到
+  // 分开（中心点在两者之间，放大后都还在视野里），外框不能重叠。
   const zoomIn = frame.locator(".leaflet-control-zoom-in");
   let view = await waitForMapIdle(frame);
   for (

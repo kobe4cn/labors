@@ -51,6 +51,7 @@ function maplibreWorkerBlobUrl(): string {
 import type { LatLng } from "../core/distance";
 import { t, type Lang } from "../i18n";
 import type { DistanceBasis } from "./current-location-distance";
+import { MARKER_SIZE_PX, markerHtml } from "./category-group";
 import {
   basemapStyleUrl,
   basemapTileUrl,
@@ -72,13 +73,6 @@ const POPUP_MAX_WIDTH = 300;
  * 默认 50px 太窄）；加上弹出框内边距在 390px 视口下仍不超出屏幕。
  */
 const POPUP_MIN_WIDTH = 260;
-/** 聚合点徽章的尺寸（px）：圆形，中心对准 pickupCenter。 */
-const CLUSTER_SIZE = 40;
-
-/** 聚合点徽章样式：语义 token（bg-primary / text-on-primary），不用裸 hex。 */
-const CLUSTER_BADGE_CLASS =
-  "flex h-10 w-10 items-center justify-center rounded-full bg-primary text-sm font-semibold text-on-primary";
-
 /** 半径按钮的样式（写法同列表页切换条：选中态高亮，触控高度不小于 44px）。 */
 function radiusClass(selected: boolean): string {
   return `inline-flex min-h-11 items-center rounded-control border px-4 text-sm font-medium ${
@@ -88,30 +82,23 @@ function radiusClass(selected: boolean): string {
   }`;
 }
 
-/** 属性值进 HTML 字符串前转义（区域名来自 Job 地址，不能信任）。 */
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
-/** 聚合点图标（divIcon，不用 Leaflet 默认图钉图片——打包后路径会失效）。 */
+/**
+ * 聚合点图标（divIcon，不用 Leaflet 默认图钉图片——打包后路径会失效）。
+ * HTML 由纯函数生成（#2724）：按 Category 大类着色、加图标与数量角标，
+ * aria-label 与 data-category-group 一并拼在根元素上——本文件不再自己
+ * 拼 HTML；边长用 MARKER_SIZE_PX（≥44px 触控区，#2724 验收）。
+ */
 function clusterIcon(
   group: SuburbGroup<OpenJobRow>,
   lang: Lang,
 ): L.DivIcon {
   return L.divIcon({
-    html: `<span class="${CLUSTER_BADGE_CLASS}" role="img" aria-label="${escapeHtml(
-      clusterHeading(group, lang),
-    )}">${group.rows.length}</span>`,
+    html: markerHtml(group.rows, (key) => t(lang, key)).html,
     // 覆盖 Leaflet 默认的 leaflet-div-icon（白底描边的小方块）。
     className: "job-map-cluster-icon",
-    iconSize: [CLUSTER_SIZE, CLUSTER_SIZE],
-    // 徽章中心对准 pickupCenter（图钉坐标就是 suburb 中心点）。
-    iconAnchor: [CLUSTER_SIZE / 2, CLUSTER_SIZE / 2],
+    iconSize: [MARKER_SIZE_PX, MARKER_SIZE_PX],
+    // 标注中心对准 pickupCenter（图钉坐标就是 suburb 中心点）。
+    iconAnchor: [MARKER_SIZE_PX / 2, MARKER_SIZE_PX / 2],
   });
 }
 

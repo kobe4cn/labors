@@ -51,6 +51,18 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.jobs.map.clusterLabel": "{area} 有 {count} 张单",
   // 中文没有单复数，与 clusterLabel 同文案；英文版用单数（见 en/worker.ts）。
   "worker.jobs.map.clusterLabelOne": "{area} 有 {count} 张单",
+  // 地图标注按 Category 大类着色（#2724），键与 en/worker.ts 一一对应；
+  // 大类名称照父票表格。markerLabel 是标注的可读文案（aria-label），
+  // {groups} 填大类名列表，用顿号连接（groupSeparator）。
+  "worker.jobs.map.groupSeparator": "、",
+  "worker.jobs.map.group.movingDelivery": "运输搬运",
+  "worker.jobs.map.group.cleaning": "清洁",
+  "worker.jobs.map.group.outdoor": "户外园艺",
+  "worker.jobs.map.group.repairInstall": "维修安装",
+  "worker.jobs.map.group.licensedTrades": "持证工种",
+  "worker.jobs.map.group.other": "其他",
+  "worker.jobs.map.markerLabel": "{area} 有 {count} 张单：{groups}",
+  "worker.jobs.map.markerLabelOne": "{area} 有 {count} 张单：{groups}",
   "worker.jobs.map.closeCards": "关闭",
   "worker.jobs.map.loading": "地图加载中…",
   "worker.jobs.map.unplaced": "{count} 张单的区域没法标在地图上，请在列表里查看",
