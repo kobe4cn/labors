@@ -53,4 +53,16 @@ export default {
   "operator.workers.detail.action.ban": "Ban",
   "operator.workers.detail.action.unban": "Unban",
   "operator.workers.detail.empty": "No ban history.",
+  // Read-only identity verification section (#2649, 15b/15; #2683 merged in).
+  // Legal name and ID number are not shown on this page (decided
+  // 2026-12-23, ADR 0021). The status and document type values reuse the
+  // existing identity.status.* / identity.documentType.* keys; the photo
+  // captions and alt texts reuse identity.review.*.
+  "operator.workers.detail.identity.title": "Identity verification",
+  "operator.workers.detail.identity.documentType": "Document type",
+  "operator.workers.detail.identity.expiresOn": "Expiry date",
+  "operator.workers.detail.identity.reviewedAt": "Last reviewed",
+  "operator.workers.detail.identity.notReviewed": "Not reviewed yet",
+  "operator.workers.detail.identity.rejectReason": "Latest rejection reason",
+  "operator.workers.detail.identity.idPhotoDeleted": "ID photo deleted",
 };

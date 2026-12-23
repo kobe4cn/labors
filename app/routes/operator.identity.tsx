@@ -32,7 +32,6 @@ import {
   MAX_IDENTITY_TEXT_LENGTH,
   rejectIdentityVerification,
 } from "../core/identity-review";
-import type { IdentityDocumentType } from "../core/identity-verification";
 import {
   getServerIdentityVerificationStore,
   getServerNotifier,
@@ -50,19 +49,11 @@ import { loadUserNames } from "../operator/user-names";
 import { Button } from "../ui/button";
 import { Card, CardHeader, CardTitle } from "../ui/card";
 import { EmptyState } from "../ui/empty-state";
+import { IDENTITY_DOCUMENT_TYPE_KEY } from "../ui/identity-status";
 import { Field, Input } from "../ui/field";
 import { PageHeader } from "../ui/page-header";
 import { StatusBadge } from "../ui/status-badge";
 import { Camera } from "../ui/icons";
-
-/** 证件类型的字典 key（同 app/routes/worker.identity.tsx 的写法）。 */
-const DOCUMENT_TYPE_KEY: Record<
-  IdentityDocumentType,
-  `identity.documentType.${IdentityDocumentType}`
-> = {
-  nz_driver_licence: "identity.documentType.nz_driver_licence",
-  passport: "identity.documentType.passport",
-};
 
 /** loader 下发给组件的行：展示串（Worker 名、类型名、时间）已在服务端拼好。 */
 type IdentityRow = {
@@ -147,7 +138,7 @@ export async function loader({ request }: Route.LoaderArgs) {
     return {
       id: verification.id,
       workerName: workerName(verification.workerId),
-      typeName: t(lang, DOCUMENT_TYPE_KEY[verification.documentType]),
+      typeName: t(lang, IDENTITY_DOCUMENT_TYPE_KEY[verification.documentType]),
       expiresOn: verification.expiresOn,
       expiresOnText: formatDayKey(verification.expiresOn, lang),
       submittedAt: formatDateTime(verification.submittedAt, lang),

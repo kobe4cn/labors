@@ -86,6 +86,13 @@ export default {
   // 区域估算照旧，页面不报错；info Alert（role="status"）挂在按钮下。
   "worker.jobs.currentLocationFailed":
     "Couldn't get your location — distances are still estimated from your home area.",
+  // 位置行（#2626）：可见短文案——左边当前依据（「Current location」）与
+  // 右边小号按钮的可见文字。可访问名称（aria-label）保留完整文案
+  //（上面的 useCurrentLocation / useHomeLocation），sr-only 完整句用
+  // distanceNote*，都不动。
+  "worker.jobs.location.current": "Current location",
+  "worker.jobs.location.useCurrentShort": "Current location",
+  "worker.jobs.location.useHomeShort": "Home address",
   // 工单详情（#235）：「抢单」是全站唯一的 accent 按钮
   "worker.jobDetail.metaTitle": "Job details · Worko",
   "worker.jobDetail.youReceive": "You receive",

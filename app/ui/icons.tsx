@@ -73,6 +73,28 @@ export function MapPinCheck(props: IconProps) {
   );
 }
 
+export function MapPin(props: IconProps) {
+  return (
+    <IconSvg {...props}>
+      <path d="M20 10c0 4.993-5.803 10.366-7.217 11.612a1.207 1.207 0 0 1-1.566 0C9.803 20.366 4 14.993 4 10a8 8 0 0 1 16 0" />
+      <circle cx="12" cy="10" r="3" />
+    </IconSvg>
+  );
+}
+
+export function LocateFixed(props: IconProps) {
+  return (
+    <IconSvg {...props}>
+      <path d="M2 12h3" />
+      <path d="M19 12h3" />
+      <path d="M12 2v3" />
+      <path d="M12 19v3" />
+      <circle cx="12" cy="12" r="6" />
+      <circle cx="12" cy="12" r="2" />
+    </IconSvg>
+  );
+}
+
 export function Camera(props: IconProps) {
   return (
     <IconSvg {...props}>
