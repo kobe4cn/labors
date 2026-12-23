@@ -11141,6 +11141,49 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // Reliability 明细按时间倒序（#2693 票面 Browser check）：现建 Worker
+  // （不动 worker-1 / worker-2 的分数），直插三条不同日期的 Recovery 扣分
+  //（写法照 #1048 用例；表无外键），插入顺序故意打乱成 前 2 天、前 3 天、
+  // 前 1 天。「我的」页明细恰好三行，按元素断言顺序：最近一天在第一行、
+  // 最早一天在最后一行。
+  test("「我的」页 Reliability 明细按事件时间倒序：最新在前（#2693）", async ({
+    browser,
+  }) => {
+    const worker = await repo.createUser({
+      phone: "+64210026931",
+      role: "worker",
+    });
+    const DAY = 24 * 60 * 60 * 1000;
+    const daysAgo = (n: number) => new Date(Date.now() - n * DAY);
+    await pool.query(
+      `insert into warranty_recovery_events (claim_id, worker_id, cause, source, at)
+       values ('e2e-2693-b', $1, 'timedOut', 'guarantee', $2),
+              ('e2e-2693-a', $1, 'refused', 'guarantee', $3),
+              ('e2e-2693-c', $1, 'timedOut', 'guarantee', $4)`,
+      [worker.id, daysAgo(2), daysAgo(3), daysAgo(1)],
+    );
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    try {
+      await login(page, "+64210026931", "/worker/me");
+      const rows = page
+        .getByRole("heading", { level: 2, name: "Reliability", exact: true })
+        .locator("..")
+        .locator("li");
+      const day = (n: number) => formatDayKey(localDayKey(daysAgo(n)), "en");
+      await expect(rows).toHaveText([
+        `Warranty repair timed out · ${day(1)} · −10`,
+        `Warranty repair timed out · ${day(2)} · −10`,
+        `Warranty repair refused · ${day(3)} · −20`,
+      ]);
+    } finally {
+      await context.close();
+    }
+  });
+
   // 开始后放弃通知 Requester（#1825 浏览器验收沉淀，真实触发）：夹具发一张
   // Time Window 3 秒后就开的单，由现建 Worker 抢（理由同免责退出用例：
   // withdrawn Assignment 会进 Worker 的列表、不共用 worker-1，也避开
