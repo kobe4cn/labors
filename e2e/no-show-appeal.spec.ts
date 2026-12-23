@@ -107,3 +107,106 @@ test("No-show 申诉：Worker 详情页提交 → 「申诉处理中」→ Opera
   );
   expect(resolved?.noShowVerdict).toBe("noShowUpheld");
 });
+
+/**
+ * 现建 Worker 抢单并判 No-show（同上一个用例的造数），返回 Assignment id。
+ * 每个用例用自己的号码：发码 60 秒限频按账号算。
+ */
+async function judgedNoShow(phone: string, title: string): Promise<string> {
+  const job = await publishE2eJob("requester-1", title);
+  const grabber = await repo.createUser({ phone, role: "worker" });
+  const assignment = await grab(grabber.id, job.id);
+  const moved = await pool.query(
+    "update jobs set time_window_start = now() - interval '2 hours', time_window_end = now() + interval '3 hours' where id = $1",
+    [job.id],
+  );
+  expect(moved.rowCount).toBe(1);
+  await noShowRule({ repo, notifier: new FakeNotifier() })(new Date());
+  const judged = await repo.getAssignment(assignment.id);
+  expect(judged?.noShowAt).toBeInstanceOf(Date);
+  return assignment.id;
+}
+
+/** 把判定时间回拨到 7 天零 1 分钟前：申诉期刚过（#2671）。 */
+async function closeAppealWindow(assignmentId: string): Promise<void> {
+  const moved = await pool.query(
+    "update assignments set no_show_at = now() - interval '7 days 1 minute' where id = $1",
+    [assignmentId],
+  );
+  expect(moved.rowCount).toBe(1);
+}
+
+async function disputeCount(assignmentId: string): Promise<number> {
+  const result = await pool.query<{ n: string }>(
+    "select count(*) as n from disputes where assignment_id = $1",
+    [assignmentId],
+  );
+  return Number(result.rows[0]?.n);
+}
+
+const WINDOW_CLOSED_TEXT =
+  "The No-show appeal window has closed (appeals must be made within 7 days).";
+
+test("No-show 申诉期限：判定 7 天后详情页不显示申诉表单、改显「申诉期已过」，直接 POST 申诉回 409 不写记录（#2671）", async ({
+  page,
+}) => {
+  const assignmentId = await judgedNoShow(
+    "+64210026711",
+    "E2E no-show appeal expired job",
+  );
+  await closeAppealWindow(assignmentId);
+
+  // 1. 详情页：No-show 卡还在，申诉表单和按钮都没有，显示说明行。
+  await login(page, "+64210026711", `/worker/assignments/${assignmentId}`);
+  await expect(noShowCardHeading(page)).toHaveCount(1);
+  await expect(page.getByText(WINDOW_CLOSED_TEXT, { exact: true })).toBeVisible();
+  await expect(
+    page.getByLabel("Explain why the No-show mark is wrong (required)"),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "Appeal (I was actually there)" }),
+  ).toHaveCount(0);
+
+  // 2. 绕过页面直接 POST 申诉：409 + 表单错误键 appealWindowClosed，不是
+  //    500；不写任何 Dispute 记录。
+  const response = await page.evaluate(async () => {
+    const fd = new FormData();
+    fd.set("intent", "raiseNoShowAppeal");
+    fd.set("noShowAppealStatement", "I was there on time.");
+    const r = await fetch(`${location.pathname}.data`, {
+      method: "POST",
+      body: fd,
+    });
+    return { status: r.status, body: await r.text() };
+  });
+  expect(response.status).toBe(409);
+  expect(response.body).toContain("appealWindowClosed");
+  expect(await disputeCount(assignmentId)).toBe(0);
+});
+
+test("No-show 申诉期限：页面打开时还在期限内、提交前过期，提交后表单换成「申诉期已过」，不写记录（#2671）", async ({
+  page,
+}) => {
+  const assignmentId = await judgedNoShow(
+    "+64210026712",
+    "E2E no-show appeal stale page job",
+  );
+
+  // 1. 期限内打开：表单在（同 #2622）。
+  await login(page, "+64210026712", `/worker/assignments/${assignmentId}`);
+  const statement = page.getByLabel(
+    "Explain why the No-show mark is wrong (required)",
+  );
+  await expect(statement).toBeVisible();
+  await expect(page.getByText(WINDOW_CLOSED_TEXT, { exact: true })).toHaveCount(0);
+
+  // 2. 页面停留期间期限关上，再提交：Core 拒绝，页面重新加载后表单消失、
+  //    显示说明行；没有 Dispute 记录，也没有「申诉处理中」。
+  await closeAppealWindow(assignmentId);
+  await statement.fill("I arrived at 8:55 am but check-in kept failing.");
+  await page.getByRole("button", { name: "Appeal (I was actually there)" }).click();
+  await expect(page.getByText(WINDOW_CLOSED_TEXT, { exact: true })).toBeVisible();
+  await expect(statement).toHaveCount(0);
+  await expect(page.getByText("Appeal under review", { exact: true })).toHaveCount(0);
+  expect(await disputeCount(assignmentId)).toBe(0);
+});
