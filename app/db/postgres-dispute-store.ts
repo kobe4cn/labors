@@ -3,6 +3,7 @@ import {
   asc,
   desc,
   eq,
+  inArray,
   isNotNull,
   isNull,
   lte,
@@ -608,6 +609,28 @@ export class PostgresDisputeStore implements DisputeStore {
       });
       return recordFromRow(rows[0]);
     });
+  }
+
+  async overturnedNoShowAssignmentIds(
+    ids: readonly string[],
+  ): Promise<Set<string>> {
+    // 含 NUL 等形状不合法的 id 会让 PG 抛错：先过滤，滤完为空不查库
+    //（调用方按 Worker 的 No-show 行收集 id，没有行时零查库）
+    const plausible = ids.filter((id) => isPlausibleId(id));
+    if (plausible.length === 0) return new Set<string>();
+    // 按 id 列表一次查出（审计表没有 worker_id，不按 Worker 扫全表）；
+    // 同一 Assignment 至多一条事件（resolveNoShowAppeal 只在没裁过时
+    // 写入），误判成立才计入
+    const rows = await this.db
+      .select({ assignmentId: schema.noShowVerdictEvents.assignmentId })
+      .from(schema.noShowVerdictEvents)
+      .where(
+        and(
+          inArray(schema.noShowVerdictEvents.assignmentId, [...plausible]),
+          eq(schema.noShowVerdictEvents.verdictKind, "noShowOverturned"),
+        ),
+      );
+    return new Set(rows.map((row) => row.assignmentId));
   }
 
   async lossEventsForWorker(workerId: string): Promise<DisputeLossEvent[]> {

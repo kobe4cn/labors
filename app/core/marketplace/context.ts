@@ -31,15 +31,18 @@ export interface MarketplaceDeps {
   dueRules?: Array<(now: Date) => Promise<void>>;
   /**
    * Dispute 记录的读取（#587）：rateAssignment 判断 disputed 的单是否
-   * 结案要读它；getReliability 读该 Worker 的败诉事件（#897）；
-   * autoDisputeDue 用 listReworkExpiring 一次查出 Rework 到期的候选
-   *（#2396）。可选——缺省兜底成「永远查不到记录、没有败诉事件、没有
-   * Rework 到期的候选」，disputed 的单一律视为未结案、不可评
-   *（fail-closed，口径同 #576 getJobContact：缺依赖就拒绝，不跳过
-   * 检查；accepted 的单不读它，不受影响）。生产由
+   * 结案要读它；getReliability 读该 Worker 的败诉事件（#897）与误判
+   * 成立的 No-show 撤销集合（#2692）；autoDisputeDue 用
+   * listReworkExpiring 一次查出 Rework 到期的候选（#2396）。
+   * overturnedNoShowAssignmentIds 可缺（Partial）——缺省按「没有撤销」
+   * 处理（#2692 前的既有行为），旧桩不用跟着改。可选——缺省兜底成
+   * 「永远查不到记录、没有败诉事件、没有 Rework 到期的候选」，disputed
+   * 的单一律视为未结案、不可评（fail-closed，口径同 #576 getJobContact：
+   * 缺依赖就拒绝，不跳过检查；accepted 的单不读它，不受影响）。生产由
    * marketplace.server.ts 传 Postgres 适配器。
    */
-  disputes?: Pick<DisputeStore, "get" | "lossEventsForWorker" | "listReworkExpiring">;
+  disputes?: Pick<DisputeStore, "get" | "lossEventsForWorker" | "listReworkExpiring"> &
+    Partial<Pick<DisputeStore, "overturnedNoShowAssignmentIds">>;
   /**
    * Recovery 事件的读取（#1047）：getReliability 与 grab 的 Reliability
    * 拦截读该 Worker 拒绝返修 / 返修超时的事件。可选——缺省兜底成
@@ -62,8 +65,9 @@ export interface MarketplaceContext {
   readonly sms: SmsSender;
   readonly photos: PhotoStore;
   readonly dueRules: ReadonlyArray<(now: Date) => Promise<void>>;
-  /** 见 MarketplaceDeps.disputes（#587、#897）：必填，缺省已在组装时兜底。 */
-  readonly disputes: Pick<DisputeStore, "get" | "lossEventsForWorker" | "listReworkExpiring">;
+  /** 见 MarketplaceDeps.disputes（#587、#897、#2692）：必填，缺省已在组装时兜底。 */
+  readonly disputes: Pick<DisputeStore, "get" | "lossEventsForWorker" | "listReworkExpiring"> &
+    Partial<Pick<DisputeStore, "overturnedNoShowAssignmentIds">>;
   /** 见 MarketplaceDeps.recoveries（#1047）：必填，缺省已在组装时兜底。 */
   readonly recoveries: Pick<WarrantyClaimStore, "recoveryEventsForWorker">;
 }
@@ -90,6 +94,9 @@ export function createMarketplaceContext(
         // #2396：没注入时按「没有 Rework 到期的候选」处理，自动退回
         // 空转（不抛错），已有的行为不变。
         listReworkExpiring: async () => [],
+        // #2692：没注入时按「没有误判成立的 No-show」处理，扣分与计数
+        // 照旧（#2692 前的行为）。
+        overturnedNoShowAssignmentIds: async () => new Set<string>(),
       },
     recoveries:
       deps.recoveries ?? {
