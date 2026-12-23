@@ -43,7 +43,7 @@ import { isWorkerProfileComplete } from "../worker/profile-completeness";
 import { WorkerBanNotice } from "../worker/ban-notice";
 import { WorkerIdentityNotice } from "../worker/identity-notice";
 import { parseJobSort, sortOpenJobs } from "../worker/open-job-sort";
-import { jobsHref, parseJobView } from "../worker/job-view";
+import { parseJobView } from "../worker/job-view";
 import { JobMapFrame } from "../worker/job-map-frame";
 import { readBasemapKey } from "../worker/basemap-config.server";
 import { applyCurrentLocation } from "../worker/current-location-distance";
@@ -59,6 +59,8 @@ import type { LatLng } from "../core/distance";
 import { requestLocation } from "../worker/request-location";
 import { useJobListLive } from "../worker/use-job-list-live";
 import { JobsLocationRow } from "../worker/jobs-location-row";
+import { JobsViewToggle } from "../worker/jobs-view-toggle";
+import { JobsSortSelect } from "../worker/jobs-sort-select";
 import { Alert } from "../ui/alert";
 import { Briefcase } from "../ui/icons";
 import { EmptyState } from "../ui/empty-state";
@@ -245,12 +247,6 @@ export async function loader({ request }: Route.LoaderArgs) {
 export function meta({ loaderData }: Route.MetaArgs) {
   return [{ title: t(loaderData.lang, "worker.jobs.metaTitle") }];
 }
-
-/** 排序切换的两个选项（#1829）与视图切换的两个选项（#2574）：href 由
- * jobsHref 按另一项的当前值拼，默认值不写进 URL（避免两个等价 URL）；
- * 当前项的判断见下面的切换条。 */
-const SORT_OPTIONS = ["start", "distance"] as const;
-const VIEW_OPTIONS = ["list", "map"] as const;
 
 // 地图视图本体（#2575，ADR 0020）：Leaflet 在模块顶层访问 window，SSR
 // 时不能求值——只在挂载后渲染，经 lazy 的动态 import 按需拉进来（动态
@@ -472,52 +468,16 @@ export default function WorkerJobsPage() {
           onUseHome={handleUseHomeLocation}
         />
       )}
-      {/* 排序切换（#1829）：纯 GET 导航（链接换 ?sort=），当前项高亮 +
-          aria-current，写法同 operator.jobs 的筛选条；空列表也渲染
-          （#2599 review）。切到默认项回不带参数的地址，避免两个等价
-          URL。 */}
-      <nav
-        aria-label={t(lang, "worker.jobs.sort.label")}
-        className="flex flex-wrap gap-2"
-      >
-        {SORT_OPTIONS.map((option) => (
-          <Link
-            key={option}
-            to={jobsHref({ sort: option, view })}
-            aria-current={sort === option ? "page" : undefined}
-            className={toggleClass(sort === option)}
-          >
-            {t(lang, `worker.jobs.sort.${option}`)}
-          </Link>
-        ))}
-      </nav>
-      {/* 列表 / 地图切换（#2574）：写法同上面的排序条，切视图保留当前
-          sort。地图视图没配底图 key 时，这里的「列表」就是切回去的链接。 */}
-      <nav
-        aria-label={t(lang, "worker.jobs.view.label")}
-        className="flex flex-wrap gap-2"
-      >
-        {VIEW_OPTIONS.map((option) => (
-          <Link
-            key={option}
-            to={jobsHref({ sort, view: option })}
-            aria-current={view === option ? "page" : undefined}
-            className={toggleClass(view === option)}
-          >
-            {t(lang, `worker.jobs.view.${option}`)}
-          </Link>
-        ))}
-      </nav>
+      {/* 工具行（#2621 拆 2/4）：左边「列表 / 地图」分段切换（#2574 的
+          切换条），右边排序下拉（#1829 的切换条改下拉，无 JS 可用）。
+          排序和视图仍只记在 URL 参数里，互相保留；空列表也渲染（#2599
+          review）。整行布局、吸顶由 #2621 下一张子票做，这里只把两个
+          控件放到一行两端。 */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <JobsViewToggle lang={lang} sort={sort} view={view} />
+        <JobsSortSelect lang={lang} sort={sort} view={view} />
+      </div>
       {body}
     </div>
   );
-}
-
-/** 切换条（排序、视图）的链接样式：当前项高亮。 */
-function toggleClass(current: boolean): string {
-  return `inline-flex min-h-11 items-center rounded-control border px-4 text-sm font-medium ${
-    current
-      ? "border-primary bg-info-soft text-primary"
-      : "border-border text-muted-foreground hover:text-foreground"
-  }`;
 }

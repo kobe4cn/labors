@@ -33,10 +33,11 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // 对应；区域串是数据（suburb、城市名），不翻译。
   "worker.jobs.pickupArea": "取货：{area}",
   "worker.jobs.dropoffArea": "送达：{area}",
-  // 列表的排序切换（#1829），键与 en/worker.ts 一一对应。
-  "worker.jobs.sort.label": "排序",
-  "worker.jobs.sort.start": "按开始时间",
-  "worker.jobs.sort.distance": "按距离",
+  // 列表的排序下拉（#1829 改下拉，#2621 拆 2/4），键与 en/worker.ts 一一
+  // 对应。原文案「按开始时间」前面再加「排序：」读着别扭，用精简键。
+  "worker.jobs.sort.compactLabel": "排序",
+  "worker.jobs.sort.option.start": "开始时间",
+  "worker.jobs.sort.option.distance": "距离",
   // 列表 / 地图视图切换与地图视图（#2574），键与 en/worker.ts 一一对应。
   "worker.jobs.view.label": "视图",
   "worker.jobs.view.list": "列表",

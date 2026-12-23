@@ -31,6 +31,7 @@ import { t, type Lang } from "../app/i18n";
 import { formatDistanceKm } from "../app/i18n/distance-format";
 import { repo } from "./support/db";
 import { cancelE2eJob, publishE2eJob } from "./support/flow";
+import { chooseJobSort } from "./support/job-toolbar";
 import {
   assertNoCoordinateLeak,
   collectRequests,
@@ -88,8 +89,6 @@ function expected(lang: Lang) {
   return {
     nav: new RegExp(t(lang, "common.devUi.shells.workerNavLabel")),
     jobsItem: new RegExp(`^${t(lang, "common.nav.worker.jobs")}$`),
-    sortDistance: t(lang, "worker.jobs.sort.distance"),
-    sortStart: t(lang, "worker.jobs.sort.start"),
     noteHome: t(lang, "worker.jobs.distanceNote")
       .split("{area}")
       .join("Ōtāhuhu, Auckland"),
@@ -233,10 +232,8 @@ for (const device of DEVICES) {
         await expect(mwDistance(page)).toHaveText(text.homeMw);
         await expect.poll(() => geoCalls(page)).toBe(0);
 
-        // 切「按距离」：常驻口径下 Ōtāhuhu 单在前。
-        await page
-          .getByRole("link", { name: text.sortDistance, exact: true })
-          .click();
+        // 切「距离」：常驻口径下 Ōtāhuhu 单在前。
+        await chooseJobSort(page, lang, "distance");
         await expect(page).toHaveURL(/\/worker\/jobs\?sort=distance$/);
         await expect.poll(() => orderGap(page, otaJobId, mwJobId)).toBeLessThan(0);
         await expect.poll(() => geoCalls(page)).toBe(0);
@@ -276,17 +273,15 @@ for (const device of DEVICES) {
         await expect.poll(() => geoCalls(page)).toBe(1);
 
         // 切排序（按开始时间 → 按距离）：仍按当前位置，不再请求定位。
-        await page
-          .getByRole("link", { name: text.sortStart, exact: true })
-          .click();
-        await expect(page).toHaveURL(/\/worker\/jobs$/);
+        await chooseJobSort(page, lang, "start");
+        // 原生 GET 表单会把默认值也带进 URL（?sort=start），行为固定在
+        // 测试里（#2627）。
+        await expect(page).toHaveURL(/\/worker\/jobs\?sort=start$/);
         await expect(note).toHaveText(text.noteCurrent);
         await expect(mwDistance(page)).toHaveText(text.currentMw);
         await expect(otaDistance(page)).toHaveText(text.currentOta);
         await expect.poll(() => geoCalls(page)).toBe(1);
-        await page
-          .getByRole("link", { name: text.sortDistance, exact: true })
-          .click();
+        await chooseJobSort(page, lang, "distance");
         await expect(page).toHaveURL(/\/worker\/jobs\?sort=distance$/);
         await expect(note).toHaveText(text.noteCurrent);
         await expect.poll(() => orderGap(page, mwJobId, otaJobId)).toBeLessThan(0);
