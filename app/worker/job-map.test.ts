@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 import type { LatLng } from "../core/distance";
 import { emptyAndLong, nonStrings } from "../test/malicious-inputs";
 import {
+  basemapStyleUrl,
   basemapTileUrl,
   clusterHeading,
   groupBySuburb,
@@ -15,6 +16,7 @@ import {
   parseRadiusKm,
   RADIUS_OPTIONS,
   radiusBounds,
+  withBasemapKey,
 } from "./job-map";
 
 // nz-suburbs.data.ts 里 Ponsonby / Auckland 的中心点（测试引用真实值，
@@ -189,6 +191,104 @@ describe("basemapTileUrl", () => {
     expect(encoded).toBe(encodeURIComponent(key));
     expect(encoded).not.toContain("&");
     expect(encoded).not.toContain("#");
+  });
+});
+
+// 矢量样式地址（#2635）：MapLibre 按 topographic 样式渲染底图，写法与
+// 瓦片地址一致——key 是浏览器可见的公开 key，必须 URL 编码。
+describe("basemapStyleUrl", () => {
+  it("拼出 LINZ topographic 矢量样式地址，key 放进 api 参数", () => {
+    expect(basemapStyleUrl("k1")).toBe(
+      "https://basemaps.linz.govt.nz/v1/styles/topographic.json?api=k1",
+    );
+  });
+
+  it.each<[string, string]>([
+    ["含 & 的 key", "k1&zoom=1"],
+    ["含 # 的 key", "k1#fragment"],
+    ["含空格与问号的 key", "k1 ?"],
+    ["全角字符的 key", "k１"],
+  ])("%s：URL 编码后不串参数、只有查询串一个 ?", (_label, key) => {
+    const url = basemapStyleUrl(key);
+    // 编码后 key 里的 & # ? 空格都不再是 URL 结构字符：? 只出现一次，
+    // api= 之后到串尾都是编码后的 key。
+    expect(url.split("?")).toHaveLength(2);
+    expect(url.startsWith(
+      "https://basemaps.linz.govt.nz/v1/styles/topographic.json?api=",
+    )).toBe(true);
+    const encoded = url.slice(url.indexOf("api=") + "api=".length);
+    expect(encoded).toBe(encodeURIComponent(key));
+    expect(encoded).not.toContain("&");
+    expect(encoded).not.toContain("#");
+  });
+});
+
+// transformRequest 的补参（#2635）：样式里引用的 basemaps.linz.govt.nz
+// 请求（矢量瓦片、字形、sprite）缺 api 参数时补上，其余 URL 不动。
+describe("withBasemapKey", () => {
+  it("LINZ host 缺 api 参数：追加 URL 编码后的 key", () => {
+    expect(
+      withBasemapKey(
+        "https://basemaps.linz.govt.nz/v1/tiles/topographic/WebMercatorQuad/5/3/7.pbf",
+        "k1",
+      ),
+    ).toBe(
+      "https://basemaps.linz.govt.nz/v1/tiles/topographic/WebMercatorQuad/5/3/7.pbf?api=k1",
+    );
+  });
+
+  it("key 里的 & 等结构字符编码后追加，不串参数", () => {
+    expect(
+      withBasemapKey("https://basemaps.linz.govt.nz/v1/glyphs/{z}/{x}.pbf", "k1&x=2"),
+    ).toBe(
+      "https://basemaps.linz.govt.nz/v1/glyphs/{z}/{x}.pbf?api=k1%26x%3D2",
+    );
+  });
+
+  it("已有 api 参数：原样返回，不重复加", () => {
+    const url = "https://basemaps.linz.govt.nz/v1/styles/topographic.json?api=k1";
+    expect(withBasemapKey(url, "k2")).toBe(url);
+  });
+
+  it("LINZ host 带其他参数：保留原参数、在末尾追加 api", () => {
+    expect(
+      withBasemapKey(
+        "https://basemaps.linz.govt.nz/v1/tiles/topographic/WebMercatorQuad/5/3/7.pbf?a=1",
+        "k1",
+      ),
+    ).toBe(
+      "https://basemaps.linz.govt.nz/v1/tiles/topographic/WebMercatorQuad/5/3/7.pbf?a=1&api=k1",
+    );
+  });
+
+  it("非 LINZ host：原样返回", () => {
+    const url = "https://fonts.example.com/{z}/{x}.pbf";
+    expect(withBasemapKey(url, "k1")).toBe(url);
+  });
+
+  it("解析不了的 URL（相对地址、空串）：原样返回，不抛错", () => {
+    expect(withBasemapKey("tiles/5/3/7.pbf", "k1")).toBe("tiles/5/3/7.pbf");
+    expect(withBasemapKey("", "k1")).toBe("");
+  });
+
+  it("带 fragment：api 插在 # 前面，不落进 fragment", () => {
+    expect(
+      withBasemapKey(
+        "https://basemaps.linz.govt.nz/v1/styles/topographic.json#a",
+        "k1",
+      ),
+    ).toBe("https://basemaps.linz.govt.nz/v1/styles/topographic.json?api=k1#a");
+  });
+
+  it("模板占位符 {} 不被百分号编码", () => {
+    expect(
+      withBasemapKey(
+        "https://basemaps.linz.govt.nz/v1/fonts/{fontstack}/{range}.pbf",
+        "k1",
+      ),
+    ).toBe(
+      "https://basemaps.linz.govt.nz/v1/fonts/{fontstack}/{range}.pbf?api=k1",
+    );
   });
 });
 

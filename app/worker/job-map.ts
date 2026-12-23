@@ -71,15 +71,56 @@ export function mapCenter(
 }
 
 /**
+ * LINZ Basemaps topographic 矢量样式地址（#2635，ADR 0020）：MapLibre 按
+ * 这个样式渲染矢量底图。key 是浏览器可见的公开底图 key（#2573，ADR 0020），
+ * 必须 URL 编码：key 里的 & / # 等字符不能串进查询参数。
+ */
+export function basemapStyleUrl(key: string): string {
+  return `https://basemaps.linz.govt.nz/v1/styles/topographic.json?api=${encodeURIComponent(key)}`;
+}
+
+/**
  * LINZ Basemaps 栅格 XYZ 瓦片地址（WebMercatorQuad，topo-raster 即 NZ Topo50 栅格图）。
- * LINZ 的 topographic 只有矢量瓦片（.pbf），栅格 .png 请求返回 404，所以 Leaflet
- * 栅格图层用 topo-raster（联合 UAT 用真实 key 实测）。
- * key 是浏览器可见的公开底图 key（#2573，ADR 0020），必须 URL 编码：
- * key 里的 & / # 等字符不能串进查询参数。除 {z}/{x}/{y} 与 api 外
- * 不带任何坐标参数（ADR 0020：定位只在浏览器里当视图中心）。
+ * 无 WebGL2 时的栅格兜底（#2635）：topographic 只有矢量瓦片（.pbf），栅格
+ * .png 请求返回 404，栅格图层用 topo-raster（联合 UAT 用真实 key 实测）。
+ * 除 {z}/{x}/{y} 与 api 外不带任何坐标参数（ADR 0020：定位只在浏览器里
+ * 当视图中心）。
  */
 export function basemapTileUrl(key: string): string {
   return `https://basemaps.linz.govt.nz/v1/tiles/topo-raster/WebMercatorQuad/{z}/{x}/{y}.png?api=${encodeURIComponent(key)}`;
+}
+
+/**
+ * 样式引用请求补 api 参数（#2635，transformRequest 用）：样式 JSON 里的
+ * 矢量瓦片、字形、sprite 地址不带 api 参数，LINZ 会拒绝——host 是
+ * basemaps.linz.govt.nz 且没有 api 参数时追加 URL 编码的 key；其他 host、
+ * 已带 api 的、解析不了的 URL（相对地址、空串等）一律原样返回。
+ * 在原始字符串上追加而不是 new URL(...).toString() 重序列化：URL 会把
+ * 路径里的模板占位符 {} 百分号编码（{z} 变 %7Bz%7D），瓦片 / 字形模板
+ * URL 就坏了。
+ */
+export function withBasemapKey(url: string, key: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return url;
+  }
+  if (parsed.host !== "basemaps.linz.govt.nz" || parsed.searchParams.has("api")) {
+    return url;
+  }
+  let separator: string;
+  if (parsed.search === "" || parsed.search === "?") {
+    separator = "?";
+  } else if (parsed.search.endsWith("&")) {
+    separator = "";
+  } else {
+    separator = "&";
+  }
+  // api 是查询参数，有 fragment 时要插在 # 前面。
+  const withoutHash =
+    parsed.hash === "" ? url : url.slice(0, url.length - parsed.hash.length);
+  return `${withoutHash}${separator}api=${encodeURIComponent(key)}${parsed.hash}`;
 }
 
 /** 1° 纬度对应的公里数（球面近似，地图缩放用，不参与距离口径）。 */

@@ -6406,11 +6406,19 @@ test.describe.serial("主链路", () => {
     const originalViewport = page.viewportSize();
     const leafletRequests: string[] = [];
     const onRequest = (request: { url(): string }) => {
-      if (/leaflet|job-map-view/i.test(request.url())) {
+      if (/leaflet|maplibre|job-map-view/i.test(request.url())) {
         leafletRequests.push(request.url());
       }
     };
     page.on("request", onRequest);
+    // 底图矢量样式 / 瓦片、桥接插件的加载全程不许抛未捕获错误（#2635：
+    // style 请求被挡退回栅格，页面不报错、不崩）。页面里其他模块本来的
+    // 未捕获错误也会被一起抓出来。
+    const pageErrors: string[] = [];
+    const onPageError = (error: Error) => {
+      pageErrors.push(error.message);
+    };
+    page.on("pageerror", onPageError);
     // 底图瓦片（LINZ）一律挡掉：假 key 拿不到瓦片，也不依赖外网。
     const blockTiles = (route: { abort(): Promise<void> }) => route.abort();
     await page.route("https://basemaps.linz.govt.nz/**", blockTiles);
@@ -6447,9 +6455,9 @@ test.describe.serial("主链路", () => {
 
       // 切到地图后才加载 Leaflet，容器与署名出现。
       await expect(frame.locator(".leaflet-container")).toBeVisible();
-      // 生产构建里 Leaflet 打进懒加载的 job-map-view-*.js / .css（chunk
-      // 名不含 leaflet），dev 下是 node_modules/.vite/deps/leaflet.js——
-      // 两种都算「切到地图后才加载」。
+      // 生产构建里 Leaflet 与 maplibre 打进懒加载的 job-map-view-*.js /
+      // .css（chunk 名不含 leaflet），dev 下是 node_modules/.vite/deps/
+      // 里的模块——两种都算「切到地图后才加载」。
       expect(leafletRequests.length).toBeGreaterThan(0);
       await expect(page.getByTestId("job-map-attribution")).toContainText(
         "CC BY 4.0",
@@ -6528,24 +6536,15 @@ test.describe.serial("主链路", () => {
       // 半径按钮：点 10 km / 50 km 各自变成选中态。弹出框开着时切半径
       // 先关掉弹出框（#2575 review：fitBounds 改了缩放，开着的弹出框顶部
       // 会滑到画布上沿外被裁掉）——进循环前弹出框是开着的。
-      // 缩放级别读当前瓦片层瓦片地址里的 z；瓦片请求虽被挡掉，img 的
-      // src 仍在。当前层是 z-index 最大的那层（Leaflet 把它设成图层
-      // maxZoom，其余层更低）——不写死数值，图层 maxZoom 调整不影响。
-      const tileZoom = () =>
-        frame.locator(".leaflet-tile-container").evaluateAll((levels) => {
-          const zIndexOf = (level: Element) =>
-            Number((level as HTMLElement).style.zIndex || "-1");
-          const current = levels.reduce<Element | undefined>(
-            (top, level) =>
-              top === undefined || zIndexOf(level) > zIndexOf(top)
-                ? level
-                : top,
-            undefined,
-          );
-          const src = current?.querySelector("img")?.getAttribute("src") ?? "";
-          const match = /WebMercatorQuad\/(\d+)\//.exec(src);
-          return match === null ? null : Number(match[1]);
-        });
+      // 缩放级别读地图容器的 data-zoom（zoomend 时由视图更新）：矢量底图
+      // 没有 .leaflet-tile-container img 可读，栅格兜底也统一走这个
+      // （#2632 decided）。不写死数值。
+      const tileZoom = async (): Promise<number | null> => {
+        const raw = await frame
+          .locator('[data-testid="job-map-canvas"]')
+          .getAttribute("data-zoom");
+        return raw !== null && /^\d+(\.\d+)?$/.test(raw) ? Number(raw) : null;
+      };
       // 等缩放动画停下再读：Leaflet 动画期间给 map pane 挂
       // .leaflet-zoom-anim、结束时摘掉；读到的值收窄成 number。
       const zoomAnim = frame.locator(".leaflet-zoom-anim");
@@ -6621,9 +6620,9 @@ test.describe.serial("主链路", () => {
         timeout: 10_000,
       });
       // 刷新后各 effect 已跑完。被 fitBounds 拉回时缩放动画要等下一帧才
-      // 开始、结束后才反映到瓦片层：所以先等动画状态结束，再在动画没在
-      // 跑的前提下连续读两次缩放级别都等于放大后的值，不让第一次读到
-      // 旧值就假通过。
+      // 开始、结束后才镜像到 data-zoom：所以先等动画状态结束，再在动画
+      // 没在跑的前提下连续读两次缩放级别都等于放大后的值，不让第一次
+      // 读到旧值就假通过。
       await page.waitForLoadState("networkidle");
       await expect(async () => {
         await expect(zoomAnim).toHaveCount(0, { timeout: 0 });
@@ -6643,8 +6642,12 @@ test.describe.serial("主链路", () => {
       await expect(
         page.getByRole("button", { name: "Grab this job" }),
       ).toBeVisible();
+      // 底图走完整个生命周期（含进详情时的地图卸载）没有未捕获错误：
+      // 矢量样式被挡、退回栅格、栅格瓦片也被挡，都只走兜底不抛错。
+      expect(pageErrors).toEqual([]);
     } finally {
       page.off("request", onRequest);
+      page.off("pageerror", onPageError);
       await page.unroute("https://basemaps.linz.govt.nz/**", blockTiles);
       if (originalViewport !== null) {
         await page.setViewportSize(originalViewport);

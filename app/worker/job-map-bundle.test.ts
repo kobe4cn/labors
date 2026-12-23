@@ -1,10 +1,13 @@
 // 架构守卫（#2575，ADR 0020）：Leaflet 只在地图视图按需加载。Leaflet 在
 // 模块顶层访问 window，SSR 不能求值它；被静态 import 进任何路由模块，
-// 它就会进主 bundle（体积 + SSR 崩溃双输）。约定是：
+// 它就会进主 bundle（体积 + SSR 崩溃双输）。#2635 起把 maplibre-gl 与
+// @maplibre/maplibre-gl-leaflet 也纳进来管——同样在模块顶层访问 window。
+// 约定是：
 // - 全仓库只有 app/worker/job-map-view.tsx 直接 import "leaflet" 与
-//   "leaflet/dist/leaflet.css"（CSS 跟着 lazy chunk 走，不进 app.css）；
+//   "leaflet/dist/leaflet.css"（以及 maplibre 的核心 CSS 与桥接插件，
+//   CSS 跟着 lazy chunk 走，不进 app.css）；
 // - 所有 app/routes/* 模块与 app/root.tsx 的静态 import 图都到不了
-//   leaflet（也到不了 job-map-view.tsx）；
+//   leaflet / maplibre（也到不了 job-map-view.tsx）；
 // - worker.jobs.tsx 只经动态 import()（React.lazy）引 job-map-view——
 //   谁把 lazy 改回静态 import，这条守卫就变红。
 // 遍历写法照 core/distance.test.ts；扫描规则共用 app/import-specifiers.ts
@@ -23,6 +26,11 @@ const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
 // leaflet 的包名形态：裸包名或其子路径（CSS）。react-leaflet 是另一个
 // 包名，另行禁用（见下面的直接扫描断言，它也命中不了白名单）。
 const LEAFLET_SPECIFIER = /^leaflet($|\/)/;
+
+// maplibre 的包名形态（#2635）：核心（含 CSS 子路径）与 Leaflet 桥接
+// 插件。同样在模块顶层访问 window，和 leaflet 一样只许 job-map-view.tsx
+// 直接 import、跟着 lazy chunk 走。
+const MAPLIBRE_SPECIFIER = /^(maplibre-gl($|\/)|@maplibre\/)/;
 
 // 只跟仓库内路径：~/ 别名（指向 app/）和 ./ ../ 相对说明符；裸说明符是
 // 包名（react、leaflet…），另在「直接 import 扫描」里按包名把关。
@@ -124,23 +132,24 @@ function bundleEntries(): string[] {
 }
 
 describe("架构：Leaflet 只在地图视图按需加载（#2575，ADR 0020）", () => {
-  it("全仓库只有 job-map-view.tsx 直接 import leaflet（含子路径与 CSS）", () => {
+  it("全仓库只有 job-map-view.tsx 直接 import leaflet / maplibre（含子路径与 CSS）", () => {
+    const isMapLibSpecifier = (specifier: string) =>
+      LEAFLET_SPECIFIER.test(specifier) || MAPLIBRE_SPECIFIER.test(specifier);
     const offenders = appSourceFiles().filter((relPath) =>
-      staticImportSpecifiers(sourceOf(relPath)).some((specifier) =>
-        LEAFLET_SPECIFIER.test(specifier),
-      ),
+      staticImportSpecifiers(sourceOf(relPath)).some(isMapLibSpecifier),
     );
     expect(offenders).toEqual(["app/worker/job-map-view.tsx"]);
   });
 
-  it.each(bundleEntries())("%s 的静态 import 图到不了 leaflet", (entry) => {
+  it.each(bundleEntries())("%s 的静态 import 图到不了 leaflet / maplibre", (entry) => {
     const reached = reachableFiles(entry);
-    const leafletFiles = [...reached].filter((relPath) =>
-      staticImportSpecifiers(sourceOf(relPath)).some((specifier) =>
-        LEAFLET_SPECIFIER.test(specifier),
+    const mapLibFiles = [...reached].filter((relPath) =>
+      staticImportSpecifiers(sourceOf(relPath)).some(
+        (specifier) =>
+          LEAFLET_SPECIFIER.test(specifier) || MAPLIBRE_SPECIFIER.test(specifier),
       ),
     );
-    expect(leafletFiles).toEqual([]);
+    expect(mapLibFiles).toEqual([]);
     // 顺带守地图本体文件本身：路由静态图连它都不能碰（它静态引 leaflet，
     // 上面两条等价，写出来让失败信息直接指到病根）。
     expect(reached.has("app/worker/job-map-view.tsx")).toBe(false);
@@ -152,10 +161,12 @@ describe("架构：Leaflet 只在地图视图按需加载（#2575，ADR 0020）"
     expect(importSpecifiers(source)).toContain("../worker/job-map-view");
   });
 
-  it("守卫不是空过：job-map-view.tsx 自己的静态说明符里就是有 leaflet 与它的 CSS", () => {
+  it("守卫不是空过：job-map-view.tsx 自己的静态说明符里就是有 leaflet / maplibre 与它们的 CSS", () => {
     const specifiers = staticImportSpecifiers(sourceOf("app/worker/job-map-view.tsx"));
     expect(specifiers).toContain("leaflet");
     expect(specifiers).toContain("leaflet/dist/leaflet.css");
+    expect(specifiers).toContain("@maplibre/maplibre-gl-leaflet");
+    expect(specifiers).toContain("maplibre-gl/dist/maplibre-gl.css");
     // react-leaflet 一并禁用（#2575：不用包装库，直接用 Leaflet 1.9.x）。
     expect(specifiers).not.toContain("react-leaflet");
   });
