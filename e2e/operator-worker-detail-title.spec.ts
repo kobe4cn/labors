@@ -8,8 +8,8 @@
 //
 // 账号（号段 +64210002699x，不与别的文件共用）整场登录一次：Operator
 // 从 /operator/workers 列表点名字进详情；没有名字的 Worker 列表里显示
-// id，本票只看详情页标题，直接进它的详情地址。用例失败重试时先删掉
-// 本文件自己造的账号（无引用，删了不影响别的数据）。
+// id，本票只看详情页标题，直接进它的详情地址。用例失败重试会对同一个
+// 共享库重跑，建号前先查重（已有就不再插）。
 import { expect, test, type Page, type TestInfo } from "@playwright/test";
 
 import { rawRepo, repo } from "./support/db";
