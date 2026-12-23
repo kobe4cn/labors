@@ -3168,9 +3168,11 @@ export default function RequesterJobDetailPage() {
                         )}
                       </Field>
                     </div>
-                    <Button type="submit" variant="secondary" disabled={busy}>
-                      {t(lang, "requester.jobDetail.noShow.extendReopen")}
-                    </Button>
+                    <div className="mt-3">
+                      <Button type="submit" variant="secondary" disabled={busy}>
+                        {t(lang, "requester.jobDetail.noShow.extendReopen")}
+                      </Button>
+                    </div>
                   </Form>
                 )}
                 {reopen?.kind === "impossible" && (
