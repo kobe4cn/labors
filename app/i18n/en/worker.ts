@@ -163,7 +163,7 @@ export default {
   "worker.assignment.noShow.deduction": "Reliability −{n}",
   "worker.assignment.noShow.timelineNode": "No-show",
   "worker.assignment.noShow.checkInPastDeadline":
-    "The Check-in deadline has passed. This job has been marked as a No-show.",
+    "The Check-in deadline has passed.",
   "worker.assignment.evidence.title": "Completion evidence",
   "worker.assignment.evidence.photoLabel": "Completion photos",
   // 完工最少张数的提交前提示（#2419）：{n} 由调用方按 Category 快照的
