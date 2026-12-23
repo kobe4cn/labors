@@ -336,7 +336,9 @@ test.describe.serial("身份核验场景", () => {
             { focus: banner },
           );
 
-          await page.goto("/worker/identity");
+          // 点横幅链接进入核验页（票面 Scenario「点链接进入核验页」）。
+          await verifyNow.click();
+          await expect(page).toHaveURL(/\/worker\/identity$/);
           await expect(page.getByTestId("identity-status")).toHaveText(
             lang === "en" ? "Not submitted" : "未提交",
           );
