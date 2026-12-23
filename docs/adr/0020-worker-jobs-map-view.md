@@ -22,11 +22,15 @@ Worker 主动点「使用当前位置」后浏览器才取定位；定位只在�
 
 ## 底图用 LINZ Basemaps
 
-- 用 LINZ Basemaps 的栅格 XYZ 瓦片（WebMercatorQuad 投影，topo-raster 图层，即 NZ Topo50 栅格地形图），免费。LINZ 的 topographic 样式只提供矢量瓦片，栅格 .png 请求返回 404，所以不用它（联合 UAT 用真实 key 实测后更正）。
+- 默认底图是 LINZ Basemaps 的 `topographic` 矢量样式，免费：MapLibre GL 经 Leaflet 桥接（`@maplibre/maplibre-gl-leaflet`）渲染成一个 Leaflet 图层，图钉、弹出框、缩放控件照旧在 Leaflet 层。改用矢量的原因：联合 UAT 反馈栅格 topo-raster 在常用缩放级别看不清街道名，矢量在 12–16 级街道名清楚（此前「topographic 只有矢量瓦片所以不用它」的结论作废）。
+- **栅格兜底**：浏览器不支持 WebGL，或矢量底图起不来（建 MapLibre 图抛错、样式加载失败）时，退回 LINZ topo-raster 栅格 XYZ 瓦片（WebMercatorQuad 投影，即 NZ Topo50 栅格地形图）；高清屏开 `detectRetina`（topo-raster 没有 @2x 瓦片，取下一级瓦片按半尺寸铺），该图层 `maxZoom: 19`。
+- **key 的用法**：同一个浏览器可见的公开底图 key 同时用于样式、矢量瓦片、字形和 sprite 的请求；样式 JSON 里引用的地址不带 api 参数，由 `transformRequest` 补上（只对 LINZ Basemaps 域名的 https 请求追加 URL 编码的 key，其他 host 原样放行）。
 - 界面上必须**明显标注 CC BY 4.0** 来源，并链接 LINZ 的署名页。
 - key 分两级：开发和验收用标准 key（90 天过期、每月 100 万次瓦片请求）；生产用人工申请的 Developer key（免费、不限量、不过期、绑定域名），申请由 #2449（人做）落地。
 - 现有 `LINZ_API_KEY` 是 LINZ 数据服务（NZ Suburbs 等数据集）的 key，**不能用于底图**；底图另设单独的 key 配置。
 - 不用 Google Maps：要绑卡计费。
+
+> 变更记录：2026-12-23（#2632）——默认底图从栅格 topo-raster 改为 `topographic` 矢量样式（实现见 #2635），栅格降级为无 WebGL / 矢量起不来时的兜底。
 
 ## 客户端的距离计算
 
