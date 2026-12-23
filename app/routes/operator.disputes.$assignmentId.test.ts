@@ -4190,3 +4190,389 @@ describe("/operator/disputes/:assignmentId action：撤销 Bad-faith 标记（#1
     expect(events[1]?.reason).toBe(REVOKE_REASON);
   });
 });
+
+// No-show 误判裁定（#2694，GLOSSARY「No-show」）：kind = noShow 的记录
+// 只有两个裁定选项（误判成立 / 不成立），提交走 #2691 的
+// resolveNoShowAppeal。门禁照 Rework 的规则：Worker / Requester 的页面、
+// .data 与 POST 都 403 且不写库；general 与 finance 两档都放行（ADR
+// 0006：不动钱不区分档位）。普通裁定的 intent（资金类、rework、confirm、
+// rejectVerdict）对 noShow 申诉一律 409、不进 core；反过来，noShow 的
+// intent 打在普通 Dispute 上也是 409，不能把 noShowOverturned 写成
+// 资金类裁决的 verdictKind。
+describe("/operator/disputes/:assignmentId：No-show 误判裁定（#2694）", () => {
+  /** action 的请求参数（照上面资金类 describe 的同款）。 */
+  function actionArgs(
+    assignmentId: string,
+    body: BodyInit,
+    headers: Record<string, string> = {},
+    options: { url?: string } = {},
+  ): Route.ActionArgs {
+    return {
+      request: new Request(
+        options.url ?? `http://x/operator/disputes/${assignmentId}`,
+        { method: "post", body, headers: { Origin: "http://x", ...headers } },
+      ),
+      params: { assignmentId },
+      context: {},
+    } as Route.ActionArgs;
+  }
+
+  /** 提交只留痕（ADR 0004）：成功与拒绝路径账本都必须原样。 */
+  async function expectLedgerUnchanged(
+    before: Awaited<ReturnType<InMemoryRepository["listLedgerEntries"]>>,
+  ): Promise<void> {
+    expect(await state.repo!.listLedgerEntries()).toEqual(before);
+  }
+
+  /** 当前 Dispute 记录（经 mocked 的 getServerDisputes）。 */
+  async function disputeRecord(assignmentId: string) {
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    return getServerDisputes().get(assignmentId);
+  }
+
+  /** No-show 裁定审计事件（resolveNoShowAppeal 一步写入的那条）。 */
+  function noShowEvents() {
+    return state.disputeStore!.allNoShowVerdictEvents();
+  }
+
+  /**
+   * 造一条已判 No-show（withdrawn + noShowAt）且 Worker 已申诉（kind =
+   * noShow、未裁定）的 Assignment，返回它的 id。noShow 种子照
+   * worker.assignments 测试的 seedNoShow 写法（那边的依赖导不出来）：
+   * grabbed 条件更新成 withdrawn 并写 noShowAt，再走三参数门面申诉。
+   */
+  async function seedNoShowAppeal(): Promise<string> {
+    const repo = state.repo!;
+    if ((await repo.getUser("requester-1")) === undefined) {
+      await repo.createUser({
+        id: "requester-1",
+        phone: "+64210000001",
+        role: "requester",
+      });
+    }
+    if ((await repo.getUser("worker-1")) === undefined) {
+      await repo.createUser({
+        id: "worker-1",
+        phone: "+64210000002",
+        role: "worker",
+      });
+    }
+    const job = await repo.saveJob({
+      requesterId: "requester-1",
+      title: "Mow the front lawn",
+      description: en("Front lawn about 80 m²."),
+      price: 9000,
+      timeWindow: {
+        start: new Date("2026-12-13T20:00:00Z"),
+        end: new Date("2026-12-13T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2026-12-06T00:00:00Z"),
+    });
+    const grabbed = await repo.claimJob(
+      job.id,
+      "worker-1",
+      new Date("2026-12-13T19:00:00Z"),
+    );
+    // 判定时刻取当前时间往前 1 天：申诉窗口是判定后 7 天（#2671），
+    // 写死日期会在窗口关闭后让夹具变红。
+    const noShowAt = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    const withdrawn = await repo.transitionAssignment(
+      { ...grabbed!, status: "withdrawn", noShowAt },
+      { status: "grabbed", rejections: 0, variations: 0, variationPending: false, disputed: false },
+    );
+    expect(withdrawn?.status).toBe("withdrawn");
+    expect(withdrawn?.noShowAt).toBeDefined();
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    const record = await getServerDisputes().openNoShowAppeal(
+      "worker-1",
+      withdrawn!.id,
+      { text: "I was there but check-in kept failing.", lang: "en" },
+    );
+    expect(record?.kind).toBe("noShow");
+    expect(record?.noShowVerdict).toBeUndefined();
+    return withdrawn!.id;
+  }
+
+  // 门禁：两种角色的页面与 .data 请求都要 403（throw，不是 return）。
+  it.each(
+    (
+      [
+        ["Worker", () => loginExisting("worker-1")],
+        ["Requester", () => loginExisting("requester-1")],
+      ] as Array<[string, () => Promise<string>]>
+    ).flatMap(([label, login]) =>
+      [undefined, DATA_URL].map((url) => [label, url, login] as const),
+    ),
+  )("%s 请求 No-show Dispute 详情页（%s）：403", async (label, url, login) => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedNoShowAppeal();
+    const cookie = await login();
+
+    const caught = await catchThrown(() =>
+      route.loader(
+        loaderArgs(
+          assignmentId,
+          { Cookie: cookie },
+          url === undefined
+            ? undefined
+            : `http://x/operator/disputes/${assignmentId}.data`,
+        ),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    const record = await disputeRecord(assignmentId);
+    expect(record?.kind).toBe("noShow");
+    expect(record?.noShowVerdict).toBeUndefined();
+  });
+
+  // 门禁：Worker / Requester 直接 POST 两个裁定 intent 都 403，且不能
+  // 借道写裁定或审计（页面与 .data 两个入口都测）。
+  it.each(
+    (
+      [
+        ["Worker", () => loginExisting("worker-1")],
+        ["Requester", () => loginExisting("requester-1")],
+      ] as Array<[string, () => Promise<string>]>
+    ).flatMap(([label, login]) =>
+      [PAGE_URL, DATA_URL].flatMap((url) =>
+        (["noShowOverturned", "noShowUpheld"] as const).map(
+          (intent) => [label, url, intent, login] as const,
+        ),
+      ),
+    ),
+  )("%s POST %s（intent=%s）：403，不写库", async (label, url, intent, login) => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedNoShowAppeal();
+    const cookie = await login();
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs(
+          assignmentId,
+          verdictForm({ intent, omitPercent: true }),
+          { Cookie: cookie },
+          { url: `http://x/operator/disputes/${assignmentId}${url === DATA_URL ? ".data" : ""}` },
+        ),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    await expectLedgerUnchanged(ledgerBefore);
+    const record = await disputeRecord(assignmentId);
+    expect(record?.noShowVerdict).toBeUndefined();
+    expect(record?.submittedAt).toBeUndefined();
+    expect(noShowEvents()).toHaveLength(0);
+    expect((await state.repo!.getAssignment(assignmentId))!.status).toBe(
+      "withdrawn",
+    );
+  });
+
+  it("general Operator 的页面请求：放行，下发 kind = noShow 与未裁定状态", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedNoShowAppeal();
+    const cookie = await createOperator(
+      "operator-2",
+      "+64210000005",
+      "general",
+    );
+
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: cookie }),
+    );
+
+    expect(data.disputeKind).toBe("noShow");
+    expect(data.noShowVerdict).toBeNull();
+    expect(data.canResolveNoShow).toBe(true);
+    expect(data.ruling.status).toBe("none");
+  });
+
+  it("finance Operator：同样放行（不动钱不区分权限，ADR 0006）", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedNoShowAppeal();
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: cookie }),
+    );
+
+    expect(data.canResolveNoShow).toBe(true);
+    expect(data.disputeKind).toBe("noShow");
+  });
+
+  // 裁定提交：两档 Operator × 两个选项都放行，一步结案（无四眼）。
+  it.each(
+    (
+      [
+        ["general", () => createOperator("operator-2", "+64210000005", "general")],
+        ["finance", () => createOperator("operator-1", "+64210000004", "finance")],
+      ] as Array<[string, () => Promise<string>]>
+    ).flatMap(([permission, login]) =>
+      (["noShowOverturned", "noShowUpheld"] as const).map(
+        (intent) => [permission, intent, login] as const,
+      ),
+    ),
+  )("%s Operator 提交 %s：302 回本页，一步结案，审计恰好 1 条，账本不变", async (
+    permission,
+    intent,
+    login,
+  ) => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedNoShowAppeal();
+    const cookie = await login();
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+
+    const response = await route.action(
+      actionArgs(assignmentId, verdictForm({ intent, omitPercent: true }), {
+        Cookie: cookie,
+      }),
+    );
+
+    expect(response).toBeInstanceOf(Response);
+    expect((response as Response).status).toBe(302);
+    expect((response as Response).headers.get("Location")).toBe(
+      `/operator/disputes/${assignmentId}`,
+    );
+    await expectLedgerUnchanged(ledgerBefore);
+    // 记录：裁定、提交留痕与结案时刻一步写入；没有财务确认步骤。
+    const record = await disputeRecord(assignmentId);
+    expect(record?.kind).toBe("noShow");
+    expect(record?.noShowVerdict).toBe(intent);
+    expect(record?.submittedBy).toBe(
+      permission === "general" ? "operator-2" : "operator-1",
+    );
+    expect(record?.submittedAt).toBeDefined();
+    expect(record?.resolvedAt).toBeDefined();
+    expect(record?.confirmedAt).toBeUndefined();
+    expect(record?.verdictKind).toBeUndefined();
+    // 审计恰好 1 条，verdict 与操作人都是这次提交的。
+    const events = noShowEvents();
+    expect(events).toHaveLength(1);
+    expect(events[0]?.verdictKind).toBe(intent);
+    expect(events[0]?.operatorId).toBe(
+      permission === "general" ? "operator-2" : "operator-1",
+    );
+    // Assignment 不动（No-show 单已结束，裁定只改 Dispute 记录）。
+    expect((await state.repo!.getAssignment(assignmentId))!.status).toBe(
+      "withdrawn",
+    );
+    // 提交后 loader 再看：已裁定，表单入口消失。
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: cookie }),
+    );
+    expect(data.ruling.status).toBe("resolved");
+    expect(data.noShowVerdict).toBe(intent);
+    expect(data.canResolveNoShow).toBe(false);
+  });
+
+  // AC3：noShow 申诉收到普通裁定 intent（资金类、rework、confirm、
+  // rejectVerdict）一律 409——不进 core、不写库、不留审计。confirm 与
+  // rejectVerdict 故意不带 submittedAt：409 必须发生在它的 400 之前。
+  it.each(
+    ["payWorker", "refundRequester", "split", "rework", "confirm", "rejectVerdict"] as const,
+  )("noShow 申诉收到普通裁定 intent=%s：409，不进 core，不写库", async (intent) => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedNoShowAppeal();
+    const cookie = await generalOperatorCookie();
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+
+    const result = await route.action(
+      actionArgs(
+        assignmentId,
+        verdictForm({ intent, omitPercent: intent === "rework" || intent === "confirm" || intent === "rejectVerdict" }),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect((result as { init?: ResponseInit }).init?.status).toBe(409);
+    expect((result as { data?: { error?: string } }).data?.error).toBe(
+      "conflict",
+    );
+    await expectLedgerUnchanged(ledgerBefore);
+    const record = await disputeRecord(assignmentId);
+    expect(record?.noShowVerdict).toBeUndefined();
+    expect(record?.verdictKind).toBeUndefined();
+    expect(record?.submittedAt).toBeUndefined();
+    expect(record?.resolvedAt).toBeUndefined();
+    expect(noShowEvents()).toHaveLength(0);
+    expect((await state.repo!.getAssignment(assignmentId))!.status).toBe(
+      "withdrawn",
+    );
+  });
+
+  // 已裁定后再提交：core 抛 DisputeStateError → 409，审计仍是 1 条、
+  // 裁定不被改写（裁定终局）。第二次故意提交另一个选项：换着提交也
+  // 不能把已裁定的记录改掉。
+  it("已裁定后再提交（换成另一个 intent）：409，裁定不被改写，审计不追加", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedNoShowAppeal();
+    const cookie = await generalOperatorCookie();
+    const first = await route.action(
+      actionArgs(
+        assignmentId,
+        verdictForm({ intent: "noShowOverturned", omitPercent: true }),
+        { Cookie: cookie },
+      ),
+    );
+    expect(first).toBeInstanceOf(Response);
+    expect((first as Response).status).toBe(302);
+    expect(noShowEvents()).toHaveLength(1);
+
+    const result = await route.action(
+      actionArgs(
+        assignmentId,
+        verdictForm({ intent: "noShowUpheld", omitPercent: true }),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect((result as { init?: ResponseInit }).init?.status).toBe(409);
+    expect((result as { data?: { error?: string } }).data?.error).toBe(
+      "conflict",
+    );
+    const record = await disputeRecord(assignmentId);
+    expect(record?.noShowVerdict).toBe("noShowOverturned");
+    expect(noShowEvents()).toHaveLength(1);
+  });
+
+  // 反方向：noShow 的 intent 打在普通 Dispute 上也是 409，且不能被
+  // 底下的资金类裁决分支收下（那会把 noShowOverturned 写成 verdictKind）。
+  it.each(["noShowOverturned", "noShowUpheld"] as const)(
+    "普通 Dispute 收到 intent=%s：409，不写库",
+    async (intent) => {
+      const { route } = await loadRoute();
+      const assignmentId = await seedDisputedAssignment();
+      const cookie = await generalOperatorCookie();
+      const ledgerBefore = await state.repo!.listLedgerEntries();
+
+      const result = await route.action(
+        actionArgs(
+          assignmentId,
+          verdictForm({ intent, omitPercent: true }),
+          { Cookie: cookie },
+        ),
+      );
+
+      expect((result as { init?: ResponseInit }).init?.status).toBe(409);
+      expect((result as { data?: { error?: string } }).data?.error).toBe(
+        "conflict",
+      );
+      await expectLedgerUnchanged(ledgerBefore);
+      const record = await disputeRecord(assignmentId);
+      expect(record?.verdictKind).toBeUndefined();
+      expect(record?.noShowVerdict).toBeUndefined();
+      expect(record?.submittedAt).toBeUndefined();
+      expect(noShowEvents()).toHaveLength(0);
+    },
+  );
+
+  async function generalOperatorCookie(): Promise<string> {
+    return createOperator("operator-2", "+64210000005", "general");
+  }
+});

@@ -133,6 +133,22 @@ export default {
   "operator.disputeEvidence.badFaith.revoke.saving": "Revoking",
   "operator.disputeEvidence.badFaith.revoke.success":
     "Flag revoked. This requester is no longer flagged.",
+  // No-show appeal ruling (#2694, GLOSSARY "No-show"): kind = noShow
+  // records offer exactly these two options, submitted via
+  // resolveNoShowAppeal; the ruling resolves the appeal in one step — no
+  // finance confirmation, so the resolved section shows no confirmed-by
+  // rows and the verdict label reads from noShowVerdict, not verdictKind.
+  "operator.disputeEvidence.noShow.form.kindLabel": "No-show appeal ruling",
+  "operator.disputeEvidence.noShow.kind.noShowOverturned":
+    "Overturn the No-show (the appeal is upheld)",
+  "operator.disputeEvidence.noShow.kind.noShowUpheld":
+    "Keep the No-show (the appeal is rejected)",
+  "operator.disputeEvidence.noShow.form.submit": "Submit No-show ruling",
+  "operator.disputeEvidence.noShow.form.saving": "Submitting",
+  "operator.disputeEvidence.noShow.verdict.noShowOverturned":
+    "No-show overturned (appeal upheld)",
+  "operator.disputeEvidence.noShow.verdict.noShowUpheld":
+    "No-show upheld (appeal rejected)",
   "operator.disputeEvidence.form.submit": "Submit ruling",
   "operator.disputeEvidence.form.saving": "Submitting",
   "operator.disputeEvidence.form.error.invalid_kind":
