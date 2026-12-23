@@ -6779,10 +6779,13 @@ test.describe.serial("主链路", () => {
         exact: true,
       });
       await expect(cluster).toHaveText(String(mwCount));
-      // 地图下半截在首屏外时（390×844、页面在顶部），第一次点聚合点就要
-      // 弹出：Leaflet 按下时给地图容器 focus，不能让外壳滚动区跟着滚走、
-      // 让 click 落空（#2575 浏览器验收问题 2）。不先 scrollIntoView。
-      await page.setViewportSize({ width: 390, height: 844 });
+      // 地图下半截在首屏外时（页面在顶部），第一次点聚合点就要弹出：
+      // Leaflet 按下时给地图容器 focus，不能让外壳滚动区跟着滚走、让
+      // click 落空（#2575 浏览器验收问题 2）。不先 scrollIntoView。
+      // 视口用 390×520：#2628 起地图框高度按两行工具条重算、390×844 下整
+      // 个框都在首屏内，矮视口下框按 min-h-80 兜底、下半截才落到首屏外。
+      const shortViewportHeight = 520;
+      await page.setViewportSize({ width: 390, height: shortViewportHeight });
       // 等抢单列表 SSE 连上（后面要靠推送刷新验证地图视野不跳回）。
       await Promise.all([
         page.waitForResponse(
@@ -6794,12 +6797,18 @@ test.describe.serial("主链路", () => {
       await expect(cluster).toHaveText(String(mwCount));
       const frameBox = await frame.boundingBox();
       expect(frameBox).not.toBeNull();
-      expect(frameBox!.y + frameBox!.height).toBeGreaterThan(844);
+      expect(frameBox!.y + frameBox!.height).toBeGreaterThan(
+        shortViewportHeight,
+      );
       await cluster.click();
       const popup = frame.locator(".leaflet-popup-content");
       await expect(popup.locator("a[href^='/worker/jobs/']")).toHaveCount(
         mwCount,
       );
+      // 首次点击已验完，恢复 390×844：后面的弹出框排版、半径、缩放与点
+      // 弹出卡片链接都按原来的手机首屏量（矮视口下弹出卡片会落在 TabBar
+      // 后面，链接点不到）。
+      await page.setViewportSize({ width: 390, height: 844 });
       // 弹出框按渲染后的卡片排版（#2575 浏览器验收问题 1：曾按空内容算成
       // 约 97px 宽、卡片被裁切）：宽度足够放下卡片，且不超出 390px 屏幕。
       // 弹出后 Leaflet 还会按新尺寸重排、autoPan 平移地图，位置要等它停
