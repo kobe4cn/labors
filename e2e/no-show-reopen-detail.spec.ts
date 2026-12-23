@@ -327,6 +327,24 @@ test.describe.serial("重新放出后的详情页", () => {
             device.viewport,
             { focus: cardTitle, alsoVisible: [historyEntry] },
           );
+
+          // 点「查看聊天记录」进到 A1 的聊天页：No-show 只读提示在，
+          // 输入框与发送按钮都不出现（Browser check 第 2 步）。
+          await historyEntry.click();
+          await expect(page).toHaveURL(`/assignments/${assignmentA1Id}/chat`);
+          await expect(
+            page.getByText(
+              lang === "en"
+                ? "This assignment was marked as No-show. The chat is read-only."
+                : "这张工单已被判定 No-show，聊天只读。",
+            ),
+          ).toBeVisible();
+          await expect(
+            page.getByPlaceholder(lang === "en" ? "Type a message" : "输入消息"),
+          ).toHaveCount(0);
+          await expect(
+            page.getByRole("button", { name: lang === "en" ? "Send" : "发送" }),
+          ).toHaveCount(0);
         } finally {
           await context.close();
         }
