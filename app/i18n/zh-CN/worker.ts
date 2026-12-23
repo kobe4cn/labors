@@ -155,6 +155,12 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.noShow.appeal.button": "申诉（我实际到场了）",
   "worker.assignment.noShow.appeal.statementLabel": "说明误判原因（必填）",
   "worker.assignment.noShow.appeal.pending": "申诉处理中",
+  // 申诉期限（#2671）：判定后 7 天内可申诉，过期后申诉表单换成这行说明。
+  "worker.assignment.noShow.appeal.windowClosed":
+    "No-show 申诉期已过（判定后 7 天内可申诉）",
+  // 判定撤销（#2677 验收）：撤销说明替换红色的 Reliability −40 行（完整
+  // 口径待产品确认，状态签与时间线暂不标注）。
+  "worker.assignment.noShow.overturned": "No-show 已撤销，Reliability 扣分已退回",
   "worker.assignment.noShow.appeal.error.statement.required":
     "请说明为什么这次 No-show 判错了。",
   "worker.assignment.noShow.appeal.error.statement.invalidCharacters":
