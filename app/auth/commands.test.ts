@@ -1350,6 +1350,31 @@ describe("命令门面的角色收口", () => {
     expect(stored[0]?.statement).toEqual(APPEAL_STATEMENT);
   });
 
+  // #2622 验收后续（#2667）：别的 Worker 拿这张单的 id 申诉，命令层按
+  // 「不是本人」拒（写法照上面 raiseDispute 的 otherWorker 用例）——
+  // 面向用户文案不透露该单存在（路由层收口成与不存在 id 同一个 404）。
+  it("raiseNoShowAppeal：别的 Worker 用这张单的 id 申诉被拒，disputeStore.listAll() 为空", async () => {
+    const { repo, marketplace, disputes, disputeStore } = setup();
+    const { assignmentId } = await noShowJudgedForAppeal(
+      repo,
+      marketplace,
+      disputes,
+    );
+    const otherWorker = commandsFor(
+      { ...USERS.worker, id: "worker-2" },
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+
+    await expect(
+      otherWorker.raiseNoShowAppeal(assignmentId, APPEAL_STATEMENT),
+    ).rejects.toThrow();
+
+    expect(await disputeStore.listAll()).toEqual([]);
+  });
+
   it("raiseNoShowAppeal：Disputes 没接进门面时 403，且 403 不留记录、不挡后续申诉（验收标准 2）", async () => {
     const { repo, marketplace, disputes } = setup();
     const { worker: unwired, assignmentId } = await noShowJudgedForAppeal(

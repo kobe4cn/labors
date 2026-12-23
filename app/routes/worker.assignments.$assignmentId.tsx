@@ -129,7 +129,9 @@ import {
 } from "../worker/evidence-form";
 import {
   parseDisputeForm,
+  parseNoShowAppealForm,
   type DisputeFieldErrors,
+  type NoShowAppealFieldErrors,
 } from "../worker/dispute-form";
 import {
   parseVariationForm,
@@ -350,6 +352,22 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       ownStatement = dispute.statement;
     }
   }
+  // No-show 申诉的状态（#2622）：按记录的 kind 分流，不走上面的
+  // disputeView / workerDisputeView——No-show 单的 disputedAt 为空，那个
+  // 分支进不来（#2604 验收）；裁定也在 noShowVerdict 不在 verdictKind。
+  // kind 不是 noShow（不存在这种组合，fail-closed）或没有记录都算 none：
+  // 没判 No-show 时不读存储。每种状态最多查一次库，不随数据量增长。
+  let noShowAppeal: "none" | "pending" | "resolved" = "none";
+  if (assignment.noShowAt !== undefined) {
+    const record = await disputes.get(assignment.id);
+    if (record === undefined || record.kind !== "noShow") {
+      noShowAppeal = "none";
+    } else if (record.noShowVerdict === undefined) {
+      noShowAppeal = "pending";
+    } else {
+      noShowAppeal = "resolved";
+    }
+  }
   // 发起 Dispute 的入口（#1213）：只在 rejected 且从未进过 Dispute
   //（disputedAt === undefined）时下发 true——Rework 裁决退回返工的单
   //（status 又回到 rejected，disputedAt 保留）不能再发起第二次
@@ -548,6 +566,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       assignment.noShowAt === undefined
         ? null
         : RELIABILITY_CONFIG.deductions.noShow,
+    // No-show 申诉（#2622）：none 渲染表单、pending 渲染「申诉处理中」、
+    // resolved 两者都不渲染。
+    noShowAppeal,
     // Check-in 照片两列合并（#407）：Assignment 上没有按照片区分的
     // 定位，全部共用同一个 checkInLocation；都没有时为 []。拍摄时间
     // （#412 / #1279）按 ref 查表，避免合并列表里旧单值列排在最前导致
@@ -646,7 +667,8 @@ async function conflictOrRethrow(
     | "proposeVariation"
     | "withdraw"
     | "abandon"
-    | "raiseDispute",
+    | "raiseDispute"
+    | "raiseNoShowAppeal",
   error: unknown,
   before?: Assignment,
   at: Date = new Date(),
@@ -679,7 +701,8 @@ function allowsIntent(
     | "proposeVariation"
     | "withdraw"
     | "abandon"
-    | "raiseDispute",
+    | "raiseDispute"
+    | "raiseNoShowAppeal",
   latest: Assignment,
   at: Date,
 ): boolean {
@@ -724,6 +747,12 @@ function allowsIntent(
       // 单 status 回到 rejected 但 disputedAt 保留（#547），同样 409
       // 不能再次发起——与 loader 的 canRaiseDispute 同口径。
       return latest.status === "rejected" && latest.disputedAt === undefined;
+    case "raiseNoShowAppeal":
+      // #2622：免责退出后被判 No-show（withdrawn + noShowAt，#2619 的
+      // 前置）才能申诉。重复申诉（记录已存在）时 Assignment 前置仍满足，
+      // 这里判不出「记录已存在」——Core 抛 DisputeAlreadyExistsError，
+      // action 的 catch 按类型收口成 409，不能靠这里挡。
+      return latest.status === "withdrawn" && latest.noShowAt !== undefined;
   }
 }
 
@@ -1095,6 +1124,47 @@ export async function action({ request, params }: Route.ActionArgs) {
         commands,
         params.assignmentId,
         "raiseDispute",
+        error,
+        assignment,
+      );
+    }
+  }
+
+  if (intent === "raiseNoShowAppeal") {
+    // No-show 申诉（#2622）：说明先整体校验（400 字段错误、不回填提交
+    // 值，写法同 raiseDispute 分支），状态前提在路由预判（409），剩下的
+    // 才交给命令层。Core 抛的都是普通 Error：DisputeAlreadyExistsError
+    //（重复申诉，任何 kind 已有记录）与 DisputeStateError（并发推进过
+    // 状态）收口成 409——重复申诉时重读的前置仍满足，走
+    // conflictOrRethrow 会被原样重抛成 500，必须先按类型挡。映射按
+    // error.name 判断、不用 instanceof：测试 resetModules 后 class 不是
+    // 同一个（写法同 operator.disputes.$assignmentId），其余错误（并发
+    // 推进等）走 conflictOrRethrow，重读后前置不满足判 409。
+    const parsed = parseNoShowAppealForm(fd, lang);
+    if (!parsed.ok) {
+      return data({ fieldErrors: parsed.fieldErrors }, { status: 400 });
+    }
+    if (!allowsIntent("raiseNoShowAppeal", assignment, new Date())) {
+      return data({ conflict: true }, { status: 409 });
+    }
+    try {
+      await commands.raiseNoShowAppeal(
+        params.assignmentId,
+        parsed.value.statement,
+      );
+      return redirect(`/worker/assignments/${params.assignmentId}`);
+    } catch (error) {
+      const errorName = error instanceof Error ? error.name : undefined;
+      if (
+        errorName === "DisputeAlreadyExistsError" ||
+        errorName === "DisputeStateError"
+      ) {
+        return data({ conflict: true }, { status: 409 });
+      }
+      return conflictOrRethrow(
+        commands,
+        params.assignmentId,
+        "raiseNoShowAppeal",
         error,
         assignment,
       );
@@ -1541,7 +1611,7 @@ function WarrantyClaimsCard({
 }
 
 export default function WorkerAssignmentPage() {
-  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, minPhotos, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, warrantyClaims, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, approvedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, pickupMapUrl, dropoffMapUrl, cargoSize, cargoWeightKg, pickedUpAt, assignmentId, canCheckIn, checkInOpensAtText, noShowAtText, noShowDeduction, checkInTarget, evidenceTarget } =
+  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, minPhotos, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, warrantyClaims, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, approvedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, pickupMapUrl, dropoffMapUrl, cargoSize, cargoWeightKg, pickedUpAt, assignmentId, canCheckIn, checkInOpensAtText, noShowAtText, noShowDeduction, noShowAppeal, checkInTarget, evidenceTarget } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const submit = useSubmit();
@@ -1687,6 +1757,17 @@ export default function WorkerAssignmentPage() {
           `worker.assignment.dispute.raise.error.photo.${fieldErrors.disputePhoto}`,
         )
       : undefined;
+  // No-show 申诉表单（#2622）的字段错误：键 noShowAppealStatement，与同页
+  // 其他表单的键不重叠，in 收窄写法同上。
+  const noShowAppealStatementError =
+    fieldErrors !== undefined &&
+    "noShowAppealStatement" in fieldErrors &&
+    fieldErrors.noShowAppealStatement !== undefined
+      ? t(
+          lang,
+          `worker.assignment.noShow.appeal.error.statement.${fieldErrors.noShowAppealStatement}`,
+        )
+      : undefined;
   // 裁决状态卡（#1214）的标题与已确认结果文案：不用嵌套三元，先算好
   //（写法同 requester 详情的 resolvedText）。拆分金额 loader 已格式化成
   // 串，这里只拼前后缀。
@@ -1791,7 +1872,10 @@ export default function WorkerAssignmentPage() {
       {/* No-show 状态卡（#2550）：时间线之后、时间窗口之前。只显示判定
           时间与扣分，不额外显示地址、电话、Pickup Reference（No-show 后
           联系信息已不可见，jobIfContactVisible）。{n} 在这里替换（t 不支持
-          插值，写法同 checkInOpensAtHint）。 */}
+          插值，写法同 checkInOpensAtHint）。申诉（#2622）按 loader 下发的
+          noShowAppeal 分流：none 渲染申诉表单（只收说明、不收照片，#2619），
+          pending 显示「申诉处理中」，已裁定的两者都不显示。提交后单子仍是
+          withdrawn，表单随 loader 重跑换成「申诉处理中」。 */}
       {noShowAtText !== null && noShowDeduction !== null && (
         <Card>
           <h3 className="text-base font-semibold">
@@ -1808,6 +1892,43 @@ export default function WorkerAssignmentPage() {
               .split("{n}")
               .join(String(noShowDeduction))}
           </p>
+          {noShowAppeal === "none" && (
+            <Form
+              method="post"
+              encType="multipart/form-data"
+              className="mt-3 flex flex-col gap-3"
+            >
+              <input
+                type="hidden"
+                name="intent"
+                value="raiseNoShowAppeal"
+              />
+              <Field
+                label={t(
+                  lang,
+                  "worker.assignment.noShow.appeal.statementLabel",
+                )}
+                error={noShowAppealStatementError}
+              >
+                {(control) => (
+                  <Textarea
+                    name="noShowAppealStatement"
+                    required
+                    maxLength={MAX_CLAIM_DESCRIPTION_LENGTH}
+                    {...control}
+                  />
+                )}
+              </Field>
+              <Button type="submit" disabled={busy}>
+                {t(lang, "worker.assignment.noShow.appeal.button")}
+              </Button>
+            </Form>
+          )}
+          {noShowAppeal === "pending" && (
+            <p className="mt-3 text-sm font-medium">
+              {t(lang, "worker.assignment.noShow.appeal.pending")}
+            </p>
+          )}
         </Card>
       )}
       <Card>

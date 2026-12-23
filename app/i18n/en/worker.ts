@@ -164,6 +164,20 @@ export default {
   "worker.assignment.noShow.timelineNode": "No-show",
   "worker.assignment.noShow.checkInPastDeadline":
     "The Check-in deadline has passed. This job has been marked as a No-show.",
+  // No-show 申诉（#2622）：状态卡上的申诉表单与「申诉处理中」。说明的
+  // 文本规则与 Dispute 发起同一套（dispute-form 的
+  // parseDisputeStatementText），错误码只给固定文案，不带提交值（说明
+  // 含隐私内容）。来源列的「No-show 申诉」在 operator-disputes 字典。
+  "worker.assignment.noShow.appeal.button": "Appeal (I was actually there)",
+  "worker.assignment.noShow.appeal.statementLabel":
+    "Explain why the No-show mark is wrong (required)",
+  "worker.assignment.noShow.appeal.pending": "Appeal under review",
+  "worker.assignment.noShow.appeal.error.statement.required":
+    "Please explain why this No-show mark is wrong.",
+  "worker.assignment.noShow.appeal.error.statement.invalidCharacters":
+    "The description contains characters that cannot be saved. Remove special characters and try again.",
+  "worker.assignment.noShow.appeal.error.statement.tooLong":
+    "The description must be 500 characters or fewer.",
   "worker.assignment.evidence.title": "Completion evidence",
   "worker.assignment.evidence.photoLabel": "Completion photos",
   // 完工最少张数的提交前提示（#2419）：{n} 由调用方按 Category 快照的
