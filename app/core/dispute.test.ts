@@ -1149,6 +1149,179 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     async ({ value }) => expectStatementFollowsValidator(value),
   );
 
+  // ── resolveNoShowAppeal（#2691，Operator 裁定 No-show 误判申诉）──────
+
+  it.each([
+    { verdict: "noShowOverturned" as const, label: "误判成立" },
+    { verdict: "noShowUpheld" as const, label: "误判不成立" },
+  ])(
+    "resolveNoShowAppeal：$label——noShowVerdict、提交留痕与 resolvedAt 写入，审计事件恰好一条，账本分录数不变（验收标准 1）",
+    async ({ verdict }) => {
+      const ctx = await noShowCtx();
+      const { disputes, repo, store, clock, assignmentId } = ctx;
+      await disputes.openNoShowAppeal("w1", assignmentId, {
+        text: "I was there.",
+        lang: "en",
+      });
+      const ledgerBefore = (await repo.listLedgerEntries()).length;
+
+      clock.advance(60_000);
+      const resolved = await disputes.resolveNoShowAppeal(
+        "operator-1",
+        assignmentId,
+        verdict,
+      );
+
+      // 只写裁定与留痕：一步写完（No-show 不走财务四眼，confirmed_* 为空）
+      expect(resolved.noShowVerdict).toBe(verdict);
+      expect(resolved.submittedBy).toBe("operator-1");
+      expect(resolved.submittedAt).toEqual(clock.now());
+      expect(resolved.resolvedAt).toEqual(clock.now());
+      expect(resolved.confirmedBy).toBeUndefined();
+      expect(resolved.confirmedAt).toBeUndefined();
+      // 裁定不动账（ADR 0022：Requester 已拿到的退款不追回）
+      expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
+      // 审计与裁定在同一个写入里落库：恰好一条、内容完整
+      expect(store.allNoShowVerdictEvents()).toEqual([
+        {
+          assignmentId,
+          verdictKind: verdict,
+          operatorId: "operator-1",
+          at: clock.now(),
+        },
+      ]);
+    },
+  );
+
+  it("resolveNoShowAppeal 成功只通知 Worker：恰好一条 disputeResolved，Requester 一侧不收，事件带 jobId、assignmentId（验收标准 2）", async () => {
+    const ctx = await noShowCtx();
+    const { disputes, notifier, job, assignmentId } = ctx;
+    await disputes.openNoShowAppeal("w1", assignmentId, {
+      text: "I was there.",
+      lang: "en",
+    });
+
+    await disputes.resolveNoShowAppeal(
+      "operator-1",
+      assignmentId,
+      "noShowOverturned",
+    );
+
+    const resolved = notifier.items.filter(
+      (n) => n.event.kind === "disputeResolved",
+    );
+    expect(resolved).toHaveLength(1);
+    expect(resolved[0]?.userId).toBe("w1");
+    expect(resolved[0]?.event).toEqual({
+      kind: "disputeResolved",
+      jobId: job.id,
+      assignmentId,
+    });
+  });
+
+  it.each([
+    ...controlChars,
+    ...emptyAndLong,
+    ...nonStrings,
+    { label: "白名单外的字符串", value: "overturned" },
+    { label: "大小写不同", value: "NoShowOverturned" },
+    { label: "带尾部空格", value: "noShowOverturned " },
+    { label: "全角近形字符", value: "noShowUpheld；" },
+  ] as const)(
+    "resolveNoShowAppeal verdict 非白名单取值（$label）：抛 DisputeVerdictError，记录、审计与通知都不动（验收标准 1）",
+    async ({ value }) => {
+      const ctx = await noShowCtx();
+      const { disputes, store, notifier, assignmentId } = ctx;
+      const appealed = await disputes.openNoShowAppeal("w1", assignmentId, {
+        text: "I was there.",
+        lang: "en",
+      });
+
+      await expect(
+        disputes.resolveNoShowAppeal("operator-1", assignmentId, value),
+      ).rejects.toThrow(DisputeVerdictError);
+
+      // 记录原样（还没裁过）、审计与通知一条不多
+      expect(await disputes.get(assignmentId)).toEqual(appealed);
+      expect(store.allNoShowVerdictEvents()).toEqual([]);
+      expect(notifier.items).toEqual([]);
+    },
+  );
+
+  it("resolveNoShowAppeal 已裁定过抛 DisputeStateError：审计与通知不追加（验收标准 1）", async () => {
+    const ctx = await noShowCtx();
+    const { disputes, store, notifier, assignmentId } = ctx;
+    await disputes.openNoShowAppeal("w1", assignmentId, {
+      text: "I was there.",
+      lang: "en",
+    });
+    await disputes.resolveNoShowAppeal(
+      "operator-1",
+      assignmentId,
+      "noShowOverturned",
+    );
+
+    await expect(
+      disputes.resolveNoShowAppeal(
+        "operator-2",
+        assignmentId,
+        "noShowUpheld",
+      ),
+    ).rejects.toThrow(DisputeStateError);
+
+    expect(store.allNoShowVerdictEvents()).toHaveLength(1);
+    expect(store.allNoShowVerdictEvents()[0]?.operatorId).toBe("operator-1");
+    expect(
+      notifier.items.filter((n) => n.event.kind === "disputeResolved"),
+    ).toHaveLength(1);
+  });
+
+  it("resolveNoShowAppeal 记录不存在抛 DisputeStateError，不写库不发通知（验收标准 1）", async () => {
+    const ctx = await noShowCtx();
+    const { disputes, store, notifier, assignmentId } = ctx;
+
+    await expect(
+      disputes.resolveNoShowAppeal("operator-1", assignmentId, "noShowUpheld"),
+    ).rejects.toThrow(DisputeStateError);
+
+    expect(await disputes.listAll()).toEqual([]);
+    expect(store.allNoShowVerdictEvents()).toEqual([]);
+    expect(notifier.items).toEqual([]);
+  });
+
+  it("resolveNoShowAppeal 记录不是 noShow kind 抛 DisputeStateError，记录不动（验收标准 1）", async () => {
+    const ctx = await disputedCtx();
+    const { disputes, store, notifier, assignmentId } = ctx;
+    // disputedCtx 的单是 rejection 流程：惰性新建的记录没有 noShow kind
+    await disputes.ensure(assignmentId);
+
+    await expect(
+      disputes.resolveNoShowAppeal("operator-1", assignmentId, "noShowUpheld"),
+    ).rejects.toThrow(DisputeStateError);
+
+    const stored = await disputes.get(assignmentId);
+    expect(stored?.kind).not.toBe("noShow");
+    expect(stored?.noShowVerdict).toBeUndefined();
+    expect(store.allNoShowVerdictEvents()).toEqual([]);
+    expect(notifier.items).toEqual([]);
+  });
+
+  it("resolveNoShowAppeal Assignment 不存在抛 DisputeStateError，不写库（验收标准 1）", async () => {
+    const { disputes, store, notifier } = await setup();
+
+    await expect(
+      disputes.resolveNoShowAppeal(
+        "operator-1",
+        "missing-assignment",
+        "noShowOverturned",
+      ),
+    ).rejects.toThrow(DisputeStateError);
+
+    expect(await disputes.listAll()).toEqual([]);
+    expect(store.allNoShowVerdictEvents()).toEqual([]);
+    expect(notifier.items).toEqual([]);
+  });
+
   it.each([
     { kind: "payWorker" as const, worker: 10_000, requester: 0 },
     { kind: "refundRequester" as const, worker: 0, requester: 10_000 },

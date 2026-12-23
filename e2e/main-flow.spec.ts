@@ -88,6 +88,7 @@ import { submitNativeForm } from "./support/native-form";
 import { clickNav } from "./support/navigation";
 import { fullPageScreenshot } from "./support/screenshot";
 import { postStripeWebhookEvent } from "./support/stripe-webhook";
+import { chooseJobSort, jobSortSelect } from "./support/job-toolbar";
 import {
   abandon,
   approveVariationE2e,
@@ -6425,40 +6426,26 @@ test.describe.serial("主链路", () => {
       // 默认按开始时间：先发布的远单在前。
       await expect.poll(() => orderGap(farJob.id, nearJob.id)).toBeLessThan(0);
 
-      // 点「按距离」：URL 变成 ?sort=distance，顺序反过来（由近到远）。
-      await page.getByRole("link", { name: "按距离", exact: true }).click();
+      // 选「距离」：URL 变成 ?sort=distance，顺序反过来（由近到远）。
+      await chooseJobSort(page, "zh-CN", "distance");
       await expect(page).toHaveURL(/\/worker\/jobs\?sort=distance$/);
       await expect.poll(() => orderGap(nearJob.id, farJob.id)).toBeLessThan(0);
-      // 高亮跟 URL 走：当前项 aria-current="page"，另一项没有。
-      await expect(
-        page.getByRole("link", { name: "按距离", exact: true }),
-      ).toHaveAttribute("aria-current", "page");
-      const startLink = page.getByRole("link", {
-        name: "按开始时间",
-        exact: true,
-      });
-      await expect(startLink).toHaveCount(1);
-      await expect(startLink).not.toHaveAttribute("aria-current", "page");
+      // 选中项跟 URL 走（#2621 拆 2/4：排序由链接改成下拉）。
+      await expect(jobSortSelect(page, "zh-CN")).toHaveValue("distance");
 
-      // 刷新后仍是按距离：URL、顺序、高亮都不丢（选择只记在 URL）。
+      // 刷新后仍是按距离：URL、顺序、选中项都不丢（选择只记在 URL）。
       await page.reload();
       await expect(page).toHaveURL(/\/worker\/jobs\?sort=distance$/);
       await expect.poll(() => orderGap(nearJob.id, farJob.id)).toBeLessThan(0);
-      await expect(
-        page.getByRole("link", { name: "按距离", exact: true }),
-      ).toHaveAttribute("aria-current", "page");
+      await expect(jobSortSelect(page, "zh-CN")).toHaveValue("distance");
 
-      // 点「按开始时间」回默认项：URL 不带 ?sort=start（避免两个等价
-      // URL），顺序恢复按开始时间，高亮换回来。
-      await startLink.click();
-      await expect(page).toHaveURL(/\/worker\/jobs$/);
+      // 选「开始时间」回默认项：URL 带 ?sort=start（原生 GET 表单会把
+      // 默认值也写进 URL，行为固定在测试里；服务端 parseJobSort 照常
+      // 解析），顺序恢复按开始时间，选中项换回来。
+      await chooseJobSort(page, "zh-CN", "start");
+      await expect(page).toHaveURL(/\/worker\/jobs\?sort=start$/);
       await expect.poll(() => orderGap(farJob.id, nearJob.id)).toBeLessThan(0);
-      await expect(
-        page.getByRole("link", { name: "按开始时间", exact: true }),
-      ).toHaveAttribute("aria-current", "page");
-      await expect(
-        page.getByRole("link", { name: "按距离", exact: true }),
-      ).not.toHaveAttribute("aria-current", "page");
+      await expect(jobSortSelect(page, "zh-CN")).toHaveValue("start");
     } finally {
       await switchLang(page, "en", "/worker/jobs");
       await cancelE2eJob("requester-1", farJob.id);
@@ -6527,7 +6514,7 @@ test.describe.serial("主链路", () => {
       await expectMapView();
 
       // 切「Distance」排序：URL 同时带 sort 与 view；视图切换项保留 sort。
-      await page.getByRole("link", { name: "Distance", exact: true }).click();
+      await chooseJobSort(page, "en", "distance");
       await expect(page).toHaveURL(/\/worker\/jobs\?sort=distance&view=map$/);
       await expectMapView();
       await expect(listLink).toHaveAttribute(
@@ -6541,8 +6528,10 @@ test.describe.serial("主链路", () => {
       await expect(page).toHaveURL(/\/worker\/jobs\?sort=distance$/);
       await expect(card).toHaveCount(1);
       await expect(listLink).toHaveAttribute("aria-current", "page");
-      await page.getByRole("link", { name: "Start time", exact: true }).click();
-      await expect(page).toHaveURL(/\/worker\/jobs$/);
+      // 切回默认排序：URL 带 ?sort=start（原生 GET 表单会把默认值也写进
+      // URL，行为固定在测试里，#2627）。
+      await chooseJobSort(page, "en", "start");
+      await expect(page).toHaveURL(/\/worker\/jobs\?sort=start$/);
       await expect(card).toHaveCount(1);
 
       // 非法值（全角近形字符）回落列表。

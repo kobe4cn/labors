@@ -38,11 +38,11 @@ export default {
   // 「suburb, city」（t 不支持插值，渲染时 split/join）。
   "worker.jobs.pickupArea": "Pickup: {area}",
   "worker.jobs.dropoffArea": "Drop-off: {area}",
-  // 列表的排序切换（#1829）：当前项带 aria-current，label 是切换条的
-  // 可访问名（nav aria-label）。
-  "worker.jobs.sort.label": "Sort",
-  "worker.jobs.sort.start": "Start time",
-  "worker.jobs.sort.distance": "Distance",
+  // 列表的排序下拉（#1829 改下拉，#2621 拆 2/4）：compactLabel 是 select
+  // 的可访问名（aria-label），选项用精简文案（中文不加「按」字头）。
+  "worker.jobs.sort.compactLabel": "Sort",
+  "worker.jobs.sort.option.start": "Start time",
+  "worker.jobs.sort.option.distance": "Distance",
   // 列表 / 地图视图切换与地图视图（#2574，ADR 0020）：一次加齐，接 Leaflet
   // 的下一张子票不再改字典。占位符渲染时 split/join：{km} 半径公里数、
   // {count} 张数、{area} 区域名。attribution 是 LINZ 署名链接的文字，
