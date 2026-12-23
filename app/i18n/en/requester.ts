@@ -393,6 +393,9 @@ export default {
   "requester.jobDetail.noShow.refundNote":
     "If you cancel, the full job price and Service Fee are refunded.",
   "requester.jobDetail.noShow.cancelAndRefund": "Cancel and refund in full",
+  // 取消后的说明（#2684）：Job 已取消（手动或自动取消）时卡片只剩这句。
+  "requester.jobDetail.noShow.cancelledNote":
+    "This job has been cancelled and refunded in full.",
   // 重新放出（#2660）：门槛满足时才显示的次要按钮；放出后 Job 回
   // open，其他 Worker 可以再 Grab。
   "requester.jobDetail.noShow.reopen": "Re-release to other workers",
