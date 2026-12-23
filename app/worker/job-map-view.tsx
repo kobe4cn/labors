@@ -225,6 +225,8 @@ export default function JobMapView({
   const mapRef = useRef<L.Map | null>(null);
   const popupRef = useRef<L.Popup | null>(null);
   const popupDivRef = useRef<HTMLDivElement | null>(null);
+  // 地图是否在缩放动画中（zoomstart → zoomend），见图钉 open()。
+  const zoomingRef = useRef(false);
   // 当前打开的弹出框属于哪个组（key 是中心点 `${lat},${lng}`）；null 是
   // 没有打开。弹出框内容用 createPortal 渲染 React 卡片（见下面）。
   const [openKey, setOpenKey] = useState<string | null>(null);
@@ -284,7 +286,13 @@ export default function JobMapView({
     map.fitBounds(nzBounds(), { padding: [24, 24] });
     // 缩放级别镜像到容器的 data-zoom（zoomend 时更新）：e2e 从这里读
     // 缩放级别（见上面 zoom 状态的注释）。map.off() 卸载时一起清掉。
-    map.on("zoomend", () => setZoom(map.getZoom()));
+    map.on("zoomstart", () => {
+      zoomingRef.current = true;
+    });
+    map.on("zoomend", () => {
+      zoomingRef.current = false;
+      setZoom(map.getZoom());
+    });
     addBasemap(map, basemapKey, () => mapRef.current === map);
     // 弹出框：复用同一个容器 div，点聚合点时 openOn 到对应位置；React
     // 用 createPortal 把该组的卡片列表渲染进这个 div（<Link> 仍在
@@ -332,6 +340,17 @@ export default function JobMapView({
         popup.setLatLng(group.center);
         popup.openOn(map);
         setOpenKey(group.key);
+        // 缩放动画（如刚切半径后的 fitBounds）进行中打开：autoPan 的
+        // panBy 会在动画结束时被 Leaflet 按动画终点重置掉，弹出框顶部
+        // 留在画布上沿外、压到半径按钮组下面（#2724 浏览器验收）。动画
+        // 结束后按实际位置再 autoPan 一次。
+        if (zoomingRef.current) {
+          map.once("zoomend", () => {
+            if (popupRef.current === popup && popup.isOpen()) {
+              popup.update();
+            }
+          });
+        }
       };
       marker.on("click", open);
       // 键盘：Leaflet 给图钉加了 role="button" 和 tabindex=0，但 Enter /
