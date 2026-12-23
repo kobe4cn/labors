@@ -479,6 +479,13 @@ export class DisputeAccessError extends Error {
 export const MAX_DISPUTE_PHOTOS = 5;
 
 /**
+ * No-show 申诉期限（#2671）：判定（Assignment 的 noShowAt）起 7×24 小时
+ * 内可申诉，过期后 openNoShowAppeal 拒绝、入口隐藏。路由层（Worker 任务
+ * 详情）复用这个常量决定是否显示申诉表单，不在页面重复写 7。
+ */
+export const NO_SHOW_APPEAL_WINDOW_MS = 7 * 24 * 3600_000;
+
+/**
  * Dispute 说明里照旧拒绝的控制字符：TAB 与其余 C0（NUL、VT、FF 等）、
  * DEL。只放行 LF（\n）——换行是说明的正常写法（#1328 用户已决定）。
  * 表单层（app/worker/dispute-form.ts）的判定必须与这里一致。
@@ -1572,6 +1579,17 @@ export function createDisputes(deps: DisputesDeps): Disputes {
       // 的 No-show 申诉。放在写存储之前。
       if (assignment.workerId !== workerId) {
         throw new DisputeStateError(assignmentId, "not the assigned worker");
+      }
+      // 申诉期限（#2671）：判定（noShowAt）后 7×24 小时内可申诉，判断用
+      // 严格大于——恰好到期仍可申诉。锁外判断没有 ABA 问题：noShowAt
+      // 判定后不变，时间只往前走。没有 noShowAt 不在这里报错，仍交给
+      // store 返回 undefined 走下面的「not judged no-show」。
+      if (
+        assignment.noShowAt !== undefined &&
+        clock.now().getTime() >
+          assignment.noShowAt.getTime() + NO_SHOW_APPEAL_WINDOW_MS
+      ) {
+        throw new DisputeStateError(assignmentId, "appeal window closed");
       }
       // 前置（withdrawn + noShowAt）、重复申诉（任何 kind 已有记录）与
       // kind 的写入都在 store.openNoShowAppeal（#2559）：返回 undefined

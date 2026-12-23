@@ -172,6 +172,13 @@ export default {
   "worker.assignment.noShow.appeal.statementLabel":
     "Explain why the No-show mark is wrong (required)",
   "worker.assignment.noShow.appeal.pending": "Appeal under review",
+  // 申诉期限（#2671）：判定后 7 天内可申诉，过期后申诉表单换成这行说明。
+  "worker.assignment.noShow.appeal.windowClosed":
+    "The No-show appeal window has closed (appeals must be made within 7 days).",
+  // 判定撤销（#2677 验收）：撤销说明替换红色的 Reliability −40 行（完整
+  // 口径待产品确认，状态签与时间线暂不标注）。
+  "worker.assignment.noShow.overturned":
+    "No-show overturned, Reliability deduction refunded.",
   "worker.assignment.noShow.appeal.error.statement.required":
     "Please explain why this No-show mark is wrong.",
   "worker.assignment.noShow.appeal.error.statement.invalidCharacters":
