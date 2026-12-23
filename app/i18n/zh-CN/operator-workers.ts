@@ -39,9 +39,10 @@ const zhCN: Record<keyof typeof enOperatorWorkers, string> = {
   "operator.workers.form.error.invalid_worker": "该工人不存在。",
   "operator.workers.form.error.already_banned": "该工人已被 Ban。",
   "operator.workers.form.error.not_banned": "该工人当前未被 Ban。",
-  // Ban 历史详情页（#2015）：按发生顺序，一条一行。
+  // Worker 详情页（#2015，标题按 #2699）：页头大标题是 Worker 名字。
   "operator.workers.detail.metaTitle": "Ban 历史 · Worko",
-  "operator.workers.detail.title": "Ban 历史",
+  "operator.workers.detail.fallbackTitle": "工人详情",
+  "operator.workers.detail.history.title": "Ban 历史",
   "operator.workers.detail.back": "返回列表",
   "operator.workers.detail.column.action": "动作",
   "operator.workers.detail.column.operator": "操作人",

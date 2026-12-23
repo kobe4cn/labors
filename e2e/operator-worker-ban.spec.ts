@@ -91,8 +91,12 @@ test("Operator 从导航「Workers」进入：下 Ban（带到期日）→ 列�
   await expect(page).toHaveURL(
     new RegExp(`/operator/workers/${banWorker!.id}$`),
   );
+  // #2699：h1 是 Worker 名字，「Ban history」降为 h2 区块标题。
   await expect(
-    page.getByRole("heading", { name: "Ban history", level: 1 }),
+    page.getByRole("heading", { name: WORKER_NAME, level: 1 }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "Ban history", level: 2 }),
   ).toBeVisible();
   await expectNavWorkersCurrent(page);
   const historyRows = page.locator("tbody tr");
@@ -118,8 +122,12 @@ test("Operator 从导航「Workers」进入：下 Ban（带到期日）→ 列�
   await expect(page).toHaveURL(
     new RegExp(`/operator/workers/${banWorker!.id}$`),
   );
+  // #2699：h1 是 Worker 名字，「Ban history」降为 h2 区块标题。
   await expect(
-    page.getByRole("heading", { name: "Ban history", level: 1 }),
+    page.getByRole("heading", { name: WORKER_NAME, level: 1 }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "Ban history", level: 2 }),
   ).toBeVisible();
   const allRows = page.locator("tbody tr");
   await expect(allRows).toHaveCount(2);

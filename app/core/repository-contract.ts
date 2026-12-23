@@ -3910,6 +3910,70 @@ export function repositoryContract(
       );
     });
 
+    it("transitionAssignmentAndJobWithEntries 的 jobPatch 能写 timeWindowEnd 与 originalTimeWindowEnd 并能读回；不传时不动这两列（#2705）", async () => {
+      const job = await repo.saveJob(newJob(1));
+      const claimed = await claimOrFail(repo, job.id, "worker-1");
+      // 先把 Assignment 判成 No-show（withdrawn + noShowAt），Job 保持
+      // grabbed——重新放出的入口状态。
+      const judged: Assignment = {
+        ...claimed,
+        status: "withdrawn",
+        noShowAt: GRABBED_AT,
+      };
+      expect(
+        await repo.transitionAssignment(
+          judged,
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toEqual(judged);
+
+      // 带延长补丁的转移：timeWindowEnd 写进 timeWindow.end（换新
+      // timeWindow 对象）、originalTimeWindowEnd 记下第一次延长前的
+      // 结束时间，与 reopenedAt、状态转移在同一次写入里落库（#2705）。
+      const reopenedAt = new Date("2026-01-05T11:00:00.000Z");
+      const timeWindowEnd = new Date("2026-01-06T00:00:00.000Z");
+      const originalTimeWindowEnd = new Date("2026-01-05T12:00:00.000Z");
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          judged,
+          preWithoutVariations("withdrawn", 0),
+          "open",
+          [],
+          { reopenedAt, timeWindowEnd, originalTimeWindowEnd },
+        ),
+      ).toEqual(judged);
+      const extended = await repo.getJob(job.id);
+      expect(extended?.status).toBe("open");
+      expect(extended?.timeWindow).toEqual({
+        start: new Date("2026-01-05T09:00:00.000Z"),
+        end: timeWindowEnd,
+      });
+      expect(extended?.originalTimeWindowEnd?.getTime()).toBe(
+        originalTimeWindowEnd.getTime(),
+      );
+
+      // 只带 reopenedAt 的转移（#2658 的调用形状）不动这两列：再抢后
+      // 再转移，延长后的结束时间与 originalTimeWindowEnd 都保持原值。
+      const regrabbed = await claimOrFail(repo, job.id, "worker-2");
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          { ...regrabbed, status: "withdrawn" },
+          preWithoutVariations("grabbed", 0),
+          "open",
+          [],
+          { reopenedAt: new Date("2026-01-05T12:00:00.000Z") },
+        ),
+      ).toEqual({ ...regrabbed, status: "withdrawn" });
+      const after = await repo.getJob(job.id);
+      expect(after?.timeWindow).toEqual({
+        start: new Date("2026-01-05T09:00:00.000Z"),
+        end: timeWindowEnd,
+      });
+      expect(after?.originalTimeWindowEnd?.getTime()).toBe(
+        originalTimeWindowEnd.getTime(),
+      );
+    });
+
     /**
      * 契约用例共用的前置（#963）：checkedIn、最后一条 Variation 被拒的
      * Assignment（免责退出 withdrawAfterRejectedVariation 读到的形状），

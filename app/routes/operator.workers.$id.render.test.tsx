@@ -9,13 +9,24 @@ import { describe, expect, it } from "vitest";
 
 import type { Lang } from "../i18n";
 import type { WorkerIdentityView } from "../operator/worker-identity-section";
-import { headingTagsByName, imgSrcsByName, linkHrefsByName } from "../test/markup";
+import {
+  headingTagsByName,
+  imgSrcsByName,
+  linkHrefsByName,
+  unescapeEntities,
+} from "../test/markup";
 import OperatorWorkerBanHistoryPage from "./operator.workers.$id";
+
+/** 渲染结果的可见文本（去掉标签、还原实体）：属性值不算显示出来。 */
+function visibleText(html: string): string {
+  return unescapeEntities(html.replace(/<[^>]+>/g, " "));
+}
 
 /** 与 loader 下发一致：行串已拼好，页面上不再取名字或格式化时间。 */
 type LoaderData = {
   lang: Lang;
-  workerName: string;
+  /** Worker 名字（#2699）：没有名字（会回落成 id）时 loader 下发 null。 */
+  workerName: string | null;
   avatarSrc: string | null;
   rows: Array<{
     actionLabel: string;
@@ -117,7 +128,47 @@ describe("/operator/workers/:id 详情页：Worker 头像（#2522）", () => {
       rows: ROWS,
     });
 
-    expect(headingTagsByName(html, 1, "Ban history")).toHaveLength(1);
+    // 页头大标题现在是 Worker 名字（#2699），不再断言「Ban history」h1。
+    expect(headingTagsByName(html, 1, "Ban Target 1940")).toHaveLength(1);
     expect(imgSrcsByName(html, "Profile photo of Ban Target 1940")).toEqual([]);
+  });
+});
+
+describe("/operator/workers/:id 详情页：页头标题与 Ban 历史区块（#2699）", () => {
+  it.each([
+    ["en", "Ban history"],
+    ["zh-CN", "Ban 历史"],
+  ] as const)(
+    "%s：有名字时 h1 恰好是名字，「Ban 历史」降为 h2 区块标题",
+    (lang, historyTitle) => {
+      const html = renderPage({
+        lang,
+        workerName: "Ban Target 1940",
+        avatarSrc: null,
+        rows: ROWS,
+      });
+
+      // h1 恰好 1 个且内容是 Worker 名字；「Ban 历史」不再出现在 h1。
+      expect(headingTagsByName(html, 1, "Ban Target 1940")).toHaveLength(1);
+      // 区块标题存在且恰好 1 个（先断言存在，再做下面的否定断言）。
+      expect(headingTagsByName(html, 2, historyTitle)).toHaveLength(1);
+      expect(headingTagsByName(html, 1, historyTitle)).toHaveLength(0);
+    },
+  );
+
+  it.each([
+    ["en", "Worker details"],
+    ["zh-CN", "工人详情"],
+  ] as const)("%s：没有名字时 h1 是兜底标题，页面不含 worker id", (lang, fallback) => {
+    const html = renderPage({
+      lang,
+      workerName: null,
+      avatarSrc: null,
+      rows: ROWS,
+    });
+
+    expect(headingTagsByName(html, 1, fallback)).toHaveLength(1);
+    // id 只用于路由地址（表单 action 等属性），不作为文本显示出来。
+    expect(visibleText(html)).not.toContain("w-1");
   });
 });

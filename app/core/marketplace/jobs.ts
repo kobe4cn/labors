@@ -15,7 +15,12 @@ import { netForJob, refundEntriesForJob } from "../job-refund";
 import type { LedgerEntry, NewLedgerEntry } from "../ledger";
 import { assertCents, MAX_JOB_PRICE_CENTS } from "../money";
 import type { Cents } from "../money";
-import { canReopen } from "../no-show-reopen";
+import { canReopen, earliestReopenEnd } from "../no-show-reopen";
+import {
+  maxReopenEnd,
+  validateReopenEnd,
+  type ReopenEndVerdict,
+} from "../no-show-reopen-extension";
 import { DEFAULT_NO_SHOW_GRACE_MINUTES, noShowGraceMinutesOf } from "../no-show";
 import { opsAlert } from "../ops-alert";
 import { canPayTopUp, exceedsPaymentLimit } from "../payment-limit";
@@ -125,6 +130,35 @@ export class JobNotHideableError extends Error {
     this.name = "JobNotHideableError";
     this.jobId = jobId;
   }
+}
+
+/**
+ * reopenAfterNoShow 带的延长目标不合法（#2705）：延长只能是合法
+ * Date、不早于当前结束时间、不晚于原结束时间 + 12 小时
+ *（maxReopenEnd，#2533）。校验在任何写入之前做，抛错时 Job、
+ * Assignment、账本都不动。reason 取 validateReopenEnd 的判定值。
+ */
+export class ReopenEndInvalidError extends Error {
+  readonly jobId: string;
+  readonly reason: Exclude<ReopenEndVerdict, "ok">;
+  constructor(jobId: string, reason: Exclude<ReopenEndVerdict, "ok">) {
+    super(
+      `job ${jobId} cannot be reopened with that Time Window end: ${reason}`,
+    );
+    this.name = "ReopenEndInvalidError";
+    this.jobId = jobId;
+    this.reason = reason;
+  }
+}
+
+/** 判断是否延长目标拒绝：instanceof 失效时按 name 兜底（理由同 isPaymentLimitExceededError）。 */
+export function isReopenEndInvalidError(
+  error: unknown,
+): error is ReopenEndInvalidError {
+  if (error instanceof ReopenEndInvalidError) {
+    return true;
+  }
+  return error instanceof Error && error.name === "ReopenEndInvalidError";
 }
 
 /**
@@ -534,15 +568,25 @@ export interface JobCommands {
    * 可以再 Grab（#2598 放宽的唯一索引兜住）。门槛（#2533 已拍板补充，
    * canReopen）：Time Window 剩余时间 ≥ 宽限 + 60 分钟路程、相等算
    * 可以——不够就拒绝且什么都不写，避免放出后立刻到期全额退款
-   *（#2556）。#2558 会给本命令加 newEnd 参数延长结束时间，本票先按
-   * 现有 end 判。别人的 Job、不存在、不是 grabbed、当前 Assignment
-   * 不是 withdrawn + noShowAt 都抛错且不改动；与取消（含 #2553 的
-   * 自动取消）并发时只有一方成功——条件更新按
-   * preconditionOf("withdrawn") 走 transitionAssignmentAndJobWithEntries，
-   * 同一 Job 上有 seq 更大且未放弃的 Assignment 时被仓储条件挡下
-   *（#2657），输的一方报 concurrent state change。
+   *（#2556）。newEnd（可选，#2705）：把 Time Window 的结束时间往后延。
+   * 只能是合法 Date、不早于当前结束时间、不晚于原结束时间 + 12 小时
+   *（maxReopenEnd：第一次延长前是 timeWindow.end，延长过之后按
+   * originalTimeWindowEnd 算，上限不随已延长的结束时间推移），不合法
+   * 抛 ReopenEndInvalidError；门槛按延长后的结束时间判断。第一次延长
+   * 把原结束时间写进 originalTimeWindowEnd，与 reopenedAt、状态转移在
+   * 同一次写入落库；再延长不改它，上限仍按它算。别人的 Job、不存在、
+   * 不是 grabbed、当前 Assignment 不是 withdrawn + noShowAt 都抛错且
+   * 不改动；与取消（含 #2553 的自动取消）并发时只有一方成功——条件
+   * 更新按 preconditionOf("withdrawn") 走
+   * transitionAssignmentAndJobWithEntries，同一 Job 上有 seq 更大且未
+   * 放弃的 Assignment 时被仓储条件挡下（#2657），输的一方报
+   * concurrent state change。
    */
-  reopenAfterNoShow(requesterId: string, jobId: string): Promise<Job>;
+  reopenAfterNoShow(
+    requesterId: string,
+    jobId: string,
+    newEnd?: Date,
+  ): Promise<Job>;
   /**
    * reopenAfterNoShow 的门槛查询（#2658）：能重新放出返回 true。
    * Job 不存在、不是本人名下、不是 grabbed、当前 Assignment 不是
@@ -550,6 +594,21 @@ export interface JobCommands {
    * 不写任何东西，页面按钮的可用性按它判断。
    */
   canReopenAfterNoShow(requesterId: string, jobId: string): Promise<boolean>;
+  /**
+   * reopenAfterNoShow 的延长选项（#2705，给页面的只读查询）：返回
+   * 当前结束时间 currentEnd、本次延长上限 maxEnd（原结束时间 +
+   * REOPEN_MAX_EXTENSION_HOURS 小时）与满足重新放出门槛的最早结束
+   * 时间 earliestEnd（now + 宽限 + 60 分钟，#2556）。取数与权限判定
+   * 和 canReopenAfterNoShow 一致——Job 不存在、不是本人名下、不是
+   * grabbed、当前 Assignment 不是 withdrawn + noShowAt 时返回
+   * undefined。查询不抛错、不写任何东西，查库次数固定。
+   */
+  reopenOptionsAfterNoShow(
+    requesterId: string,
+    jobId: string,
+  ): Promise<
+    { currentEnd: Date; maxEnd: Date; earliestEnd: Date } | undefined
+  >;
   /**
    * 该 Job 的 Requester 隐藏支付失败的单（#1413，#695 决定 Q2=A）：
    * 经 repo.hideFailedJob 写 hiddenAt（时间取 marketplace 时钟），不
@@ -1755,7 +1814,7 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       return cancelled;
     },
 
-    async reopenAfterNoShow(requesterId, jobId) {
+    async reopenAfterNoShow(requesterId, jobId, newEnd) {
       const job = await repo.getJob(jobId);
       if (job === undefined) {
         throw new Error(`job ${jobId} not found`);
@@ -1787,32 +1846,70 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
           }`,
         );
       }
-      // 门槛在写之前核对（#2533 已拍板：剩余 ≥ 宽限 + 60 分钟路程）：
-      // 不够时抛错，Job、Assignment、账本都不动。
+      // 延长目标在写之前校验（#2705）：不合法直接抛错，Job、
+      // Assignment、账本都不动。
+      let targetEnd = job.timeWindow.end;
+      if (newEnd !== undefined) {
+        const verdict = validateReopenEnd(job, newEnd);
+        if (verdict !== "ok") {
+          throw new ReopenEndInvalidError(jobId, verdict);
+        }
+        targetEnd = newEnd;
+      }
+      // 门槛在写之前核对（#2533 已拍板：剩余 ≥ 宽限 + 60 分钟路程），
+      // 延长时按延长后的结束时间判断（#2705）：不够时抛错，都不动。
       const now = clock.now();
-      if (!canReopen(job, await noShowGraceFor(repo, job), now)) {
+      const grace = await noShowGraceFor(repo, job);
+      if (
+        !canReopen(
+          { ...job, timeWindow: { ...job.timeWindow, end: targetEnd } },
+          grace,
+          now,
+        )
+      ) {
         throw new Error(
           `job ${jobId} cannot be reopened by requester ${requesterId}: not enough time left before the Time Window ends`,
         );
       }
       // Assignment 条件更新 + Job 回 open + reopenedAt 在同一个事务
       // （transitionAssignmentAndJobWithEntries 的 jobPatch，#2658）：
-      // entries 为空——重新放出不动账本。与取消、再 Grab 并发时只有
-      // 一方成功（前置条件 + #2657 的仓储条件），undefined 转成
-      // concurrent state change（同 cancelNoShowJob 的口径）。
+      // entries 为空——重新放出不动账本。延长时（#2705）新结束时间与
+      // 第一次延长前的结束时间随同一次写入落库；originalTimeWindowEnd
+      // 只在原值为空时写——第二次延长不改它，上限仍按第一次的算。
+      // 与取消、再 Grab 并发时只有一方成功（前置条件 + #2657 的仓储
+      // 条件），undefined 转成 concurrent state change（同
+      // cancelNoShowJob 的口径）。
       const next = await repo.transitionAssignmentAndJobWithEntries(
         active,
         preconditionOf("withdrawn", active),
         "open",
         [],
-        { reopenedAt: now },
+        newEnd === undefined
+          ? { reopenedAt: now }
+          : {
+              reopenedAt: now,
+              timeWindowEnd: newEnd,
+              ...(job.originalTimeWindowEnd === undefined
+                ? { originalTimeWindowEnd: job.timeWindow.end }
+                : {}),
+            },
       );
       if (next === undefined) {
         throw new Error(
           `job ${jobId} cannot be reopened by requester ${requesterId}: concurrent state change`,
         );
       }
-      return { ...job, status: "open", reopenedAt: now };
+      return {
+        ...job,
+        status: "open",
+        reopenedAt: now,
+        ...(newEnd === undefined
+          ? {}
+          : { timeWindow: { ...job.timeWindow, end: newEnd } }),
+        ...(newEnd === undefined || job.originalTimeWindowEnd !== undefined
+          ? {}
+          : { originalTimeWindowEnd: job.timeWindow.end }),
+      };
     },
 
     async canReopenAfterNoShow(requesterId, jobId) {
@@ -1836,6 +1933,36 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         return false;
       }
       return canReopen(job, await noShowGraceFor(repo, job), clock.now());
+    },
+
+    async reopenOptionsAfterNoShow(requesterId, jobId) {
+      // 取数与权限判定和 canReopenAfterNoShow 同一套（#2705）：不对的
+      // 一律 undefined，不抛错、不写任何东西。
+      const job = await repo.getJob(jobId);
+      if (
+        job === undefined ||
+        job.requesterId !== requesterId ||
+        job.status !== "grabbed"
+      ) {
+        return undefined;
+      }
+      const active = currentAssignmentForJob(
+        await repo.listAssignments(),
+        job.id,
+      );
+      if (
+        active === undefined ||
+        active.status !== "withdrawn" ||
+        active.noShowAt === undefined
+      ) {
+        return undefined;
+      }
+      const grace = await noShowGraceFor(repo, job);
+      return {
+        currentEnd: job.timeWindow.end,
+        maxEnd: maxReopenEnd(job),
+        earliestEnd: earliestReopenEnd(grace, clock.now()),
+      };
     },
 
     async hideJob(requesterId, jobId) {
