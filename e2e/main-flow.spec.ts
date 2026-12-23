@@ -6459,8 +6459,13 @@ test.describe.serial("主链路", () => {
       expect(leafletRequests).toEqual([]);
 
       // 列表里的距离文案与 Mount Wellington 取货单数（弹出框要对得上）。
+      // 标题 / 价格也在这里按字符串记下：切到地图后列表卸载（视图互斥），
+      // 不能再回列表定位取文本（#2637）。
       const distanceA = await cardA.getByTestId("job-distance").innerText();
       const distanceB = await cardB.getByTestId("job-distance").innerText();
+      const titleA = await cardA.getByRole("heading").innerText();
+      const priceA = await cardA.getByTestId("job-price").innerText();
+      const titleB = await cardB.getByRole("heading").innerText();
       const mwCount = await page
         .locator("ul a[href^='/worker/jobs/']")
         .filter({ hasText: "Mount Wellington, Auckland" })
@@ -6482,6 +6487,13 @@ test.describe.serial("主链路", () => {
       await expect(page.getByTestId("job-map-attribution")).toContainText(
         "CC BY 4.0",
       );
+      // 署名是可点的链接，指向 LINZ 署名页（#2637：CC BY 4.0 要求链到
+      // 官方页，ADR 0020；job-map-frame 的 LINZ_ATTRIBUTION_URL）。
+      await expect(
+        page
+          .getByTestId("job-map-attribution")
+          .getByRole("link", { name: "CC BY 4.0" }),
+      ).toHaveAttribute("href", "https://www.linz.govt.nz/linz-copyrights");
 
       // Mount Wellington 聚合点：数字等于列表里该区域的单数。
       const cluster = frame.getByRole("img", {
@@ -6551,9 +6563,15 @@ test.describe.serial("主链路", () => {
       const popupB = popup.locator(`a[href="/worker/jobs/${jobB.id}"]`);
       await expect(popupA.getByTestId("job-distance")).toHaveText(distanceA);
       await expect(popupB.getByTestId("job-distance")).toHaveText(distanceB);
-      await expect(popupA.getByTestId("job-price")).toBeVisible();
+      // 卡片标题、价格与列表里同一单一致（#2637：卡片与列表共用
+      // OpenJobCard、同一份行，标题是 h2；对照的是切地图前记下的
+      // titleA / priceA / titleB 字符串）。
+      await expect(popupA.getByRole("heading")).toHaveText(titleA);
+      await expect(popupA.getByTestId("job-price")).toHaveText(priceA);
+      await expect(popupB.getByRole("heading")).toHaveText(titleB);
 
-      // 半径按钮：点 10 km / 50 km 各自变成选中态。弹出框开着时切半径
+      // 半径按钮：10 / 20 / 50 km 逐档点过去，各自变成选中态（#2637：
+      // 三档都要能切，之前的循环漏了中间档 20）。弹出框开着时切半径
       // 先关掉弹出框（#2575 review：fitBounds 改了缩放，开着的弹出框顶部
       // 会滑到画布上沿外被裁掉）——进循环前弹出框是开着的。
       // 缩放级别读地图容器的 data-zoom（zoomend 时由视图更新）：矢量底图
@@ -6580,9 +6598,10 @@ test.describe.serial("主链路", () => {
       const radius = frame.getByRole("group", { name: "Radius", exact: true });
       await expect(frame.locator(".leaflet-popup")).toHaveCount(1);
       // 半径 fitBounds 的缩放动画在下一帧才开始：先等缩放级别朝预期方向
-      // 变了（10 km 放大、50 km 缩小），再等动画停下，不读到上一档的旧值。
+      // 变了（10 km 放大，20 / 50 km 依次缩小），再等动画停下，不读到
+      // 上一档的旧值。
       let zoomPrev = await settledZoom();
-      for (const km of [10, 50]) {
+      for (const km of [10, 20, 50]) {
         const button = radius.getByRole("button", {
           name: `${km} km`,
           exact: true,
@@ -6624,13 +6643,22 @@ test.describe.serial("主链路", () => {
         .click();
       await expect(frame.locator(".leaflet-popup")).toHaveCount(0);
 
-      // 推送刷新不改用户调过的视野（#2575 review）：点「+」放大一级，
-      // 别人发布一张新单触发 useJobListLive 重新加载后，缩放级别不变
-      //（曾因 homeCenter 新对象让半径圈 effect 重跑 fitBounds、跳回初始
-      // 视野）。
+      // 推送刷新不改用户调过的视野（#2575 review）：点「+」放大一级再
+      // 「−」退回（#2637：两枚按钮都验过），别人发布一张新单触发
+      // useJobListLive 重新加载后，缩放级别不变（曾因 homeCenter 新对象
+      // 让半径圈 effect 重跑 fitBounds、跳回初始视野）。
       const zoomBefore = await settledZoom();
+      // 缩放控件挂在左下角容器里（#2637：job-map-view 用
+      // L.control.zoom({ position: "bottomleft" })，Leaflet 把它放
+      // .leaflet-bottom.leaflet-left）。
+      await expect(
+        frame.locator(".leaflet-bottom.leaflet-left .leaflet-control-zoom"),
+      ).toHaveCount(1);
       await frame.locator(".leaflet-control-zoom-in").click();
       await expect.poll(tileZoom).toBe(zoomBefore + 1);
+      // 「−」退回原级别：+ / − 两个按钮都驱动 data-zoom（#2637）。
+      await frame.locator(".leaflet-control-zoom-out").click();
+      await expect.poll(tileZoom).toBe(zoomBefore);
       jobC = await publishE2eJob("requester-1", "E2E map cluster job C");
       const clusterAfter = frame.getByRole("img", {
         name: `${mwCount + 1} jobs in Mount Wellington, Auckland`,
@@ -6650,8 +6678,8 @@ test.describe.serial("主链路", () => {
         await expect(zoomAnim).toHaveCount(0, { timeout: 0 });
         const second = await tileZoom();
         expect([first, second], "推送刷新后缩放级别不变").toEqual([
-          zoomBefore + 1,
-          zoomBefore + 1,
+          zoomBefore,
+          zoomBefore,
         ]);
       }).toPass({ timeout: 10_000 });
 
