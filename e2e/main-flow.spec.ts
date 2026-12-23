@@ -217,6 +217,9 @@ const IV_APPROVE_OPERATOR_PHONE = "+642100025931";
 // #2644 两个标签页同时提交核验的专用号：现建的已核验 Worker（repo 现建，
 // 自动附 verified 记录），不复用种子 worker，避开 60 秒发码限频。
 const IV_TWO_TABS_WORKER_PHONE = "+642100026440";
+// #2665 核验页「已通过」说明的专用号：现建的已核验 Worker（repo 现建，自动
+// 附 verified 记录），不复用种子 worker，避开 60 秒发码限频。
+const IV_VERIFIED_HINT_WORKER_PHONE = "+642100026650";
 // #1610：从没发过码的临时号（不在 seed / 夹具里，也没有用例给它发码）。
 // 登录页验证码步骤的用例拿它提交错误验证码，action 回 no_challenge：不写
 // 库、不计尝试次数，用几次都不影响别的账号。
@@ -23294,12 +23297,74 @@ test.describe.serial("主链路", () => {
         .locator('input[name="selfie"]')
         .setInputFiles({ ...PLACEHOLDER_PHOTO, name: "selfie.png" });
       await zhSubmit.click();
+      // #2665：合法提交 302 回 /worker/identity?submitted=1，顶部 role=status
+      // 播报「已提交」。
+      await expect(page).toHaveURL(/\/worker\/identity\?submitted=1$/);
+      await expect(page.getByRole("status").filter({ hasText: "已提交，我们会尽快审核。" })).toHaveCount(1);
       await expect(page.getByTestId("identity-status")).toHaveText("待审核");
       await expect(zhSubmit).toHaveCount(0);
       await expect(identityForm).toHaveCount(0);
       await expect(page.getByText("新西兰驾照")).toBeVisible();
       await expect(page.locator("img")).toHaveCount(0);
       await expect(page.locator('a[href*="/photos"]')).toHaveCount(0);
+    } finally {
+      await context.close();
+    }
+  });
+
+  // #2665（身份核验 16c/16）：已通过核验的 Worker 打开 /worker/identity，
+  // 「再次提交」标题与表单之间有一句说明（中英文各一次），没有「已提交」
+  // 提示；地址带 ?submitted=1 时提交一张缺照片的表单（action 回 400），字段
+  // 错误出现、成功提示不显示。合法提交跳 ?submitted=1 并显示提示由上面
+  // #2542 用例覆盖；pending / rejected / 未提交不显示说明、?submitted=0 与空
+  // 串的 loader 结果由 app/routes/worker.identity.test.tsx 覆盖。
+  test("已通过核验：「再次提交」表单上方显示说明，400 时不显示已提交提示，zh-CN 显示中文（#2665）", async ({
+    browser,
+  }) => {
+    // repo 建 Worker 会自动附一条 verified 记录（#2518）。
+    await repo.createUser({ phone: IV_VERIFIED_HINT_WORKER_PHONE, role: "worker" });
+    const context = await browser.newContext({ baseURL: process.env.E2E_BASE_URL });
+    try {
+      const page = await context.newPage();
+      await login(page, IV_VERIFIED_HINT_WORKER_PHONE, "/worker/identity");
+      await expect(page.getByTestId("identity-status")).toHaveText("Verified");
+      const identityForm = page.locator('form[enctype="multipart/form-data"]');
+      await expect(identityForm).toHaveCount(1);
+      await expect(page.getByRole("heading", { name: "Submit again" })).toBeVisible();
+      const hint = page.getByTestId("identity-verified-resubmit-hint");
+      await expect(hint).toHaveCount(1);
+      await expect(hint).toHaveText(
+        "You're already verified. Only resubmit if you're changing your photo or your ID has expired.",
+      );
+      // 位置：紧跟「再次提交」标题、在 <Form> 之前。
+      expect(
+        await hint.evaluate((element) => ({
+          previous: element.previousElementSibling?.textContent,
+          next: element.nextElementSibling?.tagName,
+        })),
+      ).toEqual({ previous: "Submit again", next: "FORM" });
+      await expect(page.getByTestId("identity-submitted")).toHaveCount(0);
+
+      // ?submitted=1 下提交缺照片的表单：400 有字段错误，成功提示不显示。
+      await page.goto("/worker/identity?submitted=1");
+      await expect(
+        page.getByRole("status").filter({ hasText: "Submitted. We'll review it soon." }),
+      ).toHaveCount(1);
+      await page.getByLabel("Document type").selectOption("passport");
+      await page.getByLabel("ID expiry date").fill(`${new Date().getFullYear() + 3}-06-30`);
+      await identityForm.evaluate((form: HTMLFormElement) => {
+        form.noValidate = true;
+      });
+      await page.getByRole("button", { name: "Submit for review" }).click();
+      await expect(page.getByText("Add a photo of your ID.")).toBeVisible();
+      await expect(page.getByTestId("identity-status")).toHaveText("Verified");
+      await expect(page.getByTestId("identity-submitted")).toHaveCount(0);
+
+      await switchLang(page, "zh-CN", "/worker/identity");
+      await expect(page.getByTestId("identity-status")).toHaveText("已通过");
+      await expect(page.getByRole("heading", { name: "重新提交" })).toBeVisible();
+      await expect(hint).toHaveCount(1);
+      await expect(hint).toHaveText("你已通过核验。只有更换头像或证件到期时才需要重新提交。");
     } finally {
       await context.close();
     }
