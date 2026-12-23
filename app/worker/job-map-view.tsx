@@ -74,6 +74,35 @@ const POPUP_MAX_WIDTH = 300;
  * 默认 50px 太窄）；加上弹出框内边距在 390px 视口下仍不超出屏幕。
  */
 const POPUP_MIN_WIDTH = 260;
+/** autoPan 留给画布四边的余量（px）。 */
+const POPUP_PAD = 12;
+/**
+ * 弹出框内容区之外的高度：内容外边距 13+13、外框 1+1、尖角 20、
+ * 尖角下方外边距 20，取整 50。
+ */
+const POPUP_CHROME = 50;
+/** 内容区高度下限：画布再矮也至少露出标题和一张卡片。 */
+const POPUP_MIN_HEIGHT = 120;
+
+/**
+ * 按画布实际高度给弹出框设 maxHeight，并把左下角缩放控件的高度算进底部
+ * 余量（#2725 CI）：图例占了地图框顶部后画布变矮，组里卡片一多，弹出框
+ * 会比画布高，autoPan 放不下，底部压到缩放控件上。超过上限时 Leaflet
+ * 让内容区滚动（leaflet-popup-scrolled）。
+ */
+function fitPopupToCanvas(map: L.Map, popup: L.Popup): void {
+  const el = map.getContainer();
+  const zoomEl = el.querySelector<HTMLElement>(".leaflet-control-zoom");
+  // 控件自身高度 + Leaflet 控件外边距 10px。
+  const zoomSpace = zoomEl === null ? 0 : zoomEl.offsetHeight + 10;
+  const bottom = POPUP_PAD + zoomSpace;
+  popup.options.autoPanPaddingTopLeft = L.point(POPUP_PAD, POPUP_PAD);
+  popup.options.autoPanPaddingBottomRight = L.point(POPUP_PAD, bottom);
+  popup.options.maxHeight = Math.max(
+    POPUP_MIN_HEIGHT,
+    el.clientHeight - POPUP_PAD - bottom - POPUP_CHROME,
+  );
+}
 /** 半径按钮的样式（写法同列表页切换条：选中态高亮，触控高度不小于 44px）。 */
 function radiusClass(selected: boolean): string {
   return `inline-flex min-h-11 items-center rounded-control border px-4 text-sm font-medium ${
@@ -339,6 +368,7 @@ export default function JobMapView({
           return;
         }
         popup.setLatLng(group.center);
+        fitPopupToCanvas(map, popup);
         popup.openOn(map);
         setOpenKey(group.key);
         // 缩放动画（如刚切半径后的 fitBounds）进行中打开：autoPan 的
@@ -348,6 +378,7 @@ export default function JobMapView({
         if (zoomingRef.current) {
           map.once("zoomend", () => {
             if (popupRef.current === popup && popup.isOpen()) {
+              fitPopupToCanvas(map, popup);
               popup.update();
             }
           });
@@ -453,7 +484,12 @@ export default function JobMapView({
     if (openGroup === null) {
       return;
     }
-    popupRef.current?.update();
+    const map = mapRef.current;
+    const popup = popupRef.current;
+    if (map !== null && popup !== null) {
+      fitPopupToCanvas(map, popup);
+      popup.update();
+    }
   }, [openGroup, basis, lang]);
 
   return (
