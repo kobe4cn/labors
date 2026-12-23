@@ -1,8 +1,9 @@
-// Operator Worker 详情页的只读「身份核验」区块（#2649，15b/15）：核验
-// 状态、证件类型、有效期、审核时录入的法定姓名与证件号码（已在 loader
-// 解密，ADR 0021「只在 Operator 页解密」），以及证件照是否已删除——未删
-// 时显示证件照与自拍（走 /photos/:ref，访问控制 #2515 已做好），已删时
-// 不渲染证件照 <img>、显示「已删除」，自拍不受删除规则影响。
+// Operator Worker 详情页的只读「身份核验」区块（#2649，15b/15；#2683
+// 并入）：核验状态、证件类型、有效期、最近一次审核时间、被驳回过时的最近
+// 一次驳回理由，以及证件照是否已删除——未删时显示证件照与自拍（走
+// /photos/:ref，访问控制 #2515 已做好），已删时不渲染证件照 <img>、显示
+// 「已删除」，自拍不受删除规则影响。法定姓名与证件号码不在本区块显示
+//（用户 2026-12-23 拍板，ADR 0021），「点开查看并记审计日志」另开票。
 // 「调查中，暂停删除」标记的只读显示由下一张子票接上（#2527），本票只在
 // 视图类型里预留 hold 字段。
 import type { IdentityDocumentType } from "../core/identity-verification";
@@ -16,26 +17,19 @@ import {
   type IdentityStatusView,
 } from "../ui/identity-status";
 
-/**
- * 一项审核时录入的敏感字段（法定姓名 / 证件号码）：没有通过的核验记录时
- * 为 null（不渲染该行）；解不开时渲染「无法解密」，明文与密文都不下发。
- */
-export type SensitiveTextView =
-  | { kind: "text"; value: string }
-  | { kind: "undecryptable" }
-  | null;
-
 /** 最新一条核验记录的详情（没有任何记录时整个区块只显示状态）。 */
 export type WorkerIdentityDetailsView = {
   documentType: IdentityDocumentType;
   expiresOn: string;
+  /** 最近一次审核时间，loader 已按界面语言格式化；还没审核过时为 null。 */
+  reviewedAtLabel: string | null;
+  /** 被驳回过时的最近一次驳回理由（Operator 填的原文）；没被驳回过为 null。 */
+  rejectReason: string | null;
   /** 证件照已被保留规则删除（#2524）；自拍不删，常显示。 */
   idPhotoDeleted: boolean;
   /** ref 形状不合格（如种子数据的占位 ref）按没有照片处理，不拼 /photos 链接。 */
   idPhotoSrc: string | null;
   selfieSrc: string | null;
-  legalName: SensitiveTextView;
-  idNumber: SensitiveTextView;
 };
 
 /** loader 下发的身份核验视图：只读区块的 props。 */
@@ -90,27 +84,25 @@ export function WorkerIdentitySection({
                 {formatDayKey(identity.details.expiresOn, lang)}
               </dd>
             </div>
-            {identity.details.legalName !== null && (
-              <div data-testid="operator-worker-identity-legal-name">
+            <div>
+              <dt className="text-[13px] font-medium text-muted-foreground">
+                {t(lang, "operator.workers.detail.identity.reviewedAt")}
+              </dt>
+              <dd
+                data-testid="operator-worker-identity-reviewed-at"
+                className="mt-0.5 tabular-nums"
+              >
+                {identity.details.reviewedAtLabel ??
+                  t(lang, "operator.workers.detail.identity.notReviewed")}
+              </dd>
+            </div>
+            {identity.details.rejectReason !== null && (
+              <div data-testid="operator-worker-identity-reject-reason" className="sm:col-span-2">
                 <dt className="text-[13px] font-medium text-muted-foreground">
-                  {t(lang, "operator.workers.detail.identity.legalName")}
+                  {t(lang, "operator.workers.detail.identity.rejectReason")}
                 </dt>
-                <dd className="mt-0.5">
-                  {identity.details.legalName.kind === "text"
-                    ? identity.details.legalName.value
-                    : t(lang, "operator.workers.detail.identity.undecryptable")}
-                </dd>
-              </div>
-            )}
-            {identity.details.idNumber !== null && (
-              <div data-testid="operator-worker-identity-id-number">
-                <dt className="text-[13px] font-medium text-muted-foreground">
-                  {t(lang, "operator.workers.detail.identity.idNumber")}
-                </dt>
-                <dd className="mt-0.5">
-                  {identity.details.idNumber.kind === "text"
-                    ? identity.details.idNumber.value
-                    : t(lang, "operator.workers.detail.identity.undecryptable")}
+                <dd className="mt-0.5 whitespace-pre-wrap break-words">
+                  {identity.details.rejectReason}
                 </dd>
               </div>
             )}

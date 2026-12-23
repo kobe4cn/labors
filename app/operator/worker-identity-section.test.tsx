@@ -1,8 +1,10 @@
-// WorkerIdentitySection 的渲染测试（#2649，15b/15）：证件照未删时渲染
-// 证件照与自拍两张 <img>（src 是 /photos/<ref>）、已删时不渲染证件照
-// <img> 而显示「已删除」（自拍不受删除规则影响）、解不开的密文显示
-// 「无法解密」、没有记录时整个区块只显示「未提交」。服务端渲染断言的
-// 写法照 app/routes/requester.jobs.render.test.tsx。
+// WorkerIdentitySection 的渲染测试（#2649，15b/15；#2683 并入）：证件照
+// 未删时渲染证件照与自拍两张 <img>（src 是 /photos/<ref>）、已删时不渲染
+// 证件照 <img> 而显示「已删除」（自拍不受删除规则影响）；最近一次审核
+// 时间与驳回理由按语言显示，还没审核过显示「尚未审核」、没被驳回过不渲染
+// 驳回理由那一行；没有记录时整个区块只显示「未提交」。法定姓名与证件号码
+// 不在本区块显示（2026-12-23 拍板，ADR 0021），没有对应的标签。服务端
+// 渲染断言的写法照 app/routes/requester.jobs.render.test.tsx。
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
@@ -20,15 +22,21 @@ const view = (overrides?: Partial<WorkerIdentityView>): WorkerIdentityView => ({
   details: {
     documentType: "passport",
     expiresOn: "2030-01-01",
+    reviewedAtLabel: "2 Dec 2026, 1:00 pm",
+    rejectReason: null,
     idPhotoDeleted: false,
     idPhotoSrc: `/photos/${ID_PHOTO_REF}`,
     selfieSrc: `/photos/${SELFIE_REF}`,
-    legalName: { kind: "text", value: "Serena Worker" },
-    idNumber: { kind: "text", value: "E1234567" },
   },
   hold: null,
   ...overrides,
 });
+
+const rejectedView = (rejectReason: string, reviewedAtLabel: string) =>
+  view({
+    status: "rejected",
+    details: { ...view().details!, reviewedAtLabel, rejectReason },
+  });
 
 describe("WorkerIdentitySection", () => {
   it("证件照未删：渲染证件照与自拍两张 <img>，src 是 /photos/<ref>", () => {
@@ -39,10 +47,68 @@ describe("WorkerIdentitySection", () => {
     expect(html).toContain(`src="/photos/${ID_PHOTO_REF}"`);
     expect(html).toContain(`src="/photos/${SELFIE_REF}"`);
     expect(html).toContain("ID photo submitted by the Worker");
-    // 已解密的明文与状态、字段标签一起下发（本页就是解密的出口）。
-    expect(html).toContain("Serena Worker");
-    expect(html).toContain("E1234567");
     expect(html).toContain("Identity verification");
+  });
+
+  it("已通过、没被驳回过（en）：显示审核时间，不渲染驳回理由那一行，没有姓名 / 证件号码标签", () => {
+    const html = renderToStaticMarkup(
+      <WorkerIdentitySection lang="en" identity={view()} />,
+    );
+
+    // 先断言区块与审核时间行存在，否定断言才不会空过。
+    expect(html).toContain("Verified");
+    expect(html).toContain("Last reviewed");
+    expect(html).toContain("2 Dec 2026, 1:00 pm");
+    expect(html).not.toContain("operator-worker-identity-reject-reason");
+    expect(html).not.toContain("Latest rejection reason");
+    expect(html).not.toContain("Legal name");
+    expect(html).not.toContain("ID number");
+  });
+
+  it("已驳回（en）：显示状态、审核时间与驳回理由原文", () => {
+    const html = renderToStaticMarkup(
+      <WorkerIdentitySection
+        lang="en"
+        identity={rejectedView("Photo is blurry", "3 Dec 2026, 9:30 am")}
+      />,
+    );
+
+    expect(html).toContain("Rejected");
+    expect(html).toContain("Last reviewed");
+    expect(html).toContain("3 Dec 2026, 9:30 am");
+    expect(html).toContain("Latest rejection reason");
+    expect(html).toContain("Photo is blurry");
+  });
+
+  it("已驳回（zh-CN）：标签是中文，显示审核时间与驳回理由原文", () => {
+    const html = renderToStaticMarkup(
+      <WorkerIdentitySection
+        lang="zh-CN"
+        identity={rejectedView("证件照模糊", "2026年12月3日 09:30")}
+      />,
+    );
+
+    expect(html).toContain("已驳回");
+    expect(html).toContain("最近审核时间");
+    expect(html).toContain("2026年12月3日 09:30");
+    expect(html).toContain("最近一次驳回理由");
+    expect(html).toContain("证件照模糊");
+  });
+
+  it("待审核、还没审核过：审核时间显示「尚未审核」（中英文）", () => {
+    const pending = view({
+      status: "pending",
+      details: { ...view().details!, reviewedAtLabel: null },
+    });
+    const en = renderToStaticMarkup(
+      <WorkerIdentitySection lang="en" identity={pending} />,
+    );
+    const zh = renderToStaticMarkup(
+      <WorkerIdentitySection lang="zh-CN" identity={pending} />,
+    );
+
+    expect(en).toContain("Not reviewed yet");
+    expect(zh).toContain("尚未审核");
   });
 
   it("证件照已删：不渲染证件照 <img>、显示「已删除」，自拍 <img> 还在", () => {
@@ -71,26 +137,10 @@ describe("WorkerIdentitySection", () => {
 
     expect(html).toContain("Not submitted");
     expect(html).not.toContain("<img");
-    expect(html).not.toContain("Serena Worker");
+    expect(html).not.toContain("Last reviewed");
   });
 
-  it("解不开的密文：该字段显示「无法解密」，不显示明文", () => {
-    const html = renderToStaticMarkup(
-      <WorkerIdentitySection
-        lang="en"
-        identity={view({
-          details: { ...view().details!, legalName: { kind: "undecryptable" } },
-        })}
-      />,
-    );
-
-    expect(html).toContain("Cannot be decrypted");
-    expect(html).not.toContain("Serena Worker");
-    // 另一项不受影响。
-    expect(html).toContain("E1234567");
-  });
-
-  it("中文界面：标题、字段标签与状态是中文", () => {
+  it("中文界面：标题、字段标签与状态是中文，没有法定姓名 / 证件号码标签", () => {
     const html = renderToStaticMarkup(
       <WorkerIdentitySection lang="zh-CN" identity={view()} />,
     );
@@ -98,8 +148,9 @@ describe("WorkerIdentitySection", () => {
     expect(html).toContain("身份核验");
     expect(html).toContain("证件类型");
     expect(html).toContain("有效期");
-    expect(html).toContain("法定姓名");
-    expect(html).toContain("证件号码");
+    expect(html).toContain("最近审核时间");
     expect(html).toContain("已通过");
+    expect(html).not.toContain("法定姓名");
+    expect(html).not.toContain("证件号码");
   });
 });

@@ -10,12 +10,12 @@
 // 退 1 毫秒再取日期。页头有返回列表的链接（#1940），写法照 Claim 详情页。
 // 页头旁显示 Worker 头像（#2522，ADR 0021）：Operator 不受 Requester 的
 // 7 天窗口限制，有通过的核验就显示。页头与 Ban 历史表之间有只读的身份
-// 核验区块（#2649，15b/15）：状态、证件类型、有效期、审核时录入的法定
-// 姓名与证件号码——后两项在这里用 decryptSensitiveText 解密、只在本页
-// 下发（ADR 0021：只在 Operator 页解密、日志不打明文；解密失败显示
-// 「无法解密」，不 500 也不写日志），另显示证件照是否已删除。四个核验
-// 查询各一次、并行，次数不随记录条数与有无「调查中」标记变化；标记的
-// 显示与操作由下一张子票接上。
+// 核验区块（#2649，15b/15；#2683 并入）：状态、证件类型、有效期、最近一次
+// 审核时间（按界面语言格式化）、被驳回过时的最近一次驳回理由，以及证件照
+// 是否已删除、证件照与自拍。法定姓名与证件号码不在本页显示（用户
+// 2026-12-23 拍板，ADR 0021）：loader 不解密，也不下发明文与任何 *Enc
+// 密文。五个核验查询各一次、并行，次数不随记录条数与有无「调查中」标记
+// 变化；标记的显示与操作由下一张子票接上。
 import { Link, data, useLoaderData } from "react-router";
 import type { Route } from "./+types/operator.workers.$id";
 
@@ -24,6 +24,7 @@ import { requireOperator } from "../auth/session.server";
 import {
   identityStatusFromLatest,
   type IdentityVerification,
+  type LatestRejection,
 } from "../core/identity-verification";
 import { isWorkerBanError } from "../core/marketplace";
 import {
@@ -38,7 +39,6 @@ import { getLang } from "../i18n/lang.server";
 import { fillTemplate } from "../i18n/template";
 import {
   WorkerIdentitySection,
-  type SensitiveTextView,
   type WorkerIdentityDetailsView,
   type WorkerIdentityView,
 } from "../operator/worker-identity-section";
@@ -48,7 +48,6 @@ import { isValidPhotoRef } from "../photos/photo-ref";
 import { DataTable, type DataTableColumn } from "../ui/data-table";
 import { PageHeader } from "../ui/page-header";
 import { WorkerAvatar } from "../ui/worker-avatar";
-import { decryptSensitiveText } from "../worker/bank-account-crypto.server";
 
 /** 历史一行：动作、操作人姓名、时间、理由、到期日已在服务端按语言拼好。 */
 type HistoryRow = {
@@ -78,18 +77,20 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     }
     throw error;
   }
-  // 身份核验区块（#2649）：四个核验查询并行、各一次，次数不随记录条数
-  // 与有无「调查中」标记变化。latestVerifiedFor 取最新一条通过的记录
-  //（#2648）——重新提交待审核期间 latestFor 拿到的是没有密文的 pending，
-  // 法定姓名 / 证件号码必须从通过的记录解；「当前通过」的判定与
-  // verifiedWorkerIds 同口径（最新一条 verified 的有效期 >= 今天）。
+  // 身份核验区块（#2649 / #2683）：五个核验查询并行、各一次，次数不随
+  // 记录条数与有无「调查中」标记变化。latestVerifiedFor 取最新一条通过的
+  // 记录（#2648），「当前通过」的判定与 verifiedWorkerIds 同口径（最新一条
+  // verified 的有效期 >= 今天）；latestRejectedFor 复用审核页的批量查询
+  //（#2664），只传本 Worker 一个 id。
   const identityStore = getServerIdentityVerificationStore();
-  const [latest, latestVerified, hold, undeletedIdPhotos] = await Promise.all([
-    identityStore.latestFor(params.id),
-    identityStore.latestVerifiedFor(params.id),
-    identityStore.retentionHoldFor(params.id),
-    identityStore.undeletedIdPhotosFor(params.id),
-  ]);
+  const [latest, latestVerified, latestRejections, hold, undeletedIdPhotos] =
+    await Promise.all([
+      identityStore.latestFor(params.id),
+      identityStore.latestVerifiedFor(params.id),
+      identityStore.latestRejectedFor([params.id]),
+      identityStore.retentionHoldFor(params.id),
+      identityStore.undeletedIdPhotosFor(params.id),
+    ]);
   const today = localDayKey(new Date());
   const summary = identityStatusFromLatest(
     latest,
@@ -115,7 +116,13 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     details:
       latest === undefined
         ? null
-        : identityDetailsOf(latest, latestVerified, params.id, undeletedIdPhotos),
+        : identityDetailsOf(
+            lang,
+            latest,
+            latestVerified,
+            latestRejections.get(params.id),
+            undeletedIdPhotos,
+          ),
     hold:
       hold === null
         ? null
@@ -136,22 +143,29 @@ export async function loader({ request, params }: Route.LoaderArgs) {
 }
 
 /**
- * 最新一条核验记录的详情（记录只追加）：证件类型、有效期与照片都取最新
- * 一条；法定姓名 / 证件号码取最新一条**通过**的记录（重新提交待审核期间
- * latest 是没有密文的 pending，#2648）。证件照删除时刻在记录上（#2524
- * 只写时间戳、不清 ref），undeletedIdPhotosFor 不含这条记录即已删；ref
- * 形状不合格（如种子数据的占位 ref）按没有照片处理，不拼 /photos 链接。
+ * 最新一条核验记录的详情（记录只追加），逐字段挑、不展开记录对象（记录上
+ * 带 legalNameEnc / idNumberEnc，不能下发）：证件类型、有效期与照片取
+ * 最新一条。最近一次审核时间取最新一条通过与最近一次驳回两者 reviewedAt
+ * 中较晚的那个（审核过的记录只会是这两种）；只要被驳回过就带最近一次驳回
+ * 理由，当前已通过或待审核时也带（#2683 定的口径）。证件照删除时刻在记录
+ * 上（#2524 只写时间戳、不清 ref），undeletedIdPhotosFor 不含这条记录即
+ * 已删；ref 形状不合格（如种子数据的占位 ref）按没有照片处理，不拼
+ * /photos 链接。
  */
 function identityDetailsOf(
+  lang: Lang,
   latest: IdentityVerification,
   latestVerified: IdentityVerification | undefined,
-  workerId: string,
+  latestRejection: LatestRejection | undefined,
   undeletedIdPhotos: readonly { id: string; idPhotoRef: string }[],
 ): WorkerIdentityDetailsView {
   const idPhotoDeleted = !undeletedIdPhotos.some((photo) => photo.id === latest.id);
+  const reviewedAt = laterOf(latestVerified?.reviewedAt, latestRejection?.reviewedAt);
   return {
     documentType: latest.documentType,
     expiresOn: latest.expiresOn,
+    reviewedAtLabel: reviewedAt === undefined ? null : formatDateTime(reviewedAt, lang),
+    rejectReason: latestRejection?.rejectReason ?? null,
     idPhotoDeleted,
     idPhotoSrc:
       !idPhotoDeleted && isValidPhotoRef(latest.idPhotoRef)
@@ -160,28 +174,14 @@ function identityDetailsOf(
     selfieSrc: isValidPhotoRef(latest.selfieRef)
       ? `/photos/${latest.selfieRef}`
       : null,
-    legalName: sensitiveTextOf("legalName", workerId, latestVerified?.legalNameEnc),
-    idNumber: sensitiveTextOf("idNumber", workerId, latestVerified?.idNumberEnc),
   };
 }
 
-/**
- * 解密审核时录入的一项敏感字段（ADR 0021：只在 Operator 页解密）：种子
- * 密文是假密文、密钥轮换后旧密文都可能解不开，失败一律换成 undecryptable
- * 渲染「无法解密」——不 500，也不把错误（可能带密文片段）或密文写进
- * 日志、下发给页面。
- */
-function sensitiveTextOf(
-  field: "legalName" | "idNumber",
-  workerId: string,
-  ciphertext: string | undefined,
-): SensitiveTextView {
-  if (ciphertext === undefined) return null;
-  try {
-    return { kind: "text", value: decryptSensitiveText(field, workerId, ciphertext) };
-  } catch {
-    return { kind: "undecryptable" };
-  }
+/** 两个可选时刻中较晚的一个；都没有时为 undefined。 */
+function laterOf(a: Date | undefined, b: Date | undefined): Date | undefined {
+  if (a === undefined) return b;
+  if (b === undefined) return a;
+  return a.getTime() >= b.getTime() ? a : b;
 }
 
 function historyRowOf(

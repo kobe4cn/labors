@@ -24013,10 +24013,11 @@ test.describe.serial("主链路", () => {
         idNumber,
       );
 
-      // #2649：Operator Worker 详情页的身份核验区块显示「Verified」、证件
-      // 类型、Operator 改过的有效期、解密后的法定姓名与证件号码，证件照与
-      // 自拍都走 /photos/<ref>；.data 不带密文键与密文串。证件照已删、解不开
-      // 显示「Cannot be decrypted」、查库次数与其他页面不含明文由
+      // #2649 / #2683：Operator Worker 详情页的身份核验区块显示「Verified」、
+      // 证件类型、Operator 改过的有效期与最近一次审核时间，证件照与自拍都走
+      // /photos/<ref>；法定姓名与证件号码不在本页显示（2026-12-23 拍板，
+      // ADR 0021），页面与 .data 都不含明文、密文键与密文串。驳回理由、
+      // 证件照已删、查库次数与其他页面不含明文由
       // app/routes/operator.workers.$id.test.ts 覆盖。
       await operatorPage.goto(`/operator/workers/${worker.id}`);
       await expect(
@@ -24027,11 +24028,13 @@ test.describe.serial("主链路", () => {
         identitySection.getByText(formatDayKey(correctedExpiry, "en")),
       ).toBeVisible();
       await expect(
-        operatorPage.getByTestId("operator-worker-identity-legal-name"),
-      ).toContainText(legalName);
+        operatorPage.getByTestId("operator-worker-identity-reviewed-at"),
+      ).not.toHaveText("Not reviewed yet");
       await expect(
-        operatorPage.getByTestId("operator-worker-identity-id-number"),
-      ).toContainText(idNumber);
+        operatorPage.getByTestId("operator-worker-identity-reject-reason"),
+      ).toHaveCount(0);
+      await expect(identitySection).not.toContainText(legalName);
+      await expect(identitySection).not.toContainText(idNumber);
       const idPhoto = identitySection.getByRole("img", {
         name: "ID photo submitted by the Worker",
       });
@@ -24047,6 +24050,8 @@ test.describe.serial("主链路", () => {
       expect(detailData.status()).toBe(200);
       const detailBody = await detailData.text();
       expect(detailBody).not.toContain("Enc");
+      expect(detailBody).not.toContain(legalName);
+      expect(detailBody).not.toContain(idNumber);
       expect(detailBody).not.toContain(record.legal_name_enc);
       expect(detailBody).not.toContain(record.id_number_enc);
 
