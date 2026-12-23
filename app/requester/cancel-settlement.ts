@@ -183,8 +183,14 @@ export function refundCardAmounts(
 ): RefundCardAmounts | null {
   // 与详情页找未放弃 Assignment 的方法一致（job-rows、cancelJob 同）：
   // 有未放弃的就是 Grab 后取消，Job 已 cancelled 也不显示整单退款卡。
+  // 已判 No-show 的行不算当前 Assignment（#2603）：那笔取消走的是
+  // 全额退款（含 Service Fee，ADR 0022），写的是 refundEntriesForJob
+  // 的两种分录，取消后照 Grab 前取消显示同一张两行全退卡。
   const hasActiveAssignment = assignments.some(
-    (a) => a.jobId === job.id && a.abandonedAt === undefined,
+    (a) =>
+      a.jobId === job.id &&
+      a.abandonedAt === undefined &&
+      a.noShowAt === undefined,
   );
   const secured = lastRefundEntry(job.id, ledger, "Refund Secured Amount");
   const fee = lastRefundEntry(job.id, ledger, "Refund Service Fee");
