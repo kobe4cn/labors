@@ -879,6 +879,14 @@ const FORBIDDEN_CELLS: Array<{
     call: (c) => c.orderDisputeRework("assignment-1"),
   },
   {
+    // assignment-1 不存在：去掉角色检查后进 core 抛 DisputeStateError
+    //（不是 403），这条才会变红（守得住 denyIfNot 在最前，与
+    // orderDisputeRework 同款）。
+    command: "resolveNoShowAppeal",
+    roles: ["requester", "worker"],
+    call: (c) => c.resolveNoShowAppeal("assignment-1", "noShowOverturned"),
+  },
+  {
     // requester-1 没有被标记：去掉角色检查后进 core 抛
     // BadFaithFlagStateError（不是 403），这条才会变红（守得住
     // denyIfNot 在最前，与 submitDisputeVerdict 同款）。
@@ -1459,6 +1467,170 @@ describe("命令门面的角色收口", () => {
     "raiseNoShowAppeal 说明不是字符串（$label）：被拒、无 Dispute（验收标准 2）",
     async ({ value }) => expectAppealStatementFollowsValidator(value),
   );
+
+  // ── resolveNoShowAppeal（#2691，Operator 裁定 No-show 误判申诉）──────
+
+  it.each([
+    { label: "general", operatorPermission: "general" as const },
+    { label: "finance", operatorPermission: "finance" as const },
+  ])(
+    "$label Operator 能裁定 No-show 误判申诉（不动钱，ADR 0006）：verdict 写入、审计一条、账本不变（验收标准 3）",
+    async ({ operatorPermission }) => {
+      const { repo, marketplace, disputes, disputeStore, clock } = setup();
+      const { assignmentId } = await noShowJudgedForAppeal(
+        repo,
+        marketplace,
+        disputes,
+      );
+      const worker = commandsFor(
+        USERS.worker,
+        marketplace,
+        undefined,
+        undefined,
+        disputes,
+      );
+      await worker.raiseNoShowAppeal(assignmentId, APPEAL_STATEMENT);
+      const ledgerBefore = (await repo.listLedgerEntries()).length;
+
+      clock.advance(60_000);
+      const operator = commandsFor(
+        { ...USERS.operator, operatorPermission },
+        marketplace,
+        undefined,
+        undefined,
+        disputes,
+      );
+      const resolved = await operator.resolveNoShowAppeal(
+        assignmentId,
+        "noShowOverturned",
+      );
+
+      expect(resolved).toMatchObject({
+        assignmentId,
+        noShowVerdict: "noShowOverturned",
+        submittedBy: "operator-1",
+        resolvedAt: clock.now(),
+      });
+      // 不动钱、不写账（Requester 已拿到的退款不追回，ADR 0022）
+      expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
+      // 审计恰好一条
+      expect(disputeStore.allNoShowVerdictEvents()).toHaveLength(1);
+      // 单子停在 withdrawn，noShowAt 不动
+      const after = await marketplace.getAssignment(assignmentId);
+      expect(after?.status).toBe("withdrawn");
+      expect(after?.noShowAt).toBeDefined();
+    },
+  );
+
+  it("resolveNoShowAppeal：Worker 与 Requester 调用被拒，记录、审计不动（验收标准 3）", async () => {
+    const { repo, marketplace, disputes, disputeStore } = setup();
+    const { worker, assignmentId } = await noShowJudgedForAppeal(
+      repo,
+      marketplace,
+      disputes,
+    );
+    const appealed = await worker.raiseNoShowAppeal(
+      assignmentId,
+      APPEAL_STATEMENT,
+    );
+    const requester = commandsFor(
+      USERS.requester,
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+    const otherWorker = commandsFor(
+      { ...USERS.worker, id: "worker-2" },
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+
+    await expectForbidden("Requester 调 resolveNoShowAppeal 应被拒", () =>
+      requester.resolveNoShowAppeal(assignmentId, "noShowOverturned"),
+    );
+    await expectForbidden("Worker 调 resolveNoShowAppeal 应被拒", () =>
+      otherWorker.resolveNoShowAppeal(assignmentId, "noShowUpheld"),
+    );
+
+    // 403 无副作用：记录原样（还没裁过）、审计为空
+    expect(await disputeStore.listAll()).toEqual([appealed]);
+    expect(disputeStore.allNoShowVerdictEvents()).toEqual([]);
+  });
+
+  it("resolveNoShowAppeal：Disputes 没接进门面时 403，且 403 先于输入校验、不留记录（验收标准 3）", async () => {
+    const { repo, marketplace, disputeStore } = setup();
+    const { assignmentId } = await noShowJudgedForAppeal(repo, marketplace);
+    const operator = commandsFor(USERS.operator, marketplace);
+
+    await expectForbidden("未接 disputes、合法输入", () =>
+      operator.resolveNoShowAppeal(assignmentId, "noShowOverturned"),
+    );
+    await expectForbidden("未接 disputes、非法输入", () =>
+      operator.resolveNoShowAppeal(assignmentId, "not-a-verdict"),
+    );
+
+    expect(await disputeStore.listAll()).toEqual([]);
+  });
+
+  it("resolveNoShowAppeal verdict 非白名单取值：core 抛 DisputeVerdictError 原样上抛，不留裁定（验收标准 3）", async () => {
+    const { repo, marketplace, disputes, disputeStore } = setup();
+    const { assignmentId } = await noShowJudgedForAppeal(
+      repo,
+      marketplace,
+      disputes,
+    );
+    const worker = commandsFor(
+      USERS.worker,
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+    const appealed = await worker.raiseNoShowAppeal(
+      assignmentId,
+      APPEAL_STATEMENT,
+    );
+    const operator = commandsFor(
+      USERS.operator,
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+
+    await expect(
+      operator.resolveNoShowAppeal(assignmentId, "overturned"),
+    ).rejects.toBeInstanceOf(DisputeVerdictError);
+
+    expect(await disputeStore.listAll()).toEqual([appealed]);
+    expect(disputeStore.allNoShowVerdictEvents()).toEqual([]);
+  });
+
+  it("resolveNoShowAppeal：记录还没申诉过时 core 抛 DisputeStateError 原样上抛（验收标准 3）", async () => {
+    const { repo, marketplace, disputes, disputeStore } = setup();
+    const { assignmentId } = await noShowJudgedForAppeal(
+      repo,
+      marketplace,
+      disputes,
+    );
+    const operator = commandsFor(
+      USERS.operator,
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+
+    await expect(
+      operator.resolveNoShowAppeal(assignmentId, "noShowOverturned"),
+    ).rejects.toBeInstanceOf(DisputeStateError);
+
+    expect(await disputeStore.listAll()).toEqual([]);
+    expect(disputeStore.allNoShowVerdictEvents()).toEqual([]);
+  });
 
   it("submitWarrantyDisputeVerdict：WarrantyClaims 没接进门面时 Operator 也 403，且 403 先于输入校验（#1337）", async () => {
     const { marketplace } = setup();
