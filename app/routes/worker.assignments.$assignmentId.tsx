@@ -785,8 +785,8 @@ function checkInTooEarlyRejected(error: unknown, lang: Lang) {
  * No-show、或已过截止但规则还没跑时，单子可能仍是 grabbed——allowsIntent
  * 会放行并原样重抛成 500，所以必须在 conflictOrRethrow 之前判断。收口成
  * 409（触发重新加载，页面按最新状态渲染），用专用键而不是通用的
- * conflict：页面显示固定提示「已超过签到截止时间，本单已判定 No-show」
- *（#2550），不同时显示通用冲突提示。
+ * conflict：页面显示固定提示「签到截止时间已过」（#2550；#2663 起不再说
+ * 已判定——规则可能还没跑）并收起签到卡，不同时显示通用冲突提示。
  */
 function checkInPastNoShowDeadlineRejected(error: unknown) {
   if (!isCheckInPastNoShowDeadlineError(error)) {
@@ -1730,6 +1730,24 @@ export default function WorkerAssignmentPage() {
     status,
     disputeView?.kind === "resolved",
   );
+  // 被判 No-show 的单（#2663）：status 仍是 withdrawn，徽章文案与「我的
+  // 任务」列表一致换成 No-show（#2551），优先于上面的 Dispute 口径；色调
+  // 与图标跟列表一样沿用 withdrawn。
+  let badgeLabel: string;
+  if (noShowAtText !== null) {
+    badgeLabel = t(lang, "worker.assignments.noShow");
+  } else if (isDelivery && badgeStatus === "checkedIn") {
+    // 送货类的 Check-in 是取货（#1060）：徽章只显示当前状态，所以只有
+    // checkedIn 这一档换文案，其余状态照旧。
+    badgeLabel = t(lang, "common.status.pickedUp");
+  } else {
+    badgeLabel = t(lang, `common.status.${badgeStatus}`);
+  }
+  // 截止后签到被拒（#2663）：409 后 shouldRevalidate 会重跑 loader，但
+  // 到期规则没跑过时单子仍是 grabbed，所以按 actionData 收起签到卡，只留
+  // 下面的提示。
+  const checkInPastDeadline =
+    actionData !== undefined && "checkInPastNoShowDeadline" in actionData;
 
   return (
     <div className="flex flex-col gap-4">
@@ -1739,16 +1757,7 @@ export default function WorkerAssignmentPage() {
             {/* 标题只放译文纯文本：TranslatedText 是块级元素进不了
                 PageHeader 的 h1（#807）。 */}
             {translatedTitle ?? title}
-            <StatusBadge
-              status={badgeStatus}
-              // 送货类的 Check-in 是取货（#1060）：徽章只显示当前状态，
-              // 所以只有 checkedIn 这一档换文案，其余状态照旧。
-              label={
-                isDelivery && badgeStatus === "checkedIn"
-                  ? t(lang, "common.status.pickedUp")
-                  : t(lang, `common.status.${badgeStatus}`)
-              }
-            />
+            <StatusBadge status={badgeStatus} label={badgeLabel} />
           </span>
         }
         actions={
@@ -1907,12 +1916,11 @@ export default function WorkerAssignmentPage() {
         </p>
       )}
       {/* 截止后签到被拒（#2550）：固定提示，代替通用冲突提示。 */}
-      {actionData !== undefined &&
-        "checkInPastNoShowDeadline" in actionData && (
-          <Alert tone="destructive">
-            {t(lang, "worker.assignment.noShow.checkInPastDeadline")}
-          </Alert>
-        )}
+      {checkInPastDeadline && (
+        <Alert tone="destructive">
+          {t(lang, "worker.assignment.noShow.checkInPastDeadline")}
+        </Alert>
+      )}
       {actionData !== undefined && "abandonSeverityChanged" in actionData && (
         <p className="text-sm text-destructive">
           {t(lang, "worker.assignment.abandon.severityChanged")}
@@ -2122,7 +2130,7 @@ export default function WorkerAssignmentPage() {
       {/* 到场签到（#320）；送货类单这是取货（#690，GLOSSARY「Check-in」）：
           区块标题、按钮与照片标签换成取货文案，action 仍是 intent=checkIn
           （不新增列，取货时间就是 checkedInAt）。 */}
-      {status === "grabbed" && (
+      {status === "grabbed" && !checkInPastDeadline && (
         <Card>
           <h3 className="text-base font-semibold">
             {t(

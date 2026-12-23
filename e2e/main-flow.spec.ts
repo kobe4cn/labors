@@ -9622,8 +9622,7 @@ test.describe.serial("主链路", () => {
     expect(moved.rowCount).toBe(2);
     const genericConflictEn =
       "This assignment can no longer accept this. Please refresh the page.";
-    const pastDeadlineEn =
-      "The Check-in deadline has passed. This job has been marked as a No-show.";
+    const pastDeadlineEn = "The Check-in deadline has passed.";
 
     // 1. 已过截止、规则还没跑：按钮仍可点，提交得 409，显示固定提示
     //    （#2550），不显示通用冲突文案。
@@ -9648,6 +9647,9 @@ test.describe.serial("主链路", () => {
     expect((await rejected).status()).toBe(409);
     await expect(page.getByRole("alert")).toHaveText(pastDeadlineEn);
     await expect(page.getByText(genericConflictEn)).toHaveCount(0);
+    // 被拒后签到表单收起（#2663）：提示出现之后 Check-in 按钮消失。
+    await expect(checkInButton).toHaveCount(0);
+    await expect(page.locator('input[name="photo"]')).toHaveCount(0);
     const afterFirst = await repo.getAssignment(lateAssignment.id);
     expect(afterFirst?.status).toBe("grabbed");
     expect(afterFirst?.checkedInAt).toBeUndefined();
@@ -9675,9 +9677,8 @@ test.describe.serial("主链路", () => {
     );
     await checkInButtonZh.click();
     expect((await rejectedZh).status()).toBe(409);
-    await expect(page.getByRole("alert")).toHaveText(
-      "已超过签到截止时间，本单已判定 No-show",
-    );
+    await expect(page.getByRole("alert")).toHaveText("签到截止时间已过");
+    await expect(checkInButtonZh).toHaveCount(0);
     await expect(
       page.getByText("当前状态不能再进行这个操作，请刷新页面。"),
     ).toHaveCount(0);
@@ -9724,9 +9725,10 @@ test.describe.serial("主链路", () => {
     expect(afterSecond?.checkedInAt).toBeUndefined();
     expect(afterSecond?.beforePhotoRefs).toBeUndefined();
     expect(afterSecond?.checkInLocation).toBeUndefined();
-    // 刷新后签到表单消失，状态徽标是 Withdrawn。
+    // 刷新后签到表单消失，状态徽标是 No-show（#2663，同「我的任务」列表），
+    // 不再是 Withdrawn。
     await page.reload();
-    await expect(page.locator("h1 span span")).toHaveText("Withdrawn");
+    await expect(page.locator("h1 span span")).toHaveText("No-show");
     // 4. No-show 状态卡（#2550）：标题恰好一个，卡内有判定时间和
     //    「Reliability −40」（扣分取自配置）；先确认卡在，再断言没有
     //    Check-in 按钮。时间线有 No-show 节点、没有放弃节点。
@@ -9744,6 +9746,10 @@ test.describe.serial("主链路", () => {
     const timeline = page.getByRole("list").first();
     await expect(timeline.getByText("No-show", { exact: true })).toBeVisible();
     await expect(timeline.getByText("Abandoned", { exact: true })).toHaveCount(0);
+    // 时间线到 No-show 为止（#2663）：只有「已抢单」和 No-show 两个节点，
+    // 后面没走到的「已签到」等节点不显示。
+    await expect(timeline.getByRole("listitem")).toHaveCount(2);
+    await expect(timeline.getByText("Checked in", { exact: true })).toHaveCount(0);
     // 中文：状态卡标题「已判定 No-show」、「判定时间」，时间线没有「已放弃」。
     await switchLang(page, "zh-CN", `/worker/assignments/${lateAssignment.id}`);
     await expect(
@@ -9753,6 +9759,7 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("Reliability −40", { exact: true })).toBeVisible();
     await expect(page.getByText("已放弃")).toHaveCount(0);
     await expect(page.getByRole("button", { name: "提交签到" })).toHaveCount(0);
+    await expect(page.locator("h1 span span")).toHaveText("No-show");
 
     // 5. 「我的任务」列表的 No-show 徽章（#2551，票面 Browser check）：
     //    Completed 组里这张单的卡片恰好一张，徽章是 "No-show"，不再是

@@ -141,7 +141,7 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.noShow.deduction": "Reliability −{n}",
   "worker.assignment.noShow.timelineNode": "已判定 No-show",
   "worker.assignment.noShow.checkInPastDeadline":
-    "已超过签到截止时间，本单已判定 No-show",
+    "签到截止时间已过",
   "worker.assignment.evidence.title": "提交完工凭证",
   "worker.assignment.evidence.photoLabel": "完工照片",
   // 完工最少张数的提交前提示（#2419）：{n} 由调用方按 Category 快照的
