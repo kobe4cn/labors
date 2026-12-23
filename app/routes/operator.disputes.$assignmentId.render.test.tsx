@@ -20,8 +20,17 @@ import type { LocationCheckView } from "../operator/dispute-evidence";
 import type { Lang } from "../i18n";
 import type { AssignmentStatus, VariationStatus } from "../core/ports";
 import type { DisputeRulingStatus } from "../operator/dispute-evidence";
-import type { DisputeVerdictKind } from "../core/dispute";
-import { headingTagsByName, imgSrcsByName } from "../test/markup";
+import type {
+  DisputeKind,
+  DisputeVerdictKind,
+  NoShowVerdictKind,
+} from "../core/dispute";
+import {
+  buttonTagsByName,
+  headingTagsByName,
+  imgSrcsByName,
+  inputTagsByName,
+} from "../test/markup";
 
 // 与 operator.disputes.$assignmentId.tsx loader 下发的结构一致（日期、
 // 金额、发送人已在服务端拼好；照片只有 /photos/<ref> 的 src；拆分基数
@@ -51,6 +60,12 @@ type LoaderData = {
   };
   canSubmitVerdict: boolean;
   canOrderRework: boolean;
+  /** Dispute 的来路（#2694）：kind = noShow 时裁决区块走 No-show 分支。 */
+  disputeKind: DisputeKind | null;
+  /** No-show 申诉的裁定（#2694）：未裁定为 null。 */
+  noShowVerdict: NoShowVerdictKind | null;
+  /** 未裁定的 noShow 申诉才出裁定表单（#2694）。 */
+  canResolveNoShow: boolean;
   splitBase: number | null;
   /** 定位（#1523）：没有定位为 null；拼不出地图链接（坐标越界）时 mapUrl 为 null。 */
   location: {
@@ -119,6 +134,11 @@ const FULL: LoaderData = {
   status: "disputed",
   workerAvatarSrc: null,
   workerName: "Alice",
+  // 普通的 rejection Dispute（#2694）：没有 kind 键即 rejection，下发
+  // null，裁决区块走资金类分支。
+  disputeKind: null,
+  noShowVerdict: null,
+  canResolveNoShow: false,
   // 定位核对（#1902）：都没超 500 米，FULL 的定位区块不出现偏离标记
   //（标记在各状态的用例里单独给）。
   locationCheck: {
@@ -235,6 +255,9 @@ function emptyData(lang: Lang): LoaderData {
     },
     canSubmitVerdict: false,
     canOrderRework: false,
+    disputeKind: null,
+    noShowVerdict: null,
+    canResolveNoShow: false,
     splitBase: null,
     location: { checkIn: null, completion: null },
     // 定位核对（#1902）：没有定位，行里只显示「未提供定位」，不重复。
@@ -2172,5 +2195,164 @@ describe("/operator/disputes/:assignmentId 渲染：Worker 头像（#2522）", (
 
     expect(headingTagsByName(html, 1, FULL.title)).toHaveLength(1);
     expect(imgSrcsByName(html, "Profile photo of Alice")).toEqual([]);
+  });
+});
+
+// No-show 误判裁定（#2694，GLOSSARY「No-show」）：kind = noShow 的记录
+// 只有「误判成立 / 误判不成立」两个裁定选项（资金类表单在 withdrawn 上
+// 本来就不出现），已裁定后结案区显示裁定结果、表单消失，且没有确认
+// 两行（No-show 没有财务确认步骤）。选项数按 name="intent" 的 input
+// 断言、裁定结果按 <dt>/<dd> 断言；否定断言之前先断言 No-show 表单或
+// 裁定行存在（#1101）。
+function noShowPendingData(lang: Lang): LoaderData {
+  return {
+    ...emptyData(lang),
+    lang,
+    status: "withdrawn",
+    disputeKind: "noShow",
+    noShowVerdict: null,
+    canResolveNoShow: true,
+  };
+}
+
+function noShowResolvedData(
+  lang: Lang,
+  verdict: NoShowVerdictKind,
+): LoaderData {
+  return {
+    ...noShowPendingData(lang),
+    noShowVerdict: verdict,
+    canResolveNoShow: false,
+    ruling: {
+      ...noShowPendingData(lang).ruling,
+      status: "resolved",
+      submittedBy: "Operator 2",
+      submittedAt: "14 Dec, 13:30",
+    },
+  };
+}
+
+describe("/operator/disputes/:assignmentId 渲染：No-show 误判裁定（#2694）", () => {
+  it.each([
+    [
+      "en",
+      "No-show appeal ruling",
+      "Overturn the No-show (the appeal is upheld)",
+      "Keep the No-show (the appeal is rejected)",
+      "Submit No-show ruling",
+    ],
+    [
+      "zh-CN",
+      "No-show 申诉裁定",
+      "误判成立（撤销 No-show）",
+      "误判不成立（维持 No-show）",
+      "提交 No-show 裁定",
+    ],
+  ] as const)(
+    "未裁定的 noShow（%s）：只有两个 No-show 裁定选项，没有普通裁定入口",
+    (lang, kindLabel, overturned, upheld, submit) => {
+      const html = renderPage(noShowPendingData(lang));
+      const section = sectionOf(
+        html,
+        lang === "en" ? "Ruling status" : "裁决状态",
+      );
+
+      // 表单标题恰好一次；两个选项的 radio 按 name + value 断言。
+      expect(section.match(new RegExp(`>${kindLabel}</legend>`, "g")))
+        .toHaveLength(1);
+      const radios = inputTagsByName(section, "intent");
+      expect(radios).toHaveLength(2);
+      expect(radios[0]).toContain('value="noShowOverturned"');
+      expect(radios[1]).toContain('value="noShowUpheld"');
+      // 选项文字各恰好一次（label 的 <span> 里；文字带括号，按原文计数）。
+      expect(section.split(`>${overturned}</span>`).length - 1).toBe(1);
+      expect(section.split(`>${upheld}</span>`).length - 1).toBe(1);
+      // 提交按钮恰好一个（文字与资金表单的 "Submit ruling" 不同，可数）。
+      expect(buttonTagsByName(section, submit)).toHaveLength(1);
+      // 普通裁定的入口不出现：资金表单的提交按钮、财务确认按钮都没有
+      //（上面已断言 No-show 表单存在，这里的否定断言不会空过）。
+      expect(
+        buttonTagsByName(section, lang === "en" ? "Submit ruling" : "提交裁决"),
+      ).toHaveLength(0);
+      expect(
+        buttonTagsByName(
+          section,
+          lang === "en" ? "Confirm and resolve" : "确认并结案",
+        ),
+      ).toHaveLength(0);
+      expect(section).not.toContain('value="payWorker"');
+      expect(section).not.toContain('value="refundRequester"');
+      expect(section).not.toContain('value="split"');
+      expect(section).not.toContain('value="rework"');
+    },
+  );
+
+  it.each([
+    [
+      "en",
+      "No-show overturned (appeal upheld)",
+      "Submitted by",
+      "Confirmed by",
+    ],
+    [
+      "zh-CN",
+      "误判成立，No-show 已撤销",
+      "提交人",
+      "确认人",
+    ],
+  ] as const)(
+    "已裁定（误判成立，%s）：结案区显示裁定标签与裁定留痕，没有确认两行，表单消失",
+    (lang, verdictLabel, submittedBy, confirmedBy) => {
+      const html = renderPage(noShowResolvedData(lang, "noShowOverturned"));
+      const section = sectionOf(
+        html,
+        lang === "en" ? "Ruling status" : "裁决状态",
+      );
+
+      // 裁定行按 <dt>/<dd> 断言；裁定人与裁定时间照常留痕。
+      expect(section).toMatch(
+        new RegExp(`<dt[^>]*>${lang === "en" ? "Ruling" : "裁决内容"}</dt>`),
+      );
+      // 裁定标签带括号（正则元字符），按完整 <dd> 元素原文断言。
+      expect(section).toContain(`<dd>${verdictLabel}</dd>`);
+      expect(section).toMatch(new RegExp(`<dt[^>]*>${submittedBy}</dt>`));
+      expect(section).toMatch(/<dd[^>]*>Operator 2<\/dd>/);
+      expect(section).toMatch(/<dd[^>]*>14 Dec, 13:30<\/dd>/);
+      // 没有财务确认步骤：确认两行整行不渲染（不是「—」空位）。
+      expect(section).not.toContain(`<dt>${confirmedBy}</dt>`);
+      expect(section).not.toMatch(new RegExp(`<dt[^>]*>${confirmedBy}`));
+      // 表单消失：结案后没有任何裁定选项（上面已断言裁定行存在）。
+      expect(inputTagsByName(section, "intent")).toHaveLength(0);
+      expect(
+        buttonTagsByName(
+          section,
+          lang === "en" ? "Submit No-show ruling" : "提交 No-show 裁定",
+        ),
+      ).toHaveLength(0);
+    },
+  );
+
+  it("已裁定（误判不成立，en）：结案区显示对应的裁定标签", () => {
+    const html = renderPage(noShowResolvedData("en", "noShowUpheld"));
+    const section = sectionOf(html, "Ruling status");
+
+    expect(section).toContain("<dd>No-show upheld (appeal rejected)</dd>");
+  });
+
+  it("普通 disputed 的裁决表单（canResolveNoShow = false）：No-show 选项不出现", () => {
+    const html = renderPage(submittableData("en"));
+    const section = sectionOf(html, "Ruling status");
+
+    // 先断言资金表单存在（三个资金类 radio），再断言 No-show 的两个
+    // 值不在其中（#1101：否定断言前先定位）。
+    const radios = inputTagsByName(section, "intent");
+    expect(radios.length).toBeGreaterThanOrEqual(3);
+    for (const radio of radios) {
+      expect(radio).not.toContain('value="noShowOverturned"');
+      expect(radio).not.toContain('value="noShowUpheld"');
+    }
+    expect(
+      buttonTagsByName(section, "Submit No-show ruling"),
+    ).toHaveLength(0);
   });
 });

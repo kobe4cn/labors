@@ -6,8 +6,9 @@
 //
 // 没有 No-show 种子数据；Worker 与 Operator 都现建账号（发码 60 秒
 // 限频按账号算，且判 No-show 扣 Reliability，不弄脏共享的 worker-1）。
-// 结尾把申诉裁定掉（verdict 有值后队列不再列出未裁定的申诉，#2620；
-// operatorId 无外键约束），不污染后续用例的队列。
+// 结尾 Operator 在 Dispute 详情页用两个 No-show 裁定选项之一把申诉裁定掉
+//（#2694；verdict 有值后队列不再列出未裁定的申诉，#2620），不污染后续
+// 用例的队列。
 import { expect, test, type Page } from "@playwright/test";
 
 import { noShowRule } from "../app/core/no-show-rule";
@@ -29,7 +30,7 @@ function noShowCardHeading(page: Page) {
   });
 }
 
-test("No-show 申诉：Worker 详情页提交 → 「申诉处理中」→ Operator 队列见「No-show appeal」行（#2622）", async ({
+test("No-show 申诉：Worker 详情页提交 → 「申诉处理中」→ Operator 队列见「No-show appeal」行（#2622）→ 详情页只有两个 No-show 裁定选项、裁定后显示结果（#2694）", async ({
   page,
 }) => {
   const job = await publishE2eJob("requester-1", JOB_TITLE);
@@ -95,17 +96,57 @@ test("No-show 申诉：Worker 详情页提交 → 「申诉处理中」→ Opera
     `/operator/disputes/${assignment.id}`,
   );
 
-  // 4. 收尾：把申诉裁定掉（operatorId 无外键约束），队列不再列出这行，
-  //    后续用例的队列断言不受影响。
-  const resolved = await new PostgresDisputeStore(pool).resolveNoShowAppeal(
-    assignment.id,
-    {
-      verdict: "noShowUpheld",
-      operatorId: operator.id,
-      at: new Date(),
-    },
+  // 4. Operator（general）从队列点进这条 No-show 申诉（#2694）：裁决区只有
+  //    「误判成立」「误判不成立」两个单选项，页面上没有其他 intent 控件
+  //    （确认 / 返工 / 按比例分配等普通裁定都不出现）。先断言两个选项存在，
+  //    「不出现」才不会空过。
+  const ledgerBefore = await pool.query<{ n: string }>(
+    "select count(*) as n from ledger_entries where job_id = $1",
+    [job.id],
   );
-  expect(resolved?.noShowVerdict).toBe("noShowUpheld");
+  await row.getByRole("link", { name: JOB_TITLE }).click();
+  await expect(page).toHaveURL(`/operator/disputes/${assignment.id}`);
+  const overturn = page.getByRole("radio", {
+    name: "Overturn the No-show (the appeal is upheld)",
+    exact: true,
+  });
+  const uphold = page.getByRole("radio", {
+    name: "Keep the No-show (the appeal is rejected)",
+    exact: true,
+  });
+  await expect(overturn).toBeVisible();
+  await expect(uphold).toBeVisible();
+  const intentControls = page.locator('[name="intent"]');
+  await expect(intentControls).toHaveCount(2);
+  expect(
+    await intentControls.evaluateAll((els) =>
+      els.map((el) => (el as HTMLInputElement).value),
+    ),
+  ).toEqual(["noShowOverturned", "noShowUpheld"]);
+  await expect(page.getByRole("radio")).toHaveCount(2);
+
+  // 5. 选「误判成立」提交：回到本页，结案区显示裁定结果，两个单选项消失；
+  //    审计恰好一条（noShowOverturned、裁定人是这位 Operator），账本分录数不变。
+  //    裁定后队列不再列出这行（#2620），后续用例的队列断言不受影响。
+  await overturn.check();
+  await page.getByRole("button", { name: "Submit No-show ruling" }).click();
+  await expect(
+    page.getByText("No-show overturned (appeal upheld)", { exact: true }),
+  ).toBeVisible();
+  await expect(page).toHaveURL(`/operator/disputes/${assignment.id}`);
+  await expect(page.getByRole("radio")).toHaveCount(0);
+  const events = await pool.query<{ verdict_kind: string; operator_id: string }>(
+    "select verdict_kind, operator_id from no_show_verdict_events where assignment_id = $1",
+    [assignment.id],
+  );
+  expect(events.rows).toEqual([
+    { verdict_kind: "noShowOverturned", operator_id: operator.id },
+  ]);
+  const ledgerAfter = await pool.query<{ n: string }>(
+    "select count(*) as n from ledger_entries where job_id = $1",
+    [job.id],
+  );
+  expect(ledgerAfter.rows[0]?.n).toBe(ledgerBefore.rows[0]?.n);
 });
 
 /**

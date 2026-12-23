@@ -118,6 +118,21 @@ const zhCN: Record<keyof typeof enOperatorDisputeEvidence, string> = {
   "operator.disputeEvidence.badFaith.revoke.saving": "撤销中",
   "operator.disputeEvidence.badFaith.revoke.success":
     "已撤销标记，该发单方回到未标记状态。",
+  // No-show 误判裁定（#2694，GLOSSARY「No-show」）：kind = noShow 的
+  // 记录只有这两个裁定选项，提交走 resolveNoShowAppeal、一步结案——
+  // 没有财务确认步骤，结案区不显示确认人两行，裁定标签读 noShowVerdict
+  //（不读 verdictKind）。
+  "operator.disputeEvidence.noShow.form.kindLabel": "No-show 申诉裁定",
+  "operator.disputeEvidence.noShow.kind.noShowOverturned":
+    "误判成立（撤销 No-show）",
+  "operator.disputeEvidence.noShow.kind.noShowUpheld":
+    "误判不成立（维持 No-show）",
+  "operator.disputeEvidence.noShow.form.submit": "提交 No-show 裁定",
+  "operator.disputeEvidence.noShow.form.saving": "提交中",
+  "operator.disputeEvidence.noShow.verdict.noShowOverturned":
+    "误判成立，No-show 已撤销",
+  "operator.disputeEvidence.noShow.verdict.noShowUpheld":
+    "误判不成立，维持 No-show",
   "operator.disputeEvidence.form.submit": "提交裁决",
   "operator.disputeEvidence.form.saving": "提交中",
   "operator.disputeEvidence.form.error.invalid_kind": "请选择一种裁决。",

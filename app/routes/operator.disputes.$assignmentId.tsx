@@ -44,7 +44,7 @@ import type { Route } from "./+types/operator.disputes.$assignmentId";
 import { requireOperator } from "../auth/session.server";
 import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
 import { isBadFaithFlagActive } from "../core/bad-faith-flag";
-import type { DisputeVerdictKind } from "../core/dispute";
+import type { DisputeKind, DisputeVerdictKind } from "../core/dispute";
 import { mapPointUrl } from "../core/map-link";
 import type { AssignmentStatus, VariationStatus } from "../core/ports";
 import { commandsFor } from "../auth/commands";
@@ -187,6 +187,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   if (evidence === undefined) {
     throw data(null, { status: 404 });
   }
+  // No-show 误判申诉（#2694，GLOSSARY「No-show」）：记录的 kind 与裁定
+  // 在 DisputeRecord 上（rulingView 不带这两个字段，不为这里多改
+  // dispute-evidence），固定再读一次：一次查库，不随数据量增长。
+  const record = await disputes.get(params.assignmentId);
   // Bad-faith Flag 记录（#2174，GLOSSARY「Bad-faith Flag」）：这单
   // Requester（组织单就是 orgId，ADR 0007）的全部标记 / 撤销事件按
   // (requester_id, seq) 索引一次查出，不随全表数据量增长；每次请求现查，
@@ -316,6 +320,14 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     })),
     canSubmitVerdict: canSubmit,
     canOrderRework: canRework,
+    // No-show 误判申诉（#2694）：kind = noShow 的记录只出两个裁定选项
+    //（canResolveNoShow，未裁定才为真），结案区按 noShowVerdict 显示
+    // 裁定结果；No-show 单的 Assignment 已 withdrawn，资金类表单与财务
+    // 确认入口本来就不出现（canSubmit 为 false）。
+    disputeKind: record?.kind ?? null,
+    noShowVerdict: record?.noShowVerdict ?? null,
+    canResolveNoShow:
+      record?.kind === "noShow" && record.noShowVerdict === undefined,
     // 确认裁决的入口只对财务下发（ADR 0006）。严格相等：权限列是脏值
     //（大小写、空白）或没设时都是 false，命令层同样按非财务拒绝（403）。
     isFinance: viewer.operatorPermission === "finance",
@@ -430,6 +442,13 @@ function badFaithColumns(lang: Lang): DataTableColumn<BadFaithEventRow>[] {
 }
 
 /**
+ * No-show 误判裁定的两个 intent（#2694，GLOSSARY「No-show」）：只对
+ * kind = noShow 的记录出现，提交走 resolveNoShowAppeal。不进
+ * FORM_KINDS——那是资金类裁决表单渲染 radio 的清单，两边不能混。
+ */
+const NO_SHOW_KINDS = ["noShowOverturned", "noShowUpheld"] as const;
+
+/**
  * 裁决表单的 intent 全集：三种资金类裁决 + 要求 Rework（#1294）。Rework
  * 不动钱、走 orderDisputeRework，所以 action 里与资金类分开处理。
  */
@@ -437,15 +456,16 @@ const FORM_KINDS = [...MONEY_KINDS, "rework"] as const;
 
 /**
  * action 接受的 intent 全集：裁决表单的四种加财务确认（#1295）加驳回
- * 待确认裁决（#2397）加撤销标记（#1324 拆 3/3）。confirm、rejectVerdict
- * 与 revokeBadFaith 不进 FORM_KINDS——那同时也是裁决表单渲染 radio 的
- * 清单。
+ * 待确认裁决（#2397）加撤销标记（#1324 拆 3/3）加 No-show 裁定
+ *（#2694）。confirm、rejectVerdict、revokeBadFaith 与 No-show 的两个
+ * 不进 FORM_KINDS——那同时也是裁决表单渲染 radio 的清单。
  */
 const FORM_INTENTS = [
   ...FORM_KINDS,
   "confirm",
   "rejectVerdict",
   "revokeBadFaith",
+  ...NO_SHOW_KINDS,
 ] as const;
 
 /** action 的错误键全集（组件按 includes 防御序列化后的 actionData）。 */
@@ -554,6 +574,47 @@ export async function action({ request, params }: Route.ActionArgs) {
     undefined,
     getServerDisputes(),
   );
+  // No-show 误判裁定（#2694，GLOSSARY「No-show」）：两个裁定 intent 一律
+  // 走 resolveNoShowAppeal——记录不存在、kind 不是 noShow、已裁定都由
+  // core 抛 DisputeStateError → 409，非法 verdict 由 core 抛
+  // DisputeVerdictError → 400（表单的 intent 是白名单，400 只是防御），
+  // 拒绝路径都不写库。读一次记录是为了挡反方向：noShow 申诉收到普通
+  // 裁定 intent（资金类、rework、confirm、rejectVerdict）时在这里 409，
+  // 不进 core、不写库——confirm 的 submittedAt 校验也在这个 409 之后，
+  // 不能让缺键先落成 400。revokeBadFaith 不在拒绝清单里（Bad-faith
+  // 卡片对 noShow 单照常出现），落回下面的分支。
+  if (kind === "noShowOverturned" || kind === "noShowUpheld") {
+    try {
+      await commands.resolveNoShowAppeal(params.assignmentId, kind);
+    } catch (error) {
+      const errorName = error instanceof Error ? error.name : undefined;
+      if (errorName === "DisputeVerdictError") {
+        return data(
+          { error: "invalid_kind" } satisfies VerdictFormResult,
+          { status: 400 },
+        );
+      }
+      if (errorName === "DisputeStateError") {
+        // 409 后不自动刷新（写法同上面 confirm 的冲突处理）。
+        return data(
+          { error: "conflict" } satisfies VerdictFormResult,
+          { status: 409 },
+        );
+      }
+      throw error;
+    }
+    // PRG：重定向回本页，loader 重跑后结案区显示裁定结果、表单消失。
+    return redirect(`/operator/disputes/${params.assignmentId}`);
+  }
+  const disputeRecord = await getServerDisputes().get(params.assignmentId);
+  if (disputeRecord?.kind === "noShow" && kind !== "revokeBadFaith") {
+    // noShow 申诉不接普通裁定：409 的冲突提示在裁决卡片层（结案后没有
+    // 资金表单也看得到）。
+    return data(
+      { error: "conflict" } satisfies VerdictFormResult,
+      { status: 409 },
+    );
+  }
   // 财务确认（#1295）：确认即写账本、结案。门禁在命令层——
   // confirmDisputeVerdict 先 denyIfNotFinance，非财务（含权限列没设、
   // 脏值）抛 403，这里原样 throw 冒泡，不接成 actionData。四眼原则
@@ -879,6 +940,69 @@ function badFaithReasonError(
     default:
       return undefined;
   }
+}
+
+/**
+ * No-show 误判裁定表单（#2694，GLOSSARY「No-show」）：kind = noShow 的
+ * 记录只有「误判成立 / 误判不成立」两个选项，提交走 resolveNoShowAppeal、
+ * 一步结案——没有资金拆分、理由框与财务确认步骤。出现条件由 loader
+ * 下发（canResolveNoShow，未裁定才出现）；真正的门禁是 action 与 core
+ * 的状态检查，不靠隐藏表单。409 冲突提示在裁决卡片层共用；400 的
+ * invalid_kind（表单外的畸形 intent）在这里报。
+ */
+function NoShowVerdictForm({
+  lang,
+  result,
+}: {
+  lang: Lang;
+  result: VerdictFormResult | undefined;
+}) {
+  const navigation = useNavigation();
+  const submitting = navigation.state !== "idle";
+  return (
+    <Form
+      method="post"
+      className="mt-3 flex flex-col gap-3 border-t border-border pt-3"
+    >
+      {result?.error === "invalid_kind" && (
+        <Alert tone="destructive">
+          {t(lang, "operator.disputeEvidence.form.error.invalid_kind")}
+        </Alert>
+      )}
+      <fieldset className="flex flex-col gap-2">
+        <legend className="mb-1.5 text-sm font-medium">
+          {t(lang, "operator.disputeEvidence.noShow.form.kindLabel")}
+        </legend>
+        {NO_SHOW_KINDS.map((value) => (
+          <label
+            key={value}
+            className="flex min-h-11 items-center gap-2 rounded-control border border-input bg-card px-3 text-sm text-foreground"
+          >
+            <input
+              type="radio"
+              name="intent"
+              value={value}
+              required
+              disabled={submitting}
+              className="size-4 accent-primary"
+            />
+            <span>
+              {t(lang, `operator.disputeEvidence.noShow.kind.${value}`)}
+            </span>
+          </label>
+        ))}
+      </fieldset>
+      <div>
+        <Button
+          type="submit"
+          loading={submitting}
+          loadingLabel={t(lang, "operator.disputeEvidence.noShow.form.saving")}
+        >
+          {t(lang, "operator.disputeEvidence.noShow.form.submit")}
+        </Button>
+      </div>
+    </Form>
+  );
 }
 
 /**
@@ -1451,6 +1575,11 @@ export default function OperatorDisputeEvidencePage() {
     // 避免遮蔽。
     canSubmitVerdict: canSubmitRuling,
     canOrderRework: canRework,
+    // No-show 误判申诉（#2694）：kind = noShow 时裁决区块只出两个裁定
+    // 选项，结案区按 noShowVerdict 显示裁定结果。
+    disputeKind,
+    noShowVerdict,
+    canResolveNoShow,
     splitBase,
     isFinance,
     selfSubmitted,
@@ -1561,34 +1690,60 @@ export default function OperatorDisputeEvidencePage() {
               />
             </dl>
           )}
-          {ruling.status !== "none" && (
-            <dl className="flex flex-col gap-1 text-sm">
-              {ruling.verdictKind !== null && (
+          {ruling.status !== "none" &&
+            (disputeKind === "noShow" ? (
+              // No-show 申诉的结案区（#2694）：裁定标签读 noShowVerdict
+              //（不读 verdictKind——noShow 记录不写它），只有裁定人 /
+              // 裁定时间两行留痕；没有财务确认步骤，「确认人」「确认
+              // 时间」两行不渲染（否则空结案会显示两个「—」）。
+              <dl className="flex flex-col gap-1 text-sm">
+                {noShowVerdict !== null && (
+                  <RulingDetail
+                    label={t(lang, "operator.disputeEvidence.ruling.verdict")}
+                    value={t(
+                      lang,
+                      `operator.disputeEvidence.noShow.verdict.${noShowVerdict}`,
+                    )}
+                  />
+                )}
                 <RulingDetail
-                  label={t(lang, "operator.disputeEvidence.ruling.verdict")}
-                  value={verdictLabel(lang, ruling.verdictKind, ruling.workerBps)}
+                  label={t(lang, "operator.disputeEvidence.ruling.submittedBy")}
+                  value={ruling.submittedBy ?? empty}
                 />
-              )}
-              <RulingDetail
-                label={t(lang, "operator.disputeEvidence.ruling.submittedBy")}
-                value={ruling.submittedBy ?? empty}
-              />
-              <RulingDetail
-                label={t(lang, "operator.disputeEvidence.ruling.submittedAt")}
-                value={ruling.submittedAt ?? empty}
-                time
-              />
-              <RulingDetail
-                label={t(lang, "operator.disputeEvidence.ruling.confirmedBy")}
-                value={ruling.confirmedBy ?? empty}
-              />
-              <RulingDetail
-                label={t(lang, "operator.disputeEvidence.ruling.confirmedAt")}
-                value={ruling.confirmedAt ?? empty}
-                time
-              />
-            </dl>
-          )}
+                <RulingDetail
+                  label={t(lang, "operator.disputeEvidence.ruling.submittedAt")}
+                  value={ruling.submittedAt ?? empty}
+                  time
+                />
+              </dl>
+            ) : (
+              <dl className="flex flex-col gap-1 text-sm">
+                {ruling.verdictKind !== null && (
+                  <RulingDetail
+                    label={t(lang, "operator.disputeEvidence.ruling.verdict")}
+                    value={verdictLabel(lang, ruling.verdictKind, ruling.workerBps)}
+                  />
+                )}
+                <RulingDetail
+                  label={t(lang, "operator.disputeEvidence.ruling.submittedBy")}
+                  value={ruling.submittedBy ?? empty}
+                />
+                <RulingDetail
+                  label={t(lang, "operator.disputeEvidence.ruling.submittedAt")}
+                  value={ruling.submittedAt ?? empty}
+                  time
+                />
+                <RulingDetail
+                  label={t(lang, "operator.disputeEvidence.ruling.confirmedBy")}
+                  value={ruling.confirmedBy ?? empty}
+                />
+                <RulingDetail
+                  label={t(lang, "operator.disputeEvidence.ruling.confirmedAt")}
+                  value={ruling.confirmedAt ?? empty}
+                  time
+                />
+              </dl>
+            ))}
           {result?.error === "conflict" && (
             <Alert tone="warning">
               {t(lang, "operator.disputeEvidence.form.error.conflict")}
@@ -1598,6 +1753,9 @@ export default function OperatorDisputeEvidencePage() {
             <Alert tone="warning">
               {t(lang, "operator.disputeEvidence.confirm.invalidSubmittedAt")}
             </Alert>
+          )}
+          {canResolveNoShow && (
+            <NoShowVerdictForm lang={lang} result={verdictResult} />
           )}
           {canSubmitRuling && splitBase !== null && (
             <VerdictForm
