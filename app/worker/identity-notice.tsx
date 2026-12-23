@@ -18,6 +18,17 @@ const BANNER_KEY = {
   expired: "identity.banner.expired",
 } as const satisfies Record<Exclude<WorkerIdentityStatus, "verified">, string>;
 
+// 待审核时没有要 Worker 做的事，链接只是去看进度（#2681）；其余状态仍是「去核验」。
+const LINK_KEY: Record<
+  Exclude<WorkerIdentityStatus, "verified">,
+  "identity.banner.link" | "identity.banner.linkPending"
+> = {
+  none: "identity.banner.link",
+  pending: "identity.banner.linkPending",
+  rejected: "identity.banner.link",
+  expired: "identity.banner.link",
+};
+
 export function WorkerIdentityNotice({
   lang,
   status,
@@ -37,7 +48,7 @@ export function WorkerIdentityNotice({
             to="/worker/identity"
             className="text-primary underline whitespace-nowrap"
           >
-            {t(lang, "identity.banner.link")}
+            {t(lang, LINK_KEY[status])}
           </Link>
         </p>
       </Alert>
