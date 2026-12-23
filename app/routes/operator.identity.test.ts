@@ -879,6 +879,47 @@ describe("/operator/identity action：通过", () => {
     expect(await state.notifier!.listFor("worker-1", { limit: 50 })).toEqual([]);
   });
 
+  it("Requester 登录 POST 通过：403，记录仍是 pending，无通知（#2648）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const created = await seedPending();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const thrown = await catchThrown(() =>
+      route.action(actionArgs(approveForm(created.id), { Cookie: cookie })),
+    );
+
+    expect((thrown as { init?: ResponseInit }).init?.status).toBe(403);
+    const saved = await latestRecord();
+    expect(saved.status).toBe("pending");
+    expect(saved.legalNameEnc).toBeUndefined();
+    expect(await state.notifier!.listFor("worker-1", { limit: 50 })).toEqual([]);
+  });
+
+  it("未登录 POST 通过：302 到 /login?redirectTo=%2Foperator%2Fidentity，记录仍是 pending，无通知（#2648）", async () => {
+    const { route } = await loadRoute();
+    const created = await seedPending();
+
+    const thrown = await catchThrown(() =>
+      route.action(actionArgs(approveForm(created.id))),
+    );
+
+    expect(thrown).toBeInstanceOf(Response);
+    const response = thrown as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(
+      "/login?redirectTo=%2Foperator%2Fidentity",
+    );
+    const saved = await latestRecord();
+    expect(saved.status).toBe("pending");
+    expect(saved.legalNameEnc).toBeUndefined();
+    expect(await state.notifier!.listFor("worker-1", { limit: 50 })).toEqual([]);
+  });
+
   it("跨站 POST 通过：403，记录仍是 pending，无通知", async () => {
     const { route, commitLogin } = await loadRoute();
     const created = await seedPending();

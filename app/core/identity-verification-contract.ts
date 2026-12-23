@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
-import { emptyAndLong } from "../test/malicious-inputs";
+import { allMaliciousStrings, emptyAndLong } from "../test/malicious-inputs";
 import {
   identityStatusOf,
   type IdentityVerification,
@@ -158,6 +158,67 @@ export function identityVerificationStoreContract(
       // 旧记录还在，seq 更小
       expect(latest?.seq).toBeGreaterThan(first.record.seq);
     });
+
+    it("findById 按 id 取到对应记录（#2648）", async () => {
+      await store.submit(submissionFor("worker-1", "iv-1"));
+      const verified = await verify(store, "worker-2", "iv-2");
+      expectSameRecord(await store.findById("iv-2"), verified);
+      const pending = await store.findById("iv-1");
+      expect(pending?.workerId).toBe("worker-1");
+      expect(pending?.status).toBe("pending");
+    });
+
+    it("findById：id 不存在返回 undefined（#2648）", async () => {
+      await store.submit(submissionFor("worker-1", "iv-1"));
+      expect(await store.findById("iv-missing")).toBeUndefined();
+    });
+
+    it.each(allMaliciousStrings.map((malicious) => [malicious.label, malicious.value] as const))(
+      "findById：形状非法的 id（%s）返回 undefined、不抛错（#2648）",
+      async (_label, id) => {
+        await store.submit(submissionFor("worker-1", "iv-1"));
+        await expect(store.findById(id)).resolves.toBeUndefined();
+      },
+    );
+
+    it("latestVerifiedFor：通过后又重新提交（pending）时仍返回那条 verified 记录（#2648）", async () => {
+      const verified = await verify(store, "worker-1", "iv-1");
+      const resubmitted = await store.submit(submissionFor("worker-1", "iv-2"));
+      if (!resubmitted.ok) throw new Error("重新 submit 应该成功");
+      // 前提：latestFor 此时拿到的是没有密文的 pending 记录
+      expect((await store.latestFor("worker-1"))?.id).toBe("iv-2");
+      const latestVerified = await store.latestVerifiedFor("worker-1");
+      expectSameRecord(latestVerified, verified);
+      expect(latestVerified?.legalNameEnc).toBe(LEGAL_NAME_ENC);
+    });
+
+    it("latestVerifiedFor：多条 verified 时取 seq 最大的一条，不串到别的 Worker（#2648）", async () => {
+      await verify(store, "worker-1", "iv-1");
+      const newer = await verify(store, "worker-1", "iv-2", { expiresOn: "2029-01-31" });
+      await verify(store, "worker-2", "iv-3");
+      expectSameRecord(await store.latestVerifiedFor("worker-1"), newer);
+    });
+
+    it("latestVerifiedFor：没有 verified 记录时返回 undefined（#2648）", async () => {
+      await store.submit(submissionFor("worker-1", "iv-1"));
+      await store.review("iv-1", {
+        verified: false,
+        reason: REJECT_REASON,
+        reviewerId: "operator-1",
+        at: REVIEWED_AT,
+      });
+      await store.submit(submissionFor("worker-1", "iv-2"));
+      await verify(store, "worker-2", "iv-3");
+      expect(await store.latestVerifiedFor("worker-1")).toBeUndefined();
+      expect(await store.latestVerifiedFor("worker-never")).toBeUndefined();
+    });
+
+    it.each(allMaliciousStrings.map((malicious) => [malicious.label, malicious.value] as const))(
+      "latestVerifiedFor：形状非法的 workerId（%s）返回 undefined、不抛错（#2648）",
+      async (_label, workerId) => {
+        await expect(store.latestVerifiedFor(workerId)).resolves.toBeUndefined();
+      },
+    );
 
     it("listPending 列出全部待审核记录，按提交顺序", async () => {
       await store.submit(submissionFor("worker-1", "iv-1"));
