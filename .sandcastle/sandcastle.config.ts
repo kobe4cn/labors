@@ -11,8 +11,11 @@ export default defineProject({
   // 自动合并：#89（smoke:prod 进 gate 与 CI）、#98（恶意输入用例集与 app/auth 变异测试）完成后打开。
   // 登录、权限、钱、CI、迁移、依赖、页面的改动由下面的 protectedPaths 确定地拦下留 PR，不靠 reviewer 判断。
   autoMerge: true,
+  // 合并只等分支保护要求的检查（check），不等 mutation 等非必需检查；CI 中位 22 分钟、最长 29 分钟，
+  // 默认 30 分钟上限太紧（同步 main 会让 CI 重跑），放宽到 45 分钟
+  mergeRequires: { checks: "required", timeoutMinutes: 45 },
   // 同时实现几张票：受测试依赖的服务（连接数）与机器负载限制
-  maxParallel: 3,
+  maxParallel: 6,
   runPolicy: {
     // 限制模式：配了的运行策略落实不了就拒绝启动；删掉这行即兼容模式
     mode: "enforce",
@@ -52,7 +55,8 @@ export default defineProject({
   },
 
   // 页面文件的路径（按探测到的前端框架给的默认值，按项目实际目录改）：票改到这些文件就算「改了页面」，要做浏览器验收。
-  browser: { pagePaths: [/^app\/(routes|ui)\//, /^app\/root\.tsx$/] },
+  // 测试文件（*.test.* / *.spec.*）不算页面：只改测试不需要重新截图验收
+  browser: { pagePaths: [/^app\/(routes|ui)\/(?!.*\.(test|spec)\.[cm]?[jt]sx?$)/, /^app\/root\.tsx$/] },
 
   // 受保护路径（按探测结果给的默认值：快照、CI workflow、迁移目录……）：票改到命中的文件就不自动合并，留 PR 给人看。lockfile 等需要的自己加，见 sandpipe 的 docs/config.zh-CN.md。
   protectedPaths: [

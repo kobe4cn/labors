@@ -169,9 +169,16 @@ import {
 import { saveWorkerBankAccountFixture } from "../test/worker-routes";
 import { maskNzBankAccount } from "../worker/bank-account";
 import {
+  DEV_BANK_ACCOUNT_ENCRYPTION_KEYS,
   decryptBankAccountNumber,
+  decryptSensitiveText,
   encryptBankAccountNumber,
+  encryptSensitiveText,
 } from "../worker/bank-account-crypto.server";
+import {
+  approveIdentityVerification,
+  rejectIdentityVerification,
+} from "../core/identity-review";
 import { reencryptBankAccounts } from "./reencrypt-bank-accounts";
 import { runRestoreCheck, withReadOnly } from "./restore-check";
 import {
@@ -12267,6 +12274,71 @@ describePg("PostgresIdentityVerificationStore（#2530）", () => {
          VALUES ('iv-2', 'worker-1', 'passport', '2027-01-31', 'p.jpg', 's.jpg', 'pending', now())`,
       ),
     ).rejects.toMatchObject({ code: "23505" });
+  });
+
+  it("Operator 通过（#2593）：两列落库的是不含明文、当前密钥用 workerId 解得回的密文，expires_on 是 Operator 改过的值，读回的通知 verified: true", async () => {
+    await seedContractWorkers();
+    vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", DEV_BANK_ACCOUNT_ENCRYPTION_KEYS);
+    try {
+      await seedVerification("iv-ok", "worker-1", false, "2027-06-30");
+      const notifier = new PostgresNotifier(pool);
+      const legalName = "Aroha Te Rangi";
+      const idNumber = "DL123456";
+
+      const result = await approveIdentityVerification(
+        { store, notifier, encrypt: encryptSensitiveText },
+        "operator-1",
+        "iv-ok",
+        { expiresOn: "2031-05-06", legalName, idNumber },
+        new Date("2026-12-22T05:00:00.000Z"),
+      );
+
+      expect(result.ok).toBe(true);
+      const { rows } = await pool.query<{
+        status: string;
+        legal_name_enc: string;
+        id_number_enc: string;
+        expires_on: string;
+      }>(
+        `SELECT status, legal_name_enc, id_number_enc, expires_on::text AS expires_on
+           FROM worker_identity_verifications WHERE id = 'iv-ok'`,
+      );
+      expect(rows).toHaveLength(1);
+      const row = rows[0]!;
+      expect(row.status).toBe("verified");
+      expect(row.expires_on).toBe("2031-05-06");
+      expect(row.legal_name_enc).not.toContain(legalName);
+      expect(row.id_number_enc).not.toContain(idNumber);
+      expect(decryptSensitiveText("legalName", "worker-1", row.legal_name_enc)).toBe(legalName);
+      expect(decryptSensitiveText("idNumber", "worker-1", row.id_number_enc)).toBe(idNumber);
+      expect(
+        (await notifier.listFor("worker-1", { limit: 50 })).map((n) => n.event),
+      ).toEqual([
+        { kind: "identityVerificationReviewed", verificationId: "iv-ok", verified: true },
+      ]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("Operator 驳回（#2593）：读回的 identityVerificationReviewed 通知 verified 仍是 false（不被当成 truthy 读丢）", async () => {
+    await seedContractWorkers();
+    await seedVerification("iv-no", "worker-2", false, "2027-06-30");
+    const notifier = new PostgresNotifier(pool);
+
+    const result = await rejectIdentityVerification(
+      { store, notifier },
+      "operator-1",
+      "iv-no",
+      "Photo is blurry",
+      new Date("2026-12-22T05:00:00.000Z"),
+    );
+
+    expect(result.ok).toBe(true);
+    const events = (await notifier.listFor("worker-2", { limit: 50 })).map((n) => n.event);
+    expect(events).toEqual([
+      { kind: "identityVerificationReviewed", verificationId: "iv-no", verified: false },
+    ]);
   });
 
   it("verified_needs_ciphertext 的 CHECK：直接插已通过但缺密文的行被拒", async () => {
