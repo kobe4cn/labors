@@ -440,13 +440,18 @@ export default function WorkerJobsPage() {
     );
   }
 
-  // 外壳滚动区不是 flex/gap 容器：提示、切换条、列表包一层 gap-3，
-  // 切换条和第一张卡片之间的空隙与卡片间距一致（#1829 review）。
+  // 紧凑两行（#2628，#2621 拆 3/4）：外壳滚动区不是 flex/gap 容器，页面
+  // 根容器用 gap-1——位置行、工具行、列表互相只留 4px，中英文在 393 /
+  // 412 宽都只占两行。工具行必须是根容器的直接子元素：sticky 的活动范围
+  // 限于父容器内容框，包进中间容器（只到工具行为止）就滚不动了。提示
+  // （Ban / 未核验 / 资料引导）之间的间距与到两行的空隙仍按原来的
+  // gap-3，由提示块自己的 mb-2 给出。
+  const notices = [banNotice, identityNotice, hint].filter(Boolean);
   return (
-    <div className="flex flex-col gap-3">
-      {banNotice}
-      {identityNotice}
-      {hint}
+    <div className="flex flex-col gap-1">
+      {notices.length > 0 && (
+        <div className="mb-2 flex flex-col gap-3">{notices}</div>
+      )}
       {/* 位置行（#2626，#2621 拆 1/4）：距离说明 + 小号切换按钮收进
           JobsLocationRow 一行——左边定位图标 + 当前依据（常驻地址 /
           「当前位置」）单行省略号截断，完整说明句给读屏软件（sr-only）；
@@ -471,9 +476,17 @@ export default function WorkerJobsPage() {
       {/* 工具行（#2621 拆 2/4）：左边「列表 / 地图」分段切换（#2574 的
           切换条），右边排序下拉（#1829 的切换条改下拉，无 JS 可用）。
           排序和视图仍只记在 URL 参数里，互相保留；空列表也渲染（#2599
-          review）。整行布局、吸顶由 #2621 下一张子票做，这里只把两个
-          控件放到一行两端。 */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
+          review）。吸顶（#2628）：滚动到工具行时钉在滚动区顶边（外壳
+          头部在滚动区外，吸在 top-0 就是贴着顶栏下沿，不遮顶栏）；
+          z-[1100] 压过地图框隔离后的整个层叠上下文（见 job-map-frame）。
+          负 margin + 同值内边距盖住滚动区的 px-4：不透明背景才铺满滚动
+          区宽，滚过的卡片不会从两侧露出。控件里最低 44px（min-h-11），
+          行高够触控区；flex-wrap 只在放不下时折行（目标视口放得下，
+          e2e 断言单行）。 */}
+      <div
+        data-testid="jobs-toolbar"
+        className="sticky top-0 z-[1100] -mx-4 flex flex-wrap items-center justify-between gap-2 bg-background px-4"
+      >
         <JobsViewToggle lang={lang} sort={sort} view={view} />
         <JobsSortSelect lang={lang} sort={sort} view={view} />
       </div>

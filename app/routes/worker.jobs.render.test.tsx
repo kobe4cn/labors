@@ -1012,3 +1012,86 @@ describe("/worker/jobs 渲染：列表 / 地图切换（#2574）", () => {
     expect(map.match(/<nav aria-label="视图"/g)).toHaveLength(1);
   });
 });
+
+describe("/worker/jobs 渲染：两行工具条（#2628）", () => {
+  // 紧凑两行的锁：根容器 gap-1、工具行 sticky 吸顶（不透明背景、盖住
+  // 滚动区 px-4）、地图框 isolate + 按新工具条高度重算的 calc。这些类
+  // 删掉（吸顶失效 / 地图盖住工具行 / 高度回旧值）对应的用例就红。
+  // 类串当纯文本找（z-[1100] 的方括号在正则里是字符类，先转义）。
+  const STICKY_CLASSES =
+    'sticky top-0 z-[1100] -mx-4 flex flex-wrap items-center justify-between gap-2 bg-background px-4';
+  const stickyAt = (html: string) => html.indexOf(STICKY_CLASSES);
+  const renderView = (
+    opts: {
+      lang?: Lang;
+      sort?: JobSort;
+      view?: JobView;
+      basemapKey?: string | null;
+    } = {},
+  ) =>
+    renderJobs(
+      ROWS,
+      opts.lang ?? "en",
+      false,
+      opts.sort ?? "start",
+      null,
+      { suburb: "Ōtāhuhu", city: "Auckland" },
+      "verified",
+      opts.view ?? "list",
+      opts.basemapKey ?? null,
+    );
+
+  it("列表视图：根容器 gap-1，工具行吸顶容器恰好一个，含分段切换与排序下拉", () => {
+    const html = renderJobs(ROWS);
+
+    expect(html.match(/<div class="flex flex-col gap-1">/g)).toHaveLength(1);
+    expect(stickyAt(html)).toBeGreaterThan(-1);
+    expect(stickyAt(html.slice(stickyAt(html) + 1))).toBe(-1);
+    // 吸顶容器带测试 id（e2e 按它量高度 / 取中心点），两个控件在里面。
+    const toolbar = html.slice(stickyAt(html));
+    expect(toolbar.indexOf('aria-label="View"')).toBeGreaterThan(-1);
+    expect(toolbar.indexOf('aria-label="Sort"')).toBeGreaterThan(-1);
+    // 位置行在工具行之前、列表在工具行之后（两行工具条的次序）。
+    const locationAt = html.indexOf('data-testid="location-row"');
+    expect(locationAt).toBeGreaterThan(-1);
+    expect(locationAt).toBeLessThan(stickyAt(html));
+    expect(stickyAt(html)).toBeLessThan(
+      html.indexOf('<ul class="flex flex-col gap-3">'),
+    );
+  });
+
+  it("提示（Ban）之间与到工具行仍是原间距：提示块 gap-3 包一层、mb-2 收尾", () => {
+    const html = renderJobs(ROWS, "en", false, "start", {
+      reason: "Repeated no-shows after acceptance",
+      expiresAt: null,
+    });
+
+    expect(html.match(/<div class="mb-2 flex flex-col gap-3">/g)).toHaveLength(
+      1,
+    );
+    // 提示块在位置行之前（提示仍在页面最顶部）。
+    const blockAt = html.indexOf('class="mb-2 flex flex-col gap-3"');
+    expect(blockAt).toBeGreaterThan(-1);
+    expect(blockAt).toBeLessThan(html.indexOf('data-testid="location-row"'));
+  });
+
+  it("地图视图（配 key）：地图框 isolate + 高度按两行工具条重算；工具行照常吸顶", () => {
+    const html = renderView({ view: "map", basemapKey: "k1" });
+
+    const frame = html.match(
+      /<div data-testid="job-map" class="([^"]*)"/,
+    );
+    expect(frame).not.toBeNull();
+    expect(frame![1]).toContain("isolate");
+    expect(frame![1]).toContain("h-[calc(100dvh-13.25rem)]");
+    expect(stickyAt(html)).toBeGreaterThan(-1);
+  });
+
+  it("地图视图、没配 key：降级提示照常，工具行仍渲染（切回列表可用）", () => {
+    const html = renderView({ view: "map", basemapKey: null });
+
+    expect(html.match(/data-testid="job-map-unavailable"/g)).toHaveLength(1);
+    expect(stickyAt(html)).toBeGreaterThan(-1);
+    expect(linkHrefsByName(html, "List")).toEqual(["/worker/jobs"]);
+  });
+});
