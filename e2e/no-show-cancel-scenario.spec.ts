@@ -10,6 +10,7 @@
 // Stripe 桩收到退款后详情页才从 Refund processing 换成 Refunded。
 import { expect, test, type Page } from "@playwright/test";
 
+import { FakeNotifier } from "../app/core/fakes";
 import { noShowRule } from "../app/core/no-show-rule";
 import { advanceRefunds, pool, repo } from "./support/db";
 import { grab, publishE2eJob } from "./support/flow";
@@ -73,7 +74,7 @@ test("已判 No-show 的 Job：详情页 No-show 卡片 → 取消并全额退�
     [job.id],
   );
   expect(moved.rowCount).toBe(1);
-  await noShowRule({ repo })(new Date());
+  await noShowRule({ repo, notifier: new FakeNotifier() })(new Date());
   const judged = await repo.getAssignment(assignment.id);
   expect(judged?.status).toBe("withdrawn");
   expect(judged?.noShowAt).toBeInstanceOf(Date);
