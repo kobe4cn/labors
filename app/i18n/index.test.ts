@@ -591,3 +591,36 @@ describe("No-show 通知文案（#2611）", () => {
     );
   });
 });
+
+// #2732：No-show 申诉裁定通知的文案在每种语言下都带 {title} 占位，漏写
+// 时通知里会缺 Job 标题；三条文案不复用 disputeResolved。
+describe("No-show 申诉裁定通知文案（#2732）", () => {
+  it.each(SUPPORTED_LANGS)("%s 的 Worker 申诉成立文案带 {title}", (lang) => {
+    const message =
+      dictionaries[lang]["notifications.event.noShowAppealResolved.overturned"];
+    expect(message).toContain("{title}");
+  });
+
+  it.each(SUPPORTED_LANGS)("%s 的 Worker 申诉未成立文案带 {title}", (lang) => {
+    const message =
+      dictionaries[lang]["notifications.event.noShowAppealResolved.upheld"];
+    expect(message).toContain("{title}");
+  });
+
+  it.each(SUPPORTED_LANGS)("%s 的 Requester 撤销文案带 {title}", (lang) => {
+    const message = dictionaries[lang]["notifications.event.noShowOverturnedRequester"];
+    expect(message).toContain("{title}");
+  });
+
+  it("zh-CN 文案照 GLOSSARY 与译名表写 No-show、Reliability、工人、工单", () => {
+    expect(
+      t("zh-CN", "notifications.event.noShowAppealResolved.overturned"),
+    ).toBe("工单「{title}」的 No-show 申诉成立，扣掉的 Reliability 已恢复。");
+    expect(
+      t("zh-CN", "notifications.event.noShowAppealResolved.upheld"),
+    ).toBe("工单「{title}」的 No-show 申诉未成立，No-show 维持。");
+    expect(t("zh-CN", "notifications.event.noShowOverturnedRequester")).toBe(
+      "工单「{title}」的工人 No-show 已撤销，退款不受影响。",
+    );
+  });
+});

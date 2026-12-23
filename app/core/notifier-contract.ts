@@ -251,6 +251,54 @@ export function notifierContract(
         },
         expected: { kind: "assignmentNoShow", jobId: "job-ns2", assignmentId: "a-ns2" },
       },
+      // No-show 申诉裁定的两个 kind（#2732）：noShowAppealResolved 只留
+      // jobId、assignmentId 与 overturned 布尔值，申诉理由、电话一概
+      // 不落库；noShowOverturnedRequester 只留 jobId 与 assignmentId，
+      // 退款金额等业务数据一概不落库（#27 的红线）。
+      {
+        kind: "noShowAppealResolved",
+        event: {
+          kind: "noShowAppealResolved",
+          jobId: "job-ns3",
+          assignmentId: "a-ns3",
+          overturned: true,
+          reason: "I arrived on time",
+          phone: "0210000002",
+        },
+        expected: {
+          kind: "noShowAppealResolved",
+          jobId: "job-ns3",
+          assignmentId: "a-ns3",
+          overturned: true,
+        },
+      },
+      {
+        kind: "noShowAppealResolved",
+        event: {
+          kind: "noShowAppealResolved",
+          jobId: "job-ns3b",
+          assignmentId: "a-ns3b",
+          overturned: false,
+          phone: "0210000002",
+        },
+        expected: {
+          kind: "noShowAppealResolved",
+          jobId: "job-ns3b",
+          assignmentId: "a-ns3b",
+          overturned: false,
+        },
+      },
+      {
+        kind: "noShowOverturnedRequester",
+        event: {
+          kind: "noShowOverturnedRequester",
+          jobId: "job-ns4",
+          assignmentId: "a-ns4",
+          refundAmount: 120,
+          phone: "0210000002",
+        },
+        expected: { kind: "noShowOverturnedRequester", jobId: "job-ns4", assignmentId: "a-ns4" },
+      },
       // 自动抢单的两个 kind（#1951）：autoGrabbed 只留 jobId 与
       // assignmentId；autoGrabPaused 没有 params，多余的分数、地址、
       // 电话一概不落库（#27 的红线）。
@@ -426,6 +474,35 @@ export function notifierContract(
         kind: "assignmentNoShow",
         label: "缺 jobId",
         event: { kind: "assignmentNoShow", assignmentId: "a-ns2" },
+      },
+      {
+        kind: "noShowAppealResolved",
+        label: "缺 overturned",
+        event: {
+          kind: "noShowAppealResolved",
+          jobId: "job-ns3",
+          assignmentId: "a-ns3",
+        },
+      },
+      {
+        kind: "noShowAppealResolved",
+        label: "overturned 是字符串",
+        event: {
+          kind: "noShowAppealResolved",
+          jobId: "job-ns3",
+          assignmentId: "a-ns3",
+          overturned: "yes",
+        },
+      },
+      {
+        kind: "noShowAppealResolved",
+        label: "缺 assignmentId",
+        event: { kind: "noShowAppealResolved", jobId: "job-ns3", overturned: true },
+      },
+      {
+        kind: "noShowOverturnedRequester",
+        label: "缺 jobId",
+        event: { kind: "noShowOverturnedRequester", assignmentId: "a-ns4" },
       },
       {
         kind: "autoGrabbed",

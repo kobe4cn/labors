@@ -80,6 +80,17 @@ export function notificationHref(
       // No-show（#2612）发给 Requester：回 Job 详情看状态；Worker 一侧
       // 收不到，保底回本页。
       return role === "requester" ? `/requester/jobs/${event.jobId}` : null;
+    case "noShowAppealResolved":
+      // 申诉裁定结果（#2732）发给本单 Worker：直达 Assignment 详情看
+      // No-show 状态；成立与否只影响文案，跳转目标相同。Requester 一侧
+      // 收不到，保底回本页。
+      return role === "worker"
+        ? `/worker/assignments/${event.assignmentId}`
+        : null;
+    case "noShowOverturnedRequester":
+      // No-show 撤销（#2732）发给 Requester：回 Job 详情看状态；Worker
+      // 一侧收不到，保底回本页。
+      return role === "requester" ? `/requester/jobs/${event.jobId}` : null;
     case "autoGrabbed":
       // 自动抢到（#1951）只发给本单 Worker：直达 Assignment 详情。
       // Requester 一侧收不到，保底回本页。
@@ -182,6 +193,13 @@ export function notificationTextKey(event: NotificationEvent): MessageKey {
       return "notifications.event.assignmentNoShowWorker";
     case "assignmentNoShow":
       return "notifications.event.assignmentNoShow";
+    case "noShowAppealResolved":
+      // 申诉成立 / 未成立各一条文案（#2732），不复用 disputeResolved。
+      return event.overturned
+        ? "notifications.event.noShowAppealResolved.overturned"
+        : "notifications.event.noShowAppealResolved.upheld";
+    case "noShowOverturnedRequester":
+      return "notifications.event.noShowOverturnedRequester";
     case "autoGrabbed":
       return "notifications.event.autoGrabbed";
     case "autoGrabPaused":
