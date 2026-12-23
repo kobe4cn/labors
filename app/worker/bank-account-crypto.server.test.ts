@@ -1470,6 +1470,10 @@ describe("敏感文本加解密 × 字段域（#2608 验收标准 1）", () => {
     { label: "数字", value: 1 },
     { label: "数组", value: ["legalName"] },
     { label: "对象", value: { toString: () => "legalName" } },
+    // 原型链上的键（#2618 评审）：查表若用普通对象 + in / 下标会误放行。
+    { label: "toString", value: "toString" },
+    { label: "__proto__", value: "__proto__" },
+    { label: "constructor", value: "constructor" },
   ];
 
   it.each(unknownFields)(
