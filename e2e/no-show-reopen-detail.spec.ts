@@ -15,13 +15,12 @@
 //
 // 没有 No-show 种子数据；三个账号（Requester、被判 No-show 的 Worker、
 // 再次 Grab 的 Worker）都现建（判 No-show 扣 Reliability，不弄脏共享的
-// worker-1；发码 60 秒限频按账号算，每个账号整场只登录一次，换视口用
-// storageState 新建 context）。账号（号段 +6421000287xx）与 Job 都归本
-// 文件专用。
+// worker-1）。只有 Requester 走 UI 登录（发码 60 秒限频，整场只登录一次，
+// 换视口用 storageState 新建 context）；两个 Worker 不进 UI——Grab 与
+// 断言都走 repo 层（worker 端的 UI Grab 门禁另由 #2660 / #23926 的 e2e
+// 覆盖）。账号（号段 +6421000287xx）与 Job 都归本文件专用。
 import { expect, test, type Browser, type BrowserContext, type Locator, type Page, type TestInfo } from "@playwright/test";
 
-import { PRESET_CATEGORIES } from "../app/core/category";
-import { EQUIPMENT_IDS } from "../app/core/equipment";
 import { FakeNotifier } from "../app/core/fakes";
 import { noShowRule } from "../app/core/no-show-rule";
 import type { Job } from "../app/core/ports";
@@ -168,7 +167,6 @@ async function loginAndSaveState(
 }
 
 let requesterState: StorageState;
-let nextWorkerState: StorageState;
 let job: Job | undefined;
 let assignmentA1Id = "";
 let assignmentA2Id = "";
@@ -200,17 +198,6 @@ test.describe.serial("重新放出后的详情页", () => {
         role: "worker",
       });
     }
-    // 再次 Grab 的 Worker：常驻 Ōtāhuhu（离夹具的 Mount Wellington 约
-    // 3.5 km），Category / Equipment 全选，可抢列表里才看得到这张单。
-    await repo.saveWorkerProfile({
-      userId: NEXT_WORKER_ID,
-      homeSuburb: "Ōtāhuhu",
-      homeCity: "Auckland",
-      radiusKm: 50,
-      categoryIds: PRESET_CATEGORIES.map((category) => category.id),
-      equipment: [...EQUIPMENT_IDS],
-    });
-
     job = await publishE2eJob(REQUESTER_ID, JOB_TITLE);
     const a1 = await grab(NO_SHOW_WORKER_ID, job.id);
     assignmentA1Id = a1.id;
@@ -231,11 +218,6 @@ test.describe.serial("重新放出后的详情页", () => {
       browser,
       REQUESTER_PHONE,
       `/requester/jobs/${job.id}`,
-    );
-    nextWorkerState = await loginAndSaveState(
-      browser,
-      NEXT_WORKER_PHONE,
-      "/worker/jobs",
     );
   });
 
@@ -352,28 +334,15 @@ test.describe.serial("重新放出后的详情页", () => {
     }
 
     // 另一个 Worker 再次 Grab（A1 已判 No-show 的 Worker 被 #2659 永久
-    // 拒，必须换人）：从可抢列表进详情页点 Grab，落在 A2 的任务页。
-    const grabContext = await browser.newContext({
-      viewport: IPHONE_15,
-      storageState: nextWorkerState,
-    });
-    try {
-      const page = await grabContext.newPage();
-      await page.goto("/worker/jobs");
-      const listLink = page.locator(`a[href="/worker/jobs/${job!.id}"]`);
-      await expect(listLink.first()).toBeVisible();
-      await listLink.first().click();
-      await expect(page).toHaveURL(new RegExp(`/worker/jobs/${job!.id}$`));
-      await page.getByRole("button", { name: "Grab this job" }).click();
-      await expect(page).toHaveURL(/\/worker\/assignments\/[^/]+$/);
-      assignmentA2Id = page.url().split("/").pop() as string;
-      expect(assignmentA2Id).not.toBe(assignmentA1Id);
-      const a2 = await repo.getAssignment(assignmentA2Id);
-      expect(a2?.status).toBe("grabbed");
-      expect(a2?.workerId).toBe(NEXT_WORKER_ID);
-    } finally {
-      await grabContext.close();
-    }
+    // 拒，必须换人）：走 repo 层 grab（同 beforeAll 的 A1）——UI 的 Grab
+    // 按钮有身份核验门禁（worker-2687b 没有核验记录、按钮禁用），而本票
+    // 验的是 Requester 详情页随当前 Assignment 切换，不是抢单门禁（UI 抢
+    // 单路径由 #2660 的 e2e 覆盖）。
+    const a2 = await grab(NEXT_WORKER_ID, job!.id);
+    assignmentA2Id = a2.id;
+    expect(assignmentA2Id).not.toBe(assignmentA1Id);
+    expect(a2.status).toBe("grabbed");
+    expect(a2.workerId).toBe(NEXT_WORKER_ID);
 
     // 状态 2：再次 Grab（A2）——工人卡片恢复、聊天入口恢复「聊天」指向
     // A2、精简说明卡消失。
@@ -427,12 +396,17 @@ test.describe.serial("重新放出后的详情页", () => {
             }),
           ).toHaveCount(0);
 
+          // 截图聚焦工人卡片；聊天入口不要求入镜——它在 PageHeader 的
+          // actions 里（页顶），工人卡片在页面下方，聚焦卡片后入口必然在
+          // 视口外（iPhone 15 上实测 ratio 0）。入口的存在与指向由上面的
+          // count + href 断言覆盖（上面的入镜断言只留给状态 1：精简说明
+          // 卡就在页顶附近，与「查看聊天记录」同屏）。
           await takeShot(
             testInfo,
             `nosrd-2687-${device.key}-${lang}-regrabbed.png`,
             page,
             device.viewport,
-            { focus: workerCard, alsoVisible: [chatEntry] },
+            { focus: workerCard },
           );
         } finally {
           await context.close();
@@ -449,6 +423,10 @@ test.describe.serial("重新放出后的详情页", () => {
     try {
       const page = await markContext.newPage();
       await page.goto(detailPath);
+      // 前面的截图循环把 Requester 的语言留在了 zh-CN（/lang 写进
+      // users.lang，按用户持久化，新 context 也生效）；这里切回英文，
+      // 按英文文案断言收藏按钮与 Favorited 状态。
+      await switchLang(page, "en", detailPath);
       const favoriteButton = page.getByRole("button", {
         name: MARK_FAVORITE.en,
       });
