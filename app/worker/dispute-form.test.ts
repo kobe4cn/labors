@@ -19,7 +19,7 @@ import {
   nonAsciiLookalikes,
   slashBackslash,
 } from "../test/malicious-inputs";
-import { parseDisputeForm } from "./dispute-form";
+import { parseDisputeForm, parseNoShowAppealForm } from "./dispute-form";
 
 /** 一张合法 jpg（与路由测试的照片夹具同一形状）。 */
 function jpeg(bytes: Uint8Array<ArrayBuffer> = new Uint8Array([1, 2, 3])): File {
@@ -268,5 +268,163 @@ describe("parseDisputeForm：说明入库值", () => {
       disputeForm("x".repeat(MAX_CLAIM_DESCRIPTION_LENGTH + 1)),
     );
     expect(fieldErrors.disputeStatement).toBe("tooLong");
+  });
+});
+
+// No-show 申诉表单（#2622）：只收说明、不收照片，说明的文本规则与
+// Dispute 发起同一套（parseDisputeStatementText）。Core 的
+// validateDisputeStatement 抛普通 Error，表单层不先挡的话路由的冲突
+// 处理会把它原样重抛（用户看到 500）；TAB 尤其要在表单层拦下——
+// parseFreeText 连 TAB 一起放行，不拦会穿过表单层冒到核心层。
+describe("parseNoShowAppealForm × 恶意输入用例集（说明）", () => {
+  /** 申诉表单：说明默认合法（statement 传 null 表示不写该字段）。 */
+  function appealForm(
+    statement: string | File | null = "I was there on time.",
+  ): FormData {
+    const fd = new FormData();
+    fd.append("intent", "raiseNoShowAppeal");
+    if (statement !== null) {
+      fd.append("noShowAppealStatement", statement);
+    }
+    return fd;
+  }
+
+  async function appealErrors(fd: FormData): Promise<{
+    noShowAppealStatement?: string;
+  }> {
+    const parsed = parseNoShowAppealForm(fd, "en");
+    expect(parsed).toHaveProperty("ok", false);
+    return (
+      parsed as { ok: false; fieldErrors: { noShowAppealStatement?: string } }
+    ).fieldErrors;
+  }
+
+  // 与 parseDisputeForm 相同：含 LF / CR 的用例由「说明可以分行」覆盖。
+  const rejectedControlChars = controlChars.filter(
+    ({ value }) => !/[\r\n]/.test(value),
+  );
+  it("controlChars 过滤掉含换行的用例后仍非空（否则下面的 it.each 空过）", () => {
+    expect(rejectedControlChars.length).toBeGreaterThan(0);
+    expect(rejectedControlChars.map(({ value }) => value)).toContain("\u0000");
+    // TAB 必须还在：表单层不拦它就会冒到核心层成 500（#2619 验收提醒）。
+    expect(rejectedControlChars.map(({ value }) => value)).toContain("\t");
+    expect(controlChars.length - rejectedControlChars.length).toBeGreaterThan(0);
+  });
+
+  it.each(rejectedControlChars)(
+    "$label：400 noShowAppealStatement invalidCharacters，不冒 Core 的普通 Error",
+    async ({ value }) => {
+      // 控制字符夹在正常文本中间（单独的空串另由 emptyAndLong 覆盖）。
+      const fieldErrors = await appealErrors(appealForm(`a${value}b`));
+      expect(fieldErrors).toEqual({
+        noShowAppealStatement: "invalidCharacters",
+      });
+    },
+  );
+
+  it.each(emptyAndLong)(
+    "$label：400 noShowAppealStatement（required / tooLong）",
+    async ({ value }) => {
+      const fieldErrors = await appealErrors(appealForm(value));
+      expect(fieldErrors.noShowAppealStatement).toBe(
+        value.trim() === "" ? "required" : "tooLong",
+      );
+    },
+  );
+
+  // nonStrings 在表单语境里是「字段是 File（篡改）或缺失」：FormData 的
+  // 值只可能是字符串或 File，其余形态到不了解析层。
+  it.each([
+    { label: "statement 是 File（篡改的请求体）" },
+    { label: "statement 缺失" },
+  ])("$label：400 noShowAppealStatement required", async ({ label }) => {
+    const fd =
+      label.startsWith("statement 是 File")
+        ? appealForm(new File([new Uint8Array([9])], "s.txt"))
+        : appealForm(null);
+    const fieldErrors = await appealErrors(fd);
+    expect(fieldErrors.noShowAppealStatement).toBe("required");
+  });
+
+  // 反斜杠、`//` 开头、全角 / 近形斜杠与中文是正常正文（#657 decided：
+  // 照原文保存、渲染时转义），照原样放行（取共用用例集，不另抄一份）。
+  it.each([
+    ...slashBackslash,
+    ...nonAsciiLookalikes,
+    { label: "中文说明", value: "我 8 点就到了，签到一直失败" },
+  ])("$label：正常正文，照原样放行", ({ value }) => {
+    const parsed = parseNoShowAppealForm(appealForm(value), "en");
+    expect(parsed).toEqual({
+      ok: true,
+      value: { statement: { text: value, lang: "en" } },
+    });
+  });
+});
+
+describe("parseNoShowAppealForm：说明可以分行、上限与照片字段", () => {
+  function appealForm(statement: string): FormData {
+    const fd = new FormData();
+    fd.append("intent", "raiseNoShowAppeal");
+    fd.append("noShowAppealStatement", statement);
+    return fd;
+  }
+
+  it.each([
+    { label: "中间一个 LF", value: "a\nb", expected: "a\nb" },
+    { label: "CRLF", value: "a\r\nb", expected: "a\nb" },
+    { label: "单独的 CR", value: "a\rb", expected: "a\nb" },
+    {
+      label: "首尾的空白和换行",
+      value: " \r\nI was here\nbut it failed\r\n ",
+      expected: "I was here\nbut it failed",
+    },
+  ])("$label：放行，换行统一存成 LF（首尾空白照旧 trim）", ({
+    value,
+    expected,
+  }) => {
+    expect(parseNoShowAppealForm(appealForm(value), "en")).toEqual({
+      ok: true,
+      value: { statement: { text: expected, lang: "en" } },
+    });
+  });
+
+  it(`正好 ${MAX_CLAIM_DESCRIPTION_LENGTH} 字：放行；超过一档：400 tooLong`, () => {
+    expect(
+      parseNoShowAppealForm(
+        appealForm("x".repeat(MAX_CLAIM_DESCRIPTION_LENGTH)),
+        "en",
+      ),
+    ).toHaveProperty("ok", true);
+    const parsed = parseNoShowAppealForm(
+      appealForm("x".repeat(MAX_CLAIM_DESCRIPTION_LENGTH + 1)),
+      "en",
+    );
+    expect(parsed).toEqual({
+      ok: false,
+      fieldErrors: { noShowAppealStatement: "tooLong" },
+    });
+  });
+
+  it.each([
+    { label: "TAB 夹在文本里 a<TAB>b", value: "a\tb" },
+    { label: "行首缩进的 TAB \tline", value: "\tline" },
+    { label: "NUL 夹在文本里 a<NUL>b", value: "a\u0000b" },
+    { label: "NUL 夹在两行之间 a<NUL>b\nc", value: "a\u0000b\nc" },
+  ])("$label：仍拒绝，400 noShowAppealStatement invalidCharacters", ({
+    value,
+  }) => {
+    expect(parseNoShowAppealForm(appealForm(value), "en")).toEqual({
+      ok: false,
+      fieldErrors: { noShowAppealStatement: "invalidCharacters" },
+    });
+  });
+
+  it("表单里的 photos 字段（篡改的请求体）：不收、照常放行，value 里没有照片", () => {
+    const fd = appealForm("I was here.");
+    fd.append("photos", new File([new Uint8Array([1])], "a.jpg"));
+    expect(parseNoShowAppealForm(fd, "en")).toEqual({
+      ok: true,
+      value: { statement: { text: "I was here.", lang: "en" } },
+    });
   });
 });
