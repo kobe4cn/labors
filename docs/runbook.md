@@ -717,6 +717,7 @@ OIDC 部署角色（`infra/github-oidc.tf`）；task 角色的 `ssmmessages` 通
 
 | 告警名 | 含义 | 第一步处理 | 所在 tf 文件 |
 | --- | --- | --- | --- |
+| `…-ops-alert-no-show-auto-cancel-failed` | 调度规则把到期没处理的 No-show Job 自动取消并全额退款时抛错（与手动取消并发输掉的不算），这条 Job 保持原状、账本不动 | [小节](#告警-ops-alert-no-show-auto-cancel-failed)：按 `error=` 看原因，下一轮调度会再试；同一 `jobId` 连续多轮出现再查数据库 | `infra/monitoring.tf` |
 | `…-ops-alert-no-show-failed` | 调度规则把过了宽限还没 Check-in 的 Assignment 判为 No-show（转 withdrawn、写 noShowAt）时写库抛错，这条 Assignment 留在 grabbed | [小节](#告警-ops-alert-no-show-failed)：按 `error=` 看原因，下一轮调度会再试；同一 `assignmentId` 连续多轮出现再查数据库 | `infra/monitoring.tf` |
 | `…-ops-alert-payment-failed-refund-error` | 付款失败后的自动全额退款抛错 | [小节](#告警-ops-alert-payment-failed-refund-error)：按 `error=` 看原因，Stripe 侧查请求日志 | `infra/monitoring.tf` |
 | `…-ops-alert-payment-failed-refunded` | 付款失败后钱又到账，已自动全额退回 | [小节](#告警-ops-alert-payment-failed-refunded)：不用处理，留作对账证据 | `infra/monitoring.tf` |
@@ -780,6 +781,17 @@ scheduler 组），其余 Assignment 照常判定；告警带 `assignmentId`、`
 grabbed、账本不动，下一轮调度会再试。第一步处理：按 `error=` 看原因（多半是
 数据库问题）；同一 `assignmentId` 连续多轮出现才需要人工介入，先查数据库连通性
 与这条 Assignment 的当前状态。
+
+### 告警 `[ops-alert] no-show-auto-cancel-failed`
+
+No-show 自动取消（#2553，ADR 0022）：已判定 No-show、Requester 既没取消也没
+重新放出的 Job，调度推进到「判定后 2 小时或 Time Window 结束，取较早者」时
+整单取消，SECURED 与 FEE 全额退给 Requester。对某一条取消抛错时打这条告警
+（落 scheduler 组），其余 Job 照常处理；与手动取消并发、输掉的一方不告警。
+告警带 `jobId`，`error=` 只是错误类名（不带 message，可能含隐私）。这条 Job
+保持原状、账本不动，下一轮调度会再试。第一步处理：按 `error=` 看原因（多半是
+数据库问题）；同一 `jobId` 连续多轮出现才需要人工介入，先查数据库连通性与这条
+Job 及其 Assignment 的当前状态。
 
 ### 告警 `[ops-alert] stripe-collection-disabled`
 
@@ -2048,11 +2060,15 @@ npm run db:reencrypt-bank-accounts
 
 - **中断了怎么办**：数据库报错或密钥配置不对时脚本整轮中断，只打一句
   固定文案、退出码 1。已经提交的行不受影响，排除原因后直接重跑即可。
-- **输出**：只有计数，两张表各一行（`worker_bank_accounts：已轮换 n 行，
-  失败 k 行`、`payout_lines：已轮换 n 行，失败 k 行`），以及失败行的主键
-  （worker_bank_accounts 是 userId，payout_lines 是行 id）加固定文案，
-  不打账号、密文、密钥。任一张表有失败行时退出码 1。
-- **可以重复执行**：已经是当前版本的行会跳过，重复执行四个计数都是 0。
+- **输出**：只有计数，三张表各一行（`worker_bank_accounts：已轮换 n 行，
+  失败 k 行`、`payout_lines：已轮换 n 行，失败 k 行`、
+  `worker_identity_verifications：已轮换 n 行，失败 k 行`），以及失败行的
+  主键（worker_bank_accounts 是 userId，payout_lines 与
+  worker_identity_verifications 是行 id）加固定文案，不打账号、姓名、
+  证件号、密文、密钥。任一张表有失败行时退出码 1。在跑过 seed 的开发库上，
+  `app/db/seed-identity.ts` 的核验行存的是假密文、轮换脚本解不开，对应行
+  进 failed、退出码 1，属预期。
+- **可以重复执行**：已经是当前版本的行会跳过，重复执行六个计数都是 0。
 
 ### 部署 0063 之前（一次性）
 
@@ -2393,19 +2409,32 @@ scheduler 各执行一次 `aws ecs update-service --force-new-deployment`
 4. 带新的密钥列表跑 `db:reencrypt-bank-accounts`（生产照上面「在哪个环境、
    怎么执行」用一次性任务 run-task）：密文版本不是当前版本的行先解密
    密文、再用当前密钥重新加密，同时重写掩码。
-5. 确认**两张表**剩余旧版本行数都为 0（`payout_lines` 自 #1719 起也存着
-   账号密文，轮换 CLI 已一并覆盖（#1721）；只查 `worker_bank_accounts`
-   就删旧密钥，打款批次里没轮换到的行会再也解不开）：照「数据库备份与
-   恢复（#1426）」的「连接：一次性任务跑 `db:restore-check`」一节，用
-   一次性任务跑 `db:restore-check --host <数据库 endpoint> --key-version
-   <N>`（`N` 是第 1 步的新版本号），看输出最后一节 `== 旧版本行数 ==`：
-   每行一条 JSON，`payout_lines` 在前、`worker_bank_accounts` 在后，
-   `count` 是字符串，两条都是 `"0"` 才进第 6 步删旧密钥：
+5. 确认**三张表**剩余旧版本行数都为 0（`payout_lines` 自 #1719 起也存着
+   账号密文（#1721）、`worker_identity_verifications` 自 #2593 起存着法定
+   姓名与证件号密文（#2609），轮换 CLI 已一并覆盖；只查
+   `worker_bank_accounts` 就删旧密钥，打款批次或身份核验里没轮换到的行
+   会再也解不开）：照「数据库备份与恢复（#1426）」的「连接：一次性任务跑
+   `db:restore-check`」一节，用一次性任务跑 `db:restore-check --host
+   <数据库 endpoint> --key-version <N>`（`N` 是第 1 步的新版本号），看
+   输出最后一节 `== 旧版本行数 ==`：每行一条 JSON，`payout_lines` 在前、
+   `worker_bank_accounts` 在后，`count` 是字符串，两条都是 `"0"` 才进
+   第 6 步删旧密钥：
 
    ```text
    == 旧版本行数 ==
    {"t":"payout_lines","count":"0"}
    {"t":"worker_bank_accounts","count":"0"}
+   ```
+
+   restore-check 的旧版本行数一节还不查 `worker_identity_verifications`
+   （#2609 只把轮换 CLI 补上），另跑下面的 SQL 确认它也是 0 行（结果
+   0 行才进第 6 步；`v2` 换成第 1 步的新版本号。NULL 列不参与轮换，按列
+   显式排除——`NULL NOT LIKE` 求值不成立，只写 `NOT LIKE` 会数错）：
+
+   ```sql
+   SELECT count(*) FROM worker_identity_verifications
+   WHERE (legal_name_enc IS NOT NULL AND legal_name_enc NOT LIKE 'v2:%')
+      OR (id_number_enc IS NOT NULL AND id_number_enc NOT LIKE 'v2:%');
    ```
 
    与 SQL 的对应关系留作对照（不在任务上跑 psql——镜像里没有；要手工
@@ -2425,7 +2454,7 @@ scheduler 各执行一次 `aws ecs update-service --force-new-deployment`
    ——NULL 对 `NOT LIKE` 求值不成立，只写 `NOT LIKE` 会把这种行漏掉，
    删了旧密钥就再也解不开。）
 6. 从 secret 的 `BANK_ACCOUNT_ENCRYPTION_KEYS` 里删掉旧密钥（确认第 5 步
-   两条都为 0 之后再删，否则旧密文解不开），然后照第 2 步再对两个服务
+   三张表都为 0 之后再删，否则旧密文解不开），然后照第 2 步再对两个服务
    强制重新部署一次——正在跑的任务还带着带旧密钥的环境变量，不重启就
    一直留着。
 7. **旧密钥离线归档，不要直接销毁**：轮换前的备份（PITR、事故切换留下的
@@ -2443,7 +2472,7 @@ scheduler 各执行一次 `aws ecs update-service --force-new-deployment`
    `secret_admin_principal_arns`（`terraform.tfvars`）并 apply；已确认
    被冒用的运维身份直接从名单里去掉。
 2. **立即按「密钥轮换」走一遍**：新密钥先放末尾部署、再挪到第一项部署，
-   然后跑轮换 CLI，确认两张表旧版本行数为 0 后，从 secret 里删掉泄露的
+   然后跑轮换 CLI，确认三张表旧版本行数为 0 后，从 secret 里删掉泄露的
    旧密钥，删完再强制重新部署一次。别跳过旧版本行数为 0 的确认——泄露的
    密钥删早了，还没轮换到的行就再也解不开。注意：轮换只换得了库里的
    当前数据，轮换前的备份和快照里仍是旧密文，拿到泄露密钥的人照样能解；

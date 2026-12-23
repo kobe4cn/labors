@@ -423,6 +423,16 @@ export interface Commands {
    */
   raiseDispute(assignmentId: string, input?: unknown): Promise<Assignment>;
   /**
+   * Worker 对自己被判 No-show 的 Assignment 发起申诉（#2619，GLOSSARY
+   * 「No-show」）：生成 kind = noShow 的 Dispute。说明的校验、本人与
+   * No-show 前置都在 Core（openNoShowAppeal）拒；Disputes 未接进门面时
+   * 一律 403（同 raiseDispute 带 input）。
+   */
+  raiseNoShowAppeal(
+    assignmentId: string,
+    statement: unknown,
+  ): Promise<DisputeRecord>;
+  /**
    * Worker 在自己 checkedIn 的 Assignment 上提出 Variation（#399，
    * GLOSSARY：Variation）：追加金额 + 说明。别的 Worker / 状态不对由
    * Core 抛普通 Error（Assignment 级权限，不是 403）。
@@ -1806,6 +1816,12 @@ export function commandsFor(
       // 已是 disputed 但记录里没有说明——已接受的降级（#427 decided）
       await facade.recordRaise(user.id, assignmentId, parsed);
       return disputed;
+    },
+    async raiseNoShowAppeal(assignmentId, statement) {
+      denyIfNot("worker");
+      // 说明的校验在 Core（openNoShowAppeal）：被挡下时不写任何记录
+      const facade = denyIfNoDisputes();
+      return facade.openNoShowAppeal(user.id, assignmentId, statement);
     },
     async proposeVariation(assignmentId, input) {
       denyIfNot("worker");

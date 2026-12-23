@@ -34,7 +34,7 @@ describe("WorkerIdentityNotice", () => {
 
         expect(html.match(/id="identity"/g)).toHaveLength(1);
         expect(html).toContain(
-          `<p>${escaped(t(lang, key))} <a class="text-primary underline" href="/worker/identity" data-discover="true">${escaped(t(lang, "identity.banner.link"))}</a></p>`,
+          `<p>${escaped(t(lang, key))} <a class="text-primary underline whitespace-nowrap" href="/worker/identity" data-discover="true">${escaped(t(lang, "identity.banner.link"))}</a></p>`,
         );
         // 其他状态的原因文案不出现（目标串本身在各自用例里存在过）。
         for (const other of CASES) {
@@ -45,6 +45,15 @@ describe("WorkerIdentityNotice", () => {
       });
     }
   }
+
+  // #2645：链接文字（zh「去核验」）在窄屏（iPhone 15，393px）不折行。
+  it("zh-CN 链接带 whitespace-nowrap，「去核验」不折行（#2645）", () => {
+    const html = render(<WorkerIdentityNotice lang="zh-CN" status="none" />);
+
+    expect(
+      html.match(/<a class="[^"]*\bwhitespace-nowrap\b[^"]*"[^>]*>去核验<\/a>/g),
+    ).toHaveLength(1);
+  });
 
   it("verified 时输出为空（不渲染锚点）", () => {
     expect(render(<WorkerIdentityNotice lang="en" status="verified" />)).toBe("");

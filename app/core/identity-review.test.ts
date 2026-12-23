@@ -4,17 +4,26 @@
 // 1 次、不带理由）、publish 抛错时审核仍生效且日志文案和次数精确；
 // parseRejectionReason 按恶意输入用例集每类一个 it.each。
 import { randomUUID } from "node:crypto";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   InMemoryIdentityVerificationStore,
   type IdentityVerification,
 } from "./identity-verification";
 import {
+  approveIdentityVerification,
+  MAX_IDENTITY_TEXT_LENGTH,
+  parseApprovalForm,
   parseRejectionReason,
   rejectIdentityVerification,
+  type ApprovalFormInput,
 } from "./identity-review";
 import { FakeNotifier } from "./fakes";
+import {
+  DEV_BANK_ACCOUNT_ENCRYPTION_KEYS,
+  decryptSensitiveText,
+  encryptSensitiveText,
+} from "../worker/bank-account-crypto.server";
 import {
   controlChars,
   emptyAndLong,
@@ -156,7 +165,15 @@ describe("rejectIdentityVerification", () => {
     const { store, fake, logger, logErrors } = makeFixture();
     await seedPending(store);
 
-    for (const rawReason of [undefined, null, "", "   ", "\t\n", "あ".repeat(501)]) {
+    for (const [rawReason, reason] of [
+      [undefined, "required"],
+      [null, "required"],
+      ["", "required"],
+      ["   ", "required"],
+      ["\t\n", "required"],
+      ["blurry\u0000photo", "invalidCharacters"],
+      ["あ".repeat(501), "tooLong"],
+    ] as const) {
       const result = await rejectIdentityVerification(
         { store, notifier: fake, logger },
         "operator-1",
@@ -164,7 +181,7 @@ describe("rejectIdentityVerification", () => {
         rawReason,
         NOW,
       );
-      expect(result).toEqual({ ok: false, error: "reason-invalid" });
+      expect(result).toEqual({ ok: false, error: "reason-invalid", reason });
     }
 
     expect((await store.listPending()).map((r) => r.id)).toEqual(["idv-1"]);
@@ -311,5 +328,338 @@ describe("parseRejectionReason × 恶意输入用例集", () => {
     expect(parseRejectionReason("  blurry  photo  ")).toEqual({
       text: "blurry  photo",
     });
+  });
+});
+
+// ── 通过（#2593，身份核验 5c/14） ──────────────────────────────────────
+
+// NOW 是 NZ 当地 2026-12-22 18:00（NZDT）：今天 = 12-22、明天 = 12-23。
+const TOMORROW = "2026-12-23";
+const LEGAL_NAME = "Aroha Te Rangi";
+const ID_NUMBER = "DL123456";
+
+/** 合法的通过表单，覆盖个别字段用。 */
+function approvalInput(overrides: Partial<ApprovalFormInput> = {}): ApprovalFormInput {
+  return {
+    expiresOn: "2031-05-06",
+    legalName: LEGAL_NAME,
+    idNumber: ID_NUMBER,
+    ...overrides,
+  };
+}
+
+describe("parseApprovalForm：有效期（与 Worker 提交同口径，今天也不收）", () => {
+  it.each([
+    ["缺字段", undefined],
+    ["空串", ""],
+    ["月份不存在", "2026-13-01"],
+    ["日期不存在", "2026-02-30"],
+    ["infinity", "infinity"],
+    ["不补零", "2026-2-3"],
+    ["昨天", "2026-12-21"],
+    ["今天", "2026-12-22"],
+    ["带空白", " 2031-05-06 "],
+    ["非字符串", ["2031-05-06"]],
+  ])("%s：expiresOn 报 invalid，其他字段不受影响", (_label, expiresOn) => {
+    expect(parseApprovalForm(approvalInput({ expiresOn }), NOW)).toEqual({
+      ok: false,
+      errors: { expiresOn: "invalid" },
+    });
+  });
+
+  it("明天：通过，有效期原样、姓名与证件号 trim 后返回", () => {
+    expect(
+      parseApprovalForm(
+        approvalInput({ expiresOn: TOMORROW, legalName: `  ${LEGAL_NAME} `, idNumber: ` ${ID_NUMBER}　` }),
+        NOW,
+      ),
+    ).toEqual({
+      ok: true,
+      value: { expiresOn: TOMORROW, legalName: LEGAL_NAME, idNumber: ID_NUMBER },
+    });
+  });
+
+  it("三项都非法：错误一起收集", () => {
+    expect(
+      parseApprovalForm({ expiresOn: "", legalName: "  ", idNumber: undefined }, NOW),
+    ).toEqual({
+      ok: false,
+      errors: { expiresOn: "invalid", legalName: "required", idNumber: "required" },
+    });
+  });
+
+  it(`姓名与证件号：${MAX_IDENTITY_TEXT_LENGTH} 字符放行、多 1 个报 tooLong`, () => {
+    const max = "a".repeat(MAX_IDENTITY_TEXT_LENGTH);
+    expect(parseApprovalForm(approvalInput({ legalName: max, idNumber: max }), NOW).ok).toBe(true);
+    expect(
+      parseApprovalForm(approvalInput({ legalName: `${max}a`, idNumber: `${max}a` }), NOW),
+    ).toEqual({ ok: false, errors: { legalName: "tooLong", idNumber: "tooLong" } });
+  });
+});
+
+describe.each(["legalName", "idNumber"] as const)(
+  "parseApprovalForm：%s × 恶意输入用例集",
+  (field) => {
+    /** 只把这一个字段换成用例值，返回该字段的判定（另两项保持合法）。 */
+    function verdict(value: unknown) {
+      const parsed = parseApprovalForm(approvalInput({ [field]: value }), NOW);
+      return parsed.ok ? { text: parsed.value[field] } : { error: parsed.errors[field] };
+    }
+
+    it.each(controlChars)("$label：校验失败", ({ value }) => {
+      expect(verdict(value)).toEqual(
+        value.trim() === "" ? { error: "required" } : { error: "invalidCharacters" },
+      );
+    });
+
+    // 斜杠、协议、@、近形字符、全角数字都是可见文本：姓名 / 证件号只
+    // 加密存储、不当地址或标识符用，放行且 trim 后原样保留。
+    it.each(slashBackslash)("$label：放行且原样保留", ({ value }) => {
+      expect(verdict(value)).toEqual({ text: value.trim() });
+    });
+
+    it.each(protocolAndAt)("$label：放行且原样保留", ({ value }) => {
+      expect(verdict(value)).toEqual({ text: value.trim() });
+    });
+
+    it.each(nonAsciiLookalikes)("$label：放行且原样保留", ({ value }) => {
+      expect(verdict(value)).toEqual({ text: value.trim() });
+    });
+
+    it.each(fullWidthDigits)("$label：放行且原样保留", ({ value }) => {
+      expect(verdict(value)).toEqual({ text: value.trim() });
+    });
+
+    // 分组同上面 parseRejectionReason：只剩不可见字符 → required；夹在
+    // 文字里 → invalidCharacters；开头 BOM 被 trim 掉。
+    it.each(invisibleAndBidi.filter(({ label }) => label.endsWith("（单独）")))(
+      "$label：error: required",
+      ({ value }) => {
+        expect(verdict(value)).toEqual({ error: "required" });
+      },
+    );
+
+    it.each(
+      invisibleAndBidi.filter(({ label }) => !label.endsWith("（单独）") && !label.includes("BOM")),
+    )("$label：error: invalidCharacters", ({ value }) => {
+      expect(verdict(value)).toEqual({ error: "invalidCharacters" });
+    });
+
+    it.each(invisibleAndBidi.filter(({ label }) => label.includes("BOM")))(
+      "$label：BOM 被 trim 掉",
+      ({ value }) => {
+        expect(verdict(value)).toEqual({ text: "Acme" });
+      },
+    );
+
+    it.each(invisibleFormatting)("$label：校验失败", ({ value }) => {
+      expect(verdict(value)).toEqual(
+        value.trim() === "" ? { error: "required" } : { error: "invalidCharacters" },
+      );
+    });
+
+    it.each(emptyAndLong)("$label：校验失败", ({ value }) => {
+      expect(verdict(value)).toEqual(
+        value.trim() === "" ? { error: "required" } : { error: "tooLong" },
+      );
+    });
+
+    it.each(nonStrings)("$label：error: required，不抛错", ({ value }) => {
+      expect(verdict(value)).toEqual({ error: "required" });
+    });
+  },
+);
+
+describe("approveIdentityVerification", () => {
+  beforeEach(() => {
+    vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", DEV_BANK_ACCOUNT_ENCRYPTION_KEYS);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  /** 记录 encrypt 的调用次数，实际加密走正式的 encryptSensitiveText。 */
+  function spyEncrypt() {
+    return vi.fn(encryptSensitiveText);
+  }
+
+  it("通过：记录 verified，两列是能用 workerId + 各自字段域解回原文的密文、不含明文，有效期是 Operator 填的值", async () => {
+    const { store } = makeFixture();
+    await seedPending(store);
+    const encrypt = spyEncrypt();
+
+    const result = await approveIdentityVerification(
+      { store, encrypt },
+      "operator-1",
+      "idv-1",
+      approvalInput({ legalName: `  ${LEGAL_NAME}  ` }),
+      NOW,
+    );
+
+    expect(result.ok).toBe(true);
+    const saved = await store.latestFor("worker-1");
+    expect(saved?.status).toBe("verified");
+    expect(saved?.reviewedBy).toBe("operator-1");
+    expect(saved?.reviewedAt).toEqual(NOW);
+    expect(saved?.expiresOn).toBe("2031-05-06");
+    expect(saved?.legalNameEnc).toBeDefined();
+    expect(saved?.idNumberEnc).toBeDefined();
+    expect(saved!.legalNameEnc).not.toContain(LEGAL_NAME);
+    expect(saved!.legalNameEnc).not.toContain("Aroha");
+    expect(saved!.idNumberEnc).not.toContain(ID_NUMBER);
+    expect(saved!.idNumberEnc).not.toContain("123456");
+    expect(decryptSensitiveText("legalName", "worker-1", saved!.legalNameEnc)).toBe(LEGAL_NAME);
+    expect(decryptSensitiveText("idNumber", "worker-1", saved!.idNumberEnc)).toBe(ID_NUMBER);
+    expect(encrypt).toHaveBeenCalledTimes(2);
+    // 返回值同样只带密文。
+    expect(JSON.stringify(result)).not.toContain(LEGAL_NAME);
+    expect(JSON.stringify(result)).not.toContain(ID_NUMBER);
+  });
+
+  it("通过后记录离开队列；Worker 恰好收到一条 verified: true 的通知，别的 Worker 收不到，不记日志", async () => {
+    const { store, fake, logger, logErrors } = makeFixture();
+    await seedPending(store);
+
+    await approveIdentityVerification(
+      { store, notifier: fake, logger, encrypt: encryptSensitiveText },
+      "operator-1",
+      "idv-1",
+      approvalInput(),
+      NOW,
+    );
+
+    expect(await store.listPending()).toEqual([]);
+    const notifications = await fake.listFor("worker-1", { limit: 50 });
+    expect(notifications).toHaveLength(1);
+    expect(notifications[0]!.event).toEqual({
+      kind: "identityVerificationReviewed",
+      verificationId: "idv-1",
+      verified: true,
+    });
+    expect(await fake.listFor("worker-2", { limit: 50 })).toEqual([]);
+    expect(logErrors).toEqual([]);
+  });
+
+  it("publish 抛错：审核仍生效，日志固定文案恰好 1 条、不含姓名与证件号", async () => {
+    const { store, logger, logErrors } = makeFixture();
+    await seedPending(store);
+    const notifier = new FakeNotifier();
+    notifier.publish = async () => {
+      throw new Error(`write failed ${LEGAL_NAME} ${ID_NUMBER}`);
+    };
+
+    const result = await approveIdentityVerification(
+      { store, notifier, logger, encrypt: encryptSensitiveText },
+      "operator-1",
+      "idv-1",
+      approvalInput(),
+      NOW,
+    );
+
+    expect(result.ok).toBe(true);
+    expect((await store.latestFor("worker-1"))?.status).toBe("verified");
+    expect(logErrors).toEqual([["notification identityVerificationReviewed idv-1: Error"]]);
+  });
+
+  it("表单非法：form-invalid 带逐字段错误，记录保持 pending、不加密、不发通知", async () => {
+    const { store, fake, logger, logErrors } = makeFixture();
+    await seedPending(store);
+    const encrypt = spyEncrypt();
+
+    const result = await approveIdentityVerification(
+      { store, notifier: fake, logger, encrypt },
+      "operator-1",
+      "idv-1",
+      { expiresOn: "2026-12-22", legalName: "", idNumber: " \t " },
+      NOW,
+    );
+
+    expect(result).toEqual({
+      ok: false,
+      error: "form-invalid",
+      errors: { expiresOn: "invalid", legalName: "required", idNumber: "required" },
+    });
+    const latest = await store.latestFor("worker-1");
+    expect(latest?.status).toBe("pending");
+    expect(latest?.expiresOn).toBe("2030-01-01");
+    expect(encrypt).not.toHaveBeenCalled();
+    expect(await fake.listFor("worker-1", { limit: 50 })).toEqual([]);
+    expect(logErrors).toEqual([]);
+  });
+
+  it("按 id 单查记录：listPending 调用 0 次、findById 恰好 1 次（#2648）", async () => {
+    const { store, fake } = makeFixture();
+    await seedPending(store);
+    const calls = new Map<string | symbol, number>();
+    const counted = new Proxy(store, {
+      get(target, prop, receiver) {
+        const value = Reflect.get(target, prop, receiver);
+        if (typeof value !== "function") return value;
+        return (...args: unknown[]) => {
+          calls.set(prop, (calls.get(prop) ?? 0) + 1);
+          return value.apply(target, args);
+        };
+      },
+    });
+
+    const result = await approveIdentityVerification(
+      { store: counted, notifier: fake, encrypt: spyEncrypt() },
+      "operator-1",
+      "idv-1",
+      approvalInput(),
+      NOW,
+    );
+
+    expect(result.ok).toBe(true);
+    expect((await store.latestFor("worker-1"))?.status).toBe("verified");
+    expect(calls.get("listPending") ?? 0).toBe(0);
+    expect(calls.get("findById")).toBe(1);
+  });
+
+  it("已驳回 / 不存在的 id：not-pending，不加密、不改记录、不发通知", async () => {
+    const { store, fake } = makeFixture();
+    await seedPending(store);
+    await rejectIdentityVerification({ store }, "operator-1", "idv-1", "blurry", NOW);
+    const encrypt = spyEncrypt();
+
+    for (const id of ["idv-1", "idv-missing"]) {
+      const result = await approveIdentityVerification(
+        { store, notifier: fake, encrypt },
+        "operator-2",
+        id,
+        approvalInput(),
+        NOW,
+      );
+      expect(result).toEqual({ ok: false, error: "not-pending" });
+    }
+
+    const latest = await store.latestFor("worker-1");
+    expect(latest?.status).toBe("rejected");
+    expect(latest?.reviewedBy).toBe("operator-1");
+    expect(latest?.legalNameEnc).toBeUndefined();
+    expect(encrypt).not.toHaveBeenCalled();
+    expect(await fake.listFor("worker-1", { limit: 50 })).toEqual([]);
+  });
+
+  it("加密失败（密钥配置坏了）：抛固定文案、不含明文，记录保持 pending，不发通知", async () => {
+    const { store, fake } = makeFixture();
+    await seedPending(store);
+    vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", "not-a-key");
+
+    const caught = await approveIdentityVerification(
+      { store, notifier: fake, encrypt: encryptSensitiveText },
+      "operator-1",
+      "idv-1",
+      approvalInput(),
+      NOW,
+    ).catch((error: unknown) => error);
+
+    expect(caught).toBeInstanceOf(Error);
+    const message = (caught as Error).message;
+    expect(message).not.toContain(LEGAL_NAME);
+    expect(message).not.toContain(ID_NUMBER);
+    expect((await store.latestFor("worker-1"))?.status).toBe("pending");
+    expect(await fake.listFor("worker-1", { limit: 50 })).toEqual([]);
   });
 });

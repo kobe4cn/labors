@@ -147,7 +147,20 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.noShow.deduction": "Reliability −{n}",
   "worker.assignment.noShow.timelineNode": "已判定 No-show",
   "worker.assignment.noShow.checkInPastDeadline":
-    "已超过签到截止时间，本单已判定 No-show",
+    "签到截止时间已过",
+  // No-show 申诉（#2622）：状态卡上的申诉表单与「申诉处理中」。说明的
+  // 文本规则与 Dispute 发起同一套（dispute-form 的
+  // parseDisputeStatementText），错误码只给固定文案，不带提交值。
+  // 来源列的「No-show 申诉」在 operator-disputes 字典。
+  "worker.assignment.noShow.appeal.button": "申诉（我实际到场了）",
+  "worker.assignment.noShow.appeal.statementLabel": "说明误判原因（必填）",
+  "worker.assignment.noShow.appeal.pending": "申诉处理中",
+  "worker.assignment.noShow.appeal.error.statement.required":
+    "请说明为什么这次 No-show 判错了。",
+  "worker.assignment.noShow.appeal.error.statement.invalidCharacters":
+    "说明里有无法保存的特殊字符，请删掉后再提交。",
+  "worker.assignment.noShow.appeal.error.statement.tooLong":
+    "说明最多 500 字。",
   "worker.assignment.evidence.title": "提交完工凭证",
   "worker.assignment.evidence.photoLabel": "完工照片",
   // 完工最少张数的提交前提示（#2419）：{n} 由调用方按 Category 快照的

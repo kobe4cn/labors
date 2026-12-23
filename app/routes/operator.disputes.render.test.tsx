@@ -237,3 +237,36 @@ describe("/operator/disputes 渲染（zh-CN）", () => {
     expect(html).toContain(">没有待处理的 Dispute。<");
   });
 });
+
+// No-show 申诉（#2620）：判定 No-show 后 Assignment 是 withdrawn，来源列按
+// <td> 断言「No-show appeal / No-show 申诉」（No-show 按 GLOSSARY 不译）。
+describe("/operator/disputes 来源列：No-show 申诉（#2620）", () => {
+  const NO_SHOW_ROWS: Row[] = [
+    {
+      phase: "acceptance",
+      assignmentId: "asg-ns",
+      title: "No-show job",
+      status: "withdrawn",
+      origin: "noShow",
+    },
+  ];
+
+  it("en：来源单元格「No-show appeal」，链接到证据页", () => {
+    const html = renderDisputes(NO_SHOW_ROWS);
+
+    expect(rowCells(html, "No-show job")).toEqual([
+      ["Acceptance", "No-show job", "Withdrawn", "No-show appeal"],
+    ]);
+    expect(linkHrefsByName(html, "No-show job")).toEqual([
+      "/operator/disputes/asg-ns",
+    ]);
+  });
+
+  it("zh-CN：来源单元格「No-show 申诉」", () => {
+    const html = renderDisputes(NO_SHOW_ROWS, "zh-CN");
+
+    expect(rowCells(html, "No-show job")).toEqual([
+      ["验收", "No-show job", "已退出", "No-show 申诉"],
+    ]);
+  });
+});

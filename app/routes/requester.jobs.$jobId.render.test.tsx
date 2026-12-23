@@ -68,6 +68,14 @@ const DETAIL_BASE = {
   //（Job 价格与 Service Fee 两行退回金额）；false 时确认块按 #784 的
   // Grab 后 / open 文案。
   cancelNoShow: false,
+  // #2603 loader 新增：No-show 卡片（当前 Assignment 已判 No-show 且
+  // Job 仍是 grabbed 时非 null）；时间已在服务端按阅读者语言格式化。
+  noShow: null as {
+    noShowAtText: string;
+    autoCancelAtText: string;
+    refundCents: number;
+    serviceFeeCents: number;
+  } | null,
   cancelCheckedIn: false,
   cancelCallOutFeeCents: null as number | null,
   cancelRefundCents: null as number | null,
@@ -4596,6 +4604,93 @@ describe("/requester/jobs/:jobId 渲染：重新发布（#637，zh-CN）", () =>
     expect(textsOf(html, "p")).not.toContain(HINT_PROCESSING_ZH);
     expect(textsOf(html, "p")).not.toContain(HINT_ZH);
     expect(html).not.toContain("退款处理中");
+  });
+});
+
+// No-show 卡片（#2603）：当前 Assignment 已判 No-show 且 Job 仍是 grabbed
+// 时 loader 下发 noShow，页面显示判定时间、自动取消时限、退款金额
+//（Job 价格与 Service Fee 分两行，ADR 0004）与「取消并全额退款」按钮
+//（打开 #2602 的取消确认框）。loader 传 null（Job 不是 grabbed 或没有
+// No-show）时整块不渲染。
+describe("/requester/jobs/:jobId 渲染：No-show 卡片（#2603）", () => {
+  /** 已判 No-show 的单：金额与 #2602 确认框同一口径（SECURED / FEE 净额）。 */
+  const NO_SHOW = {
+    ...DETAIL,
+    canEdit: false,
+    noShow: {
+      noShowAtText: "11 Jan 2027, 8:30 am",
+      autoCancelAtText: "11 Jan 2027, 10:30 am",
+      refundCents: 12000,
+      serviceFeeCents: 630,
+    },
+  };
+
+  /** No-show 卡（标题 h2 是 title 的那张 Card）；先断言恰好一张再返回。 */
+  function noShowCard(html: string, title: string): string {
+    const cards = cardContents(html).filter((card) =>
+      headingTagsByName(card, 2, title).length === 1,
+    );
+    expect(cards, "No-show 卡没渲染").toHaveLength(1);
+    return cards[0]!;
+  }
+
+  /** 卡片里 <dl> 的 <dt>/<dd> 行：标签与值成对返回（#1101：按元素断言）。 */
+  function dlRows(card: string): string[][] {
+    return [
+      ...card.matchAll(
+        /<dt[^>]*>([\s\S]*?)<\/dt><dd[^>]*>([\s\S]*?)<\/dd>/g,
+      ),
+    ].map((match) => [
+      match[1]!.replace(/<[^>]+>/g, "").trim(),
+      match[2]!.replace(/<[^>]+>/g, "").trim(),
+    ]);
+  }
+
+  it("en：标题、判定时间、自动取消时限、退款两行与「Cancel and refund in full」按钮按元素断言", () => {
+    const html = renderDetail(NO_SHOW);
+
+    // 页面主体先存在（#1101：否定断言之前目标要先存在）。
+    expect(html).toContain("Garden tidy-up");
+    // 卡片标题恰好一处；四行 dl 各就各位，金额在 dd 里。
+    const card = noShowCard(html, "Worker marked as No-show");
+    expect(dlRows(card)).toEqual([
+      ["Marked at", "11 Jan 2027, 8:30 am"],
+      ["Auto-cancel deadline", "11 Jan 2027, 10:30 am"],
+      ["Job price", "NZ$120.00"],
+      ["Service Fee", "NZ$6.30"],
+    ]);
+    // 全退说明与按钮：按钮恰好一个（确认框由交互测试覆盖，静态渲染不出）。
+    expect(textsOf(card, "p")).toContain(
+      "If you cancel, the full job price and Service Fee are refunded.",
+    );
+    expect(buttonTagsByName(html, "Cancel and refund in full")).toHaveLength(1);
+  });
+
+  it("zh-CN：标题「工人已判定 No-show（未到场）」、判定时间、自动取消时限与「取消并全额退款」按钮", () => {
+    const html = renderDetail(NO_SHOW, "zh-CN");
+
+    expect(html).toContain("Garden tidy-up");
+    const card = noShowCard(html, "工人已判定 No-show（未到场）");
+    expect(dlRows(card)).toEqual([
+      ["判定时间", "11 Jan 2027, 8:30 am"],
+      ["自动取消时限", "11 Jan 2027, 10:30 am"],
+      ["工单价格", "NZ$120.00"],
+      ["平台服务费", "NZ$6.30"],
+    ]);
+    expect(textsOf(card, "p")).toContain(
+      "取消后，工单价格与平台服务费将全额退还。",
+    );
+    expect(buttonTagsByName(html, "取消并全额退款")).toHaveLength(1);
+  });
+
+  it("loader 传 noShow null（Job 不是 grabbed 或没有 No-show）：卡片与按钮都不出现", () => {
+    const html = renderDetail(DETAIL);
+
+    // 页面主体先存在，再否定断言（#1101）。
+    expect(html).toContain("Garden tidy-up");
+    expect(textsOf(html, "h2")).not.toContain("Worker marked as No-show");
+    expect(buttonTagsByName(html, "Cancel and refund in full")).toEqual([]);
+    expect(dlRows(html)).toEqual([]);
   });
 });
 

@@ -15,6 +15,7 @@ import { getServerRepository } from "../db/repository.server";
 import { t, type Lang } from "../i18n";
 import { formatTimeWindow } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
+import { getServerBatchContentTranslator } from "../translate/translator.server";
 import { Card } from "../ui/card";
 import { Button } from "../ui/button";
 import { DataTable, type DataTableColumn } from "../ui/data-table";
@@ -42,11 +43,15 @@ type JobRow = {
   serviceFeeCents: number;
   /** Organization 名下的 Job 标 Organization 名；个人 Job 是 null。 */
   organizationName: string | null;
+  /** 标题的机翻译文（#2682，与详情页 #807 同口径）：只在拿到译文时
+   * 才写这个键，同语言 / 翻译失败不写、显示原标题。 */
+  translatedTitle?: string;
 };
 
 export async function loader({ request }: Route.LoaderArgs) {
   const user = await requireRole(request, "requester");
-  const lang = await getLang(request);
+  // requireRole 已取到 user：传给 getLang 省一次读库（写法同 Worker 列表）。
+  const lang = await getLang(request, { user });
   const repo = getServerRepository();
   const [jobs, assignments, ledger] = await Promise.all([
     repo.listJobs(),
@@ -110,6 +115,19 @@ export async function loader({ request }: Route.LoaderArgs) {
     serviceFeeCents: row.serviceFeeCents,
     organizationName,
   }));
+  const translateMany = getServerBatchContentTranslator();
+  const translatedTitles = await translateMany(
+    serialized.map((row) => ({
+      text: row.title,
+      lang: jobsById.get(row.id)!.description.lang,
+    })),
+    lang,
+  );
+  for (const [index, translated] of translatedTitles.entries()) {
+    if (translated !== undefined) {
+      serialized[index]!.translatedTitle = translated;
+    }
+  }
   return { lang, rows: serialized };
 }
 
@@ -124,7 +142,7 @@ function TitleLink({ row }: { row: JobRow }) {
       to={`/requester/jobs/${row.id}`}
       className="font-semibold text-primary hover:underline"
     >
-      {row.title}
+      {row.translatedTitle ?? row.title}
     </Link>
   );
 }

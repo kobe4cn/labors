@@ -74,6 +74,11 @@ export default {
   "identity.review.selfie": "Selfie",
   "identity.review.idPhotoAlt": "ID photo submitted by the Worker",
   "identity.review.selfieAlt": "Selfie submitted by the Worker",
+  "identity.review.viewIdPhotoOriginal": "View full-size ID photo",
+  "identity.review.viewSelfieOriginal": "View full-size selfie",
+  // 重新提交标记与上次驳回理由（#2664）
+  "identity.review.resubmitted": "Resubmitted",
+  "identity.review.lastRejectReason": "Last rejection reason",
   "identity.review.expiresOn": "Expiry date",
   "identity.review.expiresOnHelp": "Correct it if it doesn't match the ID.",
   "identity.review.legalName": "Legal name on ID",
@@ -88,6 +93,14 @@ export default {
   "identity.review.error.idNumberMissing": "Enter the ID number.",
   "identity.review.error.expiresOnInvalid": "Enter a valid expiry date.",
   "identity.review.error.reasonMissing": "Enter a reason for rejection.",
+  "identity.review.error.reasonTooLong":
+    "The reason must be 500 characters or fewer.",
+  "identity.review.error.legalNameTooLong":
+    "The legal name must be 200 characters or fewer.",
+  "identity.review.error.idNumberTooLong":
+    "The ID number must be 200 characters or fewer.",
+  "identity.review.error.invalidCharacters":
+    "Remove control characters or invisible characters.",
   "identity.review.error.notPending":
     "This submission has already been reviewed. Reload to see the latest.",
   // ── Grab 被拒（#2519） ──

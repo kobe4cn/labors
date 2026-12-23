@@ -9,6 +9,7 @@ import {
   type IdentityVerificationStore,
   type IdentityVerificationSubmission,
   type IdentityVerificationWriteResult,
+  type LatestRejection,
   type RetentionHold,
 } from "../core/identity-verification";
 import { isPlausibleId } from "../core/ids";
@@ -99,6 +100,32 @@ export class PostgresIdentityVerificationStore implements IdentityVerificationSt
       .select()
       .from(schema.workerIdentityVerifications)
       .where(eq(schema.workerIdentityVerifications.workerId, workerId))
+      .orderBy(desc(schema.workerIdentityVerifications.seq))
+      .limit(1);
+    return rows[0] === undefined ? undefined : recordFromRow(rows[0]);
+  }
+
+  async findById(id: string): Promise<IdentityVerification | undefined> {
+    if (!isPlausibleId(id)) return undefined;
+    const rows = await this.db
+      .select()
+      .from(schema.workerIdentityVerifications)
+      .where(eq(schema.workerIdentityVerifications.id, id))
+      .limit(1);
+    return rows[0] === undefined ? undefined : recordFromRow(rows[0]);
+  }
+
+  async latestVerifiedFor(workerId: string): Promise<IdentityVerification | undefined> {
+    if (!isPlausibleId(workerId)) return undefined;
+    const rows = await this.db
+      .select()
+      .from(schema.workerIdentityVerifications)
+      .where(
+        and(
+          eq(schema.workerIdentityVerifications.workerId, workerId),
+          eq(schema.workerIdentityVerifications.status, "verified"),
+        ),
+      )
       .orderBy(desc(schema.workerIdentityVerifications.seq))
       .limit(1);
     return rows[0] === undefined ? undefined : recordFromRow(rows[0]);
@@ -264,6 +291,45 @@ export class PostgresIdentityVerificationStore implements IdentityVerificationSt
       if (row.expiresOn >= today) verified.add(row.workerId);
     }
     return verified;
+  }
+
+  async latestRejectedFor(
+    workerIds: readonly string[],
+  ): Promise<Map<string, LatestRejection>> {
+    // 只发一条 SQL（#1101）：DISTINCT ON 取每个 Worker seq 最大的一条
+    // rejected，走 (worker_id, seq) 索引。只选理由与审核时刻两列。
+    const wanted = workerIds.filter((id) => isPlausibleId(id));
+    const result = new Map<string, LatestRejection>();
+    if (wanted.length === 0) return result;
+    let rows: { workerId: string; rejectReason: string | null; reviewedAt: Date | null }[];
+    try {
+      rows = await this.db
+        .selectDistinctOn([schema.workerIdentityVerifications.workerId], {
+          workerId: schema.workerIdentityVerifications.workerId,
+          rejectReason: schema.workerIdentityVerifications.rejectReason,
+          reviewedAt: schema.workerIdentityVerifications.reviewedAt,
+        })
+        .from(schema.workerIdentityVerifications)
+        .where(
+          and(
+            inArray(schema.workerIdentityVerifications.workerId, [...wanted]),
+            eq(schema.workerIdentityVerifications.status, "rejected"),
+          ),
+        )
+        .orderBy(
+          asc(schema.workerIdentityVerifications.workerId),
+          desc(schema.workerIdentityVerifications.seq),
+        );
+    } catch (error) {
+      // 驳回理由属于审核内容，不让原始错误带进日志。
+      throw redactedDbError("findLatestRejections", error);
+    }
+    for (const row of rows) {
+      const rejection: LatestRejection = { rejectReason: row.rejectReason ?? "" };
+      if (row.reviewedAt !== null) rejection.reviewedAt = row.reviewedAt;
+      result.set(row.workerId, rejection);
+    }
+    return result;
   }
 
   async listWorkersWithUndeletedIdPhotos(limit: number): Promise<string[]> {

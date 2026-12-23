@@ -135,6 +135,61 @@ describe("requesterJobRows", () => {
     expect(rows.find((row) => row.id === "job-1")?.status).toBe("open");
   });
 
+  // #2661：No-show 判定后一条 Job 可能同时有 withdrawn + noShowAt 的
+  // 旧行（A1）和新 Grab 行（A2）。行的「当前 Assignment」与详情 loader
+  // 的 currentAssignmentForJob 同口径，只在 Job 回 open（重新放出、
+  // 还没人再 Grab）时把 A1 当没有。
+  describe("No-show 之后的当前 Assignment（#2661）", () => {
+    const noShowA1 = {
+      status: "withdrawn" as const,
+      noShowAt: new Date("2027-01-03T00:00:00Z"),
+    };
+
+    it("只判了 No-show、还没重新放出（Job 仍 grabbed）：行仍指向 A1，状态 withdrawn", () => {
+      // 详情页的 No-show 卡片与取消入口按这一状态下发（cancelNoShow），
+      // 这里改错它们就没了。
+      const rows = requesterJobRows(
+        "requester-1",
+        [job({ id: "job-1", status: "grabbed" })],
+        [assignment({ id: "a-1", jobId: "job-1", ...noShowA1 })],
+        [],
+      );
+
+      expect(rows.find((row) => row.id === "job-1")?.status).toBe("withdrawn");
+    });
+
+    it("已重新放出（Job 回 open、还没人再 Grab）：不按 A1 显示 withdrawn，按 open", () => {
+      const rows = requesterJobRows(
+        "requester-1",
+        [job({ id: "job-1", status: "open" })],
+        [assignment({ id: "a-1", jobId: "job-1", ...noShowA1 })],
+        [],
+      );
+
+      expect(rows.find((row) => row.id === "job-1")?.status).toBe("open");
+    });
+
+    it("重新放出后又被另一个 Worker Grab：行指向 A2，状态取 A2 的 grabbed", () => {
+      const rows = requesterJobRows(
+        "requester-1",
+        [job({ id: "job-1", status: "grabbed" })],
+        [
+          assignment({ id: "a-1", jobId: "job-1", ...noShowA1 }),
+          assignment({
+            id: "a-2",
+            jobId: "job-1",
+            workerId: "worker-2",
+            grabbedAt: new Date("2027-01-04T00:00:00Z"),
+          }),
+        ],
+        [],
+      );
+
+      // A1 是 withdrawn：只有取到 A2 这个状态才可能是 grabbed。
+      expect(rows.find((row) => row.id === "job-1")?.status).toBe("grabbed");
+    });
+  });
+
   it("Service Fee 取账本里该 Job 的 FEE 条目金额", () => {
     const rows = requesterJobRows(
       "requester-1",
@@ -459,6 +514,27 @@ describe("requesterJobRows", () => {
       );
 
       expect(rows[0]!.status).toBe("expired");
+      expect(rows[0]!.jobPriceCents).toBe(12000);
+      expect(rows[0]!.serviceFeeCents).toBe(630);
+    });
+
+    it("No-show 取消的单：两格也显示当初付的两笔金额（#2603，当前 Assignment 带 noShowAt 不算数）", () => {
+      const rows = requesterJobRows(
+        "requester-1",
+        [job({ id: "job-1", status: "cancelled", price: 12000 })],
+        [
+          assignment({
+            jobId: "job-1",
+            status: "withdrawn",
+            noShowAt: new Date("2027-01-02T03:00:00Z"),
+          }),
+        ],
+        [...fundedLedger(), ...fullRefund(12000, 630)],
+      );
+
+      // 状态照旧 Job 的 cancelled；金额是当初付的（退掉后账本净额是 0，
+      // 不再显示 0——refundCardAmounts 把 noShowAt 行视为非当前 Assignment）。
+      expect(rows[0]!.status).toBe("cancelled");
       expect(rows[0]!.jobPriceCents).toBe(12000);
       expect(rows[0]!.serviceFeeCents).toBe(630);
     });

@@ -218,6 +218,21 @@ describe("控件基础样式", () => {
     expectMobileFriendly(<MoneyInput />, "input");
   });
 
+  // #2644：file 输入的原生内容（选择按钮 + 文件名）行框只有约 24px，
+  // min-h-11 撑出的空隙全落在下方，文字贴顶。文件框加 9px 垂直内边距后
+  // 内容居中、44px 高不变（Chrome 实测；display:flex 对 file 输入不生效）。
+  // 只加在 type=file 上：文本框、MoneyInput 共用 CONTROL_CLASS，不能跟着变。
+  it("type=file 的 Input 带文字垂直居中的内边距，type=text 不带", () => {
+    const fileClasses = controlClasses(
+      renderToStaticMarkup(<Input type="file" />),
+      "input",
+    );
+    expect(fileClasses).toContain("py-[9px]");
+
+    const textClasses = controlClasses(renderToStaticMarkup(<Input />), "input");
+    expect(textClasses).not.toContain("py-[9px]");
+  });
+
   it("Field 外层容器带 min-w-0，在并排网格里能收缩", () => {
     const html = renderField(
       <Field label="Job title">

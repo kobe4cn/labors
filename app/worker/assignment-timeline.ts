@@ -138,6 +138,20 @@ export function assignmentTimeline(
       time: time ? formatDateTime(time, lang) : undefined,
     };
   });
+  // No-show（#2547 判定，#2550 展示，#2663 收尾）：签到前被到期规则判定，
+  // 与 abandonedAt 互斥，不会和放弃、打回节点同时出现。单子到此终止，
+  // 只留「已抢单」和带判定时刻的 failed 节点，后面没走到的主线节点不再
+  // 显示；提前返回，避免和下面按 index 插入的节点逻辑互相错位。
+  if (assignment.noShowAt !== undefined) {
+    return [
+      steps[0],
+      {
+        label: t(lang, NO_SHOW_LABEL_KEY),
+        state: "failed",
+        time: formatDateTime(assignment.noShowAt, lang),
+      },
+    ];
+  }
   // 主线之外另插的节点按顺序收集，一次插进凭证节点（index 2）之前或之后。
   const extra: TimelineItem[] = [];
   const lastRejection = assignment.rejections.at(-1);
@@ -191,16 +205,6 @@ export function assignmentTimeline(
   // 「已验收」之前，这两个主线节点总在数组最后两个位置。
   if (disputeResolved) {
     steps.splice(steps.length - 2, 2);
-  }
-  // No-show（#2547 判定，#2550 展示）：签到前被到期规则判定，与 abandonedAt
-  // 互斥，所以不会和放弃、打回节点同时出现；紧跟「已抢单」插一个 done
-  // 节点带判定时刻，主线其余步骤保持 upcoming（同签到前 Abandonment）。
-  if (assignment.noShowAt !== undefined) {
-    steps.splice(1, 0, {
-      label: t(lang, NO_SHOW_LABEL_KEY),
-      state: "done",
-      time: formatDateTime(assignment.noShowAt, lang),
-    });
   }
   return steps;
 }
