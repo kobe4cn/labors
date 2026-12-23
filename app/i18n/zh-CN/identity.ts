@@ -96,6 +96,8 @@ export default {
   "identity.banner.rejected": "你的身份核验被驳回，重新提交后才能抢单。",
   "identity.banner.expired": "证件已过期，请提交有效证件以继续抢单。",
   "identity.banner.link": "去核验",
+  // 待审核横幅的链接只是查看进度（#2681）
+  "identity.banner.linkPending": "查看进度",
   "identity.me.entry": "身份核验",
   // ── 头像替代文本（#2522）：{name} 由页面替换。 ──
   "identity.avatar.alt": "{name} 的头像",

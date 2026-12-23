@@ -5948,6 +5948,11 @@ function renderPage(
     /** #2622 No-show 申诉状态：缺省 "none"（渲染申诉表单；旧用例传
      *  noShowAtText 时会多出表单，不受影响）。 */
     noShowAppeal?: "none" | "pending" | "resolved";
+    /** #2671 申诉期已过：none 时不渲染表单，改渲染「申诉期已过」说明行。 */
+    appealWindowClosed?: boolean;
+    /** #2677 验收 No-show 撤销：扣分行换成撤销说明（loader 同时把
+     *  noShowDeduction 置 null；缺省 false，旧用例照旧显示 −40）。 */
+    noShowOverturned?: boolean;
     /** #1619 可签到时间文本（loader 下发的展示串）；缺省 "8:00 am"。 */
     checkInOpensAtText?: string;
     /** #1903 提交前定位核对的对比点：loader 只在 Worker 看得到完整地址
@@ -6024,6 +6029,10 @@ function renderPage(
             noShowDeduction: hydration.noShowDeduction ?? null,
             // #2622 No-show 申诉状态（缺省 none：渲染申诉表单）。
             noShowAppeal: hydration.noShowAppeal ?? "none",
+            // #2671 申诉期已过（缺省 false：表单照旧渲染）。
+            appealWindowClosed: hydration.appealWindowClosed ?? false,
+            // #2677 验收 No-show 撤销说明（缺省 false：照旧显示 −40）。
+            noShowOverturned: hydration.noShowOverturned ?? false,
             // #1903 提交前定位核对的对比点（缺省 null，旧用例不核对）。
             checkInTarget: hydration.checkInTarget ?? null,
             evidenceTarget: hydration.evidenceTarget ?? null,
@@ -10502,6 +10511,126 @@ describe("/worker/assignments/:assignmentId loader：No-show 申诉状态（#262
   });
 });
 
+// 申诉期限（#2671）：loader 按判定时刻 + 7×24h 下发 appealWindowClosed，
+// 页面据此把申诉表单换成「申诉期已过」说明行；期限与 Core 同一常量。
+const APPEAL_WINDOW_MS = 7 * 24 * 3600_000;
+
+describe("/worker/assignments/:assignmentId loader：申诉期限（#2671）", () => {
+  async function loaderAt(time: Date) {
+    const { loader, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const assignment = await seedNoShow();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(time);
+    return {
+      result: (await loader(
+        assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+      ).finally(() => vi.useRealTimers())) as {
+        appealWindowClosed: boolean;
+        noShowAppeal: string;
+      },
+      assignment,
+    };
+  }
+
+  it("期限前 1 秒：appealWindowClosed = false，入口照旧（noShowAppeal = none）", async () => {
+    const { result } = await loaderAt(
+      new Date(T_NO_SHOW.getTime() + APPEAL_WINDOW_MS - 1000),
+    );
+    expect(result.appealWindowClosed).toBe(false);
+    expect(result.noShowAppeal).toBe("none");
+  });
+
+  it("恰好到期（判定后 7×24h 整）：appealWindowClosed = false（严格大于）", async () => {
+    const { result } = await loaderAt(
+      new Date(T_NO_SHOW.getTime() + APPEAL_WINDOW_MS),
+    );
+    expect(result.appealWindowClosed).toBe(false);
+  });
+
+  it("过期 1 秒：appealWindowClosed = true", async () => {
+    const { result } = await loaderAt(
+      new Date(T_NO_SHOW.getTime() + APPEAL_WINDOW_MS + 1000),
+    );
+    expect(result.appealWindowClosed).toBe(true);
+  });
+
+  it("已提过申诉（pending）时不受期限影响：过期后 noShowAppeal 仍是 pending", async () => {
+    const { loader, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const assignment = await seedNoShow();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    await getServerDisputes().openNoShowAppeal("worker-1", assignment.id, {
+      text: "I was there, check-in kept failing.",
+      lang: "en",
+    });
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(T_NO_SHOW.getTime() + APPEAL_WINDOW_MS + 1000));
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    ).finally(() => vi.useRealTimers())) as {
+      appealWindowClosed: boolean;
+      noShowAppeal: string;
+    };
+
+    expect(result.appealWindowClosed).toBe(true);
+    expect(result.noShowAppeal).toBe("pending");
+  });
+
+  it("裁定撤销（#2677 验收）：noShowOverturned = true、noShowDeduction = null（−40 不再下发）；维持裁定不变", async () => {
+    const { loader, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const assignment = await seedNoShow();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    await getServerDisputes().openNoShowAppeal("worker-1", assignment.id, {
+      text: "I was there, check-in kept failing.",
+      lang: "en",
+    });
+
+    await workerRouteState.disputeStore!.resolveNoShowAppeal(assignment.id, {
+      verdict: "noShowOverturned",
+      operatorId: "operator-1",
+      at: T_NO_SHOW,
+    });
+    const overturned = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as {
+      noShowOverturned: boolean;
+      noShowDeduction: number | null;
+      noShowAppeal: string;
+    };
+    expect(overturned.noShowOverturned).toBe(true);
+    expect(overturned.noShowDeduction).toBeNull();
+    expect(overturned.noShowAppeal).toBe("resolved");
+
+    // 对照：维持裁定（扣分成立）时照旧下发 −40（同一 repo 再种一张单，
+    // Dispute 记录按 Assignment 分开，互不影响）
+    const assignment2 = await seedNoShow();
+    const cookie2 = await commitLogin(new Request("http://x/"), "worker-1");
+    await getServerDisputes().openNoShowAppeal("worker-1", assignment2.id, {
+      text: "I was there, check-in kept failing.",
+      lang: "en",
+    });
+    await workerRouteState.disputeStore!.resolveNoShowAppeal(assignment2.id, {
+      verdict: "noShowUpheld",
+      operatorId: "operator-1",
+      at: T_NO_SHOW,
+    });
+    const upheld = (await loader(
+      assignmentLoaderArgs(assignment2.id, { Cookie: cookie2 }),
+    )) as {
+      noShowOverturned: boolean;
+      noShowDeduction: number | null;
+    };
+    expect(upheld.noShowOverturned).toBe(false);
+    expect(upheld.noShowDeduction).toBe(40);
+  });
+});
+
 describe("/worker/assignments/:assignmentId action：No-show 申诉（#2622）", () => {
   const FIRST_STATEMENT = "I was there on time.\r\nCheck-in kept failing.";
 
@@ -10619,6 +10748,14 @@ describe("/worker/assignments/:assignmentId action：No-show 申诉（#2622）",
       preconditionOf("grabbed", assignment),
     );
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    // #2686 验收：路由层的 noShowAt 前置判断要单独能抓住——这里 spy 住
+    // Core 门面的 openNoShowAppeal，断言前置不满足时命令根本没被调
+    //（不生成 Dispute 只能说明 store 没写，不能说明没走到 Core）。
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    const openNoShowAppeal = vi.spyOn(
+      getServerDisputes(),
+      "openNoShowAppeal",
+    );
 
     const result = (await action(
       assignmentActionArgs(assignment.id, appealForm("I was there."), {
@@ -10628,7 +10765,7 @@ describe("/worker/assignments/:assignmentId action：No-show 申诉（#2622）",
 
     expect(result.init.status).toBe(409);
     expect(result.data).toEqual({ conflict: true });
-    const { getServerDisputes } = await import("../core/marketplace.server");
+    expect(openNoShowAppeal).not.toHaveBeenCalled();
     expect(await getServerDisputes().get(assignment.id)).toBeUndefined();
   });
 
@@ -10699,6 +10836,54 @@ describe("/worker/assignments/:assignmentId action：No-show 申诉（#2622）",
     expect((caught as Response).status).toBe(403);
     const { getServerDisputes } = await import("../core/marketplace.server");
     expect(await getServerDisputes().get(assignment.id)).toBeUndefined();
+  });
+});
+
+describe("/worker/assignments/:assignmentId action：申诉期已过（#2671）", () => {
+  // 拨 Core 的时钟（路由的 facade 用注入的 FakeClock，不读 vi 的假
+  // Date）；页面 loader 的 appealWindowClosed 用真实 new Date()，这两个
+  // 用例只走 action，不依赖 loader 的判断。
+  it("过期 1 秒提交申诉：409 appealWindowClosed（表单错误，不是通用 conflict），不生成 Dispute", async () => {
+    const { action, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const assignment = await seedNoShow();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    workerRouteState.clock!.set(
+      new Date(T_NO_SHOW.getTime() + APPEAL_WINDOW_MS + 1000),
+    );
+
+    const result = (await action(
+      assignmentActionArgs(assignment.id, appealForm("Too late."), {
+        Cookie: cookie,
+      }),
+    )) as {
+      data: { appealWindowClosed: boolean };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(409);
+    expect(result.data).toEqual({ appealWindowClosed: true });
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    expect(await getServerDisputes().get(assignment.id)).toBeUndefined();
+  });
+
+  it("期限内提交申诉不受影响：302 回详情（抽掉期限检查本用例不变、上面的用例变红）", async () => {
+    const { action, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const assignment = await seedNoShow();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    workerRouteState.clock!.set(
+      new Date(T_NO_SHOW.getTime() + APPEAL_WINDOW_MS - 1000),
+    );
+
+    const result = await action(
+      assignmentActionArgs(assignment.id, appealForm("Just in time."), {
+        Cookie: cookie,
+      }),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    expect((result as Response).status).toBe(302);
   });
 });
 
@@ -10839,5 +11024,99 @@ describe("/worker/assignments/:assignmentId 页面：No-show 申诉表单与「�
     expect(
       elementCount(html, "p", t("en", "worker.assignment.error.conflict")),
     ).toBe(1);
+  });
+
+  it.each([
+    {
+      lang: "en" as const,
+      closed: "The No-show appeal window has closed (appeals must be made within 7 days).",
+    },
+    {
+      lang: "zh-CN" as const,
+      closed: "No-show 申诉期已过（判定后 7 天内可申诉）",
+    },
+  ])("申诉期已过（$lang）：表单消失，换「申诉期已过」说明行；状态卡还在", async ({
+    lang,
+    closed,
+  }) => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "withdrawn",
+      lang,
+      noShowAtText: "12 Jan 2027, 9:30 am",
+      noShowDeduction: 40,
+      noShowAppeal: "none",
+      appealWindowClosed: true,
+    });
+
+    expect(headingTagsByName(html, 3, CARD_TITLE[lang])).toHaveLength(1);
+    expect(elementCount(html, "p", closed)).toBe(1);
+    expect(appealFormBlocks(html)).toHaveLength(0);
+    expect(
+      html.match(/<textarea\b[^>]*name="noShowAppealStatement"/g),
+    ).toBeNull();
+  });
+
+  it("申诉期内（appealWindowClosed 缺省 false）：说明行不出现，表单照旧", async () => {
+    const { Page } = await loadAssignment();
+    const { t } = await import("../i18n");
+    const html = renderPage(Page, {
+      status: "withdrawn",
+      lang: "en",
+      noShowAtText: "12 Jan 2027, 9:30 am",
+      noShowDeduction: 40,
+    });
+
+    expect(
+      elementCount(
+        html,
+        "p",
+        t("en", "worker.assignment.noShow.appeal.windowClosed"),
+      ),
+    ).toBe(0);
+    expect(appealFormBlocks(html)).toHaveLength(1);
+  });
+
+  it("判定撤销（#2677 验收）：红色 −40 换成撤销说明行；状态卡标题保留", async () => {
+    const { Page } = await loadAssignment();
+    const { t } = await import("../i18n");
+    const html = renderPage(Page, {
+      status: "withdrawn",
+      lang: "en",
+      noShowAtText: "12 Jan 2027, 9:30 am",
+      noShowDeduction: null,
+      noShowOverturned: true,
+    });
+
+    // 先锚定撤销说明存在且唯一，再断言 −40 不在（断言要能失败）
+    expect(
+      elementCount(
+        html,
+        "p",
+        t("en", "worker.assignment.noShow.overturned"),
+      ),
+    ).toBe(1);
+    expect(elementCount(html, "p", "Reliability −40")).toBe(0);
+    expect(headingTagsByName(html, 3, CARD_TITLE.en)).toHaveLength(1);
+  });
+
+  it("维持裁定（noShowOverturned 缺省 false）：照旧显示红色 −40，撤销说明不出现", async () => {
+    const { Page } = await loadAssignment();
+    const { t } = await import("../i18n");
+    const html = renderPage(Page, {
+      status: "withdrawn",
+      lang: "en",
+      noShowAtText: "12 Jan 2027, 9:30 am",
+      noShowDeduction: 40,
+    });
+
+    expect(elementCount(html, "p", "Reliability −40")).toBe(1);
+    expect(
+      elementCount(
+        html,
+        "p",
+        t("en", "worker.assignment.noShow.overturned"),
+      ),
+    ).toBe(0);
   });
 });
