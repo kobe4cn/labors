@@ -10,6 +10,7 @@
 // operator.workers.test.ts。
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/operator.workers.$id";
@@ -708,12 +709,19 @@ async function seedRejectedIdentity(
 
 /** loader 下发的身份核验视图渲染成 HTML（与页面用的是同一个组件）。 */
 function renderIdentity(data: LoaderData): string {
-  return renderToStaticMarkup(
-    createElement(WorkerIdentitySection, {
-      lang: data.lang,
-      identity: data.identity as WorkerIdentityView,
-    }),
-  );
+  // #2650 起区块里有 <Form> 与 useNavigation：要 data router 上下文，用
+  // createMemoryRouter + RouterProvider 包住（MemoryRouter 只是普通路由，
+  // useNavigation 会抛 invariant）。
+  const router = createMemoryRouter([
+    {
+      path: "/",
+      element: createElement(WorkerIdentitySection, {
+        lang: data.lang,
+        identity: data.identity as WorkerIdentityView,
+      }),
+    },
+  ]);
+  return renderToStaticMarkup(createElement(RouterProvider, { router }));
 }
 
 /** 一条用假密文（形状对、解不开，同种子数据）通过审核的核验记录。 */
@@ -1096,5 +1104,390 @@ describe("身份核验隐私：Operator 页面都不下发法定姓名与证件�
     expect(serialized).not.toContain("Serena Worker");
     expect(serialized).not.toContain("E1234567");
     expect(serialized).not.toContain("Enc");
+  });
+});
+
+// 「调查中，暂停删除」标记的 action 契约（#2650，15c/15）：写前依次挡下
+// 跨站 POST、非 Operator（未登录 302、Worker / Requester 403）、未知
+// intent、形状非法的 id、不存在或不是 Worker（统一 404），被挡时 hold
+// 不变；原因必填，校验失败 400 落到原因字段；general / finance 两档都
+// 放行（不传 permission，ADR 0006）。InMemory store 不校验 workerId，
+// 被挡用例用计数代理断言 Store 的 set / clear 调用 0 次；原因可能含个
+// 人信息（ADR 0021），console spy 断言不进日志。
+describe("/operator/workers/:id action：调查中标记", () => {
+  function actionArgs(
+    body: BodyInit | FormData,
+    id = WORKER_ID,
+    headers: Record<string, string> = {},
+  ): Route.ActionArgs {
+    return {
+      request: new Request(`http://x/operator/workers/${id}`, {
+        method: "post",
+        body: body as BodyInit,
+        headers: { Origin: "http://x", ...headers },
+      }),
+      context: {},
+      params: { id },
+    } as Route.ActionArgs;
+  }
+
+  /** 标记表单：intent=set + 原因（不传 reason 时整个键都不带）。 */
+  function setForm(reason?: string): FormData {
+    const form = new FormData();
+    form.set("intent", "set");
+    if (reason !== undefined) {
+      form.set("reason", reason);
+    }
+    return form;
+  }
+
+  function clearForm(): FormData {
+    const form = new FormData();
+    form.set("intent", "clear");
+    return form;
+  }
+
+  /** 先放一个已知的 hold，挡下用例断言它原样还在。 */
+  async function seedHold(): Promise<void> {
+    await state.identityStore!.setRetentionHold(WORKER_ID, {
+      reason: "Original hold",
+      by: "operator-a",
+      at: new Date("2026-12-09T05:00:00Z"),
+    });
+  }
+
+  async function currentHold() {
+    return state.identityStore!.retentionHoldFor(WORKER_ID);
+  }
+
+  it("未登录 POST：302 到登录页，hold 不变", async () => {
+    const { route } = await loadRoute();
+    await seedWorkers(state.repo!);
+    await seedHold();
+
+    const caught = await catchThrown(() => route.action(actionArgs(setForm("x"))));
+
+    expect(caught).toBeInstanceOf(Response);
+    const response = caught as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(
+      "/login?redirectTo=%2Foperator%2Fworkers%2Fworker-2",
+    );
+    expect((await currentHold())?.reason).toBe("Original hold");
+  });
+
+  it("Worker / Requester 登录 POST（页面与 .data）：403，hold 不变", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    await seedHold();
+
+    for (const userId of [WORKER_ID, "requester-1"]) {
+      const cookie = await commitLogin(new Request("http://x/"), userId);
+      for (const id of [WORKER_ID, `${WORKER_ID}.data`]) {
+        const caught = await catchThrown(() =>
+          route.action(actionArgs(setForm("x"), id, { Cookie: cookie })),
+        );
+        expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      }
+    }
+    expect((await currentHold())?.reason).toBe("Original hold");
+  });
+
+  it.each(["general", "finance"] as const)(
+    "%s Operator 标记：302 回详情页，hold 记录 trim 后的原因、登录 Operator 与当前时刻",
+    async (operatorPermission) => {
+      const { route, commitLogin } = await loadRoute();
+      await seedWorkers(state.repo!);
+      const cookie = await loginOperator(commitLogin, operatorPermission);
+
+      const response = (await route.action(
+        actionArgs(setForm("  Dispute under investigation  "), WORKER_ID, {
+          Cookie: cookie,
+        }),
+      )) as Response;
+
+      expect(response.status).toBe(302);
+      expect(response.headers.get("Location")).toBe(
+        `/operator/workers/${WORKER_ID}`,
+      );
+      expect(await currentHold()).toEqual({
+        reason: "Dispute under investigation",
+        by: "operator-test",
+        at: NOW,
+      });
+    },
+  );
+
+  it("标记后 loader 下发标记人、拼好的时间与原因；取消后 hold 回 null", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    const cookie = await loginOperator(commitLogin, "general");
+
+    await route.action(actionArgs(setForm("Dispute under investigation"), WORKER_ID, { Cookie: cookie }));
+    const data = (await route.loader(
+      loaderArgs({ Cookie: cookie }),
+    )) as LoaderData;
+    expect(data.identity.hold).toEqual({
+      reason: "Dispute under investigation",
+      operatorName: "operator-test",
+      atLabel: "11 Dec 2026, 6:00 pm",
+    });
+
+    // 取消：clear 不需要 reason，带了也不看；hold 回 null，页面不再下发。
+    await route.action(actionArgs(clearForm(), WORKER_ID, { Cookie: cookie }));
+    expect(await currentHold()).toBeNull();
+    const after = (await route.loader(
+      loaderArgs({ Cookie: cookie }),
+    )) as LoaderData;
+    expect(after.identity.hold).toBeNull();
+  });
+
+  it("再次标记覆盖原有 hold（原因、标记人、时刻都换成本次的）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    await seedHold();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    await route.action(actionArgs(setForm("Updated hold"), WORKER_ID, { Cookie: cookie }));
+
+    expect(await currentHold()).toEqual({
+      reason: "Updated hold",
+      by: "operator-test",
+      at: NOW,
+    });
+  });
+
+  it("权限列脏值的 Operator：放行（按最小权限处理，ADR 0006），hold 正常写入", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    const cookie = await loginOperator(commitLogin);
+    const repo = state.repo!;
+    const getUser = repo.getUser.bind(repo);
+    vi.spyOn(repo, "getUser").mockImplementation(async (id) => {
+      const user = await getUser(id);
+      return user === undefined
+        ? user
+        : { ...user, operatorPermission: "admin" as never };
+    });
+
+    const response = (await route.action(
+      actionArgs(setForm("Dirty permission"), WORKER_ID, { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    expect((await currentHold())?.by).toBe("operator-test");
+  });
+
+  it("未知 intent（大小写变体 / 空串 / 缺键 / 重复键 / 其他值）：400，hold 不变", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    await seedHold();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const forms: FormData[] = [];
+    for (const intent of ["Set", "", "delete", " set"]) {
+      const form = new FormData();
+      form.set("intent", intent);
+      form.set("reason", "x");
+      forms.push(form);
+    }
+    const missing = new FormData();
+    missing.set("reason", "x");
+    forms.push(missing);
+    const duplicated = new FormData();
+    duplicated.append("intent", "set");
+    duplicated.append("intent", "clear");
+    duplicated.append("reason", "x");
+    forms.push(duplicated);
+
+    for (const form of forms) {
+      const result = (await route.action(
+        actionArgs(form, WORKER_ID, { Cookie: cookie }),
+      )) as { init: ResponseInit };
+      expect(result.init.status).toBe(400);
+    }
+    expect((await currentHold())?.reason).toBe("Original hold");
+  });
+
+  it("形状非法的 id（非 ASCII 近形、超长串）：404，Store 的 set / clear 调用 0 次", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    const cookie = await loginOperator(commitLogin, "general");
+    const countedStore = countingProxy(state.identityStore!);
+    state.identityStore = countedStore.proxy;
+
+    for (const id of ["／／evil.com", "a".repeat(200)]) {
+      const caught = await catchThrown(() =>
+        route.action(actionArgs(setForm("x"), id, { Cookie: cookie })),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    }
+
+    expect(countedStore.calls.setRetentionHold).toBeUndefined();
+    expect(countedStore.calls.clearRetentionHold).toBeUndefined();
+  });
+
+  it("不存在或角色不是 worker 的用户：404，Store 的 set / clear 调用 0 次", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await loginOperator(commitLogin, "general");
+    const countedStore = countingProxy(state.identityStore!);
+    state.identityStore = countedStore.proxy;
+
+    for (const id of ["worker-does-not-exist", "requester-1"]) {
+      for (const form of [setForm("x"), clearForm()]) {
+        const caught = await catchThrown(() =>
+          route.action(actionArgs(form, id, { Cookie: cookie })),
+        );
+        expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+      }
+    }
+
+    expect(countedStore.calls.setRetentionHold).toBeUndefined();
+    expect(countedStore.calls.clearRetentionHold).toBeUndefined();
+  });
+
+  it("原因缺失 / 空串 / 只有空白 / 重复键：400 reasonError=required，hold 不变", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    await seedHold();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    for (const reason of [undefined, "", "   ", "\t \n"]) {
+      const result = (await route.action(
+        actionArgs(setForm(reason), WORKER_ID, { Cookie: cookie }),
+      )) as { init: ResponseInit; data: unknown };
+      expect(result.init.status).toBe(400);
+      expect(result.data).toEqual({ reasonError: "required" });
+    }
+    // 重复键（FormData 里两个 reason）：singleString 按 null 处理，同样 required。
+    // 重复键（FormData append 两个 reason）：singleString 按 null 处理，同样 required。
+    const duplicated = new FormData();
+    duplicated.set("intent", "set");
+    duplicated.append("reason", "first");
+    duplicated.append("reason", "second");
+    const result = (await route.action(
+      actionArgs(duplicated, WORKER_ID, { Cookie: cookie }),
+    )) as { init: ResponseInit; data: unknown };
+    expect(result.init.status).toBe(400);
+    expect(result.data).toEqual({ reasonError: "required" });
+
+    expect((await currentHold())?.reason).toBe("Original hold");
+  });
+
+  it("原因带 NUL 控制字符：400 invalidCharacters；超过 500 字符：400 tooLong；hold 不变", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    await seedHold();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const nul = (await route.action(
+      actionArgs(setForm("Dispute\u0000case"), WORKER_ID, { Cookie: cookie }),
+    )) as { init: ResponseInit; data: unknown };
+    expect(nul.init.status).toBe(400);
+    expect(nul.data).toEqual({ reasonError: "invalidCharacters" });
+
+    const tooLong = (await route.action(
+      actionArgs(setForm("a".repeat(501)), WORKER_ID, { Cookie: cookie }),
+    )) as { init: ResponseInit; data: unknown };
+    expect(tooLong.init.status).toBe(400);
+    expect(tooLong.data).toEqual({ reasonError: "tooLong" });
+
+    expect((await currentHold())?.reason).toBe("Original hold");
+  });
+
+  it("原因不进日志：成功与失败路径 console 各级别一次都不调", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    const cookie = await loginOperator(commitLogin, "general");
+    const REASON = "Worker disputes photo deletion, case 2026-1204";
+    const spies = ["log", "info", "warn", "error", "debug"].map((method) =>
+      vi.spyOn(console, method as "log").mockImplementation(() => {}),
+    );
+
+    await route.action(actionArgs(setForm(REASON), WORKER_ID, { Cookie: cookie }));
+    // 失败路径同样不落日志：带 NUL 的原因 400，hold 保持第一次的值。
+    await route.action(
+      actionArgs(setForm(`x\u0000${REASON}`), WORKER_ID, { Cookie: cookie }),
+    );
+
+    for (const spy of spies) {
+      expect(spy).not.toHaveBeenCalled();
+      spy.mockRestore();
+    }
+    expect((await currentHold())?.reason).toBe(REASON);
+  });
+
+  it("跨站 POST（外站 Origin / Origin: null / 只带外站 Referer / 无来源头）：403，hold 不变，无 Set-Cookie", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    await seedHold();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const evilOrigin = await catchThrown(() =>
+      route.action(
+        actionArgs(setForm("x"), WORKER_ID, {
+          Cookie: cookie,
+          Origin: "https://evil.example",
+        }),
+      ),
+    );
+    expect(evilOrigin).toBeInstanceOf(Response);
+    const response = evilOrigin as Response;
+    expect(response.status).toBe(403);
+    expect(response.headers.get("Set-Cookie")).toBeNull();
+
+    const nullOrigin = await catchThrown(() =>
+      route.action(
+        actionArgs(setForm("x"), WORKER_ID, {
+          Cookie: cookie,
+          Origin: "null",
+        }),
+      ),
+    );
+    expect((nullOrigin as Response).status).toBe(403);
+
+    const refererOnly = setForm("x");
+    const refererCaught = await catchThrown(() =>
+      route.action({
+        request: new Request(`http://x/operator/workers/${WORKER_ID}`, {
+          method: "post",
+          body: refererOnly,
+          headers: {
+            Cookie: cookie,
+            Referer: "https://evil.example/attack",
+          },
+        }),
+        context: {},
+        params: { id: WORKER_ID },
+      } as Route.ActionArgs),
+    );
+    expect((refererCaught as Response).status).toBe(403);
+
+    const noSource = setForm("x");
+    const noSourceCaught = await catchThrown(() =>
+      route.action({
+        request: new Request(`http://x/operator/workers/${WORKER_ID}`, {
+          method: "post",
+          body: noSource,
+          headers: { Cookie: cookie },
+        }),
+        context: {},
+        params: { id: WORKER_ID },
+      } as Route.ActionArgs),
+    );
+    expect((noSourceCaught as Response).status).toBe(403);
+
+    expect((await currentHold())?.reason).toBe("Original hold");
   });
 });
