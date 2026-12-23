@@ -147,6 +147,73 @@ describe("selectDisputeRows：在列表里的三种", () => {
   });
 });
 
+// No-show 申诉（#2559 的 disputes 行 kind = noShow）进队列（#2620）：
+// 未裁定（noShowVerdict 为空）的列出、已裁定与 withdrawn 的 rejection
+// 记录不列。判定 No-show 后 Assignment 是 withdrawn + noShowAt（D1），
+// 不能因「withdrawn 不列」被挡在外面。
+describe("selectDisputeRows：No-show 申诉（#2620）", () => {
+  const NO_SHOW_AT = new Date("2026-12-08T00:00:00Z");
+  const withdrawnNoShow = () =>
+    assignment("asg-1", { status: "withdrawn", noShowAt: NO_SHOW_AT });
+
+  it("kind = noShow 且 noShowVerdict 为空：列出，来源 noShow", () => {
+    const rows = selectDisputeRows(
+      [withdrawnNoShow()],
+      [record("asg-1", { kind: "noShow" })],
+      new Map(),
+    );
+
+    expect(rows).toEqual([
+      {
+        phase: "acceptance",
+        assignmentId: "asg-1",
+        jobId: "job-asg-1",
+        title: "job-asg-1",
+        status: "withdrawn",
+        origin: "noShow",
+      },
+    ]);
+  });
+
+  it("已裁定（noShowVerdict 有值）：两种裁定都不列", () => {
+    for (const verdict of ["noShowUpheld", "noShowOverturned"] as const) {
+      const rows = selectDisputeRows(
+        [withdrawnNoShow()],
+        [record("asg-1", { kind: "noShow", noShowVerdict: verdict })],
+        new Map(),
+      );
+
+      expect(rows, verdict).toEqual([]);
+    }
+  });
+
+  it("withdrawn 的 rejection 记录（kind 缺省）：照旧不列", () => {
+    const rows = selectDisputeRows(
+      [assignment("asg-1", { status: "withdrawn" })],
+      [record("asg-1")],
+      new Map(),
+    );
+
+    expect(rows).toEqual([]);
+  });
+
+  it("disputeOrigin：kind = noShow 归 noShow，escalated 与两次打回都不算", () => {
+    expect(
+      disputeOrigin(withdrawnNoShow(), record("asg-1", { kind: "noShow" })),
+    ).toBe("noShow");
+    expect(
+      disputeOrigin(
+        assignment("asg-1", {
+          status: "withdrawn",
+          noShowAt: NO_SHOW_AT,
+          rejections: TWO_REJECTIONS,
+        }),
+        record("asg-1", { kind: "noShow", escalatedAt: RESOLVED }),
+      ),
+    ).toBe("noShow");
+  });
+});
+
 describe("disputeOrigin：Dispute 来源（#1351）", () => {
   it("escalatedAt 有值：Rework 后交终裁", () => {
     expect(

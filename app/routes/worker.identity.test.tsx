@@ -607,3 +607,48 @@ describe("/worker/identity 组件：表单显示与错误提示", () => {
     expect(html).not.toContain('aria-invalid="true"');
   });
 });
+
+// #2644：两个标签页同时打开本页，一个提交成功后另一个再提交收到
+// alreadyPending（400 表单级）。React Router 对 action 后的 4xx 默认不重跑
+// loader，页面停在旧状态；alreadyPending 时要强制重读才能翻到「待审核」。
+// alreadyPending 与字段校验失败同为 400，所以不能只看 actionStatus。
+describe("/worker/identity shouldRevalidate：alreadyPending 时强制重读", () => {
+  const base = {
+    defaultShouldRevalidate: false,
+  } as Parameters<typeof import("./worker.identity").shouldRevalidate>[0];
+
+  it("alreadyPending（400 表单级）重跑 loader", async () => {
+    const { shouldRevalidate } = await import("./worker.identity");
+
+    expect(
+      shouldRevalidate({
+        ...base,
+        actionResult: { errors: { form: "alreadyPending" } },
+        actionStatus: 400,
+      }),
+    ).toBe(true);
+  });
+
+  it("字段校验失败（也是 400）不强制重读，其余按默认", async () => {
+    const { shouldRevalidate } = await import("./worker.identity");
+
+    expect(
+      shouldRevalidate({
+        ...base,
+        actionResult: { errors: { idPhoto: "idPhotoMissing" } },
+        actionStatus: 400,
+      }),
+    ).toBe(false);
+    expect(
+      shouldRevalidate({
+        ...base,
+        actionResult: { errors: { form: "alreadyPending" } },
+        actionStatus: 400,
+        defaultShouldRevalidate: true,
+      }),
+    ).toBe(true);
+    expect(
+      shouldRevalidate({ ...base, actionStatus: 200 }),
+    ).toBe(false);
+  });
+});

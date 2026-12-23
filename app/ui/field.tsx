@@ -85,13 +85,29 @@ export function Field({
 // props 用 ComponentProps（不是 WithoutRef）：发布页街道框要把 ref 绑到
 // 输入框上做候选列表的滚动定位（#2452），React 19 下 ref 走 props 透传，
 // 旧类型把 ref 排除掉了。
+// type=file 的原生内容（选择按钮 + 文件名）贴顶：行框只有约 24px，
+// min-h-11 撑出的空隙全落在下方。上下各 9px 内边距后（44px 高 − 2px 描边
+// − 24px 行框，上下各分一半）内容居中、44px 高不变（#2644，Chrome 实测；
+// display:flex / 拉高 file-selector-button 对 file 输入都不生效）。只加在
+// 文件框上：文本框、MoneyInput 共用的 CONTROL_CLASS 不动。
+const FILE_INPUT_CLASS = "py-[9px]";
+
 export function Input({
   className = "",
   ...rest
 }: React.ComponentProps<"input">) {
+  const classes = [
+    CONTROL_CLASS,
+    rest.type === "file" ? FILE_INPUT_CLASS : "",
+    "aria-[invalid=true]:border-destructive",
+    "disabled:bg-muted",
+    className,
+  ]
+    .filter(Boolean)
+    .join(" ");
   return (
     <input
-      className={`${CONTROL_CLASS} aria-[invalid=true]:border-destructive disabled:bg-muted ${className}`}
+      className={classes}
       {...rest}
     />
   );

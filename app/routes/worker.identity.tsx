@@ -10,6 +10,7 @@
 // 证件号密文都是隐私数据：按白名单下发，页面不放 <img> 或 /photos 链接
 // （GLOSSARY「Identity Verification」：Worker 只能看到自己的核验状态）。
 import { data, Form, redirect, useActionData, useLoaderData, useNavigation } from "react-router";
+import type { ShouldRevalidateFunctionArgs } from "react-router";
 import type { Route } from "./+types/worker.identity";
 
 import { requireRole } from "../auth/session.server";
@@ -108,6 +109,23 @@ export async function action({ request }: Route.ActionArgs) {
     throw new Error(`identity submit failed: ${result.error}`);
   }
   return redirect("/worker/identity");
+}
+
+// action 返回 alreadyPending 时 React Router 默认不重跑 loader：提交已被
+// 另一个标签页推进（两个标签页同时打开本页），页面还停在旧状态（比如
+// 已通过 + 表单）。alreadyPending 与字段校验失败同为 400，不能只看
+// actionStatus；字段校验失败按默认不重读，错误就地显示（#2644）。
+export function shouldRevalidate({
+  actionResult,
+  defaultShouldRevalidate,
+}: ShouldRevalidateFunctionArgs) {
+  // actionResult 是 unknown：只比对 form 错误码（=== 对任意运行时值安全），
+  // 不整包断言。
+  const errors = (actionResult as { errors?: { form?: unknown } } | undefined)?.errors;
+  if (errors?.form === "alreadyPending") {
+    return true;
+  }
+  return defaultShouldRevalidate;
 }
 
 export function meta({ loaderData }: Route.MetaArgs) {
