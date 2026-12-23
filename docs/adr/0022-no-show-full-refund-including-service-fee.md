@@ -17,7 +17,7 @@
 2. **承担方**：退款里包含的 Service Fee 由平台承担，不从 Worker 未结金额中扣回。Worker 一侧的后果只有 Reliability 扣 40 与「7 天内 3 次 → 停接单 7 天」；对 Worker 罚款内测期不做。
 3. **账本**：沿用现有的 `refundEntriesForJob`，不另建退款路径；状态变更与账本分录在同一事务（与所有资金操作一致）。
 4. **与 ADR 0004 的关系**：ADR 0004 边界 1 在 #777 例外之后加「No-show 例外」（写法照 #777 例外），其余三条边界（Additional Bonus 不挂单、Guarantee 不从 Worker 预扣、价格透明）不变。照 #777 例外的论证：退的是 Requester 自己支付的 Service Fee，不因 Worker 履约情况向 Worker 退补、不按单留存，不构成边界 1 所指的「按单留存或退还」。
-5. **误判**：Worker 对判定发起 Dispute、Operator 裁定误判成立后，撤销该次 Reliability 扣分并留审计记录；Requester 已经拿到的退款不追回——资金不二次翻转，不因误判去追回 Requester 已落袋的退款。
+5. **误判**：Worker 对判定发起 Dispute、Operator 裁定误判成立后，撤销该次 Reliability 扣分并留审计记录；Requester 已经拿到的退款不追回——资金不二次翻转，不因误判去追回 Requester 已落袋的退款。申诉须在判定（noShowAt）后 7 天内提出（#2671），过期后核心拒绝、Worker 详情页不再显示申诉入口。
 
 ## 后果
 

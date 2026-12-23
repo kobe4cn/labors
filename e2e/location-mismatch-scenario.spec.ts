@@ -65,6 +65,7 @@ import {
   submitEvidence,
   submitMoneyVerdict,
 } from "./support/flow";
+import { chooseJobSort, jobSortSelect } from "./support/job-toolbar";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
 import { clickNav, forbidDirectNavigation } from "./support/navigation";
@@ -341,15 +342,13 @@ test("定位核对场景：Worker 签到 / 完工偏离超 500 米先确认后�
   await expect(jobDistance).toHaveCount(1);
   await expect(jobDistance).toHaveText(formatDistanceKm("en", expectedListKm));
 
-  // 切按距离（#1829 的纯 GET 导航）：URL 记住选择、当前项高亮
-  // aria-current；列表共用的，只断言本单卡片还在，不断言顺序。
-  const distanceLink = worker
-    .getByRole("navigation", { name: "Sort", exact: true })
-    .getByRole("link", { name: "Distance", exact: true });
-  await expect(distanceLink).toHaveCount(1);
-  await distanceLink.click();
+  // 切「Distance」（#1829 的切换条在 #2621 拆 2/4 改成排序下拉）：URL
+  // 记住选择、下拉选中项跟 URL 走；列表共用的，只断言本单卡片还在，
+  // 不断言顺序。
+  await expect(jobSortSelect(worker, "en")).toHaveCount(1);
+  await chooseJobSort(worker, "en", "distance");
   await expect(worker).toHaveURL(/\/worker\/jobs\?sort=distance$/);
-  await expect(distanceLink).toHaveAttribute("aria-current", "page");
+  await expect(jobSortSelect(worker, "en")).toHaveValue("distance");
   await expect(jobCard).toHaveCount(1);
   // 375 宽的列表整页截图（票面要求的 Worker 截图在列表这一站）。
   await screenshotAt375(worker, WORKER_JOBS_SHOT, [jobCard]);

@@ -12,7 +12,16 @@ import WorkerLayout from "./worker";
 import WorkerJobsPage from "./worker.jobs";
 import type { RoundedDistanceKm } from "../core/distance-rounding";
 import { t, type Lang } from "../i18n";
-import { alertTexts, linkHrefsByName, linkTagsByName } from "../test/markup";
+import {
+  alertTexts,
+  formTags,
+  inputTagsByName,
+  linkHrefsByName,
+  linkTagsByName,
+  noscriptInners,
+  selectTagsByName,
+  stripNoscript,
+} from "../test/markup";
 import type { JobSort } from "../worker/open-job-sort";
 import { jobsHref, type JobView } from "../worker/job-view";
 import { LINZ_ATTRIBUTION_URL } from "../worker/job-map-frame";
@@ -226,10 +235,14 @@ describe("/worker/jobs 渲染（en）", () => {
   it("卡片上不放抢单按钮（抢单只在详情页）", () => {
     const html = renderJobs(ROWS);
 
-    // 布局导航与外壳都没有 form / button，页面里出现 <form 即抢单入口。
-    expect(html).not.toContain("<form");
+    // 布局导航与外壳都没有改状态的表单 / 按钮：出现 POST form 即抢单入口
+    //（工具行的排序 GET 表单只做导航，#2627 起合法存在，不算入口）。
+    expect(html).not.toContain('method="post"');
     expect(html).not.toContain("Grab this job");
-    expect(html).not.toContain("<button");
+    // noscript 里的退路提交按钮（#2627 排序下拉）启用 JS 时不渲染、不可
+    // 交互，不算页面上的按钮：先剥掉再断言（#1101：否定断言不空过，排除
+    // 的内容在排序下拉的用例里有正例断言）。
+    expect(stripNoscript(html).split("<button").length - 1).toBe(0);
   });
 });
 
@@ -391,62 +404,72 @@ describe("/worker/jobs 渲染：取货与送达区域（#2429）", () => {
   });
 });
 
-// #1829：列表上方的排序切换（纯 GET 导航，写法同 operator.jobs 的筛选
-// 条）：默认项「Start time」不带 ?sort=start（避免两个等价 URL），当前
-// 项带 aria-current="page"、另一项没有；空列表不渲染切换条。
-describe("/worker/jobs 渲染：排序切换（#1829）", () => {
-  it("默认（按开始时间）：两项 href 正确，Start time 带 aria-current，Distance 没有", () => {
+// #1829 的切换条在 #2621 拆 2/4 改成排序下拉（GET 表单 + select，无 JS
+// 可用）：选中项跟 URL 走，非默认视图经 hidden input 保留（RR 的 GET 提
+// 交用表单数据整体替换 URL 参数）；noscript 里放提交按钮兜底。视图仍由
+// JobsViewToggle 的两个链接切换（href 默认值不写进 URL），空列表也渲染。
+describe("/worker/jobs 渲染：排序下拉（#2621 拆 2/4，原 #1829 切换条）", () => {
+  it("默认：select 选中 start、可访问名 Sort，表单 GET 到本页，无 hidden view，noscript 有提交按钮", () => {
     const html = renderJobs(ROWS);
 
-    // 先断言两项都在、地址正确（linkHrefsByName 恰好一个）。
-    expect(linkHrefsByName(html, "Start time")).toEqual(["/worker/jobs"]);
-    expect(linkHrefsByName(html, "Distance")).toEqual([
-      "/worker/jobs?sort=distance",
-    ]);
-    // 当前项高亮（aria-current），另一项没有这个属性。
-    expect(linkTagsByName(html, "Start time")).toHaveLength(1);
-    expect(linkTagsByName(html, "Start time")[0]).toContain(
-      'aria-current="page"',
-    );
-    expect(linkTagsByName(html, "Distance")).toHaveLength(1);
-    expect(linkTagsByName(html, "Distance")[0]).not.toContain("aria-current");
+    const selects = selectTagsByName(html, "sort");
+    expect(selects).toHaveLength(1);
+    expect(selects[0]).toContain('aria-label="Sort"');
+    expect(selects[0]).toContain('<option value="start" selected');
+    expect(selects[0]).not.toContain('<option value="distance" selected');
+    expect(selects[0]).toContain(">Start time</option>");
+    expect(selects[0]).toContain(">Distance</option>");
+    // 表单 GET 提交到本页地址；默认视图没有 hidden view（与 jobsHref 一致）。
+    const forms = formTags(html).filter((tag) => tag.includes('method="get"'));
+    expect(forms).toHaveLength(1);
+    expect(forms[0]).toContain('action="/worker/jobs"');
+    expect(inputTagsByName(html, "view")).toEqual([]);
+    // noscript 兜底提交按钮（禁 JS 时 onChange 不触发，#1101：先数再断言）。
+    const inners = noscriptInners(html);
+    expect(inners).toHaveLength(1);
+    expect(inners[0].split("<button").length - 1).toBe(1);
+    expect(inners[0]).toContain(">Switch<");
   });
 
-  it("?sort=distance：Distance 带 aria-current，Start time 没有", () => {
+  it("?sort=distance：select 选中 distance，卡片照常渲染（排序只影响顺序）", () => {
     const html = renderJobs(ROWS, "en", false, "distance");
 
-    expect(linkTagsByName(html, "Distance")).toHaveLength(1);
-    expect(linkTagsByName(html, "Distance")[0]).toContain(
-      'aria-current="page"',
-    );
-    expect(linkTagsByName(html, "Start time")).toHaveLength(1);
-    expect(linkTagsByName(html, "Start time")[0]).not.toContain(
-      "aria-current",
-    );
-    // 卡片照常渲染（排序只影响顺序）。
+    const selects = selectTagsByName(html, "sort");
+    expect(selects).toHaveLength(1);
+    expect(selects[0]).toContain('<option value="distance" selected');
+    expect(selects[0]).not.toContain('<option value="start" selected');
     expect(html).toContain("Garden tidy-up");
   });
 
-  it("zh-CN：切换项文案是「按开始时间」「按距离」，label 是「排序」", () => {
-    const html = renderJobs(ROWS, "zh-CN");
+  it("?view=map：hidden input 保留 view=map（GET 表单不带会丢视图）", () => {
+    const html = renderJobs(ROWS, "en", false, "distance", null, undefined, "verified", "map");
 
-    expect(linkHrefsByName(html, "按开始时间")).toEqual(["/worker/jobs"]);
-    expect(linkHrefsByName(html, "按距离")).toEqual([
-      "/worker/jobs?sort=distance",
-    ]);
-    expect(html).toContain('aria-label="排序"');
+    const viewInputs = inputTagsByName(html, "view");
+    expect(viewInputs).toHaveLength(1);
+    expect(viewInputs[0]).toContain('type="hidden"');
+    expect(viewInputs[0]).toContain('value="map"');
   });
 
-  it("空列表：空状态照常渲染，排序切换条也在（#2599 review：地图入口空列表时同样要能切）", () => {
+  it("zh-CN：可访问名「排序」，选项「开始时间」「距离」，提交按钮「切换」", () => {
+    const html = renderJobs(ROWS, "zh-CN");
+
+    const selects = selectTagsByName(html, "sort");
+    expect(selects).toHaveLength(1);
+    expect(selects[0]).toContain('aria-label="排序"');
+    expect(selects[0]).toContain(">开始时间</option>");
+    expect(selects[0]).toContain(">距离</option>");
+    expect(noscriptInners(html)[0]).toContain(">切换<");
+  });
+
+  it("空列表：空状态照常渲染，排序下拉也在（#2599 review：地图入口空列表时同样要能切）", () => {
     const html = renderJobs([], "en");
 
     // 先断言空状态渲染了（否定断言不空过，#1101）。
     expect(html).toContain("No open jobs right now");
-    expect(linkHrefsByName(html, "Start time")).toEqual(["/worker/jobs"]);
-    expect(linkHrefsByName(html, "Distance")).toEqual([
-      "/worker/jobs?sort=distance",
-    ]);
-    expect(html).toContain('aria-label="Sort"');
+    expect(selectTagsByName(html, "sort")).toHaveLength(1);
+    expect(selectTagsByName(html, "sort")[0]).toContain(
+      'aria-label="Sort"',
+    );
   });
 });
 
@@ -459,9 +482,13 @@ describe("/worker/jobs 渲染（zh-CN）", () => {
     expect(html).toContain("12 Jan 2027, 9:00 am – 11:00 am");
     expect(html.match(/NZ\$120\.00/g)).toHaveLength(1);
     // 导航里的「抢单」与按钮文案同字，不能用它断言按钮不存在；
-    // 用结构判别：没有 form / button 就没有抢单入口。
-    expect(html).not.toContain("<form");
-    expect(html).not.toContain("<button");
+    // 用结构判别：没有改状态的 POST form 就没有抢单入口（排序 GET 表单
+    // 只做导航，#2627 起合法存在）。
+    expect(html).not.toContain('method="post"');
+    // noscript 里的退路提交按钮（#2627 排序下拉）启用 JS 时不渲染、不可
+    // 交互，不算页面上的按钮：先剥掉再断言（#1101：否定断言不空过，排除
+    // 的内容在排序下拉的用例里有正例断言）。
+    expect(stripNoscript(html).split("<button").length - 1).toBe(0);
   });
 
   it("评分行中文文案：发单方评分 + 平均分与条数，无评分暂无评分（#490）", () => {
@@ -713,7 +740,10 @@ describe("/worker/jobs 渲染：使用当前位置按钮（#2497）", () => {
 
     // 先断言带中心点的行渲染了（否定断言不空过，#1101）。
     expect(html.match(/href="\/worker\/jobs\/job-3"/g)).toHaveLength(1);
-    expect(html).not.toContain("<button");
+    // noscript 里的退路提交按钮（#2627 排序下拉）启用 JS 时不渲染、不可
+    // 交互，不算页面上的按钮：先剥掉再断言（#1101：否定断言不空过，排除
+    // 的内容在排序下拉的用例里有正例断言）。
+    expect(stripNoscript(html).split("<button").length - 1).toBe(0);
     expect(html).not.toContain("Use current location");
     expect(html).not.toContain("by current location");
     // 说明行仍是常驻区域口径（有定位时才会换成「按当前位置」）。
@@ -728,7 +758,10 @@ describe("/worker/jobs 渲染：使用当前位置按钮（#2497）", () => {
     const html = renderJobs(ROWS, "zh-CN");
 
     expect(html).toContain("Fence repainting");
-    expect(html).not.toContain("<button");
+    // noscript 里的退路提交按钮（#2627 排序下拉）启用 JS 时不渲染、不可
+    // 交互，不算页面上的按钮：先剥掉再断言（#1101：否定断言不空过，排除
+    // 的内容在排序下拉的用例里有正例断言）。
+    expect(stripNoscript(html).split("<button").length - 1).toBe(0);
     expect(html).not.toContain("使用当前位置");
     expect(html).not.toContain("按当前位置");
     expect(html.match(/距离按你的常驻地址估算：/g)).toHaveLength(1);
@@ -785,18 +818,31 @@ describe("/worker/jobs 渲染：改回常驻地址（#2577）", () => {
 // loader 下发 identity 状态字符串），写明原因并链接到 /worker/identity；
 // 已核验（含重新提交待审核，loader 已归为 verified）时不渲染。两个分支
 //（有单 / 空列表）都要有。
-describe("/worker/jobs 渲染：未核验横幅（#2520）", () => {
-  const LINK_NAME = { en: t("en", "identity.banner.link"), zh: t("zh-CN", "identity.banner.link") };
+describe("/worker/jobs 渲染：未核验横幅（#2520，链接按状态选键 #2681）", () => {
+  const LINK_NAME = {
+    "identity.banner.link": {
+      en: t("en", "identity.banner.link"),
+      "zh-CN": t("zh-CN", "identity.banner.link"),
+    },
+    "identity.banner.linkPending": {
+      en: t("en", "identity.banner.linkPending"),
+      "zh-CN": t("zh-CN", "identity.banner.linkPending"),
+    },
+  } as const;
   const CASES = [
-    { status: "none", key: "identity.banner.none" },
-    { status: "pending", key: "identity.banner.pending" },
-    { status: "rejected", key: "identity.banner.rejected" },
-    { status: "expired", key: "identity.banner.expired" },
+    { status: "none", key: "identity.banner.none", linkKey: "identity.banner.link" },
+    {
+      status: "pending",
+      key: "identity.banner.pending",
+      linkKey: "identity.banner.linkPending",
+    },
+    { status: "rejected", key: "identity.banner.rejected", linkKey: "identity.banner.link" },
+    { status: "expired", key: "identity.banner.expired", linkKey: "identity.banner.link" },
   ] as const;
 
   for (const lang of ["en", "zh-CN"] as const) {
-    for (const { status, key } of CASES) {
-      it(`${lang}：${status} 时横幅恰好一处，原因文案对应、链接指向 /worker/identity，列表照常渲染`, () => {
+    for (const { status, key, linkKey } of CASES) {
+      it(`${lang}：${status} 时横幅恰好一处，原因文案对应、链接「${t(lang, linkKey)}」指向 /worker/identity，列表照常渲染`, () => {
         const html = renderJobs(ROWS, lang, false, "start", null, undefined, status);
 
         expect(html.match(/id="identity"/g)).toHaveLength(1);
@@ -804,9 +850,9 @@ describe("/worker/jobs 渲染：未核验横幅（#2520）", () => {
         const alerts = alertTexts(html);
         expect(alerts).toHaveLength(1);
         expect(alerts[0].body).toContain(t(lang, key));
-        expect(
-          linkHrefsByName(html, lang === "en" ? LINK_NAME.en : LINK_NAME.zh),
-        ).toEqual(["/worker/identity"]);
+        expect(linkHrefsByName(html, LINK_NAME[linkKey][lang])).toEqual([
+          "/worker/identity",
+        ]);
         expect(html.match(/href="\/worker\/jobs\/job-1"/g)).toHaveLength(1);
       });
     }
@@ -817,14 +863,14 @@ describe("/worker/jobs 渲染：未核验横幅（#2520）", () => {
 
     expect(html.match(/href="\/worker\/jobs\/job-1"/g)).toHaveLength(1);
     expect(html.match(/id="identity"/g) ?? []).toHaveLength(0);
-    expect(linkHrefsByName(html, LINK_NAME.en)).toEqual([]);
+    expect(linkHrefsByName(html, LINK_NAME["identity.banner.link"].en)).toEqual([]);
   });
 
   it("空列表分支也有横幅：出现在空状态之前", () => {
     const html = renderJobs([], "en", false, "start", null, undefined, "none");
 
     expect(html.match(/id="identity"/g)).toHaveLength(1);
-    expect(linkHrefsByName(html, LINK_NAME.en)).toEqual(["/worker/identity"]);
+    expect(linkHrefsByName(html, LINK_NAME["identity.banner.link"].en)).toEqual(["/worker/identity"]);
     const empty = html.indexOf("No open jobs right now");
     expect(empty).toBeGreaterThan(html.indexOf('id="identity"'));
   });
@@ -897,18 +943,17 @@ describe("/worker/jobs 渲染：列表 / 地图切换（#2574）", () => {
     ]);
   });
 
-  it("?view=map：切排序的链接保留 view，Map 带 aria-current", () => {
+  it("?view=map：Map 带 aria-current，切排序的表单经 hidden input 保留 view", () => {
     const html = renderView({ view: "map" });
 
-    expect(linkHrefsByName(html, "Start time")).toEqual([
-      "/worker/jobs?view=map",
-    ]);
-    expect(linkHrefsByName(html, "Distance")).toEqual([
-      "/worker/jobs?sort=distance&amp;view=map", // 标记里 & 转义为 &amp;
-    ]);
     expect(linkTagsByName(html, "Map")).toHaveLength(1);
     expect(linkTagsByName(html, "Map")[0]).toContain('aria-current="page"');
     expect(linkTagsByName(html, "List")[0]).not.toContain("aria-current");
+    // 切视图保留 sort 的另一半（视图链接的 href 保留 sort）在上一条；
+    // 这里断言排序下拉把 view 带进表单（RR 的 GET 提交整体替换 URL 参数）。
+    const viewInputs = inputTagsByName(html, "view");
+    expect(viewInputs).toHaveLength(1);
+    expect(viewInputs[0]).toContain('value="map"');
   });
 
   it("地图视图、没配 key：降级提示，不渲染地图容器和列表，切回列表的链接可用", () => {

@@ -1038,6 +1038,64 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     },
   );
 
+  // ── 申诉期限（#2671）：判定（noShowAt）后 7×24 小时内可申诉，过期
+  // 抛 DisputeStateError（"appeal window closed"）且不写记录；判断用
+  // 严格大于，恰好到期仍可申诉。期限写死在测试里（7×24h），不引用实现的
+  // 常量——常量改了测试要变红。三个时刻：期限前 1 秒、恰好到期、过期
+  // 1 秒（验收标准 1）。
+  const WINDOW_MS = 7 * 24 * 3600_000;
+
+  /** noShowCtx 后把时钟拨到 noShowAt + offsetMs：期限用例的公共起点。 */
+  async function windowCtx(offsetMs: number) {
+    const ctx = await noShowCtx();
+    const noShowAt = ctx.assignment.noShowAt;
+    if (noShowAt === undefined) {
+      throw new Error("expected the assignment to have noShowAt");
+    }
+    ctx.clock.set(new Date(noShowAt.getTime() + offsetMs));
+    return { ...ctx, noShowAt };
+  }
+
+  it("openNoShowAppeal：期限前 1 秒仍可申诉，记录正常写入（验收标准 1）", async () => {
+    const { disputes, assignmentId } = await windowCtx(WINDOW_MS - 1000);
+
+    const record = await disputes.openNoShowAppeal("w1", assignmentId, {
+      text: "I was there.",
+      lang: "en",
+    });
+    expect(record.kind).toBe("noShow");
+    expect((await disputes.get(assignmentId))?.raisedBy).toBe("w1");
+  });
+
+  it("openNoShowAppeal：恰好到期（now === noShowAt + 7×24h）仍可申诉（验收标准 1）", async () => {
+    const { disputes, assignmentId } = await windowCtx(WINDOW_MS);
+
+    const record = await disputes.openNoShowAppeal("w1", assignmentId, {
+      text: "I was there.",
+      lang: "en",
+    });
+    expect(record.kind).toBe("noShow");
+  });
+
+  it("openNoShowAppeal：过期 1 秒抛 DisputeStateError（appeal window closed），不写记录（验收标准 1）", async () => {
+    const { disputes, assignmentId } = await windowCtx(WINDOW_MS + 1000);
+
+    await expect(
+      disputes.openNoShowAppeal("w1", assignmentId, {
+        text: "I was there.",
+        lang: "en",
+      }),
+    ).rejects.toThrow(DisputeStateError);
+    // 第二次调用只为核对消息里的原因；被拒的调用不写任何记录
+    await expect(
+      disputes.openNoShowAppeal("w1", assignmentId, {
+        text: "I was there.",
+        lang: "en",
+      }),
+    ).rejects.toThrow("appeal window closed");
+    expect(await disputes.get(assignmentId)).toBeUndefined();
+  });
+
   // ── 说明走 validateDisputeStatement（#2619 验收标准 2，恶意输入类别照
   // app/test/malicious-inputs.ts）。validator 放行 LF 多行正文（#1328），
   // 所以以 validator 的裁决为准：拒的一律不生成 Dispute，放行的只按

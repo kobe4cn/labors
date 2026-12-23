@@ -38,11 +38,11 @@ export default {
   // 「suburb, city」（t 不支持插值，渲染时 split/join）。
   "worker.jobs.pickupArea": "Pickup: {area}",
   "worker.jobs.dropoffArea": "Drop-off: {area}",
-  // 列表的排序切换（#1829）：当前项带 aria-current，label 是切换条的
-  // 可访问名（nav aria-label）。
-  "worker.jobs.sort.label": "Sort",
-  "worker.jobs.sort.start": "Start time",
-  "worker.jobs.sort.distance": "Distance",
+  // 列表的排序下拉（#1829 改下拉，#2621 拆 2/4）：compactLabel 是 select
+  // 的可访问名（aria-label），选项用精简文案（中文不加「按」字头）。
+  "worker.jobs.sort.compactLabel": "Sort",
+  "worker.jobs.sort.option.start": "Start time",
+  "worker.jobs.sort.option.distance": "Distance",
   // 列表 / 地图视图切换与地图视图（#2574，ADR 0020）：一次加齐，接 Leaflet
   // 的下一张子票不再改字典。占位符渲染时 split/join：{km} 半径公里数、
   // {count} 张数、{area} 区域名。attribution 是 LINZ 署名链接的文字，
@@ -179,6 +179,13 @@ export default {
   "worker.assignment.noShow.appeal.statementLabel":
     "Explain why the No-show mark is wrong (required)",
   "worker.assignment.noShow.appeal.pending": "Appeal under review",
+  // 申诉期限（#2671）：判定后 7 天内可申诉，过期后申诉表单换成这行说明。
+  "worker.assignment.noShow.appeal.windowClosed":
+    "The No-show appeal window has closed (appeals must be made within 7 days).",
+  // 判定撤销（#2677 验收）：撤销说明替换红色的 Reliability −40 行（完整
+  // 口径待产品确认，状态签与时间线暂不标注）。
+  "worker.assignment.noShow.overturned":
+    "No-show overturned, Reliability deduction refunded.",
   "worker.assignment.noShow.appeal.error.statement.required":
     "Please explain why this No-show mark is wrong.",
   "worker.assignment.noShow.appeal.error.statement.invalidCharacters":
