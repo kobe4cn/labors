@@ -206,6 +206,9 @@ const IV_BANNER_NOWRAP_PHONE = "+642100026450";
 const IV_REVIEW_WORKER_PHONE = "+642100025920";
 const IV_REVIEW_GENERAL_OPERATOR_PHONE = "+642100025921";
 const IV_REVIEW_FINANCE_OPERATOR_PHONE = "+642100025922";
+// #2664 重新提交标记的对照 Worker：rawRepo 现建、直接经 Store 提交一条待审
+// 核验（从没被驳回），不登录。
+const IV_REVIEW_OTHER_WORKER_PHONE = "+642100025923";
 // #2593 Operator 审核通过的专用号：现建的 Worker（rawRepo，没有核验记录，
 // 走 UI 提交一条待审核）与现建的 general Operator（不复用上面 #2592 的号，
 // 避开 60 秒发码限频）。
@@ -23519,7 +23522,10 @@ test.describe.serial("主链路", () => {
       // 链接（仍是原来的 /photos/:ref），点证件照在新标签页打开原图；
       // 「有效期至」按界面语言本地化，通过表单的日期控件仍是原始值。
       const expiryYear = new Date().getFullYear() + 3;
-      for (const image of [idPhoto, selfie]) {
+      for (const [image, linkLabel] of [
+        [idPhoto, "View full-size ID photo"],
+        [selfie, "View full-size selfie"],
+      ] as const) {
         await expect(image).toHaveClass(/\bobject-contain\b/);
         await expect(image).not.toHaveClass(/\bobject-cover\b/);
         await expect(image).toHaveCSS("object-fit", "contain");
@@ -23527,7 +23533,8 @@ test.describe.serial("主链路", () => {
         await expect(link).toHaveAttribute("href", (await image.getAttribute("src"))!);
         await expect(link).toHaveAttribute("target", "_blank");
         await expect(link).toHaveAttribute("rel", "noopener noreferrer");
-        await expect(link).toHaveAttribute("aria-label", "View full size");
+        // 两个链接的读屏名各不相同（#2675 验收建议，#2664 改）。
+        await expect(link).toHaveAttribute("aria-label", linkLabel);
       }
       const [originalTab] = await Promise.all([
         operatorContext.waitForEvent("page"),
@@ -23599,6 +23606,92 @@ test.describe.serial("主链路", () => {
           "Your identity verification was rejected. See the reason and submit again.",
         ),
       ).toHaveCount(1);
+
+      // #2664（16b/16）：被驳回的 Worker 重新提交后，队列里这张卡片标
+      // 「重新提交」并显示上次驳回理由（中英文）；另一张从没被驳回过的卡片
+      // 两样都没有。Worker 自己的核验页不显示这两样。批量查库次数固定、
+      // Store 契约由 app/routes/operator.identity.test.ts 与
+      // app/core/identity-verification-contract.ts 覆盖。
+      const otherWorker = await rawRepo.createUser({
+        phone: IV_REVIEW_OTHER_WORKER_PHONE,
+        role: "worker",
+      });
+      const photos = e2ePhotoStore();
+      const otherSubmitted = await new PostgresIdentityVerificationStore(pool).submit({
+        id: crypto.randomUUID(),
+        workerId: otherWorker.id,
+        documentType: "passport",
+        expiresOn: `${expiryYear}-01-31`,
+        idPhotoRef: await photos.put(PLACEHOLDER_JPEG_PHOTO.buffer, "image/jpeg"),
+        selfieRef: await photos.put(PLACEHOLDER_JPEG_PHOTO.buffer, "image/jpeg"),
+        submittedAt: new Date(),
+      });
+      expect(otherSubmitted.ok).toBe(true);
+      await workerPage.goto("/worker/identity");
+      await expect(workerPage.getByTestId("identity-status")).toHaveText("Rejected");
+      await workerPage.getByLabel("Document type").selectOption("nz_driver_licence");
+      await workerPage.getByLabel("ID expiry date").fill(`${expiryYear}-06-30`);
+      await workerPage.locator('input[name="idPhoto"]').setInputFiles(PLACEHOLDER_PHOTO);
+      await workerPage
+        .locator('input[name="selfie"]')
+        .setInputFiles({ ...PLACEHOLDER_PHOTO, name: "selfie.png" });
+      await workerPage.getByRole("button", { name: "Submit for review" }).click();
+      await expect(workerPage.getByTestId("identity-status")).toHaveText(
+        "Under review",
+      );
+      await expect(workerPage.getByText("Resubmitted")).toHaveCount(0);
+      await expect(workerPage.getByText("Last rejection reason")).toHaveCount(0);
+
+      // operatorPage 此时是中文界面。
+      await operatorPage.goto("/operator/identity");
+      const queueRow = (workerId: string) =>
+        operatorPage
+          .locator("main")
+          .locator("div")
+          .filter({ has: operatorPage.getByRole("button", { name: "驳回" }) })
+          .filter({ hasText: workerId })
+          .last();
+      const resubmittedRow = queueRow(worker.id);
+      const otherRow = queueRow(otherWorker.id);
+      await expect(resubmittedRow).toHaveCount(1);
+      await expect(otherRow).toHaveCount(1);
+      await expect(resubmittedRow.getByText("重新提交", { exact: true })).toBeVisible();
+      await expect(resubmittedRow.getByText("上次驳回理由", { exact: true })).toBeVisible();
+      await expect(
+        resubmittedRow.getByText("The ID photo is blurry. Please retake it.", {
+          exact: true,
+        }),
+      ).toBeVisible();
+      await expect(otherRow.getByText("重新提交", { exact: true })).toHaveCount(0);
+      await expect(otherRow.getByText("上次驳回理由", { exact: true })).toHaveCount(0);
+      await switchLang(operatorPage, "en", "/operator/identity");
+      await expect(
+        operatorPage.getByRole("heading", { level: 1, name: "Identity verification" }),
+      ).toBeVisible();
+      const resubmittedRowEn = row;
+      await expect(resubmittedRowEn).toHaveCount(1);
+      await expect(
+        resubmittedRowEn.getByText("Resubmitted", { exact: true }),
+      ).toBeVisible();
+      await expect(
+        resubmittedRowEn.getByText("Last rejection reason", { exact: true }),
+      ).toBeVisible();
+      await expect(
+        resubmittedRowEn.getByText("The ID photo is blurry. Please retake it.", {
+          exact: true,
+        }),
+      ).toBeVisible();
+      const otherRowEn = operatorPage
+        .locator("main")
+        .locator("div")
+        .filter({ has: operatorPage.getByRole("button", { name: "Reject" }) })
+        .filter({ hasText: otherWorker.id })
+        .last();
+      await expect(otherRowEn).toHaveCount(1);
+      await expect(otherRowEn.getByText("Resubmitted", { exact: true })).toHaveCount(0);
+      await expect(
+        otherRowEn.getByText("Last rejection reason", { exact: true }),
+      ).toHaveCount(0);
 
       // Worker 打开审核队列与 .data 都是 403。
       const forbidden = await workerPage.goto("/operator/identity");

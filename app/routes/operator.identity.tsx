@@ -12,7 +12,9 @@
 //（只回显有效期），理由、姓名、证件号都不进日志。照片按 contain 完整
 // 显示、外包原图链接（仍是 /photos/:ref，16a #2662）；有效期展示走
 // formatDayKey 按界面语言本地化（date 控件仍是原始 YYYY-MM-DD）；审核
-// 成功 redirect 回本页带 ?done=，页面按 role=status 提示。
+// 成功 redirect 回本页带 ?done=，页面按 role=status 提示。之前被驳回过的
+// Worker 重新提交时，卡片标「重新提交」并显示上次驳回理由（16b #2664，
+// latestRejectedFor 一次批量取回）。
 import {
   data,
   Form,
@@ -50,6 +52,7 @@ import { Card, CardHeader, CardTitle } from "../ui/card";
 import { EmptyState } from "../ui/empty-state";
 import { Field, Input } from "../ui/field";
 import { PageHeader } from "../ui/page-header";
+import { StatusBadge } from "../ui/status-badge";
 import { Camera } from "../ui/icons";
 
 /** 证件类型的字典 key（同 app/routes/worker.identity.tsx 的写法）。 */
@@ -71,6 +74,10 @@ type IdentityRow = {
   submittedAt: string;
   idPhotoUrl: string;
   selfieUrl: string;
+  /** 这个 Worker 有任何驳回记录（#2664）：不能看 identityStatus——已通过后再提交被驳回时状态仍是 verified。 */
+  resubmitted: boolean;
+  /** 最近一次驳回的理由；没被驳回过时不带这个键。 */
+  lastRejectReason?: string;
 };
 
 /** 逐字段错误：值是 identity.review.error.<值> 的字典 key 后缀。 */
@@ -125,24 +132,31 @@ export async function loader({ request }: Route.LoaderArgs) {
   // 不传 permission：审核不区分普通运营 / 财务（#2517，ADR 0006）。
   await requireOperator(request);
   const lang = await getLang(request);
-  const pending = await getServerIdentityVerificationStore().listPending();
+  const store = getServerIdentityVerificationStore();
+  const pending = await store.listPending();
+  const workerIds = pending.map((verification) => verification.workerId);
   // Worker 名的取法（#1689 口径）：displayName → 种子预置名 → id 本身，
-  // 待审行的 Worker id 去重后一次批量取回，查库次数不随行数增长。
-  const workerName = await loadUserNames(
-    getServerRepository(),
-    pending.map((verification) => verification.workerId),
-    lang,
-  );
-  const rows: IdentityRow[] = pending.map((verification) => ({
-    id: verification.id,
-    workerName: workerName(verification.workerId),
-    typeName: t(lang, DOCUMENT_TYPE_KEY[verification.documentType]),
-    expiresOn: verification.expiresOn,
-    expiresOnText: formatDayKey(verification.expiresOn, lang),
-    submittedAt: formatDateTime(verification.submittedAt, lang),
-    idPhotoUrl: `/photos/${verification.idPhotoRef}`,
-    selfieUrl: `/photos/${verification.selfieRef}`,
-  }));
+  // 待审行的 Worker id 去重后一次批量取回；上次驳回理由同样一次批量取回
+  //（#2664），查库次数不随行数增长。
+  const [workerName, rejections] = await Promise.all([
+    loadUserNames(getServerRepository(), workerIds, lang),
+    store.latestRejectedFor(workerIds),
+  ]);
+  const rows: IdentityRow[] = pending.map((verification) => {
+    const rejection = rejections.get(verification.workerId);
+    return {
+      id: verification.id,
+      workerName: workerName(verification.workerId),
+      typeName: t(lang, DOCUMENT_TYPE_KEY[verification.documentType]),
+      expiresOn: verification.expiresOn,
+      expiresOnText: formatDayKey(verification.expiresOn, lang),
+      submittedAt: formatDateTime(verification.submittedAt, lang),
+      idPhotoUrl: `/photos/${verification.idPhotoRef}`,
+      selfieUrl: `/photos/${verification.selfieRef}`,
+      resubmitted: rejection !== undefined,
+      ...(rejection === undefined ? {} : { lastRejectReason: rejection.rejectReason }),
+    };
+  });
   return { lang, rows, done: doneOf(request) };
 }
 
@@ -366,7 +380,15 @@ export default function OperatorIdentityPage() {
           return (
             <Card key={row.id}>
               <CardHeader>
-                <CardTitle>{row.typeName}</CardTitle>
+                <div className="flex flex-wrap items-center gap-2">
+                  <CardTitle>{row.typeName}</CardTitle>
+                  {row.resubmitted ? (
+                    <StatusBadge
+                      status="identityResubmitted"
+                      label={t(lang, "identity.review.resubmitted")}
+                    />
+                  ) : null}
+                </div>
                 <p className="text-sm text-muted-foreground">
                   {t(lang, "identity.review.submittedAt")}{" "}
                   <span className="tabular-nums">{row.submittedAt}</span>
@@ -388,7 +410,7 @@ export default function OperatorIdentityPage() {
                       href={row.idPhotoUrl}
                       target="_blank"
                       rel="noopener noreferrer"
-                      aria-label={t(lang, "identity.review.viewOriginal")}
+                      aria-label={t(lang, "identity.review.viewIdPhotoOriginal")}
                       className="block"
                     >
                       <img
@@ -406,7 +428,7 @@ export default function OperatorIdentityPage() {
                       href={row.selfieUrl}
                       target="_blank"
                       rel="noopener noreferrer"
-                      aria-label={t(lang, "identity.review.viewOriginal")}
+                      aria-label={t(lang, "identity.review.viewSelfieOriginal")}
                       className="block"
                     >
                       <img
@@ -430,6 +452,16 @@ export default function OperatorIdentityPage() {
                     </dt>
                     <dd className="mt-0.5 tabular-nums">{row.expiresOnText}</dd>
                   </div>
+                  {/* 上次驳回理由（#2664）：Operator 自己写的审核内容，只在
+                      本页显示，不进日志；空串（历史数据没写理由）不显示。 */}
+                  {row.lastRejectReason ? (
+                    <div className="sm:col-span-2">
+                      <dt className="text-[13px] font-medium text-muted-foreground">
+                        {t(lang, "identity.review.lastRejectReason")}
+                      </dt>
+                      <dd className="mt-0.5 whitespace-pre-wrap break-words">{row.lastRejectReason}</dd>
+                    </div>
+                  ) : null}
                 </dl>
               </div>
               {rowError?.notPending ? (
