@@ -23402,6 +23402,13 @@ test.describe.serial("主链路", () => {
       const credentials = page.getByRole("link", { name: "我的资质" });
       await expect(credentials).toHaveCount(1);
       await expect(entry.getByRole("link", { name: "我的资质" })).toHaveCount(0);
+      // 验收回退：界面上也要看得出分组——核验入口独立成行，顶边在「我的
+      // 资质」底边之下，不和它同一行。
+      const credBox = await credentials.boundingBox();
+      const entryBox = await entry.boundingBox();
+      expect(credBox).not.toBeNull();
+      expect(entryBox).not.toBeNull();
+      expect(entryBox!.y).toBeGreaterThanOrEqual(credBox!.y + credBox!.height);
     } finally {
       await context.close();
     }
