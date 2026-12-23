@@ -343,6 +343,17 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.cancelJob.noShowJobPriceRefunded": "工单价格（退回）",
   "requester.jobDetail.cancelJob.noShowServiceFeeRefunded":
     "平台服务费（退回）",
+  // No-show 卡片（#2603）：工人被判 No-show 且 Job 仍是 grabbed 时显示。
+  // 自动取消时限只做展示（判定后 2 小时与时间窗结束取较早者，#2602 的
+  // noShowAutoCancelAt）；真到期由调度进程取消（#2553）。No-show 照
+  // GLOSSARY 保留英文（同 worker.assignment.noShow.title）。退款金额两行
+  // 照 ADR 0004 分开展示，refundNote 写明取消即全退。
+  "requester.jobDetail.noShow.title": "工人已判定 No-show（未到场）",
+  "requester.jobDetail.noShow.markedAt": "判定时间",
+  "requester.jobDetail.noShow.autoCancelAt": "自动取消时限",
+  "requester.jobDetail.noShow.refundNote":
+    "取消后，工单价格与平台服务费将全额退还。",
+  "requester.jobDetail.noShow.cancelAndRefund": "取消并全额退款",
   // 发布时金额卡（#695 拆 4d-4）：Grab 前取消的单显示发布那一刻的价格。
   "requester.jobDetail.originalAmounts.title": "发布时金额",
   // 取消后的退款金额区标题。

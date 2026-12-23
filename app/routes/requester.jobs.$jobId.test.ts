@@ -37,6 +37,7 @@ import type { Translator } from "../core/ports";
 // Core 靠 name 兜底识别（isRatingAlreadyExistsError），无需同实例。
 import { RatingAlreadyExistsError } from "../core/ports";
 import { preconditionOf } from "../core/marketplace/shared";
+import { noShowAutoCancelAt } from "../core/no-show-auto-cancel";
 import { noShowRule } from "../core/no-show-rule";
 import { VariationRejectedError } from "../core/variation-rejected";
 import { checkInOpensAt } from "../core/check-in-rejected";
@@ -5408,13 +5409,83 @@ describe("/requester/jobs/:jobId：No-show 后取消（#2602）", () => {
     );
 
     // 取消后的页面：没有「退款 0」的 Grab 后取消金额卡（postGrabCancel
-    // 按 noShowAt 排除），正确的退款卡由下一张子票补。
+    // 按 noShowAt 排除）；退款卡换成两行全退（#2603，refundCardAmounts
+    // 把 No-show 行视为非当前 Assignment），金额与取消前确认块一致。
     const data = (await requesterJobDetail.loader(
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
-    )) as { status: string; postGrabCancel: unknown; refund: unknown };
+    )) as {
+      status: string;
+      postGrabCancel: unknown;
+      refund: {
+        jobPrice: { refundedCents: number };
+        serviceFee: { refundedCents: number };
+      } | null;
+    };
     expect(data.status).toBe("cancelled");
     expect(data.postGrabCancel).toBeNull();
-    expect(data.refund).toBeNull();
+    // 网关还没退（测试里没有退款派发记录）：两行都是处理中，金额各是
+    // SECURED / FEE 净额（页面显示 Refund processing 区）。
+    expect(data.refund).toEqual({
+      jobPrice: {
+        refundedCents: 0,
+        processingCents: 12000,
+        notAutoRefundedCents: 0,
+      },
+      serviceFee: {
+        refundedCents: 0,
+        processingCents: 630,
+        notAutoRefundedCents: 0,
+      },
+    });
+  });
+
+  it("已判 No-show 的 grabbed 单：loader 下发 noShow 卡数据（判定时间、自动取消时限、两行退款金额）（#2603）", async () => {
+    const { requesterJobDetail, job, cookie, grabbed } = await noShowJudgedJob();
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      noShow: {
+        noShowAtText: string;
+        autoCancelAtText: string;
+        refundCents: number;
+        serviceFeeCents: number;
+      } | null;
+    };
+
+    // 判定时间来自 noShowAt（noShowRule 跑的时钟时刻），自动取消时限是
+    // min(noShowAt + 2h, timeWindow.end)。判定在 2027-01-11T20:30Z，窗口
+    // 结束在 22:00Z：+2h 的 22:30Z 晚于窗口结束，取 22:00Z。
+    expect(data.noShow).toEqual({
+      noShowAtText: expect.any(String),
+      autoCancelAtText: expect.any(String),
+      refundCents: 12000,
+      serviceFeeCents: 630,
+    });
+    const judged = await workerRouteState.repo!.getAssignment(grabbed.id);
+    const expectedAutoCancelAt = noShowAutoCancelAt(
+      judged!.noShowAt!,
+      (await workerRouteState.repo!.getJob(job.id))!,
+    );
+    expect(data.noShow?.autoCancelAtText).toBe(
+      formatDateTime(expectedAutoCancelAt, "en"),
+    );
+    expect(data.noShow?.noShowAtText).toBe(
+      formatDateTime(judged!.noShowAt!, "en"),
+    );
+  });
+
+  it("没有 No-show 的 grabbed 单：noShow 是 null，不显示卡片（#2603）", async () => {
+    const { requesterJobDetail, marketplace, commitLogin } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    await marketplace.grab("worker-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { noShow: unknown };
+
+    expect(data.noShow).toBeNull();
   });
 
   it("页面过期：打开后单已取消，提交取消返回 409 且没有新分录（#2602）", async () => {
@@ -8959,6 +9030,79 @@ describe("/requester/jobs/:jobId loader：Worker 头像（#2522）", () => {
     await seedIdentity(false);
     const job = await publishMyJob(marketplace);
     await marketplace.grab("worker-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as AvatarData;
+
+    expect(data.canMarkWorker).toBe(true);
+    expect(data.workerAvatarSrc).toBeNull();
+  });
+
+  // #2646：disputed 的窗口终点是 Dispute 的 resolvedAt + 7×24h（#2510
+  // 拍板），下面两条互为对照。resolvedAt 由 confirmVerdict 按 clock.now()
+  // 写，假时钟起点在 2027-01-10（worker-routes.ts），比 loader 用的真实
+  // new Date() 晚——不拨钟 resolvedAt 就在未来、窗口永远开着（用例空
+  // 过），所以结案前先把钟拨到真实时刻往回推。
+  it("disputed 结案 6 天：窗口内，仍有头像", async () => {
+    const { requesterJobDetail, commitLogin, marketplace, disputes } =
+      await loadRoutes();
+    await seedIdentity(true);
+    const { job, assignment } = await seedDisputedJob(marketplace);
+    workerRouteState.clock!.set(new Date(Date.now() - 6 * DAY_MS));
+    await disputes.submitMoneyVerdict("operator-2", assignment.id, {
+      kind: "payWorker",
+    });
+    await disputes.confirmVerdict("operator-1", assignment.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    // 前提：结案已落库、Assignment 仍停在 disputed（不写 acceptedAt）。
+    const record = await disputes.get(assignment.id);
+    expect(record?.resolvedAt).toBeDefined();
+    expect(await assignmentStatus(assignment.id)).toBe("disputed");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as AvatarData;
+
+    expect(data.canMarkWorker).toBe(true);
+    expect(data.workerAvatarSrc).toBe(`/photos/${SELFIE_REF}`);
+  });
+
+  it("disputed 结案第 8 天：Worker 区块仍在，但 workerAvatarSrc 为 null", async () => {
+    const { requesterJobDetail, commitLogin, marketplace, disputes } =
+      await loadRoutes();
+    await seedIdentity(true);
+    const { job, assignment } = await seedDisputedJob(marketplace);
+    workerRouteState.clock!.set(new Date(Date.now() - 8 * DAY_MS));
+    await disputes.submitMoneyVerdict("operator-2", assignment.id, {
+      kind: "payWorker",
+    });
+    await disputes.confirmVerdict("operator-1", assignment.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    // 前提：结案已落库、Assignment 仍停在 disputed（不写 acceptedAt）。
+    const record = await disputes.get(assignment.id);
+    expect(record?.resolvedAt).toBeDefined();
+    expect(await assignmentStatus(assignment.id)).toBe("disputed");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as AvatarData;
+
+    expect(data.canMarkWorker).toBe(true);
+    expect(data.workerAvatarSrc).toBeNull();
+  });
+
+  it("withdrawn（Grab 后取消、未放弃）：Worker 区块仍在，但 workerAvatarSrc 为 null", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    await seedIdentity(true);
+    const job = await publishMyJob(marketplace);
+    await marketplace.grab("worker-1", job.id);
+    // Grab 后取消（#19）：Assignment → withdrawn、不写 abandonedAt，
+    // 属于免责退出，窗口直接关。
+    await marketplace.cancelJob("requester-1", job.id);
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
 
     const data = (await requesterJobDetail.loader(

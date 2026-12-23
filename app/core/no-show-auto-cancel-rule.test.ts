@@ -1,0 +1,452 @@
+// noShowAutoCancelRule 的行为（#2553）：判定后 2 小时或 Time Window 结束
+//（取较早）Requester 仍不处理时整单取消、SECURED 与 FEE 全额退款。测试
+// 直接调用规则函数（接线由 marketplace.server.test.ts 覆盖）；No-show
+// 单照 marketplace.test.ts 的 noShowJudgedPlumbingAssignment 用公开命令
+// 造：发布 → Grab → 跑一轮 noShowRule 判定。
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { netForJob } from "./job-refund";
+import { balances } from "./ledger";
+import type { PublishJobInput } from "./marketplace";
+import { createMarketplace } from "./marketplace";
+import { noShowAutoCancelRule } from "./no-show-auto-cancel-rule";
+import { noShowRule } from "./no-show-rule";
+import {
+  FakeClock,
+  FakeNotifier,
+  FakePaymentGateway,
+  FakeSmsSender,
+  InMemoryPhotoStore,
+  InMemoryRepository,
+} from "./fakes";
+import { withInstantPayment } from "./fakes/instant-payment";
+
+const NOW = new Date("2026-12-08T08:00:00.000Z");
+const START = new Date("2026-12-09T08:00:00.000Z");
+const END = new Date("2026-12-09T12:00:00.000Z");
+/** 窗口 08:00–12:00Z，默认宽限 30 分钟：09:00 判定 → 2 小时先到（11:00）。 */
+const JUDGED_TWO_HOURS_FIRST = new Date("2026-12-09T09:00:00.000Z");
+const DEADLINE_TWO_HOURS_FIRST = new Date("2026-12-09T11:00:00.000Z");
+/** 10:30 判定 → Time Window 结束先到（12:00）。 */
+const JUDGED_WINDOW_END_FIRST = new Date("2026-12-09T10:30:00.000Z");
+const DEADLINE_WINDOW_END_FIRST = END;
+
+function setup() {
+  const clock = new FakeClock(NOW);
+  const repo = new InMemoryRepository();
+  const notifier = new FakeNotifier(() => clock.now());
+  const marketplace = withInstantPayment(
+    createMarketplace({
+      clock,
+      repo,
+      payments: new FakePaymentGateway(),
+      notifier,
+      photos: new InMemoryPhotoStore(),
+      sms: new FakeSmsSender(),
+    }),
+  );
+  return {
+    clock,
+    repo,
+    notifier,
+    marketplace,
+    rule: noShowAutoCancelRule({ repo }),
+  };
+}
+
+function publishInput(requesterId: string): PublishJobInput {
+  return {
+    requesterId,
+    title: "Fix a tap",
+    description: { text: "Leaky tap", lang: "en" },
+    price: 10_000,
+    categoryId: "plumbing",
+    timeWindow: { start: START, end: END },
+  };
+}
+
+/** plumbing 要求持牌（#717）：先给 Worker 造一张有效 credential。 */
+async function grantPlumberCredential(repo: InMemoryRepository, workerId = "w1") {
+  await repo.createWorkerCredential({
+    id: `wc-plumber-for-grab-${workerId}`,
+    workerId,
+    typeId: "plumber",
+    licenceNumber: "PL-GRAB",
+    photoRef: "photo-plumber-grab",
+    status: "verified",
+    expiresAt: new Date(NOW.getTime() + 90 * 24 * 3_600_000),
+    reviewedBy: "operator-1",
+    reviewedAt: NOW,
+    submittedAt: NOW,
+  });
+}
+
+/**
+ * 判定好的 No-show 单：发布（plumbing，FEE 530）→ Grab → judgedAt 跑一轮
+ * noShowRule。断言判定成功，避免「没判定上导致后面不动」空过。
+ */
+async function noShowJudged(judgedAt: Date) {
+  const ctx = setup();
+  await grantPlumberCredential(ctx.repo);
+  const job = await ctx.marketplace.publishJob(publishInput("r1"));
+  const assignment = await ctx.marketplace.grab("w1", job.id);
+  ctx.clock.set(judgedAt);
+  await noShowRule({ repo: ctx.repo, notifier: new FakeNotifier() })(
+    ctx.clock.now(),
+  );
+  const judged = await ctx.marketplace.getAssignment(assignment.id);
+  expect(judged?.status).toBe("withdrawn");
+  expect(judged?.noShowAt?.getTime()).toBe(judgedAt.getTime());
+  return { ...ctx, job, assignment, judgedAt };
+}
+
+/** opsAlert 打一行 [ops-alert] 前缀的 console.error：只挑告警行断言。 */
+function opsAlertLines(spy: { mock: { calls: unknown[][] } }): string[] {
+  return spy.mock.calls
+    .map((call) => call.join(" "))
+    .filter((line) => line.startsWith("[ops-alert]"));
+}
+
+function capture<T>(
+  p: Promise<T>,
+): Promise<{ ok: true; value: T } | { ok: false; error: unknown }> {
+  return p.then(
+    (value) => ({ ok: true as const, value }),
+    (error) => ({ ok: false as const, error }),
+  );
+}
+
+describe("noShowAutoCancelRule", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("2 小时先到：判定 09:00 到 11:00 整单取消，SECURED 与 FEE 按账本净额全退 REQUESTER，借贷平衡，Assignment 保留 withdrawn", async () => {
+    const { clock, marketplace, job, assignment, rule } =
+      await noShowJudged(JUDGED_TWO_HOURS_FIRST);
+    const ledgerBefore = await marketplace.getLedger();
+    const { securedNet, feeNet } = netForJob(job.id, ledgerBefore);
+    // 净额非零才有得退（夹具本身有效的守卫，避免 0 额断言空过）。
+    expect(securedNet).toBeGreaterThan(0);
+    expect(feeNet).toBeGreaterThan(0);
+
+    clock.set(DEADLINE_TWO_HOURS_FIRST);
+    await rule(clock.now());
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("cancelled");
+    const entries = await marketplace.getLedger();
+    expect(entries.filter((e) => e.memo === "Refund Secured Amount")).toEqual([
+      expect.objectContaining({
+        at: DEADLINE_TWO_HOURS_FIRST,
+        from: `SECURED:${job.id}`,
+        to: "REQUESTER:r1",
+        amount: securedNet,
+        jobId: job.id,
+      }),
+    ]);
+    expect(entries.filter((e) => e.memo === "Refund Service Fee")).toEqual([
+      expect.objectContaining({
+        at: DEADLINE_TWO_HOURS_FIRST,
+        from: "FEE",
+        to: "REQUESTER:r1",
+        amount: feeNet,
+        jobId: job.id,
+      }),
+    ]);
+    // 不是 Grab 后取消的普通「Refund」（那条不退 FEE）。
+    expect(entries.filter((e) => e.memo === "Refund")).toEqual([]);
+    // 借贷平衡：SECURED 与 FEE 归零，全账户代数和为 0。
+    const accountBalances = balances(entries);
+    expect(accountBalances.get(`SECURED:${job.id}`)).toBe(0);
+    expect(accountBalances.get("FEE")).toBe(0);
+    let sumOfAll = 0;
+    for (const balance of accountBalances.values()) {
+      sumOfAll += balance;
+    }
+    expect(sumOfAll).toBe(0);
+    // Assignment 原样保留 withdrawn：noShowAt 不动、不写 abandonedAt。
+    const after = await marketplace.getAssignment(assignment.id);
+    expect(after).toMatchObject({ status: "withdrawn" });
+    expect(after?.noShowAt?.getTime()).toBe(JUDGED_TWO_HOURS_FIRST.getTime());
+    expect(after?.abandonedAt).toBeUndefined();
+  });
+
+  it("Time Window 结束先到：判定 10:30、时限 12:00（窗口结束）到点整单取消并全额退款", async () => {
+    const { clock, marketplace, job, rule } = await noShowJudged(
+      JUDGED_WINDOW_END_FIRST,
+    );
+    const ledgerBefore = await marketplace.getLedger();
+    const { securedNet, feeNet } = netForJob(job.id, ledgerBefore);
+    expect(securedNet).toBeGreaterThan(0);
+    expect(feeNet).toBeGreaterThan(0);
+
+    clock.set(DEADLINE_WINDOW_END_FIRST);
+    await rule(clock.now());
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("cancelled");
+    const entries = await marketplace.getLedger();
+    expect(
+      entries.filter((e) => e.memo === "Refund Secured Amount"),
+    ).toEqual([
+      expect.objectContaining({ from: `SECURED:${job.id}`, amount: securedNet }),
+    ]);
+    expect(entries.filter((e) => e.memo === "Refund Service Fee")).toEqual([
+      expect.objectContaining({ from: "FEE", amount: feeNet }),
+    ]);
+  });
+
+  it.each([
+    {
+      name: "2 小时先到",
+      judgedAt: JUDGED_TWO_HOURS_FIRST,
+      deadline: DEADLINE_TWO_HOURS_FIRST,
+    },
+    {
+      name: "Time Window 结束先到",
+      judgedAt: JUDGED_WINDOW_END_FIRST,
+      deadline: DEADLINE_WINDOW_END_FIRST,
+    },
+  ])(
+    "时限早 1 毫秒不动（$name）：Job 仍 grabbed、账本不追加",
+    async ({ judgedAt, deadline }) => {
+      const { clock, marketplace, job, rule } = await noShowJudged(judgedAt);
+      const ledgerBefore = await marketplace.getLedger();
+
+      await rule(new Date(deadline.getTime() - 1));
+
+      expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+      expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+    },
+  );
+
+  it("Requester 已手动取消的不动：再推进不追加分录、无告警", async () => {
+    const { clock, marketplace, job, rule } =
+      await noShowJudged(JUDGED_TWO_HOURS_FIRST);
+    await marketplace.cancelJob("r1", job.id);
+    const ledgerAfterCancel = await marketplace.getLedger();
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    clock.set(DEADLINE_TWO_HOURS_FIRST);
+    await rule(clock.now());
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("cancelled");
+    expect(await marketplace.getLedger()).toEqual(ledgerAfterCancel);
+    expect(opsAlertLines(alert)).toEqual([]);
+  });
+
+  it("Requester 已重新放出的不动：Job 回 open（还没被再 Grab）不被取消", async () => {
+    const { clock, repo, marketplace, job, rule } =
+      await noShowJudged(JUDGED_TWO_HOURS_FIRST);
+    // 重新放出（#2557 的页面做的事，照 #2598 契约测试直接改 Job 状态）。
+    await repo.updateJob({
+      ...job,
+      status: "open",
+      reopenedAt: new Date("2026-12-09T10:00:00.000Z"),
+    });
+    const ledgerAfterReopen = await marketplace.getLedger();
+
+    clock.set(DEADLINE_TWO_HOURS_FIRST);
+    await rule(clock.now());
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    expect(await marketplace.getLedger()).toEqual(ledgerAfterReopen);
+  });
+
+  it("重新放出后又被别的 Worker 再 Grab：规则拿到的旧快照不触发取消（取消前重新核对当前 Assignment）", async () => {
+    const { clock, repo, marketplace, job, assignment, rule } =
+      await noShowJudged(JUDGED_TWO_HOURS_FIRST);
+    const ledgerBefore = await marketplace.getLedger();
+    // 规则读候选时先拿到真实（旧）快照，再造「重新放出 → 再 Grab」，
+    // 模拟「快照拍下之后 Job 被重新放出又被抢」：粗筛结果已过时。
+    const realList = repo.listUnresolvedNoShows.bind(repo);
+    const spy = vi
+      .spyOn(repo, "listUnresolvedNoShows")
+      .mockImplementationOnce(async () => {
+        const stale = await realList();
+        expect(stale.map((item) => item.assignment.id)).toEqual([assignment.id]);
+        await repo.updateJob({
+          ...job,
+          status: "open",
+          reopenedAt: new Date("2026-12-09T10:00:00.000Z"),
+        });
+        await grantPlumberCredential(repo, "w2");
+        await marketplace.grab("w2", job.id);
+        return stale;
+      });
+
+    clock.set(DEADLINE_TWO_HOURS_FIRST);
+    await rule(clock.now());
+    expect(spy).toHaveBeenCalledTimes(1);
+
+    // Job 与新 Assignment 都没被动：W2 继续做单，账本分录数不变。
+    expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+    const assignments = await repo.listAssignments();
+    const w2 = assignments.filter((a) => a.workerId === "w2");
+    expect(w2).toHaveLength(1);
+    expect(w2[0]?.status).toBe("grabbed");
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+  });
+
+  it("重新放出、再 Grab 后新 Worker 也被判 No-show：旧快照不提前取消整单，新 Assignment 按自己的时限推进", async () => {
+    const { clock, repo, marketplace, job, assignment, rule } =
+      await noShowJudged(JUDGED_TWO_HOURS_FIRST);
+    // 旧快照在重新放出之前拍下（只有旧行 A1）。
+    const staleCandidates = await repo.listUnresolvedNoShows();
+    expect(staleCandidates.map((item) => item.assignment.id)).toEqual([
+      assignment.id,
+    ]);
+    // 重新放出（#2557 的页面做的事，照 #2598 契约测试直接改 Job 状态并
+    // 延长窗口）→ W2 10:00 再 Grab → 拨到重开单的 No-show 截止
+    //（grabbedAt 10:00 + 60 分钟路程 + 宽限 30 = 11:30）把 W2 也判成
+    // No-show。当前 Assignment 变成 W2 的 withdrawn 行：状态与旧快照行
+    // 相同，只有按 id 核对才挡得住用旧快照提前取消。
+    const reopenedEnd = new Date("2026-12-09T14:00:00.000Z");
+    clock.set(new Date("2026-12-09T10:00:00.000Z"));
+    await repo.updateJob({
+      ...job,
+      status: "open",
+      reopenedAt: new Date("2026-12-09T09:30:00.000Z"),
+      timeWindow: { start: START, end: reopenedEnd },
+    });
+    await grantPlumberCredential(repo, "w2");
+    await marketplace.grab("w2", job.id);
+    clock.set(new Date("2026-12-09T11:30:00.000Z"));
+    await noShowRule({ repo, notifier: new FakeNotifier() })(clock.now());
+    const assignmentsAfterJudge = await repo.listAssignments();
+    const w2Row = assignmentsAfterJudge.find((a) => a.workerId === "w2");
+    expect(w2Row?.status).toBe("withdrawn");
+    expect(w2Row?.noShowAt?.getTime()).toBe(
+      new Date("2026-12-09T11:30:00.000Z").getTime(),
+    );
+    const ledgerBefore = await marketplace.getLedger();
+
+    // 规则此刻拿到的候选是旧快照（W2 的行按它自己的时限 11:30 + 2 小时
+    // = 13:30 才到期）：不许按旧行 A1 提前把整单取消。
+    const spy = vi
+      .spyOn(repo, "listUnresolvedNoShows")
+      .mockImplementationOnce(async () => staleCandidates);
+    await rule(clock.now());
+    expect(spy).toHaveBeenCalledTimes(1);
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+
+    // 到 W2 自己的时限（2 小时先到：13:30 < 延长后的窗口结束 14:00）才取消。
+    clock.set(new Date("2026-12-09T13:30:00.000Z"));
+    await rule(clock.now());
+    expect((await marketplace.getJob(job.id))?.status).toBe("cancelled");
+    const entries = await marketplace.getLedger();
+    expect(
+      entries.filter((e) => e.memo === "Refund Secured Amount"),
+    ).toHaveLength(1);
+    expect(
+      entries.filter((e) => e.memo === "Refund Service Fee"),
+    ).toHaveLength(1);
+  });
+
+  it("重复推进只取消一次：第二轮不再追加分录", async () => {
+    const { clock, marketplace, job, rule } =
+      await noShowJudged(JUDGED_TWO_HOURS_FIRST);
+
+    clock.set(DEADLINE_TWO_HOURS_FIRST);
+    await rule(clock.now());
+    // 第一轮确实取消了、两笔退款都写出来了（否则下面的「不追加」空过）。
+    const ledgerAfterFirst = await marketplace.getLedger();
+    expect(
+      ledgerAfterFirst.filter((e) => e.memo === "Refund Secured Amount"),
+    ).toHaveLength(1);
+    expect(
+      ledgerAfterFirst.filter((e) => e.memo === "Refund Service Fee"),
+    ).toHaveLength(1);
+
+    clock.advance(3_600_000);
+    await rule(clock.now());
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("cancelled");
+    expect(await marketplace.getLedger()).toEqual(ledgerAfterFirst);
+  });
+
+  it("与 Requester 手动取消并发（Promise.all）：只取消一次，两笔退款各 1 条，无告警", async () => {
+    const { clock, marketplace, job, rule } =
+      await noShowJudged(JUDGED_TWO_HOURS_FIRST);
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+    clock.set(DEADLINE_TWO_HOURS_FIRST);
+
+    const [ruleDone, manual] = await Promise.all([
+      capture(rule(clock.now())),
+      capture(marketplace.cancelJob("r1", job.id)),
+    ]);
+    // 规则内部兜 concurrent state change，不该整轮失败。
+    expect(ruleDone.ok).toBe(true);
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("cancelled");
+    // 恰好一方成功；无论谁赢，退款分录只写一次（各 1 条）。
+    if (!manual.ok) {
+      expect(
+        manual.error instanceof Error &&
+          /concurrent state change/.test(manual.error.message),
+      ).toBe(true);
+    }
+    const entries = await marketplace.getLedger();
+    expect(
+      entries.filter((e) => e.memo === "Refund Secured Amount"),
+    ).toHaveLength(1);
+    expect(
+      entries.filter((e) => e.memo === "Refund Service Fee"),
+    ).toHaveLength(1);
+    expect(opsAlertLines(alert)).toEqual([]);
+  });
+
+  it("输给手动取消（核对通过后、写库前被手动取消抢先）：静默跳过，账本只有手动取消那一套，无告警", async () => {
+    // Promise.all 那条在 InMemory 下总是规则先写成，走不到这条分支；这里
+    // 在规则核对当前 Assignment 之后、cancelNoShowJob 写库之前确定性地插
+    // 进一次手动取消：规则手上仍是旧的 withdrawn 行、能通过核对，随后
+    // cancelNoShowJob 条件不满足抛 concurrent state change。
+    const { clock, repo, marketplace, job, rule } =
+      await noShowJudged(JUDGED_TWO_HOURS_FIRST);
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+    const realListAssignments = repo.listAssignments.bind(repo);
+    let ledgerAfterManual: Awaited<ReturnType<typeof marketplace.getLedger>> | undefined;
+    vi.spyOn(repo, "listAssignments").mockImplementationOnce(async () => {
+      const snapshot = await realListAssignments();
+      await marketplace.cancelJob("r1", job.id);
+      ledgerAfterManual = await marketplace.getLedger();
+      return snapshot;
+    });
+    clock.set(DEADLINE_TWO_HOURS_FIRST);
+
+    await expect(rule(clock.now())).resolves.toBeUndefined();
+
+    // 插桩确实生效、手动取消写了两笔退款（否则下面的整体比对可能空过）。
+    expect(ledgerAfterManual).toBeDefined();
+    expect(
+      ledgerAfterManual?.filter((e) => e.memo === "Refund Secured Amount"),
+    ).toHaveLength(1);
+    expect(
+      ledgerAfterManual?.filter((e) => e.memo === "Refund Service Fee"),
+    ).toHaveLength(1);
+    expect((await marketplace.getJob(job.id))?.status).toBe("cancelled");
+    // 规则一条分录没加：账本与手动取消后整体相同。
+    expect(await marketplace.getLedger()).toEqual(ledgerAfterManual);
+    expect(opsAlertLines(alert)).toEqual([]);
+  });
+
+  it("取消抛非并发错误：恰好一条告警（完整文案），规则不抛、Job 不动", async () => {
+    const { clock, repo, marketplace, job, rule } =
+      await noShowJudged(JUDGED_TWO_HOURS_FIRST);
+    const ledgerBefore = await marketplace.getLedger();
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(repo, "listLedgerEntries").mockRejectedValueOnce(
+      new Error("ledger down"),
+    );
+
+    clock.set(DEADLINE_TWO_HOURS_FIRST);
+    await expect(rule(clock.now())).resolves.toBeUndefined();
+
+    expect(opsAlertLines(alert)).toEqual([
+      `[ops-alert] no-show-auto-cancel-failed jobId=${job.id} error=Error`,
+    ]);
+    expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+  });
+});
