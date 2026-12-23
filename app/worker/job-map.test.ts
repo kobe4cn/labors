@@ -6,7 +6,14 @@
 import { describe, expect, it } from "vitest";
 
 import type { LatLng } from "../core/distance";
-import { emptyAndLong, nonStrings } from "../test/malicious-inputs";
+import {
+  controlChars,
+  emptyAndLong,
+  nonAsciiLookalikes,
+  nonStrings,
+  protocolAndAt,
+  slashBackslash,
+} from "../test/malicious-inputs";
 import {
   basemapStyleUrl,
   basemapTileUrl,
@@ -304,6 +311,36 @@ describe("withBasemapKey", () => {
     ).toBe(
       "https://basemaps.linz.govt.nz/v1/fonts/{fontstack}/{range}.pbf?api=k1",
     );
+  });
+
+  // key 只能补给 https://basemaps.linz.govt.nz：样式 JSON 里的地址不归我们管，
+  // 冒充 LINZ 的 host（后缀、userinfo、端口、查询串里带 host、近形字符）
+  // 一律不补 key，原样返回。
+  it.each<[string, string]>([
+    ["host 后缀拼接", "https://basemaps.linz.govt.nz.evil.example/t.pbf"],
+    ["userinfo 冒充", "https://basemaps.linz.govt.nz@evil.example/t.pbf"],
+    ["子域前缀", "https://evil.basemaps.linz.govt.nz.example/t.pbf"],
+    ["非默认端口", "https://basemaps.linz.govt.nz:8443/t.pbf"],
+    ["查询串里带 LINZ host", "https://evil.example/?u=https://basemaps.linz.govt.nz/"],
+    ["协议相对地址", "//basemaps.linz.govt.nz/t.pbf"],
+  ])("%s：不补 key", (_label, url) => {
+    expect(withBasemapKey(url, "k1")).toBe(url);
+  });
+
+  it.each(controlChars)("$label：不补 key、不抛错", ({ value }) => {
+    expect(withBasemapKey(value, "k1")).not.toContain("api=k1");
+  });
+  it.each(slashBackslash)("$label：不补 key、不抛错", ({ value }) => {
+    expect(withBasemapKey(value, "k1")).not.toContain("api=k1");
+  });
+  it.each(protocolAndAt)("$label：不补 key、不抛错", ({ value }) => {
+    expect(withBasemapKey(value, "k1")).not.toContain("api=k1");
+  });
+  it.each(nonAsciiLookalikes)("$label：不补 key、不抛错", ({ value }) => {
+    expect(withBasemapKey(value, "k1")).not.toContain("api=k1");
+  });
+  it.each(emptyAndLong)("$label：不补 key、不抛错", ({ value }) => {
+    expect(withBasemapKey(value, "k1")).not.toContain("api=k1");
   });
 });
 
