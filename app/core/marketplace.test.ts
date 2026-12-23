@@ -5857,6 +5857,8 @@ describe("reopenAfterNoShow：No-show 后重新放出（#2658）", () => {
     // 不按已延长后的 18:00 算——16:00 + 12h = 次日 04:00，多 1 分钟
     // 被拒且什么都不改。
     clock.set(new Date("2026-12-09T12:00:00.000Z"));
+    const jobBefore = await marketplace.getJob(job.id);
+    const ledgerBefore = await marketplace.getLedger();
     const tooLate = capture(
       marketplace.reopenAfterNoShow(
         "r1",
@@ -5867,11 +5869,14 @@ describe("reopenAfterNoShow：No-show 后重新放出（#2658）", () => {
     const tooLateOutcome = await tooLate;
     expect(tooLateOutcome.ok).toBe(false);
     if (!tooLateOutcome.ok) {
+      expect(tooLateOutcome.error).toBeInstanceOf(ReopenEndInvalidError);
       expect(tooLateOutcome.error).toHaveProperty("reason", "tooLate");
     }
     expect(
       (await marketplace.getJob(job.id))?.timeWindow.end.getTime(),
     ).toBe(new Date("2026-12-09T18:00:00.000Z").getTime());
+    expect(await marketplace.getJob(job.id)).toEqual(jobBefore);
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
 
     // 刚好等于上限成功：originalTimeWindowEnd 保持 16:00 不被覆盖。
     const reopened = await marketplace.reopenAfterNoShow(
