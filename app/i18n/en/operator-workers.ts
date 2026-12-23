@@ -53,4 +53,16 @@ export default {
   "operator.workers.detail.action.ban": "Ban",
   "operator.workers.detail.action.unban": "Unban",
   "operator.workers.detail.empty": "No ban history.",
+  // Read-only identity verification section (#2649, 15b/15): legal name and
+  // ID number arrive decrypted from the loader (ADR 0021, only Operator
+  // pages decrypt). The status and document type values reuse the existing
+  // identity.status.* / identity.documentType.* keys; the photo captions and
+  // alt texts reuse identity.review.*.
+  "operator.workers.detail.identity.title": "Identity verification",
+  "operator.workers.detail.identity.documentType": "Document type",
+  "operator.workers.detail.identity.expiresOn": "Expiry date",
+  "operator.workers.detail.identity.legalName": "Legal name on ID",
+  "operator.workers.detail.identity.idNumber": "ID number",
+  "operator.workers.detail.identity.idPhotoDeleted": "ID photo deleted",
+  "operator.workers.detail.identity.undecryptable": "Cannot be decrypted",
 };

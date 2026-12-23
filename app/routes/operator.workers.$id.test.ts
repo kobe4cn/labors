@@ -16,6 +16,10 @@ import {
 } from "../core/identity-verification-contract";
 import { serializeLangCookie } from "../i18n/lang.server";
 import { countingProxy } from "../test/counting-proxy";
+import {
+  DEV_BANK_ACCOUNT_ENCRYPTION_KEYS,
+  encryptSensitiveText,
+} from "../worker/bank-account-crypto.server";
 
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
@@ -74,10 +78,14 @@ beforeEach(() => {
   vi.setSystemTime(NOW);
   state.repo = new InMemoryRepository();
   state.identityStore = new InMemoryIdentityVerificationStore();
+  // 解密真密文用开发密钥（同 operator.identity.test.ts）；假密文的用例
+  // 走「无法解密」路径，不依赖这份配置。
+  vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", DEV_BANK_ACCOUNT_ENCRYPTION_KEYS);
 });
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllEnvs();
 });
 
 // 主链路 e2e 用 worker-1：这里不用它，历史都下在 worker-2 上。
@@ -224,6 +232,26 @@ type LoaderData = {
   workerName: string;
   avatarSrc: string | null;
   rows: HistoryRow[];
+  identity: {
+    status: "none" | "pending" | "verified" | "rejected" | "expired";
+    pendingResubmission: boolean;
+    details: null | {
+      documentType: "nz_driver_licence" | "passport";
+      expiresOn: string;
+      idPhotoDeleted: boolean;
+      idPhotoSrc: string | null;
+      selfieSrc: string | null;
+      legalName:
+        | { kind: "text"; value: string }
+        | { kind: "undecryptable" }
+        | null;
+      idNumber:
+        | { kind: "text"; value: string }
+        | { kind: "undecryptable" }
+        | null;
+    };
+    hold: { reason: string; operatorName: string; atLabel: string } | null;
+  };
 };
 
 // 最近一次 loadDetail 拿到的整份 loader 返回值：手机号断言要覆盖整份
@@ -583,5 +611,392 @@ describe("/operator/workers/:id loader：Worker 头像（#2522）", () => {
 
     expect(data.workerName).toBe("Worker 2");
     expect(data.avatarSrc).toBeNull();
+  });
+});
+
+// ---- 身份核验区块（#2649，15b/15）----------------------------------------
+
+const DETAIL_ID_PHOTO_REF = "0f8fad5b-d9cb-469f-a165-70867728950e";
+const DETAIL_SELFIE_REF = "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b";
+
+/** WORKER_ID 一条已通过的核验记录：真密文（解得开），可选置证件照已删。 */
+async function seedVerifiedIdentity(options?: {
+  expiresOn?: string;
+  idPhotoDeleted?: boolean;
+  legalName?: string;
+  idNumber?: string;
+}): Promise<void> {
+  const store = state.identityStore!;
+  const submitted = await store.submit({
+    id: "iv-detail-1",
+    workerId: WORKER_ID,
+    documentType: "passport",
+    expiresOn: options?.expiresOn ?? "2030-01-01",
+    idPhotoRef: DETAIL_ID_PHOTO_REF,
+    selfieRef: DETAIL_SELFIE_REF,
+    submittedAt: new Date("2026-12-01T00:00:00Z"),
+  });
+  if (!submitted.ok) throw new Error("seedVerifiedIdentity: submit failed");
+  const reviewed = await store.review("iv-detail-1", {
+    verified: true,
+    reviewerId: "operator-a",
+    at: new Date("2026-12-02T00:00:00Z"),
+    legalNameEnc: encryptSensitiveText(
+      "legalName",
+      WORKER_ID,
+      options?.legalName ?? "Serena Worker",
+    ),
+    idNumberEnc: encryptSensitiveText(
+      "idNumber",
+      WORKER_ID,
+      options?.idNumber ?? "E1234567",
+    ),
+  });
+  if (!reviewed.ok) throw new Error("seedVerifiedIdentity: review failed");
+  if (options?.idPhotoDeleted === true) {
+    await store.markIdPhotoDeleted("iv-detail-1", new Date("2026-12-03T00:00:00Z"));
+  }
+}
+
+/** WORKER_ID 再提交一条 pending（重新提交场景，没有密文）。 */
+async function seedPendingIdentity(
+  documentType: "nz_driver_licence" | "passport" = "nz_driver_licence",
+): Promise<void> {
+  const submitted = await state.identityStore!.submit({
+    id: "iv-detail-2",
+    workerId: WORKER_ID,
+    documentType,
+    expiresOn: "2031-06-30",
+    idPhotoRef: "2f8fad5b-d9cb-469f-a165-70867728950e",
+    selfieRef: "7f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b",
+    submittedAt: new Date("2026-12-10T00:00:00Z"),
+  });
+  if (!submitted.ok) throw new Error("seedPendingIdentity: submit failed");
+}
+
+/** 一条用假密文（形状对、解不开，同种子数据）通过审核的核验记录。 */
+async function seedVerifiedIdentityWithFakeCiphertext(): Promise<void> {
+  const store = state.identityStore!;
+  const submitted = await store.submit({
+    id: "iv-detail-fake",
+    workerId: WORKER_ID,
+    documentType: "passport",
+    expiresOn: "2030-01-01",
+    idPhotoRef: DETAIL_ID_PHOTO_REF,
+    selfieRef: DETAIL_SELFIE_REF,
+    submittedAt: new Date("2026-12-01T00:00:00Z"),
+  });
+  if (!submitted.ok) throw new Error("seedVerifiedIdentityWithFakeCiphertext: submit failed");
+  const reviewed = await store.review("iv-detail-fake", {
+    verified: true,
+    reviewerId: "operator-a",
+    at: new Date("2026-12-02T00:00:00Z"),
+    legalNameEnc: LEGAL_NAME_ENC,
+    idNumberEnc: ID_NUMBER_ENC,
+  });
+  if (!reviewed.ok) {
+    throw new Error("seedVerifiedIdentityWithFakeCiphertext: review failed");
+  }
+}
+
+describe("/operator/workers/:id loader：身份核验区块", () => {
+  it.each(["general", "finance"] as const)(
+    "%s Operator：已通过的 Worker 下发状态、证件类型、有效期、解密后的法定姓名与证件号码",
+    async (permission) => {
+      await seedWorkers(state.repo!);
+      await seedVerifiedIdentity();
+
+      const data = await loadDetail(permission);
+
+      expect(data.identity.status).toBe("verified");
+      expect(data.identity.pendingResubmission).toBe(false);
+      expect(data.identity.details).toEqual({
+        documentType: "passport",
+        expiresOn: "2030-01-01",
+        idPhotoDeleted: false,
+        idPhotoSrc: `/photos/${DETAIL_ID_PHOTO_REF}`,
+        selfieSrc: `/photos/${DETAIL_SELFIE_REF}`,
+        legalName: { kind: "text", value: "Serena Worker" },
+        idNumber: { kind: "text", value: "E1234567" },
+      });
+    },
+  );
+
+  it("从未提交核验的 Worker：状态「未提交」，没有详情与标记，不报错", async () => {
+    await seedWorkers(state.repo!);
+
+    const data = await loadDetail("general");
+
+    expect(data.identity.status).toBe("none");
+    expect(data.identity.details).toBeNull();
+    expect(data.identity.hold).toBeNull();
+  });
+
+  it("只有待审核记录：状态待审核，有证件详情但没有法定姓名 / 证件号码行", async () => {
+    await seedWorkers(state.repo!);
+    await seedPendingIdentity();
+
+    const data = await loadDetail("general");
+
+    expect(data.identity.status).toBe("pending");
+    expect(data.identity.details!.documentType).toBe("nz_driver_licence");
+    expect(data.identity.details!.expiresOn).toBe("2031-06-30");
+    expect(data.identity.details!.legalName).toBeNull();
+    expect(data.identity.details!.idNumber).toBeNull();
+    expect(data.identity.details!.idPhotoSrc).not.toBeNull();
+    expect(data.identity.details!.selfieSrc).not.toBeNull();
+  });
+
+  it("已通过后重新提交待审核：状态仍是通过并带待复审，详情取最新一条，法定姓名取通过的记录", async () => {
+    await seedWorkers(state.repo!);
+    await seedVerifiedIdentity();
+    await seedPendingIdentity();
+
+    const data = await loadDetail("general");
+
+    expect(data.identity.status).toBe("verified");
+    expect(data.identity.pendingResubmission).toBe(true);
+    expect(data.identity.details!.documentType).toBe("nz_driver_licence");
+    expect(data.identity.details!.expiresOn).toBe("2031-06-30");
+    expect(data.identity.details!.legalName).toEqual({
+      kind: "text",
+      value: "Serena Worker",
+    });
+    expect(data.identity.details!.idNumber).toEqual({
+      kind: "text",
+      value: "E1234567",
+    });
+  });
+
+  it("已过期：状态已过期，法定姓名与证件号码仍能解密（核验记录保留）", async () => {
+    await seedWorkers(state.repo!);
+    await seedVerifiedIdentity({ expiresOn: "2026-12-01" });
+
+    const data = await loadDetail("general");
+
+    expect(data.identity.status).toBe("expired");
+    expect(data.identity.details!.legalName).toEqual({
+      kind: "text",
+      value: "Serena Worker",
+    });
+  });
+
+  it("证件照已删除：不下发证件照 src（渲染「已删除」），自拍照常下发", async () => {
+    await seedWorkers(state.repo!);
+    await seedVerifiedIdentity({ idPhotoDeleted: true });
+
+    const data = await loadDetail("general");
+
+    expect(data.identity.details!.idPhotoDeleted).toBe(true);
+    expect(data.identity.details!.idPhotoSrc).toBeNull();
+    expect(data.identity.details!.selfieSrc).toBe(`/photos/${DETAIL_SELFIE_REF}`);
+  });
+
+  it("假密文解不开：两项都是 undecryptable，console 各级别一次都不调，密文与 Enc 键不下发", async () => {
+    await seedWorkers(state.repo!);
+    await seedVerifiedIdentityWithFakeCiphertext();
+    const consoleSpies = (
+      ["log", "info", "warn", "error", "debug"] as const
+    ).map((level) => vi.spyOn(console, level).mockImplementation(() => {}));
+
+    const data = await loadDetail("general");
+
+    expect(data.identity.status).toBe("verified");
+    expect(data.identity.details!.legalName).toEqual({ kind: "undecryptable" });
+    expect(data.identity.details!.idNumber).toEqual({ kind: "undecryptable" });
+    for (const spy of consoleSpies) {
+      expect(spy).not.toHaveBeenCalled();
+    }
+    for (const spy of consoleSpies) {
+      spy.mockRestore();
+    }
+    // 下发数据里没有密文键，也没有密文串（v<版本>:<iv>:<tag>:<data>）。
+    const serialized = JSON.stringify(lastLoaderData);
+    expect(serialized).not.toContain("legalNameEnc");
+    expect(serialized).not.toContain("idNumberEnc");
+    expect(serialized).not.toMatch(/v\d+:/);
+  });
+
+  it("真密文的用例同样不带 Enc 键、不含密文串", async () => {
+    await seedWorkers(state.repo!);
+    await seedVerifiedIdentity();
+
+    await loadDetail("general");
+
+    const serialized = JSON.stringify(lastLoaderData);
+    expect(serialized).not.toContain("Enc");
+    expect(serialized).not.toMatch(/v\d+:/);
+  });
+
+  it("有「调查中」标记：下发原因、操作人姓名与拼好的时间；没有标记时为 null", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    await seedOperators(state.repo!);
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const before = (await route.loader(
+      loaderArgs({ Cookie: cookie }),
+    )) as LoaderData;
+    expect(before.identity.hold).toBeNull();
+
+    await state.identityStore!.setRetentionHold(WORKER_ID, {
+      reason: "Dispute under investigation",
+      by: "operator-a",
+      at: new Date("2026-12-09T05:00:00Z"),
+    });
+
+    const after = (await route.loader(
+      loaderArgs({ Cookie: cookie }),
+    )) as LoaderData;
+    expect(after.identity.hold).toEqual({
+      reason: "Dispute under investigation",
+      operatorName: "Alice Ops",
+      atLabel: "9 Dec 2026, 6:00 pm",
+    });
+  });
+});
+
+describe("/operator/workers/:id loader：身份核验查库次数固定", () => {
+  it("四个核验方法各 1 次、getUsersByIds 仍 1 次；记录加多、有无 hold 都不变", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    await seedVerifiedIdentity();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    // 造数的调用不计入：跑 loader 之前换上 proxy，跑完断言调用表。
+    const countedRepo = countingProxy(state.repo!);
+    state.repo = countedRepo.proxy;
+    const countedStore = countingProxy(state.identityStore!);
+    state.identityStore = countedStore.proxy;
+
+    await route.loader(loaderArgs({ Cookie: cookie }));
+
+    expect(countedStore.calls.latestFor).toBe(1);
+    expect(countedStore.calls.latestVerifiedFor).toBe(1);
+    expect(countedStore.calls.retentionHoldFor).toBe(1);
+    expect(countedStore.calls.undeletedIdPhotosFor).toBe(1);
+    // 头像照旧走 currentAvatarRef，也是固定 1 次。
+    expect(countedStore.calls.currentAvatarRef).toBe(1);
+    expect(countedRepo.calls.getUsersByIds).toBe(1);
+
+    // 记录从 1 条加到 3 条（pending 审成 verified、再提交一条 pending），
+    // 并设置「调查中」标记：次数不变。
+    await seedPendingIdentity();
+    const reviewed = await state.identityStore!.review("iv-detail-2", {
+      verified: true,
+      reviewerId: "operator-a",
+      at: new Date("2026-12-10T01:00:00Z"),
+      legalNameEnc: encryptSensitiveText("legalName", WORKER_ID, "Serena Worker"),
+      idNumberEnc: encryptSensitiveText("idNumber", WORKER_ID, "E1234567"),
+    });
+    if (!reviewed.ok) throw new Error("review failed");
+    await seedPendingIdentity();
+    await state.identityStore!.setRetentionHold(WORKER_ID, {
+      reason: "Dispute under investigation",
+      by: "operator-a",
+      at: new Date("2026-12-10T02:00:00Z"),
+    });
+    countedStore.reset();
+    countedRepo.reset();
+
+    await route.loader(loaderArgs({ Cookie: cookie }));
+
+    expect(countedStore.calls.latestFor).toBe(1);
+    expect(countedStore.calls.latestVerifiedFor).toBe(1);
+    expect(countedStore.calls.retentionHoldFor).toBe(1);
+    expect(countedStore.calls.undeletedIdPhotosFor).toBe(1);
+    expect(countedStore.calls.currentAvatarRef).toBe(1);
+    expect(countedRepo.calls.getUsersByIds).toBe(1);
+
+    // 清掉标记（回到无 hold）：次数同样不变。
+    await state.identityStore!.clearRetentionHold(WORKER_ID);
+    countedStore.reset();
+    countedRepo.reset();
+
+    await route.loader(loaderArgs({ Cookie: cookie }));
+
+    expect(countedStore.calls.retentionHoldFor).toBe(1);
+    expect(countedRepo.calls.getUsersByIds).toBe(1);
+  });
+});
+
+// 权限列脏值：本页不传 permission，任何 Operator 都放行（按最小权限
+// general 处理，ADR 0006）。createUser 的 fail-closed 校验造不进脏值，
+// 绕过它——登录后让 getUser 返回脏值（模拟库里已有的脏数据），写法照
+// operator.identity.test.ts。
+describe("/operator/workers/:id loader：权限列脏值", () => {
+  it.each(
+    [
+      ["\"Finance\"（大小写不对）", "Finance"],
+      ["\" finance \"（带空白）", " finance "],
+      ["\"admin\"（非法值）", "admin"],
+      ["null（空值）", null],
+    ].flatMap(([label, permission]) =>
+      [
+        `http://x/operator/workers/${WORKER_ID}`,
+        `http://x/operator/workers/${WORKER_ID}.data`,
+      ].map((url) => [label, url, permission] as const),
+    ),
+  )("权限列为 %s 的 Operator 请求 %s：放行", async (_label, url, permission) => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    const cookie = await loginOperator(commitLogin);
+    const repo = state.repo!;
+    const getUser = repo.getUser.bind(repo);
+    vi.spyOn(repo, "getUser").mockImplementation(async (id) => {
+      const user = await getUser(id);
+      return user === undefined
+        ? user
+        : { ...user, operatorPermission: permission as never };
+    });
+
+    const data = (await route.loader(
+      loaderArgs({ Cookie: cookie }, WORKER_ID, url),
+    )) as LoaderData;
+
+    expect(data.workerName).toBe("Worker 2");
+    expect(data.identity.status).toBe("none");
+  });
+});
+
+// 法定姓名与证件号码只在 Worker 详情页下发（ADR 0021）：列表页与审核
+// 队列页的 loader 结果都不含明文。
+describe("身份核验隐私：明文只在 /operator/workers/:id 下发", () => {
+  it("/operator/workers 列表与 /operator/identity 队列的 loader 结果不含明文法定姓名与证件号码", async () => {
+    await seedWorkers(state.repo!);
+    await seedVerifiedIdentity();
+
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+    // 详情页能解出明文（前置：同一份记录、同一把密钥）。
+    const detail = await route.loader(loaderArgs({ Cookie: cookie }));
+    expect(
+      (detail as LoaderData).identity.details!.legalName,
+    ).toEqual({ kind: "text", value: "Serena Worker" });
+
+    vi.resetModules();
+    const listRoute = await import("./operator.workers");
+    const identityRoute = await import("./operator.identity");
+    const listData = await listRoute.loader({
+      request: new Request("http://x/operator/workers", {
+        headers: { Cookie: cookie },
+      }),
+      context: {},
+      params: {},
+    } as Parameters<typeof listRoute.loader>[0]);
+    const identityData = await identityRoute.loader({
+      request: new Request("http://x/operator/identity", {
+        headers: { Cookie: cookie },
+      }),
+      context: {},
+      params: {},
+    } as Parameters<typeof identityRoute.loader>[0]);
+
+    const serialized = JSON.stringify([listData, identityData]);
+    // 先断言目标存在（列表确实含这个 Worker），否定断言才不会空过。
+    expect(serialized).toContain("worker-2");
+    expect(serialized).not.toContain("Serena Worker");
+    expect(serialized).not.toContain("E1234567");
+    expect(serialized).not.toContain("Enc");
   });
 });

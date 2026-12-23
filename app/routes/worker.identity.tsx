@@ -17,7 +17,6 @@ import { requireRole } from "../auth/session.server";
 import {
   identityStatusFromLatest,
   type IdentityDocumentType,
-  type IdentityStatusSummary,
 } from "../core/identity-verification";
 import { getServerIdentityVerificationStore } from "../core/marketplace.server";
 import { readFormData } from "../form.server";
@@ -29,10 +28,9 @@ import { getServerPhotoStore } from "../photos/photo-store.server";
 import { Button } from "../ui/button";
 import { Card, CardHeader, CardTitle } from "../ui/card";
 import { Field, Input, Select } from "../ui/field";
+import { IDENTITY_STATUS_TONE, identityStatusKeys } from "../ui/identity-status";
 import { PageHeader } from "../ui/page-header";
 import { parseIdentityForm, type IdentityFormErrors } from "../worker/identity-form";
-
-type IdentityPageStatus = IdentityStatusSummary["status"];
 
 export async function loader({ request }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
@@ -133,29 +131,6 @@ export function meta({ loaderData }: Route.MetaArgs) {
   return [{ title: t(loaderData?.lang ?? "en", "identity.metaTitle") }];
 }
 
-/** 状态的展示色调（语义 token）：颜色只是辅助，文字本身已可区分。 */
-const STATUS_TONE: Record<IdentityPageStatus, string> = {
-  none: "bg-muted text-muted-foreground",
-  pending: "bg-info-soft text-info",
-  verified: "bg-success-soft text-success",
-  rejected: "bg-destructive-soft text-destructive",
-  expired: "bg-destructive-soft text-destructive",
-};
-
-/** 状态文案与说明的 key：已通过且有新提交待审核单独一组。 */
-function statusKeys(status: IdentityPageStatus, pendingResubmission: boolean) {
-  if (status === "verified" && pendingResubmission) {
-    return {
-      label: "identity.status.verifiedPendingResubmission",
-      help: "identity.status.verifiedPendingResubmissionHelp",
-    } as const;
-  }
-  return {
-    label: `identity.status.${status}`,
-    help: `identity.status.${status}Help`,
-  } as const;
-}
-
 const DOCUMENT_TYPE_KEY: Record<IdentityDocumentType, `identity.documentType.${IdentityDocumentType}`> = {
   nz_driver_licence: "identity.documentType.nz_driver_licence",
   passport: "identity.documentType.passport",
@@ -168,7 +143,7 @@ export default function WorkerIdentityPage() {
   const navigation = useNavigation();
   const submitting =
     navigation.state === "submitting" && navigation.formMethod === "POST";
-  const keys = statusKeys(status, pendingResubmission);
+  const keys = identityStatusKeys(status, pendingResubmission);
   // action 失败只回错误码（不带提交值），映射到字段下或表单级的文案。
   const errors: IdentityFormErrors = actionData?.errors ?? {};
   const errorText = (code: IdentityFormErrors[keyof IdentityFormErrors]) =>
@@ -186,7 +161,7 @@ export default function WorkerIdentityPage() {
           {/* 状态用色调 + 文字区分（MASTER.md 第 8 节）；测试按 testid 定位。 */}
           <span
             data-testid="identity-status"
-            className={`${STATUS_TONE[status]} inline-flex items-center rounded-full px-2.5 py-1 text-[13px] font-semibold`}
+            className={`${IDENTITY_STATUS_TONE[status]} inline-flex items-center rounded-full px-2.5 py-1 text-[13px] font-semibold`}
           >
             {t(lang, keys.label)}
           </span>

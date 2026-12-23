@@ -51,6 +51,17 @@ const zhCN: Record<keyof typeof enOperatorWorkers, string> = {
   "operator.workers.detail.action.ban": "下 Ban",
   "operator.workers.detail.action.unban": "解除",
   "operator.workers.detail.empty": "无历史。",
+  // 只读身份核验区块（#2649，15b/15）：法定姓名与证件号码已在 loader 解密
+  //（ADR 0021，只在 Operator 页解密）。状态与证件类型的取值文案复用现有
+  // identity.status.* / identity.documentType.*；照片的标签与替代文本复用
+  // identity.review.*。
+  "operator.workers.detail.identity.title": "身份核验",
+  "operator.workers.detail.identity.documentType": "证件类型",
+  "operator.workers.detail.identity.expiresOn": "有效期",
+  "operator.workers.detail.identity.legalName": "法定姓名",
+  "operator.workers.detail.identity.idNumber": "证件号码",
+  "operator.workers.detail.identity.idPhotoDeleted": "证件照已删除",
+  "operator.workers.detail.identity.undecryptable": "无法解密",
 };
 
 export default zhCN;
