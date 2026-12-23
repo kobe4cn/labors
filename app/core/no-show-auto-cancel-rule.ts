@@ -24,7 +24,9 @@ import type { Assignment, Job, Repository } from "./ports";
  * Assignment——id 不是候选行（重新放出后又被别的 Worker Grab）或状态
  * 不是 withdrawn 的跳过。cancelJob 不拿 advance 锁，重新读取只缩小
  * 「手动取消 / 再 Grab 抢先」的窗口；「读后、写前被重新放出又被 Grab」
- * 的根治在 #2557（重新放出命令）。核对通过后 cancelNoShowJob 内部再按
+ * 的空隙由仓储条件兜住（#2657：同一 Job 上有 seq 更大且未放弃的
+ * Assignment 就拒绝写，cancelNoShowJob 报 concurrent state change，
+ * 规则静默跳过）。核对通过后 cancelNoShowJob 内部再按
  * preconditionOf("withdrawn") 条件更新（状态与分录同一事务），与手动
  * 取消并发时只有一方成功：输的一方报 concurrent state change，静默
  * 跳过，分录只写一次（ABA，重复推进同样只取消一次）。
