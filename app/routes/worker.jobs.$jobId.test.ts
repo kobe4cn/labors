@@ -947,6 +947,46 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
     expect(result.taken).toBe(false);
   });
 
+  // #2659：只有 Job 重新放出（回 open）后才不给 No-show 行入口。Job 仍是
+  // grabbed（刚判 No-show、尚未重新放出）时，没有别人抢这单，原 Worker
+  // 照旧看到「查看我的工单」（No-show 申诉入口 #2671 在 Assignment 页），
+  // 不能落进「已被抢走」。
+  it("worker-1 的本单 Assignment 已判 No-show、Job 仍是 grabbed：myAssignmentId 照旧是本单 id", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    const job = await seedOpenJob(repo);
+    const claimed = await repo.claimJob(
+      job.id,
+      "worker-1",
+      new Date("2027-01-10T09:00:00Z"),
+    );
+    if (claimed === undefined) {
+      throw new Error(`claimJob(${job.id}, worker-1) 意外返回 undefined`);
+    }
+    // 照 No-show 规则（no-show-rule.ts）的写法只改 Assignment，Job 保持
+    // grabbed（transitionAssignmentAndJobWithEntries 的目标状态不允许 grabbed）。
+    const moved = await repo.transitionAssignment(
+      {
+        ...claimed,
+        status: "withdrawn",
+        noShowAt: new Date("2027-01-10T10:00:00Z"),
+      },
+      preconditionOf("grabbed", claimed),
+    );
+    if (moved === undefined) {
+      throw new Error("把 Assignment 改成 withdrawn + noShowAt 的条件更新意外失败");
+    }
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await detail.loader(
+      detailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { myAssignmentId: string | null };
+
+    expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+    expect(result.myAssignmentId).toBe(claimed.id);
+  });
+
   // #707：上面 #510 的防泄露回归只测「未 Grab」。本单 Worker 抢下之后
   // 地址放开，但 Requester 电话任何时候都不下发（#577）；#706 的运营侧
   // 查询也不能把电话带进 Worker 详情。电话比对完整 E.164：worker-1 自己

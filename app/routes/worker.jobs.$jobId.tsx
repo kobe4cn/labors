@@ -133,15 +133,18 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   //（多实例约束）；assignment 是 withdrawn / accepted 时仍属这个 Worker，
   // 照样给入口，由详情页自己处理。Abandonment（abandonedAt 有值）除外：
   // getAssignmentForJob 跳过被放弃的记录，原 Worker 放弃后不再有入口。
-  // 已判 No-show 的行也不给入口（#2659）：Job 重新放出后，这名 Worker
-  // 该看到的是抢单被拒的提示（点 Grab → 409 noShowOnThisJob，按钮保持
-  // 可用，与 priceChanged 同一形态），不是一个指向已退出行的入口——
-  // 入口在，Grab 表单就渲染不出来，提示永远到不了他眼前。
+  // 已判 No-show 的行只在 Job 重新放出（回到 open）后不给入口（#2659）：
+  // 这时这名 Worker 该看到的是抢单被拒的提示（点 Grab → 409
+  // noShowOnThisJob，按钮保持可用，与 priceChanged 同一形态），不是一个
+  // 指向已退出行的入口——入口在，Grab 表单就渲染不出来，提示永远到不了
+  // 他眼前。Job 仍是 grabbed（刚判 No-show、尚未重新放出）或已取消时照旧
+  // 给入口：没有别人抢这单，不能显示「已被抢走」，No-show 申诉入口
+  //（#2671）也在 Assignment 页上。
   const assignment = await marketplace.getAssignmentForJob(job.id);
   const myAssignmentId =
     assignment !== undefined &&
     assignment.workerId === user.id &&
-    assignment.noShowAt === undefined
+    (assignment.noShowAt === undefined || job.status !== "open")
       ? assignment.id
       : null;
   // 不能 Grab 的原因事先评估（#746）：Job 仍 open 且查看者不是本单
