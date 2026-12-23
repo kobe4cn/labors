@@ -596,6 +596,11 @@ const FORBIDDEN_CELLS: Array<{
     call: (c) => c.canReopenAfterNoShow("job-1"),
   },
   {
+    command: "reopenOptionsAfterNoShow",
+    roles: ["worker", "operator"],
+    call: (c) => c.reopenOptionsAfterNoShow("job-1"),
+  },
+  {
     command: "hideJob",
     roles: ["worker", "operator"],
     call: (c) => c.hideJob("job-1"),
@@ -8422,6 +8427,70 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     expect(await b.canReopenAfterNoShow(job.id, { onBehalfOf: org.id })).toBe(
       false,
     );
+  });
+
+  // #2706：newEnd 经命令层透传给 Core；门槛查询与放出同口径、
+  // onBehalfOf 同解析。
+  it("以 Organization 名义延长重新放出（#2706）：reopenAfterNoShow 带 newEnd 透传、Job 按新结束时间放出；reopenOptionsAfterNoShow 个人身份 undefined、Member 带 onBehalfOf 返回 currentEnd / maxEnd / earliestEnd", async () => {
+    const { repo, marketplace, organizations, warrantyClaims } = setup();
+    const a = commandsFor(
+      USERS.requester,
+      marketplace,
+      organizations,
+      warrantyClaims,
+    );
+    const userB = await repo.createUser({
+      id: "requester-2",
+      phone: "+64210000011",
+      role: "requester",
+    });
+    const org = await a.registerOrganization({
+      name: "Acme Ltd",
+      nzbn: "1234567890123",
+    });
+    await a.addOrganizationMember(org.id, userB.phone);
+    const b = commandsFor(userB, marketplace, organizations, warrantyClaims);
+    await repo.setOrganizationStripeCustomer(org.id, "cus_test_org");
+    await repo.setOrganizationPaymentMethod(org.id, "pm_test_org", null);
+    const job = await a.publishJob({ ...publishInput(), onBehalfOf: org.id });
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const assignment = await marketplace.grab("worker-1", job.id);
+    activeClock.set(new Date("2026-12-09T08:30:00.000Z"));
+    await noShowRule({ repo, notifier: new FakeNotifier() })(
+      activeClock.now(),
+    );
+    // 判定后把时钟拨到 10:31：剩 89 分钟 < 宽限 30 + 路程 60，门槛
+    // 不满足；延长到 12:01（earliestEnd）就满足。上限是原结束 12:00
+    // + 12 小时 = 次日 00:00。
+    activeClock.set(new Date("2026-12-09T10:31:00.000Z"));
+
+    // B 以个人身份：不是这张 Job 的 Requester（requesterId 是 orgId），
+    // 门槛查询返回 undefined 且不抛错。
+    expect(await b.reopenOptionsAfterNoShow(job.id)).toBeUndefined();
+    expect(
+      await b.reopenOptionsAfterNoShow(job.id, { onBehalfOf: org.id }),
+    ).toEqual({
+      currentEnd: new Date("2026-12-09T12:00:00.000Z"),
+      maxEnd: new Date("2026-12-10T00:00:00.000Z"),
+      earliestEnd: new Date("2026-12-09T12:01:00.000Z"),
+    });
+
+    const reopened = await b.reopenAfterNoShow(
+      job.id,
+      { onBehalfOf: org.id },
+      new Date("2026-12-09T12:01:00.000Z"),
+    );
+    expect(reopened.status).toBe("open");
+    expect(reopened.timeWindow.end).toEqual(
+      new Date("2026-12-09T12:01:00.000Z"),
+    );
+    expect(reopened.originalTimeWindowEnd).toEqual(
+      new Date("2026-12-09T12:00:00.000Z"),
+    );
+    // 放出后门槛查询与放出同口径：Job 已不是 grabbed，返回 undefined。
+    expect(
+      await b.reopenOptionsAfterNoShow(job.id, { onBehalfOf: org.id }),
+    ).toBeUndefined();
   });
 
   it("以 Organization 名义隐藏支付失败的单（#1413）：Member B 带 onBehalfOf 能隐藏；个人身份被拒", async () => {

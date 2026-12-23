@@ -56,6 +56,7 @@ import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
 import {
   currentAssignmentForJob,
+  isReopenEndInvalidError,
   isTopUpAlreadyPaidError,
   isTopUpAlreadyPendingError,
 } from "../core/marketplace";
@@ -135,6 +136,11 @@ import {
 import { requesterDisputeView } from "../requester/dispute-status";
 import { originalAmountsFor } from "../requester/original-amounts";
 import { parseRejectForm } from "../requester/reject-form";
+import {
+  ceilToMinute,
+  parseReopenEnd,
+  toDateTimeLocalValue,
+} from "../requester/reopen-end-form";
 import { refundLineDisplay, type RefundLineDisplay } from "../requester/refund-status";
 import { loadRequesterJobAccess } from "../requester/job-access";
 import { parseClaimDescription } from "../requester/warranty-claim-form";
@@ -711,6 +717,20 @@ export async function loader({ request, params }: Route.LoaderArgs) {
         getServerOrganizations(),
       ).canReopenAfterNoShow(job.id, { onBehalfOf: access.onBehalfOf })
     : false;
+  // 延长重新放出（#2706）：门槛不满足但延长到 earliestEnd（now + 宽限
+  // + 60 分钟路程）就满足时，No-show 卡片给「延长到 X 之后即可重新
+  // 放出」提示与结束时间输入框；延长到上限（原结束时间 + 12 小时，
+  // #2533）也不够时只给「最多只能延长到 Y」提示。X 与上限都用 Core 的
+  // 时钟算（与 canReopen 同一套取数与权限判定），route 不另外用
+  // new Date() 判门槛；每个页面请求只多这一次固定查询。
+  const reopenOptions = cancelNoShow
+    ? await commandsFor(
+        user,
+        getServerMarketplace(),
+        getServerOrganizations(),
+      ).reopenOptionsAfterNoShow(job.id, { onBehalfOf: access.onBehalfOf })
+    : undefined;
+  const reopen = reopenCardData(reopenOptions, canReopen, lang);
   // Variation 展示数据（#602）：全部从 repo / ledger 现算，不留进程内
   // 状态（多实例部署）。只下发展示需要的字段；超时判定与 action 同源
   // 用 new Date()（生产时钟，见 marketplace.server.ts）。
@@ -1060,6 +1080,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // 卡片里才有「重新放出」按钮；false 时按钮不渲染，强行 POST 由
     // action 的 Core 门槛拒绝。
     canReopen,
+    // 延长重新放出（#2706）：门槛不满足时的提示文字与输入框（可以延长）
+    // 或「最多只能延长到 Y」提示（上限也不够）；门槛满足时 null。
+    reopen,
     cancelCheckedIn,
     // 确认块按这个阶段算的金额（#784 审查）：提交时带回，action 发现
     // 阶段已变（如打开页面后 Worker 才 Check-in）就 409 重读，不按旧
@@ -1179,6 +1202,62 @@ function editConflictData(
   intent: "changePrice" | "cancel" | "reopen" | "hide",
 ) {
   return data({ conflict: true, intent }, { status: 409 });
+}
+
+/** No-show 卡片的延长重新放出数据（#2706）：门槛满足时不下发（卡片
+ *  只给 #2660 的「重新放出」按钮，不再给输入框——#2706 的
+ *  sandcastle:decided 选 A）；可以延长时 kind extend，带「延长到 X
+ *  之后即可重新放出」提示文字与 datetime-local 输入框的 min / max /
+ *  默认值（Pacific/Auckland 本地墙钟串，服务端已取整到分钟）；延长到
+ *  上限也不够时 kind impossible，只有「最多只能延长到 Y」提示。文字
+ *  都在服务端按阅读者语言拼好，不下发 Date。 */
+type ReopenExtendCard =
+  | {
+      kind: "extend";
+      hint: string;
+      inputMin: string;
+      inputMax: string;
+      inputValue: string;
+    }
+  | { kind: "impossible"; text: string };
+
+/** 把 Core 的延长选项（#2706）拼成卡片数据：门槛已满足（canReopen）时
+ *  null——卡片只给 #2660 的按钮；earliestEnd 向上取整到分钟后还挤得进
+ *  上限（maxEnd）时给输入框（min 与默认值都是 X、max 是上限），否则按
+ *  「延长到上限也不够」处理：取整后已超出上限时，输入框里不再有合法值。 */
+function reopenCardData(
+  options: {
+    currentEnd: Date;
+    maxEnd: Date;
+    earliestEnd: Date;
+  } | undefined,
+  canReopen: boolean,
+  lang: Lang,
+): ReopenExtendCard | null {
+  if (options === undefined || canReopen) {
+    return null;
+  }
+  if (
+    ceilToMinute(options.earliestEnd).getTime() <=
+    options.maxEnd.getTime()
+  ) {
+    return {
+      kind: "extend",
+      hint: fillTemplate(t(lang, "requester.jobDetail.noShow.extendHint"), {
+        time: formatDateTime(options.earliestEnd, lang),
+      }),
+      inputMin: toDateTimeLocalValue(options.earliestEnd),
+      inputMax: toDateTimeLocalValue(options.maxEnd),
+      inputValue: toDateTimeLocalValue(options.earliestEnd),
+    };
+  }
+  return {
+    kind: "impossible",
+    text: fillTemplate(
+      t(lang, "requester.jobDetail.noShow.extendImpossible"),
+      { time: formatDateTime(options.maxEnd, lang) },
+    ),
+  };
 }
 
 /** 补付撞上状态变化的 409（#2294）：带机器码，页面显示对应的一行提示。 */
@@ -1509,10 +1588,31 @@ export async function action({ request, params }: Route.ActionArgs) {
     // ≥ 宽限 + 60 分钟路程）由 Core 在写之前判——按钮在门槛满足时才
     // 显示，差 1 分钟时强行 POST 在这里被拒。不动钱、没有金额确认块，
     // 不需要 #784 那样的页面过期核对。
+    // 延长目标 newEnd（#2706）：可选字段，没有时按 #2660 不延长。
+    // getAll 挡多值字段（重复键、非字符串含 File），parseReopenEnd
+    // 挡格式 / 控制字符 / 不存在的日期与夏令时跳过的时刻——非法一律
+    // 400，在调命令之前返回，Job、Assignment、账本都不动。
+    const newEndValues = form.getAll("newEnd");
+    let newEnd: Date | undefined = undefined;
+    if (newEndValues.length > 1 || (newEndValues.length === 1 && typeof newEndValues[0] !== "string")) {
+      return data({ error: "reopenEnd" as const }, { status: 400 });
+    }
+    if (newEndValues.length === 1) {
+      const parsed = parseReopenEnd(newEndValues[0]);
+      if (parsed === null) {
+        return data({ error: "reopenEnd" as const }, { status: 400 });
+      }
+      newEnd = parsed;
+    }
     try {
-      await commands.reopenAfterNoShow(job.id, { onBehalfOf });
+      await commands.reopenAfterNoShow(job.id, { onBehalfOf }, newEnd);
       return redirect(`/requester/jobs/${params.jobId}`);
     } catch (error) {
+      // 延长目标越界（早于当前结束时间、超原结束 + 12 小时上限，#2705
+      // 的 ReopenEndInvalidError）：400，Job 不动。
+      if (isReopenEndInvalidError(error)) {
+        return data({ error: "reopenEnd" as const }, { status: 400 });
+      }
       // Core 抛的都是普通 Error：门槛不足、已被自动取消、当前
       // Assignment 已变（并发再 Grab）都落到这里。重读后已不能重新
       // 放出才 409（写法同 cancel），其余错误原样抛出。
@@ -2214,6 +2314,7 @@ export default function RequesterJobDetailPage() {
     noShow,
     noShowCancelledAtText,
     canReopen,
+    reopen,
     cancelCheckedIn,
     cancelPhase,
     cancelCallOutFeeCents,
@@ -2475,6 +2576,13 @@ export default function RequesterJobDetailPage() {
     actionData !== undefined && "topUpError" in actionData
       ? actionData.topUpError
       : undefined;
+  // 延长重新放出的 400（#2706）：表单里的 newEnd 非法（格式、控制字
+  // 符、不存在的日期 / 夏令时跳过的时刻、越界）→ No-show 卡片的结束
+  // 时间输入框就近显示一条「结束时间无效」（Field 的 error）。
+  const reopenEndInvalid =
+    actionData !== undefined &&
+    "error" in actionData &&
+    actionData.error === "reopenEnd";
   let conflictText: string | undefined = undefined;
   if (actionData !== undefined && "conflict" in actionData) {
     if (!("intent" in actionData)) {
@@ -3017,6 +3125,57 @@ export default function RequesterJobDetailPage() {
                       {t(lang, "requester.jobDetail.noShow.reopen")}
                     </Button>
                   </Form>
+                )}
+                {/* 延长重新放出（#2706）：门槛不满足但延长到 X（now +
+                    宽限 + 60 分钟）就满足时，给提示、结束时间输入框
+                    （min / max / 默认值由 loader 按 Core 的延长选项算好，
+                    datetime-local 的 min / max 只是浏览器提示，越界以
+                    服务端 400 为准）和「延长并重新放出」按钮；延长到
+                    上限也不够时只给「最多只能延长到 Y」提示、没有输入
+                    框。门槛已满足时 reopen 为 null，不加输入框
+                    （#2706 的 sandcastle:decided 选 A）。 */}
+                {reopen?.kind === "extend" && (
+                  <Form method="post" action=".">
+                    <input type="hidden" name="intent" value="reopen" />
+                    <p className="text-sm text-muted-foreground">
+                      {reopen.hint}
+                    </p>
+                    <div className="mt-2">
+                      <Field
+                        label={t(
+                          lang,
+                          "requester.jobDetail.noShow.extendEndLabel",
+                        )}
+                        error={
+                          reopenEndInvalid
+                            ? t(
+                                lang,
+                                "requester.jobDetail.noShow.extendInvalid",
+                              )
+                            : undefined
+                        }
+                      >
+                        {(control) => (
+                          <Input
+                            type="datetime-local"
+                            name="newEnd"
+                            min={reopen.inputMin}
+                            max={reopen.inputMax}
+                            defaultValue={reopen.inputValue}
+                            {...control}
+                          />
+                        )}
+                      </Field>
+                    </div>
+                    <Button type="submit" variant="secondary" disabled={busy}>
+                      {t(lang, "requester.jobDetail.noShow.extendReopen")}
+                    </Button>
+                  </Form>
+                )}
+                {reopen?.kind === "impossible" && (
+                  <p className="text-sm text-muted-foreground">
+                    {reopen.text}
+                  </p>
                 )}
               </div>
             </>
