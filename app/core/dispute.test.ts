@@ -1205,7 +1205,7 @@ describe("Disputes 门面（createDisputes，#423）", () => {
       label: "误判不成立",
     },
   ] as const)(
-    "resolveNoShowAppeal $label：Worker 恰好一条 noShowAppealResolved(overturned: $overturned)，事件带 jobId、assignmentId（验收标准 1）",
+    "resolveNoShowAppeal $label：Worker 恰好一条 noShowAppealResolved(overturned: $overturned)、没有别的通知，也没有 disputeResolved（验收标准 1、2）",
     async ({ verdict, overturned }) => {
       const ctx = await noShowCtx();
       const { disputes, notifier, job, assignmentId } = ctx;
@@ -1216,16 +1216,19 @@ describe("Disputes 门面（createDisputes，#423）", () => {
 
       await disputes.resolveNoShowAppeal("operator-1", assignmentId, verdict);
 
-      const workerEvents = notifier.items.filter(
-        (n) => n.userId === "w1" && n.event.kind === "noShowAppealResolved",
-      );
-      expect(workerEvents).toHaveLength(1);
-      expect(workerEvents[0]?.event).toEqual({
-        kind: "noShowAppealResolved",
-        jobId: job.id,
-        assignmentId,
-        overturned,
-      });
+      expect(
+        notifier.items.filter((n) => n.userId === "w1").map((n) => n.event),
+      ).toEqual([
+        {
+          kind: "noShowAppealResolved",
+          jobId: job.id,
+          assignmentId,
+          overturned,
+        },
+      ]);
+      expect(
+        notifier.items.filter((n) => n.event.kind === "disputeResolved"),
+      ).toHaveLength(0);
     },
   );
 
