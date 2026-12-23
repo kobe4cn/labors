@@ -1509,6 +1509,10 @@ export interface Disputes {
   badFaithFlagEventsFor(requesterId: string): Promise<BadFaithFlagEvent[]>;
 }
 
+function errorNameOf(error: unknown): string {
+  return error instanceof Error ? error.name : typeof error;
+}
+
 /**
  * Dispute 门面的站内通知（#1781）：Requester 一侧按 ADR 0007 的
  * recipientsFor 展开（个人发本人、Organization 发发布 Member 或管理员），
@@ -1516,10 +1520,6 @@ export interface Disputes {
  * 发送骨架见 publishDisputeToEach：查收件人或 publish 失败都只记日志，
  * 不影响命令结果（confirmVerdict 此时已动账）。
  */
-function errorNameOf(error: unknown): string {
-  return error instanceof Error ? error.name : typeof error;
-}
-
 async function notifyDisputeEvent(
   notifier: Notifier | undefined,
   repo: DisputesDeps["repo"],
