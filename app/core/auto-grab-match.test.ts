@@ -9,6 +9,7 @@ import {
   autoGrabRuleMatches,
   type AutoGrabMatchContext,
 } from "./auto-grab-match";
+import { validateReopenEnd } from "./no-show-reopen-extension";
 import type { AutoGrabRule, Job, WorkerProfile } from "./ports";
 
 /**
@@ -335,6 +336,57 @@ describe("autoGrabRuleMatches: slot", () => {
       autoGrabRuleMatches(
         baseRule({ days: [0, 1, 2], startTime: "08:00", endTime: "22:00" }),
         baseJob({ timeWindow: OVERNIGHT_WINDOW }),
+        baseCtx(),
+      ),
+    ).toEqual({ ok: false, reason: "slot" });
+  });
+});
+
+describe("No-show 后延长、重新放出按新结束时间匹配（#2707）", () => {
+  // 判 No-show 的单原窗口是本地周一 09:00–11:00；Requester 延长结束
+  // 时间重新放出后，Auto-Grab 直接读新 timeWindow（不改业务代码）：
+  // 同日且两端落在规则时段内才符合。每个用例先断言这次延长本身合法
+  // （validateReopenEnd = ok，上限是原结束 + 12 小时），再断言匹配。
+  function reopenedJob(end: Date, originalEnd: Date = MON_WINDOW.end): Job {
+    return baseJob({
+      status: "open",
+      reopenedAt: new Date("2027-01-03T23:00:00.000Z"), // 本地周一 12:00
+      originalTimeWindowEnd: originalEnd,
+      timeWindow: { start: MON_WINDOW.start, end },
+    });
+  }
+
+  it("延长到本地 17:00：合法延长（原结束 11:00 + 6h），且结束正好 17:00 仍符合", () => {
+    const job = reopenedJob(new Date("2027-01-04T04:00:00.000Z")); // 本地 17:00
+    expect(validateReopenEnd(job, job.timeWindow.end)).toBe("ok");
+    expect(autoGrabRuleMatches(baseRule(), job, baseCtx())).toEqual({
+      ok: true,
+    });
+  });
+
+  it("延长到本地 17:01：合法延长，但晚于规则 endTime——slot", () => {
+    const job = reopenedJob(new Date("2027-01-04T04:01:00.000Z")); // 本地 17:01
+    expect(validateReopenEnd(job, job.timeWindow.end)).toBe("ok");
+    expect(autoGrabRuleMatches(baseRule(), job, baseCtx())).toEqual({
+      ok: false,
+      reason: "slot",
+    });
+  });
+
+  it("延长到本地次日 00:30：合法延长（原结束 14:00 + 10.5h，不超 +12h），但跨过新西兰本地日——slot", () => {
+    // 原结束取本地周一 14:00：上限到本地周二 02:00，延到周二 00:30 才是
+    // 一次合法延长（原结束 11:00 的上限是周一 23:00，延不到午夜之后）。
+    const job = reopenedJob(
+      new Date("2027-01-04T11:30:00.000Z"), // 本地周二 00:30
+      new Date("2027-01-04T01:00:00.000Z"), // 原结束：本地周一 14:00
+    );
+    expect(validateReopenEnd(job, job.timeWindow.end)).toBe("ok");
+    // days 与 endTime 都放行（周二在 days 里、00:30 早于 22:00），
+    // 只有「起止必须同一个本地日」这一条能把它判成 slot。
+    expect(
+      autoGrabRuleMatches(
+        baseRule({ days: [0, 1, 2], startTime: "08:00", endTime: "22:00" }),
+        job,
         baseCtx(),
       ),
     ).toEqual({ ok: false, reason: "slot" });
