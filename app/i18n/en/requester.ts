@@ -380,6 +380,16 @@ export default {
     "Job price (refunded)",
   "requester.jobDetail.cancelJob.noShowServiceFeeRefunded":
     "Service Fee (refunded)",
+  // No-show 卡片（#2603）：Worker 被判 No-show 且 Job 仍是 grabbed 时
+  // 显示。自动取消时限只做展示（判定后 2 小时与 Time Window 结束取较早
+  // 者，#2602 的 noShowAutoCancelAt）；真到期由调度进程取消（#2553）。
+  // 退款金额两行照 ADR 0004 分开展示，refundNote 写明取消即全退。
+  "requester.jobDetail.noShow.title": "Worker marked as No-show",
+  "requester.jobDetail.noShow.markedAt": "Marked at",
+  "requester.jobDetail.noShow.autoCancelAt": "Auto-cancel deadline",
+  "requester.jobDetail.noShow.refundNote":
+    "If you cancel, the full job price and Service Fee are refunded.",
+  "requester.jobDetail.noShow.cancelAndRefund": "Cancel and refund in full",
   // 发布时金额卡（#695 拆 4d-4）：Grab 前取消的单显示发布那一刻的价格。
   "requester.jobDetail.originalAmounts.title": "Amount at publish",
   // 取消后的退款金额区标题。

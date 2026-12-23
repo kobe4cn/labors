@@ -104,6 +104,32 @@ export class PostgresIdentityVerificationStore implements IdentityVerificationSt
     return rows[0] === undefined ? undefined : recordFromRow(rows[0]);
   }
 
+  async findById(id: string): Promise<IdentityVerification | undefined> {
+    if (!isPlausibleId(id)) return undefined;
+    const rows = await this.db
+      .select()
+      .from(schema.workerIdentityVerifications)
+      .where(eq(schema.workerIdentityVerifications.id, id))
+      .limit(1);
+    return rows[0] === undefined ? undefined : recordFromRow(rows[0]);
+  }
+
+  async latestVerifiedFor(workerId: string): Promise<IdentityVerification | undefined> {
+    if (!isPlausibleId(workerId)) return undefined;
+    const rows = await this.db
+      .select()
+      .from(schema.workerIdentityVerifications)
+      .where(
+        and(
+          eq(schema.workerIdentityVerifications.workerId, workerId),
+          eq(schema.workerIdentityVerifications.status, "verified"),
+        ),
+      )
+      .orderBy(desc(schema.workerIdentityVerifications.seq))
+      .limit(1);
+    return rows[0] === undefined ? undefined : recordFromRow(rows[0]);
+  }
+
   async listPending(): Promise<IdentityVerification[]> {
     const rows = await this.db
       .select()

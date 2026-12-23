@@ -186,8 +186,8 @@ export type ApproveIdentityVerificationResult =
 
 /**
  * Operator 通过一条待审核的身份核验：先校验整张表单（错误一起返回，记录
- * 保持 pending，不加密、不写库、不发通知），再从待审队列找出记录的
- * workerId（找不到——已审过或不存在——返回 not-pending），用 workerId
+ * 保持 pending，不加密、不写库、不发通知），再按 id 单查记录取
+ * workerId（找不到或已审过返回 not-pending），用 workerId
  * 加密姓名与证件号后调 store.review（verified: true，写入 Operator 填的
  * 有效期）。成功后 Worker 收到 identityVerificationReviewed（verified:
  * true）站内通知，payload 只带 verificationId 与 verified。
@@ -203,8 +203,9 @@ export async function approveIdentityVerification(
   if (!parsed.ok) {
     return { ok: false, error: "form-invalid", errors: parsed.errors };
   }
-  const pending = (await deps.store.listPending()).find((record) => record.id === id);
-  if (pending === undefined) {
+  // 按 id 单查（#2648）：不取整个待审核队列，查库量不随队列长度增长。
+  const pending = await deps.store.findById(id);
+  if (pending === undefined || pending.status !== "pending") {
     return { ok: false, error: "not-pending" };
   }
   const { workerId } = pending;

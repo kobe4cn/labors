@@ -700,35 +700,46 @@ export default function WorkerMePage() {
       <WorkerBanNotice lang={lang} ban={ban} />
       {/* 「我的 Credential」入口（#761）：有记录处于提醒期或（未续期的）
           过期时，链接旁出现标记，点进去处理；判定在 loader（布尔下发）。 */}
-      <div className="flex flex-wrap items-center gap-2">
-        <Link
-          to="/worker/credentials"
-          className="font-semibold text-primary hover:underline"
-        >
-          {t(lang, "worker.me.credentialsLink")}
-        </Link>
-        {attention && (
-          <span className="inline-flex items-center rounded-full bg-warning-soft px-2.5 py-1 text-[13px] font-semibold text-warning">
-            {t(lang, "worker.me.credentialsAttention")}
+      {/* #2645：入口区分两行——资质（含 attention 徽章）与 Auto-Grab 一行，
+          身份核验入口和它的状态文字独立成一行，状态归属一眼可见。 */}
+      <div className="flex flex-col gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <Link
+            to="/worker/credentials"
+            className="font-semibold text-primary hover:underline"
+          >
+            {t(lang, "worker.me.credentialsLink")}
+          </Link>
+          {attention && (
+            <span className="inline-flex items-center rounded-full bg-warning-soft px-2.5 py-1 text-[13px] font-semibold text-warning">
+              {t(lang, "worker.me.credentialsAttention")}
+            </span>
+          )}
+          {/* Auto-Grab Rule 入口（#1907）：条件在独立子页设置。 */}
+          <Link
+            to="/worker/me/auto-grab"
+            className="font-semibold text-primary hover:underline"
+          >
+            {t(lang, "worker.me.autoGrabLink")}
+          </Link>
+        </div>
+        {/* 身份核验入口（#2520）：链接旁显示当前状态，状态在 loader 推导。
+            #2645：链接和状态文字在 identity-entry 里成组、独立成行，不和
+            资质入口挤在同一行。 */}
+        <div data-testid="identity-entry" className="flex items-center gap-2">
+          <Link
+            to="/worker/identity"
+            className="font-semibold text-primary hover:underline"
+          >
+            {t(lang, "identity.me.entry")}
+          </Link>
+          <span
+            data-testid="identity-status"
+            className="text-sm text-muted-foreground"
+          >
+            {t(lang, identityStatusKey(identityStatus, identityPendingResubmission))}
           </span>
-        )}
-        {/* 身份核验入口（#2520）：链接旁显示当前状态，状态在 loader 推导。 */}
-        <Link
-          to="/worker/identity"
-          className="font-semibold text-primary hover:underline"
-        >
-          {t(lang, "identity.me.entry")}
-        </Link>
-        <span data-testid="identity-status" className="text-sm text-muted-foreground">
-          {t(lang, identityStatusKey(identityStatus, identityPendingResubmission))}
-        </span>
-        {/* Auto-Grab Rule 入口（#1907）：条件在独立子页设置。 */}
-        <Link
-          to="/worker/me/auto-grab"
-          className="font-semibold text-primary hover:underline"
-        >
-          {t(lang, "worker.me.autoGrabLink")}
-        </Link>
+        </div>
       </div>
       {/* Tier 卡片是只读展示，不进下面的表单（#489）；Reliability 卡片
           同样只读（#635）。 */}
