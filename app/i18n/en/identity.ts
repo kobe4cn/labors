@@ -74,6 +74,7 @@ export default {
   "identity.review.selfie": "Selfie",
   "identity.review.idPhotoAlt": "ID photo submitted by the Worker",
   "identity.review.selfieAlt": "Selfie submitted by the Worker",
+  "identity.review.viewOriginal": "View full size",
   "identity.review.expiresOn": "Expiry date",
   "identity.review.expiresOnHelp": "Correct it if it doesn't match the ID.",
   "identity.review.legalName": "Legal name on ID",
