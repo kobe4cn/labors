@@ -25,7 +25,7 @@ _Avoid_: 公司号、Company number、Business ID
 _Avoid_: Staff、Employee、Sub-account
 
 **Worker**:
-在平台上抢单并亲自完成 Job 的个人。抢单前须通过身份核验。
+在平台上抢单并亲自完成 Job 的个人。抢单前须通过身份核验和工作权利核验。
 _Avoid_: Labor、工人、师傅、Provider、Contractor
 
 **Operator**:
@@ -39,6 +39,10 @@ _Avoid_: Certificate、License（作为统称时）、Badge
 **Identity Verification**:
 平台对 Worker 本人身份的统一核验：Worker 提交有效证件照（新西兰驾照或护照）、本人自拍和证件有效期，Operator 人工比对两张照片后通过或驳回，通过时录入证件上的法定姓名和证件号码。它与 Credential 的区别：Credential 由 Job 按需要求，证明资质；身份核验是所有抢单的统一前提，证明「这个人就是本人」，核验记录只有 Operator 可见（Worker 只能看到自己的核验状态）。ADR 0010 里的「身份核验」指 Stripe onboarding 的 KYC，不是这个概念。
 _Avoid_: 实名认证、KYC
+
+**Work Rights Verification**:
+平台对 Worker 在新西兰能否接单工作的核验，与 Identity Verification 同一次提交、同一次 Operator 审核。首发只放行新西兰或澳大利亚公民、新西兰居民签证、允许自雇的开放工作签证；签证类有到期日，Time Window 结束晚于到期日的 Job 不能 Grab，过期后需重新提交。Identity Verification 证明「这个人就是本人」，Work Rights Verification 证明「这个人可以在这里工作」。
+_Avoid_: 工签认证、合法性认证
 
 **Tier**:
 Worker 的能力与经验等级，由完成单数、评分和 Credential 决定，决定能否进入 Priority Window 以及可同时持有的 Assignment 上限。
