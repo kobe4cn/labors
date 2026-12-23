@@ -17115,9 +17115,12 @@ test.describe.serial("主链路", () => {
         page.getByRole("heading", { level: 1, name: "My jobs" }),
       ).toBeVisible();
 
-      // 切中文：列表显示中文原文，不出现英文译文。
+      // 切中文：列表显示中文原文，不出现英文译文。getByText 会同时命中
+      // PC 表格与隐藏手机卡片两处，按链接的可访问名限定在表格里。
       await switchLang(page, "zh-CN", "/requester/jobs");
-      await expect(page.getByText("E2E 装修垃圾清运")).toBeVisible();
+      await expect(
+        page.getByRole("table").getByRole("link", { name: "E2E 装修垃圾清运" }),
+      ).toBeVisible();
       await expect(page.getByText(translated)).toHaveCount(0);
     } finally {
       await pool.query(
@@ -17127,7 +17130,9 @@ test.describe.serial("主链路", () => {
       await switchLang(page, "en", "/requester/jobs");
     }
     // 缓存删掉后英文界面回落中文原文（失败的译文不写缓存）。
-    await expect(page.getByText("E2E 装修垃圾清运")).toBeVisible();
+    await expect(
+      page.getByRole("table").getByRole("link", { name: "E2E 装修垃圾清运" }),
+    ).toBeVisible();
   });
 
   // #839（票面 Browser check）：运营后台的只读 Job 列表与状态筛选。
