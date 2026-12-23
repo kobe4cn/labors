@@ -976,8 +976,8 @@ describe("No-show 申诉裁定通知（#2732）：Requester 一侧的双语文�
 
   it("zh-CN：完整文案带 Job 标题（Worker 照译名表写「工人」）", async () => {
     expect(await textsOf("zh-CN")).toEqual([
-      "工单「Garden tidy-up」的工人 No-show 已撤销，退款不受影响。",
-      "工单「job-gone」的工人 No-show 已撤销，退款不受影响。",
+      "该工人的 No-show 已撤销，退款不受影响（工单「Garden tidy-up」）。",
+      "该工人的 No-show 已撤销，退款不受影响（工单「job-gone」）。",
     ]);
   });
 });

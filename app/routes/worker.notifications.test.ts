@@ -862,10 +862,10 @@ describe("No-show 申诉裁定通知（#2732）：Worker 一侧的双语文案",
     const texts = await textsOf("zh-CN");
     expect(texts).toHaveLength(2);
     expect(
-      texts.filter((t) => t === "工单「Garden tidy-up」的 No-show 申诉成立，扣掉的 Reliability 已恢复。"),
+      texts.filter((t) => t === "你的 No-show 申诉成立，扣掉的 Reliability 已恢复（工单「Garden tidy-up」）。"),
     ).toHaveLength(1);
     expect(
-      texts.filter((t) => t === "工单「Garden tidy-up」的 No-show 申诉未成立，No-show 维持。"),
+      texts.filter((t) => t === "你的 No-show 申诉未成立，No-show 维持（工单「Garden tidy-up」）。"),
     ).toHaveLength(1);
   });
 });

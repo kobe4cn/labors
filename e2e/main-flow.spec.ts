@@ -8589,15 +8589,15 @@ test.describe.serial("主链路", () => {
     const requesterNoticeId = crypto.randomUUID();
     const overturned = {
       en: `Your No-show appeal for job "${jobTitle}" was accepted; the deducted Reliability has been restored.`,
-      zh: `工单「${jobTitle}」的 No-show 申诉成立，扣掉的 Reliability 已恢复。`,
+      zh: `你的 No-show 申诉成立，扣掉的 Reliability 已恢复（工单「${jobTitle}」）。`,
     };
     const upheld = {
       en: `Your No-show appeal for job "${jobTitle}" was rejected; the No-show stands.`,
-      zh: `工单「${jobTitle}」的 No-show 申诉未成立，No-show 维持。`,
+      zh: `你的 No-show 申诉未成立，No-show 维持（工单「${jobTitle}」）。`,
     };
     const requesterText = {
       en: `The Worker's No-show for job "${jobTitle}" has been overturned; the refund is not affected.`,
-      zh: `工单「${jobTitle}」的工人 No-show 已撤销，退款不受影响。`,
+      zh: `该工人的 No-show 已撤销，退款不受影响（工单「${jobTitle}」）。`,
     };
     try {
       await pool.query(
