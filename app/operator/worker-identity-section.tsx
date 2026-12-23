@@ -124,20 +124,21 @@ export function WorkerIdentitySection({
               <figcaption className="mb-1.5 text-[13px] font-medium text-muted-foreground">
                 {t(lang, "identity.review.idPhoto")}
               </figcaption>
-              {identity.details.idPhotoDeleted ? (
+              {identity.details.idPhotoDeleted && (
                 <p
                   data-testid="operator-worker-identity-id-photo-deleted"
                   className="text-sm text-muted-foreground"
                 >
                   {t(lang, "operator.workers.detail.identity.idPhotoDeleted")}
                 </p>
-              ) : identity.details.idPhotoSrc !== null ? (
+              )}
+              {!identity.details.idPhotoDeleted && identity.details.idPhotoSrc !== null && (
                 <img
                   src={identity.details.idPhotoSrc}
                   alt={t(lang, "identity.review.idPhotoAlt")}
                   className="size-40 rounded-control border border-border object-cover"
                 />
-              ) : null}
+              )}
             </figure>
             {identity.details.selfieSrc !== null && (
               <figure className="min-w-0">
