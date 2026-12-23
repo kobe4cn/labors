@@ -217,6 +217,9 @@ const IV_APPROVE_OPERATOR_PHONE = "+642100025931";
 // #2644 两个标签页同时提交核验的专用号：现建的已核验 Worker（repo 现建，
 // 自动附 verified 记录），不复用种子 worker，避开 60 秒发码限频。
 const IV_TWO_TABS_WORKER_PHONE = "+642100026440";
+// #2665 核验页「已通过」说明的专用号：现建的已核验 Worker（repo 现建，自动
+// 附 verified 记录），不复用种子 worker，避开 60 秒发码限频。
+const IV_VERIFIED_HINT_WORKER_PHONE = "+642100026650";
 // #1610：从没发过码的临时号（不在 seed / 夹具里，也没有用例给它发码）。
 // 登录页验证码步骤的用例拿它提交错误验证码，action 回 no_challenge：不写
 // 库、不计尝试次数，用几次都不影响别的账号。
@@ -5020,6 +5023,158 @@ test.describe.serial("主链路", () => {
       { from: `SECURED:${job.id}`, amount: 12000, memo: "Refund Secured Amount" },
       { from: "FEE", amount: 630, memo: "Refund Service Fee" },
     ]);
+  });
+
+  // No-show 后重新放出（#2660，票面 Browser check；ADR 0022）：已判
+  // No-show、Time Window 剩余 ≥ 宽限 + 60 分钟时，No-show 卡片里有
+  // 「Re-release to other workers」次要按钮，标题旁状态签是 No-show 专用
+  // 签（不是 Worker withdrew），通用「Cancel job」换成次要样式；剩余不足
+  // 的单不显示按钮，强行 POST intent=reopen 被拒（409）且 Job 不变；Worker
+  // 页面 POST 403。点按钮后状态签变 Waiting for a worker、卡片消失，另一个
+  // Worker 在可抢列表里看到这张单并 Grab 成功。现建 Requester 与 Worker，
+  // 自带登录，不依赖前面用例的登录态、不弄脏共享账号。没有 No-show 种子
+  // 数据：同上，把 Time Window 挪到 2 小时前，跑一轮 noShowRule 造数据。
+  test("No-show 后重新放出：门槛满足才有按钮、No-show 状态签、取消改次要样式，放出后待抢单、另一个 Worker 能 Grab（#2660）", async ({
+    browser,
+  }) => {
+    const requester = await repo.createUser({
+      phone: "+642100026600",
+      role: "requester",
+    });
+    const noShowWorker = await repo.createUser({
+      phone: "+642100026601",
+      role: "worker",
+    });
+    const nextWorker = await repo.createUser({
+      phone: "+642100026602",
+      role: "worker",
+    });
+    // 下一个 Worker 的资料：常驻 Ōtāhuhu（离夹具的 Mount Wellington 约
+    // 3.5 km），Category / Equipment 全选，可抢列表里才看得到这张单。
+    await repo.saveWorkerProfile({
+      userId: nextWorker.id,
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+      equipment: [...EQUIPMENT_IDS],
+    });
+
+    /** 发一张单让 noShowWorker 抢，窗口挪到 2 小时前开始、endMinutes 分钟后结束，再判 No-show。 */
+    const judgedNoShowJob = async (title: string, endMinutes: number) => {
+      const job = await publishE2eJob(requester.id, title);
+      const assignment = await grab(noShowWorker.id, job.id);
+      const moved = await pool.query(
+        "update jobs set time_window_start = now() - interval '2 hours', time_window_end = now() + make_interval(mins => $2) where id = $1",
+        [job.id, endMinutes],
+      );
+      expect(moved.rowCount).toBe(1);
+      await noShowRule({ repo: rawRepo, notifier: new FakeNotifier() })(
+        new Date(),
+      );
+      const judged = await repo.getAssignment(assignment.id);
+      expect(judged?.status).toBe("withdrawn");
+      expect(judged?.noShowAt).toBeInstanceOf(Date);
+      expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+      return job;
+    };
+    // 剩余 3 小时 ≥ 宽限 30 + 60 分钟：能重新放出。剩余 85 分钟：不够。
+    const job = await judgedNoShowJob("E2E no-show reopen job", 180);
+    const shortJob = await judgedNoShowJob("E2E no-show reopen too late", 85);
+
+    const requesterContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const workerContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const page = await requesterContext.newPage();
+      const noShowHeading = page.getByRole("heading", {
+        name: "Worker marked as No-show",
+        exact: true,
+      });
+      const reopenButton = page.getByRole("button", {
+        name: "Re-release to other workers",
+      });
+      const badge = page.getByRole("heading", { level: 1 });
+
+      // 1. 剩余不足：卡片在且唯一，但没有重新放出按钮；强行 POST 被拒，
+      //    Job 仍是 grabbed、reopenedAt 为空。
+      await login(page, "+642100026600", `/requester/jobs/${shortJob.id}`);
+      await expect(noShowHeading).toHaveCount(1);
+      await expect(reopenButton).toHaveCount(0);
+      const forced = await page.evaluate(async (path) => {
+        const response = await fetch(path, {
+          method: "POST",
+          body: new URLSearchParams({ intent: "reopen" }),
+        });
+        return response.status;
+      }, `/requester/jobs/${shortJob.id}`);
+      expect(forced).toBe(409);
+      const unchanged = await repo.getJob(shortJob.id);
+      expect(unchanged?.status).toBe("grabbed");
+      expect(unchanged?.reopenedAt).toBeUndefined();
+
+      // 2. 剩余足够：卡片里有按钮；状态签是 No-show 专用签，不是
+      //    Worker withdrew；通用「Cancel job」是次要样式，卡片里的
+      //    「Cancel and refund in full」仍是红色主按钮。
+      await page.goto(`/requester/jobs/${job.id}`);
+      await expect(noShowHeading).toHaveCount(1);
+      await expect(reopenButton).toHaveCount(1);
+      await expect(badge.getByText("No-show", { exact: true })).toBeVisible();
+      await expect(badge.getByText("Worker withdrew", { exact: true })).toHaveCount(0);
+      const genericCancel = page.getByRole("button", {
+        name: "Cancel job",
+        exact: true,
+      });
+      await expect(genericCancel).toHaveCount(1);
+      await expect(genericCancel).not.toHaveClass(/\bbg-destructive\b/);
+      await expect(
+        page.getByRole("button", { name: "Cancel and refund in full" }),
+      ).toHaveClass(/\bbg-destructive\b/);
+
+      // 3. Worker 用页面 POST 提交 intent=reopen：403，Job 不变。
+      const workerPage = await workerContext.newPage();
+      await login(workerPage, "+642100026602", "/worker/jobs");
+      const workerPost = await workerPage.evaluate(async (path) => {
+        const response = await fetch(path, {
+          method: "POST",
+          body: new URLSearchParams({ intent: "reopen" }),
+        });
+        return response.status;
+      }, `/requester/jobs/${job.id}`);
+      expect(workerPost).toBe(403);
+      expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+
+      // 4. Requester 点按钮：状态签变 Waiting for a worker，No-show 卡片消失。
+      await reopenButton.click();
+      await expect(
+        badge.getByText("Waiting for a worker", { exact: true }),
+      ).toBeVisible();
+      await expect(noShowHeading).toHaveCount(0);
+      await expect(reopenButton).toHaveCount(0);
+      const reopened = await repo.getJob(job.id);
+      expect(reopened?.status).toBe("open");
+      expect(reopened?.reopenedAt).toBeInstanceOf(Date);
+
+      // 5. 另一个 Worker 在可抢列表里看到这张单，点进去 Grab 成功。
+      await workerPage.goto("/worker/jobs");
+      const listLink = workerPage.locator(`a[href="/worker/jobs/${job.id}"]`);
+      await expect(listLink.first()).toBeVisible();
+      await listLink.first().click();
+      await expect(workerPage).toHaveURL(new RegExp(`/worker/jobs/${job.id}$`));
+      await workerPage.getByRole("button", { name: "Grab this job" }).click();
+      await expect(workerPage).toHaveURL(/\/worker\/assignments\/[^/]+$/);
+      const nextAssignmentId = workerPage.url().split("/").pop() as string;
+      const nextAssignment = await repo.getAssignment(nextAssignmentId);
+      expect(nextAssignment?.status).toBe("grabbed");
+      expect(nextAssignment?.workerId).toBe(nextWorker.id);
+      expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+    } finally {
+      await requesterContext.close();
+      await workerContext.close();
+    }
   });
 
   test("不存在的 jobId 与别的 Requester 的 Job：都是 404 错误页", async () => {
@@ -11160,6 +11315,49 @@ test.describe.serial("主链路", () => {
       await expect(zhRows.first()).toHaveText(
         `No-show · ${formatDayKey(localDayKey(new Date()), "zh-CN")} · −40`,
       );
+    } finally {
+      await context.close();
+    }
+  });
+
+  // Reliability 明细按时间倒序（#2693 票面 Browser check）：现建 Worker
+  // （不动 worker-1 / worker-2 的分数），直插三条不同日期的 Recovery 扣分
+  //（写法照 #1048 用例；表无外键），插入顺序故意打乱成 前 2 天、前 3 天、
+  // 前 1 天。「我的」页明细恰好三行，按元素断言顺序：最近一天在第一行、
+  // 最早一天在最后一行。
+  test("「我的」页 Reliability 明细按事件时间倒序：最新在前（#2693）", async ({
+    browser,
+  }) => {
+    const worker = await repo.createUser({
+      phone: "+64210026931",
+      role: "worker",
+    });
+    const DAY = 24 * 60 * 60 * 1000;
+    const daysAgo = (n: number) => new Date(Date.now() - n * DAY);
+    await pool.query(
+      `insert into warranty_recovery_events (claim_id, worker_id, cause, source, at)
+       values ('e2e-2693-b', $1, 'timedOut', 'guarantee', $2),
+              ('e2e-2693-a', $1, 'refused', 'guarantee', $3),
+              ('e2e-2693-c', $1, 'timedOut', 'guarantee', $4)`,
+      [worker.id, daysAgo(2), daysAgo(3), daysAgo(1)],
+    );
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    try {
+      await login(page, "+64210026931", "/worker/me");
+      const rows = page
+        .getByRole("heading", { level: 2, name: "Reliability", exact: true })
+        .locator("..")
+        .locator("li");
+      const day = (n: number) => formatDayKey(localDayKey(daysAgo(n)), "en");
+      await expect(rows).toHaveText([
+        `Warranty repair timed out · ${day(1)} · −10`,
+        `Warranty repair timed out · ${day(2)} · −10`,
+        `Warranty repair refused · ${day(3)} · −20`,
+      ]);
     } finally {
       await context.close();
     }
@@ -23563,12 +23761,74 @@ test.describe.serial("主链路", () => {
         .locator('input[name="selfie"]')
         .setInputFiles({ ...PLACEHOLDER_PHOTO, name: "selfie.png" });
       await zhSubmit.click();
+      // #2665：合法提交 302 回 /worker/identity?submitted=1，顶部 role=status
+      // 播报「已提交」。
+      await expect(page).toHaveURL(/\/worker\/identity\?submitted=1$/);
+      await expect(page.getByRole("status").filter({ hasText: "已提交，我们会尽快审核。" })).toHaveCount(1);
       await expect(page.getByTestId("identity-status")).toHaveText("待审核");
       await expect(zhSubmit).toHaveCount(0);
       await expect(identityForm).toHaveCount(0);
       await expect(page.getByText("新西兰驾照")).toBeVisible();
       await expect(page.locator("img")).toHaveCount(0);
       await expect(page.locator('a[href*="/photos"]')).toHaveCount(0);
+    } finally {
+      await context.close();
+    }
+  });
+
+  // #2665（身份核验 16c/16）：已通过核验的 Worker 打开 /worker/identity，
+  // 「再次提交」标题与表单之间有一句说明（中英文各一次），没有「已提交」
+  // 提示；地址带 ?submitted=1 时提交一张缺照片的表单（action 回 400），字段
+  // 错误出现、成功提示不显示。合法提交跳 ?submitted=1 并显示提示由上面
+  // #2542 用例覆盖；pending / rejected / 未提交不显示说明、?submitted=0 与空
+  // 串的 loader 结果由 app/routes/worker.identity.test.tsx 覆盖。
+  test("已通过核验：「再次提交」表单上方显示说明，400 时不显示已提交提示，zh-CN 显示中文（#2665）", async ({
+    browser,
+  }) => {
+    // repo 建 Worker 会自动附一条 verified 记录（#2518）。
+    await repo.createUser({ phone: IV_VERIFIED_HINT_WORKER_PHONE, role: "worker" });
+    const context = await browser.newContext({ baseURL: process.env.E2E_BASE_URL });
+    try {
+      const page = await context.newPage();
+      await login(page, IV_VERIFIED_HINT_WORKER_PHONE, "/worker/identity");
+      await expect(page.getByTestId("identity-status")).toHaveText("Verified");
+      const identityForm = page.locator('form[enctype="multipart/form-data"]');
+      await expect(identityForm).toHaveCount(1);
+      await expect(page.getByRole("heading", { name: "Submit again" })).toBeVisible();
+      const hint = page.getByTestId("identity-verified-resubmit-hint");
+      await expect(hint).toHaveCount(1);
+      await expect(hint).toHaveText(
+        "You're already verified. Only resubmit if you're changing your photo or your ID has expired.",
+      );
+      // 位置：紧跟「再次提交」标题、在 <Form> 之前。
+      expect(
+        await hint.evaluate((element) => ({
+          previous: element.previousElementSibling?.textContent,
+          next: element.nextElementSibling?.tagName,
+        })),
+      ).toEqual({ previous: "Submit again", next: "FORM" });
+      await expect(page.getByTestId("identity-submitted")).toHaveCount(0);
+
+      // ?submitted=1 下提交缺照片的表单：400 有字段错误，成功提示不显示。
+      await page.goto("/worker/identity?submitted=1");
+      await expect(
+        page.getByRole("status").filter({ hasText: "Submitted. We'll review it soon." }),
+      ).toHaveCount(1);
+      await page.getByLabel("Document type").selectOption("passport");
+      await page.getByLabel("ID expiry date").fill(`${new Date().getFullYear() + 3}-06-30`);
+      await identityForm.evaluate((form: HTMLFormElement) => {
+        form.noValidate = true;
+      });
+      await page.getByRole("button", { name: "Submit for review" }).click();
+      await expect(page.getByText("Add a photo of your ID.")).toBeVisible();
+      await expect(page.getByTestId("identity-status")).toHaveText("Verified");
+      await expect(page.getByTestId("identity-submitted")).toHaveCount(0);
+
+      await switchLang(page, "zh-CN", "/worker/identity");
+      await expect(page.getByTestId("identity-status")).toHaveText("已通过");
+      await expect(page.getByRole("heading", { name: "重新提交" })).toBeVisible();
+      await expect(hint).toHaveCount(1);
+      await expect(hint).toHaveText("你已通过核验。只有更换头像或证件到期时才需要重新提交。");
     } finally {
       await context.close();
     }
@@ -24016,6 +24276,20 @@ test.describe.serial("主链路", () => {
       baseURL: process.env.E2E_BASE_URL,
     });
     try {
+      // #2649：Worker 还没提交核验时，Operator Worker 详情页的身份核验区块
+      // 显示「Not submitted」、没有字段与照片，Ban 历史表照常渲染。
+      const operatorPage = await operatorContext.newPage();
+      await login(operatorPage, IV_APPROVE_OPERATOR_PHONE, `/operator/workers/${worker.id}`);
+      const identitySection = operatorPage
+        .getByRole("heading", { level: 2, name: "Identity verification" })
+        .locator("../..");
+      await expect(
+        operatorPage.getByTestId("operator-worker-identity-status"),
+      ).toHaveText("Not submitted");
+      await expect(identitySection.locator("dl")).toHaveCount(0);
+      await expect(identitySection.locator("img")).toHaveCount(0);
+      await expect(operatorPage.getByText("No ban history.")).toBeVisible();
+
       // Worker 走 UI 提交一条待审核的核验；抢单页有未核验横幅。
       const workerPage = await workerContext.newPage();
       await login(workerPage, IV_APPROVE_WORKER_PHONE, "/worker/identity");
@@ -24032,8 +24306,7 @@ test.describe.serial("主链路", () => {
       await workerPage.goto("/worker/jobs");
       await expect(workerPage.locator("#identity")).toBeVisible();
 
-      const operatorPage = await operatorContext.newPage();
-      await login(operatorPage, IV_APPROVE_OPERATOR_PHONE, "/operator/identity");
+      await operatorPage.goto("/operator/identity");
       // 队列里可能还有别的用例留下的待审记录：按 Worker（没有显示名时显示
       // id）定位到这一条。
       const row = operatorPage
@@ -24111,6 +24384,48 @@ test.describe.serial("主链路", () => {
       expect(decryptSensitiveText("idNumber", worker.id, record.id_number_enc)).toBe(
         idNumber,
       );
+
+      // #2649 / #2683：Operator Worker 详情页的身份核验区块显示「Verified」、
+      // 证件类型、Operator 改过的有效期与最近一次审核时间，证件照与自拍都走
+      // /photos/<ref>；法定姓名与证件号码不在本页显示（2026-12-23 拍板，
+      // ADR 0021），页面与 .data 都不含明文、密文键与密文串。驳回理由、
+      // 证件照已删、查库次数与其他页面不含明文由
+      // app/routes/operator.workers.$id.test.ts 覆盖。
+      await operatorPage.goto(`/operator/workers/${worker.id}`);
+      await expect(
+        operatorPage.getByTestId("operator-worker-identity-status"),
+      ).toHaveText("Verified");
+      await expect(identitySection.getByText("NZ driver licence")).toBeVisible();
+      await expect(
+        identitySection.getByText(formatDayKey(correctedExpiry, "en")),
+      ).toBeVisible();
+      await expect(
+        operatorPage.getByTestId("operator-worker-identity-reviewed-at"),
+      ).not.toHaveText("Not reviewed yet");
+      await expect(
+        operatorPage.getByTestId("operator-worker-identity-reject-reason"),
+      ).toHaveCount(0);
+      await expect(identitySection).not.toContainText(legalName);
+      await expect(identitySection).not.toContainText(idNumber);
+      const idPhoto = identitySection.getByRole("img", {
+        name: "ID photo submitted by the Worker",
+      });
+      const selfie = identitySection.getByRole("img", {
+        name: "Selfie submitted by the Worker",
+      });
+      await expect(idPhoto).toHaveAttribute("src", /^\/photos\/[0-9a-f-]{36}$/);
+      await expect(selfie).toHaveAttribute("src", /^\/photos\/[0-9a-f-]{36}$/);
+      await expect(operatorPage.getByText("No ban history.")).toBeVisible();
+      const detailData = await operatorPage.request.get(
+        `/operator/workers/${worker.id}.data`,
+      );
+      expect(detailData.status()).toBe(200);
+      const detailBody = await detailData.text();
+      expect(detailBody).not.toContain("Enc");
+      expect(detailBody).not.toContain(legalName);
+      expect(detailBody).not.toContain(idNumber);
+      expect(detailBody).not.toContain(record.legal_name_enc);
+      expect(detailBody).not.toContain(record.id_number_enc);
 
       // Worker 收到一条「已通过」的身份核验通知；抢单页不再有未核验横幅。
       await workerPage.goto("/worker/notifications");

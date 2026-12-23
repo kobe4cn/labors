@@ -8,6 +8,7 @@ import { createRoutesStub } from "react-router";
 import { describe, expect, it } from "vitest";
 
 import type { Lang } from "../i18n";
+import type { WorkerIdentityView } from "../operator/worker-identity-section";
 import { headingTagsByName, imgSrcsByName, linkHrefsByName } from "../test/markup";
 import OperatorWorkerBanHistoryPage from "./operator.workers.$id";
 
@@ -23,6 +24,15 @@ type LoaderData = {
     reason: string;
     expiresLabel: string;
   }>;
+  identity: WorkerIdentityView;
+};
+
+/** 身份核验区块（#2649）不是这里的测点：给一份「未提交」的最小视图。 */
+const NO_IDENTITY: WorkerIdentityView = {
+  status: "none",
+  pendingResubmission: false,
+  details: null,
+  hold: null,
 };
 
 /** 两条历史：下 Ban（有到期日）与解除（无到期日）。 */
@@ -43,7 +53,8 @@ const ROWS: LoaderData["rows"] = [
   },
 ];
 
-function renderPage(data: LoaderData): string {
+function renderPage(input: Omit<LoaderData, "identity">): string {
+  const data: LoaderData = { ...input, identity: NO_IDENTITY };
   const Stub = createRoutesStub([
     {
       id: "routes/operator.workers.$id",
