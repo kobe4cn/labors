@@ -215,7 +215,18 @@ export default function OperatorCategoryEditPage() {
   const errors = formResult?.errors ?? {};
   const errorFor = (field: CategoryField): string | undefined => {
     const code = errors[field];
-    return code === undefined ? undefined : errorText(lang, code);
+    if (code === undefined) {
+      return undefined;
+    }
+    // No-show 宽限分钟数（#2666）：invalid / outOfRange 都报写明 0–240
+    // 范围的专用文案，不用通用的 invalid / outOfRange 文案。
+    if (
+      field === "noShowGraceMinutes" &&
+      (code === "invalid" || code === "outOfRange")
+    ) {
+      return t(lang, "operator.categoryEdit.error.noShowGraceMinutes");
+    }
+    return errorText(lang, code);
   };
   // 接单所需 Credential 的 400：固定文案（不带回提交原文）；下拉回填当前
   // 已存的值，不用提交的原文（防 XSS）。
@@ -299,6 +310,7 @@ export default function OperatorCategoryEditPage() {
             </Field>
             <Field
               label={t(lang, "operator.categoryEdit.field.noShowGraceMinutes")}
+              help={t(lang, "operator.categoryEdit.field.noShowGraceHelp")}
               error={errorFor("noShowGraceMinutes")}
             >
               {(control) => (

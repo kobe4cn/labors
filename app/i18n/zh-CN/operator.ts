@@ -32,6 +32,11 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.categoryEdit.field.priceGuideHelp": "两端都留空表示该 Category 不设参考价。",
   "operator.categoryEdit.field.warrantyDays": "质保期（天）",
   "operator.categoryEdit.field.noShowGraceMinutes": "No-show 宽限（分钟）",
+  // #2666：说明文字写死 0–240（t 不支持插值）；上限在 core/no-show.ts 的
+  // MAX_NO_SHOW_GRACE_MINUTES，render 测试断言文案含这个数字防两边漂移。
+  // No-show 照 GLOSSARY 保留英文，Worker 译「工人」（同 operator.openPhases）。
+  "operator.categoryEdit.field.noShowGraceHelp":
+    "工人抢单后，超过时间窗口开始时间加上这个分钟数仍未签到，系统判为 No-show。取值范围 0 到 240 分钟。",
   "operator.categoryEdit.field.feePercent": "平台服务费（百分比）",
   "operator.categoryEdit.field.feeFixed": "平台服务费（固定额）",
   "operator.categoryEdit.field.evidenceType": "完工凭证",
@@ -45,6 +50,8 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.categoryEdit.activate": "启用",
   "operator.categoryEdit.error.invalid": "输入不合法。",
   "operator.categoryEdit.error.outOfRange": "超出允许的范围。",
+  // #2666：No-show 宽限分钟数的 invalid / outOfRange 都用这条，报错写明范围。
+  "operator.categoryEdit.error.noShowGraceMinutes": "请输入 0 到 240 之间的整数",
   "operator.categoryEdit.error.priceGuideIncomplete": "区间要两端都填，或两端都留空。",
   "operator.categoryEdit.error.priceGuideOrder": "下限不能高于上限。",
   // 接单所需 Credential（#719）：下拉与 400 固定文案（不带回提交原文）。
