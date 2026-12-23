@@ -1388,8 +1388,10 @@ export interface Disputes {
    * store.resolveNoShowAppeal 返回 undefined），被拒时不写任何东西。
    * 裁定只写 verdict 与审计（verdict、submittedBy/submittedAt、resolvedAt
    * 同一步落库），不产生账本分录：Requester 已拿到的退款不追回
-   *（ADR 0022）。成功后只通知 Worker（disputeResolved），Requester 一侧
-   * 不发——不成立时 Requester 没有要补偿的损失，成立时也没有账要动。
+   *（ADR 0022）。成功后通知 Worker 一条 noShowAppealResolved（overturned
+   * = 误判是否成立，#2733）；只有误判成立时 Requester 一侧再各收一条
+   * noShowOverturnedRequester——不成立时 Requester 没有要补偿的损失，
+   * 成立时也没有账要动。查收件人或 publish 失败只记日志，裁定照常生效。
    */
   resolveNoShowAppeal(
     operatorId: string,
@@ -1514,6 +1516,10 @@ export interface Disputes {
  * 发送骨架见 publishDisputeToEach：查收件人或 publish 失败都只记日志，
  * 不影响命令结果（confirmVerdict 此时已动账）。
  */
+function errorNameOf(error: unknown): string {
+  return error instanceof Error ? error.name : typeof error;
+}
+
 async function notifyDisputeEvent(
   notifier: Notifier | undefined,
   repo: DisputesDeps["repo"],
@@ -1685,19 +1691,54 @@ export function createDisputes(deps: DisputesDeps): Disputes {
           "dispute is not an unresolved no-show appeal",
         );
       }
-      // 只通知 Worker（#2691）：Requester 一侧不发，所以不用
-      // notifyDisputeEvent（会连 Requester 一起发）。requesterSide 传空：
-      // 误判不成立时 Requester 没有损失要补偿，成立时退款也不追回
-      //（ADR 0022），裁定与 Requester 一侧无关。查收件人或 publish 失败
-      // 都只记日志，不影响已写完的裁定（写法对齐 confirmVerdict 的通知）。
+      // 通知（#2733，ADR 0022）改发 #2732 定义的专用 kind：Worker 收
+      // noShowAppealResolved（带 overturned）；只有误判成立时 Requester
+      // 一侧再收 noShowOverturnedRequester——不成立时 Requester 没有要
+      // 补偿的损失，成立时退款也不追回，Requester 只需知道 No-show 已
+      // 撤销。不复用 publishDisputeToEach / notifyDisputeEvent：它们的
+      // kind 只收 disputeOpened | disputeResolved，带不了 overturned。
+      // 查收件人或 publish 失败都只记日志，不影响已写完的裁定
+      //（写法对齐 notifyNoShow）。
       if (deps.notifier !== undefined) {
-        await publishDisputeToEach(
-          deps.notifier,
-          "disputeResolved",
-          assignment,
-          async () => [],
-          [assignment.workerId],
-        );
+        const event = { jobId: assignment.jobId, assignmentId: assignment.id };
+        try {
+          await deps.notifier.publish(assignment.workerId, {
+            kind: "noShowAppealResolved",
+            ...event,
+            overturned: verdict === "noShowOverturned",
+          });
+        } catch (error) {
+          console.error(
+            `notification noShowAppealResolved ${assignment.id}: ${errorNameOf(error)}`,
+          );
+        }
+        if (verdict === "noShowOverturned") {
+          let requesters: string[];
+          try {
+            requesters = await recipientsFor(
+              deps,
+              assignment.requesterId,
+              assignment.jobId,
+            );
+          } catch (error) {
+            console.error(
+              `notification noShowOverturnedRequester ${assignment.id}: ${errorNameOf(error)}`,
+            );
+            return record;
+          }
+          for (const userId of requesters) {
+            try {
+              await deps.notifier.publish(userId, {
+                kind: "noShowOverturnedRequester",
+                ...event,
+              });
+            } catch (error) {
+              console.error(
+                `notification noShowOverturnedRequester ${assignment.id}: ${errorNameOf(error)}`,
+              );
+            }
+          }
+        }
       }
       return record;
     },
