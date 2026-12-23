@@ -141,7 +141,7 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.noShow.deduction": "Reliability −{n}",
   "worker.assignment.noShow.timelineNode": "已判定 No-show",
   "worker.assignment.noShow.checkInPastDeadline":
-    "已超过签到截止时间，本单已判定 No-show",
+    "签到截止时间已过",
   // No-show 申诉（#2622）：状态卡上的申诉表单与「申诉处理中」。说明的
   // 文本规则与 Dispute 发起同一套（dispute-form 的
   // parseDisputeStatementText），错误码只给固定文案，不带提交值。

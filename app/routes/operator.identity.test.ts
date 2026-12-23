@@ -12,6 +12,9 @@
 // #339）、跨站 POST 403 且无副作用。理由 / 姓名 / 证件号的恶意输入矩阵在
 // app/core/identity-review.test.ts（纯函数层）。mock 写法照
 // operator.credentials.test.ts。
+// 16a（#2662）：照片 object-contain 完整显示、外包 /photos/:ref 原图链接；
+// 有效期展示按界面语言本地化（日期控件仍是原始 YYYY-MM-DD）；审核成功后
+// redirect 带 ?done=，loader 白名单解析，页面按 role="status" 提示。
 import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createElement, type ComponentType } from "react";
@@ -120,6 +123,8 @@ const WORKER_PHONE: Record<string, string> = {
   "worker-1": "+64210000002",
   "worker-2": "+64210000003",
   "worker-3": "+64210000006",
+  "worker-4": "+64210000007",
+  "worker-5": "+64210000008",
 };
 
 async function ensureWorker(id: string) {
@@ -330,9 +335,12 @@ describe("/operator/identity loader：队列内容", () => {
     workerName: string;
     typeName: string;
     expiresOn: string;
+    expiresOnText: string;
     submittedAt: string;
     idPhotoUrl: string;
     selfieUrl: string;
+    resubmitted: boolean;
+    lastRejectReason?: string;
   };
 
   async function loadAsOperator(lang?: "zh-CN"): Promise<Row[]> {
@@ -365,9 +373,11 @@ describe("/operator/identity loader：队列内容", () => {
       workerName: "Worker 1",
       typeName: "NZ driver licence",
       expiresOn: first.expiresOn,
+      expiresOnText: "1 Jan 2030",
       submittedAt: "20 Dec 2026, 6:00 pm",
       idPhotoUrl: `/photos/${first.idPhotoRef}`,
       selfieUrl: `/photos/${first.selfieRef}`,
+      resubmitted: false,
     });
     expect(rows[1]!.typeName).toBe("Passport");
     expect(rows[1]!.workerName).toBe("Worker 2");
@@ -382,6 +392,7 @@ describe("/operator/identity loader：队列内容", () => {
     expect(rows[0]!.workerName).toBe("工人 1");
     expect(rows[0]!.typeName).toBe("新西兰驾照");
     expect(rows[0]!.submittedAt).toBe("2026年12月20日 18:00");
+    expect(rows[0]!.expiresOnText).toBe("2030年1月1日");
   });
 
   it("有 displayName 的 Worker：行显示 displayName", async () => {
@@ -437,6 +448,54 @@ describe("/operator/identity loader：队列内容", () => {
     expect(markup).not.toContain("<textarea");
   });
 
+  it("驳回后重新提交：该行 resubmitted 为 true、lastRejectReason 是完整理由；没被驳回过的行为 false / 无理由（#2664）", async () => {
+    const reason = "ID photo is blurry, the licence number cannot be read";
+    await seedPending();
+    const rejected = await state.identityStore!.review("idv-1", {
+      verified: false,
+      reason,
+      reviewerId: "operator-x",
+      at: new Date("2026-12-20T06:00:00Z"),
+    });
+    expect(rejected.ok).toBe(true);
+    await seedPending({ id: "idv-2", submittedAt: new Date("2026-12-21T05:00:00Z") });
+    await seedPending({ id: "idv-3", workerId: "worker-2" });
+
+    const rows = await loadAsOperator();
+
+    expect(rows.map((row) => row.id)).toEqual(["idv-2", "idv-3"]);
+    expect(rows[0]!.resubmitted).toBe(true);
+    expect(rows[0]!.lastRejectReason).toBe(reason);
+    expect(rows[1]!.resubmitted).toBe(false);
+    expect(rows[1]!.lastRejectReason).toBeUndefined();
+    expect("lastRejectReason" in rows[1]!).toBe(false);
+  });
+
+  it("查库次数固定：1 行与 5 行时核验 store 都只调 listPending、latestRejectedFor 各 1 次，不逐行 latestFor（#2664）", async () => {
+    async function storeCallsFor(rowCount: number) {
+      state.repo = new InMemoryRepository();
+      state.identityStore = new InMemoryIdentityVerificationStore();
+      const { route, commitLogin } = await loadRoute();
+      const cookie = await loginOperator(commitLogin, "general");
+      for (let index = 1; index <= rowCount; index += 1) {
+        await seedPending({ id: `idv-${index}`, workerId: `worker-${index}` });
+      }
+      const counted = countingProxy(state.identityStore!);
+      state.identityStore = counted.proxy;
+      const data = (await route.loader(loaderArgs({ Cookie: cookie }))) as {
+        rows: unknown[];
+      };
+      expect(data.rows).toHaveLength(rowCount);
+      return { ...counted.calls };
+    }
+
+    const one = await storeCallsFor(1);
+    const five = await storeCallsFor(5);
+
+    expect(one).toEqual({ listPending: 1, latestRejectedFor: 1 });
+    expect(five).toEqual(one);
+  });
+
   it("查库次数固定：待审行的 Worker 一次批量取回，getUsersByIds / listPending 各只调 1 次，不随行数增长", async () => {
     const { route, commitLogin } = await loadRoute();
     const cookie = await loginOperator(commitLogin, "general");
@@ -465,9 +524,46 @@ describe("/operator/identity loader：队列内容", () => {
   });
 });
 
+describe("/operator/identity loader：?done= 提示参数", () => {
+  it.each([
+    ["approved", "approved"],
+    ["rejected", "rejected"],
+  ] as const)("?done=%s：loader 返回 done=%s", async (param, expected) => {
+    const { route, commitLogin } = await loadRoute();
+    await seedPending();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const data = (await route.loader(
+      loaderArgs({ Cookie: cookie }, `${PAGE_URL}?done=${param}`),
+    )) as { done: unknown };
+
+    expect(data.done).toBe(expected);
+  });
+
+  it("白名单外的值（x / 空串 / 大小写变体）、两个 done 同时出现、没带参数：done 都是 null（不显示提示）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedPending();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    for (const query of [
+      "?done=x",
+      "?done=",
+      "?done=Approved",
+      "?done=approved&done=rejected",
+      "",
+    ]) {
+      const data = (await route.loader(
+        loaderArgs({ Cookie: cookie }, `${PAGE_URL}${query}`),
+      )) as { done: unknown };
+
+      expect(data.done).toBeNull();
+    }
+  });
+});
+
 describe("/operator/identity action：驳回", () => {
   it.each(["general", "finance"] as const)(
-    "%s Operator 提交理由：302 回本页，记录 rejected、理由 trim 后入库、审核人是登录的 Operator（表单塞的 reviewedBy 不生效）",
+    "%s Operator 提交理由：302 回本页带 ?done=rejected，记录 rejected、理由 trim 后入库、审核人是登录的 Operator（表单塞的 reviewedBy 不生效）",
     async (operatorPermission) => {
       const { route, commitLogin } = await loadRoute();
       const created = await seedPending();
@@ -481,7 +577,9 @@ describe("/operator/identity action：驳回", () => {
       )) as Response;
 
       expect(response.status).toBe(302);
-      expect(response.headers.get("Location")).toBe("/operator/identity");
+      expect(response.headers.get("Location")).toBe(
+        "/operator/identity?done=rejected",
+      );
       const saved = await latestRecord();
       expect(saved.status).toBe("rejected");
       expect(saved.rejectReason).toBe("Photo is blurry");
@@ -686,10 +784,21 @@ function approveForm(
   return form;
 }
 
-/** 页面渲染（可带 actionData），返回静态 HTML。 */
-async function renderPage(cookie: string, actionData?: unknown) {
+/** 页面渲染（可带 actionData、?done= 之类的查询串与界面语言），返回静态 HTML。 */
+async function renderPage(
+  cookie: string,
+  actionData?: unknown,
+  query = "",
+  lang?: "zh-CN",
+) {
   const { route } = await loadRoute();
-  const loaderData = await route.loader(loaderArgs({ Cookie: cookie }));
+  const cookieHeader =
+    lang === undefined
+      ? cookie
+      : `${cookie}; ${await serializeLangCookie(lang)}`;
+  const loaderData = await route.loader(
+    loaderArgs({ Cookie: cookieHeader }, `${PAGE_URL}${query}`),
+  );
   const Stub = createRoutesStub([
     {
       id: "page",
@@ -717,7 +826,7 @@ function singleInput(markup: string, name: string): string {
 
 describe("/operator/identity action：通过", () => {
   it.each(["general", "finance"] as const)(
-    "%s Operator 通过：302 回本页，记录 verified、两列是能用 workerId 解回原文的密文、有效期是 Operator 改过的值，记录离开队列",
+    "%s Operator 通过：302 回本页带 ?done=approved，记录 verified、两列是能用 workerId 解回原文的密文、有效期是 Operator 改过的值，记录离开队列",
     async (operatorPermission) => {
       const { route, commitLogin } = await loadRoute();
       const created = await seedPending();
@@ -730,7 +839,9 @@ describe("/operator/identity action：通过", () => {
       )) as Response;
 
       expect(response.status).toBe(302);
-      expect(response.headers.get("Location")).toBe("/operator/identity");
+      expect(response.headers.get("Location")).toBe(
+        "/operator/identity?done=approved",
+      );
       const saved = await latestRecord();
       expect(saved.status).toBe("verified");
       expect(saved.reviewedBy).toBe("operator-test");
@@ -1001,6 +1112,179 @@ describe("/operator/identity 页面：通过表单", () => {
     expect(markup.split("The reason must be 500 characters or fewer.")).toHaveLength(2);
     expect(markup).toContain('aria-invalid="true"');
     expect(markup).not.toContain("Enter a reason for rejection.");
+  });
+});
+
+describe("/operator/identity 页面：照片与有效期展示（16a，#2662）", () => {
+  it("两张照片外包 target=_blank 的原图链接（href 是 /photos/:ref、rel noopener noreferrer、aria-label 证件照与自拍各不相同，#2664）", async () => {
+    const created = await seedPending();
+    const { commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const markup = await renderPage(cookie);
+
+    for (const [ref, label] of [
+      [created.idPhotoRef, "View full-size ID photo"],
+      [created.selfieRef, "View full-size selfie"],
+    ] as const) {
+      const src = `/photos/${ref}`;
+      // 链接在 img 前面开、img 后面收：img 确实被包在链接里。
+      const anchorStart = markup.indexOf(`<a href="${src}"`);
+      const imgStart = markup.indexOf(`<img src="${src}"`);
+      const anchorEnd = markup.indexOf("</a>", imgStart);
+      expect(anchorStart).toBeGreaterThanOrEqual(0);
+      expect(imgStart).toBeGreaterThan(anchorStart);
+      expect(anchorEnd).toBeGreaterThan(imgStart);
+      const anchor = markup.slice(anchorStart, imgStart);
+      expect(anchor).toContain('target="_blank"');
+      expect(anchor).toContain('rel="noopener noreferrer"');
+      expect(anchor).toContain(`aria-label="${label}"`);
+    }
+  });
+
+  it("两张照片 img 用 object-contain 完整显示、不再 object-cover", async () => {
+    await seedPending();
+    const { commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const markup = await renderPage(cookie);
+
+    const imgs = (markup.match(/<img\b[^>]*>/g) ?? []).filter((img) =>
+      img.includes('src="/photos/'),
+    );
+    expect(imgs).toHaveLength(2);
+    for (const img of imgs) {
+      expect(img).toContain("object-contain");
+      expect(img).not.toContain("object-cover");
+      expect(img).toContain("size-40");
+    }
+  });
+
+  it("有效期的 dd 显示本地化日期、不用等宽字体；日期控件默认值仍是原始 YYYY-MM-DD", async () => {
+    await seedPending({ expiresOn: "2030-01-01" });
+    const { commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const markup = await renderPage(cookie);
+
+    // 目标存在且唯一：恰好一个含本地化日期的 <dd>（#1101：先定位再否定断言）。
+    const dd = markup.match(/<dd\b[^>]*>1 Jan 2030<\/dd>/g);
+    expect(dd).toHaveLength(1);
+    expect(dd![0]).not.toContain("font-mono");
+    expect(singleInput(markup, "expiresOn")).toContain('value="2030-01-01"');
+  });
+});
+
+describe("/operator/identity 页面：重新提交标记与上次驳回理由（16b，#2664）", () => {
+  const REASON = "ID photo is blurry, please retake it";
+
+  /** worker-1 被驳回后重新提交（idv-2），worker-2 从没被驳回（idv-3）。 */
+  async function seedResubmission() {
+    await seedPending();
+    const rejected = await state.identityStore!.review("idv-1", {
+      verified: false,
+      reason: REASON,
+      reviewerId: "operator-x",
+      at: new Date("2026-12-20T06:00:00Z"),
+    });
+    expect(rejected.ok).toBe(true);
+    await seedPending({ id: "idv-2", submittedAt: new Date("2026-12-21T05:00:00Z") });
+    await seedPending({
+      id: "idv-3",
+      workerId: "worker-2",
+      submittedAt: new Date("2026-12-22T05:00:00Z"),
+    });
+  }
+
+  /** 按 hidden id 输入切出每张卡片的标记段（两张卡片各一段）。 */
+  function cardOf(markup: string, id: string): string {
+    const cards = markup.split('<div class="bg-card ');
+    const matching = cards.filter((card) => card.includes(`name="id" value="${id}"`));
+    expect(matching).toHaveLength(1);
+    return matching[0]!;
+  }
+
+  it.each([
+    ["en", undefined, "Resubmitted", "Last rejection reason"],
+    ["zh-CN", "zh-CN", "重新提交", "上次驳回理由"],
+  ] as const)("%s：重新提交的卡片显示标记徽章与上次驳回理由，别的卡片都不显示", async (_name, lang, badge, label) => {
+    await seedResubmission();
+    const { commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const markup = await renderPage(cookie, undefined, "", lang);
+
+    const resubmitted = cardOf(markup, "idv-2");
+    const fresh = cardOf(markup, "idv-3");
+    const badgePattern = new RegExp(`<span class="[^"]*bg-warning-soft[^"]*">(?:<svg[\\s\\S]*?</svg>)?${badge}</span>`, "g");
+    expect(resubmitted.match(badgePattern)).toHaveLength(1);
+    expect(resubmitted.match(new RegExp(`<dt[^>]*>${label}</dt>`, "g"))).toHaveLength(1);
+    expect(resubmitted.match(new RegExp(`<dd[^>]*>${REASON}</dd>`, "g"))).toHaveLength(1);
+    expect(fresh.match(badgePattern)).toBeNull();
+    expect(fresh).not.toContain(label);
+    expect(fresh).not.toContain(REASON);
+  });
+});
+
+describe("/operator/identity 页面：审核成功提示（16a，#2662）", () => {
+  it.each([
+    ["?done=approved", "Verification approved."],
+    ["?done=rejected", "Verification rejected."],
+  ] as const)("%s：role=status 显示对应文案", async (query, text) => {
+    await seedPending();
+    const { commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const markup = await renderPage(cookie, undefined, query);
+
+    const status = markup.match(/<p[^>]*role="status"[^>]*>.*?<\/p>/gs);
+    expect(status).toHaveLength(1);
+    expect(status![0]).toContain(text);
+  });
+
+  it("zh-CN 界面：提示按界面语言显示（中英文都要有）", async () => {
+    await seedPending();
+    const { commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const markup = await renderPage(
+      cookie,
+      undefined,
+      "?done=rejected",
+      "zh-CN",
+    );
+
+    const status = markup.match(/<p[^>]*role="status"[^>]*>.*?<\/p>/gs);
+    expect(status).toHaveLength(1);
+    expect(status![0]).toContain("已驳回核验。");
+  });
+
+  it("?done= 白名单外的值：不显示任何 role=status 提示", async () => {
+    await seedPending();
+    const { commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    for (const query of ["?done=x", "?done=", ""]) {
+      const markup = await renderPage(cookie, undefined, query);
+
+      expect(markup).not.toContain('role="status"');
+    }
+  });
+
+  it("带 ?done=approved 且有 actionData 字段错误：不显示成功提示（页面仍有错误文案）", async () => {
+    await seedPending();
+    const { commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const markup = await renderPage(
+      cookie,
+      { id: "idv-1", errors: { reason: "reasonMissing" } },
+      "?done=approved",
+    );
+
+    expect(markup).not.toContain('role="status"');
+    // 目标存在：错误场景确实渲染出了字段错误，否定断言不是空过。
+    expect(markup).toContain("Enter a reason for rejection.");
   });
 });
 

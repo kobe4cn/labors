@@ -163,7 +163,7 @@ export default {
   "worker.assignment.noShow.deduction": "Reliability −{n}",
   "worker.assignment.noShow.timelineNode": "No-show",
   "worker.assignment.noShow.checkInPastDeadline":
-    "The Check-in deadline has passed. This job has been marked as a No-show.",
+    "The Check-in deadline has passed.",
   // No-show 申诉（#2622）：状态卡上的申诉表单与「申诉处理中」。说明的
   // 文本规则与 Dispute 发起同一套（dispute-form 的
   // parseDisputeStatementText），错误码只给固定文案，不带提交值（说明

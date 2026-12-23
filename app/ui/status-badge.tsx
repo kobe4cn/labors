@@ -22,7 +22,8 @@ import {
 // 资金状态徽章 fundsLocked / fundsPayable / fundsInTransfer（已打款复用
 // paidOut）；#2163 起加 Dispute 结案徽章 disputeResolved（共用口径见
 // dispute-badge.ts，不是 Assignment 状态）；#2174 起加 Bad-faith Flag 的
-// 两个状态 badFaithFlagged / badFaithClear（不是 Assignment 状态），共 19 个。
+// 两个状态 badFaithFlagged / badFaithClear（不是 Assignment 状态）；#2664
+// 起加 Operator 身份核验队列的「重新提交」identityResubmitted，共 20 个。
 export type BadgeStatus =
   | JobStatus
   | AssignmentStatus
@@ -33,12 +34,14 @@ export type BadgeStatus =
   | "fundsInTransfer"
   | "disputeResolved"
   | "badFaithFlagged"
-  | "badFaithClear";
+  | "badFaithClear"
+  | "identityResubmitted";
 
 /** 回落到 `common.status.<status>` 取文案的徽章状态。资金状态徽章
  *  （funds*，#1706）与 Bad-faith Flag 的两个状态（#2174）的文案在各页
  *  自己的字典里（worker.earnings.fundStatus.*、operator.disputeEvidence.
- *  badFaith.status.*），不进 common.status.*，所以不在这个回落集合里。 */
+ *  badFaith.status.*），不进 common.status.*，所以不在这个回落集合里；
+ *  identityResubmitted（#2664）的文案在 identity.review.resubmitted。 */
 export type CommonBadgeStatus = Exclude<
   BadgeStatus,
   | "fundsLocked"
@@ -46,6 +49,7 @@ export type CommonBadgeStatus = Exclude<
   | "fundsInTransfer"
   | "badFaithFlagged"
   | "badFaithClear"
+  | "identityResubmitted"
 >;
 
 type Tone = "info" | "warning" | "success" | "destructive" | "neutral";
@@ -89,6 +93,9 @@ const STATUS_META: Record<BadgeStatus, { tone: Tone; Icon: IconComponent }> = {
   fundsLocked: { tone: "neutral", Icon: ShieldCheck },
   fundsPayable: { tone: "info", Icon: Banknote },
   fundsInTransfer: { tone: "warning", Icon: Banknote },
+  // 身份核验重新提交（#2664）：warning 提醒 Operator 对照上次驳回理由
+  // 核对，不是过错。
+  identityResubmitted: { tone: "warning", Icon: AlertTriangle },
 };
 
 // Tailwind 按字面量生成类，色调不能拼接，只能整串写在映射里。

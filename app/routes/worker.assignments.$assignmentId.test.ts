@@ -6513,6 +6513,22 @@ describe("/worker/assignments/:assignmentId 页面：被拒 Variation 与免责�
     expect(html).not.toContain("Variation 已被拒绝");
   });
 
+  it.each([
+    { lang: "en" as const, withdrawn: "Withdrawn" },
+    { lang: "zh-CN" as const, withdrawn: "已退出" },
+  ])("No-show（有 noShowAt，$lang）：标题徽标是 No-show（同「我的任务」列表），不是「$withdrawn」；没有 noShowAt 的 withdrawn 仍是「$withdrawn」（#2663）", async ({ lang, withdrawn }) => {
+    const noShow = await renderRejectedPage({
+      status: "withdrawn",
+      lang,
+      noShowAtText: "12 Jan 2027, 9:30 am",
+      noShowDeduction: 40,
+    });
+    expect(h1BadgeTexts(noShow)).toEqual(["No-show"]);
+
+    const plain = await renderRejectedPage({ status: "withdrawn", lang });
+    expect(h1BadgeTexts(plain)).toEqual([withdrawn]);
+  });
+
   // 英文文案抽一条（键一致由 app/i18n/index.test.ts 保证）：e2e 主链路
   // 断言的就是这句「不支付 Call-out Fee」。
   it("Call-out Fee 为 0（en）：显示英文「不支付」那句", async () => {
@@ -10259,7 +10275,7 @@ async function seedNoShow() {
 // RELIABILITY_CONFIG），页面渲染状态卡、不渲染 Check-in；截止后签到被拒
 //（409 checkInPastNoShowDeadline）时显示固定提示、不显示通用冲突提示。
 describe("/worker/assignments/:assignmentId：No-show 状态卡与截止后签到提示（#2550）", () => {
-  it("loader：noShowAt 有值时下发判定时刻串与扣分 40、canCheckIn 为 false，时间线有 No-show 节点", async () => {
+  it("loader：noShowAt 有值时下发判定时刻串与扣分 40、canCheckIn 为 false，时间线只到 failed 的 No-show 节点为止（#2663）", async () => {
     const { loader, commitLogin } = await loadAssignment();
     const { RELIABILITY_CONFIG } = await import("../core/reliability");
     await seedWorkerRouteUsers(workerRouteState.repo!);
@@ -10285,9 +10301,10 @@ describe("/worker/assignments/:assignmentId：No-show 状态卡与截止后签�
     expect(result.noShowDeduction).toBe(RELIABILITY_CONFIG.deductions.noShow);
     expect(result.noShowDeduction).toBe(40);
     expect(result.canCheckIn).toBe(false);
+    expect(result.timeline).toHaveLength(2);
     expect(result.timeline[1]).toEqual({
       label: "No-show",
-      state: "done",
+      state: "failed",
       time: "12 Jan 2027, 9:30 am",
     });
   });
@@ -10354,13 +10371,15 @@ describe("/worker/assignments/:assignmentId：No-show 状态卡与截止后签�
   it.each([
     {
       lang: "en" as const,
-      text: "The Check-in deadline has passed. This job has been marked as a No-show.",
+      text: "The Check-in deadline has passed.",
+      checkIn: "Check in",
     },
     {
       lang: "zh-CN" as const,
-      text: "已超过签到截止时间，本单已判定 No-show",
+      text: "签到截止时间已过",
+      checkIn: "提交签到",
     },
-  ])("截止后签到被拒（409 checkInPastNoShowDeadline，$lang）：显示固定提示，不显示通用冲突提示", async ({ lang, text }) => {
+  ])("截止后签到被拒（409 checkInPastNoShowDeadline，$lang）：只显示固定提示，签到表单与 Check-in 按钮收起（单子仍是 grabbed），不显示通用冲突提示（#2550、#2663）", async ({ lang, text, checkIn }) => {
     const { Page } = await loadAssignment();
     const { t } = await import("../i18n");
     const html = renderPage(Page, {
@@ -10371,6 +10390,18 @@ describe("/worker/assignments/:assignmentId：No-show 状态卡与截止后签�
 
     expect(alertTexts(html)).toEqual([{ title: "", body: text }]);
     expect(html).not.toContain(t(lang, "worker.assignment.error.conflict"));
+    expect(buttonTagsByName(html, checkIn)).toHaveLength(0);
+    expect(html).not.toContain('value="checkIn"');
+    expect(
+      headingTagsByName(html, 3, t(lang, "worker.assignment.checkIn.title")),
+    ).toHaveLength(0);
+
+    // 对照：同样的 grabbed 单没有 409 时签到卡和按钮都在，上面的 0 不是空过。
+    const before = renderPage(Page, { status: "grabbed", lang });
+    expect(buttonTagsByName(before, checkIn)).toHaveLength(1);
+    expect(
+      headingTagsByName(before, 3, t(lang, "worker.assignment.checkIn.title")),
+    ).toHaveLength(1);
   });
 });
 
