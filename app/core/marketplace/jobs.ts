@@ -725,6 +725,10 @@ export interface JobCommands {
  * 条件更新按 preconditionOf("withdrawn", snapshot)：Job 离开 grabbed
  * 只会发生一次，重复提交或与再 Grab、并发取消相撞时返回 undefined，
  * 这里转成 concurrent state change 错误（与 cancelJob 同文案）。
+ * 旧快照在「重新放出 + 被别人再 Grab」之后 Job 又是 grabbed、A1 仍是
+ * withdrawn，常规前置全部吻合——这种情况由仓储条件挡下（同一 Job 上
+ * 有 seq 更大且未放弃的 Assignment 就拒绝写，#2657），调用方拿到的是
+ * 同一个 concurrent state change，不会取消被再 Grab 的整单。
  * #2553 的自动取消规则复用这个函数。
  */
 export async function cancelNoShowJob(
