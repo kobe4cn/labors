@@ -15,12 +15,17 @@
 // 是否已删除、证件照与自拍。法定姓名与证件号码不在本页显示（用户
 // 2026-12-23 拍板，ADR 0021）：loader 不解密，也不下发明文与任何 *Enc
 // 密文。五个核验查询各一次、并行，次数不随记录条数与有无「调查中」标记
-// 变化；标记的显示与操作由下一张子票接上。
-import { Link, data, useLoaderData } from "react-router";
+// 变化。「调查中，暂停删除」标记由本页 action 接上（#2650，15c/15）：
+// general、finance 两档都能标记 / 取消，原因必填；存储与删除调度跳过已
+// 由 #2532 / #2524 做好。标记顺序依次挡下：跨站 POST、非 Operator、
+// 未知 intent、形状非法的 id、不存在或不是 Worker（统一 404，不暴露目标
+// 是否存在），被挡时 hold 不变；原因可能含个人信息（ADR 0021），不进日志。
+import { Link, data, redirect, useActionData, useLoaderData } from "react-router";
 import type { Route } from "./+types/operator.workers.$id";
 
 import { commandsFor } from "../auth/commands";
 import { requireOperator } from "../auth/session.server";
+import { isPlausibleId } from "../core/ids";
 import {
   identityStatusFromLatest,
   type IdentityVerification,
@@ -33,12 +38,17 @@ import {
 } from "../core/marketplace.server";
 import type { WorkerBanEvent } from "../core/worker-ban-state";
 import { getServerRepository } from "../db/repository.server";
+import { readFormData } from "../form.server";
+import { rejectCrossSitePost } from "../http.server";
 import { t, type Lang } from "../i18n";
 import { formatDateTime, localDayKey } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { fillTemplate } from "../i18n/template";
+import { parseRetentionHoldReason } from "../operator/retention-hold-reason";
+import { singleString } from "../operator/category-form";
 import {
   WorkerIdentitySection,
+  holdReasonErrorOf,
   type WorkerIdentityDetailsView,
   type WorkerIdentityView,
 } from "../operator/worker-identity-section";
@@ -206,6 +216,56 @@ function historyRowOf(
   };
 }
 
+/**
+ * 「调查中，暂停删除」标记（#2650）：intent=set 带原因、intent=clear 取消。
+ * 写前依次挡下跨站 POST、非 Operator（不传 permission，两档都放行，ADR
+ * 0006）、未知 intent、形状非法的 id、不存在或不是 Worker（统一 404），
+ * 被挡时 hold 不变；原因校验失败返回 400 和字段错误，页面回显。标记时刻
+ * 用调用 Store 前的当前时刻；标记人是登录 Operator（不读表单）。成功
+ * redirect 回本页（POST → GET，区块按 loader 的新数据渲染）。
+ */
+export async function action({ request, params }: Route.ActionArgs) {
+  const forbidden = rejectCrossSitePost(request);
+  if (forbidden) {
+    throw forbidden;
+  }
+  const user = await requireOperator(request);
+  const form = await readFormData(request);
+  // intent 值严格相等且恰好一个（getAll）：空串、大小写变体、重复键一律
+  // 400，不落到任何分支。
+  const intents = form.getAll("intent");
+  const intent = intents.length === 1 ? intents[0] : undefined;
+  if (intent !== "set" && intent !== "clear") {
+    return data(null, { status: 400 });
+  }
+  // id 形状非法、不存在、不是 Worker：统一 404（同 loader，core 对这三种
+  // 情况也不区分；404 要 throw 交给 ErrorBoundary，见 #226）。
+  if (!isPlausibleId(params.id)) {
+    throw data(null, { status: 404 });
+  }
+  const target = await getServerRepository().getUser(params.id);
+  if (target === undefined || target.role !== "worker") {
+    throw data(null, { status: 404 });
+  }
+  const store = getServerIdentityVerificationStore();
+  if (intent === "set") {
+    // 原因校验失败返回 400 落到原因字段，hold 不变；非字符串不隐式转
+    // 字符串（singleString 只收单值字符串）。
+    const reason = parseRetentionHoldReason(singleString(form, "reason"));
+    if ("error" in reason) {
+      return data({ reasonError: reason.error }, { status: 400 });
+    }
+    await store.setRetentionHold(params.id, {
+      reason: reason.text,
+      by: user.id,
+      at: new Date(),
+    });
+  } else {
+    await store.clearRetentionHold(params.id);
+  }
+  return redirect(`/operator/workers/${params.id}`);
+}
+
 export function meta({ loaderData }: Route.MetaArgs) {
   // 404 / 403 时框架不走本模块的 meta，loaderData 回退默认语言 en。
   return [
@@ -216,6 +276,8 @@ export function meta({ loaderData }: Route.MetaArgs) {
 export default function OperatorWorkerBanHistoryPage() {
   const { lang, workerName, avatarSrc, rows, identity } =
     useLoaderData<typeof loader>();
+  // 标记表单的字段错误（action 400 时下发）；过了序列化，先确认形状再取。
+  const reasonError = holdReasonErrorOf(useActionData<typeof action>());
   // seq 是全平台共用序号，不下发；行 key 在组件里按位置生成。
   const keyedRows = rows.map((row, index) => ({ ...row, key: index }));
   const columns: DataTableColumn<(typeof keyedRows)[number]>[] = [
@@ -275,8 +337,8 @@ export default function OperatorWorkerBanHistoryPage() {
           />
         </div>
       </div>
-      {/* 只读身份核验区块（#2649）：在页头与 Ban 历史表之间。 */}
-      <WorkerIdentitySection lang={lang} identity={identity} />
+      {/* 身份核验区块（#2649）：在页头与 Ban 历史表之间；标记表单的错误由本页 action 下发（#2650）。 */}
+      <WorkerIdentitySection lang={lang} identity={identity} reasonError={reasonError} />
       <DataTable
         columns={columns}
         rows={keyedRows}
