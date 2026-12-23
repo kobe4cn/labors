@@ -6808,6 +6808,25 @@ test.describe.serial("主链路", () => {
       expect(await geoCalls()).toBe(0);
       const note = page.getByTestId("distance-note");
       await expect(note).toContainText("Ōtāhuhu");
+      // 位置行（#2626 Browser check）：左边可见的是当前依据（常驻地址
+      // 「Ōtāhuhu, Auckland」或「当前位置」），右边小号按钮可见短文案、
+      // 可访问名称保留完整文案；整行只占一行（行高等于按钮高度），按钮
+      // 触控区不小于 44×44。
+      const row = page.getByTestId("location-row");
+      const basisText = row.locator(".truncate");
+      const expectLocationRow = async (basis: string, buttonText: string) => {
+        await expect(basisText).toHaveText(basis);
+        const rowButton = row.getByRole("button");
+        await expect(rowButton).toHaveText(buttonText);
+        const line = await row.locator(":scope > div").first().boundingBox();
+        const box = await rowButton.boundingBox();
+        expect(box!.height).toBeGreaterThanOrEqual(44);
+        expect(box!.width).toBeGreaterThanOrEqual(44);
+        expect(line!.height).toBeLessThanOrEqual(box!.height + 1);
+        await expect(basisText).toHaveCSS("text-overflow", "ellipsis");
+        await expect(basisText).toHaveCSS("white-space", "nowrap");
+      };
+      await expectLocationRow("Ōtāhuhu, Auckland", "Current location");
       await expect(otaCard.getByTestId("job-distance")).toHaveText("<1 km");
       await expect(mwCard.getByTestId("job-distance")).toHaveText("~3 km");
       await expect
@@ -6822,6 +6841,7 @@ test.describe.serial("主链路", () => {
       await expect(
         page.getByRole("button", { name: "Use home address", exact: true }),
       ).toBeVisible();
+      await expectLocationRow("Current location", "Home address");
       await expect(mwCard.getByTestId("job-distance")).toHaveText(
         "<1 km · by current location",
       );
@@ -6857,6 +6877,7 @@ test.describe.serial("主链路", () => {
       });
       await expect(zhHomeButton).toBeVisible();
       await expect(note).toHaveText("距离按你的当前位置估算");
+      await expectLocationRow("当前位置", "改回常驻地址");
       await expect(mwCard.getByTestId("job-distance")).toHaveText(
         "<1 km · 按当前位置",
       );
@@ -6877,6 +6898,7 @@ test.describe.serial("主链路", () => {
       await expect(zhCurrentButton).toBeVisible();
       await expect(zhHomeButton).toHaveCount(0);
       await expect(note).toHaveText("距离按你的常驻地址估算：Ōtāhuhu, Auckland");
+      await expectLocationRow("Ōtāhuhu, Auckland", "当前位置");
       await expect(otaCard.getByTestId("job-distance")).toHaveText("<1 km");
       await expect(mwCard.getByTestId("job-distance")).toHaveText("约 3 km");
       await expect
