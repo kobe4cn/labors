@@ -5177,6 +5177,140 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 原 No-show 的 Worker 不能再抢同一张单（#2659，票面 Browser check；
+  // #2557 的验收标准）：判 No-show 后 Requester 用 Core 命令重新放出，原
+  // Worker 打开详情页看到的是 Grab 表单（不是「查看我的工单」入口），点
+  // Grab 被拒，提示框显示 noShowOnThisJob 文案（中英文各一次），不生成
+  // Assignment、Job 仍 open、「我的工单」进行中为空；同一名 Worker 抢别
+  // 的单照常成功，另一个 Worker 抢这张单成功。现建 Requester 与两个
+  // Worker（号段 +64210002659x），自带登录，不弄脏共享账号。没有 No-show
+  // 种子数据：同 #2660，把 Time Window 挪到 2 小时前跑一轮 noShowRule。
+  test("原 No-show 的 Worker 重新放出后再抢同一张单被拒（中英文提示），抢别的单不受影响、另一个 Worker 能抢（#2659）", async ({
+    browser,
+  }) => {
+    const requester = await repo.createUser({
+      phone: "+642100026590",
+      role: "requester",
+    });
+    const noShowWorker = await repo.createUser({
+      phone: "+642100026591",
+      role: "worker",
+    });
+    const nextWorker = await repo.createUser({
+      phone: "+642100026592",
+      role: "worker",
+    });
+    // 两个 Worker 都要有资料：常驻 Ōtāhuhu、Category / Equipment 全选，
+    // 详情页才看得到这张单（没资料时 Worker 详情页对开放单 404）。
+    for (const worker of [noShowWorker, nextWorker]) {
+      await repo.saveWorkerProfile({
+        userId: worker.id,
+        homeSuburb: "Ōtāhuhu",
+        homeCity: "Auckland",
+        radiusKm: 50,
+        categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+        equipment: [...EQUIPMENT_IDS],
+      });
+    }
+
+    const job = await publishE2eJob(requester.id, "E2E no-show regrab job");
+    const otherJob = await publishE2eJob(requester.id, "E2E no-show other job");
+    const judgedAssignment = await grab(noShowWorker.id, job.id);
+    const moved = await pool.query(
+      "update jobs set time_window_start = now() - interval '2 hours', time_window_end = now() + interval '3 hours' where id = $1",
+      [job.id],
+    );
+    expect(moved.rowCount).toBe(1);
+    await noShowRule({ repo: rawRepo, notifier: new FakeNotifier() })(
+      new Date(),
+    );
+    const judged = await repo.getAssignment(judgedAssignment.id);
+    expect(judged?.status).toBe("withdrawn");
+    expect(judged?.noShowAt).toBeInstanceOf(Date);
+    // 重新放出走 Requester 页面的同一条 Core 命令（页面按钮 #2660 已验）。
+    const reopened = await marketplace().reopenAfterNoShow(requester.id, job.id);
+    expect(reopened.status).toBe("open");
+
+    const assignmentsOnJob = async () =>
+      (await repo.listAssignments()).filter((a) => a.jobId === job.id);
+    const before = await assignmentsOnJob();
+    expect(before).toHaveLength(1);
+
+    const noShowContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const nextContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const page = await noShowContext.newPage();
+      const detailPath = `/worker/jobs/${job.id}`;
+
+      // 1. 原 Worker 打开重新放出的单：有 Grab 按钮，没有本单入口。
+      await login(page, "+642100026591", detailPath);
+      const grabButton = page.getByRole("button", { name: "Grab this job" });
+      await expect(grabButton).toBeEnabled();
+
+      // 2. 点 Grab：留在详情页，提示框出 noShowOnThisJob 英文文案，按钮
+      //    仍可用；不生成 Assignment，Job 仍 open。
+      await grabButton.click();
+      const enAlert = page.getByRole("alert").filter({
+        hasText:
+          "You were marked a No-show on this job and can't grab it again.",
+      });
+      await expect(enAlert).toBeVisible();
+      await expect(page).toHaveURL(new RegExp(`${detailPath}$`));
+      await expect(grabButton).toBeEnabled();
+      await expect
+        .poll(async () => (await assignmentsOnJob()).length)
+        .toBe(1);
+      expect((await repo.getJob(job.id))?.status).toBe("open");
+
+      // 3. 中文界面再点一次：提示框是中文文案。
+      await switchLang(page, "zh-CN", detailPath);
+      const zhGrab = page.getByRole("button", { name: "抢单", exact: true });
+      await expect(zhGrab).toBeEnabled();
+      await zhGrab.click();
+      await expect(
+        page.getByRole("alert").filter({
+          hasText: "你在这张工单上已被判定 No-show（未到场），不能再抢这单。",
+        }),
+      ).toBeVisible();
+      await expect
+        .poll(async () => (await assignmentsOnJob()).length)
+        .toBe(1);
+      expect((await repo.getJob(job.id))?.status).toBe("open");
+
+      // 4. 「我的工单」进行中为空：这张单没有变成他的进行中工单。
+      await page.goto("/worker/assignments");
+      await expect(page.getByText("还没有进行中的工单")).toBeVisible();
+
+      // 5. 同一名 Worker 抢别的单不受影响。
+      await page.goto(`/worker/jobs/${otherJob.id}`);
+      await page.getByRole("button", { name: "抢单", exact: true }).click();
+      await expect(page).toHaveURL(/\/worker\/assignments\/[^/]+$/);
+      expect((await repo.getJob(otherJob.id))?.status).toBe("grabbed");
+      await switchLang(page, "en", "/worker/jobs");
+
+      // 6. 另一个 Worker 抢这张单成功。
+      const nextPage = await nextContext.newPage();
+      await login(nextPage, "+642100026592", detailPath);
+      await nextPage.getByRole("button", { name: "Grab this job" }).click();
+      await expect(nextPage).toHaveURL(/\/worker\/assignments\/[^/]+$/);
+      await expect
+        .poll(async () => (await assignmentsOnJob()).length)
+        .toBe(2);
+      const after = await assignmentsOnJob();
+      expect(
+        after.find((a) => a.status === "grabbed")?.workerId,
+      ).toBe(nextWorker.id);
+      expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+    } finally {
+      await noShowContext.close();
+      await nextContext.close();
+    }
+  });
+
   test("不存在的 jobId 与别的 Requester 的 Job：都是 404 错误页", async () => {
     const page = requesterPage!;
     const missing = await page.goto("/requester/jobs/does-not-exist");
