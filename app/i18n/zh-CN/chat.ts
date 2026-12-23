@@ -18,6 +18,9 @@ const zhCN: Record<keyof typeof enChat, string> = {
   "chat.send": "发送",
   "chat.readOnly": "这张工单已验收，聊天只读。",
   "chat.readOnly.noShow": "这张工单已被判定 No-show，聊天只读。",
+  // No-show 误判成立（#2731）：聊天仍只读，但不再是「被判 No-show」；
+  // 裁定维持或未裁定仍是上面那条。
+  "chat.readOnly.noShowOverturned": "工人已不在这张单上，聊天只读。",
   "chat.readOnly.jobCancelled": "这张工单已取消，聊天只读。",
   "chat.error.body": "请输入 1–2000 个字符的消息。",
 };
