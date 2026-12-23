@@ -60,6 +60,7 @@ import {
   isTopUpAlreadyPaidError,
   isTopUpAlreadyPendingError,
 } from "../core/marketplace";
+import { currentAssignmentForRow } from "../core/marketplace/current-assignment-for-row";
 import type {
   Assignment,
   GeoFix,
@@ -350,11 +351,18 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // currentAssignmentForJob，和 cancelJob 的找法一致）。聊天入口（#1529）
   // 只下发拼好的链接（chatHref），同样不另外下发裸的 assignmentId。
   const assignment = currentAssignmentForJob(assignments, job.id);
+  // 列表行的「当前 Assignment」（#2661 口径，#2687）：工人卡片（收藏 /
+  // 拉黑）与 markWorker action 用它——重新放出、还没人再 Grab（Job open、
+  // 当前是带 noShowAt 的 A1）时为 undefined，工人卡片不显示、强行 POST
+  // 409；再次 Grab 后自然指向 A2。不能并进上面的 assignment：No-show 卡片
+  // （Job 仍是 grabbed）、取消阶段和聊天链接要拿到 A1。
+  const workerAssignment = currentAssignmentForRow(job, assignments);
   // 聊天入口在当前 Assignment 被判 No-show 或 Job 已取消时改成「查看聊天
   // 记录」（#2685）：原因判断复用核心 chatReadOnlyReason；accepted 单入口
-  // 照旧显示「聊天」（聊天页本身只读）。No-show 单重新放出、发单方再取消
-  // 或有人新 Grab 后，当前 Assignment 换成新那条（currentAssignmentForJob
-  // 取未放弃的最后一条），入口自然恢复「聊天」——预期行为。
+  // 照旧显示「聊天」（聊天页本身只读）。No-show 单重新放出、还没人再
+  // Grab 时当前 Assignment 仍是带 noShowAt 的 A1（#2687 拍板：入口保持
+  // 「查看聊天记录」指向 A1 的只读历史）；有人新 Grab 后当前 Assignment
+  // 换成新那条，入口恢复「聊天」。
   const chatReadOnly =
     assignment === undefined ? null : chatReadOnlyReason(assignment, job.status);
   const chatHistoryOnly =
@@ -695,10 +703,22 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 且当前 Assignment 就是那条已判 No-show 的 withdrawn 记录时，卡片
   // 继续显示标题与判定时间，再加一句「本单已取消，将全额退还」。重新放出
   // 后 Job 回 open，那条记录在被新 Grab 取代之前仍是「当前 Assignment」，
-  // 所以条件必须限定 cancelled（#2660：放出后卡片消失）。只下发拼好的
-  // 展示文字，不下发 workerId、名字、手机号。
+  // 所以条件必须限定 cancelled（#2660：完整卡片消失，按钮与时限不再
+  // 出现）。只下发拼好的展示文字，不下发 workerId、名字、手机号。
   const noShowCancelledAtText =
     job.status === "cancelled" &&
+    assignment !== undefined &&
+    assignment.status === "withdrawn" &&
+    assignment.noShowAt !== undefined
+      ? formatDateTime(assignment.noShowAt, lang)
+      : null;
+  // 重新放出、还没人再 Grab 的说明（#2687 拍板）：Job 回 open 且当前
+  // Assignment 是带 noShowAt 的 withdrawn 记录时，No-show 卡片退化为
+  // 一张精简说明卡——只有标题与判定时间，没有时限、退款和任何按钮，
+  // 也不显示工人名字。再次 Grab 后当前 Assignment 换成新那条，条件
+  // 自然不成立。同 #2684 只下发展示文字，不下发 workerId。
+  const noShowReopenedAtText =
+    job.status === "open" &&
     assignment !== undefined &&
     assignment.status === "withdrawn" &&
     assignment.noShowAt !== undefined
@@ -832,22 +852,25 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 对接单 Worker 的 Favorite / Block 标记（#739）：有未放弃 Assignment 的
   // 单才有这张卡（canMarkWorker，布尔开关 + 可空值的写法同 canRate /
   // myRating），Grab 后取消的单（Assignment withdrawn 但未放弃）也算。
+  // #2687：口径换成列表行的 currentAssignmentForRow——重新放出、还没人
+  // 再 Grab（Job open、当前是带 noShowAt 的 A1）时没有「对接的 Worker」，
+  // 卡片连同头像一起不显示；再次 Grab 后指向 A2。
   // 标记每次请求现查、不缓存（多实例部署）；不下发 workerId 或其他
   // Worker 信息（唯一例外是下面的头像），owner 是会话用户（个人名义，
   // Organization 归 #740）。
-  const canMarkWorker = assignment !== undefined;
+  const canMarkWorker = workerAssignment !== undefined;
   // Worker 头像（#2522，ADR 0021「头像的可见窗口」）：ADR 0013 / #739 /
   // #874 下 Requester 页不暴露 Worker 身份，头像是唯一例外，只下发拼好
   // 的 /photos/<selfieRef>，不带 workerId 或名字。窗口判断与 /photos 的
   // 自拍授权复用同一个 selfieWindowOpen，用同一条未放弃的 Assignment 和
   // 同一个 disputeRecord；窗口关着（含 withdrawn 但未放弃的单）就不查
-  // 核验记录。
+  // 核验记录。#2687：随 canMarkWorker 一起换 workerAssignment 口径。
   const workerAvatarSrc =
-    assignment !== undefined &&
-    selfieWindowOpen(assignment, disputeRecord?.resolvedAt, new Date())
+    workerAssignment !== undefined &&
+    selfieWindowOpen(workerAssignment, disputeRecord?.resolvedAt, new Date())
       ? await loadWorkerAvatarSrc(
           getServerIdentityVerificationStore(),
-          assignment.workerId,
+          workerAssignment.workerId,
         )
       : null;
   // 页面过期防护（PROJECT.md「防页面过期」）：页面不显示是哪位 Worker，
@@ -857,9 +880,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // variationIndex。
   const markWorkerSeq = assignments.filter((a) => a.jobId === job.id).length;
   const workerMark =
-    assignment === undefined
+    workerAssignment === undefined
       ? null
-      : ((await repo.getRequesterMark(user.id, assignment.workerId)) ?? null);
+      : ((await repo.getRequesterMark(user.id, workerAssignment.workerId)) ??
+        null);
   const disputeView =
     assignment === undefined
       ? null
@@ -1076,6 +1100,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // No-show 的 withdrawn 记录时下发判定时间，卡片只剩标题、判定时间
     // 与「本单已取消，将全额退还」；null 时这块不渲染。
     noShowCancelledAtText,
+    // 重新放出、还没人再 Grab 的精简说明（#2687）：下发判定时间，卡片
+    // 只有标题与判定时间一行，没有时限、退款和任何按钮；null 时不渲染。
+    noShowReopenedAtText,
     // 重新放出（#2660）：门槛满足（canReopenAfterNoShow）时 No-show
     // 卡片里才有「重新放出」按钮；false 时按钮不渲染，强行 POST 由
     // action 的 Core 门槛拒绝。
@@ -1135,7 +1162,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // 聊天入口（#1529）：有未放弃的 Assignment 才给链接，本人的单和
     // Organization 的 Member 代看都一样。不看 Job 状态（已取消、已验收
     // 的单只要 Assignment 还在就照样能进聊天页）；能否查看由聊天页自己
-    // 的门禁判定，规则与本页归属门一致，这里不再查成员关系。
+    // 的门禁判定，规则与本页归属门一致，这里不再查成员关系。重新放出、
+    // 还没人再 Grab 时 assignment 仍是带 noShowAt 的 A1，链接指向 A1
+    // 的只读历史（#2687 拍板）；再次 Grab 后自然指向新 Assignment。
     chatHref: assignment === undefined ? null : `/assignments/${assignment.id}/chat`,
     // 入口文案在「聊天」与「查看聊天记录」间切换（#2685），链接不变。
     chatHistoryOnly,
@@ -2058,14 +2087,14 @@ export async function action({ request, params }: Route.ActionArgs) {
     }
   }
   // 收藏 / 拉黑接单的 Worker（#739）：目标 Worker 取自服务端读到的本单
-  // 在用的 Assignment（写法同 rate 分支），表单不提交 workerId——夹带的
-  // 字段被忽略。kind 用 getAll 取（挡重复字段与 File，写法同 rate 的
-  // score），原样传给命令层由它的白名单抛 400（路由不重复校验）；
-  // 目标不是 Worker 账号已由命令层映射成 404，这里不接。
+  // 在用的 Assignment（#2687 起与页面同口径：currentAssignmentForRow——
+  // 重新放出、还没人再 Grab 时取不到，409；再次 Grab 后落在 A2 上），
+  // 表单不提交 workerId——夹带的字段被忽略。kind 用 getAll 取（挡重复
+  // 字段与 File，写法同 rate 的 score），原样传给命令层由它的白名单抛
+  // 400（路由不重复校验）；目标不是 Worker 账号已由命令层映射成 404，
+  // 这里不接。
   if (intent === "markWorker" || intent === "unmarkWorker") {
-    const assignment = assignments.find(
-      (a) => a.jobId === job.id && a.abandonedAt === undefined,
-    );
+    const assignment = currentAssignmentForRow(job, assignments);
     if (assignment === undefined) {
       return data({ conflict: true, intent }, { status: 409 });
     }
@@ -2314,6 +2343,7 @@ export default function RequesterJobDetailPage() {
     cancelNoShow,
     noShow,
     noShowCancelledAtText,
+    noShowReopenedAtText,
     canReopen,
     reopen,
     cancelCheckedIn,
@@ -3058,16 +3088,21 @@ export default function RequesterJobDetailPage() {
           </Card>
         </div>
       )}
-      {/* No-show 卡片（#2603、#2684）：当前 Assignment 已判 No-show 且
-          Job 处于 grabbed 时显示——判定时间、自动取消时限（判定后 2 小时
-          与 Time Window 结束取较早者，只做展示，真到期由调度进程取消，
-          Web 进程里不起定时器）与退款金额（Job 价格与 Service Fee 分两
-          行，ADR 0004）。按钮打开 #2602 已接好的取消确认框；底部通用
-          「取消 Job」按钮保留（cancelNoShow 时确认框本身就是全退正文）。
-          Job 已取消（手动取消与自动取消，ADR 0022 落库结果相同）后卡片
-          仍在，只剩标题、判定时间与「本单已取消，将全额退还」一句，时限、
-          金额和按钮都不出现；重新放出后 Job 回 open，卡片消失（#2660）。 */}
-      {(noShow !== null || noShowCancelledAtText !== null) && (
+      {/* No-show 卡片（#2603、#2684、#2687）：当前 Assignment 已判
+          No-show 且 Job 处于 grabbed 时显示完整卡——判定时间、自动取消
+          时限（判定后 2 小时与 Time Window 结束取较早者，只做展示，真
+          到期由调度进程取消，Web 进程里不起定时器）与退款金额（Job
+          价格与 Service Fee 分两行，ADR 0004）。按钮打开 #2602 已接好的
+          取消确认框；底部通用「取消 Job」按钮保留（cancelNoShow 时确认
+          框本身就是全退正文）。Job 已取消（手动取消与自动取消，ADR 0022
+          落库结果相同）后卡片仍在，只剩标题、判定时间与「本单已取消，
+          将全额退还」一句，时限、金额和按钮都不出现；重新放出、还没人
+          再 Grab（#2687）时退化为精简说明卡——只有标题与判定时间一行，
+          没有时限、退款和任何按钮，也不显示工人名字（#2660 去掉的是
+          带操作的完整卡片）。 */}
+      {(noShow !== null ||
+        noShowCancelledAtText !== null ||
+        noShowReopenedAtText !== null) && (
         <Card>
           <h2 className="text-base font-semibold">
             {t(lang, "requester.jobDetail.noShow.title")}
@@ -3077,7 +3112,11 @@ export default function RequesterJobDetailPage() {
               <dt className="text-muted-foreground">
                 {t(lang, "requester.jobDetail.noShow.markedAt")}
               </dt>
-              <dd>{noShow?.noShowAtText ?? noShowCancelledAtText}</dd>
+              <dd>
+                {noShow?.noShowAtText ??
+                  noShowCancelledAtText ??
+                  noShowReopenedAtText}
+              </dd>
             </div>
             {noShow !== null && (
               <>
@@ -3106,7 +3145,7 @@ export default function RequesterJobDetailPage() {
               </>
             )}
           </dl>
-          {noShow !== null ? (
+          {noShow !== null && (
             <>
               <p className="mt-2 text-sm text-muted-foreground">
                 {t(lang, "requester.jobDetail.noShow.refundNote")}
@@ -3182,8 +3221,11 @@ export default function RequesterJobDetailPage() {
                 )}
               </div>
             </>
-          ) : (
-            /* 已取消（#2684）：只读说明，不动钱也不再有任何操作入口。 */
+          )}
+          {/* 已取消（#2684）：只读说明，不动钱也不再有任何操作入口。
+              #2687 的精简说明卡（重新放出、还没人再 Grab）没有任何
+              说明文字，只有上面的标题与判定时间一行。 */}
+          {noShowCancelledAtText !== null && (
             <p className="mt-2 text-sm text-muted-foreground">
               {t(lang, "requester.jobDetail.noShow.cancelledNote")}
             </p>
@@ -4079,11 +4121,14 @@ export default function RequesterJobDetailPage() {
       )}
       {/* 对接单 Worker 的 Favorite / Block 标记（#739）：有未放弃
           Assignment 时显示（含 Grab 后取消的单，Assignment withdrawn 但
-          未放弃，与评分分支同口径）。Favorite 与 Block 互斥（后写覆盖），
-          未标记时给两个按钮、已标记时只显示当前状态和「取消」；标 Block
-          不影响这张已接下的单（#874 的设计）。文案不带 Worker 名字
-          （loader 不下发 Worker 名字等身份信息）。唯一例外是头像
-          （#2522，ADR 0021）：可见窗口内才有，alt 用不带名字的通用文案。 */}
+          未放弃，与评分分支同口径）。#2687：重新放出、还没人再 Grab
+          （Job open、当前是带 noShowAt 的 A1）时不显示——canMarkWorker
+          已随 workerAssignment 换成列表行口径。Favorite 与 Block 互斥
+          （后写覆盖），未标记时给两个按钮、已标记时只显示当前状态和
+          「取消」；标 Block 不影响这张已接下的单（#874 的设计）。文案
+          不带 Worker 名字（loader 不下发 Worker 名字等身份信息）。唯一
+          例外是头像（#2522，ADR 0021）：可见窗口内才有，alt 用不带名字
+          的通用文案。 */}
       {canMarkWorker && (
         <Card>
           <div className="flex items-center gap-3">

@@ -99,6 +99,10 @@ const DETAIL_BASE = {
   // withdrawn 记录时下发判定时间（只下发展示文字，不带工人身份），
   // 卡片只剩标题、判定时间与「本单已取消，将全额退还」。
   noShowCancelledAtText: null as string | null,
+  // #2687 loader 新增：重新放出、还没人再 Grab（Job open、当前 Assignment
+  // 是带 noShowAt 的 withdrawn 记录）时下发判定时间，卡片退化为精简
+  // 说明卡——只有标题与判定时间一行，没有时限、退款和任何按钮。
+  noShowReopenedAtText: null as string | null,
   cancelCheckedIn: false,
   cancelCallOutFeeCents: null as number | null,
   cancelRefundCents: null as number | null,
@@ -4909,6 +4913,120 @@ describe("/requester/jobs/:jobId 渲染：重新放出按钮与 No-show 状态�
     );
     expect(cardCancel).toHaveLength(1);
     expect(cardCancel[0]).toContain("bg-destructive");
+  });
+});
+
+// 重新放出、还没人再 Grab 的详情页（#2687）：No-show 卡片退化为精简
+// 说明卡（只有标题与判定时间一行），工人卡片（收藏 / 拉黑）与头像
+// 不渲染，聊天入口是「查看聊天记录」；再次 Grab（A2）后工人卡片恢复、
+// 聊天入口恢复「聊天」、精简说明卡消失。
+describe("/requester/jobs/:jobId 渲染：重新放出后的精简说明卡与工人卡片（#2687）", () => {
+  /** 重新放出、还没人再 Grab：loader 下发的口径（canMarkWorker false）。 */
+  const REOPENED: DetailData = {
+    ...DETAIL,
+    status: "open" as BadgeStatus,
+    canMarkWorker: false,
+    chatHref: "/assignments/a-1/chat",
+    chatHistoryOnly: true,
+    noShowReopenedAtText: "12 Jan 2027, 9:30 am",
+  };
+  /** 另一个 Worker 再次 Grab（A2）：工人卡片恢复、聊天入口恢复。 */
+  const REGRABBED: DetailData = {
+    ...REOPENED,
+    status: "grabbed" as BadgeStatus,
+    canMarkWorker: true,
+    markWorkerSeq: 2,
+    chatHref: "/assignments/a-2/chat",
+    chatHistoryOnly: false,
+    noShowReopenedAtText: null,
+  };
+
+  /** No-show 卡（标题 h2 是 title 的那张 Card）；先断言恰好一张再返回。 */
+  function noShowCard(html: string, title: string): string {
+    const cards = cardContents(html).filter((card) =>
+      headingTagsByName(card, 2, title).length === 1,
+    );
+    expect(cards, "No-show 卡没渲染").toHaveLength(1);
+    return cards[0]!;
+  }
+
+  /** 卡片里 <dl> 的 <dt>/<dd> 行：标签与值成对返回（#1101：按元素断言）。 */
+  function dlRows(card: string): string[][] {
+    return [
+      ...card.matchAll(
+        /<dt[^>]*>([\s\S]*?)<\/dt><dd[^>]*>([\s\S]*?)<\/dd>/g,
+      ),
+    ].map((match) => [
+      match[1]!.replace(/<[^>]+>/g, "").trim(),
+      match[2]!.replace(/<[^>]+>/g, "").trim(),
+    ]);
+  }
+
+  it("en：精简说明卡只有标题和判定时间一行，时限、退款、取消说明与全部按钮都不出现；工人卡片与头像不渲染，聊天入口是「View chat history」指向 A1", () => {
+    const html = renderDetail(REOPENED);
+
+    expect(html).toContain("Garden tidy-up");
+    const card = noShowCard(html, "Worker marked as No-show");
+    // 只有一行：判定时间。没有自动取消时限、两行退款金额。
+    expect(dlRows(card)).toEqual([["Marked at", "12 Jan 2027, 9:30 am"]]);
+    // 没有任何说明文字（连「本单已取消」也没有）、没有任何按钮。
+    expect(textsOf(card, "p")).toEqual([]);
+    expect(buttonTagsByName(html, "Cancel and refund in full")).toEqual([]);
+    expect(buttonTagsByName(html, "Re-release to other workers")).toEqual([]);
+    expect(buttonTagsByName(html, "Remove")).toEqual([]);
+    // 工人卡片整体不渲染：标题、收藏 / 拉黑表单、头像都没有。
+    expect(html).not.toContain("This worker");
+    expect(html.match(/name="intent" value="markWorker"/g)).toBeNull();
+    expect(html.match(/name="intent" value="unmarkWorker"/g)).toBeNull();
+    expect(imgSrcsByName(html, "Worker profile photo")).toEqual([]);
+    // 聊天入口：「View chat history」指向 A1，原「Chat」文案不出现。
+    expect(linkHrefsByName(html, "View chat history")).toEqual([
+      "/assignments/a-1/chat",
+    ]);
+    expect(linkHrefsByName(html, "Chat")).toEqual([]);
+  });
+
+  it("zh-CN：精简说明卡只有标题和「判定时间」，工人卡片不渲染，聊天入口是「查看聊天记录」", () => {
+    const html = renderDetail(REOPENED, "zh-CN");
+
+    expect(html).toContain("Garden tidy-up");
+    const card = noShowCard(html, "工人已被判定 No-show（未到场）");
+    expect(dlRows(card)).toEqual([["判定时间", "12 Jan 2027, 9:30 am"]]);
+    expect(textsOf(card, "p")).toEqual([]);
+    expect(buttonTagsByName(html, "取消并全额退款")).toEqual([]);
+    expect(buttonTagsByName(html, "重新放出")).toEqual([]);
+    expect(html).not.toContain("这位工人");
+    expect(html.match(/name="intent" value="markWorker"/g)).toBeNull();
+    expect(linkHrefsByName(html, "查看聊天记录")).toEqual([
+      "/assignments/a-1/chat",
+    ]);
+    expect(linkHrefsByName(html, "聊天")).toEqual([]);
+  });
+
+  it("en：再次 Grab（A2）后工人卡片恢复（收藏 / 拉黑按钮 + markWorkerSeq=2），聊天入口恢复「Chat」指向 A2，精简说明卡消失", () => {
+    const html = renderDetail(REGRABBED);
+
+    // No-show 卡（含精简版）整体不渲染。
+    expect(textsOf(html, "h2")).not.toContain("Worker marked as No-show");
+    // 工人卡片恢复：两个标记按钮各带 intent 与 kind。
+    expect(html).toContain("Favorite this worker");
+    expect(html).toContain("Block this worker");
+    expect(html.match(/name="intent" value="markWorker"/g)).toHaveLength(2);
+    expect(html.match(/name="markWorkerSeq" value="2"/g)).toHaveLength(2);
+    // 聊天入口恢复「Chat」，指向新 Assignment；「View chat history」不出现。
+    expect(linkHrefsByName(html, "Chat")).toEqual(["/assignments/a-2/chat"]);
+    expect(linkHrefsByName(html, "View chat history")).toEqual([]);
+  });
+
+  it("zh-CN：再次 Grab 后工人卡片恢复，聊天入口恢复「聊天」，精简说明卡消失", () => {
+    const html = renderDetail(REGRABBED, "zh-CN");
+
+    expect(textsOf(html, "h2")).not.toContain("工人已被判定 No-show（未到场）");
+    expect(html).toContain("收藏这位工人");
+    expect(html).toContain("拉黑这位工人");
+    expect(html.match(/name="intent" value="markWorker"/g)).toHaveLength(2);
+    expect(linkHrefsByName(html, "聊天")).toEqual(["/assignments/a-2/chat"]);
+    expect(linkHrefsByName(html, "查看聊天记录")).toEqual([]);
   });
 });
 
