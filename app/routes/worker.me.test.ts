@@ -602,6 +602,33 @@ describe("/worker/me loader：Reliability 卡片（#635）", () => {
     return assignmentIds;
   }
 
+  /** 三条不同日期的轻度放弃（#2693）：时钟拨回 T0 前 3/2/1 天各放弃
+   * 一张单（slot 错开时间窗；时间窗从 2027-01-11T20:00Z 起，三天都早
+   * 于开始 24 小时以上，仍是轻度），每条结束即拨回，最后时钟停在 T0
+   * ——getReliability 的 now 与放弃时间戳共用同一假时钟。返回被放弃的
+   * assignmentId（隐私断言用）。 */
+  async function seedAbandonmentsOnThreeDays(): Promise<string[]> {
+    const { getServerMarketplace } = await import("../core/marketplace.server");
+    const marketplace = getServerMarketplace();
+    const clock = workerRouteState.clock!;
+    const assignmentIds: string[] = [];
+    for (const [slot, offsetDays] of [3, 2, 1].entries()) {
+      const before = clock.now();
+      clock.set(new Date(T0.getTime() - offsetDays * DAY_MS));
+      try {
+        const job = await seedOpenJob(workerRouteState.repo!, undefined, {
+          slot,
+        });
+        const grabbed = await marketplace.grab("worker-1", job.id);
+        await marketplace.abandon("worker-1", grabbed.id);
+        assignmentIds.push(grabbed.id);
+      } finally {
+        clock.set(before);
+      }
+    }
+    return assignmentIds;
+  }
+
   /** 一条 No-show 记录（#2548）：Grab 后由规则到点判 No-show——测试
    * 直接用 transitionAssignment 写 noShowAt（status 转 withdrawn，与
    * abandonedAt 互斥），同 app/core/marketplace.test.ts 的造数。返回
@@ -720,6 +747,49 @@ describe("/worker/me loader：Reliability 卡片（#635）", () => {
     expect(JSON.stringify(result)).not.toContain("12 Main Street");
     expect(JSON.stringify(result)).not.toContain("Mt Wellington");
     expect(JSON.stringify(result)).not.toContain("requester-1");
+  });
+
+  // #2693（验收标准 1）：明细按事件时间倒序——三条不同日期的扣分，
+  // 最新一天的排第一行。排序必须用原始时间戳做（loader 才能排对）。
+  it("三条不同日期的放弃：明细最新一天的排第一行、最早的排最后一行", async () => {
+    const { loader, commitLogin, Page } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const assignmentIds = await seedAbandonmentsOnThreeDays();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(meLoaderArgs({ Cookie: cookie }))) as {
+      reliability: LoaderReliability;
+    };
+
+    // 逐项断言顺序：T0 前一天（最新）在前、前三天（最早）在后；三条
+    // 都是轻度，各扣 5 分。
+    const dayKeys = [1, 2, 3].map((days) =>
+      formatDayKey(localDayKey(new Date(T0.getTime() - days * DAY_MS)), "en"),
+    );
+    expect(dayKeys[0]).not.toBe(dayKeys[1]);
+    expect(dayKeys[1]).not.toBe(dayKeys[2]);
+    expect(result.reliability.factors).toEqual([
+      { kind: "abandonment", severity: "light", at: dayKeys[0], deduction: 5 },
+      { kind: "abandonment", severity: "light", at: dayKeys[1], deduction: 5 },
+      { kind: "abandonment", severity: "light", at: dayKeys[2], deduction: 5 },
+    ]);
+
+    // 按元素断言页面顺序：三条 li 的可见文本依最新 → 最早出现。
+    const html = renderMe(Page, result);
+    const rows = (html.match(/<li\b[\s\S]*?<\/li>/g) ?? []).filter((li) =>
+      visibleText(li).includes("Light abandonment"),
+    );
+    expect(rows).toHaveLength(3);
+    for (const [index, key] of dayKeys.entries()) {
+      expect(visibleText(rows[index])).toContain(
+        `Light abandonment · ${key} · −5`,
+      );
+    }
+
+    // 隐私同既有用例：关联的 assignmentId 不下发。
+    for (const id of assignmentIds) {
+      expect(JSON.stringify(result)).not.toContain(id);
+    }
   });
 
   it("三条 Dispute 败诉（桩）：40 分、过低提示、不显示暂停", async () => {
