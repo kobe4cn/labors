@@ -1110,7 +1110,7 @@ describe("/worker/jobs 渲染：两行工具条（#2628）", () => {
     );
     expect(frame).not.toBeNull();
     expect(frame![1]).toContain("isolate");
-    expect(frame![1]).toContain("h-[calc(100dvh-13.25rem)]");
+    expect(frame![1]).toContain("h-[calc(100dvh-18.5rem)]");
     expect(stickyAt(html)).toBeGreaterThan(-1);
   });
 

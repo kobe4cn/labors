@@ -267,10 +267,27 @@ for (const device of DEVICES) {
           y: mapToolbarBox!.y + mapToolbarBox!.height / 2,
         });
         expect(covered, "工具行中心点被别的元素盖住").toBe(false);
+        // 地图框高度（浏览器验收）：calc 要把 root 布局的语言条也扣掉，
+        // 一进地图视图（不滚动）地图框底边就在滚动区底边（TabBar 上沿）
+        // 之上，缩放按钮和署名不用滚就看得到。前面列表滚到了底，切视图只
+        // 改查询参数、滚动区不归零，先滚回顶再量。
+        {
+          await shellScroller(page).evaluate((el) => {
+            el.scrollTop = 0;
+          });
+          const frameBox = await frame.boundingBox();
+          const scrollerBox = await shellScroller(page).boundingBox();
+          expect(frameBox).not.toBeNull();
+          expect(scrollerBox).not.toBeNull();
+          expect(
+            frameBox!.y + frameBox!.height,
+            "地图框底边超出滚动区（被 TabBar 盖住）",
+          ).toBeLessThanOrEqual(scrollerBox!.y + scrollerBox!.height);
+        }
         await takeShot(testInfo, `worker-2628-toolbar-${device.key}-${lang}-map.png`, page);
 
-        // 5. 地图视图滚到底（浏览器验收补充）：地图框比滚动区剩余高度高时
-        //    要滚动，滚动后工具行吸顶压在地图框上方——左、中、右三点
+        // 5. 地图视图滚到底（浏览器验收补充）：窄窗口（min-h-80 兜底）或
+        //    有提示时地图框可能比滚动区剩余高度高，滚动后工具行吸顶压在地图框上方——左、中、右三点
         //    elementFromPoint 都命中工具行（地图框 isolate 后 Leaflet 图层与
         //    署名层 z-[1000] 越不过 z-[1100] 的工具行）。
         await shellScroller(page).evaluate((el) => {

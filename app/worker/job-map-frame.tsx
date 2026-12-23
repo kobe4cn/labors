@@ -37,15 +37,18 @@ export function JobMapFrame({
       </Card>
     );
   }
-  // 高度按手机屏算（#2575，#2628 按紧凑两行工具条重算）：外壳头部 +
-  // 底部 TabBar 约 6.25rem，页面里地图上方是滚动区上内边距（py-4，
-  // 1rem）+ 位置行 / 工具行两行（各 min-h-11）+ 行距（gap-1×2）约
-  // 7rem，共 13.25rem——地图基本占满剩下的滚动区（竖屏时半径按钮 /
-  // 提示条在框内由视图本体排）。窄窗口兜底 min-h-80。
+  // 高度按手机屏算（#2575，#2628 按紧凑两行工具条重算）：地图框上下
+  // 要扣掉的固定高度——root 布局的语言 / 账号条（py-1.5 + min-h-11，
+  // 3.5rem，生产环境也显示，#76）、外壳头部（h-14，3.5rem）、底部
+  // TabBar（约 3.2rem）、滚动区上下内边距（py-4×2，2rem）、位置行 /
+  // 工具行两行（各 min-h-11）+ 行距（gap-1×2）约 6.1rem，共约
+  // 18.3rem，取 18.5rem——进地图视图不用滚动，缩放按钮和署名都在
+  // TabBar 上方（浏览器验收：漏扣语言条时溢出约 81px）。竖屏时半径
+  // 按钮 / 提示条在框内由视图本体排。窄窗口兜底 min-h-80。
   return (
     <div
       data-testid="job-map"
-      className="relative isolate h-[calc(100dvh-13.25rem)] min-h-80 overflow-hidden rounded-card border border-border bg-muted"
+      className="relative isolate h-[calc(100dvh-18.5rem)] min-h-80 overflow-hidden rounded-card border border-border bg-muted"
     >
       {children}
       {/* isolate（#2628）：框住整个层叠上下文，Leaflet 图层（pane 最高
