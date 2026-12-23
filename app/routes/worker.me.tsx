@@ -712,16 +712,23 @@ export default function WorkerMePage() {
             {t(lang, "worker.me.credentialsAttention")}
           </span>
         )}
-        {/* 身份核验入口（#2520）：链接旁显示当前状态，状态在 loader 推导。 */}
-        <Link
-          to="/worker/identity"
-          className="font-semibold text-primary hover:underline"
-        >
-          {t(lang, "identity.me.entry")}
-        </Link>
-        <span data-testid="identity-status" className="text-sm text-muted-foreground">
-          {t(lang, identityStatusKey(identityStatus, identityPendingResubmission))}
-        </span>
+        {/* 身份核验入口（#2520）：链接旁显示当前状态，状态在 loader 推导。
+            #2645：链接和状态文字包进同一个 identity-entry 容器成一组，
+            不再和上面的资质入口挤在同一层，状态归属更清楚。 */}
+        <div data-testid="identity-entry" className="flex items-center gap-2">
+          <Link
+            to="/worker/identity"
+            className="font-semibold text-primary hover:underline"
+          >
+            {t(lang, "identity.me.entry")}
+          </Link>
+          <span
+            data-testid="identity-status"
+            className="text-sm text-muted-foreground"
+          >
+            {t(lang, identityStatusKey(identityStatus, identityPendingResubmission))}
+          </span>
+        </div>
         {/* Auto-Grab Rule 入口（#1907）：条件在独立子页设置。 */}
         <Link
           to="/worker/me/auto-grab"

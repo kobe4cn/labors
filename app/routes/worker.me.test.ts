@@ -2821,6 +2821,32 @@ describe("/worker/me 渲染：身份核验入口（#2520）", () => {
     }
   }
 
+  // #2645：身份核验链接和状态文字成组（同一个 identity-entry 容器），
+  // 「我的资质」入口不在这个容器里，状态归属不再和资质入口挤在一起。
+  for (const lang of ["en", "zh-CN"] as const) {
+    it(`${lang}：identity-entry 容器恰好一个，含核验链接与状态文字；资质链接存在且唯一、不在容器里`, async () => {
+      const { loader, commitLogin, Page } = await loadMe();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      await seedIdentityState("none");
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+      const data = await loader(meLoaderArgs({ Cookie: cookie }));
+
+      const html = renderMe(Page, { ...data, lang });
+
+      // 容器内没有嵌套 div，非贪婪截取正好是整个容器；先断言恰好一个。
+      const entries =
+        html.match(/<div data-testid="identity-entry"[^>]*>[\s\S]*?<\/div>/g) ??
+        [];
+      expect(entries).toHaveLength(1);
+      expect(entries[0]).toContain('href="/worker/identity"');
+      expect(entries[0]).toContain('data-testid="identity-status"');
+      expect(linkHrefsByName(html, t(lang, "worker.me.credentialsLink"))).toEqual(
+        ["/worker/credentials"],
+      );
+      expect(entries[0]).not.toContain("/worker/credentials");
+    });
+  }
+
   it("loader 只下发状态与布尔，不带核验记录；查询次数 latestFor 1 次、verifiedWorkerIds 1 次", async () => {
     const { loader, commitLogin } = await loadMe();
     await seedWorkerRouteUsers(workerRouteState.repo!);
