@@ -5303,29 +5303,31 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
   });
 });
 
-describe("/requester/jobs/:jobId：No-show 后取消（#2602）", () => {
-  /** 发布（general-repair：费率 5% + $0.30，FEE 630）→ Grab → 拨过
-   *  No-show 截止（窗口开始 2027-01-11T20:00Z + 默认宽限 30 分钟）并跑
-   *  一轮 noShowRule 判定。没有 No-show 种子数据，照 marketplace.test.ts
-   *  「No-show 判定后再签到被拒…（#2547）」的写法自己造。 */
-  async function noShowJudgedJob() {
-    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
-    const job = await publishMyJob(marketplace);
-    const grabbed = await marketplace.grab("worker-1", job.id);
-    workerRouteState.clock!.set(new Date("2027-01-11T20:30:00Z"));
-    await noShowRule({
-      repo: workerRouteState.repo!,
-      notifier: new FakeNotifier(),
-    })(
-      workerRouteState.clock!.now(),
-    );
-    const judged = await workerRouteState.repo!.getAssignment(grabbed.id);
-    expect(judged?.status).toBe("withdrawn");
-    expect(judged?.noShowAt).toBeDefined();
-    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
-    return { requesterJobDetail, commitLogin, marketplace, job, grabbed, cookie };
-  }
+/** 发布（general-repair：费率 5% + $0.30，FEE 630）→ Grab → 拨过
+ *  No-show 截止（窗口开始 2027-01-11T20:00Z + 默认宽限 30 分钟）并跑
+ *  一轮 noShowRule 判定，时钟停在判定时刻 20:30Z：距窗口结束 22:00Z
+ *  90 分钟，正好等于重新放出门槛（宽限 30 + 路程 60，#2660 用）。没有
+ *  No-show 种子数据，照 marketplace.test.ts「No-show 判定后再签到被拒…
+ *  （#2547）」的写法自己造。#2602、#2660 两个 describe 共用。 */
+async function noShowJudgedJob() {
+  const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+  const job = await publishMyJob(marketplace);
+  const grabbed = await marketplace.grab("worker-1", job.id);
+  workerRouteState.clock!.set(new Date("2027-01-11T20:30:00Z"));
+  await noShowRule({
+    repo: workerRouteState.repo!,
+    notifier: new FakeNotifier(),
+  })(
+    workerRouteState.clock!.now(),
+  );
+  const judged = await workerRouteState.repo!.getAssignment(grabbed.id);
+  expect(judged?.status).toBe("withdrawn");
+  expect(judged?.noShowAt).toBeDefined();
+  const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+  return { requesterJobDetail, commitLogin, marketplace, job, grabbed, cookie };
+}
 
+describe("/requester/jobs/:jobId：No-show 后取消（#2602）", () => {
   it("已判 No-show 的 grabbed 单：loader 下发 canCancel true、cancelNoShow true，金额为 SECURED / FEE 净额两笔", async () => {
     const { requesterJobDetail, job, cookie } = await noShowJudgedJob();
 
@@ -5511,27 +5513,6 @@ describe("/requester/jobs/:jobId：No-show 后取消（#2602）", () => {
 });
 
 describe("/requester/jobs/:jobId：No-show 后重新放出（#2660）", () => {
-  /** 与上方 #2602 的同名 helper 同款（那个是 describe 局部，这里拿不到）：
-   *  发布（窗口 2027-01-11T20:00–22:00Z，宽限默认 30 分钟）→ Grab →
-   *  拨到 20:30Z 跑一轮 noShowRule 判定。时钟停在判定时刻：距窗口结束
-   *  90 分钟，正好等于宽限 30 + 路程 60，放出门槛恰好满足（再晚 1
-   *  分钟就不够）。 */
-  async function noShowJudgedJob() {
-    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
-    const job = await publishMyJob(marketplace);
-    const grabbed = await marketplace.grab("worker-1", job.id);
-    workerRouteState.clock!.set(new Date("2027-01-11T20:30:00Z"));
-    await noShowRule({
-      repo: workerRouteState.repo!,
-      notifier: new FakeNotifier(),
-    })(workerRouteState.clock!.now());
-    const judged = await workerRouteState.repo!.getAssignment(grabbed.id);
-    expect(judged?.status).toBe("withdrawn");
-    expect(judged?.noShowAt).toBeDefined();
-    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
-    return { requesterJobDetail, commitLogin, marketplace, job, grabbed, cookie };
-  }
-
   it("门槛恰好满足：loader 下发 canReopen true；提交 intent=reopen → 302 回详情，单回 open、reopenedAt 有值，No-show 行原样保留、账本不动；重读 loader：canReopen false、卡片数据变 null", async () => {
     const { requesterJobDetail, job, grabbed, cookie } =
       await noShowJudgedJob();
