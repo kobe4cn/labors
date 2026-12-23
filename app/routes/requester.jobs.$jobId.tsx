@@ -93,6 +93,9 @@ import {
 } from "../core/marketplace.server";
 import { isWithinWarranty, warrantyEndsAt } from "../core/warranty";
 import { workerPayableOnAcceptance } from "../core/payable";
+// 聊天入口只读口径（#2685）：chatHistoryOnly 由核心 chatReadOnlyReason 推出，
+// 不在路由里另写判断。
+import { chatReadOnlyReason } from "../core/chat";
 import { roundDistanceKm } from "../core/distance-rounding";
 import { selfieWindowOpen } from "../core/selfie-access";
 import type { LatLng } from "../core/geo";
@@ -341,6 +344,15 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // currentAssignmentForJob，和 cancelJob 的找法一致）。聊天入口（#1529）
   // 只下发拼好的链接（chatHref），同样不另外下发裸的 assignmentId。
   const assignment = currentAssignmentForJob(assignments, job.id);
+  // 聊天入口在当前 Assignment 被判 No-show 或 Job 已取消时改成「查看聊天
+  // 记录」（#2685）：原因判断复用核心 chatReadOnlyReason；accepted 单入口
+  // 照旧显示「聊天」（聊天页本身只读）。No-show 单重新放出、发单方再取消
+  // 或有人新 Grab 后，当前 Assignment 换成新那条（currentAssignmentForJob
+  // 取未放弃的最后一条），入口自然恢复「聊天」——预期行为。
+  const chatReadOnly =
+    assignment === undefined ? null : chatReadOnlyReason(assignment, job.status);
+  const chatHistoryOnly =
+    chatReadOnly === "noShow" || chatReadOnly === "jobCancelled";
   // 重新发布（#637）：只有本人的单且已过期才给链接——发布页只在
   // requesterId === user.id 时按 ?from= 预填，Organization Member 代看的
   // 单不显示链接，点了只会看到空表单。提示只在开工后 Abandonment 过期
@@ -1084,6 +1096,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // 的单只要 Assignment 还在就照样能进聊天页）；能否查看由聊天页自己
     // 的门禁判定，规则与本页归属门一致，这里不再查成员关系。
     chatHref: assignment === undefined ? null : `/assignments/${assignment.id}/chat`,
+    // 入口文案在「聊天」与「查看聊天记录」间切换（#2685），链接不变。
+    chatHistoryOnly,
   };
 }
 
@@ -2198,6 +2212,7 @@ export default function RequesterJobDetailPage() {
     canHide,
     awaitingPaymentConfirmation,
     chatHref,
+    chatHistoryOnly,
   } = useLoaderData<typeof loader>();
   // 付款回跳的自动等待（#1874）：取数次数留在页面里，计满上限后
   // isConfirmingPayment 变 false，提示换回 Pay now（loader 仍下发 true
@@ -2534,19 +2549,23 @@ export default function RequesterJobDetailPage() {
           </span>
         }
         actions={
-          <>
+          /* PageHeader 的 actions 容器只收缩不换行：「查看聊天记录」比
+             「聊天」长（#2685），393 宽的 iPhone 上两个按钮超出可用宽度，
+             这里自己包一层 flex-wrap——放得下时仍并排、放不下时换行。 */
+          <div className="flex flex-wrap items-center gap-2">
             {/* 聊天入口（#1529）：有未放弃的 Assignment 才渲染（loader 给
                 chatHref）。与返回按钮同为 secondary——本页的主操作（确认
-                验收、去付款等）在下面的卡片里，这里不放 primary。 */}
+                验收、去付款等）在下面的卡片里，这里不放 primary。No-show /
+                Job 取消后文案换成「查看聊天记录」（#2685），链接不变。 */}
             {chatHref !== null && (
               <Button as="link" variant="secondary" to={chatHref}>
-                {t(lang, "chat.open")}
+                {t(lang, chatHistoryOnly ? "chat.viewHistory" : "chat.open")}
               </Button>
             )}
             <Button as="link" variant="secondary" to="/requester/jobs">
               {t(lang, "requester.jobDetail.backToList")}
             </Button>
-          </>
+          </div>
         }
       />
       {/* 时间窗口单独成块（#159）：不再挂在「工单描述」标题下面，

@@ -59,6 +59,35 @@ export function inputTagsByName(html: string, name: string): string[] {
   return tags;
 }
 
+/** name 属性等于 name 的 <select> 整段标记（开标签到 </select>），调用方
+ *  从里面断言选中项（selected）、选项文字与开标签上的 aria-label 等属性。
+ *  select 不嵌套，非贪婪匹配到第一个 </select> 即本元素的结尾；name 里
+ *  不要写会被 HTML 转义的字符，同 linkHrefsByName。 */
+export function selectTagsByName(html: string, name: string): string[] {
+  const tags: string[] = [];
+  for (const match of html.matchAll(/<select\b([^>]*)>([\s\S]*?)<\/select>/g)) {
+    if (new RegExp(`(?:^|\\s)name="${name}"`).test(match[1]!)) {
+      tags.push(match[0]);
+    }
+  }
+  return tags;
+}
+
+/** 全部 <noscript> 的内部标记（启用 JS 的浏览器把内容当纯文本，禁用 JS
+ *  才渲染成元素，#2440）：调用方从里面数按钮、断言文案。 */
+export function noscriptInners(html: string): string[] {
+  return [...html.matchAll(/<noscript>([\s\S]*?)<\/noscript>/g)].map(
+    ([, inner]) => inner,
+  );
+}
+
+/** 剥掉全部 <noscript> 段：noscript 里的退路内容（如表单的提交按钮）在
+ *  启用 JS 的浏览器里不渲染、不可交互，页面级「没有可见 / 可点的 X」的
+ *  否定断言（not.toContain("<button") 之类）先经它排除，再查剩余标记。 */
+export function stripNoscript(html: string): string {
+  return html.replace(/<noscript>[\s\S]*?<\/noscript>/g, "");
+}
+
 /** 代替 Playwright 的 getByRole("img", { name })：返回 alt 等于 name 的
  *  <img> 的 src 列表（img 的可访问名就是 alt）。调用方断言整个列表：正例
  *  是「恰好一个、src 是什么」，找不到是空数组（否定断言先确认所在区块

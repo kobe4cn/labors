@@ -149,6 +149,9 @@ const DETAIL_BASE = {
   // #1529 loader 新增：页头「聊天」链接的地址（有未放弃的 Assignment
   // 才有值；没有、或只有已放弃的 Assignment 是 null，不渲染链接）。
   chatHref: null as string | null,
+  // #2685 loader 新增：No-show 或 Job 已取消时 true，入口文案换成
+  //「查看聊天记录」（链接不变，聊天页只读、可看历史）。
+  chatHistoryOnly: false,
   // #591 loader 新增：本方（Requester）已打的分，未评是 null。
   myRating: null as number | null,
   // #850 loader 新增：Acceptance 通过或 Dispute 结案后可评（isRatable），
@@ -851,6 +854,36 @@ describe("/requester/jobs/:jobId 渲染：聊天入口（#1529）", () => {
       expect(headings).toHaveLength(1);
       expect(headings![0]).toContain("Garden tidy-up");
       expect(linkHrefsByName(html, label)).toEqual([]);
+    },
+  );
+
+  // #2685：No-show 或 Job 已取消的单，入口文案换成「查看聊天记录」，
+  // 链接仍指向同一个聊天页（历史还能看）。组件只看 chatHistoryOnly
+  // 布尔值；原因判断在 loader（chatReadOnlyReason），chat 页测试覆盖。
+  it.each([
+    ["en", "View chat history"],
+    ["zh-CN", "查看聊天记录"],
+  ] as const)(
+    "%s：chatHistoryOnly=true 时入口是「查看聊天记录」，链接不变",
+    (lang, label) => {
+      const html = renderDetail(
+        {
+          ...DETAIL,
+          status: "grabbed",
+          canEdit: false,
+          chatHref: "/assignments/a-1/chat",
+          chatHistoryOnly: true,
+        },
+        lang,
+      );
+
+      expect(linkHrefsByName(html, label)).toEqual([
+        "/assignments/a-1/chat",
+      ]);
+      // 原文案不再出现（否则入口出现两个按钮）。
+      expect(linkHrefsByName(html, lang === "en" ? "Chat" : "聊天")).toEqual(
+        [],
+      );
     },
   );
 });
