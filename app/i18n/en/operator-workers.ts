@@ -41,9 +41,10 @@ export default {
     "This worker is already banned.",
   "operator.workers.form.error.not_banned":
     "This worker is not currently banned.",
-  // Ban history detail page (#2015): events in order, one row each.
+  // Worker detail page (#2015, title per #2699): h1 is the worker's name.
   "operator.workers.detail.metaTitle": "Ban history · Worko",
-  "operator.workers.detail.title": "Ban history",
+  "operator.workers.detail.fallbackTitle": "Worker details",
+  "operator.workers.detail.history.title": "Ban history",
   "operator.workers.detail.back": "Back to workers",
   "operator.workers.detail.column.action": "Action",
   "operator.workers.detail.column.operator": "Operator",
