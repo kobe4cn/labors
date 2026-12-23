@@ -8968,6 +8968,79 @@ describe("/requester/jobs/:jobId loader：Worker 头像（#2522）", () => {
     expect(data.canMarkWorker).toBe(true);
     expect(data.workerAvatarSrc).toBeNull();
   });
+
+  // #2646：disputed 的窗口终点是 Dispute 的 resolvedAt + 7×24h（#2510
+  // 拍板），下面两条互为对照。resolvedAt 由 confirmVerdict 按 clock.now()
+  // 写，假时钟起点在 2027-01-10（worker-routes.ts），比 loader 用的真实
+  // new Date() 晚——不拨钟 resolvedAt 就在未来、窗口永远开着（用例空
+  // 过），所以结案前先把钟拨到真实时刻往回推。
+  it("disputed 结案 6 天：窗口内，仍有头像", async () => {
+    const { requesterJobDetail, commitLogin, marketplace, disputes } =
+      await loadRoutes();
+    await seedIdentity(true);
+    const { job, assignment } = await seedDisputedJob(marketplace);
+    workerRouteState.clock!.set(new Date(Date.now() - 6 * DAY_MS));
+    await disputes.submitMoneyVerdict("operator-2", assignment.id, {
+      kind: "payWorker",
+    });
+    await disputes.confirmVerdict("operator-1", assignment.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    // 前提：结案已落库、Assignment 仍停在 disputed（不写 acceptedAt）。
+    const record = await disputes.get(assignment.id);
+    expect(record?.resolvedAt).toBeDefined();
+    expect(await assignmentStatus(assignment.id)).toBe("disputed");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as AvatarData;
+
+    expect(data.canMarkWorker).toBe(true);
+    expect(data.workerAvatarSrc).toBe(`/photos/${SELFIE_REF}`);
+  });
+
+  it("disputed 结案第 8 天：Worker 区块仍在，但 workerAvatarSrc 为 null", async () => {
+    const { requesterJobDetail, commitLogin, marketplace, disputes } =
+      await loadRoutes();
+    await seedIdentity(true);
+    const { job, assignment } = await seedDisputedJob(marketplace);
+    workerRouteState.clock!.set(new Date(Date.now() - 8 * DAY_MS));
+    await disputes.submitMoneyVerdict("operator-2", assignment.id, {
+      kind: "payWorker",
+    });
+    await disputes.confirmVerdict("operator-1", assignment.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    // 前提：结案已落库、Assignment 仍停在 disputed（不写 acceptedAt）。
+    const record = await disputes.get(assignment.id);
+    expect(record?.resolvedAt).toBeDefined();
+    expect(await assignmentStatus(assignment.id)).toBe("disputed");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as AvatarData;
+
+    expect(data.canMarkWorker).toBe(true);
+    expect(data.workerAvatarSrc).toBeNull();
+  });
+
+  it("withdrawn（Grab 后取消、未放弃）：Worker 区块仍在，但 workerAvatarSrc 为 null", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    await seedIdentity(true);
+    const job = await publishMyJob(marketplace);
+    await marketplace.grab("worker-1", job.id);
+    // Grab 后取消（#19）：Assignment → withdrawn、不写 abandonedAt，
+    // 属于免责退出，窗口直接关。
+    await marketplace.cancelJob("requester-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as AvatarData;
+
+    expect(data.canMarkWorker).toBe(true);
+    expect(data.workerAvatarSrc).toBeNull();
+  });
 });
 
 describe("/requester/jobs/:jobId action：markWorker / unmarkWorker（#739）", () => {
