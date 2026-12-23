@@ -197,6 +197,9 @@ const IV_SUBMIT_WORKER_PHONE = "+642100025420";
 // 的 ensureSeedVerified；不复用 worker-1，避开它的 60 秒发码限频）。
 const IV_BANNER_UNVERIFIED_PHONE = "+642100025200";
 const IV_BANNER_VERIFIED_PHONE = "+642100025201";
+// #2645 横幅不折行与「我的」页核验入口成组的专用号：未核验 Worker（rawRepo
+// 现建，没有核验记录）。
+const IV_BANNER_NOWRAP_PHONE = "+642100026450";
 // #2592 Operator 身份核验审核队列的专用号：现建的 Worker（rawRepo，没有核验
 // 记录，走 UI 提交一条待审核）与 general、finance 两档现建 Operator（不复用
 // operator-1 / operator-2，避开它们在别的用例里的 60 秒发码限频）。
@@ -23357,6 +23360,57 @@ test.describe.serial("主链路", () => {
       await expect(page.getByTestId("identity-status")).toHaveText("Verified");
     } finally {
       await verifiedContext.close();
+    }
+  });
+
+  // #2645（身份核验 14b/14）：iPhone 15（393×852）zh-CN 下未核验 Worker 的
+  // 抢单列表横幅链接「去核验」带 whitespace-nowrap、只占一个行盒（不折成
+  // 「去核 / 验」）；「我的」页「身份核验」链接与 identity-status「未提交」
+  // 在同一个 identity-entry 容器里，「我的资质」链接不在里面。class 与容器
+  // 结构的单测见 app/worker/identity-notice.test.tsx、app/routes/worker.me.test.ts。
+  test("iPhone 15 zh-CN：横幅「去核验」不折行，「我的」页核验入口与状态成组（#2645）", async ({
+    browser,
+  }) => {
+    await rawRepo.createUser({ phone: IV_BANNER_NOWRAP_PHONE, role: "worker" });
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+      viewport: { width: 393, height: 852 },
+    });
+    try {
+      const page = await context.newPage();
+      await login(page, IV_BANNER_NOWRAP_PHONE, "/worker/jobs");
+      await switchLang(page, "zh-CN", "/worker/jobs");
+      await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
+      const banner = page.locator("#identity");
+      await expect(banner).toBeVisible();
+      const verifyNow = banner.getByRole("link", { name: "去核验" });
+      await expect(verifyNow).toHaveCount(1);
+      await expect(verifyNow).toHaveClass(/\bwhitespace-nowrap\b/);
+      await expect(verifyNow).toHaveCSS("white-space", "nowrap");
+      // 折行的行内元素会有多个行盒：只有一个就是在一行内。
+      expect(
+        await verifyNow.evaluate((element) => element.getClientRects().length),
+      ).toBe(1);
+
+      await page.goto("/worker/me");
+      const entry = page.getByTestId("identity-entry");
+      await expect(entry).toHaveCount(1);
+      await expect(
+        entry.getByRole("link", { name: "身份核验" }),
+      ).toHaveAttribute("href", "/worker/identity");
+      await expect(entry.getByTestId("identity-status")).toHaveText("未提交");
+      const credentials = page.getByRole("link", { name: "我的资质" });
+      await expect(credentials).toHaveCount(1);
+      await expect(entry.getByRole("link", { name: "我的资质" })).toHaveCount(0);
+      // 验收回退：界面上也要看得出分组——核验入口独立成行，顶边在「我的
+      // 资质」底边之下，不和它同一行。
+      const credBox = await credentials.boundingBox();
+      const entryBox = await entry.boundingBox();
+      expect(credBox).not.toBeNull();
+      expect(entryBox).not.toBeNull();
+      expect(entryBox!.y).toBeGreaterThanOrEqual(credBox!.y + credBox!.height);
+    } finally {
+      await context.close();
     }
   });
 
