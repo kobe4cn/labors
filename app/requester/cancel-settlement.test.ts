@@ -507,6 +507,48 @@ describe("refundCardAmounts（#1872）", () => {
     ).toBeNull();
   });
 
+  it("No-show 取消后（当前 Assignment 带 noShowAt）：两行全退，金额与取消前卡片一致（#2603，ADR 0022）", () => {
+    // cancelNoShowJob 写的是 refundEntriesForJob 的两种分录：SECURED 与
+    // FEE 各退净额一笔。金额故意取净额以外的可区分值也断言分录 id。
+    const ledger = [
+      ...funding,
+      entry({ id: "refund-price", amount: 12000, memo: "Refund Secured Amount" }),
+      entry({ id: "refund-fee", amount: 630, from: "FEE", memo: "Refund Service Fee" }),
+    ];
+    expect(
+      refundCardAmounts(
+        job({ id: "job-1", status: "cancelled" }),
+        [
+          assignment({
+            jobId: "job-1",
+            status: "withdrawn",
+            noShowAt: new Date("2027-01-02T03:00:00Z"),
+          }),
+        ],
+        ledger,
+      ),
+    ).toEqual({
+      jobPrice: { cents: 12000, ledgerEntryId: "refund-price" },
+      serviceFee: { cents: 630, ledgerEntryId: "refund-fee" },
+    });
+  });
+
+  it("No-show 判定但 Job 仍 grabbed：null，详情页只显示 No-show 卡、没有退款卡（#2603）", () => {
+    expect(
+      refundCardAmounts(
+        job({ id: "job-1", status: "grabbed" }),
+        [
+          assignment({
+            jobId: "job-1",
+            status: "withdrawn",
+            noShowAt: new Date("2027-01-02T03:00:00Z"),
+          }),
+        ],
+        funding,
+      ),
+    ).toBeNull();
+  });
+
   it("到点过期：金额与分录 id 取最后两条退款分录（expiredRefundAmounts 口径）", () => {
     const ledger = [
       ...funding,

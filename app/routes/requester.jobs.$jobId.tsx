@@ -110,6 +110,7 @@ import {
   variationServiceFee,
 } from "../core/variation";
 import { netForJob } from "../core/job-refund";
+import { noShowAutoCancelAt } from "../core/no-show-auto-cancel";
 import { canPayTopUp } from "../core/payment-limit";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
@@ -654,6 +655,23 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     cancelSecuredNet !== null && cancelCallOutFeeCents !== null
       ? cancelSecuredNet - cancelCallOutFeeCents
       : null;
+  // No-show 卡片（#2603）：当前 Assignment 已判 No-show 且 Job 仍是
+  // grabbed 时下发（cancelNoShow 为真时 noShowAt 必有值；取消后 Job 是
+  // cancelled，卡片不再出现）。判定时间与自动取消时限在服务端按阅读者
+  // 语言格式化成展示串再下发（loader 数据要过 JSON 序列化，写法同打回
+  // 记录的 rejectedAtText）；自动取消时限只做展示，真到期由 #2553 的
+  // 调度进程取消。退款金额用 cancelNets 的两笔净额（netForJob，与
+  // #2602 确认框同一口径）。
+  const noShowAt = cancelNoShow ? assignment?.noShowAt : undefined;
+  const noShow =
+    noShowAt === undefined
+      ? null
+      : {
+          noShowAtText: formatDateTime(noShowAt, lang),
+          autoCancelAtText: formatDateTime(noShowAutoCancelAt(noShowAt, job), lang),
+          refundCents: cancelRefundCents ?? 0,
+          serviceFeeCents: cancelFeeNetCents ?? 0,
+        };
   // Variation 展示数据（#602）：全部从 repo / ledger 现算，不留进程内
   // 状态（多实例部署）。只下发展示需要的字段；超时判定与 action 同源
   // 用 new Date()（生产时钟，见 marketplace.server.ts）。
@@ -992,6 +1010,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // No-show 全额退（#2602）：确认框换全退正文与两行金额，action 侧
     // 不需要单独分支（Core 的 cancelJob 自己分派）。
     cancelNoShow,
+    // No-show 卡片（#2603）：判定时间、自动取消时限与两行退款金额，
+    // null 时整块不渲染。
+    noShow,
     cancelCheckedIn,
     // 确认块按这个阶段算的金额（#784 审查）：提交时带回，action 发现
     // 阶段已变（如打开页面后 Worker 才 Check-in）就 409 重读，不按旧
@@ -2115,6 +2136,7 @@ export default function RequesterJobDetailPage() {
     canEdit,
     canCancel,
     cancelNoShow,
+    noShow,
     cancelCheckedIn,
     cancelPhase,
     cancelCallOutFeeCents,
@@ -2836,6 +2858,56 @@ export default function RequesterJobDetailPage() {
             </p>
           </Card>
         </div>
+      )}
+      {/* No-show 卡片（#2603）：当前 Assignment 已判 No-show 且 Job 仍是
+          grabbed 时显示——判定时间、自动取消时限（判定后 2 小时与
+          Time Window 结束取较早者，只做展示，真到期由调度进程取消，
+          Web 进程里不起定时器）与退款金额（Job 价格与 Service Fee 分两
+          行，ADR 0004）。按钮打开 #2602 已接好的取消确认框；底部通用
+          「取消 Job」按钮保留（cancelNoShow 时确认框本身就是全退正文）。 */}
+      {noShow !== null && (
+        <Card>
+          <h2 className="text-base font-semibold">
+            {t(lang, "requester.jobDetail.noShow.title")}
+          </h2>
+          <dl className="mt-2 text-sm">
+            <div className="flex items-baseline justify-between gap-4 py-1.5">
+              <dt className="text-muted-foreground">
+                {t(lang, "requester.jobDetail.noShow.markedAt")}
+              </dt>
+              <dd>{noShow.noShowAtText}</dd>
+            </div>
+            <div className="flex items-baseline justify-between gap-4 py-1.5">
+              <dt className="text-muted-foreground">
+                {t(lang, "requester.jobDetail.noShow.autoCancelAt")}
+              </dt>
+              <dd>{noShow.autoCancelAtText}</dd>
+            </div>
+            <div className="flex items-baseline justify-between gap-4 py-1.5">
+              <dt className="text-muted-foreground">{priceLabels.jobPrice}</dt>
+              <dd>
+                <Money cents={noShow.refundCents} lang={lang} />
+              </dd>
+            </div>
+            <div className="flex items-baseline justify-between gap-4 py-1.5">
+              <dt className="text-muted-foreground">
+                {priceLabels.serviceFee}
+              </dt>
+              <dd>
+                <Money cents={noShow.serviceFeeCents} lang={lang} />
+              </dd>
+            </div>
+          </dl>
+          <p className="mt-2 text-sm text-muted-foreground">
+            {t(lang, "requester.jobDetail.noShow.refundNote")}
+          </p>
+          <div className="mt-3">
+            {/* destructive：取消是不可逆的资金操作（MASTER.md 第 4 节）。 */}
+            <Button variant="destructive" disabled={busy} onClick={() => setCancelOpen(true)}>
+              {t(lang, "requester.jobDetail.noShow.cancelAndRefund")}
+            </Button>
+          </div>
+        </Card>
       )}
       {/* 改价 / 取消入口（#394 改价只对 open；#784 起取消在 Assignment
           处于 grabbed / checkedIn 时也显示，canCancel）：改价表单消失后
