@@ -1,6 +1,8 @@
-// /operator/workers/:id（#2015，Ban 1c-3）：运营后台的 Worker Ban 历史详情
-// 页：按 seq 升序列出该 Worker 的全部下 Ban / 解除事件（workerBanHistory
-// 一次查回，查库次数不随历史条数增长）。普通运营与财务都放行（ADR 0006）；
+// /operator/workers/:id（#2015，Ban 1c-3）：运营后台的 Worker 详情页。
+// 大标题是 Worker 名字（#2699；没有名字时显示「工人详情」，不下发 id），
+// 下方依次是身份核验区块与「Ban 历史」区块：按 seq 升序列出该 Worker 的
+// 全部下 Ban / 解除事件（workerBanHistory 一次查回，查库次数不随历史条数
+// 增长）。普通运营与财务都放行（ADR 0006）；
 // 布局 loader 虽然也调了 requireOperator，但两个 loader 并行执行，本页必须
 // 自己挡。id 形状非法、不存在或不是 Worker 时 core 都抛 invalid_worker，
 // 页面统一转 404，不区分「不存在」与「不是 Worker」。姓名按 displayName →
@@ -55,6 +57,7 @@ import {
 import { loadUserNames } from "../operator/user-names";
 import { workerAvatarSrc } from "../photos/avatar-src";
 import { isValidPhotoRef } from "../photos/photo-ref";
+import { Card, CardHeader, CardTitle } from "../ui/card";
 import { DataTable, type DataTableColumn } from "../ui/data-table";
 import { PageHeader } from "../ui/page-header";
 import { WorkerAvatar } from "../ui/worker-avatar";
@@ -142,10 +145,13 @@ export async function loader({ request, params }: Route.LoaderArgs) {
             atLabel: formatDateTime(hold.at, lang),
           },
   };
-  // 逐行下发拼好的展示串：行里没有手机号，也没有 User 对象。
+  // 逐行下发拼好的展示串：行里没有手机号，也没有 User 对象。workerName
+  // 在 loadUserNames 回落到 id 时下发 null（#2699）：页面显示兜底标题，
+  // id 不进页面。
+  const workerName = nameOf(params.id);
   return {
     lang,
-    workerName: nameOf(params.id),
+    workerName: workerName === params.id ? null : workerName,
     avatarSrc,
     rows: events.map((event) => historyRowOf(lang, event, nameOf)),
     identity,
@@ -310,6 +316,10 @@ export default function OperatorWorkerBanHistoryPage() {
     },
   ];
 
+  // 页头大标题是 Worker 名字（#2699）；没有名字（loader 下发 null）显示
+  // 兜底标题，头像 alt 的名字同样用兜底串（否则 null 拼成「…of null」）。
+  const heading = workerName ?? t(lang, "operator.workers.detail.fallbackTitle");
+
   return (
     <div className="flex flex-col gap-6">
       <div className="flex items-start gap-4">
@@ -317,15 +327,13 @@ export default function OperatorWorkerBanHistoryPage() {
           <WorkerAvatar
             src={avatarSrc}
             alt={fillTemplate(t(lang, "identity.avatar.alt"), {
-              name: workerName,
+              name: heading,
             })}
           />
         )}
         <div className="min-w-0 flex-1">
           <PageHeader
-            title={t(lang, "operator.workers.detail.title")}
-            // Worker 名给运营对照（照 Claim 详情页把 Claim id 放在标题旁）。
-            description={workerName}
+            title={heading}
             actions={
               <Link
                 to="/operator/workers"
@@ -339,12 +347,20 @@ export default function OperatorWorkerBanHistoryPage() {
       </div>
       {/* 身份核验区块（#2649）：在页头与 Ban 历史表之间；标记表单的错误由本页 action 下发（#2650）。 */}
       <WorkerIdentitySection lang={lang} identity={identity} reasonError={reasonError} />
-      <DataTable
-        columns={columns}
-        rows={keyedRows}
-        getRowKey={(row) => String(row.key)}
-        empty={t(lang, "operator.workers.detail.empty")}
-      />
+      {/* Ban 历史区块（#2699 降为区块标题）：写法照身份核验区块。 */}
+      <Card>
+        <CardHeader>
+          <CardTitle>{t(lang, "operator.workers.detail.history.title")}</CardTitle>
+        </CardHeader>
+        <div className="mt-4">
+          <DataTable
+            columns={columns}
+            rows={keyedRows}
+            getRowKey={(row) => String(row.key)}
+            empty={t(lang, "operator.workers.detail.empty")}
+          />
+        </div>
+      </Card>
     </div>
   );
 }

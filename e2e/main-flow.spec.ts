@@ -9212,8 +9212,12 @@ test.describe.serial("主链路", () => {
     await expect(page).toHaveURL(
       new RegExp(`/operator/workers/${banWorker!.id}$`),
     );
+    // #2699：h1 是 Worker 名字，「Ban history」降为 h2 区块标题。
     await expect(
-      page.getByRole("heading", { name: "Ban history", level: 1 }),
+      page.getByRole("heading", { name: "Ban Target 2014", level: 1 }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("heading", { name: "Ban history", level: 2 }),
     ).toBeVisible();
     await expect(page.getByText("Ban Target 2014", { exact: true })).toBeVisible();
 

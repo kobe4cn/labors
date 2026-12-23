@@ -239,7 +239,8 @@ type HistoryRow = {
 
 type LoaderData = {
   lang: "en" | "zh-CN";
-  workerName: string;
+  /** 没有名字（loadUserNames 回落到 id）时为 null（#2699）。 */
+  workerName: string | null;
   avatarSrc: string | null;
   rows: HistoryRow[];
   identity: {
@@ -424,6 +425,28 @@ describe("/operator/workers/:id loader：放行与 404", () => {
         expiresLabel: "No expiry",
       },
     ]);
+  });
+
+  // 没有名字的 Worker（#2699）：loadUserNames 回落到 id，loader 要把
+  // 「只有 id」翻译成 null，页面才显示兜底标题、id 不进页面。种子 Worker
+  // 都有预置名，这里现建一个不带 displayName 的非种子 Worker。
+  it("没有 displayName 的非种子 Worker：workerName 为 null，不回落成 id", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    await state.repo!.createUser({
+      id: "worker-noname-2699",
+      phone: "+642100026991",
+      role: "worker",
+    });
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const data = (await route.loader(
+      loaderArgs({ Cookie: cookie }, "worker-noname-2699"),
+    )) as LoaderData;
+
+    expect(data.workerName).toBeNull();
+    // 整份下发数据里不含这个 id（null 翻译过，历史行与身份区块不受影响）。
+    expect(JSON.stringify(data)).not.toContain("worker-noname-2699");
   });
 
   for (const [label, id] of [
