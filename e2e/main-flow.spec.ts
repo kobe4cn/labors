@@ -5019,6 +5019,158 @@ test.describe.serial("主链路", () => {
     ]);
   });
 
+  // No-show 后重新放出（#2660，票面 Browser check；ADR 0022）：已判
+  // No-show、Time Window 剩余 ≥ 宽限 + 60 分钟时，No-show 卡片里有
+  // 「Re-release to other workers」次要按钮，标题旁状态签是 No-show 专用
+  // 签（不是 Worker withdrew），通用「Cancel job」换成次要样式；剩余不足
+  // 的单不显示按钮，强行 POST intent=reopen 被拒（409）且 Job 不变；Worker
+  // 页面 POST 403。点按钮后状态签变 Waiting for a worker、卡片消失，另一个
+  // Worker 在可抢列表里看到这张单并 Grab 成功。现建 Requester 与 Worker，
+  // 自带登录，不依赖前面用例的登录态、不弄脏共享账号。没有 No-show 种子
+  // 数据：同上，把 Time Window 挪到 2 小时前，跑一轮 noShowRule 造数据。
+  test("No-show 后重新放出：门槛满足才有按钮、No-show 状态签、取消改次要样式，放出后待抢单、另一个 Worker 能 Grab（#2660）", async ({
+    browser,
+  }) => {
+    const requester = await repo.createUser({
+      phone: "+642100026600",
+      role: "requester",
+    });
+    const noShowWorker = await repo.createUser({
+      phone: "+642100026601",
+      role: "worker",
+    });
+    const nextWorker = await repo.createUser({
+      phone: "+642100026602",
+      role: "worker",
+    });
+    // 下一个 Worker 的资料：常驻 Ōtāhuhu（离夹具的 Mount Wellington 约
+    // 3.5 km），Category / Equipment 全选，可抢列表里才看得到这张单。
+    await repo.saveWorkerProfile({
+      userId: nextWorker.id,
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+      equipment: [...EQUIPMENT_IDS],
+    });
+
+    /** 发一张单让 noShowWorker 抢，窗口挪到 2 小时前开始、endMinutes 分钟后结束，再判 No-show。 */
+    const judgedNoShowJob = async (title: string, endMinutes: number) => {
+      const job = await publishE2eJob(requester.id, title);
+      const assignment = await grab(noShowWorker.id, job.id);
+      const moved = await pool.query(
+        "update jobs set time_window_start = now() - interval '2 hours', time_window_end = now() + make_interval(mins => $2) where id = $1",
+        [job.id, endMinutes],
+      );
+      expect(moved.rowCount).toBe(1);
+      await noShowRule({ repo: rawRepo, notifier: new FakeNotifier() })(
+        new Date(),
+      );
+      const judged = await repo.getAssignment(assignment.id);
+      expect(judged?.status).toBe("withdrawn");
+      expect(judged?.noShowAt).toBeInstanceOf(Date);
+      expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+      return job;
+    };
+    // 剩余 3 小时 ≥ 宽限 30 + 60 分钟：能重新放出。剩余 85 分钟：不够。
+    const job = await judgedNoShowJob("E2E no-show reopen job", 180);
+    const shortJob = await judgedNoShowJob("E2E no-show reopen too late", 85);
+
+    const requesterContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const workerContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const page = await requesterContext.newPage();
+      const noShowHeading = page.getByRole("heading", {
+        name: "Worker marked as No-show",
+        exact: true,
+      });
+      const reopenButton = page.getByRole("button", {
+        name: "Re-release to other workers",
+      });
+      const badge = page.getByRole("heading", { level: 1 });
+
+      // 1. 剩余不足：卡片在且唯一，但没有重新放出按钮；强行 POST 被拒，
+      //    Job 仍是 grabbed、reopenedAt 为空。
+      await login(page, "+642100026600", `/requester/jobs/${shortJob.id}`);
+      await expect(noShowHeading).toHaveCount(1);
+      await expect(reopenButton).toHaveCount(0);
+      const forced = await page.evaluate(async (path) => {
+        const response = await fetch(path, {
+          method: "POST",
+          body: new URLSearchParams({ intent: "reopen" }),
+        });
+        return response.status;
+      }, `/requester/jobs/${shortJob.id}`);
+      expect(forced).toBe(409);
+      const unchanged = await repo.getJob(shortJob.id);
+      expect(unchanged?.status).toBe("grabbed");
+      expect(unchanged?.reopenedAt).toBeUndefined();
+
+      // 2. 剩余足够：卡片里有按钮；状态签是 No-show 专用签，不是
+      //    Worker withdrew；通用「Cancel job」是次要样式，卡片里的
+      //    「Cancel and refund in full」仍是红色主按钮。
+      await page.goto(`/requester/jobs/${job.id}`);
+      await expect(noShowHeading).toHaveCount(1);
+      await expect(reopenButton).toHaveCount(1);
+      await expect(badge.getByText("No-show", { exact: true })).toBeVisible();
+      await expect(badge.getByText("Worker withdrew", { exact: true })).toHaveCount(0);
+      const genericCancel = page.getByRole("button", {
+        name: "Cancel job",
+        exact: true,
+      });
+      await expect(genericCancel).toHaveCount(1);
+      await expect(genericCancel).not.toHaveClass(/\bbg-destructive\b/);
+      await expect(
+        page.getByRole("button", { name: "Cancel and refund in full" }),
+      ).toHaveClass(/\bbg-destructive\b/);
+
+      // 3. Worker 用页面 POST 提交 intent=reopen：403，Job 不变。
+      const workerPage = await workerContext.newPage();
+      await login(workerPage, "+642100026602", "/worker/jobs");
+      const workerPost = await workerPage.evaluate(async (path) => {
+        const response = await fetch(path, {
+          method: "POST",
+          body: new URLSearchParams({ intent: "reopen" }),
+        });
+        return response.status;
+      }, `/requester/jobs/${job.id}`);
+      expect(workerPost).toBe(403);
+      expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+
+      // 4. Requester 点按钮：状态签变 Waiting for a worker，No-show 卡片消失。
+      await reopenButton.click();
+      await expect(
+        badge.getByText("Waiting for a worker", { exact: true }),
+      ).toBeVisible();
+      await expect(noShowHeading).toHaveCount(0);
+      await expect(reopenButton).toHaveCount(0);
+      const reopened = await repo.getJob(job.id);
+      expect(reopened?.status).toBe("open");
+      expect(reopened?.reopenedAt).toBeInstanceOf(Date);
+
+      // 5. 另一个 Worker 在可抢列表里看到这张单，点进去 Grab 成功。
+      await workerPage.goto("/worker/jobs");
+      const listLink = workerPage.locator(`a[href="/worker/jobs/${job.id}"]`);
+      await expect(listLink.first()).toBeVisible();
+      await listLink.first().click();
+      await expect(workerPage).toHaveURL(new RegExp(`/worker/jobs/${job.id}$`));
+      await workerPage.getByRole("button", { name: "Grab this job" }).click();
+      await expect(workerPage).toHaveURL(/\/worker\/assignments\/[^/]+$/);
+      const nextAssignmentId = workerPage.url().split("/").pop() as string;
+      const nextAssignment = await repo.getAssignment(nextAssignmentId);
+      expect(nextAssignment?.status).toBe("grabbed");
+      expect(nextAssignment?.workerId).toBe(nextWorker.id);
+      expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+    } finally {
+      await requesterContext.close();
+      await workerContext.close();
+    }
+  });
+
   test("不存在的 jobId 与别的 Requester 的 Job：都是 404 错误页", async () => {
     const page = requesterPage!;
     const missing = await page.goto("/requester/jobs/does-not-exist");
