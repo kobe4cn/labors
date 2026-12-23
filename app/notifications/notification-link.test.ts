@@ -159,6 +159,25 @@ describe("notificationHref：Requester 的跳转表", () => {
     expect(notificationHref("requester", event)).toBeNull();
   });
 
+  it("noShowOverturnedRequester → /requester/jobs/:jobId（#2732）", () => {
+    const event: NotificationEvent = {
+      kind: "noShowOverturnedRequester",
+      jobId: "j-40",
+      assignmentId: "a-40",
+    };
+    expect(notificationHref("requester", event)).toBe("/requester/jobs/j-40");
+  });
+
+  it("noShowAppealResolved：Requester → null（裁定结果只发给本单 Worker，#2732）", () => {
+    const event: NotificationEvent = {
+      kind: "noShowAppealResolved",
+      jobId: "j-41",
+      assignmentId: "a-41",
+      overturned: true,
+    };
+    expect(notificationHref("requester", event)).toBeNull();
+  });
+
   it("variationResponded：Requester → null（回复结果只发给 Worker，#1778）", () => {
     const event: NotificationEvent = {
       kind: "variationResponded",
@@ -366,6 +385,25 @@ describe("notificationHref：Worker 的跳转表", () => {
       kind: "assignmentNoShow",
       jobId: "j-38",
       assignmentId: "a-38",
+    };
+    expect(notificationHref("worker", event)).toBeNull();
+  });
+
+  it("noShowAppealResolved → /worker/assignments/:assignmentId（#2732）", () => {
+    const event: NotificationEvent = {
+      kind: "noShowAppealResolved",
+      jobId: "j-42",
+      assignmentId: "a-42",
+      overturned: false,
+    };
+    expect(notificationHref("worker", event)).toBe("/worker/assignments/a-42");
+  });
+
+  it("noShowOverturnedRequester：Worker → null（只发给 Requester，#2732）", () => {
+    const event: NotificationEvent = {
+      kind: "noShowOverturnedRequester",
+      jobId: "j-43",
+      assignmentId: "a-43",
     };
     expect(notificationHref("worker", event)).toBeNull();
   });
@@ -609,6 +647,38 @@ describe("notificationTextKey：每种 kind 一个文案键", () => {
         assignmentId: "a",
       }),
     ).toBe("notifications.event.assignmentNoShow");
+  });
+
+  it("noShowAppealResolved：overturned true → 申诉成立键（#2732）", () => {
+    expect(
+      notificationTextKey({
+        kind: "noShowAppealResolved",
+        jobId: "j",
+        assignmentId: "a",
+        overturned: true,
+      }),
+    ).toBe("notifications.event.noShowAppealResolved.overturned");
+  });
+
+  it("noShowAppealResolved：overturned false → No-show 维持键（#2732）", () => {
+    expect(
+      notificationTextKey({
+        kind: "noShowAppealResolved",
+        jobId: "j",
+        assignmentId: "a",
+        overturned: false,
+      }),
+    ).toBe("notifications.event.noShowAppealResolved.upheld");
+  });
+
+  it("noShowOverturnedRequester（#2732）", () => {
+    expect(
+      notificationTextKey({
+        kind: "noShowOverturnedRequester",
+        jobId: "j",
+        assignmentId: "a",
+      }),
+    ).toBe("notifications.event.noShowOverturnedRequester");
   });
 
   it("autoGrabbed（#1951）", () => {

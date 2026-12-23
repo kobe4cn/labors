@@ -98,8 +98,12 @@ const EN = {
   basis: "by current location",
   viewLabel: "View",
   map: "Map",
+  // cluster* 是弹出框标题（clusterHeading，不带大类名）；marker* 是
+  // 地图标注的 aria-label（#2724：后面接大类名）。
   greenlaneCluster: "2 jobs in Greenlane, Auckland",
   papatoetoeCluster: "1 job in Papatoetoe, Auckland",
+  greenlaneMarker: "2 jobs in Greenlane, Auckland: Repair & install",
+  papatoetoeMarker: "1 job in Papatoetoe, Auckland: Repair & install",
   attribution: "CC BY 4.0",
   attributionPrefix: "© Toitū Te Whenua LINZ",
   grab: "Grab this job",
@@ -436,22 +440,26 @@ test("地图（en，390×844）：聚合点 2 / 1、署名可见、瓦片全拦�
   // 底图真的请求了瓦片，并被拦下（不访问外网）。
   await expect.poll(() => tileRequests).toBeGreaterThan(tilesBefore);
 
-  // 聚合点数字：Greenlane 两张聚成「2」，Papatoetoe 一张「1」。
+  // 聚合点（#2724）：Greenlane 两张单（general-repair）聚成单类标注、
+  // 右上角数量角标「2」；Papatoetoe 一张单没有数字，只显示大类图标。
   const greenlaneCluster = frame.getByRole("img", {
-    name: EN.greenlaneCluster,
+    name: EN.greenlaneMarker,
     exact: true,
   });
   const papatoetoeCluster = frame.getByRole("img", {
-    name: EN.papatoetoeCluster,
+    name: EN.papatoetoeMarker,
     exact: true,
   });
   await expect(greenlaneCluster).toHaveCount(1);
-  await expect(greenlaneCluster).toHaveText("2");
+  await expect(greenlaneCluster.locator(".jm-badge")).toHaveText("2");
+  await expect(greenlaneCluster.locator(".jm-pin")).toHaveCount(1);
   await expect(papatoetoeCluster).toHaveCount(1);
-  await expect(papatoetoeCluster).toHaveText("1");
+  // 单类 1 单不显示数字：先断言图标元素存在，再断言没有角标。
+  await expect(papatoetoeCluster.locator(".jm-pin")).toHaveCount(1);
+  await expect(papatoetoeCluster.locator(".jm-badge")).toHaveCount(0);
 
   // 半径圈定的 fitBounds 是带动画的缩放：停稳再截、再往下点。两个聚合点
-  // 在截图里都要看得到数字：叠住时像用户一样点地图左下角「+」放大到
+  // 在截图里都要看得到类型标识：叠住时像用户一样点地图左下角「+」放大到
   // 分开（中心点在两者之间，放大后都还在视野里），外框不能重叠。
   const zoomIn = frame.locator(".leaflet-control-zoom-in");
   let view = await waitForMapIdle(frame);

@@ -161,6 +161,14 @@ describe("架构：Leaflet 只在地图视图按需加载（#2575，ADR 0020）"
     expect(importSpecifiers(source)).toContain("../worker/job-map-view");
   });
 
+  // #2724：地图标注的大类归类表带着内联 SVG，只能跟地图视图一起进
+  // lazy chunk——job-map.ts / open-job-card.tsx 被 worker.jobs.tsx 静态
+  // 引用，谁引用了 category-group.ts，SVG 就进列表首屏 bundle。
+  it("worker.jobs.tsx 的静态 import 图到不了 category-group（内联 SVG 不进列表首屏 bundle）", () => {
+    const reached = reachableFiles("app/routes/worker.jobs.tsx");
+    expect(reached.has("app/worker/category-group.ts")).toBe(false);
+  });
+
   it("守卫不是空过：job-map-view.tsx 自己的静态说明符里就是有 leaflet / maplibre 与它们的 CSS", () => {
     const specifiers = staticImportSpecifiers(sourceOf("app/worker/job-map-view.tsx"));
     expect(specifiers).toContain("leaflet");

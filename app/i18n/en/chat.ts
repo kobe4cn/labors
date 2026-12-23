@@ -27,6 +27,10 @@ const en = {
   // 仍可查看，纠纷走 Dispute 申诉，文案不写申诉入口（页面自己有链接）。
   "chat.readOnly.noShow":
     "This assignment was marked as No-show. The chat is read-only.",
+  // No-show 误判成立（#2731）：聊天仍只读，但工人已不在这张单上，
+  // 不再说被判 No-show；裁定维持或未裁定仍是上面那条。
+  "chat.readOnly.noShowOverturned":
+    "The worker is no longer on this assignment. The chat is read-only.",
   "chat.readOnly.jobCancelled":
     "This job has been cancelled. The chat is read-only.",
   // 发送正文校验失败（空 / 只有空白 / 超过 2000 字符 / 非文本）。
