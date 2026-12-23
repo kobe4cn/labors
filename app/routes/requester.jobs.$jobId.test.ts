@@ -66,6 +66,7 @@ import {
   fullWidthDigits,
   invisibleAndBidi,
   nonAsciiLookalikes,
+  nonStrings,
   protocolAndAt,
   slashBackslash,
 } from "../test/malicious-inputs";
@@ -5917,6 +5918,406 @@ describe("/requester/jobs/:jobId：No-show 后重新放出（#2660）", () => {
     expect(unchanged.status).toBe("grabbed");
     expect(unchanged.reopenedAt).toBeUndefined();
     expect(await assignmentStatus(grabbed.id)).toBe("withdrawn");
+    expect(await jobLedger(theirs.id)).toEqual(ledgerBefore);
+  });
+});
+
+// No-show 卡片的延长重新放出（#2706）：门槛不满足但延长到 earliestEnd
+// （now + 宽限 + 60 分钟）就满足时给提示与结束时间输入框；newEnd 是
+// 不可信输入，格式 / 存在性由 parseReopenEnd 挡成 400，越界（早于当前
+// 结束时间、超原结束 + 12 小时上限）由 Core 的 ReopenEndInvalidError
+// 映射 400——都在调命令之前或 Core 写入之前，Job 不动。
+describe("/requester/jobs/:jobId：No-show 后延长重新放出（#2706）", () => {
+  /** 判定后把时钟拨到 20:31Z：距结束 22:00Z 剩 89 分钟 < 宽限 30 +
+   *  路程 60，门槛不满足；earliestEnd = 22:01Z（本地 1 月 12 日 11:01，NZDT +13），
+   *  上限 = 原结束 22:00Z + 12 小时 = 次日 10:00Z（本地 23:00），可以
+   *  延长。 */
+  async function extendableNoShowJob() {
+    const state = await noShowJudgedJob();
+    workerRouteState.clock!.set(new Date("2027-01-11T20:31:00Z"));
+    return state;
+  }
+
+  /** 重复键 / File 等非字符串字段的 action 参数（formActionArgs 只收
+   *  Record<string,string>，写法照 operator.categories.$categoryId.test.ts）。 */
+  function rawFormActionArgs(
+    jobId: string,
+    build: (form: FormData) => void,
+    headers: Record<string, string> = {},
+    url = `http://x/requester/jobs/${jobId}`,
+  ): Route.ActionArgs {
+    const form = new FormData();
+    build(form);
+    return {
+      request: new Request(url, {
+        method: "post",
+        headers: { Origin: "http://x", ...headers },
+        body: form,
+      }),
+      params: { jobId },
+      context: {},
+    } as Route.ActionArgs;
+  }
+
+  /** newEnd 被拒（400 / 403 / 404）后的不变式：单、Assignment、账本。 */
+  async function expectJobUnchanged(jobId: string, grabbedId: string) {
+    const unchanged = (await workerRouteState.repo!.getJob(jobId))!;
+    expect(unchanged.status).toBe("grabbed");
+    expect(unchanged.reopenedAt).toBeUndefined();
+    expect(unchanged.timeWindow.end).toEqual(
+      new Date("2027-01-11T22:00:00.000Z"),
+    );
+    const kept = await workerRouteState.repo!.getAssignment(grabbedId);
+    expect(kept?.status).toBe("withdrawn");
+    expect(kept?.noShowAt).toBeDefined();
+  }
+
+  it("可延长：loader 下发 kind extend 的提示与输入框（min / max / 默认值都是 X 或上限的本地墙钟、已取整到分钟）、canReopen false；提交 newEnd = X → 302 回详情，单回 open、结束时间变成 22:01Z、originalTimeWindowEnd 写原值，Time Window 显示新结束时间", async () => {
+    const { requesterJobDetail, job, grabbed, cookie } =
+      await extendableNoShowJob();
+    const ledgerBefore = await jobLedger(job.id);
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      canReopen: boolean;
+      reopen: {
+        kind: string;
+        hint: string;
+        inputMin: string;
+        inputMax: string;
+        inputValue: string;
+      } | null;
+      timeWindowText: string;
+    };
+    expect(data.canReopen).toBe(false);
+    expect(data.reopen?.kind).toBe("extend");
+    expect(data.reopen?.hint).toContain("11:01 am");
+    expect(data.reopen?.inputMin).toBe("2027-01-12T11:01");
+    expect(data.reopen?.inputMax).toBe("2027-01-12T23:00");
+    expect(data.reopen?.inputValue).toBe("2027-01-12T11:01");
+
+    const redirect = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "reopen", newEnd: "2027-01-12T11:01" },
+        { Cookie: cookie },
+      ),
+    )) as Response;
+    expect(redirect.status).toBe(302);
+    expect(redirect.headers.get("Location")).toBe(`/requester/jobs/${job.id}`);
+
+    const reopened = (await workerRouteState.repo!.getJob(job.id))!;
+    expect(reopened.status).toBe("open");
+    expect(reopened.reopenedAt).toBeDefined();
+    expect(reopened.timeWindow.end).toEqual(
+      new Date("2027-01-11T22:01:00.000Z"),
+    );
+    expect(reopened.originalTimeWindowEnd).toEqual(
+      new Date("2027-01-11T22:00:00.000Z"),
+    );
+    // No-show 行（A1）原样保留，账本一笔没写。
+    const kept = await workerRouteState.repo!.getAssignment(grabbed.id);
+    expect(kept?.status).toBe("withdrawn");
+    expect(kept?.noShowAt).toBeDefined();
+    expect(await jobLedger(job.id)).toEqual(ledgerBefore);
+
+    // 详情页 Time Window 显示新的结束时间（11:01 am，本地 NZDT）。
+    const after = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { timeWindowText: string; reopen: unknown };
+    expect(after.timeWindowText).toContain("11:01 am");
+    // 放出后卡片消失：reopen 不再下发。
+    expect(after.reopen).toBeNull();
+  });
+
+  it("上限也不够（时钟拨过原结束 + 12 小时 − 89 分钟）：loader 下发 kind impossible、没有输入框字段", async () => {
+    const { requesterJobDetail, job, cookie } = await noShowJudgedJob();
+    // earliestEnd = now + 90 分钟 > maxEnd（2027-01-12T10:00Z）。
+    workerRouteState.clock!.set(new Date("2027-01-12T08:31:00Z"));
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      canReopen: boolean;
+      reopen: { kind: string; text: string } | null;
+    };
+    expect(data.canReopen).toBe(false);
+    expect(data.reopen?.kind).toBe("impossible");
+    expect(data.reopen?.text).toContain("11:00 pm");
+    expect(JSON.stringify(data.reopen)).not.toContain("inputMin");
+  });
+
+  it("门槛已满足（时钟停在 20:30Z，剩 90 分钟 = 宽限 30 + 路程 60）：loader 下发 canReopen true、reopen null，不给延长提示与输入框（只留 #2660 的按钮）", async () => {
+    const { requesterJobDetail, job, cookie } = await noShowJudgedJob();
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { canReopen: boolean; reopen: unknown };
+    expect(data.canReopen).toBe(true);
+    expect(data.reopen).toBeNull();
+  });
+
+  it("newEnd 早于当前结束时间（Core earlier）→ 400 error=reopenEnd，单、Assignment、账本都不动", async () => {
+    const { requesterJobDetail, job, grabbed, cookie } =
+      await extendableNoShowJob();
+    const ledgerBefore = await jobLedger(job.id);
+
+    const rejected = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "reopen", newEnd: "2027-01-12T10:59" },
+        { Cookie: cookie },
+      ),
+    )) as { init: ResponseInit; data: { error?: string } };
+    expect(rejected.init.status).toBe(400);
+    expect(rejected.data).toEqual({ error: "reopenEnd" });
+
+    await expectJobUnchanged(job.id, grabbed.id);
+    expect(await jobLedger(job.id)).toEqual(ledgerBefore);
+  });
+
+  it("newEnd 超上限 1 分钟（本地 2027-01-12T23:01 = 10:01Z > maxEnd 10:00Z，Core tooLate）→ 400，单、Assignment、账本都不动", async () => {
+    const { requesterJobDetail, job, grabbed, cookie } =
+      await extendableNoShowJob();
+    const ledgerBefore = await jobLedger(job.id);
+
+    const rejected = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "reopen", newEnd: "2027-01-12T23:01" },
+        { Cookie: cookie },
+      ),
+    )) as { init: ResponseInit; data: { error?: string } };
+    expect(rejected.init.status).toBe(400);
+    expect(rejected.data).toEqual({ error: "reopenEnd" });
+
+    await expectJobUnchanged(job.id, grabbed.id);
+    expect(await jobLedger(job.id)).toEqual(ledgerBefore);
+  });
+
+  it.each([
+    { label: "日历上不存在的日期 2027-02-30", value: "2027-02-30T10:00" },
+    { label: "夏令时拨快跳过的时刻 2027-09-26T02:30", value: "2027-09-26T02:30" },
+    { label: "带秒的时刻", value: "2027-01-12T11:01:30" },
+    { label: "全角数字", value: "２０２７-01-11T11:01" },
+  ])("newEnd $label → 400，单不动", async ({ value }) => {
+    const { requesterJobDetail, job, grabbed, cookie } =
+      await extendableNoShowJob();
+    const rejected = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "reopen", newEnd: value },
+        { Cookie: cookie },
+      ),
+    )) as { init: ResponseInit };
+    expect(rejected.init.status).toBe(400);
+    await expectJobUnchanged(job.id, grabbed.id);
+  });
+
+  // 恶意输入类别照 app/test/malicious-inputs.ts：每类取一条，断言 400
+  // 且 Job 不动（parseReopenEnd 返回 null 的路径）。
+  it.each([
+    { label: "控制字符", value: controlChars[0]!.value },
+    { label: "反斜杠和斜杠组合", value: slashBackslash[0]!.value },
+    { label: "协议和 @ 形式", value: protocolAndAt[0]!.value },
+    { label: "非 ASCII 近形字符", value: nonAsciiLookalikes[0]!.value },
+    ...emptyAndLong.map((c) => ({ label: `空串 / 超长：${c.label}`, value: c.value })),
+  ])("newEnd 恶意输入（$label）→ 400，单不动", async ({ value }) => {
+    const { requesterJobDetail, job, grabbed, cookie } =
+      await extendableNoShowJob();
+    const rejected = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "reopen", newEnd: value },
+        { Cookie: cookie },
+      ),
+    )) as { init: ResponseInit };
+    expect(rejected.init.status).toBe(400);
+    await expectJobUnchanged(job.id, grabbed.id);
+  });
+
+  it("newEnd 非字符串：File → 400；重复键（多值字段）→ 400，单都不动", async () => {
+    const { requesterJobDetail, job, grabbed, cookie } =
+      await extendableNoShowJob();
+    const ledgerBefore = await jobLedger(job.id);
+
+    const filePosted = (await requesterJobDetail.action(
+      rawFormActionArgs(job.id, (form) => {
+        form.append("intent", "reopen");
+        form.append(
+          "newEnd",
+          new File(["evil"], "evil.txt", { type: "text/plain" }),
+        );
+      }, { Cookie: cookie }),
+    )) as { init: ResponseInit };
+    expect(filePosted.init.status).toBe(400);
+
+    const duplicated = (await requesterJobDetail.action(
+      rawFormActionArgs(job.id, (form) => {
+        form.append("intent", "reopen");
+        form.append("newEnd", "2027-01-12T11:01");
+        form.append("newEnd", "2027-01-12T11:02");
+      }, { Cookie: cookie }),
+    )) as { init: ResponseInit };
+    expect(duplicated.init.status).toBe(400);
+
+    await expectJobUnchanged(job.id, grabbed.id);
+    expect(await jobLedger(job.id)).toEqual(ledgerBefore);
+  });
+
+  it("没有 newEnd 字段时按不延长处理（#2660 口径）：门槛不满足 → 409 conflict，单不动", async () => {
+    const { requesterJobDetail, job, grabbed, cookie } =
+      await extendableNoShowJob();
+
+    const conflict = (await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "reopen" }, { Cookie: cookie }),
+    )) as { init: ResponseInit; data: { conflict: boolean; intent?: string } };
+    expect(conflict.init.status).toBe(409);
+    expect(conflict.data).toEqual({ conflict: true, intent: "reopen" });
+    await expectJobUnchanged(job.id, grabbed.id);
+  });
+
+  it("门槛已满足时带 newEnd 也按延长处理：newEnd = 上限（本地 2027-01-12T23:00）→ 302，结束时间变成上限", async () => {
+    const { requesterJobDetail, job, cookie } = await noShowJudgedJob();
+
+    const redirect = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "reopen", newEnd: "2027-01-12T23:00" },
+        { Cookie: cookie },
+      ),
+    )) as Response;
+    expect(redirect.status).toBe(302);
+    const reopened = (await workerRouteState.repo!.getJob(job.id))!;
+    expect(reopened.status).toBe("open");
+    expect(reopened.timeWindow.end).toEqual(
+      new Date("2027-01-12T10:00:00.000Z"),
+    );
+  });
+
+  // 门禁沿用 #2660：只认 Job 的 Requester。带 newEnd 的 POST 在
+  // requireRole 就被 403（页面与 .data 是同一个 action）；别人的单 404。
+  it("Worker 带 newEnd 提交（页面与 .data 请求）：403，单、Assignment、账本都不动", async () => {
+    const { requesterJobDetail, commitLogin, job, grabbed } =
+      await noShowJudgedJob();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const ledgerBefore = await jobLedger(job.id);
+
+    for (const url of [
+      `http://x/requester/jobs/${job.id}`,
+      `http://x/requester/jobs/${job.id}.data`,
+    ]) {
+      const caught = await catchThrown(() =>
+        requesterJobDetail.action(
+          formActionArgs(
+            job.id,
+            { intent: "reopen", newEnd: "2027-01-12T11:01" },
+            { Cookie: cookie },
+            url,
+          ),
+        ),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    }
+
+    await expectJobUnchanged(job.id, grabbed.id);
+    expect(await jobLedger(job.id)).toEqual(ledgerBefore);
+  });
+
+  it.each([
+    { id: "operator-1", label: "Operator（财务）" },
+    { id: "operator-2", label: "Operator（普通运营）" },
+  ])(
+    "$label 带 newEnd 提交（页面与 .data 请求）：403，单、Assignment、账本都不动",
+    async ({ id }) => {
+      const { requesterJobDetail, commitLogin, job, grabbed } =
+        await noShowJudgedJob();
+      if (id === "operator-2") {
+        await workerRouteState.repo!.createUser({
+          id: "operator-2",
+          phone: "+64210000005",
+          role: "operator",
+          operatorPermission: "general",
+        });
+      }
+      const cookie = await commitLogin(new Request("http://x/"), id);
+      const ledgerBefore = await jobLedger(job.id);
+
+      for (const url of [
+        `http://x/requester/jobs/${job.id}`,
+        `http://x/requester/jobs/${job.id}.data`,
+      ]) {
+        const caught = await catchThrown(() =>
+          requesterJobDetail.action(
+            formActionArgs(
+              job.id,
+              { intent: "reopen", newEnd: "2027-01-12T11:01" },
+              { Cookie: cookie },
+              url,
+            ),
+          ),
+        );
+        expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      }
+
+      await expectJobUnchanged(job.id, grabbed.id);
+      expect(await jobLedger(job.id)).toEqual(ledgerBefore);
+    },
+  );
+
+  it("别人的单带 newEnd 提交（页面与 .data 请求）：404，单、Assignment、账本都不动", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await workerRouteState.repo!.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const theirs = await marketplace.publishJob({
+      requesterId: "requester-2",
+      title: "Someone else's job",
+      description: { text: "Not yours", lang: "en" },
+      price: 9000,
+      categoryId: "general-repair",
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      address: {
+        street: "12 Main Street",
+        suburb: "Mt Wellington",
+        city: "Auckland",
+        postcode: "1060",
+      },
+    });
+    const grabbed = await marketplace.grab("worker-1", theirs.id);
+    workerRouteState.clock!.set(new Date("2027-01-11T20:30:00Z"));
+    await noShowRule({
+      repo: workerRouteState.repo!,
+      notifier: new FakeNotifier(),
+    })(workerRouteState.clock!.now());
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const ledgerBefore = await jobLedger(theirs.id);
+
+    for (const url of [
+      `http://x/requester/jobs/${theirs.id}`,
+      `http://x/requester/jobs/${theirs.id}.data`,
+    ]) {
+      const caught = await catchThrown(() =>
+        requesterJobDetail.action(
+          formActionArgs(
+            theirs.id,
+            { intent: "reopen", newEnd: "2027-01-12T11:01" },
+            { Cookie: cookie },
+            url,
+          ),
+        ),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    }
+
+    await expectJobUnchanged(theirs.id, grabbed.id);
     expect(await jobLedger(theirs.id)).toEqual(ledgerBefore);
   });
 });

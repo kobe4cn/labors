@@ -364,6 +364,16 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // 重新放出（#2660）：门槛满足时才显示的次要按钮；放出后 Job 回
   // open，其他 Worker 可以再抢单。
   "requester.jobDetail.noShow.reopen": "重新放出",
+  // 延长重新放出（#2706）：门槛不满足但延长到 X（now + 宽限 + 60 分钟
+  // 路程）就满足时的提示、结束时间输入框与「延长并重新放出」按钮；
+  // 延长到上限（原结束时间 + 12 小时）也不够时只有 extendImpossible
+  // 一句。时间串在服务端按阅读者语言拼好。
+  "requester.jobDetail.noShow.extendHint": "延长到 {time} 之后即可重新放出",
+  "requester.jobDetail.noShow.extendImpossible":
+    "最多只能延长到 {time}，仍不够重新放出",
+  "requester.jobDetail.noShow.extendEndLabel": "新的结束时间",
+  "requester.jobDetail.noShow.extendInvalid": "结束时间无效",
+  "requester.jobDetail.noShow.extendReopen": "延长并重新放出",
   // 发布时金额卡（#695 拆 4d-4）：Grab 前取消的单显示发布那一刻的价格。
   "requester.jobDetail.originalAmounts.title": "发布时金额",
   // 取消后的退款金额区标题。

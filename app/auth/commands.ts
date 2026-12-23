@@ -358,13 +358,29 @@ export interface Commands {
    * 任何 Member 都可以，不要求付款权限；onBehalfOf 时以 Organization
    * 名义。角色限 requester（同 cancelJob）。
    */
-  reopenAfterNoShow(jobId: string, opts?: OnBehalfOfOpts): Promise<Job>;
+  reopenAfterNoShow(
+    jobId: string,
+    opts?: OnBehalfOfOpts,
+    newEnd?: Date,
+  ): Promise<Job>;
   /**
    * reopenAfterNoShow 的门槛查询（#2660）：此刻能重新放出返回 true，
    * 其余（别人的单、状态不对、当前 Assignment 不是已判 No-show 的行、
    * 剩余时间不够）都返回 false。onBehalfOf 同 reopenAfterNoShow。
    */
   canReopenAfterNoShow(jobId: string, opts?: OnBehalfOfOpts): Promise<boolean>;
+  /**
+   * reopenOptionsAfterNoShow 的门槛查询（#2706）：No-show 卡片的延长
+   * 重新放出按 currentEnd / maxEnd / earliestEnd 画提示与输入框；权限
+   * 或状态不对时返回 undefined，与 Core 同口径。onBehalfOf 同
+   * reopenAfterNoShow。
+   */
+  reopenOptionsAfterNoShow(
+    jobId: string,
+    opts?: OnBehalfOfOpts,
+  ): Promise<
+    { currentEnd: Date; maxEnd: Date; earliestEnd: Date } | undefined
+  >;
   /**
    * Requester 隐藏自己支付失败的单（#1413）：只从列表里消失，详情页
    * 与付款记录保留；onBehalfOf 时以 Organization 名义（同上，须为
@@ -1728,16 +1744,24 @@ export function commandsFor(
       denyIfNot("requester");
       return marketplace.cancelJob(await requesterIdFor(opts), jobId);
     },
-    async reopenAfterNoShow(jobId, opts) {
+    async reopenAfterNoShow(jobId, opts, newEnd) {
       denyIfNot("requester");
       return marketplace.reopenAfterNoShow(
         await requesterIdFor(opts),
         jobId,
+        newEnd,
       );
     },
     async canReopenAfterNoShow(jobId, opts) {
       denyIfNot("requester");
       return marketplace.canReopenAfterNoShow(
+        await requesterIdFor(opts),
+        jobId,
+      );
+    },
+    async reopenOptionsAfterNoShow(jobId, opts) {
+      denyIfNot("requester");
+      return marketplace.reopenOptionsAfterNoShow(
         await requesterIdFor(opts),
         jobId,
       );

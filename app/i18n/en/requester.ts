@@ -400,6 +400,17 @@ export default {
   // 重新放出（#2660）：门槛满足时才显示的次要按钮；放出后 Job 回
   // open，其他 Worker 可以再 Grab。
   "requester.jobDetail.noShow.reopen": "Re-release to other workers",
+  // 延长重新放出（#2706）：门槛不满足但延长到 X（now + 宽限 + 60 分钟
+  // 路程）就满足时的提示、结束时间输入框与「延长并重新放出」按钮；
+  // 延长到上限（原结束时间 + 12 小时）也不够时只有 extendImpossible
+  // 一句。时间串在服务端按阅读者语言拼好。
+  "requester.jobDetail.noShow.extendHint":
+    "Extend the Time Window to after {time} to re-release this job",
+  "requester.jobDetail.noShow.extendImpossible":
+    "The Time Window can only be extended to {time} — still not enough to re-release",
+  "requester.jobDetail.noShow.extendEndLabel": "New Time Window end",
+  "requester.jobDetail.noShow.extendInvalid": "The end time is invalid",
+  "requester.jobDetail.noShow.extendReopen": "Extend and re-release",
   // 发布时金额卡（#695 拆 4d-4）：Grab 前取消的单显示发布那一刻的价格。
   "requester.jobDetail.originalAmounts.title": "Amount at publish",
   // 取消后的退款金额区标题。

@@ -16,6 +16,7 @@ import {
   headingTagsByName,
   linkHrefsByName,
   imgSrcsByName,
+  inputTagsByName,
 } from "../test/markup";
 
 /** 退款卡下发数据（#1875）：每行按网关结果拆 Refunded / Refund
@@ -72,6 +73,20 @@ const DETAIL_BASE = {
   // #2533 已拍板的宽限 + 60 分钟路程）时 No-show 卡片给「重新放出」
   // 按钮；false 时按钮不渲染，强行 POST 由 action 的 Core 门槛拒绝。
   canReopen: false,
+  // #2706 loader 新增：No-show 卡片的延长重新放出数据——门槛满足时
+  // null（只有 #2660 的按钮，不加输入框）；kind extend 带提示文字与
+  // datetime-local 输入框的 min / max / 默认值；kind impossible 只有
+  // 「最多只能延长到 Y」提示。
+  reopen: null as
+    | null
+    | {
+        kind: "extend";
+        hint: string;
+        inputMin: string;
+        inputMax: string;
+        inputValue: string;
+      }
+    | { kind: "impossible"; text: string },
   // #2603 loader 新增：No-show 卡片（当前 Assignment 已判 No-show 且
   // Job 仍是 grabbed 时非 null）；时间已在服务端按阅读者语言格式化。
   noShow: null as {
@@ -356,7 +371,10 @@ type DetailActionData =
   // 400 只有说明 / 照片的错误码。
   | { conflict: true; intent: "raiseWarrantyDispute" }
   | { fieldErrors: { disputeStatement?: string; disputePhoto?: string } }
-  | { fieldErrors: { description: string } };
+  | { fieldErrors: { description: string } }
+  // #2706 延长重新放出的 400：newEnd 非法（格式 / 控制字符 / 不存在的
+  // 日期 / 越界），No-show 卡片的输入框就近显示「结束时间无效」。
+  | { error: "reopenEnd" };
 
 function renderDetail(
   loaderData: DetailData,
@@ -4891,6 +4909,162 @@ describe("/requester/jobs/:jobId 渲染：重新放出按钮与 No-show 状态�
     );
     expect(cardCancel).toHaveLength(1);
     expect(cardCancel[0]).toContain("bg-destructive");
+  });
+});
+
+// #2706：No-show 卡片的延长重新放出——门槛不满足但延长到 X（now +
+// 宽限 + 60 分钟）就满足时给提示与结束时间输入框；延长到上限也不够
+// 时只给「最多只能延长到 Y」提示；门槛满足时只有 #2660 的按钮、不给
+// 输入框（#2706 的 sandcastle:decided 选 A）。
+describe("/requester/jobs/:jobId 渲染：延长重新放出的提示与输入框（#2706）", () => {
+  const NO_SHOW_GRABBED = {
+    ...DETAIL,
+    status: "withdrawn" as BadgeStatus,
+    canEdit: false,
+    cancelNoShow: true,
+    noShow: {
+      noShowAtText: "11 Jan 2027, 8:30 am",
+      autoCancelAtText: "11 Jan 2027, 10:30 am",
+      refundCents: 12000,
+      serviceFeeCents: 630,
+    },
+  };
+
+  /** No-show 卡（标题 h2 是 title 的那张 Card）；先断言恰好一张再返回。 */
+  function noShowCard(html: string, title: string): string {
+    const cards = cardContents(html).filter((card) =>
+      headingTagsByName(card, 2, title).length === 1,
+    );
+    expect(cards, "No-show 卡没渲染").toHaveLength(1);
+    return cards[0]!;
+  }
+
+  /** 可以延长：提示文字与输入框（时间串由 loader 服务端拼好）。 */
+  const NO_SHOW_EXTEND = {
+    ...NO_SHOW_GRABBED,
+    canReopen: false,
+    reopen: {
+      kind: "extend" as const,
+      hint: "Extend the Time Window to after 12 Jan 2027, 11:01 am to re-release this job",
+      inputMin: "2027-01-12T11:01",
+      inputMax: "2027-01-12T23:00",
+      inputValue: "2027-01-12T11:01",
+    },
+  };
+
+  /** 延长到上限也不够：只有提示、没有输入框。 */
+  const NO_SHOW_IMPOSSIBLE = {
+    ...NO_SHOW_GRABBED,
+    canReopen: false,
+    reopen: {
+      kind: "impossible" as const,
+      text: "The Time Window can only be extended to 12 Jan 2027, 11:00 pm — still not enough to re-release",
+    },
+  };
+
+  it("en：kind extend 时卡片里有提示文字、name=newEnd 的 datetime-local 输入框（min / max / 默认值）与「Extend and re-release」按钮，没有「Re-release」按钮", () => {
+    const html = renderDetail(NO_SHOW_EXTEND);
+
+    // 卡片先存在且恰好一张，再按元素断言（#1101）。
+    const card = noShowCard(html, "Worker marked as No-show");
+    expect(card).toContain(
+      "Extend the Time Window to after 12 Jan 2027, 11:01 am",
+    );
+    const input = inputTagsByName(html, "newEnd");
+    expect(input, "结束时间输入框没渲染").toHaveLength(1);
+    expect(input[0]).toContain('type="datetime-local"');
+    expect(input[0]).toContain('min="2027-01-12T11:01"');
+    expect(input[0]).toContain('max="2027-01-12T23:00"');
+    expect(input[0]).toContain('value="2027-01-12T11:01"');
+    expect(card).toContain("New Time Window end");
+    expect(buttonTagsByName(html, "Extend and re-release")).toHaveLength(1);
+    // 门槛不满足：#2660 的直接「重新放出」按钮不出现。
+    expect(buttonTagsByName(html, "Re-release to other workers")).toEqual([]);
+  });
+
+  it("zh-CN：kind extend 时卡片里有「延长到 … 之后即可重新放出」、「新的结束时间」输入框与「延长并重新放出」按钮，没有「重新放出」按钮", () => {
+    const html = renderDetail(
+      {
+        ...NO_SHOW_EXTEND,
+        reopen: {
+          ...NO_SHOW_EXTEND.reopen,
+          hint: "延长到 2027年1月12日 11:01 之后即可重新放出",
+        },
+      },
+      "zh-CN",
+    );
+
+    const card = noShowCard(html, "工人已被判定 No-show（未到场）");
+    expect(card).toContain("延长到 2027年1月12日 11:01 之后即可重新放出");
+    expect(inputTagsByName(html, "newEnd")).toHaveLength(1);
+    expect(card).toContain("新的结束时间");
+    expect(buttonTagsByName(html, "延长并重新放出")).toHaveLength(1);
+    expect(buttonTagsByName(html, "重新放出")).toEqual([]);
+  });
+
+  it("en：kind impossible 时卡片里只有「最多只能延长到 …」提示，没有输入框与任何放出按钮", () => {
+    const html = renderDetail(NO_SHOW_IMPOSSIBLE);
+
+    const card = noShowCard(html, "Worker marked as No-show");
+    expect(card).toContain(
+      "can only be extended to 12 Jan 2027, 11:00 pm",
+    );
+    expect(inputTagsByName(html, "newEnd")).toEqual([]);
+    expect(buttonTagsByName(html, "Extend and re-release")).toEqual([]);
+    expect(buttonTagsByName(html, "Re-release to other workers")).toEqual([]);
+    // 取消按钮还在（卡片的主操作不受影响）。
+    expect(buttonTagsByName(html, "Cancel and refund in full")).toHaveLength(1);
+  });
+
+  it("zh-CN：kind impossible 时卡片里只有「最多只能延长到 …，仍不够重新放出」，没有输入框", () => {
+    const html = renderDetail(
+      {
+        ...NO_SHOW_IMPOSSIBLE,
+        reopen: {
+          kind: "impossible" as const,
+          text: "最多只能延长到 2027年1月12日 23:00，仍不够重新放出",
+        },
+      },
+      "zh-CN",
+    );
+
+    const card = noShowCard(html, "工人已被判定 No-show（未到场）");
+    expect(card).toContain("最多只能延长到 2027年1月12日 23:00，仍不够重新放出");
+    expect(inputTagsByName(html, "newEnd")).toEqual([]);
+    expect(buttonTagsByName(html, "延长并重新放出")).toEqual([]);
+    expect(buttonTagsByName(html, "重新放出")).toEqual([]);
+  });
+
+  it("门槛已满足（canReopen true、reopen null）：卡片只有「重新放出」按钮，没有延长输入框与提示（中英文，#2706 decided 选 A）", () => {
+    const en = renderDetail({ ...NO_SHOW_GRABBED, canReopen: true });
+    noShowCard(en, "Worker marked as No-show");
+    expect(inputTagsByName(en, "newEnd")).toEqual([]);
+    expect(buttonTagsByName(en, "Extend and re-release")).toEqual([]);
+    expect(buttonTagsByName(en, "Re-release to other workers")).toHaveLength(1);
+
+    const zh = renderDetail({ ...NO_SHOW_GRABBED, canReopen: true }, "zh-CN");
+    noShowCard(zh, "工人已被判定 No-show（未到场）");
+    expect(inputTagsByName(zh, "newEnd")).toEqual([]);
+    expect(buttonTagsByName(zh, "延长并重新放出")).toEqual([]);
+    expect(buttonTagsByName(zh, "重新放出")).toHaveLength(1);
+  });
+
+  it("newEnd 非法的 400（error=reopenEnd）：输入框就近显示「结束时间无效」（中英文）", () => {
+    const en = renderDetail(NO_SHOW_EXTEND, "en", { error: "reopenEnd" });
+    const enCard = noShowCard(en, "Worker marked as No-show");
+    expect(enCard).toContain("The end time is invalid");
+    // 输入框还在：改了时间可以再提交。
+    expect(inputTagsByName(en, "newEnd")).toHaveLength(1);
+
+    const zh = renderDetail(
+      { ...NO_SHOW_EXTEND, reopen: { ...NO_SHOW_EXTEND.reopen, hint: "延长到 … 之后即可重新放出" } },
+      "zh-CN",
+      { error: "reopenEnd" },
+    );
+    expect(noShowCard(zh, "工人已被判定 No-show（未到场）")).toContain(
+      "结束时间无效",
+    );
+    expect(inputTagsByName(zh, "newEnd")).toHaveLength(1);
   });
 });
 
