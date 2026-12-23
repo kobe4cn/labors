@@ -61,7 +61,11 @@ export default {
   "identity.review.selfie": "自拍",
   "identity.review.idPhotoAlt": "工人提交的证件照",
   "identity.review.selfieAlt": "工人提交的自拍",
-  "identity.review.viewOriginal": "查看原图",
+  "identity.review.viewIdPhotoOriginal": "查看证件照原图",
+  "identity.review.viewSelfieOriginal": "查看自拍原图",
+  // 重新提交标记与上次驳回理由（#2664）
+  "identity.review.resubmitted": "重新提交",
+  "identity.review.lastRejectReason": "上次驳回理由",
   "identity.review.expiresOn": "有效期至",
   "identity.review.expiresOnHelp": "与证件不符时请改正。",
   "identity.review.legalName": "证件上的法定姓名",

@@ -103,6 +103,12 @@ export interface RetentionHold {
   at: Date;
 }
 
+/** latestRejectedFor 的值：只有理由与审核时刻（#2664）。 */
+export interface LatestRejection {
+  rejectReason: string;
+  reviewedAt?: Date;
+}
+
 export interface IdentityVerificationStore {
   /**
    * 提交新记录（pending）。该 Worker 已有 pending 记录时返回
@@ -155,6 +161,14 @@ export interface IdentityVerificationStore {
    * Worker 调 identityStatusOf 的结论一致；形状不合格的 id 按没有处理。
    */
   verifiedWorkerIds(ids: readonly string[], today: string): Promise<Set<string>>;
+  /**
+   * 批量查每个 Worker 最近一次驳回（seq 最大的 rejected 记录，#2664 的
+   * Operator 审核队列标「重新提交」用）：之后又通过或重新提交都不影响，
+   * 证件照已删的记录也算。只返回理由与审核时刻，不带密文和照片 ref。
+   * 没被驳回过的 Worker 不在 Map 里；空数组或形状不合格的 id 按没有处理。
+   * 理由列为空（历史数据）时给空串。
+   */
+  latestRejectedFor(workerIds: readonly string[]): Promise<Map<string, LatestRejection>>;
   /**
    * 还有未删证件照的 Worker id（#2524 的删除调度找候选）：任一条记录
    * idPhotoDeletedAt 为空就算，去重后按 workerId 升序截 limit。
@@ -488,6 +502,27 @@ export class InMemoryIdentityVerificationStore implements IdentityVerificationSt
       }
     }
     return verified;
+  }
+
+  async latestRejectedFor(
+    workerIds: readonly string[],
+  ): Promise<Map<string, LatestRejection>> {
+    const wanted = new Set(workerIds.filter((id) => isPlausibleId(id)));
+    const latest = new Map<string, IdentityVerification>();
+    for (const record of this.records) {
+      if (record.status !== "rejected" || !wanted.has(record.workerId)) continue;
+      const found = latest.get(record.workerId);
+      if (found === undefined || record.seq > found.seq) latest.set(record.workerId, record);
+    }
+    const result = new Map<string, LatestRejection>();
+    for (const [workerId, record] of latest) {
+      const rejection: LatestRejection = { rejectReason: record.rejectReason ?? "" };
+      if (record.reviewedAt !== undefined) {
+        rejection.reviewedAt = new Date(record.reviewedAt.getTime());
+      }
+      result.set(workerId, rejection);
+    }
+    return result;
   }
 
   async listWorkersWithUndeletedIdPhotos(limit: number): Promise<string[]> {
