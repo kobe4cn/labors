@@ -9,6 +9,7 @@ const zhCN: Record<keyof typeof enChat, string> = {
   "chat.title": "聊天",
   "chat.description": "这张工单上发单方与工人之间的消息。",
   "chat.open": "聊天",
+  "chat.viewHistory": "查看聊天记录",
   "chat.backToDetail": "返回详情",
   "chat.empty.title": "还没有消息",
   "chat.empty.description": "这张工单上发送的消息会显示在这里。",
@@ -16,6 +17,8 @@ const zhCN: Record<keyof typeof enChat, string> = {
   "chat.bodyPlaceholder": "输入消息",
   "chat.send": "发送",
   "chat.readOnly": "这张工单已验收，聊天只读。",
+  "chat.readOnly.noShow": "这张工单已被判定 No-show，聊天只读。",
+  "chat.readOnly.jobCancelled": "这张工单已取消，聊天只读。",
   "chat.error.body": "请输入 1–2000 个字符的消息。",
 };
 

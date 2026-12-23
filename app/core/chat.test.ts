@@ -11,10 +11,15 @@ import {
 import { withInstantPayment } from "./fakes/instant-payment";
 import { createMarketplace } from "./marketplace";
 import { createChat, InMemoryChatStore, validateChatBody } from "./chat";
-import { ChatAccessError, ChatReadOnlyError } from "./chat";
-import type { ChatStore } from "./chat";
+import {
+  ChatAccessError,
+  ChatReadOnlyError,
+  chatReadOnlyReason,
+} from "./chat";
+import type { ChatReadOnlyReason, ChatStore } from "./chat";
 import { checkInOpensAt } from "./check-in-rejected";
-import type { User } from "./ports";
+import { noShowRule } from "./no-show-rule";
+import type { Assignment, JobStatus, User } from "./ports";
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
 
@@ -255,6 +260,164 @@ describe("chat.send 的前提", () => {
 
     const messages = await chat.list(requester, assignment.id);
     expect(messages.map((m) => m.body.text)).toEqual(["明天几点到？", "9 点"]);
+  });
+});
+
+describe("chat 只读口径（#2685，修订 #27）：No-show 或 Job 已取消后只读", () => {
+  /**
+   * 推进到 No-show 判定（照 dispute.test.ts 的 noShowCtx）：先发两条
+   * 消息供只读后查看，拨过 Time Window 开始 + 默认宽限 30 分钟，跑一轮
+   * noShowRule（Job 保持 grabbed 等 Requester 处理）。
+   */
+  async function noShowAssignment() {
+    const ctx = await grabbedAssignment();
+    await ctx.chat.send(worker, ctx.assignment.id, "快到了吗");
+    await ctx.chat.send(requester, ctx.assignment.id, "在路上");
+    ctx.clock.set(new Date("2026-12-09T08:30:00.000Z"));
+    await noShowRule({ repo: ctx.repo, notifier: new FakeNotifier() })(
+      ctx.clock.now(),
+    );
+    const judged = await ctx.marketplace.getAssignment(ctx.assignment.id);
+    if (judged?.status !== "withdrawn" || judged.noShowAt === undefined) {
+      throw new Error("expected the assignment to be judged no-show");
+    }
+    return { ...ctx, judged };
+  }
+
+  it("No-show：双方发送都拒（ChatReadOnlyError），双方仍能查看历史消息", async () => {
+    const { chat, judged } = await noShowAssignment();
+
+    await expect(chat.send(worker, judged.id, "抱歉来晚了")).rejects.toThrow(
+      ChatReadOnlyError,
+    );
+    await expect(chat.send(requester, judged.id, "收到")).rejects.toThrow(
+      ChatReadOnlyError,
+    );
+
+    expect(await chat.list(worker, judged.id).then((ms) => ms.map((m) => m.body.text))).toEqual([
+      "快到了吗",
+      "在路上",
+    ]);
+    expect(
+      await chat
+        .list(requester, judged.id)
+        .then((ms) => ms.map((m) => m.body.text)),
+    ).toEqual(["快到了吗", "在路上"]);
+  });
+
+  it("Job 已取消：双方发送都拒，历史消息仍可查看", async () => {
+    const ctx = await grabbedAssignment();
+    await ctx.chat.send(worker, ctx.assignment.id, "几点到");
+
+    await ctx.marketplace.cancelJob("r1", ctx.job.id);
+    expect((await ctx.marketplace.getJob(ctx.job.id))?.status).toBe(
+      "cancelled",
+    );
+
+    await expect(
+      ctx.chat.send(worker, ctx.assignment.id, "那不用来了"),
+    ).rejects.toThrow(ChatReadOnlyError);
+    await expect(
+      ctx.chat.send(requester, ctx.assignment.id, "抱歉"),
+    ).rejects.toThrow(ChatReadOnlyError);
+
+    const messages = await ctx.chat.list(requester, ctx.assignment.id);
+    expect(messages.map((m) => m.body.text)).toEqual(["几点到"]);
+  });
+
+  it("普通 withdrawn（免责退出，无 noShowAt）：仍可发送（#27 原口径不变）", async () => {
+    const ctx = await grabbedAssignment();
+    const abandoned = await ctx.marketplace.abandon("w1", ctx.assignment.id);
+    expect(abandoned.status).toBe("withdrawn");
+    expect(abandoned.noShowAt).toBeUndefined();
+
+    const sent = await ctx.chat.send(requester, abandoned.id, "没关系");
+    expect(sent.body.text).toBe("没关系");
+  });
+
+  it("No-show 后重新放出并有新 Grab：旧单的聊天仍只读，历史仍可查看", async () => {
+    const { chat, judged, marketplace, job } = await noShowAssignment();
+
+    // 重新放出（#2658）后 Job 回 open，新 Worker 再 Grab：Job 不再是
+    // cancelled，但旧单 withdrawn + noShowAt 仍只读（判断看 Assignment
+    // 自己的 noShowAt，不看 Job 现在的状态）。
+    await marketplace.reopenAfterNoShow("r1", job.id);
+    await marketplace.grab("w2", job.id);
+
+    await expect(chat.send(worker, judged.id, "还在吗")).rejects.toThrow(
+      ChatReadOnlyError,
+    );
+    const messages = await chat.list(requester, judged.id);
+    expect(messages.map((m) => m.body.text)).toEqual(["快到了吗", "在路上"]);
+  });
+});
+
+describe("chatReadOnlyReason（#2685）：纯函数表驱动", () => {
+  const noShowAt = new Date("2026-12-09T08:30:00.000Z");
+  const cases: Array<{
+    label: string;
+    assignment: Pick<Assignment, "status" | "noShowAt">;
+    jobStatus: JobStatus;
+    expected: ChatReadOnlyReason | null;
+  }> = [
+    {
+      label: "grabbed + Job open：可发",
+      assignment: { status: "grabbed" },
+      jobStatus: "open",
+      expected: null,
+    },
+    {
+      label: "checkedIn + Job grabbed：可发",
+      assignment: { status: "checkedIn" },
+      jobStatus: "grabbed",
+      expected: null,
+    },
+    {
+      label: "accepted：只读（顺序在 No-show / 取消之前）",
+      assignment: { status: "accepted" },
+      jobStatus: "open",
+      expected: "accepted",
+    },
+    {
+      label: "accepted + Job cancelled：仍是 accepted（顺序）",
+      assignment: { status: "accepted" },
+      jobStatus: "cancelled",
+      expected: "accepted",
+    },
+    {
+      label: "withdrawn + noShowAt：No-show 只读",
+      assignment: { status: "withdrawn", noShowAt },
+      jobStatus: "grabbed",
+      expected: "noShow",
+    },
+    {
+      label: "withdrawn + noShowAt + Job cancelled：仍是 noShow（顺序）",
+      assignment: { status: "withdrawn", noShowAt },
+      jobStatus: "cancelled",
+      expected: "noShow",
+    },
+    {
+      label: "withdrawn 无 noShowAt（免责退出）+ Job open：可发",
+      assignment: { status: "withdrawn" },
+      jobStatus: "open",
+      expected: null,
+    },
+    {
+      label: "withdrawn 无 noShowAt + Job cancelled：取消只读",
+      assignment: { status: "withdrawn" },
+      jobStatus: "cancelled",
+      expected: "jobCancelled",
+    },
+    {
+      label: "disputed + Job cancelled：取消只读",
+      assignment: { status: "disputed" },
+      jobStatus: "cancelled",
+      expected: "jobCancelled",
+    },
+  ];
+
+  it.each(cases)("$label", ({ assignment, jobStatus, expected }) => {
+    expect(chatReadOnlyReason(assignment, jobStatus)).toBe(expected);
   });
 });
 

@@ -926,6 +926,63 @@ describe("/requester/jobs/:jobId loader：聊天入口（#1529）", () => {
     expect(data.chatHref).toBe(`/assignments/${assignment.id}/chat`);
     expect(data.chatHref).not.toBe(`/assignments/${abandoned.id}/chat`);
   });
+
+  // #2685：入口在 No-show / Job 已取消时改成「查看聊天记录」，grabbed 和
+  // accepted 仍是「聊天」（accepted 的聊天页本身只读，但入口文案不变）。
+  it("loader：No-show 或 Job 已取消时 chatHistoryOnly=true，grabbed / accepted 为 false（#2685）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    type ChatEntry = {
+      status: string;
+      chatHref: string | null;
+      chatHistoryOnly: boolean;
+    };
+    const load = async (jobId: string) =>
+      (await requesterJobDetail.loader(
+        getDetailLoaderArgs(jobId, { Cookie: cookie }),
+      )) as ChatEntry;
+
+    // accepted：聊天页只读，但入口文案仍是「聊天」。先造：同一 Worker
+    // 手上有 grabbed 单时再 Grab 会撞时间窗。
+    const { job: acceptedJob } = await seedAcceptedJob(marketplace);
+    const accepted = await load(acceptedJob.id);
+    expect(accepted.status).toBe("accepted");
+    expect(accepted.chatHref).not.toBeNull();
+    expect(accepted.chatHistoryOnly).toBe(false);
+
+    // No-show：条件更新把 grabbed 推到 withdrawn + noShowAt（同 seedNoShow）。
+    const noShowJob = await seedOpenJob(workerRouteState.repo!);
+    const noShowGrab = await marketplace.grab("worker-1", noShowJob.id);
+    await workerRouteState.repo!.transitionAssignment(
+      {
+        ...noShowGrab,
+        status: "withdrawn",
+        noShowAt: new Date("2027-01-11T20:30:00Z"),
+      },
+      preconditionOf("grabbed", noShowGrab),
+    );
+    const noShow = await load(noShowJob.id);
+    expect(noShow.chatHref).toBe(`/assignments/${noShowGrab.id}/chat`);
+    expect(noShow.chatHistoryOnly).toBe(true);
+
+    // Job 已取消：Grab 后走真实取消流程；取消后入口仍在。
+    const cancelledJob = await seedOpenJob(workerRouteState.repo!);
+    const cancelledGrab = await marketplace.grab("worker-1", cancelledJob.id);
+    await marketplace.cancelJob("requester-1", cancelledJob.id);
+    const cancelled = await load(cancelledJob.id);
+    expect(cancelled.status).toBe("cancelled");
+    expect(cancelled.chatHref).toBe(`/assignments/${cancelledGrab.id}/chat`);
+    expect(cancelled.chatHistoryOnly).toBe(true);
+
+    // grabbed：还没只读。
+    const grabbedJob = await seedOpenJob(workerRouteState.repo!);
+    await marketplace.grab("worker-1", grabbedJob.id);
+    const grabbed = await load(grabbedJob.id);
+    expect(grabbed.status).toBe("grabbed");
+    expect(grabbed.chatHistoryOnly).toBe(false);
+
+  });
 });
 
 // #695 决定 Q1=A（#1411）：待付款、支付失败的单还没记账（账本里没有
