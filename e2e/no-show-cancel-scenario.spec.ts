@@ -14,9 +14,19 @@ import { FakeNotifier } from "../app/core/fakes";
 import { noShowRule } from "../app/core/no-show-rule";
 import { advanceRefunds, pool, repo } from "./support/db";
 import { grab, publishE2eJob } from "./support/flow";
+import { switchLang } from "./support/lang";
 import { login } from "./support/login";
+import { fullPageScreenshot } from "./support/screenshot";
 
 const REQUESTER_PHONE = "+64210000001";
+/** 本文件现建的抢单 Worker 手机号（判 No-show 后不能出现在详情页上，#2684）。 */
+const GRABBER_PHONE = "+64210002603";
+
+/** #2684 验收标准 3：1440 桌面与 iPhone 15（写法同 identity-verification-scenario）。 */
+const VIEWPORTS = [
+  { key: "1440", viewport: { width: 1440, height: 900 } },
+  { key: "iphone15", viewport: { width: 393, height: 852 } },
+] as const;
 
 /** 金额在界面上的文案（Money 组件：NZ$ 加两位小数）。 */
 function nzd(cents: number): string {
@@ -62,7 +72,7 @@ test("已判 No-show 的 Job：详情页 No-show 卡片 → 取消并全额退�
   // 现建 Worker 抢单：判 No-show 扣 Reliability，不弄脏共享的 worker-1
   //（同 #2602 的用例）。
   const grabber = await repo.createUser({
-    phone: "+64210002603",
+    phone: GRABBER_PHONE,
     role: "worker",
   });
   const assignment = await grab(grabber.id, job.id);
@@ -120,10 +130,35 @@ test("已判 No-show 的 Job：详情页 No-show 卡片 → 取消并全额退�
   ).toBeVisible();
   await dialog.getByRole("button", { name: "Cancel job" }).click();
 
-  // 3. 取消成功：徽章 Cancelled，No-show 卡片消失，取消入口也消失。
+  // 3. 取消成功：徽章 Cancelled，取消入口消失。No-show 卡片保留（#2684）：
+  //    只剩标题、判定时间与「本单已取消并全额退款」，时限、金额和按钮
+  //    （取消并全额退款、重新放出）都不出现。
   await expect(statusBadge(page, "Cancelled")).toBeVisible();
-  await expect(noShowHeading).toHaveCount(0);
   await expect(refundButton).toHaveCount(0);
+  await expectCancelledNoShowCard(page, {
+    title: "Worker marked as No-show",
+    markedAt: "Marked at",
+    note: "This job has been cancelled and refunded in full.",
+    momentPattern: MOMENT_PATTERN,
+  });
+  await expect(
+    page.getByRole("button", { name: "Re-release to other workers" }),
+  ).toHaveCount(0);
+  await expect(
+    noShowCard.getByText("Auto-cancel deadline", { exact: true }),
+  ).toHaveCount(0);
+  //    「这位工人」卡：没有头像图片，页面上不出现工人手机号和 id（#2510、#2684）。
+  const workerCard = page
+    .locator("div", {
+      has: page.getByRole("heading", { name: "This worker", exact: true }),
+    })
+    .last();
+  await expect(workerCard).toBeVisible();
+  await expect(workerCard.locator("img")).toHaveCount(0);
+  const html = await page.content();
+  expect(html).not.toContain(GRABBER_PHONE);
+  expect(html).not.toContain(GRABBER_PHONE.replace("+64", "0"));
+  expect(html).not.toContain(grabber.id);
 
   // 4. 退款卡金额 = Job 价格 + Service Fee：账本记了退款分录、网关还没
   //    退（调度没推进）时先显示 Refund processing 两行（#1875 的规则）。
@@ -171,4 +206,62 @@ test("已判 No-show 的 Job：详情页 No-show 卡片 → 取消并全额退�
     },
     { from: "FEE", amount: 630, memo: "Refund Service Fee" },
   ]);
+
+  // 6. #2684 验收标准 3：已取消的 No-show 卡片在 1440 与 iPhone 15、
+  //    中英文下各截一张整页图（test-results/）。requester-1 是共享账号，
+  //    中文截完在 finally 里切回 English，不影响其他用例。
+  const detailPath = `/requester/jobs/${job.id}`;
+  const cases = [
+    {
+      lang: "en",
+      texts: {
+        title: "Worker marked as No-show",
+        markedAt: "Marked at",
+        note: "This job has been cancelled and refunded in full.",
+        momentPattern: MOMENT_PATTERN,
+      },
+    },
+    {
+      lang: "zh-CN",
+      texts: {
+        title: "工人已被判定 No-show（未到场）",
+        markedAt: "判定时间",
+        note: "本单已取消并全额退款。",
+        momentPattern: /20\d\d年\d{1,2}月\d{1,2}日 \d{2}:\d{2}/,
+      },
+    },
+  ] as const;
+  try {
+    for (const { lang, texts } of cases) {
+      if (lang !== "en") await switchLang(page, lang, detailPath);
+      for (const { key, viewport } of VIEWPORTS) {
+        await page.setViewportSize(viewport);
+        await expectCancelledNoShowCard(page, texts);
+        await fullPageScreenshot(
+          page,
+          `test-results/no-show-cancelled-${lang}-${key}.png`,
+        );
+      }
+    }
+  } finally {
+    await switchLang(page, "en", detailPath);
+  }
 });
+
+/**
+ * 已取消的 No-show 卡片（#2684）：有且只有一张，标题、判定时间（时刻格式）
+ * 与取消说明都在，卡片里没有任何按钮。
+ */
+async function expectCancelledNoShowCard(
+  page: Page,
+  texts: { title: string; markedAt: string; note: string; momentPattern: RegExp },
+) {
+  const heading = page.getByRole("heading", { name: texts.title, exact: true });
+  await expect(heading).toHaveCount(1);
+  const card = page.locator("div", { has: heading }).last();
+  const markedAt = card.getByText(texts.markedAt, { exact: true });
+  await expect(markedAt).toBeVisible();
+  await expect(markedAt.locator("..")).toContainText(texts.momentPattern);
+  await expect(card.getByText(texts.note, { exact: true })).toBeVisible();
+  await expect(card.getByRole("button")).toHaveCount(0);
+}
