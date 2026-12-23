@@ -33,6 +33,10 @@ export default {
     "Leave both ends blank to publish this category without a price guide.",
   "operator.categoryEdit.field.warrantyDays": "Warranty (days)",
   "operator.categoryEdit.field.noShowGraceMinutes": "No-show grace (minutes)",
+  // #2666：说明文字写死 0–240（t 不支持插值）；上限在 core/no-show.ts 的
+  // MAX_NO_SHOW_GRACE_MINUTES，render 测试断言文案含这个数字防两边漂移。
+  "operator.categoryEdit.field.noShowGraceHelp":
+    "After a Worker Grabs, if they have not checked in by the Time Window start time plus this many minutes, the Job is judged as a No-show. Allowed range: 0 to 240 minutes.",
   "operator.categoryEdit.field.feePercent": "Service Fee (%)",
   "operator.categoryEdit.field.feeFixed": "Service Fee (fixed)",
   "operator.categoryEdit.field.evidenceType": "Completion evidence",
@@ -46,6 +50,9 @@ export default {
   "operator.categoryEdit.activate": "Activate",
   "operator.categoryEdit.error.invalid": "Enter a valid value.",
   "operator.categoryEdit.error.outOfRange": "This value is outside the allowed range.",
+  // #2666：No-show 宽限分钟数的 invalid / outOfRange 都用这条，报错写明范围。
+  "operator.categoryEdit.error.noShowGraceMinutes":
+    "Enter a whole number from 0 to 240.",
   "operator.categoryEdit.error.priceGuideIncomplete":
     "Fill in both ends of the range, or leave both blank.",
   "operator.categoryEdit.error.priceGuideOrder":
