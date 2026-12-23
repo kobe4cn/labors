@@ -8668,6 +8668,10 @@ test.describe.serial("主链路", () => {
       // 保存留在编辑页、字段报错，重进编辑页仍是 45。
       const grace = page.getByLabel("No-show grace (minutes)");
       await expect(grace).toHaveValue("30");
+      // #2666：字段下有 help 说明，写明含义和 0–240 的范围。
+      await expect(
+        page.getByText("Allowed range: 0 to 240 minutes."),
+      ).toBeVisible();
       await grace.fill("45");
       await page.getByRole("button", { name: "Save changes" }).click();
       await expect(page).toHaveURL(/\/operator\/categories$/);
@@ -8678,7 +8682,10 @@ test.describe.serial("主链路", () => {
 
       await grace.fill("-5");
       await page.getByRole("button", { name: "Save changes" }).click();
-      await expect(page.getByText("Enter a valid value.")).toBeVisible();
+      // #2666：宽限字段的报错写明 0–240 的范围，不再是通用文案。
+      await expect(
+        page.getByText("Enter a whole number from 0 to 240."),
+      ).toBeVisible();
       await expect(page).toHaveURL(/\/operator\/categories\/plumbing$/);
       await expect(grace).toHaveAttribute("aria-invalid", "true");
       await page.goto("/operator/categories/plumbing");
