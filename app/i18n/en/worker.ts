@@ -74,6 +74,8 @@ export default {
   "worker.jobs.map.group.repairInstall": "Repair & install",
   "worker.jobs.map.group.licensedTrades": "Licensed trades",
   "worker.jobs.map.group.other": "Other",
+  // 图例的可访问名（#2725，地图框内顶部的大类图例）。
+  "worker.jobs.map.legendLabel": "Job types",
   "worker.jobs.map.markerLabel": "{count} jobs in {area}: {groups}",
   "worker.jobs.map.markerLabelOne": "1 job in {area}: {groups}",
   "worker.jobs.map.closeCards": "Close",

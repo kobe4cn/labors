@@ -64,6 +64,7 @@ import {
   type SuburbGroup,
   withBasemapKey,
 } from "./job-map";
+import { CategoryGroupIcon, CategoryGroupLegend } from "./job-map-legend";
 import { OpenJobCard, type OpenJobRow } from "./open-job-card";
 
 /** 弹出框内容宽度上限（390px 手机视口下不超出屏幕，#2447）。 */
@@ -460,6 +461,9 @@ export default function JobMapView({
     // 下方未上图提示；地图自身不占满外壳滚动区——Leaflet 给容器设了
     // touch-action: none，四周留出的条带负责页面滚动（#2447）。
     <div className="flex h-full flex-col">
+      {/* 图例在框内最顶部（#2725）：只压缩下方画布（min-h-0 flex-1），
+          不把地图框总高度撑大（frame 的定高容器不变）。 */}
+      <CategoryGroupLegend lang={lang} />
       <div
         role="group"
         aria-label={t(lang, "worker.jobs.map.radiusLabel")}
@@ -524,7 +528,14 @@ export default function JobMapView({
             </div>
             <div className="flex min-h-0 flex-col gap-3 overflow-y-auto pr-1">
               {openGroup.rows.map((row) => (
-                <OpenJobCard key={row.id} row={row} lang={lang} basis={basis} />
+                // 每张工单前加大类小图标（#2725）：图标 flex-none、卡片
+                // 一侧 min-w-0（弹出框窄，卡片内容可截断换行，不被挤坏）。
+                <div key={row.id} className="flex gap-2">
+                  <CategoryGroupIcon categoryId={row.categoryId} />
+                  <div className="min-w-0 flex-1">
+                    <OpenJobCard row={row} lang={lang} basis={basis} />
+                  </div>
+                </div>
               ))}
             </div>
           </div>,

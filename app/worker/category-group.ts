@@ -132,6 +132,21 @@ export function categoryGroupOf(categoryId: string | null): GroupKey | "unknown"
 }
 
 /**
+ * 大类的颜色与图标（#2725）：标注、图例、弹出卡片图标三处取色取图的
+ * 唯一入口，保证同一套样式；unknown（含 null Category 与归类表外的
+ * id）回落中性灰 + 中性圆点。
+ */
+export function groupStyle(key: GroupKey | "unknown"): {
+  color: string;
+  icon: string;
+} {
+  const def = key === "unknown" ? undefined : GROUP_BY_KEY.get(key);
+  return def === undefined
+    ? { color: UNKNOWN_COLOR, icon: NEUTRAL_ICON }
+    : { color: def.color, icon: def.icon };
+}
+
+/**
  * 标注的边长（L.divIcon 的 iconSize，px）：触控区不小于 44×44 CSS px
  *（#2724 验收；40px 的旧徽章太小）。iconAnchor 取半边长，中心对准
  * pickupCenter。
@@ -205,17 +220,13 @@ function markerAriaLabel(
 
 /** 单类的图钉：大类色圆底 + 白色图标（色盲不止靠颜色，图标形状不同）。 */
 function pinInner(key: GroupKey | "unknown"): string {
-  const def = key === "unknown" ? undefined : GROUP_BY_KEY.get(key);
-  const color = def === undefined ? UNKNOWN_COLOR : def.color;
-  const icon = def === undefined ? NEUTRAL_ICON : def.icon;
+  const { color, icon } = groupStyle(key);
   return `<span class="jm-pin absolute left-0.5 top-0.5 flex h-10 w-10 items-center justify-center rounded-full text-on-primary" style="background:${color}"><span class="h-5 w-5 [&_svg]:h-full [&_svg]:w-full">${icon}</span></span>`;
 }
 
 /** 单类整份内容：图钉 + 多于 1 单时的数量角标（1 单不显示数字）。 */
 function singleInner(key: GroupKey | "unknown", count: number): string {
-  const def = key === "unknown" ? undefined : GROUP_BY_KEY.get(key);
-  const color = def === undefined ? UNKNOWN_COLOR : def.color;
-  const badge = count > 1 ? badgeHtml(count, color) : "";
+  const badge = count > 1 ? badgeHtml(count, groupStyle(key).color) : "";
   return pinInner(key) + badge;
 }
 
@@ -228,11 +239,9 @@ function badgeHtml(count: number, color: string): string {
 function mixedInner(count: number, present: Array<GroupKey | "unknown">): string {
   const dots = present
     .map((key) => {
-      const def = key === "unknown" ? undefined : GROUP_BY_KEY.get(key);
-      const color = def === undefined ? UNKNOWN_COLOR : def.color;
       // 色点并排不叠放（父容器 gap-px），颜色是这里唯一的区分手段，不能
       // 互相遮挡；6px 宽，全 5 类 + unknown 共 6×6+5=41px，放得进 44px。
-      return `<span class="jm-dot h-1.5 w-1.5 rounded-full ring-1 ring-card" style="background:${color}"></span>`;
+      return `<span class="jm-dot h-1.5 w-1.5 rounded-full ring-1 ring-card" style="background:${groupStyle(key).color}"></span>`;
     })
     .join("");
   return `<span class="jm-count absolute left-0.5 top-0.5 flex h-9 w-9 items-center justify-center rounded-full border border-border bg-card text-sm font-semibold tabular-nums text-foreground">${count}</span><span class="absolute inset-x-0 bottom-0 flex h-2.5 items-center justify-center gap-px">${dots}</span>`;
