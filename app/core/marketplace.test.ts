@@ -5278,7 +5278,9 @@ describe("cancelJob：No-show 后取消并全额退款（#2602，ADR 0022）", (
     const assignment = await ctx.marketplace.grab("w1", job.id);
     const judgedAt = new Date("2026-12-09T09:00:00.000Z");
     ctx.clock.set(judgedAt);
-    await noShowRule({ repo: ctx.repo })(ctx.clock.now());
+    await noShowRule({ repo: ctx.repo, notifier: new FakeNotifier() })(
+      ctx.clock.now(),
+    );
     const judged = await ctx.marketplace.getAssignment(assignment.id);
     expect(judged?.status).toBe("withdrawn");
     expect(judged?.noShowAt?.getTime()).toBe(judgedAt.getTime());
@@ -9811,13 +9813,13 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
   });
 
   it("No-show 判定后再签到被拒：withdrawn 状态下抛 CheckInPastNoShowDeadlineError，不是普通 Error（#2547）", async () => {
-    const { marketplace, repo, photos, assignment, clock, job } =
+    const { marketplace, repo, notifier, photos, assignment, clock, job } =
       await grabbedAssignment();
 
     // 推进一轮判定（09:00 已过 08:30Z 截止）：status 转 withdrawn、写 noShowAt
     const judgedAt = new Date("2026-12-09T09:00:00.000Z");
     clock.set(judgedAt);
-    await noShowRule({ repo })(clock.now());
+    await noShowRule({ repo, notifier })(clock.now());
     const judged = await marketplace.getAssignment(assignment.id);
     expect(judged?.status).toBe("withdrawn");
     expect(judged?.noShowAt?.getTime()).toBe(judgedAt.getTime());
