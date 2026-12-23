@@ -2441,6 +2441,7 @@ export class PostgresRepository implements Repository {
     expected: AssignmentPrecondition,
     jobTo: "open" | "expired" | "cancelled",
     entries: NewLedgerEntry[],
+    jobPatch?: { reopenedAt?: Date },
   ): Promise<Assignment | undefined> {
     // 一个事务（同一连接）里完成 Job 的条件更新、Assignment 的条件
     // 更新与账本追加（#629）：任一前置不符或任一笔写入失败时整体
@@ -2448,13 +2449,19 @@ export class PostgresRepository implements Repository {
     // 0 行（不是 grabbed / 不存在）直接返回 undefined、什么都不写；
     // Assignment 条件不符时 Job 已被改，事务回调里直接 return
     // undefined 不会回滚它——必须抛哨兵错误让事务回滚，在外面转回
-    // undefined。
+    // undefined。jobPatch（#2658）：jobTo 为 "open" 的重新放出转移
+    // 把 reopenedAt 随状态一起写；不传时只写状态，不动别的列。
     let moved: Assignment | undefined;
     try {
       moved = await this.db.transaction(async (tx) => {
         const jobs = await tx
           .update(schema.jobs)
-          .set({ status: jobTo })
+          .set({
+            status: jobTo,
+            ...(jobPatch?.reopenedAt === undefined
+              ? {}
+              : { reopenedAt: jobPatch.reopenedAt }),
+          })
           .where(
             and(
               eq(schema.jobs.id, next.jobId),

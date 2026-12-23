@@ -3861,6 +3861,55 @@ export function repositoryContract(
       expect(await repo.listLedgerEntries()).toHaveLength(1);
     });
 
+    it("transitionAssignmentAndJobWithEntries 带 jobPatch 把 reopenedAt 写进 Job 并能读回；不带时不动它（#2658）", async () => {
+      const job = await repo.saveJob(newJob(1));
+      const claimed = await claimOrFail(repo, job.id, "worker-1");
+      // 先把 Assignment 判成 No-show（withdrawn + noShowAt），Job 保持
+      // grabbed——重新放出的入口状态。
+      const judged: Assignment = {
+        ...claimed,
+        status: "withdrawn",
+        noShowAt: GRABBED_AT,
+      };
+      expect(
+        await repo.transitionAssignment(
+          judged,
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toEqual(judged);
+
+      const reopenedAt = new Date("2026-01-05T11:00:00.000Z");
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          judged,
+          preWithoutVariations("withdrawn", 0),
+          "open",
+          [],
+          { reopenedAt },
+        ),
+      ).toEqual(judged);
+      const reopened = await repo.getJob(job.id);
+      expect(reopened?.status).toBe("open");
+      expect(reopened?.reopenedAt?.getTime()).toBe(reopenedAt.getTime());
+      // Job 回 open 后别的 Worker 能再 Grab（重新放出后的场景，#2658）。
+      const regrabbed = await claimOrFail(repo, job.id, "worker-2");
+      expect(regrabbed.workerId).toBe("worker-2");
+
+      // 不带 jobPatch 的转移（取消走 cancelled）不碰 reopenedAt：再抢
+      // 后取消，reopenedAt 保持第一次写入的值。
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          { ...regrabbed, status: "withdrawn" },
+          preWithoutVariations("grabbed", 0),
+          "cancelled",
+          [],
+        ),
+      ).toEqual({ ...regrabbed, status: "withdrawn" });
+      expect((await repo.getJob(job.id))?.reopenedAt?.getTime()).toBe(
+        reopenedAt.getTime(),
+      );
+    });
+
     /**
      * 契约用例共用的前置（#963）：checkedIn、最后一条 Variation 被拒的
      * Assignment（免责退出 withdrawAfterRejectedVariation 读到的形状），
