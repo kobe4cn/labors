@@ -16,6 +16,7 @@ import {
   parseRadiusKm,
   RADIUS_OPTIONS,
   radiusBounds,
+  shouldFallbackToRaster,
   withBasemapKey,
 } from "./job-map";
 
@@ -303,6 +304,46 @@ describe("withBasemapKey", () => {
     ).toBe(
       "https://basemaps.linz.govt.nz/v1/fonts/{fontstack}/{range}.pbf?api=k1",
     );
+  });
+});
+
+// 矢量底图出错时要不要整张换成栅格（#2635 验收观察：样式 200、首帧前
+// 有矢量瓦片失败，error 先于 load 触发，整张底图被换成栅格）。MapLibre 的
+// 瓦片错误事件带 tile 字段；样式 / sprite / 数据源元数据失败不带。
+describe("shouldFallbackToRaster", () => {
+  it("样式没加载成功、非瓦片错误（样式 / sprite 请求失败）：退回栅格", () => {
+    expect(shouldFallbackToRaster({ error: new Error("style") }, false)).toBe(true);
+  });
+
+  it("数据源元数据失败（带 sourceId、不带 tile）：矢量底图起不来，退回栅格", () => {
+    expect(
+      shouldFallbackToRaster({ error: new Error("tilejson"), sourceId: "LINZ" }, false),
+    ).toBe(true);
+  });
+
+  it("首帧前个别矢量瓦片失败（带 tile）：不换底图", () => {
+    expect(
+      shouldFallbackToRaster(
+        { error: new Error("tile"), sourceId: "LINZ", tile: { state: "errored" } },
+        false,
+      ),
+    ).toBe(false);
+  });
+
+  it("样式已加载：任何错误都不换底图", () => {
+    expect(shouldFallbackToRaster({ error: new Error("style") }, true)).toBe(false);
+    expect(shouldFallbackToRaster({ tile: {} }, true)).toBe(false);
+  });
+
+  it("tile 字段为 null / undefined 不算瓦片错误", () => {
+    expect(shouldFallbackToRaster({ tile: null }, false)).toBe(true);
+    expect(shouldFallbackToRaster({ tile: undefined }, false)).toBe(true);
+  });
+
+  it("事件不是对象（防御）：按样式失败退回栅格", () => {
+    for (const ev of [null, undefined, "error", 0]) {
+      expect(shouldFallbackToRaster(ev, false)).toBe(true);
+    }
   });
 });
 

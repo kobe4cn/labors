@@ -58,6 +58,7 @@ import {
   groupBySuburb,
   RADIUS_OPTIONS,
   radiusBounds,
+  shouldFallbackToRaster,
   type RadiusKm,
   type SuburbGroup,
   withBasemapKey,
@@ -155,8 +156,9 @@ function addRasterBasemap(map: L.Map, key: string): void {
  * 底图（#2635，ADR 0020）：优先 LINZ topographic 矢量样式（MapLibre GL
  * 经 Leaflet 桥接；图层待在 tilePane，图钉、弹出框、缩放控件照旧在其
  * 上层）。无 WebGL、建 MapLibre 图抛错、或样式没加载成功就报错（样式 /
- * sprite / 字形请求失败）时，摘掉 GL 图层退回栅格；底图起不来不抛出
- * 未捕获异常，页面照常。load 之后个别瓦片 / 字形失败只记警告，不换底图。
+ * sprite / 数据源请求失败）时，摘掉 GL 图层退回栅格；底图起不来不抛出
+ * 未捕获异常，页面照常。个别瓦片 / 字形失败（load 前后都一样）只记警告，
+ * 不换底图（见 shouldFallbackToRaster）。
  */
 function addBasemap(map: L.Map, key: string, isCurrent: () => boolean): void {
   if (!webglAvailable()) {
@@ -194,15 +196,15 @@ function addBasemap(map: L.Map, key: string, isCurrent: () => boolean): void {
   glMap.on("load", () => {
     styleLoaded = true;
   });
-  glMap.on("error", () => {
-    if (styleLoaded) {
-      // 底图已起来，个别瓦片 / 字形失败：只记警告，不换底图。警告不带
-      // URL——底图请求里带着 api key（公开 key，也不打进日志）。
+  glMap.on("error", (event) => {
+    if (!shouldFallbackToRaster(event, styleLoaded)) {
+      // 底图已起来，或首帧前个别瓦片 / 字形失败：只记警告，不换底图。
+      // 警告不带 URL——底图请求里带着 api key（公开 key，也不打进日志）。
       console.warn("LINZ vector basemap request failed");
       return;
     }
-    // 样式没加载成功，矢量底图起不来：退回栅格。地图已被重建或组件已
-    // 卸载（isCurrent 为 false）就不动了，栅格归当前实例管。
+    // 样式 / sprite / 数据源没加载成功，矢量底图起不来：退回栅格。地图
+    // 已被重建或组件已卸载（isCurrent 为 false）就不动了，栅格归当前实例管。
     if (!isCurrent() || rasterFallback) {
       return;
     }

@@ -130,6 +130,26 @@ export function withBasemapKey(url: string, key: string): string {
   return `${withoutHash}${separator}api=${encodeURIComponent(key)}${parsed.hash}`;
 }
 
+/**
+ * 矢量底图的 MapLibre error 事件要不要触发栅格兜底（#2635）。样式加载
+ * 成功（load 之后）不换底图。load 之前，样式 / sprite / 数据源元数据请求
+ * 失败说明矢量底图起不来，要退回栅格。个别矢量瓦片失败（事件带 tile
+ * 字段，字形失败也随瓦片解析报出来）只是局部空白，不换底图：真实网络下
+ * 首屏偶发一张瓦片失败，不该把整张图换成栅格。
+ */
+export function shouldFallbackToRaster(
+  event: unknown,
+  styleLoaded: boolean,
+): boolean {
+  if (styleLoaded) {
+    return false;
+  }
+  if (typeof event === "object" && event !== null && "tile" in event) {
+    return event.tile === null || event.tile === undefined;
+  }
+  return true;
+}
+
 /** 1° 纬度对应的公里数（球面近似，地图缩放用，不参与距离口径）。 */
 const KM_PER_DEGREE_LAT = 111.32;
 
