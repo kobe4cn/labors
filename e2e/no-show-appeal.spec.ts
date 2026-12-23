@@ -13,7 +13,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { noShowRule } from "../app/core/no-show-rule";
 import { FakeNotifier } from "../app/core/fakes";
 import { PostgresDisputeStore } from "../app/db/postgres-dispute-store";
-import { pool, repo } from "./support/db";
+import { disputes, pool, repo } from "./support/db";
 import { grab, publishE2eJob } from "./support/flow";
 import { login } from "./support/login";
 
@@ -209,4 +209,46 @@ test("No-show 申诉期限：页面打开时还在期限内、提交前过期，
   await expect(statement).toHaveCount(0);
   await expect(page.getByText("Appeal under review", { exact: true })).toHaveCount(0);
   expect(await disputeCount(assignmentId)).toBe(0);
+});
+
+test("No-show 申诉期限不影响已提的申诉；裁定撤销后扣分行换成撤销说明（#2671、#2677 验收）", async ({
+  page,
+}) => {
+  const assignmentId = await judgedNoShow(
+    "+64210026713",
+    "E2E no-show appeal pending then overturned job",
+  );
+  const judged = await repo.getAssignment(assignmentId);
+  await disputes().openNoShowAppeal(judged!.workerId, assignmentId, {
+    text: "I was there on time.",
+    lang: "en",
+  });
+  await closeAppealWindow(assignmentId);
+
+  // 1. 已提申诉、判定超过 7 天：仍显示「申诉处理中」，没有过期说明行。
+  await login(page, "+64210026713", `/worker/assignments/${assignmentId}`);
+  await expect(page.getByText("Appeal under review", { exact: true })).toBeVisible();
+  await expect(page.getByText(WINDOW_CLOSED_TEXT, { exact: true })).toHaveCount(0);
+  await expect(page.getByText("Reliability −40", { exact: true })).toBeVisible();
+
+  // 2. Operator 裁定撤销后：红色 −40 换成撤销说明，「申诉处理中」消失。
+  const operator = await repo.createUser({
+    phone: "+64210026714",
+    role: "operator",
+    operatorPermission: "general",
+  });
+  const resolved = await new PostgresDisputeStore(pool).resolveNoShowAppeal(
+    assignmentId,
+    { verdict: "noShowOverturned", operatorId: operator.id, at: new Date() },
+  );
+  expect(resolved?.noShowVerdict).toBe("noShowOverturned");
+  await page.reload();
+  await expect(
+    page.getByText("No-show overturned, Reliability deduction refunded.", {
+      exact: true,
+    }),
+  ).toBeVisible();
+  await expect(page.getByText("Reliability −40", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("Appeal under review", { exact: true })).toHaveCount(0);
+  await expect(noShowCardHeading(page)).toHaveCount(1);
 });
