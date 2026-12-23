@@ -572,7 +572,9 @@ test.describe.serial("身份核验场景", () => {
             name: lang === "en" ? "This worker" : "这位工人",
           });
           await expect(section).toHaveCount(1);
-          const avatar = page.getByRole("img", {
+          // 头像在「This worker」区块里：与区块标题同处一个容器（照 #2522）。
+          const block = section.locator("..");
+          const avatar = block.getByRole("img", {
             name: lang === "en" ? "Worker profile photo" : "工人头像",
           });
           await expect(avatar).toHaveCount(1);
@@ -620,9 +622,16 @@ test.describe.serial("身份核验场景", () => {
       const page = await context.newPage();
       await page.goto(`/requester/jobs/${job!.id}`);
       await switchLang(page, "en", `/requester/jobs/${job!.id}`);
+      const heading = page.getByRole("heading", {
+        level: 2,
+        name: "This worker",
+      });
+      await expect(heading).toHaveCount(1);
       await expect(
-        page.getByRole("heading", { level: 2, name: "This worker" }),
-      ).toHaveCount(1);
+        heading
+          .locator("..")
+          .getByRole("img", { name: "Worker profile photo" }),
+      ).toHaveCount(0);
       await expect(
         page.getByRole("img", { name: "Worker profile photo" }),
       ).toHaveCount(0);
