@@ -397,7 +397,11 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
     expected: AssignmentPrecondition,
     jobTo: "open" | "expired" | "cancelled",
     entries: NewLedgerEntry[],
-    jobPatch?: { reopenedAt?: Date },
+    jobPatch?: {
+      reopenedAt?: Date;
+      timeWindowEnd?: Date;
+      originalTimeWindowEnd?: Date;
+    },
   ): Promise<Assignment | undefined> {
     // Assignment 与 Job 两个前置条件都在同步段查完再改（中间不能
     // await，同 transitionAssignment 的约定）：并发的第二次调用会看到
@@ -438,13 +442,27 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
     const previousJob = job;
     const stored = copyAssignment(next);
     this.assignments[index] = stored;
-    // jobPatch（#2658）：重新放出的转移把 reopenedAt 随状态一起写。
+    // jobPatch（#2658）：重新放出的转移把 reopenedAt 随状态一起写；
+    // timeWindowEnd 换新 timeWindow 对象（不能就地改 copyJob 复制出的
+    // Date），originalTimeWindowEnd 照写（#2705）。没传的键不动对应列。
+    const copied = copyJob(job);
     this.jobs.set(next.jobId, {
-      ...copyJob(job),
+      ...copied,
       status: jobTo,
       ...(jobPatch?.reopenedAt === undefined
         ? {}
         : { reopenedAt: jobPatch.reopenedAt }),
+      ...(jobPatch?.timeWindowEnd === undefined
+        ? {}
+        : {
+            timeWindow: {
+              start: copied.timeWindow.start,
+              end: new Date(jobPatch.timeWindowEnd),
+            },
+          }),
+      ...(jobPatch?.originalTimeWindowEnd === undefined
+        ? {}
+        : { originalTimeWindowEnd: new Date(jobPatch.originalTimeWindowEnd) }),
     });
     const appended: LedgerEntry[] = [];
     try {

@@ -371,17 +371,23 @@ export interface AssignmentRepository {
    * （withdrawAfterRejectedVariation，#963）也走它，jobTo 传
    * "cancelled"：Job 不重新开放、直接终态；PostgreSQL 适配器
    * 用一个事务（同一连接）实现，fake 在同步段里完成。
-   * jobPatch（可选，#2658）：Job 转移时一起写的补充字段，目前只有
-   * reopenedAt（No-show 后重新放出）。只在 jobTo 为 "open" 时用——
-   * 带这个补丁的转移就是把 Job 放回抢单列表；#2558 会往里加延长后的
-   * 结束时间。不传时 Job 只写状态，其他列一概不动。
+   * jobPatch（可选，#2658）：Job 转移时一起写的补充字段：reopenedAt
+   * （重新放出的时刻）、timeWindowEnd（延长后的结束时间，写进
+   * timeWindow.end，#2705）、originalTimeWindowEnd（第一次延长前的
+   * 结束时间，#2705）。只在 jobTo 为 "open" 时用——带这个补丁的转移
+   * 就是把 Job 放回抢单列表。各键独立可选，不传的键对应的列一概
+   * 不动；整个 jobPatch 不传时 Job 只写状态，其他列一概不动。
    */
   transitionAssignmentAndJobWithEntries(
     next: Assignment,
     expected: AssignmentPrecondition,
     jobTo: "open" | "expired" | "cancelled",
     entries: NewLedgerEntry[],
-    jobPatch?: { reopenedAt?: Date },
+    jobPatch?: {
+      reopenedAt?: Date;
+      timeWindowEnd?: Date;
+      originalTimeWindowEnd?: Date;
+    },
   ): Promise<Assignment | undefined>;
   listAssignments(): Promise<Assignment[]>;
   /**

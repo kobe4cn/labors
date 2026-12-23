@@ -1,16 +1,26 @@
 import { canViewAssignmentNow } from "./assignment-view";
 import { isValidOrgId } from "./ids";
 import { recipientsFor } from "./marketplace/shared";
-import type { Clock, LocalizedText, Notifier, Repository, User } from "./ports";
+import type {
+  Assignment,
+  Clock,
+  JobStatus,
+  LocalizedText,
+  Notifier,
+  Repository,
+  User,
+} from "./ports";
 
 /**
- * Assignment 下 Requester 与 Worker 的平台内聊天（#27）：Grab 之后开聊，
- * Assignment 到 accepted 后只读。纯 TypeScript，不 import react-router
- * 和 drizzle（ADR 0005）；存储走独立的 ChatStore 端口（见 #27 的
- * sandcastle:decided 评论第 4 条）。Organization 的 Member 也能参与
- * （#106），可见性（#1135）与参与者都走 canViewAssignmentNow 的同一条
- * 成员判断（isValidOrgId + 实时查，不缓存——ADR 0007）；页面接入在
- * #105。
+ * Assignment 下 Requester 与 Worker 的平台内聊天（#27）：Grab 之后开聊；
+ * #2685 修订只读口径（用户 2026-12-23 拍板，保护发单方体验优先）——
+ * accepted、被判 No-show（withdrawn + noShowAt）或 Job 已 cancelled 后
+ * 只读，历史消息仍可查看（list 不判只读），其余状态维持 #27 原口径。
+ * 纯 TypeScript，不 import react-router 和 drizzle（ADR 0005）；存储走
+ * 独立的 ChatStore 端口（见 #27 的 sandcastle:decided 评论第 4 条）。
+ * Organization 的 Member 也能参与（#106），可见性（#1135）与参与者都走
+ * canViewAssignmentNow 的同一条成员判断（isValidOrgId + 实时查，不缓存
+ * ——ADR 0007）；页面接入在 #105。
  */
 
 /** 正文长度上限（UTF-16 码元数）。 */
@@ -73,12 +83,40 @@ export class ChatAccessError extends Error {
   }
 }
 
-/** Assignment 已 accepted：聊天只读（见 #27 的 decided 评论第 3 条）。 */
+/** 聊天只读的原因（#2685）：验收后（accepted）、No-show 判定后、Job 取消后。 */
+export type ChatReadOnlyReason = "accepted" | "noShow" | "jobCancelled";
+
+/** 聊天只读（#2685，修订 #27 口径）：accepted、No-show 或 Job 已取消。 */
 export class ChatReadOnlyError extends Error {
   constructor(assignmentId: string) {
-    super(`chat: assignment ${assignmentId} is accepted and read-only`);
+    super(`chat: assignment ${assignmentId} is read-only`);
     this.name = "ChatReadOnlyError";
   }
+}
+
+/**
+ * 聊天只读判断（#2685）：发送（send）与页面入口（两个详情页的 loader、
+ * 聊天页的只读提示）共用这一份，避免两边漂移。顺序 accepted → No-show →
+ * Job 已取消：No-show 单被重新放出（Job 不再 cancelled）或整单取消
+ * （#2602，Job 已 cancelled）原因都按 Assignment 自己的 noShowAt 记成
+ * noShow。判断与 dispute.openNoShowAppeal 的前置（withdrawn + noShowAt，
+ * #2533 decided D1）同一写法。jobStatus 拿不到（undefined）不算取消——
+ * 与修订前行为一致（那时只有 accepted 挡发送），不给脏数据多锁一层。
+ */
+export function chatReadOnlyReason(
+  assignment: Pick<Assignment, "status" | "noShowAt">,
+  jobStatus: JobStatus | undefined,
+): ChatReadOnlyReason | null {
+  if (assignment.status === "accepted") {
+    return "accepted";
+  }
+  if (assignment.status === "withdrawn" && assignment.noShowAt !== undefined) {
+    return "noShow";
+  }
+  if (jobStatus === "cancelled") {
+    return "jobCancelled";
+  }
+  return null;
 }
 
 /**
@@ -186,7 +224,11 @@ export function createChat(deps: ChatDeps): Chat {
       ) {
         throw new ChatAccessError();
       }
-      if (assignment.status === "accepted") {
+      // 只读判断（#2685）：accepted、No-show 与 Job 已取消都不能再发。
+      // 多查一次按主键的 getJob（ChatDeps.repo 已含 getJob，#106 的收件人
+      // 解析也在用），查库次数固定、不随数据量增长。
+      const job = await repo.getJob(assignment.jobId);
+      if (chatReadOnlyReason(assignment, job?.status) !== null) {
         throw new ChatReadOnlyError(assignmentId);
       }
       const message = await store.append({

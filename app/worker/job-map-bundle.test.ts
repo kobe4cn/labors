@@ -165,9 +165,31 @@ describe("架构：Leaflet 只在地图视图按需加载（#2575，ADR 0020）"
     const specifiers = staticImportSpecifiers(sourceOf("app/worker/job-map-view.tsx"));
     expect(specifiers).toContain("leaflet");
     expect(specifiers).toContain("leaflet/dist/leaflet.css");
+    expect(specifiers).toContain("maplibre-gl");
     expect(specifiers).toContain("@maplibre/maplibre-gl-leaflet");
     expect(specifiers).toContain("maplibre-gl/dist/maplibre-gl.css");
     // react-leaflet 一并禁用（#2575：不用包装库，直接用 Leaflet 1.9.x）。
     expect(specifiers).not.toContain("react-leaflet");
   });
+
+  // #2637：列表视图与其他页面的守卫靠这两条正则判定「是不是地图渲染库」。
+  // 正则被改窄（漏掉 maplibre 核心或桥接插件）时，上面的遍历会静默放行，
+  // 这里逐个说明符锁住命中与不命中。
+  it.each([
+    "leaflet",
+    "leaflet/dist/leaflet.css",
+    "maplibre-gl",
+    "maplibre-gl/dist/maplibre-gl.css",
+    "maplibre-gl/dist/maplibre-gl-worker.mjs?raw",
+    "@maplibre/maplibre-gl-leaflet",
+  ])("说明符 %s 被识别为地图渲染库", (specifier) => {
+    expect(LEAFLET_SPECIFIER.test(specifier) || MAPLIBRE_SPECIFIER.test(specifier)).toBe(true);
+  });
+
+  it.each(["react-leaflet", "leaflet-extra", "maplibre-glx", "~/worker/job-map"])(
+    "说明符 %s 不被误判为地图渲染库",
+    (specifier) => {
+      expect(LEAFLET_SPECIFIER.test(specifier) || MAPLIBRE_SPECIFIER.test(specifier)).toBe(false);
+    },
+  );
 });
