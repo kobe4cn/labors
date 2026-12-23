@@ -117,6 +117,8 @@ export default {
   "identity.banner.expired":
     "Your ID has expired. Submit a valid ID to keep grabbing jobs.",
   "identity.banner.link": "Verify now",
+  // 待审核横幅的链接只是查看进度（#2681）
+  "identity.banner.linkPending": "View status",
   "identity.me.entry": "Identity verification",
   // ── 头像替代文本（#2522）：{name} 由页面替换。 ──
   "identity.avatar.alt": "Profile photo of {name}",
