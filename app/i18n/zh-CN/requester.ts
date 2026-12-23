@@ -335,6 +335,14 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "工人还未签到，取消将退还这一单已托管的工单价格，平台服务费不退：",
   "requester.jobDetail.cancelJob.afterCheckInBody":
     "工人已签到，取消将支付本次上门的 Call-out Fee 给工人、退回余额，平台服务费不退：",
+  // No-show 后取消的确认框正文（#2602，ADR 0022）：工人没有履约，
+  // 平台服务费一并全额退（ADR 0004 边界 1 的例外）。下面跟工单价格
+  // 与平台服务费两行退回金额（分开展示，ADR 0004）。
+  "requester.jobDetail.cancelJob.noShowRefundBody":
+    "工人已被判 No-show（未到场）。取消将全额退还这一单已支付的金额：",
+  "requester.jobDetail.cancelJob.noShowJobPriceRefunded": "工单价格（退回）",
+  "requester.jobDetail.cancelJob.noShowServiceFeeRefunded":
+    "平台服务费（退回）",
   // 发布时金额卡（#695 拆 4d-4）：Grab 前取消的单显示发布那一刻的价格。
   "requester.jobDetail.originalAmounts.title": "发布时金额",
   // 取消后的退款金额区标题。
