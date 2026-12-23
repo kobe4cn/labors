@@ -5165,7 +5165,13 @@ test.describe.serial("主链路", () => {
       await expect(
         badge.getByText("Waiting for a worker", { exact: true }),
       ).toBeVisible();
-      await expect(noShowHeading).toHaveCount(0);
+      // #2687：放出后卡片退化为精简说明卡——标题仍在（恰好一张），
+      // 重新放出按钮与自动取消时限不再出现。
+      await expect(noShowHeading).toHaveCount(1);
+      await expect(reopenButton).toHaveCount(0);
+      await expect(
+        page.getByText("Auto-cancel deadline", { exact: true }),
+      ).toHaveCount(0);
       const extended = await repo.getJob(shortJob.id);
       expect(extended?.status).toBe("open");
       expect(extended?.timeWindow.end).toEqual(chosenEnd);
@@ -5206,13 +5212,17 @@ test.describe.serial("主链路", () => {
       expect(workerPost).toBe(403);
       expect((await repo.getJob(job.id))?.status).toBe("grabbed");
 
-      // 4. Requester 点按钮：状态签变 Waiting for a worker，No-show 卡片消失。
+      // 4. Requester 点按钮：状态签变 Waiting for a worker，No-show 卡片
+      //    退化为精简说明卡（#2687：标题仍在，按钮与时限不再出现）。
       await reopenButton.click();
       await expect(
         badge.getByText("Waiting for a worker", { exact: true }),
       ).toBeVisible();
-      await expect(noShowHeading).toHaveCount(0);
+      await expect(noShowHeading).toHaveCount(1);
       await expect(reopenButton).toHaveCount(0);
+      await expect(
+        page.getByText("Auto-cancel deadline", { exact: true }),
+      ).toHaveCount(0);
       const reopened = await repo.getJob(job.id);
       expect(reopened?.status).toBe("open");
       expect(reopened?.reopenedAt).toBeInstanceOf(Date);
@@ -5330,8 +5340,9 @@ test.describe.serial("主链路", () => {
       await expect(extendButton).toHaveCount(1);
 
       // 2. 填 min 之后 15 分钟提交：状态签变 Waiting for a worker，
-      //    No-show 卡片消失，库里 open、结束时间是刚填的值，详情页
-      //    Time Window 显示新窗口的文案。
+      //    No-show 卡片退化为精简说明卡（#2687：标题仍在，按钮与时限
+      //    不出现），库里 open、结束时间是刚填的值，详情页 Time Window
+      //    显示新窗口的文案。
       const minUtc = nzLocalToUtc(
         ...(inputMin!.split("T") as [string, string]),
       );
@@ -5341,7 +5352,7 @@ test.describe.serial("主链路", () => {
       await expect(
         badge.getByText("Waiting for a worker", { exact: true }),
       ).toBeVisible();
-      await expect(noShowHeading).toHaveCount(0);
+      await expect(noShowHeading).toHaveCount(1);
       const extended = await repo.getJob(job.id);
       expect(extended?.status).toBe("open");
       expect(extended?.timeWindow.end).toEqual(chosenEnd);
