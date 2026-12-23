@@ -598,6 +598,61 @@ export function identityVerificationStoreContract(
       );
     });
 
+    async function reject(
+      workerId: string,
+      id: string,
+      reason: string,
+      at: Date,
+    ): Promise<void> {
+      const submitted = await store.submit(submissionFor(workerId, id));
+      if (!submitted.ok) throw new Error(`submit ${id} 应该成功`);
+      const rejected = await store.review(id, {
+        verified: false,
+        reason,
+        reviewerId: "operator-1",
+        at,
+      });
+      if (!rejected.ok) throw new Error(`驳回 ${id} 应该成功`);
+    }
+
+    it("latestRejectedFor：两次驳回取 seq 较大的那条，只返回理由与审核时刻（#2664）", async () => {
+      const LATER = new Date("2026-12-12T09:00:00.000Z");
+      await reject("worker-1", "iv-1", "first reason", REVIEWED_AT);
+      await reject("worker-1", "iv-2", REJECT_REASON, LATER);
+      await store.submit(submissionFor("worker-1", "iv-3"));
+      const result = await store.latestRejectedFor(["worker-1"]);
+      expect([...result.keys()]).toEqual(["worker-1"]);
+      // 值对象只有这两个键：不带密文、照片 ref 等别的字段。
+      expect(result.get("worker-1")).toEqual({ rejectReason: REJECT_REASON, reviewedAt: LATER });
+    });
+
+    it("latestRejectedFor：驳回后又通过仍返回那条驳回；没被驳回过的 Worker 不在 Map 里（#2664）", async () => {
+      await reject("worker-1", "iv-1", REJECT_REASON, REVIEWED_AT);
+      await verify(store, "worker-1", "iv-2");
+      await verify(store, "worker-2", "iv-3");
+      await store.submit(submissionFor("worker-3", "iv-4"));
+      const result = await store.latestRejectedFor(["worker-1", "worker-2", "worker-3"]);
+      expect([...result.keys()]).toEqual(["worker-1"]);
+      expect(result.get("worker-1")?.rejectReason).toBe(REJECT_REASON);
+    });
+
+    it("latestRejectedFor：证件照已删的驳回记录也返回理由；只查传入的 Worker（#2664）", async () => {
+      await reject("worker-1", "iv-1", REJECT_REASON, REVIEWED_AT);
+      await reject("worker-2", "iv-2", "other worker", REVIEWED_AT);
+      await store.markIdPhotoDeleted("iv-1", new Date("2026-12-13T00:00:00.000Z"));
+      const result = await store.latestRejectedFor(["worker-1"]);
+      expect([...result.keys()]).toEqual(["worker-1"]);
+      expect(result.get("worker-1")?.rejectReason).toBe(REJECT_REASON);
+    });
+
+    it("latestRejectedFor：空数组返回空 Map；形状不合格的 id 按没有处理（#2664）", async () => {
+      await reject("worker-1", "iv-1", REJECT_REASON, REVIEWED_AT);
+      expect(await store.latestRejectedFor([])).toEqual(new Map());
+      expect(await store.latestRejectedFor(["../worker-1", "worker-1\u0000"])).toEqual(new Map());
+      const mixed = await store.latestRejectedFor(["../worker-1", "worker-1"]);
+      expect([...mixed.keys()]).toEqual(["worker-1"]);
+    });
+
     // 证件照待删查询与「调查中，暂停删除」标记（#2532）：给 #2524 的删除
     // 调度与 #2527 的页面用，本票只做存储，不做调度与页面。
     describe("证件照待删查询与暂停删除标记（#2532）", () => {

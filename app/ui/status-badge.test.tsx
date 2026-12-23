@@ -28,6 +28,8 @@ const TONE_BY_STATUS: Record<BadgeStatus, string> = {
   // 信号），未标记是 neutral（正常态，不是过错）。
   badFaithFlagged: "destructive",
   badFaithClear: "neutral",
+  // 身份核验重新提交（#2664）：warning，提醒对照上次驳回理由。
+  identityResubmitted: "warning",
 };
 
 // 每种色调的底色与文字类；neutral 用 muted 灰（withdrawn）。
@@ -42,8 +44,8 @@ const TONE_CLASSES: Record<string, [string, string]> = {
 const ALL_STATUSES = Object.keys(TONE_BY_STATUS) as BadgeStatus[];
 
 describe("StatusBadge", () => {
-  it("覆盖全部 19 个状态", () => {
-    expect(ALL_STATUSES).toHaveLength(19);
+  it("覆盖全部 20 个状态", () => {
+    expect(ALL_STATUSES).toHaveLength(20);
   });
 
   for (const status of ALL_STATUSES) {

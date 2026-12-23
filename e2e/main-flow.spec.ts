@@ -23512,7 +23512,10 @@ test.describe.serial("主链路", () => {
       // 链接（仍是原来的 /photos/:ref），点证件照在新标签页打开原图；
       // 「有效期至」按界面语言本地化，通过表单的日期控件仍是原始值。
       const expiryYear = new Date().getFullYear() + 3;
-      for (const image of [idPhoto, selfie]) {
+      for (const [image, linkLabel] of [
+        [idPhoto, "View full-size ID photo"],
+        [selfie, "View full-size selfie"],
+      ] as const) {
         await expect(image).toHaveClass(/\bobject-contain\b/);
         await expect(image).not.toHaveClass(/\bobject-cover\b/);
         await expect(image).toHaveCSS("object-fit", "contain");
@@ -23520,7 +23523,8 @@ test.describe.serial("主链路", () => {
         await expect(link).toHaveAttribute("href", (await image.getAttribute("src"))!);
         await expect(link).toHaveAttribute("target", "_blank");
         await expect(link).toHaveAttribute("rel", "noopener noreferrer");
-        await expect(link).toHaveAttribute("aria-label", "View full size");
+        // 两个链接的读屏名各不相同（#2675 验收建议，#2664 改）。
+        await expect(link).toHaveAttribute("aria-label", linkLabel);
       }
       const [originalTab] = await Promise.all([
         operatorContext.waitForEvent("page"),
