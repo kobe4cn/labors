@@ -10149,6 +10149,9 @@ test.describe.serial("主链路", () => {
     //    变 done）。
     await expect(items.nth(1)).toHaveAttribute("aria-current", "step");
     // 一次多选 2 张开工前照片（#408）：照片输入带 multiple。
+    // 动文件控件前等 hydrate 翻面（#2642）：翻面前在原生 input 上设的文件
+    // 会在重建后整个丢掉。
+    await expect(page.getByText("Take photo", { exact: true })).toBeVisible();
     await page.locator('input[name="photo"]').setInputFiles([
       PLACEHOLDER_JPEG_PHOTO,
       { ...PLACEHOLDER_JPEG_PHOTO, name: "placeholder-2.jpg" },
@@ -10588,6 +10591,9 @@ test.describe.serial("主链路", () => {
 
     // 取货：交一张取货照片（浏览器不给定位权限，不带定位照常提交）。
     const items = page.locator("ol li");
+    // 动文件控件前等 hydrate 翻面（#2642）：翻面前在原生 input 上设的文件
+    // 会在重建后整个丢掉。
+    await expect(page.getByText("Take photo", { exact: true })).toBeVisible();
     await page
       .locator('input[name="photo"]')
       .setInputFiles(PLACEHOLDER_JPEG_PHOTO);
@@ -10854,6 +10860,9 @@ test.describe.serial("主链路", () => {
         );
 
       // 1. 定位成功 + 说明只有空白 → 400 字段错误；这次提交带了 lat。
+      // 动文件控件前等 hydrate 翻面（#2642）：goto 后翻面还没完成，翻面前
+      // 在原生 input 上设的文件会在重建后整个丢掉。
+      await expect(page.getByText("Take photo", { exact: true })).toBeVisible();
       await page.locator('input[name="photos"]').setInputFiles([
         PLACEHOLDER_PHOTO,
         PLACEHOLDER_PHOTO,
@@ -23581,6 +23590,9 @@ test.describe.serial("主链路", () => {
       // 上传 Before Photo 签到（写法同 #320 的签到步）：徽章显示 Checked
       // in。「Checked in」在 Timeline 里也出现，限定 PageHeader 的 h1 内
       // 的状态徽章，不用全页 getByText。
+      // 动文件控件前等 hydrate 翻面（#2642）：reload 后翻面还没完成，翻面
+      // 前在原生 input 上设的文件会在重建后整个丢掉。
+      await expect(page.getByText("Take photo", { exact: true })).toBeVisible();
       await page
         .locator('input[name="photo"]')
         .setInputFiles(PLACEHOLDER_JPEG_PHOTO);
