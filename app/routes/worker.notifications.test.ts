@@ -805,6 +805,71 @@ describe("No-show 通知（#2612）：Worker 一侧的双语文案", () => {
   });
 });
 
+describe("No-show 申诉裁定通知（#2732）：Worker 一侧的双语文案", () => {
+  /**
+   * 共用 loader 直测（写法照上面 #2612 describe 的 textsOf）：造一张
+   * 默认种子的 Job（标题 "Garden tidy-up"），发 noShowAppealResolved
+   * 两条（overturned true / false 各一条，同一 Job）。每条文案恰好出现
+   * 一次、两条互不相同（先钉住存在且唯一，漏渲染或重复渲染都会变红）。
+   */
+  async function textsOf(lang: "en" | "zh-CN") {
+    vi.resetModules();
+    const { loadNotificationsPage } = await import(
+      "../notifications/notifications-page.server"
+    );
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const notifier = getServerNotifier() as FakeNotifier;
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await publish(notifier, "worker-1", {
+      kind: "noShowAppealResolved",
+      jobId: job.id,
+      assignmentId: "asg-nsa",
+      overturned: true,
+    });
+    await publish(notifier, "worker-1", {
+      kind: "noShowAppealResolved",
+      jobId: job.id,
+      assignmentId: "asg-nsb",
+      overturned: false,
+    });
+    const user: User = {
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+      sessionVersion: 0,
+      createdAt: new Date(),
+    };
+    const data = await loadNotificationsPage(
+      user,
+      lang,
+      new URL("http://x/worker/notifications"),
+    );
+    return data.rows.map((row) => row.text).reverse();
+  }
+
+  it("en：overturned true / false 各显示对应文案，各出现一次", async () => {
+    const texts = await textsOf("en");
+    expect(texts).toHaveLength(2);
+    expect(
+      texts.filter((t) => t === 'Your No-show appeal for job "Garden tidy-up" was accepted; the deducted Reliability has been restored.'),
+    ).toHaveLength(1);
+    expect(
+      texts.filter((t) => t === 'Your No-show appeal for job "Garden tidy-up" was rejected; the No-show stands.'),
+    ).toHaveLength(1);
+  });
+
+  it("zh-CN：overturned true / false 各显示对应文案（No-show / Reliability 保留英文）", async () => {
+    const texts = await textsOf("zh-CN");
+    expect(texts).toHaveLength(2);
+    expect(
+      texts.filter((t) => t === "你的 No-show 申诉成立，扣掉的 Reliability 已恢复（工单「Garden tidy-up」）。"),
+    ).toHaveLength(1);
+    expect(
+      texts.filter((t) => t === "你的 No-show 申诉未成立，No-show 维持（工单「Garden tidy-up」）。"),
+    ).toHaveLength(1);
+  });
+});
+
 describe("/worker/notifications loader：翻页（before 游标，#655）", () => {
   /** 给 worker-1 造 count 条通知，返回按发布顺序的 id 数组。 */
   async function seedNotifications(notifier: FakeNotifier, count: number) {
@@ -1325,6 +1390,24 @@ describe("/worker/notifications action：标记已读并跳转", () => {
 
     expect(result.status).toBe(302);
     expect(result.headers.get("Location")).toBe("/worker/assignments/asg-ns");
+    expect(await notifier.unreadCount("worker-1")).toBe(0);
+  });
+
+  it("noShowAppealResolved：302 到 /worker/assignments/:assignmentId，仍标记已读（#2732）", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "worker-1", {
+      kind: "noShowAppealResolved",
+      jobId: "job-nsa",
+      assignmentId: "asg-nsa",
+      overturned: true,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe("/worker/assignments/asg-nsa");
     expect(await notifier.unreadCount("worker-1")).toBe(0);
   });
 

@@ -8582,6 +8582,95 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // No-show 申诉裁定的两个专用通知（#2732，浏览器验收沉淀）：Worker 的
+  // noShowAppealResolved 按 overturned 分「申诉成立」「No-show 维持」两条
+  // 文案，点开 302 到 Assignment 详情；Requester 的
+  // noShowOverturnedRequester 一条文案，点开到 Job 详情。en / zh-CN 都
+  // 按整段文案断言，不复用 disputeResolved。真正发出在 #2733，这里直插
+  // 未读行，用例结束删掉，不影响后面步骤的通知条数。
+  test("No-show 申诉裁定通知：Worker 成立 / 维持与 Requester 撤销的 en / zh-CN 文案，点开跳 Assignment / Job 详情（#2732）", async () => {
+    const worker = workerPage!;
+    const requester = requesterPage!;
+    const overturnedId = crypto.randomUUID();
+    const upheldId = crypto.randomUUID();
+    const requesterNoticeId = crypto.randomUUID();
+    const overturned = {
+      en: `Your No-show appeal for job "${jobTitle}" was accepted; the deducted Reliability has been restored.`,
+      zh: `你的 No-show 申诉成立，扣掉的 Reliability 已恢复（工单「${jobTitle}」）。`,
+    };
+    const upheld = {
+      en: `Your No-show appeal for job "${jobTitle}" was rejected; the No-show stands.`,
+      zh: `你的 No-show 申诉未成立，No-show 维持（工单「${jobTitle}」）。`,
+    };
+    const requesterText = {
+      en: `The Worker's No-show for job "${jobTitle}" has been overturned; the refund is not affected.`,
+      zh: `该工人的 No-show 已撤销，退款不受影响（工单「${jobTitle}」）。`,
+    };
+    try {
+      await pool.query(
+        `insert into notifications (id, user_id, kind, params, created_at)
+         values ($1, 'worker-1', 'noShowAppealResolved', $2::jsonb, now()),
+                ($3, 'worker-1', 'noShowAppealResolved', $4::jsonb, now()),
+                ($5, 'requester-1', 'noShowOverturnedRequester', $6::jsonb, now())`,
+        [
+          overturnedId,
+          JSON.stringify({ jobId, assignmentId, overturned: true }),
+          upheldId,
+          JSON.stringify({ jobId, assignmentId, overturned: false }),
+          requesterNoticeId,
+          JSON.stringify({ jobId, assignmentId }),
+        ],
+      );
+
+      // Worker：两条文案按元素各恰好一条（exact：整段一字不差）。
+      await worker.goto("/worker/notifications");
+      await expect(worker.getByText(overturned.en, { exact: true })).toHaveCount(1);
+      await expect(worker.getByText(upheld.en, { exact: true })).toHaveCount(1);
+      await switchLang(worker, "zh-CN", "/worker/notifications");
+      await expect(worker.getByText(overturned.zh, { exact: true })).toHaveCount(1);
+      await expect(worker.getByText(upheld.zh, { exact: true })).toHaveCount(1);
+      await switchLang(worker, "en", "/worker/notifications");
+
+      // 成立 / 维持都跳本单 Assignment 详情，并标记已读。
+      for (const text of [overturned.en, upheld.en]) {
+        await worker.goto("/worker/notifications");
+        await worker
+          .locator("ul li")
+          .filter({ hasText: text })
+          .getByRole("button")
+          .click();
+        await expect(worker).toHaveURL(`/worker/assignments/${assignmentId}`);
+      }
+
+      // Requester：一条撤销文案，点开到 Job 详情。
+      await requester.goto("/requester/notifications");
+      await expect(
+        requester.getByText(requesterText.en, { exact: true }),
+      ).toHaveCount(1);
+      await switchLang(requester, "zh-CN", "/requester/notifications");
+      await expect(
+        requester.getByText(requesterText.zh, { exact: true }),
+      ).toHaveCount(1);
+      await switchLang(requester, "en", "/requester/notifications");
+      await requester
+        .locator("main li")
+        .filter({ hasText: requesterText.en })
+        .getByRole("button")
+        .click();
+      await expect(requester).toHaveURL(`/requester/jobs/${jobId}`);
+
+      const read = await pool.query<{ id: string }>(
+        `select id from notifications where id = any($1) and read_at is not null`,
+        [[overturnedId, upheldId, requesterNoticeId]],
+      );
+      expect(read.rows).toHaveLength(3);
+    } finally {
+      await pool.query(`delete from notifications where id = any($1)`, [
+        [overturnedId, upheldId, requesterNoticeId],
+      ]);
+    }
+  });
+
   test("抢单后：worker-1 的可抢列表里这张单消失，同名的另一张还在", async () => {
     const page = workerPage!;
     await page.goto("/worker/jobs");
