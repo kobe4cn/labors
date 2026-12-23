@@ -14,10 +14,7 @@ import type { ShouldRevalidateFunctionArgs } from "react-router";
 import type { Route } from "./+types/worker.identity";
 
 import { requireRole } from "../auth/session.server";
-import {
-  identityStatusFromLatest,
-  type IdentityDocumentType,
-} from "../core/identity-verification";
+import { identityStatusFromLatest } from "../core/identity-verification";
 import { getServerIdentityVerificationStore } from "../core/marketplace.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
@@ -28,7 +25,11 @@ import { getServerPhotoStore } from "../photos/photo-store.server";
 import { Button } from "../ui/button";
 import { Card, CardHeader, CardTitle } from "../ui/card";
 import { Field, Input, Select } from "../ui/field";
-import { IDENTITY_STATUS_TONE, identityStatusKeys } from "../ui/identity-status";
+import {
+  IDENTITY_DOCUMENT_TYPE_KEY,
+  IDENTITY_STATUS_TONE,
+  identityStatusKeys,
+} from "../ui/identity-status";
 import { PageHeader } from "../ui/page-header";
 import { parseIdentityForm, type IdentityFormErrors } from "../worker/identity-form";
 
@@ -131,11 +132,6 @@ export function meta({ loaderData }: Route.MetaArgs) {
   return [{ title: t(loaderData?.lang ?? "en", "identity.metaTitle") }];
 }
 
-const DOCUMENT_TYPE_KEY: Record<IdentityDocumentType, `identity.documentType.${IdentityDocumentType}`> = {
-  nz_driver_licence: "identity.documentType.nz_driver_licence",
-  passport: "identity.documentType.passport",
-};
-
 export default function WorkerIdentityPage() {
   const { lang, status, pendingResubmission, canSubmit, latest, rejectReason } =
     useLoaderData<typeof loader>();
@@ -187,7 +183,7 @@ export default function WorkerIdentityPage() {
               <dt className="text-[13px] font-medium text-muted-foreground">
                 {t(lang, "identity.latest.documentType")}
               </dt>
-              <dd className="mt-0.5">{t(lang, DOCUMENT_TYPE_KEY[latest.documentType])}</dd>
+              <dd className="mt-0.5">{t(lang, IDENTITY_DOCUMENT_TYPE_KEY[latest.documentType])}</dd>
             </div>
             <div>
               <dt className="text-[13px] font-medium text-muted-foreground">
@@ -214,9 +210,9 @@ export default function WorkerIdentityPage() {
                   <Select name="documentType" required {...control}>
                     <option value="">{t(lang, "identity.form.documentTypePlaceholder")}</option>
                     <option value="nz_driver_licence">
-                      {t(lang, DOCUMENT_TYPE_KEY.nz_driver_licence)}
+                      {t(lang, IDENTITY_DOCUMENT_TYPE_KEY.nz_driver_licence)}
                     </option>
-                    <option value="passport">{t(lang, DOCUMENT_TYPE_KEY.passport)}</option>
+                    <option value="passport">{t(lang, IDENTITY_DOCUMENT_TYPE_KEY.passport)}</option>
                   </Select>
                 )}
               </Field>

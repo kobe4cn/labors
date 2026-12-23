@@ -9,16 +9,12 @@ import type { IdentityDocumentType } from "../core/identity-verification";
 import { t, type Lang } from "../i18n";
 import { formatDayKey } from "../i18n/datetime";
 import { Card, CardHeader, CardTitle } from "../ui/card";
-import { IDENTITY_STATUS_TONE, identityStatusKeys, type IdentityStatusView } from "../ui/identity-status";
-
-/** 证件类型的字典 key（同 app/routes/worker.identity.tsx 的写法）。 */
-const DOCUMENT_TYPE_KEY: Record<
-  IdentityDocumentType,
-  `identity.documentType.${IdentityDocumentType}`
-> = {
-  nz_driver_licence: "identity.documentType.nz_driver_licence",
-  passport: "identity.documentType.passport",
-};
+import {
+  IDENTITY_DOCUMENT_TYPE_KEY,
+  IDENTITY_STATUS_TONE,
+  identityStatusKeys,
+  type IdentityStatusView,
+} from "../ui/identity-status";
 
 /**
  * 一项审核时录入的敏感字段（法定姓名 / 证件号码）：没有通过的核验记录时
@@ -83,7 +79,7 @@ export function WorkerIdentitySection({
                 {t(lang, "operator.workers.detail.identity.documentType")}
               </dt>
               <dd className="mt-0.5">
-                {t(lang, DOCUMENT_TYPE_KEY[identity.details.documentType])}
+                {t(lang, IDENTITY_DOCUMENT_TYPE_KEY[identity.details.documentType])}
               </dd>
             </div>
             <div>
