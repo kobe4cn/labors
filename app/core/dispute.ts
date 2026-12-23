@@ -1331,6 +1331,20 @@ export interface Disputes {
     parsed: { statement: LocalizedText; photos: PhotoUpload[] },
   ): Promise<DisputeRecord>;
   /**
+   * Worker 对自己被判 No-show 的 Assignment 发起申诉（#2619，GLOSSARY
+   * 「No-show」）：生成 kind = noShow 的 Dispute（photoRefs 为空，照片
+   * 入口在后续票）。说明先校验（validateDisputeStatement，可以分行写）；
+   * 校验、读 Assignment 与写记录的顺序保证：说明不合法、不是本单 Worker、
+   * 没判 No-show（withdrawn + noShowAt，#2533 decided D1）或单子不存在时
+   * 什么都不写。同一 Assignment 已有任何记录（任何 kind）时原样抛
+   * store 的 DisputeAlreadyExistsError；没判 No-show 抛 DisputeStateError。
+   */
+  openNoShowAppeal(
+    workerId: string,
+    assignmentId: string,
+    statement: unknown,
+  ): Promise<DisputeRecord>;
+  /**
    * Operator 提交资金类裁决（payWorker / refundRequester / split）：Assignment 必须是 disputed。
    *
    * badFaith（#438 拆 1/3，GLOSSARY「Bad-faith Flag」）：带了就在裁决提交
@@ -1543,6 +1557,42 @@ export function createDisputes(deps: DisputesDeps): Disputes {
         statement: parsed.statement,
         photoRefs,
       });
+    },
+
+    async openNoShowAppeal(workerId, assignmentId, statement) {
+      // 说明的校验（纯函数）在碰存储之前：被挡下时不读库、不写记录。
+      // statement 是命令层透传的外部输入，可能不是对象，交给
+      // validateDisputeStatement 拒掉，不在这里抛 TypeError。
+      const parsed = validateDisputeStatement(statement);
+      const assignment = await repo.getAssignment(assignmentId);
+      if (assignment === undefined) {
+        throw new DisputeStateError(assignmentId, "assignment not found");
+      }
+      // 门面自检（同 recordRaise 的 #787 审查）：只有本单 Worker 能对自己
+      // 的 No-show 申诉。放在写存储之前。
+      if (assignment.workerId !== workerId) {
+        throw new DisputeStateError(assignmentId, "not the assigned worker");
+      }
+      // 前置（withdrawn + noShowAt）、重复申诉（任何 kind 已有记录）与
+      // kind 的写入都在 store.openNoShowAppeal（#2559）：返回 undefined
+      // 即没判 No-show；冲突错误原样上抛，statement 不被覆盖。
+      const record = await store.openNoShowAppeal({
+        assignmentId,
+        jobId: assignment.jobId,
+        raisedBy: workerId,
+        statement: parsed,
+        photoRefs: [],
+      });
+      if (record === undefined) {
+        throw new DisputeStateError(
+          assignmentId,
+          "assignment is not judged no-show",
+        );
+      }
+      if (record.kind !== "noShow") {
+        throw new DisputeStateError(assignmentId, "dispute kind is not noShow");
+      }
+      return record;
     },
 
     async submitMoneyVerdict(operatorId, assignmentId, verdict) {
