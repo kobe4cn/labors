@@ -2048,11 +2048,15 @@ npm run db:reencrypt-bank-accounts
 
 - **中断了怎么办**：数据库报错或密钥配置不对时脚本整轮中断，只打一句
   固定文案、退出码 1。已经提交的行不受影响，排除原因后直接重跑即可。
-- **输出**：只有计数，两张表各一行（`worker_bank_accounts：已轮换 n 行，
-  失败 k 行`、`payout_lines：已轮换 n 行，失败 k 行`），以及失败行的主键
-  （worker_bank_accounts 是 userId，payout_lines 是行 id）加固定文案，
-  不打账号、密文、密钥。任一张表有失败行时退出码 1。
-- **可以重复执行**：已经是当前版本的行会跳过，重复执行四个计数都是 0。
+- **输出**：只有计数，三张表各一行（`worker_bank_accounts：已轮换 n 行，
+  失败 k 行`、`payout_lines：已轮换 n 行，失败 k 行`、
+  `worker_identity_verifications：已轮换 n 行，失败 k 行`），以及失败行的
+  主键（worker_bank_accounts 是 userId，payout_lines 与
+  worker_identity_verifications 是行 id）加固定文案，不打账号、姓名、
+  证件号、密文、密钥。任一张表有失败行时退出码 1。在跑过 seed 的开发库上，
+  `app/db/seed-identity.ts` 的核验行存的是假密文、轮换脚本解不开，对应行
+  进 failed、退出码 1，属预期。
+- **可以重复执行**：已经是当前版本的行会跳过，重复执行六个计数都是 0。
 
 ### 部署 0063 之前（一次性）
 
@@ -2393,19 +2397,32 @@ scheduler 各执行一次 `aws ecs update-service --force-new-deployment`
 4. 带新的密钥列表跑 `db:reencrypt-bank-accounts`（生产照上面「在哪个环境、
    怎么执行」用一次性任务 run-task）：密文版本不是当前版本的行先解密
    密文、再用当前密钥重新加密，同时重写掩码。
-5. 确认**两张表**剩余旧版本行数都为 0（`payout_lines` 自 #1719 起也存着
-   账号密文，轮换 CLI 已一并覆盖（#1721）；只查 `worker_bank_accounts`
-   就删旧密钥，打款批次里没轮换到的行会再也解不开）：照「数据库备份与
-   恢复（#1426）」的「连接：一次性任务跑 `db:restore-check`」一节，用
-   一次性任务跑 `db:restore-check --host <数据库 endpoint> --key-version
-   <N>`（`N` 是第 1 步的新版本号），看输出最后一节 `== 旧版本行数 ==`：
-   每行一条 JSON，`payout_lines` 在前、`worker_bank_accounts` 在后，
-   `count` 是字符串，两条都是 `"0"` 才进第 6 步删旧密钥：
+5. 确认**三张表**剩余旧版本行数都为 0（`payout_lines` 自 #1719 起也存着
+   账号密文（#1721）、`worker_identity_verifications` 自 #2593 起存着法定
+   姓名与证件号密文（#2609），轮换 CLI 已一并覆盖；只查
+   `worker_bank_accounts` 就删旧密钥，打款批次或身份核验里没轮换到的行
+   会再也解不开）：照「数据库备份与恢复（#1426）」的「连接：一次性任务跑
+   `db:restore-check`」一节，用一次性任务跑 `db:restore-check --host
+   <数据库 endpoint> --key-version <N>`（`N` 是第 1 步的新版本号），看
+   输出最后一节 `== 旧版本行数 ==`：每行一条 JSON，`payout_lines` 在前、
+   `worker_bank_accounts` 在后，`count` 是字符串，两条都是 `"0"` 才进
+   第 6 步删旧密钥：
 
    ```text
    == 旧版本行数 ==
    {"t":"payout_lines","count":"0"}
    {"t":"worker_bank_accounts","count":"0"}
+   ```
+
+   restore-check 的旧版本行数一节还不查 `worker_identity_verifications`
+   （#2609 只把轮换 CLI 补上），另跑下面的 SQL 确认它也是 0 行（结果
+   0 行才进第 6 步；`v2` 换成第 1 步的新版本号。NULL 列不参与轮换，按列
+   显式排除——`NULL NOT LIKE` 求值不成立，只写 `NOT LIKE` 会数错）：
+
+   ```sql
+   SELECT count(*) FROM worker_identity_verifications
+   WHERE (legal_name_enc IS NOT NULL AND legal_name_enc NOT LIKE 'v2:%')
+      OR (id_number_enc IS NOT NULL AND id_number_enc NOT LIKE 'v2:%');
    ```
 
    与 SQL 的对应关系留作对照（不在任务上跑 psql——镜像里没有；要手工
@@ -2443,7 +2460,7 @@ scheduler 各执行一次 `aws ecs update-service --force-new-deployment`
    `secret_admin_principal_arns`（`terraform.tfvars`）并 apply；已确认
    被冒用的运维身份直接从名单里去掉。
 2. **立即按「密钥轮换」走一遍**：新密钥先放末尾部署、再挪到第一项部署，
-   然后跑轮换 CLI，确认两张表旧版本行数为 0 后，从 secret 里删掉泄露的
+   然后跑轮换 CLI，确认三张表旧版本行数为 0 后，从 secret 里删掉泄露的
    旧密钥，删完再强制重新部署一次。别跳过旧版本行数为 0 的确认——泄露的
    密钥删早了，还没轮换到的行就再也解不开。注意：轮换只换得了库里的
    当前数据，轮换前的备份和快照里仍是旧密文，拿到泄露密钥的人照样能解；

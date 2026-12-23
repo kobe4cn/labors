@@ -25,7 +25,7 @@ const CLI = join(ROOT, "app", "db", "reencrypt-bank-accounts-cli.ts");
 const TSX = join(ROOT, "node_modules", ".bin", "tsx");
 
 const UNEXPECTED_FAILURE =
-  "银行账号密钥轮换失败：处理中断，未完成。请检查数据库连接与 BANK_ACCOUNT_ENCRYPTION_KEYS 配置后重跑";
+  "银行账号与身份核验密钥轮换失败：处理中断，未完成。请检查数据库连接与 BANK_ACCOUNT_ENCRYPTION_KEYS 配置后重跑";
 
 // 非 32 字节不可；这里造一个不是仓库开发回退密钥的合法密钥（32 字节）。
 const TEST_KEY = Buffer.from("a".repeat(32), "utf8").toString("base64");
