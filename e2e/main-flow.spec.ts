@@ -5025,6 +5025,158 @@ test.describe.serial("主链路", () => {
     ]);
   });
 
+  // No-show 后重新放出（#2660，票面 Browser check；ADR 0022）：已判
+  // No-show、Time Window 剩余 ≥ 宽限 + 60 分钟时，No-show 卡片里有
+  // 「Re-release to other workers」次要按钮，标题旁状态签是 No-show 专用
+  // 签（不是 Worker withdrew），通用「Cancel job」换成次要样式；剩余不足
+  // 的单不显示按钮，强行 POST intent=reopen 被拒（409）且 Job 不变；Worker
+  // 页面 POST 403。点按钮后状态签变 Waiting for a worker、卡片消失，另一个
+  // Worker 在可抢列表里看到这张单并 Grab 成功。现建 Requester 与 Worker，
+  // 自带登录，不依赖前面用例的登录态、不弄脏共享账号。没有 No-show 种子
+  // 数据：同上，把 Time Window 挪到 2 小时前，跑一轮 noShowRule 造数据。
+  test("No-show 后重新放出：门槛满足才有按钮、No-show 状态签、取消改次要样式，放出后待抢单、另一个 Worker 能 Grab（#2660）", async ({
+    browser,
+  }) => {
+    const requester = await repo.createUser({
+      phone: "+642100026600",
+      role: "requester",
+    });
+    const noShowWorker = await repo.createUser({
+      phone: "+642100026601",
+      role: "worker",
+    });
+    const nextWorker = await repo.createUser({
+      phone: "+642100026602",
+      role: "worker",
+    });
+    // 下一个 Worker 的资料：常驻 Ōtāhuhu（离夹具的 Mount Wellington 约
+    // 3.5 km），Category / Equipment 全选，可抢列表里才看得到这张单。
+    await repo.saveWorkerProfile({
+      userId: nextWorker.id,
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+      equipment: [...EQUIPMENT_IDS],
+    });
+
+    /** 发一张单让 noShowWorker 抢，窗口挪到 2 小时前开始、endMinutes 分钟后结束，再判 No-show。 */
+    const judgedNoShowJob = async (title: string, endMinutes: number) => {
+      const job = await publishE2eJob(requester.id, title);
+      const assignment = await grab(noShowWorker.id, job.id);
+      const moved = await pool.query(
+        "update jobs set time_window_start = now() - interval '2 hours', time_window_end = now() + make_interval(mins => $2) where id = $1",
+        [job.id, endMinutes],
+      );
+      expect(moved.rowCount).toBe(1);
+      await noShowRule({ repo: rawRepo, notifier: new FakeNotifier() })(
+        new Date(),
+      );
+      const judged = await repo.getAssignment(assignment.id);
+      expect(judged?.status).toBe("withdrawn");
+      expect(judged?.noShowAt).toBeInstanceOf(Date);
+      expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+      return job;
+    };
+    // 剩余 3 小时 ≥ 宽限 30 + 60 分钟：能重新放出。剩余 85 分钟：不够。
+    const job = await judgedNoShowJob("E2E no-show reopen job", 180);
+    const shortJob = await judgedNoShowJob("E2E no-show reopen too late", 85);
+
+    const requesterContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const workerContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const page = await requesterContext.newPage();
+      const noShowHeading = page.getByRole("heading", {
+        name: "Worker marked as No-show",
+        exact: true,
+      });
+      const reopenButton = page.getByRole("button", {
+        name: "Re-release to other workers",
+      });
+      const badge = page.getByRole("heading", { level: 1 });
+
+      // 1. 剩余不足：卡片在且唯一，但没有重新放出按钮；强行 POST 被拒，
+      //    Job 仍是 grabbed、reopenedAt 为空。
+      await login(page, "+642100026600", `/requester/jobs/${shortJob.id}`);
+      await expect(noShowHeading).toHaveCount(1);
+      await expect(reopenButton).toHaveCount(0);
+      const forced = await page.evaluate(async (path) => {
+        const response = await fetch(path, {
+          method: "POST",
+          body: new URLSearchParams({ intent: "reopen" }),
+        });
+        return response.status;
+      }, `/requester/jobs/${shortJob.id}`);
+      expect(forced).toBe(409);
+      const unchanged = await repo.getJob(shortJob.id);
+      expect(unchanged?.status).toBe("grabbed");
+      expect(unchanged?.reopenedAt).toBeUndefined();
+
+      // 2. 剩余足够：卡片里有按钮；状态签是 No-show 专用签，不是
+      //    Worker withdrew；通用「Cancel job」是次要样式，卡片里的
+      //    「Cancel and refund in full」仍是红色主按钮。
+      await page.goto(`/requester/jobs/${job.id}`);
+      await expect(noShowHeading).toHaveCount(1);
+      await expect(reopenButton).toHaveCount(1);
+      await expect(badge.getByText("No-show", { exact: true })).toBeVisible();
+      await expect(badge.getByText("Worker withdrew", { exact: true })).toHaveCount(0);
+      const genericCancel = page.getByRole("button", {
+        name: "Cancel job",
+        exact: true,
+      });
+      await expect(genericCancel).toHaveCount(1);
+      await expect(genericCancel).not.toHaveClass(/\bbg-destructive\b/);
+      await expect(
+        page.getByRole("button", { name: "Cancel and refund in full" }),
+      ).toHaveClass(/\bbg-destructive\b/);
+
+      // 3. Worker 用页面 POST 提交 intent=reopen：403，Job 不变。
+      const workerPage = await workerContext.newPage();
+      await login(workerPage, "+642100026602", "/worker/jobs");
+      const workerPost = await workerPage.evaluate(async (path) => {
+        const response = await fetch(path, {
+          method: "POST",
+          body: new URLSearchParams({ intent: "reopen" }),
+        });
+        return response.status;
+      }, `/requester/jobs/${job.id}`);
+      expect(workerPost).toBe(403);
+      expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+
+      // 4. Requester 点按钮：状态签变 Waiting for a worker，No-show 卡片消失。
+      await reopenButton.click();
+      await expect(
+        badge.getByText("Waiting for a worker", { exact: true }),
+      ).toBeVisible();
+      await expect(noShowHeading).toHaveCount(0);
+      await expect(reopenButton).toHaveCount(0);
+      const reopened = await repo.getJob(job.id);
+      expect(reopened?.status).toBe("open");
+      expect(reopened?.reopenedAt).toBeInstanceOf(Date);
+
+      // 5. 另一个 Worker 在可抢列表里看到这张单，点进去 Grab 成功。
+      await workerPage.goto("/worker/jobs");
+      const listLink = workerPage.locator(`a[href="/worker/jobs/${job.id}"]`);
+      await expect(listLink.first()).toBeVisible();
+      await listLink.first().click();
+      await expect(workerPage).toHaveURL(new RegExp(`/worker/jobs/${job.id}$`));
+      await workerPage.getByRole("button", { name: "Grab this job" }).click();
+      await expect(workerPage).toHaveURL(/\/worker\/assignments\/[^/]+$/);
+      const nextAssignmentId = workerPage.url().split("/").pop() as string;
+      const nextAssignment = await repo.getAssignment(nextAssignmentId);
+      expect(nextAssignment?.status).toBe("grabbed");
+      expect(nextAssignment?.workerId).toBe(nextWorker.id);
+      expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+    } finally {
+      await requesterContext.close();
+      await workerContext.close();
+    }
+  });
+
   test("不存在的 jobId 与别的 Requester 的 Job：都是 404 错误页", async () => {
     const page = requesterPage!;
     const missing = await page.goto("/requester/jobs/does-not-exist");
@@ -6867,9 +7019,9 @@ test.describe.serial("主链路", () => {
   });
 
   // 距离说明与详情距离（#2426，票面验收标准 3 的 375px 截图）：列表
-  // 排序切换上方注明距离按常驻地址估算并带常驻区域（worker-1 常驻
-  // Ōtāhuhu，说明文字中英都含它，按 testid 定位不挑语言），详情页地点
-  // 行下方有到取货点的大约距离；两页各截一张 375px 整页图。视口在
+  // 有位置行（#2626 起可见的是常驻区域依据，完整说明句在 sr-only，
+  // 句子文字中英都含常驻区域 Ōtāhuhu，按 testid 定位不挑语言），详情
+  // 页地点行下方有到取货点的大约距离；两页各截一张 375px 整页图。视口在
   // finally 里恢复（写法照上面的 #1829 375px 用例）。
   test("worker-1 375px：列表距离说明带常驻区域，详情页显示到取货点距离（#2426）", async () => {
     const job = await publishE2eJob("requester-1", "E2E distance note job");
@@ -6881,9 +7033,11 @@ test.describe.serial("主链路", () => {
       await clickNav(page, /^Worker main navigation$/, /^Jobs$/);
       await expect(page).toHaveURL(/\/worker\/jobs$/);
 
-      // 列表：说明可见、带常驻区域 Ōtāhuhu（en/zh 文案都含它）。
+      // 列表：位置行可见（#2626：可见的是常驻区域依据 + 小号按钮），
+      // 完整说明句收进 sr-only（恰好一处），句子仍带 Ōtāhuhu。
+      await expect(page.getByTestId("location-row")).toBeVisible();
       const note = page.getByTestId("distance-note");
-      await expect(note).toBeVisible();
+      await expect(note).toHaveCount(1);
       await expect(note).toContainText("Ōtāhuhu");
       await fullPageScreenshot(page, "test-results/worker-jobs-2426-note-375.png");
 
@@ -6979,6 +7133,25 @@ test.describe.serial("主链路", () => {
       expect(await geoCalls()).toBe(0);
       const note = page.getByTestId("distance-note");
       await expect(note).toContainText("Ōtāhuhu");
+      // 位置行（#2626 Browser check）：左边可见的是当前依据（常驻地址
+      // 「Ōtāhuhu, Auckland」或「当前位置」），右边小号按钮可见短文案、
+      // 可访问名称保留完整文案；整行只占一行（行高等于按钮高度），按钮
+      // 触控区不小于 44×44。
+      const row = page.getByTestId("location-row");
+      const basisText = row.locator(".truncate");
+      const expectLocationRow = async (basis: string, buttonText: string) => {
+        await expect(basisText).toHaveText(basis);
+        const rowButton = row.getByRole("button");
+        await expect(rowButton).toHaveText(buttonText);
+        const line = await row.locator(":scope > div").first().boundingBox();
+        const box = await rowButton.boundingBox();
+        expect(box!.height).toBeGreaterThanOrEqual(44);
+        expect(box!.width).toBeGreaterThanOrEqual(44);
+        expect(line!.height).toBeLessThanOrEqual(box!.height + 1);
+        await expect(basisText).toHaveCSS("text-overflow", "ellipsis");
+        await expect(basisText).toHaveCSS("white-space", "nowrap");
+      };
+      await expectLocationRow("Ōtāhuhu, Auckland", "Current location");
       await expect(otaCard.getByTestId("job-distance")).toHaveText("<1 km");
       await expect(mwCard.getByTestId("job-distance")).toHaveText("~3 km");
       await expect
@@ -6993,6 +7166,7 @@ test.describe.serial("主链路", () => {
       await expect(
         page.getByRole("button", { name: "Use home address", exact: true }),
       ).toBeVisible();
+      await expectLocationRow("Current location", "Home address");
       await expect(mwCard.getByTestId("job-distance")).toHaveText(
         "<1 km · by current location",
       );
@@ -7028,6 +7202,7 @@ test.describe.serial("主链路", () => {
       });
       await expect(zhHomeButton).toBeVisible();
       await expect(note).toHaveText("距离按你的当前位置估算");
+      await expectLocationRow("当前位置", "改回常驻地址");
       await expect(mwCard.getByTestId("job-distance")).toHaveText(
         "<1 km · 按当前位置",
       );
@@ -7048,6 +7223,7 @@ test.describe.serial("主链路", () => {
       await expect(zhCurrentButton).toBeVisible();
       await expect(zhHomeButton).toHaveCount(0);
       await expect(note).toHaveText("距离按你的常驻地址估算：Ōtāhuhu, Auckland");
+      await expectLocationRow("Ōtāhuhu, Auckland", "当前位置");
       await expect(otaCard.getByTestId("job-distance")).toHaveText("<1 km");
       await expect(mwCard.getByTestId("job-distance")).toHaveText("约 3 km");
       await expect

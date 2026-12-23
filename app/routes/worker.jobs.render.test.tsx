@@ -560,9 +560,10 @@ describe("/worker/jobs 渲染：距离说明（#2426）", () => {
     const html = renderJobs(ROWS);
 
     // 先断言存在且唯一（#1101），再看位置：说明在排序切换条（nav
-    // aria-label="Sort"）之前。
+    // aria-label="Sort"）之前。#2626 起地址出现两次：可见依据
+    //（truncate span）+ sr-only 完整句各一次；完整句本身恰好一次。
     expect(html.match(new RegExp(NOTE_EN, "g"))).toHaveLength(1);
-    expect(html.match(/Ōtāhuhu, Auckland/g)).toHaveLength(1);
+    expect(html.match(/Ōtāhuhu, Auckland/g)).toHaveLength(2);
     const noteAt = html.indexOf(NOTE_EN);
     const navAt = html.indexOf('aria-label="Sort"');
     expect(noteAt).toBeGreaterThan(-1);
@@ -582,7 +583,8 @@ describe("/worker/jobs 渲染：距离说明（#2426）", () => {
     const html = renderJobs(ROWS, "zh-CN");
 
     expect(html.match(new RegExp(NOTE_ZH, "g"))).toHaveLength(1);
-    expect(html.match(/Ōtāhuhu, Auckland/g)).toHaveLength(1);
+    // #2626：可见依据 + sr-only 完整句各一次。
+    expect(html.match(/Ōtāhuhu, Auckland/g)).toHaveLength(2);
     expect(html).not.toContain(NOTE_EN);
   });
 
@@ -783,18 +785,31 @@ describe("/worker/jobs 渲染：改回常驻地址（#2577）", () => {
 // loader 下发 identity 状态字符串），写明原因并链接到 /worker/identity；
 // 已核验（含重新提交待审核，loader 已归为 verified）时不渲染。两个分支
 //（有单 / 空列表）都要有。
-describe("/worker/jobs 渲染：未核验横幅（#2520）", () => {
-  const LINK_NAME = { en: t("en", "identity.banner.link"), zh: t("zh-CN", "identity.banner.link") };
+describe("/worker/jobs 渲染：未核验横幅（#2520，链接按状态选键 #2681）", () => {
+  const LINK_NAME = {
+    "identity.banner.link": {
+      en: t("en", "identity.banner.link"),
+      "zh-CN": t("zh-CN", "identity.banner.link"),
+    },
+    "identity.banner.linkPending": {
+      en: t("en", "identity.banner.linkPending"),
+      "zh-CN": t("zh-CN", "identity.banner.linkPending"),
+    },
+  } as const;
   const CASES = [
-    { status: "none", key: "identity.banner.none" },
-    { status: "pending", key: "identity.banner.pending" },
-    { status: "rejected", key: "identity.banner.rejected" },
-    { status: "expired", key: "identity.banner.expired" },
+    { status: "none", key: "identity.banner.none", linkKey: "identity.banner.link" },
+    {
+      status: "pending",
+      key: "identity.banner.pending",
+      linkKey: "identity.banner.linkPending",
+    },
+    { status: "rejected", key: "identity.banner.rejected", linkKey: "identity.banner.link" },
+    { status: "expired", key: "identity.banner.expired", linkKey: "identity.banner.link" },
   ] as const;
 
   for (const lang of ["en", "zh-CN"] as const) {
-    for (const { status, key } of CASES) {
-      it(`${lang}：${status} 时横幅恰好一处，原因文案对应、链接指向 /worker/identity，列表照常渲染`, () => {
+    for (const { status, key, linkKey } of CASES) {
+      it(`${lang}：${status} 时横幅恰好一处，原因文案对应、链接「${t(lang, linkKey)}」指向 /worker/identity，列表照常渲染`, () => {
         const html = renderJobs(ROWS, lang, false, "start", null, undefined, status);
 
         expect(html.match(/id="identity"/g)).toHaveLength(1);
@@ -802,9 +817,9 @@ describe("/worker/jobs 渲染：未核验横幅（#2520）", () => {
         const alerts = alertTexts(html);
         expect(alerts).toHaveLength(1);
         expect(alerts[0].body).toContain(t(lang, key));
-        expect(
-          linkHrefsByName(html, lang === "en" ? LINK_NAME.en : LINK_NAME.zh),
-        ).toEqual(["/worker/identity"]);
+        expect(linkHrefsByName(html, LINK_NAME[linkKey][lang])).toEqual([
+          "/worker/identity",
+        ]);
         expect(html.match(/href="\/worker\/jobs\/job-1"/g)).toHaveLength(1);
       });
     }
@@ -815,14 +830,14 @@ describe("/worker/jobs 渲染：未核验横幅（#2520）", () => {
 
     expect(html.match(/href="\/worker\/jobs\/job-1"/g)).toHaveLength(1);
     expect(html.match(/id="identity"/g) ?? []).toHaveLength(0);
-    expect(linkHrefsByName(html, LINK_NAME.en)).toEqual([]);
+    expect(linkHrefsByName(html, LINK_NAME["identity.banner.link"].en)).toEqual([]);
   });
 
   it("空列表分支也有横幅：出现在空状态之前", () => {
     const html = renderJobs([], "en", false, "start", null, undefined, "none");
 
     expect(html.match(/id="identity"/g)).toHaveLength(1);
-    expect(linkHrefsByName(html, LINK_NAME.en)).toEqual(["/worker/identity"]);
+    expect(linkHrefsByName(html, LINK_NAME["identity.banner.link"].en)).toEqual(["/worker/identity"]);
     const empty = html.indexOf("No open jobs right now");
     expect(empty).toBeGreaterThan(html.indexOf('id="identity"'));
   });

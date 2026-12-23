@@ -78,8 +78,10 @@ const EN = {
   sortStart: "Start time",
   basis: "by current location",
   noteCurrent: "Distances are estimated from your current location",
-  useHome: "Use home address",
-  useCurrent: "Use current location",
+  // #2626：按钮可见文字换成短文案（可访问名称仍是完整文案「Use home
+  // address」/「Use current location」，在 home-location spec 里按名定位）。
+  useHome: "Home address",
+  useCurrent: "Current location",
   failed:
     "Couldn't get your location — distances are still estimated from your home area.",
 };

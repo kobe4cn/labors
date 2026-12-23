@@ -144,7 +144,7 @@ _Avoid_: 返修（返修指 Warranty Claim）、Redo
 _Avoid_: Complaint、售后
 
 **Dispute**:
-Requester 和 Worker 对验收或质保有分歧、提交 Operator 裁决的事项；Acceptance 阶段的 Dispute 按 Assignment 记录，每个 Assignment 至多一次，质保期 Dispute 按 Warranty Claim 记录，每个 Claim 至多一次；裁决可以是全付 Worker、全退 Requester、按比例拆分或要求 Rework，裁决为终局。资金类裁决（全付、全退、拆分）提交后由另一位财务权限的 Operator 确认才生效并写账本，提交人本人不能确认自己提交的裁决（四眼原则）；确认之前，另一位财务权限的 Operator 也可以驳回待确认的裁决，驳回后回到未裁决、可以重新提交，驳回留审计记录，「裁决为终局」指确认生效之后。以资金类裁决（全付、全退、拆分）结案的 Assignment 不进入质保期，也不由 Guarantee 赔付；裁决为 Rework 的，返工经 Acceptance 后照常进入质保期。Worker 也可以对 No-show 判定发起 Dispute：实际到场但未能 Check-in 的误判申诉，Operator 裁定误判成立后撤销该次 No-show 扣分并留审计记录，Requester 已经拿到的退款不追回。
+Requester 和 Worker 对验收或质保有分歧、提交 Operator 裁决的事项；Acceptance 阶段的 Dispute 按 Assignment 记录，每个 Assignment 至多一次，质保期 Dispute 按 Warranty Claim 记录，每个 Claim 至多一次；裁决可以是全付 Worker、全退 Requester、按比例拆分或要求 Rework，裁决为终局。资金类裁决（全付、全退、拆分）提交后由另一位财务权限的 Operator 确认才生效并写账本，提交人本人不能确认自己提交的裁决（四眼原则）；确认之前，另一位财务权限的 Operator 也可以驳回待确认的裁决，驳回后回到未裁决、可以重新提交，驳回留审计记录，「裁决为终局」指确认生效之后。以资金类裁决（全付、全退、拆分）结案的 Assignment 不进入质保期，也不由 Guarantee 赔付；裁决为 Rework 的，返工经 Acceptance 后照常进入质保期。Worker 也可以对 No-show 判定发起 Dispute：实际到场但未能 Check-in 的误判申诉，须在判定后 7 天内提出（#2671），过期后核心拒绝、Worker 详情页不再显示申诉入口；Operator 裁定误判成立后撤销该次 No-show 扣分并留审计记录，Requester 已经拿到的退款不追回。
 _Avoid_: 投诉、Complaint、Claim
 
 **Bad-faith Flag**:
@@ -164,7 +164,7 @@ Worker 抢单后放弃 Assignment，扣减该 Worker 的 Reliability；发生在
 _Avoid_: 弃单、Worker cancellation、No-show（未到场不叫 Abandonment，见 No-show）
 
 **No-show**:
-Worker Grab 后既不 Check-in 也不放弃：Time Window 开始后超过该 Category 的宽限分钟数（按类别配置，默认 30）仍未 Check-in，系统自动判定 No-show，Assignment 结束，Worker 不能再 Check-in；宽限期内到达仍可 Check-in，迟到不算 No-show。送货类按取货点 Check-in 判定。判定扣 Reliability 40，计入「7 天内 3 次 → 停接单 7 天」。Requester 收到通知后有两个选择：取消并全额退款（Job 价格 + Service Fee，平台承担，见 ADR 0022），或重新放出让其他 Worker Grab——剩余时间 ≥ 宽限分钟数 + 60 分钟才能重新放出，结束时间只能往后延、最多延到原结束时间后 12 小时，价格不变（加价走 Top-up）。不处理时在「判定后 2 小时或 Time Window 结束，取较早者」自动取消并全额退款；重新放出后到新结束时间仍无人 Grab 的，同样全额退款，包含 Service Fee。重新放出后抢到单的 Worker，Check-in 截止时间 = 抢单时间 + 60 分钟 + 宽限分钟数，超时同样判 No-show。Worker 实际到场但未能 Check-in 时可对该判定发起 Dispute，Operator 裁定误判成立后撤销该次扣分；Requester 已经拿到的退款不追回。
+Worker Grab 后既不 Check-in 也不放弃：Time Window 开始后超过该 Category 的宽限分钟数（按类别配置，默认 30）仍未 Check-in，系统自动判定 No-show，Assignment 结束，Worker 不能再 Check-in；宽限期内到达仍可 Check-in，迟到不算 No-show。送货类按取货点 Check-in 判定。判定扣 Reliability 40，计入「7 天内 3 次 → 停接单 7 天」。Requester 收到通知后有两个选择：取消并全额退款（Job 价格 + Service Fee，平台承担，见 ADR 0022），或重新放出让其他 Worker Grab——剩余时间 ≥ 宽限分钟数 + 60 分钟才能重新放出，结束时间只能往后延、最多延到原结束时间后 12 小时，价格不变（加价走 Top-up）。不处理时在「判定后 2 小时或 Time Window 结束，取较早者」自动取消并全额退款；重新放出后到新结束时间仍无人 Grab 的，同样全额退款，包含 Service Fee。重新放出后抢到单的 Worker，Check-in 截止时间 = 抢单时间 + 60 分钟 + 宽限分钟数，超时同样判 No-show。Worker 实际到场但未能 Check-in 时可对该判定发起 Dispute，Operator 裁定误判成立后撤销该次扣分；Requester 已经拿到的退款不追回。申诉要在判定后 7 天内提出（#2671），过期后核心拒绝、Worker 详情页不再显示申诉入口。
 _Avoid_: 缺席、未到场、爽约、Absence
 
 ### 资金

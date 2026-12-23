@@ -390,7 +390,10 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
    * #898 grab 的拦截与 #746 grabBlockersFor 共用）：只读查询，每次现算、
    * 不缓存（多实例约束）。Abandonment 一侧必须按 abandonedAt 筛（接口
    * 注释）：免责退出与 Grab 后取消也是 withdrawn、不写 abandonedAt。
-   * No-show 行按 noShowAt 筛（#2548），不读 Job 分档、不增加查库。
+   * No-show 行按 noShowAt 筛（#2548），不读 Job 分档、不增加查库；
+   * 误判成立的（#2692）先按该 Worker 的 No-show 行一次查出撤销集合再
+   * 跳过——扣分与「7 天 3 次」计数一起撤销，过滤在读取层，
+   * reliabilityFor 纯函数不改。
    * prefetchedAssignments 传入调用方已取的全量列表（#746：与并发上限 /
    * 时间窗评估共用一次 listAssignments，不重复全量读）。
    */
@@ -398,16 +401,36 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
     workerId: string,
     prefetchedAssignments?: Assignment[],
   ): Promise<ReliabilityAssessment> {
+    const assignments = prefetchedAssignments ?? (await repo.listAssignments());
+    // 该 Worker 的 No-show 行 id（#2548 的形状，withdrawn + noShowAt）：
+    // 撤销查询按 id 列表一次查（审计表没有 worker_id，不按 Worker 扫），
+    // 查库次数按 Worker 固定一次、不随行数增长；没有 No-show 行时不查。
+    const noShowIds: string[] = [];
+    for (const assignment of assignments) {
+      if (assignment.workerId === workerId && assignment.noShowAt !== undefined) {
+        noShowIds.push(assignment.id);
+      }
+    }
+    // 没有注入撤销查询的旧桩按「没有撤销」处理（#2692 前的行为）。
+    const overturnedNoShow =
+      noShowIds.length === 0
+        ? new Set<string>()
+        : ((await ctx.disputes.overturnedNoShowAssignmentIds?.(noShowIds)) ??
+          new Set<string>());
     const events: ReliabilityEvent[] = [];
-    for (const assignment of prefetchedAssignments ?? (await repo.listAssignments())) {
+    for (const assignment of assignments) {
       if (assignment.workerId !== workerId) {
         continue;
       }
       // No-show 行（#2548，status 为 withdrawn、noShowAt 有值，与
       // abandonedAt 互斥）：按 noShowAt 计一条 noShow 事件后继续——
       // 不读 Job 分档，也不产生 abandonment 事件；优先于 Abandonment，
-      // 同一行两列同时有值时只算 No-show。
+      // 同一行两列同时有值时只算 No-show。误判成立的（#2692）整行跳过：
+      // 该次 No-show 本来就不产生 Abandonment。
       if (assignment.noShowAt !== undefined) {
+        if (overturnedNoShow.has(assignment.id)) {
+          continue;
+        }
         events.push({
           kind: "noShow",
           at: assignment.noShowAt,

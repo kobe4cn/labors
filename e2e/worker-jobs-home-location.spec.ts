@@ -94,8 +94,10 @@ function expected(lang: Lang) {
       .split("{area}")
       .join("Ōtāhuhu, Auckland"),
     noteCurrent: t(lang, "worker.jobs.distanceNote.current"),
-    useCurrent: t(lang, "worker.jobs.useCurrentLocation"),
-    useHome: t(lang, "worker.jobs.useHomeLocation"),
+    // #2626：按钮可见文字是短文案（en 的完整文案「Use current location」
+    // /「Use home address」仍在 aria-label 上，zh 两者本就一致）。
+    useCurrent: t(lang, "worker.jobs.location.useCurrentShort"),
+    useHome: t(lang, "worker.jobs.location.useHomeShort"),
     homeOta: km(HOME, HOME),
     homeMw: km(HOME, MW_CENTER),
     currentMw: `${km(MW_CENTER, MW_CENTER)} · ${basis}`,

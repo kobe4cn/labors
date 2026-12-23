@@ -302,7 +302,8 @@ test.describe.serial("身份核验场景", () => {
   test("未核验 Worker：横幅链到核验页，两种机型两种语言截图后提交核验，状态待审核（#2647）", async ({
     browser,
   }, testInfo) => {
-    test.setTimeout(180_000);
+    // #2681 起本用例多覆盖待审核横幅的 4 个机型 × 语言 context，放宽超时。
+    test.setTimeout(300_000);
     for (const device of DEVICES) {
       for (const lang of LANGS) {
         const context = await browser.newContext({
@@ -380,6 +381,57 @@ test.describe.serial("身份核验场景", () => {
       );
     } finally {
       await context.close();
+    }
+
+    // #2681：待审核时横幅链接改为「查看进度 / View status」（目标仍是
+    // 核验页），旧文案「Verify now / 去核验」不再出现；链接带 nowrap、只占
+    // 一个行盒（#2645 口径）。两种机型两种语言各截一张待审核横幅；复用
+    // workerState，不重新登录（发码 60 秒限频）。
+    for (const device of DEVICES) {
+      for (const lang of LANGS) {
+        const context = await browser.newContext({
+          viewport: device.viewport,
+          storageState: workerState,
+        });
+        try {
+          const page = await context.newPage();
+          await page.goto("/worker/jobs");
+          await switchLang(page, lang, "/worker/jobs");
+          await expect(page.locator("html")).toHaveAttribute("lang", lang);
+          const banner = page.locator("#identity");
+          await expect(banner).toHaveCount(1);
+          await expect(banner).toBeVisible();
+          await expect(banner).toContainText(
+            lang === "en"
+              ? "Your identity verification is under review."
+              : "你的身份核验正在审核，通过后即可抢单。",
+          );
+          const viewStatus = banner.getByRole("link", {
+            name: lang === "en" ? "View status" : "查看进度",
+          });
+          await expect(viewStatus).toHaveCount(1);
+          await expect(viewStatus).toHaveAttribute("href", "/worker/identity");
+          // 否定断言先锚定新链接，再断言旧文案的链接没了。
+          await expect(
+            banner.getByRole("link", {
+              name: lang === "en" ? "Verify now" : "去核验",
+            }),
+          ).toHaveCount(0);
+          await expect(viewStatus).toHaveCSS("white-space", "nowrap");
+          expect(
+            await viewStatus.evaluate((element) => element.getClientRects().length),
+          ).toBe(1);
+          await takeShot(
+            testInfo,
+            `iv-2681-${device.key}-${lang}-banner-pending.png`,
+            page,
+            device.viewport,
+            { focus: banner },
+          );
+        } finally {
+          await context.close();
+        }
+      }
     }
   });
 
