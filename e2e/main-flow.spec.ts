@@ -6660,6 +6660,153 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 底图两条路径（#2635 Browser check）：上一条用例把 LINZ 全挡掉、走的
+  // 是「样式拿不到 → 退回栅格」；这里补另外两条。
+  // 1. 有 WebGL：style.json 用 page.route 回一份只有背景层的最小样式（不连
+  //    外网、不用真 key），底图由 MapLibre 渲染——容器里有
+  //    canvas.maplibregl-canvas（在 tile pane 里），没有栅格瓦片 img；
+  //    聚合点、弹出卡片、缩放控件、署名照常在 GL 画布上方。无头 Chromium
+  //    没有 WebGL 时这一段改为断言栅格兜底（并记 annotation）。
+  // 2. 无 WebGL：同一登录态另开一页，init script 让 getContext("webgl*")
+  //    返回 null——出现 .leaflet-tile-container img 栅格瓦片、不请求矢量
+  //    样式、聚合点照常显示，全程没有未捕获错误。
+  test("worker-1 可抢列表：地图底图有 WebGL 走 MapLibre 矢量、无 WebGL 退回栅格（#2635）", async () => {
+    const job = await publishE2eJob("requester-1", "E2E map vector basemap job");
+    const page = workerPage!;
+    const pageErrors: string[] = [];
+    const onPageError = (error: Error) => {
+      pageErrors.push(error.message);
+    };
+    const styleRequests: string[] = [];
+    const onRequest = (request: { url(): string }) => {
+      if (request.url().startsWith("https://basemaps.linz.govt.nz/v1/styles/")) {
+        styleRequests.push(request.url());
+      }
+    };
+    const minimalStyle = JSON.stringify({
+      version: 8,
+      sources: {},
+      layers: [
+        { id: "bg", type: "background", paint: { "background-color": "#cfe3c8" } },
+      ],
+    });
+    const blockLinz = (route: { abort(): Promise<void> }) => route.abort();
+    const serveStyle = (route: {
+      fulfill(options: { status: number; contentType: string; body: string; headers: Record<string, string> }): Promise<void>;
+    }) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: minimalStyle,
+        headers: { "access-control-allow-origin": "*" },
+      });
+    // 后注册的路由优先：样式回最小样式，其余 LINZ 请求（瓦片等）一律挡掉。
+    await page.context().route("https://basemaps.linz.govt.nz/**", blockLinz);
+    await page
+      .context()
+      .route("https://basemaps.linz.govt.nz/v1/styles/**", serveStyle);
+    page.on("pageerror", onPageError);
+    let noGlPage: Page | null = null;
+    try {
+      await page.goto("/worker/jobs?view=map");
+      const frame = page.getByTestId("job-map");
+      await expect(frame.locator(".leaflet-container")).toBeVisible();
+      await page.getByRole("button", { name: "10 km", exact: true }).click();
+      await expect(
+        page.getByRole("button", { name: "10 km", exact: true }),
+      ).toHaveAttribute("aria-pressed", "true");
+      const cluster = frame.getByRole("img", {
+        name: /in Mount Wellington, Auckland$/,
+      });
+      await expect(cluster).toBeVisible();
+
+      const hasWebgl = await page.evaluate(
+        () => document.createElement("canvas").getContext("webgl2") !== null,
+      );
+      if (hasWebgl) {
+        const glCanvas = frame.locator(".leaflet-tile-pane canvas.maplibregl-canvas");
+        await expect(glCanvas).toHaveCount(1);
+        await expect(glCanvas).toBeVisible();
+        await expect(frame.locator(".leaflet-tile-container img")).toHaveCount(0);
+      } else {
+        test.info().annotations.push({
+          type: "note",
+          description: "无头 Chromium 没有 WebGL2，矢量路径改为断言栅格兜底",
+        });
+        await expect(
+          frame.locator(".leaflet-tile-container img").first(),
+        ).toBeAttached();
+      }
+
+      // 署名与缩放控件在 GL 画布上方：中心点命中的就是它们自己。
+      const hitsItself = (selector: string) =>
+        page.locator(selector).first().evaluate((element) => {
+          element.scrollIntoView({ block: "center" });
+          const rect = element.getBoundingClientRect();
+          const hit = document.elementFromPoint(
+            rect.x + rect.width / 2,
+            rect.y + rect.height / 2,
+          );
+          return hit !== null && element.contains(hit);
+        });
+      await expect
+        .poll(() => hitsItself('[data-testid="job-map-attribution"]'))
+        .toBe(true);
+      await expect.poll(() => hitsItself(".leaflet-control-zoom-in")).toBe(true);
+
+      // Mount Wellington 聚合点能点开卡片。
+      await cluster.click();
+      await expect(
+        frame.locator(`.leaflet-popup-content a[href="/worker/jobs/${job.id}"]`),
+      ).toBeVisible();
+
+      // 无 WebGL：同一登录态另开一页，探测与 MapLibre 都拿不到 WebGL。
+      noGlPage = await page.context().newPage();
+      await noGlPage.addInitScript(() => {
+        const original = HTMLCanvasElement.prototype.getContext;
+        HTMLCanvasElement.prototype.getContext = function (
+          this: HTMLCanvasElement,
+          type: string,
+          ...rest: unknown[]
+        ) {
+          if (/webgl/i.test(type)) {
+            return null;
+          }
+          return (original as (...args: unknown[]) => unknown).call(
+            this,
+            type,
+            ...rest,
+          );
+        } as typeof HTMLCanvasElement.prototype.getContext;
+      });
+      noGlPage.on("pageerror", onPageError);
+      noGlPage.on("request", onRequest);
+      await noGlPage.goto("/worker/jobs?view=map");
+      const noGlFrame = noGlPage.getByTestId("job-map");
+      await expect(noGlFrame.locator(".leaflet-container")).toBeVisible();
+      await expect(
+        noGlFrame.getByRole("img", { name: /in Mount Wellington, Auckland$/ }),
+      ).toBeVisible();
+      await expect(
+        noGlFrame.locator(".leaflet-tile-container img").first(),
+      ).toBeAttached();
+      await expect(noGlFrame.locator("canvas.maplibregl-canvas")).toHaveCount(0);
+      await noGlPage.waitForLoadState("networkidle");
+      expect(styleRequests).toEqual([]);
+      expect(pageErrors).toEqual([]);
+    } finally {
+      page.off("pageerror", onPageError);
+      if (noGlPage !== null) {
+        await noGlPage.close();
+      }
+      await page
+        .context()
+        .unroute("https://basemaps.linz.govt.nz/v1/styles/**", serveStyle);
+      await page.context().unroute("https://basemaps.linz.govt.nz/**", blockLinz);
+      await cancelE2eJob("requester-1", job.id);
+    }
+  });
+
   // 375px 视口（#1829，票面验收标准 2）：手机宽度下卡片第二行的距离
   // 不换行（nowrap）、不挤掉价格——断言距离元素高度只有一行（text-sm
   // 单行 20px，换行会到 40px）、价格元素可见，并按票面 Browser check
