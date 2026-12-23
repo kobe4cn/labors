@@ -148,6 +148,9 @@ export default {
   // 引导 Worker 看清新价格再抢。
   "worker.jobDetail.grabRejected.priceChanged":
     "The price has changed. Please review the new price before grabbing.",
+  // 本 Job 已判 No-show（#2659）：重新放出后原 Worker 再抢被拒。
+  "worker.jobDetail.grabRejected.noShowOnThisJob":
+    "You were marked a No-show on this job and can't grab it again.",
   "worker.jobDetail.applyCredentials": "Apply for credentials",
   // Assignment 详情（#235 最小版：标题 + 状态 + 时间窗口）
   "worker.assignment.metaTitle": "Assignment · Worko",

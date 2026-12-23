@@ -17,6 +17,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 
 import type { Route } from "./+types/worker.jobs.$jobId";
 import type { Route as JobsRoute } from "./+types/worker.jobs";
+import { preconditionOf } from "../core/marketplace/shared";
+import { alertTexts } from "../test/markup";
 import { DEFAULT_TIER_RULES } from "../core/tier";
 import { roundDistanceKm } from "../core/distance-rounding";
 import { haversineKm } from "../core/geo";
@@ -903,6 +905,86 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
     )) as { myAssignmentId: string | null };
 
     expect(result.myAssignmentId).toBe(assignment!.id);
+  });
+
+  // #2659：已判 No-show 的行不给入口——Job 重新放出后，原 Worker 该看
+  // 到的是 Grab 被拒的提示（页面渲染见下面提示框文案的用例），不是指向
+  // 已退出行的「查看我的工单」；withdrawn（无 noShowAt）照旧给入口。
+  it("worker-1 的本单 Assignment 已判 No-show、Job 重新放出：myAssignmentId 是 null", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    const job = await seedOpenJob(repo);
+    const claimed = await repo.claimJob(
+      job.id,
+      "worker-1",
+      new Date("2027-01-10T09:00:00Z"),
+    );
+    if (claimed === undefined) {
+      throw new Error(`claimJob(${job.id}, worker-1) 意外返回 undefined`);
+    }
+    const moved = await repo.transitionAssignmentAndJobWithEntries(
+      {
+        ...claimed,
+        status: "withdrawn",
+        noShowAt: new Date("2027-01-10T10:00:00Z"),
+      },
+      preconditionOf("grabbed", claimed),
+      "open",
+      [],
+    );
+    if (moved === undefined) {
+      throw new Error("把 Job 拨回 open 的条件更新意外失败");
+    }
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await detail.loader(
+      detailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { myAssignmentId: string | null; taken: boolean };
+
+    expect(result.myAssignmentId).toBe(null);
+    // Job 回 open：既不是 taken 也不是 unavailable，页面走 Grab 分支。
+    expect(result.taken).toBe(false);
+  });
+
+  // #2659：只有 Job 重新放出（回 open）后才不给 No-show 行入口。Job 仍是
+  // grabbed（刚判 No-show、尚未重新放出）时，没有别人抢这单，原 Worker
+  // 照旧看到「查看我的工单」（No-show 申诉入口 #2671 在 Assignment 页），
+  // 不能落进「已被抢走」。
+  it("worker-1 的本单 Assignment 已判 No-show、Job 仍是 grabbed：myAssignmentId 照旧是本单 id", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    const job = await seedOpenJob(repo);
+    const claimed = await repo.claimJob(
+      job.id,
+      "worker-1",
+      new Date("2027-01-10T09:00:00Z"),
+    );
+    if (claimed === undefined) {
+      throw new Error(`claimJob(${job.id}, worker-1) 意外返回 undefined`);
+    }
+    // 照 No-show 规则（no-show-rule.ts）的写法只改 Assignment，Job 保持
+    // grabbed（transitionAssignmentAndJobWithEntries 的目标状态不允许 grabbed）。
+    const moved = await repo.transitionAssignment(
+      {
+        ...claimed,
+        status: "withdrawn",
+        noShowAt: new Date("2027-01-10T10:00:00Z"),
+      },
+      preconditionOf("grabbed", claimed),
+    );
+    if (moved === undefined) {
+      throw new Error("把 Assignment 改成 withdrawn + noShowAt 的条件更新意外失败");
+    }
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await detail.loader(
+      detailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { myAssignmentId: string | null };
+
+    expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+    expect(result.myAssignmentId).toBe(claimed.id);
   });
 
   // #707：上面 #510 的防泄露回归只测「未 Grab」。本单 Worker 抢下之后
@@ -2170,6 +2252,159 @@ describe("/worker/jobs/:jobId action：抢单", () => {
     expect(await workerRouteState.repo!.listLedgerEntries()).toEqual(
       ledgerBefore,
     );
+  });
+
+  // #2659：本 Job 上被判过 No-show 的 Worker 再抢（重新放出后 Job 回
+  // open）被拦。No-show 行照 Core 用例的存储直写（claimJob → withdrawn +
+  // noShowAt → Job 回 open，不依赖 reopenAfterNoShow 命令），锁定
+  // 「Core 抛 noShowOnThisJob → action 转 409 回页面」的接线。
+  it("本 Job 已判 No-show 的 Worker 抢单被拦（#2659）：页面请求与 .data 请求都返回 409 和 grabRejected: noShowOnThisJob，Job 仍 open、无新 Assignment", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    const job = await seedOpenJob(repo);
+    const claimed = await repo.claimJob(
+      job.id,
+      "worker-1",
+      new Date("2027-01-10T09:00:00Z"),
+    );
+    if (claimed === undefined) {
+      throw new Error(`claimJob(${job.id}, worker-1) 意外返回 undefined`);
+    }
+    const noShowAt = new Date("2027-01-10T10:00:00Z");
+    const moved = await repo.transitionAssignmentAndJobWithEntries(
+      { ...claimed, status: "withdrawn", noShowAt },
+      preconditionOf("grabbed", claimed),
+      "open",
+      [],
+    );
+    if (moved === undefined) {
+      throw new Error("把 Job 拨回 open 的条件更新意外失败");
+    }
+    expect((await repo.getJob(job.id))?.status).toBe("open");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    for (const args of [
+      actionArgs(job.id, { Cookie: cookie }, { form: GRAB_FORM }),
+      actionDataArgs(job.id, cookie, GRAB_FORM),
+    ]) {
+      const result = (await detail.action(args)) as {
+        data: { grabRejected: string };
+        init: ResponseInit;
+      };
+      expect(result.init.status).toBe(409);
+      expect(result.data.grabRejected).toBe("noShowOnThisJob");
+    }
+    // 拦下时 Job 保持 open、只有原来那条 No-show 行（没有新 Assignment）。
+    const jobs = await repo.listJobs();
+    expect(jobs.find((row) => row.id === job.id)?.status).toBe("open");
+    const assignments = await repo.listAssignments();
+    expect(assignments).toHaveLength(1);
+    expect(assignments[0]?.noShowAt?.getTime()).toBe(noShowAt.getTime());
+    expect(assignments[0]?.abandonedAt).toBeUndefined();
+  });
+
+  // #2659：409 回页面后提示框显示 noShowOnThisJob 的文案（中英文）。
+  // loaderData 走真实 loader，actionData 注入 409 形态（写法照
+  // worker.credentials.test.ts 的 renderPage）；Alert 按元素断言
+  //（alertTexts），不在整段 HTML 里搜词。
+  describe("noShowOnThisJob 提示框文案（#2659）", () => {
+    /**
+     * 造「本 Job 已判 No-show、Job 重新放出」的状态（照上一条用例的
+     * 存储直写），跑一遍真实 loader 并返回路由模块、Job id 与 loaderData。
+     * lang 传了就带该语言的 lang cookie（会话 cookie 保留在前，写法照
+     * 上面 Credential 名称的用例）。
+     */
+    async function loadRejectedPageData(lang?: "zh-CN"): Promise<{
+      detail: Awaited<ReturnType<typeof loadRoutes>>["detail"];
+      jobId: string;
+      data: unknown;
+    }> {
+      const { detail, commitLogin } = await loadRoutes();
+      const repo = workerRouteState.repo!;
+      await seedWorkerRouteUsers(repo);
+      const job = await seedOpenJob(repo);
+      const claimed = await repo.claimJob(
+        job.id,
+        "worker-1",
+        new Date("2027-01-10T09:00:00Z"),
+      );
+      if (claimed === undefined) {
+        throw new Error(`claimJob(${job.id}, worker-1) 意外返回 undefined`);
+      }
+      const moved = await repo.transitionAssignmentAndJobWithEntries(
+        {
+          ...claimed,
+          status: "withdrawn",
+          noShowAt: new Date("2027-01-10T10:00:00Z"),
+        },
+        preconditionOf("grabbed", claimed),
+        "open",
+        [],
+      );
+      if (moved === undefined) {
+        throw new Error("把 Job 拨回 open 的条件更新意外失败");
+      }
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+      const langCookie =
+        lang === undefined
+          ? undefined
+          : await (await import("../i18n/lang.server")).serializeLangCookie(
+              lang,
+            );
+      const data = await detail.loader(
+        detailLoaderArgs(job.id, {
+          Cookie:
+            langCookie === undefined
+              ? cookie
+              : `${cookie}; ${langCookie}`,
+        }),
+      );
+      return { detail, jobId: job.id, data };
+    }
+
+    function renderWithActionData(
+      detail: Awaited<ReturnType<typeof loadRoutes>>["detail"],
+      jobId: string,
+      data: unknown,
+    ): string {
+      const Stub = createRoutesStub([
+        { id: "page", path: "/worker/jobs/:jobId", Component: detail.default },
+      ]);
+      return renderToStaticMarkup(
+        createElement(Stub, {
+          initialEntries: [`/worker/jobs/${jobId}`],
+          hydrationData: {
+            loaderData: { page: data },
+            actionData: { page: { grabRejected: "noShowOnThisJob" } },
+          },
+        }),
+      );
+    }
+
+    it("en：提示框显示 noShowOnThisJob 的英文文案", async () => {
+      const { detail, jobId, data } = await loadRejectedPageData();
+
+      const html = renderWithActionData(detail, jobId, data);
+
+      const alerts = alertTexts(html);
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0]?.body).toBe(
+        "You were marked a No-show on this job and can't grab it again.",
+      );
+    });
+
+    it("zh-CN：提示框显示 noShowOnThisJob 的中文文案（No-show 保留英文）", async () => {
+      const { detail, jobId, data } = await loadRejectedPageData("zh-CN");
+
+      const html = renderWithActionData(detail, jobId, data);
+
+      const alerts = alertTexts(html);
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0]?.body).toBe(
+        "你在这张工单上已被判定 No-show（未到场），不能再抢这单。",
+      );
+    });
   });
 
   // #855：缺失或非法的 expectedPrice 返回 400（不回显输入），Job 仍
