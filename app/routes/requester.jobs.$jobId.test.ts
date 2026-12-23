@@ -38,6 +38,7 @@ import type { Translator } from "../core/ports";
 import { RatingAlreadyExistsError } from "../core/ports";
 import { preconditionOf } from "../core/marketplace/shared";
 import { noShowAutoCancelAt } from "../core/no-show-auto-cancel";
+import { noShowAutoCancelRule } from "../core/no-show-auto-cancel-rule";
 import { noShowRule } from "../core/no-show-rule";
 import { VariationRejectedError } from "../core/variation-rejected";
 import { checkInOpensAt } from "../core/check-in-rejected";
@@ -925,6 +926,63 @@ describe("/requester/jobs/:jobId loader：聊天入口（#1529）", () => {
     expect(data.status).toBe("grabbed");
     expect(data.chatHref).toBe(`/assignments/${assignment.id}/chat`);
     expect(data.chatHref).not.toBe(`/assignments/${abandoned.id}/chat`);
+  });
+
+  // #2685：入口在 No-show / Job 已取消时改成「查看聊天记录」，grabbed 和
+  // accepted 仍是「聊天」（accepted 的聊天页本身只读，但入口文案不变）。
+  it("loader：No-show 或 Job 已取消时 chatHistoryOnly=true，grabbed / accepted 为 false（#2685）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    type ChatEntry = {
+      status: string;
+      chatHref: string | null;
+      chatHistoryOnly: boolean;
+    };
+    const load = async (jobId: string) =>
+      (await requesterJobDetail.loader(
+        getDetailLoaderArgs(jobId, { Cookie: cookie }),
+      )) as ChatEntry;
+
+    // accepted：聊天页只读，但入口文案仍是「聊天」。先造：同一 Worker
+    // 手上有 grabbed 单时再 Grab 会撞时间窗。
+    const { job: acceptedJob } = await seedAcceptedJob(marketplace);
+    const accepted = await load(acceptedJob.id);
+    expect(accepted.status).toBe("accepted");
+    expect(accepted.chatHref).not.toBeNull();
+    expect(accepted.chatHistoryOnly).toBe(false);
+
+    // No-show：条件更新把 grabbed 推到 withdrawn + noShowAt（同 seedNoShow）。
+    const noShowJob = await seedOpenJob(workerRouteState.repo!);
+    const noShowGrab = await marketplace.grab("worker-1", noShowJob.id);
+    await workerRouteState.repo!.transitionAssignment(
+      {
+        ...noShowGrab,
+        status: "withdrawn",
+        noShowAt: new Date("2027-01-11T20:30:00Z"),
+      },
+      preconditionOf("grabbed", noShowGrab),
+    );
+    const noShow = await load(noShowJob.id);
+    expect(noShow.chatHref).toBe(`/assignments/${noShowGrab.id}/chat`);
+    expect(noShow.chatHistoryOnly).toBe(true);
+
+    // Job 已取消：Grab 后走真实取消流程；取消后入口仍在。
+    const cancelledJob = await seedOpenJob(workerRouteState.repo!);
+    const cancelledGrab = await marketplace.grab("worker-1", cancelledJob.id);
+    await marketplace.cancelJob("requester-1", cancelledJob.id);
+    const cancelled = await load(cancelledJob.id);
+    expect(cancelled.status).toBe("cancelled");
+    expect(cancelled.chatHref).toBe(`/assignments/${cancelledGrab.id}/chat`);
+    expect(cancelled.chatHistoryOnly).toBe(true);
+
+    // grabbed：还没只读。
+    const grabbedJob = await seedOpenJob(workerRouteState.repo!);
+    await marketplace.grab("worker-1", grabbedJob.id);
+    const grabbed = await load(grabbedJob.id);
+    expect(grabbed.status).toBe("grabbed");
+    expect(grabbed.chatHistoryOnly).toBe(false);
+
   });
 });
 
@@ -5509,6 +5567,164 @@ describe("/requester/jobs/:jobId：No-show 后取消（#2602）", () => {
     expect(stale.init.status).toBe(409);
     expect(stale.data).toEqual({ conflict: true, intent: "cancelStale" });
     expect(await jobLedger(job.id)).toHaveLength(ledgerCountBefore);
+  });
+});
+
+describe("/requester/jobs/:jobId：No-show 取消后的说明（#2684）", () => {
+  it("自动取消后：loader 下发 noShowCancelledAtText（判定时间）、noShow 变 null、canReopen false，数据不含工人手机号与名字", async () => {
+    const { requesterJobDetail, job, grabbed, cookie } =
+      await noShowJudgedJob();
+    // seed 里 worker-1 没有名字：给它一个，下面才能断言名字不外泄。
+    const workerName = "Tama Ngata";
+    await workerRouteState.repo!.updateUserDisplayName("worker-1", workerName);
+    // 跑一轮自动取消（#2553）：时刻取 noShowAutoCancelAt（判定后 2 小时
+    // 与窗口结束取较早者——本单窗口 22:00Z 结束，取 22:00Z）。
+    const judged = await workerRouteState.repo!.getAssignment(grabbed.id);
+    const jobRow = (await workerRouteState.repo!.getJob(job.id))!;
+    await noShowAutoCancelRule({ repo: workerRouteState.repo! })(
+      noShowAutoCancelAt(judged!.noShowAt!, jobRow),
+    );
+    expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe(
+      "cancelled",
+    );
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      noShow: unknown;
+      noShowCancelledAtText: string | null;
+      canReopen: boolean;
+      workerAvatarSrc: string | null;
+    };
+    const serialized = JSON.stringify(data);
+
+    // 卡片只剩判定时间：noShow（时限、金额、按钮的数据）变 null，放出
+    // 门禁也关闭（Job 已取消，没有放出可言）。
+    expect(data.noShow).toBeNull();
+    expect(data.canReopen).toBe(false);
+    expect(data.noShowCancelledAtText).toBe(
+      formatDateTime(judged!.noShowAt!, "en"),
+    );
+    // 头像在 withdrawn 时不可见（#2510 同口径）。
+    expect(data.workerAvatarSrc).toBeNull();
+    // 隐私（#2510 同口径）：序列化后的 loader 数据不含工人手机号、名字
+    // 与 id，页面无从显示工人身份。
+    expect(serialized).not.toContain("+64210000002");
+    expect(serialized).not.toContain(workerName);
+    expect(serialized).not.toContain("worker-1");
+  });
+
+  it("手动取消后：同样下发 noShowCancelledAtText，noShow 变 null、canReopen false", async () => {
+    const { requesterJobDetail, job, grabbed, cookie } =
+      await noShowJudgedJob();
+    const judged = await workerRouteState.repo!.getAssignment(grabbed.id);
+    const cancelled = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "cancel", cancelPhase: "withdrawn" },
+        { Cookie: cookie },
+      ),
+    )) as Response;
+    expect(cancelled.status).toBe(302);
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      status: string;
+      noShow: unknown;
+      noShowCancelledAtText: string | null;
+      canReopen: boolean;
+    };
+
+    expect(data.status).toBe("cancelled");
+    expect(data.noShow).toBeNull();
+    expect(data.canReopen).toBe(false);
+    expect(data.noShowCancelledAtText).toBe(
+      formatDateTime(judged!.noShowAt!, "en"),
+    );
+  });
+
+  it("工人免责退出（没有 No-show）后取消：noShowCancelledAtText 是 null", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    // 免责退出的前提：时间窗内带定位签到，最后一条 Variation 被拒（写法
+    // 同上面的 #1065 / #963 用例）。
+    workerRouteState.clock!.advance(36.25 * 3600_000);
+    await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [withCapture(new Uint8Array([1]))],
+      location: {
+        lat: -36.8485,
+        lng: 174.7633,
+        accuracyM: 25,
+        capturedAt: workerRouteState.clock!.now(),
+      },
+    });
+    await marketplace.proposeVariation("worker-1", grabbed.id, {
+      amount: 2500,
+      note: { text: "Stairs", lang: "en" },
+    });
+    await marketplace.rejectVariation("requester-1", grabbed.id);
+    await marketplace.withdrawAfterRejectedVariation("worker-1", grabbed.id);
+
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      status: string;
+      noShowCancelledAtText: string | null;
+    };
+
+    // 工人主动退出：Assignment 是 withdrawn 但没有 noShowAt，不显示
+    // No-show 说明。
+    expect(data.status).toBe("cancelled");
+    expect(data.noShowCancelledAtText).toBeNull();
+  });
+
+  it("Grab 后普通取消（Assignment 还是 grabbed）：noShowCancelledAtText 是 null", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    await marketplace.grab("worker-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const cancelled = (await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "cancel" }, { Cookie: cookie }),
+    )) as Response;
+    expect(cancelled.status).toBe(302);
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      status: string;
+      noShowCancelledAtText: string | null;
+    };
+
+    expect(data.status).toBe("cancelled");
+    expect(data.noShowCancelledAtText).toBeNull();
+  });
+
+  it("No-show 后重新放出（Job 回 open）：那条 No-show 记录仍是当前 Assignment，noShowCancelledAtText 仍是 null", async () => {
+    const { requesterJobDetail, job, grabbed, cookie } =
+      await noShowJudgedJob();
+    const redirect = (await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "reopen" }, { Cookie: cookie }),
+    )) as Response;
+    expect(redirect.status).toBe(302);
+    // 放出后还没有新 Grab：withdrawn + noShowAt 那条记录仍是当前
+    // Assignment，条件只看 Assignment 就会误显示「已取消」说明。
+    const kept = await workerRouteState.repo!.getAssignment(grabbed.id);
+    expect(kept?.status).toBe("withdrawn");
+    expect(kept?.noShowAt).toBeDefined();
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      status: string;
+      noShowCancelledAtText: string | null;
+    };
+
+    // 限定 cancelled（#2660：放出后卡片消失）。
+    expect(data.status).toBe("open");
+    expect(data.noShowCancelledAtText).toBeNull();
   });
 });
 
