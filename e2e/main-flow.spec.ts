@@ -9622,8 +9622,7 @@ test.describe.serial("主链路", () => {
     expect(moved.rowCount).toBe(2);
     const genericConflictEn =
       "This assignment can no longer accept this. Please refresh the page.";
-    const pastDeadlineEn =
-      "The Check-in deadline has passed. This job has been marked as a No-show.";
+    const pastDeadlineEn = "The Check-in deadline has passed.";
 
     // 1. 已过截止、规则还没跑：按钮仍可点，提交得 409，显示固定提示
     //    （#2550），不显示通用冲突文案。
@@ -9648,6 +9647,9 @@ test.describe.serial("主链路", () => {
     expect((await rejected).status()).toBe(409);
     await expect(page.getByRole("alert")).toHaveText(pastDeadlineEn);
     await expect(page.getByText(genericConflictEn)).toHaveCount(0);
+    // 被拒后签到表单收起（#2663）：提示出现之后 Check-in 按钮消失。
+    await expect(checkInButton).toHaveCount(0);
+    await expect(page.locator('input[name="photo"]')).toHaveCount(0);
     const afterFirst = await repo.getAssignment(lateAssignment.id);
     expect(afterFirst?.status).toBe("grabbed");
     expect(afterFirst?.checkedInAt).toBeUndefined();
@@ -9675,9 +9677,8 @@ test.describe.serial("主链路", () => {
     );
     await checkInButtonZh.click();
     expect((await rejectedZh).status()).toBe(409);
-    await expect(page.getByRole("alert")).toHaveText(
-      "已超过签到截止时间，本单已判定 No-show",
-    );
+    await expect(page.getByRole("alert")).toHaveText("签到截止时间已过");
+    await expect(checkInButtonZh).toHaveCount(0);
     await expect(
       page.getByText("当前状态不能再进行这个操作，请刷新页面。"),
     ).toHaveCount(0);
@@ -9724,9 +9725,10 @@ test.describe.serial("主链路", () => {
     expect(afterSecond?.checkedInAt).toBeUndefined();
     expect(afterSecond?.beforePhotoRefs).toBeUndefined();
     expect(afterSecond?.checkInLocation).toBeUndefined();
-    // 刷新后签到表单消失，状态徽标是 Withdrawn。
+    // 刷新后签到表单消失，状态徽标是 No-show（#2663，同「我的任务」列表），
+    // 不再是 Withdrawn。
     await page.reload();
-    await expect(page.locator("h1 span span")).toHaveText("Withdrawn");
+    await expect(page.locator("h1 span span")).toHaveText("No-show");
     // 4. No-show 状态卡（#2550）：标题恰好一个，卡内有判定时间和
     //    「Reliability −40」（扣分取自配置）；先确认卡在，再断言没有
     //    Check-in 按钮。时间线有 No-show 节点、没有放弃节点。
@@ -9744,6 +9746,10 @@ test.describe.serial("主链路", () => {
     const timeline = page.getByRole("list").first();
     await expect(timeline.getByText("No-show", { exact: true })).toBeVisible();
     await expect(timeline.getByText("Abandoned", { exact: true })).toHaveCount(0);
+    // 时间线到 No-show 为止（#2663）：只有「已抢单」和 No-show 两个节点，
+    // 后面没走到的「已签到」等节点不显示。
+    await expect(timeline.getByRole("listitem")).toHaveCount(2);
+    await expect(timeline.getByText("Checked in", { exact: true })).toHaveCount(0);
     // 中文：状态卡标题「已判定 No-show」、「判定时间」，时间线没有「已放弃」。
     await switchLang(page, "zh-CN", `/worker/assignments/${lateAssignment.id}`);
     await expect(
@@ -9753,6 +9759,7 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("Reliability −40", { exact: true })).toBeVisible();
     await expect(page.getByText("已放弃")).toHaveCount(0);
     await expect(page.getByRole("button", { name: "提交签到" })).toHaveCount(0);
+    await expect(page.locator("h1 span span")).toHaveText("No-show");
 
     // 5. 「我的任务」列表的 No-show 徽章（#2551，票面 Browser check）：
     //    Completed 组里这张单的卡片恰好一张，徽章是 "No-show"，不再是
@@ -23508,6 +23515,37 @@ test.describe.serial("主链路", () => {
           .toBeGreaterThan(0);
       }
 
+      // #2662（16a/16）：两张照片按 contain 完整显示、不裁切，外包原图
+      // 链接（仍是原来的 /photos/:ref），点证件照在新标签页打开原图；
+      // 「有效期至」按界面语言本地化，通过表单的日期控件仍是原始值。
+      const expiryYear = new Date().getFullYear() + 3;
+      for (const image of [idPhoto, selfie]) {
+        await expect(image).toHaveClass(/\bobject-contain\b/);
+        await expect(image).not.toHaveClass(/\bobject-cover\b/);
+        await expect(image).toHaveCSS("object-fit", "contain");
+        const link = image.locator("xpath=ancestor::a[1]");
+        await expect(link).toHaveAttribute("href", (await image.getAttribute("src"))!);
+        await expect(link).toHaveAttribute("target", "_blank");
+        await expect(link).toHaveAttribute("rel", "noopener noreferrer");
+        await expect(link).toHaveAttribute("aria-label", "View full size");
+      }
+      const [originalTab] = await Promise.all([
+        operatorContext.waitForEvent("page"),
+        idPhoto.click(),
+      ]);
+      await originalTab.waitForLoadState();
+      expect(new URL(originalTab.url()).pathname).toBe(
+        await idPhoto.getAttribute("src"),
+      );
+      await originalTab.close();
+      await expect(row.getByText(`30 Jun ${expiryYear}`, { exact: true })).toBeVisible();
+      await expect(row.getByText(`${expiryYear}-06-30`, { exact: true })).toHaveCount(0);
+      await expect(row.getByLabel("Expiry date", { exact: true })).toHaveValue(
+        `${expiryYear}-06-30`,
+      );
+      // 还没审核：没有成功提示。
+      await expect(operatorPage.getByRole("status")).toHaveCount(0);
+
       // 不填理由、只填空白点驳回：理由字段报错，记录仍在队列。
       const reason = row.getByLabel("Reason for rejection");
       const reject = row.getByRole("button", { name: "Reject" });
@@ -23531,14 +23569,28 @@ test.describe.serial("主链路", () => {
       await expect(row.getByText("Enter a reason for rejection.")).toBeVisible();
       await expect(reason).toHaveAttribute("aria-invalid", "true");
       await expect(idPhoto).toBeVisible();
+      // 有字段错误（actionData）时不显示成功提示。
+      await expect(operatorPage.getByRole("status")).toHaveCount(0);
 
-      // 填理由驳回：记录离开队列。
+      // 填理由驳回：记录离开队列，回到 ?done=rejected 并显示「已驳回」提示
+      //（#2662）；切到中文后同一地址显示中文提示，未知取值不显示。
       await reason.fill("The ID photo is blurry. Please retake it.");
       await reject.click();
+      await expect(operatorPage).toHaveURL(/\/operator\/identity\?done=rejected$/);
+      await expect(operatorPage.getByRole("status")).toHaveText(
+        "Verification rejected.",
+      );
       await expect(operatorPage.locator("main").getByText(worker.id)).toHaveCount(0);
       await expect(
         operatorPage.getByRole("heading", { level: 1, name: "Identity verification" }),
       ).toBeVisible();
+      await switchLang(operatorPage, "zh-CN", "/operator/identity?done=rejected");
+      await expect(operatorPage.getByRole("status")).toHaveText("已驳回核验。");
+      await operatorPage.goto("/operator/identity?done=x");
+      await expect(
+        operatorPage.getByRole("heading", { level: 1, name: "身份核验" }),
+      ).toBeVisible();
+      await expect(operatorPage.getByRole("status")).toHaveCount(0);
 
       // Worker 收到一条「未通过」的身份核验通知。
       await workerPage.goto("/worker/notifications");
@@ -23648,6 +23700,7 @@ test.describe.serial("主链路", () => {
         approve.click(),
       ]);
       expect(emptyResponse.status()).toBe(400);
+      await expect(operatorPage.getByRole("status")).toHaveCount(0);
       await expect(row.getByText("Enter a valid expiry date.")).toBeVisible();
       await expect(row.getByText("Enter the legal name on the ID.")).toBeVisible();
       await expect(row.getByText("Enter the ID number.")).toBeVisible();
@@ -23661,6 +23714,11 @@ test.describe.serial("主链路", () => {
       await name.fill(legalName);
       await number.fill(idNumber);
       await approve.click();
+      // #2662：回到 ?done=approved，顶部显示「已通过」提示。
+      await expect(operatorPage).toHaveURL(/\/operator\/identity\?done=approved$/);
+      await expect(operatorPage.getByRole("status")).toHaveText(
+        "Verification approved.",
+      );
       await expect(operatorPage.locator("main").getByText(worker.id)).toHaveCount(0);
       await expect(
         operatorPage.getByRole("heading", { level: 1, name: "Identity verification" }),
