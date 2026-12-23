@@ -28,6 +28,13 @@ function renderSortSelect(props: {
   return renderToStaticMarkup(<Stub initialEntries={["/worker/jobs"]} />);
 }
 
+/** 包住 select 的 label 元素里、select 之前的可见文字（去标签）。 */
+function visibleLabelTexts(html: string): string[] {
+  return [...html.matchAll(/<label\b[^>]*>([\s\S]*?)<select\b/g)].map(
+    ([, before]) => before.replace(/<[^>]+>/g, "").trim(),
+  );
+}
+
 describe("JobsSortSelect", () => {
   it("默认：select 选中 start、可访问名 Sort，表单 GET 到本页，无 hidden view", () => {
     const html = renderSortSelect({ lang: "en", sort: "start", view: "list" });
@@ -38,6 +45,8 @@ describe("JobsSortSelect", () => {
     expect(selects).toHaveLength(1);
     expect(selects[0]).toContain('name="sort"');
     expect(selects[0]).toContain('aria-label="Sort"');
+    // 可见标签：label 元素里的文字「Sort」紧挨着包住 select。
+    expect(visibleLabelTexts(html)).toEqual(["Sort"]);
     expect(selects[0]).toContain('<option value="start" selected');
     expect(selects[0]).not.toContain('<option value="distance" selected');
     expect(selects[0]).toContain(">Start time</option>");
@@ -90,6 +99,7 @@ describe("JobsSortSelect", () => {
     const html = renderSortSelect({ lang: "zh-CN", sort: "start", view: "list" });
 
     expect(html).toContain('aria-label="排序"');
+    expect(visibleLabelTexts(html)).toEqual(["排序"]);
     expect(html).toContain(">开始时间</option>");
     expect(html).toContain(">距离</option>");
     // 防 iOS 聚焦放大与 44px 触控区（写法同 LanguageSwitcher，#2423）。

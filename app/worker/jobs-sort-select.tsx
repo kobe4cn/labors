@@ -27,24 +27,32 @@ export function JobsSortSelect({
 }) {
   return (
     <Form method="get" className="flex items-center gap-2">
-      <select
-        key={sort}
-        name="sort"
-        defaultValue={sort}
-        aria-label={t(lang, "worker.jobs.sort.compactLabel")}
-        onChange={(e) => {
-          if (e.currentTarget.value !== sort) {
-            e.currentTarget.form?.requestSubmit();
-          }
-        }}
-        className="min-h-11 cursor-pointer rounded-control border border-input bg-card px-3 text-base sm:text-sm text-foreground"
-      >
-        {SORT_OPTIONS.map((option) => (
-          <option key={option} value={option}>
-            {t(lang, `worker.jobs.sort.option.${option}`)}
-          </option>
-        ))}
-      </select>
+      {/* 可见标签「排序」/「Sort」（票面要求下拉前有标签，选项用精简文案
+          才读得通）；select 另带同名 aria-label，可访问名不依赖 label 的
+          包裹关系。 */}
+      <label className="flex items-center gap-2">
+        <span className="text-sm text-muted-foreground">
+          {t(lang, "worker.jobs.sort.compactLabel")}
+        </span>
+        <select
+          key={sort}
+          name="sort"
+          defaultValue={sort}
+          aria-label={t(lang, "worker.jobs.sort.compactLabel")}
+          onChange={(e) => {
+            if (e.currentTarget.value !== sort) {
+              e.currentTarget.form?.requestSubmit();
+            }
+          }}
+          className="min-h-11 cursor-pointer rounded-control border border-input bg-card px-3 text-base sm:text-sm text-foreground"
+        >
+          {SORT_OPTIONS.map((option) => (
+            <option key={option} value={option}>
+              {t(lang, `worker.jobs.sort.option.${option}`)}
+            </option>
+          ))}
+        </select>
+      </label>
       {/* view 只在非默认时进表单；sort 恒有值（select 本身就是表单字段）。
           放在 select 之后：原生 GET 提交按 DOM 字段序拼 URL，这样两条
           路径（onChange 的 requestSubmit、无 JS 的按钮提交）产出的参数
