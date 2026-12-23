@@ -354,22 +354,20 @@ test("误判裁定场景：Operator 裁定误判成立后 Worker 的 Reliability
   expect(await disputeCount(assignment.id)).toBe(1);
 
   // 2. Requester 取消（No-show 分支：Job 价格与 Service Fee 全额退）并
-  //    推进一次退款派发。本单到 Requester 的账本分录恰是两笔退款——
-  //    裁定前后逐条比对的基准。
+  //    推进一次退款派发。本单到 Requester 的账本分录恰是两笔退款；
+  //    本单全部分录（含 id、at）是裁定前后逐条比对的基准——只看到
+  //    Requester 的分录会漏掉从 Requester 转出的追回分录。
   const cancelled = await marketplace().cancelJob(requester.id, job.id);
   expect(cancelled.status).toBe("cancelled");
   await advanceRefunds();
-  const refundEntries = async () =>
-    (
-      await repo.listLedgerEntries()
-    )
-      .filter(
-        (entry) =>
-          entry.jobId === job.id && entry.to === `REQUESTER:${requester.id}`,
-      )
-      .map(({ from, amount, memo }) => ({ from, amount, memo }));
-  const entriesBeforeRuling = await refundEntries();
-  expect(entriesBeforeRuling).toEqual([
+  const jobEntries = async () =>
+    (await repo.listLedgerEntries()).filter((entry) => entry.jobId === job.id);
+  const entriesBeforeRuling = await jobEntries();
+  expect(
+    entriesBeforeRuling
+      .filter((entry) => entry.to === `REQUESTER:${requester.id}`)
+      .map(({ from, amount, memo }) => ({ from, amount, memo })),
+  ).toEqual([
     { from: `SECURED:${job.id}`, amount: 12000, memo: "Refund Secured Amount" },
     { from: "FEE", amount: 630, memo: "Refund Service Fee" },
   ]);
@@ -472,13 +470,13 @@ test("误判裁定场景：Operator 裁定误判成立后 Worker 的 Reliability
       reliabilityCard.getByText("No deductions yet.", { exact: true }),
     ).toBeVisible();
 
-    // 7. 裁定后 Requester 详情页刷新：两行金额不变，本单到 Requester 的
-    //    账本分录与裁定前逐条相同——误判裁定不动钱、不追回退款。
+    // 7. 裁定后 Requester 详情页刷新：两行金额不变，本单全部账本分录
+    //    与裁定前逐条相同（条数相同）——误判裁定不动钱、不追回退款。
     await requesterPage.reload();
     await expect(refundedHeading).toHaveCount(1);
     await expect(jobPriceRow).toContainText(nzd(12000));
     await expect(serviceFeeRow).toContainText(nzd(630));
-    expect(await refundEntries()).toEqual(entriesBeforeRuling);
+    expect(await jobEntries()).toEqual(entriesBeforeRuling);
   } finally {
     await requesterContext.close();
     await workerContext.close();
