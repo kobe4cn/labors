@@ -2,7 +2,9 @@
 // 302 到 /login；非当事人（worker-2）页面与 .data 请求都 403；当事人
 // （Requester / Worker）能收发（发送成功 302 回本页，双方都能在列表看到
 // 两条）；Operator finance / general（未设权限）都能看（canSend=false）
-// 但 POST 403；accepted 后 canSend=false、只读提示、POST 409；跨站 POST
+// 但 POST 403；accepted 后 canSend=false、只读提示、POST 409；No-show
+// 误判成立（#2731）后提示换成「工人已不在这张单上」，裁定维持或未裁定
+// 仍是 No-show 文案，两种裁定下发送都仍 409；跨站 POST
 // 403 且不写库；正文空 / 只有空白 / 超长 / 非字符串（File、缺字段）400
 // 且不写库；正文含 <script> 时渲染结果是转义后的文本（React 默认转义，
 // 不用 dangerouslySetInnerHTML）；返回详情的链接（#1528）按角色下发，
@@ -27,6 +29,7 @@ import {
   buttonTagsByName,
   formTags,
   linkHrefsByName,
+  unescapeEntities,
 } from "../test/markup";
 import {
   catchThrown,
@@ -520,6 +523,22 @@ describe("/assignments/:assignmentId/chat：No-show 或 Job 已取消后只读�
     return assignment.id;
   }
 
+  /** #2731：对已判 No-show 的单走真实的申诉 / 裁定门面（mock 的
+   * getServerDisputes 与 marketplace 共用同一个 Dispute store），把裁定
+   * 写成 noShowOverturned（误判成立）或 noShowUpheld（维持）。 */
+  async function seedNoShowAppealVerdict(
+    assignmentId: string,
+    verdict: "noShowOverturned" | "noShowUpheld",
+  ): Promise<void> {
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    const disputes = getServerDisputes();
+    await disputes.openNoShowAppeal("worker-1", assignmentId, {
+      text: "I did check in, the app showed an error.",
+      lang: "en",
+    });
+    await disputes.resolveNoShowAppeal("operator-1", assignmentId, verdict);
+  }
+
   it.each([
     { label: "No-show", seed: seedNoShowAssignment, reason: "noShow" },
     { label: "Job 已取消", seed: seedCancelledAssignment, reason: "jobCancelled" },
@@ -559,10 +578,13 @@ describe("/assignments/:assignmentId/chat：No-show 或 Job 已取消后只读�
         canSend: boolean;
         readOnly: boolean;
         readOnlyReason: string;
+        noShowOverturned: boolean;
         messages: Array<{ text: string }>;
       };
       expect(view.readOnly).toBe(true);
       expect(view.readOnlyReason).toBe(reason);
+      // 没有申诉记录（未裁定）：误判成立标记为 false（#2731）。
+      expect(view.noShowOverturned).toBe(false);
       expect(view.canSend).toBe(false);
       expect(view.messages.map((m) => m.text)).toEqual(["hello"]);
     }
@@ -589,6 +611,135 @@ describe("/assignments/:assignmentId/chat：No-show 或 Job 已取消后只读�
     expect(markup).toContain(hint);
     expect(buttonTagsByName(markup, "发送")).toEqual([]);
     expect(formTags(markup)).toEqual([]);
+  });
+
+  it("误判成立（裁定 noShowOverturned）：聊天仍只读、双方发送仍 409，loader 下发误判成立标记", async () => {
+    const { loader, action, commitLogin } = await loadChat();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const assignmentId = await seedNoShowAssignment();
+    await seedNoShowAppealVerdict(assignmentId, "noShowOverturned");
+    const workerCookie = await commitLogin(
+      new Request("http://x/"),
+      "worker-1",
+    );
+    const requesterCookie = await commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+
+    // 发送仍被拒：误判成立不改只读口径（#2685 不变），双方 POST 都 409。
+    const workerPost = await action(
+      chatActionArgs(assignmentId, new URLSearchParams({ body: "还在吗" }), {
+        Cookie: workerCookie,
+      }),
+    );
+    const requesterPost = await action(
+      chatActionArgs(assignmentId, new URLSearchParams({ body: "hello" }), {
+        Cookie: requesterCookie,
+      }),
+    );
+    expect((workerPost as { init: ResponseInit }).init.status).toBe(409);
+    expect((requesterPost as { init: ResponseInit }).init.status).toBe(409);
+    expect(await messageCount(assignmentId)).toBe(1);
+
+    for (const cookie of [workerCookie, requesterCookie]) {
+      const view = (await loader(
+        chatLoaderArgs(assignmentId, { Cookie: cookie }),
+      )) as {
+        canSend: boolean;
+        readOnly: boolean;
+        readOnlyReason: string;
+        noShowOverturned: boolean;
+      };
+      expect(view.readOnly).toBe(true);
+      expect(view.readOnlyReason).toBe("noShow");
+      expect(view.noShowOverturned).toBe(true);
+      expect(view.canSend).toBe(false);
+    }
+  });
+
+  it("裁定维持（noShowUpheld）：仍是 No-show 只读，误判成立标记为 false", async () => {
+    const { loader, commitLogin } = await loadChat();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const assignmentId = await seedNoShowAssignment();
+    await seedNoShowAppealVerdict(assignmentId, "noShowUpheld");
+    const workerCookie = await commitLogin(
+      new Request("http://x/"),
+      "worker-1",
+    );
+
+    const view = (await loader(
+      chatLoaderArgs(assignmentId, { Cookie: workerCookie }),
+    )) as {
+      canSend: boolean;
+      readOnly: boolean;
+      readOnlyReason: string;
+      noShowOverturned: boolean;
+    };
+    expect(view.readOnly).toBe(true);
+    expect(view.readOnlyReason).toBe("noShow");
+    expect(view.noShowOverturned).toBe(false);
+    expect(view.canSend).toBe(false);
+  });
+
+  it("误判成立（zh-CN）：提示是「工人已不在这张单上，聊天只读。」（按元素断言），不渲染发送表单", async () => {
+    const { Page } = await loadChat();
+
+    const markup = renderChatPage(Page, {
+      lang: "zh-CN",
+      role: "worker",
+      canSend: false,
+      readOnly: true,
+      readOnlyReason: "noShow",
+      noShowOverturned: true,
+      messages: [{ id: "m-1", text: "判定前的消息", mine: false }],
+    });
+
+    // 历史消息先断言存在，否定断言才不是空过。
+    expect(markup).toContain("判定前的消息");
+    expect(readOnlyHintTexts(markup)).toEqual([
+      "工人已不在这张单上，聊天只读。",
+    ]);
+    expect(buttonTagsByName(markup, "发送")).toEqual([]);
+    expect(formTags(markup)).toEqual([]);
+  });
+
+  it("误判成立（en）：提示是新的英文文案（按元素断言）", async () => {
+    const { Page } = await loadChat();
+
+    const markup = renderChatPage(Page, {
+      lang: "en",
+      role: "worker",
+      canSend: false,
+      readOnly: true,
+      readOnlyReason: "noShow",
+      noShowOverturned: true,
+      messages: [{ id: "m-1", text: "pre-verdict message", mine: false }],
+    });
+
+    expect(markup).toContain("pre-verdict message");
+    expect(readOnlyHintTexts(markup)).toEqual([
+      "The worker is no longer on this assignment. The chat is read-only.",
+    ]);
+    expect(formTags(markup)).toEqual([]);
+  });
+
+  it("裁定维持：仍是原来的 No-show 文案（按元素断言）", async () => {
+    const { Page } = await loadChat();
+
+    const markup = renderChatPage(Page, {
+      lang: "zh-CN",
+      role: "worker",
+      canSend: false,
+      readOnly: true,
+      readOnlyReason: "noShow",
+      noShowOverturned: false,
+      messages: [{ id: "m-1", text: "判定前的消息", mine: false }],
+    });
+
+    expect(readOnlyHintTexts(markup)).toEqual([
+      "这张工单已被判定 No-show，聊天只读。",
+    ]);
   });
 
   it("canSend=true（positive control）：渲染发送表单，上述否定断言能红", async () => {
@@ -1265,6 +1416,17 @@ describe("/assignments/:assignmentId/chat action：门禁与输入校验", () =>
   });
 });
 
+/** 只读提示段落的文字（#2731：按元素取，不在整段 HTML 里搜文案，#1101）。
+ * 提示是 loader 选好键后的纯文本 <p class="text-sm text-muted-foreground">，
+ * 没有子标记；找不到是空数组（调用方断言整个数组，恰好一条才算过）。 */
+function readOnlyHintTexts(markup: string): string[] {
+  return [
+    ...markup.matchAll(
+      /<p class="text-sm text-muted-foreground">([\s\S]*?)<\/p>/g,
+    ),
+  ].map((match) => unescapeEntities(match[1]!.replace(/<[^>]+>/g, "")));
+}
+
 /** createRoutesStub 的 hydrationData 直接注入 loaderData 锁住渲染路径
  * （写法同 worker.assignments.$assignmentId.test.ts 的 renderPage）。 */
 function renderChatPage(
@@ -1280,6 +1442,9 @@ function renderChatPage(
     /** #2685 只读原因：loader 由 chatReadOnlyReason 推出，readOnly=true
      * 时非 null。缺省 null（canSend=true 的用例不用写）。 */
     readOnlyReason?: "accepted" | "noShow" | "jobCancelled" | null;
+    /** #2731 No-show 误判是否成立：只在 reason 为 noShow 时可能为 true。
+     * 缺省 false（维持 / 未裁定、其余原因）。 */
+    noShowOverturned?: boolean;
     messages: Array<{
       id: string;
       text: string;
@@ -1311,6 +1476,7 @@ function renderChatPage(
             canSend: hydration.canSend,
             readOnly: hydration.readOnly,
             readOnlyReason: hydration.readOnlyReason ?? null,
+            noShowOverturned: hydration.noShowOverturned ?? false,
             backHref: hydration.backHref ?? null,
             messages: hydration.messages.map((m) => ({
               id: m.id,

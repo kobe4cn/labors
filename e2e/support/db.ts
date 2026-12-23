@@ -19,6 +19,7 @@ import { createDisputes } from "../../app/core/dispute";
 import { createWarrantyClaims } from "../../app/core/warranty-claim";
 import { autoGrabRule } from "../../app/core/auto-grab-rule";
 import { jobExpiryRule } from "../../app/core/job-expiry";
+import { noShowRule } from "../../app/core/no-show-rule";
 import { refundDispatchRule } from "../../app/core/refund-dispatch";
 import type { PaymentGateway, PhotoStore } from "../../app/core/ports";
 import { createStripeGateway } from "../../app/payments/stripe-gateway.server";
@@ -231,6 +232,33 @@ export async function advanceAutoGrab(): Promise<void> {
     photos: e2ePhotoStore(),
     sms,
     dueRules: [autoGrabRule({ repo, notifier, settle: () => m })],
+  });
+  await m.advanceToNow();
+}
+
+/**
+ * 推进一步 No-show 判定（#2562，接法照 advanceAutoGrab）：e2e 的 Web 进程
+ * 不推进（run.ts），判定只能靠测试进程调这里。到期规则照生产组装
+ *（app/core/marketplace.server.ts）只注入 noShowRule 一条；notifier 照
+ * 上面 marketplaceWithInbox 用 SmsNotifier 包 PostgresNotifier——
+ * assignmentNoShow / assignmentNoShowWorker 站内通知写进同一个库，Worker
+ * 与 Requester 的通知页才看得到（直接调 noShowRule 用 FakeNotifier 的
+ * 现有 spec，通知页是空的）；短信出口是 FakeSmsSender。时钟只用真实墙
+ * 钟（system_state 是共享的：注入未来时间会让之后的推进抛 clock moved
+ * backwards），同一毫秒内的第二次调用直接返回、不执行规则。判定扫的是
+ * 整个 e2e 库：前面用例留下的过期未签到 Assignment 也会在这一轮被判掉。
+ */
+export async function advanceNoShow(): Promise<void> {
+  const { clock, sms, notifier } = inboxNotifier();
+  let m: ReturnType<typeof createMarketplace>;
+  m = createMarketplace({
+    clock,
+    repo,
+    payments: new FakePaymentGateway(),
+    notifier,
+    photos: e2ePhotoStore(),
+    sms,
+    dueRules: [noShowRule({ repo, notifier })],
   });
   await m.advanceToNow();
 }

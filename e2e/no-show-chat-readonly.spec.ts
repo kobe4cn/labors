@@ -18,8 +18,9 @@ import { expect, test, type Browser, type BrowserContext, type Locator, type Pag
 import { FakeNotifier } from "../app/core/fakes";
 import { noShowRule } from "../app/core/no-show-rule";
 import type { Job } from "../app/core/ports";
+import { PostgresDisputeStore } from "../app/db/postgres-dispute-store";
 
-import { pool, rawRepo, repo } from "./support/db";
+import { disputes, pool, rawRepo, repo } from "./support/db";
 import { grab, publishE2eJob } from "./support/flow";
 import { pngSize } from "./support/job-map";
 import { switchLang } from "./support/lang";
@@ -311,4 +312,114 @@ test.describe.serial("No-show 后聊天只读", () => {
       }
     }
   });
+});
+
+// No-show 误判成立后的只读提示（#2731，票面 Browser check）：聊天仍只读
+//（#2685 口径不变），裁定 noShowOverturned 的单提示换成「工人已不在这张单
+// 上，聊天只读。」（en 同义），发送仍 409；裁定维持（noShowUpheld）的单
+// 仍是原 No-show 文案。Requester、两个 Worker、Operator 都现建（号段
+// +6421000276xx 的 03–06），申诉与裁定走 Dispute 门面 / store 造数
+//（写法同 no-show-appeal 的 #2671 用例），Requester 整场只登录一次。
+const OVERTURNED_HINT = {
+  en: "The worker is no longer on this assignment. The chat is read-only.",
+  "zh-CN": "工人已不在这张单上，聊天只读。",
+} as const;
+
+test("No-show 误判成立后聊天提示「工人已不在这张单上」（中英）、发送仍 409；裁定维持仍是 No-show 提示（#2731）", async ({
+  page,
+}) => {
+  test.setTimeout(180_000);
+  const requesterId = "requester-2731";
+  const requesterPhone = "+642100027603";
+  if ((await rawRepo.getUser(requesterId)) === undefined) {
+    await rawRepo.createUser({
+      id: requesterId,
+      phone: requesterPhone,
+      role: "requester",
+    });
+  }
+  const operator = await repo.createUser({
+    phone: "+642100027606",
+    role: "operator",
+    operatorPermission: "general",
+  });
+
+  /** 现建 Worker 抢单 → 回拨窗口判 No-show → 申诉 → 按 verdict 裁定。 */
+  async function judgedWithVerdict(
+    workerPhone: string,
+    title: string,
+    verdict: "noShowOverturned" | "noShowUpheld",
+  ): Promise<string> {
+    const worker = await repo.createUser({ phone: workerPhone, role: "worker" });
+    const judgedJob = await publishE2eJob(requesterId, title);
+    const assignment = await grab(worker.id, judgedJob.id);
+    const moved = await pool.query(
+      "update jobs set time_window_start = now() - interval '2 hours', time_window_end = now() + interval '3 hours' where id = $1",
+      [judgedJob.id],
+    );
+    expect(moved.rowCount).toBe(1);
+    await noShowRule({ repo, notifier: new FakeNotifier() })(new Date());
+    const judged = await repo.getAssignment(assignment.id);
+    expect(judged?.noShowAt).toBeInstanceOf(Date);
+    await disputes().openNoShowAppeal(worker.id, assignment.id, {
+      text: "I was there on time.",
+      lang: "en",
+    });
+    const resolved = await new PostgresDisputeStore(pool).resolveNoShowAppeal(
+      assignment.id,
+      { verdict, operatorId: operator.id, at: new Date() },
+    );
+    expect(resolved?.noShowVerdict).toBe(verdict);
+    return assignment.id;
+  }
+
+  const overturnedId = await judgedWithVerdict(
+    "+642100027604",
+    "E2E no-show overturned chat job",
+    "noShowOverturned",
+  );
+  const upheldId = await judgedWithVerdict(
+    "+642100027605",
+    "E2E no-show upheld chat job",
+    "noShowUpheld",
+  );
+  const overturnedChat = `/assignments/${overturnedId}/chat`;
+  const upheldChat = `/assignments/${upheldId}/chat`;
+
+  await loginSoon(page, requesterPhone, overturnedChat);
+
+  // 1. zh：误判成立那单的提示是新文案（恰好一处），没有输入框和发送
+  //    按钮，原 No-show 文案不出现；页面内发送仍被拒（409）。
+  await switchLang(page, "zh-CN", overturnedChat);
+  await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
+  await expect(
+    page.getByText(OVERTURNED_HINT["zh-CN"], { exact: true }),
+  ).toHaveCount(1);
+  await expect(page.getByText(NO_SHOW_HINT["zh-CN"], { exact: true })).toHaveCount(0);
+  await expect(page.getByPlaceholder("输入消息")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "发送" })).toHaveCount(0);
+  const status = await page.evaluate(async () => {
+    const response = await fetch(location.pathname, {
+      method: "POST",
+      body: new URLSearchParams({ body: "还在吗" }),
+      redirect: "manual",
+    });
+    return response.status;
+  });
+  expect(status).toBe(409);
+
+  // 2. en：同一单是新的英文提示。
+  await switchLang(page, "en", overturnedChat);
+  await expect(page.locator("html")).toHaveAttribute("lang", "en");
+  await expect(page.getByText(OVERTURNED_HINT.en, { exact: true })).toHaveCount(1);
+  await expect(page.getByText(NO_SHOW_HINT.en, { exact: true })).toHaveCount(0);
+  await expect(page.getByPlaceholder("Type a message")).toHaveCount(0);
+
+  // 3. 裁定维持那单（zh）：仍是原来的 No-show 只读提示。
+  await switchLang(page, "zh-CN", upheldChat);
+  await expect(page.getByText(NO_SHOW_HINT["zh-CN"], { exact: true })).toHaveCount(1);
+  await expect(
+    page.getByText(OVERTURNED_HINT["zh-CN"], { exact: true }),
+  ).toHaveCount(0);
+  await expect(page.getByPlaceholder("输入消息")).toHaveCount(0);
 });
