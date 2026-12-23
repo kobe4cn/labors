@@ -19,9 +19,15 @@ import { createRoutesStub } from "react-router";
 import type { Marketplace } from "../core/marketplace";
 import type { InMemoryChatStore } from "../core/chat";
 import { RecordingTranslator } from "../core/fakes/translation";
+import { preconditionOf } from "../core/marketplace/shared";
 import type { Route } from "./+types/assignments.$assignmentId.chat";
 import { emptyAndLong } from "../test/malicious-inputs";
 import { checkInOpensAt } from "../core/check-in-rejected";
+import {
+  buttonTagsByName,
+  formTags,
+  linkHrefsByName,
+} from "../test/markup";
 import {
   catchThrown,
   resetWorkerRouteState,
@@ -33,8 +39,6 @@ import {
   workerRouteState,
   workerRouteTranslationModule,
 } from "../test/worker-routes";
-// 页面测试里按可访问名找链接（vitest 没有 DOM，代替 getByRole）。
-import { linkHrefsByName } from "../test/markup";
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
 vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
@@ -463,6 +467,207 @@ describe("/assignments/:assignmentId/chat：双方收发与只读", () => {
 
     expect((result as { init: ResponseInit }).init.status).toBe(409);
     expect(await messageCount(assignment.id)).toBe(0);
+  });
+});
+
+// No-show 或 Job 已取消后聊天只读（#2685，修订 #27 口径）：双方 POST 都
+// 409 且不写库；loader 下发 readOnly + readOnlyReason，历史消息仍可见；
+// 页面不渲染发送表单、按原因显示只读提示。No-show 种子照
+// worker.assignments.$assignmentId.test.ts 的 seedNoShow（直接条件更新，
+// 不跑 noShowRule）；取消走 marketplace.cancelJob（Grab 后取消：Assignment
+// 转 withdrawn、Job 转 cancelled）。
+describe("/assignments/:assignmentId/chat：No-show 或 Job 已取消后只读（#2685）", () => {
+  /** 把一张已抢的单直接推到 withdrawn + noShowAt（判定时刻 12 Jan 2027,
+   * 9:30 am NZDT，写法同 worker.assignments.$assignmentId.test.ts 的
+   * seedNoShow）。先经 action 发一条消息，只读后用它断言历史可见。 */
+  async function seedNoShowAssignment(): Promise<string> {
+    const { action, commitLogin } = await loadChat();
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    await action(
+      chatActionArgs(assignment.id, new URLSearchParams({ body: "hello" }), {
+        Cookie: cookie,
+      }),
+    );
+    await workerRouteState.repo!.transitionAssignment(
+      { ...assignment, status: "withdrawn", noShowAt: new Date("2027-01-11T20:30:00Z") },
+      preconditionOf("grabbed", assignment),
+    );
+    const judged = await workerRouteState.repo!.getAssignment(assignment.id);
+    expect(judged).toMatchObject({ status: "withdrawn" });
+    expect(judged?.noShowAt).toBeDefined();
+    return assignment.id;
+  }
+
+  /** Grab 后取消（#19）：marketplace.cancelJob 把 Assignment 转 withdrawn
+   * （无 noShowAt）、Job 转 cancelled。同样先发一条历史消息。 */
+  async function seedCancelledAssignment(): Promise<string> {
+    const { action, commitLogin } = await loadChat();
+    const { job, assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    await action(
+      chatActionArgs(assignment.id, new URLSearchParams({ body: "hello" }), {
+        Cookie: cookie,
+      }),
+    );
+    const { getServerMarketplace } = await import("../core/marketplace.server");
+    await getServerMarketplace().cancelJob("requester-1", job.id);
+    const cancelled = await workerRouteState.repo!.getJob(job.id);
+    expect(cancelled?.status).toBe("cancelled");
+    const judged = await workerRouteState.repo!.getAssignment(assignment.id);
+    expect(judged).toMatchObject({ status: "withdrawn" });
+    expect(judged?.noShowAt).toBeUndefined();
+    return assignment.id;
+  }
+
+  it.each([
+    { label: "No-show", seed: seedNoShowAssignment, reason: "noShow" },
+    { label: "Job 已取消", seed: seedCancelledAssignment, reason: "jobCancelled" },
+  ])("$label：双方 POST 都 409 不写库，loader 只读、原因 $reason、历史可见", async ({ seed, reason }) => {
+    const { loader, action, commitLogin } = await loadChat();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const assignmentId = await seed();
+    const workerCookie = await commitLogin(
+      new Request("http://x/"),
+      "worker-1",
+    );
+    const requesterCookie = await commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+
+    const workerResult = await action(
+      chatActionArgs(assignmentId, new URLSearchParams({ body: "late" }), {
+        Cookie: workerCookie,
+      }),
+    );
+    const requesterResult = await action(
+      chatActionArgs(assignmentId, new URLSearchParams({ body: "还在吗" }), {
+        Cookie: requesterCookie,
+      }),
+    );
+
+    expect((workerResult as { init: ResponseInit }).init.status).toBe(409);
+    expect((requesterResult as { init: ResponseInit }).init.status).toBe(409);
+    // 拒发不写库：只剩判定前发的那一条
+    expect(await messageCount(assignmentId)).toBe(1);
+
+    for (const cookie of [workerCookie, requesterCookie]) {
+      const view = (await loader(
+        chatLoaderArgs(assignmentId, { Cookie: cookie }),
+      )) as {
+        canSend: boolean;
+        readOnly: boolean;
+        readOnlyReason: string;
+        messages: Array<{ text: string }>;
+      };
+      expect(view.readOnly).toBe(true);
+      expect(view.readOnlyReason).toBe(reason);
+      expect(view.canSend).toBe(false);
+      expect(view.messages.map((m) => m.text)).toEqual(["hello"]);
+    }
+  });
+
+  it.each([
+    { label: "No-show", reason: "noShow", hint: "这张工单已被判定 No-show，聊天只读。" },
+    { label: "Job 已取消", reason: "jobCancelled", hint: "这张工单已取消，聊天只读。" },
+    { label: "accepted", reason: "accepted", hint: "这张工单已验收，聊天只读。" },
+  ] as const)("$label（zh-CN）：显示对应原因提示，不渲染发送表单，历史消息仍显示", async ({ reason, hint }) => {
+    const { Page } = await loadChat();
+
+    const markup = renderChatPage(Page, {
+      lang: "zh-CN",
+      role: "worker",
+      canSend: false,
+      readOnly: true,
+      readOnlyReason: reason,
+      messages: [{ id: "m-1", text: "判定前的消息", mine: false }],
+    });
+
+    // 历史消息先断言存在，「没有发送表单」的否定断言才不是空过。
+    expect(markup).toContain("判定前的消息");
+    expect(markup).toContain(hint);
+    expect(buttonTagsByName(markup, "发送")).toEqual([]);
+    expect(formTags(markup)).toEqual([]);
+  });
+
+  it("canSend=true（positive control）：渲染发送表单，上述否定断言能红", async () => {
+    const { Page } = await loadChat();
+
+    const markup = renderChatPage(Page, {
+      lang: "zh-CN",
+      role: "worker",
+      canSend: true,
+      readOnly: false,
+      messages: [{ id: "m-1", text: "hello", mine: false }],
+    });
+
+    expect(formTags(markup)).toHaveLength(1);
+    expect(buttonTagsByName(markup, "发送")).toHaveLength(1);
+  });
+
+  it("409 冲突后 revalidate（conflict + readOnly）：只显示一条原因提示", async () => {
+    // actionData 的 conflict 与重读后的 loaderData 同时渲染：冲突提示只在
+    // 还没重读（readOnly=false）时显示，重读后只剩原因提示。
+    const { Page } = await loadChat();
+    const Stub = createRoutesStub([
+      {
+        id: "page",
+        path: "/assignments/:assignmentId/chat",
+        Component: Page,
+      },
+    ]);
+    const markup = renderToStaticMarkup(
+      createElement(Stub, {
+        initialEntries: ["/assignments/a-1/chat"],
+        hydrationData: {
+          loaderData: {
+            page: {
+              lang: "zh-CN" as const,
+              role: "worker" as const,
+              operatorName: null,
+              isFinance: false,
+              canSend: false,
+              readOnly: true,
+              readOnlyReason: "noShow" as const,
+              backHref: null,
+              messages: [],
+            },
+          },
+          actionData: { page: { conflict: true } },
+        },
+      }),
+    );
+
+    expect(markup).toContain("这张工单已被判定 No-show，聊天只读。");
+    expect(markup.match(/聊天只读/g)).toHaveLength(1);
+  });
+
+  it("发送框缺省（canSend=false）：textarea 不渲染（positive control 补充）", async () => {
+    const { Page } = await loadChat();
+
+    const readable = renderChatPage(Page, {
+      lang: "en",
+      role: "worker",
+      canSend: true,
+      readOnly: false,
+      messages: [],
+    });
+    // Textarea 组件渲染 <textarea>（不是 <input>），正例先锁住。
+    expect(readable).toContain("<textarea");
+
+    const readOnly = renderChatPage(Page, {
+      lang: "en",
+      role: "worker",
+      canSend: false,
+      readOnly: true,
+      readOnlyReason: "jobCancelled",
+      messages: [],
+    });
+    expect(readOnly).not.toContain("<textarea");
+    expect(readOnly).toContain(
+      "This job has been cancelled. The chat is read-only.",
+    );
   });
 });
 
@@ -1072,6 +1277,9 @@ function renderChatPage(
     operatorName?: string | null;
     canSend: boolean;
     readOnly: boolean;
+    /** #2685 只读原因：loader 由 chatReadOnlyReason 推出，readOnly=true
+     * 时非 null。缺省 null（canSend=true 的用例不用写）。 */
+    readOnlyReason?: "accepted" | "noShow" | "jobCancelled" | null;
     messages: Array<{
       id: string;
       text: string;
@@ -1102,6 +1310,7 @@ function renderChatPage(
             isFinance: false,
             canSend: hydration.canSend,
             readOnly: hydration.readOnly,
+            readOnlyReason: hydration.readOnlyReason ?? null,
             backHref: hydration.backHref ?? null,
             messages: hydration.messages.map((m) => ({
               id: m.id,
@@ -1163,6 +1372,7 @@ describe("/assignments/:assignmentId/chat 页面渲染", () => {
       role: "worker",
       canSend: false,
       readOnly: true,
+      readOnlyReason: "accepted",
       messages: [{ id: "m-1", text: "hello", mine: true }],
     });
 

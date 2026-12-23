@@ -45,6 +45,9 @@ import type { Route } from "./+types/worker.assignments.$assignmentId";
 
 import { commandsFor, type Commands } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
+// 聊天入口只读口径（#2685）：chatHistoryOnly 由核心 chatReadOnlyReason 推出，
+// 不在路由里另写判断。
+import { chatReadOnlyReason } from "../core/chat";
 import {
   isEvidenceRejectedError,
   type EvidenceRejectedCode,
@@ -545,6 +548,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 逐字段下发，不下发整个 Job；弹框只比较，服务端提交逻辑不变。
   const checkInTarget = locationCheckTarget(job, "checkIn").target ?? null;
   const evidenceTarget = locationCheckTarget(job, "evidence").target ?? null;
+  // 聊天入口在 No-show / Job 已取消时改成「查看聊天记录」（#2685）：原因
+  // 判断复用核心 chatReadOnlyReason；accepted 单入口照旧显示「聊天」
+  // （聊天页本身只读），入口只在这两种情况下变文案。
+  const chatReadOnly = chatReadOnlyReason(assignment, job.status);
+  const chatHistoryOnly =
+    chatReadOnly === "noShow" || chatReadOnly === "jobCancelled";
   return {
     lang,
     title: job.title,
@@ -631,6 +640,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     //（组件不用 useParams，渲染数据统一走 loader，写法同 requester 详情的
     // jobId）。入口无条件显示：上面已保证只有本单 Worker 能走到这里。
     assignmentId: assignment.id,
+    // 入口文案在「聊天」与「查看聊天记录」间切换（#2685），链接不变。
+    chatHistoryOnly,
   };
 }
 
@@ -1611,7 +1622,7 @@ function WarrantyClaimsCard({
 }
 
 export default function WorkerAssignmentPage() {
-  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, minPhotos, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, warrantyClaims, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, approvedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, pickupMapUrl, dropoffMapUrl, cargoSize, cargoWeightKg, pickedUpAt, assignmentId, canCheckIn, checkInOpensAtText, noShowAtText, noShowDeduction, noShowAppeal, checkInTarget, evidenceTarget } =
+  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, minPhotos, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, warrantyClaims, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, approvedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, pickupMapUrl, dropoffMapUrl, cargoSize, cargoWeightKg, pickedUpAt, assignmentId, canCheckIn, checkInOpensAtText, noShowAtText, noShowDeduction, noShowAppeal, checkInTarget, evidenceTarget, chatHistoryOnly } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const submit = useSubmit();
@@ -1842,20 +1853,24 @@ export default function WorkerAssignmentPage() {
           </span>
         }
         actions={
-          <>
+          /* PageHeader 的 actions 容器只收缩不换行：「查看聊天记录」比
+             「聊天」长（#2685），393 宽的 iPhone 上两个按钮超出可用宽度，
+             这里自己包一层 flex-wrap——放得下时仍并排、放不下时换行。 */
+          <div className="flex flex-wrap items-center gap-2">
             {/* 聊天入口（#1528）：与返回按钮同为 secondary——本页的主操作
-                （签到、提交凭证）在底部固定栏，这里不放 primary。 */}
+                （签到、提交凭证）在底部固定栏，这里不放 primary。No-show /
+                Job 取消后文案换成「查看聊天记录」（#2685），链接不变。 */}
             <Button
               as="link"
               variant="secondary"
               to={`/assignments/${assignmentId}/chat`}
             >
-              {t(lang, "chat.open")}
+              {t(lang, chatHistoryOnly ? "chat.viewHistory" : "chat.open")}
             </Button>
             <Button as="link" variant="secondary" to="/worker/assignments">
               {t(lang, "worker.assignment.backToAssignments")}
             </Button>
-          </>
+          </div>
         }
       />
       {/* 标题的原文（#807）：本页不显示 Job 描述，没有描述区的

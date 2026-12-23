@@ -3,8 +3,10 @@
 // 未登录 302 到 /login；能否查看由核心 canViewAssignment 经命令层
 // listChatMessages 判定（非当事人 / 不存在都是同一个 403，不暴露 id 是否
 // 存在）；Operator 只读（sendChatMessage 在命令层 denyIfNot，403）。
-// Assignment 已 accepted 后只读：loader 下发 canSend=false 不渲染发送
-// 表单，表单渲染期间状态被推进的竞态由 action 收口成 409。
+// 只读（#2685 修订 #27 口径）：accepted、被判 No-show（withdrawn +
+// noShowAt）或 Job 已 cancelled 后 loader 下发 canSend=false 不渲染发送
+// 表单，表单渲染期间状态被推进的竞态由 action 收口成 409；历史消息
+// 任何时候都能查看。只读原因走核心 chatReadOnlyReason，不在路由里另写。
 // 正文按阅读者语言带译文（#806 的 TranslatedText；同语言、翻译失败（记
 // `console.error`）都只显示原文）、只经 React 默认转义渲染（JSX 文本节点）；
 // 不做轮询定时器（多实例约束），刷新页面才看到新消息。
@@ -26,12 +28,12 @@ import type { Route } from "./+types/assignments.$assignmentId.chat";
 
 import { commandsFor } from "../auth/commands";
 import { requireUser } from "../auth/session.server";
-import { validateChatBody } from "../core/chat";
+import { chatReadOnlyReason, validateChatBody, type ChatReadOnlyReason } from "../core/chat";
 import { getServerChat } from "../core/chat.server";
 import { getServerMarketplace } from "../core/marketplace.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
-import { t } from "../i18n";
+import { t, type MessageKey } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { userDisplayName } from "../operator/user-names";
@@ -51,6 +53,14 @@ import { OperatorShell } from "../ui/shell-operator";
 import { RequesterShell } from "../ui/shell-requester";
 import { WorkerShell } from "../ui/shell-worker";
 
+// 只读提示按原因选文案（#2685）：accepted 沿用原键（e2e/main-flow.spec.ts
+// 断言了原文，不改文案），No-show 与 Job 取消用新键。
+const readOnlyTextKey: Record<ChatReadOnlyReason, MessageKey> = {
+  accepted: "chat.readOnly",
+  noShow: "chat.readOnly.noShow",
+  jobCancelled: "chat.readOnly.jobCancelled",
+};
+
 export async function loader({ request, params }: Route.LoaderArgs) {
   const user = await requireUser(request);
   const lang = await getLang(request);
@@ -68,12 +78,21 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // listChatMessages 已过 canViewAssignment，这里只为算 canSend / 只读
   // 提示再读一次 Assignment（getAssignment 对所有登录用户开放，#236）。
   const assignment = await commands.getAssignment(params.assignmentId);
-  // 只读口径与核心一致（#27 的 decided 评论）：accepted 后只读，其余状态
-  // （含 withdrawn）双方仍可发。listChatMessages 只放行三类人：双方本人、
-  // 发布该 Job 的 Organization 的 Member（#106，核心实时查成员关系）和
-  // Operator。能走到这里且不是 Operator 的就是参与者——不能只比
-  // requesterId（Organization 名下的 Job 那是 orgId，Member 会看不到发送框）。
-  const readOnly = assignment?.status === "accepted";
+  // 只读口径与核心同一份（#2685 修订 #27）：accepted、No-show（withdrawn
+  // + noShowAt）与 Job 已取消后只读，其余状态（含普通 withdrawn）双方仍
+  // 可发。原因判断用核心 chatReadOnlyReason，不在这里另写；Job 状态经
+  // commands.getJob 补一次按主键查询（所有登录用户可调）。listChatMessages
+  // 只放行三类人：双方本人、发布该 Job 的 Organization 的 Member（#106，
+  // 核心实时查成员关系）和 Operator。能走到这里且不是 Operator 的就是
+  // 参与者——不能只比 requesterId（Organization 名下的 Job 那是 orgId，
+  // Member 会看不到发送框）。
+  const job =
+    assignment === undefined ? undefined : await commands.getJob(assignment.jobId);
+  const readOnlyReason =
+    assignment === undefined
+      ? null
+      : chatReadOnlyReason(assignment, job?.status);
+  const readOnly = readOnlyReason !== null;
   const isParty = assignment !== undefined && user.role !== "operator";
   // 返回详情的链接（#1528）：地址只由服务端读到的 Assignment 按角色拼，
   // 不接受请求里的地址。能走到这里的一定过了 listChatMessages 的可见性
@@ -112,6 +131,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     isFinance: user.operatorPermission === "finance",
     canSend: isParty && !readOnly,
     readOnly,
+    // 只读原因（#2685）：渲染按原因选提示文案；canSend=true 时为 null。
+    readOnlyReason,
     backHref,
     messages: messages.map((message, index) => ({
       id: message.id,
@@ -197,6 +218,7 @@ export default function AssignmentChatPage() {
     isFinance,
     canSend,
     readOnly,
+    readOnlyReason,
     messages,
     backHref,
   } = useLoaderData<typeof loader>();
@@ -260,14 +282,17 @@ export default function AssignmentChatPage() {
           </ul>
         </Card>
       )}
-      {/* accepted 后只读：不渲染发送表单，显示提示（Operator 只是没有表单，
-          提示文案只描述 Assignment 已验收，不给 Operator 误导）。 */}
-      {readOnly && (
+      {/* 只读后不渲染发送表单，提示按原因选文案（#2685；Operator 只是没有
+          表单，同样看得到原因提示）。 */}
+      {readOnly && readOnlyReason !== null && (
         <p className="text-sm text-muted-foreground">
-          {t(lang, "chat.readOnly")}
+          {t(lang, readOnlyTextKey[readOnlyReason])}
         </p>
       )}
-      {conflict && (
+      {/* 发送撞上只读（409）：revalidate 前还不知道原因，先用通用的只读
+          文案收口；revalidate 后 readOnly 变 true，只显示上面那条原因提示，
+          不出两条。 */}
+      {conflict && !readOnly && (
         <p className="text-sm text-destructive">{t(lang, "chat.readOnly")}</p>
       )}
       {canSend && (

@@ -5937,6 +5937,9 @@ function renderPage(
     /** #1528 聊天入口的 href 用 loader 下发的 assignmentId 拼：用例传
      * 一个和路由参数（a-1）不同的值，组件改去读 useParams 就会变红。 */
     assignmentId?: string;
+    /** #2685 聊天入口文案：No-show / Job 取消后是「查看聊天记录」；
+     * 缺省 false（「聊天」，旧用例不变）。 */
+    chatHistoryOnly?: boolean;
     /** #1569 返修区块：这个 Assignment 的 Warranty Claim 列表（loader
      *  的形状）；缺省 []，旧用例不渲染返修区块。 */
     warrantyClaims?: WarrantyClaimView[];
@@ -6014,6 +6017,8 @@ function renderPage(
             disputeStatement: hydration.disputeStatement ?? null,
             // #1528 聊天入口的 href 用的 Assignment id（缺省同路由参数）。
             assignmentId: hydration.assignmentId ?? "a-1",
+            // #2685 聊天入口文案开关（缺省 false：旧用例仍是「聊天」）。
+            chatHistoryOnly: hydration.chatHistoryOnly ?? false,
             // #1569 返修区块（已验收才查 Claim；缺省空列表，不渲染区块）。
             warrantyClaims: hydration.warrantyClaims ?? [],
             // #1619 签到开放判定（缺省已开放，旧用例按钮可用、无提示）。
@@ -7181,6 +7186,96 @@ describe("/worker/assignments/:assignmentId 页面：聊天入口（#1528）", (
         lang === "en" ? "Back to my assignments" : "返回我的工单",
       ),
     ).toEqual(["/worker/assignments"]);
+  });
+});
+
+// #2685 聊天入口文案：No-show（withdrawn + noShowAt）或 Job 已取消时
+// 改成「查看聊天记录」，链接不变；grabbed 与 accepted 仍是「聊天」
+//（accepted 的聊天页本身只读，入口照旧）。组件只看 loader 下发的
+// chatHistoryOnly 布尔值；原因判断的 loader 级用例在下面单独测。
+describe("/worker/assignments/:assignmentId 页面：聊天入口只读文案（#2685）", () => {
+  it("chatHistoryOnly=true：入口是「查看聊天记录 / View chat history」，链接仍指向聊天页", async () => {
+    const { Page } = await loadAssignment();
+
+    const html = renderPage(Page, {
+      status: "withdrawn",
+      lang: "en",
+      assignmentId: "asgn-7f3a",
+      chatHistoryOnly: true,
+    });
+
+    expect(linkHrefsByName(html, "View chat history")).toEqual([
+      "/assignments/asgn-7f3a/chat",
+    ]);
+    // 原文案不再出现（否则入口出现两个按钮）。
+    expect(linkHrefsByName(html, "Chat")).toEqual([]);
+    // zh-CN 同步生效。
+    const zh = renderPage(Page, {
+      status: "withdrawn",
+      lang: "zh-CN",
+      assignmentId: "asgn-7f3a",
+      chatHistoryOnly: true,
+    });
+    expect(linkHrefsByName(zh, "查看聊天记录")).toEqual([
+      "/assignments/asgn-7f3a/chat",
+    ]);
+  });
+
+  it.each([
+    { label: "grabbed", status: "grabbed" },
+    { label: "accepted", status: "accepted" },
+  ])("%s：入口仍是「聊天」（en 与 zh-CN）", async ({ status }) => {
+    const { Page } = await loadAssignment();
+
+    const en = renderPage(Page, {
+      status,
+      lang: "en",
+      assignmentId: "asgn-7f3a",
+    });
+    expect(linkHrefsByName(en, "Chat")).toEqual([
+      "/assignments/asgn-7f3a/chat",
+    ]);
+    expect(linkHrefsByName(en, "View chat history")).toEqual([]);
+
+    const zh = renderPage(Page, {
+      status,
+      lang: "zh-CN",
+      assignmentId: "asgn-7f3a",
+    });
+    expect(linkHrefsByName(zh, "聊天")).toEqual([
+      "/assignments/asgn-7f3a/chat",
+    ]);
+    expect(linkHrefsByName(zh, "查看聊天记录")).toEqual([]);
+  });
+
+  it("loader：No-show 或 Job 已取消时 chatHistoryOnly=true，grabbed 为 false", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // No-show：withdrawn + noShowAt（chatReadOnlyReason → "noShow"）。
+    const noShow = await seedNoShow();
+    const noShowResult = (await loader(
+      assignmentLoaderArgs(noShow.id, { Cookie: cookie }),
+    )) as { chatHistoryOnly: boolean };
+    expect(noShowResult.chatHistoryOnly).toBe(true);
+
+    // Job 已取消：grabbed 的单被发单方取消，Assignment 转 withdrawn
+    //（无 noShowAt），chatReadOnlyReason → "jobCancelled"。
+    const cancelled = await seedGrabbedAssignment();
+    await marketplace.cancelJob("requester-1", cancelled.job.id);
+    const cancelledResult = (await loader(
+      assignmentLoaderArgs(cancelled.assignment.id, { Cookie: cookie }),
+    )) as { status: string; chatHistoryOnly: boolean };
+    expect(cancelledResult.status).toBe("withdrawn");
+    expect(cancelledResult.chatHistoryOnly).toBe(true);
+
+    // grabbed：还没只读。
+    const grabbed = await seedGrabbedAssignment();
+    const grabbedResult = (await loader(
+      assignmentLoaderArgs(grabbed.assignment.id, { Cookie: cookie }),
+    )) as { chatHistoryOnly: boolean };
+    expect(grabbedResult.chatHistoryOnly).toBe(false);
   });
 });
 
