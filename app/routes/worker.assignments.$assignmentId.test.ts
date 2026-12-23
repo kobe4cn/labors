@@ -7248,10 +7248,20 @@ describe("/worker/assignments/:assignmentId 页面：聊天入口只读文案（
     expect(linkHrefsByName(zh, "查看聊天记录")).toEqual([]);
   });
 
-  it("loader：No-show 或 Job 已取消时 chatHistoryOnly=true，grabbed 为 false", async () => {
+  it("loader：No-show 或 Job 已取消时 chatHistoryOnly=true，grabbed / accepted 为 false", async () => {
     const { loader, commitLogin, marketplace } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // accepted：聊天页只读，但入口文案仍是「聊天」（chatReadOnlyReason →
+    // "accepted"，不算 history-only）。先造：
+    // 手上有 grabbed 单时再 Grab 会撞时间窗。
+    const accepted = await seedAcceptedAssignment(marketplace);
+    const acceptedResult = (await loader(
+      assignmentLoaderArgs(accepted.id, { Cookie: cookie }),
+    )) as { status: string; chatHistoryOnly: boolean };
+    expect(acceptedResult.status).toBe("accepted");
+    expect(acceptedResult.chatHistoryOnly).toBe(false);
 
     // No-show：withdrawn + noShowAt（chatReadOnlyReason → "noShow"）。
     const noShow = await seedNoShow();
