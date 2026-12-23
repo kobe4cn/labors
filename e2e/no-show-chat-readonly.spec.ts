@@ -174,6 +174,34 @@ test.describe.serial("No-show 后聊天只读", () => {
       requester: `/requester/jobs/${job!.id}`,
     } as const;
 
+    // 正向对照（判定前，Browser check 第 4 步）：Worker 在 grabbed 单的
+    // 详情页看到的入口仍是「Chat」，聊天页有输入框和发送按钮。
+    const workerSetup = await browser.newContext({
+      viewport: IPHONE_15,
+      storageState: workerState,
+    });
+    try {
+      const workerPage = await workerSetup.newPage();
+      await workerPage.goto(detailPaths.worker);
+      const workerChatLink = workerPage.getByRole("link", {
+        name: "Chat",
+        exact: true,
+      });
+      await expect(workerChatLink).toHaveAttribute(
+        "href",
+        `/assignments/${assignmentId}/chat`,
+      );
+      await expect(
+        workerPage.getByRole("link", { name: "View chat history", exact: true }),
+      ).toHaveCount(0);
+      await workerChatLink.click();
+      await expect(workerPage).toHaveURL(`/assignments/${assignmentId}/chat`);
+      await expect(workerPage.getByPlaceholder("Type a message")).toBeVisible();
+      await expect(workerPage.getByRole("button", { name: "Send" })).toBeVisible();
+    } finally {
+      await workerSetup.close();
+    }
+
     // 正向对照（判定前）：Requester 从详情页的「Chat」进入聊天页发一条
     // 消息——grabbed 时能发；判定后这条就是双方都能看到的历史。
     const setup = await browser.newContext({
