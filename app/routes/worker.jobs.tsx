@@ -445,12 +445,19 @@ export default function WorkerJobsPage() {
   // 412 宽都只占两行。工具行必须是根容器的直接子元素：sticky 的活动范围
   // 限于父容器内容框，包进中间容器（只到工具行为止）就滚不动了。提示
   // （Ban / 未核验 / 资料引导）之间的间距与到两行的空隙仍按原来的
-  // gap-3，由提示块自己的 mb-2 给出。
-  const notices = [banNotice, identityNotice, hint].filter(Boolean);
+  // gap-3，由提示块自己的 mb-2 给出。提示组件在无事可提时自己返回
+  // null，元素本身总是非空——按数据判断有没有提示，否则会多出一个空块
+  // （浏览器验收量到位置行上方多 12px）；三个提示逐个作子元素写，不拼
+  // 成数组（数组子元素要 key，dev 下 React 报警告）。
+  const hasNotices = ban !== null || identity !== "verified" || profileIncomplete;
   return (
     <div className="flex flex-col gap-1">
-      {notices.length > 0 && (
-        <div className="mb-2 flex flex-col gap-3">{notices}</div>
+      {hasNotices && (
+        <div className="mb-2 flex flex-col gap-3">
+          {banNotice}
+          {identityNotice}
+          {hint}
+        </div>
       )}
       {/* 位置行（#2626，#2621 拆 1/4）：距离说明 + 小号切换按钮收进
           JobsLocationRow 一行——左边定位图标 + 当前依据（常驻地址 /
@@ -477,7 +484,9 @@ export default function WorkerJobsPage() {
           切换条），右边排序下拉（#1829 的切换条改下拉，无 JS 可用）。
           排序和视图仍只记在 URL 参数里，互相保留；空列表也渲染（#2599
           review）。吸顶（#2628）：滚动到工具行时钉在滚动区顶边（外壳
-          头部在滚动区外，吸在 top-0 就是贴着顶栏下沿，不遮顶栏）；
+          头部在滚动区外，贴着顶栏下沿，不遮顶栏）。用 -top-4 不用
+          top-0：sticky 的吸附线按滚动区内边距框算，top-0 会停在 py-4
+          上内边距下 16px，滚过的卡片从这道缝露出来（浏览器验收）；
           z-[1100] 压过地图框隔离后的整个层叠上下文（见 job-map-frame）。
           负 margin + 同值内边距盖住滚动区的 px-4：不透明背景才铺满滚动
           区宽，滚过的卡片不会从两侧露出。控件里最低 44px（min-h-11），
@@ -485,7 +494,7 @@ export default function WorkerJobsPage() {
           e2e 断言单行）。 */}
       <div
         data-testid="jobs-toolbar"
-        className="sticky top-0 z-[1100] -mx-4 flex flex-wrap items-center justify-between gap-2 bg-background px-4"
+        className="sticky -top-4 z-[1100] -mx-4 flex flex-wrap items-center justify-between gap-2 bg-background px-4"
       >
         <JobsViewToggle lang={lang} sort={sort} view={view} />
         <JobsSortSelect lang={lang} sort={sort} view={view} />

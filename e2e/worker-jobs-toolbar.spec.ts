@@ -210,7 +210,7 @@ for (const device of DEVICES) {
         await assertTouchTarget(sortSelect);
 
         // 3. 吸顶（验收标准 3 的滚动一半）：滚到底后工具行贴在顶栏下沿
-        //    （y ≥ 顶栏底边）、仍在视口内，顶栏自身原位完整可见。顶栏上方
+        //    （y 等于顶栏底边，不高过也不留缝）、仍在视口内，顶栏自身原位完整可见。顶栏上方
         //    还有 root 布局的语言条，坐标只用相对关系断言，不写死绝对值。
         await shellScroller(page).evaluate((el) => {
           el.scrollTop = el.scrollHeight;
@@ -229,6 +229,10 @@ for (const device of DEVICES) {
           toolbarBox!.y,
           "工具行吸顶后不得高过顶栏底边（遮顶栏）",
         ).toBeGreaterThanOrEqual(headerBox!.y + headerBox!.height);
+        expect(
+          toolbarBox!.y,
+          "工具行吸顶后贴住顶栏底边，不留滚动区 py-4 的 16px 缝",
+        ).toBeLessThanOrEqual(headerBox!.y + headerBox!.height + 1);
         expect(
           toolbarBox!.y + toolbarBox!.height,
           "工具行吸顶后仍在视口内",

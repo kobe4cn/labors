@@ -1019,7 +1019,7 @@ describe("/worker/jobs 渲染：两行工具条（#2628）", () => {
   // 删掉（吸顶失效 / 地图盖住工具行 / 高度回旧值）对应的用例就红。
   // 类串当纯文本找（z-[1100] 的方括号在正则里是字符类，先转义）。
   const STICKY_CLASSES =
-    'sticky top-0 z-[1100] -mx-4 flex flex-wrap items-center justify-between gap-2 bg-background px-4';
+    'sticky -top-4 z-[1100] -mx-4 flex flex-wrap items-center justify-between gap-2 bg-background px-4';
   const stickyAt = (html: string) => html.indexOf(STICKY_CLASSES);
   const renderView = (
     opts: {
@@ -1073,6 +1073,33 @@ describe("/worker/jobs 渲染：两行工具条（#2628）", () => {
     const blockAt = html.indexOf('class="mb-2 flex flex-col gap-3"');
     expect(blockAt).toBeGreaterThan(-1);
     expect(blockAt).toBeLessThan(html.indexOf('data-testid="location-row"'));
+  });
+
+  it("没有任何提示（未 Ban、已核验、资料填全）：不渲染空的提示块", () => {
+    const html = renderJobs(ROWS);
+
+    expect(html).not.toContain('class="mb-2 flex flex-col gap-3"');
+  });
+
+  it("提示块渲染不触发 React 列表 key 警告", () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      renderJobs(
+        ROWS,
+        "en",
+        true,
+        "start",
+        { reason: "Repeated no-shows after acceptance", expiresAt: null },
+        { suburb: "Ōtāhuhu", city: "Auckland" },
+        "none",
+      );
+      const keyWarnings = spy.mock.calls.filter((c) =>
+        c.some((a) => typeof a === "string" && a.includes('unique "key"')),
+      );
+      expect(keyWarnings).toEqual([]);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("地图视图（配 key）：地图框 isolate + 高度按两行工具条重算；工具行照常吸顶", () => {
