@@ -48,8 +48,10 @@ export function JobsLocationRow({
   return (
     <div data-testid="location-row">
       {/* 左边 flex-1 + min-w-0 让地址占满剩余宽度并截断，右边按钮
-          shrink-0 不变形：地址过长时省略号收尾，完整句在 sr-only。 */}
-      <div className="flex items-center gap-2">
+          shrink-0 不变形：地址过长时省略号收尾，完整句在 sr-only。
+          min-h-11 按按钮高度预留行高：按钮只在挂载后出现，SSR / 首帧
+          没有它时行高也不变，水合时列表不往下跳。 */}
+      <div className="flex min-h-11 items-center gap-2">
         <p className="flex min-w-0 flex-1 items-center gap-1.5 text-sm text-muted-foreground">
           {current ? (
             <LocateFixed className="shrink-0" />
