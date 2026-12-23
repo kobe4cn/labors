@@ -226,6 +226,12 @@ export async function loader({ request }: Route.LoaderArgs) {
   // marketplace 自己的 clock，与这里的 now 是两个时钟，路由不重算暂停 /
   // 过低）；下发前序列化——日期按界面语言格式化，factors 剥掉
   // assignmentId 与 claimId（隐私：页面只见种类、日期与扣分）。
+  // 明细最新在前（#2693）：格式化成日期字符串之前先按原始时间戳倒序排
+  // （格式化后的串只有日期，同日先后会丢）；复制后再排，不原地改
+  // reliabilityFor 返回的数组。sort 稳定，同一时刻的事件保持传入顺序。
+  const factorsNewestFirst = [...reliabilityAssessment.factors].sort(
+    (a, b) => b.at.getTime() - a.at.getTime(),
+  );
   const reliability: ReliabilityView = {
     score: reliabilityAssessment.score,
     minScoreToGrab: RELIABILITY_CONFIG.minScoreToGrab,
@@ -239,7 +245,7 @@ export async function loader({ request }: Route.LoaderArgs) {
           ),
     // 按 kind 分派（写法同 core reliabilityFor 的 switch）：三元链会把新
     // kind 悄悄落进错误分支且不报类型错，default 用 never 兜底。
-    factors: reliabilityAssessment.factors.map((factor) => {
+    factors: factorsNewestFirst.map((factor) => {
       const at = formatDayKey(localDayKey(factor.at), lang);
       switch (factor.kind) {
         case "abandonment":

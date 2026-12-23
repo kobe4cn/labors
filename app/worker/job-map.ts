@@ -71,15 +71,83 @@ export function mapCenter(
 }
 
 /**
+ * LINZ Basemaps topographic 矢量样式地址（#2635，ADR 0020）：MapLibre 按
+ * 这个样式渲染矢量底图。key 是浏览器可见的公开底图 key（#2573，ADR 0020），
+ * 必须 URL 编码：key 里的 & / # 等字符不能串进查询参数。
+ */
+export function basemapStyleUrl(key: string): string {
+  return `https://basemaps.linz.govt.nz/v1/styles/topographic.json?api=${encodeURIComponent(key)}`;
+}
+
+/**
  * LINZ Basemaps 栅格 XYZ 瓦片地址（WebMercatorQuad，topo-raster 即 NZ Topo50 栅格图）。
- * LINZ 的 topographic 只有矢量瓦片（.pbf），栅格 .png 请求返回 404，所以 Leaflet
- * 栅格图层用 topo-raster（联合 UAT 用真实 key 实测）。
- * key 是浏览器可见的公开底图 key（#2573，ADR 0020），必须 URL 编码：
- * key 里的 & / # 等字符不能串进查询参数。除 {z}/{x}/{y} 与 api 外
- * 不带任何坐标参数（ADR 0020：定位只在浏览器里当视图中心）。
+ * 无 WebGL2 时的栅格兜底（#2635）：topographic 只有矢量瓦片（.pbf），栅格
+ * .png 请求返回 404，栅格图层用 topo-raster（联合 UAT 用真实 key 实测）。
+ * 除 {z}/{x}/{y} 与 api 外不带任何坐标参数（ADR 0020：定位只在浏览器里
+ * 当视图中心）。
  */
 export function basemapTileUrl(key: string): string {
   return `https://basemaps.linz.govt.nz/v1/tiles/topo-raster/WebMercatorQuad/{z}/{x}/{y}.png?api=${encodeURIComponent(key)}`;
+}
+
+/**
+ * 样式引用请求补 api 参数（#2635，transformRequest 用）：样式 JSON 里的
+ * 矢量瓦片、字形、sprite 地址不带 api 参数，LINZ 会拒绝——host 是
+ * basemaps.linz.govt.nz（https）且没有 api 参数时追加 URL 编码的 key；其他 host、
+ * 已带 api 的、解析不了的 URL（相对地址、空串等）一律原样返回。
+ * 在原始字符串上追加而不是 new URL(...).toString() 重序列化：URL 会把
+ * 路径里的模板占位符 {} 百分号编码（{z} 变 %7Bz%7D），瓦片 / 字形模板
+ * URL 就坏了。
+ */
+export function withBasemapKey(url: string, key: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return url;
+  }
+  // 只给 https 的 LINZ 请求补 key：明文 http 不带 key 出去。
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.host !== "basemaps.linz.govt.nz" ||
+    parsed.searchParams.has("api")
+  ) {
+    return url;
+  }
+  // api 是查询参数，有 fragment 时要插在 # 前面。
+  const withoutHash =
+    parsed.hash === "" ? url : url.slice(0, url.length - parsed.hash.length);
+  // 末尾只有一个 ? 时 URL 的 search 是空串，按原始字符串判断分隔符，
+  // 免得拼出 ??api=。
+  let separator: string;
+  if (withoutHash.endsWith("?") || withoutHash.endsWith("&")) {
+    separator = "";
+  } else if (parsed.search === "") {
+    separator = "?";
+  } else {
+    separator = "&";
+  }
+  return `${withoutHash}${separator}api=${encodeURIComponent(key)}${parsed.hash}`;
+}
+
+/**
+ * 矢量底图的 MapLibre error 事件要不要触发栅格兜底（#2635）。样式加载
+ * 成功（load 之后）不换底图。load 之前，样式 / sprite / 数据源元数据请求
+ * 失败说明矢量底图起不来，要退回栅格。个别矢量瓦片失败（事件带 tile
+ * 字段，字形失败也随瓦片解析报出来）只是局部空白，不换底图：真实网络下
+ * 首屏偶发一张瓦片失败，不该把整张图换成栅格。
+ */
+export function shouldFallbackToRaster(
+  event: unknown,
+  styleLoaded: boolean,
+): boolean {
+  if (styleLoaded) {
+    return false;
+  }
+  if (typeof event === "object" && event !== null && "tile" in event) {
+    return event.tile === null || event.tile === undefined;
+  }
+  return true;
 }
 
 /** 1° 纬度对应的公里数（球面近似，地图缩放用，不参与距离口径）。 */

@@ -1592,5 +1592,67 @@ export function disputeStoreContract(
       expect(still?.submittedBy).toBe("operator-1");
       expect(still?.submittedAt).toEqual(NO_SHOW_RESOLVED_AT);
     });
+
+    it("overturnedNoShowAssignmentIds：只返回审计里误判成立的 id，不成立（noShowUpheld）的不算（#2692）", async () => {
+      await store.openNoShowAppeal(noShowAppealRecord("assignment-3"));
+      await store.resolveNoShowAppeal(
+        "assignment-3",
+        noShowResolution("noShowOverturned", "operator-1", NO_SHOW_RESOLVED_AT),
+      );
+      await store.openNoShowAppeal(noShowAppealRecord("assignment-4"));
+      await store.resolveNoShowAppeal(
+        "assignment-4",
+        noShowResolution("noShowUpheld", "operator-2", NO_SHOW_RESOLVED_AT),
+      );
+
+      // 只返回误判成立的：不成立的（assignment-4）、没有审计的
+      //（assignment-missing）都不算；重复 id 与传入顺序不影响结果集合。
+      expect(
+        await store.overturnedNoShowAssignmentIds([
+          "assignment-4",
+          "assignment-missing",
+          "assignment-3",
+          "assignment-3",
+        ]),
+      ).toEqual(new Set(["assignment-3"]));
+    });
+
+    it("overturnedNoShowAssignmentIds：未裁定时不算，裁定误判成立后才计入（#2692）", async () => {
+      await store.openNoShowAppeal(noShowAppealRecord("assignment-3"));
+      expect(
+        await store.overturnedNoShowAssignmentIds(["assignment-3"]),
+      ).toEqual(new Set<string>());
+
+      await store.resolveNoShowAppeal(
+        "assignment-3",
+        noShowResolution("noShowOverturned", "operator-1", NO_SHOW_RESOLVED_AT),
+      );
+      expect(await store.overturnedNoShowAssignmentIds(["assignment-3"])).toEqual(
+        new Set(["assignment-3"]),
+      );
+    });
+
+    it("overturnedNoShowAssignmentIds：空列表与形状不合法的 id 返回空集合不碰存储（#2692）", async () => {
+      await store.openNoShowAppeal(noShowAppealRecord("assignment-3"));
+      await store.resolveNoShowAppeal(
+        "assignment-3",
+        noShowResolution("noShowOverturned", "operator-1", NO_SHOW_RESOLVED_AT),
+      );
+
+      expect(await store.overturnedNoShowAssignmentIds([])).toEqual(
+        new Set<string>(),
+      );
+      expect(
+        await store.overturnedNoShowAssignmentIds([
+          "a\0b",
+          "../x",
+          "x".repeat(500),
+        ]),
+      ).toEqual(new Set<string>());
+      // 对照：合法形状的同一个 id 能查到，证明上面的空结果不是没种数据
+      expect(await store.overturnedNoShowAssignmentIds(["assignment-3"])).toEqual(
+        new Set(["assignment-3"]),
+      );
+    });
   });
 }

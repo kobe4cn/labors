@@ -1,9 +1,11 @@
-// 抢单页地图视图本体（#2575，ADR 0020）：Leaflet 底图（LINZ 栅格 XYZ）
-// + suburb 聚合图钉 + 半径圈 + 弹出卡片。整份模块只能在浏览器里求值——
-// Leaflet 在模块顶层访问 window，worker.jobs.tsx 只在挂载后经
-// lazy(() => import(…)) 加载本文件（动态 import 不进其他 bundle，守卫见
-// app/worker/job-map-bundle.test.ts；Leaflet CSS 也跟着这个 chunk 走，
-// 不进 app.css）。
+// 抢单页地图视图本体（#2575，ADR 0020）：Leaflet 底图 + suburb 聚合图钉
+// + 半径圈 + 弹出卡片。底图优先 LINZ topographic 矢量样式（MapLibre GL
+// 经 @maplibre/maplibre-gl-leaflet 桥接成一个 Leaflet 图层，#2635），无
+// WebGL 或矢量起不来时退回 LINZ topo-raster 栅格 XYZ。整份模块只能在
+// 浏览器里求值——Leaflet 与 maplibre-gl 都在模块顶层访问 window，
+// worker.jobs.tsx 只在挂载后经 lazy(() => import(…)) 加载本文件（动态
+// import 不进其他 bundle，守卫见 app/worker/job-map-bundle.test.ts；
+// 两个库的 CSS 也跟着这个 chunk 走，不进 app.css）。
 //
 // 数据与行为约定：
 // - rows 就是路由里的 located.rows（useJobListLive 推送刷新后整体替换），
@@ -15,24 +17,51 @@
 // - 半径圈只是视觉提示，不过滤工单（#2447）；半径是组件内状态，不进
 //   URL。中心点由路由传入（当前位置优先，否则常驻区域）；两者都没有时
 //   缩放到能看到所有图钉，没有图钉时显示新西兰全境。
-// - 定位与视图坐标不上传服务器（ADR 0020）：瓦片 URL 只带 {z}/{x}/{y}
-//   与 api（见 job-map.ts 的 basemapTileUrl），不带任何坐标参数。
+// - 定位与视图坐标不上传服务器（ADR 0020）：底图请求只带样式 / 瓦片
+//   地址与 api（见 job-map.ts 的 basemapStyleUrl / basemapTileUrl /
+//   withBasemapKey），不带任何坐标参数。
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import * as L from "leaflet";
 import "leaflet/dist/leaflet.css";
+import { setWorkerUrl } from "maplibre-gl";
+import workerSource from "maplibre-gl/dist/maplibre-gl-worker.mjs?raw";
+import { maplibreGL } from "@maplibre/maplibre-gl-leaflet";
+import "maplibre-gl/dist/maplibre-gl.css";
+
+// maplibre v6 把样式 / 瓦片解析放进 Web Worker：dist 里用 new URL 拼
+// 相对路径，打包器静态分析看不到，默认地址运行时会 404、矢量底图起不来。
+// worker 源码用 ?raw 内联进本 chunk、建 Map 前转成 Blob URL 交给
+// setWorkerUrl：worker 池懒建，首个 Map 创建前设好即可（addBasemap 里）。
+// 不走 ?url 发独立资源的原因：worker 主脚本的那个网络请求在 CDP 插桩下
+// 收不到完成事件（响应其实结束了），Playwright 的 waitForLoadState
+// ("networkidle") 因此永远等不到，#2575 的 e2e 会挂死；Blob URL 压根
+// 不发请求，就没有这个坑。6.23.1 的 dist worker 是自包含单文件（无静态
+// import / export，已核对），以 module worker 从 blob: 起不依赖相对解析。
+let maplibreWorkerUrl: string | null = null;
+function maplibreWorkerBlobUrl(): string {
+  if (maplibreWorkerUrl === null) {
+    maplibreWorkerUrl = URL.createObjectURL(
+      new Blob([workerSource], { type: "text/javascript" }),
+    );
+  }
+  return maplibreWorkerUrl;
+}
 
 import type { LatLng } from "../core/distance";
 import { t, type Lang } from "../i18n";
 import type { DistanceBasis } from "./current-location-distance";
 import {
+  basemapStyleUrl,
   basemapTileUrl,
   clusterHeading,
   groupBySuburb,
   RADIUS_OPTIONS,
   radiusBounds,
+  shouldFallbackToRaster,
   type RadiusKm,
   type SuburbGroup,
+  withBasemapKey,
 } from "./job-map";
 import { OpenJobCard, type OpenJobRow } from "./open-job-card";
 
@@ -91,6 +120,100 @@ function nzBounds(): L.LatLngBounds {
   return L.latLngBounds([-47.3, 166.0], [-34.3, 178.5]);
 }
 
+/**
+ * 浏览器能不能建 WebGL 上下文（#2635）：MapLibre GL v6 只用 WebGL2，这里
+ * webgl2 / webgl 都探一遍——只有 webgl1 的旧浏览器探出来也算支持，但建
+ * MapLibre 图时会同步抛错，由调用方按兜底处理。探测用的 canvas 不进文档，
+ * 探完即弃；一张 canvas 建了一种 context 后再要另一种会返回 null，分开
+ * 两张探。
+ */
+function webglAvailable(): boolean {
+  try {
+    if (document.createElement("canvas").getContext("webgl2") !== null) {
+      return true;
+    }
+    return document.createElement("canvas").getContext("webgl") !== null;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 栅格兜底底图（无 WebGL 或矢量起不来时，topo-raster XYZ）。高清屏
+ * （devicePixelRatio > 1）取下一级瓦片、按半尺寸铺（detectRetina）：
+ * topo-raster 只有 256px 瓦片、没有 @2x，原样放大在手机上发虚（UAT 反馈）。
+ * Leaflet 在高清屏上会把图层 maxZoom 减 1，所以这里给 19：地图最大
+ * 18 级时取的是 19 级瓦片（LINZ 实测到 20 级都有）；普通屏不受影响。
+ */
+function addRasterBasemap(map: L.Map, key: string): void {
+  L.tileLayer(basemapTileUrl(key), {
+    maxZoom: 19,
+    detectRetina: true,
+  }).addTo(map);
+}
+
+/**
+ * 底图（#2635，ADR 0020）：优先 LINZ topographic 矢量样式（MapLibre GL
+ * 经 Leaflet 桥接；图层待在 tilePane，图钉、弹出框、缩放控件照旧在其
+ * 上层）。无 WebGL、建 MapLibre 图抛错、或样式没加载成功就报错（样式 /
+ * sprite / 数据源请求失败）时，摘掉 GL 图层退回栅格；底图起不来不抛出
+ * 未捕获异常，页面照常。个别瓦片 / 字形失败（load 前后都一样）只记警告，
+ * 不换底图（见 shouldFallbackToRaster）。
+ */
+function addBasemap(map: L.Map, key: string, isCurrent: () => boolean): void {
+  if (!webglAvailable()) {
+    addRasterBasemap(map, key);
+    return;
+  }
+  // 首个 Map 创建前把 worker 地址设过去（见模块顶部的 Blob URL 说明）。
+  setWorkerUrl(maplibreWorkerBlobUrl());
+  const glLayer = maplibreGL({
+    style: basemapStyleUrl(key),
+    // 样式引用的 basemaps.linz.govt.nz 请求（瓦片、字形、sprite）缺 api
+    // 参数时补上，其他 host 原样放行。
+    transformRequest: (url) => ({ url: withBasemapKey(url, key) }),
+  });
+  // 插件的 onAdd 先建容器、再建 GL 图（new maplibregl.Map 在 _initGL 里）：
+  // 建 GL 图失败（如只有 WebGL1）时构造同步抛错，此时图层已登记到
+  // map._layers、_glMap 还是 undefined，之后 map.remove() 会在插件的
+  // onRemove 里对 undefined 调 remove() 崩掉。先垫一个 no-op 桩——建图
+  // 成功会被真图覆盖，失败路径 removeLayer 才能干净走完 onRemove。
+  // _glMap 是插件私有字段、类型里没有，用 Object.assign 垫而不做类型断言。
+  Object.assign(glLayer, { _glMap: { remove() {} } });
+  try {
+    glLayer.addTo(map);
+  } catch {
+    map.removeLayer(glLayer);
+    addRasterBasemap(map, key);
+    return;
+  }
+  let styleLoaded = false;
+  // 退回栅格只做一次：摘掉 GL 图层会销毁 GL 图，销毁时在途请求的 abort
+  // 也走 error 事件；样式失败也可能与 sprite / 字形失败先后连报多次。
+  // 不设防的话，第二次 error 会再叠一层栅格图层、瓦片请求翻倍。
+  let rasterFallback = false;
+  const glMap = glLayer.getMaplibreMap();
+  glMap.on("load", () => {
+    styleLoaded = true;
+  });
+  glMap.on("error", (event) => {
+    if (!shouldFallbackToRaster(event, styleLoaded)) {
+      // 底图已起来，或首帧前个别瓦片 / 字形失败：只记警告，不换底图。
+      // 警告不带 URL——底图请求里带着 api key（公开 key，也不打进日志）。
+      console.warn("LINZ vector basemap request failed");
+      return;
+    }
+    // 样式 / sprite / 数据源没加载成功，矢量底图起不来：退回栅格。地图
+    // 已被重建或组件已卸载（isCurrent 为 false）就不动了，栅格归当前实例管。
+    if (!isCurrent() || rasterFallback) {
+      return;
+    }
+    rasterFallback = true;
+    map.removeLayer(glLayer);
+    addRasterBasemap(map, key);
+  });
+}
+
 export default function JobMapView({
   rows,
   basis,
@@ -107,6 +230,10 @@ export default function JobMapView({
 }) {
   // 半径档位（#2447）：组件内状态，默认 20，不进 URL。
   const [radiusKm, setRadiusKm] = useState<RadiusKm>(20);
+  // 当前缩放级别（zoomend 时更新）：矢量底图没有栅格瓦片 img 可读，e2e
+  // 统一从容器的 data-zoom 读缩放级别（#2632 decided）。建图后第一次
+  // zoomend（含 fitBounds 的动画）之前是 null，属性先不出现。
+  const [zoom, setZoom] = useState<number | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const popupRef = useRef<L.Popup | null>(null);
@@ -168,14 +295,10 @@ export default function JobMapView({
     // （如 Circle#getBounds）会抛 layerPointToLatLng 错误、整页崩溃
     // （#2575 验收回归）。下面的 effect 再按中心点 / 图钉调整视野。
     map.fitBounds(nzBounds(), { padding: [24, 24] });
-    // 高清屏（devicePixelRatio > 1）取下一级瓦片、按半尺寸铺（detectRetina）：
-    // topo-raster 只有 256px 瓦片、没有 @2x，原样放大在手机上发虚（UAT 反馈）。
-    // Leaflet 在高清屏上会把图层 maxZoom 减 1，所以这里给 19：地图最大
-    // 18 级时取的是 19 级瓦片（LINZ 实测到 20 级都有）；普通屏不受影响。
-    L.tileLayer(basemapTileUrl(basemapKey), {
-      maxZoom: 19,
-      detectRetina: true,
-    }).addTo(map);
+    // 缩放级别镜像到容器的 data-zoom（zoomend 时更新）：e2e 从这里读
+    // 缩放级别（见上面 zoom 状态的注释）。map.off() 卸载时一起清掉。
+    map.on("zoomend", () => setZoom(map.getZoom()));
+    addBasemap(map, basemapKey, () => mapRef.current === map);
     // 弹出框：复用同一个容器 div，点聚合点时 openOn 到对应位置；React
     // 用 createPortal 把该组的卡片列表渲染进这个 div（<Link> 仍在
     // Router 上下文里，走客户端路由）。Leaflet 自带的关闭按钮关掉，
@@ -361,6 +484,7 @@ export default function JobMapView({
       <div
         ref={containerRef}
         data-testid="job-map-canvas"
+        data-zoom={zoom}
         className="min-h-0 flex-1"
       />
       {groups.unplaced > 0 && (

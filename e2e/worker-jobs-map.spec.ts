@@ -123,8 +123,9 @@ const COPY: Record<"en" | "zh-CN", Copy> = {
   en: {
     nav: /Worker main navigation/,
     jobsItem: /^Jobs$/,
-    useCurrent: "Use current location",
-    useHome: "Use home address",
+    // #2626：按钮可见文字是短文案（完整文案仍在 aria-label 上）。
+    useCurrent: "Current location",
+    useHome: "Home address",
     noteCurrent: "Distances are estimated from your current location",
     basis: "by current location",
     viewLabel: "View",
@@ -142,7 +143,7 @@ const COPY: Record<"en" | "zh-CN", Copy> = {
   "zh-CN": {
     nav: /工人主导航/,
     jobsItem: /^抢单$/,
-    useCurrent: "使用当前位置",
+    useCurrent: "当前位置",
     useHome: "改回常驻地址",
     noteCurrent: "距离按你的当前位置估算",
     basis: "按当前位置",

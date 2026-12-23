@@ -560,9 +560,10 @@ describe("/worker/jobs 渲染：距离说明（#2426）", () => {
     const html = renderJobs(ROWS);
 
     // 先断言存在且唯一（#1101），再看位置：说明在排序切换条（nav
-    // aria-label="Sort"）之前。
+    // aria-label="Sort"）之前。#2626 起地址出现两次：可见依据
+    //（truncate span）+ sr-only 完整句各一次；完整句本身恰好一次。
     expect(html.match(new RegExp(NOTE_EN, "g"))).toHaveLength(1);
-    expect(html.match(/Ōtāhuhu, Auckland/g)).toHaveLength(1);
+    expect(html.match(/Ōtāhuhu, Auckland/g)).toHaveLength(2);
     const noteAt = html.indexOf(NOTE_EN);
     const navAt = html.indexOf('aria-label="Sort"');
     expect(noteAt).toBeGreaterThan(-1);
@@ -582,7 +583,8 @@ describe("/worker/jobs 渲染：距离说明（#2426）", () => {
     const html = renderJobs(ROWS, "zh-CN");
 
     expect(html.match(new RegExp(NOTE_ZH, "g"))).toHaveLength(1);
-    expect(html.match(/Ōtāhuhu, Auckland/g)).toHaveLength(1);
+    // #2626：可见依据 + sr-only 完整句各一次。
+    expect(html.match(/Ōtāhuhu, Auckland/g)).toHaveLength(2);
     expect(html).not.toContain(NOTE_EN);
   });
 

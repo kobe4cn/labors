@@ -88,7 +88,10 @@ const EN = {
   jobsItem: /^Jobs$/,
   sortLabel: /Sort/,
   sortDistance: "Distance",
-  useCurrent: "Use current location",
+  // #2626：按钮可见文字改成短文案，完整文案「Use current location」
+  // 留在 aria-label 上。
+  useCurrent: "Current location",
+  useCurrentLabel: "Use current location",
   noteHome: "Distances are estimated from your home area: Ōtāhuhu, Auckland",
   noteCurrent: "Distances are estimated from your current location",
   failed:
@@ -339,6 +342,7 @@ test("拒绝定位（en，390×844）：距离与排序仍按常驻区域、出�
   // 按钮挂载后才渲染：它可见即已水合，stub 计数是最终的。
   await expect(button).toBeVisible();
   await expect(button).toHaveText(EN.useCurrent);
+  await expect(button).toHaveAttribute("aria-label", EN.useCurrentLabel);
   await expect.poll(() => geoCalls(page)).toBe(0);
   await expect(page.getByTestId("location-failed")).toHaveCount(0);
 

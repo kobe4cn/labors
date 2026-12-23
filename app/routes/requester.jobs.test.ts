@@ -7,6 +7,16 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Route } from "./+types/requester.jobs";
 import type { Route as IndexRoute } from "./+types/requester.index";
 import { InMemoryRepository } from "../core/fakes";
+import {
+  InMemoryTranslationCache,
+  RecordingTranslator,
+} from "../core/fakes/translation";
+import type { Translator } from "../core/ports";
+import {
+  sourceHashOf,
+  type TranslateContent,
+  type TranslateContentMany,
+} from "../core/translation";
 
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
@@ -17,6 +27,47 @@ vi.mock("../db/repository.server", async () => {
   return {
     getServerRepository: () => (state.repo ??= new InMemoryRepository()),
     closeServerRepository: async () => {},
+  };
+});
+
+// 内容翻译（#2682）：不 mock translator 的话 loader 调
+// getServerBatchContentTranslator 会崩（缺 Key / 缺 pool）。写法照
+// requester.jobs.$jobId.test.ts 的 mockTranslation：translator / cache
+// 挂在 vi.hoisted 对象上，组装出的 translateContent / translateMany
+// 在这里懒加载 memo（与生产同构）；beforeEach 重置。单条版也要 mock：
+// 用例用它断言列表译文与详情页同输入的译文一致（同口径）。
+const mockTranslation = vi.hoisted(
+  (): {
+    translator: Translator | undefined;
+    cache: InMemoryTranslationCache | undefined;
+    content: TranslateContent | undefined;
+    contentMany: TranslateContentMany | undefined;
+  } => ({
+    translator: undefined,
+    cache: undefined,
+    content: undefined,
+    contentMany: undefined,
+  }),
+);
+
+vi.mock("../translate/translator.server", async () => {
+  const { createBatchContentTranslator, createContentTranslator } =
+    await import("../core/translation");
+  return {
+    getServerContentTranslator: (): TranslateContent => {
+      mockTranslation.content ??= createContentTranslator(
+        mockTranslation.translator ?? new RecordingTranslator(),
+        mockTranslation.cache ?? new InMemoryTranslationCache(),
+      );
+      return mockTranslation.content;
+    },
+    getServerBatchContentTranslator: (): TranslateContentMany => {
+      mockTranslation.contentMany ??= createBatchContentTranslator(
+        mockTranslation.translator ?? new RecordingTranslator(),
+        mockTranslation.cache ?? new InMemoryTranslationCache(),
+      );
+      return mockTranslation.contentMany;
+    },
   };
 });
 
@@ -75,6 +126,12 @@ async function loginWithPersonalJob() {
 
 beforeEach(() => {
   state.repo = new InMemoryRepository();
+  // 默认 RecordingTranslator：要断言调用次数 / 替换抛错实现的用例在
+  // loader 第一次调用之前自己换（写法同 requester.jobs.$jobId.test.ts）。
+  mockTranslation.translator = new RecordingTranslator();
+  mockTranslation.cache = new InMemoryTranslationCache();
+  mockTranslation.content = undefined;
+  mockTranslation.contentMany = undefined;
 });
 
 describe("/requester/jobs loader：角色门禁", () => {
@@ -676,5 +733,147 @@ describe("/requester loader：入口 302 到 /requester/jobs", () => {
     expect(response).toBeInstanceOf(Response);
     expect(response.status).toBe(302);
     expect(response.headers.get("Location")).toBe("/requester/jobs");
+  });
+});
+
+// 标题按阅读者语言带译文（#2682，写法照 worker.jobs.test.ts 的 #808）：
+// 阅读者语言与原文不同 → 行带 translatedTitle；同语言 → 不写键、不调
+// Translator；翻译失败 → loader 照常返回、显示原文；已有译文一次批量
+// 取缓存，查库次数不随行数增长。原文语言沿用描述的语言（与详情页
+// #807 同口径）。
+describe("/requester/jobs loader：标题译文（#2682）", () => {
+  /** requester-1 登录态 + 一张中文标题 / 中文描述的个人 Job。 */
+  async function loginWithChineseJob() {
+    const { requesterJobs, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    await state.repo!.saveJob({
+      requesterId: "requester-1",
+      title: "花园修剪",
+      description: { text: "修剪草坪", lang: "zh-CN" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-01T00:00:00Z"),
+    });
+    return { requesterJobs, cookie };
+  }
+
+  async function loadRows(cookie: string) {
+    const { requesterJobs } = await loadRoutes();
+    return (await requesterJobs.loader(
+      getJobsLoaderArgs({ Cookie: cookie }),
+    )) as { rows: Array<{ title: string; translatedTitle?: string }> };
+  }
+
+  it("英文阅读者 + 中文单：行带 translatedTitle，值与详情页同输入的译文相同", async () => {
+    const translator = mockTranslation.translator = new RecordingTranslator();
+    const { cookie } = await loginWithChineseJob();
+
+    const data = await loadRows(cookie);
+
+    expect(data.rows).toHaveLength(1);
+    expect(data.rows[0]!.title).toBe("花园修剪");
+    // 与详情页（#807）同口径：同一个 Translator、同一 sourceHash（标题
+    // 源语言沿用描述的语言），同输入得到同一个译文。
+    const { getServerContentTranslator } = await import(
+      "../translate/translator.server"
+    );
+    const detailTranslation = await getServerContentTranslator()(
+      { text: "花园修剪", lang: "zh-CN" },
+      "en",
+    );
+    expect(data.rows[0]!.translatedTitle).toBe(detailTranslation);
+    expect(data.rows[0]!.translatedTitle).toBe("[en] 花园修剪");
+    expect(translator.calls).toEqual([{ text: "花园修剪", toLang: "en" }]);
+  });
+
+  it("阅读者语言与原文相同：行不写 translatedTitle 键，不调 Translator", async () => {
+    const translator = mockTranslation.translator = new RecordingTranslator();
+    // requester-1 没设 lang（默认 en），fixture 的标题原文也是 en。
+    const { cookie } = await loginWithPersonalJob();
+
+    const data = await loadRows(cookie);
+
+    expect(data.rows[0]!.title).toBe("Garden tidy-up");
+    expect("translatedTitle" in data.rows[0]!).toBe(false);
+    expect(translator.calls).toHaveLength(0);
+  });
+
+  it("Translator 抛错：loader 照常返回，行只带原标题，console.error 文案固定", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    mockTranslation.translator = {
+      translate: async () => {
+        throw new Error("boom");
+      },
+    };
+    const { cookie } = await loginWithChineseJob();
+
+    const data = await loadRows(cookie);
+
+    expect(data.rows[0]!.title).toBe("花园修剪");
+    expect(data.rows[0]!.translatedTitle).toBeUndefined();
+    // 一次翻译失败恰好记一行 console.error，文案固定、不带正文（#1361）。
+    expect(error.mock.calls).toEqual([["内容翻译失败，显示原文（Error）"]]);
+    error.mockRestore();
+  });
+
+  it("多行已缓存：批量只查一次缓存（getManyCalls 1），译文落到各行，不调 Translator", async () => {
+    const translator = mockTranslation.translator = new RecordingTranslator();
+    const cache = mockTranslation.cache = new InMemoryTranslationCache();
+    const { commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const titles = ["Garden tidy-up", "House cleaning", "Fence painting"];
+    for (const [slot, title] of titles.entries()) {
+      await state.repo!.saveJob({
+        requesterId: "requester-1",
+        title,
+        description: { text: "Fix things", lang: "en" },
+        price: 12000,
+        timeWindow: {
+          start: new Date("2027-01-08T20:00:00Z"),
+          end: new Date("2027-01-08T22:00:00Z"),
+        },
+        status: "open",
+        publishedAt: new Date(`2027-01-0${slot + 1}T00:00:00Z`),
+      });
+    }
+    for (const title of titles) {
+      await cache.put(
+        sourceHashOf({ text: title, lang: "en" }),
+        "zh-CN",
+        `[zh-CN] ${title}`,
+      );
+    }
+    await state.repo!.updateUserLang("requester-1", "zh-CN");
+
+    const data = await loadRows(cookie);
+
+    expect(data.rows).toHaveLength(3);
+    expect(
+      Object.fromEntries(
+        data.rows.map((row) => [row.title, row.translatedTitle]),
+      ),
+    ).toEqual({
+      "Garden tidy-up": "[zh-CN] Garden tidy-up",
+      "House cleaning": "[zh-CN] House cleaning",
+      "Fence painting": "[zh-CN] Fence painting",
+    });
+    // 一页标题的已有译文一次批量取缓存，查库次数固定为 1、不随行数
+    // 增长，且不再逐条调 Translator（#2476 口径）。
+    expect(cache.getManyCalls).toBe(1);
+    expect(translator.calls).toHaveLength(0);
   });
 });
