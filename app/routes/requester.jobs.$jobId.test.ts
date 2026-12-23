@@ -5514,9 +5514,12 @@ describe("/requester/jobs/:jobId：No-show 后取消（#2602）", () => {
 });
 
 describe("/requester/jobs/:jobId：No-show 取消后的说明（#2684）", () => {
-  it("自动取消后：loader 下发 noShowCancelledAtText（判定时间）、noShow 变 null、canReopen false，数据不含工人手机号", async () => {
+  it("自动取消后：loader 下发 noShowCancelledAtText（判定时间）、noShow 变 null、canReopen false，数据不含工人手机号与名字", async () => {
     const { requesterJobDetail, job, grabbed, cookie } =
       await noShowJudgedJob();
+    // seed 里 worker-1 没有名字：给它一个，下面才能断言名字不外泄。
+    const workerName = "Tama Ngata";
+    await workerRouteState.repo!.updateUserDisplayName("worker-1", workerName);
     // 跑一轮自动取消（#2553）：时刻取 noShowAutoCancelAt（判定后 2 小时
     // 与窗口结束取较早者——本单窗口 22:00Z 结束，取 22:00Z）。
     const judged = await workerRouteState.repo!.getAssignment(grabbed.id);
@@ -5547,9 +5550,10 @@ describe("/requester/jobs/:jobId：No-show 取消后的说明（#2684）", () =>
     );
     // 头像在 withdrawn 时不可见（#2510 同口径）。
     expect(data.workerAvatarSrc).toBeNull();
-    // 隐私（#2510 同口径）：序列化后的 loader 数据不含工人手机号与 id，
-    // 页面无从显示工人身份。
+    // 隐私（#2510 同口径）：序列化后的 loader 数据不含工人手机号、名字
+    // 与 id，页面无从显示工人身份。
     expect(serialized).not.toContain("+64210000002");
+    expect(serialized).not.toContain(workerName);
     expect(serialized).not.toContain("worker-1");
   });
 
