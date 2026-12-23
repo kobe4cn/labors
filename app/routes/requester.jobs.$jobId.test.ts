@@ -5360,29 +5360,31 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
   });
 });
 
-describe("/requester/jobs/:jobId：No-show 后取消（#2602）", () => {
-  /** 发布（general-repair：费率 5% + $0.30，FEE 630）→ Grab → 拨过
-   *  No-show 截止（窗口开始 2027-01-11T20:00Z + 默认宽限 30 分钟）并跑
-   *  一轮 noShowRule 判定。没有 No-show 种子数据，照 marketplace.test.ts
-   *  「No-show 判定后再签到被拒…（#2547）」的写法自己造。 */
-  async function noShowJudgedJob() {
-    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
-    const job = await publishMyJob(marketplace);
-    const grabbed = await marketplace.grab("worker-1", job.id);
-    workerRouteState.clock!.set(new Date("2027-01-11T20:30:00Z"));
-    await noShowRule({
-      repo: workerRouteState.repo!,
-      notifier: new FakeNotifier(),
-    })(
-      workerRouteState.clock!.now(),
-    );
-    const judged = await workerRouteState.repo!.getAssignment(grabbed.id);
-    expect(judged?.status).toBe("withdrawn");
-    expect(judged?.noShowAt).toBeDefined();
-    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
-    return { requesterJobDetail, commitLogin, marketplace, job, grabbed, cookie };
-  }
+/** 发布（general-repair：费率 5% + $0.30，FEE 630）→ Grab → 拨过
+ *  No-show 截止（窗口开始 2027-01-11T20:00Z + 默认宽限 30 分钟）并跑
+ *  一轮 noShowRule 判定，时钟停在判定时刻 20:30Z：距窗口结束 22:00Z
+ *  90 分钟，正好等于重新放出门槛（宽限 30 + 路程 60，#2660 用）。没有
+ *  No-show 种子数据，照 marketplace.test.ts「No-show 判定后再签到被拒…
+ *  （#2547）」的写法自己造。#2602、#2660 两个 describe 共用。 */
+async function noShowJudgedJob() {
+  const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+  const job = await publishMyJob(marketplace);
+  const grabbed = await marketplace.grab("worker-1", job.id);
+  workerRouteState.clock!.set(new Date("2027-01-11T20:30:00Z"));
+  await noShowRule({
+    repo: workerRouteState.repo!,
+    notifier: new FakeNotifier(),
+  })(
+    workerRouteState.clock!.now(),
+  );
+  const judged = await workerRouteState.repo!.getAssignment(grabbed.id);
+  expect(judged?.status).toBe("withdrawn");
+  expect(judged?.noShowAt).toBeDefined();
+  const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+  return { requesterJobDetail, commitLogin, marketplace, job, grabbed, cookie };
+}
 
+describe("/requester/jobs/:jobId：No-show 后取消（#2602）", () => {
   it("已判 No-show 的 grabbed 单：loader 下发 canCancel true、cancelNoShow true，金额为 SECURED / FEE 净额两笔", async () => {
     const { requesterJobDetail, job, cookie } = await noShowJudgedJob();
 
@@ -5564,6 +5566,199 @@ describe("/requester/jobs/:jobId：No-show 后取消（#2602）", () => {
     expect(stale.init.status).toBe(409);
     expect(stale.data).toEqual({ conflict: true, intent: "cancelStale" });
     expect(await jobLedger(job.id)).toHaveLength(ledgerCountBefore);
+  });
+});
+
+describe("/requester/jobs/:jobId：No-show 后重新放出（#2660）", () => {
+  it("门槛恰好满足：loader 下发 canReopen true；提交 intent=reopen → 302 回详情，单回 open、reopenedAt 有值，No-show 行原样保留、账本不动；重读 loader：canReopen false、卡片数据变 null", async () => {
+    const { requesterJobDetail, job, grabbed, cookie } =
+      await noShowJudgedJob();
+    const ledgerBefore = await jobLedger(job.id);
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { canReopen: boolean; noShow: unknown };
+    expect(data.canReopen).toBe(true);
+    expect(data.noShow).not.toBeNull();
+
+    const redirect = (await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "reopen" }, { Cookie: cookie }),
+    )) as Response;
+    expect(redirect.status).toBe(302);
+    expect(redirect.headers.get("Location")).toBe(`/requester/jobs/${job.id}`);
+
+    const reopened = (await workerRouteState.repo!.getJob(job.id))!;
+    expect(reopened.status).toBe("open");
+    expect(reopened.reopenedAt).toBeDefined();
+    // A1（No-show 行）原样保留：withdrawn + noShowAt 不动，不新建行。
+    const kept = await workerRouteState.repo!.getAssignment(grabbed.id);
+    expect(kept?.status).toBe("withdrawn");
+    expect(kept?.noShowAt).toBeDefined();
+    // 重新放出不动账本（ADR 0022：不涉及钱）。
+    expect(await jobLedger(job.id)).toEqual(ledgerBefore);
+
+    // 放出后单已不是 grabbed：卡片数据与 canReopen 都不再下发。
+    const after = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { canReopen: boolean; noShow: unknown };
+    expect(after.canReopen).toBe(false);
+    expect(after.noShow).toBeNull();
+  });
+
+  it("差 1 分钟过门槛：loader canReopen false、卡片数据还在（卡片显示、不发按钮的口径）；强行提交 intent=reopen → 409 conflict+intent=reopen，单仍是 grabbed、reopenedAt 不存在、账本不动", async () => {
+    const { requesterJobDetail, job, grabbed, cookie } =
+      await noShowJudgedJob();
+    workerRouteState.clock!.set(new Date("2027-01-11T21:01:00Z"));
+    const ledgerBefore = await jobLedger(job.id);
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { canReopen: boolean; noShow: unknown };
+    expect(data.canReopen).toBe(false);
+    expect(data.noShow).not.toBeNull();
+
+    const conflict = (await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "reopen" }, { Cookie: cookie }),
+    )) as { init: ResponseInit; data: { conflict: boolean; intent?: string } };
+    expect(conflict.init.status).toBe(409);
+    expect(conflict.data).toEqual({ conflict: true, intent: "reopen" });
+
+    const stuck = (await workerRouteState.repo!.getJob(job.id))!;
+    expect(stuck.status).toBe("grabbed");
+    expect(stuck.reopenedAt).toBeUndefined();
+    const kept = await workerRouteState.repo!.getAssignment(grabbed.id);
+    expect(kept?.status).toBe("withdrawn");
+    expect(kept?.noShowAt).toBeDefined();
+    expect(await jobLedger(job.id)).toEqual(ledgerBefore);
+  });
+
+  // AC2：重新放出只认 Job 的 Requester。Worker / Operator 的 POST 在
+  // requireRole 就被 403（页面与 .data 是同一个 action）；别人的单 404。
+  it("Worker 提交 intent=reopen（页面与 .data 请求）：403，单、Assignment、账本都不动", async () => {
+    const { requesterJobDetail, commitLogin, job, grabbed } =
+      await noShowJudgedJob();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const ledgerBefore = await jobLedger(job.id);
+
+    for (const url of [
+      `http://x/requester/jobs/${job.id}`,
+      `http://x/requester/jobs/${job.id}.data`,
+    ]) {
+      const caught = await catchThrown(() =>
+        requesterJobDetail.action(
+          formActionArgs(job.id, { intent: "reopen" }, { Cookie: cookie }, url),
+        ),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    }
+
+    const unchanged = (await workerRouteState.repo!.getJob(job.id))!;
+    expect(unchanged.status).toBe("grabbed");
+    expect(unchanged.reopenedAt).toBeUndefined();
+    expect(await assignmentStatus(grabbed.id)).toBe("withdrawn");
+    expect(await jobLedger(job.id)).toEqual(ledgerBefore);
+  });
+
+  it.each([
+    { id: "operator-1", label: "Operator（财务）" },
+    { id: "operator-2", label: "Operator（普通运营）" },
+  ])(
+    "$label 提交 intent=reopen（页面与 .data 请求）：403，单、Assignment、账本都不动",
+    async ({ id }) => {
+      const { requesterJobDetail, commitLogin, job, grabbed } =
+        await noShowJudgedJob();
+      if (id === "operator-2") {
+        await workerRouteState.repo!.createUser({
+          id: "operator-2",
+          phone: "+64210000005",
+          role: "operator",
+          operatorPermission: "general",
+        });
+      }
+      const cookie = await commitLogin(new Request("http://x/"), id);
+      const ledgerBefore = await jobLedger(job.id);
+
+      for (const url of [
+        `http://x/requester/jobs/${job.id}`,
+        `http://x/requester/jobs/${job.id}.data`,
+      ]) {
+        const caught = await catchThrown(() =>
+          requesterJobDetail.action(
+            formActionArgs(
+              job.id,
+              { intent: "reopen" },
+              { Cookie: cookie },
+              url,
+            ),
+          ),
+        );
+        expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      }
+
+      const unchanged = (await workerRouteState.repo!.getJob(job.id))!;
+      expect(unchanged.status).toBe("grabbed");
+      expect(unchanged.reopenedAt).toBeUndefined();
+      expect(await assignmentStatus(grabbed.id)).toBe("withdrawn");
+      expect(await jobLedger(job.id)).toEqual(ledgerBefore);
+    },
+  );
+
+  it("别人的单（intent=reopen，页面与 .data 请求）：404，单、Assignment、账本都不动", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await workerRouteState.repo!.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const theirs = await marketplace.publishJob({
+      requesterId: "requester-2",
+      title: "Someone else's job",
+      description: { text: "Not yours", lang: "en" },
+      price: 9000,
+      categoryId: "general-repair",
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      address: {
+        street: "12 Main Street",
+        suburb: "Mt Wellington",
+        city: "Auckland",
+        postcode: "1060",
+      },
+    });
+    const grabbed = await marketplace.grab("worker-1", theirs.id);
+    workerRouteState.clock!.set(new Date("2027-01-11T20:30:00Z"));
+    await noShowRule({
+      repo: workerRouteState.repo!,
+      notifier: new FakeNotifier(),
+    })(workerRouteState.clock!.now());
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const ledgerBefore = await jobLedger(theirs.id);
+
+    for (const url of [
+      `http://x/requester/jobs/${theirs.id}`,
+      `http://x/requester/jobs/${theirs.id}.data`,
+    ]) {
+      const caught = await catchThrown(() =>
+        requesterJobDetail.action(
+          formActionArgs(
+            theirs.id,
+            { intent: "reopen" },
+            { Cookie: cookie },
+            url,
+          ),
+        ),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    }
+
+    const unchanged = (await workerRouteState.repo!.getJob(theirs.id))!;
+    expect(unchanged.status).toBe("grabbed");
+    expect(unchanged.reopenedAt).toBeUndefined();
+    expect(await assignmentStatus(grabbed.id)).toBe("withdrawn");
+    expect(await jobLedger(theirs.id)).toEqual(ledgerBefore);
   });
 });
 

@@ -479,6 +479,13 @@ export class DisputeAccessError extends Error {
 export const MAX_DISPUTE_PHOTOS = 5;
 
 /**
+ * No-show 申诉期限（#2671）：判定（Assignment 的 noShowAt）起 7×24 小时
+ * 内可申诉，过期后 openNoShowAppeal 拒绝、入口隐藏。路由层（Worker 任务
+ * 详情）复用这个常量决定是否显示申诉表单，不在页面重复写 7。
+ */
+export const NO_SHOW_APPEAL_WINDOW_MS = 7 * 24 * 3600_000;
+
+/**
  * Dispute 说明里照旧拒绝的控制字符：TAB 与其余 C0（NUL、VT、FF 等）、
  * DEL。只放行 LF（\n）——换行是说明的正常写法（#1328 用户已决定）。
  * 表单层（app/worker/dispute-form.ts）的判定必须与这里一致。
@@ -742,6 +749,17 @@ export interface DisputeStore {
       at: Date;
     },
   ): Promise<DisputeRecord | undefined>;
+  /**
+   * 批量查误判成立（已撤销）的 No-show（#2692，GLOSSARY「Reliability」
+   * 「Dispute」）：只返回审计里 verdict_kind = noShowOverturned 的
+   * assignmentId。reliabilityOf 用它按该 Worker 的 No-show 行一次查出
+   * 撤销集合并跳过——扣分与「7 天 3 次」暂停计数一起撤销（同一份事件
+   * 列表）。审计表按 Assignment 查不按 Worker 扫（表里没有 worker_id），
+   * 一次调用只查一次库、不随 id 数或全平台 Dispute 数增长；id 形状
+   * 不合法（isPlausibleId 不过）的先滤掉，滤完为空不碰存储直接返回
+   * 空集合。
+   */
+  overturnedNoShowAssignmentIds(ids: readonly string[]): Promise<Set<string>>;
   /**
    * 读该 Worker 的全部败诉事件，按写入顺序升序（#437）。id 形状不合法
    * （isPlausibleId 不过）时返回空数组，不碰存储。
@@ -1168,6 +1186,24 @@ export class InMemoryDisputeStore implements DisputeStore {
     return copyDisputeRecord(found);
   }
 
+  async overturnedNoShowAssignmentIds(
+    ids: readonly string[],
+  ): Promise<Set<string>> {
+    // 同 PG：形状不合法的先滤掉，滤完为空不碰存储
+    const plausible = ids.filter((id) => isPlausibleId(id));
+    if (plausible.length === 0) {
+      return new Set<string>();
+    }
+    // 同一 Assignment 至多一条审计事件（resolveNoShowAppeal 只在没裁过
+    // 时写入），误判成立才计入撤销集合
+    const overturned = new Set(
+      this.noShowVerdictEvents
+        .filter((event) => event.verdictKind === "noShowOverturned")
+        .map((event) => event.assignmentId),
+    );
+    return new Set(plausible.filter((id) => overturned.has(id)));
+  }
+
   /**
    * 读全部驳回留痕（只给测试的契约用例用：#433 决定留痕只存不显示，
    * port 上没有读，业务代码读不到）。
@@ -1572,6 +1608,17 @@ export function createDisputes(deps: DisputesDeps): Disputes {
       // 的 No-show 申诉。放在写存储之前。
       if (assignment.workerId !== workerId) {
         throw new DisputeStateError(assignmentId, "not the assigned worker");
+      }
+      // 申诉期限（#2671）：判定（noShowAt）后 7×24 小时内可申诉，判断用
+      // 严格大于——恰好到期仍可申诉。锁外判断没有 ABA 问题：noShowAt
+      // 判定后不变，时间只往前走。没有 noShowAt 不在这里报错，仍交给
+      // store 返回 undefined 走下面的「not judged no-show」。
+      if (
+        assignment.noShowAt !== undefined &&
+        clock.now().getTime() >
+          assignment.noShowAt.getTime() + NO_SHOW_APPEAL_WINDOW_MS
+      ) {
+        throw new DisputeStateError(assignmentId, "appeal window closed");
       }
       // 前置（withdrawn + noShowAt）、重复申诉（任何 kind 已有记录）与
       // kind 的写入都在 store.openNoShowAppeal（#2559）：返回 undefined

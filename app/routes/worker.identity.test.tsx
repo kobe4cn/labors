@@ -264,6 +264,25 @@ describe("/worker/identity loader：门禁", () => {
   });
 });
 
+// 提交成功提示靠 URL 参数（#1112 多实例约束，写法同 worker.me.auto-grab 的
+// ?saved=1）：只有字面 "1" 算成功，其他取值都不显示提示。
+describe("/worker/identity loader：?submitted 提示参数", () => {
+  it.each([
+    ["?submitted=1", "/worker/identity?submitted=1", true],
+    ["?submitted=0", "/worker/identity?submitted=0", false],
+    ["?submitted=（空串）", "/worker/identity?submitted=", false],
+    ["?submitted=2", "/worker/identity?submitted=2", false],
+    ["无参数", "/worker/identity", false],
+  ])("%s：loader 返回 submitted = %s", async (_label, path, expected) => {
+    const { loader, commitLogin } = await loadPage();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const data = await loader(loaderArgs(cookie, path));
+
+    expect(data.submitted).toBe(expected);
+  });
+});
+
 describe.each(SCENARIOS)("/worker/identity：$name", (scenario) => {
   it(`loader 推导出 ${scenario.status}，不下发 ref 与密文`, async () => {
     const { loader, commitLogin, store } = await loadPage();
@@ -397,7 +416,7 @@ function submitForm(overrides: Record<string, FormDataEntryValue | null> = {}): 
 type ActionResult = { data: unknown; init: ResponseInit | null };
 
 describe("/worker/identity action：提交", () => {
-  it("合法提交：写一条 pending（类型与有效期对）、存两张照片、302 回本页，返回不含 ref", async () => {
+  it("合法提交：写一条 pending（类型与有效期对）、存两张照片、302 回本页（?submitted=1），返回不含 ref", async () => {
     const { action, commitLogin, store } = await loadPage();
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
@@ -405,7 +424,9 @@ describe("/worker/identity action：提交", () => {
 
     expect(result).toBeInstanceOf(Response);
     expect((result as Response).status).toBe(302);
-    expect((result as Response).headers.get("Location")).toBe("/worker/identity");
+    expect((result as Response).headers.get("Location")).toBe(
+      "/worker/identity?submitted=1",
+    );
     const latest = await store.latestFor("worker-1");
     expect(latest).toMatchObject({
       status: "pending",
@@ -447,6 +468,9 @@ describe("/worker/identity action：提交", () => {
     const result = await action(actionArgs(submitForm({ documentType: "passport" }), { Cookie: cookie }));
 
     expect((result as Response).status).toBe(302);
+    expect((result as Response).headers.get("Location")).toBe(
+      "/worker/identity?submitted=1",
+    );
     expect((await store.latestFor("worker-1"))?.status).toBe("pending");
     const data = await loader(loaderArgs(cookie));
     expect(data.status).toBe("verified");
@@ -605,6 +629,100 @@ describe("/worker/identity 组件：表单显示与错误提示", () => {
 
     expect(alertTexts(html)).toEqual([text]);
     expect(html).not.toContain('aria-invalid="true"');
+  });
+});
+
+// 提交成功提示（#2665）：redirect 回本页（?submitted=1）后按 role=status
+// 播报；表单提交到当前 URL（仍带 ?submitted=1），400 后不重跑 loader、
+// submitted 还是 true，此时有 actionData（字段错误），不再显示成功提示
+// （同 worker.me.auto-grab、operator.identity 的写法）。
+describe("/worker/identity 组件：提交成功提示", () => {
+  const submittedPage = {
+    lang: "en",
+    status: "none",
+    pendingResubmission: false,
+    canSubmit: true,
+    latest: null,
+    rejectReason: null,
+    submitted: true,
+  };
+
+  it.each([
+    ["en", "Submitted. We'll review it soon."],
+    ["zh-CN", "已提交，我们会尽快审核。"],
+  ])("%s：role=status 的成功提示恰好一次", async (lang, text) => {
+    const { Page } = await loadPage();
+
+    const html = renderPage(Page, { ...submittedPage, lang });
+
+    expect(html.match(/role="status"/g)).toHaveLength(1);
+    expect(textsOf(html, "identity-submitted")).toEqual([text]);
+  });
+
+  it("submitted=false（参数取其他值）：不显示提示", async () => {
+    const { Page } = await loadPage();
+
+    const html = renderPage(Page, { ...submittedPage, submitted: false });
+
+    expect(html).not.toContain('role="status"');
+  });
+
+  it.each([
+    ["en", "Add a photo of your ID."],
+    ["zh-CN", "请上传证件照。"],
+  ])("action 返回了错误（%s）：字段错误就地显示，不显示成功提示", async (lang, error) => {
+    const { Page } = await loadPage();
+
+    const html = renderPage(Page, { ...submittedPage, lang }, {
+      errors: { idPhoto: "idPhotoMissing" },
+    });
+
+    // 字段错误确实渲染了（否定断言不是空过），成功提示不出现。
+    expect(html).toMatch(
+      new RegExp(`id="[^"]+-error"[^>]*>${error.replace(/[.?]/g, "\\$&")}<`),
+    );
+    expect(html).not.toContain('role="status"');
+  });
+});
+
+// 已通过时的重新提交说明（#2665，ADR 0021）：只有更换头像或证件到期才
+// 需要重新提交，说明出现在「重新提交」表单标题与 <Form> 之间。
+describe("/worker/identity 组件：已通过时的重新提交说明", () => {
+  it.each([
+    ["en", "You're already verified. Only resubmit if you're changing your photo or your ID has expired."],
+    ["zh-CN", "你已通过核验。只有更换头像或证件到期时才需要重新提交。"],
+  ])("verified（%s）：说明恰好一次", async (lang, hint) => {
+    const { loader, Page, commitLogin, store } = await loadPage();
+    const first = await submit(store);
+    await approve(store, first.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const data = await loader(loaderArgs(cookie));
+    expect(data.status).toBe("verified");
+    expect(data.canSubmit).toBe(true);
+
+    const html = renderPage(Page, { ...data, lang });
+
+    // 重新提交表单存在，说明按元素断言恰好出现一次。
+    expect(html.match(/<form/g)).toHaveLength(1);
+    expect(textsOf(html, "identity-verified-resubmit-hint")).toEqual([hint]);
+  });
+
+  it.each(
+    SCENARIOS.filter((scenario) => scenario.name !== "已通过"),
+  )("$name：不显示说明", async (scenario) => {
+    const { loader, Page, commitLogin, store } = await loadPage();
+    await scenario.seed(store);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const data = await loader(loaderArgs(cookie));
+
+    const html = renderPage(Page, data);
+
+    // 状态元素确实渲染了（否定断言不是空过）；表单该在时先确认在。
+    expect(textsOf(html, "identity-status")).toEqual([scenario.en]);
+    if (data.canSubmit) {
+      expect(html.match(/<form/g)).toHaveLength(1);
+    }
+    expect(textsOf(html, "identity-verified-resubmit-hint")).toEqual([]);
   });
 });
 

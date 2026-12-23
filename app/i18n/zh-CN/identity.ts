@@ -40,6 +40,8 @@ export default {
   "identity.form.submit": "提交审核",
   "identity.form.submitting": "提交中…",
   "identity.form.submitted": "已提交，我们会尽快审核。",
+  // 已通过时的重新提交说明（#2665，ADR 0021）
+  "identity.form.verifiedResubmitHint": "你已通过核验。只有更换头像或证件到期时才需要重新提交。",
   "identity.form.error.idPhotoMissing": "请上传证件照。",
   "identity.form.error.selfieMissing": "请上传本人自拍。",
   "identity.form.error.photoTooLarge": "照片太大（不超过 10 MB）。",
@@ -94,6 +96,8 @@ export default {
   "identity.banner.rejected": "你的身份核验被驳回，重新提交后才能抢单。",
   "identity.banner.expired": "证件已过期，请提交有效证件以继续抢单。",
   "identity.banner.link": "去核验",
+  // 待审核横幅的链接只是查看进度（#2681）
+  "identity.banner.linkPending": "查看进度",
   "identity.me.entry": "身份核验",
   // ── 头像替代文本（#2522）：{name} 由页面替换。 ──
   "identity.avatar.alt": "{name} 的头像",

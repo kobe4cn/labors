@@ -67,6 +67,8 @@ import {
 } from "../core/check-in-rejected";
 // 截止后签到（#2547）：isCheckInPastNoShowDeadlineError 收口 Core 的拒绝。
 import { isCheckInPastNoShowDeadlineError } from "../core/no-show-errors";
+// 申诉期限（#2671）：入口的过期判断与 Core 同一常量，不在页面重复写 7。
+import { NO_SHOW_APPEAL_WINDOW_MS } from "../core/dispute";
 import { mapSearchUrl } from "../core/map-link";
 import type { Assignment, GeoFix, LocalizedText } from "../core/ports";
 import {
@@ -361,6 +363,14 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // kind 不是 noShow（不存在这种组合，fail-closed）或没有记录都算 none：
   // 没判 No-show 时不读存储。每种状态最多查一次库，不随数据量增长。
   let noShowAppeal: "none" | "pending" | "resolved" = "none";
+  // 申诉期限（#2671）：判定（noShowAt）后 7×24 小时内可申诉，过期后入口
+  // 换成「申诉期已过」说明行。期限 Core 也用同一常量拒（双保险），这里
+  // 只负责隐藏入口；已经提过申诉的（pending / resolved）不受期限影响。
+  let appealWindowClosed = false;
+  // No-show 撤销（#2677 验收）：裁定撤销后 noShowAt 不会清（裁定只写
+  // disputes 表），−40 只看 noShowAt 会一直挂着。产品口径（状态签、时间线
+  // 也要标「已撤销」）确认前先把扣分行换成撤销说明，其余展示不动。
+  let noShowOverturned = false;
   if (assignment.noShowAt !== undefined) {
     const record = await disputes.get(assignment.id);
     if (record === undefined || record.kind !== "noShow") {
@@ -369,7 +379,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       noShowAppeal = "pending";
     } else {
       noShowAppeal = "resolved";
+      noShowOverturned = record.noShowVerdict === "noShowOverturned";
     }
+    appealWindowClosed =
+      new Date().getTime() >
+      assignment.noShowAt.getTime() + NO_SHOW_APPEAL_WINDOW_MS;
   }
   // 发起 Dispute 的入口（#1213）：只在 rejected 且从未进过 Dispute
   //（disputedAt === undefined）时下发 true——Rework 裁决退回返工的单
@@ -571,13 +585,17 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       assignment.noShowAt === undefined
         ? null
         : formatDateTime(assignment.noShowAt, lang),
+    // 扣分只在没撤销时下发；撤销后（#2677 验收）为 null，页面改显撤销
+    // 说明行，不再显示 −40。
     noShowDeduction:
-      assignment.noShowAt === undefined
+      assignment.noShowAt === undefined || noShowOverturned
         ? null
         : RELIABILITY_CONFIG.deductions.noShow,
     // No-show 申诉（#2622）：none 渲染表单、pending 渲染「申诉处理中」、
-    // resolved 两者都不渲染。
+    // resolved 两者都不渲染。申诉期已过（#2671）时 none 改渲染说明行。
     noShowAppeal,
+    appealWindowClosed,
+    noShowOverturned,
     // Check-in 照片两列合并（#407）：Assignment 上没有按照片区分的
     // 定位，全部共用同一个 checkInLocation；都没有时为 []。拍摄时间
     // （#412 / #1279）按 ref 查表，避免合并列表里旧单值列排在最前导致
@@ -833,6 +851,27 @@ function checkInPastNoShowDeadlineRejected(error: unknown) {
     return undefined;
   }
   return data({ checkInPastNoShowDeadline: true }, { status: 409 });
+}
+
+/**
+ * Core 拒绝申诉期外的 No-show 申诉（#2671，DisputeStateError
+ * "appeal window closed"）：窗口在 loader 渲染与 POST 之间关上时（页面
+ * 过期），allowsIntent 只看 withdrawn + noShowAt 会放行——必须在按类型
+ * 收口 409 之前判断。返回专用键 appealWindowClosed 而不是通用的
+ * conflict：这是表单级错误（期限过了，不是状态冲突），loader 重新加载后
+ * 申诉表单会被「申诉期已过」说明行替换。按 error.name + 消息片段判断、
+ * 不用 instanceof：测试 resetModules 后 class 不是同一个（写法同
+ * raiseNoShowAppeal 分支的其他 DisputeStateError）。
+ */
+function appealWindowClosedRejected(error: unknown) {
+  if (
+    !(error instanceof Error) ||
+    error.name !== "DisputeStateError" ||
+    !error.message.includes("appeal window closed")
+  ) {
+    return undefined;
+  }
+  return data({ appealWindowClosed: true }, { status: 409 });
 }
 
 /**
@@ -1165,6 +1204,12 @@ export async function action({ request, params }: Route.ActionArgs) {
       );
       return redirect(`/worker/assignments/${params.assignmentId}`);
     } catch (error) {
+      // 申诉期已过（#2671）：先于按类型的 409 判断——同样是
+      // DisputeStateError，但语义是表单错误不是状态冲突。
+      const windowClosed = appealWindowClosedRejected(error);
+      if (windowClosed !== undefined) {
+        return windowClosed;
+      }
       const errorName = error instanceof Error ? error.name : undefined;
       if (
         errorName === "DisputeAlreadyExistsError" ||
@@ -1622,7 +1667,7 @@ function WarrantyClaimsCard({
 }
 
 export default function WorkerAssignmentPage() {
-  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, minPhotos, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, warrantyClaims, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, approvedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, pickupMapUrl, dropoffMapUrl, cargoSize, cargoWeightKg, pickedUpAt, assignmentId, canCheckIn, checkInOpensAtText, noShowAtText, noShowDeduction, noShowAppeal, checkInTarget, evidenceTarget, chatHistoryOnly } =
+  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, minPhotos, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, warrantyClaims, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, approvedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, pickupMapUrl, dropoffMapUrl, cargoSize, cargoWeightKg, pickedUpAt, assignmentId, canCheckIn, checkInOpensAtText, noShowAtText, noShowDeduction, noShowAppeal, appealWindowClosed, noShowOverturned, checkInTarget, evidenceTarget, chatHistoryOnly } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const submit = useSubmit();
@@ -1899,8 +1944,12 @@ export default function WorkerAssignmentPage() {
           插值，写法同 checkInOpensAtHint）。申诉（#2622）按 loader 下发的
           noShowAppeal 分流：none 渲染申诉表单（只收说明、不收照片，#2619），
           pending 显示「申诉处理中」，已裁定的两者都不显示。提交后单子仍是
-          withdrawn，表单随 loader 重跑换成「申诉处理中」。 */}
-      {noShowAtText !== null && noShowDeduction !== null && (
+          withdrawn，表单随 loader 重跑换成「申诉处理中」。申诉期已过
+          （#2671）时 none 不再渲染表单，换成「申诉期已过」说明行；期限
+          判断与 Core 同一常量，loader 已算好。判定被撤销（#2677 验收）时
+          扣分行换成撤销说明（loader 下发 noShowDeduction = null），状态签
+          与时间线照旧——完整口径待产品确认。 */}
+      {noShowAtText !== null && (
         <Card>
           <h3 className="text-base font-semibold">
             {t(lang, "worker.assignment.noShow.title")}
@@ -1911,12 +1960,19 @@ export default function WorkerAssignmentPage() {
               {noShowAtText}
             </span>
           </p>
-          <p className="mt-1 text-sm font-medium text-destructive">
-            {t(lang, "worker.assignment.noShow.deduction")
-              .split("{n}")
-              .join(String(noShowDeduction))}
-          </p>
-          {noShowAppeal === "none" && (
+          {noShowDeduction !== null && (
+            <p className="mt-1 text-sm font-medium text-destructive">
+              {t(lang, "worker.assignment.noShow.deduction")
+                .split("{n}")
+                .join(String(noShowDeduction))}
+            </p>
+          )}
+          {noShowOverturned && (
+            <p className="mt-1 text-sm font-medium">
+              {t(lang, "worker.assignment.noShow.overturned")}
+            </p>
+          )}
+          {noShowAppeal === "none" && !appealWindowClosed && (
             <Form
               method="post"
               encType="multipart/form-data"
@@ -1947,6 +2003,11 @@ export default function WorkerAssignmentPage() {
                 {t(lang, "worker.assignment.noShow.appeal.button")}
               </Button>
             </Form>
+          )}
+          {noShowAppeal === "none" && appealWindowClosed && (
+            <p className="mt-3 text-sm text-muted-foreground">
+              {t(lang, "worker.assignment.noShow.appeal.windowClosed")}
+            </p>
           )}
           {noShowAppeal === "pending" && (
             <p className="mt-3 text-sm font-medium">

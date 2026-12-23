@@ -9,12 +9,28 @@
 // 到期时刻是「最后有效日次日的 NZ 00:00」，显示 Operator 定的那一天要往前
 // 退 1 毫秒再取日期。页头有返回列表的链接（#1940），写法照 Claim 详情页。
 // 页头旁显示 Worker 头像（#2522，ADR 0021）：Operator 不受 Requester 的
-// 7 天窗口限制，有通过的核验就显示。
-import { Link, data, useLoaderData } from "react-router";
+// 7 天窗口限制，有通过的核验就显示。页头与 Ban 历史表之间有只读的身份
+// 核验区块（#2649，15b/15；#2683 并入）：状态、证件类型、有效期、最近一次
+// 审核时间（按界面语言格式化）、被驳回过时的最近一次驳回理由，以及证件照
+// 是否已删除、证件照与自拍。法定姓名与证件号码不在本页显示（用户
+// 2026-12-23 拍板，ADR 0021）：loader 不解密，也不下发明文与任何 *Enc
+// 密文。五个核验查询各一次、并行，次数不随记录条数与有无「调查中」标记
+// 变化。「调查中，暂停删除」标记由本页 action 接上（#2650，15c/15）：
+// general、finance 两档都能标记 / 取消，原因必填；存储与删除调度跳过已
+// 由 #2532 / #2524 做好。标记顺序依次挡下：跨站 POST、非 Operator、
+// 未知 intent、形状非法的 id、不存在或不是 Worker（统一 404，不暴露目标
+// 是否存在），被挡时 hold 不变；原因可能含个人信息（ADR 0021），不进日志。
+import { Link, data, redirect, useActionData, useLoaderData } from "react-router";
 import type { Route } from "./+types/operator.workers.$id";
 
 import { commandsFor } from "../auth/commands";
 import { requireOperator } from "../auth/session.server";
+import { isPlausibleId } from "../core/ids";
+import {
+  identityStatusFromLatest,
+  type IdentityVerification,
+  type LatestRejection,
+} from "../core/identity-verification";
 import { isWorkerBanError } from "../core/marketplace";
 import {
   getServerIdentityVerificationStore,
@@ -22,12 +38,23 @@ import {
 } from "../core/marketplace.server";
 import type { WorkerBanEvent } from "../core/worker-ban-state";
 import { getServerRepository } from "../db/repository.server";
+import { readFormData } from "../form.server";
+import { rejectCrossSitePost } from "../http.server";
 import { t, type Lang } from "../i18n";
 import { formatDateTime, localDayKey } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { fillTemplate } from "../i18n/template";
+import { parseRetentionHoldReason } from "../operator/retention-hold-reason";
+import { singleString } from "../operator/category-form";
+import {
+  WorkerIdentitySection,
+  holdReasonErrorOf,
+  type WorkerIdentityDetailsView,
+  type WorkerIdentityView,
+} from "../operator/worker-identity-section";
 import { loadUserNames } from "../operator/user-names";
 import { workerAvatarSrc } from "../photos/avatar-src";
+import { isValidPhotoRef } from "../photos/photo-ref";
 import { DataTable, type DataTableColumn } from "../ui/data-table";
 import { PageHeader } from "../ui/page-header";
 import { WorkerAvatar } from "../ui/worker-avatar";
@@ -60,25 +87,111 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     }
     throw error;
   }
-  // Worker 本人 + 各事件的操作人，去重后一次批量取（查库次数不随行数
-  // 与人数增长，#1396）；名字的回落口径集中在 loadUserNames。
+  // 身份核验区块（#2649 / #2683）：五个核验查询并行、各一次，次数不随
+  // 记录条数与有无「调查中」标记变化。latestVerifiedFor 取最新一条通过的
+  // 记录（#2648），「当前通过」的判定与 verifiedWorkerIds 同口径（最新一条
+  // verified 的有效期 >= 今天）；latestRejectedFor 复用审核页的批量查询
+  //（#2664），只传本 Worker 一个 id。
+  const identityStore = getServerIdentityVerificationStore();
+  const [latest, latestVerified, latestRejections, hold, undeletedIdPhotos] =
+    await Promise.all([
+      identityStore.latestFor(params.id),
+      identityStore.latestVerifiedFor(params.id),
+      identityStore.latestRejectedFor([params.id]),
+      identityStore.retentionHoldFor(params.id),
+      identityStore.undeletedIdPhotosFor(params.id),
+    ]);
+  const today = localDayKey(new Date());
+  const summary = identityStatusFromLatest(
+    latest,
+    latestVerified !== undefined && latestVerified.expiresOn >= today,
+  );
+  // Worker 本人 + 各事件的操作人 + 标记的操作人（hold.by 并进同一批，
+  // 不单独查），去重后一次批量取（查库次数不随行数与人数增长，#1396）；
+  // 名字的回落口径集中在 loadUserNames。
   const nameOf = await loadUserNames(
     getServerRepository(),
-    [params.id, ...events.map((event) => event.operatorId)],
+    [
+      params.id,
+      ...events.map((event) => event.operatorId),
+      ...(hold === null ? [] : [hold.by]),
+    ],
     lang,
   );
   // 头像在 404 门之后查（id 已确认是 Worker）；没有通过的核验时为 null。
-  const avatarSrc = await workerAvatarSrc(
-    getServerIdentityVerificationStore(),
-    params.id,
-  );
+  const avatarSrc = await workerAvatarSrc(identityStore, params.id);
+  const identity: WorkerIdentityView = {
+    status: summary.status,
+    pendingResubmission: summary.pendingResubmission === true,
+    details:
+      latest === undefined
+        ? null
+        : identityDetailsOf(
+            lang,
+            latest,
+            latestVerified,
+            latestRejections.get(params.id),
+            undeletedIdPhotos,
+          ),
+    hold:
+      hold === null
+        ? null
+        : {
+            reason: hold.reason,
+            operatorName: nameOf(hold.by),
+            atLabel: formatDateTime(hold.at, lang),
+          },
+  };
   // 逐行下发拼好的展示串：行里没有手机号，也没有 User 对象。
   return {
     lang,
     workerName: nameOf(params.id),
     avatarSrc,
     rows: events.map((event) => historyRowOf(lang, event, nameOf)),
+    identity,
   };
+}
+
+/**
+ * 最新一条核验记录的详情（记录只追加），逐字段挑、不展开记录对象（记录上
+ * 带 legalNameEnc / idNumberEnc，不能下发）：证件类型、有效期与照片取
+ * 最新一条。最近一次审核时间取最新一条通过与最近一次驳回两者 reviewedAt
+ * 中较晚的那个（审核过的记录只会是这两种）；只要被驳回过就带最近一次驳回
+ * 理由，当前已通过或待审核时也带（#2683 定的口径）。证件照删除时刻在记录
+ * 上（#2524 只写时间戳、不清 ref），undeletedIdPhotosFor 不含这条记录即
+ * 已删；ref 形状不合格（如种子数据的占位 ref）按没有照片处理，不拼
+ * /photos 链接。
+ */
+function identityDetailsOf(
+  lang: Lang,
+  latest: IdentityVerification,
+  latestVerified: IdentityVerification | undefined,
+  latestRejection: LatestRejection | undefined,
+  undeletedIdPhotos: readonly { id: string; idPhotoRef: string }[],
+): WorkerIdentityDetailsView {
+  const idPhotoDeleted = !undeletedIdPhotos.some((photo) => photo.id === latest.id);
+  const reviewedAt = laterOf(latestVerified?.reviewedAt, latestRejection?.reviewedAt);
+  return {
+    documentType: latest.documentType,
+    expiresOn: latest.expiresOn,
+    reviewedAtLabel: reviewedAt === undefined ? null : formatDateTime(reviewedAt, lang),
+    rejectReason: latestRejection?.rejectReason ?? null,
+    idPhotoDeleted,
+    idPhotoSrc:
+      !idPhotoDeleted && isValidPhotoRef(latest.idPhotoRef)
+        ? `/photos/${latest.idPhotoRef}`
+        : null,
+    selfieSrc: isValidPhotoRef(latest.selfieRef)
+      ? `/photos/${latest.selfieRef}`
+      : null,
+  };
+}
+
+/** 两个可选时刻中较晚的一个；都没有时为 undefined。 */
+function laterOf(a: Date | undefined, b: Date | undefined): Date | undefined {
+  if (a === undefined) return b;
+  if (b === undefined) return a;
+  return a.getTime() >= b.getTime() ? a : b;
 }
 
 function historyRowOf(
@@ -103,6 +216,56 @@ function historyRowOf(
   };
 }
 
+/**
+ * 「调查中，暂停删除」标记（#2650）：intent=set 带原因、intent=clear 取消。
+ * 写前依次挡下跨站 POST、非 Operator（不传 permission，两档都放行，ADR
+ * 0006）、未知 intent、形状非法的 id、不存在或不是 Worker（统一 404），
+ * 被挡时 hold 不变；原因校验失败返回 400 和字段错误，页面回显。标记时刻
+ * 用调用 Store 前的当前时刻；标记人是登录 Operator（不读表单）。成功
+ * redirect 回本页（POST → GET，区块按 loader 的新数据渲染）。
+ */
+export async function action({ request, params }: Route.ActionArgs) {
+  const forbidden = rejectCrossSitePost(request);
+  if (forbidden) {
+    throw forbidden;
+  }
+  const user = await requireOperator(request);
+  const form = await readFormData(request);
+  // intent 值严格相等且恰好一个（getAll）：空串、大小写变体、重复键一律
+  // 400，不落到任何分支。
+  const intents = form.getAll("intent");
+  const intent = intents.length === 1 ? intents[0] : undefined;
+  if (intent !== "set" && intent !== "clear") {
+    return data(null, { status: 400 });
+  }
+  // id 形状非法、不存在、不是 Worker：统一 404（同 loader，core 对这三种
+  // 情况也不区分；404 要 throw 交给 ErrorBoundary，见 #226）。
+  if (!isPlausibleId(params.id)) {
+    throw data(null, { status: 404 });
+  }
+  const target = await getServerRepository().getUser(params.id);
+  if (target === undefined || target.role !== "worker") {
+    throw data(null, { status: 404 });
+  }
+  const store = getServerIdentityVerificationStore();
+  if (intent === "set") {
+    // 原因校验失败返回 400 落到原因字段，hold 不变；非字符串不隐式转
+    // 字符串（singleString 只收单值字符串）。
+    const reason = parseRetentionHoldReason(singleString(form, "reason"));
+    if ("error" in reason) {
+      return data({ reasonError: reason.error }, { status: 400 });
+    }
+    await store.setRetentionHold(params.id, {
+      reason: reason.text,
+      by: user.id,
+      at: new Date(),
+    });
+  } else {
+    await store.clearRetentionHold(params.id);
+  }
+  return redirect(`/operator/workers/${params.id}`);
+}
+
 export function meta({ loaderData }: Route.MetaArgs) {
   // 404 / 403 时框架不走本模块的 meta，loaderData 回退默认语言 en。
   return [
@@ -111,7 +274,10 @@ export function meta({ loaderData }: Route.MetaArgs) {
 }
 
 export default function OperatorWorkerBanHistoryPage() {
-  const { lang, workerName, avatarSrc, rows } = useLoaderData<typeof loader>();
+  const { lang, workerName, avatarSrc, rows, identity } =
+    useLoaderData<typeof loader>();
+  // 标记表单的字段错误（action 400 时下发）；过了序列化，先确认形状再取。
+  const reasonError = holdReasonErrorOf(useActionData<typeof action>());
   // seq 是全平台共用序号，不下发；行 key 在组件里按位置生成。
   const keyedRows = rows.map((row, index) => ({ ...row, key: index }));
   const columns: DataTableColumn<(typeof keyedRows)[number]>[] = [
@@ -171,6 +337,8 @@ export default function OperatorWorkerBanHistoryPage() {
           />
         </div>
       </div>
+      {/* 身份核验区块（#2649）：在页头与 Ban 历史表之间；标记表单的错误由本页 action 下发（#2650）。 */}
+      <WorkerIdentitySection lang={lang} identity={identity} reasonError={reasonError} />
       <DataTable
         columns={columns}
         rows={keyedRows}
