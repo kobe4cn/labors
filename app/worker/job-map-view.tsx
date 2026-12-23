@@ -176,9 +176,8 @@ function addBasemap(map: L.Map, key: string, isCurrent: () => boolean): void {
   // map._layers、_glMap 还是 undefined，之后 map.remove() 会在插件的
   // onRemove 里对 undefined 调 remove() 崩掉。先垫一个 no-op 桩——建图
   // 成功会被真图覆盖，失败路径 removeLayer 才能干净走完 onRemove。
-  (glLayer as unknown as { _glMap: { remove(): void } })._glMap = {
-    remove() {},
-  };
+  // _glMap 是插件私有字段、类型里没有，用 Object.assign 垫而不做类型断言。
+  Object.assign(glLayer, { _glMap: { remove() {} } });
   try {
     glLayer.addTo(map);
   } catch {

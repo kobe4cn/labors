@@ -93,7 +93,7 @@ export function basemapTileUrl(key: string): string {
 /**
  * 样式引用请求补 api 参数（#2635，transformRequest 用）：样式 JSON 里的
  * 矢量瓦片、字形、sprite 地址不带 api 参数，LINZ 会拒绝——host 是
- * basemaps.linz.govt.nz 且没有 api 参数时追加 URL 编码的 key；其他 host、
+ * basemaps.linz.govt.nz（https）且没有 api 参数时追加 URL 编码的 key；其他 host、
  * 已带 api 的、解析不了的 URL（相对地址、空串等）一律原样返回。
  * 在原始字符串上追加而不是 new URL(...).toString() 重序列化：URL 会把
  * 路径里的模板占位符 {} 百分号编码（{z} 变 %7Bz%7D），瓦片 / 字形模板
@@ -106,20 +106,27 @@ export function withBasemapKey(url: string, key: string): string {
   } catch {
     return url;
   }
-  if (parsed.host !== "basemaps.linz.govt.nz" || parsed.searchParams.has("api")) {
+  // 只给 https 的 LINZ 请求补 key：明文 http 不带 key 出去。
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.host !== "basemaps.linz.govt.nz" ||
+    parsed.searchParams.has("api")
+  ) {
     return url;
-  }
-  let separator: string;
-  if (parsed.search === "" || parsed.search === "?") {
-    separator = "?";
-  } else if (parsed.search.endsWith("&")) {
-    separator = "";
-  } else {
-    separator = "&";
   }
   // api 是查询参数，有 fragment 时要插在 # 前面。
   const withoutHash =
     parsed.hash === "" ? url : url.slice(0, url.length - parsed.hash.length);
+  // 末尾只有一个 ? 时 URL 的 search 是空串，按原始字符串判断分隔符，
+  // 免得拼出 ??api=。
+  let separator: string;
+  if (withoutHash.endsWith("?") || withoutHash.endsWith("&")) {
+    separator = "";
+  } else if (parsed.search === "") {
+    separator = "?";
+  } else {
+    separator = "&";
+  }
   return `${withoutHash}${separator}api=${encodeURIComponent(key)}${parsed.hash}`;
 }
 

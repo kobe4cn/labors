@@ -280,6 +280,20 @@ describe("withBasemapKey", () => {
     ).toBe("https://basemaps.linz.govt.nz/v1/styles/topographic.json?api=k1#a");
   });
 
+  it("末尾只有一个 ?（search 为空）：不再多加一个 ?", () => {
+    expect(
+      withBasemapKey("https://basemaps.linz.govt.nz/v1/sprites/topographic?", "k1"),
+    ).toBe("https://basemaps.linz.govt.nz/v1/sprites/topographic?api=k1");
+    expect(
+      withBasemapKey("https://basemaps.linz.govt.nz/v1/sprites/topographic?#a", "k1"),
+    ).toBe("https://basemaps.linz.govt.nz/v1/sprites/topographic?api=k1#a");
+  });
+
+  it("非 https 的 LINZ 地址：不补 key，原样返回", () => {
+    const url = "http://basemaps.linz.govt.nz/v1/tiles/topographic/5/3/7.pbf";
+    expect(withBasemapKey(url, "k1")).toBe(url);
+  });
+
   it("模板占位符 {} 不被百分号编码", () => {
     expect(
       withBasemapKey(
