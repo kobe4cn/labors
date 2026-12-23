@@ -2442,7 +2442,7 @@ scheduler 各执行一次 `aws ecs update-service --force-new-deployment`
    ——NULL 对 `NOT LIKE` 求值不成立，只写 `NOT LIKE` 会把这种行漏掉，
    删了旧密钥就再也解不开。）
 6. 从 secret 的 `BANK_ACCOUNT_ENCRYPTION_KEYS` 里删掉旧密钥（确认第 5 步
-   两条都为 0 之后再删，否则旧密文解不开），然后照第 2 步再对两个服务
+   三张表都为 0 之后再删，否则旧密文解不开），然后照第 2 步再对两个服务
    强制重新部署一次——正在跑的任务还带着带旧密钥的环境变量，不重启就
    一直留着。
 7. **旧密钥离线归档，不要直接销毁**：轮换前的备份（PITR、事故切换留下的
