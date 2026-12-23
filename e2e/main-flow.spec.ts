@@ -35,6 +35,7 @@ import { PostgresIdentityVerificationStore } from "../app/db/postgres-identity-v
 import {
   formatDateTime,
   formatDayKey,
+  formatTimeWindow,
   localDayKey,
 } from "../app/i18n/datetime";
 import { nzLocalToUtc } from "../app/i18n/nz-time";
@@ -45,6 +46,7 @@ import { sourceHashOf } from "../app/core/translation";
 import { tierForWorker } from "../app/core/tier";
 import { REWORK_WINDOW_MS } from "../app/core/acceptance";
 import { maskNzBankAccount } from "../app/worker/bank-account";
+import { toDateTimeLocalValue } from "../app/requester/reopen-end-form";
 import {
   decryptBankAccountNumber,
   decryptSensitiveText,
@@ -5116,6 +5118,62 @@ test.describe.serial("主链路", () => {
       const unchanged = await repo.getJob(shortJob.id);
       expect(unchanged?.status).toBe("grabbed");
       expect(unchanged?.reopenedAt).toBeUndefined();
+
+      // 1b. 延长后重新放出（#2706，票面 Browser check）：剩余 85 分钟的
+      //     卡片给「Extend the Time Window to after X…」提示、datetime-local
+      //     结束时间输入框和「Extend and re-release」按钮（没有上面的直接
+      //     重新放出按钮）。绕过 max 直接 POST 原结束 + 12 小时 + 1 分钟：
+      //     400，Job 不变；填 X 之后的时间提交：待抢单、Time Window 结束
+      //     时间是刚填的值。
+      const noShowCard = page.locator("div", { has: noShowHeading }).last();
+      await expect(
+        noShowCard.getByText(/^Extend the Time Window to after .+ to re-release this job$/),
+      ).toBeVisible();
+      const newEndInput = noShowCard.getByLabel("New Time Window end");
+      await expect(newEndInput).toHaveAttribute("type", "datetime-local");
+      const inputMin = await newEndInput.getAttribute("min");
+      expect(inputMin).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/);
+      await expect(newEndInput).toHaveValue(inputMin!);
+      const extendButton = noShowCard.getByRole("button", {
+        name: "Extend and re-release",
+      });
+      await expect(extendButton).toHaveCount(1);
+      const originalEnd = unchanged!.timeWindow.end;
+      const tooLate = toDateTimeLocalValue(
+        new Date(originalEnd.getTime() + 12 * 60 * 60_000 + 60_000),
+      );
+      const tooLateStatus = await page.evaluate(
+        async ({ path, newEnd }) => {
+          const response = await fetch(path, {
+            method: "POST",
+            body: new URLSearchParams({ intent: "reopen", newEnd }),
+          });
+          return response.status;
+        },
+        { path: `/requester/jobs/${shortJob.id}`, newEnd: tooLate },
+      );
+      expect(tooLateStatus).toBe(400);
+      const stillNoShow = await repo.getJob(shortJob.id);
+      expect(stillNoShow?.status).toBe("grabbed");
+      expect(stillNoShow?.timeWindow.end).toEqual(originalEnd);
+      expect(stillNoShow?.reopenedAt).toBeUndefined();
+      // 填 X 之后 15 分钟（min 本身就是整分的新西兰墙钟值）。
+      const minUtc = nzLocalToUtc(...(inputMin!.split("T") as [string, string]));
+      const chosenEnd = new Date(minUtc!.getTime() + 15 * 60_000);
+      await newEndInput.fill(toDateTimeLocalValue(chosenEnd));
+      await extendButton.click();
+      await expect(
+        badge.getByText("Waiting for a worker", { exact: true }),
+      ).toBeVisible();
+      await expect(noShowHeading).toHaveCount(0);
+      const extended = await repo.getJob(shortJob.id);
+      expect(extended?.status).toBe("open");
+      expect(extended?.timeWindow.end).toEqual(chosenEnd);
+      await expect(
+        page.getByText(formatTimeWindow(extended!.timeWindow, "en"), {
+          exact: true,
+        }),
+      ).toBeVisible();
 
       // 2. 剩余足够：卡片里有按钮；状态签是 No-show 专用签，不是
       //    Worker withdrew；通用「Cancel job」是次要样式，卡片里的
