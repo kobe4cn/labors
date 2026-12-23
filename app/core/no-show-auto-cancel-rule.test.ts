@@ -397,6 +397,40 @@ describe("noShowAutoCancelRule", () => {
     expect(opsAlertLines(alert)).toEqual([]);
   });
 
+  it("输给手动取消（核对通过后、写库前被手动取消抢先）：静默跳过，账本只有手动取消那一套，无告警", async () => {
+    // Promise.all 那条在 InMemory 下总是规则先写成，走不到这条分支；这里
+    // 在规则核对当前 Assignment 之后、cancelNoShowJob 写库之前确定性地插
+    // 进一次手动取消：规则手上仍是旧的 withdrawn 行、能通过核对，随后
+    // cancelNoShowJob 条件不满足抛 concurrent state change。
+    const { clock, repo, marketplace, job, rule } =
+      await noShowJudged(JUDGED_TWO_HOURS_FIRST);
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+    const realListAssignments = repo.listAssignments.bind(repo);
+    let ledgerAfterManual: Awaited<ReturnType<typeof marketplace.getLedger>> | undefined;
+    vi.spyOn(repo, "listAssignments").mockImplementationOnce(async () => {
+      const snapshot = await realListAssignments();
+      await marketplace.cancelJob("r1", job.id);
+      ledgerAfterManual = await marketplace.getLedger();
+      return snapshot;
+    });
+    clock.set(DEADLINE_TWO_HOURS_FIRST);
+
+    await expect(rule(clock.now())).resolves.toBeUndefined();
+
+    // 插桩确实生效、手动取消写了两笔退款（否则下面的整体比对可能空过）。
+    expect(ledgerAfterManual).toBeDefined();
+    expect(
+      ledgerAfterManual?.filter((e) => e.memo === "Refund Secured Amount"),
+    ).toHaveLength(1);
+    expect(
+      ledgerAfterManual?.filter((e) => e.memo === "Refund Service Fee"),
+    ).toHaveLength(1);
+    expect((await marketplace.getJob(job.id))?.status).toBe("cancelled");
+    // 规则一条分录没加：账本与手动取消后整体相同。
+    expect(await marketplace.getLedger()).toEqual(ledgerAfterManual);
+    expect(opsAlertLines(alert)).toEqual([]);
+  });
+
   it("取消抛非并发错误：恰好一条告警（完整文案），规则不抛、Job 不动", async () => {
     const { clock, repo, marketplace, job, rule } =
       await noShowJudged(JUDGED_TWO_HOURS_FIRST);
