@@ -6048,6 +6048,16 @@ describe("/requester/jobs/:jobId：No-show 后延长重新放出（#2706）", ()
     expect(JSON.stringify(data.reopen)).not.toContain("inputMin");
   });
 
+  it("门槛已满足（时钟停在 20:30Z，剩 90 分钟 = 宽限 30 + 路程 60）：loader 下发 canReopen true、reopen null，不给延长提示与输入框（只留 #2660 的按钮）", async () => {
+    const { requesterJobDetail, job, cookie } = await noShowJudgedJob();
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { canReopen: boolean; reopen: unknown };
+    expect(data.canReopen).toBe(true);
+    expect(data.reopen).toBeNull();
+  });
+
   it("newEnd 早于当前结束时间（Core earlier）→ 400 error=reopenEnd，单、Assignment、账本都不动", async () => {
     const { requesterJobDetail, job, grabbed, cookie } =
       await extendableNoShowJob();
