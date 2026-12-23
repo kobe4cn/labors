@@ -24057,6 +24057,20 @@ test.describe.serial("主链路", () => {
       baseURL: process.env.E2E_BASE_URL,
     });
     try {
+      // #2649：Worker 还没提交核验时，Operator Worker 详情页的身份核验区块
+      // 显示「Not submitted」、没有字段与照片，Ban 历史表照常渲染。
+      const operatorPage = await operatorContext.newPage();
+      await login(operatorPage, IV_APPROVE_OPERATOR_PHONE, `/operator/workers/${worker.id}`);
+      const identitySection = operatorPage
+        .getByRole("heading", { level: 2, name: "Identity verification" })
+        .locator("../..");
+      await expect(
+        operatorPage.getByTestId("operator-worker-identity-status"),
+      ).toHaveText("Not submitted");
+      await expect(identitySection.locator("dl")).toHaveCount(0);
+      await expect(identitySection.locator("img")).toHaveCount(0);
+      await expect(operatorPage.getByText("No ban history.")).toBeVisible();
+
       // Worker 走 UI 提交一条待审核的核验；抢单页有未核验横幅。
       const workerPage = await workerContext.newPage();
       await login(workerPage, IV_APPROVE_WORKER_PHONE, "/worker/identity");
@@ -24073,8 +24087,7 @@ test.describe.serial("主链路", () => {
       await workerPage.goto("/worker/jobs");
       await expect(workerPage.locator("#identity")).toBeVisible();
 
-      const operatorPage = await operatorContext.newPage();
-      await login(operatorPage, IV_APPROVE_OPERATOR_PHONE, "/operator/identity");
+      await operatorPage.goto("/operator/identity");
       // 队列里可能还有别的用例留下的待审记录：按 Worker（没有显示名时显示
       // id）定位到这一条。
       const row = operatorPage
@@ -24152,6 +24165,48 @@ test.describe.serial("主链路", () => {
       expect(decryptSensitiveText("idNumber", worker.id, record.id_number_enc)).toBe(
         idNumber,
       );
+
+      // #2649 / #2683：Operator Worker 详情页的身份核验区块显示「Verified」、
+      // 证件类型、Operator 改过的有效期与最近一次审核时间，证件照与自拍都走
+      // /photos/<ref>；法定姓名与证件号码不在本页显示（2026-12-23 拍板，
+      // ADR 0021），页面与 .data 都不含明文、密文键与密文串。驳回理由、
+      // 证件照已删、查库次数与其他页面不含明文由
+      // app/routes/operator.workers.$id.test.ts 覆盖。
+      await operatorPage.goto(`/operator/workers/${worker.id}`);
+      await expect(
+        operatorPage.getByTestId("operator-worker-identity-status"),
+      ).toHaveText("Verified");
+      await expect(identitySection.getByText("NZ driver licence")).toBeVisible();
+      await expect(
+        identitySection.getByText(formatDayKey(correctedExpiry, "en")),
+      ).toBeVisible();
+      await expect(
+        operatorPage.getByTestId("operator-worker-identity-reviewed-at"),
+      ).not.toHaveText("Not reviewed yet");
+      await expect(
+        operatorPage.getByTestId("operator-worker-identity-reject-reason"),
+      ).toHaveCount(0);
+      await expect(identitySection).not.toContainText(legalName);
+      await expect(identitySection).not.toContainText(idNumber);
+      const idPhoto = identitySection.getByRole("img", {
+        name: "ID photo submitted by the Worker",
+      });
+      const selfie = identitySection.getByRole("img", {
+        name: "Selfie submitted by the Worker",
+      });
+      await expect(idPhoto).toHaveAttribute("src", /^\/photos\/[0-9a-f-]{36}$/);
+      await expect(selfie).toHaveAttribute("src", /^\/photos\/[0-9a-f-]{36}$/);
+      await expect(operatorPage.getByText("No ban history.")).toBeVisible();
+      const detailData = await operatorPage.request.get(
+        `/operator/workers/${worker.id}.data`,
+      );
+      expect(detailData.status()).toBe(200);
+      const detailBody = await detailData.text();
+      expect(detailBody).not.toContain("Enc");
+      expect(detailBody).not.toContain(legalName);
+      expect(detailBody).not.toContain(idNumber);
+      expect(detailBody).not.toContain(record.legal_name_enc);
+      expect(detailBody).not.toContain(record.id_number_enc);
 
       // Worker 收到一条「已通过」的身份核验通知；抢单页不再有未核验横幅。
       await workerPage.goto("/worker/notifications");
