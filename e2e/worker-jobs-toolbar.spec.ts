@@ -268,6 +268,34 @@ for (const device of DEVICES) {
         });
         expect(covered, "工具行中心点被别的元素盖住").toBe(false);
         await takeShot(testInfo, `worker-2628-toolbar-${device.key}-${lang}-map.png`, page);
+
+        // 5. 地图视图滚到底（浏览器验收补充）：地图框比滚动区剩余高度高时
+        //    要滚动，滚动后工具行吸顶压在地图框上方——左、中、右三点
+        //    elementFromPoint 都命中工具行（地图框 isolate 后 Leaflet 图层与
+        //    署名层 z-[1000] 越不过 z-[1100] 的工具行）。
+        await shellScroller(page).evaluate((el) => {
+          el.scrollTop = el.scrollHeight;
+        });
+        const stuckHeaderBox = await header.boundingBox();
+        const stuckToolbarBox = await toolbar.boundingBox();
+        expect(stuckHeaderBox).not.toBeNull();
+        expect(stuckToolbarBox).not.toBeNull();
+        expect(stuckToolbarBox!.y).toBeGreaterThanOrEqual(
+          stuckHeaderBox!.y + stuckHeaderBox!.height,
+        );
+        const hits = await page.evaluate(({ x, y, width }) => {
+          const tb = document.querySelector('[data-testid="jobs-toolbar"]');
+          return [0.1, 0.5, 0.9].map((f) => {
+            const el = document.elementFromPoint(x + width * f, y);
+            return el !== null && tb !== null && tb.contains(el);
+          });
+        }, {
+          x: stuckToolbarBox!.x,
+          y: stuckToolbarBox!.y + stuckToolbarBox!.height / 2,
+          width: stuckToolbarBox!.width,
+        });
+        expect(hits, "地图视图滚动后工具行被地图盖住").toEqual([true, true, true]);
+        await takeShot(testInfo, `worker-2628-toolbar-${device.key}-${lang}-map-scrolled.png`, page);
       } finally {
         await context.close();
       }
