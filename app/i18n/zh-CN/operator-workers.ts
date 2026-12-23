@@ -51,6 +51,33 @@ const zhCN: Record<keyof typeof enOperatorWorkers, string> = {
   "operator.workers.detail.action.ban": "下 Ban",
   "operator.workers.detail.action.unban": "解除",
   "operator.workers.detail.empty": "无历史。",
+  // 只读身份核验区块（#2649，15b/15；#2683 并入）：法定姓名与证件号码不在
+  // 本页显示（2026-12-23 拍板，ADR 0021）。状态与证件类型的取值文案复用
+  // 现有 identity.status.* / identity.documentType.*；照片的标签与替代文本
+  // 复用 identity.review.*。
+  "operator.workers.detail.identity.title": "身份核验",
+  "operator.workers.detail.identity.documentType": "证件类型",
+  "operator.workers.detail.identity.expiresOn": "有效期",
+  "operator.workers.detail.identity.reviewedAt": "最近审核时间",
+  "operator.workers.detail.identity.notReviewed": "尚未审核",
+  "operator.workers.detail.identity.rejectReason": "最近一次驳回理由",
+  "operator.workers.detail.identity.idPhotoDeleted": "证件照已删除",
+  // 「调查中，暂停删除」标记（#2650，15c/15）：标记表单（原因必填）与
+  // 标记显示（标记人、时间、原因）。原因可能含个人信息（ADR 0021），
+  // 只在本页回显 Operator 填的原文，不进日志。
+  "operator.workers.detail.identity.hold.set": "标记调查中",
+  "operator.workers.detail.identity.hold.setSubmitting": "标记中…",
+  "operator.workers.detail.identity.hold.clear": "取消标记",
+  "operator.workers.detail.identity.hold.clearSubmitting": "取消中…",
+  "operator.workers.detail.identity.hold.reasonLabel": "原因",
+  "operator.workers.detail.identity.hold.banner": "调查中，暂停删除",
+  "operator.workers.detail.identity.hold.setBy": "标记人",
+  "operator.workers.detail.identity.hold.at": "标记时间",
+  "operator.workers.detail.identity.hold.reason": "原因",
+  "operator.workers.detail.identity.hold.error.reasonMissing": "标记时必须填写原因。",
+  "operator.workers.detail.identity.hold.error.reasonTooLong": "原因不能超过 500 字。",
+  "operator.workers.detail.identity.hold.error.invalidCharacters":
+    "原因不合法：不能为空，也不能包含控制字符。",
 };
 
 export default zhCN;

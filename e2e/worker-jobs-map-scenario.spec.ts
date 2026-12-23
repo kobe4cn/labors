@@ -46,6 +46,7 @@ import { formatDistanceKm } from "../app/i18n/distance-format";
 import { LINZ_ATTRIBUTION_URL } from "../app/worker/job-map-frame";
 import { repo } from "./support/db";
 import { cancelE2eJob, publishE2eJob } from "./support/flow";
+import { chooseJobSort } from "./support/job-toolbar";
 import {
   assertNoCoordinateLeak,
   collectRequests,
@@ -86,9 +87,10 @@ const PICKUP_STREET = "1 Smoke Test Lane";
 const EN = {
   nav: /Worker main navigation/,
   jobsItem: /^Jobs$/,
-  sortLabel: /Sort/,
-  sortDistance: "Distance",
-  useCurrent: "Use current location",
+  // #2626：按钮可见文字改成短文案，完整文案「Use current location」
+  // 留在 aria-label 上。
+  useCurrent: "Current location",
+  useCurrentLabel: "Use current location",
   noteHome: "Distances are estimated from your home area: Ōtāhuhu, Auckland",
   noteCurrent: "Distances are estimated from your current location",
   failed:
@@ -324,11 +326,9 @@ test("拒绝定位（en，390×844）：距离与排序仍按常驻区域、出�
   // Scenario 入口：底部导航进 Jobs（登录后落在角色首页，导航项照点一遍）。
   await clickNav(page, EN.nav, EN.jobsItem);
   await expect(page).toHaveURL(/\/worker\/jobs$/);
-  // 切到 Distance 排序（默认 start）：下面的顺序断言都是距离口径。
-  const sortNav = page.getByRole("navigation", { name: EN.sortLabel });
-  await sortNav
-    .getByRole("link", { name: EN.sortDistance, exact: true })
-    .click();
+  // 切到 Distance 排序（默认 start，#2621 拆 2/4 起是下拉）：下面的
+  // 顺序断言都是距离口径。
+  await chooseJobSort(page, "en", "distance");
   await expect(page).toHaveURL(/\/worker\/jobs\?sort=distance$/);
 
   // 常驻文案：说明行按常驻区域（Ōtāhuhu）估算。
@@ -339,6 +339,7 @@ test("拒绝定位（en，390×844）：距离与排序仍按常驻区域、出�
   // 按钮挂载后才渲染：它可见即已水合，stub 计数是最终的。
   await expect(button).toBeVisible();
   await expect(button).toHaveText(EN.useCurrent);
+  await expect(button).toHaveAttribute("aria-label", EN.useCurrentLabel);
   await expect.poll(() => geoCalls(page)).toBe(0);
   await expect(page.getByTestId("location-failed")).toHaveCount(0);
 

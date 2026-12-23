@@ -194,6 +194,12 @@ export function reliabilityFor(
           claimId: event.claimId,
         });
         break;
+      default: {
+        // 穷举检查：ReliabilityEvent 加了新 kind 而 switch 没跟上时，
+        // 这里编译报错（写法同 worker.me.tsx 下发 factors 的 map）。
+        const exhaustive: never = event;
+        throw new Error(`unknown reliability event kind`);
+      }
     }
   }
   score = Math.max(0, score);

@@ -50,6 +50,9 @@ export default {
   "identity.form.submit": "Submit for review",
   "identity.form.submitting": "Submitting…",
   "identity.form.submitted": "Submitted. We'll review it soon.",
+  // 已通过时的重新提交说明（#2665，ADR 0021）
+  "identity.form.verifiedResubmitHint":
+    "You're already verified. Only resubmit if you're changing your photo or your ID has expired.",
   "identity.form.error.idPhotoMissing": "Add a photo of your ID.",
   "identity.form.error.selfieMissing": "Add a selfie.",
   "identity.form.error.photoTooLarge": "The photo is too large (max 10 MB).",
@@ -117,6 +120,8 @@ export default {
   "identity.banner.expired":
     "Your ID has expired. Submit a valid ID to keep grabbing jobs.",
   "identity.banner.link": "Verify now",
+  // 待审核横幅的链接只是查看进度（#2681）
+  "identity.banner.linkPending": "View status",
   "identity.me.entry": "Identity verification",
   // ── 头像替代文本（#2522）：{name} 由页面替换。 ──
   "identity.avatar.alt": "Profile photo of {name}",

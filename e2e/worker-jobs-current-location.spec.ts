@@ -39,6 +39,7 @@ import { haversineKm, type LatLng } from "../app/core/geo";
 import { lookupSuburb } from "../app/core/nz-suburbs";
 import { formatDistanceKm } from "../app/i18n/distance-format";
 import { repo } from "./support/db";
+import { chooseJobSort } from "./support/job-toolbar";
 import { cancelE2eJob, publishE2eJob } from "./support/flow";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
@@ -74,12 +75,12 @@ const OTA_JOB_TITLE = "E2E current location 2498 Ōtāhuhu job";
 const EN = {
   nav: /Worker main navigation/,
   jobsItem: /^Jobs$/,
-  sortDistance: "Distance",
-  sortStart: "Start time",
   basis: "by current location",
   noteCurrent: "Distances are estimated from your current location",
-  useHome: "Use home address",
-  useCurrent: "Use current location",
+  // #2626：按钮可见文字换成短文案（可访问名称仍是完整文案「Use home
+  // address」/「Use current location」，在 home-location spec 里按名定位）。
+  useHome: "Home address",
+  useCurrent: "Current location",
   failed:
     "Couldn't get your location — distances are still estimated from your home area.",
 };
@@ -317,7 +318,7 @@ test("失败后再成功：提示清掉、距离与「按距离」改按当前�
   await expect.poll(() => geoCalls(page)).toBe(4);
 
   // 「按距离」按当前位置重排：Mount Wellington 单（<1 km）排到前面。
-  await page.getByRole("link", { name: EN.sortDistance, exact: true }).click();
+  await chooseJobSort(page, "en", "distance");
   await expect(page).toHaveURL(/\/worker\/jobs\?sort=distance$/);
   await expect(page.getByTestId("distance-note")).toHaveText(EN.noteCurrent);
   await expect.poll(() => orderGap(page, mwJobId, otaJobId)).toBeLessThan(0);
@@ -340,7 +341,7 @@ test("给定位（en，390×844）：距离与排序改按当前位置，切排�
   await expect(mwDistance(page)).toHaveText(HOME_MW_EN);
 
   // 切「按距离」：常驻口径下 Ōtāhuhu 单（<1 km）在前。
-  await page.getByRole("link", { name: EN.sortDistance, exact: true }).click();
+  await chooseJobSort(page, "en", "distance");
   await expect(page).toHaveURL(/\/worker\/jobs\?sort=distance$/);
   await expect.poll(() => orderGap(page, otaJobId, mwJobId)).toBeLessThan(0);
 
@@ -358,9 +359,10 @@ test("给定位（en，390×844）：距离与排序改按当前位置，切排�
   await expect(page.getByTestId("use-current-location")).toHaveCount(0);
   expect((await homeButton.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);
 
-  // 会话内保持：切回「按开始时间」（<Link> 改 ?sort=，组件不重挂）。
-  await page.getByRole("link", { name: EN.sortStart, exact: true }).click();
-  await expect(page).toHaveURL(/\/worker\/jobs$/);
+  // 会话内保持：切回「开始时间」（下拉 onChange 提交，URL 带 ?sort=start
+  // ——原生 GET 表单会把默认值也带进 URL，行为固定在测试里）。
+  await chooseJobSort(page, "en", "start");
+  await expect(page).toHaveURL(/\/worker\/jobs\?sort=start$/);
   await expect(note).toHaveText(EN.noteCurrent);
   await expect(mwDistance(page)).toHaveText(CURRENT_MW_EN);
   await expect.poll(() => geoCalls(page)).toBe(1);
@@ -418,7 +420,7 @@ test("改回常驻地址（en，390×844）：距离、标注、排序回到常�
   await expect.poll(() => geoCalls(page)).toBe(1);
 
   // 切「按距离」：当前位置口径下 Mount Wellington 单在前。
-  await page.getByRole("link", { name: EN.sortDistance, exact: true }).click();
+  await chooseJobSort(page, "en", "distance");
   await expect(page).toHaveURL(/\/worker\/jobs\?sort=distance$/);
   await expect.poll(() => orderGap(page, mwJobId, otaJobId)).toBeLessThan(0);
 
@@ -529,6 +531,40 @@ test("无 JS：SSR 常驻区域版本——没有按钮、没有提示（#2498�
     await expect(mwDistance(noJs)).toHaveText(HOME_MW_EN);
 
     await assertNoCoordinateLeak(noJs, noJsRequests, false, MW_CENTER);
+  } finally {
+    await noJsContext.close();
+  }
+});
+
+test("无 JS：排序下拉照常切换——选「Distance」点提交按钮，URL 带 sort=distance 且保留 view=map（#2627）", async ({ browser }) => {
+  // 无 JS 下不能登录（login 辅助靠 evaluate 建表单）：复用已登录 context
+  // 的 storageState；这个 context 不装 forbidDirectNavigation。
+  const noJsContext = await browser.newContext({
+    baseURL: process.env.E2E_BASE_URL,
+    javaScriptEnabled: false,
+    storageState: await grantedPage.context().storageState(),
+  });
+  try {
+    const noJs = await noJsContext.newPage();
+    await noJs.goto("/worker/jobs?view=map");
+    // 先断言下拉与 noscript 提交按钮都在且可见（禁 JS 时按钮才渲染）。
+    const select = noJs.getByLabel("Sort", { exact: true });
+    await expect(select).toHaveCount(1);
+    // 禁 JS 时页面上有两处「Switch」noscript 提交按钮（语言切换器一个、
+    // 排序表单一个）：按钮断言和点击都限定在排序表单里。
+    const submit = noJs
+      .locator("form")
+      .filter({ has: select })
+      .getByRole("button", { name: "Switch", exact: true });
+    await expect(submit).toHaveCount(1);
+    await expect(submit).toBeVisible();
+    // 禁 JS 时 onChange 不触发：选好「Distance」再点提交按钮（原生 GET
+    // 表单提交，整页加载）。
+    await select.selectOption({ label: "Distance" });
+    await submit.click();
+    // URL 带 sort=distance 且保留 view=map：view 来自表单里的 hidden
+    // input（RR 的 GET 提交用表单数据整体替换 URL 参数）。
+    await expect(noJs).toHaveURL(/\/worker\/jobs\?sort=distance&view=map$/);
   } finally {
     await noJsContext.close();
   }

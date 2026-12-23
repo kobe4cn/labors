@@ -68,6 +68,10 @@ const DETAIL_BASE = {
   //（Job 价格与 Service Fee 两行退回金额）；false 时确认块按 #784 的
   // Grab 后 / open 文案。
   cancelNoShow: false,
+  // #2660 loader 新增：No-show 放出门槛满足（canReopenAfterNoShow，
+  // #2533 已拍板的宽限 + 60 分钟路程）时 No-show 卡片给「重新放出」
+  // 按钮；false 时按钮不渲染，强行 POST 由 action 的 Core 门槛拒绝。
+  canReopen: false,
   // #2603 loader 新增：No-show 卡片（当前 Assignment 已判 No-show 且
   // Job 仍是 grabbed 时非 null）；时间已在服务端按阅读者语言格式化。
   noShow: null as {
@@ -76,6 +80,10 @@ const DETAIL_BASE = {
     refundCents: number;
     serviceFeeCents: number;
   } | null,
+  // #2684 loader 新增：Job 已取消且当前 Assignment 是已判 No-show 的
+  // withdrawn 记录时下发判定时间（只下发展示文字，不带工人身份），
+  // 卡片只剩标题、判定时间与「本单已取消，将全额退还」。
+  noShowCancelledAtText: null as string | null,
   cancelCheckedIn: false,
   cancelCallOutFeeCents: null as number | null,
   cancelRefundCents: null as number | null,
@@ -145,6 +153,9 @@ const DETAIL_BASE = {
   // #1529 loader 新增：页头「聊天」链接的地址（有未放弃的 Assignment
   // 才有值；没有、或只有已放弃的 Assignment 是 null，不渲染链接）。
   chatHref: null as string | null,
+  // #2685 loader 新增：No-show 或 Job 已取消时 true，入口文案换成
+  //「查看聊天记录」（链接不变，聊天页只读、可看历史）。
+  chatHistoryOnly: false,
   // #591 loader 新增：本方（Requester）已打的分，未评是 null。
   myRating: null as number | null,
   // #850 loader 新增：Acceptance 通过或 Dispute 结案后可评（isRatable），
@@ -847,6 +858,36 @@ describe("/requester/jobs/:jobId 渲染：聊天入口（#1529）", () => {
       expect(headings).toHaveLength(1);
       expect(headings![0]).toContain("Garden tidy-up");
       expect(linkHrefsByName(html, label)).toEqual([]);
+    },
+  );
+
+  // #2685：No-show 或 Job 已取消的单，入口文案换成「查看聊天记录」，
+  // 链接仍指向同一个聊天页（历史还能看）。组件只看 chatHistoryOnly
+  // 布尔值；原因判断在 loader（chatReadOnlyReason），chat 页测试覆盖。
+  it.each([
+    ["en", "View chat history"],
+    ["zh-CN", "查看聊天记录"],
+  ] as const)(
+    "%s：chatHistoryOnly=true 时入口是「查看聊天记录」，链接不变",
+    (lang, label) => {
+      const html = renderDetail(
+        {
+          ...DETAIL,
+          status: "grabbed",
+          canEdit: false,
+          chatHref: "/assignments/a-1/chat",
+          chatHistoryOnly: true,
+        },
+        lang,
+      );
+
+      expect(linkHrefsByName(html, label)).toEqual([
+        "/assignments/a-1/chat",
+      ]);
+      // 原文案不再出现（否则入口出现两个按钮）。
+      expect(linkHrefsByName(html, lang === "en" ? "Chat" : "聊天")).toEqual(
+        [],
+      );
     },
   );
 });
@@ -4610,7 +4651,9 @@ describe("/requester/jobs/:jobId 渲染：重新发布（#637，zh-CN）", () =>
 // No-show 卡片（#2603）：当前 Assignment 已判 No-show 且 Job 仍是 grabbed
 // 时 loader 下发 noShow，页面显示判定时间、自动取消时限、退款金额
 //（Job 价格与 Service Fee 分两行，ADR 0004）与「取消并全额退款」按钮
-//（打开 #2602 的取消确认框）。loader 传 null（Job 不是 grabbed 或没有
+//（打开 #2602 的取消确认框）。Job 已取消（#2684）时 loader 改下发
+// noShowCancelledAtText，卡片只剩标题、判定时间与「本单已取消并全额
+// 退款」；两个字段都是 null（Job 不是 grabbed / cancelled 或没有
 // No-show）时整块不渲染。
 describe("/requester/jobs/:jobId 渲染：No-show 卡片（#2603）", () => {
   /** 已判 No-show 的单：金额与 #2602 确认框同一口径（SECURED / FEE 净额）。 */
@@ -4666,11 +4709,11 @@ describe("/requester/jobs/:jobId 渲染：No-show 卡片（#2603）", () => {
     expect(buttonTagsByName(html, "Cancel and refund in full")).toHaveLength(1);
   });
 
-  it("zh-CN：标题「工人已判定 No-show（未到场）」、判定时间、自动取消时限与「取消并全额退款」按钮", () => {
+  it("zh-CN：标题「工人已被判定 No-show（未到场）」（#2651 验收遗留）、判定时间、自动取消时限与「取消并全额退款」按钮", () => {
     const html = renderDetail(NO_SHOW, "zh-CN");
 
     expect(html).toContain("Garden tidy-up");
-    const card = noShowCard(html, "工人已判定 No-show（未到场）");
+    const card = noShowCard(html, "工人已被判定 No-show（未到场）");
     expect(dlRows(card)).toEqual([
       ["判定时间", "11 Jan 2027, 8:30 am"],
       ["自动取消时限", "11 Jan 2027, 10:30 am"],
@@ -4683,7 +4726,52 @@ describe("/requester/jobs/:jobId 渲染：No-show 卡片（#2603）", () => {
     expect(buttonTagsByName(html, "取消并全额退款")).toHaveLength(1);
   });
 
-  it("loader 传 noShow null（Job 不是 grabbed 或没有 No-show）：卡片与按钮都不出现", () => {
+  it("已取消的 No-show 单（en）：只剩标题、判定时间与「已取消并全额退款」，时限、金额行和两个按钮都不出现", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      noShow: null,
+      noShowCancelledAtText: "11 Jan 2027, 8:30 am",
+    });
+
+    // 页面主体先存在（#1101：否定断言之前目标要先存在）；卡片恰好一张。
+    expect(html).toContain("Garden tidy-up");
+    const card = noShowCard(html, "Worker marked as No-show");
+    expect(dlRows(card)).toEqual([["Marked at", "11 Jan 2027, 8:30 am"]]);
+    expect(textsOf(card, "p")).toContain(
+      "This job has been cancelled. The job price and Service Fee will be refunded in full.",
+    );
+    // 按钮、时限与两行金额都不出现：cancelled 状态没有可执行的操作。
+    expect(buttonTagsByName(html, "Cancel and refund in full")).toEqual([]);
+    expect(buttonTagsByName(html, "Re-release to other workers")).toEqual([]);
+    expect(textsOf(card, "p")).not.toContain(
+      "If you cancel, the full job price and Service Fee are refunded.",
+    );
+    expect(dlRows(card)).not.toContainEqual(
+      expect.arrayContaining(["Auto-cancel deadline"]),
+    );
+    // 工人身份不出现：没有头像图片（#2510 同口径）。
+    expect(imgSrcsByName(html, "Worker profile photo")).toEqual([]);
+  });
+
+  it("已取消的 No-show 单（zh-CN）：标题、判定时间与「本单已取消，工单价格与平台服务费将全额退还。」", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        noShow: null,
+        noShowCancelledAtText: "2027/1/11 08:30",
+      },
+      "zh-CN",
+    );
+
+    expect(html).toContain("Garden tidy-up");
+    const card = noShowCard(html, "工人已被判定 No-show（未到场）");
+    expect(dlRows(card)).toEqual([["判定时间", "2027/1/11 08:30"]]);
+    expect(textsOf(card, "p")).toContain("本单已取消，工单价格与平台服务费将全额退还。");
+    expect(buttonTagsByName(html, "取消并全额退款")).toEqual([]);
+    expect(buttonTagsByName(html, "重新放出")).toEqual([]);
+  });
+
+  it("loader 传 noShow 与 noShowCancelledAtText 都是 null（Job 不是 grabbed / cancelled 或没有 No-show）：卡片与按钮都不出现", () => {
     const html = renderDetail(DETAIL);
 
     // 页面主体先存在，再否定断言（#1101）。
@@ -4691,6 +4779,118 @@ describe("/requester/jobs/:jobId 渲染：No-show 卡片（#2603）", () => {
     expect(textsOf(html, "h2")).not.toContain("Worker marked as No-show");
     expect(buttonTagsByName(html, "Cancel and refund in full")).toEqual([]);
     expect(dlRows(html)).toEqual([]);
+    expect(html).not.toContain("will be refunded in full");
+  });
+});
+
+// #2660：No-show 卡片的「重新放出」按钮（canReopen，门槛满足才有），
+// 加 #2651 验收遗留的两条——判了 No-show 时状态签用 No-show 专用
+// 文案（不再显示「工人已退出」）、通用取消按钮改次要样式。
+// 真实 loader 口径：判了 No-show 的 grabbed 单 row.status 是 withdrawn
+//（Assignment 行状态），页面靠 cancelNoShow 区分「被判定 No-show」与
+// 普通 withdrawn。
+describe("/requester/jobs/:jobId 渲染：重新放出按钮与 No-show 状态签（#2660）", () => {
+  /** 判了 No-show、Job 仍 grabbed 的单（金额与 #2602 确认框同一口径）。 */
+  const NO_SHOW_GRABBED = {
+    ...DETAIL,
+    status: "withdrawn" as BadgeStatus,
+    canEdit: false,
+    cancelNoShow: true,
+    noShow: {
+      noShowAtText: "11 Jan 2027, 8:30 am",
+      autoCancelAtText: "11 Jan 2027, 10:30 am",
+      refundCents: 12000,
+      serviceFeeCents: 630,
+    },
+  };
+
+  /** No-show 卡（标题 h2 是 title 的那张 Card）；先断言恰好一张再返回。 */
+  function noShowCard(html: string, title: string): string {
+    const cards = cardContents(html).filter((card) =>
+      headingTagsByName(card, 2, title).length === 1,
+    );
+    expect(cards, "No-show 卡没渲染").toHaveLength(1);
+    return cards[0]!;
+  }
+
+  it("en：canReopen true 时卡片里有恰好一个「Re-release to other workers」次要按钮（取消按钮仍在）", () => {
+    const html = renderDetail({ ...NO_SHOW_GRABBED, canReopen: true });
+
+    // 卡片先存在且恰好一张，再断言按钮（#1101）。
+    noShowCard(html, "Worker marked as No-show");
+    const reopen = buttonTagsByName(html, "Re-release to other workers");
+    expect(reopen).toHaveLength(1);
+    // 次要样式（与 #2602 的取消按钮区分：不再是红色主按钮）。
+    expect(reopen[0]).toContain("bg-card");
+    expect(reopen[0]).not.toContain("bg-destructive");
+    expect(buttonTagsByName(html, "Cancel and refund in full")).toHaveLength(1);
+  });
+
+  it("zh-CN：canReopen true 时卡片里有恰好一个「重新放出」次要按钮", () => {
+    const html = renderDetail({ ...NO_SHOW_GRABBED, canReopen: true }, "zh-CN");
+
+    noShowCard(html, "工人已被判定 No-show（未到场）");
+    const reopen = buttonTagsByName(html, "重新放出");
+    expect(reopen).toHaveLength(1);
+    expect(reopen[0]).toContain("bg-card");
+    expect(reopen[0]).not.toContain("bg-destructive");
+    expect(buttonTagsByName(html, "取消并全额退款")).toHaveLength(1);
+  });
+
+  it("canReopen false（差 1 分钟过门槛等）：卡片还在，但「重新放出」按钮不出现（中英文）", () => {
+    const en = renderDetail(NO_SHOW_GRABBED);
+    // 否定断言之前先断言卡片存在且唯一（#1101）。
+    noShowCard(en, "Worker marked as No-show");
+    expect(buttonTagsByName(en, "Re-release to other workers")).toEqual([]);
+    expect(buttonTagsByName(en, "Cancel and refund in full")).toHaveLength(1);
+
+    const zh = renderDetail(NO_SHOW_GRABBED, "zh-CN");
+    noShowCard(zh, "工人已被判定 No-show（未到场）");
+    expect(buttonTagsByName(zh, "重新放出")).toEqual([]);
+    expect(buttonTagsByName(zh, "取消并全额退款")).toHaveLength(1);
+  });
+
+  it("判了 No-show：状态签显示 No-show 专用文案（en「No-show」/ zh「No-show（未到场）」），不再显示「工人已退出 / Worker withdrew」（#2651 验收遗留）", () => {
+    const en = renderDetail(NO_SHOW_GRABBED);
+    const enBadges = badges(en);
+    expect(enBadges).toHaveLength(1);
+    expect(badgeText(enBadges[0]!)).toBe("No-show");
+    expect(en).not.toContain("Worker withdrew");
+
+    const zh = renderDetail(NO_SHOW_GRABBED, "zh-CN");
+    const zhBadges = badges(zh);
+    expect(zhBadges).toHaveLength(1);
+    expect(badgeText(zhBadges[0]!)).toBe("No-show（未到场）");
+    expect(zh).not.toContain("工人已退出");
+  });
+
+  it("通用「Cancel job」按钮：cancelNoShow 时改次要样式（无 destructive 红色）；普通 grabbed 单仍是 destructive（#2651 验收遗留；卡片里的「Cancel and refund in full」保持 destructive）", () => {
+    /** 页面上「Cancel job」有两枚：Manage 卡里的通用按钮 + 取消确认框
+     *  （ConfirmDialog 关闭态也在 SSR 标记里，确认按钮文案相同）。剥掉
+     *  <dialog> 再找，剩下的就是通用那枚。 */
+    function manageCardCancel(html: string): string {
+      const outsideDialog = html.replace(/<dialog\b[\s\S]*?<\/dialog>/g, "");
+      const buttons = buttonTagsByName(outsideDialog, "Cancel job");
+      expect(buttons, "通用取消按钮没渲染").toHaveLength(1);
+      return buttons[0]!;
+    }
+
+    const noShowCancel = manageCardCancel(renderDetail(NO_SHOW_GRABBED));
+    expect(noShowCancel).toContain("bg-card");
+    expect(noShowCancel).not.toContain("bg-destructive");
+
+    const normalGrabbed = manageCardCancel(
+      renderDetail({ ...DETAIL, status: "grabbed" as BadgeStatus }),
+    );
+    expect(normalGrabbed).toContain("bg-destructive");
+
+    // 卡片自己的「取消并全额退款」是这一阶段的主操作，保持 destructive。
+    const cardCancel = buttonTagsByName(
+      renderDetail(NO_SHOW_GRABBED),
+      "Cancel and refund in full",
+    );
+    expect(cardCancel).toHaveLength(1);
+    expect(cardCancel[0]).toContain("bg-destructive");
   });
 });
 

@@ -27,6 +27,9 @@ export default {
   "requester.status.open": "Waiting for a worker",
   "requester.status.grabbed": "Worker assigned",
   "requester.status.withdrawn": "Worker withdrew",
+  // 已判 No-show 的 grabbed 单的详情页状态签（#2660）：Worker 是被
+  // 规则判定的，不是主动退出，不再用 withdrawn 的「Worker withdrew」。
+  "requester.status.noShow": "No-show",
   // 发布工单页（#168）
   "requester.postJob.metaTitle": "Post a job · Worko",
   "requester.postJob.title": "Post a job",
@@ -390,6 +393,13 @@ export default {
   "requester.jobDetail.noShow.refundNote":
     "If you cancel, the full job price and Service Fee are refunded.",
   "requester.jobDetail.noShow.cancelAndRefund": "Cancel and refund in full",
+  // 取消后的说明（#2684）：Job 已取消（手动或自动取消）时卡片只剩这句。
+  // 用「将」：退款走 Stripe 异步到账，下方退款卡同时显示「退款处理中」。
+  "requester.jobDetail.noShow.cancelledNote":
+    "This job has been cancelled. The job price and Service Fee will be refunded in full.",
+  // 重新放出（#2660）：门槛满足时才显示的次要按钮；放出后 Job 回
+  // open，其他 Worker 可以再 Grab。
+  "requester.jobDetail.noShow.reopen": "Re-release to other workers",
   // 发布时金额卡（#695 拆 4d-4）：Grab 前取消的单显示发布那一刻的价格。
   "requester.jobDetail.originalAmounts.title": "Amount at publish",
   // 取消后的退款金额区标题。

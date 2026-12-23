@@ -53,4 +53,36 @@ export default {
   "operator.workers.detail.action.ban": "Ban",
   "operator.workers.detail.action.unban": "Unban",
   "operator.workers.detail.empty": "No ban history.",
+  // Read-only identity verification section (#2649, 15b/15; #2683 merged in).
+  // Legal name and ID number are not shown on this page (decided
+  // 2026-12-23, ADR 0021). The status and document type values reuse the
+  // existing identity.status.* / identity.documentType.* keys; the photo
+  // captions and alt texts reuse identity.review.*.
+  "operator.workers.detail.identity.title": "Identity verification",
+  "operator.workers.detail.identity.documentType": "Document type",
+  "operator.workers.detail.identity.expiresOn": "Expiry date",
+  "operator.workers.detail.identity.reviewedAt": "Last reviewed",
+  "operator.workers.detail.identity.notReviewed": "Not reviewed yet",
+  "operator.workers.detail.identity.rejectReason": "Latest rejection reason",
+  "operator.workers.detail.identity.idPhotoDeleted": "ID photo deleted",
+  // Retention hold “under investigation” (#2650, 15c/15): marking form
+  // (reason required) and the hold display (who, when, why). The reason
+  // may contain personal information (ADR 0021) — it is only echoed on
+  // this page, never logged.
+  "operator.workers.detail.identity.hold.set": "Mark under investigation",
+  "operator.workers.detail.identity.hold.setSubmitting": "Marking…",
+  "operator.workers.detail.identity.hold.clear": "Remove hold",
+  "operator.workers.detail.identity.hold.clearSubmitting": "Removing…",
+  "operator.workers.detail.identity.hold.reasonLabel": "Reason",
+  "operator.workers.detail.identity.hold.banner":
+    "Under investigation: photo deletion paused",
+  "operator.workers.detail.identity.hold.setBy": "Set by",
+  "operator.workers.detail.identity.hold.at": "Set at",
+  "operator.workers.detail.identity.hold.reason": "Reason",
+  "operator.workers.detail.identity.hold.error.reasonMissing":
+    "Enter a reason to mark this worker.",
+  "operator.workers.detail.identity.hold.error.reasonTooLong":
+    "The reason must not exceed 500 characters.",
+  "operator.workers.detail.identity.hold.error.invalidCharacters":
+    "The reason is invalid. Enter text that is not empty and contains no control characters.",
 };

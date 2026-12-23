@@ -14,11 +14,7 @@ import type { ShouldRevalidateFunctionArgs } from "react-router";
 import type { Route } from "./+types/worker.identity";
 
 import { requireRole } from "../auth/session.server";
-import {
-  identityStatusFromLatest,
-  type IdentityDocumentType,
-  type IdentityStatusSummary,
-} from "../core/identity-verification";
+import { identityStatusFromLatest } from "../core/identity-verification";
 import { getServerIdentityVerificationStore } from "../core/marketplace.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
@@ -29,10 +25,13 @@ import { getServerPhotoStore } from "../photos/photo-store.server";
 import { Button } from "../ui/button";
 import { Card, CardHeader, CardTitle } from "../ui/card";
 import { Field, Input, Select } from "../ui/field";
+import {
+  IDENTITY_DOCUMENT_TYPE_KEY,
+  IDENTITY_STATUS_TONE,
+  identityStatusKeys,
+} from "../ui/identity-status";
 import { PageHeader } from "../ui/page-header";
 import { parseIdentityForm, type IdentityFormErrors } from "../worker/identity-form";
-
-type IdentityPageStatus = IdentityStatusSummary["status"];
 
 export async function loader({ request }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
@@ -48,6 +47,8 @@ export async function loader({ request }: Route.LoaderArgs) {
   // 白名单下发：不带 id、idPhotoRef、selfieRef、avatarRef 与两项密文。
   return {
     lang,
+    // 提交成功的提示靠 URL 参数（多实例约束，写法同 worker.me.auto-grab）。
+    submitted: new URL(request.url).searchParams.get("submitted") === "1",
     status: summary.status,
     // 同一 Worker 至多一条 pending，且只可能是最新一条。
     canSubmit: latest?.status !== "pending",
@@ -108,7 +109,7 @@ export async function action({ request }: Route.ActionArgs) {
     }
     throw new Error(`identity submit failed: ${result.error}`);
   }
-  return redirect("/worker/identity");
+  return redirect("/worker/identity?submitted=1");
 }
 
 // action 返回 alreadyPending 时 React Router 默认不重跑 loader：提交已被
@@ -133,42 +134,21 @@ export function meta({ loaderData }: Route.MetaArgs) {
   return [{ title: t(loaderData?.lang ?? "en", "identity.metaTitle") }];
 }
 
-/** 状态的展示色调（语义 token）：颜色只是辅助，文字本身已可区分。 */
-const STATUS_TONE: Record<IdentityPageStatus, string> = {
-  none: "bg-muted text-muted-foreground",
-  pending: "bg-info-soft text-info",
-  verified: "bg-success-soft text-success",
-  rejected: "bg-destructive-soft text-destructive",
-  expired: "bg-destructive-soft text-destructive",
-};
-
-/** 状态文案与说明的 key：已通过且有新提交待审核单独一组。 */
-function statusKeys(status: IdentityPageStatus, pendingResubmission: boolean) {
-  if (status === "verified" && pendingResubmission) {
-    return {
-      label: "identity.status.verifiedPendingResubmission",
-      help: "identity.status.verifiedPendingResubmissionHelp",
-    } as const;
-  }
-  return {
-    label: `identity.status.${status}`,
-    help: `identity.status.${status}Help`,
-  } as const;
-}
-
-const DOCUMENT_TYPE_KEY: Record<IdentityDocumentType, `identity.documentType.${IdentityDocumentType}`> = {
-  nz_driver_licence: "identity.documentType.nz_driver_licence",
-  passport: "identity.documentType.passport",
-};
-
 export default function WorkerIdentityPage() {
-  const { lang, status, pendingResubmission, canSubmit, latest, rejectReason } =
-    useLoaderData<typeof loader>();
+  const {
+    lang,
+    status,
+    pendingResubmission,
+    canSubmit,
+    latest,
+    rejectReason,
+    submitted,
+  } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
   const submitting =
     navigation.state === "submitting" && navigation.formMethod === "POST";
-  const keys = statusKeys(status, pendingResubmission);
+  const keys = identityStatusKeys(status, pendingResubmission);
   // action 失败只回错误码（不带提交值），映射到字段下或表单级的文案。
   const errors: IdentityFormErrors = actionData?.errors ?? {};
   const errorText = (code: IdentityFormErrors[keyof IdentityFormErrors]) =>
@@ -180,13 +160,22 @@ export default function WorkerIdentityPage() {
         title={t(lang, "identity.title")}
         description={t(lang, "identity.description")}
       />
+      {/* 提交成功提示：redirect 回本页（?submitted=1）后按 role=status 播报。
+          表单提交到当前 URL（仍带 ?submitted=1），400 后不重跑 loader、submitted
+          还是 true；此时有 actionData（字段错误），不再显示成功提示，免得和
+          字段错误矛盾（同 worker.me.auto-grab、operator.identity）。 */}
+      {submitted && actionData === undefined && (
+        <p role="status" data-testid="identity-submitted" className="text-sm text-muted-foreground">
+          {t(lang, "identity.form.submitted")}
+        </p>
+      )}
       <Card>
         <CardHeader>
           <CardTitle>{t(lang, "identity.status.label")}</CardTitle>
           {/* 状态用色调 + 文字区分（MASTER.md 第 8 节）；测试按 testid 定位。 */}
           <span
             data-testid="identity-status"
-            className={`${STATUS_TONE[status]} inline-flex items-center rounded-full px-2.5 py-1 text-[13px] font-semibold`}
+            className={`${IDENTITY_STATUS_TONE[status]} inline-flex items-center rounded-full px-2.5 py-1 text-[13px] font-semibold`}
           >
             {t(lang, keys.label)}
           </span>
@@ -212,7 +201,7 @@ export default function WorkerIdentityPage() {
               <dt className="text-[13px] font-medium text-muted-foreground">
                 {t(lang, "identity.latest.documentType")}
               </dt>
-              <dd className="mt-0.5">{t(lang, DOCUMENT_TYPE_KEY[latest.documentType])}</dd>
+              <dd className="mt-0.5">{t(lang, IDENTITY_DOCUMENT_TYPE_KEY[latest.documentType])}</dd>
             </div>
             <div>
               <dt className="text-[13px] font-medium text-muted-foreground">
@@ -229,6 +218,16 @@ export default function WorkerIdentityPage() {
           <CardTitle>
             {t(lang, latest === null ? "identity.form.title" : "identity.form.resubmitTitle")}
           </CardTitle>
+          {/* 已通过才显示说明（ADR 0021：换头像或证件到期才重新提交）。
+              verified 且无 pending 时表单标题必是「重新提交」。 */}
+          {status === "verified" && (
+            <p
+              data-testid="identity-verified-resubmit-hint"
+              className="mt-2 text-sm text-muted-foreground"
+            >
+              {t(lang, "identity.form.verifiedResubmitHint")}
+            </p>
+          )}
           <Form method="post" encType="multipart/form-data" className="mt-4">
             <div className="grid gap-4 sm:grid-cols-2">
               <Field
@@ -239,9 +238,9 @@ export default function WorkerIdentityPage() {
                   <Select name="documentType" required {...control}>
                     <option value="">{t(lang, "identity.form.documentTypePlaceholder")}</option>
                     <option value="nz_driver_licence">
-                      {t(lang, DOCUMENT_TYPE_KEY.nz_driver_licence)}
+                      {t(lang, IDENTITY_DOCUMENT_TYPE_KEY.nz_driver_licence)}
                     </option>
-                    <option value="passport">{t(lang, DOCUMENT_TYPE_KEY.passport)}</option>
+                    <option value="passport">{t(lang, IDENTITY_DOCUMENT_TYPE_KEY.passport)}</option>
                   </Select>
                 )}
               </Field>

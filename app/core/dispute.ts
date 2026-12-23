@@ -479,6 +479,13 @@ export class DisputeAccessError extends Error {
 export const MAX_DISPUTE_PHOTOS = 5;
 
 /**
+ * No-show 申诉期限（#2671）：判定（Assignment 的 noShowAt）起 7×24 小时
+ * 内可申诉，过期后 openNoShowAppeal 拒绝、入口隐藏。路由层（Worker 任务
+ * 详情）复用这个常量决定是否显示申诉表单，不在页面重复写 7。
+ */
+export const NO_SHOW_APPEAL_WINDOW_MS = 7 * 24 * 3600_000;
+
+/**
  * Dispute 说明里照旧拒绝的控制字符：TAB 与其余 C0（NUL、VT、FF 等）、
  * DEL。只放行 LF（\n）——换行是说明的正常写法（#1328 用户已决定）。
  * 表单层（app/worker/dispute-form.ts）的判定必须与这里一致。
@@ -742,6 +749,17 @@ export interface DisputeStore {
       at: Date;
     },
   ): Promise<DisputeRecord | undefined>;
+  /**
+   * 批量查误判成立（已撤销）的 No-show（#2692，GLOSSARY「Reliability」
+   * 「Dispute」）：只返回审计里 verdict_kind = noShowOverturned 的
+   * assignmentId。reliabilityOf 用它按该 Worker 的 No-show 行一次查出
+   * 撤销集合并跳过——扣分与「7 天 3 次」暂停计数一起撤销（同一份事件
+   * 列表）。审计表按 Assignment 查不按 Worker 扫（表里没有 worker_id），
+   * 一次调用只查一次库、不随 id 数或全平台 Dispute 数增长；id 形状
+   * 不合法（isPlausibleId 不过）的先滤掉，滤完为空不碰存储直接返回
+   * 空集合。
+   */
+  overturnedNoShowAssignmentIds(ids: readonly string[]): Promise<Set<string>>;
   /**
    * 读该 Worker 的全部败诉事件，按写入顺序升序（#437）。id 形状不合法
    * （isPlausibleId 不过）时返回空数组，不碰存储。
@@ -1168,6 +1186,24 @@ export class InMemoryDisputeStore implements DisputeStore {
     return copyDisputeRecord(found);
   }
 
+  async overturnedNoShowAssignmentIds(
+    ids: readonly string[],
+  ): Promise<Set<string>> {
+    // 同 PG：形状不合法的先滤掉，滤完为空不碰存储
+    const plausible = ids.filter((id) => isPlausibleId(id));
+    if (plausible.length === 0) {
+      return new Set<string>();
+    }
+    // 同一 Assignment 至多一条审计事件（resolveNoShowAppeal 只在没裁过
+    // 时写入），误判成立才计入撤销集合
+    const overturned = new Set(
+      this.noShowVerdictEvents
+        .filter((event) => event.verdictKind === "noShowOverturned")
+        .map((event) => event.assignmentId),
+    );
+    return new Set(plausible.filter((id) => overturned.has(id)));
+  }
+
   /**
    * 读全部驳回留痕（只给测试的契约用例用：#433 决定留痕只存不显示，
    * port 上没有读，业务代码读不到）。
@@ -1343,6 +1379,22 @@ export interface Disputes {
     workerId: string,
     assignmentId: string,
     statement: unknown,
+  ): Promise<DisputeRecord>;
+  /**
+   * Operator 裁定 No-show 误判申诉（#2691，GLOSSARY「No-show」）：verdict
+   * 是外部输入（表单透传），先过 isNoShowVerdictKind 白名单，不合法抛
+   * DisputeVerdictError；记录不存在、kind 不是 noShow 或已裁定过抛
+   * DisputeStateError——两种拒绝都在存储层判断（#2559 的
+   * store.resolveNoShowAppeal 返回 undefined），被拒时不写任何东西。
+   * 裁定只写 verdict 与审计（verdict、submittedBy/submittedAt、resolvedAt
+   * 同一步落库），不产生账本分录：Requester 已拿到的退款不追回
+   *（ADR 0022）。成功后只通知 Worker（disputeResolved），Requester 一侧
+   * 不发——不成立时 Requester 没有要补偿的损失，成立时也没有账要动。
+   */
+  resolveNoShowAppeal(
+    operatorId: string,
+    assignmentId: string,
+    verdict: unknown,
   ): Promise<DisputeRecord>;
   /**
    * Operator 提交资金类裁决（payWorker / refundRequester / split）：Assignment 必须是 disputed。
@@ -1573,6 +1625,17 @@ export function createDisputes(deps: DisputesDeps): Disputes {
       if (assignment.workerId !== workerId) {
         throw new DisputeStateError(assignmentId, "not the assigned worker");
       }
+      // 申诉期限（#2671）：判定（noShowAt）后 7×24 小时内可申诉，判断用
+      // 严格大于——恰好到期仍可申诉。锁外判断没有 ABA 问题：noShowAt
+      // 判定后不变，时间只往前走。没有 noShowAt 不在这里报错，仍交给
+      // store 返回 undefined 走下面的「not judged no-show」。
+      if (
+        assignment.noShowAt !== undefined &&
+        clock.now().getTime() >
+          assignment.noShowAt.getTime() + NO_SHOW_APPEAL_WINDOW_MS
+      ) {
+        throw new DisputeStateError(assignmentId, "appeal window closed");
+      }
       // 前置（withdrawn + noShowAt）、重复申诉（任何 kind 已有记录）与
       // kind 的写入都在 store.openNoShowAppeal（#2559）：返回 undefined
       // 即没判 No-show；冲突错误原样上抛，statement 不被覆盖。
@@ -1591,6 +1654,50 @@ export function createDisputes(deps: DisputesDeps): Disputes {
       }
       if (record.kind !== "noShow") {
         throw new DisputeStateError(assignmentId, "dispute kind is not noShow");
+      }
+      return record;
+    },
+
+    async resolveNoShowAppeal(operatorId, assignmentId, verdict) {
+      // 白名单校验（纯函数）在碰存储之前：非法值不读库、不写任何东西。
+      // verdict 是命令层透传的外部输入，运行时可能不是字符串。
+      if (!isNoShowVerdictKind(verdict)) {
+        throw new DisputeVerdictError(
+          "no-show verdict must be one of noShowOverturned, noShowUpheld",
+        );
+      }
+      // 先读 Assignment（通知要 workerId）：单子不存在时抛错、不写裁定。
+      const assignment = await repo.getAssignment(assignmentId);
+      if (assignment === undefined) {
+        throw new DisputeStateError(assignmentId, "assignment not found");
+      }
+      // 前置（记录存在、kind = noShow、没裁过）与 verdict、审计、
+      // resolvedAt 的写入都在 store.resolveNoShowAppeal（#2559）：
+      // 返回 undefined 即「没有待裁定的 No-show 申诉」，什么都不写。
+      const record = await store.resolveNoShowAppeal(assignmentId, {
+        verdict,
+        operatorId,
+        at: clock.now(),
+      });
+      if (record === undefined) {
+        throw new DisputeStateError(
+          assignmentId,
+          "dispute is not an unresolved no-show appeal",
+        );
+      }
+      // 只通知 Worker（#2691）：Requester 一侧不发，所以不用
+      // notifyDisputeEvent（会连 Requester 一起发）。requesterSide 传空：
+      // 误判不成立时 Requester 没有损失要补偿，成立时退款也不追回
+      //（ADR 0022），裁定与 Requester 一侧无关。查收件人或 publish 失败
+      // 都只记日志，不影响已写完的裁定（写法对齐 confirmVerdict 的通知）。
+      if (deps.notifier !== undefined) {
+        await publishDisputeToEach(
+          deps.notifier,
+          "disputeResolved",
+          assignment,
+          async () => [],
+          [assignment.workerId],
+        );
       }
       return record;
     },

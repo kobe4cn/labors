@@ -11,9 +11,10 @@ import {
   AdditionalBonusWorkerNotFoundError,
 } from "./additional-bonus";
 import type { MarketplaceDeps, PublishJobInput } from "./marketplace";
-import { InMemoryDisputeStore } from "./dispute";
+import { InMemoryDisputeStore, type NoShowVerdictKind } from "./dispute";
 import {
   JobNotHideableError,
+  ReopenEndInvalidError,
   TopUpAlreadyPaidError,
   TopUpAlreadyPendingError,
   type ChangeJobPriceResult,
@@ -56,6 +57,7 @@ import {
   createMarketplace,
   isGrabRejectedError,
   isPublishJobRejectedError,
+  isReopenEndInvalidError,
   NothingToPayError,
   PaymentLimitExceededError,
   PublishJobRejectedError,
@@ -5617,6 +5619,420 @@ describe("reopenAfterNoShow：No-show 后重新放出（#2658）", () => {
     expect(freshJudged).toMatchObject({ status: "withdrawn" });
     expect(freshJudged?.noShowAt).toBeUndefined();
   });
+
+  // #2660 验收（#2678 的提示）：重新放出是可重复的流程——A2 也被判
+  // No-show 后第二次放出照常成功。窗口拉长到 16:00 结束（门槛 = 14:30），
+  // 留出两次放出的时间。
+  it("A2 再 No-show 后第二次放出：reopenedAt 更新到第二次时刻、账本不变，A1 / A2 两行都原样保留", async () => {
+    const { marketplace, clock, repo } = await setup();
+    await grantPlumberCredential(repo);
+    // 窗口 08:00–16:00：A1 的截止 = start + 宽限 30 = 08:30，09:00 判定；
+    // 第一次放出的门槛 = 16:00 − 30 − 60 = 14:30，10:00 放出。
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+      timeWindow: {
+        start: new Date("2026-12-09T08:00:00.000Z"),
+        end: new Date("2026-12-09T16:00:00.000Z"),
+      },
+    });
+    const first = await marketplace.grab("w1", job.id);
+    const judgedAt = new Date("2026-12-09T09:00:00.000Z");
+    clock.set(judgedAt);
+    await noShowRule({ repo, notifier: new FakeNotifier() })(clock.now());
+    expect((await marketplace.getAssignment(first.id))?.status).toBe(
+      "withdrawn",
+    );
+
+    // 第一次放出（10:00）→ w2 再 Grab → A2 也被判 No-show（重新放出
+    // 后的截止 = grabbedAt + 60 + 宽限 = 11:30，判定时刻取它）。
+    clock.set(new Date("2026-12-09T10:00:00.000Z"));
+    await marketplace.reopenAfterNoShow("r1", job.id);
+    const firstReopenedAt = (await marketplace.getJob(job.id))?.reopenedAt;
+    expect(firstReopenedAt?.getTime()).toBe(clock.now().getTime());
+    await grantPlumberCredential(repo, "w2");
+    const second = await marketplace.grab("w2", job.id);
+    const secondJudgedAt = new Date("2026-12-09T11:30:00.000Z");
+    clock.set(secondJudgedAt);
+    await noShowRule({ repo, notifier: new FakeNotifier() })(clock.now());
+    expect((await marketplace.getAssignment(second.id))?.status).toBe(
+      "withdrawn",
+    );
+
+    // 第二次放出（12:00，仍在 14:30 门槛内）：reopenedAt 更新到第二次
+    // 时刻，账本两轮放出前后一笔没写；A1 / A2 两行 noShowAt 各自保留。
+    const ledgerBefore = await marketplace.getLedger();
+    clock.set(new Date("2026-12-09T12:00:00.000Z"));
+    const reopened = await marketplace.reopenAfterNoShow("r1", job.id);
+
+    expect(reopened.status).toBe("open");
+    expect(reopened.reopenedAt?.getTime()).toBe(clock.now().getTime());
+    expect(reopened.reopenedAt).not.toEqual(firstReopenedAt);
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+    const firstAfter = await marketplace.getAssignment(first.id);
+    expect(firstAfter).toMatchObject({ status: "withdrawn", noShowAt: judgedAt });
+    expect(firstAfter?.abandonedAt).toBeUndefined();
+    const secondAfter = await marketplace.getAssignment(second.id);
+    expect(secondAfter).toMatchObject({
+      status: "withdrawn",
+      noShowAt: secondJudgedAt,
+    });
+    expect(secondAfter?.abandonedAt).toBeUndefined();
+  });
+
+  // #2678 的提示：重新放出 + 被别人再 Grab 之后，命令手里的 A1 快照
+  // 全部前置吻合（Job 又是 grabbed、A1 仍 withdrawn + noShowAt）——
+  // 这种并发窗口由 #2657 的仓储条件挡下（同一 Job 上有 seq 更大且未
+  // 放弃的行就拒绝写），报 concurrent state change，不会把 A2 盖掉。
+  it("重新放出再 Grab 后拿 A1 旧快照调用：被 #2657 的仓储条件挡下，报 concurrent state change、不改任何东西", async () => {
+    const { marketplace, clock, repo, job, assignment, judgedAt } =
+      await noShowJudgedPlumbingJob();
+    clock.set(new Date("2026-12-09T10:30:00.000Z"));
+    await marketplace.reopenAfterNoShow("r1", job.id);
+    await grantPlumberCredential(repo, "w2");
+    const second = await marketplace.grab("w2", job.id);
+    const ledgerBefore = await marketplace.getLedger();
+    const reopenedAt = (await marketplace.getJob(job.id))?.reopenedAt;
+
+    // 命令手里的 Assignment 快照还是再 Grab 之前的：只有 A1 一行
+    //（存储里已有 A2；模拟读快照发生在再 Grab 之前的并发窗口）。
+    const realListAssignments = repo.listAssignments.bind(repo);
+    vi.spyOn(repo, "listAssignments").mockImplementationOnce(async () =>
+      (await realListAssignments()).filter((a) => a.id !== second.id),
+    );
+
+    await expect(marketplace.reopenAfterNoShow("r1", job.id)).rejects.toThrow(
+      /concurrent state change/,
+    );
+
+    // 什么都不改：Job 仍 grabbed、reopenedAt 停在第一次，A2 仍 grabbed、
+    // A1 的 noShowAt 原样，账本一笔没写。
+    const jobAfter = await marketplace.getJob(job.id);
+    expect(jobAfter?.status).toBe("grabbed");
+    expect(jobAfter?.reopenedAt).toEqual(reopenedAt);
+    const secondAfter = await marketplace.getAssignment(second.id);
+    expect(secondAfter).toMatchObject({ status: "grabbed" });
+    expect(secondAfter?.abandonedAt).toBeUndefined();
+    const firstAfter = await marketplace.getAssignment(assignment.id);
+    expect(firstAfter).toMatchObject({ status: "withdrawn", noShowAt: judgedAt });
+    expect(firstAfter?.abandonedAt).toBeUndefined();
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+  });
+
+  // ---- #2705：带 newEnd 延长结束时间（上限原结束 + 12 小时）----
+
+  it("延长边界（成功侧）：延到原结束时间后刚好 12 小时成功——结束时间与 originalTimeWindowEnd 更新、价格不变、账本不追加", async () => {
+    const { marketplace, clock, job } = await noShowJudgedPlumbingJob();
+    clock.set(new Date("2026-12-09T10:30:00.000Z"));
+    const ledgerBefore = await marketplace.getLedger();
+    const priceBefore = (await marketplace.getJob(job.id))?.price;
+
+    const reopened = await marketplace.reopenAfterNoShow(
+      "r1",
+      job.id,
+      // 页面的 datetime-local 只到分钟：用整分钟测「刚好 12 小时」
+      //（原结束 12:00 + 12 小时 = 次日 00:00）。
+      new Date("2026-12-10T00:00:00.000Z"),
+    );
+
+    expect(reopened.status).toBe("open");
+    expect(reopened.reopenedAt?.getTime()).toBe(clock.now().getTime());
+    const stored = await marketplace.getJob(job.id);
+    expect(stored?.timeWindow).toEqual({
+      start: new Date("2026-12-09T08:00:00.000Z"),
+      end: new Date("2026-12-10T00:00:00.000Z"),
+    });
+    // 第一次延长把原结束时间记下来（originalTimeWindowEnd）。
+    expect(stored?.originalTimeWindowEnd?.getTime()).toBe(
+      new Date("2026-12-09T12:00:00.000Z").getTime(),
+    );
+    // 价格不变、账本一笔没追加（重新放出没有可退的钱，ADR 0004）。
+    expect(stored?.price).toBe(priceBefore);
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+  });
+
+  it("延长边界（拒绝侧）：12 小时 + 1 分钟被拒（tooLate），Job 的状态、timeWindow、originalTimeWindowEnd、reopenedAt 与账本都不变", async () => {
+    const { marketplace, clock, job, assignment } =
+      await noShowJudgedPlumbingJob();
+    clock.set(new Date("2026-12-09T10:30:00.000Z"));
+    const jobBefore = await marketplace.getJob(job.id);
+    const assignmentBefore = await marketplace.getAssignment(assignment.id);
+    const ledgerBefore = await marketplace.getLedger();
+
+    const attempt = capture(
+      marketplace.reopenAfterNoShow(
+        "r1",
+        job.id,
+        new Date("2026-12-10T00:01:00.000Z"),
+      ),
+    );
+    const outcome = await attempt;
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) {
+      expect(outcome.error).toBeInstanceOf(ReopenEndInvalidError);
+      expect(outcome.error).toHaveProperty("reason", "tooLate");
+    }
+
+    expect(await marketplace.getJob(job.id)).toEqual(jobBefore);
+    expect(await marketplace.getAssignment(assignment.id)).toEqual(
+      assignmentBefore,
+    );
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+  });
+
+  it("延长目标早于当前结束时间（earlier）、Invalid Date（invalid）都被拒，Job 与账本都不变", async () => {
+    const { marketplace, clock, job } = await noShowJudgedPlumbingJob();
+    clock.set(new Date("2026-12-09T10:30:00.000Z"));
+    const jobBefore = await marketplace.getJob(job.id);
+    const ledgerBefore = await marketplace.getLedger();
+
+    const earlier = capture(
+      marketplace.reopenAfterNoShow(
+        "r1",
+        job.id,
+        new Date("2026-12-09T11:00:00.000Z"),
+      ),
+    );
+    const earlierOutcome = await earlier;
+    expect(earlierOutcome.ok).toBe(false);
+    if (!earlierOutcome.ok) {
+      expect(earlierOutcome.error).toBeInstanceOf(ReopenEndInvalidError);
+      expect(earlierOutcome.error).toHaveProperty("reason", "earlier");
+    }
+
+    const invalid = capture(
+      marketplace.reopenAfterNoShow("r1", job.id, new Date("not-a-date")),
+    );
+    const invalidOutcome = await invalid;
+    expect(invalidOutcome.ok).toBe(false);
+    if (!invalidOutcome.ok) {
+      expect(invalidOutcome.error).toBeInstanceOf(ReopenEndInvalidError);
+      expect(invalidOutcome.error).toHaveProperty("reason", "invalid");
+      // 校验在门槛与写入之前：isReopenEndInvalidError 按 name 兜底也认得。
+      expect(isReopenEndInvalidError(invalidOutcome.error)).toBe(true);
+    }
+
+    expect(await marketplace.getJob(job.id)).toEqual(jobBefore);
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+  });
+
+  it("A2 再 No-show 后第二次延长：originalTimeWindowEnd 不被覆盖，上限仍是原结束时间 + 12 小时（刚好等于成功、多 1 分钟被拒）", async () => {
+    const { marketplace, clock, repo } = await setup();
+    await grantPlumberCredential(repo);
+    // 窗口 08:00–16:00：A1 截止 08:30，09:00 判定；第一次延长的门槛按
+    // 新结束 18:00 算（10:00 时剩 8 小时，足够）。
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+      timeWindow: {
+        start: new Date("2026-12-09T08:00:00.000Z"),
+        end: new Date("2026-12-09T16:00:00.000Z"),
+      },
+    });
+    const first = await marketplace.grab("w1", job.id);
+    clock.set(new Date("2026-12-09T09:00:00.000Z"));
+    await noShowRule({ repo, notifier: new FakeNotifier() })(clock.now());
+
+    // 第一次延长（10:00，延到 18:00）：originalTimeWindowEnd 记下 16:00。
+    clock.set(new Date("2026-12-09T10:00:00.000Z"));
+    await marketplace.reopenAfterNoShow(
+      "r1",
+      job.id,
+      new Date("2026-12-09T18:00:00.000Z"),
+    );
+    expect(
+      (await marketplace.getJob(job.id))?.originalTimeWindowEnd?.getTime(),
+    ).toBe(new Date("2026-12-09T16:00:00.000Z").getTime());
+
+    // A2 也被判 No-show（重新放出后截止 = grabbedAt + 60 + 宽限 = 11:30）。
+    await grantPlumberCredential(repo, "w2");
+    const second = await marketplace.grab("w2", job.id);
+    clock.set(new Date("2026-12-09T11:30:00.000Z"));
+    await noShowRule({ repo, notifier: new FakeNotifier() })(clock.now());
+    expect((await marketplace.getAssignment(second.id))?.status).toBe(
+      "withdrawn",
+    );
+
+    // 第二次延长（12:00）：上限仍按 originalTimeWindowEnd（16:00）算，
+    // 不按已延长后的 18:00 算——16:00 + 12h = 次日 04:00，多 1 分钟
+    // 被拒且什么都不改。
+    clock.set(new Date("2026-12-09T12:00:00.000Z"));
+    const jobBefore = await marketplace.getJob(job.id);
+    const ledgerBefore = await marketplace.getLedger();
+    const tooLate = capture(
+      marketplace.reopenAfterNoShow(
+        "r1",
+        job.id,
+        new Date("2026-12-10T04:01:00.000Z"),
+      ),
+    );
+    const tooLateOutcome = await tooLate;
+    expect(tooLateOutcome.ok).toBe(false);
+    if (!tooLateOutcome.ok) {
+      expect(tooLateOutcome.error).toBeInstanceOf(ReopenEndInvalidError);
+      expect(tooLateOutcome.error).toHaveProperty("reason", "tooLate");
+    }
+    expect(
+      (await marketplace.getJob(job.id))?.timeWindow.end.getTime(),
+    ).toBe(new Date("2026-12-09T18:00:00.000Z").getTime());
+    expect(await marketplace.getJob(job.id)).toEqual(jobBefore);
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+
+    // 刚好等于上限成功：originalTimeWindowEnd 保持 16:00 不被覆盖。
+    const reopened = await marketplace.reopenAfterNoShow(
+      "r1",
+      job.id,
+      new Date("2026-12-10T04:00:00.000Z"),
+    );
+    expect(reopened.status).toBe("open");
+    const stored = await marketplace.getJob(job.id);
+    expect(stored?.timeWindow.end.getTime()).toBe(
+      new Date("2026-12-10T04:00:00.000Z").getTime(),
+    );
+    expect(stored?.originalTimeWindowEnd?.getTime()).toBe(
+      new Date("2026-12-09T16:00:00.000Z").getTime(),
+    );
+    const firstAfter = await marketplace.getAssignment(first.id);
+    expect(firstAfter).toMatchObject({ status: "withdrawn" });
+  });
+
+  it("不传 newEnd 时行为与 #2658 一样：按现有结束时间判门槛，timeWindow 与 originalTimeWindowEnd 都不动", async () => {
+    const { marketplace, clock, job } = await noShowJudgedPlumbingJob();
+    clock.set(new Date("2026-12-09T10:30:00.000Z"));
+
+    const reopened = await marketplace.reopenAfterNoShow("r1", job.id);
+
+    expect(reopened.status).toBe("open");
+    const stored = await marketplace.getJob(job.id);
+    expect(stored?.timeWindow.end.getTime()).toBe(
+      new Date("2026-12-09T12:00:00.000Z").getTime(),
+    );
+    expect(stored?.originalTimeWindowEnd).toBeUndefined();
+    expect(stored?.reopenedAt?.getTime()).toBe(clock.now().getTime());
+  });
+
+  it("门槛按 newEnd 判断：newEnd − now 刚好等于宽限 + 60 分钟时成功（原结束已过去也不影响）", async () => {
+    const { marketplace, clock, job } = await noShowJudgedPlumbingJob();
+    // 目标 20:00：now = 18:30 时剩余恰好 90 分钟（宽限 30 + 路程 60）。
+    clock.set(new Date("2026-12-09T18:30:00.000Z"));
+
+    const reopened = await marketplace.reopenAfterNoShow(
+      "r1",
+      job.id,
+      new Date("2026-12-09T20:00:00.000Z"),
+    );
+
+    expect(reopened.status).toBe("open");
+    expect((await marketplace.getJob(job.id))?.timeWindow.end.getTime()).toBe(
+      new Date("2026-12-09T20:00:00.000Z").getTime(),
+    );
+  });
+
+  it("门槛按 newEnd 判断：剩余少 1 分钟被拒（门槛错误，不是延长校验），Job 与账本都不变", async () => {
+    const { marketplace, clock, job } = await noShowJudgedPlumbingJob();
+    clock.set(new Date("2026-12-09T18:31:00.000Z"));
+    const jobBefore = await marketplace.getJob(job.id);
+    const ledgerBefore = await marketplace.getLedger();
+
+    const attempt = marketplace.reopenAfterNoShow(
+      "r1",
+      job.id,
+      new Date("2026-12-09T20:00:00.000Z"),
+    );
+    // 20:00 在 12 小时上限内，被拒的是门槛（剩 89 分钟 < 90），不是
+    // 延长校验的 ReopenEndInvalidError。
+    await expect(attempt).rejects.toThrow(/not enough time left/);
+    await expect(attempt).rejects.not.toBeInstanceOf(ReopenEndInvalidError);
+
+    expect(await marketplace.getJob(job.id)).toEqual(jobBefore);
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+  });
+
+  it("reopenOptionsAfterNoShow：返回 currentEnd / maxEnd / earliestEnd；延长过后 maxEnd 仍按 originalTimeWindowEnd 算", async () => {
+    const { marketplace, clock, repo, job } = await noShowJudgedPlumbingJob();
+    clock.set(new Date("2026-12-09T10:00:00.000Z"));
+
+    const options = await marketplace.reopenOptionsAfterNoShow("r1", job.id);
+    expect(options?.currentEnd.getTime()).toBe(
+      new Date("2026-12-09T12:00:00.000Z").getTime(),
+    );
+    expect(options?.maxEnd.getTime()).toBe(
+      new Date("2026-12-10T00:00:00.000Z").getTime(),
+    );
+    // earliestEnd = now + 宽限 30 + 路程 60。
+    expect(options?.earliestEnd.getTime()).toBe(
+      new Date("2026-12-09T11:30:00.000Z").getTime(),
+    );
+
+    // 延长到 18:00 后 Job 回 open——还没被再 Grab 时不处于 No-show，
+    // 选项查询返回 undefined（同 canReopenAfterNoShow）。
+    await marketplace.reopenAfterNoShow(
+      "r1",
+      job.id,
+      new Date("2026-12-09T18:00:00.000Z"),
+    );
+    expect(await marketplace.reopenOptionsAfterNoShow("r1", job.id)).toBeUndefined();
+
+    // w2 再 Grab 并再判 No-show（放出后截止 = 10:00 + 60 + 宽限 30 =
+    // 11:30）：延长过的单再看选项，currentEnd 是已延长的 18:00，
+    // maxEnd 仍按 originalTimeWindowEnd（原结束 12:00）+ 12 小时算。
+    await grantPlumberCredential(repo, "w2");
+    await marketplace.grab("w2", job.id);
+    clock.set(new Date("2026-12-09T11:30:00.000Z"));
+    await noShowRule({ repo, notifier: new FakeNotifier() })(clock.now());
+    const after = await marketplace.reopenOptionsAfterNoShow("r1", job.id);
+    expect(after?.currentEnd.getTime()).toBe(
+      new Date("2026-12-09T18:00:00.000Z").getTime(),
+    );
+    expect(after?.maxEnd.getTime()).toBe(
+      new Date("2026-12-10T00:00:00.000Z").getTime(),
+    );
+    // earliestEnd 跟着 now 走：11:30 + 90 分钟。
+    expect(after?.earliestEnd.getTime()).toBe(
+      new Date("2026-12-09T13:00:00.000Z").getTime(),
+    );
+  });
+
+  it("reopenOptionsAfterNoShow 的权限与 canReopenAfterNoShow 一致：别人的单、不存在、不是 grabbed、没有 noShowAt 都返回 undefined 且 canReopen 为 false", async () => {
+    const { marketplace, repo, job } = await noShowJudgedPlumbingJob();
+
+    // 别人的 Job。
+    expect(await marketplace.reopenOptionsAfterNoShow("r2", job.id)).toBeUndefined();
+    expect(await marketplace.canReopenAfterNoShow("r2", job.id)).toBe(false);
+    // 不存在的 Job。
+    expect(
+      await marketplace.reopenOptionsAfterNoShow("r1", "missing"),
+    ).toBeUndefined();
+    expect(await marketplace.canReopenAfterNoShow("r1", "missing")).toBe(
+      false,
+    );
+    // 不是 grabbed：整单取消后两者都拒绝。
+    await marketplace.cancelJob("r1", job.id);
+    expect(await marketplace.reopenOptionsAfterNoShow("r1", job.id)).toBeUndefined();
+    expect(await marketplace.canReopenAfterNoShow("r1", job.id)).toBe(false);
+    // 当前 Assignment 没有 noShowAt。
+    const freshJob = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+      timeWindow: {
+        start: new Date("2026-12-10T08:00:00.000Z"),
+        end: new Date("2026-12-10T12:00:00.000Z"),
+      },
+    });
+    await grantPlumberCredential(repo, "w3");
+    const freshAssignment = await marketplace.grab("w3", freshJob.id);
+    await repo.transitionAssignment(
+      { ...freshAssignment, status: "withdrawn" },
+      preconditionOf("grabbed", freshAssignment),
+    );
+    expect(
+      await marketplace.reopenOptionsAfterNoShow("r1", freshJob.id),
+    ).toBeUndefined();
+    expect(await marketplace.canReopenAfterNoShow("r1", freshJob.id)).toBe(
+      false,
+    );
+    expect((await marketplace.getJob(freshJob.id))?.status).toBe("grabbed");
+  });
 });
 
 describe("Abandonment（#631）", () => {
@@ -6277,6 +6693,77 @@ function recoveriesStub(
   };
 }
 
+/** 三张不重叠的窗口（12-09/10/11 08:00–10:00Z）：同一 Worker 要同时
+ * 持有多张单时用它——默认窗口都相同会撞 timeWindowOverlap。 */
+const THREE_NON_OVERLAPPING_WINDOWS = [
+  {
+    start: new Date("2026-12-09T08:00:00.000Z"),
+    end: new Date("2026-12-09T10:00:00.000Z"),
+  },
+  {
+    start: new Date("2026-12-10T08:00:00.000Z"),
+    end: new Date("2026-12-10T10:00:00.000Z"),
+  },
+  {
+    start: new Date("2026-12-11T08:00:00.000Z"),
+    end: new Date("2026-12-11T10:00:00.000Z"),
+  },
+] as const;
+
+/**
+ * 把 grabbed 的单转成 No-show 行（withdrawn + noShowAt，#2548 的形状）：
+ * 规则判定的真流程写法见 noShowJudgedPlumbingAssignment，Reliability
+ * 只读行的形状，这里直接写库。
+ */
+async function seedNoShowRow(
+  marketplace: Awaited<ReturnType<typeof setup>>["marketplace"],
+  repo: InMemoryRepository,
+  assignment: Assignment,
+  noShowAt: Date,
+): Promise<void> {
+  const current = await marketplace.getAssignment(assignment.id);
+  if (current === undefined) {
+    throw new Error("前置 assignment 不存在");
+  }
+  await repo.transitionAssignment(
+    { ...current, status: "withdrawn", noShowAt },
+    preconditionOf("grabbed", current),
+  );
+}
+
+/**
+ * 在注入的 Dispute 存储上种一条 No-show 申诉并按给定结果落定（#2692）：
+ * store.create 按 kind = noShow 直接种（openNoShowAppeal 的前置与两种
+ * 裁定的门面在 dispute-contract.ts 的两个实现上都走全）。verdict 传
+ * undefined 表示已开申诉未裁定。
+ */
+async function seedNoShowAppeal(
+  store: InMemoryDisputeStore,
+  assignment: Pick<Assignment, "id" | "jobId">,
+  verdict: NoShowVerdictKind | undefined,
+  at: Date,
+): Promise<void> {
+  await store.create({
+    assignmentId: assignment.id,
+    jobId: assignment.jobId,
+    kind: "noShow",
+    raisedBy: "w1",
+    photoRefs: [],
+  });
+  if (verdict === undefined) return;
+  const resolved = await store.resolveNoShowAppeal(assignment.id, {
+    verdict,
+    operatorId: "operator-1",
+    at,
+  });
+  if (resolved === undefined) {
+    throw new Error("前置：申诉未开出或已裁定");
+  }
+}
+
+/** 暂停到期时刻：最近一次（NOW 判的）No-show 后满 7 天。 */
+const SUSPENDED_UNTIL_AT_NOW = new Date(NOW.getTime() + 7 * 24 * 3600_000);
+
 describe("getReliability（#897）", () => {
   it("无事件：100 分、无扣分记录、无 grabBlock；没注入 Dispute 存储时按「没有败诉事件」处理，不抛错", async () => {
     const { marketplace } = await setup();
@@ -6522,6 +7009,101 @@ describe("getReliability（#897）", () => {
       at: noShowAt,
     });
   });
+
+  it("误判成立（noShowOverturned）的 No-show 不再计入：分数与 factors 不含该次，7 天 3 次暂停随之解除（#2692）", async () => {
+    const store = new InMemoryDisputeStore();
+    const { marketplace, repo } = await setup({ disputes: store });
+    // 先连抢 3 张不重叠窗口的单（抢的时候还没有事件，不会被 Reliability
+    // 拦），再同刻判 3 次 No-show：扣 40×3 并触发「7 天 3 次」暂停。
+    const rows: Assignment[] = [];
+    for (const timeWindow of THREE_NON_OVERLAPPING_WINDOWS) {
+      const job = await marketplace.publishJob({
+        ...publishInput("r1"),
+        timeWindow,
+      });
+      rows.push(await marketplace.grab("w1", job.id));
+    }
+    for (const row of rows) {
+      await seedNoShowRow(marketplace, repo, row, NOW);
+    }
+    const before = await marketplace.getReliability("w1");
+    expect(before.factors).toHaveLength(3);
+    expect(before.score).toBe(0);
+    expect(before.suspendedUntil).toEqual(SUSPENDED_UNTIL_AT_NOW);
+    expect(before.grabBlock).toBe("suspended");
+
+    // 裁定其一误判成立：该次从扣分与暂停计数里一起消失（同一份事件
+    // 列表），剩余两次各扣 40、不足 3 次不再暂停。
+    await seedNoShowAppeal(store, rows[0]!, "noShowOverturned", NOW);
+
+    const after = await marketplace.getReliability("w1");
+    expect(after.score).toBe(100 - RELIABILITY_CONFIG.deductions.noShow * 2);
+    expect(after.factors).toEqual([
+      {
+        kind: "noShow",
+        at: NOW,
+        deduction: RELIABILITY_CONFIG.deductions.noShow,
+        assignmentId: rows[1]!.id,
+      },
+      {
+        kind: "noShow",
+        at: NOW,
+        deduction: RELIABILITY_CONFIG.deductions.noShow,
+        assignmentId: rows[2]!.id,
+      },
+    ]);
+    expect(after.suspendedUntil).toBeUndefined();
+    // 暂停解除后只剩低分拦截（20 < 60），不再因暂停拦。
+    expect(after.grabBlock).toBe("reliabilityLow");
+  });
+
+  it("误判不成立（noShowUpheld）：扣分保留，factors 仍含该次（#2692）", async () => {
+    const store = new InMemoryDisputeStore();
+    const { marketplace, repo } = await setup({ disputes: store });
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: THREE_NON_OVERLAPPING_WINDOWS[0]!,
+    });
+    const row = await marketplace.grab("w1", job.id);
+    await seedNoShowRow(marketplace, repo, row, NOW);
+    await seedNoShowAppeal(store, row, "noShowUpheld", NOW);
+
+    const assessment = await marketplace.getReliability("w1");
+
+    expect(assessment.score).toBe(100 - RELIABILITY_CONFIG.deductions.noShow);
+    expect(assessment.factors).toEqual([
+      {
+        kind: "noShow",
+        at: NOW,
+        deduction: RELIABILITY_CONFIG.deductions.noShow,
+        assignmentId: row.id,
+      },
+    ]);
+  });
+
+  it("已开申诉未裁定：扣分保留（#2692）", async () => {
+    const store = new InMemoryDisputeStore();
+    const { marketplace, repo } = await setup({ disputes: store });
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: THREE_NON_OVERLAPPING_WINDOWS[0]!,
+    });
+    const row = await marketplace.grab("w1", job.id);
+    await seedNoShowRow(marketplace, repo, row, NOW);
+    await seedNoShowAppeal(store, row, undefined, NOW);
+
+    const assessment = await marketplace.getReliability("w1");
+
+    expect(assessment.score).toBe(100 - RELIABILITY_CONFIG.deductions.noShow);
+    expect(assessment.factors).toEqual([
+      {
+        kind: "noShow",
+        at: NOW,
+        deduction: RELIABILITY_CONFIG.deductions.noShow,
+        assignmentId: row.id,
+      },
+    ]);
+  });
 });
 
 describe("grab 按 Reliability 拦截（#898）", () => {
@@ -6695,6 +7277,111 @@ describe("grab 按 Reliability 拦截（#898）", () => {
     );
     expect(isGrabRejectedError(rejection)).toBe(false);
     expect(String(rejection)).toMatch(/no longer open/);
+  });
+
+  it("撤销误判成立的 No-show 后不再以 suspended 拦截：拒绝码变 reliabilityLow（分数 20 的低分路径），撤销到分数回 60 后 Grab 放行（#2692）", async () => {
+    const store = new InMemoryDisputeStore();
+    const { marketplace, repo } = await setup({ disputes: store });
+    // 先连抢 3 张不重叠窗口的单（抢的时候还没有事件），再同刻判 3 次
+    // No-show：触发「7 天 3 次」暂停。
+    const rows: Assignment[] = [];
+    for (const timeWindow of THREE_NON_OVERLAPPING_WINDOWS) {
+      const job = await marketplace.publishJob({
+        ...publishInput("r1"),
+        timeWindow,
+      });
+      rows.push(await marketplace.grab("w1", job.id));
+    }
+    for (const row of rows) {
+      await seedNoShowRow(marketplace, repo, row, NOW);
+    }
+    // 目标单窗口放在三张之外（12-12）：暂停解除后 Grab 不撞重叠。
+    const target = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: {
+        start: new Date("2026-12-12T08:00:00.000Z"),
+        end: new Date("2026-12-12T10:00:00.000Z"),
+      },
+    });
+
+    // 暂停期内：grab 与 grabBlockersFor 都报 suspended。
+    const suspendedRejection = await marketplace.grab("w1", target.id).then(
+      () => {
+        throw new Error("expected the grab to be rejected");
+      },
+      (error: unknown) => error,
+    );
+    expect(isGrabRejectedError(suspendedRejection)).toBe(true);
+    if (isGrabRejectedError(suspendedRejection)) {
+      expect(suspendedRejection.code).toBe("suspended");
+    }
+    expect(await marketplace.grabBlockersFor("w1", target.id)).toEqual({
+      codes: ["suspended"],
+    });
+    // 拒绝不留副作用：Job 仍 open、无新 Assignment。
+    expect((await marketplace.getJob(target.id))?.status).toBe("open");
+    expect(
+      (await repo.listAssignments()).filter((a) => a.jobId === target.id),
+    ).toHaveLength(0);
+
+    // 撤销其一（误判成立）：暂停解除——不再报 suspended（分数 20 仍走
+    // reliabilityLow，那是低分路径，不再因这次暂停拦）。
+    await seedNoShowAppeal(store, rows[0]!, "noShowOverturned", NOW);
+    expect(await marketplace.grabBlockersFor("w1", target.id)).toEqual({
+      codes: ["reliabilityLow"],
+    });
+
+    // 撤销第二条：分数回 60（≥ 60 不算低分）、事件只剩 1 次（< 3 不
+    // 暂停）→ Grab 放行。
+    await seedNoShowAppeal(store, rows[1]!, "noShowOverturned", NOW);
+    expect((await marketplace.grab("w1", target.id)).status).toBe("grabbed");
+  });
+
+  it("裁定不成立（noShowUpheld）：3 次 No-show 的暂停与计数保留，Grab 仍被拒（#2692）", async () => {
+    const store = new InMemoryDisputeStore();
+    const { marketplace, repo } = await setup({ disputes: store });
+    const rows: Assignment[] = [];
+    for (const timeWindow of THREE_NON_OVERLAPPING_WINDOWS) {
+      const job = await marketplace.publishJob({
+        ...publishInput("r1"),
+        timeWindow,
+      });
+      rows.push(await marketplace.grab("w1", job.id));
+    }
+    for (const row of rows) {
+      await seedNoShowRow(marketplace, repo, row, NOW);
+    }
+    const target = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: {
+        start: new Date("2026-12-12T08:00:00.000Z"),
+        end: new Date("2026-12-12T10:00:00.000Z"),
+      },
+    });
+    // 裁定其一不成立：计数保留，仍 3 次触发暂停。
+    await seedNoShowAppeal(store, rows[0]!, "noShowUpheld", NOW);
+    const assessment = await marketplace.getReliability("w1");
+    expect(assessment.factors).toHaveLength(3);
+    expect(assessment.suspendedUntil).toEqual(SUSPENDED_UNTIL_AT_NOW);
+
+    const rejection = await marketplace.grab("w1", target.id).then(
+      () => {
+        throw new Error("expected the grab to be rejected");
+      },
+      (error: unknown) => error,
+    );
+    expect(isGrabRejectedError(rejection)).toBe(true);
+    if (isGrabRejectedError(rejection)) {
+      expect(rejection.code).toBe("suspended");
+    }
+    expect(await marketplace.grabBlockersFor("w1", target.id)).toEqual({
+      codes: ["suspended"],
+    });
+    // 拒绝不留副作用：Job 仍 open、无新 Assignment。
+    expect((await marketplace.getJob(target.id))?.status).toBe("open");
+    expect(
+      (await repo.listAssignments()).filter((a) => a.jobId === target.id),
+    ).toHaveLength(0);
   });
 });
 

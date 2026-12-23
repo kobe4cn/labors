@@ -43,7 +43,7 @@ import { isWorkerProfileComplete } from "../worker/profile-completeness";
 import { WorkerBanNotice } from "../worker/ban-notice";
 import { WorkerIdentityNotice } from "../worker/identity-notice";
 import { parseJobSort, sortOpenJobs } from "../worker/open-job-sort";
-import { jobsHref, parseJobView } from "../worker/job-view";
+import { parseJobView } from "../worker/job-view";
 import { JobMapFrame } from "../worker/job-map-frame";
 import { readBasemapKey } from "../worker/basemap-config.server";
 import { applyCurrentLocation } from "../worker/current-location-distance";
@@ -58,8 +58,10 @@ import {
 import type { LatLng } from "../core/distance";
 import { requestLocation } from "../worker/request-location";
 import { useJobListLive } from "../worker/use-job-list-live";
+import { JobsLocationRow } from "../worker/jobs-location-row";
+import { JobsViewToggle } from "../worker/jobs-view-toggle";
+import { JobsSortSelect } from "../worker/jobs-sort-select";
 import { Alert } from "../ui/alert";
-import { Button } from "../ui/button";
 import { Briefcase } from "../ui/icons";
 import { EmptyState } from "../ui/empty-state";
 
@@ -246,12 +248,6 @@ export function meta({ loaderData }: Route.MetaArgs) {
   return [{ title: t(loaderData.lang, "worker.jobs.metaTitle") }];
 }
 
-/** 排序切换的两个选项（#1829）与视图切换的两个选项（#2574）：href 由
- * jobsHref 按另一项的当前值拼，默认值不写进 URL（避免两个等价 URL）；
- * 当前项的判断见下面的切换条。 */
-const SORT_OPTIONS = ["start", "distance"] as const;
-const VIEW_OPTIONS = ["list", "map"] as const;
-
 // 地图视图本体（#2575，ADR 0020）：Leaflet 在模块顶层访问 window，SSR
 // 时不能求值——只在挂载后渲染，经 lazy 的动态 import 按需拉进来（动态
 // import 不进静态依赖图，Leaflet 不进其他 bundle：守卫见
@@ -308,6 +304,47 @@ export default function WorkerJobsPage() {
     () => applyCurrentLocation(rows, position, sort),
     [rows, position, sort],
   );
+
+  // 「改回常驻地址」（#2577）：只动浏览器状态——清组件状态和
+  // sessionStorage，距离与排序由 applyCurrentLocation(null) 直接回到
+  // 服务端下发的常驻版本，不发请求。
+  const handleUseHomeLocation = () => {
+    setPosition(null);
+    clearCurrentLocation();
+    setLocationFailed(false);
+  };
+
+  // 「使用当前位置」（#2497，ADR 0020）：Worker 点了按钮浏览器才请求
+  // 定位。拿不到定位（拒绝 / 不可用 / 超时 / 不支持）回到常驻区域版本
+  // ——之前拿到过的定位也作废，组件状态与 sessionStorage 一并清掉——
+  // 位置行下出一句 info 提示（#2498），页面不报错；拿到后写进
+  // sessionStorage 保持到会话结束，提示随之消失；从 sessionStorage 恢复
+  // 时不出提示。浏览器给的位置也是不可信输入：经 toValidLatLng 校验是
+  // 有限且在范围内的数字才进状态（#2577）；坐标只进组件状态与
+  // sessionStorage，不进 URL / 表单 / fetcher / 日志（ADR 0020「设备
+  // 定位不上传服务器」）。requestLocation 的 done 只调一次，晚到的回调
+  // 不会覆盖已更新的状态。状态与副作用都留在页面：位置行组件
+  //（JobsLocationRow，#2626）只负责展示，回调从这里传下去。
+  const handleUseCurrentLocation = () => {
+    requestLocation(navigator.geolocation, (fix) => {
+      const fixLatLng =
+        fix === undefined
+          ? null
+          : toValidLatLng({
+              lat: fix.coords.latitude,
+              lng: fix.coords.longitude,
+            });
+      if (fixLatLng === null) {
+        setPosition(null);
+        clearCurrentLocation();
+        setLocationFailed(true);
+        return;
+      }
+      setPosition(fixLatLng);
+      writeCurrentLocation(fixLatLng);
+      setLocationFailed(false);
+    });
+  };
 
   // 资料未填全的引导（#1535）：按资料状态显示，不看列表是否为空——
   // 填全前即使列表有单（少见，资料决定可见性）也要提示。链接文字避开
@@ -410,144 +447,37 @@ export default function WorkerJobsPage() {
       {banNotice}
       {identityNotice}
       {hint}
-      {/* 距离说明与「使用当前位置」只在列表有单时渲染（空列表分支只有
-          提示、切换条与地图 / 空状态，#2599 review）。距离说明（#2426 /
-          #2497 / #2577）：拿到定位时换成完整句子「距离按你的当前位置
-          估算」（只会在挂载后出现：position 只在 effect 和点击回调里置
-          值，SSR 与首帧都是常驻句子），没有时照旧注明按常驻区域估算并
-          带上当前常驻区域，「按距离」才有可解释的依据；没有常驻区域时
-          列表必为空（isJobVisibleToWorker 对无资料返回 false）、走不到
-          这里，提示并进上面的 hint。 */}
+      {/* 位置行（#2626，#2621 拆 1/4）：距离说明 + 小号切换按钮收进
+          JobsLocationRow 一行——左边定位图标 + 当前依据（常驻地址 /
+          「当前位置」）单行省略号截断，完整说明句给读屏软件（sr-only）；
+          右边小号按钮可见文字用短文案、可访问名称保留完整文案。只在
+          列表有单且有常驻区域时渲染（空列表分支只有提示、切换条与
+          地图 / 空状态，#2599 review；没有常驻区域时列表必为空，
+          isJobVisibleToWorker 对无资料返回 false，走不到这里）；「使用
+          当前位置」只在挂载后出现（SSR 与无 JS 没有，进页不弹授权）。
+          口径切换的回调在上面：坐标只进组件状态与 sessionStorage，不上传
+          （ADR 0020）。 */}
       {rows.length > 0 && homeArea !== null && (
-        <p data-testid="distance-note" className="text-sm text-muted-foreground">
-          {located.basis === "current"
-            ? t(lang, "worker.jobs.distanceNote.current")
-            : t(lang, "worker.jobs.distanceNote")
-                .split("{area}")
-                .join(`${homeArea.suburb}, ${homeArea.city}`)}
-        </p>
+        <JobsLocationRow
+          lang={lang}
+          homeArea={homeArea}
+          basis={located.basis}
+          mounted={mounted}
+          locationFailed={locationFailed}
+          onUseCurrent={handleUseCurrentLocation}
+          onUseHome={handleUseHomeLocation}
+        />
       )}
-      {/* 「使用当前位置」（#2497，ADR 0020）：Worker 点了按钮浏览器才
-          请求定位，按钮只在挂载后渲染（SSR 输出没有它，进页不弹授权）。
-          拿不到定位（拒绝 / 不可用 / 超时 / 不支持）回到常驻区域版本——
-          之前拿到过的定位也作废，组件状态与 sessionStorage 一并清掉——
-          按钮下出一句 info 提示（#2498），页面不报错；拿到后写进
-          sessionStorage 保持到会话结束，提示随之消失；从 sessionStorage
-          恢复时不出提示。浏览器给的位置也是不可信输入：
-          经 toValidLatLng 校验是有限且在范围内的数字才进状态（#2577）；坐标只进组件状态与 sessionStorage，
-          不进 URL / 表单 / fetcher / 日志（ADR 0020「设备定位不上传
-          服务器」）。requestLocation 的 done 只调一次，晚到的回调不会
-          覆盖已更新的状态。 */}
-      {rows.length > 0 && mounted && (
-        <div>
-          {located.basis === "current" ? (
-            // 「改回常驻地址」（#2577）：只动浏览器状态——清组件状态和
-            // sessionStorage，距离与排序由 applyCurrentLocation(null) 直接
-            // 回到服务端下发的常驻版本，不发请求。
-            <Button
-              type="button"
-              variant="secondary"
-              size="md"
-              data-testid="use-home-location"
-              onClick={() => {
-                setPosition(null);
-                clearCurrentLocation();
-                setLocationFailed(false);
-              }}
-            >
-              {t(lang, "worker.jobs.useHomeLocation")}
-            </Button>
-          ) : (
-            <Button
-              type="button"
-              variant="secondary"
-              size="md"
-              data-testid="use-current-location"
-              onClick={() => {
-                requestLocation(navigator.geolocation, (fix) => {
-                  // 拿不到定位，或浏览器给的坐标不是有限的、在范围内的
-                  // 数字（#2577）：都按失败处理。之前成功过（或从
-                  // sessionStorage 恢复）也一并作废：页面回到常驻区域
-                  // 估算，和提示「仍按常驻地址估算」一致。
-                  const fixLatLng =
-                    fix === undefined
-                      ? null
-                      : toValidLatLng({
-                          lat: fix.coords.latitude,
-                          lng: fix.coords.longitude,
-                        });
-                  if (fixLatLng === null) {
-                    setPosition(null);
-                    clearCurrentLocation();
-                    setLocationFailed(true);
-                    return;
-                  }
-                  setPosition(fixLatLng);
-                  writeCurrentLocation(fixLatLng);
-                  setLocationFailed(false);
-                });
-              }}
-            >
-              {t(lang, "worker.jobs.useCurrentLocation")}
-            </Button>
-          )}
-          {/* 失败提示（#2498）：info 用 role="status"，不打断读屏；常驻
-              说明（上面 distance-note）与服务端距离照旧。 */}
-          {locationFailed && (
-            <div className="mt-2" data-testid="location-failed">
-              <Alert tone="info">
-                {t(lang, "worker.jobs.currentLocationFailed")}
-              </Alert>
-            </div>
-          )}
-        </div>
-      )}
-      {/* 排序切换（#1829）：纯 GET 导航（链接换 ?sort=），当前项高亮 +
-          aria-current，写法同 operator.jobs 的筛选条；空列表也渲染
-          （#2599 review）。切到默认项回不带参数的地址，避免两个等价
-          URL。 */}
-      <nav
-        aria-label={t(lang, "worker.jobs.sort.label")}
-        className="flex flex-wrap gap-2"
-      >
-        {SORT_OPTIONS.map((option) => (
-          <Link
-            key={option}
-            to={jobsHref({ sort: option, view })}
-            aria-current={sort === option ? "page" : undefined}
-            className={toggleClass(sort === option)}
-          >
-            {t(lang, `worker.jobs.sort.${option}`)}
-          </Link>
-        ))}
-      </nav>
-      {/* 列表 / 地图切换（#2574）：写法同上面的排序条，切视图保留当前
-          sort。地图视图没配底图 key 时，这里的「列表」就是切回去的链接。 */}
-      <nav
-        aria-label={t(lang, "worker.jobs.view.label")}
-        className="flex flex-wrap gap-2"
-      >
-        {VIEW_OPTIONS.map((option) => (
-          <Link
-            key={option}
-            to={jobsHref({ sort, view: option })}
-            aria-current={view === option ? "page" : undefined}
-            className={toggleClass(view === option)}
-          >
-            {t(lang, `worker.jobs.view.${option}`)}
-          </Link>
-        ))}
-      </nav>
+      {/* 工具行（#2621 拆 2/4）：左边「列表 / 地图」分段切换（#2574 的
+          切换条），右边排序下拉（#1829 的切换条改下拉，无 JS 可用）。
+          排序和视图仍只记在 URL 参数里，互相保留；空列表也渲染（#2599
+          review）。整行布局、吸顶由 #2621 下一张子票做，这里只把两个
+          控件放到一行两端。 */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <JobsViewToggle lang={lang} sort={sort} view={view} />
+        <JobsSortSelect lang={lang} sort={sort} view={view} />
+      </div>
       {body}
     </div>
   );
-}
-
-/** 切换条（排序、视图）的链接样式：当前项高亮。 */
-function toggleClass(current: boolean): string {
-  return `inline-flex min-h-11 items-center rounded-control border px-4 text-sm font-medium ${
-    current
-      ? "border-primary bg-info-soft text-primary"
-      : "border-border text-muted-foreground hover:text-foreground"
-  }`;
 }

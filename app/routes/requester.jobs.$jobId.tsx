@@ -93,6 +93,9 @@ import {
 } from "../core/marketplace.server";
 import { isWithinWarranty, warrantyEndsAt } from "../core/warranty";
 import { workerPayableOnAcceptance } from "../core/payable";
+// 聊天入口只读口径（#2685）：chatHistoryOnly 由核心 chatReadOnlyReason 推出，
+// 不在路由里另写判断。
+import { chatReadOnlyReason } from "../core/chat";
 import { roundDistanceKm } from "../core/distance-rounding";
 import { selfieWindowOpen } from "../core/selfie-access";
 import type { LatLng } from "../core/geo";
@@ -341,6 +344,15 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // currentAssignmentForJob，和 cancelJob 的找法一致）。聊天入口（#1529）
   // 只下发拼好的链接（chatHref），同样不另外下发裸的 assignmentId。
   const assignment = currentAssignmentForJob(assignments, job.id);
+  // 聊天入口在当前 Assignment 被判 No-show 或 Job 已取消时改成「查看聊天
+  // 记录」（#2685）：原因判断复用核心 chatReadOnlyReason；accepted 单入口
+  // 照旧显示「聊天」（聊天页本身只读）。No-show 单重新放出、发单方再取消
+  // 或有人新 Grab 后，当前 Assignment 换成新那条（currentAssignmentForJob
+  // 取未放弃的最后一条），入口自然恢复「聊天」——预期行为。
+  const chatReadOnly =
+    assignment === undefined ? null : chatReadOnlyReason(assignment, job.status);
+  const chatHistoryOnly =
+    chatReadOnly === "noShow" || chatReadOnly === "jobCancelled";
   // 重新发布（#637）：只有本人的单且已过期才给链接——发布页只在
   // requesterId === user.id 时按 ?from= 预填，Organization Member 代看的
   // 单不显示链接，点了只会看到空表单。提示只在开工后 Abandonment 过期
@@ -672,6 +684,33 @@ export async function loader({ request, params }: Route.LoaderArgs) {
           refundCents: cancelRefundCents ?? 0,
           serviceFeeCents: cancelFeeNetCents ?? 0,
         };
+  // No-show 取消后的说明（#2684）：Job 已取消（手动取消与 #2553 的自动
+  // 取消落库后都是 cancelled，ADR 0022：价格与 Service Fee 全额退款）
+  // 且当前 Assignment 就是那条已判 No-show 的 withdrawn 记录时，卡片
+  // 继续显示标题与判定时间，再加一句「本单已取消，将全额退还」。重新放出
+  // 后 Job 回 open，那条记录在被新 Grab 取代之前仍是「当前 Assignment」，
+  // 所以条件必须限定 cancelled（#2660：放出后卡片消失）。只下发拼好的
+  // 展示文字，不下发 workerId、名字、手机号。
+  const noShowCancelledAtText =
+    job.status === "cancelled" &&
+    assignment !== undefined &&
+    assignment.status === "withdrawn" &&
+    assignment.noShowAt !== undefined
+      ? formatDateTime(assignment.noShowAt, lang)
+      : null;
+  // 重新放出（#2660，ADR 0022）：已判 No-show 且门槛满足（Time Window
+  // 剩余 ≥ 宽限 + 60 分钟路程，#2533 已拍板）时 No-show 卡片里才给
+  // 「重新放出」按钮；差 1 分钟时按钮不显示，强行 POST 由 action 侧的
+  // Core 门槛拒绝。查询走命令层（onBehalfOf 的解析与 cancelJob 同口径，
+  // Organization 名义任何 Member 都放行——放出不动钱），只在 cancelNoShow
+  // 时多这一次只读查询。
+  const canReopen = cancelNoShow
+    ? await commandsFor(
+        user,
+        getServerMarketplace(),
+        getServerOrganizations(),
+      ).canReopenAfterNoShow(job.id, { onBehalfOf: access.onBehalfOf })
+    : false;
   // Variation 展示数据（#602）：全部从 repo / ledger 现算，不留进程内
   // 状态（多实例部署）。只下发展示需要的字段；超时判定与 action 同源
   // 用 new Date()（生产时钟，见 marketplace.server.ts）。
@@ -1013,6 +1052,14 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // No-show 卡片（#2603）：判定时间、自动取消时限与两行退款金额，
     // null 时整块不渲染。
     noShow,
+    // No-show 取消后的说明（#2684）：Job 已取消且当前 Assignment 是已判
+    // No-show 的 withdrawn 记录时下发判定时间，卡片只剩标题、判定时间
+    // 与「本单已取消，将全额退还」；null 时这块不渲染。
+    noShowCancelledAtText,
+    // 重新放出（#2660）：门槛满足（canReopenAfterNoShow）时 No-show
+    // 卡片里才有「重新放出」按钮；false 时按钮不渲染，强行 POST 由
+    // action 的 Core 门槛拒绝。
+    canReopen,
     cancelCheckedIn,
     // 确认块按这个阶段算的金额（#784 审查）：提交时带回，action 发现
     // 阶段已变（如打开页面后 Worker 才 Check-in）就 409 重读，不按旧
@@ -1067,6 +1114,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // 的单只要 Assignment 还在就照样能进聊天页）；能否查看由聊天页自己
     // 的门禁判定，规则与本页归属门一致，这里不再查成员关系。
     chatHref: assignment === undefined ? null : `/assignments/${assignment.id}/chat`,
+    // 入口文案在「聊天」与「查看聊天记录」间切换（#2685），链接不变。
+    chatHistoryOnly,
   };
 }
 
@@ -1089,6 +1138,7 @@ const KNOWN_INTENTS = new Set([
   "changePrice",
   "abandonTopUp",
   "cancel",
+  "reopen",
   "hide",
   "rate",
   "approveVariation",
@@ -1123,8 +1173,11 @@ function priceErrorData(
   return data({ fieldErrors: { price }, priceValue }, { status });
 }
 
-/** 改价 / 取消 / 隐藏撞上状态变化的 409（不回显 Core 的英文 message）。 */
-function editConflictData(intent: "changePrice" | "cancel" | "hide") {
+/** 改价 / 取消 / 重新放出 / 隐藏撞上状态变化的 409（不回显 Core 的英文
+ * message）。 */
+function editConflictData(
+  intent: "changePrice" | "cancel" | "reopen" | "hide",
+) {
   return data({ conflict: true, intent }, { status: 409 });
 }
 
@@ -1446,6 +1499,28 @@ export async function action({ request, params }: Route.ActionArgs) {
                 latestActive?.noShowAt !== undefined))));
       if (!stillCancellable) {
         return editConflictData("cancel");
+      }
+      throw error;
+    }
+  }
+  if (intent === "reopen") {
+    // No-show 后重新放出（#2660，ADR 0022）：Job 回 open、写
+    // reopenedAt，No-show 行与账本都原样保留。门槛（Time Window 剩余
+    // ≥ 宽限 + 60 分钟路程）由 Core 在写之前判——按钮在门槛满足时才
+    // 显示，差 1 分钟时强行 POST 在这里被拒。不动钱、没有金额确认块，
+    // 不需要 #784 那样的页面过期核对。
+    try {
+      await commands.reopenAfterNoShow(job.id, { onBehalfOf });
+      return redirect(`/requester/jobs/${params.jobId}`);
+    } catch (error) {
+      // Core 抛的都是普通 Error：门槛不足、已被自动取消、当前
+      // Assignment 已变（并发再 Grab）都落到这里。重读后已不能重新
+      // 放出才 409（写法同 cancel），其余错误原样抛出。
+      const stillReopenable = await commands.canReopenAfterNoShow(job.id, {
+        onBehalfOf,
+      });
+      if (!stillReopenable) {
+        return editConflictData("reopen");
       }
       throw error;
     }
@@ -2137,6 +2212,8 @@ export default function RequesterJobDetailPage() {
     canCancel,
     cancelNoShow,
     noShow,
+    noShowCancelledAtText,
+    canReopen,
     cancelCheckedIn,
     cancelPhase,
     cancelCallOutFeeCents,
@@ -2154,6 +2231,7 @@ export default function RequesterJobDetailPage() {
     canHide,
     awaitingPaymentConfirmation,
     chatHref,
+    chatHistoryOnly,
   } = useLoaderData<typeof loader>();
   // 付款回跳的自动等待（#1874）：取数次数留在页面里，计满上限后
   // isConfirmingPayment 变 false，提示换回 Pay now（loader 仍下发 true
@@ -2475,26 +2553,38 @@ export default function RequesterJobDetailPage() {
             {/* 标题只放译文纯文本：TranslatedText 是块级元素进不了
                 PageHeader 的 h1，原文收进描述区的 <details>（#807）。 */}
             {translatedTitle ?? title}
+            {/* 已判 No-show 且 Job 仍是 grabbed（#2660 #2651 验收遗留）：
+                状态签用 No-show 专用文案，不再显示「工人已退出」——
+                Worker 并没有主动退出，是被规则判定的。 */}
             <StatusBadge
               status={badgeStatus}
-              label={t(lang, requesterStatusKey(badgeStatus, isDelivery))}
+              label={t(
+                lang,
+                cancelNoShow
+                  ? "requester.status.noShow"
+                  : requesterStatusKey(badgeStatus, isDelivery),
+              )}
             />
           </span>
         }
         actions={
-          <>
+          /* PageHeader 的 actions 容器只收缩不换行：「查看聊天记录」比
+             「聊天」长（#2685），393 宽的 iPhone 上两个按钮超出可用宽度，
+             这里自己包一层 flex-wrap——放得下时仍并排、放不下时换行。 */
+          <div className="flex flex-wrap items-center gap-2">
             {/* 聊天入口（#1529）：有未放弃的 Assignment 才渲染（loader 给
                 chatHref）。与返回按钮同为 secondary——本页的主操作（确认
-                验收、去付款等）在下面的卡片里，这里不放 primary。 */}
+                验收、去付款等）在下面的卡片里，这里不放 primary。No-show /
+                Job 取消后文案换成「查看聊天记录」（#2685），链接不变。 */}
             {chatHref !== null && (
               <Button as="link" variant="secondary" to={chatHref}>
-                {t(lang, "chat.open")}
+                {t(lang, chatHistoryOnly ? "chat.viewHistory" : "chat.open")}
               </Button>
             )}
             <Button as="link" variant="secondary" to="/requester/jobs">
               {t(lang, "requester.jobDetail.backToList")}
             </Button>
-          </>
+          </div>
         }
       />
       {/* 时间窗口单独成块（#159）：不再挂在「工单描述」标题下面，
@@ -2859,13 +2949,16 @@ export default function RequesterJobDetailPage() {
           </Card>
         </div>
       )}
-      {/* No-show 卡片（#2603）：当前 Assignment 已判 No-show 且 Job 仍是
-          grabbed 时显示——判定时间、自动取消时限（判定后 2 小时与
-          Time Window 结束取较早者，只做展示，真到期由调度进程取消，
+      {/* No-show 卡片（#2603、#2684）：当前 Assignment 已判 No-show 且
+          Job 处于 grabbed 时显示——判定时间、自动取消时限（判定后 2 小时
+          与 Time Window 结束取较早者，只做展示，真到期由调度进程取消，
           Web 进程里不起定时器）与退款金额（Job 价格与 Service Fee 分两
           行，ADR 0004）。按钮打开 #2602 已接好的取消确认框；底部通用
-          「取消 Job」按钮保留（cancelNoShow 时确认框本身就是全退正文）。 */}
-      {noShow !== null && (
+          「取消 Job」按钮保留（cancelNoShow 时确认框本身就是全退正文）。
+          Job 已取消（手动取消与自动取消，ADR 0022 落库结果相同）后卡片
+          仍在，只剩标题、判定时间与「本单已取消，将全额退还」一句，时限、
+          金额和按钮都不出现；重新放出后 Job 回 open，卡片消失（#2660）。 */}
+      {(noShow !== null || noShowCancelledAtText !== null) && (
         <Card>
           <h2 className="text-base font-semibold">
             {t(lang, "requester.jobDetail.noShow.title")}
@@ -2875,38 +2968,64 @@ export default function RequesterJobDetailPage() {
               <dt className="text-muted-foreground">
                 {t(lang, "requester.jobDetail.noShow.markedAt")}
               </dt>
-              <dd>{noShow.noShowAtText}</dd>
+              <dd>{noShow?.noShowAtText ?? noShowCancelledAtText}</dd>
             </div>
-            <div className="flex items-baseline justify-between gap-4 py-1.5">
-              <dt className="text-muted-foreground">
-                {t(lang, "requester.jobDetail.noShow.autoCancelAt")}
-              </dt>
-              <dd>{noShow.autoCancelAtText}</dd>
-            </div>
-            <div className="flex items-baseline justify-between gap-4 py-1.5">
-              <dt className="text-muted-foreground">{priceLabels.jobPrice}</dt>
-              <dd>
-                <Money cents={noShow.refundCents} lang={lang} />
-              </dd>
-            </div>
-            <div className="flex items-baseline justify-between gap-4 py-1.5">
-              <dt className="text-muted-foreground">
-                {priceLabels.serviceFee}
-              </dt>
-              <dd>
-                <Money cents={noShow.serviceFeeCents} lang={lang} />
-              </dd>
-            </div>
+            {noShow !== null && (
+              <>
+                <div className="flex items-baseline justify-between gap-4 py-1.5">
+                  <dt className="text-muted-foreground">
+                    {t(lang, "requester.jobDetail.noShow.autoCancelAt")}
+                  </dt>
+                  <dd>{noShow.autoCancelAtText}</dd>
+                </div>
+                <div className="flex items-baseline justify-between gap-4 py-1.5">
+                  <dt className="text-muted-foreground">
+                    {priceLabels.jobPrice}
+                  </dt>
+                  <dd>
+                    <Money cents={noShow.refundCents} lang={lang} />
+                  </dd>
+                </div>
+                <div className="flex items-baseline justify-between gap-4 py-1.5">
+                  <dt className="text-muted-foreground">
+                    {priceLabels.serviceFee}
+                  </dt>
+                  <dd>
+                    <Money cents={noShow.serviceFeeCents} lang={lang} />
+                  </dd>
+                </div>
+              </>
+            )}
           </dl>
-          <p className="mt-2 text-sm text-muted-foreground">
-            {t(lang, "requester.jobDetail.noShow.refundNote")}
-          </p>
-          <div className="mt-3">
-            {/* destructive：取消是不可逆的资金操作（MASTER.md 第 4 节）。 */}
-            <Button variant="destructive" disabled={busy} onClick={() => setCancelOpen(true)}>
-              {t(lang, "requester.jobDetail.noShow.cancelAndRefund")}
-            </Button>
-          </div>
+          {noShow !== null ? (
+            <>
+              <p className="mt-2 text-sm text-muted-foreground">
+                {t(lang, "requester.jobDetail.noShow.refundNote")}
+              </p>
+              <div className="mt-3 flex flex-col gap-2">
+                {/* destructive：取消是不可逆的资金操作（MASTER.md 第 4 节）。 */}
+                <Button variant="destructive" disabled={busy} onClick={() => setCancelOpen(true)}>
+                  {t(lang, "requester.jobDetail.noShow.cancelAndRefund")}
+                </Button>
+                {/* 重新放出（#2660）：loader 按门槛（剩余 ≥ 宽限 + 60 分钟）
+                    下发 canReopen，不满足时按钮不渲染，强行 POST 由 action
+                    侧的 Core 门槛拒绝。次要样式：卡片的主操作是取消全退。 */}
+                {canReopen && (
+                  <Form method="post" action=".">
+                    <input type="hidden" name="intent" value="reopen" />
+                    <Button type="submit" variant="secondary" disabled={busy}>
+                      {t(lang, "requester.jobDetail.noShow.reopen")}
+                    </Button>
+                  </Form>
+                )}
+              </div>
+            </>
+          ) : (
+            /* 已取消（#2684）：只读说明，不动钱也不再有任何操作入口。 */
+            <p className="mt-2 text-sm text-muted-foreground">
+              {t(lang, "requester.jobDetail.noShow.cancelledNote")}
+            </p>
+          )}
         </Card>
       )}
       {/* 改价 / 取消入口（#394 改价只对 open；#784 起取消在 Assignment
@@ -2952,8 +3071,11 @@ export default function RequesterJobDetailPage() {
             )}
             {canCancel && (
               <div>
+                {/* 已判 No-show（#2660 #2651 验收遗留）：取消改成次要
+                    样式——卡片里的「取消并全额退款」才是这个阶段的主
+                    操作，红色主按钮不再重复强调同一件事。 */}
                 <Button
-                  variant="destructive"
+                  variant={cancelNoShow ? "secondary" : "destructive"}
                   disabled={busy}
                   onClick={() => setCancelOpen(true)}
                 >
