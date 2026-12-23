@@ -58,7 +58,7 @@ import { preconditionOf, recipientsFor } from "./shared";
  * 暂停期与低分、#961 的 Job 价格已变（期望价格与当前价不一致）、
  * #1049 的 Priority Window 内 Tier 不够（由命令层判定抛出）、
  * #747 的 Worker 被 Ban（#1960）、身份核验未通过（#2519，由命令层判定
- * 抛出，ADR 0021）。
+ * 抛出，ADR 0021）、#2659 的本 Job 已判 No-show。
  */
 export type GrabRejectedCode =
   | "timeWindowOverlap"
@@ -69,7 +69,8 @@ export type GrabRejectedCode =
   | "priceChanged"
   | "openPhase"
   | "banned"
-  | "identityUnverified";
+  | "identityUnverified"
+  | "noShowOnThisJob";
 
 const GRAB_REJECT_MESSAGES: Record<GrabRejectedCode, string> = {
   timeWindowOverlap:
@@ -89,6 +90,8 @@ const GRAB_REJECT_MESSAGES: Record<GrabRejectedCode, string> = {
   banned: "worker is banned from grabbing new jobs",
   identityUnverified:
     "worker has no current verified identity",
+  noShowOnThisJob:
+    "worker was marked a No-show on this job and cannot grab it again",
 };
 
 /**
@@ -620,14 +623,39 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
           throw new GrabRejectedError("credentialMissing", missing);
         }
       }
+      // #2659：本 Job 上被判过 No-show（withdrawn + noShowAt 的行）的
+      // Worker 不能再抢这一单——重新放出之后同样拒；别的 Worker 与别的
+      // Job 不受影响（#2557，ADR 0014 只保证 Abandonment 后本人可再抢，
+      // No-show 不是 Abandonment）。noShowAt 写下后不会被清掉，这个事实
+      // 只增不减，与「读到旧状态」无关，不进 claimJob 的原子段。Job 不是
+      // open 时不查，照旧交给 claimJob 报错。被拒不留任何写入、不发通知；
+      // Auto-Grab 也走 grab，同样被拒。一次全量读与下面的 Reliability
+      // 检查共用（#746 的查库次数约束）。
+      const openJobAssignments =
+        requiredJob !== undefined && requiredJob.status === "open"
+          ? await repo.listAssignments()
+          : undefined;
+      if (openJobAssignments !== undefined) {
+        if (
+          openJobAssignments.some(
+            (assignment) =>
+              assignment.jobId === jobId &&
+              assignment.workerId === workerId &&
+              assignment.noShowAt !== undefined,
+          )
+        ) {
+          throw new GrabRejectedError("noShowOnThisJob");
+        }
+      }
       // #898：Reliability 暂停期内或分数低于 minScoreToGrab 时拒绝。
       // 与 Credential 一样在原子段外判：Reliability 只由历史事件决定
       //（ADR 0005：只有计数进原子段），读到什么就是什么，不与占单互斥。
       // 被拒不留任何写入、不发通知；suspended 优先于 reliabilityLow
       //（reliabilityFor 的口径）。Job 不是 open 时不查，照旧交给
-      // claimJob 报「已被抢走」。
-      if (requiredJob !== undefined && requiredJob.status === "open") {
-        const { grabBlock } = await reliabilityOf(workerId);
+      // claimJob 报「已被抢走」。上面的列表已取，传进去复用（同
+      // grabBlockersFor 的写法）。
+      if (openJobAssignments !== undefined) {
+        const { grabBlock } = await reliabilityOf(workerId, openJobAssignments);
         if (grabBlock !== undefined) {
           throw new GrabRejectedError(grabBlock);
         }

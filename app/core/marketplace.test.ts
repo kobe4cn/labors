@@ -6035,6 +6035,112 @@ describe("reopenAfterNoShow：No-show 后重新放出（#2658）", () => {
   });
 });
 
+// #2659：被判 No-show 的 Worker 不能再 Grab 同一张 Job（重新放出之后
+// 也拒）。重新放出照存储直写把 Job 拨回 open（不依赖 #2658 的
+// reopenAfterNoShow 命令），锁定 grab 对「本 Job 有本人 noShowAt 行」
+// 的拒绝接线；noShowAt 写下后不会被清掉，这个拒绝是永久的。
+describe("grab：被判 No-show 的 Worker 不能再抢同一 Job（#2659）", () => {
+  /**
+   * 发布（plumbing：默认宽限 30 分钟）→ Grab → 拨过 No-show 截止并跑
+   * 一轮 noShowRule 判定 → 照「reopenAfterNoShow：No-show 后重新放出」
+   * 的夹具，用仓储条件更新把 Job 拨回 open。No-show 行原样保留
+   *（withdrawn + noShowAt），Job 回 open 等人再抢。
+   */
+  async function noShowJudgedReopenedJob() {
+    const ctx = await setup();
+    await grantPlumberCredential(ctx.repo);
+    const job = await ctx.marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+    const assignment = await ctx.marketplace.grab("w1", job.id);
+    const judgedAt = new Date("2026-12-09T09:00:00.000Z");
+    ctx.clock.set(judgedAt);
+    await noShowRule({ repo: ctx.repo, notifier: new FakeNotifier() })(
+      ctx.clock.now(),
+    );
+    const judged = await ctx.marketplace.getAssignment(assignment.id);
+    expect(judged?.status).toBe("withdrawn");
+    expect(judged?.noShowAt?.getTime()).toBe(judgedAt.getTime());
+    // 重新放出的效果照存储直写：Assignment 一字不动，Job 回 open
+    //（preconditionOf("withdrawn", …)：判定后行已是 withdrawn）。
+    const moved = await ctx.repo.transitionAssignmentAndJobWithEntries(
+      judged!,
+      preconditionOf("withdrawn", judged!),
+      "open",
+      [],
+    );
+    expect(moved).toBeDefined();
+    expect((await ctx.marketplace.getJob(job.id))?.status).toBe("open");
+    return { ...ctx, job, assignment, judgedAt };
+  }
+
+  it("重新放出后原 No-show 的 Worker 再抢：抛 GrabRejectedError(noShowOnThisJob)，不生成 Assignment、Job 仍 open（#2659）", async () => {
+    const { marketplace, repo, job, assignment, judgedAt } =
+      await noShowJudgedReopenedJob();
+    const assignmentsBefore = await repo.listAssignments();
+
+    const rejection = await marketplace.grab("w1", job.id).then(
+      () => {
+        throw new Error("expected the no-show worker's grab to be rejected");
+      },
+      (error: unknown) => error,
+    );
+
+    expect(isGrabRejectedError(rejection)).toBe(true);
+    if (isGrabRejectedError(rejection)) {
+      expect(rejection.code).toBe("noShowOnThisJob");
+    }
+    // 不生成 Assignment：只有原来的 No-show 行，条数不变、noShowAt 原样。
+    const assignmentsAfter = await repo.listAssignments();
+    expect(assignmentsAfter).toHaveLength(assignmentsBefore.length);
+    expect(
+      assignmentsAfter.filter((row) => row.id === assignment.id),
+    ).toHaveLength(1);
+    expect(await marketplace.getAssignment(assignment.id)).toMatchObject({
+      status: "withdrawn",
+      noShowAt: judgedAt,
+    });
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+  });
+
+  it("另一个 Worker 照常 Grab 成功：新 Assignment 是新行，No-show 行原样保留（#2659）", async () => {
+    const { marketplace, repo, job, assignment, judgedAt } =
+      await noShowJudgedReopenedJob();
+
+    await grantPlumberCredential(repo, "w2");
+    const regrabbed = await marketplace.grab("w2", job.id);
+
+    expect(regrabbed.workerId).toBe("w2");
+    expect(regrabbed.jobId).toBe(job.id);
+    expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+    // No-show 行原样保留（#2598 放宽唯一索引后一张 Job 多行并存）。
+    const judged = await marketplace.getAssignment(assignment.id);
+    expect(judged).toMatchObject({ status: "withdrawn" });
+    expect(judged?.noShowAt?.getTime()).toBe(judgedAt.getTime());
+  });
+
+  it("同一名 Worker 去 Grab 别的 Job 不受影响：照常生成 Assignment（#2659）", async () => {
+    const { marketplace, clock, job } = await noShowJudgedReopenedJob();
+    // 时钟停在判定时刻（09:00），窗口取第二天，避免 startInPast。
+    const other = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+      timeWindow: {
+        start: new Date("2026-12-10T08:00:00.000Z"),
+        end: new Date("2026-12-10T12:00:00.000Z"),
+      },
+    });
+
+    const grabbed = await marketplace.grab("w1", other.id);
+
+    expect(grabbed.workerId).toBe("w1");
+    expect(grabbed.jobId).toBe(other.id);
+    expect(grabbed.jobId).not.toBe(job.id);
+    expect((await marketplace.getJob(other.id))?.status).toBe("grabbed");
+  });
+});
+
 describe("Abandonment（#631）", () => {
   /** 发布（plumbing：费率 5% + $0.30）→ Grab，AC2 的费率断言用。 */
   async function grabbedPlumbingAssignment() {

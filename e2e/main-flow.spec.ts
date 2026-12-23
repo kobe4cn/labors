@@ -5236,6 +5236,140 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 原 No-show 的 Worker 不能再抢同一张单（#2659，票面 Browser check；
+  // #2557 的验收标准）：判 No-show 后 Requester 用 Core 命令重新放出，原
+  // Worker 打开详情页看到的是 Grab 表单（不是「查看我的工单」入口），点
+  // Grab 被拒，提示框显示 noShowOnThisJob 文案（中英文各一次），不生成
+  // Assignment、Job 仍 open、「我的工单」进行中为空；同一名 Worker 抢别
+  // 的单照常成功，另一个 Worker 抢这张单成功。现建 Requester 与两个
+  // Worker（号段 +64210002659x），自带登录，不弄脏共享账号。没有 No-show
+  // 种子数据：同 #2660，把 Time Window 挪到 2 小时前跑一轮 noShowRule。
+  test("原 No-show 的 Worker 重新放出后再抢同一张单被拒（中英文提示），抢别的单不受影响、另一个 Worker 能抢（#2659）", async ({
+    browser,
+  }) => {
+    const requester = await repo.createUser({
+      phone: "+642100026590",
+      role: "requester",
+    });
+    const noShowWorker = await repo.createUser({
+      phone: "+642100026591",
+      role: "worker",
+    });
+    const nextWorker = await repo.createUser({
+      phone: "+642100026592",
+      role: "worker",
+    });
+    // 两个 Worker 都要有资料：常驻 Ōtāhuhu、Category / Equipment 全选，
+    // 详情页才看得到这张单（没资料时 Worker 详情页对开放单 404）。
+    for (const worker of [noShowWorker, nextWorker]) {
+      await repo.saveWorkerProfile({
+        userId: worker.id,
+        homeSuburb: "Ōtāhuhu",
+        homeCity: "Auckland",
+        radiusKm: 50,
+        categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+        equipment: [...EQUIPMENT_IDS],
+      });
+    }
+
+    const job = await publishE2eJob(requester.id, "E2E no-show regrab job");
+    const otherJob = await publishE2eJob(requester.id, "E2E no-show other job");
+    const judgedAssignment = await grab(noShowWorker.id, job.id);
+    const moved = await pool.query(
+      "update jobs set time_window_start = now() - interval '2 hours', time_window_end = now() + interval '3 hours' where id = $1",
+      [job.id],
+    );
+    expect(moved.rowCount).toBe(1);
+    await noShowRule({ repo: rawRepo, notifier: new FakeNotifier() })(
+      new Date(),
+    );
+    const judged = await repo.getAssignment(judgedAssignment.id);
+    expect(judged?.status).toBe("withdrawn");
+    expect(judged?.noShowAt).toBeInstanceOf(Date);
+    // 重新放出走 Requester 页面的同一条 Core 命令（页面按钮 #2660 已验）。
+    const reopened = await marketplace().reopenAfterNoShow(requester.id, job.id);
+    expect(reopened.status).toBe("open");
+
+    const assignmentsOnJob = async () =>
+      (await repo.listAssignments()).filter((a) => a.jobId === job.id);
+    const before = await assignmentsOnJob();
+    expect(before).toHaveLength(1);
+
+    const noShowContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const nextContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const page = await noShowContext.newPage();
+      const detailPath = `/worker/jobs/${job.id}`;
+
+      // 1. 原 Worker 打开重新放出的单：有 Grab 按钮，没有本单入口。
+      await login(page, "+642100026591", detailPath);
+      const grabButton = page.getByRole("button", { name: "Grab this job" });
+      await expect(grabButton).toBeEnabled();
+
+      // 2. 点 Grab：留在详情页，提示框出 noShowOnThisJob 英文文案，按钮
+      //    仍可用；不生成 Assignment，Job 仍 open。
+      await grabButton.click();
+      const enAlert = page.getByRole("alert").filter({
+        hasText:
+          "You were marked a No-show on this job and can't grab it again.",
+      });
+      await expect(enAlert).toBeVisible();
+      await expect(page).toHaveURL(new RegExp(`${detailPath}$`));
+      await expect(grabButton).toBeEnabled();
+      await expect
+        .poll(async () => (await assignmentsOnJob()).length)
+        .toBe(1);
+      expect((await repo.getJob(job.id))?.status).toBe("open");
+
+      // 3. 中文界面再点一次：提示框是中文文案。
+      await switchLang(page, "zh-CN", detailPath);
+      const zhGrab = page.getByRole("button", { name: "抢单", exact: true });
+      await expect(zhGrab).toBeEnabled();
+      await zhGrab.click();
+      await expect(
+        page.getByRole("alert").filter({
+          hasText: "你在这张工单上已被判定 No-show（未到场），不能再抢这单。",
+        }),
+      ).toBeVisible();
+      await expect
+        .poll(async () => (await assignmentsOnJob()).length)
+        .toBe(1);
+      expect((await repo.getJob(job.id))?.status).toBe("open");
+
+      // 4. 「我的工单」进行中为空：这张单没有变成他的进行中工单。
+      await page.goto("/worker/assignments");
+      await expect(page.getByText("还没有进行中的工单")).toBeVisible();
+
+      // 5. 同一名 Worker 抢别的单不受影响。
+      await page.goto(`/worker/jobs/${otherJob.id}`);
+      await page.getByRole("button", { name: "抢单", exact: true }).click();
+      await expect(page).toHaveURL(/\/worker\/assignments\/[^/]+$/);
+      expect((await repo.getJob(otherJob.id))?.status).toBe("grabbed");
+      await switchLang(page, "en", "/worker/jobs");
+
+      // 6. 另一个 Worker 抢这张单成功。
+      const nextPage = await nextContext.newPage();
+      await login(nextPage, "+642100026592", detailPath);
+      await nextPage.getByRole("button", { name: "Grab this job" }).click();
+      await expect(nextPage).toHaveURL(/\/worker\/assignments\/[^/]+$/);
+      await expect
+        .poll(async () => (await assignmentsOnJob()).length)
+        .toBe(2);
+      const after = await assignmentsOnJob();
+      expect(
+        after.find((a) => a.status === "grabbed")?.workerId,
+      ).toBe(nextWorker.id);
+      expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+    } finally {
+      await noShowContext.close();
+      await nextContext.close();
+    }
+  });
+
   test("不存在的 jobId 与别的 Requester 的 Job：都是 404 错误页", async () => {
     const page = requesterPage!;
     const missing = await page.goto("/requester/jobs/does-not-exist");
@@ -6661,8 +6795,13 @@ test.describe.serial("主链路", () => {
       expect(leafletRequests).toEqual([]);
 
       // 列表里的距离文案与 Mount Wellington 取货单数（弹出框要对得上）。
+      // 标题 / 价格也在这里按字符串记下：切到地图后列表卸载（视图互斥），
+      // 不能再回列表定位取文本（#2637）。
       const distanceA = await cardA.getByTestId("job-distance").innerText();
       const distanceB = await cardB.getByTestId("job-distance").innerText();
+      const titleA = await cardA.getByRole("heading").innerText();
+      const priceA = await cardA.getByTestId("job-price").innerText();
+      const titleB = await cardB.getByRole("heading").innerText();
       const mwCount = await page
         .locator("ul a[href^='/worker/jobs/']")
         .filter({ hasText: "Mount Wellington, Auckland" })
@@ -6684,6 +6823,13 @@ test.describe.serial("主链路", () => {
       await expect(page.getByTestId("job-map-attribution")).toContainText(
         "CC BY 4.0",
       );
+      // 署名是可点的链接，指向 LINZ 署名页（#2637：CC BY 4.0 要求链到
+      // 官方页，ADR 0020；job-map-frame 的 LINZ_ATTRIBUTION_URL）。
+      await expect(
+        page
+          .getByTestId("job-map-attribution")
+          .getByRole("link", { name: "CC BY 4.0" }),
+      ).toHaveAttribute("href", "https://www.linz.govt.nz/linz-copyrights");
 
       // Mount Wellington 聚合点：数字等于列表里该区域的单数。
       const cluster = frame.getByRole("img", {
@@ -6691,10 +6837,13 @@ test.describe.serial("主链路", () => {
         exact: true,
       });
       await expect(cluster).toHaveText(String(mwCount));
-      // 地图下半截在首屏外时（390×844、页面在顶部），第一次点聚合点就要
-      // 弹出：Leaflet 按下时给地图容器 focus，不能让外壳滚动区跟着滚走、
-      // 让 click 落空（#2575 浏览器验收问题 2）。不先 scrollIntoView。
-      await page.setViewportSize({ width: 390, height: 844 });
+      // 地图下半截在首屏外时（页面在顶部），第一次点聚合点就要弹出：
+      // Leaflet 按下时给地图容器 focus，不能让外壳滚动区跟着滚走、让
+      // click 落空（#2575 浏览器验收问题 2）。不先 scrollIntoView。
+      // 视口用 390×520：#2628 起地图框高度按两行工具条重算、390×844 下整
+      // 个框都在首屏内，矮视口下框按 min-h-80 兜底、下半截才落到首屏外。
+      const shortViewportHeight = 520;
+      await page.setViewportSize({ width: 390, height: shortViewportHeight });
       // 等抢单列表 SSE 连上（后面要靠推送刷新验证地图视野不跳回）。
       await Promise.all([
         page.waitForResponse(
@@ -6706,12 +6855,18 @@ test.describe.serial("主链路", () => {
       await expect(cluster).toHaveText(String(mwCount));
       const frameBox = await frame.boundingBox();
       expect(frameBox).not.toBeNull();
-      expect(frameBox!.y + frameBox!.height).toBeGreaterThan(844);
+      expect(frameBox!.y + frameBox!.height).toBeGreaterThan(
+        shortViewportHeight,
+      );
       await cluster.click();
       const popup = frame.locator(".leaflet-popup-content");
       await expect(popup.locator("a[href^='/worker/jobs/']")).toHaveCount(
         mwCount,
       );
+      // 首次点击已验完，恢复 390×844：后面的弹出框排版、半径、缩放与点
+      // 弹出卡片链接都按原来的手机首屏量（矮视口下弹出卡片会落在 TabBar
+      // 后面，链接点不到）。
+      await page.setViewportSize({ width: 390, height: 844 });
       // 弹出框按渲染后的卡片排版（#2575 浏览器验收问题 1：曾按空内容算成
       // 约 97px 宽、卡片被裁切）：宽度足够放下卡片，且不超出 390px 屏幕。
       // 弹出后 Leaflet 还会按新尺寸重排、autoPan 平移地图，位置要等它停
@@ -6753,9 +6908,15 @@ test.describe.serial("主链路", () => {
       const popupB = popup.locator(`a[href="/worker/jobs/${jobB.id}"]`);
       await expect(popupA.getByTestId("job-distance")).toHaveText(distanceA);
       await expect(popupB.getByTestId("job-distance")).toHaveText(distanceB);
-      await expect(popupA.getByTestId("job-price")).toBeVisible();
+      // 卡片标题、价格与列表里同一单一致（#2637：卡片与列表共用
+      // OpenJobCard、同一份行，标题是 h2；对照的是切地图前记下的
+      // titleA / priceA / titleB 字符串）。
+      await expect(popupA.getByRole("heading")).toHaveText(titleA);
+      await expect(popupA.getByTestId("job-price")).toHaveText(priceA);
+      await expect(popupB.getByRole("heading")).toHaveText(titleB);
 
-      // 半径按钮：点 10 km / 50 km 各自变成选中态。弹出框开着时切半径
+      // 半径按钮：10 / 20 / 50 km 逐档点过去，各自变成选中态（#2637：
+      // 三档都要能切，之前的循环漏了中间档 20）。弹出框开着时切半径
       // 先关掉弹出框（#2575 review：fitBounds 改了缩放，开着的弹出框顶部
       // 会滑到画布上沿外被裁掉）——进循环前弹出框是开着的。
       // 缩放级别读地图容器的 data-zoom（zoomend 时由视图更新）：矢量底图
@@ -6782,9 +6943,10 @@ test.describe.serial("主链路", () => {
       const radius = frame.getByRole("group", { name: "Radius", exact: true });
       await expect(frame.locator(".leaflet-popup")).toHaveCount(1);
       // 半径 fitBounds 的缩放动画在下一帧才开始：先等缩放级别朝预期方向
-      // 变了（10 km 放大、50 km 缩小），再等动画停下，不读到上一档的旧值。
+      // 变了（10 km 放大，20 / 50 km 依次缩小），再等动画停下，不读到
+      // 上一档的旧值。
       let zoomPrev = await settledZoom();
-      for (const km of [10, 50]) {
+      for (const km of [10, 20, 50]) {
         const button = radius.getByRole("button", {
           name: `${km} km`,
           exact: true,
@@ -6826,13 +6988,22 @@ test.describe.serial("主链路", () => {
         .click();
       await expect(frame.locator(".leaflet-popup")).toHaveCount(0);
 
-      // 推送刷新不改用户调过的视野（#2575 review）：点「+」放大一级，
-      // 别人发布一张新单触发 useJobListLive 重新加载后，缩放级别不变
-      //（曾因 homeCenter 新对象让半径圈 effect 重跑 fitBounds、跳回初始
-      // 视野）。
+      // 推送刷新不改用户调过的视野（#2575 review）：点「+」放大一级再
+      // 「−」退回（#2637：两枚按钮都验过），别人发布一张新单触发
+      // useJobListLive 重新加载后，缩放级别不变（曾因 homeCenter 新对象
+      // 让半径圈 effect 重跑 fitBounds、跳回初始视野）。
       const zoomBefore = await settledZoom();
+      // 缩放控件挂在左下角容器里（#2637：job-map-view 用
+      // L.control.zoom({ position: "bottomleft" })，Leaflet 把它放
+      // .leaflet-bottom.leaflet-left）。
+      await expect(
+        frame.locator(".leaflet-bottom.leaflet-left .leaflet-control-zoom"),
+      ).toHaveCount(1);
       await frame.locator(".leaflet-control-zoom-in").click();
       await expect.poll(tileZoom).toBe(zoomBefore + 1);
+      // 「−」退回原级别：+ / − 两个按钮都驱动 data-zoom（#2637）。
+      await frame.locator(".leaflet-control-zoom-out").click();
+      await expect.poll(tileZoom).toBe(zoomBefore);
       jobC = await publishE2eJob("requester-1", "E2E map cluster job C");
       const clusterAfter = frame.getByRole("img", {
         name: `${mwCount + 1} jobs in Mount Wellington, Auckland`,
@@ -6852,8 +7023,8 @@ test.describe.serial("主链路", () => {
         await expect(zoomAnim).toHaveCount(0, { timeout: 0 });
         const second = await tileZoom();
         expect([first, second], "推送刷新后缩放级别不变").toEqual([
-          zoomBefore + 1,
-          zoomBefore + 1,
+          zoomBefore,
+          zoomBefore,
         ]);
       }).toPass({ timeout: 10_000 });
 
@@ -9259,8 +9430,12 @@ test.describe.serial("主链路", () => {
     await expect(page).toHaveURL(
       new RegExp(`/operator/workers/${banWorker!.id}$`),
     );
+    // #2699：h1 是 Worker 名字，「Ban history」降为 h2 区块标题。
     await expect(
-      page.getByRole("heading", { name: "Ban history", level: 1 }),
+      page.getByRole("heading", { name: "Ban Target 2014", level: 1 }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("heading", { name: "Ban history", level: 2 }),
     ).toBeVisible();
     await expect(page.getByText("Ban Target 2014", { exact: true })).toBeVisible();
 
