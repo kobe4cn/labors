@@ -18,6 +18,9 @@ const zhCN: Record<keyof typeof enOperatorDisputes, string> = {
   "operator.disputes.column.origin": "来源",
   "operator.disputes.origin.escalated": "返工后交终裁",
   "operator.disputes.origin.twoRejections": "两次打回",
+  // No-show 申诉（#2620）：Worker 对 No-show 判定的误判申诉；No-show
+  // 按 GLOSSARY 保留英文（不译）。
+  "operator.disputes.origin.noShow": "No-show 申诉",
   "operator.disputes.origin.other": "其他",
   "operator.disputes.empty": "没有待处理的 Dispute。",
 };
