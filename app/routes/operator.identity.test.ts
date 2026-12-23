@@ -123,6 +123,8 @@ const WORKER_PHONE: Record<string, string> = {
   "worker-1": "+64210000002",
   "worker-2": "+64210000003",
   "worker-3": "+64210000006",
+  "worker-4": "+64210000007",
+  "worker-5": "+64210000008",
 };
 
 async function ensureWorker(id: string) {
@@ -337,6 +339,8 @@ describe("/operator/identity loader：队列内容", () => {
     submittedAt: string;
     idPhotoUrl: string;
     selfieUrl: string;
+    resubmitted: boolean;
+    lastRejectReason?: string;
   };
 
   async function loadAsOperator(lang?: "zh-CN"): Promise<Row[]> {
@@ -373,6 +377,7 @@ describe("/operator/identity loader：队列内容", () => {
       submittedAt: "20 Dec 2026, 6:00 pm",
       idPhotoUrl: `/photos/${first.idPhotoRef}`,
       selfieUrl: `/photos/${first.selfieRef}`,
+      resubmitted: false,
     });
     expect(rows[1]!.typeName).toBe("Passport");
     expect(rows[1]!.workerName).toBe("Worker 2");
@@ -441,6 +446,54 @@ describe("/operator/identity loader：队列内容", () => {
       `maxLength="${MAX_REJECTION_REASON_LENGTH}"`,
     );
     expect(markup).not.toContain("<textarea");
+  });
+
+  it("驳回后重新提交：该行 resubmitted 为 true、lastRejectReason 是完整理由；没被驳回过的行为 false / 无理由（#2664）", async () => {
+    const reason = "ID photo is blurry, the licence number cannot be read";
+    await seedPending();
+    const rejected = await state.identityStore!.review("idv-1", {
+      verified: false,
+      reason,
+      reviewerId: "operator-x",
+      at: new Date("2026-12-20T06:00:00Z"),
+    });
+    expect(rejected.ok).toBe(true);
+    await seedPending({ id: "idv-2", submittedAt: new Date("2026-12-21T05:00:00Z") });
+    await seedPending({ id: "idv-3", workerId: "worker-2" });
+
+    const rows = await loadAsOperator();
+
+    expect(rows.map((row) => row.id)).toEqual(["idv-2", "idv-3"]);
+    expect(rows[0]!.resubmitted).toBe(true);
+    expect(rows[0]!.lastRejectReason).toBe(reason);
+    expect(rows[1]!.resubmitted).toBe(false);
+    expect(rows[1]!.lastRejectReason).toBeUndefined();
+    expect("lastRejectReason" in rows[1]!).toBe(false);
+  });
+
+  it("查库次数固定：1 行与 5 行时核验 store 都只调 listPending、latestRejectedFor 各 1 次，不逐行 latestFor（#2664）", async () => {
+    async function storeCallsFor(rowCount: number) {
+      state.repo = new InMemoryRepository();
+      state.identityStore = new InMemoryIdentityVerificationStore();
+      const { route, commitLogin } = await loadRoute();
+      const cookie = await loginOperator(commitLogin, "general");
+      for (let index = 1; index <= rowCount; index += 1) {
+        await seedPending({ id: `idv-${index}`, workerId: `worker-${index}` });
+      }
+      const counted = countingProxy(state.identityStore!);
+      state.identityStore = counted.proxy;
+      const data = (await route.loader(loaderArgs({ Cookie: cookie }))) as {
+        rows: unknown[];
+      };
+      expect(data.rows).toHaveLength(rowCount);
+      return { ...counted.calls };
+    }
+
+    const one = await storeCallsFor(1);
+    const five = await storeCallsFor(5);
+
+    expect(one).toEqual({ listPending: 1, latestRejectedFor: 1 });
+    expect(five).toEqual(one);
   });
 
   it("查库次数固定：待审行的 Worker 一次批量取回，getUsersByIds / listPending 各只调 1 次，不随行数增长", async () => {
@@ -1063,14 +1116,17 @@ describe("/operator/identity 页面：通过表单", () => {
 });
 
 describe("/operator/identity 页面：照片与有效期展示（16a，#2662）", () => {
-  it("两张照片外包 target=_blank 的原图链接（href 是 /photos/:ref、rel noopener noreferrer、aria-label 是查看原图）", async () => {
+  it("两张照片外包 target=_blank 的原图链接（href 是 /photos/:ref、rel noopener noreferrer、aria-label 证件照与自拍各不相同，#2664）", async () => {
     const created = await seedPending();
     const { commitLogin } = await loadRoute();
     const cookie = await loginOperator(commitLogin, "general");
 
     const markup = await renderPage(cookie);
 
-    for (const ref of [created.idPhotoRef, created.selfieRef]) {
+    for (const [ref, label] of [
+      [created.idPhotoRef, "View full-size ID photo"],
+      [created.selfieRef, "View full-size selfie"],
+    ] as const) {
       const src = `/photos/${ref}`;
       // 链接在 img 前面开、img 后面收：img 确实被包在链接里。
       const anchorStart = markup.indexOf(`<a href="${src}"`);
@@ -1082,7 +1138,7 @@ describe("/operator/identity 页面：照片与有效期展示（16a，#2662）"
       const anchor = markup.slice(anchorStart, imgStart);
       expect(anchor).toContain('target="_blank"');
       expect(anchor).toContain('rel="noopener noreferrer"');
-      expect(anchor).toContain('aria-label="View full size"');
+      expect(anchor).toContain(`aria-label="${label}"`);
     }
   });
 
@@ -1116,6 +1172,57 @@ describe("/operator/identity 页面：照片与有效期展示（16a，#2662）"
     expect(dd).toHaveLength(1);
     expect(dd![0]).not.toContain("font-mono");
     expect(singleInput(markup, "expiresOn")).toContain('value="2030-01-01"');
+  });
+});
+
+describe("/operator/identity 页面：重新提交标记与上次驳回理由（16b，#2664）", () => {
+  const REASON = "ID photo is blurry, please retake it";
+
+  /** worker-1 被驳回后重新提交（idv-2），worker-2 从没被驳回（idv-3）。 */
+  async function seedResubmission() {
+    await seedPending();
+    const rejected = await state.identityStore!.review("idv-1", {
+      verified: false,
+      reason: REASON,
+      reviewerId: "operator-x",
+      at: new Date("2026-12-20T06:00:00Z"),
+    });
+    expect(rejected.ok).toBe(true);
+    await seedPending({ id: "idv-2", submittedAt: new Date("2026-12-21T05:00:00Z") });
+    await seedPending({
+      id: "idv-3",
+      workerId: "worker-2",
+      submittedAt: new Date("2026-12-22T05:00:00Z"),
+    });
+  }
+
+  /** 按 hidden id 输入切出每张卡片的标记段（两张卡片各一段）。 */
+  function cardOf(markup: string, id: string): string {
+    const cards = markup.split('<div class="bg-card ');
+    const matching = cards.filter((card) => card.includes(`name="id" value="${id}"`));
+    expect(matching).toHaveLength(1);
+    return matching[0]!;
+  }
+
+  it.each([
+    ["en", undefined, "Resubmitted", "Last rejection reason"],
+    ["zh-CN", "zh-CN", "重新提交", "上次驳回理由"],
+  ] as const)("%s：重新提交的卡片显示标记徽章与上次驳回理由，别的卡片都不显示", async (_name, lang, badge, label) => {
+    await seedResubmission();
+    const { commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const markup = await renderPage(cookie, undefined, "", lang);
+
+    const resubmitted = cardOf(markup, "idv-2");
+    const fresh = cardOf(markup, "idv-3");
+    const badgePattern = new RegExp(`<span class="[^"]*bg-warning-soft[^"]*">(?:<svg[\\s\\S]*?</svg>)?${badge}</span>`, "g");
+    expect(resubmitted.match(badgePattern)).toHaveLength(1);
+    expect(resubmitted.match(new RegExp(`<dt[^>]*>${label}</dt>`, "g"))).toHaveLength(1);
+    expect(resubmitted.match(new RegExp(`<dd[^>]*>${REASON}</dd>`, "g"))).toHaveLength(1);
+    expect(fresh.match(badgePattern)).toBeNull();
+    expect(fresh).not.toContain(label);
+    expect(fresh).not.toContain(REASON);
   });
 });
 

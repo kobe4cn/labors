@@ -206,6 +206,9 @@ const IV_BANNER_NOWRAP_PHONE = "+642100026450";
 const IV_REVIEW_WORKER_PHONE = "+642100025920";
 const IV_REVIEW_GENERAL_OPERATOR_PHONE = "+642100025921";
 const IV_REVIEW_FINANCE_OPERATOR_PHONE = "+642100025922";
+// #2664 重新提交标记的对照 Worker：rawRepo 现建、直接经 Store 提交一条待审
+// 核验（从没被驳回），不登录。
+const IV_REVIEW_OTHER_WORKER_PHONE = "+642100025923";
 // #2593 Operator 审核通过的专用号：现建的 Worker（rawRepo，没有核验记录，
 // 走 UI 提交一条待审核）与现建的 general Operator（不复用上面 #2592 的号，
 // 避开 60 秒发码限频）。
@@ -214,6 +217,9 @@ const IV_APPROVE_OPERATOR_PHONE = "+642100025931";
 // #2644 两个标签页同时提交核验的专用号：现建的已核验 Worker（repo 现建，
 // 自动附 verified 记录），不复用种子 worker，避开 60 秒发码限频。
 const IV_TWO_TABS_WORKER_PHONE = "+642100026440";
+// #2665 核验页「已通过」说明的专用号：现建的已核验 Worker（repo 现建，自动
+// 附 verified 记录），不复用种子 worker，避开 60 秒发码限频。
+const IV_VERIFIED_HINT_WORKER_PHONE = "+642100026650";
 // #1610：从没发过码的临时号（不在 seed / 夹具里，也没有用例给它发码）。
 // 登录页验证码步骤的用例拿它提交错误验证码，action 回 no_challenge：不写
 // 库、不计尝试次数，用几次都不影响别的账号。
@@ -6575,11 +6581,19 @@ test.describe.serial("主链路", () => {
     const originalViewport = page.viewportSize();
     const leafletRequests: string[] = [];
     const onRequest = (request: { url(): string }) => {
-      if (/leaflet|job-map-view/i.test(request.url())) {
+      if (/leaflet|maplibre|job-map-view/i.test(request.url())) {
         leafletRequests.push(request.url());
       }
     };
     page.on("request", onRequest);
+    // 底图矢量样式 / 瓦片、桥接插件的加载全程不许抛未捕获错误（#2635：
+    // style 请求被挡退回栅格，页面不报错、不崩）。页面里其他模块本来的
+    // 未捕获错误也会被一起抓出来。
+    const pageErrors: string[] = [];
+    const onPageError = (error: Error) => {
+      pageErrors.push(error.message);
+    };
+    page.on("pageerror", onPageError);
     // 底图瓦片（LINZ）一律挡掉：假 key 拿不到瓦片，也不依赖外网。
     const blockTiles = (route: { abort(): Promise<void> }) => route.abort();
     await page.route("https://basemaps.linz.govt.nz/**", blockTiles);
@@ -6616,9 +6630,9 @@ test.describe.serial("主链路", () => {
 
       // 切到地图后才加载 Leaflet，容器与署名出现。
       await expect(frame.locator(".leaflet-container")).toBeVisible();
-      // 生产构建里 Leaflet 打进懒加载的 job-map-view-*.js / .css（chunk
-      // 名不含 leaflet），dev 下是 node_modules/.vite/deps/leaflet.js——
-      // 两种都算「切到地图后才加载」。
+      // 生产构建里 Leaflet 与 maplibre 打进懒加载的 job-map-view-*.js /
+      // .css（chunk 名不含 leaflet），dev 下是 node_modules/.vite/deps/
+      // 里的模块——两种都算「切到地图后才加载」。
       expect(leafletRequests.length).toBeGreaterThan(0);
       await expect(page.getByTestId("job-map-attribution")).toContainText(
         "CC BY 4.0",
@@ -6697,24 +6711,15 @@ test.describe.serial("主链路", () => {
       // 半径按钮：点 10 km / 50 km 各自变成选中态。弹出框开着时切半径
       // 先关掉弹出框（#2575 review：fitBounds 改了缩放，开着的弹出框顶部
       // 会滑到画布上沿外被裁掉）——进循环前弹出框是开着的。
-      // 缩放级别读当前瓦片层瓦片地址里的 z；瓦片请求虽被挡掉，img 的
-      // src 仍在。当前层是 z-index 最大的那层（Leaflet 把它设成图层
-      // maxZoom，其余层更低）——不写死数值，图层 maxZoom 调整不影响。
-      const tileZoom = () =>
-        frame.locator(".leaflet-tile-container").evaluateAll((levels) => {
-          const zIndexOf = (level: Element) =>
-            Number((level as HTMLElement).style.zIndex || "-1");
-          const current = levels.reduce<Element | undefined>(
-            (top, level) =>
-              top === undefined || zIndexOf(level) > zIndexOf(top)
-                ? level
-                : top,
-            undefined,
-          );
-          const src = current?.querySelector("img")?.getAttribute("src") ?? "";
-          const match = /WebMercatorQuad\/(\d+)\//.exec(src);
-          return match === null ? null : Number(match[1]);
-        });
+      // 缩放级别读地图容器的 data-zoom（zoomend 时由视图更新）：矢量底图
+      // 没有 .leaflet-tile-container img 可读，栅格兜底也统一走这个
+      // （#2632 decided）。不写死数值。
+      const tileZoom = async (): Promise<number | null> => {
+        const raw = await frame
+          .locator('[data-testid="job-map-canvas"]')
+          .getAttribute("data-zoom");
+        return raw !== null && /^\d+(\.\d+)?$/.test(raw) ? Number(raw) : null;
+      };
       // 等缩放动画停下再读：Leaflet 动画期间给 map pane 挂
       // .leaflet-zoom-anim、结束时摘掉；读到的值收窄成 number。
       const zoomAnim = frame.locator(".leaflet-zoom-anim");
@@ -6790,9 +6795,9 @@ test.describe.serial("主链路", () => {
         timeout: 10_000,
       });
       // 刷新后各 effect 已跑完。被 fitBounds 拉回时缩放动画要等下一帧才
-      // 开始、结束后才反映到瓦片层：所以先等动画状态结束，再在动画没在
-      // 跑的前提下连续读两次缩放级别都等于放大后的值，不让第一次读到
-      // 旧值就假通过。
+      // 开始、结束后才镜像到 data-zoom：所以先等动画状态结束，再在动画
+      // 没在跑的前提下连续读两次缩放级别都等于放大后的值，不让第一次
+      // 读到旧值就假通过。
       await page.waitForLoadState("networkidle");
       await expect(async () => {
         await expect(zoomAnim).toHaveCount(0, { timeout: 0 });
@@ -6812,8 +6817,12 @@ test.describe.serial("主链路", () => {
       await expect(
         page.getByRole("button", { name: "Grab this job" }),
       ).toBeVisible();
+      // 底图走完整个生命周期（含进详情时的地图卸载）没有未捕获错误：
+      // 矢量样式被挡、退回栅格、栅格瓦片也被挡，都只走兜底不抛错。
+      expect(pageErrors).toEqual([]);
     } finally {
       page.off("request", onRequest);
+      page.off("pageerror", onPageError);
       await page.unroute("https://basemaps.linz.govt.nz/**", blockTiles);
       if (originalViewport !== null) {
         await page.setViewportSize(originalViewport);
@@ -6823,6 +6832,153 @@ test.describe.serial("主链路", () => {
       if (jobC !== null) {
         await cancelE2eJob("requester-1", jobC.id);
       }
+    }
+  });
+
+  // 底图两条路径（#2635 Browser check）：上一条用例把 LINZ 全挡掉、走的
+  // 是「样式拿不到 → 退回栅格」；这里补另外两条。
+  // 1. 有 WebGL：style.json 用 page.route 回一份只有背景层的最小样式（不连
+  //    外网、不用真 key），底图由 MapLibre 渲染——容器里有
+  //    canvas.maplibregl-canvas（在 tile pane 里），没有栅格瓦片 img；
+  //    聚合点、弹出卡片、缩放控件、署名照常在 GL 画布上方。无头 Chromium
+  //    没有 WebGL 时这一段改为断言栅格兜底（并记 annotation）。
+  // 2. 无 WebGL：同一登录态另开一页，init script 让 getContext("webgl*")
+  //    返回 null——出现 .leaflet-tile-container img 栅格瓦片、不请求矢量
+  //    样式、聚合点照常显示，全程没有未捕获错误。
+  test("worker-1 可抢列表：地图底图有 WebGL 走 MapLibre 矢量、无 WebGL 退回栅格（#2635）", async () => {
+    const job = await publishE2eJob("requester-1", "E2E map vector basemap job");
+    const page = workerPage!;
+    const pageErrors: string[] = [];
+    const onPageError = (error: Error) => {
+      pageErrors.push(error.message);
+    };
+    const styleRequests: string[] = [];
+    const onRequest = (request: { url(): string }) => {
+      if (request.url().startsWith("https://basemaps.linz.govt.nz/v1/styles/")) {
+        styleRequests.push(request.url());
+      }
+    };
+    const minimalStyle = JSON.stringify({
+      version: 8,
+      sources: {},
+      layers: [
+        { id: "bg", type: "background", paint: { "background-color": "#cfe3c8" } },
+      ],
+    });
+    const blockLinz = (route: { abort(): Promise<void> }) => route.abort();
+    const serveStyle = (route: {
+      fulfill(options: { status: number; contentType: string; body: string; headers: Record<string, string> }): Promise<void>;
+    }) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: minimalStyle,
+        headers: { "access-control-allow-origin": "*" },
+      });
+    // 后注册的路由优先：样式回最小样式，其余 LINZ 请求（瓦片等）一律挡掉。
+    await page.context().route("https://basemaps.linz.govt.nz/**", blockLinz);
+    await page
+      .context()
+      .route("https://basemaps.linz.govt.nz/v1/styles/**", serveStyle);
+    page.on("pageerror", onPageError);
+    let noGlPage: Page | null = null;
+    try {
+      await page.goto("/worker/jobs?view=map");
+      const frame = page.getByTestId("job-map");
+      await expect(frame.locator(".leaflet-container")).toBeVisible();
+      await page.getByRole("button", { name: "10 km", exact: true }).click();
+      await expect(
+        page.getByRole("button", { name: "10 km", exact: true }),
+      ).toHaveAttribute("aria-pressed", "true");
+      const cluster = frame.getByRole("img", {
+        name: /in Mount Wellington, Auckland$/,
+      });
+      await expect(cluster).toBeVisible();
+
+      const hasWebgl = await page.evaluate(
+        () => document.createElement("canvas").getContext("webgl2") !== null,
+      );
+      if (hasWebgl) {
+        const glCanvas = frame.locator(".leaflet-tile-pane canvas.maplibregl-canvas");
+        await expect(glCanvas).toHaveCount(1);
+        await expect(glCanvas).toBeVisible();
+        await expect(frame.locator(".leaflet-tile-container img")).toHaveCount(0);
+      } else {
+        test.info().annotations.push({
+          type: "note",
+          description: "无头 Chromium 没有 WebGL2，矢量路径改为断言栅格兜底",
+        });
+        await expect(
+          frame.locator(".leaflet-tile-container img").first(),
+        ).toBeAttached();
+      }
+
+      // 署名与缩放控件在 GL 画布上方：中心点命中的就是它们自己。
+      const hitsItself = (selector: string) =>
+        page.locator(selector).first().evaluate((element) => {
+          element.scrollIntoView({ block: "center" });
+          const rect = element.getBoundingClientRect();
+          const hit = document.elementFromPoint(
+            rect.x + rect.width / 2,
+            rect.y + rect.height / 2,
+          );
+          return hit !== null && element.contains(hit);
+        });
+      await expect
+        .poll(() => hitsItself('[data-testid="job-map-attribution"]'))
+        .toBe(true);
+      await expect.poll(() => hitsItself(".leaflet-control-zoom-in")).toBe(true);
+
+      // Mount Wellington 聚合点能点开卡片。
+      await cluster.click();
+      await expect(
+        frame.locator(`.leaflet-popup-content a[href="/worker/jobs/${job.id}"]`),
+      ).toBeVisible();
+
+      // 无 WebGL：同一登录态另开一页，探测与 MapLibre 都拿不到 WebGL。
+      noGlPage = await page.context().newPage();
+      await noGlPage.addInitScript(() => {
+        const original = HTMLCanvasElement.prototype.getContext;
+        HTMLCanvasElement.prototype.getContext = function (
+          this: HTMLCanvasElement,
+          type: string,
+          ...rest: unknown[]
+        ) {
+          if (/webgl/i.test(type)) {
+            return null;
+          }
+          return (original as (...args: unknown[]) => unknown).call(
+            this,
+            type,
+            ...rest,
+          );
+        } as typeof HTMLCanvasElement.prototype.getContext;
+      });
+      noGlPage.on("pageerror", onPageError);
+      noGlPage.on("request", onRequest);
+      await noGlPage.goto("/worker/jobs?view=map");
+      const noGlFrame = noGlPage.getByTestId("job-map");
+      await expect(noGlFrame.locator(".leaflet-container")).toBeVisible();
+      await expect(
+        noGlFrame.getByRole("img", { name: /in Mount Wellington, Auckland$/ }),
+      ).toBeVisible();
+      await expect(
+        noGlFrame.locator(".leaflet-tile-container img").first(),
+      ).toBeAttached();
+      await expect(noGlFrame.locator("canvas.maplibregl-canvas")).toHaveCount(0);
+      await noGlPage.waitForLoadState("networkidle");
+      expect(styleRequests).toEqual([]);
+      expect(pageErrors).toEqual([]);
+    } finally {
+      page.off("pageerror", onPageError);
+      if (noGlPage !== null) {
+        await noGlPage.close();
+      }
+      await page
+        .context()
+        .unroute("https://basemaps.linz.govt.nz/v1/styles/**", serveStyle);
+      await page.context().unroute("https://basemaps.linz.govt.nz/**", blockLinz);
+      await cancelE2eJob("requester-1", job.id);
     }
   });
 
@@ -8820,6 +8976,10 @@ test.describe.serial("主链路", () => {
       // 保存留在编辑页、字段报错，重进编辑页仍是 45。
       const grace = page.getByLabel("No-show grace (minutes)");
       await expect(grace).toHaveValue("30");
+      // #2666：字段下有 help 说明，写明含义和 0–240 的范围。
+      await expect(
+        page.getByText("Allowed range: 0 to 240 minutes."),
+      ).toBeVisible();
       await grace.fill("45");
       await page.getByRole("button", { name: "Save changes" }).click();
       await expect(page).toHaveURL(/\/operator\/categories$/);
@@ -8830,7 +8990,10 @@ test.describe.serial("主链路", () => {
 
       await grace.fill("-5");
       await page.getByRole("button", { name: "Save changes" }).click();
-      await expect(page.getByText("Enter a valid value.")).toBeVisible();
+      // #2666：宽限字段的报错写明 0–240 的范围，不再是通用文案。
+      await expect(
+        page.getByText("Enter a whole number from 0 to 240."),
+      ).toBeVisible();
       await expect(page).toHaveURL(/\/operator\/categories\/plumbing$/);
       await expect(grace).toHaveAttribute("aria-invalid", "true");
       await page.goto("/operator/categories/plumbing");
@@ -17196,6 +17359,94 @@ test.describe.serial("主链路", () => {
     await expect(requester.getByText("Show original")).toHaveCount(0);
   });
 
+  // 内容翻译（#2682，票面 Browser check）：发单方工单列表的标题按阅读
+  // 者语言显示译文，与详情页同口径。中文单的标题译文直接预置进
+  // content_translations（上游是回 503 的桩，#1359；写法同 #2476 的
+  // Worker 列表用例），requester-1 用英文界面打开列表：标题链接显示
+  // 缓存里的英文译文（桌面视口只有 PC 表格的链接可见），不显示中文
+  // 原文；详情页标题是同一条译文。切中文后列表显示原文。没有缓存译文
+  // 的中文单照常显示原文、页面正常渲染（上游 503 不进错误边界）。结束
+  // 删掉缓存、切回英文；新发的单放这里，不进前面用例的列表与统计断言。
+  test("requester 列表：标题显示缓存里的译文且与详情页一致，无缓存时照常显示原文（#2682）", async () => {
+    const page = requesterPage!;
+    const cachedJob = await publishE2eJob(
+      "requester-1",
+      "E2E 装修垃圾清运",
+      "general-repair",
+      undefined,
+      { text: "清运两袋装修垃圾。", lang: "zh-CN" },
+    );
+    const bareJob = await publishE2eJob(
+      "requester-1",
+      "E2E 阳台栏杆除锈",
+      "general-repair",
+      undefined,
+      { text: "给阳台栏杆除锈刷漆。", lang: "zh-CN" },
+    );
+    const translated = "[E2E] renovation waste removal";
+    const sourceHash = sourceHashOf({ text: "E2E 装修垃圾清运", lang: "zh-CN" });
+    await pool.query(
+      `insert into content_translations (source_hash, target_lang, translated, created_at)
+       values ($1, 'en', $2, now())
+       on conflict (source_hash, target_lang) do update set translated = excluded.translated`,
+      [sourceHash, translated],
+    );
+    try {
+      // requester-1 默认英文界面（列表标题链接：桌面视口下 PC 表格里
+      // 恰好一个，手机卡片 md:hidden 不进可访问树）。单跑（--grep 过滤）
+      // 时落在 /login 才补登录（写法同 #1595 / #1177 用例）。
+      await page.goto("/requester/jobs");
+      if (page.url().includes("/login")) {
+        await login(page, REQUESTER_PHONE, "/requester/jobs");
+      }
+      const cachedLink = page.getByRole("link", { name: translated });
+      await expect(cachedLink).toHaveCount(1);
+      await expect(cachedLink).toHaveAttribute(
+        "href",
+        `/requester/jobs/${cachedJob.id}`,
+      );
+      await expect(page.getByText("E2E 装修垃圾清运")).toHaveCount(0);
+
+      // 详情页同一标题：与列表完全相同的译文（同一 sourceHash、同一条
+      // 缓存）。
+      await page.goto(`/requester/jobs/${cachedJob.id}`);
+      await expect(
+        page.getByRole("heading", { name: translated }),
+      ).toBeVisible();
+
+      // 没有缓存译文的中文单（上游 503）：列表照常显示中文原文，页面
+      // 正常渲染（「My jobs」标题还在，没有错误边界）。
+      await page.goto("/requester/jobs");
+      const bareLink = page.getByRole("link", { name: "E2E 阳台栏杆除锈" });
+      await expect(bareLink).toHaveCount(1);
+      await expect(bareLink).toHaveAttribute(
+        "href",
+        `/requester/jobs/${bareJob.id}`,
+      );
+      await expect(
+        page.getByRole("heading", { level: 1, name: "My jobs" }),
+      ).toBeVisible();
+
+      // 切中文：列表显示中文原文，不出现英文译文。getByText 会同时命中
+      // PC 表格与隐藏手机卡片两处，按链接的可访问名限定在表格里。
+      await switchLang(page, "zh-CN", "/requester/jobs");
+      await expect(
+        page.getByRole("table").getByRole("link", { name: "E2E 装修垃圾清运" }),
+      ).toBeVisible();
+      await expect(page.getByText(translated)).toHaveCount(0);
+    } finally {
+      await pool.query(
+        `delete from content_translations where source_hash = $1 and target_lang = 'en'`,
+        [sourceHash],
+      );
+      await switchLang(page, "en", "/requester/jobs");
+    }
+    // 缓存删掉后英文界面回落中文原文（失败的译文不写缓存）。
+    await expect(
+      page.getByRole("table").getByRole("link", { name: "E2E 装修垃圾清运" }),
+    ).toBeVisible();
+  });
+
   // #839（票面 Browser check）：运营后台的只读 Job 列表与状态筛选。
   // operator-2 在上面 Tier 用例里已登录（发码 60 秒限频，整场只登录一
   // 次），直接复用会话。放最后：新发的单不进前面用例的列表与统计断
@@ -23443,12 +23694,74 @@ test.describe.serial("主链路", () => {
         .locator('input[name="selfie"]')
         .setInputFiles({ ...PLACEHOLDER_PHOTO, name: "selfie.png" });
       await zhSubmit.click();
+      // #2665：合法提交 302 回 /worker/identity?submitted=1，顶部 role=status
+      // 播报「已提交」。
+      await expect(page).toHaveURL(/\/worker\/identity\?submitted=1$/);
+      await expect(page.getByRole("status").filter({ hasText: "已提交，我们会尽快审核。" })).toHaveCount(1);
       await expect(page.getByTestId("identity-status")).toHaveText("待审核");
       await expect(zhSubmit).toHaveCount(0);
       await expect(identityForm).toHaveCount(0);
       await expect(page.getByText("新西兰驾照")).toBeVisible();
       await expect(page.locator("img")).toHaveCount(0);
       await expect(page.locator('a[href*="/photos"]')).toHaveCount(0);
+    } finally {
+      await context.close();
+    }
+  });
+
+  // #2665（身份核验 16c/16）：已通过核验的 Worker 打开 /worker/identity，
+  // 「再次提交」标题与表单之间有一句说明（中英文各一次），没有「已提交」
+  // 提示；地址带 ?submitted=1 时提交一张缺照片的表单（action 回 400），字段
+  // 错误出现、成功提示不显示。合法提交跳 ?submitted=1 并显示提示由上面
+  // #2542 用例覆盖；pending / rejected / 未提交不显示说明、?submitted=0 与空
+  // 串的 loader 结果由 app/routes/worker.identity.test.tsx 覆盖。
+  test("已通过核验：「再次提交」表单上方显示说明，400 时不显示已提交提示，zh-CN 显示中文（#2665）", async ({
+    browser,
+  }) => {
+    // repo 建 Worker 会自动附一条 verified 记录（#2518）。
+    await repo.createUser({ phone: IV_VERIFIED_HINT_WORKER_PHONE, role: "worker" });
+    const context = await browser.newContext({ baseURL: process.env.E2E_BASE_URL });
+    try {
+      const page = await context.newPage();
+      await login(page, IV_VERIFIED_HINT_WORKER_PHONE, "/worker/identity");
+      await expect(page.getByTestId("identity-status")).toHaveText("Verified");
+      const identityForm = page.locator('form[enctype="multipart/form-data"]');
+      await expect(identityForm).toHaveCount(1);
+      await expect(page.getByRole("heading", { name: "Submit again" })).toBeVisible();
+      const hint = page.getByTestId("identity-verified-resubmit-hint");
+      await expect(hint).toHaveCount(1);
+      await expect(hint).toHaveText(
+        "You're already verified. Only resubmit if you're changing your photo or your ID has expired.",
+      );
+      // 位置：紧跟「再次提交」标题、在 <Form> 之前。
+      expect(
+        await hint.evaluate((element) => ({
+          previous: element.previousElementSibling?.textContent,
+          next: element.nextElementSibling?.tagName,
+        })),
+      ).toEqual({ previous: "Submit again", next: "FORM" });
+      await expect(page.getByTestId("identity-submitted")).toHaveCount(0);
+
+      // ?submitted=1 下提交缺照片的表单：400 有字段错误，成功提示不显示。
+      await page.goto("/worker/identity?submitted=1");
+      await expect(
+        page.getByRole("status").filter({ hasText: "Submitted. We'll review it soon." }),
+      ).toHaveCount(1);
+      await page.getByLabel("Document type").selectOption("passport");
+      await page.getByLabel("ID expiry date").fill(`${new Date().getFullYear() + 3}-06-30`);
+      await identityForm.evaluate((form: HTMLFormElement) => {
+        form.noValidate = true;
+      });
+      await page.getByRole("button", { name: "Submit for review" }).click();
+      await expect(page.getByText("Add a photo of your ID.")).toBeVisible();
+      await expect(page.getByTestId("identity-status")).toHaveText("Verified");
+      await expect(page.getByTestId("identity-submitted")).toHaveCount(0);
+
+      await switchLang(page, "zh-CN", "/worker/identity");
+      await expect(page.getByTestId("identity-status")).toHaveText("已通过");
+      await expect(page.getByRole("heading", { name: "重新提交" })).toBeVisible();
+      await expect(hint).toHaveCount(1);
+      await expect(hint).toHaveText("你已通过核验。只有更换头像或证件到期时才需要重新提交。");
     } finally {
       await context.close();
     }
@@ -23671,7 +23984,10 @@ test.describe.serial("主链路", () => {
       // 链接（仍是原来的 /photos/:ref），点证件照在新标签页打开原图；
       // 「有效期至」按界面语言本地化，通过表单的日期控件仍是原始值。
       const expiryYear = new Date().getFullYear() + 3;
-      for (const image of [idPhoto, selfie]) {
+      for (const [image, linkLabel] of [
+        [idPhoto, "View full-size ID photo"],
+        [selfie, "View full-size selfie"],
+      ] as const) {
         await expect(image).toHaveClass(/\bobject-contain\b/);
         await expect(image).not.toHaveClass(/\bobject-cover\b/);
         await expect(image).toHaveCSS("object-fit", "contain");
@@ -23679,7 +23995,8 @@ test.describe.serial("主链路", () => {
         await expect(link).toHaveAttribute("href", (await image.getAttribute("src"))!);
         await expect(link).toHaveAttribute("target", "_blank");
         await expect(link).toHaveAttribute("rel", "noopener noreferrer");
-        await expect(link).toHaveAttribute("aria-label", "View full size");
+        // 两个链接的读屏名各不相同（#2675 验收建议，#2664 改）。
+        await expect(link).toHaveAttribute("aria-label", linkLabel);
       }
       const [originalTab] = await Promise.all([
         operatorContext.waitForEvent("page"),
@@ -23752,6 +24069,92 @@ test.describe.serial("主链路", () => {
         ),
       ).toHaveCount(1);
 
+      // #2664（16b/16）：被驳回的 Worker 重新提交后，队列里这张卡片标
+      // 「重新提交」并显示上次驳回理由（中英文）；另一张从没被驳回过的卡片
+      // 两样都没有。Worker 自己的核验页不显示这两样。批量查库次数固定、
+      // Store 契约由 app/routes/operator.identity.test.ts 与
+      // app/core/identity-verification-contract.ts 覆盖。
+      const otherWorker = await rawRepo.createUser({
+        phone: IV_REVIEW_OTHER_WORKER_PHONE,
+        role: "worker",
+      });
+      const photos = e2ePhotoStore();
+      const otherSubmitted = await new PostgresIdentityVerificationStore(pool).submit({
+        id: crypto.randomUUID(),
+        workerId: otherWorker.id,
+        documentType: "passport",
+        expiresOn: `${expiryYear}-01-31`,
+        idPhotoRef: await photos.put(PLACEHOLDER_JPEG_PHOTO.buffer, "image/jpeg"),
+        selfieRef: await photos.put(PLACEHOLDER_JPEG_PHOTO.buffer, "image/jpeg"),
+        submittedAt: new Date(),
+      });
+      expect(otherSubmitted.ok).toBe(true);
+      await workerPage.goto("/worker/identity");
+      await expect(workerPage.getByTestId("identity-status")).toHaveText("Rejected");
+      await workerPage.getByLabel("Document type").selectOption("nz_driver_licence");
+      await workerPage.getByLabel("ID expiry date").fill(`${expiryYear}-06-30`);
+      await workerPage.locator('input[name="idPhoto"]').setInputFiles(PLACEHOLDER_PHOTO);
+      await workerPage
+        .locator('input[name="selfie"]')
+        .setInputFiles({ ...PLACEHOLDER_PHOTO, name: "selfie.png" });
+      await workerPage.getByRole("button", { name: "Submit for review" }).click();
+      await expect(workerPage.getByTestId("identity-status")).toHaveText(
+        "Under review",
+      );
+      await expect(workerPage.getByText("Resubmitted")).toHaveCount(0);
+      await expect(workerPage.getByText("Last rejection reason")).toHaveCount(0);
+
+      // operatorPage 此时是中文界面。
+      await operatorPage.goto("/operator/identity");
+      const queueRow = (workerId: string) =>
+        operatorPage
+          .locator("main")
+          .locator("div")
+          .filter({ has: operatorPage.getByRole("button", { name: "驳回" }) })
+          .filter({ hasText: workerId })
+          .last();
+      const resubmittedRow = queueRow(worker.id);
+      const otherRow = queueRow(otherWorker.id);
+      await expect(resubmittedRow).toHaveCount(1);
+      await expect(otherRow).toHaveCount(1);
+      await expect(resubmittedRow.getByText("重新提交", { exact: true })).toBeVisible();
+      await expect(resubmittedRow.getByText("上次驳回理由", { exact: true })).toBeVisible();
+      await expect(
+        resubmittedRow.getByText("The ID photo is blurry. Please retake it.", {
+          exact: true,
+        }),
+      ).toBeVisible();
+      await expect(otherRow.getByText("重新提交", { exact: true })).toHaveCount(0);
+      await expect(otherRow.getByText("上次驳回理由", { exact: true })).toHaveCount(0);
+      await switchLang(operatorPage, "en", "/operator/identity");
+      await expect(
+        operatorPage.getByRole("heading", { level: 1, name: "Identity verification" }),
+      ).toBeVisible();
+      const resubmittedRowEn = row;
+      await expect(resubmittedRowEn).toHaveCount(1);
+      await expect(
+        resubmittedRowEn.getByText("Resubmitted", { exact: true }),
+      ).toBeVisible();
+      await expect(
+        resubmittedRowEn.getByText("Last rejection reason", { exact: true }),
+      ).toBeVisible();
+      await expect(
+        resubmittedRowEn.getByText("The ID photo is blurry. Please retake it.", {
+          exact: true,
+        }),
+      ).toBeVisible();
+      const otherRowEn = operatorPage
+        .locator("main")
+        .locator("div")
+        .filter({ has: operatorPage.getByRole("button", { name: "Reject" }) })
+        .filter({ hasText: otherWorker.id })
+        .last();
+      await expect(otherRowEn).toHaveCount(1);
+      await expect(otherRowEn.getByText("Resubmitted", { exact: true })).toHaveCount(0);
+      await expect(
+        otherRowEn.getByText("Last rejection reason", { exact: true }),
+      ).toHaveCount(0);
+
       // Worker 打开审核队列与 .data 都是 403。
       const forbidden = await workerPage.goto("/operator/identity");
       expect(forbidden?.status()).toBe(403);
@@ -23806,6 +24209,20 @@ test.describe.serial("主链路", () => {
       baseURL: process.env.E2E_BASE_URL,
     });
     try {
+      // #2649：Worker 还没提交核验时，Operator Worker 详情页的身份核验区块
+      // 显示「Not submitted」、没有字段与照片，Ban 历史表照常渲染。
+      const operatorPage = await operatorContext.newPage();
+      await login(operatorPage, IV_APPROVE_OPERATOR_PHONE, `/operator/workers/${worker.id}`);
+      const identitySection = operatorPage
+        .getByRole("heading", { level: 2, name: "Identity verification" })
+        .locator("../..");
+      await expect(
+        operatorPage.getByTestId("operator-worker-identity-status"),
+      ).toHaveText("Not submitted");
+      await expect(identitySection.locator("dl")).toHaveCount(0);
+      await expect(identitySection.locator("img")).toHaveCount(0);
+      await expect(operatorPage.getByText("No ban history.")).toBeVisible();
+
       // Worker 走 UI 提交一条待审核的核验；抢单页有未核验横幅。
       const workerPage = await workerContext.newPage();
       await login(workerPage, IV_APPROVE_WORKER_PHONE, "/worker/identity");
@@ -23822,8 +24239,7 @@ test.describe.serial("主链路", () => {
       await workerPage.goto("/worker/jobs");
       await expect(workerPage.locator("#identity")).toBeVisible();
 
-      const operatorPage = await operatorContext.newPage();
-      await login(operatorPage, IV_APPROVE_OPERATOR_PHONE, "/operator/identity");
+      await operatorPage.goto("/operator/identity");
       // 队列里可能还有别的用例留下的待审记录：按 Worker（没有显示名时显示
       // id）定位到这一条。
       const row = operatorPage
@@ -23901,6 +24317,48 @@ test.describe.serial("主链路", () => {
       expect(decryptSensitiveText("idNumber", worker.id, record.id_number_enc)).toBe(
         idNumber,
       );
+
+      // #2649 / #2683：Operator Worker 详情页的身份核验区块显示「Verified」、
+      // 证件类型、Operator 改过的有效期与最近一次审核时间，证件照与自拍都走
+      // /photos/<ref>；法定姓名与证件号码不在本页显示（2026-12-23 拍板，
+      // ADR 0021），页面与 .data 都不含明文、密文键与密文串。驳回理由、
+      // 证件照已删、查库次数与其他页面不含明文由
+      // app/routes/operator.workers.$id.test.ts 覆盖。
+      await operatorPage.goto(`/operator/workers/${worker.id}`);
+      await expect(
+        operatorPage.getByTestId("operator-worker-identity-status"),
+      ).toHaveText("Verified");
+      await expect(identitySection.getByText("NZ driver licence")).toBeVisible();
+      await expect(
+        identitySection.getByText(formatDayKey(correctedExpiry, "en")),
+      ).toBeVisible();
+      await expect(
+        operatorPage.getByTestId("operator-worker-identity-reviewed-at"),
+      ).not.toHaveText("Not reviewed yet");
+      await expect(
+        operatorPage.getByTestId("operator-worker-identity-reject-reason"),
+      ).toHaveCount(0);
+      await expect(identitySection).not.toContainText(legalName);
+      await expect(identitySection).not.toContainText(idNumber);
+      const idPhoto = identitySection.getByRole("img", {
+        name: "ID photo submitted by the Worker",
+      });
+      const selfie = identitySection.getByRole("img", {
+        name: "Selfie submitted by the Worker",
+      });
+      await expect(idPhoto).toHaveAttribute("src", /^\/photos\/[0-9a-f-]{36}$/);
+      await expect(selfie).toHaveAttribute("src", /^\/photos\/[0-9a-f-]{36}$/);
+      await expect(operatorPage.getByText("No ban history.")).toBeVisible();
+      const detailData = await operatorPage.request.get(
+        `/operator/workers/${worker.id}.data`,
+      );
+      expect(detailData.status()).toBe(200);
+      const detailBody = await detailData.text();
+      expect(detailBody).not.toContain("Enc");
+      expect(detailBody).not.toContain(legalName);
+      expect(detailBody).not.toContain(idNumber);
+      expect(detailBody).not.toContain(record.legal_name_enc);
+      expect(detailBody).not.toContain(record.id_number_enc);
 
       // Worker 收到一条「已通过」的身份核验通知；抢单页不再有未核验横幅。
       await workerPage.goto("/worker/notifications");

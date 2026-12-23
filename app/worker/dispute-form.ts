@@ -46,6 +46,40 @@ function parseDisputeStatementText(
   return statement.includes("\t") ? { error: "invalidCharacters" } : parsed;
 }
 
+/** No-show 申诉 400 的字段错误码（#2622）：只收说明，没有照片字段。 */
+export interface NoShowAppealFieldErrors {
+  noShowAppealStatement?: "required" | "invalidCharacters" | "tooLong";
+}
+
+/**
+ * intent=raiseNoShowAppeal 的表单 → Commands.raiseNoShowAppeal 的输入
+ * （#2622）：只收说明、不收照片（#2619 的申诉不带辅证照片）。说明的
+ * 文本规则与 Dispute 发起同一套（parseDisputeStatementText：可以分行
+ * 写、TAB 照旧拒），字段名不同（noShowAppealStatement）。失败结果只带
+ * 固定错误码，不回显提交值（说明含隐私内容，调用方同样不得把表单内容
+ * 写进日志）。
+ */
+export function parseNoShowAppealForm(
+  fd: FormData,
+  lang: Lang,
+):
+  | { ok: true; value: { statement: LocalizedText } }
+  | { ok: false; fieldErrors: NoShowAppealFieldErrors } {
+  const statementParsed = parseDisputeStatementText(
+    fd.get("noShowAppealStatement"),
+  );
+  if ("error" in statementParsed) {
+    return {
+      ok: false,
+      fieldErrors: { noShowAppealStatement: statementParsed.error },
+    };
+  }
+  return {
+    ok: true,
+    value: { statement: { text: statementParsed.text, lang } },
+  };
+}
+
 /**
  * intent=raiseDispute 的表单 → Commands.raiseDispute 的输入。说明是
  * File（篡改）或缺失时按空说明处理 → required，与打回理由、完工说明

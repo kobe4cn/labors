@@ -40,6 +40,8 @@ export default {
   "identity.form.submit": "提交审核",
   "identity.form.submitting": "提交中…",
   "identity.form.submitted": "已提交，我们会尽快审核。",
+  // 已通过时的重新提交说明（#2665，ADR 0021）
+  "identity.form.verifiedResubmitHint": "你已通过核验。只有更换头像或证件到期时才需要重新提交。",
   "identity.form.error.idPhotoMissing": "请上传证件照。",
   "identity.form.error.selfieMissing": "请上传本人自拍。",
   "identity.form.error.photoTooLarge": "照片太大（不超过 10 MB）。",
@@ -61,7 +63,11 @@ export default {
   "identity.review.selfie": "自拍",
   "identity.review.idPhotoAlt": "工人提交的证件照",
   "identity.review.selfieAlt": "工人提交的自拍",
-  "identity.review.viewOriginal": "查看原图",
+  "identity.review.viewIdPhotoOriginal": "查看证件照原图",
+  "identity.review.viewSelfieOriginal": "查看自拍原图",
+  // 重新提交标记与上次驳回理由（#2664）
+  "identity.review.resubmitted": "重新提交",
+  "identity.review.lastRejectReason": "上次驳回理由",
   "identity.review.expiresOn": "有效期至",
   "identity.review.expiresOnHelp": "与证件不符时请改正。",
   "identity.review.legalName": "证件上的法定姓名",

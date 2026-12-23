@@ -50,6 +50,9 @@ export default {
   "identity.form.submit": "Submit for review",
   "identity.form.submitting": "Submitting…",
   "identity.form.submitted": "Submitted. We'll review it soon.",
+  // 已通过时的重新提交说明（#2665，ADR 0021）
+  "identity.form.verifiedResubmitHint":
+    "You're already verified. Only resubmit if you're changing your photo or your ID has expired.",
   "identity.form.error.idPhotoMissing": "Add a photo of your ID.",
   "identity.form.error.selfieMissing": "Add a selfie.",
   "identity.form.error.photoTooLarge": "The photo is too large (max 10 MB).",
@@ -74,7 +77,11 @@ export default {
   "identity.review.selfie": "Selfie",
   "identity.review.idPhotoAlt": "ID photo submitted by the Worker",
   "identity.review.selfieAlt": "Selfie submitted by the Worker",
-  "identity.review.viewOriginal": "View full size",
+  "identity.review.viewIdPhotoOriginal": "View full-size ID photo",
+  "identity.review.viewSelfieOriginal": "View full-size selfie",
+  // 重新提交标记与上次驳回理由（#2664）
+  "identity.review.resubmitted": "Resubmitted",
+  "identity.review.lastRejectReason": "Last rejection reason",
   "identity.review.expiresOn": "Expiry date",
   "identity.review.expiresOnHelp": "Correct it if it doesn't match the ID.",
   "identity.review.legalName": "Legal name on ID",
