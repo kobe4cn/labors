@@ -5640,6 +5640,31 @@ describe("/requester/jobs/:jobId：No-show 取消后的说明（#2684）", () =>
     expect(data.status).toBe("cancelled");
     expect(data.noShowCancelledAtText).toBeNull();
   });
+
+  it("No-show 后重新放出（Job 回 open）：那条 No-show 记录仍是当前 Assignment，noShowCancelledAtText 仍是 null", async () => {
+    const { requesterJobDetail, job, grabbed, cookie } =
+      await noShowJudgedJob();
+    const redirect = (await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "reopen" }, { Cookie: cookie }),
+    )) as Response;
+    expect(redirect.status).toBe(302);
+    // 放出后还没有新 Grab：withdrawn + noShowAt 那条记录仍是当前
+    // Assignment，条件只看 Assignment 就会误显示「已取消」说明。
+    const kept = await workerRouteState.repo!.getAssignment(grabbed.id);
+    expect(kept?.status).toBe("withdrawn");
+    expect(kept?.noShowAt).toBeDefined();
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      status: string;
+      noShowCancelledAtText: string | null;
+    };
+
+    // 限定 cancelled（#2660：放出后卡片消失）。
+    expect(data.status).toBe("open");
+    expect(data.noShowCancelledAtText).toBeNull();
+  });
 });
 
 describe("/requester/jobs/:jobId：No-show 后重新放出（#2660）", () => {
