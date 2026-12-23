@@ -4,6 +4,7 @@
 // 在内存里做。参数按位置传（conventions.test.ts 禁止路由里整体下发 Job）。
 import type { Cents } from "../core/money";
 import { IN_PROGRESS_STATUSES } from "../core/grab-limits";
+import { currentAssignmentForRow } from "../core/marketplace/current-assignment-for-row";
 import type { Assignment, Job, JobStatus, TimeWindow } from "../core/ports";
 
 /** ?status= 的白名单；白名单外的值一律按 all 处理（不回 400）。 */
@@ -29,7 +30,8 @@ export interface OperatorJobRow {
   timeWindow: TimeWindow;
   price: Cents;
   status: JobStatus;
-  /** 是否已有 Worker 接单：有当前（未放弃）Assignment 且未撤回。 */
+  /** 是否已有 Worker 接单：有当前（未放弃）Assignment 且未撤回；
+   *  已判 No-show 的旧行在 Job 回 open（重新放出）时不算（#2661）。 */
   hasWorker: boolean;
 }
 
@@ -54,7 +56,7 @@ export function operatorJobRows(
         if (job.status !== "grabbed") {
           return false;
         }
-        const assignment = currentAssignment(job, assignments);
+        const assignment = currentAssignmentForRow(job, assignments);
         return (
           assignment !== undefined &&
           IN_PROGRESS_STATUSES.includes(assignment.status)
@@ -68,7 +70,9 @@ export function operatorJobRows(
         a.id.localeCompare(b.id),
     )
     .map((job) => {
-      const assignment = currentAssignment(job, assignments);
+      // 与详情页、Requester 列表同一份口径（currentAssignmentForRow）：
+      // 已放弃的不算，已判 No-show 的旧行在 Job 回 open 时也不算（#2661）。
+      const assignment = currentAssignmentForRow(job, assignments);
       return {
         id: job.id,
         title: job.title,
@@ -81,19 +85,4 @@ export function operatorJobRows(
         hasWorker: assignment !== undefined && assignment.status !== "withdrawn",
       };
     });
-}
-
-/**
- * Job 当前的（未放弃的）Assignment：写法同 app/requester/job-rows.ts
- *（与 cancelJob 的找法一致）。#629 之后一张 Job 可能有多条 Assignment，
- * 已放弃的不算；#2555 之后已判 No-show 的行也同时满足这个找法，等重新
- * 放出的票（#2557 起）再排除，本票不改行为。
- */
-function currentAssignment(
-  job: Job,
-  assignments: readonly Assignment[],
-): Assignment | undefined {
-  return assignments.find(
-    (a) => a.jobId === job.id && a.abandonedAt === undefined,
-  );
 }
