@@ -11,7 +11,7 @@ import {
   AdditionalBonusWorkerNotFoundError,
 } from "./additional-bonus";
 import type { MarketplaceDeps, PublishJobInput } from "./marketplace";
-import { InMemoryDisputeStore } from "./dispute";
+import { InMemoryDisputeStore, type NoShowVerdictKind } from "./dispute";
 import {
   JobNotHideableError,
   TopUpAlreadyPaidError,
@@ -6277,6 +6277,77 @@ function recoveriesStub(
   };
 }
 
+/** 三张不重叠的窗口（12-09/10/11 08:00–10:00Z）：同一 Worker 要同时
+ * 持有多张单时用它——默认窗口都相同会撞 timeWindowOverlap。 */
+const THREE_NON_OVERLAPPING_WINDOWS = [
+  {
+    start: new Date("2026-12-09T08:00:00.000Z"),
+    end: new Date("2026-12-09T10:00:00.000Z"),
+  },
+  {
+    start: new Date("2026-12-10T08:00:00.000Z"),
+    end: new Date("2026-12-10T10:00:00.000Z"),
+  },
+  {
+    start: new Date("2026-12-11T08:00:00.000Z"),
+    end: new Date("2026-12-11T10:00:00.000Z"),
+  },
+] as const;
+
+/**
+ * 把 grabbed 的单转成 No-show 行（withdrawn + noShowAt，#2548 的形状）：
+ * 规则判定的真流程写法见 noShowJudgedPlumbingAssignment，Reliability
+ * 只读行的形状，这里直接写库。
+ */
+async function seedNoShowRow(
+  marketplace: Awaited<ReturnType<typeof setup>>["marketplace"],
+  repo: InMemoryRepository,
+  assignment: Assignment,
+  noShowAt: Date,
+): Promise<void> {
+  const current = await marketplace.getAssignment(assignment.id);
+  if (current === undefined) {
+    throw new Error("前置 assignment 不存在");
+  }
+  await repo.transitionAssignment(
+    { ...current, status: "withdrawn", noShowAt },
+    preconditionOf("grabbed", current),
+  );
+}
+
+/**
+ * 在注入的 Dispute 存储上种一条 No-show 申诉并按给定结果落定（#2692）：
+ * store.create 按 kind = noShow 直接种（openNoShowAppeal 的前置与两种
+ * 裁定的门面在 dispute-contract.ts 的两个实现上都走全）。verdict 传
+ * undefined 表示已开申诉未裁定。
+ */
+async function seedNoShowAppeal(
+  store: InMemoryDisputeStore,
+  assignment: Pick<Assignment, "id" | "jobId">,
+  verdict: NoShowVerdictKind | undefined,
+  at: Date,
+): Promise<void> {
+  await store.create({
+    assignmentId: assignment.id,
+    jobId: assignment.jobId,
+    kind: "noShow",
+    raisedBy: "w1",
+    photoRefs: [],
+  });
+  if (verdict === undefined) return;
+  const resolved = await store.resolveNoShowAppeal(assignment.id, {
+    verdict,
+    operatorId: "operator-1",
+    at,
+  });
+  if (resolved === undefined) {
+    throw new Error("前置：申诉未开出或已裁定");
+  }
+}
+
+/** 暂停到期时刻：最近一次（NOW 判的）No-show 后满 7 天。 */
+const SUSPENDED_UNTIL_AT_NOW = new Date(NOW.getTime() + 7 * 24 * 3600_000);
+
 describe("getReliability（#897）", () => {
   it("无事件：100 分、无扣分记录、无 grabBlock；没注入 Dispute 存储时按「没有败诉事件」处理，不抛错", async () => {
     const { marketplace } = await setup();
@@ -6522,6 +6593,101 @@ describe("getReliability（#897）", () => {
       at: noShowAt,
     });
   });
+
+  it("误判成立（noShowOverturned）的 No-show 不再计入：分数与 factors 不含该次，7 天 3 次暂停随之解除（#2692）", async () => {
+    const store = new InMemoryDisputeStore();
+    const { marketplace, repo } = await setup({ disputes: store });
+    // 先连抢 3 张不重叠窗口的单（抢的时候还没有事件，不会被 Reliability
+    // 拦），再同刻判 3 次 No-show：扣 40×3 并触发「7 天 3 次」暂停。
+    const rows: Assignment[] = [];
+    for (const timeWindow of THREE_NON_OVERLAPPING_WINDOWS) {
+      const job = await marketplace.publishJob({
+        ...publishInput("r1"),
+        timeWindow,
+      });
+      rows.push(await marketplace.grab("w1", job.id));
+    }
+    for (const row of rows) {
+      await seedNoShowRow(marketplace, repo, row, NOW);
+    }
+    const before = await marketplace.getReliability("w1");
+    expect(before.factors).toHaveLength(3);
+    expect(before.score).toBe(0);
+    expect(before.suspendedUntil).toEqual(SUSPENDED_UNTIL_AT_NOW);
+    expect(before.grabBlock).toBe("suspended");
+
+    // 裁定其一误判成立：该次从扣分与暂停计数里一起消失（同一份事件
+    // 列表），剩余两次各扣 40、不足 3 次不再暂停。
+    await seedNoShowAppeal(store, rows[0]!, "noShowOverturned", NOW);
+
+    const after = await marketplace.getReliability("w1");
+    expect(after.score).toBe(100 - RELIABILITY_CONFIG.deductions.noShow * 2);
+    expect(after.factors).toEqual([
+      {
+        kind: "noShow",
+        at: NOW,
+        deduction: RELIABILITY_CONFIG.deductions.noShow,
+        assignmentId: rows[1]!.id,
+      },
+      {
+        kind: "noShow",
+        at: NOW,
+        deduction: RELIABILITY_CONFIG.deductions.noShow,
+        assignmentId: rows[2]!.id,
+      },
+    ]);
+    expect(after.suspendedUntil).toBeUndefined();
+    // 暂停解除后只剩低分拦截（20 < 60），不再因暂停拦。
+    expect(after.grabBlock).toBe("reliabilityLow");
+  });
+
+  it("误判不成立（noShowUpheld）：扣分保留，factors 仍含该次（#2692）", async () => {
+    const store = new InMemoryDisputeStore();
+    const { marketplace, repo } = await setup({ disputes: store });
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: THREE_NON_OVERLAPPING_WINDOWS[0]!,
+    });
+    const row = await marketplace.grab("w1", job.id);
+    await seedNoShowRow(marketplace, repo, row, NOW);
+    await seedNoShowAppeal(store, row, "noShowUpheld", NOW);
+
+    const assessment = await marketplace.getReliability("w1");
+
+    expect(assessment.score).toBe(100 - RELIABILITY_CONFIG.deductions.noShow);
+    expect(assessment.factors).toEqual([
+      {
+        kind: "noShow",
+        at: NOW,
+        deduction: RELIABILITY_CONFIG.deductions.noShow,
+        assignmentId: row.id,
+      },
+    ]);
+  });
+
+  it("已开申诉未裁定：扣分保留（#2692）", async () => {
+    const store = new InMemoryDisputeStore();
+    const { marketplace, repo } = await setup({ disputes: store });
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: THREE_NON_OVERLAPPING_WINDOWS[0]!,
+    });
+    const row = await marketplace.grab("w1", job.id);
+    await seedNoShowRow(marketplace, repo, row, NOW);
+    await seedNoShowAppeal(store, row, undefined, NOW);
+
+    const assessment = await marketplace.getReliability("w1");
+
+    expect(assessment.score).toBe(100 - RELIABILITY_CONFIG.deductions.noShow);
+    expect(assessment.factors).toEqual([
+      {
+        kind: "noShow",
+        at: NOW,
+        deduction: RELIABILITY_CONFIG.deductions.noShow,
+        assignmentId: row.id,
+      },
+    ]);
+  });
 });
 
 describe("grab 按 Reliability 拦截（#898）", () => {
@@ -6695,6 +6861,111 @@ describe("grab 按 Reliability 拦截（#898）", () => {
     );
     expect(isGrabRejectedError(rejection)).toBe(false);
     expect(String(rejection)).toMatch(/no longer open/);
+  });
+
+  it("撤销误判成立的 No-show 后不再以 suspended 拦截：拒绝码变 reliabilityLow（分数 20 的低分路径），撤销到分数回 60 后 Grab 放行（#2692）", async () => {
+    const store = new InMemoryDisputeStore();
+    const { marketplace, repo } = await setup({ disputes: store });
+    // 先连抢 3 张不重叠窗口的单（抢的时候还没有事件），再同刻判 3 次
+    // No-show：触发「7 天 3 次」暂停。
+    const rows: Assignment[] = [];
+    for (const timeWindow of THREE_NON_OVERLAPPING_WINDOWS) {
+      const job = await marketplace.publishJob({
+        ...publishInput("r1"),
+        timeWindow,
+      });
+      rows.push(await marketplace.grab("w1", job.id));
+    }
+    for (const row of rows) {
+      await seedNoShowRow(marketplace, repo, row, NOW);
+    }
+    // 目标单窗口放在三张之外（12-12）：暂停解除后 Grab 不撞重叠。
+    const target = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: {
+        start: new Date("2026-12-12T08:00:00.000Z"),
+        end: new Date("2026-12-12T10:00:00.000Z"),
+      },
+    });
+
+    // 暂停期内：grab 与 grabBlockersFor 都报 suspended。
+    const suspendedRejection = await marketplace.grab("w1", target.id).then(
+      () => {
+        throw new Error("expected the grab to be rejected");
+      },
+      (error: unknown) => error,
+    );
+    expect(isGrabRejectedError(suspendedRejection)).toBe(true);
+    if (isGrabRejectedError(suspendedRejection)) {
+      expect(suspendedRejection.code).toBe("suspended");
+    }
+    expect(await marketplace.grabBlockersFor("w1", target.id)).toEqual({
+      codes: ["suspended"],
+    });
+    // 拒绝不留副作用：Job 仍 open、无新 Assignment。
+    expect((await marketplace.getJob(target.id))?.status).toBe("open");
+    expect(
+      (await repo.listAssignments()).filter((a) => a.jobId === target.id),
+    ).toHaveLength(0);
+
+    // 撤销其一（误判成立）：暂停解除——不再报 suspended（分数 20 仍走
+    // reliabilityLow，那是低分路径，不再因这次暂停拦）。
+    await seedNoShowAppeal(store, rows[0]!, "noShowOverturned", NOW);
+    expect(await marketplace.grabBlockersFor("w1", target.id)).toEqual({
+      codes: ["reliabilityLow"],
+    });
+
+    // 撤销第二条：分数回 60（≥ 60 不算低分）、事件只剩 1 次（< 3 不
+    // 暂停）→ Grab 放行。
+    await seedNoShowAppeal(store, rows[1]!, "noShowOverturned", NOW);
+    expect((await marketplace.grab("w1", target.id)).status).toBe("grabbed");
+  });
+
+  it("裁定不成立（noShowUpheld）：3 次 No-show 的暂停与计数保留，Grab 仍被拒（#2692）", async () => {
+    const store = new InMemoryDisputeStore();
+    const { marketplace, repo } = await setup({ disputes: store });
+    const rows: Assignment[] = [];
+    for (const timeWindow of THREE_NON_OVERLAPPING_WINDOWS) {
+      const job = await marketplace.publishJob({
+        ...publishInput("r1"),
+        timeWindow,
+      });
+      rows.push(await marketplace.grab("w1", job.id));
+    }
+    for (const row of rows) {
+      await seedNoShowRow(marketplace, repo, row, NOW);
+    }
+    const target = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: {
+        start: new Date("2026-12-12T08:00:00.000Z"),
+        end: new Date("2026-12-12T10:00:00.000Z"),
+      },
+    });
+    // 裁定其一不成立：计数保留，仍 3 次触发暂停。
+    await seedNoShowAppeal(store, rows[0]!, "noShowUpheld", NOW);
+    const assessment = await marketplace.getReliability("w1");
+    expect(assessment.factors).toHaveLength(3);
+    expect(assessment.suspendedUntil).toEqual(SUSPENDED_UNTIL_AT_NOW);
+
+    const rejection = await marketplace.grab("w1", target.id).then(
+      () => {
+        throw new Error("expected the grab to be rejected");
+      },
+      (error: unknown) => error,
+    );
+    expect(isGrabRejectedError(rejection)).toBe(true);
+    if (isGrabRejectedError(rejection)) {
+      expect(rejection.code).toBe("suspended");
+    }
+    expect(await marketplace.grabBlockersFor("w1", target.id)).toEqual({
+      codes: ["suspended"],
+    });
+    // 拒绝不留副作用：Job 仍 open、无新 Assignment。
+    expect((await marketplace.getJob(target.id))?.status).toBe("open");
+    expect(
+      (await repo.listAssignments()).filter((a) => a.jobId === target.id),
+    ).toHaveLength(0);
   });
 });
 
