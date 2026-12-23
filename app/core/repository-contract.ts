@@ -4106,6 +4106,108 @@ export function repositoryContract(
       );
     });
 
+    it("旧 No-show 快照在重新放出、被别人再 Grab 后不能再取消整单：transitionAssignmentAndJobWithEntries 返回 undefined，Job 仍 grabbed、新 Assignment 不变、账本不变（#2657）", async () => {
+      const job = await repo.saveJob(newJob(1));
+      const a1 = await claimOrFail(repo, job.id, "worker-1");
+      const noShowAt = new Date("2026-01-05T10:00:00.000Z");
+      // No-show 判定：A1 进 withdrawn + noShowAt，Job 留在 grabbed。
+      await repo.transitionAssignment(
+        { ...a1, status: "withdrawn", noShowAt },
+        preWithoutVariations("grabbed", 0),
+      );
+      // Requester 重新放出（#2556 前用 updateJob 模拟），另一个 Worker
+      // 再 Grab 出 A2：存储里 Job 又是 grabbed，旧快照的 Job 前置吻合。
+      await repo.updateJob({ ...job, status: "open", reopenedAt: noShowAt });
+      const a2 = await claimOrFail(repo, job.id, "worker-2");
+      expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+      // A1 的退款分录此刻并不该写：带一笔，证明条件不符时不会追加。
+      const refund: NewLedgerEntry = {
+        at: new Date("2026-01-05T10:30:00.000Z"),
+        from: `SECURED:${job.id}`,
+        to: "REQUESTER:requester-1",
+        amount: job.price,
+        jobId: job.id,
+        memo: "Refund Secured Amount",
+      };
+      const entriesBefore = await repo.listLedgerEntries();
+
+      // cancelNoShowJob 拿旧快照（A1 + 当时的 Job）调用：同一 Job 上有
+      // seq 更大且未放弃的 A2，条件更新必须挡下（#2630 审查遗留）。
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          { ...a1, status: "withdrawn" },
+          preWithoutVariations("withdrawn", 0),
+          "cancelled",
+          [refund],
+        ),
+      ).toBeUndefined();
+      expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+      expect(await repo.getAssignment(a2.id)).toEqual(a2);
+      expect(await repo.getAssignment(a1.id)).toEqual({
+        ...a1,
+        status: "withdrawn",
+        noShowAt,
+      });
+      expect(await repo.listLedgerEntries()).toEqual(entriesBefore);
+    });
+
+    it("A2 被放弃、Job 回 open 后，旧 No-show 快照被「Job 必须 grabbed」挡下：返回 undefined，Job 保持 open（#2657）", async () => {
+      const job = await repo.saveJob(newJob(1));
+      const a1 = await claimOrFail(repo, job.id, "worker-1");
+      const noShowAt = new Date("2026-01-05T10:00:00.000Z");
+      await repo.transitionAssignment(
+        { ...a1, status: "withdrawn", noShowAt },
+        preWithoutVariations("grabbed", 0),
+      );
+      await repo.updateJob({ ...job, status: "open", reopenedAt: noShowAt });
+      const a2 = await claimOrFail(repo, job.id, "worker-2");
+      // A2 放弃：Job 回 open。此后旧 A1 快照的 Job 前置（grabbed）
+      // 不再吻合——这条路径由 Job 前置挡下，不靠新条件。
+      await repo.transitionAssignmentAndJobWithEntries(
+        { ...a2, status: "withdrawn", abandonedAt: noShowAt },
+        preWithoutVariations("grabbed", 0),
+        "open",
+        [],
+      );
+      expect((await repo.getJob(job.id))?.status).toBe("open");
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          { ...a1, status: "withdrawn" },
+          preWithoutVariations("withdrawn", 0),
+          "cancelled",
+          [],
+        ),
+      ).toBeUndefined();
+      expect((await repo.getJob(job.id))?.status).toBe("open");
+      expect(await repo.getAssignment(a1.id)).toEqual({
+        ...a1,
+        status: "withdrawn",
+        noShowAt,
+      });
+    });
+
+    it("重新放出后被再 Grab 的单能被判 No-show：listOverdueGrabbedAssignments 选中新 Assignment，旧 withdrawn 行不在（#2615、#2657）", async () => {
+      const start = new Date("2026-01-05T09:00:00.000Z");
+      const job = await repo.saveJob(newJobWithWindow(1, 9, 12));
+      const a1 = await claimOrFail(repo, job.id, "worker-1");
+      // A1 被判 No-show，Requester 重新放出，W2 再 Grab（A2 仍 grabbed）。
+      await repo.transitionAssignment(
+        { ...a1, status: "withdrawn", noShowAt: start },
+        preWithoutVariations("grabbed", 0),
+      );
+      await repo.updateJob({
+        ...job,
+        status: "open",
+        reopenedAt: start,
+      });
+      const a2 = await claimOrFail(repo, job.id, "worker-2");
+      const grabbed = await repo.getJob(job.id);
+      // 新的 in-progress 行是 No-show 粗筛的候选，旧的 withdrawn 行不在。
+      expect(await repo.listOverdueGrabbedAssignments(start)).toEqual([
+        { assignment: a2, job: grabbed },
+      ]);
+    });
+
     it("同一 Job 已有一条在岗 Assignment 时 claimJob 被拒：Job 保持 open、没有新 Assignment（#2555）", async () => {
       // 在岗 = 没有 abandonedAt 也没有 noShowAt：Grab 后用 updateJob 把
       // Job 改回 open（模拟 Requester 在 No-show 判定前重新放出；真实

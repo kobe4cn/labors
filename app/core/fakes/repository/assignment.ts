@@ -406,8 +406,11 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
     // 拆 4/4 纵深防御，#770 review）：Job 可能已被别的 Worker 重新 Grab，
     // 旧快照的 expected 全都吻合也挡不住，只能看库里的 abandoned_at；
     // 检查的是旧行而不是 next，Abandonment 本身（next 才带 abandonedAt、
-    // 旧行还是 NULL）不受影响。条件只加在本方法，transitionAssignment
-    // 仍能把 abandoned_at 覆盖回 NULL。
+    // 旧行还是 NULL）不受影响。同一 Job 上有下标更新且未放弃的行存在时
+    // 同样拒绝（#2657，与 PG 的 NOT EXISTS 同口径）：No-show 的旧行仍是
+    // withdrawn、Job 又回到 grabbed，旧快照会全部吻合而把被再 Grab 的
+    // 整单取消。条件只加在本方法，transitionAssignment 仍能把
+    // abandoned_at 覆盖回 NULL。
     const index = this.assignments.findIndex((a) => a.id === next.id);
     const job = this.jobs.get(next.jobId);
     if (
@@ -416,7 +419,14 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
       job.status !== "grabbed" ||
       this.assignments[index].jobId !== next.jobId ||
       this.assignments[index].abandonedAt !== undefined ||
-      !matchesPrecondition(this.assignments[index], expected)
+      !matchesPrecondition(this.assignments[index], expected) ||
+      // 数组是插入顺序，下标比 index 大即 seq 更大（同 listUnresolvedNoShows）
+      this.assignments.some(
+        (a, i) =>
+          i > index &&
+          a.jobId === next.jobId &&
+          a.abandonedAt === undefined,
+      )
     ) {
       return undefined;
     }

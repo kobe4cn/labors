@@ -4,6 +4,7 @@
 import type { LedgerEntry } from "../core/ledger";
 import type { Cents } from "../core/money";
 import { netForJob } from "../core/job-refund";
+import { currentAssignmentForRow } from "../core/marketplace/current-assignment-for-row";
 import { refundCardAmounts } from "./cancel-settlement";
 import type {
   Assignment,
@@ -37,7 +38,8 @@ export interface RequesterJobRow {
  * 列表行显示 cancelled，不再按 withdrawn 的 Assignment 显示），否则有
  * 未放弃的 Assignment 时取 Assignment 的 status、没有时取 Job 的
  * status（#963 之前免责退出的旧数据 Job 仍停在 grabbed，照旧显示
- * withdrawn）；Service Fee 取账本里该
+ * withdrawn；Job 回 open 的重新放出单不算已判 No-show 的旧行，#2661）；
+ * Service Fee 取账本里该
  * Job 汇到 FEE 账户的净额（ADR 0004 价格透明——费率以后改了，旧单仍显示
  * 当时实际收的钱，不按当前费率重算；改价 / 取消退掉的差额要从净额里扣，
  * #394：按毛额算会把已退的 Service Fee 显示成还在收）。
@@ -69,11 +71,10 @@ export function requesterJobRows(
         a.id.localeCompare(b.id),
     );
   return mine.map((job) => {
-    // #629 之后一张 Job 可能有多条 Assignment：只看未放弃的那条（和
-    // cancelJob 的找法一致），已放弃的不该再决定展示状态。
-    const assignment = assignments.find(
-      (a) => a.jobId === job.id && a.abandonedAt === undefined,
-    );
+    // #629 之后一张 Job 可能有多条 Assignment：取与详情 loader 同口径的
+    // 当前那条（#2661），已放弃的、已判 No-show 且 Job 已重新放出的旧行
+    // 都不该再决定展示状态。
+    const assignment = currentAssignmentForRow(job, assignments);
     const refundCard = refundCardAmounts(job, assignments, ledger);
     const unpostedPayment = UNPOSTED_STATUSES.has(job.status)
       ? payments.get(job.id)
