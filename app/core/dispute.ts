@@ -1374,6 +1374,22 @@ export interface Disputes {
     statement: unknown,
   ): Promise<DisputeRecord>;
   /**
+   * Operator 裁定 No-show 误判申诉（#2691，GLOSSARY「No-show」）：verdict
+   * 是外部输入（表单透传），先过 isNoShowVerdictKind 白名单，不合法抛
+   * DisputeVerdictError；记录不存在、kind 不是 noShow 或已裁定过抛
+   * DisputeStateError——两种拒绝都在存储层判断（#2559 的
+   * store.resolveNoShowAppeal 返回 undefined），被拒时不写任何东西。
+   * 裁定只写 verdict 与审计（verdict、submittedBy/submittedAt、resolvedAt
+   * 同一步落库），不产生账本分录：Requester 已拿到的退款不追回
+   *（ADR 0022）。成功后只通知 Worker（disputeResolved），Requester 一侧
+   * 不发——不成立时 Requester 没有要补偿的损失，成立时也没有账要动。
+   */
+  resolveNoShowAppeal(
+    operatorId: string,
+    assignmentId: string,
+    verdict: unknown,
+  ): Promise<DisputeRecord>;
+  /**
    * Operator 提交资金类裁决（payWorker / refundRequester / split）：Assignment 必须是 disputed。
    *
    * badFaith（#438 拆 1/3，GLOSSARY「Bad-faith Flag」）：带了就在裁决提交
@@ -1620,6 +1636,50 @@ export function createDisputes(deps: DisputesDeps): Disputes {
       }
       if (record.kind !== "noShow") {
         throw new DisputeStateError(assignmentId, "dispute kind is not noShow");
+      }
+      return record;
+    },
+
+    async resolveNoShowAppeal(operatorId, assignmentId, verdict) {
+      // 白名单校验（纯函数）在碰存储之前：非法值不读库、不写任何东西。
+      // verdict 是命令层透传的外部输入，运行时可能不是字符串。
+      if (!isNoShowVerdictKind(verdict)) {
+        throw new DisputeVerdictError(
+          "no-show verdict must be one of noShowOverturned, noShowUpheld",
+        );
+      }
+      // 先读 Assignment（通知要 workerId）：单子不存在时抛错、不写裁定。
+      const assignment = await repo.getAssignment(assignmentId);
+      if (assignment === undefined) {
+        throw new DisputeStateError(assignmentId, "assignment not found");
+      }
+      // 前置（记录存在、kind = noShow、没裁过）与 verdict、审计、
+      // resolvedAt 的写入都在 store.resolveNoShowAppeal（#2559）：
+      // 返回 undefined 即「没有待裁定的 No-show 申诉」，什么都不写。
+      const record = await store.resolveNoShowAppeal(assignmentId, {
+        verdict,
+        operatorId,
+        at: clock.now(),
+      });
+      if (record === undefined) {
+        throw new DisputeStateError(
+          assignmentId,
+          "dispute is not an unresolved no-show appeal",
+        );
+      }
+      // 只通知 Worker（#2691）：Requester 一侧不发，所以不用
+      // notifyDisputeEvent（会连 Requester 一起发）。requesterSide 传空：
+      // 误判不成立时 Requester 没有损失要补偿，成立时退款也不追回
+      //（ADR 0022），裁定与 Requester 一侧无关。查收件人或 publish 失败
+      // 都只记日志，不影响已写完的裁定（写法对齐 confirmVerdict 的通知）。
+      if (deps.notifier !== undefined) {
+        await publishDisputeToEach(
+          deps.notifier,
+          "disputeResolved",
+          assignment,
+          async () => [],
+          [assignment.workerId],
+        );
       }
       return record;
     },

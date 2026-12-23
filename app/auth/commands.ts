@@ -43,7 +43,9 @@
 //   其余 undefined）；operator → advanceToNow / submitDisputeVerdict
 //   （#424，资金类裁决的提交，两种 Operator 权限都能调，#22 决定 2A）/
 //   orderDisputeRework（#548，Rework 裁决，两种 Operator 权限都能调，
-//   立即退回返工、不动钱）/ submitWarrantyDisputeVerdict（#1337，质保
+//   立即退回返工、不动钱）/ resolveNoShowAppeal（#2691，No-show 误判
+//   裁定，两种 Operator 权限都能调，不动钱不写账，ADR 0006）/
+//   submitWarrantyDisputeVerdict（#1337，质保
 //   期 Dispute 的 refund / reject 裁决，只留痕不写账，两种 Operator
 //   权限都能调，ADR 0006）/
 //   banWorker / unbanWorker / listWorkersWithBan / workerBanHistory
@@ -123,10 +125,12 @@
 //   删除，Operator 只能经质保期 Dispute 的提交与另一位财务的确认退款；core 抛的错（WarrantyClaimAccessError、描述校验错）
 //   照 raiseDispute 的先例原样抛出，不在这层转 403——Assignment / Claim
 //   级的当事人判断在 core。
-// - Dispute 的五个命令（#424 资金类两个，#548 Rework 一个，#549 Requester
-//   交终裁一个，#2395 驳回一个）走第五个参数 disputes（服务端从
-//   getServerDisputes() 拿）：submitDisputeVerdict 与 orderDisputeRework
-//   两种 Operator 权限都能调（#22 决定 2A），confirmDisputeVerdict 与
+// - Dispute 的六个命令（#424 资金类两个，#548 Rework 一个，#549 Requester
+//   交终裁一个，#2395 驳回一个，#2691 No-show 误判裁定一个）走第五个
+//   参数 disputes（服务端从
+//   getServerDisputes() 拿）：submitDisputeVerdict、orderDisputeRework 与
+//   resolveNoShowAppeal 两种 Operator 权限都能调（#22 决定 2A；No-show
+//   裁定不动钱，ADR 0006），confirmDisputeVerdict 与
 //   rejectDisputeVerdict 只有财务权限能调（denyIfNotFinance；驳回与确认
 //   同一条四眼规则——提交人本人不能驳回自己的提交），escalateDispute
 //   只有 Requester 能调（返工提交证据后交 Operator 终裁）；不传时一律
@@ -619,6 +623,17 @@ export interface Commands {
    * 退回 rejected，账本不变；同一个 Dispute 只能 Rework 一次。
    */
   orderDisputeRework(assignmentId: string): Promise<DisputeRecord>;
+  /**
+   * Operator 裁定 No-show 误判申诉（#2691，GLOSSARY「No-show」）：
+   * general 和 finance 都能调（不动钱、不产生账本分录——Requester 已
+   * 拿到的退款不追回，ADR 0022 / 0006）。verdict 原样透传给 core，
+   * 白名单校验在那里做：非白名单取值抛 DisputeVerdictError，记录不存在、
+   * kind 不是 noShow 或已裁定过抛 DisputeStateError，两种拒绝都不写库。
+   */
+  resolveNoShowAppeal(
+    assignmentId: string,
+    verdict: unknown,
+  ): Promise<DisputeRecord>;
   /**
    * Requester 在返工提交证据（evidenceSubmitted）后把单子交 Operator
    * 终裁（#549）：Assignment 送回 disputed，沿用同一条 Dispute 记录
@@ -1541,6 +1556,24 @@ export function commandsFor(
   }
 
   /**
+   * No-show 误判裁定（#2691）：两种 Operator 权限都能做（不动钱，ADR
+   * 0006，写法同 orderDisputeRework）；verdict 与记录状态的校验都在
+   * core（门面先过白名单，存储层在写入前看 kind 与已裁与否），这层
+   * 不重复检查。
+   */
+  async function resolveNoShowAppeal(
+    assignmentId: string,
+    verdict: unknown,
+  ): Promise<DisputeRecord> {
+    denyIfNot("operator");
+    return denyIfNoDisputes().resolveNoShowAppeal(
+      user.id,
+      assignmentId,
+      verdict,
+    );
+  }
+
+  /**
    * getJobContact / getJobAddress 共用的可见性判定（#508，#800 起两份）：
    * 通过时返回 Job，地址四字段由两个命令自己逐字段取。顺序不能变——
    * 角色检查（requester / operator 403）在最前；联系方式是敏感数据，
@@ -2091,6 +2124,9 @@ export function commandsFor(
     },
     async orderDisputeRework(assignmentId) {
       return orderDisputeRework(assignmentId);
+    },
+    async resolveNoShowAppeal(assignmentId, verdict) {
+      return resolveNoShowAppeal(assignmentId, verdict);
     },
     async confirmDisputeVerdict(assignmentId, expectedSubmittedAt) {
       // 只有财务能确认（#22 决定 2A）：确认即写账本，归财务（ADR 0006）；
