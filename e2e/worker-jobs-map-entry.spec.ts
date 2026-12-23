@@ -192,7 +192,8 @@ test("worker-2637 从导航进入可抢列表、切地图选 10 km、点开标�
   // 点开 Mount Wellington 的标注（种子数据至少 2 单）：卡片数等于徽章数，
   // 自己发的两张单都在；第一张卡片的标题和价格与列表里同一单一致。
   const mwButton = frame.locator(".leaflet-marker-icon").filter({
-    has: page.getByRole("img", { name: /in Mount Wellington, Auckland$/ }),
+    // aria-label 后面还接大类名（#2724），锚回数与前缀即可。
+    has: page.getByRole("img", { name: /^\d+ jobs? in Mount Wellington, Auckland/ }),
   });
   await expect(mwButton).toHaveCount(1);
   await mwButton.click();

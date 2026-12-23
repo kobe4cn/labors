@@ -60,6 +60,22 @@ export default {
   "worker.jobs.map.clusterLabel": "{count} jobs in {area}",
   // count=1 时用单数（#2599 review：英文单复数要正确）；中文没有单复数，两个键同文案。
   "worker.jobs.map.clusterLabelOne": "{count} job in {area}",
+  // 地图标注按 Category 大类着色（#2724，父票 #2633）：group.* 的 5 个
+  // 键由 app/worker/category-group.ts 的归类表引用，键名与 GroupKey 一一
+  // 对应、名称照父票表格；other 是未知 / null Category 的默认大类。
+  // markerLabel 是标注的可读文案（aria-label）：{count} 张数、{area}
+  // 区域名、{groups} 大类名列表（顺序照归类表，groupSeparator 连接）。
+  // 单数走 markerLabelOne（同 clusterLabelOne 的理由）；弹出框标题
+  //（clusterLabel）不带大类名，不改。
+  "worker.jobs.map.groupSeparator": ", ",
+  "worker.jobs.map.group.movingDelivery": "Moving & delivery",
+  "worker.jobs.map.group.cleaning": "Cleaning",
+  "worker.jobs.map.group.outdoor": "Outdoor",
+  "worker.jobs.map.group.repairInstall": "Repair & install",
+  "worker.jobs.map.group.licensedTrades": "Licensed trades",
+  "worker.jobs.map.group.other": "Other",
+  "worker.jobs.map.markerLabel": "{count} jobs in {area}: {groups}",
+  "worker.jobs.map.markerLabelOne": "1 job in {area}: {groups}",
   "worker.jobs.map.closeCards": "Close",
   "worker.jobs.map.loading": "Loading map…",
   "worker.jobs.map.unplaced":

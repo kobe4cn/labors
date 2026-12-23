@@ -164,6 +164,10 @@ export async function loader({ request }: Route.LoaderArgs) {
           ? null
           : roundDistanceKm(entry.pickupToDropoffKm),
       isDelivery,
+      // Category id（#2724）：地图标注按大类着色（category-group.ts 的
+      // 归类表），与上面的 isDelivery 用同一个 Category 快照；没有快照
+      // 的 legacy 单是 null。
+      categoryId: entry.job.category?.categoryId ?? null,
       // 送达区域（#2429，ADR 0019）：命令层已按浏览视图放开（平铺在
       // job 上，不是嵌套对象），逐字段带上；没有的字段（非送货单）写
       // null，不省略键。
