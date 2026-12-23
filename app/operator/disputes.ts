@@ -4,7 +4,8 @@
 // 同一张列表（#2027，#432 决定 2A）。不做成 .server.ts：路由测试要注入
 // 内存替身。标题只在单次请求里查一次 Map（多实例部署，不进模块级缓存）；
 // Acceptance 行的结案口径与 app/auth/commands.ts 的 jobIfContactVisible
-// 一致（acceptedAt、resolvedAt、withdrawn 任一有值即结案）。
+// 一致（acceptedAt、resolvedAt、withdrawn 任一有值即结案），例外是
+// 未裁定的 No-show 申诉（#2620）：withdrawn 也列出，裁过才结案。
 import type { Disputes, DisputeRecord } from "../core/dispute";
 import type {
   WarrantyClaimStore,
@@ -26,14 +27,17 @@ export interface AcceptanceDisputeRow {
 
 /**
  * Acceptance 阶段 Dispute 的来源（#1351，#1296 决定 3A）：「Rework 后交
- * 终裁」、「两次打回自动进 Dispute」、其余（Worker 发起、一次打回后 48h
- * 自动）归「其他」，不混进前两类。
+ * 终裁」、「两次打回自动进 Dispute」、Worker 对 No-show 判定的申诉
+ *（#2620）、其余（Worker 发起、一次打回后 48h 自动）归「其他」，不混进
+ * 前两类。
  */
-export type DisputeOrigin = "escalated" | "twoRejections" | "other";
+export type DisputeOrigin = "escalated" | "twoRejections" | "noShow" | "other";
 
 /**
  * 按 Assignment 与 Dispute 记录判断来源（纯函数，数据都来自列表已查的
  * listAssignments / listAll，不加查库）：
+ * - No-show 申诉（kind = noShow，#2559 的记录）最先判断：kind 是来路
+ *   的权威标记，noShow 单不走 escalated / 两次打回的判断；
  * - escalatedAt 有值（#1349 起交终裁留痕），或老数据里 disputed 且有
  *   reworkOrderedAt（#1349 之前交终裁没留痕，迁移不回填）→ escalated；
  * - 打回 ≥ 2、没有 Rework、也不是 Worker 发起（raisedBy 只由 Worker 的
@@ -47,6 +51,7 @@ export function disputeOrigin(
   assignment: Pick<Assignment, "status" | "rejections">,
   record: DisputeRecord | undefined,
 ): DisputeOrigin {
+  if (record?.kind === "noShow") return "noShow";
   if (record?.escalatedAt !== undefined) return "escalated";
   if (
     assignment.status === "disputed" &&
@@ -80,7 +85,7 @@ export interface WarrantyDisputeRow {
 export type DisputeRow = AcceptanceDisputeRow | WarrantyDisputeRow;
 
 /**
- * Acceptance 阶段的待处理行（#1210 验收标准 1）。两类：
+ * Acceptance 阶段的待处理行（#1210 验收标准 1）。三类：
  * 一是 disputed 且未结案——没有 Dispute 记录（第二次打回自动进
  * disputed、还没人建记录），或记录的 resolvedAt 为空（资金类裁决经
  * 财务确认后 Assignment 仍停在 disputed、只有 resolvedAt 有值，已结案，
@@ -89,6 +94,9 @@ export type DisputeRow = AcceptanceDisputeRow | WarrantyDisputeRow;
  * 与 Assignment 的 acceptedAt 都为空，状态不是 withdrawn（返工后可能停
  * 在 rejected 等再提交、evidenceSubmitted 等验收、escalate 后回到
  * disputed）。
+ * 三是未裁定的 No-show 申诉（#2620）——记录 kind = noShow 且
+ * noShowVerdict 为空。判定 No-show 后 Assignment 已是 withdrawn（D1），
+ * 不能按「withdrawn 不列」挡掉；裁过（verdict 有值）即结案不列。
  * 每个 Assignment 至多一条记录、每行至多出现一次：disputed 且带
  * reworkOrderedAt（escalate 回来的）两条都命中也只产出同一行。
  */
@@ -121,6 +129,11 @@ function isPending(
   assignment: Assignment,
   record: DisputeRecord | undefined,
 ): boolean {
+  // No-show 申诉只看裁定（#2620）：状态不用管——判定 No-show 后
+  // Assignment 已 withdrawn（D1），裁过即结案。
+  if (record?.kind === "noShow") {
+    return record.noShowVerdict === undefined;
+  }
   if (assignment.status === "disputed") {
     return record === undefined || record.resolvedAt === undefined;
   }
