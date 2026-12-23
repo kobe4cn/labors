@@ -14,7 +14,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { noShowRule } from "../app/core/no-show-rule";
 import { FakeNotifier } from "../app/core/fakes";
 import { PostgresDisputeStore } from "../app/db/postgres-dispute-store";
-import { disputes, pool, repo } from "./support/db";
+import { advanceRefunds, disputes, marketplace, pool, repo } from "./support/db";
 import { grab, publishE2eJob } from "./support/flow";
 import { login } from "./support/login";
 
@@ -292,4 +292,196 @@ test("No-show 申诉期限不影响已提的申诉；裁定撤销后扣分行换
   await expect(page.getByText("Reliability −40", { exact: true })).toHaveCount(0);
   await expect(page.getByText("Appeal under review", { exact: true })).toHaveCount(0);
   await expect(noShowCardHeading(page)).toHaveCount(1);
+});
+
+// 误判裁定场景 e2e（#2695，照 #2561 的 Scenario 走一遍）：Worker 被判
+// No-show → 提交申诉 → Requester 取消并全额退款 → Operator 从 Dispute
+// 队列进详情裁定「误判成立」→ Worker「我的」页 Reliability 明细不再有
+// 这次 No-show、分数恢复；Requester 的退款金额与账本分录在裁定前后不变
+//（不追回）。与上面用例 1 的差别：不在同一个 page 上换账号登录，三方
+// 各开一个 browser context、各登录一次（发码 60 秒限频按账号算），Worker
+// 的 page 留到裁定后重新加载。三方账号全部现建（号段 +6421002695x），
+// 不弄脏共享的 worker-1 / requester-1；顺序按 #2695 指引：先申诉、再取消
+// 退款、最后裁定（结束时已裁定，不污染后续用例的队列）。
+const OVERTURNED_WORKER_PHONE = "+64210026951";
+const OVERTURNED_REQUESTER_PHONE = "+64210026952";
+const OVERTURNED_OPERATOR_PHONE = "+64210026953";
+const OVERTURNED_JOB_TITLE = "E2E no-show appeal overturned job";
+
+/** 金额在界面上的文案（Money 组件：NZ$ 加两位小数）。 */
+function nzd(cents: number): string {
+  return `NZ$${(cents / 100).toFixed(2)}`;
+}
+
+test("误判裁定场景：Operator 裁定误判成立后 Worker 的 Reliability 分数恢复、明细不再有这次 No-show，Requester 退款金额与账本不变（#2695）", async ({
+  browser,
+}) => {
+  const worker = await repo.createUser({
+    phone: OVERTURNED_WORKER_PHONE,
+    role: "worker",
+  });
+  const requester = await repo.createUser({
+    phone: OVERTURNED_REQUESTER_PHONE,
+    role: "requester",
+  });
+  await repo.createUser({
+    phone: OVERTURNED_OPERATOR_PHONE,
+    role: "operator",
+    operatorPermission: "general",
+  });
+  const job = await publishE2eJob(requester.id, OVERTURNED_JOB_TITLE);
+  const assignment = await grab(worker.id, job.id);
+
+  // 判 No-show（同 judgedNoShow 的造数，但 Requester 用现建账号）：窗口
+  // 开始挪到 2 小时前，跑一轮规则判定（生产里在调度进程的 advanceToNow
+  // 里跑）。
+  const moved = await pool.query(
+    "update jobs set time_window_start = now() - interval '2 hours', time_window_end = now() + interval '3 hours' where id = $1",
+    [job.id],
+  );
+  expect(moved.rowCount).toBe(1);
+  await noShowRule({ repo, notifier: new FakeNotifier() })(new Date());
+  const judged = await repo.getAssignment(assignment.id);
+  expect(judged?.status).toBe("withdrawn");
+  expect(judged?.noShowAt).toBeInstanceOf(Date);
+
+  // 1. Worker 在期限内提交申诉（Core 命令；UI 提交已由上面用例 1 覆盖）：
+  //    Dispute 记录恰好一条。
+  await disputes().openNoShowAppeal(worker.id, assignment.id, {
+    text: "I arrived at 8:55 am but check-in kept failing.",
+    lang: "en",
+  });
+  expect(await disputeCount(assignment.id)).toBe(1);
+
+  // 2. Requester 取消（No-show 分支：Job 价格与 Service Fee 全额退）并
+  //    推进一次退款派发。本单到 Requester 的账本分录恰是两笔退款——
+  //    裁定前后逐条比对的基准。
+  const cancelled = await marketplace().cancelJob(requester.id, job.id);
+  expect(cancelled.status).toBe("cancelled");
+  await advanceRefunds();
+  const refundEntries = async () =>
+    (
+      await repo.listLedgerEntries()
+    )
+      .filter(
+        (entry) =>
+          entry.jobId === job.id && entry.to === `REQUESTER:${requester.id}`,
+      )
+      .map(({ from, amount, memo }) => ({ from, amount, memo }));
+  const entriesBeforeRuling = await refundEntries();
+  expect(entriesBeforeRuling).toEqual([
+    { from: `SECURED:${job.id}`, amount: 12000, memo: "Refund Secured Amount" },
+    { from: "FEE", amount: 630, memo: "Refund Service Fee" },
+  ]);
+
+  const requesterContext = await browser.newContext({
+    baseURL: process.env.E2E_BASE_URL,
+  });
+  const workerContext = await browser.newContext({
+    baseURL: process.env.E2E_BASE_URL,
+  });
+  const operatorContext = await browser.newContext({
+    baseURL: process.env.E2E_BASE_URL,
+  });
+  const requesterPage = await requesterContext.newPage();
+  const workerPage = await workerContext.newPage();
+  const operatorPage = await operatorContext.newPage();
+  try {
+    // 3. 裁定前 Requester 详情页：Refunded 卡的 Job price / Service Fee
+    //    两行金额（退款已在取消时全额记账，裁定不动钱）。
+    await login(
+      requesterPage,
+      OVERTURNED_REQUESTER_PHONE,
+      `/requester/jobs/${job.id}`,
+    );
+    const refundedHeading = requesterPage.getByRole("heading", {
+      name: "Refunded",
+      exact: true,
+    });
+    await expect(refundedHeading).toHaveCount(1);
+    const refundedCard = refundedHeading.locator("..");
+    const jobPriceRow = refundedCard
+      .getByText("Job price", { exact: true })
+      .locator("..");
+    const serviceFeeRow = refundedCard
+      .getByText("Service Fee", { exact: true })
+      .locator("..");
+    await expect(jobPriceRow).toContainText(nzd(12000));
+    await expect(serviceFeeRow).toContainText(nzd(630));
+
+    // 4. 裁定前 Worker「我的」页：Reliability 卡唯一，分数 60（100 − 40），
+    //    含「No-show」的明细恰好一条。分数与「Minimum score to grab」的
+    //    阈值同是 60，必须按 dt 取 dd 断言，不能对整卡搜「60」。
+    await login(workerPage, OVERTURNED_WORKER_PHONE, "/worker/me");
+    const reliabilityCard = workerPage
+      .getByRole("heading", { level: 2, name: "Reliability", exact: true })
+      .locator("..");
+    await expect(reliabilityCard).toHaveCount(1);
+    const score = reliabilityCard.locator(
+      'div:has(> dt:text-is("Reliability score")) > dd',
+    );
+    await expect(score).toHaveText("60");
+    const noShowRows = reliabilityCard
+      .locator("li")
+      .filter({ hasText: "No-show" });
+    await expect(noShowRows).toHaveCount(1);
+
+    // 5. Operator（general）从队列进这条 No-show 申诉详情：只有「误判
+    //    成立」「误判不成立」两个裁定选项；选「误判成立」提交后「Ruling」
+    //    显示结果、选项消失。
+    await login(operatorPage, OVERTURNED_OPERATOR_PHONE, "/operator/disputes");
+    const row = operatorPage
+      .getByRole("row")
+      .filter({ hasText: OVERTURNED_JOB_TITLE });
+    await expect(row).toHaveCount(1);
+    await expect(
+      row.getByRole("cell", { name: "No-show appeal", exact: true }),
+    ).toBeVisible();
+    await row.getByRole("link", { name: OVERTURNED_JOB_TITLE }).click();
+    await expect(operatorPage).toHaveURL(`/operator/disputes/${assignment.id}`);
+    const overturn = operatorPage.getByRole("radio", {
+      name: "Overturn the No-show (the appeal is upheld)",
+      exact: true,
+    });
+    const keep = operatorPage.getByRole("radio", {
+      name: "Keep the No-show (the appeal is rejected)",
+      exact: true,
+    });
+    await expect(overturn).toBeVisible();
+    await expect(keep).toBeVisible();
+    await expect(operatorPage.locator('[name="intent"]')).toHaveCount(2);
+    await overturn.check();
+    await operatorPage
+      .getByRole("button", { name: "Submit No-show ruling" })
+      .click();
+    await expect(
+      operatorPage.getByText("No-show overturned (appeal upheld)", {
+        exact: true,
+      }),
+    ).toBeVisible();
+    await expect(operatorPage).toHaveURL(`/operator/disputes/${assignment.id}`);
+    await expect(operatorPage.getByRole("radio")).toHaveCount(0);
+
+    // 6. 裁定后同一 Worker page 重新打开「我的」页：分数恢复 100，含
+    //    「No-show」的明细 0 条，出现「No deductions yet.」（否定断言的
+    //    前置存在性已在第 4 步断言：卡片唯一、裁定前恰好 1 条）。
+    await workerPage.goto("/worker/me");
+    await expect(score).toHaveText("100");
+    await expect(noShowRows).toHaveCount(0);
+    await expect(
+      reliabilityCard.getByText("No deductions yet.", { exact: true }),
+    ).toBeVisible();
+
+    // 7. 裁定后 Requester 详情页刷新：两行金额不变，本单到 Requester 的
+    //    账本分录与裁定前逐条相同——误判裁定不动钱、不追回退款。
+    await requesterPage.reload();
+    await expect(refundedHeading).toHaveCount(1);
+    await expect(jobPriceRow).toContainText(nzd(12000));
+    await expect(serviceFeeRow).toContainText(nzd(630));
+    expect(await refundEntries()).toEqual(entriesBeforeRuling);
+  } finally {
+    await requesterContext.close();
+    await workerContext.close();
+    await operatorContext.close();
+  }
 });
