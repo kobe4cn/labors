@@ -47,6 +47,8 @@ export async function loader({ request }: Route.LoaderArgs) {
   // 白名单下发：不带 id、idPhotoRef、selfieRef、avatarRef 与两项密文。
   return {
     lang,
+    // 提交成功的提示靠 URL 参数（多实例约束，写法同 worker.me.auto-grab）。
+    submitted: new URL(request.url).searchParams.get("submitted") === "1",
     status: summary.status,
     // 同一 Worker 至多一条 pending，且只可能是最新一条。
     canSubmit: latest?.status !== "pending",
@@ -107,7 +109,7 @@ export async function action({ request }: Route.ActionArgs) {
     }
     throw new Error(`identity submit failed: ${result.error}`);
   }
-  return redirect("/worker/identity");
+  return redirect("/worker/identity?submitted=1");
 }
 
 // action 返回 alreadyPending 时 React Router 默认不重跑 loader：提交已被
@@ -133,8 +135,15 @@ export function meta({ loaderData }: Route.MetaArgs) {
 }
 
 export default function WorkerIdentityPage() {
-  const { lang, status, pendingResubmission, canSubmit, latest, rejectReason } =
-    useLoaderData<typeof loader>();
+  const {
+    lang,
+    status,
+    pendingResubmission,
+    canSubmit,
+    latest,
+    rejectReason,
+    submitted,
+  } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
   const submitting =
@@ -151,6 +160,15 @@ export default function WorkerIdentityPage() {
         title={t(lang, "identity.title")}
         description={t(lang, "identity.description")}
       />
+      {/* 提交成功提示：redirect 回本页（?submitted=1）后按 role=status 播报。
+          表单提交到当前 URL（仍带 ?submitted=1），400 后不重跑 loader、submitted
+          还是 true；此时有 actionData（字段错误），不再显示成功提示，免得和
+          字段错误矛盾（同 worker.me.auto-grab、operator.identity）。 */}
+      {submitted && actionData === undefined && (
+        <p role="status" data-testid="identity-submitted" className="text-sm text-muted-foreground">
+          {t(lang, "identity.form.submitted")}
+        </p>
+      )}
       <Card>
         <CardHeader>
           <CardTitle>{t(lang, "identity.status.label")}</CardTitle>
@@ -200,6 +218,16 @@ export default function WorkerIdentityPage() {
           <CardTitle>
             {t(lang, latest === null ? "identity.form.title" : "identity.form.resubmitTitle")}
           </CardTitle>
+          {/* 已通过才显示说明（ADR 0021：换头像或证件到期才重新提交）。
+              verified 且无 pending 时表单标题必是「重新提交」。 */}
+          {status === "verified" && (
+            <p
+              data-testid="identity-verified-resubmit-hint"
+              className="mt-2 text-sm text-muted-foreground"
+            >
+              {t(lang, "identity.form.verifiedResubmitHint")}
+            </p>
+          )}
           <Form method="post" encType="multipart/form-data" className="mt-4">
             <div className="grid gap-4 sm:grid-cols-2">
               <Field

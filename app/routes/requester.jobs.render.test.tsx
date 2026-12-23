@@ -10,6 +10,7 @@ import RequesterLayout from "./requester";
 import RequesterJobsPage from "./requester.jobs";
 import type { Lang } from "../i18n";
 import type { BadgeStatus } from "../ui/status-badge";
+import { linkHrefsByName } from "../test/markup";
 
 // 与 requester.jobs.tsx loader 下发的行结构一致（timeWindow 已格式化）。
 const ROWS: Array<{
@@ -21,6 +22,7 @@ const ROWS: Array<{
   jobPriceCents: number;
   serviceFeeCents: number;
   organizationName: string | null;
+  translatedTitle?: string;
 }> = [
   {
     id: "job-1",
@@ -166,6 +168,21 @@ describe("/requester/jobs 渲染（en）", () => {
     // StatusBadge 的文字（requester.status.open，Requester 视角，#159）。
     expect(html).toContain("Waiting for a worker");
     expect(html).toContain("9 Jan 2027, 9:00 am – 11:00 am");
+  });
+
+  // #2682：标题显示译文（translatedTitle ?? title）。假译文用不包含
+  // 原文子串的「花园整理」，才能断言原标题整条不出现。按链接的可访问
+  // 名找（vitest 没有 DOM，用 linkHrefsByName 代替 getByRole("link",
+  // { name })）：PC 表格与手机卡片各渲染一个标题链接，都是译文、都指向
+  // 详情页；否定断言前先断言链接存在。
+  it("行带 translatedTitle 时 PC 表格与手机卡片都显示译文，不显示原标题（#2682）", () => {
+    const html = renderJobs([{ ...ROWS[0]!, translatedTitle: "花园整理" }]);
+
+    expect(linkHrefsByName(html, "花园整理")).toEqual([
+      "/requester/jobs/job-1",
+      "/requester/jobs/job-1",
+    ]);
+    expect(html).not.toContain("Garden tidy-up");
   });
 
   it("open 的徽章是 Requester 视角的文字，不再是「Open」（#159）", () => {

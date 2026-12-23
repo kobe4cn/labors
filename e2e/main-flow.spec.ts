@@ -217,6 +217,9 @@ const IV_APPROVE_OPERATOR_PHONE = "+642100025931";
 // #2644 两个标签页同时提交核验的专用号：现建的已核验 Worker（repo 现建，
 // 自动附 verified 记录），不复用种子 worker，避开 60 秒发码限频。
 const IV_TWO_TABS_WORKER_PHONE = "+642100026440";
+// #2665 核验页「已通过」说明的专用号：现建的已核验 Worker（repo 现建，自动
+// 附 verified 记录），不复用种子 worker，避开 60 秒发码限频。
+const IV_VERIFIED_HINT_WORKER_PHONE = "+642100026650";
 // #1610：从没发过码的临时号（不在 seed / 夹具里，也没有用例给它发码）。
 // 登录页验证码步骤的用例拿它提交错误验证码，action 回 no_challenge：不写
 // 库、不计尝试次数，用几次都不影响别的账号。
@@ -17204,6 +17207,94 @@ test.describe.serial("主链路", () => {
     await expect(requester.getByText("Show original")).toHaveCount(0);
   });
 
+  // 内容翻译（#2682，票面 Browser check）：发单方工单列表的标题按阅读
+  // 者语言显示译文，与详情页同口径。中文单的标题译文直接预置进
+  // content_translations（上游是回 503 的桩，#1359；写法同 #2476 的
+  // Worker 列表用例），requester-1 用英文界面打开列表：标题链接显示
+  // 缓存里的英文译文（桌面视口只有 PC 表格的链接可见），不显示中文
+  // 原文；详情页标题是同一条译文。切中文后列表显示原文。没有缓存译文
+  // 的中文单照常显示原文、页面正常渲染（上游 503 不进错误边界）。结束
+  // 删掉缓存、切回英文；新发的单放这里，不进前面用例的列表与统计断言。
+  test("requester 列表：标题显示缓存里的译文且与详情页一致，无缓存时照常显示原文（#2682）", async () => {
+    const page = requesterPage!;
+    const cachedJob = await publishE2eJob(
+      "requester-1",
+      "E2E 装修垃圾清运",
+      "general-repair",
+      undefined,
+      { text: "清运两袋装修垃圾。", lang: "zh-CN" },
+    );
+    const bareJob = await publishE2eJob(
+      "requester-1",
+      "E2E 阳台栏杆除锈",
+      "general-repair",
+      undefined,
+      { text: "给阳台栏杆除锈刷漆。", lang: "zh-CN" },
+    );
+    const translated = "[E2E] renovation waste removal";
+    const sourceHash = sourceHashOf({ text: "E2E 装修垃圾清运", lang: "zh-CN" });
+    await pool.query(
+      `insert into content_translations (source_hash, target_lang, translated, created_at)
+       values ($1, 'en', $2, now())
+       on conflict (source_hash, target_lang) do update set translated = excluded.translated`,
+      [sourceHash, translated],
+    );
+    try {
+      // requester-1 默认英文界面（列表标题链接：桌面视口下 PC 表格里
+      // 恰好一个，手机卡片 md:hidden 不进可访问树）。单跑（--grep 过滤）
+      // 时落在 /login 才补登录（写法同 #1595 / #1177 用例）。
+      await page.goto("/requester/jobs");
+      if (page.url().includes("/login")) {
+        await login(page, REQUESTER_PHONE, "/requester/jobs");
+      }
+      const cachedLink = page.getByRole("link", { name: translated });
+      await expect(cachedLink).toHaveCount(1);
+      await expect(cachedLink).toHaveAttribute(
+        "href",
+        `/requester/jobs/${cachedJob.id}`,
+      );
+      await expect(page.getByText("E2E 装修垃圾清运")).toHaveCount(0);
+
+      // 详情页同一标题：与列表完全相同的译文（同一 sourceHash、同一条
+      // 缓存）。
+      await page.goto(`/requester/jobs/${cachedJob.id}`);
+      await expect(
+        page.getByRole("heading", { name: translated }),
+      ).toBeVisible();
+
+      // 没有缓存译文的中文单（上游 503）：列表照常显示中文原文，页面
+      // 正常渲染（「My jobs」标题还在，没有错误边界）。
+      await page.goto("/requester/jobs");
+      const bareLink = page.getByRole("link", { name: "E2E 阳台栏杆除锈" });
+      await expect(bareLink).toHaveCount(1);
+      await expect(bareLink).toHaveAttribute(
+        "href",
+        `/requester/jobs/${bareJob.id}`,
+      );
+      await expect(
+        page.getByRole("heading", { level: 1, name: "My jobs" }),
+      ).toBeVisible();
+
+      // 切中文：列表显示中文原文，不出现英文译文。getByText 会同时命中
+      // PC 表格与隐藏手机卡片两处，按链接的可访问名限定在表格里。
+      await switchLang(page, "zh-CN", "/requester/jobs");
+      await expect(
+        page.getByRole("table").getByRole("link", { name: "E2E 装修垃圾清运" }),
+      ).toBeVisible();
+      await expect(page.getByText(translated)).toHaveCount(0);
+    } finally {
+      await pool.query(
+        `delete from content_translations where source_hash = $1 and target_lang = 'en'`,
+        [sourceHash],
+      );
+      await switchLang(page, "en", "/requester/jobs");
+    }
+    // 缓存删掉后英文界面回落中文原文（失败的译文不写缓存）。
+    await expect(
+      page.getByRole("table").getByRole("link", { name: "E2E 装修垃圾清运" }),
+    ).toBeVisible();
+  });
+
   // #839（票面 Browser check）：运营后台的只读 Job 列表与状态筛选。
   // operator-2 在上面 Tier 用例里已登录（发码 60 秒限频，整场只登录一
   // 次），直接复用会话。放最后：新发的单不进前面用例的列表与统计断
@@ -23451,12 +23542,74 @@ test.describe.serial("主链路", () => {
         .locator('input[name="selfie"]')
         .setInputFiles({ ...PLACEHOLDER_PHOTO, name: "selfie.png" });
       await zhSubmit.click();
+      // #2665：合法提交 302 回 /worker/identity?submitted=1，顶部 role=status
+      // 播报「已提交」。
+      await expect(page).toHaveURL(/\/worker\/identity\?submitted=1$/);
+      await expect(page.getByRole("status").filter({ hasText: "已提交，我们会尽快审核。" })).toHaveCount(1);
       await expect(page.getByTestId("identity-status")).toHaveText("待审核");
       await expect(zhSubmit).toHaveCount(0);
       await expect(identityForm).toHaveCount(0);
       await expect(page.getByText("新西兰驾照")).toBeVisible();
       await expect(page.locator("img")).toHaveCount(0);
       await expect(page.locator('a[href*="/photos"]')).toHaveCount(0);
+    } finally {
+      await context.close();
+    }
+  });
+
+  // #2665（身份核验 16c/16）：已通过核验的 Worker 打开 /worker/identity，
+  // 「再次提交」标题与表单之间有一句说明（中英文各一次），没有「已提交」
+  // 提示；地址带 ?submitted=1 时提交一张缺照片的表单（action 回 400），字段
+  // 错误出现、成功提示不显示。合法提交跳 ?submitted=1 并显示提示由上面
+  // #2542 用例覆盖；pending / rejected / 未提交不显示说明、?submitted=0 与空
+  // 串的 loader 结果由 app/routes/worker.identity.test.tsx 覆盖。
+  test("已通过核验：「再次提交」表单上方显示说明，400 时不显示已提交提示，zh-CN 显示中文（#2665）", async ({
+    browser,
+  }) => {
+    // repo 建 Worker 会自动附一条 verified 记录（#2518）。
+    await repo.createUser({ phone: IV_VERIFIED_HINT_WORKER_PHONE, role: "worker" });
+    const context = await browser.newContext({ baseURL: process.env.E2E_BASE_URL });
+    try {
+      const page = await context.newPage();
+      await login(page, IV_VERIFIED_HINT_WORKER_PHONE, "/worker/identity");
+      await expect(page.getByTestId("identity-status")).toHaveText("Verified");
+      const identityForm = page.locator('form[enctype="multipart/form-data"]');
+      await expect(identityForm).toHaveCount(1);
+      await expect(page.getByRole("heading", { name: "Submit again" })).toBeVisible();
+      const hint = page.getByTestId("identity-verified-resubmit-hint");
+      await expect(hint).toHaveCount(1);
+      await expect(hint).toHaveText(
+        "You're already verified. Only resubmit if you're changing your photo or your ID has expired.",
+      );
+      // 位置：紧跟「再次提交」标题、在 <Form> 之前。
+      expect(
+        await hint.evaluate((element) => ({
+          previous: element.previousElementSibling?.textContent,
+          next: element.nextElementSibling?.tagName,
+        })),
+      ).toEqual({ previous: "Submit again", next: "FORM" });
+      await expect(page.getByTestId("identity-submitted")).toHaveCount(0);
+
+      // ?submitted=1 下提交缺照片的表单：400 有字段错误，成功提示不显示。
+      await page.goto("/worker/identity?submitted=1");
+      await expect(
+        page.getByRole("status").filter({ hasText: "Submitted. We'll review it soon." }),
+      ).toHaveCount(1);
+      await page.getByLabel("Document type").selectOption("passport");
+      await page.getByLabel("ID expiry date").fill(`${new Date().getFullYear() + 3}-06-30`);
+      await identityForm.evaluate((form: HTMLFormElement) => {
+        form.noValidate = true;
+      });
+      await page.getByRole("button", { name: "Submit for review" }).click();
+      await expect(page.getByText("Add a photo of your ID.")).toBeVisible();
+      await expect(page.getByTestId("identity-status")).toHaveText("Verified");
+      await expect(page.getByTestId("identity-submitted")).toHaveCount(0);
+
+      await switchLang(page, "zh-CN", "/worker/identity");
+      await expect(page.getByTestId("identity-status")).toHaveText("已通过");
+      await expect(page.getByRole("heading", { name: "重新提交" })).toBeVisible();
+      await expect(hint).toHaveCount(1);
+      await expect(hint).toHaveText("你已通过核验。只有更换头像或证件到期时才需要重新提交。");
     } finally {
       await context.close();
     }

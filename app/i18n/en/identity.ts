@@ -50,6 +50,9 @@ export default {
   "identity.form.submit": "Submit for review",
   "identity.form.submitting": "Submitting…",
   "identity.form.submitted": "Submitted. We'll review it soon.",
+  // 已通过时的重新提交说明（#2665，ADR 0021）
+  "identity.form.verifiedResubmitHint":
+    "You're already verified. Only resubmit if you're changing your photo or your ID has expired.",
   "identity.form.error.idPhotoMissing": "Add a photo of your ID.",
   "identity.form.error.selfieMissing": "Add a selfie.",
   "identity.form.error.photoTooLarge": "The photo is too large (max 10 MB).",
