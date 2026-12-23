@@ -397,6 +397,7 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
     expected: AssignmentPrecondition,
     jobTo: "open" | "expired" | "cancelled",
     entries: NewLedgerEntry[],
+    jobPatch?: { reopenedAt?: Date },
   ): Promise<Assignment | undefined> {
     // Assignment 与 Job 两个前置条件都在同步段查完再改（中间不能
     // await，同 transitionAssignment 的约定）：并发的第二次调用会看到
@@ -437,7 +438,14 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
     const previousJob = job;
     const stored = copyAssignment(next);
     this.assignments[index] = stored;
-    this.jobs.set(next.jobId, { ...copyJob(job), status: jobTo });
+    // jobPatch（#2658）：重新放出的转移把 reopenedAt 随状态一起写。
+    this.jobs.set(next.jobId, {
+      ...copyJob(job),
+      status: jobTo,
+      ...(jobPatch?.reopenedAt === undefined
+        ? {}
+        : { reopenedAt: jobPatch.reopenedAt }),
+    });
     const appended: LedgerEntry[] = [];
     try {
       for (const entry of entries) {
