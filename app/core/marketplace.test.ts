@@ -5617,6 +5617,105 @@ describe("reopenAfterNoShow：No-show 后重新放出（#2658）", () => {
     expect(freshJudged).toMatchObject({ status: "withdrawn" });
     expect(freshJudged?.noShowAt).toBeUndefined();
   });
+
+  // #2660 验收（#2678 的提示）：重新放出是可重复的流程——A2 也被判
+  // No-show 后第二次放出照常成功。窗口拉长到 16:00 结束（门槛 = 14:30），
+  // 留出两次放出的时间。
+  it("A2 再 No-show 后第二次放出：reopenedAt 更新到第二次时刻、账本不变，A1 / A2 两行都原样保留", async () => {
+    const { marketplace, clock, repo } = await setup();
+    await grantPlumberCredential(repo);
+    // 窗口 08:00–16:00：A1 的截止 = start + 宽限 30 = 08:30，09:00 判定；
+    // 第一次放出的门槛 = 16:00 − 30 − 60 = 14:30，10:00 放出。
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+      timeWindow: {
+        start: new Date("2026-12-09T08:00:00.000Z"),
+        end: new Date("2026-12-09T16:00:00.000Z"),
+      },
+    });
+    const first = await marketplace.grab("w1", job.id);
+    const judgedAt = new Date("2026-12-09T09:00:00.000Z");
+    clock.set(judgedAt);
+    await noShowRule({ repo, notifier: new FakeNotifier() })(clock.now());
+    expect((await marketplace.getAssignment(first.id))?.status).toBe(
+      "withdrawn",
+    );
+
+    // 第一次放出（10:00）→ w2 再 Grab → A2 也被判 No-show（重新放出
+    // 后的截止 = grabbedAt + 60 + 宽限 = 11:30，判定时刻取它）。
+    clock.set(new Date("2026-12-09T10:00:00.000Z"));
+    await marketplace.reopenAfterNoShow("r1", job.id);
+    const firstReopenedAt = (await marketplace.getJob(job.id))?.reopenedAt;
+    expect(firstReopenedAt?.getTime()).toBe(clock.now().getTime());
+    await grantPlumberCredential(repo, "w2");
+    const second = await marketplace.grab("w2", job.id);
+    const secondJudgedAt = new Date("2026-12-09T11:30:00.000Z");
+    clock.set(secondJudgedAt);
+    await noShowRule({ repo, notifier: new FakeNotifier() })(clock.now());
+    expect((await marketplace.getAssignment(second.id))?.status).toBe(
+      "withdrawn",
+    );
+
+    // 第二次放出（12:00，仍在 14:30 门槛内）：reopenedAt 更新到第二次
+    // 时刻，账本两轮放出前后一笔没写；A1 / A2 两行 noShowAt 各自保留。
+    const ledgerBefore = await marketplace.getLedger();
+    clock.set(new Date("2026-12-09T12:00:00.000Z"));
+    const reopened = await marketplace.reopenAfterNoShow("r1", job.id);
+
+    expect(reopened.status).toBe("open");
+    expect(reopened.reopenedAt?.getTime()).toBe(clock.now().getTime());
+    expect(reopened.reopenedAt).not.toEqual(firstReopenedAt);
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+    const firstAfter = await marketplace.getAssignment(first.id);
+    expect(firstAfter).toMatchObject({ status: "withdrawn", noShowAt: judgedAt });
+    expect(firstAfter?.abandonedAt).toBeUndefined();
+    const secondAfter = await marketplace.getAssignment(second.id);
+    expect(secondAfter).toMatchObject({
+      status: "withdrawn",
+      noShowAt: secondJudgedAt,
+    });
+    expect(secondAfter?.abandonedAt).toBeUndefined();
+  });
+
+  // #2678 的提示：重新放出 + 被别人再 Grab 之后，命令手里的 A1 快照
+  // 全部前置吻合（Job 又是 grabbed、A1 仍 withdrawn + noShowAt）——
+  // 这种并发窗口由 #2657 的仓储条件挡下（同一 Job 上有 seq 更大且未
+  // 放弃的行就拒绝写），报 concurrent state change，不会把 A2 盖掉。
+  it("重新放出再 Grab 后拿 A1 旧快照调用：被 #2657 的仓储条件挡下，报 concurrent state change、不改任何东西", async () => {
+    const { marketplace, clock, repo, job, assignment, judgedAt } =
+      await noShowJudgedPlumbingJob();
+    clock.set(new Date("2026-12-09T10:30:00.000Z"));
+    await marketplace.reopenAfterNoShow("r1", job.id);
+    await grantPlumberCredential(repo, "w2");
+    const second = await marketplace.grab("w2", job.id);
+    const ledgerBefore = await marketplace.getLedger();
+    const reopenedAt = (await marketplace.getJob(job.id))?.reopenedAt;
+
+    // 命令手里的 Assignment 快照还是再 Grab 之前的：只有 A1 一行
+    //（存储里已有 A2；模拟读快照发生在再 Grab 之前的并发窗口）。
+    const realListAssignments = repo.listAssignments.bind(repo);
+    vi.spyOn(repo, "listAssignments").mockImplementationOnce(async () =>
+      (await realListAssignments()).filter((a) => a.id !== second.id),
+    );
+
+    await expect(marketplace.reopenAfterNoShow("r1", job.id)).rejects.toThrow(
+      /concurrent state change/,
+    );
+
+    // 什么都不改：Job 仍 grabbed、reopenedAt 停在第一次，A2 仍 grabbed、
+    // A1 的 noShowAt 原样，账本一笔没写。
+    const jobAfter = await marketplace.getJob(job.id);
+    expect(jobAfter?.status).toBe("grabbed");
+    expect(jobAfter?.reopenedAt).toEqual(reopenedAt);
+    const secondAfter = await marketplace.getAssignment(second.id);
+    expect(secondAfter).toMatchObject({ status: "grabbed" });
+    expect(secondAfter?.abandonedAt).toBeUndefined();
+    const firstAfter = await marketplace.getAssignment(assignment.id);
+    expect(firstAfter).toMatchObject({ status: "withdrawn", noShowAt: judgedAt });
+    expect(firstAfter?.abandonedAt).toBeUndefined();
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+  });
 });
 
 describe("Abandonment（#631）", () => {

@@ -24,6 +24,10 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.status.open": "等待接单",
   "requester.status.grabbed": "已有工人接单",
   "requester.status.withdrawn": "工人已退出",
+  // 已判 No-show 的 grabbed 单的详情页状态签（#2660）：No-show 照
+  // GLOSSARY 保留英文（同 requester.jobDetail.noShow.title），括注
+  // 「未到场」。
+  "requester.status.noShow": "No-show（未到场）",
   // 发布工单页（#168）
   "requester.postJob.metaTitle": "发布工单 · Worko",
   "requester.postJob.title": "发布工单",
@@ -348,12 +352,15 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // noShowAutoCancelAt）；真到期由调度进程取消（#2553）。No-show 照
   // GLOSSARY 保留英文（同 worker.assignment.noShow.title）。退款金额两行
   // 照 ADR 0004 分开展示，refundNote 写明取消即全退。
-  "requester.jobDetail.noShow.title": "工人已判定 No-show（未到场）",
+  "requester.jobDetail.noShow.title": "工人已被判定 No-show（未到场）",
   "requester.jobDetail.noShow.markedAt": "判定时间",
   "requester.jobDetail.noShow.autoCancelAt": "自动取消时限",
   "requester.jobDetail.noShow.refundNote":
     "取消后，工单价格与平台服务费将全额退还。",
   "requester.jobDetail.noShow.cancelAndRefund": "取消并全额退款",
+  // 重新放出（#2660）：门槛满足时才显示的次要按钮；放出后 Job 回
+  // open，其他 Worker 可以再抢单。
+  "requester.jobDetail.noShow.reopen": "重新放出",
   // 发布时金额卡（#695 拆 4d-4）：Grab 前取消的单显示发布那一刻的价格。
   "requester.jobDetail.originalAmounts.title": "发布时金额",
   // 取消后的退款金额区标题。

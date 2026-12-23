@@ -347,6 +347,21 @@ export interface Commands {
    */
   cancelJob(jobId: string, opts?: OnBehalfOfOpts): Promise<Job>;
   /**
+   * Requester 把已判 No-show、还停在 grabbed 的 Job 重新放出（#2660，
+   * ADR 0022）：Job 回 open 并写 reopenedAt，No-show 行与账本都原样
+   * 保留；门槛（Time Window 剩余 ≥ 宽限 + 60 分钟路程）由 core 判，
+   * 不满足时拒绝。重新放出不动钱，Organization 名义同 cancelJob——
+   * 任何 Member 都可以，不要求付款权限；onBehalfOf 时以 Organization
+   * 名义。角色限 requester（同 cancelJob）。
+   */
+  reopenAfterNoShow(jobId: string, opts?: OnBehalfOfOpts): Promise<Job>;
+  /**
+   * reopenAfterNoShow 的门槛查询（#2660）：此刻能重新放出返回 true，
+   * 其余（别人的单、状态不对、当前 Assignment 不是已判 No-show 的行、
+   * 剩余时间不够）都返回 false。onBehalfOf 同 reopenAfterNoShow。
+   */
+  canReopenAfterNoShow(jobId: string, opts?: OnBehalfOfOpts): Promise<boolean>;
+  /**
    * Requester 隐藏自己支付失败的单（#1413）：只从列表里消失，详情页
    * 与付款记录保留；onBehalfOf 时以 Organization 名义（同上，须为
    * Member）。角色限 requester（同 cancelJob）。
@@ -1679,6 +1694,20 @@ export function commandsFor(
     async cancelJob(jobId, opts) {
       denyIfNot("requester");
       return marketplace.cancelJob(await requesterIdFor(opts), jobId);
+    },
+    async reopenAfterNoShow(jobId, opts) {
+      denyIfNot("requester");
+      return marketplace.reopenAfterNoShow(
+        await requesterIdFor(opts),
+        jobId,
+      );
+    },
+    async canReopenAfterNoShow(jobId, opts) {
+      denyIfNot("requester");
+      return marketplace.canReopenAfterNoShow(
+        await requesterIdFor(opts),
+        jobId,
+      );
     },
     async hideJob(jobId, opts) {
       denyIfNot("requester");
