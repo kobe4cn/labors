@@ -37,20 +37,27 @@ export function JobMapFrame({
       </Card>
     );
   }
-  // 高度按手机屏算（#2575）：外壳头部 + 底部 TabBar 约 6.25rem，页面里
-  // 地图上方还有切换条等约 4.25rem——地图基本占满剩下的滚动区（竖屏时
-  // 半径按钮 / 提示条在框内由视图本体排）。窄窗口兜底 min-h-80。
+  // 高度按手机屏算（#2575，#2628 按紧凑两行工具条重算）：地图框上下
+  // 要扣掉的固定高度——root 布局的语言 / 账号条（py-1.5 + min-h-11，
+  // 3.5rem，生产环境也显示，#76）、外壳头部（h-14，3.5rem）、底部
+  // TabBar（约 3.2rem）、滚动区上下内边距（py-4×2，2rem）、位置行 /
+  // 工具行两行（各 min-h-11）+ 行距（gap-1×2）约 6.1rem，共约
+  // 18.3rem，取 18.5rem——进地图视图不用滚动，缩放按钮和署名都在
+  // TabBar 上方（浏览器验收：漏扣语言条时溢出约 81px）。竖屏时半径
+  // 按钮 / 提示条在框内由视图本体排。窄窗口兜底 min-h-80。
   return (
     <div
       data-testid="job-map"
-      className="relative h-[calc(100dvh-10.5rem)] min-h-80 overflow-hidden rounded-card border border-border bg-muted"
+      className="relative isolate h-[calc(100dvh-18.5rem)] min-h-80 overflow-hidden rounded-card border border-border bg-muted"
     >
       {children}
-      {/* z-[1000]：压在 Leaflet 图层（pane 最高约 z-index 700）之上。
-          署名链接（CC BY 4.0）是可点的 <a>（#2599 review：触控区只有
-          文字本身约 16px 太小）——链接用 inline-flex + min-h-11 撑到 44px
-          高（py-2 配 text-xs 只有 32px，#2614 代理验收量过），段落自身
-          只留左内边距，整体仍贴右下角。 */}
+      {/* isolate（#2628）：框住整个层叠上下文，Leaflet 图层（pane 最高
+          约 z-index 700）与下面的署名层（z-[1000]）都出不了这个框，
+          不会盖住吸顶工具行（z-[1100]）。
+          z-[1000]：压在 Leaflet 图层之上。署名链接（CC BY 4.0）是可点的
+          <a>（#2599 review：触控区只有文字本身约 16px 太小）——链接用
+          inline-flex + min-h-11 撑到 44px 高（py-2 配 text-xs 只有 32px，
+          #2614 代理验收量过），段落自身只留左内边距，整体仍贴右下角。 */}
       <p
         data-testid="job-map-attribution"
         className="absolute right-0 bottom-0 z-[1000] rounded-tl-md bg-card/90 pl-2 text-xs text-muted-foreground"
