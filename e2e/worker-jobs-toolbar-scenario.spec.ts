@@ -16,10 +16,11 @@
 //    两机型同值——说明句 en 折两行、zh 一行，其余部分同高）逐机型逐
 //    语言对比。
 //
-//    实测结果：改后首卡顶边 226px（en / zh、两机型同值），en 上移 122px
-//    达标；zh-CN 上移 102px，达不到票面 120px（44px 触控区下限的两行 +
-//    gap 数学上限 112px）。按票面 Watch out 不改目标：实测数值与截图交
-//    #2621 由人决定，本文件对 zh 锁实测下限（SHORTFALL_FLOOR）防回退。
+//    实测结果：改后首卡顶边 226px（en / zh、两机型同值），en 上移 122px；
+//    zh-CN 上移 102px，达不到最初按 en 布局估的 120px（44px 触控区下限的
+//    两行 + gap 数学上限 112px）。#2629 已拍板（接受实测值，不再压布局）：
+//    en 目标 120px、zh 目标 100px，另加与语言无关的绝对断言「改后首卡
+//    顶边 ≤ 230px」防布局回退。
 //
 // 改前基线的量法（docs/baselines/README.md）：开发服务 + 演示数据
 // （列表 3 张开放单）、水合完成（「使用当前位置」按钮可见）后量第一个
@@ -71,18 +72,19 @@ const LANGS: readonly Lang[] = ["en", "zh-CN"];
 // 列表视图第一个卡片 li 的 boundingBox().y。两机型同值：en 348（说明句
 // 折两行）、zh-CN 328（一行）。
 const BASELINE_FIRST_CARD_Y: Record<Lang, number> = { en: 348, "zh-CN": 328 };
-/** 票面验收 1 的目标：首卡顶边比改之前上移至少 120 CSS px。 */
+/** 验收 1 的 en 目标（#2629 拍板维持票面值）：首卡顶边比改前上移至少 120 CSS px（实测 122px）。 */
 const TARGET_SHIFT = 120;
-// zh-CN 实测只上移 102px（改后首卡顶边 226px，en 与 zh 同值）：外壳
-// 128px（语言条 56 + 顶栏 56 + 滚动区上内边距 16）+ 位置行 44 + gap 4 +
-// 工具行 46 + gap 4。工具行 46 是分段切换 nav 的行盒下降部（nav 里的
-// inline-flex 子元素贴基线排，块级父元素多出 2px，纯渲染细节，压平也只
-// 救回 2px）；两行控件已在 44px 触控区下限（#2628），就算把两行与 gap
-// 全贴死，数学上限也只有 112px（328 − 128 − 44 − 44），票面 120px 达
-// 不到。按票面 Watch out：不改目标、不绕开，实测数值与截图已交 #2621
-// 由人决定（接受实测值 / 再压布局 / 维持 120 重设计）。这里先锁实测
-// 下限（留 2px 渲染余量）防布局回退；目标是否调整由人定，定了再改这条。
-const SHORTFALL_FLOOR: Partial<Record<Lang, number>> = { "zh-CN": 100 };
+// zh 目标 100px（#2629 拍板，实测 102px）：两行控件已压在 44px 触控区
+// 下限（#2628），改后首卡顶边 226px 与语言、机型无关（外壳 128px + 位置
+// 行 44 + gap 4 + 工具行 46 + gap 4），zh 基线比 en 低 20px 只是改前说明
+// 句折行差、改版后消失——当初的 120px 是按 en 布局估的，zh 就算两行与
+// gap 全贴死数学上限也只有 112px（328 − 128 − 44 − 44）。拍板接受实测
+// 值、不再压布局（工具行多出的 2px 是分段切换 nav 的行盒下降部，压平也
+// 只救回 2px）。
+const TARGET_SHIFT_ZH = 100;
+// 与语言无关的绝对断言（#2629 拍板）：改后首卡顶边 ≤ 230px（实测 226px），
+// 用来防布局回退。
+const AFTER_FIRST_CARD_Y_MAX = 230;
 
 // 演示数据对齐基线：3 张开放单（基线环境是种子演示数据的 3 张单）。
 const JOB_COUNT = 3;
@@ -288,6 +290,7 @@ for (const device of DEVICES) {
         const afterY = box!.y;
         const before = BASELINE_FIRST_CARD_Y[lang];
         const shift = before - afterY;
+        const target = lang === "zh-CN" ? TARGET_SHIFT_ZH : TARGET_SHIFT;
         measurements.push({
           device: device.key,
           lang,
@@ -296,23 +299,20 @@ for (const device of DEVICES) {
           before,
           after: afterY,
           shift,
-          target: TARGET_SHIFT,
-          targetMet: shift >= TARGET_SHIFT,
+          target,
+          targetMet: shift >= target,
         });
-        // 票面验收 1：en 实测 122 达标，按票面目标断言；zh-CN 实测 102
-        // 达不到 120（SHORTFALL_FLOOR 注释），锁实测下限防回退，达标与否
-        // 等 #2621 的人决定。
-        if (shift < TARGET_SHIFT) {
-          testInfo.annotations.push({
-            type: "known-shortfall",
-            description: `实测上移 ${shift}px，低于票面目标 ${TARGET_SHIFT}px（已交 #2621 由人决定）；断言锁实测下限 ${SHORTFALL_FLOOR[lang]}px 防回退`,
-          });
-        }
-        const floor = SHORTFALL_FLOOR[lang] ?? TARGET_SHIFT;
+        // #2629 拍板：en ≥ 120px、zh ≥ 100px（TARGET_SHIFT /
+        // TARGET_SHIFT_ZH），另加与语言无关的绝对断言「改后首卡顶边
+        // ≤ 230px」防布局回退。
         expect(
           shift,
-          `首卡顶边应比改前基线（${before}px）上移至少 ${floor}px`,
-        ).toBeGreaterThanOrEqual(floor);
+          `首卡顶边应比改前基线（${before}px）上移至少 ${target}px（#2629 拍板）`,
+        ).toBeGreaterThanOrEqual(target);
+        expect(
+          afterY,
+          `改后首卡顶边应 ≤ ${AFTER_FIRST_CARD_Y_MAX}px（#2629 拍板）`,
+        ).toBeLessThanOrEqual(AFTER_FIRST_CARD_Y_MAX);
 
         // 列表截图（整页；fullPageScreenshot 截完恢复视口）。
         const listName = `worker-jobs-toolbar-${device.key}-${lang}-list.png`;
