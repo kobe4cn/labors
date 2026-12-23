@@ -2506,13 +2506,23 @@ export class PostgresRepository implements Repository {
    * 传（#631 拆 4/4）：库里这条已放弃（abandoned_at 非 NULL）时不许再
    * 触发 Job 转移——旧快照的常规前置全吻合也挡不住已被别人重新 Grab
    * 的 Job；条件看库里的旧行而不是 next，Abandonment 本身不受影响。
+   * 同一 Job 上 seq 更大且未放弃的行存在时同样拒绝（#2657，口径同
+   * listUnresolvedNoShows 的 NOT EXISTS）：No-show 的旧行仍是
+   * withdrawn、Job 又回到 grabbed，旧快照的常规前置会全部吻合，
+   * 没有「有更新的 Assignment」这条就会把被再 Grab 的整单取消。
    */
   private async updateAssignmentWhere(
-    db: Pick<Db, "update">,
+    db: Pick<Db, "update" | "select">,
     next: Assignment,
     expected: AssignmentPrecondition,
     opts?: { requireNotAbandoned?: boolean },
   ) {
+    // #2657：notExists 只生成拼进外层 UPDATE 的相关子查询，不单独执行，
+    // 与 Job / Assignment 的更新天然同语句同快照；子查询里引用外层的
+    // job_id 与 seq，更新哪一行就核对哪一行所在的 Job。
+    const newer = opts?.requireNotAbandoned
+      ? alias(schema.assignments, "newer_live_assignment")
+      : undefined;
     return db
       .update(schema.assignments)
       .set({
@@ -2581,6 +2591,21 @@ export class PostgresRepository implements Repository {
           opts?.requireNotAbandoned
             ? isNull(schema.assignments.abandonedAt)
             : undefined,
+          // #2657：同一 Job 上有 seq 更大且未放弃的 Assignment 时不许写
+          newer === undefined
+            ? undefined
+            : notExists(
+                db
+                  .select({ one: sql`1` })
+                  .from(newer)
+                  .where(
+                    and(
+                      eq(newer.jobId, schema.assignments.jobId),
+                      gt(newer.seq, schema.assignments.seq),
+                      isNull(newer.abandonedAt),
+                    ),
+                  ),
+              ),
         ),
       )
       .returning();
