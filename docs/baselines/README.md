@@ -1,7 +1,7 @@
 # 基线截图
 
-改版前留档用的整页截图，按「票号-阶段-机型-语言」命名。截图是临时产物，
-只为对比布局用：后续子票改完可以直接删掉整个目录（不进长期维护）。
+改版前后留档用的整页截图，按「票号-阶段-机型-语言」命名。截图是临时产物，
+只为对比布局用：对比完结后可以直接删掉整个目录（不进长期维护）。
 
 ## 2621-before-*.png（#2621 拆 1/4，#2626）
 
@@ -15,8 +15,34 @@
   iPhone 15 / Pixel 8 都是 en 348px、zh-CN 328px；说明句顶端 128px。
   数值与分析发在 [#2621 的留言](https://github.com/kobe4cn/labors/issues/2621#issuecomment-7975027101)。
 
-截图怎么拍（复现用，脚本是一次性的、不入库）：dev server + demo 数据，
-原生表单 POST 登录 worker、POST /lang 切语言，等
+## 2621-after-*.png（#2621 拆 4/4，#2629）
+
+两行工具条改版后（#2626 位置行 + #2627 工具行 + #2628 两行布局 / 吸顶）
+同一口径的对比：`e2e/worker-jobs-toolbar-scenario.spec.ts` 在生产构建 +
+e2e 数据（worker-1、3 张开放单）上拍的整页截图，列表 / 地图各一张，
+文件名 `2621-after-<机型>-<语言>-<list|map>.png`。首卡顶边（第一张卡片
+li 的 `boundingBox().y`，水合完成后等 500ms，量法与 before 一致）：
+
+| 机型 | 语言 | 改前 | 改后 | 上移 | 票面 120px |
+|---|---|---|---|---|---|
+| iPhone 15（DPR 3） | en | 348 | 226 | **122px** | ✓ |
+| iPhone 15（DPR 3） | zh-CN | 328 | 226 | **102px** | ✗ 差 18px |
+| Pixel 8（DPR 2.625） | en | 348 | 226 | **122px** | ✓ |
+| Pixel 8（DPR 2.625） | zh-CN | 328 | 226 | **102px** | ✗ 差 18px |
+
+改后首卡顶边 226px 与语言、机型无关：外壳 128px（语言条 56 + 顶栏 56 +
+滚动区上内边距 16）+ 位置行 44 + gap 4 + 工具行 46 + gap 4（工具行多出
+的 2px 是分段切换 nav 的行盒下降部，纯渲染细节）。改前的 en / zh 差
+20px 来自说明句折行，改版把说明句收进 sr-only 后消失——zh 基线本来
+就比 en 低 20px，可省的空间天生少 20px；控件已压在 44px 触控区下限
+（#2628），就算两行与 gap 全贴死，数学上限也只有 112px。zh-CN 达不到
+票面 120px 的实测数值已按票面 Watch out 交 #2621 由人决定。截图按
+e2e 的量法自动产出（run.ts：生产构建 + 真实服务 + playwright，瓦片
+拦截回 1×1 PNG，不访问外网），复现命令：
+`npm run e2e e2e/worker-jobs-toolbar-scenario.spec.ts`。
+
+截图怎么拍（before 的复现用，脚本是一次性的、不入库）：dev server +
+demo 数据，原生表单 POST 登录 worker、POST /lang 切语言，等
 `[data-testid="use-current-location"]` 可见（按钮只在挂载后渲染）再等
 500ms 布局稳定，量第一个 `ul > li` 的 `boundingBox().y`，`page.screenshot`
 整页。
