@@ -164,6 +164,17 @@ describe("markerHtml：多类标注", () => {
     );
     expect(dotColors).toEqual(["#2563eb", "#9333ea", UNKNOWN_COLOR]);
   });
+
+  it("5 个大类 + 1 个 null Category：恰好 6 个色点，不用负外边距叠放（色点互不遮挡）", () => {
+    const rows = [
+      ...CATEGORY_GROUPS.map((group) => row(group.categoryIds[0])),
+      row(null),
+    ];
+    const marker = htmlEn(rows);
+    expect(marker.group).toBe("mixed");
+    expect([...marker.html.matchAll(/class="jm-dot/g)]).toHaveLength(6);
+    expect(marker.html).not.toContain("-ml-");
+  });
 });
 
 describe("markerHtml：未知 / null Category", () => {

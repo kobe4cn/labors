@@ -230,12 +230,12 @@ function mixedInner(count: number, present: Array<GroupKey | "unknown">): string
     .map((key) => {
       const def = key === "unknown" ? undefined : GROUP_BY_KEY.get(key);
       const color = def === undefined ? UNKNOWN_COLOR : def.color;
-      // 负外边距让色点依次叠放（全 5 类 + unknown 也在 44px 内），白环
-      // 分开相邻色点。
-      return `<span class="jm-dot -ml-1 h-2.5 w-2.5 rounded-full ring-2 ring-card first:ml-0" style="background:${color}"></span>`;
+      // 色点并排不叠放（父容器 gap-px），颜色是这里唯一的区分手段，不能
+      // 互相遮挡；6px 宽，全 5 类 + unknown 共 6×6+5=41px，放得进 44px。
+      return `<span class="jm-dot h-1.5 w-1.5 rounded-full ring-1 ring-card" style="background:${color}"></span>`;
     })
     .join("");
-  return `<span class="jm-count absolute left-0.5 top-0.5 flex h-9 w-9 items-center justify-center rounded-full border border-border bg-card text-sm font-semibold tabular-nums text-foreground">${count}</span><span class="absolute inset-x-0 bottom-0 flex h-2.5 items-center justify-center">${dots}</span>`;
+  return `<span class="jm-count absolute left-0.5 top-0.5 flex h-9 w-9 items-center justify-center rounded-full border border-border bg-card text-sm font-semibold tabular-nums text-foreground">${count}</span><span class="absolute inset-x-0 bottom-0 flex h-2.5 items-center justify-center gap-px">${dots}</span>`;
 }
 
 /** 标注根元素：role="img" + aria-label + data-category-group（e2e 用）。 */
