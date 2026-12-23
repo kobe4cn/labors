@@ -359,7 +359,8 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "取消后，工单价格与平台服务费将全额退还。",
   "requester.jobDetail.noShow.cancelAndRefund": "取消并全额退款",
   // 取消后的说明（#2684）：Job 已取消（手动或自动取消）时卡片只剩这句。
-  "requester.jobDetail.noShow.cancelledNote": "本单已取消并全额退款。",
+  // 用「将」：退款走 Stripe 异步到账，下方退款卡同时显示「退款处理中」。
+  "requester.jobDetail.noShow.cancelledNote": "本单已取消，工单价格与平台服务费将全额退还。",
   // 重新放出（#2660）：门槛满足时才显示的次要按钮；放出后 Job 回
   // open，其他 Worker 可以再抢单。
   "requester.jobDetail.noShow.reopen": "重新放出",

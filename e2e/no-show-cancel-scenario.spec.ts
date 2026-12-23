@@ -131,14 +131,14 @@ test("已判 No-show 的 Job：详情页 No-show 卡片 → 取消并全额退�
   await dialog.getByRole("button", { name: "Cancel job" }).click();
 
   // 3. 取消成功：徽章 Cancelled，取消入口消失。No-show 卡片保留（#2684）：
-  //    只剩标题、判定时间与「本单已取消并全额退款」，时限、金额和按钮
+  //    只剩标题、判定时间与「本单已取消，将全额退还」，时限、金额和按钮
   //    （取消并全额退款、重新放出）都不出现。
   await expect(statusBadge(page, "Cancelled")).toBeVisible();
   await expect(refundButton).toHaveCount(0);
   await expectCancelledNoShowCard(page, {
     title: "Worker marked as No-show",
     markedAt: "Marked at",
-    note: "This job has been cancelled and refunded in full.",
+    note: "This job has been cancelled. The job price and Service Fee will be refunded in full.",
     momentPattern: MOMENT_PATTERN,
   });
   await expect(
@@ -217,7 +217,7 @@ test("已判 No-show 的 Job：详情页 No-show 卡片 → 取消并全额退�
       texts: {
         title: "Worker marked as No-show",
         markedAt: "Marked at",
-        note: "This job has been cancelled and refunded in full.",
+        note: "This job has been cancelled. The job price and Service Fee will be refunded in full.",
         momentPattern: MOMENT_PATTERN,
       },
     },
@@ -226,7 +226,7 @@ test("已判 No-show 的 Job：详情页 No-show 卡片 → 取消并全额退�
       texts: {
         title: "工人已被判定 No-show（未到场）",
         markedAt: "判定时间",
-        note: "本单已取消并全额退款。",
+        note: "本单已取消，工单价格与平台服务费将全额退还。",
         momentPattern: /20\d\d年\d{1,2}月\d{1,2}日 \d{2}:\d{2}/,
       },
     },

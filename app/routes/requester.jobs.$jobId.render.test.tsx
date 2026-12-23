@@ -82,7 +82,7 @@ const DETAIL_BASE = {
   } | null,
   // #2684 loader 新增：Job 已取消且当前 Assignment 是已判 No-show 的
   // withdrawn 记录时下发判定时间（只下发展示文字，不带工人身份），
-  // 卡片只剩标题、判定时间与「本单已取消并全额退款」。
+  // 卡片只剩标题、判定时间与「本单已取消，将全额退还」。
   noShowCancelledAtText: null as string | null,
   cancelCheckedIn: false,
   cancelCallOutFeeCents: null as number | null,
@@ -4705,7 +4705,7 @@ describe("/requester/jobs/:jobId 渲染：No-show 卡片（#2603）", () => {
     const card = noShowCard(html, "Worker marked as No-show");
     expect(dlRows(card)).toEqual([["Marked at", "11 Jan 2027, 8:30 am"]]);
     expect(textsOf(card, "p")).toContain(
-      "This job has been cancelled and refunded in full.",
+      "This job has been cancelled. The job price and Service Fee will be refunded in full.",
     );
     // 按钮、时限与两行金额都不出现：cancelled 状态没有可执行的操作。
     expect(buttonTagsByName(html, "Cancel and refund in full")).toEqual([]);
@@ -4720,7 +4720,7 @@ describe("/requester/jobs/:jobId 渲染：No-show 卡片（#2603）", () => {
     expect(imgSrcsByName(html, "Worker profile photo")).toEqual([]);
   });
 
-  it("已取消的 No-show 单（zh-CN）：标题、判定时间与「本单已取消并全额退款。」", () => {
+  it("已取消的 No-show 单（zh-CN）：标题、判定时间与「本单已取消，工单价格与平台服务费将全额退还。」", () => {
     const html = renderDetail(
       {
         ...DETAIL,
@@ -4733,7 +4733,7 @@ describe("/requester/jobs/:jobId 渲染：No-show 卡片（#2603）", () => {
     expect(html).toContain("Garden tidy-up");
     const card = noShowCard(html, "工人已被判定 No-show（未到场）");
     expect(dlRows(card)).toEqual([["判定时间", "2027/1/11 08:30"]]);
-    expect(textsOf(card, "p")).toContain("本单已取消并全额退款。");
+    expect(textsOf(card, "p")).toContain("本单已取消，工单价格与平台服务费将全额退还。");
     expect(buttonTagsByName(html, "取消并全额退款")).toEqual([]);
     expect(buttonTagsByName(html, "重新放出")).toEqual([]);
   });
@@ -4746,7 +4746,7 @@ describe("/requester/jobs/:jobId 渲染：No-show 卡片（#2603）", () => {
     expect(textsOf(html, "h2")).not.toContain("Worker marked as No-show");
     expect(buttonTagsByName(html, "Cancel and refund in full")).toEqual([]);
     expect(dlRows(html)).toEqual([]);
-    expect(html).not.toContain("cancelled and refunded in full");
+    expect(html).not.toContain("will be refunded in full");
   });
 });
 

@@ -675,7 +675,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // No-show 取消后的说明（#2684）：Job 已取消（手动取消与 #2553 的自动
   // 取消落库后都是 cancelled，ADR 0022：价格与 Service Fee 全额退款）
   // 且当前 Assignment 就是那条已判 No-show 的 withdrawn 记录时，卡片
-  // 继续显示标题与判定时间，再加一句「本单已取消并全额退款」。重新放出
+  // 继续显示标题与判定时间，再加一句「本单已取消，将全额退还」。重新放出
   // 后 Job 回 open，那条记录在被新 Grab 取代之前仍是「当前 Assignment」，
   // 所以条件必须限定 cancelled（#2660：放出后卡片消失）。只下发拼好的
   // 展示文字，不下发 workerId、名字、手机号。
@@ -1042,7 +1042,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     noShow,
     // No-show 取消后的说明（#2684）：Job 已取消且当前 Assignment 是已判
     // No-show 的 withdrawn 记录时下发判定时间，卡片只剩标题、判定时间
-    // 与「本单已取消并全额退款」；null 时这块不渲染。
+    // 与「本单已取消，将全额退还」；null 时这块不渲染。
     noShowCancelledAtText,
     // 重新放出（#2660）：门槛满足（canReopenAfterNoShow）时 No-show
     // 卡片里才有「重新放出」按钮；false 时按钮不渲染，强行 POST 由
@@ -2937,7 +2937,7 @@ export default function RequesterJobDetailPage() {
           行，ADR 0004）。按钮打开 #2602 已接好的取消确认框；底部通用
           「取消 Job」按钮保留（cancelNoShow 时确认框本身就是全退正文）。
           Job 已取消（手动取消与自动取消，ADR 0022 落库结果相同）后卡片
-          仍在，只剩标题、判定时间与「本单已取消并全额退款」一句，时限、
+          仍在，只剩标题、判定时间与「本单已取消，将全额退还」一句，时限、
           金额和按钮都不出现；重新放出后 Job 回 open，卡片消失（#2660）。 */}
       {(noShow !== null || noShowCancelledAtText !== null) && (
         <Card>
