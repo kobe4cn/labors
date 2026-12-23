@@ -9619,6 +9619,9 @@ test.describe.serial("主链路", () => {
       exact: true,
     });
     await expect(checkInButton).toBeEnabled();
+    // 动文件控件前等 hydrate 翻面（写法同 #1403 用例）：翻面前在原生 input
+    // 上设的文件会在重建后丢掉，提交时缺照片得 400 而不是 409。
+    await expect(page.getByText("Take photo", { exact: true })).toBeVisible();
     await page.locator('input[name="photo"]').setInputFiles(PLACEHOLDER_JPEG_PHOTO);
     const rejected = page.waitForResponse(
       (response) =>
@@ -9646,6 +9649,8 @@ test.describe.serial("主链路", () => {
       exact: true,
     });
     await expect(checkInButtonZh).toBeEnabled();
+    // 切语言后是整页加载，同样先等 hydrate 翻面再设文件。
+    await expect(page.getByText("拍照", { exact: true })).toBeVisible();
     await page.locator('input[name="photo"]').setInputFiles(PLACEHOLDER_JPEG_PHOTO);
     const rejectedZh = page.waitForResponse(
       (response) =>
