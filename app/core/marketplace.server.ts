@@ -29,7 +29,7 @@
 // 规则排在 Job 过期规则之前，兜底对齐网关与本地状态；#863：#862 的退款
 // 派发规则注入 dueRules，排在 Job 过期规则之后，同一轮里过期产生的退款
 // 分录当轮原路退回 PaymentIntent；#2000：#1953 的自动抢单规则
-// （autoGrabRule）也注入 dueRules，排在十四条规则的最后——同一轮里对账、
+// （autoGrabRule）也注入 dueRules，排在十五条规则的最后——同一轮里对账、
 // 过期、推送先跑完，已过期 / 已被抢的 Job 不会再自动抢，手动时段
 // （manualGrabMinutes）内也不抢。#1956：Reliability 掉到门槛以下的暂停
 // 通知规则（autoGrabPauseRule）排在自动抢单之前，同一轮里先把暂停通知
@@ -63,6 +63,7 @@ import { createDisputes, type Disputes, type DisputeStore } from "./dispute";
 import type { IdentityVerificationStore } from "./identity-verification";
 import { identityPhotoPurgeRule } from "./identity-photo-purge";
 import { jobExpiryRule } from "./job-expiry";
+import { noShowAutoCancelRule } from "./no-show-auto-cancel-rule";
 import { noShowRule } from "./no-show-rule";
 import { topUpVoidRule } from "./top-up-void-rule";
 import { paymentIntentReplayRule } from "./payment-intent-replay";
@@ -257,7 +258,7 @@ export function getServerMarketplace(): Marketplace {
     // advanceToNow 的 exclusive("advance") 锁里执行，规则内部不能再包
     // repo.exclusive。store 与
     // getServerWarrantyClaims 用同一个单例，repo 与 getServerRepository
-    // 共享账本。十四条规则里重放补存排在超时
+    // 共享账本。十五条规则里重放补存排在超时
     // 对账之前：24 小时内补上 intent id 后，同一轮对账规则可以直接按
     // getPaymentIntent 接着处理；对账规则排在 Job 过期规则之前：Time Window
     // 已开始的超时单这一轮先确认成 open 并记账、再被过期规则转 expired 整单
@@ -310,6 +311,11 @@ export function getServerMarketplace(): Marketplace {
       // 就能被退款派发规则带走。
       // #2613：判定写成后给 Worker 与 Requester 一方发站内通知。
       noShowRule({ repo: getServerRepository(), notifier }),
+      // #2553：No-show 自动取消规则（判定后 2 小时或 Time Window 结束，
+      // 取较早者，Requester 仍不处理时整单取消并全额退款，ADR 0022）。
+      // 排在判定规则之后（同一轮先判定、再自动取消）、退款派发规则之前
+      //（cancelNoShowJob 写出的 SECURED 与 FEE 退款分录当轮就原路退回）。
+      noShowAutoCancelRule({ repo: getServerRepository() }),
       refundDispatchRule({ repo: getServerRepository(), payments }),
       newJobPushRule({
         repo: getServerRepository(),

@@ -588,6 +588,35 @@ describe("approveIdentityVerification", () => {
     expect(logErrors).toEqual([]);
   });
 
+  it("按 id 单查记录：listPending 调用 0 次、findById 恰好 1 次（#2648）", async () => {
+    const { store, fake } = makeFixture();
+    await seedPending(store);
+    const calls = new Map<string | symbol, number>();
+    const counted = new Proxy(store, {
+      get(target, prop, receiver) {
+        const value = Reflect.get(target, prop, receiver);
+        if (typeof value !== "function") return value;
+        return (...args: unknown[]) => {
+          calls.set(prop, (calls.get(prop) ?? 0) + 1);
+          return value.apply(target, args);
+        };
+      },
+    });
+
+    const result = await approveIdentityVerification(
+      { store: counted, notifier: fake, encrypt: spyEncrypt() },
+      "operator-1",
+      "idv-1",
+      approvalInput(),
+      NOW,
+    );
+
+    expect(result.ok).toBe(true);
+    expect((await store.latestFor("worker-1"))?.status).toBe("verified");
+    expect(calls.get("listPending") ?? 0).toBe(0);
+    expect(calls.get("findById")).toBe(1);
+  });
+
   it("已驳回 / 不存在的 id：not-pending，不加密、不改记录、不发通知", async () => {
     const { store, fake } = makeFixture();
     await seedPending(store);

@@ -463,6 +463,27 @@ describe("requesterJobRows", () => {
       expect(rows[0]!.serviceFeeCents).toBe(630);
     });
 
+    it("No-show 取消的单：两格也显示当初付的两笔金额（#2603，当前 Assignment 带 noShowAt 不算数）", () => {
+      const rows = requesterJobRows(
+        "requester-1",
+        [job({ id: "job-1", status: "cancelled", price: 12000 })],
+        [
+          assignment({
+            jobId: "job-1",
+            status: "withdrawn",
+            noShowAt: new Date("2027-01-02T03:00:00Z"),
+          }),
+        ],
+        [...fundedLedger(), ...fullRefund(12000, 630)],
+      );
+
+      // 状态照旧 Job 的 cancelled；金额是当初付的（退掉后账本净额是 0，
+      // 不再显示 0——refundCardAmounts 把 noShowAt 行视为非当前 Assignment）。
+      expect(rows[0]!.status).toBe("cancelled");
+      expect(rows[0]!.jobPriceCents).toBe(12000);
+      expect(rows[0]!.serviceFeeCents).toBe(630);
+    });
+
     it("降过价的单：取最后一条退款分录（过期那笔），不把同 memo 的加总", () => {
       // 降价到 11000：先退价差 1000 与 Service Fee 差额 50；加总会是
       // 13000 / 680，最后一条才是 11000 / 580。
