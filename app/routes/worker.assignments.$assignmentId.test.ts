@@ -5945,6 +5945,9 @@ function renderPage(
     /** #2550 No-show 状态卡：判定时刻串与扣分；缺省 null（不渲染）。 */
     noShowAtText?: string | null;
     noShowDeduction?: number | null;
+    /** #2622 No-show 申诉状态：缺省 "none"（渲染申诉表单；旧用例传
+     *  noShowAtText 时会多出表单，不受影响）。 */
+    noShowAppeal?: "none" | "pending" | "resolved";
     /** #1619 可签到时间文本（loader 下发的展示串）；缺省 "8:00 am"。 */
     checkInOpensAtText?: string;
     /** #1903 提交前定位核对的对比点：loader 只在 Worker 看得到完整地址
@@ -6019,6 +6022,8 @@ function renderPage(
             // #2550 No-show 状态卡（缺省 null，旧用例不渲染）。
             noShowAtText: hydration.noShowAtText ?? null,
             noShowDeduction: hydration.noShowDeduction ?? null,
+            // #2622 No-show 申诉状态（缺省 none：渲染申诉表单）。
+            noShowAppeal: hydration.noShowAppeal ?? "none",
             // #1903 提交前定位核对的对比点（缺省 null，旧用例不核对）。
             checkInTarget: hydration.checkInTarget ?? null,
             evidenceTarget: hydration.evidenceTarget ?? null,
@@ -6506,6 +6511,22 @@ describe("/worker/assignments/:assignmentId 页面：被拒 Variation 与免责�
     expect(html).not.toContain('name="photos"');
     expect(html).not.toContain('name="variationAmount"');
     expect(html).not.toContain("Variation 已被拒绝");
+  });
+
+  it.each([
+    { lang: "en" as const, withdrawn: "Withdrawn" },
+    { lang: "zh-CN" as const, withdrawn: "已退出" },
+  ])("No-show（有 noShowAt，$lang）：标题徽标是 No-show（同「我的任务」列表），不是「$withdrawn」；没有 noShowAt 的 withdrawn 仍是「$withdrawn」（#2663）", async ({ lang, withdrawn }) => {
+    const noShow = await renderRejectedPage({
+      status: "withdrawn",
+      lang,
+      noShowAtText: "12 Jan 2027, 9:30 am",
+      noShowDeduction: 40,
+    });
+    expect(h1BadgeTexts(noShow)).toEqual(["No-show"]);
+
+    const plain = await renderRejectedPage({ status: "withdrawn", lang });
+    expect(h1BadgeTexts(plain)).toEqual([withdrawn]);
   });
 
   // 英文文案抽一条（键一致由 app/i18n/index.test.ts 保证）：e2e 主链路
@@ -10237,22 +10258,24 @@ describe("/worker/assignments/:assignmentId 页面：返修区块（#1569）", (
   });
 });
 
+// No-show 种子（#2550 建的，#2622 的申诉用例复用）：把一张已抢的单直接
+// 推到 withdrawn + noShowAt（判定时刻 12 Jan 2027, 9:30 am NZDT）。
+const T_NO_SHOW = new Date("2027-01-11T20:30:00Z"); // 12 Jan 2027, 9:30 am NZDT
+
+async function seedNoShow() {
+  const { assignment } = await seedGrabbedAssignment();
+  await workerRouteState.repo!.transitionAssignment(
+    { ...assignment, status: "withdrawn", noShowAt: T_NO_SHOW },
+    preconditionOf("grabbed", assignment),
+  );
+  return assignment;
+}
+
 // #2550 Worker 任务详情的 No-show 展示：loader 下发判定时刻串与扣分（取自
 // RELIABILITY_CONFIG），页面渲染状态卡、不渲染 Check-in；截止后签到被拒
 //（409 checkInPastNoShowDeadline）时显示固定提示、不显示通用冲突提示。
 describe("/worker/assignments/:assignmentId：No-show 状态卡与截止后签到提示（#2550）", () => {
-  const T_NO_SHOW = new Date("2027-01-11T20:30:00Z"); // 12 Jan 2027, 9:30 am NZDT
-
-  async function seedNoShow() {
-    const { assignment } = await seedGrabbedAssignment();
-    await workerRouteState.repo!.transitionAssignment(
-      { ...assignment, status: "withdrawn", noShowAt: T_NO_SHOW },
-      preconditionOf("grabbed", assignment),
-    );
-    return assignment;
-  }
-
-  it("loader：noShowAt 有值时下发判定时刻串与扣分 40、canCheckIn 为 false，时间线有 No-show 节点", async () => {
+  it("loader：noShowAt 有值时下发判定时刻串与扣分 40、canCheckIn 为 false，时间线只到 failed 的 No-show 节点为止（#2663）", async () => {
     const { loader, commitLogin } = await loadAssignment();
     const { RELIABILITY_CONFIG } = await import("../core/reliability");
     await seedWorkerRouteUsers(workerRouteState.repo!);
@@ -10278,9 +10301,10 @@ describe("/worker/assignments/:assignmentId：No-show 状态卡与截止后签�
     expect(result.noShowDeduction).toBe(RELIABILITY_CONFIG.deductions.noShow);
     expect(result.noShowDeduction).toBe(40);
     expect(result.canCheckIn).toBe(false);
+    expect(result.timeline).toHaveLength(2);
     expect(result.timeline[1]).toEqual({
       label: "No-show",
-      state: "done",
+      state: "failed",
       time: "12 Jan 2027, 9:30 am",
     });
   });
@@ -10347,13 +10371,15 @@ describe("/worker/assignments/:assignmentId：No-show 状态卡与截止后签�
   it.each([
     {
       lang: "en" as const,
-      text: "The Check-in deadline has passed. This job has been marked as a No-show.",
+      text: "The Check-in deadline has passed.",
+      checkIn: "Check in",
     },
     {
       lang: "zh-CN" as const,
-      text: "已超过签到截止时间，本单已判定 No-show",
+      text: "签到截止时间已过",
+      checkIn: "提交签到",
     },
-  ])("截止后签到被拒（409 checkInPastNoShowDeadline，$lang）：显示固定提示，不显示通用冲突提示", async ({ lang, text }) => {
+  ])("截止后签到被拒（409 checkInPastNoShowDeadline，$lang）：只显示固定提示，签到表单与 Check-in 按钮收起（单子仍是 grabbed），不显示通用冲突提示（#2550、#2663）", async ({ lang, text, checkIn }) => {
     const { Page } = await loadAssignment();
     const { t } = await import("../i18n");
     const html = renderPage(Page, {
@@ -10364,5 +10390,454 @@ describe("/worker/assignments/:assignmentId：No-show 状态卡与截止后签�
 
     expect(alertTexts(html)).toEqual([{ title: "", body: text }]);
     expect(html).not.toContain(t(lang, "worker.assignment.error.conflict"));
+    expect(buttonTagsByName(html, checkIn)).toHaveLength(0);
+    expect(html).not.toContain('value="checkIn"');
+    expect(
+      headingTagsByName(html, 3, t(lang, "worker.assignment.checkIn.title")),
+    ).toHaveLength(0);
+
+    // 对照：同样的 grabbed 单没有 409 时签到卡和按钮都在，上面的 0 不是空过。
+    const before = renderPage(Page, { status: "grabbed", lang });
+    expect(buttonTagsByName(before, checkIn)).toHaveLength(1);
+    expect(
+      headingTagsByName(before, 3, t(lang, "worker.assignment.checkIn.title")),
+    ).toHaveLength(1);
+  });
+});
+
+/** intent=raiseNoShowAppeal 的表单（#2622）：只收说明、不收照片
+ *（statement 传 undefined 表示不写该字段，缺失 → required）。 */
+function appealForm(statement?: FormDataEntryValue): FormData {
+  const fd = new FormData();
+  fd.append("intent", "raiseNoShowAppeal");
+  if (statement !== undefined) {
+    fd.append("noShowAppealStatement", statement);
+  }
+  return fd;
+}
+
+/** renderToStaticMarkup 输出里含 raiseNoShowAppeal 隐藏字段的 <form> 块
+ *  （元素级断言用：详情页有多个表单，整段 HTML 搜字区分不了，写法同
+ *  disputeFormBlocks）。 */
+function appealFormBlocks(html: string): string[] {
+  return (html.match(/<form[\s\S]*?<\/form>/g) ?? []).filter((form) =>
+    form.includes('name="intent" value="raiseNoShowAppeal"'),
+  );
+}
+
+describe("/worker/assignments/:assignmentId loader：No-show 申诉状态（#2622）", () => {
+  it("判了 No-show 且没有申诉记录：noShowAppeal = none（读回的记录为 undefined）", async () => {
+    const { loader, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const assignment = await seedNoShow();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    expect(await getServerDisputes().get(assignment.id)).toBeUndefined();
+
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as { noShowAppeal: string };
+
+    expect(result.noShowAppeal).toBe("none");
+  });
+
+  it("有 kind = noShow 且未裁定的记录：noShowAppeal = pending", async () => {
+    const { loader, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const assignment = await seedNoShow();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    const record = await getServerDisputes().openNoShowAppeal(
+      "worker-1",
+      assignment.id,
+      { text: "I was there, check-in kept failing.", lang: "en" },
+    );
+    expect(record?.kind).toBe("noShow");
+    expect(record?.noShowVerdict).toBeUndefined();
+
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as { noShowAppeal: string };
+
+    expect(result.noShowAppeal).toBe("pending");
+  });
+
+  it("记录已裁定（noShowVerdict 有值）：noShowAppeal = resolved（按 kind 分流，不走 disputeRulingStatus）", async () => {
+    const { loader, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const assignment = await seedNoShow();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    await getServerDisputes().openNoShowAppeal("worker-1", assignment.id, {
+      text: "I was there, check-in kept failing.",
+      lang: "en",
+    });
+    // 已裁定记录在 store 里直接写（路由读回的正是这份）。
+    const resolved = await workerRouteState.disputeStore!.resolveNoShowAppeal(
+      assignment.id,
+      { verdict: "noShowUpheld", operatorId: "operator-1", at: T_NO_SHOW },
+    );
+    expect(resolved?.noShowVerdict).toBe("noShowUpheld");
+    expect(resolved?.resolvedAt).toBeDefined();
+
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as { noShowAppeal: string };
+
+    expect(result.noShowAppeal).toBe("resolved");
+  });
+
+  it("没判 No-show（已抢、还没到截止）：noShowAppeal 也是 none", async () => {
+    const { loader, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as { noShowAppeal: string; noShowAtText: string | null };
+
+    expect(result.noShowAtText).toBeNull();
+    expect(result.noShowAppeal).toBe("none");
+  });
+});
+
+describe("/worker/assignments/:assignmentId action：No-show 申诉（#2622）", () => {
+  const FIRST_STATEMENT = "I was there on time.\r\nCheck-in kept failing.";
+
+  it("被判 No-show 提交申诉：302 回详情，记录 kind = noShow、statement 等于输入（换行归一成 LF）", async () => {
+    const { action, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const assignment = await seedNoShow();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(
+      assignmentActionArgs(assignment.id, appealForm(FIRST_STATEMENT), {
+        Cookie: cookie,
+      }),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    expect((result as Response).status).toBe(302);
+    expect(await assignmentStatus(assignment.id)).toBe("withdrawn");
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    const record = await getServerDisputes().get(assignment.id);
+    expect(record?.kind).toBe("noShow");
+    expect(record?.statement).toEqual({
+      text: "I was there on time.\nCheck-in kept failing.",
+      lang: "en",
+    });
+    expect(record?.photoRefs).toEqual([]);
+  });
+
+  it("重复提交：409 conflict，记录仍一条、statement 未被覆盖", async () => {
+    const { action, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const assignment = await seedNoShow();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    await action(
+      assignmentActionArgs(assignment.id, appealForm(FIRST_STATEMENT), {
+        Cookie: cookie,
+      }),
+    );
+
+    const second = (await action(
+      assignmentActionArgs(
+        assignment.id,
+        appealForm("Second attempt overwrites?"),
+        { Cookie: cookie },
+      ),
+    )) as { data: { conflict: boolean }; init: ResponseInit };
+
+    expect(second.init.status).toBe(409);
+    expect(second.data).toEqual({ conflict: true });
+    // 不新建：记录只有一条，且第一次的说明原样保留。
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    const record = await getServerDisputes().get(assignment.id);
+    expect(record?.statement).toEqual({
+      text: "I was there on time.\nCheck-in kept failing.",
+      lang: "en",
+    });
+    expect((await workerRouteState.disputeStore!.listAll()).length).toBe(1);
+  });
+
+  it("别人的 Assignment（worker-2 的 cookie）：404，不生成 Dispute、响应不带该单内容", async () => {
+    const { action, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const assignment = await seedNoShow();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-2");
+
+    const caught = await catchThrown(() =>
+      action(
+        assignmentActionArgs(assignment.id, appealForm("Not my appeal."), {
+          Cookie: cookie,
+        }),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    expect(await getServerDisputes().get(assignment.id)).toBeUndefined();
+    expect(JSON.stringify(caught)).not.toContain("Garden tidy-up");
+  });
+
+  it("不存在的 id：404，与「不是本人」走同一个响应（不透露存在性，#2667 验收后续）", async () => {
+    const { action, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const assignment = await seedNoShow();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const caughtMissing = await catchThrown(() =>
+      action(
+        assignmentActionArgs("nonexistent", appealForm("Anything."), {
+          Cookie: cookie,
+        }),
+      ),
+    );
+    const foreignCookie = await commitLogin(new Request("http://x/"), "worker-2");
+    const caughtForeign = await catchThrown(() =>
+      action(
+        assignmentActionArgs(assignment.id, appealForm("Anything."), {
+          Cookie: foreignCookie,
+        }),
+      ),
+    );
+
+    expect((caughtMissing as { init?: ResponseInit }).init?.status).toBe(404);
+    // 同一个响应：序列化后逐字节一致。
+    expect(JSON.stringify(caughtMissing)).toBe(JSON.stringify(caughtForeign));
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    expect(await getServerDisputes().get(assignment.id)).toBeUndefined();
+  });
+
+  it("withdrawn 但没判 No-show（Requester 取消的单）：409 conflict，不生成 Dispute", async () => {
+    const { action, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    await workerRouteState.repo!.transitionAssignment(
+      { ...assignment, status: "withdrawn" },
+      preconditionOf("grabbed", assignment),
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await action(
+      assignmentActionArgs(assignment.id, appealForm("I was there."), {
+        Cookie: cookie,
+      }),
+    )) as { data: { conflict: boolean }; init: ResponseInit };
+
+    expect(result.init.status).toBe(409);
+    expect(result.data).toEqual({ conflict: true });
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    expect(await getServerDisputes().get(assignment.id)).toBeUndefined();
+  });
+
+  it("说明缺失：400 noShowAppealStatement required，不生成 Dispute", async () => {
+    const { action, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const assignment = await seedNoShow();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await action(
+      assignmentActionArgs(assignment.id, appealForm(undefined), {
+        Cookie: cookie,
+      }),
+    )) as {
+      data: { fieldErrors: Record<string, string> };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.fieldErrors.noShowAppealStatement).toBe("required");
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    expect(await getServerDisputes().get(assignment.id)).toBeUndefined();
+  });
+
+  it.each(["tab\tinside", "nul\u0000inside"] as const)(
+    "说明含控制字符（%s）：400 invalidCharacters，不生成 Dispute",
+    async (statement) => {
+      const { action, commitLogin } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const assignment = await seedNoShow();
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      const result = (await action(
+        assignmentActionArgs(assignment.id, appealForm(statement), {
+          Cookie: cookie,
+        }),
+      )) as {
+        data: { fieldErrors: Record<string, string> };
+        init: ResponseInit;
+      };
+
+      expect(result.init.status).toBe(400);
+      expect(result.data.fieldErrors).toEqual({
+        noShowAppealStatement: "invalidCharacters",
+      });
+      const { getServerDisputes } = await import("../core/marketplace.server");
+      expect(await getServerDisputes().get(assignment.id)).toBeUndefined();
+    },
+  );
+
+  it("跨站 POST（外站 Origin）：403，不生成 Dispute", async () => {
+    const { action, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const assignment = await seedNoShow();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 403 是 throw 给 ErrorBoundary 的（#226），不是 return。
+    const caught = await catchThrown(() =>
+      action(
+        assignmentActionArgs(assignment.id, appealForm("I was there."), {
+          Cookie: cookie,
+          Origin: "https://evil.example",
+        }),
+      ),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(403);
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    expect(await getServerDisputes().get(assignment.id)).toBeUndefined();
+  });
+});
+
+describe("/worker/assignments/:assignmentId 页面：No-show 申诉表单与「申诉处理中」（#2622）", () => {
+  const CARD_TITLE = { en: "Marked as No-show", "zh-CN": "已判定 No-show" };
+
+  it("none（刚判 No-show）：状态卡唯一，卡内申诉表单（说明 textarea + 提交按钮）各一个", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "withdrawn",
+      lang: "en",
+      noShowAtText: "12 Jan 2027, 9:30 am",
+      noShowDeduction: 40,
+    });
+
+    // 锚定存在且唯一，再做否定断言
+    expect(headingTagsByName(html, 3, CARD_TITLE.en)).toHaveLength(1);
+    const forms = appealFormBlocks(html);
+    expect(forms).toHaveLength(1);
+    expect(
+      forms[0]!.match(/<textarea\b[^>]*name="noShowAppealStatement"/g),
+    ).toHaveLength(1);
+    expect(buttonTagsByName(html, "Appeal (I was actually there)")).toHaveLength(1);
+    // 不收照片：申诉表单里没有 photos 字段
+    expect(forms[0]!).not.toContain('name="photos"');
+  });
+
+  it("pending：显示「申诉处理中」，表单消失（textarea 与按钮都没有）", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "withdrawn",
+      lang: "en",
+      noShowAtText: "12 Jan 2027, 9:30 am",
+      noShowDeduction: 40,
+      noShowAppeal: "pending",
+    });
+
+    expect(headingTagsByName(html, 3, CARD_TITLE.en)).toHaveLength(1);
+    expect(elementCount(html, "p", "Appeal under review")).toBe(1);
+    expect(html.match(/<textarea\b[^>]*name="noShowAppealStatement"/g)).toBeNull();
+    expect(buttonTagsByName(html, "Appeal (I was actually there)")).toHaveLength(0);
+    expect(appealFormBlocks(html)).toHaveLength(0);
+  });
+
+  it("resolved（已裁定）：「申诉处理中」与表单都不显示，状态卡还在", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "withdrawn",
+      lang: "en",
+      noShowAtText: "12 Jan 2027, 9:30 am",
+      noShowDeduction: 40,
+      noShowAppeal: "resolved",
+    });
+
+    expect(headingTagsByName(html, 3, CARD_TITLE.en)).toHaveLength(1);
+    expect(elementCount(html, "p", "Appeal under review")).toBe(0);
+    expect(html.match(/<textarea\b[^>]*name="noShowAppealStatement"/g)).toBeNull();
+    expect(buttonTagsByName(html, "Appeal (I was actually there)")).toHaveLength(0);
+    expect(appealFormBlocks(html)).toHaveLength(0);
+  });
+
+  it.each([
+    {
+      lang: "en" as const,
+      label: "Explain why the No-show mark is wrong (required)",
+      button: "Appeal (I was actually there)",
+      pending: "Appeal under review",
+    },
+    {
+      lang: "zh-CN" as const,
+      label: "说明误判原因（必填）",
+      button: "申诉（我实际到场了）",
+      pending: "申诉处理中",
+    },
+  ])("页面（$lang）：表单文案与「申诉处理中」都按字典", async ({
+    lang,
+    label,
+    button,
+    pending,
+  }) => {
+    const { Page } = await loadAssignment();
+    const base = {
+      status: "withdrawn",
+      lang,
+      noShowAtText: "12 Jan 2027, 9:30 am",
+      noShowDeduction: 40,
+    };
+
+    const form = renderPage(Page, { ...base, noShowAppeal: "none" });
+    expect(headingTagsByName(form, 3, CARD_TITLE[lang])).toHaveLength(1);
+    const forms = appealFormBlocks(form);
+    expect(forms).toHaveLength(1);
+    expect(forms[0]!).toContain(label);
+    expect(buttonTagsByName(form, button)).toHaveLength(1);
+
+    const waiting = renderPage(Page, { ...base, noShowAppeal: "pending" });
+    expect(elementCount(waiting, "p", pending)).toBe(1);
+    expect(buttonTagsByName(waiting, button)).toHaveLength(0);
+  });
+
+  it("400 noShowAppealStatement=invalidCharacters：错误文案出现在申诉说明字段旁", async () => {
+    const { Page } = await loadAssignment();
+    const { t } = await import("../i18n");
+    const html = renderPage(Page, {
+      status: "withdrawn",
+      lang: "en",
+      noShowAtText: "12 Jan 2027, 9:30 am",
+      noShowDeduction: 40,
+      actionData: {
+        fieldErrors: { noShowAppealStatement: "invalidCharacters" },
+      },
+    });
+
+    const message = t(
+      "en",
+      "worker.assignment.noShow.appeal.error.statement.invalidCharacters",
+    );
+    const forms = appealFormBlocks(html);
+    expect(forms).toHaveLength(1);
+    expect(forms[0]!).toContain(message);
+    expect(forms[0]!).toContain('name="noShowAppealStatement"');
+    expect(forms[0]!).toContain("text-destructive");
+    expect(forms[0]!).toContain('aria-invalid="true"');
+  });
+
+  it("409 conflict：显示通用冲突提示，不显示字段错误", async () => {
+    const { Page } = await loadAssignment();
+    const { t } = await import("../i18n");
+    const html = renderPage(Page, {
+      status: "withdrawn",
+      lang: "en",
+      noShowAtText: "12 Jan 2027, 9:30 am",
+      noShowDeduction: 40,
+      actionData: { conflict: true },
+    });
+
+    // 通用冲突提示是表单外的一行 <p>（不是 Alert，#2028 行的整单级提示）。
+    expect(
+      elementCount(html, "p", t("en", "worker.assignment.error.conflict")),
+    ).toBe(1);
   });
 });

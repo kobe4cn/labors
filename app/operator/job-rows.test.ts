@@ -227,4 +227,54 @@ describe("operatorJobRows", () => {
     // 当前那条在 IN_PROGRESS_STATUSES 里，进行中筛选也取它。
     expect(operatorJobRows(jobs, assignments, "inProgress")).toHaveLength(1);
   });
+
+  // #2661：行的「当前 Assignment」与详情页 currentAssignmentForJob 同
+  // 口径（取最后一条未 Abandon 的），只在 Job 回 open（重新放出、还没
+  // 人再 Grab）时把 withdrawn + noShowAt 的旧行当没有——已判 No-show
+  // 的 Worker 不再算当前 Worker。
+  describe("No-show 之后的当前 Assignment（#2661）", () => {
+    const noShowA1 = {
+      id: "a-1",
+      jobId: "job-1",
+      status: "withdrawn" as const,
+      noShowAt: new Date("2027-01-03T00:00:00Z"),
+    };
+
+    it("只判了 No-show、还没重新放出（Job 仍 grabbed）：hasWorker false，不在 inProgress", () => {
+      const jobs = [job({ id: "job-1", status: "grabbed" })];
+      const assignments = [assignment({ ...noShowA1 })];
+
+      const all = operatorJobRows(jobs, assignments, "all");
+      expect(all.find((row) => row.id === "job-1")?.hasWorker).toBe(false);
+      expect(operatorJobRows(jobs, assignments, "inProgress")).toEqual([]);
+    });
+
+    it("已重新放出（Job 回 open、还没人再 Grab）：不把被判 No-show 的 Worker 当当前", () => {
+      const jobs = [job({ id: "job-1", status: "open" })];
+      const assignments = [assignment({ ...noShowA1 })];
+
+      expect(
+        operatorJobRows(jobs, assignments, "all").find(
+          (row) => row.id === "job-1",
+        )?.hasWorker,
+      ).toBe(false);
+    });
+
+    it("重新放出后又被另一个 Worker Grab：显示新 Worker——hasWorker true 且进 inProgress", () => {
+      const jobs = [job({ id: "job-1", status: "grabbed" })];
+      const assignments = [
+        assignment({ ...noShowA1 }),
+        assignment({
+          id: "a-2",
+          jobId: "job-1",
+          workerId: "worker-2",
+          grabbedAt: new Date("2027-01-04T00:00:00Z"),
+        }),
+      ];
+
+      const all = operatorJobRows(jobs, assignments, "all");
+      expect(all.find((row) => row.id === "job-1")?.hasWorker).toBe(true);
+      expect(operatorJobRows(jobs, assignments, "inProgress")).toHaveLength(1);
+    });
+  });
 });

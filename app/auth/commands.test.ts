@@ -27,6 +27,7 @@ import {
   DisputeVerdictError,
   type Disputes,
   InMemoryDisputeStore,
+  validateDisputeStatement,
 } from "../core/dispute";
 import { PRESET_CATEGORIES, snapshotOf } from "../core/category";
 import {
@@ -46,6 +47,7 @@ import {
   PayoutResultInputError,
 } from "../core/payout-result";
 import { checkInOpensAt } from "../core/check-in-rejected";
+import { noShowRule } from "../core/no-show-rule";
 import { haversineKm } from "../core/geo";
 import { lookupSuburb } from "../core/nz-suburbs";
 import type { TimeWindow } from "../core/ports";
@@ -427,6 +429,39 @@ async function rejectedForDisputeRaise(
   return { worker, assignmentId: rejected.id };
 }
 
+/** worker-1 的单推进到 No-show 判定（withdrawn + noShowAt，#2619
+ * raiseNoShowAppeal 用例的公共起点）：不 Check-in，拨过 Time Window
+ * 开始 + 默认宽限 30 分钟（start 08:00Z → 截止 08:30Z），跑一轮
+ * noShowRule（造法同 app/core/marketplace.test.ts）。disputes 传入时
+ * Worker 命令接了第五个参数。 */
+async function noShowJudgedForAppeal(
+  repo: InMemoryRepository,
+  marketplace: Marketplace,
+  disputes?: Disputes,
+): Promise<{ worker: Commands; assignmentId: string }> {
+  await saveWorkerProfileFixture(repo, "worker-1");
+  const requester = commandsFor(USERS.requester, marketplace);
+  const worker = commandsFor(
+    USERS.worker,
+    marketplace,
+    undefined,
+    undefined,
+    disputes,
+  );
+  const job = await requester.publishJob({
+    ...publishInput(),
+    address: ADDRESS,
+  });
+  const assignment = await worker.grab(job.id);
+  activeClock.set(new Date("2026-12-09T08:30:00.000Z"));
+  await noShowRule({ repo, notifier: new FakeNotifier() })(activeClock.now());
+  const judged = await marketplace.getAssignment(assignment.id);
+  if (judged?.status !== "withdrawn" || judged.noShowAt === undefined) {
+    throw new Error("expected the assignment to be judged no-show");
+  }
+  return { worker, assignmentId: judged.id };
+}
+
 // 角色 × 命令矩阵：每个命令列出不得调用的角色，逐格断言 403。
 // deny 在进 Marketplace 之前发生，参数随便给也到不了底层。
 const FORBIDDEN_CELLS: Array<{
@@ -481,6 +516,15 @@ const FORBIDDEN_CELLS: Array<{
     command: "raiseDispute",
     roles: ["requester", "operator"],
     call: (c) => c.raiseDispute("assignment-1"),
+  },
+  {
+    command: "raiseNoShowAppeal",
+    roles: ["requester", "operator"],
+    call: (c) =>
+      c.raiseNoShowAppeal("assignment-1", {
+        text: "I was there on time.",
+        lang: "en",
+      }),
   },
   {
     command: "proposeVariation",
@@ -1253,6 +1297,158 @@ describe("命令门面的角色收口", () => {
     expect(await disputeStore.listAll()).toEqual([]);
     expect(disputePhotos.puts).toEqual([]);
   });
+
+  // ── raiseNoShowAppeal（#2619，Worker 对被判 No-show 的单申诉）────────
+
+  const APPEAL_STATEMENT = {
+    text: "I arrived at 08:10 but check-in kept failing.",
+    lang: "en",
+  };
+
+  it("raiseNoShowAppeal：Worker 本人对已判 No-show 的单发起申诉，生成 kind = noShow 的 Dispute，Assignment 仍 withdrawn（验收标准 1）", async () => {
+    const { repo, marketplace, disputes, disputeStore } = setup();
+    const { worker, assignmentId } = await noShowJudgedForAppeal(
+      repo,
+      marketplace,
+      disputes,
+    );
+    expect(await disputeStore.listAll()).toEqual([]);
+
+    const record = await worker.raiseNoShowAppeal(assignmentId, APPEAL_STATEMENT);
+
+    expect(record.kind).toBe("noShow");
+    expect(record.raisedBy).toBe("worker-1");
+    expect(record.statement).toEqual(APPEAL_STATEMENT);
+    expect(record.photoRefs).toEqual([]);
+    const stored = await disputeStore.listAll();
+    expect(stored).toHaveLength(1);
+    expect(stored[0]).toEqual(record);
+    // No-show 单停在 withdrawn、noShowAt 不动
+    const after = await marketplace.getAssignment(assignmentId);
+    expect(after?.status).toBe("withdrawn");
+    expect(after?.noShowAt).toBeDefined();
+  });
+
+  it("raiseNoShowAppeal：同一 No-show 重复申诉抛冲突，记录仍只有一条、statement 不被覆盖（验收标准 1）", async () => {
+    const { repo, marketplace, disputes, disputeStore } = setup();
+    const { worker, assignmentId } = await noShowJudgedForAppeal(
+      repo,
+      marketplace,
+      disputes,
+    );
+    await worker.raiseNoShowAppeal(assignmentId, APPEAL_STATEMENT);
+
+    await expect(
+      worker.raiseNoShowAppeal(assignmentId, {
+        text: "Second attempt overwrites?",
+        lang: "en",
+      }),
+    ).rejects.toThrow();
+
+    const stored = await disputeStore.listAll();
+    expect(stored).toHaveLength(1);
+    expect(stored[0]?.statement).toEqual(APPEAL_STATEMENT);
+  });
+
+  // #2622 验收后续（#2667）：别的 Worker 拿这张单的 id 申诉，命令层按
+  // 「不是本人」拒（写法照上面 raiseDispute 的 otherWorker 用例）——
+  // 面向用户文案不透露该单存在（路由层收口成与不存在 id 同一个 404）。
+  it("raiseNoShowAppeal：别的 Worker 用这张单的 id 申诉被拒，disputeStore.listAll() 为空", async () => {
+    const { repo, marketplace, disputes, disputeStore } = setup();
+    const { assignmentId } = await noShowJudgedForAppeal(
+      repo,
+      marketplace,
+      disputes,
+    );
+    const otherWorker = commandsFor(
+      { ...USERS.worker, id: "worker-2" },
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+
+    await expect(
+      otherWorker.raiseNoShowAppeal(assignmentId, APPEAL_STATEMENT),
+    ).rejects.toThrow();
+
+    expect(await disputeStore.listAll()).toEqual([]);
+  });
+
+  it("raiseNoShowAppeal：Disputes 没接进门面时 403，且 403 不留记录、不挡后续申诉（验收标准 2）", async () => {
+    const { repo, marketplace, disputes } = setup();
+    const { worker: unwired, assignmentId } = await noShowJudgedForAppeal(
+      repo,
+      marketplace,
+    );
+    await expectForbidden("未接 disputes、合法输入", () =>
+      unwired.raiseNoShowAppeal(assignmentId, APPEAL_STATEMENT),
+    );
+    // 403 无副作用：单子不动、之后接上 Disputes 照常发起
+    expect((await marketplace.getAssignment(assignmentId))?.status).toBe(
+      "withdrawn",
+    );
+    const wired = commandsFor(
+      USERS.worker,
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+    const record = await wired.raiseNoShowAppeal(assignmentId, APPEAL_STATEMENT);
+    expect(record.kind).toBe("noShow");
+  });
+
+  // ── 说明的恶意输入（验收标准 2，类别照 app/test/malicious-inputs.ts）：
+  // 命令透传给 Core 的 validateDisputeStatement，以它的裁决为准（LF 多行
+  // 正文放行、#1328）：拒的抛错且不写记录，放行的按归一后的值保存。
+  async function expectAppealStatementFollowsValidator(value: unknown) {
+    const { repo, marketplace, disputes, disputeStore } = setup();
+    const { worker, assignmentId } = await noShowJudgedForAppeal(
+      repo,
+      marketplace,
+      disputes,
+    );
+    const verdict = (() => {
+      try {
+        return {
+          accepted: true,
+          parsed: validateDisputeStatement({ text: value, lang: "en" }),
+        } as const;
+      } catch {
+        return { accepted: false } as const;
+      }
+    })();
+    const outcome = await worker
+      .raiseNoShowAppeal(assignmentId, { text: value as never, lang: "en" })
+      .then(
+        (record) => ({ record }),
+        () => ({ rejected: true }),
+      );
+
+    if (!verdict.accepted) {
+      expect(outcome).toEqual({ rejected: true });
+      expect(await disputeStore.listAll()).toEqual([]);
+      return;
+    }
+    expect(outcome).toEqual({
+      record: expect.objectContaining({ statement: verdict.parsed }),
+    });
+    expect(await disputeStore.listAll()).toHaveLength(1);
+  }
+
+  it.each(controlChars)(
+    "raiseNoShowAppeal 说明含控制字符（$label）：按 validateDisputeStatement 的裁决处理，拒的无 Dispute（验收标准 2）",
+    async ({ value }) => expectAppealStatementFollowsValidator(value),
+  );
+  it.each(emptyAndLong)(
+    "raiseNoShowAppeal 说明为空或超长（$label）：被拒、无 Dispute（验收标准 2）",
+    async ({ value }) => expectAppealStatementFollowsValidator(value),
+  );
+  it.each(nonStrings)(
+    "raiseNoShowAppeal 说明不是字符串（$label）：被拒、无 Dispute（验收标准 2）",
+    async ({ value }) => expectAppealStatementFollowsValidator(value),
+  );
 
   it("submitWarrantyDisputeVerdict：WarrantyClaims 没接进门面时 Operator 也 403，且 403 先于输入校验（#1337）", async () => {
     const { marketplace } = setup();

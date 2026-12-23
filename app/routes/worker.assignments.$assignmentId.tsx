@@ -129,7 +129,9 @@ import {
 } from "../worker/evidence-form";
 import {
   parseDisputeForm,
+  parseNoShowAppealForm,
   type DisputeFieldErrors,
+  type NoShowAppealFieldErrors,
 } from "../worker/dispute-form";
 import {
   parseVariationForm,
@@ -350,6 +352,22 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       ownStatement = dispute.statement;
     }
   }
+  // No-show 申诉的状态（#2622）：按记录的 kind 分流，不走上面的
+  // disputeView / workerDisputeView——No-show 单的 disputedAt 为空，那个
+  // 分支进不来（#2604 验收）；裁定也在 noShowVerdict 不在 verdictKind。
+  // kind 不是 noShow（不存在这种组合，fail-closed）或没有记录都算 none：
+  // 没判 No-show 时不读存储。每种状态最多查一次库，不随数据量增长。
+  let noShowAppeal: "none" | "pending" | "resolved" = "none";
+  if (assignment.noShowAt !== undefined) {
+    const record = await disputes.get(assignment.id);
+    if (record === undefined || record.kind !== "noShow") {
+      noShowAppeal = "none";
+    } else if (record.noShowVerdict === undefined) {
+      noShowAppeal = "pending";
+    } else {
+      noShowAppeal = "resolved";
+    }
+  }
   // 发起 Dispute 的入口（#1213）：只在 rejected 且从未进过 Dispute
   //（disputedAt === undefined）时下发 true——Rework 裁决退回返工的单
   //（status 又回到 rejected，disputedAt 保留）不能再发起第二次
@@ -548,6 +566,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       assignment.noShowAt === undefined
         ? null
         : RELIABILITY_CONFIG.deductions.noShow,
+    // No-show 申诉（#2622）：none 渲染表单、pending 渲染「申诉处理中」、
+    // resolved 两者都不渲染。
+    noShowAppeal,
     // Check-in 照片两列合并（#407）：Assignment 上没有按照片区分的
     // 定位，全部共用同一个 checkInLocation；都没有时为 []。拍摄时间
     // （#412 / #1279）按 ref 查表，避免合并列表里旧单值列排在最前导致
@@ -646,7 +667,8 @@ async function conflictOrRethrow(
     | "proposeVariation"
     | "withdraw"
     | "abandon"
-    | "raiseDispute",
+    | "raiseDispute"
+    | "raiseNoShowAppeal",
   error: unknown,
   before?: Assignment,
   at: Date = new Date(),
@@ -679,7 +701,8 @@ function allowsIntent(
     | "proposeVariation"
     | "withdraw"
     | "abandon"
-    | "raiseDispute",
+    | "raiseDispute"
+    | "raiseNoShowAppeal",
   latest: Assignment,
   at: Date,
 ): boolean {
@@ -724,6 +747,12 @@ function allowsIntent(
       // 单 status 回到 rejected 但 disputedAt 保留（#547），同样 409
       // 不能再次发起——与 loader 的 canRaiseDispute 同口径。
       return latest.status === "rejected" && latest.disputedAt === undefined;
+    case "raiseNoShowAppeal":
+      // #2622：免责退出后被判 No-show（withdrawn + noShowAt，#2619 的
+      // 前置）才能申诉。重复申诉（记录已存在）时 Assignment 前置仍满足，
+      // 这里判不出「记录已存在」——Core 抛 DisputeAlreadyExistsError，
+      // action 的 catch 按类型收口成 409，不能靠这里挡。
+      return latest.status === "withdrawn" && latest.noShowAt !== undefined;
   }
 }
 
@@ -785,8 +814,8 @@ function checkInTooEarlyRejected(error: unknown, lang: Lang) {
  * No-show、或已过截止但规则还没跑时，单子可能仍是 grabbed——allowsIntent
  * 会放行并原样重抛成 500，所以必须在 conflictOrRethrow 之前判断。收口成
  * 409（触发重新加载，页面按最新状态渲染），用专用键而不是通用的
- * conflict：页面显示固定提示「已超过签到截止时间，本单已判定 No-show」
- *（#2550），不同时显示通用冲突提示。
+ * conflict：页面显示固定提示「签到截止时间已过」（#2550；#2663 起不再说
+ * 已判定——规则可能还没跑）并收起签到卡，不同时显示通用冲突提示。
  */
 function checkInPastNoShowDeadlineRejected(error: unknown) {
   if (!isCheckInPastNoShowDeadlineError(error)) {
@@ -1095,6 +1124,47 @@ export async function action({ request, params }: Route.ActionArgs) {
         commands,
         params.assignmentId,
         "raiseDispute",
+        error,
+        assignment,
+      );
+    }
+  }
+
+  if (intent === "raiseNoShowAppeal") {
+    // No-show 申诉（#2622）：说明先整体校验（400 字段错误、不回填提交
+    // 值，写法同 raiseDispute 分支），状态前提在路由预判（409），剩下的
+    // 才交给命令层。Core 抛的都是普通 Error：DisputeAlreadyExistsError
+    //（重复申诉，任何 kind 已有记录）与 DisputeStateError（并发推进过
+    // 状态）收口成 409——重复申诉时重读的前置仍满足，走
+    // conflictOrRethrow 会被原样重抛成 500，必须先按类型挡。映射按
+    // error.name 判断、不用 instanceof：测试 resetModules 后 class 不是
+    // 同一个（写法同 operator.disputes.$assignmentId），其余错误（并发
+    // 推进等）走 conflictOrRethrow，重读后前置不满足判 409。
+    const parsed = parseNoShowAppealForm(fd, lang);
+    if (!parsed.ok) {
+      return data({ fieldErrors: parsed.fieldErrors }, { status: 400 });
+    }
+    if (!allowsIntent("raiseNoShowAppeal", assignment, new Date())) {
+      return data({ conflict: true }, { status: 409 });
+    }
+    try {
+      await commands.raiseNoShowAppeal(
+        params.assignmentId,
+        parsed.value.statement,
+      );
+      return redirect(`/worker/assignments/${params.assignmentId}`);
+    } catch (error) {
+      const errorName = error instanceof Error ? error.name : undefined;
+      if (
+        errorName === "DisputeAlreadyExistsError" ||
+        errorName === "DisputeStateError"
+      ) {
+        return data({ conflict: true }, { status: 409 });
+      }
+      return conflictOrRethrow(
+        commands,
+        params.assignmentId,
+        "raiseNoShowAppeal",
         error,
         assignment,
       );
@@ -1541,7 +1611,7 @@ function WarrantyClaimsCard({
 }
 
 export default function WorkerAssignmentPage() {
-  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, minPhotos, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, warrantyClaims, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, approvedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, pickupMapUrl, dropoffMapUrl, cargoSize, cargoWeightKg, pickedUpAt, assignmentId, canCheckIn, checkInOpensAtText, noShowAtText, noShowDeduction, checkInTarget, evidenceTarget } =
+  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, minPhotos, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, warrantyClaims, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, approvedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, pickupMapUrl, dropoffMapUrl, cargoSize, cargoWeightKg, pickedUpAt, assignmentId, canCheckIn, checkInOpensAtText, noShowAtText, noShowDeduction, noShowAppeal, checkInTarget, evidenceTarget } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const submit = useSubmit();
@@ -1687,6 +1757,17 @@ export default function WorkerAssignmentPage() {
           `worker.assignment.dispute.raise.error.photo.${fieldErrors.disputePhoto}`,
         )
       : undefined;
+  // No-show 申诉表单（#2622）的字段错误：键 noShowAppealStatement，与同页
+  // 其他表单的键不重叠，in 收窄写法同上。
+  const noShowAppealStatementError =
+    fieldErrors !== undefined &&
+    "noShowAppealStatement" in fieldErrors &&
+    fieldErrors.noShowAppealStatement !== undefined
+      ? t(
+          lang,
+          `worker.assignment.noShow.appeal.error.statement.${fieldErrors.noShowAppealStatement}`,
+        )
+      : undefined;
   // 裁决状态卡（#1214）的标题与已确认结果文案：不用嵌套三元，先算好
   //（写法同 requester 详情的 resolvedText）。拆分金额 loader 已格式化成
   // 串，这里只拼前后缀。
@@ -1730,6 +1811,24 @@ export default function WorkerAssignmentPage() {
     status,
     disputeView?.kind === "resolved",
   );
+  // 被判 No-show 的单（#2663）：status 仍是 withdrawn，徽章文案与「我的
+  // 任务」列表一致换成 No-show（#2551），优先于上面的 Dispute 口径；色调
+  // 与图标跟列表一样沿用 withdrawn。
+  let badgeLabel: string;
+  if (noShowAtText !== null) {
+    badgeLabel = t(lang, "worker.assignments.noShow");
+  } else if (isDelivery && badgeStatus === "checkedIn") {
+    // 送货类的 Check-in 是取货（#1060）：徽章只显示当前状态，所以只有
+    // checkedIn 这一档换文案，其余状态照旧。
+    badgeLabel = t(lang, "common.status.pickedUp");
+  } else {
+    badgeLabel = t(lang, `common.status.${badgeStatus}`);
+  }
+  // 截止后签到被拒（#2663）：409 后 shouldRevalidate 会重跑 loader，但
+  // 到期规则没跑过时单子仍是 grabbed，所以按 actionData 收起签到卡，只留
+  // 下面的提示。
+  const checkInPastDeadline =
+    actionData !== undefined && "checkInPastNoShowDeadline" in actionData;
 
   return (
     <div className="flex flex-col gap-4">
@@ -1739,16 +1838,7 @@ export default function WorkerAssignmentPage() {
             {/* 标题只放译文纯文本：TranslatedText 是块级元素进不了
                 PageHeader 的 h1（#807）。 */}
             {translatedTitle ?? title}
-            <StatusBadge
-              status={badgeStatus}
-              // 送货类的 Check-in 是取货（#1060）：徽章只显示当前状态，
-              // 所以只有 checkedIn 这一档换文案，其余状态照旧。
-              label={
-                isDelivery && badgeStatus === "checkedIn"
-                  ? t(lang, "common.status.pickedUp")
-                  : t(lang, `common.status.${badgeStatus}`)
-              }
-            />
+            <StatusBadge status={badgeStatus} label={badgeLabel} />
           </span>
         }
         actions={
@@ -1791,7 +1881,10 @@ export default function WorkerAssignmentPage() {
       {/* No-show 状态卡（#2550）：时间线之后、时间窗口之前。只显示判定
           时间与扣分，不额外显示地址、电话、Pickup Reference（No-show 后
           联系信息已不可见，jobIfContactVisible）。{n} 在这里替换（t 不支持
-          插值，写法同 checkInOpensAtHint）。 */}
+          插值，写法同 checkInOpensAtHint）。申诉（#2622）按 loader 下发的
+          noShowAppeal 分流：none 渲染申诉表单（只收说明、不收照片，#2619），
+          pending 显示「申诉处理中」，已裁定的两者都不显示。提交后单子仍是
+          withdrawn，表单随 loader 重跑换成「申诉处理中」。 */}
       {noShowAtText !== null && noShowDeduction !== null && (
         <Card>
           <h3 className="text-base font-semibold">
@@ -1808,6 +1901,43 @@ export default function WorkerAssignmentPage() {
               .split("{n}")
               .join(String(noShowDeduction))}
           </p>
+          {noShowAppeal === "none" && (
+            <Form
+              method="post"
+              encType="multipart/form-data"
+              className="mt-3 flex flex-col gap-3"
+            >
+              <input
+                type="hidden"
+                name="intent"
+                value="raiseNoShowAppeal"
+              />
+              <Field
+                label={t(
+                  lang,
+                  "worker.assignment.noShow.appeal.statementLabel",
+                )}
+                error={noShowAppealStatementError}
+              >
+                {(control) => (
+                  <Textarea
+                    name="noShowAppealStatement"
+                    required
+                    maxLength={MAX_CLAIM_DESCRIPTION_LENGTH}
+                    {...control}
+                  />
+                )}
+              </Field>
+              <Button type="submit" disabled={busy}>
+                {t(lang, "worker.assignment.noShow.appeal.button")}
+              </Button>
+            </Form>
+          )}
+          {noShowAppeal === "pending" && (
+            <p className="mt-3 text-sm font-medium">
+              {t(lang, "worker.assignment.noShow.appeal.pending")}
+            </p>
+          )}
         </Card>
       )}
       <Card>
@@ -1907,12 +2037,11 @@ export default function WorkerAssignmentPage() {
         </p>
       )}
       {/* 截止后签到被拒（#2550）：固定提示，代替通用冲突提示。 */}
-      {actionData !== undefined &&
-        "checkInPastNoShowDeadline" in actionData && (
-          <Alert tone="destructive">
-            {t(lang, "worker.assignment.noShow.checkInPastDeadline")}
-          </Alert>
-        )}
+      {checkInPastDeadline && (
+        <Alert tone="destructive">
+          {t(lang, "worker.assignment.noShow.checkInPastDeadline")}
+        </Alert>
+      )}
       {actionData !== undefined && "abandonSeverityChanged" in actionData && (
         <p className="text-sm text-destructive">
           {t(lang, "worker.assignment.abandon.severityChanged")}
@@ -2122,7 +2251,7 @@ export default function WorkerAssignmentPage() {
       {/* 到场签到（#320）；送货类单这是取货（#690，GLOSSARY「Check-in」）：
           区块标题、按钮与照片标签换成取货文案，action 仍是 intent=checkIn
           （不新增列，取货时间就是 checkedInAt）。 */}
-      {status === "grabbed" && (
+      {status === "grabbed" && !checkInPastDeadline && (
         <Card>
           <h3 className="text-base font-semibold">
             {t(

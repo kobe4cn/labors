@@ -298,6 +298,13 @@ describe("i18n 字典", () => {
     }
   });
 
+  // #2620：Dispute 队列来源列的 No-show 申诉文案。No-show 按 GLOSSARY
+  // 保留英文（不译）。
+  it("Operator Dispute 队列来源列 No-show 申诉的 en / zh-CN 文案（#2620）", () => {
+    expect(t("en", "operator.disputes.origin.noShow")).toBe("No-show appeal");
+    expect(t("zh-CN", "operator.disputes.origin.noShow")).toBe("No-show 申诉");
+  });
+
   // #1171 对应验收标准 3：en 字典不受影响，6 个改动的键保持原文。
   it("en 字典的 6 个改动键保持原文（#1171）", () => {
     const expected: [MessageKey, string][] = [

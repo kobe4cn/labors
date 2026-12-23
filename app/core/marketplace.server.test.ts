@@ -1896,6 +1896,66 @@ describe("No-show 规则的服务端组装（#2547）", () => {
   });
 });
 
+describe("No-show 自动取消规则的服务端组装（#2553）", () => {
+  // serverClock 读系统时间，同 #393：只 fake Date 推时间。
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("生产的 dueRules 注入了 noShowAutoCancelRule（排在 noShowRule 之后、refundDispatchRule 之前）：判定后推过时限，同一轮 advanceToNow 把 Job 变 cancelled 并全额退款", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-10T08:00:00.000Z"));
+    const { getServerMarketplace } = await import("./marketplace.server");
+    const marketplace = getServerMarketplace();
+    await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const job = await publishOpenJob(marketplace);
+    await succeedPayment(job.id);
+    const assignment = await marketplace.grab("worker-1", job.id);
+    expect(assignment.status).toBe("grabbed");
+
+    // 判定轮：09:30（Time Window 开始 09:00 + 默认宽限 30 分钟）。
+    vi.setSystemTime(new Date("2026-12-10T09:30:00.000Z"));
+    await marketplace.advanceToNow();
+    const judged = await marketplace.getAssignment(assignment.id);
+    expect(judged?.status).toBe("withdrawn");
+    expect(judged?.noShowAt?.getTime()).toBe(
+      new Date("2026-12-10T09:30:00.000Z").getTime(),
+    );
+
+    // 自动取消轮：11:30（判定 09:30 + 2 小时，早于 Time Window 结束 12:00）。
+    // 没接进 dueRules（或落到了下一轮）的话，cancelled 与退款分录要等下一轮。
+    vi.setSystemTime(new Date("2026-12-10T11:30:00.000Z"));
+    await marketplace.advanceToNow();
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("cancelled");
+    const entries = await marketplace.getLedger();
+    expect(
+      entries.filter((entry) => entry.memo === "Refund Secured Amount"),
+    ).toEqual([
+      expect.objectContaining({
+        from: `SECURED:${job.id}`,
+        to: "REQUESTER:requester-1",
+        amount: 15_000,
+        jobId: job.id,
+      }),
+    ]);
+    expect(
+      entries.filter((entry) => entry.memo === "Refund Service Fee"),
+    ).toEqual([
+      expect.objectContaining({
+        from: "FEE",
+        to: "REQUESTER:requester-1",
+        amount: 780,
+        jobId: job.id,
+      }),
+    ]);
+  });
+});
+
 describe("补付作废规则的服务端组装（#2328）", () => {
   // serverClock 读系统时间，同 #393：只 fake Date 推时间。
   afterEach(() => {

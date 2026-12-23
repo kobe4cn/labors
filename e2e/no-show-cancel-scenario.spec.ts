@@ -1,0 +1,174 @@
+// No-show 场景走通（#2603，父票 #2552 的 Scenario）：Requester 登录，从
+// 「我的 Job」进入已判 No-show 的 Job 详情，看到 No-show 卡片（判定时间、
+// 自动取消时限、Job 价格与 Service Fee 两行退款金额，ADR 0004），点
+// 「取消并全额退款」并确认（#2602 打通的取消流程，ADR 0022），Job 显示
+// 已取消，退款卡金额 = Job 价格 + Service Fee（推进一次后两行都是已退）。
+//
+// 没有 No-show 种子数据：把 Time Window 开始挪到 2 小时前，跑一轮
+// noShowRule 判定（同 main-flow 的 #2602 / #2547 用例）。退款派发照
+// refund-flow 的约定：取消只记账本，测试进程 advanceRefunds() 推进一次，
+// Stripe 桩收到退款后详情页才从 Refund processing 换成 Refunded。
+import { expect, test, type Page } from "@playwright/test";
+
+import { FakeNotifier } from "../app/core/fakes";
+import { noShowRule } from "../app/core/no-show-rule";
+import { advanceRefunds, pool, repo } from "./support/db";
+import { grab, publishE2eJob } from "./support/flow";
+import { login } from "./support/login";
+
+const REQUESTER_PHONE = "+64210000001";
+
+/** 金额在界面上的文案（Money 组件：NZ$ 加两位小数）。 */
+function nzd(cents: number): string {
+  return `NZ$${(cents / 100).toFixed(2)}`;
+}
+
+/** 详情页 h1 里的状态徽章文案（Requester 视角）。 */
+function statusBadge(page: Page, status: string) {
+  return page.getByRole("heading", { level: 1 }).getByText(status, {
+    exact: true,
+  });
+}
+
+/** 时刻行的展示串（formatDateTime：日期 + 时间，en-NZ）。 */
+const MOMENT_PATTERN = /\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m/;
+
+/** Requester 登录后从主导航「My jobs」进列表，按标题点进这张 Job 的详情。 */
+async function openJobDetailFromMyJobs(page: Page, title: string, jobId: string) {
+  await login(page, REQUESTER_PHONE, "/");
+  const nav = page.getByRole("navigation", {
+    name: "Requester main navigation",
+  });
+  const myJobs = nav.getByRole("link", { name: "My jobs" });
+  await myJobs.click();
+  await expect(page).toHaveURL(/\/requester\/jobs$/);
+
+  const detailPath = `/requester/jobs/${jobId}`;
+  const row = page
+    .getByRole("row")
+    .filter({ has: page.locator(`a[href="${detailPath}"]`) });
+  await expect(row).toHaveCount(1);
+  const titleLink = row.getByRole("link", { name: title });
+  await expect(titleLink).toHaveCount(1);
+  await titleLink.click();
+  await expect(page).toHaveURL(new RegExp(`${detailPath}$`));
+  await expect(page.getByRole("heading", { name: title })).toBeVisible();
+}
+
+test("已判 No-show 的 Job：详情页 No-show 卡片 → 取消并全额退款 → Cancelled，退款卡 Job 价格与 Service Fee 两行全退（#2603）", async ({
+  page,
+}) => {
+  const job = await publishE2eJob("requester-1", "E2E no-show card job");
+  // 现建 Worker 抢单：判 No-show 扣 Reliability，不弄脏共享的 worker-1
+  //（同 #2602 的用例）。
+  const grabber = await repo.createUser({
+    phone: "+64210002603",
+    role: "worker",
+  });
+  const assignment = await grab(grabber.id, job.id);
+  // 挪过 No-show 截止（窗口开始 2 小时前）再跑一轮规则判定（生产里在
+  // 调度进程的 advanceToNow 里跑）。end 留 3 小时：自动取消时限取
+  // min(noShowAt + 2h, end) = noShowAt + 2h，断言不至于两种取值都相等。
+  const moved = await pool.query(
+    "update jobs set time_window_start = now() - interval '2 hours', time_window_end = now() + interval '3 hours' where id = $1",
+    [job.id],
+  );
+  expect(moved.rowCount).toBe(1);
+  await noShowRule({ repo, notifier: new FakeNotifier() })(new Date());
+  const judged = await repo.getAssignment(assignment.id);
+  expect(judged?.status).toBe("withdrawn");
+  expect(judged?.noShowAt).toBeInstanceOf(Date);
+  expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+
+  // 1. Requester 从「我的 Job」进详情：No-show 卡片在——标题、判定时间、
+  //    自动取消时限、Job 价格与 Service Fee 两行退款金额（ADR 0004）。
+  await openJobDetailFromMyJobs(page, "E2E no-show card job", job.id);
+  const noShowHeading = page.getByRole("heading", {
+    name: "Worker marked as No-show",
+    exact: true,
+  });
+  await expect(noShowHeading).toHaveCount(1);
+  const noShowCard = page.locator("div", { has: noShowHeading }).last();
+  const markedAt = noShowCard.getByText("Marked at", { exact: true });
+  await expect(markedAt).toBeVisible();
+  await expect(markedAt.locator("..")).toContainText(MOMENT_PATTERN);
+  const autoCancelAt = noShowCard.getByText("Auto-cancel deadline", {
+    exact: true,
+  });
+  await expect(autoCancelAt).toBeVisible();
+  await expect(autoCancelAt.locator("..")).toContainText(MOMENT_PATTERN);
+  await expect(
+    noShowCard.getByText("Job price", { exact: true }).locator(".."),
+  ).toContainText(nzd(12000));
+  await expect(
+    noShowCard.getByText("Service Fee", { exact: true }).locator(".."),
+  ).toContainText(nzd(630));
+
+  // 2. 点卡片上的「Cancel and refund in full」→ #2602 的全退确认框
+  //    （Job 价格与 Service Fee 两行退回金额），确认按钮是通用「Cancel job」。
+  const refundButton = page.getByRole("button", {
+    name: "Cancel and refund in full",
+  });
+  await expect(refundButton).toHaveCount(1);
+  await refundButton.click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toBeVisible();
+  await expect(
+    dialog.getByText(
+      "The worker was marked as a no-show. Cancelling will refund everything you paid for this job:",
+    ),
+  ).toBeVisible();
+  await dialog.getByRole("button", { name: "Cancel job" }).click();
+
+  // 3. 取消成功：徽章 Cancelled，No-show 卡片消失，取消入口也消失。
+  await expect(statusBadge(page, "Cancelled")).toBeVisible();
+  await expect(noShowHeading).toHaveCount(0);
+  await expect(refundButton).toHaveCount(0);
+
+  // 4. 退款卡金额 = Job 价格 + Service Fee：账本记了退款分录、网关还没
+  //    退（调度没推进）时先显示 Refund processing 两行（#1875 的规则）。
+  const processingHeading = page.getByRole("heading", {
+    name: "Refund processing",
+    exact: true,
+  });
+  await expect(processingHeading).toHaveCount(1);
+  const processingCard = processingHeading.locator("..");
+  await expect(
+    processingCard.getByText("Job price", { exact: true }).locator(".."),
+  ).toContainText(nzd(12000));
+  await expect(
+    processingCard.getByText("Service Fee", { exact: true }).locator(".."),
+  ).toContainText(nzd(630));
+
+  // 5. 推进一次退款派发：两行都换成已退，金额与卡片上一致（ADR 0022
+  //    全额退，含 Service Fee）。账本 SECURED 与 FEE 各退一笔。
+  await advanceRefunds();
+  await page.reload();
+  await expect(statusBadge(page, "Cancelled")).toBeVisible();
+  const refundedHeading = page.getByRole("heading", {
+    name: "Refunded",
+    exact: true,
+  });
+  await expect(refundedHeading).toHaveCount(1);
+  const refundedCard = refundedHeading.locator("..");
+  await expect(
+    refundedCard.getByText("Job price", { exact: true }).locator(".."),
+  ).toContainText(nzd(12000));
+  await expect(
+    refundedCard.getByText("Service Fee", { exact: true }).locator(".."),
+  ).toContainText(nzd(630));
+  await expect(
+    page.getByRole("heading", { name: "Refund processing", exact: true }),
+  ).toHaveCount(0);
+  const refunds = (await repo.listLedgerEntries())
+    .filter((entry) => entry.jobId === job.id && entry.to === "REQUESTER:requester-1")
+    .map(({ from, amount, memo }) => ({ from, amount, memo }));
+  expect(refunds).toEqual([
+    {
+      from: `SECURED:${job.id}`,
+      amount: 12000,
+      memo: "Refund Secured Amount",
+    },
+    { from: "FEE", amount: 630, memo: "Refund Service Fee" },
+  ]);
+});

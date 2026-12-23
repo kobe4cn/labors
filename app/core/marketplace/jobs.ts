@@ -15,6 +15,8 @@ import { netForJob, refundEntriesForJob } from "../job-refund";
 import type { LedgerEntry, NewLedgerEntry } from "../ledger";
 import { assertCents, MAX_JOB_PRICE_CENTS } from "../money";
 import type { Cents } from "../money";
+import { canReopen } from "../no-show-reopen";
+import { DEFAULT_NO_SHOW_GRACE_MINUTES, noShowGraceMinutesOf } from "../no-show";
 import { opsAlert } from "../ops-alert";
 import { canPayTopUp, exceedsPaymentLimit } from "../payment-limit";
 import { PaymentIntentConflictError, RefundAlreadyCompletedError } from "../ports";
@@ -525,6 +527,30 @@ export interface JobCommands {
    */
   cancelJob(requesterId: string, jobId: string): Promise<Job>;
   /**
+   * 该 Job 的 Requester 把已判 No-show 的单重新放出（#2658，ADR 0022）：
+   * Job 回 open 并写 reopenedAt = now，价格不变、Service Fee 不退、账本
+   * 不追加分录（ADR 0004 边界 1：重新放出没有可退的钱）；No-show 行
+   * 原样保留（withdrawn + noShowAt），Job 回到抢单列表、别的 Worker
+   * 可以再 Grab（#2598 放宽的唯一索引兜住）。门槛（#2533 已拍板补充，
+   * canReopen）：Time Window 剩余时间 ≥ 宽限 + 60 分钟路程、相等算
+   * 可以——不够就拒绝且什么都不写，避免放出后立刻到期全额退款
+   *（#2556）。#2558 会给本命令加 newEnd 参数延长结束时间，本票先按
+   * 现有 end 判。别人的 Job、不存在、不是 grabbed、当前 Assignment
+   * 不是 withdrawn + noShowAt 都抛错且不改动；与取消（含 #2553 的
+   * 自动取消）并发时只有一方成功——条件更新按
+   * preconditionOf("withdrawn") 走 transitionAssignmentAndJobWithEntries，
+   * 同一 Job 上有 seq 更大且未放弃的 Assignment 时被仓储条件挡下
+   *（#2657），输的一方报 concurrent state change。
+   */
+  reopenAfterNoShow(requesterId: string, jobId: string): Promise<Job>;
+  /**
+   * reopenAfterNoShow 的门槛查询（#2658）：能重新放出返回 true。
+   * Job 不存在、不是本人名下、不是 grabbed、当前 Assignment 不是
+   * withdrawn + noShowAt、或剩余时间不够时返回 false——查询不抛错、
+   * 不写任何东西，页面按钮的可用性按它判断。
+   */
+  canReopenAfterNoShow(requesterId: string, jobId: string): Promise<boolean>;
+  /**
    * 该 Job 的 Requester 隐藏支付失败的单（#1413，#695 决定 Q2=A）：
    * 经 repo.hideFailedJob 写 hiddenAt（时间取 marketplace 时钟），不
    * 动账本、不调网关、不发通知——隐藏只是列表过滤的标记，付款记录
@@ -725,6 +751,10 @@ export interface JobCommands {
  * 条件更新按 preconditionOf("withdrawn", snapshot)：Job 离开 grabbed
  * 只会发生一次，重复提交或与再 Grab、并发取消相撞时返回 undefined，
  * 这里转成 concurrent state change 错误（与 cancelJob 同文案）。
+ * 旧快照在「重新放出 + 被别人再 Grab」之后 Job 又是 grabbed、A1 仍是
+ * withdrawn，常规前置全部吻合——这种情况由仓储条件挡下（同一 Job 上
+ * 有 seq 更大且未放弃的 Assignment 就拒绝写，#2657），调用方拿到的是
+ * 同一个 concurrent state change，不会取消被再 Grab 的整单。
  * #2553 的自动取消规则复用这个函数。
  */
 export async function cancelNoShowJob(
@@ -750,6 +780,24 @@ export async function cancelNoShowJob(
     );
   }
   return { ...job, status: "cancelled" };
+}
+
+/**
+ * 该 Job 的 No-show 宽限分钟数（#2658 的重新放出用）：口径与
+ * assignments.ts 的 noShowGraceFor 相同——读 Category 当前值（#2533
+ * D2：不读 Job 快照），没有 categoryId 或查不到时按
+ * DEFAULT_NO_SHOW_GRACE_MINUTES 兜底。本文件独立一份，不去改
+ * assignments.ts / no-show.ts（同票并行子票都在动那两个文件）。
+ */
+async function noShowGraceFor(repo: Repository, job: Job): Promise<number> {
+  const categoryId = job.category?.categoryId;
+  if (categoryId === undefined) {
+    return DEFAULT_NO_SHOW_GRACE_MINUTES;
+  }
+  const category = await repo.getCategory(categoryId);
+  return category === undefined
+    ? DEFAULT_NO_SHOW_GRACE_MINUTES
+    : noShowGraceMinutesOf(category);
 }
 
 export function createJobCommands(ctx: MarketplaceContext): JobCommands {
@@ -1705,6 +1753,89 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         throw new Error(`job ${jobId} is no longer open`);
       }
       return cancelled;
+    },
+
+    async reopenAfterNoShow(requesterId, jobId) {
+      const job = await repo.getJob(jobId);
+      if (job === undefined) {
+        throw new Error(`job ${jobId} not found`);
+      }
+      if (
+        job.requesterId !== requesterId ||
+        // 重新放出只对已判 No-show、还在 grabbed 等处理的 Job（#2658）。
+        job.status !== "grabbed"
+      ) {
+        throw new Error(
+          `job ${jobId} in status ${job.status} cannot be reopened by requester ${requesterId}`,
+        );
+      }
+      // 当前 Assignment 同 cancelJob 的口径（#2602：一张 Job 可能同时有
+      // No-show 行和新 Grab 行，取最后一条）。重新放出只认 withdrawn +
+      // noShowAt 的 No-show 行；A1 原样传（状态、noShowAt 都不动）。
+      const active = currentAssignmentForJob(
+        await repo.listAssignments(),
+        job.id,
+      );
+      if (
+        active === undefined ||
+        active.status !== "withdrawn" ||
+        active.noShowAt === undefined
+      ) {
+        throw new Error(
+          `job ${jobId} cannot be reopened by requester ${requesterId}: assignment in status ${
+            active === undefined ? "missing" : active.status
+          }`,
+        );
+      }
+      // 门槛在写之前核对（#2533 已拍板：剩余 ≥ 宽限 + 60 分钟路程）：
+      // 不够时抛错，Job、Assignment、账本都不动。
+      const now = clock.now();
+      if (!canReopen(job, await noShowGraceFor(repo, job), now)) {
+        throw new Error(
+          `job ${jobId} cannot be reopened by requester ${requesterId}: not enough time left before the Time Window ends`,
+        );
+      }
+      // Assignment 条件更新 + Job 回 open + reopenedAt 在同一个事务
+      // （transitionAssignmentAndJobWithEntries 的 jobPatch，#2658）：
+      // entries 为空——重新放出不动账本。与取消、再 Grab 并发时只有
+      // 一方成功（前置条件 + #2657 的仓储条件），undefined 转成
+      // concurrent state change（同 cancelNoShowJob 的口径）。
+      const next = await repo.transitionAssignmentAndJobWithEntries(
+        active,
+        preconditionOf("withdrawn", active),
+        "open",
+        [],
+        { reopenedAt: now },
+      );
+      if (next === undefined) {
+        throw new Error(
+          `job ${jobId} cannot be reopened by requester ${requesterId}: concurrent state change`,
+        );
+      }
+      return { ...job, status: "open", reopenedAt: now };
+    },
+
+    async canReopenAfterNoShow(requesterId, jobId) {
+      const job = await repo.getJob(jobId);
+      if (
+        job === undefined ||
+        job.requesterId !== requesterId ||
+        job.status !== "grabbed"
+      ) {
+        return false;
+      }
+      const active = currentAssignmentForJob(
+        await repo.listAssignments(),
+        job.id,
+      );
+      if (
+        active === undefined ||
+        active.status !== "withdrawn" ||
+        active.noShowAt === undefined
+      ) {
+        return false;
+      }
+      return canReopen(job, await noShowGraceFor(repo, job), clock.now());
     },
 
     async hideJob(requesterId, jobId) {

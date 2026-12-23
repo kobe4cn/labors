@@ -25,6 +25,7 @@ import {
   BadFaithFlagStateError,
   createDisputes,
   DisputeAccessError,
+  DisputeAlreadyExistsError,
   DisputeSelfConfirmationError,
   DisputeStateError,
   DisputeVerdictError,
@@ -37,6 +38,7 @@ import {
 import type { DisputeStore } from "./dispute";
 import { MAX_CLAIM_DESCRIPTION_LENGTH } from "./warranty-claim";
 import { checkInOpensAt } from "./check-in-rejected";
+import { noShowRule } from "./no-show-rule";
 import type { Assignment, AssignmentPrecondition, Job } from "./ports";
 import { matchesAssignmentPrecondition } from "./marketplace/shared";
 import { disputeStoreContract } from "./dispute-contract";
@@ -797,6 +799,48 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     return { ...ctx, assignment: submitted, assignmentId: submitted.id };
   }
 
+  /** setup 后发布一个一般类目的 Job（No-show / 申诉用例共用）：窗口
+   * 12-11 10:00–14:00Z，默认宽限 30 分钟，10:30 到 No-show 截止。 */
+  async function publishLoungeJob(
+    ctx: Awaited<ReturnType<typeof setup>>,
+    requesterId = "r1",
+  ) {
+    return ctx.marketplace.publishJob({
+      requesterId,
+      title: "Steam-clean lounge carpet",
+      description: { text: "Lounge carpet 25 m².", lang: "en" },
+      price: 10_000,
+      categoryId: "general-repair",
+      timeWindow: {
+        start: new Date("2026-12-11T10:00:00.000Z"),
+        end: new Date("2026-12-11T14:00:00.000Z"),
+      },
+    });
+  }
+
+  /** setup 后把一个 Job 推进到 No-show 判定（withdrawn + noShowAt，
+   * #2533 decided D1）：openNoShowAppeal 用例的公共起点。照
+   * marketplace.test.ts 的 noShowJudgedPlumbingAssignment：不 Check-in、
+   * 拨过 Time Window 开始 + 默认宽限 30 分钟，跑一轮 noShowRule。 */
+  async function noShowCtx(
+    requesterId = "r1",
+    base?: Awaited<ReturnType<typeof setup>>,
+  ): Promise<Ctx> {
+    const ctx = base ?? (await setup());
+    const job = await publishLoungeJob(ctx, requesterId);
+    const grabbed = await ctx.marketplace.grab("w1", job.id);
+    const judgedAt = new Date("2026-12-11T10:30:00.000Z");
+    ctx.clock.set(judgedAt);
+    await noShowRule({ repo: ctx.repo, notifier: new FakeNotifier() })(
+      ctx.clock.now(),
+    );
+    const judged = await ctx.marketplace.getAssignment(grabbed.id);
+    if (judged?.status !== "withdrawn" || judged.noShowAt === undefined) {
+      throw new Error("expected the assignment to be judged no-show");
+    }
+    return { ...ctx, job, assignment: judged, assignmentId: judged.id };
+  }
+
   it("ensure 惰性新建 Dispute 记录，重复 ensure 返回同一条", async () => {
     const { disputes, job, assignmentId } = await disputedCtx();
     expect(await disputes.get(assignmentId)).toBeUndefined();
@@ -891,6 +935,161 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     ).rejects.toThrow(DisputeStateError);
     expect(photos.puts).toEqual([]);
   });
+
+  // ── openNoShowAppeal（#2619，Worker 发起 No-show 申诉）──────────────
+
+  it("openNoShowAppeal：本人对已判 No-show 的单发起申诉——kind = noShow、raisedBy 与 statement 写入、photoRefs 为空，Assignment 仍 withdrawn（验收标准 1）", async () => {
+    const { disputes, repo, job, assignmentId, assignment } = await noShowCtx();
+    expect(await disputes.get(assignmentId)).toBeUndefined();
+
+    const record = await disputes.openNoShowAppeal("w1", assignmentId, {
+      text: "I checked in at 10:05 but the app showed an error.",
+      lang: "en",
+    });
+
+    expect(record).toEqual({
+      assignmentId,
+      jobId: job.id,
+      kind: "noShow",
+      raisedBy: "w1",
+      statement: {
+        text: "I checked in at 10:05 but the app showed an error.",
+        lang: "en",
+      },
+      photoRefs: [],
+    });
+    expect(await disputes.get(assignmentId)).toEqual(record);
+    // No-show 单停在 withdrawn：noShowAt 不动、不产生 rejected → disputed 的推进
+    const after = await repo.getAssignment(assignmentId);
+    expect(after?.status).toBe("withdrawn");
+    expect(after?.noShowAt?.getTime()).toBe(assignment.noShowAt?.getTime());
+  });
+
+  it("openNoShowAppeal：同一 No-show 重复申诉抛 DisputeAlreadyExistsError，记录仍只有一条、statement 不被覆盖（验收标准 1）", async () => {
+    const { disputes, assignmentId } = await noShowCtx();
+    await disputes.openNoShowAppeal("w1", assignmentId, {
+      text: "First appeal.",
+      lang: "en",
+    });
+
+    await expect(
+      disputes.openNoShowAppeal("w1", assignmentId, {
+        text: "Second attempt overwrites?",
+        lang: "en",
+      }),
+    ).rejects.toThrow(DisputeAlreadyExistsError);
+
+    const records = await disputes.listAll();
+    expect(records).toHaveLength(1);
+    expect(records[0]?.statement).toEqual({ text: "First appeal.", lang: "en" });
+  });
+
+  it("openNoShowAppeal：不是本单 Worker 时抛 DisputeStateError，不写记录（验收标准 2）", async () => {
+    const { disputes, assignmentId } = await noShowCtx();
+    await expect(
+      disputes.openNoShowAppeal("w2", assignmentId, {
+        text: "Not my assignment.",
+        lang: "en",
+      }),
+    ).rejects.toThrow(DisputeStateError);
+    expect(await disputes.get(assignmentId)).toBeUndefined();
+  });
+
+  /** 没判 No-show 的四种单子：状态各异，都到不了申诉。 */
+  async function notNoShowCtx(kind: "grabbed" | "rejected" | "abandoned" | "missing") {
+    if (kind === "rejected") {
+      const ctx = await rejectedCtx();
+      return { disputes: ctx.disputes, assignmentId: ctx.assignmentId };
+    }
+    const ctx = await setup();
+    if (kind === "missing") {
+      return { disputes: ctx.disputes, assignmentId: "missing-assignment" };
+    }
+    const job = await publishLoungeJob(ctx);
+    const grabbed = await ctx.marketplace.grab("w1", job.id);
+    if (kind === "abandoned") {
+      const abandoned = await ctx.marketplace.abandon("w1", grabbed.id);
+      expect(abandoned.status).toBe("withdrawn");
+      expect(abandoned.noShowAt).toBeUndefined();
+      return { disputes: ctx.disputes, assignmentId: abandoned.id };
+    }
+    return { disputes: ctx.disputes, assignmentId: grabbed.id };
+  }
+
+  it.each([
+    { label: "仍 grabbed（没到 No-show 截止）", kind: "grabbed" },
+    { label: "rejected（Dispute 走 raiseDispute，不是这里）", kind: "rejected" },
+    {
+      label: "withdrawn 但 noShowAt 为空（Abandonment，不是 No-show）",
+      kind: "abandoned",
+    },
+    { label: "Assignment 不存在", kind: "missing" },
+  ] as const)(
+    "openNoShowAppeal：没判 No-show 的单被拒（$label），不写记录（验收标准 2）",
+    async ({ kind }) => {
+      const { disputes, assignmentId } = await notNoShowCtx(kind);
+      await expect(
+        disputes.openNoShowAppeal("w1", assignmentId, {
+          text: "I was there.",
+          lang: "en",
+        }),
+      ).rejects.toThrow(DisputeStateError);
+      expect(await disputes.get(assignmentId)).toBeUndefined();
+    },
+  );
+
+  // ── 说明走 validateDisputeStatement（#2619 验收标准 2，恶意输入类别照
+  // app/test/malicious-inputs.ts）。validator 放行 LF 多行正文（#1328），
+  // 所以以 validator 的裁决为准：拒的一律不生成 Dispute，放行的只按
+  // 归一后的值落库（控制字符除 LF 外不落库）。
+  function statementVerdictOf(text: unknown) {
+    try {
+      return {
+        accepted: true,
+        parsed: validateDisputeStatement({ text, lang: "en" }),
+      } as const;
+    } catch (error) {
+      return { accepted: false, message: (error as Error).message } as const;
+    }
+  }
+
+  async function expectStatementFollowsValidator(text: unknown) {
+    const { disputes, assignmentId } = await noShowCtx();
+    const verdict = statementVerdictOf(text);
+    const outcome = await disputes
+      .openNoShowAppeal("w1", assignmentId, { text, lang: "en" })
+      .then(
+        (record) => ({ record }),
+        (error: Error) => ({ error }),
+      );
+    if (!verdict.accepted) {
+      // validator 拒的命令同样拒，错误文字一字不差；不生成 Dispute
+      expect("error" in outcome).toBe(true);
+      if ("error" in outcome) {
+        expect(outcome.error.message).toBe(verdict.message);
+      }
+      expect(await disputes.get(assignmentId)).toBeUndefined();
+      return;
+    }
+    expect("record" in outcome).toBe(true);
+    if ("record" in outcome) {
+      expect(outcome.record.statement).toEqual(verdict.parsed);
+      expect(outcome.record.kind).toBe("noShow");
+    }
+  }
+
+  it.each(controlChars)(
+    "openNoShowAppeal 说明含控制字符（$label）：按 validateDisputeStatement 的裁决处理，拒的不写记录（验收标准 2）",
+    async ({ value }) => expectStatementFollowsValidator(value),
+  );
+  it.each(emptyAndLong)(
+    "openNoShowAppeal 说明为空或超长（$label）：被拒、不写记录（验收标准 2）",
+    async ({ value }) => expectStatementFollowsValidator(value),
+  );
+  it.each(nonStrings)(
+    "openNoShowAppeal 说明不是字符串（$label）：被拒、不写记录（验收标准 2）",
+    async ({ value }) => expectStatementFollowsValidator(value),
+  );
 
   it.each([
     { kind: "payWorker" as const, worker: 10_000, requester: 0 },

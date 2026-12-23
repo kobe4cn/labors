@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
-import { emptyAndLong } from "../test/malicious-inputs";
+import { allMaliciousStrings, emptyAndLong } from "../test/malicious-inputs";
 import {
   identityStatusOf,
   type IdentityVerification,
@@ -158,6 +158,67 @@ export function identityVerificationStoreContract(
       // 旧记录还在，seq 更小
       expect(latest?.seq).toBeGreaterThan(first.record.seq);
     });
+
+    it("findById 按 id 取到对应记录（#2648）", async () => {
+      await store.submit(submissionFor("worker-1", "iv-1"));
+      const verified = await verify(store, "worker-2", "iv-2");
+      expectSameRecord(await store.findById("iv-2"), verified);
+      const pending = await store.findById("iv-1");
+      expect(pending?.workerId).toBe("worker-1");
+      expect(pending?.status).toBe("pending");
+    });
+
+    it("findById：id 不存在返回 undefined（#2648）", async () => {
+      await store.submit(submissionFor("worker-1", "iv-1"));
+      expect(await store.findById("iv-missing")).toBeUndefined();
+    });
+
+    it.each(allMaliciousStrings.map((malicious) => [malicious.label, malicious.value] as const))(
+      "findById：形状非法的 id（%s）返回 undefined、不抛错（#2648）",
+      async (_label, id) => {
+        await store.submit(submissionFor("worker-1", "iv-1"));
+        await expect(store.findById(id)).resolves.toBeUndefined();
+      },
+    );
+
+    it("latestVerifiedFor：通过后又重新提交（pending）时仍返回那条 verified 记录（#2648）", async () => {
+      const verified = await verify(store, "worker-1", "iv-1");
+      const resubmitted = await store.submit(submissionFor("worker-1", "iv-2"));
+      if (!resubmitted.ok) throw new Error("重新 submit 应该成功");
+      // 前提：latestFor 此时拿到的是没有密文的 pending 记录
+      expect((await store.latestFor("worker-1"))?.id).toBe("iv-2");
+      const latestVerified = await store.latestVerifiedFor("worker-1");
+      expectSameRecord(latestVerified, verified);
+      expect(latestVerified?.legalNameEnc).toBe(LEGAL_NAME_ENC);
+    });
+
+    it("latestVerifiedFor：多条 verified 时取 seq 最大的一条，不串到别的 Worker（#2648）", async () => {
+      await verify(store, "worker-1", "iv-1");
+      const newer = await verify(store, "worker-1", "iv-2", { expiresOn: "2029-01-31" });
+      await verify(store, "worker-2", "iv-3");
+      expectSameRecord(await store.latestVerifiedFor("worker-1"), newer);
+    });
+
+    it("latestVerifiedFor：没有 verified 记录时返回 undefined（#2648）", async () => {
+      await store.submit(submissionFor("worker-1", "iv-1"));
+      await store.review("iv-1", {
+        verified: false,
+        reason: REJECT_REASON,
+        reviewerId: "operator-1",
+        at: REVIEWED_AT,
+      });
+      await store.submit(submissionFor("worker-1", "iv-2"));
+      await verify(store, "worker-2", "iv-3");
+      expect(await store.latestVerifiedFor("worker-1")).toBeUndefined();
+      expect(await store.latestVerifiedFor("worker-never")).toBeUndefined();
+    });
+
+    it.each(allMaliciousStrings.map((malicious) => [malicious.label, malicious.value] as const))(
+      "latestVerifiedFor：形状非法的 workerId（%s）返回 undefined、不抛错（#2648）",
+      async (_label, workerId) => {
+        await expect(store.latestVerifiedFor(workerId)).resolves.toBeUndefined();
+      },
+    );
 
     it("listPending 列出全部待审核记录，按提交顺序", async () => {
       await store.submit(submissionFor("worker-1", "iv-1"));
@@ -535,6 +596,61 @@ export function identityVerificationStoreContract(
       expect(await store.verifiedWorkerIds(["../worker-1", "worker-1"], TODAY)).toEqual(
         new Set(["worker-1"]),
       );
+    });
+
+    async function reject(
+      workerId: string,
+      id: string,
+      reason: string,
+      at: Date,
+    ): Promise<void> {
+      const submitted = await store.submit(submissionFor(workerId, id));
+      if (!submitted.ok) throw new Error(`submit ${id} 应该成功`);
+      const rejected = await store.review(id, {
+        verified: false,
+        reason,
+        reviewerId: "operator-1",
+        at,
+      });
+      if (!rejected.ok) throw new Error(`驳回 ${id} 应该成功`);
+    }
+
+    it("latestRejectedFor：两次驳回取 seq 较大的那条，只返回理由与审核时刻（#2664）", async () => {
+      const LATER = new Date("2026-12-12T09:00:00.000Z");
+      await reject("worker-1", "iv-1", "first reason", REVIEWED_AT);
+      await reject("worker-1", "iv-2", REJECT_REASON, LATER);
+      await store.submit(submissionFor("worker-1", "iv-3"));
+      const result = await store.latestRejectedFor(["worker-1"]);
+      expect([...result.keys()]).toEqual(["worker-1"]);
+      // 值对象只有这两个键：不带密文、照片 ref 等别的字段。
+      expect(result.get("worker-1")).toEqual({ rejectReason: REJECT_REASON, reviewedAt: LATER });
+    });
+
+    it("latestRejectedFor：驳回后又通过仍返回那条驳回；没被驳回过的 Worker 不在 Map 里（#2664）", async () => {
+      await reject("worker-1", "iv-1", REJECT_REASON, REVIEWED_AT);
+      await verify(store, "worker-1", "iv-2");
+      await verify(store, "worker-2", "iv-3");
+      await store.submit(submissionFor("worker-3", "iv-4"));
+      const result = await store.latestRejectedFor(["worker-1", "worker-2", "worker-3"]);
+      expect([...result.keys()]).toEqual(["worker-1"]);
+      expect(result.get("worker-1")?.rejectReason).toBe(REJECT_REASON);
+    });
+
+    it("latestRejectedFor：证件照已删的驳回记录也返回理由；只查传入的 Worker（#2664）", async () => {
+      await reject("worker-1", "iv-1", REJECT_REASON, REVIEWED_AT);
+      await reject("worker-2", "iv-2", "other worker", REVIEWED_AT);
+      await store.markIdPhotoDeleted("iv-1", new Date("2026-12-13T00:00:00.000Z"));
+      const result = await store.latestRejectedFor(["worker-1"]);
+      expect([...result.keys()]).toEqual(["worker-1"]);
+      expect(result.get("worker-1")?.rejectReason).toBe(REJECT_REASON);
+    });
+
+    it("latestRejectedFor：空数组返回空 Map；形状不合格的 id 按没有处理（#2664）", async () => {
+      await reject("worker-1", "iv-1", REJECT_REASON, REVIEWED_AT);
+      expect(await store.latestRejectedFor([])).toEqual(new Map());
+      expect(await store.latestRejectedFor(["../worker-1", "worker-1\u0000"])).toEqual(new Map());
+      const mixed = await store.latestRejectedFor(["../worker-1", "worker-1"]);
+      expect([...mixed.keys()]).toEqual(["worker-1"]);
     });
 
     // 证件照待删查询与「调查中，暂停删除」标记（#2532）：给 #2524 的删除

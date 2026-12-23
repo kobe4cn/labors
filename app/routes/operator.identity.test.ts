@@ -1,14 +1,20 @@
-// /operator/identity 的 loader / action 契约（#2517，身份核验 5b/14）：
-// Operator（general / finance 都放行，ADR 0006；权限列空值 / 脏值按
-// general 处理、同样放行）看到待审核队列（seq 升序），每行带证件照与
-// 自拍的 /photos URL，绝不下发 legalNameEnc / idNumberEnc。驳回必须带
-// 理由：缺失 / 空白 / 控制字符 / 超长 400 reasonMissing、记录留在队列
-// 且无通知；驳回成功后记录离开队列，Worker 恰好收到一条 verified: false
-// 的 identityVerificationReviewed 通知。已审过 / 不存在的 id 都是 409
-// notPending（字典只预埋这一条文案）。未登录 302、Worker / Requester
-// 403（页面与 .data 请求都挡，#339）、跨站 POST 403 且无副作用。理由的
-// 恶意输入矩阵在 app/core/identity-review.test.ts（纯函数层）。mock 写
-// 法照 operator.credentials.test.ts。
+// /operator/identity 的 loader / action 契约（#2517 / #2593，身份核验
+// 5b、5c/14）：Operator（general / finance 都放行，ADR 0006；权限列空值 /
+// 脏值按 general 处理、同样放行）看到待审核队列（seq 升序），每行带证件照
+// 与自拍的 /photos URL，绝不下发 legalNameEnc / idNumberEnc。驳回必须带
+// 理由：缺失 / 空白 400 reasonMissing、控制字符 invalidCharacters、超长
+// reasonTooLong，记录留在队列且无通知；驳回成功后 Worker 恰好收到一条
+// verified: false 的通知。通过必须填晚于今天（NZ）的有效期、法定姓名与
+// 证件号码：任一缺失 / 非法 400 且按字段报错（只回显有效期），成功后两列
+// 存用 workerId 作 AAD 的密文、有效期按 Operator 改过的值保存，Worker
+// 恰好收到一条 verified: true 的通知。已审过 / 不存在的 id 都是 409
+// notPending。未登录 302、Worker / Requester 403（页面与 .data 请求都挡，
+// #339）、跨站 POST 403 且无副作用。理由 / 姓名 / 证件号的恶意输入矩阵在
+// app/core/identity-review.test.ts（纯函数层）。mock 写法照
+// operator.credentials.test.ts。
+// 16a（#2662）：照片 object-contain 完整显示、外包 /photos/:ref 原图链接；
+// 有效期展示按界面语言本地化（日期控件仍是原始 YYYY-MM-DD）；审核成功后
+// redirect 带 ?done=，loader 白名单解析，页面按 role="status" 提示。
 import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createElement, type ComponentType } from "react";
@@ -17,6 +23,11 @@ import { createRoutesStub } from "react-router";
 
 import type { Route } from "./+types/operator.identity";
 import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
+import { MAX_IDENTITY_TEXT_LENGTH } from "../core/identity-review";
+import {
+  DEV_BANK_ACCOUNT_ENCRYPTION_KEYS,
+  decryptSensitiveText,
+} from "../worker/bank-account-crypto.server";
 import { FakeNotifier, InMemoryRepository } from "../core/fakes";
 import { InMemoryIdentityVerificationStore } from "../core/identity-verification";
 import { countingProxy } from "../test/counting-proxy";
@@ -112,6 +123,8 @@ const WORKER_PHONE: Record<string, string> = {
   "worker-1": "+64210000002",
   "worker-2": "+64210000003",
   "worker-3": "+64210000006",
+  "worker-4": "+64210000007",
+  "worker-5": "+64210000008",
 };
 
 async function ensureWorker(id: string) {
@@ -196,10 +209,12 @@ beforeEach(() => {
   // 「没发通知」时也要能列出空列表。
   state.notifier = new FakeNotifier();
   state.identityStore = new InMemoryIdentityVerificationStore();
+  vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", DEV_BANK_ACCOUNT_ENCRYPTION_KEYS);
 });
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllEnvs();
 });
 
 describe("/operator/identity loader：权限门禁", () => {
@@ -320,9 +335,12 @@ describe("/operator/identity loader：队列内容", () => {
     workerName: string;
     typeName: string;
     expiresOn: string;
+    expiresOnText: string;
     submittedAt: string;
     idPhotoUrl: string;
     selfieUrl: string;
+    resubmitted: boolean;
+    lastRejectReason?: string;
   };
 
   async function loadAsOperator(lang?: "zh-CN"): Promise<Row[]> {
@@ -355,9 +373,11 @@ describe("/operator/identity loader：队列内容", () => {
       workerName: "Worker 1",
       typeName: "NZ driver licence",
       expiresOn: first.expiresOn,
+      expiresOnText: "1 Jan 2030",
       submittedAt: "20 Dec 2026, 6:00 pm",
       idPhotoUrl: `/photos/${first.idPhotoRef}`,
       selfieUrl: `/photos/${first.selfieRef}`,
+      resubmitted: false,
     });
     expect(rows[1]!.typeName).toBe("Passport");
     expect(rows[1]!.workerName).toBe("Worker 2");
@@ -372,6 +392,7 @@ describe("/operator/identity loader：队列内容", () => {
     expect(rows[0]!.workerName).toBe("工人 1");
     expect(rows[0]!.typeName).toBe("新西兰驾照");
     expect(rows[0]!.submittedAt).toBe("2026年12月20日 18:00");
+    expect(rows[0]!.expiresOnText).toBe("2030年1月1日");
   });
 
   it("有 displayName 的 Worker：行显示 displayName", async () => {
@@ -427,6 +448,54 @@ describe("/operator/identity loader：队列内容", () => {
     expect(markup).not.toContain("<textarea");
   });
 
+  it("驳回后重新提交：该行 resubmitted 为 true、lastRejectReason 是完整理由；没被驳回过的行为 false / 无理由（#2664）", async () => {
+    const reason = "ID photo is blurry, the licence number cannot be read";
+    await seedPending();
+    const rejected = await state.identityStore!.review("idv-1", {
+      verified: false,
+      reason,
+      reviewerId: "operator-x",
+      at: new Date("2026-12-20T06:00:00Z"),
+    });
+    expect(rejected.ok).toBe(true);
+    await seedPending({ id: "idv-2", submittedAt: new Date("2026-12-21T05:00:00Z") });
+    await seedPending({ id: "idv-3", workerId: "worker-2" });
+
+    const rows = await loadAsOperator();
+
+    expect(rows.map((row) => row.id)).toEqual(["idv-2", "idv-3"]);
+    expect(rows[0]!.resubmitted).toBe(true);
+    expect(rows[0]!.lastRejectReason).toBe(reason);
+    expect(rows[1]!.resubmitted).toBe(false);
+    expect(rows[1]!.lastRejectReason).toBeUndefined();
+    expect("lastRejectReason" in rows[1]!).toBe(false);
+  });
+
+  it("查库次数固定：1 行与 5 行时核验 store 都只调 listPending、latestRejectedFor 各 1 次，不逐行 latestFor（#2664）", async () => {
+    async function storeCallsFor(rowCount: number) {
+      state.repo = new InMemoryRepository();
+      state.identityStore = new InMemoryIdentityVerificationStore();
+      const { route, commitLogin } = await loadRoute();
+      const cookie = await loginOperator(commitLogin, "general");
+      for (let index = 1; index <= rowCount; index += 1) {
+        await seedPending({ id: `idv-${index}`, workerId: `worker-${index}` });
+      }
+      const counted = countingProxy(state.identityStore!);
+      state.identityStore = counted.proxy;
+      const data = (await route.loader(loaderArgs({ Cookie: cookie }))) as {
+        rows: unknown[];
+      };
+      expect(data.rows).toHaveLength(rowCount);
+      return { ...counted.calls };
+    }
+
+    const one = await storeCallsFor(1);
+    const five = await storeCallsFor(5);
+
+    expect(one).toEqual({ listPending: 1, latestRejectedFor: 1 });
+    expect(five).toEqual(one);
+  });
+
   it("查库次数固定：待审行的 Worker 一次批量取回，getUsersByIds / listPending 各只调 1 次，不随行数增长", async () => {
     const { route, commitLogin } = await loadRoute();
     const cookie = await loginOperator(commitLogin, "general");
@@ -455,9 +524,46 @@ describe("/operator/identity loader：队列内容", () => {
   });
 });
 
+describe("/operator/identity loader：?done= 提示参数", () => {
+  it.each([
+    ["approved", "approved"],
+    ["rejected", "rejected"],
+  ] as const)("?done=%s：loader 返回 done=%s", async (param, expected) => {
+    const { route, commitLogin } = await loadRoute();
+    await seedPending();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const data = (await route.loader(
+      loaderArgs({ Cookie: cookie }, `${PAGE_URL}?done=${param}`),
+    )) as { done: unknown };
+
+    expect(data.done).toBe(expected);
+  });
+
+  it("白名单外的值（x / 空串 / 大小写变体）、两个 done 同时出现、没带参数：done 都是 null（不显示提示）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedPending();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    for (const query of [
+      "?done=x",
+      "?done=",
+      "?done=Approved",
+      "?done=approved&done=rejected",
+      "",
+    ]) {
+      const data = (await route.loader(
+        loaderArgs({ Cookie: cookie }, `${PAGE_URL}${query}`),
+      )) as { done: unknown };
+
+      expect(data.done).toBeNull();
+    }
+  });
+});
+
 describe("/operator/identity action：驳回", () => {
   it.each(["general", "finance"] as const)(
-    "%s Operator 提交理由：302 回本页，记录 rejected、理由 trim 后入库、审核人是登录的 Operator（表单塞的 reviewedBy 不生效）",
+    "%s Operator 提交理由：302 回本页带 ?done=rejected，记录 rejected、理由 trim 后入库、审核人是登录的 Operator（表单塞的 reviewedBy 不生效）",
     async (operatorPermission) => {
       const { route, commitLogin } = await loadRoute();
       const created = await seedPending();
@@ -471,7 +577,9 @@ describe("/operator/identity action：驳回", () => {
       )) as Response;
 
       expect(response.status).toBe(302);
-      expect(response.headers.get("Location")).toBe("/operator/identity");
+      expect(response.headers.get("Location")).toBe(
+        "/operator/identity?done=rejected",
+      );
       const saved = await latestRecord();
       expect(saved.status).toBe("rejected");
       expect(saved.rejectReason).toBe("Photo is blurry");
@@ -532,7 +640,10 @@ describe("/operator/identity action：驳回", () => {
       )) as { init: ResponseInit; data: { error?: string } };
 
       expect(result.init.status).toBe(400);
-      expect(result.data).toEqual({ id: created.id, error: "reasonMissing" });
+      expect(result.data).toEqual({
+        id: created.id,
+        errors: { reason: "reasonMissing" },
+      });
     }
 
     expect((await latestRecord()).status).toBe("pending");
@@ -544,18 +655,21 @@ describe("/operator/identity action：驳回", () => {
     );
   });
 
-  it("理由带 NUL 控制字符 / 超过 500 字符：同样 400 reasonMissing，无副作用", async () => {
+  it("理由带 NUL 控制字符：400 invalidCharacters；超过 500 字符：400 reasonTooLong（不再冒充「请填写」）；都无副作用", async () => {
     const { route, commitLogin } = await loadRoute();
     const created = await seedPending();
     const cookie = await loginOperator(commitLogin, "general");
 
-    for (const reason of ["blurry\u0000photo", "あ".repeat(501)]) {
+    for (const [reason, code] of [
+      ["blurry\u0000photo", "invalidCharacters"],
+      ["あ".repeat(501), "reasonTooLong"],
+    ] as const) {
       const result = (await route.action(
         actionArgs(rejectForm(created.id, reason), { Cookie: cookie }),
-      )) as { init: ResponseInit; data: { error?: string } };
+      )) as { init: ResponseInit; data: unknown };
 
       expect(result.init.status).toBe(400);
-      expect(result.data).toEqual({ id: created.id, error: "reasonMissing" });
+      expect(result.data).toEqual({ id: created.id, errors: { reason: code } });
     }
 
     expect((await latestRecord()).status).toBe("pending");
@@ -604,12 +718,12 @@ describe("/operator/identity action：驳回", () => {
     ]);
   });
 
-  it("伪造 intent 值（含本票还没有的 approve）：400，记录不变", async () => {
+  it("伪造 intent 值（大小写变体 / 未知值 / 空串）：400，记录不变", async () => {
     const { route, commitLogin } = await loadRoute();
     const created = await seedPending();
     const cookie = await loginOperator(commitLogin, "general");
 
-    for (const intent of ["approve", "delete", ""]) {
+    for (const intent of ["Approve", "approve ", "delete", ""]) {
       const form = new FormData();
       form.set("id", created.id);
       form.set("intent", intent);
@@ -650,6 +764,527 @@ describe("/operator/identity action：驳回", () => {
     }
 
     expect((await latestRecord()).status).toBe("pending");
+  });
+});
+
+const LEGAL_NAME = "Aroha Te Rangi";
+const ID_NUMBER = "DL123456";
+
+/** 通过表单：id + intent=approve + 有效期 / 姓名 / 证件号（默认合法）。 */
+function approveForm(
+  id: string,
+  fields: Partial<Record<"expiresOn" | "legalName" | "idNumber", string>> = {},
+): FormData {
+  const form = new FormData();
+  form.set("id", id);
+  form.set("intent", "approve");
+  form.set("expiresOn", fields.expiresOn ?? "2031-05-06");
+  form.set("legalName", fields.legalName ?? LEGAL_NAME);
+  form.set("idNumber", fields.idNumber ?? ID_NUMBER);
+  return form;
+}
+
+/** 页面渲染（可带 actionData、?done= 之类的查询串与界面语言），返回静态 HTML。 */
+async function renderPage(
+  cookie: string,
+  actionData?: unknown,
+  query = "",
+  lang?: "zh-CN",
+) {
+  const { route } = await loadRoute();
+  const cookieHeader =
+    lang === undefined
+      ? cookie
+      : `${cookie}; ${await serializeLangCookie(lang)}`;
+  const loaderData = await route.loader(
+    loaderArgs({ Cookie: cookieHeader }, `${PAGE_URL}${query}`),
+  );
+  const Stub = createRoutesStub([
+    {
+      id: "page",
+      path: "/operator/identity",
+      Component: route.default as ComponentType,
+    },
+  ]);
+  return renderToStaticMarkup(
+    createElement(Stub, {
+      initialEntries: ["/operator/identity"],
+      hydrationData: {
+        loaderData: { page: loaderData },
+        ...(actionData === undefined ? {} : { actionData: { page: actionData } }),
+      },
+    }),
+  );
+}
+
+/** markup 里 name=<name> 的 <input>：断言恰好一个后返回它的标签串。 */
+function singleInput(markup: string, name: string): string {
+  const inputs = markup.match(new RegExp(`<input\\b[^>]*name="${name}"[^>]*>`, "g"));
+  expect(inputs).toHaveLength(1);
+  return inputs![0]!;
+}
+
+describe("/operator/identity action：通过", () => {
+  it.each(["general", "finance"] as const)(
+    "%s Operator 通过：302 回本页带 ?done=approved，记录 verified、两列是能用 workerId 解回原文的密文、有效期是 Operator 改过的值，记录离开队列",
+    async (operatorPermission) => {
+      const { route, commitLogin } = await loadRoute();
+      const created = await seedPending();
+      const cookie = await loginOperator(commitLogin, operatorPermission);
+      const form = approveForm(created.id, { legalName: `  ${LEGAL_NAME} ` });
+      form.set("reviewedBy", "evil-operator");
+
+      const response = (await route.action(
+        actionArgs(form, { Cookie: cookie }),
+      )) as Response;
+
+      expect(response.status).toBe(302);
+      expect(response.headers.get("Location")).toBe(
+        "/operator/identity?done=approved",
+      );
+      const saved = await latestRecord();
+      expect(saved.status).toBe("verified");
+      expect(saved.reviewedBy).toBe("operator-test");
+      expect(saved.reviewedAt).toEqual(NOW);
+      expect(saved.expiresOn).toBe("2031-05-06");
+      expect(saved.legalNameEnc).toBeDefined();
+      expect(saved.idNumberEnc).toBeDefined();
+      expect(saved.legalNameEnc).not.toContain(LEGAL_NAME);
+      expect(saved.idNumberEnc).not.toContain(ID_NUMBER);
+      expect(decryptSensitiveText("legalName", "worker-1", saved.legalNameEnc)).toBe(LEGAL_NAME);
+      expect(decryptSensitiveText("idNumber", "worker-1", saved.idNumberEnc)).toBe(ID_NUMBER);
+      const data = (await route.loader(loaderArgs({ Cookie: cookie }))) as {
+        rows: unknown[];
+      };
+      expect(data.rows).toEqual([]);
+    },
+  );
+
+  it("通过后 Worker 恰好收到一条 identityVerificationReviewed、verified: true 的通知，别的 Worker 收不到", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const created = await seedPending();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    await route.action(actionArgs(approveForm(created.id), { Cookie: cookie }));
+
+    const notifications = await state.notifier!.listFor("worker-1", { limit: 50 });
+    expect(notifications).toHaveLength(1);
+    expect(notifications[0]!.event).toEqual({
+      kind: "identityVerificationReviewed",
+      verificationId: "idv-1",
+      verified: true,
+    });
+    expect(await state.notifier!.listFor("worker-2", { limit: 50 })).toEqual([]);
+  });
+
+  it("有效期 / 姓名 / 证件号都为空：400，三个字段各自报错，回显有效期、不回显姓名与证件号，记录仍是 pending、留在队列，不发通知", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const created = await seedPending();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const result = (await route.action(
+      actionArgs(
+        approveForm(created.id, { expiresOn: "", legalName: "", idNumber: "   " }),
+        { Cookie: cookie },
+      ),
+    )) as { init: ResponseInit; data: unknown };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data).toEqual({
+      id: created.id,
+      errors: {
+        expiresOn: "expiresOnInvalid",
+        legalName: "legalNameMissing",
+        idNumber: "idNumberMissing",
+      },
+      expiresOn: "",
+    });
+    const saved = await latestRecord();
+    expect(saved.status).toBe("pending");
+    expect(saved.expiresOn).toBe("2030-01-01");
+    expect((await state.identityStore!.listPending()).map((r) => r.id)).toEqual(["idv-1"]);
+    expect(await state.notifier!.listFor("worker-1", { limit: 50 })).toEqual([]);
+  });
+
+  it("有效期非法（今天 / 昨天 / 2026-13-01 / 2026-02-30 / infinity）：400 expiresOnInvalid，回显填的值，响应里不含姓名与证件号", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const created = await seedPending();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    for (const expiresOn of ["2026-12-22", "2026-12-21", "2026-13-01", "2026-02-30", "infinity"]) {
+      const result = (await route.action(
+        actionArgs(approveForm(created.id, { expiresOn }), { Cookie: cookie }),
+      )) as { init: ResponseInit; data: unknown };
+
+      expect(result.init.status).toBe(400);
+      expect(result.data).toEqual({
+        id: created.id,
+        errors: { expiresOn: "expiresOnInvalid" },
+        expiresOn,
+      });
+      expect(JSON.stringify(result.data)).not.toContain(LEGAL_NAME);
+      expect(JSON.stringify(result.data)).not.toContain(ID_NUMBER);
+    }
+
+    expect((await latestRecord()).status).toBe("pending");
+    expect(await state.notifier!.listFor("worker-1", { limit: 50 })).toEqual([]);
+  });
+
+  it(`姓名带 NUL / 证件号超过 ${MAX_IDENTITY_TEXT_LENGTH} 字符：400 invalidCharacters / idNumberTooLong，无副作用`, async () => {
+    const { route, commitLogin } = await loadRoute();
+    const created = await seedPending();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const result = (await route.action(
+      actionArgs(
+        approveForm(created.id, {
+          legalName: "Aroha\u0000Te Rangi",
+          idNumber: "a".repeat(MAX_IDENTITY_TEXT_LENGTH + 1),
+        }),
+        { Cookie: cookie },
+      ),
+    )) as { init: ResponseInit; data: unknown };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data).toEqual({
+      id: created.id,
+      errors: { legalName: "invalidCharacters", idNumber: "idNumberTooLong" },
+      expiresOn: "2031-05-06",
+    });
+    expect((await latestRecord()).status).toBe("pending");
+  });
+
+  it("对已驳回的记录 / 不存在的 id 通过：409 notPending，记录不变，不发通知", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const created = await seedPending();
+    const cookie = await loginOperator(commitLogin, "general");
+    await route.action(actionArgs(rejectForm(created.id), { Cookie: cookie }));
+
+    for (const id of [created.id, "idv-missing"]) {
+      const result = (await route.action(
+        actionArgs(approveForm(id), { Cookie: cookie }),
+      )) as { init: ResponseInit; data: unknown };
+
+      expect(result.init.status).toBe(409);
+      expect(result.data).toEqual({ id, error: "notPending" });
+    }
+
+    const saved = await latestRecord();
+    expect(saved.status).toBe("rejected");
+    expect(saved.legalNameEnc).toBeUndefined();
+    // 只有驳回那一条通知。
+    expect(await state.notifier!.listFor("worker-1", { limit: 50 })).toHaveLength(1);
+  });
+
+  it("Worker 登录 POST 通过：403，记录仍是 pending，无通知", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const created = await seedPending();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const thrown = await catchThrown(() =>
+      route.action(actionArgs(approveForm(created.id), { Cookie: cookie })),
+    );
+
+    expect((thrown as { init?: ResponseInit }).init?.status).toBe(403);
+    expect((await latestRecord()).status).toBe("pending");
+    expect(await state.notifier!.listFor("worker-1", { limit: 50 })).toEqual([]);
+  });
+
+  it("Requester 登录 POST 通过：403，记录仍是 pending，无通知（#2648）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const created = await seedPending();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const thrown = await catchThrown(() =>
+      route.action(actionArgs(approveForm(created.id), { Cookie: cookie })),
+    );
+
+    expect((thrown as { init?: ResponseInit }).init?.status).toBe(403);
+    const saved = await latestRecord();
+    expect(saved.status).toBe("pending");
+    expect(saved.legalNameEnc).toBeUndefined();
+    expect(await state.notifier!.listFor("worker-1", { limit: 50 })).toEqual([]);
+  });
+
+  it("未登录 POST 通过：302 到 /login?redirectTo=%2Foperator%2Fidentity，记录仍是 pending，无通知（#2648）", async () => {
+    const { route } = await loadRoute();
+    const created = await seedPending();
+
+    const thrown = await catchThrown(() =>
+      route.action(actionArgs(approveForm(created.id))),
+    );
+
+    expect(thrown).toBeInstanceOf(Response);
+    const response = thrown as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(
+      "/login?redirectTo=%2Foperator%2Fidentity",
+    );
+    const saved = await latestRecord();
+    expect(saved.status).toBe("pending");
+    expect(saved.legalNameEnc).toBeUndefined();
+    expect(await state.notifier!.listFor("worker-1", { limit: 50 })).toEqual([]);
+  });
+
+  it("跨站 POST 通过：403，记录仍是 pending，无通知", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const created = await seedPending();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const thrown = await catchThrown(() =>
+      route.action(
+        actionArgs(approveForm(created.id), {
+          Cookie: cookie,
+          Origin: "https://evil.example",
+        }),
+      ),
+    );
+
+    expect((thrown as Response).status).toBe(403);
+    expect((await latestRecord()).status).toBe("pending");
+    expect(await state.notifier!.listFor("worker-1", { limit: 50 })).toEqual([]);
+  });
+});
+
+describe("/operator/identity 页面：通过表单", () => {
+  it("每行有通过表单：有效期是 date 控件、默认 Worker 填的值；姓名与证件号是空的单行控件，maxLength 取 MAX_IDENTITY_TEXT_LENGTH；证件类型只显示一次", async () => {
+    await seedPending({ documentType: "passport" });
+    const { commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const markup = await renderPage(cookie);
+
+    const expiresOn = singleInput(markup, "expiresOn");
+    expect(expiresOn).toContain('type="date"');
+    expect(expiresOn).toContain('value="2030-01-01"');
+    for (const name of ["legalName", "idNumber"]) {
+      const input = singleInput(markup, name);
+      expect(input).toContain(`maxLength="${MAX_IDENTITY_TEXT_LENGTH}"`);
+      expect(input).not.toContain("value=");
+    }
+    expect(markup.match(/<button\b[^>]*value="approve"[^>]*>/g)).toHaveLength(1);
+    expect(markup.match(/<button\b[^>]*value="reject"[^>]*>/g)).toHaveLength(1);
+    expect(markup.match(/>Passport</g)).toHaveLength(1);
+  });
+
+  it("400 的 actionData：三个字段旁各出现对应错误文案，有效期回显 Operator 填的值", async () => {
+    await seedPending();
+    const { commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const markup = await renderPage(cookie, {
+      id: "idv-1",
+      errors: {
+        expiresOn: "expiresOnInvalid",
+        legalName: "legalNameMissing",
+        idNumber: "idNumberTooLong",
+      },
+      expiresOn: "2026-12-22",
+    });
+
+    expect(singleInput(markup, "expiresOn")).toContain('value="2026-12-22"');
+    for (const [name, text] of [
+      ["expiresOn", "Enter a valid expiry date."],
+      ["legalName", "Enter the legal name on the ID."],
+      ["idNumber", "The ID number must be 200 characters or fewer."],
+    ] as const) {
+      expect(singleInput(markup, name)).toContain('aria-invalid="true"');
+      expect(markup.split(text)).toHaveLength(2);
+    }
+    expect(singleInput(markup, "reason")).not.toContain('aria-invalid="true"');
+  });
+
+  it("理由超长的 actionData：显示「理由太长」而不是「请填写理由」", async () => {
+    await seedPending();
+    const { commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const markup = await renderPage(cookie, {
+      id: "idv-1",
+      errors: { reason: "reasonTooLong" },
+    });
+
+    expect(markup.split("The reason must be 500 characters or fewer.")).toHaveLength(2);
+    expect(markup).toContain('aria-invalid="true"');
+    expect(markup).not.toContain("Enter a reason for rejection.");
+  });
+});
+
+describe("/operator/identity 页面：照片与有效期展示（16a，#2662）", () => {
+  it("两张照片外包 target=_blank 的原图链接（href 是 /photos/:ref、rel noopener noreferrer、aria-label 证件照与自拍各不相同，#2664）", async () => {
+    const created = await seedPending();
+    const { commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const markup = await renderPage(cookie);
+
+    for (const [ref, label] of [
+      [created.idPhotoRef, "View full-size ID photo"],
+      [created.selfieRef, "View full-size selfie"],
+    ] as const) {
+      const src = `/photos/${ref}`;
+      // 链接在 img 前面开、img 后面收：img 确实被包在链接里。
+      const anchorStart = markup.indexOf(`<a href="${src}"`);
+      const imgStart = markup.indexOf(`<img src="${src}"`);
+      const anchorEnd = markup.indexOf("</a>", imgStart);
+      expect(anchorStart).toBeGreaterThanOrEqual(0);
+      expect(imgStart).toBeGreaterThan(anchorStart);
+      expect(anchorEnd).toBeGreaterThan(imgStart);
+      const anchor = markup.slice(anchorStart, imgStart);
+      expect(anchor).toContain('target="_blank"');
+      expect(anchor).toContain('rel="noopener noreferrer"');
+      expect(anchor).toContain(`aria-label="${label}"`);
+    }
+  });
+
+  it("两张照片 img 用 object-contain 完整显示、不再 object-cover", async () => {
+    await seedPending();
+    const { commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const markup = await renderPage(cookie);
+
+    const imgs = (markup.match(/<img\b[^>]*>/g) ?? []).filter((img) =>
+      img.includes('src="/photos/'),
+    );
+    expect(imgs).toHaveLength(2);
+    for (const img of imgs) {
+      expect(img).toContain("object-contain");
+      expect(img).not.toContain("object-cover");
+      expect(img).toContain("size-40");
+    }
+  });
+
+  it("有效期的 dd 显示本地化日期、不用等宽字体；日期控件默认值仍是原始 YYYY-MM-DD", async () => {
+    await seedPending({ expiresOn: "2030-01-01" });
+    const { commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const markup = await renderPage(cookie);
+
+    // 目标存在且唯一：恰好一个含本地化日期的 <dd>（#1101：先定位再否定断言）。
+    const dd = markup.match(/<dd\b[^>]*>1 Jan 2030<\/dd>/g);
+    expect(dd).toHaveLength(1);
+    expect(dd![0]).not.toContain("font-mono");
+    expect(singleInput(markup, "expiresOn")).toContain('value="2030-01-01"');
+  });
+});
+
+describe("/operator/identity 页面：重新提交标记与上次驳回理由（16b，#2664）", () => {
+  const REASON = "ID photo is blurry, please retake it";
+
+  /** worker-1 被驳回后重新提交（idv-2），worker-2 从没被驳回（idv-3）。 */
+  async function seedResubmission() {
+    await seedPending();
+    const rejected = await state.identityStore!.review("idv-1", {
+      verified: false,
+      reason: REASON,
+      reviewerId: "operator-x",
+      at: new Date("2026-12-20T06:00:00Z"),
+    });
+    expect(rejected.ok).toBe(true);
+    await seedPending({ id: "idv-2", submittedAt: new Date("2026-12-21T05:00:00Z") });
+    await seedPending({
+      id: "idv-3",
+      workerId: "worker-2",
+      submittedAt: new Date("2026-12-22T05:00:00Z"),
+    });
+  }
+
+  /** 按 hidden id 输入切出每张卡片的标记段（两张卡片各一段）。 */
+  function cardOf(markup: string, id: string): string {
+    const cards = markup.split('<div class="bg-card ');
+    const matching = cards.filter((card) => card.includes(`name="id" value="${id}"`));
+    expect(matching).toHaveLength(1);
+    return matching[0]!;
+  }
+
+  it.each([
+    ["en", undefined, "Resubmitted", "Last rejection reason"],
+    ["zh-CN", "zh-CN", "重新提交", "上次驳回理由"],
+  ] as const)("%s：重新提交的卡片显示标记徽章与上次驳回理由，别的卡片都不显示", async (_name, lang, badge, label) => {
+    await seedResubmission();
+    const { commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const markup = await renderPage(cookie, undefined, "", lang);
+
+    const resubmitted = cardOf(markup, "idv-2");
+    const fresh = cardOf(markup, "idv-3");
+    const badgePattern = new RegExp(`<span class="[^"]*bg-warning-soft[^"]*">(?:<svg[\\s\\S]*?</svg>)?${badge}</span>`, "g");
+    expect(resubmitted.match(badgePattern)).toHaveLength(1);
+    expect(resubmitted.match(new RegExp(`<dt[^>]*>${label}</dt>`, "g"))).toHaveLength(1);
+    expect(resubmitted.match(new RegExp(`<dd[^>]*>${REASON}</dd>`, "g"))).toHaveLength(1);
+    expect(fresh.match(badgePattern)).toBeNull();
+    expect(fresh).not.toContain(label);
+    expect(fresh).not.toContain(REASON);
+  });
+});
+
+describe("/operator/identity 页面：审核成功提示（16a，#2662）", () => {
+  it.each([
+    ["?done=approved", "Verification approved."],
+    ["?done=rejected", "Verification rejected."],
+  ] as const)("%s：role=status 显示对应文案", async (query, text) => {
+    await seedPending();
+    const { commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const markup = await renderPage(cookie, undefined, query);
+
+    const status = markup.match(/<p[^>]*role="status"[^>]*>.*?<\/p>/gs);
+    expect(status).toHaveLength(1);
+    expect(status![0]).toContain(text);
+  });
+
+  it("zh-CN 界面：提示按界面语言显示（中英文都要有）", async () => {
+    await seedPending();
+    const { commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const markup = await renderPage(
+      cookie,
+      undefined,
+      "?done=rejected",
+      "zh-CN",
+    );
+
+    const status = markup.match(/<p[^>]*role="status"[^>]*>.*?<\/p>/gs);
+    expect(status).toHaveLength(1);
+    expect(status![0]).toContain("已驳回核验。");
+  });
+
+  it("?done= 白名单外的值：不显示任何 role=status 提示", async () => {
+    await seedPending();
+    const { commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    for (const query of ["?done=x", "?done=", ""]) {
+      const markup = await renderPage(cookie, undefined, query);
+
+      expect(markup).not.toContain('role="status"');
+    }
+  });
+
+  it("带 ?done=approved 且有 actionData 字段错误：不显示成功提示（页面仍有错误文案）", async () => {
+    await seedPending();
+    const { commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const markup = await renderPage(
+      cookie,
+      { id: "idv-1", errors: { reason: "reasonMissing" } },
+      "?done=approved",
+    );
+
+    expect(markup).not.toContain('role="status"');
+    // 目标存在：错误场景确实渲染出了字段错误，否定断言不是空过。
+    expect(markup).toContain("Enter a reason for rejection.");
   });
 });
 
