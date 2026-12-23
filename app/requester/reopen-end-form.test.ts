@@ -14,6 +14,7 @@ import {
 } from "../test/malicious-inputs";
 import {
   ceilToMinute,
+  floorToMinute,
   parseReopenEnd,
   toDateTimeLocalValue,
 } from "./reopen-end-form";
@@ -98,6 +99,29 @@ describe("toDateTimeLocalValue", () => {
   it("NZST 日期按 +12 拼本地墙钟", () => {
     expect(toDateTimeLocalValue(new Date("2027-06-01T00:00:00.000Z"))).toBe(
       "2027-06-01T12:00",
+    );
+  });
+
+  it("floor：带秒的上限向下取整到分钟（输入框 max 不能晚于真正上限）", () => {
+    expect(
+      toDateTimeLocalValue(new Date("2026-12-24T04:43:07.000Z"), "floor"),
+    ).toBe("2026-12-24T17:43");
+  });
+
+  it("floor：恰好整分原样", () => {
+    expect(
+      toDateTimeLocalValue(new Date("2027-01-12T10:00:00.000Z"), "floor"),
+    ).toBe("2027-01-12T23:00");
+  });
+});
+
+describe("floorToMinute", () => {
+  it("带秒的 Date 舍到本分钟，整分原样", () => {
+    expect(floorToMinute(new Date("2027-01-10T22:00:59.999Z"))).toEqual(
+      new Date("2027-01-10T22:00:00.000Z"),
+    );
+    expect(floorToMinute(new Date("2027-01-10T22:01:00.000Z"))).toEqual(
+      new Date("2027-01-10T22:01:00.000Z"),
     );
   });
 });

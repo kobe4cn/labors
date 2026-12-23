@@ -40,12 +40,23 @@ export function ceilToMinute(date: Date): Date {
   return new Date(Math.ceil(date.getTime() / 60_000) * 60_000);
 }
 
+/** 时刻向下取整到整分：带秒的上限（maxEnd）放进输入框 max 时不能晚于真正上限。 */
+export function floorToMinute(date: Date): Date {
+  return new Date(Math.floor(date.getTime() / 60_000) * 60_000);
+}
+
 /**
  * Date 拼成 datetime-local 的值（Pacific/Auckland 本地墙钟
- * YYYY-MM-DDTHH:MM）：先向上取整到分钟，再拼日期与时间。earliestEnd
- * 等带秒的 Core 时钟值直接放不进输入框，min / max / 默认值都经这里。
+ * YYYY-MM-DDTHH:MM）：先取整到分钟，再拼日期与时间。earliestEnd
+ * 等带秒的 Core 时钟值直接放不进输入框：min / 默认值向上取整
+ * （默认 "ceil"，保证不早于下限），max 向下取整（"floor"，保证不晚于
+ * 上限，否则直接提交 max 本身也会被 Core 以超上限拒掉）。
  */
-export function toDateTimeLocalValue(date: Date): string {
-  const minute = ceilToMinute(date);
+export function toDateTimeLocalValue(
+  date: Date,
+  rounding: "ceil" | "floor" = "ceil",
+): string {
+  const minute =
+    rounding === "floor" ? floorToMinute(date) : ceilToMinute(date);
   return `${localDayKey(minute)}T${localTimeOfDay(minute)}`;
 }

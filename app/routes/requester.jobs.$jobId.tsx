@@ -1223,7 +1223,8 @@ type ReopenExtendCard =
 
 /** 把 Core 的延长选项（#2706）拼成卡片数据：门槛已满足（canReopen）时
  *  null——卡片只给 #2660 的按钮；earliestEnd 向上取整到分钟后还挤得进
- *  上限（maxEnd）时给输入框（min 与默认值都是 X、max 是上限），否则按
+ *  上限（maxEnd）时给输入框（min 与默认值都是 X、max 是上限向下取整到
+ *  分钟——带秒的上限向上取整会让 max 本身越界），否则按
  *  「延长到上限也不够」处理：取整后已超出上限时，输入框里不再有合法值。 */
 function reopenCardData(
   options: {
@@ -1247,7 +1248,7 @@ function reopenCardData(
         time: formatDateTime(options.earliestEnd, lang),
       }),
       inputMin: toDateTimeLocalValue(options.earliestEnd),
-      inputMax: toDateTimeLocalValue(options.maxEnd),
+      inputMax: toDateTimeLocalValue(options.maxEnd, "floor"),
       inputValue: toDateTimeLocalValue(options.earliestEnd),
     };
   }
