@@ -17047,6 +17047,89 @@ test.describe.serial("主链路", () => {
     await expect(requester.getByText("Show original")).toHaveCount(0);
   });
 
+  // 内容翻译（#2682，票面 Browser check）：发单方工单列表的标题按阅读
+  // 者语言显示译文，与详情页同口径。中文单的标题译文直接预置进
+  // content_translations（上游是回 503 的桩，#1359；写法同 #2476 的
+  // Worker 列表用例），requester-1 用英文界面打开列表：标题链接显示
+  // 缓存里的英文译文（桌面视口只有 PC 表格的链接可见），不显示中文
+  // 原文；详情页标题是同一条译文。切中文后列表显示原文。没有缓存译文
+  // 的中文单照常显示原文、页面正常渲染（上游 503 不进错误边界）。结束
+  // 删掉缓存、切回英文；新发的单放这里，不进前面用例的列表与统计断言。
+  test("requester 列表：标题显示缓存里的译文且与详情页一致，无缓存时照常显示原文（#2682）", async () => {
+    const page = requesterPage!;
+    const cachedJob = await publishE2eJob(
+      "requester-1",
+      "E2E 装修垃圾清运",
+      "general-repair",
+      undefined,
+      { text: "清运两袋装修垃圾。", lang: "zh-CN" },
+    );
+    const bareJob = await publishE2eJob(
+      "requester-1",
+      "E2E 阳台栏杆除锈",
+      "general-repair",
+      undefined,
+      { text: "给阳台栏杆除锈刷漆。", lang: "zh-CN" },
+    );
+    const translated = "[E2E] renovation waste removal";
+    const sourceHash = sourceHashOf({ text: "E2E 装修垃圾清运", lang: "zh-CN" });
+    await pool.query(
+      `insert into content_translations (source_hash, target_lang, translated, created_at)
+       values ($1, 'en', $2, now())
+       on conflict (source_hash, target_lang) do update set translated = excluded.translated`,
+      [sourceHash, translated],
+    );
+    try {
+      // requester-1 默认英文界面（列表标题链接：桌面视口下 PC 表格里
+      // 恰好一个，手机卡片 md:hidden 不进可访问树）。单跑（--grep 过滤）
+      // 时落在 /login 才补登录（写法同 #1595 / #1177 用例）。
+      await page.goto("/requester/jobs");
+      if (page.url().includes("/login")) {
+        await login(page, REQUESTER_PHONE, "/requester/jobs");
+      }
+      const cachedLink = page.getByRole("link", { name: translated });
+      await expect(cachedLink).toHaveCount(1);
+      await expect(cachedLink).toHaveAttribute(
+        "href",
+        `/requester/jobs/${cachedJob.id}`,
+      );
+      await expect(page.getByText("E2E 装修垃圾清运")).toHaveCount(0);
+
+      // 详情页同一标题：与列表完全相同的译文（同一 sourceHash、同一条
+      // 缓存）。
+      await page.goto(`/requester/jobs/${cachedJob.id}`);
+      await expect(
+        page.getByRole("heading", { name: translated }),
+      ).toBeVisible();
+
+      // 没有缓存译文的中文单（上游 503）：列表照常显示中文原文，页面
+      // 正常渲染（「My jobs」标题还在，没有错误边界）。
+      await page.goto("/requester/jobs");
+      const bareLink = page.getByRole("link", { name: "E2E 阳台栏杆除锈" });
+      await expect(bareLink).toHaveCount(1);
+      await expect(bareLink).toHaveAttribute(
+        "href",
+        `/requester/jobs/${bareJob.id}`,
+      );
+      await expect(
+        page.getByRole("heading", { level: 1, name: "My jobs" }),
+      ).toBeVisible();
+
+      // 切中文：列表显示中文原文，不出现英文译文。
+      await switchLang(page, "zh-CN", "/requester/jobs");
+      await expect(page.getByText("E2E 装修垃圾清运")).toBeVisible();
+      await expect(page.getByText(translated)).toHaveCount(0);
+    } finally {
+      await pool.query(
+        `delete from content_translations where source_hash = $1 and target_lang = 'en'`,
+        [sourceHash],
+      );
+      await switchLang(page, "en", "/requester/jobs");
+    }
+    // 缓存删掉后英文界面回落中文原文（失败的译文不写缓存）。
+    await expect(page.getByText("E2E 装修垃圾清运")).toBeVisible();
+  });
+
   // #839（票面 Browser check）：运营后台的只读 Job 列表与状态筛选。
   // operator-2 在上面 Tier 用例里已登录（发码 60 秒限频，整场只登录一
   // 次），直接复用会话。放最后：新发的单不进前面用例的列表与统计断
