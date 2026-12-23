@@ -1704,6 +1704,22 @@ describe("autoGrabRule 跳过核验没通过的 Worker（#2568）", () => {
     expect(today).toBe(localDayKey(at));
   });
 
+  it("传入 verifiedWorkers 的 today 是奥克兰本地日：奥克兰已是早上、UTC 仍是前一天时按奥克兰日期（#2648）", async () => {
+    const verifiedWorkers = verifiedOnly(() => []);
+    const { clock, repo, marketplace } = await setup({ verifiedWorkers });
+    const worker = await workerWithProfile(repo, "+64210000002");
+    await repo.saveAutoGrabRule(ruleFor(worker.id));
+
+    // 2026-12-08T19:30Z 是奥克兰（NZDT，UTC+13）2026-12-09 早上 8:30。
+    const at = new Date("2026-12-08T19:30:00.000Z");
+    expect(at.toISOString().slice(0, 10)).toBe("2026-12-08");
+    clock.set(at);
+    await marketplace.advanceToNow();
+
+    expect(verifiedWorkers).toHaveBeenCalledTimes(1);
+    expect(verifiedWorkers.mock.calls[0]![1]).toBe("2026-12-09");
+  });
+
   it("1 条规则时每轮只调一次 verifiedWorkers", async () => {
     const verifiedWorkers = verifiedOnly(() => []);
     const { clock, repo, marketplace } = await setup({ verifiedWorkers });

@@ -111,6 +111,14 @@ export interface IdentityVerificationStore {
   submit(input: IdentityVerificationSubmission): Promise<IdentityVerificationWriteResult>;
   /** 该 Worker seq 最大的一条记录；没提交过返回 undefined。 */
   latestFor(workerId: string): Promise<IdentityVerification | undefined>;
+  /** 按核验记录 id 单查；不存在或 id 形状不合格返回 undefined。 */
+  findById(id: string): Promise<IdentityVerification | undefined>;
+  /**
+   * 该 Worker seq 最大的一条 verified 记录（含已过期的通过）。重新提交
+   * 待审核期间 latestFor 拿到的是没有密文的 pending 记录，法定姓名要从
+   * 这条取（#2648）。没有 verified 记录或 workerId 形状不合格返回 undefined。
+   */
+  latestVerifiedFor(workerId: string): Promise<IdentityVerification | undefined>;
   /** 全部待审核记录，按提交顺序（seq 升序）返回。 */
   listPending(): Promise<IdentityVerification[]>;
   /**
@@ -376,6 +384,22 @@ export class InMemoryIdentityVerificationStore implements IdentityVerificationSt
       }
     }
     return found === undefined ? undefined : copyOf(found);
+  }
+
+  async findById(id: string): Promise<IdentityVerification | undefined> {
+    if (!isPlausibleId(id)) return undefined;
+    const found = this.find(id);
+    return found === undefined ? undefined : copyOf(found);
+  }
+
+  async latestVerifiedFor(workerId: string): Promise<IdentityVerification | undefined> {
+    if (!isPlausibleId(workerId)) return undefined;
+    let best: IdentityVerification | undefined;
+    for (const record of this.records) {
+      if (record.workerId !== workerId || record.status !== "verified") continue;
+      if (best === undefined || record.seq > best.seq) best = record;
+    }
+    return best === undefined ? undefined : copyOf(best);
   }
 
   async listPending(): Promise<IdentityVerification[]> {

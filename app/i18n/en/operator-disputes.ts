@@ -18,6 +18,9 @@ export default {
   "operator.disputes.column.origin": "Origin",
   "operator.disputes.origin.escalated": "Escalated after rework",
   "operator.disputes.origin.twoRejections": "Rejected twice",
+  // No-show appeal (#2620): a Worker's misjudgment appeal against a
+  // No-show ruling; "No-show" stays untranslated per the glossary.
+  "operator.disputes.origin.noShow": "No-show appeal",
   "operator.disputes.origin.other": "Other",
   "operator.disputes.empty": "No disputes waiting for a decision.",
 };

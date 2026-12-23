@@ -2821,6 +2821,57 @@ describe("/worker/me 渲染：身份核验入口（#2520）", () => {
     }
   }
 
+  // #2645：身份核验链接和状态文字成组（同一个 identity-entry 容器），
+  // 「我的资质」入口不在这个容器里，状态归属不再和资质入口挤在一起。
+  for (const lang of ["en", "zh-CN"] as const) {
+    it(`${lang}：identity-entry 容器恰好一个，含核验链接与状态文字；资质链接存在且唯一、不在容器里`, async () => {
+      const { loader, commitLogin, Page } = await loadMe();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      await seedIdentityState("none");
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+      const data = await loader(meLoaderArgs({ Cookie: cookie }));
+
+      const html = renderMe(Page, { ...data, lang });
+
+      // 容器内没有嵌套 div，非贪婪截取正好是整个容器；先断言恰好一个。
+      const entries =
+        html.match(/<div data-testid="identity-entry"[^>]*>[\s\S]*?<\/div>/g) ??
+        [];
+      expect(entries).toHaveLength(1);
+      expect(entries[0]).toContain('href="/worker/identity"');
+      expect(entries[0]).toContain('data-testid="identity-status"');
+      expect(linkHrefsByName(html, t(lang, "worker.me.credentialsLink"))).toEqual(
+        ["/worker/credentials"],
+      );
+      expect(entries[0]).not.toContain("/worker/credentials");
+    });
+
+    // 验收回退（#2645）：DOM 上成组还不够——identity-entry 若仍是资质那一
+    // 行 flex-wrap 里的子项，界面上和「我的资质 / Auto-Grab」同一行同间距，
+    // 看不出分组。核验入口要独立成行：不嵌在资质所在的那一行里。
+    it(`${lang}：identity-entry 独立成行，不在资质 / Auto-Grab 所在的那一行里`, async () => {
+      const { loader, commitLogin, Page } = await loadMe();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      await seedIdentityState("none");
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+      const data = await loader(meLoaderArgs({ Cookie: cookie }));
+
+      const html = renderMe(Page, { ...data, lang });
+
+      expect(html.match(/data-testid="identity-entry"/g) ?? []).toHaveLength(1);
+      // 资质所在的那一行：从包含 /worker/credentials 的 div 开到第一个
+      // </div>。行内若嵌着 identity-entry，截取会停在它的 </div>，
+      // 下面「含 Auto-Grab」「不含 identity-entry」两条都会红。
+      const rows = (
+        html.match(/<div class="[^"]*"[^>]*><a[^>]*href="\/worker\/credentials"[\s\S]*?<\/div>/g) ??
+        []
+      );
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toContain('href="/worker/me/auto-grab"');
+      expect(rows[0]).not.toContain("identity-entry");
+    });
+  }
+
   it("loader 只下发状态与布尔，不带核验记录；查询次数 latestFor 1 次、verifiedWorkerIds 1 次", async () => {
     const { loader, commitLogin } = await loadMe();
     await seedWorkerRouteUsers(workerRouteState.repo!);

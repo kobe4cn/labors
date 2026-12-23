@@ -33,7 +33,10 @@ export function WorkerIdentityNotice({
       <Alert tone="warning">
         <p>
           {t(lang, BANNER_KEY[status])}{" "}
-          <Link to="/worker/identity" className="text-primary underline">
+          <Link
+            to="/worker/identity"
+            className="text-primary underline whitespace-nowrap"
+          >
             {t(lang, "identity.banner.link")}
           </Link>
         </p>

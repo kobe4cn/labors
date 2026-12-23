@@ -197,6 +197,9 @@ const IV_SUBMIT_WORKER_PHONE = "+642100025420";
 // 的 ensureSeedVerified；不复用 worker-1，避开它的 60 秒发码限频）。
 const IV_BANNER_UNVERIFIED_PHONE = "+642100025200";
 const IV_BANNER_VERIFIED_PHONE = "+642100025201";
+// #2645 横幅不折行与「我的」页核验入口成组的专用号：未核验 Worker（rawRepo
+// 现建，没有核验记录）。
+const IV_BANNER_NOWRAP_PHONE = "+642100026450";
 // #2592 Operator 身份核验审核队列的专用号：现建的 Worker（rawRepo，没有核验
 // 记录，走 UI 提交一条待审核）与 general、finance 两档现建 Operator（不复用
 // operator-1 / operator-2，避开它们在别的用例里的 60 秒发码限频）。
@@ -208,6 +211,9 @@ const IV_REVIEW_FINANCE_OPERATOR_PHONE = "+642100025922";
 // 避开 60 秒发码限频）。
 const IV_APPROVE_WORKER_PHONE = "+642100025930";
 const IV_APPROVE_OPERATOR_PHONE = "+642100025931";
+// #2644 两个标签页同时提交核验的专用号：现建的已核验 Worker（repo 现建，
+// 自动附 verified 记录），不复用种子 worker，避开 60 秒发码限频。
+const IV_TWO_TABS_WORKER_PHONE = "+642100026440";
 // #1610：从没发过码的临时号（不在 seed / 夹具里，也没有用例给它发码）。
 // 登录页验证码步骤的用例拿它提交错误验证码，action 回 no_challenge：不写
 // 库、不计尝试次数，用几次都不影响别的账号。
@@ -23360,6 +23366,57 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // #2645（身份核验 14b/14）：iPhone 15（393×852）zh-CN 下未核验 Worker 的
+  // 抢单列表横幅链接「去核验」带 whitespace-nowrap、只占一个行盒（不折成
+  // 「去核 / 验」）；「我的」页「身份核验」链接与 identity-status「未提交」
+  // 在同一个 identity-entry 容器里，「我的资质」链接不在里面。class 与容器
+  // 结构的单测见 app/worker/identity-notice.test.tsx、app/routes/worker.me.test.ts。
+  test("iPhone 15 zh-CN：横幅「去核验」不折行，「我的」页核验入口与状态成组（#2645）", async ({
+    browser,
+  }) => {
+    await rawRepo.createUser({ phone: IV_BANNER_NOWRAP_PHONE, role: "worker" });
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+      viewport: { width: 393, height: 852 },
+    });
+    try {
+      const page = await context.newPage();
+      await login(page, IV_BANNER_NOWRAP_PHONE, "/worker/jobs");
+      await switchLang(page, "zh-CN", "/worker/jobs");
+      await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
+      const banner = page.locator("#identity");
+      await expect(banner).toBeVisible();
+      const verifyNow = banner.getByRole("link", { name: "去核验" });
+      await expect(verifyNow).toHaveCount(1);
+      await expect(verifyNow).toHaveClass(/\bwhitespace-nowrap\b/);
+      await expect(verifyNow).toHaveCSS("white-space", "nowrap");
+      // 折行的行内元素会有多个行盒：只有一个就是在一行内。
+      expect(
+        await verifyNow.evaluate((element) => element.getClientRects().length),
+      ).toBe(1);
+
+      await page.goto("/worker/me");
+      const entry = page.getByTestId("identity-entry");
+      await expect(entry).toHaveCount(1);
+      await expect(
+        entry.getByRole("link", { name: "身份核验" }),
+      ).toHaveAttribute("href", "/worker/identity");
+      await expect(entry.getByTestId("identity-status")).toHaveText("未提交");
+      const credentials = page.getByRole("link", { name: "我的资质" });
+      await expect(credentials).toHaveCount(1);
+      await expect(entry.getByRole("link", { name: "我的资质" })).toHaveCount(0);
+      // 验收回退：界面上也要看得出分组——核验入口独立成行，顶边在「我的
+      // 资质」底边之下，不和它同一行。
+      const credBox = await credentials.boundingBox();
+      const entryBox = await entry.boundingBox();
+      expect(credBox).not.toBeNull();
+      expect(entryBox).not.toBeNull();
+      expect(entryBox!.y).toBeGreaterThanOrEqual(credBox!.y + credBox!.height);
+    } finally {
+      await context.close();
+    }
+  });
+
   // #2592（身份核验 5b/14）：Operator 身份核验审核队列 /operator/identity。
   // 新 Worker 在 /worker/identity 提交一条核验；general Operator 点导航
   // 「Identity verification」进入队列，这条记录的证件照与自拍两张 <img> 都
@@ -23648,6 +23705,110 @@ test.describe.serial("主链路", () => {
     } finally {
       await workerContext.close();
       await operatorContext.close();
+    }
+  });
+
+  // #2644（身份核验 14a/14）：同一 Worker 在两个标签页打开 /worker/identity
+  //（390 档手机视口）。文件框加了上下等量内边距、高度仍是 44px，与同页的
+  // 日期框一致，文字垂直居中；A 页提交成功翻到「已核验 · 重新提交待审核」，
+  // 还停在旧状态（已通过 + 表单）的 B 页再提交收到 alreadyPending（400），
+  // 页面重跑 loader：状态翻成同一文字、表单消失，库里仍只有 A 页那条新记录
+  //（证件类型是 A 页选的驾照）。字段校验失败的 400 不强制重读由
+  // app/routes/worker.identity.test.tsx 的 shouldRevalidate 用例覆盖，
+  // 文件框的类由 app/ui/field.test.tsx 覆盖。
+  test("身份核验两个标签页：文件框文字垂直居中，B 页收到 alreadyPending 后重读显示待审核、表单消失（#2644）", async ({
+    browser,
+  }) => {
+    // repo：现建 Worker 自动附一条 verified 记录（#2518），页面显示「再次提交」表单。
+    const worker = await repo.createUser({
+      phone: IV_TWO_TABS_WORKER_PHONE,
+      role: "worker",
+    });
+    const expiresOn = `${new Date().getFullYear() + 3}-06-30`;
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+      viewport: { width: 393, height: 852 },
+    });
+    try {
+      const pageA = await context.newPage();
+      await login(pageA, IV_TWO_TABS_WORKER_PHONE, "/worker/identity");
+      await expect(pageA.getByTestId("identity-status")).toHaveText("Verified");
+
+      // 文件框：上下内边距相等且非 0，高度与同页日期框一样是 44px。
+      const fileBox = pageA.locator('input[name="idPhoto"]');
+      await expect(fileBox).toBeVisible();
+      const metrics = await fileBox.evaluate((input) => {
+        const style = getComputedStyle(input);
+        const date = document.querySelector('input[name="expiresOn"]');
+        return {
+          paddingTop: style.paddingTop,
+          paddingBottom: style.paddingBottom,
+          height: input.getBoundingClientRect().height,
+          dateHeight: date?.getBoundingClientRect().height,
+        };
+      });
+      expect(metrics.paddingTop).toBe(metrics.paddingBottom);
+      expect(metrics.paddingTop).not.toBe("0px");
+      expect(metrics.height).toBe(44);
+      expect(metrics.dateHeight).toBe(44);
+
+      // 第二个标签页（同一会话）打开时也是旧状态：已通过 + 表单。
+      const pageB = await context.newPage();
+      await pageB.goto("/worker/identity");
+      await expect(pageB.getByTestId("identity-status")).toHaveText("Verified");
+      const formB = pageB.locator('form[enctype="multipart/form-data"]');
+      await expect(formB).toBeVisible();
+
+      // A 页提交成功：翻到「已核验 · 重新提交待审核」，表单消失。
+      await pageA.getByLabel("Document type").selectOption("nz_driver_licence");
+      await pageA.getByLabel("ID expiry date").fill(expiresOn);
+      await pageA.locator('input[name="idPhoto"]').setInputFiles(PLACEHOLDER_PHOTO);
+      await pageA
+        .locator('input[name="selfie"]')
+        .setInputFiles({ ...PLACEHOLDER_PHOTO, name: "selfie.png" });
+      await pageA.getByRole("button", { name: "Submit for review" }).click();
+      await expect(pageA.getByTestId("identity-status")).toHaveText(
+        "Verified · new submission under review",
+      );
+      await expect(
+        pageA.locator('form[enctype="multipart/form-data"]'),
+      ).toHaveCount(0);
+
+      // B 页还停在旧状态，再提交：收到 alreadyPending（400），重读后状态翻过来、
+      // 表单连同提示一起消失。
+      await expect(pageB.getByTestId("identity-status")).toHaveText("Verified");
+      await pageB.getByLabel("Document type").selectOption("passport");
+      await pageB.getByLabel("ID expiry date").fill(expiresOn);
+      await pageB.locator('input[name="idPhoto"]').setInputFiles(PLACEHOLDER_PHOTO);
+      await pageB
+        .locator('input[name="selfie"]')
+        .setInputFiles({ ...PLACEHOLDER_PHOTO, name: "selfie.png" });
+      const [rejected] = await Promise.all([
+        pageB.waitForResponse(
+          (response) =>
+            response.url().includes("/worker/identity") &&
+            response.request().method() === "POST",
+        ),
+        pageB.getByRole("button", { name: "Submit for review" }).click(),
+      ]);
+      expect(rejected.status()).toBe(400);
+      await expect(pageB.getByTestId("identity-status")).toHaveText(
+        "Verified · new submission under review",
+      );
+      await expect(formB).toHaveCount(0);
+      await expect(pageB.getByText("NZ driver licence")).toBeVisible();
+
+      // 库里只有 A 页那条待审记录（B 页的护照没落库）。
+      const pending = await pool.query<{ document_type: string }>(
+        `SELECT document_type FROM worker_identity_verifications
+          WHERE worker_id = $1 AND status = 'pending'`,
+        [worker.id],
+      );
+      expect(pending.rows.map((row) => row.document_type)).toEqual([
+        "nz_driver_licence",
+      ]);
+    } finally {
+      await context.close();
     }
   });
 });
