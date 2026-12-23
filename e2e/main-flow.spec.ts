@@ -6694,9 +6694,9 @@ test.describe.serial("主链路", () => {
   });
 
   // 距离说明与详情距离（#2426，票面验收标准 3 的 375px 截图）：列表
-  // 排序切换上方注明距离按常驻地址估算并带常驻区域（worker-1 常驻
-  // Ōtāhuhu，说明文字中英都含它，按 testid 定位不挑语言），详情页地点
-  // 行下方有到取货点的大约距离；两页各截一张 375px 整页图。视口在
+  // 有位置行（#2626 起可见的是常驻区域依据，完整说明句在 sr-only，
+  // 句子文字中英都含常驻区域 Ōtāhuhu，按 testid 定位不挑语言），详情
+  // 页地点行下方有到取货点的大约距离；两页各截一张 375px 整页图。视口在
   // finally 里恢复（写法照上面的 #1829 375px 用例）。
   test("worker-1 375px：列表距离说明带常驻区域，详情页显示到取货点距离（#2426）", async () => {
     const job = await publishE2eJob("requester-1", "E2E distance note job");
@@ -6708,9 +6708,11 @@ test.describe.serial("主链路", () => {
       await clickNav(page, /^Worker main navigation$/, /^Jobs$/);
       await expect(page).toHaveURL(/\/worker\/jobs$/);
 
-      // 列表：说明可见、带常驻区域 Ōtāhuhu（en/zh 文案都含它）。
+      // 列表：位置行可见（#2626：可见的是常驻区域依据 + 小号按钮），
+      // 完整说明句收进 sr-only（恰好一处），句子仍带 Ōtāhuhu。
+      await expect(page.getByTestId("location-row")).toBeVisible();
       const note = page.getByTestId("distance-note");
-      await expect(note).toBeVisible();
+      await expect(note).toHaveCount(1);
       await expect(note).toContainText("Ōtāhuhu");
       await fullPageScreenshot(page, "test-results/worker-jobs-2426-note-375.png");
 

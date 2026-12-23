@@ -1,5 +1,6 @@
 // 图标契约：每个导出都是内联 SVG（不是 <use>）、24px 网格、描边 currentColor、
-// 纯装饰 aria-hidden。票 #54 要求的图标清单在这里锁住，缺一个就红。
+// 纯装饰 aria-hidden。票 #54 要求的图标清单在这里锁住，缺一个就红；
+// #2626 位置行加 MapPin / LocateFixed。
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
@@ -9,6 +10,8 @@ const REQUIRED_ICONS = [
   "CircleDot",
   "Hand",
   "MapPinCheck",
+  "MapPin",
+  "LocateFixed",
   "Camera",
   "CheckCircle",
   "Banknote",
