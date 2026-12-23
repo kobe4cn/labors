@@ -586,6 +586,16 @@ const FORBIDDEN_CELLS: Array<{
     call: (c) => c.cancelJob("job-1"),
   },
   {
+    command: "reopenAfterNoShow",
+    roles: ["worker", "operator"],
+    call: (c) => c.reopenAfterNoShow("job-1"),
+  },
+  {
+    command: "canReopenAfterNoShow",
+    roles: ["worker", "operator"],
+    call: (c) => c.canReopenAfterNoShow("job-1"),
+  },
+  {
     command: "hideJob",
     roles: ["worker", "operator"],
     call: (c) => c.hideJob("job-1"),
@@ -8155,6 +8165,66 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
         jobId: job.id,
       }),
     ]);
+  });
+
+  // #2660（#2678 验收的提示）：重新放出不动钱，Organization 名义同
+  // cancelJob——任何 Member 都可以，不要求付款权限。
+  it("以 Organization 名义重新放出 No-show 单（#2660）：未授予付款上限的 Member B 带 onBehalfOf 能放出，Job 回 open、reopenedAt 有值、不动账；个人身份被拒", async () => {
+    const { repo, marketplace, organizations, warrantyClaims } = setup();
+    const a = commandsFor(
+      USERS.requester,
+      marketplace,
+      organizations,
+      warrantyClaims,
+    );
+    const userB = await repo.createUser({
+      id: "requester-2",
+      phone: "+64210000011",
+      role: "requester",
+    });
+    const org = await a.registerOrganization({
+      name: "Acme Ltd",
+      nzbn: "1234567890123",
+    });
+    await a.addOrganizationMember(org.id, userB.phone);
+    // B 没有被授予付款上限（#866）：重新放出不动钱，不该被付款权限挡。
+    const b = commandsFor(userB, marketplace, organizations, warrantyClaims);
+    await repo.setOrganizationStripeCustomer(org.id, "cus_test_org");
+    await repo.setOrganizationPaymentMethod(org.id, "pm_test_org", null);
+    const job = await a.publishJob({ ...publishInput(), onBehalfOf: org.id });
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const assignment = await marketplace.grab("worker-1", job.id);
+    // 拨过 No-show 截止（Time Window 开始 + 默认宽限 30 → 08:30）并判定；
+    // 判定时刻在 09:00，离结束 12:00 还剩 3 小时 ≥ 宽限 30 + 路程 60，
+    // 门槛满足（写法同上面的 noShowJudgedForAppeal）。
+    activeClock.set(new Date("2026-12-09T08:30:00.000Z"));
+    await noShowRule({ repo, notifier: new FakeNotifier() })(activeClock.now());
+    activeClock.set(new Date("2026-12-09T09:00:00.000Z"));
+    const judged = await marketplace.getAssignment(assignment.id);
+    expect(judged?.status).toBe("withdrawn");
+    expect(judged?.noShowAt).toBeDefined();
+
+    // B 以个人身份：不是这张 Job 的 Requester（requesterId 是 orgId），
+    // Core 拒绝，Job 不动。
+    await expect(b.reopenAfterNoShow(job.id)).rejects.toThrow();
+    expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+
+    // 门槛查询与放出同口径：B 以 org 名义查得到 true，随后放出成功。
+    expect(await b.canReopenAfterNoShow(job.id, { onBehalfOf: org.id })).toBe(
+      true,
+    );
+    const reopened = await b.reopenAfterNoShow(job.id, { onBehalfOf: org.id });
+
+    expect(reopened.status).toBe("open");
+    expect(reopened.reopenedAt).toEqual(activeClock.now());
+    // No-show 行原样保留，账本一笔没写（放出不动钱）。
+    expect((await repo.getAssignment(assignment.id))?.status).toBe("withdrawn");
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
+    // 放出后门槛查询翻 false（Job 已不是 grabbed）。
+    expect(await b.canReopenAfterNoShow(job.id, { onBehalfOf: org.id })).toBe(
+      false,
+    );
   });
 
   it("以 Organization 名义隐藏支付失败的单（#1413）：Member B 带 onBehalfOf 能隐藏；个人身份被拒", async () => {
