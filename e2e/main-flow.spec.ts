@@ -5236,6 +5236,152 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // No-show 后延长重新放出（#2707，票面 Browser check；ADR 0022）：剩余
+  // 时间不够直接重新放出的 No-show 单，Requester 在「New Time Window end」
+  // 填 X 之后的时间提交，Job 变回待抢单，新结束时间在 Worker 端三处生效
+  // ——抢单列表卡片、Job 详情、Grab 后的任务详情都按新 timeWindow 显示
+  // （三处 loader 都直接读 job.timeWindow，不改业务代码）。Auto-Grab 按
+  // 新结束时间匹配的规则单测在 app/core/auto-grab-match.test.ts。现建
+  // Requester 与两个 Worker（号段 +64210002707x），自带登录，不弄脏共享
+  // 账号。没有 No-show 种子数据：同 #2660，把 Time Window 挪到 2 小时前
+  // 跑一轮 noShowRule。期望文案一律用 formatTimeWindow 现算、不写死字符
+  // 串：延长后的窗口从 now-2h 起到 min+15，跑在午夜附近会跨本地日、
+  // 两端都带日期。
+  test("No-show 后延长重新放出：Worker 抢单列表、Job 详情、任务详情都按新结束时间显示（#2707）", async ({
+    browser,
+  }) => {
+    const requester = await repo.createUser({
+      phone: "+642100027070",
+      role: "requester",
+    });
+    const noShowWorker = await repo.createUser({
+      phone: "+642100027071",
+      role: "worker",
+    });
+    const nextWorker = await repo.createUser({
+      phone: "+642100027072",
+      role: "worker",
+    });
+    // 下一个 Worker 的资料：常驻 Ōtāhuhu（离夹具的 Mount Wellington 约
+    // 3.5 km），Category / Equipment 全选；不存资料的话 Job 详情会 404。
+    await repo.saveWorkerProfile({
+      userId: nextWorker.id,
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+      equipment: [...EQUIPMENT_IDS],
+    });
+
+    /** 发一张单让 noShowWorker 抢，窗口挪到 2 小时前开始、endMinutes 分钟后结束，再判 No-show。 */
+    const judgedNoShowJob = async (title: string, endMinutes: number) => {
+      const job = await publishE2eJob(requester.id, title);
+      const assignment = await grab(noShowWorker.id, job.id);
+      const moved = await pool.query(
+        "update jobs set time_window_start = now() - interval '2 hours', time_window_end = now() + make_interval(mins => $2) where id = $1",
+        [job.id, endMinutes],
+      );
+      expect(moved.rowCount).toBe(1);
+      await noShowRule({ repo: rawRepo, notifier: new FakeNotifier() })(
+        new Date(),
+      );
+      const judged = await repo.getAssignment(assignment.id);
+      expect(judged?.status).toBe("withdrawn");
+      expect(judged?.noShowAt).toBeInstanceOf(Date);
+      expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+      return job;
+    };
+    // 剩余 85 分钟 < 门槛 90（宽限 30 + 路程 60）：页面只有延长输入框，
+    // 没有直接重新放出按钮，所以才需要走延长。
+    const job = await judgedNoShowJob("E2E no-show extend reopen job", 85);
+
+    const requesterContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const workerContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const page = await requesterContext.newPage();
+      const noShowHeading = page.getByRole("heading", {
+        name: "Worker marked as No-show",
+        exact: true,
+      });
+      const badge = page.getByRole("heading", { level: 1 });
+
+      // 1. 剩余不足：No-show 卡片在且唯一，卡片里有「延长到 X 点之后
+      //    即可重新放出」提示、datetime-local 结束时间输入框和
+      //    「Extend and re-release」按钮。
+      await login(page, "+642100027070", `/requester/jobs/${job.id}`);
+      await expect(noShowHeading).toHaveCount(1);
+      const noShowCard = page.locator("div", { has: noShowHeading }).last();
+      await expect(
+        noShowCard.getByText(
+          /^Extend the Time Window to after .+ to re-release this job$/,
+        ),
+      ).toBeVisible();
+      const newEndInput = noShowCard.getByLabel("New Time Window end");
+      await expect(newEndInput).toHaveAttribute("type", "datetime-local");
+      const inputMin = await newEndInput.getAttribute("min");
+      expect(inputMin).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/);
+      const extendButton = noShowCard.getByRole("button", {
+        name: "Extend and re-release",
+      });
+      await expect(extendButton).toHaveCount(1);
+
+      // 2. 填 min 之后 15 分钟提交：状态签变 Waiting for a worker，
+      //    No-show 卡片消失，库里 open、结束时间是刚填的值，详情页
+      //    Time Window 显示新窗口的文案。
+      const minUtc = nzLocalToUtc(
+        ...(inputMin!.split("T") as [string, string]),
+      );
+      const chosenEnd = new Date(minUtc!.getTime() + 15 * 60_000);
+      await newEndInput.fill(toDateTimeLocalValue(chosenEnd));
+      await extendButton.click();
+      await expect(
+        badge.getByText("Waiting for a worker", { exact: true }),
+      ).toBeVisible();
+      await expect(noShowHeading).toHaveCount(0);
+      const extended = await repo.getJob(job.id);
+      expect(extended?.status).toBe("open");
+      expect(extended?.timeWindow.end).toEqual(chosenEnd);
+      const newWindowText = formatTimeWindow(extended!.timeWindow, "en");
+      await expect(page.getByText(newWindowText, { exact: true })).toBeVisible();
+
+      // 3–5. 另一个 Worker：抢单列表卡片、Job 详情、Grab 后的任务详情
+      //     三处都显示同一份新窗口文案。
+      const workerPage = await workerContext.newPage();
+      await login(workerPage, "+642100027072", "/worker/jobs");
+      const card = workerPage
+        .locator(`a[href="/worker/jobs/${job.id}"]`)
+        .first();
+      await expect(card).toBeVisible();
+      await expect(
+        card.getByText(newWindowText, { exact: true }),
+      ).toBeVisible();
+      await card.click();
+      await expect(workerPage).toHaveURL(
+        new RegExp(`/worker/jobs/${job.id}$`),
+      );
+      await expect(
+        workerPage.getByText(newWindowText, { exact: true }),
+      ).toBeVisible();
+      await workerPage.getByRole("button", { name: "Grab this job" }).click();
+      await expect(workerPage).toHaveURL(/\/worker\/assignments\/[^/]+$/);
+      await expect(
+        workerPage.getByText(newWindowText, { exact: true }),
+      ).toBeVisible();
+      const assignmentId = workerPage.url().split("/").pop() as string;
+      const nextAssignment = await repo.getAssignment(assignmentId);
+      expect(nextAssignment?.status).toBe("grabbed");
+      expect(nextAssignment?.workerId).toBe(nextWorker.id);
+      expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+    } finally {
+      await requesterContext.close();
+      await workerContext.close();
+    }
+  });
+
   // 原 No-show 的 Worker 不能再抢同一张单（#2659，票面 Browser check；
   // #2557 的验收标准）：判 No-show 后 Requester 用 Core 命令重新放出，原
   // Worker 打开详情页看到的是 Grab 表单（不是「查看我的工单」入口），点
