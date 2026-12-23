@@ -57,6 +57,15 @@ const en = {
     'You were marked as a No-show on job "{title}". {points} points were deducted from your Reliability.',
   "notifications.event.assignmentNoShow":
     'The Worker did not arrive on time for job "{title}". Please go to the job details to decide what to do.',
+  // No-show 申诉裁定的三条文案（#2732）：裁定理由不进通知（#27 的红线，
+  // 在 Dispute 详情页看），不复用 disputeResolved 的文案。overturned /
+  // upheld 是同一事件按裁定结果分出的两条；Requester 一侧一条。
+  "notifications.event.noShowAppealResolved.overturned":
+    'Your No-show appeal for job "{title}" was accepted; the deducted Reliability has been restored.',
+  "notifications.event.noShowAppealResolved.upheld":
+    'Your No-show appeal for job "{title}" was rejected; the No-show stands.',
+  "notifications.event.noShowOverturnedRequester":
+    'The Worker\'s No-show for job "{title}" has been overturned; the refund is not affected.',
   // 自动抢单的两个事件（#1951，#1114 拆 3/9）：autoGrabbed 插 Job 标题；
   // autoGrabPaused 不带业务数据，不写具体的 Reliability 分数（与设置页
   // 「已暂停」的说法一致：Reliability 回到门槛后自动恢复生效）。

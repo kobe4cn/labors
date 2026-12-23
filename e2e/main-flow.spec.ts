@@ -5167,7 +5167,13 @@ test.describe.serial("主链路", () => {
       await expect(
         badge.getByText("Waiting for a worker", { exact: true }),
       ).toBeVisible();
-      await expect(noShowHeading).toHaveCount(0);
+      // #2687：放出后卡片退化为精简说明卡——标题仍在（恰好一张），
+      // 重新放出按钮与自动取消时限不再出现。
+      await expect(noShowHeading).toHaveCount(1);
+      await expect(reopenButton).toHaveCount(0);
+      await expect(
+        page.getByText("Auto-cancel deadline", { exact: true }),
+      ).toHaveCount(0);
       const extended = await repo.getJob(shortJob.id);
       expect(extended?.status).toBe("open");
       expect(extended?.timeWindow.end).toEqual(chosenEnd);
@@ -5208,13 +5214,17 @@ test.describe.serial("主链路", () => {
       expect(workerPost).toBe(403);
       expect((await repo.getJob(job.id))?.status).toBe("grabbed");
 
-      // 4. Requester 点按钮：状态签变 Waiting for a worker，No-show 卡片消失。
+      // 4. Requester 点按钮：状态签变 Waiting for a worker，No-show 卡片
+      //    退化为精简说明卡（#2687：标题仍在，按钮与时限不再出现）。
       await reopenButton.click();
       await expect(
         badge.getByText("Waiting for a worker", { exact: true }),
       ).toBeVisible();
-      await expect(noShowHeading).toHaveCount(0);
+      await expect(noShowHeading).toHaveCount(1);
       await expect(reopenButton).toHaveCount(0);
+      await expect(
+        page.getByText("Auto-cancel deadline", { exact: true }),
+      ).toHaveCount(0);
       const reopened = await repo.getJob(job.id);
       expect(reopened?.status).toBe("open");
       expect(reopened?.reopenedAt).toBeInstanceOf(Date);
@@ -5332,8 +5342,9 @@ test.describe.serial("主链路", () => {
       await expect(extendButton).toHaveCount(1);
 
       // 2. 填 min 之后 15 分钟提交：状态签变 Waiting for a worker，
-      //    No-show 卡片消失，库里 open、结束时间是刚填的值，详情页
-      //    Time Window 显示新窗口的文案。
+      //    No-show 卡片退化为精简说明卡（#2687：标题仍在，按钮与时限
+      //    不出现），库里 open、结束时间是刚填的值，详情页 Time Window
+      //    显示新窗口的文案。
       const minUtc = nzLocalToUtc(
         ...(inputMin!.split("T") as [string, string]),
       );
@@ -5343,7 +5354,7 @@ test.describe.serial("主链路", () => {
       await expect(
         badge.getByText("Waiting for a worker", { exact: true }),
       ).toBeVisible();
-      await expect(noShowHeading).toHaveCount(0);
+      await expect(noShowHeading).toHaveCount(1);
       const extended = await repo.getJob(job.id);
       expect(extended?.status).toBe("open");
       expect(extended?.timeWindow.end).toEqual(chosenEnd);
@@ -8705,6 +8716,95 @@ test.describe.serial("主链路", () => {
     } finally {
       await pool.query(`delete from notifications where id = any($1)`, [
         [grabbedId, pausedId],
+      ]);
+    }
+  });
+
+  // No-show 申诉裁定的两个专用通知（#2732，浏览器验收沉淀）：Worker 的
+  // noShowAppealResolved 按 overturned 分「申诉成立」「No-show 维持」两条
+  // 文案，点开 302 到 Assignment 详情；Requester 的
+  // noShowOverturnedRequester 一条文案，点开到 Job 详情。en / zh-CN 都
+  // 按整段文案断言，不复用 disputeResolved。真正发出在 #2733，这里直插
+  // 未读行，用例结束删掉，不影响后面步骤的通知条数。
+  test("No-show 申诉裁定通知：Worker 成立 / 维持与 Requester 撤销的 en / zh-CN 文案，点开跳 Assignment / Job 详情（#2732）", async () => {
+    const worker = workerPage!;
+    const requester = requesterPage!;
+    const overturnedId = crypto.randomUUID();
+    const upheldId = crypto.randomUUID();
+    const requesterNoticeId = crypto.randomUUID();
+    const overturned = {
+      en: `Your No-show appeal for job "${jobTitle}" was accepted; the deducted Reliability has been restored.`,
+      zh: `你的 No-show 申诉成立，扣掉的 Reliability 已恢复（工单「${jobTitle}」）。`,
+    };
+    const upheld = {
+      en: `Your No-show appeal for job "${jobTitle}" was rejected; the No-show stands.`,
+      zh: `你的 No-show 申诉未成立，No-show 维持（工单「${jobTitle}」）。`,
+    };
+    const requesterText = {
+      en: `The Worker's No-show for job "${jobTitle}" has been overturned; the refund is not affected.`,
+      zh: `该工人的 No-show 已撤销，退款不受影响（工单「${jobTitle}」）。`,
+    };
+    try {
+      await pool.query(
+        `insert into notifications (id, user_id, kind, params, created_at)
+         values ($1, 'worker-1', 'noShowAppealResolved', $2::jsonb, now()),
+                ($3, 'worker-1', 'noShowAppealResolved', $4::jsonb, now()),
+                ($5, 'requester-1', 'noShowOverturnedRequester', $6::jsonb, now())`,
+        [
+          overturnedId,
+          JSON.stringify({ jobId, assignmentId, overturned: true }),
+          upheldId,
+          JSON.stringify({ jobId, assignmentId, overturned: false }),
+          requesterNoticeId,
+          JSON.stringify({ jobId, assignmentId }),
+        ],
+      );
+
+      // Worker：两条文案按元素各恰好一条（exact：整段一字不差）。
+      await worker.goto("/worker/notifications");
+      await expect(worker.getByText(overturned.en, { exact: true })).toHaveCount(1);
+      await expect(worker.getByText(upheld.en, { exact: true })).toHaveCount(1);
+      await switchLang(worker, "zh-CN", "/worker/notifications");
+      await expect(worker.getByText(overturned.zh, { exact: true })).toHaveCount(1);
+      await expect(worker.getByText(upheld.zh, { exact: true })).toHaveCount(1);
+      await switchLang(worker, "en", "/worker/notifications");
+
+      // 成立 / 维持都跳本单 Assignment 详情，并标记已读。
+      for (const text of [overturned.en, upheld.en]) {
+        await worker.goto("/worker/notifications");
+        await worker
+          .locator("ul li")
+          .filter({ hasText: text })
+          .getByRole("button")
+          .click();
+        await expect(worker).toHaveURL(`/worker/assignments/${assignmentId}`);
+      }
+
+      // Requester：一条撤销文案，点开到 Job 详情。
+      await requester.goto("/requester/notifications");
+      await expect(
+        requester.getByText(requesterText.en, { exact: true }),
+      ).toHaveCount(1);
+      await switchLang(requester, "zh-CN", "/requester/notifications");
+      await expect(
+        requester.getByText(requesterText.zh, { exact: true }),
+      ).toHaveCount(1);
+      await switchLang(requester, "en", "/requester/notifications");
+      await requester
+        .locator("main li")
+        .filter({ hasText: requesterText.en })
+        .getByRole("button")
+        .click();
+      await expect(requester).toHaveURL(`/requester/jobs/${jobId}`);
+
+      const read = await pool.query<{ id: string }>(
+        `select id from notifications where id = any($1) and read_at is not null`,
+        [[overturnedId, upheldId, requesterNoticeId]],
+      );
+      expect(read.rows).toHaveLength(3);
+    } finally {
+      await pool.query(`delete from notifications where id = any($1)`, [
+        [overturnedId, upheldId, requesterNoticeId],
       ]);
     }
   });

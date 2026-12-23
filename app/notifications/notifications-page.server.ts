@@ -79,6 +79,10 @@ function jobIdForTitle(event: NotificationEvent): string | undefined {
     case "assignmentAbandonedExpired":
     case "assignmentNoShowWorker":
     case "assignmentNoShow":
+    // No-show 申诉裁定（#2732）的文案插 Job 标题（loadNotificationsPage
+    // 把整页的 jobId 合并后只查一次 getJobTitles）。
+    case "noShowAppealResolved":
+    case "noShowOverturnedRequester":
       return event.jobId;
     case "autoGrabbed":
       // 自动抢到（#1951）的文案插 Job 标题（loadNotificationsPage 已把
@@ -131,6 +135,8 @@ function textFor(
     case "assignmentAbandoned":
     case "assignmentAbandonedExpired":
     case "assignmentNoShow":
+    case "noShowAppealResolved":
+    case "noShowOverturnedRequester":
     case "autoGrabbed":
       return template
         .split("{title}")

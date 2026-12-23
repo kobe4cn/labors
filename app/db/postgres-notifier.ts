@@ -191,6 +191,33 @@ function eventFromRow(row: NotificationRow): RowParse {
         ? { ok: true, event: { kind: row.kind, jobId, assignmentId } }
         : { ok: false, reason: "badParams" };
     }
+    // No-show 申诉裁定的两个 kind（#2732）：读回校验与写入侧
+    // （pickNotificationEvent 的 requireString / requireBoolean）对称。
+    case "noShowAppealResolved": {
+      // overturned 决定文案取「申诉成立」还是「No-show 维持」，缺了或
+      // 不是布尔就没有可信的结果，按坏行跳过，不编造半截事件。
+      const { jobId, assignmentId, overturned } = row.params;
+      const valid =
+        typeof jobId === "string" &&
+        typeof assignmentId === "string" &&
+        typeof overturned === "boolean";
+      return valid
+        ? {
+            ok: true,
+            event: { kind: row.kind, jobId, assignmentId, overturned },
+          }
+        : { ok: false, reason: "badParams" };
+    }
+    case "noShowOverturnedRequester": {
+      // jobId 决定 Requester 点开后回哪个 Job 详情，缺了就没有可信的
+      // 详情，按坏行跳过。
+      const { jobId, assignmentId } = row.params;
+      const valid =
+        typeof jobId === "string" && typeof assignmentId === "string";
+      return valid
+        ? { ok: true, event: { kind: row.kind, jobId, assignmentId } }
+        : { ok: false, reason: "badParams" };
+    }
     // 自动抢单的两个 kind（#1951）：读回校验与写入侧
     // （pickNotificationEvent 的 requireString）对称。
     case "autoGrabbed": {

@@ -11281,6 +11281,66 @@ describePg("PostgresNotifier（#538）", () => {
     }
   });
 
+  // #2732 的两个 No-show 申诉裁定 kind：读回侧与写入侧对称校验，
+  // overturned 必须是布尔、jobId / assignmentId 必须是字符串；坏行跳过并
+  // 记 badParams 日志，同批好行照常返回。
+  it("No-show 申诉裁定 kind 的坏参数（overturned 是字符串、缺字段）：跳过坏行并记 badParams 日志，好行照常返回（#2732）", async () => {
+    const notifier = new PostgresNotifier(pool);
+    await notifier.publish("u1", {
+      kind: "noShowAppealResolved",
+      jobId: "job-1",
+      assignmentId: "a-1",
+      overturned: false,
+    });
+    await notifier.publish("u1", {
+      kind: "noShowOverturnedRequester",
+      jobId: "job-1",
+      assignmentId: "a-1",
+    });
+    await pool.query(
+      `INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES
+        ('n-nsar-str', 'u1', 'noShowAppealResolved', '{"jobId":"job-1","assignmentId":"a-1","overturned":"true"}'::jsonb, now()),
+        ('n-nsar-miss-ov', 'u1', 'noShowAppealResolved', '{"jobId":"job-1","assignmentId":"a-1"}'::jsonb, now()),
+        ('n-nsar-miss-a', 'u1', 'noShowAppealResolved', '{"jobId":"job-1","overturned":true}'::jsonb, now()),
+        ('n-nsor-miss-j', 'u1', 'noShowOverturnedRequester', '{"assignmentId":"a-1"}'::jsonb, now())`,
+    );
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const events = (await notifier.listFor("u1", { limit: 50 })).map(
+        (n) => n.event,
+      );
+      expect(events).toHaveLength(2);
+      expect(events).toEqual(
+        expect.arrayContaining([
+          {
+            kind: "noShowAppealResolved",
+            jobId: "job-1",
+            assignmentId: "a-1",
+            overturned: false,
+          },
+          {
+            kind: "noShowOverturnedRequester",
+            jobId: "job-1",
+            assignmentId: "a-1",
+          },
+        ]),
+      );
+      // 各坏行同一 now() 插入，读回顺序不定，排序后比对。
+      expect(error).toHaveBeenCalledTimes(4);
+      expect(error.mock.calls.map((call) => call[0]).sort()).toEqual(
+        [
+          "notification row n-nsar-str: badParams",
+          "notification row n-nsar-miss-ov: badParams",
+          "notification row n-nsar-miss-a: badParams",
+          "notification row n-nsor-miss-j: badParams",
+        ].sort(),
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+
   it("新 kind 的合法事件写进 PG 并按 kind 读回，findFor 也读得出（#1778）", async () => {
     const notifier = new PostgresNotifier(pool, () => NOTIFY_NOW);
     const events: NotificationEvent[] = [

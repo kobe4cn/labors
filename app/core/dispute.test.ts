@@ -1193,7 +1193,46 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     },
   );
 
-  it("resolveNoShowAppeal 成功只通知 Worker：恰好一条 disputeResolved，Requester 一侧不收，事件带 jobId、assignmentId（验收标准 2）", async () => {
+  it.each([
+    {
+      verdict: "noShowOverturned" as const,
+      overturned: true,
+      label: "误判成立",
+    },
+    {
+      verdict: "noShowUpheld" as const,
+      overturned: false,
+      label: "误判不成立",
+    },
+  ] as const)(
+    "resolveNoShowAppeal $label：Worker 恰好一条 noShowAppealResolved(overturned: $overturned)、没有别的通知，也没有 disputeResolved（验收标准 1、2）",
+    async ({ verdict, overturned }) => {
+      const ctx = await noShowCtx();
+      const { disputes, notifier, job, assignmentId } = ctx;
+      await disputes.openNoShowAppeal("w1", assignmentId, {
+        text: "I was there.",
+        lang: "en",
+      });
+
+      await disputes.resolveNoShowAppeal("operator-1", assignmentId, verdict);
+
+      expect(
+        notifier.items.filter((n) => n.userId === "w1").map((n) => n.event),
+      ).toEqual([
+        {
+          kind: "noShowAppealResolved",
+          jobId: job.id,
+          assignmentId,
+          overturned,
+        },
+      ]);
+      expect(
+        notifier.items.filter((n) => n.event.kind === "disputeResolved"),
+      ).toHaveLength(0);
+    },
+  );
+
+  it("resolveNoShowAppeal 误判成立：Requester 收件人各一条 noShowOverturnedRequester；两边都没有 disputeResolved（验收标准 1）", async () => {
     const ctx = await noShowCtx();
     const { disputes, notifier, job, assignmentId } = ctx;
     await disputes.openNoShowAppeal("w1", assignmentId, {
@@ -1207,16 +1246,69 @@ describe("Disputes 门面（createDisputes，#423）", () => {
       "noShowOverturned",
     );
 
-    const resolved = notifier.items.filter(
-      (n) => n.event.kind === "disputeResolved",
+    const requesterEvents = notifier.items.filter(
+      (n) => n.event.kind === "noShowOverturnedRequester",
     );
-    expect(resolved).toHaveLength(1);
-    expect(resolved[0]?.userId).toBe("w1");
-    expect(resolved[0]?.event).toEqual({
-      kind: "disputeResolved",
+    expect(requesterEvents).toHaveLength(1);
+    expect(requesterEvents[0]?.userId).toBe("r1");
+    expect(requesterEvents[0]?.event).toEqual({
+      kind: "noShowOverturnedRequester",
       jobId: job.id,
       assignmentId,
     });
+    expect(
+      notifier.items.filter((n) => n.event.kind === "disputeResolved"),
+    ).toHaveLength(0);
+  });
+
+  it("resolveNoShowAppeal 误判不成立：Requester 一侧一条都不收（验收标准 1）", async () => {
+    const ctx = await noShowCtx();
+    const { disputes, notifier, assignmentId } = ctx;
+    await disputes.openNoShowAppeal("w1", assignmentId, {
+      text: "I was there.",
+      lang: "en",
+    });
+
+    await disputes.resolveNoShowAppeal("operator-1", assignmentId, "noShowUpheld");
+
+    // Worker 的裁定通知之外没有任何别的收件人（Requester 不收）
+    expect(
+      notifier.items.filter((n) => n.userId !== "w1"),
+    ).toHaveLength(0);
+  });
+
+  it("resolveNoShowAppeal 误判成立查 Requester 收件人失败：裁定照常生效，Worker 的通知仍在，只记一条日志（验收标准 1）", async () => {
+    const ctx = await noShowCtx();
+    const { disputes, notifier, repo, job, assignmentId } = ctx;
+    await disputes.openNoShowAppeal("w1", assignmentId, {
+      text: "I was there.",
+      lang: "en",
+    });
+    vi.spyOn(repo, "getOrganization").mockRejectedValueOnce(
+      new TypeError("db down"),
+    );
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await disputes.resolveNoShowAppeal(
+        "operator-1",
+        assignmentId,
+        "noShowOverturned",
+      );
+
+      expect(
+        notifier.items.filter((n) => n.event.kind === "noShowAppealResolved"),
+      ).toHaveLength(1);
+      expect(
+        notifier.items.filter(
+          (n) => n.event.kind === "noShowOverturnedRequester",
+        ),
+      ).toHaveLength(0);
+      expect(error.mock.calls).toEqual([
+        [`notification noShowOverturnedRequester ${assignmentId}: TypeError`],
+      ]);
+    } finally {
+      error.mockRestore();
+    }
   });
 
   it.each([
@@ -1271,8 +1363,16 @@ describe("Disputes 门面（createDisputes，#423）", () => {
 
     expect(store.allNoShowVerdictEvents()).toHaveLength(1);
     expect(store.allNoShowVerdictEvents()[0]?.operatorId).toBe("operator-1");
+    // Worker 只有第一次裁定那一条（第一次裁定是 noShowOverturned），
+    // Requester 也只有第一次那一条、没有重复
+    const appealEvents = notifier.items.filter(
+      (n) => n.event.kind === "noShowAppealResolved",
+    );
+    expect(appealEvents).toHaveLength(1);
+    expect(appealEvents[0]?.userId).toBe("w1");
+    expect(appealEvents[0]?.event).toMatchObject({ overturned: true });
     expect(
-      notifier.items.filter((n) => n.event.kind === "disputeResolved"),
+      notifier.items.filter((n) => n.event.kind === "noShowOverturnedRequester"),
     ).toHaveLength(1);
   });
 

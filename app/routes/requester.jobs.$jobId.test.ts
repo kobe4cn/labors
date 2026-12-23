@@ -5922,6 +5922,166 @@ describe("/requester/jobs/:jobId：No-show 后重新放出（#2660）", () => {
   });
 });
 
+// 重新放出后的详情页口径（#2687）：工人卡片（收藏 / 拉黑）与 markWorker
+// action 换成列表行的 currentAssignmentForRow——重新放出、还没人再 Grab
+// （Job open、当前是带 noShowAt 的 A1）时工人卡片隐藏、强行 POST 409；
+// 再次 Grab（要用另一个 Worker，A1 已被 #2659 永久拒）后卡片与聊天入口
+// 都指向 A2。聊天入口本身不换口径：重新放出后仍指向 A1 的只读历史
+//（chatHistoryOnly true），普通单不受影响。
+describe("/requester/jobs/:jobId：重新放出后的工人卡片与聊天入口（#2687）", () => {
+  /** noShowJudgedJob 之上补一步 intent=reopen：Job 回 open、A1 原样。 */
+  async function reopenedNoShowJob() {
+    const routes = await noShowJudgedJob();
+    const redirect = (await routes.requesterJobDetail.action(
+      formActionArgs(routes.job.id, { intent: "reopen" }, { Cookie: routes.cookie }),
+    )) as Response;
+    expect(redirect.status).toBe(302);
+    return routes;
+  }
+
+  type Detail = {
+    canMarkWorker: boolean;
+    workerAvatarSrc: string | null;
+    chatHref: string | null;
+    chatHistoryOnly: boolean;
+    noShowReopenedAtText: string | null;
+  };
+
+  it("重新放出、还没人再 Grab：canMarkWorker false（工人卡片隐藏）、头像不下发，聊天入口仍是 A1 的「查看聊天记录」，noShowReopenedAtText 下发判定时间", async () => {
+    const { requesterJobDetail, job, grabbed, cookie } =
+      await reopenedNoShowJob();
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as Detail;
+
+    expect(data.canMarkWorker).toBe(false);
+    expect(data.workerAvatarSrc).toBeNull();
+    expect(data.chatHref).toBe(`/assignments/${grabbed.id}/chat`);
+    expect(data.chatHistoryOnly).toBe(true);
+    // 判定时刻 2027-01-11T20:30Z = NZDT 本地 1 月 12 日 9:30 am。
+    expect(data.noShowReopenedAtText).toBe("12 Jan 2027, 9:30 am");
+    // 不下发 workerId 或工人名字（#739 同口径）。
+    expect(JSON.stringify(data)).not.toContain("worker-");
+  });
+
+  it("另一个 Worker（worker-2）再次 Grab（A2）：canMarkWorker true、头像随 A2 下发，聊天入口恢复「聊天」指向 A2，noShowReopenedAtText 变 null", async () => {
+    const { requesterJobDetail, commitLogin, marketplace, job, grabbed, cookie } =
+      await reopenedNoShowJob();
+    // 两个 Worker 都有核验记录、各自不同的 selfieRef：头像换成 A2 的
+    // Worker（worker-2）才证明卡片真的指向 A2 而不是旧 A1。
+    const store = (workerRouteState.identityStore ??=
+      new InMemoryIdentityVerificationStore());
+    for (const [workerId, ref] of [
+      ["worker-1", "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b"],
+      ["worker-2", "0f8fad5b-d9cb-469f-a165-70867728950e"],
+    ] as const) {
+      const submitted = await store.submit({
+        id: `iv-reopen-${workerId}`,
+        workerId,
+        documentType: "nz_driver_licence",
+        expiresOn: "2030-01-01",
+        idPhotoRef: ref,
+        selfieRef: ref,
+        submittedAt: new Date("2027-01-01T00:00:00Z"),
+      });
+      if (!submitted.ok) throw new Error("seedIdentity: submit failed");
+      const reviewed = await store.review(`iv-reopen-${workerId}`, {
+        verified: true,
+        reviewerId: "operator-general",
+        at: new Date("2027-01-02T00:00:00Z"),
+        legalNameEnc: LEGAL_NAME_ENC,
+        idNumberEnc: ID_NUMBER_ENC,
+      });
+      if (!reviewed.ok) throw new Error(`seedIdentity: review failed ${reviewed.error}`);
+    }
+    // A1 已判 No-show：worker-1 被 #2659 永久拒，必须用 worker-2。
+    const a2 = await marketplace.grab("worker-2", job.id);
+    expect(a2.id).not.toBe(grabbed.id);
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as Detail;
+
+    expect(data.canMarkWorker).toBe(true);
+    expect(data.workerAvatarSrc).toBe(
+      "/photos/0f8fad5b-d9cb-469f-a165-70867728950e",
+    );
+    expect(data.chatHref).toBe(`/assignments/${a2.id}/chat`);
+    expect(data.chatHistoryOnly).toBe(false);
+    expect(data.noShowReopenedAtText).toBeNull();
+    // A1 的 Worker 标记状态不因新 Grab 出现在页面上（workerMark 是
+    // requester-1 对 A2 Worker 的标记，未标记即 null）。
+    expect(
+      (data as Detail & { workerMark: string | null }).workerMark,
+    ).toBeNull();
+  });
+
+  it("普通单（没有 No-show）：canMarkWorker true、聊天入口「聊天」、noShowReopenedAtText 为 null——不受本票改动影响", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as Detail;
+
+    expect(data.canMarkWorker).toBe(true);
+    expect(data.workerAvatarSrc).toBeNull();
+    expect(data.chatHref).toBe(`/assignments/${grabbed.id}/chat`);
+    expect(data.chatHistoryOnly).toBe(false);
+    expect(data.noShowReopenedAtText).toBeNull();
+  });
+
+  it("放出未 Grab 时强行 POST intent=markWorker：409 conflict，A1 的 Worker 没有被写入标记", async () => {
+    const { requesterJobDetail, job, cookie } = await reopenedNoShowJob();
+
+    const conflict = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "markWorker", kind: "favorite" },
+        { Cookie: cookie },
+      ),
+    )) as { init: ResponseInit; data: { conflict: boolean; intent?: string } };
+
+    expect(conflict.init.status).toBe(409);
+    expect(conflict.data).toEqual({ conflict: true, intent: "markWorker" });
+    // A1 的 Worker（worker-1）没有被标记（旧口径取第一条未 Abandon 的
+    // Assignment 时这里会被写上 favorite）。
+    expect(
+      await workerRouteState.repo!.getRequesterMark("requester-1", "worker-1"),
+    ).toBeUndefined();
+    expect(
+      await workerRouteState.repo!.getRequesterMark("requester-1", "worker-2"),
+    ).toBeUndefined();
+  });
+
+  it("再次 Grab（A2）后 POST markWorker：标记记在 A2 的 worker-2 名下，A1 的 worker-1 仍无标记", async () => {
+    const { requesterJobDetail, marketplace, job, cookie } =
+      await reopenedNoShowJob();
+    await marketplace.grab("worker-2", job.id);
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "markWorker", kind: "block" },
+        { Cookie: cookie },
+      ),
+    );
+
+    expect((result as Response).status).toBe(302);
+    expect(
+      await workerRouteState.repo!.getRequesterMark("requester-1", "worker-2"),
+    ).toBe("block");
+    // A1 的 Worker 不被殃及（旧口径取第一条未 Abandon 的 Assignment 时
+    // block 会落在 worker-1 头上）。
+    expect(
+      await workerRouteState.repo!.getRequesterMark("requester-1", "worker-1"),
+    ).toBeUndefined();
+  });
+});
+
 // No-show 卡片的延长重新放出（#2706）：门槛不满足但延长到 earliestEnd
 // （now + 宽限 + 60 分钟）就满足时给提示与结束时间输入框；newEnd 是
 // 不可信输入，格式 / 存在性由 parseReopenEnd 挡成 400，越界（早于当前

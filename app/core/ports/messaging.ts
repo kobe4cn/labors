@@ -57,6 +57,18 @@ export type NotificationEvent =
   // assignmentId，扣分数由文案从 RELIABILITY_CONFIG 取，不进 params。
   | { kind: "assignmentNoShowWorker"; jobId: string; assignmentId: string }
   | { kind: "assignmentNoShow"; jobId: string; assignmentId: string }
+  // No-show 申诉裁定的两个站内事件（#2732，ADR 0022）：noShowAppealResolved
+  // 发给本单 Worker，overturned 表示裁定结果（true = 申诉成立、No-show
+  // 撤销）；noShowOverturnedRequester 发给 Requester（No-show 已撤销）。
+  // 只带 jobId、assignmentId 与布尔值（#27 的红线），裁定理由不进事件、
+  // 在 Dispute 详情页看；发出事件的裁定 action 由 #2733 接上。
+  | {
+      kind: "noShowAppealResolved";
+      jobId: string;
+      assignmentId: string;
+      overturned: boolean;
+    }
+  | { kind: "noShowOverturnedRequester"; jobId: string; assignmentId: string }
   // 自动抢单的两个站内事件（#1951，#1114 拆 3/9，ADR 0014）：autoGrabbed
   // 是系统替 Worker 抢到 Job（直接成交，不需要确认），带 jobId 与
   // assignmentId；autoGrabPaused 是规则因 Reliability 掉到门槛以下被自动
@@ -231,6 +243,27 @@ export function pickNotificationEvent(
       };
     case "assignmentNoShowWorker":
     case "assignmentNoShow":
+      return {
+        kind: event.kind,
+        jobId: requireString(event.kind, "jobId", event.jobId),
+        assignmentId: requireString(
+          event.kind,
+          "assignmentId",
+          event.assignmentId,
+        ),
+      };
+    case "noShowAppealResolved":
+      return {
+        kind: event.kind,
+        jobId: requireString(event.kind, "jobId", event.jobId),
+        assignmentId: requireString(
+          event.kind,
+          "assignmentId",
+          event.assignmentId,
+        ),
+        overturned: requireBoolean(event.kind, "overturned", event.overturned),
+      };
+    case "noShowOverturnedRequester":
       return {
         kind: event.kind,
         jobId: requireString(event.kind, "jobId", event.jobId),
