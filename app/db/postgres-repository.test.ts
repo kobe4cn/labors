@@ -11640,6 +11640,47 @@ describePg("PostgresDisputeStore（#423）", () => {
     },
   }));
 
+  // #2692 / #1101：契约锁两边行为一致，这里锁查库次数——一条 IN 查询拿全部
+  // id，不随 id 数或全平台裁定事件数增长；空列表与滤完为空都不发 SQL。
+  it("overturnedNoShowAssignmentIds 查库次数是常数：1 个和多个 id 都是 1 次，空列表 0 次（#2692）", async () => {
+    await seedContractAssignments();
+    await pool.query(
+      `INSERT INTO no_show_verdict_events (assignment_id, verdict_kind, operator_id, at)
+       VALUES ('assignment-3', 'noShowOverturned', 'operator-1', $1),
+              ('assignment-4', 'noShowOverturned', 'operator-1', $1)`,
+      [DISPUTE_NOW],
+    );
+
+    const query = vi.spyOn(pool, "query");
+    try {
+      expect(await store.overturnedNoShowAssignmentIds(["assignment-3"])).toEqual(
+        new Set(["assignment-3"]),
+      );
+      expect(query).toHaveBeenCalledTimes(1);
+      query.mockClear();
+
+      expect(
+        await store.overturnedNoShowAssignmentIds([
+          "assignment-3",
+          "assignment-4",
+          "assignment-1",
+        ]),
+      ).toEqual(new Set(["assignment-3", "assignment-4"]));
+      expect(query).toHaveBeenCalledTimes(1);
+      query.mockClear();
+
+      expect(await store.overturnedNoShowAssignmentIds([])).toEqual(
+        new Set<string>(),
+      );
+      expect(await store.overturnedNoShowAssignmentIds(["a\0b"])).toEqual(
+        new Set<string>(),
+      );
+      expect(query).toHaveBeenCalledTimes(0);
+    } finally {
+      query.mockRestore();
+    }
+  });
+
   it("disputes.kind 列 NOT NULL、默认 'rejection'（#2559）：已有行由默认值回填", async () => {
     const result = await pool.query<{
       column_name: string;
