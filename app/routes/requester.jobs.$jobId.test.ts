@@ -16,7 +16,11 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 
 import type { Marketplace } from "../core/marketplace";
-import { InMemoryRepository, InMemoryPhotoStore } from "../core/fakes";
+import {
+  FakeNotifier,
+  InMemoryRepository,
+  InMemoryPhotoStore,
+} from "../core/fakes";
 import { InMemoryIdentityVerificationStore } from "../core/identity-verification";
 import {
   ID_NUMBER_ENC,
@@ -5308,7 +5312,10 @@ describe("/requester/jobs/:jobId：No-show 后取消（#2602）", () => {
     const job = await publishMyJob(marketplace);
     const grabbed = await marketplace.grab("worker-1", job.id);
     workerRouteState.clock!.set(new Date("2027-01-11T20:30:00Z"));
-    await noShowRule({ repo: workerRouteState.repo! })(
+    await noShowRule({
+      repo: workerRouteState.repo!,
+      notifier: new FakeNotifier(),
+    })(
       workerRouteState.clock!.now(),
     );
     const judged = await workerRouteState.repo!.getAssignment(grabbed.id);

@@ -28,6 +28,7 @@ import { assertCents } from "../app/core/money";
 import { preconditionOf } from "../app/core/marketplace/shared";
 import { EQUIPMENT_IDS } from "../app/core/equipment";
 import { DEFAULT_NO_SHOW_GRACE_MINUTES } from "../app/core/no-show";
+import { FakeNotifier } from "../app/core/fakes";
 import { noShowRule } from "../app/core/no-show-rule";
 import type { Assignment, GeoFix } from "../app/core/ports";
 import { PostgresIdentityVerificationStore } from "../app/db/postgres-identity-verification-store";
@@ -4954,7 +4955,9 @@ test.describe.serial("主链路", () => {
       [job.id],
     );
     expect(moved.rowCount).toBe(1);
-    await noShowRule({ repo: rawRepo })(new Date());
+    await noShowRule({ repo: rawRepo, notifier: new FakeNotifier() })(
+      new Date(),
+    );
     const judged = await repo.getAssignment(assignment.id);
     expect(judged?.status).toBe("withdrawn");
     expect(judged?.noShowAt).toBeInstanceOf(Date);
@@ -9671,8 +9674,10 @@ test.describe.serial("主链路", () => {
     await expect(checkInButton).toBeEnabled();
 
     // 2. 跑一轮 No-show 规则（生产里在调度进程的 advanceToNow 里跑）：
-    //    判定 No-show，单子转 withdrawn。
-    await noShowRule({ repo: rawRepo })(new Date());
+    //    判定 No-show，单子转 withdrawn。通知用不落库的 FakeNotifier：
+    //    这里只验签到被拒，No-show 通知（#2613）不写进 PG，免得改动
+    //    后面用例依赖的未读数。
+    await noShowRule({ repo: rawRepo, notifier: new FakeNotifier() })(new Date());
     const judged = await repo.getAssignment(lateAssignment.id);
     expect(judged?.status).toBe("withdrawn");
     expect(judged?.noShowAt).toBeInstanceOf(Date);

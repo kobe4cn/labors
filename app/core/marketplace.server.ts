@@ -308,7 +308,8 @@ export function getServerMarketplace(): Marketplace {
       // 它只改 Assignment 状态、不写退款分录，与前后规则谁先谁后互不
       // 影响；ADR 0022 的 No-show 全额退款接入后，当轮写出的分录当轮
       // 就能被退款派发规则带走。
-      noShowRule({ repo: getServerRepository() }),
+      // #2613：判定写成后给 Worker 与 Requester 一方发站内通知。
+      noShowRule({ repo: getServerRepository(), notifier }),
       refundDispatchRule({ repo: getServerRepository(), payments }),
       newJobPushRule({
         repo: getServerRepository(),

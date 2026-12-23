@@ -27,17 +27,39 @@ const DEFAULT_DEADLINE = new Date(START.getTime() + 30 * MINUTE);
 function setup() {
   const clock = new FakeClock(NOW);
   const repo = new InMemoryRepository();
+  const notifier = new FakeNotifier(() => clock.now());
   const marketplace = withInstantPayment(
     createMarketplace({
       clock,
       repo,
       payments: new FakePaymentGateway(),
-      notifier: new FakeNotifier(),
+      notifier,
       photos: new InMemoryPhotoStore(),
       sms: new FakeSmsSender(),
     }),
   );
-  return { clock, repo, marketplace, rule: noShowRule({ repo }) };
+  return { clock, repo, notifier, marketplace, rule: noShowRule({ repo, notifier }) };
+}
+
+const NO_SHOW_KINDS: ReadonlySet<string> = new Set([
+  "assignmentNoShow",
+  "assignmentNoShowWorker",
+]);
+
+/** grab 时已给 Requester 发过 jobGrabbed，只挑两种 No-show 通知。 */
+function noShowNotifications(ctx: ReturnType<typeof setup>) {
+  return ctx.notifier.items
+    .filter((n) => NO_SHOW_KINDS.has(n.event.kind))
+    .map((n) => ({ userId: n.userId, event: n.event }));
+}
+
+/**
+ * 「不动」用例的否定断言之前先确认 notifier 已接上：grab 时 Requester
+ * 收到过 jobGrabbed，否则「没有 No-show 通知」可能是没接上而空过。
+ */
+function expectNoNoShowNotification(ctx: ReturnType<typeof setup>) {
+  expect(ctx.notifier.items.some((n) => n.event.kind === "jobGrabbed")).toBe(true);
+  expect(noShowNotifications(ctx)).toEqual([]);
 }
 
 function publishInput(categoryId: string): PublishJobInput {
@@ -150,6 +172,7 @@ describe("noShowRule", () => {
     const after = await assignmentOf(ctx.repo, assignment.id);
     expect(after?.status).toBe("grabbed");
     expect(after).not.toHaveProperty("noShowAt");
+    expectNoNoShowNotification(ctx);
   });
 
   it("重新放出的单到 grabbedAt + 60 分钟 + 宽限判定：withdrawn、noShowAt = now，Job 仍 grabbed，账本不追加（#2556）", async () => {
@@ -175,6 +198,7 @@ describe("noShowRule", () => {
     const after = await assignmentOf(ctx.repo, assignment.id);
     expect(after?.status).toBe("grabbed");
     expect(after).not.toHaveProperty("noShowAt");
+    expectNoNoShowNotification(ctx);
   });
 
   it("到点判定：Assignment 变 withdrawn、noShowAt = now、abandonedAt 为空，Job 仍 grabbed，账本不追加", async () => {
@@ -229,6 +253,7 @@ describe("noShowRule", () => {
     const after = await assignmentOf(ctx.repo, assignment.id);
     expect(after?.status).toBe("checkedIn");
     expect(after).not.toHaveProperty("noShowAt");
+    expectNoNoShowNotification(ctx);
   });
 
   it("送货类在取货点 Check-in 的不动", async () => {
@@ -241,6 +266,7 @@ describe("noShowRule", () => {
     const after = await assignmentOf(ctx.repo, assignment.id);
     expect(after?.status).toBe("checkedIn");
     expect(after).not.toHaveProperty("noShowAt");
+    expectNoNoShowNotification(ctx);
   });
 
   it("已放弃的不动：abandonedAt 保持、不写 noShowAt", async () => {
@@ -254,6 +280,7 @@ describe("noShowRule", () => {
     expect(after?.status).toBe("withdrawn");
     expect(after?.abandonedAt).toEqual(abandoned.abandonedAt);
     expect(after).not.toHaveProperty("noShowAt");
+    expectNoNoShowNotification(ctx);
   });
 
   it("已判过 No-show 的不动：再跑一轮 noShowAt 仍是第一次的时刻", async () => {
@@ -300,6 +327,7 @@ describe("noShowRule", () => {
     const after = await assignmentOf(ctx.repo, assignment.id);
     expect(after?.status).toBe("checkedIn");
     expect(after).not.toHaveProperty("noShowAt");
+    expectNoNoShowNotification(ctx);
   });
 
   it("单条写库抛错不拖垮其他条：打一条只带 id 与错误名的告警，后一条照常判定", async () => {
@@ -322,5 +350,164 @@ describe("noShowRule", () => {
       `[ops-alert] no-show-failed assignmentId=${first.assignment.id} jobId=${first.job.id} error=TypeError`,
     );
     alert.mockRestore();
+  });
+
+  it("判定后通知：Worker 恰好一条 assignmentNoShowWorker、Requester 恰好一条 assignmentNoShow，事件只带 jobId 与 assignmentId（#2613）", async () => {
+    const ctx = setup();
+    const { job, assignment } = await grabbed(ctx);
+    const publish = vi.spyOn(ctx.notifier, "publish");
+
+    await ctx.rule(DEFAULT_DEADLINE);
+
+    // 看传给 publish 的原始事件（FakeNotifier 写入侧会按白名单挑字段）
+    expect(publish.mock.calls).toEqual([
+      ["w1", { kind: "assignmentNoShowWorker", jobId: job.id, assignmentId: assignment.id }],
+      ["r1", { kind: "assignmentNoShow", jobId: job.id, assignmentId: assignment.id }],
+    ]);
+    expect(noShowNotifications(ctx)).toEqual([
+      {
+        userId: "w1",
+        event: { kind: "assignmentNoShowWorker", jobId: job.id, assignmentId: assignment.id },
+      },
+      {
+        userId: "r1",
+        event: { kind: "assignmentNoShow", jobId: job.id, assignmentId: assignment.id },
+      },
+    ]);
+  });
+
+  it("再跑一轮不重复发：No-show 通知仍各一条（#2613）", async () => {
+    const ctx = setup();
+    await grabbed(ctx);
+    await ctx.rule(DEFAULT_DEADLINE);
+    expect(noShowNotifications(ctx)).toHaveLength(2);
+
+    await ctx.rule(new Date(DEFAULT_DEADLINE.getTime() + 10 * MINUTE));
+
+    expect(noShowNotifications(ctx).map((n) => [n.userId, n.event.kind])).toEqual([
+      ["w1", "assignmentNoShowWorker"],
+      ["r1", "assignmentNoShow"],
+    ]);
+  });
+
+  it("并发两轮只发一次：条件更新没写成的那一轮不发通知（#2613）", async () => {
+    const ctx = setup();
+    await grabbed(ctx);
+
+    await Promise.all([
+      ctx.rule(DEFAULT_DEADLINE),
+      ctx.rule(new Date(DEFAULT_DEADLINE.getTime() + 1)),
+    ]);
+
+    expect(noShowNotifications(ctx).map((n) => [n.userId, n.event.kind])).toEqual([
+      ["w1", "assignmentNoShowWorker"],
+      ["r1", "assignmentNoShow"],
+    ]);
+  });
+
+  it("给 Worker 发送失败：Requester 照常收到，判定不回滚，只记一条带 kind、id 与错误名的日志（#2613）", async () => {
+    const ctx = setup();
+    const { job, assignment } = await grabbed(ctx);
+    const original = ctx.notifier.publish.bind(ctx.notifier);
+    vi.spyOn(ctx.notifier, "publish").mockImplementation(async (userId, event) => {
+      if (userId === "w1") throw new TypeError("secret detail");
+      return original(userId, event);
+    });
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await ctx.rule(DEFAULT_DEADLINE);
+
+    const after = await assignmentOf(ctx.repo, assignment.id);
+    expect(after?.status).toBe("withdrawn");
+    expect(after?.noShowAt).toEqual(DEFAULT_DEADLINE);
+    expect(noShowNotifications(ctx)).toEqual([
+      {
+        userId: "r1",
+        event: { kind: "assignmentNoShow", jobId: job.id, assignmentId: assignment.id },
+      },
+    ]);
+    expect(log.mock.calls).toEqual([
+      [`notification assignmentNoShowWorker ${assignment.id}: TypeError`],
+    ]);
+    log.mockRestore();
+  });
+
+  it("给 Requester 发送失败：Worker 照常收到，判定不回滚，只记一条带 kind、id 与错误名的日志（#2613）", async () => {
+    const ctx = setup();
+    const { job, assignment } = await grabbed(ctx);
+    const original = ctx.notifier.publish.bind(ctx.notifier);
+    vi.spyOn(ctx.notifier, "publish").mockImplementation(async (userId, event) => {
+      if (userId === "r1") throw new RangeError("secret detail");
+      return original(userId, event);
+    });
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await ctx.rule(DEFAULT_DEADLINE);
+
+    const after = await assignmentOf(ctx.repo, assignment.id);
+    expect(after?.status).toBe("withdrawn");
+    expect(after?.noShowAt).toEqual(DEFAULT_DEADLINE);
+    expect(noShowNotifications(ctx)).toEqual([
+      {
+        userId: "w1",
+        event: { kind: "assignmentNoShowWorker", jobId: job.id, assignmentId: assignment.id },
+      },
+    ]);
+    expect(log.mock.calls).toEqual([
+      [`notification assignmentNoShow ${assignment.id}: RangeError`],
+    ]);
+    log.mockRestore();
+  });
+
+  it("查 Requester 收件人抛错：Worker 照常收到，判定不回滚，只记一条日志（#2613）", async () => {
+    const ctx = setup();
+    const { job, assignment } = await grabbed(ctx);
+    vi.spyOn(ctx.repo, "getOrganization").mockRejectedValue(new SyntaxError("secret detail"));
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await ctx.rule(DEFAULT_DEADLINE);
+
+    const after = await assignmentOf(ctx.repo, assignment.id);
+    expect(after?.status).toBe("withdrawn");
+    expect(after?.noShowAt).toEqual(DEFAULT_DEADLINE);
+    expect(noShowNotifications(ctx)).toEqual([
+      {
+        userId: "w1",
+        event: { kind: "assignmentNoShowWorker", jobId: job.id, assignmentId: assignment.id },
+      },
+    ]);
+    expect(log.mock.calls).toEqual([
+      [`notification assignmentNoShow ${assignment.id}: SyntaxError`],
+    ]);
+    log.mockRestore();
+  });
+
+  it("Organization 名下 Job：assignmentNoShow 只发给发布 Member，orgId 与管理员不收（#2613，ADR 0007）", async () => {
+    const ctx = setup();
+    await ctx.repo.createUser({ id: "creator", phone: "+64210000010", role: "requester" });
+    await ctx.repo.createUser({ id: "m1", phone: "+64210000012", role: "requester" });
+    const org = await ctx.repo.createOrganizationWithAdmin(
+      { name: "Acme Ltd", nzbn: "1234567890123", createdAt: NOW },
+      "creator",
+    );
+    await ctx.repo.addOrganizationMember({ orgId: org.id, userId: "m1", role: "member" });
+    const { job, assignment } = await grabbed(ctx, {
+      ...publishInput("moving"),
+      requesterId: org.id,
+      publishedBy: "m1",
+    });
+
+    await ctx.rule(DEFAULT_DEADLINE);
+
+    expect(noShowNotifications(ctx)).toEqual([
+      {
+        userId: "w1",
+        event: { kind: "assignmentNoShowWorker", jobId: job.id, assignmentId: assignment.id },
+      },
+      {
+        userId: "m1",
+        event: { kind: "assignmentNoShow", jobId: job.id, assignmentId: assignment.id },
+      },
+    ]);
   });
 });
