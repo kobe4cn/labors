@@ -124,6 +124,10 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // 引导 Worker 看清新价格再抢。
   "worker.jobDetail.grabRejected.priceChanged":
     "价格已变更，请确认新价格后再抢。",
+  // 本 Job 已判 No-show（#2659）：重新放出后原 Worker 再抢被拒；
+  // No-show 照 GLOSSARY 保留英文。
+  "worker.jobDetail.grabRejected.noShowOnThisJob":
+    "你在这张工单上已被判定 No-show（未到场），不能再抢这单。",
   "worker.jobDetail.applyCredentials": "去申请资质",
   // Assignment 详情（#235 最小版：标题 + 状态 + 时间窗口）
   "worker.assignment.metaTitle": "我的工单 · Worko",
