@@ -37,6 +37,8 @@ export const COMMAND_EXEMPTIONS: Readonly<Record<string, string>> = {
     "永久豁免：路由经 app/operator/payout-batch.server.ts 的 loadFinancePayoutBatch 间接调用，路由模块里不直接出现",
   getJobContact: "永久豁免：只读查询，不产生业务效果；只有 scripts/smoke-prod.ts 的泄露检查（#802）在调",
   listOpenJobs: "永久豁免：只读查询，不产生业务效果；只有 scripts/smoke-prod.ts 的泄露检查（#802）在调",
+  // 已知缺口：命令层由 #2619 建好，Worker 任务详情页的申诉入口由 #2622 接上。
+  raiseNoShowAppeal: "#2622",
 };
 
 // 页面豁免名单：键是路由表里的路径（含 :param），值是补入口的票号或永久豁免的原因。
