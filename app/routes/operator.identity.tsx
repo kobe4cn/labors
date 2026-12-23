@@ -109,8 +109,7 @@ function textErrorKey<M extends string, L extends string>(
 /**
  * 成功提示的 URL 参数（多实例部署不能用进程内 flash，#1112）：只认恰好
  * 一个白名单值，其他取值（未知值、空串、大小写变体、重复键）一律当作
- * 没有。expiresOnText 与 expiresOn 分开：展示走 formatDayKey 按界面语言
- * 本地化，通过表单的 date 控件仍要原始 YYYY-MM-DD。
+ * 没有。
  */
 function doneOf(request: Request): "approved" | "rejected" | null {
   const values = new URL(request.url).searchParams.getAll("done");
