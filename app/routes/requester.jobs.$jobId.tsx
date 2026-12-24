@@ -121,7 +121,7 @@ import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { workerAvatarSrc as loadWorkerAvatarSrc } from "../photos/avatar-src";
 import { rejectCrossSitePost } from "../http.server";
-import { t, type Lang } from "../i18n";
+import { t, type Lang, type MessageKey } from "../i18n";
 import { isPlausibleId } from "../core/ids";
 import { formatDayKey, formatDateTime, formatTimeWindow } from "../i18n/datetime";
 import { formatNzd } from "../i18n/money";
@@ -175,7 +175,9 @@ import { WorkerAvatar } from "../ui/worker-avatar";
 import { PhotoWatermark } from "../ui/photo-watermark";
 import { PriceBreakdown } from "../ui/price-breakdown";
 import { disputeBadgeStatus } from "../ui/dispute-badge";
+import { noShowTimelineItems } from "../ui/no-show-timeline";
 import { StatusBadge } from "../ui/status-badge";
+import { Timeline, type TimelineItem } from "../ui/timeline";
 
 /** GeoFix 下发前的串行化：capturedAt 转 ISO 字符串，组件里 new Date 还原
  *（loader 数据要过 JSON 序列化；写法同 worker.assignments.$assignmentId.tsx）。 */
@@ -659,6 +661,24 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 的净额另下发给确认块的两行金额（ADR 0004 分开展示）。不要复用
   // postGrabCancel——那是取消之后从账本分录汇总的结果，不能当取消前的
   // 预估。
+  // Dispute 记录（#824）：只对有 Assignment 的单读一次（Disputes 以
+  // assignmentId 为主键）。上面的 No-show 撤销标记（#2734）与下面的
+  // 评分、自拍窗口、裁决状态视图共用这一条，不重复读。
+  const disputeRecord =
+    assignment === undefined
+      ? undefined
+      : await getServerDisputes().get(assignment.id);
+  // No-show 误判成立（#2734）：当前 Assignment 被判 No-show、记录是
+  // noShow 行且裁定为 noShowOverturned 时，裁定时刻取 resolvedAt。
+  // 写法同 Worker 页（#2729）；维持裁定或未裁定保持 undefined。
+  const noShowOverturnedAt =
+    assignment !== undefined &&
+    assignment.noShowAt !== undefined &&
+    disputeRecord?.kind === "noShow" &&
+    disputeRecord.noShowVerdict === "noShowOverturned" &&
+    disputeRecord.resolvedAt !== undefined
+      ? disputeRecord.resolvedAt
+      : undefined;
   const cancelNoShow =
     job.status === "grabbed" &&
     assignment !== undefined &&
@@ -688,7 +708,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 记录的 rejectedAtText）；自动取消时限只做展示，真到期由 #2553 的
   // 调度进程取消。退款金额用 cancelNets 的两笔净额（netForJob，与
   // #2602 确认框同一口径）。
-  const noShowAt = cancelNoShow ? assignment?.noShowAt : undefined;
+  const noShowOverturned = noShowOverturnedAt !== undefined;
+  // 误判成立（#2734）时完整卡数据置 null：卡片只显示撤销标记、裁定时间
+  // 与时间线，时限、退款金额和按钮都不再下发。
+  const noShowAt =
+    cancelNoShow && !noShowOverturned ? assignment?.noShowAt : undefined;
   const noShow =
     noShowAt === undefined
       ? null
@@ -706,6 +730,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 所以条件必须限定 cancelled（#2660：完整卡片消失，按钮与时限不再
   // 出现）。只下发拼好的展示文字，不下发 workerId、名字、手机号。
   const noShowCancelledAtText =
+    !noShowOverturned &&
     job.status === "cancelled" &&
     assignment !== undefined &&
     assignment.status === "withdrawn" &&
@@ -718,19 +743,45 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 也不显示工人名字。再次 Grab 后当前 Assignment 换成新那条，条件
   // 自然不成立。同 #2684 只下发展示文字，不下发 workerId。
   const noShowReopenedAtText =
+    !noShowOverturned &&
     job.status === "open" &&
     assignment !== undefined &&
     assignment.status === "withdrawn" &&
     assignment.noShowAt !== undefined
       ? formatDateTime(assignment.noShowAt, lang)
       : null;
+  // 误判成立（#2734）：卡片在三种 Job 状态（grabbed / cancelled /
+  // open）下都换成撤销卡——只显示标记、裁定时间一行与时间线（No-show
+  // 节点 + 申诉成立节点）。节点标签在服务端按阅读者语言拼成串再下发
+  //（noShowTimelineItems 只收字符串，loader 数据要过 JSON 序列化）；
+  // 时间线本身由共用纯函数编排（三方详情页同一套）。
+  const noShowOverturnedAtText =
+    noShowOverturnedAt !== undefined
+      ? formatDateTime(noShowOverturnedAt, lang)
+      : null;
+  const noShowTimeline: TimelineItem[] | null =
+    noShowOverturnedAt === undefined || assignment?.noShowAt === undefined
+      ? null
+      : noShowTimelineItems(
+          { noShowAt: assignment.noShowAt, overturnedAt: noShowOverturnedAt },
+          lang,
+          {
+            noShow: t(lang, "requester.jobDetail.noShow.timelineNode"),
+            appealUpheld: t(
+              lang,
+              "requester.jobDetail.noShow.timelineNode.appealUpheld",
+            ),
+          },
+        );
   // 重新放出（#2660，ADR 0022）：已判 No-show 且门槛满足（Time Window
   // 剩余 ≥ 宽限 + 60 分钟路程，#2533 已拍板）时 No-show 卡片里才给
   // 「重新放出」按钮；差 1 分钟时按钮不显示，强行 POST 由 action 侧的
   // Core 门槛拒绝。查询走命令层（onBehalfOf 的解析与 cancelJob 同口径，
   // Organization 名义任何 Member 都放行——放出不动钱），只在 cancelNoShow
   // 时多这一次只读查询。
-  const canReopen = cancelNoShow
+  // 误判成立（#2734）时不查：撤销卡没有任何操作，重新放出的门槛查询
+  // 可以整个跳过（查库只会更少）。
+  const canReopen = cancelNoShow && !noShowOverturned
     ? await commandsFor(
         user,
         getServerMarketplace(),
@@ -743,7 +794,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // #2533）也不够时只给「最多只能延长到 Y」提示。X 与上限都用 Core 的
   // 时钟算（与 canReopen 同一套取数与权限判定），route 不另外用
   // new Date() 判门槛；每个页面请求只多这一次固定查询。
-  const reopenOptions = cancelNoShow
+  const reopenOptions = cancelNoShow && !noShowOverturned
     ? await commandsFor(
         user,
         getServerMarketplace(),
@@ -832,17 +883,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
         entry.to === "FEE",
     )
     .reduce((sum, entry) => sum + entry.amount, 0);
-  // Dispute 裁决状态（#824）：只对有 Assignment 的单读记录（Disputes
-  // 以 assignmentId 为主键），与已读到的账本一起交给纯函数。只下发算好
-  // 的种类和退款 cents（不带 Date、不带整条记录，loader 数据要过 JSON
-  // 序列化）；none（没有可显示的裁决信息）与没有 Assignment 一样是 null。
-  const disputeRecord =
-    assignment === undefined
-      ? undefined
-      : await getServerDisputes().get(assignment.id);
   // 本方（Requester）对这张 Assignment 的评分（#591、#850）：可评口径
   // 复用 Core 的 isRatable——Acceptance 通过或 Dispute 结案（resolvedAt
   // 已设）都可评，只提交裁决不算（GLOSSARY「Rating」），路由不另写一套。
+  // disputeRecord 已在上面（No-show 撤销标记，#2734）读过一次，这里复用。
   // canRate 为假时连分都不查（「只提交裁决」不下发分数）；只下发数字——
   // 不把 Rating 对象（raterId / rateeId）展开下发，页面只需要「已评分 N」。
   const canRate = assignment !== undefined && isRatable(assignment, disputeRecord);
@@ -1103,6 +1147,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // 重新放出、还没人再 Grab 的精简说明（#2687）：下发判定时间，卡片
     // 只有标题与判定时间一行，没有时限、退款和任何按钮；null 时不渲染。
     noShowReopenedAtText,
+    // No-show 误判成立（#2734）：撤销标记（状态签与卡片标记共用
+    // requester.status.noShowOverturned 文案）、裁定时间与时间线
+    //（No-show 节点 + 申诉成立节点，已在服务端拼好串）。成立时上面
+    // 三组 No-show 卡数据都是 null，整卡换成这两条；null 时照旧。
+    noShowOverturnedAtText,
+    noShowTimeline,
     // 重新放出（#2660）：门槛满足（canReopenAfterNoShow）时 No-show
     // 卡片里才有「重新放出」按钮；false 时按钮不渲染，强行 POST 由
     // action 的 Core 门槛拒绝。
@@ -2344,6 +2394,8 @@ export default function RequesterJobDetailPage() {
     noShow,
     noShowCancelledAtText,
     noShowReopenedAtText,
+    noShowOverturnedAtText,
+    noShowTimeline,
     canReopen,
     reopen,
     cancelCheckedIn,
@@ -2683,6 +2735,18 @@ export default function RequesterJobDetailPage() {
   // 标题旁徽章（#2163，#956 拆）：资金裁决经财务确认结案后 Assignment 仍
   // 停在 disputed（#22 决定 2A），徽章按共用口径换成 disputeResolved。
   const badgeStatus = disputeBadgeStatus(status, dispute?.kind === "resolved");
+  // 状态签文案（#2734）：判了 No-show 且 Job 仍是 grabbed 时用 No-show
+  // 专用文案，误判成立换成撤销文案；其余（含取消 / 放出后的 No-show
+  // 单）按共用映射显示 Job 状态。
+  let statusBadgeKey: MessageKey;
+  if (cancelNoShow) {
+    statusBadgeKey =
+      noShowOverturnedAtText !== null
+        ? "requester.status.noShowOverturned"
+        : "requester.status.noShow";
+  } else {
+    statusBadgeKey = requesterStatusKey(badgeStatus, isDelivery);
+  }
 
   return (
     <div className="flex flex-col gap-6">
@@ -2694,15 +2758,14 @@ export default function RequesterJobDetailPage() {
             {translatedTitle ?? title}
             {/* 已判 No-show 且 Job 仍是 grabbed（#2660 #2651 验收遗留）：
                 状态签用 No-show 专用文案，不再显示「工人已退出」——
-                Worker 并没有主动退出，是被规则判定的。 */}
+                Worker 并没有主动退出，是被规则判定的。误判成立（#2734）
+                时换成撤销文案；Job 已取消 / 重新放出成 open 时状态签
+                照旧显示 Job 状态——那才是 Requester 要知道的当前状态，
+                撤销这件事在 No-show 卡片里完整展示（#2734 的
+                sandcastle:decided 选 A）。 */}
             <StatusBadge
               status={badgeStatus}
-              label={t(
-                lang,
-                cancelNoShow
-                  ? "requester.status.noShow"
-                  : requesterStatusKey(badgeStatus, isDelivery),
-              )}
+              label={t(lang, statusBadgeKey)}
             />
           </span>
         }
@@ -3099,14 +3162,43 @@ export default function RequesterJobDetailPage() {
           将全额退还」一句，时限、金额和按钮都不出现；重新放出、还没人
           再 Grab（#2687）时退化为精简说明卡——只有标题与判定时间一行，
           没有时限、退款和任何按钮，也不显示工人名字（#2660 去掉的是
-          带操作的完整卡片）。 */}
+          带操作的完整卡片）。误判申诉成立（#2734）时三种 Job 状态
+          （grabbed / cancelled / open）都换成撤销卡：标记、裁定时间与
+          时间线，见下面的分支。 */}
       {(noShow !== null ||
+        noShowOverturnedAtText !== null ||
         noShowCancelledAtText !== null ||
         noShowReopenedAtText !== null) && (
         <Card>
           <h2 className="text-base font-semibold">
             {t(lang, "requester.jobDetail.noShow.title")}
           </h2>
+          {noShowOverturnedAtText !== null ? (
+            /* 误判成立（#2734）：整卡换成撤销标记、裁定时间一行与时间线
+               （No-show 节点 + 申诉成立节点），口径同 #2684 的已取消
+               分支——没有时限、退款金额和任何按钮，已取消 / 已放出的
+               说明也不出现（Job 的当前状态由状态签表达）。标记文案与
+               状态签共用一条 key。 */
+            <>
+              <p className="mt-2 text-sm font-medium">
+                {t(lang, "requester.status.noShowOverturned")}
+              </p>
+              <dl className="mt-2 text-sm">
+                <div className="flex items-baseline justify-between gap-4 py-1.5">
+                  <dt className="text-muted-foreground">
+                    {t(lang, "requester.jobDetail.noShow.overturnedAt")}
+                  </dt>
+                  <dd>{noShowOverturnedAtText}</dd>
+                </div>
+              </dl>
+              {noShowTimeline !== null && (
+                <div className="mt-3">
+                  <Timeline items={noShowTimeline} />
+                </div>
+              )}
+            </>
+          ) : (
+            <>
           <dl className="mt-2 text-sm">
             <div className="flex items-baseline justify-between gap-4 py-1.5">
               <dt className="text-muted-foreground">
@@ -3229,6 +3321,8 @@ export default function RequesterJobDetailPage() {
             <p className="mt-2 text-sm text-muted-foreground">
               {t(lang, "requester.jobDetail.noShow.cancelledNote")}
             </p>
+          )}
+            </>
           )}
         </Card>
       )}

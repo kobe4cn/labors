@@ -37,6 +37,15 @@ export function requesterDisputeView(
   record: DisputeRecord | undefined,
   ledger: readonly LedgerEntry[],
 ): RequesterDisputeView {
+  // No-show 行不进资金类视图（#2734）：No-show 申诉的裁定写在
+  // noShowVerdict + resolvedAt（#2559 一步写完），noShow 行读回时不带
+  // 资金类的 verdictKind——不按 kind 分流，成立 / 维持都会在下面的
+  // resolvedAt 判断里掉进 awaitingOperator，页面渲染出普通 Dispute 的
+  // 「等待运营裁决」卡。No-show 不动钱，Requester 侧的状态由 No-show
+  // 卡片表达，这里一律 none。
+  if (record?.kind === "noShow") {
+    return { kind: "none" };
+  }
   if (record?.resolvedAt !== undefined) {
     // resolvedAt 只由资金类裁决的财务确认写入（Rework 不结案），但
     // verdictKind 的类型上还有 rework：只认资金类，脏值按等待裁决显示。
