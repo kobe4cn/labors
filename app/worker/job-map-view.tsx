@@ -247,9 +247,9 @@ export default function JobMapView({
 }) {
   // 半径档位（#2447）：组件内状态，默认 20，不进 URL。
   const [radiusKm, setRadiusKm] = useState<RadiusKm>(20);
-  // 当前缩放级别（zoomend 时更新）：矢量底图没有栅格瓦片 img 可读，e2e
-  // 统一从容器的 data-zoom 读缩放级别（#2632 decided）。建图后第一次
-  // zoomend（含 fitBounds 的动画）之前是 null，属性先不出现。
+  // 当前缩放级别（moveend 时更新，#2739）：矢量底图没有栅格瓦片 img 可读，
+  // e2e 统一从容器的 data-zoom 读缩放级别（#2632 decided）。建图后第一次
+  // moveend（含 fitBounds 的动画）之前是 null，属性先不出现。
   const [zoom, setZoom] = useState<number | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
