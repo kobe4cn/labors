@@ -121,6 +121,18 @@ export default {
   "identity.review.lastRejectReason": "Last rejection reason",
   "identity.review.expiresOn": "Expiry date",
   "identity.review.expiresOnHelp": "Correct it if it doesn't match the ID.",
+  "identity.review.workRights.type": "Work rights type",
+  "identity.review.workRights.typePlaceholder": "Confirm the work rights type",
+  "identity.review.workRights.passportCountry": "Passport issuing country",
+  "identity.review.workRights.proof": "Work rights proof",
+  "identity.review.workRights.proofAlt": "Work rights proof submitted by the Worker",
+  "identity.review.workRights.notSubmitted": "Not submitted",
+  "identity.review.workRights.visaExpiresOn": "Visa expiry date",
+  "identity.review.workRights.visaExpiresOnHelp":
+    "Only required for the open work visa (self-employment allowed).",
+  "identity.review.workRights.visaNumber": "Visa number",
+  "identity.review.workRights.visaNumberHelp":
+    "Only required for the open work visa. Stored encrypted, never shown again.",
   "identity.review.legalName": "Legal name on ID",
   "identity.review.idNumber": "ID number",
   "identity.review.approve": "Approve",
@@ -132,6 +144,12 @@ export default {
   "identity.review.error.legalNameMissing": "Enter the legal name on the ID.",
   "identity.review.error.idNumberMissing": "Enter the ID number.",
   "identity.review.error.expiresOnInvalid": "Enter a valid expiry date.",
+  "identity.review.error.workRightsTypeInvalid": "Confirm the work rights type.",
+  "identity.review.error.visaExpiresOnInvalid":
+    "Enter a valid visa expiry date, today or later.",
+  "identity.review.error.visaNumberMissing": "Enter the visa number.",
+  "identity.review.error.visaNumberInvalid":
+    "The visa number must be 1–32 letters or digits.",
   "identity.review.error.reasonMissing": "Enter a reason for rejection.",
   "identity.review.error.reasonTooLong":
     "The reason must be 500 characters or fewer.",

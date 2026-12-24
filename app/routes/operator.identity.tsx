@@ -1,9 +1,11 @@
 // Operator 身份核验审核队列（#2517，身份核验 5b/14）：待审核记录按提交
-// 顺序（seq 升序，listPending）列出，每条并排显示证件照与自拍（走
-// /photos/:ref，访问控制见 #2515），另显示 Worker 名字、证件类型与
-// Worker 提交的有效期。每条记录可「驳回」（5b，ADR 0021：必须填理由，
-// 理由 Worker 能看到）或「通过」（#2593，5c：可改正有效期，必须填证件上
-// 的法定姓名与证件号码，两项经 encryptSensitiveText 加密后才入库）。审核
+// 顺序（seq 升序，listPending）列出，每条并排显示证件照、自拍与工作权利
+// 证明（走 /photos/:ref，访问控制见 #2515 / #2751），另显示 Worker 名字、
+// 证件类型、Worker 提交的有效期与工作权利类型 / 护照签发国（#2754）。
+// 每条记录可「驳回」（5b，ADR 0021：必须填理由，理由 Worker 能看到）或
+// 「通过」（#2593，5c：可改正有效期，必须填证件上的法定姓名与证件号码；
+// #2754：确认工作权利类型，允许自雇的开放工签必须录签证到期日与签证
+// 号码，三项经 encryptSensitiveText 加密后才入库）。审核
 // 后记录离开队列，Worker 收到 identityVerificationReviewed 站内通知
 //（不带理由，#27 红线）；通知发送失败只记日志、不回滚审核。general、
 // finance 两档都能审（不传 permission，ADR 0006）。审核人只取
@@ -30,12 +32,14 @@ import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
 import {
   approveIdentityVerification,
   MAX_IDENTITY_TEXT_LENGTH,
+  MAX_VISA_NUMBER_LENGTH,
   rejectIdentityVerification,
 } from "../core/identity-review";
 import {
   getServerIdentityVerificationStore,
   getServerNotifier,
 } from "../core/marketplace.server";
+import type { PassportCountry, WorkRightsType } from "../core/identity-verification";
 import { getServerRepository } from "../db/repository.server";
 import type { TextErrorCode } from "../core/text-fields";
 import { encryptSensitiveText } from "../worker/bank-account-crypto.server";
@@ -49,7 +53,7 @@ import { loadUserNames } from "../operator/user-names";
 import { Button } from "../ui/button";
 import { Card, CardHeader, CardTitle } from "../ui/card";
 import { EmptyState } from "../ui/empty-state";
-import { IDENTITY_DOCUMENT_TYPE_KEY } from "../ui/identity-status";
+import { IDENTITY_DOCUMENT_TYPE_KEY, WORK_RIGHTS_TYPE_KEY } from "../ui/identity-status";
 import { Field, Input } from "../ui/field";
 import { PageHeader } from "../ui/page-header";
 import { StatusBadge } from "../ui/status-badge";
@@ -65,6 +69,14 @@ type IdentityRow = {
   submittedAt: string;
   idPhotoUrl: string;
   selfieUrl: string;
+  /**
+   * 工作权利类型与护照签发国（#2754）：记录没带（存量 / 未选）为 null，
+   * 页面显示「未提交」；签证号不在这——通过前还没录，通过后也绝不下发。
+   */
+  workRightsType: WorkRightsType | null;
+  passportCountry: PassportCountry | null;
+  /** 工作权利证明的 /photos 地址；没交证明（免交或存量）为 null。 */
+  workRightsProofUrl: string | null;
   /** 这个 Worker 有任何驳回记录（#2664）：不能看 identityStatus——已通过后再提交被驳回时状态仍是 verified。 */
   resubmitted: boolean;
   /** 最近一次驳回的理由；没被驳回过时不带这个键。 */
@@ -76,16 +88,25 @@ type ReviewFieldErrors = {
   expiresOn?: "expiresOnInvalid";
   legalName?: "legalNameMissing" | "legalNameTooLong" | "invalidCharacters";
   idNumber?: "idNumberMissing" | "idNumberTooLong" | "invalidCharacters";
+  workRightsType?: "workRightsTypeInvalid";
+  visaExpiresOn?: "visaExpiresOnInvalid";
+  visaNumber?: "visaNumberMissing" | "visaNumberInvalid";
   reason?: "reasonMissing" | "reasonTooLong" | "invalidCharacters";
 };
 
 /**
  * action 400 / 409 时下发的错误（页面按 id 落到对应行）：400 是字段错误，
- * 通过表单出错时回显 Operator 填的有效期（姓名、证件号不回显）；409 是
- * 记录已不在队列。
+ * 通过表单出错时回显 Operator 填的有效期、工作权利类型与签证到期日
+ * （姓名、证件号、签证号不回显）；409 是记录已不在队列。
  */
 type ReviewError =
-  | { id: string; errors: ReviewFieldErrors; expiresOn?: string }
+  | {
+      id: string;
+      errors: ReviewFieldErrors;
+      expiresOn?: string;
+      workRightsType?: string;
+      visaExpiresOn?: string;
+    }
   | { id: string; error: "notPending" };
 
 /** 文本字段的错误码 → 字典 key 后缀（三个文本字段共用 invalidCharacters）。 */
@@ -144,6 +165,14 @@ export async function loader({ request }: Route.LoaderArgs) {
       submittedAt: formatDateTime(verification.submittedAt, lang),
       idPhotoUrl: `/photos/${verification.idPhotoRef}`,
       selfieUrl: `/photos/${verification.selfieRef}`,
+      // 工作权利三列只给展示要用的最小字段（#2754）：不展开整条记录，
+      // 签证号密文（通过后才有）与密文字段都不进页面数据。
+      workRightsType: verification.workRightsType ?? null,
+      passportCountry: verification.passportCountry ?? null,
+      workRightsProofUrl:
+        verification.workRightsProofRef === undefined
+          ? null
+          : `/photos/${verification.workRightsProofRef}`,
       resubmitted: rejection !== undefined,
       ...(rejection === undefined ? {} : { lastRejectReason: rejection.rejectReason }),
     };
@@ -178,6 +207,8 @@ export async function action({ request }: Route.ActionArgs) {
   );
   if (intent === "approve") {
     const expiresOn = singleString(form, "expiresOn");
+    const workRightsType = singleString(form, "workRightsType");
+    const visaExpiresOn = singleString(form, "visaExpiresOn");
     // 审核时刻（含「有效期晚于今天」的判定）用调用 Core 前的当前时刻。
     const approved = await approveIdentityVerification(
       {
@@ -191,6 +222,9 @@ export async function action({ request }: Route.ActionArgs) {
         expiresOn,
         legalName: singleString(form, "legalName"),
         idNumber: singleString(form, "idNumber"),
+        workRightsType,
+        visaExpiresOn,
+        visaNumber: singleString(form, "visaNumber"),
       },
       new Date(),
     );
@@ -216,8 +250,21 @@ export async function action({ request }: Route.ActionArgs) {
         "idNumberTooLong",
       );
     }
+    if (approved.errors.workRightsType) errors.workRightsType = "workRightsTypeInvalid";
+    if (approved.errors.visaExpiresOn) errors.visaExpiresOn = "visaExpiresOnInvalid";
+    if (approved.errors.visaNumber) {
+      errors.visaNumber =
+        approved.errors.visaNumber === "missing" ? "visaNumberMissing" : "visaNumberInvalid";
+    }
+    // 回显只带有效期、类型与签证到期日；姓名、证件号与签证号不回显。
     return data(
-      { id, errors, expiresOn: expiresOn ?? "" } satisfies ReviewError,
+      {
+        id,
+        errors,
+        expiresOn: expiresOn ?? "",
+        workRightsType: workRightsType ?? "",
+        visaExpiresOn: visaExpiresOn ?? "",
+      } satisfies ReviewError,
       { status: 400 },
     );
   }
@@ -267,6 +314,9 @@ const FIELD_ERROR_KEYS: {
   expiresOn: ["expiresOnInvalid"],
   legalName: ["legalNameMissing", "legalNameTooLong", "invalidCharacters"],
   idNumber: ["idNumberMissing", "idNumberTooLong", "invalidCharacters"],
+  workRightsType: ["workRightsTypeInvalid"],
+  visaExpiresOn: ["visaExpiresOnInvalid"],
+  visaNumber: ["visaNumberMissing", "visaNumberInvalid"],
   reason: ["reasonMissing", "reasonTooLong", "invalidCharacters"],
 };
 
@@ -280,12 +330,14 @@ function pickFieldError<T extends string>(
   return allowed.find((key) => key === value);
 }
 
-/** 页面按行展示的错误（字段错误 + 409 + 回显的有效期）。 */
+/** 页面按行展示的错误（字段错误 + 409 + 回显的值；签证号不回显）。 */
 type RowError = {
   id: string;
   fields: ReviewFieldErrors;
   notPending: boolean;
   expiresOn?: string;
+  workRightsType?: string;
+  visaExpiresOn?: string;
 };
 
 /** actionData 过了序列化，先确认形状再取键（同 operator.credentials.tsx）。 */
@@ -312,13 +364,32 @@ function reviewErrorOf(actionData: unknown): RowError | undefined {
     expiresOn: pickFieldError(raw, "expiresOn", FIELD_ERROR_KEYS.expiresOn),
     legalName: pickFieldError(raw, "legalName", FIELD_ERROR_KEYS.legalName),
     idNumber: pickFieldError(raw, "idNumber", FIELD_ERROR_KEYS.idNumber),
+    workRightsType: pickFieldError(raw, "workRightsType", FIELD_ERROR_KEYS.workRightsType),
+    visaExpiresOn: pickFieldError(raw, "visaExpiresOn", FIELD_ERROR_KEYS.visaExpiresOn),
+    visaNumber: pickFieldError(raw, "visaNumber", FIELD_ERROR_KEYS.visaNumber),
     reason: pickFieldError(raw, "reason", FIELD_ERROR_KEYS.reason),
   };
+  // 回显 Operator 刚填的值（签证号不回显，不在名单里）。
+  const echoedWorkRightsType =
+    "workRightsType" in actionData && typeof actionData.workRightsType === "string"
+      ? actionData.workRightsType
+      : undefined;
+  const echoedVisaExpiresOn =
+    "visaExpiresOn" in actionData && typeof actionData.visaExpiresOn === "string"
+      ? actionData.visaExpiresOn
+      : undefined;
   const expiresOn =
     "expiresOn" in actionData && typeof actionData.expiresOn === "string"
       ? actionData.expiresOn
       : undefined;
-  return { id, fields, notPending: false, expiresOn };
+  return {
+    id,
+    fields,
+    notPending: false,
+    expiresOn,
+    workRightsType: echoedWorkRightsType,
+    visaExpiresOn: echoedVisaExpiresOn,
+  };
 }
 
 export default function OperatorIdentityPage() {
