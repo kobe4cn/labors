@@ -8,7 +8,7 @@
 - Requesting 自助注册，已有的 Organization 也可以由管理员自助加上；加上后不能撤销（Job、账本、评分挂在 Organization 上）。Employment Partner、Training Provider 只能由 Operator 授予（新建或给已有 Organization 加上）并指定首位管理员，也由 Operator 撤销；撤销后功能关闭，自有数据保留但不可访问，与 Worker 的关系失效。
 - NZBN 对所有类型都必填。
 - 管理员可以加入和移除 Member，所有类型通用；Requesting 类型下管理员另管付款方式和每人单张 Job 的花费上限（ADR 0010）。
-- 只有加入带 Requesting 类型的 Organization 才获得 Requester 这一 Platform Role（修订 [ADR 0024](0024-unified-user-platform-and-organization-roles.md)）；Organization 后来加上 Requesting 时，现有成员同时获得。管理员这个 Organization Role 所有类型通用，类型特有的角色由 D3（#2787）决定。
+- 只有加入带 Requesting 类型的 Organization 才获得 Requester 这一 Platform Role（修订 [ADR 0024](0024-unified-user-platform-and-organization-roles.md)）；Organization 后来加上 Requesting 时，现有成员同时获得。类型特有的 Organization Role 由 D3（#2787）决定。
 
 ## 为什么不另立 Partner 概念
 
