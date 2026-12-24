@@ -5,7 +5,7 @@
 - **Platform Role** 是全局身份：Worker、Requester、Operator。Worker 接单、Requester 以个人身份发单都是个人行为，不属于任何组织。
 - **Organization Role** 挂在「User × Organization」上，只在该组织内有效。现有的管理员和普通 Member 属于这一层；以后的机构管理员、就业顾问、评估人也放在这一层，具体取值和权限由 D2（#2786）、D3（#2787）决定。
 - 机构员工也是 User，可以只有 Organization Role、没有任何 Platform Role。
-- 加入 Organization（现有的发单企业）即获得 Requester 这一 Platform Role。`/requester` 端「发单人是 Requester」的前提因此不变。
+- 加入 Organization（现有的发单企业）即获得 Requester 这一 Platform Role。`/requester` 端「发单人是 Requester」的前提因此不变。（ADR 0025 修订：只有加入带 Requesting 类型的 Organization 才获得 Requester。）
 
 ## 为什么不按端分库
 
