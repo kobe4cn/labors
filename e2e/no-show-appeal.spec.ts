@@ -330,6 +330,19 @@ test("No-show 申诉期限不影响已提的申诉；裁定撤销后扣分行换
   await expect(statusBadge(page)).toHaveText(
     "No-show overturned (appeal upheld)",
   );
+
+  // 4. #2730：「我的工单」列表里这一单的卡片状态签同样换成撤销文案
+  //    （中英各断言一次）。列表卡片的状态签不在 h1 里，不能复用上面的
+  //    statusBadge，按卡片链接另写定位器并先断言唯一。
+  await page.goto("/worker/assignments");
+  const listBadge = page
+    .locator(`a[href="/worker/assignments/${assignmentId}"]`)
+    .locator("span.rounded-full");
+  await expect(listBadge).toHaveCount(1);
+  await expect(listBadge).toHaveText("No-show overturned (appeal upheld)");
+  await switchLang(page, "zh-CN", "/worker/assignments");
+  await expect(listBadge).toHaveCount(1);
+  await expect(listBadge).toHaveText("No-show 已撤销（申诉成立）");
 });
 
 test("No-show 裁定维持：Worker 详情页状态签仍是「No-show」，时间线没有「申诉成立」节点（#2729）", async ({
@@ -361,6 +374,15 @@ test("No-show 裁定维持：Worker 详情页状态签仍是「No-show」，时�
   await expect(statusBadge(page)).toHaveText("No-show");
   await expect(timelineLabels(page)).toHaveText(["Grabbed", "No-show"]);
   await expect(page.getByText("Appeal upheld", { exact: true })).toHaveCount(0);
+
+  // #2730：「我的工单」列表里维持裁定的这一单，卡片状态签照旧是
+  // No-show（定位器写法同上面成立场景）。
+  await page.goto("/worker/assignments");
+  const listBadge = page
+    .locator(`a[href="/worker/assignments/${assignmentId}"]`)
+    .locator("span.rounded-full");
+  await expect(listBadge).toHaveCount(1);
+  await expect(listBadge).toHaveText("No-show");
 });
 
 // 误判裁定场景 e2e（#2695，照 #2561 的 Scenario 走一遍）：Worker 被判
@@ -546,9 +568,279 @@ test("误判裁定场景：Operator 裁定误判成立后 Worker 的 Reliability
     await expect(jobPriceRow).toContainText(nzd(12000));
     await expect(serviceFeeRow).toContainText(nzd(630));
     expect(await jobEntries()).toEqual(entriesBeforeRuling);
+
+    // 8. Requester 详情页撤销卡（#2734）：Job 已取消，状态签照旧是
+    //    「Cancelled」（#2734 的 sandcastle:decided 选 A）；No-show 卡
+    //    换成撤销卡——标记、裁定时间与时间线（No-show → Appeal
+    //    upheld），没有取消 / 重新放出按钮，也没有「等待运营裁决」。
+    await expect(statusBadge(requesterPage)).toHaveText("Cancelled");
+    const requesterNoShowCard = requesterPage
+      .getByRole("heading", {
+        name: "Worker marked as No-show",
+        exact: true,
+      })
+      .locator("..");
+    await expect(requesterNoShowCard).toHaveCount(1);
+    await expect(
+      requesterNoShowCard.getByText("No-show overturned (appeal upheld)", {
+        exact: true,
+      }),
+    ).toBeVisible();
+    await expect(
+      requesterNoShowCard.getByText("Overturned at", { exact: true }),
+    ).toBeVisible();
+    const requesterTimelineNodes = requesterNoShowCard
+      .getByRole("listitem")
+      .locator("p:first-of-type");
+    await expect(requesterTimelineNodes).toHaveText([
+      "No-show",
+      "Appeal upheld",
+    ]);
+    await expect(requesterNoShowCard.getByRole("button")).toHaveCount(0);
+    await expect(
+      requesterPage.getByText("Waiting for the Operator's decision", {
+        exact: true,
+      }),
+    ).toHaveCount(0);
   } finally {
     await requesterContext.close();
     await workerContext.close();
     await operatorContext.close();
   }
+});
+
+// Operator Job 详情的 No-show 区块（#2735，票面 Browser check）：误判成立
+// 那单标记是撤销文案、时间线在 No-show 节点后有「申诉成立」（中英各一）；
+// 维持那单标记是「No-show」、没有「申诉成立」；没有 No-show 的 Job 不渲染
+// 区块。No-show 单同上面的 judgedNoShow 造数，账号全部现建（号段
+// +6421002735x），不弄脏共享账号；结束时申诉都已裁定，不污染队列。
+/** Operator Job 详情里标题为「No-show」的区块（Card：h2 的父元素）。 */
+function operatorNoShowSection(page: Page) {
+  return page
+    .getByRole("heading", { level: 2, name: "No-show", exact: true })
+    .locator("..");
+}
+
+test("Operator Job 详情 No-show 区块：误判成立显示撤销标记与「申诉成立」节点（中英），维持只有 No-show，无 No-show 的 Job 不渲染（#2735）", async ({
+  page,
+}) => {
+  const operator = await repo.createUser({
+    phone: "+64210027350",
+    role: "operator",
+    operatorPermission: "general",
+  });
+  const store = new PostgresDisputeStore(pool);
+  /** 判 No-show → Worker 提申诉 → Operator 裁定，返回 Job id。 */
+  async function ruledNoShowJob(
+    phone: string,
+    title: string,
+    verdict: "noShowOverturned" | "noShowUpheld",
+  ): Promise<string> {
+    const assignmentId = await judgedNoShow(phone, title);
+    const judged = await repo.getAssignment(assignmentId);
+    await disputes().openNoShowAppeal(judged!.workerId, assignmentId, {
+      text: "I was there on time.",
+      lang: "en",
+    });
+    const resolved = await store.resolveNoShowAppeal(assignmentId, {
+      verdict,
+      operatorId: operator.id,
+      at: new Date(),
+    });
+    expect(resolved?.noShowVerdict).toBe(verdict);
+    return judged!.jobId;
+  }
+  const overturnedJobId = await ruledNoShowJob(
+    "+64210027351",
+    "E2E operator no-show overturned job",
+    "noShowOverturned",
+  );
+  const upheldJobId = await ruledNoShowJob(
+    "+64210027352",
+    "E2E operator no-show upheld job",
+    "noShowUpheld",
+  );
+  // 没有 No-show 的对照单：现建 Worker 抢单，页面有「当前 Worker」区块。
+  const plainJob = await publishE2eJob(
+    "requester-1",
+    "E2E operator no no-show job",
+  );
+  const plainWorker = await repo.createUser({
+    phone: "+64210027353",
+    role: "worker",
+  });
+  await grab(plainWorker.id, plainJob.id);
+
+  // 1. 误判成立（en）：区块唯一，标记是撤销文案，时间线 No-show → Appeal
+  //    upheld，「申诉成立」节点带裁定时间（第二个 p 非空）。
+  const overturnedPath = `/operator/jobs/${overturnedJobId}`;
+  await login(page, "+64210027350", overturnedPath);
+  const section = operatorNoShowSection(page);
+  await expect(section).toHaveCount(1);
+  await expect(section.locator("span.rounded-full")).toHaveText(
+    "No-show overturned (appeal upheld)",
+  );
+  const nodes = section.getByRole("listitem");
+  await expect(nodes.locator("p:first-of-type")).toHaveText([
+    "No-show",
+    "Appeal upheld",
+  ]);
+  await expect(nodes.nth(1).locator("p").nth(1)).not.toBeEmpty();
+
+  // 2. 切到 zh-CN：标记与节点换中文。
+  await switchLang(page, "zh-CN", overturnedPath);
+  await expect(section.locator("span.rounded-full")).toHaveText(
+    "No-show 已撤销（申诉成立）",
+  );
+  await expect(nodes.locator("p:first-of-type")).toHaveText([
+    "已判定 No-show",
+    "申诉成立",
+  ]);
+  await switchLang(page, "en", overturnedPath);
+  await expect(section.locator("span.rounded-full")).toHaveText(
+    "No-show overturned (appeal upheld)",
+  );
+
+  // 3. 维持裁定：区块唯一，标记「No-show」，时间线只有 No-show 节点。
+  await page.goto(`/operator/jobs/${upheldJobId}`);
+  await expect(section).toHaveCount(1);
+  await expect(section.locator("span.rounded-full")).toHaveText("No-show");
+  await expect(nodes.locator("p:first-of-type")).toHaveText(["No-show"]);
+  await expect(page.getByText("Appeal upheld", { exact: true })).toHaveCount(0);
+
+  // 4. 没有 No-show 的 Job：先确认页面已渲染（「当前 Worker」区块在），
+  //    再断言没有 No-show 区块。
+  await page.goto(`/operator/jobs/${plainJob.id}`);
+  await expect(
+    page.getByRole("heading", { level: 2, name: "Current worker", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("heading", { level: 2, name: "No-show", exact: true }),
+  ).toHaveCount(0);
+});
+
+// Requester 详情页撤销卡（#2734 票面 Browser check）：Job 仍是 grabbed
+// 时误判成立，状态签与卡片标记都换成撤销文案（中英各一），卡片只有裁定
+// 时间一行与时间线（No-show → 申诉成立），没有「取消并全额退款」/「重新
+// 放出」按钮和自动取消时限；裁定维持那单状态签仍是「No-show（未到场）」、
+// 没有「申诉成立」节点。两种裁定都不出现普通 Dispute 的「等待运营裁决」。
+// 账号全部现建（号段 +6421002734x；发码 60 秒限频按账号算，Requester
+// 只登录一次、两单都发在它名下）。
+test("Requester 详情：Job 仍 grabbed 时误判成立显示撤销状态签、撤销卡与「申诉成立」节点，裁定维持照旧（#2734）", async ({
+  page,
+}) => {
+  const requesterPhone = "+64210027341";
+  const requester = await repo.createUser({
+    phone: requesterPhone,
+    role: "requester",
+  });
+  const operator = await repo.createUser({
+    phone: "+64210027342",
+    role: "operator",
+    operatorPermission: "general",
+  });
+  const overturnedWorker = await repo.createUser({
+    phone: "+64210027343",
+    role: "worker",
+  });
+  const upheldWorker = await repo.createUser({
+    phone: "+64210027344",
+    role: "worker",
+  });
+  const overturnedJob = await publishE2eJob(
+    requester.id,
+    "E2E requester no-show overturned job",
+  );
+  const upheldJob = await publishE2eJob(
+    requester.id,
+    "E2E requester no-show upheld job",
+  );
+  const overturnedAssignment = await grab(overturnedWorker.id, overturnedJob.id);
+  const upheldAssignment = await grab(upheldWorker.id, upheldJob.id);
+  const moved = await pool.query(
+    "update jobs set time_window_start = now() - interval '2 hours', time_window_end = now() + interval '3 hours' where id = any($1)",
+    [[overturnedJob.id, upheldJob.id]],
+  );
+  expect(moved.rowCount).toBe(2);
+  await noShowRule({ repo, notifier: new FakeNotifier() })(new Date());
+  const store = new PostgresDisputeStore(pool);
+  for (const [worker, assignment, verdict] of [
+    [overturnedWorker, overturnedAssignment, "noShowOverturned"],
+    [upheldWorker, upheldAssignment, "noShowUpheld"],
+  ] as const) {
+    const judged = await repo.getAssignment(assignment.id);
+    expect(judged?.noShowAt).toBeInstanceOf(Date);
+    await disputes().openNoShowAppeal(worker.id, assignment.id, {
+      text: "I was there on time.",
+      lang: "en",
+    });
+    const resolved = await store.resolveNoShowAppeal(assignment.id, {
+      verdict,
+      operatorId: operator.id,
+      at: new Date(),
+    });
+    expect(resolved?.noShowVerdict).toBe(verdict);
+  }
+
+  const card = (heading: string) =>
+    page.getByRole("heading", { name: heading, exact: true }).locator("..");
+  const cardTimeline = (heading: string) =>
+    card(heading).getByRole("listitem").locator("p:first-of-type");
+
+  // 1. 误判成立（en）：状态签与卡片标记都是撤销文案，卡片有裁定时间一行
+  //    与 No-show → Appeal upheld 时间线，没有按钮、没有自动取消时限。
+  const overturnedPath = `/requester/jobs/${overturnedJob.id}`;
+  await login(page, requesterPhone, overturnedPath);
+  const enHeading = "Worker marked as No-show";
+  await expect(card(enHeading)).toHaveCount(1);
+  await expect(statusBadge(page)).toHaveText(
+    "No-show overturned (appeal upheld)",
+  );
+  await expect(
+    card(enHeading).getByText("No-show overturned (appeal upheld)", {
+      exact: true,
+    }),
+  ).toBeVisible();
+  await expect(
+    card(enHeading).getByText("Overturned at", { exact: true }),
+  ).toBeVisible();
+  await expect(cardTimeline(enHeading)).toHaveText(["No-show", "Appeal upheld"]);
+  await expect(card(enHeading).getByRole("button")).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "Cancel and refund in full" }),
+  ).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Re-release to other workers" })).toHaveCount(0);
+  await expect(
+    page.getByText("Waiting for the Operator's decision", { exact: true }),
+  ).toHaveCount(0);
+
+  // 2. 切 zh-CN：状态签、卡片标记与时间线节点换成中文；没有取消并全额退款
+  //    / 重新放出按钮、没有自动取消时限、没有「等待运营裁决」。
+  await switchLang(page, "zh-CN", overturnedPath);
+  const zhHeading = "工人已被判定 No-show（未到场）";
+  await expect(card(zhHeading)).toHaveCount(1);
+  await expect(statusBadge(page)).toHaveText("No-show 已撤销（申诉成立）");
+  await expect(
+    card(zhHeading).getByText("No-show 已撤销（申诉成立）", { exact: true }),
+  ).toBeVisible();
+  await expect(card(zhHeading).getByText("撤销时间", { exact: true })).toBeVisible();
+  await expect(cardTimeline(zhHeading)).toHaveText(["No-show", "申诉成立"]);
+  await expect(card(zhHeading).getByRole("button")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "取消并全额退款" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "重新放出" })).toHaveCount(0);
+  await expect(page.getByText("自动取消时限", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("等待运营裁决", { exact: true })).toHaveCount(0);
+
+  // 3. 裁定维持（zh-CN）：状态签仍是 No-show，完整卡照旧（有取消并全额退款
+  //    按钮），没有「申诉成立」节点，也没有「等待运营裁决」。
+  await page.goto(`/requester/jobs/${upheldJob.id}`);
+  await expect(card(zhHeading)).toHaveCount(1);
+  await expect(statusBadge(page)).toHaveText("No-show（未到场）");
+  await expect(
+    card(zhHeading).getByRole("button", { name: "取消并全额退款" }),
+  ).toBeVisible();
+  await expect(page.getByText("申诉成立", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("等待运营裁决", { exact: true })).toHaveCount(0);
+  await switchLang(page, "en", `/requester/jobs/${upheldJob.id}`);
+  await expect(statusBadge(page)).toHaveText("No-show");
 });

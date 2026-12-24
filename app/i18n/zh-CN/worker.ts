@@ -391,9 +391,8 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // 我的工单列表：No-show 徽章（#2551）——被判 No-show 的单不再显示成
   // 「已退出」；No-show 照 GLOSSARY 保留英文（同 worker.me.reliability.noShow）
   "worker.assignments.noShow": "No-show",
-  // 任务详情标题旁徽章：No-show 误判申诉成立（#2729）——撤销后的文案，
-  // 色调与图标仍沿用 withdrawn。「我的任务」列表徽章不在本票范围、照旧
-  // 显示 No-show。
+  // No-show 误判申诉成立的徽章：任务详情标题旁（#2729）与「我的工单」
+  // 列表卡片（#2730）——撤销后的文案，色调与图标仍沿用 withdrawn。
   "worker.assignments.noShowOverturned": "No-show 已撤销（申诉成立）",
   // Worker 设置页（#384）：类目 / 设备 / Service Area（常驻 suburb + 半径）
   "worker.me.metaTitle": "我的设置 · Worko",

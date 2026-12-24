@@ -12,7 +12,8 @@
 //（点进详情页是 #1569 的返修区块）；Claim 只按 Worker 一次查回。
 // #2551：被判 No-show 的单（noShowAt 有值）卡片徽章换 No-show 文案，
 // 不再显示成普通 Abandonment 的「已退出」；status 仍是 withdrawn、
-// 徽章色调不变，分组也不变（withdrawn 归已完成）。
+// 徽章色调不变，分组也不变（withdrawn 归已完成）。#2730：其中误判
+// 申诉已裁定成立的，徽章再换成「No-show 已撤销（申诉成立）」。
 // #1594：另有「返修」分组——指派给本人、还在进行中（assigned /
 // submitted）的返修单，链到返修单页 /worker/warranty-repairs/:claimId。
 // 被另派的 Worker 在 assignments 表里没有这张 Job 的行，所以这一组单独
@@ -21,7 +22,10 @@ import { Link, useLoaderData } from "react-router";
 import type { Route } from "./+types/worker.assignments";
 
 import { requireRole } from "../auth/session.server";
-import { getServerWarrantyClaimStore } from "../core/marketplace.server";
+import {
+  getServerDisputes,
+  getServerWarrantyClaimStore,
+} from "../core/marketplace.server";
 import type { Cents } from "../core/money";
 import type { AssignmentStatus } from "../core/ports";
 import { outstandingRecovery } from "../core/recovery";
@@ -73,6 +77,11 @@ type AssignmentListRow = {
    * 写这个键（同 hasOpenWarrantyClaim），普通 Abandonment 的行不带。
    */
   noShow?: true;
+  /**
+   * No-show 误判申诉已裁定成立（#2730）：状态签换撤销文案。只在 noShow
+   * 为 true 且该 id 在误判成立集合里时写这个键；维持或未裁定的行不带。
+   */
+  noShowOverturned?: true;
 };
 
 /**
@@ -128,6 +137,18 @@ export async function loader({ request }: Route.LoaderArgs) {
     })),
     lang,
   );
+  // 误判申诉成立（#2730）：被裁「误判成立」的 No-show 行状态签换撤销
+  // 文案（裁定只写 disputes 表，noShowAt 不清，ADR 0022 第 5 条）。撤销
+  // 集合一次批量查回（#1101：查库次数固定为 1，不随 No-show 行数增长，
+  // 也不逐行调 get）；没有 No-show 行时不查（withdrawn 归已完成组，从
+  // completed 里挑）。集合为空时 Set.has 照常返回 false。
+  const noShowIds = rows.completed
+    .filter((row) => row.noShow)
+    .map((row) => row.id);
+  const overturnedNoShowIds =
+    noShowIds.length > 0
+      ? await getServerDisputes().overturnedNoShowAssignmentIds(noShowIds)
+      : new Set<string>();
   const toListRows = (
     group: WorkerAssignmentRow[],
     offset: number,
@@ -148,6 +169,9 @@ export async function loader({ request }: Route.LoaderArgs) {
       }
       if (row.noShow) {
         listRow.noShow = true;
+        if (overturnedNoShowIds.has(row.id)) {
+          listRow.noShowOverturned = true;
+        }
       }
       return listRow;
     });
@@ -198,12 +222,18 @@ export function meta({ loaderData }: Route.MetaArgs) {
 
 /**
  * 卡片状态徽章的文字（#2551）：No-show 单用专用文案（status 仍是
- * withdrawn，徽章色调与图标不变），其余沿用「送货 + checkedIn → 取货
+ * withdrawn，徽章色调与图标不变），误判申诉成立（#2730）的换撤销文案
+ *（写法同详情页标题旁徽章），其余沿用「送货 + checkedIn → 取货
  * 文案（#1060）」与状态字典的两级选择。
  */
 function badgeLabel(row: AssignmentListRow, lang: Lang): string {
   if (row.noShow) {
-    return t(lang, "worker.assignments.noShow");
+    return t(
+      lang,
+      row.noShowOverturned
+        ? "worker.assignments.noShowOverturned"
+        : "worker.assignments.noShow",
+    );
   }
   if (row.isDelivery && row.status === "checkedIn") {
     return t(lang, "common.status.pickedUp");

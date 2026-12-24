@@ -447,10 +447,9 @@ export default {
   // 我的工单列表：No-show 徽章（#2551）——被判 No-show 的单不再显示成
   // Withdrawn；GLOSSARY「No-show」中文也保留英文，不写「缺席 / 未到场」
   "worker.assignments.noShow": "No-show",
-  // 任务详情标题旁徽章：No-show 误判申诉成立（#2729）——撤销后的文案，
-  // 色调与图标仍沿用 withdrawn。「我的任务」列表徽章不在本票范围、照旧
-  // 显示 No-show。不复用 operator-dispute-evidence 的同义文案（那边带
-  // 扣分说明，语境不同）。
+  // No-show 误判申诉成立的徽章：任务详情标题旁（#2729）与「我的工单」
+  // 列表卡片（#2730）——撤销后的文案，色调与图标仍沿用 withdrawn。不复用
+  // operator-dispute-evidence 的同义文案（那边带扣分说明，语境不同）。
   "worker.assignments.noShowOverturned": "No-show overturned (appeal upheld)",
   // Worker 设置页（#384）：类目 / 设备 / Service Area（常驻 suburb + 半径）
   "worker.me.metaTitle": "My settings · Worko",

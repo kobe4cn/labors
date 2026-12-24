@@ -102,6 +102,7 @@ import {
   ID_NUMBER_ENC,
   identityVerificationStoreContract,
   LEGAL_NAME_ENC,
+  VISA_NUMBER_ENC,
 } from "../core/identity-verification-contract";
 import { workerBanContract } from "../core/worker-ban-contract";
 import {
@@ -11341,6 +11342,63 @@ describePg("PostgresNotifier（#538）", () => {
     }
   });
 
+  // #2752 的工作权利到期 kind：读回侧与写入侧对称校验，visaExpiresOn
+  // 必须是存在的 YYYY-MM-DD；坏行跳过并记 badParams 日志，同批好行照常
+  // 返回。
+  it("workRightsExpired 的坏参数（缺日期、数字、2027-02-30、2027-2-3）：跳过坏行并记 badParams 日志，好行照常返回（#2752）", async () => {
+    const notifier = new PostgresNotifier(pool);
+    await notifier.publish("u1", {
+      kind: "workRightsExpired",
+      visaExpiresOn: "2027-03-12",
+    });
+    await pool.query(
+      `INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES
+        ('n-wre-miss', 'u1', 'workRightsExpired', '{}'::jsonb, now()),
+        ('n-wre-num', 'u1', 'workRightsExpired', '{"visaExpiresOn":20270312}'::jsonb, now()),
+        ('n-wre-30feb', 'u1', 'workRightsExpired', '{"visaExpiresOn":"2027-02-30"}'::jsonb, now()),
+        ('n-wre-1digit', 'u1', 'workRightsExpired', '{"visaExpiresOn":"2027-2-3"}'::jsonb, now())`,
+    );
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(
+        (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+      ).toEqual([{ kind: "workRightsExpired", visaExpiresOn: "2027-03-12" }]);
+      expect(error).toHaveBeenCalledTimes(4);
+      expect(error.mock.calls.map((call) => call[0]).sort()).toEqual(
+        [
+          "notification row n-wre-miss: badParams",
+          "notification row n-wre-num: badParams",
+          "notification row n-wre-30feb: badParams",
+          "notification row n-wre-1digit: badParams",
+        ].sort(),
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("workRightsExpired 的合法事件写进 PG 读回往返，落库的 params 只有签证到期日（#2752）", async () => {
+    const notifier = new PostgresNotifier(pool, () => NOTIFY_NOW);
+    await notifier.publish("u1", {
+      kind: "workRightsExpired",
+      visaExpiresOn: "2027-03-12",
+    });
+
+    expect(
+      (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+    ).toEqual([{ kind: "workRightsExpired", visaExpiresOn: "2027-03-12" }]);
+    // 点击通知走 findFor：读不回就没有跳转目标，通知页会把点击当 404。
+    const first = (await notifier.listFor("u1", { limit: 50 }))[0];
+    expect(await notifier.findFor("u1", first.id)).toEqual(first);
+    // 落库的 params 只有签证到期日：签证号码、证件号码不进库（#27 红线）。
+    const { rows } = await pool.query(
+      `SELECT params FROM notifications WHERE user_id = 'u1' AND kind = 'workRightsExpired'`,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0].params).toEqual({ visaExpiresOn: "2027-03-12" });
+  });
+
   it("新 kind 的合法事件写进 PG 并按 kind 读回，findFor 也读得出（#1778）", async () => {
     const notifier = new PostgresNotifier(pool, () => NOTIFY_NOW);
     const events: NotificationEvent[] = [
@@ -12377,6 +12435,110 @@ describePg("PostgresIdentityVerificationStore（#2530）", () => {
     ).rejects.toMatchObject({ code: "23505" });
   });
 
+  // 工作权利 CHECK（#2751，迁移 0097）：类型限三值；签发国只有护照件可
+  // 非空；open_work_visa 的 verified 必须带签证到期日与签证号密文，
+  // citizen / resident_visa 的这两列必须为空；存量风格（新列全 NULL）
+  // 与待审核的 open_work_visa 都能插。绕过 Store 直接 SQL 插入，断言
+  // 撞的正是新加的约束。
+  it("工作权利 CHECK（#2751）：非法类型、非护照的签发国、签证字段与类型 / 状态不一致都撞 23514，合法与存量风格能插", async () => {
+    await seedContractWorkers();
+    const insert = (
+      id: string,
+      overrides: {
+        documentType?: string;
+        status?: string;
+        workRightsType?: string;
+        passportCountry?: string;
+        visaExpiresOn?: string;
+        visaNumberEnc?: string;
+      } = {},
+    ) =>
+      pool.query(
+        `INSERT INTO worker_identity_verifications
+           (id, worker_id, document_type, expires_on, id_photo_ref, selfie_ref, status, submitted_at,
+            legal_name_enc, id_number_enc, work_rights_type, passport_country, visa_expires_on, visa_number_enc)
+         VALUES ($1, 'worker-1', $2, '2027-06-30', 'p.jpg', 's.jpg', $3, now(),
+                 $4, $5, $6, $7, $8, $9)`,
+        [
+          id,
+          overrides.documentType ?? "passport",
+          overrides.status ?? "verified",
+          LEGAL_NAME_ENC,
+          ID_NUMBER_ENC,
+          overrides.workRightsType ?? null,
+          overrides.passportCountry ?? null,
+          overrides.visaExpiresOn ?? null,
+          overrides.visaNumberEnc ?? null,
+        ],
+      );
+    // 违例：各撞在新加的 CHECK 上（错误带约束名，见 payout_lines 的先例）。
+    await expect(
+      insert("iv-bogus-type", { workRightsType: "robot" }),
+    ).rejects.toMatchObject({
+      code: "23514",
+      constraint: "worker_identity_verifications_work_rights_type_check",
+    });
+    await expect(
+      insert("iv-country-on-licence", {
+        documentType: "nz_driver_licence",
+        passportCountry: "nz",
+      }),
+    ).rejects.toMatchObject({
+      code: "23514",
+      constraint: "worker_identity_verifications_passport_country_check",
+    });
+    await expect(
+      insert("iv-bogus-country", { passportCountry: "jp" }),
+    ).rejects.toMatchObject({
+      code: "23514",
+      constraint: "worker_identity_verifications_passport_country_check",
+    });
+    await expect(
+      insert("iv-open-verified-missing-visa", {
+        workRightsType: "open_work_visa",
+      }),
+    ).rejects.toMatchObject({
+      code: "23514",
+      constraint: "worker_identity_verifications_work_rights_visa_fields_check",
+    });
+    await expect(
+      insert("iv-citizen-with-visa", {
+        workRightsType: "citizen",
+        visaExpiresOn: "2027-09-30",
+        visaNumberEnc: VISA_NUMBER_ENC,
+      }),
+    ).rejects.toMatchObject({
+      code: "23514",
+      constraint: "worker_identity_verifications_work_rights_visa_fields_check",
+    });
+    // 合法：verified + open_work_visa 两签证字段齐全。
+    await insert("iv-open-verified-ok", {
+      workRightsType: "open_work_visa",
+      passportCountry: "nz",
+      visaExpiresOn: "2027-09-30",
+      visaNumberEnc: VISA_NUMBER_ENC,
+    });
+    // 合法：pending + open_work_visa（签证字段还没录入，CHECK 不约束）。
+    await insert("iv-open-pending", {
+      status: "pending",
+      workRightsType: "open_work_visa",
+      passportCountry: "au",
+    });
+    // 合法：存量风格——新列全 NULL 的 verified 记录（迁移前的行）。
+    await insert("iv-legacy-nulls");
+    // 合法：citizen + 签发国（护照件）。
+    await insert("iv-citizen-ok", { workRightsType: "citizen", passportCountry: "nz" });
+    const rows = await pool.query(
+      "SELECT id FROM worker_identity_verifications ORDER BY id",
+    );
+    expect(rows.rows.map((row: { id: string }) => row.id)).toEqual([
+      "iv-citizen-ok",
+      "iv-legacy-nulls",
+      "iv-open-pending",
+      "iv-open-verified-ok",
+    ]);
+  });
+
   it("Operator 通过（#2593）：两列落库的是不含明文、当前密钥用 workerId 解得回的密文，expires_on 是 Operator 改过的值，读回的通知 verified: true", async () => {
     await seedContractWorkers();
     vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", DEV_BANK_ACCOUNT_ENCRYPTION_KEYS);
@@ -12545,6 +12707,34 @@ describePg("PostgresIdentityVerificationStore（#2530）", () => {
         closedAt ?? null,
       ],
     );
+  }
+
+  /** 提交并通过一条带工作权利证明文件的核验（护照件 + citizen，#2755）。 */
+  async function seedVerificationWithProof(
+    id: string,
+    workerId: string,
+    reviewedAt = new Date("2026-12-11T09:00:00.000Z"),
+  ): Promise<void> {
+    const submitted = await store.submit({
+      id,
+      workerId,
+      documentType: "passport",
+      expiresOn: "2030-06-30",
+      idPhotoRef: `identity/id-photo-${id}.jpg`,
+      selfieRef: `identity/selfie-${id}.jpg`,
+      submittedAt: new Date("2026-12-11T08:00:00.000Z"),
+      workRightsType: "citizen",
+      workRightsProofRef: `work-rights-proof-${id}.jpg`,
+    });
+    if (!submitted.ok) throw new Error("submit 应该成功");
+    const reviewed = await store.review(id, {
+      verified: true,
+      reviewerId: "operator-1",
+      at: reviewedAt,
+      legalNameEnc: LEGAL_NAME_ENC,
+      idNumberEnc: ID_NUMBER_ENC,
+    });
+    if (!reviewed.ok) throw new Error("review 应该成功");
   }
 
   it("只有审核时间的 Worker：cutoff ≥ 审核时间（恰好相等也算）进候选，差一天不进；按 workerId 升序、遵守 limit", async () => {
@@ -12775,6 +12965,52 @@ describePg("PostgresIdentityVerificationStore（#2530）", () => {
     await pool.query(
       `UPDATE warranty_repairs SET status = 'completed', completed_at = $1 WHERE id = 'wr-1'`,
       [new Date("2025-03-01T00:00:00.000Z")],
+    );
+    expect(await store.idPhotoPurgeDueWorkerIds(FAR_CUTOFF, 10)).toEqual([
+      "worker-1",
+    ]);
+  });
+
+  // 工作权利证明与证件照同一保留规则（#2755，ADR 0023）：候选查询放宽
+  // 到「有未删证件照或未删证明」后的 PG 口径。
+  it("工作权利证明（#2755）：证件照已删、证明未删仍是候选；候选行的审核时间取最大值——更晚记录满 12 个月才删（只会晚删、不会早删）", async () => {
+    await seedContractWorkers();
+    // iv-1：普通记录（无证明 ref），2026-12-11 审核——旧口径会按它提前删
+    await seedVerification("iv-1", "worker-1", true, "2030-06-30");
+    // iv-2：证件照已删、证明未删，2027-06-01 审核——放宽后这行也进统计
+    await seedVerificationWithProof(
+      "iv-2",
+      "worker-1",
+      new Date("2027-06-01T00:00:00.000Z"),
+    );
+    await store.markIdPhotoDeleted("iv-2", new Date("2026-12-12T00:00:00.000Z"));
+    // 只看未删证件照的旧口径在这里就会删；放宽后按全部候选行的最大审核
+    // 时间，必须等到证明记录满 12 个月
+    expect(
+      await store.idPhotoPurgeDueWorkerIds(new Date("2027-05-31T00:00:00.000Z"), 10),
+    ).toEqual([]);
+    expect(
+      await store.idPhotoPurgeDueWorkerIds(new Date("2027-06-01T00:00:00.000Z"), 10),
+    ).toEqual(["worker-1"]);
+  });
+
+  it("工作权利证明（#2755）：带未结 Dispute 的 Worker 不删证明；结案后进候选", async () => {
+    await seedContractWorkers();
+    await seedVerificationWithProof("iv-1", "worker-1");
+    // 证件照先删、证明未删：放宽后的候选查询靠证明 ref 选中这个 Worker
+    await store.markIdPhotoDeleted("iv-1", new Date("2027-01-01T00:00:00.000Z"));
+    await seedAssignment("a-1", "worker-1", "disputed", {
+      disputedAt: new Date("2026-06-01T00:00:00.000Z"),
+    });
+    await pool.query(
+      `INSERT INTO disputes (assignment_id, job_id) VALUES ('a-1', 'job-a-1')`,
+    );
+    // 未结 Dispute（resolved_at 为空）：证明同样不删
+    expect(await store.idPhotoPurgeDueWorkerIds(FAR_CUTOFF, 10)).toEqual([]);
+    // 结案后进候选
+    await pool.query(
+      `UPDATE disputes SET resolved_at = $1 WHERE assignment_id = 'a-1'`,
+      [new Date("2026-01-01T00:00:00.000Z")],
     );
     expect(await store.idPhotoPurgeDueWorkerIds(FAR_CUTOFF, 10)).toEqual([
       "worker-1",

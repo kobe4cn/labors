@@ -19,6 +19,28 @@ import { isBankAccountCiphertextShape } from "../worker/bank-account-ciphertext"
 /** 证件类型：新西兰驾照或护照。 */
 export type IdentityDocumentType = "nz_driver_licence" | "passport";
 
+/**
+ * 护照签发国（#2751，#2750 的 sandcastle:decided 第 1 条）：提交页选、
+ * Operator 审核时对照证件照确认。只有 documentType 为 passport 的记录
+ * 可以带（存储层 CHECK 兜底）；驾照分不出签发国，也不需要。
+ */
+export type PassportCountry = "nz" | "au" | "other";
+
+/**
+ * 工作权利类型（ADR 0023）：公民、居民签证（含永久居民）、允许自雇的
+ * 开放工作签证。首发不放行学生签证和指定雇主工签（提交页说明「暂不
+ * 支持」）。只有 open_work_visa 带签证到期日与签证号密文（公民和居民
+ * 没有到期日，ADR 0023「签证类须录入签证到期日和签证号码」只指它）。
+ */
+export type WorkRightsType = "citizen" | "resident_visa" | "open_work_visa";
+
+/** WorkRightsType 的三值常量（#2753 提交页的选项与校验用）。 */
+export const WORK_RIGHTS_TYPES: readonly WorkRightsType[] = [
+  "citizen",
+  "resident_visa",
+  "open_work_visa",
+];
+
 /** 记录状态：待审核 → 已通过 / 已驳回，终态后不改写（重新提交是新记录）。 */
 export type IdentityVerificationStatus = "pending" | "verified" | "rejected";
 
@@ -46,6 +68,30 @@ export interface IdentityVerification {
   legalNameEnc?: string;
   /** 证件号密文；只有已通过的记录带。 */
   idNumberEnc?: string;
+  /**
+   * 工作权利类型（ADR 0023）：存量记录与只提交身份核验的记录不带——
+   * 读出为「未提交」。
+   */
+  workRightsType?: WorkRightsType;
+  /** 护照签发国；只有 documentType 为 passport 的记录带。 */
+  passportCountry?: PassportCountry;
+  /**
+   * 工作权利证明文件 ref（S3 对象引用，隐私数据）：/photos/:ref 的访问
+   * 控制与证件照相同（findByPhotoRef 返回 kind "id"，#2751）。
+   */
+  workRightsProofRef?: string;
+  /** 工作权利证明文件删除时刻（保留规则同证件照，由后续票写；只写时间戳，不清 ref）。 */
+  workRightsProofDeletedAt?: Date;
+  /** 签证到期日 YYYY-MM-DD（新西兰当地日）；只有 open_work_visa 的通过记录带。 */
+  visaExpiresOn?: string;
+  /**
+   * 签证号密文（encryptSensitiveText 的 "visaNumber" 字段域）：只有
+   * open_work_visa 的通过记录带，任何页面不解密回显（ADR 0023，同
+   * 法定姓名 / 证件号）。
+   */
+  visaNumberEnc?: string;
+  /** 工作权利到期提醒时刻（#2750 拆票的后续票写，本票只建列）。 */
+  workRightsExpiryNotifiedAt?: Date;
   /** 全表单个序列（对齐 PG 的 bigserial），latestFor 取最大的一条。 */
   seq: number;
 }
@@ -59,6 +105,20 @@ export interface IdentityVerificationSubmission {
   idPhotoRef: string;
   selfieRef: string;
   submittedAt: Date;
+  /**
+   * 工作权利类型（#2753 提交页选）：不选按「未提交」。签证号与到期日
+   * 不在提交时收——由 Operator 审核通过时录入（ADR 0023）。
+   */
+  workRightsType?: WorkRightsType;
+  /**
+   * 护照签发国：只有 documentType 为 passport 时存，其他证件类型传了
+   * 也不存（CHECK 只允许 passport 行非空，丢弃与「驳回时密文不落库」
+   * 同一先例）。选了签发国不等于免交证明——是否必须交证明由 #2753 按
+   * #2750 decided 第 2 条的口径把关，Store 不校验。
+   */
+  passportCountry?: PassportCountry;
+  /** 工作权利证明文件 ref（隐私数据，同 idPhotoRef 一类：submit 不校验形状）。 */
+  workRightsProofRef?: string;
 }
 
 /** Operator 审核的输入：通过必须带两项密文，驳回时可带理由。 */
@@ -74,6 +134,25 @@ export interface IdentityVerificationReview {
    * 证件到期日；不给就保留提交时的值。驳回时忽略（不会写进记录）。
    */
   expiresOn?: string;
+  /**
+   * Operator 确认的工作权利类型（#2750 decided 第 5 条：通过表单默认填
+   * Worker 所选、可以改）：通过时写入、覆盖提交时的值；不给保留提交时
+   * 的值。驳回时忽略。
+   */
+  workRightsType?: WorkRightsType;
+  /**
+   * Operator 录入的签证到期日（YYYY-MM-DD，新西兰当地日；#2750 decided
+   * 第 4 条：与 Time Window 按当地日比）。只有生效类型是 open_work_visa
+   * 的通过才写；驳回或公民 / 居民签证传入的一律不落库。格式由调用方
+   * 把关（同 expiresOn）。
+   */
+  visaExpiresOn?: string;
+  /**
+   * 签证号密文（encryptSensitiveText 的 "visaNumber" 字段域）：只有生效
+   * 类型是 open_work_visa 的通过才写；驳回或公民 / 居民签证传入的一律
+   * 不落库。
+   */
+  visaNumberEnc?: string;
 }
 
 /**
@@ -162,6 +241,20 @@ export interface IdentityVerificationStore {
    */
   verifiedWorkerIds(ids: readonly string[], today: string): Promise<Set<string>>;
   /**
+   * 批量查每个 Worker 当前有效的工作权利（#2751：抢单门槛与 Auto-Grab
+   * 的后续票用）：与 verifiedWorkerIds 同一条查询口径——每个 Worker 以
+   * seq 最大的一条 verified 记录为准、identity 的 expiresOn >= today 才算
+   * 当前有效；这条记录没有工作权利类型（存量、只提交身份核验）的不返回
+   *（读出为「未提交」）；签证类的 visaExpiresOn 早于 today 的不返回，
+   * 到期当天仍算（#2750 decided 第 4 条，与 expiresOn 同口径），公民 /
+   * 居民签证没有到期日、返回 visaExpiresOn: null。只返回类型与到期日，
+   * 不含签证号密文。空数组或形状不合格的 id 按没有处理。
+   */
+  currentWorkRights(
+    ids: readonly string[],
+    today: string,
+  ): Promise<Map<string, { type: WorkRightsType; visaExpiresOn: string | null }>>;
+  /**
    * 批量查每个 Worker 最近一次驳回（seq 最大的 rejected 记录，#2664 的
    * Operator 审核队列标「重新提交」用）：之后又通过或重新提交都不影响，
    * 证件照已删的记录也算。只返回理由与审核时刻，不带密文和照片 ref。
@@ -176,7 +269,8 @@ export interface IdentityVerificationStore {
    */
   listWorkersWithUndeletedIdPhotos(limit: number): Promise<string[]>;
   /**
-   * 证件照保留规则到期的 Worker id（#2524，ADR 0021）：有未删证件照、
+   * 证件照保留规则到期的 Worker id（#2524，ADR 0021）：有未删证件照**或
+   * 未删工作权利证明**（#2755，证明与证件照同一保留规则，ADR 0023）、
    * 最后一次活动 ≤ cutoff、无「调查中」标记、无待审核核验、无未结案件
    * （进行中的 Assignment、未结 Dispute、未结 Warranty Claim / 返修单 /
    * 质保期 Dispute）的 workerId，按 workerId 升序截 limit。「最后一次
@@ -197,6 +291,22 @@ export interface IdentityVerificationStore {
    */
   markIdPhotoDeleted(id: string, at: Date): Promise<void>;
   /**
+   * 该 Worker 全部未删工作权利证明文件的 {id, workRightsProofRef}（#2755，
+   * ADR 0023：与证件照同一保留规则；记录只追加，pending / rejected /
+   * verified 都算），按 seq 升序。没有证明 ref 的记录不算。形状不合格的
+   * workerId 按「没有」处理，返回空数组。
+   */
+  undeletedWorkRightsProofsFor(
+    workerId: string,
+  ): Promise<{ id: string; workRightsProofRef: string }[]>;
+  /**
+   * 写工作权利证明文件删除时刻（#2755，ADR 0023：只写时间戳，不清
+   * work_rights_proof_ref，核验结果与审核记录都保留）。语义照
+   * markIdPhotoDeleted：对已删的记录不覆盖第一次的删除时间（调度重试
+   * 不改写审计信息）；对不存在的 id 静默返回（幂等）。
+   */
+  markWorkRightsProofDeleted(id: string, at: Date): Promise<void>;
+  /**
    * 设置「调查中，暂停删除」标记：每个 Worker 至多一条，再次 set 覆盖为
    * 新值（页面允许改原因，#2527）。
    */
@@ -209,7 +319,11 @@ export interface IdentityVerificationStore {
 
 /** 通过审核必须带的两项密文缺任一项（undefined、空串、纯空白都算缺），
  * 或不符合银行账号密文格式（防止上层误把明文传进 Store；存储层只存
- * 密文不做加解密，这里只看格式）。 */
+ * 密文不做加解密，这里只看格式）。确认 open_work_visa 时签证到期日与
+ * 签证号密文同样必须带（#2751，DB 的 CHECK 同口径，否则通过记录会撞
+ * 约束冒 500）。这一步只看 review 输入本身；提交时已选 open_work_visa、
+ * 审核不给类型要保留提交值的情形由 missingVisaCiphertextOf 在查到记录
+ * 之后补查（两个实现都用，见各 review 实现）。 */
 export function missingCiphertextOf(
   review: IdentityVerificationReview,
 ): "missing-ciphertext" | undefined {
@@ -218,6 +332,40 @@ export function missingCiphertextOf(
     value.trim() !== "" &&
     isBankAccountCiphertextShape(value);
   if (review.verified && (!has(review.legalNameEnc) || !has(review.idNumberEnc))) {
+    return "missing-ciphertext";
+  }
+  if (
+    review.verified &&
+    review.workRightsType === "open_work_visa" &&
+    (typeof review.visaExpiresOn !== "string" ||
+      review.visaExpiresOn.trim() === "" ||
+      !has(review.visaNumberEnc))
+  ) {
+    return "missing-ciphertext";
+  }
+  return undefined;
+}
+
+/**
+ * review 通过时「生效」的工作权利类型：Operator 确认的值优先，不给保留
+ * 提交时的值（同 expiresOn 的 #2591 口径）。签证字段的完整性按生效类型
+ * 判：open_work_visa 的通过必须带签证到期日与签证号密文（同
+ * missingCiphertextOf 的第二段，供查到记录之后、写入之前调用——纯输入
+ * 校验先于查记录，保留提交值的情形只能在这里兜住，否则两条实现会一个
+ * 写成功、一个撞 CHECK 冒 500）。
+ */
+export function missingVisaCiphertextOf(
+  review: IdentityVerificationReview,
+  submittedWorkRightsType: WorkRightsType | undefined,
+): "missing-ciphertext" | undefined {
+  if (!review.verified) return undefined;
+  const effective = review.workRightsType ?? submittedWorkRightsType;
+  if (
+    effective === "open_work_visa" &&
+    (typeof review.visaExpiresOn !== "string" ||
+      review.visaExpiresOn.trim() === "" ||
+      !isBankAccountCiphertextShape(review.visaNumberEnc))
+  ) {
     return "missing-ciphertext";
   }
   return undefined;
@@ -346,6 +494,14 @@ function copyOf(record: IdentityVerification): IdentityVerification {
       record.idPhotoDeletedAt === undefined
         ? undefined
         : new Date(record.idPhotoDeletedAt.getTime()),
+    workRightsProofDeletedAt:
+      record.workRightsProofDeletedAt === undefined
+        ? undefined
+        : new Date(record.workRightsProofDeletedAt.getTime()),
+    workRightsExpiryNotifiedAt:
+      record.workRightsExpiryNotifiedAt === undefined
+        ? undefined
+        : new Date(record.workRightsExpiryNotifiedAt.getTime()),
   };
 }
 
@@ -386,6 +542,15 @@ export class InMemoryIdentityVerificationStore implements IdentityVerificationSt
       submittedAt: new Date(input.submittedAt.getTime()),
       seq: this.nextSeq++,
     };
+    // 可空字段不写该键（对齐 PG 适配器 NULL 不带键）；passportCountry 只在
+    // 护照件时存（CHECK 只允许 passport 行非空，其他证件传了丢弃）。
+    if (input.workRightsType !== undefined) record.workRightsType = input.workRightsType;
+    if (input.documentType === "passport" && input.passportCountry !== undefined) {
+      record.passportCountry = input.passportCountry;
+    }
+    if (input.workRightsProofRef !== undefined) {
+      record.workRightsProofRef = input.workRightsProofRef;
+    }
     this.records.push(record);
     return { ok: true, record: copyOf(record) };
   }
@@ -432,6 +597,10 @@ export class InMemoryIdentityVerificationStore implements IdentityVerificationSt
     const found = this.find(id);
     if (found === undefined) return { ok: false, error: "not-found" };
     if (found.status !== "pending") return { ok: false, error: "not-pending" };
+    // 提交时已选 open_work_visa、审核不给类型（保留提交值）时，签证字段
+    // 的完整性只能按生效类型查（纯输入校验查不到记录里的值）。
+    const missingVisa = missingVisaCiphertextOf(review, found.workRightsType);
+    if (missingVisa !== undefined) return { ok: false, error: missingVisa };
     found.status = review.verified ? "verified" : "rejected";
     found.reviewedBy = review.reviewerId;
     found.reviewedAt = new Date(review.at.getTime());
@@ -440,6 +609,17 @@ export class InMemoryIdentityVerificationStore implements IdentityVerificationSt
       found.idNumberEnc = review.idNumberEnc;
       // Operator 改判的有效期（#2591）：给了才覆盖，不给保留提交时的值。
       if (review.expiresOn !== undefined) found.expiresOn = review.expiresOn;
+      // Operator 确认的工作权利类型（#2750 decided 第 5 条）：给了才覆盖。
+      // 生效类型是 open_work_visa 时写签证到期日与密文（上面已校验齐全）；
+      // 公民 / 居民签证传入的一律不落库（CHECK 要求这两列为空）。
+      if (review.workRightsType !== undefined) {
+        found.workRightsType = review.workRightsType;
+      }
+      const effective = review.workRightsType ?? found.workRightsType;
+      if (effective === "open_work_visa") {
+        found.visaExpiresOn = review.visaExpiresOn;
+        found.visaNumberEnc = review.visaNumberEnc;
+      }
     } else if (review.reason !== undefined) {
       found.rejectReason = review.reason;
     }
@@ -456,7 +636,7 @@ export class InMemoryIdentityVerificationStore implements IdentityVerificationSt
       // 同一 ref 出现在多条记录时取 seq 最大的一条（对齐 PG 适配器的
       // ORDER BY seq DESC LIMIT 1）。
       if (found !== undefined && record.seq <= found.seq) continue;
-      if (record.idPhotoRef === ref) {
+      if (record.idPhotoRef === ref || record.workRightsProofRef === ref) {
         found = record;
         kind = "id";
       } else if (record.selfieRef === ref) {
@@ -502,6 +682,60 @@ export class InMemoryIdentityVerificationStore implements IdentityVerificationSt
       }
     }
     return verified;
+  }
+
+  async currentWorkRights(
+    ids: readonly string[],
+    today: string,
+  ): Promise<Map<string, { type: WorkRightsType; visaExpiresOn: string | null }>> {
+    const wanted = ids.filter((id) => isPlausibleId(id));
+    const result = new Map<
+      string,
+      { type: WorkRightsType; visaExpiresOn: string | null }
+    >();
+    if (wanted.length === 0) return result;
+    // 与 verifiedWorkerIds 同口径：每个 Worker 取 seq 最大的一条 verified
+    // 记录，按这条记录判有效期（新记录取代旧记录）。
+    const recordsByWorker = new Map<string, IdentityVerification[]>();
+    for (const record of this.records) {
+      if (record.status !== "verified" || !wanted.includes(record.workerId)) continue;
+      const group = recordsByWorker.get(record.workerId);
+      if (group === undefined) {
+        recordsByWorker.set(record.workerId, [record]);
+      } else {
+        group.push(record);
+      }
+    }
+    for (const [workerId, records] of recordsByWorker) {
+      let latestVerified: IdentityVerification | undefined;
+      for (const record of records) {
+        if (latestVerified === undefined || record.seq > latestVerified.seq) {
+          latestVerified = record;
+        }
+      }
+      // 与 identityStatusOf / verifiedWorkerIds 的结论一致：最新 verified
+      // 的 expiresOn < today 即身份已过期，不算当前有效。
+      if (
+        latestVerified === undefined ||
+        latestVerified.expiresOn < today ||
+        latestVerified.workRightsType === undefined
+      ) {
+        continue;
+      }
+      // 签证类按新西兰当地日比（#2750 decided 第 4 条）：早于 today 不
+      // 返回，当天仍算；公民 / 居民没有到期日，返回 null。
+      if (
+        latestVerified.visaExpiresOn !== undefined &&
+        latestVerified.visaExpiresOn < today
+      ) {
+        continue;
+      }
+      result.set(workerId, {
+        type: latestVerified.workRightsType,
+        visaExpiresOn: latestVerified.visaExpiresOn ?? null,
+      });
+    }
+    return result;
   }
 
   async latestRejectedFor(
@@ -555,13 +789,17 @@ export class InMemoryIdentityVerificationStore implements IdentityVerificationSt
     }
     const due: string[] = [];
     for (const [workerId, reviewedAt] of lastReviewedAt) {
-      // 待审核（含重新提交待审核）与有标记的不删；证件照已全删的也不
-      // 是候选。
+      // 待审核（含重新提交待审核）与有标记的不删；证件照与工作权利证明
+      // 都已删完的也不是候选（#2755：证明与证件照同一保留规则，只删完
+      // 证件照、证明还在的 Worker 仍是候选）。
       if (hasPending.has(workerId) || this.holds.has(workerId)) continue;
       if (
         !this.records.some(
           (record) =>
-            record.workerId === workerId && record.idPhotoDeletedAt === undefined,
+            record.workerId === workerId &&
+            (record.idPhotoDeletedAt === undefined ||
+              (record.workRightsProofRef !== undefined &&
+                record.workRightsProofDeletedAt === undefined)),
         )
       ) {
         continue;
@@ -590,6 +828,29 @@ export class InMemoryIdentityVerificationStore implements IdentityVerificationSt
     const found = this.find(id);
     if (found === undefined || found.idPhotoDeletedAt !== undefined) return;
     found.idPhotoDeletedAt = new Date(at.getTime());
+  }
+
+  async undeletedWorkRightsProofsFor(
+    workerId: string,
+  ): Promise<{ id: string; workRightsProofRef: string }[]> {
+    if (!isPlausibleId(workerId)) return [];
+    // records 即 seq 顺序（保存顺序），与 PG 的 ORDER BY seq 一致；没有
+    // 证明 ref 的记录（存量数据、只提交身份核验）不算。
+    return this.records
+      .filter(
+        (record): record is IdentityVerification & { workRightsProofRef: string } =>
+          record.workerId === workerId &&
+          record.workRightsProofRef !== undefined &&
+          record.workRightsProofDeletedAt === undefined,
+      )
+      .map((record) => ({ id: record.id, workRightsProofRef: record.workRightsProofRef }));
+  }
+
+  async markWorkRightsProofDeleted(id: string, at: Date): Promise<void> {
+    // find 是同步查找：形状不合格的 id 查不到，和不存在一样静默返回。
+    const found = this.find(id);
+    if (found === undefined || found.workRightsProofDeletedAt !== undefined) return;
+    found.workRightsProofDeletedAt = new Date(at.getTime());
   }
 
   async setRetentionHold(workerId: string, hold: RetentionHold): Promise<void> {

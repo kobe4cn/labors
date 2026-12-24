@@ -15,6 +15,7 @@ import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/operator.jobs.$jobId.refunds";
+import type { InMemoryDisputeStore } from "../core/dispute";
 import {
   FakeClock,
   FakePaymentGateway,
@@ -58,6 +59,10 @@ const state = vi.hoisted(() => ({
   repo: undefined as TestRepository | undefined,
   clock: undefined as FakeClock | undefined,
   gateway: undefined as FakePaymentGateway | undefined,
+  // getServerDisputes 与测试共用的 store（#2735）：懒建挂到 state，
+  // beforeEach 清掉即与 repo 同轮换新（写法同
+  // operator.disputes.$assignmentId.test.ts）。
+  disputeStore: undefined as InMemoryDisputeStore | undefined,
 }));
 
 vi.mock("../db/repository.server", async () => {
@@ -76,7 +81,19 @@ vi.mock("../core/marketplace.server", async () => {
     FakeSmsSender,
     InMemoryPhotoStore,
   } = await import("../core/fakes");
+  const { createDisputes, InMemoryDisputeStore } = await import(
+    "../core/dispute"
+  );
   return {
+    // 详情拼装 loadOperatorJobDetail 的 No-show 裁定读取（#2735）：与
+    // marketplace 共用同一个 repo，store 随 beforeEach 换 repo 重建。
+    getServerDisputes: () =>
+      createDisputes({
+        clock: new FakeClock(new Date()),
+        repo: state.repo!,
+        store: (state.disputeStore ??= new InMemoryDisputeStore(state.repo!)),
+        photos: new InMemoryPhotoStore(),
+      }),
     getServerMarketplace: () =>
       withInstantPayment(
         createMarketplace({
@@ -434,6 +451,8 @@ beforeEach(() => {
   state.repo = new TestRepository();
   state.clock = new FakeClock(NOW);
   state.gateway = new FakePaymentGateway();
+  // Dispute store 绑着旧 repo：随 repo 一起重建（#2735 加的 getServerDisputes）。
+  state.disputeStore = undefined;
 });
 
 // vi.spyOn 用完就还原：不还原的话替身会漏到后面的用例（口径同

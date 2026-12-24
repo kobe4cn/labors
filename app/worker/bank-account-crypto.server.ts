@@ -6,9 +6,10 @@
 // 同一套密钥与密文格式也对外提供通用的敏感文本加解密（#2591：法定姓名、
 // 证件号，ADR 0021「法定姓名与证件号码加密保存」）：encryptSensitiveText /
 // decryptSensitiveText。与银行账号的区别有两处：明文不做字段级校验；AAD
-// 带字段域（#2608，identity:legal_name:<userId> / identity:id_number:<userId>），
-// 同一用户的银行账号密文或另一个字段的密文被复制过来都解不出，不会把账号
-// 当成姓名显示。身份核验这两列与银行账号共用密钥 BANK_ACCOUNT_ENCRYPTION_KEYS，
+// 带字段域（#2608，identity:legal_name:<userId> / identity:id_number:<userId>；
+// #2751 起还有签证号 identity:visa_number:<userId>，ADR 0023），同一用户
+// 的银行账号密文或另一个字段的密文被复制过来都解不出，不会把账号当成姓名
+// 显示。身份核验这两列与银行账号共用密钥 BANK_ACCOUNT_ENCRYPTION_KEYS，
 // 轮换同样归 reencrypt-bank-accounts 负责——但它目前还不处理这两列，由
 // #2607 的下一张子票接上；在那之前删旧密钥会让这两列解不开。
 //
@@ -212,16 +213,18 @@ export function decryptBankAccountNumber(
 // 一族：语义上不是银行账号，同样固定、不带明文、没有 cause，本模块不打日志。
 
 /** 敏感文本的字段域：决定 AAD 前缀，一个字段的密文换到另一个字段解不出。 */
-export type SensitiveTextField = "legalName" | "idNumber";
+export type SensitiveTextField = "legalName" | "idNumber" | "visaNumber";
 
 const SENSITIVE_FIELD_AAD_PREFIX: Readonly<Record<SensitiveTextField, string>> =
   {
     legalName: "identity:legal_name:",
     idNumber: "identity:id_number:",
+    // 签证号码（#2751，ADR 0023：与法定姓名、证件号码一样加密保存）。
+    visaNumber: "identity:visa_number:",
   };
 
 const SENSITIVE_UNKNOWN_FIELD =
-  "敏感文本加解密失败：字段域只能是 legalName 或 idNumber";
+  "敏感文本加解密失败：字段域只能是 legalName、idNumber 或 visaNumber";
 const SENSITIVE_BAD_USER_ID = "敏感文本加解密失败：userId 不是合法的用户 id";
 /** 敏感文本的明文长度上限：姓名和证件号远用不满，超长的一律拒绝。 */
 const SENSITIVE_TEXT_MAX_CHARS = 200;
