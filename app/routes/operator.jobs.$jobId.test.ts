@@ -563,7 +563,7 @@ describe("/operator/jobs/:jobId loader：No-show 区块下发（#2735）", () =>
     const cookie = await createOperator("operator-2", "+64210000005", "general");
     const { getServerDisputes } = await import("../core/marketplace.server");
     await getServerDisputes().openNoShowAppeal("worker-1", assignment.id, APPEAL);
-    state.disputeStore!.resolveNoShowAppeal(assignment.id, {
+    await state.disputeStore!.resolveNoShowAppeal(assignment.id, {
       verdict: "noShowOverturned",
       operatorId: "operator-1",
       at: T_RESOLVED,
@@ -588,7 +588,7 @@ describe("/operator/jobs/:jobId loader：No-show 区块下发（#2735）", () =>
     const cookie = await createOperator("operator-2", "+64210000005", "general");
     const { getServerDisputes } = await import("../core/marketplace.server");
     await getServerDisputes().openNoShowAppeal("worker-1", assignment.id, APPEAL);
-    state.disputeStore!.resolveNoShowAppeal(assignment.id, {
+    await state.disputeStore!.resolveNoShowAppeal(assignment.id, {
       verdict: "noShowUpheld",
       operatorId: "operator-1",
       at: T_RESOLVED,

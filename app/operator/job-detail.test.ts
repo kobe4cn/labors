@@ -363,7 +363,7 @@ describe("loadOperatorJobDetail 的 No-show 区块（#2735）", () => {
       at: T_RESOLVED,
     });
 
-    const detail = await loadDetail(repo, job.id);
+    const detail = await loadOperatorJobDetail(repo, job.id, NOW, disputes);
 
     expect(detail?.noShow).toEqual({ noShowAt: T_NO_SHOW });
     expect(detail?.noShow).not.toHaveProperty("overturnedAt");
@@ -376,7 +376,7 @@ describe("loadOperatorJobDetail 的 No-show 区块（#2735）", () => {
     const { disputes } = disputesFor(repo);
     await disputes.openNoShowAppeal("worker-1", stored.id, APPEAL);
 
-    const detail = await loadDetail(repo, job.id);
+    const detail = await loadOperatorJobDetail(repo, job.id, NOW, disputes);
 
     expect(detail?.noShow).toEqual({ noShowAt: T_NO_SHOW });
     expect(detail?.noShow).not.toHaveProperty("overturnedAt");
