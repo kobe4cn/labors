@@ -1,5 +1,6 @@
 // 种子 / e2e 的核验记录写入（#2518）：把种子与 e2e 自建的 Worker 置成
-// 「已核验」，#2519 的抢单门槛上线后现有 e2e 与本地演示照常能用。只给
+// 「已核验」（#2756 起并带上工作权利公民），#2519 / #2756 的抢单门槛
+// 上线后现有 e2e 与本地演示照常能用。只给
 // db:seed、e2e 编排（run.ts）与 e2e 测试进程（support/db.ts）用，不在
 // Store 端口上加方法——删证件照的正式接口是 #2532 的范围（本票
 // sandcastle:decided 评论的决定），这里在 seed 专用模块里直接更新那一列。
@@ -56,10 +57,12 @@ function seedExpiresOn(today: string, years: number): string {
 }
 
 /**
- * 确保 Worker 有一条 verified 且未过期的核验记录（幂等）：最新记录已是
- * verified 且 expiresOn >= today 就跳过；否则提交、通过审核、置证件照
- * 已删。已有 pending 记录时 submit 返回 already-pending——开发库不应
- * 出现这种情况，直接抛错（错误信息带 Worker id，便于定位是哪个账号）。
+ * 确保 Worker 有一条 verified 且未过期、带工作权利的核验记录（幂等，
+ * #2756 起工作权利并入抢单门槛）：最新记录已是 verified、带工作权利类型
+ * 且 expiresOn >= today 就跳过；否则提交（新西兰公民）、通过审核、置
+ * 证件照已删——身份已通过但工作权利为空的存量记录也走这里补上。已有
+ * pending 记录时 submit 返回 already-pending——开发库不应出现这种情况，
+ * 直接抛错（错误信息带 Worker id，便于定位是哪个账号）。
  */
 export async function ensureSeedVerified(
   identity: SeedIdentity,
@@ -71,6 +74,7 @@ export async function ensureSeedVerified(
   if (
     latest !== undefined &&
     latest.status === "verified" &&
+    latest.workRightsType !== undefined &&
     latest.expiresOn >= today
   ) {
     return;
@@ -84,6 +88,7 @@ export async function ensureSeedVerified(
     idPhotoRef: seedIdPhotoRef(workerId),
     selfieRef: seedSelfieRef(workerId),
     submittedAt: now,
+    workRightsType: "citizen",
   });
   if (!submitted.ok) {
     throw new Error(

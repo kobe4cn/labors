@@ -13985,6 +13985,9 @@ test.describe.serial("主链路", () => {
       idPhotoRef: idRef,
       selfieRef,
       submittedAt: new Date(),
+      // #2756：这条记录会成为 worker-1 的最新 verified，必须带工作权利
+      //（公民），否则 worker-1 之后的 Grab 全被门槛拦下。
+      workRightsType: "citizen",
     });
     expect(submitted.ok).toBe(true);
     const reviewed = await identity.review(recordId, {
@@ -14629,6 +14632,9 @@ test.describe.serial("主链路", () => {
         ),
         selfieRef: ref,
         submittedAt: new Date(),
+        // #2756：verified 的最新记录要带公民工作权利，Worker 后面的 Grab
+        // 才不被门槛拦下（pending / rejected 的记录带不带都不影响判定）。
+        workRightsType: "citizen",
       });
       expect(result.ok).toBe(true);
       if (outcome === "verified") {
@@ -14661,6 +14667,8 @@ test.describe.serial("主链路", () => {
       idPhotoRef: idRef,
       selfieRef,
       submittedAt: new Date(),
+      // #2756：当前头像这条是 worker 的最新 verified，带公民工作权利。
+      workRightsType: "citizen",
     });
     expect(submitted.ok).toBe(true);
     const reviewed = await identity.review(recordId, {
@@ -24371,6 +24379,9 @@ test.describe.serial("主链路", () => {
         idPhotoRef: `e2e-2519-id-${crypto.randomUUID()}`,
         selfieRef: `e2e-2519-selfie-${crypto.randomUUID()}`,
         submittedAt: new Date(),
+        // #2756：核验通过记录带公民工作权利，通过后 Grab 才放行；过期
+        // 场景拦人的是证件有效期，与工作权利无关。
+        workRightsType: "citizen",
       });
       if (!submitted.ok) throw new Error(`submit: ${submitted.error}`);
       return submitted.record.id;
@@ -24643,7 +24654,35 @@ test.describe.serial("主链路", () => {
   test("工作权利：Other visa 禁用提交，驾照加公民缺证明报错，NZ 护照加公民免证明提交后待审核，zh-CN 显示中文（#2753）", async ({
     browser,
   }) => {
-    await repo.createUser({ phone: IV_WORK_RIGHTS_WORKER_PHONE, role: "worker" });
+    // #2756 起种子（repo.createUser 自动核验）带公民工作权利；#2753 要的
+    // 是「已核验、工作权利为空」的存量 Worker：rawRepo 建号后经 Store 补
+    // 一条不带工作权利类型的 verified 记录（对齐存量数据）。
+    const workRightsWorker = await rawRepo.createUser({
+      phone: IV_WORK_RIGHTS_WORKER_PHONE,
+      role: "worker",
+    });
+    const legacyStore = new PostgresIdentityVerificationStore(pool);
+    const legacyId = crypto.randomUUID();
+    const legacySubmitted = await legacyStore.submit({
+      id: legacyId,
+      workerId: workRightsWorker.id,
+      documentType: "nz_driver_licence",
+      expiresOn: "2030-01-01",
+      idPhotoRef: `e2e-2753-id-${crypto.randomUUID()}`,
+      selfieRef: `e2e-2753-selfie-${crypto.randomUUID()}`,
+      submittedAt: new Date(),
+    });
+    expect(legacySubmitted.ok).toBe(true);
+    const legacyReviewed = await legacyStore.review(legacyId, {
+      verified: true,
+      reviewerId: "operator-1",
+      at: new Date(),
+      legalNameEnc:
+        "v1:AAAAAAAAAAAAAAAA:BBBBBBBBBBBBBBBBBBBBBB==:RTJlTGVnYWxOYW1l",
+      idNumberEnc:
+        "v2:CCCCCCCCCCCCCCCC:DDDDDDDDDDDDDDDDDDDDDD==:RTJlSWROdW1iZXI=",
+    });
+    expect(legacyReviewed.ok).toBe(true);
     const context = await browser.newContext({ baseURL: process.env.E2E_BASE_URL });
     try {
       const page = await context.newPage();

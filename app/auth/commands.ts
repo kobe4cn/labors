@@ -1188,18 +1188,20 @@ export function commandsFor(
   chat?: Chat,
   identity?: IdentityVerificationStore,
 ): Commands {
-  // 身份核验门槛（#2519，ADR 0021）：只拦新的手动 Grab，已持有的
-  // Assignment 的后续命令不碰。「今天」按新西兰日期，有效期当天仍算通过；
-  // Marketplace 不暴露 clock，只能用当前时刻（同 worker.identity.tsx）。
+  // 身份核验 + 工作权利门槛（#2519、#2756，ADR 0021 / 0023）：只拦新的
+  // 手动 Grab，已持有的 Assignment 的后续命令不碰。currentWorkRights 的
+  // 口径已含身份核验（未提交、待审核、已驳回、证件或签证已过期都不在
+  // 返回值里）。「今天」按新西兰日期，有效期当天仍算通过；Marketplace
+  // 不暴露 clock，只能用当前时刻（同 worker.identity.tsx）。
   async function identityVerified(): Promise<boolean> {
     if (identity === undefined) {
       return true;
     }
-    const verified = await identity.verifiedWorkerIds(
+    const workRights = await identity.currentWorkRights(
       [user.id],
       localDayKey(new Date()),
     );
-    return verified.has(user.id);
+    return workRights.has(user.id);
   }
 
   function denyIfNot(...roles: UserRole[]): void {

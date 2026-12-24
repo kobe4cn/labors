@@ -17120,6 +17120,8 @@ describePg("seed 的核验记录（#2518：ensureSeedVerified / pgSeedIdentity�
     const today = localDayKey(now);
     const latest = await identity.store.latestFor("seed-identity-worker-1");
     expect(latest?.status).toBe("verified");
+    // #2756：工作权利写入的是新西兰公民（PG 路径同 InMemory）。
+    expect(latest?.workRightsType).toBe("citizen");
     // 到期日是今天加 5 年，晚于今天（未过期）。
     expect(latest && latest.expiresOn > today).toBe(true);
     // 占位 photo ref 是非 UUID 的固定值（seed- 前缀 + Worker id）。
