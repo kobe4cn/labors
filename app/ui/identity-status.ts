@@ -5,6 +5,7 @@
 import type {
   IdentityDocumentType,
   IdentityStatusSummary,
+  WorkRightsType,
 } from "../core/identity-verification";
 
 export type IdentityStatusView = IdentityStatusSummary["status"];
@@ -41,4 +42,14 @@ export const IDENTITY_DOCUMENT_TYPE_KEY: Record<
 > = {
   nz_driver_licence: "identity.documentType.nz_driver_licence",
   passport: "identity.documentType.passport",
+};
+
+/** 工作权利类型的字典 key（Worker 核验页的状态区块与提交选项共用，#2753）。 */
+export const WORK_RIGHTS_TYPE_KEY: Record<
+  WorkRightsType,
+  `identity.workRights.type.${WorkRightsType}`
+> = {
+  citizen: "identity.workRights.type.citizen",
+  resident_visa: "identity.workRights.type.resident_visa",
+  open_work_visa: "identity.workRights.type.open_work_visa",
 };

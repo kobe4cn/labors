@@ -62,6 +62,43 @@ export default {
     "Enter a valid expiry date that hasn't passed.",
   "identity.form.error.alreadyPending":
     "You already have a submission under review.",
+  // ── 工作权利（#2753，工作权利核验 3/10；ADR 0023）：类型选项、签发国、
+  // 证明上传与状态区块。 ──
+  "identity.workRights.status.label": "Work rights status",
+  "identity.workRights.status.none": "Not submitted",
+  "identity.workRights.status.pending": "Under review",
+  "identity.workRights.status.verified": "Verified",
+  "identity.workRights.status.rejected": "Rejected",
+  "identity.workRights.status.expired": "Expired",
+  "identity.workRights.expiredHint": "Expired. Submit again to keep working.",
+  "identity.workRights.visaExpiresOn": "Visa expires on",
+  "identity.workRights.typeLabel": "Work rights type",
+  "identity.workRights.type.citizen": "Citizen of New Zealand or Australia",
+  "identity.workRights.type.resident_visa":
+    "NZ resident visa (incl. permanent resident)",
+  "identity.workRights.type.open_work_visa":
+    "Open work visa that allows self-employment",
+  "identity.workRights.type.other_visa":
+    "Other visa (student visa, employer-supported work visa, etc.)",
+  "identity.workRights.otherUnsupported":
+    "Not supported yet; available once the platform confirms.",
+  "identity.workRights.passportCountry": "Passport issuing country",
+  "identity.workRights.passportCountryPlaceholder": "Select the issuing country",
+  "identity.workRights.country.nz": "New Zealand",
+  "identity.workRights.country.au": "Australia",
+  "identity.workRights.country.other": "Another country",
+  "identity.workRights.proof": "Proof of work rights",
+  "identity.workRights.proofHelp":
+    "One document: proof of citizenship or your eVisa. Max 10 MB.",
+  "identity.workRights.proofExemptHelp":
+    "No proof needed for citizens with a NZ or AU passport.",
+  "identity.form.error.workRightsTypeInvalid": "Choose your work rights type.",
+  "identity.form.error.workRightsTypeUnsupported":
+    "Other visas aren't supported yet; available once the platform confirms.",
+  "identity.form.error.passportCountryInvalid":
+    "Choose the country that issued your passport.",
+  "identity.form.error.workRightsProofMissing":
+    "Upload proof of your work rights (proof of citizenship or eVisa).",
   // ── Operator 审核队列 /operator/identity（#2517） ──
   "identity.review.metaTitle": "Identity verification queue · Worko",
   "identity.review.title": "Identity verification",
