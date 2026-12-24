@@ -39,7 +39,11 @@ import {
   getServerIdentityVerificationStore,
   getServerNotifier,
 } from "../core/marketplace.server";
-import type { PassportCountry, WorkRightsType } from "../core/identity-verification";
+import {
+  WORK_RIGHTS_TYPES,
+  type PassportCountry,
+  type WorkRightsType,
+} from "../core/identity-verification";
 import { getServerRepository } from "../db/repository.server";
 import type { TextErrorCode } from "../core/text-fields";
 import { encryptSensitiveText } from "../worker/bank-account-crypto.server";
@@ -54,7 +58,7 @@ import { Button } from "../ui/button";
 import { Card, CardHeader, CardTitle } from "../ui/card";
 import { EmptyState } from "../ui/empty-state";
 import { IDENTITY_DOCUMENT_TYPE_KEY, WORK_RIGHTS_TYPE_KEY } from "../ui/identity-status";
-import { Field, Input } from "../ui/field";
+import { Field, Input, Select } from "../ui/field";
 import { PageHeader } from "../ui/page-header";
 import { StatusBadge } from "../ui/status-badge";
 import { Camera } from "../ui/icons";
@@ -500,6 +504,37 @@ export default function OperatorIdentityPage() {
                       />
                     </a>
                   </figure>
+                  {/* 工作权利证明（#2754）：与证件照、自拍并排第三张；
+                      没交证明（免交或存量）显示同尺寸占位块，不放链接。 */}
+                  {row.workRightsProofUrl ? (
+                    <figure className="min-w-0">
+                      <figcaption className="mb-1.5 text-[13px] font-medium text-muted-foreground">
+                        {t(lang, "identity.review.workRights.proof")}
+                      </figcaption>
+                      <a
+                        href={row.workRightsProofUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        aria-label={t(lang, "identity.review.workRights.proofAlt")}
+                        className="block"
+                      >
+                        <img
+                          src={row.workRightsProofUrl}
+                          alt={t(lang, "identity.review.workRights.proofAlt")}
+                          className="size-40 rounded-control border border-border bg-muted object-contain"
+                        />
+                      </a>
+                    </figure>
+                  ) : (
+                    <figure className="min-w-0">
+                      <figcaption className="mb-1.5 text-[13px] font-medium text-muted-foreground">
+                        {t(lang, "identity.review.workRights.proof")}
+                      </figcaption>
+                      <div className="flex size-40 items-center justify-center rounded-control border border-border bg-muted px-2 text-center text-[13px] text-muted-foreground">
+                        {t(lang, "identity.review.workRights.notSubmitted")}
+                      </div>
+                    </figure>
+                  )}
                 </div>
                 <dl className="grid content-start gap-x-6 gap-y-2 text-sm sm:grid-cols-2">
                   <div>
@@ -514,6 +549,29 @@ export default function OperatorIdentityPage() {
                     </dt>
                     <dd className="mt-0.5 tabular-nums">{row.expiresOnText}</dd>
                   </div>
+                  {/* Worker 提交的工作权利类型 / 护照签发国（#2754）：类型
+                      是 Operator 通过时要确认的项，没提交显示「未提交」；
+                      签发国只在交了才显示。 */}
+                  <div>
+                    <dt className="text-[13px] font-medium text-muted-foreground">
+                      {t(lang, "identity.review.workRights.type")}
+                    </dt>
+                    <dd className="mt-0.5 font-medium">
+                      {row.workRightsType
+                        ? t(lang, WORK_RIGHTS_TYPE_KEY[row.workRightsType])
+                        : t(lang, "identity.review.workRights.notSubmitted")}
+                    </dd>
+                  </div>
+                  {row.passportCountry ? (
+                    <div>
+                      <dt className="text-[13px] font-medium text-muted-foreground">
+                        {t(lang, "identity.review.workRights.passportCountry")}
+                      </dt>
+                      <dd className="mt-0.5">
+                        {t(lang, `identity.workRights.country.${row.passportCountry}`)}
+                      </dd>
+                    </div>
+                  ) : null}
                   {/* 上次驳回理由（#2664）：Operator 自己写的审核内容，只在
                       本页显示，不进日志；空串（历史数据没写理由）不显示。 */}
                   {row.lastRejectReason ? (
@@ -573,6 +631,60 @@ export default function OperatorIdentityPage() {
                         name="idNumber"
                         autoComplete="off"
                         maxLength={MAX_IDENTITY_TEXT_LENGTH}
+                      />
+                    )}
+                  </Field>
+                </div>
+                {/* 工作权利确认（#2754）：类型从三类里选、预填 Worker 所选
+                    （没提交放空占位，必须选一项才能通过），只有开放工签
+                    校验并保存签证项。签证号录完即加密，不预填、出错不回显。 */}
+                <div className="mt-4 grid gap-4 sm:grid-cols-3">
+                  <Field
+                    label={t(lang, "identity.review.workRights.type")}
+                    error={fieldError(rowError?.fields.workRightsType)}
+                  >
+                    {(control) => (
+                      <Select
+                        {...control}
+                        name="workRightsType"
+                        defaultValue={rowError?.workRightsType ?? row.workRightsType ?? ""}
+                      >
+                        <option value="">
+                          {t(lang, "identity.review.workRights.typePlaceholder")}
+                        </option>
+                        {WORK_RIGHTS_TYPES.map((type) => (
+                          <option key={type} value={type}>
+                            {t(lang, WORK_RIGHTS_TYPE_KEY[type])}
+                          </option>
+                        ))}
+                      </Select>
+                    )}
+                  </Field>
+                  <Field
+                    label={t(lang, "identity.review.workRights.visaExpiresOn")}
+                    help={t(lang, "identity.review.workRights.visaExpiresOnHelp")}
+                    error={fieldError(rowError?.fields.visaExpiresOn)}
+                  >
+                    {(control) => (
+                      <Input
+                        {...control}
+                        type="date"
+                        name="visaExpiresOn"
+                        defaultValue={rowError?.visaExpiresOn ?? ""}
+                      />
+                    )}
+                  </Field>
+                  <Field
+                    label={t(lang, "identity.review.workRights.visaNumber")}
+                    help={t(lang, "identity.review.workRights.visaNumberHelp")}
+                    error={fieldError(rowError?.fields.visaNumber)}
+                  >
+                    {(control) => (
+                      <Input
+                        {...control}
+                        name="visaNumber"
+                        autoComplete="off"
+                        maxLength={MAX_VISA_NUMBER_LENGTH}
                       />
                     )}
                   </Field>

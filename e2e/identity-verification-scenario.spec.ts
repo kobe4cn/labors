@@ -530,6 +530,11 @@ test.describe.serial("身份核验场景", () => {
       await expect(row.getByLabel("Expiry date", { exact: true })).toHaveValue(
         EXPIRES_ON,
       );
+      // #2754：通过必须确认工作权利类型（种子记录没提交类型，不选会
+      // 400），场景选公民。
+      await row
+        .getByLabel("Work rights type", { exact: true })
+        .selectOption("citizen");
       await row.getByLabel("Legal name on ID").fill(LEGAL_NAME);
       await row.getByLabel("ID number").fill(ID_NUMBER);
       await row.getByRole("button", { name: "Approve" }).click();

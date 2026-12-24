@@ -25079,6 +25079,10 @@ test.describe.serial("主链路", () => {
       const number = row.getByLabel("ID number");
       const approve = row.getByRole("button", { name: "Approve" });
       await expect(expiry).toHaveValue(submittedExpiry);
+      // #2754：通过必须确认工作权利类型（种子记录没提交类型），选公民。
+      await row
+        .getByLabel("Work rights type", { exact: true })
+        .selectOption("citizen");
 
       // 清空三项点通过：三个字段各自报错，记录仍在队列。
       await expiry.fill("");
