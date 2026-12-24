@@ -12709,6 +12709,34 @@ describePg("PostgresIdentityVerificationStore（#2530）", () => {
     );
   }
 
+  /** 提交并通过一条带工作权利证明文件的核验（护照件 + citizen，#2755）。 */
+  async function seedVerificationWithProof(
+    id: string,
+    workerId: string,
+    reviewedAt = new Date("2026-12-11T09:00:00.000Z"),
+  ): Promise<void> {
+    const submitted = await store.submit({
+      id,
+      workerId,
+      documentType: "passport",
+      expiresOn: "2030-06-30",
+      idPhotoRef: `identity/id-photo-${id}.jpg`,
+      selfieRef: `identity/selfie-${id}.jpg`,
+      submittedAt: new Date("2026-12-11T08:00:00.000Z"),
+      workRightsType: "citizen",
+      workRightsProofRef: `work-rights-proof-${id}.jpg`,
+    });
+    if (!submitted.ok) throw new Error("submit 应该成功");
+    const reviewed = await store.review(id, {
+      verified: true,
+      reviewerId: "operator-1",
+      at: reviewedAt,
+      legalNameEnc: LEGAL_NAME_ENC,
+      idNumberEnc: ID_NUMBER_ENC,
+    });
+    if (!reviewed.ok) throw new Error("review 应该成功");
+  }
+
   it("只有审核时间的 Worker：cutoff ≥ 审核时间（恰好相等也算）进候选，差一天不进；按 workerId 升序、遵守 limit", async () => {
     await seedContractWorkers();
     await seedVerification("iv-1", "worker-2", true, "2030-06-30");
@@ -12937,6 +12965,52 @@ describePg("PostgresIdentityVerificationStore（#2530）", () => {
     await pool.query(
       `UPDATE warranty_repairs SET status = 'completed', completed_at = $1 WHERE id = 'wr-1'`,
       [new Date("2025-03-01T00:00:00.000Z")],
+    );
+    expect(await store.idPhotoPurgeDueWorkerIds(FAR_CUTOFF, 10)).toEqual([
+      "worker-1",
+    ]);
+  });
+
+  // 工作权利证明与证件照同一保留规则（#2755，ADR 0023）：候选查询放宽
+  // 到「有未删证件照或未删证明」后的 PG 口径。
+  it("工作权利证明（#2755）：证件照已删、证明未删仍是候选；候选行的审核时间取最大值——更晚记录满 12 个月才删（只会晚删、不会早删）", async () => {
+    await seedContractWorkers();
+    // iv-1：普通记录（无证明 ref），2026-12-11 审核——旧口径会按它提前删
+    await seedVerification("iv-1", "worker-1", true, "2030-06-30");
+    // iv-2：证件照已删、证明未删，2027-06-01 审核——放宽后这行也进统计
+    await seedVerificationWithProof(
+      "iv-2",
+      "worker-1",
+      new Date("2027-06-01T00:00:00.000Z"),
+    );
+    await store.markIdPhotoDeleted("iv-2", new Date("2026-12-12T00:00:00.000Z"));
+    // 只看未删证件照的旧口径在这里就会删；放宽后按全部候选行的最大审核
+    // 时间，必须等到证明记录满 12 个月
+    expect(
+      await store.idPhotoPurgeDueWorkerIds(new Date("2027-05-31T00:00:00.000Z"), 10),
+    ).toEqual([]);
+    expect(
+      await store.idPhotoPurgeDueWorkerIds(new Date("2027-06-01T00:00:00.000Z"), 10),
+    ).toEqual(["worker-1"]);
+  });
+
+  it("工作权利证明（#2755）：带未结 Dispute 的 Worker 不删证明；结案后进候选", async () => {
+    await seedContractWorkers();
+    await seedVerificationWithProof("iv-1", "worker-1");
+    // 证件照先删、证明未删：放宽后的候选查询靠证明 ref 选中这个 Worker
+    await store.markIdPhotoDeleted("iv-1", new Date("2027-01-01T00:00:00.000Z"));
+    await seedAssignment("a-1", "worker-1", "disputed", {
+      disputedAt: new Date("2026-06-01T00:00:00.000Z"),
+    });
+    await pool.query(
+      `INSERT INTO disputes (assignment_id, job_id) VALUES ('a-1', 'job-a-1')`,
+    );
+    // 未结 Dispute（resolved_at 为空）：证明同样不删
+    expect(await store.idPhotoPurgeDueWorkerIds(FAR_CUTOFF, 10)).toEqual([]);
+    // 结案后进候选
+    await pool.query(
+      `UPDATE disputes SET resolved_at = $1 WHERE assignment_id = 'a-1'`,
+      [new Date("2026-01-01T00:00:00.000Z")],
     );
     expect(await store.idPhotoPurgeDueWorkerIds(FAR_CUTOFF, 10)).toEqual([
       "worker-1",
