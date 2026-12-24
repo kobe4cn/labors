@@ -3,6 +3,7 @@
 // #1031：姓名只对 Operator 和本人可见）是隐私数据：只进本模块的返回值
 // （Operator 详情 loader 用），不放进任何共享 loader 或命令，也不做
 // 模块级缓存（Web 多实例约定）。
+import type { Disputes } from "../core/dispute";
 import type {
   Assignment,
   AssignmentStatus,
@@ -86,6 +87,14 @@ export interface OperatorJobWorker {
   assignmentStatus: AssignmentStatus;
 }
 
+/** Job 上被判 No-show 的 Assignment（#2735）：时间线的两个时刻。 */
+export interface OperatorJobNoShow {
+  noShowAt: Date;
+  /** 误判申诉成立的裁定时刻（DisputeRecord.resolvedAt，#2729）；维持
+   * 裁定或未裁定没有该键。 */
+  overturnedAt?: Date;
+}
+
 /** 逐字段拼好的运营详情：时间窗、金额由路由按语言格式化后再下发。 */
 export interface OperatorJobDetail {
   title: string;
@@ -100,16 +109,21 @@ export interface OperatorJobDetail {
   status: JobStatus;
   placedBy: OperatorJobPlacedBy;
   worker?: OperatorJobWorker;
+  /** 本 Job 带 noShowAt 的 Assignment 里判定时刻最新的一条；没有
+   * No-show 单没有该键，页面整块不渲染（#2735）。 */
+  noShow?: OperatorJobNoShow;
 }
 
 /**
  * 拼运营详情。Job 不存在返回 undefined（路由据此 404）。只读查询，互相
- * 独立的三路并行读；Worker 一路要再查用户与 Tier，串在后面。
+ * 独立的三路并行读；Worker 一路要再查用户与 Tier，串在后面。disputes
+ * 用于 No-show 申诉裁定（#2735）：整次 load 至多一次 get。
  */
 export async function loadOperatorJobDetail(
   repo: OperatorJobDetailRepo,
   jobId: string,
   now: Date,
+  disputes: Pick<Disputes, "get">,
 ): Promise<OperatorJobDetail | undefined> {
   const job = await repo.getJob(jobId);
   if (job === undefined) {
@@ -126,10 +140,39 @@ export async function loadOperatorJobDetail(
       : repo.getOrganization(job.requesterId),
   ]);
   const assignment = currentAssignment(jobId, assignments);
-  const workerUser =
+  // No-show（#2735）：重新放出的 Job 可能有多条带 noShowAt 的
+  // Assignment，只取判定时刻最新的一条——查库次数不随条数增长（#1101），
+  // 区块也只显示一次。没有 No-show 单不调 disputes.get。
+  const latestNoShow = assignments
+    .filter(
+      (a): a is Assignment & { noShowAt: Date } =>
+        a.jobId === jobId && a.noShowAt !== undefined,
+    )
+    .sort((a, b) => a.noShowAt.getTime() - b.noShowAt.getTime())
+    .at(-1);
+  const [workerUser, noShowRecord] = await Promise.all([
     assignment === undefined
       ? undefined
-      : await repo.getUser(assignment.workerId);
+      : repo.getUser(assignment.workerId),
+    latestNoShow === undefined ? undefined : disputes.get(latestNoShow.id),
+  ]);
+  // 误判成立只认 kind = noShow 的记录（fail-closed，#2729 口径）：拒收
+  // 申诉（kind 缺省）等别的 Dispute 不算撤销；维持裁定或未裁定同样不认。
+  const noShowOverturnedAt =
+    noShowRecord?.kind === "noShow" &&
+    noShowRecord.noShowVerdict === "noShowOverturned" &&
+    noShowRecord.resolvedAt !== undefined
+      ? noShowRecord.resolvedAt
+      : undefined;
+  const noShow: OperatorJobNoShow | undefined =
+    latestNoShow === undefined
+      ? undefined
+      : {
+          noShowAt: latestNoShow.noShowAt,
+          ...(noShowOverturnedAt === undefined
+            ? {}
+            : { overturnedAt: noShowOverturnedAt }),
+        };
   const worker =
     assignment === undefined
       ? undefined
@@ -171,5 +214,6 @@ export async function loadOperatorJobDetail(
       ...(organization === undefined ? {} : { organizationName: organization.name }),
     },
     ...(worker === undefined ? {} : { worker }),
+    ...(noShow === undefined ? {} : { noShow }),
   };
 }

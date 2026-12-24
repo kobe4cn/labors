@@ -11,6 +11,14 @@ export default {
   "operator.jobDetail.section.job": "Job",
   "operator.jobDetail.section.requester": "Requester",
   "operator.jobDetail.section.worker": "Current worker",
+  // No-show block (#2735): shown when the job has an assignment judged
+  // No-show; badge and timeline labels follow the worker-side wording.
+  "operator.jobDetail.section.noShow": "No-show",
+  "operator.jobDetail.noShow.badge": "No-show",
+  "operator.jobDetail.noShow.badgeOverturned":
+    "No-show overturned (appeal upheld)",
+  "operator.jobDetail.noShow.timelineNode": "No-show",
+  "operator.jobDetail.noShow.timelineNode.appealUpheld": "Appeal upheld",
   "operator.jobDetail.field.description": "Description",
   "operator.jobDetail.field.address": "Address",
   "operator.jobDetail.field.dropoff": "Drop-off address",
