@@ -5,12 +5,14 @@ import type { Pool } from "pg";
 import {
   type IdentityVerification,
   missingCiphertextOf,
+  missingVisaCiphertextOf,
   type IdentityVerificationReview,
   type IdentityVerificationStore,
   type IdentityVerificationSubmission,
   type IdentityVerificationWriteResult,
   type LatestRejection,
   type RetentionHold,
+  type WorkRightsType,
 } from "../core/identity-verification";
 import { isPlausibleId } from "../core/ids";
 import { isValidPhotoRef } from "../photos/photo-ref";
@@ -22,8 +24,9 @@ import { isUniqueViolationOn, redactedDbError } from "./postgres-repository";
  * 出现在 app/db/）。行为对齐 InMemoryIdentityVerificationStore：列表按
  * seq 返回；「同一 Worker 至多一条 pending」的并发最终防线是部分唯一
  * 索引，插入撞 23505 转成与内存实现相同的 already-pending 结果；
- * review 用「WHERE id AND status='pending'」的条件更新，影响 0 行时再
- * 区分 not-found 与 not-pending。id 形状不对（含 NUL 的路由参数会让 PG
+ * review 先读待审记录（按提交值兜签证字段的完整性检查，#2751），再用
+ * 「WHERE id AND status='pending'」的条件更新写入，影响 0 行（另一事务
+ * 先审完）返回 not-pending。id 形状不对（含 NUL 的路由参数会让 PG
  * 抛 invalid byte sequence 的 500）按「没有」处理（#325 口径）。
  */
 
@@ -49,6 +52,19 @@ function recordFromRow(row: Row): IdentityVerification {
   if (row.idPhotoDeletedAt !== null) record.idPhotoDeletedAt = row.idPhotoDeletedAt;
   if (row.legalNameEnc !== null) record.legalNameEnc = row.legalNameEnc;
   if (row.idNumberEnc !== null) record.idNumberEnc = row.idNumberEnc;
+  if (row.workRightsType !== null) record.workRightsType = row.workRightsType;
+  if (row.passportCountry !== null) record.passportCountry = row.passportCountry;
+  if (row.workRightsProofRef !== null) {
+    record.workRightsProofRef = row.workRightsProofRef;
+  }
+  if (row.workRightsProofDeletedAt !== null) {
+    record.workRightsProofDeletedAt = row.workRightsProofDeletedAt;
+  }
+  if (row.visaExpiresOn !== null) record.visaExpiresOn = row.visaExpiresOn;
+  if (row.visaNumberEnc !== null) record.visaNumberEnc = row.visaNumberEnc;
+  if (row.workRightsExpiryNotifiedAt !== null) {
+    record.workRightsExpiryNotifiedAt = row.workRightsExpiryNotifiedAt;
+  }
   return record;
 }
 
@@ -77,6 +93,17 @@ export class PostgresIdentityVerificationStore implements IdentityVerificationSt
           selfieRef: input.selfieRef,
           status: "pending",
           submittedAt: input.submittedAt,
+          // 护照签发国只有护照件可以非空（CHECK 兜底；其他证件类型传了
+          // 丢弃，与内存实现一致）。签证字段提交时不收，列为空。
+          ...(input.workRightsType !== undefined
+            ? { workRightsType: input.workRightsType }
+            : {}),
+          ...(input.documentType === "passport" && input.passportCountry !== undefined
+            ? { passportCountry: input.passportCountry }
+            : {}),
+          ...(input.workRightsProofRef !== undefined
+            ? { workRightsProofRef: input.workRightsProofRef }
+            : {}),
         })
         .returning();
       return { ok: true, record: recordFromRow(rows[0]) };
@@ -148,9 +175,32 @@ export class PostgresIdentityVerificationStore implements IdentityVerificationSt
     const missing = missingCiphertextOf(review);
     if (missing !== undefined) return { ok: false, error: missing };
     if (!isPlausibleId(id)) return { ok: false, error: "not-found" };
+    // 先取待审记录：审核不给 workRightsType（保留提交值，#2591 的
+    // expiresOn 同一口径）时，签证字段的完整性要按生效类型查——提交时
+    // 已选 open_work_visa 的通过仍必须带签证到期日与密文，否则 UPDATE 会
+    // 撞 CHECK 冒 500（内存实现同一检查、同一结果）。
+    let pending: Row | undefined;
+    try {
+      const rows = await this.db
+        .select()
+        .from(schema.workerIdentityVerifications)
+        .where(eq(schema.workerIdentityVerifications.id, id))
+        .limit(1);
+      pending = rows[0];
+    } catch (error) {
+      throw redactedDbError("reviewIdentityVerification", error);
+    }
+    if (pending === undefined) return { ok: false, error: "not-found" };
+    if (pending.status !== "pending") return { ok: false, error: "not-pending" };
+    const missingVisa = missingVisaCiphertextOf(review, pending.workRightsType ?? undefined);
+    if (missingVisa !== undefined) return { ok: false, error: missingVisa };
     // 驳回时不存密文（传入的密文一律不落库），通过时才写两项密文。
     // expiresOn 只在通过时带（#2591）：给了才覆盖 expires_on，不给保留
-    // 提交时的值；驳回时忽略，不改有效期。
+    // 提交时的值；驳回时忽略，不改有效期。工作权利类型同样给了才覆盖；
+    // 签证字段只在生效类型是 open_work_visa 的通过时写（公民 / 居民签证
+    // 传入的一律不落库，CHECK 要求这两列为空）。
+    const effectiveWorkRightsType =
+      review.workRightsType ?? pending.workRightsType ?? undefined;
     const changes = review.verified
       ? {
           status: "verified" as const,
@@ -161,6 +211,12 @@ export class PostgresIdentityVerificationStore implements IdentityVerificationSt
           rejectReason: null,
           ...(review.expiresOn !== undefined
             ? { expiresOn: review.expiresOn }
+            : {}),
+          ...(review.workRightsType !== undefined
+            ? { workRightsType: review.workRightsType }
+            : {}),
+          ...(effectiveWorkRightsType === "open_work_visa"
+            ? { visaExpiresOn: review.visaExpiresOn, visaNumberEnc: review.visaNumberEnc }
             : {}),
         }
       : {
@@ -188,7 +244,7 @@ export class PostgresIdentityVerificationStore implements IdentityVerificationSt
       throw redactedDbError("reviewIdentityVerification", error);
     }
     if (rows[0] !== undefined) return { ok: true, record: recordFromRow(rows[0]) };
-    // 条件更新影响 0 行：记录不存在，或已终态（另一事务先审完）。
+    // 条件更新影响 0 行：记录已被另一事务审完（终态）。
     const existing = await this.db
       .select({ id: schema.workerIdentityVerifications.id })
       .from(schema.workerIdentityVerifications)
@@ -215,6 +271,9 @@ export class PostgresIdentityVerificationStore implements IdentityVerificationSt
           or(
             eq(schema.workerIdentityVerifications.idPhotoRef, ref),
             eq(schema.workerIdentityVerifications.selfieRef, ref),
+            // 工作权利证明文件 ref（#2751）：命中同样返回 kind "id"，
+            // /photos 的访问控制与证件照相同。
+            eq(schema.workerIdentityVerifications.workRightsProofRef, ref),
           ),
         )
         // 同一 ref 出现在多条记录（重新提交复用同一上传 ref）时取最新一条。
@@ -228,7 +287,8 @@ export class PostgresIdentityVerificationStore implements IdentityVerificationSt
     if (row === undefined) return null;
     return {
       record: recordFromRow(row),
-      kind: row.idPhotoRef === ref ? "id" : "selfie",
+      kind:
+        row.idPhotoRef === ref || row.workRightsProofRef === ref ? "id" : "selfie",
     };
   }
 
@@ -291,6 +351,65 @@ export class PostgresIdentityVerificationStore implements IdentityVerificationSt
       if (row.expiresOn >= today) verified.add(row.workerId);
     }
     return verified;
+  }
+
+  async currentWorkRights(
+    ids: readonly string[],
+    today: string,
+  ): Promise<
+    Map<string, { type: WorkRightsType; visaExpiresOn: string | null }>
+  > {
+    // 只发一条 SQL（#1101），写法同 verifiedWorkerIds：DISTINCT ON 取每个
+    // Worker 最新一条 verified，有效期过滤放在取完之后。不选 visa_number_enc
+    // 等密文列——本查询不返回密文。
+    const wanted = ids.filter((id) => isPlausibleId(id));
+    const result = new Map<
+      string,
+      { type: WorkRightsType; visaExpiresOn: string | null }
+    >();
+    if (wanted.length === 0) return result;
+    let rows: {
+      workerId: string;
+      expiresOn: string;
+      workRightsType: WorkRightsType | null;
+      visaExpiresOn: string | null;
+    }[];
+    try {
+      rows = await this.db
+        .selectDistinctOn([schema.workerIdentityVerifications.workerId], {
+          workerId: schema.workerIdentityVerifications.workerId,
+          expiresOn: schema.workerIdentityVerifications.expiresOn,
+          workRightsType: schema.workerIdentityVerifications.workRightsType,
+          visaExpiresOn: schema.workerIdentityVerifications.visaExpiresOn,
+        })
+        .from(schema.workerIdentityVerifications)
+        .where(
+          and(
+            inArray(schema.workerIdentityVerifications.workerId, [...wanted]),
+            eq(schema.workerIdentityVerifications.status, "verified"),
+          ),
+        )
+        .orderBy(
+          asc(schema.workerIdentityVerifications.workerId),
+          desc(schema.workerIdentityVerifications.seq),
+        );
+    } catch (error) {
+      throw redactedDbError("findCurrentWorkRights", error);
+    }
+    for (const row of rows) {
+      // 身份已过期（expiresOn < today）不算当前有效：verifiedWorkerIds
+      // 同口径。工作权利列为空（存量、只提交身份核验）读出「未提交」，
+      // 不返回。
+      if (row.expiresOn < today || row.workRightsType === null) continue;
+      // 签证类按新西兰当地日比（#2750 decided 第 4 条）：早于 today 不
+      // 返回，到期当天仍算；公民 / 居民没有到期日，返回 null。
+      if (row.visaExpiresOn !== null && row.visaExpiresOn < today) continue;
+      result.set(row.workerId, {
+        type: row.workRightsType,
+        visaExpiresOn: row.visaExpiresOn,
+      });
+    }
+    return result;
   }
 
   async latestRejectedFor(

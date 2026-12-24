@@ -680,6 +680,13 @@
       "when": 1797957323480,
       "tag": "0096_dispute_no_show_kind",
       "breakpoints": true
+    },
+    {
+      "idx": 97,
+      "version": "7",
+      "when": 1798073818018,
+      "tag": "0097_work_rights",
+      "breakpoints": true
     }
   ]
 }

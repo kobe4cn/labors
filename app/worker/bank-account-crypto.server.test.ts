@@ -1227,8 +1227,9 @@ describe("userId 不是合法的用户 id：加密、解密都抛固定文案", 
 
 // ---- 敏感文本通用加解密（#2591）------------------------------------------
 // 法定姓名、证件号一类的敏感文本走与银行账号同一套密钥和密文格式，但 AAD
-// 带字段域（#2608：identity:legal_name:<userId> / identity:id_number:<userId>），
-// 明文不限于银行账号：只挡非字符串、trim 后为空和超过上限。
+// 带字段域（#2608：identity:legal_name:<userId> / identity:id_number:<userId>；
+// #2751 起还有 identity:visa_number:<userId>），明文不限于银行账号：只挡
+// 非字符串、trim 后为空和超过上限。
 // 报错文案单独一族（语义上不是银行账号），同样固定、不带明文、没有 cause。
 
 const SENSITIVE_BAD_USER_ID = "敏感文本加解密失败：userId 不是合法的用户 id";
@@ -1240,10 +1241,12 @@ const SENSITIVE_UNKNOWN_KEY_VERSION =
 const SENSITIVE_AUTH_FAILED =
   "敏感文本解密失败：密钥不对、密文被篡改，或不属于这个用户";
 const SENSITIVE_UNKNOWN_FIELD =
-  "敏感文本加解密失败：字段域只能是 legalName 或 idNumber";
+  "敏感文本加解密失败：字段域只能是 legalName、idNumber 或 visaNumber";
 /** 法定姓名密文的 AAD 字节（#2608）：域前缀 + userId。 */
 const LEGAL_NAME_AAD = Buffer.from(`identity:legal_name:${USER}`, "utf8");
 const ID_NUMBER_AAD = Buffer.from(`identity:id_number:${USER}`, "utf8");
+/** 签证号密文的 AAD 字节（#2751）：域前缀 + userId。 */
+const VISA_NUMBER_AAD = Buffer.from(`identity:visa_number:${USER}`, "utf8");
 
 /** 测试里模拟调用方在运行时传进非法字段域（类型系统挡不住的 JS 调用、脏数据）。 */
 function asField(value: unknown): SensitiveTextField {
@@ -1252,6 +1255,7 @@ function asField(value: unknown): SensitiveTextField {
 
 const NAME_PLAINTEXT = "Jane Doe";
 const ID_PLAINTEXT = "ZL123456";
+const VISA_PLAINTEXT = "VZ123456";
 const SENSITIVE_TEXTS = [NAME_PLAINTEXT, "李四", ID_PLAINTEXT];
 /** 一份格式合法的 v1 敏感文本密文：用测试密钥 v1、给 USER 加密 NAME_PLAINTEXT。 */
 const VALID_SENSITIVE_V1 = forgeCiphertext({
@@ -1405,14 +1409,14 @@ describe("敏感文本加解密 × 字段域（#2608 验收标准 1）", () => {
     );
   });
 
-  it("只用 userId 作 AAD 的密文（旧格式 / 银行账号格式）两个域都解不出", () => {
+  it("只用 userId 作 AAD 的密文（旧格式 / 银行账号格式）三个域都解不出", () => {
     useKeys(KEY_V1);
     const userOnly = forgeCiphertext({
       key: KEY_BYTES.v1,
       plaintext: NAME_PLAINTEXT,
       aad: USER_AAD,
     });
-    for (const field of ["legalName", "idNumber"] as const) {
+    for (const field of ["legalName", "idNumber", "visaNumber"] as const) {
       expectCryptoError(
         () => decryptSensitiveText(field, USER, userOnly),
         SENSITIVE_AUTH_FAILED,
@@ -1421,10 +1425,10 @@ describe("敏感文本加解密 × 字段域（#2608 验收标准 1）", () => {
     }
   });
 
-  it("同一用户的银行账号密文拿去当法定姓名、证件号解：抛固定文案，错误里不带账号和密文", () => {
+  it("同一用户的银行账号密文拿去当法定姓名、证件号、签证号解：抛固定文案，错误里不带账号和密文", () => {
     useKeys(KEY_V1);
     const bankCiphertext = encryptBankAccountNumber(USER, ACCOUNT);
-    for (const field of ["legalName", "idNumber"] as const) {
+    for (const field of ["legalName", "idNumber", "visaNumber"] as const) {
       expectCryptoError(
         () => decryptSensitiveText(field, USER, bankCiphertext),
         SENSITIVE_AUTH_FAILED,
@@ -1450,6 +1454,51 @@ describe("敏感文本加解密 × 字段域（#2608 验收标准 1）", () => {
     );
   });
 
+  it("visaNumber 的密文往返；用 idNumber、legalName 解都抛固定文案（#2751）", () => {
+    useKeys(KEY_V1);
+    const visa = encryptSensitiveText("visaNumber", USER, VISA_PLAINTEXT);
+    expect(ciphertextKeyVersion(visa)).toBe(1);
+    expect(decryptSensitiveText("visaNumber", USER, visa)).toBe(VISA_PLAINTEXT);
+    for (const field of ["idNumber", "legalName"] as const) {
+      expectCryptoError(
+        () => decryptSensitiveText(field, USER, visa),
+        SENSITIVE_AUTH_FAILED,
+        [VISA_PLAINTEXT, visa],
+      );
+    }
+  });
+
+  it("伪造的密文以 identity:visa_number:<userId> 作 AAD，能被 visaNumber 解出、legalName 解不出（#2751）", () => {
+    useKeys(KEY_V1);
+    const forged = forgeCiphertext({
+      key: KEY_BYTES.v1,
+      plaintext: VISA_PLAINTEXT,
+      aad: VISA_NUMBER_AAD,
+    });
+    expect(decryptSensitiveText("visaNumber", USER, forged)).toBe(VISA_PLAINTEXT);
+    expectCryptoError(
+      () => decryptSensitiveText("legalName", USER, forged),
+      SENSITIVE_AUTH_FAILED,
+      [VISA_PLAINTEXT, forged],
+    );
+  });
+
+  it("legalName、idNumber 的密文用 visaNumber 解：都抛固定文案（#2751）", () => {
+    useKeys(KEY_V1);
+    const name = encryptSensitiveText("legalName", USER, NAME_PLAINTEXT);
+    const id = encryptSensitiveText("idNumber", USER, ID_PLAINTEXT);
+    expectCryptoError(
+      () => decryptSensitiveText("visaNumber", USER, name),
+      SENSITIVE_AUTH_FAILED,
+      [NAME_PLAINTEXT, name],
+    );
+    expectCryptoError(
+      () => decryptSensitiveText("visaNumber", USER, id),
+      SENSITIVE_AUTH_FAILED,
+      [ID_PLAINTEXT, id],
+    );
+  });
+
   it("敏感文本的密文不能当银行账号解（银行账号 AAD 仍只用 userId）", () => {
     useKeys(KEY_V1);
     const name = encryptSensitiveText("legalName", USER, NAME_PLAINTEXT);
@@ -1465,6 +1514,7 @@ describe("敏感文本加解密 × 字段域（#2608 验收标准 1）", () => {
     { label: "大小写不同 LegalName", value: "LegalName" },
     { label: "带空格", value: " legalName" },
     { label: "蛇形 legal_name", value: "legal_name" },
+    { label: "蛇形 visa_number", value: "visa_number" },
     { label: "undefined", value: undefined },
     { label: "null", value: null },
     { label: "数字", value: 1 },
