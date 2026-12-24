@@ -102,6 +102,12 @@ export async function zoomUntil(
 ): Promise<void> {
   const canvas = frame.locator(".leaflet-container");
   const zoomIn = frame.locator(".leaflet-control-zoom-in");
+  // 先等视野定下来：建图后第一次 moveend 之前 data-zoom 不出现、聚合点
+  // 还没按缩放级别合并（每个 suburb 各自成标注），这时探 ready 会假成立，
+  // 随后半径圈 fitBounds 一停又并回合并点（换页 / 刷新后整跑 main-flow
+  // 遇到）。
+  await expect(canvas).toHaveAttribute("data-zoom", /^\d+(\.\d+)?$/);
+  await expect(frame.locator(".leaflet-zoom-anim")).toHaveCount(0);
   for (let step = 0; step < maxSteps; step += 1) {
     if (await ready()) {
       return;

@@ -372,6 +372,25 @@ for (const device of DEVICES) {
           await page.evaluate(() => document.documentElement.scrollWidth),
         ).toBeLessThanOrEqual(device.viewport.width);
 
+        // 先放大再断言单个标注（#2737）：初始视野里相距不到 44px 的聚合点
+        // 会合并成一个合并点，三个 suburb 只有放大后才各自成标注。
+        // 初始视野（20 km 半径圈的 fitBounds：iPhone 15 是 9 级、Pixel 8
+        // 是 10 级）下三个标注挤在一起、互相盖住。像用户一样点地图左下角
+        // 「+」放大到 MAP_SHOT_ZOOM 级，每次点完等新视野停稳（动画中
+        // Leaflet 会丢点击）；两机型截图都在同一级。
+        const canvas = frame.getByTestId("job-map-canvas");
+        const zoomIn = frame.locator(".leaflet-control-zoom-in");
+        let view = await waitForMapIdle(frame);
+        for (
+          let step = 0;
+          step < MAP_SHOT_ZOOM &&
+          Number(await canvas.getAttribute("data-zoom")) < MAP_SHOT_ZOOM;
+          step += 1
+        ) {
+          await zoomIn.click();
+          view = await waitForMapIdle(frame, view);
+        }
+        await expect(canvas).toHaveAttribute("data-zoom", String(MAP_SHOT_ZOOM));
         // 单类点一：Onehunga 2 张 general-repair → repairInstall，角标 2。
         await assertSingleMarker(
           page,
@@ -415,23 +434,6 @@ for (const device of DEVICES) {
           ),
         );
 
-        // 初始视野（20 km 半径圈的 fitBounds：iPhone 15 是 9 级、Pixel 8
-        // 是 10 级）下三个标注挤在一起、互相盖住。像用户一样点地图左下角
-        // 「+」放大到 MAP_SHOT_ZOOM 级，每次点完等新视野停稳（动画中
-        // Leaflet 会丢点击）；两机型截图都在同一级。
-        const canvas = frame.getByTestId("job-map-canvas");
-        const zoomIn = frame.locator(".leaflet-control-zoom-in");
-        let view = await waitForMapIdle(frame);
-        for (
-          let step = 0;
-          step < MAP_SHOT_ZOOM &&
-          Number(await canvas.getAttribute("data-zoom")) < MAP_SHOT_ZOOM;
-          step += 1
-        ) {
-          await zoomIn.click();
-          view = await waitForMapIdle(frame, view);
-        }
-        await expect(canvas).toHaveAttribute("data-zoom", String(MAP_SHOT_ZOOM));
         // 11 级时 iPhone 15 上 Mount Roskill 贴着地图框左边：从地图右上角
         // 空白处向右拖 60px，三个标注都落进框内（拖动不改缩放级别）。
         const dragFrom = await frame.boundingBox();

@@ -7012,6 +7012,9 @@ test.describe.serial("主链路", () => {
       const cluster = frame.getByRole("img", {
         name: new RegExp(`^${mwCount} jobs in Mount Wellington, Auckland:`),
       });
+      // 初始视野里相距不到 44px 的聚合点会合并（#2737）：放大到 Mount
+      // Wellington 单独成标注再断言。
+      await zoomUntil(frame, async () => (await cluster.count()) === 1);
       await expect(cluster).toHaveText(String(mwCount));
       // 标注触控区不小于 44×44 CSS px（#2724 验收：CLUSTER_SIZE 40 → 44）。
       const clusterBox = await cluster.boundingBox();
@@ -7062,6 +7065,17 @@ test.describe.serial("主链路", () => {
         ),
         page.reload(),
       ]);
+      // 刷新后地图回到初始视野，Mount Wellington 又并进合并点（#2737）。
+      // 临时恢复 390×844 让左下角「+」在首屏内，像用户一样放大到它单独成
+      // 标注（不滚动外壳滚动区），再切回矮视口（Leaflet 跟着重排、缩放
+      // 级别不变）；点「+」会让地图容器拿到焦点，blur 掉，下面仍验「第一
+      // 次按下地图」的 focus 路径。
+      await page.setViewportSize({ width: 390, height: 844 });
+      await zoomUntil(frame, async () => (await cluster.count()) === 1);
+      await page.setViewportSize({ width: 390, height: shortViewportHeight });
+      await page.evaluate(() => {
+        (document.activeElement as HTMLElement | null)?.blur();
+      });
       await expect(cluster).toHaveText(String(mwCount));
       const frameBox = await frame.boundingBox();
       expect(frameBox).not.toBeNull();
@@ -7153,10 +7167,12 @@ test.describe.serial("主链路", () => {
       const radius = frame.getByRole("group", { name: "Radius", exact: true });
       await expect(frame.locator(".leaflet-popup")).toHaveCount(1);
       // 半径 fitBounds 的缩放动画在下一帧才开始：先等缩放级别朝预期方向
-      // 变了（10 km 放大，20 / 50 km 依次缩小），再等动画停下，不读到
-      // 上一档的旧值。
+      // 变了，再等动画停下，不读到上一档的旧值。进循环前为了让 Mount
+      // Wellington 单独成标注已手动放大过（#2737），级别比 10 km 档还大，
+      // 所以按 50 km（缩小）→ 10 km（放大）→ 20 km（缩小）的顺序逐档点，
+      // 三档仍都切过、每档都断言方向。
       let zoomPrev = await settledZoom();
-      for (const km of [10, 20, 50]) {
+      for (const km of [50, 10, 20]) {
         const button = radius.getByRole("button", {
           name: `${km} km`,
           exact: true,
@@ -7185,6 +7201,9 @@ test.describe.serial("主链路", () => {
           name: new RegExp(`^${mwCount} jobs in Mount Wellington, Auckland:`),
         }),
       });
+      // 50 km 视野下 Mount Wellington 又并进合并点（#2737）：先放大到它
+      // 单独成标注。
+      await zoomUntil(frame, async () => (await clusterButton.count()) === 1);
       await expect(clusterButton).toHaveAttribute("role", "button");
       await clusterButton.focus();
       await page.keyboard.press("Enter");
