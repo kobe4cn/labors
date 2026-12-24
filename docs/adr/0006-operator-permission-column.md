@@ -1,6 +1,6 @@
 # Operator 的普通运营 / 财务权限用 Operator 上的权限字段表示
 
-Operator 仍是 `users.role` 里的一个角色。普通运营和财务的区别，用 Operator 身上一个只对 Operator 有效的权限字段表示，取值为「普通运营」或「财务」。权限只能由种子脚本或内部脚本设置，不做界面授予。Payout、账本查询、Additional Bonus、Recovery 处理只有财务权限能调用；其余运营功能两种权限都能用。
+Operator 仍是 `users.role` 里的一个角色。普通运营和财务的区别，用 Operator 身上一个只对 Operator 有效的权限字段表示，取值为「普通运营」或「财务」。权限只能由种子脚本或内部脚本设置，不做界面授予。Payout、账本查询、Additional Bonus、Recovery 处理只有财务权限能调用；其余运营功能两种权限都能用。（修订：[ADR 0026](0026-permission-model-and-four-eyes.md) 把单值的权限字段改为 Operator Duty 集合，财务只含资金类 Permission、不再包含普通运营；现有财务 Operator 迁移时同时拿到两个 Duty。）
 
 ## 为什么
 
