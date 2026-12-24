@@ -16,6 +16,9 @@
 // mock 夹具见 app/test/worker-routes.ts，
 // 状态推进走 marketplace 命令（grab → checkIn → evidence → accept）。
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createRoutesStub } from "react-router";
 
 import type { Route } from "./+types/worker.assignments";
 import { InMemoryDisputeStore } from "../core/dispute";
@@ -1134,5 +1137,107 @@ describe("/worker/assignments loader：No-show 标记（#2551）", () => {
     const withThree = await countLoader();
     expect(withThree.noShowRows).toBe(3);
     expect(withThree.calls).toEqual({ overturnedNoShowAssignmentIds: 1 });
+  });
+});
+
+// #2769：列表卡片徽章的图标按行断言（withdrawn 与 disputeResolved 色调
+// 相同，只有 svg 图标不同）。render 不走 loader——直接喂 loader 会下发的
+// 行形状，写法同详情页测试的 renderPage（createRoutesStub +
+// renderToStaticMarkup）。
+describe("/worker/assignments 页面：No-show 误判成立行的徽章图标（#2769）", () => {
+  type ListRow = {
+    id: string;
+    title: string;
+    status: string;
+    isDelivery: boolean;
+    noShow?: true;
+    noShowOverturned?: true;
+  };
+
+  /** 渲染列表页：rows 全放进 completed 分组（withdrawn 行 loader 也落在
+   *  这组，render 只验证展示）。 */
+  async function renderList(completed: ListRow[]): Promise<string> {
+    const { default: Page } = await import("./worker.assignments");
+    const Stub = createRoutesStub([
+      { id: "page", path: "/worker/assignments", Component: Page },
+    ]);
+    return renderToStaticMarkup(
+      createElement(Stub, {
+        initialEntries: ["/worker/assignments"],
+        hydrationData: {
+          loaderData: {
+            page: {
+              lang: "en" as const,
+              inProgress: [],
+              completed,
+              abandoned: false,
+              recoveryOutstanding: 0,
+              repairs: [],
+            },
+          },
+        },
+      }),
+    );
+  }
+
+  /** href 指到该 Assignment 的卡片链接里的状态徽章整段标记（每张卡一个
+   *  徽章，先断言恰好一个再断言图标）。 */
+  function cardBadge(html: string, id: string): string {
+    const link = new RegExp(
+      `<a[^>]*href="/worker/assignments/${id}"[\\s\\S]*?</a>`,
+    ).exec(html)?.[0];
+    expect(link, `card link ${id}`).toBeTruthy();
+    const badge =
+      /<span class="[^"]*\brounded-full\b[^"]*">[\s\S]*?<\/svg>([^<]*)<\/span>/.exec(
+        link!,
+      )?.[0];
+    expect(badge, `badge in card ${id}`).toBeTruthy();
+    return badge!;
+  }
+
+  it("误判成立行徽章是勾（disputeResolved），只 noShow 与普通 withdrawn 行仍是叉（withdrawn）", async () => {
+    const html = await renderList([
+      {
+        id: "a-1",
+        title: "Overturned job",
+        status: "withdrawn",
+        isDelivery: false,
+        noShow: true,
+        noShowOverturned: true,
+      },
+      {
+        id: "a-2",
+        title: "No-show job",
+        status: "withdrawn",
+        isDelivery: false,
+        noShow: true,
+      },
+      {
+        id: "a-3",
+        title: "Plain withdrawn job",
+        status: "withdrawn",
+        isDelivery: false,
+      },
+    ]);
+
+    // 误判成立：文案不变（worker.assignments.noShowOverturned），图标是
+    // CheckCircle 的勾 + 独有的圆，没有 XCircle 的叉。
+    const overturned = cardBadge(html, "a-1");
+    expect(overturned).toContain("No-show overturned (appeal upheld)");
+    expect(overturned).toContain('d="m9 12 2 2 4-4"');
+    expect(overturned).toContain('cx="12" cy="12" r="10"');
+    expect(overturned).not.toContain('d="m15 9-6 6M9 9l6 6"');
+
+    // 只 noShow（未裁定 / 维持）：文案与图标都照旧 withdrawn。
+    const noShow = cardBadge(html, "a-2");
+    expect(noShow).toContain("No-show");
+    expect(noShow).toContain('d="m15 9-6 6M9 9l6 6"');
+    expect(noShow).not.toContain('d="m9 12 2 2 4-4"');
+
+    // 普通 withdrawn（Abandonment 退出）：照旧。
+    const withdrawn = cardBadge(html, "a-3");
+    expect(withdrawn).toContain("Withdrawn");
+    expect(withdrawn).toContain('d="m15 9-6 6M9 9l6 6"');
+    expect(withdrawn).not.toContain('d="m9 12 2 2 4-4"');
   });
 });

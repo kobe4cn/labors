@@ -1880,8 +1880,13 @@ export default function WorkerAssignmentPage() {
     disputeView?.kind === "resolved",
   );
   // 被判 No-show 的单（#2663）：status 仍是 withdrawn，徽章文案与「我的
-  // 任务」列表一致换成 No-show（#2551），优先于上面的 Dispute 口径；色调
-  // 与图标跟列表一样沿用 withdrawn。误判申诉成立（#2729）后换成撤销文案。
+  // 任务」列表一致换成 No-show（#2551），优先于上面的 Dispute 口径。
+  // 误判申诉成立（#2729）后换成撤销文案；色调与图标也换成 disputeResolved
+  //（neutral + CheckCircle，#2769）——「已撤销」不是灰叉的口气，只借
+  // 外观、文案不变，其余情况照旧 withdrawn。checkedIn 的取货文案仍按
+  // 上面的原口径判断。
+  const headerBadgeStatus =
+    noShowAtText !== null && noShowOverturned ? "disputeResolved" : badgeStatus;
   let badgeLabel: string;
   if (noShowAtText !== null) {
     badgeLabel = t(
@@ -1911,7 +1916,7 @@ export default function WorkerAssignmentPage() {
             {/* 标题只放译文纯文本：TranslatedText 是块级元素进不了
                 PageHeader 的 h1（#807）。 */}
             {translatedTitle ?? title}
-            <StatusBadge status={badgeStatus} label={badgeLabel} />
+            <StatusBadge status={headerBadgeStatus} label={badgeLabel} />
           </span>
         }
         actions={
@@ -1966,11 +1971,18 @@ export default function WorkerAssignmentPage() {
           判断与 Core 同一常量，loader 已算好。判定被撤销（#2677 验收）时
           扣分行换成撤销说明（loader 下发 noShowDeduction = null）；状态签
           与时间线的撤销标注在 #2729 落地（徽章换文案、时间线加「申诉
-          成立」节点）。 */}
+          成立」节点），撤销口气（标题与徽章色调 / 图标）在 #2769 落地。 */}
       {noShowAtText !== null && (
         <Card>
+          {/* 标题（#2769）：误判申诉成立换「已撤销」口气；裁定维持、
+              未申诉、申诉中仍用「已判定 No-show」。 */}
           <h3 className="text-base font-semibold">
-            {t(lang, "worker.assignment.noShow.title")}
+            {t(
+              lang,
+              noShowOverturned
+                ? "worker.assignment.noShow.titleOverturned"
+                : "worker.assignment.noShow.title",
+            )}
           </h3>
           <p className="mt-2 text-sm text-muted-foreground">
             {t(lang, "worker.assignment.noShow.markedAtLabel")}
