@@ -8,6 +8,18 @@
 
 ### 参与方
 
+**User**:
+在平台上登录的一个人，一个手机号对应一个 User。同一个 User 可以有多个 Platform Role（如既是 Worker 又是 Requester），也可以在多个 Organization 里各有 Organization Role；机构员工也是 User，可以只有 Organization Role、没有任何 Platform Role。
+_Avoid_: Person、Account、Profile、Identity
+
+**Platform Role**:
+User 在平台上的全局身份：Worker、Requester、Operator。一个 User 可以同时是 Worker 和 Requester；Operator 与其他身份互斥，Operator 不能再是 Worker、Requester 或任何 Organization 的 Member。Worker 与 Requester 可以由 User 自助开通，开通后不能放弃；Operator 只能由平台内部设置。
+_Avoid_: 身份（作为术语时）、User type、Account type
+
+**Organization Role**:
+User 在某个 Organization 里的角色，只在该 Organization 内有效；目前只有管理员和普通 Member 两种。
+_Avoid_: Position、Title、Permission
+
 **Requester**:
 发布 Job 并为其付款的一方，可以是 Organization，也可以是个人业主。
 _Avoid_: 需求方、客户、Client、Customer、Buyer
@@ -21,7 +33,7 @@ _Avoid_: Company、Account、Tenant
 _Avoid_: 公司号、Company number、Business ID
 
 **Member**:
-代表某个 Organization 发布和管理 Job 的个人用户，只能由 Requester 担任。Member 中的管理员可以加入和移除 Member，也决定哪些 Member 能用 Organization 的付款方式、每人单张 Job 最多能花多少。
+代表某个 Organization 发布和管理 Job 的 User；加入 Organization 即获得 Requester 这一 Platform Role。Member 中的管理员可以加入和移除 Member，也决定哪些 Member 能用 Organization 的付款方式、每人单张 Job 最多能花多少。
 _Avoid_: Staff、Employee、Sub-account
 
 **Worker**:
@@ -29,7 +41,7 @@ _Avoid_: Staff、Employee、Sub-account
 _Avoid_: Labor、工人、师傅、Provider、Contractor
 
 **Operator**:
-平台运营人员，负责审核 Credential、裁决 Dispute、维护 Category 与 Price Guide，分普通运营与财务两类权限；Payout、账本、Additional Bonus 与 Recovery 只有财务权限可以操作。
+平台运营人员（Platform Role 之一，与 Worker、Requester 互斥），负责审核 Credential、裁决 Dispute、维护 Category 与 Price Guide，分普通运营与财务两类权限；Payout、账本、Additional Bonus 与 Recovery 只有财务权限可以操作。
 _Avoid_: Admin、客服、Staff
 
 **Credential**:
@@ -104,7 +116,7 @@ _Avoid_: 大类目、分类、Group、类目组
 _Avoid_: 报价、Quote、Estimate
 
 **Grab**:
-Worker 以 Job 上的一口价认领这个 Job 的动作，先到先得，不议价。
+Worker 以 Job 上的一口价认领这个 Job 的动作，先到先得，不议价。同时是 Requester 的 Worker 不能 Grab 自己发布的 Job，也不能 Grab 自己所在 Organization 发布的 Job（Auto-Grab 与新单推送同样排除）。
 _Avoid_: 接单、抢单、Bid、Apply
 
 **Auto-Grab Rule**:
