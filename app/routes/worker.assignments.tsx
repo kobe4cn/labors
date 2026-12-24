@@ -43,7 +43,7 @@ import { EmptyState } from "../ui/empty-state";
 import { AlertTriangle } from "../ui/icons";
 import { Money } from "../ui/money";
 import { PageHeader } from "../ui/page-header";
-import { StatusBadge } from "../ui/status-badge";
+import { StatusBadge, type BadgeStatus } from "../ui/status-badge";
 import { TextLabel } from "../ui/text-label";
 import {
   workerAssignmentRows,
@@ -222,9 +222,9 @@ export function meta({ loaderData }: Route.MetaArgs) {
 
 /**
  * 卡片状态徽章的文字（#2551）：No-show 单用专用文案（status 仍是
- * withdrawn，徽章色调与图标不变），误判申诉成立（#2730）的换撤销文案
- *（写法同详情页标题旁徽章），其余沿用「送货 + checkedIn → 取货
- * 文案（#1060）」与状态字典的两级选择。
+ * withdrawn），误判申诉成立（#2730）的换撤销文案（写法同详情页标题旁
+ * 徽章），其余沿用「送货 + checkedIn → 取货文案（#1060）」与状态字典的
+ * 两级选择。
  */
 function badgeLabel(row: AssignmentListRow, lang: Lang): string {
   if (row.noShow) {
@@ -239,6 +239,28 @@ function badgeLabel(row: AssignmentListRow, lang: Lang): string {
     return t(lang, "common.status.pickedUp");
   }
   return t(lang, `common.status.${row.status}`);
+}
+
+/**
+ * 卡片状态徽章的色调与图标（#2769）：误判申诉成立的行换成
+ * disputeResolved（neutral + CheckCircle）——「已撤销」不是灰叉的口气，
+ * 只借外观、文案仍由 badgeLabel 给；其余沿用行自己的 status
+ *（withdrawn 的灰色 ✕ 照旧）。
+ */
+function badgeStatus(row: AssignmentListRow): BadgeStatus {
+  if (row.noShow && row.noShowOverturned) {
+    return "disputeResolved";
+  }
+  return row.status;
+}
+
+/**
+ * 徽章是否放到标题下面单独一行（#2769）：误判申诉成立的撤销文案
+ *（en「No-show overturned (appeal upheld)」）比其他状态宽得多，放在标题
+ * 右侧会在手机宽度把标题挤成碎字。
+ */
+function badgeBelowTitle(row: AssignmentListRow): boolean {
+  return row.noShow === true && row.noShowOverturned === true;
 }
 
 /** 一个分段：小节标题 + 卡片列表，没有记录时显示这组的空状态。 */
@@ -271,10 +293,19 @@ function Section({
                       {row.translatedTitle ?? row.title}
                     </span>
                     {/* shrink-0：窄屏下标题换行、徽章保持单行（390 验收）。 */}
-                    <span className="shrink-0">
-                      <StatusBadge status={row.status} label={badgeLabel(row, lang)} />
-                    </span>
+                    {badgeBelowTitle(row) ? null : (
+                      <span className="shrink-0">
+                        <StatusBadge status={badgeStatus(row)} label={badgeLabel(row, lang)} />
+                      </span>
+                    )}
                   </div>
+                  {/* 误判成立的撤销文案徽章太宽，放右侧在 393 下会把标题挤成
+                      「E2E wo…」两行碎字（#2769 验收），同质保徽章放到标题下面。 */}
+                  {badgeBelowTitle(row) ? (
+                    <div className="mt-2">
+                      <StatusBadge status={badgeStatus(row)} label={badgeLabel(row, lang)} />
+                    </div>
+                  ) : null}
                   {/* 质保待处理（#1570）：Claim 状态不是 AssignmentStatus，
                       StatusBadge 收不进，照它 warning 色调的样子写。放在
                       标题行下面单独一行：en 文案比状态徽章宽得多，放到
