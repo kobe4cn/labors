@@ -251,10 +251,12 @@ describe("WorkerIdentitySection", () => {
     expect(html).toContain("Identity verification");
     expect(html.match(/Work rights type/g)).toHaveLength(1);
     expect(html.match(/data-testid="operator-worker-work-rights-type"/g)).toHaveLength(1);
-    expect(html).toContain("Open work visa that allows self-employment");
+    expect(html).toMatch(
+      /data-testid="operator-worker-work-rights-type"[^>]*>Open work visa that allows self-employment</,
+    );
     expect(html.match(/data-testid="operator-worker-visa-expires-on"/g)).toHaveLength(1);
     expect(html).toContain("Visa expiry date");
-    expect(html).toContain("30 Jun 2027");
+    expect(html).toMatch(/data-testid="operator-worker-visa-expires-on"[^>]*>30 Jun 2027</);
   });
 
   it("工作权利（#2760）：props 上多塞一个签证号码字段也不会显示出来", () => {
@@ -270,6 +272,9 @@ describe("WorkerIdentitySection", () => {
     leaking.workRights.visaNumber = "VZ2760E2E";
     const html = renderSection("en", leaking);
 
+    // 先断言区块与类型行都恰好一个，否定断言才不空过。
+    expect(html.match(/>Identity verification</g)).toHaveLength(1);
+    expect(html.match(/data-testid="operator-worker-work-rights-type"/g)).toHaveLength(1);
     expect(html).toContain("Open work visa that allows self-employment");
     expect(html).not.toContain("VZ2760E2E");
   });
