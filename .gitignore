@@ -31,3 +31,7 @@
 # Playwright e2e 的产物（trace、失败截图、HTML 报告），不提交
 /test-results/
 /playwright-report/
+
+# 商业规划与战略蓝图：仓库公开，不提交
+docs/extension/
+docs/strategy/
