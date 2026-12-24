@@ -63,6 +63,10 @@ const zhCN: Record<keyof typeof enOperatorWorkers, string> = {
   "operator.workers.detail.identity.notReviewed": "尚未审核",
   "operator.workers.detail.identity.rejectReason": "最近一次驳回理由",
   "operator.workers.detail.identity.idPhotoDeleted": "证件照已删除",
+  // 工作权利（#2760，ADR 0023）：类型的取值文案复用 identity.workRights
+  // .type.*；签证号码不在本页显示。
+  "operator.workers.detail.identity.workRightsType": "工作权利类型",
+  "operator.workers.detail.identity.visaExpiresOn": "签证到期日",
   // 「调查中，暂停删除」标记（#2650，15c/15）：标记表单（原因必填）与
   // 标记显示（标记人、时间、原因）。原因可能含个人信息（ADR 0021），
   // 只在本页回显 Operator 填的原文，不进日志。

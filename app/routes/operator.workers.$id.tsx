@@ -14,9 +14,10 @@
 // 7 天窗口限制，有通过的核验就显示。页头与 Ban 历史表之间有只读的身份
 // 核验区块（#2649，15b/15；#2683 并入）：状态、证件类型、有效期、最近一次
 // 审核时间（按界面语言格式化）、被驳回过时的最近一次驳回理由，以及证件照
-// 是否已删除、证件照与自拍。法定姓名与证件号码不在本页显示（用户
-// 2026-12-23 拍板，ADR 0021）：loader 不解密，也不下发明文与任何 *Enc
-// 密文。五个核验查询各一次、并行，次数不随记录条数与有无「调查中」标记
+// 是否已删除、证件照与自拍。工作权利（#2760，ADR 0023）：同一区块加显
+// 类型与签证到期日，推导与 Worker 核验页同一口径（workRightsStatusFrom）；
+// 法定姓名、证件号码与签证号码不在本页显示（用户 2026-12-23 拍板，ADR
+// 0021）：loader 不解密，也不下发明文与任何 *Enc 密文。五个核验查询各一次、并行，次数不随记录条数与有无「调查中」标记
 // 变化。「调查中，暂停删除」标记由本页 action 接上（#2650，15c/15）：
 // general、finance 两档都能标记 / 取消，原因必填；存储与删除调度跳过已
 // 由 #2532 / #2524 做好。标记顺序依次挡下：跨站 POST、非 Operator、
@@ -58,6 +59,10 @@ import { loadUserNames } from "../operator/user-names";
 import { workerAvatarSrc } from "../photos/avatar-src";
 import { isValidPhotoRef } from "../photos/photo-ref";
 import { Card, CardHeader, CardTitle } from "../ui/card";
+import {
+  workRightsStatusFrom,
+  type WorkRightsStatusName,
+} from "../worker/work-rights-status";
 import { DataTable, type DataTableColumn } from "../ui/data-table";
 import { PageHeader } from "../ui/page-header";
 import { WorkerAvatar } from "../ui/worker-avatar";
@@ -109,6 +114,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     latest,
     latestVerified !== undefined && latestVerified.expiresOn >= today,
   );
+  // 工作权利（#2760，ADR 0023）：与 Worker 核验页同一口径推导；只取类型与
+  // 签证到期日两个展示字段，签证号码既不解密也不下发（记录上的 visaNumberEnc
+  // 原样留在 Store 里）。
+  const workRights = workRightsStatusFrom(latest, latestVerified, today);
   // Worker 本人 + 各事件的操作人 + 标记的操作人（hold.by 并进同一批，
   // 不单独查），去重后一次批量取（查库次数不随行数与人数增长，#1396）；
   // 名字的回落口径集中在 loadUserNames。
@@ -144,6 +153,14 @@ export async function loader({ request, params }: Route.LoaderArgs) {
             operatorName: nameOf(hold.by),
             atLabel: formatDateTime(hold.at, lang),
           },
+    // 类型与签证到期日按 workRightsStatusFrom 的推导结果原样下发；页面不
+    // 单独渲染审核时间（details.reviewedAtLabel 已有），只随 loader 带上
+    // 状态来源记录的 reviewedAt。
+    workRights: {
+      type: workRights.type,
+      visaExpiresOn: workRights.visaExpiresOn,
+      reviewedAt: workRightsReviewedAtOf(workRights.status, latest, latestVerified),
+    },
   };
   // 逐行下发拼好的展示串：行里没有手机号，也没有 User 对象。workerName
   // 在 loadUserNames 回落到 id 时下发 null（#2699）：页面显示兜底标题，
@@ -198,6 +215,26 @@ function laterOf(a: Date | undefined, b: Date | undefined): Date | undefined {
   if (a === undefined) return b;
   if (b === undefined) return a;
   return a.getTime() >= b.getTime() ? a : b;
+}
+
+/**
+ * 工作权利（#2760）的审核时间：状态取自哪条记录就取那条的 reviewedAt
+ * （pending / rejected 取最新一条记录，verified / expired 取最新一条通过的
+ * 记录），与 workRightsStatusFrom 的推导口径对应；none 没有审核记录，为
+ * null。页面不单独渲染（details.reviewedAtLabel 已有），只随 loader 下发。
+ */
+function workRightsReviewedAtOf(
+  status: WorkRightsStatusName,
+  latest: IdentityVerification | undefined,
+  latestVerified: IdentityVerification | undefined,
+): Date | null {
+  if (status === "pending" || status === "rejected") {
+    return latest?.reviewedAt ?? null;
+  }
+  if (status === "verified" || status === "expired") {
+    return latestVerified?.reviewedAt ?? null;
+  }
+  return null;
 }
 
 function historyRowOf(

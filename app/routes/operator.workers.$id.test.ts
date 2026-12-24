@@ -255,6 +255,12 @@ type LoaderData = {
       idPhotoSrc: string | null;
       selfieSrc: string | null;
     };
+    /** 工作权利（#2760，ADR 0023）：不带签证号明文，也没有任何 *Enc 键。 */
+    workRights: {
+      type: "citizen" | "resident_visa" | "open_work_visa" | null;
+      visaExpiresOn: string | null;
+      reviewedAt: Date | null;
+    };
     hold: { reason: string; operatorName: string; atLabel: string } | null;
   };
 };
@@ -652,6 +658,14 @@ async function seedVerifiedIdentity(options?: {
   idPhotoDeleted?: boolean;
   legalName?: string;
   idNumber?: string;
+  /** 工作权利（#2760）：不给时记录不带 workRightsType（存量记录口径）。 */
+  workRights?: {
+    type: "citizen" | "resident_visa" | "open_work_visa";
+    /** open_work_visa 通过时 Store 必查的签证到期日；不给用默认值。 */
+    visaExpiresOn?: string;
+    /** 签证号明文（这里加密成 visaNumberEnc）；不给用默认值。 */
+    visaNumber?: string;
+  };
 }): Promise<void> {
   const store = state.identityStore!;
   const submitted = await store.submit({
@@ -662,6 +676,9 @@ async function seedVerifiedIdentity(options?: {
     idPhotoRef: DETAIL_ID_PHOTO_REF,
     selfieRef: DETAIL_SELFIE_REF,
     submittedAt: new Date("2026-12-01T00:00:00Z"),
+    ...(options?.workRights === undefined
+      ? {}
+      : { workRightsType: options.workRights.type }),
   });
   if (!submitted.ok) throw new Error("seedVerifiedIdentity: submit failed");
   const reviewed = await store.review("iv-detail-1", {
@@ -678,6 +695,19 @@ async function seedVerifiedIdentity(options?: {
       WORKER_ID,
       options?.idNumber ?? "E1234567",
     ),
+    ...(options?.workRights === undefined
+      ? {}
+      : { workRightsType: options.workRights.type }),
+    ...(options?.workRights?.type === "open_work_visa"
+      ? {
+          visaExpiresOn: options.workRights.visaExpiresOn ?? "2027-06-30",
+          visaNumberEnc: encryptSensitiveText(
+            "visaNumber",
+            WORKER_ID,
+            options.workRights.visaNumber ?? "VZ2760TEST",
+          ),
+        }
+      : {}),
   });
   if (!reviewed.ok) throw new Error("seedVerifiedIdentity: review failed");
   if (options?.idPhotoDeleted === true) {
@@ -688,6 +718,7 @@ async function seedVerifiedIdentity(options?: {
 /** WORKER_ID 再提交一条 pending（重新提交场景，没有密文）。 */
 async function seedPendingIdentity(
   documentType: "nz_driver_licence" | "passport" = "nz_driver_licence",
+  workRightsType?: "citizen" | "resident_visa" | "open_work_visa",
 ): Promise<void> {
   const submitted = await state.identityStore!.submit({
     id: "iv-detail-2",
@@ -697,6 +728,7 @@ async function seedPendingIdentity(
     idPhotoRef: "2f8fad5b-d9cb-469f-a165-70867728950e",
     selfieRef: "7f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b",
     submittedAt: new Date("2026-12-10T00:00:00Z"),
+    ...(workRightsType === undefined ? {} : { workRightsType }),
   });
   if (!submitted.ok) throw new Error("seedPendingIdentity: submit failed");
 }
@@ -709,6 +741,7 @@ async function seedRejectedIdentity(
   id: string,
   reason: string,
   at: Date,
+  workRightsType?: "citizen" | "resident_visa" | "open_work_visa",
 ): Promise<void> {
   const store = state.identityStore!;
   const submitted = await store.submit({
@@ -719,6 +752,7 @@ async function seedRejectedIdentity(
     idPhotoRef: "3f8fad5b-d9cb-469f-a165-70867728950e",
     selfieRef: "8f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b",
     submittedAt: new Date(at.getTime() - 60 * 60 * 1000),
+    ...(workRightsType === undefined ? {} : { workRightsType }),
   });
   if (!submitted.ok) throw new Error("seedRejectedIdentity: submit failed");
   const reviewed = await store.review(id, {
@@ -815,6 +849,102 @@ describe("/operator/workers/:id loader：身份核验区块", () => {
     }
   });
 
+  it("工作权利（#2760）：已通过的开放工签下发类型、签证到期日与通过时刻，渲染恰好两行", async () => {
+    await seedWorkers(state.repo!);
+    await seedVerifiedIdentity({
+      workRights: {
+        type: "open_work_visa",
+        visaExpiresOn: "2027-06-30",
+        visaNumber: "VZ2760E2E",
+      },
+    });
+
+    const data = await loadDetail("general");
+
+    expect(data.identity.workRights).toEqual({
+      type: "open_work_visa",
+      visaExpiresOn: "2027-06-30",
+      reviewedAt: new Date("2026-12-02T00:00:00.000Z"),
+    });
+    const html = renderIdentity(data);
+    expect(html.match(/data-testid="operator-worker-work-rights-type"/g)).toHaveLength(1);
+    expect(html).toContain("Open work visa that allows self-employment");
+    expect(html.match(/data-testid="operator-worker-visa-expires-on"/g)).toHaveLength(1);
+    expect(html).toContain("30 Jun 2027");
+  });
+
+  it("工作权利（#2760）：公民下发类型，没有签证到期日", async () => {
+    await seedWorkers(state.repo!);
+    await seedVerifiedIdentity({ workRights: { type: "citizen" } });
+
+    const data = await loadDetail("general");
+
+    expect(data.identity.workRights).toEqual({
+      type: "citizen",
+      visaExpiresOn: null,
+      reviewedAt: new Date("2026-12-02T00:00:00.000Z"),
+    });
+  });
+
+  it("工作权利（#2760）：待审核的开放工签下发类型，没有到期日与审核时间", async () => {
+    await seedWorkers(state.repo!);
+    await seedPendingIdentity("passport", "open_work_visa");
+
+    const data = await loadDetail("general");
+
+    expect(data.identity.status).toBe("pending");
+    expect(data.identity.workRights).toEqual({
+      type: "open_work_visa",
+      visaExpiresOn: null,
+      reviewedAt: null,
+    });
+  });
+
+  it("工作权利（#2760）：已驳回的开放工签类型仍在，审核时间取驳回时刻，没有到期日", async () => {
+    await seedWorkers(state.repo!);
+    await seedRejectedIdentity(
+      "iv-detail-r1",
+      "Work rights proof is unreadable",
+      new Date("2026-12-03T20:30:00Z"),
+      "open_work_visa",
+    );
+
+    const data = await loadDetail("general");
+
+    expect(data.identity.status).toBe("rejected");
+    expect(data.identity.workRights).toEqual({
+      type: "open_work_visa",
+      visaExpiresOn: null,
+      reviewedAt: new Date("2026-12-03T20:30:00Z"),
+    });
+  });
+
+  it("隐私（#2760）：序列化后的 loader 结果与渲染出的 HTML 都不含签证号明文，也不含 Enc 键与密文串", async () => {
+    await seedWorkers(state.repo!);
+    await seedVerifiedIdentity({
+      workRights: {
+        type: "open_work_visa",
+        visaExpiresOn: "2027-06-30",
+        visaNumber: "VZ2760E2E",
+      },
+    });
+
+    const data = await loadDetail("general");
+
+    // 先断言两行确实下发并渲染了，否定断言才不会空过。
+    expect(data.identity.workRights.type).toBe("open_work_visa");
+    const serialized = JSON.stringify(lastLoaderData);
+    const html = renderIdentity(data);
+    expect(html).toContain("Open work visa that allows self-employment");
+    expect(html).toContain("Visa expiry date");
+    expect(html.match(/data-testid="operator-worker-work-rights-type"/g)).toHaveLength(1);
+    for (const text of [serialized, html]) {
+      expect(text).not.toContain("VZ2760E2E");
+      expect(text).not.toContain("Enc");
+      expect(text).not.toMatch(/v\d+:/);
+    }
+  });
+
   it("从未提交核验的 Worker：状态「未提交」，没有详情与标记，不报错", async () => {
     await seedWorkers(state.repo!);
 
@@ -822,6 +952,11 @@ describe("/operator/workers/:id loader：身份核验区块", () => {
 
     expect(data.identity.status).toBe("none");
     expect(data.identity.details).toBeNull();
+    expect(data.identity.workRights).toEqual({
+      type: null,
+      visaExpiresOn: null,
+      reviewedAt: null,
+    });
     expect(data.identity.hold).toBeNull();
   });
 
