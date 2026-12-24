@@ -23,7 +23,14 @@ import { createRoutesStub } from "react-router";
 
 import type { Route } from "./+types/operator.identity";
 import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
-import { MAX_IDENTITY_TEXT_LENGTH } from "../core/identity-review";
+import {
+  MAX_IDENTITY_TEXT_LENGTH,
+  MAX_VISA_NUMBER_LENGTH,
+} from "../core/identity-review";
+import type {
+  PassportCountry,
+  WorkRightsType,
+} from "../core/identity-verification";
 import {
   DEV_BANK_ACCOUNT_ENCRYPTION_KEYS,
   decryptSensitiveText,
@@ -83,9 +90,11 @@ function loaderArgs(
 function actionArgs(
   body: BodyInit | FormData,
   headers: Record<string, string> = {},
+  // POST 也有 .data 形式（#339）：门禁对两种 URL 都要挡。
+  url = PAGE_URL,
 ): Route.ActionArgs {
   return {
-    request: new Request("http://x/operator/identity", {
+    request: new Request(url, {
       method: "post",
       body: body as BodyInit,
       headers: { Origin: "http://x", ...headers },
@@ -105,6 +114,9 @@ function submission(
     documentType: "nz_driver_licence" | "passport";
     expiresOn: string;
     submittedAt: Date;
+    workRightsType: WorkRightsType;
+    passportCountry: PassportCountry;
+    workRightsProofRef: string;
   }> = {},
 ) {
   return {
@@ -114,6 +126,15 @@ function submission(
     expiresOn: overrides.expiresOn ?? "2030-01-01",
     idPhotoRef: randomUUID(),
     selfieRef: randomUUID(),
+    ...(overrides.workRightsType === undefined
+      ? {}
+      : { workRightsType: overrides.workRightsType }),
+    ...(overrides.passportCountry === undefined
+      ? {}
+      : { passportCountry: overrides.passportCountry }),
+    ...(overrides.workRightsProofRef === undefined
+      ? {}
+      : { workRightsProofRef: overrides.workRightsProofRef }),
     submittedAt: overrides.submittedAt ?? new Date("2026-12-20T05:00:00Z"),
   };
 }
@@ -144,6 +165,9 @@ async function seedPending(
     documentType: "nz_driver_licence" | "passport";
     expiresOn: string;
     submittedAt: Date;
+    workRightsType: WorkRightsType;
+    passportCountry: PassportCountry;
+    workRightsProofRef: string;
   }> = {},
 ) {
   await ensureWorker("worker-1");
@@ -339,6 +363,9 @@ describe("/operator/identity loader：队列内容", () => {
     submittedAt: string;
     idPhotoUrl: string;
     selfieUrl: string;
+    workRightsType: WorkRightsType | null;
+    passportCountry: PassportCountry | null;
+    workRightsProofUrl: string | null;
     resubmitted: boolean;
     lastRejectReason?: string;
   };
@@ -377,6 +404,9 @@ describe("/operator/identity loader：队列内容", () => {
       submittedAt: "20 Dec 2026, 6:00 pm",
       idPhotoUrl: `/photos/${first.idPhotoRef}`,
       selfieUrl: `/photos/${first.selfieRef}`,
+      workRightsType: null,
+      passportCountry: null,
+      workRightsProofUrl: null,
       resubmitted: false,
     });
     expect(rows[1]!.typeName).toBe("Passport");
@@ -415,6 +445,55 @@ describe("/operator/identity loader：队列内容", () => {
     const serialized = JSON.stringify(rows);
     expect(serialized).not.toContain("legalNameEnc");
     expect(serialized).not.toContain("idNumberEnc");
+  });
+
+  it("待审核行带 Worker 提交的工作权利类型、护照签发国与证明地址（#2754）", async () => {
+    const proofRef = randomUUID();
+    await seedPending({
+      documentType: "passport",
+      workRightsType: "open_work_visa",
+      passportCountry: "other",
+      workRightsProofRef: proofRef,
+    });
+
+    const rows = await loadAsOperator();
+
+    expect(rows[0]!.workRightsType).toBe("open_work_visa");
+    expect(rows[0]!.passportCountry).toBe("other");
+    expect(rows[0]!.workRightsProofUrl).toBe(`/photos/${proofRef}`);
+  });
+
+  it("带签证项密文的记录（通过后重新提交前）页面数据也不含签证号密文与明文（#2754）", async () => {
+    // worker-2 的记录先通过（开放工签、落了签证号密文），worker-1 的
+    // 待审核行里绝不能带上这条密文；顺带断言明文与密文前缀都不出现。
+    const { route, commitLogin } = await loadRoute();
+    await seedPending({ id: "idv-2", workerId: "worker-2" });
+    const operator = await loginOperator(commitLogin, "general");
+    await route.action(
+      actionArgs(
+        approveForm("idv-2", {
+          workRightsType: "open_work_visa",
+          visaExpiresOn: "2028-06-30",
+          visaNumber: "VIS888",
+        }),
+        { Cookie: operator },
+      ),
+    );
+    await seedPending({ id: "idv-3", submittedAt: new Date("2026-12-21T05:00:00Z") });
+
+    const data = (await route.loader(loaderArgs({ Cookie: operator }))) as {
+      rows: Row[];
+    };
+
+    const rows = data.rows;
+    expect(rows.map((row) => row.id)).toEqual(["idv-3"]);
+    const serialized = JSON.stringify(rows);
+    expect(serialized).not.toContain("visaNumberEnc");
+    expect(serialized).not.toContain("Enc");
+    expect(serialized).not.toContain("VIS888");
+    // 目标存在：worker-2 的记录确实落了密文（断言不是空过）。
+    const reviewed = await state.identityStore!.latestFor("worker-2");
+    expect(reviewed!.visaNumberEnc).toBeDefined();
   });
 
   it("驳回理由是单行控件（与 parseStrictText 单行规则一致，换行会被拒），maxLength 取 MAX_REJECTION_REASON_LENGTH", async () => {
@@ -770,10 +849,16 @@ describe("/operator/identity action：驳回", () => {
 const LEGAL_NAME = "Aroha Te Rangi";
 const ID_NUMBER = "DL123456";
 
-/** 通过表单：id + intent=approve + 有效期 / 姓名 / 证件号（默认合法）。 */
+/** 通过表单：id + intent=approve + 有效期 / 姓名 / 证件号（默认合法）+
+    工作权利类型（#2754：默认公民，不要求签证项；开放工签要传 visa 项）。 */
 function approveForm(
   id: string,
-  fields: Partial<Record<"expiresOn" | "legalName" | "idNumber", string>> = {},
+  fields: Partial<
+    Record<
+      "expiresOn" | "legalName" | "idNumber" | "workRightsType" | "visaExpiresOn" | "visaNumber",
+      string
+    >
+  > = {},
 ): FormData {
   const form = new FormData();
   form.set("id", id);
@@ -781,6 +866,13 @@ function approveForm(
   form.set("expiresOn", fields.expiresOn ?? "2031-05-06");
   form.set("legalName", fields.legalName ?? LEGAL_NAME);
   form.set("idNumber", fields.idNumber ?? ID_NUMBER);
+  if (fields.workRightsType !== undefined) {
+    form.set("workRightsType", fields.workRightsType);
+  } else {
+    form.set("workRightsType", "citizen");
+  }
+  if (fields.visaExpiresOn !== undefined) form.set("visaExpiresOn", fields.visaExpiresOn);
+  if (fields.visaNumber !== undefined) form.set("visaNumber", fields.visaNumber);
   return form;
 }
 
@@ -860,6 +952,201 @@ describe("/operator/identity action：通过", () => {
     },
   );
 
+  it("开放工签通过：确认类型与签证项落库，visaNumberEnc 能用 \"visaNumber\" 字段域解回原文，页面数据里没有明文（#2754）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedPending({
+      documentType: "passport",
+      workRightsType: "open_work_visa",
+      passportCountry: "other",
+    });
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const response = (await route.action(
+      actionArgs(
+        approveForm("idv-1", {
+          workRightsType: "open_work_visa",
+          visaExpiresOn: "2028-06-30",
+          visaNumber: "VIS888",
+        }),
+        { Cookie: cookie },
+      ),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const saved = await latestRecord();
+    expect(saved.status).toBe("verified");
+    expect(saved.workRightsType).toBe("open_work_visa");
+    expect(saved.visaExpiresOn).toBe("2028-06-30");
+    expect(saved.visaNumberEnc).toBeDefined();
+    expect(saved.visaNumberEnc).not.toContain("VIS888");
+    expect(decryptSensitiveText("visaNumber", "worker-1", saved.visaNumberEnc!)).toBe(
+      "VIS888",
+    );
+  });
+
+  it("Operator 可以改掉 Worker 提交的类型：提交居民签证、按公民通过，落库类型是公民且不带签证项（#2754）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedPending({ workRightsType: "resident_visa" });
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const response = (await route.action(
+      actionArgs(approveForm("idv-1", { workRightsType: "citizen" }), {
+        Cookie: cookie,
+      }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const saved = await latestRecord();
+    expect(saved.workRightsType).toBe("citizen");
+    expect(saved.visaExpiresOn).toBeUndefined();
+    expect(saved.visaNumberEnc).toBeUndefined();
+  });
+
+  it("开放工签缺签证到期日 / 号码：400 各自报错、回显类型与到期日但不回显签证号，记录仍是 pending（#2754）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const created = await seedPending({ workRightsType: "open_work_visa" });
+    const cookie = await loginOperator(commitLogin, "general");
+
+    for (const fields of [
+      { workRightsType: "open_work_visa" },
+      { workRightsType: "open_work_visa", visaExpiresOn: "2028-06-30" },
+      { workRightsType: "open_work_visa", visaNumber: "VIS888" },
+    ]) {
+      const result = (await route.action(
+        actionArgs(approveForm(created.id, fields), { Cookie: cookie }),
+      )) as { init: ResponseInit; data: unknown };
+
+      expect(result.init.status).toBe(400);
+      expect(result.data).toEqual({
+        id: created.id,
+        errors: {
+          ...("visaExpiresOn" in fields
+            ? {}
+            : { visaExpiresOn: "visaExpiresOnInvalid" }),
+          ...("visaNumber" in fields ? {} : { visaNumber: "visaNumberMissing" }),
+        },
+        expiresOn: "2031-05-06",
+        workRightsType: "open_work_visa",
+        visaExpiresOn: "visaExpiresOn" in fields ? "2028-06-30" : "",
+      });
+      expect(JSON.stringify(result.data)).not.toContain("VIS888");
+    }
+
+    expect((await latestRecord()).status).toBe("pending");
+    expect(await state.notifier!.listFor("worker-1", { limit: 50 })).toEqual([]);
+  });
+
+  it("签证到期日昨天 / 不存在的日期：400 visaExpiresOnInvalid 并回显；今天到期仍有效（#2754）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const created = await seedPending();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    // 伪装 now 是 2026-12-22T05:00Z，NZ 当地已是 12-22：昨天 12-21 拒，
+    // 当天 12-22 放行（签证到期当天仍有效），2026-02-30 不是真实日期。
+    // 放行的放最后：通过后记录离开队列，后面的迭代会撞 409。
+    for (const [visaExpiresOn, ok] of [
+      ["2026-12-21", false],
+      ["2026-02-30", false],
+      ["2026-12-22", true],
+    ] as const) {
+      const result: unknown = await route.action(
+        actionArgs(
+          approveForm(created.id, {
+            workRightsType: "open_work_visa",
+            visaExpiresOn,
+            visaNumber: "VIS888",
+          }),
+          { Cookie: cookie },
+        ),
+      );
+
+      if (ok) {
+        expect(result).toBeInstanceOf(Response);
+        expect((result as Response).status).toBe(302);
+      } else {
+        expect((result as { init: ResponseInit }).init.status).toBe(400);
+        expect((result as { data: unknown }).data).toEqual({
+          id: created.id,
+          errors: { visaExpiresOn: "visaExpiresOnInvalid" },
+          expiresOn: "2031-05-06",
+          workRightsType: "open_work_visa",
+          visaExpiresOn,
+        });
+      }
+    }
+
+    const saved = await latestRecord();
+    expect(saved.status).toBe("verified");
+    expect(saved.visaExpiresOn).toBe("2026-12-22");
+  });
+
+  it("签证号码非法（33 位 / 带 - / 控制字符）：400 visaNumberInvalid，无副作用（#2754）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const created = await seedPending();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    for (const visaNumber of [
+      "A".repeat(33),
+      "VIS-888",
+      "VIS\u0000888",
+      "VIS 888",
+    ]) {
+      const result = (await route.action(
+        actionArgs(
+          approveForm(created.id, {
+            workRightsType: "open_work_visa",
+            visaExpiresOn: "2028-06-30",
+            visaNumber,
+          }),
+          { Cookie: cookie },
+        ),
+      )) as { init: ResponseInit; data: unknown };
+
+      expect(result.init.status).toBe(400);
+      expect(result.data).toEqual({
+        id: created.id,
+        errors: { visaNumber: "visaNumberInvalid" },
+        expiresOn: "2031-05-06",
+        workRightsType: "open_work_visa",
+        visaExpiresOn: "2028-06-30",
+      });
+    }
+
+    expect((await latestRecord()).status).toBe("pending");
+    expect(await state.notifier!.listFor("worker-1", { limit: 50 })).toEqual([]);
+  });
+
+  it("类型缺失 / 非法：400 workRightsTypeInvalid，记录仍是 pending（#2754）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const created = await seedPending();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    for (const workRightsType of ["", "  citizen", "student_visa", "citizen; drop"]) {
+      const result = (await route.action(
+        actionArgs(
+          approveForm(created.id, {
+            workRightsType,
+            visaExpiresOn: "2028-06-30",
+            visaNumber: "VIS888",
+          }),
+          { Cookie: cookie },
+        ),
+      )) as { init: ResponseInit; data: unknown };
+
+      expect(result.init.status).toBe(400);
+      expect(result.data).toEqual({
+        id: created.id,
+        errors: { workRightsType: "workRightsTypeInvalid" },
+        expiresOn: "2031-05-06",
+        workRightsType,
+        visaExpiresOn: "2028-06-30",
+      });
+    }
+
+    expect((await latestRecord()).status).toBe("pending");
+    expect(await state.notifier!.listFor("worker-1", { limit: 50 })).toEqual([]);
+  });
+
   it("通过后 Worker 恰好收到一条 identityVerificationReviewed、verified: true 的通知，别的 Worker 收不到", async () => {
     const { route, commitLogin } = await loadRoute();
     const created = await seedPending();
@@ -898,6 +1185,8 @@ describe("/operator/identity action：通过", () => {
         idNumber: "idNumberMissing",
       },
       expiresOn: "",
+      workRightsType: "citizen",
+      visaExpiresOn: "",
     });
     const saved = await latestRecord();
     expect(saved.status).toBe("pending");
@@ -921,6 +1210,8 @@ describe("/operator/identity action：通过", () => {
         id: created.id,
         errors: { expiresOn: "expiresOnInvalid" },
         expiresOn,
+        workRightsType: "citizen",
+        visaExpiresOn: "",
       });
       expect(JSON.stringify(result.data)).not.toContain(LEGAL_NAME);
       expect(JSON.stringify(result.data)).not.toContain(ID_NUMBER);
@@ -950,6 +1241,8 @@ describe("/operator/identity action：通过", () => {
       id: created.id,
       errors: { legalName: "invalidCharacters", idNumber: "idNumberTooLong" },
       expiresOn: "2031-05-06",
+      workRightsType: "citizen",
+      visaExpiresOn: "",
     });
     expect((await latestRecord()).status).toBe("pending");
   });
@@ -990,6 +1283,36 @@ describe("/operator/identity action：通过", () => {
     expect(await state.notifier!.listFor("worker-1", { limit: 50 })).toEqual([]);
   });
 
+  it("Worker 带工作权利字段的通过 POST：页面与 .data 请求都 403，签证项不落库（#2754）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const created = await seedPending();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    for (const url of [PAGE_URL, DATA_URL]) {
+      const thrown = await catchThrown(() =>
+        route.action(
+          actionArgs(
+            approveForm(created.id, {
+              workRightsType: "open_work_visa",
+              visaExpiresOn: "2028-06-30",
+              visaNumber: "VIS888",
+            }),
+            { Cookie: cookie },
+            url,
+          ),
+        ),
+      );
+
+      expect((thrown as { init?: ResponseInit }).init?.status).toBe(403);
+    }
+
+    const saved = await latestRecord();
+    expect(saved.status).toBe("pending");
+    expect(saved.visaNumberEnc).toBeUndefined();
+    expect(saved.workRightsType).toBeUndefined();
+    expect(await state.notifier!.listFor("worker-1", { limit: 50 })).toEqual([]);
+  });
+
   it("Requester 登录 POST 通过：403，记录仍是 pending，无通知（#2648）", async () => {
     const { route, commitLogin } = await loadRoute();
     const created = await seedPending();
@@ -1009,6 +1332,39 @@ describe("/operator/identity action：通过", () => {
     expect(saved.status).toBe("pending");
     expect(saved.legalNameEnc).toBeUndefined();
     expect(await state.notifier!.listFor("worker-1", { limit: 50 })).toEqual([]);
+  });
+
+  it("Requester 带工作权利字段的通过 POST：页面与 .data 请求都 403（#2754）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const created = await seedPending();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    for (const url of [PAGE_URL, DATA_URL]) {
+      const thrown = await catchThrown(() =>
+        route.action(
+          actionArgs(
+            approveForm(created.id, {
+              workRightsType: "open_work_visa",
+              visaExpiresOn: "2028-06-30",
+              visaNumber: "VIS888",
+            }),
+            { Cookie: cookie },
+            url,
+          ),
+        ),
+      );
+
+      expect((thrown as { init?: ResponseInit }).init?.status).toBe(403);
+    }
+
+    const saved = await latestRecord();
+    expect(saved.status).toBe("pending");
+    expect(saved.visaNumberEnc).toBeUndefined();
   });
 
   it("未登录 POST 通过：302 到 /login?redirectTo=%2Foperator%2Fidentity，记录仍是 pending，无通知（#2648）", async () => {
@@ -1070,6 +1426,154 @@ describe("/operator/identity 页面：通过表单", () => {
     expect(markup.match(/<button\b[^>]*value="approve"[^>]*>/g)).toHaveLength(1);
     expect(markup.match(/<button\b[^>]*value="reject"[^>]*>/g)).toHaveLength(1);
     expect(markup.match(/>Passport</g)).toHaveLength(1);
+  });
+
+  /** 页面上唯一的 workRightsType <select> 整块。 */
+  function workRightsSelect(markup: string): string {
+    const selects = markup.match(
+      /<select\b[^>]*name="workRightsType"[^>]*>[\s\S]*?<\/select>/g,
+    );
+    expect(selects).toHaveLength(1);
+    return selects![0]!;
+  }
+
+  /** value=<value> 的 <option> 标签串（select 块内）。 */
+  function optionOf(select: string, value: string): string {
+    const escaped = value.replaceAll("-", "\\-");
+    const options = select.match(new RegExp(`<option\\b[^>]*value="${escaped}"[^>]*>`, "g"));
+    expect(options).toHaveLength(1);
+    return options![0]!;
+  }
+
+  it("工作权利类型 select：占位 + 三类选项，预填 Worker 提交的类型；dl 显示类型与护照签发国（#2754）", async () => {
+    await seedPending({
+      documentType: "passport",
+      workRightsType: "open_work_visa",
+      passportCountry: "other",
+    });
+    const { commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const markup = await renderPage(cookie);
+
+    const select = workRightsSelect(markup);
+    expect(optionOf(select, "open_work_visa")).toContain("selected");
+    for (const value of ["", "citizen", "resident_visa"]) {
+      expect(optionOf(select, value)).not.toContain("selected");
+    }
+    // dl 行（不是 select 的 option）：类型名与签发国各出现一次。
+    expect(
+      markup.match(/<dd\b[^>]*>Open work visa that allows self-employment<\/dd>/g),
+    ).toHaveLength(1);
+    expect(markup.match(/<dd\b[^>]*>Another country<\/dd>/g)).toHaveLength(1);
+  });
+
+  it("Worker 没提交类型：占位是选中项，dl 类型显示「未提交」、没有签发国行（#2754）", async () => {
+    await seedPending();
+    const { commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const markup = await renderPage(cookie);
+
+    expect(optionOf(workRightsSelect(markup), "")).toContain("selected");
+    expect(markup.match(/<dd\b[^>]*>Not submitted<\/dd>/g)).toHaveLength(1);
+    expect(markup).not.toContain("Passport issuing country");
+  });
+
+  it("签证到期日与号码控件：到期日是 date、不预填；号码 maxLength 取 MAX_VISA_NUMBER_LENGTH、不预填（#2754）", async () => {
+    await seedPending({ workRightsType: "open_work_visa" });
+    const { commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const markup = await renderPage(cookie);
+
+    const visaExpiresOn = singleInput(markup, "visaExpiresOn");
+    expect(visaExpiresOn).toContain('type="date"');
+    expect(visaExpiresOn).toContain('value=""');
+    const visaNumber = singleInput(markup, "visaNumber");
+    expect(visaNumber).toContain(`maxLength="${MAX_VISA_NUMBER_LENGTH}"`);
+    // 签证号不预填：React 不渲染 value 属性（没传 defaultValue）。
+    expect(visaNumber).not.toContain("value=");
+  });
+
+  it("工作权利字段的 400 actionData：类型与到期日回显、签证号不回显，错误文案按字段出现（#2754）", async () => {
+    await seedPending({ workRightsType: "open_work_visa" });
+    const { commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const markup = await renderPage(cookie, {
+      id: "idv-1",
+      errors: {
+        visaExpiresOn: "visaExpiresOnInvalid",
+        visaNumber: "visaNumberMissing",
+      },
+      workRightsType: "open_work_visa",
+      visaExpiresOn: "2026-02-30",
+    });
+
+    const visaExpiresOn = singleInput(markup, "visaExpiresOn");
+    expect(visaExpiresOn).toContain('value="2026-02-30"');
+    expect(visaExpiresOn).toContain('aria-invalid="true"');
+    const visaNumber = singleInput(markup, "visaNumber");
+    expect(visaNumber).toContain('aria-invalid="true"');
+    // 签证号不回显：连空 value 属性都没有（没传 defaultValue）。
+    expect(visaNumber).not.toContain("value=");
+    // 回显的是 Worker 提交的类型（open_work_visa 是选中项）；错误文案各出现一次。
+    expect(optionOf(workRightsSelect(markup), "open_work_visa")).toContain("selected");
+    for (const text of [
+      "Enter a valid visa expiry date, today or later.",
+      "Enter the visa number.",
+    ]) {
+      expect(markup.split(text)).toHaveLength(2);
+    }
+    expect(markup).not.toContain("The visa number must be 1–32 letters or digits.");
+  });
+
+  it("工作权利证明：有 ref 时第三张图外包原图链接；没 ref 时「未提交」占位、不放链接（#2754）", async () => {
+    const proofRef = randomUUID();
+    await seedPending({
+      documentType: "passport",
+      workRightsType: "citizen",
+      workRightsProofRef: proofRef,
+    });
+    const { commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const withProof = await renderPage(cookie);
+
+    // 链接包住第三张图（照证件照 / 自拍的断言写法）。
+    const src = `/photos/${proofRef}`;
+    const anchorStart = withProof.indexOf(`<a href="${src}"`);
+    const imgStart = withProof.indexOf(`<img src="${src}"`);
+    const anchorEnd = withProof.indexOf("</a>", imgStart);
+    expect(anchorStart).toBeGreaterThanOrEqual(0);
+    expect(imgStart).toBeGreaterThan(anchorStart);
+    expect(anchorEnd).toBeGreaterThan(imgStart);
+    expect(withProof.slice(anchorStart, imgStart)).toContain('target="_blank"');
+    // 页面上恰好三张 /photos 图。
+    expect(
+      (withProof.match(/<img\b[^>]*>/g) ?? []).filter((img) =>
+        img.includes('src="/photos/'),
+      ),
+    ).toHaveLength(3);
+
+    // 没交证明（存量 / 免交）：同尺寸占位块，没有第三张图。
+    await seedPending({
+      id: "idv-2",
+      workerId: "worker-2",
+      submittedAt: new Date("2026-12-21T05:00:00Z"),
+    });
+    const withoutProof = await renderPage(cookie);
+    const cards = withoutProof.split('<div class="bg-card ');
+    const freshCard = cards.filter((card) => card.includes('name="id" value="idv-2"'));
+    expect(freshCard).toHaveLength(1);
+    expect(freshCard[0]).toContain("Not submitted");
+    // 这张卡里只有证件照与自拍两张 /photos 图，没有证明图。
+    expect(
+      (freshCard[0]!.match(/<img\b[^>]*>/g) ?? []).filter((img) =>
+        img.includes('src="/photos/'),
+      ),
+    ).toHaveLength(2);
   });
 
   it("400 的 actionData：三个字段旁各出现对应错误文案，有效期回显 Operator 填的值", async () => {
