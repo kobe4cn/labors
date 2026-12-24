@@ -410,7 +410,8 @@ for (const device of DEVICES) {
           ),
         );
 
-        // 地图视图截图（地图已停稳）。
+        // 地图视图截图（截前等地图停稳）。
+        await waitForMapIdle(frame);
         const mapName = `2633-after-${device.key}-${lang}-map.png`;
         await shot(testInfo, mapName, page, device.viewport, device.dpr);
 
@@ -447,7 +448,9 @@ for (const device of DEVICES) {
           await expect(icon).toHaveAttribute("aria-hidden", "true");
         }
 
-        // 弹出卡片截图（弹出框按画布高度限高、autoPan 停稳后截）。
+        // 弹出卡片截图：弹出框按画布高度限高（fitPopupToCanvas），autoPan
+        // 还会平移地图，先等地图停稳再截，不截到半截动画（不用固定延时）。
+        await waitForMapIdle(frame);
         const popupName = `2633-after-${device.key}-${lang}-popup.png`;
         await shot(testInfo, popupName, page, device.viewport, device.dpr);
       } finally {
