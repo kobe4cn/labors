@@ -58,7 +58,8 @@ import { preconditionOf, recipientsFor } from "./shared";
  * 暂停期与低分、#961 的 Job 价格已变（期望价格与当前价不一致）、
  * #1049 的 Priority Window 内 Tier 不够（由命令层判定抛出）、
  * #747 的 Worker 被 Ban（#1960）、身份核验未通过（#2519，由命令层判定
- * 抛出，ADR 0021）、#2659 的本 Job 已判 No-show。
+ * 抛出，ADR 0021）、#2757 的签证到期早于 Time Window 结束（由命令层
+ * 判定抛出，ADR 0023）、#2659 的本 Job 已判 No-show。
  */
 export type GrabRejectedCode =
   | "timeWindowOverlap"
@@ -70,6 +71,7 @@ export type GrabRejectedCode =
   | "openPhase"
   | "banned"
   | "identityUnverified"
+  | "visaExpiresBeforeJob"
   | "noShowOnThisJob";
 
 const GRAB_REJECT_MESSAGES: Record<GrabRejectedCode, string> = {
@@ -90,6 +92,8 @@ const GRAB_REJECT_MESSAGES: Record<GrabRejectedCode, string> = {
   banned: "worker is banned from grabbing new jobs",
   identityUnverified:
     "worker has no current verified identity",
+  visaExpiresBeforeJob:
+    "worker's visa expires before the job's time window ends",
   noShowOnThisJob:
     "worker was marked a No-show on this job and cannot grab it again",
 };

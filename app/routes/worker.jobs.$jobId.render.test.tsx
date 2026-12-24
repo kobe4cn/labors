@@ -60,6 +60,9 @@ const DETAIL = {
   // 事先评估的唯一原因（#746）：loader 总会下发，无原因两个都是 null。
   grabBlocker: null as GrabRejectedCode | null,
   missing: null as string[] | null,
+  // 签证到期日（#2757）：primary 是 visaExpiresBeforeJob 时非 null，其余
+  // 原因和无原因都是 null。
+  visaExpiresOn: null as string | null,
   // Requester 的 Bad-faith Flag（#439）：loader 总会下发，未标记是 false。
   requesterFlagged: false,
   // Job 发布照片（#2268）：loader 总会下发，不可见 / 没有照片是空数组。
@@ -961,6 +964,67 @@ describe("/worker/jobs/:jobId 渲染：身份核验未通过（identityUnverifie
       expect(html).not.toContain("<form");
     },
   );
+});
+
+describe("/worker/jobs/:jobId 渲染：签证到期早于 Time Window 结束（visaExpiresBeforeJob，#2757）", () => {
+  // 文案里 {date} 由页面按语言格式化（formatDayKey）填入；renderToStaticMarkup
+  // 会把撇号转义成 &#x27;（照 identityUnverified 用例的写法）。
+  const CASES: {
+    lang: Lang;
+    visaExpiresOn: string;
+    message: string;
+  }[] = [
+    {
+      lang: "en",
+      visaExpiresOn: "2027-01-11",
+      message:
+        "Your visa expires on 11 Jan 2027, before this job&#x27;s time window ends.",
+    },
+    {
+      lang: "zh-CN",
+      visaExpiresOn: "2027-01-11",
+      message: "你的签证将于 2027年1月11日 到期，早于这张单时间窗口的结束日。",
+    },
+  ];
+
+  it.each(CASES)(
+    "$lang：loader 事先评估 → 按钮禁用、无 form、提示框文案含格式化的到期日",
+    ({ lang, visaExpiresOn, message }) => {
+      const html = renderDetail(
+        { ...DETAIL, grabBlocker: "visaExpiresBeforeJob", visaExpiresOn },
+        lang,
+      );
+
+      // 提示框按元素断言：role="alert" 恰一条，其内 <p> 就是完整文案
+      //（占位符替换与日期格式化都在里面，漏渲染会变红）。
+      const alert = alertBlock(html);
+      expect(alert.match(/<p\b[^>]*>([^<]*)<\/p>/)?.[1]).toBe(message);
+      // 到期日确实进了文案（而不是整句回落到别的码的通用文案）。
+      expect(alert).toContain(
+        lang === "en" ? "11 Jan 2027" : "2027年1月11日",
+      );
+      expect(alert).not.toContain("{date}");
+      expect(disabledButtons(html)).toHaveLength(1);
+      expect(html).not.toContain("<form");
+    },
+  );
+
+  it("en：action 409（竞态）不带日期，提示框回退用 loader 下发的到期日，按钮仍可点", () => {
+    const html = renderDetail(
+      { ...DETAIL, visaExpiresOn: "2027-01-11" },
+      "en",
+      { grabRejected: "visaExpiresBeforeJob" },
+    );
+
+    const alert = alertBlock(html);
+    expect(
+      alert.match(/<p\b[^>]*>([^<]*)<\/p>/)?.[1],
+    ).toBe(
+      "Your visa expires on 11 Jan 2027, before this job&#x27;s time window ends.",
+    );
+    expect(html.match(/<form[^>]*method="post"/g)).toHaveLength(1);
+    expect(html).not.toMatch(/<button[^>]*disabled/);
+  });
 });
 
 describe("/worker/jobs/:jobId 渲染（zh-CN）", () => {

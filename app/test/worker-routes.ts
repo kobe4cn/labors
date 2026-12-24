@@ -29,7 +29,11 @@ import {
   ID_NUMBER_ENC,
   LEGAL_NAME_ENC,
 } from "../core/identity-verification-contract";
-import { IDENTITY_VALID_UNTIL, seedIdentityRecord } from "./identity-fixtures";
+import {
+  IDENTITY_VALID_UNTIL,
+  seedIdentityRecord,
+  type SeedWorkRights,
+} from "./identity-fixtures";
 import { EQUIPMENT_IDS } from "../core/equipment";
 import {
   createOrganizations,
@@ -361,6 +365,9 @@ export async function saveWorkerBankAccountFixture(
 export async function seedVerifiedIdentity(
   workerId: string,
   expiresOn: string = IDENTITY_VALID_UNTIL,
+  // 工作权利类型（#2757）：缺省公民；开放工签传 { type: "open_work_visa",
+  // visaExpiresOn }（到期日由 Operator 审核录入）。
+  workRights: SeedWorkRights = { type: "citizen" },
 ): Promise<void> {
   workerRouteState.identityStore ??= new InMemoryIdentityVerificationStore();
   await seedIdentityRecord(
@@ -368,6 +375,7 @@ export async function seedVerifiedIdentity(
     workerId,
     "verified",
     expiresOn,
+    workRights,
   );
 }
 

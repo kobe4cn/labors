@@ -164,6 +164,10 @@ export default {
   // ── Grab 被拒（#2519） ──
   "identity.grab.rejected":
     "Verify your identity before you grab jobs.",
+  // 签证到期早于 Time Window 结束（#2757，ADR 0023）：{date} 是签证
+  // 到期日，页面按界面语言格式化（fillTemplate）。
+  "identity.grab.visaExpiresBeforeJob":
+    "Your visa expires on {date}, before this job's time window ends.",
   "identity.grab.link": "Go to identity verification",
   // ── 抢单列表横幅与「我的」页入口（#2520） ──
   "identity.banner.none":

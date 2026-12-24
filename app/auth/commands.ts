@@ -201,6 +201,7 @@ import type { ActiveBan, WorkerBanEvent } from "../core/worker-ban-state";
 // 命令层（grabBlockerFor / grab）负责把原因收集全后交给它取一个。
 import { primaryGrabBlocker } from "../core/grab-eligibility";
 import type { IdentityVerificationStore } from "../core/identity-verification";
+import { visaCoversJob } from "../core/work-rights";
 import { localDayKey } from "../i18n/datetime";
 import type { Organizations } from "../core/organization";
 import {
@@ -438,11 +439,14 @@ export interface Commands {
    * #1049）由命令层并入同一张优先级表：其余原因优先级都更高，waiting
    * 的 Worker 缺 Credential 时显示的是 Credential 而不是「X 分钟后开放」。
    * 只读评估，不产生任何写入、不发通知；每次请求现算，不缓存（多实例
-   * 约束）。
+   * 约束）。primary 是 visaExpiresBeforeJob（#2757，ADR 0023）时带
+   * visaExpiresOn（签证到期日，页面显示原因文案用），其余码不带。
    */
   grabBlockerFor(
     jobId: string,
-  ): Promise<{ code: GrabRejectedCode; missing?: string[] } | undefined>;
+  ): Promise<
+    { code: GrabRejectedCode; missing?: string[]; visaExpiresOn?: string } | undefined
+  >;
   /** Worker 到场 Check-in（附 Before Photo）。 */
   checkIn(assignmentId: string, input: CheckInInput): Promise<Assignment>;
   /** Worker 提交 Completion Evidence。 */
@@ -1188,20 +1192,32 @@ export function commandsFor(
   chat?: Chat,
   identity?: IdentityVerificationStore,
 ): Commands {
-  // 身份核验 + 工作权利门槛（#2519、#2756，ADR 0021 / 0023）：只拦新的
-  // 手动 Grab，已持有的 Assignment 的后续命令不碰。currentWorkRights 的
-  // 口径已含身份核验（未提交、待审核、已驳回、证件或签证已过期都不在
-  // 返回值里）。「今天」按新西兰日期，有效期当天仍算通过；Marketplace
-  // 不暴露 clock，只能用当前时刻（同 worker.identity.tsx）。
-  async function identityVerified(): Promise<boolean> {
+  // 身份核验 + 工作权利门槛（#2519、#2756、#2757，ADR 0021 / 0023）：
+  // 只拦新的手动 Grab，已持有的 Assignment 的后续命令不碰。grab 与
+  // grabBlockerFor 各调本函数一次、共用同一回 currentWorkRights 查询
+  //（不另查库）：identity 未接入返回 notConnected（视为通过，两个码都
+  // 不压）；没有当前有效记录返回 unverified（压 identityUnverified，
+  // 工作权利无从谈起）；有记录返回 visaExpiresOn（再判签证是否覆盖
+  // Job 的 Time Window）。currentWorkRights 的口径已含身份核验与签证
+  // 有效期（未提交、待审核、已驳回、证件或签证已过期都不在返回值里）。
+  // 「今天」按新西兰日期，有效期当天仍算通过；Marketplace 不暴露
+  // clock，只能用当前时刻（同 worker.identity.tsx）。
+  async function workRightsForGrab(): Promise<
+    | { kind: "notConnected" }
+    | { kind: "unverified" }
+    | { kind: "verified"; visaExpiresOn: string | null }
+  > {
     if (identity === undefined) {
-      return true;
+      return { kind: "notConnected" };
     }
     const workRights = await identity.currentWorkRights(
       [user.id],
       localDayKey(new Date()),
     );
-    return workRights.has(user.id);
+    const record = workRights.get(user.id);
+    return record === undefined
+      ? { kind: "unverified" }
+      : { kind: "verified", visaExpiresOn: record.visaExpiresOn };
   }
 
   function denyIfNot(...roles: UserRole[]): void {
@@ -1824,8 +1840,15 @@ export function commandsFor(
       const blockers = await marketplace.grabBlockersFor(user.id, jobId, {
         tierMemo,
       });
-      if (!(await identityVerified())) {
+      const workRights = await workRightsForGrab();
+      if (workRights.kind === "unverified") {
         blockers.codes.push("identityUnverified");
+      }
+      if (
+        workRights.kind === "verified" &&
+        !visaCoversJob(workRights.visaExpiresOn, job.timeWindow.end)
+      ) {
+        blockers.codes.push("visaExpiresBeforeJob");
       }
       if (access.kind === "waiting") {
         // #1049：Priority Window 内 Tier 不够（waiting）的 Worker 看得到
@@ -1863,21 +1886,37 @@ export function commandsFor(
         tierMemo,
       });
       const codes = [...blockers.codes];
-      if (!(await identityVerified())) {
+      const workRights = await workRightsForGrab();
+      if (workRights.kind === "unverified") {
         codes.push("identityUnverified");
+      }
+      // 签证到期早于 Time Window 结束（#2757，ADR 0023）：压码之外把
+      // 到期日留在局部，primary 命中它时随原因一起下发（页面显示文案
+      // 用）。
+      let rejectedVisaExpiresOn: string | null = null;
+      if (
+        workRights.kind === "verified" &&
+        !visaCoversJob(workRights.visaExpiresOn, job.timeWindow.end)
+      ) {
+        codes.push("visaExpiresBeforeJob");
+        rejectedVisaExpiresOn = workRights.visaExpiresOn;
       }
       if (access.kind === "waiting") {
         codes.push("openPhase");
       }
       const primary = primaryGrabBlocker(codes);
       // missing 只属于 credentialMissing（#1971）：primary 是它时才带
-      //（Ban 在表里排第一，其余码不带 missing）。
+      //（Ban 在表里排第一，其余码不带 missing）。visaExpiresOn 只属于
+      // visaExpiresBeforeJob（#2757），同理。
       return primary === undefined
         ? undefined
         : {
             code: primary,
             ...(primary === "credentialMissing" && blockers.missing !== undefined
               ? { missing: blockers.missing }
+              : {}),
+            ...(primary === "visaExpiresBeforeJob" && rejectedVisaExpiresOn !== null
+              ? { visaExpiresOn: rejectedVisaExpiresOn }
               : {}),
           };
     },

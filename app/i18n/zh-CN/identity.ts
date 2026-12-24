@@ -131,6 +131,10 @@ export default {
   "identity.review.error.notPending": "这份提交已经审核过了，请刷新查看最新状态。",
   // ── 抢单被拒（#2519） ──
   "identity.grab.rejected": "抢单前请先完成身份核验。",
+  // 签证到期早于 Time Window 结束（#2757，ADR 0023）：{date} 是签证
+  // 到期日，页面按界面语言格式化（fillTemplate）。
+  "identity.grab.visaExpiresBeforeJob":
+    "你的签证将于 {date} 到期，早于这张单时间窗口的结束日。",
   "identity.grab.link": "去身份核验",
   // ── 抢单列表横幅与「我的」页入口（#2520） ──
   "identity.banner.none": "完成身份核验后即可抢单。",
