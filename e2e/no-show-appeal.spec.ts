@@ -55,6 +55,17 @@ async function takeShot(
   alsoVisible: Locator[],
 ): Promise<void> {
   const file = testInfo.outputPath(name);
+  // 先把最上面的 alsoVisible（h1 状态签）滚到可视区顶端，再确认 focus 也在
+  // 视口里。只用 focus.scrollIntoViewIfNeeded() 会把卡标题滚到视口中间，
+  // 状态签与卡标题之间那几张卡（Time Window 一行是否折行随当前时刻变化）
+  // 稍高一点状态签就被挤出视口，截图测试随时段时过时挂（main CI 曾因此挂）。
+  if (alsoVisible.length > 0) {
+    // 页面滚动在内层容器里（window.scrollY 恒为 0），用 scrollIntoView
+    // 让浏览器滚动最近的可滚动祖先；顶栏在容器之外，不会遮住状态签。
+    await alsoVisible[0].evaluate((el) =>
+      el.scrollIntoView({ block: "start", inline: "nearest" }),
+    );
+  }
   await focus.scrollIntoViewIfNeeded();
   for (const locator of [focus, ...alsoVisible]) {
     await expect(locator).toBeInViewport();
