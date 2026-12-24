@@ -568,6 +568,40 @@ test("误判裁定场景：Operator 裁定误判成立后 Worker 的 Reliability
     await expect(jobPriceRow).toContainText(nzd(12000));
     await expect(serviceFeeRow).toContainText(nzd(630));
     expect(await jobEntries()).toEqual(entriesBeforeRuling);
+
+    // 8. Requester 详情页撤销卡（#2734）：Job 已取消，状态签照旧是
+    //    「Cancelled」（#2734 的 sandcastle:decided 选 A）；No-show 卡
+    //    换成撤销卡——标记、裁定时间与时间线（No-show → Appeal
+    //    upheld），没有取消 / 重新放出按钮，也没有「等待运营裁决」。
+    await expect(statusBadge(requesterPage)).toHaveText("Cancelled");
+    const requesterNoShowCard = requesterPage
+      .getByRole("heading", {
+        name: "Worker marked as No-show",
+        exact: true,
+      })
+      .locator("..");
+    await expect(requesterNoShowCard).toHaveCount(1);
+    await expect(
+      requesterNoShowCard.getByText("No-show overturned (appeal upheld)", {
+        exact: true,
+      }),
+    ).toBeVisible();
+    await expect(
+      requesterNoShowCard.getByText("Overturned at", { exact: true }),
+    ).toBeVisible();
+    const requesterTimelineNodes = requesterNoShowCard
+      .getByRole("listitem")
+      .locator("p:first-of-type");
+    await expect(requesterTimelineNodes).toHaveText([
+      "No-show",
+      "Appeal upheld",
+    ]);
+    await expect(requesterNoShowCard.getByRole("button")).toHaveCount(0);
+    await expect(
+      requesterPage.getByText("Waiting for the Operator's decision", {
+        exact: true,
+      }),
+    ).toHaveCount(0);
   } finally {
     await requesterContext.close();
     await workerContext.close();
