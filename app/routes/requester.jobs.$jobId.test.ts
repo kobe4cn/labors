@@ -5386,6 +5386,136 @@ async function noShowJudgedJob() {
   return { requesterJobDetail, commitLogin, marketplace, job, grabbed, cookie };
 }
 
+// #2734：No-show 误判申诉成立后，Requester 详情页下发裁定时间与时间线
+//（No-show 节点 + 申诉成立节点），完整 No-show 卡置 null、不再查重新
+// 放出；dispute 为 null（requesterDisputeView 对 noShow 行返回 none），
+// 页面不出现「等待运营裁决」。裁定维持时照旧。裁定走 Core 的
+// openNoShowAppeal / resolveNoShowAppeal（与 Operator 页同一命令），
+// 写法照 Worker 页 #2729 的 loaderAfterResolve。
+describe("/requester/jobs/:jobId：No-show 误判成立（#2734）", () => {
+  const T_RESOLVED = new Date("2027-01-12T22:00:00Z"); // 13 Jan 2027, 11:00 am NZDT
+
+  /** 判定后由 Worker 发起申诉、Operator 裁定（verdict）。 */
+  async function judgedWithVerdict(
+    verdict: "noShowOverturned" | "noShowUpheld",
+  ) {
+    const { requesterJobDetail, marketplace, job, grabbed, cookie } =
+      await noShowJudgedJob();
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    await getServerDisputes().openNoShowAppeal("worker-1", grabbed.id, {
+      text: "I was there, check-in kept failing.",
+      lang: "en",
+    });
+    // 裁定走 raw store（与 Worker 页 #2729 同写法）：显式 at，裁定时刻
+    // 不依赖时钟；getServerDisputes 与 disputeStore 是同一个单例。
+    await workerRouteState.disputeStore!.resolveNoShowAppeal(grabbed.id, {
+      verdict,
+      operatorId: "operator-1",
+      at: T_RESOLVED,
+    });
+    return { requesterJobDetail, marketplace, job, grabbed, cookie };
+  }
+
+  it("误判成立、Job 仍 grabbed：下发裁定时间与两个时间线节点，完整卡置 null，不查重新放出，dispute 为 null、canRate 为 false", async () => {
+    const { requesterJobDetail, job, cookie } =
+      await judgedWithVerdict("noShowOverturned");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      noShow: { noShowAtText: string } | null;
+      noShowOverturnedAtText: string | null;
+      noShowTimeline:
+        | { label: string; state: string; time?: string }[]
+        | null;
+      noShowCancelledAtText: string | null;
+      noShowReopenedAtText: string | null;
+      canReopen: boolean;
+      reopen: unknown;
+      dispute: { kind: string } | null;
+      canRate: boolean;
+      workerAvatarSrc: string | null;
+    };
+
+    // 裁定时间与两个时间线节点（判定时刻来自 noShowJudgedJob 的时钟
+    // 2027-01-11T20:30Z = 12 Jan 2027, 9:30 am NZDT；T_RESOLVED 格式
+    // 与 Worker 页 #2729 同串）。
+    expect(data.noShowOverturnedAtText).toBe("13 Jan 2027, 11:00 am");
+    expect(data.noShowTimeline).toEqual([
+      { label: "No-show", state: "failed", time: "12 Jan 2027, 9:30 am" },
+      { label: "Appeal upheld", state: "done", time: "13 Jan 2027, 11:00 am" },
+    ]);
+    // 完整卡数据置 null：时限、退款金额与按钮都不再下发。
+    expect(data.noShow).toBeNull();
+    expect(data.noShowCancelledAtText).toBeNull();
+    expect(data.noShowReopenedAtText).toBeNull();
+    // 判定单的门槛本来正好满足（noShowJudgedJob 停在判定时刻）——为
+    // false 证明 loader 跳过了 canReopenAfterNoShow / reopenOptions 查询。
+    expect(data.canReopen).toBe(false);
+    expect(data.reopen).toBeNull();
+    // 不因 resolvedAt 被当作资金类结案：dispute 为 null（不渲染「等待
+    // 运营裁决」）、评分与自拍窗口照旧关闭（withdrawn 不受 resolvedAt
+    // 影响，回归断言）。
+    expect(data.dispute).toBeNull();
+    expect(data.canRate).toBe(false);
+    expect(data.workerAvatarSrc).toBeNull();
+  });
+
+  it("裁定维持、Job 仍 grabbed：没有撤销标记与时间线，完整卡照旧下发，dispute 为 null", async () => {
+    const { requesterJobDetail, job, cookie } =
+      await judgedWithVerdict("noShowUpheld");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      noShow: { noShowAtText: string } | null;
+      noShowOverturnedAtText: string | null;
+      noShowTimeline: { label: string }[] | null;
+      dispute: { kind: string } | null;
+      canRate: boolean;
+    };
+
+    expect(data.noShowOverturnedAtText).toBeNull();
+    expect(data.noShowTimeline).toBeNull();
+    // 完整卡照旧：时限、退款金额和按钮都下发。
+    expect(data.noShow).not.toBeNull();
+    expect(data.noShow?.noShowAtText).toBe("12 Jan 2027, 9:30 am");
+    // 维持裁定同样不进资金类视图（noShow 行整体不进，#2734）。
+    expect(data.dispute).toBeNull();
+    expect(data.canRate).toBe(false);
+  });
+
+  it("误判成立、Job 已取消：照样下发撤销标记与时间线，已取消说明不再下发，dispute 为 null", async () => {
+    const { requesterJobDetail, marketplace, job, cookie } =
+      await judgedWithVerdict("noShowOverturned");
+    // 现实时序：自动取消在判定后 2 小时（窗口结束更早，取 22:00Z），
+    // 申诉在其后的 7 天窗口内裁定。时钟还在判定时刻，先取消再裁定。
+    await marketplace.cancelJob("requester-1", job.id);
+    const cancelled = await workerRouteState.repo!.getJob(job.id);
+    expect(cancelled?.status).toBe("cancelled");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      status: string;
+      noShow: { noShowAtText: string } | null;
+      noShowOverturnedAtText: string | null;
+      noShowTimeline: { label: string }[] | null;
+      noShowCancelledAtText: string | null;
+      dispute: { kind: string } | null;
+    };
+
+    // Job 已取消：状态签照旧显示 Job 状态（decided 选 A），但卡片仍是
+    // 撤销卡——裁定时间与时间线照常下发，已取消说明不再出现。
+    expect(data.status).toBe("cancelled");
+    expect(data.noShowOverturnedAtText).toBe("13 Jan 2027, 11:00 am");
+    expect(data.noShowTimeline).not.toBeNull();
+    expect(data.noShow).toBeNull();
+    expect(data.noShowCancelledAtText).toBeNull();
+    expect(data.dispute).toBeNull();
+  });
+});
+
 describe("/requester/jobs/:jobId：No-show 后取消（#2602）", () => {
   it("已判 No-show 的 grabbed 单：loader 下发 canCancel true、cancelNoShow true，金额为 SECURED / FEE 净额两笔", async () => {
     const { requesterJobDetail, job, cookie } = await noShowJudgedJob();

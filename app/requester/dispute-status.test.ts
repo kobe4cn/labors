@@ -13,7 +13,10 @@ const AT = new Date("2027-01-10T08:00:00.000Z");
 /** 最小可用的 Assignment：只填本函数读的字段，其余按需覆盖。 */
 function assignment(
   overrides: Partial<
-    Pick<Assignment, "status" | "disputedAt" | "requesterId" | "jobId">
+    Pick<
+      Assignment,
+      "status" | "disputedAt" | "requesterId" | "jobId" | "noShowAt"
+    >
   > &
     Pick<Assignment, "status">,
 ): Assignment {
@@ -34,7 +37,12 @@ function record(
   overrides: Partial<
     Pick<
       DisputeRecord,
-      "resolvedAt" | "verdictKind" | "workerBps" | "reworkOrderedAt"
+      | "resolvedAt"
+      | "verdictKind"
+      | "workerBps"
+      | "reworkOrderedAt"
+      | "kind"
+      | "noShowVerdict"
     >
   >,
 ): DisputeRecord {
@@ -176,6 +184,59 @@ describe("requesterDisputeView：判定顺序", () => {
     );
 
     expect(view).toEqual({ kind: "awaitingOperator" });
+  });
+});
+
+// No-show 行不进资金类视图（#2734）：裁定写 resolvedAt（#2559 一步写
+// 完），但 noShow 行读回时 verdictKind 是空的（noShowVerdict 才有值），
+// 不按 kind 分流的话成立 / 维持都会掉进 awaitingOperator，页面渲染出
+// 普通 Dispute 的「等待运营裁决」卡。No-show 不动钱，页面状态由
+// No-show 卡片表达。
+describe("requesterDisputeView：No-show 行（#2734）", () => {
+  /** 已判 No-show 的当前 Assignment：withdrawn + noShowAt。 */
+  function noShowAssignment(): Assignment {
+    return assignment({
+      status: "withdrawn",
+      noShowAt: AT,
+    });
+  }
+
+  it("误判成立（kind noShow、noShowVerdict noShowOverturned、resolvedAt 有值、无 verdictKind）→ none，不显示「等待运营裁决」", () => {
+    const view = requesterDisputeView(
+      noShowAssignment(),
+      record({
+        kind: "noShow",
+        noShowVerdict: "noShowOverturned",
+        resolvedAt: AT,
+      }),
+      [],
+    );
+
+    expect(view).toEqual({ kind: "none" });
+  });
+
+  it("裁定维持（noShowUpheld、resolvedAt 有值）→ none", () => {
+    const view = requesterDisputeView(
+      noShowAssignment(),
+      record({
+        kind: "noShow",
+        noShowVerdict: "noShowUpheld",
+        resolvedAt: AT,
+      }),
+      [],
+    );
+
+    expect(view).toEqual({ kind: "none" });
+  });
+
+  it("已申诉未裁定（无 noShowVerdict、无 resolvedAt）→ none", () => {
+    const view = requesterDisputeView(
+      noShowAssignment(),
+      record({ kind: "noShow" }),
+      [],
+    );
+
+    expect(view).toEqual({ kind: "none" });
   });
 });
 

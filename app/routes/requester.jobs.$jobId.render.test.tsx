@@ -10,6 +10,7 @@ import RequesterLayout from "./requester";
 import RequesterJobDetailPage from "./requester.jobs.$jobId";
 import type { Lang } from "../i18n";
 import type { BadgeStatus } from "../ui/status-badge";
+import type { TimelineItem } from "../ui/timeline";
 import type { WarrantyClaimStatus } from "../core/warranty-claim";
 import {
   buttonTagsByName,
@@ -103,6 +104,11 @@ const DETAIL_BASE = {
   // 是带 noShowAt 的 withdrawn 记录）时下发判定时间，卡片退化为精简
   // 说明卡——只有标题与判定时间一行，没有时限、退款和任何按钮。
   noShowReopenedAtText: null as string | null,
+  // #2734 loader 新增：No-show 误判申诉成立时下发裁定时间与时间线
+  //（No-show 节点 + 申诉成立节点，标签与时间都是拼好的串），卡片整体
+  // 换成撤销卡；null 时照旧。
+  noShowOverturnedAtText: null as string | null,
+  noShowTimeline: null as TimelineItem[] | null,
   cancelCheckedIn: false,
   cancelCallOutFeeCents: null as number | null,
   cancelRefundCents: null as number | null,
@@ -5027,6 +5033,188 @@ describe("/requester/jobs/:jobId 渲染：重新放出后的精简说明卡与�
     expect(html.match(/name="intent" value="markWorker"/g)).toHaveLength(2);
     expect(linkHrefsByName(html, "聊天")).toEqual(["/assignments/a-2/chat"]);
     expect(linkHrefsByName(html, "查看聊天记录")).toEqual([]);
+  });
+});
+
+// #2734：No-show 误判申诉成立后，状态签与卡片标记换成「No-show 已撤销
+//（申诉成立）」，卡片只剩标题、标记、裁定时间一行与时间线（No-show
+// 节点 + 申诉成立节点）——没有时限、退款金额、按钮和已取消 / 已放出
+// 的说明，也不出现普通 Dispute 的「等待运营裁决」；裁定维持时照旧。
+// 时间线由共用 noShowTimelineItems 在 loader 拼好下发。
+describe("/requester/jobs/:jobId 渲染：No-show 误判成立（#2734）", () => {
+  /** 误判成立、Job 仍 grabbed：完整卡数据是 null，loader 下发撤销串。 */
+  const OVERTURNED_GRABBED: DetailData = {
+    ...DETAIL,
+    status: "withdrawn" as BadgeStatus,
+    canEdit: false,
+    cancelNoShow: true,
+    noShow: null,
+    noShowOverturnedAtText: "13 Jan 2027, 11:00 am",
+    noShowTimeline: [
+      { label: "No-show", state: "failed", time: "12 Jan 2027, 9:30 am" },
+      { label: "Appeal upheld", state: "done", time: "13 Jan 2027, 11:00 am" },
+    ],
+  };
+
+  /** No-show 卡（标题 h2 是 title 的那张 Card）；先断言恰好一张再返回。 */
+  function noShowCard(html: string, title: string): string {
+    const cards = cardContents(html).filter((card) =>
+      headingTagsByName(card, 2, title).length === 1,
+    );
+    expect(cards, "No-show 卡没渲染").toHaveLength(1);
+    return cards[0]!;
+  }
+
+  /** 卡片里 <dl> 的 <dt>/<dd> 行：标签与值成对返回（#1101：按元素断言）。 */
+  function dlRows(card: string): string[][] {
+    return [
+      ...card.matchAll(
+        /<dt[^>]*>([\s\S]*?)<\/dt><dd[^>]*>([\s\S]*?)<\/dd>/g,
+      ),
+    ].map((match) => [
+      match[1]!.replace(/<[^>]+>/g, "").trim(),
+      match[2]!.replace(/<[^>]+>/g, "").trim(),
+    ]);
+  }
+
+  it("en（Job 仍 grabbed）：状态签与卡片标记都是「No-show overturned (appeal upheld)」，卡片只有裁定时间一行与两个时间线节点", () => {
+    const html = renderDetail(OVERTURNED_GRABBED);
+
+    // 页面主体先存在，再断言状态签（#1101）。
+    expect(html).toContain("Garden tidy-up");
+    const pageBadges = badges(html);
+    expect(pageBadges).toHaveLength(1);
+    expect(badgeText(pageBadges[0]!)).toBe(
+      "No-show overturned (appeal upheld)",
+    );
+
+    // 卡片恰好一张：标记、裁定时间一行、时间线两个节点都按元素断言。
+    const card = noShowCard(html, "Worker marked as No-show");
+    expect(textsOf(card, "p")).toContain("No-show overturned (appeal upheld)");
+    expect(dlRows(card)).toEqual([
+      ["Overturned at", "13 Jan 2027, 11:00 am"],
+    ]);
+    expect(textsOf(card, "p")).toContain("Appeal upheld");
+    expect(textsOf(card, "p")).toContain("13 Jan 2027, 11:00 am");
+    expect(textsOf(card, "p")).toContain("12 Jan 2027, 9:30 am");
+
+    // 时限、退款金额、按钮与已取消说明都不出现（否定断言在卡片存在
+    // 且唯一之后）。
+    expect(dlRows(card)).not.toContainEqual(
+      expect.arrayContaining(["Auto-cancel deadline"]),
+    );
+    expect(buttonTagsByName(html, "Cancel and refund in full")).toEqual([]);
+    expect(buttonTagsByName(html, "Re-release to other workers")).toEqual([]);
+    expect(textsOf(card, "p")).not.toContain(
+      "If you cancel, the full job price and Service Fee are refunded.",
+    );
+    expect(textsOf(card, "p")).not.toContain(
+      "This job has been cancelled. The job price and Service Fee will be refunded in full.",
+    );
+    // 不出现普通 Dispute 的「等待运营裁决」（dispute 为 null 不渲染卡）。
+    expect(textsOf(html, "p")).not.toContain(
+      "Waiting for the Operator's decision",
+    );
+  });
+
+  it("zh-CN（Job 仍 grabbed）：状态签与卡片标记都是「No-show 已撤销（申诉成立）」，时间线节点是「No-show」「申诉成立」", () => {
+    // loader 按阅读者语言拼节点标签：zh 阅读者看到「申诉成立」。
+    const zhOverturned: DetailData = {
+      ...OVERTURNED_GRABBED,
+      noShowTimeline: [
+        { label: "No-show", state: "failed", time: "12 Jan 2027, 9:30 am" },
+        { label: "申诉成立", state: "done", time: "13 Jan 2027, 11:00 am" },
+      ],
+    };
+    const html = renderDetail(zhOverturned, "zh-CN");
+
+    expect(html).toContain("Garden tidy-up");
+    const pageBadges = badges(html);
+    expect(pageBadges).toHaveLength(1);
+    expect(badgeText(pageBadges[0]!)).toBe("No-show 已撤销（申诉成立）");
+
+    const card = noShowCard(html, "工人已被判定 No-show（未到场）");
+    expect(textsOf(card, "p")).toContain("No-show 已撤销（申诉成立）");
+    expect(dlRows(card)).toEqual([["撤销时间", "13 Jan 2027, 11:00 am"]]);
+    expect(textsOf(card, "p")).toContain("申诉成立");
+    expect(textsOf(card, "p")).toContain("13 Jan 2027, 11:00 am");
+
+    expect(buttonTagsByName(html, "取消并全额退款")).toEqual([]);
+    expect(buttonTagsByName(html, "重新放出")).toEqual([]);
+    expect(textsOf(html, "p")).not.toContain("等待运营裁决");
+  });
+
+  it("误判成立、Job 已取消：状态签照旧显示「已取消 / Cancelled」，卡片仍是撤销卡", () => {
+    const cancelled: DetailData = {
+      ...OVERTURNED_GRABBED,
+      status: "cancelled" as BadgeStatus,
+      cancelNoShow: false,
+    };
+
+    const en = renderDetail(cancelled);
+    expect(en).toContain("Garden tidy-up");
+    // 状态签按 Job 状态显示（#2734 的 sandcastle:decided 选 A）。
+    const enBadges = badges(en);
+    expect(enBadges).toHaveLength(1);
+    expect(badgeText(enBadges[0]!)).toBe("Cancelled");
+    // 撤销卡照常：标记、裁定时间与时间线都在。
+    const enCard = noShowCard(en, "Worker marked as No-show");
+    expect(textsOf(enCard, "p")).toContain("No-show overturned (appeal upheld)");
+    expect(dlRows(enCard)).toEqual([
+      ["Overturned at", "13 Jan 2027, 11:00 am"],
+    ]);
+    // 已取消说明不出现（撤销卡没有这句）。
+    expect(textsOf(enCard, "p")).not.toContain(
+      "This job has been cancelled. The job price and Service Fee will be refunded in full.",
+    );
+
+    const zh = renderDetail(cancelled, "zh-CN");
+    const zhBadges = badges(zh);
+    expect(zhBadges).toHaveLength(1);
+    expect(badgeText(zhBadges[0]!)).toBe("已取消");
+    const zhCard = noShowCard(zh, "工人已被判定 No-show（未到场）");
+    expect(textsOf(zhCard, "p")).toContain("No-show 已撤销（申诉成立）");
+  });
+
+  it("裁定维持：状态签仍是 No-show（en「No-show」/ zh「No-show（未到场）」），卡片没有申诉成立节点，也没有「等待运营裁决」", () => {
+    const upheld: DetailData = {
+      ...DETAIL,
+      status: "withdrawn" as BadgeStatus,
+      canEdit: false,
+      cancelNoShow: true,
+      noShow: {
+        noShowAtText: "12 Jan 2027, 9:30 am",
+        autoCancelAtText: "12 Jan 2027, 10:00 am",
+        refundCents: 12000,
+        serviceFeeCents: 630,
+      },
+    };
+
+    const en = renderDetail(upheld);
+    expect(en).toContain("Garden tidy-up");
+    const enBadges = badges(en);
+    expect(enBadges).toHaveLength(1);
+    expect(badgeText(enBadges[0]!)).toBe("No-show");
+    // 完整卡照旧（否定断言之前先断言卡片存在且唯一，#1101）。
+    const enCard = noShowCard(en, "Worker marked as No-show");
+    expect(dlRows(enCard)).toEqual([
+      ["Marked at", "12 Jan 2027, 9:30 am"],
+      ["Auto-cancel deadline", "12 Jan 2027, 10:00 am"],
+      ["Job price", "NZ$120.00"],
+      ["Service Fee", "NZ$6.30"],
+    ]);
+    expect(textsOf(enCard, "p")).not.toContain("Appeal upheld");
+    expect(textsOf(en, "p")).not.toContain(
+      "Waiting for the Operator's decision",
+    );
+
+    const zh = renderDetail(upheld, "zh-CN");
+    const zhBadges = badges(zh);
+    expect(zhBadges).toHaveLength(1);
+    expect(badgeText(zhBadges[0]!)).toBe("No-show（未到场）");
+    const zhCard = noShowCard(zh, "工人已被判定 No-show（未到场）");
+    expect(textsOf(zhCard, "p")).not.toContain("申诉成立");
+    expect(textsOf(zh, "p")).not.toContain("等待运营裁决");
   });
 });
 

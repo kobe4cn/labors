@@ -47,6 +47,33 @@ e2e 的量法自动产出（run.ts：生产构建 + 真实服务 + playwright，
 拦截回 1×1 PNG，不访问外网），复现命令：
 `npm run e2e e2e/worker-jobs-toolbar-scenario.spec.ts`。
 
+## 2633-after-*-map.png / 2633-after-*-popup.png（#2633 拆 3/3，#2726）
+
+地图大类标注的场景截图（#2724 标注、#2725 图例与卡片图标之后）：
+`e2e/worker-jobs-category-groups-scenario.spec.ts` 在生产构建 + e2e 数据
+（自建 worker-2726，Onehunga 2 张 general-repair、Mount Roskill 1 张
+house-cleaning、Panmure delivery + house-cleaning + gardening 各一张，
+worker 常驻 Ōtāhuhu）上拍的视口截图（PNG 是物理像素：视口 × DPR，iPhone 15
+为 1179×2556、Pixel 8 为 1082×2402；不整页：Leaflet 的 pane 溢出量会
+把整页截图拉成细长条），地图视图 / 弹出卡片各一张，文件名
+`2633-after-<机型>-<语言>-<map|popup>.png`。spec 里同时断言：图例 5 项
+两两不重叠、都在地图框内；单类标注（repairInstall / cleaning）颜色与
+图标正确、数量角标只在多于 1 单的 Onehunga 出现；混合点显示总数 3、
+三个色点按归类表顺序（movingDelivery / cleaning / outdoor）；点开混合
+点，弹出卡片 3 张工单前各有一个对应大类图标。
+
+地图视图截图前先放大：初始 20 km 视野（iPhone 15 为 9 级、Pixel 8 为
+10 级）下三个标注叠在一起，spec 点地图左下角「+」放大到 **11 级**（两
+机型同一级，读 `job-map-canvas` 的 `data-zoom`），再从地图右上角空白处
+向右拖 60px，并断言三个标注的 `.leaflet-marker-icon` 两两不重叠、都在
+地图框内后才截图；弹出卡片截图在点开混合点、等 autoPan 停稳
+（`waitForMapIdle`）后截。
+
+截图按 e2e 的量法自动产出（run.ts：生产构建 + 真实服务 + playwright，
+瓦片拦截回 1×1 PNG，不访问外网），复现命令：
+`npm run e2e e2e/worker-jobs-category-groups-scenario.spec.ts`（截图落在
+`test-results/baselines/`，交付时复制进本目录）。
+
 截图怎么拍（before 的复现用，脚本是一次性的、不入库）：dev server +
 demo 数据，原生表单 POST 登录 worker、POST /lang 切语言，等
 `[data-testid="use-current-location"]` 可见（按钮只在挂载后渲染）再等

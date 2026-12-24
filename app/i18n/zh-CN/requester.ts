@@ -28,6 +28,11 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // GLOSSARY 保留英文（同 requester.jobDetail.noShow.title），括注
   // 「未到场」。
   "requester.status.noShow": "No-show（未到场）",
+  // 误判申诉成立后的状态签（#2734）：只在 Job 仍是 grabbed（cancelNoShow
+  // 成立）时替换 No-show 状态签；Job 已取消 / 重新放出成 open 时照旧
+  // 显示 Job 状态（#2734 的 sandcastle:decided 选 A）。No-show 照
+  // GLOSSARY 保留英文。
+  "requester.status.noShowOverturned": "No-show 已撤销（申诉成立）",
   // 发布工单页（#168）
   "requester.postJob.metaTitle": "发布工单 · Worko",
   "requester.postJob.title": "发布工单",
@@ -374,6 +379,13 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.noShow.extendEndLabel": "新的结束时间",
   "requester.jobDetail.noShow.extendInvalid": "结束时间无效",
   "requester.jobDetail.noShow.extendReopen": "延长并重新放出",
+  // 误判申诉成立后的卡片（#2734）：卡片只显示标记（与状态签共用
+  // requester.status.noShowOverturned）、裁定时间一行与时间线，没有
+  // 时限、退款和按钮。时间线两个节点的标签由 noShowTimelineItems 的
+  // 调用方传入，key 与 Worker / Operator 字典各自独立。
+  "requester.jobDetail.noShow.overturnedAt": "撤销时间",
+  "requester.jobDetail.noShow.timelineNode": "No-show",
+  "requester.jobDetail.noShow.timelineNode.appealUpheld": "申诉成立",
   // 发布时金额卡（#695 拆 4d-4）：Grab 前取消的单显示发布那一刻的价格。
   "requester.jobDetail.originalAmounts.title": "发布时金额",
   // 取消后的退款金额区标题。

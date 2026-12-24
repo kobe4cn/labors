@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNull, or } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, or } from "drizzle-orm";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
@@ -474,6 +474,11 @@ export class PostgresIdentityVerificationStore implements IdentityVerificationSt
     // 一条 SQL 同时算出「最后一次活动」并排除不该删的 Worker（#1101：
     // 查库次数是常数，不随 Worker 数增长；也不是先取一批再逐个查——
     // 那样有标记 / 未满期的 Worker 会永远占满每批 limit）。
+    // WHERE 选中「有未删证件照或未删工作权利证明」的行（#2755，ADR 0023
+    // 同一保留规则）；work_rights_proof_ref 必须 IS NOT NULL——存量记录
+    // 该列全为 NULL，否则所有已删证件照的老 Worker 都会变成候选。WHERE
+    // 同时决定 HAVING 里 MAX(v.reviewed_at) 统计哪些行：放宽只会把更晚
+    // 的审核时间并进最大值（只会晚删、不会早删）。
     // 「最后一次活动」取该 Worker 下列时间的 GREATEST（PG 的 GREATEST
     // 忽略 NULL，空表聚合也是 NULL，全为 NULL 不删）：核验 reviewed_at、
     // assignments 的 grabbed_at（抢过的单哪怕之后被取消、没有任何结束
@@ -495,7 +500,9 @@ export class PostgresIdentityVerificationStore implements IdentityVerificationSt
       const result = await this.pool.query<{ worker_id: string }>(
         `SELECT v.worker_id
            FROM worker_identity_verifications v
-           WHERE v.id_photo_deleted_at IS NULL
+           WHERE (v.id_photo_deleted_at IS NULL
+                  OR (v.work_rights_proof_ref IS NOT NULL
+                      AND v.work_rights_proof_deleted_at IS NULL))
            GROUP BY v.worker_id
            HAVING GREATEST(
                     MAX(v.reviewed_at),
@@ -620,6 +627,60 @@ export class PostgresIdentityVerificationStore implements IdentityVerificationSt
         );
     } catch (error) {
       throw redactedDbError("markIdPhotoDeleted", error);
+    }
+  }
+
+  async undeletedWorkRightsProofsFor(
+    workerId: string,
+  ): Promise<{ id: string; workRightsProofRef: string }[]> {
+    if (!isPlausibleId(workerId)) return [];
+    let rows: { id: string; workRightsProofRef: string | null }[];
+    try {
+      // ref IS NOT NULL：没有证明 ref 的记录（存量数据、只提交身份核验）
+      // 不算，与内存实现一致。
+      rows = await this.db
+        .select({
+          id: schema.workerIdentityVerifications.id,
+          workRightsProofRef: schema.workerIdentityVerifications.workRightsProofRef,
+        })
+        .from(schema.workerIdentityVerifications)
+        .where(
+          and(
+            eq(schema.workerIdentityVerifications.workerId, workerId),
+            isNotNull(schema.workerIdentityVerifications.workRightsProofRef),
+            isNull(schema.workerIdentityVerifications.workRightsProofDeletedAt),
+          ),
+        )
+        .orderBy(asc(schema.workerIdentityVerifications.seq));
+    } catch (error) {
+      // message / stack 可能带证明文件 ref，一律脱敏（#1307）。
+      throw redactedDbError("undeletedWorkRightsProofsFor", error);
+    }
+    // WHERE 已排除 NULL ref，这里只为收窄类型（列本身可空）。
+    return rows.flatMap((row) =>
+      row.workRightsProofRef === null
+        ? []
+        : [{ id: row.id, workRightsProofRef: row.workRightsProofRef }],
+    );
+  }
+
+  async markWorkRightsProofDeleted(id: string, at: Date): Promise<void> {
+    // 形状不对的 id 和不存在的 id 一样静默返回（幂等，同 markIdPhotoDeleted）。
+    if (!isPlausibleId(id)) return;
+    try {
+      // work_rights_proof_deleted_at IS NULL 条件：对已删记录不覆盖第一
+      // 次的时间（调度重试不改写审计信息）。
+      await this.db
+        .update(schema.workerIdentityVerifications)
+        .set({ workRightsProofDeletedAt: at })
+        .where(
+          and(
+            eq(schema.workerIdentityVerifications.id, id),
+            isNull(schema.workerIdentityVerifications.workRightsProofDeletedAt),
+          ),
+        );
+    } catch (error) {
+      throw redactedDbError("markWorkRightsProofDeleted", error);
     }
   }
 
