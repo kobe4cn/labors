@@ -1,6 +1,6 @@
 # Organization 名下的 Job 归属 Organization，另记发布的 Member
 
-以 Organization 名义发布的 Job，Requester 记为 Organization 本身，另外记录是哪个 Member 发布的。付款、账本里的 Requester 账户也都是 Organization。Member 能发布、管理 Organization 的全部 Job；只有管理员能加入和移除 Member。每次以 Organization 名义操作时都实时查成员关系，不缓存在会话里，所以 Member 被移除后立即失去权限。
+以 Organization 名义发布的 Job，Requester 记为 Organization 本身，另外记录是哪个 Member 发布的。付款、账本里的 Requester 账户也都是 Organization。Member 能发布、管理 Organization 的全部 Job；只有管理员能加入和移除 Member。每次以 Organization 名义操作时都实时查成员关系，不缓存在会话里，所以 Member 被移除后立即失去权限。（修订：[ADR 0025](0025-organization-types-and-app-layer-scoping.md) 把 Organization 扩展为多种类型，本 ADR 只适用于带 Requesting 类型的 Organization。）
 
 ## 为什么
 

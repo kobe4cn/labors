@@ -17,7 +17,7 @@ User 在平台上的全局身份：Worker、Requester、Operator。一个 User �
 _Avoid_: 身份（作为术语时）、User type、Account type
 
 **Organization Role**:
-User 在某个 Organization 里的角色，只在该 Organization 内有效；目前只有管理员和普通 Member 两种，管理员对所有 Organization Type 通用。
+User 在某个 Organization 里的角色，只在该 Organization 内有效；目前只有管理员和普通 Member 两种。
 _Avoid_: Position、Title、Permission
 
 **Requester**:
@@ -25,19 +25,19 @@ _Avoid_: Position、Title、Permission
 _Avoid_: 需求方、客户、Client、Customer、Buyer
 
 **Organization**:
-以组织身份使用平台、下设多个 Member 的一方，如以企业身份发单的建材商、物业公司，或管理参与者的合作机构。一个 Organization 能做什么由它的 Organization Type 决定，可以同时有多种。以 Organization 名义发布的 Job 归属 Organization，付款方也是 Organization，同一 Organization 的 Member 共享付款方式和账单。Worker 是全平台的 User，不归属任何 Organization；Organization 只能通过与 Worker 之间的关系、在本人授权范围内看到 Worker 的数据。平台不是多租户：Job 市场、Worker 和账本全平台共享，「按组织隔离」只指 Organization 自有的数据。
+以组织身份使用平台、下设多个 Member 的一方，如以企业身份发单的建材商、物业公司，或管理参与者的合作机构；它能做什么由所带的 Organization Type 决定。Worker 不归属任何 Organization。
 _Avoid_: Company、Account、Tenant、Partner（作为独立概念时）
 
 **Organization Type**:
-Organization 被允许做的一类事，一个 Organization 可以同时有多种。首批三种：Requesting（以 Organization 名义发单付款，自助注册即有，不能撤销）、Employment Partner（就业合作机构）、Training Provider（培训机构）；后两种只能由 Operator 授予和撤销，撤销后对应功能关闭，与 Worker 的关系一并失效。
+Organization 被允许做的一类事，一个 Organization 可以同时带多种：Requesting（以 Organization 名义发单付款）、Employment Partner（就业合作机构）、Training Provider（培训机构）。
 _Avoid_: Tenant type、Org kind、Partner（作为类型统称时）、Requester（作为类型名时，Requester 是 Platform Role）
 
 **NZBN**:
-新西兰企业编号（New Zealand Business Number，13 位数字），注册 Organization 时必填，平台只校验格式，不向外部核验。
+新西兰企业编号（New Zealand Business Number，13 位数字），所有 Organization 必填，平台只校验格式，不向外部核验。
 _Avoid_: 公司号、Company number、Business ID
 
 **Member**:
-在某个 Organization 里有 Organization Role 的 User，代表该 Organization 行事；在 Requesting 类型的 Organization 里即代表它发布和管理 Job。加入带 Requesting 类型的 Organization 即获得 Requester 这一 Platform Role，加入其他类型的 Organization 不获得任何 Platform Role。管理员（所有类型通用）可以加入和移除 Member；在 Requesting 类型的 Organization 里，管理员还决定哪些 Member 能用 Organization 的付款方式、每人单张 Job 最多能花多少。
+在某个 Organization 里有 Organization Role 的 User，代表该 Organization 行事，如在 Requesting 类型的 Organization 里发布和管理 Job。
 _Avoid_: Staff、Employee、Sub-account
 
 **Worker**:
