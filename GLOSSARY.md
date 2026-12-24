@@ -17,7 +17,7 @@ User 在平台上的全局身份：Worker、Requester、Operator。一个 User �
 _Avoid_: 身份（作为术语时）、User type、Account type
 
 **Organization Role**:
-User 在某个 Organization 里的角色，只在该 Organization 内有效；目前只有管理员和普通 Member 两种，管理员对所有 Organization Type 通用。
+User 在某个 Organization 里的角色，只在该 Organization 内有效，是代码定义的一组 Permission；一个 Member 在同一个 Organization 里可以有多个 Organization Role。目前只有管理员和普通 Member 两种，管理员对所有 Organization Type 通用，但不自动拥有其他 Organization Role 的 Permission。
 _Avoid_: Position、Title、Permission
 
 **Requester**:
@@ -45,8 +45,20 @@ _Avoid_: Staff、Employee、Sub-account
 _Avoid_: Labor、工人、师傅、Provider、Contractor
 
 **Operator**:
-平台运营人员（Platform Role 之一，与 Worker、Requester 互斥），负责审核 Credential、裁决 Dispute、维护 Category 与 Price Guide，分普通运营与财务两类权限；Payout、账本、Additional Bonus 与 Recovery 只有财务权限可以操作。
+平台运营人员（Platform Role 之一，与 Worker、Requester 互斥），负责审核 Credential、裁决 Dispute、维护 Category 与 Price Guide；能做哪些事由所带的 Operator Duty 决定，Payout、账本、Additional Bonus 与 Recovery 只有带财务 Duty 的 Operator 可以操作。
 _Avoid_: Admin、客服、Staff
+
+**Operator Duty**:
+Operator 在平台范围内的职责，是代码定义的一组 Permission，一个 Operator 可以同时有多个；目前有普通运营和财务两种，财务只含资金类 Permission，不包含普通运营的权限。只能由平台内部设置。
+_Avoid_: Operator Role、Operator 权限（作为档位名时）、Admin level
+
+**Permission**:
+平台检查「某个 User 在某个范围内能不能做某件事」的最小单位，如「确认资金类裁决」「核销欠款」；范围是平台或某个 Organization。User 通过 Operator Duty（平台范围）或 Organization Role（Organization 范围）获得 Permission，不单独授予。
+_Avoid_: Right、Privilege、Scope（指权限本身时）、Role（指单个权限时）
+
+**四眼原则**:
+高风险操作由一人发起、另一位有相应 Permission 的人确认后才生效，发起人不能确认自己发起的操作；确认前也可以被驳回，驳回后可以重新发起，发起、确认、驳回都留审计。目前适用于资金类 Dispute 裁决、Write-off 和手动发放的 Additional Bonus。
+_Avoid_: 双人复核、审批、Maker-checker（作为术语时）、Approval
 
 **Credential**:
 Worker 经平台核验的资质或背景认证，如持牌电工、持牌水管工、持牌燃气工、Police Vetting。Job 可以要求其中零到多项：缺少其中任一项有效（已核验且未过期）Credential 的 Worker 在可抢列表里看不到该 Job，直接打开详情仍可见，Grab 被拒，也收不到该 Job 的新单推送；这一点与 Equipment 不同，缺 Equipment 时连详情也看不到。
@@ -168,7 +180,7 @@ _Avoid_: 返修（返修指 Warranty Claim）、Redo
 _Avoid_: Complaint、售后
 
 **Dispute**:
-Requester 和 Worker 对验收或质保有分歧、提交 Operator 裁决的事项；Acceptance 阶段的 Dispute 按 Assignment 记录，每个 Assignment 至多一次，质保期 Dispute 按 Warranty Claim 记录，每个 Claim 至多一次；裁决可以是全付 Worker、全退 Requester、按比例拆分或要求 Rework，裁决为终局。资金类裁决（全付、全退、拆分）提交后由另一位财务权限的 Operator 确认才生效并写账本，提交人本人不能确认自己提交的裁决（四眼原则）；确认之前，另一位财务权限的 Operator 也可以驳回待确认的裁决，驳回后回到未裁决、可以重新提交，驳回留审计记录，「裁决为终局」指确认生效之后。以资金类裁决（全付、全退、拆分）结案的 Assignment 不进入质保期，也不由 Guarantee 赔付；裁决为 Rework 的，返工经 Acceptance 后照常进入质保期。Worker 也可以对 No-show 判定发起 Dispute：实际到场但未能 Check-in 的误判申诉，须在判定后 7 天内提出（#2671），过期后核心拒绝、Worker 详情页不再显示申诉入口；Operator 裁定误判成立后撤销该次 No-show 扣分并留审计记录，Requester 已经拿到的退款不追回。
+Requester 和 Worker 对验收或质保有分歧、提交 Operator 裁决的事项；Acceptance 阶段的 Dispute 按 Assignment 记录，每个 Assignment 至多一次，质保期 Dispute 按 Warranty Claim 记录，每个 Claim 至多一次；裁决可以是全付 Worker、全退 Requester、按比例拆分或要求 Rework，裁决为终局。资金类裁决（全付、全退、拆分）按四眼原则由另一位带财务 Duty 的 Operator 确认才生效并写账本，被驳回则回到未裁决、可以重新提交，「裁决为终局」指确认生效之后。以资金类裁决（全付、全退、拆分）结案的 Assignment 不进入质保期，也不由 Guarantee 赔付；裁决为 Rework 的，返工经 Acceptance 后照常进入质保期。Worker 也可以对 No-show 判定发起 Dispute：实际到场但未能 Check-in 的误判申诉，须在判定后 7 天内提出（#2671），过期后核心拒绝、Worker 详情页不再显示申诉入口；Operator 裁定误判成立后撤销该次 No-show 扣分并留审计记录，Requester 已经拿到的退款不追回。
 _Avoid_: 投诉、Complaint、Claim
 
 **Bad-faith Flag**:
@@ -210,7 +222,7 @@ _Avoid_: 补扣、加价款、追加付款、Extra charge
 _Avoid_: 保险、Insurance、Warranty、赔付金
 
 **Additional Bonus**:
-平台用自有资金、按周期或 Tier 自主发给履约良好的 Worker 的奖励，也可以由财务 Operator 写明原因后单笔手动发放；不属于任何 Job 价格的一部分，不挂任何 Job。
+平台用自有资金、按周期或 Tier 自主发给履约良好的 Worker 的奖励，也可以由财务 Operator 写明原因后单笔手动发放，手动发放要经四眼原则确认才生效、进入 Payout；不属于任何 Job 价格的一部分，不挂任何 Job。
 _Avoid_: 尾款、返还、Tip、Incentive（作为统称时）
 
 **Payout**:
@@ -222,7 +234,7 @@ Guarantee 赔付后，平台从该 Worker 以后的 Payout 中分次扣回赔付
 _Avoid_: 罚款、Penalty、Chargeback、扣款
 
 **Write-off**:
-财务 Operator 认定某 Worker 的 Recovery 欠款收不回来，把其中全部或部分金额转为平台损失；核销掉的金额不再从以后的 Payout 中扣回。
+财务 Operator 认定某 Worker 的 Recovery 欠款收不回来，把其中全部或部分金额转为平台损失，要经四眼原则确认才生效；核销掉的金额不再从以后的 Payout 中扣回。
 _Avoid_: 坏账处理、免除、豁免、Forgive
 
 **Collection**:
