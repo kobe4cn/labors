@@ -74,6 +74,32 @@ worker 常驻 Ōtāhuhu）上拍的视口截图（PNG 是物理像素：视口 �
 `npm run e2e e2e/worker-jobs-category-groups-scenario.spec.ts`（截图落在
 `test-results/baselines/`，交付时复制进本目录）。
 
+## 2709-after-*-map.png（#2709 拆 2/2，#2738）
+
+抢单页地图合并聚合点的场景截图（#2737 合并逻辑落地之后）：
+`e2e/worker-jobs-map-merge.spec.ts` 在生产构建 + e2e 数据（自建
+worker-2738 / requester-2738，worker 常驻 Ōtāhuhu，发 Ellerslie 1 张、
+Mount Wellington 2 张、Grey Lynn 1 张、Mount Eden 2 张）上拍的视口截图
+（PNG 是物理像素：视口 × DPR，iPhone 15 为 1179×2556、Pixel 8 为
+1082×2402；不整页：Leaflet 的 pane 溢出量会把整页截图拉成细长条），两
+机型 × en / zh-CN 各一张**选 10 km 后**的地图视口图，文件名
+`2709-after-<机型>-<语言>-map.png`。
+
+spec 里同时断言：iPhone 15 / Pixel 8 × 10 / 20 / 50 km 下画布内每个可见
+聚合点（中心不在缩放控件、署名区矩形里）的 `elementFromPoint` 自命中
+（`icon.contains(el)`，没有被互相盖住点不到的点——去掉合并逻辑这条会
+变红）；iPhone 15 选 10 km 后 Ellerslie 与 Mount Wellington、Grey Lynn
+与 Mount Eden 各并成一个合并点，合计单数等于各成员在列表里的单数之和，
+aria-label 在 en 是完整「{N} jobs in …; …」、zh-CN 是完整「…、…共有
+{N} 张单」；点开合并点先放大（`data-zoom` 变大）、成员各自成标注、不弹
+合并列表。Pixel 8 在 10 km（z11）下两对 suburb 相距 45–48px、贴着 44px
+合并阈值，spec 不断言它合并与否，只断自命中并截图。
+
+截图按 e2e 的量法自动产出（run.ts：生产构建 + 真实服务 + playwright，
+瓦片拦截回 1×1 PNG，不访问外网），复现命令：
+`npm run e2e -- e2e/worker-jobs-map-merge.spec.ts`（截图落在
+`test-results/baselines/`，交付时复制进本目录）。
+
 截图怎么拍（before 的复现用，脚本是一次性的、不入库）：dev server +
 demo 数据，原生表单 POST 登录 worker、POST /lang 切语言，等
 `[data-testid="use-current-location"]` 可见（按钮只在挂载后渲染）再等
