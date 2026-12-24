@@ -210,7 +210,7 @@ Requester 已付、由平台托管并锁定给某个 Assignment 的 Job 价格�
 _Avoid_: Deposit、定金、预付款
 
 **Retention**:
-（不启用，见 ADR 0004）从 Worker 应得金额中扣下、质保期满后才放给 Worker 的部分。平台目前不扣 Retention，任何把 Job 价格延后支付以担保履约的做法都属于 Retention。
+（不启用，见 ADR 0004）从 Worker 应得金额中扣下、质保期满后才放给 Worker 的部分。平台目前不扣 Retention，任何把 Job 价格延后支付以担保履约的做法都属于 Retention。它不是 Data Retention。
 _Avoid_: 尾款、质保金、Warranty fee、Holdback
 
 **Top-up**:
@@ -252,3 +252,21 @@ _Avoid_: 上门费、Visit fee、Cancellation fee
 **Service Fee**:
 平台在 Requester 付款时在 Job 价格之外单独收取的费用，用于覆盖支付成本、Guarantee、Additional Bonus 和平台抽成，不影响 Worker 的到手价格。以 Grab 为界：Grab 前 Job 过期或取消时随 Job 价格一起退还，Grab 前改价时按新价格重算、多退少补；Grab 之后一律不退，但有两个例外：因 Time Window 开始前 Abandonment 回到可抢状态的 Job，在无人再 Grab 的情况下被取消或过期时照退（ADR 0004）；No-show 导致的取消（Requester 主动取消、不处理时自动取消、重新放出后无人 Grab 过期）全额退款，包含 Service Fee，由平台承担（ADR 0022）。
 _Avoid_: 佣金、Commission、手续费、Platform fee
+
+### 隐私与审计
+
+**Consent**:
+Worker 本人同意把自己的某几类数据，为某个用途、在一段期限内给某个接收方看。接收方是一个 Organization 或一个 Share Link。给 Organization 的 Consent 必须建立在双方已有的关系上，关系结束 Consent 随之失效。Consent 必须有期限，本人可以随时撤回。撤回只管以后，已经看过的内容和已经算进去的汇总不追溯。
+_Avoid_: 授权（这个词留给 Permission）、Authorization、Permission、Sharing setting
+
+**Share Link**:
+一种 Consent，接收方是任何拿到链接的人，用来把数据给平台外没有账号的人看，比如技能护照。必须有期限，可以撤回，每次打开都留审计。
+_Avoid_: Public link、Public profile、Invite
+
+**Audit Log**:
+平台对「谁对谁的什么数据做了什么」的统一记录，只能追加，不能修改，用来追责和应对隐私问询。单条叫审计记录。它不是业务事件：业务规则读的是各业务自己的记录，不读 Audit Log。
+_Avoid_: Event log、Activity feed、History、操作日志
+
+**Data Retention**:
+某类个人数据在平台上能保存多久，到期删除或去标识化。它不是 Retention（Retention 是扣下 Worker 应得的钱）。
+_Avoid_: Retention（单独使用时）、数据保留期、Archive
