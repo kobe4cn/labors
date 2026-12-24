@@ -1,6 +1,7 @@
-// parseIdentityForm（#2542）：合法输入解析出四个字段；照片的三种错误
-// （缺失 / 过大 / 不是图片）分别落到证件照与自拍；多处出错一次全部返回；
-// 错误结果只带错误码，不回显提交值。证件类型与有效期的恶意输入见
+// parseIdentityForm（#2542；工作权利字段 #2753）：合法输入解析出全部
+// 字段；照片的三种错误（缺失 / 过大 / 不是图片）分别落到证件照、自拍
+// 与工作权利证明；多处出错一次全部返回；错误结果只带错误码，不回显
+// 提交值。证件类型、有效期与工作权利 / 签发国的恶意输入见
 // app/test/malicious-inputs.test.ts。
 import { describe, expect, it } from "vitest";
 
@@ -17,6 +18,8 @@ function validForm(overrides: Record<string, FormDataEntryValue | null> = {}): F
   const fields: Record<string, FormDataEntryValue | null> = {
     documentType: "nz_driver_licence",
     expiresOn: "2030-05-01",
+    workRightsType: "citizen",
+    workRightsProof: jpg(new Uint8Array([6, 7]), "proof.jpg"),
     idPhoto: jpg(new Uint8Array([1, 2, 3])),
     selfie: new File([new Uint8Array([4, 5])], "me.png", { type: "image/png" }),
     ...overrides,
@@ -29,7 +32,7 @@ function validForm(overrides: Record<string, FormDataEntryValue | null> = {}): F
 }
 
 describe("parseIdentityForm", () => {
-  it("合法输入：返回证件类型、有效期原文与两张照片的字节和 content-type", async () => {
+  it("合法输入：返回证件类型、有效期、工作权利类型与照片的字节和 content-type", async () => {
     const result = await parseIdentityForm(validForm(), NOW);
 
     expect(result).toEqual({
@@ -37,14 +40,19 @@ describe("parseIdentityForm", () => {
       value: {
         documentType: "nz_driver_licence",
         expiresOn: "2030-05-01",
+        workRightsType: "citizen",
+        workRightsProof: { data: new Uint8Array([6, 7]), contentType: "image/jpeg" },
         idPhoto: { data: new Uint8Array([1, 2, 3]), contentType: "image/jpeg" },
         selfie: { data: new Uint8Array([4, 5]), contentType: "image/png" },
       },
     });
   });
 
-  it("护照也合法", async () => {
-    const result = await parseIdentityForm(validForm({ documentType: "passport" }), NOW);
+  it("护照也合法（带签发国）", async () => {
+    const result = await parseIdentityForm(
+      validForm({ documentType: "passport", passportCountry: "nz" }),
+      NOW,
+    );
 
     expect(result.ok).toBe(true);
   });
@@ -104,7 +112,7 @@ describe("parseIdentityForm", () => {
     expect(result).toEqual({ ok: false, errors: { selfie: "selfieMissing" } });
   });
 
-  it("全部缺失：四个字段一次全部报错，错误里不含任何提交值", async () => {
+  it("全部缺失：各字段一次全部报错，错误里不含任何提交值", async () => {
     const fd = new FormData();
     fd.append("documentType", "secret-doc<script>");
 
@@ -115,10 +123,162 @@ describe("parseIdentityForm", () => {
       errors: {
         documentType: "documentTypeInvalid",
         expiresOn: "expiresOnInvalid",
+        workRightsType: "workRightsTypeInvalid",
         idPhoto: "idPhotoMissing",
         selfie: "selfieMissing",
+        workRightsProof: "workRightsProofMissing",
       },
     });
     expect(JSON.stringify(result)).not.toContain("secret-doc");
+  });
+
+  // ── 工作权利（#2753） ──
+  it("工作权利类型缺 / 白名单外：workRightsTypeInvalid，只有这一处时只报它", async () => {
+    for (const workRightsType of [null, "resident"]) {
+      const result = await parseIdentityForm(validForm({ workRightsType }), NOW);
+      expect(result).toEqual({ ok: false, errors: { workRightsType: "workRightsTypeInvalid" } });
+    }
+  });
+
+  it("选「其他签证」（other_visa）：workRightsTypeUnsupported，不写库", async () => {
+    const result = await parseIdentityForm(validForm({ workRightsType: "other_visa" }), NOW);
+
+    expect(result).toEqual({
+      ok: false,
+      errors: { workRightsType: "workRightsTypeUnsupported" },
+    });
+  });
+
+  it("护照必选签发国：缺了报 passportCountryInvalid；选了写入 value", async () => {
+    const missing = await parseIdentityForm(
+      validForm({
+        documentType: "passport",
+        passportCountry: null,
+        workRightsProof: null,
+      }),
+      NOW,
+    );
+    // 一次提交指出全部问题：签发国缺失与其他错误（证明缺）一起报。
+    expect(missing).toEqual({
+      ok: false,
+      errors: {
+        passportCountry: "passportCountryInvalid",
+        workRightsProof: "workRightsProofMissing",
+      },
+    });
+
+    const ok = await parseIdentityForm(
+      validForm({ documentType: "passport", passportCountry: "other" }),
+      NOW,
+    );
+    expect(ok).toEqual({
+      ok: true,
+      value: expect.objectContaining({
+        documentType: "passport",
+        passportCountry: "other",
+        workRightsType: "citizen",
+      }),
+    });
+  });
+
+  it("驾照时的签发国字段忽略：传了也不报错、不进 value", async () => {
+    const result = await parseIdentityForm(
+      validForm({ passportCountry: "<script>alert(1)</script>" }),
+      NOW,
+    );
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.value.passportCountry).toBeUndefined();
+    }
+  });
+
+  it("驾照加公民：证明必交，缺了报 workRightsProofMissing", async () => {
+    const result = await parseIdentityForm(validForm({ workRightsProof: null }), NOW);
+
+    expect(result).toEqual({ ok: false, errors: { workRightsProof: "workRightsProofMissing" } });
+  });
+
+  it.each([
+    ["新西兰护照", "nz"],
+    ["澳大利亚护照", "au"],
+  ])("%s加公民：不用交证明，没传也能提交（value 不带证明）", async (_label, country) => {
+    const result = await parseIdentityForm(
+      validForm({
+        documentType: "passport",
+        passportCountry: country,
+        workRightsProof: null,
+      }),
+      NOW,
+    );
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.value.passportCountry).toBe(country);
+      expect(result.value.workRightsProof).toBeUndefined();
+    }
+  });
+
+  it("其他国家护照加公民：证明必交，缺了报 workRightsProofMissing", async () => {
+    const result = await parseIdentityForm(
+      validForm({
+        documentType: "passport",
+        passportCountry: "other",
+        workRightsProof: null,
+      }),
+      NOW,
+    );
+
+    expect(result).toEqual({ ok: false, errors: { workRightsProof: "workRightsProofMissing" } });
+  });
+
+  it("护照加居民签证 / 开放工签：即使新西兰护照也要交证明", async () => {
+    for (const workRightsType of ["resident_visa", "open_work_visa"] as const) {
+      const result = await parseIdentityForm(
+        validForm({
+          documentType: "passport",
+          passportCountry: "nz",
+          workRightsType,
+          workRightsProof: null,
+        }),
+        NOW,
+      );
+      expect(result).toEqual({
+        ok: false,
+        errors: { workRightsProof: "workRightsProofMissing" },
+      });
+    }
+  });
+
+  it("免交证明时多传了一份：照常校验并通过，value 带上证明", async () => {
+    const result = await parseIdentityForm(
+      validForm({
+        documentType: "passport",
+        passportCountry: "nz",
+      }),
+      NOW,
+    );
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.value.workRightsProof).toEqual({
+        data: new Uint8Array([6, 7]),
+        contentType: "image/jpeg",
+      });
+    }
+  });
+
+  it("证明过大 / 非图片：photoTooLarge / notImage（照证件照的校验）", async () => {
+    const tooLarge = await parseIdentityForm(
+      validForm({ workRightsProof: jpg(new Uint8Array(MAX_PHOTO_BYTES + 1)) }),
+      NOW,
+    );
+    expect(tooLarge).toEqual({ ok: false, errors: { workRightsProof: "photoTooLarge" } });
+
+    const notImage = await parseIdentityForm(
+      validForm({ workRightsProof: new File([new Uint8Array([1])], "a.html", { type: "text/html" }) }),
+      NOW,
+    );
+    expect(notImage).toEqual({ ok: false, errors: { workRightsProof: "notImage" } });
   });
 });

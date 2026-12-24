@@ -55,6 +55,8 @@ import { isRegisteredNzBankBranch } from "../worker/nz-bank-branches";
 import {
   parseIdentityDocumentType,
   parseIdentityExpiresOn,
+  parsePassportCountry,
+  parseWorkRightsType,
 } from "../worker/identity-form";
 import { parseFreeText, parseStrictText } from "../form-text";
 import {
@@ -1453,5 +1455,61 @@ describe("parseIdentityExpiresOn × 恶意输入用例集", () => {
     { label: "斜杠分隔", value: "2027/01/01" },
   ])("$label：校验失败", ({ value }) => {
     expect(parseIdentityExpiresOn(value, now)).toBeNull();
+  });
+});
+
+// 工作权利类型与护照签发国（#2753）：只认白名单值的整串原样匹配，
+// other_visa 是合法输入但被业务拒绝（unsupported），与校验失败分开。
+// 拼合法值的写法与上面 identityCategories 的口径一致。
+describe("parseWorkRightsType × 恶意输入用例集", () => {
+  it("合法值原样通过（对照组）；other_visa 走业务拒绝不在这里", () => {
+    expect(parseWorkRightsType("citizen")).toBe("citizen");
+    expect(parseWorkRightsType("resident_visa")).toBe("resident_visa");
+    expect(parseWorkRightsType("open_work_visa")).toBe("open_work_visa");
+    expect(parseWorkRightsType("other_visa")).toBe("other_visa");
+  });
+
+  describe.each(identityCategories)("%s", (_name, cases) => {
+    it.each(aroundValid("citizen", cases))("$label：校验失败", ({ value }) => {
+      expect(parseWorkRightsType(value)).toBeNull();
+    });
+  });
+
+  it.each(nonStrings)("nonStrings $label：校验失败，不抛错", ({ value }) => {
+    expect(parseWorkRightsType(value)).toBeNull();
+  });
+
+  it.each([
+    { label: "大小写不同", value: "Citizen" },
+    { label: "合法值数组", value: ["citizen"] },
+    { label: "other_visa 拼接", value: "other_visaextra" },
+  ])("$label：校验失败", ({ value }) => {
+    expect(parseWorkRightsType(value)).toBeNull();
+  });
+});
+
+describe("parsePassportCountry × 恶意输入用例集", () => {
+  it("合法值原样通过（对照组）", () => {
+    expect(parsePassportCountry("nz")).toBe("nz");
+    expect(parsePassportCountry("au")).toBe("au");
+    expect(parsePassportCountry("other")).toBe("other");
+  });
+
+  describe.each(identityCategories)("%s", (_name, cases) => {
+    it.each(aroundValid("nz", cases))("$label：校验失败", ({ value }) => {
+      expect(parsePassportCountry(value)).toBeNull();
+    });
+  });
+
+  it.each(nonStrings)("nonStrings $label：校验失败，不抛错", ({ value }) => {
+    expect(parsePassportCountry(value)).toBeNull();
+  });
+
+  it.each([
+    { label: "大小写不同", value: "NZ" },
+    { label: "全角字母", value: "ｎｚ" },
+    { label: "合法值数组", value: ["nz"] },
+  ])("$label：校验失败", ({ value }) => {
+    expect(parsePassportCountry(value)).toBeNull();
   });
 });
