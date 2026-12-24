@@ -1098,6 +1098,84 @@ export function identityVerificationStoreContract(
       });
     });
 
+    // 工作权利证明文件的待删查询与删除标记（#2755，ADR 0023）：语义照
+    // 上面证件照的两个方法，删除规则由 identityPhotoPurgeRule 一并处理。
+    describe("工作权利证明文件待删查询与删除标记（#2755）", () => {
+      const DELETED_AT = new Date("2027-12-11T10:00:00.000Z");
+      const LATER_AT = new Date("2027-12-11T11:00:00.000Z");
+      const PROOF_A = "11cba6a9-52de-4b30-9bb1-e0a90cc3ef55";
+      const PROOF_B = "33cba6a9-52de-4b30-9bb1-e0a90cc3ef77";
+
+      /** 提交并通过一条带证明文件的核验（护照件）。 */
+      async function verifyWithProof(
+        workerId: string,
+        id: string,
+        proofRef: string,
+      ): Promise<IdentityVerification> {
+        return verify(store, workerId, id, {
+          documentType: "passport",
+          workRightsType: "citizen",
+          workRightsProofRef: proofRef,
+        });
+      }
+
+      it("undeletedWorkRightsProofsFor：返回该 Worker 全部未删证明的 {id, workRightsProofRef}，按 seq 升序", async () => {
+        await verifyWithProof("worker-1", "iv-1", PROOF_A);
+        await verifyWithProof("worker-1", "iv-2", PROOF_B); // 同一 Worker 两条未删记录
+        await verifyWithProof("worker-2", "iv-3", PROOF_A);
+        expect(await store.undeletedWorkRightsProofsFor("worker-1")).toEqual([
+          { id: "iv-1", workRightsProofRef: PROOF_A },
+          { id: "iv-2", workRightsProofRef: PROOF_B },
+        ]);
+        expect(await store.undeletedWorkRightsProofsFor("worker-2")).toEqual([
+          { id: "iv-3", workRightsProofRef: PROOF_A },
+        ]);
+      });
+
+      it("undeletedWorkRightsProofsFor：没有记录 / 没有证明 ref 的记录 / 形状不合格的 workerId 返回空数组", async () => {
+        await verify(store, "worker-1", "iv-1"); // 只提交身份核验：没有证明 ref
+        await verifyWithProof("worker-2", "iv-2", PROOF_A);
+        expect(await store.undeletedWorkRightsProofsFor("worker-1")).toEqual([]);
+        expect(await store.undeletedWorkRightsProofsFor("worker-3")).toEqual([]);
+        expect(await store.undeletedWorkRightsProofsFor("../worker-2")).toEqual([]);
+      });
+
+      it("undeletedWorkRightsProofsFor：证明已删的记录不再出现", async () => {
+        await verifyWithProof("worker-1", "iv-1", PROOF_A);
+        await verifyWithProof("worker-1", "iv-2", PROOF_B);
+        await store.markWorkRightsProofDeleted("iv-1", DELETED_AT);
+        expect(await store.undeletedWorkRightsProofsFor("worker-1")).toEqual([
+          { id: "iv-2", workRightsProofRef: PROOF_B },
+        ]);
+      });
+
+      it("markWorkRightsProofDeleted：写 work_rights_proof_deleted_at，这条记录不再出现在待删查询里，ref 与其余字段不变", async () => {
+        const approved = await verifyWithProof("worker-1", "iv-1", PROOF_A);
+        await store.markWorkRightsProofDeleted("iv-1", DELETED_AT);
+        const after = await store.latestFor("worker-1");
+        expect(after?.workRightsProofDeletedAt?.getTime()).toBe(DELETED_AT.getTime());
+        // 只写删除时刻：workRightsProofRef / idPhotoRef / 状态 / 密文等
+        // 其余字段不变（ADR 0023 同 ADR 0021 的口径）。
+        expectSameRecord(after, {
+          ...approved,
+          workRightsProofDeletedAt: DELETED_AT,
+        });
+        expect(await store.undeletedWorkRightsProofsFor("worker-1")).toEqual([]);
+      });
+
+      it("markWorkRightsProofDeleted：对已删记录不覆盖第一次的删除时间；对不存在的 id 静默返回", async () => {
+        await verifyWithProof("worker-1", "iv-1", PROOF_A);
+        await store.markWorkRightsProofDeleted("iv-1", DELETED_AT);
+        await store.markWorkRightsProofDeleted("iv-1", LATER_AT);
+        expect(
+          (await store.latestFor("worker-1"))?.workRightsProofDeletedAt?.getTime(),
+        ).toBe(DELETED_AT.getTime());
+        await expect(
+          store.markWorkRightsProofDeleted("no-such-id", DELETED_AT),
+        ).resolves.toBeUndefined();
+      });
+    });
+
     // 证件照保留规则的到期候选查询（#2524）：只涉及核验与标记两块数据
     // （最后一次活动这里只看审核时间、案件排除只看待审核），跨表口径
     // （Assignment / Dispute / Warranty）在 PG 专属用例里覆盖。
@@ -1163,6 +1241,31 @@ export function identityVerificationStoreContract(
         expect(await store.idPhotoPurgeDueWorkerIds(DUE_CUTOFF, 10)).toEqual([
           "worker-1",
         ]);
+      });
+
+      it("证件照已删但工作权利证明未删的 Worker 仍是候选（#2755）；证明也删后不再是候选", async () => {
+        await verify(store, "worker-1", "iv-1", {
+          documentType: "passport",
+          workRightsType: "citizen",
+          workRightsProofRef: "11cba6a9-52de-4b30-9bb1-e0a90cc3ef55",
+        });
+        // 只删了证件照、证明还在：放宽后的候选查询仍选中（#2755）
+        await store.markIdPhotoDeleted("iv-1", new Date("2027-12-11T10:00:00.000Z"));
+        expect(await store.idPhotoPurgeDueWorkerIds(DUE_CUTOFF, 10)).toEqual([
+          "worker-1",
+        ]);
+        // 证明也删了：不再是候选
+        await store.markWorkRightsProofDeleted(
+          "iv-1",
+          new Date("2027-12-11T11:00:00.000Z"),
+        );
+        expect(await store.idPhotoPurgeDueWorkerIds(DUE_CUTOFF, 10)).toEqual([]);
+      });
+
+      it("证件照已删、没有证明 ref 的 Worker 不是候选（#2755：存量记录 ref 全为 NULL，不能因放宽变成候选）", async () => {
+        await verify(store, "worker-1", "iv-1"); // 没有证明 ref
+        await store.markIdPhotoDeleted("iv-1", new Date("2027-12-11T10:00:00.000Z"));
+        expect(await store.idPhotoPurgeDueWorkerIds(DUE_CUTOFF, 10)).toEqual([]);
       });
 
       it("limit 不是正整数（0、负数、小数、非有限数）返回空数组", async () => {
