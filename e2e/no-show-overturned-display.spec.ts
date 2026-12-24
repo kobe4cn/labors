@@ -64,10 +64,11 @@ const CHAT_HINT = {
   "zh-CN": "工人已不在这张单上，聊天只读。",
 } as const;
 
-/** Requester Job 详情撤销卡（#2734 口径）：标题与「裁定时间」行。 */
+/** Requester Job 详情撤销卡：标题（Job 仍 grabbed 时换成「已撤销」口气，
+ *  #2770）与「裁定时间」行。 */
 const REQUESTER_CARD_HEADING = {
-  en: "Worker marked as No-show",
-  "zh-CN": "工人已被判定 No-show（未到场）",
+  en: "No-show overturned",
+  "zh-CN": "No-show 判定已撤销",
 } as const;
 const OVERTURNED_AT = {
   en: "Overturned at",
