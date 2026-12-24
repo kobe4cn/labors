@@ -102,7 +102,7 @@ export default {
   "identity.review.workRights.typePlaceholder": "请确认工作权利类型",
   "identity.review.workRights.passportCountry": "护照签发国",
   "identity.review.workRights.proof": "工作权利证明",
-  "identity.review.workRights.proofAlt": "Worker 提交的工作权利证明",
+  "identity.review.workRights.proofAlt": "工人提交的工作权利证明",
   "identity.review.workRights.notSubmitted": "未提交",
   "identity.review.workRights.visaExpiresOn": "签证到期至",
   "identity.review.workRights.visaExpiresOnHelp": "仅允许自雇的开放工作签证需要填写。",
