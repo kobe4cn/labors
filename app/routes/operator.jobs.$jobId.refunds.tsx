@@ -32,7 +32,7 @@ import {
   voidableAt,
 } from "../core/marketplace";
 import { isRefundRegistrationError } from "../core/marketplace/refund-registration";
-import { getServerMarketplace } from "../core/marketplace.server";
+import { getServerDisputes, getServerMarketplace } from "../core/marketplace.server";
 import type { Cents } from "../core/money";
 import type { RefundEntrySource } from "../core/ports";
 import { getServerRepository } from "../db/repository.server";
@@ -65,6 +65,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     getServerRepository(),
     params.jobId,
     new Date(),
+    // No-show 申诉裁定（#2735）：详情拼装需要它，本页只用标题（区块数据
+    // 不下发）；有 No-show 单时最多多一次 disputes.get。
+    getServerDisputes(),
   );
   if (detail === undefined) {
     throw data(null, { status: 404 });
