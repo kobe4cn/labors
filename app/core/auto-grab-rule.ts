@@ -29,6 +29,11 @@
 // settle().grab，不经过命令层的核验门槛，所以必须在这里筛。可选
 // deps.verifiedWorkers 每轮按全部规则的 Worker 批量查一次；没注入时不
 // 过滤（只给不关心核验的测试用，生产接线必注入）。
+//
+// 签证到期日早于 Time Window 结束日的 Job 也不派（#2758，ADR 0023）：
+// 生产接线改注 deps.workRights（与 verifiedWorkers 二选一，每轮仍只查
+// 一次，currentWorkRights 的口径已含身份核验），筛候选时用与手动 Grab
+// 同一个 visaCoversJob（按新西兰当地日比）跳过晚于签证到期日的 Job。
 
 import { localDayKey } from "../i18n/datetime";
 import { autoGrabEligibility } from "./auto-grab-eligibility";
@@ -46,6 +51,7 @@ import type { VerifiedWorkers } from "./new-job-push";
 import { isGrabRejectedError } from "./marketplace/assignments";
 import type { Marketplace } from "./marketplace";
 import { openPhaseAccess } from "./open-phase-access";
+import { visaCoversJob } from "./work-rights";
 import type {
   Assignment,
   AutoGrabRule,
@@ -105,6 +111,12 @@ interface RoundData {
   banned: ReadonlySet<string>;
   /** 本轮核验通过的 Worker（#2568）；undefined 表示没注入谓词、不过滤。 */
   verified: ReadonlySet<string> | undefined;
+  /**
+   * 本轮有当前有效工作权利的 Worker 的签证到期日（#2758）：null = 公民 /
+   * 居民签证，没有到期日；undefined 表示没注入 workRights、不按到期日
+   * 过滤（只注入 verifiedWorkers 的旧测试）。keys 与 verified 一致。
+   */
+  visaExpiry: ReadonlyMap<string, string | null> | undefined;
   profileByUser: ReadonlyMap<string, WorkerProfile>;
   tierInputByUser: ReadonlyMap<string, WorkerTierInput>;
   tierRules: TierRule[];
@@ -142,6 +154,16 @@ export function autoGrabRule(deps: {
    * today 是 localDayKey(now) 的奥克兰本地日。不注入就不过滤。
    */
   verifiedWorkers?: VerifiedWorkers;
+  /**
+   * 工作权利门禁（#2758）：与 verifiedWorkers 二选一——注入了本项就只
+   * 调它（currentWorkRights 的口径已含身份核验，keys 即核验名单），不再
+   * 调 verifiedWorkers；只注入 verifiedWorkers 时保持旧行为、不按到期日
+   * 过滤。today 是 localDayKey(now) 的奥克兰本地日。
+   */
+  workRights?: (
+    ids: readonly string[],
+    today: string,
+  ) => Promise<ReadonlyMap<string, { visaExpiresOn: string | null }>>;
 }): (now: Date) => Promise<void> {
   const random = deps.random ?? defaultRandom;
   return async (now: Date) => {
@@ -164,6 +186,7 @@ export function autoGrabRule(deps: {
         ),
     );
     // 批量读数据，每样每轮只查一次（查库次数不随数据量增长）。
+    const ruleWorkerIds = rules.map((rule) => rule.workerId);
     const [
       jobs,
       profiles,
@@ -172,7 +195,7 @@ export function autoGrabRule(deps: {
       categories,
       workersWithBan,
       autoGrabRecords,
-      verified,
+      gate,
     ] = await Promise.all([
       deps.repo.listJobs(),
       deps.repo.listWorkerProfiles(),
@@ -181,10 +204,23 @@ export function autoGrabRule(deps: {
       deps.repo.listCategories(),
       deps.repo.listWorkersWithBan(now),
       deps.repo.listAutoGrabsSince(since),
-      deps.verifiedWorkers?.(
-        rules.map((rule) => rule.workerId),
-        localDayKey(now),
-      ),
+      // 工作权利（#2758）与身份核验（#2568）的门禁二选一：注入了
+      // workRights 就只调它，不再调 verifiedWorkers；两条路都归一成
+      // { verified, visaExpiry }，只注入 verifiedWorkers 时 visaExpiry
+      // 为 undefined、不按到期日过滤。
+      deps.workRights !== undefined
+        ? deps.workRights(ruleWorkerIds, localDayKey(now)).then((rights) => ({
+            verified: new Set(rights.keys()),
+            visaExpiry: new Map(
+              [...rights].map(([workerId, right]) => [
+                workerId,
+                right.visaExpiresOn,
+              ]),
+            ),
+          }))
+        : Promise.resolve(
+            deps.verifiedWorkers?.(ruleWorkerIds, localDayKey(now)),
+          ).then((verified) => ({ verified, visaExpiry: undefined })),
     ]);
     // listAutoGrabsSince 按成交时刻升序返回，追加建组保持升序。
     const autoGrabs = new Map<string, Date[]>();
@@ -204,7 +240,8 @@ export function autoGrabRule(deps: {
           .filter((worker) => worker.ban !== null)
           .map((worker) => worker.id),
       ),
-      verified,
+      verified: gate.verified,
+      visaExpiry: gate.visaExpiry,
       profileByUser: new Map(profiles.map((profile) => [profile.userId, profile])),
       tierInputByUser: new Map(tierInputs.map((input) => [input.userId, input])),
       tierRules,
@@ -327,6 +364,16 @@ async function autoGrabJob(input: {
     if (data.banned.has(workerId)) continue;
     // 核验没通过的不派（#2568）：在查 Reliability、调 grab 之前挡掉。
     if (data.verified !== undefined && !data.verified.has(workerId)) continue;
+    // Time Window 结束日（新西兰当地日）晚于签证到期日的 Job 不派
+    // （#2758，ADR 0023）：与手动 Grab 同一个 visaCoversJob（null 放行、
+    // 到期当天算覆盖）。keys 与 verified 同源，走到这里的一定在
+    // visaExpiry 里，`?? null` 只是类型兜底。
+    if (
+      data.visaExpiry !== undefined &&
+      !visaCoversJob(data.visaExpiry.get(workerId) ?? null, job.timeWindow.end)
+    ) {
+      continue;
+    }
     if (workerId === job.requesterId) continue;
     // 放弃过这张 Job 的不再自动派（#1999，ADR 0014「放弃后回到可抢」）：
     // 放弃可能是想退出这张单，派回去等于没收他的放弃；手动 Grab 走

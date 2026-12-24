@@ -401,17 +401,12 @@ export function getServerMarketplace(): Marketplace {
         notifier,
         settle: () => assembled,
         // #2568、#2756：核验或工作权利没通过的 Worker 不自动派（Auto-Grab
-        // 直接调 grab、不经命令层门槛）。与推送规则同一个门禁闭包（懒取
-        // store）。
-        verifiedWorkers: async (ids, today) =>
-          new Set(
-            (
-              await getServerIdentityVerificationStore().currentWorkRights(
-                ids,
-                today,
-              )
-            ).keys(),
-          ),
+        // 直接调 grab、不经命令层门槛）。#2758 起改注 workRights：keys
+        // 仍是核验名单（currentWorkRights 的口径已含身份核验），另带签证
+        // 到期日，规则用它跳过 Time Window 晚于到期日的 Job。懒取 store
+        // （写法同上面的推送规则），原样返回 Map、不做副本。
+        workRights: (ids, today) =>
+          getServerIdentityVerificationStore().currentWorkRights(ids, today),
       }),
     ],
   });
