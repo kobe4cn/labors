@@ -17,10 +17,21 @@ import { PostgresDisputeStore } from "../app/db/postgres-dispute-store";
 import { advanceRefunds, disputes, marketplace, pool, repo } from "./support/db";
 import { grab, publishE2eJob } from "./support/flow";
 import { login } from "./support/login";
+import { switchLang } from "./support/lang";
 
 const WORKER_PHONE = "+64210002621";
 const OPERATOR_PHONE = "+64210002622";
 const JOB_TITLE = "E2E no-show appeal job";
+
+/** 详情页 h1 里的状态徽章（StatusBadge，写法同 resolved-dispute-badge-scenario）。 */
+function statusBadge(page: Page) {
+  return page.getByRole("heading", { level: 1 }).locator("span.rounded-full");
+}
+
+/** 详情页时间线（页面上第一个 list）各节点的标签文案（每个 li 的第一个 p）。 */
+function timelineLabels(page: Page) {
+  return page.getByRole("list").first().getByRole("listitem").locator("p:first-of-type");
+}
 
 /** 详情页 No-show 状态卡（en 界面）的标题定位。 */
 function noShowCardHeading(page: Page) {
@@ -271,6 +282,9 @@ test("No-show 申诉期限不影响已提的申诉；裁定撤销后扣分行换
   await expect(page.getByText("Appeal under review", { exact: true })).toBeVisible();
   await expect(page.getByText(WINDOW_CLOSED_TEXT, { exact: true })).toHaveCount(0);
   await expect(page.getByText("Reliability −40", { exact: true })).toBeVisible();
+  // 未裁定（#2729）：状态签仍是 No-show，时间线到 No-show 节点为止。
+  await expect(statusBadge(page)).toHaveText("No-show");
+  await expect(timelineLabels(page)).toHaveText(["Grabbed", "No-show"]);
 
   // 2. Operator 裁定撤销后：红色 −40 换成撤销说明，「申诉处理中」消失。
   const operator = await repo.createUser({
@@ -292,6 +306,61 @@ test("No-show 申诉期限不影响已提的申诉；裁定撤销后扣分行换
   await expect(page.getByText("Reliability −40", { exact: true })).toHaveCount(0);
   await expect(page.getByText("Appeal under review", { exact: true })).toHaveCount(0);
   await expect(noShowCardHeading(page)).toHaveCount(1);
+
+  // 3. #2729：状态签换成撤销文案；时间线 No-show 节点之后紧跟「申诉成立」
+  //    节点（中英各一）。
+  await expect(statusBadge(page)).toHaveCount(1);
+  await expect(statusBadge(page)).toHaveText(
+    "No-show overturned (appeal upheld)",
+  );
+  await expect(timelineLabels(page)).toHaveText([
+    "Grabbed",
+    "No-show",
+    "Appeal upheld",
+  ]);
+  const detailPath = `/worker/assignments/${assignmentId}`;
+  await switchLang(page, "zh-CN", detailPath);
+  await expect(statusBadge(page)).toHaveText("No-show 已撤销（申诉成立）");
+  await expect(timelineLabels(page)).toHaveText([
+    "已抢单",
+    "已判定 No-show",
+    "申诉成立",
+  ]);
+  await switchLang(page, "en", detailPath);
+  await expect(statusBadge(page)).toHaveText(
+    "No-show overturned (appeal upheld)",
+  );
+});
+
+test("No-show 裁定维持：Worker 详情页状态签仍是「No-show」，时间线没有「申诉成立」节点（#2729）", async ({
+  page,
+}) => {
+  const assignmentId = await judgedNoShow(
+    "+64210027291",
+    "E2E no-show appeal upheld job",
+  );
+  const judged = await repo.getAssignment(assignmentId);
+  await disputes().openNoShowAppeal(judged!.workerId, assignmentId, {
+    text: "I was there on time.",
+    lang: "en",
+  });
+  const operator = await repo.createUser({
+    phone: "+64210027292",
+    role: "operator",
+    operatorPermission: "general",
+  });
+  const resolved = await new PostgresDisputeStore(pool).resolveNoShowAppeal(
+    assignmentId,
+    { verdict: "noShowUpheld", operatorId: operator.id, at: new Date() },
+  );
+  expect(resolved?.noShowVerdict).toBe("noShowUpheld");
+
+  await login(page, "+64210027291", `/worker/assignments/${assignmentId}`);
+  await expect(noShowCardHeading(page)).toHaveCount(1);
+  await expect(statusBadge(page)).toHaveCount(1);
+  await expect(statusBadge(page)).toHaveText("No-show");
+  await expect(timelineLabels(page)).toHaveText(["Grabbed", "No-show"]);
+  await expect(page.getByText("Appeal upheld", { exact: true })).toHaveCount(0);
 });
 
 // 误判裁定场景 e2e（#2695，照 #2561 的 Scenario 走一遍）：Worker 被判
