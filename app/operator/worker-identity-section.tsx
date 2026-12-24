@@ -4,13 +4,19 @@
 // 访问控制 #2515 已做好），已删时不渲染证件照 <img>、显示「已删除」，
 // 自拍不受删除规则影响。法定姓名与证件号码不在本区块显示（用户
 // 2026-12-23 拍板，ADR 0021），「点开查看并记审计日志」另开票。
+// 工作权利（#2760，ADR 0023）：同一 <dl> 加显工作权利类型与签证到期日
+// （记录没带工作权利类型时不渲染），推导与 Worker 核验页同一口径；签证
+// 号码不在本区块显示，props 不含任何 *Enc 密文字段。
 // 「调查中，暂停删除」标记（#2650，15c/15）：未标记时是标记表单（原因
 // 必填），已标记时显示标记人、时间、原因与「取消标记」；原因可能含个人
 // 信息（ADR 0021），只回显 Operator 填的原文，400 时也只回显该字段错误。
 import { Form, useNavigation } from "react-router";
 
 import type { TextErrorCode } from "../core/text-fields";
-import type { IdentityDocumentType } from "../core/identity-verification";
+import type {
+  IdentityDocumentType,
+  WorkRightsType,
+} from "../core/identity-verification";
 import { t, type Lang } from "../i18n";
 import { formatDayKey } from "../i18n/datetime";
 import { MAX_RETENTION_HOLD_REASON_LENGTH } from "../operator/retention-hold-reason";
@@ -20,6 +26,7 @@ import { Field, Input } from "../ui/field";
 import {
   IDENTITY_DOCUMENT_TYPE_KEY,
   IDENTITY_STATUS_TONE,
+  WORK_RIGHTS_TYPE_KEY,
   identityStatusKeys,
   type IdentityStatusView,
 } from "../ui/identity-status";
@@ -44,6 +51,17 @@ export type WorkerIdentityView = {
   status: IdentityStatusView;
   pendingResubmission: boolean;
   details: WorkerIdentityDetailsView | null;
+  /**
+   * 工作权利（#2760，ADR 0023）：类型与签证到期日（YYYY-MM-DD，新西兰当地
+   * 日）；记录没带工作权利类型时 type 为 null，两行都不渲染。不带签证号码
+   * ——任何字段名不含 Enc，loader 不解密也不下发密文。
+   */
+  workRights: {
+    type: WorkRightsType | null;
+    visaExpiresOn: string | null;
+    /** 状态来源记录的审核时刻；页面不单独渲染，只随 loader 下发。 */
+    reviewedAt: Date | null;
+  };
   /**
    * 「调查中，暂停删除」标记（#2532）的只读视图：reason 是 Operator 填的
    * 原文、可能含个人信息，不进日志。
@@ -140,6 +158,31 @@ export function WorkerIdentitySection({
                   t(lang, "operator.workers.detail.identity.notReviewed")}
               </dd>
             </div>
+            {/* 工作权利（#2760，ADR 0023）：记录带工作权利类型才渲染类型行，
+                带签证到期日才渲染到期日行（公民/居民签证没有到期日）。 */}
+            {identity.workRights.type !== null && (
+              <div>
+                <dt className="text-[13px] font-medium text-muted-foreground">
+                  {t(lang, "operator.workers.detail.identity.workRightsType")}
+                </dt>
+                <dd data-testid="operator-worker-work-rights-type" className="mt-0.5">
+                  {t(lang, WORK_RIGHTS_TYPE_KEY[identity.workRights.type])}
+                </dd>
+              </div>
+            )}
+            {identity.workRights.visaExpiresOn !== null && (
+              <div>
+                <dt className="text-[13px] font-medium text-muted-foreground">
+                  {t(lang, "operator.workers.detail.identity.visaExpiresOn")}
+                </dt>
+                <dd
+                  data-testid="operator-worker-visa-expires-on"
+                  className="mt-0.5 tabular-nums"
+                >
+                  {formatDayKey(identity.workRights.visaExpiresOn, lang)}
+                </dd>
+              </div>
+            )}
             {identity.details.rejectReason !== null && (
               <div data-testid="operator-worker-identity-reject-reason" className="sm:col-span-2">
                 <dt className="text-[13px] font-medium text-muted-foreground">

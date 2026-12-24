@@ -5,7 +5,10 @@
 // 驳回理由那一行；没有记录时整个区块只显示「未提交」。法定姓名与证件号码
 // 不在本区块显示（2026-12-23 拍板，ADR 0021），没有对应的标签。「调查中，
 // 暂停删除」标记（#2650，15c/15）：未标记时渲染标记表单（原因必填）并回显
-// 原因错误，已标记时显示横幅、标记人、时间、原因与「取消标记」。服务端
+// 原因错误，已标记时显示横幅、标记人、时间、原因与「取消标记」。工作权利
+// （#2760，ADR 0023）：记录带工作权利类型时在 <dl> 里加显类型与签证到期日
+// 两行（公民 / 居民签证没有到期日行），签证号码即使在 props 上多塞一个
+// 字段也不会显示出来。服务端
 // 渲染断言的写法照 app/routes/requester.jobs.render.test.tsx。#2650 起区块
 // 里有 <Form> 与 useNavigation：要 data router 上下文，用 createMemoryRouter
 // + RouterProvider 包住（MemoryRouter 只是普通路由，useNavigation 会抛
@@ -37,6 +40,8 @@ const view = (overrides?: Partial<WorkerIdentityView>): WorkerIdentityView => ({
     idPhotoSrc: `/photos/${ID_PHOTO_REF}`,
     selfieSrc: `/photos/${SELFIE_REF}`,
   },
+  // 记录没带工作权利（#2760 之前的旧记录）：两行都不渲染。
+  workRights: { type: null, visaExpiresOn: null, reviewedAt: null },
   hold: null,
   ...overrides,
 });
@@ -228,5 +233,91 @@ describe("WorkerIdentitySection", () => {
     expect(html).toContain("警方调证，保留照片");
     expect(html).toContain("取消标记");
     expect(html).not.toContain("标记调查中");
+  });
+
+  it("工作权利（#2760，en）：开放工签渲染类型与签证到期日两行，各恰好一次", () => {
+    const html = renderSection(
+      "en",
+      view({
+        workRights: {
+          type: "open_work_visa",
+          visaExpiresOn: "2027-06-30",
+          reviewedAt: new Date("2026-12-02T05:00:00.000Z"),
+        },
+      }),
+    );
+
+    // 先锚定区块标题存在，再断言两行：标签、取值文案与日期口径。
+    expect(html).toContain("Identity verification");
+    expect(html.match(/Work rights type/g)).toHaveLength(1);
+    expect(html.match(/data-testid="operator-worker-work-rights-type"/g)).toHaveLength(1);
+    expect(html).toMatch(
+      /data-testid="operator-worker-work-rights-type"[^>]*>Open work visa that allows self-employment</,
+    );
+    expect(html.match(/data-testid="operator-worker-visa-expires-on"/g)).toHaveLength(1);
+    expect(html).toContain("Visa expiry date");
+    expect(html).toMatch(/data-testid="operator-worker-visa-expires-on"[^>]*>30 Jun 2027</);
+  });
+
+  it("工作权利（#2760）：props 上多塞一个签证号码字段也不会显示出来", () => {
+    // 构造一个带 visaNumber 的越界视图：区块只按白名单字段渲染，不展开
+    // props（类型上不合法，故意断言，防止将来改成展开下发对象）。
+    const leaking = view({
+      workRights: {
+        type: "open_work_visa",
+        visaExpiresOn: "2027-06-30",
+        reviewedAt: null,
+      },
+    }) as WorkerIdentityView & { workRights: { visaNumber: string } };
+    leaking.workRights.visaNumber = "VZ2760E2E";
+    const html = renderSection("en", leaking);
+
+    // 先断言区块与类型行都恰好一个，否定断言才不空过。
+    expect(html.match(/>Identity verification</g)).toHaveLength(1);
+    expect(html.match(/data-testid="operator-worker-work-rights-type"/g)).toHaveLength(1);
+    expect(html).toContain("Open work visa that allows self-employment");
+    expect(html).not.toContain("VZ2760E2E");
+  });
+
+  it("工作权利（#2760，zh-CN）：标签是中文，值复用中文字典与日期口径", () => {
+    const html = renderSection(
+      "zh-CN",
+      view({
+        workRights: {
+          type: "open_work_visa",
+          visaExpiresOn: "2027-06-30",
+          reviewedAt: null,
+        },
+      }),
+    );
+
+    expect(html).toContain("工作权利类型");
+    expect(html).toContain("允许自雇的开放工作签证");
+    expect(html).toContain("签证到期日");
+    expect(html).toContain("2027年6月30日");
+  });
+
+  it("工作权利（#2760，en）：公民没有签证到期日，只渲染类型行", () => {
+    const html = renderSection(
+      "en",
+      view({
+        workRights: { type: "citizen", visaExpiresOn: null, reviewedAt: null },
+      }),
+    );
+
+    expect(html).toContain("Citizen of New Zealand or Australia");
+    expect(html).not.toContain("operator-worker-visa-expires-on");
+    expect(html).not.toContain("Visa expiry date");
+  });
+
+  it("工作权利（#2760）：记录没带工作权利类型，两行都不渲染", () => {
+    const html = renderSection("en", view());
+
+    // 先锚定区块标题存在，否定断言才不空过。
+    expect(html).toContain("Identity verification");
+    expect(html).not.toContain("operator-worker-work-rights-type");
+    expect(html).not.toContain("Work rights type");
+    expect(html).not.toContain("operator-worker-visa-expires-on");
+    expect(html).not.toContain("Visa expiry date");
   });
 });

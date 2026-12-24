@@ -43,6 +43,7 @@ const NO_IDENTITY: WorkerIdentityView = {
   status: "none",
   pendingResubmission: false,
   details: null,
+  workRights: { type: null, visaExpiresOn: null, reviewedAt: null },
   hold: null,
 };
 

@@ -66,6 +66,10 @@ export default {
   "operator.workers.detail.identity.notReviewed": "Not reviewed yet",
   "operator.workers.detail.identity.rejectReason": "Latest rejection reason",
   "operator.workers.detail.identity.idPhotoDeleted": "ID photo deleted",
+  // Work rights (#2760, ADR 0023): the type value reuses identity.workRights
+  // .type.*; the visa number is not shown on this page.
+  "operator.workers.detail.identity.workRightsType": "Work rights type",
+  "operator.workers.detail.identity.visaExpiresOn": "Visa expiry date",
   // Retention hold “under investigation” (#2650, 15c/15): marking form
   // (reason required) and the hold display (who, when, why). The reason
   // may contain personal information (ADR 0021) — it is only echoed on
