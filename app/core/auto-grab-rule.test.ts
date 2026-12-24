@@ -31,6 +31,11 @@ import {
 
 // NOW 是 Auckland 21:00；Time Window 在 48 小时后、同一 Auckland 本地日
 // 的 11:00–12:00（周五），落在规则时段 09:00–18:00 内。
+
+/** 工作权利门禁的 deps 形状（#2758）：autoGrabRule 可选的 workRights。 */
+type WorkRightsLookup = NonNullable<
+  Parameters<typeof autoGrabRule>[0]["workRights"]
+>;
 const NOW = new Date("2026-12-08T08:00:00.000Z");
 const START = new Date("2026-12-10T22:00:00.000Z");
 const END = new Date("2026-12-10T23:00:00.000Z");
@@ -77,6 +82,8 @@ async function setup(
     withPaymentReconcile?: boolean;
     /** 身份核验门禁谓词（#2568）：不传就不注入，规则不过滤。 */
     verifiedWorkers?: VerifiedWorkers;
+    /** 工作权利门禁（#2758）：与 verifiedWorkers 二选一，注入后规则不再调 verifiedWorkers。 */
+    workRights?: WorkRightsLookup;
   } = {},
 ) {
   const clock = new FakeClock(NOW);
@@ -129,6 +136,7 @@ async function setup(
           },
         }),
         verifiedWorkers: options.verifiedWorkers,
+        workRights: options.workRights,
       }),
     ],
   });
@@ -1771,5 +1779,164 @@ describe("autoGrabRule 跳过核验没通过的 Worker（#2568）", () => {
     await marketplace.advanceToNow();
 
     expect(verifiedWorkers).not.toHaveBeenCalled();
+  });
+});
+
+// 工作权利的签证到期日门禁（#2758，ADR 0023）：开放工签到期日早于
+// Time Window 结束日（新西兰当地日）的 Job 不自动派——不查他的
+// Reliability、不对他调 grab、没有 Assignment、不发 autoGrabbed；同一
+// 轮公民 Worker、以及到期日覆盖 Time Window 的 Worker 照常成交。
+// workRights 每轮只调一次，注入后不再调 verifiedWorkers（#2568 的旧
+// 用例保持不动）。
+describe("autoGrabRule 跳过 Time Window 结束晚于签证到期日的 Job（#2758）", () => {
+  /** 工作权利门禁替身：按 holder（workerId → 到期日，null = 公民 /
+      居民签证）返回名单内的 Worker，记下每次调用的参数。holder 用对象
+      是让测试先建 Worker、再往里填到期日。 */
+  function workRightsOf(holder: () => Record<string, string | null>) {
+    return vi.fn<WorkRightsLookup>(async (ids) => {
+      const map = holder();
+      return new Map(
+        ids
+          .filter((id) => id in map)
+          .map((id): [string, { visaExpiresOn: string | null }] => [
+            id,
+            { visaExpiresOn: map[id] ?? null },
+          ]),
+      );
+    });
+  }
+
+  /** 只注入、不该被调用的 verifiedWorkers 替身（#2568）：注入 workRights 后规则不再走它。 */
+  function verifiedNever() {
+    return vi.fn<VerifiedWorkers>(async () => new Set<string>());
+  }
+
+  it("开放工签到期日早于 Time Window 结束日的 Worker 被跳过：不查他的 Reliability、不对他调 grab、没有他的 Assignment、没收到 autoGrabbed；同一轮公民 Worker 照常成交", async () => {
+    const expiryByWorker: Record<string, string | null> = {};
+    const workRights = workRightsOf(() => expiryByWorker);
+    const { clock, repo, marketplace, autoNotifier, reliabilityCalls, grabCalls } =
+      await setup({ workRights });
+    const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
+    // 到期早的是 senior、公民是 skilled：不按到期日跳过时 senior 按 Tier
+    // 排在前面会先被尝试并成交，下面的断言才挡得住。
+    const expired = await workerWithProfile(repo, "+64210000002");
+    const citizen = await workerWithProfile(repo, "+64210000003");
+    await giveCompletedJobs(repo, expired.id, requester.id, 50, 5);
+    await giveCompletedJobs(repo, citizen.id, requester.id, 10, 5);
+    for (const worker of [expired, citizen]) {
+      await repo.saveAutoGrabRule(ruleFor(worker.id));
+    }
+    // Time Window 结束 2026-12-10T23:00Z 是奥克兰（NZDT）2026-12-11：
+    // 到期 2026-12-10 不覆盖；公民没有到期日（null）放行。
+    expiryByWorker[expired.id] = "2026-12-10";
+    expiryByWorker[citizen.id] = null;
+    const job = await marketplace.publishJob(publishInput(requester.id));
+
+    const at = new Date(NOW.getTime() + MANUAL_DEADLINE_MS);
+    clock.set(at);
+    await marketplace.advanceToNow();
+
+    // 先钉住公民确实被查过、成交了，而且只有他一位。
+    expect(reliabilityCalls).toContain(citizen.id);
+    expect(grabCalls).toEqual([citizen.id]);
+    expect(await assignmentsFor(repo, job.id)).toEqual([
+      expect.objectContaining({ workerId: citizen.id, jobId: job.id }),
+    ]);
+    expect(autoNotifier.items.map((n) => n.userId)).toEqual([citizen.id]);
+    // 再逐一断言到期早的 Worker：没查 Reliability、没调 grab、全表没有
+    // 他的 Assignment（造 Tier 用的历史单除外——历史单的 Job 不是这张）。
+    expect(reliabilityCalls).not.toContain(expired.id);
+    expect(grabCalls).not.toContain(expired.id);
+    expect(
+      (await repo.listAssignments()).filter(
+        (a) => a.workerId === expired.id && a.jobId === job.id,
+      ),
+    ).toEqual([]);
+    // 谓词收到的是全部规则的 Worker，today 是奥克兰本地日。
+    expect(workRights).toHaveBeenCalledTimes(1);
+    const [ids, today] = workRights.mock.calls[0]!;
+    expect([...ids].sort()).toEqual([expired.id, citizen.id].sort());
+    expect(today).toBe(localDayKey(at));
+  });
+
+  it("到期日等于 Time Window 结束的奥克兰当地日时照常成交（到期当天算覆盖）", async () => {
+    const expiryByWorker: Record<string, string | null> = {};
+    const workRights = workRightsOf(() => expiryByWorker);
+    const { clock, repo, marketplace, grabCalls } = await setup({ workRights });
+    const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
+    const worker = await workerWithProfile(repo, "+64210000002");
+    await giveCompletedJobs(repo, worker.id, requester.id, 50, 5);
+    await repo.saveAutoGrabRule(ruleFor(worker.id));
+    // END = 2026-12-10T23:00Z 的奥克兰当地日是 2026-12-11，到期当天算覆盖。
+    expiryByWorker[worker.id] = "2026-12-11";
+    const job = await marketplace.publishJob(publishInput(requester.id));
+
+    clock.set(new Date(NOW.getTime() + MANUAL_DEADLINE_MS));
+    await marketplace.advanceToNow();
+
+    expect(grabCalls).toEqual([worker.id]);
+    expect(await assignmentsFor(repo, job.id)).toEqual([
+      expect.objectContaining({ workerId: worker.id, jobId: job.id }),
+    ]);
+    expect(workRights).toHaveBeenCalledTimes(1);
+  });
+
+  it("1 条规则时每轮只调一次 workRights，注入后不再调 verifiedWorkers", async () => {
+    const workRights = workRightsOf(() => ({}));
+    const verifiedWorkers = verifiedNever();
+    const { clock, repo, marketplace } = await setup({ workRights, verifiedWorkers });
+    const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
+    const worker = await workerWithProfile(repo, "+64210000002");
+    await repo.saveAutoGrabRule(ruleFor(worker.id));
+    // 两张到期 Job：调用次数也不随 Job 数增长。
+    await marketplace.publishJob(publishInput(requester.id));
+    await marketplace.publishJob(publishInput(requester.id));
+
+    const at = new Date(NOW.getTime() + MANUAL_DEADLINE_MS);
+    clock.set(at);
+    await marketplace.advanceToNow();
+
+    expect(workRights).toHaveBeenCalledTimes(1);
+    expect(workRights.mock.calls[0]![0]).toEqual([worker.id]);
+    expect(workRights.mock.calls[0]![1]).toBe(localDayKey(at));
+    expect(verifiedWorkers).not.toHaveBeenCalled();
+  });
+
+  it("3 条规则时每轮也只调一次 workRights，一次传入 3 位 Worker，且不再调 verifiedWorkers", async () => {
+    const workRights = workRightsOf(() => ({}));
+    const verifiedWorkers = verifiedNever();
+    const { clock, repo, marketplace } = await setup({ workRights, verifiedWorkers });
+    const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
+    const workers = [
+      await workerWithProfile(repo, "+64210000002"),
+      await workerWithProfile(repo, "+64210000003"),
+      await workerWithProfile(repo, "+64210000004"),
+    ];
+    for (const worker of workers) {
+      await repo.saveAutoGrabRule(ruleFor(worker.id));
+    }
+    await marketplace.publishJob(publishInput(requester.id));
+    await marketplace.publishJob(publishInput(requester.id));
+
+    clock.set(new Date(NOW.getTime() + MANUAL_DEADLINE_MS));
+    await marketplace.advanceToNow();
+
+    expect(workRights).toHaveBeenCalledTimes(1);
+    expect([...workRights.mock.calls[0]![0]].sort()).toEqual(
+      workers.map((w) => w.id).sort(),
+    );
+    expect(verifiedWorkers).not.toHaveBeenCalled();
+  });
+
+  it("没有启用的规则时整轮提前返回，一次都不调 workRights", async () => {
+    const workRights = workRightsOf(() => ({}));
+    const { clock, repo, marketplace } = await setup({ workRights });
+    const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
+    await marketplace.publishJob(publishInput(requester.id));
+
+    clock.set(new Date(NOW.getTime() + MANUAL_DEADLINE_MS));
+    await marketplace.advanceToNow();
+
+    expect(workRights).not.toHaveBeenCalled();
   });
 });

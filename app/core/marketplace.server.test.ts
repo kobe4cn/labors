@@ -142,7 +142,8 @@ vi.mock("../db/postgres-dispute-store", async () => {
 });
 
 // Postgres 版核验 store 同样换成内存实现（#2567）：组装给两条推送规则
-// 与 autoGrabRule（#2568）的 verifiedWorkers 闭包调到的就是这个单例，构造时登记实例，测试里好
+//（#2568 的 verifiedWorkers）与 autoGrabRule（#2758 的 workRights）的
+// 门禁闭包调到的就是这个单例，构造时登记实例，测试里好
 // 拿到它往里放核验记录。
 vi.mock("../db/postgres-identity-verification-store", async () => {
   const { InMemoryIdentityVerificationStore } = await import(
@@ -2332,10 +2333,14 @@ async function createMatchingWorker() {
 // 规则注入了 verifiedWorkers，经组装跑规则的用例里，匹配 Worker 必须
 // 已核验才收得到推送。#2756 起默认带工作权利公民（不带会被抢单门槛
 // 拦下）；显式传 null 造存量空列（身份通过、工作权利未提交）。
+// #2758：workRightsType 传 "open_work_visa" 时再传 visaExpiresOn（第三
+// 参数，YYYY-MM-DD），审核通过时按 Operator 表单口径录入签证到期日与
+// 签证号密文——缺了会被 missingVisaCiphertextOf 拒成 missing-ciphertext。
 // store 是换成内存实现的组装单例（上面的 mock）。
 async function verifyWorkerInStore(
   workerId: string,
   workRightsType: "citizen" | "resident_visa" | "open_work_visa" | null = "citizen",
+  visaExpiresOn?: string,
 ): Promise<void> {
   const store = state.identityVerificationStores.at(-1);
   if (store === undefined) throw new Error("store 应该已随组装创建");
@@ -2359,9 +2364,15 @@ async function verifyWorkerInStore(
       "v1:AAAAAAAAAAAAAAAA:BBBBBBBBBBBBBBBBBBBBBB==:TGVnYWxOYW1lQ2lwaGVydGV4dA==",
     idNumberEnc:
       "v2:CCCCCCCCCCCCCCCC:DDDDDDDDDDDDDDDDDDDDDD==:SWROdW1iZXJDaXBoZXJ0ZXh0",
+    ...(visaExpiresOn !== undefined ? { visaExpiresOn, visaNumberEnc: VISA_NUMBER_ENC } : {}),
   });
   if (!reviewed.ok) throw new Error("review 应该成功");
 }
+
+// 签证号密文（形状过 isBankAccountCiphertextShape，data 段是 "VISA888"
+// 的 base64；形状检查只看格式，不校验能否解密）。
+const VISA_NUMBER_ENC =
+  "v1:AAAAAAAAAAAAAAAA:BBBBBBBBBBBBBBBBBBBBBB==:VklTQTg4OA==";
 
 // #393 的 publishOpenJob 不带地址，不会匹配任何 Worker：这里发布带
 // 地址的 Job。默认 start 离发布 25 小时：推进时刻早于 start（过期规则
@@ -2686,6 +2697,81 @@ describe("自动抢单规则的服务端组装（#2000）", () => {
     ).toHaveLength(1);
   });
 
+  it("开放工签到期日早于 Time Window 结束日（奥克兰当地日）的 Worker 不被 Auto-Grab 选中；同一轮公民照常（#2758）", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(PUBLISHED_AT);
+    const { getServerMarketplace } = await import("./marketplace.server");
+    const marketplace = getServerMarketplace();
+    const notifier = state.notifiers[0];
+    if (notifier === undefined) {
+      throw new Error("组装后应已创建 Notifier 单例");
+    }
+
+    // 两个匹配的 Worker：citizen 是公民（没有到期日）；visaHolder 的
+    // 开放工签 2026-12-11 到期。Job 的 Time Window 结束
+    // 2026-12-11T21:00Z 是奥克兰 2026-12-12——晚于到期日，规则要跳过
+    // visaHolder（手动 Grab 的同口径拦截在 #2757）。
+    const citizen = await createMatchingWorker();
+    const visaHolder = await state.repo!.createUser({
+      phone: "+64210000009",
+      role: "worker",
+    });
+    await state.repo!.saveWorkerProfile({
+      userId: visaHolder.id,
+      homeSuburb: "Mount Eden",
+      homeCity: "Auckland",
+      radiusKm: 15,
+      categoryIds: ["general-repair"],
+      equipment: [],
+    });
+    await verifyWorkerInStore(citizen.id);
+    await verifyWorkerInStore(visaHolder.id, "open_work_visa", "2026-12-11");
+
+    const historyRequester = await state.repo!.createUser({
+      phone: "+64210000003",
+      role: "requester",
+    });
+    // visaHolder 是 senior（50 单）、citizen 是 skilled（10 单）：不按
+    // 到期日跳过时 senior 按 Tier 排在前面会先被尝试并成交，断言才挡得住。
+    await giveCompletedJobs(state.repo!, visaHolder.id, historyRequester.id, 50, 4.5);
+    await giveCompletedJobs(state.repo!, citizen.id, historyRequester.id, 10, 4.0);
+    await state.repo!.saveAutoGrabRule(ruleFor(citizen.id));
+    await state.repo!.saveAutoGrabRule(ruleFor(visaHolder.id));
+
+    const job = await publishOpenJobWithAddress(marketplace, {
+      start: new Date("2026-12-11T20:00:00.000Z"),
+      end: new Date("2026-12-11T21:00:00.000Z"),
+    });
+    expect(job.status).toBe("open");
+
+    // 手动时段过后推进一轮：公民照常被自动抢到、收到 autoGrabbed；
+    // 到期早的核验、工作权利都有效（推送照收），只是不被 Auto-Grab 选中。
+    vi.setSystemTime(new Date("2026-12-10T08:30:00.000Z"));
+    await marketplace.advanceToNow();
+
+    const assignments = (await state.repo!.listAssignments()).filter(
+      (assignment) => assignment.jobId === job.id,
+    );
+    expect(assignments).toHaveLength(1);
+    expect(assignments[0]?.workerId).toBe(citizen.id);
+    expect(
+      notifier.items.filter(
+        (n) =>
+          n.userId === visaHolder.id &&
+          n.event.kind === "autoGrabbed" &&
+          n.event.jobId === job.id,
+      ),
+    ).toEqual([]);
+    expect(
+      notifier.items.filter(
+        (n) =>
+          n.userId === citizen.id &&
+          n.event.kind === "autoGrabbed" &&
+          n.event.jobId === job.id,
+      ),
+    ).toHaveLength(1);
+  });
+
   it("生产的 dueRules 注入了 autoGrabPauseRule：Reliability 掉到门槛以下 advanceToNow 后 Worker 收到恰好一条 autoGrabPaused，规则仍是启用", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(PUBLISHED_AT);
@@ -2852,11 +2938,12 @@ describe("短信白名单的推送接线（#2471）", () => {
   });
 });
 
-// 身份核验门禁的接线（#2567 推送、#2568 Auto-Grab）：两条推送规则与
-// autoGrabRule 都注入 verifiedWorkers，
+// 身份核验门禁的接线（#2567 推送、#2568/#2758 Auto-Grab）：两条推送规则
+// 注入 verifiedWorkers，autoGrabRule 自 #2758 起注入 workRights（keys
+// 同核验名单，另带签证到期日），
 // 闭包懒取 store（组装时不能调用，否则多建一次池，上面「懒加载」用例
 // 的 poolCalls 计数会红）；调用经换成内存实现的 PG 适配器转到 store。
-describe("身份核验门禁的接线（#2567、#2568）", () => {
+describe("身份核验门禁的接线（#2567、#2568、#2758）", () => {
   it("两条推送规则都注入 verifiedWorkers，调用转到 IdentityVerificationStore.verifiedWorkerIds", async () => {
     const { getServerMarketplace } = await import("./marketplace.server");
     getServerMarketplace();
@@ -2878,28 +2965,34 @@ describe("身份核验门禁的接线（#2567、#2568）", () => {
     ).resolves.toEqual(new Set(["worker-verified"]));
   });
 
-  it("autoGrabRule 注入 verifiedWorkers，调用转到 IdentityVerificationStore.verifiedWorkerIds（#2568）", async () => {
+  it("autoGrabRule 注入 workRights，调用转到 IdentityVerificationStore.currentWorkRights 并带回签证到期日（#2758）", async () => {
     const { getServerMarketplace } = await import("./marketplace.server");
     getServerMarketplace();
 
     expect(state.autoGrabRuleDeps).toHaveLength(1);
-    const autoGrabVerified = state.autoGrabRuleDeps[0]!.verifiedWorkers;
-    expect(typeof autoGrabVerified).toBe("function");
+    const autoGrabWorkRights = state.autoGrabRuleDeps[0]!.workRights;
+    expect(typeof autoGrabWorkRights).toBe("function");
 
     await verifyWorkerInStore("worker-verified");
 
-    await expect(
-      autoGrabVerified!(["worker-verified", "worker-none"], "2026-12-22"),
-    ).resolves.toEqual(new Set(["worker-verified"]));
+    const rights = await autoGrabWorkRights!(
+      ["worker-verified", "worker-none"],
+      "2026-12-22",
+    );
+    // 公民：在名单里、没有到期日（null）；没提交过的不在 Map 里。
+    expect(rights.get("worker-verified")).toMatchObject({
+      visaExpiresOn: null,
+    });
+    expect(rights.has("worker-none")).toBe(false);
   });
 
-  it("只通过身份核验、工作权利未提交（存量空列）的 Worker 不在 verifiedWorkers 名单里（#2756）", async () => {
+  it("只通过身份核验、工作权利未提交（存量空列）的 Worker：推送的 verifiedWorkers 与 Auto-Grab 的 workRights 都不含他（#2756）", async () => {
     const { getServerMarketplace } = await import("./marketplace.server");
     getServerMarketplace();
 
     const newJobVerified = state.newJobPushRuleDeps[0]!.verifiedWorkers;
     const openPhaseVerified = state.openPhasePushRuleDeps[0]!.verifiedWorkers;
-    const autoGrabVerified = state.autoGrabRuleDeps[0]!.verifiedWorkers;
+    const autoGrabWorkRights = state.autoGrabRuleDeps[0]!.workRights;
 
     // 存量记录：身份核验通过、工作权利列为空——推送与 Auto-Grab 的
     // 名单一律不含（读作「工作权利未提交」）。
@@ -2912,7 +3005,7 @@ describe("身份核验门禁的接线（#2567、#2568）", () => {
       openPhaseVerified!(["worker-legacy"], "2026-12-22"),
     ).resolves.toEqual(new Set());
     await expect(
-      autoGrabVerified!(["worker-legacy"], "2026-12-22"),
-    ).resolves.toEqual(new Set());
+      autoGrabWorkRights!(["worker-legacy"], "2026-12-22"),
+    ).resolves.toEqual(new Map());
   });
 });
