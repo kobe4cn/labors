@@ -30,6 +30,10 @@ export default {
   // 已判 No-show 的 grabbed 单的详情页状态签（#2660）：Worker 是被
   // 规则判定的，不是主动退出，不再用 withdrawn 的「Worker withdrew」。
   "requester.status.noShow": "No-show",
+  // 误判申诉成立后的状态签（#2734）：只在 Job 仍是 grabbed（cancelNoShow
+  // 成立）时替换 No-show 状态签；Job 已取消 / 重新放出成 open 时照旧
+  // 显示 Job 状态（#2734 的 sandcastle:decided 选 A）。
+  "requester.status.noShowOverturned": "No-show overturned (appeal upheld)",
   // 发布工单页（#168）
   "requester.postJob.metaTitle": "Post a job · Worko",
   "requester.postJob.title": "Post a job",
@@ -411,6 +415,13 @@ export default {
   "requester.jobDetail.noShow.extendEndLabel": "New Time Window end",
   "requester.jobDetail.noShow.extendInvalid": "The end time is invalid",
   "requester.jobDetail.noShow.extendReopen": "Extend and re-release",
+  // 误判申诉成立后的卡片（#2734）：卡片只显示标记（与状态签共用
+  // requester.status.noShowOverturned）、裁定时间一行与时间线，没有
+  // 时限、退款和按钮。时间线两个节点的标签由 noShowTimelineItems 的
+  // 调用方传入，key 与 Worker / Operator 字典各自独立。
+  "requester.jobDetail.noShow.overturnedAt": "Overturned at",
+  "requester.jobDetail.noShow.timelineNode": "No-show",
+  "requester.jobDetail.noShow.timelineNode.appealUpheld": "Appeal upheld",
   // 发布时金额卡（#695 拆 4d-4）：Grab 前取消的单显示发布那一刻的价格。
   "requester.jobDetail.originalAmounts.title": "Amount at publish",
   // 取消后的退款金额区标题。
