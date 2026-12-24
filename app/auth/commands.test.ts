@@ -75,6 +75,7 @@ import { localDayKey } from "../i18n/datetime";
 import { requesterJobRows } from "../requester/job-rows";
 import {
   IDENTITY_EXPIRED_ON,
+  IDENTITY_VALID_UNTIL,
   seedIdentityRecord,
 } from "../test/identity-fixtures";
 import { workerEarnings } from "../worker/earnings";
@@ -11520,6 +11521,57 @@ describe("手动 Grab 的身份核验门槛（#2519，ADR 0021）", () => {
       seed: (store) =>
         seedIdentityRecord(store, "worker-1", "verified", IDENTITY_EXPIRED_ON),
     },
+    {
+      // #2756：身份核验通过但工作权利列为空的存量记录读作「未提交」。
+      name: "身份已通过但工作权利未提交（存量空列）",
+      seed: (store) =>
+        seedIdentityRecord(
+          store,
+          "worker-1",
+          "verified",
+          IDENTITY_VALID_UNTIL,
+          null,
+        ),
+    },
+    {
+      // #2756：身份此前已通过，重新提交的工作权利待审核（最新记录不是
+      // verified）——工作权利仍未通过。
+      name: "工作权利待审核（身份此前已通过）",
+      seed: async (store) => {
+        await seedIdentityRecord(
+          store,
+          "worker-1",
+          "verified",
+          IDENTITY_VALID_UNTIL,
+          null,
+        );
+        await seedIdentityRecord(store, "worker-1", "pending");
+      },
+    },
+    {
+      // #2756：重新提交被驳回后，最新一条 verified 仍是没带工作权利的
+      // 存量记录——工作权利仍未通过。
+      name: "工作权利已驳回（身份此前已通过）",
+      seed: async (store) => {
+        await seedIdentityRecord(
+          store,
+          "worker-1",
+          "verified",
+          IDENTITY_VALID_UNTIL,
+          null,
+        );
+        await seedIdentityRecord(store, "worker-1", "rejected");
+      },
+    },
+    {
+      // #2756：证件仍有效但开放工签的签证到期日已过——工作权利失效。
+      name: "签证已过期（证件仍有效）",
+      seed: (store) =>
+        seedIdentityRecord(store, "worker-1", "verified", IDENTITY_VALID_UNTIL, {
+          type: "open_work_visa",
+          visaExpiresOn: IDENTITY_EXPIRED_ON,
+        }),
+    },
   ];
 
   it.each(UNVERIFIED)(
@@ -11585,6 +11637,41 @@ describe("手动 Grab 的身份核验门槛（#2519，ADR 0021）", () => {
     });
     expect(checkedIn.status).toBe("checkedIn");
     expect((await repo.getAssignment(assignment.id))?.status).toBe("checkedIn");
+    const submitted = await worker.submitCompletionEvidence(assignment.id, {
+      photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
+      note: { text: "Fridge moved downstairs.", lang: "en" },
+    });
+    expect(submitted.status).toBe("evidenceSubmitted");
+    expect((await repo.getAssignment(assignment.id))?.status).toBe(
+      "evidenceSubmitted",
+    );
+  });
+
+  it("签证过期后新的 Grab 被拒，已持有的 Assignment 照常推进到交付（#2756）", async () => {
+    const { repo, marketplace, identity, worker, job } =
+      await seedIdentityGate();
+    await seedIdentityRecord(identity, "worker-1", "verified", IDENTITY_VALID_UNTIL, {
+      type: "open_work_visa",
+      visaExpiresOn: "2090-01-01",
+    });
+    const assignment = await worker.grab(job.id);
+    expect(assignment.status).toBe("grabbed");
+
+    // 更新的一条通过记录签证已过期：最新 verified 记录的工作权利决定
+    // 是否还能 Grab，已持有的 Assignment 不受影响。
+    await seedIdentityRecord(identity, "worker-1", "verified", IDENTITY_VALID_UNTIL, {
+      type: "open_work_visa",
+      visaExpiresOn: IDENTITY_EXPIRED_ON,
+    });
+    const second = await openJob(marketplace, true);
+    await expectIdentityRejected(worker, second.id);
+    expect((await repo.getJob(second.id))?.status).toBe("open");
+
+    openCheckInClock(job);
+    const checkedIn = await worker.checkIn(assignment.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    expect(checkedIn.status).toBe("checkedIn");
     const submitted = await worker.submitCompletionEvidence(assignment.id, {
       photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
       note: { text: "Fridge moved downstairs.", lang: "en" },
