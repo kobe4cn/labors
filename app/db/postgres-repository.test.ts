@@ -102,6 +102,7 @@ import {
   ID_NUMBER_ENC,
   identityVerificationStoreContract,
   LEGAL_NAME_ENC,
+  VISA_NUMBER_ENC,
 } from "../core/identity-verification-contract";
 import { workerBanContract } from "../core/worker-ban-contract";
 import {
@@ -12432,6 +12433,110 @@ describePg("PostgresIdentityVerificationStore（#2530）", () => {
          VALUES ('iv-2', 'worker-1', 'passport', '2027-01-31', 'p.jpg', 's.jpg', 'pending', now())`,
       ),
     ).rejects.toMatchObject({ code: "23505" });
+  });
+
+  // 工作权利 CHECK（#2751，迁移 0097）：类型限三值；签发国只有护照件可
+  // 非空；open_work_visa 的 verified 必须带签证到期日与签证号密文，
+  // citizen / resident_visa 的这两列必须为空；存量风格（新列全 NULL）
+  // 与待审核的 open_work_visa 都能插。绕过 Store 直接 SQL 插入，断言
+  // 撞的正是新加的约束。
+  it("工作权利 CHECK（#2751）：非法类型、非护照的签发国、签证字段与类型 / 状态不一致都撞 23514，合法与存量风格能插", async () => {
+    await seedContractWorkers();
+    const insert = (
+      id: string,
+      overrides: {
+        documentType?: string;
+        status?: string;
+        workRightsType?: string;
+        passportCountry?: string;
+        visaExpiresOn?: string;
+        visaNumberEnc?: string;
+      } = {},
+    ) =>
+      pool.query(
+        `INSERT INTO worker_identity_verifications
+           (id, worker_id, document_type, expires_on, id_photo_ref, selfie_ref, status, submitted_at,
+            legal_name_enc, id_number_enc, work_rights_type, passport_country, visa_expires_on, visa_number_enc)
+         VALUES ($1, 'worker-1', $2, '2027-06-30', 'p.jpg', 's.jpg', $3, now(),
+                 $4, $5, $6, $7, $8, $9)`,
+        [
+          id,
+          overrides.documentType ?? "passport",
+          overrides.status ?? "verified",
+          LEGAL_NAME_ENC,
+          ID_NUMBER_ENC,
+          overrides.workRightsType ?? null,
+          overrides.passportCountry ?? null,
+          overrides.visaExpiresOn ?? null,
+          overrides.visaNumberEnc ?? null,
+        ],
+      );
+    // 违例：各撞在新加的 CHECK 上（错误带约束名，见 payout_lines 的先例）。
+    await expect(
+      insert("iv-bogus-type", { workRightsType: "robot" }),
+    ).rejects.toMatchObject({
+      code: "23514",
+      constraint: "worker_identity_verifications_work_rights_type_check",
+    });
+    await expect(
+      insert("iv-country-on-licence", {
+        documentType: "nz_driver_licence",
+        passportCountry: "nz",
+      }),
+    ).rejects.toMatchObject({
+      code: "23514",
+      constraint: "worker_identity_verifications_passport_country_check",
+    });
+    await expect(
+      insert("iv-bogus-country", { passportCountry: "jp" }),
+    ).rejects.toMatchObject({
+      code: "23514",
+      constraint: "worker_identity_verifications_passport_country_check",
+    });
+    await expect(
+      insert("iv-open-verified-missing-visa", {
+        workRightsType: "open_work_visa",
+      }),
+    ).rejects.toMatchObject({
+      code: "23514",
+      constraint: "worker_identity_verifications_work_rights_visa_fields_check",
+    });
+    await expect(
+      insert("iv-citizen-with-visa", {
+        workRightsType: "citizen",
+        visaExpiresOn: "2027-09-30",
+        visaNumberEnc: VISA_NUMBER_ENC,
+      }),
+    ).rejects.toMatchObject({
+      code: "23514",
+      constraint: "worker_identity_verifications_work_rights_visa_fields_check",
+    });
+    // 合法：verified + open_work_visa 两签证字段齐全。
+    await insert("iv-open-verified-ok", {
+      workRightsType: "open_work_visa",
+      passportCountry: "nz",
+      visaExpiresOn: "2027-09-30",
+      visaNumberEnc: VISA_NUMBER_ENC,
+    });
+    // 合法：pending + open_work_visa（签证字段还没录入，CHECK 不约束）。
+    await insert("iv-open-pending", {
+      status: "pending",
+      workRightsType: "open_work_visa",
+      passportCountry: "au",
+    });
+    // 合法：存量风格——新列全 NULL 的 verified 记录（迁移前的行）。
+    await insert("iv-legacy-nulls");
+    // 合法：citizen + 签发国（护照件）。
+    await insert("iv-citizen-ok", { workRightsType: "citizen", passportCountry: "nz" });
+    const rows = await pool.query(
+      "SELECT id FROM worker_identity_verifications ORDER BY id",
+    );
+    expect(rows.rows.map((row: { id: string }) => row.id)).toEqual([
+      "iv-citizen-ok",
+      "iv-legacy-nulls",
+      "iv-open-pending",
+      "iv-open-verified-ok",
+    ]);
   });
 
   it("Operator 通过（#2593）：两列落库的是不含明文、当前密钥用 workerId 解得回的密文，expires_on 是 Operator 改过的值，读回的通知 verified: true", async () => {

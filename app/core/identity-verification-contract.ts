@@ -37,6 +37,9 @@ export const LEGAL_NAME_ENC =
   "v1:AAAAAAAAAAAAAAAA:BBBBBBBBBBBBBBBBBBBBBB==:TGVnYWxOYW1lQ2lwaGVydGV4dA==";
 export const ID_NUMBER_ENC =
   "v2:CCCCCCCCCCCCCCCC:DDDDDDDDDDDDDDDDDDDDDD==:SWROdW1iZXJDaXBoZXJ0ZXh0";
+/** 签证号密文示例（假密文，形状同上；#2751）。 */
+export const VISA_NUMBER_ENC =
+  "v1:EEEEEEEEEEEEEEEE:FFFFFFFFFFFFFFFFFFFFFF==:VmlzYU51bWJlckNpcGhlcnRleHQ=";
 const REJECT_REASON = "Photo is too blurry to read the licence number";
 /** 命中 findByPhotoRef 用的合法 photo ref（randomUUID 的小写 36 位 UUID 形状）。 */
 const ID_PHOTO_REF = "3fa85f64-5717-4562-b3fc-2c963f66afa6";
@@ -53,6 +56,7 @@ async function verify(
   workerId: string,
   id: string,
   overrides?: Partial<IdentityVerificationSubmission>,
+  reviewOverrides?: Partial<IdentityVerificationReview>,
 ): Promise<IdentityVerification> {
   const submitted = await store.submit(submissionFor(workerId, id, overrides));
   if (!submitted.ok) throw new Error("submit 应该成功");
@@ -62,6 +66,7 @@ async function verify(
     at: REVIEWED_AT,
     legalNameEnc: LEGAL_NAME_ENC,
     idNumberEnc: ID_NUMBER_ENC,
+    ...reviewOverrides,
   });
   if (!reviewed.ok) throw new Error("review 应该成功");
   return reviewed.record;
@@ -106,6 +111,18 @@ function expectSameRecord(
   expect(actual?.idPhotoDeletedAt?.getTime()).toBe(expected.idPhotoDeletedAt?.getTime());
   expect(actual?.legalNameEnc).toBe(expected.legalNameEnc);
   expect(actual?.idNumberEnc).toBe(expected.idNumberEnc);
+  // 工作权利字段（#2751）：可空字段不写该键，两边都按 undefined 比对。
+  expect(actual?.workRightsType).toBe(expected.workRightsType);
+  expect(actual?.passportCountry).toBe(expected.passportCountry);
+  expect(actual?.workRightsProofRef).toBe(expected.workRightsProofRef);
+  expect(actual?.workRightsProofDeletedAt?.getTime()).toBe(
+    expected.workRightsProofDeletedAt?.getTime(),
+  );
+  expect(actual?.visaExpiresOn).toBe(expected.visaExpiresOn);
+  expect(actual?.visaNumberEnc).toBe(expected.visaNumberEnc);
+  expect(actual?.workRightsExpiryNotifiedAt?.getTime()).toBe(
+    expected.workRightsExpiryNotifiedAt?.getTime(),
+  );
 }
 
 export function identityVerificationStoreContract(
@@ -596,6 +613,310 @@ export function identityVerificationStoreContract(
       expect(await store.verifiedWorkerIds(["../worker-1", "worker-1"], TODAY)).toEqual(
         new Set(["worker-1"]),
       );
+    });
+
+    // 工作权利字段（#2751，ADR 0023）：提交写类型 / 签发国 / 证明 ref，
+    // 审核写 Operator 确认的类型与签证字段（到期日 + 签证号密文）。
+    describe("工作权利字段：提交与审核（#2751）", () => {
+      /** 证明文件 ref（UUID 形状，findByPhotoRef 用例共用）。 */
+      const PROOF_REF = "11cba6a9-52de-4b30-9bb1-e0a90cc3ef55";
+      /** 没有任何记录用过的合法 ref（「没命中」用例）。 */
+      const UNUSED_REF = "22cba6a9-52de-4b30-9bb1-e0a90cc3ef66";
+
+      /**
+       * 提交并通过一条带工作权利的核验：护照件 + 指定类型，审核按
+       * reviewOverrides 通过（默认沿用提交的类型）。
+       */
+      async function verifyWithRights(
+        workerId: string,
+        id: string,
+        submission: Partial<IdentityVerificationSubmission>,
+        review: Partial<IdentityVerificationReview> = {},
+      ): Promise<IdentityVerification> {
+        return verify(store, workerId, id, {
+          documentType: "passport",
+          workRightsProofRef: PROOF_REF,
+          ...submission,
+        }, review);
+      }
+
+      it("submit 写入工作权利类型、护照签发国与证明 ref，latestFor 读回", async () => {
+        const result = await store.submit(
+          submissionFor("worker-1", "iv-1", {
+            documentType: "passport",
+            workRightsType: "citizen",
+            passportCountry: "nz",
+            workRightsProofRef: PROOF_REF,
+          }),
+        );
+        if (!result.ok) throw new Error("submit 应该成功");
+        expect(result.record.workRightsType).toBe("citizen");
+        expect(result.record.passportCountry).toBe("nz");
+        expect(result.record.workRightsProofRef).toBe(PROOF_REF);
+        expectSameRecord(await store.latestFor("worker-1"), result.record);
+      });
+
+      it("submit：驾照提交传了 passportCountry 也不存（CHECK 只允许护照件非空）", async () => {
+        const result = await store.submit(
+          submissionFor("worker-1", "iv-1", {
+            documentType: "nz_driver_licence",
+            workRightsType: "citizen",
+            passportCountry: "nz",
+          }),
+        );
+        if (!result.ok) throw new Error("submit 应该成功");
+        expect(result.record.passportCountry).toBeUndefined();
+        expect((await store.latestFor("worker-1"))?.passportCountry).toBeUndefined();
+      });
+
+      it("review 通过确认 open_work_visa：写确认类型、签证到期日与签证号密文（#2750 decided 第 5 条）", async () => {
+        await verifyWithRights(
+          "worker-1",
+          "iv-1",
+          { workRightsType: "citizen" },
+          // Operator 改判为开放工签：确认类型 + 录入签证到期日与密文。
+          {
+            workRightsType: "open_work_visa",
+            visaExpiresOn: "2027-09-30",
+            visaNumberEnc: VISA_NUMBER_ENC,
+          },
+        );
+        const latest = await store.latestFor("worker-1");
+        expect(latest?.status).toBe("verified");
+        expect(latest?.workRightsType).toBe("open_work_visa");
+        expect(latest?.visaExpiresOn).toBe("2027-09-30");
+        expect(latest?.visaNumberEnc).toBe(VISA_NUMBER_ENC);
+      });
+
+      it("review 通过确认 citizen：传入的签证到期日与密文一律不落库（CHECK 要求两列为空）", async () => {
+        await verifyWithRights(
+          "worker-1",
+          "iv-1",
+          { workRightsType: "open_work_visa" },
+          // Operator 改判为公民：即便请求里带了签证字段也不写。
+          {
+            workRightsType: "citizen",
+            visaExpiresOn: "2027-09-30",
+            visaNumberEnc: VISA_NUMBER_ENC,
+          },
+        );
+        const latest = await store.latestFor("worker-1");
+        expect(latest?.workRightsType).toBe("citizen");
+        expect(latest?.visaExpiresOn).toBeUndefined();
+        expect(latest?.visaNumberEnc).toBeUndefined();
+      });
+
+      it("review 通过不给 workRightsType：保留提交时的类型（expiresOn 的 #2591 同一口径）", async () => {
+        await verifyWithRights("worker-1", "iv-1", { workRightsType: "resident_visa" });
+        const latest = await store.latestFor("worker-1");
+        expect(latest?.workRightsType).toBe("resident_visa");
+      });
+
+      it("提交时 open_work_visa、审核不给类型且缺签证字段：missing-ciphertext 且记录保持 pending", async () => {
+        const submitted = await store.submit(
+          submissionFor("worker-1", "iv-1", {
+            documentType: "passport",
+            workRightsType: "open_work_visa",
+          }),
+        );
+        if (!submitted.ok) throw new Error("submit 应该成功");
+        // 不给 workRightsType：生效类型回落到提交时的 open_work_visa，
+        // 签证字段缺失同样要挡（否则会写出撞 CHECK 的记录）。
+        const result = await store.review("iv-1", {
+          verified: true,
+          reviewerId: "operator-1",
+          at: REVIEWED_AT,
+          legalNameEnc: LEGAL_NAME_ENC,
+          idNumberEnc: ID_NUMBER_ENC,
+        });
+        expect(result).toEqual({ ok: false, error: "missing-ciphertext" });
+        const latest = await store.latestFor("worker-1");
+        expect(latest?.status).toBe("pending");
+        expect(latest?.workRightsType).toBe("open_work_visa");
+        expect(latest?.reviewedBy).toBeUndefined();
+        expect(latest?.visaNumberEnc).toBeUndefined();
+      });
+
+      it.each([
+        ["缺签证到期日", { visaNumberEnc: VISA_NUMBER_ENC }],
+        ["到期日是空串", { visaExpiresOn: "", visaNumberEnc: VISA_NUMBER_ENC }],
+        ["缺签证号密文", { visaExpiresOn: "2027-09-30" }],
+        ["签证号是明文不是密文", { visaExpiresOn: "2027-09-30", visaNumberEnc: "VZ123456" }],
+      ])("review 通过确认 open_work_visa 但%s：missing-ciphertext 且记录保持 pending", async (_label, fields) => {
+        const submitted = await store.submit(
+          submissionFor("worker-1", "iv-1", {
+            documentType: "passport",
+            workRightsType: "open_work_visa",
+          }),
+        );
+        if (!submitted.ok) throw new Error("submit 应该成功");
+        const result = await store.review("iv-1", {
+          verified: true,
+          reviewerId: "operator-1",
+          at: REVIEWED_AT,
+          legalNameEnc: LEGAL_NAME_ENC,
+          idNumberEnc: ID_NUMBER_ENC,
+          workRightsType: "open_work_visa",
+          ...fields,
+        });
+        expect(result).toEqual({ ok: false, error: "missing-ciphertext" });
+        const latest = await store.latestFor("worker-1");
+        expect(latest?.status).toBe("pending");
+        expect(latest?.visaExpiresOn).toBeUndefined();
+        expect(latest?.visaNumberEnc).toBeUndefined();
+        expect(latest?.reviewedBy).toBeUndefined();
+      });
+
+      it("review 驳回：提交时的工作权利类型与证明 ref 保留，传入的确认类型与签证字段一律不落库", async () => {
+        const submitted = await store.submit(
+          submissionFor("worker-1", "iv-1", {
+            documentType: "passport",
+            workRightsType: "open_work_visa",
+            passportCountry: "au",
+            workRightsProofRef: PROOF_REF,
+          }),
+        );
+        if (!submitted.ok) throw new Error("submit 应该成功");
+        const result = await store.review("iv-1", {
+          verified: false,
+          reason: REJECT_REASON,
+          reviewerId: "operator-1",
+          at: REVIEWED_AT,
+          workRightsType: "citizen",
+          visaExpiresOn: "2027-09-30",
+          visaNumberEnc: VISA_NUMBER_ENC,
+        });
+        expect(result.ok).toBe(true);
+        const latest = await store.latestFor("worker-1");
+        expect(latest?.status).toBe("rejected");
+        expect(latest?.workRightsType).toBe("open_work_visa");
+        expect(latest?.passportCountry).toBe("au");
+        expect(latest?.workRightsProofRef).toBe(PROOF_REF);
+        expect(latest?.visaExpiresOn).toBeUndefined();
+        expect(latest?.visaNumberEnc).toBeUndefined();
+      });
+
+      it("findByPhotoRef 命中工作权利证明 ref 返回 kind: id（与证件照同一访问控制）", async () => {
+        const approved = await verifyWithRights("worker-1", "iv-1", {
+          workRightsType: "citizen",
+          passportCountry: "nz",
+        });
+        const found = await store.findByPhotoRef(PROOF_REF);
+        expect(found?.kind).toBe("id");
+        expectSameRecord(found?.record, approved);
+        // 没有任何记录用过的合法 ref：null。
+        expect(await store.findByPhotoRef(UNUSED_REF)).toBeNull();
+      });
+    });
+
+    // currentWorkRights（#2751）：与 verifiedWorkerIds 同口径的批量查询，
+    // 给抢单门槛与 Auto-Grab 的后续票用。
+    describe("currentWorkRights（#2751）", () => {
+      /** 通过一条开放工签核验（审核录入签证到期日与密文）。 */
+      async function verifyOpenWorkVisa(
+        workerId: string,
+        id: string,
+        visaExpiresOn: string,
+        overrides?: Partial<IdentityVerificationSubmission>,
+      ): Promise<IdentityVerification> {
+        return verify(store, workerId, id, {
+          documentType: "passport",
+          workRightsType: "open_work_visa",
+          ...overrides,
+        }, { visaExpiresOn, visaNumberEnc: VISA_NUMBER_ENC });
+      }
+
+      it("公民返回 type 与 null 到期日；存量（列为空）与只提交身份的不返回", async () => {
+        await verify(store, "worker-1", "iv-1", {
+          documentType: "passport",
+          workRightsType: "citizen",
+          passportCountry: "nz",
+        });
+        await verify(store, "worker-2", "iv-2"); // 只提交身份核验（未提交工作权利）
+        const rights = await store.currentWorkRights(
+          ["worker-1", "worker-2", "worker-3"],
+          TODAY,
+        );
+        expect(rights.get("worker-1")).toEqual({ type: "citizen", visaExpiresOn: null });
+        expect(rights.has("worker-2")).toBe(false);
+        expect(rights.has("worker-3")).toBe(false);
+      });
+
+      it("开放工签到期日等于 today 仍返回，早于 today 不返回（新西兰当地日口径）", async () => {
+        await verifyOpenWorkVisa("worker-1", "iv-1", EXPIRES_TODAY);
+        await verifyOpenWorkVisa("worker-2", "iv-2", EXPIRES_YESTERDAY);
+        const rights = await store.currentWorkRights(["worker-1", "worker-2"], TODAY);
+        expect(rights.get("worker-1")).toEqual({
+          type: "open_work_visa",
+          visaExpiresOn: EXPIRES_TODAY,
+        });
+        expect(rights.has("worker-2")).toBe(false);
+      });
+
+      it("证件过期（expiresOn 早于 today）不返回：verifiedWorkerIds 同口径", async () => {
+        await verify(store, "worker-1", "iv-1", {
+          documentType: "passport",
+          workRightsType: "citizen",
+          expiresOn: EXPIRES_YESTERDAY,
+        });
+        await verify(store, "worker-2", "iv-2", {
+          documentType: "passport",
+          workRightsType: "citizen",
+          expiresOn: EXPIRES_TODAY,
+        });
+        const rights = await store.currentWorkRights(["worker-1", "worker-2"], TODAY);
+        expect(rights.has("worker-1")).toBe(false);
+        expect(rights.get("worker-2")).toEqual({ type: "citizen", visaExpiresOn: null });
+      });
+
+      it("以最新一条 verified 为准：重新提交待审核仍返回旧通过；新通过取代旧通过", async () => {
+        await verifyOpenWorkVisa("worker-1", "iv-1", "2027-03-01");
+        await store.submit(submissionFor("worker-1", "iv-2", {
+          documentType: "passport",
+          workRightsType: "open_work_visa",
+        }));
+        // 待审核期间旧通过仍有效（签证也没过期）。
+        let rights = await store.currentWorkRights(["worker-1"], TODAY);
+        expect(rights.get("worker-1")).toEqual({
+          type: "open_work_visa",
+          visaExpiresOn: "2027-03-01",
+        });
+        // 新通过取代旧通过：Operator 把重交的记录确认为公民（改判）。
+        const reviewed = await store.review("iv-2", {
+          verified: true,
+          reviewerId: "operator-1",
+          at: REVIEWED_AT,
+          legalNameEnc: LEGAL_NAME_ENC,
+          idNumberEnc: ID_NUMBER_ENC,
+          workRightsType: "citizen",
+        });
+        expect(reviewed.ok).toBe(true);
+        rights = await store.currentWorkRights(["worker-1"], TODAY);
+        expect(rights.get("worker-1")).toEqual({ type: "citizen", visaExpiresOn: null });
+      });
+
+      it("多个 Worker 一次查回各自的；空数组返回空 Map；形状不合格的 id 按没有处理", async () => {
+        await verify(store, "worker-1", "iv-1", {
+          documentType: "passport",
+          workRightsType: "resident_visa",
+        });
+        await verifyOpenWorkVisa("worker-2", "iv-2", "2028-01-01");
+        const rights = await store.currentWorkRights(["worker-1", "worker-2"], TODAY);
+        expect(rights.get("worker-1")).toEqual({
+          type: "resident_visa",
+          visaExpiresOn: null,
+        });
+        expect(rights.get("worker-2")).toEqual({
+          type: "open_work_visa",
+          visaExpiresOn: "2028-01-01",
+        });
+        expect(await store.currentWorkRights([], TODAY)).toEqual(new Map());
+        const mixed = await store.currentWorkRights(
+          ["../worker-1", "worker-1\u0000", "worker-1"],
+          TODAY,
+        );
+        expect([...mixed.keys()]).toEqual(["worker-1"]);
+      });
     });
 
     async function reject(

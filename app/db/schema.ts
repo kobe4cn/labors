@@ -29,6 +29,8 @@ import type {
 import type {
   IdentityDocumentType,
   IdentityVerificationStatus,
+  PassportCountry,
+  WorkRightsType,
 } from "../core/identity-verification";
 import type { WorkerBanAction } from "../core/worker-ban-state";
 import type { GatewayRefundStatus, NotificationEvent } from "../core/ports";
@@ -1773,10 +1775,12 @@ export const workerCredentials = pgTable(
  * Worker 身份核验记录（#2513 拆 1/3，#2530）：记录只追加——重新提交是
  * 再写一条新记录，状态不回退（同 workerCredentials 的口径）。姓名与
  * 证件号只存密文（legal_name_enc / id_number_enc），审核通过时才写入，
- * 加解密在命令层（#2517，银行账号同一套密钥）；证件照 / 自拍 ref 与
- * 密文都是隐私数据，不进日志。部分唯一索引挡「同一 Worker 重复
- * pending」的并发写入；expires_on 是 YYYY-MM-DD 的新西兰当地日，
- * 过期不改写本表（读取时判定，#2531）。
+ * 加解密在命令层（#2517，银行账号同一套密钥）；工作权利字段（#2751，
+ * ADR 0023：类型、签发国、证明 ref、签证到期日与签证号密文）同一次
+ * 提交与审核写入，签证号密文任何页面不解密回显；证件照 / 自拍 / 工作
+ * 权利证明 ref 与密文都是隐私数据，不进日志。部分唯一索引挡「同一
+ * Worker 重复 pending」的并发写入；expires_on / visa_expires_on 是
+ * YYYY-MM-DD 的新西兰当地日，过期不改写本表（读取时判定，#2531）。
  */
 export const workerIdentityVerifications = pgTable(
   "worker_identity_verifications",
@@ -1804,6 +1808,25 @@ export const workerIdentityVerifications = pgTable(
     }),
     legalNameEnc: text("legal_name_enc"),
     idNumberEnc: text("id_number_enc"),
+    // 工作权利核验字段（#2751，ADR 0023）：全部可空——存量记录与只提交
+    // 身份核验的记录各列为空，读出为「未提交」。visa_expires_on 是
+    // YYYY-MM-DD 的新西兰当地日（#2750 decided 第 4 条）；visa_number_enc
+    // 与姓名 / 证件号同一套密文（字段域 identity:visa_number:，任何页面
+    // 不解密回显）；证明文件 ref 的访问控制与证件照相同（kind "id"）；
+    // 到期提醒时刻由后续票写。
+    workRightsType: text("work_rights_type").$type<WorkRightsType>(),
+    passportCountry: text("passport_country").$type<PassportCountry>(),
+    workRightsProofRef: text("work_rights_proof_ref"),
+    workRightsProofDeletedAt: timestamp("work_rights_proof_deleted_at", {
+      withTimezone: true,
+      mode: "date",
+    }),
+    visaExpiresOn: date("visa_expires_on", { mode: "string" }),
+    visaNumberEnc: text("visa_number_enc"),
+    workRightsExpiryNotifiedAt: timestamp("work_rights_expiry_notified_at", {
+      withTimezone: true,
+      mode: "date",
+    }),
     seq: bigserial("seq", { mode: "number" }).notNull().unique(),
   },
   (table) => [
@@ -1819,12 +1842,36 @@ export const workerIdentityVerifications = pgTable(
       "worker_identity_verifications_verified_needs_ciphertext",
       sql`${table.status} <> 'verified' OR (${table.legalNameEnc} IS NOT NULL AND ${table.idNumberEnc} IS NOT NULL)`,
     ),
+    // 工作权利类型与签发国的白名单；签发国只有护照件可以非空（#2750
+    // decided 第 1 条：不改 document_type 的取值，单列放签发国）。
+    check(
+      "worker_identity_verifications_work_rights_type_check",
+      sql`${table.workRightsType} IS NULL OR ${table.workRightsType} in ('citizen', 'resident_visa', 'open_work_visa')`,
+    ),
+    check(
+      "worker_identity_verifications_passport_country_check",
+      sql`${table.passportCountry} IS NULL OR (${table.documentType} = 'passport' AND ${table.passportCountry} in ('nz', 'au', 'other'))`,
+    ),
+    // 签证字段的一致性（#2751）：公民 / 居民签证不收到期日和签证号（两列
+    // 必须为空）；open_work_visa 的通过记录必须两项都带（待审核还没录入，
+    // 不约束）。存量行三列全空、落在第三个分支，不会违反。
+    check(
+      "worker_identity_verifications_work_rights_visa_fields_check",
+      sql`(${table.workRightsType} in ('citizen', 'resident_visa') AND ${table.visaExpiresOn} IS NULL AND ${table.visaNumberEnc} IS NULL)
+          OR (${table.workRightsType} = 'open_work_visa' AND (${table.status} <> 'verified' OR (${table.visaExpiresOn} IS NOT NULL AND ${table.visaNumberEnc} IS NOT NULL)))
+          OR ${table.workRightsType} IS NULL`,
+    ),
     index("worker_identity_verifications_worker_id_seq_idx").on(
       table.workerId,
       table.seq,
     ),
     index("worker_identity_verifications_id_photo_ref_idx").on(table.idPhotoRef),
     index("worker_identity_verifications_selfie_ref_idx").on(table.selfieRef),
+    // 工作权利证明文件 ref（#2751）：findByPhotoRef 按它命中，与两个兄弟
+    // ref 列同一待遇。
+    index("worker_identity_verifications_work_rights_proof_ref_idx").on(
+      table.workRightsProofRef,
+    ),
     // #2524 的保留规则按「未删证件照」找候选，部分索引只收未删的行。
     index("worker_identity_verifications_id_photo_not_deleted_idx")
       .on(table.idPhotoDeletedAt)

@@ -1266,6 +1266,124 @@ describe("/photos/:ref loader：身份核验证件照", () => {
   );
 });
 
+// 工作权利证明文件（#2751，ADR 0023）：核验记录的 workRightsProofRef 与
+// 证件照同一访问控制（findByPhotoRef 对它返回同一个 kind "id"）：只给
+// Operator（general / finance 两档），上传者本人 Worker、别的 Worker、
+// Requester 一律 404。记录是护照件 + 公民（审核确认 citizen，无需签证
+// 字段）；证明 ref 是真实存进照片库的字节，给 200 断言一个真实载体。
+describe("/photos/:ref loader：身份核验工作权利证明文件", () => {
+  /** 两档 Operator × 证明文件：都放行（与证件照同一口径）。 */
+  const OPERATOR_TIERS = [
+    { viewerLabel: "Operator general", userId: "operator-general" },
+    { viewerLabel: "Operator finance", userId: "operator-finance" },
+  ] as const;
+
+  /** 三类非 Operator × 证明文件 ref：一律 404。 */
+  const NON_OPERATORS = [
+    { viewerLabel: "上传者本人 Worker", userId: "worker-1" },
+    { viewerLabel: "别的 Worker", userId: "worker-2" },
+    { viewerLabel: "Requester", userId: "requester-1" },
+  ] as const;
+
+  /**
+   * worker-1 的一条核验记录（护照件 + 公民）引用一张工作权利证明文件：
+   * submit 带证明 ref，review 成 verified（确认 citizen，不涉及签证字段）。
+   */
+  async function seedWorkRightsProof(): Promise<{
+    proofRef: string;
+    bytes: Uint8Array;
+  }> {
+    const bytes = PNG_BYTES;
+    const proofRef = await routes!.getServerPhotoStore().put(bytes, "image/png");
+    const store = routes!.getServerIdentityVerificationStore();
+    const submitted = await store.submit({
+      id: "iv-route-rights-1",
+      workerId: "worker-1",
+      documentType: "passport",
+      expiresOn: "2030-01-01",
+      idPhotoRef: "identity/id-photo-iv-route-rights-1.jpg",
+      selfieRef: "identity/selfie-iv-route-rights-1.jpg",
+      workRightsType: "citizen",
+      passportCountry: "nz",
+      workRightsProofRef: proofRef,
+      submittedAt: NOW,
+    });
+    if (!submitted.ok) {
+      throw new Error("seedWorkRightsProof: submit failed");
+    }
+    const reviewed = await store.review("iv-route-rights-1", {
+      verified: true,
+      reviewerId: "operator-general",
+      at: NOW,
+      legalNameEnc: "v1:AAAAAAAAAAAAAAAA:BBBBBBBBBBBBBBBBBBBBBB==:TGVnYWxOYW1l",
+      idNumberEnc: "v1:AAAAAAAAAAAAAAAA:BBBBBBBBBBBBBBBBBBBBBB==:SWROYW1iZXI",
+      workRightsType: "citizen",
+    });
+    if (!reviewed.ok) {
+      throw new Error("seedWorkRightsProof: review failed");
+    }
+    return { proofRef, bytes };
+  }
+
+  it.each(OPERATOR_TIERS)(
+    "$viewerLabel 读工作权利证明文件：200、原字节和 contentType（#2751）",
+    async ({ userId }) => {
+      stubS3Env();
+      routes = await loadRoutes();
+      const { proofRef, bytes } = await seedWorkRightsProof();
+      const cookie = await routes.commitLogin(
+        new Request("http://x/"),
+        userId,
+      );
+
+      const response = await routes.loader(loadPhoto(proofRef, cookie));
+
+      expect(response.status).toBe(200);
+      expect(response.headers.get("Content-Type")).toBe("image/png");
+      expect(response.headers.get("Cache-Control")).toBe("private, no-store");
+      expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+    },
+  );
+
+  it.each(NON_OPERATORS)(
+    "$viewerLabel 用证明文件 ref：404，与「不存在」不可区分；存储的 get 没被调用（#2751）",
+    async ({ userId }) => {
+      stubS3Env();
+      routes = await loadRoutes();
+      const { proofRef } = await seedWorkRightsProof();
+      const cookie = await routes.commitLogin(
+        new Request("http://x/"),
+        userId,
+      );
+      const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+      // 记录按 ref 查得到（拒绝按角色发生，不是查不到）。
+      const findSpy = vi.spyOn(state.identityStore!, "findByPhotoRef");
+
+      expect(await catchStatus(routes, proofRef, cookie)).toBe(404);
+      // 与「不存在」不可区分：对同一用户，已知 ref 与随机 ref 都是 404。
+      expect(await catchStatus(routes, randomUUID(), cookie)).toBe(404);
+      expect(findSpy).toHaveBeenCalledTimes(2);
+      expect(findSpy).toHaveBeenNthCalledWith(1, proofRef);
+      expect(getSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(NON_OPERATORS)(
+    "$viewerLabel 用 .data 请求证明文件 ref：同样 404（与「不存在」不可区分）",
+    async ({ userId }) => {
+      stubS3Env();
+      routes = await loadRoutes();
+      const { proofRef } = await seedWorkRightsProof();
+      const cookie = await routes.commitLogin(
+        new Request("http://x/"),
+        userId,
+      );
+
+      expect(await catchStatus(routes, proofRef, cookie, ".data")).toBe(404);
+    },
+  );
+});
+
 // 身份核验自拍（#2515，父票 #2510 拍板、ADR 0021）：selfieRef（对外
 // 头像）给 Operator；Requester（含同一 Organization 的 Member）只在
 // selfieWindowOpen 的窗口内、对该 Worker 有一条自己能看到的
