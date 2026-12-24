@@ -412,6 +412,48 @@ export class PostgresIdentityVerificationStore implements IdentityVerificationSt
     return result;
   }
 
+  async expiredWorkRightsToNotify(
+    today: string,
+  ): Promise<{ id: string; workerId: string; visaExpiresOn: string }[]> {
+    // 只发一条 SQL（#1101），写法同 currentWorkRights：DISTINCT ON 取每个
+    // Worker 最新一条 verified，类型 / 到期 / 已通知的过滤放在取完之后。
+    // 不选 visa_number_enc 等密文列——本查询不返回密文。
+    let rows: {
+      id: string;
+      workerId: string;
+      workRightsType: WorkRightsType | null;
+      visaExpiresOn: string | null;
+      workRightsExpiryNotifiedAt: Date | null;
+    }[];
+    try {
+      rows = await this.db
+        .selectDistinctOn([schema.workerIdentityVerifications.workerId], {
+          id: schema.workerIdentityVerifications.id,
+          workerId: schema.workerIdentityVerifications.workerId,
+          workRightsType: schema.workerIdentityVerifications.workRightsType,
+          visaExpiresOn: schema.workerIdentityVerifications.visaExpiresOn,
+          workRightsExpiryNotifiedAt:
+            schema.workerIdentityVerifications.workRightsExpiryNotifiedAt,
+        })
+        .from(schema.workerIdentityVerifications)
+        .where(eq(schema.workerIdentityVerifications.status, "verified"))
+        .orderBy(
+          asc(schema.workerIdentityVerifications.workerId),
+          desc(schema.workerIdentityVerifications.seq),
+        );
+    } catch (error) {
+      throw redactedDbError("findExpiredWorkRightsToNotify", error);
+    }
+    return rows.flatMap((row) =>
+      row.workRightsType === "open_work_visa" &&
+      row.visaExpiresOn !== null &&
+      row.visaExpiresOn < today &&
+      row.workRightsExpiryNotifiedAt === null
+        ? [{ id: row.id, workerId: row.workerId, visaExpiresOn: row.visaExpiresOn }]
+        : [],
+    );
+  }
+
   async latestRejectedFor(
     workerIds: readonly string[],
   ): Promise<Map<string, LatestRejection>> {
@@ -681,6 +723,30 @@ export class PostgresIdentityVerificationStore implements IdentityVerificationSt
         );
     } catch (error) {
       throw redactedDbError("markWorkRightsProofDeleted", error);
+    }
+  }
+
+  async markWorkRightsExpiryNotified(id: string, at: Date): Promise<boolean> {
+    // 形状不对的 id 和不存在的 id 一样返回 false（幂等，同
+    // markWorkRightsProofDeleted）。
+    if (!isPlausibleId(id)) return false;
+    try {
+      // work_rights_expiry_notified_at IS NULL 的条件更新（#2759）：已
+      // 标记过的记录不覆盖第一次的标记时刻（调度重试不改写审计信息），
+      // 返回 false 让上层知道这条没写成。
+      const updated = await this.db
+        .update(schema.workerIdentityVerifications)
+        .set({ workRightsExpiryNotifiedAt: at })
+        .where(
+          and(
+            eq(schema.workerIdentityVerifications.id, id),
+            isNull(schema.workerIdentityVerifications.workRightsExpiryNotifiedAt),
+          ),
+        )
+        .returning({ id: schema.workerIdentityVerifications.id });
+      return updated.length > 0;
+    } catch (error) {
+      throw redactedDbError("markWorkRightsExpiryNotified", error);
     }
   }
 

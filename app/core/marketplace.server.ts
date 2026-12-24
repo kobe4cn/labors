@@ -63,6 +63,7 @@ import { createDisputes, type Disputes, type DisputeStore } from "./dispute";
 import type { IdentityVerificationStore } from "./identity-verification";
 import { identityPhotoPurgeRule } from "./identity-photo-purge";
 import { jobExpiryRule } from "./job-expiry";
+import { workRightsExpiryRule } from "./work-rights-expiry-rule";
 import { noShowAutoCancelRule } from "./no-show-auto-cancel-rule";
 import { noShowRule } from "./no-show-rule";
 import { topUpVoidRule } from "./top-up-void-rule";
@@ -371,6 +372,16 @@ export function getServerMarketplace(): Marketplace {
       identityPhotoPurgeRule({
         store: getServerIdentityVerificationStore(),
         photos: getServerPhotoStore(),
+      }),
+      // #2759：签证过期后的 workRightsExpired 站内通知（ADR 0023）。门槛
+      // 读时判定（currentWorkRights 不含过期记录，#2756），本规则只负责
+      // 提醒重新提交。先发通知、成功后条件写标记（发送失败不写标记，
+      // 失败者下一轮重试）；advanceToNow 在 exclusive("advance") 锁内
+      // 顺序跑规则，多实例不会并发重复发。notifier 用 getServerNotifier()
+      // ——workRightsExpired 只发站内通知，不挂短信出口。
+      workRightsExpiryRule({
+        store: getServerIdentityVerificationStore(),
+        notifier: getServerNotifier(),
       }),
       // #1956：暂停通知规则排在自动抢单之前（见上）。notifier 与
       // autoGrabRule 共用同一个 SmsNotifier（autoGrabPaused 站内通知一条

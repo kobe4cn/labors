@@ -1176,6 +1176,104 @@ export function identityVerificationStoreContract(
       });
     });
 
+    // 签证到期通知的候选查询与已通知标记（#2759，ADR 0023）：查询口径
+    // 与 currentWorkRights 相同（每个 Worker 取 seq 最大的一条 verified
+    // 记录，类型 / 到期 / 已通知的过滤放在取完之后），通知规则由
+    // workRightsExpiryRule 处理。
+    describe("签证到期通知候选与已通知标记（#2759）", () => {
+      const NOTIFIED_AT = new Date("2027-01-01T00:00:00.000Z");
+      const LATER_AT = new Date("2027-01-01T01:00:00.000Z");
+      const TODAY = "2027-01-01";
+      const EXPIRED_ON = "2026-12-31";
+      const VALID_UNTIL = "2090-01-01";
+
+      /** 提交并通过一条开放工签记录（签证到期日由审核录入）。 */
+      async function verifyOpenWorkVisa(
+        workerId: string,
+        id: string,
+        visaExpiresOn: string,
+      ): Promise<IdentityVerification> {
+        return verify(
+          store,
+          workerId,
+          id,
+          { workRightsType: "open_work_visa" },
+          { visaExpiresOn, visaNumberEnc: VISA_NUMBER_ENC },
+        );
+      }
+
+      it("expiredWorkRightsToNotify：当前记录签证早于 today 的 Worker 进候选，按 workerId 升序返回 {id, workerId, visaExpiresOn}", async () => {
+        await verifyOpenWorkVisa("worker-2", "iv-2", EXPIRED_ON);
+        await verifyOpenWorkVisa("worker-1", "iv-1", EXPIRED_ON);
+        expect(await store.expiredWorkRightsToNotify(TODAY)).toEqual([
+          { id: "iv-1", workerId: "worker-1", visaExpiresOn: EXPIRED_ON },
+          { id: "iv-2", workerId: "worker-2", visaExpiresOn: EXPIRED_ON },
+        ]);
+      });
+
+      it("当前记录是公民 / 居民签证或未提交（存量）的 Worker 不进候选", async () => {
+        await verify(store, "worker-1", "iv-1", { workRightsType: "citizen" });
+        await verify(store, "worker-2", "iv-2", { workRightsType: "resident_visa" });
+        await verify(store, "worker-3", "iv-3"); // 只提交身份核验：工作权利未提交
+        expect(await store.expiredWorkRightsToNotify(TODAY)).toEqual([]);
+      });
+
+      it("只取每个 Worker 当前（seq 最大）的 verified 记录：旧记录过期但当前记录签证有效或未提交时不取", async () => {
+        await verifyOpenWorkVisa("worker-1", "iv-1", EXPIRED_ON);
+        await verifyOpenWorkVisa("worker-1", "iv-2", VALID_UNTIL); // 当前记录签证有效
+        await verifyOpenWorkVisa("worker-2", "iv-3", EXPIRED_ON);
+        await verify(store, "worker-2", "iv-4"); // 当前记录：只提交身份核验，未提交
+        await verifyOpenWorkVisa("worker-3", "iv-5", EXPIRED_ON);
+        expect(await store.expiredWorkRightsToNotify(TODAY)).toEqual([
+          { id: "iv-5", workerId: "worker-3", visaExpiresOn: EXPIRED_ON },
+        ]);
+      });
+
+      it("到期当天的记录不取（与 currentWorkRights 同口径）；重新提交待审核不影响：最新 verified 记录过期仍取", async () => {
+        await verifyOpenWorkVisa("worker-1", "iv-1", TODAY);
+        await verifyOpenWorkVisa("worker-2", "iv-2", EXPIRED_ON);
+        // worker-2 重新提交待审核：pending 记录不影响「最新 verified」
+        // 的口径（写法同 submissionFor，但带开放工签类型）。
+        const submitted = await store.submit({
+          id: "iv-3",
+          workerId: "worker-2",
+          documentType: "passport",
+          expiresOn: VALID_UNTIL,
+          idPhotoRef: "identity/id-photo-iv-3.jpg",
+          selfieRef: "identity/selfie-iv-3.jpg",
+          submittedAt: SUBMITTED_AT,
+          workRightsType: "open_work_visa",
+        });
+        expect(submitted.ok).toBe(true);
+        expect(await store.expiredWorkRightsToNotify(TODAY)).toEqual([
+          { id: "iv-2", workerId: "worker-2", visaExpiresOn: EXPIRED_ON },
+        ]);
+      });
+
+      it("markWorkRightsExpiryNotified：写标记后这条记录不再进候选；第二次返回 false、不覆盖第一次的时刻；不存在或形状不合格的 id 返回 false", async () => {
+        await verifyOpenWorkVisa("worker-1", "iv-1", EXPIRED_ON);
+        await expect(
+          store.markWorkRightsExpiryNotified("iv-1", NOTIFIED_AT),
+        ).resolves.toBe(true);
+        expect(await store.expiredWorkRightsToNotify(TODAY)).toEqual([]);
+        expect(
+          (await store.latestFor("worker-1"))?.workRightsExpiryNotifiedAt?.getTime(),
+        ).toBe(NOTIFIED_AT.getTime());
+        await expect(
+          store.markWorkRightsExpiryNotified("iv-1", LATER_AT),
+        ).resolves.toBe(false);
+        expect(
+          (await store.latestFor("worker-1"))?.workRightsExpiryNotifiedAt?.getTime(),
+        ).toBe(NOTIFIED_AT.getTime());
+        await expect(
+          store.markWorkRightsExpiryNotified("no-such-id", NOTIFIED_AT),
+        ).resolves.toBe(false);
+        await expect(
+          store.markWorkRightsExpiryNotified("../../iv-1", NOTIFIED_AT),
+        ).resolves.toBe(false);
+      });
+    });
+
     // 证件照保留规则的到期候选查询（#2524）：只涉及核验与标记两块数据
     // （最后一次活动这里只看审核时间、案件排除只看待审核），跨表口径
     // （Assignment / Dispute / Warranty）在 PG 专属用例里覆盖。

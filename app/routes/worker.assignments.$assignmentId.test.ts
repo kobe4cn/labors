@@ -6066,6 +6066,13 @@ function h1BadgeTexts(html: string): string[] {
   return [...h1.matchAll(BADGE_TEXT)].map((match) => match[1]);
 }
 
+/** h1 里状态徽章的整段标记（#2769 按图标断言用：withdrawn 与
+ *  disputeResolved 色调相同，只有 svg 图标不同）。 */
+function h1Badges(html: string): string[] {
+  const h1 = /<h1\b[\s\S]*?<\/h1>/.exec(html)?.[0] ?? "";
+  return [...h1.matchAll(BADGE_TEXT)].map((match) => match[0]);
+}
+
 /** 文字等于 text 的 <p> 整段标记（#1619 的签到提示按元素断言，不在整段
  *  HTML 里 toContain；可访问名的算法与限制同 headingTagsByName）。 */
 function paragraphTagsByText(html: string, text: string): string[] {
@@ -11282,7 +11289,7 @@ describe("/worker/assignments/:assignmentId 页面：No-show 申诉表单与「�
     expect(appealFormBlocks(html)).toHaveLength(1);
   });
 
-  it("判定撤销（#2677 验收）：红色 −40 换成撤销说明行；状态卡标题保留", async () => {
+  it("判定撤销（#2677 验收）：红色 −40 换成撤销说明行；卡标题换「已撤销」口气（#2769）", async () => {
     const { Page } = await loadAssignment();
     const { t } = await import("../i18n");
     const html = renderPage(Page, {
@@ -11302,7 +11309,9 @@ describe("/worker/assignments/:assignmentId 页面：No-show 申诉表单与「�
       ),
     ).toBe(1);
     expect(elementCount(html, "p", "Reliability −40")).toBe(0);
-    expect(headingTagsByName(html, 3, CARD_TITLE.en)).toHaveLength(1);
+    // 标题（#2769）：撤销后换成「No-show overturned」，旧标题不出现。
+    expect(headingTagsByName(html, 3, "No-show overturned")).toHaveLength(1);
+    expect(headingTagsByName(html, 3, CARD_TITLE.en)).toHaveLength(0);
   });
 
   it("维持裁定（noShowOverturned 缺省 false）：照旧显示红色 −40，撤销说明不出现", async () => {
@@ -11347,16 +11356,18 @@ describe("/worker/assignments/:assignmentId 页面：No-show 误判撤销状态�
     {
       lang: "en" as const,
       badge: "No-show overturned (appeal upheld)",
+      title: "No-show overturned",
       timeline: OVERTURNED_TIMELINE_EN,
     },
     {
       lang: "zh-CN" as const,
       badge: "No-show 已撤销（申诉成立）",
+      title: "No-show 已撤销",
       timeline: OVERTURNED_TIMELINE_ZH,
     },
   ])(
-    "误判成立（$lang）：状态签换成撤销文案，时间线 No-show 之后是申诉成立节点（带裁定时间）",
-    async ({ lang, badge, timeline }) => {
+    "误判成立（$lang）：状态签换成撤销文案、图标是勾，卡标题换「已撤销」口气，时间线 No-show 之后是申诉成立节点（带裁定时间）",
+    async ({ lang, badge, title, timeline }) => {
       const { Page } = await loadAssignment();
       const html = renderPage(Page, {
         status: "withdrawn",
@@ -11370,6 +11381,18 @@ describe("/worker/assignments/:assignmentId 页面：No-show 误判撤销状态�
       // 徽章按元素断言：h1 里恰好一个徽章、文字等于新文案
       //（h1BadgeTexts 提取徽章 span，别处的胶囊不算）。
       expect(h1BadgeTexts(html)).toEqual([badge]);
+      // 图标换成 CheckCircle（#2769）：色调与 withdrawn 同为 neutral，
+      // 只有图标能证明改动——徽章里要有勾的 path 与 CheckCircle 独有的
+      // 圆，且没有 XCircle 的叉。
+      const badges = h1Badges(html);
+      expect(badges).toHaveLength(1);
+      expect(badges[0]!).toContain('d="m9 12 2 2 4-4"');
+      expect(badges[0]!).toContain('cx="12" cy="12" r="10"');
+      expect(badges[0]!).not.toContain('d="m15 9-6 6M9 9l6 6"');
+      // 卡标题换成「已撤销」口气（#2769）：恰好一个 h3，旧标题不出现。
+      expect(headingTagsByName(html, 3, title)).toHaveLength(1);
+      expect(headingTagsByName(html, 3, "Marked as No-show")).toHaveLength(0);
+      expect(headingTagsByName(html, 3, "已判定 No-show")).toHaveLength(0);
       // 节点按元素断言：顺序与时间一一对应。
       const nodes = timelineNodes(html);
       expect(nodes.map((node) => node.label)).toEqual(
@@ -11386,19 +11409,44 @@ describe("/worker/assignments/:assignmentId 页面：No-show 误判撤销状态�
     },
   );
 
-  it("维持裁定（noShowOverturned 缺省 false）：状态签仍是 No-show，时间线没有申诉成立节点", async () => {
-    const { Page } = await loadAssignment();
-    const html = renderPage(Page, {
-      status: "withdrawn",
-      lang: "en",
-      noShowAtText: "12 Jan 2027, 9:30 am",
-      noShowDeduction: 40,
+  it.each([
+    {
+      lang: "en" as const,
+      title: "Marked as No-show",
       timeline: OVERTURNED_TIMELINE_EN.slice(0, 2),
-    });
+    },
+    {
+      lang: "zh-CN" as const,
+      title: "已判定 No-show",
+      timeline: OVERTURNED_TIMELINE_ZH.slice(0, 2),
+    },
+  ])(
+    "维持裁定（$lang，noShowOverturned 缺省 false）：状态签仍是 No-show 的灰叉、卡标题照旧，时间线没有申诉成立节点",
+    async ({ lang, title, timeline }) => {
+      const { Page } = await loadAssignment();
+      const html = renderPage(Page, {
+        status: "withdrawn",
+        lang,
+        noShowAtText: "12 Jan 2027, 9:30 am",
+        noShowDeduction: 40,
+        timeline,
+      });
 
-    expect(h1BadgeTexts(html)).toEqual(["No-show"]);
-    const nodes = timelineNodes(html);
-    expect(nodes.map((node) => node.label)).toEqual(["Grabbed", "No-show"]);
-    expect(nodes.some((node) => node.label === "Appeal upheld")).toBe(false);
-  });
+      expect(h1BadgeTexts(html)).toEqual(["No-show"]);
+      // 图标仍是 XCircle 的叉，不是 CheckCircle 的勾（#2769 只改误判成立）。
+      const badges = h1Badges(html);
+      expect(badges).toHaveLength(1);
+      expect(badges[0]!).toContain('d="m15 9-6 6M9 9l6 6"');
+      expect(badges[0]!).not.toContain('d="m9 12 2 2 4-4"');
+      // 卡标题照旧（#2769 的两个新文案都不出现）。
+      expect(headingTagsByName(html, 3, title)).toHaveLength(1);
+      expect(headingTagsByName(html, 3, "No-show overturned")).toHaveLength(0);
+      expect(headingTagsByName(html, 3, "No-show 已撤销")).toHaveLength(0);
+      const nodes = timelineNodes(html);
+      expect(nodes.map((node) => node.label)).toEqual(
+        timeline.map((item) => item.label),
+      );
+      expect(nodes.some((node) => node.label === "Appeal upheld")).toBe(false);
+    },
+  );
 });

@@ -90,7 +90,7 @@ export interface IdentityVerification {
    * 法定姓名 / 证件号）。
    */
   visaNumberEnc?: string;
-  /** 工作权利到期提醒时刻（#2750 拆票的后续票写，本票只建列）。 */
+  /** 工作权利到期提醒时刻（#2750 建列，#2759 的调度规则写）。 */
   workRightsExpiryNotifiedAt?: Date;
   /** 全表单个序列（对齐 PG 的 bigserial），latestFor 取最大的一条。 */
   seq: number;
@@ -306,6 +306,26 @@ export interface IdentityVerificationStore {
    * 不改写审计信息）；对不存在的 id 静默返回（幂等）。
    */
   markWorkRightsProofDeleted(id: string, at: Date): Promise<void>;
+  /**
+   * 签证已到期、还没发过 workRightsExpired 通知的 Worker（#2759，ADR
+   * 0023）：每个 Worker 取 seq 最大的一条 verified 记录（与
+   * currentWorkRights 同一条查询口径），这条记录的生效类型是
+   * open_work_visa、visa_expires_on 早于 today（新西兰当地日，到期当天
+   * 仍算有效、不发）且 work_rights_expiry_notified_at 为空才算。按
+   * workerId 升序返回，一次查询返回全部候选（#1101：查库次数不随
+   * Worker 数增长）；只返回写标记要用的 id、workerId 与到期日，不返回
+   * 密文与照片 ref。证件本身（expiresOn）是否过期不作条件——票面只按
+   * 当前 verified 的开放工签记录判断。
+   */
+  expiredWorkRightsToNotify(
+    today: string,
+  ): Promise<{ id: string; workerId: string; visaExpiresOn: string }[]>;
+  /**
+   * 写 work_rights_expiry_notified_at（#2759）：条件更新，已标记过的
+   * 记录返回 false（不覆盖第一次的标记时刻），写成功返回 true；
+   * 不存在或形状不合格的 id 返回 false。
+   */
+  markWorkRightsExpiryNotified(id: string, at: Date): Promise<boolean>;
   /**
    * 设置「调查中，暂停删除」标记：每个 Worker 至多一条，再次 set 覆盖为
    * 新值（页面允许改原因，#2527）。
@@ -851,6 +871,64 @@ export class InMemoryIdentityVerificationStore implements IdentityVerificationSt
     const found = this.find(id);
     if (found === undefined || found.workRightsProofDeletedAt !== undefined) return;
     found.workRightsProofDeletedAt = new Date(at.getTime());
+  }
+
+  async expiredWorkRightsToNotify(
+    today: string,
+  ): Promise<{ id: string; workerId: string; visaExpiresOn: string }[]> {
+    // 与 currentWorkRights 同口径：每个 Worker 取 seq 最大的一条 verified
+    // 记录（records 即 seq 顺序），类型 / 到期 / 已通知的过滤放在取完
+    // 之后。
+    const recordsByWorker = new Map<string, IdentityVerification[]>();
+    for (const record of this.records) {
+      if (record.status !== "verified") continue;
+      const group = recordsByWorker.get(record.workerId);
+      if (group === undefined) {
+        recordsByWorker.set(record.workerId, [record]);
+      } else {
+        group.push(record);
+      }
+    }
+    const result: { id: string; workerId: string; visaExpiresOn: string }[] = [];
+    for (const [workerId, records] of recordsByWorker) {
+      let latestVerified: IdentityVerification | undefined;
+      for (const record of records) {
+        if (latestVerified === undefined || record.seq > latestVerified.seq) {
+          latestVerified = record;
+        }
+      }
+      // 签证到期日早于 today 才发（当天仍算有效，与 currentWorkRights
+      // 同口径）；已通知过的不发。类型与到期日只有 open_work_visa 带。
+      if (
+        latestVerified?.workRightsType === "open_work_visa" &&
+        latestVerified.visaExpiresOn !== undefined &&
+        latestVerified.visaExpiresOn < today &&
+        latestVerified.workRightsExpiryNotifiedAt === undefined
+      ) {
+        result.push({
+          id: latestVerified.id,
+          workerId,
+          visaExpiresOn: latestVerified.visaExpiresOn,
+        });
+      }
+    }
+    // PG 的 DISTINCT ON 按 workerId 升序返回，这里排成同一顺序（契约一致）。
+    result.sort((a, b) => {
+      if (a.workerId < b.workerId) return -1;
+      if (a.workerId > b.workerId) return 1;
+      return 0;
+    });
+    return result;
+  }
+
+  async markWorkRightsExpiryNotified(id: string, at: Date): Promise<boolean> {
+    // find 是同步查找：形状不合格的 id 查不到，和不存在一样返回 false。
+    const found = this.find(id);
+    if (found === undefined || found.workRightsExpiryNotifiedAt !== undefined) {
+      return false;
+    }
+    found.workRightsExpiryNotifiedAt = new Date(at.getTime());
+    return true;
   }
 
   async setRetentionHold(workerId: string, hold: RetentionHold): Promise<void> {

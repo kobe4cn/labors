@@ -167,6 +167,8 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // 分数不写死在文案里。Check-in 按译名表译成「签到」，No-show 保留英文
   //（GLOSSARY，同 worker.me.reliability.noShow）。
   "worker.assignment.noShow.title": "已判定 No-show",
+  // 误判申诉成立（#2769）：卡标题换「已撤销」口气；维持 / 未申诉仍用上面的 title。
+  "worker.assignment.noShow.titleOverturned": "No-show 已撤销",
   "worker.assignment.noShow.markedAtLabel": "判定时间",
   "worker.assignment.noShow.deduction": "Reliability −{n}",
   "worker.assignment.noShow.timelineNode": "已判定 No-show",
