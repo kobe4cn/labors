@@ -190,6 +190,9 @@ export default {
   "worker.assignment.noShow.markedAtLabel": "Marked at",
   "worker.assignment.noShow.deduction": "Reliability −{n}",
   "worker.assignment.noShow.timelineNode": "No-show",
+  // 时间线「申诉成立」节点（#2729）：No-show 误判申诉成立后紧跟的 done
+  // 节点，标签由 noShowTimelineItems 的调用方传入。
+  "worker.assignment.noShow.timelineNode.appealUpheld": "Appeal upheld",
   "worker.assignment.noShow.checkInPastDeadline":
     "The Check-in deadline has passed.",
   // No-show 申诉（#2622）：状态卡上的申诉表单与「申诉处理中」。说明的
@@ -439,6 +442,11 @@ export default {
   // 我的工单列表：No-show 徽章（#2551）——被判 No-show 的单不再显示成
   // Withdrawn；GLOSSARY「No-show」中文也保留英文，不写「缺席 / 未到场」
   "worker.assignments.noShow": "No-show",
+  // 任务详情标题旁徽章：No-show 误判申诉成立（#2729）——撤销后的文案，
+  // 色调与图标仍沿用 withdrawn。「我的任务」列表徽章不在本票范围、照旧
+  // 显示 No-show。不复用 operator-dispute-evidence 的同义文案（那边带
+  // 扣分说明，语境不同）。
+  "worker.assignments.noShowOverturned": "No-show overturned (appeal upheld)",
   // Worker 设置页（#384）：类目 / 设备 / Service Area（常驻 suburb + 半径）
   "worker.me.metaTitle": "My settings · Worko",
   "worker.me.title": "My settings",

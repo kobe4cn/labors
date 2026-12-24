@@ -227,11 +227,49 @@ test("worker-2637 从导航进入可抢列表、切地图选 10 km、点开标�
     expected.price,
   );
 
-  // Close 关掉卡片。
-  await frame
+  // 弹出框整体要落在画布里（#2739）：切 10 km 后立即点标注时，弹出框
+  // 顶部曾越过画布上沿、Close 落在半径按钮条（画布上方）的位置，点击
+  // 被按钮条拦下。先断言标题与 Close 各自唯一、可见，再比外框——
+  // 上沿、下沿都要在画布内；用 expect.poll 等弹出框 openOn 之后的
+  // autoPan 平移动画走完再比，动画中途读到的是半截位置。
+  const canvas = frame.locator('[data-testid="job-map-canvas"]');
+  const popupTitle = popup.getByText(
+    new RegExp(`^${mwCounted![1]} jobs? in Mount Wellington, Auckland$`),
+  );
+  await expect(popupTitle).toHaveCount(1);
+  await expect(popupTitle).toBeVisible();
+  const closeButton = frame
     .locator(".leaflet-popup")
-    .getByRole("button", { name: "Close", exact: true })
-    .click();
+    .getByRole("button", { name: "Close", exact: true });
+  await expect(closeButton).toHaveCount(1);
+  await expect(closeButton).toBeVisible();
+  const popupInsideCanvas = async (): Promise<boolean> => {
+    const canvasBox = await canvas.boundingBox();
+    if (canvasBox === null) {
+      return false;
+    }
+    for (const box of [
+      await popupTitle.boundingBox(),
+      await closeButton.boundingBox(),
+    ]) {
+      if (
+        box === null ||
+        box.y < canvasBox.y ||
+        box.y + box.height > canvasBox.y + canvasBox.height
+      ) {
+        return false;
+      }
+    }
+    return true;
+  };
+  await expect
+    .poll(popupInsideCanvas, {
+      message: "弹出框标题与 Close 按钮要整体落在画布里（上沿下沿都在内）",
+    })
+    .toBe(true);
+
+  // Close 关掉卡片。
+  await closeButton.click();
   await expect(frame.locator(".leaflet-popup")).toHaveCount(0);
 
   expect(pageErrors).toEqual([]);
