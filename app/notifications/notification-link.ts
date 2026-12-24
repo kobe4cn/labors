@@ -62,6 +62,11 @@ export function notificationHref(
       // 不进通知也不进地址（#27 的红线，核验页自己展示），verificationId
       // 不进地址。Requester 收不到，保底回本页。
       return role === "worker" ? "/worker/identity" : null;
+    case "workRightsExpired":
+      // 工作权利到期（#2752）只发给该 Worker：回核验页重新提交签证
+      // 信息（身份与工作权利同一次提交，页面同一个）。到期日已在文案
+      // 里显示，不进地址。Requester 收不到，保底回本页。
+      return role === "worker" ? "/worker/identity" : null;
     case "assignmentAbandoned":
       // 放弃（Abandonment，#1778）只发给 Requester：Job 重新回到可抢
       // 状态，回 Job 详情。
@@ -208,6 +213,8 @@ export function notificationTextKey(event: NotificationEvent): MessageKey {
       return "notifications.event.workerBanned";
     case "workerUnbanned":
       return "notifications.event.workerUnbanned";
+    case "workRightsExpired":
+      return "notifications.event.workRightsExpired";
     default: {
       // 只可能是上面没列到的 kind：类型上不可达。
       const exhaustive: never = event;

@@ -3,14 +3,19 @@
 // 为空且状态不是 withdrawn（#402 免责退出不写 abandonedAt，也要排除）；
 // #629 之后一张 Job 可能有多条 Assignment。下单人口径 = publishedBy ??
 // requesterId（ADR 0007：Organization 名下的 Job 电话给下单 Member）。
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-import { InMemoryRepository } from "../core/fakes";
+import { createDisputes, InMemoryDisputeStore } from "../core/dispute";
+import type { DisputeRecord } from "../core/dispute";
+import { FakeClock, InMemoryPhotoStore, InMemoryRepository } from "../core/fakes";
 import { preconditionOf } from "../core/marketplace/shared";
 import type { Assignment, Job } from "../core/ports";
 import { currentAssignment, loadOperatorJobDetail } from "./job-detail";
 
 const NOW = new Date("2027-01-05T00:00:00Z");
+// No-show 判定与裁定时刻（#2735 用例共用）。
+const T_NO_SHOW = new Date("2027-01-10T05:00:00Z");
+const T_RESOLVED = new Date("2027-01-12T22:00:00Z");
 
 function assignment(
   overrides: Partial<Assignment> & { jobId: string; id: string },
@@ -105,6 +110,36 @@ async function grabJob(repo: InMemoryRepository, jobId: string) {
   await repo.claimJob(jobId, "worker-1", new Date("2027-01-02T00:00:00Z"));
 }
 
+/** Disputes 门面（内存 store）与它的 store：裁定造数用，与被测函数同一个 repo。 */
+function disputesFor(repo: InMemoryRepository) {
+  const store = new InMemoryDisputeStore(repo);
+  const disputes = createDisputes({
+    clock: new FakeClock(new Date()),
+    repo,
+    store,
+    photos: new InMemoryPhotoStore(),
+  });
+  return { disputes, store };
+}
+
+/** 造 No-show 单：withdrawn + noShowAt（写法同 worker 路由测试的 seedNoShow）。 */
+async function seedNoShow(repo: InMemoryRepository, jobId: string) {
+  await grabJob(repo, jobId);
+  const [stored] = (await repo.listAssignments()).filter(
+    (a) => a.jobId === jobId,
+  );
+  await repo.transitionAssignment(
+    { ...stored, status: "withdrawn", noShowAt: T_NO_SHOW },
+    preconditionOf("grabbed", stored!),
+  );
+  return stored!;
+}
+
+/** 带 disputes 的 loadOperatorJobDetail（既有用例不关心裁定，内存 store 即可）。 */
+function loadDetail(repo: InMemoryRepository, jobId: string) {
+  return loadOperatorJobDetail(repo, jobId, NOW, disputesFor(repo).disputes);
+}
+
 describe("loadOperatorJobDetail", () => {
   it("普通 Requester 的 Job：逐字段带出，没有 Worker 区块", async () => {
     const repo = new InMemoryRepository();
@@ -115,7 +150,7 @@ describe("loadOperatorJobDetail", () => {
       addressPostcode: "1010",
     });
 
-    const detail = await loadOperatorJobDetail(repo, job.id, NOW);
+    const detail = await loadDetail(repo, job.id);
 
     expect(detail?.title).toBe("Garden tidy-up");
     expect(detail?.descriptionText).toBe("Trim the hedge");
@@ -145,7 +180,7 @@ describe("loadOperatorJobDetail", () => {
       dropoffPostcode: "1010",
     });
 
-    const detail = await loadOperatorJobDetail(repo, job.id, NOW);
+    const detail = await loadDetail(repo, job.id);
 
     expect(detail?.address).toBe("PlaceMakers Penrose, Penrose, Auckland 1061");
     expect(detail?.dropoff).toBe("8 Queen Street, Auckland Central, Auckland 1010");
@@ -167,7 +202,7 @@ describe("loadOperatorJobDetail", () => {
       publishedBy: "member-1",
     });
 
-    const detail = await loadOperatorJobDetail(repo, job.id, NOW);
+    const detail = await loadDetail(repo, job.id);
 
     expect(detail?.placedBy).toEqual({
       userId: "member-1",
@@ -181,7 +216,7 @@ describe("loadOperatorJobDetail", () => {
     const job = await seedJob(repo);
     await grabJob(repo, job.id);
 
-    const detail = await loadOperatorJobDetail(repo, job.id, NOW);
+    const detail = await loadDetail(repo, job.id);
 
     expect(detail?.status).toBe("grabbed");
     expect(detail?.worker).toEqual({
@@ -201,7 +236,7 @@ describe("loadOperatorJobDetail", () => {
     await grabJob(repo, job.id);
     await repo.updateUserDisplayName("worker-1", "Hemi Jones");
 
-    const detail = await loadOperatorJobDetail(repo, job.id, NOW);
+    const detail = await loadDetail(repo, job.id);
 
     expect(detail?.placedBy.displayName).toBe("Aroha Smith");
     expect(detail?.worker?.displayName).toBe("Hemi Jones");
@@ -215,7 +250,7 @@ describe("loadOperatorJobDetail", () => {
     const job = await seedJob(repo);
     await grabJob(repo, job.id);
 
-    const detail = await loadOperatorJobDetail(repo, job.id, NOW);
+    const detail = await loadDetail(repo, job.id);
 
     expect(detail?.placedBy).not.toHaveProperty("displayName");
     expect(detail?.worker).not.toHaveProperty("displayName");
@@ -242,7 +277,7 @@ describe("loadOperatorJobDetail", () => {
       publishedBy: "member-1",
     });
 
-    const detail = await loadOperatorJobDetail(repo, job.id, NOW);
+    const detail = await loadDetail(repo, job.id);
 
     expect(detail?.placedBy.displayName).toBe("Mia Chen");
     expect(detail?.placedBy.organizationName).toBe("Acme Ltd");
@@ -253,7 +288,7 @@ describe("loadOperatorJobDetail", () => {
     const repo = new InMemoryRepository();
     const job = await seedJob(repo, { requesterId: "ghost-user" });
 
-    const detail = await loadOperatorJobDetail(repo, job.id, NOW);
+    const detail = await loadDetail(repo, job.id);
 
     expect(detail?.placedBy).toEqual({ userId: "ghost-user", phone: "" });
     expect(detail?.placedBy).not.toHaveProperty("displayName");
@@ -272,7 +307,7 @@ describe("loadOperatorJobDetail", () => {
       preconditionOf("grabbed", stored),
     );
 
-    const detail = await loadOperatorJobDetail(repo, job.id, NOW);
+    const detail = await loadDetail(repo, job.id);
 
     expect(detail?.worker).toBeUndefined();
   });
@@ -280,6 +315,148 @@ describe("loadOperatorJobDetail", () => {
   it("Job 不存在：返回 undefined（路由据此回 404）", async () => {
     const repo = new InMemoryRepository();
 
-    expect(await loadOperatorJobDetail(repo, "no-such-job", NOW)).toBeUndefined();
+    expect(await loadDetail(repo, "no-such-job")).toBeUndefined();
+  });
+});
+
+// #2735：Job 有被判 No-show 的接单时详情带 noShow（时间线的两个时刻）。
+// 误判成立只认 kind = noShow 且 noShowVerdict = noShowOverturned 的记录
+//（拒收申诉、维持裁定、未裁定都不算）；重新放出的 Job 可能有多条带
+// noShowAt 的接单，只取判定时刻最新的一条，整次 load 至多一次 disputes.get。
+describe("loadOperatorJobDetail 的 No-show 区块（#2735）", () => {
+  const APPEAL = {
+    text: "I was there, check-in kept failing.",
+    lang: "en" as const,
+  };
+
+  it("误判申诉成立：noShow 带 noShowAt 与裁定时刻 overturnedAt，只调一次 disputes.get", async () => {
+    const repo = new InMemoryRepository();
+    const job = await seedJob(repo);
+    const stored = await seedNoShow(repo, job.id);
+    const { disputes, store } = disputesFor(repo);
+    await disputes.openNoShowAppeal("worker-1", stored.id, APPEAL);
+    await store.resolveNoShowAppeal(stored.id, {
+      verdict: "noShowOverturned",
+      operatorId: "operator-1",
+      at: T_RESOLVED,
+    });
+    const spy = vi.spyOn(disputes, "get");
+
+    const detail = await loadOperatorJobDetail(repo, job.id, NOW, disputes);
+
+    expect(detail?.noShow).toEqual({
+      noShowAt: T_NO_SHOW,
+      overturnedAt: T_RESOLVED,
+    });
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it("裁定维持：noShow 只有 noShowAt，没有 overturnedAt 键", async () => {
+    const repo = new InMemoryRepository();
+    const job = await seedJob(repo);
+    const stored = await seedNoShow(repo, job.id);
+    const { disputes, store } = disputesFor(repo);
+    await disputes.openNoShowAppeal("worker-1", stored.id, APPEAL);
+    await store.resolveNoShowAppeal(stored.id, {
+      verdict: "noShowUpheld",
+      operatorId: "operator-1",
+      at: T_RESOLVED,
+    });
+
+    const detail = await loadOperatorJobDetail(repo, job.id, NOW, disputes);
+
+    expect(detail?.noShow).toEqual({ noShowAt: T_NO_SHOW });
+    expect(detail?.noShow).not.toHaveProperty("overturnedAt");
+  });
+
+  it("申诉未裁定（pending）：同样只有 noShowAt", async () => {
+    const repo = new InMemoryRepository();
+    const job = await seedJob(repo);
+    const stored = await seedNoShow(repo, job.id);
+    const { disputes } = disputesFor(repo);
+    await disputes.openNoShowAppeal("worker-1", stored.id, APPEAL);
+
+    const detail = await loadOperatorJobDetail(repo, job.id, NOW, disputes);
+
+    expect(detail?.noShow).toEqual({ noShowAt: T_NO_SHOW });
+    expect(detail?.noShow).not.toHaveProperty("overturnedAt");
+  });
+
+  // Watch out：kind 不是 noShow 的 Dispute（拒收申诉）不算误判成立。
+  // 合法路径写不出的脏形状（kind 缺省却带撤销裁定）只能拿记录桩直接喂
+  // ——去掉 kind 判断这条会变红。
+  it("Dispute 记录不是 noShow kind：不算误判成立，没有 overturnedAt", async () => {
+    const repo = new InMemoryRepository();
+    const job = await seedJob(repo);
+    const stored = await seedNoShow(repo, job.id);
+    const dirty: DisputeRecord = {
+      assignmentId: stored.id,
+      jobId: job.id,
+      // kind 缺省（拒收申诉的形状）却带着撤销裁定：脏数据
+      noShowVerdict: "noShowOverturned",
+      resolvedAt: T_RESOLVED,
+      photoRefs: [],
+    };
+
+    const detail = await loadOperatorJobDetail(repo, job.id, NOW, {
+      get: async () => dirty,
+    });
+
+    expect(detail?.noShow).toEqual({ noShowAt: T_NO_SHOW });
+    expect(detail?.noShow).not.toHaveProperty("overturnedAt");
+  });
+
+  it("没有 No-show 单：不带 noShow 键，disputes.get 一次都不调", async () => {
+    const repo = new InMemoryRepository();
+    const job = await seedJob(repo);
+    await grabJob(repo, job.id);
+    const { disputes } = disputesFor(repo);
+    const spy = vi.spyOn(disputes, "get");
+
+    const detail = await loadOperatorJobDetail(repo, job.id, NOW, disputes);
+
+    expect(detail?.noShow).toBeUndefined();
+    expect(spy).toHaveBeenCalledTimes(0);
+  });
+
+  it("重新放出后两条 No-show 接单：取判定时刻最新的一条，仍只调一次 disputes.get", async () => {
+    const repo = new InMemoryRepository();
+    const job = await seedJob(repo);
+    const first = await seedNoShow(repo, job.id);
+    // 重新放出照存储直写：Assignment 一字不动，Job 回 open（同
+    // marketplace.test.ts 的 noShowJudgedReopenedJob 夹具）。
+    const judged = (await repo.listAssignments()).find((a) => a.id === first.id)!;
+    await repo.transitionAssignmentAndJobWithEntries(
+      judged,
+      preconditionOf("withdrawn", judged),
+      "open",
+      [],
+    );
+    await repo.claimJob(job.id, "worker-1", new Date("2027-01-10T09:00:00Z"));
+    const second = (await repo.listAssignments()).find(
+      (a) => a.jobId === job.id && a.noShowAt === undefined,
+    )!;
+    const T_SECOND = new Date("2027-01-11T06:00:00Z");
+    await repo.transitionAssignment(
+      { ...second, status: "withdrawn", noShowAt: T_SECOND },
+      preconditionOf("grabbed", second),
+    );
+    // 只有第二条（最新的）裁定误判成立：区块显示它的裁定。
+    const { disputes, store } = disputesFor(repo);
+    await disputes.openNoShowAppeal("worker-1", second.id, APPEAL);
+    await store.resolveNoShowAppeal(second.id, {
+      verdict: "noShowOverturned",
+      operatorId: "operator-1",
+      at: T_RESOLVED,
+    });
+    const spy = vi.spyOn(disputes, "get");
+
+    const detail = await loadOperatorJobDetail(repo, job.id, NOW, disputes);
+
+    expect(detail?.noShow).toEqual({
+      noShowAt: T_SECOND,
+      overturnedAt: T_RESOLVED,
+    });
+    expect(spy).toHaveBeenCalledTimes(1);
   });
 });

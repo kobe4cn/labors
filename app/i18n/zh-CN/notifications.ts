@@ -67,6 +67,12 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   // 区块显示）；解除后提示区块消失，文案要能单独看懂。
   "notifications.event.workerBanned": "平台已暂停你抢新单，点开查看理由和到期时间。",
   "notifications.event.workerUnbanned": "平台已解除暂停，你可以重新抢单。",
+  // 工作权利到期（#2752，ADR 0023）。术语照 GLOSSARY：Work Rights
+  // Verification → 工作权利核验，不写「工签认证」；{date} 是签证到期日
+  // （新西兰当地日），服务端按语言格式化；不带签证号码、证件信息
+  // （#27 的红线）。
+  "notifications.event.workRightsExpired":
+    "你的工作权利已于 {date} 到期，请重新提交签证信息后再抢单。",
   "notifications.unread": "未读：{count}",
   "notifications.bell.labelWithCount": "通知（{count} 条未读）",
   "notifications.empty.title": "暂无通知",

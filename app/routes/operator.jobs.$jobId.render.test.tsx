@@ -1,7 +1,8 @@
 // 运营 Job 详情页渲染测试（#706 验收补测）：loader 契约在
 // operator.jobs.$jobId.test.ts；这里只测组件把下发数据渲染成什么——电话是
 // tel: 链接、没有当前 Worker 时整块不渲染、Organization 名下的 Job 显示
-// Organization 名称。写法照 operator.categories.$categoryId.render.test.tsx
+// Organization 名称、No-show 区块（#2735）按下发数据显示徽章与时间线。
+// 写法照 operator.categories.$categoryId.render.test.tsx
 // （createRoutesStub + hydrationData），loaderData 手造，渲染不碰库。
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
@@ -9,6 +10,11 @@ import { describe, expect, it } from "vitest";
 
 import OperatorJobDetailPage from "./operator.jobs.$jobId";
 import type { Lang } from "../i18n";
+
+type NoShowView = {
+  overturned: boolean;
+  timeline: Array<{ label: string; time?: string; state: string }>;
+};
 
 const BASE = {
   lang: "en" as Lang,
@@ -35,6 +41,7 @@ const BASE = {
     tierKey: string;
     assignmentStatus: string;
   },
+  noShow: null as NoShowView | null,
 };
 
 function render(overrides: Partial<typeof BASE> = {}): string {
@@ -94,5 +101,117 @@ describe("/operator/jobs/:jobId 渲染（#706）", () => {
     expect(html).toContain('href="/operator/jobs"');
     expect(html).not.toContain("/refunds");
     expect(html).not.toContain("Register external refunds");
+  });
+});
+
+// #2735：No-show 区块的渲染。断言范围先圈进标题为「No-show」的那张卡
+//（区块内断言徽章文案与时间线节点，别处的同词不干扰）；否定断言前先
+// 确认区块存在且唯一（#1101）。时间线节点提取照 worker 路由测试的
+// timelineNodes 辅助函数。
+function noShowSectionHtml(html: string): string | undefined {
+  const h2s = [...html.matchAll(/<h2\b[^>]*>[\s\S]*?<\/h2>/g)];
+  const index = h2s.findIndex(
+    (m) => m[0].replace(/<[^>]+>/g, "").trim() === "No-show",
+  );
+  if (index === -1) {
+    return undefined;
+  }
+  const start = h2s[index]!.index;
+  const end = index + 1 < h2s.length ? h2s[index + 1]!.index : html.length;
+  return html.slice(start, end);
+}
+
+function timelineNodes(html: string): Array<{ label: string; time?: string }> {
+  const ol = /<ol\b[^>]*>([\s\S]*?)<\/ol>/.exec(html)?.[1] ?? "";
+  return [...ol.matchAll(/<li\b[^>]*>([\s\S]*?)<\/li>/g)].map((li) => {
+    const texts = [...li[1]!.matchAll(/<p\b[^>]*>([^<]*)<\/p>/g)].map(
+      (m) => m[1]!,
+    );
+    return { label: texts[0] ?? "", time: texts[1] };
+  });
+}
+
+const T_NO_SHOW_TEXT = "11 Jan 2027, 6:00 pm";
+const T_RESOLVED_TEXT = "13 Jan 2027, 11:00 am";
+
+describe("/operator/jobs/:jobId 渲染：No-show 区块（#2735）", () => {
+  it("误判成立（zh）：标记是「No-show 已撤销（申诉成立）」，时间线是已判定 No-show、申诉成立（带裁定时刻）", () => {
+    const html = render({
+      lang: "zh-CN",
+      noShow: {
+        overturned: true,
+        timeline: [
+          { label: "已判定 No-show", time: T_NO_SHOW_TEXT, state: "failed" },
+          { label: "申诉成立", time: T_RESOLVED_TEXT, state: "done" },
+        ],
+      },
+    });
+    const section = noShowSectionHtml(html);
+    expect(section).toBeDefined();
+    expect(noShowSectionHtml(render({ lang: "zh-CN", noShow: null }))).toBeUndefined();
+
+    expect(section!.match(/rounded-full/g)?.length).toBe(1);
+    // 徽章文案按元素断言：span（rounded-full）内的文本以 </span> 收尾；
+    // 维持时的「No-show」徽章不出现（区块标题 h2 以 No-show</h2> 结尾，
+    // 不受影响）。
+    expect(section).toContain("No-show 已撤销（申诉成立）</span>");
+    expect(section).not.toContain(">No-show</span>");
+    const nodes = timelineNodes(section!);
+    expect(nodes).toEqual([
+      { label: "已判定 No-show", time: T_NO_SHOW_TEXT },
+      { label: "申诉成立", time: T_RESOLVED_TEXT },
+    ]);
+  });
+
+  it("误判成立（en）：标记是「No-show overturned (appeal upheld)」，时间线是 No-show、Appeal upheld", () => {
+    const html = render({
+      noShow: {
+        overturned: true,
+        timeline: [
+          { label: "No-show", time: T_NO_SHOW_TEXT, state: "failed" },
+          { label: "Appeal upheld", time: T_RESOLVED_TEXT, state: "done" },
+        ],
+      },
+    });
+    const section = noShowSectionHtml(html);
+    expect(section).toBeDefined();
+
+    expect(section!.match(/rounded-full/g)?.length).toBe(1);
+    expect(section).toContain("No-show overturned (appeal upheld)</span>");
+    const nodes = timelineNodes(section!);
+    expect(nodes).toEqual([
+      { label: "No-show", time: T_NO_SHOW_TEXT },
+      { label: "Appeal upheld", time: T_RESOLVED_TEXT },
+    ]);
+  });
+
+  it("维持裁定：标记是「No-show」，时间线没有申诉成立节点", () => {
+    const html = render({
+      noShow: {
+        overturned: false,
+        timeline: [
+          { label: "No-show", time: T_NO_SHOW_TEXT, state: "failed" },
+        ],
+      },
+    });
+    const section = noShowSectionHtml(html);
+    expect(section).toBeDefined();
+
+    expect(section!.match(/rounded-full/g)?.length).toBe(1);
+    expect(section).toContain(">No-show</span>");
+    expect(section).not.toContain("Appeal upheld");
+    expect(section).not.toContain("overturned");
+    expect(timelineNodes(section!)).toEqual([
+      { label: "No-show", time: T_NO_SHOW_TEXT },
+    ]);
+  });
+
+  it("没有 No-show（noShow 为 null）：整块不渲染（页面本体照常）", () => {
+    const html = render({ noShow: null });
+    // 主内容先确认渲染了（否定断言不空过，#1101）。
+    expect(html).toContain("Current worker");
+    expect(noShowSectionHtml(html)).toBeUndefined();
+    expect(html).not.toContain("Appeal upheld");
+    expect(html).not.toContain("No-show overturned (appeal upheld)");
   });
 });

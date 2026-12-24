@@ -3,7 +3,8 @@
 // 显示需求描述原文、完整地址（送货类含送达地址）、时间窗、价格、下单人
 // 电话（Organization 名下的 Job 显示下单 Member 的电话并标出 Organization
 // 名称），以及当前 Worker 的电话、Tier、Assignment 状态；电话渲染成
-// tel: 链接。名字一栏显示账号姓名，按全站统一口径取（displayName →
+// tel: 链接。Job 有被判 No-show 的接单时另有一块 No-show 区块（#2735）：
+// 误判撤销标记与 noShowTimelineItems 编排的小时间线。名字一栏显示账号姓名，按全站统一口径取（displayName →
 // 种子账号预置名 → 用户 id，#1536；非种子账号不再显示「Unknown user」；
 // ADR 0013：姓名只对 Operator 和本人可见，所以真实姓名只在本 loader
 // 下发）。只读页面，不加 action。
@@ -16,6 +17,7 @@ import { data, Link, useLoaderData } from "react-router";
 import type { Route } from "./+types/operator.jobs.$jobId";
 
 import { requireOperator } from "../auth/session.server";
+import { getServerDisputes } from "../core/marketplace.server";
 import type { AssignmentStatus, Tier } from "../core/ports";
 import { getServerRepository } from "../db/repository.server";
 import { t } from "../i18n";
@@ -26,7 +28,9 @@ import { loadOperatorJobDetail } from "../operator/job-detail";
 import { userDisplayName } from "../operator/user-names";
 import { Card, CardTitle } from "../ui/card";
 import { PageHeader } from "../ui/page-header";
+import { noShowTimelineItems } from "../ui/no-show-timeline";
 import { StatusBadge } from "../ui/status-badge";
+import { Timeline } from "../ui/timeline";
 
 /** loader 下发给组件的当前 Worker：文案键（Tier）在服务端拼好。 */
 type WorkerView = {
@@ -47,6 +51,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     getServerRepository(),
     params.jobId,
     new Date(),
+    // No-show 申诉裁定（#2735）：有 No-show 单时最多多一次 disputes.get。
+    getServerDisputes(),
   );
   if (detail === undefined) {
     throw data(null, { status: 404 });
@@ -88,6 +94,22 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     organizationName: detail.placedBy.organizationName ?? null,
     // 没有当前 Worker 时为 null：组件整块不渲染 Worker 区块。
     worker,
+    // No-show 区块（#2735）：没有被判 No-show 的接单时为 null，整块不
+    // 渲染。时间线用 noShowTimelineItems 在服务端按语言编排好、时间格式
+    // 化成串（Timeline 组件不做 Date 格式化，避免 SSR 水合不一致）。
+    noShow:
+      detail.noShow === undefined
+        ? null
+        : {
+            overturned: detail.noShow.overturnedAt !== undefined,
+            timeline: noShowTimelineItems(detail.noShow, lang, {
+              noShow: t(lang, "operator.jobDetail.noShow.timelineNode"),
+              appealUpheld: t(
+                lang,
+                "operator.jobDetail.noShow.timelineNode.appealUpheld",
+              ),
+            }),
+          },
   };
 }
 
@@ -140,6 +162,7 @@ export default function OperatorJobDetailPage() {
     placedByPhone,
     organizationName,
     worker,
+    noShow,
   } = useLoaderData<typeof loader>();
 
   return (
@@ -232,6 +255,29 @@ export default function OperatorJobDetailPage() {
                 label={t(lang, `common.status.${worker.assignmentStatus}`)}
               />
             </DetailRow>
+          </div>
+        </Card>
+      )}
+      {/* No-show 区块（#2735）：本 Job 有被判 No-show 的接单时显示，没有
+          时整块不渲染。误判申诉成立后标记换撤销文案、时间线多「申诉成立」
+          节点（noShow.overturned）；徽章色调沿用 withdrawn。重新放出后
+          又有当前 Worker 的，本块排在「当前 Worker」之后。 */}
+      {noShow !== null && (
+        <Card>
+          <CardTitle>{t(lang, "operator.jobDetail.section.noShow")}</CardTitle>
+          <div className="mt-3 flex flex-col gap-4">
+            <div>
+              <StatusBadge
+                status="withdrawn"
+                label={t(
+                  lang,
+                  noShow.overturned
+                    ? "operator.jobDetail.noShow.badgeOverturned"
+                    : "operator.jobDetail.noShow.badge",
+                )}
+              />
+            </div>
+            <Timeline items={noShow.timeline} />
           </div>
         </Card>
       )}

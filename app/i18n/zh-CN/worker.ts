@@ -165,6 +165,9 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.noShow.markedAtLabel": "判定时间",
   "worker.assignment.noShow.deduction": "Reliability −{n}",
   "worker.assignment.noShow.timelineNode": "已判定 No-show",
+  // 时间线「申诉成立」节点（#2729）：No-show 误判申诉成立后紧跟的 done
+  // 节点，标签由 noShowTimelineItems 的调用方传入。
+  "worker.assignment.noShow.timelineNode.appealUpheld": "申诉成立",
   "worker.assignment.noShow.checkInPastDeadline":
     "签到截止时间已过",
   // No-show 申诉（#2622）：状态卡上的申诉表单与「申诉处理中」。说明的
@@ -383,6 +386,9 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // 我的工单列表：No-show 徽章（#2551）——被判 No-show 的单不再显示成
   // 「已退出」；No-show 照 GLOSSARY 保留英文（同 worker.me.reliability.noShow）
   "worker.assignments.noShow": "No-show",
+  // No-show 误判申诉成立的徽章：任务详情标题旁（#2729）与「我的工单」
+  // 列表卡片（#2730）——撤销后的文案，色调与图标仍沿用 withdrawn。
+  "worker.assignments.noShowOverturned": "No-show 已撤销（申诉成立）",
   // Worker 设置页（#384）：类目 / 设备 / Service Area（常驻 suburb + 半径）
   "worker.me.metaTitle": "我的设置 · Worko",
   "worker.me.title": "我的设置",

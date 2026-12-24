@@ -247,16 +247,22 @@ export default function JobMapView({
 }) {
   // 半径档位（#2447）：组件内状态，默认 20，不进 URL。
   const [radiusKm, setRadiusKm] = useState<RadiusKm>(20);
-  // 当前缩放级别（zoomend 时更新）：矢量底图没有栅格瓦片 img 可读，e2e
-  // 统一从容器的 data-zoom 读缩放级别（#2632 decided）。建图后第一次
-  // zoomend（含 fitBounds 的动画）之前是 null，属性先不出现。
+  // 当前缩放级别（moveend 时更新，#2739）：矢量底图没有栅格瓦片 img 可读，
+  // e2e 统一从容器的 data-zoom 读缩放级别（#2632 decided）。建图后第一次
+  // moveend（含 fitBounds 的动画）之前是 null，属性先不出现。
   const [zoom, setZoom] = useState<number | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const popupRef = useRef<L.Popup | null>(null);
   const popupDivRef = useRef<HTMLDivElement | null>(null);
-  // 地图是否在缩放动画中（zoomstart → zoomend），见图钉 open()。
-  const zoomingRef = useRef(false);
+  // 地图视野是否在动画中（zoomstart / movestart → moveend），见图钉
+  // open()（#2739）。平移、缩放动画统一在 moveend 收尾（Leaflet 的
+  // zoomend 只在缩放级别变了才发，autoPan 触发的 panBy 也发这对事件）。
+  const movingRef = useRef(false);
+  // 视野动画中点聚合点时挂起、等 moveend 再执行的打开回调（#2739）。
+  // 存 ref 是为了「连点只保留最后一次」：换回调先 off 掉旧的（once 挂
+  // 上的回调用原函数 off 即可移除），建图与图钉图层 cleanup 里复位。
+  const pendingOpenRef = useRef<(() => void) | null>(null);
   // 当前打开的弹出框属于哪个组（key 是中心点 `${lat},${lng}`）；null 是
   // 没有打开。弹出框内容用 createPortal 渲染 React 卡片（见下面）。
   const [openKey, setOpenKey] = useState<string | null>(null);
@@ -314,13 +320,18 @@ export default function JobMapView({
     // （如 Circle#getBounds）会抛 layerPointToLatLng 错误、整页崩溃
     // （#2575 验收回归）。下面的 effect 再按中心点 / 图钉调整视野。
     map.fitBounds(nzBounds(), { padding: [24, 24] });
-    // 缩放级别镜像到容器的 data-zoom（zoomend 时更新）：e2e 从这里读
-    // 缩放级别（见上面 zoom 状态的注释）。map.off() 卸载时一起清掉。
+    // 视野动画状态（#2739）：zoomstart / movestart 置位，moveend 复位。
+    // 缩放级别镜像到容器的 data-zoom 也挪到 moveend——缩放动画结束时
+    // zoomend 后必发 moveend，e2e 读到的时机不变。map.off() 卸载时一起
+    // 清掉这些监听。
     map.on("zoomstart", () => {
-      zoomingRef.current = true;
+      movingRef.current = true;
     });
-    map.on("zoomend", () => {
-      zoomingRef.current = false;
+    map.on("movestart", () => {
+      movingRef.current = true;
+    });
+    map.on("moveend", () => {
+      movingRef.current = false;
       setZoom(map.getZoom());
     });
     addBasemap(map, basemapKey, () => mapRef.current === map);
@@ -342,6 +353,9 @@ export default function JobMapView({
     setMapReady((n) => n + 1);
     return () => {
       el.removeEventListener("mousedown", focusWithoutScroll, true);
+      // 视野动画状态是建图 effect 的闭包，重建（basemapKey 变化）时复位。
+      movingRef.current = false;
+      pendingOpenRef.current = null;
       map.off();
       map.remove();
       mapRef.current = null;
@@ -367,22 +381,29 @@ export default function JobMapView({
         if (popup === null) {
           return;
         }
-        popup.setLatLng(group.center);
-        fitPopupToCanvas(map, popup);
-        popup.openOn(map);
-        setOpenKey(group.key);
-        // 缩放动画（如刚切半径后的 fitBounds）进行中打开：autoPan 的
-        // panBy 会在动画结束时被 Leaflet 按动画终点重置掉，弹出框顶部
-        // 留在画布上沿外、压到半径按钮组下面（#2724 浏览器验收）。动画
-        // 结束后按实际位置再 autoPan 一次。
-        if (zoomingRef.current) {
-          map.once("zoomend", () => {
-            if (popupRef.current === popup && popup.isOpen()) {
-              fitPopupToCanvas(map, popup);
-              popup.update();
-            }
-          });
+        const doOpen = () => {
+          pendingOpenRef.current = null;
+          popup.setLatLng(group.center);
+          fitPopupToCanvas(map, popup);
+          popup.openOn(map);
+          setOpenKey(group.key);
+        };
+        // 视野动画（如刚切半径后的 fitBounds）进行中点开：autoPan 的
+        // panBy 按动画中途的 pixelOrigin 算偏移，动画结束时 Leaflet 又把
+        // 视野挪回 fitBounds 的目标，这次 autoPan 等于没做，弹出框顶部
+        // 留在画布上沿外、压到半径按钮组下面（#2739）。等 moveend 再开，
+        // autoPan 按最终视野算。连点（或点别的聚合点）只保留最后一次：
+        // 先撤掉上一个挂起的回调（once 挂上的回调 off 原函数即可移除）。
+        if (movingRef.current) {
+          const pending = pendingOpenRef.current;
+          if (pending !== null) {
+            map.off("moveend", pending);
+          }
+          pendingOpenRef.current = doOpen;
+          map.once("moveend", doOpen);
+          return;
         }
+        doOpen();
       };
       marker.on("click", open);
       // 键盘：Leaflet 给图钉加了 role="button" 和 tabindex=0，但 Enter /
@@ -400,6 +421,12 @@ export default function JobMapView({
     }
     layer.addTo(map);
     return () => {
+      // 挂起的待打开回调是本 effect 的闭包，重画（或地图重建）时撤掉。
+      const pending = pendingOpenRef.current;
+      if (pending !== null) {
+        map.off("moveend", pending);
+        pendingOpenRef.current = null;
+      }
       layer.remove();
     };
   }, [groups, lang, mapReady]);
@@ -513,8 +540,16 @@ export default function JobMapView({
             onClick={() => {
               // 切半径先关掉开着的弹出框（#2575 review）：半径圈 effect 的
               // fitBounds 会改缩放，弹出框不跟着重新 autoPan，顶部会滑到
-              // 画布上沿外被裁掉。
+              // 画布上沿外被裁掉。动画中点过聚合点还挂着待打开回调的话
+              // 也一起撤掉——否则新的 fitBounds 一停，弹出框又冒出来
+              // （#2739）。「切完半径立即点标注」不用在这里等动画：
+              // open() 自己等 moveend 再开（#2739）。
               if (km !== radiusKm) {
+                const pending = pendingOpenRef.current;
+                if (mapRef.current !== null && pending !== null) {
+                  mapRef.current.off("moveend", pending);
+                  pendingOpenRef.current = null;
+                }
                 mapRef.current?.closePopup();
               }
               setRadiusKm(km);

@@ -206,6 +206,14 @@ describe("notificationHref：Requester 的跳转表", () => {
     expect(notificationHref("requester", event)).toBeNull();
   });
 
+  it("workRightsExpired：Requester → null（到期提醒只发给 Worker，#2752）", () => {
+    const event: NotificationEvent = {
+      kind: "workRightsExpired",
+      visaExpiresOn: "2027-03-12",
+    };
+    expect(notificationHref("requester", event)).toBeNull();
+  });
+
   it("autoGrabbed：Requester → null（自动抢到只发给 Worker，#1951）", () => {
     const event: NotificationEvent = {
       kind: "autoGrabbed",
@@ -340,6 +348,14 @@ describe("notificationHref：Worker 的跳转表", () => {
       kind: "identityVerificationReviewed",
       verificationId: "idv-23",
       verified: true,
+    };
+    expect(notificationHref("worker", event)).toBe("/worker/identity");
+  });
+
+  it("workRightsExpired → /worker/identity，到期日不进地址（#2752）", () => {
+    const event: NotificationEvent = {
+      kind: "workRightsExpired",
+      visaExpiresOn: "2027-03-12",
     };
     expect(notificationHref("worker", event)).toBe("/worker/identity");
   });
@@ -607,6 +623,15 @@ describe("notificationTextKey：每种 kind 一个文案键", () => {
         verified: false,
       }),
     ).toBe("identity.notification.rejected");
+  });
+
+  it("workRightsExpired → 到期提醒键（#2752）", () => {
+    expect(
+      notificationTextKey({
+        kind: "workRightsExpired",
+        visaExpiresOn: "2027-03-12",
+      }),
+    ).toBe("notifications.event.workRightsExpired");
   });
 
   it("assignmentAbandoned（#1778）", () => {
