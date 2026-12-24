@@ -213,3 +213,26 @@ export function clusterHeading(
     .split("{area}")
     .join(areaText(group.rows));
 }
+
+/**
+ * 合并聚合点的可见与读屏文案（#2737）：多个 suburb 并成一个合并点时，
+ * en 是「{count} jobs in {areas}」、中文是「{areas}共有 {count} 张单」，
+ * {areas} 是成员组区域文案（areaText）的列表。成员文案里已有 ", "
+ *（「suburb, city」），en 用 "; "、中文用顿号连接成员（mergedAreaSeparator）
+ * 才不混淆。groups 由视图传入按组 key 排序的合并点成员（job-map-merge.ts），
+ * 列表顺序稳定。
+ */
+export function mergedClusterHeading(
+  groups: readonly SuburbGroup<AreaRow>[],
+  lang: Lang,
+): string {
+  const count = groups.reduce((sum, group) => sum + group.rows.length, 0);
+  const areas = groups
+    .map((group) => areaText(group.rows))
+    .join(t(lang, "worker.jobs.map.mergedAreaSeparator"));
+  return t(lang, "worker.jobs.map.mergedClusterLabel")
+    .split("{count}")
+    .join(String(count))
+    .split("{areas}")
+    .join(areas);
+}

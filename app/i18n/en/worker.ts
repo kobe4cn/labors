@@ -60,6 +60,11 @@ export default {
   "worker.jobs.map.clusterLabel": "{count} jobs in {area}",
   // count=1 时用单数（#2599 review：英文单复数要正确）；中文没有单复数，两个键同文案。
   "worker.jobs.map.clusterLabelOne": "{count} job in {area}",
+  // 合并聚合点的读屏与弹出框标题（#2737）：多个 suburb 并成一个合并点时
+  // 用 {areas} 列成员区域。成员文案（areaText 的「suburb, city」）里已有
+  // ", "，en 用 "; " 连接成员才不混淆；中文版用顿号（见 zh-CN/worker.ts）。
+  "worker.jobs.map.mergedClusterLabel": "{count} jobs in {areas}",
+  "worker.jobs.map.mergedAreaSeparator": "; ",
   // 地图标注按 Category 大类着色（#2724，父票 #2633）：group.* 的 5 个
   // 键由 app/worker/category-group.ts 的归类表引用，键名与 GroupKey 一一
   // 对应、名称照父票表格；other 是未知 / null Category 的默认大类。

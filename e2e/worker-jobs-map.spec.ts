@@ -48,6 +48,7 @@ import {
   clustersOverlap,
   takeShot,
   waitForMapIdle,
+  zoomUntil,
 } from "./support/job-map";
 import {
   assertNoCoordinateLeak,
@@ -299,6 +300,16 @@ async function walkMapView(
     name: copy.ellerslieMarker,
     exact: true,
   });
+  // 聚合点按 44px 屏幕距离合并（#2737）：半径圈定的 z10 下 Penrose 与
+  // Ellerslie 相距约 20px、并成一个合并点（z11 仍只有 40px），各自带
+  // suburb 名的标注不存在；先放大到 z12（约 80px）让两者分开，再断言
+  // 各自的标注与角标。
+  await zoomUntil(
+    frame,
+    async () =>
+      (await penroseCluster.count()) === 1 &&
+      (await ellerslieCluster.count()) === 1,
+  );
   await expect(penroseCluster).toHaveCount(1);
   await expect(penroseCluster.locator(".jm-badge")).toHaveText("2");
   await expect(penroseCluster.locator(".jm-pin")).toHaveCount(1);

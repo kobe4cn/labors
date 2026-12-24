@@ -62,6 +62,7 @@ import {
   clustersOverlap,
   takeShot,
   waitForMapIdle,
+  zoomUntil,
 } from "./support/job-map";
 import { login } from "./support/login";
 import { clickNav, forbidDirectNavigation } from "./support/navigation";
@@ -450,6 +451,16 @@ test("地图（en，390×844）：聚合点 2 / 1、署名可见、瓦片全拦�
     name: EN.papatoetoeMarker,
     exact: true,
   });
+  // 聚合点按 44px 屏幕距离合并（#2737）：50 km 半径圈定的 z9 下
+  // Greenlane 与 Papatoetoe 相距约 44px 以下、并成一个合并点，各自带
+  // suburb 名的标注不存在；先放大到 z10（约 88px）让两者分开，再断言
+  // 各自的标注与角标。
+  await zoomUntil(
+    frame,
+    async () =>
+      (await greenlaneCluster.count()) === 1 &&
+      (await papatoetoeCluster.count()) === 1,
+  );
   await expect(greenlaneCluster).toHaveCount(1);
   await expect(greenlaneCluster.locator(".jm-badge")).toHaveText("2");
   await expect(greenlaneCluster.locator(".jm-pin")).toHaveCount(1);

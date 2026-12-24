@@ -86,6 +86,49 @@ export async function waitForMapIdle(
   return last;
 }
 
+/**
+ * 点画布左下角「+」放大到 ready 条件成立（#2737）：聚合点按 44px 屏幕
+ * 距离合并后，一些 suburb 不再单独成标注（或并进合并点），要放大到
+ * 分开才断言得到原来的标注。每步：点「+」、等缩放动画结束（不依赖
+ * 瓦片加载——main-flow 把瓦片请求 abort 掉了，waitForMapIdle 会挂死）、
+ * 等容器 data-zoom 变化（#2632 decided：矢量底图没有瓦片 img 可读，
+ * data-zoom 是 e2e 读缩放级别的统一口径）、再探 ready。maxSteps 内没
+ * 达成就把最后一步的失败抛出来（expect.poll 超时报错，带 ready 文本）。
+ */
+export async function zoomUntil(
+  frame: Locator,
+  ready: () => Promise<boolean>,
+  maxSteps = 5,
+): Promise<void> {
+  const canvas = frame.locator(".leaflet-container");
+  const zoomIn = frame.locator(".leaflet-control-zoom-in");
+  for (let step = 0; step < maxSteps; step += 1) {
+    if (await ready()) {
+      return;
+    }
+    const before = await canvas.getAttribute("data-zoom");
+    await zoomIn.click();
+    // 缩放动画结束（leaflet-zoom-anim 摘掉）且级别真的变了才继续；
+    // 不用 expect.not（Playwright 的非对称匹配器没有 toEqual），条件
+    // 不成立时轮询回 null、断言非空。
+    await expect
+      .poll(
+        async () => {
+          const zoom = await canvas.getAttribute("data-zoom");
+          const animating = await frame
+            .locator(".leaflet-zoom-anim")
+            .count();
+          return animating === 0 && zoom !== null && zoom !== before
+            ? zoom
+            : null;
+        },
+        { intervals: [100, 300] },
+      )
+      .not.toBeNull();
+  }
+  expect(await ready(), `放大 ${maxSteps} 级后条件仍不成立`).toBe(true);
+}
+
 /** 读 PNG 的 IHDR 宽高：截图必须是 390×844 视口截图，不能被拉成细长条。 */
 export async function pngSize(
   file: string,
