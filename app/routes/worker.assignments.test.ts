@@ -18,6 +18,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/worker.assignments";
+import { InMemoryDisputeStore } from "../core/dispute";
 import { RecordingTranslator } from "../core/fakes/translation";
 import { preconditionOf } from "../core/marketplace/shared";
 import { sourceHashOf } from "../core/translation";
@@ -999,5 +1000,139 @@ describe("/worker/assignments loader：No-show 标记（#2551）", () => {
     expect(
       Object.hasOwn(rowOf.get(abandonedAssignment.id)!, "noShow"),
     ).toBe(false);
+  });
+
+  it("误判申诉成立的行带 noShowOverturned: true，维持与未裁定的行不写这个键（#2730）", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignments();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { getServerDisputes } = await import("../core/marketplace.server");
+
+    // 三张单先都抢下（slot 错开时间窗，#479）再判 No-show：一次 No-show
+    // 扣 40 分，判完再抢会撞 reliabilityLow（<60 拒抢）。
+    const grabJob = async (slot: number) =>
+      marketplace.grab(
+        "worker-1",
+        (await seedOpenJob(workerRouteState.repo!, undefined, { slot })).id,
+      );
+    const grabbed = [
+      await grabJob(0),
+      await grabJob(1),
+      await grabJob(2),
+    ];
+    // No-show 按条件更新造（写法同上面的 #2551 用例：主链路推进不到
+    // 宽限截止）。noShowAt 取夹具时钟的当前时刻：申诉期限按它 +7 天
+    // 算，下面的申诉要在期限内。
+    const markNoShow = async (assignment: (typeof grabbed)[number]) => {
+      const row = await workerRouteState.repo!.transitionAssignment(
+        { ...assignment, status: "withdrawn", noShowAt: workerRouteState.clock!.now() },
+        preconditionOf("grabbed", assignment),
+      );
+      expect(row?.status).toBe("withdrawn");
+      return row!;
+    };
+    const overturned = await markNoShow(grabbed[0]!);
+    const upheld = await markNoShow(grabbed[1]!);
+    const pending = await markNoShow(grabbed[2]!);
+    // 造裁定（写法同详情页 #2729 的 loaderAfterResolve）：先经门面发起
+    // 申诉（说明校验与 7 天期限检查走真实路径），再在 store 上落裁定。
+    const appeal = (assignmentId: string) =>
+      getServerDisputes().openNoShowAppeal("worker-1", assignmentId, {
+        text: "I was there on time.",
+        lang: "en",
+      });
+    await appeal(overturned.id);
+    await workerRouteState.disputeStore!.resolveNoShowAppeal(overturned.id, {
+      verdict: "noShowOverturned",
+      operatorId: "operator-1",
+      at: workerRouteState.clock!.now(),
+    });
+    await appeal(upheld.id);
+    await workerRouteState.disputeStore!.resolveNoShowAppeal(upheld.id, {
+      verdict: "noShowUpheld",
+      operatorId: "operator-1",
+      at: workerRouteState.clock!.now(),
+    });
+    await appeal(pending.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(loaderArgs({ Cookie: cookie }))) as unknown as {
+      completed: Array<Record<string, unknown>>;
+    };
+
+    // 三行都归已完成组、恰好各一条（否定断言不空过，#1101）：只有误判
+    // 成立的行多 noShowOverturned 这一个键，整行其余字段不变。
+    expect(result.completed).toHaveLength(3);
+    const rowOf = new Map(result.completed.map((row) => [row.id, row]));
+    expect(rowOf.get(overturned.id)).toEqual({
+      id: overturned.id,
+      title: "Garden tidy-up",
+      status: "withdrawn",
+      isDelivery: false,
+      noShow: true,
+      noShowOverturned: true,
+    });
+    for (const id of [upheld.id, pending.id]) {
+      expect(rowOf.has(id)).toBe(true);
+      expect(Object.hasOwn(rowOf.get(id)!, "noShowOverturned")).toBe(false);
+    }
+  });
+
+  it("Dispute 查询次数不随 No-show 行数增长：1 条和 3 条时都只调 1 次 overturnedNoShowAssignmentIds，0 条不调，全程不调 get（#2730）", async () => {
+    // 计数代理要在 loadAssignments 之前换上：mock 里 getServerMarketplace
+    // 与 getServerDisputes 都懒建 disputeStore（??=），先赋值才包得住。
+    const storeCounted = countingProxy(
+      new InMemoryDisputeStore(workerRouteState.repo!),
+    );
+    workerRouteState.disputeStore = storeCounted.proxy;
+    const { loader, commitLogin, marketplace } = await loadAssignments();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // 三张单先都抢下（slot 错开时间窗，#479；判 No-show 扣 40 分，判完
+    // 再抢会撞 reliabilityLow）：行数按判 No-show 的先后逐步加。
+    const grabbed: Awaited<ReturnType<typeof marketplace.grab>>[] = [];
+    for (const slot of [0, 1, 2]) {
+      const job = await seedOpenJob(workerRouteState.repo!, undefined, { slot });
+      grabbed.push(await marketplace.grab("worker-1", job.id));
+    }
+    const markNoShow = async (assignment: (typeof grabbed)[number]) => {
+      const row = await workerRouteState.repo!.transitionAssignment(
+        {
+          ...assignment,
+          status: "withdrawn",
+          noShowAt: workerRouteState.clock!.now(),
+        },
+        preconditionOf("grabbed", assignment),
+      );
+      expect(row?.status).toBe("withdrawn");
+      return row!;
+    };
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 造数的调用不计入：每次跑 loader 之前清零，跑完断言整份调用表
+    // （整表相等同时锁住「不逐行调 get」，#1101）。
+    const countLoader = async () => {
+      storeCounted.reset();
+      const result = (await loader(loaderArgs({ Cookie: cookie }))) as unknown as {
+        completed: Array<Record<string, unknown>>;
+      };
+      return {
+        calls: { ...storeCounted.calls },
+        noShowRows: result.completed.filter((row) => row.noShow === true)
+          .length,
+      };
+    };
+    const withZero = await countLoader();
+    expect(withZero.noShowRows).toBe(0);
+    expect(withZero.calls).toEqual({});
+
+    await markNoShow(grabbed[0]!);
+    const withOne = await countLoader();
+    expect(withOne.noShowRows).toBe(1);
+    expect(withOne.calls).toEqual({ overturnedNoShowAssignmentIds: 1 });
+
+    await markNoShow(grabbed[1]!);
+    await markNoShow(grabbed[2]!);
+    const withThree = await countLoader();
+    expect(withThree.noShowRows).toBe(3);
+    expect(withThree.calls).toEqual({ overturnedNoShowAssignmentIds: 1 });
   });
 });

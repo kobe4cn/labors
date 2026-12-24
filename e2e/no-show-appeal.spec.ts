@@ -330,6 +330,19 @@ test("No-show 申诉期限不影响已提的申诉；裁定撤销后扣分行换
   await expect(statusBadge(page)).toHaveText(
     "No-show overturned (appeal upheld)",
   );
+
+  // 4. #2730：「我的工单」列表里这一单的卡片状态签同样换成撤销文案
+  //    （中英各断言一次）。列表卡片的状态签不在 h1 里，不能复用上面的
+  //    statusBadge，按卡片链接另写定位器并先断言唯一。
+  await page.goto("/worker/assignments");
+  const listBadge = page
+    .locator(`a[href="/worker/assignments/${assignmentId}"]`)
+    .locator("span.rounded-full");
+  await expect(listBadge).toHaveCount(1);
+  await expect(listBadge).toHaveText("No-show overturned (appeal upheld)");
+  await switchLang(page, "zh-CN", "/worker/assignments");
+  await expect(listBadge).toHaveCount(1);
+  await expect(listBadge).toHaveText("No-show 已撤销（申诉成立）");
 });
 
 test("No-show 裁定维持：Worker 详情页状态签仍是「No-show」，时间线没有「申诉成立」节点（#2729）", async ({
@@ -361,6 +374,15 @@ test("No-show 裁定维持：Worker 详情页状态签仍是「No-show」，时�
   await expect(statusBadge(page)).toHaveText("No-show");
   await expect(timelineLabels(page)).toHaveText(["Grabbed", "No-show"]);
   await expect(page.getByText("Appeal upheld", { exact: true })).toHaveCount(0);
+
+  // #2730：「我的工单」列表里维持裁定的这一单，卡片状态签照旧是
+  // No-show（定位器写法同上面成立场景）。
+  await page.goto("/worker/assignments");
+  const listBadge = page
+    .locator(`a[href="/worker/assignments/${assignmentId}"]`)
+    .locator("span.rounded-full");
+  await expect(listBadge).toHaveCount(1);
+  await expect(listBadge).toHaveText("No-show");
 });
 
 // 误判裁定场景 e2e（#2695，照 #2561 的 Scenario 走一遍）：Worker 被判
