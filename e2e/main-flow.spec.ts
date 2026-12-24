@@ -66,6 +66,7 @@ import {
   warrantyClaims,
 } from "./support/db";
 import { cardOf, cell, rowsOf } from "./support/detail-rows";
+import { zoomUntil } from "./support/job-map";
 import {
   stubRefundRequests,
   stubRequests,
@@ -7018,6 +7019,9 @@ test.describe.serial("主链路", () => {
       const cluster = frame.getByRole("img", {
         name: new RegExp(`^${mwCount} jobs in Mount Wellington, Auckland:`),
       });
+      // 初始视野里相距不到 44px 的聚合点会合并（#2737）：放大到 Mount
+      // Wellington 单独成标注再断言。
+      await zoomUntil(frame, async () => (await cluster.count()) === 1);
       await expect(cluster).toHaveText(String(mwCount));
       // 标注触控区不小于 44×44 CSS px（#2724 验收：CLUSTER_SIZE 40 → 44）。
       const clusterBox = await cluster.boundingBox();
@@ -7068,6 +7072,17 @@ test.describe.serial("主链路", () => {
         ),
         page.reload(),
       ]);
+      // 刷新后地图回到初始视野，Mount Wellington 又并进合并点（#2737）。
+      // 临时恢复 390×844 让左下角「+」在首屏内，像用户一样放大到它单独成
+      // 标注（不滚动外壳滚动区），再切回矮视口（Leaflet 跟着重排、缩放
+      // 级别不变）；点「+」会让地图容器拿到焦点，blur 掉，下面仍验「第一
+      // 次按下地图」的 focus 路径。
+      await page.setViewportSize({ width: 390, height: 844 });
+      await zoomUntil(frame, async () => (await cluster.count()) === 1);
+      await page.setViewportSize({ width: 390, height: shortViewportHeight });
+      await page.evaluate(() => {
+        (document.activeElement as HTMLElement | null)?.blur();
+      });
       await expect(cluster).toHaveText(String(mwCount));
       const frameBox = await frame.boundingBox();
       expect(frameBox).not.toBeNull();
@@ -7159,10 +7174,12 @@ test.describe.serial("主链路", () => {
       const radius = frame.getByRole("group", { name: "Radius", exact: true });
       await expect(frame.locator(".leaflet-popup")).toHaveCount(1);
       // 半径 fitBounds 的缩放动画在下一帧才开始：先等缩放级别朝预期方向
-      // 变了（10 km 放大，20 / 50 km 依次缩小），再等动画停下，不读到
-      // 上一档的旧值。
+      // 变了，再等动画停下，不读到上一档的旧值。进循环前为了让 Mount
+      // Wellington 单独成标注已手动放大过（#2737），级别比 10 km 档还大，
+      // 所以按 50 km（缩小）→ 10 km（放大）→ 20 km（缩小）的顺序逐档点，
+      // 三档仍都切过、每档都断言方向。
       let zoomPrev = await settledZoom();
-      for (const km of [10, 20, 50]) {
+      for (const km of [50, 10, 20]) {
         const button = radius.getByRole("button", {
           name: `${km} km`,
           exact: true,
@@ -7191,6 +7208,9 @@ test.describe.serial("主链路", () => {
           name: new RegExp(`^${mwCount} jobs in Mount Wellington, Auckland:`),
         }),
       });
+      // 50 km 视野下 Mount Wellington 又并进合并点（#2737）：先放大到它
+      // 单独成标注。
+      await zoomUntil(frame, async () => (await clusterButton.count()) === 1);
       await expect(clusterButton).toHaveAttribute("role", "button");
       await clusterButton.focus();
       await page.keyboard.press("Enter");
@@ -7347,6 +7367,11 @@ test.describe.serial("主链路", () => {
         name: "Grey Lynn, Auckland 有 2 张单：运输搬运",
         exact: true,
       });
+      // 聚合点按 44px 屏幕距离合并（#2737）：默认 20 km（z9）下 Grey Lynn
+      // 与 Mount Wellington 相距约 43px，主链路前面留下的 Mount Wellington
+      // 开放单会把 Grey Lynn 并进合并点、单 suburb 标注不存在；先放大到
+      // 分开（z10 约 86px）再断言。
+      await zoomUntil(frame, async () => (await cluster.count()) === 1);
       await expect(cluster).toHaveText("2");
       const markerGroup = await cluster.evaluate(
         (el) =>
@@ -7390,6 +7415,114 @@ test.describe.serial("主链路", () => {
       }
       await cancelE2eJob("requester-1", jobA.id);
       await cancelE2eJob("requester-1", jobB.id);
+    }
+  });
+
+  // 聚合点按 44px 屏幕距离合并（#2737 Browser check）：390×844 下选
+  // 10 km，Ellerslie 与 Mount Wellington 相距不到 44px、只出现一个合并
+  // 点，数字是成员单数之和，aria-label 列出成员 suburb（en 用 "; "
+  // 连接、没有单 suburb 标注的「: 大类名」）；点开合并点先放大
+  //（data-zoom 变大）、成员各自成标注；切中文后同一合并点是
+  //「…、…共有 N 张单」。同库别的用例留下的开放单也可能并进来，成员和
+  // 总数不写死：总数按列表里各成员区域的单数加起来对。
+  test("worker-1 可抢列表：地图聚合点按屏幕距离合并、点开放大分开、中文文案（#2737）", async () => {
+    const ellerslie = { suburb: "Ellerslie", city: "Auckland" };
+    const jobE = await publishE2eJob("requester-1", "E2E map merge job Ellerslie", "general-repair", undefined, undefined, ellerslie);
+    const jobM = await publishE2eJob("requester-1", "E2E map merge job Mount Wellington");
+    const page = workerPage!;
+    const originalViewport = page.viewportSize();
+    const blockTiles = (route: { abort(): Promise<void> }) => route.abort();
+    await page.route("https://basemaps.linz.govt.nz/**", blockTiles);
+    const frame = page.getByTestId("job-map");
+    const canvas = frame.getByTestId("job-map-canvas");
+    const zoomAnim = frame.locator(".leaflet-zoom-anim");
+    const readZoom = async () => Number(await canvas.getAttribute("data-zoom"));
+    const settledZoom = async (): Promise<number> => {
+      await expect(zoomAnim).toHaveCount(0);
+      await expect(canvas).toHaveAttribute("data-zoom", /^\d+(\.\d+)?$/);
+      return readZoom();
+    };
+    // 进地图视图并选 10 km（半径是组件状态，换页 / 切语言后回到 20 km）。
+    const openMapAt10Km = async (tenKmLabel: string) => {
+      await page.goto("/worker/jobs?view=map");
+      await expect(frame.locator(".leaflet-container")).toBeVisible();
+      const zoom20 = await settledZoom();
+      const button = frame.getByRole("button", { name: tenKmLabel, exact: true });
+      await button.click();
+      await expect(button).toHaveAttribute("aria-pressed", "true");
+      await expect.poll(readZoom).toBeGreaterThan(zoom20);
+      return settledZoom();
+    };
+    // 合并点的 aria-label 没有「:」/「：」（单 suburb 标注才接大类名）。
+    const mergedEn = frame.getByRole("img", {
+      name: /^\d+ jobs in (?=[^:]*Ellerslie, Auckland)(?=[^:]*Mount Wellington, Auckland)[^:]*$/,
+    });
+    const mergedZh = frame.getByRole("img", {
+      name: /^(?=[^：]*Ellerslie, Auckland)(?=[^：]*Mount Wellington, Auckland)[^：]*共有 \d+ 张单$/,
+    });
+    const singleEllerslie = frame.getByRole("img", {
+      name: /^\d+ jobs? in Ellerslie, Auckland:/,
+    });
+    const singleMountWellington = frame.getByRole("img", {
+      name: /^\d+ jobs? in Mount Wellington, Auckland:/,
+    });
+    try {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await openMapAt10Km("10 km");
+
+      // 10 km：两个 suburb 只有一个合并点、没有各自的标注，角标是合计数。
+      await expect(mergedEn).toHaveCount(1);
+      await expect(singleEllerslie).toHaveCount(0);
+      await expect(singleMountWellington).toHaveCount(0);
+      const labelEn = (await mergedEn.getAttribute("aria-label"))!;
+      const [, totalText, areasText] = /^(\d+) jobs in (.+)$/.exec(labelEn)!;
+      const total = Number(totalText);
+      await expect(mergedEn).toHaveText(String(total));
+      const members = areasText!.split("; ");
+      expect(members).toEqual(
+        expect.arrayContaining(["Ellerslie, Auckland", "Mount Wellington, Auckland"]),
+      );
+
+      // 合计数 = 列表里各成员区域的单数之和。
+      await page.goto("/worker/jobs");
+      await expect(page.locator(`ul a[href="/worker/jobs/${jobE.id}"]`)).toHaveCount(1);
+      let sum = 0;
+      for (const area of members) {
+        sum += await page
+          .locator("ul a[href^='/worker/jobs/']")
+          .filter({ hasText: area })
+          .count();
+      }
+      expect(sum).toBe(total);
+
+      // 点开合并点：先放大（data-zoom 变大），成员各自成标注、不弹列表。
+      const zoom10 = await openMapAt10Km("10 km");
+      await expect(mergedEn).toHaveCount(1);
+      await mergedEn.click();
+      await expect.poll(readZoom).toBeGreaterThan(zoom10);
+      await settledZoom();
+      await expect(mergedEn).toHaveCount(0);
+      await expect(singleEllerslie).toHaveCount(1);
+      await expect(singleMountWellington).toHaveCount(1);
+      await expect(frame.locator(".leaflet-popup")).toHaveCount(0);
+
+      // 中文：同一合并点的 aria-label 是「…、…共有 N 张单」。
+      await switchLang(page, "zh-CN", "/worker/jobs?view=map");
+      await openMapAt10Km("10 公里");
+      await expect(mergedZh).toHaveCount(1);
+      await expect(mergedZh).toHaveAttribute(
+        "aria-label",
+        `${members.join("、")}共有 ${total} 张单`,
+      );
+      await expect(mergedZh).toHaveText(String(total));
+    } finally {
+      await switchLang(page, "en", "/worker/jobs");
+      await page.unroute("https://basemaps.linz.govt.nz/**", blockTiles);
+      if (originalViewport !== null) {
+        await page.setViewportSize(originalViewport);
+      }
+      await cancelE2eJob("requester-1", jobE.id);
+      await cancelE2eJob("requester-1", jobM.id);
     }
   });
 

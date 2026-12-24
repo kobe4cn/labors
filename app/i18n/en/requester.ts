@@ -392,6 +392,7 @@ export default {
   // 者，#2602 的 noShowAutoCancelAt）；真到期由调度进程取消（#2553）。
   // 退款金额两行照 ADR 0004 分开展示，refundNote 写明取消即全退。
   "requester.jobDetail.noShow.title": "Worker marked as No-show",
+  "requester.jobDetail.noShow.titleOverturned": "No-show overturned",
   "requester.jobDetail.noShow.markedAt": "Marked at",
   "requester.jobDetail.noShow.autoCancelAt": "Auto-cancel deadline",
   "requester.jobDetail.noShow.refundNote":
