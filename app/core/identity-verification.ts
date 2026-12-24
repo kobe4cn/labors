@@ -269,7 +269,8 @@ export interface IdentityVerificationStore {
    */
   listWorkersWithUndeletedIdPhotos(limit: number): Promise<string[]>;
   /**
-   * 证件照保留规则到期的 Worker id（#2524，ADR 0021）：有未删证件照、
+   * 证件照保留规则到期的 Worker id（#2524，ADR 0021）：有未删证件照**或
+   * 未删工作权利证明**（#2755，证明与证件照同一保留规则，ADR 0023）、
    * 最后一次活动 ≤ cutoff、无「调查中」标记、无待审核核验、无未结案件
    * （进行中的 Assignment、未结 Dispute、未结 Warranty Claim / 返修单 /
    * 质保期 Dispute）的 workerId，按 workerId 升序截 limit。「最后一次
@@ -289,6 +290,22 @@ export interface IdentityVerificationStore {
    * 不改写审计信息）；对不存在的 id 静默返回（幂等）。
    */
   markIdPhotoDeleted(id: string, at: Date): Promise<void>;
+  /**
+   * 该 Worker 全部未删工作权利证明文件的 {id, workRightsProofRef}（#2755，
+   * ADR 0023：与证件照同一保留规则；记录只追加，pending / rejected /
+   * verified 都算），按 seq 升序。没有证明 ref 的记录不算。形状不合格的
+   * workerId 按「没有」处理，返回空数组。
+   */
+  undeletedWorkRightsProofsFor(
+    workerId: string,
+  ): Promise<{ id: string; workRightsProofRef: string }[]>;
+  /**
+   * 写工作权利证明文件删除时刻（#2755，ADR 0023：只写时间戳，不清
+   * work_rights_proof_ref，核验结果与审核记录都保留）。语义照
+   * markIdPhotoDeleted：对已删的记录不覆盖第一次的删除时间（调度重试
+   * 不改写审计信息）；对不存在的 id 静默返回（幂等）。
+   */
+  markWorkRightsProofDeleted(id: string, at: Date): Promise<void>;
   /**
    * 设置「调查中，暂停删除」标记：每个 Worker 至多一条，再次 set 覆盖为
    * 新值（页面允许改原因，#2527）。
@@ -772,13 +789,17 @@ export class InMemoryIdentityVerificationStore implements IdentityVerificationSt
     }
     const due: string[] = [];
     for (const [workerId, reviewedAt] of lastReviewedAt) {
-      // 待审核（含重新提交待审核）与有标记的不删；证件照已全删的也不
-      // 是候选。
+      // 待审核（含重新提交待审核）与有标记的不删；证件照与工作权利证明
+      // 都已删完的也不是候选（#2755：证明与证件照同一保留规则，只删完
+      // 证件照、证明还在的 Worker 仍是候选）。
       if (hasPending.has(workerId) || this.holds.has(workerId)) continue;
       if (
         !this.records.some(
           (record) =>
-            record.workerId === workerId && record.idPhotoDeletedAt === undefined,
+            record.workerId === workerId &&
+            (record.idPhotoDeletedAt === undefined ||
+              (record.workRightsProofRef !== undefined &&
+                record.workRightsProofDeletedAt === undefined)),
         )
       ) {
         continue;
@@ -807,6 +828,29 @@ export class InMemoryIdentityVerificationStore implements IdentityVerificationSt
     const found = this.find(id);
     if (found === undefined || found.idPhotoDeletedAt !== undefined) return;
     found.idPhotoDeletedAt = new Date(at.getTime());
+  }
+
+  async undeletedWorkRightsProofsFor(
+    workerId: string,
+  ): Promise<{ id: string; workRightsProofRef: string }[]> {
+    if (!isPlausibleId(workerId)) return [];
+    // records 即 seq 顺序（保存顺序），与 PG 的 ORDER BY seq 一致；没有
+    // 证明 ref 的记录（存量数据、只提交身份核验）不算。
+    return this.records
+      .filter(
+        (record): record is IdentityVerification & { workRightsProofRef: string } =>
+          record.workerId === workerId &&
+          record.workRightsProofRef !== undefined &&
+          record.workRightsProofDeletedAt === undefined,
+      )
+      .map((record) => ({ id: record.id, workRightsProofRef: record.workRightsProofRef }));
+  }
+
+  async markWorkRightsProofDeleted(id: string, at: Date): Promise<void> {
+    // find 是同步查找：形状不合格的 id 查不到，和不存在一样静默返回。
+    const found = this.find(id);
+    if (found === undefined || found.workRightsProofDeletedAt !== undefined) return;
+    found.workRightsProofDeletedAt = new Date(at.getTime());
   }
 
   async setRetentionHold(workerId: string, hold: RetentionHold): Promise<void> {
