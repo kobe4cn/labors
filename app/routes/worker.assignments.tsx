@@ -254,6 +254,15 @@ function badgeStatus(row: AssignmentListRow): BadgeStatus {
   return row.status;
 }
 
+/**
+ * 徽章是否放到标题下面单独一行（#2769）：误判申诉成立的撤销文案
+ *（en「No-show overturned (appeal upheld)」）比其他状态宽得多，放在标题
+ * 右侧会在手机宽度把标题挤成碎字。
+ */
+function badgeBelowTitle(row: AssignmentListRow): boolean {
+  return row.noShow === true && row.noShowOverturned === true;
+}
+
 /** 一个分段：小节标题 + 卡片列表，没有记录时显示这组的空状态。 */
 function Section({
   lang,
@@ -284,10 +293,19 @@ function Section({
                       {row.translatedTitle ?? row.title}
                     </span>
                     {/* shrink-0：窄屏下标题换行、徽章保持单行（390 验收）。 */}
-                    <span className="shrink-0">
-                      <StatusBadge status={badgeStatus(row)} label={badgeLabel(row, lang)} />
-                    </span>
+                    {badgeBelowTitle(row) ? null : (
+                      <span className="shrink-0">
+                        <StatusBadge status={badgeStatus(row)} label={badgeLabel(row, lang)} />
+                      </span>
+                    )}
                   </div>
+                  {/* 误判成立的撤销文案徽章太宽，放右侧在 393 下会把标题挤成
+                      「E2E wo…」两行碎字（#2769 验收），同质保徽章放到标题下面。 */}
+                  {badgeBelowTitle(row) ? (
+                    <div className="mt-2">
+                      <StatusBadge status={badgeStatus(row)} label={badgeLabel(row, lang)} />
+                    </div>
+                  ) : null}
                   {/* 质保待处理（#1570）：Claim 状态不是 AssignmentStatus，
                       StatusBadge 收不进，照它 warning 色调的样子写。放在
                       标题行下面单独一行：en 文案比状态徽章宽得多，放到

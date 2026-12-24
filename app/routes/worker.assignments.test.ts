@@ -1240,4 +1240,49 @@ describe("/worker/assignments 页面：No-show 误判成立行的徽章图标（
     expect(withdrawn).toContain('d="m15 9-6 6M9 9l6 6"');
     expect(withdrawn).not.toContain('d="m9 12 2 2 4-4"');
   });
+
+  /** 卡片链接里标题那一行（标题 span + 行内徽章）的整段标记。 */
+  function titleRow(html: string, id: string): string {
+    const link = new RegExp(
+      `<a[^>]*href="/worker/assignments/${id}"[\\s\\S]*?</a>`,
+    ).exec(html)?.[0];
+    expect(link, `card link ${id}`).toBeTruthy();
+    const row = /<div class="[^"]*\bjustify-between\b[^"]*">([\s\S]*?)<\/div>/.exec(
+      link!,
+    )?.[1];
+    expect(row, `title row in card ${id}`).toBeTruthy();
+    return row!;
+  }
+
+  it("误判成立行的长徽章放到标题下面单独一行，不跟标题抢宽度；其余行徽章仍在标题右侧", async () => {
+    const html = await renderList([
+      {
+        id: "a-1",
+        title: "Overturned job",
+        status: "withdrawn",
+        isDelivery: false,
+        noShow: true,
+        noShowOverturned: true,
+      },
+      {
+        id: "a-2",
+        title: "No-show job",
+        status: "withdrawn",
+        isDelivery: false,
+        noShow: true,
+      },
+    ]);
+
+    // 误判成立：标题行只有标题，徽章（恰好一个）在标题行之后。
+    const overturnedRow = titleRow(html, "a-1");
+    expect(overturnedRow).toContain("Overturned job");
+    expect(cardBadge(html, "a-1")).toContain("No-show overturned (appeal upheld)");
+    expect(overturnedRow).not.toContain("rounded-full");
+    expect(overturnedRow).not.toContain("No-show overturned");
+
+    // 只 noShow：短徽章仍和标题同一行。
+    const noShowRow = titleRow(html, "a-2");
+    expect(noShowRow).toContain("No-show job");
+    expect(noShowRow).toContain("rounded-full");
+  });
 });
