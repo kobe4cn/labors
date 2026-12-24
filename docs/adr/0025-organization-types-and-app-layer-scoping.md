@@ -4,7 +4,7 @@
 
 ## 类型
 
-- 首批三种：**Requesting**（现有的发单企业，存量 Organization 全部迁为此类型）、**Employment Partner**、**Training Provider**。政府、保险等等真实场景出现再加。新增类型要改代码，因为每种类型对应一组功能；新接一家已有类型的机构只做配置。
+- 首批三种：**Requesting**（现有的发单企业，存量 Organization 全部迁为此类型）、**Employment Partner**、**Training Provider**。政府、保险等真实场景出现再加。新增类型要改代码，因为每种类型对应一组功能；新接一家已有类型的机构只做配置。
 - Requesting 自助注册，已有的 Organization 也可以由管理员自助加上；加上后不能撤销（Job、账本、评分挂在 Organization 上）。Employment Partner、Training Provider 只能由 Operator 授予（新建或给已有 Organization 加上）并指定首位管理员，也由 Operator 撤销；撤销后功能关闭，自有数据保留但不可访问，与 Worker 的关系失效。
 - NZBN 对所有类型都必填。
 - 管理员可以加入和移除 Member，所有类型通用；Requesting 类型下管理员另管付款方式和每人单张 Job 的花费上限（ADR 0010）。
@@ -16,8 +16,8 @@
 
 ## 数据归属
 
-- **Organization 自有数据**（项目配置、个案笔记、机构上传的评估记录等）：表上加 `organization_id`（NOT NULL，带外键），按组织隔离。
-- **Worker 本人的数据**不属于任何 Organization，不加组织列，也不复制到机构名下。机构只能通过「Organization ↔ Worker」的关系（推荐、项目参与）在本人授权范围内看到；授权粒度由 D4（#2788）决定。
+- **Organization 自有数据**（如项目配置、个案笔记）：表上加 `organization_id`（NOT NULL，带外键），按组织隔离。
+- **Worker 本人的数据**不属于任何 Organization，不加组织列，也不复制到机构名下。机构只能通过「Organization ↔ Worker」的关系在本人授权范围内看到；关系有哪几种、授权粒度、机构对 Worker 的评估记录归谁，都由 D4（#2788）决定。
 - **发单侧沿用 ADR 0007**：Organization 名下的 Job、评分、Bad-faith Flag 等继续用多态的 `requester_id = orgId` 表达归属，不补组织列——补列只是重复已有信息，还要回填双写，不增加隔离保证。
 - 平台不是多租户：Job 市场、Worker、账本全平台共享，继续禁用 Tenant。
 
@@ -33,4 +33,3 @@ RLS 留作可选的纵深防御，等对外 API（D8，#2792）让外部机构�
 - 有组织自有数据的 repository 方法，组织范围是必填参数，不传就查不了。
 - `app/core/repository-contract.ts` 的契约测试对 fakes 与 Postgres 都验证「A 组织查不到 B 组织的数据」。
 - core 每次以组织身份操作都实时查 Organization Role，不缓存在会话里（同 ADR 0007）。
-- `organization_members` 的「只能是 requester」约束和注释要随实施改掉。

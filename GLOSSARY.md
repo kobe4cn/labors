@@ -17,15 +17,15 @@ User 在平台上的全局身份：Worker、Requester、Operator。一个 User �
 _Avoid_: 身份（作为术语时）、User type、Account type
 
 **Organization Role**:
-User 在某个 Organization 里的角色，只在该 Organization 内有效；目前只有管理员和普通 Member 两种。
+User 在某个 Organization 里的角色，只在该 Organization 内有效；目前只有管理员和普通 Member 两种，管理员对所有 Organization Type 通用。
 _Avoid_: Position、Title、Permission
 
 **Requester**:
-发布 Job 并为其付款的一方，可以是 Organization，也可以是个人业主。
+发布 Job 并为其付款的一方，可以是带 Requesting 类型的 Organization，也可以是个人业主。
 _Avoid_: 需求方、客户、Client、Customer、Buyer
 
 **Organization**:
-以组织身份使用平台、下设多个 Member 的一方，如以企业身份发单的建材商、物业公司，或管理参与者的合作机构；它能做什么由所带的 Organization Type 决定。带 Requesting 类型时，以 Organization 名义发布的 Job 归属 Organization，付款方也是 Organization，Member 共享付款方式和账单。Worker 不归属任何 Organization。
+以组织身份使用平台、下设多个 Member 的一方，如以企业身份发单的建材商、物业公司，或管理参与者的合作机构；它能做什么由所带的 Organization Type 决定。带 Requesting 类型时，以 Organization 名义发布的 Job 归属 Organization，付款方也是 Organization，Member 共享付款方式和账单。Worker 本人的数据不属于任何 Organization。
 _Avoid_: Company、Account、Tenant、Partner（作为独立概念时）
 
 **Organization Type**:
@@ -37,7 +37,7 @@ _Avoid_: Tenant type、Org kind、Partner（作为类型统称时）、Requester
 _Avoid_: 公司号、Company number、Business ID
 
 **Member**:
-在某个 Organization 里有 Organization Role 的 User，代表该 Organization 行事，如在 Requesting 类型的 Organization 里发布和管理 Job。
+在某个 Organization 里有 Organization Role 的 User，代表该 Organization 行事，如在 Requesting 类型的 Organization 里发布和管理 Job；加入带 Requesting 类型的 Organization 即获得 Requester 这一 Platform Role，加入其他类型不获得任何 Platform Role。Member 中的管理员可以加入和移除 Member；在 Requesting 类型的 Organization 里，管理员还决定哪些 Member 能用 Organization 的付款方式、每人单张 Job 最多能花多少。
 _Avoid_: Staff、Employee、Sub-account
 
 **Worker**:
