@@ -31,6 +31,7 @@
 import type { Assignment, AssignmentStatus } from "../core/ports";
 import { t, type Lang } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
+import { noShowTimelineItems } from "../ui/no-show-timeline";
 import type { TimelineItem } from "../ui/timeline";
 
 const STEP_LABEL_KEYS = [
@@ -50,8 +51,11 @@ const DISPUTED_LABEL_KEY = "common.status.disputed" as const;
 // 状态全站一个文案，不另立「争议已结案」之类的近义键。
 const DISPUTE_RESOLVED_LABEL_KEY = "common.status.disputeResolved" as const;
 // No-show 节点（#2550）：文案放 worker 字典，不进 common 的状态文案——
-// 标题旁的徽章仍是 withdrawn（#2550 decided 选 A）。
+// 标题旁的徽章仍是 withdrawn（#2550 decided 选 A）。误判成立后的
+//「申诉成立」节点（#2729）同放 worker 字典。
 const NO_SHOW_LABEL_KEY = "worker.assignment.noShow.timelineNode" as const;
+const NO_SHOW_APPEAL_UPHELD_LABEL_KEY =
+  "worker.assignment.noShow.timelineNode.appealUpheld" as const;
 
 /**
  * 这次 Dispute 是不是「第二次打回直接带进」的（#1174）：Core 的
@@ -113,6 +117,11 @@ export function assignmentTimeline(
   // 裁决财务确认的口径由调用方（loader 的 workerDisputeView）把关；只
   // 提交未确认、Rework 都没有值，走下面的「Dispute 中」current。
   disputeResolvedAt?: Date,
+  // No-show 误判成立的裁定时刻（#2729，DisputeRecord.resolvedAt）。只在
+  // noShowVerdict = noShowOverturned 时由调用方传入；维持裁定或未裁定
+  // 不传，时间线照旧只有 No-show 节点。节点编排共用 noShowTimelineItems
+  //（Requester / Operator 的子票直接复用）。
+  noShowOverturnedAt?: Date,
 ): TimelineItem[] {
   const { done, current } = STATUS_STEPS[assignment.status];
   // 签到前 Abandonment 进入的 withdrawn（#631）没有 checkedInAt：签到
@@ -145,11 +154,17 @@ export function assignmentTimeline(
   if (assignment.noShowAt !== undefined) {
     return [
       steps[0],
-      {
-        label: t(lang, NO_SHOW_LABEL_KEY),
-        state: "failed",
-        time: formatDateTime(assignment.noShowAt, lang),
-      },
+      ...noShowTimelineItems(
+        {
+          noShowAt: assignment.noShowAt,
+          overturnedAt: noShowOverturnedAt,
+        },
+        lang,
+        {
+          noShow: t(lang, NO_SHOW_LABEL_KEY),
+          appealUpheld: t(lang, NO_SHOW_APPEAL_UPHELD_LABEL_KEY),
+        },
+      ),
     ];
   }
   // 主线之外另插的节点按顺序收集，一次插进凭证节点（index 2）之前或之后。

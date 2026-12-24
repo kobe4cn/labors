@@ -368,9 +368,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 只负责隐藏入口；已经提过申诉的（pending / resolved）不受期限影响。
   let appealWindowClosed = false;
   // No-show 撤销（#2677 验收）：裁定撤销后 noShowAt 不会清（裁定只写
-  // disputes 表），−40 只看 noShowAt 会一直挂着。产品口径（状态签、时间线
-  // 也要标「已撤销」）确认前先把扣分行换成撤销说明，其余展示不动。
+  // disputes 表），−40 只看 noShowAt 会一直挂着。产品口径已确认（#2729）：
+  // 撤销后状态签换文案、时间线加「申诉成立」节点，扣分行仍是撤销说明。
   let noShowOverturned = false;
+  // 误判成立的裁定时刻（DisputeRecord.resolvedAt，#2729）：复用这次
+  // disputes.get，不加查库。维持裁定或未裁定保持 undefined。
+  let noShowOverturnedAt: Date | undefined;
   if (assignment.noShowAt !== undefined) {
     const record = await disputes.get(assignment.id);
     if (record === undefined || record.kind !== "noShow") {
@@ -380,6 +383,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     } else {
       noShowAppeal = "resolved";
       noShowOverturned = record.noShowVerdict === "noShowOverturned";
+      if (noShowOverturned && record.resolvedAt !== undefined) {
+        noShowOverturnedAt = record.resolvedAt;
+      }
     }
     appealWindowClosed =
       new Date().getTime() >
@@ -573,7 +579,13 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     title: job.title,
     translatedTitle,
     status: assignment.status,
-    timeline: assignmentTimeline(assignment, lang, isDelivery, disputeResolvedAt),
+    timeline: assignmentTimeline(
+      assignment,
+      lang,
+      isDelivery,
+      disputeResolvedAt,
+      noShowOverturnedAt,
+    ),
     timeWindowText: formatTimeWindow(job.timeWindow, lang),
     // 签到未开放时的提示时间（#1619）：服务端按 Pacific/Auckland 格式化，
     // 同一天只写时间、跨天带日期（写法同 timeWindowText）。
@@ -1869,10 +1881,15 @@ export default function WorkerAssignmentPage() {
   );
   // 被判 No-show 的单（#2663）：status 仍是 withdrawn，徽章文案与「我的
   // 任务」列表一致换成 No-show（#2551），优先于上面的 Dispute 口径；色调
-  // 与图标跟列表一样沿用 withdrawn。
+  // 与图标跟列表一样沿用 withdrawn。误判申诉成立（#2729）后换成撤销文案。
   let badgeLabel: string;
   if (noShowAtText !== null) {
-    badgeLabel = t(lang, "worker.assignments.noShow");
+    badgeLabel = t(
+      lang,
+      noShowOverturned
+        ? "worker.assignments.noShowOverturned"
+        : "worker.assignments.noShow",
+    );
   } else if (isDelivery && badgeStatus === "checkedIn") {
     // 送货类的 Check-in 是取货（#1060）：徽章只显示当前状态，所以只有
     // checkedIn 这一档换文案，其余状态照旧。
@@ -1947,8 +1964,9 @@ export default function WorkerAssignmentPage() {
           withdrawn，表单随 loader 重跑换成「申诉处理中」。申诉期已过
           （#2671）时 none 不再渲染表单，换成「申诉期已过」说明行；期限
           判断与 Core 同一常量，loader 已算好。判定被撤销（#2677 验收）时
-          扣分行换成撤销说明（loader 下发 noShowDeduction = null），状态签
-          与时间线照旧——完整口径待产品确认。 */}
+          扣分行换成撤销说明（loader 下发 noShowDeduction = null）；状态签
+          与时间线的撤销标注在 #2729 落地（徽章换文案、时间线加「申诉
+          成立」节点）。 */}
       {noShowAtText !== null && (
         <Card>
           <h3 className="text-base font-semibold">
