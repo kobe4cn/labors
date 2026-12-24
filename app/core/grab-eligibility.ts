@@ -7,8 +7,8 @@ import type { GrabRejectedCode } from "./marketplace/assignments";
 
 /**
  * 不能 Grab 原因的展示优先级（#746，Ban 的顺位由 #1971 补上，下标越小
- * 优先级越高）：Ban > 身份核验（#2519）> Credential > Reliability >
- * 并发上限 > 开放阶段。
+ * 优先级越高）：Ban > 身份核验（#2519）> 签证到期（#2757）>
+ * Credential > Reliability > 并发上限 > 开放阶段。
  * suspended 与 reliabilityLow 同属 Reliability 档、suspended 在前（与
  * grab 现有口径一致）。priceChanged 不在表里：它是 Grab 提交时的比价
  * 结果（#961），不在「事先评估」范围。
@@ -16,6 +16,7 @@ import type { GrabRejectedCode } from "./marketplace/assignments";
 export const GRAB_BLOCKER_PRIORITY: readonly GrabRejectedCode[] = [
   "banned",
   "identityUnverified",
+  "visaExpiresBeforeJob",
   "credentialMissing",
   "suspended",
   "reliabilityLow",

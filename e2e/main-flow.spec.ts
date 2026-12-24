@@ -108,6 +108,7 @@ import {
   PLACEHOLDER_JPEG_PHOTO,
   PLACEHOLDER_PHOTO,
   publishE2eJob,
+  publishE2eJobInWindow,
   publishE2eJobWithOpenWindow,
   publishE2eOverlappingJob,
   raiseE2eDisputeWithPhoto,
@@ -224,6 +225,9 @@ const IV_APPROVE_OPERATOR_PHONE = "+642100025931";
 // 没有核验记录，走 UI 提交开放工签）与现建的 general Operator。
 const IV_WR_REVIEW_WORKER_PHONE = "+642100027540";
 const IV_WR_REVIEW_OPERATOR_PHONE = "+642100027541";
+// #2757 签证到期早于 Time Window 结束的抢单门槛专用号：现建的 Worker（rawRepo，
+// 没有核验记录，经 Store 写一条开放工签的通过记录）。
+const IV_VISA_GRAB_WORKER_PHONE = "+642100027570";
 // #2644 两个标签页同时提交核验的专用号：现建的已核验 Worker（repo 现建，
 // 自动附 verified 记录），不复用种子 worker，避开 60 秒发码限频。
 const IV_TWO_TABS_WORKER_PHONE = "+642100026440";
@@ -24503,6 +24507,139 @@ test.describe.serial("主链路", () => {
       await expect(
         page.getByRole("heading", { level: 1, name: /E2E identity grab gate job/ }),
       ).toContainText("Evidence submitted");
+    } finally {
+      await context.close();
+      await repo.saveOpenPhaseConfig(openPhase);
+    }
+  });
+
+  // #2757（工作权利核验 7/10）：开放工签 Worker 的签证到期日 D。Time
+  // Window 结束于新西兰当地 D+1 的 Job（UTC 仍是 D，验证按当地日比较）：
+  // 详情页提示「签证将于 {date} 到期」（中英文各一次，含格式化后的到期
+  // 日），按钮禁用，直接 POST 得 409 visaExpiresBeforeJob、没有 Assignment；
+  // 结束于当地 D 的 Job 没有提示，点 Grab 进派单页。公民 / 居民不受限、
+  // 已持有的 Assignment 不受影响由 app/auth/commands.test.ts 覆盖，到期日
+  // 边界由 app/core/work-rights.test.ts 覆盖。
+  test("签证到期早于 Time Window 结束：详情页显示中英文原因并禁用 Grab，结束日等于到期日能抢（#2757）", async ({
+    browser,
+  }) => {
+    const worker = await rawRepo.createUser({
+      phone: IV_VISA_GRAB_WORKER_PHONE,
+      role: "worker",
+    });
+    await repo.saveWorkerProfile({
+      userId: worker.id,
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+      equipment: [...EQUIPMENT_IDS],
+    });
+    // 签证到期日：新西兰当地 3 天后（今天之后，核验记录有效）。
+    const visaExpiry = localDayKey(new Date(Date.now() + 3 * 24 * 60 * 60 * 1000));
+    const store = new PostgresIdentityVerificationStore(pool);
+    const submitted = await store.submit({
+      id: crypto.randomUUID(),
+      workerId: worker.id,
+      documentType: "passport",
+      expiresOn: "2099-12-31",
+      idPhotoRef: `e2e-2757-id-${crypto.randomUUID()}`,
+      selfieRef: `e2e-2757-selfie-${crypto.randomUUID()}`,
+      submittedAt: new Date(),
+      workRightsType: "open_work_visa",
+    });
+    if (!submitted.ok) throw new Error(`submit: ${submitted.error}`);
+    const reviewed = await store.review(submitted.record.id, {
+      verified: true,
+      reviewerId: "operator-1",
+      at: new Date(),
+      legalNameEnc: "v1:AAAAAAAAAAAAAAAA:BBBBBBBBBBBBBBBBBBBBBB==:RTJlTGVnYWxOYW1l",
+      idNumberEnc: "v2:CCCCCCCCCCCCCCCC:DDDDDDDDDDDDDDDDDDDDDD==:RTJlSWROdW1iZXI=",
+      visaExpiresOn: visaExpiry,
+      visaNumberEnc: "v2:EEEEEEEEEEEEEEEE:FFFFFFFFFFFFFFFFFFFFFF==:RTJlVmlzYU51bQ==",
+    });
+    if (!reviewed.ok) throw new Error(`review: ${reviewed.error}`);
+
+    // 结束日等于到期日：当地 D 10:00–12:00。
+    const equalJob = await publishE2eJobInWindow(
+      "requester-1",
+      "E2E visa equal day job",
+      "general-repair",
+      {
+        start: nzLocalToUtc(visaExpiry, "10:00")!,
+        end: nzLocalToUtc(visaExpiry, "12:00")!,
+      },
+    );
+    // 结束日晚一天：当地 D 22:00 – D+1 01:00（UTC 结束时刻仍落在 D）。
+    const laterStart = nzLocalToUtc(visaExpiry, "22:00")!;
+    const laterEnd = new Date(laterStart.getTime() + 3 * 60 * 60 * 1000);
+    expect(localDayKey(laterEnd) > visaExpiry).toBe(true);
+    expect(laterEnd.toISOString().slice(0, 10) <= visaExpiry).toBe(true);
+    const laterJob = await publishE2eJobInWindow(
+      "requester-1",
+      "E2E visa later day job",
+      "general-repair",
+      { start: laterStart, end: laterEnd },
+    );
+    const openPhase = await repo.getOpenPhaseConfig();
+    await repo.saveOpenPhaseConfig({
+      ...openPhase,
+      favoriteMinutes: 0,
+      priorityMinutes: 0,
+    });
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const page = await context.newPage();
+      const expectVisaBlocked = async (lang: "en" | "zh-CN") => {
+        const alert = page.getByRole("alert");
+        await expect(alert).toHaveCount(1);
+        await expect(alert).toHaveText(
+          lang === "en"
+            ? `Your visa expires on ${formatDayKey(visaExpiry, "en")}, before this job's time window ends.`
+            : `你的签证将于 ${formatDayKey(visaExpiry, "zh-CN")} 到期，早于这张单时间窗口的结束日。`,
+        );
+        await expect(
+          page.getByRole("button", { name: lang === "en" ? "Grab this job" : "抢单" }),
+        ).toBeDisabled();
+      };
+
+      await login(page, IV_VISA_GRAB_WORKER_PHONE, `/worker/jobs/${laterJob.id}`);
+      await expectVisaBlocked("en");
+      // 绕过禁用按钮直接 POST：命令层同样拦下。
+      const posted = await page.evaluate(
+        async ({ path, price }) => {
+          const form = new FormData();
+          form.set("expectedPrice", price);
+          const res = await fetch(`${path}.data`, { method: "POST", body: form });
+          return { status: res.status, body: await res.text() };
+        },
+        { path: `/worker/jobs/${laterJob.id}`, price: String(laterJob.price) },
+      );
+      expect(posted.status).toBe(409);
+      expect(posted.body).toContain("visaExpiresBeforeJob");
+      expect((await repo.getJob(laterJob.id))?.status).toBe("open");
+      const { rows } = await pool.query<{ n: string }>(
+        "select count(*)::text as n from assignments where job_id = $1",
+        [laterJob.id],
+      );
+      expect(Number(rows[0].n)).toBe(0);
+
+      await switchLang(page, "zh-CN", `/worker/jobs/${laterJob.id}`);
+      await expectVisaBlocked("zh-CN");
+      await switchLang(page, "en", `/worker/jobs/${laterJob.id}`);
+
+      // 结束日等于到期日：没有提示，点 Grab 进派单页。
+      await page.goto(`/worker/jobs/${equalJob.id}`);
+      await expect(page.getByRole("alert")).toHaveCount(0);
+      await page.getByRole("button", { name: "Grab this job" }).click();
+      await expect(page).toHaveURL(/\/worker\/assignments\/[^/]+$/);
+      await expect(
+        page.getByRole("heading", { level: 1, name: /E2E visa equal day job/ }),
+      ).toContainText("Grabbed");
+      const assignmentId = page.url().split("/").pop() as string;
+      expect((await repo.getAssignment(assignmentId))?.status).toBe("grabbed");
     } finally {
       await context.close();
       await repo.saveOpenPhaseConfig(openPhase);

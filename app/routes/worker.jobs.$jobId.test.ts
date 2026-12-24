@@ -57,7 +57,10 @@ import {
   workerRouteState,
   workerRouteTranslationModule,
 } from "../test/worker-routes";
-import { IDENTITY_EXPIRED_ON } from "../test/identity-fixtures";
+import {
+  IDENTITY_EXPIRED_ON,
+  IDENTITY_VALID_UNTIL,
+} from "../test/identity-fixtures";
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
 vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
@@ -1487,6 +1490,79 @@ describe("/worker/jobs/:jobId loader：不能 Grab 的原因事先评估（#746�
     )) as Record<string, unknown>;
     expect(result.grabBlocker).toBe(null);
     expect(result.missing).toBe(null);
+  });
+
+  // #2757：开放工签到期（2027-01-11）早于 Time Window 结束的奥克兰当地
+  // 日（2027-01-11T22:00Z 在 UTC+13 是 2027-01-12）：loader 下发
+  // visaExpiresBeforeJob 与到期日，直接 POST 409 同码，Job 仍 open、无
+  // Assignment（action 的 409 只带原因码，不带日期）。
+  it("签证到期早于 Time Window 结束（#2757）：loader 下发 visaExpiresBeforeJob 与 visaExpiresOn，直接 POST 409 同码，Job 仍 open、无 Assignment", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    await seedVerifiedIdentity("worker-1", IDENTITY_VALID_UNTIL, {
+      type: "open_work_visa",
+      visaExpiresOn: "2027-01-11",
+    });
+    const target = await seedOpenJob(repo);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    for (const url of [
+      `http://x/worker/jobs/${target.id}`,
+      `http://x/worker/jobs/${target.id}.data`,
+    ]) {
+      const result = (await detail.loader({
+        request: new Request(url, { headers: { Cookie: cookie } }),
+        params: { jobId: target.id },
+        context: {},
+      } as Route.LoaderArgs)) as Record<string, unknown>;
+      expect(result.grabBlocker).toBe("visaExpiresBeforeJob");
+      expect(result.missing).toBe(null);
+      expect(result.visaExpiresOn).toBe("2027-01-11");
+    }
+
+    for (const args of [
+      actionArgs(target.id, { Cookie: cookie }, { form: GRAB_FORM }),
+      actionDataArgs(target.id, cookie, GRAB_FORM),
+    ]) {
+      const result = (await detail.action(args)) as {
+        data: Record<string, unknown>;
+        init: ResponseInit;
+      };
+      expect(result.init.status).toBe(409);
+      expect(result.data).toEqual({ grabRejected: "visaExpiresBeforeJob" });
+    }
+    const jobs = await repo.listJobs();
+    expect(jobs.find((row) => row.id === target.id)?.status).toBe("open");
+    expect(
+      (await repo.listAssignments()).filter((a) => a.jobId === target.id),
+    ).toHaveLength(0);
+  });
+
+  it("签证到期等于 Time Window 结束的奥克兰当地日（#2757）：loader 无原因，Grab 成功", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    await seedVerifiedIdentity("worker-1", IDENTITY_VALID_UNTIL, {
+      type: "open_work_visa",
+      visaExpiresOn: "2027-01-12",
+    });
+    const target = await seedOpenJob(repo);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await detail.loader(
+      detailLoaderArgs(target.id, { Cookie: cookie }),
+    )) as Record<string, unknown>;
+    expect(result.grabBlocker).toBe(null);
+    expect(result.visaExpiresOn).toBe(null);
+    await detail.action(
+      actionArgs(target.id, { Cookie: cookie }, { form: GRAB_FORM }),
+    );
+    expect(
+      (await repo.listAssignments()).filter(
+        (a) => a.jobId === target.id && a.workerId === "worker-1",
+      ),
+    ).toHaveLength(1);
   });
 
   it("已被抢走（非 open）：grabBlocker 是 null（没有「不能 Grab 的原因」可显示）", async () => {

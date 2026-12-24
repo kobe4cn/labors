@@ -46,7 +46,7 @@ import {
   getServerMarketplace,
 } from "../core/marketplace.server";
 import { t, type Lang, type MessageKey } from "../i18n";
-import { formatTimeWindow } from "../i18n/datetime";
+import { formatDayKey, formatTimeWindow } from "../i18n/datetime";
 import { formatRating } from "../i18n/rating-format";
 // 距离文案（#2426）：只引 distance-format / distance-rounding，不引
 // job-distance（nz-suburbs 大表由 loader 动态 import，不进客户端 bundle）。
@@ -56,6 +56,7 @@ import {
 } from "../i18n/distance-format";
 import { roundDistanceKm } from "../core/distance-rounding";
 import { getLang } from "../i18n/lang.server";
+import { fillTemplate } from "../i18n/template";
 import { getServerContentTranslator } from "../translate/translator.server";
 import { TranslatedText } from "../ui/translated-text";
 import { Alert } from "../ui/alert";
@@ -84,6 +85,9 @@ const GRAB_REJECTED_MESSAGE_KEYS: Record<GrabRejectedCode, MessageKey> = {
   // 身份核验未通过（#2519，ADR 0021）：文案在 identity namespace（#2514
   // 预埋），提示框另给去 /worker/identity 的链接。
   identityUnverified: "identity.grab.rejected",
+  // 签证到期早于 Time Window 结束（#2757，ADR 0023）：同在 identity
+  // namespace，文案带 {date} 占位符（页面按语言格式化到期日填入）。
+  visaExpiresBeforeJob: "identity.grab.visaExpiresBeforeJob",
   // 本 Job 已判 No-show（#2659）：重新放出后原 Worker 再抢被拒。
   noShowOnThisJob: "worker.jobDetail.grabRejected.noShowOnThisJob",
 };
@@ -151,10 +155,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // Worker 时，按 grab 同一口径逐项评估（banned / credentialMissing /
   // suspended / reliabilityLow / concurrencyLimit / timeWindowOverlap，
   // 命令层再并入 openPhase；Ban 排首位，#1971），多个原因只下发优先级
-  // 最高的一个。两个键
-  // 恒下发：无原因 null（页面渲染可点的抢单按钮）。只回原因码与缺的
-  // Credential 类型 id，不带分数、暂停到期日（#898 的口径）。每次
-  // 请求现算，不做进程内缓存（多实例约束）。
+  // 最高的一个。三个键
+  // 恒下发：无原因 null（页面渲染可点的抢单按钮）。只回原因码、缺的
+  // Credential 类型 id 与签证到期日（#2757，primary 是
+  // visaExpiresBeforeJob 才有），不带分数、暂停到期日（#898 的口径）。
+  // 每次请求现算，不做进程内缓存（多实例约束）。
   const grabBlocker =
     job.status === "open" && myAssignmentId === null
       ? await commands.grabBlockerFor(job.id)
@@ -290,6 +295,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     //（可抢 / 非 open / 本单 Worker）两个键都是 null。
     grabBlocker: grabBlocker?.code ?? null,
     missing: grabBlocker?.missing ?? null,
+    // 签证到期日（#2757）：primary 是 visaExpiresBeforeJob 时下发（页面
+    // 按语言格式化进原因文案）；其余原因是 null。
+    visaExpiresOn: grabBlocker?.visaExpiresOn ?? null,
     // Organization 名义发布时的名称（#748）：个人 Requester 的单是 null
     //（页面不渲染名称行）。
     organizationName: organization?.name ?? null,
@@ -427,6 +435,7 @@ export default function WorkerJobDetailPage() {
     opensAt,
     grabBlocker,
     missing,
+    visaExpiresOn,
     requesterFlagged,
   } = useLoaderData<typeof loader>();
   // action 的 409 有三种形态，分开读（联合类型用 in 收窄）：taken＝已被
@@ -689,6 +698,7 @@ export default function WorkerJobDetailPage() {
           grabBlocker={grabBlocker}
           grabRejected={grabRejected}
           missingCredentials={missingCredentials}
+          visaExpiresOn={visaExpiresOn}
         />
       </div>
     </div>
@@ -719,6 +729,7 @@ function BottomAction({
   grabBlocker,
   grabRejected,
   missingCredentials,
+  visaExpiresOn,
 }: {
   lang: Lang;
   myAssignmentId: string | null;
@@ -736,6 +747,9 @@ function BottomAction({
   grabBlocker: GrabRejectedCode | null;
   grabRejected: GrabRejectedCode | undefined;
   missingCredentials: { id: string; name: string }[] | undefined;
+  /** 签证到期日（#2757）：primary 是 visaExpiresBeforeJob 时非 null，
+   * 显示进原因文案；action 的 409 不带它，竞态时回退用 loader 的值。 */
+  visaExpiresOn: string | null;
 }) {
   if (myAssignmentId !== null) {
     return (
@@ -779,6 +793,7 @@ function BottomAction({
           lang={lang}
           code={preEvaluated}
           missingCredentials={missingCredentials}
+          visaExpiresOn={visaExpiresOn}
         />
         <Button variant="accent" size="lg" disabled className="w-full">
           {t(lang, "worker.jobDetail.grab")}
@@ -820,6 +835,7 @@ function BottomAction({
           lang={lang}
           code={grabRejected}
           missingCredentials={missingCredentials}
+          visaExpiresOn={visaExpiresOn}
         />
       )}
       <Form method="post">
@@ -834,20 +850,24 @@ function BottomAction({
   );
 }
 
-/** Grab 被拦的原因提示（#483 / #501 / #746）：warning Alert（自带
+/** Grab 被拦的原因提示（#483 / #501 / #746 / #2757）：warning Alert（自带
  *  role="alert"），credentialMissing 逐项列出缺少的 Credential 名称
  *  并给出去 /worker/credentials 申请的链接（#501），identityUnverified
- *  给出去 /worker/identity 的链接（#2519），其余码显示单条文案。loader
- *  事先评估（按钮禁用，#746）与 action 的 409（按钮保持可用）两处共用；
- *  名称由页面从 loader 的清单映射好传进来。 */
+ *  给出去 /worker/identity 的链接（#2519），visaExpiresBeforeJob 显示
+ *  按语言格式化的签证到期日（#2757，t 不支持插值，用 fillTemplate 填
+ *  {date}），其余码显示单条文案。loader 事先评估（按钮禁用，#746）与
+ *  action 的 409（按钮保持可用）两处共用；名称由页面从 loader 的清单
+ *  映射好传进来。 */
 function GrabRejectedAlert({
   lang,
   code,
   missingCredentials,
+  visaExpiresOn,
 }: {
   lang: Lang;
   code: GrabRejectedCode;
   missingCredentials: { id: string; name: string }[] | undefined;
+  visaExpiresOn: string | null;
 }) {
   if (code === "credentialMissing" && missingCredentials !== undefined) {
     return (
@@ -884,6 +904,17 @@ function GrabRejectedAlert({
         >
           {t(lang, "identity.grab.link")}
         </Button>
+      </Alert>
+    );
+  }
+  if (code === "visaExpiresBeforeJob" && visaExpiresOn !== null) {
+    return (
+      <Alert tone="warning">
+        <p>
+          {fillTemplate(t(lang, GRAB_REJECTED_MESSAGE_KEYS[code]), {
+            date: formatDayKey(visaExpiresOn, lang),
+          })}
+        </p>
       </Alert>
     );
   }

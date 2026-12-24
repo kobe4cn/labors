@@ -11682,6 +11682,130 @@ describe("手动 Grab 的身份核验门槛（#2519，ADR 0021）", () => {
     );
   });
 
+  // #2757：Time Window 在远期的 open 单。签证到期比较用真实时钟，到期
+  // 日放远期但在结束日之前（票面 watch-out：validTimeWindow 已在过去，
+  // 过期的签证先被 identityUnverified 拦下，比不到 visaExpiresBeforeJob）。
+  // 结束时刻 2027-01-11T22:00Z 在奥克兰是 2027-01-12（夏令时 UTC+13）；
+  // 距夹具时钟 NOW（2026-12-08）34 天，在发布提前期 60 天内。
+  async function openFarFutureJob(marketplace: Marketplace) {
+    return marketplace.publishJob({
+      requesterId: "requester-1",
+      ...publishInput(),
+      address: ADDRESS,
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00.000Z"),
+        end: new Date("2027-01-11T22:00:00.000Z"),
+      },
+    });
+  }
+
+  it("开放工签到期早于 Time Window 结束：Grab 被拒 visaExpiresBeforeJob，grabBlockerFor 给同因与到期日（#2757）", async () => {
+    const { marketplace, repo, identity, worker } = await seedIdentityGate();
+    await seedIdentityRecord(identity, "worker-1", "verified", IDENTITY_VALID_UNTIL, {
+      type: "open_work_visa",
+      visaExpiresOn: "2027-01-11",
+    });
+    const job = await openFarFutureJob(marketplace);
+    // 详情页同口径（#746）：同一原因，并带签证到期日给页面显示文案。
+    await expect(worker.grabBlockerFor(job.id)).resolves.toEqual({
+      code: "visaExpiresBeforeJob",
+      visaExpiresOn: "2027-01-11",
+    });
+    const rejection = await worker.grab(job.id).then(
+      () => {
+        throw new Error("expected the grab to be rejected");
+      },
+      (error: unknown) => error,
+    );
+    expect(isGrabRejectedError(rejection)).toBe(true);
+    if (isGrabRejectedError(rejection)) {
+      expect(rejection.code).toBe("visaExpiresBeforeJob");
+      expect(rejection.missing).toBeUndefined();
+    }
+    expect((await repo.getJob(job.id))?.status).toBe("open");
+    expect(
+      (await repo.listAssignments()).filter((a) => a.jobId === job.id),
+    ).toHaveLength(0);
+  });
+
+  it("结束日等于到期日可以 Grab：到期当天仍算覆盖（#2757）", async () => {
+    const { marketplace, identity, worker } = await seedIdentityGate();
+    await seedIdentityRecord(identity, "worker-1", "verified", IDENTITY_VALID_UNTIL, {
+      type: "open_work_visa",
+      visaExpiresOn: "2027-01-12",
+    });
+    const job = await openFarFutureJob(marketplace);
+    await expect(worker.grabBlockerFor(job.id)).resolves.toBeUndefined();
+    const assignment = await worker.grab(job.id);
+    expect(assignment.status).toBe("grabbed");
+  });
+
+  it.each([
+    { name: "公民", type: "citizen" },
+    { name: "居民签证", type: "resident_visa" },
+  ] as const)(
+    "工作权利 $name（没有到期日）不受此限：同一张 Job 可以 Grab（#2757）",
+    async ({ type }) => {
+      const { marketplace, identity, worker } = await seedIdentityGate();
+      await seedIdentityRecord(
+        identity,
+        "worker-1",
+        "verified",
+        IDENTITY_VALID_UNTIL,
+        { type },
+      );
+      const job = await openFarFutureJob(marketplace);
+      await expect(worker.grabBlockerFor(job.id)).resolves.toBeUndefined();
+      const assignment = await worker.grab(job.id);
+      expect(assignment.status).toBe("grabbed");
+    },
+  );
+
+  it("Grab 后签证到期日改短但仍未过期：新 Grab 被拒，已持有的 Assignment 照常推进到交付（#2757）", async () => {
+    const { marketplace, repo, identity, worker, job } =
+      await seedIdentityGate();
+    await seedIdentityRecord(identity, "worker-1", "verified", IDENTITY_VALID_UNTIL, {
+      type: "open_work_visa",
+      visaExpiresOn: "2090-12-31",
+    });
+    const assignment = await worker.grab(job.id);
+    expect(assignment.status).toBe("grabbed");
+
+    // 更新的一条通过记录签证到期改短（仍在未来）：只拦新的 Grab——
+    // 远期结束日的单被拒 visaExpiresBeforeJob；已持有的 Assignment 不受
+    // 影响，照常推进到交付。
+    await seedIdentityRecord(identity, "worker-1", "verified", IDENTITY_VALID_UNTIL, {
+      type: "open_work_visa",
+      visaExpiresOn: "2027-01-11",
+    });
+    const farJob = await openFarFutureJob(marketplace);
+    const rejection = await worker.grab(farJob.id).then(
+      () => {
+        throw new Error("expected the grab to be rejected");
+      },
+      (error: unknown) => error,
+    );
+    expect(isGrabRejectedError(rejection)).toBe(true);
+    if (isGrabRejectedError(rejection)) {
+      expect(rejection.code).toBe("visaExpiresBeforeJob");
+    }
+    expect((await repo.getJob(farJob.id))?.status).toBe("open");
+
+    openCheckInClock(job);
+    const checkedIn = await worker.checkIn(assignment.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    expect(checkedIn.status).toBe("checkedIn");
+    const submitted = await worker.submitCompletionEvidence(assignment.id, {
+      photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
+      note: { text: "Fridge moved downstairs.", lang: "en" },
+    });
+    expect(submitted.status).toBe("evidenceSubmitted");
+    expect((await repo.getAssignment(assignment.id))?.status).toBe(
+      "evidenceSubmitted",
+    );
+  });
+
   it("不传 identity 时不拦：没有任何核验记录也能 Grab", async () => {
     const { repo, marketplace } = setup();
     await saveWorkerProfileFixture(repo, "worker-1");
