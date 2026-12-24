@@ -25,7 +25,7 @@ _Avoid_: Position、Title、Permission
 _Avoid_: 需求方、客户、Client、Customer、Buyer
 
 **Organization**:
-以组织身份使用平台、下设多个 Member 的一方，如以企业身份发单的建材商、物业公司，或管理参与者的合作机构；它能做什么由所带的 Organization Type 决定。Worker 不归属任何 Organization。
+以组织身份使用平台、下设多个 Member 的一方，如以企业身份发单的建材商、物业公司，或管理参与者的合作机构；它能做什么由所带的 Organization Type 决定。带 Requesting 类型时，以 Organization 名义发布的 Job 归属 Organization，付款方也是 Organization，Member 共享付款方式和账单。Worker 不归属任何 Organization。
 _Avoid_: Company、Account、Tenant、Partner（作为独立概念时）
 
 **Organization Type**:
