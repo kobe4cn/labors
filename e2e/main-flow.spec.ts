@@ -6912,10 +6912,23 @@ test.describe.serial("主链路", () => {
   // .env），瓦片请求在本用例里用 page.route 挡掉、不连外网。接着断言：
   // Leaflet 容器、Mount Wellington 聚合点的数字等于
   // 列表里该区域的单数、点开后弹出框里的卡片与列表同一份距离文案、半径
-  // 按钮切换选中态、点弹出卡片进详情能看到抢单按钮。
+  // 按钮切换选中态、点弹出卡片进详情能看到抢单按钮。另发一张别的
+  // suburb（Remuera）、别的大类（house-cleaning）的单，断言两个标注的
+  // 类型标识不同、aria-label 各自以大类名结尾（#2726）。
   test("worker-1 可抢列表：地图按需加载 Leaflet、suburb 聚合点与弹出卡片（#2575）", async () => {
     const jobA = await publishE2eJob("requester-1", "E2E map cluster job A");
     const jobB = await publishE2eJob("requester-1", "E2E map cluster job B");
+    // #2726：Remuera 在 e2e 里没人用过；house-cleaning 不在
+    // licensedTrades 里，发布不会强制带证件要求（worker 没有有效证件也
+    // 看得到这张单）。
+    const jobR = await publishE2eJob(
+      "requester-1",
+      "E2E map cluster job R",
+      "house-cleaning",
+      undefined,
+      undefined,
+      { suburb: "Remuera", city: "Auckland" },
+    );
     let jobC: { id: string } | null = null;
     const page = workerPage!;
     const originalViewport = page.viewportSize();
@@ -7004,6 +7017,35 @@ test.describe.serial("主链路", () => {
       expect(clusterBox).not.toBeNull();
       expect(clusterBox!.width).toBeGreaterThanOrEqual(44);
       expect(clusterBox!.height).toBeGreaterThanOrEqual(44);
+      // 类型标识（#2726）：Mount Wellington 的开放单都是 general-repair
+      // （单类 repairInstall），Remuera 是单张 house-cleaning（单类
+      // cleaning，无数量角标）——两个标注的 data-category-group 不同，
+      // aria-label 各自以大类名结尾。定位限定在 .leaflet-marker-icon
+      // 下：图例项也带 data-category-group（图例在 #2725 用例里断言）。
+      const mwMarker = frame.locator(".leaflet-marker-icon").filter({
+        has: page.getByRole("img", {
+          name: `${mwCount} jobs in Mount Wellington, Auckland: Repair & install`,
+        }),
+      });
+      await expect(mwMarker).toHaveCount(1);
+      const mwGroup = mwMarker.locator("[data-category-group]");
+      await expect(mwGroup).toHaveCount(1);
+      await expect(mwGroup).toHaveAttribute(
+        "data-category-group",
+        "repairInstall",
+      );
+      const remueraMarker = frame.locator(".leaflet-marker-icon").filter({
+        has: page.getByRole("img", {
+          name: "1 job in Remuera, Auckland: Cleaning",
+        }),
+      });
+      await expect(remueraMarker).toHaveCount(1);
+      const remueraGroup = remueraMarker.locator("[data-category-group]");
+      await expect(remueraGroup).toHaveCount(1);
+      await expect(remueraGroup).toHaveAttribute(
+        "data-category-group",
+        "cleaning",
+      );
       // 地图下半截在首屏外时（页面在顶部），第一次点聚合点就要弹出：
       // Leaflet 按下时给地图容器 focus，不能让外壳滚动区跟着滚走、让
       // click 落空（#2575 浏览器验收问题 2）。不先 scrollIntoView。
@@ -7212,6 +7254,7 @@ test.describe.serial("主链路", () => {
       }
       await cancelE2eJob("requester-1", jobA.id);
       await cancelE2eJob("requester-1", jobB.id);
+      await cancelE2eJob("requester-1", jobR.id);
       if (jobC !== null) {
         await cancelE2eJob("requester-1", jobC.id);
       }
