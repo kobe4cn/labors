@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   InMemoryIdentityVerificationStore,
+  WORK_RIGHTS_TYPES,
   type IdentityVerification,
 } from "./identity-verification";
 import {
@@ -25,6 +26,7 @@ import {
   encryptSensitiveText,
 } from "../worker/bank-account-crypto.server";
 import {
+  allMaliciousStrings,
   controlChars,
   emptyAndLong,
   fullWidthDigits,
@@ -337,6 +339,7 @@ describe("parseRejectionReason × 恶意输入用例集", () => {
 const TOMORROW = "2026-12-23";
 const LEGAL_NAME = "Aroha Te Rangi";
 const ID_NUMBER = "DL123456";
+const VISA_NUMBER = "V12345678";
 
 /** 合法的通过表单，覆盖个别字段用。 */
 function approvalInput(overrides: Partial<ApprovalFormInput> = {}): ApprovalFormInput {
@@ -344,6 +347,9 @@ function approvalInput(overrides: Partial<ApprovalFormInput> = {}): ApprovalForm
     expiresOn: "2031-05-06",
     legalName: LEGAL_NAME,
     idNumber: ID_NUMBER,
+    workRightsType: "citizen",
+    visaExpiresOn: undefined,
+    visaNumber: undefined,
     ...overrides,
   };
 }
@@ -375,16 +381,36 @@ describe("parseApprovalForm：有效期（与 Worker 提交同口径，今天也
       ),
     ).toEqual({
       ok: true,
-      value: { expiresOn: TOMORROW, legalName: LEGAL_NAME, idNumber: ID_NUMBER },
+      value: {
+        expiresOn: TOMORROW,
+        legalName: LEGAL_NAME,
+        idNumber: ID_NUMBER,
+        workRightsType: "citizen",
+      },
     });
   });
 
-  it("三项都非法：错误一起收集", () => {
+  it("四项都非法：错误一起收集", () => {
     expect(
-      parseApprovalForm({ expiresOn: "", legalName: "  ", idNumber: undefined }, NOW),
+      parseApprovalForm(
+        {
+          expiresOn: "",
+          legalName: "  ",
+          idNumber: undefined,
+          workRightsType: "",
+          visaExpiresOn: undefined,
+          visaNumber: undefined,
+        },
+        NOW,
+      ),
     ).toEqual({
       ok: false,
-      errors: { expiresOn: "invalid", legalName: "required", idNumber: "required" },
+      errors: {
+        expiresOn: "invalid",
+        legalName: "required",
+        idNumber: "required",
+        workRightsType: "invalid",
+      },
     });
   });
 
@@ -470,6 +496,239 @@ describe.each(["legalName", "idNumber"] as const)(
   },
 );
 
+// ── 通过：工作权利（#2754，ADR 0023） ──────────────────────────────────
+
+describe("parseApprovalForm：工作权利类型（Operator 确认，必选）", () => {
+  function typeVerdict(value: unknown) {
+    const parsed = parseApprovalForm(approvalInput({ workRightsType: value }), NOW);
+    return parsed.ok
+      ? { type: parsed.value.workRightsType }
+      : { error: parsed.errors.workRightsType };
+  }
+
+  it.each(WORK_RIGHTS_TYPES)("%s：通过并原样返回", (type) => {
+    expect(
+      parseApprovalForm(
+        approvalInput({
+          workRightsType: type,
+          visaExpiresOn: "2031-06-01",
+          visaNumber: VISA_NUMBER,
+        }),
+        NOW,
+      ),
+    ).toEqual({
+      ok: true,
+      value: {
+        expiresOn: "2031-05-06",
+        legalName: LEGAL_NAME,
+        idNumber: ID_NUMBER,
+        workRightsType: type,
+        ...(type === "open_work_visa"
+          ? { visa: { expiresOn: "2031-06-01", number: VISA_NUMBER } }
+          : {}),
+      },
+    });
+  });
+
+  // 提交页的第四个选项 other_visa 首发不放行（ADR 0023），审核同样不能选。
+  it("other_visa：不在通过名单里，校验失败", () => {
+    expect(typeVerdict("other_visa")).toEqual({ error: "invalid" });
+  });
+
+  it.each(allMaliciousStrings)("$label：校验失败", ({ value }) => {
+    expect(typeVerdict(value)).toEqual({ error: "invalid" });
+  });
+
+  it.each(nonStrings)("$label：校验失败，不抛错", ({ value }) => {
+    expect(typeVerdict(value)).toEqual({ error: "invalid" });
+  });
+
+  it("类型没选或非法时不校验签证项：只报类型错误", () => {
+    for (const workRightsType of [undefined, "bogus"]) {
+      expect(
+        parseApprovalForm(
+          approvalInput({ workRightsType, visaExpiresOn: "nope", visaNumber: "!!!" }),
+          NOW,
+        ),
+      ).toEqual({ ok: false, errors: { workRightsType: "invalid" } });
+    }
+  });
+});
+
+describe("parseApprovalForm：签证到期日（开放工签必填，当天仍有效）", () => {
+  /** 开放工签的合法表单，只覆盖签证项。 */
+  function visaForm(overrides: Partial<ApprovalFormInput> = {}): ApprovalFormInput {
+    return approvalInput({
+      workRightsType: "open_work_visa",
+      visaExpiresOn: "2031-06-01",
+      visaNumber: VISA_NUMBER,
+      ...overrides,
+    });
+  }
+
+  it.each(allMaliciousStrings)("$label：校验失败", ({ value }) => {
+    expect(parseApprovalForm(visaForm({ visaExpiresOn: value }), NOW)).toEqual({
+      ok: false,
+      errors: { visaExpiresOn: "invalid" },
+    });
+  });
+
+  it.each(nonStrings)("$label：校验失败，不抛错", ({ value }) => {
+    expect(parseApprovalForm(visaForm({ visaExpiresOn: value }), NOW)).toEqual({
+      ok: false,
+      errors: { visaExpiresOn: "invalid" },
+    });
+  });
+
+  it("昨天拒绝；今天放行（到期当天不算过期，#2750 decided 第 4 条）", () => {
+    expect(parseApprovalForm(visaForm({ visaExpiresOn: "2026-12-21" }), NOW)).toEqual({
+      ok: false,
+      errors: { visaExpiresOn: "invalid" },
+    });
+    expect(parseApprovalForm(visaForm({ visaExpiresOn: "2026-12-22" }), NOW)).toEqual({
+      ok: true,
+      value: {
+        expiresOn: "2031-05-06",
+        legalName: LEGAL_NAME,
+        idNumber: ID_NUMBER,
+        workRightsType: "open_work_visa",
+        visa: { expiresOn: "2026-12-22", number: VISA_NUMBER },
+      },
+    });
+  });
+
+  it("不存在的日期、月份越界、简写、带空白、infinity 拒绝；真实的闰日放行", () => {
+    for (const visaExpiresOn of [
+      "2026-02-30",
+      "2026-13-01",
+      "2026-2-3",
+      " 2027-01-01 ",
+      "infinity",
+    ]) {
+      expect(parseApprovalForm(visaForm({ visaExpiresOn }), NOW)).toEqual({
+        ok: false,
+        errors: { visaExpiresOn: "invalid" },
+      });
+    }
+    expect(parseApprovalForm(visaForm({ visaExpiresOn: "2028-02-29" }), NOW).ok).toBe(true);
+  });
+});
+
+describe("parseApprovalForm：签证号码（去空白后 1–32 位 ASCII 字母数字）", () => {
+  function numberVerdict(value: unknown) {
+    const parsed = parseApprovalForm(
+      approvalInput({
+        workRightsType: "open_work_visa",
+        visaExpiresOn: "2031-06-01",
+        visaNumber: value,
+      }),
+      NOW,
+    );
+    return parsed.ok
+      ? { number: parsed.value.visa?.number }
+      : { error: parsed.errors.visaNumber };
+  }
+
+  it("去首尾空白后放行；中间空白与 32 位边界之外的长度拒绝", () => {
+    expect(numberVerdict(`  ${VISA_NUMBER}  `)).toEqual({ number: VISA_NUMBER });
+    expect(numberVerdict("V 12345678")).toEqual({ error: "invalid" });
+    expect(numberVerdict("a".repeat(32))).toEqual({ number: "a".repeat(32) });
+    expect(numberVerdict("a".repeat(33))).toEqual({ error: "invalid" });
+    expect(numberVerdict("V-123")).toEqual({ error: "invalid" });
+  });
+
+  it.each(controlChars)("$label：校验失败", ({ value }) => {
+    expect(numberVerdict(value)).toEqual(
+      value.trim() === "" ? { error: "missing" } : { error: "invalid" },
+    );
+  });
+
+  // 斜杠、协议、@、近形字符、全角数字都不是 ASCII 字母数字：一律拒绝。
+  it.each(slashBackslash)("$label：校验失败", ({ value }) => {
+    expect(numberVerdict(value)).toEqual({ error: "invalid" });
+  });
+
+  it.each(protocolAndAt)("$label：校验失败", ({ value }) => {
+    expect(numberVerdict(value)).toEqual({ error: "invalid" });
+  });
+
+  it.each(nonAsciiLookalikes)("$label：校验失败", ({ value }) => {
+    expect(numberVerdict(value)).toEqual({ error: "invalid" });
+  });
+
+  it.each(fullWidthDigits)("$label：校验失败（只认 ASCII）", ({ value }) => {
+    expect(numberVerdict(value)).toEqual({ error: "invalid" });
+  });
+
+  // 不可见与双向控制字符：非字符串且不 trim（BOM 除外，被 trim 掉后是
+  // 合法的字母数字）。
+  it.each(
+    invisibleAndBidi.filter(({ label }) => !label.includes("BOM")),
+  )("$label：校验失败", ({ value }) => {
+    expect(numberVerdict(value)).toEqual(
+      value.trim() === "" ? { error: "missing" } : { error: "invalid" },
+    );
+  });
+
+  it("开头 BOM 被 trim 掉", () => {
+    expect(numberVerdict("\uFEFFAcme")).toEqual({ number: "Acme" });
+  });
+
+  it.each(invisibleFormatting)("$label：校验失败", ({ value }) => {
+    expect(numberVerdict(value)).toEqual(
+      value.trim() === "" ? { error: "missing" } : { error: "invalid" },
+    );
+  });
+
+  it.each(emptyAndLong)("$label：校验失败", ({ value }) => {
+    expect(numberVerdict(value)).toEqual(
+      value.trim() === "" ? { error: "missing" } : { error: "invalid" },
+    );
+  });
+
+  it.each(nonStrings)("$label：missing，不抛错", ({ value }) => {
+    expect(numberVerdict(value)).toEqual({ error: "missing" });
+  });
+});
+
+describe("parseApprovalForm：签证项按生效类型要求", () => {
+  it("开放工签缺签证项：两个错误一起收集", () => {
+    expect(parseApprovalForm(approvalInput({ workRightsType: "open_work_visa" }), NOW)).toEqual({
+      ok: false,
+      errors: { visaExpiresOn: "invalid", visaNumber: "missing" },
+    });
+  });
+
+  it("开放工签缺签证号码：只有签证号码报 missing", () => {
+    expect(
+      parseApprovalForm(
+        approvalInput({ workRightsType: "open_work_visa", visaExpiresOn: "2031-06-01" }),
+        NOW,
+      ),
+    ).toEqual({ ok: false, errors: { visaNumber: "missing" } });
+  });
+
+  it.each(["citizen", "resident_visa"] as const)(
+    "%s：不要求签证项，表单带了也不带入结果",
+    (workRightsType) => {
+      expect(
+        parseApprovalForm(
+          approvalInput({ workRightsType, visaExpiresOn: "2020-01-01", visaNumber: "OLD123" }),
+          NOW,
+        ),
+      ).toEqual({
+        ok: true,
+        value: {
+          expiresOn: "2031-05-06",
+          legalName: LEGAL_NAME,
+          idNumber: ID_NUMBER,
+          workRightsType,
+        },
+      });
+    },
+  );
+});
+
 describe("approveIdentityVerification", () => {
   beforeEach(() => {
     vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", DEV_BANK_ACCOUNT_ENCRYPTION_KEYS);
@@ -515,6 +774,82 @@ describe("approveIdentityVerification", () => {
     // 返回值同样只带密文。
     expect(JSON.stringify(result)).not.toContain(LEGAL_NAME);
     expect(JSON.stringify(result)).not.toContain(ID_NUMBER);
+  });
+
+  it("通过开放工签：visaExpiresOn 落库、visaNumberEnc 能用 workerId + visaNumber 字段域解回原文，明文与密文不进返回值", async () => {
+    const { store } = makeFixture();
+    await seedPending(store);
+    const encrypt = spyEncrypt();
+
+    const result = await approveIdentityVerification(
+      { store, encrypt },
+      "operator-1",
+      "idv-1",
+      approvalInput({
+        workRightsType: "open_work_visa",
+        visaExpiresOn: "2031-06-01",
+        visaNumber: `  ${VISA_NUMBER}  `,
+      }),
+      NOW,
+    );
+
+    expect(result.ok).toBe(true);
+    const saved = await store.latestFor("worker-1");
+    expect(saved?.status).toBe("verified");
+    expect(saved?.workRightsType).toBe("open_work_visa");
+    expect(saved?.visaExpiresOn).toBe("2031-06-01");
+    expect(saved?.visaNumberEnc).toBeDefined();
+    expect(saved!.visaNumberEnc).not.toContain(VISA_NUMBER);
+    expect(decryptSensitiveText("visaNumber", "worker-1", saved!.visaNumberEnc)).toBe(
+      VISA_NUMBER,
+    );
+    expect(encrypt).toHaveBeenCalledTimes(3);
+    expect(JSON.stringify(result)).not.toContain(VISA_NUMBER);
+  });
+
+  it("通过公民：确认的类型落库、不写签证项，加密只调 2 次", async () => {
+    const { store } = makeFixture();
+    await seedPending(store);
+
+    const result = await approveIdentityVerification(
+      { store, encrypt: encryptSensitiveText },
+      "operator-1",
+      "idv-1",
+      approvalInput(),
+      NOW,
+    );
+
+    expect(result.ok).toBe(true);
+    const saved = (await store.latestFor("worker-1"))!;
+    expect(saved.workRightsType).toBe("citizen");
+    expect("visaExpiresOn" in saved).toBe(false);
+    expect("visaNumberEnc" in saved).toBe(false);
+  });
+
+  it("开放工签缺签证项：form-invalid 带逐字段错误，记录保持 pending、不加密、不发通知", async () => {
+    const { store, fake, logger, logErrors } = makeFixture();
+    await seedPending(store);
+    const encrypt = spyEncrypt();
+
+    const result = await approveIdentityVerification(
+      { store, notifier: fake, logger, encrypt },
+      "operator-1",
+      "idv-1",
+      approvalInput({ workRightsType: "open_work_visa" }),
+      NOW,
+    );
+
+    expect(result).toEqual({
+      ok: false,
+      error: "form-invalid",
+      errors: { visaExpiresOn: "invalid", visaNumber: "missing" },
+    });
+    const latest = await store.latestFor("worker-1");
+    expect(latest?.status).toBe("pending");
+    expect(latest?.workRightsType).toBeUndefined();
+    expect(encrypt).not.toHaveBeenCalled();
+    expect(await fake.listFor("worker-1", { limit: 50 })).toEqual([]);
+    expect(logErrors).toEqual([]);
   });
 
   it("通过后记录离开队列；Worker 恰好收到一条 verified: true 的通知，别的 Worker 收不到，不记日志", async () => {
@@ -571,14 +906,26 @@ describe("approveIdentityVerification", () => {
       { store, notifier: fake, logger, encrypt },
       "operator-1",
       "idv-1",
-      { expiresOn: "2026-12-22", legalName: "", idNumber: " \t " },
+      {
+        expiresOn: "2026-12-22",
+        legalName: "",
+        idNumber: " \t ",
+        workRightsType: "",
+        visaExpiresOn: undefined,
+        visaNumber: undefined,
+      },
       NOW,
     );
 
     expect(result).toEqual({
       ok: false,
       error: "form-invalid",
-      errors: { expiresOn: "invalid", legalName: "required", idNumber: "required" },
+      errors: {
+        expiresOn: "invalid",
+        legalName: "required",
+        idNumber: "required",
+        workRightsType: "invalid",
+      },
     });
     const latest = await store.latestFor("worker-1");
     expect(latest?.status).toBe("pending");

@@ -268,6 +268,10 @@ test.describe.serial("Operator 标记与取消「调查中，暂停删除」", (
         .filter({ hasText: WORKER_NAME })
         .last();
       await expect(row).toHaveCount(1);
+      // #2754：通过必须确认工作权利类型（种子记录没提交类型），选公民。
+      await row
+        .getByLabel("Work rights type", { exact: true })
+        .selectOption("citizen");
       await row.getByLabel("Legal name on ID").fill(LEGAL_NAME);
       await row.getByLabel("ID number").fill(ID_NUMBER);
       await row.getByRole("button", { name: "Approve" }).click();

@@ -12552,7 +12552,14 @@ describePg("PostgresIdentityVerificationStore（#2530）", () => {
         { store, notifier, encrypt: encryptSensitiveText },
         "operator-1",
         "iv-ok",
-        { expiresOn: "2031-05-06", legalName, idNumber },
+        {
+          expiresOn: "2031-05-06",
+          legalName,
+          idNumber,
+          workRightsType: "citizen",
+          visaExpiresOn: undefined,
+          visaNumber: undefined,
+        },
         new Date("2026-12-22T05:00:00.000Z"),
       );
 
