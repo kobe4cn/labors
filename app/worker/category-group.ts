@@ -261,14 +261,17 @@ function rootHtml(
  * 1 单右上角加数量角标），多类白底显示总数、下挂每类一个小色点；根
  * 元素带 role="img"、aria-label 与 data-category-group（单类是大类键
  * 或 unknown、多类 mixed，给 e2e 定位用）。区域名等用户内容一律
- * escapeHtml 后才进 HTML。
+ * escapeHtml 后才进 HTML。ariaLabelOverride 覆盖默认读屏文案（#2737：
+ * 合并聚合点复用这里的视觉、文案换成 mergedClusterHeading 的成员列表
+ * 版），不传时照旧按本点行数与大类拼。
  */
 export function markerHtml(
   rows: readonly MarkerRow[],
   t: (key: MessageKey) => string,
+  ariaLabelOverride?: string,
 ): { html: string; ariaLabel: string; group: MarkerGroup } {
   const present = presentGroups(rows);
-  const ariaLabel = markerAriaLabel(rows, present, t);
+  const ariaLabel = ariaLabelOverride ?? markerAriaLabel(rows, present, t);
   if (present.length > 1) {
     return {
       html: rootHtml("mixed", ariaLabel, mixedInner(rows.length, present)),

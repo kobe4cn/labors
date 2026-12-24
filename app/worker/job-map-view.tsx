@@ -57,6 +57,7 @@ import {
   basemapTileUrl,
   clusterHeading,
   groupBySuburb,
+  mergedClusterHeading,
   RADIUS_OPTIONS,
   radiusBounds,
   shouldFallbackToRaster,
@@ -64,6 +65,12 @@ import {
   type SuburbGroup,
   withBasemapKey,
 } from "./job-map";
+import {
+  MAX_ZOOM,
+  mergeClusters,
+  splitZoom,
+  type MergedCluster,
+} from "./job-map-merge";
 import { CategoryGroupIcon, CategoryGroupLegend } from "./job-map-legend";
 import { OpenJobCard, type OpenJobRow } from "./open-job-card";
 
@@ -130,6 +137,58 @@ function clusterIcon(
     // 标注中心对准 pickupCenter（图钉坐标就是 suburb 中心点）。
     iconAnchor: [MARKER_SIZE_PX / 2, MARKER_SIZE_PX / 2],
   });
+}
+
+/**
+ * 合并聚合点的图标（#2737）：视觉复用单 suburb 的标注（成员行合集照常
+ * 按大类着色，单类是图钉 + 合计角标、多类是白底总数 + 色点），读屏文案
+ * 换成成员区域列表版（mergedClusterHeading）——单个 suburb 的标注文案
+ * 带「: 大类名」，合并点的合计数和成员列表才是读屏用户要的信息。
+ */
+function mergedClusterIcon(
+  cluster: MergedCluster<OpenJobRow>,
+  lang: Lang,
+): L.DivIcon {
+  const rows = cluster.members.flatMap((member) => member.rows);
+  return L.divIcon({
+    html: markerHtml(
+      rows,
+      (key) => t(lang, key),
+      mergedClusterHeading(cluster.members, lang),
+    ).html,
+    className: "job-map-cluster-icon",
+    iconSize: [MARKER_SIZE_PX, MARKER_SIZE_PX],
+    iconAnchor: [MARKER_SIZE_PX / 2, MARKER_SIZE_PX / 2],
+  });
+}
+
+/** 组 key 的字典序：弹出框成员与合并点成员同序（title 不抖动）。 */
+function compareGroupKeys(
+  a: SuburbGroup<OpenJobRow>,
+  b: SuburbGroup<OpenJobRow>,
+): number {
+  if (a.key < b.key) {
+    return -1;
+  }
+  if (a.key > b.key) {
+    return 1;
+  }
+  return 0;
+}
+
+/**
+ * 弹出框标题（#2737）：单个 suburb 组走 clusterHeading（保留 en 的单数
+ * 分支），合并点（多个成员组）走成员区域列表文案。
+ */
+function popupHeading(
+  members: readonly SuburbGroup<OpenJobRow>[],
+  lang: Lang,
+): string {
+  const only = members[0];
+  if (members.length === 1 && only !== undefined) {
+    return clusterHeading(only, lang);
+  }
+  return mergedClusterHeading(members, lang);
 }
 
 /** 新西兰全境的大致范围（ mainland；没有中心点也没有图钉时的初始视野）。 */
@@ -263,8 +322,9 @@ export default function JobMapView({
   // 存 ref 是为了「连点只保留最后一次」：换回调先 off 掉旧的（once 挂
   // 上的回调用原函数 off 即可移除），建图与图钉图层 cleanup 里复位。
   const pendingOpenRef = useRef<(() => void) | null>(null);
-  // 当前打开的弹出框属于哪个组（key 是中心点 `${lat},${lng}`）；null 是
-  // 没有打开。弹出框内容用 createPortal 渲染 React 卡片（见下面）。
+  // 当前打开的弹出框对应哪些成员组（#2737：成员组 key 排序后用 | 拼接，
+  // 单 suburb 组没有 |、原样一个 key）；null 是没有打开。弹出框内容用
+  // createPortal 渲染 React 卡片（见下面）。
   const [openKey, setOpenKey] = useState<string | null>(null);
   // 初始化完成标记：init effect 只跑一次，但 basemapKey 变化会重建地图
   // （实际不会发生，env 是进程常量）——用递增计数让下面的 effect 跟着
@@ -272,6 +332,15 @@ export default function JobMapView({
   const [mapReady, setMapReady] = useState(0);
 
   const groups = useMemo(() => groupBySuburb(rows), [rows]);
+  // 聚合点按当前缩放级别的屏幕距离合并（#2737）：44px 内的 suburb 并成
+  // 一个合并点、显示合计单数；缩放变化（moveend 把新级别镜像进 zoom）
+  // 时跟着重算，图钉 effect 用新的合并结果重画。建图后第一次 moveend
+  // 之前 zoom 是 null——视野还没定、屏幕距离无从谈起，传 Infinity 表示
+  // 先不合并（mergeClusters 退化为每组一个点），视野到位即按真实级别合并。
+  const clusters = useMemo(
+    () => mergeClusters(groups.groups, zoom ?? Number.POSITIVE_INFINITY),
+    [groups, zoom],
+  );
   // 按视野缩放的 effect 只依赖中心点的原始值（#2575 review）：
   // useJobListLive 推送后 loader 重跑，路由传进来的 center 是新对象、
   // 坐标没变；按引用依赖会让半径圈 effect 重跑 fitBounds，把用户手动
@@ -312,7 +381,8 @@ export default function JobMapView({
     const map = L.map(el, {
       attributionControl: false,
       zoomControl: false,
-      maxZoom: 18,
+      // 与 job-map-merge.ts 的 splitZoom 探测上限同源（#2737）。
+      maxZoom: MAX_ZOOM,
     });
     L.control.zoom({ position: "bottomleft" }).addTo(map);
     // 建图时先给一个视野（新西兰全境），地图立即进入 loaded 状态：未设
@@ -365,16 +435,21 @@ export default function JobMapView({
   }, [basemapKey]);
 
   // 图钉图层：rows 变化（useJobListLive 推送后重新加载）只清掉重画，
-  // 不重建地图（#2447）。
+  // 不重建地图（#2447）。#2737 起画的是按屏幕距离合并后的聚合点
+  //（clusters，随缩放级别重算）：单成员原样用 suburb 标注，多成员用
+  // 合并点图标（合计单数 + 成员区域列表的读屏文案）。
   useEffect(() => {
     const map = mapRef.current;
     if (map === null) {
       return;
     }
     const layer = L.layerGroup();
-    for (const group of groups.groups) {
-      const marker = L.marker(group.center, {
-        icon: clusterIcon(group, lang),
+    for (const cluster of clusters) {
+      const marker = L.marker(cluster.center, {
+        icon:
+          cluster.members.length === 1
+            ? clusterIcon(cluster.members[0]!, lang)
+            : mergedClusterIcon(cluster, lang),
       });
       const open = () => {
         const popup = popupRef.current;
@@ -383,10 +458,21 @@ export default function JobMapView({
         }
         const doOpen = () => {
           pendingOpenRef.current = null;
-          popup.setLatLng(group.center);
+          // 合并点（多成员，#2737）：先放大到能把成员分开的最小级别——
+          // setView 的缩放动画结束后 moveend 把新级别镜像进 zoom，
+          // clusters 重算、图钉重画，成员各自成标注；到最大缩放仍分不开
+          //（splitZoom 返回 null）才弹合并列表。
+          if (cluster.members.length > 1) {
+            const target = splitZoom(cluster, map.getZoom());
+            if (target !== null) {
+              map.setView(cluster.center, target);
+              return;
+            }
+          }
+          popup.setLatLng(cluster.center);
           fitPopupToCanvas(map, popup);
           popup.openOn(map);
-          setOpenKey(group.key);
+          setOpenKey(cluster.key);
         };
         // 视野动画（如刚切半径后的 fitBounds）进行中点开：autoPan 的
         // panBy 按动画中途的 pixelOrigin 算偏移，动画结束时 Leaflet 又把
@@ -429,7 +515,7 @@ export default function JobMapView({
       }
       layer.remove();
     };
-  }, [groups, lang, mapReady]);
+  }, [clusters, lang, mapReady]);
 
   // 有中心点：画半径圈并缩放到刚好容下（中心点坐标或半径变化时重画；
   // 推送刷新只换了 center 对象、坐标不变时不重跑）。
@@ -487,28 +573,40 @@ export default function JobMapView({
     }
   }, [hasCenter, groups, mapReady]);
 
-  // 打开中的组被 SSE 刷新带走（行没了）：关掉弹出框，不留空弹窗。
+  // 打开中的弹出框成员全被 SSE 刷新带走（成员组的行全没了）：关掉弹出
+  // 框，不留空弹窗。openKey 是成员组 key 用 | 拼的（单成员组没有 |，
+  // split 后还是单元素）。缩放让成员重新合并 / 拆开不改这份判断——成员
+  // 组的行还在就不关，弹出框不因单纯缩放被关掉（#2737）。
   useEffect(() => {
     if (openKey === null) {
       return;
     }
-    if (!groups.groups.some((group) => group.key === openKey)) {
+    const keys = new Set(openKey.split("|"));
+    if (!groups.groups.some((group) => keys.has(group.key))) {
       mapRef.current?.closePopup();
       setOpenKey(null);
     }
   }, [groups, openKey]);
 
-  const openGroup =
-    openKey === null
-      ? null
-      : (groups.groups.find((group) => group.key === openKey) ?? null);
+  // 打开中的弹出框对应的成员组（openKey 里的 key 对回当前 groups，按
+  // key 排序、与合并点成员同序，标题不抖动）：SSE 带走部分成员时剩下的
+  // 还在，标题与卡片跟着收缩。
+  const openMemberGroups = useMemo(() => {
+    if (openKey === null) {
+      return [];
+    }
+    const keys = new Set(openKey.split("|"));
+    return groups.groups
+      .filter((group) => keys.has(group.key))
+      .sort(compareGroupKeys);
+  }, [groups, openKey]);
 
   // 弹出框在 openOn 时内容还是空 div，Leaflet 按空内容算了宽度和位置
   // （约 97px 宽、卡片被裁切、可能超出地图上沿）。portal 把卡片渲染进去
   // 之后（layout effect 在浏览器绘制前跑）让 Leaflet 按实际内容重新排版、
   // 定位并 autoPan（#2575 浏览器验收问题 1）。
   useLayoutEffect(() => {
-    if (openGroup === null) {
+    if (openMemberGroups.length === 0) {
       return;
     }
     const map = mapRef.current;
@@ -517,7 +615,7 @@ export default function JobMapView({
       fitPopupToCanvas(map, popup);
       popup.update();
     }
-  }, [openGroup, basis, lang]);
+  }, [openMemberGroups, basis, lang]);
 
   return (
     // 撑满框架（job-map-frame 的定高容器）：上方半径按钮、中间地图、
@@ -578,14 +676,16 @@ export default function JobMapView({
             .join(String(groups.unplaced))}
         </p>
       )}
-      {openGroup !== null && popupDivRef.current !== null && (
+      {openMemberGroups.length > 0 && popupDivRef.current !== null && (
         // 弹出框内容（#2447）：组标题 + 关闭按钮在上，卡片列表可滚动；
         // 卡片与列表同一个组件、同一份行、同一套距离口径（#2447 验收 1）。
+        // #2737：打开合并点时标题是成员区域列表文案（popupHeading）、
+        // 卡片是全部成员的行。
         createPortal(
           <div className="flex max-h-72 flex-col gap-2">
             <div className="flex flex-none items-center justify-between gap-2">
               <p className="text-sm font-semibold">
-                {clusterHeading(openGroup, lang)}
+                {popupHeading(openMemberGroups, lang)}
               </p>
               <button
                 type="button"
@@ -598,7 +698,9 @@ export default function JobMapView({
               </button>
             </div>
             <div className="flex min-h-0 flex-col gap-3 overflow-y-auto pr-1">
-              {openGroup.rows.map((row) => (
+              {openMemberGroups
+                .flatMap((member) => member.rows)
+                .map((row) => (
                 // 每张工单前加大类小图标（#2725）：图标 flex-none、卡片
                 // 一侧 min-w-0（弹出框窄，卡片内容可截断换行，不被挤坏）。
                 <div key={row.id} className="flex gap-2">

@@ -51,6 +51,11 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.jobs.map.clusterLabel": "{area} 有 {count} 张单",
   // 中文没有单复数，与 clusterLabel 同文案；英文版用单数（见 en/worker.ts）。
   "worker.jobs.map.clusterLabelOne": "{area} 有 {count} 张单",
+  // 合并聚合点的读屏与弹出框标题（#2737）：{areas} 列成员区域、顿号连接
+  //（en 是 "; "，成员里已有 ", "，见 en/worker.ts）；区域列表在前、单数
+  // 在后，与单 suburb 的「{area} 有 {count} 张单」语序一致。
+  "worker.jobs.map.mergedClusterLabel": "{areas}共有 {count} 张单",
+  "worker.jobs.map.mergedAreaSeparator": "、",
   // 地图标注按 Category 大类着色（#2724），键与 en/worker.ts 一一对应；
   // 大类名称照父票表格。markerLabel 是标注的可读文案（aria-label），
   // {groups} 填大类名列表，用顿号连接（groupSeparator）。

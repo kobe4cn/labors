@@ -5,7 +5,7 @@
 //    列表、切「地图」（/worker/jobs?view=map）——测试库造数出两个不同
 //    大类的单类点（Onehunga 2 张 general-repair → repairInstall，角标
 //    2；Mount Roskill 1 张 house-cleaning → cleaning，无角标）和一个多
-//    大类混合点（Panmure delivery + house-cleaning + gardening →
+//    大类混合点（Glen Innes delivery + house-cleaning + gardening →
 //    mixed：总数 3，色点按归类表顺序 movingDelivery / cleaning /
 //    outdoor）；图例 5 项两两不重叠、都在地图框内；点开混合点，弹出卡
 //    片 3 张工单前各有一个对应大类图标。
@@ -19,9 +19,11 @@
 // requester-2726，不用 worker-1：users.lang 全账号共享，worker-1 的语言
 // 被 main-flow 等别的 spec 共用；本文件每个用例开头显式切到自己要的
 // 语言。发码 60 秒限频：beforeAll 只登录一次，各用例新开 context 复用
-// storageState。三组 suburb（Onehunga / Mount Roskill / Panmure）e2e 里
+// storageState。三组 suburb（Onehunga / Mount Roskill / Glen Innes）e2e 里
 // 没人用过，且都在 nz-suburbs.data.ts 里查得到（查不到的单进「未上图」
-// 区）；不用 Mount Wellington（别的 spec 在那里留了开放单）。
+// 区）；不用 Mount Wellington（别的 spec 在那里留了开放单），也不用离它
+// 只有约 2.4 km 的 Panmure：11 级下两地不到 44 px，会被并成一个合并点
+// （#2737）。Glen Innes 离 Mount Wellington 约 4.7 km。
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 
@@ -84,7 +86,7 @@ const DEVICES = [
 const LANGS: readonly Lang[] = ["en", "zh-CN"];
 
 /** 地图视图截图前放大到的缩放级别：两机型初始视野（iPhone 15 9 级、
- *  Pixel 8 10 级）下 Onehunga / Mount Roskill / Panmure 三个标注互相
+ *  Pixel 8 10 级）下 Onehunga / Mount Roskill / Glen Innes 三个标注互相
  *  盖住，11 级时两两分开且都还在地图框里（见 docs/baselines/README.md）。 */
 const MAP_SHOT_ZOOM = 11;
 
@@ -98,9 +100,9 @@ const JOBS: readonly {
   { title: "E2E 2726 Onehunga repair A", categoryId: "general-repair", suburb: "Onehunga" },
   { title: "E2E 2726 Onehunga repair B", categoryId: "general-repair", suburb: "Onehunga" },
   { title: "E2E 2726 Mount Roskill cleaning", categoryId: "house-cleaning", suburb: "Mount Roskill" },
-  { title: "E2E 2726 Panmure delivery", categoryId: "delivery", suburb: "Panmure" },
-  { title: "E2E 2726 Panmure cleaning", categoryId: "house-cleaning", suburb: "Panmure" },
-  { title: "E2E 2726 Panmure gardening", categoryId: "gardening", suburb: "Panmure" },
+  { title: "E2E 2726 Glen Innes delivery", categoryId: "delivery", suburb: "Glen Innes" },
+  { title: "E2E 2726 Glen Innes cleaning", categoryId: "house-cleaning", suburb: "Glen Innes" },
+  { title: "E2E 2726 Glen Innes gardening", categoryId: "gardening", suburb: "Glen Innes" },
 ];
 const CITY = "Auckland";
 
@@ -372,49 +374,8 @@ for (const device of DEVICES) {
           await page.evaluate(() => document.documentElement.scrollWidth),
         ).toBeLessThanOrEqual(device.viewport.width);
 
-        // 单类点一：Onehunga 2 张 general-repair → repairInstall，角标 2。
-        await assertSingleMarker(
-          page,
-          frame,
-          markerLabel(lang, 2, "Onehunga", ["repairInstall"]),
-          "repairInstall",
-          2,
-        );
-        // 单类点二：Mount Roskill 1 张 house-cleaning → cleaning，无角标。
-        await assertSingleMarker(
-          page,
-          frame,
-          markerLabel(lang, 1, "Mount Roskill", ["cleaning"]),
-          "cleaning",
-          null,
-        );
-        // 混合点：Panmure delivery + house-cleaning + gardening → mixed，
-        // 总数 3、三个色点按归类表顺序（movingDelivery / cleaning /
-        // outdoor），aria-label 三个大类按序连接。
-        const panmureLabel = markerLabel(lang, 3, "Panmure", [
-          "movingDelivery",
-          "cleaning",
-          "outdoor",
-        ]);
-        const panmure = markerByLabel(page, frame, panmureLabel);
-        await expect(panmure, panmureLabel).toHaveCount(1);
-        const mixedRoot = panmure.locator("[data-category-group]");
-        await expect(mixedRoot).toHaveCount(1);
-        await expect(mixedRoot).toHaveAttribute("data-category-group", "mixed");
-        await expect(mixedRoot.locator(".jm-count")).toHaveText("3");
-        const dots = mixedRoot.locator(".jm-dot");
-        await expect(dots).toHaveCount(3);
-        expect(
-          await dots.evaluateAll((els) =>
-            els.map((el) => getComputedStyle(el).backgroundColor),
-          ),
-          `${panmureLabel} 色点颜色按归类表顺序`,
-        ).toEqual(
-          (["movingDelivery", "cleaning", "outdoor"] as const).map((key) =>
-            hexToRgb(groupStyle(key).color),
-          ),
-        );
-
+        // 先放大再断言单个标注（#2737）：初始视野里相距不到 44px 的聚合点
+        // 会合并成一个合并点，三个 suburb 只有放大后才各自成标注。
         // 初始视野（20 km 半径圈的 fitBounds：iPhone 15 是 9 级、Pixel 8
         // 是 10 级）下三个标注挤在一起、互相盖住。像用户一样点地图左下角
         // 「+」放大到 MAP_SHOT_ZOOM 级，每次点完等新视野停稳（动画中
@@ -432,19 +393,97 @@ for (const device of DEVICES) {
           view = await waitForMapIdle(frame, view);
         }
         await expect(canvas).toHaveAttribute("data-zoom", String(MAP_SHOT_ZOOM));
-        // 11 级时 iPhone 15 上 Mount Roskill 贴着地图框左边：从地图右上角
-        // 空白处向右拖 60px，三个标注都落进框内（拖动不改缩放级别）。
+        // 兜底：同库其他 spec 留下的开放单若离某个 suburb 太近，
+        // MAP_SHOT_ZOOM 级时仍会被并进合并点（#2737）：继续点「+」，直到
+        // 三个 suburb 各自成单个标注（最多再放大 3 级）。
+        const threeSeparate = async (): Promise<boolean> => {
+          for (const label of [
+            markerLabel(lang, 2, "Onehunga", ["repairInstall"]),
+            markerLabel(lang, 1, "Mount Roskill", ["cleaning"]),
+            markerLabel(lang, 3, "Glen Innes", ["movingDelivery", "cleaning", "outdoor"]),
+          ]) {
+            if ((await markerByLabel(page, frame, label).count()) !== 1) {
+              return false;
+            }
+          }
+          return true;
+        };
+        for (let step = 0; step < 3 && !(await threeSeparate()); step += 1) {
+          await zoomIn.click();
+          view = await waitForMapIdle(frame, view);
+        }
+        expect(await threeSeparate(), "三个 suburb 各自成单个标注").toBe(true);
+        const shotZoom = await canvas.getAttribute("data-zoom");
+        // 单类点一：Onehunga 2 张 general-repair → repairInstall，角标 2。
+        await assertSingleMarker(
+          page,
+          frame,
+          markerLabel(lang, 2, "Onehunga", ["repairInstall"]),
+          "repairInstall",
+          2,
+        );
+        // 单类点二：Mount Roskill 1 张 house-cleaning → cleaning，无角标。
+        await assertSingleMarker(
+          page,
+          frame,
+          markerLabel(lang, 1, "Mount Roskill", ["cleaning"]),
+          "cleaning",
+          null,
+        );
+        // 混合点：Glen Innes delivery + house-cleaning + gardening → mixed，
+        // 总数 3、三个色点按归类表顺序（movingDelivery / cleaning /
+        // outdoor），aria-label 三个大类按序连接。
+        const glenInnesLabel = markerLabel(lang, 3, "Glen Innes", [
+          "movingDelivery",
+          "cleaning",
+          "outdoor",
+        ]);
+        const glenInnes = markerByLabel(page, frame, glenInnesLabel);
+        await expect(glenInnes, glenInnesLabel).toHaveCount(1);
+        const mixedRoot = glenInnes.locator("[data-category-group]");
+        await expect(mixedRoot).toHaveCount(1);
+        await expect(mixedRoot).toHaveAttribute("data-category-group", "mixed");
+        await expect(mixedRoot.locator(".jm-count")).toHaveText("3");
+        const dots = mixedRoot.locator(".jm-dot");
+        await expect(dots).toHaveCount(3);
+        expect(
+          await dots.evaluateAll((els) =>
+            els.map((el) => getComputedStyle(el).backgroundColor),
+          ),
+          `${glenInnesLabel} 色点颜色按归类表顺序`,
+        ).toEqual(
+          (["movingDelivery", "cleaning", "outdoor"] as const).map((key) =>
+            hexToRgb(groupStyle(key).color),
+          ),
+        );
+
+        // 三个标注可能贴着地图框边（iPhone 15 上 Mount Roskill 靠左）：按
+        // 三个标注外框的并集算偏移，从地图框中部空白处拖动，让它们居中落进
+        // 框内（拖动不改缩放级别）。
         const dragFrom = await frame.boundingBox();
-        const fromX = dragFrom!.x + dragFrom!.width - 100;
-        const fromY = dragFrom!.y + 260;
+        const unionBoxes = await Promise.all(
+          [
+            markerLabel(lang, 2, "Onehunga", ["repairInstall"]),
+            markerLabel(lang, 1, "Mount Roskill", ["cleaning"]),
+            glenInnesLabel,
+          ].map((label) => markerByLabel(page, frame, label).boundingBox()),
+        );
+        const xs = unionBoxes.flatMap((b) => [b!.x, b!.x + b!.width]);
+        const ys = unionBoxes.flatMap((b) => [b!.y, b!.y + b!.height]);
+        const dx =
+          dragFrom!.x + dragFrom!.width / 2 - (Math.min(...xs) + Math.max(...xs)) / 2;
+        const dy =
+          dragFrom!.y + dragFrom!.height * 0.6 - (Math.min(...ys) + Math.max(...ys)) / 2;
+        const fromX = dragFrom!.x + dragFrom!.width - 40;
+        const fromY = dragFrom!.y + dragFrom!.height - 60;
         await page.mouse.move(fromX, fromY);
         await page.mouse.down();
-        await page.mouse.move(fromX + 60, fromY, { steps: 6 });
+        await page.mouse.move(fromX + dx, fromY + dy, { steps: 8 });
         await page.mouse.up();
         view = await waitForMapIdle(frame, view);
-        await expect(canvas).toHaveAttribute("data-zoom", String(MAP_SHOT_ZOOM));
+        await expect(canvas).toHaveAttribute("data-zoom", shotZoom!);
         // 三个标注两两不重叠：混合点的总数与三个色点、两个单类图钉都完整
-        // 可见，截图才证明得了颜色 / 图标 / 色点，panmure.click() 点的也是
+        // 可见，截图才证明得了颜色 / 图标 / 色点，glenInnes.click() 点的也是
         // 屏幕上真正可见的标注。
         const onehunga = markerByLabel(
           page,
@@ -459,7 +498,7 @@ for (const device of DEVICES) {
         const markers = [
           ["Onehunga", onehunga],
           ["Mount Roskill", roskill],
-          ["Panmure", panmure],
+          ["Glen Innes", glenInnes],
         ] as const;
         const shotFrameBox = await frame.boundingBox();
         for (let i = 0; i < markers.length; i += 1) {
@@ -493,18 +532,18 @@ for (const device of DEVICES) {
         const mapName = `2633-after-${device.key}-${lang}-map.png`;
         await shot(testInfo, mapName, page, device.viewport, device.dpr);
 
-        // 点开混合点：弹出卡片 3 张工单（都是 Panmure 造的单），每张前
+        // 点开混合点：弹出卡片 3 张工单（都是 Glen Innes 造的单），每张前
         // 有一个可见的大类图标，三个图标恰好是三个大类各一个。
-        await panmure.click();
+        await glenInnes.click();
         const popup = frame.locator(".leaflet-popup-content");
-        const panmureJobs = publishedJobs.filter(
-          (published) => published.suburb === "Panmure",
+        const glenInnesJobs = publishedJobs.filter(
+          (published) => published.suburb === "Glen Innes",
         );
         await expect(popup.locator("a[href^='/worker/jobs/']")).toHaveCount(
-          panmureJobs.length,
+          glenInnesJobs.length,
         );
         const icons = popup.locator("span[data-category-group]");
-        await expect(icons).toHaveCount(panmureJobs.length);
+        await expect(icons).toHaveCount(glenInnesJobs.length);
         expect(
           await icons.evaluateAll((els) =>
             els
@@ -513,7 +552,7 @@ for (const device of DEVICES) {
           ),
           "弹出卡片图标恰好三个大类各一个",
         ).toEqual(["cleaning", "movingDelivery", "outdoor"]);
-        for (const published of panmureJobs) {
+        for (const published of glenInnesJobs) {
           const link = popup.locator(`a[href="/worker/jobs/${published.id}"]`);
           await expect(link).toHaveCount(1);
           // 图标与卡片同在一行容器里：卡片外包一层，图标是该容器里的
