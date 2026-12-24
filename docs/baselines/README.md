@@ -62,6 +62,13 @@ worker 常驻 Ōtāhuhu）上拍的视口截图（PNG 是物理像素：视口 �
 三个色点按归类表顺序（movingDelivery / cleaning / outdoor）；点开混合
 点，弹出卡片 3 张工单前各有一个对应大类图标。
 
+地图视图截图前先放大：初始 20 km 视野（iPhone 15 为 9 级、Pixel 8 为
+10 级）下三个标注叠在一起，spec 点地图左下角「+」放大到 **11 级**（两
+机型同一级，读 `job-map-canvas` 的 `data-zoom`），再从地图右上角空白处
+向右拖 60px，并断言三个标注的 `.leaflet-marker-icon` 两两不重叠、都在
+地图框内后才截图；弹出卡片截图在点开混合点、等 autoPan 停稳
+（`waitForMapIdle`）后截。
+
 截图按 e2e 的量法自动产出（run.ts：生产构建 + 真实服务 + playwright，
 瓦片拦截回 1×1 PNG，不访问外网），复现命令：
 `npm run e2e e2e/worker-jobs-category-groups-scenario.spec.ts`（截图落在

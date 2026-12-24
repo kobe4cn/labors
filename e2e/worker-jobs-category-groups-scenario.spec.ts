@@ -83,6 +83,11 @@ const DEVICES = [
 ] as const;
 const LANGS: readonly Lang[] = ["en", "zh-CN"];
 
+/** 地图视图截图前放大到的缩放级别：两机型初始视野（iPhone 15 9 级、
+ *  Pixel 8 10 级）下 Onehunga / Mount Roskill / Panmure 三个标注互相
+ *  盖住，11 级时两两分开且都还在地图框里（见 docs/baselines/README.md）。 */
+const MAP_SHOT_ZOOM = 11;
+
 // 造数（票面 ## What to build：至少两个不同大类的单类点 + 一个多大类混
 // 合点）。delivery 的送达字段由 publishMainFlowJob 按 Category 自动带上。
 const JOBS: readonly {
@@ -409,6 +414,79 @@ for (const device of DEVICES) {
             hexToRgb(groupStyle(key).color),
           ),
         );
+
+        // 初始视野（20 km 半径圈的 fitBounds：iPhone 15 是 9 级、Pixel 8
+        // 是 10 级）下三个标注挤在一起、互相盖住。像用户一样点地图左下角
+        // 「+」放大到 MAP_SHOT_ZOOM 级，每次点完等新视野停稳（动画中
+        // Leaflet 会丢点击）；两机型截图都在同一级。
+        const canvas = frame.getByTestId("job-map-canvas");
+        const zoomIn = frame.locator(".leaflet-control-zoom-in");
+        let view = await waitForMapIdle(frame);
+        for (
+          let step = 0;
+          step < MAP_SHOT_ZOOM &&
+          Number(await canvas.getAttribute("data-zoom")) < MAP_SHOT_ZOOM;
+          step += 1
+        ) {
+          await zoomIn.click();
+          view = await waitForMapIdle(frame, view);
+        }
+        await expect(canvas).toHaveAttribute("data-zoom", String(MAP_SHOT_ZOOM));
+        // 11 级时 iPhone 15 上 Mount Roskill 贴着地图框左边：从地图右上角
+        // 空白处向右拖 60px，三个标注都落进框内（拖动不改缩放级别）。
+        const dragFrom = await frame.boundingBox();
+        const fromX = dragFrom!.x + dragFrom!.width - 100;
+        const fromY = dragFrom!.y + 260;
+        await page.mouse.move(fromX, fromY);
+        await page.mouse.down();
+        await page.mouse.move(fromX + 60, fromY, { steps: 6 });
+        await page.mouse.up();
+        view = await waitForMapIdle(frame, view);
+        await expect(canvas).toHaveAttribute("data-zoom", String(MAP_SHOT_ZOOM));
+        // 三个标注两两不重叠：混合点的总数与三个色点、两个单类图钉都完整
+        // 可见，截图才证明得了颜色 / 图标 / 色点，panmure.click() 点的也是
+        // 屏幕上真正可见的标注。
+        const onehunga = markerByLabel(
+          page,
+          frame,
+          markerLabel(lang, 2, "Onehunga", ["repairInstall"]),
+        );
+        const roskill = markerByLabel(
+          page,
+          frame,
+          markerLabel(lang, 1, "Mount Roskill", ["cleaning"]),
+        );
+        const markers = [
+          ["Onehunga", onehunga],
+          ["Mount Roskill", roskill],
+          ["Panmure", panmure],
+        ] as const;
+        const shotFrameBox = await frame.boundingBox();
+        for (let i = 0; i < markers.length; i += 1) {
+          // 放大后三个标注都还在地图框里（截图里看得到）。
+          const box = await markers[i][1].boundingBox();
+          expect(box, `${markers[i][0]} 标注有外框`).not.toBeNull();
+          expect(box!.x, `${markers[i][0]} 在地图框内`).toBeGreaterThanOrEqual(
+            shotFrameBox!.x,
+          );
+          expect(box!.y, `${markers[i][0]} 在地图框内`).toBeGreaterThanOrEqual(
+            shotFrameBox!.y,
+          );
+          expect(
+            box!.x + box!.width,
+            `${markers[i][0]} 在地图框内`,
+          ).toBeLessThanOrEqual(shotFrameBox!.x + shotFrameBox!.width);
+          expect(
+            box!.y + box!.height,
+            `${markers[i][0]} 在地图框内`,
+          ).toBeLessThanOrEqual(shotFrameBox!.y + shotFrameBox!.height);
+          for (let j = i + 1; j < markers.length; j += 1) {
+            expect(
+              await clustersOverlap(markers[i][1], markers[j][1]),
+              `${markers[i][0]} / ${markers[j][0]} 标注不应重叠`,
+            ).toBe(false);
+          }
+        }
 
         // 地图视图截图（截前等地图停稳）。
         await waitForMapIdle(frame);
