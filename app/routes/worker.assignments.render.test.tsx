@@ -13,6 +13,9 @@
 // 各测），不带的行不出。
 // #2551：被判 No-show 的行（noShow）徽章是「No-show」，普通 Abandonment
 // 的 withdrawn 行仍是「Withdrawn / 已退出」（en / zh-CN 各测）。
+// #2730：其中误判申诉成立（noShowOverturned）的行徽章换「No-show
+// overturned (appeal upheld) / No-show 已撤销（申诉成立）」（en / zh-CN
+// 各测），维持行照旧 No-show。
 // #1594：loader 下发进行中的返修单（repairs）时页面最前出「返修」分组
 //（小节标题恰好一个、每张卡整卡链到返修单页）；repairs 为空时整块
 //（含标题）不渲染。
@@ -38,6 +41,8 @@ type Row = {
   translatedTitle?: string;
   hasOpenWarrantyClaim?: boolean;
   noShow?: true;
+  /** No-show 误判申诉已裁定成立（#2730）：只在 noShow 为 true 时带。 */
+  noShowOverturned?: true;
 };
 
 // #1594：与 loader 下发的返修行一致（claimId / title / fee / status；loader
@@ -352,6 +357,44 @@ describe("/worker/assignments No-show 徽章（#2551）", () => {
     expect(statusBadgesOf(cards[0]!.markup)).toEqual(["No-show"]);
     expect(statusBadgesOf(cards[1]!.markup)).toEqual(["已退出"]);
     expect(cards[1]!.markup).not.toContain(">No-show<");
+  });
+
+  // 误判申诉成立（#2730）：行带 noShowOverturned 时徽章换撤销文案；
+  // 只带 noShow（维持 / 未裁定）的行照旧 No-show。en / zh-CN 各测一次。
+  const OVERTURNED_AND_UPHELD: Row[] = [
+    {
+      id: "a-overturned",
+      title: "Wrongly marked",
+      status: "withdrawn",
+      noShow: true,
+      noShowOverturned: true,
+    },
+    { id: "a-upheld", title: "Stays marked", status: "withdrawn", noShow: true },
+  ];
+
+  it("en：误判成立行的徽章是 No-show overturned (appeal upheld)，维持行仍是 No-show", () => {
+    const html = renderAssignments([], OVERTURNED_AND_UPHELD);
+
+    // 否定断言之前先确认两张卡都渲染了、恰好各一张（#1101）。
+    const cards = cardsOf(html);
+    expect(cards.map((card) => card.id)).toEqual(["a-overturned", "a-upheld"]);
+
+    expect(statusBadgesOf(cards[0]!.markup)).toEqual([
+      "No-show overturned (appeal upheld)",
+    ]);
+    expect(statusBadgesOf(cards[1]!.markup)).toEqual(["No-show"]);
+  });
+
+  it("zh-CN：误判成立行的徽章是「No-show 已撤销（申诉成立）」，维持行仍是 No-show", () => {
+    const html = renderAssignments([], OVERTURNED_AND_UPHELD, "zh-CN");
+
+    const cards = cardsOf(html);
+    expect(cards.map((card) => card.id)).toEqual(["a-overturned", "a-upheld"]);
+
+    expect(statusBadgesOf(cards[0]!.markup)).toEqual([
+      "No-show 已撤销（申诉成立）",
+    ]);
+    expect(statusBadgesOf(cards[1]!.markup)).toEqual(["No-show"]);
   });
 });
 

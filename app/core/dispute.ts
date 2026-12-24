@@ -1347,6 +1347,14 @@ export interface Disputes {
   /** 全部记录，按插入顺序返回（#1210：Operator Dispute 列表页固定查一次）。 */
   listAll(): Promise<DisputeRecord[]>;
   /**
+   * 批量查 No-show 误判申诉已被裁定成立（verdict = noShowOverturned）的
+   * Assignment id（#2730：Worker「我的工单」列表的状态签）。列表页把
+   * No-show 行的 id 一次传入、一次查回，不逐行调 get（#1101：查库次数
+   * 不随行数增长）；透传给 store，id 形状不合法的先滤掉、滤完为空不碰
+   * 存储。
+   */
+  overturnedNoShowAssignmentIds(ids: readonly string[]): Promise<Set<string>>;
+  /**
    * 按说明照片的 ref 查记录（#658：/photos/:ref 的 Dispute 授权分支）；
    * 没有时 undefined。
    */
@@ -1576,6 +1584,10 @@ export function createDisputes(deps: DisputesDeps): Disputes {
 
     listAll() {
       return store.listAll();
+    },
+
+    overturnedNoShowAssignmentIds(ids) {
+      return store.overturnedNoShowAssignmentIds(ids);
     },
 
     findByPhotoRef(ref) {
