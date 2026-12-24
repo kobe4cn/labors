@@ -7,10 +7,16 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/operator.jobs.$jobId";
+import type { InMemoryDisputeStore } from "../core/dispute";
 import { InMemoryRepository } from "../core/fakes";
+import { preconditionOf } from "../core/marketplace/shared";
 
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
+  // getServerDisputes 与测试共用的 store（#2735）：懒建挂到 state，
+  // beforeEach 清掉即与 repo 同轮换新（写法同
+  // operator.disputes.$assignmentId.test.ts）。
+  disputeStore: undefined as InMemoryDisputeStore | undefined,
 }));
 
 vi.mock("../db/repository.server", async () => {
@@ -18,6 +24,27 @@ vi.mock("../db/repository.server", async () => {
   return {
     getServerRepository: () => (state.repo ??= new InMemoryRepository()),
     closeServerRepository: async () => {},
+  };
+});
+
+// marketplace.server 拉进 Postgres 连接池等依赖，mock 成只提供
+// getServerDisputes：No-show 申诉裁定的读取（#2735）用内存 fake 组装，
+// 与生产同构（单例、共用 repo）。
+vi.mock("../core/marketplace.server", async () => {
+  const { createDisputes, InMemoryDisputeStore } = await import(
+    "../core/dispute"
+  );
+  const { FakeClock, InMemoryPhotoStore } = await import("../core/fakes");
+  return {
+    getServerDisputes: () => {
+      const repo = state.repo!;
+      return createDisputes({
+        clock: new FakeClock(new Date()),
+        repo,
+        store: (state.disputeStore ??= new InMemoryDisputeStore(repo)),
+        photos: new InMemoryPhotoStore(),
+      });
+    },
   };
 });
 
@@ -108,6 +135,8 @@ async function seedJob() {
 
 beforeEach(() => {
   state.repo = new InMemoryRepository();
+  // Dispute store 绑着旧 repo：随 repo 一起重建。
+  state.disputeStore = undefined;
 });
 
 describe("/operator/jobs/:jobId loader：权限门禁", () => {
@@ -478,5 +507,110 @@ describe("/operator/jobs/:jobId loader：详情逐字段下发", () => {
     const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
 
     expect(data.placedByName).toBe("requester-zzz");
+  });
+});
+
+// #2735：No-show 区块的 loader 下发契约。拼装与裁定口径在
+// app/operator/job-detail.test.ts，这里只测路由把 detail.noShow 转成
+// overturned + 服务端编排好的 timeline（lang 默认 en，节点标签是 en 文案）。
+describe("/operator/jobs/:jobId loader：No-show 区块下发（#2735）", () => {
+  const T_NO_SHOW = new Date("2027-01-10T05:00:00Z");
+  const T_RESOLVED = new Date("2027-01-12T22:00:00Z"); // 13 Jan 2027, 11:00 am NZDT
+  const APPEAL = {
+    text: "I was there, check-in kept failing.",
+    lang: "en" as const,
+  };
+
+  /** 造一张被判 No-show 的 Job（withdrawn + noShowAt），返回 Assignment。 */
+  async function seedNoShowJob() {
+    const repo = state.repo!;
+    await repo.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const job = await repo.saveJob({
+      requesterId: "requester-1",
+      title: "Garden tidy-up",
+      description: { text: "Trim the hedge", lang: "en" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-01T00:00:00Z"),
+    });
+    await repo.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    await repo.claimJob(job.id, "worker-1", new Date("2027-01-02T00:00:00Z"));
+    const [stored] = (await repo.listAssignments()).filter(
+      (a) => a.jobId === job.id,
+    );
+    await repo.transitionAssignment(
+      { ...stored, status: "withdrawn", noShowAt: T_NO_SHOW },
+      preconditionOf("grabbed", stored!),
+    );
+    return { job, assignment: stored! };
+  }
+
+  it("误判成立：noShow.overturned true、timeline 是 No-show、Appeal upheld（带裁定时刻串）", async () => {
+    const { route } = await loadRoute();
+    const { job, assignment } = await seedNoShowJob();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    await getServerDisputes().openNoShowAppeal("worker-1", assignment.id, APPEAL);
+    state.disputeStore!.resolveNoShowAppeal(assignment.id, {
+      verdict: "noShowOverturned",
+      operatorId: "operator-1",
+      at: T_RESOLVED,
+    });
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    expect(data.noShow).toEqual({
+      overturned: true,
+      timeline: [
+        { label: "No-show", time: "10 Jan 2027, 6:00 pm", state: "failed" },
+        { label: "Appeal upheld", time: "13 Jan 2027, 11:00 am", state: "done" },
+      ],
+    });
+    // 误判成立时 Worker 区块不渲染（withdrawn 被排除，口径不变）。
+    expect(data.worker).toBeNull();
+  });
+
+  it("裁定维持：noShow.overturned false、timeline 没有 Appeal upheld 节点", async () => {
+    const { route } = await loadRoute();
+    const { job, assignment } = await seedNoShowJob();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    await getServerDisputes().openNoShowAppeal("worker-1", assignment.id, APPEAL);
+    state.disputeStore!.resolveNoShowAppeal(assignment.id, {
+      verdict: "noShowUpheld",
+      operatorId: "operator-1",
+      at: T_RESOLVED,
+    });
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    expect(data.noShow).toEqual({
+      overturned: false,
+      timeline: [
+        { label: "No-show", time: "10 Jan 2027, 6:00 pm", state: "failed" },
+      ],
+    });
+  });
+
+  it("没有 No-show 单：noShow 为 null", async () => {
+    const { route } = await loadRoute();
+    const job = await seedJob();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    expect(data.noShow).toBeNull();
   });
 });

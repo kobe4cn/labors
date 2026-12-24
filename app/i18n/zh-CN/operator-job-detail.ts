@@ -14,6 +14,14 @@ const zhCN: Record<keyof typeof enOperatorJobDetail, string> = {
   "operator.jobDetail.section.job": "工单信息",
   "operator.jobDetail.section.requester": "下单人",
   "operator.jobDetail.section.worker": "当前接单工人",
+  // No-show 区块（#2735）：有被判 No-show 的接单时显示。徽章与时间线
+  // 节点文案沿用 Worker 端（worker.assignments.noShow* /
+  // worker.assignment.noShow.timelineNode*）；No-show 按术语表保留英文。
+  "operator.jobDetail.section.noShow": "No-show",
+  "operator.jobDetail.noShow.badge": "No-show",
+  "operator.jobDetail.noShow.badgeOverturned": "No-show 已撤销（申诉成立）",
+  "operator.jobDetail.noShow.timelineNode": "已判定 No-show",
+  "operator.jobDetail.noShow.timelineNode.appealUpheld": "申诉成立",
   "operator.jobDetail.field.description": "需求描述",
   "operator.jobDetail.field.address": "地址",
   "operator.jobDetail.field.dropoff": "送达地址",
