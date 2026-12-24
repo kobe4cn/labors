@@ -24370,6 +24370,9 @@ test.describe.serial("主链路", () => {
       // 合法提交：新西兰驾照、晚于今天的有效期、证件照与自拍。
       await page.getByLabel("证件类型").selectOption("nz_driver_licence");
       await page.getByLabel("证件有效期").fill(expiresOn);
+      // #2753：工作权利必选，驾照要另交证明。
+      await page.getByLabel("新西兰或澳大利亚公民").check();
+      await page.locator('input[name="workRightsProof"]').setInputFiles(PLACEHOLDER_PHOTO);
       await page.locator('input[name="idPhoto"]').setInputFiles(PLACEHOLDER_PHOTO);
       await page
         .locator('input[name="selfie"]')
@@ -24618,6 +24621,11 @@ test.describe.serial("主链路", () => {
       await workerPage
         .getByLabel("ID expiry date")
         .fill(`${new Date().getFullYear() + 3}-06-30`);
+      // #2753：工作权利必选，驾照要另交证明。
+      await workerPage.getByLabel("Citizen of New Zealand or Australia").check();
+      await workerPage
+        .locator('input[name="workRightsProof"]')
+        .setInputFiles(PLACEHOLDER_PHOTO);
       await workerPage.locator('input[name="idPhoto"]').setInputFiles(PLACEHOLDER_PHOTO);
       await workerPage
         .locator('input[name="selfie"]')
@@ -24774,6 +24782,11 @@ test.describe.serial("主链路", () => {
       await expect(workerPage.getByTestId("identity-status")).toHaveText("Rejected");
       await workerPage.getByLabel("Document type").selectOption("nz_driver_licence");
       await workerPage.getByLabel("ID expiry date").fill(`${expiryYear}-06-30`);
+      // #2753：工作权利必选，驾照要另交证明。
+      await workerPage.getByLabel("Citizen of New Zealand or Australia").check();
+      await workerPage
+        .locator('input[name="workRightsProof"]')
+        .setInputFiles(PLACEHOLDER_PHOTO);
       await workerPage.locator('input[name="idPhoto"]').setInputFiles(PLACEHOLDER_PHOTO);
       await workerPage
         .locator('input[name="selfie"]')
@@ -24909,6 +24922,11 @@ test.describe.serial("主链路", () => {
       await login(workerPage, IV_APPROVE_WORKER_PHONE, "/worker/identity");
       await workerPage.getByLabel("Document type").selectOption("nz_driver_licence");
       await workerPage.getByLabel("ID expiry date").fill(submittedExpiry);
+      // #2753：工作权利必选，驾照要另交证明。
+      await workerPage.getByLabel("Citizen of New Zealand or Australia").check();
+      await workerPage
+        .locator('input[name="workRightsProof"]')
+        .setInputFiles(PLACEHOLDER_PHOTO);
       await workerPage.locator('input[name="idPhoto"]').setInputFiles(PLACEHOLDER_PHOTO);
       await workerPage
         .locator('input[name="selfie"]')
@@ -25111,6 +25129,9 @@ test.describe.serial("主链路", () => {
       // A 页提交成功：翻到「已核验 · 重新提交待审核」，表单消失。
       await pageA.getByLabel("Document type").selectOption("nz_driver_licence");
       await pageA.getByLabel("ID expiry date").fill(expiresOn);
+      // #2753：工作权利必选，驾照要另交证明。
+      await pageA.getByLabel("Citizen of New Zealand or Australia").check();
+      await pageA.locator('input[name="workRightsProof"]').setInputFiles(PLACEHOLDER_PHOTO);
       await pageA.locator('input[name="idPhoto"]').setInputFiles(PLACEHOLDER_PHOTO);
       await pageA
         .locator('input[name="selfie"]')
@@ -25127,6 +25148,10 @@ test.describe.serial("主链路", () => {
       // 表单连同提示一起消失。
       await expect(pageB.getByTestId("identity-status")).toHaveText("Verified");
       await pageB.getByLabel("Document type").selectOption("passport");
+      // #2753：工作权利必选，护照另选签发国；NZ 护照加公民免交证明。
+      // 不选的话原生 required 会拦下提交，waitForResponse 会超时。
+      await pageB.getByLabel("Passport issuing country").selectOption("nz");
+      await pageB.getByLabel("Citizen of New Zealand or Australia").check();
       await pageB.getByLabel("ID expiry date").fill(expiresOn);
       await pageB.locator('input[name="idPhoto"]').setInputFiles(PLACEHOLDER_PHOTO);
       await pageB

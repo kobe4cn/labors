@@ -5,16 +5,21 @@
 // 换头像只能重新提交核验，审核期间旧的通过仍有效，#2510），有 pending
 // 时不显示、action 也拒绝。action 先校验全部字段、再查 pending、最后才
 // 存照片（避免孤儿对象），失败一律 400 + 错误码，actionData 不带 ref。
-// loader 最多两次查询（latestFor + verifiedWorkerIds，与全表数据量无关），
-// 状态口径见 identityStatusFromLatest。证件照、自拍、头像 ref 与姓名 /
-// 证件号密文都是隐私数据：按白名单下发，页面不放 <img> 或 /photos 链接
+// 工作权利（#2753，工作权利核验 3/10，ADR 0023）：提交时声明类型、护照
+// 件选签发国；除「新西兰 / 澳大利亚护照加公民」外必须上传一份证明。
+// loader 最多三次查询（latestFor + latestVerifiedFor + verifiedWorkerIds，
+// 与全表数据量无关），身份状态口径见 identityStatusFromLatest，工作权利
+// 状态口径见 workRightsStatusFrom。证件照、自拍、证明文件、头像 ref 与
+// 姓名 / 证件号 / 签证号密文都是隐私数据：按白名单下发（工作权利只下发
+// {status, type, visaExpiresOn}），页面不放 <img> 或 /photos 链接
 // （GLOSSARY「Identity Verification」：Worker 只能看到自己的核验状态）。
+import { useState } from "react";
 import { data, Form, redirect, useActionData, useLoaderData, useNavigation } from "react-router";
 import type { ShouldRevalidateFunctionArgs } from "react-router";
 import type { Route } from "./+types/worker.identity";
 
 import { requireRole } from "../auth/session.server";
-import { identityStatusFromLatest } from "../core/identity-verification";
+import { identityStatusFromLatest, WORK_RIGHTS_TYPES } from "../core/identity-verification";
 import { getServerIdentityVerificationStore } from "../core/marketplace.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
@@ -29,9 +34,30 @@ import {
   IDENTITY_DOCUMENT_TYPE_KEY,
   IDENTITY_STATUS_TONE,
   identityStatusKeys,
+  WORK_RIGHTS_TYPE_KEY,
 } from "../ui/identity-status";
 import { PageHeader } from "../ui/page-header";
-import { parseIdentityForm, type IdentityFormErrors } from "../worker/identity-form";
+import {
+  parseIdentityForm,
+  type IdentityFormErrors,
+  type WorkRightsTypeOption,
+} from "../worker/identity-form";
+import { workRightsStatusFrom } from "../worker/work-rights-status";
+
+/** 提交页的四个选项：core 的三个白名单值加表单专用的 other_visa（#2753）。 */
+const WORK_RIGHTS_OPTIONS: readonly WorkRightsTypeOption[] = [
+  ...WORK_RIGHTS_TYPES,
+  "other_visa",
+];
+
+/** 选项 → 字典 key：三个白名单值复用 WORK_RIGHTS_TYPE_KEY。 */
+const WORK_RIGHTS_OPTION_KEY: Record<
+  WorkRightsTypeOption,
+  `identity.workRights.type.${WorkRightsTypeOption}`
+> = {
+  ...WORK_RIGHTS_TYPE_KEY,
+  other_visa: "identity.workRights.type.other_visa",
+};
 
 export async function loader({ request }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
@@ -39,12 +65,15 @@ export async function loader({ request }: Route.LoaderArgs) {
   const lang = await getLang(request);
   const store = getServerIdentityVerificationStore();
   const today = localDayKey(new Date());
-  const [latest, verified] = await Promise.all([
+  const [latest, latestVerified, verified] = await Promise.all([
     store.latestFor(user.id),
+    store.latestVerifiedFor(user.id),
     store.verifiedWorkerIds([user.id], today),
   ]);
   const summary = identityStatusFromLatest(latest, verified.has(user.id));
-  // 白名单下发：不带 id、idPhotoRef、selfieRef、avatarRef 与两项密文。
+  const workRights = workRightsStatusFrom(latest, latestVerified, today);
+  // 白名单下发：不带 id、idPhotoRef、selfieRef、workRightsProofRef、
+  // avatarRef 与各项密文。
   return {
     lang,
     // 提交成功的提示靠 URL 参数（多实例约束，写法同 worker.me.auto-grab）。
@@ -61,6 +90,12 @@ export async function loader({ request }: Route.LoaderArgs) {
     // 旧的通过仍有效，状态显示已通过）。
     rejectReason:
       summary.status === "rejected" ? (latest?.rejectReason ?? null) : null,
+    // 工作权利只下发状态、类型与签证到期日，不带证明 ref。
+    workRights: {
+      status: workRights.status,
+      type: workRights.type,
+      visaExpiresOn: workRights.visaExpiresOn,
+    },
   };
 }
 
@@ -91,6 +126,13 @@ export async function action({ request }: Route.ActionArgs) {
   const photos = getServerPhotoStore();
   const idPhotoRef = await photos.put(parsed.value.idPhoto.data, parsed.value.idPhoto.contentType);
   const selfieRef = await photos.put(parsed.value.selfie.data, parsed.value.selfie.contentType);
+  // 证明文件与证件照同路：免交时 parseIdentityForm 不产出，这里就没有 ref。
+  const workRightsProofRef = parsed.value.workRightsProof === undefined
+    ? undefined
+    : await photos.put(
+        parsed.value.workRightsProof.data,
+        parsed.value.workRightsProof.contentType,
+      );
   const result = await store.submit({
     id: crypto.randomUUID(),
     workerId: user.id,
@@ -99,11 +141,21 @@ export async function action({ request }: Route.ActionArgs) {
     idPhotoRef,
     selfieRef,
     submittedAt: now,
+    workRightsType: parsed.value.workRightsType,
+    ...(parsed.value.passportCountry === undefined
+      ? {}
+      : { passportCountry: parsed.value.passportCountry }),
+    ...(workRightsProofRef === undefined ? {} : { workRightsProofRef }),
   });
   if (!result.ok) {
     // 并发兜底：两次提交同时通过了上面的检查，后到的撞上 pending 唯一
-    // 约束。刚存的两张照片没有记录引用，删掉（删除幂等，失败不影响结论）。
-    await Promise.allSettled([photos.delete(idPhotoRef), photos.delete(selfieRef)]);
+    // 约束。刚存的照片（含证明文件）没有记录引用，删掉（删除幂等，失败
+    // 不影响结论）。
+    await Promise.allSettled([
+      photos.delete(idPhotoRef),
+      photos.delete(selfieRef),
+      ...(workRightsProofRef === undefined ? [] : [photos.delete(workRightsProofRef)]),
+    ]);
     if (result.error === "already-pending") {
       return alreadyPending;
     }
@@ -143,6 +195,7 @@ export default function WorkerIdentityPage() {
     latest,
     rejectReason,
     submitted,
+    workRights,
   } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
@@ -153,6 +206,15 @@ export default function WorkerIdentityPage() {
   const errors: IdentityFormErrors = actionData?.errors ?? {};
   const errorText = (code: IdentityFormErrors[keyof IdentityFormErrors]) =>
     code === undefined ? undefined : t(lang, `identity.form.error.${code}`);
+  // 表单里的联动只在客户端做显示（签发国只在护照件出现、other_visa 禁止
+  // 提交）；服务端照常按同一份 parseIdentityForm 校验，禁用只是引导。
+  const [documentType, setDocumentType] = useState("");
+  const [workRightsType, setWorkRightsType] = useState("");
+  const [passportCountry, setPassportCountry] = useState("");
+  const proofExempt =
+    documentType === "passport" &&
+    (passportCountry === "nz" || passportCountry === "au") &&
+    workRightsType === "citizen";
 
   return (
     <div className="flex flex-col gap-6">
@@ -191,6 +253,48 @@ export default function WorkerIdentityPage() {
               {rejectReason}
             </dd>
           </dl>
+        )}
+      </Card>
+      {/* 工作权利状态（#2753）：五种状态与身份状态同一组色调；已通过的
+          开放工签显示签证到期日，过期提示「已过期，需要重新提交」。 */}
+      <Card>
+        <CardHeader>
+          <CardTitle>{t(lang, "identity.workRights.status.label")}</CardTitle>
+          <span
+            data-testid="work-rights-status"
+            className={`${IDENTITY_STATUS_TONE[workRights.status]} inline-flex items-center rounded-full px-2.5 py-1 text-[13px] font-semibold`}
+          >
+            {t(lang, `identity.workRights.status.${workRights.status}`)}
+          </span>
+        </CardHeader>
+        {(workRights.type !== null || workRights.visaExpiresOn !== null) && (
+          <dl className="mt-3 grid content-start gap-x-6 gap-y-2 text-sm sm:grid-cols-2">
+            {workRights.type !== null && (
+              <div>
+                <dt className="text-[13px] font-medium text-muted-foreground">
+                  {t(lang, "identity.workRights.typeLabel")}
+                </dt>
+                <dd data-testid="work-rights-type">
+                  {t(lang, WORK_RIGHTS_TYPE_KEY[workRights.type])}
+                </dd>
+              </div>
+            )}
+            {workRights.visaExpiresOn !== null && (
+              <div>
+                <dt className="text-[13px] font-medium text-muted-foreground">
+                  {t(lang, "identity.workRights.visaExpiresOn")}
+                </dt>
+                <dd data-testid="work-rights-visa-expires-on" className="mt-0.5 tabular-nums">
+                  {formatDayKey(workRights.visaExpiresOn, lang)}
+                </dd>
+              </div>
+            )}
+          </dl>
+        )}
+        {workRights.status === "expired" && (
+          <p data-testid="work-rights-expired-hint" className="mt-3 text-sm text-destructive">
+            {t(lang, "identity.workRights.expiredHint")}
+          </p>
         )}
       </Card>
       {latest !== null && (
@@ -235,7 +339,17 @@ export default function WorkerIdentityPage() {
                 error={errorText(errors.documentType)}
               >
                 {(control) => (
-                  <Select name="documentType" required {...control}>
+                  <Select
+                    name="documentType"
+                    required
+                    value={documentType}
+                    onChange={(event) => {
+                      setDocumentType(event.target.value);
+                      // 换证件类型时清掉签发国，避免留下别的护照的旧选择。
+                      setPassportCountry("");
+                    }}
+                    {...control}
+                  >
                     <option value="">{t(lang, "identity.form.documentTypePlaceholder")}</option>
                     <option value="nz_driver_licence">
                       {t(lang, IDENTITY_DOCUMENT_TYPE_KEY.nz_driver_licence)}
@@ -251,6 +365,30 @@ export default function WorkerIdentityPage() {
               >
                 {(control) => <Input {...control} type="date" name="expiresOn" required />}
               </Field>
+              {/* 签发国只在证件是护照时出现（服务端对非护照件忽略该字段）。 */}
+              {documentType === "passport" && (
+                <Field
+                  label={t(lang, "identity.workRights.passportCountry")}
+                  error={errorText(errors.passportCountry)}
+                >
+                  {(control) => (
+                    <Select
+                      name="passportCountry"
+                      required
+                      value={passportCountry}
+                      onChange={(event) => setPassportCountry(event.target.value)}
+                      {...control}
+                    >
+                      <option value="">
+                        {t(lang, "identity.workRights.passportCountryPlaceholder")}
+                      </option>
+                      <option value="nz">{t(lang, "identity.workRights.country.nz")}</option>
+                      <option value="au">{t(lang, "identity.workRights.country.au")}</option>
+                      <option value="other">{t(lang, "identity.workRights.country.other")}</option>
+                    </Select>
+                  )}
+                </Field>
+              )}
               <Field
                 label={t(lang, "identity.form.idPhoto")}
                 help={t(lang, "identity.form.idPhotoHelp")}
@@ -282,7 +420,60 @@ export default function WorkerIdentityPage() {
                   />
                 )}
               </Field>
+              <Field
+                label={t(lang, "identity.workRights.proof")}
+                help={t(
+                  lang,
+                  proofExempt
+                    ? "identity.workRights.proofExemptHelp"
+                    : "identity.workRights.proofHelp",
+                )}
+                error={errorText(errors.workRightsProof)}
+              >
+                {(control) => (
+                  <Input
+                    {...control}
+                    type="file"
+                    name="workRightsProof"
+                    accept="image/jpeg,image/png,image/webp,image/heic,image/heif"
+                  />
+                )}
+              </Field>
             </div>
+            {/* 工作权利类型单选（#2753）：fieldset + legend，整行放网格后
+                （写法同 Operator 保修裁定表单）。other_visa 只是引导——
+                提示文案加禁用提交，服务端按同一口径兜底拒绝。 */}
+            <fieldset className="mt-4 flex flex-col gap-2">
+              <legend className="mb-1.5 text-sm font-medium">
+                {t(lang, "identity.workRights.typeLabel")}
+              </legend>
+              {WORK_RIGHTS_OPTIONS.map((value) => (
+                <label
+                  key={value}
+                  className="flex min-h-11 items-center gap-2 rounded-control border border-input bg-card px-3 text-sm text-foreground"
+                >
+                  <input
+                    type="radio"
+                    name="workRightsType"
+                    value={value}
+                    checked={workRightsType === value}
+                    onChange={() => setWorkRightsType(value)}
+                    required
+                    disabled={submitting}
+                    className="size-4 accent-primary"
+                  />
+                  <span>{t(lang, WORK_RIGHTS_OPTION_KEY[value])}</span>
+                </label>
+              ))}
+              {errors.workRightsType !== undefined && (
+                <p className="text-sm text-destructive">{errorText(errors.workRightsType)}</p>
+              )}
+            </fieldset>
+            {workRightsType === "other_visa" && (
+              <p data-testid="work-rights-unsupported" className="mt-2 text-sm text-muted-foreground">
+                {t(lang, "identity.workRights.otherUnsupported")}
+              </p>
+            )}
             {/* 表单级错误（已有 pending）：不属于单个字段。 */}
             {errors.form !== undefined && (
               <p role="alert" className="mt-4 text-sm text-destructive">
@@ -292,6 +483,7 @@ export default function WorkerIdentityPage() {
             <div className="mt-4">
               <Button
                 type="submit"
+                disabled={workRightsType === "other_visa"}
                 loading={submitting}
                 loadingLabel={t(lang, "identity.form.submitting")}
               >

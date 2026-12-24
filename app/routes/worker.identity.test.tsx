@@ -12,13 +12,19 @@ import { createElement, type ComponentType } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 
-import type { InMemoryIdentityVerificationStore } from "../core/identity-verification";
+import type {
+  InMemoryIdentityVerificationStore,
+  PassportCountry,
+  WorkRightsType,
+} from "../core/identity-verification";
 import { InMemoryPhotoStore } from "../core/fakes/photo-store";
 import { MAX_PHOTO_BYTES } from "../worker/evidence-form";
 import {
   ID_NUMBER_ENC,
   LEGAL_NAME_ENC,
+  VISA_NUMBER_ENC,
 } from "../core/identity-verification-contract";
+import { formatDayKey } from "../i18n/datetime";
 import type { Lang } from "../i18n";
 import type { Route } from "./+types/worker.identity";
 import {
@@ -84,11 +90,16 @@ function newRef(): string {
   return `3fa85f64-5717-4562-b3fc-${refCounter.toString().padStart(12, "0")}`;
 }
 
-/** 提交一条 pending 记录，返回 id 与两个 ref。 */
+/** 提交一条 pending 记录，返回 id 与两个 ref；带工作权利时一并种下（#2753）。 */
 async function submit(
   store: InMemoryIdentityVerificationStore,
   expiresOn = VALID_UNTIL,
   workerId = "worker-1",
+  workRights: {
+    type?: WorkRightsType;
+    passportCountry?: PassportCountry;
+    proofRef?: string;
+  } = {},
 ) {
   const id = `iv-${newRef()}`;
   const idPhotoRef = newRef();
@@ -101,18 +112,35 @@ async function submit(
     idPhotoRef,
     selfieRef,
     submittedAt: AT,
+    ...(workRights.type === undefined ? {} : { workRightsType: workRights.type }),
+    ...(workRights.passportCountry === undefined
+      ? {}
+      : { passportCountry: workRights.passportCountry }),
+    ...(workRights.proofRef === undefined ? {} : { workRightsProofRef: workRights.proofRef }),
   });
   expect(result.ok).toBe(true);
   return { id, refs: [idPhotoRef, selfieRef] };
 }
 
-async function approve(store: InMemoryIdentityVerificationStore, id: string) {
+/**
+ * 审核通过：开放工签要传 visaExpiresOn（visaNumberEnc 用形状合法的假密文，
+ * #2753），公民 / 居民不传（与 identity-review 的实际操作一致，不走它）。
+ */
+async function approve(
+  store: InMemoryIdentityVerificationStore,
+  id: string,
+  workRights: { type?: WorkRightsType; visaExpiresOn?: string } = {},
+) {
   const result = await store.review(id, {
     verified: true,
     reviewerId: "operator-1",
     at: AT,
     legalNameEnc: LEGAL_NAME_ENC,
     idNumberEnc: ID_NUMBER_ENC,
+    ...(workRights.type === undefined ? {} : { workRightsType: workRights.type }),
+    ...(workRights.visaExpiresOn === undefined
+      ? {}
+      : { visaExpiresOn: workRights.visaExpiresOn, visaNumberEnc: VISA_NUMBER_ENC }),
   });
   expect(result.ok).toBe(true);
 }
@@ -301,10 +329,13 @@ describe.each(SCENARIOS)("/worker/identity：$name", (scenario) => {
       "idPhotoRef",
       "selfieRef",
       "avatarRef",
+      "workRightsProofRef",
       "legalNameEnc",
       "idNumberEnc",
+      "visaNumberEnc",
       LEGAL_NAME_ENC,
       ID_NUMBER_ENC,
+      VISA_NUMBER_ENC,
       "iv-",
     ]) {
       expect(json).not.toContain(forbidden);
@@ -380,6 +411,140 @@ describe("/worker/identity：驳回理由与他人记录", () => {
   });
 });
 
+// 工作权利状态区块（#2753，ADR 0023）：五种状态各有徽章；已通过的开放
+// 工签显示签证到期日；过期显示「已过期，需要重新提交」并可以重新提交
+// （表单渲染）；存量记录（已通过但工作权利列为空）显示「未提交」。开放
+// 工签的通过直接调 InMemory Store 的 review（传 visaExpiresOn 与形状合法
+// 的 visaNumberEnc），不走 identity-review.ts。
+describe("/worker/identity：工作权利状态", () => {
+  it("已通过的开放工签：状态「已通过」，显示类型与签证到期日；loader 不带证明 ref", async () => {
+    const { loader, Page, commitLogin, store } = await loadPage();
+    const proof = newRef();
+    const first = await submit(store, VALID_UNTIL, "worker-1", {
+      type: "open_work_visa",
+      proofRef: proof,
+    });
+    await approve(store, first.id, { type: "open_work_visa", visaExpiresOn: "2099-06-30" });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const data = await loader(loaderArgs(cookie));
+
+    expect(data.workRights).toEqual({
+      status: "verified",
+      type: "open_work_visa",
+      visaExpiresOn: "2099-06-30",
+    });
+    expect(JSON.stringify(data)).not.toContain(proof);
+    const html = renderPage(Page, data);
+    expect(textsOf(html, "work-rights-status")).toEqual(["Verified"]);
+    expect(textsOf(html, "work-rights-type")).toEqual([
+      "Open work visa that allows self-employment",
+    ]);
+    expect(textsOf(html, "work-rights-visa-expires-on")).toEqual([
+      formatDayKey("2099-06-30", "en"),
+    ]);
+  });
+
+  it("开放工签到期日早于今天：状态「已过期」、显示提示与到期日，表单可用（可重新提交）", async () => {
+    const { loader, Page, commitLogin, store } = await loadPage();
+    const first = await submit(store, VALID_UNTIL, "worker-1", { type: "open_work_visa" });
+    await approve(store, first.id, { type: "open_work_visa", visaExpiresOn: EXPIRED_ON });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const data = await loader(loaderArgs(cookie));
+
+    expect(data.workRights.status).toBe("expired");
+    expect(data.canSubmit).toBe(true);
+    const html = renderPage(Page, data);
+    expect(textsOf(html, "work-rights-status")).toEqual(["Expired"]);
+    expect(textsOf(html, "work-rights-expired-hint")).toEqual([
+      "Expired. Submit again to keep working.",
+    ]);
+    expect(textsOf(html, "work-rights-visa-expires-on")).toEqual([
+      formatDayKey(EXPIRED_ON, "en"),
+    ]);
+    expect(html.match(/<form/g)).toHaveLength(1);
+  });
+
+  it.each([
+    ["en", "Verified", "Open work visa that allows self-employment", "Visa expires on"],
+    ["zh-CN", "已通过", "允许自雇的开放工作签证", "签证有效期至"],
+  ] as const)("%s：开放工签通过的徽章、类型与到期日字段文案", async (lang, badge, typeText, visaLabel) => {
+    const { loader, Page, commitLogin, store } = await loadPage();
+    const first = await submit(store, VALID_UNTIL, "worker-1", { type: "open_work_visa" });
+    await approve(store, first.id, { type: "open_work_visa", visaExpiresOn: "2099-06-30" });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const data = await loader(loaderArgs(cookie));
+
+    const html = renderPage(Page, { ...data, lang: lang as Lang });
+
+    expect(textsOf(html, "work-rights-status")).toEqual([badge]);
+    expect(textsOf(html, "work-rights-type")).toEqual([typeText]);
+    expect(textsOf(html, "work-rights-visa-expires-on")).toEqual([
+      formatDayKey("2099-06-30", lang),
+    ]);
+    expect(html).toMatch(new RegExp(`>${visaLabel}<`));
+  });
+
+  it("存量记录：已通过但工作权利为空 → 状态「未提交」，可以重新提交", async () => {
+    const { loader, Page, commitLogin, store } = await loadPage();
+    const first = await submit(store);
+    await approve(store, first.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const data = await loader(loaderArgs(cookie));
+
+    expect(data.workRights).toEqual({ status: "none", type: null, visaExpiresOn: null });
+    expect(data.canSubmit).toBe(true);
+    const html = renderPage(Page, data);
+    expect(textsOf(html, "work-rights-status")).toEqual(["Not submitted"]);
+    expect(html.match(/<form/g)).toHaveLength(1);
+  });
+
+  it("提交带类型待审核：工作权利徽章「待审核」（身份状态同为待审核）", async () => {
+    const { loader, Page, commitLogin, store } = await loadPage();
+    await submit(store, VALID_UNTIL, "worker-1", { type: "citizen" });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const data = await loader(loaderArgs(cookie));
+
+    expect(data.status).toBe("pending");
+    expect(data.workRights).toEqual({ status: "pending", type: "citizen", visaExpiresOn: null });
+    const html = renderPage(Page, data);
+    expect(textsOf(html, "work-rights-status")).toEqual(["Under review"]);
+    expect(textsOf(html, "identity-status")).toEqual(["Under review"]);
+  });
+
+  it("提交带类型被驳回：工作权利徽章「已驳回」", async () => {
+    const { loader, Page, commitLogin, store } = await loadPage();
+    const first = await submit(store, VALID_UNTIL, "worker-1", { type: "citizen" });
+    await reject(store, first.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const data = await loader(loaderArgs(cookie));
+
+    expect(data.workRights.status).toBe("rejected");
+    const html = renderPage(Page, data);
+    expect(textsOf(html, "work-rights-status")).toEqual(["Rejected"]);
+    expect(textsOf(html, "identity-status")).toEqual(["Rejected"]);
+  });
+
+  it("中文界面：徽章、类型、到期日字段与过期提示都是中文", async () => {
+    const { loader, Page, commitLogin, store } = await loadPage();
+    const first = await submit(store, VALID_UNTIL, "worker-1", { type: "open_work_visa" });
+    await approve(store, first.id, { type: "open_work_visa", visaExpiresOn: EXPIRED_ON });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const data = await loader(loaderArgs(cookie));
+
+    const html = renderPage(Page, { ...data, lang: "zh-CN" as Lang });
+
+    expect(textsOf(html, "work-rights-status")).toEqual(["已过期"]);
+    expect(textsOf(html, "work-rights-type")).toEqual(["允许自雇的开放工作签证"]);
+    expect(textsOf(html, "work-rights-expired-hint")).toEqual(["已过期，需要重新提交。"]);
+    expect(textsOf(html, "work-rights-visa-expires-on")).toEqual([formatDayKey(EXPIRED_ON, "zh-CN")]);
+  });
+});
+
 /** action 的 args：multipart POST 到本页，Origin 默认同站。 */
 function actionArgs(fd: FormData, headers: Record<string, string> = {}): Route.ActionArgs {
   return {
@@ -402,6 +567,8 @@ function submitForm(overrides: Record<string, FormDataEntryValue | null> = {}): 
   const fields: Record<string, FormDataEntryValue | null> = {
     documentType: "nz_driver_licence",
     expiresOn: VALID_UNTIL,
+    workRightsType: "citizen",
+    workRightsProof: image(2, "image/jpeg", "proof.jpg"),
     idPhoto: image(3, "image/jpeg", "licence.jpg"),
     selfie: image(2, "image/png", "me.png"),
     ...overrides,
@@ -416,7 +583,7 @@ function submitForm(overrides: Record<string, FormDataEntryValue | null> = {}): 
 type ActionResult = { data: unknown; init: ResponseInit | null };
 
 describe("/worker/identity action：提交", () => {
-  it("合法提交：写一条 pending（类型与有效期对）、存两张照片、302 回本页（?submitted=1），返回不含 ref", async () => {
+  it("合法提交：写一条 pending（类型与有效期、工作权利类型对）、存三张照片、302 回本页（?submitted=1），返回不含 ref", async () => {
     const { action, commitLogin, store } = await loadPage();
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
@@ -432,15 +599,37 @@ describe("/worker/identity action：提交", () => {
       status: "pending",
       documentType: "nz_driver_licence",
       expiresOn: VALID_UNTIL,
+      workRightsType: "citizen",
     });
     const puts = photoState.store!.puts;
-    expect(puts).toHaveLength(2);
-    expect(puts.map((put) => put.contentType)).toEqual(["image/jpeg", "image/png"]);
-    expect([latest!.idPhotoRef, latest!.selfieRef]).toEqual(puts.map((put) => put.ref));
+    expect(puts).toHaveLength(3);
+    expect(puts.map((put) => put.contentType)).toEqual(["image/jpeg", "image/png", "image/jpeg"]);
+    expect([latest!.idPhotoRef, latest!.selfieRef, latest!.workRightsProofRef]).toEqual(
+      puts.map((put) => put.ref),
+    );
     const body = `${await (result as Response).text()}${JSON.stringify([...(result as Response).headers])}`;
     for (const put of puts) {
       expect(body).not.toContain(put.ref);
     }
+  });
+
+  it("护照提交：Store 里有签发国与证明 ref（第三个 put）", async () => {
+    const { action, commitLogin, store } = await loadPage();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    await action(
+      actionArgs(
+        submitForm({ documentType: "passport", passportCountry: "other", workRightsType: "resident_visa" }),
+        { Cookie: cookie },
+      ),
+    );
+    const passportRecord = await store.latestFor("worker-1");
+    expect(passportRecord).toMatchObject({
+      documentType: "passport",
+      passportCountry: "other",
+      workRightsType: "resident_visa",
+    });
+    expect(passportRecord!.workRightsProofRef).toBe(photoState.store!.puts[2]!.ref);
   });
 
   it("提交后 loader 状态「待审核」、表单不再渲染", async () => {
@@ -465,7 +654,9 @@ describe("/worker/identity action：提交", () => {
     await approve(store, first.id);
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
-    const result = await action(actionArgs(submitForm({ documentType: "passport" }), { Cookie: cookie }));
+    const result = await action(
+      actionArgs(submitForm({ documentType: "passport", passportCountry: "nz" }), { Cookie: cookie }),
+    );
 
     expect((result as Response).status).toBe(302);
     expect((result as Response).headers.get("Location")).toBe(
@@ -497,7 +688,7 @@ describe("/worker/identity action：提交", () => {
     expect(photoState.store!.puts).toHaveLength(0);
   });
 
-  it("并发兜底：查完 pending 后 submit 撞上 already-pending，400 alreadyPending，刚存的照片删掉", async () => {
+  it("并发兜底：查完 pending 后 submit 撞上 already-pending，400 alreadyPending，刚存的照片（含证明）删掉", async () => {
     const { action, commitLogin, store } = await loadPage();
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
     vi.spyOn(store, "submit").mockResolvedValueOnce({ ok: false, error: "already-pending" });
@@ -510,7 +701,7 @@ describe("/worker/identity action：提交", () => {
     for (const put of photoState.store!.puts) {
       expect(await photoState.store!.get(put.ref)).toBeUndefined();
     }
-    expect(photoState.store!.puts).toHaveLength(2);
+    expect(photoState.store!.puts).toHaveLength(3);
   });
 
   it.each([
@@ -521,6 +712,29 @@ describe("/worker/identity action：提交", () => {
     ["证件类型不在白名单", { documentType: "national_id" }, { documentType: "documentTypeInvalid" }],
     ["有效期格式不合法", { expiresOn: "31/12/2099" }, { expiresOn: "expiresOnInvalid" }],
     ["有效期是过去", { expiresOn: EXPIRED_ON }, { expiresOn: "expiresOnInvalid" }],
+    ["缺工作权利类型", { workRightsType: null }, { workRightsType: "workRightsTypeInvalid" }],
+    ["工作权利类型是恶意输入", { workRightsType: "citizen\u0000" }, { workRightsType: "workRightsTypeInvalid" }],
+    ["选其他签证", { workRightsType: "other_visa" }, { workRightsType: "workRightsTypeUnsupported" }],
+    [
+      "驾照缺工作权利证明",
+      { workRightsProof: null },
+      { workRightsProof: "workRightsProofMissing" },
+    ],
+    [
+      "新西兰护照加居民签证缺证明",
+      { documentType: "passport", passportCountry: "nz", workRightsType: "resident_visa", workRightsProof: null },
+      { workRightsProof: "workRightsProofMissing" },
+    ],
+    [
+      "护照缺签发国",
+      { documentType: "passport", passportCountry: null, workRightsProof: image(2) },
+      { passportCountry: "passportCountryInvalid" },
+    ],
+    [
+      "签发国是恶意输入",
+      { documentType: "passport", passportCountry: "//nz", workRightsProof: image(2) },
+      { passportCountry: "passportCountryInvalid" },
+    ],
   ] as const)("%s：400 对应错误码，不写记录、不存照片", async (_label, overrides, errors) => {
     const { action, commitLogin, store } = await loadPage();
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
@@ -580,7 +794,9 @@ describe("/worker/identity 组件：表单显示与错误提示", () => {
 
     expect(data.canSubmit).toBe(shown);
     expect((html.match(/<form/g) ?? []).length).toBe(shown ? 1 : 0);
-    expect((html.match(/<input [^>]*type="file"/g) ?? []).length).toBe(shown ? 2 : 0);
+    // 证件照、自拍与工作权利证明三个文件控件（#2753）。
+    expect((html.match(/<input [^>]*type="file"/g) ?? []).length).toBe(shown ? 3 : 0);
+    expect((html.match(/<input [^>]*type="radio"/g) ?? []).length).toBe(shown ? 4 : 0);
   });
 
   const formPage = {
@@ -590,6 +806,7 @@ describe("/worker/identity 组件：表单显示与错误提示", () => {
     canSubmit: true,
     latest: null,
     rejectReason: null,
+    workRights: { status: "none", type: null, visaExpiresOn: null },
   };
 
   /** 表单级 role=alert 段落的文本（字段错误不走 role=alert）。 */
@@ -645,6 +862,7 @@ describe("/worker/identity 组件：提交成功提示", () => {
     latest: null,
     rejectReason: null,
     submitted: true,
+    workRights: { status: "none", type: null, visaExpiresOn: null },
   };
 
   it.each([
