@@ -234,7 +234,10 @@ test.describe.serial("Operator 标记与取消「调查中，暂停删除」", (
       const page = await context.newPage();
       await page.goto("/worker/identity");
       await switchLang(page, "en", "/worker/identity");
-      await page.getByLabel("Document type").selectOption("nz_driver_licence");
+      // #2753：工作权利必选。新西兰护照加公民免交证明，最省一步。
+      await page.getByLabel("Document type").selectOption("passport");
+      await page.getByLabel("Passport issuing country").selectOption("nz");
+      await page.getByLabel("Citizen of New Zealand or Australia").check();
       await page.getByLabel("ID expiry date").fill(EXPIRES_ON);
       await page.locator('input[name="idPhoto"]').setInputFiles(ID_PHOTO);
       await page.locator('input[name="selfie"]').setInputFiles(SELFIE);
