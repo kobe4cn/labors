@@ -66,6 +66,7 @@ import {
   warrantyClaims,
 } from "./support/db";
 import { cardOf, cell, rowsOf } from "./support/detail-rows";
+import { zoomUntil } from "./support/job-map";
 import {
   stubRefundRequests,
   stubRequests,
@@ -7297,6 +7298,11 @@ test.describe.serial("主链路", () => {
         name: "Grey Lynn, Auckland 有 2 张单：运输搬运",
         exact: true,
       });
+      // 聚合点按 44px 屏幕距离合并（#2737）：默认 20 km（z9）下 Grey Lynn
+      // 与 Mount Wellington 相距约 43px，主链路前面留下的 Mount Wellington
+      // 开放单会把 Grey Lynn 并进合并点、单 suburb 标注不存在；先放大到
+      // 分开（z10 约 86px）再断言。
+      await zoomUntil(frame, async () => (await cluster.count()) === 1);
       await expect(cluster).toHaveText("2");
       const markerGroup = await cluster.evaluate(
         (el) =>
