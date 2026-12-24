@@ -5087,9 +5087,16 @@ describe("/requester/jobs/:jobId 渲染：No-show 误判成立（#2734）", () =
     expect(badgeText(pageBadges[0]!)).toBe(
       "No-show overturned (appeal upheld)",
     );
+    // 图标换成 CheckCircle（#2770）：色调与 withdrawn 同为 neutral
+    // （bg-muted），只有图标能证明改动——徽章里要有勾的 path 与
+    // CheckCircle 独有的圆，且没有 XCircle 的叉。
+    expect(pageBadges[0]!).toContain('d="m9 12 2 2 4-4"');
+    expect(pageBadges[0]!).toContain('cx="12" cy="12" r="10"');
+    expect(pageBadges[0]!).not.toContain('d="m15 9-6 6M9 9l6 6"');
 
-    // 卡片恰好一张：标记、裁定时间一行、时间线两个节点都按元素断言。
-    const card = noShowCard(html, "Worker marked as No-show");
+    // 卡片恰好一张：标题换成「已撤销」口气（#2770），标记、裁定时间
+    // 一行、时间线两个节点都按元素断言。
+    const card = noShowCard(html, "No-show overturned");
     expect(textsOf(card, "p")).toContain("No-show overturned (appeal upheld)");
     expect(dlRows(card)).toEqual([
       ["Overturned at", "13 Jan 2027, 11:00 am"],
@@ -5132,8 +5139,12 @@ describe("/requester/jobs/:jobId 渲染：No-show 误判成立（#2734）", () =
     const pageBadges = badges(html);
     expect(pageBadges).toHaveLength(1);
     expect(badgeText(pageBadges[0]!)).toBe("No-show 已撤销（申诉成立）");
+    // 图标同 en：CheckCircle 的勾，不是 XCircle 的叉（#2770）。
+    expect(pageBadges[0]!).toContain('d="m9 12 2 2 4-4"');
+    expect(pageBadges[0]!).toContain('cx="12" cy="12" r="10"');
+    expect(pageBadges[0]!).not.toContain('d="m15 9-6 6M9 9l6 6"');
 
-    const card = noShowCard(html, "工人已被判定 No-show（未到场）");
+    const card = noShowCard(html, "No-show 判定已撤销");
     expect(textsOf(card, "p")).toContain("No-show 已撤销（申诉成立）");
     expect(dlRows(card)).toEqual([["撤销时间", "13 Jan 2027, 11:00 am"]]);
     expect(textsOf(card, "p")).toContain("申诉成立");
@@ -5157,8 +5168,14 @@ describe("/requester/jobs/:jobId 渲染：No-show 误判成立（#2734）", () =
     const enBadges = badges(en);
     expect(enBadges).toHaveLength(1);
     expect(badgeText(enBadges[0]!)).toBe("Cancelled");
-    // 撤销卡照常：标记、裁定时间与时间线都在。
+    // 状态签图标照旧是 XCircle 的叉，不是 CheckCircle（#2770 只改
+    // grabbed 的分支）。
+    expect(enBadges[0]!).toContain('d="m15 9-6 6M9 9l6 6"');
+    expect(enBadges[0]!).not.toContain('d="m9 12 2 2 4-4"');
+    // 撤销卡照常：标题照旧（#2770 的新标题不出现），标记、裁定时间与
+    // 时间线都在。
     const enCard = noShowCard(en, "Worker marked as No-show");
+    expect(headingTagsByName(en, 2, "No-show overturned")).toHaveLength(0);
     expect(textsOf(enCard, "p")).toContain("No-show overturned (appeal upheld)");
     expect(dlRows(enCard)).toEqual([
       ["Overturned at", "13 Jan 2027, 11:00 am"],
@@ -5172,7 +5189,36 @@ describe("/requester/jobs/:jobId 渲染：No-show 误判成立（#2734）", () =
     const zhBadges = badges(zh);
     expect(zhBadges).toHaveLength(1);
     expect(badgeText(zhBadges[0]!)).toBe("已取消");
+    expect(zhBadges[0]!).not.toContain('d="m9 12 2 2 4-4"');
     const zhCard = noShowCard(zh, "工人已被判定 No-show（未到场）");
+    expect(headingTagsByName(zh, 2, "No-show 判定已撤销")).toHaveLength(0);
+    expect(textsOf(zhCard, "p")).toContain("No-show 已撤销（申诉成立）");
+  });
+
+  it("误判成立、重新放出成 open：标题与状态签照旧，撤销卡仍在", () => {
+    const reopened: DetailData = {
+      ...OVERTURNED_GRABBED,
+      status: "open" as BadgeStatus,
+      cancelNoShow: false,
+    };
+
+    const en = renderDetail(reopened);
+    expect(en).toContain("Garden tidy-up");
+    const enBadges = badges(en);
+    expect(enBadges).toHaveLength(1);
+    expect(badgeText(enBadges[0]!)).toBe("Waiting for a worker");
+    expect(enBadges[0]!).not.toContain('d="m9 12 2 2 4-4"');
+    const enCard = noShowCard(en, "Worker marked as No-show");
+    expect(headingTagsByName(en, 2, "No-show overturned")).toHaveLength(0);
+    expect(textsOf(enCard, "p")).toContain("No-show overturned (appeal upheld)");
+
+    const zh = renderDetail(reopened, "zh-CN");
+    const zhBadges = badges(zh);
+    expect(zhBadges).toHaveLength(1);
+    expect(badgeText(zhBadges[0]!)).toBe("等待接单");
+    expect(zhBadges[0]!).not.toContain('d="m9 12 2 2 4-4"');
+    const zhCard = noShowCard(zh, "工人已被判定 No-show（未到场）");
+    expect(headingTagsByName(zh, 2, "No-show 判定已撤销")).toHaveLength(0);
     expect(textsOf(zhCard, "p")).toContain("No-show 已撤销（申诉成立）");
   });
 
@@ -5195,8 +5241,12 @@ describe("/requester/jobs/:jobId 渲染：No-show 误判成立（#2734）", () =
     const enBadges = badges(en);
     expect(enBadges).toHaveLength(1);
     expect(badgeText(enBadges[0]!)).toBe("No-show");
+    // 图标照旧是 XCircle 的叉（#2770 只改误判成立的分支）。
+    expect(enBadges[0]!).toContain('d="m15 9-6 6M9 9l6 6"');
+    expect(enBadges[0]!).not.toContain('d="m9 12 2 2 4-4"');
     // 完整卡照旧（否定断言之前先断言卡片存在且唯一，#1101）。
     const enCard = noShowCard(en, "Worker marked as No-show");
+    expect(headingTagsByName(en, 2, "No-show overturned")).toHaveLength(0);
     expect(dlRows(enCard)).toEqual([
       ["Marked at", "12 Jan 2027, 9:30 am"],
       ["Auto-cancel deadline", "12 Jan 2027, 10:00 am"],
@@ -5212,7 +5262,9 @@ describe("/requester/jobs/:jobId 渲染：No-show 误判成立（#2734）", () =
     const zhBadges = badges(zh);
     expect(zhBadges).toHaveLength(1);
     expect(badgeText(zhBadges[0]!)).toBe("No-show（未到场）");
+    expect(zhBadges[0]!).not.toContain('d="m9 12 2 2 4-4"');
     const zhCard = noShowCard(zh, "工人已被判定 No-show（未到场）");
+    expect(headingTagsByName(zh, 2, "No-show 判定已撤销")).toHaveLength(0);
     expect(textsOf(zhCard, "p")).not.toContain("申诉成立");
     expect(textsOf(zh, "p")).not.toContain("等待运营裁决");
   });

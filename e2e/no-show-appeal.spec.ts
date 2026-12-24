@@ -9,19 +9,65 @@
 // 结尾 Operator 在 Dispute 详情页用两个 No-show 裁定选项之一把申诉裁定掉
 //（#2694；verdict 有值后队列不再列出未裁定的申诉，#2620），不污染后续
 // 用例的队列。
-import { expect, test, type Page } from "@playwright/test";
+import {
+  expect,
+  test,
+  type Locator,
+  type Page,
+  type TestInfo,
+} from "@playwright/test";
 
 import { noShowRule } from "../app/core/no-show-rule";
 import { FakeNotifier } from "../app/core/fakes";
 import { PostgresDisputeStore } from "../app/db/postgres-dispute-store";
 import { advanceRefunds, disputes, marketplace, pool, repo } from "./support/db";
 import { grab, publishE2eJob } from "./support/flow";
+import { pngSize } from "./support/job-map";
 import { login } from "./support/login";
 import { switchLang } from "./support/lang";
 
 const WORKER_PHONE = "+64210002621";
 const OPERATOR_PHONE = "+64210002622";
 const JOB_TITLE = "E2E no-show appeal job";
+
+/** 状态签图标的 svg path：勾是 CheckCircle，叉是 XCircle（#2770）。 */
+const CHECK_PATH = 'path[d="m9 12 2 2 4-4"]';
+const CROSS_PATH = 'path[d="m15 9-6 6M9 9l6 6"]';
+
+/** #2770 验收的两台手机与两种界面语言（写法同 no-show-reopen-detail）。 */
+type Viewport = { width: number; height: number };
+const DEVICES = [
+  { key: "iphone15", viewport: { width: 393, height: 852 } },
+  { key: "pixel8", viewport: { width: 412, height: 915 } },
+] as const;
+const LANGS = ["en", "zh-CN"] as const;
+
+/** 手机视口截图（写法同 no-show-reopen-detail 的 takeShot）：按机型、
+ *  语言、状态命名存进 test-results 并挂成附件，断言尺寸就是机型视口。
+ *  focus 是 No-show 卡标题：小屏上它与顶部状态签（alsoVisible）能同时
+ *  入镜；再深的卡内容滚进来就会把状态签挤出视口，只能二选一。 */
+async function takeShot(
+  testInfo: TestInfo,
+  name: string,
+  page: Page,
+  viewport: Viewport,
+  focus: Locator,
+  alsoVisible: Locator[],
+): Promise<void> {
+  const file = testInfo.outputPath(name);
+  await focus.scrollIntoViewIfNeeded();
+  for (const locator of [focus, ...alsoVisible]) {
+    await expect(locator).toBeInViewport();
+  }
+  await page.screenshot({ path: file });
+  const size = await pngSize(file);
+  expect(size.width, name).toBe(viewport.width);
+  expect(size.height, name).toBe(viewport.height);
+  await testInfo.attach(name.replace(/\.png$/, ""), {
+    path: file,
+    contentType: "image/png",
+  });
+}
 
 /** 详情页 h1 里的状态徽章（StatusBadge，写法同 resolved-dispute-badge-scenario）。 */
 function statusBadge(page: Page) {
@@ -719,16 +765,23 @@ test("Operator Job 详情 No-show 区块：误判成立显示撤销标记与「�
   ).toHaveCount(0);
 });
 
-// Requester 详情页撤销卡（#2734 票面 Browser check）：Job 仍是 grabbed
-// 时误判成立，状态签与卡片标记都换成撤销文案（中英各一），卡片只有裁定
-// 时间一行与时间线（No-show → 申诉成立），没有「取消并全额退款」/「重新
-// 放出」按钮和自动取消时限；裁定维持那单状态签仍是「No-show（未到场）」、
+// Requester 详情页撤销卡（#2734 票面 Browser check，#2770 打磨）：Job 仍是
+// grabbed 时误判成立，No-show 卡标题换成「已撤销」口气（zh「No-show 判定
+// 已撤销」/ en「No-show overturned」），状态签与卡片标记都是撤销文案（中英
+// 各一）且状态签图标是 CheckCircle 的勾（不再是 withdrawn 的灰叉），卡片
+// 只有裁定时间一行与时间线（No-show → 申诉成立），没有「取消并全额退款」/
+// 「重新放出」按钮和自动取消时限；裁定维持那单标题与状态签照旧（标题仍是
+// 「工人已被判定 No-show（未到场）」、状态签仍是「No-show（未到场）」）、
 // 没有「申诉成立」节点。两种裁定都不出现普通 Dispute 的「等待运营裁决」。
+// 截图（#2770 验收）：误判成立与裁定维持各一，iPhone 15 / Pixel 8 ×
+// en / zh-CN 共 8 张（写法同 no-show-reopen-detail 的 takeShot，
+// storageState 换视口），挂成附件供 PR 的 Browser check 引用。
 // 账号全部现建（号段 +6421002734x；发码 60 秒限频按账号算，Requester
 // 只登录一次、两单都发在它名下）。
-test("Requester 详情：Job 仍 grabbed 时误判成立显示撤销状态签、撤销卡与「申诉成立」节点，裁定维持照旧（#2734）", async ({
+test("Requester 详情：Job 仍 grabbed 时误判成立显示撤销标题、撤销状态签、撤销卡与「申诉成立」节点，裁定维持照旧（#2734 #2770）", async ({
   page,
-}) => {
+  browser,
+}, testInfo) => {
   const requesterPhone = "+64210027341";
   const requester = await repo.createUser({
     phone: requesterPhone,
@@ -787,15 +840,19 @@ test("Requester 详情：Job 仍 grabbed 时误判成立显示撤销状态签、
   const cardTimeline = (heading: string) =>
     card(heading).getByRole("listitem").locator("p:first-of-type");
 
-  // 1. 误判成立（en）：状态签与卡片标记都是撤销文案，卡片有裁定时间一行
-  //    与 No-show → Appeal upheld 时间线，没有按钮、没有自动取消时限。
+  // 1. 误判成立（en）：卡标题换成「已撤销」口气（#2770），状态签与卡片
+  //    标记都是撤销文案且状态签图标是勾，卡片有裁定时间一行与
+  //    No-show → Appeal upheld 时间线，没有按钮、没有自动取消时限。
   const overturnedPath = `/requester/jobs/${overturnedJob.id}`;
   await login(page, requesterPhone, overturnedPath);
-  const enHeading = "Worker marked as No-show";
+  const enHeading = "No-show overturned";
   await expect(card(enHeading)).toHaveCount(1);
   await expect(statusBadge(page)).toHaveText(
     "No-show overturned (appeal upheld)",
   );
+  // 状态签图标是 CheckCircle 的勾，不是 withdrawn 的灰叉（#2770）。
+  await expect(statusBadge(page).locator(CHECK_PATH)).toHaveCount(1);
+  await expect(statusBadge(page).locator(CROSS_PATH)).toHaveCount(0);
   await expect(
     card(enHeading).getByText("No-show overturned (appeal upheld)", {
       exact: true,
@@ -814,33 +871,108 @@ test("Requester 详情：Job 仍 grabbed 时误判成立显示撤销状态签、
     page.getByText("Waiting for the Operator's decision", { exact: true }),
   ).toHaveCount(0);
 
-  // 2. 切 zh-CN：状态签、卡片标记与时间线节点换成中文；没有取消并全额退款
-  //    / 重新放出按钮、没有自动取消时限、没有「等待运营裁决」。
+  // 2. 切 zh-CN：卡标题换成「No-show 判定已撤销」（#2770），状态签、卡片
+  //    标记与时间线节点换成中文且状态签图标是勾；没有取消并全额退款 /
+  //    重新放出按钮、没有自动取消时限、没有「等待运营裁决」。
   await switchLang(page, "zh-CN", overturnedPath);
-  const zhHeading = "工人已被判定 No-show（未到场）";
-  await expect(card(zhHeading)).toHaveCount(1);
+  const zhOverturnedHeading = "No-show 判定已撤销";
+  await expect(card(zhOverturnedHeading)).toHaveCount(1);
   await expect(statusBadge(page)).toHaveText("No-show 已撤销（申诉成立）");
+  await expect(statusBadge(page).locator(CHECK_PATH)).toHaveCount(1);
+  await expect(statusBadge(page).locator(CROSS_PATH)).toHaveCount(0);
   await expect(
-    card(zhHeading).getByText("No-show 已撤销（申诉成立）", { exact: true }),
+    card(zhOverturnedHeading).getByText("No-show 已撤销（申诉成立）", {
+      exact: true,
+    }),
   ).toBeVisible();
-  await expect(card(zhHeading).getByText("撤销时间", { exact: true })).toBeVisible();
-  await expect(cardTimeline(zhHeading)).toHaveText(["No-show", "申诉成立"]);
-  await expect(card(zhHeading).getByRole("button")).toHaveCount(0);
+  await expect(
+    card(zhOverturnedHeading).getByText("撤销时间", { exact: true }),
+  ).toBeVisible();
+  await expect(cardTimeline(zhOverturnedHeading)).toHaveText([
+    "No-show",
+    "申诉成立",
+  ]);
+  await expect(card(zhOverturnedHeading).getByRole("button")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "取消并全额退款" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "重新放出" })).toHaveCount(0);
   await expect(page.getByText("自动取消时限", { exact: true })).toHaveCount(0);
   await expect(page.getByText("等待运营裁决", { exact: true })).toHaveCount(0);
 
-  // 3. 裁定维持（zh-CN）：状态签仍是 No-show，完整卡照旧（有取消并全额退款
-  //    按钮），没有「申诉成立」节点，也没有「等待运营裁决」。
-  await page.goto(`/requester/jobs/${upheldJob.id}`);
+  // 3. 裁定维持（zh-CN）：标题与状态签照旧（#2770 的反例），完整卡照旧
+  //    （有取消并全额退款按钮），状态签图标仍是叉，没有「申诉成立」节点，
+  //    也没有「等待运营裁决」。
+  const upheldPath = `/requester/jobs/${upheldJob.id}`;
+  const zhHeading = "工人已被判定 No-show（未到场）";
+  await page.goto(upheldPath);
   await expect(card(zhHeading)).toHaveCount(1);
   await expect(statusBadge(page)).toHaveText("No-show（未到场）");
+  await expect(statusBadge(page).locator(CROSS_PATH)).toHaveCount(1);
+  await expect(statusBadge(page).locator(CHECK_PATH)).toHaveCount(0);
   await expect(
     card(zhHeading).getByRole("button", { name: "取消并全额退款" }),
   ).toBeVisible();
   await expect(page.getByText("申诉成立", { exact: true })).toHaveCount(0);
   await expect(page.getByText("等待运营裁决", { exact: true })).toHaveCount(0);
-  await switchLang(page, "en", `/requester/jobs/${upheldJob.id}`);
+  await switchLang(page, "en", upheldPath);
   await expect(statusBadge(page)).toHaveText("No-show");
+  await expect(statusBadge(page).locator(CROSS_PATH)).toHaveCount(1);
+  await expect(statusBadge(page).locator(CHECK_PATH)).toHaveCount(0);
+
+  // 4. 截图（#2770 验收）：误判成立、裁定维持各一，iPhone 15 / Pixel 8 ×
+  //    en / zh-CN 共 8 张。已登录的会话存成 storageState，按机型新建
+  //    context（写法同 no-show-reopen-detail）；语言每次显式切（同一
+  //    Requester 的 users.lang 是共享的）。
+  const requesterState = await page.context().storageState();
+  const cardTitle = {
+    en: (overturned: boolean) =>
+      overturned ? "No-show overturned" : "Worker marked as No-show",
+    "zh-CN": (overturned: boolean) =>
+      overturned ? "No-show 判定已撤销" : "工人已被判定 No-show（未到场）",
+  } as const;
+  for (const device of DEVICES) {
+    for (const lang of LANGS) {
+      const context = await browser.newContext({
+        viewport: device.viewport,
+        storageState: requesterState,
+      });
+      try {
+        const shotPage = await context.newPage();
+        // 误判成立：No-show 卡标题与勾图标状态签都在视口里。
+        await shotPage.goto(overturnedPath);
+        await switchLang(shotPage, lang, overturnedPath);
+        const overturnedHeading = shotPage.getByRole("heading", {
+          name: cardTitle[lang](true),
+          exact: true,
+        });
+        await expect(overturnedHeading).toHaveCount(1);
+        await expect(statusBadge(shotPage).locator(CHECK_PATH)).toHaveCount(1);
+        await takeShot(
+          testInfo,
+          `nsoa-2770-${device.key}-${lang}-overturned.png`,
+          shotPage,
+          device.viewport,
+          overturnedHeading,
+          [statusBadge(shotPage)],
+        );
+        // 裁定维持：旧标题与叉图标状态签。
+        await shotPage.goto(upheldPath);
+        const upheldHeading = shotPage.getByRole("heading", {
+          name: cardTitle[lang](false),
+          exact: true,
+        });
+        await expect(upheldHeading).toHaveCount(1);
+        await expect(statusBadge(shotPage).locator(CROSS_PATH)).toHaveCount(1);
+        await takeShot(
+          testInfo,
+          `nsoa-2770-${device.key}-${lang}-upheld.png`,
+          shotPage,
+          device.viewport,
+          upheldHeading,
+          [statusBadge(shotPage)],
+        );
+      } finally {
+        await context.close();
+      }
+    }
+  }
 });
