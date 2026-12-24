@@ -106,6 +106,10 @@ export async function zoomUntil(
     if (await ready()) {
       return;
     }
+    // 先等进行中的缩放动画（如换页 / 切语言后半径圈的 fitBounds）结束：
+    // Leaflet 在 _animatingZoom 期间会直接丢掉新的缩放请求，这时点「+」
+    // 是空操作、data-zoom 不变（#2737 浏览器验收里整跑 main-flow 遇到）。
+    await expect(frame.locator(".leaflet-zoom-anim")).toHaveCount(0);
     const before = await canvas.getAttribute("data-zoom");
     await zoomIn.click();
     // 缩放动画结束（leaflet-zoom-anim 摘掉）且级别真的变了才继续；
