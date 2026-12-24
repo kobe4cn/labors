@@ -2330,8 +2330,13 @@ async function createMatchingWorker() {
 
 // 给 Worker 放一条已通过、未过期的核验记录（#2567）：生产接线给推送
 // 规则注入了 verifiedWorkers，经组装跑规则的用例里，匹配 Worker 必须
-// 已核验才收得到推送。store 是换成内存实现的组装单例（上面的 mock）。
-async function verifyWorkerInStore(workerId: string): Promise<void> {
+// 已核验才收得到推送。#2756 起默认带工作权利公民（不带会被抢单门槛
+// 拦下）；显式传 null 造存量空列（身份通过、工作权利未提交）。
+// store 是换成内存实现的组装单例（上面的 mock）。
+async function verifyWorkerInStore(
+  workerId: string,
+  workRightsType: "citizen" | "resident_visa" | "open_work_visa" | null = "citizen",
+): Promise<void> {
   const store = state.identityVerificationStores.at(-1);
   if (store === undefined) throw new Error("store 应该已随组装创建");
   const id = `iv-${workerId}`;
@@ -2343,6 +2348,7 @@ async function verifyWorkerInStore(workerId: string): Promise<void> {
     idPhotoRef: "3fa85f64-5717-4562-b3fc-2c963f66afa6",
     selfieRef: "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
     submittedAt: new Date("2026-01-01T00:00:00.000Z"),
+    ...(workRightsType === null ? {} : { workRightsType }),
   });
   if (!submitted.ok) throw new Error("submit 应该成功");
   const reviewed = await store.review(id, {
@@ -2610,6 +2616,76 @@ describe("自动抢单规则的服务端组装（#2000）", () => {
     ).toHaveLength(1);
   });
 
+  it("工作权利未通过的 Worker 不收新单推送、不被 Auto-Grab 选中；同一轮已通过的照常（#2756）", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(PUBLISHED_AT);
+    const { getServerMarketplace } = await import("./marketplace.server");
+    const marketplace = getServerMarketplace();
+    const notifier = state.notifiers[0];
+    if (notifier === undefined) {
+      throw new Error("组装后应已创建 Notifier 单例");
+    }
+
+    // 两个匹配的 Worker：passed 核验通过（公民）；blocked 只有存量身份
+    // 核验记录（工作权利未提交），Tier 历史与规则与 passed 相同——唯一
+    // 差别就是工作权利。
+    const passed = await createMatchingWorker();
+    const blocked = await state.repo!.createUser({
+      phone: "+64210000009",
+      role: "worker",
+    });
+    await state.repo!.saveWorkerProfile({
+      userId: blocked.id,
+      homeSuburb: "Mount Eden",
+      homeCity: "Auckland",
+      radiusKm: 15,
+      categoryIds: ["general-repair"],
+      equipment: [],
+    });
+    await verifyWorkerInStore(passed.id);
+    await verifyWorkerInStore(blocked.id, null);
+
+    const historyRequester = await state.repo!.createUser({
+      phone: "+64210000003",
+      role: "requester",
+    });
+    await giveCompletedJobs(state.repo!, passed.id, historyRequester.id, 10, 4.0);
+    await giveCompletedJobs(state.repo!, blocked.id, historyRequester.id, 10, 4.0);
+    await state.repo!.saveAutoGrabRule(ruleFor(passed.id));
+    await state.repo!.saveAutoGrabRule(ruleFor(blocked.id));
+
+    const job = await publishOpenJobWithAddress(marketplace, {
+      start: new Date("2026-12-11T20:00:00.000Z"),
+      end: new Date("2026-12-11T21:00:00.000Z"),
+    });
+    expect(job.status).toBe("open");
+
+    // 手动时段过后推进一轮：已通过的照常被自动抢到、收到推送；工作
+    // 权利未提交的不被选中，一条通知都不收。
+    vi.setSystemTime(new Date("2026-12-10T08:30:00.000Z"));
+    await marketplace.advanceToNow();
+
+    const assignments = (await state.repo!.listAssignments()).filter(
+      (assignment) => assignment.jobId === job.id,
+    );
+    expect(assignments).toHaveLength(1);
+    expect(assignments[0]?.workerId).toBe(passed.id);
+    expect(notifier.items.filter((n) => n.userId === blocked.id)).toEqual([]);
+    expect(
+      notifier.items.filter(
+        (n) => n.userId === passed.id && n.event.kind === "newJobAvailable",
+      ),
+    ).toHaveLength(1);
+    expect(
+      notifier.items.filter(
+        (n) =>
+          n.userId === passed.id &&
+          n.event.kind === "autoGrabbed" &&
+          n.event.jobId === job.id,
+      ),
+    ).toHaveLength(1);
+  });
+
   it("生产的 dueRules 注入了 autoGrabPauseRule：Reliability 掉到门槛以下 advanceToNow 后 Worker 收到恰好一条 autoGrabPaused，规则仍是启用", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(PUBLISHED_AT);
@@ -2815,5 +2891,28 @@ describe("身份核验门禁的接线（#2567、#2568）", () => {
     await expect(
       autoGrabVerified!(["worker-verified", "worker-none"], "2026-12-22"),
     ).resolves.toEqual(new Set(["worker-verified"]));
+  });
+
+  it("只通过身份核验、工作权利未提交（存量空列）的 Worker 不在 verifiedWorkers 名单里（#2756）", async () => {
+    const { getServerMarketplace } = await import("./marketplace.server");
+    getServerMarketplace();
+
+    const newJobVerified = state.newJobPushRuleDeps[0]!.verifiedWorkers;
+    const openPhaseVerified = state.openPhasePushRuleDeps[0]!.verifiedWorkers;
+    const autoGrabVerified = state.autoGrabRuleDeps[0]!.verifiedWorkers;
+
+    // 存量记录：身份核验通过、工作权利列为空——推送与 Auto-Grab 的
+    // 名单一律不含（读作「工作权利未提交」）。
+    await verifyWorkerInStore("worker-legacy", null);
+
+    await expect(
+      newJobVerified!(["worker-legacy"], "2026-12-22"),
+    ).resolves.toEqual(new Set());
+    await expect(
+      openPhaseVerified!(["worker-legacy"], "2026-12-22"),
+    ).resolves.toEqual(new Set());
+    await expect(
+      autoGrabVerified!(["worker-legacy"], "2026-12-22"),
+    ).resolves.toEqual(new Set());
   });
 });
