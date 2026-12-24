@@ -1,4 +1,5 @@
 // 通知、短信、翻译等消息类外部端口（#466 从 ports.ts 拆出）。
+import { nzLocalToUtc } from "../../i18n/nz-time";
 
 /**
  * 结构化通知事件（#536 起）：参数只放 id 和布尔值，不放电话、地址、
@@ -81,7 +82,13 @@ export type NotificationEvent =
   // 提示区块显示（锚点 #2009 已落地），不进通知（#27 的红线）；发出
   // 事件的下 Ban / 解除命令由 #2012 接上，本票只做存储、文案与跳转。
   | { kind: "workerBanned" }
-  | { kind: "workerUnbanned" };
+  | { kind: "workerUnbanned" }
+  // 工作权利到期（#2752，ADR 0023）：发给该 Worker，提醒重新提交签证
+  // 信息。只带签证到期日（visaExpiresOn，新西兰当地日 dayKey，与
+  // IdentityVerification.expiresOn 同口径）；签证号码、证件号码一概
+  // 不进事件（#27 的红线）。发出事件的调度规则由 #2759 接上，本票只做
+  // 类型、存取、文案与跳转。
+  | { kind: "workRightsExpired"; visaExpiresOn: string };
 
 /**
  * pickNotificationEvent 的字段校验（#1778）：缺字段或字段类型错时抛
@@ -100,6 +107,34 @@ function requireString(kind: string, field: string, value: unknown): string {
 function requireBoolean(kind: string, field: string, value: unknown): boolean {
   if (typeof value !== "boolean") {
     throw new TypeError(`${kind} 需要 boolean 类型的 ${field}`);
+  }
+  return value;
+}
+
+/** dayKey 的形状：四位年-两位月-两位日，不收 `2027-2-3` 一类。 */
+const DAY_KEY_FORMAT = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * workRightsExpired 的签证到期日校验（#2752）：必须是存在的
+ * YYYY-MM-DD（新西兰当地日 dayKey，与 IdentityVerification.expiresOn
+ * 同口径）。写入侧（pickNotificationEvent）抛 TypeError 拒掉；读回侧
+ * （PostgresNotifier 的 eventFromRow）返回 false 按坏行跳过——两边都
+ * 不能把不存在的日期（2027-02-30）放出去，formatDayKey 拿到会抛
+ * RangeError、整个通知页 500。不用 parseIdentityExpiresOn：它要求日期
+ * 晚于今天，已到期的日期会被拒，与「到期提醒」的语义相反。
+ */
+export function isValidDayKey(value: unknown): value is string {
+  if (typeof value !== "string" || !DAY_KEY_FORMAT.test(value)) {
+    return false;
+  }
+  // 00:00 在 Auckland 任何真实日期都存在（夏令时在 2-3 点切换），
+  // 换算返回 null 就说明日期本身不存在（02-30、月越界等）。
+  return nzLocalToUtc(value, "00:00") !== null;
+}
+
+function requireDayKey(kind: string, field: string, value: unknown): string {
+  if (!isValidDayKey(value)) {
+    throw new TypeError(`${kind} 需要 YYYY-MM-DD 类型的 ${field}`);
   }
   return value;
 }
@@ -292,6 +327,17 @@ export function pickNotificationEvent(
     case "workerUnbanned":
       // 没有 params（理由、到期日不进通知，#27 的红线，#2011）。
       return { kind: event.kind };
+    case "workRightsExpired":
+      // 只留签证到期日（#2752）；签证号码、证件号码等多余字段丢弃，
+      // 不落库（#27 的红线）。
+      return {
+        kind: event.kind,
+        visaExpiresOn: requireDayKey(
+          event.kind,
+          "visaExpiresOn",
+          event.visaExpiresOn,
+        ),
+      };
     default: {
       // 穷举检查：联合类型加了新 kind 而 switch 没跟上时，这里编译报错。
       const exhaustive: never = event;

@@ -80,6 +80,10 @@ const en = {
     "The platform has paused you from grabbing new jobs. Open to see the reason and end date.",
   "notifications.event.workerUnbanned":
     "You can grab new jobs again. The platform has lifted the pause.",
+  // 工作权利到期（#2752，ADR 0023）：{date} 是签证到期日（新西兰当地
+  // 日），服务端按语言格式化；不带签证号码、证件信息（#27 的红线）。
+  "notifications.event.workRightsExpired":
+    "Your work rights expired on {date}. Please resubmit your visa details to keep grabbing jobs.",
   "notifications.unread": "Unread: {count}",
   "notifications.bell.labelWithCount": "Notifications ({count} unread)",
   "notifications.empty.title": "No notifications",

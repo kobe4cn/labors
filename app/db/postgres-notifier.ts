@@ -10,6 +10,7 @@ import type {
 } from "../core/ports";
 import {
   assertNotificationPageLimit,
+  isValidDayKey,
   pickNotificationEvent,
 } from "../core/ports";
 import * as schema from "./schema";
@@ -239,6 +240,19 @@ function eventFromRow(row: NotificationRow): RowParse {
       return { ok: true, event: { kind: row.kind } };
     case "workerUnbanned":
       return { ok: true, event: { kind: row.kind } };
+    // 工作权利到期（#2752）：读回校验与写入侧（pickNotificationEvent 的
+    // requireDayKey）对称——不存在的日期（2027-02-30）按坏行跳过，
+    // 不编造半截事件（formatDayKey 拿到会抛 RangeError）。
+    case "workRightsExpired":
+      return isValidDayKey(row.params.visaExpiresOn)
+        ? {
+            ok: true,
+            event: {
+              kind: row.kind,
+              visaExpiresOn: row.params.visaExpiresOn,
+            },
+          }
+        : { ok: false, reason: "badParams" };
     default:
       // 库里的 kind 不受 TS 约束（滚动发布时新版本可能先写入新
       // kind）：认不出就是坏行，跳过并记日志，不静默返回 undefined 事件。

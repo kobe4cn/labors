@@ -299,6 +299,19 @@ export function notifierContract(
         },
         expected: { kind: "noShowOverturnedRequester", jobId: "job-ns4", assignmentId: "a-ns4" },
       },
+      // 工作权利到期（#2752，ADR 0023）：只留签证到期日；签证号码、
+      // 证件号码一概不落库（#27 的红线）。
+      {
+        kind: "workRightsExpired",
+        event: {
+          kind: "workRightsExpired",
+          visaExpiresOn: "2027-03-12",
+          visaNumber: "V1234567",
+          documentNumber: "P9876543",
+          phone: "0210000002",
+        },
+        expected: { kind: "workRightsExpired", visaExpiresOn: "2027-03-12" },
+      },
       // 自动抢单的两个 kind（#1951）：autoGrabbed 只留 jobId 与
       // assignmentId；autoGrabPaused 没有 params，多余的分数、地址、
       // 电话一概不落库（#27 的红线）。
@@ -513,6 +526,28 @@ export function notifierContract(
         kind: "autoGrabbed",
         label: "assignmentId 是 null",
         event: { kind: "autoGrabbed", jobId: "job-ag1", assignmentId: null },
+      },
+      // 工作权利到期（#2752）：缺日期、日期不是字符串、不存在的日期
+      // （02-30）、形状不对（一位月）都被拒、不落库。
+      {
+        kind: "workRightsExpired",
+        label: "缺 visaExpiresOn",
+        event: { kind: "workRightsExpired" },
+      },
+      {
+        kind: "workRightsExpired",
+        label: "visaExpiresOn 是数字",
+        event: { kind: "workRightsExpired", visaExpiresOn: 20270312 },
+      },
+      {
+        kind: "workRightsExpired",
+        label: "visaExpiresOn 是不存在的日期",
+        event: { kind: "workRightsExpired", visaExpiresOn: "2027-02-30" },
+      },
+      {
+        kind: "workRightsExpired",
+        label: "visaExpiresOn 是一位月",
+        event: { kind: "workRightsExpired", visaExpiresOn: "2027-2-3" },
       },
     ] as const;
 

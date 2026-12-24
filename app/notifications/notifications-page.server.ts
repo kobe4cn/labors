@@ -16,7 +16,7 @@ import type { NotificationEvent, User } from "../core/ports";
 import { RELIABILITY_CONFIG } from "../core/reliability";
 import { getServerRepository } from "../db/repository.server";
 import { t, type Lang } from "../i18n";
-import { formatDateTime } from "../i18n/datetime";
+import { formatDateTime, formatDayKey } from "../i18n/datetime";
 import {
   notificationHref,
   notificationTextKey,
@@ -95,11 +95,13 @@ function jobIdForTitle(event: NotificationEvent): string | undefined {
     // identityVerificationReviewed 只带 verificationId（核验页自己展示
     // 状态，#2516），同样不插。workerBanned / workerUnbanned（#2011）
     // 同样不带业务数据（理由与到期日在「我的」页显示），不插。
+    // workRightsExpired（#2752）的到期日在文案里按语言格式化，不插标题。
     case "autoGrabPaused":
     case "credentialReviewed":
     case "identityVerificationReviewed":
     case "workerBanned":
     case "workerUnbanned":
+    case "workRightsExpired":
       return undefined;
   }
 }
@@ -174,6 +176,12 @@ function textFor(
     case "workerBanned":
     case "workerUnbanned":
       return template;
+    case "workRightsExpired":
+      // 签证到期日按用户语言格式化（#2752）：dayKey 已经过写入与读回
+      // 两侧校验，这里不会再遇到非法日期。
+      return template
+        .split("{date}")
+        .join(formatDayKey(event.visaExpiresOn, lang));
   }
 }
 

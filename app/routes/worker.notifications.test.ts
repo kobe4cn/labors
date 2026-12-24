@@ -743,6 +743,80 @@ describe("身份核验通知（#2516）：Worker 一侧的双语文案", () => {
   });
 });
 
+describe("工作权利到期通知（#2752）：Worker 一侧的双语文案", () => {
+  /**
+   * 共用 loader 直测（写法照上面 #2516 describe 的 textsOf）：发一条
+   * 到期提醒，返回文案。事件只带签证到期日，文案里不出现签证号码、
+   * 证件信息一类的业务数据（#27 的红线，契约测试的 stripped 用例
+   * 守住不落库），不需要造 Job。日期固定 2027-03-12（新西兰当地日）。
+   */
+  async function textsOf(lang: "en" | "zh-CN") {
+    vi.resetModules();
+    const { loadNotificationsPage } = await import(
+      "../notifications/notifications-page.server"
+    );
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const notifier = getServerNotifier() as FakeNotifier;
+    await publish(notifier, "worker-1", {
+      kind: "workRightsExpired",
+      visaExpiresOn: "2027-03-12",
+    });
+    const user: User = {
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+      sessionVersion: 0,
+      createdAt: new Date(),
+    };
+    const data = await loadNotificationsPage(
+      user,
+      lang,
+      new URL("http://x/worker/notifications"),
+    );
+    return { texts: data.rows.map((row) => row.text).reverse() };
+  }
+
+  it("en：整句文案含按语言格式化的到期日与重新提交提示", async () => {
+    const { texts } = await textsOf("en");
+    expect(texts).toEqual([
+      "Your work rights expired on 12 Mar 2027. Please resubmit your visa details to keep grabbing jobs.",
+    ]);
+  });
+
+  it("zh-CN：整句文案含按语言格式化的到期日与重新提交提示", async () => {
+    const { texts } = await textsOf("zh-CN");
+    expect(texts).toEqual([
+      "你的工作权利已于 2027年3月12日 到期，请重新提交签证信息后再抢单。",
+    ]);
+  });
+
+  it("页面组件：文案按元素渲染恰好一次（#1101、#2752）", async () => {
+    const { Page } = await loadNotifications();
+    const html = renderNotificationsPage("/worker/notifications", Page, {
+      lang: "zh-CN",
+      rows: [
+        {
+          id: "1",
+          text: "你的工作权利已于 2027年3月12日 到期，请重新提交签证信息后再抢单。",
+          read: false,
+          createdAt: "2027/1/12 09:00",
+        },
+      ],
+      unread: 1,
+      olderHref: null,
+      before: null,
+    });
+
+    // 按元素（<li> 里的文案 span）取出，恰好一条；先钉住存在且唯一，
+    // 漏渲染或重复渲染都会变红。
+    const texts = notificationTexts(html);
+    expect(texts).toHaveLength(1);
+    expect(texts).toEqual([
+      "你的工作权利已于 2027年3月12日 到期，请重新提交签证信息后再抢单。",
+    ]);
+  });
+});
+
 describe("No-show 通知（#2612）：Worker 一侧的双语文案", () => {
   /**
    * 共用 loader 直测（写法照上面 #1951 describe 的 textsOf）：造一张
@@ -1349,6 +1423,22 @@ describe("/worker/notifications action：标记已读并跳转", () => {
       kind: "identityVerificationReviewed",
       verificationId: "idv-1",
       verified: false,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe("/worker/identity");
+    expect(await notifier.unreadCount("worker-1")).toBe(0);
+  });
+
+  it("workRightsExpired：302 到 /worker/identity，仍标记已读（#2752）", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "worker-1", {
+      kind: "workRightsExpired",
+      visaExpiresOn: "2027-03-12",
     });
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
