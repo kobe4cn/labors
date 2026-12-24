@@ -213,6 +213,69 @@ describe("assignmentTimeline：7 种状态的节点 state 与时间", () => {
   });
 });
 
+// #2729：No-show 误判申诉成立（noShowVerdict = noShowOverturned）后，
+// No-show 节点之后紧跟 done 的「申诉成立」节点（时间为裁定时刻）；
+// 维持裁定或未裁定时调用方不传 noShowOverturnedAt，照旧两个节点。
+describe("assignmentTimeline：No-show 误判成立后的申诉成立节点（#2729）", () => {
+  const T_NO_SHOW = new Date("2027-01-09T21:30:00Z"); // 10 Jan 2027, 10:30 am
+  const T_RESOLVED = new Date("2027-01-10T21:00:00Z"); // 11 Jan 2027, 10:00 am
+
+  function noShowAssignment(): Assignment {
+    const a = assignmentIn("withdrawn");
+    delete a.checkedInAt;
+    a.noShowAt = T_NO_SHOW;
+    return a;
+  }
+
+  it("误判成立（noShowOverturnedAt 有值）：节点是已抢单、No-show、申诉成立（done 带裁定时刻），后续主线节点不显示", () => {
+    const en = assignmentTimeline(noShowAssignment(), "en", false, undefined, T_RESOLVED);
+
+    expect(en).toHaveLength(3);
+    expect(en.map((item) => item.label)).toEqual([
+      "Grabbed",
+      "No-show",
+      "Appeal upheld",
+    ]);
+    expect(states(en)).toEqual(["done", "failed", "done"]);
+    expect(en[1].time).toBe("10 Jan 2027, 10:30 am");
+    expect(en[2].time).toBe("11 Jan 2027, 10:00 am");
+    for (const hidden of ["Checked in", "Evidence submitted", "Accepted", "Paid out"]) {
+      expect(en.some((item) => item.label === hidden)).toBe(false);
+    }
+  });
+
+  it("维持裁定或未裁定（不传 noShowOverturnedAt / undefined）：照旧两个节点，没有申诉成立节点", () => {
+    const upheld = assignmentTimeline(noShowAssignment(), "en", false);
+    expect(upheld).toHaveLength(2);
+    expect(upheld.map((item) => item.label)).toEqual(["Grabbed", "No-show"]);
+    expect(upheld.some((item) => item.label === "Appeal upheld")).toBe(false);
+
+    // 显式传 undefined（未裁定）与不传一致。
+    const undecided = assignmentTimeline(
+      noShowAssignment(),
+      "en",
+      false,
+      undefined,
+      undefined,
+    );
+    expect(undecided).toHaveLength(2);
+    expect(undecided.some((item) => item.label === "Appeal upheld")).toBe(false);
+  });
+
+  it("zh-CN：申诉成立节点用 zh 文案，时间是 zh 格式化串", () => {
+    const zh = assignmentTimeline(noShowAssignment(), "zh-CN", false, undefined, T_RESOLVED);
+
+    expect(zh).toHaveLength(3);
+    expect(zh.map((item) => item.label)).toEqual([
+      "已抢单",
+      "已判定 No-show",
+      "申诉成立",
+    ]);
+    expect(zh[2].state).toBe("done");
+    expect(zh[2].time).toBe("2027年1月11日 10:00");
+  });
+});
+
 // #1174：打回节点（#1117）。第一次打回（Rework）在凭证步之前插「被打回」
 // done 带该次 rejectedAt；第二次打回直接进 Dispute（disputedAt 等于最后
 // 一次 rejectedAt）再插「已转交运营裁决」。Worker 自己发起或超时自动进

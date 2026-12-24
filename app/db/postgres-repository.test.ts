@@ -11342,6 +11342,63 @@ describePg("PostgresNotifier（#538）", () => {
     }
   });
 
+  // #2752 的工作权利到期 kind：读回侧与写入侧对称校验，visaExpiresOn
+  // 必须是存在的 YYYY-MM-DD；坏行跳过并记 badParams 日志，同批好行照常
+  // 返回。
+  it("workRightsExpired 的坏参数（缺日期、数字、2027-02-30、2027-2-3）：跳过坏行并记 badParams 日志，好行照常返回（#2752）", async () => {
+    const notifier = new PostgresNotifier(pool);
+    await notifier.publish("u1", {
+      kind: "workRightsExpired",
+      visaExpiresOn: "2027-03-12",
+    });
+    await pool.query(
+      `INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES
+        ('n-wre-miss', 'u1', 'workRightsExpired', '{}'::jsonb, now()),
+        ('n-wre-num', 'u1', 'workRightsExpired', '{"visaExpiresOn":20270312}'::jsonb, now()),
+        ('n-wre-30feb', 'u1', 'workRightsExpired', '{"visaExpiresOn":"2027-02-30"}'::jsonb, now()),
+        ('n-wre-1digit', 'u1', 'workRightsExpired', '{"visaExpiresOn":"2027-2-3"}'::jsonb, now())`,
+    );
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(
+        (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+      ).toEqual([{ kind: "workRightsExpired", visaExpiresOn: "2027-03-12" }]);
+      expect(error).toHaveBeenCalledTimes(4);
+      expect(error.mock.calls.map((call) => call[0]).sort()).toEqual(
+        [
+          "notification row n-wre-miss: badParams",
+          "notification row n-wre-num: badParams",
+          "notification row n-wre-30feb: badParams",
+          "notification row n-wre-1digit: badParams",
+        ].sort(),
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("workRightsExpired 的合法事件写进 PG 读回往返，落库的 params 只有签证到期日（#2752）", async () => {
+    const notifier = new PostgresNotifier(pool, () => NOTIFY_NOW);
+    await notifier.publish("u1", {
+      kind: "workRightsExpired",
+      visaExpiresOn: "2027-03-12",
+    });
+
+    expect(
+      (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+    ).toEqual([{ kind: "workRightsExpired", visaExpiresOn: "2027-03-12" }]);
+    // 点击通知走 findFor：读不回就没有跳转目标，通知页会把点击当 404。
+    const first = (await notifier.listFor("u1", { limit: 50 }))[0];
+    expect(await notifier.findFor("u1", first.id)).toEqual(first);
+    // 落库的 params 只有签证到期日：签证号码、证件号码不进库（#27 红线）。
+    const { rows } = await pool.query(
+      `SELECT params FROM notifications WHERE user_id = 'u1' AND kind = 'workRightsExpired'`,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0].params).toEqual({ visaExpiresOn: "2027-03-12" });
+  });
+
   it("新 kind 的合法事件写进 PG 并按 kind 读回，findFor 也读得出（#1778）", async () => {
     const notifier = new PostgresNotifier(pool, () => NOTIFY_NOW);
     const events: NotificationEvent[] = [

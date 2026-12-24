@@ -7086,7 +7086,7 @@ test.describe.serial("主链路", () => {
       // 三档都要能切，之前的循环漏了中间档 20）。弹出框开着时切半径
       // 先关掉弹出框（#2575 review：fitBounds 改了缩放，开着的弹出框顶部
       // 会滑到画布上沿外被裁掉）——进循环前弹出框是开着的。
-      // 缩放级别读地图容器的 data-zoom（zoomend 时由视图更新）：矢量底图
+      // 缩放级别读地图容器的 data-zoom（moveend 时由视图更新）：矢量底图
       // 没有 .leaflet-tile-container img 可读，栅格兜底也统一走这个
       // （#2632 decided）。不写死数值。
       const tileZoom = async (): Promise<number | null> => {

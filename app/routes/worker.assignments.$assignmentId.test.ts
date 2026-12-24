@@ -5956,6 +5956,9 @@ function renderPage(
     /** #2677 验收 No-show 撤销：扣分行换成撤销说明（loader 同时把
      *  noShowDeduction 置 null；缺省 false，旧用例照旧显示 −40）。 */
     noShowOverturned?: boolean;
+    /** #2729 时间线节点（loader 算好的 TimelineData）；缺省 []，旧用例
+     *  不渲染节点。 */
+    timeline?: TimelineData;
     /** #1619 可签到时间文本（loader 下发的展示串）；缺省 "8:00 am"。 */
     checkInOpensAtText?: string;
     /** #1903 提交前定位核对的对比点：loader 只在 Worker 看得到完整地址
@@ -5985,7 +5988,7 @@ function renderPage(
             title: hydration.title ?? "Garden tidy-up",
             translatedTitle: hydration.translatedTitle,
             status: hydration.status,
-            timeline: [],
+            timeline: hydration.timeline ?? [],
             timeWindowText: "12 Jan 2027, 9:00 am – 11:00 am",
             warrantyEndDate: null,
             myRating: hydration.myRating ?? null,
@@ -6073,6 +6076,19 @@ function paragraphTagsByText(html: string, text: string): string[] {
     }
   }
   return tags;
+}
+
+/** Timeline（页面唯一的 <ol>）各节点的标签与时间文字（#2729 按元素断言
+ *  节点顺序与时间，不在整段 HTML 里搜字）。每个 <li> 的第一个 <p> 是
+ *  标签、第二个（可选）是时间（app/ui/timeline.tsx）。 */
+function timelineNodes(html: string): Array<{ label: string; time?: string }> {
+  const ol = /<ol\b[^>]*>([\s\S]*?)<\/ol>/.exec(html)?.[1] ?? "";
+  return [...ol.matchAll(/<li\b[^>]*>([\s\S]*?)<\/li>/g)].map((li) => {
+    const texts = [...li[1]!.matchAll(/<p\b[^>]*>([^<]*)<\/p>/g)].map(
+      (m) => m[1]!,
+    );
+    return { label: texts[0] ?? "", time: texts[1] };
+  });
 }
 
 describe("/worker/assignments/:assignmentId 页面：内容翻译（#807）", () => {
@@ -10736,6 +10752,90 @@ describe("/worker/assignments/:assignmentId loader：申诉期限（#2671）", (
   });
 });
 
+// #2729：No-show 误判申诉成立后，时间线在 No-show 节点之后加 done 的
+//「申诉成立」节点（时间为 Dispute 记录的 resolvedAt）；维持裁定或未
+// 裁定（pending）时没有这个节点。节点编排走 noShowTimelineItems 纯函数。
+describe("/worker/assignments/:assignmentId loader：No-show 误判成立后的时间线（#2729）", () => {
+  const T_RESOLVED = new Date("2027-01-12T22:00:00Z"); // 13 Jan 2027, 11:00 am NZDT
+
+  async function loaderAfterResolve(verdict: "noShowOverturned" | "noShowUpheld") {
+    const { loader, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const assignment = await seedNoShow();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    await getServerDisputes().openNoShowAppeal("worker-1", assignment.id, {
+      text: "I was there, check-in kept failing.",
+      lang: "en",
+    });
+    await workerRouteState.disputeStore!.resolveNoShowAppeal(assignment.id, {
+      verdict,
+      operatorId: "operator-1",
+      at: T_RESOLVED,
+    });
+    return (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as { timeline: TimelineData; noShowOverturned: boolean };
+  }
+
+  it("裁定撤销：时间线是已抢单、No-show、申诉成立（done 带裁定时刻）", async () => {
+    const result = await loaderAfterResolve("noShowOverturned");
+
+    expect(result.noShowOverturned).toBe(true);
+    expect(result.timeline.map((item) => item.label)).toEqual([
+      "Grabbed",
+      "No-show",
+      "Appeal upheld",
+    ]);
+    expect(result.timeline.map((item) => item.state)).toEqual([
+      "done",
+      "failed",
+      "done",
+    ]);
+    // 裁定时刻格式化成串下发（T_RESOLVED = 13 Jan 2027, 11:00 am NZDT）。
+    expect(result.timeline[2]!.time).toBe("13 Jan 2027, 11:00 am");
+    // 主线节点不回来（单子到此终止，#2663 的口径不变）。
+    for (const hidden of ["Checked in", "Evidence submitted", "Accepted", "Paid out"]) {
+      expect(result.timeline.some((item) => item.label === hidden)).toBe(false);
+    }
+  });
+
+  it("裁定维持：时间线照旧两个节点，没有申诉成立节点", async () => {
+    const result = await loaderAfterResolve("noShowUpheld");
+
+    expect(result.noShowOverturned).toBe(false);
+    expect(result.timeline).toHaveLength(2);
+    expect(result.timeline.map((item) => item.label)).toEqual([
+      "Grabbed",
+      "No-show",
+    ]);
+    expect(
+      result.timeline.some((item) => item.label === "Appeal upheld"),
+    ).toBe(false);
+  });
+
+  it("申诉未裁定（pending）：时间线照旧两个节点，没有申诉成立节点", async () => {
+    const { loader, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const assignment = await seedNoShow();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    await getServerDisputes().openNoShowAppeal("worker-1", assignment.id, {
+      text: "I was there, check-in kept failing.",
+      lang: "en",
+    });
+
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as { timeline: TimelineData };
+
+    expect(result.timeline).toHaveLength(2);
+    expect(
+      result.timeline.some((item) => item.label === "Appeal upheld"),
+    ).toBe(false);
+  });
+});
+
 describe("/worker/assignments/:assignmentId action：No-show 申诉（#2622）", () => {
   const FIRST_STATEMENT = "I was there on time.\r\nCheck-in kept failing.";
 
@@ -11223,5 +11323,82 @@ describe("/worker/assignments/:assignmentId 页面：No-show 申诉表单与「�
         t("en", "worker.assignment.noShow.overturned"),
       ),
     ).toBe(0);
+  });
+});
+
+// #2729：误判成立后标题旁状态签换成「No-show 已撤销（申诉成立）」，
+// 时间线 No-show 之后渲染「申诉成立」节点；维持裁定照旧。时间线节点由
+// loader 算好下发，页面只渲染；徽章文案在页面里按 noShowOverturned 换。
+describe("/worker/assignments/:assignmentId 页面：No-show 误判撤销状态签与申诉成立节点（#2729）", () => {
+  // loader 会下发的节点（与 loader 测试同一单的形状）；页面测试只验证
+  // 渲染，不重算节点。
+  const OVERTURNED_TIMELINE_EN: TimelineData = [
+    { label: "Grabbed", state: "done", time: "9 Jan 2027, 9:00 am" },
+    { label: "No-show", state: "failed", time: "12 Jan 2027, 9:30 am" },
+    { label: "Appeal upheld", state: "done", time: "13 Jan 2027, 11:00 am" },
+  ];
+  const OVERTURNED_TIMELINE_ZH: TimelineData = [
+    { label: "已抢单", state: "done", time: "2027年1月9日 09:00" },
+    { label: "已判定 No-show", state: "failed", time: "2027年1月12日 09:30" },
+    { label: "申诉成立", state: "done", time: "2027年1月13日 11:00" },
+  ];
+
+  it.each([
+    {
+      lang: "en" as const,
+      badge: "No-show overturned (appeal upheld)",
+      timeline: OVERTURNED_TIMELINE_EN,
+    },
+    {
+      lang: "zh-CN" as const,
+      badge: "No-show 已撤销（申诉成立）",
+      timeline: OVERTURNED_TIMELINE_ZH,
+    },
+  ])(
+    "误判成立（$lang）：状态签换成撤销文案，时间线 No-show 之后是申诉成立节点（带裁定时间）",
+    async ({ lang, badge, timeline }) => {
+      const { Page } = await loadAssignment();
+      const html = renderPage(Page, {
+        status: "withdrawn",
+        lang,
+        noShowAtText: "12 Jan 2027, 9:30 am",
+        noShowDeduction: null,
+        noShowOverturned: true,
+        timeline,
+      });
+
+      // 徽章按元素断言：h1 里恰好一个徽章、文字等于新文案
+      //（h1BadgeTexts 提取徽章 span，别处的胶囊不算）。
+      expect(h1BadgeTexts(html)).toEqual([badge]);
+      // 节点按元素断言：顺序与时间一一对应。
+      const nodes = timelineNodes(html);
+      expect(nodes.map((node) => node.label)).toEqual(
+        timeline.map((item) => item.label),
+      );
+      expect(nodes[1]).toEqual({
+        label: timeline[1]!.label,
+        time: timeline[1]!.time,
+      });
+      expect(nodes[2]).toEqual({
+        label: timeline[2]!.label,
+        time: timeline[2]!.time,
+      });
+    },
+  );
+
+  it("维持裁定（noShowOverturned 缺省 false）：状态签仍是 No-show，时间线没有申诉成立节点", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "withdrawn",
+      lang: "en",
+      noShowAtText: "12 Jan 2027, 9:30 am",
+      noShowDeduction: 40,
+      timeline: OVERTURNED_TIMELINE_EN.slice(0, 2),
+    });
+
+    expect(h1BadgeTexts(html)).toEqual(["No-show"]);
+    const nodes = timelineNodes(html);
+    expect(nodes.map((node) => node.label)).toEqual(["Grabbed", "No-show"]);
+    expect(nodes.some((node) => node.label === "Appeal upheld")).toBe(false);
   });
 });
