@@ -24,6 +24,8 @@ import {
 import { createCookie } from "react-router";
 
 import { PRESET_CATEGORIES, snapshotOf } from "../app/core/category";
+import { t, type Lang } from "../app/i18n";
+import { CATEGORY_GROUPS } from "../app/worker/category-group";
 import { assertCents } from "../app/core/money";
 import { preconditionOf } from "../app/core/marketplace/shared";
 import { EQUIPMENT_IDS } from "../app/core/equipment";
@@ -7213,6 +7215,131 @@ test.describe.serial("主链路", () => {
       if (jobC !== null) {
         await cancelE2eJob("requester-1", jobC.id);
       }
+    }
+  });
+
+  // 地图大类图例与弹出卡片大类图标（#2725 Browser check）：393×852 下
+  // 地图框内顶部 5 项图例（顺序、data-category-group、色点颜色、名称与
+  // CATEGORY_GROUPS 一致），切中文名称换成中文、最多两行、地图框底边
+  // 不动（图例在框内只压缩画布）；点开聚合点，弹出框里每张工单前的
+  // 小图标 data-category-group 与该标注一致；新开列表视图没有图例。
+  // 两张单用别的 spec 没用过的 Grey Lynn + rubbish-removal（movingDelivery
+  // 单类点），聚合点不被主链路其他 general-repair 单混成 mixed。
+  test("worker-1 可抢列表：地图大类图例与弹出卡片大类图标（#2725）", async () => {
+    const area = { suburb: "Grey Lynn", city: "Auckland" };
+    const jobA = await publishE2eJob("requester-1", "E2E map legend job A", "rubbish-removal", undefined, undefined, area);
+    const jobB = await publishE2eJob("requester-1", "E2E map legend job B", "rubbish-removal", undefined, undefined, area);
+    const page = workerPage!;
+    const originalViewport = page.viewportSize();
+    const blockTiles = (route: { abort(): Promise<void> }) => route.abort();
+    await page.route("https://basemaps.linz.govt.nz/**", blockTiles);
+    const hexToRgb = (hex: string) => {
+      const n = Number.parseInt(hex.slice(1), 16);
+      return `rgb(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255})`;
+    };
+    const frame = page.getByTestId("job-map");
+    /** 图例逐项断言，返回各项所在行的 top（去重后即行数）与框底边。 */
+    const expectLegend = async (lang: Lang) => {
+      const legend = frame.getByRole("list", {
+        name: t(lang, "worker.jobs.map.legendLabel"),
+        exact: true,
+      });
+      await expect(legend).toBeVisible();
+      const items = legend.getByRole("listitem");
+      await expect(items).toHaveCount(CATEGORY_GROUPS.length);
+      await expect(items).toHaveText(
+        CATEGORY_GROUPS.map((group) => t(lang, group.nameKey)),
+      );
+      const facts = await items.evaluateAll((els) =>
+        els.map((el) => ({
+          key: (el as HTMLElement).dataset.categoryGroup,
+          color: getComputedStyle(el.querySelector("span")!).backgroundColor,
+          top: Math.round(el.getBoundingClientRect().top),
+        })),
+      );
+      expect(facts.map(({ key, color }) => ({ key, color }))).toEqual(
+        CATEGORY_GROUPS.map((group) => ({
+          key: group.key,
+          color: hexToRgb(group.color),
+        })),
+      );
+      // 393px 下允许换行，但最多两行；不出现横向滚动。
+      expect(new Set(facts.map((fact) => fact.top)).size).toBeLessThanOrEqual(2);
+      expect(
+        await page.evaluate(() => document.documentElement.scrollWidth),
+      ).toBeLessThanOrEqual(393);
+      // 图例在地图框内（框内顶部），框高按 frame 的定高不变。
+      const legendBox = await legend.boundingBox();
+      const frameBox = await frame.boundingBox();
+      expect(legendBox).not.toBeNull();
+      expect(frameBox).not.toBeNull();
+      expect(legendBox!.y).toBeGreaterThanOrEqual(frameBox!.y);
+      expect(legendBox!.y + legendBox!.height).toBeLessThanOrEqual(
+        frameBox!.y + frameBox!.height,
+      );
+      return Math.round(frameBox!.y + frameBox!.height);
+    };
+    try {
+      await page.setViewportSize({ width: 393, height: 852 });
+      await page.goto("/worker/jobs?view=map");
+      await expect(frame.locator(".leaflet-container")).toBeVisible();
+      const bottomEn = await expectLegend("en");
+
+      // 切中文：名称换成中文，地图框底边 y 与切换前相同。
+      await switchLang(page, "zh-CN", "/worker/jobs?view=map");
+      await expect(frame.locator(".leaflet-container")).toBeVisible();
+      const bottomZh = await expectLegend("zh-CN");
+      expect(bottomZh).toBe(bottomEn);
+
+      // 点开 Grey Lynn 聚合点：弹出框里 2 张工单前各有一个大类小图标，
+      // data-category-group 与标注一致（movingDelivery）。
+      const cluster = frame.getByRole("img", {
+        name: "Grey Lynn, Auckland 有 2 张单：运输搬运",
+        exact: true,
+      });
+      await expect(cluster).toHaveText("2");
+      const markerGroup = await cluster.evaluate(
+        (el) =>
+          (el.closest("[data-category-group]") as HTMLElement | null)?.dataset
+            .categoryGroup ??
+          (el.querySelector("[data-category-group]") as HTMLElement | null)
+            ?.dataset.categoryGroup,
+      );
+      expect(markerGroup).toBe("movingDelivery");
+      await cluster.click();
+      const popup = frame.locator(".leaflet-popup-content");
+      for (const job of [jobA, jobB]) {
+        const link = popup.locator(`a[href="/worker/jobs/${job.id}"]`);
+        await expect(link).toHaveCount(1);
+        // 图标与卡片同在一行容器里：卡片外包一层，图标是该容器第一个子元素。
+        const icon = link.locator(
+          "xpath=ancestor::div[span[@data-category-group]][1]/span[@data-category-group]",
+        );
+        await expect(icon).toHaveCount(1);
+        await expect(icon).toBeVisible();
+        await expect(icon).toHaveAttribute("data-category-group", markerGroup!);
+        await expect(icon).toHaveAttribute("aria-hidden", "true");
+      }
+      await expect(popup.locator("span[data-category-group]")).toHaveCount(2);
+
+      // 新开页面直接进列表视图：没有图例。
+      await page.goto("/worker/jobs");
+      await expect(page.locator(`ul a[href="/worker/jobs/${jobA.id}"]`)).toHaveCount(1);
+      await expect(
+        page.getByRole("list", { name: "类型图例", exact: true }),
+      ).toHaveCount(0);
+      await expect(page.getByTestId("job-map-legend")).toHaveCount(0);
+    } finally {
+      await switchLang(page, "en", "/worker/jobs");
+      await expect(
+        page.getByRole("list", { name: "Job types", exact: true }),
+      ).toHaveCount(0);
+      await page.unroute("https://basemaps.linz.govt.nz/**", blockTiles);
+      if (originalViewport !== null) {
+        await page.setViewportSize(originalViewport);
+      }
+      await cancelE2eJob("requester-1", jobA.id);
+      await cancelE2eJob("requester-1", jobB.id);
     }
   });
 

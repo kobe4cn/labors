@@ -61,6 +61,8 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.jobs.map.group.repairInstall": "维修安装",
   "worker.jobs.map.group.licensedTrades": "持证工种",
   "worker.jobs.map.group.other": "其他",
+  // 图例的可访问名（#2725，地图框内顶部的大类图例）。
+  "worker.jobs.map.legendLabel": "类型图例",
   "worker.jobs.map.markerLabel": "{area} 有 {count} 张单：{groups}",
   "worker.jobs.map.markerLabelOne": "{area} 有 {count} 张单：{groups}",
   "worker.jobs.map.closeCards": "关闭",

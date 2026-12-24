@@ -169,6 +169,24 @@ describe("架构：Leaflet 只在地图视图按需加载（#2575，ADR 0020）"
     expect(reached.has("app/worker/category-group.ts")).toBe(false);
   });
 
+  // #2725：图例与弹出卡片图标（job-map-legend.tsx）静态引
+  // category-group.ts，同样只能跟地图 lazy chunk 走。
+  it("worker.jobs.tsx 的静态 import 图也到不了 job-map-legend（图例与卡片图标不进列表首屏 bundle）", () => {
+    const reached = reachableFiles("app/routes/worker.jobs.tsx");
+    expect(reached.has("app/worker/job-map-legend.tsx")).toBe(false);
+  });
+
+  // 防守卫空过：地图视图静态引图例、图例静态引归类表——链条在（去掉
+  // 任何一环，上面两条到不了 X 的断言就名存实亡）。
+  it("守卫不是空过：job-map-view.tsx 静态引 job-map-legend，job-map-legend 静态引 category-group", () => {
+    expect(
+      staticImportSpecifiers(sourceOf("app/worker/job-map-view.tsx")),
+    ).toContain("./job-map-legend");
+    expect(
+      staticImportSpecifiers(sourceOf("app/worker/job-map-legend.tsx")),
+    ).toContain("./category-group");
+  });
+
   it("守卫不是空过：job-map-view.tsx 自己的静态说明符里就是有 leaflet / maplibre 与它们的 CSS", () => {
     const specifiers = staticImportSpecifiers(sourceOf("app/worker/job-map-view.tsx"));
     expect(specifiers).toContain("leaflet");

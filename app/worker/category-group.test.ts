@@ -13,6 +13,7 @@ import {
   UNKNOWN_COLOR,
   categoryGroupOf,
   escapeHtml,
+  groupStyle,
   markerHtml,
   type MarkerRow,
 } from "./category-group";
@@ -88,6 +89,28 @@ describe("categoryGroupOf", () => {
     expect(categoryGroupOf("general-repair")).toBe("repairInstall");
     expect(categoryGroupOf("locksmith")).toBe("licensedTrades");
     expect(categoryGroupOf("gasfitting")).toBe("licensedTrades");
+  });
+});
+
+// #2725：图例与弹出卡片图标的取色取图统一走 groupStyle——标注、图例、
+// 卡片三处同一套颜色图标，改这里三处一起变。
+describe("groupStyle", () => {
+  it("5 个大类的颜色与图标和归类表逐项一致", () => {
+    for (const group of CATEGORY_GROUPS) {
+      expect(groupStyle(group.key), group.key).toEqual({
+        color: group.color,
+        icon: group.icon,
+      });
+    }
+  });
+
+  it("unknown 回落中性灰 UNKNOWN_COLOR + 中性圆点图标", () => {
+    const style = groupStyle("unknown");
+    expect(style.color).toBe(UNKNOWN_COLOR);
+    expect(style.icon).toContain("<svg");
+    expect(style.icon).toContain("<circle");
+    // 中性圆点用 fill 而不是 stroke（形状区别，不只靠颜色）。
+    expect(style.icon).toContain('fill="currentColor"');
   });
 });
 
