@@ -220,6 +220,10 @@ const IV_REVIEW_OTHER_WORKER_PHONE = "+642100025923";
 // 避开 60 秒发码限频）。
 const IV_APPROVE_WORKER_PHONE = "+642100025930";
 const IV_APPROVE_OPERATOR_PHONE = "+642100025931";
+// #2754 Operator 确认工作权利类型、录签证项的专用号：现建的 Worker（rawRepo，
+// 没有核验记录，走 UI 提交开放工签）与现建的 general Operator。
+const IV_WR_REVIEW_WORKER_PHONE = "+642100027540";
+const IV_WR_REVIEW_OPERATOR_PHONE = "+642100027541";
 // #2644 两个标签页同时提交核验的专用号：现建的已核验 Worker（repo 现建，
 // 自动附 verified 记录），不复用种子 worker，避开 60 秒发码限频。
 const IV_TWO_TABS_WORKER_PHONE = "+642100026440";
@@ -13981,6 +13985,9 @@ test.describe.serial("主链路", () => {
       idPhotoRef: idRef,
       selfieRef,
       submittedAt: new Date(),
+      // #2756：这条记录会成为 worker-1 的最新 verified，必须带工作权利
+      //（公民），否则 worker-1 之后的 Grab 全被门槛拦下。
+      workRightsType: "citizen",
     });
     expect(submitted.ok).toBe(true);
     const reviewed = await identity.review(recordId, {
@@ -14625,6 +14632,9 @@ test.describe.serial("主链路", () => {
         ),
         selfieRef: ref,
         submittedAt: new Date(),
+        // #2756：verified 的最新记录要带公民工作权利，Worker 后面的 Grab
+        // 才不被门槛拦下（pending / rejected 的记录带不带都不影响判定）。
+        workRightsType: "citizen",
       });
       expect(result.ok).toBe(true);
       if (outcome === "verified") {
@@ -14657,6 +14667,8 @@ test.describe.serial("主链路", () => {
       idPhotoRef: idRef,
       selfieRef,
       submittedAt: new Date(),
+      // #2756：当前头像这条是 worker 的最新 verified，带公民工作权利。
+      workRightsType: "citizen",
     });
     expect(submitted.ok).toBe(true);
     const reviewed = await identity.review(recordId, {
@@ -24367,6 +24379,9 @@ test.describe.serial("主链路", () => {
         idPhotoRef: `e2e-2519-id-${crypto.randomUUID()}`,
         selfieRef: `e2e-2519-selfie-${crypto.randomUUID()}`,
         submittedAt: new Date(),
+        // #2756：核验通过记录带公民工作权利，通过后 Grab 才放行；过期
+        // 场景拦人的是证件有效期，与工作权利无关。
+        workRightsType: "citizen",
       });
       if (!submitted.ok) throw new Error(`submit: ${submitted.error}`);
       return submitted.record.id;
@@ -24639,7 +24654,35 @@ test.describe.serial("主链路", () => {
   test("工作权利：Other visa 禁用提交，驾照加公民缺证明报错，NZ 护照加公民免证明提交后待审核，zh-CN 显示中文（#2753）", async ({
     browser,
   }) => {
-    await repo.createUser({ phone: IV_WORK_RIGHTS_WORKER_PHONE, role: "worker" });
+    // #2756 起种子（repo.createUser 自动核验）带公民工作权利；#2753 要的
+    // 是「已核验、工作权利为空」的存量 Worker：rawRepo 建号后经 Store 补
+    // 一条不带工作权利类型的 verified 记录（对齐存量数据）。
+    const workRightsWorker = await rawRepo.createUser({
+      phone: IV_WORK_RIGHTS_WORKER_PHONE,
+      role: "worker",
+    });
+    const legacyStore = new PostgresIdentityVerificationStore(pool);
+    const legacyId = crypto.randomUUID();
+    const legacySubmitted = await legacyStore.submit({
+      id: legacyId,
+      workerId: workRightsWorker.id,
+      documentType: "nz_driver_licence",
+      expiresOn: "2030-01-01",
+      idPhotoRef: `e2e-2753-id-${crypto.randomUUID()}`,
+      selfieRef: `e2e-2753-selfie-${crypto.randomUUID()}`,
+      submittedAt: new Date(),
+    });
+    expect(legacySubmitted.ok).toBe(true);
+    const legacyReviewed = await legacyStore.review(legacyId, {
+      verified: true,
+      reviewerId: "operator-1",
+      at: new Date(),
+      legalNameEnc:
+        "v1:AAAAAAAAAAAAAAAA:BBBBBBBBBBBBBBBBBBBBBB==:RTJlTGVnYWxOYW1l",
+      idNumberEnc:
+        "v2:CCCCCCCCCCCCCCCC:DDDDDDDDDDDDDDDDDDDDDD==:RTJlSWROdW1iZXI=",
+    });
+    expect(legacyReviewed.ok).toBe(true);
     const context = await browser.newContext({ baseURL: process.env.E2E_BASE_URL });
     try {
       const page = await context.newPage();
@@ -25212,6 +25255,10 @@ test.describe.serial("主链路", () => {
       const number = row.getByLabel("ID number");
       const approve = row.getByRole("button", { name: "Approve" });
       await expect(expiry).toHaveValue(submittedExpiry);
+      // #2754：通过必须确认工作权利类型（种子记录没提交类型），选公民。
+      await row
+        .getByLabel("Work rights type", { exact: true })
+        .selectOption("citizen");
 
       // 清空三项点通过：三个字段各自报错，记录仍在队列。
       await expiry.fill("");
@@ -25328,6 +25375,164 @@ test.describe.serial("主链路", () => {
         workerPage.getByRole("heading", { level: 1, name: "Jobs" }),
       ).toBeVisible();
       await expect(workerPage.locator("#identity")).toHaveCount(0);
+    } finally {
+      await workerContext.close();
+      await operatorContext.close();
+    }
+  });
+
+  // #2754（工作权利核验 4/10）：Worker 走 UI 交一条开放工签（护照、另一
+  // 国家、带证明）的核验；general Operator 在 /operator/identity 看到工作
+  // 权利类型、签发国和证明图，与证件照、自拍并排；通过表单的类型预填开放
+  // 工签，不填签证到期日点通过：到期日报错（400），记录仍在队列；补填到期
+  // 日后通过：离开队列，页面与 .data 都不出现签证号明文和密文；查库签证号
+  // 是密文、用 "visaNumber" 字段域解得回原文。恶意输入、到期日边界与权限
+  // 门禁由 app/core/identity-review.test.ts、app/routes/operator.identity.test.ts
+  // 覆盖。
+  test("工作权利审核：显示类型与证明，开放工签缺签证到期日报错，补填后通过、签证号加密且不回显（#2754）", async ({
+    browser,
+  }) => {
+    const worker = await rawRepo.createUser({
+      phone: IV_WR_REVIEW_WORKER_PHONE,
+      role: "worker",
+    });
+    await repo.createUser({
+      phone: IV_WR_REVIEW_OPERATOR_PHONE,
+      role: "operator",
+      operatorPermission: "general",
+    });
+    const year = new Date().getFullYear();
+    const idExpiry = `${year + 3}-06-30`;
+    const visaExpiry = `${year + 2}-05-31`;
+    const visaNumber = "VZ2754E2E";
+
+    const workerContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const operatorContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const workerPage = await workerContext.newPage();
+      await login(workerPage, IV_WR_REVIEW_WORKER_PHONE, "/worker/identity");
+      await workerPage.getByLabel("Document type").selectOption("passport");
+      await workerPage.getByLabel("ID expiry date").fill(idExpiry);
+      await workerPage.getByLabel("Open work visa that allows self-employment").check();
+      await workerPage.getByLabel("Passport issuing country").selectOption("other");
+      await workerPage
+        .locator('input[name="workRightsProof"]')
+        .setInputFiles({ ...PLACEHOLDER_PHOTO, name: "evisa.png" });
+      await workerPage.locator('input[name="idPhoto"]').setInputFiles(PLACEHOLDER_PHOTO);
+      await workerPage
+        .locator('input[name="selfie"]')
+        .setInputFiles({ ...PLACEHOLDER_PHOTO, name: "selfie.png" });
+      await workerPage.getByRole("button", { name: "Submit for review" }).click();
+      await expect(workerPage.getByTestId("identity-status")).toHaveText(
+        "Under review",
+      );
+
+      const operatorPage = await operatorContext.newPage();
+      await login(operatorPage, IV_WR_REVIEW_OPERATOR_PHONE, "/operator/identity");
+      const row = operatorPage
+        .locator("main")
+        .locator("div")
+        .filter({ has: operatorPage.getByRole("button", { name: "Approve" }) })
+        .filter({ hasText: worker.id })
+        .last();
+      await expect(row).toHaveCount(1);
+
+      // 工作权利类型、签发国、证明图（与证件照、自拍同一行并排）。
+      await expect(
+        row.getByText("Open work visa that allows self-employment").first(),
+      ).toBeVisible();
+      await expect(row.getByText("Another country")).toBeVisible();
+      const photos = [
+        row.getByRole("img", { name: "ID photo submitted by the Worker" }),
+        row.getByRole("img", { name: "Selfie submitted by the Worker" }),
+        row.getByRole("img", { name: "Work rights proof submitted by the Worker" }),
+      ];
+      for (const photo of photos) {
+        await expect(photo).toBeVisible();
+        await expect(photo).toHaveAttribute("src", /^\/photos\/[0-9a-f-]{36}$/);
+        await expect
+          .poll(() => photo.evaluate((img: HTMLImageElement) => img.naturalWidth))
+          .toBeGreaterThan(0);
+      }
+      const tops = await Promise.all(
+        photos.map(async (photo) => Math.round((await photo.boundingBox())!.y)),
+      );
+      expect(new Set(tops).size).toBe(1);
+
+      const type = row.getByLabel("Work rights type", { exact: true });
+      const visaExpiryInput = row.getByLabel("Visa expiry date");
+      const visaNumberInput = row.getByLabel("Visa number");
+      const approve = row.getByRole("button", { name: "Approve" });
+      await expect(type).toHaveValue("open_work_visa");
+      await row.getByLabel("Legal name on ID").fill("Aroha Visa E2E");
+      await row.getByLabel("ID number").fill("LA2754E2E");
+      await visaNumberInput.fill(visaNumber);
+
+      // 不填签证到期日点通过：到期日报错，记录仍在队列。
+      const [missingResponse] = await Promise.all([
+        operatorPage.waitForResponse(
+          (response) =>
+            response.url().includes("/operator/identity") &&
+            response.request().method() === "POST",
+        ),
+        approve.click(),
+      ]);
+      expect(missingResponse.status()).toBe(400);
+      expect(await missingResponse.text()).not.toContain(visaNumber);
+      await expect(
+        row.getByText("Enter a valid visa expiry date, today or later."),
+      ).toBeVisible();
+      await expect(visaExpiryInput).toHaveAttribute("aria-invalid", "true");
+      await expect(operatorPage.locator("main").getByText(worker.id)).toHaveCount(1);
+
+      // 补填到期日后通过：离开队列，页面与 .data 都不出现签证号。
+      await visaExpiryInput.fill(visaExpiry);
+      await approve.click();
+      await expect(operatorPage).toHaveURL(/\/operator\/identity\?done=approved$/);
+      await expect(operatorPage.getByRole("status")).toHaveText(
+        "Verification approved.",
+      );
+      await expect(operatorPage.locator("main").getByText(worker.id)).toHaveCount(0);
+
+      const stored = await pool.query<{
+        status: string;
+        work_rights_type: string;
+        visa_expires_on: string;
+        visa_number_enc: string;
+      }>(
+        `SELECT status, work_rights_type,
+                to_char(visa_expires_on, 'YYYY-MM-DD') AS visa_expires_on,
+                visa_number_enc
+           FROM worker_identity_verifications
+          WHERE worker_id = $1`,
+        [worker.id],
+      );
+      expect(stored.rows).toHaveLength(1);
+      const record = stored.rows[0]!;
+      expect(record.status).toBe("verified");
+      expect(record.work_rights_type).toBe("open_work_visa");
+      expect(record.visa_expires_on).toBe(visaExpiry);
+      expect(record.visa_number_enc).not.toContain(visaNumber);
+      expect(decryptSensitiveText("visaNumber", worker.id, record.visa_number_enc)).toBe(
+        visaNumber,
+      );
+
+      for (const path of ["/operator/identity", `/operator/workers/${worker.id}`]) {
+        await operatorPage.goto(path);
+        const html = await operatorPage.content();
+        expect(html).not.toContain(visaNumber);
+        expect(html).not.toContain(record.visa_number_enc);
+        const dataResponse = await operatorPage.request.get(`${path}.data`);
+        expect(dataResponse.status()).toBe(200);
+        const body = await dataResponse.text();
+        expect(body).not.toContain(visaNumber);
+        expect(body).not.toContain(record.visa_number_enc);
+        expect(body).not.toContain("visaNumberEnc");
+      }
     } finally {
       await workerContext.close();
       await operatorContext.close();
