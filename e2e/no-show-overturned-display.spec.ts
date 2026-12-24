@@ -289,14 +289,15 @@ test.describe.serial("No-show 误判成立显示场景", () => {
       { viewport: IPHONE_15, storageState: operatorState },
       async (page) => {
         await page.goto("/operator/disputes");
-        // 队列里这一行：来源是「No-show appeal」，按本单详情链接定位并
-        // 先断言唯一（队列里同标题的多行也不会点错）。
+        // 队列里这一行：按本单详情链接定位（链接 href 带本单 Assignment
+        // id，标题相同的多行也点不错），来源是「No-show appeal」。
         const link = page.locator(
           `a[href="/operator/disputes/${assignmentId}"]`,
         );
         await expect(link).toHaveCount(1);
         await expect(link).toHaveText(JOB_TITLE);
-        const row = page.getByRole("row").filter({ hasText: JOB_TITLE });
+        const row = page.getByRole("row").filter({ has: link });
+        await expect(row).toHaveCount(1);
         await expect(row.getByText("No-show appeal", { exact: true })).toBeVisible();
         await link.click();
         await expect(page).toHaveURL(`/operator/disputes/${assignmentId}`);
