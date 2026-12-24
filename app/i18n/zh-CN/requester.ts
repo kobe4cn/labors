@@ -358,6 +358,7 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // GLOSSARY 保留英文（同 worker.assignment.noShow.title）。退款金额两行
   // 照 ADR 0004 分开展示，refundNote 写明取消即全退。
   "requester.jobDetail.noShow.title": "工人已被判定 No-show（未到场）",
+  "requester.jobDetail.noShow.titleOverturned": "No-show 判定已撤销",
   "requester.jobDetail.noShow.markedAt": "判定时间",
   "requester.jobDetail.noShow.autoCancelAt": "自动取消时限",
   "requester.jobDetail.noShow.refundNote":

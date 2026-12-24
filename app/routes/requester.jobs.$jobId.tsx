@@ -2735,15 +2735,20 @@ export default function RequesterJobDetailPage() {
   // 标题旁徽章（#2163，#956 拆）：资金裁决经财务确认结案后 Assignment 仍
   // 停在 disputed（#22 决定 2A），徽章按共用口径换成 disputeResolved。
   const badgeStatus = disputeBadgeStatus(status, dispute?.kind === "resolved");
+  // 误判成立且 Job 仍是 grabbed（#2770）：状态签换成 disputeResolved 的
+  // 色调与图标（neutral + CheckCircle）——「已撤销」不是灰色叉的口气。
+  // 与撤销文案同用这个组合条件切换；Job 已取消 / 已放出的 No-show 单
+  // （cancelNoShow 为假）不走这里，状态签照旧显示 Job 状态。
+  const noShowOverturnedGrabbed =
+    cancelNoShow && noShowOverturnedAtText !== null;
   // 状态签文案（#2734）：判了 No-show 且 Job 仍是 grabbed 时用 No-show
   // 专用文案，误判成立换成撤销文案；其余（含取消 / 放出后的 No-show
   // 单）按共用映射显示 Job 状态。
   let statusBadgeKey: MessageKey;
   if (cancelNoShow) {
-    statusBadgeKey =
-      noShowOverturnedAtText !== null
-        ? "requester.status.noShowOverturned"
-        : "requester.status.noShow";
+    statusBadgeKey = noShowOverturnedGrabbed
+      ? "requester.status.noShowOverturned"
+      : "requester.status.noShow";
   } else {
     statusBadgeKey = requesterStatusKey(badgeStatus, isDelivery);
   }
@@ -2759,12 +2764,13 @@ export default function RequesterJobDetailPage() {
             {/* 已判 No-show 且 Job 仍是 grabbed（#2660 #2651 验收遗留）：
                 状态签用 No-show 专用文案，不再显示「工人已退出」——
                 Worker 并没有主动退出，是被规则判定的。误判成立（#2734）
-                时换成撤销文案；Job 已取消 / 重新放出成 open 时状态签
-                照旧显示 Job 状态——那才是 Requester 要知道的当前状态，
-                撤销这件事在 No-show 卡片里完整展示（#2734 的
-                sandcastle:decided 选 A）。 */}
+                时换成撤销文案，色调与图标同用 disputeResolved 的
+                neutral + CheckCircle（#2770）；Job 已取消 / 重新放出成
+                open 时状态签照旧显示 Job 状态——那才是 Requester 要知道
+                的当前状态，撤销这件事在 No-show 卡片里完整展示（#2734
+                的 sandcastle:decided 选 A）。 */}
             <StatusBadge
-              status={badgeStatus}
+              status={noShowOverturnedGrabbed ? "disputeResolved" : badgeStatus}
               label={t(lang, statusBadgeKey)}
             />
           </span>
@@ -3171,7 +3177,13 @@ export default function RequesterJobDetailPage() {
         noShowReopenedAtText !== null) && (
         <Card>
           <h2 className="text-base font-semibold">
-            {t(lang, "requester.jobDetail.noShow.title")}
+            {/* 标题（#2770）：只有误判成立且 Job 仍 grabbed 才换成「已
+                撤销」口气；已取消 / 已放出的撤销卡走同一个分支，标题
+                照旧——canReopen 之类的说明不出现（#2734 的决定），当前
+                状态由状态签表达。 */}
+            {noShowOverturnedGrabbed
+              ? t(lang, "requester.jobDetail.noShow.titleOverturned")
+              : t(lang, "requester.jobDetail.noShow.title")}
           </h2>
           {noShowOverturnedAtText !== null ? (
             /* 误判成立（#2734）：整卡换成撤销标记、裁定时间一行与时间线
