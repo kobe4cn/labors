@@ -7343,6 +7343,114 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 聚合点按 44px 屏幕距离合并（#2737 Browser check）：390×844 下选
+  // 10 km，Ellerslie 与 Mount Wellington 相距不到 44px、只出现一个合并
+  // 点，数字是成员单数之和，aria-label 列出成员 suburb（en 用 "; "
+  // 连接、没有单 suburb 标注的「: 大类名」）；点开合并点先放大
+  //（data-zoom 变大）、成员各自成标注；切中文后同一合并点是
+  //「…、…共有 N 张单」。同库别的用例留下的开放单也可能并进来，成员和
+  // 总数不写死：总数按列表里各成员区域的单数加起来对。
+  test("worker-1 可抢列表：地图聚合点按屏幕距离合并、点开放大分开、中文文案（#2737）", async () => {
+    const ellerslie = { suburb: "Ellerslie", city: "Auckland" };
+    const jobE = await publishE2eJob("requester-1", "E2E map merge job Ellerslie", "general-repair", undefined, undefined, ellerslie);
+    const jobM = await publishE2eJob("requester-1", "E2E map merge job Mount Wellington");
+    const page = workerPage!;
+    const originalViewport = page.viewportSize();
+    const blockTiles = (route: { abort(): Promise<void> }) => route.abort();
+    await page.route("https://basemaps.linz.govt.nz/**", blockTiles);
+    const frame = page.getByTestId("job-map");
+    const canvas = frame.getByTestId("job-map-canvas");
+    const zoomAnim = frame.locator(".leaflet-zoom-anim");
+    const readZoom = async () => Number(await canvas.getAttribute("data-zoom"));
+    const settledZoom = async (): Promise<number> => {
+      await expect(zoomAnim).toHaveCount(0);
+      await expect(canvas).toHaveAttribute("data-zoom", /^\d+(\.\d+)?$/);
+      return readZoom();
+    };
+    // 进地图视图并选 10 km（半径是组件状态，换页 / 切语言后回到 20 km）。
+    const openMapAt10Km = async (tenKmLabel: string) => {
+      await page.goto("/worker/jobs?view=map");
+      await expect(frame.locator(".leaflet-container")).toBeVisible();
+      const zoom20 = await settledZoom();
+      const button = frame.getByRole("button", { name: tenKmLabel, exact: true });
+      await button.click();
+      await expect(button).toHaveAttribute("aria-pressed", "true");
+      await expect.poll(readZoom).toBeGreaterThan(zoom20);
+      return settledZoom();
+    };
+    // 合并点的 aria-label 没有「:」/「：」（单 suburb 标注才接大类名）。
+    const mergedEn = frame.getByRole("img", {
+      name: /^\d+ jobs in (?=[^:]*Ellerslie, Auckland)(?=[^:]*Mount Wellington, Auckland)[^:]*$/,
+    });
+    const mergedZh = frame.getByRole("img", {
+      name: /^(?=[^：]*Ellerslie, Auckland)(?=[^：]*Mount Wellington, Auckland)[^：]*共有 \d+ 张单$/,
+    });
+    const singleEllerslie = frame.getByRole("img", {
+      name: /^\d+ jobs? in Ellerslie, Auckland:/,
+    });
+    const singleMountWellington = frame.getByRole("img", {
+      name: /^\d+ jobs? in Mount Wellington, Auckland:/,
+    });
+    try {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await openMapAt10Km("10 km");
+
+      // 10 km：两个 suburb 只有一个合并点、没有各自的标注，角标是合计数。
+      await expect(mergedEn).toHaveCount(1);
+      await expect(singleEllerslie).toHaveCount(0);
+      await expect(singleMountWellington).toHaveCount(0);
+      const labelEn = (await mergedEn.getAttribute("aria-label"))!;
+      const [, totalText, areasText] = /^(\d+) jobs in (.+)$/.exec(labelEn)!;
+      const total = Number(totalText);
+      await expect(mergedEn).toHaveText(String(total));
+      const members = areasText!.split("; ");
+      expect(members).toEqual(
+        expect.arrayContaining(["Ellerslie, Auckland", "Mount Wellington, Auckland"]),
+      );
+
+      // 合计数 = 列表里各成员区域的单数之和。
+      await page.goto("/worker/jobs");
+      await expect(page.locator(`ul a[href="/worker/jobs/${jobE.id}"]`)).toHaveCount(1);
+      let sum = 0;
+      for (const area of members) {
+        sum += await page
+          .locator("ul a[href^='/worker/jobs/']")
+          .filter({ hasText: area })
+          .count();
+      }
+      expect(sum).toBe(total);
+
+      // 点开合并点：先放大（data-zoom 变大），成员各自成标注、不弹列表。
+      const zoom10 = await openMapAt10Km("10 km");
+      await expect(mergedEn).toHaveCount(1);
+      await mergedEn.click();
+      await expect.poll(readZoom).toBeGreaterThan(zoom10);
+      await settledZoom();
+      await expect(mergedEn).toHaveCount(0);
+      await expect(singleEllerslie).toHaveCount(1);
+      await expect(singleMountWellington).toHaveCount(1);
+      await expect(frame.locator(".leaflet-popup")).toHaveCount(0);
+
+      // 中文：同一合并点的 aria-label 是「…、…共有 N 张单」。
+      await switchLang(page, "zh-CN", "/worker/jobs?view=map");
+      await openMapAt10Km("10 公里");
+      await expect(mergedZh).toHaveCount(1);
+      await expect(mergedZh).toHaveAttribute(
+        "aria-label",
+        `${members.join("、")}共有 ${total} 张单`,
+      );
+      await expect(mergedZh).toHaveText(String(total));
+    } finally {
+      await switchLang(page, "en", "/worker/jobs");
+      await page.unroute("https://basemaps.linz.govt.nz/**", blockTiles);
+      if (originalViewport !== null) {
+        await page.setViewportSize(originalViewport);
+      }
+      await cancelE2eJob("requester-1", jobE.id);
+      await cancelE2eJob("requester-1", jobM.id);
+    }
+  });
+
   // 底图两条路径（#2635 Browser check）：上一条用例把 LINZ 全挡掉、走的
   // 是「样式拿不到 → 退回栅格」；这里补另外两条。
   // 1. 有 WebGL：style.json 用 page.route 回一份只有背景层的最小样式（不连
