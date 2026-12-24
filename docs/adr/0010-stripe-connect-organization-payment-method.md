@@ -6,7 +6,7 @@
 
 个人 Requester 在发布 Job 时当场付款，支持卡、Apple Pay 和 Google Pay。
 
-每个 Organization 对应一个 Stripe Customer。Organization 的管理员先绑定付款方式（公司卡或 NZ BECS Direct Debit），绑定时用 SetupIntent 取得离线扣款授权。之后 Member 以 Organization 名义发布 Job 时，平台用这个已保存的付款方式离线扣款，Member 本人不接触卡号。哪些 Member 可以用这个付款方式、单张 Job 金额上限多少，都由平台自己的 Member 权限控制，不依赖 Stripe。
+每个 Organization 对应一个 Stripe Customer。Organization 的管理员先绑定付款方式（公司卡或 NZ BECS Direct Debit），绑定时用 SetupIntent 取得离线扣款授权。之后 Member 以 Organization 名义发布 Job 时，平台用这个已保存的付款方式离线扣款，Member 本人不接触卡号。哪些 Member 可以用这个付款方式、单张 Job 金额上限多少，都由平台自己的 Member 权限控制，不依赖 Stripe。（修订：[ADR 0025](0025-organization-types-and-app-layer-scoping.md) 把 Organization 扩展为多种类型，本 ADR 只适用于带 Requesting 类型的 Organization。）
 
 BECS 是延迟到账的付款方式，结算大约需要 T+2 个工作日。用 BECS 付款的 Job，要等扣款成功后才进入可抢状态。卡付款成功后，Job 立即可抢。离线扣卡如果被发卡行要求验证，Job 不发布，平台通知 Organization 管理员回来完成一次验证。
 
