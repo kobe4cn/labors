@@ -3,7 +3,8 @@
 // 瓦片请求一律用 context.route 拦下回 1×1 PNG（TILE_PATTERN / TILE_PNG），
 // 不访问外网（沙箱内网隔离，漏拦的请求会挂到超时）；waitForMapIdle 等
 // Leaflet 的缩放 / autoPan 动画停稳——动画进行中 Leaflet 会丢「+」的点击，
-// 截图也会截到半截动画；takeShot 固定 390×844 视口截图，不走整页截图
+// 截图也会截到半截动画；takeShot 出视口截图（默认 390×844、DPR 1，
+// #2738 起可按机型传视口与 DPR），不走整页截图
 // （Leaflet 的 pane / 瓦片层溢出量极大，整页截图会把地图拉成细长条）。
 import { readFile } from "node:fs/promises";
 
@@ -147,12 +148,22 @@ export async function pngSize(
   return { width: png.readUInt32BE(16), height: png.readUInt32BE(20) };
 }
 
+/** takeShot 的可选口径：视口尺寸与 DPR（截图断言比对物理像素）。 */
+export interface ShotOptions {
+  viewport?: { width: number; height: number };
+  dpr?: number;
+}
+
 /**
- * 390×844 视口截图：按票面命名存进 test-results 并挂成附件。
+ * 视口截图：按票面命名存进 test-results 并挂成附件，返回写入的文件
+ * 路径（调用方要复制到别处时用，如 #2738 的 test-results/baselines/）。
  * 不走 support/screenshot.ts 的整页截图：它按页面最大溢出量拉高视口，
  * Leaflet 的 pane / 瓦片层溢出量极大，视口会被拉到几万像素、地图跟着拉
- * 长，截出来是一条细长图。这里固定 390×844，先把 focus（地图、聚合点、
- * 弹出框）滚进视口、确认 alsoVisible 也在视口里再截，并断言截图尺寸。
+ * 长，截出来是一条细长图。默认 390×844、DPR 1（与旧口径一致，现有调用
+ * 不传 opts 行为不变）；#2738 起可传 opts 按机型出图，尺寸断言比对
+ * 视口 × DPR 的物理像素（412 × 2.625 四舍五入到 1082，同真机像素密度）。
+ * 先把 focus（地图、聚合点、弹出框）滚进视口、确认 alsoVisible 也在
+ * 视口里再截，并断言截图尺寸。
  */
 export async function takeShot(
   testInfo: TestInfo,
@@ -160,16 +171,22 @@ export async function takeShot(
   page: Page,
   focus: Locator,
   alsoVisible: Locator[] = [],
-): Promise<void> {
+  opts: ShotOptions = {},
+): Promise<string> {
+  const { viewport = MOBILE_390, dpr = 1 } = opts;
   const file = testInfo.outputPath(name);
   await focus.scrollIntoViewIfNeeded();
   for (const locator of [focus, ...alsoVisible]) {
     await expect(locator).toBeInViewport();
   }
   await page.screenshot({ path: file });
-  expect(await pngSize(file), name).toEqual(MOBILE_390);
+  expect(await pngSize(file), name).toEqual({
+    width: Math.round(viewport.width * dpr),
+    height: Math.round(viewport.height * dpr),
+  });
   await testInfo.attach(name.replace(/\.png$/, ""), {
     path: file,
     contentType: "image/png",
   });
+  return file;
 }
