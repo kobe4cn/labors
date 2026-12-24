@@ -192,6 +192,8 @@ export default {
   // 提示。{n} 由调用方用 RELIABILITY_CONFIG 的扣分替换（t 不支持插值），
   // 分数不写死在文案里。
   "worker.assignment.noShow.title": "Marked as No-show",
+  // 误判申诉成立（#2769）：卡标题换「已撤销」口气；维持 / 未申诉仍用上面的 title。
+  "worker.assignment.noShow.titleOverturned": "No-show overturned",
   "worker.assignment.noShow.markedAtLabel": "Marked at",
   "worker.assignment.noShow.deduction": "Reliability −{n}",
   "worker.assignment.noShow.timelineNode": "No-show",
