@@ -1,0 +1,1 @@
+ALTER TABLE "worker_profiles" ADD COLUMN "spoken_languages" jsonb DEFAULT '[]'::jsonb NOT NULL;

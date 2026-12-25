@@ -813,7 +813,7 @@ function otpChallengeFromRow(row: OtpChallengeRow): OtpChallenge {
   };
 }
 
-/** worker_profiles 行到 WorkerProfile：两个 jsonb 数组复制成新数组返回。 */
+/** worker_profiles 行到 WorkerProfile：jsonb 数组复制成新数组返回。 */
 function workerProfileFromRow(row: WorkerProfileRow): WorkerProfile {
   const profile: WorkerProfile = {
     userId: row.userId,
@@ -827,6 +827,10 @@ function workerProfileFromRow(row: WorkerProfileRow): WorkerProfile {
   if (row.quietStart !== null) profile.quietStart = row.quietStart;
   if (row.quietEnd !== null) profile.quietEnd = row.quietEnd;
   if (row.dailySmsLimit !== null) profile.dailySmsLimit = row.dailySmsLimit;
+  // 会说的语言（#2813）是 NOT NULL 列：空数组与缺键等价，空数组不放键。
+  if (row.spokenLanguages.length > 0) {
+    profile.spokenLanguages = [...row.spokenLanguages];
+  }
   return profile;
 }
 
@@ -839,6 +843,8 @@ function workerProfileValues(profile: WorkerProfile) {
     radiusKm: profile.radiusKm,
     categoryIds: profile.categoryIds,
     equipment: profile.equipment,
+    // ?? []：saveWorkerProfile 是整行覆盖，缺键和空数组都写空数组。
+    spokenLanguages: profile.spokenLanguages ?? [],
     // 一律 ?? null：saveWorkerProfile 是整行覆盖，缺键要能清掉旧值。
     quietStart: profile.quietStart ?? null,
     quietEnd: profile.quietEnd ?? null,
