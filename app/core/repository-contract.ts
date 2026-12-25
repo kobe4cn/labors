@@ -10,6 +10,7 @@ import {
   slashBackslash,
 } from "../test/malicious-inputs";
 import { AdditionalBonusDuplicateError } from "./additional-bonus";
+import { effectiveFeeRates } from "./fee-rates";
 import { PayoutLineAlreadySettledError } from "./payout-result";
 import type { NewPayoutBatchLine } from "./ports";
 import { PRESET_CATEGORIES, snapshotOf } from "./category";
@@ -14665,6 +14666,177 @@ export function repositoryContract(
             (mark) => mark.createdAt.getFullYear() === 2000,
           ),
         ).toBe(false);
+      });
+    });
+
+    describe("费率排期（listFeeRateSchedules / appendFeeRateSchedule）", () => {
+      // fee_rate_schedules 是迁移写入的配置、不进 truncateAll（#2883）：
+      // PG 侧追加的行跨用例、跨轮次留在共享测试库。所以排期一律用远期
+      // 时刻、每个用例用不同年份，断言按 id 查找、初始行只断「排第一」，
+      // 不断言总条数；「生效前的旧值」按追加前列表现算，不写死初始值。
+      const far = (year: number, month: number, day: number) =>
+        new Date(
+          Date.UTC(year, month - 1, day, 0, 0, 0, 0),
+        );
+
+      it("迁移后初始行存在：id initial、费率 500/0/270/30，排在第一条", async () => {
+        const schedules = await repo.listFeeRateSchedules();
+        expect(schedules.length).toBeGreaterThanOrEqual(1);
+        expect(schedules[0]).toEqual({
+          id: "initial",
+          effectiveFrom: new Date("1970-01-01T00:00:00.000Z"),
+          rates: {
+            serviceFee: { bps: 500, fixed: 0 },
+            paymentFee: { bps: 270, fixed: 30 },
+          },
+          createdAt: new Date("1970-01-01T00:00:00.000Z"),
+        });
+      });
+
+      it("追加后按 id 读回、字段一致（带 createdBy 与不带两种形态）；读回的是副本", async () => {
+        const withCreator = await repo.appendFeeRateSchedule({
+          effectiveFrom: far(2901, 6, 1),
+          rates: {
+            serviceFee: { bps: 100, fixed: 5 },
+            paymentFee: { bps: 200, fixed: 6 },
+          },
+          createdBy: "operator-1",
+          createdAt: far(2900, 6, 1),
+        });
+        const readWith = (await repo.listFeeRateSchedules()).find(
+          (schedule) => schedule.id === withCreator.id,
+        );
+        expect(readWith).toEqual({
+          id: withCreator.id,
+          effectiveFrom: far(2901, 6, 1),
+          rates: {
+            serviceFee: { bps: 100, fixed: 5 },
+            paymentFee: { bps: 200, fixed: 6 },
+          },
+          createdBy: "operator-1",
+          createdAt: far(2900, 6, 1),
+        });
+        // 读回的是副本：改它（含 rates）不影响存储（同 listCategories）。
+        readWith!.rates.serviceFee.bps = 999;
+        const reread = (await repo.listFeeRateSchedules()).find(
+          (schedule) => schedule.id === withCreator.id,
+        );
+        expect(reread!.rates.serviceFee.bps).toBe(100);
+
+        // createdBy 不带（迁移初始行之外，调用方没写操作人）读回也不带键。
+        const withoutCreator = await repo.appendFeeRateSchedule({
+          effectiveFrom: far(2901, 7, 1),
+          rates: {
+            serviceFee: { bps: 150, fixed: 0 },
+            paymentFee: { bps: 250, fixed: 35 },
+          },
+          createdAt: far(2900, 7, 1),
+        });
+        const readWithout = (await repo.listFeeRateSchedules()).find(
+          (schedule) => schedule.id === withoutCreator.id,
+        );
+        expect(readWithout).toEqual({
+          id: withoutCreator.id,
+          effectiveFrom: far(2901, 7, 1),
+          rates: {
+            serviceFee: { bps: 150, fixed: 0 },
+            paymentFee: { bps: 250, fixed: 35 },
+          },
+          createdAt: far(2900, 7, 1),
+        });
+      });
+
+      it("listFeeRateSchedules 按 effectiveFrom、createdAt 升序；只追加，不提供覆盖", async () => {
+        // 乱序追加：生效时刻倒着写、同生效时刻晚写的 createdAt 更大，
+        // 读回应按 (effectiveFrom, createdAt) 升序。
+        const late = await repo.appendFeeRateSchedule({
+          effectiveFrom: far(2902, 3, 10),
+          rates: {
+            serviceFee: { bps: 111, fixed: 1 },
+            paymentFee: { bps: 222, fixed: 2 },
+          },
+          createdAt: far(2901, 3, 5),
+        });
+        const early = await repo.appendFeeRateSchedule({
+          effectiveFrom: far(2902, 3, 1),
+          rates: {
+            serviceFee: { bps: 333, fixed: 3 },
+            paymentFee: { bps: 444, fixed: 4 },
+          },
+          createdAt: far(2901, 3, 9),
+        });
+        const sameFromLater = await repo.appendFeeRateSchedule({
+          effectiveFrom: far(2902, 3, 10),
+          rates: {
+            serviceFee: { bps: 555, fixed: 5 },
+            paymentFee: { bps: 666, fixed: 6 },
+          },
+          createdAt: far(2901, 3, 20),
+        });
+        const ids = (await repo.listFeeRateSchedules()).map(
+          (schedule) => schedule.id,
+        );
+        // 初始行（effectiveFrom 1970）排第一；本用例追加的三条按升序排，
+        // 只断言相对次序，不断言总条数（其他用例可能也追加过）。
+        expect(ids.indexOf("initial")).toBe(0);
+        expect(ids.indexOf(early.id)).toBeLessThan(ids.indexOf(late.id));
+        expect(ids.indexOf(late.id)).toBeLessThan(ids.indexOf(sameFromLater.id));
+      });
+
+      it("effectiveFeeRates：追加行生效前后分别返回旧值、新值（含正好在生效时刻）", async () => {
+        const at = far(2999, 12, 31);
+        const newRates = {
+          serviceFee: { bps: 111, fixed: 1 },
+          paymentFee: { bps: 222, fixed: 2 },
+        };
+        // 旧值按追加前列表在生效时刻前 1 ms 的结果算（共享测试库里可能
+        // 有别的用例、甚至上一轮追加的远期排期），不写死初始值；本用例
+        // 的排期在该时刻尚未生效，前后两次读到的应一致。
+        const oldValue = effectiveFeeRates(
+          await repo.listFeeRateSchedules(),
+          new Date(at.getTime() - 1),
+        );
+        await repo.appendFeeRateSchedule({
+          effectiveFrom: at,
+          rates: newRates,
+          createdBy: "operator-2",
+          createdAt: far(2998, 12, 31),
+        });
+        const after = await repo.listFeeRateSchedules();
+        // 生效时刻前 1 ms 仍是旧值。
+        expect(effectiveFeeRates(after, new Date(at.getTime() - 1))).toEqual(
+          oldValue,
+        );
+        // 正好在生效时刻返回新值（同一时刻多条取 createdAt 最晚，跨轮次
+        // 重跑写入的行值相同，结果稳定）。
+        expect(effectiveFeeRates(after, at)).toEqual(newRates);
+      });
+
+      it("同一生效时刻有多条时取 createdAt 最晚（最后录入）的一条", async () => {
+        const at = far(2910, 1, 1);
+        const earlier = await repo.appendFeeRateSchedule({
+          effectiveFrom: at,
+          rates: {
+            serviceFee: { bps: 111, fixed: 1 },
+            paymentFee: { bps: 222, fixed: 2 },
+          },
+          createdAt: far(2909, 1, 1),
+        });
+        const latest = await repo.appendFeeRateSchedule({
+          effectiveFrom: at,
+          rates: {
+            serviceFee: { bps: 333, fixed: 3 },
+            paymentFee: { bps: 444, fixed: 4 },
+          },
+          createdAt: far(2909, 1, 2),
+        });
+        expect(
+          effectiveFeeRates(await repo.listFeeRateSchedules(), at),
+        ).toEqual(latest.rates);
+        // 更早录入的同刻排期单独生效不了（被 createdAt 最晚的压住）。
+        expect(effectiveFeeRates(await repo.listFeeRateSchedules(), at)).not.toEqual(
+          earlier.rates,
+        );
       });
     });
 

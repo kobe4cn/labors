@@ -124,6 +124,7 @@ import { workerAvatarSrc as loadWorkerAvatarSrc } from "../photos/avatar-src";
 import { rejectCrossSitePost } from "../http.server";
 import { t, type Lang, type MessageKey } from "../i18n";
 import { isPlausibleId } from "../core/ids";
+import { formatExactDistance } from "../i18n/distance-format";
 import { formatDayKey, formatDateTime, formatTimeWindow } from "../i18n/datetime";
 import { formatNzd } from "../i18n/money";
 import { getLang } from "../i18n/lang.server";
@@ -2276,8 +2277,8 @@ export function shouldRevalidate({
  * 距离、超过 500 米（500 米整不算）加 Location Mismatch 标记；没有精确
  * 坐标显示按 suburb 中心点的估算、不判定。没有定位时照片水印已显示
  * 「未提供定位」、连中心点都查不到时无可展示的距离——两者都不渲染，
- * 不重复显示。t 不支持插值，{m} / {km} 由代码 split/join 填；米数满
- * 1 km 换算成一位小数的公里（Math.round 后的整数米不会出现多位小数）。 */
+ * 不重复显示。精确距离文字与 Worker 弹窗、Operator 证据页共用
+ * formatExactDistance（米数满 1 km 换算成一位小数的公里，#2847）。 */
 function AcceptanceDistanceRow({
   lang,
   check,
@@ -2286,15 +2287,13 @@ function AcceptanceDistanceRow({
   check: AcceptanceDistanceData;
 }) {
   if (check.kind === "exact") {
-    const distance =
-      check.meters < 1000
-        ? t(
-            lang,
-            "requester.jobDetail.acceptance.checkDistance.exact.meters",
-          ).split("{m}").join(String(check.meters))
-        : t(lang, "requester.jobDetail.acceptance.checkDistance.exact.km")
-            .split("{km}")
-            .join((check.meters / 1000).toFixed(1));
+    const distance = formatExactDistance(check.meters, {
+      meters: t(
+        lang,
+        "requester.jobDetail.acceptance.checkDistance.exact.meters",
+      ),
+      km: t(lang, "requester.jobDetail.acceptance.checkDistance.exact.km"),
+    });
     return (
       <p className="text-sm text-muted-foreground">
         {distance}

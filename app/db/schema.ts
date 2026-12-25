@@ -1983,6 +1983,40 @@ export const autoGrabConfig = pgTable(
 );
 
 /**
+ * 全局费率排期（#2883，GLOSSARY「Service Fee」「Payment Fee」，ADR 0033）：
+ * 全平台一套费率（Service Fee 与支付手续费）的排期表，从 effective_from
+ * 起改用新费率，读取时解析生效（不加调度任务）。只追加：撤销一条未
+ * 生效的排期不删行，在同一生效时刻追加一条当前值；每条记下操作人与
+ * 时间，先当审计依据，Audit Log（ADR 0027）上线后再补写。初始行由
+ * 迁移写入（drizzle/0101，与 DEFAULT_FEE_RATES 一致），created_by 可空
+ * （NULL 即初始行，表示「系统」），按票面不加外键。范围由命令层校验
+ * （core/fee-rates.ts），这里只兜底 ≥ 0。
+ */
+export const feeRateSchedules = pgTable(
+  "fee_rate_schedules",
+  {
+    id: text("id").primaryKey(),
+    effectiveFrom: at("effective_from"),
+    serviceFeeBps: integer("service_fee_bps").notNull(),
+    serviceFeeFixed: integer("service_fee_fixed").notNull(),
+    paymentFeeBps: integer("payment_fee_bps").notNull(),
+    paymentFeeFixed: integer("payment_fee_fixed").notNull(),
+    createdBy: text("created_by"),
+    createdAt: at("created_at"),
+  },
+  (table) => [
+    check("fee_rate_schedules_service_fee_bps_check", sql`${table.serviceFeeBps} >= 0`),
+    check("fee_rate_schedules_service_fee_fixed_check", sql`${table.serviceFeeFixed} >= 0`),
+    check("fee_rate_schedules_payment_fee_bps_check", sql`${table.paymentFeeBps} >= 0`),
+    check("fee_rate_schedules_payment_fee_fixed_check", sql`${table.paymentFeeFixed} >= 0`),
+    index("fee_rate_schedules_effective_from_created_at_idx").on(
+      table.effectiveFrom,
+      table.createdAt,
+    ),
+  ],
+);
+
+/**
  * Job 的开放阶段截止时间（#735）：发布时按配置算出、随发布写库，每张
  * Job 至多一条（job_id 主键）。放独立表而不是 jobs 加列——后续票只在
  * 发布路径读写，不带动 ports/job.ts、JOB_FIELD_ACCESS、jobFromRow 等

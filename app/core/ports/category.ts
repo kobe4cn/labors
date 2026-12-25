@@ -18,6 +18,33 @@ export interface ServiceFeeRate {
   fixed: Cents;
 }
 
+/**
+ * 全局费率（#2883，GLOSSARY「Payment Fee」，ADR 0033）：全平台一套
+ * Service Fee 与支付手续费，各按「比例（bps）+ 固定额（分）」配置，
+ * 设成 0 就不收、由平台承担。
+ */
+export interface FeeRates {
+  serviceFee: ServiceFeeRate;
+  paymentFee: ServiceFeeRate;
+}
+
+/**
+ * 一条全局费率排期（#2883，ADR 0033）：从 effectiveFrom 起改用 rates，
+ * 读取时解析生效（不加调度任务）。排期表只追加，不提供 update /
+ * delete；撤销一条未生效的排期是在同一生效时刻追加一条当前值。
+ */
+export interface FeeRateSchedule {
+  id: string;
+  effectiveFrom: Date;
+  rates: FeeRates;
+  /**
+   * 操作人：迁移写入的初始行没有（表示「系统」）。按票面不加外键；
+   * Audit Log（ADR 0027）上线后再补写。
+   */
+  createdBy?: string;
+  createdAt: Date;
+}
+
 /** Category 的参数（#8、#173）：Job 发布时按它生成快照。 */
 export interface CategoryParams {
   callOutFee: Cents;
@@ -53,6 +80,13 @@ export interface Category extends CategoryParams {
    * core 不 import app/i18n，所以不用 Lang 类型；预置类目没有该键。
    */
   names?: Record<string, string>;
+  /**
+   * 是否跟随全局费率（#2883，ADR 0033）：带 true 时发单按全局生效费率
+   * 取 Service Fee，没有这个键 = 单独设置（按自己的 serviceFeeRate）。
+   * 本票只加类型，不存库——存储和迁移由 #2876 的另一张子票做；
+   * 覆盖只覆盖 Service Fee，支付手续费始终跟随全局。
+   */
+  feeFollowsGlobal?: boolean;
 }
 
 /**
@@ -128,4 +162,18 @@ export interface CategoryRepository {
    * 不改动已有行，返回 duplicate-id——运营维护页避免 upsert 覆盖预置。
    */
   createCredentialType(type: CredentialType): Promise<CreateCredentialTypeResult>;
+
+  /**
+   * 列出全部全局费率排期（#2883，ADR 0033），按 effectiveFrom、createdAt
+   * 升序。每次读库解析（多实例约束：不在进程里缓存配置）。
+   */
+  listFeeRateSchedules(): Promise<FeeRateSchedule[]>;
+  /**
+   * 追加一条全局费率排期（#2883，ADR 0033）：只追加，生成 id 并读回；
+   * 没有 update / delete。排期越界（早于 now、晚于 now + 366 天）与
+   * 费率范围由调用方先过 validateFeeRateSchedule（core/fee-rates.ts）。
+   */
+  appendFeeRateSchedule(
+    input: Omit<FeeRateSchedule, "id">,
+  ): Promise<FeeRateSchedule>;
 }

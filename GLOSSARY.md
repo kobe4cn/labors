@@ -302,8 +302,12 @@ Outcome-based Job 中，Worker 在 Time Window 内、带定位 Check-in 后，�
 _Avoid_: 上门费、Visit fee、Cancellation fee
 
 **Service Fee**:
-平台在 Requester 付款时在 Job 价格之外单独收取的费用，用于覆盖支付成本、Guarantee、Additional Bonus 和平台抽成，不影响 Worker 的到手价格。以 Grab 为界：Grab 前 Job 过期或取消时随 Job 价格一起退还，Grab 前改价时按新价格重算、多退少补；Grab 之后一律不退，但有两个例外：因 Time Window 开始前 Abandonment 回到可抢状态的 Job，在无人再 Grab 的情况下被取消或过期时照退（ADR 0004）；No-show 导致的取消（Requester 主动取消、不处理时自动取消、重新放出后无人 Grab 过期）全额退款，包含 Service Fee，由平台承担（ADR 0022）。
+平台在 Requester 付款时在 Job 价格之外单独收取的费用，用于覆盖 Guarantee、Additional Bonus 和平台抽成，不影响 Worker 的到手价格。全平台统一一套费率，财务可排期调整（ADR 0033）；Category 可选择跟随全局或单独设置。以 Grab 为界：Grab 前 Job 过期或取消时随 Job 价格一起退还，Grab 前改价时按新价格重算、多退少补；Grab 之后一律不退，但有两个例外：因 Time Window 开始前 Abandonment 回到可抢状态的 Job，在无人再 Grab 的情况下被取消或过期时照退（ADR 0004）；No-show 导致的取消（Requester 主动取消、不处理时自动取消、重新放出后无人 Grab 过期）全额退款，包含 Service Fee，由平台承担（ADR 0022）。
 _Avoid_: 佣金、Commission、手续费、Platform fee
+
+**Payment Fee**:
+支付手续费。Requester 付款时平台按 Job 价格 + Service Fee 为基数、以「比例 + 固定额」向 Requester 另收的费用，单列展示，设为 0 时由平台承担、Requester 不付。全平台统一一套费率，财务可排期调整（ADR 0033）；始终跟随全局，Category 不能单独设置。凡退 Service Fee 的路径一并退 Payment Fee，Stripe 实扣部分由平台承担（ADR 0033）。
+_Avoid_: Processing fee、Stripe fee、刷卡费
 
 **Coupon**:
 平台发给某个 Requester（个人业主或 Organization，即 Job 的付款方）的一张抵扣凭证，在发布 Job 的首次付款中抵扣 Service Fee，最多抵到 0，不影响 Job 价格和 Worker 到手价格；一次付款最多用一张，Top-up 与 Variation 不能用。Service Fee 全额退还时 Coupon 恢复可用，Service Fee 不退时视为已用（#2534）。

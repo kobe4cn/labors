@@ -26,7 +26,7 @@ export default {
   "operator.workers.ban.reasonHelp": "The worker will see this reason.",
   "operator.workers.ban.expires": "Expiry date (optional)",
   "operator.workers.ban.expiresHelp":
-    "The ban lasts until the end of this day in NZ time. Leave empty for a ban without an expiry.",
+    "The ban lasts through this day (inclusive) in NZ time. Leave empty for a ban without an expiry.",
   "operator.workers.ban.submit": "Ban",
   "operator.workers.ban.submitting": "Banning…",
   "operator.workers.unban.submit": "Unban",

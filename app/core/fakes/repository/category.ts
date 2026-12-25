@@ -3,12 +3,14 @@
 import { PRESET_CATEGORIES } from "../../category";
 import { DEFAULT_NO_SHOW_GRACE_MINUTES } from "../../no-show";
 import { PRESET_CREDENTIAL_TYPES } from "../../credential-type";
+import { DEFAULT_FEE_RATES } from "../../fee-rates";
 import type {
   Category,
   CategoryRepository,
   CreateCategoryResult,
   CreateCredentialTypeResult,
   CredentialType,
+  FeeRateSchedule,
 } from "../../ports";
 import { InMemoryLedgerStore } from "./ledger";
 
@@ -145,4 +147,59 @@ export class InMemoryCategoryStore extends InMemoryLedgerStore implements Catego
     this.credentialTypes.set(type.id, stored);
     return { ok: true, type: copyCredentialType(stored) };
   }
+
+  /**
+   * 全局费率排期（#2883，ADR 0033）：与 open_phase_config 一样是迁移
+   * 写入的配置，构造时装入同一份初始行（id `initial`，与 drizzle/0101
+   * 一致），reset 不清；appendFeeRateSchedule 只追加。
+   */
+  private readonly feeRateSchedules: FeeRateSchedule[] = [
+    {
+      id: "initial",
+      effectiveFrom: new Date("1970-01-01T00:00:00.000Z"),
+      rates: {
+        serviceFee: { ...DEFAULT_FEE_RATES.serviceFee },
+        paymentFee: { ...DEFAULT_FEE_RATES.paymentFee },
+      },
+      createdAt: new Date("1970-01-01T00:00:00.000Z"),
+    },
+  ];
+
+  async listFeeRateSchedules(): Promise<FeeRateSchedule[]> {
+    // 按 effectiveFrom、createdAt 升序（对齐 PG 的 ORDER BY）。
+    return this.feeRateSchedules
+      .map(copyFeeRateSchedule)
+      .sort(
+        (a, b) =>
+          a.effectiveFrom.getTime() - b.effectiveFrom.getTime() ||
+          a.createdAt.getTime() - b.createdAt.getTime(),
+      );
+  }
+
+  async appendFeeRateSchedule(
+    input: Omit<FeeRateSchedule, "id">,
+  ): Promise<FeeRateSchedule> {
+    // 只追加（ADR 0033）：不覆盖已有行，id 照其他 insert 的生成方式。
+    const stored = copyFeeRateSchedule({ id: crypto.randomUUID(), ...input });
+    this.feeRateSchedules.push(stored);
+    // 返回再复制一份：调用方改返回值不动存储。
+    return copyFeeRateSchedule(stored);
+  }
+}
+
+/** FeeRateSchedule 的嵌套 rates 也要复制成新对象，防止外部改到存储。 */
+function copyFeeRateSchedule(schedule: FeeRateSchedule): FeeRateSchedule {
+  const copy: FeeRateSchedule = {
+    id: schedule.id,
+    effectiveFrom: schedule.effectiveFrom,
+    rates: {
+      serviceFee: { ...schedule.rates.serviceFee },
+      paymentFee: { ...schedule.rates.paymentFee },
+    },
+    createdAt: schedule.createdAt,
+  };
+  if (schedule.createdBy !== undefined) {
+    copy.createdBy = schedule.createdBy;
+  }
+  return copy;
 }
