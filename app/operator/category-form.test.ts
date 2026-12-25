@@ -20,6 +20,7 @@ import {
   type MaliciousCase,
 } from "../test/malicious-inputs";
 
+
 /** 一份全部合法的表单（覆盖九个字段，含 Price Guide 两端）。 */
 function validForm(): FormData {
   const form = new FormData();
@@ -425,6 +426,229 @@ describe("parseCategoryForm：noShowGraceMinutes", () => {
     expect(result.ok).toBe(true);
     if (result.ok) {
       expect("noShowGraceMinutes" in result.params).toBe(false);
+    }
+  });
+});
+
+// 费率区块的权限处理（#2935，ADR 0033 第 7 条）：finance 按 feeMode 单选
+// 解析；ignore（非财务）整体忽略。缺省（新建页）没有 feeMode、费率必填
+// ——上面的既有用例就是缺省行为的覆盖，这里只测两种 handling。
+describe("parseCategoryForm：fee=finance（财务费率单选）", () => {
+  const EXISTING_FEE = { bps: 500, fixed: 30 };
+
+  /** 财务表单：在合法参数上加 feeMode（缺省 custom），可覆写费率字段。 */
+  function financeForm(
+    overrides: Record<string, string> = { feeMode: "custom" },
+  ): FormData {
+    const form = validForm();
+    for (const [name, value] of Object.entries(overrides)) {
+      form.set(name, value);
+    }
+    return form;
+  }
+
+  function parseFinance(form: FormData) {
+    return parseCategoryForm(form, {
+      handling: "finance",
+      existingFee: EXISTING_FEE,
+    });
+  }
+
+  it("feeMode=custom + 合法费率：params.serviceFeeRate 为新费率，不带 feeFollowsGlobal", () => {
+    const result = parseFinance(
+      financeForm({ feeMode: "custom", feePercent: "6", feeFixed: "0" }),
+    );
+
+    expect(result).toEqual({
+      ok: true,
+      params: expect.objectContaining({
+        serviceFeeRate: { bps: 600, fixed: 0 },
+      }),
+    });
+    if (result.ok) {
+      expect("feeFollowsGlobal" in result).toBe(false);
+    }
+  });
+
+  it("feeMode=global：不读也不校验费率输入框，费率保留 existingFee，feeFollowsGlobal: true", () => {
+    // 费率字段塞恶意值（旧表单残留 / 手搓请求）：选了跟随全局就不看它们。
+    const result = parseFinance(
+      financeForm({ feeMode: "global", feePercent: "abc", feeFixed: "-1" }),
+    );
+
+    expect(result).toEqual({
+      ok: true,
+      params: expect.objectContaining({ serviceFeeRate: EXISTING_FEE }),
+      feeFollowsGlobal: true,
+    });
+  });
+
+  it("feeMode=global 且费率字段整个缺失：同样放行（输入框只在单独设置时显示）", () => {
+    const form = financeForm({ feeMode: "global" });
+    form.delete("feePercent");
+    form.delete("feeFixed");
+
+    const result = parseFinance(form);
+
+    expect(result).toEqual({
+      ok: true,
+      params: expect.objectContaining({ serviceFeeRate: EXISTING_FEE }),
+      feeFollowsGlobal: true,
+    });
+  });
+
+  it("feeMode=custom 但费率字段缺失：ok:false，错误落在两个字段（不是 errors 为空的失败）", () => {
+    const form = financeForm({ feeMode: "custom" });
+    form.delete("feePercent");
+    form.delete("feeFixed");
+
+    const result = parseFinance(form);
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.feePercent).toBe("invalid");
+      expect(result.errors.feeFixed).toBe("invalid");
+    }
+  });
+
+  it.each([
+    { field: "feePercent", value: "30.01", code: "outOfRange" },
+    { field: "feeFixed", value: "10.01", code: "outOfRange" },
+    { field: "feePercent", value: "abc", code: "invalid" },
+    { field: "feeFixed", value: "-0.5", code: "invalid" },
+  ] as const)(
+    "feeMode=custom + $field=$value：ok:false，$code 落在对应字段、不外溢",
+    ({ field, value, code }) => {
+      const result = parseFinance(financeForm({ feeMode: "custom", [field]: value }));
+
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.errors[field]).toBe(code);
+        expect(result.errors.feeMode).toBeUndefined();
+      }
+    }
+  );
+
+  it.each([
+    { label: "缺失", set: false, value: "" },
+    { label: "大小写不同 Global", set: true, value: "Global" },
+    { label: "大小写不同 CUSTOM", set: true, value: "CUSTOM" },
+    { label: "空串", set: true, value: "" },
+    { label: "带尾随空白 global ", set: true, value: "global " },
+    { label: "其他值 both", set: true, value: "both" },
+  ])("feeMode $label：ok:false，invalid 落在 feeMode（财务表单必须带合法单选）", ({ set, value }) => {
+    const form = financeForm(set ? { feeMode: value } : {});
+
+    const result = parseFinance(form);
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.feeMode).toBe("invalid");
+      // 其余字段合法，错误不外溢。
+      expect(Object.keys(result.errors)).toEqual(["feeMode"]);
+    }
+  });
+
+  it.each(controlChars)("feeMode 控制字符 $label：落 invalid", ({ value }) => {
+    const result = parseFinance(financeForm({ feeMode: value }));
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.feeMode).toBe("invalid");
+    }
+  });
+
+  it.each([
+    ...slashBackslash,
+    ...protocolAndAt,
+    ...nonAsciiLookalikes,
+    ...emptyAndLong,
+  ])("feeMode $label：落 invalid", ({ value }) => {
+    const result = parseFinance(financeForm({ feeMode: value }));
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.feeMode).toBe("invalid");
+    }
+  });
+
+  // FormData 只装得下字符串与 File：nonStrings 按能出现的形态映射
+  // （见 noShowGraceMinutes 一节的注释）。
+  it.each(
+    nonStrings.map(({ label, value }) => ({
+      label,
+      entries: Array.isArray(value)
+        ? ["custom", ...value.map((item) => String(item))]
+        : [typeof value === "symbol" ? new File(["evil"], "evil.txt") : String(value)],
+    })),
+  )("feeMode 非字符串 $label：落 invalid", ({ entries }) => {
+    const form = financeForm({});
+    form.delete("feeMode");
+    for (const entry of entries) {
+      form.append("feeMode", entry);
+    }
+
+    const result = parseFinance(form);
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.feeMode).toBe("invalid");
+    }
+  });
+});
+
+describe("parseCategoryForm：fee=ignore（非财务，服务端忽略费率区块）", () => {
+  const EXISTING_FEE = { bps: 600, fixed: 0 };
+
+  function parseIgnore(form: FormData, existingFollowsGlobal?: boolean) {
+    return parseCategoryForm(form, {
+      handling: "ignore",
+      existingFee: EXISTING_FEE,
+      ...(existingFollowsGlobal === undefined ? {} : { existingFollowsGlobal }),
+    });
+  }
+
+  it("费率与 feeMode 塞脏值：整体忽略，费率与跟随标记按 existing 写回，其余字段照常解析", () => {
+    const form = validForm();
+    form.set("feeMode", "custom");
+    form.set("feePercent", "999999");
+    form.set("feeFixed", "not-a-number");
+
+    const result = parseIgnore(form, true);
+
+    expect(result).toEqual({
+      ok: true,
+      params: expect.objectContaining({ serviceFeeRate: EXISTING_FEE }),
+      feeFollowsGlobal: true,
+    });
+    if (result.ok) {
+      expect(result.params.callOutFee).toBe(9000);
+    }
+  });
+
+  it("费率字段整个缺失：ok（非财务页面不提交这些键，旧表单也不 400）", () => {
+    const form = validForm();
+    form.delete("feePercent");
+    form.delete("feeFixed");
+
+    const result = parseIgnore(form);
+
+    expect(result).toEqual({
+      ok: true,
+      params: expect.objectContaining({ serviceFeeRate: EXISTING_FEE }),
+    });
+    if (result.ok) {
+      // 库里是单独设置的 Category：保存后仍是单独设置（不带键）。
+      expect("feeFollowsGlobal" in result).toBe(false);
+    }
+  });
+
+  it("existingFollowsGlobal 缺省 / false：结果不带 feeFollowsGlobal（保存后不误改成跟随全局）", () => {
+    const result = parseIgnore(validForm(), false);
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect("feeFollowsGlobal" in result).toBe(false);
     }
   });
 });

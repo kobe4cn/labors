@@ -76,6 +76,9 @@ export const EMPTY_NEW_CATEGORY_VALUES: NewCategoryValues = {
   priceGuideMin: "",
   priceGuideMax: "",
   warrantyDays: "",
+  // feeMode 是编辑页财务单选的键（#2935）：新建页表单不提交它，
+  // parseCategoryForm 缺省不读，回填键在、值为空。
+  feeMode: "",
   feePercent: "",
   feeFixed: "",
   evidenceType: "",

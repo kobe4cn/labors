@@ -39,6 +39,14 @@ const zhCN: Record<keyof typeof enOperator, string> = {
     "工人抢单后，超过时间窗口开始时间加上这个分钟数仍未签到，系统判为 No-show。取值范围 0 到 240 分钟。",
   "operator.categoryEdit.field.feePercent": "平台服务费（百分比）",
   "operator.categoryEdit.field.feeFixed": "平台服务费（固定额）",
+  // Service Fee 区块（#2935，ADR 0033 第 7 条）：财务单选「跟随全局 /
+  // 单独设置」，选单独设置才显示两个输入框；普通运营只读当前费率。
+  "operator.categoryEdit.field.serviceFee": "平台服务费（Service Fee）",
+  "operator.categoryEdit.feeMode.global": "跟随全局",
+  "operator.categoryEdit.feeMode.custom": "单独设置",
+  "operator.categoryEdit.feeMode.globalRatePrefix": "当前全局费率：",
+  "operator.categoryEdit.feeReadonly.followsGlobal": "跟随全局：",
+  "operator.categoryEdit.feeReadonly.custom": "单独设置：",
   "operator.categoryEdit.field.evidenceType": "完工凭证",
   "operator.categoryEdit.save": "保存修改",
   "operator.categoryEdit.saving": "保存中…",

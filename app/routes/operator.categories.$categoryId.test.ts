@@ -1,6 +1,8 @@
 // /operator/categories/:categoryId 的 loader / action 契约（#180）：编辑
 // Category 参数。general / finance Operator 都能保存，302 回列表且
-// getCategory 读回新值；保存前已有 Job 的 category 快照不变（快照由发布
+// getCategory 读回新值；Service Fee 费率只有财务能改（#2935，ADR 0033
+// 第 7 条）：财务按 feeMode 单选写，普通运营提交的费率字段服务端忽略；
+// 保存前已有 Job 的 category 快照不变（快照由发布
 // 时写入，之后参数怎么改都不影响）；未登录 302 到登录页、Worker /
 // Requester 403（页面与 .data 请求都挡，#339）、跨站 POST
 // 403、不存在的 id 404 且不写库；非法参数 400、错误落在对应字段、库里
@@ -11,6 +13,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/operator.categories.$categoryId";
 import { snapshotOf } from "../core/category";
+import { DEFAULT_FEE_RATES } from "../core/fee-rates";
 import {
   FakeClock,
   FakeNotifier,
@@ -96,6 +99,8 @@ function editForm(overrides: Record<string, string> = {}): FormData {
   form.set("priceGuideMin", "");
   form.set("priceGuideMax", "");
   form.set("warrantyDays", "30");
+  // 编辑页（#2935）的费率单选：页面总带这个键；普通运营提交它也被忽略。
+  form.set("feeMode", "custom");
   form.set("feePercent", "5.25");
   form.set("feeFixed", "0.50");
   form.set("evidenceType", "before-after");
@@ -281,6 +286,9 @@ describe("/operator/categories/:categoryId action：合法保存", () => {
       expect(response.status).toBe(302);
       expect(response.headers.get("Location")).toBe("/operator/categories");
       const saved = await state.repo!.getCategory("plumbing");
+      // 费率只许财务改（#2935）：财务按 feeMode=custom 写入表单费率；
+      // 普通运营提交的费率字段被忽略，保持库里现值、仍是「跟随全局」
+      // （不带 feeFollowsGlobal 键就会在整对象覆盖时被重置成单独设置）。
       expect(saved).toEqual({
         id: "plumbing",
         sortOrder: 13,
@@ -288,7 +296,12 @@ describe("/operator/categories/:categoryId action：合法保存", () => {
         callOutFee: 9000,
         minPhotos: 3,
         warrantyDays: 30,
-        serviceFeeRate: { bps: 525, fixed: 50 },
+        ...(operatorPermission === "finance"
+          ? { serviceFeeRate: { bps: 525, fixed: 50 } }
+          : {
+              serviceFeeRate: { bps: 500, fixed: 30 },
+              feeFollowsGlobal: true,
+            }),
         evidenceType: "before-after",
         // 预置的接单门槛（#717）：编辑表单不碰这个字段，保存后保留。
         requiredCredential: "plumber",
@@ -753,6 +766,213 @@ describe("/operator/categories/:categoryId action：非法参数", () => {
 });
 
 /**
+ * Service Fee 只许财务改（#2935，ADR 0033 第 7 条）：财务用「跟随全局 /
+ * 单独设置」单选（feeMode），普通运营提交的费率字段（含 feeMode 切换）
+ * 服务端整体忽略——不能只靠前端隐藏；saveCategory 整对象覆盖，feeFollowsGlobal
+ * 必须每次显式写回，否则保存一次就从跟随全局重置成单独设置。
+ */
+describe("/operator/categories/:categoryId action：Service Fee 只许财务改（#2935）", () => {
+  it("财务选「单独设置 6% + $0」保存：302，读回单独设置（feeFollowsGlobal 不为 true、费率 600/0）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "finance");
+
+    const response = (await route.action(
+      actionArgs(
+        "plumbing",
+        editForm({ feeMode: "custom", feePercent: "6", feeFixed: "0" }),
+        { Cookie: cookie },
+      ),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const saved = await state.repo!.getCategory("plumbing");
+    expect(saved?.feeFollowsGlobal).not.toBe(true);
+    expect(saved?.serviceFeeRate).toEqual({ bps: 600, fixed: 0 });
+  });
+
+  it("财务改回「跟随全局」保存（费率字段残留单独设置的值）：读回 feeFollowsGlobal true，费率保留库里现值", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "finance");
+    // 先切成单独设置 600/0，再改回跟随全局。
+    await route.action(
+      actionArgs(
+        "plumbing",
+        editForm({ feeMode: "custom", feePercent: "6", feeFixed: "0" }),
+        { Cookie: cookie },
+      ),
+    );
+    // 表单残留旧输入（页面 global 时根本不渲染输入框，手搓请求带什么都行）。
+    const response = (await route.action(
+      actionArgs(
+        "plumbing",
+        editForm({ feeMode: "global", feePercent: "6", feeFixed: "0" }),
+        { Cookie: cookie },
+      ),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const saved = await state.repo!.getCategory("plumbing");
+    expect(saved?.feeFollowsGlobal).toBe(true);
+    // 跟随全局只改标记：费率保留库里现值，不吞表单残留值。
+    expect(saved?.serviceFeeRate).toEqual({ bps: 600, fixed: 0 });
+  });
+
+  it("财务选「跟随全局」时费率输入框不要求也不校验：塞脏值也 302，费率与标记按 global 写回", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "finance");
+
+    const response = (await route.action(
+      actionArgs(
+        "plumbing",
+        editForm({ feeMode: "global", feePercent: "abc", feeFixed: "-1" }),
+        { Cookie: cookie },
+      ),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const saved = await state.repo!.getCategory("plumbing");
+    expect(saved?.feeFollowsGlobal).toBe(true);
+    expect(saved?.serviceFeeRate).toEqual({ bps: 500, fixed: 30 });
+  });
+
+  // overrides 显式标注 Record<string, string>：各用例的键不同，推断出的
+  // 联合类型会带 `feeFixed?: undefined`，过不了 editForm 的参数类型。
+  it.each<
+    { label: string; overrides: Record<string, string>; field: "feePercent" | "feeFixed"; code: "outOfRange" | "invalid" }
+  >([
+    {
+      label: "比例超过 30%（feePercent=30.01）",
+      overrides: { feeMode: "custom", feePercent: "30.01" },
+      field: "feePercent" as const,
+      code: "outOfRange" as const,
+    },
+    {
+      label: "固定额超过 $10（feeFixed=10.01）",
+      overrides: { feeMode: "custom", feeFixed: "10.01" },
+      field: "feeFixed" as const,
+      code: "outOfRange" as const,
+    },
+    {
+      label: "比例不是数字（feePercent=abc）",
+      overrides: { feeMode: "custom", feePercent: "abc" },
+      field: "feePercent" as const,
+      code: "invalid" as const,
+    },
+  ])(
+    "财务选「单独设置」+ $label：400 落在 $field，不写库",
+    async ({ overrides, field, code }) => {
+      const { route, commitLogin } = await loadRoute();
+      const cookie = await loginOperator(commitLogin, "finance");
+
+      const result = (await route.action(
+        actionArgs("plumbing", editForm(overrides), { Cookie: cookie }),
+      )) as { data: { errors: Record<string, string> }; init: ResponseInit };
+
+      expect(result.init.status).toBe(400);
+      expect(result.data.errors[field]).toBe(code);
+      const saved = await state.repo!.getCategory("plumbing");
+      // 库里不变：仍是预置的跟随全局 500/30。
+      expect(saved?.feeFollowsGlobal).toBe(true);
+      expect(saved?.serviceFeeRate).toEqual({ bps: 500, fixed: 30 });
+    },
+  );
+
+  it.each([
+    { label: "缺失", set: false, value: "" },
+    { label: "大小写不同（Global）", set: true, value: "Global" },
+    { label: "空串", set: true, value: "" },
+  ])("财务 feeMode $label：400 落在 feeMode，不写库", async ({ set, value }) => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "finance");
+    // editForm 缺省带 feeMode=custom：缺失用例删掉这个键。
+    const form = editForm();
+    if (set) {
+      form.set("feeMode", value);
+    } else {
+      form.delete("feeMode");
+    }
+
+    const result = (await route.action(
+      actionArgs("plumbing", form, { Cookie: cookie }),
+    )) as { data: { errors: Record<string, string> }; init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.errors.feeMode).toBe("invalid");
+    expect((await state.repo!.getCategory("plumbing"))?.feeFollowsGlobal).toBe(true);
+  });
+
+  it("普通运营提交带费率字段的表单（feeMode=custom + 越界费率）：302，费率与跟随标记不变、其余字段照常保存", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const response = (await route.action(
+      actionArgs(
+        "plumbing",
+        editForm({ feeMode: "custom", feePercent: "999", feeFixed: "-1" }),
+        { Cookie: cookie },
+      ),
+    )) as Response;
+
+    // 服务端忽略：越界费率也不 400，其余参数照常保存。
+    expect(response.status).toBe(302);
+    const saved = await state.repo!.getCategory("plumbing");
+    expect(saved?.serviceFeeRate).toEqual({ bps: 500, fixed: 30 });
+    expect(saved?.feeFollowsGlobal).toBe(true);
+    expect(saved?.callOutFee).toBe(9000);
+    expect(saved?.warrantyDays).toBe(30);
+  });
+
+  it("普通运营保存「单独设置」的 Category：费率仍是原值、不带跟随标记，其余字段照常保存", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const financeCookie = await loginOperator(commitLogin, "finance");
+    // 先由财务把 plumbing 改成单独设置 600/0。
+    await route.action(
+      actionArgs(
+        "plumbing",
+        editForm({ feeMode: "custom", feePercent: "6", feeFixed: "0" }),
+        { Cookie: financeCookie },
+      ),
+    );
+    // 另一位普通运营带费率字段保存。
+    await state.repo!.createUser({
+      id: "operator-general",
+      phone: "+64210000006",
+      role: "operator",
+      operatorPermission: "general",
+    });
+    const generalCookie = await commitLogin(
+      new Request("http://x/"),
+      "operator-general",
+    );
+
+    const response = (await route.action(
+      actionArgs(
+        "plumbing",
+        editForm({ feeMode: "custom", feePercent: "9", feeFixed: "9" }),
+        { Cookie: generalCookie },
+      ),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const saved = await state.repo!.getCategory("plumbing");
+    expect(saved?.serviceFeeRate).toEqual({ bps: 600, fixed: 0 });
+    expect(saved?.feeFollowsGlobal).not.toBe(true);
+    expect(saved?.callOutFee).toBe(9000);
+  });
+
+  it("普通运营保存「跟随全局」的 Category 后读回仍是 true（重置 bug 不回归）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    await route.action(
+      actionArgs("plumbing", editForm({ feeMode: "global" }), { Cookie: cookie }),
+    );
+
+    expect((await state.repo!.getCategory("plumbing"))?.feeFollowsGlobal).toBe(true);
+  });
+});
+
+/**
  * 接单所需 Credential（#719）：编辑页下拉的服务端接线。合法保存 /
  * 清空走 parseRequiredCredential；非法值 400、固定文案、不带回输入原文、
  * 不保存其他参数；当前值引用的类型已停用时原样提交放行（decided
@@ -948,12 +1168,34 @@ describe("/operator/categories/:categoryId loader", () => {
       priceGuideMin: "",
       priceGuideMax: "",
       warrantyDays: "90",
+      // 预置类别跟随全局（#2884）：单选回填 global；输入框仍是库里那份
+      // 费率（财务切「单独设置」时的回填值）。
+      feeMode: "global",
       feePercent: "5",
       feeFixed: "0.30",
       evidenceType: "before-after",
       // 预置类别由迁移回填 30（#2544）。
       noShowGraceMinutes: "30",
     });
+  });
+
+  it("loader 返回费率区块数据（#2935）：普通运营 isFinance false，globalServiceFee 为当前生效的全局 Service Fee", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const data = (await route.loader(
+      loaderArgs("plumbing", { Cookie: cookie }),
+    )) as {
+      isFinance: boolean;
+      globalServiceFee: { bps: number; fixed: number };
+      categoryServiceFee: { bps: number; fixed: number };
+    };
+
+    expect(data.isFinance).toBe(false);
+    // 内存仓储的初始排期就是默认费率（#2883）。
+    expect(data.globalServiceFee).toEqual(DEFAULT_FEE_RATES.serviceFee);
+    // 库里这份费率是财务切「单独设置」时的回填值。
+    expect(data.categoryServiceFee).toEqual({ bps: 500, fixed: 30 });
   });
 
   it("返回 credentialTypes（启用中的，按 sortOrder）与当前值（#719）", async () => {
@@ -1140,16 +1382,24 @@ describe("/operator/categories/:categoryId loader", () => {
     expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
   });
 
-  it("finance Operator：同样放行（Category 配置不区分权限）", async () => {
+  it("finance Operator：放行（页面配置不区分权限，费率只许财务改——见 action 用例），loader 带 isFinance", async () => {
     const { route, commitLogin } = await loadRoute();
     const cookie = await loginOperator(commitLogin, "finance");
 
     const data = (await route.loader(
       loaderArgs("plumbing", { Cookie: cookie }),
-    )) as { id: string; values: Record<string, string> };
+    )) as {
+      id: string;
+      values: Record<string, string>;
+      isFinance: boolean;
+      feeFollowsGlobal: boolean;
+    };
 
     expect(data.id).toBe("plumbing");
     expect(data.values.callOutFee).toBe("80.00");
+    expect(data.isFinance).toBe(true);
+    // 预置类别跟随全局（#2884）。
+    expect(data.feeFollowsGlobal).toBe(true);
   });
 
   // 单页路由的 .data 请求与页面请求走同一个 loader，门禁不能只挡页面。
