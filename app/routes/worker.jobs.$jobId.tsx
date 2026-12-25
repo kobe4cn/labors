@@ -32,6 +32,7 @@ import {
   isGrabRejectedError,
   type GrabRejectedCode,
 } from "../core/marketplace";
+import type { ReliabilityAssessment } from "../core/reliability";
 import {
   canViewJobPhoto,
   workerPhotoAccessFor,
@@ -46,7 +47,7 @@ import {
   getServerMarketplace,
 } from "../core/marketplace.server";
 import { t, type Lang, type MessageKey } from "../i18n";
-import { formatDayKey, formatTimeWindow } from "../i18n/datetime";
+import { formatDateTime, formatDayKey, formatTimeWindow } from "../i18n/datetime";
 import { formatRating } from "../i18n/rating-format";
 // 距离文案（#2426）：只引 distance-format / distance-rounding，不引
 // job-distance（nz-suburbs 大表由 loader 动态 import，不进客户端 bundle）。
@@ -65,14 +66,26 @@ import { Card } from "../ui/card";
 import { Money } from "../ui/money";
 import { StatusBadge } from "../ui/status-badge";
 
+/** 暂停拦截的下发形状（#2815 X9）：原因码 + 服务端按界面语言格式化好
+ *  的恢复时刻。只下发这两样——分数、事件明细、assignmentId 都不进
+ *  loader 数据（#898 的隐私口径，恢复时刻是 Worker 自己的暂停截止）。 */
+type SuspensionNotice = {
+  cause: NonNullable<ReliabilityAssessment["suspensionCause"]>;
+  untilText: string;
+};
+
 /** 拦截原因码 → 界面文案键（#483）：文案不带具体上限数值（t 不支持
- *  插值，错误也不携带 limit）。#898 的 suspended / reliabilityLow 同样
- *  不带分数与暂停到期日（详情在「我的」页的 Reliability 卡片）。 */
-const GRAB_REJECTED_MESSAGE_KEYS: Record<GrabRejectedCode, MessageKey> = {
+ *  插值，错误也不携带 limit）。#898 的 reliabilityLow 不带分数（详情在
+ *  「我的」页的 Reliability 卡片）；suspended（#2815 X9）按暂停原因拆
+ *  三条键，由 GrabRejectedAlert 用 loader 下发的 suspension 选中，不进
+ *  这份单值表。 */
+const GRAB_REJECTED_MESSAGE_KEYS: Record<
+  Exclude<GrabRejectedCode, "suspended">,
+  MessageKey
+> = {
   timeWindowOverlap: "worker.jobDetail.grabRejected.timeWindowOverlap",
   concurrencyLimit: "worker.jobDetail.grabRejected.concurrencyLimit",
   credentialMissing: "worker.jobDetail.grabRejected.credentialMissing",
-  suspended: "worker.jobDetail.grabRejected.suspended",
   reliabilityLow: "worker.jobDetail.grabRejected.reliabilityLow",
   // 被 Ban（#1960）：文案只写通用的「已被平台暂停接单」，不带理由与
   // 到期日（t 不支持插值，错误也不携带这些字段）。
@@ -176,6 +189,24 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     job.status === "open" && myAssignmentId === null
       ? await commands.grabBlockerFor(job.id)
       : undefined;
+  // 暂停原因（#2815 X9）：primary 是 suspended 时再读一次 Reliability
+  //（grabBlockerFor 只回原因码），取原因码与恢复时刻。grabBlock 是
+  // suspended 时 suspendedUntil 必有值且在未来，这里判空只是类型收窄；
+  // 恢复时刻在服务端按语言格式化好（formatDateTime，Pacific/Auckland），
+  // 页面不自己做时区换算。其余原因 / 非 open / 本单 Worker 不多查这次。
+  let suspension: SuspensionNotice | null = null;
+  if (grabBlocker?.code === "suspended") {
+    const reliability = await marketplace.getReliability(user.id);
+    if (
+      reliability.suspendedUntil !== undefined &&
+      reliability.suspensionCause !== undefined
+    ) {
+      suspension = {
+        cause: reliability.suspensionCause,
+        untilText: formatDateTime(reliability.suspendedUntil, lang),
+      };
+    }
+  }
   // Requester 的 Bad-faith Flag 中性提示（#439，GLOSSARY「Bad-faith
   // Flag」）：只在提示会显示时（open 且不是本单 Worker）查，只下发算出
   // 的布尔值——事件里的理由、operatorId、次数都不进 loader 数据，也不打
@@ -313,6 +344,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // 签证到期日（#2757）：primary 是 visaExpiresBeforeJob 时下发（页面
     // 按语言格式化进原因文案）；其余原因是 null。
     visaExpiresOn: grabBlocker?.visaExpiresOn ?? null,
+    // 暂停原因与恢复时刻（#2815 X9）：primary 是 suspended 时下发
+    //（页面按原因选文案并写明恢复时刻）；其余原因是 null。
+    suspension,
     // Organization 名义发布时的名称（#748）：个人 Requester 的单是 null
     //（页面不渲染名称行）。
     organizationName: organization?.name ?? null,
@@ -478,6 +512,7 @@ export default function WorkerJobDetailPage() {
     grabBlocker,
     missing,
     visaExpiresOn,
+    suspension,
     requesterFlagged,
   } = loaderData;
   // action 的 409 有三种形态，分开读（联合类型用 in 收窄）：taken＝已被
@@ -741,6 +776,7 @@ export default function WorkerJobDetailPage() {
           grabRejected={grabRejected}
           missingCredentials={missingCredentials}
           visaExpiresOn={visaExpiresOn}
+          suspension={suspension}
         />
       </div>
     </div>
@@ -773,6 +809,7 @@ function BottomAction({
   grabRejected,
   missingCredentials,
   visaExpiresOn,
+  suspension,
 }: {
   lang: Lang;
   myAssignmentId: string | null;
@@ -793,6 +830,9 @@ function BottomAction({
   /** 签证到期日（#2757）：primary 是 visaExpiresBeforeJob 时非 null，
    * 显示进原因文案；action 的 409 不带它，竞态时回退用 loader 的值。 */
   visaExpiresOn: string | null;
+  /** 暂停原因与恢复时刻（#2815 X9）：primary 是 suspended 时非 null；
+   * action 的 409 不带它，一律回退用 loader 的值。 */
+  suspension: SuspensionNotice | null;
 }) {
   if (myAssignmentId !== null) {
     return (
@@ -841,6 +881,7 @@ function BottomAction({
             code={grabRejected}
             missingCredentials={missingCredentials}
             visaExpiresOn={visaExpiresOn}
+            suspension={suspension}
           />
         )}
         <GrabRejectedAlert
@@ -848,6 +889,7 @@ function BottomAction({
           code={preEvaluated}
           missingCredentials={missingCredentials}
           visaExpiresOn={visaExpiresOn}
+          suspension={suspension}
         />
         <Button variant="accent" size="lg" disabled className="w-full">
           {t(lang, "worker.jobDetail.grab")}
@@ -870,6 +912,7 @@ function BottomAction({
             code={grabRejected}
             missingCredentials={missingCredentials}
             visaExpiresOn={visaExpiresOn}
+            suspension={suspension}
           />
         )}
         <p
@@ -900,6 +943,7 @@ function BottomAction({
           code={grabRejected}
           missingCredentials={missingCredentials}
           visaExpiresOn={visaExpiresOn}
+          suspension={suspension}
         />
       )}
       <Form method="post">
@@ -919,20 +963,45 @@ function BottomAction({
  *  并给出去 /worker/credentials 申请的链接（#501），identityUnverified
  *  给出去 /worker/identity 的链接（#2519），visaExpiresBeforeJob 显示
  *  按语言格式化的签证到期日（#2757，t 不支持插值，用 fillTemplate 填
- *  {date}），其余码显示单条文案。loader 事先评估（按钮禁用，#746）与
- *  action 的 409（按钮保持可用）两处共用；名称由页面从 loader 的清单
- *  映射好传进来。 */
+ *  {date}），suspended 按暂停原因选键并填恢复时刻（#2815 X9，
+ *  fillTemplate 填 {until}），其余码显示单条文案。loader 事先评估
+ * （按钮禁用，#746）与 action 的 409（按钮保持可用）两处共用；名称、
+ *  暂停恢复时刻由页面从 loader 的数据传进来。 */
 function GrabRejectedAlert({
   lang,
   code,
   missingCredentials,
   visaExpiresOn,
+  suspension,
 }: {
   lang: Lang;
   code: GrabRejectedCode;
   missingCredentials: { id: string; name: string }[] | undefined;
   visaExpiresOn: string | null;
+  /** 暂停原因与恢复时刻（#2815 X9）：code 是 suspended 时按 cause 选
+   * 文案键、用 fillTemplate 填 {until}；一律用 loader 的值（action 的
+   * 409 不带它）。 */
+  suspension: SuspensionNotice | null;
 }) {
+  if (code === "suspended") {
+    // loader 的权威评估（#746）：事先评估命中 suspended 时 suspension
+    // 必非 null；为 null 只剩「action 409 回 suspended 后 loader 重读、
+    // 暂停恰好到期」的竞态——此时已无暂停可言（按钮也回到可用态），
+    // 不再显示任何暂停文案，也不回退旧的通用文案。
+    if (suspension === null) {
+      return null;
+    }
+    return (
+      <Alert tone="warning">
+        <p>
+          {fillTemplate(
+            t(lang, `worker.jobDetail.grabRejected.suspended.${suspension.cause}`),
+            { until: suspension.untilText },
+          )}
+        </p>
+      </Alert>
+    );
+  }
   if (code === "credentialMissing" && missingCredentials !== undefined) {
     return (
       <Alert tone="warning">
