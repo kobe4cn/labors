@@ -722,6 +722,13 @@ const FORBIDDEN_CELLS: Array<{
     call: (c) => c.workerBanHistory("worker-1"),
   },
   {
+    // 同 workerBanHistory：worker-1 不存在时去掉角色检查是 invalid_worker
+    // （不是 403），这条才会变红（#2820 Worker 详情页的 Reliability 明细）。
+    command: "workerReliability",
+    roles: ["worker", "requester"],
+    call: (c) => c.workerReliability("worker-1"),
+  },
+  {
     command: "registerOrganization",
     roles: ["worker", "operator"],
     call: (c) =>

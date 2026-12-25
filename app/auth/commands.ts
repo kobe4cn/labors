@@ -195,6 +195,7 @@ import {
   type Marketplace,
   type PublishJobInput,
   type RecoverySummary,
+  type ReliabilityDetail,
   type WorkerBanWriteResult,
 } from "../core/marketplace";
 import type { ActiveBan, WorkerBanEvent } from "../core/worker-ban-state";
@@ -961,6 +962,14 @@ export interface Commands {
   >;
   /** 某 Worker 的 Ban 历史审计，按发生顺序（seq）升序。 */
   workerBanHistory(workerId: unknown): Promise<WorkerBanEvent[]>;
+  /**
+   * 某 Worker 的 Reliability 明细（#2820，运营 Worker 详情页，ADR 0006）：
+   * 普通运营与财务都能调。assessment 与 Worker 侧 getReliability 同一
+   * 口径（同一份事件、读取层现算），撤销的 No-show 单独在
+   * overturnedNoShows 带出；目标不是 Worker 账号时 core 抛
+   * invalid_worker 的 WorkerBanError，页面统一转 404。
+   */
+  workerReliability(workerId: unknown): Promise<ReliabilityDetail>;
   /**
    * Worker 读自己当前生效的 Ban（#1504，#1493 Q5、Q6）：理由与到期时刻
    * 只给本人看——Operator 写理由时就知道 Worker 会看到。不收 workerId
@@ -2443,6 +2452,12 @@ export function commandsFor(
     async workerBanHistory(workerId) {
       denyIfNot("operator");
       return marketplace.workerBanHistory(workerId);
+    },
+    async workerReliability(workerId) {
+      // 命令层先拒非 Operator（#2820 验收标准 2）：普通运营与财务都
+      // 放行（ADR 0006，不区分档位），其他角色统一 403。
+      denyIfNot("operator");
+      return marketplace.reliabilityDetailFor(workerId);
     },
     async myActiveBan() {
       denyIfNot("worker");

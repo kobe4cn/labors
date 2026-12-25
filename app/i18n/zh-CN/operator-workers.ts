@@ -83,6 +83,30 @@ const zhCN: Record<keyof typeof enOperatorWorkers, string> = {
   "operator.workers.detail.identity.hold.error.reasonTooLong": "原因不能超过 500 字。",
   "operator.workers.detail.identity.hold.error.invalidCharacters":
     "原因不合法：不能为空，也不能包含控制字符。",
+  // Reliability 区块（#2820，UAT R4 G2-a）：只读，口径与 Worker 自己的
+  // /worker/me（worker.me.reliability.*）一致，术语照抄。「已撤销，已还
+  // {n} 分」一行是本页新增：Worker 侧按 #2692 直接跳过撤销的 No-show，
+  // 这里要列出来并写明还了多少分。分数、门槛与还分值来自 loader 传的
+  // RELIABILITY_CONFIG，文案里不写死数字。
+  "operator.workers.detail.reliability.section": "Reliability",
+  "operator.workers.detail.reliability.score": "Reliability 分数",
+  "operator.workers.detail.reliability.threshold": "抢单要求的最低分数",
+  "operator.workers.detail.reliability.statusOk": "正常",
+  "operator.workers.detail.reliability.statusLow": "分数过低，不能抢单",
+  "operator.workers.detail.reliability.statusSuspendedBefore": "停接单至",
+  "operator.workers.detail.reliability.column.kind": "类型",
+  "operator.workers.detail.reliability.column.day": "日期",
+  "operator.workers.detail.reliability.column.points": "分值",
+  "operator.workers.detail.reliability.light": "轻度放弃",
+  "operator.workers.detail.reliability.heavy": "重度放弃",
+  "operator.workers.detail.reliability.afterStart": "开工后放弃",
+  "operator.workers.detail.reliability.noShow": "No-show",
+  "operator.workers.detail.reliability.disputeLoss": "Dispute 败诉",
+  "operator.workers.detail.reliability.recoveryRefused": "拒绝返修",
+  "operator.workers.detail.reliability.recoveryTimedOut": "返修超时",
+  "operator.workers.detail.reliability.overturned": "已撤销，已还 {n} 分",
+  "operator.workers.detail.reliability.empty": "暂无扣分记录。",
+  "operator.workers.detail.reliability.lookback": "只统计最近 90 天。",
 };
 
 export default zhCN;

@@ -51,6 +51,9 @@ import { VariationRejectedError } from "../variation-rejected";
 import { putPhoto, type MarketplaceContext, type PhotoUpload } from "./context";
 import { cancelRejectedVariationTopUps } from "./acceptance";
 import { preconditionOf, recipientsFor } from "./shared";
+// 目标必须是 Worker 账号的校验与错误（#2820 reliabilityDetailFor 照
+// workerBanHistory：形状 / 不存在 / 不是 Worker 都报 invalid_worker）。
+import { requireBanTarget } from "./worker-ban";
 
 /**
  * Grab 因平台限制被拒的原因码：#479 的时间段重叠、#482 的按 Tier
@@ -184,6 +187,20 @@ function rejectInvalidCapture(
     capturedAt.push(new Date(raw.getTime()));
   }
   return capturedAt;
+}
+
+/**
+ * reliabilityDetailFor 的返回（#2820）：assessment 与 getReliability
+ * 同口径；overturnedNoShows 是已撤销的 No-show 行（id 与判定时刻），
+ * 不在 assessment.factors 里（读取层跳过，#2692），由详情出口单独
+ * 带出去展示。id 只用于把行和撤销对上，页面不下发。
+ */
+export interface ReliabilityDetail {
+  readonly assessment: ReliabilityAssessment;
+  readonly overturnedNoShows: ReadonlyArray<{
+    assignmentId: string;
+    noShowAt: Date;
+  }>;
 }
 
 /** Grab 与 Assignment 履约相关命令（#466）。 */
@@ -374,6 +391,17 @@ export interface AssignmentCommands {
     workerIds: readonly string[],
   ): Promise<Map<string, ReliabilityAssessment>>;
   /**
+   * 读该 Worker 的 Reliability 明细（#2820 运营 Worker 详情页）：
+   * assessment 与 getReliability 同一次现算、同口径；另带已撤销的
+   * No-show 行（id 与判定时刻）——它们在读取层被跳过、不在
+   * assessment.factors 里（#2692 的口径不变），撤销还原的信息由这里
+   * 单独带出去展示「已撤销，已还分」。只读查询、每次现算；查库次数
+   * 与 getReliability 相同，不按 Assignment 逐条查。workerId 形状
+   * 不合格、不存在或不是 Worker 账号时抛 WorkerBanError 的
+   * invalid_worker（照 workerBanHistory，路由统一转 404）。
+   */
+  reliabilityDetailFor(workerId: unknown): Promise<ReliabilityDetail>;
+  /**
    * 事先评估该 Worker 现在不能 Grab 该 Job 的全部原因（#746）：逐项与
    * grab 的判定同口径——banned 排第一（#1971，只带码不带理由与到期日）、
    * credentialMissing 带 missing（缺的类型 id，顺序
@@ -406,35 +434,51 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
   /**
    * 读该 Worker 截至当前时刻的 Reliability（#897 的 getReliability、
    * #898 grab 的拦截与 #746 grabBlockersFor 共用）：只读查询，每次现算、
-   * 不缓存（多实例约束）。Abandonment 一侧必须按 abandonedAt 筛（接口
-   * 注释）：免责退出与 Grab 后取消也是 withdrawn、不写 abandonedAt。
-   * No-show 行按 noShowAt 筛（#2548），不读 Job 分档、不增加查库；
-   * 误判成立的（#2692）先按该 Worker 的 No-show 行一次查出撤销集合再
-   * 跳过——扣分与「7 天 3 次」计数一起撤销，过滤在读取层，
-   * reliabilityFor 纯函数不改。
-   * prefetchedAssignments 传入调用方已取的全量列表（#746：与并发上限 /
-   * 时间窗评估共用一次 listAssignments，不重复全量读）。
+   * 不缓存（多实例约束）。事件收集在 reliabilityEventsOf（#2820 拆出，
+   * 与 reliabilityDetailFor 共用），这里只做 reliabilityFor 现算。
+   * prefetchedAssignments 原样透传（#746）。
    */
   async function reliabilityOf(
     workerId: string,
     prefetchedAssignments?: Assignment[],
   ): Promise<ReliabilityAssessment> {
+    const { events } = await reliabilityEventsOf(workerId, prefetchedAssignments);
+    return reliabilityFor(events, clock.now());
+  }
+
+  /**
+   * 收集 Reliability 的事件与已撤销的 No-show 行（#2820）：reliabilityOf
+   * 与 reliabilityDetailFor 共用的内部函数，只查不写、每次现算。
+   * overturnedNoShows 是误判成立的 No-show 行（id 与判定时刻）——它们
+   * 不进 events（扣分与「7 天 3 次」计数一起撤销，#2692，过滤在读取层、
+   * reliabilityFor 纯函数不改），由详情出口单独带出去展示。
+   * prefetchedAssignments 传入调用方已取的全量列表（#746：与并发上限 /
+   * 时间窗评估共用一次 listAssignments，不重复全量读）。
+   */
+  async function reliabilityEventsOf(
+    workerId: string,
+    prefetchedAssignments?: Assignment[],
+  ): Promise<{
+    events: ReliabilityEvent[];
+    overturnedNoShows: Array<{ assignmentId: string; noShowAt: Date }>;
+  }> {
     const assignments = prefetchedAssignments ?? (await repo.listAssignments());
-    // 该 Worker 的 No-show 行 id（#2548 的形状，withdrawn + noShowAt）：
+    // 该 Worker 的 No-show 行（#2548 的形状，withdrawn + noShowAt）：
     // 撤销查询按 id 列表一次查（审计表没有 worker_id，不按 Worker 扫），
     // 查库次数按 Worker 固定一次、不随行数增长；没有 No-show 行时不查。
-    const noShowIds: string[] = [];
+    const noShowRows: Array<{ assignmentId: string; noShowAt: Date }> = [];
     for (const assignment of assignments) {
       if (assignment.workerId === workerId && assignment.noShowAt !== undefined) {
-        noShowIds.push(assignment.id);
+        noShowRows.push({ assignmentId: assignment.id, noShowAt: assignment.noShowAt });
       }
     }
     // 没有注入撤销查询的旧桩按「没有撤销」处理（#2692 前的行为）。
-    const overturnedNoShow =
-      noShowIds.length === 0
+    const overturnedIds =
+      noShowRows.length === 0
         ? new Set<string>()
-        : ((await ctx.disputes.overturnedNoShowAssignmentIds?.(noShowIds)) ??
-          new Set<string>());
+        : ((await ctx.disputes.overturnedNoShowAssignmentIds?.(
+            noShowRows.map((row) => row.assignmentId),
+          )) ?? new Set<string>());
     const events: ReliabilityEvent[] = [];
     for (const assignment of assignments) {
       if (assignment.workerId !== workerId) {
@@ -446,7 +490,7 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       // 同一行两列同时有值时只算 No-show。误判成立的（#2692）整行跳过：
       // 该次 No-show 本来就不产生 Abandonment。
       if (assignment.noShowAt !== undefined) {
-        if (overturnedNoShow.has(assignment.id)) {
+        if (overturnedIds.has(assignment.id)) {
           continue;
         }
         events.push({
@@ -496,7 +540,12 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
         claimId: recovery.claimId,
       });
     }
-    return reliabilityFor(events, clock.now());
+    return {
+      events,
+      overturnedNoShows: noShowRows.filter((row) =>
+        overturnedIds.has(row.assignmentId),
+      ),
+    };
   }
 
   /**
@@ -914,6 +963,18 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
         }),
       );
       return new Map(results);
+    },
+
+    async reliabilityDetailFor(workerId) {
+      // 只读查询（#2820）：目标校验照 workerBanHistory（requireBanTarget：
+      // 形状 / 不存在 / 不是 Worker 都报 invalid_worker，路由统一 404）。
+      // 事件收集与 getReliability 共用 reliabilityEventsOf，查库次数相同。
+      const id = await requireBanTarget(repo, workerId);
+      const { events, overturnedNoShows } = await reliabilityEventsOf(id);
+      return {
+        assessment: reliabilityFor(events, clock.now()),
+        overturnedNoShows,
+      };
     },
 
     async grabBlockersFor(workerId, jobId, opts) {

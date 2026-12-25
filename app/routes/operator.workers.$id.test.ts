@@ -14,18 +14,25 @@ import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/operator.workers.$id";
+import type { InMemoryDisputeStore } from "../core/dispute";
+import type { FakeClock } from "../core/fakes";
 import { InMemoryRepository } from "../core/fakes";
 import { InMemoryIdentityVerificationStore } from "../core/identity-verification";
 import {
   ID_NUMBER_ENC,
   LEGAL_NAME_ENC,
 } from "../core/identity-verification-contract";
+import { preconditionOf } from "../core/marketplace/shared";
+import type { Marketplace } from "../core/marketplace";
+import { formatDayKey, localDayKey } from "../i18n/datetime";
 import { serializeLangCookie } from "../i18n/lang.server";
 import {
   WorkerIdentitySection,
   type WorkerIdentityView,
 } from "../operator/worker-identity-section";
+import type { WorkerReliabilityView } from "../operator/worker-reliability-section";
 import { countingProxy } from "../test/counting-proxy";
+import { seedOpenJob } from "../test/worker-routes";
 import {
   DEV_BANK_ACCOUNT_ENCRYPTION_KEYS,
   encryptSensitiveText,
@@ -34,6 +41,10 @@ import {
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
   identityStore: undefined as InMemoryIdentityVerificationStore | undefined,
+  // #2820：Reliability 明细用例要裁定 No-show 申诉（撤销集合）与拨时钟
+  // 造不同日期的事件；工厂现建，beforeEach 重置。
+  disputeStore: undefined as InMemoryDisputeStore | undefined,
+  clock: undefined as FakeClock | undefined,
 }));
 
 vi.mock("../db/repository.server", async () => {
@@ -47,12 +58,14 @@ vi.mock("../db/repository.server", async () => {
 vi.mock("../core/marketplace.server", async () => {
   const { createMarketplace } = await import("../core/marketplace");
   const {
+    FakeClock,
     FakeNotifier,
     FakePaymentGateway,
     FakeSmsSender,
     InMemoryPhotoStore,
     InMemoryRepository,
   } = await import("../core/fakes");
+  const { InMemoryDisputeStore } = await import("../core/dispute");
   const { InMemoryIdentityVerificationStore } = await import(
     "../core/identity-verification"
   );
@@ -62,8 +75,13 @@ vi.mock("../core/marketplace.server", async () => {
       (state.identityStore ??= new InMemoryIdentityVerificationStore()),
     getServerMarketplace: () =>
       createMarketplace({
-        clock: { now: () => NOW },
+        // #2820：可拨的假时钟（造不同日期的放弃 / No-show）与 Dispute
+        // 存储（裁定撤销申诉）；各用例 beforeEach 重置回 undefined，
+        // 首个 getServerMarketplace() 现建——起点 NOW，不拨时行为同旧
+        // 固定时钟。
+        clock: (state.clock ??= new FakeClock(NOW)),
         repo: (state.repo ??= new InMemoryRepository()),
+        disputes: (state.disputeStore ??= new InMemoryDisputeStore()),
         payments: new FakePaymentGateway(),
         notifier: new FakeNotifier(),
         photos: new InMemoryPhotoStore(),
@@ -88,6 +106,9 @@ beforeEach(() => {
   vi.setSystemTime(NOW);
   state.repo = new InMemoryRepository();
   state.identityStore = new InMemoryIdentityVerificationStore();
+  // #2820：时钟与 Dispute 存储由 marketplace.server 的工厂现建，每例重置。
+  state.disputeStore = undefined;
+  state.clock = undefined;
   // 解密真密文用开发密钥（同 operator.identity.test.ts）；假密文的用例
   // 走「无法解密」路径，不依赖这份配置。
   vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", DEV_BANK_ACCOUNT_ENCRYPTION_KEYS);
@@ -263,6 +284,8 @@ type LoaderData = {
     };
     hold: { reason: string; operatorName: string; atLabel: string } | null;
   };
+  /** Reliability 区块（#2820）：分数 / 门槛 / 停接单日与倒序明细。 */
+  reliability: WorkerReliabilityView;
 };
 
 // 最近一次 loadDetail 拿到的整份 loader 返回值：手机号断言要覆盖整份
@@ -530,7 +553,7 @@ describe("/operator/workers/:id loader：历史内容", () => {
 });
 
 describe("/operator/workers/:id loader：查库次数固定", () => {
-  it("getUser 2 次、listWorkerBanEvents 1 次、getUsersByIds 1 次，事件从 1 条加到 5 条次数不变", async () => {
+  it("getUser 3 次、listWorkerBanEvents 1 次、listAssignments 1 次、getUsersByIds 1 次，事件从 1 条加到 5 条次数不变", async () => {
     const { route, commitLogin } = await loadRoute();
     await seedWorkers(state.repo!);
     await seedOperators(state.repo!);
@@ -551,10 +574,14 @@ describe("/operator/workers/:id loader：查库次数固定", () => {
       loaderArgs({ Cookie: cookie }),
     )) as LoaderData;
     expect(first.rows).toHaveLength(1);
-    // getUser 2 次 = requireOperator（requireRole）1 次 + core 校验目标
-    // 是 Worker（requireBanTarget）1 次；getLang 复用已取到的 user，不再读。
-    expect(counted.calls.getUser).toBe(2);
+    // getUser 3 次 = requireOperator（requireRole）1 次 + core 校验目标是
+    // Worker（requireBanTarget）2 次（#2820 起 workerBanHistory 与
+    // workerReliability 两个命令各一次）；getLang 复用已取到的 user，
+    // 不再读。
+    expect(counted.calls.getUser).toBe(3);
     expect(counted.calls.listWorkerBanEvents).toBe(1);
+    // #2820：Reliability 明细整表读一次 Assignment，次数不随条数增长。
+    expect(counted.calls.listAssignments).toBe(1);
     expect(counted.calls.getUsersByIds).toBe(1);
 
     // 再补四条历史（解除、Ban、解除、Ban），条数变了调用次数不变。
@@ -590,9 +617,188 @@ describe("/operator/workers/:id loader：查库次数固定", () => {
       loaderArgs({ Cookie: cookie }),
     )) as LoaderData;
     expect(second.rows).toHaveLength(5);
-    expect(counted.calls.getUser).toBe(2);
+    expect(counted.calls.getUser).toBe(3);
     expect(counted.calls.listWorkerBanEvents).toBe(1);
+    expect(counted.calls.listAssignments).toBe(1);
     expect(counted.calls.getUsersByIds).toBe(1);
+  });
+});
+
+describe("/operator/workers/:id loader：Reliability 区块（#2820）", () => {
+  const DAY_MS = 24 * 60 * 60 * 1000;
+
+  /** 两次放弃 + 一条 No-show + 一条撤销的 No-show，日期各不相同（倒序
+   * 断言要用）。逐张抢、用完即放弃（默认档并发上限 3，四张齐持会撞
+   * concurrencyLimit）：放弃在 NOW−3d / NOW−2d（seedOpenJob 的窗口
+   * 2027-01-11 20:00Z 开始，都早于开始 24 小时以上 → 轻度，各扣 5）；
+   * 之后才抢 No-show 的两张（此刻只有 2 次 suspendable 事件，不到 3 次，
+   * 不会被暂停拦），时间窗错开不重叠；No-show 在 NOW−1d（
+   * transitionAssignment 直写，同 app/core/marketplace.test.ts）；撤销的
+   * No-show 在 NOW（判 No-show 后申诉、Operator 裁定误判成立，扣分与
+   * 暂停计数一起消失，#2692）。分数 100 − 5 − 5 − 40 = 50（撤销的不扣）；放弃与
+   * No-show 合计 3 次在 7 天内 → 暂停到 NOW−1d 后满 7 天。返回四条
+   * Assignment 的 id（隐私断言用：整份下发数据不含它们）。 */
+  async function seedReliabilityEvents(): Promise<string[]> {
+    const { getServerMarketplace } = await import("../core/marketplace.server");
+    const marketplace = getServerMarketplace();
+    const repo = state.repo!;
+    const clock = state.clock!;
+    const store = state.disputeStore!;
+    clock.set(new Date(NOW.getTime() - 3 * DAY_MS));
+    const lightJob = await seedOpenJob(repo, undefined, { slot: 0 });
+    const lightRow = await marketplace.grab(WORKER_ID, lightJob.id);
+    await marketplace.abandon(WORKER_ID, lightRow.id);
+    clock.set(new Date(NOW.getTime() - 2 * DAY_MS));
+    const secondJob = await seedOpenJob(repo, undefined, { slot: 1 });
+    const secondRow = await marketplace.grab(WORKER_ID, secondJob.id);
+    await marketplace.abandon(WORKER_ID, secondRow.id);
+    const noShowAt = new Date(NOW.getTime() - DAY_MS);
+    clock.set(noShowAt);
+    const countedJob = await seedOpenJob(repo, undefined, { slot: 2 });
+    const countedRow = await marketplace.grab(WORKER_ID, countedJob.id);
+    const overturnedJob = await seedOpenJob(repo, undefined, { slot: 3 });
+    const overturnedRow = await marketplace.grab(WORKER_ID, overturnedJob.id);
+    await seedNoShowRow(repo, marketplace, countedRow, noShowAt);
+    clock.set(NOW);
+    await seedNoShowRow(repo, marketplace, overturnedRow, NOW);
+    await store.create({
+      assignmentId: overturnedRow.id,
+      jobId: overturnedRow.jobId,
+      kind: "noShow",
+      raisedBy: WORKER_ID,
+      photoRefs: [],
+    });
+    const resolved = await store.resolveNoShowAppeal(overturnedRow.id, {
+      verdict: "noShowOverturned",
+      operatorId: "operator-test",
+      at: NOW,
+    });
+    if (resolved === undefined) {
+      throw new Error("前置：申诉未开出或已裁定");
+    }
+    return [lightRow.id, secondRow.id, countedRow.id, overturnedRow.id];
+  }
+
+  /** 把 grabbed 的单直写成 withdrawn + noShowAt（#2548 的行形状）。 */
+  async function seedNoShowRow(
+    repo: InMemoryRepository,
+    marketplace: Marketplace,
+    assignment: { id: string },
+    noShowAt: Date,
+  ): Promise<void> {
+    const current = await marketplace.getAssignment(assignment.id);
+    if (current === undefined) {
+      throw new Error("前置 assignment 不存在");
+    }
+    const updated = await repo.transitionAssignment(
+      { ...current, status: "withdrawn", noShowAt },
+      preconditionOf("grabbed", current),
+    );
+    if (updated === undefined) {
+      throw new Error("前置条件不满足：assignment 不在 grabbed");
+    }
+  }
+
+  it("general：分数、门槛、停接单日与四行明细按时间倒序；撤销行显示已撤销已还分；不下发 Assignment id 与 Job 信息", async () => {
+    await seedWorkers(state.repo!);
+    const assignmentIds = await seedReliabilityEvents();
+
+    const data = await loadDetail("general");
+
+    expect(data.reliability).toEqual({
+      score: 50,
+      threshold: 60,
+      // 最近一次（NOW−1d 的 No-show）后满 7 天；NZ 本地日在 loader 按语言拼好。
+      suspendedUntilDay: formatDayKey(
+        localDayKey(new Date(NOW.getTime() + 6 * DAY_MS)),
+        "en",
+      ),
+      factors: [
+        {
+          kind: "noShow",
+          overturned: true,
+          day: formatDayKey(localDayKey(NOW), "en"),
+          points: "Overturned, 40 points refunded",
+        },
+        {
+          kind: "noShow",
+          overturned: false,
+          day: formatDayKey(localDayKey(new Date(NOW.getTime() - DAY_MS)), "en"),
+          points: "−40",
+        },
+        {
+          kind: "abandonment",
+          severity: "light",
+          day: formatDayKey(
+            localDayKey(new Date(NOW.getTime() - 2 * DAY_MS)),
+            "en",
+          ),
+          points: "−5",
+        },
+        {
+          kind: "abandonment",
+          severity: "light",
+          day: formatDayKey(
+            localDayKey(new Date(NOW.getTime() - 3 * DAY_MS)),
+            "en",
+          ),
+          points: "−5",
+        },
+      ],
+    });
+    // 隐私（验收标准 2）：整份下发数据不含 Assignment id（撤销行的关联
+    // 也不下发）、claimId、Job 标题 / 地址与 Requester。
+    const serialized = JSON.stringify(lastLoaderData);
+    for (const id of assignmentIds) {
+      expect(serialized).not.toContain(id);
+    }
+    expect(serialized).not.toContain("assignmentId");
+    expect(serialized).not.toContain("claimId");
+    expect(serialized).not.toContain("Garden tidy-up");
+    expect(serialized).not.toContain("Mt Wellington");
+    expect(serialized).not.toContain("requester-1");
+  });
+
+  it("finance：同一份 Reliability 明细（ADR 0006：两档都放行）", async () => {
+    await seedWorkers(state.repo!);
+    await seedReliabilityEvents();
+
+    const data = await loadDetail("finance");
+
+    expect(data.reliability.score).toBe(50);
+    expect(data.reliability.factors).toHaveLength(4);
+    expect(data.reliability.factors[0]).toMatchObject({
+      kind: "noShow",
+      overturned: true,
+    });
+  });
+
+  it("zh-CN：撤销行分值是「已撤销，已还 40 分」，日期按中文格式", async () => {
+    await seedWorkers(state.repo!);
+    await seedReliabilityEvents();
+
+    const data = await loadDetail("general", "zh-CN");
+
+    expect(data.reliability.score).toBe(50);
+    expect(data.reliability.factors[0]).toEqual({
+      kind: "noShow",
+      overturned: true,
+      day: formatDayKey(localDayKey(NOW), "zh-CN"),
+      points: "已撤销，已还 40 分",
+    });
+  });
+
+  it("无事件：100 分、门槛 60、无停接单日、明细为空列表", async () => {
+    await seedWorkers(state.repo!);
+
+    const data = await loadDetail("general", undefined, "worker-1");
+
+    expect(data.reliability).toEqual({
+      score: 100,
+      threshold: 60,
+      suspendedUntilDay: null,
+      factors: [],
+    });
   });
 });
 
