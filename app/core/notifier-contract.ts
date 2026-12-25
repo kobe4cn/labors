@@ -325,6 +325,28 @@ export function notifierContract(
         },
         expected: { kind: "payoutTransferred", payoutLineId: "payout-line-1" },
       },
+      // 打款失败（#2919，ADR 0015）：只留批次行 id 与金额。金额进事件
+      // 是 #27「金额不进事件」红线的例外（票面明确要求，文案要把金额
+      // 说清楚，只限这个 kind）；账号、账号掩码、户名、失败原因、流水号
+      // 一概不落库。
+      {
+        kind: "payoutFailed",
+        event: {
+          kind: "payoutFailed",
+          payoutLineId: "payout-line-2",
+          amount: 12345,
+          accountNumber: "12-3456-7890123-00",
+          accountNumberMasked: "12-3456-***123-00",
+          accountHolder: "Wei Chen",
+          reason: "Bank declined the payment",
+          reference: "WO-PAYOUT-2",
+        },
+        expected: {
+          kind: "payoutFailed",
+          payoutLineId: "payout-line-2",
+          amount: 12345,
+        },
+      },
       // 自动抢单的两个 kind（#1951）：autoGrabbed 只留 jobId 与
       // assignmentId；autoGrabPaused 没有 params，多余的分数、地址、
       // 电话一概不落库（#27 的红线）。
@@ -779,6 +801,33 @@ export function notifierContract(
         kind: "payoutTransferred",
         label: "payoutLineId 是数字",
         event: { kind: "payoutTransferred", payoutLineId: 42 },
+      },
+      // 打款失败（#2919）：缺 payoutLineId / amount、amount 是字符串 /
+      // 负数 / 小数都被拒、不落库（读回侧对应坏行跳过）。
+      {
+        kind: "payoutFailed",
+        label: "缺 payoutLineId",
+        event: { kind: "payoutFailed", amount: 120 },
+      },
+      {
+        kind: "payoutFailed",
+        label: "缺 amount",
+        event: { kind: "payoutFailed", payoutLineId: "payout-line-2" },
+      },
+      {
+        kind: "payoutFailed",
+        label: "amount 是字符串",
+        event: { kind: "payoutFailed", payoutLineId: "payout-line-2", amount: "120" },
+      },
+      {
+        kind: "payoutFailed",
+        label: "amount 是负数",
+        event: { kind: "payoutFailed", payoutLineId: "payout-line-2", amount: -120 },
+      },
+      {
+        kind: "payoutFailed",
+        label: "amount 是小数",
+        event: { kind: "payoutFailed", payoutLineId: "payout-line-2", amount: 120.5 },
       },
     ] as const;
 

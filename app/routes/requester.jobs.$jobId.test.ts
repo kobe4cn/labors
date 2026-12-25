@@ -38,6 +38,7 @@ import type { Translator } from "../core/ports";
 import { RatingAlreadyExistsError } from "../core/ports";
 import { preconditionOf } from "../core/marketplace/shared";
 import { noShowAutoCancelAt } from "../core/no-show-auto-cancel";
+import type { SpokenLanguageId } from "../core/spoken-language";
 import { noShowAutoCancelRule } from "../core/no-show-auto-cancel-rule";
 import { noShowRule } from "../core/no-show-rule";
 import { VariationRejectedError } from "../core/variation-rejected";
@@ -6191,6 +6192,111 @@ describe("/requester/jobs/:jobId：No-show 后重新放出（#2660）", () => {
     expect(unchanged.reopenedAt).toBeUndefined();
     expect(await assignmentStatus(grabbed.id)).toBe("withdrawn");
     expect(await jobLedger(theirs.id)).toEqual(ledgerBefore);
+  });
+});
+
+// 会说的语言（#2814，UAT 第四轮 Q4）：loader 只在有对接 Worker 卡片
+// （canMarkWorker 同口径）时查一次资料，下发按 SPOKEN_LANGUAGE_IDS 顺序
+// 排好的 id 数组；语言不是身份信息（用户 2026-12-25 在 #2814 确认），
+// 下发数据不带 workerId 或名字。没有对接 Worker（未 Grab、重新放出后
+// 没人再 Grab）时不查库、值为 null，页面不渲染这一行。
+describe("/requester/jobs/:jobId loader：会说的语言（#2814）", () => {
+  /** 给 worker-1 的资料夹具补一组会说的语言（写进已有资料，不动其余字段）。 */
+  async function seedSpokenLanguages(values: readonly SpokenLanguageId[]) {
+    const existing = await workerRouteState.repo!.getWorkerProfile("worker-1");
+    if (existing === undefined) throw new Error("worker-1 没有资料夹具");
+    await workerRouteState.repo!.saveWorkerProfile({
+      ...existing,
+      spokenLanguages: [...values],
+    });
+  }
+
+  it("已被 Grab：下发按 SPOKEN_LANGUAGE_IDS 顺序排好的数组（存储乱序不泄露），不带 workerId", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    await marketplace.grab("worker-1", job.id);
+    // 存储时故意乱序（真实表单按白名单顺序提交，这里验证 loader 不依赖
+    // 存储顺序）：读回来必须是 en、zh、ko。
+    await seedSpokenLanguages(["zh", "ko", "en"]);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { workerSpokenLanguages: string[]; canMarkWorker: boolean };
+
+    expect(data.canMarkWorker).toBe(true);
+    expect(data.workerSpokenLanguages).toEqual(["en", "zh", "ko"]);
+    // 页面不下发 Worker 信息（#739 同口径）：workerId 不出现在返回里。
+    expect(JSON.stringify(data)).not.toContain("worker-1");
+  });
+
+  it("已被 Grab、没填语言：下发空数组", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    await marketplace.grab("worker-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { workerSpokenLanguages: string[] | null };
+
+    expect(data.workerSpokenLanguages).toEqual([]);
+  });
+
+  it("已被 Grab：恰好查一次 getWorkerProfile（查库次数与全表数据量无关）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    await marketplace.grab("worker-1", job.id);
+    await seedSpokenLanguages(["en"]);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const repoCounted = countingProxy(workerRouteState.repo!);
+    workerRouteState.repo = repoCounted.proxy;
+
+    await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    );
+
+    expect(repoCounted.calls.getWorkerProfile).toBe(1);
+  });
+
+  it("未被 Grab：null，也不查 getWorkerProfile", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    await seedSpokenLanguages(["en"]);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const repoCounted = countingProxy(workerRouteState.repo!);
+    workerRouteState.repo = repoCounted.proxy;
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { workerSpokenLanguages: unknown; canMarkWorker: boolean };
+
+    expect(data.canMarkWorker).toBe(false);
+    expect(data.workerSpokenLanguages).toBeNull();
+    // 未调用时计数键不存在（countingProxy 首次调用才建键）。
+    expect(repoCounted.calls.getWorkerProfile ?? 0).toBe(0);
+  });
+
+  it("重新放出、还没人再 Grab：null，也不查 getWorkerProfile（canMarkWorker 同口径）", async () => {
+    const routes = await noShowJudgedJob();
+    const redirect = (await routes.requesterJobDetail.action(
+      formActionArgs(
+        routes.job.id,
+        { intent: "reopen" },
+        { Cookie: routes.cookie },
+      ),
+    )) as Response;
+    expect(redirect.status).toBe(302);
+    const repoCounted = countingProxy(workerRouteState.repo!);
+    workerRouteState.repo = repoCounted.proxy;
+
+    const data = (await routes.requesterJobDetail.loader(
+      getDetailLoaderArgs(routes.job.id, { Cookie: routes.cookie }),
+    )) as { workerSpokenLanguages: unknown; canMarkWorker: boolean };
+
+    expect(data.canMarkWorker).toBe(false);
+    expect(data.workerSpokenLanguages).toBeNull();
+    expect(repoCounted.calls.getWorkerProfile ?? 0).toBe(0);
   });
 });
 

@@ -282,6 +282,21 @@ function eventFromRow(row: NotificationRow): RowParse {
             },
           }
         : { ok: false, reason: "badParams" };
+    // 打款失败（#2919，ADR 0015）：读回校验与写入侧
+    // （pickNotificationEvent 的 requireString / requireCents）对称——
+    // payoutLineId 不是字符串、amount 不是非负整数（字符串、负数、
+    // 小数）的行按坏行跳过，不编造半截事件。
+    case "payoutFailed": {
+      const { payoutLineId, amount } = row.params;
+      const valid =
+        typeof payoutLineId === "string" &&
+        typeof amount === "number" &&
+        Number.isInteger(amount) &&
+        amount >= 0;
+      return valid
+        ? { ok: true, event: { kind: row.kind, payoutLineId, amount } }
+        : { ok: false, reason: "badParams" };
+    }
     // Warranty Claim 的四个 kind（#2850）：读回校验与写入侧
     // （pickNotificationEvent 的 requireString / requireBoolean）对称，
     // 布尔字段不是 boolean 的行按坏行跳过，不编造半截事件。

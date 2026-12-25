@@ -112,9 +112,9 @@ async function expectNoOuterScrollAtBothPhones(
 
 test("Worker 资料页在 iPhone 15 / Pixel 8 下 html 不超出视口高度（#2507）", async () => {
   await worker.goto("/worker/me");
-  // 页面上的两个 sr-only legend（技能 / 设备复选框组）就是撑高外层页面
-  // 的元素：先证明它们在页面上，高度断言才不空过。
-  await expect(worker.locator("legend.sr-only")).toHaveCount(2);
+  // 页面上的三个 sr-only legend（技能 / 设备 / 会说的语言复选框组，#2814）
+  // 就是撑高外层页面的元素：先证明它们在页面上，高度断言才不空过。
+  await expect(worker.locator("legend.sr-only")).toHaveCount(3);
   await expectNoOuterScrollAtBothPhones(worker, "worker-me");
 });
 

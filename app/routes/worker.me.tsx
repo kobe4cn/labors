@@ -51,6 +51,7 @@ import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
 import { credentialAttention } from "../core/credential-attention";
 import { EQUIPMENT_IDS } from "../core/equipment";
+import { SPOKEN_LANGUAGE_IDS } from "../core/spoken-language";
 import {
   identityStatusFromLatest,
   type IdentityStatusSummary,
@@ -119,6 +120,8 @@ type ProfileValues = {
   radiusKm: string;
   categoryIds: string[];
   equipment: string[];
+  /** 会说的语言（#2814）：id 数组，按勾选提交顺序原样回填。 */
+  spokenLanguages: string[];
   /** 短信偏好（#651）：缺键（不限）下发空串。 */
   quietStart: string;
   quietEnd: string;
@@ -224,6 +227,7 @@ export async function loader({ request }: Route.LoaderArgs) {
     radiusKm: profile === undefined ? "" : String(profile.radiusKm),
     categoryIds: profile?.categoryIds ?? [],
     equipment: profile?.equipment ?? [],
+    spokenLanguages: profile?.spokenLanguages ?? [],
     quietStart: profile?.quietStart ?? "",
     quietEnd: profile?.quietEnd ?? "",
     dailySmsLimit:
@@ -652,6 +656,7 @@ export default function WorkerMePage() {
   };
   const categoryError = errorFor("categoryIds");
   const equipmentError = errorFor("equipment");
+  const spokenLanguagesError = errorFor("spokenLanguages");
 
   // 短信偏好表单：回填与错误同上，只是另一组字段。
   const smsFilled = smsFailure?.values ?? {
@@ -980,6 +985,53 @@ export default function WorkerMePage() {
                 </p>
               )}
             </fieldset>
+          </Card>
+          {/* 会说的语言（#2814）：不必填，一项不勾存空数组；多选写法
+              同上面的 Equipment 卡（fieldset + legend，错误提示用
+              aria-describedby 关联到复选框）。 */}
+          <Card>
+            <CardTitle>{t(lang, "spokenLanguage.section")}</CardTitle>
+            <fieldset className="mt-4">
+              <legend className="sr-only">
+                {t(lang, "spokenLanguage.section")}
+              </legend>
+              <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:gap-x-6">
+                {SPOKEN_LANGUAGE_IDS.map((id) => (
+                  <label
+                    key={id}
+                    className="flex min-h-11 items-center gap-2 text-sm"
+                  >
+                    <input
+                      type="checkbox"
+                      name="spokenLanguages"
+                      value={id}
+                      defaultChecked={filled.spokenLanguages.includes(id)}
+                      aria-invalid={
+                        spokenLanguagesError !== undefined ? "true" : undefined
+                      }
+                      aria-describedby={
+                        spokenLanguagesError !== undefined
+                          ? "worker-me-spoken-languages-error"
+                          : undefined
+                      }
+                      className="size-4 accent-primary"
+                    />
+                    {t(lang, `spokenLanguage.${id}`)}
+                  </label>
+                ))}
+              </div>
+              {spokenLanguagesError !== undefined && (
+                <p
+                  id="worker-me-spoken-languages-error"
+                  className="mt-1.5 text-[13px] text-destructive"
+                >
+                  {spokenLanguagesError}
+                </p>
+              )}
+            </fieldset>
+            <p className="mt-1.5 text-[13px] text-muted-foreground">
+              {t(lang, "spokenLanguage.help")}
+            </p>
           </Card>
           <div className="flex items-center gap-3">
             <Button

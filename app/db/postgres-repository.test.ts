@@ -11737,6 +11737,68 @@ describePg("PostgresNotifier（#538）", () => {
     expect(rows[0].params).toEqual({ payoutLineId: "payout-line-1" });
   });
 
+  it("payoutFailed 的坏参数（缺 amount、amount 是字符串 / 负数 / 小数）：跳过坏行并记 badParams 日志，好行照常返回（#2919）", async () => {
+    const notifier = new PostgresNotifier(pool);
+    await notifier.publish("u1", {
+      kind: "payoutFailed",
+      payoutLineId: "payout-line-ok",
+      amount: 12345,
+    });
+    await pool.query(
+      `INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES
+        ('n-pf-miss', 'u1', 'payoutFailed', '{"payoutLineId":"x"}'::jsonb, now()),
+        ('n-pf-str', 'u1', 'payoutFailed', '{"payoutLineId":"x","amount":"120"}'::jsonb, now()),
+        ('n-pf-neg', 'u1', 'payoutFailed', '{"payoutLineId":"x","amount":-120}'::jsonb, now()),
+        ('n-pf-frac', 'u1', 'payoutFailed', '{"payoutLineId":"x","amount":120.5}'::jsonb, now())`,
+    );
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(
+        (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+      ).toEqual([
+        { kind: "payoutFailed", payoutLineId: "payout-line-ok", amount: 12345 },
+      ]);
+      expect(error).toHaveBeenCalledTimes(4);
+      expect(error.mock.calls.map((call) => call[0]).sort()).toEqual(
+        [
+          "notification row n-pf-miss: badParams",
+          "notification row n-pf-str: badParams",
+          "notification row n-pf-neg: badParams",
+          "notification row n-pf-frac: badParams",
+        ].sort(),
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("payoutFailed 写进 PG 读回往返，落库的 params 只有 payoutLineId 和 amount（#2919）", async () => {
+    const notifier = new PostgresNotifier(pool, () => NOTIFY_NOW);
+    await notifier.publish("u1", {
+      kind: "payoutFailed",
+      payoutLineId: "payout-line-2",
+      amount: 12345,
+    });
+
+    expect(
+      (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+    ).toEqual([
+      { kind: "payoutFailed", payoutLineId: "payout-line-2", amount: 12345 },
+    ]);
+    // 点击通知走 findFor：读不回就没有跳转目标，通知页会把点击当 404。
+    const first = (await notifier.listFor("u1", { limit: 50 }))[0];
+    expect(await notifier.findFor("u1", first.id)).toEqual(first);
+    // 落库的 params 只有 payoutLineId 与 amount（金额进事件是 #27 红线
+    // 的例外，票面明确要求）：账号、户名、失败原因、流水号不进库
+    // （ADR 0015）。
+    const { rows } = await pool.query(
+      `SELECT params FROM notifications WHERE user_id = 'u1' AND kind = 'payoutFailed'`,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0].params).toEqual({ payoutLineId: "payout-line-2", amount: 12345 });
+  });
+
   it("新 kind 的合法事件写进 PG 并按 kind 读回，findFor 也读得出（#1778）", async () => {
     const notifier = new PostgresNotifier(pool, () => NOTIFY_NOW);
     const events: NotificationEvent[] = [
