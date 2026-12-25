@@ -49,6 +49,7 @@ describe("parseWorkerProfileForm：合法输入", () => {
         radiusKm: 50,
         categoryIds: ["delivery", "plumbing"],
         equipment: ["car", "ute"],
+        spokenLanguages: [],
       });
     }
   });
@@ -75,6 +76,7 @@ describe("parseWorkerProfileForm：合法输入", () => {
     if (result.ok) {
       expect(result.value.categoryIds).toEqual([]);
       expect(result.value.equipment).toEqual([]);
+      expect(result.value.spokenLanguages).toEqual([]);
     }
   });
 
@@ -221,6 +223,77 @@ describe("parseWorkerProfileForm：Equipment 多选", () => {
       }
     },
   );
+});
+
+describe("parseWorkerProfileForm：会说的语言多选（#2814）", () => {
+  it.each([
+    { label: "未知值 klingon", value: "klingon" },
+    { label: "大写近形 EN", value: "EN" },
+    { label: "带尾随空格的 \"zh \"", value: "zh " },
+    { label: "拼在一起的 en,zh", value: "en,zh" },
+  ])("$label：errors.spokenLanguages = invalid", async ({ value }) => {
+    const form = validForm();
+    form.append("spokenLanguages", value);
+    const result = await parseWorkerProfileForm(form, allCategories());
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.spokenLanguages).toBe("invalid");
+    }
+  });
+
+  it("同一项提交两次：invalid", async () => {
+    const form = validForm();
+    form.append("spokenLanguages", "en");
+    form.append("spokenLanguages", "en");
+    const result = await parseWorkerProfileForm(form, allCategories());
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.spokenLanguages).toBe("invalid");
+    }
+  });
+
+  it("File 条目：invalid，values 只含字符串条目", async () => {
+    const form = validForm();
+    form.append("spokenLanguages", "en");
+    form.append("spokenLanguages", new File(["x"], "oops.txt"));
+    const result = await parseWorkerProfileForm(form, allCategories());
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.spokenLanguages).toBe("invalid");
+      expect(result.values.spokenLanguages).toEqual(["en"]);
+    }
+  });
+
+  it.each(allMaliciousStrings)(
+    "恶意字符串作 spokenLanguages（$label）：invalid",
+    async ({ value }) => {
+      const form = validForm();
+      form.append("spokenLanguages", value);
+      const result = await parseWorkerProfileForm(form, allCategories());
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.errors.spokenLanguages).toBe("invalid");
+      }
+    },
+  );
+
+  it("勾选 en、zh、other：value 按提交顺序入库；一项不勾为空数组（全部取消可清空）", async () => {
+    const form = validForm();
+    form.append("spokenLanguages", "en");
+    form.append("spokenLanguages", "zh");
+    form.append("spokenLanguages", "other");
+    const result = await parseWorkerProfileForm(form, allCategories());
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.value.spokenLanguages).toEqual(["en", "zh", "other"]);
+    }
+
+    const empty = await parseWorkerProfileForm(validForm(), allCategories());
+    expect(empty.ok).toBe(true);
+    if (empty.ok) {
+      expect(empty.value.spokenLanguages).toEqual([]);
+    }
+  });
 });
 
 describe("parseWorkerProfileForm：半径", () => {

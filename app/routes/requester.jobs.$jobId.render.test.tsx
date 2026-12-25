@@ -18,6 +18,7 @@ import {
   linkHrefsByName,
   imgSrcsByName,
   inputTagsByName,
+  unescapeEntities,
 } from "../test/markup";
 
 /** 退款卡下发数据（#1875）：每行按网关结果拆 Refunded / Refund
@@ -197,6 +198,9 @@ const DETAIL_BASE = {
   workerMark: null as "favorite" | "block" | null,
   // #2522 loader 新增：可见窗口内且有通过的核验时是 /photos/<ref>。
   workerAvatarSrc: null as string | null,
+  // #2814 loader 新增：有对接 Worker 时是排好序的语言 id 数组（没填是
+  // 空数组），没有对接 Worker 时 null，卡里不渲染这一行。
+  workerSpokenLanguages: null as string[] | null,
   // 页面过期防护：本单 Assignment 条数，标记表单原样带回。
   markWorkerSeq: 1,
   // #602 loader 新增：Variation 展示数据（没有 Variation 时全为空；
@@ -4574,6 +4578,61 @@ describe("/requester/jobs/:jobId 渲染：Worker 头像（#2522）", () => {
 
     expect(headingTagsByName(html, 2, "This worker")).toHaveLength(1);
     expect(imgSrcsByName(html, "Worker profile photo")).toEqual([]);
+  });
+});
+
+/** Worker 卡里「会说的语言」行的文字（按 testid 定位元素断言，#1101；
+ *  没有这一行时是空数组）。 */
+function spokenLanguageLines(html: string): string[] {
+  return [
+    ...html.matchAll(
+      /<p[^>]*data-testid="requester-worker-spoken-languages"[^>]*>([\s\S]*?)<\/p>/g,
+    ),
+  ].map((match) => unescapeEntities(match[1]!).trim());
+}
+
+// 会说的语言（#2814，UAT 第四轮 Q4）：Worker 卡里按界面语言的显示名与
+// 分隔符展示 loader 下发的 id 数组（loader 已按白名单排序）；没有对接
+// Worker（null）或没填（空数组）时不渲染这一行。
+describe("/requester/jobs/:jobId 渲染：会说的语言（#2814）", () => {
+  const GRABBED: DetailData = {
+    ...DETAIL,
+    status: "grabbed",
+    canEdit: false,
+    canMarkWorker: true,
+  };
+
+  it.each([
+    ["en", "Speaks: English, 中文"],
+    ["zh-CN", "会说的语言：English、中文"],
+  ] as const)(
+    "%s：Worker 卡里按 testid 显示一行 requesterLabel + 白名单顺序的显示名",
+    (lang, expected) => {
+      // 下发值已按白名单排好序（排序在 loader，存储乱序的用例在那边）；
+      // 页面照单渲染，按界面语言的显示名与分隔符拼一行。
+      const html = renderDetail(
+        { ...GRABBED, workerSpokenLanguages: ["en", "zh"] },
+        lang,
+      );
+
+      expect(headingTagsByName(html, 2, lang === "en" ? "This worker" : "这位工人"))
+        .toHaveLength(1);
+      expect(spokenLanguageLines(html)).toEqual([expected]);
+    },
+  );
+
+  it("workerSpokenLanguages 为 null（没有对接 Worker）：Worker 卡在（组件照渲染），这一行不存在", () => {
+    const html = renderDetail({ ...GRABBED, workerSpokenLanguages: null });
+
+    expect(headingTagsByName(html, 2, "This worker")).toHaveLength(1);
+    expect(spokenLanguageLines(html)).toEqual([]);
+  });
+
+  it("workerSpokenLanguages 为空数组（没填语言）：Worker 卡在，这一行不存在", () => {
+    const html = renderDetail({ ...GRABBED, workerSpokenLanguages: [] });
+
+    expect(headingTagsByName(html, 2, "This worker")).toHaveLength(1);
+    expect(spokenLanguageLines(html)).toEqual([]);
   });
 });
 

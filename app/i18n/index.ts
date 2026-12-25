@@ -32,6 +32,7 @@ import enWorkerCredentials from "./en/worker-credentials";
 import enIdentity from "./en/identity";
 import enWorkerOpenPhase from "./en/workerOpenPhase";
 import enWorkerWarrantyRepair from "./en/worker-warranty-repair";
+import enSpokenLanguage from "./en/spoken-language";
 import zhCnAccount from "./zh-CN/account";
 import zhCnAuth from "./zh-CN/auth";
 import zhCnChat from "./zh-CN/chat";
@@ -64,6 +65,7 @@ import zhCnWorkerCredentials from "./zh-CN/worker-credentials";
 import zhCnIdentity from "./zh-CN/identity";
 import zhCnWorkerOpenPhase from "./zh-CN/workerOpenPhase";
 import zhCnWorkerWarrantyRepair from "./zh-CN/worker-warranty-repair";
+import zhCnSpokenLanguage from "./zh-CN/spoken-language";
 
 export const SUPPORTED_LANGS = ["en", "zh-CN"] as const;
 export type Lang = (typeof SUPPORTED_LANGS)[number];
@@ -100,6 +102,7 @@ const en = {
   ...enIdentity,
   ...enWorkerOpenPhase,
   ...enWorkerWarrantyRepair,
+  ...enSpokenLanguage,
   ...enLegal,
 };
 const zhCN: Record<keyof typeof en, string> = {
@@ -134,6 +137,7 @@ const zhCN: Record<keyof typeof en, string> = {
   ...zhCnIdentity,
   ...zhCnWorkerOpenPhase,
   ...zhCnWorkerWarrantyRepair,
+  ...zhCnSpokenLanguage,
   ...zhCnLegal,
 };
 

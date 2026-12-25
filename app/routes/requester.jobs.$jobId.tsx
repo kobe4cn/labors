@@ -99,6 +99,7 @@ import { workerPayableOnAcceptance } from "../core/payable";
 // 不在路由里另写判断。
 import { chatReadOnlyReason } from "../core/chat";
 import { roundDistanceKm } from "../core/distance-rounding";
+import { SPOKEN_LANGUAGE_IDS } from "../core/spoken-language";
 import { selfieWindowOpen } from "../core/selfie-access";
 import type { LatLng } from "../core/geo";
 import {
@@ -925,12 +926,13 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 再 Grab（Job open、当前是带 noShowAt 的 A1）时没有「对接的 Worker」，
   // 卡片连同头像一起不显示；再次 Grab 后指向 A2。
   // 标记每次请求现查、不缓存（多实例部署）；不下发 workerId 或其他
-  // Worker 信息（唯一例外是下面的头像），owner 是会话用户（个人名义，
-  // Organization 归 #740）。
+  // Worker 信息（例外是下面的头像与会说的语言），owner 是会话用户（个人
+  // 名义，Organization 归 #740）。
   const canMarkWorker = workerAssignment !== undefined;
   // Worker 头像（#2522，ADR 0021「头像的可见窗口」）：ADR 0013 / #739 /
-  // #874 下 Requester 页不暴露 Worker 身份，头像是唯一例外，只下发拼好
-  // 的 /photos/<selfieRef>，不带 workerId 或名字。窗口判断与 /photos 的
+  // #874 下 Requester 页不暴露 Worker 身份，头像与「会说的语言」是仅有的
+  // 两个例外，都只下发展示所需的最小数据（拼好的 /photos/<selfieRef>、
+  // 排好序的语言 id 数组），不带 workerId 或名字。窗口判断与 /photos 的
   // 自拍授权复用同一个 selfieWindowOpen，用同一条未放弃的 Assignment 和
   // 同一个 disputeRecord；窗口关着（含 withdrawn 但未放弃的单）就不查
   // 核验记录。#2687：随 canMarkWorker 一起换 workerAssignment 口径。
@@ -942,6 +944,21 @@ export async function loader({ request, params }: Route.LoaderArgs) {
           workerAssignment.workerId,
         )
       : null;
+  // 会说的语言（#2814，UAT 第四轮 Q4）：语言不是身份信息（用户 2026-12-25
+  // 在 #2814 确认），只在有对接 Worker 卡片时查资料（canMarkWorker 同口径，
+  // 不另外查库），按 SPOKEN_LANGUAGE_IDS 顺序排好再下发（不依赖存储顺序）；
+  // 显示名在界面按语言字典取，loader 只发 id。没接单（或重新放出后没人
+  // 再 Grab）时值为 null，页面不渲染这一行。
+  const workerProfile =
+    workerAssignment === undefined
+      ? undefined
+      : await repo.getWorkerProfile(workerAssignment.workerId);
+  const workerSpokenLanguages =
+    workerProfile === undefined
+      ? null
+      : SPOKEN_LANGUAGE_IDS.filter(
+          (id) => (workerProfile.spokenLanguages ?? []).includes(id),
+        );
   // 页面过期防护（PROJECT.md「防页面过期」）：页面不显示是哪位 Worker，
   // 原 Worker 放弃、别人重新接单后，旧页面上的按钮会落到新接单的人身上。
   // 表单带回本单 Assignment 的条数（每次 Grab 新增一条，放弃的旧记录
@@ -1151,6 +1168,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     markWorkerSeq,
     // 头像窗口外、没有通过的核验时为 null，卡里不渲染头像（#2522）。
     workerAvatarSrc,
+    // 没有对接 Worker 时为 null；有但没填语言时是空数组，卡里不渲染
+    // 这一行（#2814）。
+    workerSpokenLanguages,
     dispute,
     // 质保区块（#1542）：未验收或没有质保时为 null，页面不渲染区块。
     warranty,
@@ -2429,6 +2449,7 @@ export default function RequesterJobDetailPage() {
     workerMark,
     markWorkerSeq,
     workerAvatarSrc,
+    workerSpokenLanguages,
     dispute,
     warranty,
     canEdit,
@@ -4330,9 +4351,10 @@ export default function RequesterJobDetailPage() {
           已随 workerAssignment 换成列表行口径。Favorite 与 Block 互斥
           （后写覆盖），未标记时给两个按钮、已标记时只显示当前状态和
           「取消」；标 Block 不影响这张已接下的单（#874 的设计）。文案
-          不带 Worker 名字（loader 不下发 Worker 名字等身份信息）。唯一
-          例外是头像（#2522，ADR 0021）：可见窗口内才有，alt 用不带名字
-          的通用文案。 */}
+          不带 Worker 名字（loader 不下发 Worker 名字等身份信息）。例外是
+          头像（#2522，ADR 0021）：可见窗口内才有，alt 用不带名字的通用
+          文案；以及会说的语言（#2814，不是身份信息，用户已确认）：只
+          下发排好序的语言 id，显示名按界面语言字典取。 */}
       {canMarkWorker && (
         <Card>
           <div className="flex items-center gap-3">
@@ -4346,6 +4368,20 @@ export default function RequesterJobDetailPage() {
               {t(lang, "requester.jobDetail.workerMark.title")}
             </h2>
           </div>
+          {/* 会说的语言（#2814）：没填（空数组）或没有对接 Worker（null）
+              时不渲染这一行。 */}
+          {workerSpokenLanguages !== null &&
+            workerSpokenLanguages.length > 0 && (
+              <p
+                className="mt-3 text-sm text-muted-foreground"
+                data-testid="requester-worker-spoken-languages"
+              >
+                {t(lang, "spokenLanguage.requesterLabel")}
+                {workerSpokenLanguages
+                  .map((id) => t(lang, `spokenLanguage.${id}`))
+                  .join(t(lang, "spokenLanguage.separator"))}
+              </p>
+            )}
           {workerMark === null ? (
             <div className="mt-3 flex flex-wrap gap-2">
               <Form method="post">
