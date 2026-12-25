@@ -554,7 +554,7 @@ function accountPost(page: Page) {
   );
 }
 
-/** 账号页的 loader 重验证请求（保存后重定向回 /account 时框架发的 GET）。 */
+/** 账号页的 loader 重验证请求（保存后框架发的 GET，data() 响应也重验证）。 */
 function accountRevalidate(page: Page) {
   return page.waitForResponse(
     (response) =>
@@ -997,9 +997,9 @@ test.describe.serial("主链路", () => {
     // 每次保存都要等到 POST 真正返回再断言——打空会在这里明确超时失败，
     // 而不是静默假成功。
     //
-    // 保存成功后重定向回 /account，还会再 GET 一次 loader 重验证；输入框按
-    // 「姓名」换 key 重挂，重验证落地前接着 fill 的值会被重挂冲掉。所以成功
-    // 的保存要连这次 GET 一起等完再往下走。
+    // 保存成功后（#2832 起是 data() 响应、不再重定向）框架还会再 GET 一次
+    // loader 重验证；输入框按「姓名」换 key 重挂，重验证落地前接着 fill 的
+    // 值会被重挂冲掉。所以成功的保存要连这次 GET 一起等完再往下走。
     await nameInput.fill("Aroha Smith");
     const saving = Promise.all([accountPost(page), accountRevalidate(page)]);
     await saveButton.click();
