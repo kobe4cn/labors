@@ -82,6 +82,7 @@ import type {
   WorkerBankAccountForPayout,
   WorkerBankAccountInput,
   WorkerCredential,
+  WorkerCredentialReview,
   WorkerPayoutLine,
   WorkerProfile,
   WorkerTierInput,
@@ -926,6 +927,7 @@ function workerCredentialFromRow(row: WorkerCredentialRow): WorkerCredential {
     submittedAt: row.submittedAt,
   };
   if (row.expiresAt !== null) credential.expiresAt = row.expiresAt;
+  if (row.rejectReason !== null) credential.rejectReason = row.rejectReason;
   if (row.reviewedBy !== null) credential.reviewedBy = row.reviewedBy;
   if (row.reviewedAt !== null) credential.reviewedAt = row.reviewedAt;
   return credential;
@@ -5434,9 +5436,7 @@ export class PostgresRepository implements Repository {
 
   async reviewCredential(
     id: string,
-    review:
-      | { status: "verified"; expiresAt: Date; reviewedBy: string; reviewedAt: Date }
-      | { status: "rejected"; reviewedBy: string; reviewedAt: Date },
+    review: WorkerCredentialReview,
   ): Promise<
     | { ok: true; credential: WorkerCredential }
     | { ok: false; reason: "not-found" | "not-pending" }
@@ -5444,12 +5444,14 @@ export class PostgresRepository implements Repository {
     // 先挡掉不像 id 的输入（含 NUL 等），别让它打到库上变成 5xx。
     if (!isPlausibleId(id)) return { ok: false, reason: "not-found" };
     // 条件更新（写法同 submitRepair）：并发的第二次审核等行锁释放后
-    // 重查条件、更新 0 行，只有一次成功。
+    // 重查条件、更新 0 行，只有一次成功。驳回写理由（#2799），通过写
+    // null（pending 记录本没有理由，与 fake 的行为一致）。
     const rows = await this.db
       .update(schema.workerCredentials)
       .set({
         status: review.status,
         expiresAt: review.status === "verified" ? review.expiresAt : null,
+        rejectReason: review.status === "rejected" ? review.reason : null,
         reviewedBy: review.reviewedBy,
         reviewedAt: review.reviewedAt,
       })

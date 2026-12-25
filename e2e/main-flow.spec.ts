@@ -17752,6 +17752,7 @@ test.describe.serial("主链路", () => {
       for (const credential of [namedCredential, unnamedCredential]) {
         await repo.reviewCredential(credential.id, {
           status: "rejected",
+          reason: "照片模糊，请重拍证件页",
           reviewedBy: "operator-2",
           reviewedAt: new Date(),
         });
@@ -17820,7 +17821,58 @@ test.describe.serial("主链路", () => {
       await expect(
         operator.getByRole("heading", { level: 2, name: "Public Liability Insurance" }),
       ).toBeVisible();
+      // #2799（UAT R4 G3）：驳回必须带理由。页面还没有理由输入框（#2800
+      // 接），直接点「Reject」回 400 reason.invalid，记录仍是 pending、
+      // 不写通知；空白理由同样 400。
+      const rejectResponse = operator.waitForResponse(
+        (response) =>
+          response.request().method() === "POST" &&
+          new URL(response.url()).pathname.startsWith("/operator/credentials"),
+      );
       await operator.getByRole("button", { name: "Reject" }).click();
+      expect((await rejectResponse).status()).toBe(400);
+      await expect(
+        operator.getByRole("heading", { level: 2, name: "Public Liability Insurance" }),
+      ).toBeVisible();
+      const blankStatus = await operator.evaluate(
+        (id) =>
+          fetch("/operator/credentials", {
+            method: "POST",
+            body: new URLSearchParams({ id, intent: "reject", reason: "   " }),
+          }).then((r) => r.status),
+        rejected.id,
+      );
+      expect(blankStatus).toBe(400);
+      const pendingRow = await pool.query<{ status: string; reject_reason: string | null }>(
+        "select status, reject_reason from worker_credentials where id = $1",
+        [rejected.id],
+      );
+      expect(pendingRow.rows).toEqual([{ status: "pending", reject_reason: null }]);
+      expect(await reviewedRows(rejected.id)).toEqual([]);
+
+      // 带理由（前后有空白）：302 回本页，按 trim 后的原文落库。
+      const redirected = await operator.evaluate(
+        (id) =>
+          fetch("/operator/credentials", {
+            method: "POST",
+            body: new URLSearchParams({
+              id,
+              intent: "reject",
+              reason: "  照片模糊，请重拍证件页  ",
+            }),
+            redirect: "manual",
+          }).then((r) => r.type),
+        rejected.id,
+      );
+      expect(redirected).toBe("opaqueredirect");
+      const rejectedRow = await pool.query<{ status: string; reject_reason: string | null }>(
+        "select status, reject_reason from worker_credentials where id = $1",
+        [rejected.id],
+      );
+      expect(rejectedRow.rows).toEqual([
+        { status: "rejected", reject_reason: "照片模糊，请重拍证件页" },
+      ]);
+      await operator.reload();
       await expect(operator.getByText("No pending applications.")).toBeVisible();
       expect(await reviewedRows(rejected.id)).toEqual([
         {
@@ -17834,7 +17886,7 @@ test.describe.serial("主链路", () => {
         (id) =>
           fetch("/operator/credentials", {
             method: "POST",
-            body: new URLSearchParams({ id, intent: "reject" }),
+            body: new URLSearchParams({ id, intent: "reject", reason: "再驳回一次" }),
           }).then((r) => r.status),
         approved.id,
       );

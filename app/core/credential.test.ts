@@ -35,6 +35,7 @@ import {
   InMemoryRepository,
 } from "./fakes";
 import { SmsNotifier } from "./sms-notifier";
+import type { TextErrorCode } from "./text-fields";
 import type { WorkerCredential } from "./ports";
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
@@ -454,16 +455,61 @@ describe("reviewWorkerCredential 命令", () => {
     });
   });
 
-  it("驳回：写 rejected，不设到期时间", async () => {
+  it("驳回：写 rejected、不设到期时间，理由按 trim 后落库并读回", async () => {
     const deps = await setupWithPending();
     const result = await reviewWorkerCredential(
       { repo: deps.repo, clock: deps.clock },
       deps.operator.id,
       deps.pending.id,
-      { status: "rejected" },
+      { status: "rejected", reason: "  照片模糊，请重拍证件页  " },
     );
     expect(result.ok && result.credential.status).toBe("rejected");
     expect(result.ok && result.credential.expiresAt).toBeUndefined();
+    expect(result.ok && result.credential.rejectReason).toBe(
+      "照片模糊，请重拍证件页",
+    );
+    const [stored] = await deps.repo.listWorkerCredentials(deps.worker.id);
+    expect(stored.rejectReason).toBe("照片模糊，请重拍证件页");
+  });
+
+  // 驳回必须带理由（UAT R4 G3，#2799）：与身份核验驳回理由同一套校验
+  //（parseRejectionReason）。非法时返回 reason-invalid + textError，
+  // 记录仍 pending、不发通知（先校验完所有输入再写库）。
+  it("驳回理由缺失 / trim 后为空 / 超长 / 控制字符：reason-invalid，记录仍 pending、不发通知", async () => {
+    const deps = await setupWithPending();
+    const notifier = new FakeNotifier();
+    const cases: [unknown, TextErrorCode][] = [
+      [undefined, "required"],
+      [null, "required"],
+      [42, "required"],
+      ["", "required"],
+      ["   ", "required"],
+      ["\t\n", "required"],
+      ["照片模糊\u0000请重拍", "invalidCharacters"],
+      ["照片模糊\n请重拍", "invalidCharacters"],
+      ["照片模糊\t请重拍", "invalidCharacters"],
+      ["あ".repeat(501), "tooLong"],
+    ];
+    for (const [reason, textError] of cases) {
+      const result = await reviewWorkerCredential(
+        { repo: deps.repo, clock: deps.clock, notifier },
+        deps.operator.id,
+        deps.pending.id,
+        { status: "rejected", reason },
+      );
+      expect(result).toEqual({
+        ok: false,
+        reason: "reason-invalid",
+        textError,
+      });
+    }
+    // 记录未动、没有通知：校验失败发生在写库之前。
+    const [pendingRecord] = await deps.repo.listWorkerCredentials(
+      deps.worker.id,
+    );
+    expect(pendingRecord.status).toBe("pending");
+    expect(pendingRecord.rejectReason).toBeUndefined();
+    expect(notifier.items).toEqual([]);
   });
 
   it("通过时到期时间不晚于当前时间（含相等）或不是合法 Date：抛错、记录不动", async () => {
@@ -494,14 +540,14 @@ describe("reviewWorkerCredential 命令", () => {
         { repo: deps.repo, clock: deps.clock },
         deps.operator.id,
         "missing",
-        { status: "rejected" },
+        { status: "rejected", reason: "执照已过期" },
       ),
     ).toEqual({ ok: false, reason: "not-found" });
     await reviewWorkerCredential(
       { repo: deps.repo, clock: deps.clock },
       deps.operator.id,
       deps.pending.id,
-      { status: "rejected" },
+      { status: "rejected", reason: "执照已过期" },
     );
     const second = await reviewWorkerCredential(
       { repo: deps.repo, clock: deps.clock },
@@ -538,7 +584,7 @@ describe("reviewWorkerCredential 命令", () => {
       { repo: rejected.repo, clock: rejected.clock, notifier: rejectNotifier },
       rejected.operator.id,
       rejected.pending.id,
-      { status: "rejected" },
+      { status: "rejected", reason: "执照已过期" },
     );
     expect(rejectNotifier.items).toHaveLength(1);
     expect(rejectNotifier.items[0]!.userId).toBe(rejected.worker.id);
@@ -604,7 +650,7 @@ describe("reviewWorkerCredential 命令", () => {
         { repo: deps.repo, clock: deps.clock, notifier },
         deps.operator.id,
         "missing",
-        { status: "rejected" },
+        { status: "rejected", reason: "执照已过期" },
       ),
     ).toEqual({ ok: false, reason: "not-found" });
     await expect(
@@ -623,14 +669,14 @@ describe("reviewWorkerCredential 命令", () => {
       { repo: deps.repo, clock: deps.clock, notifier },
       deps.operator.id,
       deps.pending.id,
-      { status: "rejected" },
+      { status: "rejected", reason: "执照已过期" },
     );
     expect(notifier.items).toHaveLength(1);
     const second = await reviewWorkerCredential(
       { repo: deps.repo, clock: deps.clock, notifier },
       deps.operator.id,
       deps.pending.id,
-      { status: "rejected" },
+      { status: "rejected", reason: "执照已过期" },
     );
     expect(second).toEqual({ ok: false, reason: "not-pending" });
     expect(notifier.items).toHaveLength(1);

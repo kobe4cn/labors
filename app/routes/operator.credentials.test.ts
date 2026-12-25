@@ -112,10 +112,11 @@ function approveForm(id: string, expiresOn = "2027-12-25"): FormData {
 }
 
 /** 驳回表单：id + intent=reject（不填日期）。 */
-function rejectForm(id: string): FormData {
+function rejectForm(id: string, reason = "照片模糊，请重拍证件页"): FormData {
   const form = new FormData();
   form.set("id", id);
   form.set("intent", "reject");
+  form.set("reason", reason);
   return form;
 }
 
@@ -457,13 +458,15 @@ describe("/operator/credentials action：通过", () => {
 });
 
 describe("/operator/credentials action：驳回", () => {
-  it("驳回：302 回本页，rejected、无到期时间、记录审核人，并退出队列", async () => {
+  it("驳回：302 回本页，rejected、无到期时间、理由按 trim 后落库、记录审核人，并退出队列", async () => {
     const { route, commitLogin } = await loadRoute();
     const created = await seedPending(state.repo!);
     const cookie = await loginOperator(commitLogin, "general");
 
     const response = (await route.action(
-      actionArgs(rejectForm(created.id), { Cookie: cookie }),
+      actionArgs(rejectForm(created.id, "  照片模糊，请重拍证件页  "), {
+        Cookie: cookie,
+      }),
     )) as Response;
 
     expect(response.status).toBe(302);
@@ -471,11 +474,35 @@ describe("/operator/credentials action：驳回", () => {
     const saved = await workerCredential();
     expect(saved.status).toBe("rejected");
     expect(saved.expiresAt).toBeUndefined();
+    expect(saved.rejectReason).toBe("照片模糊，请重拍证件页");
     expect(saved.reviewedBy).toBe("operator-test");
     const data = (await route.loader(loaderArgs({ Cookie: cookie }))) as {
       rows: unknown[];
     };
     expect(data.rows).toEqual([]);
+  });
+
+  it("驳回缺理由：400 错误码 reason.invalid，记录仍 pending、不发通知", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const created = await seedPending(state.repo!);
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const form = new FormData();
+    form.set("id", created.id);
+    form.set("intent", "reject");
+    const result = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as { data: { id: string; error: string }; init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data).toEqual({ id: created.id, error: "reason.invalid" });
+    const saved = await workerCredential();
+    expect(saved.status).toBe("pending");
+    expect(saved.rejectReason).toBeUndefined();
+    // notifier 由 action 里的 getServerNotifier 惰性创建：存在且没有任何
+    // 通知，证明校验失败发生在写库与通知之前。
+    expect(state.notifier).toBeDefined();
+    expect(state.notifier!.items).toEqual([]);
   });
 });
 

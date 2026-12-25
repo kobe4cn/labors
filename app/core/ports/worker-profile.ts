@@ -23,6 +23,8 @@ export interface WorkerCredential {
   status: WorkerCredentialStatus;
   /** verified 时必有（审核时给出）；pending / rejected 为 undefined。 */
   expiresAt?: Date;
+  /** 驳回理由（#2799，Operator 写给 Worker 的原文，隐私数据不进日志）：只有 rejected 有。 */
+  rejectReason?: string;
   /** 审核人（users.id）与审核时刻；未审核时为 undefined。 */
   reviewedBy?: string;
   reviewedAt?: Date;
@@ -277,14 +279,21 @@ export interface WorkerProfileRepository {
   listPendingCredentials(): Promise<WorkerCredential[]>;
   /**
    * 审核：只改 pending 记录（条件更新，并发下只有一次成功）。
-   * 通过时必须带 expiresAt（晚于当前时间由命令层校验）；驳回不带。
+   * 通过时必须带 expiresAt（晚于当前时间由命令层校验）；驳回必须带
+   * 理由（#2799，理由的校验在命令层完成，仓库照 trim 后的原文落库）。
    */
   reviewCredential(
     id: string,
-    review:
-      | { status: "verified"; expiresAt: Date; reviewedBy: string; reviewedAt: Date }
-      | { status: "rejected"; reviewedBy: string; reviewedAt: Date },
+    review: WorkerCredentialReview,
   ): Promise<
     { ok: true; credential: WorkerCredential } | { ok: false; reason: "not-found" | "not-pending" }
   >;
 }
+
+/**
+ * reviewCredential 的审核写入（#2799）：通过带到期时间；驳回带理由
+ * （已按命令层校验后的 trim 原文传入）。
+ */
+export type WorkerCredentialReview =
+  | { status: "verified"; expiresAt: Date; reviewedBy: string; reviewedAt: Date }
+  | { status: "rejected"; reason: string; reviewedBy: string; reviewedAt: Date };

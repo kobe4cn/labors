@@ -54,7 +54,7 @@ type CredentialRow = {
 /** action 400 / 409 / 404 时下发的错误（页面按 id 落到对应行）。 */
 type ReviewError = {
   id: string;
-  error: "expiry.invalid" | "notPending" | "notFound";
+  error: "expiry.invalid" | "reason.invalid" | "notPending" | "notFound";
 };
 
 export async function loader({ request }: Route.LoaderArgs) {
@@ -134,7 +134,9 @@ export async function action({ request }: Route.ActionArgs) {
     }
     decision = { status: "verified", expiresAt };
   } else {
-    decision = { status: "rejected" };
+    // 驳回必须带理由（#2799，UAT R4 G3）：校验在 reviewWorkerCredential
+    // 里做，失败回 400；表单字段与错误文案由 #2800 接上。
+    decision = { status: "rejected", reason: singleString(form, "reason") };
   }
   const result = await reviewWorkerCredential(
     {
@@ -148,6 +150,13 @@ export async function action({ request }: Route.ActionArgs) {
     decision,
   );
   if (!result.ok) {
+    // 理由非法：记录没动，带错误码回 400（文案与表单回填由 #2800 接）。
+    if (result.reason === "reason-invalid") {
+      return data(
+        { id, error: "reason.invalid" } satisfies ReviewError,
+        { status: 400 },
+      );
+    }
     // 记录不存在 / 已审过：带错误码返回（不 throw），页面落到对应行。
     return data(
       {
