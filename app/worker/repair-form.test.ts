@@ -15,6 +15,7 @@ import {
   controlChars,
   emptyAndLong,
   nonAsciiLookalikes,
+  nonStrings,
   slashBackslash,
 } from "../test/malicious-inputs";
 import { MAX_PHOTO_BYTES } from "./evidence-form";
@@ -270,6 +271,34 @@ describe("parseRepairForm × 恶意输入用例集（说明）", () => {
       }
     },
   );
+
+  // FormData 里能出现的非字符串只有 File（append 对数字 / 对象等会经
+  // String() 强转成字符串，那是普通正文，不是本类要测的东西；Symbol 强转
+  // 直接抛 TypeError）：用 File 代表这一类，照
+  // app/worker/credential-form.test.ts 的写法——说明落成 File 视同不填，
+  // ok 且没有 note 键，不抛错。
+  it.each(nonStrings)(
+    "$label（经 FormData 落成 File）：视同不填，ok 且无 note 键",
+    async () => {
+      const result = await parseRepairForm(
+        repairForm(new File([new Uint8Array([1])], "note.txt", { type: "text/plain" })),
+        "en",
+      );
+      if (!result.ok) {
+        throw new Error("应解析成功（说明落成 File 视同不填）");
+      }
+      expect("note" in result).toBe(false);
+    },
+  );
+
+  // Symbol 到不了解析层：构造表单时 fd.append 就抛 TypeError（上面的
+  // it.each 不把原值 append 进去，所以不会因它报错），这里锁住这一点。
+  it("Symbol 原值 append 进 FormData：构造时即抛 TypeError，到不了 parseRepairForm", () => {
+    const symbolCase = nonStrings.find(({ value }) => typeof value === "symbol");
+    expect(symbolCase).toBeDefined();
+    const fd = repairForm(null);
+    expect(() => fd.append("repairNote", symbolCase!.value as string)).toThrow(TypeError);
+  });
 
   // 反斜杠、全角 / 近形斜杠与中文是正常正文（#657 decided：照原文保存、
   // 渲染时转义），照原样放行（取共用用例集，不另抄一份）；语言仍按内容
