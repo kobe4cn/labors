@@ -360,6 +360,30 @@ describe("Warranty Claim 流程（createWarrantyClaims）", () => {
     },
   );
 
+  it("submitRepair 带 input：别的 Worker / Requester 提交 → AccessError，Claim 已关闭再提交 → StateError，均不上传照片", async () => {
+    const { claims, assignmentId, photos, store } = await acceptedCtx();
+    const raised = await claims.raise("r1", assignmentId, DESCRIPTION);
+    await claims.accept("w1", raised.id);
+    const input = { photos: [withCapture("repair-photo-bytes")] };
+    const putsBefore = photos.puts.length;
+
+    for (const userId of ["w2", "r1"]) {
+      await expect(claims.submitRepair(userId, raised.id, input)).rejects.toThrow(
+        WarrantyClaimAccessError,
+      );
+    }
+    expect(await store.get(raised.id)).toMatchObject({ status: "accepted" });
+    expect(photos.puts).toHaveLength(putsBefore);
+
+    await claims.submitRepair("w1", raised.id, input);
+    await claims.confirm("r1", raised.id);
+    const putsAfterClose = photos.puts.length;
+    await expect(claims.submitRepair("w1", raised.id, input)).rejects.toThrow(
+      WarrantyClaimStateError,
+    );
+    expect(photos.puts).toHaveLength(putsAfterClose);
+  });
+
   it("质保期最后一天提出的 Claim，时钟推过到期日后仍能被接受、提交返修、确认关闭（验收 2）", async () => {
     const { clock, claims, assignmentId } = await acceptedCtx();
 
