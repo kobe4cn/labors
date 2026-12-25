@@ -22,6 +22,7 @@ import type { AssignmentStatus, Tier } from "../core/ports";
 import { getServerRepository } from "../db/repository.server";
 import { t, type Lang } from "../i18n";
 import { formatDateTime, formatTimeWindow } from "../i18n/datetime";
+import { formatExactDistance } from "../i18n/distance-format";
 import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
 import { loadOperatorJobDetail } from "../operator/job-detail";
@@ -59,9 +60,9 @@ type EventRow = {
  * 定位档的详情文字（#2821）：只显示取整后的距离或「未提供定位」，
  * 坐标不进页面也不进 .data（ADR 0017）。unknown（无可对比的点）没有
  * 可展示的距离，不渲染这一格（写法同 Dispute 证据页的核对结果行）。
- * {m} / {km} 由 split/join 填——t() 没有插值。
+ * 距离文字由 formatExactDistance 填（#2847）；导出供单测。
  */
-function locationDetailText(
+export function locationDetailText(
   lang: Lang,
   location: LocationCheckView | undefined,
 ): string | null {
@@ -70,13 +71,18 @@ function locationDetailText(
   }
   switch (location.kind) {
     case "exact":
+      // 精确距离与 Worker 弹窗、Requester 验收页、Dispute 证据页共用
+      // formatExactDistance（<1000 m 整数米，≥1000 m 一位小数公里，
+      // #2847）；mismatch 只决定用哪组文案，判定阈值不在这里。
       return location.mismatch
-        ? t(lang, "operator.jobDetail.events.loc.mismatch")
-            .split("{km}")
-            .join((location.meters / 1000).toFixed(1))
-        : t(lang, "operator.jobDetail.events.loc.exact")
-            .split("{m}")
-            .join(String(location.meters));
+        ? formatExactDistance(location.meters, {
+            meters: t(lang, "operator.jobDetail.events.loc.mismatchMeters"),
+            km: t(lang, "operator.jobDetail.events.loc.mismatch"),
+          })
+        : formatExactDistance(location.meters, {
+            meters: t(lang, "operator.jobDetail.events.loc.exact"),
+            km: t(lang, "operator.jobDetail.events.loc.exactKm"),
+          });
     case "estimate":
       return t(lang, "operator.jobDetail.events.loc.estimate")
         .split("{km}")

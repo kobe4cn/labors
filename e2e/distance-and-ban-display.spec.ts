@@ -4,11 +4,13 @@
 // Operator 从导航进 /operator/workers 给该 Worker 下带到期日的 Ban，该
 // Worker 从底部导航进 Jobs，#ban 横幅显示 Operator 定的同一天、带
 // 「(inclusive)」、不带时刻。iPhone 15（393×852）与 Pixel 8（412×915）
-// 两个视口各给偏离弹窗与 Ban 横幅截一张图（验收标准 3）。
+// 两台机型（各自的 context 带 deviceScaleFactor：393×852@3、412×915@2.625）
+// 各给偏离弹窗与 Ban 横幅截一张视口图，出图尺寸 = 视口 × DPR（四舍五入）。
+// 偏离弹窗截图时 Assignment 详情页的地址行（含门牌）先隐藏再截。
 //
 // 定位替身用 stubGeolocation（调用次数记 sessionStorage，跨文档持久），
-// 每次采集都发约 3.5 km 外的坐标：第一视口截完弹窗取消、换视口再点一次
-// Check in 再截——只走到确认弹窗，两次都取消，不提交签到、不进 Dispute
+// 每次采集都发约 3.5 km 外的坐标；Worker 登录一次后用 storageState 派生
+// 两台机型的 context，各点一次 Check in 截图——只走到确认弹窗，都取消，不提交签到、不进 Dispute
 //（Dispute 列表不按人过滤，main-flow 写死行数，见
 // location-mismatch-scenario.spec.ts 头注释）；Assignment 停在 Grabbed。
 //
@@ -29,7 +31,6 @@ import { moveJobStartToSoon, repo } from "./support/db";
 import { pngSize } from "./support/job-map";
 import { login } from "./support/login";
 import { clickNav, forbidDirectNavigation } from "./support/navigation";
-import { fullPageScreenshot } from "./support/screenshot";
 import { stubGeolocation } from "./support/geolocation";
 
 const REQUESTER_ID = "requester-2847";
@@ -55,11 +56,16 @@ const IPHONE_15: Viewport = { width: 393, height: 852 };
 const PIXEL_8: Viewport = { width: 412, height: 915 };
 const OPERATOR_DESKTOP: Viewport = { width: 1280, height: 800 };
 const DEVICES = [
-  { key: "iphone15", viewport: IPHONE_15 },
-  { key: "pixel8", viewport: PIXEL_8 },
+  { key: "iphone15", viewport: IPHONE_15, dpr: 3 },
+  { key: "pixel8", viewport: PIXEL_8, dpr: 2.625 },
 ] as const;
+type Device = (typeof DEVICES)[number];
+// publishE2eJob 固定的门牌（support/flow.ts）：Grab 后 Worker 详情页显示
+// 完整地址，截图时把含它的地址行隐藏，截图里不能有门牌。
+const JOB_STREET = "1 Smoke Test Lane";
 
-let worker: Page;
+/** 每台机型一个 Worker 页面（同一账号的 storageState，各自带 DPR）。 */
+const workerPages = new Map<Device["key"], Page>();
 let operator: Page;
 const contexts: BrowserContext[] = [];
 
@@ -103,17 +109,25 @@ test.beforeAll(async ({ browser }) => {
     equipment: [...EQUIPMENT_IDS],
   });
 
-  const workerContext = await browser.newContext({ viewport: IPHONE_15 });
-  contexts.push(workerContext);
-  worker = await workerContext.newPage();
-  // 定位替身：每次采集都发约 3.5 km 外的坐标（两个视口各点一次 Check in）。
-  await stubGeolocation(worker, {
-    1: FAR_FIX,
-    2: FAR_FIX,
-    3: FAR_FIX,
-  });
-  await login(worker, WORKER_PHONE, "/");
-  forbidDirectNavigation(worker);
+  // Worker 只登录一次（发码限频），两台机型的 context 复用 storageState。
+  const loginContext = await browser.newContext({ viewport: IPHONE_15 });
+  contexts.push(loginContext);
+  await login(await loginContext.newPage(), WORKER_PHONE, "/");
+  const workerState = await loginContext.storageState();
+  for (const device of DEVICES) {
+    const context = await browser.newContext({
+      viewport: device.viewport,
+      deviceScaleFactor: device.dpr,
+      storageState: workerState,
+    });
+    contexts.push(context);
+    const page = await context.newPage();
+    // 定位替身：每次采集都发约 3.5 km 外的坐标（次数按 context 各计）。
+    await stubGeolocation(page, { 1: FAR_FIX, 2: FAR_FIX });
+    await page.goto("/");
+    forbidDirectNavigation(page);
+    workerPages.set(device.key, page);
+  }
 
   const operatorContext = await browser.newContext({
     viewport: OPERATOR_DESKTOP,
@@ -131,19 +145,21 @@ test.afterAll(async () => {
 });
 
 /**
- * 换视口截整页图：先断言 visible 可见（避免截到加载中的页面）与页面没有
- * 横向滚动（写法同 location-mismatch-scenario 的 screenshotAt375），截完
- * 核对 PNG 宽度等于视口宽（视口真的换过，写法照 credential-reject-reason-
- * scenario 的 takeShot）并挂成附件供 PR 的 Browser check 引用。
+ * 视口截图：先断言 visible 可见（避免截到加载中的页面）与页面没有横向
+ * 滚动，截完核对出图是机型视口 × DPR 的物理像素（四舍五入，412 × 2.625
+ * = 1082，写法同 worker-jobs-category-groups-scenario 的 shot），挂成附件
+ * 供 PR 的 Browser check 引用。hidden 里的元素（门牌地址）截图期间设成
+ * visibility: hidden——不用 Playwright 的 mask：mask 色块画在最上层，地址
+ * 行在弹窗背后时会把弹窗文字一起盖掉。
  */
-async function fullShotAtViewport(
+async function shotAtDevice(
   testInfo: TestInfo,
   page: Page,
-  device: (typeof DEVICES)[number],
+  device: Device,
   name: string,
   visible: Locator[],
+  hidden: Locator[] = [],
 ): Promise<void> {
-  await page.setViewportSize(device.viewport);
   const file = testInfo.outputPath(name);
   for (const locator of visible) {
     await expect(locator).toBeVisible();
@@ -153,10 +169,21 @@ async function fullShotAtViewport(
       () => document.documentElement.scrollWidth <= window.innerWidth,
     ),
   ).toBe(true);
-  await fullPageScreenshot(page, file);
-  const size = await pngSize(file);
-  expect(size.width, name).toBe(device.viewport.width);
-  expect(size.height, name).toBeGreaterThanOrEqual(device.viewport.height);
+  for (const locator of hidden) {
+    await locator.evaluate((el) => {
+      (el as HTMLElement).style.visibility = "hidden";
+    });
+  }
+  await page.screenshot({ path: file });
+  for (const locator of hidden) {
+    await locator.evaluate((el) => {
+      (el as HTMLElement).style.visibility = "";
+    });
+  }
+  expect(await pngSize(file), name).toEqual({
+    width: Math.round(device.viewport.width * device.dpr),
+    height: Math.round(device.viewport.height * device.dpr),
+  });
   await testInfo.attach(name.replace(/\.png$/, ""), {
     path: file,
     contentType: "image/png",
@@ -195,30 +222,32 @@ test("Worker 偏离约 3.5 km 签到：确认弹窗显示公里不显示米数�
   const assignment = await grab(WORKER_ID, job.id);
   await moveJobStartToSoon(job.id);
 
-  // Worker 从底部导航进 Assignments → 点这张单的卡片进详情（不许直接输
-  // 网址；列表是所有文件共用的，卡片按 href 定位）。
-  await clickNav(worker, /^Worker main navigation$/, /^Assignments$/);
-  await expect(worker).toHaveURL(/\/worker\/assignments$/);
-  const card = worker.locator(`a[href="/worker/assignments/${assignment.id}"]`);
-  await expect(card).toHaveCount(1);
-  await card.click();
-  await expect(worker).toHaveURL(
-    new RegExp(`/worker/assignments/${assignment.id}$`),
-  );
-
-  // 动文件控件前等 hydrate 翻面（写法同 location-mismatch-scenario）；
-  // general-repair 最少 2 张（#408），只选 1 张会被 Core 按 tooFewPhotos
-  // 整单拒 400。
-  await expect(worker.getByText("Take photo", { exact: true })).toBeVisible();
-  await worker.locator('input[name="photo"]').setInputFiles([
-    PLACEHOLDER_JPEG_PHOTO,
-    { ...PLACEHOLDER_JPEG_PHOTO, name: "placeholder-2.jpg" },
-  ]);
-
-  // 两个视口各走一遍：点 Check in 采集定位 → 确认弹窗 → 断言 → 截图 →
-  // 取消；第二次点 Check in 会再采集一次，stub 仍发约 3.5 km 的坐标。
+  // 两台机型各走一遍（各自的 context 带 DPR）：Worker 从底部导航进
+  // Assignments → 点这张单的卡片进详情（不许直接输网址；列表是所有文件
+  // 共用的，卡片按 href 定位）→ 选照片 → 点 Check in 采集定位 → 确认弹窗
+  // → 断言 → 截图 → 取消。
   for (const device of DEVICES) {
-    await worker.setViewportSize(device.viewport);
+    const worker = workerPages.get(device.key)!;
+    await clickNav(worker, /^Worker main navigation$/, /^Assignments$/);
+    await expect(worker).toHaveURL(/\/worker\/assignments$/);
+    const card = worker.locator(
+      `a[href="/worker/assignments/${assignment.id}"]`,
+    );
+    await expect(card).toHaveCount(1);
+    await card.click();
+    await expect(worker).toHaveURL(
+      new RegExp(`/worker/assignments/${assignment.id}$`),
+    );
+
+    // 动文件控件前等 hydrate 翻面（写法同 location-mismatch-scenario）；
+    // general-repair 最少 2 张（#408），只选 1 张会被 Core 按 tooFewPhotos
+    // 整单拒 400。
+    await expect(worker.getByText("Take photo", { exact: true })).toBeVisible();
+    await worker.locator('input[name="photo"]').setInputFiles([
+      PLACEHOLDER_JPEG_PHOTO,
+      { ...PLACEHOLDER_JPEG_PHOTO, name: "placeholder-2.jpg" },
+    ]);
+
     await worker
       .getByRole("button", { name: "Check in", exact: true })
       .click();
@@ -235,14 +264,19 @@ test("Worker 偏离约 3.5 km 签到：确认弹窗显示公里不显示米数�
     // 显示公里就不该再出现米数；坐标不下发（定位是隐私数据，ADR 0017）。
     await expect(dialog).not.toContainText(`${farMeters} m`);
     await expect(dialog).not.toContainText(String(FAR_FIX.longitude));
-    await fullShotAtViewport(
+    // 门牌地址行（Grab 后显示完整地址）截图时隐藏：先断言唯一，定位
+    // 不到时隐藏会空过、门牌进图。
+    const addressLine = worker.locator("p", { hasText: JOB_STREET });
+    await expect(addressLine).toHaveCount(1);
+    await shotAtDevice(
       testInfo,
       worker,
       device,
       `worker-2847-distance-dialog-${device.key}.png`,
       [dialog],
+      [addressLine],
     );
-    // 取消不提交（见头注释：不进 Dispute），签到按钮回来再进下一视口。
+    // 取消不提交（见头注释：不进 Dispute），签到按钮回来。
     await dialog.getByRole("button", { name: "Cancel" }).click();
     await expect(dialog).toHaveCount(0);
     await expect(
@@ -278,34 +312,28 @@ test("Operator 下带到期日的 Ban：Worker 打开 Jobs 横幅显示同一天
   await expect(row.getByRole("cell").nth(1)).toHaveText("Banned");
   await expect(row.getByRole("cell").nth(2)).toHaveText(expiresOnNz);
 
-  // 该 Worker 从底部导航进 Jobs：#ban 横幅显示同一天、带 inclusive。
-  await clickNav(worker, /^Worker main navigation$/, /^Jobs$/);
-  await expect(worker).toHaveURL(/\/worker\/jobs$/);
-  const banner = worker.locator("#ban");
-  await expect(banner).toHaveCount(1);
-  // 横幅是 warning Alert（role="alert"）：先断言唯一再断言文案。
-  const alert = banner.getByRole("alert");
-  await expect(alert).toHaveCount(1);
-  const untilLine = alert.getByText(expectedUntil, { exact: true });
-  await expect(untilLine).toHaveCount(1);
-  await expect(untilLine).toBeVisible();
-  // 不带时刻：到期行只写日期，横幅里没有 am / pm 时刻。
-  await expect(alert).not.toContainText(/\d{1,2}:\d{2}\s*(am|pm)/);
-
-  // 两个视口各截一张整页图（验收标准 3）：上一用例结束时是 Pixel 8 宽，
-  // 这里逐台显式换视口，不依赖上一用例的收尾状态。
-  await fullShotAtViewport(
-    testInfo,
-    worker,
-    DEVICES[1],
-    "worker-2847-ban-banner-pixel8.png",
-    [banner],
-  );
-  await fullShotAtViewport(
-    testInfo,
-    worker,
-    DEVICES[0],
-    "worker-2847-ban-banner-iphone15.png",
-    [banner],
-  );
+  // 该 Worker 在两台机型上各从底部导航进 Jobs：#ban 横幅显示同一天、
+  // 带 inclusive、无时刻，各截一张视口图（验收标准 3）。
+  for (const device of DEVICES) {
+    const worker = workerPages.get(device.key)!;
+    await clickNav(worker, /^Worker main navigation$/, /^Jobs$/);
+    await expect(worker).toHaveURL(/\/worker\/jobs$/);
+    const banner = worker.locator("#ban");
+    await expect(banner).toHaveCount(1);
+    // 横幅是 warning Alert（role="alert"）：先断言唯一再断言文案。
+    const alert = banner.getByRole("alert");
+    await expect(alert).toHaveCount(1);
+    const untilLine = alert.getByText(expectedUntil, { exact: true });
+    await expect(untilLine).toHaveCount(1);
+    await expect(untilLine).toBeVisible();
+    // 不带时刻：到期行只写日期，横幅里没有 am / pm 时刻。
+    await expect(alert).not.toContainText(/\d{1,2}:\d{2}\s*(am|pm)/);
+    await shotAtDevice(
+      testInfo,
+      worker,
+      device,
+      `worker-2847-ban-banner-${device.key}.png`,
+      [banner],
+    );
+  }
 });
