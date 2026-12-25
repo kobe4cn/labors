@@ -106,12 +106,15 @@ function jobIdForTitle(event: NotificationEvent): string | undefined {
     // 状态，#2516），同样不插。workerBanned / workerUnbanned（#2011）
     // 同样不带业务数据（理由与到期日在「我的」页显示），不插。
     // workRightsExpired（#2752）的到期日在文案里按语言格式化，不插标题。
+    // payoutTransferred（#2829 1/2）只带批次行 id，金额、账号等信息收入页
+    // 已有（ADR 0015），文案不需要标题，同样不插。
     case "autoGrabPaused":
     case "credentialReviewed":
     case "identityVerificationReviewed":
     case "workerBanned":
     case "workerUnbanned":
     case "workRightsExpired":
+    case "payoutTransferred":
       return undefined;
   }
 }
@@ -197,6 +200,9 @@ function textFor(
     case "identityVerificationReviewed":
     case "workerBanned":
     case "workerUnbanned":
+    // 收入已转账（#2829 1/2）没有占位符：批次行 id 不进文案
+    // （#27 的红线，ADR 0015）。
+    case "payoutTransferred":
       return template;
     case "workRightsExpired":
       // 签证到期日按用户语言格式化（#2752）：dayKey 已经过写入与读回

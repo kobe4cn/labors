@@ -11686,6 +11686,57 @@ describePg("PostgresNotifier（#538）", () => {
     expect(rows[0].params).toEqual({ jobId: "job-ns1" });
   });
 
+  it("payoutTransferred 的坏参数（缺 payoutLineId、payoutLineId 是数字）：跳过坏行并记 badParams 日志，好行照常返回（#2900）", async () => {
+    const notifier = new PostgresNotifier(pool);
+    await notifier.publish("u1", {
+      kind: "payoutTransferred",
+      payoutLineId: "payout-line-ok",
+    });
+    await pool.query(
+      `INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES
+        ('n-pt-miss', 'u1', 'payoutTransferred', '{}'::jsonb, now()),
+        ('n-pt-num', 'u1', 'payoutTransferred', '{"payoutLineId":42}'::jsonb, now())`,
+    );
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(
+        (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+      ).toEqual([{ kind: "payoutTransferred", payoutLineId: "payout-line-ok" }]);
+      expect(error).toHaveBeenCalledTimes(2);
+      expect(error.mock.calls.map((call) => call[0]).sort()).toEqual(
+        [
+          "notification row n-pt-miss: badParams",
+          "notification row n-pt-num: badParams",
+        ].sort(),
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("payoutTransferred 写进 PG 读回往返，落库的 params 只有 payoutLineId（#2900）", async () => {
+    const notifier = new PostgresNotifier(pool, () => NOTIFY_NOW);
+    await notifier.publish("u1", {
+      kind: "payoutTransferred",
+      payoutLineId: "payout-line-1",
+    });
+
+    expect(
+      (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+    ).toEqual([{ kind: "payoutTransferred", payoutLineId: "payout-line-1" }]);
+    // 点击通知走 findFor：读不回就没有跳转目标，通知页会把点击当 404。
+    const first = (await notifier.listFor("u1", { limit: 50 }))[0];
+    expect(await notifier.findFor("u1", first.id)).toEqual(first);
+    // 落库的 params 只有 payoutLineId：金额、账号、流水号不进库
+    // （#27 红线，收入页已有这些信息，ADR 0015）。
+    const { rows } = await pool.query(
+      `SELECT params FROM notifications WHERE user_id = 'u1' AND kind = 'payoutTransferred'`,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0].params).toEqual({ payoutLineId: "payout-line-1" });
+  });
+
   it("新 kind 的合法事件写进 PG 并按 kind 读回，findFor 也读得出（#1778）", async () => {
     const notifier = new PostgresNotifier(pool, () => NOTIFY_NOW);
     const events: NotificationEvent[] = [

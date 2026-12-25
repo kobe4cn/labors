@@ -817,6 +817,78 @@ describe("工作权利到期通知（#2752）：Worker 一侧的双语文案", (
   });
 });
 
+describe("收入已转账通知（#2900）：Worker 一侧的双语文案", () => {
+  /**
+   * 共用 loader 直测（写法照上面 #2752 describe 的 textsOf）：发一条
+   * 转账通知，返回文案。事件只带批次行 id，文案里不出现 payoutLineId、
+   * 金额、银行账号、流水号（#27 的红线，ADR 0015，契约测试的 stripped
+   * 用例守住不落库），不需要造 Job。
+   */
+  async function textsOf(lang: "en" | "zh-CN") {
+    vi.resetModules();
+    const { loadNotificationsPage } = await import(
+      "../notifications/notifications-page.server"
+    );
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const notifier = getServerNotifier() as FakeNotifier;
+    await publish(notifier, "worker-1", {
+      kind: "payoutTransferred",
+      payoutLineId: "payout-line-1",
+    });
+    const user: User = {
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+      sessionVersion: 0,
+      createdAt: new Date(),
+    };
+    const data = await loadNotificationsPage(
+      user,
+      lang,
+      new URL("http://x/worker/notifications"),
+    );
+    return { texts: data.rows.map((row) => row.text).reverse() };
+  }
+
+  it("en：整句文案含到账提示", async () => {
+    const { texts } = await textsOf("en");
+    expect(texts).toEqual([
+      "One of your earnings has been transferred to your bank account.",
+    ]);
+  });
+
+  it("zh-CN：整句文案含到账提示", async () => {
+    const { texts } = await textsOf("zh-CN");
+    expect(texts).toEqual(["你的一笔收入已转账到银行账户。"]);
+  });
+
+  it("页面组件：文案按元素渲染恰好一次，文案与地址都不含 payoutLineId（#1101、#2900）", async () => {
+    const { Page } = await loadNotifications();
+    const html = renderNotificationsPage("/worker/notifications", Page, {
+      lang: "zh-CN",
+      rows: [
+        {
+          id: "1",
+          text: "你的一笔收入已转账到银行账户。",
+          read: false,
+          createdAt: "2027/1/12 09:00",
+        },
+      ],
+      unread: 1,
+      olderHref: null,
+      before: null,
+    });
+
+    // 按元素（<li> 里的文案 span）取出，恰好一条；先钉住存在且唯一，
+    // 漏渲染或重复渲染都会变红。
+    const texts = notificationTexts(html);
+    expect(texts).toHaveLength(1);
+    expect(texts).toEqual(["你的一笔收入已转账到银行账户。"]);
+    // 整页 HTML 里也不出现批次行 id（#27 红线）。
+    expect(html).not.toContain("payout-line-1");
+  });
+});
+
 describe("No-show 通知（#2612）：Worker 一侧的双语文案", () => {
   /**
    * 共用 loader 直测（写法照上面 #1951 describe 的 textsOf）：造一张
@@ -1522,6 +1594,22 @@ describe("/worker/notifications action：标记已读并跳转", () => {
 
     expect(result.status).toBe(302);
     expect(result.headers.get("Location")).toBe("/worker/identity");
+    expect(await notifier.unreadCount("worker-1")).toBe(0);
+  });
+
+  it("payoutTransferred：302 到 /worker/earnings，仍标记已读（#2900）", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "worker-1", {
+      kind: "payoutTransferred",
+      payoutLineId: "payout-line-1",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe("/worker/earnings");
     expect(await notifier.unreadCount("worker-1")).toBe(0);
   });
 
