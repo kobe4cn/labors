@@ -351,10 +351,15 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.cancelJob.refundBody": "取消后将退还这一单已支付的金额：",
   // Grab 后取消的确认框正文（#784）：金额行复用 postGrabCancel 的三个
   // 标签（与取消后的金额卡一致）；Call-out Fee 不译（GLOSSARY 的 Avoid）。
+  // #2810：正文按「这次实际要付的 Call-out Fee 是否大于 0」选，不再按
+  // 「是否已签到」——已签到但这次不付（签到不在 Time Window 内或没带
+  // 定位）用第三段文案说明原因。
   "requester.jobDetail.cancelJob.afterGrabBody":
     "工人还未签到，取消将退还这一单已托管的工单价格，平台服务费不退：",
   "requester.jobDetail.cancelJob.afterCheckInBody":
-    "工人已签到，取消将支付本次上门的 Call-out Fee 给工人、退回余额，平台服务费不退：",
+    "工人在时间窗口内且带定位签到，取消将支付本次上门的 Call-out Fee 给工人、退回余额，平台服务费不退：",
+  "requester.jobDetail.cancelJob.afterCheckInNoCallOutBody":
+    "工人已签到，但不是在时间窗口内带定位签到，这次不支付 Call-out Fee；取消将退还这一单已托管的工单价格，平台服务费不退：",
   // No-show 后取消的确认框正文（#2602，ADR 0022）：工人没有履约，
   // 平台服务费一并全额退（ADR 0004 边界 1 的例外）。下面跟工单价格
   // 与平台服务费两行退回金额（分开展示，ADR 0004）。
@@ -390,6 +395,10 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "最多只能延长到 {time}，仍不够重新放出",
   "requester.jobDetail.noShow.extendEndLabel": "新的结束时间",
   "requester.jobDetail.noShow.extendInvalid": "结束时间无效",
+  // 延长超上限（#2816 X11）：newEnd 晚于原结束时间 + 12 小时的 maxReopenEnd
+  // 时，字段错误写明最晚能延到几点。{time} 是上限时刻（服务端按阅读者
+  // 语言格式化），由调用方替换（t 不支持插值，写法同 extendHint 的 {time}）。
+  "requester.jobDetail.noShow.extendTooLate": "最晚只能延到 {time}",
   "requester.jobDetail.noShow.extendReopen": "延长并重新放出",
   // 误判申诉成立后的卡片（#2734）：卡片只显示标记（与状态签共用
   // requester.status.noShowOverturned）、裁定时间一行与时间线，没有

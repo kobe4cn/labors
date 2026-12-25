@@ -206,6 +206,31 @@ describe("打款页：统计卡", () => {
   });
 });
 
+describe("打款页：Bonus 候选名单入口（#2871）", () => {
+  it("页头有指向 /operator/bonus-candidates 的链接，文字是「Bonus candidates」", () => {
+    const html = renderPayouts(EMPTY_DATA);
+
+    // 按元素断言链接（e2e 的 getByRole("link") 口径）：开标签 + 文字 +
+    // 收尾整段断言，只有文字或只有 href 都不算数。
+    expect(html).toMatch(
+      /<a [^>]*href="\/operator\/bonus-candidates"[^>]*>Bonus candidates<\/a>/,
+    );
+    // 只有一个入口链接。
+    expect(
+      (html.match(/href="\/operator\/bonus-candidates"/g) ?? []).length,
+    ).toBe(1);
+  });
+
+  it("zh-CN：链接文字是「Bonus 候选名单」", () => {
+    const html = renderPayouts({ ...EMPTY_DATA, lang: "zh-CN" });
+
+    expect(html).toMatch(
+      /<a [^>]*href="\/operator\/bonus-candidates"[^>]*>Bonus 候选名单<\/a>/,
+    );
+    expect(html).not.toContain(">Bonus candidates</a>");
+  });
+});
+
 describe("打款页：历史表格", () => {
   it("表头七列（按顺序）：时间、执行人、Worker 数、已转账、待转账、转账失败、批次；数字列右对齐", () => {
     const html = renderPayouts(WITH_HISTORY);

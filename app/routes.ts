@@ -88,6 +88,22 @@ export default [
     // 布局 loader 只挡非 Operator 且与页面 loader 并行，页面 loader 自己
     // requireOperator(request, "finance")。
     route("operator/reconciliation", "routes/operator.reconciliation.tsx"),
+    // Bonus 候选名单页（#2871，UAT 第四轮 Q5）：财务 Operator 按月查看
+    // 符合默认条件的 Worker（#2818 的计算），名单只是参考、不自动算金额
+    // （ADR 0004 边界 2）。财务门禁（ADR 0006）：布局 loader 只挡非
+    // Operator 且与页面 loader 并行，页面 loader 自己
+    // requireOperator(request, "finance")。
+    route(
+      "operator/bonus-candidates",
+      "routes/operator.bonus-candidates.tsx",
+    ),
+    // 名单的 CSV 导出（#2871）：资源路由，只导出 Worker 显示名，不含
+    // 银行账号、手机号；财务门禁同上，loader 自己
+    // requireOperator(request, "finance")。
+    route(
+      "operator/bonus-candidates/csv",
+      "routes/operator.bonus-candidates.csv.ts",
+    ),
     // Tier 规则配置页（#604）：四档晋升门槛与并发上限，整体保存。
     route("operator/tiers", "routes/operator.tiers.tsx"),
     // 开放阶段时长配置页（#737）：Favorite 专属期与 Priority Window 的分钟数。

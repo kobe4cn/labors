@@ -158,10 +158,17 @@ export default {
   // 缺少项的名称，再跟「去申请」链接。
   "worker.jobDetail.grabRejected.credentialMissing":
     "You don't have the credentials this job requires",
-  // Reliability 拦截（#898）：不带分数与暂停到期日（t 不支持插值，
-  // 错误也不携带 suspendedUntil；详情看「我的」页的 Reliability 卡片）。
-  "worker.jobDetail.grabRejected.suspended":
-    "You've abandoned jobs too many times recently, so you can't grab jobs for a while.",
+  // Reliability 拦截（#898，#2815 X9）：按暂停原因拆三条——窗口内计入
+  // 的事件全是 Abandonment / 全是 No-show / 两种都有。{until} 是恢复
+  // 接单的时刻（suspendedUntil，页面用 fillTemplate 填服务端按 NZ 时区
+  // 格式化好的文字）；不带分数与事件明细（详情看「我的」页的
+  // Reliability 卡片）。
+  "worker.jobDetail.grabRejected.suspended.abandonment":
+    "You've abandoned jobs too many times recently, so you can't grab new jobs until {until}.",
+  "worker.jobDetail.grabRejected.suspended.noShow":
+    "You've been marked a No-show too many times recently, so you can't grab new jobs until {until}.",
+  "worker.jobDetail.grabRejected.suspended.mixed":
+    "You've abandoned jobs and been marked a No-show too many times recently, so you can't grab new jobs until {until}.",
   "worker.jobDetail.grabRejected.reliabilityLow":
     "Your Reliability score is too low to grab jobs right now.",
   // 被 Ban（#1960）：通用说明，不带理由与到期日（t 不支持插值）。
@@ -195,6 +202,11 @@ export default {
   // 签到未开放时 Alert 的正文（#2425）：解释为什么现在不能拍照、签到。
   "worker.assignment.checkIn.notOpenReason":
     "Check-in opens 1 hour before the time window starts. You can take the start photo and check in then.",
+  // 迟到提示（#2816 X10）：Time Window 开始后、No-show 截止前仍未签到。
+  // {time} 是 No-show 截止时刻（noShowDeadline，服务端按 NZ 时间格式化），
+  // 由调用方替换（t 不支持插值，写法同 checkIn.opensAt 的 {time}）。
+  "worker.assignment.checkIn.lateHint":
+    "You're late — check in before {time}",
   // No-show（#2550）：任务详情状态卡、时间线节点与截止后签到被拒的固定
   // 提示。{n} 由调用方用 RELIABILITY_CONFIG 的扣分替换（t 不支持插值），
   // 分数不写死在文案里。

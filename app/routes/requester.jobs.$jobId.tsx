@@ -109,11 +109,11 @@ import {
 import { isRatable, isRatingRejectedError } from "../core/rating";
 import { isVariationRejectedError } from "../core/variation-rejected";
 import {
-  callOutFeeFor,
   hasPendingVariation,
   isVariationExpired,
   variationServiceFee,
 } from "../core/variation";
+import { postGrabCancelSplit } from "../core/call-out-settlement";
 import { netForJob } from "../core/job-refund";
 import { noShowAutoCancelAt } from "../core/no-show-auto-cancel";
 import { canPayTopUp } from "../core/payment-limit";
@@ -137,6 +137,9 @@ import {
 import { requesterDisputeView } from "../requester/dispute-status";
 import { originalAmountsFor } from "../requester/original-amounts";
 import { parseRejectForm } from "../requester/reject-form";
+// 延长超上限的最晚时刻（#2816 X11）：maxReopenEnd 与 Core 校验同一来源，
+// 路由不另写「+ 12 小时」。
+import { maxReopenEnd } from "../core/no-show-reopen-extension";
 import {
   ceilToMinute,
   parseReopenEnd,
@@ -320,6 +323,23 @@ function refundLineOf(
       ? undefined
       : outcomes.partsCentsByEntry.get(line.ledgerEntryId),
   );
+}
+
+// 取消确认框正文（#2810）按「这次实际要付的 Call-out Fee 是否大于 0」
+// 选，不再按「是否已签到」：签到没带定位或不在 Time Window 内时不付
+// Call-out Fee，正文要说明原因——正文与 Call-out Fee 金额行同出
+// postGrabCancelSplit，两边不能分叉。
+function cancelConfirmBodyKey(
+  callOutFeeCents: number,
+  checkedIn: boolean,
+): "requester.jobDetail.cancelJob.afterCheckInBody" | "requester.jobDetail.cancelJob.afterCheckInNoCallOutBody" | "requester.jobDetail.cancelJob.afterGrabBody" {
+  if (callOutFeeCents > 0) {
+    return "requester.jobDetail.cancelJob.afterCheckInBody";
+  }
+  if (checkedIn) {
+    return "requester.jobDetail.cancelJob.afterCheckInNoCallOutBody";
+  }
+  return "requester.jobDetail.cancelJob.afterGrabBody";
 }
 
 export async function loader({ request, params }: Route.LoaderArgs) {
@@ -662,15 +682,15 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // Grab 后取消的预估金额（#784）：只在 Assignment 处于 grabbed /
   // checkedIn，或已判 No-show（#2602：withdrawn + noShowAt 的当前
   // Assignment，Job 还停在 grabbed）时下发；open 时确认块照旧用 Job
-  // 价格 / Service Fee 两行，金额为 null。算法必须与 Core 的
-  // cancelJob（Grab 后分支）一致：托管净额按账本算（批准过 Variation
-  // 的单净额大于 job.price，不能按价格推算），Call-out Fee 只在已
-  // Check-in 时可能非零（callOutFeeFor：签到带定位且时刻落在时间窗
-  // 内，内部已按 job.price 封顶），再按托管净额封顶；余额退回。No-show
-  // 时全额退：Call-out Fee 恒为 0（Worker 没 Check-in），Service Fee
-  // 的净额另下发给确认块的两行金额（ADR 0004 分开展示）。不要复用
-  // postGrabCancel——那是取消之后从账本分录汇总的结果，不能当取消前的
-  // 预估。
+  // 价格 / Service Fee 两行，金额为 null。金额与 Core 的 cancelJob
+  // （Grab 后分支）用同一个函数 postGrabCancelSplit（#2810，不各算
+  // 一遍）：托管净额按账本算（批准过 Variation 的单净额大于
+  // job.price，不能按价格推算），Call-out Fee 只在 Assignment 仍是
+  // checkedIn 时可能非零（Time Window 内带定位签到，按净额封顶），
+  // 余额退回。No-show 时全额退：Call-out Fee 恒为 0（Worker 没
+  // Check-in），Service Fee 的净额另下发给确认块的两行金额（ADR 0004
+  // 分开展示）。不要复用 postGrabCancel——那是取消之后从账本分录汇总
+  // 的结果，不能当取消前的预估。
   // Dispute 记录（#824）：只对有 Assignment 的单读一次（Disputes 以
   // assignmentId 为主键）。上面的 No-show 撤销标记（#2734）与下面的
   // 评分、自拍窗口、裁决状态视图共用这一条，不重复读。
@@ -700,17 +720,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const cancelNets = cancelGrabbed ? netForJob(job.id, ledger) : null;
   const cancelSecuredNet = cancelNets?.securedNet ?? null;
   const cancelFeeNetCents = cancelNets?.feeNet ?? null;
-  const cancelCallOutFeeCents =
+  const cancelSplit =
     cancelGrabbed && assignment !== undefined && cancelSecuredNet !== null
-      ? Math.min(
-          cancelCheckedIn ? callOutFeeFor(job, assignment) : 0,
-          cancelSecuredNet,
-        )
+      ? postGrabCancelSplit(job, assignment, cancelSecuredNet)
       : null;
-  const cancelRefundCents =
-    cancelSecuredNet !== null && cancelCallOutFeeCents !== null
-      ? cancelSecuredNet - cancelCallOutFeeCents
-      : null;
+  const cancelCallOutFeeCents = cancelSplit?.callOutFee ?? null;
+  const cancelRefundCents = cancelSplit?.refund ?? null;
   // No-show 卡片（#2603）：当前 Assignment 已判 No-show 且 Job 仍是
   // grabbed 时下发（cancelNoShow 为真时 noShowAt 必有值；取消后 Job 是
   // cancelled，卡片不再出现）。判定时间与自动取消时限在服务端按阅读者
@@ -1703,8 +1718,22 @@ export async function action({ request, params }: Route.ActionArgs) {
       return redirect(`/requester/jobs/${params.jobId}`);
     } catch (error) {
       // 延长目标越界（早于当前结束时间、超原结束 + 12 小时上限，#2705
-      // 的 ReopenEndInvalidError）：400，Job 不动。
+      // 的 ReopenEndInvalidError）：400，Job 不动。超上限（Core tooLate，
+      // #2816 X11）是单独的错误码，带 maxReopenEnd 按阅读者语言格式化的
+      // 最晚时刻，字段错误就近写明；早于当前结束时间等其他非法情况仍是
+      // 原文案。上限由 action 读到的 Job 算——延长写入只在 Core 校验通过
+      // 后发生，走到这里 Job 的时间窗没动，两边一致。
       if (isReopenEndInvalidError(error)) {
+        if (error.reason === "tooLate") {
+          const lang = await getLang(request);
+          return data(
+            {
+              error: "reopenEndTooLate" as const,
+              maxEndText: formatDateTime(maxReopenEnd(job), lang),
+            },
+            { status: 400 },
+          );
+        }
         return data({ error: "reopenEnd" as const }, { status: 400 });
       }
       // Core 抛的都是普通 Error：门槛不足、已被自动取消、当前
@@ -2689,11 +2718,25 @@ export default function RequesterJobDetailPage() {
       : undefined;
   // 延长重新放出的 400（#2706）：表单里的 newEnd 非法（格式、控制字
   // 符、不存在的日期 / 夏令时跳过的时刻、越界）→ No-show 卡片的结束
-  // 时间输入框就近显示一条「结束时间无效」（Field 的 error）。
+  // 时间输入框就近显示一条「结束时间无效」（Field 的 error）。超上限
+  //（#2816 X11）是单独的 400：带服务端按阅读者语言格式化好的最晚时刻，
+  // 字段错误写明「最晚只能延到 <时间>」，不走「无效」那条。
   const reopenEndInvalid =
     actionData !== undefined &&
     "error" in actionData &&
     actionData.error === "reopenEnd";
+  const reopenEndTooLateMaxEndText =
+    actionData !== undefined &&
+    "error" in actionData &&
+    actionData.error === "reopenEndTooLate"
+      ? actionData.maxEndText
+      : undefined;
+  const reopenEndTooLateText =
+    reopenEndTooLateMaxEndText === undefined
+      ? undefined
+      : fillTemplate(t(lang, "requester.jobDetail.noShow.extendTooLate"), {
+          time: reopenEndTooLateMaxEndText,
+        });
   let conflictText: string | undefined = undefined;
   if (actionData !== undefined && "conflict" in actionData) {
     if (!("intent" in actionData)) {
@@ -3325,9 +3368,13 @@ export default function RequesterJobDetailPage() {
                     服务端 400 为准）和「延长并重新放出」按钮；延长到
                     上限也不够时只给「最多只能延长到 Y」提示、没有输入
                     框。门槛已满足时 reopen 为 null，不加输入框
-                    （#2706 的 sandcastle:decided 选 A）。 */}
+                    （#2706 的 sandcastle:decided 选 A）。
+                    noValidate（#2816 X11）：max 只给选择器作提示，不让
+                    浏览器原生校验气泡拦下提交——填超上限时请求照常发出，
+                    由服务端 400（reopenEndTooLate）在字段下按阅读者语言
+                    写明最晚能延到几点。 */}
                 {reopen?.kind === "extend" && (
-                  <Form method="post" action=".">
+                  <Form method="post" action="." noValidate>
                     <input type="hidden" name="intent" value="reopen" />
                     <p className="text-sm text-muted-foreground">
                       {reopen.hint}
@@ -3344,7 +3391,7 @@ export default function RequesterJobDetailPage() {
                                 lang,
                                 "requester.jobDetail.noShow.extendInvalid",
                               )
-                            : undefined
+                            : reopenEndTooLateText
                         }
                       >
                         {(control) => (
@@ -3494,19 +3541,22 @@ export default function RequesterJobDetailPage() {
                   </div>
                 </>
               ) : null}
-              {/* Grab 后（#784）：按 Check-in 前后写明资金后果，金额行复用
-                  取消后金额卡的标签（取消结算卡，#893）——确认时看到的行
-                  就是取消后页面上的行；Service Fee 不退（ADR 0004）。Call-out
-                  Fee 为 0（没签到 / 签到没带定位）时不出该行，同结算卡。 */}
+              {/* Grab 后（#784）：按实际资金后果写明，金额行复用取消后
+                  金额卡的标签（取消结算卡，#893）——确认时看到的行
+                  就是取消后页面上的行；Service Fee 不退（ADR 0004）。
+                  Call-out Fee 为 0（没签到 / 签到没带定位 / 签到在
+                  Time Window 外）时不出该行，正文按 postGrabCancelSplit
+                  的结果选键（#2810）。 */}
               {!cancelNoShow &&
                 (cancelCallOutFeeCents !== null && cancelRefundCents !== null ? (
                 <>
                   <p>
                     {t(
                       lang,
-                      cancelCheckedIn
-                        ? "requester.jobDetail.cancelJob.afterCheckInBody"
-                        : "requester.jobDetail.cancelJob.afterGrabBody",
+                      cancelConfirmBodyKey(
+                        cancelCallOutFeeCents,
+                        cancelCheckedIn,
+                      ),
                     )}
                   </p>
                   <div className="mt-2 flex flex-col gap-1">

@@ -21,8 +21,16 @@ import { isPlausibleId } from "./ids";
 import type { Cents } from "./money";
 import { isNzPublicHoliday } from "./nz-public-holidays";
 import { putPhoto, type PhotoUpload } from "./marketplace/context";
+import { recipientsFor } from "./marketplace/shared";
 import { workerPayableOnAcceptance } from "./payable";
-import type { Clock, LocalizedText, PhotoStore, Repository } from "./ports";
+import type {
+  Clock,
+  LocalizedText,
+  Notifier,
+  NotificationEvent,
+  PhotoStore,
+  Repository,
+} from "./ports";
 import { addDays, isWithinWarranty } from "./warranty";
 
 /** Claim 提出后满多少个工作日未提交返修即超时（#330 决定 A：NZ 周一到周五；#336 再扣除全国性公共假日）。 */
@@ -1607,11 +1615,28 @@ export interface WarrantyClaimsDeps {
    * 质保判断要读 Assignment（状态、双方、acceptedAt）和 Job（Category
    * 快照）；#458 指派要校验被指派者（getUser）；#1961 另派不派给被
    * Ban 的 Worker（activeBanFor，到期时间 ≤ now 算未 Ban）。
+   * 通知收件人按 ADR 0007 展开（#2823 拆 2/3）：组织单的 requesterId
+   * 是 orgId，要经 recipientsFor 查 Organization 与 Member。
    */
-  repo: Pick<Repository, "getAssignment" | "getJob" | "getUser" | "activeBanFor">;
+  repo: Pick<
+    Repository,
+    | "getAssignment"
+    | "getJob"
+    | "getUser"
+    | "activeBanFor"
+    // 通知收件人展开（#2823 拆 2/3，recipientsFor）
+    | "getOrganization"
+    | "getOrganizationMember"
+    | "listOrganizationMembers"
+  >;
   store: WarrantyClaimStore;
   /** 质保期 Dispute 说明所附照片的上传（#1334）：与 marketplace 共用同一个照片存储。 */
   photos: PhotoStore;
+  /**
+   * 站内通知（#2823 拆 2/3）：可选——既有测试都没传，未注入时整段
+   * 跳过。生产组装传 getServerNotifier()（只写站内，不发短信）。
+   */
+  notifier?: Notifier;
 }
 
 export interface WarrantyClaims {
@@ -1753,8 +1778,63 @@ export interface WarrantyClaims {
   ): Promise<{ claim: WarrantyClaim; repair?: WarrantyRepair } | undefined>;
 }
 
+function errorNameOf(error: unknown): string {
+  return error instanceof Error ? error.name : typeof error;
+}
+
+/**
+ * Claim 站内通知的发送骨架（#2823 拆 2/3）：事件的 kind 与字段形状是
+ * #2850 定义的四个 warranty* kind，与 Dispute 的两个 kind 不同，不能
+ * 复用 publishDisputeToEach。骨架一致：先落库再通知（调用方保证），
+ * 每次 publish 单独 try/catch，失败只记一条日志（kind 与 claimId，
+ * 不带 userId 与错误文本），不往外抛——通知失败绝不能变成命令失败
+ * （confirmAssignedRepair 在通知前已动账）。
+ */
+async function notifyClaimRecipients(
+  notifier: Notifier | undefined,
+  claimId: string,
+  event: NotificationEvent,
+  userIds: ReadonlyArray<string>,
+): Promise<void> {
+  if (notifier === undefined) {
+    return;
+  }
+  for (const userId of userIds) {
+    try {
+      await notifier.publish(userId, event);
+    } catch (error) {
+      console.error(`notification ${event.kind} ${claimId}: ${errorNameOf(error)}`);
+    }
+  }
+}
+
+/**
+ * Requester 一侧的收件人现查（#2823 拆 2/3，ADR 0007）：组织单的
+ * claim.requesterId 是 orgId，必须经 recipientsFor 展开（个人发本人、
+ * Organization 发发布 Member 或管理员），不能直接发给 orgId。查收件人
+ * 失败与 publish 失败同样只记日志、不往外抛，一条都不发。
+ */
+async function notifyRequesterSide(
+  notifier: Notifier | undefined,
+  repo: WarrantyClaimsDeps["repo"],
+  claim: Pick<WarrantyClaim, "id" | "requesterId" | "jobId">,
+  event: NotificationEvent,
+): Promise<void> {
+  if (notifier === undefined) {
+    return;
+  }
+  let recipients: readonly string[] = [];
+  try {
+    recipients = await recipientsFor({ repo }, claim.requesterId, claim.jobId);
+  } catch (error) {
+    console.error(`notification ${event.kind} ${claim.id}: ${errorNameOf(error)}`);
+    return;
+  }
+  await notifyClaimRecipients(notifier, claim.id, event, recipients);
+}
+
 export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
-  const { clock, repo, store, photos } = deps;
+  const { clock, repo, store, photos, notifier } = deps;
 
   /** 读出 Claim 并校验操作者身份；不存在或不是本人按同一个错误拒绝。 */
   async function requireClaim(
@@ -1858,6 +1938,15 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
         "no longer reassigned with a submitted repair (concurrently confirmed)",
       );
     }
+    // 关闭（上面已动账）后通知做返修的新 Worker：assignedRepair 标记
+    // 让跳转走返修单一侧，不做返修的原 Worker 不发（#2823 拆 2/3）。
+    await notifyClaimRecipients(notifier, claim.id, {
+      kind: "warrantyClaimClosed",
+      jobId: claim.jobId,
+      assignmentId: claim.assignmentId,
+      claimId: claim.id,
+      assignedRepair: true,
+    }, [repair.workerId]);
     return next;
   }
 
@@ -1902,7 +1991,7 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
       }
       // 并发下两张 Claim 可能同时通过上面的检查，insert 撞 partial
       // unique index（内存实现里是同步检查）时转成同一个错误
-      return store.insert({
+      const claim = await store.insert({
         assignmentId,
         jobId: assignment.jobId,
         requesterId,
@@ -1911,6 +2000,14 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
         status: "open",
         raisedAt: clock.now(),
       });
+      // 落库成功后通知原 Worker（#2823 拆 2/3）；失败只记日志
+      await notifyClaimRecipients(notifier, claim.id, {
+        kind: "warrantyClaimRaised",
+        jobId: claim.jobId,
+        assignmentId: claim.assignmentId,
+        claimId: claim.id,
+      }, [claim.workerId]);
+      return claim;
     },
 
     async raiseDispute(requesterId, claimId, input) {
@@ -2159,10 +2256,17 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
       if (claim.status !== "open") {
         throw new WarrantyClaimStateError(claimId, `in status ${claim.status}`);
       }
-      return move(claim, ["open"], {
+      const next = await move(claim, ["open"], {
         status: "accepted",
         respondedAt: clock.now(),
       });
+      await notifyRequesterSide(notifier, repo, next, {
+        kind: "warrantyClaimResponded",
+        jobId: claim.jobId,
+        claimId: next.id,
+        accepted: true,
+      });
+      return next;
     },
 
     async refuse(workerId, claimId) {
@@ -2170,10 +2274,17 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
       if (claim.status !== "open") {
         throw new WarrantyClaimStateError(claimId, `in status ${claim.status}`);
       }
-      return move(claim, ["open"], {
+      const next = await move(claim, ["open"], {
         status: "refused",
         respondedAt: clock.now(),
       });
+      await notifyRequesterSide(notifier, repo, next, {
+        kind: "warrantyClaimResponded",
+        jobId: claim.jobId,
+        claimId: next.id,
+        accepted: false,
+      });
+      return next;
     },
 
     async submitRepair(workerId, claimId) {
@@ -2181,10 +2292,16 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
       if (claim.status !== "accepted") {
         throw new WarrantyClaimStateError(claimId, `in status ${claim.status}`);
       }
-      return move(claim, ["accepted"], {
+      const next = await move(claim, ["accepted"], {
         status: "repairSubmitted",
         repairSubmittedAt: clock.now(),
       });
+      await notifyRequesterSide(notifier, repo, next, {
+        kind: "warrantyRepairSubmitted",
+        jobId: claim.jobId,
+        claimId: next.id,
+      });
+      return next;
     },
 
     async submitAssignedRepair(workerId, claimId) {
@@ -2212,6 +2329,12 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
           "repair no longer assigned (concurrently submitted)",
         );
       }
+      // 返回值是返修单：Requester 一侧与 jobId 用上面读到的 claim 取
+      await notifyRequesterSide(notifier, repo, claim, {
+        kind: "warrantyRepairSubmitted",
+        jobId: claim.jobId,
+        claimId: claim.id,
+      });
       return submitted;
     },
 
@@ -2224,10 +2347,20 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
       if (claim.status !== "repairSubmitted") {
         throw new WarrantyClaimStateError(claimId, `in status ${claim.status}`);
       }
-      return move(claim, ["repairSubmitted"], {
+      const next = await move(claim, ["repairSubmitted"], {
         status: "closed",
         closedAt: clock.now(),
       });
+      // 关闭后通知做返修的原 Worker（另派分支在 confirmAssignedRepair
+      // 里发给返修单上的新 Worker，assignedRepair: true）
+      await notifyClaimRecipients(notifier, next.id, {
+        kind: "warrantyClaimClosed",
+        jobId: claim.jobId,
+        assignmentId: claim.assignmentId,
+        claimId: next.id,
+        assignedRepair: false,
+      }, [claim.workerId]);
+      return next;
     },
 
     async guarantee(operatorId, claimId, amount) {

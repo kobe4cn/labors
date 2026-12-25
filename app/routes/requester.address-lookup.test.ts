@@ -220,6 +220,45 @@ describe("/requester/address-lookup action：权限门禁", () => {
 });
 
 describe("/requester/address-lookup action：suggest", () => {
+  /** 造一张已发布 Job（#2856）：address 省略时不带地址字段；给了就带
+   *  全四个字段（Job 的地址要么都有、要么都没有）。Hamilton Central 在
+   *  Waikato，regionCodeFor 推出 E（app/address/region-code.test.ts）。 */
+  function saveSeedJob(
+    requesterId: string,
+    address?: { suburb: string; city: string },
+  ) {
+    return state.repo!.saveJob({
+      requesterId,
+      title: `Seed job for ${requesterId}`,
+      description: { text: "desc", lang: "en" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-01T00:00:00Z"),
+      ...(address === undefined
+        ? {}
+        : {
+            addressStreet: "1 Seed Street",
+            addressSuburb: address.suburb,
+            addressCity: address.city,
+            addressPostcode: "3216",
+          }),
+    });
+  }
+
+  async function suggestAs(
+    route: { action: (args: Route.ActionArgs) => unknown },
+    cookie: string,
+    q = "Queen",
+  ) {
+    return (await route.action(
+      actionArgs(lookupForm({ intent: "suggest", q }), { Cookie: cookie }),
+    )) as unknown as ActionResult;
+  }
+
   it("Requester 查询：200，返回候选列表，q 以 trim 后的串发给上游", async () => {
     const { route, cookie } = await loginRequester();
     state.lookup = mountWellingtonFixture();
@@ -250,6 +289,91 @@ describe("/requester/address-lookup action：suggest", () => {
     expect(result.init.status).toBe(200);
     expect(result.data).toEqual({ status: "ok", suggestions: [] });
     expect(state.lookup!.suggestQueries).toEqual([]);
+  });
+
+  it("本人最近一张已发布 Job 在 Hamilton：suggest 带 regionCode E", async () => {
+    const { route, cookie } = await loginRequester();
+    await saveSeedJob("requester-1", { suburb: "Hamilton Central", city: "Hamilton" });
+
+    const result = await suggestAs(route, cookie);
+
+    expect(result.init.status).toBe(200);
+    expect(state.lookup!.suggestQueries).toEqual(["Queen"]);
+    expect(state.lookup!.suggestRegionCodes).toEqual(["E"]);
+  });
+
+  it("没有历史 Job：不带 regionCode（行为同 #2856 之前）", async () => {
+    const { route, cookie } = await loginRequester();
+
+    const result = await suggestAs(route, cookie);
+
+    expect(result.init.status).toBe(200);
+    expect(state.lookup!.suggestRegionCodes).toEqual([undefined]);
+  });
+
+  it("最近一张 Job 没有地址字段：不带 regionCode", async () => {
+    const { route, cookie } = await loginRequester();
+    await saveSeedJob("requester-1");
+
+    const result = await suggestAs(route, cookie);
+
+    expect(result.init.status).toBe(200);
+    expect(state.lookup!.suggestRegionCodes).toEqual([undefined]);
+  });
+
+  it("最近一张 Job 的 suburb 查不到大区：不带 regionCode", async () => {
+    const { route, cookie } = await loginRequester();
+    await saveSeedJob("requester-1", { suburb: "Atlantis", city: "Pacific" });
+
+    const result = await suggestAs(route, cookie);
+
+    expect(result.init.status).toBe(200);
+    expect(state.lookup!.suggestRegionCodes).toEqual([undefined]);
+  });
+
+  it("别的 Requester 有 Hamilton Job、本人没有：不带 regionCode", async () => {
+    const { route, cookie } = await loginRequester();
+    await state.repo!.createUser({
+      id: "requester-2",
+      phone: "+64210000011",
+      role: "requester",
+    });
+    await saveSeedJob("requester-2", { suburb: "Hamilton Central", city: "Hamilton" });
+
+    const result = await suggestAs(route, cookie);
+
+    expect(result.init.status).toBe(200);
+    expect(state.lookup!.suggestRegionCodes).toEqual([undefined]);
+  });
+
+  it("无效 q：空候选（200），不查库、不打上游", async () => {
+    const { route, cookie } = await loginRequester();
+    await saveSeedJob("requester-1", { suburb: "Hamilton Central", city: "Hamilton" });
+
+    const result = await suggestAs(route, cookie, "Queen//St");
+
+    expect(result.init.status).toBe(200);
+    expect(result.data).toEqual({ status: "ok", suggestions: [] });
+    expect(state.lookup!.suggestQueries).toEqual([]);
+    expect(state.lookup!.suggestRegionCodes).toEqual([]);
+  });
+
+  it("regionCode 不下发浏览器：响应 JSON 不含 regionCode 键，也不含值 E", async () => {
+    const { route, cookie } = await loginRequester();
+    await saveSeedJob("requester-1", { suburb: "Hamilton Central", city: "Hamilton" });
+    state.lookup = mountWellingtonFixture();
+
+    const result = await suggestAs(route, cookie);
+
+    expect(result.init.status).toBe(200);
+    expect(result.data).toEqual({
+      status: "ok",
+      suggestions: [
+        { id: "pxid-1", label: "2/15 Queen St, Mount Wellington, Auckland 1062" },
+      ],
+    });
+    expect(JSON.stringify(result.data)).not.toContain("regionCode");
+    expect(JSON.stringify(result.data)).not.toContain('"E"');
   });
 });
 
@@ -811,6 +935,49 @@ describe("地址片段不写进 console（#441 决定 3 同款）", () => {
         for (const secret of secrets) {
           expect(output).not.toContain(secret);
         }
+      }
+    } finally {
+      for (const spy of spies) {
+        spy.mockRestore();
+      }
+    }
+  });
+
+  it("Hamilton Job 场景（会推 regionCode）：console.* 调用 0 次", async () => {
+    const { route, cookie } = await loginRequester();
+    // 会推出 regionCode 的前提（Hamilton Central 在 Waikato → E）：地址
+    // 是隐私数据（ADR 0017），推算失败退回不带 region 也不打日志。
+    await state.repo!.saveJob({
+      requesterId: "requester-1",
+      title: "Seed job",
+      description: { text: "desc", lang: "en" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-01T00:00:00Z"),
+      addressStreet: "1 Seed Street",
+      addressSuburb: "Hamilton Central",
+      addressCity: "Hamilton",
+      addressPostcode: "3216",
+    });
+    const spies = spyConsole();
+
+    try {
+      const suggest = (await route.action(
+        actionArgs(lookupForm({ intent: "suggest", q: "Queen" }), {
+          Cookie: cookie,
+        }),
+      )) as unknown as ActionResult;
+
+      expect(suggest.init.status).toBe(200);
+      expect(state.lookup!.suggestRegionCodes).toEqual(["E"]);
+      // 「去掉检查就变红」：action 里补一句 console.*（哪怕只打大区码）
+      // 会让这里变红。
+      for (const spy of spies) {
+        expect(spy.mock.calls).toEqual([]);
       }
     } finally {
       for (const spy of spies) {

@@ -500,6 +500,13 @@ const FORBIDDEN_CELLS: Array<{
     call: (c) => c.grabBlockerFor("job-1"),
   },
   {
+    // 不存在的 assignmentId 照常 resolve undefined（不抛错）：403 只能
+    // 来自角色检查（#2816）。
+    command: "noShowDeadline",
+    roles: ["requester", "operator"],
+    call: (c) => c.noShowDeadline("assignment-1"),
+  },
+  {
     command: "checkIn",
     roles: ["requester", "operator"],
     call: (c) => c.checkIn("assignment-1", { beforePhotos: [withCapture("x")] }),
@@ -4658,6 +4665,62 @@ describe("missingEquipmentForJob：只缺 Equipment 的直链说明（#2808，UA
     await expect(
       worker.missingEquipmentForJob(job.id),
     ).resolves.toBeUndefined();
+  });
+});
+
+// #2816（UAT4 X10）：Worker 页迟到提示的签到截止时刻只给本单 Worker——
+// 别的 Worker、不存在的单一律 undefined（不泄露别人的单），非 Worker
+// 角色 403。截止 = Time Window 开始 + Category 当前宽限（与拒签同口径）。
+describe("noShowDeadline：迟到提示的签到截止时刻（#2816，UAT4 X10）", () => {
+  /** worker-1 抢到一单，Category 宽限改成 45 分钟（非默认值，守住读的是
+   * Category 当前值）。 */
+  async function grabbedWithGrace(
+    repo: InMemoryRepository,
+    marketplace: Marketplace,
+  ) {
+    const job = await openJob(marketplace);
+    const category = await repo.getCategory(job.category!.categoryId);
+    expect(category).toBeDefined();
+    await repo.saveCategory({ ...category!, noShowGraceMinutes: 45 });
+    const assignment = await marketplace.grab("worker-1", job.id);
+    return { job, assignment };
+  }
+
+  it("本单 Worker：Time Window 开始 + Category 当前宽限", async () => {
+    const { repo, marketplace } = setup();
+    const { job, assignment } = await grabbedWithGrace(repo, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+    await expect(worker.noShowDeadline(assignment.id)).resolves.toEqual(
+      new Date(job.timeWindow.start.getTime() + 45 * 60_000),
+    );
+  });
+
+  it("别的 Worker 调同一个 assignmentId：undefined（不给别人的单）", async () => {
+    const { repo, marketplace } = setup();
+    const { assignment } = await grabbedWithGrace(repo, marketplace);
+    const other = commandsAs(marketplace, "worker", "worker-2");
+    await expect(
+      other.noShowDeadline(assignment.id),
+    ).resolves.toBeUndefined();
+  });
+
+  it("assignmentId 不存在：undefined", async () => {
+    const { marketplace } = setup();
+    const worker = commandsFor(USERS.worker, marketplace);
+    await expect(
+      worker.noShowDeadline("no-such-assignment"),
+    ).resolves.toBeUndefined();
+  });
+
+  it("requester / operator 调用：403（真实 assignmentId 也进不了 core）", async () => {
+    const { repo, marketplace } = setup();
+    const { assignment } = await grabbedWithGrace(repo, marketplace);
+    await expectForbidden("requester 调 noShowDeadline 应被拒", () =>
+      commandsFor(USERS.requester, marketplace).noShowDeadline(assignment.id),
+    );
+    await expectForbidden("operator 调 noShowDeadline 应被拒", () =>
+      commandsFor(USERS.operator, marketplace).noShowDeadline(assignment.id),
+    );
   });
 });
 

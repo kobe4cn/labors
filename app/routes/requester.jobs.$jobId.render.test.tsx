@@ -389,7 +389,10 @@ type DetailActionData =
   | { fieldErrors: { description: string } }
   // #2706 延长重新放出的 400：newEnd 非法（格式 / 控制字符 / 不存在的
   // 日期 / 越界），No-show 卡片的输入框就近显示「结束时间无效」。
-  | { error: "reopenEnd" };
+  | { error: "reopenEnd" }
+  // #2816 延长超上限的 400：单独错误码 + 服务端格式化好的最晚时刻，
+  // 字段错误就近写明最晚能延到几点。
+  | { error: "reopenEndTooLate"; maxEndText: string };
 
 function renderDetail(
   loaderData: DetailData,
@@ -2423,14 +2426,43 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     expect(html).not.toContain("New job price");
     expect(html).not.toContain('name="intent" value="changePrice"');
     // Check-in 后三行：Call-out Fee 付给 Worker、退回余额、Service Fee
-    // 不退（ADR 0004：分行展示，不加合计行）。
-    expect(html).toContain("The worker has checked in. Cancelling will pay");
+    // 不退（ADR 0004：分行展示，不加合计行）。#2810：正文写明是在
+    // Time Window 内带定位签到。
+    expect(html).toContain(
+      "The worker has checked in within the Time Window with location. Cancelling will pay",
+    );
     expect(html).toContain("Call-out Fee (paid to worker)");
     expect(html).toContain("NZ$40.00");
     expect(html).toContain("Job price refunded");
     expect(html).toContain("NZ$80.00");
     expect(html).toContain("Service Fee (not refunded)");
     expect(html).toContain("NZ$9.00");
+  });
+
+  it("checkedIn 但 Call-out Fee 为 0：正文说明不付的原因，没有 Call-out Fee 行，退回全额（#2810）", () => {
+    // 签到没带定位或不在 Time Window 内：postGrabCancelSplit 的
+    // Call-out Fee 为 0，正文按金额选键，不再照「已签到」写会付费。
+    const html = renderDetail({
+      ...DETAIL,
+      status: "checkedIn",
+      canEdit: false,
+      canCancel: true,
+      cancelCheckedIn: true,
+      cancelCallOutFeeCents: 0,
+      cancelRefundCents: 12000,
+    });
+
+    // 新文案说明原因（撇号会被转义，断言取没有撇号的后半句）。
+    expect(html).toContain(
+      "checked in, but not within the Time Window with location, so no Call-out Fee applies",
+    );
+    // 「会付 Call-out Fee」的旧文案与金额行都不出现。
+    expect(html).not.toContain("Cancelling will pay the Call-out Fee");
+    expect(html).not.toContain("Call-out Fee (paid to worker)");
+    // 退回全额 + Service Fee 不退两行。
+    expect(html).toContain("Job price refunded");
+    expect(html).toContain("NZ$120.00");
+    expect(html).toContain("Service Fee (not refunded)");
   });
 
   it("No-show 后取消：确认块是全退正文，Job 价格与 Service Fee 两行退回金额（#2602，ADR 0004 / 0022）", () => {
@@ -2968,11 +3000,37 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，zh-CN）", ()
     expect(html).toContain("取消工单");
     expect(html).not.toContain("新的工单价格");
     // Check-in 后：支付 Call-out Fee、退回余额、平台服务费不退。
-    expect(html).toContain("工人已签到，取消将支付本次上门的 Call-out Fee");
+    // #2810：正文写明是在时间窗口内带定位签到。
+    expect(html).toContain(
+      "工人在时间窗口内且带定位签到，取消将支付本次上门的 Call-out Fee",
+    );
     expect(html).toContain("Call-out Fee（付给工人）");
     expect(html).toContain("NZ$40.00");
     expect(html).toContain("退回工单价格");
     expect(html).toContain("NZ$80.00");
+    expect(html).toContain("平台服务费（不退）");
+  });
+
+  it("checkedIn 但 Call-out Fee 为 0：中文正文说明不付的原因，没有 Call-out Fee 行（#2810）", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "checkedIn",
+        canEdit: false,
+        canCancel: true,
+        cancelCheckedIn: true,
+        cancelCallOutFeeCents: 0,
+        cancelRefundCents: 12000,
+      },
+      "zh-CN",
+    );
+
+    expect(html).toContain(
+      "工人已签到，但不是在时间窗口内带定位签到，这次不支付 Call-out Fee",
+    );
+    expect(html).not.toContain("取消将支付本次上门的 Call-out Fee");
+    expect(html).not.toContain("Call-out Fee（付给工人）");
+    expect(html).toContain("退回工单价格");
     expect(html).toContain("平台服务费（不退）");
   });
 
@@ -5412,6 +5470,17 @@ describe("/requester/jobs/:jobId 渲染：延长重新放出的提示与输入�
     expect(buttonTagsByName(html, "Re-release to other workers")).toEqual([]);
   });
 
+  it("延长表单带 noValidate：max 只作选择器提示，填超上限时不被浏览器原生校验气泡拦下，请求照常发出、由服务端 400 在字段下显示「最晚只能延到 <时间>」（#2816 X11）", () => {
+    const html = renderDetail(NO_SHOW_EXTEND);
+
+    const forms = [...html.matchAll(/<form[^>]*>[\s\S]*?<\/form>/g)]
+      .map((m) => m[0])
+      .filter((form) => inputTagsByName(form, "newEnd").length === 1);
+    expect(forms, "延长表单没渲染").toHaveLength(1);
+    const formTag = forms[0]!.slice(0, forms[0]!.indexOf(">") + 1);
+    expect(formTag).toMatch(/\snoValidate(=""|\s|>)/i);
+  });
+
   it("zh-CN：kind extend 时卡片里有「延长到 … 之后即可重新放出」、「新的结束时间」输入框与「延长并重新放出」按钮，没有「重新放出」按钮", () => {
     const html = renderDetail(
       {
@@ -5493,6 +5562,31 @@ describe("/requester/jobs/:jobId 渲染：延长重新放出的提示与输入�
     );
     expect(noShowCard(zh, "工人已被判定 No-show（未到场）")).toContain(
       "结束时间无效",
+    );
+    expect(inputTagsByName(zh, "newEnd")).toHaveLength(1);
+  });
+
+  it("newEnd 超上限的 400（error=reopenEndTooLate）：输入框就近显示「最晚只能延到 <时间>」（中英文，#2816 X11），仍是「结束时间无效」之外的独立文案", () => {
+    const en = renderDetail(NO_SHOW_EXTEND, "en", {
+      error: "reopenEndTooLate",
+      maxEndText: "12 Jan 2027, 11:00 pm",
+    });
+    const enCard = noShowCard(en, "Worker marked as No-show");
+    expect(enCard).toContain(
+      "The latest end time allowed is 12 Jan 2027, 11:00 pm",
+    );
+    // 不落回「结束时间无效」：超上限是单独的文案。
+    expect(enCard).not.toContain("The end time is invalid");
+    // 输入框还在：改到上限内可以再提交。
+    expect(inputTagsByName(en, "newEnd")).toHaveLength(1);
+
+    const zh = renderDetail(
+      { ...NO_SHOW_EXTEND, reopen: { ...NO_SHOW_EXTEND.reopen, hint: "延长到 … 之后即可重新放出" } },
+      "zh-CN",
+      { error: "reopenEndTooLate", maxEndText: "2027年1月12日 23:00" },
+    );
+    expect(noShowCard(zh, "工人已被判定 No-show（未到场）")).toContain(
+      "最晚只能延到 2027年1月12日 23:00",
     );
     expect(inputTagsByName(zh, "newEnd")).toHaveLength(1);
   });

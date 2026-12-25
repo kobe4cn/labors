@@ -386,10 +386,15 @@ export default {
   // 标签（与取消后的金额卡一致）——Check-in 前退还 + Service Fee 不退
   // 两行，Check-in 后 Call-out Fee 付给 Worker、退回余额、Service Fee
   // 不退三行（ADR 0004：Service Fee 一律不退，分行展示不加合计）。
+  // #2810：正文按「这次实际要付的 Call-out Fee 是否大于 0」选，不再按
+  // 「是否已签到」——已签到但这次不付（签到不在 Time Window 内或没带
+  // 定位）用第三段文案说明原因。
   "requester.jobDetail.cancelJob.afterGrabBody":
     "The worker hasn't checked in yet. Cancelling will refund the job price held for this job; the Service Fee is not refunded:",
   "requester.jobDetail.cancelJob.afterCheckInBody":
-    "The worker has checked in. Cancelling will pay the Call-out Fee for the visit to the worker and refund the rest; the Service Fee is not refunded:",
+    "The worker has checked in within the Time Window with location. Cancelling will pay the Call-out Fee for the visit to the worker and refund the rest; the Service Fee is not refunded:",
+  "requester.jobDetail.cancelJob.afterCheckInNoCallOutBody":
+    "The worker has checked in, but not within the Time Window with location, so no Call-out Fee applies. Cancelling will refund the job price held for this job; the Service Fee is not refunded:",
   // No-show 后取消的确认框正文（#2602，ADR 0022）：Worker 没有履约，
   // Service Fee 一并全额退（ADR 0004 边界 1 的例外）。下面跟 Job 价格
   // 与 Service Fee 两行退回金额（分开展示，ADR 0004）。
@@ -427,6 +432,11 @@ export default {
     "The Time Window can only be extended to {time} — still not enough to re-release",
   "requester.jobDetail.noShow.extendEndLabel": "New Time Window end",
   "requester.jobDetail.noShow.extendInvalid": "The end time is invalid",
+  // 延长超上限（#2816 X11）：newEnd 晚于原结束时间 + 12 小时的 maxReopenEnd
+  // 时，字段错误写明最晚能延到几点。{time} 是上限时刻（服务端按阅读者
+  // 语言格式化），由调用方替换（t 不支持插值，写法同 extendHint 的 {time}）。
+  "requester.jobDetail.noShow.extendTooLate":
+    "The latest end time allowed is {time}",
   "requester.jobDetail.noShow.extendReopen": "Extend and re-release",
   // 误判申诉成立后的卡片（#2734）：卡片只显示标记（与状态签共用
   // requester.status.noShowOverturned）、裁定时间一行与时间线，没有

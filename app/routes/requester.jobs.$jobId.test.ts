@@ -4341,6 +4341,56 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     });
   });
 
+  it("checkedIn 但签到不带定位：预估 Call-out Fee 0、退回全额，与实际取消一致（#2810）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    // 推进时钟到时间窗内，但签到不带定位（#165：拿不到定位时不传）：
+    // callOutFeeFor 的前提不满足，这次取消不付 Call-out Fee。
+    workerRouteState.clock!.advance(36.25 * 3600_000);
+    await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [withCapture(new Uint8Array([1]))],
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      canCancel: boolean;
+      cancelCheckedIn: boolean;
+      cancelCallOutFeeCents: number | null;
+      cancelRefundCents: number | null;
+    };
+
+    expect(data.canCancel).toBe(true);
+    expect(data.cancelCheckedIn).toBe(true);
+    // 不付 Call-out Fee：退回托管净额全额（general-repair，Job 价格 12000）。
+    expect(data.cancelCallOutFeeCents).toBe(0);
+    expect(data.cancelRefundCents).toBe(12000);
+
+    // 预估与实际取消的结果一致（同一函数 postGrabCancelSplit）。
+    const cancelled = (await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "cancel" }, { Cookie: cookie }),
+    )) as Response;
+    expect(cancelled.status).toBe(302);
+    const after = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      postGrabCancel: {
+        refundCents: number;
+        callOutFeeCents: number;
+      } | null;
+    };
+    expect(after.postGrabCancel).toEqual({
+      refundCents: data.cancelRefundCents,
+      callOutFeeCents: data.cancelCallOutFeeCents,
+      serviceFeeCents: 630,
+      refundedCents: 0,
+      processingCents: data.cancelRefundCents,
+      notAutoRefundedCents: 0,
+    });
+  });
+
   it("收款开关关着：paymentAvailable false（加价入口隐藏，action 也会拒）", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     workerRouteState.paymentCollectionAvailable = false;
@@ -6459,7 +6509,7 @@ describe("/requester/jobs/:jobId：No-show 后延长重新放出（#2706）", ()
     expect(await jobLedger(job.id)).toEqual(ledgerBefore);
   });
 
-  it("newEnd 超上限 1 分钟（本地 2027-01-12T23:01 = 10:01Z > maxEnd 10:00Z，Core tooLate）→ 400，单、Assignment、账本都不动", async () => {
+  it("newEnd 超上限 1 分钟（本地 2027-01-12T23:01 = 10:01Z > maxEnd 10:00Z，Core tooLate）→ 400 error=reopenEndTooLate 带 maxEndText（#2816 X11），单、Assignment、账本都不动", async () => {
     const { requesterJobDetail, job, grabbed, cookie } =
       await extendableNoShowJob();
     const ledgerBefore = await jobLedger(job.id);
@@ -6470,12 +6520,37 @@ describe("/requester/jobs/:jobId：No-show 后延长重新放出（#2706）", ()
         { intent: "reopen", newEnd: "2027-01-12T23:01" },
         { Cookie: cookie },
       ),
-    )) as { init: ResponseInit; data: { error?: string } };
+    )) as { init: ResponseInit; data: { error?: string; maxEndText?: string } };
     expect(rejected.init.status).toBe(400);
-    expect(rejected.data).toEqual({ error: "reopenEnd" });
+    // maxEnd（原结束 22:00Z + 12 小时 = 2027-01-12T10:00Z）按阅读者语言
+    //（默认 en cookie）格式化：奥克兰 12 Jan 23:00 NZDT +13。
+    expect(rejected.data).toEqual({
+      error: "reopenEndTooLate",
+      maxEndText: "12 Jan 2027, 11:00 pm",
+    });
 
     await expectJobUnchanged(job.id, grabbed.id);
     expect(await jobLedger(job.id)).toEqual(ledgerBefore);
+  });
+
+  it("newEnd 超上限（zh-CN 阅读者）：maxEndText 按中文格式化，仍是 400 reopenEndTooLate（#2816 X11）", async () => {
+    const { requesterJobDetail, job, grabbed, cookie } =
+      await extendableNoShowJob();
+    const zhCookie = await serializeLangCookie("zh-CN");
+
+    const rejected = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "reopen", newEnd: "2027-01-12T23:01" },
+        { Cookie: `${cookie}; ${zhCookie}` },
+      ),
+    )) as { init: ResponseInit; data: { error?: string; maxEndText?: string } };
+    expect(rejected.init.status).toBe(400);
+    expect(rejected.data).toEqual({
+      error: "reopenEndTooLate",
+      maxEndText: "2027年1月12日 23:00",
+    });
+    await expectJobUnchanged(job.id, grabbed.id);
   });
 
   it.each([

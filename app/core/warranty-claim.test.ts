@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { DisputeSelfConfirmationError } from "./dispute";
 import {
@@ -128,6 +128,9 @@ async function setup() {
       warrantyRepairTimeoutRule({ store }),
     ],
   }));
+  // #2823 拆 2/3：Claim 通知单独用一个 FakeNotifier——marketplace 已有
+  // 一个，会混进 jobGrabbed 等别的通知，断言分不开。
+  const notifier = new FakeNotifier();
   const claims = createWarrantyClaims({
     clock,
     repo,
@@ -135,8 +138,9 @@ async function setup() {
     // 质保期 Dispute 的照片上传（#1334）：与生产同构，与 marketplace
     // 共用同一个照片存储。
     photos,
+    notifier,
   });
-  return { clock, repo, store, marketplace, photos, claims };
+  return { clock, repo, store, marketplace, photos, claims, notifier };
 }
 
 interface Ctx {
@@ -146,6 +150,8 @@ interface Ctx {
   marketplace: Marketplace;
   photos: InMemoryPhotoStore;
   claims: ReturnType<typeof createWarrantyClaims>;
+  /** 只记 createWarrantyClaims 发出的通知（setup 里另建，见上）。 */
+  notifier: FakeNotifier;
   assignmentId: string;
 }
 
@@ -3340,5 +3346,349 @@ describe("refundBindsDispute：只有 GUARANTEE → REQUESTER:* 分录算赔付�
         refundWith([entry("GUARANTEE", "REQUESTER:r1", 5_000)]),
       ),
     ).toBe(false);
+  });
+});
+
+describe("Warranty Claim 四步的站内通知（#2823 拆 2/3）", () => {
+  /** 收件人与完整事件的序列（恰好性靠整组 toEqual：多一条少一条都红）。 */
+  function sent(notifier: FakeNotifier) {
+    return notifier.items.map((n) => ({ userId: n.userId, event: n.event }));
+  }
+
+  it("主流程四步各发恰好一条：发起→原 Worker，接受→Requester，提交返修→Requester，确认→原 Worker", async () => {
+    const ctx = await acceptedCtx();
+    const { claims, notifier, repo, clock, assignmentId } = ctx;
+    const assignment = await repo.getAssignment(assignmentId);
+    assert(assignment !== undefined);
+    const jobId = assignment.jobId;
+
+    const raised = await claims.raise("r1", assignmentId, DESCRIPTION);
+    const raisedSent = [
+      {
+        userId: "w1",
+        event: {
+          kind: "warrantyClaimRaised",
+          jobId,
+          assignmentId,
+          claimId: raised.id,
+        },
+      },
+    ];
+    expect(sent(notifier)).toEqual(raisedSent);
+
+    clock.advance(60_000);
+    await claims.accept("w1", raised.id);
+    const acceptedSent = [
+      ...raisedSent,
+      {
+        userId: "r1",
+        event: {
+          kind: "warrantyClaimResponded",
+          jobId,
+          claimId: raised.id,
+          accepted: true,
+        },
+      },
+    ];
+    expect(sent(notifier)).toEqual(acceptedSent);
+
+    clock.advance(60_000);
+    await claims.submitRepair("w1", raised.id);
+    const submittedSent = [
+      ...acceptedSent,
+      {
+        userId: "r1",
+        event: { kind: "warrantyRepairSubmitted", jobId, claimId: raised.id },
+      },
+    ];
+    expect(sent(notifier)).toEqual(submittedSent);
+
+    clock.advance(60_000);
+    await claims.confirm("r1", raised.id);
+    expect(sent(notifier)).toEqual([
+      ...submittedSent,
+      {
+        userId: "w1",
+        event: {
+          kind: "warrantyClaimClosed",
+          jobId,
+          assignmentId,
+          claimId: raised.id,
+          assignedRepair: false,
+        },
+      },
+    ]);
+  });
+
+  it("原 Worker 拒绝：Requester 收恰好一条 accepted: false 的 warrantyClaimResponded", async () => {
+    const ctx = await acceptedCtx();
+    const { claims, notifier, repo, assignmentId } = ctx;
+    const assignment = await repo.getAssignment(assignmentId);
+    assert(assignment !== undefined);
+    const raised = await claims.raise("r1", assignmentId, DESCRIPTION);
+    const afterRaise = sent(notifier);
+    expect(afterRaise).toHaveLength(1);
+
+    await claims.refuse("w1", raised.id);
+    expect(sent(notifier)).toEqual([
+      ...afterRaise,
+      {
+        userId: "r1",
+        event: {
+          kind: "warrantyClaimResponded",
+          jobId: assignment.jobId,
+          claimId: raised.id,
+          accepted: false,
+        },
+      },
+    ]);
+    // Worker 自己不收拒绝通知
+    expect(
+      sent(notifier).filter(
+        (n) => n.event.kind === "warrantyClaimResponded" && n.userId === "w1",
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("另派返修：提交时 Requester 收恰好一条；确认时另派 Worker 收 assignedRepair: true 的一条，原 Worker 收不到", async () => {
+    const ctx = await assignedRepairCtx();
+    const { claims, notifier, raised, clock } = ctx;
+    // assignRepair 这一步本身不发通知（Operator 侧不在本票范围）
+    const afterAssign = sent(notifier);
+    expect(afterAssign).toHaveLength(2);
+
+    await claims.submitAssignedRepair("w2", raised.id);
+    expect(sent(notifier)).toEqual([
+      ...afterAssign,
+      {
+        userId: "r1",
+        event: {
+          kind: "warrantyRepairSubmitted",
+          jobId: raised.jobId,
+          claimId: raised.id,
+        },
+      },
+    ]);
+
+    clock.advance(60_000);
+    await claims.confirm("r1", raised.id);
+    expect(sent(notifier)).toEqual([
+      ...afterAssign,
+      {
+        userId: "r1",
+        event: {
+          kind: "warrantyRepairSubmitted",
+          jobId: raised.jobId,
+          claimId: raised.id,
+        },
+      },
+      {
+        userId: "w2",
+        event: {
+          kind: "warrantyClaimClosed",
+          jobId: raised.jobId,
+          assignmentId: raised.assignmentId,
+          claimId: raised.id,
+          assignedRepair: true,
+        },
+      },
+    ]);
+  });
+
+  it("Organization 单：收件人按 recipientsFor 展开——没记发布人时发全体管理员各一条，不发给 orgId", async () => {
+    const ctx = await setup();
+    // 组织夹具照 marketplace.test.ts 的 orgWithMembers：creator 任
+    // admin，admin2 第二个管理员，m1 是普通 Member。
+    await ctx.repo.createUser({
+      id: "creator",
+      phone: "+64210000010",
+      role: "requester",
+    });
+    await ctx.repo.createUser({
+      id: "admin2",
+      phone: "+64210000011",
+      role: "requester",
+    });
+    await ctx.repo.createUser({
+      id: "m1",
+      phone: "+64210000012",
+      role: "requester",
+    });
+    const org = await ctx.repo.createOrganizationWithAdmin(
+      { name: "Acme Ltd", nzbn: "1234567890123", createdAt: NOW },
+      "creator",
+    );
+    await ctx.repo.addOrganizationMember({
+      orgId: org.id,
+      userId: "admin2",
+      role: "admin",
+    });
+    await ctx.repo.addOrganizationMember({
+      orgId: org.id,
+      userId: "m1",
+      role: "member",
+    });
+
+    // 发布不带 publishedBy：Requester 一侧的收件人回落全体管理员。
+    // 发起那条仍只发给原 Worker（发起 → 原 Worker，与个人单相同）。
+    const assignmentId = await acceptOne(ctx.marketplace, org.id, "w1");
+    const raised = await ctx.claims.raise(org.id, assignmentId, DESCRIPTION);
+    expect(sent(ctx.notifier)).toEqual([
+      {
+        userId: "w1",
+        event: {
+          kind: "warrantyClaimRaised",
+          jobId: raised.jobId,
+          assignmentId,
+          claimId: raised.id,
+        },
+      },
+    ]);
+
+    // 接受 / 拒绝按 recipientsFor 展开：组织单的 claim.requesterId 是
+    // orgId（ADR 0007），发给每个管理员各一条——绝不能直接发给 orgId，
+    // 也不打扰普通 Member（验收标准 1）
+    await ctx.claims.refuse("w1", raised.id);
+    expect(sent(ctx.notifier)).toEqual([
+      {
+        userId: "w1",
+        event: {
+          kind: "warrantyClaimRaised",
+          jobId: raised.jobId,
+          assignmentId,
+          claimId: raised.id,
+        },
+      },
+      {
+        userId: "creator",
+        event: {
+          kind: "warrantyClaimResponded",
+          jobId: raised.jobId,
+          claimId: raised.id,
+          accepted: false,
+        },
+      },
+      {
+        userId: "admin2",
+        event: {
+          kind: "warrantyClaimResponded",
+          jobId: raised.jobId,
+          claimId: raised.id,
+          accepted: false,
+        },
+      },
+    ]);
+    expect(
+      sent(ctx.notifier).filter(
+        (n) => n.userId === org.id || n.userId === "m1",
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("查 Requester 收件人失败：状态照常推进，只记一条日志（验收标准 2）", async () => {
+    const ctx = await acceptedCtx();
+    const { claims, notifier, repo, assignmentId } = ctx;
+    const raised = await claims.raise("r1", assignmentId, DESCRIPTION);
+    vi.spyOn(repo, "getOrganization").mockRejectedValueOnce(
+      new TypeError("db down"),
+    );
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const accepted = await claims.accept("w1", raised.id);
+      expect(accepted.status).toBe("accepted");
+      // 日志只带 kind 与 claimId（加错误名），通知没发出去
+      expect(error.mock.calls).toEqual([
+        [`notification warrantyClaimResponded ${raised.id}: TypeError`],
+      ]);
+      expect(sent(notifier)).toHaveLength(1);
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("publish 抛错：Claim 照常创建、状态照常流转，只记一条日志，后续步骤的通知照发（验收标准 2）", async () => {
+    const ctx = await acceptedCtx();
+    const { claims, notifier, repo, clock, assignmentId } = ctx;
+    const assignment = await repo.getAssignment(assignmentId);
+    assert(assignment !== undefined);
+    vi.spyOn(notifier, "publish").mockRejectedValueOnce(
+      new TypeError("db down"),
+    );
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const raised = await claims.raise("r1", assignmentId, DESCRIPTION);
+      expect(raised.status).toBe("open");
+      expect(error.mock.calls).toEqual([
+        [`notification warrantyClaimRaised ${raised.id}: TypeError`],
+      ]);
+      expect(notifier.items).toHaveLength(0);
+
+      // 一次失败不影响后面：接受的通知照发
+      clock.advance(60_000);
+      await claims.accept("w1", raised.id);
+      expect(error.mock.calls).toEqual([
+        [`notification warrantyClaimRaised ${raised.id}: TypeError`],
+      ]);
+      expect(sent(notifier)).toEqual([
+        {
+          userId: "r1",
+          event: {
+            kind: "warrantyClaimResponded",
+            jobId: assignment.jobId,
+            claimId: raised.id,
+            accepted: true,
+          },
+        },
+      ]);
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("另派确认已动账后通知失败：确认照常成功、两条账已记，只记一条日志（验收标准 2）", async () => {
+    const ctx = await assignedRepairCtx();
+    const { claims, notifier, repo, raised, clock } = ctx;
+    await claims.submitAssignedRepair("w2", raised.id);
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+    vi.spyOn(notifier, "publish").mockRejectedValueOnce(
+      new TypeError("db down"),
+    );
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      clock.advance(60_000);
+      const closed = await claims.confirm("r1", raised.id);
+      expect(closed.status).toBe("closed");
+      // 返修费两条账已经在通知之前落库（GUARANTEE → PAYABLE:w2 与
+      // RECOVERY:w1 → GUARANTEE），通知失败不回滚
+      expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore + 2);
+      expect(error.mock.calls).toEqual([
+        [`notification warrantyClaimClosed ${raised.id}: TypeError`],
+      ]);
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("不注入 notifier 照常成功：四步命令不报错、正常关闭", async () => {
+    const base = await setup();
+    // 与 setup 里那个分开：不带 notifier 的门面（可选依赖缺省）
+    const claims = createWarrantyClaims({
+      clock: base.clock,
+      repo: base.repo,
+      store: base.store,
+      photos: base.photos,
+    });
+    const assignmentId = await acceptOne(base.marketplace);
+    const raised = await claims.raise("r1", assignmentId, DESCRIPTION);
+    base.clock.advance(60_000);
+    expect((await claims.accept("w1", raised.id)).status).toBe("accepted");
+    base.clock.advance(60_000);
+    expect((await claims.submitRepair("w1", raised.id)).status).toBe(
+      "repairSubmitted",
+    );
+    base.clock.advance(60_000);
+    const closed = await claims.confirm("r1", raised.id);
+    expect(closed.status).toBe("closed");
+    expect(await claims.listPending()).toEqual([]);
   });
 });

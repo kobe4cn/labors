@@ -95,6 +95,36 @@ export const NO_MATCH_QUERY = "50 Nomatch";
  *  前缀走上游 ok 但 0 条的同一条路。 */
 export const BUSINESS_QUERY = "Countdown Nomatch";
 
+/** 偏好大区（#2856）的查询词前缀：路由会先按 Requester 最近一张已发布
+ *  Job 推 region_code，带了大区时适配器并发打两次 autocomplete（带
+ *  region_code 与不带，#2854）再合并——本大区排前、按 pxid 去重。桩按
+ *  region_code 分支：带 E 只回 Hamilton；不带回两条、Auckland 同名候选
+ *  在前。桩的请求记录（/__stub/requests）只存 pathname，路由传没传
+ *  region_code 只能靠第一条候选区分。 */
+export const REGION_QUERY = "60 Region";
+/** REGION_QUERY 场景的上游大区码：Waikato → E。 */
+export const REGION_CODE = "E";
+export const REGION_AUCKLAND_CANDIDATE = {
+  id: "2-.F.1W.p.e2e$regionAkl",
+  label: "60 Region Road, Mount Eden, Auckland 1024",
+  street: "60 Region Road",
+  suburb: "Mount Eden",
+  city: "Auckland",
+  postcode: "1024",
+  x: "174.7641833",
+  y: "-36.8771833",
+} as const;
+export const REGION_HAMILTON_CANDIDATE = {
+  id: "2-.F.1W.p.e2e$regionHam",
+  label: "60 Region Road, Hamilton Central, Waikato 3216",
+  street: "60 Region Road",
+  suburb: "Hamilton Central",
+  city: "Hamilton",
+  postcode: "3216",
+  x: "175.2833333",
+  y: "-37.7833333",
+} as const;
+
 /**
  * 一条候选在 autocomplete 响应里的形状。pxid 过 parseLookupId 的规则
  * （可打印 ASCII、无空白）。
@@ -171,6 +201,18 @@ export function routeLookupIdCandidate(stub: ExternalApiStub): void {
     }
     if (q.startsWith(KEYBOARD_QUERY)) {
       return completions([...KEYBOARD_CANDIDATES]);
+    }
+    if (q.startsWith(REGION_QUERY)) {
+      // 两条同名候选（同一条街）：带 E 只回 Hamilton；不带回两条、
+      // Auckland 在前。适配器带 regionCode 时会再打一次不带 region 的
+      // {q}（也走「不带」分支），合并后 Hamilton 排前、pxid 去重。
+      if (url.searchParams.get("region_code") === REGION_CODE) {
+        return completions([REGION_HAMILTON_CANDIDATE]);
+      }
+      return completions([
+        REGION_AUCKLAND_CANDIDATE,
+        REGION_HAMILTON_CANDIDATE,
+      ]);
     }
     if (q.startsWith(NO_MATCH_QUERY)) {
       return completions([]);
