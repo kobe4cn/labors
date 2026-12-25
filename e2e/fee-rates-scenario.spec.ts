@@ -286,6 +286,15 @@ async function expectPngSize(
   );
 }
 
+/** 只留迁移的 initial 排期，exterior-washing 恢复预置费率 + 跟随全局。 */
+async function resetFeeRateState(): Promise<void> {
+  await pool.query("DELETE FROM fee_rate_schedules WHERE id <> 'initial'");
+  await pool.query(
+    "UPDATE categories SET fee_bps = 500, fee_fixed = 30, fee_follows_global = true WHERE id = $1",
+    [CATEGORY_ID],
+  );
+}
+
 test.describe.serial("全局费率排期与 Category 跟随全局（#2938）", () => {
   test.setTimeout(180_000);
 
@@ -294,6 +303,9 @@ test.describe.serial("全局费率排期与 Category 跟随全局（#2938）", (
   const contexts: BrowserContext[] = [];
 
   test.beforeAll(async ({ browser }) => {
+    // 开场先把基线造好：不依赖前面的 spec（或单独 -g 重跑时上一轮残留）
+    // 有没有往 fee_rate_schedules 写过、有没有动过 exterior-washing。
+    await resetFeeRateState();
     await repo.createUser(ACCOUNTS.finance);
     await repo.createUser(ACCOUNTS.general);
     const open = async (phone: string, walkthrough: boolean): Promise<Page> => {
@@ -323,11 +335,7 @@ test.describe.serial("全局费率排期与 Category 跟随全局（#2938）", (
       // 迁移写入的 initial；exterior-washing 恢复为预置费率 + 跟随全局
       //（值与 PRESET_CATEGORIES 一致）。run.ts 开跑时不清 categories。
       // 放 finally：关 context 出错也要清，否则污染后面依赖全局费率的 spec。
-      await pool.query("DELETE FROM fee_rate_schedules WHERE id <> 'initial'");
-      await pool.query(
-        "UPDATE categories SET fee_bps = 500, fee_fixed = 30, fee_follows_global = true WHERE id = $1",
-        [CATEGORY_ID],
-      );
+      await resetFeeRateState();
     }
   });
 
