@@ -1,9 +1,11 @@
 import type { LedgerEntry } from "./ledger";
+import { recipientsFor } from "./marketplace/shared";
 import type { Cents } from "./money";
 import { opsAlert } from "./ops-alert";
 import type {
   JobFundingSource,
   JobPayment,
+  Notifier,
   PaymentGateway,
   Repository,
 } from "./ports";
@@ -101,6 +103,12 @@ type ReconcileOutcome = "recorded" | "recordFailed" | "mismatch";
 export function refundDispatchRule(deps: {
   repo: Repository;
   payments: PaymentGateway;
+  /**
+   * 退满的 Job 发 jobRefunded 站内通知用（#2886）。可选：不接通知的
+   * 调用方（seed-demo）不传，规则照常派发、只是不发通知；生产接线传
+   * getServerNotifier()（只写站内，不挂短信出口）。
+   */
+  notifier?: Notifier;
   /** 每轮派发上限，只给测试覆盖用；生产接线不传，走上面的常量。 */
   limit?: number;
 }): (now: Date) => Promise<void> {
@@ -128,6 +136,13 @@ export function refundDispatchRule(deps: {
     // 的合计与退过的 PI 决定拆分从哪接着退。缓存都是这一轮的闭包局部
     // 变量（多实例约束，不能放模块级）
     const jobIds = [...new Set(due.map((entry) => entry.jobId))];
+    // 本轮各 Job 的派发结果（#2886）：每条分录处理完把它的 Job 归入其一
+    // ——该 Job 的分录全部退满并落库的进 refunded，有一条被挡（deferred、
+    // 网关失败、作废重放、落记录失败、差额 shortfall 等）的进 blocked。
+    // 轮末只给「每条分录都在 refunded、没有一条在 blocked」的 Job 发一条
+    // jobRefunded 站内通知。闭包局部变量，不放模块级（多实例约束）
+    const refundedJobs = new Set<string>();
+    const blockedJobs = new Set<string>();
     const fundingByJob = await deps.repo.getJobFundingSources(jobIds);
     const partsByEntry = new Map<
       string,
@@ -256,8 +271,7 @@ export function refundDispatchRule(deps: {
         // 跳过，差额标记只能人工补；拆分路径的 parts 不满额，下一轮会按
         // 落库的 parts 重算、再写一次差额（写不成就每轮告警一次）。两种
         // 都必须在这里告警。只写错误类型，不写金额和 message
-        const errorName =
-          error instanceof Error ? error.name : typeof error;
+        const errorName = errorNameOf(error);
         console.error(
           `refund shortfall record failed for entry ${entry.id} (job ${entry.jobId}, paymentIntent ${paymentIntentId}): ${errorName}`,
         );
@@ -403,7 +417,7 @@ export function refundDispatchRule(deps: {
       try {
         await input.record(reference);
       } catch (error) {
-        const errorName = error instanceof Error ? error.name : typeof error;
+        const errorName = errorNameOf(error);
         console.error(
           `refund succeeded but record failed for entry ${entry.id} (job ${entry.jobId}, paymentIntent ${paymentIntentId}, reference ${reference}): ${errorName}`,
         );
@@ -423,18 +437,20 @@ export function refundDispatchRule(deps: {
     // 有 applied Top-up 的 Job：一条分录按资金来源顺序（最新 Top-up 在
     // 先、首次付款最后，端口已排好）拆着退。parts 是这条分录已拆退的
     // 合计与退过的 PI；网关抛错抛回给分录级的兜底按「refund dispatch
-    // failed」告警
+    // failed」告警。返回是否退满并落库（remaining 归零，#2886）：deferred、
+    // 重放核对没对上、网关失败、作废重放、落记录失败、差额与防御分支都
+    // 返回 false，调用方按它把该 Job 归入 refunded / blocked
     const refundByFundingSource = async (
       entry: LedgerEntry & { jobId: string },
       sources: readonly JobFundingSource[],
       parts: { total: Cents; intents: Set<string> } | undefined,
-    ): Promise<void> => {
+    ): Promise<boolean> => {
       let remaining = entry.amount - (parts?.total ?? 0);
       // 这条分录的 parts 已合计满额：整条已处理。已处理集合
       // （listGatewayRefundEntryIds）已把满额分录并进来，正常走不到这里，
       // 防御
       if (remaining <= 0) {
-        return;
+        return false;
       }
       // 差额记录的 paymentIntentId 放首次付款的 PI（#2088）：表里这一列
       // 只能放一个，而来源顺序里首次付款排最后（端口排好），所有来源退
@@ -468,7 +484,7 @@ export function refundDispatchRule(deps: {
           console.error(
             `refund deferred for entry ${entry.id} (paymentIntent ${source.paymentIntentId}): refunded amount uncertain this round`,
           );
-          return;
+          return false;
         }
         // 这笔来源还剩下的可退额 = 实收 − 落库已退 − 本轮已退，下限 0
         const refundable = Math.max(
@@ -534,7 +550,7 @@ export function refundDispatchRule(deps: {
               remaining -= toRefund;
               continue;
             }
-            return;
+            return false;
           }
           // 钱可能其实已经退出去、已退金额不确定：记下来跳过同一
           // PaymentIntent 剩下的分录，再抛给分录级的兜底告警
@@ -544,7 +560,7 @@ export function refundDispatchRule(deps: {
         // 重放的是已作废的旧退款号：本轮放弃这条分录剩下的来源（只按来
         // 源顺序的前缀推进，同 uncertain 的道理），不写 part
         if (isReplayedVoidedRefund(entry, source.paymentIntentId, reference)) {
-          return;
+          return false;
         }
         // 网关一成功就先累计：同一 PaymentIntent 后面的封顶（两条路径
         // 都算）按扣掉这笔算
@@ -581,13 +597,12 @@ export function refundDispatchRule(deps: {
             );
           }
         } catch (error) {
-          const errorName =
-            error instanceof Error ? error.name : typeof error;
+          const errorName = errorNameOf(error);
           console.error(
             `refund succeeded but record failed for entry ${entry.id} (job ${entry.jobId}, paymentIntent ${source.paymentIntentId}, reference ${reference}): ${errorName}`,
           );
           uncertain.add(source.paymentIntentId);
-          return;
+          return false;
         }
         remaining -= toRefund;
       }
@@ -604,6 +619,7 @@ export function refundDispatchRule(deps: {
           entry.amount - remaining,
         );
       }
+      return remaining === 0;
     };
     // 这条分录当前对应的 PaymentIntent id：拆分路径里随来源推进、原路径
     // 里查到付款记录之后才有，下面的告警都带上它
@@ -630,11 +646,18 @@ export function refundDispatchRule(deps: {
           funding !== undefined &&
           funding.some((source) => source.kind === "top_up")
         ) {
-          await refundByFundingSource(
+          const fullyRefunded = await refundByFundingSource(
             entry,
             funding,
             partsByEntry.get(entry.id),
           );
+          // 退满并落库记入 refunded，被挡的记入 blocked：轮末只给每条
+          // 分录都退满的 Job 发 jobRefunded 通知（#2886）
+          if (fullyRefunded) {
+            refundedJobs.add(entry.jobId);
+          } else {
+            blockedJobs.add(entry.jobId);
+          }
           continue;
         }
         // 有 parts 的分录不能走原路径：幂等键会从「分录 id:PaymentIntent
@@ -650,6 +673,7 @@ export function refundDispatchRule(deps: {
           console.error(
             `refund deferred for entry ${entry.id} (paymentIntent ${[...entryParts.intents].join(", ")}): entry already has refund parts, waiting for manual handling`,
           );
+          blockedJobs.add(entry.jobId);
           continue;
         }
         if (!paymentByJob.has(entry.jobId)) {
@@ -660,6 +684,7 @@ export function refundDispatchRule(deps: {
         }
         const payment = paymentByJob.get(entry.jobId);
         if (payment?.paymentIntentId === undefined) {
+          blockedJobs.add(entry.jobId);
           continue;
         }
         // 被本轮 uncertain 挡住的分录每轮打一条日志（#1996 验收 6，以前
@@ -669,6 +694,7 @@ export function refundDispatchRule(deps: {
           console.error(
             `refund deferred for entry ${entry.id} (paymentIntent ${payment.paymentIntentId}): refunded amount uncertain this round`,
           );
+          blockedJobs.add(entry.jobId);
           continue;
         }
         paymentIntentId = payment.paymentIntentId;
@@ -685,6 +711,7 @@ export function refundDispatchRule(deps: {
         if (toRefund === 0) {
           // 可退余额为 0：不调网关、不写 gateway_refunds，只写差额记录
           await recordShortfall(entry, paymentIntentId, 0);
+          blockedJobs.add(entry.jobId);
           continue;
         }
         let reference: string;
@@ -742,6 +769,15 @@ export function refundDispatchRule(deps: {
             if (reconciled === "recorded" && toRefund < entry.amount) {
               await recordShortfall(entry, intentId, toRefund);
             }
+            // 对账一致（recorded）且退满：钱已退回、记录已补落，与拆分
+            // 路径的 remaining 归零同口径，算退满并落库（#2886）；没退满
+            // （差额已另写）、补落没写成（recordFailed）、对不上
+            // （mismatch）都算被挡
+            if (reconciled === "recorded" && toRefund === entry.amount) {
+              refundedJobs.add(entry.jobId);
+            } else {
+              blockedJobs.add(entry.jobId);
+            }
             continue;
           }
           // 钱可能其实已经退出去、已退金额不确定：记下来跳过同一
@@ -751,6 +787,7 @@ export function refundDispatchRule(deps: {
         }
         // 重放的是已作废的旧退款号：不写 gateway_refunds、不写差额
         if (isReplayedVoidedRefund(entry, paymentIntentId, reference)) {
+          blockedJobs.add(entry.jobId);
           continue;
         }
         // 网关一成功就先累计进本轮已退（#1996）：同一 PaymentIntent 后面
@@ -779,23 +816,30 @@ export function refundDispatchRule(deps: {
           // 不往外抛：下一轮同一个幂等键重放补落记录。只写分录 id、
           // job id、PaymentIntent id、reference 与错误类型：message、金额
           // 可能含隐私
-          const errorName =
-            error instanceof Error ? error.name : typeof error;
+          const errorName = errorNameOf(error);
           console.error(
             `refund succeeded but record failed for entry ${entry.id} (job ${entry.jobId}, paymentIntent ${paymentIntentId}, reference ${reference}): ${errorName}`,
           );
           // 差额记录也不写：下一轮重放补落退款记录之后一起补
           uncertain.add(paymentIntentId);
+          blockedJobs.add(entry.jobId);
           continue;
         }
         if (toRefund < entry.amount) {
           await recordShortfall(entry, paymentIntentId, toRefund);
         }
+        // 落库成功（advanced 已置位）：退满的算本轮退完，轮末发通知；
+        // 封顶过（差额已另写）的算被挡（#2886）
+        if (toRefund === entry.amount) {
+          refundedJobs.add(entry.jobId);
+        } else {
+          blockedJobs.add(entry.jobId);
+        }
       } catch (error) {
         // 只写分录 id、job id、PaymentIntent id 与错误类型：message、金额
         // 可能含隐私。PaymentIntent id 只有一种情况拿不到——查付款记录
         // 这一步就抛错，这时不写这个字段
-        const errorName = error instanceof Error ? error.name : typeof error;
+        const errorName = errorNameOf(error);
         const paymentIntentPart =
           paymentIntentId === undefined
             ? ""
@@ -803,6 +847,48 @@ export function refundDispatchRule(deps: {
         console.error(
           `refund dispatch failed for entry ${entry.id} (job ${entry.jobId}${paymentIntentPart}): ${errorName}`,
         );
+        // 抛到兜底的整条被挡（#2886）：网关失败、查付款记录失败、核对
+        // 抛错、差额写不成（一分没退）等，轮末不发该 Job 的通知
+        blockedJobs.add(entry.jobId);
+      }
+    }
+    // 退满的 Job 给 Requester 一侧发一条 jobRefunded 站内通知（#2886，
+    // kind 与跳转由 #2885 定义）：只发给「本轮 due 里它的每条分录都退满
+    // 并落库、没有一条被挡」的 Job，一轮一 Job 至多一条；分录被上限切到
+    // 后一轮的 Job 下一轮再收一条，本轮被挡的下一轮补退成功时再发。放在
+    // 整轮循环之后：查收件人或 publish 抛错只记一条日志，不能被当成派发
+    // 失败，也不能影响 advanced 与 stalled 判定。查收件人（含 getJob）与
+    // 每个 publish 各自兜住；日志只带 kind 与 jobId，不打 userId、金额与
+    // 错误 message。不注入 notifier 的调用方（seed-demo）跳过
+    const notifier = deps.notifier;
+    if (notifier !== undefined) {
+      for (const jobId of jobIds) {
+        if (!refundedJobs.has(jobId) || blockedJobs.has(jobId)) {
+          continue;
+        }
+        let recipients: string[];
+        try {
+          const job = await deps.repo.getJob(jobId);
+          // 分录都来自这张 Job，正常查得到；查不到就算了，没有收件人可算
+          if (job === undefined) {
+            continue;
+          }
+          recipients = await recipientsFor(deps, job.requesterId, jobId);
+        } catch (error) {
+          console.error(
+            `notification jobRefunded ${jobId}: ${errorNameOf(error)}`,
+          );
+          continue;
+        }
+        for (const userId of recipients) {
+          try {
+            await notifier.publish(userId, { kind: "jobRefunded", jobId });
+          } catch (error) {
+            console.error(
+              `notification jobRefunded ${jobId}: ${errorNameOf(error)}`,
+            );
+          }
+        }
       }
     }
     // 一轮取满上限且零推进（#2202）：积压在前面的分录被持续挡住（失败、
@@ -821,4 +907,9 @@ export function refundDispatchRule(deps: {
       );
     }
   };
+}
+
+/** 错误类型名（Error 取 name，非 Error 取 typeof）：日志不打 message，可能含隐私。 */
+function errorNameOf(error: unknown): string {
+  return error instanceof Error ? error.name : typeof error;
 }

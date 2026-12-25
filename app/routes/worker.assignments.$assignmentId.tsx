@@ -104,6 +104,7 @@ import {
   formatTimeWindow,
 } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
+import { formatExactDistance } from "../i18n/distance-format";
 import { formatNzd } from "../i18n/money";
 import { fillTemplate } from "../i18n/template";
 import { getServerContentTranslator } from "../translate/translator.server";
@@ -1583,9 +1584,10 @@ function GeoLocatingForm({
         }}
       >
         <p>
-          {t(lang, "worker.assignment.location.mismatch.body")
-            .split("{m}")
-            .join(String(mismatchMeters ?? 0))}
+          {formatExactDistance(mismatchMeters ?? 0, {
+            meters: t(lang, "worker.assignment.location.mismatch.body"),
+            km: t(lang, "worker.assignment.location.mismatch.bodyKm"),
+          })}
         </p>
       </ConfirmDialog>
     </>

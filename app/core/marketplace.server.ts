@@ -317,7 +317,14 @@ export function getServerMarketplace(): Marketplace {
       // 排在判定规则之后（同一轮先判定、再自动取消）、退款派发规则之前
       //（cancelNoShowJob 写出的 SECURED 与 FEE 退款分录当轮就原路退回）。
       noShowAutoCancelRule({ repo: getServerRepository() }),
-      refundDispatchRule({ repo: getServerRepository(), payments }),
+      // #2886：退款派发规则退满后给 Requester 一侧发 jobRefunded 站内
+      // 通知。notifier 用 getServerNotifier()——只写站内、不挂短信出口
+      //（写法同下面的 workRightsExpiryRule），不用上面的 SmsNotifier。
+      refundDispatchRule({
+        repo: getServerRepository(),
+        payments,
+        notifier: getServerNotifier(),
+      }),
       newJobPushRule({
         repo: getServerRepository(),
         notifier,

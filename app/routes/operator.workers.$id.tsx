@@ -22,7 +22,13 @@
 // G2-a）：分数、门槛、状态与按时间倒序的扣分明细，口径与 /worker/me
 // 同一个 reliabilityFor 现算；明细行只有种类 / 日期 / 分值，assignmentId、
 // claimId、Job 标题与地址都不下发，撤销的 No-show 显示「已撤销，已还
-// {n} 分」且分数里没扣（#2692 读取层跳过的口径不变）。「调查中，暂停删除」标记由本页 action 接上（#2650，15c/15）：
+// {n} 分」且分数里没扣（#2692 读取层跳过的口径不变）。Reliability 之前
+// 是只读的「银行账户」区块（#2825，UAT R4 Q2）：户名、掩码账号与最后
+// 更新时间（loader 已按语言拼好），或「未填写银行账户」；只有掩码，
+// 完整账号不在本页出现（ADR 0015），general 与 finance 两档都显示。
+// 身份核验区块在工作权利两行下带证明文件（#2825）：与证件照同一套
+// /photos/:ref 访问控制（只有 Operator 能打开），已按保留期删除显示
+// 「已删除」，没上传或 ref 形状不合格整行不渲染。「调查中，暂停删除」标记由本页 action 接上（#2650，15c/15）：
 // general、finance 两档都能标记 / 取消，原因必填；存储与删除调度跳过已
 // 由 #2532 / #2524 做好。标记顺序依次挡下：跨站 POST、非 Operator、
 // 未知 intent、形状非法的 id、不存在或不是 Worker（统一 404，不暴露目标
@@ -59,6 +65,10 @@ import {
   type WorkerIdentityDetailsView,
   type WorkerIdentityView,
 } from "../operator/worker-identity-section";
+import {
+  WorkerBankAccountSection,
+  type WorkerBankAccountView,
+} from "../operator/worker-bank-account-section";
 import {
   WorkerReliabilitySection,
   type WorkerReliabilityFactorRow,
@@ -117,16 +127,27 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 记录条数与有无「调查中」标记变化。latestVerifiedFor 取最新一条通过的
   // 记录（#2648），「当前通过」的判定与 verifiedWorkerIds 同口径（最新一条
   // verified 的有效期 >= 今天）；latestRejectedFor 复用审核页的批量查询
-  //（#2664），只传本 Worker 一个 id。
+  //（#2664），只传本 Worker 一个 id。证明文件（#2825）与证件照同一套
+  // 判断：undeletedWorkRightsProofsFor 只回未删的 {id, ref}；银行账户
+  //（#2825）也在这里并行查一次，返回类型上就只有掩码（ADR 0015）。
   const identityStore = getServerIdentityVerificationStore();
-  const [latest, latestVerified, latestRejections, hold, undeletedIdPhotos] =
-    await Promise.all([
-      identityStore.latestFor(params.id),
-      identityStore.latestVerifiedFor(params.id),
-      identityStore.latestRejectedFor([params.id]),
-      identityStore.retentionHoldFor(params.id),
-      identityStore.undeletedIdPhotosFor(params.id),
-    ]);
+  const [
+    latest,
+    latestVerified,
+    latestRejections,
+    hold,
+    undeletedIdPhotos,
+    undeletedWorkRightsProofs,
+    bankAccount,
+  ] = await Promise.all([
+    identityStore.latestFor(params.id),
+    identityStore.latestVerifiedFor(params.id),
+    identityStore.latestRejectedFor([params.id]),
+    identityStore.retentionHoldFor(params.id),
+    identityStore.undeletedIdPhotosFor(params.id),
+    identityStore.undeletedWorkRightsProofsFor(params.id),
+    getServerRepository().getWorkerBankAccount(params.id),
+  ]);
   const today = localDayKey(new Date());
   const summary = identityStatusFromLatest(
     latest,
@@ -162,6 +183,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
             latestVerified,
             latestRejections.get(params.id),
             undeletedIdPhotos,
+            undeletedWorkRightsProofs,
           ),
     hold:
       hold === null
@@ -190,6 +212,16 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     avatarSrc,
     rows: events.map((event) => historyRowOf(lang, event, nameOf)),
     identity,
+    // 逐字段挑（不展开对象，不下发 userId）：返回类型上就只有掩码
+    //（ADR 0015），更新时间串在这里按界面语言拼好。
+    bankAccount:
+      bankAccount === undefined
+        ? null
+        : {
+            accountName: bankAccount.accountName,
+            accountNumberMasked: bankAccount.accountNumberMasked,
+            updatedAtLabel: formatDateTime(bankAccount.updatedAt, lang),
+          },
     reliability: reliabilityViewOf(lang, reliabilityDetail),
   };
 }
@@ -285,7 +317,10 @@ function factorRowOf(
  * 理由，当前已通过或待审核时也带（#2683 定的口径）。证件照删除时刻在记录
  * 上（#2524 只写时间戳、不清 ref），undeletedIdPhotosFor 不含这条记录即
  * 已删；ref 形状不合格（如种子数据的占位 ref）按没有照片处理，不拼
- * /photos 链接。
+ * /photos 链接。工作权利证明（#2825，ADR 0023）同一套口径：删除只写
+ * workRightsProofDeletedAt、不清 ref，undeletedWorkRightsProofsFor 不含
+ * 这条记录即已删；ref 为空或形状不合格按没有证明处理（deleted 也是
+ * false，整行不渲染，形状不合格不显示「已删除」）。
  */
 function identityDetailsOf(
   lang: Lang,
@@ -293,9 +328,14 @@ function identityDetailsOf(
   latestVerified: IdentityVerification | undefined,
   latestRejection: LatestRejection | undefined,
   undeletedIdPhotos: readonly { id: string; idPhotoRef: string }[],
+  undeletedWorkRightsProofs: readonly { id: string; workRightsProofRef: string }[],
 ): WorkerIdentityDetailsView {
   const idPhotoDeleted = !undeletedIdPhotos.some((photo) => photo.id === latest.id);
   const reviewedAt = laterOf(latestVerified?.reviewedAt, latestRejection?.reviewedAt);
+  const workRightsProofRefOk = isValidPhotoRef(latest.workRightsProofRef);
+  const workRightsProofUndeleted =
+    workRightsProofRefOk &&
+    undeletedWorkRightsProofs.some((proof) => proof.id === latest.id);
   return {
     documentType: latest.documentType,
     expiresOn: latest.expiresOn,
@@ -308,6 +348,10 @@ function identityDetailsOf(
         : null,
     selfieSrc: isValidPhotoRef(latest.selfieRef)
       ? `/photos/${latest.selfieRef}`
+      : null,
+    workRightsProofDeleted: workRightsProofRefOk && !workRightsProofUndeleted,
+    workRightsProofSrc: workRightsProofUndeleted
+      ? `/photos/${latest.workRightsProofRef}`
       : null,
   };
 }
@@ -419,7 +463,7 @@ export function meta({ loaderData }: Route.MetaArgs) {
 }
 
 export default function OperatorWorkerBanHistoryPage() {
-  const { lang, workerName, avatarSrc, rows, identity, reliability } =
+  const { lang, workerName, avatarSrc, rows, identity, bankAccount, reliability } =
     useLoaderData<typeof loader>();
   // 标记表单的字段错误（action 400 时下发）；过了序列化，先确认形状再取。
   const reasonError = holdReasonErrorOf(useActionData<typeof action>());
@@ -486,6 +530,8 @@ export default function OperatorWorkerBanHistoryPage() {
       </div>
       {/* 身份核验区块（#2649）：在页头与 Ban 历史表之间；标记表单的错误由本页 action 下发（#2650）。 */}
       <WorkerIdentitySection lang={lang} identity={identity} reasonError={reasonError} />
+      {/* 银行账户区块（#2825，UAT R4 Q2）：只读，紧跟身份核验、在 Reliability 前面（prep decided 第 2 条）；只有掩码（ADR 0015）。 */}
+      <WorkerBankAccountSection lang={lang} bankAccount={bankAccount} />
       {/* Reliability 区块（#2820，UAT R4 G2-a）：只读，分数 / 门槛 / 状态与按时间倒序的扣分明细，口径同 /worker/me。 */}
       <WorkerReliabilitySection lang={lang} reliability={reliability} />
       {/* Ban 历史区块（#2699 降为区块标题）：写法照身份核验区块。 */}
