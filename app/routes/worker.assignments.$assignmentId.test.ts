@@ -24,6 +24,10 @@ import { checkInOpensAt } from "../core/check-in-rejected";
 import { DEFAULT_MIN_PHOTOS } from "../core/photo-limits";
 import { preconditionOf } from "../core/marketplace/shared";
 import { MAX_DISPUTE_PHOTOS } from "../core/dispute";
+import {
+  MAX_CLAIM_DESCRIPTION_LENGTH,
+  MAX_REPAIR_PHOTOS,
+} from "../core/warranty-claim";
 import { MAX_PHOTO_BYTES } from "../worker/evidence-form";
 import {
   InMemoryTranslationCache,
@@ -118,13 +122,17 @@ beforeEach(() => {
 /** loader 返回值里 Timeline 的形状（state 用宽串，断言写起来短）。 */
 type TimelineData = Array<{ label: string; state: string; time?: string }>;
 
-/** #1569 loader 下发的返修区块里一条 Claim 的形状（状态用宽串）。 */
+/** #1569 loader 下发的返修区块里一条 Claim 的形状（状态用宽串）。
+ *  repairPhotos / repairNote 是提交返修后的凭证（#2925）。 */
 type WarrantyClaimView = {
   id: string;
   status: string;
   raisedAt: string;
   description: { text: string; lang: string };
   translated?: string;
+  repairPhotos: Array<{ src: string }>;
+  repairNote?: { text: string; lang: string };
+  translatedRepairNote?: string;
 };
 
 async function loadAssignment() {
@@ -9221,6 +9229,34 @@ function claimResponseForm(intent: ClaimIntent, claimId?: string): FormData {
   return fd;
 }
 
+/**
+ * 提交返修的表单（#2925）：intent + claimId + N 张照片 + 说明。照片缺省
+ * 2 张——不是 1 张，一张也能蒙混「只读第一个文件」的实现；说明缺省一句
+ * 英文，传 null 时不带字段（选填路径）。说明文字走 detectContentLang，
+ * 英文句子落库是 en。
+ */
+function repairPhotoForm(
+  claimId: string,
+  photoCount = 2,
+  note: string | null = "Replaced the leaking tap",
+): FormData {
+  const fd = new FormData();
+  fd.set("intent", "submitWarrantyRepair");
+  fd.set("claimId", claimId);
+  for (let i = 0; i < photoCount; i++) {
+    fd.append(
+      "repairPhotos",
+      new File([new Uint8Array([i + 1, 2, 3])], `repair-${i}.jpg`, {
+        type: "image/jpeg",
+      }),
+    );
+  }
+  if (note !== null) {
+    fd.set("repairNote", note);
+  }
+  return fd;
+}
+
 /** 已验收的单（质保 7 天，时钟 2027-01-10T08:00Z）上由 requester-1 发起
  *  一张 Claim（status open）。 */
 async function seedOpenClaim(
@@ -9317,6 +9353,8 @@ describe("返修区块 loader：下发本单的 Warranty Claim（#1569）", () =
         // raise 发生在 FakeClock 的 2027-01-10T08:00Z（NZ 本地 10 Jan 21:00）。
         raisedAt: "10 Jan 2027, 9:00 pm",
         description: { text: "The shelf is loose.", lang: "en" },
+        // 没提交过返修：照片空列表、没有说明（#2925）。
+        repairPhotos: [],
       },
     ]);
     // 每次请求只查一次。
@@ -9812,7 +9850,7 @@ async function expectClaimNotSubmitted(
 }
 
 describe("返修区块 action：提交返修（#1582）", () => {
-  it("原 Worker 对 accepted 的 Claim 提交返修：302 回详情页，状态变 repairSubmitted，repairSubmittedAt 落库，接受时刻不变", async () => {
+  it("原 Worker 对 accepted 的 Claim 提交返修（2 张照片 + 说明）：302 回详情页，状态变 repairSubmitted，照片与说明落库，接受时刻不变", async () => {
     const { action, commitLogin, marketplace } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const { assignment, claim } = await seedAcceptedClaim(marketplace);
@@ -9824,7 +9862,7 @@ describe("返修区块 action：提交返修（#1582）", () => {
     const result = await action(
       assignmentActionArgs(
         assignment.id,
-        claimResponseForm("submitWarrantyRepair", claim.id),
+        repairPhotoForm(claim.id),
         { Cookie: cookie },
       ),
     );
@@ -9837,11 +9875,205 @@ describe("返修区块 action：提交返修（#1582）", () => {
     const claims = await claimsOf(assignment.id);
     expect(claims).toHaveLength(1);
     expect(claims[0]!.status).toBe("repairSubmitted");
+    // 凭证落库（#2925）：两张照片的 ref 与说明原文，说明语言按内容识别
+    //（英文句子 → en，不跟界面语言走）。
+    expect(claims[0]!.repairPhotoRefs).toHaveLength(2);
+    expect(claims[0]!.repairNote).toEqual({
+      text: "Replaced the leaking tap",
+      lang: "en",
+    });
     expect(claims[0]!.repairSubmittedAt).toEqual(
       workerRouteState.clock!.now(),
     );
     // 接受时刻不被提交改写。
     expect(claims[0]!.respondedAt).toEqual(acceptedAt);
+  });
+
+  it("只提交不带说明（说明选填）：302，repairNote 不落库，照片照常落库", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment, claim } = await seedAcceptedClaim(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(
+      assignmentActionArgs(
+        assignment.id,
+        repairPhotoForm(claim.id, 2, null),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    expect((result as Response).status).toBe(302);
+    const stored = (await claimsOf(assignment.id))[0]!;
+    expect(stored.status).toBe("repairSubmitted");
+    expect(stored.repairPhotoRefs).toHaveLength(2);
+    expect(stored.repairNote).toBeUndefined();
+  });
+
+  it("说明只有空白：302，按没填处理（repairNote 不落库），状态照常推进", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment, claim } = await seedAcceptedClaim(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(
+      assignmentActionArgs(
+        assignment.id,
+        repairPhotoForm(claim.id, 2, "   "),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    expect((result as Response).status).toBe(302);
+    const stored = (await claimsOf(assignment.id))[0]!;
+    expect(stored.status).toBe("repairSubmitted");
+    expect(stored.repairNote).toBeUndefined();
+  });
+
+  it("说明是中文：落库原文，语言按内容识别为 zh-CN（不跟界面语言走）", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment, claim } = await seedAcceptedClaim(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    await action(
+      assignmentActionArgs(
+        assignment.id,
+        repairPhotoForm(claim.id, 1, "已更换漏水接头"),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect((await claimsOf(assignment.id))[0]!.repairNote).toEqual({
+      text: "已更换漏水接头",
+      lang: "zh-CN",
+    });
+  });
+
+  // 400 的两组（#2925）：照片 0 张（必填）与超过 5 张；Claim 仍是
+  // accepted、一张照片都没上传（先校验再写库）。
+  it("照片 0 张：400 repairPhoto required，Claim 仍 accepted、repairPhotoRefs 为空", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment, claim } = await seedAcceptedClaim(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await action(
+      assignmentActionArgs(
+        assignment.id,
+        repairPhotoForm(claim.id, 0),
+        { Cookie: cookie },
+      ),
+    )) as { data: { fieldErrors: Record<string, string> }; init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.fieldErrors.repairPhoto).toBe("required");
+    expect(result.data.fieldErrors.repairNote).toBeUndefined();
+    const stored = (await claimsOf(assignment.id))[0]!;
+    expect(stored.status).toBe("accepted");
+    expect(stored.repairPhotoRefs).toEqual([]);
+    expect(stored.repairNote).toBeUndefined();
+  });
+
+  it(`照片 ${MAX_REPAIR_PHOTOS + 1} 张：400 repairPhoto tooMany，Claim 仍 accepted、repairPhotoRefs 为空`, async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment, claim } = await seedAcceptedClaim(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await action(
+      assignmentActionArgs(
+        assignment.id,
+        repairPhotoForm(claim.id, MAX_REPAIR_PHOTOS + 1),
+        { Cookie: cookie },
+      ),
+    )) as { data: { fieldErrors: Record<string, string> }; init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.fieldErrors.repairPhoto).toBe("tooMany");
+    const stored = (await claimsOf(assignment.id))[0]!;
+    expect(stored.status).toBe("accepted");
+    expect(stored.repairPhotoRefs).toEqual([]);
+  });
+
+  it("repairPhotos 条目是字符串（篡改的请求体）：400 repairPhoto invalid，Claim 仍 accepted", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment, claim } = await seedAcceptedClaim(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const fd = repairPhotoForm(claim.id, 0);
+    fd.append("repairPhotos", "not-a-file");
+
+    const result = (await action(
+      assignmentActionArgs(assignment.id, fd, { Cookie: cookie }),
+    )) as { data: { fieldErrors: Record<string, string> }; init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.fieldErrors.repairPhoto).toBe("invalid");
+    expect((await claimsOf(assignment.id))[0]!.status).toBe("accepted");
+  });
+
+  it("说明含 TAB：400 repairNote invalidCharacters，Claim 仍 accepted、照片没上传", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment, claim } = await seedAcceptedClaim(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await action(
+      assignmentActionArgs(
+        assignment.id,
+        repairPhotoForm(claim.id, 2, "Replaced\tthe tap"),
+        { Cookie: cookie },
+      ),
+    )) as { data: { fieldErrors: Record<string, string> }; init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.fieldErrors.repairNote).toBe("invalidCharacters");
+    expect(result.data.fieldErrors.repairPhoto).toBeUndefined();
+    const stored = (await claimsOf(assignment.id))[0]!;
+    expect(stored.status).toBe("accepted");
+    expect(stored.repairPhotoRefs).toEqual([]);
+  });
+
+  it("说明超过 500 字符：400 repairNote tooLong，Claim 仍 accepted", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment, claim } = await seedAcceptedClaim(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await action(
+      assignmentActionArgs(
+        assignment.id,
+        repairPhotoForm(claim.id, 2, "a".repeat(MAX_CLAIM_DESCRIPTION_LENGTH + 1)),
+        { Cookie: cookie },
+      ),
+    )) as { data: { fieldErrors: Record<string, string> }; init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.fieldErrors.repairNote).toBe("tooLong");
+    expect((await claimsOf(assignment.id))[0]!.status).toBe("accepted");
+  });
+
+  it("说明与照片都不合法：两个键同时报，Claim 仍 accepted", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment, claim } = await seedAcceptedClaim(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await action(
+      assignmentActionArgs(
+        assignment.id,
+        repairPhotoForm(claim.id, 0, "Replaced\tthe tap"),
+        { Cookie: cookie },
+      ),
+    )) as { data: { fieldErrors: Record<string, string> }; init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.fieldErrors.repairPhoto).toBe("required");
+    expect(result.data.fieldErrors.repairNote).toBe("invalidCharacters");
+    expect((await claimsOf(assignment.id))[0]!.status).toBe("accepted");
   });
 
   it("跨站 POST（外站 Origin）：403（页面与 .data），Claim 不变", async () => {
@@ -10047,7 +10279,7 @@ describe("返修区块 action：提交返修（#1582）", () => {
     const result = (await action(
       assignmentActionArgs(
         assignment.id,
-        claimResponseForm("submitWarrantyRepair", claim.id),
+        repairPhotoForm(claim.id),
         { Cookie: cookie },
       ),
     )) as { data: unknown; init: ResponseInit };
@@ -10074,7 +10306,9 @@ describe("返修区块 action：提交返修（#1582）", () => {
     await action(
       assignmentActionArgs(
         assignment.id,
-        claimResponseForm(first, claim.id),
+        first === "submitWarrantyRepair"
+          ? repairPhotoForm(claim.id)
+          : claimResponseForm(first, claim.id),
         { Cookie: cookie },
       ),
     );
@@ -10085,7 +10319,7 @@ describe("返修区块 action：提交返修（#1582）", () => {
     const result = (await action(
       assignmentActionArgs(
         assignment.id,
-        claimResponseForm("submitWarrantyRepair", claim.id),
+        repairPhotoForm(claim.id),
         { Cookie: cookie },
       ),
     )) as { data: unknown; init: ResponseInit };
@@ -10099,6 +10333,9 @@ describe("返修区块 action：提交返修（#1582）", () => {
     expect(afterSecond.status).toBe(afterFirst.status);
     expect(afterSecond.respondedAt).toEqual(afterFirst.respondedAt);
     expect(afterSecond.repairSubmittedAt).toEqual(afterFirst.repairSubmittedAt);
+    // 已落库的凭证不被重复提交改写。
+    expect(afterSecond.repairPhotoRefs).toEqual(afterFirst.repairPhotoRefs);
+    expect(afterSecond.repairNote).toEqual(afterFirst.repairNote);
   });
 
   it("查库次数：一次 action 只调一次 listByAssignment（核对归属之后才交给 Core）", async () => {
@@ -10111,7 +10348,7 @@ describe("返修区块 action：提交返修（#1582）", () => {
     await action(
       assignmentActionArgs(
         assignment.id,
-        claimResponseForm("submitWarrantyRepair", claim.id),
+        repairPhotoForm(claim.id),
         { Cookie: cookie },
       ),
     );
@@ -10127,6 +10364,8 @@ const OPEN_CLAIM_VIEW: WarrantyClaimView = {
   status: "open",
   raisedAt: "10 Jan 2027, 9:00 pm",
   description: { text: "The shelf is loose.", lang: "en" },
+  // 没提交过返修：照片空列表、没有说明（loader 对 open 的 Claim 就这么下发）。
+  repairPhotos: [],
 };
 
 const ZH_OPEN_CLAIM_VIEW: WarrantyClaimView = {
@@ -10134,6 +10373,7 @@ const ZH_OPEN_CLAIM_VIEW: WarrantyClaimView = {
   status: "open",
   raisedAt: "2027年1月10日 21:00",
   description: { text: "层板松了。", lang: "zh-CN" },
+  repairPhotos: [],
 };
 
 /** 返修区块的标记：从区块标题起到下一张卡片（或页面末尾）为止。标题
@@ -10259,7 +10499,7 @@ describe("/worker/assignments/:assignmentId 页面：返修区块（#1569）", (
     expect(buttonTagsByName(block, "Accept repair")).toHaveLength(1);
   });
 
-  it("accepted（返修中）：状态「Repair in progress」，两个回应按钮消失，换成恰好一个「Submit repair」", async () => {
+  it("accepted（返修中）：状态「Repair in progress」，两个回应按钮消失，换成照片（必填）+ 说明（选填）的返修表单", async () => {
     const { Page } = await loadAssignment();
 
     const html = renderPage(Page, {
@@ -10272,15 +10512,28 @@ describe("/worker/assignments/:assignmentId 页面：返修区块（#1569）", (
     expect(elementCount(block, "span", "Repair in progress")).toBe(1);
     expectNoResponseControls(html, "Warranty Claim");
     expect(block).toContain("The shelf is loose.");
-    // 提交返修（#1582）：区块里只有这一个 POST 表单，带隐藏的 intent 与
-    // 这张 Claim 的 id，按钮在表单里。
+    // 提交返修（#2925）：区块里只有这一个表单，multipart（带文件），
+    // 带隐藏的 intent 与这张 Claim 的 id；不再有单独的「Submit repair」
+    // 按钮——按钮在表单里。
     const forms = claimForms(block, "submitWarrantyRepair");
     expect(forms).toHaveLength(1);
     expect(formTags(block)).toHaveLength(1);
     expect(formTags(forms[0]!)[0]).toContain('method="post"');
+    // Form 的 encType 在静态标记里保持 JSX 属性名的大小写。
+    expect(formTags(forms[0]!)[0]).toContain('encType="multipart/form-data"');
     expect(forms[0]).toContain('type="hidden"');
     expect(forms[0]).toContain('name="claimId"');
     expect(forms[0]).toContain('value="claim-1"');
+    // 照片字段（必填、可多选的文件控件）与说明字段（textarea）各一个。
+    const photoInputs = forms[0]!.match(/<input[^>]*name="repairPhotos"[^>]*>/g);
+    expect(photoInputs).toHaveLength(1);
+    expect(photoInputs![0]).toContain("required");
+    expect(photoInputs![0]).toContain("multiple");
+    const noteFields = forms[0]!.match(/<textarea[^>]*name="repairNote"/g);
+    expect(noteFields).toHaveLength(1);
+    expect(noteFields![0]).not.toContain("required");
+    expect(elementCount(block, "label", "Repair photos")).toBe(1);
+    expect(elementCount(block, "label", "Repair note")).toBe(1);
     expect(buttonTagsByName(forms[0]!, "Submit repair")).toHaveLength(1);
     expect(buttonTagsByName(block, "Submit repair")).toHaveLength(1);
     // 没撞 409 时不显示两种冲突提示。
@@ -10330,7 +10583,7 @@ describe("/worker/assignments/:assignmentId 页面：返修区块（#1569）", (
     expect(block).not.toContain("Accept repair");
   });
 
-  it("zh-CN 的 accepted：状态「返修中」，没有回应按钮，恰好一个「提交返修」", async () => {
+  it("zh-CN 的 accepted：状态「返修中」，没有回应按钮，换成照片（必填）+ 说明（选填）的返修表单", async () => {
     const { Page } = await loadAssignment();
 
     const html = renderPage(Page, {
@@ -10345,9 +10598,47 @@ describe("/worker/assignments/:assignmentId 页面：返修区块（#1569）", (
     const forms = claimForms(block, "submitWarrantyRepair");
     expect(forms).toHaveLength(1);
     expect(forms[0]).toContain('value="claim-1"');
+    expect(forms[0]!.match(/<input[^>]*name="repairPhotos"[^>]*>/g)).toHaveLength(1);
+    expect(forms[0]!.match(/<input[^>]*name="repairPhotos"[^>]*>/g)![0]).toContain(
+      "required",
+    );
+    expect(forms[0]!.match(/<textarea[^>]*name="repairNote"/g)).toHaveLength(1);
+    expect(elementCount(block, "label", "返修照片")).toBe(1);
+    expect(elementCount(block, "label", "返修说明")).toBe(1);
     expect(buttonTagsByName(forms[0]!, "提交返修")).toHaveLength(1);
     expect(buttonTagsByName(block, "提交返修")).toHaveLength(1);
     expect(buttonTagsByName(block, "Submit repair")).toHaveLength(0);
+  });
+
+  it("zh-CN 的 repairSubmitted：卡片列出自己交的返修照片与说明，没有再交一次的表单", async () => {
+    const { Page } = await loadAssignment();
+
+    const html = renderPage(Page, {
+      status: "accepted",
+      lang: "zh-CN",
+      warrantyClaims: [
+        {
+          ...ZH_OPEN_CLAIM_VIEW,
+          status: "repairSubmitted",
+          repairPhotos: [{ src: "/photos/ref-a" }, { src: "/photos/ref-b" }],
+          repairNote: { text: "已更换漏水接头", lang: "zh-CN" },
+        },
+      ],
+    });
+    const block = warrantyBlock(html, "返修");
+
+    // 照片按 <img> 断言：恰好 2 张，src 都以 /photos/ 开头，alt 都是
+    // 「返修照片」。
+    const imgs = [...block.matchAll(/<img\b[^>]*>/g)].map((m) => m[0]);
+    expect(imgs).toHaveLength(2);
+    for (const img of imgs) {
+      expect(img).toMatch(/src="\/photos\//);
+      expect(img).toContain('alt="返修照片"');
+    }
+    expect(elementCount(block, "h4", "已提交的返修照片")).toBe(1);
+    expect(elementCount(block, "h4", "返修说明")).toBe(1);
+    expect(elementCount(block, "p", "已更换漏水接头")).toBe(1);
+    expectNoSubmitControl(html, "返修");
   });
 
   it("zh-CN 的 refused：状态「已拒绝返修」，没有按钮", async () => {

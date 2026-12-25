@@ -342,6 +342,29 @@ export default {
     "This Warranty Claim has already been answered. Refresh the page to see its latest status.",
   "worker.assignment.warranty.submitConflict":
     "This Warranty Claim can't be submitted right now. Refresh the page to see its latest status.",
+  // 返修表单（#2925）：accepted 的 Claim 上提交照片（必填）和说明
+  //（选填）；photoAlt 与提交后的两个小标题共用 repair.* 前缀。
+  "worker.assignment.warranty.repair.photoLabel": "Repair photos",
+  "worker.assignment.warranty.repair.noteLabel": "Repair note",
+  "worker.assignment.warranty.repair.noteHint":
+    "Optional. A short description of what you fixed helps the requester review.",
+  "worker.assignment.warranty.repair.photoAlt": "Repair photo",
+  "worker.assignment.warranty.repair.photoTitle": "Submitted repair photos",
+  "worker.assignment.warranty.repair.noteTitle": "Repair note",
+  // 张数上限写 5（MAX_REPAIR_PHOTOS）：通用的 worker.assignment.error.photo
+  // .tooMany 写的是 10 张（完工凭证的档），不能复用。
+  "worker.assignment.warranty.repair.error.photo.required":
+    "Please choose at least one repair photo.",
+  "worker.assignment.warranty.repair.error.photo.invalid":
+    "The photo field is invalid.",
+  "worker.assignment.warranty.repair.error.photo.tooMany": "At most 5 photos.",
+  "worker.assignment.warranty.repair.error.photo.tooLarge":
+    "Each photo must be 10 MB or smaller.",
+  // 说明与打回理由同一套规则（≤500 字符，MAX_CLAIM_DESCRIPTION_LENGTH）。
+  "worker.assignment.warranty.repair.error.note.invalidCharacters":
+    "The note contains characters that cannot be saved.",
+  "worker.assignment.warranty.repair.error.note.tooLong":
+    "The note must be 500 characters or fewer.",
   // Assignment 详情的地址卡片（#577）：Acceptance 之前是完整地址
   "worker.assignment.address": "Address",
   // 送货类 Assignment（#690）：Check-in 就是取货（GLOSSARY「Check-in」），

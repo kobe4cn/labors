@@ -303,6 +303,24 @@ const zhCN: Record<keyof typeof enWorker, string> = {
     "这张返修申请已经回应过了，刷新页面查看最新状态。",
   "worker.assignment.warranty.submitConflict":
     "这张返修申请现在不能提交，刷新页面查看最新状态。",
+  // 返修表单（#2925）：返修中的那张上提交照片（必填）和说明（选填）；
+  // photoAlt 与提交后的两个小标题共用 repair.* 前缀。
+  "worker.assignment.warranty.repair.photoLabel": "返修照片",
+  "worker.assignment.warranty.repair.noteLabel": "返修说明",
+  "worker.assignment.warranty.repair.noteHint":
+    "选填。简单说明修了什么，方便对方确认。",
+  "worker.assignment.warranty.repair.photoAlt": "返修照片",
+  "worker.assignment.warranty.repair.photoTitle": "已提交的返修照片",
+  "worker.assignment.warranty.repair.noteTitle": "返修说明",
+  // 张数上限写 5（MAX_REPAIR_PHOTOS）：通用的 worker.assignment.error.photo
+  // .tooMany 写的是 10 张（完工凭证的档），不能复用。
+  "worker.assignment.warranty.repair.error.photo.required": "请至少选择一张返修照片。",
+  "worker.assignment.warranty.repair.error.photo.invalid": "照片字段无效。",
+  "worker.assignment.warranty.repair.error.photo.tooMany": "最多 5 张照片。",
+  "worker.assignment.warranty.repair.error.photo.tooLarge": "每张照片不超过 10 MB。",
+  // 说明与打回理由同一套规则（≤500 字符，MAX_CLAIM_DESCRIPTION_LENGTH）。
+  "worker.assignment.warranty.repair.error.note.invalidCharacters": "说明里有无法保存的字符。",
+  "worker.assignment.warranty.repair.error.note.tooLong": "说明最多 500 字。",
   // Assignment 详情的地址卡片（#577）：Acceptance 之前是完整地址
   "worker.assignment.address": "地址",
   // 送货类 Assignment（#690）：Check-in 就是取货；提货单号按 GLOSSARY
