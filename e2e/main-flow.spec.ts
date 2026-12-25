@@ -9685,6 +9685,162 @@ test.describe.serial("主链路", () => {
     await expect(card).toHaveCount(0);
   });
 
+  // #2808（UAT4 X4，票面 Browser check）：Job 要求 Van 而 Worker 只缺
+  // Van——抢单列表照旧没有这张单，直链打开详情不再 404，改显示「Equipment
+  // required」说明卡：列出 Van、有去 /worker/me 的按钮，不露出 Job 的
+  // 标题、价格，也没有 Grab 按钮；页面与 .data 都 200，.data 只有 kind /
+  // lang / missingEquipment；POST Grab 照旧 404。iPhone 15、Pixel 8 两种
+  // 视口下说明卡都完整可见。点按钮进资料页勾上 Van 保存，回到同一链接
+  // 看到完整详情和可点的 Grab 按钮。不在 Service Area（常驻 Christchurch）
+  // 且同样缺 Van 的 Worker 打开同一链接仍是 404（页面与 .data）。现建
+  // Requester 与两个 Worker（号段 +64210002808x），自带登录，不弄脏共享
+  // 账号。夹具发布不带 requiredEquipment，发完直接改库补上 ["van"]。
+  test("只缺 Equipment 的 Worker 直链打开 Job 看到说明卡，补上后看到详情可抢；不在 Service Area 仍 404（#2808）", async ({
+    browser,
+  }) => {
+    const requester = await repo.createUser({
+      phone: "+642100028080",
+      role: "requester",
+    });
+    const noVanWorker = await repo.createUser({
+      phone: "+642100028081",
+      role: "worker",
+    });
+    const farWorker = await repo.createUser({
+      phone: "+642100028082",
+      role: "worker",
+    });
+    const allCategories = PRESET_CATEGORIES.map((category) => category.id);
+    await repo.saveWorkerProfile({
+      userId: noVanWorker.id,
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      categoryIds: allCategories,
+      equipment: EQUIPMENT_IDS.filter((id) => id !== "van"),
+    });
+    await repo.saveWorkerProfile({
+      userId: farWorker.id,
+      homeSuburb: "Riccarton",
+      homeCity: "Christchurch",
+      radiusKm: 50,
+      categoryIds: allCategories,
+      equipment: ["car"],
+    });
+    const title = "E2E van required job";
+    const job = await publishE2eJob(requester.id, title, "delivery");
+    const updated = await pool.query(
+      `update jobs set required_equipment = '["van"]'::jsonb where id = $1`,
+      [job.id],
+    );
+    expect(updated.rowCount).toBe(1);
+    const detailPath = `/worker/jobs/${job.id}`;
+
+    /** 同源 fetch 页面、.data 与 POST Grab 的状态码（POST 带同源 Origin）。 */
+    const statusesOf = (page: Page) =>
+      page.evaluate(async (path) => {
+        const pageRes = await fetch(path);
+        const dataRes = await fetch(`${path}.data`);
+        const grabRes = await fetch(path, {
+          method: "POST",
+          body: new FormData(),
+        });
+        return {
+          page: pageRes.status,
+          data: dataRes.status,
+          dataBody: await dataRes.text(),
+          grab: grabRes.status,
+        };
+      }, detailPath);
+
+    const noVanContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+      viewport: { width: 393, height: 852 },
+    });
+    const farContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const page = await noVanContext.newPage();
+
+      // 1. 抢单列表没有这张单（先确认列表页本身渲染成功）。
+      await login(page, "+642100028081", "/worker/jobs");
+      await expect(page).toHaveTitle("Jobs · Worko");
+      await expect(page.locator(`a[href="${detailPath}"]`)).toHaveCount(0);
+
+      // 2. 直链打开：200，说明卡唯一，列出 Van，按钮链到 /worker/me；
+      //    没有 Job 标题、价格，没有 Grab 按钮。
+      const response = await page.goto(detailPath);
+      expect(response?.status()).toBe(200);
+      const card = page.getByRole("alert").filter({
+        hasText: "Equipment required",
+      });
+      await expect(card).toHaveCount(1);
+      await expect(card).toContainText(
+        "This job needs the following equipment. Add it to your profile to see and grab the job:",
+      );
+      await expect(card.getByRole("listitem")).toHaveText(["Van"]);
+      const addLink = card.getByRole("link", { name: "Add equipment" });
+      await expect(addLink).toHaveAttribute("href", "/worker/me");
+      await expect(page.getByText(title)).toHaveCount(0);
+      await expect(page.getByText("NZ$")).toHaveCount(0);
+      await expect(
+        page.getByRole("button", { name: "Grab this job" }),
+      ).toHaveCount(0);
+      // 两种手机视口下说明卡与按钮都完整落在视口里。
+      for (const viewport of [
+        { width: 393, height: 852 },
+        { width: 412, height: 915 },
+      ]) {
+        await page.setViewportSize(viewport);
+        await expect(card).toBeInViewport({ ratio: 1 });
+        await expect(addLink).toBeInViewport({ ratio: 1 });
+      }
+      const missingStatuses = await statusesOf(page);
+      expect(missingStatuses.page).toBe(200);
+      expect(missingStatuses.data).toBe(200);
+      expect(missingStatuses.dataBody).toContain("equipmentMissing");
+      expect(missingStatuses.dataBody).not.toContain(title);
+      expect(missingStatuses.dataBody).not.toContain("Mount Wellington");
+      expect(missingStatuses.grab).toBe(404);
+
+      // 3. 点按钮进资料页，勾上 Van 保存。
+      await addLink.click();
+      await expect(page).toHaveURL(/\/worker\/me$/);
+      await page.getByRole("checkbox", { name: "Van", exact: true }).check();
+      await page
+        .getByRole("form", { name: "Service area", exact: true })
+        .getByRole("button", { name: "Save", exact: true })
+        .click();
+      await expect(page.getByText("Saved.", { exact: true })).toBeVisible();
+
+      // 4. 回到同一链接：完整详情（标题、价格）和可点的 Grab 按钮，没有说明卡。
+      await page.goto(detailPath);
+      await expect(page.getByText(title, { exact: true })).toBeVisible();
+      await expect(page.getByText("NZ$120.00")).toBeVisible();
+      await expect(
+        page.getByRole("button", { name: "Grab this job" }),
+      ).toBeEnabled();
+      await expect(
+        page.getByRole("alert").filter({ hasText: "Equipment required" }),
+      ).toHaveCount(0);
+
+      // 5. 不在 Service Area 且缺 Van 的 Worker：页面与 .data 仍 404。
+      const farPage = await farContext.newPage();
+      await login(farPage, "+642100028082", "/worker/jobs");
+      const farResponse = await farPage.goto(detailPath);
+      expect(farResponse?.status()).toBe(404);
+      await expect(farPage.getByText("Equipment required")).toHaveCount(0);
+      const farStatuses = await statusesOf(farPage);
+      expect(farStatuses.page).toBe(404);
+      expect(farStatuses.data).toBe(404);
+      expect(farStatuses.grab).toBe(404);
+    } finally {
+      await noVanContext.close();
+      await farContext.close();
+    }
+  });
+
   test("requester-1 打开 /worker/jobs：403 错误页", async () => {
     const page = requesterPage!;
     const response = await page.goto("/worker/jobs");
