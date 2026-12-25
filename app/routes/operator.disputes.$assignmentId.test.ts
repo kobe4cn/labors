@@ -1379,6 +1379,8 @@ describe("/operator/disputes/:assignmentId 说明与聊天译文（#810）", () 
     );
 
     expect(data.dispute?.statement).toBe("Carpet was still wet.");
+    // 记录里的说明：source = record（#2805），页面不出 Requester 标注。
+    expect(data.dispute?.source).toBe("record");
     expect(data.dispute?.translatedStatement).toBe(
       "[zh-CN] Carpet was still wet.",
     );
@@ -1392,6 +1394,33 @@ describe("/operator/disputes/:assignmentId 说明与聊天译文（#810）", () 
     ]);
     // 每条内容各调一次（说明 1 + 聊天 2），只随本单内容数增长。
     expect(translator.calls).toHaveLength(3);
+  });
+
+  // #2805（UAT R4 G5）：两次打回发起、没有 Dispute 记录的单——loader
+  // 下发 source = requesterRejection，说明与译文来自最后一条打回的原因
+  //（seedDisputedAssignment 的两条打回原因不同，断言取的是第二条）。
+  it("两次打回、没有 Dispute 记录：dispute.source = requesterRejection，译文来自打回原因", async () => {
+    const translator = new RecordingTranslator();
+    mockTranslation.translator = translator;
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    await createOperator("operator-2", "+64210000005", "general");
+    await state.repo!.updateUserLang("operator-2", "zh-CN");
+    const cookie = await loginExisting("operator-2");
+
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: cookie }),
+    );
+
+    expect(data.dispute?.source).toBe("requesterRejection");
+    expect(data.dispute?.statement).toBe("Still not right after the redo.");
+    expect(data.dispute?.translatedStatement).toBe(
+      "[zh-CN] Still not right after the redo.",
+    );
+    expect(data.dispute?.photos).toEqual([{ src: "/photos/reject-2" }]);
+    // 本页要翻译的用户内容只有这段回落的原因（本单没有聊天），照常按
+    // 阅读者语言调了一次。
+    expect(translator.calls).toHaveLength(1);
   });
 
   it("Translator 抛错：loader 照常返回，说明与聊天只带原文（translated 全部缺省）", async () => {

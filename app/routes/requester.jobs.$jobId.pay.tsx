@@ -411,8 +411,10 @@ export default function RequesterJobPayPage() {
         <Card>
           {data.kind === "topUp" ? (
             // 补付分支（#2123，ADR 0004）：差额与 Service Fee 差额分两行，
-            // 不与首次付款的三行（含合计）混排；行样式与 PriceBreakdown
-            // 的 Row、详情页的金额行一致（Money 展示，不重算费率）。
+            // 不与首次付款的三行混排；行样式与 PriceBreakdown 的 Row、详情
+            // 页的金额行一致（Money 展示，不重算费率）。合计行（#2812）
+            // 样式照 PriceBreakdown 的合计行，金额是两个分项之和，与这笔
+            // 补付 PaymentIntent 的金额（topUp.amount + topUp.fee）同源。
             <div className="text-sm">
               <div className="flex items-baseline justify-between gap-4 py-1.5">
                 <span className="text-muted-foreground">
@@ -425,6 +427,13 @@ export default function RequesterJobPayPage() {
                   {t(lang, "requester.pay.topUp.serviceFeeLabel")}
                 </span>
                 <Money cents={data.topUpFeeCents} lang={lang} />
+              </div>
+              <div className="mt-1.5 flex items-baseline justify-between gap-4 border-t-2 border-foreground pt-1.5 font-semibold">
+                <span>{t(lang, "common.price.total")}</span>
+                <Money
+                  cents={data.topUpAmountCents + data.topUpFeeCents}
+                  lang={lang}
+                />
               </div>
             </div>
           ) : (

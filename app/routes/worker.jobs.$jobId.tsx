@@ -117,6 +117,18 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 的 getJob 不带这个选项——抢单资格与 409 判断不受浏览口径影响。
   const job = await commands.getJob(params.jobId, { openJobBrowsing: true });
   if (job === undefined) {
+    // #2808（UAT4 X4）：只因为缺 Equipment 才不可见时，不再 404，改
+    // 显示说明卡——这条例外只下发缺的 Equipment id（ADR 0009 的唯一
+    // 例外），不带 Job 的标题、描述、价格、地址；其他不可见原因（被
+    // Block、不在 Service Area、Category 不符、Favorite 专属期、非
+    // open、待付款）照旧 404，不泄露原因。要在 getJobRequesterRating
+    // 等后续查询之前返回：不可见时它们同样 404，不白查。
+    const missingEquipment = await commands.missingEquipmentForJob(
+      params.jobId,
+    );
+    if (missingEquipment !== undefined) {
+      return { kind: "equipmentMissing" as const, lang, missingEquipment };
+    }
     throw data(null, { status: 404 });
   }
   // Requester 的评分聚合（#593）：无评分时 { average: null, count: 0 }；
@@ -249,6 +261,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 质保天数来自发布时的 Category 快照（#329）：没有快照的旧 Job 下发
   // null（页面显示「无质保」），N = 0 原样下发、同样显示「无质保」。
   return {
+    // kind 区分两个 loader 分支（#2808）：equipmentMissing 说明卡与
+    // detail 完整详情，页面组件开头按它分支。
+    kind: "detail" as const,
     lang,
     title: job.title,
     translatedTitle,
@@ -406,6 +421,33 @@ export function shouldRevalidate({
 }
 
 export default function WorkerJobDetailPage() {
+  const loaderData = useLoaderData<typeof loader>();
+  // #2808：只缺 Equipment 的说明卡分支。loader 已按 kind 区分并在这之前
+  // 返回（不查评分、开放时刻等），这里只渲染缺的 Equipment 与补充入口，
+  // 不读 Job 的任何字段（标题、价格、地址都不在 loader 数据里）。
+  if (loaderData.kind === "equipmentMissing") {
+    return (
+      <Alert
+        tone="warning"
+        title={t(loaderData.lang, "worker.jobDetail.equipmentMissing.title")}
+      >
+        <p>{t(loaderData.lang, "worker.jobDetail.equipmentMissing.body")}</p>
+        <ul className="mt-1 list-disc pl-4">
+          {loaderData.missingEquipment.map((id) => (
+            <li key={id}>{t(loaderData.lang, `common.equipment.${id}`)}</li>
+          ))}
+        </ul>
+        <Button
+          as="link"
+          to="/worker/me"
+          variant="secondary"
+          className="mt-2"
+        >
+          {t(loaderData.lang, "worker.jobDetail.equipmentMissing.link")}
+        </Button>
+      </Alert>
+    );
+  }
   const {
     lang,
     title,
@@ -437,7 +479,7 @@ export default function WorkerJobDetailPage() {
     missing,
     visaExpiresOn,
     requesterFlagged,
-  } = useLoaderData<typeof loader>();
+  } = loaderData;
   // action 的 409 有三种形态，分开读（联合类型用 in 收窄）：taken＝已被
   // 抢走、unavailable（#1415）＝Job 已取消 / 过期，这两种按钮都变禁用
   //（文案不同）；grabRejected（#483）＝页面打开后才出现的拒绝
