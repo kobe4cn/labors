@@ -25,10 +25,7 @@ import { formatDateTime, formatTimeWindow } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
 import { loadOperatorJobDetail } from "../operator/job-detail";
-import type {
-  AssignmentLocationViews,
-  OperatorJobEvent,
-} from "../operator/job-event-timeline";
+import type { OperatorJobEvent } from "../operator/job-event-timeline";
 import type { LocationCheckView } from "../operator/dispute-evidence";
 import { loadUserNames, userDisplayName } from "../operator/user-names";
 import { Card, CardTitle } from "../ui/card";
