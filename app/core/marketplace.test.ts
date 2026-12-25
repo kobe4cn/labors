@@ -7294,6 +7294,129 @@ describe("getReliabilities（#2818 Bonus 候选名单的批量读取）", () => 
   });
 });
 
+describe("reliabilityDetailFor（#2820）", () => {
+  it("放弃 + No-show + 一条撤销的 No-show：assessment 与 getReliability 同口径（撤销的不进 factors），overturnedNoShows 恰好带出撤销的那条", async () => {
+    const store = new InMemoryDisputeStore();
+    const { marketplace, repo } = await setup({ disputes: store });
+    // reliabilityDetailFor 先过 requireBanTarget（照 workerBanHistory），
+    // 得先有 Worker 账号；下面的 grab/abandon 用同一个 id。
+    await repo.createUser({ id: "w1", phone: "+64219600101", role: "worker" });
+    // 先连抢 3 张不重叠窗口的单（抢的时候还没有事件，不会被 Reliability
+    // 拦），再同刻造一次放弃（开工前恰 24 小时 → light）、一次 No-show、
+    // 一次撤销的 No-show：分数 100 − 5 − 40 = 55。
+    const rows: Assignment[] = [];
+    for (const timeWindow of THREE_NON_OVERLAPPING_WINDOWS) {
+      const job = await marketplace.publishJob({
+        ...publishInput("r1"),
+        timeWindow,
+      });
+      rows.push(await marketplace.grab("w1", job.id));
+    }
+    await marketplace.abandon("w1", rows[0]!.id);
+    await seedNoShowRow(marketplace, repo, rows[1]!, NOW);
+    await seedNoShowRow(marketplace, repo, rows[2]!, NOW);
+    await seedNoShowAppeal(store, rows[2]!, "noShowOverturned", NOW);
+
+    const detail = await marketplace.reliabilityDetailFor("w1");
+    const viaGetReliability = await marketplace.getReliability("w1");
+
+    // 同一份事件列表、同一个现算：两个入口的结果完全一致。
+    expect(detail.assessment).toEqual(viaGetReliability);
+    expect(detail.assessment.score).toBe(
+      100 -
+        RELIABILITY_CONFIG.deductions.light -
+        RELIABILITY_CONFIG.deductions.noShow,
+    );
+    expect(detail.assessment.grabBlock).toBe("reliabilityLow");
+    expect(detail.assessment.factors).toEqual([
+      {
+        kind: "abandonment",
+        severity: "light",
+        at: NOW,
+        deduction: RELIABILITY_CONFIG.deductions.light,
+        assignmentId: rows[0]!.id,
+      },
+      {
+        kind: "noShow",
+        at: NOW,
+        deduction: RELIABILITY_CONFIG.deductions.noShow,
+        assignmentId: rows[1]!.id,
+      },
+    ]);
+    // 撤销的那条不进 factors（读取层跳过，#2692 口径），单独从
+    // overturnedNoShows 带出，页面靠它显示「已撤销，已还分」。
+    expect(detail.overturnedNoShows).toEqual([
+      { assignmentId: rows[2]!.id, noShowAt: NOW },
+    ]);
+  });
+
+  it("overturnedNoShows 只带 90 天窗口内的撤销 No-show：91 天前撤销的那条不出现（与 factors 同一窗口）", async () => {
+    const store = new InMemoryDisputeStore();
+    const { marketplace, repo } = await setup({ disputes: store });
+    await repo.createUser({ id: "w1", phone: "+64219600101", role: "worker" });
+    const rows: Assignment[] = [];
+    for (const timeWindow of THREE_NON_OVERLAPPING_WINDOWS.slice(0, 2)) {
+      const job = await marketplace.publishJob({
+        ...publishInput("r1"),
+        timeWindow,
+      });
+      rows.push(await marketplace.grab("w1", job.id));
+    }
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const outside = new Date(
+      NOW.getTime() - (RELIABILITY_CONFIG.lookbackDays + 1) * DAY_MS,
+    );
+    const inside = new Date(NOW.getTime() - 10 * DAY_MS);
+    await seedNoShowRow(marketplace, repo, rows[0]!, outside);
+    await seedNoShowAppeal(store, rows[0]!, "noShowOverturned", NOW);
+    await seedNoShowRow(marketplace, repo, rows[1]!, inside);
+    await seedNoShowAppeal(store, rows[1]!, "noShowOverturned", NOW);
+
+    const detail = await marketplace.reliabilityDetailFor("w1");
+
+    expect(detail.overturnedNoShows).toEqual([
+      { assignmentId: rows[1]!.id, noShowAt: inside },
+    ]);
+    // getReliability 行为不变：撤销的都不进 factors。
+    expect(detail.assessment).toEqual(await marketplace.getReliability("w1"));
+  });
+
+  it("查库次数与 getReliability 相同：都是一次 listAssignments，不随事件条数增长", async () => {
+    const store = new InMemoryDisputeStore();
+    const { marketplace, repo } = await setup({ disputes: store });
+    await repo.createUser({ id: "w1", phone: "+64219600101", role: "worker" });
+    let listCalls = 0;
+    const originalListAssignments = repo.listAssignments.bind(repo);
+    repo.listAssignments = async () => {
+      listCalls += 1;
+      return originalListAssignments();
+    };
+
+    await marketplace.reliabilityDetailFor("w1");
+
+    expect(listCalls).toBe(1);
+  });
+
+  it("目标校验照 workerBanHistory：形状非法 / 不存在 / 不是 Worker 都报 invalid_worker", async () => {
+    const store = new InMemoryDisputeStore();
+    const { marketplace, repo } = await setup({ disputes: store });
+    await repo.createUser({
+      id: "requester-2820",
+      phone: "+64219600102",
+      role: "requester",
+    });
+    await expect(
+      marketplace.reliabilityDetailFor("worker-404"),
+    ).rejects.toMatchObject({ name: "WorkerBanError", code: "invalid_worker" });
+    await expect(
+      marketplace.reliabilityDetailFor("requester-2820"),
+    ).rejects.toMatchObject({ name: "WorkerBanError", code: "invalid_worker" });
+    await expect(
+      marketplace.reliabilityDetailFor("../etc/passwd"),
+    ).rejects.toMatchObject({ name: "WorkerBanError", code: "invalid_worker" });
+  });
+});
+
 describe("grab 按 Reliability 拦截（#898）", () => {
   it("暂停期内 Grab 被拒（suspended）：7 天内同刻放弃 3 次 → 85 分但仍暂停，Job 仍 open、无新 Assignment；推过暂停期后又能抢", async () => {
     const { marketplace, repo, clock } = await setup();

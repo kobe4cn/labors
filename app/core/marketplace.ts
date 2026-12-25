@@ -16,7 +16,11 @@ import {
   type ApproveVariationResult,
 } from "./marketplace/acceptance";
 import { createAdvanceCommands, type AdvanceCommands } from "./marketplace/advance";
-import { createAssignmentCommands, type AssignmentCommands } from "./marketplace/assignments";
+import {
+  createAssignmentCommands,
+  type AssignmentCommands,
+  type ReliabilityDetail,
+} from "./marketplace/assignments";
 import {
   createMarketplaceContext,
   type MarketplaceDeps,
@@ -106,6 +110,8 @@ export type {
   RequesterMarkCommands,
   WorkerBanCommands,
   WorkerBanWriteResult,
+  // #2820 运营 Worker 详情页的 Reliability 明细。
+  ReliabilityDetail,
 };
 
 /** Marketplace Core 的全部命令：各业务模块命令接口的组合（#466）。 */

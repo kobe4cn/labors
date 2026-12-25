@@ -141,6 +141,20 @@ function deductionFor(
 }
 
 /**
+ * at 是否落在 Reliability 统计窗口内（now 往前 lookbackDays 天，不含
+ * 边界那一刻）。reliabilityFor 筛事件与运营页筛已撤销 No-show（#2820）
+ * 共用这一处，窗口口径只有一份。
+ */
+export function withinReliabilityLookback(
+  at: Date,
+  now: Date,
+  config: ReliabilityConfig = RELIABILITY_CONFIG,
+): boolean {
+  const cutoff = now.getTime() - config.lookbackDays * DAY_MS;
+  return at.getTime() > cutoff;
+}
+
+/**
  * 按事件列表算 Worker 截止 now 的 Reliability：只统计 now 前
  * lookbackDays 天之内的事件（过期的扣分自动恢复），分数最低到 0；最近
  * suspension.withinDays 天内 Abandonment 与 No-show 合计达到
@@ -155,8 +169,9 @@ export function reliabilityFor(
   config: ReliabilityConfig = RELIABILITY_CONFIG,
 ): ReliabilityAssessment {
   const nowMs = now.getTime();
-  const cutoff = nowMs - config.lookbackDays * DAY_MS;
-  const recent = events.filter((event) => event.at.getTime() > cutoff);
+  const recent = events.filter((event) =>
+    withinReliabilityLookback(event.at, now, config),
+  );
 
   let score = config.initialScore;
   const factors: ReliabilityFactor[] = [];

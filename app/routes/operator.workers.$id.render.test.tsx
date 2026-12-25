@@ -9,7 +9,9 @@ import { describe, expect, it } from "vitest";
 
 import type { Lang } from "../i18n";
 import type { WorkerIdentityView } from "../operator/worker-identity-section";
+import type { WorkerReliabilityView } from "../operator/worker-reliability-section";
 import {
+  alertTexts,
   headingTagsByName,
   imgSrcsByName,
   linkHrefsByName,
@@ -36,6 +38,7 @@ type LoaderData = {
     expiresLabel: string;
   }>;
   identity: WorkerIdentityView;
+  reliability: WorkerReliabilityView;
 };
 
 /** 身份核验区块（#2649）不是这里的测点：给一份「未提交」的最小视图。 */
@@ -65,8 +68,24 @@ const ROWS: LoaderData["rows"] = [
   },
 ];
 
-function renderPage(input: Omit<LoaderData, "identity">): string {
-  const data: LoaderData = { ...input, identity: NO_IDENTITY };
+/** Reliability 区块（#2820）不是既有测点：给一份「正常、无明细」的最小
+ * 视图；Reliability 用例自己传完整数据。 */
+const NO_RELIABILITY: WorkerReliabilityView = {
+  score: 100,
+  threshold: 60,
+  suspendedUntilDay: null,
+  factors: [],
+};
+
+function renderPage(
+  input: Omit<LoaderData, "identity" | "reliability"> &
+    Partial<Pick<LoaderData, "reliability">>,
+): string {
+  const data: LoaderData = {
+    ...input,
+    identity: NO_IDENTITY,
+    reliability: input.reliability ?? NO_RELIABILITY,
+  };
   const Stub = createRoutesStub([
     {
       id: "routes/operator.workers.$id",
@@ -171,5 +190,94 @@ describe("/operator/workers/:id 详情页：页头标题与 Ban 历史区块（#
     expect(headingTagsByName(html, 1, fallback)).toHaveLength(1);
     // id 只用于路由地址（表单 action 等属性），不作为文本显示出来。
     expect(visibleText(html)).not.toContain("w-1");
+  });
+});
+
+describe("/operator/workers/:id 详情页：Reliability 区块（#2820）", () => {
+  // 手拼 loader 下发的视图（行串已按语言拼好，loader 契约见
+  // operator.workers.$id.test.ts）：分数过低 + 停接单同时成立（两条状态
+  // 都显示，票面决定），明细里有一条已撤销的 No-show。
+  const RELIABILITY: WorkerReliabilityView = {
+    score: 50,
+    threshold: 60,
+    suspendedUntilDay: "2026-12-17",
+    factors: [
+      {
+        kind: "noShow",
+        overturned: true,
+        day: "2026-12-11",
+        points: "__OVERTURNED__",
+      },
+      { kind: "noShow", overturned: false, day: "2026-12-10", points: "−40" },
+      {
+        kind: "abandonment",
+        severity: "light",
+        day: "2026-12-09",
+        points: "−5",
+      },
+    ],
+  };
+
+  it.each([
+    ["en", "Overturned, 40 points refunded", "Can't grab new jobs until"],
+    ["zh-CN", "已撤销，已还 40 分", "停接单至"],
+  ] as const)(
+    "%s：分数与门槛、停接单状态行、撤销行「已撤销已还分」按元素齐全",
+    (lang, overturnedPoints, suspendedPrefix) => {
+      const html = renderPage({
+        lang,
+        workerName: "Reliability Target 2820",
+        avatarSrc: null,
+        rows: ROWS,
+        reliability: {
+          ...RELIABILITY,
+          factors: [
+            { ...RELIABILITY.factors[0]!, points: overturnedPoints },
+            ...RELIABILITY.factors.slice(1),
+          ],
+        },
+      });
+
+      // 区块标题恰好一个（en 与 zh-CN 文案相同，都是 Reliability）。
+      expect(headingTagsByName(html, 2, "Reliability")).toHaveLength(1);
+      const text = visibleText(html);
+      // 分数与门槛大字（loader 契约：数字直出，不进文案模板）。
+      expect(text).toContain("50");
+      expect(text).toContain("60");
+      // 停接单状态行（warning Alert，role="alert"）：文案 + 日期在一条里。
+      const alerts = alertTexts(html);
+      expect(
+        alerts.filter((alert) =>
+          alert.body.startsWith(`${suspendedPrefix} 2026-12-17`),
+        ),
+      ).toHaveLength(1);
+      // 分数过低与停接单同时成立：两条 warning 都在。
+      expect(alerts.length).toBe(2);
+      // 撤销行的分值列是「已撤销，已还分」文案；计数行的分值列还是 −40。
+      expect(text).toContain(overturnedPoints);
+      expect(text).toContain("−40");
+    },
+  );
+
+  it("zh-CN：没有停接单、分数也不低时只显示「正常」，无扣分时表格空态", () => {
+    const html = renderPage({
+      lang: "zh-CN",
+      workerName: "Reliability Target 2820",
+      avatarSrc: null,
+      rows: ROWS,
+      reliability: {
+        score: 100,
+        threshold: 60,
+        suspendedUntilDay: null,
+        factors: [],
+      },
+    });
+
+    // 「正常」是 success Alert（role="status"），alertTexts 只抓 warning
+    //（role="alert"）——没有任何 warning 状态行，且「正常」在页面上。
+    expect(alertTexts(html)).toEqual([]);
+    expect(visibleText(html)).toContain("正常");
+    // 空态文案在表格里。
+    expect(visibleText(html)).toContain("暂无扣分记录。");
   });
 });
