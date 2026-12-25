@@ -263,12 +263,12 @@ describe("/requester/jobs/new action：主路径", () => {
     const job = await state.repo!.getJob(jobId!);
     expect(job?.title).toBe("Garden tidy-up");
     expect(job?.price).toBe(15000);
-    // 发布即收 Service Fee：按所选 Category（plumbing）的费率 5% + $0.30
-    // 算：15000 → 780（#305；ADR 0004 价格透明）。
+    // 发布即收 Service Fee：按所选 Category（plumbing）的费率 10% + $0.30
+    // 算：15000 → 1_530（#305；ADR 0004 价格透明）。
     const fee = (await state.repo!.listLedgerEntries()).find(
       (entry) => entry.to === "FEE",
     );
-    expect(fee?.amount).toBe(780);
+    expect(fee?.amount).toBe(1_530);
     expect(fee?.jobId).toBe(jobId);
   });
 
@@ -535,7 +535,7 @@ describe("/requester/jobs/new action：金额精度、上限与控制字符在�
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
   });
 
-  it("价格恰好等于上限 1000000：302，按 Job 价格 + Service Fee 扣款 105_000_030 分", async () => {
+  it("价格恰好等于上限 1000000：302，按 Job 价格 + Service Fee 扣款 110_000_030 分", async () => {
     const { route, cookie } = await loginRequester();
     const form = validForm();
     form.set("price", "1000000");
@@ -546,9 +546,9 @@ describe("/requester/jobs/new action：金额精度、上限与控制字符在�
 
     expect(response.status).toBe(302);
     const jobId = (response.headers.get("Location") ?? "").split("/").pop();
-    // Service Fee 按预置费率 5% + $0.30：100_000_000 → 5_000_030。
+    // Service Fee 按初始费率 10% + $0.30：100_000_000 → 10_000_030。
     expect(state.gateway!.paymentIntents).toMatchObject([
-      { jobId, amount: 105_000_030 },
+      { jobId, amount: 110_000_030 },
     ]);
   });
 });
@@ -1669,7 +1669,7 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
     const job = await state.repo!.getJob(jobId!);
     expect(job?.price).toBe(15_000);
     expect(state.gateway!.paymentIntents).toMatchObject([
-      { jobId: job!.id, amount: 15_780 },
+      { jobId: job!.id, amount: 16_530 },
     ]);
   });
 });
@@ -3224,7 +3224,7 @@ describe("/requester/jobs/new loader", () => {
     expect(data.categories[0]).toEqual({
       id: "delivery",
       name: "Delivery / pickup",
-      serviceFeeRate: { bps: 500, fixed: 30 },
+      serviceFeeRate: { bps: 1000, fixed: 30 },
     });
 
     // 界面语言是 zh-CN 时名称按字典取中文（getLang：用户无偏好时读 lang cookie）。
@@ -4046,7 +4046,7 @@ describe("/requester/jobs/new 发布名义（#1434）", () => {
         userId: "requester-2",
         role: "member",
       });
-      // 上限 $100：表单价 $150（15000 + Service Fee 780 = 15780 > 10000）。
+      // 上限 $100：表单价 $150（15000 + Service Fee 1_530 = 16_530 > 10000）。
       expect(
         await state.repo!.setOrganizationMemberPaymentLimit(
           org.id,

@@ -48,7 +48,7 @@ function publishInput(requesterId: string): PublishJobInput {
     requesterId,
     title: "Move a fridge",
     description: { text: "Fridge move", lang: "en" },
-    // plumbing 预置费率 5% + $0.30：10000 的 Service Fee = 530
+    // plumbing 预置费率 10% + $0.30：10000 的 Service Fee = 1_030
     price: 10_000,
     categoryId: "plumbing",
     timeWindow: {
@@ -81,7 +81,7 @@ describe("jobExpiryRule（advanceToNow 注入 dueRules）", () => {
       at: START,
       from: "FEE",
       to: "REQUESTER:r1",
-      amount: 530,
+      amount: 1_030,
       jobId: job.id,
       memo: "Refund Service Fee",
     });
@@ -111,11 +111,11 @@ describe("jobExpiryRule（advanceToNow 注入 dueRules）", () => {
       to: "REQUESTER:r1",
       amount: 15_000,
     });
-    // 15000 的 Service Fee = 780，不是发布时 10000 的 530
+    // 15000 的 Service Fee = 1_530，不是发布时 10000 的 1_030
     expect(refund[1]).toMatchObject({
       from: "FEE",
       to: "REQUESTER:r1",
-      amount: 780,
+      amount: 1_530,
     });
     const after = balances(await marketplace.getLedger());
     expect(after.get(`SECURED:${job.id}`)).toBe(0);
@@ -188,7 +188,7 @@ describe("jobExpiryRule（advanceToNow 注入 dueRules）", () => {
     await marketplace.advanceToNow();
 
     expect((await marketplace.getJob(job.id))?.status).toBe("expired");
-    // 发布两笔 + 过期退款恰好两笔（Job 价格 10_000、Service Fee 530）
+    // 发布两笔 + 过期退款恰好两笔（Job 价格 10_000、Service Fee 1_030）
     const entries = await marketplace.getLedger();
     expect(entries).toHaveLength(4);
     expect(entries[2]).toMatchObject({
@@ -203,7 +203,7 @@ describe("jobExpiryRule（advanceToNow 注入 dueRules）", () => {
       at: START,
       from: "FEE",
       to: "REQUESTER:r1",
-      amount: 530,
+      amount: 1_030,
       jobId: job.id,
       memo: "Refund Service Fee",
     });
@@ -382,7 +382,7 @@ describe("jobExpiryRule：重新放出的 Job（#2556）", () => {
       at: EXTENDED_END,
       from: "FEE",
       to: "REQUESTER:r1",
-      amount: 530,
+      amount: 1_030,
       jobId: job.id,
       memo: "Refund Service Fee",
     });
@@ -391,7 +391,7 @@ describe("jobExpiryRule：重新放出的 Job（#2556）", () => {
     expect(write.mock.calls[0]?.[0]).toMatchObject({ id: job.id, status: "expired" });
     expect(write.mock.calls[0]?.[2]).toMatchObject([
       { from: `SECURED:${job.id}`, to: "REQUESTER:r1", amount: 10_000 },
-      { from: "FEE", to: "REQUESTER:r1", amount: 530 },
+      { from: "FEE", to: "REQUESTER:r1", amount: 1_030 },
     ]);
     expect(write.mock.calls[0]?.[1]).toEqual({ status: "open", price: 10_000 });
 

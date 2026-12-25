@@ -134,7 +134,7 @@ const NOW = new Date("2026-12-08T08:00:00.000Z");
  * 零费率测试 Category（#316）：publishInput 默认带它，大量 fee = 0 的
  * 余额与扣款断言不用逐个按预置费率重算；id 符合 Core 的 CATEGORY_ID
  * 格式（小写 kebab-case）。需要非零费率的用例传预置 plumbing
- * （5% + $0.30）。
+ * （10% + $0.30）。
  */
 const ZERO_FEE_CATEGORY_ID = "test-zero-fee";
 
@@ -362,17 +362,17 @@ describe("publishJob", () => {
       amount: 10_000,
       jobId: job.id,
     });
-    // Service Fee 按所选 Category（plumbing 预置 5% + $0.30）：10000 × 5% + 30
+    // Service Fee 按所选 Category（plumbing 预置 10% + $0.30）：10000 × 10% + 30
     expect(entries[1]).toMatchObject({
       from: "REQUESTER:r1",
       to: "FEE",
-      amount: 530,
+      amount: 1_030,
     });
 
     // 收款意图一笔收 Job 价格 + Service Fee（#694：发布只创建意图，
     // 记账由 instantPayment 包装里的 confirmJobPayment 做）
     expect(payments.paymentIntents).toMatchObject([
-      { jobId: job.id, amount: 10_530 },
+      { jobId: job.id, amount: 11_030 },
     ]);
     // 两笔条目都在发布时刻记账
     expect(entries.map((e) => e.at.getTime())).toEqual([
@@ -399,14 +399,14 @@ describe("publishJob", () => {
 
     // 网关有一笔金额 = price + Service Fee、jobId 对得上的收款意图
     expect(payments.paymentIntents).toMatchObject([
-      { jobId: job.id, amount: 10_530 },
+      { jobId: job.id, amount: 11_030 },
     ]);
     // 付款记录存了它的 id；price 与 fee 分开存（ADR 0004 价格透明）
     const payment = await repo.getJobPayment(job.id);
     assert(payment !== undefined);
     expect(payment).toMatchObject({
       price: 10_000,
-      fee: 530,
+      fee: 1_030,
       status: "pending",
       paymentIntentId: payments.paymentIntents[0].id,
     });
@@ -555,7 +555,7 @@ describe("publishJob", () => {
     });
     const spy = vi.spyOn(payments, "createPaymentIntent");
 
-    // 用带 Service Fee 的 Category（plumbing 预置 5% + $0.30），
+    // 用带 Service Fee 的 Category（plumbing 预置 10% + $0.30），
     // 价格和总额不相等，金额断言才能区分「只扣价格」和「价格 + Fee」
     const job = await marketplace.publishJob({
       ...publishInput("r1"),
@@ -567,10 +567,10 @@ describe("publishJob", () => {
     spy.mockRestore();
 
     // 网关收到的 customer 原样传过去，金额 = 价格 + Service Fee：
-    // 10000 + 10000 × 5% + 30 = 10530
+    // 10000 + 10000 × 10% + 30 = 11030
     expect(gatewayInput).toMatchObject({
       jobId: job.id,
-      amount: 10_530,
+      amount: 11_030,
       customer: savedMethod,
     });
     // Fake 离线意图默认 processing：不在发布请求里结算，等 webhook 推进
@@ -778,17 +778,17 @@ describe("publishJob", () => {
     });
 
     expect(job.status).toBe("open");
-    // 上限 NZ$1,000,000 + plumbing 预置 Service Fee（5% + $0.30）：一笔收全。
+    // 上限 NZ$1,000,000 + plumbing 预置 Service Fee（10% + $0.30）：一笔收全。
     expect(payments.paymentIntents).toMatchObject([
-      { jobId: job.id, amount: 105_000_030 },
+      { jobId: job.id, amount: 110_000_030 },
     ]);
   });
 
   it("单张付款上限：价格 + Service Fee 超过上限在落库前拒绝，不写库、不创建 PaymentIntent（#866）", async () => {
     const { repo, payments, marketplace } = await setup();
 
-    // 价格 10_000 + plumbing 预置 Service Fee（5% + $0.30）= 10_530，
-    // 上限 10_529：超 1 分也要拒。
+    // 价格 10_000 + plumbing 预置 Service Fee（10% + $0.30）= 11_030，
+    // 上限 11_029：超 1 分也要拒。
     await expect(
       marketplace.publishJob({
         requesterId: "r1",
@@ -797,7 +797,7 @@ describe("publishJob", () => {
         price: 10_000,
         categoryId: "plumbing",
         timeWindow: validTimeWindow(),
-        paymentLimitCents: 10_529,
+        paymentLimitCents: 11_029,
       }),
     ).rejects.toThrow(PaymentLimitExceededError);
 
@@ -816,12 +816,12 @@ describe("publishJob", () => {
       price: 10_000,
       categoryId: "plumbing",
       timeWindow: validTimeWindow(),
-      paymentLimitCents: 10_530,
+      paymentLimitCents: 11_030,
     });
 
     expect(job.status).toBe("open");
     expect(payments.paymentIntents).toMatchObject([
-      { jobId: job.id, amount: 10_530 },
+      { jobId: job.id, amount: 11_030 },
     ]);
   });
 
@@ -840,7 +840,7 @@ describe("publishJob", () => {
 
     expect(job.status).toBe("open");
     expect(payments.paymentIntents).toMatchObject([
-      { jobId: job.id, amount: 10_530 },
+      { jobId: job.id, amount: 11_030 },
     ]);
   });
 
@@ -1101,25 +1101,25 @@ describe("publishJob", () => {
       categoryId: "plumbing",
     });
 
-    // PRESET_CATEGORIES 里 plumbing：费率 5% + $0.30、Call-out $80、
+    // PRESET_CATEGORIES 里 plumbing：费率 10% + $0.30、Call-out $80、
     // 质保 90 天；priceGuide 占位为空不写键；预置接单所需 plumber（#717）。
     expect(job.category).toEqual({
       categoryId: "plumbing",
       callOutFee: 8_000,
       minPhotos: 2,
       warrantyDays: 90,
-      serviceFeeRate: { bps: 500, fixed: 30 },
+      serviceFeeRate: { bps: 1_000, fixed: 30 },
       evidenceType: "before-after",
       requiredCredential: "plumber",
     });
-    // Service Fee = 10000 × 5% 四舍五入 + 30 = 530
+    // Service Fee = 10000 × 10% + 30 = 1030
     const entries = await marketplace.getLedger();
     expect(entries.find((entry) => entry.memo === "Service Fee")).toMatchObject({
-      amount: 530,
+      amount: 1_030,
     });
     // 收款意图一笔收 Job 价格 + Service Fee
     expect(payments.paymentIntents).toMatchObject([
-      { jobId: job.id, amount: 10_530 },
+      { jobId: job.id, amount: 11_030 },
     ]);
 
     // 之后修改 Category 参数，已发布 Job 读回的快照不变
@@ -3442,7 +3442,7 @@ describe("publishJob 的 requiredCredentials（#499 拆 1/2）", () => {
     expectRejectedWithoutSideEffects(Array(9).fill("electrician")));
 
   // #717：Category 预置的接单所需 Credential 并进 job.requiredCredentials。
-  // 带默认输入发到持牌类预置（plumbing，费率 5% + $0.30、$80 Call-out）。
+  // 带默认输入发到持牌类预置（plumbing，费率 10% + $0.30、$80 Call-out）。
   function licensedInput(requesterId: string): PublishJobInput {
     return { ...publishInput(requesterId), categoryId: "plumbing" };
   }
@@ -4724,7 +4724,7 @@ describe("getJobContactPhone（#508，Worker 资料与 Job 可见性）", () => 
 describe("cancelJob：Grab 前取消并整单退款（#389）", () => {
   it("取消自己的 open Job：Job 变 cancelled，账本按净额追加两笔退款，托管与 Service Fee 账户清零", async () => {
     const { marketplace, clock } = await setup();
-    // plumbing 预置费率 5% + $0.30：10000 的 Service Fee = 530
+    // plumbing 预置费率 10% + $0.30：10000 的 Service Fee = 1030
     const job = await marketplace.publishJob({
       ...publishInput("r1"),
       categoryId: "plumbing",
@@ -4750,7 +4750,7 @@ describe("cancelJob：Grab 前取消并整单退款（#389）", () => {
       at: new Date(NOW.getTime() + 60_000),
       from: "FEE",
       to: "REQUESTER:r1",
-      amount: 530,
+      amount: 1_030,
       jobId: job.id,
       memo: "Refund Service Fee",
     });
@@ -4965,7 +4965,7 @@ describe("hideJob：Requester 隐藏支付失败的单（#1413，#695 决定 Q2=
 });
 
 describe("cancelJob：Grab 后取消（#19）", () => {
-  /** 发布（plumbing：费率 5% + $0.30、Call-out Fee 8_000）→ Grab。 */
+  /** 发布（plumbing：费率 10% + $0.30、Call-out Fee 8_000）→ Grab。 */
   async function grabbedPlumbingAssignment() {
     const ctx = await setup();
     // plumbing 预置要求 plumber（#717）：给 w1 造一张有效的再 Grab。
@@ -5074,7 +5074,7 @@ describe("cancelJob：Grab 后取消（#19）", () => {
     // Service Fee 不退（ADR 0004：以 Grab 为界），SECURED 归零、账平
     const accountBalances = balances(entries);
     expect(accountBalances.get(`SECURED:${job.id}`)).toBe(0);
-    expect(accountBalances.get("FEE")).toBe(530);
+    expect(accountBalances.get("FEE")).toBe(1_030);
     let sumOfAll = 0;
     for (const balance of accountBalances.values()) {
       sumOfAll += balance;
@@ -5107,7 +5107,7 @@ describe("cancelJob：Grab 后取消（#19）", () => {
         jobId: job.id,
       }),
     ]);
-    expect(balances(entries).get("FEE")).toBe(530);
+    expect(balances(entries).get("FEE")).toBe(1_030);
   });
 
   it("Check-in 在窗口内带定位后取消：Call-out Fee（plumbing 8_000）付给 Worker，余额退 Requester、FEE 不动", async () => {
@@ -5142,7 +5142,7 @@ describe("cancelJob：Grab 后取消（#19）", () => {
     ]);
     const accountBalances = balances(entries);
     expect(accountBalances.get(`SECURED:${job.id}`)).toBe(0);
-    expect(accountBalances.get("FEE")).toBe(530);
+    expect(accountBalances.get("FEE")).toBe(1_030);
     let sumOfAll = 0;
     for (const balance of accountBalances.values()) {
       sumOfAll += balance;
@@ -5168,8 +5168,8 @@ describe("cancelJob：Grab 后取消（#19）", () => {
     expect(entries.filter((e) => e.memo === "Refund")).toEqual([
       expect.objectContaining({ to: "REQUESTER:r1", amount: 4_500 }),
     ]);
-    // Service Fee 是发布 530 + 批准追加 125，两笔都不退
-    expect(balances(entries).get("FEE")).toBe(655);
+    // Service Fee 是发布 1_030 + 批准追加 250，两笔都不退
+    expect(balances(entries).get("FEE")).toBe(1_280);
   });
 
   it("有待批准 Variation 时也能取消（#632 决定）：待批准金额没托管，资金结果与没有 Variation 相同", async () => {
@@ -5265,7 +5265,7 @@ describe("cancelJob：Grab 后取消（#19）", () => {
 
 describe("cancelJob：No-show 后取消并全额退款（#2602，ADR 0022）", () => {
   /**
-   * 发布（plumbing：费率 5% + $0.30，FEE 530 才有得退）→ Grab → 拨过
+   * 发布（plumbing：费率 10% + $0.30，FEE 1_030 才有得退）→ Grab → 拨过
    * No-show 截止并跑一轮 noShowRule 判定。照「No-show 判定后再签到被拒
    * …（#2547）」造：窗口 12-09 08:00–12:00Z，默认宽限 30 分钟，09:00
    * 判定。没有 No-show 种子数据，测试里自己跑 noShowRule。
@@ -5320,7 +5320,7 @@ describe("cancelJob：No-show 后取消并全额退款（#2602，ADR 0022）", (
         at: cancelledAt,
         from: "FEE",
         to: "REQUESTER:r1",
-        amount: 530,
+        amount: 1_030,
         jobId: job.id,
       }),
     ]);
@@ -5407,7 +5407,7 @@ describe("cancelJob：No-show 后取消并全额退款（#2602，ADR 0022）", (
     expect(after?.abandonedAt).toBeUndefined();
     expect(after?.noShowAt).toBeUndefined();
     // Grab 后 Service Fee 不退（ADR 0004）：只有普通「Refund」一笔，
-    // FEE 保持 530。
+    // FEE 保持 1_030。
     const entries = await marketplace.getLedger();
     expect(entries.filter((e) => e.memo === "Refund")).toEqual([
       expect.objectContaining({
@@ -5417,7 +5417,7 @@ describe("cancelJob：No-show 后取消并全额退款（#2602，ADR 0022）", (
       }),
     ]);
     expect(entries.filter((e) => e.memo.startsWith("Refund "))).toEqual([]);
-    expect(balances(entries).get("FEE")).toBe(530);
+    expect(balances(entries).get("FEE")).toBe(1_030);
   });
 });
 
@@ -6142,7 +6142,7 @@ describe("grab：被判 No-show 的 Worker 不能再抢同一 Job（#2659）", (
 });
 
 describe("Abandonment（#631）", () => {
-  /** 发布（plumbing：费率 5% + $0.30）→ Grab，AC2 的费率断言用。 */
+  /** 发布（plumbing：费率 10% + $0.30）→ Grab，AC2 的费率断言用。 */
   async function grabbedPlumbingAssignment() {
     const ctx = await setup();
     // plumbing 预置要求 plumber（#717）：给 w1 造一张有效的再 Grab。
@@ -6245,7 +6245,7 @@ describe("Abandonment（#631）", () => {
     expect((await marketplace.getJob(job.id))?.status).toBe("expired");
     const entries = await marketplace.getLedger();
     // REQUESTER 收到的是 SECURED 净额（Job 价格 10_000，不含 Service
-    // Fee：plumbing 费率 5% + $0.30，即 500 + 30）
+    // Fee：plumbing 费率 10% + $0.30，即 1_000 + 30）
     expect(
       entries.filter((e) => e.memo === "Refund Secured Amount (Abandonment)"),
     ).toEqual([
@@ -6259,7 +6259,7 @@ describe("Abandonment（#631）", () => {
     ]);
     // Service Fee 不退（ADR 0004：以 Grab 为界），SECURED 归零、账平
     const accountBalances = balances(entries);
-    expect(accountBalances.get("FEE")).toBe(530);
+    expect(accountBalances.get("FEE")).toBe(1_030);
     expect(accountBalances.get(`SECURED:${job.id}`)).toBe(0);
     let sumOfAll = 0;
     for (const balance of accountBalances.values()) {
@@ -6301,7 +6301,7 @@ describe("Abandonment（#631）", () => {
         at: abandonedAt,
         from: "FEE",
         to: "REQUESTER:r1",
-        amount: 530,
+        amount: 1_030,
         jobId: job.id,
         memo: "Refund Service Fee",
       }),
@@ -6345,7 +6345,7 @@ describe("Abandonment（#631）", () => {
         jobId: job.id,
       }),
     ]);
-    expect(balances(entries).get("FEE")).toBe(530);
+    expect(balances(entries).get("FEE")).toBe(1_030);
   });
 
   it("Check-in 后、开始前放弃：Job 同样回 open、不记账", async () => {
@@ -7884,7 +7884,7 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     const { marketplace, payments, clock, repo } = await setup({
       instantPayment: false,
     });
-    // general-repair 预置费率 5% + $0.30（10000 的 Service Fee = 530），
+    // general-repair 预置费率 10% + $0.30（10000 的 Service Fee = 1_030），
     // 不要求证照，w1 能直接 Grab
     const awaiting = await marketplace.publishJob({
       ...publishInput("r1"),
@@ -7900,21 +7900,21 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     clock.advance(60_000);
     const result = await marketplace.changeJobPrice("r1", job.id, 20_000);
 
-    // 20000 的 Service Fee = 1030：价差 10000、Fee 差额 500 分开记
+    // 20000 的 Service Fee = 2_030：价差 10000、Fee 差额 1_000 分开记
     assert(result.kind === "topUpPending");
     expect(result.topUp).toMatchObject({
       jobId: job.id,
       kind: "price_change",
       newPrice: 20_000,
       amount: 10_000,
-      fee: 500,
+      fee: 1_000,
       status: "pending",
     });
     const intent = payments.paymentIntents.find(
       (i) => i.topUpId === result.topUp.id,
     );
     assert(intent !== undefined);
-    expect(intent).toMatchObject({ jobId: job.id, amount: 10_500 });
+    expect(intent).toMatchObject({ jobId: job.id, amount: 11_000 });
     expect(result.topUp.paymentIntentId).toBe(intent.id);
     expect(result.clientSecret).toBe(intent.clientSecret);
     // PI id 立刻落库
@@ -7938,7 +7938,7 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
 
   it("加价（默认 setup 包 withInstantPayment）：Top-up 立即到账，返回 changed，追加两笔进账分录，Job 价格更新", async () => {
     const { marketplace, payments, clock, repo } = await setup();
-    // plumbing 预置费率 5% + $0.30：10000 的 Service Fee = 530
+    // plumbing 预置费率 10% + $0.30：10000 的 Service Fee = 1_030
     const job = await marketplace.publishJob({
       ...publishInput("r1"),
       categoryId: "plumbing",
@@ -7947,12 +7947,12 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     clock.advance(60_000);
     const result = await marketplace.changeJobPrice("r1", job.id, 20_000);
 
-    // 20000 的 Service Fee = 1030，差额 500；Top-up 的 PI = 价差 10000 + 500
+    // 20000 的 Service Fee = 2_030，差额 1_000；Top-up 的 PI = 价差 10000 + 1_000
     const [topUp] = await topUpsOf(repo, job.id);
     assert(topUp !== undefined);
-    expect(topUp).toMatchObject({ status: "applied", amount: 10_000, fee: 500 });
+    expect(topUp).toMatchObject({ status: "applied", amount: 10_000, fee: 1_000 });
     expect(topUpIntents(payments)).toEqual([
-      { jobId: job.id, topUpId: topUp.id, amount: 10_500 },
+      { jobId: job.id, topUpId: topUp.id, amount: 11_000 },
     ]);
     expect(result).toEqual({ kind: "changed", job: { ...job, price: 20_000 } });
     expect((await marketplace.getJob(job.id))?.price).toBe(20_000);
@@ -7971,7 +7971,7 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
       at: new Date(NOW.getTime() + 60_000),
       from: "REQUESTER:r1",
       to: "FEE",
-      amount: 500,
+      amount: 1_000,
       jobId: job.id,
       memo: "Service Fee",
     });
@@ -7979,7 +7979,7 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     // 托管与 Service Fee 账户余额与最终价一致
     const after = balances(entries);
     expect(after.get(`SECURED:${job.id}`)).toBe(20_000);
-    expect(after.get("FEE")).toBe(1_030);
+    expect(after.get("FEE")).toBe(2_030);
   });
 
   it("降价：不调网关，追加两笔退给 Requester 的反向分录", async () => {
@@ -7993,7 +7993,7 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     const result = await marketplace.changeJobPrice("r1", job.id, 6_000);
 
     // 降价退款在 #24 前只记账、不调网关；发布也只创建 PaymentIntent
-    //（金额 10000 + 530）全程没有扣款，也不建 Top-up
+    //（金额 10000 + 1_030）全程没有扣款，也不建 Top-up
     expect(topUpIntents(payments)).toEqual([]);
     expect(result).toEqual({ kind: "changed", job: { ...job, price: 6_000 } });
 
@@ -8011,14 +8011,14 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
       at: new Date(NOW.getTime() + 60_000),
       from: "FEE",
       to: "REQUESTER:r1",
-      amount: 200,
+      amount: 400,
       jobId: job.id,
       memo: "Refund Service Fee",
     });
 
     const after = balances(entries);
     expect(after.get(`SECURED:${job.id}`)).toBe(6_000);
-    expect(after.get("FEE")).toBe(330);
+    expect(after.get("FEE")).toBe(630);
   });
 
   it("连续两次改价：差额都按账本已收净额算，最终 FEE 净额 = serviceFeeFor(最终价)", async () => {
@@ -8031,9 +8031,9 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     await marketplace.changeJobPrice("r1", job.id, 15_000);
     await marketplace.changeJobPrice("r1", job.id, 12_000);
 
-    // 只有加价那次建 Top-up 的 PI：15000 的 Fee = 780、差额 250，
-    // 金额 5000 + 250；第二次降价不调网关，全程没有扣款
-    expect(topUpIntents(payments).map((i) => i.amount)).toEqual([5_250]);
+    // 只有加价那次建 Top-up 的 PI：15000 的 Fee = 1_530、差额 500，
+    // 金额 5000 + 500；第二次降价不调网关，全程没有扣款
+    expect(topUpIntents(payments).map((i) => i.amount)).toEqual([5_500]);
 
     const after = balances(await marketplace.getLedger());
     expect(after.get(`SECURED:${job.id}`)).toBe(12_000);
@@ -8145,10 +8145,10 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     });
     const ledgerBefore = await marketplace.getLedger();
 
-    // 新价 20_000 的 Service Fee = 1030，新总额 21_030：上限 21_029
+    // 新价 20_000 的 Service Fee = 2_030，新总额 22_030：上限 22_029
     // 超 1 分也要拒（发布同口径：价格 + Service Fee）。
     await expect(
-      marketplace.changeJobPrice("r1", job.id, 20_000, 21_029),
+      marketplace.changeJobPrice("r1", job.id, 20_000, 22_029),
     ).rejects.toThrow(PaymentLimitExceededError);
 
     expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
@@ -8165,12 +8165,12 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     });
 
     const changed = changedJob(
-      await marketplace.changeJobPrice("r1", job.id, 20_000, 21_030),
+      await marketplace.changeJobPrice("r1", job.id, 20_000, 22_030),
     );
 
     expect(changed.price).toBe(20_000);
-    // Top-up 的 PI：价差 10_000 + Service Fee 差额 500
-    expect(topUpIntents(payments).map((i) => i.amount)).toEqual([10_500]);
+    // Top-up 的 PI：价差 10_000 + Service Fee 差额 1_000
+    expect(topUpIntents(payments).map((i) => i.amount)).toEqual([11_000]);
   });
 
   it("降价不受单张付款上限约束：上限比现价还小也照降（#867）", async () => {
@@ -8308,7 +8308,7 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
       ...publishInput("r1"),
       categoryId: "plumbing",
     });
-    // 多收 600 的 Service Fee：新价 11_000 的 Fee = 580，账上已收 530 + 600
+    // 多收 600 的 Service Fee：新价 11_000 的 Fee = 1_130，账上已收 1_030 + 600
     await repo.appendLedgerEntry({
       at: clock.now(),
       from: "REQUESTER:r1",
@@ -8477,7 +8477,7 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     const { marketplace, payments, repo } = await setup({
       instantPayment: false,
     });
-    // general-repair 费率 5% + $0.30：10000 → 12000 的 Fee 差额是 100
+    // general-repair 费率 10% + $0.30：10000 → 12000 的 Fee 差额是 200
     const awaiting = await marketplace.publishJob({
       ...publishInput("r1"),
       categoryId: "general-repair",
@@ -8488,7 +8488,7 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
       kind: "price_change",
       newPrice: 12_000,
       amount: 2_000,
-      fee: 99,
+      fee: 199,
     });
     const topUpsBefore = await topUpsOf(repo, awaiting.id);
     const jobBefore = await marketplace.getJob(awaiting.id);
@@ -8921,7 +8921,7 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
 describe("abandonTopUp：Requester 放弃补付（#1990）", () => {
   /**
    * 造一张已付款 open 的 Job（price 10_000、general-repair 费率
-   * 5% + $0.30，账上有首次付款的 Secured Amount + Service Fee 两笔），
+   * 10% + $0.30，账上有首次付款的 Secured Amount + Service Fee 两笔），
    * 不加价——pending 由各用例自己造。
    */
   async function seedPaidOpenJob() {
@@ -8967,7 +8967,7 @@ describe("abandonTopUp：Requester 放弃补付（#1990）", () => {
         at,
         from: "REQUESTER:r1",
         to: "FEE",
-        amount: 500,
+        amount: 1_000,
         jobId,
         memo: "Service Fee",
       },
@@ -9010,7 +9010,7 @@ describe("abandonTopUp：Requester 放弃补付（#1990）", () => {
       kind: "price_change",
       newPrice: 20_000,
       amount: 10_000,
-      fee: 500,
+      fee: 1_000,
       status: "pending",
     });
     expect(second.topUp.paymentIntentId).not.toBe(first.topUp.paymentIntentId);
@@ -9027,7 +9027,7 @@ describe("abandonTopUp：Requester 放弃补付（#1990）", () => {
     const { marketplace, repo, job } = await seedPaidOpenJob();
     const first = await marketplace.changeJobPrice("r1", job.id, 12_000);
     assert(first.kind === "topUpPending");
-    // 降价不看 pending Top-up，照旧立即生效（Job 价格 9_000、Fee 净额 480）
+    // 降价不看 pending Top-up，照旧立即生效（Job 价格 9_000、Fee 净额 930）
     const lowered = await marketplace.changeJobPrice("r1", job.id, 9_000);
     expect(lowered.kind).toBe("changed");
     expect((await marketplace.getJob(job.id))?.price).toBe(9_000);
@@ -9036,12 +9036,12 @@ describe("abandonTopUp：Requester 放弃补付（#1990）", () => {
     const again = await marketplace.changeJobPrice("r1", job.id, 12_000);
 
     assert(again.kind === "topUpPending");
-    // 差额对账本净额算：价差 12_000 − 9_000 = 3_000，Fee 差 630 − 480 = 150
+    // 差额对账本净额算：价差 12_000 − 9_000 = 3_000，Fee 差 1_230 − 930 = 300
     expect(again.topUp).toMatchObject({
       kind: "price_change",
       newPrice: 12_000,
       amount: 3_000,
-      fee: 150,
+      fee: 300,
       status: "pending",
     });
     expect(again.topUp.id).not.toBe(first.topUp.id);
@@ -9090,7 +9090,7 @@ describe("abandonTopUp：Requester 放弃补付（#1990）", () => {
     const refund = payments.refunds[0];
     assert(refund !== undefined);
     expect(refund.paymentIntentId).toBe(paymentIntentId);
-    expect(refund.amount).toBe(10_500);
+    expect(refund.amount).toBe(11_000);
     expect(refund.idempotencyKey).toBe(`topup-refund:${pending.topUp.id}`);
     expect(await repo.getTopUp(pending.topUp.id)).toMatchObject({
       status: "refunded",
@@ -9229,7 +9229,7 @@ describe("abandonTopUp：Requester 放弃补付（#1990）", () => {
     ["admin", { orgId: "r1", userId: "u1", role: "admin" }],
     [
       "上限恰好等于新总额的 Member",
-      { orgId: "r1", userId: "u2", role: "member", paymentLimitCents: 21_030 },
+      { orgId: "r1", userId: "u2", role: "member", paymentLimitCents: 22_030 },
     ],
   ] as const)(
     "%s 放弃补付：照常取消 PI、Top-up 转 void（#2351）",
@@ -9486,7 +9486,7 @@ describe("Grab 前改价 / 取消：托管净额 = job.price 不变式（PR #456
     const entries = await marketplace.getLedger();
     expect(entries).toHaveLength(6);
     await expectInvariant(marketplace, job.id);
-    // 网关实收（发布收款意图 10530 + 加价 Top-up PaymentIntent 10500）减去
+    // 网关实收（发布收款意图 11_030 + 加价 Top-up PaymentIntent 11_000）减去
     // 账本退款 = 当前托管 + Fee
     const charged = payments.paymentIntents.reduce(
       (sum, i) => sum + i.amount,
@@ -9495,7 +9495,7 @@ describe("Grab 前改价 / 取消：托管净额 = job.price 不变式（PR #456
     const refunded = entries
       .filter((e) => e.to === "REQUESTER:r1")
       .reduce((sum, e) => sum + e.amount, 0);
-    expect(charged - refunded).toBe(10_000 + 530);
+    expect(charged - refunded).toBe(10_000 + 1_030);
   });
 
   it("changeJobPrice 读账本时插入 A→B→A 改价：被拒、不扣款不记账，不变式成立", async () => {
@@ -12241,7 +12241,7 @@ describe("Variation 提出（#18）", () => {
 
   describe("批准与拒绝（#400 拆 1/2）", () => {
     /**
-     * 发布（指定 categoryId：非零费率传预置 plumbing，5% + $0.30；
+     * 发布（指定 categoryId：非零费率传预置 plumbing，10% + $0.30；
      * 零费率传 test-zero-fee）→ Grab → Check-in → 提一笔 Variation
      * （variationInput() 的 2_500），回来等 Requester 审批。
      */
@@ -12291,15 +12291,15 @@ describe("Variation 提出（#18）", () => {
         assignmentId: assignment.id,
         variationIndex: 0,
         amount: 2_500,
-        fee: 125,
+        fee: 250,
         status: "pending",
         paymentIntentId: expect.any(String),
       });
       expect(result.clientSecret.length).toBeGreaterThan(0);
 
-      // PI 收「追加金额 + 追加的 Service Fee」（2_500 + 125），按 topUpId 幂等
+      // PI 收「追加金额 + 追加的 Service Fee」（2_500 + 250），按 topUpId 幂等
       expect(topUpIntents(payments)).toEqual([
-        { jobId: job.id, topUpId: result.topUp.id, amount: 2_625 },
+        { jobId: job.id, topUpId: result.topUp.id, amount: 2_750 },
       ]);
       expect(createSpy).toHaveBeenCalledTimes(1);
 
@@ -12344,7 +12344,7 @@ describe("Variation 提出（#18）", () => {
       ]);
 
       // 追加的 Service Fee 按发布时同一费率只收比例部分：
-      // 2500 × 5% = 125，固定额 $0.30 不计入
+      // 2500 × 10% = 250，固定额 $0.30 不计入
       const entries = await marketplace.getLedger();
       expect(entries.filter((e) => e.memo === "Variation")).toEqual([
         expect.objectContaining({
@@ -12361,17 +12361,17 @@ describe("Variation 提出（#18）", () => {
         expect.objectContaining({
           from: "REQUESTER:r1",
           to: "FEE",
-          amount: 125,
+          amount: 250,
           jobId: job.id,
           at: respondedAt,
         }),
       ]);
       // Fake 网关模拟 webhook（#693）：批准不经网关扣款，补付走
       // Top-up 的 PaymentIntent，到账由 confirmTopUp 记账（#2185）
-      // SECURED 多了追加金额，FEE 多了追加的 Service Fee（发布时 530）
+      // SECURED 多了追加金额，FEE 多了追加的 Service Fee（发布时 1_030）
       const accountBalances = balances(entries);
       expect(accountBalances.get(`SECURED:${job.id}`)).toBe(12_500);
-      expect(accountBalances.get("FEE")).toBe(530 + 125);
+      expect(accountBalances.get("FEE")).toBe(1_030 + 250);
       // Worker 收到一次批准通知
       expect(
         notifier.items.filter((n) => n.event.kind === "variationResponded"),
@@ -12434,14 +12434,14 @@ describe("Variation 提出（#18）", () => {
       async (_label, override) => {
         const { marketplace, repo, payments, job, assignment } =
           await pendingVariationOn("plumbing", { instantPayment: false });
-        // 本条 Variation 应记 2_500 + 125、序号 0；只改一项
+        // 本条 Variation 应记 2_500 + 250、序号 0；只改一项
         const existing = await repo.savePendingTopUp({
           jobId: job.id,
           kind: "variation",
           assignmentId: assignment.id,
           variationIndex: 0,
           amount: 2_500,
-          fee: 125,
+          fee: 250,
           ...override,
         });
         const createSpy = vi.spyOn(payments, "createTopUpPaymentIntent");
@@ -13324,11 +13324,11 @@ describe("Variation 提出（#18）", () => {
         expect(ruleCalls).toBe(2);
       });
 
-      it("手动拒绝：FEE 余额不变、账本不新增条目（plumbing 的 5% + $0.30，非零）", async () => {
+      it("手动拒绝：FEE 余额不变、账本不新增条目（plumbing 的 10% + $0.30，非零）", async () => {
         const { marketplace, assignment } =
           await pendingVariationOn("plumbing");
         const feeBefore = balances(await marketplace.getLedger()).get("FEE");
-        expect(feeBefore).toBe(530);
+        expect(feeBefore).toBe(1_030);
 
         await marketplace.rejectVariation("r1", assignment.id);
 
@@ -13341,7 +13341,7 @@ describe("Variation 提出（#18）", () => {
         const { marketplace, clock, assignment } =
           await pendingVariationOn("plumbing");
         const feeBefore = balances(await marketplace.getLedger()).get("FEE");
-        expect(feeBefore).toBe(530);
+        expect(feeBefore).toBe(1_030);
 
         clock.advance(VARIATION_RESPONSE_WINDOW_MS);
         await marketplace.advanceToNow();
@@ -13441,7 +13441,7 @@ describe("Variation 提出（#18）", () => {
         // 不扣款、不记 Variation 分录：账本与 FEE 余额不变
         const entries = await marketplace.getLedger();
         expect(entries).toHaveLength(LEDGER_AFTER_PUBLISH);
-        expect(balances(entries).get("FEE")).toBe(530);
+        expect(balances(entries).get("FEE")).toBe(1_030);
       });
 
       it("取消时网关报 PI 已成功：Variation 照样拒绝，Top-up 留 pending 等 confirmTopUp 退回，PI 保持 succeeded、不退款（#2278）", async () => {
@@ -13831,7 +13831,7 @@ describe("Variation 提出（#18）", () => {
           const refund = payments.refunds[0];
           assert(refund !== undefined);
           expect(refund.paymentIntentId).toBe(paymentIntentId);
-          expect(refund.amount).toBe(2_625);
+          expect(refund.amount).toBe(2_750);
           expect(refund.idempotencyKey).toBe(`topup-refund:${topUpId}`);
           expect(refund.ledgerEntryId).toBeNull();
           const topUp = await repo.getTopUp(topUpId);
@@ -17100,7 +17100,7 @@ describe("advanceToNow / runPayout", () => {
     await bankedWorker(repo, "w1");
     // plumbing 预置要求 plumber（#717）：Grab 前给 w1 造一张有效的。
     await grantPlumberCredential(repo);
-    // plumbing 预置费率（5% + $0.30）：Service Fee = 500 + 30 = 530，
+    // plumbing 预置费率（10% + $0.30）：Service Fee = 1_000 + 30 = 1_030，
     // 让 FEE 账户有非零余额可对账。
     const job = await acceptedJob(marketplace, "r1", "w1", {
       categoryId: "plumbing",
@@ -17120,8 +17120,8 @@ describe("advanceToNow / runPayout", () => {
     // 建批只记 PAYOUT_PENDING：财务登记「已转账」后才进 PAIDOUT（#1311）
     expect(accountBalances.get("PAYOUT_PENDING:w1")).toBe(10_000);
     expect(accountBalances.get("PAIDOUT:w1")).toBeUndefined();
-    expect(accountBalances.get("FEE")).toBe(530);
-    expect(accountBalances.get("REQUESTER:r1")).toBe(-10_530);
+    expect(accountBalances.get("FEE")).toBe(1_030);
+    expect(accountBalances.get("REQUESTER:r1")).toBe(-11_030);
   });
 
   /**
@@ -19262,9 +19262,9 @@ describe("confirmTopUp：Price Change Top-up 到账（#1987）", () => {
 describe("confirmTopUp：Variation Top-up 到账（#1989）", () => {
   /** 提出的 Variation 追加金额（Worker 到手部分）。 */
   const VARIATION_AMOUNT = 1_500;
-  // 追加的 Service Fee：plumbing（5% + $0.30）只收比例部分
-  // 1_500 × 5% = 75，固定额 $0.30 不计入（同 approveVariation）
-  const VARIATION_FEE = 75;
+  // 追加的 Service Fee：plumbing（10% + $0.30）只收比例部分
+  // 1_500 × 10% = 150，固定额 $0.30 不计入（同 approveVariation）
+  const VARIATION_FEE = 150;
 
   /** seedPendingVariationOn 的返回（withIntent=false 时 paymentIntentId 缺省）。 */
   interface SeedPendingVariationResult {

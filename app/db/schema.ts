@@ -100,7 +100,7 @@ export const categories = pgTable(
     priceGuideMax: integer("price_guide_max"),
     /** 质保期（天）。 */
     warrantyDays: integer("warranty_days").notNull(),
-    /** Service Fee 费率：基点（500 = 5%）+ 固定额（分）。 */
+    /** Service Fee 费率：基点（1000 = 10%）+ 固定额（分）。 */
     feeBps: integer("fee_bps").notNull(),
     feeFixed: integer("fee_fixed").notNull(),
     evidenceType: text("evidence_type").$type<CategoryEvidenceType>().notNull(),

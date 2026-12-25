@@ -176,7 +176,7 @@ psql postgres://crm:crm@localhost:5432/labors_uat_r3 -c \
 | NW | 新 Worker | 021 999 0002 | `nw.localhost:5173` | A 段注册 |
 
 - **演示 Job**（`app/db/seed-demo.ts`）：可抢的有 "Pick up timber from PlaceMakers"（delivery，NZ$85）、"End-of-tenancy clean, 2-bedroom unit"（NZ$320）、"Clear garage rubbish to the tip"（NZ$160）。已被抢的有 "花园修剪与绿植垃圾清运"（W1，grabbed）、"Assemble two flat-pack wardrobes"（W2，checkedIn）、"Fix leaking bathroom tap"（W1，evidenceSubmitted）、"Water-blast exterior walls"（W2，rejected）、"Move a three-seater sofa…"、"Move packed boxes…"（W1，accepted）、"Steam-clean lounge carpet"（W2，disputed）。另外有组织单 "Office garden tidy-up before client visit"（W1 已抢），以及 W2 在开始后放弃的 "Clear fallen branches after the storm"（expired）。
-- **金额口径**：Service Fee = Job 价格 × 5% + NZ$0.30（NZ$150 → NZ$7.80，NZ$130 → NZ$6.80）。完工照片最少 2 张。园艺 Call-out Fee NZ$40，质保 7 天；plumbing 的 Call-out Fee 是 NZ$80，质保 90 天，要 plumber 资质。
+- **金额口径**：Service Fee = Job 价格 × 5% + NZ$0.30（NZ$150 → NZ$7.80，NZ$130 → NZ$6.80；2026-12-25 起初始费率改为 10% + NZ$0.30，#2798，本文数字按当时的 5% 记录）。完工照片最少 2 张。园艺 Call-out Fee NZ$40，质保 7 天；plumbing 的 Call-out Fee 是 NZ$80，质保 90 天，要 plumber 资质。
 - **时间约定**：签到（取货）最早在 Time Window 开始前 1 小时（`app/core/check-in-rejected.ts`）。离开始不到 1 小时发的单没有 Favorite 期和 Priority Window，直接对所有人公开（`app/core/open-phase.ts`）。所以 C 段主线单的开始时间建议设在发布后 40–50 分钟。
 - **Stripe**：个人发单付款用测试卡 `4242 4242 4242 4242`（任意未来日期，任意 CVC）。`stripe listen` 除 payment_intent.* 外，还要转发 `charge.refunded,refund.created,refund.updated,refund.failed`（`app/payments/stripe-webhook.server.ts` 处理这些事件），否则退款一直显示 "Refund processing"。
 - **语言**：右上角 "Language"（语言）切换（`lang.tsx`）。登录状态按主机名分开保存。

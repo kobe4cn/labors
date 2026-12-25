@@ -38,7 +38,7 @@ function publishInput(): PublishJobInput {
     title: "Move a fridge",
     description: { text: "Fridge move", lang: "en" },
     price: 10_000,
-    // 预置 plumbing（5% + $0.30）：Service Fee 非零，两笔分录都落。
+    // 预置 plumbing（10% + $0.30）：Service Fee 非零，两笔分录都落。
     categoryId: "plumbing",
     timeWindow: {
       start: new Date("2026-12-09T08:00:00.000Z"),
@@ -79,7 +79,7 @@ describe("withInstantPayment：发布后立即确认支付（#693）", () => {
     );
     expect(entries.map((entry) => [entry.to, entry.amount])).toEqual([
       [`SECURED:${job.id}`, 10_000],
-      ["FEE", 530],
+      ["FEE", 1_030],
     ]);
   });
 
@@ -89,7 +89,7 @@ describe("withInstantPayment：发布后立即确认支付（#693）", () => {
     // 记录，等 webhook（这里是包装里的 confirmJobPayment）结算。
     // 桩被调用的次数：证明包装在调用时才取 inner.publishJob（包装时就
     // 解构的话会调到原来的真实 publishJob，计数为 0）。fee 用 777 与真实
-    // 费率算出的 530 区分开（#838 验收）。
+    // 费率算出的 1_030 区分开（#838 验收）。
     let stubCalls = 0;
     inner.publishJob = async (input) => {
       stubCalls += 1;
@@ -142,13 +142,13 @@ describe("withInstantPayment：发布后立即确认支付（#693）", () => {
       kind: "changed",
       job: { ...job, price: 20_000 },
     });
-    // 到账记账：价差 10_000 与 Service Fee 差额 500 两笔（plumbing 5% + $0.30）
+    // 到账记账：价差 10_000 与 Service Fee 差额 1_000 两笔（plumbing 10% + $0.30）
     const entries = (await repo.listLedgerEntries()).filter(
       (entry) => entry.jobId === job.id,
     );
     expect(entries.slice(2).map((entry) => [entry.to, entry.amount])).toEqual([
       [`SECURED:${job.id}`, 10_000],
-      ["FEE", 500],
+      ["FEE", 1_000],
     ]);
   });
 
@@ -240,7 +240,7 @@ describe("withInstantPayment：发布后立即确认支付（#693）", () => {
     expect(topUp).toMatchObject({
       kind: "variation",
       amount: 2_500,
-      fee: 125,
+      fee: 250,
       status: "applied",
     });
     expect(confirmCalls).toEqual([[topUp?.id, topUp?.paymentIntentId]]);
@@ -252,13 +252,13 @@ describe("withInstantPayment：发布后立即确认支付（#693）", () => {
       status: "approved",
       amount: 2_500,
     });
-    // 到账记账：差额 2_500 与追加 Service Fee 125 两笔（plumbing 5% 只收比例部分）
+    // 到账记账：差额 2_500 与追加 Service Fee 250 两笔（plumbing 10% 只收比例部分）
     const entries = (await repo.listLedgerEntries()).filter(
       (entry) => entry.jobId === job.id,
     );
     expect(entries.slice(2).map((entry) => [entry.to, entry.amount])).toEqual([
       [`SECURED:${job.id}`, 2_500],
-      ["FEE", 125],
+      ["FEE", 250],
     ]);
   });
 

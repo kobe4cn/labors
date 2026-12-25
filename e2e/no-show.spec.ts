@@ -204,7 +204,7 @@ test("No-show 场景：回拨 Time Window 推进判定 → 双方通知点进详
       refundedCard
         .getByText("Service Fee", { exact: true })
         .locator(".."),
-    ).toContainText(nzd(630));
+    ).toContainText(nzd(1230));
     await expect(
       requesterPage.getByRole("heading", {
         name: "Refund processing",
@@ -224,7 +224,7 @@ test("No-show 场景：回拨 Time Window 推进判定 → 双方通知点进详
         amount: 12000,
         memo: "Refund Secured Amount",
       },
-      { from: "FEE", amount: 630, memo: "Refund Service Fee" },
+      { from: "FEE", amount: 1230, memo: "Refund Service Fee" },
     ]);
   } finally {
     await workerContext.close();

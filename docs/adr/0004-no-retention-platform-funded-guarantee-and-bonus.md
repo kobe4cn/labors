@@ -44,3 +44,7 @@ Requester 看到的价格由两部分组成：Job 价格，即 Worker 到手的�
 - 平台要承担 Guarantee 带来的坏账风险，需要设定赔付上限，并制定向 Worker 追偿的规则。
 - Service Fee 的费率需要覆盖支付成本、Guarantee 和 Bonus。
 - 上线前需要律师确认三件事：Guarantee 是否构成受监管的保险产品；Bonus 规则是否会触发 s 18I(2) 反规避；Acceptance 前托管的 Secured Amount 不属于 retention money。
+
+---
+
+2026-12-25 补充：初始费率定为 10% + $0.30（UAT 第四轮 Q5，#2798）。多收的部分用于平台出资的 Guarantee 和 Additional Bonus；Bonus 仍不挂单（上面的边界 2 不变）。

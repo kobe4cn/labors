@@ -69,7 +69,7 @@ let nextJobSlot = 0;
 
 /**
  * 以 requesterId 发布主链路用的 Job：价格 NZ$120.00，Service Fee 按
- * general-repair 预置 Category 的 5% + $0.30 是 NZ$6.30。时间窗 start
+ * general-repair 预置 Category 的 10% + $0.30 是 NZ$12.30。时间窗 start
  * 取明天（再按发布序号错开 3 小时，#479）、end 再过 2 小时——
  * publishJob 要求 start 不早于现在、不晚于 60 天后（app/core/marketplace.ts
  * 的 MAX_PUBLISH_LEAD_MS）。title 默认
