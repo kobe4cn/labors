@@ -70,6 +70,15 @@ export default {
   // .type.*; the visa number is not shown on this page.
   "operator.workers.detail.identity.workRightsType": "Work rights type",
   "operator.workers.detail.identity.visaExpiresOn": "Visa expiry date",
+  // Work rights proof file (#2825, UAT R4 Q2): same /photos/:ref access
+  // control as the ID photo (Operator only, everyone else gets a 404).
+  // Deleted by the retention rule shows the deleted text; not submitted or
+  // a malformed ref renders no row at all.
+  "operator.workers.detail.identity.workRightsProof": "Work rights proof",
+  "operator.workers.detail.identity.workRightsProofAlt":
+    "Work rights proof submitted by the Worker",
+  "operator.workers.detail.identity.workRightsProofDeleted":
+    "Work rights proof deleted",
   // Retention hold “under investigation” (#2650, 15c/15): marking form
   // (reason required) and the hold display (who, when, why). The reason
   // may contain personal information (ADR 0021) — it is only echoed on
@@ -90,6 +99,15 @@ export default {
     "The reason must not exceed 500 characters.",
   "operator.workers.detail.identity.hold.error.invalidCharacters":
     "The reason is invalid. Enter text that is not empty and contains no control characters.",
+  // Bank account card (#2825, UAT R4 Q2): masked number only (ADR 0015 —
+  // the full account number appears only on the finance Payout pages).
+  // Shown to both general and finance operators; nothing filled in yet
+  // shows the empty text.
+  "operator.workers.detail.bank.title": "Bank account",
+  "operator.workers.detail.bank.accountName": "Account name",
+  "operator.workers.detail.bank.accountNumber": "Account number",
+  "operator.workers.detail.bank.updatedAt": "Last updated",
+  "operator.workers.detail.bank.empty": "No bank account on file",
   // Reliability section (#2820, UAT R4 G2-a): read-only, same read-path as
   // the worker's own page (/worker/me, worker.me.reliability.*) — terms are
   // kept identical. The overturned No-show row is new on this page: the

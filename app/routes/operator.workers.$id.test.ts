@@ -6,8 +6,10 @@
 // 查库次数固定（getUser / listWorkerBanEvents / getUsersByIds 各 1 次），
 // 不随历史条数增长。身份核验区块（#2649 / #2683）：状态、证件类型、
 // 有效期、审核时间、驳回理由与照片逐字段断言，序列化结果与渲染 HTML 都
-// 不含法定姓名、证件号码与 Enc 键；核验查库次数固定。mock 写法照
-// operator.workers.test.ts。
+// 不含法定姓名、证件号码与 Enc 键；核验查库次数固定。银行账户区块
+//（#2825）只下发掩码（ADR 0015），完整账号不在 .data 与渲染 HTML 里；
+// 工作权利证明（#2825）与证件照同一套口径：删除只写时间戳不清 ref，
+// ref 形状不合格按没有处理。mock 写法照 operator.workers.test.ts。
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createMemoryRouter, RouterProvider } from "react-router";
@@ -30,6 +32,10 @@ import {
   WorkerIdentitySection,
   type WorkerIdentityView,
 } from "../operator/worker-identity-section";
+import {
+  WorkerBankAccountSection,
+  type WorkerBankAccountView,
+} from "../operator/worker-bank-account-section";
 import type { WorkerReliabilityView } from "../operator/worker-reliability-section";
 import { countingProxy } from "../test/counting-proxy";
 import { seedOpenJob } from "../test/worker-routes";
@@ -264,6 +270,12 @@ type LoaderData = {
   workerName: string | null;
   avatarSrc: string | null;
   rows: HistoryRow[];
+  /** 银行账户区块（#2825）：只有掩码，没有完整账号；没填过为 null。 */
+  bankAccount: {
+    accountName: string;
+    accountNumberMasked: string;
+    updatedAtLabel: string;
+  } | null;
   identity: {
     status: "none" | "pending" | "verified" | "rejected" | "expired";
     pendingResubmission: boolean;
@@ -275,6 +287,9 @@ type LoaderData = {
       idPhotoDeleted: boolean;
       idPhotoSrc: string | null;
       selfieSrc: string | null;
+      /** 工作权利证明文件（#2825）：与证件照同一套 /photos 访问控制。 */
+      workRightsProofDeleted: boolean;
+      workRightsProofSrc: string | null;
     };
     /** 工作权利（#2760，ADR 0023）：不带签证号明文，也没有任何 *Enc 键。 */
     workRights: {
@@ -872,6 +887,13 @@ async function seedVerifiedIdentity(options?: {
     /** 签证号明文（这里加密成 visaNumberEnc）；不给用默认值。 */
     visaNumber?: string;
   };
+  /**
+   * 工作权利证明文件 ref（#2825）：submit 不校验形状，这里也能传种子
+   * 占位值造「形状不合格」的用例；不给时记录不带（存量口径）。
+   */
+  workRightsProofRef?: string;
+  /** 置证明已删（调 store.markWorkRightsProofDeleted，只写时间戳不清 ref）。 */
+  workRightsProofDeleted?: boolean;
 }): Promise<void> {
   const store = state.identityStore!;
   const submitted = await store.submit({
@@ -885,6 +907,9 @@ async function seedVerifiedIdentity(options?: {
     ...(options?.workRights === undefined
       ? {}
       : { workRightsType: options.workRights.type }),
+    ...(options?.workRightsProofRef === undefined
+      ? {}
+      : { workRightsProofRef: options.workRightsProofRef }),
   });
   if (!submitted.ok) throw new Error("seedVerifiedIdentity: submit failed");
   const reviewed = await store.review("iv-detail-1", {
@@ -918,6 +943,12 @@ async function seedVerifiedIdentity(options?: {
   if (!reviewed.ok) throw new Error("seedVerifiedIdentity: review failed");
   if (options?.idPhotoDeleted === true) {
     await store.markIdPhotoDeleted("iv-detail-1", new Date("2026-12-03T00:00:00Z"));
+  }
+  if (options?.workRightsProofDeleted === true) {
+    await store.markWorkRightsProofDeleted(
+      "iv-detail-1",
+      new Date("2026-12-03T00:00:00Z"),
+    );
   }
 }
 
@@ -987,6 +1018,19 @@ function renderIdentity(data: LoaderData): string {
   return renderToStaticMarkup(createElement(RouterProvider, { router }));
 }
 
+/**
+ * loader 下发的银行账户视图渲染成 HTML（与页面用的是同一个组件）：纯展示
+ * 区块，没有表单，不需要 Router 上下文。
+ */
+function renderBank(data: LoaderData): string {
+  return renderToStaticMarkup(
+    createElement(WorkerBankAccountSection, {
+      lang: data.lang,
+      bankAccount: data.bankAccount as WorkerBankAccountView | null,
+    }),
+  );
+}
+
 /** 一条用假密文（形状对、解不开，同种子数据）通过审核的核验记录。 */
 async function seedVerifiedIdentityWithFakeCiphertext(): Promise<void> {
   const store = state.identityStore!;
@@ -1031,6 +1075,9 @@ describe("/operator/workers/:id loader：身份核验区块", () => {
         idPhotoDeleted: false,
         idPhotoSrc: `/photos/${DETAIL_ID_PHOTO_REF}`,
         selfieSrc: `/photos/${DETAIL_SELFIE_REF}`,
+        // 没上传证明（#2825）：按没有处理，整行不渲染。
+        workRightsProofDeleted: false,
+        workRightsProofSrc: null,
       });
     },
   );
@@ -1320,8 +1367,227 @@ describe("/operator/workers/:id loader：身份核验区块", () => {
   });
 });
 
+// ---- 银行账户区块（#2825，UAT R4 Q2 1/2）----------------------------------
+
+// 明显的假账号（票面 Watch out：不写真实账号）。掩码（maskNzBankAccount）
+// 只留银行码 31 与账号尾两位 48、后缀尾两位 05，完整账号与掩码没有长于
+// 3 位的公共子串，「不含完整账号」的否定断言不会空过。
+const DETAIL_BANK_FULL = "31-4782-9931548-705";
+const DETAIL_BANK_MASKED = "31-••••-•••••48-05";
+const DETAIL_BANK_NAME = "Serena Worker";
+
+/** 给 WORKER_ID 存一条银行账户（掩码由 saveWorkerBankAccount 生成）。 */
+async function seedBankAccount(): Promise<void> {
+  await state.repo!.saveWorkerBankAccount(
+    {
+      userId: WORKER_ID,
+      accountName: DETAIL_BANK_NAME,
+      accountNumber: DETAIL_BANK_FULL,
+    },
+    new Date("2026-12-06T05:00:00Z"),
+  );
+}
+
+describe("/operator/workers/:id loader：银行账户区块（#2825）", () => {
+  it("general：有账户时下发户名、掩码与拼好的更新时间；完整账号与中段不在整份 .data 里", async () => {
+    await seedWorkers(state.repo!);
+    await seedBankAccount();
+
+    const data = await loadDetail("general");
+
+    expect(data.bankAccount).toEqual({
+      accountName: DETAIL_BANK_NAME,
+      accountNumberMasked: DETAIL_BANK_MASKED,
+      updatedAtLabel: "6 Dec 2026, 6:00 pm",
+    });
+    // 先断言掩码在（目标存在），否定断言才不空过（#1101）：只有掩码，
+    // 完整账号与被掩掉的中段都不在整份下发数据里（ADR 0015）。
+    const serialized = JSON.stringify(lastLoaderData);
+    expect(serialized).toContain(DETAIL_BANK_MASKED);
+    expect(serialized).not.toContain(DETAIL_BANK_FULL);
+    expect(serialized).not.toContain("9931548");
+  });
+
+  it("finance：同样放行、同样只下发掩码，页面与 .data 不含完整账号", async () => {
+    await seedWorkers(state.repo!);
+    await seedBankAccount();
+
+    const data = await loadDetail("finance");
+
+    expect(data.bankAccount).toEqual({
+      accountName: DETAIL_BANK_NAME,
+      accountNumberMasked: DETAIL_BANK_MASKED,
+      updatedAtLabel: "6 Dec 2026, 6:00 pm",
+    });
+    const serialized = JSON.stringify(lastLoaderData);
+    expect(serialized).toContain(DETAIL_BANK_MASKED);
+    expect(serialized).not.toContain(DETAIL_BANK_FULL);
+  });
+
+  it("没填过银行账户：bankAccount 为 null", async () => {
+    await seedWorkers(state.repo!);
+
+    const data = await loadDetail("general");
+
+    expect(data.bankAccount).toBeNull();
+  });
+
+  it("render（en）：有账户时卡片按元素各显示一次户名、掩码、更新时间，HTML 不含完整账号", async () => {
+    await seedWorkers(state.repo!);
+    await seedBankAccount();
+
+    const data = await loadDetail("general");
+
+    const html = renderBank(data);
+    // 目标存在且唯一，否定断言才不空过（#1101）。
+    expect(html.match(/data-testid="operator-worker-bank-account"/g)).toHaveLength(1);
+    expect(html.match(/data-testid="operator-worker-bank-account-name"/g)).toHaveLength(1);
+    expect(html.match(/data-testid="operator-worker-bank-account-number"/g)).toHaveLength(1);
+    expect(html.match(/data-testid="operator-worker-bank-account-updated-at"/g)).toHaveLength(1);
+    expect(html).toContain(DETAIL_BANK_NAME);
+    expect(html).toContain(DETAIL_BANK_MASKED);
+    expect(html).toContain("6 Dec 2026, 6:00 pm");
+    expect(html).not.toContain(DETAIL_BANK_FULL);
+    // 「未填写」的空态分支不渲染。
+    expect(html.match(/data-testid="operator-worker-bank-account-empty"/g)).toBeNull();
+  });
+
+  it("render（zh-CN）：没填过显示「未填写银行账户」，卡片与掩码都不出现", async () => {
+    await seedWorkers(state.repo!);
+
+    const data = await loadDetail("general", "zh-CN");
+
+    const html = renderBank(data);
+    expect(html.match(/data-testid="operator-worker-bank-account-empty"/g)).toHaveLength(1);
+    expect(html).toContain("未填写银行账户");
+    // 有账户的卡片与掩码都不出现（先确认空态目标唯一，否定断言不空过）。
+    expect(html.match(/data-testid="operator-worker-bank-account"/g)).toBeNull();
+  });
+});
+
+// ---- 工作权利证明文件（#2825，UAT R4 Q2 1/2）------------------------------
+
+const DETAIL_PROOF_REF = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d";
+
+describe("/operator/workers/:id loader：工作权利证明文件（#2825）", () => {
+  it("记录带证明且未删：workRightsProofSrc 是 /photos/<ref>", async () => {
+    await seedWorkers(state.repo!);
+    await seedVerifiedIdentity({ workRightsProofRef: DETAIL_PROOF_REF });
+
+    const data = await loadDetail("general");
+
+    expect(data.identity.details!.workRightsProofDeleted).toBe(false);
+    expect(data.identity.details!.workRightsProofSrc).toBe(
+      `/photos/${DETAIL_PROOF_REF}`,
+    );
+  });
+
+  it("证明已按保留期删除：deleted 为 true、src 为 null（删除只写时间戳不清 ref，同证件照口径）", async () => {
+    await seedWorkers(state.repo!);
+    await seedVerifiedIdentity({
+      workRightsProofRef: DETAIL_PROOF_REF,
+      workRightsProofDeleted: true,
+    });
+
+    const data = await loadDetail("general");
+
+    expect(data.identity.details!.workRightsProofDeleted).toBe(true);
+    expect(data.identity.details!.workRightsProofSrc).toBeNull();
+  });
+
+  it("ref 形状不合格（种子占位值）：按没有证明处理，不显示「已删除」", async () => {
+    await seedWorkers(state.repo!);
+    await seedVerifiedIdentity({ workRightsProofRef: "seed-proof-placeholder" });
+
+    const data = await loadDetail("general");
+
+    expect(data.identity.details!.workRightsProofDeleted).toBe(false);
+    expect(data.identity.details!.workRightsProofSrc).toBeNull();
+    const html = renderIdentity(data);
+    expect(
+      html.match(/data-testid="operator-worker-identity-work-rights-proof/g),
+    ).toBeNull();
+  });
+
+  it("没上传证明：两个字段都是空，整行不渲染", async () => {
+    await seedWorkers(state.repo!);
+    await seedVerifiedIdentity();
+
+    const data = await loadDetail("general");
+
+    expect(data.identity.details!.workRightsProofDeleted).toBe(false);
+    expect(data.identity.details!.workRightsProofSrc).toBeNull();
+    const html = renderIdentity(data);
+    expect(
+      html.match(/data-testid="operator-worker-identity-work-rights-proof/g),
+    ).toBeNull();
+  });
+
+  it("render（en）：有证明时按元素渲染可点开的图片，alt 是完整文案", async () => {
+    await seedWorkers(state.repo!);
+    await seedVerifiedIdentity({ workRightsProofRef: DETAIL_PROOF_REF });
+
+    const data = await loadDetail("general");
+
+    const html = renderIdentity(data);
+    // 图片恰好一张，链接指向 /photos/<ref>；「已删除」分支不渲染。
+    expect(
+      html.match(/data-testid="operator-worker-identity-work-rights-proof"/g),
+    ).toHaveLength(1);
+    expect(html).toContain(`href="/photos/${DETAIL_PROOF_REF}"`);
+    expect(html).toContain("Work rights proof submitted by the Worker");
+    expect(
+      html.match(
+        /data-testid="operator-worker-identity-work-rights-proof-deleted"/g,
+      ),
+    ).toBeNull();
+  });
+
+  it("render（zh-CN）：已删除显示「工作权利证明已删除」，图片不渲染", async () => {
+    await seedWorkers(state.repo!);
+    await seedVerifiedIdentity({
+      workRightsProofRef: DETAIL_PROOF_REF,
+      workRightsProofDeleted: true,
+    });
+
+    const data = await loadDetail("general", "zh-CN");
+
+    const html = renderIdentity(data);
+    expect(
+      html.match(
+        /data-testid="operator-worker-identity-work-rights-proof-deleted"/g,
+      ),
+    ).toHaveLength(1);
+    expect(html).toContain("工作权利证明已删除");
+    expect(
+      html.match(/data-testid="operator-worker-identity-work-rights-proof"/g),
+    ).toBeNull();
+  });
+
+  it("render（en）：已删除显示「Work rights proof deleted」，图片不渲染", async () => {
+    await seedWorkers(state.repo!);
+    await seedVerifiedIdentity({
+      workRightsProofRef: DETAIL_PROOF_REF,
+      workRightsProofDeleted: true,
+    });
+
+    const data = await loadDetail("general");
+
+    const html = renderIdentity(data);
+    expect(
+      html.match(
+        /data-testid="operator-worker-identity-work-rights-proof-deleted"/g,
+      ),
+    ).toHaveLength(1);
+    expect(html).toContain("Work rights proof deleted");
+    expect(
+      html.match(/data-testid="operator-worker-identity-work-rights-proof"/g),
+    ).toBeNull();
+  });
+});
+
 describe("/operator/workers/:id loader：身份核验查库次数固定", () => {
-  it("五个核验方法各 1 次、getUsersByIds 仍 1 次；记录加多、有驳回、有无 hold 都不变", async () => {
+  it("五个核验方法与证明查询、getWorkerBankAccount 各 1 次、getUsersByIds 仍 1 次；记录加多、有驳回、有无 hold 都不变", async () => {
     const { route, commitLogin } = await loadRoute();
     await seedWorkers(state.repo!);
     await seedVerifiedIdentity();
@@ -1340,6 +1606,9 @@ describe("/operator/workers/:id loader：身份核验查库次数固定", () => 
     expect(countedStore.calls.latestRejectedFor).toBe(1);
     expect(countedStore.calls.retentionHoldFor).toBe(1);
     expect(countedStore.calls.undeletedIdPhotosFor).toBe(1);
+    // 工作权利证明（#2825）与银行账户也是固定各 1 次，不随记录数增长。
+    expect(countedStore.calls.undeletedWorkRightsProofsFor).toBe(1);
+    expect(countedRepo.calls.getWorkerBankAccount).toBe(1);
     // 头像照旧走 currentAvatarRef，也是固定 1 次。
     expect(countedStore.calls.currentAvatarRef).toBe(1);
     expect(countedRepo.calls.getUsersByIds).toBe(1);
@@ -1372,6 +1641,8 @@ describe("/operator/workers/:id loader：身份核验查库次数固定", () => 
     expect(countedStore.calls.latestRejectedFor).toBe(1);
     expect(countedStore.calls.retentionHoldFor).toBe(1);
     expect(countedStore.calls.undeletedIdPhotosFor).toBe(1);
+    expect(countedStore.calls.undeletedWorkRightsProofsFor).toBe(1);
+    expect(countedRepo.calls.getWorkerBankAccount).toBe(1);
     expect(countedStore.calls.currentAvatarRef).toBe(1);
     expect(countedRepo.calls.getUsersByIds).toBe(1);
 
@@ -1383,6 +1654,8 @@ describe("/operator/workers/:id loader：身份核验查库次数固定", () => 
     await route.loader(loaderArgs({ Cookie: cookie }));
 
     expect(countedStore.calls.retentionHoldFor).toBe(1);
+    expect(countedStore.calls.undeletedWorkRightsProofsFor).toBe(1);
+    expect(countedRepo.calls.getWorkerBankAccount).toBe(1);
     expect(countedRepo.calls.getUsersByIds).toBe(1);
   });
 });
