@@ -7,7 +7,16 @@ import { describe, expect, it, vi } from "vitest";
 
 import { createDisputes, InMemoryDisputeStore } from "../core/dispute";
 import type { DisputeRecord } from "../core/dispute";
-import { FakeClock, InMemoryPhotoStore, InMemoryRepository } from "../core/fakes";
+import {
+  FakeClock,
+  FakeNotifier,
+  FakePaymentGateway,
+  FakeSmsSender,
+  InMemoryPhotoStore,
+  InMemoryRepository,
+} from "../core/fakes";
+import { withInstantPayment } from "../core/fakes/instant-payment";
+import { createMarketplace } from "../core/marketplace";
 import { preconditionOf } from "../core/marketplace/shared";
 import { locationCheck } from "../core/location-check";
 import type { Assignment, Job } from "../core/ports";
@@ -640,5 +649,100 @@ describe("loadOperatorJobDetail 的事件记录（#2821）", () => {
     // 整个 detail（含 events）不带任何原始定位。
     expect(JSON.stringify(detail)).not.toContain('"lat"');
     expect(JSON.stringify(detail)).not.toContain('"checkInLocation"');
+  });
+});
+
+// #2824：取消事件走真实命令层（不用存储直写造数）——发布（plumbing）→
+// Grab → 窗口内带定位 Check-in → Requester cancelJob，loadOperatorJobDetail
+// 从账本与 Assignment 推导出取消事件（谁取消、何时、退款与 Call-out 金额）。
+describe("loadOperatorJobDetail 的事件记录：取消（#2824）", () => {
+  const T_NOW = new Date("2026-12-08T08:00:00.000Z");
+  const TIME_WINDOW = {
+    start: new Date("2026-12-09T08:00:00.000Z"),
+    end: new Date("2026-12-09T12:00:00.000Z"),
+  };
+
+  it("Check-in 后 Requester 取消：cancel 事件带取消时刻、退款与 Call-out 金额，时间线按时刻排序", async () => {
+    const clock = new FakeClock(T_NOW);
+    const repo = new InMemoryRepository();
+    const marketplace = withInstantPayment(
+      createMarketplace({
+        clock,
+        repo,
+        payments: new FakePaymentGateway(),
+        notifier: new FakeNotifier(),
+        photos: new InMemoryPhotoStore(),
+        sms: new FakeSmsSender(),
+        dueRules: [],
+      }),
+    );
+    // plumbing 预置要求 plumber（#717）：给 worker-1 造一张有效 Credential 再 Grab。
+    await repo.createWorkerCredential({
+      id: "wc-plumber-for-grab-worker-1",
+      workerId: "worker-1",
+      typeId: "plumber",
+      licenceNumber: "PL-GRAB",
+      photoRef: "photo-plumber-grab",
+      status: "verified",
+      expiresAt: new Date(T_NOW.getTime() + 90 * 24 * 3600_000),
+      reviewedBy: "operator-1",
+      reviewedAt: T_NOW,
+      submittedAt: T_NOW,
+    });
+    const job = await marketplace.publishJob({
+      requesterId: "requester-1",
+      title: "Fix a tap",
+      description: { text: "Kitchen tap leaks", lang: "en" },
+      price: 10_000,
+      categoryId: "plumbing",
+      timeWindow: TIME_WINDOW,
+    });
+    const assignment = await marketplace.grab("worker-1", job.id);
+    // 窗口内带定位 Check-in：之后取消按 Grab 后取消分账（ADR 0004）。
+    const checkedInAt = new Date("2026-12-09T08:15:00.000Z");
+    clock.set(checkedInAt);
+    await marketplace.checkIn("worker-1", assignment.id, {
+      beforePhotos: [
+        {
+          data: new TextEncoder().encode("before-photo-bytes"),
+          capturedAt: checkedInAt,
+        },
+      ],
+      location: {
+        lat: -36.848461,
+        lng: 174.763331,
+        accuracyM: 12.6,
+        capturedAt: checkedInAt,
+      },
+    });
+    clock.advance(60_000);
+    const cancelledAt = clock.now();
+    await marketplace.cancelJob("requester-1", job.id);
+
+    const detail = await loadOperatorJobDetail(
+      repo,
+      job.id,
+      cancelledAt,
+      disputesFor(repo).disputes,
+    );
+
+    const cancel = detail?.events.find(
+      (event): event is Extract<OperatorJobEvent, { kind: "cancel" }> =>
+        event.kind === "cancel",
+    );
+    // plumbing 预置 Call-out Fee $80：退款 = 价格 − Call-out（不是全额退款）。
+    expect(cancel).toEqual({
+      at: cancelledAt,
+      kind: "cancel",
+      by: "requester",
+      refundCents: 2_000,
+      callOutCents: 8_000,
+      fullRefund: false,
+    });
+    expect(detail?.events.map((event) => event.kind)).toEqual([
+      "grab",
+      "checkIn",
+      "cancel",
+    ]);
   });
 });
