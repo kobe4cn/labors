@@ -370,13 +370,17 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       note: variation.note,
       proposedAt: formatDateTime(variation.proposedAt, lang),
     })),
-    // 没有记录、或记录还没有说明，都是 null（页面显示同一个空态）。
-    // statement 下发原文 text，译文缺失时省掉键（序列化后同形）。
+    // 没有记录、或记录还没有说明且不是两次打回，都是 null（页面显示
+    // 同一个空态）。source 标明说明来自记录还是 Requester 打回时填的
+    //（#2805，页面据此出标注）。statement 下发原文 text，译文缺失时
+    // 省掉键（序列化后同形）——回落的原因也是 LocalizedText，按阅读者
+    // 语言翻译的这段不用改。
     dispute:
       evidence.dispute === undefined
         ? null
         : {
             statement: evidence.dispute.statement.text,
+            source: evidence.dispute.source,
             ...(translatedStatement === undefined
               ? {}
               : { translatedStatement }),
@@ -1972,6 +1976,16 @@ export default function OperatorDisputeEvidencePage() {
           <EmptyState title={t(lang, "operator.disputeEvidence.empty.dispute")} />
         ) : (
           <div className="mt-2 flex flex-col gap-2">
+            {/* 说明来自 Requester 第二次打回时填的原因（#2805，没有
+                Dispute 记录）时先出标注，说明来源。 */}
+            {dispute.source === "requesterRejection" && (
+              <p className="text-xs text-muted-foreground">
+                {t(
+                  lang,
+                  "operator.disputeEvidence.dispute.fromRequesterRejection",
+                )}
+              </p>
+            )}
             <TranslatedText
               lang={lang}
               original={dispute.statement}

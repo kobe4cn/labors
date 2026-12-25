@@ -32,6 +32,7 @@ import type {
   User,
   VariationStatus,
 } from "../core/ports";
+import { disputeOrigin } from "./disputes";
 
 export type DisputeEvidenceRepo = Pick<
   Repository,
@@ -71,14 +72,19 @@ export interface VariationView {
 }
 
 /**
- * Dispute 说明区块：没有记录，或记录还没有说明（ensure 惰性建出的空
- * 记录、说明照片上传失败的降级，#427 decided）时 undefined——两种情况
- * 页面显示同一个空态，路由不下发区分。
+ * Dispute 说明区块：记录里有说明时是记录里的（source = "record"）；
+ * 没有记录、或记录还没有说明（ensure 惰性建出的空记录、说明照片上传
+ * 失败的降级，#427 decided）且来源是两次打回时，回落到最后一条打回的
+ * 原因与照片（source = "requesterRejection"，#2805——Requester 第二次
+ * 打回点「Open a Dispute」填的内容存在 Rejection 上、不写 Dispute
+ * 记录）；其余 undefined——页面显示同一个空态，路由不下发区分。
  */
 export interface DisputeStatementView {
   /** 说明 LocalizedText（原文和语言，#810 起不下发 .text）：译文由路由按阅读者语言取。 */
   statement: LocalizedText;
   photos: string[];
+  /** 说明来自 Dispute 记录还是 Requester 打回时填的（#2805，页面据此出标注）。 */
+  source: "record" | "requesterRejection";
 }
 
 /** 一条聊天消息：正文 LocalizedText（原文和语言）与时刻（发送人由路由按用户文案键显示）。 */
@@ -325,6 +331,39 @@ function mapPointOf(location: GeoFix | undefined): MapPoint | null {
 }
 
 /**
+ * Dispute 说明区块的取值（#2805）：优先记录里的说明；没有说明且来源是
+ * 两次打回（disputeOrigin：两次打回自动进 disputed、Requester 的原因
+ * 存最后一条 Rejection 上）时回落到最后一条打回的原因与照片；其余
+ * undefined。不新增查库：assignment 与 record 都是已读出的数据。
+ */
+function disputeStatementView(
+  assignment: Assignment,
+  record: DisputeRecord | undefined,
+): DisputeStatementView | undefined {
+  if (record?.statement !== undefined) {
+    return {
+      statement: record.statement,
+      photos: [...record.photoRefs],
+      source: "record",
+    };
+  }
+  // 已升级、No-show、Worker 发起（raisedBy 有值）、Rework 已下达都不是
+  // 两次打回，保持原来的空态。
+  if (disputeOrigin(assignment, record) !== "twoRejections") {
+    return undefined;
+  }
+  const last = assignment.rejections.at(-1);
+  if (last === undefined) {
+    return undefined;
+  }
+  return {
+    statement: last.reason,
+    photos: [...last.photoRefs],
+    source: "requesterRejection",
+  };
+}
+
+/**
  * 读一条 Assignment 的证据历史。Assignment 不存在（含 id 形状非法——
  * 仓库的 getAssignment 先过 isPlausibleId）时返回 undefined，且不查
  * Dispute 与聊天：PostgresChatStore.listByAssignment 不校验 id（%00 会
@@ -386,11 +425,9 @@ export async function loadDisputeEvidence(
       note: variation.note.text,
       proposedAt: variation.proposedAt,
     })),
-    // 没有记录、或记录还没有说明，都归为未填写（空态由页面渲染）。
-    dispute:
-      record?.statement === undefined
-        ? undefined
-        : { statement: record.statement, photos: [...record.photoRefs] },
+    // 记录里有说明用记录的；两次打回没有记录说明时回落到最后一条打回
+    //（#2805），其余空态由页面渲染。
+    dispute: disputeStatementView(assignment, record),
     chat: messages.map((message) => ({
       id: message.id,
       senderId: message.senderId,
