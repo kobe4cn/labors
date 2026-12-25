@@ -40,6 +40,7 @@ import type {
   CredentialType,
   ExternalRefundRegistration,
   ExternalRefundRegistrationResult,
+  FeeRateSchedule,
   GatewayRefundEventInput,
   GatewayRefundEventWriteResult,
   GatewayRefundEventRecord,
@@ -190,6 +191,7 @@ type RatingRow = typeof schema.ratings.$inferSelect;
 type TierRuleRow = typeof schema.tierRules.$inferSelect;
 type OpenPhaseConfigRow = typeof schema.openPhaseConfig.$inferSelect;
 type AutoGrabConfigRow = typeof schema.autoGrabConfig.$inferSelect;
+type FeeRateScheduleRow = typeof schema.feeRateSchedules.$inferSelect;
 type JobOpenPhaseRow = typeof schema.jobOpenPhases.$inferSelect;
 type RequesterMarkRow = typeof schema.requesterWorkerMarks.$inferSelect;
 type AdditionalBonusRow = typeof schema.additionalBonuses.$inferSelect;
@@ -991,6 +993,25 @@ function autoGrabConfigFromRow(row: AutoGrabConfigRow): AutoGrabConfig {
     minIntervalMinutes: row.minIntervalMinutes,
     minReliability: row.minReliability,
   };
+}
+
+/** fee_rate_schedules 行到 FeeRateSchedule 的映射（#2883）。 */
+function feeRateScheduleFromRow(row: FeeRateScheduleRow): FeeRateSchedule {
+  const schedule: FeeRateSchedule = {
+    id: row.id,
+    effectiveFrom: row.effectiveFrom,
+    rates: {
+      serviceFee: { bps: row.serviceFeeBps, fixed: row.serviceFeeFixed },
+      paymentFee: { bps: row.paymentFeeBps, fixed: row.paymentFeeFixed },
+    },
+    createdAt: row.createdAt,
+  };
+  // created_by 可空：NULL 是迁移写入的初始行（表示「系统」），不放键
+  // （契约用 toEqual 比较，与 fake 的返回形状一致）。
+  if (row.createdBy !== null) {
+    schedule.createdBy = row.createdBy;
+  }
+  return schedule;
 }
 
 /** job_open_phases 行到 JobOpenPhase 的映射（#735）。 */
@@ -5260,6 +5281,40 @@ export class PostgresRepository implements Repository {
           minReliability: config.minReliability,
         },
       });
+  }
+
+  async listFeeRateSchedules(): Promise<FeeRateSchedule[]> {
+    // 每次读库（多实例约束：不在进程里缓存配置）；生效解析在
+    // effectiveFeeRates（core/fee-rates.ts）。
+    const rows = await this.db
+      .select()
+      .from(schema.feeRateSchedules)
+      .orderBy(
+        asc(schema.feeRateSchedules.effectiveFrom),
+        asc(schema.feeRateSchedules.createdAt),
+      );
+    return rows.map(feeRateScheduleFromRow);
+  }
+
+  async appendFeeRateSchedule(
+    input: Omit<FeeRateSchedule, "id">,
+  ): Promise<FeeRateSchedule> {
+    // 只追加（ADR 0033）：没有 update / delete，撤销未生效排期是追加
+    // 一条当前值。范围校验在 core/fee-rates.ts，列约束兜底 ≥ 0。
+    const rows = await this.db
+      .insert(schema.feeRateSchedules)
+      .values({
+        id: crypto.randomUUID(),
+        effectiveFrom: input.effectiveFrom,
+        serviceFeeBps: input.rates.serviceFee.bps,
+        serviceFeeFixed: input.rates.serviceFee.fixed,
+        paymentFeeBps: input.rates.paymentFee.bps,
+        paymentFeeFixed: input.rates.paymentFee.fixed,
+        createdBy: input.createdBy ?? null,
+        createdAt: input.createdAt,
+      })
+      .returning();
+    return feeRateScheduleFromRow(rows[0]);
   }
 
   async saveJobOpenPhase(jobId: string, phase: JobOpenPhase): Promise<void> {

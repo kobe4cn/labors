@@ -1,0 +1,128 @@
+// 全局费率（#2883，GLOSSARY「Service Fee」「Payment Fee」，ADR 0033）：
+// 全平台一套 Service Fee 与支付手续费的费率，财务排期预先配置、读取时
+// 解析生效（不加调度任务，符合多实例约定）。排期只追加：撤销一条未
+// 生效的排期不删行，在同一生效时刻追加一条当前值。纯 TS，不 import
+// 数据库（ADR 0005）；两种费用都用 serviceFeeFor 算（接入在 #2878）。
+
+import type { Cents } from "./money";
+import type { FeeRateSchedule, FeeRates } from "./ports";
+
+/**
+ * 全局费率初始值（#2883）：与迁移写入的初始行（drizzle/0101，
+ * id `initial`）完全一致。上线前要按 Stripe 账户的实际费率核对（#512）；
+ * 改这里的数值要连迁移一起改。
+ */
+export const DEFAULT_FEE_RATES: FeeRates = {
+  serviceFee: { bps: 500, fixed: 0 },
+  paymentFee: { bps: 270, fixed: 30 },
+};
+
+/**
+ * 费率百分比上限：30%（bps）。与 app/operator/category-form.ts 的
+ * MAX_FEE_PERCENT_BPS 数值一致；合并成一处留给 #2877，本票不改它。
+ */
+export const MAX_FEE_RATE_BPS = 3_000;
+
+/**
+ * 固定额上限：NZ$10（分）。与 app/operator/category-form.ts 的
+ * MAX_FEE_FIXED_CENTS 数值一致；合并成一处留给 #2877，本票不改它。
+ */
+export const MAX_FEE_RATE_FIXED_CENTS: Cents = 1_000;
+
+/** 排期的最远生效时刻：now 起最多 366 天。 */
+const MAX_SCHEDULE_AHEAD_DAYS = 366;
+
+const DAY_MS = 86_400_000;
+
+/**
+ * 生效费率（#2883）：取 effectiveFrom ≤ at 中最晚的一条；生效时刻相同
+ * 取 createdAt 最晚的（排期只追加，同刻重排即取最后录入的一条）。没有
+ * 一条已生效时回落 DEFAULT_FEE_RATES。返回副本，改结果不动排期。
+ */
+export function effectiveFeeRates(
+  schedules: readonly FeeRateSchedule[],
+  at: Date,
+): FeeRates {
+  let best: FeeRateSchedule | undefined;
+  for (const schedule of schedules) {
+    if (schedule.effectiveFrom.getTime() > at.getTime()) continue;
+    if (
+      best === undefined ||
+      schedule.effectiveFrom.getTime() > best.effectiveFrom.getTime() ||
+      (schedule.effectiveFrom.getTime() === best.effectiveFrom.getTime() &&
+        schedule.createdAt.getTime() >= best.createdAt.getTime())
+    ) {
+      best = schedule;
+    }
+  }
+  const rates = best === undefined ? DEFAULT_FEE_RATES : best.rates;
+  return {
+    serviceFee: { ...rates.serviceFee },
+    paymentFee: { ...rates.paymentFee },
+  };
+}
+
+/** validateFeeRateSchedule 覆盖的字段。 */
+export type FeeRateScheduleField =
+  | "effectiveFrom"
+  | "serviceFee.bps"
+  | "serviceFee.fixed"
+  | "paymentFee.bps"
+  | "paymentFee.fixed";
+
+/** validateFeeRateSchedule 的拒绝原因。 */
+export type FeeRateScheduleErrorCode =
+  | "not-date"
+  | "in-the-past"
+  | "too-far-future"
+  | "not-integer"
+  | "out-of-range";
+
+/** 校验结果：通过时 ok，失败时给出第一个出错字段与原因。 */
+export type FeeRateScheduleValid =
+  | { ok: true }
+  | { ok: false; field: FeeRateScheduleField; code: FeeRateScheduleErrorCode };
+
+/**
+ * 校验一条新排期（#2883，#2877 的财务配置页接入）：effectiveFrom 必须
+ * ≥ now（不允许补写过去时刻）且不晚于 now + 366 天；比例是 0–3000 的
+ * 整数、固定额是 0–1000 分的整数（上限与 Category 单独费率一致）。
+ * 输入来自表单等不可信来源：非数值、小数、缺键、非法 Date 都拒绝。
+ */
+export function validateFeeRateSchedule(
+  input: Omit<FeeRateSchedule, "id">,
+  now: Date,
+): FeeRateScheduleValid {
+  const candidate = input as Partial<FeeRateSchedule> | null | undefined;
+  const effectiveFrom = candidate?.effectiveFrom;
+  if (
+    !(effectiveFrom instanceof Date) ||
+    Number.isNaN(effectiveFrom.getTime())
+  ) {
+    return { ok: false, field: "effectiveFrom", code: "not-date" };
+  }
+  if (effectiveFrom.getTime() < now.getTime()) {
+    return { ok: false, field: "effectiveFrom", code: "in-the-past" };
+  }
+  if (
+    effectiveFrom.getTime() >
+    now.getTime() + MAX_SCHEDULE_AHEAD_DAYS * DAY_MS
+  ) {
+    return { ok: false, field: "effectiveFrom", code: "too-far-future" };
+  }
+  const rates = candidate?.rates;
+  for (const base of ["serviceFee", "paymentFee"] as const) {
+    const rate = rates?.[base];
+    for (const key of ["bps", "fixed"] as const) {
+      const value = rate?.[key];
+      if (typeof value !== "number" || !Number.isInteger(value)) {
+        return { ok: false, field: `${base}.${key}`, code: "not-integer" };
+      }
+      const max = key === "bps" ? MAX_FEE_RATE_BPS : MAX_FEE_RATE_FIXED_CENTS;
+      if (value < 0 || value > max) {
+        return { ok: false, field: `${base}.${key}`, code: "out-of-range" };
+      }
+    }
+  }
+  return { ok: true };
+}

@@ -708,6 +708,13 @@
       "when": 1798207193899,
       "tag": "0100_concerned_captain_britain",
       "breakpoints": true
+    },
+    {
+      "idx": 101,
+      "version": "7",
+      "when": 1798210811538,
+      "tag": "0101_fee_rate_schedules",
+      "breakpoints": true
     }
   ]
 }
