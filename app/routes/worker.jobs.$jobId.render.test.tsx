@@ -65,6 +65,13 @@ const DETAIL = {
   // 签证到期日（#2757）：primary 是 visaExpiresBeforeJob 时非 null，其余
   // 原因和无原因都是 null。
   visaExpiresOn: null as string | null,
+  // 暂停原因与恢复时刻（#2815 X9）：primary 是 suspended 时非 null——
+  // cause 是 loader 算出的原因码，untilText 是服务端格式化好的恢复时刻
+  //（页面不再自己换算时区）。
+  suspension: null as {
+    cause: "abandonment" | "noShow" | "mixed";
+    untilText: string;
+  } | null,
   // Requester 的 Bad-faith Flag（#439）：loader 总会下发，未标记是 false。
   requesterFlagged: false,
   // Job 发布照片（#2268）：loader 总会下发，不可见 / 没有照片是空数组。
@@ -702,20 +709,101 @@ describe("/worker/jobs/:jobId 渲染：Grab 被平台限制拦下（action 409 g
     );
   });
 
-  // #898：Reliability 暂停 / 低分的拒绝。文案不带分数与暂停到期日
-  //（t 不支持插值，错误也不携带 suspendedUntil）。
-  it("suspended（en）：显示暂停文案，按钮仍可点（不是 Already grabbed）", () => {
-    const html = renderDetail(DETAIL, "en", { grabRejected: "suspended" });
+  // #898 / #2815 X9：Reliability 暂停的拒绝按原因写明恢复时刻（en 用
+  // abandonment 文案）；reliabilityLow 仍是单条低分文案（不带分数）。
+  // 暂停恢复时刻由 loader 格式化好下发（SuspensionNotice.untilText），
+  // 页面用 fillTemplate 填 {until}。
+  it("suspended（en）：显示按原因的暂停文案并写明恢复时刻，按钮仍可点（不是 Already grabbed）", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        suspension: {
+          cause: "abandonment" as const,
+          untilText: "17 Jan 2027, 9:00 pm",
+        },
+      },
+      "en",
+      { grabRejected: "suspended" },
+    );
 
     // renderToStaticMarkup 把撇号转义成 &#x27;，断言按转义后的原文比。
     expect(html).toContain(
-      "You&#x27;ve abandoned jobs too many times recently, so you can&#x27;t grab jobs for a while.",
+      "You&#x27;ve abandoned jobs too many times recently, so you can&#x27;t grab new jobs until 17 Jan 2027, 9:00 pm.",
     );
+    // 占位符已被替换，不残留 {until}。
+    expect(html).not.toContain("{until}");
     expect(html).toContain('role="alert"');
     expect(html).toContain("Grab this job");
     expect(html).not.toContain("Already grabbed");
     expect(html.match(/<form[^>]*method="post"/g)).toHaveLength(1);
     expect(html).not.toMatch(/<button[^>]*disabled/);
+  });
+
+  it("suspended noShow（zh-CN）：提示按元素断言写明 No-show 原因与恢复时刻，按钮仍可点", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        suspension: {
+          cause: "noShow" as const,
+          untilText: "2027年1月18日 10:00 am",
+        },
+      },
+      "zh-CN",
+      { grabRejected: "suspended" },
+    );
+
+    // 恰一条 alert（先确认存在且唯一），再切出 alert 区块比对文案与
+    // 恢复时刻（写法同下面 banned 的用例）。
+    expect(html.match(/role="alert"/g)).toHaveLength(1);
+    const alert = html.slice(
+      html.indexOf('role="alert"'),
+      html.indexOf("<button"),
+    );
+    expect(alert).toContain("你近期多次被判定 No-show，到 2027年1月18日 10:00 am 恢复接单。");
+    expect(alert).not.toContain("{until}");
+    // 放弃原因的文案不在：只显示命中的那一条原因。
+    expect(alert).not.toContain("放弃工单");
+    expect(html).toContain("抢单");
+    expect(html.match(/<form[^>]*method="post"/g)).toHaveLength(1);
+    expect(html).not.toMatch(/<button[^>]*disabled/);
+  });
+
+  it("suspended mixed（en）：提示写明两种都有与恢复时刻，按钮仍可点", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        suspension: {
+          cause: "mixed" as const,
+          untilText: "17 Jan 2027, 9:00 pm",
+        },
+      },
+      "en",
+      { grabRejected: "suspended" },
+    );
+
+    expect(html.match(/role="alert"/g)).toHaveLength(1);
+    const alert = html.slice(
+      html.indexOf('role="alert"'),
+      html.indexOf("<button"),
+    );
+    expect(alert).toContain(
+      "You&#x27;ve abandoned jobs and been marked a No-show too many times recently, so you can&#x27;t grab new jobs until 17 Jan 2027, 9:00 pm.",
+    );
+    expect(html.match(/<form[^>]*method="post"/g)).toHaveLength(1);
+    expect(html).not.toMatch(/<button[^>]*disabled/);
+  });
+
+  // 竞态兜底（#2815 X9）：action 409 回 suspended 后 loader 重读、暂停
+  // 恰好到期——loader 不再报告暂停（suspension 是 null），此时不显示
+  // 任何暂停文案，也不回退旧的通用文案。
+  it("suspended 409 但 loader 已不报告暂停：不渲染暂停提示、无旧通用文案，按钮仍可点", () => {
+    const html = renderDetail(DETAIL, "en", { grabRejected: "suspended" });
+
+    expect(html.match(/role="alert"/g) ?? []).toHaveLength(0);
+    expect(html).not.toContain("abandoned jobs too many times");
+    expect(html).not.toContain("No-show too many times");
+    expect(html).toContain("Grab this job");
+    expect(html.match(/<form[^>]*method="post"/g)).toHaveLength(1);
   });
 
   it("reliabilityLow（zh-CN）：显示低分文案，按钮仍可点（zh 导航与按钮同字「抢单」，不用 not.toContain 判别按钮）", () => {
@@ -783,13 +871,23 @@ describe("/worker/jobs/:jobId 渲染：不能 Grab 的原因事先评估（#746�
   });
 
   it("suspended（en）：按钮禁用、恰好一条暂停提示、无 form；不出现缺 Credential 的文案（只显示一个）", () => {
-    const html = renderDetail({ ...DETAIL, grabBlocker: "suspended" }, "en");
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        grabBlocker: "suspended",
+        suspension: {
+          cause: "abandonment" as const,
+          untilText: "17 Jan 2027, 9:00 pm",
+        },
+      },
+      "en",
+    );
 
     // 提示先断言存在且唯一，再比对内容（renderToStaticMarkup 把撇号
     // 转义成 &#x27;，写法同上面 #898 的用例）。
     expect(html.match(/role="alert"/g)).toHaveLength(1);
     expect(html).toContain(
-      "You&#x27;ve abandoned jobs too many times recently, so you can&#x27;t grab jobs for a while.",
+      "You&#x27;ve abandoned jobs too many times recently, so you can&#x27;t grab new jobs until 17 Jan 2027, 9:00 pm.",
     );
     expect(html.match(/<button[^>]*disabled/g)).toHaveLength(1);
     expect(html).not.toContain("<form");
@@ -938,7 +1036,14 @@ describe("/worker/jobs/:jobId 渲染：不能 Grab 的原因事先评估（#746�
   // 原因相同（只有 409、没有新的原因）时不重复，仍只一条。
   it("preEvaluated 与 action 409 原因不同（UAT4 X5）：suspended 与 openPhase 两条提示都显示，按钮仍禁用、无 form", () => {
     const html = renderDetail(
-      { ...DETAIL, grabBlocker: "suspended" },
+      {
+        ...DETAIL,
+        grabBlocker: "suspended",
+        suspension: {
+          cause: "abandonment" as const,
+          untilText: "17 Jan 2027, 9:00 pm",
+        },
+      },
       "en",
       { grabRejected: "openPhase" },
     );
@@ -948,7 +1053,7 @@ describe("/worker/jobs/:jobId 渲染：不能 Grab 的原因事先评估（#746�
       "This job is open to higher-tier workers first. Try again shortly.",
     );
     expect(html).toContain(
-      "You&#x27;ve abandoned jobs too many times recently, so you can&#x27;t grab jobs for a while.",
+      "You&#x27;ve abandoned jobs too many times recently, so you can&#x27;t grab new jobs until 17 Jan 2027, 9:00 pm.",
     );
     expect(html.match(/<button[^>]*disabled/g)).toHaveLength(1);
     expect(html).not.toContain("<form");
@@ -956,7 +1061,14 @@ describe("/worker/jobs/:jobId 渲染：不能 Grab 的原因事先评估（#746�
 
   it("preEvaluated 与 action 409 原因相同（UAT4 X5）：suspended 只显示一条，不重复", () => {
     const html = renderDetail(
-      { ...DETAIL, grabBlocker: "suspended" },
+      {
+        ...DETAIL,
+        grabBlocker: "suspended",
+        suspension: {
+          cause: "abandonment" as const,
+          untilText: "17 Jan 2027, 9:00 pm",
+        },
+      },
       "en",
       { grabRejected: "suspended" },
     );

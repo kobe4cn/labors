@@ -88,11 +88,17 @@ export type ReliabilityFactor =
       claimId: string;
     };
 
-/** reliabilityFor 的结果：分数、逐条扣分记录、暂停到何时、Grab 受限原因。 */
+/** reliabilityFor 的结果：分数、逐条扣分记录、暂停到何时、暂停原因、
+ *  Grab 受限原因。 */
 export interface ReliabilityAssessment {
   readonly score: number;
   readonly factors: readonly ReliabilityFactor[];
   readonly suspendedUntil?: Date;
+  /** 暂停原因（#2815 X9）：窗口内计入的事件全是 Abandonment 是
+   *  abandonment、全是 No-show 是 noShow、两种都有是 mixed；只在
+   *  suspendedUntil 有值时返回。页面按它选拦截文案，调用方不要把
+   *  分数、事件明细一起透出去。 */
+  readonly suspensionCause?: "abandonment" | "noShow" | "mixed";
   readonly grabBlock?: "suspended" | "reliabilityLow";
 }
 
@@ -206,17 +212,31 @@ export function reliabilityFor(
 
   // 暂停只看 Abandonment 与 No-show 事件（#2548：No-show 同样计入；
   // Dispute 败诉、Recovery 都不触发）。达标时最近一次必然在窗口内，
-  // 暂停到它之后满 durationDays 天。
+  // 暂停到它之后满 durationDays 天。窗口内的事件连 kind 一起保留
+  //（#2815 X9）：全是一种就按它当原因（abandonment / noShow），两种
+  // 都有是 mixed。
   const suspensionCutoff = nowMs - config.suspension.withinDays * DAY_MS;
-  const suspendableAt = recent
+  const suspendable = recent
     .filter((event) => event.kind === "abandonment" || event.kind === "noShow")
-    .map((event) => event.at.getTime())
-    .filter((at) => at >= suspensionCutoff);
+    .filter((event) => event.at.getTime() >= suspensionCutoff);
   let suspendedUntil: Date | undefined;
-  if (suspendableAt.length >= config.suspension.count) {
+  let suspensionCause: ReliabilityAssessment["suspensionCause"];
+  if (suspendable.length >= config.suspension.count) {
     suspendedUntil = new Date(
-      Math.max(...suspendableAt) + config.suspension.durationDays * DAY_MS,
+      Math.max(...suspendable.map((event) => event.at.getTime())) +
+        config.suspension.durationDays * DAY_MS,
     );
+    const hasAbandonment = suspendable.some(
+      (event) => event.kind === "abandonment",
+    );
+    const hasNoShow = suspendable.some((event) => event.kind === "noShow");
+    if (hasAbandonment && hasNoShow) {
+      suspensionCause = "mixed";
+    } else if (hasNoShow) {
+      suspensionCause = "noShow";
+    } else {
+      suspensionCause = "abandonment";
+    }
   }
 
   let grabBlock: ReliabilityAssessment["grabBlock"];
@@ -228,5 +248,5 @@ export function reliabilityFor(
 
   return suspendedUntil === undefined
     ? { score, factors, grabBlock }
-    : { score, factors, suspendedUntil, grabBlock };
+    : { score, factors, suspendedUntil, suspensionCause, grabBlock };
 }

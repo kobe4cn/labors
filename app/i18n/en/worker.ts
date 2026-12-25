@@ -158,10 +158,17 @@ export default {
   // 缺少项的名称，再跟「去申请」链接。
   "worker.jobDetail.grabRejected.credentialMissing":
     "You don't have the credentials this job requires",
-  // Reliability 拦截（#898）：不带分数与暂停到期日（t 不支持插值，
-  // 错误也不携带 suspendedUntil；详情看「我的」页的 Reliability 卡片）。
-  "worker.jobDetail.grabRejected.suspended":
-    "You've abandoned jobs too many times recently, so you can't grab jobs for a while.",
+  // Reliability 拦截（#898，#2815 X9）：按暂停原因拆三条——窗口内计入
+  // 的事件全是 Abandonment / 全是 No-show / 两种都有。{until} 是恢复
+  // 接单的时刻（suspendedUntil，页面用 fillTemplate 填服务端按 NZ 时区
+  // 格式化好的文字）；不带分数与事件明细（详情看「我的」页的
+  // Reliability 卡片）。
+  "worker.jobDetail.grabRejected.suspended.abandonment":
+    "You've abandoned jobs too many times recently, so you can't grab new jobs until {until}.",
+  "worker.jobDetail.grabRejected.suspended.noShow":
+    "You've been marked a No-show too many times recently, so you can't grab new jobs until {until}.",
+  "worker.jobDetail.grabRejected.suspended.mixed":
+    "You've abandoned jobs and been marked a No-show too many times recently, so you can't grab new jobs until {until}.",
   "worker.jobDetail.grabRejected.reliabilityLow":
     "Your Reliability score is too low to grab jobs right now.",
   // 被 Ban（#1960）：通用说明，不带理由与到期日（t 不支持插值）。
