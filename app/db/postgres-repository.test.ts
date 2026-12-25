@@ -17214,6 +17214,9 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
   });
 
   afterAll(async () => {
+    // truncateAll 不清 tier_rules：下面的用例把 skilled 档降到 2 单，
+    // 不恢复会留在共用测试库里，让后续「listTierRules 返回默认四行」变红。
+    await repo.saveTierRules(DEFAULT_TIER_RULES.map((rule) => ({ ...rule })));
     await pool.end();
   });
 
