@@ -191,26 +191,85 @@ function scheduleInAMinute(): { date: string; time: string; text: string } {
   return { date, time, text: formatDateTime(utc, "en") };
 }
 
-/** 验收标准 2：页面不横向溢出（scrollWidth <= clientWidth），表格容器不超视口。 */
+/**
+ * 验收标准 2：表格、单选和输入框不横向溢出（scrollWidth <= clientWidth）。
+ *
+ * 只量 documentElement 是假通过：body 是 h-dvh，内容在 root 的
+ * overflow-y-auto 包裹层和外壳的 `<main>` 里滚，overflow-y: auto 会把
+ * overflow-x 算成 auto，撑宽的内容只会在 main 里横滚。所以同时量 main
+ * 及其祖先中 overflow-x 计算值不是 visible 的滚动容器；DataTable 的
+ * `.overflow-auto` 容器是有意横滚，只查它本身不超视口宽。main 里的输入框、
+ * 单选和当前生效卡的金额（dd）再逐个断言右边缘不超视口，金额才算完整显示。
+ */
 async function expectNoHorizontalOverflow(
   page: Page,
   device: (typeof DEVICES)[number],
 ): Promise<void> {
-  const metrics = await page.evaluate(() => ({
-    scrollWidth: document.documentElement.scrollWidth,
-    clientWidth: document.documentElement.clientWidth,
-    tableWidths: [...document.querySelectorAll(".overflow-auto")].map(
-      (el) => el.clientWidth,
-    ),
-  }));
+  const metrics = await page.evaluate(() => {
+    const main = document.querySelector("main");
+    if (main === null) {
+      return null;
+    }
+    const describe = (el: Element): string =>
+      el.tagName.toLowerCase() +
+      (el.id === "" ? "" : `#${el.id}`) +
+      (el.getAttribute("name") === null
+        ? ""
+        : `[name=${el.getAttribute("name")}]`) +
+      (typeof el.className === "string" && el.className !== ""
+        ? `.${el.className.trim().split(/\s+/).join(".")}`
+        : "");
+    const scrollers: Element[] = [document.documentElement, main];
+    for (let el = main.parentElement; el !== null; el = el.parentElement) {
+      if (
+        el !== document.documentElement &&
+        getComputedStyle(el).overflowX !== "visible"
+      ) {
+        scrollers.push(el);
+      }
+    }
+    const controls = [
+      ...main.querySelectorAll('input:not([type="hidden"]), [role="radio"]'),
+    ].filter((el) => el.closest(".overflow-auto") === null);
+    const amounts = [...main.querySelectorAll("dl dd")];
+    return {
+      scrollers: scrollers.map((el) => ({
+        name: describe(el),
+        scrollWidth: el.scrollWidth,
+        clientWidth: el.clientWidth,
+      })),
+      tableWidths: [...main.querySelectorAll(".overflow-auto")].map(
+        (el) => el.clientWidth,
+      ),
+      rights: [...controls, ...amounts].map((el) => ({
+        name: describe(el),
+        text: el.textContent?.trim() ?? "",
+        right: el.getBoundingClientRect().right,
+      })),
+    };
+  });
+  expect(metrics, "页面里没有 <main> 滚动容器").not.toBeNull();
+  // 祖先里至少有 root 那层 overflow-y-auto 包裹层，量不到说明找错了层。
   expect(
-    metrics.scrollWidth,
-    `${device.key}（${device.viewport.width}px）：页面出现横向溢出`,
-  ).toBeLessThanOrEqual(metrics.clientWidth);
-  for (const width of metrics.tableWidths) {
+    metrics!.scrollers.length,
+    "main 的祖先里没找到 overflow-x 非 visible 的滚动包裹层",
+  ).toBeGreaterThan(2);
+  for (const box of metrics!.scrollers) {
+    expect(
+      box.scrollWidth,
+      `${device.key}（${device.viewport.width}px）：${box.name} 出现横向溢出`,
+    ).toBeLessThanOrEqual(box.clientWidth);
+  }
+  for (const width of metrics!.tableWidths) {
     expect(
       width,
       `${device.key}：DataTable 容器本身超过了视口宽`,
+    ).toBeLessThanOrEqual(device.viewport.width);
+  }
+  for (const el of metrics!.rights) {
+    expect(
+      el.right,
+      `${device.key}：${el.name}「${el.text}」右边缘超出视口，被裁掉`,
     ).toBeLessThanOrEqual(device.viewport.width);
   }
 }
