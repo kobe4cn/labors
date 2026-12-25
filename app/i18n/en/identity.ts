@@ -132,7 +132,7 @@ export default {
     "Only required for the open work visa (self-employment allowed).",
   "identity.review.workRights.visaNumber": "Visa number",
   "identity.review.workRights.visaNumberHelp":
-    "Only required for the open work visa. Stored encrypted, never shown again.",
+    "Only required for the open work visa: 1–32 letters or digits, no spaces or hyphens. Stored encrypted, never shown again.",
   "identity.review.legalName": "Legal name on ID",
   "identity.review.idNumber": "ID number",
   "identity.review.approve": "Approve",
