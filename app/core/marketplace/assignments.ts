@@ -363,6 +363,17 @@ export interface AssignmentCommands {
    */
   getReliability(workerId: string): Promise<ReliabilityAssessment>;
   /**
+   * 批量读多个 Worker 的 Reliability（#2818 Bonus 候选名单）：结果与逐个
+   * 调 getReliability 相同。全表 Assignment 只读一次、按人共用（逐个
+   * getReliability 会每人读一次全表）；剩余的每人查询（No-show 撤销
+   * 集合、Dispute 败诉、Recovery 事件、放弃分档要的 Job）按人数增长、
+   * 不按全表增长。空数组直接返回空 Map、不读库。去重由调用方不重复传
+   * 即可，返回的 Map 按 id 去重后的每个 id 各有一项。
+   */
+  getReliabilities(
+    workerIds: readonly string[],
+  ): Promise<Map<string, ReliabilityAssessment>>;
+  /**
    * 事先评估该 Worker 现在不能 Grab 该 Job 的全部原因（#746）：逐项与
    * grab 的判定同口径——banned 排第一（#1971，只带码不带理由与到期日）、
    * credentialMissing 带 missing（缺的类型 id，顺序
@@ -886,6 +897,23 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       // 只读查询，每次现算（#897）：不缓存、不写库（多实例约束）。
       // 计算与 grab 的拦截共用 reliabilityOf（#898）。
       return reliabilityOf(workerId);
+    },
+
+    async getReliabilities(workerIds) {
+      // 批量读取（#2818）：全表 Assignment 只读一次、按人共用预取列表；
+      // 剩余的每人查询（No-show 撤销集合、Dispute 败诉、Recovery 事件、
+      // 放弃分档要的 Job）按人数增长、不按全表增长。空数组不读库。
+      const unique = [...new Set(workerIds)];
+      if (unique.length === 0) {
+        return new Map();
+      }
+      const assignments = await repo.listAssignments();
+      const results = await Promise.all(
+        unique.map(async (workerId) => {
+          return [workerId, await reliabilityOf(workerId, assignments)] as const;
+        }),
+      );
+      return new Map(results);
     },
 
     async grabBlockersFor(workerId, jobId, opts) {
