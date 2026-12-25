@@ -10,6 +10,7 @@ const zhCN: Record<keyof typeof enAccount, string> = {
   "account.name.help": "选填。留空保存即清除姓名。",
   "account.save": "保存",
   "account.saving": "保存中…",
+  "account.saved": "已保存。",
   "account.link": "账号",
   "account.error.invalidCharacters": "姓名里有不允许的字符。",
   "account.error.tooLong": "姓名最长 80 个字符。",

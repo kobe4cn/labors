@@ -1328,6 +1328,98 @@ describe("/requester/jobs/:jobId loader：付款回跳的自动等待（#1874）
   });
 });
 
+// #2809：以 Organization 名义发布（publishedBy 有值）的 pendingPayment 单
+// 走离线扣款（ADR 0010），扣款结果靠 webhook 推进——loader 下发
+// orgChargeProcessing: true，组件据此把状态签换成「付款处理中」并每 2 秒
+// 重新取数；个人发布的待付款单（publishedBy 没有）不受影响，仍是 false。
+describe("/requester/jobs/:jobId loader：Organization 名义的扣款处理中（#2809）", () => {
+  /** 以 Organization 名义发布、停在 pendingPayment 的单（publishedBy 是
+   *  发布的 Member，写法照上面 #1874 组的代看用例）。 */
+  async function seedOrgAwaitingPayment(
+    repo: InMemoryRepository,
+  ): Promise<Job> {
+    await seedWorkerRouteUsers(repo);
+    await repo.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const org = await seedOrganization(repo);
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: "requester-2",
+      role: "member",
+    });
+    return repo.saveJobAwaitingPayment(
+      {
+        requesterId: org.id,
+        publishedBy: "requester-2",
+        title: "Garden tidy-up",
+        description: { text: "Mow the lawn", lang: "en" },
+        price: 12_000,
+        timeWindow: {
+          start: new Date("2027-01-11T20:00:00Z"),
+          end: new Date("2027-01-11T22:00:00Z"),
+        },
+        status: "open",
+        publishedAt: new Date("2027-01-10T08:00:00Z"),
+      },
+      { price: 12_000, fee: 630 },
+    );
+  }
+
+  it("Organization 名义、Member 代看自己的单：orgChargeProcessing true，canPay false", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    const job = await seedOrgAwaitingPayment(repo);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-2");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { canPay: boolean; orgChargeProcessing: boolean };
+
+    // 扣款由平台向 Organization 的付款方式发起，付款页对这种单一律
+    // 404（ADR 0007），canPay false；等 webhook 的期间下发 true。
+    expect(data.canPay).toBe(false);
+    expect(data.orgChargeProcessing).toBe(true);
+  });
+
+  it("个人发布的待付款单：orgChargeProcessing false，行为不变", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    // 个人待付款单（requester-1，publishedBy 没有），写法同 #1874 组的
+    // seedAwaitingPayment。
+    const repo = workerRouteState.repo!;
+    await repo.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const job = await repo.saveJobAwaitingPayment(
+      {
+        requesterId: "requester-1",
+        title: "Fence painting",
+        description: { text: "Pay first", lang: "en" },
+        price: 12_000,
+        timeWindow: {
+          start: new Date("2027-01-08T20:00:00Z"),
+          end: new Date("2027-01-08T22:00:00Z"),
+        },
+        status: "open",
+        publishedAt: new Date("2027-01-04T00:00:00Z"),
+      },
+      { price: 12_000, fee: 630 },
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { canPay: boolean; orgChargeProcessing: boolean };
+
+    expect(data.canPay).toBe(true);
+    expect(data.orgChargeProcessing).toBe(false);
+  });
+});
+
 /**
  * 重新发布（#637）的两种过期起点：开工后 Abandonment（withdrawn +
  * abandonedAt >= timeWindow.start，Job 直接 expired）与开工前放弃后

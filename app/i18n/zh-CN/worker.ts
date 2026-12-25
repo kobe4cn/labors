@@ -149,6 +149,13 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.jobDetail.grabRejected.noShowOnThisJob":
     "你在这张工单上已被判定 No-show（未到场），不能再抢这单。",
   "worker.jobDetail.applyCredentials": "去申请资质",
+  // 只缺 Equipment 时的说明卡（#2808，UAT4 X4）：这张单对 Worker 仍不可
+  // 见（可抢列表不出现、Grab 404），说明卡只列缺的 Equipment 与补充
+  // 入口，不带 Job 的标题、描述、价格、地址。
+  "worker.jobDetail.equipmentMissing.title": "需要 Equipment",
+  "worker.jobDetail.equipmentMissing.body":
+    "这张单需要以下 Equipment，在资料里补充后就能查看和抢单：",
+  "worker.jobDetail.equipmentMissing.link": "去补充 Equipment",
   // Assignment 详情（#235 最小版：标题 + 状态 + 时间窗口）
   "worker.assignment.metaTitle": "我的工单 · Worko",
   "worker.assignment.backToAssignments": "返回我的工单",

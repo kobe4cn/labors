@@ -362,6 +362,113 @@ export function notifierContract(
         },
         expected: { kind: "workerUnbanned" },
       },
+      // Warranty Claim 的四个 kind（#2850）：只留声明的 id 与布尔值，
+      // Claim 描述原文、姓名、金额一概不落库（#27 的红线）。布尔 kind
+      // 两个取值各来一条：读回后不得把「已拒绝」显示成「已接受」、
+      // 不得把「另派返修」跳错详情页。
+      {
+        kind: "warrantyClaimRaised",
+        event: {
+          kind: "warrantyClaimRaised",
+          jobId: "job-wc1",
+          assignmentId: "a-wc1",
+          claimId: "claim-wc1",
+          description: "The fence panel is loose",
+          requesterName: "Alex",
+          phone: "0210000002",
+        },
+        expected: {
+          kind: "warrantyClaimRaised",
+          jobId: "job-wc1",
+          assignmentId: "a-wc1",
+          claimId: "claim-wc1",
+        },
+      },
+      {
+        kind: "warrantyClaimResponded",
+        event: {
+          kind: "warrantyClaimResponded",
+          jobId: "job-wc2",
+          claimId: "claim-wc2",
+          accepted: true,
+          note: "Will fix on Saturday",
+          phone: "0210000002",
+        },
+        expected: {
+          kind: "warrantyClaimResponded",
+          jobId: "job-wc2",
+          claimId: "claim-wc2",
+          accepted: true,
+        },
+      },
+      {
+        kind: "warrantyClaimResponded",
+        event: {
+          kind: "warrantyClaimResponded",
+          jobId: "job-wc3",
+          claimId: "claim-wc3",
+          accepted: false,
+          phone: "0210000002",
+        },
+        expected: {
+          kind: "warrantyClaimResponded",
+          jobId: "job-wc3",
+          claimId: "claim-wc3",
+          accepted: false,
+        },
+      },
+      {
+        kind: "warrantyRepairSubmitted",
+        event: {
+          kind: "warrantyRepairSubmitted",
+          jobId: "job-wc4",
+          claimId: "claim-wc4",
+          note: "Replaced the panel",
+          phone: "0210000002",
+        },
+        expected: {
+          kind: "warrantyRepairSubmitted",
+          jobId: "job-wc4",
+          claimId: "claim-wc4",
+        },
+      },
+      {
+        kind: "warrantyClaimClosed",
+        event: {
+          kind: "warrantyClaimClosed",
+          jobId: "job-wc5",
+          assignmentId: "a-wc5",
+          claimId: "claim-wc5",
+          assignedRepair: false,
+          phone: "0210000002",
+        },
+        expected: {
+          kind: "warrantyClaimClosed",
+          jobId: "job-wc5",
+          assignmentId: "a-wc5",
+          claimId: "claim-wc5",
+          assignedRepair: false,
+        },
+      },
+      {
+        kind: "warrantyClaimClosed",
+        event: {
+          kind: "warrantyClaimClosed",
+          jobId: "job-wc6",
+          assignmentId: "a-wc6",
+          claimId: "claim-wc6",
+          assignedRepair: true,
+          repairWorkerName: "Sam",
+          phone: "0210000002",
+        },
+        expected: {
+          kind: "warrantyClaimClosed",
+          jobId: "job-wc6",
+          assignmentId: "a-wc6",
+          claimId: "claim-wc6",
+          assignedRepair: true,
+        },
+      },
     ] as const;
 
     it.each(strippedCases)(
@@ -548,6 +655,54 @@ export function notifierContract(
         kind: "workRightsExpired",
         label: "visaExpiresOn 是一位月",
         event: { kind: "workRightsExpired", visaExpiresOn: "2027-2-3" },
+      },
+      // Warranty Claim 的四个 kind（#2850）：缺 id、布尔字段不是 boolean
+      // 都被拒、不落库（读回侧对应坏行跳过）。
+      {
+        kind: "warrantyClaimRaised",
+        label: "缺 jobId",
+        event: { kind: "warrantyClaimRaised", assignmentId: "a-wc7", claimId: "claim-wc7" },
+      },
+      {
+        kind: "warrantyClaimRaised",
+        label: "缺 claimId",
+        event: { kind: "warrantyClaimRaised", jobId: "job-wc7", assignmentId: "a-wc7" },
+      },
+      {
+        kind: "warrantyClaimResponded",
+        label: "缺 claimId",
+        event: { kind: "warrantyClaimResponded", jobId: "job-wc8", accepted: true },
+      },
+      {
+        kind: "warrantyClaimResponded",
+        label: "accepted 是字符串",
+        event: {
+          kind: "warrantyClaimResponded",
+          jobId: "job-wc8",
+          claimId: "claim-wc8",
+          accepted: "yes",
+        },
+      },
+      {
+        kind: "warrantyRepairSubmitted",
+        label: "缺 claimId",
+        event: { kind: "warrantyRepairSubmitted", jobId: "job-wc9" },
+      },
+      {
+        kind: "warrantyClaimClosed",
+        label: "缺 assignmentId",
+        event: { kind: "warrantyClaimClosed", jobId: "job-wc10", claimId: "claim-wc10", assignedRepair: false },
+      },
+      {
+        kind: "warrantyClaimClosed",
+        label: "assignedRepair 是数字",
+        event: {
+          kind: "warrantyClaimClosed",
+          jobId: "job-wc10",
+          assignmentId: "a-wc10",
+          claimId: "claim-wc10",
+          assignedRepair: 1,
+        },
       },
     ] as const;
 

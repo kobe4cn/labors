@@ -9,6 +9,7 @@ export default {
   "account.name.help": "Optional. Save an empty field to clear it.",
   "account.save": "Save",
   "account.saving": "Saving…",
+  "account.saved": "Saved.",
   "account.link": "Account",
   "account.error.invalidCharacters":
     "The name contains characters that are not allowed.",

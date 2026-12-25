@@ -11404,6 +11404,123 @@ describePg("PostgresNotifier（#538）", () => {
     expect(rows[0].params).toEqual({ visaExpiresOn: "2027-03-12" });
   });
 
+  // #2850 的 Warranty Claim 四个 kind：读回侧与写入侧对称校验，布尔
+  // 字段不是 boolean 的行按坏行跳过并记 badParams 日志，同批好行照常
+  // 返回。
+  it("Warranty Claim 的坏参数（accepted 是字符串、assignedRepair 是数字、缺 claimId）：跳过坏行并记 badParams 日志，好行照常返回（#2850）", async () => {
+    const notifier = new PostgresNotifier(pool);
+    await notifier.publish("u1", {
+      kind: "warrantyClaimResponded",
+      jobId: "job-wc-ok",
+      claimId: "claim-wc-ok",
+      accepted: false,
+    });
+    await pool.query(
+      `INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES
+        ('n-wcr-str', 'u1', 'warrantyClaimResponded', '{"jobId":"job-wc1","claimId":"claim-wc1","accepted":"yes"}'::jsonb, now()),
+        ('n-wcc-num', 'u1', 'warrantyClaimClosed', '{"jobId":"job-wc2","assignmentId":"a-wc2","claimId":"claim-wc2","assignedRepair":1}'::jsonb, now()),
+        ('n-wcr-miss-c', 'u1', 'warrantyClaimResponded', '{"jobId":"job-wc3","accepted":true}'::jsonb, now()),
+        ('n-wrs-miss-c', 'u1', 'warrantyRepairSubmitted', '{"jobId":"job-wc4"}'::jsonb, now())`,
+    );
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(
+        (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+      ).toEqual([
+        {
+          kind: "warrantyClaimResponded",
+          jobId: "job-wc-ok",
+          claimId: "claim-wc-ok",
+          accepted: false,
+        },
+      ]);
+      expect(error).toHaveBeenCalledTimes(4);
+      expect(error.mock.calls.map((call) => call[0]).sort()).toEqual(
+        [
+          "notification row n-wcr-str: badParams",
+          "notification row n-wcc-num: badParams",
+          "notification row n-wcr-miss-c: badParams",
+          "notification row n-wrs-miss-c: badParams",
+        ].sort(),
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("Warranty Claim 的四个 kind 写进 PG 读回往返，落库的 params 只有声明的 id 与布尔值（#2850）", async () => {
+    const notifier = new PostgresNotifier(pool, () => NOTIFY_NOW);
+    await notifier.publish("u1", {
+      kind: "warrantyClaimRaised",
+      jobId: "job-wc5",
+      assignmentId: "a-wc5",
+      claimId: "claim-wc5",
+    });
+    await notifier.publish("u1", {
+      kind: "warrantyClaimResponded",
+      jobId: "job-wc6",
+      claimId: "claim-wc6",
+      accepted: true,
+    });
+    await notifier.publish("u1", {
+      kind: "warrantyRepairSubmitted",
+      jobId: "job-wc7",
+      claimId: "claim-wc7",
+    });
+    await notifier.publish("u1", {
+      kind: "warrantyClaimClosed",
+      jobId: "job-wc8",
+      assignmentId: "a-wc8",
+      claimId: "claim-wc8",
+      assignedRepair: true,
+    });
+
+    expect(
+      (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+    ).toEqual([
+      {
+        kind: "warrantyClaimClosed",
+        jobId: "job-wc8",
+        assignmentId: "a-wc8",
+        claimId: "claim-wc8",
+        assignedRepair: true,
+      },
+      {
+        kind: "warrantyRepairSubmitted",
+        jobId: "job-wc7",
+        claimId: "claim-wc7",
+      },
+      {
+        kind: "warrantyClaimResponded",
+        jobId: "job-wc6",
+        claimId: "claim-wc6",
+        accepted: true,
+      },
+      {
+        kind: "warrantyClaimRaised",
+        jobId: "job-wc5",
+        assignmentId: "a-wc5",
+        claimId: "claim-wc5",
+      },
+    ]);
+    // 点击通知走 findFor：读不回就没有跳转目标，通知页会把点击当 404。
+    const first = (await notifier.listFor("u1", { limit: 50 }))[0];
+    expect(await notifier.findFor("u1", first.id)).toEqual(first);
+    // 落库的 params 只有声明的 id 与布尔值：Claim 描述原文、姓名、金额
+    // 不进库（#27 红线）。
+    const { rows } = await pool.query(
+      `SELECT kind, params FROM notifications WHERE user_id = 'u1' AND kind LIKE 'warranty%' ORDER BY kind`,
+    );
+    expect(rows).toHaveLength(4);
+    expect(rows.map((r) => r.params)).toEqual([
+      { jobId: "job-wc8", assignmentId: "a-wc8", claimId: "claim-wc8", assignedRepair: true },
+      { jobId: "job-wc5", assignmentId: "a-wc5", claimId: "claim-wc5" },
+      { jobId: "job-wc6", claimId: "claim-wc6", accepted: true },
+      { jobId: "job-wc7", claimId: "claim-wc7" },
+    ]);
+  });
+
   it("新 kind 的合法事件写进 PG 并按 kind 读回，findFor 也读得出（#1778）", async () => {
     const notifier = new PostgresNotifier(pool, () => NOTIFY_NOW);
     const events: NotificationEvent[] = [

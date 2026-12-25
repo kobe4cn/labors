@@ -52,6 +52,7 @@ import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { formResultOf } from "../form-result";
 import { categoryDisplayName, t, type Lang } from "../i18n";
+import { detectContentLang } from "../i18n/content-lang";
 import { formatDateTime, localDayKey } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
@@ -394,7 +395,16 @@ export async function action({ request }: Route.ActionArgs) {
       getServerOrganizations(),
     ).publishJob({
       title: parsed.input.title,
-      description: { text: parsed.input.description, lang },
+      // 原文语言按内容识别（UAT4 X1，#2806），界面语言只在内容里既没有
+      // 汉字也没有拉丁字母时兜底。标题没有单独的语言字段，展示时沿用
+      // description.lang，所以把标题和描述合起来判断。
+      description: {
+        text: parsed.input.description,
+        lang: detectContentLang(
+          `${parsed.input.title}\n${parsed.input.description}`,
+          lang,
+        ),
+      },
       price: parsed.input.price,
       categoryId: parsed.input.categoryId,
       timeWindow: parsed.input.timeWindow,

@@ -175,6 +175,11 @@ const DETAIL_BASE = {
   // #1874 loader 新增：付款回跳（URL 带 ?paid=1）且付款记录仍是 pending
   // 时 true——轮询等 webhook 期间隐藏按钮、显示「正在确认付款」提示。
   awaitingPaymentConfirmation: false,
+  // #2809 loader 新增：以 Organization 名义发布（publishedBy 有值）且
+  // 状态 pendingPayment 时 true——平台对 Organization 绑定的付款方式
+  // 离线扣款（ADR 0010），等 webhook 的期间状态签换成「付款处理中」并
+  // 显示 info 提示，页面自动轮询到状态推进；个人发布的待付款单是 false。
+  orgChargeProcessing: false,
   // #1529 loader 新增：页头「聊天」链接的地址（有未放弃的 Assignment
   // 才有值；没有、或只有已放弃的 Assignment 是 null，不渲染链接）。
   chatHref: null as string | null,
@@ -1051,6 +1056,73 @@ describe("/requester/jobs/:jobId 渲染：待付款 / 支付失败的单金额�
     expect(textsOf(html, "a")).not.toContain("去付款");
     // 英文文案不出现（字典按语言取，不串）。
     expect(textsOf(html, "a")).not.toContain("Pay now");
+  });
+
+  // #2809：以 Organization 名义发布（publishedBy 有值）的待付款单，平台
+  // 对 Organization 绑定的付款方式离线扣款（ADR 0010），等 webhook（约
+  // 1 秒）的期间状态签换成「付款处理中」并显示 info 提示，页面自动轮询
+  // 到状态推进；不出现「Awaiting payment」也没有付款按钮（付款页对
+  // Organization 名义的单一律 404）。
+  it("en Organization 名义待付款（orgChargeProcessing）：状态签是「Processing payment」+ info 提示，没有 Awaiting payment", () => {
+    const html = renderDetail({ ...PENDING, orgChargeProcessing: true });
+
+    // 状态签存在且唯一（#1101），再按元素断言文字——状态签不再回落
+    // 「Awaiting payment」。
+    const badge = badges(html);
+    expect(badge).toHaveLength(1);
+    expect(badgeText(badge[0]!)).toBe("Processing payment");
+    expect(badgeText(badge[0]!)).not.toContain("Awaiting payment");
+    // info 提示存在且唯一（Alert info 用 role="status"），标题正文按
+    // 元素各出现一次。
+    expect(html.match(/role="status"/g) ?? []).toHaveLength(1);
+    expect((html.match(/Charging the Organization/g) ?? []).length).toBe(1);
+    expect(html).toContain("updates automatically");
+    // 没有指向付款页的链接（付款页对 Organization 名义的单一律 404）。
+    expect(payLinks(html)).toHaveLength(0);
+    expect(textsOf(html, "a")).not.toContain("Pay now");
+    // 合计行也换成「付款处理中」：整页不出现「awaiting payment」（验收
+    // 标准 1），三行金额的标签依次是 Job 价格、Service Fee、合计。
+    const card = priceCard(html, "Job price");
+    expect(priceRows(card).map((row) => row[0])).toEqual([
+      "Job price",
+      "Service Fee",
+      "Total due (processing payment)",
+    ]);
+    expect(html.toLowerCase()).not.toContain("awaiting payment");
+  });
+
+  it("zh-CN Organization 名义待付款：状态签是「付款处理中」+「正在扣款」提示，没有「待付款」", () => {
+    const html = renderDetail(
+      { ...PENDING, orgChargeProcessing: true },
+      "zh-CN",
+    );
+
+    const badge = badges(html);
+    expect(badge).toHaveLength(1);
+    expect(badgeText(badge[0]!)).toBe("付款处理中");
+    expect(badgeText(badge[0]!)).not.toContain("待付款");
+    expect(html.match(/role="status"/g) ?? []).toHaveLength(1);
+    expect((html.match(/正在扣款/g) ?? []).length).toBe(1);
+    expect(html).toContain("正在向 Organization 的付款方式扣款");
+    expect(html).toContain("稍后自动更新");
+    expect(payLinks(html)).toHaveLength(0);
+    expect(textsOf(html, "a")).not.toContain("去付款");
+    // 合计行换成「合计（付款处理中）」，整页不出现「待付款」。
+    expect((html.match(/合计（付款处理中）/g) ?? []).length).toBe(1);
+    expect(html).not.toContain("待付款");
+  });
+
+  // 回归（#2809）：个人发布的待付款单（publishedBy 没有）不受影响，
+  // 状态签仍是「Awaiting payment」，「去付款」按钮照常。
+  it("en 个人待付款（orgChargeProcessing false）：状态签仍是 Awaiting payment，Pay now 照常", () => {
+    const html = renderDetail({ ...PENDING, canPay: true });
+
+    const badge = badges(html);
+    expect(badge).toHaveLength(1);
+    expect(badgeText(badge[0]!)).toBe("Awaiting payment");
+    expect(html).not.toContain("Processing payment");
+    expect(html.match(/role="status"/g) ?? []).toHaveLength(0);
+    expect(payLinks(html)).toHaveLength(1);
   });
 
   it("en 待付款、非回跳打开（awaitingPaymentConfirmation false）：没有确认提示，Pay now 照常", () => {

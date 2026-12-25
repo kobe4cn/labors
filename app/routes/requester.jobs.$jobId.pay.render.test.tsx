@@ -186,6 +186,16 @@ function amountRows(html: string): string[] {
   );
 }
 
+/** 合计行（加粗、上方 border-t-2 分隔，样式照 PriceBreakdown 的合计行，
+ * #2812）。 */
+function totalRows(html: string): string[] {
+  return (
+    html.match(
+      /<div class="mt-1\.5 flex items-baseline justify-between gap-4 border-t-2 border-foreground pt-1\.5 font-semibold">[\s\S]*?<\/div>/g,
+    ) ?? []
+  );
+}
+
 describe("/requester/jobs/:jobId/pay 渲染：?topUp= 补付分支（#2123）", () => {
   it("英文：差额与 Service Fee 差额各一行、各归各的金额，不出现首次付款的三行", () => {
     const html = renderTopUpPage();
@@ -202,6 +212,12 @@ describe("/requester/jobs/:jobId/pay 渲染：?topUp= 补付分支（#2123）", 
     expect(amountRows(html).some((row) => /Job price|Total due/.test(row))).toBe(
       false,
     );
+    // 合计行（#2812）：加粗、上方分隔线，金额 = 差额 + Service Fee 差额，
+    // 与这笔补付 PaymentIntent 的金额（topUp.amount + topUp.fee）同源。
+    const total = totalRows(html);
+    expect(total).toHaveLength(1);
+    expect(total[0]).toContain("Total due");
+    expect(total[0]).toContain(formatNzd(3_000 + 150, "en"));
     // 标题是补付的（h1 存在且唯一，#1101）。
     const headings = html.match(/<h1\b[^>]*>([\s\S]*?)<\/h1>/g) ?? [];
     expect(headings).toHaveLength(1);
@@ -220,11 +236,29 @@ describe("/requester/jobs/:jobId/pay 渲染：?topUp= 补付分支（#2123）", 
     expect(fee).toBeDefined();
     expect(fee).toContain(formatNzd(150, "zh-CN"));
     expect(amountRows(html)).toHaveLength(2);
+    // 合计行（#2812）：标签用 common.price.total 的「合计应付」。
+    const total = totalRows(html);
+    expect(total).toHaveLength(1);
+    expect(total[0]).toContain("合计应付");
+    expect(total[0]).toContain(formatNzd(3_000 + 150, "zh-CN"));
     const headings = html.match(/<h1\b[^>]*>([\s\S]*?)<\/h1>/g) ?? [];
     expect(headings).toHaveLength(1);
     expect(headings[0]).toContain("补付差额");
     // 英文文案不出现（字典按语言取，不串）。
     expect(html).not.toContain("Top-up amount");
+  });
+});
+
+// #2812 回归：补付分支加合计行时，首次付款分支的 PriceBreakdown 不变——
+// 整页仍只有合计的那一个加粗行。
+describe("/requester/jobs/:jobId/pay 渲染：首次付款分支合计行不变（#2812）", () => {
+  it("首次付款分支：只有 PriceBreakdown 的一个合计行，金额是 Job price + Service Fee", () => {
+    const html = renderPayPage(true, true);
+
+    const total = totalRows(html);
+    expect(total).toHaveLength(1);
+    expect(total[0]).toContain("Total due");
+    expect(total[0]).toContain(formatNzd(12_000 + 630, "en"));
   });
 });
 

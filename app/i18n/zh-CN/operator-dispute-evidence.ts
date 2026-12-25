@@ -36,6 +36,11 @@ const zhCN: Record<keyof typeof enOperatorDisputeEvidence, string> = {
   "operator.disputeEvidence.empty.rework": "这单没有被打回过。",
   "operator.disputeEvidence.empty.variations": "这单没有提出过 Variation。",
   "operator.disputeEvidence.empty.dispute": "还没有 Dispute 记录或说明。",
+  // #2805：两次打回发起、没有 Dispute 记录的单，「Dispute 说明」回落到
+  // Requester 第二次打回（Open a Dispute）时填的原因，上方出这行标注。
+  // 术语按译名表：Requester 译「发单方」。
+  "operator.disputeEvidence.dispute.fromRequesterRejection":
+    "发单方发起时填写的原因",
   "operator.disputeEvidence.empty.chat": "这单还没有聊天消息。",
   "operator.disputeEvidence.rework.evidencePhotos": "打回时的完工照片",
   "operator.disputeEvidence.ruling.status.none": "未裁决",

@@ -253,6 +253,54 @@ function eventFromRow(row: NotificationRow): RowParse {
             },
           }
         : { ok: false, reason: "badParams" };
+    // Warranty Claim 的四个 kind（#2850）：读回校验与写入侧
+    // （pickNotificationEvent 的 requireString / requireBoolean）对称，
+    // 布尔字段不是 boolean 的行按坏行跳过，不编造半截事件。
+    case "warrantyClaimRaised": {
+      const { jobId, assignmentId, claimId } = row.params;
+      const valid =
+        typeof jobId === "string" &&
+        typeof assignmentId === "string" &&
+        typeof claimId === "string";
+      return valid
+        ? { ok: true, event: { kind: row.kind, jobId, assignmentId, claimId } }
+        : { ok: false, reason: "badParams" };
+    }
+    case "warrantyClaimResponded": {
+      // accepted 决定文案取「已接受」还是「已拒绝」，缺了或不是布尔就
+      // 没有可信的结果，按坏行跳过。
+      const { jobId, claimId, accepted } = row.params;
+      const valid =
+        typeof jobId === "string" &&
+        typeof claimId === "string" &&
+        typeof accepted === "boolean";
+      return valid
+        ? { ok: true, event: { kind: row.kind, jobId, claimId, accepted } }
+        : { ok: false, reason: "badParams" };
+    }
+    case "warrantyRepairSubmitted": {
+      const { jobId, claimId } = row.params;
+      const valid = typeof jobId === "string" && typeof claimId === "string";
+      return valid
+        ? { ok: true, event: { kind: row.kind, jobId, claimId } }
+        : { ok: false, reason: "badParams" };
+    }
+    case "warrantyClaimClosed": {
+      // assignedRepair 决定跳返修单详情还是 Assignment 详情，缺了或不是
+      // 布尔就没有可信的跳转目标，按坏行跳过。
+      const { jobId, assignmentId, claimId, assignedRepair } = row.params;
+      const valid =
+        typeof jobId === "string" &&
+        typeof assignmentId === "string" &&
+        typeof claimId === "string" &&
+        typeof assignedRepair === "boolean";
+      return valid
+        ? {
+            ok: true,
+            event: { kind: row.kind, jobId, assignmentId, claimId, assignedRepair },
+          }
+        : { ok: false, reason: "badParams" };
+    }
     default:
       // 库里的 kind 不受 TS 约束（滚动发布时新版本可能先写入新
       // kind）：认不出就是坏行，跳过并记日志，不静默返回 undefined 事件。

@@ -112,6 +112,8 @@ type LoaderData = {
     statement: string;
     /** 译文（#810）：loader 按阅读者语言取到才下发，缺省只显示原文。 */
     translatedStatement?: string;
+    /** 说明来自记录还是 Requester 打回时填的（#2805）：后者出标注。 */
+    source: "record" | "requesterRejection";
     photos: Array<{ src: string }>;
   } | null;
   chat: Array<{
@@ -217,6 +219,8 @@ const FULL: LoaderData = {
   ],
   dispute: {
     statement: "Carpet was wet before I arrived, see photos.",
+    // FULL 的说明是 Dispute 记录里的（Worker 发起）：不出 Requester 标注。
+    source: "record",
     photos: [{ src: "/photos/dispute-1" }],
   },
   chat: [
@@ -521,6 +525,42 @@ describe("/operator/disputes/:assignmentId 渲染（en）", () => {
     // 没有译文：不出现「机器翻译」标记和「查看原文」入口（#810）。
     expect(html.match(/>Machine translated</g)).toBeNull();
     expect(html.match(/>Show original</g)).toBeNull();
+  });
+
+  // #2805（UAT R4 G5）：说明来自 Requester 第二次打回时填的原因——标注
+  // 出现在说明上方（恰好一行），说明与照片照常渲染，空态不再出现。
+  it("Dispute 说明 source = requesterRejection：标注在说明上方，说明与照片照常、没有空态", () => {
+    const html = renderPage({
+      ...FULL,
+      dispute: {
+        statement: "Tiles still leak along the grout lines.",
+        source: "requesterRejection",
+        photos: [{ src: "/photos/reject-2" }],
+      },
+    });
+
+    // 切出说明区块：先断言说明正文存在（否定断言才有定位，#1101）。
+    const section = sectionOf(html, "Dispute statement");
+    expect(section).toContain(">Tiles still leak along the grout lines.<");
+    expect(section).not.toContain(">No dispute record or statement yet.<");
+    // 标注按文案键断言且恰好一次，位置在说明正文之前。
+    const label = ">Reason the Requester gave when opening the Dispute<";
+    expect(section.split(label).length - 1).toBe(1);
+    expect(section.indexOf(label)).toBeLessThan(
+      section.indexOf(">Tiles still leak along the grout lines.<"),
+    );
+    expect(section).toContain('src="/photos/reject-2"');
+  });
+
+  it("Dispute 说明 source = record：先断言说明存在，Requester 标注不出现", () => {
+    const html = renderPage(FULL);
+
+    expect(
+      html.split(">Carpet was wet before I arrived, see photos.<").length - 1,
+    ).toBe(1);
+    expect(html).not.toContain(
+      ">Reason the Requester gave when opening the Dispute<",
+    );
   });
 
   it("说明与聊天有译文（#810）：显示译文、带「机器翻译」标记，原文收进展开区，各恰好一次", () => {
@@ -1970,6 +2010,26 @@ describe("/operator/disputes/:assignmentId 渲染（zh-CN）", () => {
     expect(flaggedSection).toContain(">理由</th>");
     expect(flaggedSection.split(">标记</td>").length - 1).toBe(1);
     expect(flaggedSection).toContain(">Operator 2</td>");
+  });
+
+  // #2805（UAT R4 G5，zh-CN）：说明来自 Requester 打回原因时标注用
+  // zh-CN 文案，说明照常渲染。
+  it("Dispute 说明 source = requesterRejection：标注用 zh-CN 文案", () => {
+    const section = sectionOf(
+      renderPage({
+        ...FULL,
+        lang: "zh-CN",
+        dispute: {
+          statement: "Tiles still leak along the grout lines.",
+          source: "requesterRejection",
+          photos: [{ src: "/photos/reject-2" }],
+        },
+      }),
+      "Dispute 说明",
+    );
+
+    expect(section.split(">发单方发起时填写的原因<").length - 1).toBe(1);
+    expect(section).toContain(">Tiles still leak along the grout lines.<");
   });
 
   it("Bad-faith Flag（#2174，zh-CN）：标记后撤销与没有记录的两种形态", () => {

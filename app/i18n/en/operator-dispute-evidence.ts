@@ -43,6 +43,10 @@ export default {
     "No variations on this assignment.",
   "operator.disputeEvidence.empty.dispute":
     "No dispute record or statement yet.",
+  // #2805：两次打回发起、没有 Dispute 记录的单，「Dispute 说明」回落到
+  // Requester 第二次打回（Open a Dispute）时填的原因，上方出这行标注。
+  "operator.disputeEvidence.dispute.fromRequesterRejection":
+    "Reason the Requester gave when opening the Dispute",
   "operator.disputeEvidence.empty.chat": "No messages in this assignment.",
   "operator.disputeEvidence.rework.evidencePhotos":
     "Completion photos at the time of this rejection",
