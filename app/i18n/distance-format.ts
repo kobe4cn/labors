@@ -31,3 +31,21 @@ export function formatPickupToDropoffKm(
     .split("{distance}")
     .join(formatDistanceKm(lang, rounded));
 }
+
+/**
+ * 精确距离文案（#2845）：<1000 m 填米模板的 {m}（四舍五入取整），
+ * ≥1000 m 填公里模板的 {km}（toFixed(1)，与 Requester / Operator 端
+ * 现有写法一致，1150 → 「1.1」）。模板由调用方用各自字典键传入，
+ * 函数里不取字典。
+ */
+export function formatExactDistance(
+  meters: number,
+  templates: { meters: string; km: string },
+): string {
+  if (meters < 1000) {
+    return templates.meters
+      .split("{m}")
+      .join(String(Math.round(meters)));
+  }
+  return templates.km.split("{km}").join((meters / 1000).toFixed(1));
+}
