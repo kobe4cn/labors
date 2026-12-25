@@ -56,11 +56,13 @@ const zhCN: Record<keyof typeof enOperatorJobDetail, string> = {
   "operator.jobDetail.events.abandon.light": "开工前 ≥24 小时",
   "operator.jobDetail.events.abandon.heavy": "开工前 24 小时内",
   "operator.jobDetail.events.abandon.afterStart": "开工后",
-  // 定位档（LocationCheckView）：{m} / {km} 由代码 split/join 填入——
-  // t() 没有插值。文案与 Dispute 证据页一致
+  // 定位档（LocationCheckView）：精确距离由 formatExactDistance 填入
+  //（<1000 m 用 {m}，≥1000 m 用 {km}，#2847）。文案与 Dispute 证据页一致
   //（operator.disputeEvidence.location.*）。
   "operator.jobDetail.events.loc.exact": "距地址约 {m} 米",
   "operator.jobDetail.events.loc.mismatch": "偏离 {km} 公里，超出范围",
+  "operator.jobDetail.events.loc.mismatchMeters": "偏离 {m} 米，超出范围",
+  "operator.jobDetail.events.loc.exactKm": "距地址约 {km} 公里",
   "operator.jobDetail.events.loc.estimate": "距地址约 {km} 公里（按城区估算）",
   "operator.jobDetail.events.loc.none": "未提供定位",
   // 取消事件（#2824，UAT R4 G2-b 2/2）：从账本推导——谁取消、何时、

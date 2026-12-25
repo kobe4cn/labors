@@ -57,11 +57,13 @@ export default {
     "Less than 24 hours before the time window",
   "operator.jobDetail.events.abandon.afterStart":
     "After the time window started",
-  // Location tiers (LocationCheckView): {m} / {km} filled by code with
-  // split/join — t() has no interpolation. Wording aligns with the Dispute
+  // Location tiers (LocationCheckView): exact distances are filled by
+  // formatExactDistance (<1000 m → {m}, ≥1000 m → {km}, #2847). Wording aligns with the Dispute
   // evidence page (operator.disputeEvidence.location.*).
   "operator.jobDetail.events.loc.exact": "About {m} m from the address",
   "operator.jobDetail.events.loc.mismatch": "Off by {km} km, out of range",
+  "operator.jobDetail.events.loc.mismatchMeters": "Off by {m} m, out of range",
+  "operator.jobDetail.events.loc.exactKm": "About {km} km from the address",
   "operator.jobDetail.events.loc.estimate":
     "About {km} km from the address (estimated by suburb)",
   "operator.jobDetail.events.loc.none": "Location not provided",
