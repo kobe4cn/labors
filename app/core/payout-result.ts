@@ -533,7 +533,7 @@ export async function recordPayoutBatchResult(
   const fields: PayoutResultFields = { outcome, ...details };
 
   // 锁里收集本次登记的行（跳过的两处不收集），锁外统一发；抛错路径上
-  // 已落库的行同样发（成功路径先清空再返回）。
+  // 已落库的行同样发（发完再抛原错误；成功路径出锁后发一次）。
   const notified: NotifiedLine[] = [];
   let counts: PayoutBatchResultCounts;
   try {
