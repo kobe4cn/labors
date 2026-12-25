@@ -573,6 +573,71 @@ describe("jobLedgerRows：Payout 状态", () => {
 
     expect(rows[0]!.payout).toEqual({ state: "awaitingBatch" });
   });
+
+  it("同一 Worker 别的分录的批次行不对到这条分录（按 payableEntryIds 对回）", () => {
+    const { rows } = jobLedgerRows(
+      JOB,
+      [ACCEPTANCE],
+      NO_OUTCOMES,
+      [
+        payoutLine({
+          id: "line-other",
+          workerId: "w-1",
+          status: "paid",
+          payableEntryIds: ["p-other-job-entry"],
+        }),
+      ],
+      new Set(),
+    );
+
+    expect(rows[0]!.payout).toEqual({ state: "awaitingBatch" });
+  });
+
+  it("同一 Job 两条 PAYABLE 分录分属不同批次：各显示自己的批次序号和状态", () => {
+    const CALL_OUT = entry({
+      id: "p-callout",
+      at: new Date("2027-01-02T00:00:00Z"),
+      from: `SECURED:${JOB}`,
+      to: "PAYABLE:w-1",
+      amount: 3000,
+      memo: "Call-out Fee",
+    });
+
+    const { rows } = jobLedgerRows(
+      JOB,
+      [CALL_OUT, ACCEPTANCE],
+      NO_OUTCOMES,
+      [
+        payoutLine({
+          id: "line-callout",
+          payoutSeq: 2,
+          status: "paid",
+          amount: 3000,
+          payableEntryIds: ["p-callout"],
+        }),
+        payoutLine({
+          id: "line-acceptance",
+          payoutSeq: 5,
+          status: "pending",
+          payableEntryIds: ["p-entry"],
+        }),
+      ],
+      new Set(),
+    );
+
+    const callOutRow = rows.find((r) => r.id === "p-callout");
+    const acceptanceRow = rows.find((r) => r.id === "p-entry");
+    expect(callOutRow!.payout).toEqual({
+      state: "inBatch",
+      payoutSeq: 2,
+      lineStatus: "paid",
+    });
+    expect(acceptanceRow!.payout).toEqual({
+      state: "inBatch",
+      payoutSeq: 5,
+      lineStatus: "pending",
+    });
+  });
 });
 
 describe("jobLedgerRows：Dispute 与未知 memo", () => {
