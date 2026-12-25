@@ -23,8 +23,8 @@
 //（e2ePhotoStore，写法照 operator-worker-identity-hold 的照片夹具）。
 //
 // 账号（号段 +6421000283xx，不与别的文件共用）整场各登录一次：发码有
-// 60 秒限频，too_soon 等出窗口重试（loginSoon，写法照
-// operator-worker-reliability）；换 context 用 storageState。
+// 60 秒限频，too_soon 等出窗口重试（复用 e2e/support/login.ts 的
+// loginSoon）；换 context 用 storageState。
 import crypto from "node:crypto";
 import { deflateSync } from "node:zlib";
 
@@ -42,7 +42,7 @@ import { pgSeedIdentity } from "../app/db/seed-identity";
 import { e2ePhotoStore, pool, rawRepo } from "./support/db";
 import { pngSize } from "./support/job-map";
 import { switchLang } from "./support/lang";
-import { login } from "./support/login";
+import { loginSoon } from "./support/login";
 import { fullPageScreenshot } from "./support/screenshot";
 
 /** 本文件专用账号（新号段，避开既有场景的号段）。 */
@@ -234,26 +234,6 @@ async function seedVerifiedWithProof(input: {
   }
   // 证件照占位 ref 置已删（同 seed：占位照片指向不存在的对象）。
   await markIdPhotoDeleted(id, now);
-}
-
-/**
- * login 的一层兜底（写法照 operator-worker-reliability）：发码有 60 秒
- * 限频，too_soon 没写挑战、没发短信，等出窗口重试一次即可，其余错误原样抛。
- */
-async function loginSoon(
-  page: Page,
-  phone: string,
-  redirectTo: string,
-): Promise<void> {
-  try {
-    await login(page, phone, redirectTo);
-  } catch (error) {
-    if (!String(error).includes("too_soon")) {
-      throw error;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 61_000));
-    await login(page, phone, redirectTo);
-  }
 }
 
 /** 每个账号整场只登录一次：登录后存 storageState 给后面的 context 用。 */
