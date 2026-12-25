@@ -7,6 +7,10 @@
 // 工作权利（#2760，ADR 0023）：同一 <dl> 加显工作权利类型与签证到期日
 // （记录没带工作权利类型时不渲染），推导与 Worker 核验页同一口径；签证
 // 号码不在本区块显示，props 不含任何 *Enc 密文字段。
+// 工作权利证明文件（#2825，UAT R4 Q2）：在工作权利两行下面同一 <dl> 里
+// 显示证明图片（走 /photos/:ref，与证件照同一套访问控制，只有 Operator
+// 能打开；src 合格才渲染，可点开原图），已按保留期删除显示「已删除」，
+// 没上传或 ref 形状不合格整行不渲染。
 // 「调查中，暂停删除」标记（#2650，15c/15）：未标记时是标记表单（原因
 // 必填），已标记时显示标记人、时间、原因与「取消标记」；原因可能含个人
 // 信息（ADR 0021），只回显 Operator 填的原文，400 时也只回显该字段错误。
@@ -44,6 +48,14 @@ export type WorkerIdentityDetailsView = {
   /** ref 形状不合格（如种子数据的占位 ref）按没有照片处理，不拼 /photos 链接。 */
   idPhotoSrc: string | null;
   selfieSrc: string | null;
+  /**
+   * 工作权利证明文件（#2825，ADR 0023）：删除只写时间戳、不清 ref，
+   * deleted 由 loader 按 undeletedWorkRightsProofsFor 判断；ref 形状
+   * 不合格按没有证明处理（src 与 deleted 都是空，整行不渲染）。
+   */
+  workRightsProofDeleted: boolean;
+  /** src 合格且未删时是 /photos/<ref>，可点开原图；否则为 null。 */
+  workRightsProofSrc: string | null;
 };
 
 /** loader 下发的身份核验视图：区块的 props。 */
@@ -183,6 +195,9 @@ export function WorkerIdentitySection({
                 </dd>
               </div>
             )}
+            {/* 工作权利证明文件（#2825，UAT R4 Q2）：通栏一行，见
+                WorkRightsProofRow；没上传或 ref 形状不合格整行不渲染。 */}
+            <WorkRightsProofRow lang={lang} details={identity.details} />
             {identity.details.rejectReason !== null && (
               <div data-testid="operator-worker-identity-reject-reason" className="sm:col-span-2">
                 <dt className="text-[13px] font-medium text-muted-foreground">
@@ -312,4 +327,62 @@ export function WorkerIdentitySection({
       </div>
     </Card>
   );
+}
+
+/**
+ * 工作权利证明一行（#2825，UAT R4 Q2）：在身份核验的 <dl> 里通栏
+ *（sm:col-span-2）渲染。有证明显示可点开的图片——object-contain 照审核
+ * 页（operator.identity.tsx）的证明图，不用证件照的 object-cover，证明
+ * 可能是长边较长的 eVisa 截图；已按保留期删除显示「已删除」；没上传或
+ * ref 形状不合格返回 null，整行不渲染（形状不合格也不显示「已删除」，
+ * 与 loader 的判断同一条注释口径）。
+ */
+function WorkRightsProofRow({
+  lang,
+  details,
+}: {
+  lang: Lang;
+  details: WorkerIdentityDetailsView;
+}) {
+  if (details.workRightsProofSrc !== null) {
+    return (
+      <div className="sm:col-span-2">
+        <dt className="text-[13px] font-medium text-muted-foreground">
+          {t(lang, "operator.workers.detail.identity.workRightsProof")}
+        </dt>
+        <dd className="mt-0.5">
+          <a
+            href={details.workRightsProofSrc}
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label={t(lang, "operator.workers.detail.identity.workRightsProofAlt")}
+            className="block"
+          >
+            <img
+              data-testid="operator-worker-identity-work-rights-proof"
+              src={details.workRightsProofSrc}
+              alt={t(lang, "operator.workers.detail.identity.workRightsProofAlt")}
+              className="size-40 rounded-control border border-border bg-muted object-contain"
+            />
+          </a>
+        </dd>
+      </div>
+    );
+  }
+  if (details.workRightsProofDeleted) {
+    return (
+      <div className="sm:col-span-2">
+        <dt className="text-[13px] font-medium text-muted-foreground">
+          {t(lang, "operator.workers.detail.identity.workRightsProof")}
+        </dt>
+        <dd
+          data-testid="operator-worker-identity-work-rights-proof-deleted"
+          className="mt-0.5 text-muted-foreground"
+        >
+          {t(lang, "operator.workers.detail.identity.workRightsProofDeleted")}
+        </dd>
+      </div>
+    );
+  }
+  return null;
 }
