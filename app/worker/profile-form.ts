@@ -156,7 +156,10 @@ export async function parseWorkerProfileForm(
     form.getAll("spokenLanguages"),
     isSpokenLanguageId,
   );
-  values.spokenLanguages = spokenLanguages.kept;
+  // 回填只留白名单内、去重后的 id，不回显白名单外的原文。
+  values.spokenLanguages = [...new Set(spokenLanguages.kept)].filter(
+    isSpokenLanguageId,
+  );
   if (!spokenLanguages.ok) {
     errors.spokenLanguages = "invalid";
   }

@@ -1513,7 +1513,7 @@ describe("/worker/me action：非法输入 400 不写库", () => {
     expect(await workerRouteState.repo!.getWorkerProfile("worker-1"))
       .toMatchObject({ equipment: expect.arrayContaining(["car", "ute"]) });
     // 400 回填：values 只含字符串条目（未知值对应不上任何复选框，不勾）。
-    expect(result.data?.values?.spokenLanguages).toEqual(["klingon"]);
+    expect(result.data?.values?.spokenLanguages).toEqual([]);
   });
 
   it("会说的语言重复提交同一值：invalid，不写库", async () => {

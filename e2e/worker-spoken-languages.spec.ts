@@ -61,9 +61,12 @@ type Viewport = { width: number; height: number };
 /** 票面指定的两台手机。 */
 const IPHONE_15: Viewport = { width: 393, height: 852 };
 const PIXEL_8: Viewport = { width: 412, height: 915 };
+/** 机型 DPR：iPhone 15 为 3，Pixel 8 为 2.625。 */
+const IPHONE_15_DPR = 3;
+const PIXEL_8_DPR = 2.625;
 const DEVICES = [
-  { key: "iphone15", viewport: IPHONE_15 },
-  { key: "pixel8", viewport: PIXEL_8 },
+  { key: "iphone15", viewport: IPHONE_15, dpr: IPHONE_15_DPR },
+  { key: "pixel8", viewport: PIXEL_8, dpr: PIXEL_8_DPR },
 ] as const;
 
 type StorageState = Awaited<ReturnType<BrowserContext["storageState"]>>;
@@ -75,12 +78,13 @@ async function takeShot(
   name: string,
   page: Page,
   viewport: Viewport,
+  dpr: number,
 ): Promise<void> {
   const file = testInfo.outputPath(name);
   await page.screenshot({ path: file });
   const size = await pngSize(file);
-  expect(size.width, name).toBe(viewport.width);
-  expect(size.height, name).toBe(viewport.height);
+  expect(size.width, name).toBe(Math.round(viewport.width * dpr));
+  expect(size.height, name).toBe(Math.round(viewport.height * dpr));
   await testInfo.attach(name.replace(/\.png$/, ""), {
     path: file,
     contentType: "image/png",
@@ -148,6 +152,7 @@ test.describe.serial("Worker 会说的语言（#2814）", () => {
   }, testInfo) => {
     const context = await browser.newContext({
       viewport: IPHONE_15,
+      deviceScaleFactor: IPHONE_15_DPR,
       storageState: workerState,
     });
     try {
@@ -188,13 +193,14 @@ test.describe.serial("Worker 会说的语言（#2814）", () => {
           group.getByRole("checkbox", { name: other, exact: true }),
         ).not.toBeChecked();
       }
-      await takeShot(testInfo, "2814-iphone15-worker-me-en.png", page, IPHONE_15);
+      await takeShot(testInfo, "2814-iphone15-worker-me-en.png", page, IPHONE_15, IPHONE_15_DPR);
     } finally {
       await context.close();
     }
 
     const pixel8 = await browser.newContext({
       viewport: PIXEL_8,
+      deviceScaleFactor: PIXEL_8_DPR,
       storageState: workerState,
     });
     try {
@@ -203,7 +209,7 @@ test.describe.serial("Worker 会说的语言（#2814）", () => {
       await expect(
         page.getByRole("checkbox", { name: "English", exact: true }),
       ).toBeChecked();
-      await takeShot(testInfo, "2814-pixel8-worker-me-en.png", page, PIXEL_8);
+      await takeShot(testInfo, "2814-pixel8-worker-me-en.png", page, PIXEL_8, PIXEL_8_DPR);
     } finally {
       await pixel8.close();
     }
@@ -215,6 +221,7 @@ test.describe.serial("Worker 会说的语言（#2814）", () => {
     for (const device of DEVICES) {
       const context = await browser.newContext({
         viewport: device.viewport,
+        deviceScaleFactor: device.dpr,
         storageState: requesterState,
       });
       try {
@@ -236,6 +243,7 @@ test.describe.serial("Worker 会说的语言（#2814）", () => {
           `2814-${device.key}-requester-job-en.png`,
           page,
           device.viewport,
+          device.dpr,
         );
       } finally {
         await context.close();
