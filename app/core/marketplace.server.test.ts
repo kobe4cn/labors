@@ -1424,12 +1424,14 @@ describe("Warranty Claim 的服务端组装（#356）", () => {
     expect(state.poolCalls).toBe(0);
 
     const claims = mod.getServerWarrantyClaims();
-    expect(state.poolCalls).toBe(1);
+    // #2823 拆 2/3：claims 组装经 getServerNotifier 再取一次池（notifier
+    // 单例在这里建，getServerPool 只在建单例时调用）
+    expect(state.poolCalls).toBe(2);
     expect(mod.getServerWarrantyClaims()).toBe(claims);
     // 同理 getServerMarketplace 也复用单例（且与 claims 共享同一个池）；
-    // 组装时经 getServerNotifier（#538）、getServerDisputeStore（#587
-    // 评分要读 Dispute 记录）和 getServerIdentityVerificationStore（#2524
-    // 证件照删除规则）再各取一次池，计数加到 4。
+    // 它再经 getServerDisputeStore（#587 评分要读 Dispute 记录）和
+    // getServerIdentityVerificationStore（#2524 证件照删除规则）各取
+    // 一次池（getServerNotifier 的单例已建、不再取），计数加到 4。
     expect(mod.getServerMarketplace()).toBe(mod.getServerMarketplace());
     expect(state.poolCalls).toBe(4);
   });
