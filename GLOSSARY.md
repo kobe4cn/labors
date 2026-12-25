@@ -104,7 +104,7 @@ _Avoid_: 区域、Zone、Territory
 
 **Job**:
 Requester 发布的一项工作，写明工作内容、地址和一口价。发布时可以附照片（Job 照片）：最多 5 张，只收 JPEG、PNG、WebP，不要求现场拍摄（与 Evidence 不同）；只在发布时写一次，之后不增不改。可见范围随 Job 所处阶段变化：
-- 开放阶段（还没被 Grab）：抢单列表能看到这张 Job 的 Worker（与抢单列表同一套判断：Category、Service Area、Credential 等）、本单 Requester（含同一 Organization 的成员）、Operator 可见。
+- 开放阶段（还没被 Grab）：能打开这张 Job 详情的 Worker（按 Eligibility 判断；缺 Credential 时详情仍可见，照片也可见）、本单 Requester（含同一 Organization 的成员）、Operator 可见。
 - Grab 之后：只有本单 Worker、本单 Requester、Operator 可见，其他 Worker 不再可见。
 - 取消或过期之后：照片保留，只有本单 Requester 和 Operator 可见；照片文件不删除。
 - 未登录一律不可见。
@@ -135,9 +135,25 @@ _Avoid_: 报价、Quote、Estimate
 Worker 以 Job 上的一口价认领这个 Job 的动作，先到先得，不议价。同时是 Requester 的 Worker 不能 Grab 自己发布的 Job，也不能 Grab 自己所在 Organization 发布的 Job（Auto-Grab 与新单推送同样排除）。
 _Avoid_: 接单、抢单、Bid、Apply
 
+**Eligibility**:
+某个 Worker 对某张还开着的 Job（含 No-show 后重新放出的）是否满足各条硬条件的结论，如 Category、Service Area、Credential、Equipment、工作权利、Block、Ban、开放阶段、可同时持有的 Assignment 上限。不满足时带上原因；原因分两种，一种可以告诉 Worker（如缺某项 Credential、被 Ban），另一种只给 Operator 看（如被 Block）。对 Worker 隐藏的原因，在 Worker 那边的表现就是这张 Job 不存在。同一条原因在不同 Surface 上可以有不同后果，例如缺 Credential 在可抢列表里看不到、打开详情仍可见。
+_Avoid_: Access、Qualification、Candidate（作为统称时）、资格过滤
+
+**Surface**:
+Worker 接触到一张开放中 Job 的入口：可抢列表、地图、详情、Grab、Auto-Grab、新单推送。Eligibility 的原因在每个 Surface 上分别决定拦不拦。
+_Avoid_: Scene、Entry point、Touchpoint、Channel
+
+**Matching**:
+先按 Eligibility 筛掉不满足硬条件的 Worker 与 Job，再对剩下的排序。硬条件不满足，排序再靠前也不行。
+_Avoid_: Dispatch、派单、Recommendation（作为统称时）
+
 **Auto-Grab Rule**:
 Worker 设置的自动抢单条件（工作内容、地区、最低价格、可接单时段、每天上限、两单间隔）；Job 在某个开放阶段留给手动 Grab 的时间过后仍可抢时，系统按这些条件替符合的 Worker Grab。
 _Avoid_: 自动接单、Auto-Bid、托管抢单
+
+**Open Phase**:
+Job 发布后、被 Grab 前依次经过的一串阶段，每段有受众和时长，如 Favorite 专属时间、Priority Window、公开 Grab。不在当前阶段受众里的 Worker，这张 Job 对他要么隐藏（如 Favorite 专属时间），要么只显示何时对他开放（如 Priority Window）。
+_Avoid_: Stage、Round、Tier window、开放期
 
 **Priority Window**:
 Job 发布后只对高等级 Worker 可见、可抢的一段时间。
