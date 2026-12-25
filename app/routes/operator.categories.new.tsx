@@ -2,14 +2,20 @@
 // 放行，同编辑页 / ADR 0006）填写 id（key）、各语言名称（en / zh-CN
 // 至少一种）和与编辑页相同的参数，提交后 createCategory（#363）建一个
 // 启用的类目，sortOrder 排在现有类目最后，新类目马上能被选中发布。
+// Service Fee 只有财务能设（#2937，照编辑页 #2935 / ADR 0033 第 7 条）：
+// 财务用「跟随全局 / 单独设置」单选，新建默认跟随全局；普通运营只读
+// 当前全局费率，新建的一律跟随全局，其提交的费率字段（含 feeMode）由
+// parseNewCategoryForm 在服务端整体忽略——不能只靠前端不渲染输入框。
 // 不可信输入由 parseNewCategoryForm 在应用层逐类拦截（400 落字段）：
 // categories 表只有证据类型一条 CHECK，非法字段必须挡在 createCategory
 // 之前，不能冒成 5xx（#369 评审）；id 重复由 createCategory 返回
 // duplicate-id，映射成 400 + errors.id = "duplicate"，不覆盖已有行。
 import { data, Form, redirect, useActionData, useLoaderData, useNavigation } from "react-router";
+import { useState } from "react";
 import type { Route } from "./+types/operator.categories.new";
 
 import { requireOperator } from "../auth/session.server";
+import { effectiveFeeRates } from "../core/fee-rates";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { formResultOf } from "../form-result";
@@ -17,6 +23,7 @@ import { rejectCrossSitePost } from "../http.server";
 import { t } from "../i18n";
 import type { Lang } from "../i18n";
 import { getLang } from "../i18n/lang.server";
+import { formatServiceFeeRate } from "../i18n/service-fee-format";
 import type { CategoryErrorCode, CategoryField } from "../operator/category-form";
 import {
   EMPTY_NEW_CATEGORY_VALUES,
@@ -33,9 +40,19 @@ import { PageHeader } from "../ui/page-header";
 
 export async function loader({ request }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
-  // 不传 permission：维护 Category 不区分普通运营 / 财务（ADR 0006）。
-  await requireOperator(request);
-  return { lang: await getLang(request) };
+  // 不传 permission：维护 Category 不区分普通运营 / 财务（ADR 0006），
+  // 但 Service Fee 只有财务能设（#2937，ADR 0033 第 7 条）；未设权限的
+  // Operator 按普通运营对待。全局费率读取时解析、不缓存（Web 多实例约定）。
+  const user = await requireOperator(request);
+  const globalServiceFee = effectiveFeeRates(
+    await getServerRepository().listFeeRateSchedules(),
+    new Date(),
+  ).serviceFee;
+  return {
+    lang: await getLang(request),
+    isFinance: user.operatorPermission === "finance",
+    globalServiceFee,
+  };
 }
 
 export async function action({ request }: Route.ActionArgs) {
@@ -45,10 +62,30 @@ export async function action({ request }: Route.ActionArgs) {
   if (forbidden) {
     throw forbidden;
   }
-  await requireOperator(request);
+  // 不传 permission：两档 Operator 都能新建 Category（ADR 0006），但
+  // Service Fee 只有财务能设（#2937，ADR 0033 第 7 条）。普通运营提交
+  // 的费率字段（含 feeMode）由 parseNewCategoryForm 在服务端整体忽略，
+  // 新建的一律跟随全局——不能只靠前端不渲染输入框。
+  const user = await requireOperator(request);
+  const isFinance = user.operatorPermission === "finance";
   const repo = getServerRepository();
+  // 跟随全局的占位费率用全局当前值（读取时解析）；publishJob 的快照
+  // 目前还读 serviceFeeRate 列，所以普通运营建出的行也带这个值。
+  const globalServiceFee = effectiveFeeRates(
+    await repo.listFeeRateSchedules(),
+    new Date(),
+  ).serviceFee;
   const form = await readFormData(request);
-  const parsed = parseNewCategoryForm(form);
+  const parsed = parseNewCategoryForm(
+    form,
+    isFinance
+      ? { handling: "finance", existingFee: globalServiceFee }
+      : {
+          handling: "ignore",
+          existingFee: globalServiceFee,
+          existingFollowsGlobal: true,
+        },
+  );
   if (!parsed.ok) {
     return data({ errors: parsed.errors, values: parsed.values }, { status: 400 });
   }
@@ -63,6 +100,10 @@ export async function action({ request }: Route.ActionArgs) {
     sortOrder,
     active: true,
     names: parsed.names,
+    // 只在 true 时带键（#2937）：财务选「单独设置」不带，普通运营与
+    // 财务选「跟随全局」带 true——saveCategory / createCategory 整体
+    // 覆盖语义下漏带会被当成「单独设置」。
+    ...(parsed.feeFollowsGlobal === true ? { feeFollowsGlobal: true } : {}),
   });
   if (!created.ok) {
     // duplicate-id：已有行不动（createCategory 只插入），落回表单提示。
@@ -87,11 +128,17 @@ export function meta({ loaderData }: Route.MetaArgs) {
 }
 
 export default function OperatorCategoryNewPage() {
-  const { lang } = useLoaderData<typeof loader>();
+  const { lang, isFinance, globalServiceFee } =
+    useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
   const submitting =
     navigation.state === "submitting" && navigation.formMethod === "POST";
+
+  // Service Fee 单选（#2937，照编辑页 #2935）：新建一律默认「跟随全局」。
+  // 400 后组件不重挂，用户选中的模式与输入框内容都不丢，不用从
+  // actionData 回填。
+  const [feeMode, setFeeMode] = useState<"global" | "custom">("global");
 
   // actionData 只认对象：非对象值（如裸 Response 解析出的 ""）当作没有。
   const formResult = formResultOf(actionData);
@@ -207,31 +254,86 @@ export default function OperatorCategoryNewPage() {
                   />
                 )}
               </Field>
-              <Field
-                label={t(lang, "operator.categoryEdit.field.feePercent")}
-                error={errorForParam("feePercent")}
-              >
-                {(control) => (
-                  <Input
-                    {...control}
-                    name="feePercent"
-                    inputMode="decimal"
-                    defaultValue={filled.feePercent}
-                  />
+              {/* Service Fee 区块（#2937，ADR 0033 第 7 条）：照编辑页
+                  #2935 收紧，跨两列。费率只有财务能设——单选「跟随全局 /
+                  单独设置」，新建默认跟随全局，选单独设置才显示比例和
+                  固定额输入框；普通运营只读当前生效的全局 Service Fee
+                  （新建的一律跟随全局），区块里没有输入框。 */}
+              <div className="min-w-0 sm:col-span-2">
+                <p className="mb-1.5 block text-sm font-medium">
+                  {t(lang, "operator.categoryEdit.field.serviceFee")}
+                </p>
+                {isFinance ? (
+                  <div className="flex flex-col gap-1">
+                    <label className="flex min-h-11 items-center gap-2 text-sm">
+                      <input
+                        type="radio"
+                        name="feeMode"
+                        value="global"
+                        checked={feeMode === "global"}
+                        onChange={() => setFeeMode("global")}
+                        className="size-4 accent-primary"
+                      />
+                      {t(lang, "operator.categoryEdit.feeMode.global")}
+                    </label>
+                    <label className="flex min-h-11 items-center gap-2 text-sm">
+                      <input
+                        type="radio"
+                        name="feeMode"
+                        value="custom"
+                        checked={feeMode === "custom"}
+                        onChange={() => setFeeMode("custom")}
+                        className="size-4 accent-primary"
+                      />
+                      {t(lang, "operator.categoryEdit.feeMode.custom")}
+                    </label>
+                    {feeMode === "global" ? (
+                      <p className="text-[13px] text-muted-foreground">
+                        {t(lang, "operator.categoryEdit.feeMode.globalRatePrefix")}
+                        {formatServiceFeeRate(globalServiceFee, lang)}
+                      </p>
+                    ) : (
+                      <div className="grid gap-4 sm:grid-cols-2">
+                        <Field
+                          label={t(lang, "operator.categoryEdit.field.feePercent")}
+                          error={errorForParam("feePercent")}
+                        >
+                          {(control) => (
+                            <Input
+                              {...control}
+                              name="feePercent"
+                              inputMode="decimal"
+                              defaultValue={filled.feePercent}
+                            />
+                          )}
+                        </Field>
+                        <Field
+                          label={t(lang, "operator.categoryEdit.field.feeFixed")}
+                          error={errorForParam("feeFixed")}
+                        >
+                          {(control) => (
+                            <MoneyInput
+                              {...control}
+                              name="feeFixed"
+                              defaultValue={filled.feeFixed}
+                            />
+                          )}
+                        </Field>
+                      </div>
+                    )}
+                    {errorForParam("feeMode") !== undefined && (
+                      <p aria-live="polite" className="text-[13px] text-destructive">
+                        {errorForParam("feeMode")}
+                      </p>
+                    )}
+                  </div>
+                ) : (
+                  <p className="min-h-11 text-sm">
+                    {t(lang, "operator.categoryEdit.feeReadonly.followsGlobal")}
+                    {formatServiceFeeRate(globalServiceFee, lang)}
+                  </p>
                 )}
-              </Field>
-              <Field
-                label={t(lang, "operator.categoryEdit.field.feeFixed")}
-                error={errorForParam("feeFixed")}
-              >
-                {(control) => (
-                  <MoneyInput
-                    {...control}
-                    name="feeFixed"
-                    defaultValue={filled.feeFixed}
-                  />
-                )}
-              </Field>
+              </div>
               <Field
                 label={t(lang, "operator.categoryEdit.field.minPhotos")}
                 error={errorForParam("minPhotos")}
