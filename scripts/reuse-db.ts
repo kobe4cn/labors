@@ -57,4 +57,14 @@ export async function truncateAllTables(pool: Pool): Promise<void> {
   // 复选框，残留的中英文名称会混进后续断言（#1079）。引用它的
   // worker_credentials 上面已清空；预置五行没有 test- 前缀。
   await pool.query("DELETE FROM credential_types WHERE id LIKE 'test-%'");
+  // fee_rate_schedules（#2883）：只留迁移写入的 initial 行；PG 契约测试
+  // 追加的远期排期会让费率页「待生效」多出行。initial 行若已被早先没
+  // 保留本表的清表删掉，按 drizzle/0101 的原值补回（与 DEFAULT_FEE_RATES
+  // 一致），否则契约测试「初始行排第一」与费率页当前生效都会错。
+  await pool.query("DELETE FROM fee_rate_schedules WHERE id <> 'initial'");
+  await pool.query(
+    `INSERT INTO fee_rate_schedules (id, effective_from, service_fee_bps, service_fee_fixed, payment_fee_bps, payment_fee_fixed, created_by, created_at)
+     VALUES ('initial', '1970-01-01T00:00:00Z'::timestamptz, 500, 0, 270, 30, NULL, '1970-01-01T00:00:00Z'::timestamptz)
+     ON CONFLICT (id) DO NOTHING`,
+  );
 }

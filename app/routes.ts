@@ -88,6 +88,10 @@ export default [
     // 布局 loader 只挡非 Operator 且与页面 loader 并行，页面 loader 自己
     // requireOperator(request, "finance")。
     route("operator/reconciliation", "routes/operator.reconciliation.tsx"),
+    // 全局费率页（#2934，费率 2a/6，ADR 0033）：只读展示当前生效 / 待生效
+    // / 历史排期。财务门禁（ADR 0006）：布局 loader 只挡非 Operator 且与
+    // 页面 loader 并行，页面 loader 自己 requireOperator(request, "finance")。
+    route("operator/fee-rates", "routes/operator.fee-rates.tsx"),
     // Bonus 候选名单页（#2871，UAT 第四轮 Q5）：财务 Operator 按月查看
     // 符合默认条件的 Worker（#2818 的计算），名单只是参考、不自动算金额
     // （ADR 0004 边界 2）。财务门禁（ADR 0006）：布局 loader 只挡非

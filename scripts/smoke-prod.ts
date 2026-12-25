@@ -866,6 +866,8 @@ async function checkAddressLeak(port: number): Promise<void> {
       "/operator/recoveries",
       // 财务对账页（#1446）：只读，财务门禁，地址泄露检查一并挡非财务。
       "/operator/reconciliation",
+      // 全局费率页（#2934）：只读，财务门禁，地址泄露检查一并挡非财务。
+      "/operator/fee-rates",
       // Bonus 候选名单页与 CSV 导出（#2871）：只读，财务门禁，地址泄露
       // 检查一并挡非财务。
       "/operator/bonus-candidates",
