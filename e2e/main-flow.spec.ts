@@ -554,7 +554,7 @@ function accountPost(page: Page) {
   );
 }
 
-/** 账号页的 loader 重验证请求（保存后重定向回 /account 时框架发的 GET）。 */
+/** 账号页的 loader 重验证请求（保存后框架发的 GET，data() 响应也重验证）。 */
 function accountRevalidate(page: Page) {
   return page.waitForResponse(
     (response) =>
@@ -997,9 +997,9 @@ test.describe.serial("主链路", () => {
     // 每次保存都要等到 POST 真正返回再断言——打空会在这里明确超时失败，
     // 而不是静默假成功。
     //
-    // 保存成功后重定向回 /account，还会再 GET 一次 loader 重验证；输入框按
-    // 「姓名」换 key 重挂，重验证落地前接着 fill 的值会被重挂冲掉。所以成功
-    // 的保存要连这次 GET 一起等完再往下走。
+    // 保存成功后（#2832 起是 data() 响应、不再重定向）框架还会再 GET 一次
+    // loader 重验证；输入框按「姓名」换 key 重挂，重验证落地前接着 fill 的
+    // 值会被重挂冲掉。所以成功的保存要连这次 GET 一起等完再往下走。
     await nameInput.fill("Aroha Smith");
     const saving = Promise.all([accountPost(page), accountRevalidate(page)]);
     await saveButton.click();
@@ -3627,6 +3627,121 @@ test.describe.serial("主链路", () => {
       ["Job price", "Service Fee", "Total due (awaiting payment)"],
       ["NZ$600.00", "NZ$31.50", "NZ$631.50"],
     );
+  });
+
+  // #2809（UAT4 X8，票面 Browser check）：以 Organization 名义发布、还在
+  // 等离线扣款 webhook 的单，详情页状态签是「Processing payment」、价格
+  // 明细下方有扣款 info 提示，没有「Awaiting payment」状态签和 Pay now；
+  // 不刷新页面，扣款确认后轮询把状态签换成「Waiting for a worker」、提示
+  // 消失。e2e 跑生产构建、没有支付网关，UI 发布走不到：Org 单由
+  // saveJobAwaitingPayment 直接落成 pendingPayment（requesterId 是演示
+  // Organization、publishedBy 是 requester-1，与以 Organization 名义发布
+  // 落库的字段一致），webhook 的推进用测试进程直调 confirmJobPayment
+  // 代替（同 #1414 用例的付款恢复）。中间态在 iPhone 15（393×852）下
+  // 断言。另一张个人 pendingPayment 单做回归：仍是「Awaiting payment」
+  // 和 Pay now 链接，没有「Processing payment」。
+  test("详情页：Organization 名义待扣款显示「Processing payment」并自动更新，个人待付款单不变（#2809）", async () => {
+    const page = requesterPage!;
+    const demoOrg = await demoOrganization();
+    const preset = PRESET_CATEGORIES.find((c) => c.id === "general-repair");
+    if (!preset) {
+      throw new Error("PRESET_CATEGORIES 里没有 general-repair");
+    }
+    const saveAwaiting = (
+      requesterId: string,
+      title: string,
+      publishedBy?: string,
+    ) => {
+      const start = new Date(Date.now() + 24 * 60 * 60 * 1000);
+      return repo.saveJobAwaitingPayment(
+        {
+          requesterId,
+          title,
+          description: { text: "Awaiting payment.", lang: "en" },
+          price: assertCents(12_000),
+          timeWindow: {
+            start,
+            end: new Date(start.getTime() + 2 * 60 * 60 * 1000),
+          },
+          status: "open",
+          publishedAt: new Date(),
+          category: snapshotOf(preset),
+          ...(publishedBy === undefined ? {} : { publishedBy }),
+        },
+        { price: assertCents(12_000), fee: assertCents(630) },
+      );
+    };
+    const orgTitle = "E2E org charge processing job";
+    const orgJob = await saveAwaiting(demoOrg.id, orgTitle, "requester-1");
+    const personalTitle = "E2E personal awaiting payment job";
+    const personalJob = await saveAwaiting("requester-1", personalTitle);
+
+    const viewport = page.viewportSize();
+    await page.setViewportSize({ width: 393, height: 852 });
+    try {
+      await page.goto(`/requester/jobs/${orgJob.id}`);
+      await expect(page.getByRole("heading", { name: orgTitle })).toBeVisible();
+      const processing = page.getByText("Processing payment", { exact: true });
+      await expect(processing).toHaveCount(1);
+      await expect(processing).toBeVisible();
+      const notice = page.getByText(
+        "Charging the Organization's payment method",
+        { exact: true },
+      );
+      await expect(notice).toHaveCount(1);
+      await expect(notice.locator("..")).toContainText(
+        "We are charging the Organization's payment method. This page updates automatically — no need to refresh.",
+      );
+      await expect(
+        page.getByText("Awaiting payment", { exact: true }),
+      ).toHaveCount(0);
+      await expect(page.getByRole("link", { name: "Pay now" })).toHaveCount(0);
+
+      // 不刷新：页面里留个标记，状态推进后标记还在就说明没有整页重载。
+      await page.evaluate(() => {
+        (window as unknown as { __e2e2809?: boolean }).__e2e2809 = true;
+      });
+      await repo.setJobPaymentIntent(orgJob.id, "pi_e2e_2809");
+      await marketplace().confirmJobPayment(orgJob.id, "pi_e2e_2809");
+      const waiting = page.getByText("Waiting for a worker", { exact: true });
+      await expect(waiting).toHaveCount(1);
+      await expect(waiting).toBeVisible();
+      await expect(processing).toHaveCount(0);
+      await expect(notice).toHaveCount(0);
+      expect(
+        await page.evaluate(
+          () => (window as unknown as { __e2e2809?: boolean }).__e2e2809,
+        ),
+      ).toBe(true);
+    } finally {
+      if (viewport) {
+        await page.setViewportSize(viewport);
+      }
+    }
+
+    // 个人待付款单（回归）：状态签仍是「Awaiting payment」，有 Pay now。
+    await page.goto(`/requester/jobs/${personalJob.id}`);
+    await expect(
+      page.getByRole("heading", { name: personalTitle }),
+    ).toBeVisible();
+    const awaiting = page.getByText("Awaiting payment", { exact: true });
+    await expect(awaiting).toHaveCount(1);
+    await expect(awaiting).toBeVisible();
+    await expect(page.getByRole("link", { name: "Pay now" })).toHaveAttribute(
+      "href",
+      `/requester/jobs/${personalJob.id}/pay`,
+    );
+    await expect(
+      page.getByText("Processing payment", { exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByText("Charging the Organization's payment method", {
+        exact: true,
+      }),
+    ).toHaveCount(0);
+
+    // 收尾：Org 单已转 open，取消掉，不留在 Worker 的可抢列表里。
+    await cancelE2eJob(demoOrg.id, orgJob.id);
   });
 
   // #506：zh-CN 的金额与时间窗口按新西兰格式显示——年月日、24 小时制
@@ -9691,6 +9806,162 @@ test.describe.serial("主链路", () => {
     await expect(card).toHaveCount(0);
   });
 
+  // #2808（UAT4 X4，票面 Browser check）：Job 要求 Van 而 Worker 只缺
+  // Van——抢单列表照旧没有这张单，直链打开详情不再 404，改显示「Equipment
+  // required」说明卡：列出 Van、有去 /worker/me 的按钮，不露出 Job 的
+  // 标题、价格，也没有 Grab 按钮；页面与 .data 都 200，.data 只有 kind /
+  // lang / missingEquipment；POST Grab 照旧 404。iPhone 15、Pixel 8 两种
+  // 视口下说明卡都完整可见。点按钮进资料页勾上 Van 保存，回到同一链接
+  // 看到完整详情和可点的 Grab 按钮。不在 Service Area（常驻 Christchurch）
+  // 且同样缺 Van 的 Worker 打开同一链接仍是 404（页面与 .data）。现建
+  // Requester 与两个 Worker（号段 +64210002808x），自带登录，不弄脏共享
+  // 账号。夹具发布不带 requiredEquipment，发完直接改库补上 ["van"]。
+  test("只缺 Equipment 的 Worker 直链打开 Job 看到说明卡，补上后看到详情可抢；不在 Service Area 仍 404（#2808）", async ({
+    browser,
+  }) => {
+    const requester = await repo.createUser({
+      phone: "+642100028080",
+      role: "requester",
+    });
+    const noVanWorker = await repo.createUser({
+      phone: "+642100028081",
+      role: "worker",
+    });
+    const farWorker = await repo.createUser({
+      phone: "+642100028082",
+      role: "worker",
+    });
+    const allCategories = PRESET_CATEGORIES.map((category) => category.id);
+    await repo.saveWorkerProfile({
+      userId: noVanWorker.id,
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      categoryIds: allCategories,
+      equipment: EQUIPMENT_IDS.filter((id) => id !== "van"),
+    });
+    await repo.saveWorkerProfile({
+      userId: farWorker.id,
+      homeSuburb: "Riccarton",
+      homeCity: "Christchurch",
+      radiusKm: 50,
+      categoryIds: allCategories,
+      equipment: ["car"],
+    });
+    const title = "E2E van required job";
+    const job = await publishE2eJob(requester.id, title, "delivery");
+    const updated = await pool.query(
+      `update jobs set required_equipment = '["van"]'::jsonb where id = $1`,
+      [job.id],
+    );
+    expect(updated.rowCount).toBe(1);
+    const detailPath = `/worker/jobs/${job.id}`;
+
+    /** 同源 fetch 页面、.data 与 POST Grab 的状态码（POST 带同源 Origin）。 */
+    const statusesOf = (page: Page) =>
+      page.evaluate(async (path) => {
+        const pageRes = await fetch(path);
+        const dataRes = await fetch(`${path}.data`);
+        const grabRes = await fetch(path, {
+          method: "POST",
+          body: new FormData(),
+        });
+        return {
+          page: pageRes.status,
+          data: dataRes.status,
+          dataBody: await dataRes.text(),
+          grab: grabRes.status,
+        };
+      }, detailPath);
+
+    const noVanContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+      viewport: { width: 393, height: 852 },
+    });
+    const farContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const page = await noVanContext.newPage();
+
+      // 1. 抢单列表没有这张单（先确认列表页本身渲染成功）。
+      await login(page, "+642100028081", "/worker/jobs");
+      await expect(page).toHaveTitle("Jobs · Worko");
+      await expect(page.locator(`a[href="${detailPath}"]`)).toHaveCount(0);
+
+      // 2. 直链打开：200，说明卡唯一，列出 Van，按钮链到 /worker/me；
+      //    没有 Job 标题、价格，没有 Grab 按钮。
+      const response = await page.goto(detailPath);
+      expect(response?.status()).toBe(200);
+      const card = page.getByRole("alert").filter({
+        hasText: "Equipment required",
+      });
+      await expect(card).toHaveCount(1);
+      await expect(card).toContainText(
+        "This job needs the following equipment. Add it to your profile to see and grab the job:",
+      );
+      await expect(card.getByRole("listitem")).toHaveText(["Van"]);
+      const addLink = card.getByRole("link", { name: "Add equipment" });
+      await expect(addLink).toHaveAttribute("href", "/worker/me");
+      await expect(page.getByText(title)).toHaveCount(0);
+      await expect(page.getByText("NZ$")).toHaveCount(0);
+      await expect(
+        page.getByRole("button", { name: "Grab this job" }),
+      ).toHaveCount(0);
+      // 两种手机视口下说明卡与按钮都完整落在视口里。
+      for (const viewport of [
+        { width: 393, height: 852 },
+        { width: 412, height: 915 },
+      ]) {
+        await page.setViewportSize(viewport);
+        await expect(card).toBeInViewport({ ratio: 1 });
+        await expect(addLink).toBeInViewport({ ratio: 1 });
+      }
+      const missingStatuses = await statusesOf(page);
+      expect(missingStatuses.page).toBe(200);
+      expect(missingStatuses.data).toBe(200);
+      expect(missingStatuses.dataBody).toContain("equipmentMissing");
+      expect(missingStatuses.dataBody).not.toContain(title);
+      expect(missingStatuses.dataBody).not.toContain("Mount Wellington");
+      expect(missingStatuses.grab).toBe(404);
+
+      // 3. 点按钮进资料页，勾上 Van 保存。
+      await addLink.click();
+      await expect(page).toHaveURL(/\/worker\/me$/);
+      await page.getByRole("checkbox", { name: "Van", exact: true }).check();
+      await page
+        .getByRole("form", { name: "Service area", exact: true })
+        .getByRole("button", { name: "Save", exact: true })
+        .click();
+      await expect(page.getByText("Saved.", { exact: true })).toBeVisible();
+
+      // 4. 回到同一链接：完整详情（标题、价格）和可点的 Grab 按钮，没有说明卡。
+      await page.goto(detailPath);
+      await expect(page.getByText(title, { exact: true })).toBeVisible();
+      await expect(page.getByText("NZ$120.00")).toBeVisible();
+      await expect(
+        page.getByRole("button", { name: "Grab this job" }),
+      ).toBeEnabled();
+      await expect(
+        page.getByRole("alert").filter({ hasText: "Equipment required" }),
+      ).toHaveCount(0);
+
+      // 5. 不在 Service Area 且缺 Van 的 Worker：页面与 .data 仍 404。
+      const farPage = await farContext.newPage();
+      await login(farPage, "+642100028082", "/worker/jobs");
+      const farResponse = await farPage.goto(detailPath);
+      expect(farResponse?.status()).toBe(404);
+      await expect(farPage.getByText("Equipment required")).toHaveCount(0);
+      const farStatuses = await statusesOf(farPage);
+      expect(farStatuses.page).toBe(404);
+      expect(farStatuses.data).toBe(404);
+      expect(farStatuses.grab).toBe(404);
+    } finally {
+      await noVanContext.close();
+      await farContext.close();
+    }
+  });
+
   test("requester-1 打开 /worker/jobs：403 错误页", async () => {
     const page = requesterPage!;
     const response = await page.goto("/worker/jobs");
@@ -14095,11 +14366,11 @@ test.describe.serial("主链路", () => {
 
   // #1211（票面 Browser check 1–5）：Operator Dispute 证据页（只读，历史
   // 区块）。同一张 disputed 单：完工证据是重交后的（旧照片在打回的快照
-  // 里）；两次打回各带打回照片与旧完工照片；Variation / Dispute 说明 /
-  // 聊天三个空态；zh-CN 区块标题变中文（断言完切回 en）。#1297：三组
+  // 里）；两次打回各带打回照片与旧完工照片；Variation / 聊天两个空态，
+  // Dispute 说明回落到最后一条打回（#2805）；zh-CN 区块标题变中文（断言完切回 en）。#1297：三组
   // 照片都是指向原图的网格缩略图（带 Dispute 照片的点开看原图在 #658
   // 的用例里）。operator-2 复用上面 Category 用例的登录会话。
-  test("Operator Dispute 证据页：完工证据、两次打回（含旧照片）、三个空态（#1211）", async () => {
+  test("Operator Dispute 证据页：完工证据、两次打回（含旧照片）、两个空态、Dispute 说明回落到最后一条打回（#1211、#2805）", async () => {
     const page = operatorPage!;
     await page.goto(`/operator/disputes/${disputeAssignmentId}`);
 
@@ -14135,8 +14406,12 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(2);
 
     // 两次打回：理由各一次；打回照片共 2 张；旧完工照片快照共 4 张
-    //（每条打回 2 张，#321）。
-    const rejections = page.getByText(
+    //（每条打回 2 张，#321）。#2805 起「Dispute 说明」也回落显示最后一条
+    // 打回的理由，所以理由只在「打回」区块里数。
+    const reworkCard = page
+      .getByRole("heading", { level: 2, name: "Rework", exact: true })
+      .locator("..");
+    const rejections = reworkCard.getByText(
       "Part of the job is not finished as described, please redo it.",
     );
     await expect(rejections).toHaveCount(2);
@@ -14171,11 +14446,32 @@ test.describe.serial("主链路", () => {
       page.getByText("No variations on this assignment."),
     ).toBeVisible();
     await expect(
-      page.getByText("No dispute record or statement yet."),
-    ).toBeVisible();
-    await expect(
       page.getByText("No messages in this assignment."),
     ).toBeVisible();
+
+    // #2805（UAT R4 G5，票面 Browser check 2）：两次打回自动进 Dispute、
+    // 没有 Dispute 记录——「Dispute 说明」回落到最后一条打回：「Requester
+    // 发起时填写的原因」标注、这条理由、恰好 1 张照片（打回时传的那张），
+    // 不再是空态。先锚定说明存在，再断言空态不在（#1101）。
+    const disputeCard = page
+      .getByRole("heading", { level: 2, name: "Dispute statement" })
+      .locator("..");
+    await expect(
+      disputeCard.getByText(
+        "Reason the Requester gave when opening the Dispute",
+        { exact: true },
+      ),
+    ).toBeVisible();
+    await expect(
+      disputeCard.getByText(
+        "Part of the job is not finished as described, please redo it.",
+        { exact: true },
+      ),
+    ).toBeVisible();
+    await expectThumbnailLinks(page, "Dispute statement", 1);
+    await expect(
+      page.getByText("No dispute record or statement yet."),
+    ).toHaveCount(0);
 
     // #1212：裁决状态区块（只读）。这一单还没有 Dispute 记录：未裁决，
     // 区块里没有提交 / 确认留痕行。
@@ -14210,7 +14506,11 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("heading", { level: 2, name: "聊天记录" }),
     ).toBeVisible();
-    await expect(page.getByText("还没有 Dispute 记录或说明。")).toBeVisible();
+    // #2805：标注用 zh-CN 文案（Requester 按译名表译「发单方」），空态不出现。
+    await expect(
+      page.getByText("发单方发起时填写的原因", { exact: true }),
+    ).toBeVisible();
+    await expect(page.getByText("还没有 Dispute 记录或说明。")).toHaveCount(0);
 
     await switchLang(page, "en", `/operator/disputes/${disputeAssignmentId}`);
   });
@@ -14492,6 +14792,21 @@ test.describe.serial("主链路", () => {
     const page = operatorPage!;
     await page.goto(`/operator/disputes/${assignment.id}`);
     await expectThumbnailLinks(page, "Dispute statement", 1);
+    // #2805（票面 Browser check 3）：Worker 发起（有 Dispute 记录）的单，
+    //「Dispute 说明」仍是 Worker 的说明，没有「Requester 发起时填写的
+    // 原因」标注。先锚定说明存在，再断言标注不在（#1101）。
+    const statementCard = page
+      .getByRole("heading", { level: 2, name: "Dispute statement" })
+      .locator("..");
+    await expect(
+      statementCard.getByText(
+        "The job was finished as described, see the photo.",
+        { exact: true },
+      ),
+    ).toBeVisible();
+    await expect(
+      page.getByText("Reason the Requester gave when opening the Dispute"),
+    ).toHaveCount(0);
     const thumbnail = page.getByRole("link", {
       name: "Dispute statement",
       exact: true,
@@ -25743,6 +26058,24 @@ test.describe.serial("主链路", () => {
       const visaExpiryInput = row.getByLabel("Visa expiry date");
       const visaNumberInput = row.getByLabel("Visa number");
       const approve = row.getByRole("button", { name: "Approve" });
+      await expect(type).toHaveValue("open_work_visa");
+
+      // #2833：签证号输入框的说明（aria-describedby 指向的 help 段）写明
+      // 格式，中英文各看一次；切回英文后继续走下面的审核。
+      await expect(visaNumberInput).toHaveAccessibleDescription(
+        /1–32 letters or digits, no spaces or hyphens/,
+      );
+      await switchLang(operatorPage, "zh-CN", "/operator/identity");
+      const zhRow = operatorPage
+        .locator("main")
+        .locator("div")
+        .filter({ has: operatorPage.getByRole("button", { name: "通过" }) })
+        .filter({ hasText: worker.id })
+        .last();
+      await expect(zhRow.getByLabel("签证号码")).toHaveAccessibleDescription(
+        /1–32 位字母或数字，不含空格和连字符/,
+      );
+      await switchLang(operatorPage, "en", "/operator/identity");
       await expect(type).toHaveValue("open_work_visa");
       await row.getByLabel("Legal name on ID").fill("Aroha Visa E2E");
       await row.getByLabel("ID number").fill("LA2754E2E");

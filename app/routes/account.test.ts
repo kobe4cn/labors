@@ -122,8 +122,20 @@ async function seedWithName(
   await state.repo!.updateUserDisplayName(id, OLD_NAME);
 }
 
-/** action 直接调用的返回形状（data() 的 TypedResponse）。 */
+/** action 直接调用的返回形状（data() 的 TypedResponse）。成功不带 init
+ * （框架按 200 处理），400 带 status。 */
 type ActionData = {
+  data: ActionPayload | undefined;
+  init?: ResponseInit;
+};
+
+/** 载荷：400 只带错误码（ADR 0013），成功带 saved。 */
+type ActionPayload =
+  | { error: "invalidCharacters" | "tooLong" | "invalid" }
+  | { saved: true };
+
+/** 400 用例的载荷视图：data.error 直接可读。 */
+type ErrorActionData = {
   data: { error: "invalidCharacters" | "tooLong" | "invalid" } | undefined;
   init?: ResponseInit;
 };
@@ -238,22 +250,23 @@ describe("/account Operator 外壳：顶栏名字口径（#1536 3/3）", () => {
 });
 
 describe("/account action：保存与清空", () => {
-  it("写入新姓名：302 回 /account，写库，loader 读到新值（验收标准 1）", async () => {
+  it("写入新姓名：200 带 saved，写库，loader 读到新值（验收标准 1）", async () => {
     const { loader, action, commitLogin } = await loadRoute();
     await seedUser("requester-1", "requester");
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
 
-    const response = await action(
+    const result = (await action(
       actionArgs(nameForm("Ngāire Wilson"), { Cookie: cookie }),
-    );
+    )) as ActionData;
 
-    expect(response).toBeInstanceOf(Response);
-    expect((response as Response).status).toBe(302);
-    expect((response as Response).headers.get("Location")).toBe("/account");
+    // 不再 302：成功直接带数据返回（页面据此显示「已保存」提示），
+    // 不带 init 即框架按 200 处理。
+    expect(result.data).toEqual({ saved: true });
+    expect(result.init?.status).toBeUndefined();
     expect((await state.repo!.getUser("requester-1"))?.displayName).toBe(
       "Ngāire Wilson",
     );
-    // 重新走 loader 读到新值。
+    // 重新走 loader 读到新值（框架重验证 loader，输入框拿到新姓名）。
     const data = await loader(loaderArgs({ Cookie: cookie }));
     expect(data.displayName).toBe("Ngāire Wilson");
   });
@@ -267,9 +280,10 @@ describe("/account action：保存与清空", () => {
     fd.set("userId", "worker-1");
     fd.set("id", "worker-1");
 
-    const response = await action(actionArgs(fd, { Cookie: cookie }));
+    const result = (await action(actionArgs(fd, { Cookie: cookie }))) as ActionData;
 
-    expect((response as Response).status).toBe(302);
+    expect(result.data).toEqual({ saved: true });
+    expect(result.init?.status).toBeUndefined();
     expect((await state.repo!.getUser("requester-1"))?.displayName).toBe(
       "Ngāire Wilson",
     );
@@ -284,11 +298,12 @@ describe("/account action：保存与清空", () => {
     await seedWithName("worker-1", "worker");
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
-    const response = await action(
+    const result = (await action(
       actionArgs(nameForm(value), { Cookie: cookie }),
-    );
+    )) as ActionData;
 
-    expect((response as Response).status).toBe(302);
+    expect(result.data).toEqual({ saved: true });
+    expect(result.init?.status).toBeUndefined();
     // 库里变回 NULL：读回不带 displayName 键（与 PG 读回形状一致）。
     expect(await state.repo!.getUser("worker-1")).toEqual({
       id: "worker-1",
@@ -306,7 +321,7 @@ describe("/account action：保存与清空", () => {
 
     const result = (await action(
       actionArgs(new FormData(), { Cookie: cookie }),
-    )) as ActionData;
+    )) as ErrorActionData;
 
     expect(result.init?.status).toBe(400);
     expect(result.data?.error).toBe("invalid");
@@ -320,7 +335,7 @@ describe("/account action：保存与清空", () => {
 
     const fd = nameForm("Ngāire Wilson");
     fd.append("displayName", "Second Value");
-    const result = (await action(actionArgs(fd, { Cookie: cookie }))) as ActionData;
+    const result = (await action(actionArgs(fd, { Cookie: cookie }))) as ErrorActionData;
 
     expect(result.init?.status).toBe(400);
     expect(result.data?.error).toBe("invalid");
@@ -334,7 +349,7 @@ describe("/account action：保存与清空", () => {
 
     const fd = new FormData();
     fd.append("displayName", new File(["Zq"], "name.txt", { type: "text/plain" }));
-    const result = (await action(actionArgs(fd, { Cookie: cookie }))) as ActionData;
+    const result = (await action(actionArgs(fd, { Cookie: cookie }))) as ErrorActionData;
 
     expect(result.init?.status).toBe(400);
     expect(result.data?.error).toBe("invalid");
@@ -389,7 +404,7 @@ async function expectRejected(
 
   const result = (await action(
     actionArgs(nameForm(value), { Cookie: cookie }),
-  )) as ActionData;
+  )) as ErrorActionData;
 
   expect(result.init?.status).toBe(400);
   expect(result.data?.error).toBe(error);
@@ -446,7 +461,7 @@ describe("/account action 400：不回显提交的姓名原文（ADR 0013）", (
 
     const result = (await action(
       actionArgs(nameForm(submitted), { Cookie: cookie }),
-    )) as ActionData;
+    )) as ErrorActionData;
 
     expect(result.init?.status).toBe(400);
     expect(result.data?.error).toBe("tooLong");
@@ -463,15 +478,42 @@ describe("/account action 400：不回显提交的姓名原文（ADR 0013）", (
     // 又拿它回填，这里会变红。
     const result = (await action(
       actionArgs(nameForm(submitted), { Cookie: cookie }),
-    )) as ActionData;
+    )) as ErrorActionData;
 
     const html = renderPage(Page, loaderData, result.data);
 
     // 错误提示存在且唯一（按字典固定文案计数，不在整页里碰运气）。
     expect(html).toContain("aria-live=\"polite\"");
     expect(html.split(tooLongText).length).toBe(2);
+    // 400 不算保存成功：没有「已保存」提示（验收标准 2，正向断言在
+    // 下一个 describe）。
+    expect(html).not.toContain('role="status"');
     // 页面（含输入框的 value）不含提交的原文，只回到 loader 的旧值。
     expect(html).not.toContain(submitted);
     expect(html).toContain(`value="${OLD_NAME}"`);
+  });
+});
+
+describe("/account 保存成功：显示「已保存」提示（#2832 验收标准 1）", () => {
+  it("渲染成功响应：role=status 的 Saved. 恰好一个，输入框是重验证后的新姓名", async () => {
+    const { loader, action, Page, commitLogin } = await loadRoute();
+    await seedUser("worker-1", "worker");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    // 用 action 真实返回的载荷渲染；loaderData 用重验证（重新走 loader）
+    // 后的结果——框架在 data() 响应后照常重验证，输入框拿到新姓名。
+    const result = (await action(
+      actionArgs(nameForm("Ngāire Wilson"), { Cookie: cookie }),
+    )) as ActionData;
+    const reloaded = await loader(loaderArgs({ Cookie: cookie }));
+
+    const html = renderPage(Page, reloaded, result.data);
+
+    // 「已保存」提示存在且唯一：role="status" 恰好 1 个、文案是字典的
+    // "Saved."（按元素渲染计数，不在整页里碰运气）。
+    expect(html.split('role="status"').length).toBe(2);
+    expect(html).toContain(">Saved.</p>");
+    // 输入框显示新保存的姓名；没有错误提示。
+    expect(html).toContain('value="Ngāire Wilson"');
+    expect(html).not.toContain('aria-live="polite"');
   });
 });

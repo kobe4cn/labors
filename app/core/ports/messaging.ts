@@ -88,7 +88,32 @@ export type NotificationEvent =
   // IdentityVerification.expiresOn 同口径）；签证号码、证件号码一概
   // 不进事件（#27 的红线）。发出事件的调度规则由 #2759 接上，本票只做
   // 类型、存取、文案与跳转。
-  | { kind: "workRightsExpired"; visaExpiresOn: string };
+  | { kind: "workRightsExpired"; visaExpiresOn: string }
+  // Warranty Claim 流程的四个站内事件（#2850，#2823 拆 1/3）：只带 id
+  // 与布尔值（#27 的红线），Claim 描述原文、姓名、金额一概不进事件，
+  // 详情在各自的详情页看。发出事件的 Warranty Claim action 由 #2823 的
+  // 下一张子票接上，本票只做类型、存取、文案与跳转。accepted /
+  // assignedRepair 决定文案与跳转目标，读写两侧都校验布尔类型。
+  | {
+      kind: "warrantyClaimRaised";
+      jobId: string;
+      assignmentId: string;
+      claimId: string;
+    }
+  | {
+      kind: "warrantyClaimResponded";
+      jobId: string;
+      claimId: string;
+      accepted: boolean;
+    }
+  | { kind: "warrantyRepairSubmitted"; jobId: string; claimId: string }
+  | {
+      kind: "warrantyClaimClosed";
+      jobId: string;
+      assignmentId: string;
+      claimId: string;
+      assignedRepair: boolean;
+    };
 
 /**
  * pickNotificationEvent 的字段校验（#1778）：缺字段或字段类型错时抛
@@ -336,6 +361,48 @@ export function pickNotificationEvent(
           event.kind,
           "visaExpiresOn",
           event.visaExpiresOn,
+        ),
+      };
+    // Warranty Claim 的四个 kind（#2850）：只留声明的 id 与布尔值，
+    // Claim 描述原文、姓名、金额等多余字段丢弃，不落库（#27 的红线）。
+    case "warrantyClaimRaised":
+      return {
+        kind: event.kind,
+        jobId: requireString(event.kind, "jobId", event.jobId),
+        assignmentId: requireString(
+          event.kind,
+          "assignmentId",
+          event.assignmentId,
+        ),
+        claimId: requireString(event.kind, "claimId", event.claimId),
+      };
+    case "warrantyClaimResponded":
+      return {
+        kind: event.kind,
+        jobId: requireString(event.kind, "jobId", event.jobId),
+        claimId: requireString(event.kind, "claimId", event.claimId),
+        accepted: requireBoolean(event.kind, "accepted", event.accepted),
+      };
+    case "warrantyRepairSubmitted":
+      return {
+        kind: event.kind,
+        jobId: requireString(event.kind, "jobId", event.jobId),
+        claimId: requireString(event.kind, "claimId", event.claimId),
+      };
+    case "warrantyClaimClosed":
+      return {
+        kind: event.kind,
+        jobId: requireString(event.kind, "jobId", event.jobId),
+        assignmentId: requireString(
+          event.kind,
+          "assignmentId",
+          event.assignmentId,
+        ),
+        claimId: requireString(event.kind, "claimId", event.claimId),
+        assignedRepair: requireBoolean(
+          event.kind,
+          "assignedRepair",
+          event.assignedRepair,
         ),
       };
     default: {
