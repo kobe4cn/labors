@@ -4,18 +4,21 @@
 // 净额全额退给 Requester（cancelNoShowJob，#2602 的退款口径，本票不改
 // 金额规则）。排在 noShowRule 之后、refundDispatchRule 之前（接线见
 // marketplace.server.ts）：同一轮先判定、再自动取消，写出的退款分录当
-// 轮就被退款派发规则原路退回。不发通知（#2612 的两种 kind 只用于判定）。
+// 轮就被退款派发规则原路退回。取消成功后给 Requester 一侧发
+// jobNoShowAutoCancelled 站内通知（#2828）。
 
 import { cancelNoShowJob } from "./marketplace/jobs";
-import { currentAssignmentForJob } from "./marketplace/shared";
+import { currentAssignmentForJob, recipientsFor } from "./marketplace/shared";
 import { noShowAutoCancelAt } from "./no-show-auto-cancel";
 import { opsAlert } from "./ops-alert";
-import type { Assignment, Job, Repository } from "./ports";
+import type { Assignment, Job, Notifier, Repository } from "./ports";
 
 /**
  * 每轮一次 listUnresolvedNoShows（已排除已取消、已重新放出、被别人再
  * Grab 的，#1101：查库次数是常数）、一次 listAssignments，逐条核对后
- * 取消。时刻只用传入的 now；候选按 noShowAutoCancelAt 过滤，早 1 毫秒
+ * 取消。通知的收件人只在真取消后查（recipientsFor）：每取消一单多查
+ * 1–3 次，上限是本轮到期单数，不随全表增长。时刻只用传入的 now；候选
+ * 按 noShowAutoCancelAt 过滤，早 1 毫秒
  * 都不动。规则跑在 advanceToNow 的 exclusive("advance") 锁里，内部不
  * 能再调 repo.exclusive。
  *
@@ -38,6 +41,9 @@ import type { Assignment, Job, Repository } from "./ports";
  */
 export function noShowAutoCancelRule(deps: {
   repo: Repository;
+  // 可选：只验证取消行为的调用方（requester.jobs.$jobId.test.ts）不必
+  // 组装通知出口；不传就不发通知。
+  notifier?: Notifier;
 }): (now: Date) => Promise<void> {
   return async (now: Date) => {
     const candidates = await deps.repo.listUnresolvedNoShows();
@@ -57,11 +63,13 @@ export function noShowAutoCancelRule(deps: {
       ) {
         continue;
       }
+      let cancelled = false;
       try {
         await cancelNoShowJob(job, assignment, {
           repo: deps.repo,
           clock: { now: () => now },
         });
+        cancelled = true;
       } catch (error) {
         if (isConcurrentStateChange(error)) {
           continue;
@@ -70,6 +78,14 @@ export function noShowAutoCancelRule(deps: {
           jobId: job.id,
           error: errorNameOf(error),
         });
+      }
+      // 通知放在取消的 try/catch 之后：通知抛错不能被当成取消失败打出
+      // no-show-auto-cancel-failed 告警，也不能让本轮其余到期单不推进。
+      if (cancelled && deps.notifier !== undefined) {
+        await notifyAutoCancelled(
+          { repo: deps.repo, notifier: deps.notifier },
+          job,
+        );
       }
     }
   };
@@ -89,6 +105,40 @@ function isDue(
 
 function isConcurrentStateChange(error: unknown): boolean {
   return error instanceof Error && error.message.includes("concurrent state change");
+}
+
+/**
+ * 取消成功后给 Requester 一侧发 jobNoShowAutoCancelled 站内通知（#2828）。
+ * 收件人照 recipientsFor（ADR 0007：Organization 单发给发布 Member，发布
+ * 人已离开或没记录时发全部管理员）；查收件人或 publish 抛错只记日志（只
+ * 带 kind、jobId 和错误名，不带 message——可能含隐私），不影响已完成的
+ * 取消、不打 no-show-auto-cancel-failed 告警；每个收件人单独兜错。
+ */
+async function notifyAutoCancelled(
+  deps: { repo: Repository; notifier: Notifier },
+  job: Job,
+): Promise<void> {
+  let recipients: string[];
+  try {
+    recipients = await recipientsFor(deps, job.requesterId, job.id);
+  } catch (error) {
+    console.error(
+      `notification jobNoShowAutoCancelled ${job.id}: ${errorNameOf(error)}`,
+    );
+    return;
+  }
+  for (const userId of recipients) {
+    try {
+      await deps.notifier.publish(userId, {
+        kind: "jobNoShowAutoCancelled",
+        jobId: job.id,
+      });
+    } catch (error) {
+      console.error(
+        `notification jobNoShowAutoCancelled ${job.id}: ${errorNameOf(error)}`,
+      );
+    }
+  }
 }
 
 function errorNameOf(error: unknown): string {
