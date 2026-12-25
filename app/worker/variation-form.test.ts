@@ -37,7 +37,7 @@ function variationForm(
 }
 
 describe("parseVariationForm：合法输入与边界", () => {
-  it("ok：金额换整数分、说明 trim 后连同界面语言包成 LocalizedText", () => {
+  it("ok：金额换整数分、说明 trim 后按内容识别语言包成 LocalizedText（验收标准 2）", () => {
     const result = parseVariationForm(
       variationForm(" 50.50 ", "  Needs a new tap. "),
       "zh-CN",
@@ -46,7 +46,21 @@ describe("parseVariationForm：合法输入与边界", () => {
     expect(result).toEqual({
       ok: true,
       amount: 5050,
-      note: { text: "Needs a new tap.", lang: "zh-CN" },
+      // 英文说明按内容记 en，不随界面语言（UAT4 X1，#2806）。
+      note: { text: "Needs a new tap.", lang: "en" },
+    });
+  });
+
+  it("中文说明在英文界面下记 zh-CN（验收标准 2）", () => {
+    const result = parseVariationForm(
+      variationForm("50", "需要换一个新水龙头"),
+      "en",
+    );
+
+    expect(result).toEqual({
+      ok: true,
+      amount: 5000,
+      note: { text: "需要换一个新水龙头", lang: "zh-CN" },
     });
   });
 
@@ -76,14 +90,14 @@ describe("parseVariationForm：合法输入与边界", () => {
     });
   });
 
-  it("ok：说明恰好 1000 字（上限含）", () => {
+  it("ok：说明恰好 1000 字（上限含）；纯中文说明在英文界面下按内容记 zh-CN", () => {
     const note = "需".repeat(MAX_VARIATION_NOTE_LENGTH);
     const result = parseVariationForm(variationForm("50", note), "en");
 
     expect(result).toEqual({
       ok: true,
       amount: 5000,
-      note: { text: note, lang: "en" },
+      note: { text: note, lang: "zh-CN" },
     });
   });
 
@@ -253,19 +267,37 @@ describe("parseVariationForm：说明 × 恶意输入用例集", () => {
   });
 
   // 斜杠 / 协议 / 非 ASCII 近形字符是合法的单行文本（#227 非 ASCII
-  // 放行，说明不是路径 / 号码字段）：照常提交，原文保留。
-  it.each([...slashBackslash, ...protocolAndAt, ...nonAsciiLookalikes])(
-    "$label：说明照常放行",
-    ({ value }) => {
-      const result = parseVariationForm(variationForm("50", value), "zh-CN");
+  // 放行，说明不是路径 / 号码字段）：照常提交，原文保留。原文语言按
+  // 内容识别（UAT4 X1，#2806）：纯符号（没有汉字也没有拉丁字母）回落
+  // 界面语言 zh-CN；带 ASCII 字母的（https、javascript、evil）判 en，
+  // 全角近形字符不计入。
+  it.each(
+    [...slashBackslash, ...protocolAndAt, ...nonAsciiLookalikes].filter(
+      ({ value }) => !/[A-Za-z]/.test(value),
+    ),
+  )("$label：说明照常放行，纯符号回落界面语言", ({ value }) => {
+    const result = parseVariationForm(variationForm("50", value), "zh-CN");
 
-      expect(result).toEqual({
-        ok: true,
-        amount: 5000,
-        note: { text: value, lang: "zh-CN" },
-      });
-    },
-  );
+    expect(result).toEqual({
+      ok: true,
+      amount: 5000,
+      note: { text: value, lang: "zh-CN" },
+    });
+  });
+
+  it.each(
+    [...slashBackslash, ...protocolAndAt, ...nonAsciiLookalikes].filter(
+      ({ value }) => /[A-Za-z]/.test(value),
+    ),
+  )("$label：说明照常放行，带 ASCII 字母判 en", ({ value }) => {
+    const result = parseVariationForm(variationForm("50", value), "zh-CN");
+
+    expect(result).toEqual({
+      ok: true,
+      amount: 5000,
+      note: { text: value, lang: "en" },
+    });
+  });
 
   it("金额与说明同时非法：两个字段错误一起返回", () => {
     const result = parseVariationForm(variationForm("abc", "   "), "en");

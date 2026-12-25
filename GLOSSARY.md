@@ -105,7 +105,7 @@ Acceptance 通过或 Dispute 结案后 Requester 与 Worker 互相给出的评�
 _Avoid_: Review、评价分
 
 **Equipment**:
-Worker 拥有、可用于完成 Job 的交通工具或器材，如轿车、Ute、厢式货车、Trailer。Job 可以要求其中零到多项，Worker 拥有全部要求的 Equipment 才能看到该 Job。
+Worker 拥有、可用于完成 Job 的交通工具或器材，如轿车、Ute、厢式货车、Trailer。Job 可以要求其中零到多项，Worker 拥有全部要求的 Equipment 才能看到该 Job；直链打开时只提示缺哪些 Equipment，不显示 Job 内容（#2808）。
 _Avoid_: Vehicle（作为统称时）、Asset、Tool
 
 **Service Area**:
@@ -304,6 +304,18 @@ _Avoid_: 上门费、Visit fee、Cancellation fee
 **Service Fee**:
 平台在 Requester 付款时在 Job 价格之外单独收取的费用，用于覆盖支付成本、Guarantee、Additional Bonus 和平台抽成，不影响 Worker 的到手价格。以 Grab 为界：Grab 前 Job 过期或取消时随 Job 价格一起退还，Grab 前改价时按新价格重算、多退少补；Grab 之后一律不退，但有两个例外：因 Time Window 开始前 Abandonment 回到可抢状态的 Job，在无人再 Grab 的情况下被取消或过期时照退（ADR 0004）；No-show 导致的取消（Requester 主动取消、不处理时自动取消、重新放出后无人 Grab 过期）全额退款，包含 Service Fee，由平台承担（ADR 0022）。
 _Avoid_: 佣金、Commission、手续费、Platform fee
+
+**Coupon**:
+平台发给某个 Requester（个人业主或 Organization，即 Job 的付款方）的一张抵扣凭证，在发布 Job 的首次付款中抵扣 Service Fee，最多抵到 0，不影响 Job 价格和 Worker 到手价格；一次付款最多用一张，Top-up 与 Variation 不能用。Service Fee 全额退还时 Coupon 恢复可用，Service Fee 不退时视为已用（#2534）。
+_Avoid_: Voucher、优惠码、Promo code、代金券、Credit（作为本概念时）
+
+**Coupon Template**:
+运营配置的一类 Coupon 的规则：抵扣额度、有效期、使用门槛、适用 Category，以及每个 Requester 在一段时间内最多可得几张；每张 Coupon 都由某个 Coupon Template 发出，并记录发放来源（如 No-show 补偿、运营手动发放）。
+_Avoid_: 券模板（作为术语时）、Coupon type、Campaign
+
+**Coupon Pack**:
+运营事先配好、可反复发放的一组 Coupon：若干 Coupon Template 各几张，统一一个有效期，由运营一次发给一个 Requester；发出后就是各自独立的 Coupon，各自记着来自哪个 Coupon Pack。
+_Avoid_: 大券、礼包、Bundle、Wallet、钱包
 
 ### 隐私与审计
 
