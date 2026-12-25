@@ -41,7 +41,7 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.categoryEdit.field.feeFixed": "平台服务费（固定额）",
   // Service Fee 区块（#2935，ADR 0033 第 7 条）：财务单选「跟随全局 /
   // 单独设置」，选单独设置才显示两个输入框；普通运营只读当前费率。
-  "operator.categoryEdit.field.serviceFee": "平台服务费（Service Fee）",
+  "operator.categoryEdit.field.serviceFee": "平台服务费",
   "operator.categoryEdit.feeMode.global": "跟随全局",
   "operator.categoryEdit.feeMode.custom": "单独设置",
   "operator.categoryEdit.feeMode.globalRatePrefix": "当前全局费率：",

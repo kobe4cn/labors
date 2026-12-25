@@ -25,13 +25,18 @@ export function isPgErrorCode(error: unknown, code: string): boolean {
  * 这里；否则拒绝运行，不会 TRUNCATE 任何表。
  *
  * 迁移写入的参考数据表（categories 的 15 行预置、credential_types 的
- * 五行预置、tier_rules 的四档默认规则、open_phase_config 的单例行）不清：迁移日志在 drizzle schema 里不会被清，runMigrations
+ * 五行预置、tier_rules 的四档默认规则、open_phase_config 的单例行、
+ * fee_rate_schedules 的 initial 初始费率行）不清：迁移日志在 drizzle schema 里不会被清，runMigrations
  * 不会重放 INSERT，清掉就永久丢了（复用库同时也是 Vitest 的测试库）。
  * jobs 对 categories 的外键只是单向引用，TRUNCATE ... CASCADE 不会波及。
  */
 const PRESERVED_TABLES = new Set([
   "categories",
   "credential_types",
+  // 全局费率排期（#2883）：迁移 0101 写入 initial 行，清掉后 PG 契约测试
+  //「迁移后初始行存在」永久变红（#2935 门槛）。契约测试追加的排期都在
+  // 2900 年以后，留着不影响 e2e 当前生效费率。
+  "fee_rate_schedules",
   "open_phase_config",
   "tier_rules",
 ]);
