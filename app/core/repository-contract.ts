@@ -1609,6 +1609,17 @@ export function repositoryContract(
       expect(again).toEqual(saved);
     });
 
+    // requesterId 由 #2856 的路由直接带进来（#325 同一口径）：形状非法的
+    // 按「没有」处理，返回 undefined，不能抛错或 500。
+    it.each(controlChars)(
+      "非法形状的 id（$label）：getLatestPublishedJobForRequester 返回 undefined，不抛错",
+      async ({ value }) => {
+        expect(
+          await repo.getLatestPublishedJobForRequester(value),
+        ).toBeUndefined();
+      },
+    );
+
     it("updateJob 更新不存在的 Job 抛 not found", async () => {
       const job = await repo.saveJob(newJob(1));
       await expect(
