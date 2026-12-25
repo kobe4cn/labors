@@ -279,7 +279,7 @@ describe("/worker/credentials loader：列表、隐私与类型选项", () => {
       { repo, clock: { now: () => new Date() } },
       "operator-1",
       first.id,
-      { status: "rejected" },
+      { status: "rejected", reason: "照片模糊，请重拍证件页" },
     );
     await seedCredential("worker-1");
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");

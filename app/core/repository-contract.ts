@@ -14818,6 +14818,7 @@ export function repositoryContract(
         );
         const reviewed = await repo.reviewCredential(first.id, {
           status: "rejected",
+          reason: "照片模糊，请重拍证件页",
           reviewedBy: operator.id,
           reviewedAt: new Date("2026-03-02T09:00:00.000Z"),
         });
@@ -14826,6 +14827,7 @@ export function repositoryContract(
           credential: {
             ...first,
             status: "rejected",
+            rejectReason: "照片模糊，请重拍证件页",
             reviewedBy: operator.id,
             reviewedAt: new Date("2026-03-02T09:00:00.000Z"),
           },
@@ -14833,6 +14835,7 @@ export function repositoryContract(
         // rejected 不带 expiresAt。
         expect(reviewed.ok && reviewed.credential.expiresAt).toBeUndefined();
         // 重新申请：同一类型再写一条（verified 后过期再申请同理由此覆盖）。
+        // （驳回理由的写入与读回在下面 #2799 的专测里覆盖。）
         const second = await repo.createWorkerCredential(
           newCredential(2, worker.id),
         );
@@ -14840,6 +14843,55 @@ export function repositoryContract(
           reviewed.ok ? reviewed.credential : undefined,
           second,
         ]);
+      });
+
+      it("reviewCredential 驳回：理由随记录读回；pending / verified 记录没有 rejectReason（#2799）", async () => {
+        const worker = await repo.createUser({
+          phone: "+64211234567",
+          role: "worker",
+        });
+        const operator = await repo.createUser({
+          phone: "+64211234568",
+          role: "operator",
+        });
+        const toReject = await repo.createWorkerCredential(
+          newCredential(1, worker.id, "electrician"),
+        );
+        const toVerify = await repo.createWorkerCredential(
+          newCredential(2, worker.id, "plumber"),
+        );
+        const staysPending = await repo.createWorkerCredential(
+          newCredential(3, worker.id, "gasfitter"),
+        );
+        // 理由按命令层已 trim 的原文传入（trim 是命令层的保证，见
+        // credential.test.ts）；仓库照传来的值落库。
+        await repo.reviewCredential(toReject.id, {
+          status: "rejected",
+          reason: "照片模糊，请重拍证件页",
+          reviewedBy: operator.id,
+          reviewedAt: new Date("2026-03-02T09:00:00.000Z"),
+        });
+        await repo.reviewCredential(toVerify.id, {
+          status: "verified",
+          expiresAt: new Date("2027-03-01T09:00:00.000Z"),
+          reviewedBy: operator.id,
+          reviewedAt: new Date("2026-03-02T09:00:00.000Z"),
+        });
+        // 三条记录读回：只有 rejected 带理由。
+        const listed = await repo.listWorkerCredentials(worker.id);
+        expect(
+          listed.find((c) => c.id === toReject.id)?.rejectReason,
+        ).toBe("照片模糊，请重拍证件页");
+        expect(
+          listed.find((c) => c.id === toVerify.id)?.rejectReason,
+        ).toBeUndefined();
+        expect(
+          listed.find((c) => c.id === staysPending.id)?.rejectReason,
+        ).toBeUndefined();
+        // 待审核队列读回同样没有这个字段。
+        const pendingRows = await repo.listPendingCredentials();
+        expect(pendingRows.map((c) => c.id)).toEqual([staysPending.id]);
+        expect(pendingRows[0]!.rejectReason).toBeUndefined();
       });
 
       it("listPendingCredentials 按 submittedAt 升序、同值按插入顺序；审核后退出队列", async () => {
@@ -14934,6 +14986,7 @@ export function repositoryContract(
         expect(
           await repo.reviewCredential(pending.id, {
             status: "rejected",
+            reason: "执照已过期",
             reviewedBy: operator.id,
             reviewedAt: new Date("2026-03-03T09:00:00.000Z"),
           }),
@@ -14947,6 +15000,7 @@ export function repositoryContract(
         expect(
           await repo.reviewCredential("missing", {
             status: "rejected",
+            reason: "执照已过期",
             reviewedBy: "anyone",
             reviewedAt: new Date("2026-03-02T09:00:00.000Z"),
           }),
@@ -14974,6 +15028,7 @@ export function repositoryContract(
           }),
           repo.reviewCredential(pending.id, {
             status: "rejected",
+            reason: "执照已过期",
             reviewedBy: operator.id,
             reviewedAt: new Date("2026-03-02T09:00:00.000Z"),
           }),
