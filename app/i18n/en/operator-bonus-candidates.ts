@@ -27,6 +27,7 @@ export default {
   "operator.bonusCandidates.column.jobPriceTotal": "Job price total",
   "operator.bonusCandidates.column.serviceFeeTotal":
     "Service Fee total (bonus pool reference)",
+  "operator.bonusCandidates.column.actions": "Actions",
   "operator.bonusCandidates.empty":
     "No Workers meet the conditions for {month}.",
   // #2872 接入口（每行的发放链接与打款页预填）先占好字典键。

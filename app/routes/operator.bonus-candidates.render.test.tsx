@@ -139,7 +139,7 @@ describe("Bonus 候选名单页：统计与表头", () => {
     expect(zh).not.toContain("上月");
   });
 
-  it("表头六列（按顺序）：Worker、Tier、Reliability、完成单数、Job 价格合计、Service Fee 合计；后四列右对齐", () => {
+  it("表头七列（按顺序）：Worker、Tier、Reliability、完成单数、Job 价格合计、Service Fee 合计、操作；中间四列右对齐", () => {
     const html = renderPage(TWO_ROWS);
 
     expect(headerTexts(html)).toEqual([
@@ -149,6 +149,7 @@ describe("Bonus 候选名单页：统计与表头", () => {
       "Completed assignments",
       "Job price total",
       "Service Fee total (bonus pool reference)",
+      "Actions",
     ]);
     // 数字列（Reliability / 完成单数 / 两个合计）的 th 都带 text-right
     // tabular-nums（DataTable 的 align）。
@@ -157,7 +158,7 @@ describe("Bonus 候选名单页：统计与表头", () => {
     );
   });
 
-  it("两行名单：显示名、Tier 文案、Reliability 分数、完成单数、两个金额逐格渲染", () => {
+  it("两行名单：显示名、Tier 文案、Reliability 分数、完成单数、两个金额、发放链接逐格渲染", () => {
     const html = renderPage(TWO_ROWS);
 
     const rows = rowCells(html);
@@ -169,6 +170,7 @@ describe("Bonus 候选名单页：统计与表头", () => {
       "3",
       "NZ$123.45",
       "NZ$6.00",
+      "Grant Bonus",
     ]);
     expect(rows[1]).toEqual([
       "Worker 2",
@@ -177,6 +179,7 @@ describe("Bonus 候选名单页：统计与表头", () => {
       "1",
       "NZ$100.00",
       "NZ$2.50",
+      "Grant Bonus",
     ]);
   });
 
@@ -190,6 +193,7 @@ describe("Bonus 候选名单页：统计与表头", () => {
       "完成单数",
       "工单价格合计",
       "平台服务费合计（奖金池参考）",
+      "操作",
     ]);
     expect(html).toContain(">入选人数</p>");
     expect(html).toContain(">完成单数</p>");
@@ -202,7 +206,40 @@ describe("Bonus 候选名单页：统计与表头", () => {
       "3",
       "NZ$123.45",
       "NZ$6.00",
+      "发放 Bonus",
     ]);
+  });
+  it("每行一个「发放 Bonus」链接：workerId 与按所选月份拼好的原因经 URLSearchParams 编码，hash 直达打款页发放表单（#2872）", () => {
+    const html = renderPage(TWO_ROWS);
+
+    const links = [...html.matchAll(/<a [^>]*href="([^"]*)"[^>]*>([^<]*)<\/a>/g)]
+      .filter((match) => match[2] === "Grant Bonus")
+      // React SSR 把属性里的 & 转义成 &amp;：还原后再比对。
+      .map((match) => match[1]!.replaceAll("&amp;", "&"));
+    expect(links).toHaveLength(2);
+    // 空格编码成 +（URLSearchParams 的写法），打款页 searchParams 能还原。
+    expect(links[0]).toBe(
+      `/operator/payouts?workerId=worker-1&reason=${MONTH}+monthly+performance+bonus#grant-bonus`,
+    );
+    expect(links[1]).toBe(
+      `/operator/payouts?workerId=worker-2&reason=${MONTH}+monthly+performance+bonus#grant-bonus`,
+    );
+
+    // zh-CN：原因文案跟着语言走。
+    const zh = renderPage({ ...TWO_ROWS, lang: "zh-CN" });
+    const zhLinks = [
+      ...zh.matchAll(/<a [^>]*href="([^"]*)"[^>]*>([^<]*)<\/a>/g),
+    ]
+      .filter((match) => match[2] === "发放 Bonus")
+      .map((match) => match[1]!.replaceAll("&amp;", "&"));
+    expect(zhLinks).toHaveLength(2);
+    // 非 ASCII 原因按 URLSearchParams 的百分号编码出现，期望值同样用它构造。
+    expect(zhLinks[0]).toBe(
+      `/operator/payouts?${new URLSearchParams({
+        workerId: "worker-1",
+        reason: `${MONTH} 月度履约奖励`,
+      })}#grant-bonus`,
+    );
   });
 });
 

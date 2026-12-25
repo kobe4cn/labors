@@ -300,6 +300,75 @@ describe("/operator/payouts loader：财务门禁", () => {
     // 两次 loader 各发各的键：nonce 不复用，成功后表单换新键。
     expect(second.bonusNonce).not.toBe(first.bonusNonce);
   });
+
+  it("名单页链接带合法 workerId 与原因时下发 bonusPrefill（#2872）", async () => {
+    const { operatorPayouts } = await loadRoutes();
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+
+    const data = await operatorPayouts.loader(
+      payoutsLoaderArgs(
+        { Cookie: cookie },
+        "http://x/operator/payouts?workerId=worker-1&reason=2026-12+monthly+performance+bonus#grant-bonus",
+      ),
+    );
+
+    // 空格编码成 +，searchParams.get 还原成原样。
+    expect(data.bonusPrefill).toEqual({
+      workerId: "worker-1",
+      reason: "2026-12 monthly performance bonus",
+    });
+  });
+
+  it("预填参数不合法时下发空串：不合法 workerId、重复键、超长或带控制字符的原因（#2872）", async () => {
+    const { operatorPayouts } = await loadRoutes();
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+
+    // workerId 形状不合法 → 空串；reason 合法 → 保留（两项分别判断）。
+    const badWorker = await operatorPayouts.loader(
+      payoutsLoaderArgs(
+        { Cookie: cookie },
+        "http://x/operator/payouts?workerId=%0Abad&reason=x",
+      ),
+    );
+    expect(badWorker.bonusPrefill).toEqual({ workerId: "", reason: "x" });
+    // 重复键 → 该项空串。
+    const duplicated = await operatorPayouts.loader(
+      payoutsLoaderArgs(
+        { Cookie: cookie },
+        "http://x/operator/payouts?workerId=a&workerId=b",
+      ),
+    );
+    expect(duplicated.bonusPrefill).toEqual({ workerId: "", reason: "" });
+    // 原因超 500 字或带 LF → 空串，合法 workerId 保留。
+    const long = "x".repeat(501);
+    const badReason = await operatorPayouts.loader(
+      payoutsLoaderArgs(
+        { Cookie: cookie },
+        `http://x/operator/payouts?workerId=worker-1&reason=${long}`,
+      ),
+    );
+    expect(badReason.bonusPrefill).toEqual({ workerId: "worker-1", reason: "" });
+    const lfReason = await operatorPayouts.loader(
+      payoutsLoaderArgs(
+        { Cookie: cookie },
+        "http://x/operator/payouts?workerId=worker-1&reason=a%0Ab",
+      ),
+    );
+    expect(lfReason.bonusPrefill).toEqual({ workerId: "worker-1", reason: "" });
+    // 不带参数：两项都是空串（表单保持空白）。
+    const none = await operatorPayouts.loader(
+      payoutsLoaderArgs({ Cookie: cookie }),
+    );
+    expect(none.bonusPrefill).toEqual({ workerId: "", reason: "" });
+  });
 });
 describe("/operator/payouts loader：统计卡与历史表格", () => {
   it("推进一单到验收：待打款总额与 Worker 数等于 PAYABLE 正余额合计与个数；无 Payout 时上次打款为占位、rows 为空", async () => {
