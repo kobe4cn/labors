@@ -1,0 +1,274 @@
+// Job 资金流水页（#2822，只读）的口径：把一个 Job 的账本分录整理成
+// 时间正序的列表行（类型、金额、资金方向），并附两类状态：
+// - 退款分录（to=REQUESTER 且 from=SECURED/FEE，与退款派发的纳入口径
+//   一致，app/core/refund-dispatch.ts）附网关退款状态：已退 / 待派发 /
+//   差额 / 网关外登记。已退金额与 Requester 退款状态页同口径（退款记录
+//   + 拆分 parts，app/requester/refund-status.ts）；差额是终态，不再自动
+//   派发。网关外登记：退款号出现在 origin=external 的网关事件里（外部
+//   回调），覆盖已退状态。
+// - 付 Worker 的分录（to=PAYABLE:<workerId>）附 Payout 信息：批次序号 +
+//   待转账 / 已转账 / 失败；还没进任何批次显示「待打款」。同一分录可能
+//   先失败又重进新批次，按最靠前的状态（paid > pending > failed）、并列
+//   取最新批次。已知限制：#1307 之前的老批次（明细在 jsonb lines、没有
+//   批次行）看不到批次信息，这类分录显示「待打款」——Guide 的读数清单
+//   不含 listPayouts，这里不为此多查一张表。
+// 合计按资金方向算：收款=进 SECURED，退款=SECURED/FEE 出、进 REQUESTER，
+// 付 Worker=进 PAYABLE，平台服务费=进 FEE。方向口径天然与分录加总一致
+// （验收标准 1）；类型只影响文案，不影响合计。
+// 账户只下发种类（ledgerAccountKind），不带 id：页面和 .data 都不能出现
+// REQUESTER:/PAYABLE: 后面的用户 id（验收标准 2）。
+import type { LedgerEntry } from "../core/ledger";
+import type { Cents } from "../core/money";
+import type {
+  GatewayRefundPartRecord,
+  GatewayRefundRecord,
+  GatewayRefundShortfallRecord,
+} from "../core/ports/ledger";
+import type { WorkerPayoutLine } from "../core/ports/payout";
+
+/** 账户种类：只看前缀，id 不下发；未知前缀归 other。 */
+export type LedgerAccountKind =
+  | "external"
+  | "requester"
+  | "secured"
+  | "fee"
+  | "payable"
+  | "paidout"
+  | "payoutPending"
+  | "recovery"
+  | "guarantee"
+  | "writeoff"
+  | "other";
+
+/** 类型键：memo → 页面文案键；未知 memo 归 other、原样显示。 */
+export type JobLedgerTypeKey =
+  | "securedAmount"
+  | "serviceFee"
+  | "variation"
+  | "variationServiceFee"
+  | "refund"
+  | "callOutFee"
+  | "acceptance"
+  | "dispute"
+  | "topUp"
+  | "other";
+
+/** 网关退款状态：已退 / 待派发 / 差额 / 网关外登记。三个金额互相说明：
+ *  分录金额 = 已退 + 待派发 + 差额（差额是终态时待派发为 0）。 */
+export type JobLedgerRefundStatus = {
+  state: "refunded" | "awaitingDispatch" | "shortfall" | "external";
+  refundedCents: Cents;
+  processingCents: Cents;
+  notAutoRefundedCents: Cents;
+};
+
+/** Payout 状态：没进批次 → awaitingBatch（待打款）；进了批次 → 批次
+ *  序号 + 批次行状态（待转账 / 已转账 / 失败）。 */
+export type JobLedgerPayoutStatus =
+  | { state: "awaitingBatch" }
+  | {
+      state: "inBatch";
+      payoutSeq: number;
+      lineStatus: "pending" | "paid" | "failed";
+    };
+
+/** 页面一行的全部数据。账户只有种类；refund / payout 不适用为 null。 */
+export interface JobLedgerRow {
+  id: string;
+  at: Date;
+  typeKey: JobLedgerTypeKey;
+  /** typeKey 为 other 时原样保留 memo，其余为 null。 */
+  rawMemo: string | null;
+  amountCents: Cents;
+  fromKind: LedgerAccountKind;
+  toKind: LedgerAccountKind;
+  refund: JobLedgerRefundStatus | null;
+  payout: JobLedgerPayoutStatus | null;
+}
+
+/** 底部合计：四个口径互不重叠（按资金方向）。 */
+export interface JobLedgerTotals {
+  collectedCents: Cents;
+  refundedCents: Cents;
+  paidToWorkerCents: Cents;
+  serviceFeeCents: Cents;
+}
+
+/** 网关退款读数：listGatewayRefundOutcomes + listGatewayRefundParts 的
+ *  合并形状（记录按 ledgerEntryId 对到分录上）。 */
+export interface JobLedgerOutcomes {
+  refunds: GatewayRefundRecord[];
+  shortfalls: GatewayRefundShortfallRecord[];
+  parts: GatewayRefundPartRecord[];
+}
+
+/** 账户 → 种类：精确账户（EXTERNAL/FEE/GUARANTEE/WRITEOFF）或带 id 的
+ *  前缀账户；都不认识归 other。 */
+export function ledgerAccountKind(account: string): LedgerAccountKind {
+  if (account === "EXTERNAL") return "external";
+  if (account === "FEE") return "fee";
+  if (account === "GUARANTEE") return "guarantee";
+  if (account === "WRITEOFF") return "writeoff";
+  if (account.startsWith("REQUESTER:")) return "requester";
+  if (account.startsWith("SECURED:")) return "secured";
+  if (account.startsWith("PAYOUT_PENDING:")) return "payoutPending";
+  if (account.startsWith("PAYABLE:")) return "payable";
+  if (account.startsWith("PAIDOUT:")) return "paidout";
+  if (account.startsWith("RECOVERY:")) return "recovery";
+  return "other";
+}
+
+/** memo → 类型键：生产里出现过的分录各归各位，Refund / Dispute / Top-up
+ *  按前缀（同一动作的变体文案一起收进来），其余归 other。 */
+export function jobLedgerTypeKey(memo: string): JobLedgerTypeKey {
+  if (memo === "Secured Amount") return "securedAmount";
+  if (memo === "Service Fee") return "serviceFee";
+  if (memo === "Variation") return "variation";
+  if (memo === "Variation Service Fee") return "variationServiceFee";
+  if (memo === "Call-out Fee") return "callOutFee";
+  if (memo === "Acceptance") return "acceptance";
+  if (memo.startsWith("Refund")) return "refund";
+  if (memo.startsWith("Dispute:")) return "dispute";
+  if (memo.startsWith("Top-up ")) return "topUp";
+  return "other";
+}
+
+/** 批次行状态的优先级：已转账 > 待转账 > 失败。失败的钱已退回 PAYABLE、
+ *  会重进新批次，所以新批次的状态盖过失败。 */
+const PAYOUT_RANK: Record<"pending" | "paid" | "failed", number> = {
+  paid: 2,
+  pending: 1,
+  failed: 0,
+};
+
+/** 退款分录的网关状态（非退款分录返回 null）。已退金额 = 退款记录 +
+ *  拆分 parts（两条路径互斥，不会同时出现在一条分录上）；有差额记录
+ *  按差额口径（终态）；退款号在网关外事件集合里按网关外登记。 */
+function refundStatusFor(
+  entry: LedgerEntry,
+  outcomes: JobLedgerOutcomes,
+  externalRefundIds: ReadonlySet<string>,
+): JobLedgerRefundStatus | null {
+  const fromKind = ledgerAccountKind(entry.from);
+  const toKind = ledgerAccountKind(entry.to);
+  if (toKind !== "requester" || (fromKind !== "secured" && fromKind !== "fee")) {
+    return null;
+  }
+  const refunds = outcomes.refunds.filter((r) => r.ledgerEntryId === entry.id);
+  const parts = outcomes.parts.filter((p) => p.ledgerEntryId === entry.id);
+  const shortfalls = outcomes.shortfalls.filter(
+    (s) => s.ledgerEntryId === entry.id,
+  );
+  const refundedRaw =
+    refunds.reduce((sum, r) => sum + r.amount, 0) +
+    parts.reduce((sum, p) => sum + p.amount, 0);
+  const refundedCents = Math.min(refundedRaw, entry.amount);
+  const references = [
+    ...refunds.map((r) => r.reference),
+    ...parts.map((p) => p.reference),
+  ];
+  if (references.some((reference) => externalRefundIds.has(reference))) {
+    // 网关外登记：余款已在网关外处理，没有待派发。
+    return {
+      state: "external",
+      refundedCents,
+      processingCents: 0,
+      notAutoRefundedCents: Math.max(0, entry.amount - refundedCents),
+    };
+  }
+  if (shortfalls.length > 0) {
+    // 差额是终态：已退按网关回报的 refundedAmount，差额不再自动派发。
+    const shortfall = shortfalls[shortfalls.length - 1]!;
+    return {
+      state: "shortfall",
+      refundedCents: Math.min(shortfall.refundedAmount, entry.amount),
+      processingCents: 0,
+      notAutoRefundedCents: shortfall.shortfall,
+    };
+  }
+  const processingCents = Math.max(0, entry.amount - refundedCents);
+  return {
+    state: processingCents === 0 ? "refunded" : "awaitingDispatch",
+    refundedCents,
+    processingCents,
+    notAutoRefundedCents: 0,
+  };
+}
+
+/** 付 Worker 分录的 Payout 状态（非 PAYABLE 分录返回 null）。在同一分录
+ *  出现的多条批次行里取最靠前的状态，并列取最新批次。 */
+function payoutStatusFor(
+  entry: LedgerEntry,
+  payoutLines: readonly WorkerPayoutLine[],
+): JobLedgerPayoutStatus | null {
+  if (ledgerAccountKind(entry.to) !== "payable") return null;
+  const workerId = entry.to.slice("PAYABLE:".length);
+  let best: WorkerPayoutLine | undefined;
+  for (const line of payoutLines) {
+    if (line.workerId !== workerId || !line.payableEntryIds.includes(entry.id)) {
+      continue;
+    }
+    if (
+      best === undefined ||
+      PAYOUT_RANK[line.status] > PAYOUT_RANK[best.status] ||
+      (line.status === best.status && line.payoutSeq > best.payoutSeq)
+    ) {
+      best = line;
+    }
+  }
+  if (best === undefined) {
+    return { state: "awaitingBatch" };
+  }
+  return { state: "inBatch", payoutSeq: best.payoutSeq, lineStatus: best.status };
+}
+
+/**
+ * 把一个 Job 的账本分录整理成资金流水行（纯函数）。entries 是全量账本
+ * （listLedgerEntries 单查询，#1101），这里按 jobId 过滤；payoutLines 是
+ * 本 Job 涉及的 Worker 的批次行（loader 按 Worker 取）；externalRefundIds
+ * 是网关外退款号集合（origin=external 的事件）。时间正序，同刻保持传入
+ * 顺序（生产里同一动作写下的分录本来就有先后）。
+ */
+export function jobLedgerRows(
+  jobId: string,
+  entries: readonly LedgerEntry[],
+  outcomes: JobLedgerOutcomes,
+  payoutLines: readonly WorkerPayoutLine[],
+  externalRefundIds: ReadonlySet<string>,
+): { rows: JobLedgerRow[]; totals: JobLedgerTotals } {
+  const totals: JobLedgerTotals = {
+    collectedCents: 0,
+    refundedCents: 0,
+    paidToWorkerCents: 0,
+    serviceFeeCents: 0,
+  };
+  const rows: JobLedgerRow[] = entries
+    .filter((entry) => entry.jobId === jobId)
+    .sort((a, b) => a.at.getTime() - b.at.getTime())
+    .map((entry) => {
+      const fromKind = ledgerAccountKind(entry.from);
+      const toKind = ledgerAccountKind(entry.to);
+      if (toKind === "secured") totals.collectedCents += entry.amount;
+      if (
+        toKind === "requester" &&
+        (fromKind === "secured" || fromKind === "fee")
+      ) {
+        totals.refundedCents += entry.amount;
+      }
+      if (toKind === "payable") totals.paidToWorkerCents += entry.amount;
+      if (toKind === "fee") totals.serviceFeeCents += entry.amount;
+      const typeKey = jobLedgerTypeKey(entry.memo);
+      return {
+        id: entry.id,
+        at: entry.at,
+        typeKey,
+        rawMemo: typeKey === "other" ? entry.memo : null,
+        amountCents: entry.amount,
+        fromKind,
+        toKind,
+        refund: refundStatusFor(entry, outcomes, externalRefundIds),
+        payout: payoutStatusFor(entry, payoutLines),
+      };
+    });
+  return { rows, totals };
+}

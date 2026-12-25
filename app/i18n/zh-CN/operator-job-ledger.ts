@@ -1,0 +1,63 @@
+// 简体中文字典，运营后台工单资金流水页的键（operator.jobLedger.*，
+// #2822），与 en/operator-job-ledger.ts 的键集合一致（Record<keyof typeof
+// enOperatorJobLedger, string> 强制齐全）。Job 译「工单」、Variation /
+// Dispute / Recovery / Guarantee / Call-out Fee 按术语表保留英文；
+// 打款批次与批次行状态沿用打款页文案（批次 / 待转账 / 已转账 / 失败）。
+import enOperatorJobLedger from "../en/operator-job-ledger";
+
+const zhCN: Record<keyof typeof enOperatorJobLedger, string> = {
+  "operator.jobLedger.metaTitle": "工单资金流水 · Worko",
+  "operator.jobLedger.title": "资金流水",
+  "operator.jobLedger.description": "该工单的全部资金分录，按时间正序排列（只读）。",
+  "operator.jobLedger.backToJob": "返回工单详情",
+  "operator.jobLedger.column.time": "时间",
+  "operator.jobLedger.column.type": "类型",
+  "operator.jobLedger.column.amount": "金额",
+  "operator.jobLedger.column.direction": "资金方向",
+  "operator.jobLedger.column.status": "状态",
+  // 分录类型（按 memo 映射，见 app/operator/job-ledger.ts）。
+  "operator.jobLedger.type.securedAmount": "收款",
+  "operator.jobLedger.type.serviceFee": "平台服务费",
+  "operator.jobLedger.type.variation": "Variation",
+  "operator.jobLedger.type.variationServiceFee": "Variation 平台服务费",
+  "operator.jobLedger.type.refund": "退款",
+  "operator.jobLedger.type.callOutFee": "Call-out Fee",
+  "operator.jobLedger.type.acceptance": "验收付工人",
+  "operator.jobLedger.type.dispute": "Dispute 裁决",
+  "operator.jobLedger.type.topUp": "补付",
+  "operator.jobLedger.type.other": "其他",
+  // 账户种类（只显示种类不显示 id，#2822 验收标准 2）。
+  "operator.jobLedger.account.external": "外部（网关）",
+  "operator.jobLedger.account.requester": "发单方",
+  "operator.jobLedger.account.secured": "托管",
+  "operator.jobLedger.account.fee": "平台服务费",
+  "operator.jobLedger.account.payable": "应付工人",
+  "operator.jobLedger.account.paidout": "已打款",
+  "operator.jobLedger.account.payoutPending": "打款中",
+  "operator.jobLedger.account.recovery": "Recovery",
+  "operator.jobLedger.account.guarantee": "Guarantee",
+  "operator.jobLedger.account.writeoff": "核销",
+  "operator.jobLedger.account.other": "其他",
+  // 退款分录附的网关退款状态。
+  "operator.jobLedger.refund.refunded": "已退",
+  "operator.jobLedger.refund.awaitingDispatch": "待派发",
+  "operator.jobLedger.refund.shortfall": "差额",
+  "operator.jobLedger.refund.external": "网关外登记",
+  "operator.jobLedger.refund.partial": "已退 {refunded} · 待派发 {processing}",
+  "operator.jobLedger.refund.shortfallDetail":
+    "已退 {refunded} · 差额 {notAutoRefunded}",
+  // 付工人分录附的 Payout 信息；{status} 复用
+  // operator.payouts.lineStatus.* 的文案。
+  "operator.jobLedger.payout.batch": "批次 #{seq} · {status}",
+  "operator.jobLedger.payout.awaitingBatch": "待打款",
+  // 底部合计。
+  "operator.jobLedger.totals.title": "合计",
+  "operator.jobLedger.totals.collected": "收款合计",
+  "operator.jobLedger.totals.refunded": "退款合计",
+  "operator.jobLedger.totals.paidToWorker": "付工人合计",
+  "operator.jobLedger.totals.serviceFee": "平台服务费合计",
+  "operator.jobLedger.empty": "该工单还没有资金分录。",
+  "operator.jobLedger.emptyDescription": "开始收款后会在这里看到资金动向。",
+};
+
+export default zhCN;

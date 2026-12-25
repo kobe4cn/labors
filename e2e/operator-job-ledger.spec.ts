@@ -1,0 +1,385 @@
+// 工单资金流水页（#2822，UAT R4 E-8b）：财务 Operator 从 Job 详情页的
+// 「Funds ledger」入口进 /operator/jobs/:jobId/ledger；已打款单的验收行
+// 带批次序号与 Transferred、没登记银行账户的 Worker 的验收行是
+// Awaiting payout、取消单的退款行先 Awaiting dispatch、测试进程
+// advanceRefunds() 推进后变 Refunded；底部合计与账本分录按方向的加总
+// 一致；普通 Operator 详情页没有入口、直连 403；iPhone 15 / Pixel 8
+// 宽度整页截图不横向溢出，中英文各走一遍。造数（发布、验收、取消）走
+// flow.ts 夹具，建批与登记转账结果直接调 core——打款流程本身在
+// payout-walkthrough 走界面，这里只需要造出「已进批且已转账」的状态。
+//
+// 自成一个文件：用自己的账号（号码段 …501–504，此前没被用过）和 Job，
+// 不依赖别的文件的链。全量跑时 Run payout 是全量扫 PAYABLE，批次里可能
+// 有本票之外的残留应付行（main-flow 给 worker-1 留的 NZ$25.00 等），
+// 本票断言一律只看自己这三张 Job 的行与合计，不碰批次全量。
+import {
+  expect,
+  test,
+  type BrowserContext,
+  type Page,
+} from "@playwright/test";
+
+import type { Payout } from "../app/core/ports";
+import { advanceRefunds, marketplace, repo } from "./support/db";
+import {
+  acceptAssignment,
+  cancelE2eJob,
+  grabAndCheckIn,
+  publishE2eJob,
+  submitEvidence,
+} from "./support/flow";
+import { switchLang } from "./support/lang";
+import { login } from "./support/login";
+import { fullPageScreenshot } from "./support/screenshot";
+
+type Viewport = { width: number; height: number };
+
+const DESKTOP: Viewport = { width: 1280, height: 720 };
+// 验收标准 3 点名的两台设备。
+const IPHONE_15: Viewport = { width: 393, height: 852 };
+const PIXEL_8: Viewport = { width: 412, height: 915 };
+
+/**
+ * 本票的账号：财务与普通 Operator 各一，两位 Worker——A 登记了银行账户
+ * （验收后进打款批次），B 没登记（应付永远停在 PAYABLE，页面上是
+ * 「待打款」）。银行账户照 payout-walkthrough 的写法由测试进程直接写库。
+ */
+const FINANCE = {
+  id: "operator-2822-finance",
+  phone: "+64210000501",
+  role: "operator",
+  operatorPermission: "finance",
+} as const;
+const GENERAL = {
+  id: "operator-2822-general",
+  phone: "+64210000502",
+  role: "operator",
+  operatorPermission: "general",
+} as const;
+const WORKER_A = {
+  id: "worker-2822-bank",
+  phone: "+64210000503",
+  role: "worker",
+  bank: { accountName: "Ledger Worker A", accountNumber: "12-3456-0000005-000" },
+} as const;
+const WORKER_B = {
+  id: "worker-2822-nobank",
+  phone: "+64210000504",
+  role: "worker",
+} as const;
+
+let paidJobId: string;
+let awaitingJobId: string;
+let cancelledJobId: string;
+let payoutSeq: number;
+
+/**
+ * 一张 Job 的四个合计（与 app/operator/job-ledger.ts 同口径、独立重算）：
+ * 验收标准 1 的「合计与分录加总一致」拿页面实际数字对这份，页面写错或
+ * 纯函数口径改动都会红。
+ */
+async function jobTotals(jobId: string): Promise<{
+  collected: number;
+  refunded: number;
+  paidToWorker: number;
+  serviceFee: number;
+}> {
+  let collected = 0;
+  let refunded = 0;
+  let paidToWorker = 0;
+  let serviceFee = 0;
+  for (const entry of await repo.listLedgerEntries()) {
+    if (entry.jobId !== jobId) {
+      continue;
+    }
+    if (entry.to.startsWith("SECURED:")) {
+      collected += entry.amount;
+    }
+    if (
+      entry.to.startsWith("REQUESTER:") &&
+      (entry.from.startsWith("SECURED:") || entry.from === "FEE")
+    ) {
+      refunded += entry.amount;
+    }
+    if (entry.to.startsWith("PAYABLE:")) {
+      paidToWorker += entry.amount;
+    }
+    if (entry.to === "FEE") {
+      serviceFee += entry.amount;
+    }
+  }
+  return { collected, refunded, paidToWorker, serviceFee };
+}
+
+/** en 界面的金额文本（Money 组件、NZD 两位小数）。 */
+const nzd = (cents: number): string =>
+  `NZ$${Math.trunc(cents / 100)}.${String(Math.trunc(cents % 100)).padStart(2, "0")}`;
+
+/** 整页截图前先量横向溢出：scrollWidth 超过视口宽就当场红（验收标准 3）。 */
+async function screenshotIfFits(
+  page: Page,
+  device: string,
+  viewport: Viewport,
+  path: string,
+): Promise<void> {
+  await page.setViewportSize(viewport);
+  await page.goto(page.url());
+  const scrollWidth = await page.evaluate(
+    () => document.documentElement.scrollWidth,
+  );
+  expect(
+    scrollWidth,
+    `${device}（${viewport.width}px）：页面出现横向溢出`,
+  ).toBeLessThanOrEqual(viewport.width);
+  await fullPageScreenshot(page, path);
+}
+
+test.describe.serial("工单资金流水页（#2822）", () => {
+  test.setTimeout(300_000);
+
+  let financeContext: BrowserContext;
+  let financePage: Page;
+
+  test.beforeAll(async ({ browser }) => {
+    await repo.createUser(FINANCE);
+    await repo.createUser(GENERAL);
+    await repo.createUser(WORKER_A);
+    await repo.createUser(WORKER_B);
+    await repo.saveWorkerBankAccount(
+      { userId: WORKER_A.id, ...WORKER_A.bank },
+      new Date(),
+    );
+
+    // 已打款单：验收 → 同一批 runPayout → 全批登记已转账。
+    const paid = await publishE2eJob("requester-1", "E2E ledger paid job");
+    const paidAssignment = await grabAndCheckIn(WORKER_A.id, paid.id);
+    await submitEvidence(WORKER_A.id, paidAssignment.id);
+    await acceptAssignment("requester-1", paidAssignment.id);
+
+    // 未进批次单：Worker B 没登记银行账户，验收后应付留在 PAYABLE。
+    const awaiting = await publishE2eJob(
+      "requester-1",
+      "E2E ledger awaiting job",
+    );
+    const awaitingAssignment = await grabAndCheckIn(WORKER_B.id, awaiting.id);
+    await submitEvidence(WORKER_B.id, awaitingAssignment.id);
+    await acceptAssignment("requester-1", awaitingAssignment.id);
+
+    // 取消单：不抢（open → cancelled），整单两条退款分录（价格 + 平台
+    // 服务费），网关退款先停在待派发。
+    const cancelled = await publishE2eJob(
+      "requester-1",
+      "E2E ledger cancelled job",
+    );
+    await cancelE2eJob("requester-1", cancelled.id);
+
+    // 一批扫走当前全部应付（含残留）：worker-2822-bank 的 NZ$120.00 进批
+    // 并登记已转账；worker-2822-nobank 没有银行账户，不进批。
+    const payout = await marketplace().runPayout(FINANCE.id);
+    await marketplace().recordPayoutBatchResult(FINANCE.id, payout.id, {
+      outcome: "paid",
+    });
+    payoutSeq = payout.seq;
+
+    paidJobId = paid.id;
+    awaitingJobId = awaiting.id;
+    cancelledJobId = cancelled.id;
+
+    financeContext = await browser.newContext({ viewport: DESKTOP });
+    financePage = await financeContext.newPage();
+    await login(financePage, FINANCE.phone, "/");
+  });
+
+  test(
+    "财务：从详情页入口进流水页，行按时间正序、验收行带批次与已转账、合计与分录加总一致，两种手机宽度截图不横向溢出（验收标准 1、3）",
+    async () => {
+      const page = financePage;
+
+      // 入口在详情页页头，与「Register external refunds」同位置。
+      await page.goto(`/operator/jobs/${paidJobId}`);
+      const link = page.getByRole("link", { name: "Funds ledger" });
+      await expect(link).toHaveCount(1);
+      await Promise.all([
+        page.waitForURL(new RegExp(`/operator/jobs/${paidJobId}/ledger$`)),
+        link.click(),
+      ]);
+
+      // 三行按时间正序：收款 → 平台服务费 → 验收付工人。
+      const table = page.getByRole("table");
+      await expect(
+        page.getByRole("heading", { name: "Funds ledger", exact: true }),
+      ).toBeVisible();
+      const rows = table.locator("tbody tr");
+      await expect(rows).toHaveCount(3);
+      await expect(rows.nth(0)).toContainText("Secured amount");
+      await expect(rows.nth(1)).toContainText("Service fee");
+      await expect(rows.nth(2)).toContainText("Acceptance");
+
+      // 验收行的状态：批次序号 + 已转账（runPayout 后全批登记 paid）。
+      await expect(rows.nth(2)).toContainText(
+        `Batch #${payoutSeq} · Transferred`,
+      );
+
+      // 合计与分录按方向的加总一致（页面数字对库重算），并且是已知值：
+      // 统一价 NZ$120 的单——托管 12000、服务费 630（requester 另付）、
+      // 验收应付 12000。
+      const totalsCard = page
+        .locator("main div.rounded-card")
+        .filter({
+          has: page.getByRole("heading", { name: "Totals", exact: true }),
+        });
+      const totals = await jobTotals(paidJobId);
+      await expect(totalsCard).toContainText(nzd(totals.collected));
+      await expect(totalsCard).toContainText(nzd(totals.refunded));
+      await expect(totalsCard).toContainText(nzd(totals.paidToWorker));
+      await expect(totalsCard).toContainText(nzd(totals.serviceFee));
+      expect(totals).toEqual({
+        collected: 12_000,
+        refunded: 0,
+        paidToWorker: 12_000,
+        serviceFee: 630,
+      });
+
+      // 没登记银行账户的 Worker：验收行还没进批次 → 待打款。
+      await page.goto(`/operator/jobs/${awaitingJobId}/ledger`);
+      const awaitingRow = page
+        .getByRole("table")
+        .locator("tbody tr")
+        .filter({ hasText: "Acceptance" });
+      await expect(awaitingRow).toHaveCount(1);
+      await expect(awaitingRow).toContainText("Awaiting payout");
+
+      // 取消单：两条退款分录都还没派发 → Awaiting dispatch。
+      await page.goto(`/operator/jobs/${cancelledJobId}/ledger`);
+      const refundRows = page
+        .getByRole("table")
+        .locator("tbody tr")
+        .filter({ hasText: "Refund" });
+      await expect(refundRows).toHaveCount(2);
+      await expect(refundRows.nth(0)).toContainText("Awaiting dispatch");
+      await expect(refundRows.nth(1)).toContainText("Awaiting dispatch");
+      // 退款合计 = 两条退款分录之和（价格 + 平台服务费）。
+      const cancelledTotals = await jobTotals(cancelledJobId);
+      const cancelledTotalsCard = page
+        .locator("main div.rounded-card")
+        .filter({
+          has: page.getByRole("heading", { name: "Totals", exact: true }),
+        });
+      await expect(cancelledTotalsCard).toContainText(
+        nzd(cancelledTotals.refunded),
+      );
+      expect(cancelledTotals.refunded).toBe(12_000 + 630);
+
+      // 测试进程推进一次退款派发（refund-flow 的约定），重新进来：
+      // 同两行变成 Refunded（网关退款记录已落库）。
+      await advanceRefunds();
+      await page.goto(`/operator/jobs/${cancelledJobId}/ledger`);
+      const refundedRows = page
+        .getByRole("table")
+        .locator("tbody tr")
+        .filter({ hasText: "Refund" });
+      await expect(refundedRows).toHaveCount(2);
+      await expect(refundedRows.nth(0)).toContainText("Refunded");
+      await expect(refundedRows.nth(1)).toContainText("Refunded");
+
+      // iPhone 15 / Pixel 8 整页截图：表格可横滚（容器内），页面本体
+      // 不横向溢出（验收标准 3）。
+      await screenshotIfFits(
+        page,
+        "iPhone 15",
+        IPHONE_15,
+        "test-results/operator-ledger-2822-iphone-15-en.png",
+      );
+      // 横滚坐实（此时视口已收到 393）：DataTable 的 overflow-auto 容器
+      // 内容确实超宽、容器本身没超过视口——「表格可横滚」不是空话。
+      const scrollBox = await page.evaluate(() => {
+        const el = document
+          .querySelector("table")
+          ?.closest(".overflow-auto");
+        if (el === null || el === undefined) {
+          return null;
+        }
+        return {
+          scrollWidth: el.scrollWidth,
+          clientWidth: el.clientWidth,
+        };
+      });
+      expect(scrollBox, "DataTable 外层没有 overflow-auto 容器").not.toBeNull();
+      expect(
+        scrollBox!.scrollWidth,
+        "表格内容没有超出容器：横滚不可用",
+      ).toBeGreaterThan(scrollBox!.clientWidth);
+      expect(
+        scrollBox!.clientWidth,
+        "表格容器本身超过了视口宽",
+      ).toBeLessThanOrEqual(IPHONE_15.width);
+      await screenshotIfFits(
+        page,
+        "Pixel 8",
+        PIXEL_8,
+        "test-results/operator-ledger-2822-pixel-8-en.png",
+      );
+    },
+  );
+
+  test(
+    "财务：中文界面文案齐全，手机宽度截图不横向溢出（验收标准 3）",
+    async () => {
+      const page = financePage;
+      await page.setViewportSize(DESKTOP);
+      await switchLang(page, "zh-CN", `/operator/jobs/${paidJobId}/ledger`);
+
+      await expect(
+        page.getByRole("heading", { name: "资金流水", exact: true }),
+      ).toBeVisible();
+      // 验收行：批次 #N · 已转账。
+      const acceptanceRow = page
+        .getByRole("table")
+        .locator("tbody tr")
+        .filter({ hasText: "验收付工人" });
+      await expect(acceptanceRow).toHaveCount(1);
+      await expect(acceptanceRow).toContainText(`批次 #${payoutSeq} · 已转账`);
+      // 合计四项都在（数字上一条已对过库，这里看中文标签）。
+      const totalsCard = page
+        .locator("main div.rounded-card")
+        .filter({
+          has: page.getByRole("heading", { name: "合计", exact: true }),
+        });
+      await expect(totalsCard).toContainText("收款合计");
+      await expect(totalsCard).toContainText("退款合计");
+      await expect(totalsCard).toContainText("付工人合计");
+      await expect(totalsCard).toContainText("平台服务费合计");
+
+      await screenshotIfFits(
+        page,
+        "iPhone 15",
+        IPHONE_15,
+        "test-results/operator-ledger-2822-iphone-15-zh.png",
+      );
+    },
+  );
+
+  test(
+    "普通 Operator：详情页没有资金流水入口，直连流水页 403（验收标准 2）",
+    async ({ browser }) => {
+      const context = await browser.newContext({ viewport: DESKTOP });
+      const page = await context.newPage();
+      await login(page, GENERAL.phone, "/");
+
+      await page.goto(`/operator/jobs/${paidJobId}`);
+      await expect(page.getByRole("link", { name: "Funds ledger" })).toHaveCount(
+        0,
+      );
+      // 直连也被页面自己的 loader 挡（ADR 0006：布局与页面 loader 并行，
+      // 本页必须自己 requireOperator(request, "finance")）。
+      const response = await page.goto(`/operator/jobs/${paidJobId}/ledger`);
+      expect(response?.status()).toBe(403);
+
+      await context.close();
+    },
+  );
+
+  test.afterAll(async () => {
+    await financeContext?.close();
+  });
+});

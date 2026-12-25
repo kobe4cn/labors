@@ -102,6 +102,12 @@ export default [
       "operator/jobs/:jobId/refunds",
       "routes/operator.jobs.$jobId.refunds.tsx",
     ),
+    // 工单资金流水页（#2822，UAT R4 E-8b）：财务 Operator 只读的按单
+    // 资金流水，入口是详情页的财务专属链接。
+    route(
+      "operator/jobs/:jobId/ledger",
+      "routes/operator.jobs.$jobId.ledger.tsx",
+    ),
     // Dispute 列表页（#1210，Dispute 7a/10）：只读待处理清单，链接到
     // 证据页 /operator/disputes/:assignmentId（#1211，Dispute 7b/10，
     // 历史区块只读；裁决状态区块在下一张子票）。

@@ -102,6 +102,21 @@ describe("/operator/jobs/:jobId 渲染（#706）", () => {
     expect(html).not.toContain("/refunds");
     expect(html).not.toContain("Register external refunds");
   });
+
+  // #2822：资金流水入口同样只给财务 Operator，链接指向本 Job 的 /ledger
+  // 页（与登记入口同位置，在它左边）。
+  it("finance Operator：显示指向 /ledger 的资金流水入口", () => {
+    const html = render({ isFinance: true });
+    expect(html).toContain('href="/operator/jobs/job-1/ledger"');
+    expect(html).toContain("Funds ledger");
+  });
+
+  it("general Operator：不显示资金流水入口", () => {
+    const html = render({ isFinance: false });
+    expect(html).toContain('href="/operator/jobs"');
+    expect(html).not.toContain("/ledger");
+    expect(html).not.toContain("Funds ledger");
+  });
 });
 
 // #2735：No-show 区块的渲染。断言范围先圈进标题为「No-show」的那张卡

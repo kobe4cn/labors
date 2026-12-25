@@ -1,0 +1,60 @@
+// English dictionary, keys for the Operator job funds ledger page
+// (operator.jobLedger.*, #2822).
+// Key sets across languages are kept identical via Record<MessageKey, string>.
+export default {
+  "operator.jobLedger.metaTitle": "Funds ledger · Worko",
+  "operator.jobLedger.title": "Funds ledger",
+  "operator.jobLedger.description":
+    "Every ledger entry for this job, oldest first. Read-only.",
+  "operator.jobLedger.backToJob": "Back to job",
+  "operator.jobLedger.column.time": "Time",
+  "operator.jobLedger.column.type": "Type",
+  "operator.jobLedger.column.amount": "Amount",
+  "operator.jobLedger.column.direction": "Direction",
+  "operator.jobLedger.column.status": "Status",
+  // Entry types (mapped from memo, see app/operator/job-ledger.ts).
+  "operator.jobLedger.type.securedAmount": "Secured amount",
+  "operator.jobLedger.type.serviceFee": "Service fee",
+  "operator.jobLedger.type.variation": "Variation",
+  "operator.jobLedger.type.variationServiceFee": "Variation service fee",
+  "operator.jobLedger.type.refund": "Refund",
+  "operator.jobLedger.type.callOutFee": "Call-out fee",
+  "operator.jobLedger.type.acceptance": "Acceptance",
+  "operator.jobLedger.type.dispute": "Dispute",
+  "operator.jobLedger.type.topUp": "Top-up",
+  "operator.jobLedger.type.other": "Other",
+  // Account kinds (no ids: only the kind is shown, #2822 AC 2).
+  "operator.jobLedger.account.external": "External (gateway)",
+  "operator.jobLedger.account.requester": "Requester",
+  "operator.jobLedger.account.secured": "Secured (escrow)",
+  "operator.jobLedger.account.fee": "Service fee",
+  "operator.jobLedger.account.payable": "Worker payable",
+  "operator.jobLedger.account.paidout": "Paid out",
+  "operator.jobLedger.account.payoutPending": "Payout pending",
+  "operator.jobLedger.account.recovery": "Recovery",
+  "operator.jobLedger.account.guarantee": "Guarantee",
+  "operator.jobLedger.account.writeoff": "Write-off",
+  "operator.jobLedger.account.other": "Other",
+  // Gateway refund status on refund entries.
+  "operator.jobLedger.refund.refunded": "Refunded",
+  "operator.jobLedger.refund.awaitingDispatch": "Awaiting dispatch",
+  "operator.jobLedger.refund.shortfall": "Shortfall",
+  "operator.jobLedger.refund.external": "Registered outside gateway",
+  "operator.jobLedger.refund.partial":
+    "{refunded} refunded · {processing} awaiting dispatch",
+  "operator.jobLedger.refund.shortfallDetail":
+    "{refunded} refunded · shortfall {notAutoRefunded}",
+  // Payout info on payable entries; {status} reuses
+  // operator.payouts.lineStatus.*.
+  "operator.jobLedger.payout.batch": "Batch #{seq} · {status}",
+  "operator.jobLedger.payout.awaitingBatch": "Awaiting payout",
+  // Bottom totals.
+  "operator.jobLedger.totals.title": "Totals",
+  "operator.jobLedger.totals.collected": "Collected (secured)",
+  "operator.jobLedger.totals.refunded": "Refunded to requester",
+  "operator.jobLedger.totals.paidToWorker": "Paid to workers",
+  "operator.jobLedger.totals.serviceFee": "Platform service fee",
+  "operator.jobLedger.empty": "No ledger entries for this job.",
+  "operator.jobLedger.emptyDescription":
+    "Money movements appear here once payments start.",
+};
