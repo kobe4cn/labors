@@ -3,10 +3,18 @@
 // 空白），整数按 1–3 位 ASCII 数字先挡格式再查范围，证据类型走白名单——
 // 非法值在应用层拦下（返回 400），不落到 categories 表 CHECK 约束的
 // 23514 变 5xx。不 trim：首尾带空白一律判错（#180 决定评论 2），所有
-// 字段行为一致。范围上限是 #8 决定评论里的占位值。
+// 字段行为一致。费率上限与全局费率共用一套（#2935，core/fee-rates）。
+import {
+  MAX_FEE_RATE_BPS,
+  MAX_FEE_RATE_FIXED_CENTS,
+} from "../core/fee-rates";
 import { MAX_JOB_PRICE_CENTS, type Cents } from "../core/money";
 import { MAX_NO_SHOW_GRACE_MINUTES } from "../core/no-show";
-import type { CategoryEvidenceType, CategoryParams } from "../core/ports";
+import type {
+  CategoryEvidenceType,
+  CategoryParams,
+  ServiceFeeRate,
+} from "../core/ports";
 import { parseNzdToCents } from "../i18n/money";
 
 export type CategoryField =
@@ -15,6 +23,7 @@ export type CategoryField =
   | "priceGuideMin"
   | "priceGuideMax"
   | "warrantyDays"
+  | "feeMode"
   | "feePercent"
   | "feeFixed"
   | "evidenceType"
@@ -27,7 +36,17 @@ export type CategoryErrorCode =
   | "priceGuideOrder";
 
 export type CategoryFormResult =
-  | { ok: true; params: CategoryParams }
+  | {
+      ok: true;
+      params: CategoryParams;
+      /**
+       * true = 本次保存要把 Category 改成「跟随全局」（#2935：财务选了
+       * feeMode=global）。只有 true 才带键，与 Category.feeFollowsGlobal
+       * 的「没有键 = 单独设置」语义一致；ignore（非财务）按调用方传入的
+       * existingFollowsGlobal 回填，缺省（新建页）不带。
+       */
+      feeFollowsGlobal?: true;
+    }
   | {
       ok: false;
       errors: Partial<Record<CategoryField, CategoryErrorCode>>;
@@ -35,12 +54,23 @@ export type CategoryFormResult =
       values: Record<CategoryField, string>;
     };
 
+/**
+ * 费率区块的处理方式（#2935，ADR 0033 第 7 条：Category 单独费率只有
+ * 财务能改）。缺省（新建页）：表单必须带费率字段，没有 feeMode。
+ * - "finance"：解析 feeMode 单选——global 时不读、不校验费率输入框，
+ *   费率保留 existingFee、结果带 feeFollowsGlobal: true；custom 时按新
+ *   费率校验。feeMode 只认这两个值，其余（缺失、大小写不同、File、数组）
+ *   记 invalid 落 400。
+ * - "ignore"：非财务提交——feeMode 与费率输入框全部不读（服务端忽略，
+ *   不只靠前端隐藏），费率与跟随标记按 existingFee / existingFollowsGlobal
+ *   原样写回，其余字段照常保存。
+ */
+export type CategoryFeeOptions =
+  | { handling: "finance"; existingFee: ServiceFeeRate }
+  | { handling: "ignore"; existingFee: ServiceFeeRate; existingFollowsGlobal?: boolean };
+
 /** Call-out Fee 上限：NZ$1,000（占位上限，#8 的决定）。 */
 const MAX_CALL_OUT_FEE_CENTS: Cents = 100_000;
-/** Service Fee 固定额上限：NZ$10。 */
-const MAX_FEE_FIXED_CENTS: Cents = 1_000;
-/** Service Fee 百分比上限：30%（bps）。 */
-const MAX_FEE_PERCENT_BPS = 3_000;
 /** 最少照片张数上限。 */
 const MAX_MIN_PHOTOS = 20;
 /** 质保期上限（天）。 */
@@ -61,6 +91,7 @@ const EMPTY_VALUES: Record<CategoryField, string> = {
   priceGuideMin: "",
   priceGuideMax: "",
   warrantyDays: "",
+  feeMode: "",
   feePercent: "",
   feeFixed: "",
   evidenceType: "",
@@ -139,14 +170,50 @@ function parseSmallInt(
   return { value: parsed };
 }
 
-export function parseCategoryForm(form: FormData): CategoryFormResult {
+export function parseCategoryForm(
+  form: FormData,
+  fee?: CategoryFeeOptions,
+): CategoryFormResult {
   const values = { ...EMPTY_VALUES };
   const errors: Partial<Record<CategoryField, CategoryErrorCode>> = {};
 
+  // 费率区块（#2935）：finance 按 feeMode 单选决定读不读两个费率输入框；
+  // ignore（非财务）三个字段全不读——提交什么都不影响费率与跟随标记，
+  // 服务端忽略必须在解析层做，不能只靠前端隐藏。缺省（新建页）没有
+  // feeMode、费率输入框必填。
+  const handling = fee?.handling;
+  let readFeeInputs = fee === undefined;
+  let feeFollowsGlobal: true | undefined;
+  if (handling === "finance") {
+    const rawFeeMode = singleString(form, "feeMode");
+    if (rawFeeMode === "global") {
+      // 跟随全局：费率保留库里现值（existingFee），结果带 true。
+      feeFollowsGlobal = true;
+    } else if (rawFeeMode === "custom") {
+      readFeeInputs = true;
+    } else {
+      // 缺失、大小写不同、File、同名键重复（数组形态）都记 invalid。
+      errors.feeMode = "invalid";
+    }
+  } else if (handling === "ignore") {
+    feeFollowsGlobal = fee?.existingFollowsGlobal === true ? true : undefined;
+  }
+
   // 第一遍：每个字段取唯一字符串值。取不到（File / 重复）记 invalid，
-  // 字符串原样进 values 供 400 回填。
+  // 字符串原样进 values 供 400 回填。feeMode 在上面单独读过；费率输入框
+  // 在不读的模式（global / ignore / feeMode 脏值）下整个跳过——缺键不报
+  // 错，选「跟随全局」时不要求也不校验两个输入框。
   const raws: Partial<Record<CategoryField, string>> = {};
   for (const name of Object.keys(EMPTY_VALUES) as CategoryField[]) {
+    if (name === "feeMode") {
+      continue;
+    }
+    if (
+      (name === "feePercent" || name === "feeFixed") &&
+      !readFeeInputs
+    ) {
+      continue;
+    }
     if (OPTIONAL_FIELDS.has(name) && !form.has(name)) {
       continue;
     }
@@ -170,7 +237,7 @@ export function parseCategoryForm(form: FormData): CategoryFormResult {
   const feeFixed =
     raws.feeFixed === undefined
       ? undefined
-      : parseAmount(raws.feeFixed, MAX_FEE_FIXED_CENTS);
+      : parseAmount(raws.feeFixed, MAX_FEE_RATE_FIXED_CENTS);
   if (feeFixed && "error" in feeFixed) {
     errors.feeFixed = feeFixed.error;
   }
@@ -178,7 +245,7 @@ export function parseCategoryForm(form: FormData): CategoryFormResult {
   const feePercent =
     raws.feePercent === undefined
       ? undefined
-      : parseAmount(raws.feePercent, MAX_FEE_PERCENT_BPS);
+      : parseAmount(raws.feePercent, MAX_FEE_RATE_BPS);
   if (feePercent && "error" in feePercent) {
     errors.feePercent = feePercent.error;
   }
@@ -238,14 +305,27 @@ export function parseCategoryForm(form: FormData): CategoryFormResult {
     errors.priceGuideMin = "priceGuideIncomplete";
   }
 
+  // 费率结果：读输入框的模式用解析出的新费率（任一字段缺 / 非法时整体
+  // 失败）；不读的模式（global / ignore）保留库里现值 existingFee。
+  let serviceFeeRate: ServiceFeeRate | undefined;
+  if (readFeeInputs) {
+    if (
+      feePercent !== undefined &&
+      "value" in feePercent &&
+      feeFixed !== undefined &&
+      "value" in feeFixed
+    ) {
+      serviceFeeRate = { bps: feePercent.value, fixed: feeFixed.value };
+    }
+  } else {
+    serviceFeeRate = fee?.existingFee;
+  }
+
   if (
     Object.keys(errors).length > 0 ||
+    serviceFeeRate === undefined ||
     callOutFee === undefined ||
     !("value" in callOutFee) ||
-    feeFixed === undefined ||
-    !("value" in feeFixed) ||
-    feePercent === undefined ||
-    !("value" in feePercent) ||
     minPhotos === undefined ||
     !("value" in minPhotos) ||
     warrantyDays === undefined ||
@@ -259,7 +339,7 @@ export function parseCategoryForm(form: FormData): CategoryFormResult {
     callOutFee: callOutFee.value,
     minPhotos: minPhotos.value,
     warrantyDays: warrantyDays.value,
-    serviceFeeRate: { bps: feePercent.value, fixed: feeFixed.value },
+    serviceFeeRate,
     evidenceType: raws.evidenceType as CategoryEvidenceType,
   };
   if (noShowGraceMinutes !== undefined && "value" in noShowGraceMinutes) {
@@ -268,5 +348,9 @@ export function parseCategoryForm(form: FormData): CategoryFormResult {
   if (minCents !== undefined && maxCents !== undefined) {
     params.priceGuide = { min: minCents, max: maxCents };
   }
-  return { ok: true, params };
+  return {
+    ok: true,
+    params,
+    ...(feeFollowsGlobal === true ? { feeFollowsGlobal: true as const } : {}),
+  };
 }

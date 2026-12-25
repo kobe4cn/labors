@@ -39,6 +39,14 @@ export default {
     "After a Worker Grabs, if they have not checked in by the Time Window start time plus this many minutes, the Job is judged as a No-show. Allowed range: 0 to 240 minutes.",
   "operator.categoryEdit.field.feePercent": "Service Fee (%)",
   "operator.categoryEdit.field.feeFixed": "Service Fee (fixed)",
+  // Service Fee 区块（#2935，ADR 0033 第 7 条）：财务单选「跟随全局 /
+  // 单独设置」，选单独设置才显示两个输入框；普通运营只读当前费率。
+  "operator.categoryEdit.field.serviceFee": "Service Fee",
+  "operator.categoryEdit.feeMode.global": "Follow global rate",
+  "operator.categoryEdit.feeMode.custom": "Set separately",
+  "operator.categoryEdit.feeMode.globalRatePrefix": "Current global rate: ",
+  "operator.categoryEdit.feeReadonly.followsGlobal": "Follows global rate: ",
+  "operator.categoryEdit.feeReadonly.custom": "Set separately: ",
   "operator.categoryEdit.field.evidenceType": "Completion evidence",
   "operator.categoryEdit.save": "Save changes",
   "operator.categoryEdit.saving": "Saving…",

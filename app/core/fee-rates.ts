@@ -18,14 +18,14 @@ export const DEFAULT_FEE_RATES: FeeRates = {
 };
 
 /**
- * 费率百分比上限：30%（bps）。与 app/operator/category-form.ts 的
- * MAX_FEE_PERCENT_BPS 数值一致；合并成一处留给 #2877，本票不改它。
+ * 费率百分比上限：30%（bps）。全局排期与 Category 单独费率共用这一个
+ * 常量（#2935 起 category-form 直接 import 这里，不再各留一份）。
  */
 export const MAX_FEE_RATE_BPS = 3_000;
 
 /**
- * 固定额上限：NZ$10（分）。与 app/operator/category-form.ts 的
- * MAX_FEE_FIXED_CENTS 数值一致；合并成一处留给 #2877，本票不改它。
+ * 固定额上限：NZ$10（分）。全局排期与 Category 单独费率共用这一个
+ * 常量（#2935 起 category-form 直接 import 这里，不再各留一份）。
  */
 export const MAX_FEE_RATE_FIXED_CENTS: Cents = 1_000;
 

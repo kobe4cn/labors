@@ -15,6 +15,12 @@ const LOADER_DATA = {
   id: "plumbing",
   name: "Plumbing",
   active: true,
+  // 费率区块（#2935）：普通运营只读（isFinance false），预置类别跟随
+  // 全局，全局生效费率与库里那份费率分开给。
+  isFinance: false,
+  feeFollowsGlobal: true,
+  globalServiceFee: { bps: 500, fixed: 0 },
+  categoryServiceFee: { bps: 500, fixed: 30 },
   requiredCredential: "",
   credentialTypes: [
     { id: "electrical", name: "Electrical", active: true },
@@ -25,14 +31,19 @@ const LOADER_DATA = {
     priceGuideMin: "100.00",
     priceGuideMax: "500.00",
     warrantyDays: "7",
+    feeMode: "global",
     feePercent: "5",
-    feeFixed: "0.00",
+    feeFixed: "0.30",
     evidenceType: "pickup-delivery",
     noShowGraceMinutes: "30",
   },
 };
 
-function renderEditPage(actionData?: unknown, lang: Lang = "en"): string {
+function renderEditPage(
+  actionData?: unknown,
+  lang: Lang = "en",
+  loaderOverrides?: Partial<typeof LOADER_DATA>,
+): string {
   const Stub = createRoutesStub([
     {
       id: "routes/operator.categories.$categoryId",
@@ -48,6 +59,7 @@ function renderEditPage(actionData?: unknown, lang: Lang = "en"): string {
           "routes/operator.categories.$categoryId": {
             ...LOADER_DATA,
             lang,
+            ...loaderOverrides,
           },
         },
         actionData:
@@ -179,5 +191,88 @@ describe("/operator/categories/:categoryId 渲染：No-show 宽限分钟数（#2
 
     expect(input).toContain('aria-invalid="true"');
     expect(describedParagraph(html, input, "-error")).toBe("Enter a valid value.");
+  });
+});
+
+// Service Fee 区块（#2935，ADR 0033 第 7 条）：财务单选「跟随全局 /
+// 单独设置」，选单独设置才显示两个输入框；普通运营只有一段只读文案。
+// 断言按元素取（radio / 输入框 / 段落），不在整段 HTML 里搜字。
+describe("/operator/categories/:categoryId 渲染：Service Fee 区块（#2935）", () => {
+  function inputsByName(html: string, name: string): string[] {
+    return html.match(new RegExp(`<input[^>]*name="${name}"[^>]*>`, "g")) ?? [];
+  }
+
+  /** 含指定文字的段落：先去掉 React SSR 相邻文本节点间的 <!-- --> 分隔注释。 */
+  function paragraphContaining(html: string, text: string): string {
+    const paragraphs = [
+      ...html.replaceAll("<!-- -->", "").matchAll(/<p[^>]*>(.*?)<\/p>/g),
+    ]
+      .map((match) => match[0]!)
+      .filter((p) => p.includes(text));
+    expect(paragraphs).toHaveLength(1);
+    return paragraphs[0]!;
+  }
+
+  // 验收标准 2 的展示面：普通运营（isFinance false）看不到费率输入框，
+  // 也没有 feeMode 单选；只读文案显示当前生效的全局费率——fixture 里
+  // 全局是 {500, 0}（5% + NZ$0.00）、库里是 {500, 30}（5% + NZ$0.30），
+  // 断言 0.00 证明展示的是全局费率而不是库里那份。
+  it.each([
+    { lang: "en" as Lang, label: "Follows global rate: " },
+    { lang: "zh-CN" as Lang, label: "跟随全局：" },
+  ])("$lang：普通运营只有只读文案，显示当前生效的全局费率", ({ lang, label }) => {
+    const html = renderEditPage(undefined, lang);
+
+    expect(inputsByName(html, "feeMode")).toHaveLength(0);
+    expect(inputsByName(html, "feePercent")).toHaveLength(0);
+    expect(inputsByName(html, "feeFixed")).toHaveLength(0);
+
+    const readonly = paragraphContaining(html, label);
+    expect(readonly).toContain("5% + NZ$0.00");
+    expect(readonly).not.toContain("NZ$0.30");
+  });
+
+  // 验收标准 1 的展示面：财务进入跟随全局的 Category——global 单选选中、
+  // 不渲染两个输入框、提示当前全局费率。
+  it("财务 + 跟随全局：global 单选选中，无输入框，显示当前全局费率", () => {
+    const html = renderEditPage(undefined, "en", { isFinance: true });
+
+    const radios = inputsByName(html, "feeMode");
+    expect(radios).toHaveLength(2);
+    const global = radios.find((radio) => radio.includes('value="global"'));
+    const custom = radios.find((radio) => radio.includes('value="custom"'));
+    expect(global).toBeDefined();
+    expect(custom).toBeDefined();
+    expect(global).toContain("checked");
+    expect(custom).not.toContain("checked");
+
+    expect(inputsByName(html, "feePercent")).toHaveLength(0);
+    expect(inputsByName(html, "feeFixed")).toHaveLength(0);
+    expect(paragraphContaining(html, "Current global rate:")).toContain(
+      "5% + NZ$0.00",
+    );
+  });
+
+  // 验收标准 1 的展示面：财务进入单独设置的 Category——custom 单选选中、
+  // 两个输入框回填库里那份费率（{500, 30} → 5 / 0.30）、无全局费率提示。
+  it("财务 + 单独设置：custom 单选选中，输入框回填当前费率", () => {
+    const html = renderEditPage(undefined, "en", {
+      isFinance: true,
+      feeFollowsGlobal: false,
+      values: { ...LOADER_DATA.values, feeMode: "custom" },
+    });
+
+    const radios = inputsByName(html, "feeMode");
+    expect(radios).toHaveLength(2);
+    const global = radios.find((radio) => radio.includes('value="global"'));
+    const custom = radios.find((radio) => radio.includes('value="custom"'));
+    expect(global).not.toContain("checked");
+    expect(custom).toContain("checked");
+
+    const [feePercent] = inputsByName(html, "feePercent");
+    const [feeFixed] = inputsByName(html, "feeFixed");
+    expect(feePercent).toContain('value="5"');
+    expect(feeFixed).toContain('value="0.30"');
+    expect(html).not.toContain("Current global rate:");
   });
 });

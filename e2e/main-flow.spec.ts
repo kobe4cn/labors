@@ -252,6 +252,9 @@ const IV_WR_MISSING_WORKER_PHONE = "+642100028421";
 // 与现建的 general Operator（不复用 operator-2，避开 60 秒发码限频）。
 const BONUS_WORKER_PHONE = "+642100028710";
 const BONUS_GENERAL_OPERATOR_PHONE = "+642100028711";
+// #2935 Category 编辑页费率只许财务改的专用号：现建的 finance Operator
+//（不复用 operator-1，避开 60 秒发码限频）。
+const FEE_FINANCE_OPERATOR_PHONE = "+642100029351";
 // #1610：从没发过码的临时号（不在 seed / 夹具里，也没有用例给它发码）。
 // 登录页验证码步骤的用例拿它提交错误验证码，action 回 no_challenge：不写
 // 库、不计尝试次数，用几次都不影响别的账号。
@@ -297,6 +300,14 @@ if (!presetPainting) {
   throw new Error("PRESET_CATEGORIES 里没有 painting");
 }
 const painting = presetPainting;
+// #2935 Category 编辑页费率权限用 Carpet cleaning：不动 Plumbing / Painting。
+const presetCarpetCleaning = PRESET_CATEGORIES.find(
+  (c) => c.id === "carpet-cleaning",
+);
+if (!presetCarpetCleaning) {
+  throw new Error("PRESET_CATEGORIES 里没有 carpet-cleaning");
+}
+const carpetCleaning = presetCarpetCleaning;
 
 /**
  * 断言 Requester 详情页 h1 里的状态徽章：徽章没有 role / testid，限定在
@@ -10454,6 +10465,135 @@ test.describe.serial("主链路", () => {
       expect((await repo.getCategory("plumbing"))?.noShowGraceMinutes).toBe(45);
     } finally {
       await repo.saveCategory(plumbingPreset);
+    }
+  });
+
+  // #2935（票面 Browser check，ADR 0033 第 7 条）：Category 编辑页的
+  // Service Fee 只许财务改。普通运营 operator-2 打开跟随全局的 Carpet
+  // cleaning：只读「Follows global rate: 5% + NZ$0.00」、区块里没有费率
+  // 输入框；往表单里塞 feeMode=custom 与费率字段、同时改质保天数提交——
+  // 质保照常保存，费率与跟随全局标记不变（服务端忽略，不只靠前端隐藏）。
+  // 财务（现建的专用号）看到单选、默认「跟随全局」且没有输入框；选「单独
+  // 设置」填 31 被挡在字段上不写库，填 6 / 0 保存读回单独设置 600/0；改回
+  // 「跟随全局」保存读回跟随全局。开场与 finally 都把 Carpet cleaning
+  // 恢复成预置值（跟随全局），不把改动漏给后面的步骤。
+  const carpetCleaningPreset = {
+    ...carpetCleaning,
+    noShowGraceMinutes: DEFAULT_NO_SHOW_GRACE_MINUTES,
+  };
+  test("Operator 编辑 Category 费率：普通运营只读且提交被忽略，财务可切单独设置 / 跟随全局（#2935）", async ({
+    browser,
+  }) => {
+    const page = operatorPage!;
+    await repo.saveCategory(carpetCleaningPreset);
+    await repo.createUser({
+      phone: FEE_FINANCE_OPERATOR_PHONE,
+      role: "operator",
+      operatorPermission: "finance",
+    });
+    const financeContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const editUrl = "/operator/categories/carpet-cleaning";
+      await page.goto(editUrl);
+      if (page.url().includes("/login")) {
+        await login(page, "+64210000005", editUrl);
+      }
+
+      // 1. 普通运营：只读跟随全局的当前全局费率，没有费率输入框与单选。
+      await expect(
+        page.getByText("Follows global rate: 5% + NZ$0.00", { exact: true }),
+      ).toBeVisible();
+      await expect(page.locator('input[name="feePercent"]')).toHaveCount(0);
+      await expect(page.locator('input[name="feeFixed"]')).toHaveCount(0);
+      await expect(page.locator('input[name="feeMode"]')).toHaveCount(0);
+
+      // 塞费率字段并改质保天数提交：跳回列表，质保变了、费率与标记没变。
+      const warranty = page.getByLabel("Warranty (days)");
+      await warranty.fill("7");
+      await page.evaluate(() => {
+        const form = document
+          .querySelector('input[name="warrantyDays"]')
+          ?.closest("form");
+        if (!form) throw new Error("找不到编辑表单");
+        for (const [name, value] of Object.entries({
+          feeMode: "custom",
+          feePercent: "9",
+          feeFixed: "1.00",
+        })) {
+          const input = document.createElement("input");
+          input.type = "hidden";
+          input.name = name;
+          input.value = value;
+          form.appendChild(input);
+        }
+      });
+      await page.getByRole("button", { name: "Save changes" }).click();
+      await expect(page).toHaveURL(/\/operator\/categories$/);
+      const afterGeneral = await repo.getCategory("carpet-cleaning");
+      expect(afterGeneral?.warrantyDays).toBe(7);
+      expect(afterGeneral?.feeFollowsGlobal).toBe(true);
+      expect(afterGeneral?.serviceFeeRate).toEqual(
+        carpetCleaning.serviceFeeRate,
+      );
+
+      // 2. 财务：单选默认「跟随全局」，不显示费率输入框。
+      const finance = await financeContext.newPage();
+      await login(finance, FEE_FINANCE_OPERATOR_PHONE, editUrl);
+      const followGlobal = finance.getByRole("radio", {
+        name: "Follow global rate",
+      });
+      const setSeparately = finance.getByRole("radio", {
+        name: "Set separately",
+      });
+      await expect(followGlobal).toBeChecked();
+      await expect(setSeparately).not.toBeChecked();
+      await expect(finance.locator('input[name="feePercent"]')).toHaveCount(0);
+      await expect(finance.locator('input[name="feeFixed"]')).toHaveCount(0);
+      await expect(
+        finance.getByText("Current global rate: 5% + NZ$0.00", { exact: true }),
+      ).toBeVisible();
+
+      // 选「单独设置」填 31%：留在编辑页、比例字段报错，不写库。
+      await setSeparately.check();
+      const feePercent = finance.getByLabel("Service Fee (%)");
+      const feeFixed = finance.getByLabel("Service Fee (fixed)");
+      await feePercent.fill("31");
+      await feeFixed.fill("0");
+      await finance.getByRole("button", { name: "Save changes" }).click();
+      await expect(feePercent).toHaveAttribute("aria-invalid", "true");
+      await expect(finance).toHaveURL(new RegExp(`${editUrl}$`));
+      expect((await repo.getCategory("carpet-cleaning"))?.feeFollowsGlobal).toBe(
+        true,
+      );
+
+      // 3. 改填 6 / 0 保存：读回单独设置 600/0，重进页面选中「单独设置」、
+      //    比例 6、固定额 0.00。
+      await feePercent.fill("6");
+      await finance.getByRole("button", { name: "Save changes" }).click();
+      await expect(finance).toHaveURL(/\/operator\/categories$/);
+      const custom = await repo.getCategory("carpet-cleaning");
+      expect(custom?.feeFollowsGlobal).not.toBe(true);
+      expect(custom?.serviceFeeRate).toEqual({ bps: 600, fixed: 0 });
+      await finance.goto(editUrl);
+      await expect(setSeparately).toBeChecked();
+      await expect(feePercent).toHaveValue("6");
+      await expect(feeFixed).toHaveValue("0.00");
+
+      // 4. 改回「跟随全局」保存：读回跟随全局，重进页面选中「跟随全局」。
+      await followGlobal.check();
+      await expect(finance.locator('input[name="feePercent"]')).toHaveCount(0);
+      await finance.getByRole("button", { name: "Save changes" }).click();
+      await expect(finance).toHaveURL(/\/operator\/categories$/);
+      expect((await repo.getCategory("carpet-cleaning"))?.feeFollowsGlobal).toBe(
+        true,
+      );
+      await finance.goto(editUrl);
+      await expect(followGlobal).toBeChecked();
+    } finally {
+      await financeContext.close();
+      await repo.saveCategory(carpetCleaningPreset);
     }
   });
 
