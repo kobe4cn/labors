@@ -390,6 +390,7 @@ test.afterAll(async () => {
     if (id !== undefined) {
       await repo.reviewCredential(id, {
         status: "rejected",
+        reason: "照片模糊，请重拍证件页",
         reviewedBy: ACCOUNTS.operator.id,
         reviewedAt: new Date(),
       });

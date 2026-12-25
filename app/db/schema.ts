@@ -1750,6 +1750,9 @@ export const workerCredentials = pgTable(
     // （pending / rejected 不带，命令层已保证）。
     status: text("status").$type<WorkerCredentialStatus>().notNull(),
     expiresAt: timestamp("expires_at", { withTimezone: true, mode: "date" }),
+    // 驳回理由（#2799，UAT R4 G3）：只有 rejected 带（命令层已保证），
+    // 旧数据不回填。不加 CHECK：命令层校验与身份核验驳回同一套。
+    rejectReason: text("reject_reason"),
     reviewedBy: text("reviewed_by"),
     reviewedAt: timestamp("reviewed_at", { withTimezone: true, mode: "date" }),
     submittedAt: at("submitted_at"),

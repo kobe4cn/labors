@@ -10,9 +10,12 @@ import type {
   PhotoStore,
   Repository,
   WorkerCredential,
+  WorkerCredentialReview,
 } from "./ports";
 import { DuplicatePendingCredentialError } from "./ports";
 import { putPhoto, type PhotoUpload } from "./marketplace/context";
+import { parseRejectionReason } from "./identity-review";
+import type { TextErrorCode } from "./text-fields";
 
 /** 到期提醒窗口：到期前 30 天（含）起进入提醒期（#14 的 decided 决定）。 */
 export const CREDENTIAL_REMINDER_DAYS = 30;
@@ -212,20 +215,25 @@ export interface CredentialReviewDeps {
   notifier?: Notifier;
 }
 
-/** Operator 的审核决定：通过必须带到期时间，驳回不带。 */
+/** Operator 的审核决定：通过必须带到期时间；驳回必须带理由（UAT R4 G3，#2799），reason 保持 unknown，由本命令校验。 */
 export type CredentialReviewDecision =
   | { status: "verified"; expiresAt: Date }
-  | { status: "rejected" };
+  | { status: "rejected"; reason: unknown };
 
-/** reviewCredential 的结果（与仓库端口同形）：not-found / not-pending 都不改记录。 */
+/** reviewCredential 的结果：not-found / not-pending 都不改记录；理由非法时同样不动记录、不调仓库（#2799）。 */
 export type CredentialReviewResult =
   | { ok: true; credential: WorkerCredential }
-  | { ok: false; reason: "not-found" | "not-pending" };
+  | { ok: false; reason: "not-found" | "not-pending" }
+  | { ok: false; reason: "reason-invalid"; textError: TextErrorCode };
 
 /**
  * Operator 审核 Credential（#494）：只改 pending 记录，条件更新在仓库
  * 里完成。通过时 expiresAt 必须是合法 Date 且晚于当前时间（否则抛错，
- * 属调用方 bug 而不是业务拒绝）。Operator 权限门禁在后续页面票。
+ * 属调用方 bug 而不是业务拒绝）。驳回必须带理由（UAT R4 G3，#2799）：
+ * 与身份核验驳回理由同一套校验（parseRejectionReason——trim 后非空、
+ * 不超 MAX_REJECTION_REASON_LENGTH、无控制字符与不可见字符），非法时
+ * 记录不动、不发通知（先校验完所有输入再写库），合法时按 trim 后的
+ * 原文落库。Operator 权限门禁在后续页面票。
  */
 export async function reviewWorkerCredential(
   deps: CredentialReviewDeps,
@@ -234,30 +242,48 @@ export async function reviewWorkerCredential(
   decision: CredentialReviewDecision,
 ): Promise<CredentialReviewResult> {
   const now = deps.clock.now();
-  const review =
-    decision.status === "verified"
-      ? {
-          status: "verified" as const,
-          expiresAt: decision.expiresAt,
-          reviewedBy: operatorId,
-          reviewedAt: now,
-        }
-      : { status: "rejected" as const, reviewedBy: operatorId, reviewedAt: now };
-  if (review.status === "verified") {
+  if (decision.status === "verified") {
     if (
-      !(review.expiresAt instanceof Date) ||
-      Number.isNaN(review.expiresAt.getTime())
+      !(decision.expiresAt instanceof Date) ||
+      Number.isNaN(decision.expiresAt.getTime())
     ) {
       throw new Error(
         "reviewWorkerCredential: verified credential requires a valid expiresAt",
       );
     }
-    if (review.expiresAt.getTime() <= now.getTime()) {
+    if (decision.expiresAt.getTime() <= now.getTime()) {
       throw new Error(
         "reviewWorkerCredential: verified credential must expire after now",
       );
     }
+    return finishReview(deps, id, {
+      status: "verified",
+      expiresAt: decision.expiresAt,
+      reviewedBy: operatorId,
+      reviewedAt: now,
+    });
   }
+  const parsed = parseRejectionReason(decision.reason);
+  if ("error" in parsed) {
+    return { ok: false, reason: "reason-invalid", textError: parsed.error };
+  }
+  return finishReview(deps, id, {
+    status: "rejected",
+    reason: parsed.text,
+    reviewedBy: operatorId,
+    reviewedAt: now,
+  });
+}
+
+/**
+ * 已通过校验的审核写仓库并通知：not-found / not-pending 记录不动也不
+ * 通知；通知失败只记一条固定文案日志（理由等隐私数据不进日志）。
+ */
+async function finishReview(
+  deps: CredentialReviewDeps,
+  id: string,
+  review: WorkerCredentialReview,
+): Promise<CredentialReviewResult> {
   const result = await deps.repo.reviewCredential(id, review);
   // not-found / not-pending：记录没改，也不发通知。
   if (!result.ok) {

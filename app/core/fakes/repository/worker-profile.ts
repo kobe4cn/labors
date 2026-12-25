@@ -8,6 +8,7 @@ import type {
   WorkerBankAccountForPayout,
   WorkerBankAccountInput,
   WorkerCredential,
+  WorkerCredentialReview,
   WorkerProfile,
   WorkerProfileRepository,
   WorkerTierInput,
@@ -329,9 +330,7 @@ export class InMemoryWorkerProfileStore extends InMemoryOrganizationStore implem
 
   async reviewCredential(
     id: string,
-    review:
-      | { status: "verified"; expiresAt: Date; reviewedBy: string; reviewedAt: Date }
-      | { status: "rejected"; reviewedBy: string; reviewedAt: Date },
+    review: WorkerCredentialReview,
   ): Promise<
     | { ok: true; credential: WorkerCredential }
     | { ok: false; reason: "not-found" | "not-pending" }
@@ -344,10 +343,16 @@ export class InMemoryWorkerProfileStore extends InMemoryOrganizationStore implem
       return { ok: false, reason: "not-pending" };
     }
     // 条件更新同 PG：pending 才改，检查与写入之间没有 await。
+    // 驳回写理由（#2799），通过清掉（与 PG 的「通过写 null」一致）。
     const updated = copyWorkerCredential(found);
     updated.status = review.status;
     updated.expiresAt =
       review.status === "verified" ? new Date(review.expiresAt) : undefined;
+    if (review.status === "rejected") {
+      updated.rejectReason = review.reason;
+    } else {
+      delete updated.rejectReason;
+    }
     updated.reviewedBy = review.reviewedBy;
     updated.reviewedAt = new Date(review.reviewedAt);
     this.workerCredentials[this.workerCredentials.indexOf(found)] = updated;

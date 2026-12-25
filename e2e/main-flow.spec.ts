@@ -17220,6 +17220,7 @@ test.describe.serial("主链路", () => {
       for (const credential of [namedCredential, unnamedCredential]) {
         await repo.reviewCredential(credential.id, {
           status: "rejected",
+          reason: "照片模糊，请重拍证件页",
           reviewedBy: "operator-2",
           reviewedAt: new Date(),
         });
