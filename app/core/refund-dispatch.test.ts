@@ -1022,8 +1022,8 @@ describe("refundDispatchRule 封顶到 PaymentIntent 可退余额（决定 1B，
     clock.advance(3_600_000);
     await marketplace.advanceToNow();
 
-    // 第一条全额退 8000；第二条的可退余额是 10500 - 8000 = 2530（本轮刚
-    // 退出去的 8000 也要算进去），只退 2530。多退的话网关会按超额拒绝
+    // 第一条全额退 8000；第二条的可退余额是 10500 - 8000 = 2500（本轮刚
+    // 退出去的 8000 也要算进去），只退 2500。多退的话网关会按超额拒绝
     expect(
       refundCalls.mock.calls.map(([input]) => [input.idempotencyKey, input.amount]),
     ).toEqual([
@@ -1050,7 +1050,7 @@ describe("refundDispatchRule 封顶到 PaymentIntent 可退余额（决定 1B，
         createdAt: expect.any(Date),
       },
     ]);
-    // 只有被封顶的第二条有差额记录：8000 - 2530 = 5500
+    // 只有被封顶的第二条有差额记录：8000 - 2500 = 5500
     expect(shortfallRecord).toHaveBeenCalledTimes(1);
     expect(shortfallRecord).toHaveBeenCalledWith({
       ledgerEntryId: second.id,
@@ -1568,7 +1568,7 @@ describe("refundDispatchRule 封顶到 PaymentIntent 可退余额（决定 1B，
 
     // 下一轮第一条用同一个幂等键重放，金额必须还是 8000：金额变了，网关
     // 会按「同一幂等键换了别的退款」拒绝、打 refund dispatch failed。
-    // 重放的记录补落之后，第二条按剩下的 2530 封顶
+    // 重放的记录补落之后，第二条按剩下的 2500 封顶
     expect(
       refundCalls.mock.calls.map(([input]) => [input.idempotencyKey, input.amount]),
     ).toEqual([
@@ -4406,7 +4406,7 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
     const { clock, repo, payments, marketplace } = await setup();
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const { job, intentId } = await publishPaid(marketplace, payments, "r1");
-    // 已收 10500：第一条退 8000 并落记录；第二条按剩余 2530 封顶，网关
+    // 已收 10500：第一条退 8000 并落记录；第二条按剩余 2500 封顶，网关
     // 退成功但落记录失败
     const first = await appendRefundEntry(repo, job.id, "r1", 8_000);
     const second = await appendRefundEntry(repo, job.id, "r1", 8_000);
@@ -4431,7 +4431,7 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
     expect(await repo.listGatewayRefundEntryIds()).toEqual(new Set([first.id]));
 
     // 第二轮：第二条重放时网关答「已全额退款」。网关已退 10500 = 账上
-    // 已退 8000 + 这次要退的 2530，核对一致
+    // 已退 8000 + 这次要退的 2500，核对一致
     payments.failNextRefund(new RefundAlreadyCompletedError());
     clock.advance(3_600_000);
     await marketplace.advanceToNow();
