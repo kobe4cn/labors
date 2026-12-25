@@ -126,13 +126,28 @@ async function loginAndSaveState(
   }
 }
 
-/** 整页截图存 test-results，断言宽是机型视口宽（横向不溢出，验收标准 3）。 */
+/** 整页截图存 test-results，断言宽是机型视口宽（横向不溢出，验收标准 3），
+    且明细表在自己的滚动容器里也不横向溢出——整页宽等于视口时，表格仍可能
+    在 DataTable 的 overflow-auto 容器内被裁（浏览器验收：iPhone 15 en
+    撤销后 scrollWidth 331 > clientWidth 325）。 */
 async function takeShot(
   testInfo: TestInfo,
   name: string,
   page: Page,
   viewport: Viewport,
 ): Promise<void> {
+  const overflow = await reliabilitySection(page)
+    .locator("table")
+    .evaluate((table) => {
+      const container = table.parentElement!;
+      return {
+        scrollWidth: container.scrollWidth,
+        clientWidth: container.clientWidth,
+      };
+    });
+  expect(overflow.scrollWidth, `${name} 明细表横向溢出`).toBeLessThanOrEqual(
+    overflow.clientWidth,
+  );
   const file = testInfo.outputPath(name);
   await fullPageScreenshot(page, file);
   const size = await pngSize(file);

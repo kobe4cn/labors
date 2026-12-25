@@ -98,9 +98,11 @@ export function WorkerReliabilitySection({
     {
       key: "day",
       header: t(lang, "operator.workers.detail.reliability.column.day"),
-      render: ({ row }) => (
-        <span className="whitespace-nowrap tabular-nums">{row.day}</span>
-      ),
+      // 日期不加 whitespace-nowrap：iPhone 15（393）en 撤销后那行
+      //「Overturned, 40 points refunded」把分值列撑到最小宽，日期再不许
+      // 折行，表就比 DataTable 的滚动容器宽 5～6px，右侧被裁（浏览器
+      // 验收）。放得下时自动排在一行，放不下才在空格处折。
+      render: ({ row }) => <span className="tabular-nums">{row.day}</span>,
     },
     {
       key: "points",
