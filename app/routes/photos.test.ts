@@ -1069,6 +1069,27 @@ describe("/photos/:ref loader：Credential 证件照片", () => {
     },
   );
 
+  it("证件照片这一路的查库次数：返修照片按 ref 只多查 1 次，不扫全表（#2924）", async () => {
+    stubS3Env();
+    const warrantyCounting = countingProxy(
+      new InMemoryWarrantyClaimStore(state.repo!),
+    );
+    state.warrantyClaimStore = warrantyCounting.proxy;
+    routes = await loadRoutes();
+    const { ref } = await seedCredentialPhoto();
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "operator-general",
+    );
+
+    warrantyCounting.reset();
+    expect((await routes.loader(loadPhoto(ref, cookie))).status).toBe(200);
+    expect(warrantyCounting.calls).toEqual({
+      findDisputeByPhotoRef: 1,
+      findClaimByRepairPhotoRef: 1,
+    });
+  });
+
   it.each(OPERATOR_TIERS)(
     "$viewerLabel 用 .data 请求读证件照片：同样 200、原字节（门禁不能只挡页面）",
     async ({ userId }) => {
