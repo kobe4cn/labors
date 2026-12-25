@@ -40,6 +40,10 @@ _Avoid_: 公司号、Company number、Business ID
 在某个 Organization 里有 Organization Role 的 User，代表该 Organization 行事，如在 Requesting 类型的 Organization 里发布和管理 Job；加入带 Requesting 类型的 Organization 即获得 Requester 这一 Platform Role，加入其他类型不获得任何 Platform Role。Member 中的管理员可以加入和移除 Member；在 Requesting 类型的 Organization 里，管理员还决定哪些 Member 能用 Organization 的付款方式、每人单张 Job 最多能花多少。
 _Avoid_: Staff、Employee、Sub-account
 
+**Integration**:
+某个 Organization 的外部系统通过对外 API 接入平台的身份，由该 Organization 的管理员创建和撤销，像 Member 一样被分配 Organization Role，以自己的名义调用，不代表任何一个 Member。
+_Avoid_: API Client、Client、App、Service Account、Credential（指接入凭证时）
+
 **Worker**:
 在平台上抢单并亲自完成 Job 的个人。抢单前须通过身份核验和工作权利核验。
 _Avoid_: Labor、工人、师傅、Provider、Contractor
@@ -53,7 +57,7 @@ Operator 在平台范围内的职责，是代码定义的一组 Permission，一
 _Avoid_: Operator Role、Operator 权限（作为档位名时）、Admin level
 
 **Permission**:
-平台检查「某个 User 在某个范围内能不能做某件事」的最小单位，如「确认资金类裁决」「核销欠款」；范围是平台或某个 Organization。User 通过 Operator Duty（平台范围）或 Organization Role（Organization 范围）获得 Permission，不单独授予。
+平台检查「某个 User 或 Integration 在某个范围内能不能做某件事」的最小单位，如「确认资金类裁决」「核销欠款」；范围是平台或某个 Organization。User 通过 Operator Duty（平台范围）或 Organization Role（Organization 范围）获得 Permission，Integration 只通过 Organization Role 获得，都不单独授予。
 _Avoid_: Right、Privilege、Scope（指权限本身时）、Role（指单个权限时）
 
 **四眼原则**:
