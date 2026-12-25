@@ -34,7 +34,7 @@ import {
   seedIdentityRecord,
   type SeedWorkRights,
 } from "./identity-fixtures";
-import { EQUIPMENT_IDS } from "../core/equipment";
+import { EQUIPMENT_IDS, type EquipmentId } from "../core/equipment";
 import {
   createOrganizations,
   type Organizations,
@@ -502,6 +502,9 @@ export async function seedOpenJob(
       dropoffLat?: number;
       dropoffLng?: number;
     };
+    /** Job 要求的 Equipment（#2808）：给了才写键，供「只缺 Equipment
+     * 的直链说明卡」用例造数。 */
+    requiredEquipment?: EquipmentId[];
   } = {},
 ): Promise<Job> {
   // #479 起同一 Worker 抢多张单会被 Time Window 重叠拦截：同一用例里
@@ -551,6 +554,9 @@ export async function seedOpenJob(
     ...(options.coords?.dropoffLng === undefined
       ? {}
       : { dropoffLng: options.coords.dropoffLng }),
+    ...(options.requiredEquipment === undefined
+      ? {}
+      : { requiredEquipment: [...options.requiredEquipment] }),
   });
 }
 

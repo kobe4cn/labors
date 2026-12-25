@@ -105,7 +105,7 @@ Acceptance 通过或 Dispute 结案后 Requester 与 Worker 互相给出的评�
 _Avoid_: Review、评价分
 
 **Equipment**:
-Worker 拥有、可用于完成 Job 的交通工具或器材，如轿车、Ute、厢式货车、Trailer。Job 可以要求其中零到多项，Worker 拥有全部要求的 Equipment 才能看到该 Job。
+Worker 拥有、可用于完成 Job 的交通工具或器材，如轿车、Ute、厢式货车、Trailer。Job 可以要求其中零到多项，Worker 拥有全部要求的 Equipment 才能看到该 Job；直链打开时只提示缺哪些 Equipment，不显示 Job 内容（#2808）。
 _Avoid_: Vehicle（作为统称时）、Asset、Tool
 
 **Service Area**:
