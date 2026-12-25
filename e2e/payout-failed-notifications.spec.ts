@@ -26,6 +26,7 @@ import {
   publishE2eJob,
   submitEvidence,
 } from "./support/flow";
+import { pngSize } from "./support/job-map";
 import { login } from "./support/login";
 import { clickNav, forbidDirectNavigation } from "./support/navigation";
 import { fullPageScreenshot } from "./support/screenshot";
@@ -283,7 +284,9 @@ test("财务逐行登记转账失败 → Worker 通知恰好多一条、点击�
     .getByLabel("Failure reason", { exact: true })
     .fill("Account name does not match");
   const failedPost = recordPost(operator, batchPath);
-  await row.getByRole("button", { name: "Transfer failed", exact: true }).click();
+  await row
+    .getByRole("button", { name: "Transfer failed", exact: true })
+    .click();
   expect((await failedPost).status()).toBe(200);
   await expect(row.getByRole("cell").nth(7)).toHaveText("Failed");
 
@@ -347,9 +350,13 @@ test("两机型截图 Worker 通知列表（2 张）", async ({ browser }) => {
       const notice = page.getByRole("button", { name: EN_TEXT });
       await expect(notice).toHaveCount(1);
       await expect(notice).toBeVisible();
-      await fullPageScreenshot(
-        page,
-        `test-results/payout-2920-worker-notifications-${device.key}.png`,
+      const file = `test-results/payout-2920-worker-notifications-${device.key}.png`;
+      await fullPageScreenshot(page, file);
+      // 出图尺寸按 DPR 换算：宽等于视口宽 × DPR，整页截图高不小于视口高 × DPR。
+      const size = await pngSize(file);
+      expect(size.width).toBe(Math.round(device.viewport.width * device.dpr));
+      expect(size.height).toBeGreaterThanOrEqual(
+        Math.round(device.viewport.height * device.dpr),
       );
     } finally {
       await context.close();
