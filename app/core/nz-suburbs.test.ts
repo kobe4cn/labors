@@ -6,6 +6,7 @@ import {
   listCities,
   listSuburbsForCity,
   lookupSuburb,
+  resolveRegion,
   resolveSuburb,
 } from "./nz-suburbs";
 import {
@@ -278,6 +279,63 @@ describe("resolveSuburb × 恶意输入用例集（city 参数）", () => {
 
   it.each(nonStrings)("$label：一律返回 undefined，不抛错", ({ value }) => {
     expect(resolveSuburb("Ōtāhuhu", value)).toBeUndefined();
+  });
+});
+
+// #2854：地址补全偏好大区——从 suburb + city 推大区名，给 AddressFinder
+// 的 region_code 用（映射在 app/address/region-code.ts）。三条匹配路径
+// 都要推得出；一条 suburb 跨多个大区时宁可不用。
+describe("resolveRegion 推大区名（#2854）", () => {
+  it("Hamilton Central + Hamilton → Waikato（byCity 路径，Hamilton City 的地方政府映射）", () => {
+    expect(resolveRegion("Hamilton Central", "Hamilton")).toBe("Waikato");
+  });
+
+  it("Auckland 的 suburb → Auckland", () => {
+    expect(resolveRegion("Ōtāhuhu", "Auckland")).toBe("Auckland");
+  });
+
+  it("靠全国唯一 suburb 名匹配的条目也推得出：Petone + Wellington → Wellington", () => {
+    // Petone 的 city 是 Lower Hutt；Wellington 是它所在大区里的城镇名。
+    expect(resolveRegion("Petone", "Wellington")).toBe("Wellington");
+  });
+
+  it("靠地方政府名匹配的条目也推得出：Mount Maunganui + Tauranga → Bay of Plenty", () => {
+    expect(resolveRegion("Mount Maunganui", "Tauranga")).toBe(
+      "Bay of Plenty",
+    );
+  });
+
+  it("一条 suburb 跨多个大区：返回 undefined（Te Uri 分属 Hawke's Bay 与 Manawatū-Whanganui）", () => {
+    expect(resolveRegion("Te Uri", "Dannevirke")).toBeUndefined();
+  });
+
+  it("查不到的 suburb：返回 undefined", () => {
+    expect(resolveRegion("Atlantis", "Auckland")).toBeUndefined();
+  });
+
+  it("空串：返回 undefined", () => {
+    expect(resolveRegion("", "Auckland")).toBeUndefined();
+    expect(resolveRegion("Ōtāhuhu", "")).toBeUndefined();
+  });
+});
+
+describe("resolveRegion × 恶意输入用例集（suburb 参数）", () => {
+  it.each(allMaliciousStrings)("$label：一律返回 undefined", ({ value }) => {
+    expect(resolveRegion(value, "Auckland")).toBeUndefined();
+  });
+
+  it.each(nonStrings)("$label：一律返回 undefined，不抛错", ({ value }) => {
+    expect(resolveRegion(value, "Auckland")).toBeUndefined();
+  });
+});
+
+describe("resolveRegion × 恶意输入用例集（city 参数）", () => {
+  it.each(allMaliciousStrings)("$label：一律返回 undefined", ({ value }) => {
+    expect(resolveRegion("Ōtāhuhu", value)).toBeUndefined();
+  });
+
+  it.each(nonStrings)("$label：一律返回 undefined，不抛错", ({ value }) => {
+    expect(resolveRegion("Ōtāhuhu", value)).toBeUndefined();
   });
 });
 

@@ -84,6 +84,20 @@ const en = {
   // 日），服务端按语言格式化；不带签证号码、证件信息（#27 的红线）。
   "notifications.event.workRightsExpired":
     "Your work rights expired on {date}. Please resubmit your visa details to keep grabbing jobs.",
+  // Warranty Claim 流程的四个事件（#2850，#2823 拆 1/3）：文案只插
+  // Job 标题，Claim 描述原文、姓名、金额一概不出现（#27 的红线）。
+  // responded 按 accepted 分两条（refused 的那条让 Requester 知道
+  // Claim 已转 Operator 处理）。
+  "notifications.event.warrantyClaimRaised":
+    'A warranty claim has been raised for job "{title}". Please review it.',
+  "notifications.event.warrantyClaimAccepted":
+    'The Worker accepted the warranty claim for job "{title}".',
+  "notifications.event.warrantyClaimRefused":
+    'The Worker refused the warranty claim for job "{title}"; an Operator will decide.',
+  "notifications.event.warrantyRepairSubmitted":
+    'The repair for job "{title}" has been submitted. Please review it.',
+  "notifications.event.warrantyClaimClosed":
+    'The repair for job "{title}" is confirmed done and the warranty claim is closed.',
   "notifications.unread": "Unread: {count}",
   "notifications.bell.labelWithCount": "Notifications ({count} unread)",
   "notifications.empty.title": "No notifications",

@@ -237,6 +237,56 @@ describe("notificationHref：Requester 的跳转表", () => {
     const event: NotificationEvent = { kind: "workerUnbanned" };
     expect(notificationHref("requester", event)).toBeNull();
   });
+
+  it("warrantyClaimResponded → /requester/jobs/:jobId（#2850）", () => {
+    const event: NotificationEvent = {
+      kind: "warrantyClaimResponded",
+      jobId: "j-50",
+      claimId: "claim-50",
+      accepted: true,
+    };
+    expect(notificationHref("requester", event)).toBe("/requester/jobs/j-50");
+  });
+
+  it("warrantyClaimResponded accepted=false 跳同一个 Job 详情，只影响文案（#2850）", () => {
+    const event: NotificationEvent = {
+      kind: "warrantyClaimResponded",
+      jobId: "j-50",
+      claimId: "claim-50",
+      accepted: false,
+    };
+    expect(notificationHref("requester", event)).toBe("/requester/jobs/j-50");
+  });
+
+  it("warrantyRepairSubmitted → /requester/jobs/:jobId（#2850）", () => {
+    const event: NotificationEvent = {
+      kind: "warrantyRepairSubmitted",
+      jobId: "j-51",
+      claimId: "claim-51",
+    };
+    expect(notificationHref("requester", event)).toBe("/requester/jobs/j-51");
+  });
+
+  it("warrantyClaimRaised：Requester → null（返修申请只发给原 Worker，#2850）", () => {
+    const event: NotificationEvent = {
+      kind: "warrantyClaimRaised",
+      jobId: "j-52",
+      assignmentId: "a-52",
+      claimId: "claim-52",
+    };
+    expect(notificationHref("requester", event)).toBeNull();
+  });
+
+  it("warrantyClaimClosed：Requester → null（返修完成只发给做返修的 Worker，#2850）", () => {
+    const event: NotificationEvent = {
+      kind: "warrantyClaimClosed",
+      jobId: "j-53",
+      assignmentId: "a-53",
+      claimId: "claim-53",
+      assignedRepair: true,
+    };
+    expect(notificationHref("requester", event)).toBeNull();
+  });
 });
 
 describe("notificationHref：Worker 的跳转表", () => {
@@ -446,6 +496,63 @@ describe("notificationHref：Worker 的跳转表", () => {
   it("workerUnbanned → /worker/me（#2011）", () => {
     const event: NotificationEvent = { kind: "workerUnbanned" };
     expect(notificationHref("worker", event)).toBe("/worker/me");
+  });
+
+  it("warrantyClaimRaised → /worker/assignments/:assignmentId（#2850）", () => {
+    const event: NotificationEvent = {
+      kind: "warrantyClaimRaised",
+      jobId: "j-54",
+      assignmentId: "a-54",
+      claimId: "claim-54",
+    };
+    expect(notificationHref("worker", event)).toBe(
+      "/worker/assignments/a-54",
+    );
+  });
+
+  it("warrantyClaimClosed assignedRepair=false → /worker/assignments/:assignmentId（原 Worker 继续，#2850）", () => {
+    const event: NotificationEvent = {
+      kind: "warrantyClaimClosed",
+      jobId: "j-55",
+      assignmentId: "a-55",
+      claimId: "claim-55",
+      assignedRepair: false,
+    };
+    expect(notificationHref("worker", event)).toBe(
+      "/worker/assignments/a-55",
+    );
+  });
+
+  it("warrantyClaimClosed assignedRepair=true → /worker/warranty-repairs/:claimId（另派返修，#2850）", () => {
+    const event: NotificationEvent = {
+      kind: "warrantyClaimClosed",
+      jobId: "j-56",
+      assignmentId: "a-56",
+      claimId: "claim-56",
+      assignedRepair: true,
+    };
+    expect(notificationHref("worker", event)).toBe(
+      "/worker/warranty-repairs/claim-56",
+    );
+  });
+
+  it("warrantyClaimResponded：Worker → null（响应结果只发给 Requester，#2850）", () => {
+    const event: NotificationEvent = {
+      kind: "warrantyClaimResponded",
+      jobId: "j-57",
+      claimId: "claim-57",
+      accepted: true,
+    };
+    expect(notificationHref("worker", event)).toBeNull();
+  });
+
+  it("warrantyRepairSubmitted：Worker → null（返修提交只发给 Requester，#2850）", () => {
+    const event: NotificationEvent = {
+      kind: "warrantyRepairSubmitted",
+      jobId: "j-58",
+      claimId: "claim-58",
+    };
+    expect(notificationHref("worker", event)).toBeNull();
   });
 });
 
@@ -732,5 +839,60 @@ describe("notificationTextKey：每种 kind 一个文案键", () => {
     expect(notificationTextKey({ kind: "workerUnbanned" })).toBe(
       "notifications.event.workerUnbanned",
     );
+  });
+
+  it("warrantyClaimRaised（#2850）", () => {
+    expect(
+      notificationTextKey({
+        kind: "warrantyClaimRaised",
+        jobId: "j",
+        assignmentId: "a",
+        claimId: "claim",
+      }),
+    ).toBe("notifications.event.warrantyClaimRaised");
+  });
+
+  it("warrantyClaimResponded accepted=true → warrantyClaimAccepted（#2850）", () => {
+    expect(
+      notificationTextKey({
+        kind: "warrantyClaimResponded",
+        jobId: "j",
+        claimId: "claim",
+        accepted: true,
+      }),
+    ).toBe("notifications.event.warrantyClaimAccepted");
+  });
+
+  it("warrantyClaimResponded accepted=false → warrantyClaimRefused（#2850）", () => {
+    expect(
+      notificationTextKey({
+        kind: "warrantyClaimResponded",
+        jobId: "j",
+        claimId: "claim",
+        accepted: false,
+      }),
+    ).toBe("notifications.event.warrantyClaimRefused");
+  });
+
+  it("warrantyRepairSubmitted（#2850）", () => {
+    expect(
+      notificationTextKey({
+        kind: "warrantyRepairSubmitted",
+        jobId: "j",
+        claimId: "claim",
+      }),
+    ).toBe("notifications.event.warrantyRepairSubmitted");
+  });
+
+  it("warrantyClaimClosed（#2850）", () => {
+    expect(
+      notificationTextKey({
+        kind: "warrantyClaimClosed",
+        jobId: "j",
+        assignmentId: "a",
+        claimId: "claim",
+        assignedRepair: false,
+      }),
+    ).toBe("notifications.event.warrantyClaimClosed");
   });
 });

@@ -73,6 +73,16 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   // （#27 的红线）。
   "notifications.event.workRightsExpired":
     "你的工作权利已于 {date} 到期，请重新提交签证信息后再抢单。",
+  // Warranty Claim 流程的四个事件（#2850，#2823 拆 1/3）。术语照
+  // GLOSSARY：返修专指 Warranty Claim，与质保区块、运营后台一致译
+  // 「返修申请」；Worker 照译名表写「工人」。文案只插 Job 标题，
+  // Claim 描述原文、姓名、金额一概不出现（#27 的红线）；responded 按
+  // accepted 分两条（拒绝的那条让发单方知道 Claim 已转运营处理）。
+  "notifications.event.warrantyClaimRaised": "工单「{title}」有一张返修申请待你处理。",
+  "notifications.event.warrantyClaimAccepted": "工人已接受工单「{title}」的返修申请。",
+  "notifications.event.warrantyClaimRefused": "工人已拒绝工单「{title}」的返修申请，将由运营处理。",
+  "notifications.event.warrantyRepairSubmitted": "工单「{title}」的返修已提交，请确认。",
+  "notifications.event.warrantyClaimClosed": "工单「{title}」的返修已确认完成，返修申请已关闭。",
   "notifications.unread": "未读：{count}",
   "notifications.bell.labelWithCount": "通知（{count} 条未读）",
   "notifications.empty.title": "暂无通知",
