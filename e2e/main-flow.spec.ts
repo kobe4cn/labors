@@ -5096,6 +5096,127 @@ test.describe.serial("主链路", () => {
     await expect(row.getByText("Withdrawn", { exact: true })).toHaveCount(0);
   });
 
+  // Check-in 后取消（#2810，UAT R4 G6，票面 Browser check）：确认框正文
+  // 按「这次实际要付的 Call-out Fee 是否大于 0」选，不再按「是否已签到」。
+  // 窗口内带定位签到 → 写会付 Call-out Fee，Call-out Fee / 退回余额 /
+  // Service Fee 不退三行；签到不带定位 → 写不付 Call-out Fee 的原因，只有
+  // 退回全额与 Service Fee 不退两行，确认取消后取消金额卡与确认框一致。
+  // 未签到的文案由上面的 Grab 后取消用例覆盖。现建 Worker 抢单（理由同上）。
+  test("Check-in 后取消：确认框按实际 Call-out Fee 选文案，金额与取消后金额卡一致（#2810）", async () => {
+    const page = requesterPage!;
+
+    // 1. 窗口内带定位签到：会付 Call-out Fee，三行金额。
+    const locatedJob = await publishE2eJobWithOpenWindow(
+      "requester-1",
+      "E2E cancel after located check-in",
+    );
+    const locatedWorker = await repo.createUser({
+      phone: "+642100028100",
+      role: "worker",
+    });
+    const locatedAssignment = await grab(locatedWorker.id, locatedJob.id);
+    // Call-out Fee 只给签到时刻落在 Time Window 内的签到：等真实墙钟越过
+    // start 再签到（同免责退出用例），不靠固定延时。
+    await expect
+      .poll(() => Date.now())
+      .toBeGreaterThan(locatedJob.timeWindow.start.getTime());
+    await checkIn(locatedWorker.id, locatedAssignment.id, {
+      lat: -36.9151,
+      lng: 174.8549,
+      accuracyM: 25,
+      capturedAt: new Date(),
+    });
+    await page.goto(`/requester/jobs/${locatedJob.id}`);
+    await page.getByRole("button", { name: "Cancel job" }).click();
+    const locatedDialog = page.getByRole("dialog");
+    await expect(locatedDialog).toBeVisible();
+    await expect(
+      locatedDialog.getByText(
+        "The worker has checked in within the Time Window with location. Cancelling will pay the Call-out Fee for the visit to the worker and refund the rest; the Service Fee is not refunded:",
+      ),
+    ).toBeVisible();
+    await expect(
+      locatedDialog
+        .getByText("Call-out Fee (paid to worker)", { exact: true })
+        .locator(".."),
+    ).toContainText("NZ$40.00");
+    await expect(
+      locatedDialog.getByText("Job price refunded", { exact: true }).locator(".."),
+    ).toContainText("NZ$80.00");
+    await expect(
+      locatedDialog
+        .getByText("Service Fee (not refunded)", { exact: true })
+        .locator(".."),
+    ).toContainText("NZ$6.30");
+    // 只看不取消：关掉确认框，单子仍是 Worker assigned。
+    await locatedDialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(locatedDialog).toBeHidden();
+
+    // 2. 签到不带定位：不付 Call-out Fee，写明原因，退回全额。
+    const unlocatedJob = await publishE2eJobWithOpenWindow(
+      "requester-1",
+      "E2E cancel after unlocated check-in",
+    );
+    const unlocatedWorker = await repo.createUser({
+      phone: "+642100028101",
+      role: "worker",
+    });
+    const unlocatedAssignment = await grab(unlocatedWorker.id, unlocatedJob.id);
+    await expect
+      .poll(() => Date.now())
+      .toBeGreaterThan(unlocatedJob.timeWindow.start.getTime());
+    await checkIn(unlocatedWorker.id, unlocatedAssignment.id);
+    await page.goto(`/requester/jobs/${unlocatedJob.id}`);
+    await page.getByRole("button", { name: "Cancel job" }).click();
+    const unlocatedDialog = page.getByRole("dialog");
+    await expect(unlocatedDialog).toBeVisible();
+    await expect(
+      unlocatedDialog.getByText(
+        "The worker has checked in, but not within the Time Window with location, so no Call-out Fee applies. Cancelling will refund the job price held for this job; the Service Fee is not refunded:",
+      ),
+    ).toBeVisible();
+    await expect(unlocatedDialog).not.toContainText("Call-out Fee (paid to worker)");
+    await expect(
+      unlocatedDialog.getByText("Job price refunded", { exact: true }).locator(".."),
+    ).toContainText("NZ$120.00");
+    await expect(
+      unlocatedDialog
+        .getByText("Service Fee (not refunded)", { exact: true })
+        .locator(".."),
+    ).toContainText("NZ$6.30");
+
+    // 3. 确认取消：取消金额卡与确认框一致——退回 NZ$120.00、Service Fee
+    //    NZ$6.30 不退，没有 Call-out Fee 行。
+    await unlocatedDialog.getByRole("button", { name: "Cancel job" }).click();
+    const cancelAmountsCard = page
+      .getByText("Amounts after cancelling", { exact: true })
+      .locator("..");
+    await expect(cancelAmountsCard).toBeVisible();
+    await expectJobStatus(page, unlocatedJob.id, "Cancelled");
+    await expect(cancelAmountsCard).toContainText("Job price refund processing");
+    await expect(cancelAmountsCard).toContainText("NZ$120.00");
+    await expect(cancelAmountsCard).toContainText("Service Fee (not refunded)");
+    await expect(cancelAmountsCard).toContainText("NZ$6.30");
+    await expect(cancelAmountsCard).not.toContainText("Call-out Fee");
+
+    // 收尾：带定位那单也取消掉，不把在岗单留给后面的用例。先抹掉签到定位
+    // 再取消：真付 Call-out Fee 会给现建 Worker 留一笔应付，后面 Payout
+    // 页的「缺银行账户」名单按行数断言（#374）。三行金额上面已经核对过。
+    const stripped = await pool.query(
+      "update assignments set check_in_lat = null, check_in_lng = null, check_in_accuracy_m = null, check_in_located_at = null where id = $1",
+      [locatedAssignment.id],
+    );
+    expect(stripped.rowCount).toBe(1);
+    await page.goto(`/requester/jobs/${locatedJob.id}`);
+    await page.getByRole("button", { name: "Cancel job" }).click();
+    await page.getByRole("dialog").getByRole("button", { name: "Cancel job" }).click();
+    const locatedCard = page
+      .getByText("Amounts after cancelling", { exact: true })
+      .locator("..");
+    await expect(locatedCard).toContainText("NZ$120.00");
+    await expect(locatedCard).not.toContainText("Call-out Fee");
+  });
+
   // No-show 后取消（#2602，票面 Browser check；ADR 0022）：Worker 被判
   // No-show（Assignment 转 withdrawn、写 noShowAt，Job 仍 grabbed）后，
   // 详情页照旧有「Cancel job」；确认框换成全额退款文案，Job 价格与

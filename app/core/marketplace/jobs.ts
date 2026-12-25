@@ -1,6 +1,6 @@
 // Job 发布、查询、Grab 前改价与取消的命令（#466 从 marketplace.ts 拆出）。
 
-import { callOutSettlementEntries } from "../call-out-settlement";
+import { callOutSettlementEntries, postGrabCancelSplit } from "../call-out-settlement";
 import { serviceFeeFor, snapshotOf } from "../category";
 import { validCredentialTypeIdsFor } from "../credential";
 import { normalizeDeliveryFields, type DeliveryFields } from "../delivery-job";
@@ -43,7 +43,6 @@ import type {
   WorkerProfile,
 } from "../ports";
 import {
-  callOutFeeFor,
   hasPendingVariation,
   isVariationExpired,
   respondToLatestVariation,
@@ -1755,10 +1754,7 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
           job.id,
           await repo.listLedgerEntries(),
         );
-        const callOutFee =
-          active.status === "checkedIn"
-            ? Math.min(callOutFeeFor(job, active), securedNet)
-            : 0;
+        const { callOutFee } = postGrabCancelSplit(job, active, securedNet);
         const entries = callOutSettlementEntries(
           job,
           active,
