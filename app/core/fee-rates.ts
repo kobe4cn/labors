@@ -62,6 +62,55 @@ export function effectiveFeeRates(
   };
 }
 
+/** 展示用的排期行（#2934 财务费率页）：排期本体 + 是否已被替代。 */
+export type FeeRateScheduleRow = FeeRateSchedule & { superseded: boolean };
+
+/** 按「是否已到生效时刻」分好组的排期（#2934 财务费率页展示）。 */
+export type FeeRateScheduleGroups = {
+  /** effectiveFrom 晚于 at 的排期，保持传入顺序（effectiveFrom、createdAt 升序）。 */
+  pending: FeeRateScheduleRow[];
+  /** effectiveFrom ≤ at 的排期（当前生效的与历史的），同样保持传入顺序。 */
+  history: FeeRateScheduleRow[];
+};
+
+/**
+ * 排期按生效时刻分组（#2934 财务费率页只读展示）：effectiveFrom > at 的
+ * 进待生效，其余（含当前生效）进历史。排期只追加：同一生效时刻后录入的
+ * 一条生效（effectiveFeeRates 同刻取 createdAt 最晚），前一条由这里从数据
+ * 推出 superseded（存在另一条同刻、createdAt 更晚的排期），待生效与历史
+ * 用同一口径——同刻追加当前值撤销一条未生效排期（ADR 0033）时，原排期
+ * 也要标出。返回副本，改结果不动排期。
+ */
+export function groupFeeRateSchedules(
+  schedules: readonly FeeRateSchedule[],
+  at: Date,
+): FeeRateScheduleGroups {
+  const superseded = (schedule: FeeRateSchedule): boolean =>
+    schedules.some(
+      (other) =>
+        other !== schedule &&
+        other.effectiveFrom.getTime() === schedule.effectiveFrom.getTime() &&
+        other.createdAt.getTime() > schedule.createdAt.getTime(),
+    );
+  const row = (schedule: FeeRateSchedule): FeeRateScheduleRow => ({
+    ...schedule,
+    rates: {
+      serviceFee: { ...schedule.rates.serviceFee },
+      paymentFee: { ...schedule.rates.paymentFee },
+    },
+    superseded: superseded(schedule),
+  });
+  const groups: FeeRateScheduleGroups = { pending: [], history: [] };
+  for (const schedule of schedules) {
+    const target =
+      schedule.effectiveFrom.getTime() > at.getTime()
+        ? groups.pending
+        : groups.history;
+    target.push(row(schedule));
+  }
+  return groups;
+}
+
 /** validateFeeRateSchedule 覆盖的字段。 */
 export type FeeRateScheduleField =
   | "effectiveFrom"

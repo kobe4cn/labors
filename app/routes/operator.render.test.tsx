@@ -47,6 +47,11 @@ function renderLayout(data: LayoutData, initialEntry: string): string {
           Component: () => null,
         },
         {
+          id: "routes/operator.fee-rates",
+          path: "fee-rates",
+          Component: () => null,
+        },
+        {
           id: "routes/operator.credentials",
           path: "credentials",
           Component: () => null,
@@ -141,6 +146,10 @@ describe("/operator 外壳渲染（en）", () => {
     );
 
     expect(html).not.toContain("Payouts &amp; reconciliation");
+    // 费率入口（#2934）只对 finance 显示：先确认导航确实渲染出了链接，
+    // 再断言 fee-rates 不在其中（否定断言不能空过）。
+    expect(navLinks(html).length).toBeGreaterThan(0);
+    expect(navLink(html, "/operator/fee-rates")).toBeUndefined();
     expect(html).toContain("General");
     // 页头名字元素显示 loader 下发的 operatorName（#1536 3/3）。
     expect(headerNameSpan(html)).toBe("operator-2");
@@ -170,6 +179,17 @@ describe("/operator 外壳渲染（en）", () => {
     // 文字里的 & 在静态 markup 里转义成 &amp;。
     expect(html).toContain("Payouts &amp; reconciliation");
     expect(html).toContain('href="/operator/payouts"');
+    // 费率入口（#2934）：finance 有「Fee rates」链接，且排在「对账」之后。
+    const links = navLinks(html);
+    const reconciliationIndex = links.findIndex(
+      (link) => link.href === "/operator/reconciliation",
+    );
+    const feeRatesIndex = links.findIndex(
+      (link) => link.href === "/operator/fee-rates",
+    );
+    expect(reconciliationIndex).toBeGreaterThan(-1);
+    expect(navLink(html, "/operator/fee-rates")?.name).toBe("Fee rates");
+    expect(feeRatesIndex).toBeGreaterThan(reconciliationIndex);
     // 资质审核入口两档 Operator 都显示（#760）。
     expect(html).toContain("Credential review");
     expect(html).toContain('href="/operator/credentials"');
@@ -189,6 +209,17 @@ describe("/operator 外壳渲染：导航高亮（#375）", () => {
     );
 
     expect(html).toMatch(currentLink("/operator/payouts"));
+    expect(html).not.toMatch(currentLink("/operator/categories"));
+  });
+
+  // /operator/fee-rates 有自己的高亮分支（#2934），不落进 config 兜底。
+  it("/operator/fee-rates：feeRates 项是当前项，config 项不高亮", () => {
+    const html = renderLayout(
+      { lang: "en", operatorName: "operator-1", isFinance: true },
+      "/operator/fee-rates",
+    );
+
+    expect(html).toMatch(currentLink("/operator/fee-rates"));
     expect(html).not.toMatch(currentLink("/operator/categories"));
   });
 
@@ -585,6 +616,7 @@ describe("/operator 外壳渲染：质保入口（#1545）", () => {
       ["/operator/payouts", false],
       ["/operator/recoveries", false],
       ["/operator/reconciliation", false],
+      ["/operator/fee-rates", false],
       ["/operator/categories", false],
     ]);
   });
@@ -669,6 +701,7 @@ describe("/operator 外壳渲染：Worker 入口（#1940）", () => {
       ["/operator/payouts", false],
       ["/operator/recoveries", false],
       ["/operator/reconciliation", false],
+      ["/operator/fee-rates", false],
       ["/operator/categories", false],
     ]);
   });
@@ -686,6 +719,9 @@ describe("/operator 外壳渲染（zh-CN）", () => {
     );
 
     expect(html).not.toContain("打款与对账");
+    // 费率入口（#2934）只对 finance 显示：先确认导航有链接，再断言不在。
+    expect(navLinks(html).length).toBeGreaterThan(0);
+    expect(navLink(html, "/operator/fee-rates")).toBeUndefined();
     expect(html).toContain("普通");
     expect(headerNameSpan(html)).toBe("operator-2");
     expect(html).toContain("配置");
@@ -709,6 +745,17 @@ describe("/operator 外壳渲染（zh-CN）", () => {
 
     expect(html).toContain("打款与对账");
     expect(html).toContain('href="/operator/payouts"');
+    // 费率入口（#2934）：中文标签「费率」，同样排在「对账」之后。
+    const links = navLinks(html);
+    const reconciliationIndex = links.findIndex(
+      (link) => link.href === "/operator/reconciliation",
+    );
+    const feeRatesIndex = links.findIndex(
+      (link) => link.href === "/operator/fee-rates",
+    );
+    expect(reconciliationIndex).toBeGreaterThan(-1);
+    expect(navLink(html, "/operator/fee-rates")?.name).toBe("费率");
+    expect(feeRatesIndex).toBeGreaterThan(reconciliationIndex);
     // Jobs 入口两档 Operator 都显示（#840）。
     expect(html).toContain("工单");
     expect(html).toContain('href="/operator/jobs"');

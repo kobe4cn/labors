@@ -22252,6 +22252,7 @@ test.describe.serial("主链路", () => {
         "/operator/payouts",
         "/operator/recoveries",
         "/operator/reconciliation",
+        "/operator/fee-rates",
         "/operator/categories",
       ];
     }
