@@ -325,7 +325,7 @@ describe("范围上限：解析层放行、validateFeeRateForm 拒（上限数�
     expect(validateFeeRateForm(inputOf(result), NOW)).toEqual({ ok: true });
   });
 
-  it("30.01%：解析放行（3011 bps），校验拒 percentOutOfRange 落 serviceFeePercent", () => {
+  it("30.01%：解析放行（3001 bps），校验拒 percentOutOfRange 落 serviceFeePercent", () => {
     const result = parseFeeRateForm(formWith({ serviceFeePercent: "30.01" }), NOW);
     expect(result.ok).toBe(true);
     if (!result.ok) return;

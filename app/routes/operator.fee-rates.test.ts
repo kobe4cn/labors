@@ -900,6 +900,21 @@ describe("action：门禁", () => {
     vi.useRealTimers();
   });
 
+  it("未登录 POST：302 到登录页，不写库", async () => {
+    const { operatorFeeRates } = await loadRoute();
+    const before = await scheduleCount();
+
+    const caught = await catchThrown(() =>
+      operatorFeeRates.action(actionArgs(scheduleForm())),
+    );
+
+    expect(thrownStatus(caught)).toBe(302);
+    const location =
+      caught instanceof Response ? caught.headers.get("Location") : null;
+    expect(location).toMatch(/^\/login\?redirectTo=/);
+    expect(await scheduleCount()).toBe(before);
+  });
+
   it.each(
     (
       [
