@@ -200,7 +200,8 @@ export type PhotoResult =
  */
 export function collectPhotos(
   fd: FormData,
-  name: "photo" | "photos",
+  // repairPhotos 是提交返修的字段名（#2925）：同一套判定。
+  name: "photo" | "photos" | "repairPhotos",
   maxCount: number,
 ): PhotoResult {
   const files: File[] = [];

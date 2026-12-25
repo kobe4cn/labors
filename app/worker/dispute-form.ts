@@ -32,7 +32,7 @@ export interface DisputeFieldErrors {
  *    照旧拒（#1328 decided）。不在这里挡，它会穿过表单层、在 Core 抛
  *    普通 Error（用户看到 500）。
  */
-function parseDisputeStatementText(
+export function parseDisputeStatementText(
   raw: FormDataEntryValue | null,
 ): { text: string } | { error: TextErrorCode } {
   const statement =
