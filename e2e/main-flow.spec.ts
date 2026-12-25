@@ -14201,6 +14201,160 @@ test.describe.serial("主链路", () => {
     await expect(closedStatus).toBeVisible();
   });
 
+  // Warranty Claim 四步站内通知（#2851，#2823 拆 2/3，票面 Browser check）：
+  // 上面 #1542 / #1569 / #1582 / #1583 已经在界面上把主链路这张单的 Claim
+  // 走完（发起、拒绝、再发起、接受、提交返修、确认），这里核对各步给对的人
+  // 恰好各发了一条：发起 → worker-1（两次发起两条），拒绝 / 接受、提交返修 →
+  // requester-1，确认关闭 → worker-1（assignedRepair 为 false）。再到两边的
+  // 通知页看 en / zh-CN 文案，点开跳到 Assignment / Job 详情。单跑（-g 过滤）
+  // 时前面用例被跳过：自己造一张单，界面上走发起、接受、提交、确认（没有
+  // 拒绝那一步）。
+  test("Warranty Claim 四步站内通知：发起与确认关闭发给 worker-1，接受 / 拒绝与提交返修发给 requester-1，en / zh-CN 文案、点开跳详情（#2851）", async () => {
+    const requester = requesterPage!;
+    const worker = workerPage!;
+    const solo = jobId === "";
+    let notifyJobId = jobId;
+    let notifyAssignmentId = assignmentId;
+    let notifyTitle = jobTitle;
+    if (solo) {
+      notifyTitle = "E2E warranty notify job";
+      const seeded = await seedWarrantyJobUntil(
+        worker,
+        "repairSubmitted",
+        notifyTitle,
+      );
+      notifyJobId = seeded.jobId;
+      notifyAssignmentId = seeded.assignmentId;
+      await requester.goto(`/requester/jobs/${notifyJobId}`);
+      await requester
+        .getByRole("button", { name: "Confirm repair is done" })
+        .click();
+      await expect(
+        requester.getByText("Warranty Claim closed", { exact: true }),
+      ).toBeVisible();
+    }
+
+    // 库里这张单的四类通知：收件人、kind、accepted / assignedRepair 逐条核对。
+    const { rows } = await pool.query<{ line: string }>(
+      `select user_id || ' ' || kind || ' ' ||
+              coalesce(params->>'accepted', params->>'assignedRepair', '-') as line
+         from notifications
+        where kind = any($1) and params->>'jobId' = $2`,
+      [
+        [
+          "warrantyClaimRaised",
+          "warrantyClaimResponded",
+          "warrantyRepairSubmitted",
+          "warrantyClaimClosed",
+        ],
+        notifyJobId,
+      ],
+    );
+    const expected = [
+      "requester-1 warrantyClaimResponded true",
+      "requester-1 warrantyRepairSubmitted -",
+      "worker-1 warrantyClaimClosed false",
+      "worker-1 warrantyClaimRaised -",
+      ...(solo
+        ? []
+        : [
+            "requester-1 warrantyClaimResponded false",
+            "worker-1 warrantyClaimRaised -",
+          ]),
+    ].sort();
+    expect(rows.map((r) => r.line).sort()).toEqual(expected);
+
+    const assignmentPath = `/worker/assignments/${notifyAssignmentId}`;
+    const jobPath = `/requester/jobs/${notifyJobId}`;
+    const workerCases = [
+      {
+        en: `A warranty claim has been raised for job "${notifyTitle}". Please review it.`,
+        zh: `工单「${notifyTitle}」有一张返修申请待你处理。`,
+        count: solo ? 1 : 2,
+      },
+      {
+        en: `The repair for job "${notifyTitle}" is confirmed done and the warranty claim is closed.`,
+        zh: `工单「${notifyTitle}」的返修已确认完成，返修申请已关闭。`,
+        count: 1,
+      },
+    ];
+    const requesterCases = [
+      {
+        en: `The Worker accepted the warranty claim for job "${notifyTitle}".`,
+        zh: `工人已接受工单「${notifyTitle}」的返修申请。`,
+        count: 1,
+      },
+      {
+        en: `The repair for job "${notifyTitle}" has been submitted. Please review it.`,
+        zh: `工单「${notifyTitle}」的返修已提交，请确认。`,
+        count: 1,
+      },
+      {
+        en: `The Worker refused the warranty claim for job "${notifyTitle}"; an Operator will decide.`,
+        zh: `工人已拒绝工单「${notifyTitle}」的返修申请，将由运营处理。`,
+        count: solo ? 0 : 1,
+      },
+    ];
+
+    const checkPage = async (
+      page: Page,
+      phone: string,
+      listUrl: string,
+      cases: { en: string; zh: string; count: number }[],
+      href: string,
+    ) => {
+      await page.goto(listUrl);
+      if (page.url().includes("/login")) {
+        await login(page, phone, listUrl);
+      }
+      for (const c of cases) {
+        await expect(page.getByText(c.en, { exact: true })).toHaveCount(c.count);
+      }
+      await switchLang(page, "zh-CN", listUrl);
+      for (const c of cases) {
+        await expect(page.getByText(c.zh, { exact: true })).toHaveCount(c.count);
+      }
+      await switchLang(page, "en", listUrl);
+      // 点开：标记已读并跳到详情。
+      for (const c of cases.filter((x) => x.count > 0)) {
+        await page.goto(listUrl);
+        await page
+          .locator("ul li")
+          .filter({ hasText: c.en })
+          .first()
+          .getByRole("button")
+          .click();
+        await expect(page).toHaveURL(href);
+      }
+    };
+
+    await checkPage(
+      worker,
+      WORKER_PHONE,
+      "/worker/notifications",
+      workerCases,
+      assignmentPath,
+    );
+    // 跳到的 Assignment 详情有返修区块，这张 Claim 已关闭。
+    await expect(
+      worker.getByRole("heading", { level: 3, name: "Warranty Claim", exact: true }),
+    ).toBeVisible();
+    await expect(
+      worker.getByText("Warranty Claim closed", { exact: true }).first(),
+    ).toBeVisible();
+
+    await checkPage(
+      requester,
+      REQUESTER_PHONE,
+      "/requester/notifications",
+      requesterCases,
+      jobPath,
+    );
+    await expect(
+      requester.getByRole("heading", { level: 2, name: "Warranty", exact: true }),
+    ).toBeVisible();
+  });
+
   // 给 Requester 的评分（#589，票面 Browser check）：验收后的 Assignment
   // 详情出现 1–5 评分表单；提交后表单换成「已评分」与数字，刷新不变。
   // 评 3 分；这条是 worker-1 打给 Requester 的（被评方不是自己），下面

@@ -438,6 +438,9 @@ export function getServerWarrantyClaims(): WarrantyClaims {
       // 质保期 Dispute 说明所附照片的上传（#1334）：与 marketplace 共用
       // 同一个照片存储（S3）。
       photos: getServerPhotoStore(),
+      // #2823 拆 2/3：Claim 四步的站内通知（PostgresNotifier 落库，
+      // 不发短信）
+      notifier: getServerNotifier(),
     });
   }
   return warrantyClaimsSingleton;
