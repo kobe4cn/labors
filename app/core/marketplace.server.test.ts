@@ -1974,6 +1974,25 @@ describe("No-show 自动取消规则的服务端组装（#2553）", () => {
         jobId: job.id,
       }),
     ]);
+
+    // #2828：自动取消成功后给 Requester 发 jobNoShowAutoCancelled 站内
+    // 通知，走 getServerNotifier() 的站内单例（同 #2886 的
+    // refundDispatchRule；判定轮的 No-show 通知走的是包短信的 SmsNotifier，
+    // 所以这里按 kind 过滤）。
+    const notifier = state.notifiers[0];
+    if (notifier === undefined) {
+      throw new Error("组装后应已创建 Notifier 单例");
+    }
+    expect(
+      notifier.items
+        .filter((item) => item.event.kind === "jobNoShowAutoCancelled")
+        .map((item) => ({ userId: item.userId, event: item.event })),
+    ).toEqual([
+      {
+        userId: "requester-1",
+        event: { kind: "jobNoShowAutoCancelled", jobId: job.id },
+      },
+    ]);
   });
 });
 
