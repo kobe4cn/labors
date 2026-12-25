@@ -256,6 +256,9 @@ const BONUS_GENERAL_OPERATOR_PHONE = "+642100028711";
 // #2935 Category 编辑页费率只许财务改的专用号：现建的 finance Operator
 //（不复用 operator-1，避开 60 秒发码限频）。
 const FEE_FINANCE_OPERATOR_PHONE = "+642100029351";
+// #2937 新建 Category 费率只许财务设的专用号：现建的 finance Operator
+//（不复用 operator-1，避开 60 秒发码限频）。
+const NEW_CATEGORY_FINANCE_OPERATOR_PHONE = "+642100029371";
 // #1610：从没发过码的临时号（不在 seed / 夹具里，也没有用例给它发码）。
 // 登录页验证码步骤的用例拿它提交错误验证码，action 回 no_challenge：不写
 // 库、不计尝试次数，用几次都不影响别的账号。
@@ -13121,19 +13124,22 @@ test.describe.serial("主链路", () => {
       await expect(operator).toHaveURL(/\/operator\/categories\/new$/);
       await expect(operator.getByLabel("Key (id)")).toBeVisible();
 
-      // 2. 填 key（唯一后缀）、双语言名称和五个必填参数（evidenceType 有
-      // 默认值、Price Guide 可留空）。两个 "Service Fee" 开头的 label 会
-      // 互相命中，getByLabel 用 exact。
+      // 2. 填 key（唯一后缀）、双语言名称和四个必填参数（evidenceType 有
+      // 默认值、Price Guide 可留空）。Service Fee 只许财务设（#2937）：
+      // operator-2 是普通运营，区块只有只读「Follows global rate」文案，
+      // 没有费率输入框，新建的一律跟随全局。
       await operator.getByLabel("Key (id)").fill(categoryId);
       await operator.getByLabel("Name (English)").fill(nameEn);
       await operator.getByLabel("Name (简体中文)").fill(`端到端类目 ${suffix}`);
       await operator.getByLabel("Call-out Fee").fill("40");
-      await operator
-        .getByLabel("Service Fee (%)", { exact: true })
-        .fill("5");
-      await operator
-        .getByLabel("Service Fee (fixed)", { exact: true })
-        .fill("0.30");
+      await expect(
+        operator.getByText("Follows global rate: 5% + NZ$0.00", {
+          exact: true,
+        }),
+      ).toBeVisible();
+      await expect(operator.locator('input[name="feePercent"]')).toHaveCount(0);
+      await expect(operator.locator('input[name="feeFixed"]')).toHaveCount(0);
+      await expect(operator.locator('input[name="feeMode"]')).toHaveCount(0);
       await operator.getByLabel("Min. photos").fill("2");
       await operator.getByLabel("Warranty (days)").fill("30");
 
@@ -13143,20 +13149,19 @@ test.describe.serial("主链路", () => {
       await expect(
         operator.getByRole("row", { name: new RegExp(nameEn) }),
       ).toBeVisible();
+      // 普通运营建的一律跟随全局（#2937 验收 1）：费率列用全局当前值占位。
+      const created = await repo.getCategory(categoryId);
+      expect(created?.feeFollowsGlobal).toBe(true);
+      expect(created?.serviceFeeRate).toEqual({ bps: 500, fixed: 0 });
 
       // 3.5（#816）：同一个 id 再提交一次：停在新增页，id 字段下出现
       // 重复错误，其他输入保留刚填的值（400 回填），已有行不被覆盖。
       // 参数字段要填全：参数非法的 400 落在参数字段，走不到 duplicate。
+      // 普通运营没有费率输入框（#2937），不用填。
       await operator.goto("/operator/categories/new");
       await operator.getByLabel("Key (id)").fill(categoryId);
       await operator.getByLabel("Name (English)").fill(`Duplicate ${suffix}`);
       await operator.getByLabel("Call-out Fee").fill("45");
-      await operator
-        .getByLabel("Service Fee (%)", { exact: true })
-        .fill("5");
-      await operator
-        .getByLabel("Service Fee (fixed)", { exact: true })
-        .fill("0.30");
       await operator.getByLabel("Min. photos").fill("2");
       await operator.getByLabel("Warranty (days)").fill("30");
       await operator.getByRole("button", { name: "Create category" }).click();
@@ -13179,9 +13184,11 @@ test.describe.serial("主链路", () => {
       await expect(category).toHaveValue(categoryId);
 
       // 发布走夹具（生产构建发布 POST 503），断言快照类目是新建的、
-      // 列表页出现这条 Job（写法同 201-215 行）。
+      // 列表页出现这条 Job（写法同 201-215 行）。普通运营建的新类目
+      // 跟随全局（#2937）：快照费率是全局当前值 500/0，不是表单残值。
       const job = await publishE2eJob("requester-1", jobTitle, categoryId);
       expect(job.category?.categoryId).toBe(categoryId);
+      expect(job.category?.serviceFeeRate).toEqual({ bps: 500, fixed: 0 });
       await requester.goto("/requester/jobs");
       const row = requester
         .getByRole("table")
@@ -13203,6 +13210,103 @@ test.describe.serial("主链路", () => {
         ).toBeVisible();
       } catch {
         const saved = await repo.getCategory(categoryId);
+        if (saved) {
+          await repo.saveCategory({ ...saved, active: false });
+        }
+      }
+    }
+  });
+
+  // #2937（票面 Browser check 2–3，验收 2，ADR 0033 第 7 条）：新建
+  // Category 的 Service Fee 只许财务设。财务（现建的专用号）打开新建页：
+  // 单选「跟随全局 / 单独设置」默认「跟随全局」、没有费率输入框；选「单独
+  // 设置」才出现两个框，填 6 / 0 建类目，读回单独设置 600/0，编辑页选中
+  // 「单独设置」、比例 6、固定额 0.00。再按默认「跟随全局」建一个（不填
+  // 费率），读回跟随全局、费率用全局当前值 500/0 占位。普通运营的新建
+  // 部分（只读、一律跟随全局）在上面 #365 用例里。key 带 Date.now 后缀，
+  // finally 停用两个新类目（不留在发布页下拉里，同 #365）。
+  test("Operator 新增 Category 费率：财务可选单独设置 / 跟随全局（#2937）", async ({
+    browser,
+  }) => {
+    const suffix = Date.now().toString(36);
+    const customId = `test-fee-c-${suffix}`;
+    const globalId = `test-fee-g-${suffix}`;
+    await repo.createUser({
+      phone: NEW_CATEGORY_FINANCE_OPERATOR_PHONE,
+      role: "operator",
+      operatorPermission: "finance",
+    });
+    const financeContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const finance = await financeContext.newPage();
+      await login(
+        finance,
+        NEW_CATEGORY_FINANCE_OPERATOR_PHONE,
+        "/operator/categories/new",
+      );
+      await expect(finance.getByLabel("Key (id)")).toBeVisible();
+
+      // 1. 单选默认「跟随全局」，显示当前全局费率，没有费率输入框。
+      const followGlobal = finance.getByRole("radio", {
+        name: "Follow global rate",
+      });
+      const setSeparately = finance.getByRole("radio", {
+        name: "Set separately",
+      });
+      await expect(followGlobal).toBeChecked();
+      await expect(setSeparately).not.toBeChecked();
+      await expect(
+        finance.getByText("Current global rate: 5% + NZ$0.00", { exact: true }),
+      ).toBeVisible();
+      await expect(finance.locator('input[name="feePercent"]')).toHaveCount(0);
+      await expect(finance.locator('input[name="feeFixed"]')).toHaveCount(0);
+
+      // 2. 选「单独设置」出现两个框，填 6 / 0 与其余必填字段提交。
+      await setSeparately.check();
+      const feePercent = finance.getByLabel("Service Fee (%)");
+      const feeFixed = finance.getByLabel("Service Fee (fixed)");
+      await expect(feePercent).toBeVisible();
+      await expect(feeFixed).toBeVisible();
+      await finance.getByLabel("Key (id)").fill(customId);
+      await finance.getByLabel("Name (English)").fill(`E2E Fee Custom ${suffix}`);
+      await finance.getByLabel("Call-out Fee").fill("40");
+      await feePercent.fill("6");
+      await feeFixed.fill("0");
+      await finance.getByLabel("Min. photos").fill("2");
+      await finance.getByLabel("Warranty (days)").fill("30");
+      await finance.getByRole("button", { name: "Create category" }).click();
+      await expect(finance).toHaveURL(/\/operator\/categories$/);
+      const custom = await repo.getCategory(customId);
+      expect(custom?.feeFollowsGlobal).not.toBe(true);
+      expect(custom?.serviceFeeRate).toEqual({ bps: 600, fixed: 0 });
+
+      // 编辑页：选中「单独设置」，比例 6、固定额 0.00。
+      await finance.goto(`/operator/categories/${customId}`);
+      await expect(setSeparately).toBeChecked();
+      await expect(feePercent).toHaveValue("6");
+      await expect(feeFixed).toHaveValue("0.00");
+
+      // 3. 按默认「跟随全局」再建一个，不填费率：读回跟随全局、500/0 占位。
+      await finance.goto("/operator/categories/new");
+      await expect(followGlobal).toBeChecked();
+      await finance.getByLabel("Key (id)").fill(globalId);
+      await finance.getByLabel("Name (English)").fill(`E2E Fee Global ${suffix}`);
+      await finance.getByLabel("Call-out Fee").fill("40");
+      await finance.getByLabel("Min. photos").fill("2");
+      await finance.getByLabel("Warranty (days)").fill("30");
+      await finance.getByRole("button", { name: "Create category" }).click();
+      await expect(finance).toHaveURL(/\/operator\/categories$/);
+      const global = await repo.getCategory(globalId);
+      expect(global?.feeFollowsGlobal).toBe(true);
+      expect(global?.serviceFeeRate).toEqual({ bps: 500, fixed: 0 });
+      await finance.goto(`/operator/categories/${globalId}`);
+      await expect(followGlobal).toBeChecked();
+    } finally {
+      await financeContext.close();
+      for (const id of [customId, globalId]) {
+        const saved = await repo.getCategory(id);
         if (saved) {
           await repo.saveCategory({ ...saved, active: false });
         }

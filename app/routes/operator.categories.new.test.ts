@@ -70,7 +70,7 @@ function actionArgs(
   } as Route.ActionArgs;
 }
 
-/** 一份全部合法的新增表单：id、两种名称、八个参数字段。 */
+/** 一份全部合法的新增表单：id、两种名称、八个参数字段 + 财务的费率单选。 */
 function newForm(overrides: Record<string, string> = {}): FormData {
   const form = new FormData();
   form.set("id", "test-hvac");
@@ -81,6 +81,7 @@ function newForm(overrides: Record<string, string> = {}): FormData {
   form.set("priceGuideMin", "50");
   form.set("priceGuideMax", "100");
   form.set("warrantyDays", "30");
+  form.set("feeMode", "custom");
   form.set("feePercent", "5.25");
   form.set("feeFixed", "0.50");
   form.set("evidenceType", "before-after");
@@ -136,11 +137,30 @@ function marketplaceFor(repo: InMemoryRepository) {
 }
 
 describe("/operator/categories/new action：合法提交", () => {
-  it.each(["general", "finance"] as const)(
-    "%s Operator 提交：302 回列表，新行 active: true、sortOrder 排最后、names 只含填了的语言",
-    async (operatorPermission) => {
+  // 费率按权限分叉（#2937）：财务按 feeMode=custom 用表单费率（无跟随
+  // 标记）；普通运营的费率字段服务端忽略，新建的一律跟随全局、费率用
+  // 全局当前值占位（InMemory 无排期 → DEFAULT_FEE_RATES 500/0）。
+  it.each([
+    {
+      label: "普通运营（general）",
+      permission: "general" as const,
+      expected: {
+        feeFollowsGlobal: true,
+        serviceFeeRate: { bps: 500, fixed: 0 },
+      },
+    },
+    {
+      label: "财务（finance）",
+      permission: "finance" as const,
+      expected: {
+        serviceFeeRate: { bps: 525, fixed: 50 },
+      },
+    },
+  ])(
+    "$label 提交：302 回列表，新行 active: true、sortOrder 排最后、names 只含填了的语言",
+    async ({ permission, expected }) => {
       const { route, commitLogin } = await loadRoute();
-      const cookie = await loginOperator(commitLogin, operatorPermission);
+      const cookie = await loginOperator(commitLogin, permission);
       const before = await state.repo!.listCategories();
       const maxSortOrder = Math.max(...before.map((c) => c.sortOrder));
 
@@ -159,10 +179,10 @@ describe("/operator/categories/new action：合法提交", () => {
         minPhotos: 3,
         priceGuide: { min: 5000, max: 10000 },
         warrantyDays: 30,
-        serviceFeeRate: { bps: 525, fixed: 50 },
         evidenceType: "before-after",
         // 表单还没有这个入口（#2545 接上），新建落默认 30（#2544）。
         noShowGraceMinutes: 30,
+        ...expected,
       });
     },
   );
@@ -180,9 +200,11 @@ describe("/operator/categories/new action：合法提交", () => {
     });
   });
 
-  it("新建后用该 Category 调 publishJob：发布成功，快照是表单参数", async () => {
+  // 财务按表单费率建（feeMode=custom）：快照是表单参数（#2937 后普通
+  // 运营建的费率是全局占位，见下面 Service Fee describe 的读回用例）。
+  it("财务新建后用该 Category 调 publishJob：发布成功，快照是表单参数", async () => {
     const { route, commitLogin } = await loadRoute();
-    const cookie = await loginOperator(commitLogin, "general");
+    const cookie = await loginOperator(commitLogin, "finance");
     await state.repo!.createUser({
       id: "requester-1",
       phone: "+64210000001",
@@ -217,9 +239,11 @@ describe("/operator/categories/new action：合法提交", () => {
     expect((await state.repo!.listJobs()).length).toBe(1);
   });
 
+  // 财务新建（feeMode=custom）：名称断言与费率无关，但这里顺带断言表单
+  // 费率原样下发（#2937 后普通运营建的行是全局占位费率，不走这里）。
   it("发布页 loader 下发新 Category 的名称：是填写的名称，不是 key（#362 取名顺序）", async () => {
     const { route, commitLogin } = await loadRoute();
-    const cookie = await loginOperator(commitLogin, "general");
+    const cookie = await loginOperator(commitLogin, "finance");
     const response = (await route.action(
       actionArgs(newForm(), { Cookie: cookie }),
     )) as Response;
@@ -284,6 +308,187 @@ describe("/operator/categories/new action：重复 id", () => {
     expect(result.data.errors.id).toBe("duplicate");
     expect(result.data.values.id).toBe("plumbing");
     expect(await state.repo!.getCategory("plumbing")).toEqual(before);
+  });
+});
+
+/**
+ * Service Fee 只许财务设（#2937，ADR 0033 第 7 条，照编辑页 #2935）：
+ * 普通运营（含未设权限的 Operator）提交的费率字段（含 feeMode 切换）
+ * 服务端整体忽略，新建的一律跟随全局、费率用全局当前值占位——不能只靠
+ * 前端不渲染输入框；财务按 feeMode 单选写入。
+ */
+describe("/operator/categories/new action：Service Fee 只许财务设（#2937）", () => {
+  it("普通运营带 feeMode=custom + 越界费率提交：302，新建跟随全局、费率 500/0、其余字段照常保存（验收 1）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const response = (await route.action(
+      actionArgs(
+        newForm({ feeMode: "custom", feePercent: "999", feeFixed: "-1" }),
+        { Cookie: cookie },
+      ),
+    )) as Response;
+
+    // 服务端忽略：越界费率也不 400，其余参数照常保存。
+    expect(response.status).toBe(302);
+    const saved = await state.repo!.getCategory("test-hvac");
+    expect(saved?.feeFollowsGlobal).toBe(true);
+    expect(saved?.serviceFeeRate).toEqual({ bps: 500, fixed: 0 });
+    expect(saved?.callOutFee).toBe(9000);
+    expect(saved?.warrantyDays).toBe(30);
+    expect(saved?.names).toEqual({ en: "Garden care", "zh-CN": "园艺" });
+  });
+
+  it("没有 operatorPermission 的 Operator：按普通运营处理，新建跟随全局", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin);
+
+    const response = (await route.action(
+      actionArgs(
+        newForm({ feeMode: "custom", feePercent: "6", feeFixed: "0" }),
+        { Cookie: cookie },
+      ),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const saved = await state.repo!.getCategory("test-hvac");
+    expect(saved?.feeFollowsGlobal).toBe(true);
+    expect(saved?.serviceFeeRate).toEqual({ bps: 500, fixed: 0 });
+  });
+
+  it("财务选「单独设置 6% + $0」：302，读回单独设置（无 feeFollowsGlobal、费率 600/0）（验收 2）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "finance");
+
+    const response = (await route.action(
+      actionArgs(
+        newForm({ feeMode: "custom", feePercent: "6", feeFixed: "0" }),
+        { Cookie: cookie },
+      ),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const saved = await state.repo!.getCategory("test-hvac");
+    expect(saved?.feeFollowsGlobal).not.toBe(true);
+    expect(saved?.serviceFeeRate).toEqual({ bps: 600, fixed: 0 });
+    expect(saved?.callOutFee).toBe(9000);
+  });
+
+  it("财务选「跟随全局」（不带费率输入框）：302，读回跟随全局、费率 500/0（验收 2）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "finance");
+
+    // 页面 global 模式根本不渲染两个输入框：删掉字段模拟真实提交。
+    const form = newForm({ feeMode: "global" });
+    form.delete("feePercent");
+    form.delete("feeFixed");
+
+    const response = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const saved = await state.repo!.getCategory("test-hvac");
+    // 先确认行真的建出来了：不建行时 feeFollowsGlobal / serviceFeeRate
+    // 读回 undefined，单看会假通过。
+    expect(saved?.id).toBe("test-hvac");
+    expect(saved?.feeFollowsGlobal).toBe(true);
+    expect(saved?.serviceFeeRate).toEqual({ bps: 500, fixed: 0 });
+  });
+
+  it("财务缺 feeMode（旧表单 / 手搓请求）：400 错误落在 feeMode，不建行", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "finance");
+
+    const form = newForm();
+    form.delete("feeMode");
+
+    const result = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as {
+      data: { errors: Record<string, string> };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.errors.feeMode).toBe("invalid");
+    expect(await state.repo!.getCategory("test-hvac")).toBeUndefined();
+  });
+});
+
+/**
+ * 全局费率排过新值后（#2937 review）：占位费率必须是「全局当前值」，
+ * 不是 DEFAULT_FEE_RATES 的 500/0（publishJob 的快照读的就是这一列）。
+ * 默认空排期下当前值恰好等于 500/0，测试分不出两者，所以这里先追加一条
+ * 已生效的 450/25，再追加一条未来才生效的 480/40，确认取的不是待生效值。
+ */
+describe("/operator/categories/new：全局费率排过新值时用全局当前 Service Fee（#2937）", () => {
+  const CURRENT_SERVICE_FEE = { bps: 450, fixed: 25 };
+
+  beforeEach(async () => {
+    const past = new Date("2026-01-01T00:00:00.000Z");
+    await state.repo!.appendFeeRateSchedule({
+      effectiveFrom: past,
+      rates: {
+        serviceFee: CURRENT_SERVICE_FEE,
+        paymentFee: { bps: 290, fixed: 30 },
+      },
+      createdAt: past,
+    });
+    await state.repo!.appendFeeRateSchedule({
+      effectiveFrom: new Date("2099-01-01T00:00:00.000Z"),
+      rates: {
+        serviceFee: { bps: 480, fixed: 40 },
+        paymentFee: { bps: 290, fixed: 30 },
+      },
+      createdAt: past,
+    });
+  });
+
+  it("普通运营带 feeMode=custom + 6% 新建：读回跟随全局、费率是全局当前 450/25", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const response = (await route.action(
+      actionArgs(
+        newForm({ feeMode: "custom", feePercent: "6", feeFixed: "0" }),
+        { Cookie: cookie },
+      ),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const saved = await state.repo!.getCategory("test-hvac");
+    expect(saved?.id).toBe("test-hvac");
+    expect(saved?.feeFollowsGlobal).toBe(true);
+    expect(saved?.serviceFeeRate).toEqual(CURRENT_SERVICE_FEE);
+  });
+
+  it("财务选「跟随全局」新建：读回跟随全局、费率是全局当前 450/25", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "finance");
+
+    const form = newForm({ feeMode: "global" });
+    form.delete("feePercent");
+    form.delete("feeFixed");
+
+    const response = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const saved = await state.repo!.getCategory("test-hvac");
+    expect(saved?.id).toBe("test-hvac");
+    expect(saved?.feeFollowsGlobal).toBe(true);
+    expect(saved?.serviceFeeRate).toEqual(CURRENT_SERVICE_FEE);
+  });
+
+  it("loader 下发的 globalServiceFee 是全局当前 450/25（不是待生效值）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const data = await route.loader(loaderArgs({ Cookie: cookie }));
+
+    expect(data.globalServiceFee).toEqual(CURRENT_SERVICE_FEE);
   });
 });
 
@@ -422,9 +627,13 @@ describe("/operator/categories/new loader", () => {
     const data = await route.loader(loaderArgs({ Cookie: cookie }));
 
     expect(data.lang).toBe("en");
+    // 费率区块（#2937）：普通运营按只读渲染，全局费率当前值下发
+    // （InMemory 无排期 → DEFAULT_FEE_RATES 500/0）。
+    expect(data.isFinance).toBe(false);
+    expect(data.globalServiceFee).toEqual({ bps: 500, fixed: 0 });
   });
 
-  it("finance Operator：同样放行（维护 Category 不区分权限）", async () => {
+  it("finance Operator：同样放行（维护 Category 不区分权限），下发 isFinance", async () => {
     const { route, commitLogin } = await loadRoute();
     const cookie = await loginOperator(commitLogin, "finance");
 
@@ -435,6 +644,8 @@ describe("/operator/categories/new loader", () => {
     );
 
     expect(data.lang).toBe("zh-CN");
+    expect(data.isFinance).toBe(true);
+    expect(data.globalServiceFee).toEqual({ bps: 500, fixed: 0 });
   });
 
   it("Worker 登录：403", async () => {
@@ -509,5 +720,103 @@ describe("/operator/categories/new loader", () => {
 
       expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
     }
+  });
+});
+
+/**
+ * 财务的费率校验与 400 回显（#2937 审核补测）：脏值 / 越界 / 非数字落在
+ * 对应字段；任何 400 都不原样回显没读过、没校验过的费率字段（照编辑页
+ * #2943 的做法）。
+ */
+describe("/operator/categories/new action：费率校验与 400 回显（#2937）", () => {
+  type Result400 = {
+    data: { errors: Record<string, string>; values: Record<string, string> };
+    init: ResponseInit;
+  };
+
+  async function submit(
+    permission: "general" | "finance" | undefined,
+    form: FormData,
+  ): Promise<Result400> {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, permission);
+    return (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as Result400;
+  }
+
+  it.each([
+    ["feeMode 脏值", { feeMode: "CUSTOM" }, "feeMode", "invalid"],
+    ["比例超过上限", { feePercent: "30.01" }, "feePercent", "outOfRange"],
+    ["比例非数字", { feePercent: "abc" }, "feePercent", "invalid"],
+    ["固定额非数字", { feeFixed: "1e3" }, "feeFixed", "invalid"],
+  ] as const)("财务 %s：400，错误落在 %s，不建行", async (_label, overrides, field, code) => {
+    const result = await submit("finance", newForm(overrides));
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.errors[field]).toBe(code);
+    expect(await state.repo!.getCategory("test-hvac")).toBeUndefined();
+  });
+
+  it("财务 feeMode 脏值且其他字段非法：400，费率原文不回显", async () => {
+    const result = await submit(
+      "finance",
+      newForm({ feeMode: "CUSTOM", feePercent: "<x>", feeFixed: "<y>", callOutFee: "-5" }),
+    );
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.values.feePercent).toBe("");
+    expect(result.data.values.feeFixed).toBe("");
+  });
+
+  it("财务选「跟随全局」而 id 非法：400，残留费率输入不回显", async () => {
+    const result = await submit(
+      "finance",
+      newForm({ id: "Bad Id", feeMode: "global", feePercent: "<x>", feeFixed: "<y>" }),
+    );
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.errors.id).toBe("invalid");
+    expect(result.data.values.feeMode).toBe("global");
+    expect(result.data.values.feePercent).toBe("");
+    expect(result.data.values.feeFixed).toBe("");
+  });
+
+  it("财务选「跟随全局」而参数非法：400，残留费率输入不回显", async () => {
+    const result = await submit(
+      "finance",
+      newForm({ feeMode: "global", feePercent: "<x>", feeFixed: "<y>", callOutFee: "-5" }),
+    );
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.errors.callOutFee).toBe("invalid");
+    expect(result.data.values.feePercent).toBe("");
+    expect(result.data.values.feeFixed).toBe("");
+  });
+
+  it.each([["general"], [undefined]] as const)(
+    "普通运营（permission=%s）id 非法 / 参数非法：400，费率字段与 feeMode 都不回显",
+    async (permission) => {
+      for (const overrides of [{ id: "Bad Id" }, { callOutFee: "-5" }] as Record<string, string>[]) {
+        state.repo = new InMemoryRepository();
+        const result = await submit(
+          permission,
+          newForm({ ...overrides, feeMode: "custom", feePercent: "<x>", feeFixed: "<y>" }),
+        );
+
+        expect(result.init.status).toBe(400);
+        expect(result.data.values.feeMode).toBe("");
+        expect(result.data.values.feePercent).toBe("");
+        expect(result.data.values.feeFixed).toBe("");
+      }
+    },
+  );
+
+  it("财务 custom 而其他字段非法：400，已校验的费率原样回填", async () => {
+    const result = await submit("finance", newForm({ callOutFee: "-5" }));
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.values.feePercent).toBe("5.25");
+    expect(result.data.values.feeFixed).toBe("0.50");
   });
 });

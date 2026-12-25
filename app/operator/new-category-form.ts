@@ -1,7 +1,9 @@
 // 运营后台新增 Category（#364）的表单解析：纯函数，路由 action 与测试
 // 都直接调。id（key）与各语言名称在本模块校验；八个参数字段复用
 // parseCategoryForm（#180，已挡负数、Price Guide min > max、bps 越界与
-// 证据类型白名单）。无论参数是否合法都校验 id / 名称，两边错误合并成
+// 证据类型白名单）；费率区块照编辑页收紧到财务（#2937）：普通运营提交
+// 的费率字段服务端整体忽略、新建的一律跟随全局（ADR 0033 第 7 条）。
+// 无论参数是否合法都校验 id / 名称，两边错误合并成
 // 一个 errors 返回：categories 表只有证据类型一条 CHECK，任何字段非法
 // 都必须在调用 createCategory 之前挡成 400，不能冒成 5xx（#369 评审）。
 // duplicate 不在本模块（表单里查不到已有行）：action 由 createCategory
@@ -18,6 +20,7 @@ import {
   parseCategoryForm,
   singleString,
   type CategoryErrorCode,
+  type CategoryFeeOptions,
   type CategoryField,
 } from "./category-form";
 
@@ -57,6 +60,12 @@ export type NewCategoryFormResult =
       /** 只含填了的语言（trim 后的值），空语言不放键。 */
       names: Record<string, string>;
       params: CategoryParams;
+      /**
+       * true = 新建的 Category 跟随全局费率（#2937，ADR 0033 第 7 条）：
+       * 财务选了 feeMode=global，或普通运营建的一律跟随全局（ignore）。
+       * 只在 true 时带键，与 Category.feeFollowsGlobal 的语义一致。
+       */
+      feeFollowsGlobal?: true;
       /** 表单合法但 createCategory 撞 duplicate-id 时，400 回填仍要用。 */
       values: NewCategoryValues;
     }
@@ -76,8 +85,8 @@ export const EMPTY_NEW_CATEGORY_VALUES: NewCategoryValues = {
   priceGuideMin: "",
   priceGuideMax: "",
   warrantyDays: "",
-  // feeMode 是编辑页财务单选的键（#2935）：新建页表单不提交它，
-  // parseCategoryForm 缺省不读，回填键在、值为空。
+  // feeMode 是财务「跟随全局 / 单独设置」单选的键（#2935 / #2937）：
+  // 新建页只有财务提交它，普通运营的模式不读、回填键在、值为空。
   feeMode: "",
   feePercent: "",
   feeFixed: "",
@@ -86,12 +95,36 @@ export const EMPTY_NEW_CATEGORY_VALUES: NewCategoryValues = {
   noShowGraceMinutes: "",
 };
 
-export function parseNewCategoryForm(form: FormData): NewCategoryFormResult {
-  const params = parseCategoryForm(form);
-  // 参数字段的回填值：失败时 parseCategoryForm 已给（非字符串记空串）；
-  // 成功时字段全是合法串，也取原样字符串——参数合法而 id / 名称非法的
-  // 400 同样回填参数字段。
+/**
+ * 费率区块照编辑页（#2935）收紧到财务（#2937，ADR 0033 第 7 条）：
+ * - 不传（页面测试 / 旧调用）：费率输入框必填，没有 feeMode。
+ * - "finance"：解析 feeMode 单选，global 不读不校验两个输入框、结果带
+ *   feeFollowsGlobal: true；custom 按新费率校验。
+ * - "ignore"：普通运营新建——feeMode 与费率输入框全部不读（服务端
+ *   忽略，不只靠前端隐藏），新建的一律跟随全局（费率用 existingFee
+ *   占位，即全局当前 Service Fee），其余字段照常保存。
+ */
+export function parseNewCategoryForm(
+  form: FormData,
+  fee?: CategoryFeeOptions,
+): NewCategoryFormResult {
+  const params = parseCategoryForm(form, fee);
+  // 参数字段的回填值：失败时 parseCategoryForm 已给（非字符串记空串，
+  // 没被读的费率字段按 parseCategoryForm 的模式留空串）；成功时字段全是
+  // 合法串，也取原样字符串——参数合法而 id / 名称非法的 400 同样回填
+  // 参数字段。但 categoryFormValues 不分模式全量读：没被读、没被校验的
+  // 费率原文（普通运营的全部费率字段、财务选「跟随全局」时的两个输入框）
+  // 不能回显，照编辑页 action 的做法清掉（#2935 / #2937）。
   const paramValues = params.ok ? categoryFormValues(form) : params.values;
+  if (params.ok && fee !== undefined) {
+    if (fee.handling === "ignore" || paramValues.feeMode !== "custom") {
+      paramValues.feePercent = "";
+      paramValues.feeFixed = "";
+    }
+    if (fee.handling === "ignore") {
+      paramValues.feeMode = "";
+    }
+  }
   const values: NewCategoryValues = { ...EMPTY_NEW_CATEGORY_VALUES, ...paramValues };
   const errors: Partial<Record<NewCategoryField, NewCategoryErrorCode>> =
     params.ok ? {} : { ...params.errors };
@@ -157,7 +190,16 @@ export function parseNewCategoryForm(form: FormData): NewCategoryFormResult {
   }
 
   if (params.ok && Object.keys(errors).length === 0) {
-    return { ok: true, id: values.id, names, params: params.params, values };
+    return {
+      ok: true,
+      id: values.id,
+      names,
+      params: params.params,
+      ...(params.feeFollowsGlobal === true
+        ? { feeFollowsGlobal: true as const }
+        : {}),
+      values,
+    };
   }
   return { ok: false, errors, values };
 }
