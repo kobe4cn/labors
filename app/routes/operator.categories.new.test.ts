@@ -722,3 +722,101 @@ describe("/operator/categories/new loader", () => {
     }
   });
 });
+
+/**
+ * 财务的费率校验与 400 回显（#2937 审核补测）：脏值 / 越界 / 非数字落在
+ * 对应字段；任何 400 都不原样回显没读过、没校验过的费率字段（照编辑页
+ * #2943 的做法）。
+ */
+describe("/operator/categories/new action：费率校验与 400 回显（#2937）", () => {
+  type Result400 = {
+    data: { errors: Record<string, string>; values: Record<string, string> };
+    init: ResponseInit;
+  };
+
+  async function submit(
+    permission: "general" | "finance" | undefined,
+    form: FormData,
+  ): Promise<Result400> {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, permission);
+    return (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as Result400;
+  }
+
+  it.each([
+    ["feeMode 脏值", { feeMode: "CUSTOM" }, "feeMode", "invalid"],
+    ["比例超过上限", { feePercent: "30.01" }, "feePercent", "outOfRange"],
+    ["比例非数字", { feePercent: "abc" }, "feePercent", "invalid"],
+    ["固定额非数字", { feeFixed: "1e3" }, "feeFixed", "invalid"],
+  ] as const)("财务 %s：400，错误落在 %s，不建行", async (_label, overrides, field, code) => {
+    const result = await submit("finance", newForm(overrides));
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.errors[field]).toBe(code);
+    expect(await state.repo!.getCategory("test-hvac")).toBeUndefined();
+  });
+
+  it("财务 feeMode 脏值且其他字段非法：400，费率原文不回显", async () => {
+    const result = await submit(
+      "finance",
+      newForm({ feeMode: "CUSTOM", feePercent: "<x>", feeFixed: "<y>", callOutFee: "-5" }),
+    );
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.values.feePercent).toBe("");
+    expect(result.data.values.feeFixed).toBe("");
+  });
+
+  it("财务选「跟随全局」而 id 非法：400，残留费率输入不回显", async () => {
+    const result = await submit(
+      "finance",
+      newForm({ id: "Bad Id", feeMode: "global", feePercent: "<x>", feeFixed: "<y>" }),
+    );
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.errors.id).toBe("invalid");
+    expect(result.data.values.feeMode).toBe("global");
+    expect(result.data.values.feePercent).toBe("");
+    expect(result.data.values.feeFixed).toBe("");
+  });
+
+  it("财务选「跟随全局」而参数非法：400，残留费率输入不回显", async () => {
+    const result = await submit(
+      "finance",
+      newForm({ feeMode: "global", feePercent: "<x>", feeFixed: "<y>", callOutFee: "-5" }),
+    );
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.errors.callOutFee).toBe("invalid");
+    expect(result.data.values.feePercent).toBe("");
+    expect(result.data.values.feeFixed).toBe("");
+  });
+
+  it.each([["general"], [undefined]] as const)(
+    "普通运营（permission=%s）id 非法 / 参数非法：400，费率字段与 feeMode 都不回显",
+    async (permission) => {
+      for (const overrides of [{ id: "Bad Id" }, { callOutFee: "-5" }] as Record<string, string>[]) {
+        state.repo = new InMemoryRepository();
+        const result = await submit(
+          permission,
+          newForm({ ...overrides, feeMode: "custom", feePercent: "<x>", feeFixed: "<y>" }),
+        );
+
+        expect(result.init.status).toBe(400);
+        expect(result.data.values.feeMode).toBe("");
+        expect(result.data.values.feePercent).toBe("");
+        expect(result.data.values.feeFixed).toBe("");
+      }
+    },
+  );
+
+  it("财务 custom 而其他字段非法：400，已校验的费率原样回填", async () => {
+    const result = await submit("finance", newForm({ callOutFee: "-5" }));
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.values.feePercent).toBe("5.25");
+    expect(result.data.values.feeFixed).toBe("0.50");
+  });
+});
