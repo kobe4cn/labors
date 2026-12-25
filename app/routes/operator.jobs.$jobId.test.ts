@@ -8,9 +8,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/operator.jobs.$jobId";
 import type { InMemoryDisputeStore } from "../core/dispute";
+import type { NewLedgerEntry } from "../core/ledger";
 import { InMemoryRepository } from "../core/fakes";
 import { locationCheck } from "../core/location-check";
 import { preconditionOf } from "../core/marketplace/shared";
+import type { Assignment } from "../core/ports";
 
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
@@ -811,5 +813,230 @@ describe("/operator/jobs/:jobId loader：事件记录下发（#2821）", () => {
     expect(serialized).not.toContain('"lng"');
     expect(serialized).not.toContain('"checkInLocation"');
     expect(serialized).not.toContain('"addressLat"');
+  });
+});
+
+// #2824：取消事件的 loader 下发契约。谁取消、何时、退款与 Call-out 金额
+// 的推导在 app/operator/job-event-timeline.test.ts，这里只测路由接线：
+// 金额按语言格式化成串、取消分录缺失时时间列是「—」、已取消的 Job 对
+// 非 Operator 依旧 403（页面与 .data 都挡）。
+describe("/operator/jobs/:jobId loader：取消事件下发（#2824）", () => {
+  const T_CANCEL = new Date("2027-01-08T21:00:00Z"); // 9 Jan 2027, 10:00 am NZDT
+
+  /**
+   * 造一张 Grab 后取消的 Job：worker Grab 后 Job 转 cancelled，账本按
+   * 入参落分录（与 marketplace.cancelJob 写的各路径同形状，存储直写
+   * 造数）；Assignment 可按用例补 noShowAt / Variation 退出。
+   */
+  async function seedCancelledJob(
+    entries: (jobId: string) => NewLedgerEntry[],
+    assignmentPatch: Partial<Assignment> = {},
+  ) {
+    const repo = state.repo!;
+    await repo.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    await repo.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const job = await repo.saveJob({
+      requesterId: "requester-1",
+      title: "Garden tidy-up",
+      description: { text: "Trim the hedge", lang: "en" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-01T00:00:00Z"),
+    });
+    await repo.claimJob(job.id, "worker-1", new Date("2027-01-02T00:00:00Z"));
+    const [stored] = (await repo.listAssignments()).filter(
+      (a) => a.jobId === job.id,
+    );
+    await repo.transitionAssignmentAndJobWithEntries(
+      { ...stored, status: "withdrawn", ...assignmentPatch },
+      preconditionOf("grabbed", stored!),
+      "cancelled",
+      entries(job.id),
+    );
+    return job;
+  }
+
+  /** Grab 后取消的两条分录（postGrabCancelSplit：Refund + Call-out Fee）。 */
+  function postGrabEntries(jobId: string): NewLedgerEntry[] {
+    return [
+      {
+        at: T_CANCEL,
+        from: `SECURED:${jobId}`,
+        to: "REQUESTER:requester-1",
+        amount: 9_000,
+        jobId,
+        memo: "Refund",
+      },
+      {
+        at: T_CANCEL,
+        from: `SECURED:${jobId}`,
+        to: "PAYABLE:worker-1",
+        amount: 3_000,
+        jobId,
+        memo: "Call-out Fee",
+      },
+    ];
+  }
+
+  it("general 与 finance Operator：取消事件都下发，相关人是 Requester、详情是退款与 Call-out 金额", async () => {
+    const { route } = await loadRoute();
+    const job = await seedCancelledJob(postGrabEntries);
+
+    const rows = [];
+    for (const [id, phone, permission] of [
+      ["operator-2", "+64210000005", "general"],
+      ["operator-1", "+64210000004", "finance"],
+    ] as const) {
+      const cookie = await createOperator(id, phone, permission);
+      const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+      rows.push(data.events.find((row) => row.label === "Cancelled"));
+    }
+
+    // 两种档位拿到的行完全一致：时间在服务端格式化，金额按 en 拼
+    //（refund 9_000 分、Call-out 3_000 分）。
+    expect(rows).toEqual([
+      {
+        label: "Cancelled",
+        time: "9 Jan 2027, 10:00 am",
+        person: "Requester 1",
+        detail: "Refund NZ$90.00 · Call-out NZ$30.00",
+      },
+      {
+        label: "Cancelled",
+        time: "9 Jan 2027, 10:00 am",
+        person: "Requester 1",
+        detail: "Refund NZ$90.00 · Call-out NZ$30.00",
+      },
+    ]);
+  });
+
+  it("No-show 后到点自动取消：相关人是「System auto-cancel (No-show)」、详情是全额退款", async () => {
+    const { route } = await loadRoute();
+    // 判定 20:30 → 自动取消时限 = min(判定 + 2h, 窗口结束 22:00) = 22:00；
+    // 分录落在时限上 → 系统自动取消。Refund Secured + Service Fee
+    //（ADR 0022：No-show 全额退款）→ 12_000 + 600。
+    const T_AUTO = new Date("2027-01-08T22:00:00Z");
+    const job = await seedCancelledJob(
+      (jobId) => [
+        {
+          at: T_AUTO,
+          from: `SECURED:${jobId}`,
+          to: "REQUESTER:requester-1",
+          amount: 12_000,
+          jobId,
+          memo: "Refund Secured Amount",
+        },
+        {
+          at: T_AUTO,
+          from: "FEE",
+          to: "REQUESTER:requester-1",
+          amount: 600,
+          jobId,
+          memo: "Refund Service Fee",
+        },
+      ],
+      { noShowAt: new Date("2027-01-08T20:30:00Z") },
+    );
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    expect(data.events.find((row) => row.label === "Cancelled")).toEqual({
+      label: "Cancelled",
+      time: "9 Jan 2027, 11:00 am",
+      person: "System auto-cancel (No-show)",
+      detail: "Refund NZ$126.00 · Full refund",
+    });
+  });
+
+  it("Worker 免责退出：相关人是 Worker 名、详情以「Worker exited」开头再接退款与 Call-out", async () => {
+    const { route } = await loadRoute();
+    // 免责退出在 Assignment 上留 Variation.withdrawnAt（#402）；分录与
+    // Requester 取消完全相同（分不出取消方，退出身份由 Assignment 推导）。
+    const job = await seedCancelledJob(postGrabEntries, {
+      variations: [
+        {
+          amount: 2_000,
+          status: "rejected",
+          note: { text: "More work", lang: "en" },
+          proposedAt: new Date("2027-01-02T00:00:00Z"),
+          respondedAt: T_CANCEL,
+          withdrawnAt: T_CANCEL,
+        },
+      ],
+    });
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    expect(data.events.find((row) => row.label === "Cancelled")).toEqual({
+      label: "Cancelled",
+      time: "9 Jan 2027, 10:00 am",
+      person: "Worker 1",
+      detail: "Worker exited · Refund NZ$90.00 · Call-out NZ$30.00",
+    });
+  });
+
+  it("已取消的 Job：Worker / Requester 页面与 .data 请求仍 403", async () => {
+    const { route } = await loadRoute();
+    const job = await seedCancelledJob(postGrabEntries);
+    const { commitLogin } = await import("../auth/session.server");
+
+    for (const userId of ["worker-1", "requester-1"]) {
+      const cookie = await commitLogin(new Request("http://x/"), userId);
+      for (const url of [
+        `http://x/operator/jobs/${job.id}`,
+        `http://x/operator/jobs/${job.id}.data`,
+      ]) {
+        const caught = await catchThrown(() =>
+          route.loader(loaderArgs(job.id, { Cookie: cookie }, url)),
+        );
+        expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      }
+    }
+  });
+
+  it("已取消但没有取消分录（脏数据）：时间列是「—」、详情是「时间未记录」文案，不报错", async () => {
+    const { route } = await loadRoute();
+    const repo = state.repo!;
+    await repo.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const job = await repo.saveJob({
+      requesterId: "requester-1",
+      title: "Garden tidy-up",
+      description: { text: "Trim the hedge", lang: "en" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "cancelled",
+      publishedAt: new Date("2027-01-01T00:00:00Z"),
+    });
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    expect(data.events.at(-1)).toEqual({
+      label: "Cancelled",
+      time: "—",
+      person: "Requester 1",
+      detail: "Cancelled (time not recorded)",
+    });
   });
 });
