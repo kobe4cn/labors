@@ -694,6 +694,13 @@
       "when": 1798192589145,
       "tag": "0098_loud_sally_floyd",
       "breakpoints": true
+    },
+    {
+      "idx": 99,
+      "version": "7",
+      "when": 1798196395120,
+      "tag": "0099_adorable_blindfold",
+      "breakpoints": true
     }
   ]
 }
