@@ -10641,6 +10641,21 @@ describe("/worker/assignments/:assignmentId 页面：返修区块（#1569）", (
     expectNoSubmitControl(html, "返修");
   });
 
+  it("旧数据（input 必填之前）的 repairSubmitted 没有照片和说明：照常渲染，不出照片区，也没有再交一次的表单（#2926）", async () => {
+    const { Page } = await loadAssignment();
+
+    const html = renderPage(Page, {
+      status: "accepted",
+      lang: "zh-CN",
+      warrantyClaims: [{ ...ZH_OPEN_CLAIM_VIEW, status: "repairSubmitted" }],
+    });
+    const block = warrantyBlock(html, "返修");
+
+    expect(block).not.toMatch(/<img\b/);
+    expect(elementCount(block, "h4", "已提交的返修照片")).toBe(0);
+    expectNoSubmitControl(html, "返修");
+  });
+
   it("zh-CN 的 refused：状态「已拒绝返修」，没有按钮", async () => {
     const { Page } = await loadAssignment();
 
