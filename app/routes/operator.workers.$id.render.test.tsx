@@ -8,6 +8,7 @@ import { createRoutesStub } from "react-router";
 import { describe, expect, it } from "vitest";
 
 import type { Lang } from "../i18n";
+import type { WorkerBankAccountView } from "../operator/worker-bank-account-section";
 import type { WorkerIdentityView } from "../operator/worker-identity-section";
 import type { WorkerReliabilityView } from "../operator/worker-reliability-section";
 import {
@@ -38,6 +39,7 @@ type LoaderData = {
     expiresLabel: string;
   }>;
   identity: WorkerIdentityView;
+  bankAccount: WorkerBankAccountView | null;
   reliability: WorkerReliabilityView;
 };
 
@@ -78,13 +80,16 @@ const NO_RELIABILITY: WorkerReliabilityView = {
 };
 
 function renderPage(
-  input: Omit<LoaderData, "identity" | "reliability"> &
-    Partial<Pick<LoaderData, "reliability">>,
+  input: Omit<LoaderData, "identity" | "reliability" | "bankAccount"> &
+    Partial<Pick<LoaderData, "reliability" | "bankAccount">>,
 ): string {
   const data: LoaderData = {
     ...input,
     identity: NO_IDENTITY,
     reliability: input.reliability ?? NO_RELIABILITY,
+    // 银行账户区块（#2825）不是这里的测点：默认给「未填写」的 null；
+    // 要看卡片渲染的用例自己传（用例在 operator.workers.$id.test.ts）。
+    bankAccount: input.bankAccount ?? null,
   };
   const Stub = createRoutesStub([
     {

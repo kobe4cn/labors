@@ -67,6 +67,12 @@ const zhCN: Record<keyof typeof enOperatorWorkers, string> = {
   // .type.*；签证号码不在本页显示。
   "operator.workers.detail.identity.workRightsType": "工作权利类型",
   "operator.workers.detail.identity.visaExpiresOn": "签证到期日",
+  // 工作权利证明文件（#2825，UAT R4 Q2）：与证件照同一套 /photos/:ref
+  // 访问控制（只有 Operator 能打开，其他人 404）。按保留期删除的显示
+  // 「已删除」，没上传或 ref 形状不合格整行不渲染。
+  "operator.workers.detail.identity.workRightsProof": "工作权利证明",
+  "operator.workers.detail.identity.workRightsProofAlt": "工人提交的工作权利证明",
+  "operator.workers.detail.identity.workRightsProofDeleted": "工作权利证明已删除",
   // 「调查中，暂停删除」标记（#2650，15c/15）：标记表单（原因必填）与
   // 标记显示（标记人、时间、原因）。原因可能含个人信息（ADR 0021），
   // 只在本页回显 Operator 填的原文，不进日志。
@@ -83,6 +89,14 @@ const zhCN: Record<keyof typeof enOperatorWorkers, string> = {
   "operator.workers.detail.identity.hold.error.reasonTooLong": "原因不能超过 500 字。",
   "operator.workers.detail.identity.hold.error.invalidCharacters":
     "原因不合法：不能为空，也不能包含控制字符。",
+  // 银行账户卡片（#2825，UAT R4 Q2）：只有掩码（ADR 0015：完整账号只在
+  // 财务的 Payout 页面出现），general 与 finance 两档都显示；没填过显示
+  // 「未填写银行账户」。
+  "operator.workers.detail.bank.title": "银行账户",
+  "operator.workers.detail.bank.accountName": "户名",
+  "operator.workers.detail.bank.accountNumber": "账号",
+  "operator.workers.detail.bank.updatedAt": "更新时间",
+  "operator.workers.detail.bank.empty": "未填写银行账户",
   // Reliability 区块（#2820，UAT R4 G2-a）：只读，口径与 Worker 自己的
   // /worker/me（worker.me.reliability.*）一致，术语照抄。「已撤销，已还
   // {n} 分」一行是本页新增：Worker 侧按 #2692 直接跳过撤销的 No-show，
