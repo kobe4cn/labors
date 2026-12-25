@@ -1,11 +1,20 @@
-// Operator 全局费率页（#2934，费率 2a/6，ADR 0033）：只读展示当前生效的
-// Service Fee 与支付手续费、待生效的排期与历史排期。排期只追加：同一生效
-// 时刻后录入的一条生效（effectiveFeeRates 同刻取 createdAt 最晚），前一条
-// 由 groupFeeRateSchedules 从数据推出 superseded，页面标「已被替代」，
-// 不加状态列。排期表单和撤销由 #2936 接上。
-// 财务门禁（ADR 0006）：布局 loader 只挡非 Operator，这里 loader 自己
-// requireOperator(request, "finance")（两个 loader 并行执行，见 app/routes.ts）。
-import { useLoaderData } from "react-router";
+// Operator 全局费率页（#2934 / #2936，费率 2a+2c/6，ADR 0033）：展示当前
+// 生效的 Service Fee 与支付手续费、待生效的排期与历史排期；财务在页上排期
+// 新费率与撤销未生效排期。排期只追加：同一生效时刻后录入的一条生效
+// （effectiveFeeRates 同刻取 createdAt 最晚），前一条由 groupFeeRateSchedules
+// 从数据推出 superseded，页面标「已被替代」，不加状态列；撤销 = 在同一生效
+// 时刻追加一条「目标生效前一刻的值」，原排期由此标「已被替代」。
+// 财务门禁（ADR 0006）：布局 loader 只挡非 Operator，这里 loader 与 action
+// 各自 requireOperator(request, "finance")（两个 loader 并行执行，见
+// app/routes.ts；action 的门禁不能靠页面隐藏表单）。
+import {
+  data,
+  Form,
+  redirect,
+  useActionData,
+  useLoaderData,
+  useNavigation,
+} from "react-router";
 import type { ReactNode } from "react";
 import type { Route } from "./+types/operator.fee-rates";
 
@@ -15,16 +24,33 @@ import {
   groupFeeRateSchedules,
   type FeeRateScheduleRow,
 } from "../core/fee-rates";
-import type { ServiceFeeRate } from "../core/ports";
+import type { ServiceFeeRate, User } from "../core/ports";
 import { getServerRepository } from "../db/repository.server";
+import { readFormData } from "../form.server";
+import { formResultOf } from "../form-result";
+import { rejectCrossSitePost } from "../http.server";
 import { t, type Lang } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { formatServiceFeeRate } from "../i18n/service-fee-format";
+import { singleString } from "../operator/category-form";
+import {
+  parseFeeRateForm,
+  validateFeeRateForm,
+  type FeeRateFormField,
+  type FeeRateFormErrorCode,
+} from "../operator/fee-rate-form";
 import { loadUserNames } from "../operator/user-names";
+import { Alert } from "../ui/alert";
+import { Button } from "../ui/button";
 import { Card, CardHeader, CardTitle } from "../ui/card";
 import { DataTable, type DataTableColumn } from "../ui/data-table";
+import { Field, Input } from "../ui/field";
 import { PageHeader } from "../ui/page-header";
+
+/** 页面路径：表单的 action 固定提交到这里（无查询参数），保存成功后
+ *  redirect ?saved=1，之后的提交不再把成功参数带过去（#1896 同款）。 */
+const PAGE_PATH = "/operator/fee-rates";
 
 /** 一条费率的展示串：比例与固定额都是 0 时是「不收（平台承担）」
  * （GLOSSARY「Payment Fee」：设为 0 时由平台承担），否则「x% + NZ$y」。 */
@@ -67,7 +93,6 @@ function viewRow(
 }
 
 export async function loader({ request }: Route.LoaderArgs) {
-  // 只做门禁，页面不展示操作人信息：本页只读、不下发 id（见 viewRow）。
   await requireOperator(request, "finance");
   const lang = await getLang(request);
   const repo = getServerRepository();
@@ -85,15 +110,135 @@ export async function loader({ request }: Route.LoaderArgs) {
     ),
     lang,
   );
+  // 保存成功的提示靠 URL 参数（#1112 decided：不能用进程内 flash，
+  // 多实例约束）。
+  const saved = new URL(request.url).searchParams.get("saved") === "1";
   return {
     lang,
+    saved,
     current: {
       serviceFee: rateText(current.serviceFee, lang),
       paymentFee: rateText(current.paymentFee, lang),
     },
+    // 待生效行下发 id：撤销表单把它放进隐藏字段（不整行展示裸 id）。
     pending: pending.map((row) => viewRow(row, lang, nameOf)),
     history: history.map((row) => viewRow(row, lang, nameOf)),
   };
+}
+
+/** 排期（intent=schedule）的 400：错误落字段、原值回填。 */
+type ScheduleRejection = {
+  intent: "schedule";
+  errors: Partial<Record<FeeRateFormField, FeeRateFormErrorCode>>;
+  values: Record<FeeRateFormField, string>;
+};
+
+/** 撤销（intent=revoke）的 400：没有可撤销的目标，给一句整页提示。 */
+type RevokeRejection = { intent: "revoke"; error: "notRevocable" };
+
+/** 校验失败回 400、成功交给 action 包 redirect（同 operator.open-phases
+ *  的写法：return data / return redirect，不混在 helper 里）。 */
+type Outcome<Payload> = { ok: false; payload: Payload } | { ok: true };
+
+async function scheduleFeeRates(
+  form: FormData,
+  user: User,
+): Promise<Outcome<ScheduleRejection>> {
+  const now = new Date();
+  const parsed = parseFeeRateForm(form, now);
+  if (!parsed.ok) {
+    return {
+      ok: false,
+      payload: { intent: "schedule", errors: parsed.errors, values: parsed.values },
+    };
+  }
+  // createdBy / createdAt 由 action 补（表单不收）：录入人是当前财务。
+  const input = {
+    effectiveFrom: parsed.effectiveFrom,
+    rates: parsed.rates,
+    createdBy: user.id,
+    createdAt: now,
+  };
+  const valid = validateFeeRateForm(input, now);
+  if (!valid.ok) {
+    return {
+      ok: false,
+      payload: {
+        intent: "schedule",
+        errors: { [valid.field]: valid.code },
+        values: parsed.values,
+      },
+    };
+  }
+  await getServerRepository().appendFeeRateSchedule(input);
+  return { ok: true };
+}
+
+/**
+ * 撤销一条未生效排期（ADR 0033 第 3 条）：不删行，在同一生效时刻追加
+ * 一条「目标生效前 1ms 的生效值」，原排期由 groupFeeRateSchedules 由此
+ * 标「已被替代」（同刻、createdAt 更晚）。createdAt 取
+ * max(now, target.createdAt + 1ms)：同毫秒会让「严格更晚」判定失败。
+ * 不加锁：最坏并发撤出两条同值追加行，生效结果不变（多条待生效时「当前
+ * 值」按目标生效前一刻取，见 ADR 0033「追加当前值」）。
+ */
+async function revokeFeeRateSchedule(
+  form: FormData,
+  user: User,
+): Promise<Outcome<RevokeRejection>> {
+  const now = new Date();
+  const repo = getServerRepository();
+  const all = await repo.listFeeRateSchedules();
+  const id = singleString(form, "id");
+  const { pending } = groupFeeRateSchedules(all, now);
+  // 目标必须还在待生效且未被替代：已生效（进了 history）、已被替代或
+  // id 不存在（含控制字符等脏值）都 400 不写库。
+  const target =
+    id === null
+      ? undefined
+      : pending.find((row) => row.id === id && !row.superseded);
+  if (target === undefined) {
+    return {
+      ok: false,
+      payload: { intent: "revoke", error: "notRevocable" },
+    };
+  }
+  await repo.appendFeeRateSchedule({
+    effectiveFrom: target.effectiveFrom,
+    rates: effectiveFeeRates(all, new Date(target.effectiveFrom.getTime() - 1)),
+    createdBy: user.id,
+    createdAt: new Date(Math.max(now.getTime(), target.createdAt.getTime() + 1)),
+  });
+  return { ok: true };
+}
+
+export async function action({ request }: Route.ActionArgs) {
+  // 先挡来源再动库。403 要 throw 交给 ErrorBoundary：return 裸 Response
+  // 会变成 actionData（空 body 解析成 ""），组件取属性就 500（#226）。
+  const forbidden = rejectCrossSitePost(request);
+  if (forbidden) {
+    throw forbidden;
+  }
+  const user = await requireOperator(request, "finance");
+  const form = await readFormData(request);
+  // 排期与撤销共用一个 action，按隐藏字段 intent 分流（#1896 同款）；
+  // 其他 intent（含 File / 重复键）是篡改，400 交错误页。
+  switch (singleString(form, "intent")) {
+    case "schedule": {
+      const result = await scheduleFeeRates(form, user);
+      return result.ok
+        ? redirect(`${PAGE_PATH}?saved=1`)
+        : data(result.payload, { status: 400 });
+    }
+    case "revoke": {
+      const result = await revokeFeeRateSchedule(form, user);
+      return result.ok
+        ? redirect(`${PAGE_PATH}?saved=1`)
+        : data(result.payload, { status: 400 });
+    }
+    default:
+      throw data(null, { status: 400 });
+  }
 }
 
 export function meta({ loaderData }: Route.MetaArgs) {
@@ -109,9 +254,14 @@ function supersedeWrap(row: FeeRateViewRow, content: ReactNode) {
   );
 }
 
-/** 排期表（待生效 / 历史共用）：生效时刻带「已被替代」标记，不加状态列。 */
-function scheduleColumns(lang: Lang): DataTableColumn<FeeRateViewRow>[] {
-  return [
+/** 排期表（待生效 / 历史共用）：生效时刻带「已被替代」标记，不加状态
+ *  列。待生效多一列「撤销」——只对待生效且未被替代的行给撤销表单
+ * （已生效 / 已被替代 / 历史行都不给，服务端同样挡，见 action）。 */
+function scheduleColumns(
+  lang: Lang,
+  options: { withRevoke?: boolean } = {},
+): DataTableColumn<FeeRateViewRow>[] {
+  const columns: DataTableColumn<FeeRateViewRow>[] = [
     {
       key: "effectiveFrom",
       header: t(lang, "operator.feeRates.column.effectiveFrom"),
@@ -151,10 +301,55 @@ function scheduleColumns(lang: Lang): DataTableColumn<FeeRateViewRow>[] {
       render: (row) => supersedeWrap(row, row.enteredAt),
     },
   ];
+  if (options.withRevoke) {
+    columns.push({
+      key: "revoke",
+      header: "",
+      render: (row) =>
+        row.superseded ? null : (
+          // 撤销也是改状态的 POST：intent 与 id 走隐藏字段，同源校验与
+          // 财务门禁在 action 里做（不依赖页面只给这一个表单）。
+          <Form method="post" action={PAGE_PATH}>
+            <input type="hidden" name="intent" value="revoke" />
+            <input type="hidden" name="id" value={row.id} />
+            <Button type="submit" variant="secondary">
+              {t(lang, "operator.feeRates.revoke")}
+            </Button>
+          </Form>
+        ),
+    });
+  }
+  return columns;
 }
 
 export default function OperatorFeeRatesPage() {
-  const { lang, current, pending, history } = useLoaderData<typeof loader>();
+  const { lang, saved, current, pending, history } = useLoaderData<
+    typeof loader
+  >();
+  const actionData = useActionData<typeof action>();
+  const navigation = useNavigation();
+  const submitting =
+    navigation.state === "submitting" && navigation.formMethod === "POST";
+
+  // 400（errors + values）时回填用户输入；首次进入表单各框为空。
+  // actionData 经 formResultOf 只认对象：非对象值（如 ""）当作没有。
+  const formResult = formResultOf(actionData);
+  const scheduleForm =
+    formResult !== undefined && formResult.intent === "schedule"
+      ? formResult
+      : undefined;
+  const revokeFailed =
+    formResult !== undefined && formResult.intent === "revoke";
+  const errors = scheduleForm?.errors ?? {};
+  const errorFor = (field: FeeRateFormField): string | undefined => {
+    const code = errors[field];
+    return code === undefined
+      ? undefined
+      : t(lang, `operator.feeRates.error.${code}`);
+  };
+  const valueFor = (field: FeeRateFormField): string =>
+    scheduleForm?.values[field] ?? "";
+
   return (
     <div className="flex flex-col gap-6">
       <PageHeader
@@ -186,13 +381,136 @@ export default function OperatorFeeRatesPage() {
           </div>
         </dl>
       </Card>
+      {/* 本次提交 400（任一表单）说明没保存：即使 loader 数据仍带着上次
+         的 saved（4xx 后不重跑 loader），也不显示成功提示，免得和字段
+         错误同时出现、让人以为非法值已存上（#1896 同款）。 */}
+      {saved && formResult === undefined ? (
+        <Alert tone="success">{t(lang, "operator.feeRates.saved")}</Alert>
+      ) : null}
+      {revokeFailed ? (
+        <Alert tone="destructive">{t(lang, "operator.feeRates.revokeError")}</Alert>
+      ) : null}
+      {/* 排期表单：生效日期与时间（新西兰时间）或勾「立即生效」，加
+          四个数（比例 / 固定额 × Service Fee / 支付手续费）。 */}
+      <Form method="post" action={PAGE_PATH}>
+        {/* intent 分流必带：action 按 intent 分派排期 / 撤销（撤销表单
+            同款，见 scheduleColumns）。 */}
+        <input type="hidden" name="intent" value="schedule" />
+        <Card>
+          <CardHeader>
+            <CardTitle>{t(lang, "operator.feeRates.form.title")}</CardTitle>
+          </CardHeader>
+          <p className="mt-1 text-sm text-muted-foreground">
+            {t(lang, "operator.feeRates.form.description")}
+          </p>
+          <div className="mt-4 grid gap-4 sm:grid-cols-2">
+            <Field
+              label={t(lang, "operator.feeRates.form.effectiveDate")}
+              error={errorFor("effectiveDate")}
+            >
+              {(control) => (
+                <Input
+                  {...control}
+                  name="effectiveDate"
+                  type="date"
+                  defaultValue={valueFor("effectiveDate")}
+                />
+              )}
+            </Field>
+            <Field
+              label={t(lang, "operator.feeRates.form.effectiveTime")}
+              error={errorFor("effectiveTime")}
+            >
+              {(control) => (
+                <Input
+                  {...control}
+                  name="effectiveTime"
+                  type="time"
+                  defaultValue={valueFor("effectiveTime")}
+                />
+              )}
+            </Field>
+            <Field
+              label={t(lang, "operator.feeRates.form.serviceFeePercent")}
+              error={errorFor("serviceFeePercent")}
+            >
+              {(control) => (
+                <Input
+                  {...control}
+                  name="serviceFeePercent"
+                  inputMode="decimal"
+                  defaultValue={valueFor("serviceFeePercent")}
+                />
+              )}
+            </Field>
+            <Field
+              label={t(lang, "operator.feeRates.form.serviceFeeFixed")}
+              error={errorFor("serviceFeeFixed")}
+            >
+              {(control) => (
+                <Input
+                  {...control}
+                  name="serviceFeeFixed"
+                  inputMode="decimal"
+                  defaultValue={valueFor("serviceFeeFixed")}
+                />
+              )}
+            </Field>
+            <Field
+              label={t(lang, "operator.feeRates.form.paymentFeePercent")}
+              error={errorFor("paymentFeePercent")}
+            >
+              {(control) => (
+                <Input
+                  {...control}
+                  name="paymentFeePercent"
+                  inputMode="decimal"
+                  defaultValue={valueFor("paymentFeePercent")}
+                />
+              )}
+            </Field>
+            <Field
+              label={t(lang, "operator.feeRates.form.paymentFeeFixed")}
+              error={errorFor("paymentFeeFixed")}
+            >
+              {(control) => (
+                <Input
+                  {...control}
+                  name="paymentFeeFixed"
+                  inputMode="decimal"
+                  defaultValue={valueFor("paymentFeeFixed")}
+                />
+              )}
+            </Field>
+          </div>
+          <label className="mt-4 flex min-h-11 items-center gap-2 text-sm text-foreground">
+            <input
+              type="checkbox"
+              name="immediate"
+              value="on"
+              defaultChecked={valueFor("immediate") !== ""}
+              className="size-4 accent-primary"
+            />
+            <span>{t(lang, "operator.feeRates.form.immediate")}</span>
+          </label>
+          <div className="mt-6">
+            <Button
+              type="submit"
+              loading={submitting}
+              loadingLabel={t(lang, "operator.categoryEdit.saving")}
+            >
+              {t(lang, "operator.categoryEdit.save")}
+            </Button>
+          </div>
+        </Card>
+      </Form>
       <Card>
         <CardHeader>
           <CardTitle>{t(lang, "operator.feeRates.pending.title")}</CardTitle>
         </CardHeader>
         <div className="mt-4">
           <DataTable
-            columns={scheduleColumns(lang)}
+            columns={scheduleColumns(lang, { withRevoke: true })}
             rows={pending}
             getRowKey={(row) => row.id}
             empty={t(lang, "operator.feeRates.pending.empty")}

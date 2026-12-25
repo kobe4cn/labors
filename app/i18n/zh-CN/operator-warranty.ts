@@ -32,6 +32,12 @@ const zhCN: Record<keyof typeof enOperatorWarranty, string> = {
   "operator.warranty.detail.claim": "申请",
   "operator.warranty.detail.description": "说明",
   "operator.warranty.detail.descriptionLang": "原文语言",
+  // 返修凭证（#2804）：原 Worker 已提交返修时 Claim 卡片显示提交时间、
+  // 照片与说明。说明是用户内容：只显示原文（不翻译），标原文语言。
+  "operator.warranty.detail.repairSubmittedAt": "返修提交时间",
+  "operator.warranty.detail.repairPhotos": "返修照片",
+  "operator.warranty.detail.repairNote": "返修说明",
+  "operator.warranty.detail.repairPhotoAlt": "返修照片",
   // 指向挡住另派的那张 Claim 的链接（#1698）。
   "operator.warranty.detail.blockingClaimLink": "查看那张申请",
   "operator.warranty.repair.title": "返修单",

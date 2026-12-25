@@ -100,6 +100,8 @@ const ASSIGNEE_ID = "worker-1";
 const RAISED_AT = new Date("2026-12-08T08:00:00.000Z");
 const ASSIGNED_AT = new Date("2026-12-09T08:00:00.000Z");
 const TIMED_OUT_AT = new Date("2026-12-10T08:00:00.000Z");
+// 返修凭证（#2804）的提交时间：en 下 11 Dec 2026, 9:00 pm（口径同上）。
+const SUBMITTED_AT = new Date("2026-12-11T08:00:00.000Z");
 const DESCRIPTION = "Tap is leaking again after the repair.";
 
 async function createUser(
@@ -1011,6 +1013,10 @@ const DETAIL: LoaderData = {
   blockingClaimId: null,
   // 手拼数据没有 Dispute：不出「查看 Dispute」链接（#2026）。
   hasWarrantyDispute: false,
+  // 没有返修提交（#2804）：整块不渲染。
+  repairSubmittedAt: null,
+  repairPhotos: [],
+  repairNote: null,
 };
 
 /** reassigned 的详情页数据：带一张 assigned 的返修单。 */
@@ -1201,6 +1207,84 @@ describe("详情页（loader → 页面）：非财务的 Operator 看不到两�
     const reassignedHtml = renderPage(reassignedPage);
     expect(h1s(reassignedHtml)).toEqual(["Warranty claim"]);
     expect(buttons(reassignedHtml)).toEqual(["Cancel reassignment", "Cancel", "Cancel reassignment"]);
+  });
+});
+
+// 返修凭证（#2804，UAT R4 G4）：Claim 卡片在 dl 后出返修块——有返修
+// 提交（原 Worker 提交返修）时显示「返修提交于」时间、照片和说明；没有
+// 时整块不渲染。说明只给原文（Operator 不看译文），原文语言按
+// supportedLang 标出。
+describe("详情页（loader → 页面）：返修凭证（#2804）", () => {
+  /** 原 Worker 已提交返修的 Claim：2 张照片 + 中文说明（repairSubmitted
+   *  状态，提交时间 11 Dec 2026）。 */
+  async function seedRepairSubmitted(): Promise<string> {
+    await seedUsers();
+    return seedClaim({
+      status: "repairSubmitted",
+      repairSubmittedAt: SUBMITTED_AT,
+      repairPhotoRefs: ["repair-photo-1", "repair-photo-2"],
+      repairNote: { text: "已更换漏水接头", lang: "zh-CN" },
+    });
+  }
+
+  it("有返修提交：loader 下发提交时间、2 条 /photos/ src 与说明（原文 + 原文语言），页面在 Claim 卡片里渲染三样", async () => {
+    const claimId = await seedRepairSubmitted();
+    const route = await loadRoute();
+    const cookie = await financeCookie();
+
+    const page = await route.loader(loaderArgs(claimId, cookie));
+    expect(page).toMatchObject({
+      claimId,
+      // 时间是格式化好的展示串，不是 ISO 时刻。
+      repairSubmittedAt: "11 Dec 2026, 9:00 pm",
+      repairPhotos: [
+        { src: "/photos/repair-photo-1" },
+        { src: "/photos/repair-photo-2" },
+      ],
+      repairNote: { text: "已更换漏水接头", lang: "zh-CN" },
+    });
+    const html = renderPage(page);
+
+    // 先断言 Claim 卡片存在且唯一，否定断言才有定位（#1101）。
+    expect(h1s(html)).toEqual(["Warranty claim"]);
+    expect(h2s(html)).toEqual(["Claim"]);
+    // 时间行：标签 + 格式化好的串。
+    expect(html).toContain("Repair submitted at");
+    expect(html).toContain("11 Dec 2026, 9:00 pm");
+    // 照片按元素数：恰好 2 张、alt 相同（「Repair photo」），包在指向
+    // 原图的 <a> 里（点开大图 = 新标签页打开 /photos/<ref>）。
+    const photos =
+      html.match(/<a [^>]*href="(\/photos\/[^"]+)"[^>]*><img [^>]*alt="Repair photo"/g) ?? [];
+    expect(photos).toHaveLength(2);
+    expect(photos.every((photo) => photo.includes('target="_blank"'))).toBe(
+      true,
+    );
+    // 说明：原文恰好一处，原文语言标出来（common.lang.zh-CN）。
+    expect(html.match(/已更换漏水接头/g)).toHaveLength(1);
+    expect(html).toContain("简体中文");
+  });
+
+  it("没有返修提交：loader 三项都是空值，页面没有返修块", async () => {
+    const claimId = await seedRefused();
+    const route = await loadRoute();
+    const cookie = await financeCookie();
+
+    const page = await route.loader(loaderArgs(claimId, cookie));
+    expect(page).toMatchObject({
+      claimId,
+      repairSubmittedAt: null,
+      repairPhotos: [],
+      repairNote: null,
+    });
+    const html = renderPage(page);
+
+    // 先断言 Claim 卡片存在且唯一，否定断言才有定位（#1101）。
+    expect(h1s(html)).toEqual(["Warranty claim"]);
+    // refused 的 Claim 另带财务的另派表单卡（本票不改）。
+    expect(h2s(html)).toEqual(["Claim", "Reassign repair"]);
+    expect(html).not.toContain("Repair submitted at");
+    expect(html).not.toContain('alt="Repair photo"');
+    expect(html).not.toContain("Repair note");
   });
 });
 

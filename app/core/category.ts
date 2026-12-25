@@ -1,6 +1,7 @@
 import type { Cents } from "./money";
 import { assertCents } from "./money";
-import type { Category, CategorySnapshot, ServiceFeeRate } from "./ports";
+import type { Category, CategorySnapshot, FeeRates, ServiceFeeRate } from "./ports";
+import { DEFAULT_FEE_RATES } from "./fee-rates";
 import { DEFAULT_MIN_PHOTOS } from "./photo-limits";
 
 /**
@@ -35,8 +36,17 @@ export function serviceFeeFor(price: Cents, rate: ServiceFeeRate): Cents {
   return assertCents(Math.round(product / 10_000) + assertCents(rate.fixed));
 }
 
-/** Category 的参数快照（#173 只做存储）：去掉 id / sortOrder / active，带上 categoryId。 */
-export function snapshotOf(category: Category): CategorySnapshot {
+/**
+ * Category 的参数快照（#173 只做存储）：去掉 id / sortOrder / active，带上 categoryId。
+ * rates 是发布时刻生效的全局费率（#2939）：支付手续费始终跟随全局
+ * （GLOSSARY Payment Fee），按当时生效的值写进快照；Category 不能单独
+ * 设置支付手续费。serviceFeeRate 本票仍取 Category 自己的值（是否跟随
+ * 全局的取值在费率系列的下一片接上）。rates 缺省用初始全局费率。
+ */
+export function snapshotOf(
+  category: Category,
+  rates: FeeRates = DEFAULT_FEE_RATES,
+): CategorySnapshot {
   const snapshot: CategorySnapshot = {
     categoryId: category.id,
     callOutFee: category.callOutFee,
@@ -44,6 +54,7 @@ export function snapshotOf(category: Category): CategorySnapshot {
     warrantyDays: category.warrantyDays,
     serviceFeeRate: { ...category.serviceFeeRate },
     evidenceType: category.evidenceType,
+    paymentFeeRate: { ...rates.paymentFee },
   };
   if (category.priceGuide !== undefined) {
     snapshot.priceGuide = { ...category.priceGuide };

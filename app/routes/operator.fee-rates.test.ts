@@ -5,7 +5,7 @@
 // 行录入人显示「系统」，0 费率显示「不收（平台承担）」，生效时刻与录入
 // 时间是新西兰时间的展示串），以及查库次数固定（录入人名字一次批量查）。
 // mock、账号与登录夹具和打款页测试共用（app/test/payout-routes.ts）。
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/operator.fee-rates";
 // 夹具要排在其余模块前面 import：vi.mock 提升到文件最前面，下面一 import
@@ -401,5 +401,595 @@ describe("/operator/fee-rates loader：只读展示数据", () => {
       "getUsersByIds",
       "listFeeRateSchedules",
     ]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// action（#2936）：排期 / 校验 / 撤销 / 门禁。action 里 new Date() 取「现在」，
+// 用假时钟固定，排期与到点的断言才确定（写法同 operator.bonus-candidates
+// 的 NOW 固定）。
+
+/** 固定的「现在」：新西兰时间 2026-12-25 16:00（NZDT，UTC+13）。 */
+const ACTION_NOW = new Date("2026-12-25T03:00:00.000Z");
+
+/** action 的请求参数：POST，Origin 默认同站；noOrigin 供「只带外站
+ *  Referer」的用例去掉它（headers 展开只能覆盖不能删除）。 */
+function actionArgs(
+  body: BodyInit,
+  headers: Record<string, string> = {},
+  options: { url?: string; noOrigin?: boolean } = {},
+): Route.ActionArgs {
+  const base: Record<string, string> = options.noOrigin
+    ? {}
+    : { Origin: "http://x" };
+  return {
+    request: new Request(options.url ?? PAGE_URL, {
+      method: "post",
+      body,
+      headers: { ...base, ...headers },
+    }),
+    params: {},
+    context: {},
+  } as Route.ActionArgs;
+}
+
+/** 一份合法的排期表单：1 分钟后生效（新西兰时间 16:01 = 03:01Z），
+ *  费率 6% + $0 / 3% + $0.50（与默认值不同，「新值生效」才看得出来）。 */
+function scheduleForm(): FormData {
+  const form = new FormData();
+  form.set("intent", "schedule");
+  form.set("effectiveDate", "2026-12-25");
+  form.set("effectiveTime", "16:01");
+  form.set("serviceFeePercent", "6");
+  form.set("serviceFeeFixed", "0");
+  form.set("paymentFeePercent", "3");
+  form.set("paymentFeeFixed", "0.50");
+  return form;
+}
+
+/** 排期条数（拒绝路径的「不写库」全靠它）。 */
+async function scheduleCount(): Promise<number> {
+  return (await state.repo!.listFeeRateSchedules()).length;
+}
+
+describe("action：排期", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(ACTION_NOW);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("财务排一条 1 分钟后生效的新费率：302 回 ?saved=1，待生效显示它（新西兰时刻、录入人是自己），到点后进「当前生效」", async () => {
+    const { operatorFeeRates } = await loadRoute();
+    const cookie = await loginFinance();
+
+    const result = (await operatorFeeRates.action(
+      actionArgs(scheduleForm(), { Cookie: cookie }),
+    )) as Response;
+
+    expect(result).toBeInstanceOf(Response);
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe("/operator/fee-rates?saved=1");
+
+    // 提交后：待生效一行，生效时刻按新西兰时间展示，录入人是提交的财务。
+    const data = await operatorFeeRates.loader(
+      loaderArgs({ Cookie: cookie }),
+    );
+    expect(data.pending).toHaveLength(1);
+    expect(data.pending[0].effectiveFrom).toBe(
+      formatDateTime(new Date("2026-12-25T03:01:00.000Z"), "en"),
+    );
+    expect(data.pending[0].enteredBy).toBe(t("en", userNameKey("operator-1")));
+    expect(data.pending[0].superseded).toBe(false);
+    expect(data.saved).toBe(false);
+
+    // 成功标记只认 ?saved=1（redirect 落地的 URL），普通进入不显示。
+    const saved = await operatorFeeRates.loader(
+      loaderArgs({ Cookie: cookie }, `${PAGE_URL}?saved=1`),
+    );
+    expect(saved.saved).toBe(true);
+
+    // 时间过了以后刷新：换到「当前生效」，排下的那条进历史。
+    vi.setSystemTime(new Date("2026-12-25T03:03:00.000Z"));
+    const after = await operatorFeeRates.loader(
+      loaderArgs({ Cookie: cookie }),
+    );
+    expect(after.current.serviceFee).toBe("6% + NZ$0.00");
+    expect(after.current.paymentFee).toBe("3% + NZ$0.50");
+    expect(after.pending).toHaveLength(0);
+    expect(after.history).toHaveLength(2);
+    expect(after.history[1].enteredBy).toBe(t("en", userNameKey("operator-1")));
+  });
+
+  it("勾「立即生效」提交 Service Fee 0% + $0：当前生效的 Service Fee 显示「不收（平台承担）」，支付手续费照常", async () => {
+    const { operatorFeeRates } = await loadRoute();
+    const cookie = await loginFinance();
+    const form = new FormData();
+    form.set("intent", "schedule");
+    form.set("immediate", "on");
+    form.set("serviceFeePercent", "0");
+    form.set("serviceFeeFixed", "0");
+    form.set("paymentFeePercent", "2.7");
+    form.set("paymentFeeFixed", "0.30");
+
+    const result = (await operatorFeeRates.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as Response;
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe("/operator/fee-rates?saved=1");
+
+    const data = await operatorFeeRates.loader(
+      loaderArgs({ Cookie: cookie }),
+    );
+    const notCharged = t("en", "operator.feeRates.notCharged");
+    expect(data.current.serviceFee).toBe(notCharged);
+    expect(data.current.paymentFee).toBe("2.7% + NZ$0.30");
+    // 立即生效的那条直接进历史（effectiveFrom = 提交时刻，已到点）。
+    expect(data.pending).toHaveLength(0);
+    expect(data.history).toHaveLength(2);
+  });
+
+  it("排期的 createdBy / createdAt 由 action 补：录入人是提交的财务、createdAt 是提交时刻（表单不收这两个字段）", async () => {
+    const { operatorFeeRates } = await loadRoute();
+    const cookie = await loginFinance();
+
+    await operatorFeeRates.action(
+      actionArgs(scheduleForm(), { Cookie: cookie }),
+    );
+
+    const schedules = await state.repo!.listFeeRateSchedules();
+    const appended = schedules[schedules.length - 1];
+    expect(appended.createdBy).toBe("operator-1");
+    expect(appended.createdAt.getTime()).toBe(ACTION_NOW.getTime());
+  });
+});
+
+describe("action：校验", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(ACTION_NOW);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** 跑一次排期，断言 400 且条数不变，返回落字段的错误与回填值。 */
+  async function rejectSchedule(form: FormData): Promise<{
+    errors: Record<string, string | undefined>;
+    values: Record<string, string>;
+  }> {
+    const { operatorFeeRates } = await loadRoute();
+    const cookie = await loginFinance();
+    const before = await scheduleCount();
+
+    const result = (await operatorFeeRates.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as {
+      data: {
+        errors: Record<string, string | undefined>;
+        values: Record<string, string>;
+      };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(await scheduleCount()).toBe(before);
+    return result.data;
+  }
+
+  function formWith(overrides: Record<string, string>): FormData {
+    const form = scheduleForm();
+    for (const [name, value] of Object.entries(overrides)) {
+      form.set(name, value);
+    }
+    return form;
+  }
+
+  it.each([
+    ["生效时刻早于现在（昨天 16:00）", formWith({ effectiveDate: "2026-12-24", effectiveTime: "16:00" }), "effectiveDate", "inThePast"],
+    ["日期格式不对（26-12-2026）", formWith({ effectiveDate: "26-12-2026" }), "effectiveDate", "invalidDate"],
+    ["时间格式不对（16:）", formWith({ effectiveTime: "16:" }), "effectiveDate", "invalidDate"],
+    ["生效时刻超过 366 天（2028-01-01）", formWith({ effectiveDate: "2028-01-01", effectiveTime: "10:00" }), "effectiveDate", "tooFarFuture"],
+    ["Service Fee 比例超过 30%（31）", formWith({ serviceFeePercent: "31" }), "serviceFeePercent", "percentOutOfRange"],
+    ["固定额超过 $10（10.01）", formWith({ serviceFeeFixed: "10.01" }), "serviceFeeFixed", "fixedOutOfRange"],
+    ["负数（-1）", formWith({ serviceFeePercent: "-1" }), "serviceFeePercent", "invalidNumber"],
+    ["空串", formWith({ serviceFeePercent: "" }), "serviceFeePercent", "invalidNumber"],
+    ["控制字符（TAB）", formWith({ serviceFeePercent: "\t" }), "serviceFeePercent", "invalidNumber"],
+    ["全角数字（３）", formWith({ serviceFeePercent: "３" }), "serviceFeePercent", "invalidNumber"],
+    ["不是数字（abc）", formWith({ paymentFeePercent: "abc" }), "paymentFeePercent", "invalidNumber"],
+  ] as const)("%s：400 落对应字段，不写库", async (_label, form, field, code) => {
+    const data = await rejectSchedule(form);
+    expect(data.errors[field]).toBe(code);
+    // 其他字段没有连带错误（错误只落在被灌的字段）。
+    expect(Object.keys(data.errors)).toEqual([field]);
+  });
+
+  it("非字符串（File）：400 落字段、回填空串，不写库", async () => {
+    const form = scheduleForm();
+    form.set("serviceFeePercent", new File(["evil"], "evil.txt", { type: "text/plain" }));
+
+    const data = await rejectSchedule(form);
+    expect(data.errors.serviceFeePercent).toBe("invalidNumber");
+    expect(data.values.serviceFeePercent).toBe("");
+  });
+
+  it("同名字段提交两次：400 落字段、回填空串，不写库", async () => {
+    const form = scheduleForm();
+    form.append("paymentFeeFixed", "0.30");
+    form.append("paymentFeeFixed", "0.50");
+
+    const data = await rejectSchedule(form);
+    expect(data.errors.paymentFeeFixed).toBe("invalidNumber");
+    expect(data.values.paymentFeeFixed).toBe("");
+  });
+
+  it("非法值原样回填（values 带回用户输入，改一个字符就行）", async () => {
+    const data = await rejectSchedule(formWith({ serviceFeePercent: "31" }));
+    expect(data.values.serviceFeePercent).toBe("31");
+    expect(data.values.paymentFeePercent).toBe("3");
+  });
+
+  it("不认识的 intent（含 File / 重复键）：400，不写库", async () => {
+    const { operatorFeeRates } = await loadRoute();
+    const cookie = await loginFinance();
+    const before = await scheduleCount();
+
+    for (const form of [
+      formWith({ intent: "evil" }),
+      (() => {
+        const duplicated = scheduleForm();
+        duplicated.append("intent", "schedule");
+        return duplicated;
+      })(),
+      (() => {
+        const file = scheduleForm();
+        file.set("intent", new File(["evil"], "evil.txt", { type: "text/plain" }));
+        return file;
+      })(),
+    ]) {
+      const caught = await catchThrown(() =>
+        operatorFeeRates.action(actionArgs(form, { Cookie: cookie })),
+      );
+      expect(thrownStatus(caught)).toBe(400);
+    }
+    expect(await scheduleCount()).toBe(before);
+  });
+});
+
+describe("action：撤销", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(ACTION_NOW);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  // 两条待生效：A 在 1 小时后（T1）生效、费率 OTHER_RATES；B 在 2 小时后
+  // （T2）、费率 RATES_B。撤销 B 时「目标前一刻的值」是 A 的费率——不是
+  // 当时的当前生效值（默认 5% / 2.7%），两个断言才能分开。
+  const T1 = new Date("2026-12-25T04:00:00.000Z");
+  const T2 = new Date("2026-12-25T05:00:00.000Z");
+  const RATES_B: FeeRates = {
+    serviceFee: { bps: 900, fixed: 0 },
+    paymentFee: { bps: 300, fixed: 10 },
+  };
+
+  function revokeForm(id: string): FormData {
+    const form = new FormData();
+    form.set("intent", "revoke");
+    form.set("id", id);
+    return form;
+  }
+
+  /** 造 A、B 两条待生效（fake 不校验，直接写越界时刻也行）。 */
+  async function appendTwoPending(): Promise<{ a: string; b: string }> {
+    await appendSchedule({
+      effectiveFrom: T1,
+      rates: OTHER_RATES,
+      createdBy: "operator-1",
+      createdAt: new Date("2026-12-24T00:00:00.000Z"),
+    });
+    await appendSchedule({
+      effectiveFrom: T2,
+      rates: RATES_B,
+      createdBy: "operator-1",
+      createdAt: new Date("2026-12-24T01:00:00.000Z"),
+    });
+    const schedules = await state.repo!.listFeeRateSchedules();
+    return {
+      a: schedules.find((s) => s.effectiveFrom.getTime() === T1.getTime())!.id,
+      b: schedules.find((s) => s.effectiveFrom.getTime() === T2.getTime())!.id,
+    };
+  }
+
+  it("撤销后一条待生效：同一生效时刻追加一条，rates 等于目标前一刻的值（前一条的费率，不是当时的当前生效值）", async () => {
+    const { operatorFeeRates } = await loadRoute();
+    const cookie = await loginFinance();
+    const { b } = await appendTwoPending();
+    const before = await scheduleCount();
+
+    const result = (await operatorFeeRates.action(
+      actionArgs(revokeForm(b), { Cookie: cookie }),
+    )) as Response;
+
+    expect(result).toBeInstanceOf(Response);
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe("/operator/fee-rates?saved=1");
+
+    // 只追加：多出一行，且与目标同刻。
+    const after = await state.repo!.listFeeRateSchedules();
+    expect(after).toHaveLength(before + 1);
+    const sameTime = after.filter(
+      (s) => s.effectiveFrom.getTime() === T2.getTime(),
+    );
+    expect(sameTime).toHaveLength(2);
+    const appended = sameTime.find((s) => s.id !== b)!;
+    // 值等于撤销前一刻的生效值 = A 的费率；若错取「当前生效值」会是
+    // 默认的 5% / 2.7%，断言即可分开。
+    expect(appended.rates).toEqual(OTHER_RATES);
+    expect(appended.createdBy).toBe("operator-1");
+    // 「已被替代」要求 createdAt 严格更晚：max(now, 目标.createdAt + 1ms)。
+    const target = await state.repo!.listFeeRateSchedules().then((all) =>
+      all.find((s) => s.id === b)!,
+    );
+    expect(appended.createdAt.getTime()).toBe(
+      Math.max(ACTION_NOW.getTime(), target.createdAt.getTime() + 1),
+    );
+
+    // 页面上原那条显示「已被替代」，新条不标（同刻按 createdAt 升序）。
+    const data = await operatorFeeRates.loader(
+      loaderArgs({ Cookie: cookie }),
+    );
+    const pendingRows = data.pending.filter(
+      (row) => row.effectiveFrom === formatDateTime(T2, "en"),
+    );
+    expect(pendingRows).toHaveLength(2);
+    expect(pendingRows.map((row) => row.superseded)).toEqual([true, false]);
+  });
+
+  it("撤销后到点：生效的是旧值（目标前一刻的值），被撤那条的费率不再生效", async () => {
+    const { operatorFeeRates } = await loadRoute();
+    const cookie = await loginFinance();
+    const { b } = await appendTwoPending();
+
+    await operatorFeeRates.action(
+      actionArgs(revokeForm(b), { Cookie: cookie }),
+    );
+
+    vi.setSystemTime(new Date(T2.getTime() + 60_000));
+    const data = await operatorFeeRates.loader(
+      loaderArgs({ Cookie: cookie }),
+    );
+    // A 的费率（= 撤销行带进去的旧值），不是 B 的 9% / 3% + NZ$0.10。
+    expect(data.current.serviceFee).toBe("1% + NZ$0.05");
+    expect(data.current.paymentFee).toBe("2% + NZ$0.06");
+  });
+
+  // 目标 createdAt 等于「现在」时，max(now, 目标.createdAt + 1ms) 走 +1ms 那边：
+  // 少了这 1ms，撤销行与目标同毫秒，「已被替代」的严格更晚判定失效，
+  // 撤销等于没撤，到点后生效的仍是被撤那条的费率。
+  it("目标 createdAt 等于现在：撤销行 createdAt = 目标 + 1ms，目标显示已被替代，到点后生效旧值", async () => {
+    const { operatorFeeRates } = await loadRoute();
+    const cookie = await loginFinance();
+    await appendSchedule({
+      effectiveFrom: T1,
+      rates: OTHER_RATES,
+      createdBy: "operator-1",
+      createdAt: new Date("2026-12-24T00:00:00.000Z"),
+    });
+    await appendSchedule({
+      effectiveFrom: T2,
+      rates: RATES_B,
+      createdBy: "operator-1",
+      createdAt: ACTION_NOW,
+    });
+    const target = (await state.repo!.listFeeRateSchedules()).find(
+      (s) => s.effectiveFrom.getTime() === T2.getTime(),
+    )!;
+    expect(target.createdAt.getTime()).toBe(ACTION_NOW.getTime());
+
+    vi.setSystemTime(ACTION_NOW);
+    const result = (await operatorFeeRates.action(
+      actionArgs(revokeForm(target.id), { Cookie: cookie }),
+    )) as Response;
+    expect(result.status).toBe(302);
+
+    const appended = (await state.repo!.listFeeRateSchedules()).find(
+      (s) => s.effectiveFrom.getTime() === T2.getTime() && s.id !== target.id,
+    )!;
+    expect(appended.createdAt.getTime()).toBe(target.createdAt.getTime() + 1);
+
+    const data = await operatorFeeRates.loader(
+      loaderArgs({ Cookie: cookie }),
+    );
+    const targetRow = data.pending.find((row) => row.id === target.id)!;
+    expect(targetRow.superseded).toBe(true);
+
+    vi.setSystemTime(new Date(T2.getTime() + 60_000));
+    const later = await operatorFeeRates.loader(
+      loaderArgs({ Cookie: cookie }),
+    );
+    // A 的费率（撤销前一刻的值），不是被撤 B 的 9% / 3% + NZ$0.10。
+    expect(later.current.serviceFee).toBe("1% + NZ$0.05");
+    expect(later.current.paymentFee).toBe("2% + NZ$0.06");
+  });
+
+  it("撤销已生效的排期：400（notRevocable），不写库", async () => {
+    const { operatorFeeRates } = await loadRoute();
+    const cookie = await loginFinance();
+    await appendSchedule({
+      effectiveFrom: new Date("2026-12-24T00:00:00.000Z"),
+      rates: OTHER_RATES,
+      createdBy: "operator-1",
+      createdAt: new Date("2026-12-23T00:00:00.000Z"),
+    });
+    const target = (await state.repo!.listFeeRateSchedules()).find(
+      (s) => s.effectiveFrom.getTime() === new Date("2026-12-24T00:00:00.000Z").getTime(),
+    )!;
+    const before = await scheduleCount();
+
+    const result = (await operatorFeeRates.action(
+      actionArgs(revokeForm(target.id), { Cookie: cookie }),
+    )) as { data: { intent: string; error: string }; init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.intent).toBe("revoke");
+    expect(result.data.error).toBe("notRevocable");
+    expect(await scheduleCount()).toBe(before);
+  });
+
+  it("撤销已被替代的排期：400，不写库", async () => {
+    const { operatorFeeRates } = await loadRoute();
+    const cookie = await loginFinance();
+    // 同刻两条：D 先录入（被 E 替代），E 不标。
+    const t3 = new Date("2026-12-25T06:00:00.000Z");
+    await appendSchedule({
+      effectiveFrom: t3,
+      rates: OTHER_RATES,
+      createdBy: "operator-1",
+      createdAt: new Date("2026-12-24T00:00:00.000Z"),
+    });
+    await appendSchedule({
+      effectiveFrom: t3,
+      rates: RATES_B,
+      createdBy: "operator-1",
+      createdAt: new Date("2026-12-24T01:00:00.000Z"),
+    });
+    const superseded = (await state.repo!.listFeeRateSchedules()).find(
+      (s) =>
+        s.effectiveFrom.getTime() === t3.getTime() &&
+        s.rates.serviceFee.bps === OTHER_RATES.serviceFee.bps,
+    )!;
+    const before = await scheduleCount();
+
+    const result = (await operatorFeeRates.action(
+      actionArgs(revokeForm(superseded.id), { Cookie: cookie }),
+    )) as { init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(await scheduleCount()).toBe(before);
+  });
+
+  it.each(["no-such-id", "", "\u0000"] as const)(
+    "撤销不存在的 id（%j）：400，不写库",
+    async (id) => {
+      const { operatorFeeRates } = await loadRoute();
+      const cookie = await loginFinance();
+      await appendTwoPending();
+      const before = await scheduleCount();
+
+      const result = (await operatorFeeRates.action(
+        actionArgs(revokeForm(id), { Cookie: cookie }),
+      )) as { init: ResponseInit };
+
+      expect(result.init.status).toBe(400);
+      expect(await scheduleCount()).toBe(before);
+    },
+  );
+});
+
+describe("action：门禁", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(ACTION_NOW);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("未登录 POST：302 到登录页，不写库", async () => {
+    const { operatorFeeRates } = await loadRoute();
+    const before = await scheduleCount();
+
+    const caught = await catchThrown(() =>
+      operatorFeeRates.action(actionArgs(scheduleForm())),
+    );
+
+    expect(thrownStatus(caught)).toBe(302);
+    const location =
+      caught instanceof Response ? caught.headers.get("Location") : null;
+    expect(location).toMatch(/^\/login\?redirectTo=/);
+    expect(await scheduleCount()).toBe(before);
+  });
+
+  it.each(
+    (
+      [
+        ["Worker", () => createUserAndLogin("worker-1", "+64210000002", "worker")],
+        [
+          "Requester",
+          () => createUserAndLogin("requester-1", "+64210000001", "requester"),
+        ],
+      ] as const
+    ).flatMap(([label, login]) =>
+      [PAGE_URL, DATA_URL].map((url) => [label, url, login] as const),
+    ),
+  )("%s POST %s：403，不写库", async (_label, url, login) => {
+    const { operatorFeeRates } = await loadRoute();
+    const cookie = await login();
+    const before = await scheduleCount();
+
+    const caught = await catchThrown(() =>
+      operatorFeeRates.action(
+        actionArgs(scheduleForm(), { Cookie: cookie }, { url }),
+      ),
+    );
+
+    expect(thrownStatus(caught)).toBe(403);
+    expect(await scheduleCount()).toBe(before);
+  });
+
+  it("general Operator POST 合法排期表单：403（费率只归财务），不写库", async () => {
+    const { operatorFeeRates } = await loadRoute();
+    const cookie = await createOperator(
+      "operator-2",
+      "+64210000005",
+      "general",
+    );
+    const before = await scheduleCount();
+
+    const caught = await catchThrown(() =>
+      operatorFeeRates.action(
+        actionArgs(scheduleForm(), { Cookie: cookie }),
+      ),
+    );
+
+    expect(thrownStatus(caught)).toBe(403);
+    expect(await scheduleCount()).toBe(before);
+  });
+
+  it.each([
+    ["外站 Origin（finance Operator）", "finance"],
+    ["只带外站 Referer（general Operator）", "general"],
+  ] as const)("%s：403，不写库（#226）", async (_label, permission) => {
+    const { operatorFeeRates } = await loadRoute();
+    const cookie =
+      permission === "finance"
+        ? await loginFinance()
+        : await createOperator("operator-2", "+64210000005", "general");
+    const before = await scheduleCount();
+
+    const caught = await catchThrown(() =>
+      operatorFeeRates.action(
+        permission === "finance"
+          ? actionArgs(scheduleForm(), {
+              Cookie: cookie,
+              Origin: "https://evil.example",
+            })
+          : actionArgs(
+              scheduleForm(),
+              { Cookie: cookie, Referer: "https://evil.example/x" },
+              { noOrigin: true },
+            ),
+      ),
+    );
+
+    // 同源检查 throw 裸 Response（不是 data()），直接读 .status。
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(403);
+    expect(await scheduleCount()).toBe(before);
   });
 });

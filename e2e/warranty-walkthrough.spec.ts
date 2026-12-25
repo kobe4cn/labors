@@ -321,6 +321,35 @@ async function expectWorkerRepairSubmitted(
   await expect(card.getByText(note, { exact: true })).toHaveCount(1);
 }
 
+/**
+ * Requester 卡片上 Worker 交的返修凭证（#2804）：状态与确认按钮照旧，
+ * 另有 Worker 交的恰好 2 张返修照片（src 都以 /photos/ 开头，写法同
+ * expectWorkerRepairSubmitted）和返修说明。Requester 页的卡片标题是
+ * 「Warranty」（Worker 页才是「Warranty Claim」）。
+ */
+async function expectRequesterRepairSubmitted(
+  page: Page,
+  description: string,
+  note: string,
+): Promise<void> {
+  await expectRequesterClaim(
+    page,
+    description,
+    "Repair submitted, waiting for your review",
+    [CONFIRM],
+    false,
+  );
+  const card = cardOf(page, "Warranty");
+  const photos = card.getByAltText("Repair photo");
+  await expect(photos).toHaveCount(2);
+  for (const src of await photos.evaluateAll((imgs) =>
+    imgs.map((img) => img.getAttribute("src")),
+  )) {
+    expect(src).toMatch(/^\/photos\//);
+  }
+  await expect(card.getByText(note, { exact: true })).toHaveCount(1);
+}
+
 /** Operator 的 Claim 详情页：三块（Claim 卡、返修单卡、另派表单）的定位。 */
 function operatorClaimDetail(page: Page) {
   return {
@@ -749,20 +778,31 @@ test.describe.serial("质保走通检查", () => {
     expect(seenByOtherWorker.status()).toBe(404);
 
     // 7. Requester：进详情，状态「Repair submitted, waiting for your
-    //    review」，有「Confirm repair is done」，没有发起表单。点了确认。
+    //    review」，确认按钮上方是 Worker 交的返修凭证：2 张照片（#2804）
+    //    和说明。票面两台手机各截一张 Requester 卡片；然后点确认。
     await step({
       shot: "07-requester-waiting-review",
       page: requester,
       enter: () => openRequesterJob(requester, job),
       verify: () =>
-        expectRequesterClaim(
+        expectRequesterRepairSubmitted(
           requester,
           description,
-          "Repair submitted, waiting for your review",
-          [CONFIRM],
-          false,
+          "已更换漏水接头",
         ),
-      act: () => confirmFromUi(requester, description),
+      act: async () => {
+        await captureDevices(
+          requester,
+          (p) => openRequesterJob(p, job),
+          (p) =>
+            expectRequesterRepairSubmitted(p, description, "已更换漏水接头"),
+          "flow1-07-requester-repair-evidence",
+          // Requester 页的卡片标题是「Warranty」，不是默认 focus 的
+          // 「Warranty Claim」（那是 Worker 页）。
+          (p) => cardOf(p, "Warranty"),
+        );
+        await confirmFromUi(requester, description);
+      },
     });
 
     // 8. Requester：进详情，状态 Closed，这条 Claim 里没有按钮；仍在质保

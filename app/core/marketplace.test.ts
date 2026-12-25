@@ -1103,6 +1103,7 @@ describe("publishJob", () => {
 
     // PRESET_CATEGORIES 里 plumbing：费率 5% + $0.30、Call-out $80、
     // 质保 90 天；priceGuide 占位为空不写键；预置接单所需 plumber（#717）。
+    // 支付手续费快照（#2939）：初始全局费率 270/30。
     expect(job.category).toEqual({
       categoryId: "plumbing",
       callOutFee: 8_000,
@@ -1111,6 +1112,7 @@ describe("publishJob", () => {
       serviceFeeRate: { bps: 500, fixed: 30 },
       evidenceType: "before-after",
       requiredCredential: "plumber",
+      paymentFeeRate: { bps: 270, fixed: 30 },
     });
     // Service Fee = 10000 × 5% 四舍五入 + 30 = 530
     const entries = await marketplace.getLedger();
@@ -1131,6 +1133,53 @@ describe("publishJob", () => {
     });
     const reread = await marketplace.getJob(job.id);
     expect(reread?.category).toEqual(job.category);
+  });
+
+  it("全局费率排期到点前后发布的 Job：快照支付手续费分别 270/30 与 300/50，已发布的读回不变（#2939）", async () => {
+    const { clock, repo, marketplace } = await setup();
+
+    // 追加一条排期（排期只追加，repo 层不做校验）：到点后全局支付
+    // 手续费改 300/50；Service Fee 顺带一起改，用来对照本票快照里的
+    // serviceFeeRate 仍取 Category 自己的费率（Service Fee 算法不动）。
+    const effectiveFrom = new Date(NOW.getTime() + 60 * 60_000);
+    await repo.appendFeeRateSchedule({
+      effectiveFrom,
+      rates: {
+        serviceFee: { bps: 600, fixed: 0 },
+        paymentFee: { bps: 300, fixed: 50 },
+      },
+      createdAt: clock.now(),
+    });
+
+    // 到点前发布：快照按当前生效的 270/30 写入。
+    const before = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+    expect(before.category?.paymentFeeRate).toEqual({ bps: 270, fixed: 30 });
+
+    // 过了生效时刻发布：快照按新费率写入。
+    clock.advance(2 * 60 * 60_000);
+    const after = await marketplace.publishJob({
+      ...publishInput("r2"),
+      categoryId: "plumbing",
+    });
+    expect(after.category?.paymentFeeRate).toEqual({ bps: 300, fixed: 50 });
+
+    // 之前那张读回不变：发布后改排期不影响已发布的 Job。
+    const reread = await marketplace.getJob(before.id);
+    expect(reread?.category?.paymentFeeRate).toEqual({ bps: 270, fixed: 30 });
+
+    // 本票不动 Service Fee：两单快照的 serviceFeeRate 都是 Category
+    // 自己的 500/30（没跟着排期的 600/0 走），金额同票前 530。
+    expect(before.category?.serviceFeeRate).toEqual({ bps: 500, fixed: 30 });
+    expect(after.category?.serviceFeeRate).toEqual({ bps: 500, fixed: 30 });
+    const entries = await marketplace.getLedger();
+    const fees = entries.filter((entry) => entry.memo === "Service Fee");
+    expect(fees).toHaveLength(2);
+    for (const fee of fees) {
+      expect(fee.amount).toBe(530);
+    }
   });
 
   it("未传 categoryId 被拒：抛 categoryRequired，不扣款、不写账本、不保存 Job", async () => {
