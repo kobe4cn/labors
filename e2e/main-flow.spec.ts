@@ -4180,7 +4180,9 @@ test.describe.serial("主链路", () => {
     };
 
     // pending、属于这张 open 单、本人：标题「Pay the top-up」，差额
-    // NZ$30.00 与 Service Fee 差额 NZ$1.50 各一行，没有首次付款的合计行。
+    // NZ$30.00 与 Service Fee 差额 NZ$1.50 各一行，下方一行加粗的「Total
+    // due」是两者之和 NZ$31.50（#2812，= topUp.amount + topUp.fee），只有
+    // 这一个合计行。
     const ok = await page.goto(payPath(job.id, `topUp=${topUp.id}`));
     expect(ok?.status()).toBe(200);
     await expect(
@@ -4195,7 +4197,10 @@ test.describe.serial("主链路", () => {
         .getByText("Service Fee for the top-up", { exact: true })
         .locator(".."),
     ).toContainText("NZ$1.50");
-    await expect(page.getByText("Total due")).toHaveCount(0);
+    await expect(page.getByText("Total due", { exact: true })).toHaveCount(1);
+    await expect(
+      page.getByText("Total due", { exact: true }).locator(".."),
+    ).toContainText("NZ$31.50");
     const okData = await page.request.get(
       `/requester/jobs/${job.id}/pay.data?topUp=${topUp.id}`,
     );
@@ -19892,6 +19897,16 @@ test.describe.serial("主链路", () => {
     const payoutsBefore = await repo.listPayouts();
     await runButton.click();
     const dialog = page.getByRole("dialog");
+    // #2812：没有 Recovery 扣回时弹窗也固定四行，扣回一行是 -NZ$0.00，
+    // Payable 等于 Actual payout。先点取消：弹窗关闭、不建批次。
+    await expect(dialog.getByText("Workers to pay: 1")).toBeVisible();
+    await expect(dialog.getByText("Payable: NZ$120.00")).toBeVisible();
+    await expect(dialog.getByText("Recovery deducted: -NZ$0.00")).toBeVisible();
+    await expect(dialog.getByText("Actual payout: NZ$120.00")).toBeVisible();
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(dialog).toBeHidden();
+    expect(await repo.listPayouts()).toHaveLength(payoutsBefore.length);
+    await runButton.click();
     await expect(dialog.getByText("Workers to pay: 1")).toBeVisible();
     await expect(dialog.getByText("Actual payout: NZ$120.00")).toBeVisible();
     const payoutPost = recordPost("/operator/payouts");
