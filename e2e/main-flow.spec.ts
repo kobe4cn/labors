@@ -23787,6 +23787,129 @@ test.describe.serial("主链路", () => {
     );
   });
 
+  // 返修照片（#2924，返修凭证 2a，UAT R4 G4）：/photos/:ref 认 Warranty
+  // Claim 的 repairPhotoRefs。返修表单的入口由 #2925 接，这里走真实命令层
+  // 造数（同 #1979 的写法，专用 Worker 与手机号，排在 Payout 断言之后）：
+  // 验收 → requester-1 发起 Claim → 原 Worker 接受 → 带 1 张 PNG 提交返修。
+  // 照片只在 warranty_claims.repair_photo_refs 里，不被任何 Assignment /
+  // Dispute 引用。本单 Worker、本单 Requester、Operator 200（字节等于上传
+  // 的图）；别的 Worker（worker-1、worker-2）与别的 Requester 404，和不
+  // 存在的 ref 同状态码、同正文、同 Content-Type。组织单现任 Member、
+  // 查库次数与恶意 ref 由 app/routes/photos.test.ts「返修照片」一组覆盖。
+  test("返修照片：本单 Worker、本单 Requester、Operator 经 /photos/:ref 取回原图，别的 Worker / Requester 404 且与不存在的 ref 同一个响应（#2924）", async ({
+    browser,
+  }) => {
+    const repairWorkerPhone = "+64210002924";
+    const outsiderRequesterPhone = "+64210002925";
+    const repairWorker = await repo.createUser({
+      phone: repairWorkerPhone,
+      role: "worker",
+    });
+    await repo.createUser({ phone: outsiderRequesterPhone, role: "requester" });
+    const job = await publishE2eJob("requester-1", "E2E warranty repair photo job");
+    const assignment = await grabAndCheckIn(repairWorker.id, job.id);
+    await submitEvidence(repairWorker.id, assignment.id);
+    await acceptAssignment("requester-1", assignment.id);
+    const claim = await raiseWarrantyClaim(
+      "requester-1",
+      assignment.id,
+      "The tap handle is loose again",
+    );
+    await acceptWarrantyClaim(repairWorker.id, claim.id);
+    const submitted = await warrantyClaims().submitRepair(
+      repairWorker.id,
+      claim.id,
+      {
+        photos: [
+          {
+            data: Uint8Array.from(PLACEHOLDER_PHOTO.buffer),
+            contentType: PLACEHOLDER_PHOTO.mimeType,
+          },
+        ],
+      },
+    );
+    expect(submitted.status).toBe("repairSubmitted");
+    expect(submitted.repairPhotoRefs).toHaveLength(1);
+    const photoPath = `/photos/${submitted.repairPhotoRefs[0]}`;
+    // 合法格式、库里没有的 ref：「不存在」的基准响应。
+    const missingPath = `/photos/${crypto.randomUUID()}`;
+
+    const expectRepairPhoto = async (page: Page) => {
+      const res = await page.request.get(photoPath, { maxRedirects: 0 });
+      expect(res.status()).toBe(200);
+      expect(res.headers()["content-type"]).toBe(PLACEHOLDER_PHOTO.mimeType);
+      expect(res.headers()["cache-control"]).toBe("private, no-store");
+      expect((await res.body()).equals(PLACEHOLDER_PHOTO.buffer)).toBe(true);
+    };
+    const expectSameAsMissing = async (page: Page) => {
+      const denied = await page.request.get(photoPath, { maxRedirects: 0 });
+      const missing = await page.request.get(missingPath, { maxRedirects: 0 });
+      expect(missing.status()).toBe(404);
+      expect(denied.status()).toBe(missing.status());
+      expect(denied.headers()["content-type"]).toBe(
+        missing.headers()["content-type"],
+      );
+      expect(denied.headers()["cache-control"]).toBe(
+        missing.headers()["cache-control"],
+      );
+      expect((await denied.body()).equals(await missing.body())).toBe(true);
+    };
+    // 单跑（-g 过滤）时共用页面没有会话（会是 302），先补登再断言。
+    const ensureLoggedIn = async (
+      page: Page,
+      phone: string,
+      redirectTo: string,
+    ) => {
+      const probe = await page.request.get(missingPath, { maxRedirects: 0 });
+      if (probe.status() === 302) {
+        await login(page, phone, redirectTo);
+      }
+    };
+
+    // 本单 Worker：专用账号，自己的 context。
+    const workerContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const outsiderContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const ownWorker = await workerContext.newPage();
+      await login(ownWorker, repairWorkerPhone, "/worker/jobs");
+      await expectRepairPhoto(ownWorker);
+      // 浏览器直接打开原图：是一张解码成功的图片（不是错误页）。
+      await ownWorker.goto(photoPath);
+      const img = ownWorker.locator("img");
+      await expect(img).toHaveCount(1);
+      await expect
+        .poll(() => img.evaluate((el: HTMLImageElement) => el.naturalWidth))
+        .toBeGreaterThan(0);
+
+      // 本单 Requester 与 Operator。
+      await ensureLoggedIn(requesterPage!, REQUESTER_PHONE, "/requester/jobs");
+      await expectRepairPhoto(requesterPage!);
+      await ensureLoggedIn(operatorPage!, "+64210000004", "/operator/categories");
+      await expectRepairPhoto(operatorPage!);
+
+      // 别的 Worker：与不存在的 ref 同一个 404。
+      for (const [outsiderPage, phone] of [
+        [workerPage!, "+64210000002"],
+        [worker2Page!, "+64210000003"],
+      ] as const) {
+        await ensureLoggedIn(outsiderPage, phone, "/worker/jobs");
+        await expectSameAsMissing(outsiderPage);
+      }
+
+      // 别的 Requester：专用账号，同样与不存在的 ref 同一个 404。
+      const outsiderRequester = await outsiderContext.newPage();
+      await login(outsiderRequester, outsiderRequesterPhone, "/requester/jobs");
+      await expectSameAsMissing(outsiderRequester);
+    } finally {
+      await workerContext.close();
+      await outsiderContext.close();
+    }
+  });
+
   // 质保期 Dispute 3a（#2025，#1336 拆 1/3，票面 Browser check 的沉淀）+
   // 5b（#2107，裁决表单）：Operator 质保期 Dispute 证据页。造数走真实命
   // 令层（同 #1334 的用例，换一套手机号和 Job 标题）：验收 → 发起
