@@ -179,8 +179,9 @@ test.describe.serial("Worker 接单受限场景", () => {
     // 的暂停（写法同 main-flow 的 #898 用例）。重跑时已暂停就不再连抢连
     // 放（事件翻倍会让恢复时刻后移），只补发第 4 张用来点进详情的单；
     // 上一轮遗留的同名 open 单先撤掉，列表按标题定位才能锚定唯一。
+    // 判断用 grabBlock：暂停到期后 suspensionCause 仍在（reliability.ts）。
     const existing = await marketplace().getReliability(SUSPENDED_WORKER_ID);
-    if (existing.suspensionCause !== "abandonment") {
+    if (existing.grabBlock !== "suspended") {
       for (let i = 1; i <= 3; i++) {
         const job = await publishE2eJob(
           "requester-1",
