@@ -2,10 +2,10 @@
 // 时间正序的列表行（类型、金额、资金方向），并附两类状态：
 // - 退款分录（to=REQUESTER 且 from=SECURED/FEE，与退款派发的纳入口径
 //   一致，app/core/refund-dispatch.ts）附网关退款状态：已退 / 待派发 /
-//   差额 / 网关外登记。已退金额与 Requester 退款状态页同口径（退款记录
-//   + 拆分 parts，app/requester/refund-status.ts）；差额是终态，不再自动
-//   派发。网关外登记：退款号出现在 origin=external 的网关事件里（外部
-//   回调），覆盖已退状态。
+//   差额 / 网关外登记。三格金额直接调 Requester 退款状态页的
+//   refundLineDisplay（app/requester/refund-status.ts），本模块只判断
+//   状态；差额是终态，不再自动派发。网关外登记：退款号出现在
+//   origin=external 的网关事件里（外部回调），覆盖已退状态。
 // - 付 Worker 的分录（to=PAYABLE:<workerId>）附 Payout 信息：批次序号 +
 //   待转账 / 已转账 / 失败；还没进任何批次显示「待打款」。同一分录可能
 //   先失败又重进新批次，按最靠前的状态（paid > pending > failed）、并列
@@ -25,6 +25,7 @@ import type {
   GatewayRefundShortfallRecord,
 } from "../core/ports/ledger";
 import type { WorkerPayoutLine } from "../core/ports/payout";
+import { refundLineDisplay } from "../requester/refund-status";
 
 /** 账户种类：只看前缀，id 不下发；未知前缀归 other。 */
 export type LedgerAccountKind =
@@ -154,9 +155,11 @@ const PAYOUT_RANK: Record<"pending" | "paid" | "failed", number> = {
   failed: 0,
 };
 
-/** 退款分录的网关状态（非退款分录返回 null）。已退金额 = 退款记录 +
- *  拆分 parts（两条路径互斥，不会同时出现在一条分录上）；有差额记录
- *  按差额口径（终态）；退款号在网关外事件集合里按网关外登记。 */
+/** 退款分录的网关状态（非退款分录返回 null）。三格金额直接用 Requester
+ *  退款状态页的 refundLineDisplay（同一口径，不在这里另算；记录按
+ *  ledgerEntryId 取第一条，与 Requester 详情页 refundLineOf 一致）；本函数
+ *  只在它之上判断状态：退款号在网关外事件集合里 → 网关外登记；有差额
+ *  记录 → 差额（终态）；没有待派发 → 已退；否则待派发。 */
 function refundStatusFor(
   entry: LedgerEntry,
   outcomes: JobLedgerOutcomes,
@@ -167,44 +170,29 @@ function refundStatusFor(
   if (toKind !== "requester" || (fromKind !== "secured" && fromKind !== "fee")) {
     return null;
   }
-  const refunds = outcomes.refunds.filter((r) => r.ledgerEntryId === entry.id);
-  const parts = outcomes.parts.filter((p) => p.ledgerEntryId === entry.id);
-  const shortfalls = outcomes.shortfalls.filter(
+  const refund = outcomes.refunds.find((r) => r.ledgerEntryId === entry.id);
+  const shortfall = outcomes.shortfalls.find(
     (s) => s.ledgerEntryId === entry.id,
   );
-  const refundedRaw =
-    refunds.reduce((sum, r) => sum + r.amount, 0) +
-    parts.reduce((sum, p) => sum + p.amount, 0);
-  const refundedCents = Math.min(refundedRaw, entry.amount);
+  const parts = outcomes.parts.filter((p) => p.ledgerEntryId === entry.id);
+  const partsCents =
+    parts.length === 0
+      ? undefined
+      : parts.reduce((sum, p) => sum + p.amount, 0);
+  const amounts = refundLineDisplay(entry.amount, refund, shortfall, partsCents);
   const references = [
-    ...refunds.map((r) => r.reference),
+    ...(refund === undefined ? [] : [refund.reference]),
     ...parts.map((p) => p.reference),
   ];
   if (references.some((reference) => externalRefundIds.has(reference))) {
-    // 网关外登记：余款已在网关外处理，没有待派发。
-    return {
-      state: "external",
-      refundedCents,
-      processingCents: 0,
-      notAutoRefundedCents: Math.max(0, entry.amount - refundedCents),
-    };
+    return { state: "external", ...amounts };
   }
-  if (shortfalls.length > 0) {
-    // 差额是终态：已退按网关回报的 refundedAmount，差额不再自动派发。
-    const shortfall = shortfalls[shortfalls.length - 1]!;
-    return {
-      state: "shortfall",
-      refundedCents: Math.min(shortfall.refundedAmount, entry.amount),
-      processingCents: 0,
-      notAutoRefundedCents: shortfall.shortfall,
-    };
+  if (shortfall !== undefined) {
+    return { state: "shortfall", ...amounts };
   }
-  const processingCents = Math.max(0, entry.amount - refundedCents);
   return {
-    state: processingCents === 0 ? "refunded" : "awaitingDispatch",
-    refundedCents,
-    processingCents,
-    notAutoRefundedCents: 0,
+    state: amounts.processingCents === 0 ? "refunded" : "awaitingDispatch",
+    ...amounts,
   };
 }
 

@@ -9,6 +9,7 @@ import { describe, expect, it } from "vitest";
 import type { LedgerEntry } from "../core/ledger";
 import type { GatewayRefundPartRecord } from "../core/ports/ledger";
 import type { WorkerPayoutLine } from "../core/ports/payout";
+import { refundLineDisplay } from "../requester/refund-status";
 import {
   jobLedgerRows,
   ledgerAccountKind,
@@ -358,6 +359,42 @@ describe("jobLedgerRows：网关退款状态", () => {
       refundedCents: 8000,
       processingCents: 0,
       notAutoRefundedCents: 4000,
+    });
+  });
+
+  // 金额沿用 Requester 退款状态口径（refundLineDisplay）：差额 = 分录 −
+  // 已退，不读 shortfall 字段；两者不一致时以共用函数为准。
+  it("差额记录的 shortfall 字段与 entry − refundedAmount 不一致：金额与 refundLineDisplay 一致", () => {
+    const refund = {
+      ledgerEntryId: "r-entry",
+      jobId: JOB,
+      paymentIntentId: "pi_1",
+      amount: 8000,
+      reference: "re_6",
+    };
+    const shortfall = {
+      ledgerEntryId: "r-entry",
+      jobId: JOB,
+      paymentIntentId: "pi_1",
+      entryAmount: 12000,
+      refundedAmount: 7000,
+      shortfall: 1000,
+    };
+    const { rows } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      { refunds: [refund], shortfalls: [shortfall], parts: [] },
+      [],
+      new Set(),
+    );
+
+    expect(rows[0]!.refund).toEqual({
+      state: "shortfall",
+      ...refundLineDisplay(12000, refund, shortfall, undefined),
+    });
+    expect(rows[0]!.refund).toMatchObject({
+      refundedCents: 7000,
+      notAutoRefundedCents: 5000,
     });
   });
 
