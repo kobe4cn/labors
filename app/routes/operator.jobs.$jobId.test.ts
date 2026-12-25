@@ -922,6 +922,78 @@ describe("/operator/jobs/:jobId loader：取消事件下发（#2824）", () => {
     ]);
   });
 
+  it("Organization 单 Check-in 后 Requester 取消：相关人是 Organization 名而不是下单 Member", async () => {
+    const { route } = await loadRoute();
+    const repo = state.repo!;
+    await repo.createUser({
+      id: "member-1",
+      phone: "+64219999999",
+      role: "requester",
+    });
+    await repo.updateUserDisplayName("member-1", "Mia Member");
+    await repo.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const org = await repo.createOrganizationWithAdmin(
+      {
+        name: "Acme Ltd",
+        nzbn: "1234567890123",
+        createdAt: new Date("2027-01-01T00:00:00Z"),
+      },
+      "member-1",
+    );
+    const job = await repo.saveJob({
+      requesterId: org.id,
+      publishedBy: "member-1",
+      title: "Deliver timber",
+      description: { text: "Pick up and deliver", lang: "en" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-01T00:00:00Z"),
+    });
+    // Grab → Check-in → Requester 取消（Refund + Call-out Fee，存储直写）。
+    await repo.claimJob(job.id, "worker-1", new Date("2027-01-02T00:00:00Z"));
+    const grabbed = (await repo.listAssignments()).find(
+      (a) => a.jobId === job.id,
+    )!;
+    await repo.transitionAssignment(
+      {
+        ...grabbed,
+        status: "checkedIn",
+        checkedInAt: new Date("2027-01-08T20:05:00Z"),
+      },
+      preconditionOf("grabbed", grabbed),
+    );
+    const checkedIn = (await repo.listAssignments()).find(
+      (a) => a.id === grabbed.id,
+    )!;
+    await repo.transitionAssignmentAndJobWithEntries(
+      { ...checkedIn, status: "withdrawn" },
+      preconditionOf("checkedIn", checkedIn),
+      "cancelled",
+      postGrabEntries(job.id).map((entry) =>
+        entry.memo === "Refund"
+          ? { ...entry, to: `REQUESTER:${org.id}` }
+          : entry,
+      ),
+    );
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    const row = data.events.find((r) => r.label === "Cancelled");
+    expect(data.placedByName).toBe("Mia Member");
+    expect(row?.person).toBe("Acme Ltd");
+    expect(row?.person).not.toBe(data.placedByName);
+    expect(row?.detail).toBe("Refund NZ$90.00 · Call-out NZ$30.00");
+  });
+
   it("No-show 后到点自动取消：相关人是「System auto-cancel (No-show)」、详情是全额退款", async () => {
     const { route } = await loadRoute();
     // 判定 20:30 → 自动取消时限 = min(判定 + 2h, 窗口结束 22:00) = 22:00；
