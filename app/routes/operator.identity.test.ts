@@ -38,6 +38,7 @@ import {
 import { FakeNotifier, InMemoryRepository } from "../core/fakes";
 import { InMemoryIdentityVerificationStore } from "../core/identity-verification";
 import { countingProxy } from "../test/counting-proxy";
+import { descriptionByLabel } from "../test/markup";
 import { serializeLangCookie } from "../i18n/lang.server";
 
 const state = vi.hoisted(() => ({
@@ -1494,6 +1495,22 @@ describe("/operator/identity 页面：通过表单", () => {
     expect(visaNumber).toContain(`maxLength="${MAX_VISA_NUMBER_LENGTH}"`);
     // 签证号不预填：React 不渲染 value 属性（没传 defaultValue）。
     expect(visaNumber).not.toContain("value=");
+  });
+
+  it.each([
+    ["en", undefined, "Visa number", "1–32 letters or digits", "no spaces or hyphens"],
+    ["zh-CN", "zh-CN", "签证号码", "1–32 位字母或数字", "不含空格和连字符"],
+  ] as const)("%s：签证号说明写明格式，挂在 aria-describedby 指向的 help 段落上（#2833）", async (_name, lang, label, range, noSpaces) => {
+    await seedPending({ workRightsType: "open_work_visa" });
+    const { commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const markup = await renderPage(cookie, undefined, "", lang);
+
+    const help = descriptionByLabel(markup, label);
+    expect(help).toBeDefined();
+    expect(help).toContain(range);
+    expect(help).toContain(noSpaces);
   });
 
   it("工作权利字段的 400 actionData：类型与到期日回显、签证号不回显，错误文案按字段出现（#2754）", async () => {

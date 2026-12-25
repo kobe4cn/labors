@@ -107,7 +107,8 @@ export default {
   "identity.review.workRights.visaExpiresOn": "签证到期至",
   "identity.review.workRights.visaExpiresOnHelp": "仅允许自雇的开放工作签证需要填写。",
   "identity.review.workRights.visaNumber": "签证号码",
-  "identity.review.workRights.visaNumberHelp": "仅开放工作签证需要；加密保存，不再显示。",
+  "identity.review.workRights.visaNumberHelp":
+    "仅开放工作签证需要：1–32 位字母或数字，不含空格和连字符；加密保存，不再显示。",
   "identity.review.legalName": "证件上的法定姓名",
   "identity.review.idNumber": "证件号码",
   "identity.review.approve": "通过",

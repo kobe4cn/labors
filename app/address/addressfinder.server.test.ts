@@ -160,6 +160,230 @@ describe("createAddressFinderLookup · suggest", () => {
   });
 });
 
+// #2854：偏好大区。AddressFinder 的 region_code 是过滤不是排序，所以有
+// 偏好大区时并发「带 region_code」和「不带」两次请求，合并时本大区排前、
+// 按 pxid 去重、总数不超过 10。fetchMock 按 URL 里有没有 region_code
+// 分别回应，不按调用顺序——两次请求是并发的，先后不该影响结果。
+describe("createAddressFinderLookup · suggest 的偏好大区（#2854）", () => {
+  const REGION_CODE = "1";
+
+  /** 按 URL 里有没有 region_code 选响应体。 */
+  function fetchByRegionCode(
+    withRegion: () => Response,
+    withoutRegion: () => Response,
+  ) {
+    return vi.fn(async (url: string, _init: RequestInit) =>
+      new URL(url).searchParams.has("region_code")
+        ? withRegion()
+        : withoutRegion(),
+    );
+  }
+
+  function completion(pxid: string): unknown {
+    return { a: `Street ${pxid}, Bayswater, Auckland 0620`, pxid };
+  }
+
+  function suggestion(pxid: string) {
+    return { id: pxid, label: `Street ${pxid}, Bayswater, Auckland 0620` };
+  }
+
+  it("传 regionCode：并发两次请求，带 region_code 的请求参数正确，本大区候选排前、重复 pxid 只出现一次", async () => {
+    const fetchMock = fetchByRegionCode(
+      () =>
+        completionsResponse(
+          {
+            a: "1 Bayswater Lane, Bayswater, Auckland 0620",
+            pxid: "pxid-1",
+          },
+          completion("pxid-2"),
+        ),
+      () => completionsResponse(completion("pxid-2"), completion("pxid-3")),
+    );
+    const lookup = createLookup(fetchMock);
+
+    const result = await lookup.suggest("bay", { regionCode: REGION_CODE });
+
+    expect(result).toEqual({
+      ok: true,
+      suggestions: [
+        { id: "pxid-1", label: "1 Bayswater Lane, Bayswater, Auckland 0620" },
+        suggestion("pxid-2"),
+        suggestion("pxid-3"),
+      ],
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const parsed = fetchMock.mock.calls.map(([url]) => new URL(url));
+    const withRegion = parsed.find((u) => u.searchParams.has("region_code"));
+    const withoutRegion = parsed.find(
+      (u) => !u.searchParams.has("region_code"),
+    );
+    expect(withRegion).toBeDefined();
+    expect(withoutRegion).toBeDefined();
+    expect(withRegion?.searchParams.get("region_code")).toBe(REGION_CODE);
+    expect(withRegion?.searchParams.get("q")).toBe("bay");
+    expect(withoutRegion?.searchParams.has("region_code")).toBe(false);
+    expect(withoutRegion?.searchParams.get("q")).toBe("bay");
+    // 返回值里不能带凭据。
+    expect(JSON.stringify(result)).not.toContain(KEY);
+    expect(JSON.stringify(result)).not.toContain(SECRET);
+  });
+
+  it("两边合计超过 10 条：截到 10 条，带 region 的在前", async () => {
+    const fetchMock = fetchByRegionCode(
+      () =>
+        completionsResponse(
+          ...Array.from({ length: 7 }, (_, i) => completion(`p-${i}`)),
+        ),
+      () =>
+        completionsResponse(
+          ...Array.from({ length: 7 }, (_, i) => completion(`q-${i}`)),
+        ),
+    );
+    const lookup = createLookup(fetchMock);
+
+    const result = await lookup.suggest("bay", { regionCode: REGION_CODE });
+
+    expect(result).toEqual({
+      ok: true,
+      suggestions: [
+        ...Array.from({ length: 7 }, (_, i) => suggestion(`p-${i}`)),
+        ...Array.from({ length: 3 }, (_, i) => suggestion(`q-${i}`)),
+      ],
+    });
+  });
+
+  it("不带 regionCode：只发一次请求，URL 不带 region_code；候选超过 10 条也截到 10", async () => {
+    const fetchMock = vi.fn(async (_url: string) =>
+      completionsResponse(
+        ...Array.from({ length: 12 }, (_, i) => completion(`pxid-${i}`)),
+      ),
+    );
+    const lookup = createLookup(fetchMock);
+
+    const result = await lookup.suggest("bay");
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url] = fetchMock.mock.calls[0];
+    expect(new URL(url).searchParams.has("region_code")).toBe(false);
+    expect(result).toEqual({
+      ok: true,
+      suggestions: Array.from({ length: 10 }, (_, i) =>
+        suggestion(`pxid-${i}`),
+      ),
+    });
+  });
+
+  it("带 region 的那次失败（非 2xx）：退回不带 region 的结果", async () => {
+    const fetchMock = fetchByRegionCode(
+      () => new Response("upstream error", { status: 500 }),
+      () => completionsResponse(completion("pxid-1")),
+    );
+    const lookup = createLookup(fetchMock);
+
+    await expect(
+      lookup.suggest("bay", { regionCode: REGION_CODE }),
+    ).resolves.toEqual({
+      ok: true,
+      suggestions: [suggestion("pxid-1")],
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("带 region 的那次失败（响应结构不对）：同样退回不带 region 的结果", async () => {
+    const fetchMock = fetchByRegionCode(
+      () => new Response("[]", { status: 200 }),
+      () => completionsResponse(completion("pxid-1")),
+    );
+    const lookup = createLookup(fetchMock);
+
+    await expect(
+      lookup.suggest("bay", { regionCode: REGION_CODE }),
+    ).resolves.toEqual({
+      ok: true,
+      suggestions: [suggestion("pxid-1")],
+    });
+  });
+
+  it("不带 region 的那次失败、带 region 的成功：用带 region 的结果", async () => {
+    const fetchMock = fetchByRegionCode(
+      () => completionsResponse(completion("pxid-1"), completion("pxid-2")),
+      () => new Response("upstream error", { status: 500 }),
+    );
+    const lookup = createLookup(fetchMock);
+
+    await expect(
+      lookup.suggest("bay", { regionCode: REGION_CODE }),
+    ).resolves.toEqual({
+      ok: true,
+      suggestions: [suggestion("pxid-1"), suggestion("pxid-2")],
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("两次都失败：{ ok: false }，和没有偏好大区时一样", async () => {
+    const fetchMock = fetchByRegionCode(
+      () => new Response("upstream error", { status: 500 }),
+      () => new Response("upstream error", { status: 500 }),
+    );
+    const lookup = createLookup(fetchMock);
+
+    await expect(
+      lookup.suggest("bay", { regionCode: REGION_CODE }),
+    ).resolves.toEqual({ ok: false });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("空白 query 带 regionCode：不打上游，直接返回空候选", async () => {
+    const fetchMock = fetchByRegionCode(
+      () => completionsResponse(completion("pxid-1")),
+      () => completionsResponse(completion("pxid-1")),
+    );
+    const lookup = createLookup(fetchMock);
+
+    await expect(
+      lookup.suggest("  ", { regionCode: REGION_CODE }),
+    ).resolves.toEqual({ ok: true, suggestions: [] });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("偏好大区路径（合并、退回、都失败、结构不对）不写 console：query 原文、Key、Secret 不进日志", async () => {
+    const spies = (["log", "info", "warn", "error", "debug"] as const).map(
+      (method) => vi.spyOn(console, method).mockImplementation(() => {}),
+    );
+    try {
+      const query = "bay private-query-marker";
+      // 每种场景按 URL 里有没有 region_code 回应。
+      const scenarios: Array<(url: string) => Response> = [
+        // 合并成功。
+        (url) =>
+          new URL(url).searchParams.has("region_code")
+            ? completionsResponse(completion("pxid-1"))
+            : completionsResponse(completion("pxid-2")),
+        // 带 region 的失败，退回不带 region 的。
+        (url) =>
+          new URL(url).searchParams.has("region_code")
+            ? new Response(`upstream echo ${query}`, { status: 500 })
+            : completionsResponse(completion("pxid-2")),
+        // 两次都失败：错误体故意带上 query 和凭据。
+        () => new Response(`error ${query} ${KEY} ${SECRET}`, { status: 500 }),
+        // 2xx 但结构不对。
+        () => new Response("not json", { status: 200 }),
+      ];
+      for (const respond of scenarios) {
+        const lookup = createLookup(
+          vi.fn(async (url: string) => respond(url)),
+        );
+        await lookup.suggest(query, { regionCode: REGION_CODE });
+      }
+      for (const spy of spies) {
+        expect(spy).not.toHaveBeenCalled();
+      }
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+  });
+});
+
 describe("createAddressFinderLookup · details", () => {
   it("正常路径：GET metadata，pxid / format / key 在查询参数里、secret 在 Authorization 头；street 取 a 剥掉末尾城市段 / suburb 段后的部分，suburb / city / postcode 取对应字段", async () => {
     const fetchMock = vi.fn(
