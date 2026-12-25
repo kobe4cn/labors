@@ -26,7 +26,7 @@
 - 测试大量依赖 `app/core/fakes` 的内存实现，RLS 只在真实数据库里生效，单元测试测不到这份保证。
 - Operator 跨组织访问需要旁路角色；连接池上的会话变量必须严格包在事务里；多态的 `requester_id` 很难写成干净的策略。
 
-RLS 留作可选的纵深防御，等对外 API（D8，#2792）让外部机构直接接入时再评估。
+RLS 留作可选的纵深防御，等对外 API（D8，#2792）让外部机构直接接入时再评估。D8 已评估，仍不引入，见 [ADR 0031](0031-partner-api-integration-webhook-bulk-import.md)。
 
 ## 后果
 

@@ -383,7 +383,7 @@ describe("parseCheckInForm × 恶意输入用例集：location.* 一律字段错
 });
 
 describe("parseEvidenceForm：合法输入与边界", () => {
-  it("ok：照片字节直通，说明 trim 后连同界面语言包成 LocalizedText", async () => {
+  it("ok：照片字节直通，说明 trim 后按内容识别语言包成 LocalizedText（验收标准 2）", async () => {
     const result = await parseEvidenceForm(
       evidenceForm("  All done, see photos.  "),
       "zh-CN",
@@ -394,7 +394,24 @@ describe("parseEvidenceForm：合法输入与边界", () => {
       ok: true,
       input: {
         photos: [{ data: jpgBytes(), contentType: "image/jpeg" }],
-        note: { text: "All done, see photos.", lang: "zh-CN" },
+        // 英文说明按内容记 en，不随界面语言（UAT4 X1，#2806）。
+        note: { text: "All done, see photos.", lang: "en" },
+      },
+    });
+  });
+
+  it("中文完工说明在英文界面下记 zh-CN（验收标准 2）", async () => {
+    const result = await parseEvidenceForm(
+      evidenceForm("已完工，水龙头更换完毕。"),
+      "en",
+      NOW,
+    );
+
+    expect(result).toEqual({
+      ok: true,
+      input: {
+        photos: [{ data: jpgBytes(), contentType: "image/jpeg" }],
+        note: { text: "已完工，水龙头更换完毕。", lang: "zh-CN" },
       },
     });
   });

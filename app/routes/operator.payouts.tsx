@@ -832,8 +832,8 @@ export default function OperatorPayoutsPage() {
       ) : null}
       {/* 涉及资金的确认（MASTER.md 第 7 节）：正文写明 Worker 数与实付
           总额，确认按钮也是实付——与批次合计同源（previewPayout，#375
-          人工决定 2）。有 Recovery 扣回时另列应付与扣回，看得出和统计卡
-          的差。 */}
+          人工决定 2）。应付 / Recovery 扣回 / 实付三行固定显示（#2812），
+          没有扣回时扣回行是 -NZ$0.00，财务核对不因数据不同换版式。 */}
       <ConfirmDialog
         open={confirmOpen}
         onOpenChange={setConfirmOpen}
@@ -852,22 +852,18 @@ export default function OperatorPayoutsPage() {
           {t(lang, "operator.payouts.confirm.workers")}
           <span className="font-semibold text-foreground">{workerCount}</span>
         </p>
-        {recoveredTotal > 0 ? (
-          <>
-            <p>
-              {t(lang, "operator.payouts.confirm.payableTotal")}
-              <span className="font-semibold text-foreground">
-                {formatNzd(total, lang)}
-              </span>
-            </p>
-            <p>
-              {t(lang, "operator.payouts.confirm.recoveredTotal")}
-              <span className="font-semibold text-foreground">
-                -{formatNzd(recoveredTotal, lang)}
-              </span>
-            </p>
-          </>
-        ) : null}
+        <p>
+          {t(lang, "operator.payouts.confirm.payableTotal")}
+          <span className="font-semibold text-foreground">
+            {formatNzd(total, lang)}
+          </span>
+        </p>
+        <p>
+          {t(lang, "operator.payouts.confirm.recoveredTotal")}
+          <span className="font-semibold text-foreground">
+            -{formatNzd(recoveredTotal, lang)}
+          </span>
+        </p>
         <p>
           {t(lang, "operator.payouts.confirm.payPrefix")}
           <span className="font-semibold text-foreground">

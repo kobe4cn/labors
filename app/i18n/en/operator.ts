@@ -199,8 +199,9 @@ export default {
     "Each payout will be listed here with its time and total.",
   // Run payout (#375): button, confirm dialog and the action error notices.
   // The dialog and confirm button show the actual payout (after Recovery),
-  // which equals the batch total (#375 human decision 2). When Recovery is
-  // deducted the dialog also shows the payable and recovered amounts.
+  // which equals the batch total (#375 human decision 2). The dialog always
+  // shows the payable / recovered / actual rows (#2812); without Recovery
+  // the recovered row reads -NZ$0.00.
   "operator.payouts.run": "Run payout",
   "operator.payouts.runLoading": "Running payout…",
   "operator.payouts.nothingToPay": "Nothing to pay out yet.",
