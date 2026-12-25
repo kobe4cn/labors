@@ -1,12 +1,13 @@
 import { describe, expect, it } from "vitest";
 
-import type { Category } from "./ports";
+import type { Category, FeeRates } from "./ports";
 import {
   DEFAULT_SERVICE_FEE_RATE,
   PRESET_CATEGORIES,
   serviceFeeFor,
   snapshotOf,
 } from "./category";
+import { DEFAULT_FEE_RATES } from "./fee-rates";
 import { DEFAULT_MIN_PHOTOS } from "./photo-limits";
 
 /**
@@ -224,6 +225,8 @@ describe("snapshotOf", () => {
       warrantyDays: 90,
       serviceFeeRate: { bps: 500, fixed: 30 },
       evidenceType: "before-after",
+      // 支付手续费快照（#2939）：不传 rates 时按初始全局费率写入。
+      paymentFeeRate: { bps: 270, fixed: 30 },
     });
   });
 
@@ -250,5 +253,36 @@ describe("snapshotOf", () => {
     }
     expect(category.serviceFeeRate.bps).toBe(500);
     expect(category.priceGuide?.min).toBe(15_000);
+  });
+
+  // 支付手续费快照（#2939，GLOSSARY Payment Fee）：始终跟随全局，
+  // 按发布时刻生效的费率写入，Category 自己的 serviceFeeRate 不受影响。
+  it("不传 rates 时支付手续费写初始全局费率 270/30（#2939）", () => {
+    expect(snapshotOf(category).paymentFeeRate).toEqual(
+      DEFAULT_FEE_RATES.paymentFee,
+    );
+  });
+
+  it("传入 rates 时支付手续费按传入值写入，serviceFeeRate 仍是 Category 自己的（#2939）", () => {
+    const rates: FeeRates = {
+      serviceFee: { bps: 600, fixed: 0 },
+      paymentFee: { bps: 300, fixed: 50 },
+    };
+    const snapshot = snapshotOf(category, rates);
+    expect(snapshot.paymentFeeRate).toEqual({ bps: 300, fixed: 50 });
+    expect(snapshot.serviceFeeRate).toEqual({ bps: 500, fixed: 30 });
+  });
+
+  it("返回深拷贝：改快照的 paymentFeeRate 不影响传入的 rates（#2939）", () => {
+    const rates: FeeRates = {
+      serviceFee: { bps: 500, fixed: 0 },
+      paymentFee: { bps: 300, fixed: 50 },
+    };
+    const snapshot = snapshotOf(category, rates);
+    if (snapshot.paymentFeeRate === undefined) {
+      throw new Error("snapshot.paymentFeeRate missing");
+    }
+    snapshot.paymentFeeRate.bps = 9_999;
+    expect(rates.paymentFee.bps).toBe(300);
   });
 });

@@ -125,6 +125,12 @@ export type CreateCredentialTypeResult =
  */
 export interface CategorySnapshot extends CategoryParams {
   categoryId: string;
+  /**
+   * 发布时刻生效的全局支付手续费费率（#2939，GLOSSARY「Payment Fee」，
+   * ADR 0033）：始终跟随全局，Category 不能单独设置。旧 Job 的快照
+   * 没有这个键，读取按 0 处理、不追溯（ADR 0033）。
+   */
+  paymentFeeRate?: ServiceFeeRate;
 }
 
 /**

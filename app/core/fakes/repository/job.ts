@@ -122,6 +122,11 @@ function copyCategorySnapshot(snapshot: CategorySnapshot): CategorySnapshot {
   if (snapshot.requiredCredential !== undefined) {
     copy.requiredCredential = snapshot.requiredCredential;
   }
+  // 支付手续费快照（#2939）：只在有值时写键，旧 Job 的快照没有该键
+  // （与 priceGuide 同款写法）。
+  if (snapshot.paymentFeeRate !== undefined) {
+    copy.paymentFeeRate = { ...snapshot.paymentFeeRate };
+  }
   return copy;
 }
 

@@ -386,6 +386,45 @@ export function repositoryContract(
       expect(await repo.getJob(saved.id)).toEqual(updated);
     });
 
+    it("saveJob 带 paymentFeeRate 的 category 快照原样读回；updateJob 覆盖后仍在（#2939）", async () => {
+      const snapshot: CategorySnapshot = {
+        categoryId: "plumbing",
+        callOutFee: 8_000,
+        minPhotos: 2,
+        warrantyDays: 90,
+        serviceFeeRate: { bps: 500, fixed: 30 },
+        evidenceType: "before-after",
+        paymentFeeRate: { bps: 300, fixed: 50 },
+      };
+      const input = { ...newJob(1), category: snapshot };
+      const saved = await repo.saveJob(input);
+      expect(saved).toEqual({ ...input, id: saved.id });
+      expect(await repo.getJob(saved.id)).toEqual(saved);
+
+      const updated = await repo.updateJob({ ...saved, status: "grabbed" });
+      expect(updated.category).toEqual(snapshot);
+      expect(await repo.getJob(saved.id)).toEqual(updated);
+    });
+
+    it("不带 paymentFeeRate 的旧 Job 快照读回也没有该键（#2939 不追溯）", async () => {
+      const snapshot: CategorySnapshot = {
+        categoryId: "plumbing",
+        callOutFee: 8_000,
+        minPhotos: 2,
+        warrantyDays: 90,
+        serviceFeeRate: { bps: 500, fixed: 30 },
+        evidenceType: "before-after",
+      };
+      const input = { ...newJob(2), category: snapshot };
+      const saved = await repo.saveJob(input);
+      expect(saved.category).not.toHaveProperty("paymentFeeRate");
+      const read = await repo.getJob(saved.id);
+      expect(read?.category).not.toHaveProperty("paymentFeeRate");
+
+      const updated = await repo.updateJob({ ...saved, status: "grabbed" });
+      expect(updated.category).not.toHaveProperty("paymentFeeRate");
+    });
+
     it("不带 category 快照的 Job 读回没有 category 键（旧 Job 形态）", async () => {
       const saved = await repo.saveJob(newJob(2));
       const read = await repo.getJob(saved.id);
