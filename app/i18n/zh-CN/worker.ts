@@ -21,6 +21,9 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.ban.reason": "理由：{reason}",
   // 「Assignment」按译名表写中文（terms.test.ts 会拦英文术语写回）。
   "worker.ban.body": "你仍可以登录、做完手上的工单、查看收入。",
+  // Reliability 暂停的受限横幅（#2815 X9），键与 en/worker.ts 一一
+  // 对应；正文与 Job 详情共用，标题避开 Ban 横幅的「暂停接单」说法。
+  "worker.jobs.suspension.title": "接单受限",
   "worker.jobs.empty.incompleteTitle": "先完成资料才能看到匹配的工单",
   "worker.jobs.empty.incompleteDescription":
     "去「我的」填写常驻区并至少勾选一个 Category，匹配的工单就会出现在这里。",
@@ -133,10 +136,11 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.jobDetail.grabRejected.credentialMissing":
     "你没有这张单要求的资质",
   // Reliability 拦截（#898，#2815 X9）：按暂停原因拆三条——窗口内计入
-  // 的事件全是 Abandonment / 全是 No-show / 两种都有。{until} 是恢复
-  // 接单的时刻（suspendedUntil，页面用 fillTemplate 填服务端按 NZ 时区
-  // 格式化好的文字）；不带分数与事件明细（详情看「我的」页的
-  // Reliability 卡片）。No-show 照译名表保留英文。
+  // 的事件全是 Abandonment / 全是 No-show / 两种都有；Job 详情和 Jobs
+  // 列表的受限横幅共用。{until} 是恢复接单的时刻（suspendedUntil，
+  // 页面用 fillTemplate 填服务端按 NZ 时区格式化好的文字）；不带分数
+  // 与事件明细（详情看「我的」页的 Reliability 卡片）。No-show 照译名
+  // 表保留英文。
   "worker.jobDetail.grabRejected.suspended.abandonment":
     "你近期多次放弃工单，到 {until} 恢复接单。",
   "worker.jobDetail.grabRejected.suspended.noShow":
