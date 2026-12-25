@@ -280,6 +280,9 @@ export default {
   "worker.assignment.location.mismatch.title": "Location Mismatch",
   "worker.assignment.location.mismatch.body":
     "Your location is about {m} m from the Job address. Are you on site?",
+  // {km} 由 formatExactDistance 填（≥1000 m 时换用这条，一位小数）
+  "worker.assignment.location.mismatch.bodyKm":
+    "Your location is about {km} km from the Job address. Are you on site?",
   "worker.assignment.location.mismatch.confirm": "Yes, I'm on site",
   "worker.assignment.location.mismatch.cancel": "Cancel",
   // 字段错误与 409：文案不带任何提交值（定位是隐私数据）

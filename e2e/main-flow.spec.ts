@@ -24821,7 +24821,10 @@ test.describe.serial("主链路", () => {
       await expect(dialog).toBeVisible();
       await expect(
         dialog.getByText(
-          `Your location is about ${expectedMeters} m from the Job address. Are you on site?`,
+          // #2845：≥1000 m 时弹框换算成公里（toFixed(1)），这里约 1001 m。
+          expectedMeters < 1000
+            ? `Your location is about ${expectedMeters} m from the Job address. Are you on site?`
+            : `Your location is about ${(expectedMeters / 1000).toFixed(1)} km from the Job address. Are you on site?`,
           { exact: true },
         ),
       ).toBeVisible();
@@ -24973,7 +24976,8 @@ test.describe.serial("主链路", () => {
       await expect(dialog).toBeVisible();
       await expect(dialog.getByText("定位偏离", { exact: true })).toBeVisible();
       await expect(
-        dialog.getByText(`你的定位离工单地址约 ${expectedMeters} 米，确认在现场吗？`, {
+        // #2845：13 公里以上，弹框显示公里（toFixed(1)）。
+        dialog.getByText(`你的定位离工单地址约 ${(expectedMeters / 1000).toFixed(1)} 公里，确认在现场吗？`, {
           exact: true,
         }),
       ).toBeVisible();

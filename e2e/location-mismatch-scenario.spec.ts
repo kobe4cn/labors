@@ -84,11 +84,13 @@ const NO_LOCATION_JOB_TITLE = "E2E no location scenario job";
 /** 伪造定位（写法同 main-flow.spec.ts 的局部 E2eFix）。 */
 type E2eFix = { latitude: number; longitude: number; accuracy: number };
 // Job 坐标与伪造定位：往北挪约 0.008°（约 890 米），超过 500 米阈值、
-// 不足 1 km——三处显示的都是米数（≥1 km 时 Requester / Operator 换算成
-// 公里，Worker 弹框仍是米）。期望米数按与服务端同一口径现算（haversine +
-// 取整），不写死距离值。
+// 不足 1 km——三处显示的都是米数（≥1 km 时三处都换算成公里）。期望米数
+// 按与服务端同一口径现算（haversine + 取整），不写死距离值。
 const JOB_COORDS = { lat: -36.8985, lng: 174.9033 };
 const FIX = { latitude: -36.8905, longitude: 174.9033, accuracy: 10 };
+// #2845：每个文档里第一次采集给一个约 3.4 km 外的定位，Worker 弹框显示
+// 公里（一位小数，toFixed(1)）；取消后重新提交才拿到上面约 890 米的 FIX。
+const FAR_FIX = { latitude: -36.8675, longitude: 174.9033, accuracy: 10 };
 const DIALOG_SHOT = "test-results/worker-1904-location-mismatch-dialog-375-en.png";
 const WORKER_JOBS_SHOT = "test-results/worker-1521-jobs-distance-375-en.png";
 const REQUESTER_SHOT = "test-results/requester-1904-location-mismatch-375-en.png";
@@ -180,7 +182,7 @@ test.beforeAll(async ({ browser }) => {
         }),
       });
     },
-    { coordsByCall: { 1: FIX, 2: FIX } },
+    { coordsByCall: { 1: FAR_FIX, 2: FIX } },
   );
 });
 
@@ -310,6 +312,14 @@ test("定位核对场景：Worker 签到 / 完工偏离超 500 米先确认后�
   );
   expect(expectedMeters).toBeGreaterThan(LOCATION_MISMATCH_THRESHOLD_M);
   expect(expectedMeters).toBeLessThan(1000);
+  // #2845：远处定位 ≥1000 m，Worker 弹框按 toFixed(1) 显示公里（期望值
+  // 按弹框同一口径现算：米数先取整再换算）。
+  const farMeters = Math.round(
+    haversineKm(JOB_COORDS, { lat: FAR_FIX.latitude, lng: FAR_FIX.longitude }) *
+      1000,
+  );
+  expect(farMeters).toBeGreaterThanOrEqual(1000);
+  const expectedFarKm = (farMeters / 1000).toFixed(1);
 
   // 施工单带精确坐标（生产里由服务端按 AddressFinder 地址 id 回查写入），
   // 定位核对走精确距离而不是按城区估算。
@@ -387,6 +397,22 @@ test("定位核对场景：Worker 签到 / 完工偏离超 500 米先确认后�
   ]);
   await worker.getByRole("button", { name: "Check in", exact: true }).click();
 
+  // #2845：第一次采集是约 3.4 km 外的定位，确认框（en）显示公里；取消
+  // 不提交，签到按钮回来后再点，第二次采集才是约 890 米的 FIX。
+  const farDialog = worker.getByRole("dialog");
+  await expect(farDialog).toBeVisible();
+  await expect(
+    farDialog.getByText(
+      `Your location is about ${expectedFarKm} km from the Job address. Are you on site?`,
+      { exact: true },
+    ),
+  ).toBeVisible();
+  await farDialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(farDialog).toHaveCount(0);
+  const checkInButton = worker.getByRole("button", { name: "Check in", exact: true });
+  await expect(checkInButton).toBeEnabled();
+  await checkInButton.click();
+
   // 确认框（en）：标题与正文带取整米数，不出现坐标（定位是隐私数据，
   // ADR 0017）。375 宽下页面没有横向滚动、确认框截一张图（票面验收）。
   const dialog = worker.getByRole("dialog");
@@ -428,6 +454,20 @@ test("定位核对场景：Worker 签到 / 完工偏离超 500 米先确认后�
       .locator('input[name="photos"]')
       .setInputFiles([PLACEHOLDER_PHOTO, { ...PLACEHOLDER_PHOTO, name: "placeholder-2.png" }]);
     await worker.locator('textarea[name="note"]').fill("已在现场完成。");
+    await zhSubmit.click();
+
+    // #2845：切语言整页跳转后采集计数从头数，第一次又是远处定位——中文
+    // 确认框显示公里；取消后再提交才拿到约 890 米的 FIX。
+    const zhFarDialog = worker.getByRole("dialog");
+    await expect(zhFarDialog).toBeVisible();
+    await expect(
+      zhFarDialog.getByText(`你的定位离工单地址约 ${expectedFarKm} 公里，确认在现场吗？`, {
+        exact: true,
+      }),
+    ).toBeVisible();
+    await zhFarDialog.getByRole("button", { name: "取消" }).click();
+    await expect(zhFarDialog).toHaveCount(0);
+    await expect(zhSubmit).toBeEnabled();
     await zhSubmit.click();
 
     // 中文确认框（#1903 落地的实际文案；票面引的「离 Job 地址」实际是
