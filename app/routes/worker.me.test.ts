@@ -194,6 +194,7 @@ type LoaderProfile = {
     radiusKm: string;
     categoryIds: string[];
     equipment: string[];
+    spokenLanguages: string[];
     quietStart: string;
     quietEnd: string;
     dailySmsLimit: string;
@@ -364,6 +365,8 @@ describe("/worker/me loader：当前资料", () => {
       radiusKm: "",
       categoryIds: [],
       equipment: [],
+      // 会说的语言（#2814）：没资料时空数组。
+      spokenLanguages: [],
       // 短信偏好（#651）：没资料时三空串（不限）。
       quietStart: "",
       quietEnd: "",
@@ -1192,6 +1195,8 @@ describe("/worker/me action：保存", () => {
     fd.set("radiusKm", "15");
     fd.set("categoryIds", "plumbing");
     fd.set("equipment", "ute");
+    fd.append("spokenLanguages", "en");
+    fd.append("spokenLanguages", "zh");
     const result = (await action(
       meActionArgs(fd, { Cookie: cookie }),
     )) as ActionData;
@@ -1205,6 +1210,7 @@ describe("/worker/me action：保存", () => {
       radiusKm: 15,
       categoryIds: ["plumbing"],
       equipment: ["ute"],
+      spokenLanguages: ["en", "zh"],
     });
 
     // 保存后重新打开：loader 下发刚保存的值。
@@ -1214,6 +1220,37 @@ describe("/worker/me action：保存", () => {
     expect(reopened.profile.radiusKm).toBe("15");
     expect(reopened.profile.categoryIds).toEqual(["plumbing"]);
     expect(reopened.profile.equipment).toEqual(["ute"]);
+    expect(reopened.profile.spokenLanguages).toEqual(["en", "zh"]);
+  });
+
+  it("会说的语言：勾选后保存读回一致；全部取消后保存读回为空数组（验收标准 1）", async () => {
+    const { action, commitLogin } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 先勾 en、mi 保存，库里读回这两个 id。
+    const fd = validForm();
+    fd.append("spokenLanguages", "en");
+    fd.append("spokenLanguages", "mi");
+    const saved = (await action(
+      meActionArgs(fd, { Cookie: cookie }),
+    )) as ActionData;
+    expect(saved.data?.saved).toBe(true);
+    expect(
+      (await workerRouteState.repo!.getWorkerProfile("worker-1"))
+        ?.spokenLanguages,
+    ).toEqual(["en", "mi"]);
+
+    // 全部取消后保存：空数组覆盖旧值（整行覆盖，不残留）。存储层读回
+    // 空数组时缺键（#2813），读取一律 ?? []。
+    const cleared = (await action(
+      meActionArgs(validForm(), { Cookie: cookie }),
+    )) as ActionData;
+    expect(cleared.data?.saved).toBe(true);
+    expect(
+      (await workerRouteState.repo!.getWorkerProfile("worker-1"))
+        ?.spokenLanguages ?? [],
+    ).toEqual([]);
   });
 
   it("没资料的 Worker 第一次保存：建出资料", async () => {
@@ -1462,6 +1499,44 @@ describe("/worker/me action：非法输入 400 不写库", () => {
     expect(await workerRouteState.repo!.getWorkerProfile("worker-1"))
       .toMatchObject({ equipment: expect.arrayContaining(["car", "ute"]) });
   });
+
+  it("会说的语言提交白名单外的值：spokenLanguages = invalid，400 不写库，其他字段照旧回填（验收标准 1）", async () => {
+    const { action, commitLogin } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const fd = validForm();
+    fd.append("spokenLanguages", "klingon");
+    const result = (await action(
+      meActionArgs(fd, { Cookie: cookie }),
+    )) as ActionData;
+
+    expect(result.init?.status).toBe(400);
+    expect(result.data?.errors?.spokenLanguages).toBe("invalid");
+    // 库不变：已有资料里勾过的 equipment 原样保留。
+    expect(await workerRouteState.repo!.getWorkerProfile("worker-1"))
+      .toMatchObject({ equipment: expect.arrayContaining(["car", "ute"]) });
+    // 400 回填：values 只含字符串条目（未知值对应不上任何复选框，不勾）。
+    expect(result.data?.values?.spokenLanguages).toEqual([]);
+  });
+
+  it("会说的语言重复提交同一值：invalid，不写库", async () => {
+    const { action, commitLogin } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const fd = validForm();
+    fd.append("spokenLanguages", "zh");
+    fd.append("spokenLanguages", "zh");
+    const result = (await action(
+      meActionArgs(fd, { Cookie: cookie }),
+    )) as ActionData;
+
+    expect(result.init?.status).toBe(400);
+    expect(result.data?.errors?.spokenLanguages).toBe("invalid");
+    expect(await workerRouteState.repo!.getWorkerProfile("worker-1"))
+      .toMatchObject({ radiusKm: 50 });
+  });
 });
 
 describe("/worker/me action：跨站与登录", () => {
@@ -1571,9 +1646,10 @@ describe("/worker/me action：短信偏好（#651）", () => {
     fd.set("dailySmsLimit", "5");
     await action(meActionArgs(fd, { Cookie: cookie }));
 
-    // 再保存资料表单（改半径）：偏好必须原样带上。
+    // 再保存资料表单（改半径、勾语言）：偏好必须原样带上。
     const profile = validForm();
     profile.set("radiusKm", "15");
+    profile.append("spokenLanguages", "to");
     const savedProfile = (await action(
       meActionArgs(profile, { Cookie: cookie }),
     )) as ActionData;
@@ -1582,6 +1658,7 @@ describe("/worker/me action：短信偏好（#651）", () => {
     let stored = await workerRouteState.repo!.getWorkerProfile("worker-1");
     expect(stored).toMatchObject({
       radiusKm: 15,
+      spokenLanguages: ["to"],
       quietStart: "22:00",
       quietEnd: "07:00",
       dailySmsLimit: 5,
@@ -1601,6 +1678,8 @@ describe("/worker/me action：短信偏好（#651）", () => {
       homeCity: "Auckland",
       categoryIds: ["general-repair"],
       equipment: ["ute"],
+      // 资料表单勾过的语言原样保留：短信偏好分支 ...base 带上其余字段。
+      spokenLanguages: ["to"],
       dailySmsLimit: 0,
     });
     // 只填上限是合法输入：清掉的时刻键与原 quietStart/End 一并消失。

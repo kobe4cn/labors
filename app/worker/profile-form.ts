@@ -4,12 +4,17 @@
 // invalidCharacters → tooLong，再查内置中心点表，查不到 notFound——
 // GLOSSARY「Service Area」：查不到的常驻地意味着无法计算可见性）、
 // 接单半径（1–200 的整数 km，先 ASCII 数字正则再查范围）、Category 多选
-//（只能是传入 categories 里启用的 id，不重复）与 Equipment 多选（白名单
-// EQUIPMENT_IDS，不重复）。所有非法输入在这里拦下并落到对应字段
+//（只能是传入 categories 里启用的 id，不重复）、Equipment 多选（白名单
+// EQUIPMENT_IDS，不重复）与「会说的语言」多选（白名单 SPOKEN_LANGUAGE_IDS，
+// 不重复，#2814；一项不勾是空数组，全部取消才能清空）。所有非法输入在这里拦下并落到对应字段
 //（400），不进 saveWorkerProfile；常驻 suburb 是位置隐私数据，错误码
 // 不带用户输入。多选一项不勾是合法输入（空数组，没资料的 Worker 看
 // 不到任何 Job 是已知行为）。
 import { isEquipmentId, type EquipmentId } from "../core/equipment";
+import {
+  isSpokenLanguageId,
+  type SpokenLanguageId,
+} from "../core/spoken-language";
 import type { Category } from "../core/ports";
 import type { WorkerProfile } from "../core/ports/worker-profile";
 import { parseStrictText, type TextErrorCode } from "../form-text";
@@ -25,7 +30,8 @@ export type WorkerProfileTextField = "homeSuburb" | "homeCity" | "radiusKm";
 export type WorkerProfileField =
   | WorkerProfileTextField
   | "categoryIds"
-  | "equipment";
+  | "equipment"
+  | "spokenLanguages";
 
 /**
  * 错误码：文本三码与全仓共用的 TextErrorCode 同一份；invalid 是
@@ -41,6 +47,7 @@ export interface WorkerProfileFormValues {
   radiusKm: string;
   categoryIds: string[];
   equipment: string[];
+  spokenLanguages: string[];
 }
 
 export type WorkerProfileFormResult =
@@ -65,6 +72,7 @@ export async function parseWorkerProfileForm(
     radiusKm: "",
     categoryIds: [],
     equipment: [],
+    spokenLanguages: [],
   };
 
   // 第一遍：单值字段取唯一字符串。取不到（File / 重复）记 invalid，
@@ -143,6 +151,19 @@ export async function parseWorkerProfileForm(
     errors.equipment = "invalid";
   }
 
+  // 会说的语言多选（#2814）：白名单 SPOKEN_LANGUAGE_IDS，不重复。
+  const spokenLanguages = parseMultiChoice(
+    form.getAll("spokenLanguages"),
+    isSpokenLanguageId,
+  );
+  // 回填只留白名单内、去重后的 id，不回显白名单外的原文。
+  values.spokenLanguages = [...new Set(spokenLanguages.kept)].filter(
+    isSpokenLanguageId,
+  );
+  if (!spokenLanguages.ok) {
+    errors.spokenLanguages = "invalid";
+  }
+
   if (
     Object.keys(errors).length > 0 ||
     suburb === undefined ||
@@ -162,6 +183,8 @@ export async function parseWorkerProfileForm(
       radiusKm: Number(raws.radiusKm),
       categoryIds: categoryIds.kept,
       equipment: equipment.kept as EquipmentId[],
+      // 一项不勾也带空数组：saveWorkerProfile 是整行覆盖，全部取消要能清空。
+      spokenLanguages: spokenLanguages.kept as SpokenLanguageId[],
     },
   };
 }
