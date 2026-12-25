@@ -14095,11 +14095,11 @@ test.describe.serial("主链路", () => {
 
   // #1211（票面 Browser check 1–5）：Operator Dispute 证据页（只读，历史
   // 区块）。同一张 disputed 单：完工证据是重交后的（旧照片在打回的快照
-  // 里）；两次打回各带打回照片与旧完工照片；Variation / Dispute 说明 /
-  // 聊天三个空态；zh-CN 区块标题变中文（断言完切回 en）。#1297：三组
+  // 里）；两次打回各带打回照片与旧完工照片；Variation / 聊天两个空态，
+  // Dispute 说明回落到最后一条打回（#2805）；zh-CN 区块标题变中文（断言完切回 en）。#1297：三组
   // 照片都是指向原图的网格缩略图（带 Dispute 照片的点开看原图在 #658
   // 的用例里）。operator-2 复用上面 Category 用例的登录会话。
-  test("Operator Dispute 证据页：完工证据、两次打回（含旧照片）、三个空态（#1211）", async () => {
+  test("Operator Dispute 证据页：完工证据、两次打回（含旧照片）、两个空态、Dispute 说明回落到最后一条打回（#1211、#2805）", async () => {
     const page = operatorPage!;
     await page.goto(`/operator/disputes/${disputeAssignmentId}`);
 
@@ -14135,8 +14135,12 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(2);
 
     // 两次打回：理由各一次；打回照片共 2 张；旧完工照片快照共 4 张
-    //（每条打回 2 张，#321）。
-    const rejections = page.getByText(
+    //（每条打回 2 张，#321）。#2805 起「Dispute 说明」也回落显示最后一条
+    // 打回的理由，所以理由只在「打回」区块里数。
+    const reworkCard = page
+      .getByRole("heading", { level: 2, name: "Rework", exact: true })
+      .locator("..");
+    const rejections = reworkCard.getByText(
       "Part of the job is not finished as described, please redo it.",
     );
     await expect(rejections).toHaveCount(2);
@@ -14171,11 +14175,32 @@ test.describe.serial("主链路", () => {
       page.getByText("No variations on this assignment."),
     ).toBeVisible();
     await expect(
-      page.getByText("No dispute record or statement yet."),
-    ).toBeVisible();
-    await expect(
       page.getByText("No messages in this assignment."),
     ).toBeVisible();
+
+    // #2805（UAT R4 G5，票面 Browser check 2）：两次打回自动进 Dispute、
+    // 没有 Dispute 记录——「Dispute 说明」回落到最后一条打回：「Requester
+    // 发起时填写的原因」标注、这条理由、恰好 1 张照片（打回时传的那张），
+    // 不再是空态。先锚定说明存在，再断言空态不在（#1101）。
+    const disputeCard = page
+      .getByRole("heading", { level: 2, name: "Dispute statement" })
+      .locator("..");
+    await expect(
+      disputeCard.getByText(
+        "Reason the Requester gave when opening the Dispute",
+        { exact: true },
+      ),
+    ).toBeVisible();
+    await expect(
+      disputeCard.getByText(
+        "Part of the job is not finished as described, please redo it.",
+        { exact: true },
+      ),
+    ).toBeVisible();
+    await expectThumbnailLinks(page, "Dispute statement", 1);
+    await expect(
+      page.getByText("No dispute record or statement yet."),
+    ).toHaveCount(0);
 
     // #1212：裁决状态区块（只读）。这一单还没有 Dispute 记录：未裁决，
     // 区块里没有提交 / 确认留痕行。
@@ -14210,7 +14235,11 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("heading", { level: 2, name: "聊天记录" }),
     ).toBeVisible();
-    await expect(page.getByText("还没有 Dispute 记录或说明。")).toBeVisible();
+    // #2805：标注用 zh-CN 文案（Requester 按译名表译「发单方」），空态不出现。
+    await expect(
+      page.getByText("发单方发起时填写的原因", { exact: true }),
+    ).toBeVisible();
+    await expect(page.getByText("还没有 Dispute 记录或说明。")).toHaveCount(0);
 
     await switchLang(page, "en", `/operator/disputes/${disputeAssignmentId}`);
   });
@@ -14492,6 +14521,21 @@ test.describe.serial("主链路", () => {
     const page = operatorPage!;
     await page.goto(`/operator/disputes/${assignment.id}`);
     await expectThumbnailLinks(page, "Dispute statement", 1);
+    // #2805（票面 Browser check 3）：Worker 发起（有 Dispute 记录）的单，
+    //「Dispute 说明」仍是 Worker 的说明，没有「Requester 发起时填写的
+    // 原因」标注。先锚定说明存在，再断言标注不在（#1101）。
+    const statementCard = page
+      .getByRole("heading", { level: 2, name: "Dispute statement" })
+      .locator("..");
+    await expect(
+      statementCard.getByText(
+        "The job was finished as described, see the photo.",
+        { exact: true },
+      ),
+    ).toBeVisible();
+    await expect(
+      page.getByText("Reason the Requester gave when opening the Dispute"),
+    ).toHaveCount(0);
     const thumbnail = page.getByRole("link", {
       name: "Dispute statement",
       exact: true,
