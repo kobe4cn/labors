@@ -52,7 +52,7 @@ import { requireRole } from "../auth/session.server";
 import { credentialAttention } from "../core/credential-attention";
 import { EQUIPMENT_IDS } from "../core/equipment";
 import {
-  loadIdentityStatus,
+  identityStatusFromLatest,
   type IdentityStatusSummary,
 } from "../core/identity-verification";
 import {
@@ -102,6 +102,10 @@ import {
   type WorkerProfileErrorCode,
   type WorkerProfileField,
 } from "../worker/profile-form";
+import {
+  workRightsStatusFrom,
+  type WorkRightsStatusName,
+} from "../worker/work-rights-status";
 import {
   parseSmsPreferencesForm,
   type SmsPreferencesErrorCode,
@@ -166,6 +170,8 @@ export async function loader({ request }: Route.LoaderArgs) {
   const repo = getServerRepository();
   // credentialAttention 与 tier 的读数用同一个 now（#761）。
   const now = new Date();
+  const today = localDayKey(now);
+  const identityStore = getServerIdentityVerificationStore();
   // #1160：tierForWorker 已顺带带回当前档的规则（#978），本页不再单独
   // 读一次 listTierRules。
   const [
@@ -176,7 +182,9 @@ export async function loader({ request }: Route.LoaderArgs) {
     reliabilityAssessment,
     bankAccount,
     ban,
-    identity,
+    latest,
+    latestVerified,
+    verified,
   ] = await Promise.all([
     repo.getWorkerProfile(user.id),
     repo.listCategories(),
@@ -187,14 +195,15 @@ export async function loader({ request }: Route.LoaderArgs) {
     // 被 Ban 的提示（#2009）：是否生效由命令层按 marketplace 的 clock
     // 判定（不拿本页的 now，测试才拨得动钟）；到期那一刻起不再算 Ban。
     commandsFor(user, getServerMarketplace()).myActiveBan(),
-    // 身份核验入口的状态（#2520）：latestFor + verifiedWorkerIds 各 1 次，
-    // 与核验页同口径；today 用本地日（expiresOn < today 才算过期）。
-    loadIdentityStatus(
-      getServerIdentityVerificationStore(),
-      user.id,
-      localDayKey(now),
-    ),
+    // 身份核验入口的状态（#2520）与工作权利状态（#2842）：latestFor +
+    // latestVerifiedFor + verifiedWorkerIds 各 1 次，与核验页同口径；
+    // today 用本地日（expiresOn / visaExpiresOn < today 才算过期）。
+    identityStore.latestFor(user.id),
+    identityStore.latestVerifiedFor(user.id),
+    identityStore.verifiedWorkerIds([user.id], today),
   ]);
+  const identity = identityStatusFromLatest(latest, verified.has(user.id));
+  const workRights = workRightsStatusFrom(latest, latestVerified, today);
   // 城区选择（#2460，资料页城区选择 2/4）：城市全量名单 + 回填城市的
   // 城区名单随资料一起下发，水合后城市换下拉、城区换可过滤 combobox。
   // nz-suburbs 动态 import（同 profile-form：模块没有 .server 后缀，
@@ -292,6 +301,8 @@ export async function loader({ request }: Route.LoaderArgs) {
     // 记录、照片 ref 与驳回理由。
     identityStatus: identity.status,
     identityPendingResubmission: identity.pendingResubmission === true,
+    // 工作权利只下发状态名（#2842）：visaExpiresOn 是隐私数据，不下发。
+    workRightsStatus: workRights.status,
     // tierProgress 只按当前档规则取并发上限，传 tierForWorker 带回的
     // 这一条即可；仓库缺当前档时传空数组，由它兜底 DEFAULT_TIER_RULES。
     tier: tierProgress(assessment, assessment.rule ? [assessment.rule] : []),
@@ -494,11 +505,22 @@ export function meta({ loaderData }: Route.MetaArgs) {
   return [{ title: t(loaderData?.lang ?? "en", "worker.me.metaTitle") }];
 }
 
-/** 「我的」页核验入口旁的状态文字（#2520）：重新提交待审核单独一句。 */
+/** 「我的」页核验入口旁的状态文字（#2520）：重新提交待审核单独一句；
+ *  #2842 起身份已通过且（没有待审核的重新提交时）工作权利过期 / 缺失，
+ *  换成对应的警示句——不叠加「请重新提交」：提交里会重新声明工作权利。 */
 function identityStatusKey(
   status: IdentityStatusSummary["status"],
   pendingResubmission: boolean,
+  workRightsStatus: WorkRightsStatusName,
 ) {
+  if (status === "verified" && !pendingResubmission) {
+    if (workRightsStatus === "expired") {
+      return "identity.status.workRightsExpired";
+    }
+    if (workRightsStatus === "none") {
+      return "identity.status.workRightsMissing";
+    }
+  }
   switch (status) {
     case "none":
       return "identity.status.none";
@@ -523,6 +545,7 @@ export default function WorkerMePage() {
     ban,
     identityStatus,
     identityPendingResubmission,
+    workRightsStatus,
     tier,
     reliability,
     profile,
@@ -536,6 +559,16 @@ export default function WorkerMePage() {
   } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
+  // 核验入口旁的状态文字（#2520；#2842 起含工作权利警示句）：警示句用
+  // 警示色，与核验页的警示卡片同一口径。
+  const identityStatusText = identityStatusKey(
+    identityStatus,
+    identityPendingResubmission,
+    workRightsStatus,
+  );
+  const identityWorkRightsBlocked =
+    identityStatusText === "identity.status.workRightsExpired" ||
+    identityStatusText === "identity.status.workRightsMissing";
   const submitting =
     navigation.state === "submitting" && navigation.formMethod === "POST";
   // 三张表单各自的提交中：带 intent=sms-preferences 的是短信偏好表单，
@@ -741,9 +774,13 @@ export default function WorkerMePage() {
           </Link>
           <span
             data-testid="identity-status"
-            className="text-sm text-muted-foreground"
+            className={
+              identityWorkRightsBlocked
+                ? "text-sm text-destructive"
+                : "text-sm text-muted-foreground"
+            }
           >
-            {t(lang, identityStatusKey(identityStatus, identityPendingResubmission))}
+            {t(lang, identityStatusText)}
           </span>
         </div>
       </div>

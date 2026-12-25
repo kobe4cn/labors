@@ -238,6 +238,10 @@ const IV_VERIFIED_HINT_WORKER_PHONE = "+642100026650";
 // #2753 工作权利提交的专用号：现建的已核验 Worker（repo 现建，自动附
 // verified 记录、工作权利列为空），不复用种子 worker，避开 60 秒发码限频。
 const IV_WORK_RIGHTS_WORKER_PHONE = "+642100027530";
+// #2842 工作权利过期 / 缺失时核验页与「我的」页不再说可以接单的专用号：
+// 现建的 Worker（rawRepo，没有核验记录，经 Store 写一条通过记录）。
+const IV_WR_EXPIRED_WORKER_PHONE = "+642100028420";
+const IV_WR_MISSING_WORKER_PHONE = "+642100028421";
 // #1610：从没发过码的临时号（不在 seed / 夹具里，也没有用例给它发码）。
 // 登录页验证码步骤的用例拿它提交错误验证码，action 回 no_challenge：不写
 // 库、不计尝试次数，用几次都不影响别的账号。
@@ -25097,6 +25101,125 @@ test.describe.serial("主链路", () => {
     } finally {
       await context.close();
       await repo.saveOpenPhaseConfig(openPhase);
+    }
+  });
+
+  // #2842（#2815 X17）：身份已核验但工作权利过期（签证到期日早于今天）或
+  // 缺失（通过记录不带工作权利类型）时，/worker/identity 不再说「You can
+  // grab jobs」，换成重新提交说明并出现警示卡片，卡片链接跳到提交表单；
+  // /worker/me 身份核验入口旁换成警示色的状态文字，且不下发签证到期日。
+  // 工作权利 verified 时文案不变由上面 #2520 用例（「我的」页 Verified）与
+  // app/routes/worker.identity.test.tsx、app/routes/worker.me.test.ts 覆盖。
+  test("工作权利过期 / 缺失：核验页不说可以接单、出现警示卡片链到提交表单，「我的」页显示警示色状态，zh-CN 显示中文（#2842）", async ({
+    browser,
+  }) => {
+    const store = new PostgresIdentityVerificationStore(pool);
+    const yesterday = localDayKey(new Date(Date.now() - 24 * 60 * 60 * 1000));
+    const seedVerified = async (phone: string, openWorkVisa: boolean) => {
+      const worker = await rawRepo.createUser({ phone, role: "worker" });
+      await rawRepo.saveWorkerProfile({
+        userId: worker.id,
+        homeSuburb: "Ōtāhuhu",
+        homeCity: "Auckland",
+        radiusKm: 50,
+        categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+        equipment: [...EQUIPMENT_IDS],
+      });
+      const submitted = await store.submit({
+        id: crypto.randomUUID(),
+        workerId: worker.id,
+        documentType: "passport",
+        expiresOn: "2099-12-31",
+        idPhotoRef: `e2e-2842-id-${crypto.randomUUID()}`,
+        selfieRef: `e2e-2842-selfie-${crypto.randomUUID()}`,
+        submittedAt: new Date(),
+        ...(openWorkVisa ? { workRightsType: "open_work_visa" as const } : {}),
+      });
+      if (!submitted.ok) throw new Error(`submit: ${submitted.error}`);
+      const reviewed = await store.review(submitted.record.id, {
+        verified: true,
+        reviewerId: "operator-1",
+        at: new Date(),
+        legalNameEnc: "v1:AAAAAAAAAAAAAAAA:BBBBBBBBBBBBBBBBBBBBBB==:RTJlTGVnYWxOYW1l",
+        idNumberEnc: "v2:CCCCCCCCCCCCCCCC:DDDDDDDDDDDDDDDDDDDDDD==:RTJlSWROdW1iZXI=",
+        ...(openWorkVisa
+          ? {
+              visaExpiresOn: "2099-01-01",
+              visaNumberEnc:
+                "v2:EEEEEEEEEEEEEEEE:FFFFFFFFFFFFFFFFFFFFFF==:RTJlVmlzYU51bQ==",
+            }
+          : {}),
+      });
+      if (!reviewed.ok) throw new Error(`review: ${reviewed.error}`);
+      if (openWorkVisa) {
+        // 审核时签证尚未到期，之后到期：把到期日改成昨天（当地日）。
+        await pool.query(
+          "update worker_identity_verifications set visa_expires_on = $2 where id = $1",
+          [submitted.record.id, yesterday],
+        );
+      }
+    };
+    await seedVerified(IV_WR_EXPIRED_WORKER_PHONE, true);
+    await seedVerified(IV_WR_MISSING_WORKER_PHONE, false);
+
+    const cases = [
+      {
+        phone: IV_WR_EXPIRED_WORKER_PHONE,
+        help: {
+          en: "Your identity is verified, but your work rights have expired. You can't grab jobs right now. Submit again to keep grabbing.",
+          "zh-CN": "身份核验已通过，但工作权利已过期，暂时不能接单，请重新提交。",
+        },
+        me: { en: "Work rights expired, submit again", "zh-CN": "工作权利已过期，请重新提交" },
+      },
+      {
+        phone: IV_WR_MISSING_WORKER_PHONE,
+        help: {
+          en: "Your identity is verified, but your work rights are missing. You can't grab jobs right now. Submit them to keep grabbing.",
+          "zh-CN": "身份核验已通过，但缺少工作权利记录，暂时不能接单，请重新提交。",
+        },
+        me: { en: "Work rights missing, submit now", "zh-CN": "缺少工作权利，请提交" },
+      },
+    ] as const;
+
+    for (const c of cases) {
+      const context = await browser.newContext({ baseURL: process.env.E2E_BASE_URL });
+      try {
+        const page = await context.newPage();
+        await login(page, c.phone, "/worker/identity");
+        for (const lang of ["en", "zh-CN"] as const) {
+          await switchLang(page, lang, "/worker/identity");
+          await expect(page.getByTestId("identity-status")).toHaveText(
+            lang === "en" ? "Verified" : "已通过",
+          );
+          await expect(page.getByTestId("identity-status-help")).toHaveText(c.help[lang]);
+          await expect(page.getByText("You can grab jobs")).toHaveCount(0);
+          const blocked = page.getByTestId("work-rights-blocked");
+          await expect(blocked.getByRole("alert")).toHaveClass(/text-destructive/);
+          await expect(page.getByTestId("work-rights-blocked-help")).toHaveText(c.help[lang]);
+          const link = blocked.getByRole("link", {
+            name: lang === "en" ? "Submit again" : "重新提交",
+          });
+          await expect(link).toHaveAttribute("href", "#identity-submit");
+          await link.click();
+          await expect(page).toHaveURL(/#identity-submit$/);
+          await expect(page.locator("#identity-submit")).toBeInViewport();
+
+          await page.goto("/worker/me");
+          const status = page.getByTestId("identity-status");
+          await expect(status).toHaveText(c.me[lang]);
+          await expect(status).toHaveClass(/text-destructive/);
+          // 「我的」页只下发状态名，不下发签证到期日（隐私数据）。
+          const data = await page.evaluate(() =>
+            fetch("/worker/me.data").then((res) => res.text()),
+          );
+          expect(data).toContain("workRightsStatus");
+          expect(data).not.toContain("visaExpiresOn");
+          expect(data).not.toContain(yesterday);
+          await page.goto("/worker/identity");
+        }
+      } finally {
+        await context.close();
+      }
     }
   });
 
