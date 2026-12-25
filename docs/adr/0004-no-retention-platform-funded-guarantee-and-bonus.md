@@ -29,7 +29,8 @@ Requester 看到的价格由两部分组成：Job 价格，即 Worker 到手的�
    - 例外（2026-12，No-show，#2533）：Worker Grab 后到点未 Check-in 被判 No-show 时，其后的取消——Requester 主动取消、不处理时系统自动取消、重新放出后无人 Grab 过期——全额退款，包含 Service Fee，差额由平台承担（人已拍板，见 [ADR 0022](0022-no-show-full-refund-including-service-fee.md)）。理由与上一条例外相同：Requester 没有得到服务，也不是 Requester 的原因；退的仍是 Requester 自己支付的 Service Fee，不按单留存，也不因 Worker 履约而退补，不构成上面边界 1 所指的「按单留存或退还」。
 2. Additional Bonus 不和单个 Job 的金额挂钩，不能是"每单 X% 在质保期满后返还"。Bonus 按周期或按 Tier 计算，平台有权调整规则。
 3. Guarantee 由平台的自有资金支付，不从 Worker 的未结金额中预扣。
-4. 价格透明：Requester 能看到 Job 价格和 Service Fee 分别是多少；以 Worker 名义开具的 buyer-created tax invoice 金额等于 Job 价格。
+4. 价格透明：Requester 能看到 Job 价格和 Service Fee 分别是多少；以 Worker 名义开具的 buyer-created tax invoice 金额等于这个 Assignment 里付给该 Worker 的金额，平台不从中扣留。
+   - 修正（2026-12，#2791）：原写「等于 Job 价格」。一张 Job 可能付钱给多个 Worker（Call-out Fee 与完工各付一人），Hourly 按实际工时结算，发票因此按 Assignment 开，见 [ADR 0030](0030-engagement-model-hourly-behind-legal-switch.md)。
 
 ## 考虑过的方案
 

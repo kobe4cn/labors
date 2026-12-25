@@ -246,7 +246,7 @@ const linkElements = (html: string, href: string): string[] =>
 describe("/requester 外壳渲染：Organization 导航项（#2177）", () => {
   it.each([
     { lang: "en" as const, label: "Organization" },
-    { lang: "zh-CN" as const, label: "Organization" },
+    { lang: "zh-CN" as const, label: "企业" },
   ])(
     "$lang：PC 顶栏与手机底栏各有一个指向 /requester/organizations 的「$label」链接",
     ({ lang, label }) => {
