@@ -5415,6 +5415,17 @@ describe("/requester/jobs/:jobId 渲染：延长重新放出的提示与输入�
     expect(buttonTagsByName(html, "Re-release to other workers")).toEqual([]);
   });
 
+  it("延长表单带 noValidate：max 只作选择器提示，填超上限时不被浏览器原生校验气泡拦下，请求照常发出、由服务端 400 在字段下显示「最晚只能延到 <时间>」（#2816 X11）", () => {
+    const html = renderDetail(NO_SHOW_EXTEND);
+
+    const forms = [...html.matchAll(/<form[^>]*>[\s\S]*?<\/form>/g)]
+      .map((m) => m[0])
+      .filter((form) => inputTagsByName(form, "newEnd").length === 1);
+    expect(forms, "延长表单没渲染").toHaveLength(1);
+    const formTag = forms[0]!.slice(0, forms[0]!.indexOf(">") + 1);
+    expect(formTag).toMatch(/\snoValidate(=""|\s|>)/i);
+  });
+
   it("zh-CN：kind extend 时卡片里有「延长到 … 之后即可重新放出」、「新的结束时间」输入框与「延长并重新放出」按钮，没有「重新放出」按钮", () => {
     const html = renderDetail(
       {

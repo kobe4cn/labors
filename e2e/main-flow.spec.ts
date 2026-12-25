@@ -5599,8 +5599,8 @@ test.describe.serial("主链路", () => {
   // 结束时间点「Extend and re-release」：400，字段下写明「The latest end
   // time allowed is <时间>」/「最晚只能延到 <时间>」，单、Assignment、
   // 账本都不动；填早于当前结束时间仍是原文案「The end time is invalid」。
-  // 输入框自带 max（= 上限），Chromium 原生校验会先拦下超上限的值，这里
-  // 关掉表单原生校验（noValidate）模拟不拦的浏览器，验服务端那条路径。
+  // 输入框自带 max（= 上限）只作选择器提示；表单带 noValidate，照常点击
+  // 不被 Chromium 原生校验气泡拦下，请求发出后由服务端写明最晚时刻。
   // 现建 Requester 与 Worker（号段 +64210002816x），同 #2707 判 No-show。
   test("No-show 延长超上限：字段下写明最晚能延到几点，单子不动；早于当前结束时间仍是原文案，en / zh-CN（#2816）", async ({
     browser,
@@ -5636,12 +5636,15 @@ test.describe.serial("主链路", () => {
       baseURL: process.env.E2E_BASE_URL,
     });
     const page = await context.newPage();
-    /** 关掉原生校验后在 No-show 卡片填 newEnd 并提交，等 400 回来。 */
+    /** 在 No-show 卡片照常填 newEnd 并点击提交，等 400 回来。 */
     const submitNewEnd = async (value: Date, buttonName: string) => {
       const input = page.locator('input[name="newEnd"]');
-      await input.evaluate((element) => {
-        (element as HTMLInputElement).form!.noValidate = true;
-      });
+      // 表单自带 noValidate（#2816 X11）：照常点击就会发出请求，不被原生气泡拦下。
+      expect(
+        await input.evaluate(
+          (element) => (element as HTMLInputElement).form!.noValidate,
+        ),
+      ).toBe(true);
       await input.fill(toDateTimeLocalValue(value));
       const response = page.waitForResponse(
         (r) =>

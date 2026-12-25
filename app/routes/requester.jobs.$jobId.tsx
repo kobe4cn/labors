@@ -3356,9 +3356,13 @@ export default function RequesterJobDetailPage() {
                     服务端 400 为准）和「延长并重新放出」按钮；延长到
                     上限也不够时只给「最多只能延长到 Y」提示、没有输入
                     框。门槛已满足时 reopen 为 null，不加输入框
-                    （#2706 的 sandcastle:decided 选 A）。 */}
+                    （#2706 的 sandcastle:decided 选 A）。
+                    noValidate（#2816 X11）：max 只给选择器作提示，不让
+                    浏览器原生校验气泡拦下提交——填超上限时请求照常发出，
+                    由服务端 400（reopenEndTooLate）在字段下按阅读者语言
+                    写明最晚能延到几点。 */}
                 {reopen?.kind === "extend" && (
-                  <Form method="post" action=".">
+                  <Form method="post" action="." noValidate>
                     <input type="hidden" name="intent" value="reopen" />
                     <p className="text-sm text-muted-foreground">
                       {reopen.hint}
