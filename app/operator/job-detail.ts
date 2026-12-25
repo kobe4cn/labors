@@ -31,6 +31,9 @@ export type OperatorJobDetailRepo = Pick<
   | "listTierRules"
   | "workerTierStats"
   | "listWorkerCredentials"
+  // 取消事件（#2824）从账本推导：整表读一次，与同一 loader 里的
+  // listAssignments 同口径，查库次数不随数据量增长（#1101）。
+  | "listLedgerEntries"
 >;
 
 /**
@@ -140,7 +143,7 @@ function noShowOverturnedAtOf(
 
 /**
  * 拼运营详情。Job 不存在返回 undefined（路由据此 404）。只读查询，互相
- * 独立的三路并行读；Worker 一路要再查用户与 Tier，串在后面。disputes
+ * 独立的四路并行读；Worker 一路要再查用户与 Tier，串在后面。disputes
  * 用于 No-show 申诉裁定（#2735）：每条带 noShowAt 的 Assignment 一次
  * get（#2821 的事件记录要列出每条的撤销），条数受重新放出次数限制，
  * 与全表数据量无关（#1101）。
@@ -158,12 +161,13 @@ export async function loadOperatorJobDetail(
   // Organization 名下的 Job 的 requesterId 是 orgId（ADR 0007），下单
   // Member 存在 publishedBy：先看它（写法同 getJobContactPhone）。
   const placedById = job.publishedBy ?? job.requesterId;
-  const [placedByUser, assignments, organization] = await Promise.all([
+  const [placedByUser, assignments, organization, ledger] = await Promise.all([
     repo.getUser(placedById),
     repo.listAssignments(),
     job.publishedBy === undefined
       ? undefined
       : repo.getOrganization(job.requesterId),
+    repo.listLedgerEntries(),
   ]);
   const assignment = currentAssignment(jobId, assignments);
   // No-show（#2735）：重新放出的 Job 可能有多条带 noShowAt 的
@@ -245,6 +249,7 @@ export async function loadOperatorJobDetail(
   const events = jobEventTimeline(
     job,
     jobAssignments,
+    ledger,
     overturnedAtById,
     locationViews,
   );

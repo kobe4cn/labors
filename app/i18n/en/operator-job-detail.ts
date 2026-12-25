@@ -65,4 +65,15 @@ export default {
   "operator.jobDetail.events.loc.estimate":
     "About {km} km from the address (estimated by suburb)",
   "operator.jobDetail.events.loc.none": "Location not provided",
+  // Cancel event (#2824, UAT R4 G2-b 2/2): derived from the ledger — who
+  // cancelled, when, refund and Call-out amounts. {amount} filled by code
+  // with split/join — t() has no interpolation.
+  "operator.jobDetail.events.event.cancel": "Cancelled",
+  "operator.jobDetail.events.cancel.bySystem": "System auto-cancel (No-show)",
+  "operator.jobDetail.events.cancel.byWorker": "Worker exited",
+  "operator.jobDetail.events.cancel.refund": "Refund {amount}",
+  "operator.jobDetail.events.cancel.callOut": "Call-out {amount}",
+  "operator.jobDetail.events.cancel.fullRefund": "Full refund",
+  "operator.jobDetail.events.cancel.timeUnknown":
+    "Cancelled (time not recorded)",
 };

@@ -227,6 +227,14 @@ describe("notificationHref：Requester 的跳转表", () => {
     expect(notificationHref("requester", event)).toBeNull();
   });
 
+  it("payoutTransferred：Requester → null（转账通知只发给 Worker，#2900）", () => {
+    const event: NotificationEvent = {
+      kind: "payoutTransferred",
+      payoutLineId: "payout-line-1",
+    };
+    expect(notificationHref("requester", event)).toBeNull();
+  });
+
   it("autoGrabbed：Requester → null（自动抢到只发给 Worker，#1951）", () => {
     const event: NotificationEvent = {
       kind: "autoGrabbed",
@@ -434,6 +442,16 @@ describe("notificationHref：Worker 的跳转表", () => {
       visaExpiresOn: "2027-03-12",
     };
     expect(notificationHref("worker", event)).toBe("/worker/identity");
+  });
+
+  it("payoutTransferred → /worker/earnings，payoutLineId 不进地址（#2900）", () => {
+    const event: NotificationEvent = {
+      kind: "payoutTransferred",
+      payoutLineId: "payout-line-1",
+    };
+    const href = notificationHref("worker", event);
+    expect(href).toBe("/worker/earnings");
+    expect(href).not.toContain("payout-line-1");
   });
 
   it("variationProposed：Worker → null（提议只发给 Requester，#1778）", () => {
@@ -777,6 +795,15 @@ describe("notificationTextKey：每种 kind 一个文案键", () => {
         visaExpiresOn: "2027-03-12",
       }),
     ).toBe("notifications.event.workRightsExpired");
+  });
+
+  it("payoutTransferred → 收入已转账键（#2900）", () => {
+    expect(
+      notificationTextKey({
+        kind: "payoutTransferred",
+        payoutLineId: "payout-line-1",
+      }),
+    ).toBe("notifications.event.payoutTransferred");
   });
 
   it("assignmentAbandoned（#1778）", () => {
