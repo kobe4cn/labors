@@ -9,6 +9,7 @@ import { describe, expect, it } from "vitest";
 
 import type { Lang } from "../i18n";
 import type { WorkerBankAccountView } from "../operator/worker-bank-account-section";
+import type { WorkerCredentialRowView } from "../operator/worker-credentials-section";
 import type { WorkerIdentityView } from "../operator/worker-identity-section";
 import type { WorkerReliabilityView } from "../operator/worker-reliability-section";
 import {
@@ -40,6 +41,7 @@ type LoaderData = {
   }>;
   identity: WorkerIdentityView;
   bankAccount: WorkerBankAccountView | null;
+  credentials: WorkerCredentialRowView[];
   reliability: WorkerReliabilityView;
 };
 
@@ -80,8 +82,10 @@ const NO_RELIABILITY: WorkerReliabilityView = {
 };
 
 function renderPage(
-  input: Omit<LoaderData, "identity" | "reliability" | "bankAccount"> &
-    Partial<Pick<LoaderData, "reliability" | "bankAccount">>,
+  input: Omit<LoaderData, "identity" | "reliability" | "bankAccount" | "credentials"> &
+    Partial<
+      Pick<LoaderData, "reliability" | "bankAccount" | "credentials">
+    >,
 ): string {
   const data: LoaderData = {
     ...input,
@@ -90,6 +94,9 @@ function renderPage(
     // 银行账户区块（#2825）不是这里的测点：默认给「未填写」的 null；
     // 要看卡片渲染的用例自己传（用例在 operator.workers.$id.test.ts）。
     bankAccount: input.bankAccount ?? null,
+    // Credential 区块（#2827）同理：默认空列表（显示空态行）；要看表格
+    // 渲染的用例自己传。
+    credentials: input.credentials ?? [],
   };
   const Stub = createRoutesStub([
     {
@@ -285,4 +292,136 @@ describe("/operator/workers/:id 详情页：Reliability 区块（#2820）", () =
     // 空态文案在表格里。
     expect(visibleText(html)).toContain("暂无扣分记录。");
   });
+});
+
+describe("/operator/workers/:id 详情页：Credential 区块（#2827）", () => {
+  // 手拼 loader 下发的行（loader 契约见 operator.workers.$id.test.ts）：
+  // 三种状态各一条——即将到期、已过期、待审核（无到期日显示「—」）。
+  const CREDENTIALS: WorkerCredentialRowView[] = [
+    {
+      id: "cred-render-expiring",
+      typeName: "Licensed Electrician",
+      state: "expiringSoon",
+      expiresOn: "2026-12-20",
+    },
+    {
+      id: "cred-render-expired",
+      typeName: "Licensed Plumber",
+      state: "expired",
+      expiresOn: "2026-12-04",
+    },
+    {
+      id: "cred-render-pending",
+      typeName: "Police Vetting",
+      state: "pending",
+      expiresOn: null,
+    },
+  ];
+
+  /** Credential 区块自己的表格（页面还有 Reliability、Ban 历史两张表，
+      <th> 断言必须圈在本区块内）。行内徽章与空态行的 testid 都带
+      operator-worker-credential 前缀，用它认出本区块的表。 */
+  function credentialTableHtml(html: string): string {
+    const tables = [...html.matchAll(/<table[\s\S]*?<\/table>/g)].map(
+      (match) => match[0]!,
+    );
+    const table = tables.find((candidate) =>
+      candidate.includes("operator-worker-credential"),
+    );
+    expect(table, "页面没有渲染 Credential 表格").toBeDefined();
+    return table!;
+  }
+
+  /** 表头单元格的可见文本（按 <th> 元素断言列头，#1101）。 */
+  function headerCellTexts(html: string): string[] {
+    return [...html.matchAll(/<th[^>]*>([\s\S]*?)<\/th>/g)].map((match) =>
+      unescapeEntities(match[1]!.replace(/<[^>]+>/g, " ")).trim(),
+    );
+  }
+
+  /** 某个状态徽章的可见文本（testid 定位，按元素断言）。 */
+  function badgeText(html: string, state: string): string | undefined {
+    const match = html.match(
+      new RegExp(
+        `data-testid="operator-worker-credential-state-${state}"[^>]*>([^<]*)<`,
+      ),
+    );
+    return match === null ? undefined : match[1]!.trim();
+  }
+
+  it.each([
+    [
+      "en",
+      ["Credential", "Status", "Expires on"],
+      "Expiring soon",
+      "20 Dec 2026",
+      "4 Dec 2026",
+    ],
+    [
+      "zh-CN",
+      ["资质", "状态", "到期日"],
+      "即将到期",
+      "2026年12月20日",
+      "2026年12月4日",
+    ],
+  ] as const)(
+    "%s：列头按元素齐全，「即将到期」徽章、到期日与「—」渲染正确，HTML 不含执照号",
+    (lang, headers, expiringLabel, expiringDay, expiredDay) => {
+      const html = renderPage({
+        lang,
+        workerName: "Credential Target 2827",
+        avatarSrc: null,
+        rows: ROWS,
+        credentials: CREDENTIALS,
+      });
+
+      // 列头恰好三列、文案逐列相等（表头元素断言，不在整段 HTML 里搜字）。
+      expect(headerCellTexts(credentialTableHtml(html))).toEqual(headers);
+      // 「即将到期」徽章恰好一个、文案完整；行数与状态一一对应。
+      expect(
+        html.match(/data-testid="operator-worker-credential-state-expiringSoon"/g),
+      ).toHaveLength(1);
+      expect(badgeText(html, "expiringSoon")).toBe(expiringLabel);
+      expect(badgeText(html, "expired")).toBe(
+        lang === "en" ? "Expired" : "已过期",
+      );
+      expect(badgeText(html, "pending")).toBe(
+        lang === "en" ? "Under review" : "待审核",
+      );
+      // 到期日按界面语言格式化；pending 没有到期日显示「—」。
+      const text = visibleText(html);
+      expect(text).toContain(expiringDay);
+      expect(text).toContain(expiredDay);
+      expect(text).toContain("—");
+      // 区块标题在页面上（en 与 zh-CN：Credentials / 资质）。
+      expect(text).toContain(lang === "en" ? "Credentials" : "资质");
+      // 渲染 HTML 不含执照号（区块不显示证书号，票面要求）。
+      expect(html).not.toContain("EW 123456");
+    },
+  );
+
+  it.each([
+    ["en", "No credentials submitted yet."],
+    ["zh-CN", "尚未提交 Credential"],
+  ] as const)(
+    "%s：没有 Credential 时表格空态显示完整文案，状态徽章不出现",
+    (lang, emptyText) => {
+      const html = renderPage({
+        lang,
+        workerName: "Credential Target 2827",
+        avatarSrc: null,
+        rows: ROWS,
+        credentials: [],
+      });
+
+      // 空态目标存在且唯一，徽章一个都不出现（否定断言不空过，#1101）。
+      expect(
+        html.match(/data-testid="operator-worker-credentials-empty"/g),
+      ).toHaveLength(1);
+      expect(visibleText(html)).toContain(emptyText);
+      expect(
+        html.match(/data-testid="operator-worker-credential-state-/g),
+      ).toBeNull();
+    },
+  );
 });

@@ -97,6 +97,15 @@ const zhCN: Record<keyof typeof enOperatorWorkers, string> = {
   "operator.workers.detail.bank.accountNumber": "账号",
   "operator.workers.detail.bank.updatedAt": "更新时间",
   "operator.workers.detail.bank.empty": "未填写银行账户",
+  // Credential 区块（#2827，UAT R4 Q2）：只读列出该 Worker 的全部
+  // Credential——类型名、状态、到期日。状态文案复用 Worker 自己页面的
+  // worker.credentials.state.*（本票 decided 决定），保证两页一致；证书
+  // 照片与执照号只在 /operator/credentials 显示。空状态文案照票面原文。
+  "operator.workers.detail.credentials.title": "资质",
+  "operator.workers.detail.credentials.column.type": "资质",
+  "operator.workers.detail.credentials.column.state": "状态",
+  "operator.workers.detail.credentials.column.expiresOn": "到期日",
+  "operator.workers.detail.credentials.empty": "尚未提交 Credential",
   // Reliability 区块（#2820，UAT R4 G2-a）：只读，口径与 Worker 自己的
   // /worker/me（worker.me.reliability.*）一致，术语照抄。「已撤销，已还
   // {n} 分」一行是本页新增：Worker 侧按 #2692 直接跳过撤销的 No-show，
