@@ -20422,6 +20422,38 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("button", { name: "Grab this job" }),
     ).toBeDisabled();
+
+    // #2843（#2815 X9 票面 Browser check）：Jobs 列表顶部的受限横幅。
+    // 经底部导航进 Jobs：恰好一个 #suspension，标题是暂停标题（不用 Ban
+    // 的「Paused」说法），正文按原因 abandonment 写明 NZ 恢复时刻（与
+    // 上面详情页同一份 suspendedUntil）；此时没被 Ban，没有 #ban。切到
+    // 中文再看一遍，断言完切回 en，不把语言偏好漏给后面的用例。
+    await clickNav(page, /Worker main navigation/, /^Jobs$/);
+    await expect(page).toHaveURL(/\/worker\/jobs$/);
+    const suspensionBanner = page.locator("#suspension");
+    await expect(suspensionBanner).toHaveCount(1);
+    await expect(page.locator("#ban")).toHaveCount(0);
+    await expect(suspensionBanner.locator("p")).toHaveText([
+      "Grabbing new jobs is temporarily limited",
+      suspendedText,
+    ]);
+    await switchLang(page, "zh-CN", "/worker/jobs");
+    await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
+    await expect(suspensionBanner.locator("p")).toHaveText([
+      "接单受限",
+      `你近期多次放弃工单，到 ${formatDateTime(reliability.suspendedUntil!, "zh-CN")} 恢复接单。`,
+    ]);
+    await switchLang(page, "en", "/worker/jobs");
+    await expect(page.locator("html")).toHaveAttribute("lang", "en");
+
+    // 没被暂停的 worker-1（整场只在 #631 放弃过一次）打开 Jobs 列表：
+    // 列表照常渲染，没有 #suspension 横幅。
+    const worker1 = workerPage!;
+    await worker1.goto("/worker/jobs");
+    await expect(
+      worker1.getByRole("heading", { level: 1, name: "Jobs" }),
+    ).toBeVisible();
+    await expect(worker1.locator("#suspension")).toHaveCount(0);
   });
 
   // Warranty 7c/8（#1048）：Recovery 扣分进「我的」页的 Reliability 卡片，

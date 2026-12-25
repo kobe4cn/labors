@@ -32,7 +32,7 @@ import {
   getServerMarketplace,
 } from "../core/marketplace.server";
 import { t } from "../i18n";
-import { formatTimeWindow, localDayKey } from "../i18n/datetime";
+import { formatDateTime, formatTimeWindow, localDayKey } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import {
   roundDistanceKm,
@@ -41,6 +41,7 @@ import {
 import { getServerBatchContentTranslator } from "../translate/translator.server";
 import { isWorkerProfileComplete } from "../worker/profile-completeness";
 import { WorkerBanNotice } from "../worker/ban-notice";
+import { WorkerSuspensionNotice } from "../worker/suspension-notice";
 import { WorkerIdentityNotice } from "../worker/identity-notice";
 import { parseJobSort, sortOpenJobs } from "../worker/open-job-sort";
 import { parseJobView } from "../worker/job-view";
@@ -93,8 +94,11 @@ export async function loader({ request }: Route.LoaderArgs) {
   // 提示（#2010）并行查：是否被 Ban 由命令层 myActiveBan 按 marketplace
   // 的 clock 判定（不拿本页的时刻，测试才拨得动钟；到期那一刻起不再算
   // Ban），固定多查 1 次，不随 Job 数增长。核验状态（#2520）同样并行：
-  // latestFor + verifiedWorkerIds 各 1 次，与核验页同口径。
-  const [profile, ban, identity] = await Promise.all([
+  // latestFor + verifiedWorkerIds 各 1 次，与核验页同口径。Reliability
+  // （#2815 X9）也并行：getReliability 读一次全量 listAssignments（查库
+  // 次数固定），再按本 Worker 的每次放弃各查一次 getJob——只随本人放
+  // 弃数变化，不随 Job 数增长；每次请求现算，不缓存（多实例约束）。
+  const [profile, ban, identity, reliability] = await Promise.all([
     repository.getWorkerProfile(user.id),
     commandsFor(user, marketplace).myActiveBan(),
     loadIdentityStatus(
@@ -102,6 +106,7 @@ export async function loader({ request }: Route.LoaderArgs) {
       user.id,
       localDayKey(new Date()),
     ),
+    marketplace.getReliability(user.id),
   ]);
   const profileIncomplete = !isWorkerProfileComplete(profile);
   const organizationNames = new Map(
@@ -242,6 +247,22 @@ export async function loader({ request }: Route.LoaderArgs) {
             expiresAt:
               ban.expiresAt === null ? null : ban.expiresAt.toISOString(),
           },
+    // 受限横幅（#2815 X9）：只有没被 Ban 且 grabBlock 是 suspended 时
+    // 才下发——同时被 Ban 时只出 Ban 横幅。判断必须用 grabBlock，不能
+    // 只看 suspendedUntil / suspensionCause：暂停过期后这两个字段还在
+    // （grabBlock 在到期那一刻起变空）。两个字段各判一次空只是类型收
+    // 窄（grabBlock 是 suspended 时必有值）。只下发原因码与按语言格式
+    // 化好的恢复时刻，不带分数、事件明细（#898 的隐私口径）。
+    suspension:
+      ban === null &&
+      reliability.grabBlock === "suspended" &&
+      reliability.suspendedUntil !== undefined &&
+      reliability.suspensionCause !== undefined
+        ? {
+            cause: reliability.suspensionCause,
+            untilText: formatDateTime(reliability.suspendedUntil, lang),
+          }
+        : null,
     // 未核验横幅（#2520）：只下发状态字符串，不带记录、照片 ref、驳回
     // 理由。「已通过、重新提交待审核」已归为 verified，不显示横幅。
     identity: identity.status,
@@ -267,6 +288,7 @@ export default function WorkerJobsPage() {
     view,
     basemapKey,
     ban,
+    suspension,
     identity,
     homeArea,
     homeCenter,
@@ -374,6 +396,11 @@ export default function WorkerJobsPage() {
   // 放在页面最顶部（两个分支都在）；ban 为 null（没 Ban / 已解除 /
   // 已到期）时组件返回 null。
   const banNotice = <WorkerBanNotice lang={lang} ban={ban} />;
+  // 受限横幅（#2815 X9）：紧挨 Ban 提示，两个分支都在；同时被 Ban 时
+  // loader 下发的 suspension 为 null，横幅自然不出现（只出 Ban 横幅）。
+  const suspensionNotice = (
+    <WorkerSuspensionNotice lang={lang} suspension={suspension} />
+  );
   // 未核验横幅（#2520）：紧跟 Ban 提示，两个分支都在；verified 时为 null。
   const identityNotice = <WorkerIdentityNotice lang={lang} status={identity} />;
 
@@ -451,14 +478,19 @@ export default function WorkerJobsPage() {
   // （Ban / 未核验 / 资料引导）之间的间距与到两行的空隙仍按原来的
   // gap-3，由提示块自己的 mb-2 给出。提示组件在无事可提时自己返回
   // null，元素本身总是非空——按数据判断有没有提示，否则会多出一个空块
-  // （浏览器验收量到位置行上方多 12px）；三个提示逐个作子元素写，不拼
+  // （浏览器验收量到位置行上方多 12px）；四个提示逐个作子元素写，不拼
   // 成数组（数组子元素要 key，dev 下 React 报警告）。
-  const hasNotices = ban !== null || identity !== "verified" || profileIncomplete;
+  const hasNotices =
+    ban !== null ||
+    suspension !== null ||
+    identity !== "verified" ||
+    profileIncomplete;
   return (
     <div className="flex flex-col gap-1">
       {hasNotices && (
         <div className="mb-2 flex flex-col gap-3">
           {banNotice}
+          {suspensionNotice}
           {identityNotice}
           {hint}
         </div>
