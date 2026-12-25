@@ -20,6 +20,10 @@ export type NotificationEvent =
   | { kind: "chatMessage"; assignmentId: string; jobId?: string }
   | { kind: "jobPaymentFailed"; jobId: string }
   | { kind: "jobPaymentSucceeded"; jobId: string }
+  // 退款已原路退回（#2885，#2826 拆 1/3）：发给 Requester，只带 jobId，
+  // 退款金额不进事件（#27 的红线，金额与状态在 Job 详情页看）。发出
+  // 事件的退款派发规则由 #2826 的下一片接上，本票只做存储、文案与跳转。
+  | { kind: "jobRefunded"; jobId: string }
   | {
       kind: "evidenceRejected";
       jobId: string;
@@ -207,6 +211,14 @@ export function pickNotificationEvent(
       return { kind: event.kind, jobId: event.jobId };
     case "jobPaymentSucceeded":
       return { kind: event.kind, jobId: event.jobId };
+    case "jobRefunded":
+      // 新 kind（#2885）：与上面两个存量支付 kind 同形（只带 jobId），
+      // 但走 requireString（新 kind 才有写入侧校验，见 requireString
+      // 的注释），退款金额等多余字段丢弃、不落库（#27 的红线）。
+      return {
+        kind: event.kind,
+        jobId: requireString(event.kind, "jobId", event.jobId),
+      };
     case "evidenceRejected":
       return {
         kind: event.kind,

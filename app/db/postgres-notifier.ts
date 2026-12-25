@@ -93,6 +93,14 @@ function eventFromRow(row: NotificationRow): RowParse {
         ? { ok: true, event: { kind: row.kind, jobId } }
         : { ok: false, reason: "badParams" };
     }
+    case "jobRefunded": {
+      // 退款已原路退回（#2885）：读回校验与写入侧（pickNotificationEvent
+      // 的 requireString）对称，params 里缺 jobId 或不是字符串按坏行跳过。
+      const jobId = row.params.jobId;
+      return typeof jobId === "string"
+        ? { ok: true, event: { kind: row.kind, jobId } }
+        : { ok: false, reason: "badParams" };
+    }
     case "evidenceRejected": {
       const { jobId, assignmentId, disputed } = row.params;
       const valid =

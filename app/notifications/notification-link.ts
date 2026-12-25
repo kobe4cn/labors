@@ -128,6 +128,10 @@ export function notificationHref(
       // Member，#692、#858）：跳到 Job 详情页看状态；Worker 收不到，
       // 保底回本页。
       return role === "requester" ? `/requester/jobs/${event.jobId}` : null;
+    case "jobRefunded":
+      // 退款已原路退回（#2885）只发给 Requester：跳到 Job 详情页看
+      // 退款金额与状态；Worker 收不到，保底回本页。
+      return role === "requester" ? `/requester/jobs/${event.jobId}` : null;
     case "warrantyClaimRaised":
       // 返修申请（#2850）发给原 Worker：直达 Assignment 详情。Requester
       // 一侧收不到，保底回本页。
@@ -191,6 +195,9 @@ export function notificationTextKey(event: NotificationEvent): MessageKey {
       return "notifications.event.jobPaymentFailed";
     case "jobPaymentSucceeded":
       return "notifications.event.jobPaymentSucceeded";
+    case "jobRefunded":
+      // 退款已原路退回（#2885）。
+      return "notifications.event.jobRefunded";
     case "paymentVerificationRequired":
       return "notifications.event.paymentVerificationRequired";
     case "variationProposed":

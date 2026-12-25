@@ -22,6 +22,12 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
     "工单「{title}」的完工凭证已打回并转为 Dispute，由运营裁决。",
   "notifications.event.jobPaymentFailed": "工单「{title}」支付失败。",
   "notifications.event.jobPaymentSucceeded": "工单「{title}」支付已成功。",
+  // 退款已原路退回（#2885，#2826 拆 1/3）：不带金额，金额与状态在
+  // 工单详情页看（#27 红线）。发出事件的退款派发规则由 #2826 的下一片
+  // 接上，本票只做文案与跳转。网关退款记录含 Stripe pending，到卡上
+  // 要几分钟到几个工作日，文案不说已到账，与详情页「退款处理中」说明同口径。
+  "notifications.event.jobRefunded":
+    "工单「{title}」的退款已原路退回，通常几分钟到几个工作日到账。",
   // 离线扣卡需要验证（#1449，#1339 的决定）：单没发出去，管理员到付款
   // 方式页（页面标题「付款方式」）重新绑定后由 Member 重新发布。
   "notifications.event.paymentVerificationRequired":
