@@ -756,7 +756,8 @@ export default function WorkerJobDetailPage() {
  *  事先评估出不能 Grab 的原因（#746，openPhase 除外——落回下一分支的
  *  「X 分钟后开放」）→ 禁用的抢单按钮 + 唯一的原因提示，不渲染可提交的
  *  form；Priority Window 内 Tier 不够（#744，opensAt 非 null）→
- *  禁用的抢单按钮 + 「X 分钟后开放」（与列表卡片同一条文案）；open
+ *  禁用的抢单按钮 + 「X 分钟后开放」（与列表卡片同一条文案；绕过禁用
+ *  按钮 POST 被 409 拒时上方加一条拒绝提示，UAT4 X5）；open
  *  → 抢单（页面打开后才出现的拒绝走 action 的 409 grabRejected：
  *  priceChanged / 竞争，按钮保持可用、原因提示放按钮上方）。
  *  credentialMissing 的提示逐项列出缺少的 Credential 名称，并给出去
@@ -831,6 +832,17 @@ function BottomAction({
   if (preEvaluated !== undefined) {
     return (
       <div className="flex flex-col gap-3">
+        {/* 绕过禁用按钮提交被拒（UAT4 X5）：action 的 409 原因与事先
+            评估不同时加一条提示；相同或没有 409 时不加，同一原因不显示
+            两条。 */}
+        {grabRejected !== undefined && grabRejected !== preEvaluated && (
+          <GrabRejectedAlert
+            lang={lang}
+            code={grabRejected}
+            missingCredentials={missingCredentials}
+            visaExpiresOn={visaExpiresOn}
+          />
+        )}
         <GrabRejectedAlert
           lang={lang}
           code={preEvaluated}
@@ -846,10 +858,20 @@ function BottomAction({
   // Priority Window（#744）：还没到能抢的时候，按钮禁用、提示与列表
   // 卡片同一条。分钟数渲染时现算（loader 只下发 opensAt，#744 的
   // decided 评论），suppressHydrationWarning 兜跨分钟边界的 ±1 差异；
-  // 409 openPhase 的兜底仍是 action 的拒绝分支（按钮禁用后正常到不了）。
+  // 绕过禁用按钮直接 POST 被服务端 409 openPhase 拒时（UAT4 X5），倒
+  // 计时上方显示同一条拒绝提示（重读 loader 后仍落在本分支，按钮保持
+  // 禁用、不渲染 form）。
   if (opensAt !== null) {
     return (
       <div className="flex flex-col gap-3">
+        {grabRejected !== undefined && (
+          <GrabRejectedAlert
+            lang={lang}
+            code={grabRejected}
+            missingCredentials={missingCredentials}
+            visaExpiresOn={visaExpiresOn}
+          />
+        )}
         <p
           suppressHydrationWarning
           className="text-sm text-muted-foreground"
