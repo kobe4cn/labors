@@ -98,6 +98,11 @@ export type NotificationEvent =
   // 不进事件（#27 的红线）。发出事件的调度规则由 #2759 接上，本票只做
   // 类型、存取、文案与跳转。
   | { kind: "workRightsExpired"; visaExpiresOn: string }
+  // 收入已转账（#2829 1/2，ADR 0015）：批次里某一行登记为「已转账」后发给该
+  // Worker。只带批次行 id（payoutLineId）；金额、银行账号、流水号
+  // 一概不进事件（#27 的红线），收入页已有这些信息。发出事件的打款
+  // action 由 #2829 的下一片接上，本片只做类型、存取、文案与跳转。
+  | { kind: "payoutTransferred"; payoutLineId: string }
   // Warranty Claim 流程的四个站内事件（#2850，#2823 拆 1/3）：只带 id
   // 与布尔值（#27 的红线），Claim 描述原文、姓名、金额一概不进事件，
   // 详情在各自的详情页看。发出事件的 Warranty Claim action 由 #2823 的
@@ -387,6 +392,13 @@ export function pickNotificationEvent(
           "visaExpiresOn",
           event.visaExpiresOn,
         ),
+      };
+    case "payoutTransferred":
+      // 新 kind（#2829 1/2）：只留批次行 id（ADR 0015），金额、银行
+      // 账号、流水号等多余字段丢弃、不落库（#27 的红线）。
+      return {
+        kind: event.kind,
+        payoutLineId: requireString(event.kind, "payoutLineId", event.payoutLineId),
       };
     // Warranty Claim 的四个 kind（#2850）：只留声明的 id 与布尔值，
     // Claim 描述原文、姓名、金额等多余字段丢弃，不落库（#27 的红线）。
