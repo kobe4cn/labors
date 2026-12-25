@@ -18,6 +18,7 @@ export default {
   // 列表列名
   "worker.credentials.column.licenceNumber": "Licence number",
   "worker.credentials.column.expiresOn": "Expires on",
+  "worker.credentials.column.rejectReason": "Reason for rejection",
   // 到期提醒（#14：只做站内提醒，30 天窗口）：{type} / {date} 由页面替换。
   "worker.credentials.reminderTitle": "Expiring soon",
   "worker.credentials.reminder":

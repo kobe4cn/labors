@@ -5,7 +5,8 @@
 // YYYY-MM-DD，按新西兰日期理解、当天整天有效，入库为次日 NZ 00:00 的
 // UTC，且必须晚于今天——parseExpiryDate 在路由层先挡成 400，core 的
 // reviewWorkerCredential 对不晚于 now 的 expiresAt 会直接 throw）或
-// 「驳回」（不填日期）。审核出结果后站内通知 Worker（#1782），不发短信。
+// 「驳回」（不填日期，必须填理由——空白、超长、控制字符都 400 落到理由
+// 字段，#2799/#2800）。审核出结果后站内通知 Worker（#1782），不发短信。
 // 审核人只取 requireOperator 返回的 user.id，不读
 // 表单；执照号、photoRef 不进日志。导航入口由 #14 的最后一张子票接上。
 import {
@@ -31,6 +32,8 @@ import { rejectCrossSitePost } from "../http.server";
 import { t } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
+import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
+import type { TextErrorCode } from "../core/text-fields";
 import { parseExpiryDate } from "../operator/credential-review-form";
 import { singleString } from "../operator/category-form";
 import { loadUserNames } from "../operator/user-names";
@@ -51,11 +54,25 @@ type CredentialRow = {
   photoUrl: string;
 };
 
+/** 驳回理由的字段错误键（#2800）：action 把 core 的 TextErrorCode 映射过来。 */
+type ReasonErrorKey = "reasonMissing" | "reasonTooLong" | "invalidCharacters";
+
 /** action 400 / 409 / 404 时下发的错误（页面按 id 落到对应行）。 */
-type ReviewError = {
-  id: string;
-  error: "expiry.invalid" | "reason.invalid" | "notPending" | "notFound";
-};
+type ReviewError =
+  | { id: string; error: "expiry.invalid" | "notPending" | "notFound" }
+  | { id: string; fields: { reason: ReasonErrorKey } };
+
+/** 理由的错误码 → 字典 key 后缀（写法照 operator.identity.tsx 的局部函数）。 */
+function textErrorKey(code: TextErrorCode): ReasonErrorKey {
+  switch (code) {
+    case "required":
+      return "reasonMissing";
+    case "tooLong":
+      return "reasonTooLong";
+    case "invalidCharacters":
+      return "invalidCharacters";
+  }
+}
 
 export async function loader({ request }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
@@ -135,7 +152,7 @@ export async function action({ request }: Route.ActionArgs) {
     decision = { status: "verified", expiresAt };
   } else {
     // 驳回必须带理由（#2799，UAT R4 G3）：校验在 reviewWorkerCredential
-    // 里做，失败回 400；表单字段与错误文案由 #2800 接上。
+    // 里做，失败回 400 落到理由字段（#2800）。
     decision = { status: "rejected", reason: singleString(form, "reason") };
   }
   const result = await reviewWorkerCredential(
@@ -150,10 +167,13 @@ export async function action({ request }: Route.ActionArgs) {
     decision,
   );
   if (!result.ok) {
-    // 理由非法：记录没动，带错误码回 400（文案与表单回填由 #2800 接）。
+    // 理由缺失 / 超长 / 非法字符：400 落到对应行的理由字段，记录没动。
     if (result.reason === "reason-invalid") {
       return data(
-        { id, error: "reason.invalid" } satisfies ReviewError,
+        {
+          id,
+          fields: { reason: textErrorKey(result.textError) },
+        } satisfies ReviewError,
         { status: 400 },
       );
     }
@@ -181,21 +201,36 @@ function reviewErrorOf(actionData: unknown): ReviewError | undefined {
   if (typeof actionData !== "object" || actionData === null) {
     return undefined;
   }
-  if (!("id" in actionData) || !("error" in actionData)) {
+  if (!("id" in actionData) || typeof actionData.id !== "string") {
     return undefined;
   }
-  const { id, error } = actionData;
-  if (typeof id !== "string") {
-    return undefined;
+  const id = actionData.id;
+  // 理由错误带 fields（#2800）；其余带 error 码，两种形状认恰一种。
+  if ("fields" in actionData) {
+    const fields = actionData.fields;
+    if (
+      typeof fields !== "object" ||
+      fields === null ||
+      !("reason" in fields) ||
+      (fields.reason !== "reasonMissing" &&
+        fields.reason !== "reasonTooLong" &&
+        fields.reason !== "invalidCharacters")
+    ) {
+      return undefined;
+    }
+    return { id, fields: { reason: fields.reason } };
   }
-  if (
-    error !== "expiry.invalid" &&
-    error !== "notPending" &&
-    error !== "notFound"
-  ) {
-    return undefined;
+  if ("error" in actionData) {
+    const { error } = actionData;
+    if (
+      error === "expiry.invalid" ||
+      error === "notPending" ||
+      error === "notFound"
+    ) {
+      return { id, error };
+    }
   }
-  return { id, error };
+  return undefined;
 }
 
 export default function OperatorCredentialsPage() {
@@ -226,7 +261,7 @@ export default function OperatorCredentialsPage() {
           </Link>
         }
       />
-      {reviewError?.error === "notFound" ? (
+      {reviewError !== undefined && "error" in reviewError && reviewError.error === "notFound" ? (
         <p className="text-sm text-destructive">
           {t(lang, "operator.credentials.error.notFound")}
         </p>
@@ -242,8 +277,16 @@ export default function OperatorCredentialsPage() {
       ) : (
         rows.map((row) => {
           const rowSubmitting = submittingRowId === row.id;
-          const rowError =
-            reviewError?.id === row.id ? reviewError.error : undefined;
+          const rowError = reviewError?.id === row.id ? reviewError : undefined;
+          // 两种形状拆开取：到期日 / notPending 带 error，理由带 fields。
+          const rowErrorCode =
+            rowError !== undefined && "error" in rowError
+              ? rowError.error
+              : undefined;
+          const rowReasonError =
+            rowError !== undefined && "fields" in rowError
+              ? rowError.fields.reason
+              : undefined;
           return (
             <Card key={row.id}>
               <CardHeader>
@@ -296,7 +339,7 @@ export default function OperatorCredentialsPage() {
                     label={t(lang, "operator.credentials.field.expiry")}
                     help={t(lang, "operator.credentials.field.expiryHelp")}
                     error={
-                      rowError === "expiry.invalid"
+                      rowErrorCode === "expiry.invalid"
                         ? t(lang, "operator.credentials.error.expiryInvalid")
                         : undefined
                     }
@@ -310,8 +353,29 @@ export default function OperatorCredentialsPage() {
                       />
                     )}
                   </Field>
+                  {/* 驳回理由（#2800）：单行 Input（核心校验拒绝换行），不加
+                      required——同一 Form 里还有 Approve，加了会被浏览器挡住
+                      通过的提交；必填由服务端判。help 写明 Worker 会看到。 */}
+                  <Field
+                    label={t(lang, "operator.credentials.field.reason")}
+                    help={t(lang, "operator.credentials.reasonHelp")}
+                    error={
+                      rowReasonError !== undefined
+                        ? t(lang, `operator.credentials.error.${rowReasonError}`)
+                        : undefined
+                    }
+                  >
+                    {(control) => (
+                      <Input
+                        {...control}
+                        name="reason"
+                        autoComplete="off"
+                        maxLength={MAX_REJECTION_REASON_LENGTH}
+                      />
+                    )}
+                  </Field>
                 </div>
-                {rowError === "notPending" ? (
+                {rowErrorCode === "notPending" ? (
                   <p className="mt-2 text-sm text-destructive">
                     {t(lang, "operator.credentials.error.notPending")}
                   </p>

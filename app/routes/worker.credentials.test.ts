@@ -117,7 +117,13 @@ function applyForm(overrides: { typeId?: string; licenceNumber?: string } = {}):
 /** loader 下发数据在测试里断言的形状（宽串，写起来短）。 */
 type LoaderData = {
   lang: string;
-  rows: { id: string; typeName: string; state: string; expiresOn: string | null }[];
+  rows: {
+    id: string;
+    typeName: string;
+    state: string;
+    expiresOn: string | null;
+    rejectReason: string | null;
+  }[];
   types: { id: string; name: string }[];
 };
 
@@ -290,6 +296,46 @@ describe("/worker/credentials loader：列表、隐私与类型选项", () => {
 
     // 一条已驳回、一条待审核：驳回后重新申请，两条都在列表里。
     expect(data.rows.map((row) => row.state)).toEqual(["rejected", "pending"]);
+  });
+
+  it("驳回理由只在 rejected 行下发，pending / valid 行为 null（#2800）", async () => {
+    const { loader, commitLogin } = await loadPage();
+    const repo = workerRouteState.repo!;
+    // 同一类型同时只能有一条 pending（fake 的约束），三条各用一个类型。
+    const rejected = await seedCredential("worker-1", { typeId: "electrician" });
+    const approved = await seedCredential("worker-1", { typeId: "gasfitter" });
+    const pending = await seedCredential("worker-1", { typeId: "plumber" });
+    await reviewWorkerCredential(
+      { repo, clock: { now: () => new Date() } },
+      "operator-1",
+      rejected.id,
+      { status: "rejected", reason: "照片模糊，请重拍证件页" },
+    );
+    await reviewWorkerCredential(
+      { repo, clock: { now: () => new Date() } },
+      "operator-1",
+      approved.id,
+      { status: "verified", expiresAt: new Date(Date.now() + 365 * DAY_MS) },
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const data = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      rows: { id: string; state: string; rejectReason: string | null }[];
+    };
+
+    const byId = new Map(data.rows.map((row) => [row.id, row]));
+    expect(byId.get(rejected.id)).toMatchObject({
+      state: "rejected",
+      rejectReason: "照片模糊，请重拍证件页",
+    });
+    expect(byId.get(pending.id)).toMatchObject({
+      state: "pending",
+      rejectReason: null,
+    });
+    expect(byId.get(approved.id)).toMatchObject({
+      state: "valid",
+      rejectReason: null,
+    });
   });
 });
 
@@ -695,5 +741,68 @@ describe("/worker/credentials 组件：逐项错误提示（#621）", () => {
 
     expect(html).not.toContain('aria-invalid="true"');
     expect(html).not.toContain('role="alert"');
+  });
+});
+
+describe("/worker/credentials 组件：驳回理由显示（#2800）", () => {
+  /** 一条 rejected 行的基底（其他状态在这上面改）。 */
+  const rejectedRow = {
+    id: "cred-1",
+    typeName: "Licensed Electrician",
+    state: "rejected",
+    expiresOn: null,
+    licenceNumber: "EW 123456",
+    rejectReason: null as string | null,
+  };
+
+  it("rejected 卡片显示「驳回理由」与理由原文，长理由完整不截断", async () => {
+    const { Page } = await loadPage();
+    // 超过一屏的长理由：整串都要渲染出来（票面「完整显示、不截断」）。
+    const reason = "照片模糊，请重拍证件页。".repeat(30);
+    const html = renderPage(Page, {
+      lang: "en",
+      rows: [{ ...rejectedRow, rejectReason: reason }],
+      types: [],
+    });
+
+    // 先断言卡片与标题在，下面的断言才不是空过。
+    expect(html).toContain("Licensed Electrician");
+    expect(html).toContain("Reason for rejection");
+    const reasons = html.match(
+      /data-testid="credential-reject-reason"[^>]*>([\s\S]*?)<\/dd>/g,
+    );
+    expect(reasons).toHaveLength(1);
+    expect(reasons![0]).toContain(reason);
+  });
+
+  it("pending / valid 卡片没有「驳回理由」这一项", async () => {
+    const { Page } = await loadPage();
+    const html = renderPage(Page, {
+      lang: "en",
+      rows: [
+        {
+          ...rejectedRow,
+          id: "cred-2",
+          typeName: "Licensed Gasfitter",
+          state: "valid",
+          expiresOn: "2027-12-25",
+          licenceNumber: "GF 222222",
+        },
+        {
+          ...rejectedRow,
+          id: "cred-3",
+          typeName: "Licensed Plumber",
+          state: "pending",
+        },
+      ],
+      types: [],
+    });
+
+    // 两张卡片都在，卡片里都没有理由项（loader 对非 rejected 下发 null）。
+    expect(html).toContain("Licensed Gasfitter");
+    expect(html).toContain("Licensed Plumber");
+    expect(
+      html.match(/data-testid="credential-reject-reason"/g),
+    ).toBeNull();
   });
 });

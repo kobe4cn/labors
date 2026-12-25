@@ -132,6 +132,8 @@ export default {
   "operator.credentials.field.expiry": "Expiry date",
   "operator.credentials.field.expiryHelp":
     "YYYY-MM-DD, New Zealand time; the credential is valid through the end of that day.",
+  "operator.credentials.field.reason": "Reason for rejection",
+  "operator.credentials.reasonHelp": "The Worker will see this reason.",
   "operator.credentials.approve": "Approve",
   "operator.credentials.approving": "Approving…",
   "operator.credentials.reject": "Reject",
@@ -141,6 +143,11 @@ export default {
     "New applications will appear here for review.",
   "operator.credentials.error.expiryInvalid":
     "Enter a future date in YYYY-MM-DD format.",
+  "operator.credentials.error.reasonMissing": "Enter a reason for rejection.",
+  "operator.credentials.error.reasonTooLong":
+    "The reason must be 500 characters or fewer.",
+  "operator.credentials.error.invalidCharacters":
+    "Remove control characters or invisible characters.",
   "operator.credentials.error.notPending":
     "This application was already reviewed.",
   "operator.credentials.error.notFound": "This application no longer exists.",
