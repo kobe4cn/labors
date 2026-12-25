@@ -36,6 +36,7 @@ import { rateAssignment as coreRateAssignment, type RateAssignmentInput } from "
 import {
   abandonmentSeverity,
   reliabilityFor,
+  withinReliabilityLookback,
   type ReliabilityAssessment,
   type ReliabilityEvent,
 } from "../reliability";
@@ -971,9 +972,14 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       // 事件收集与 getReliability 共用 reliabilityEventsOf，查库次数相同。
       const id = await requireBanTarget(repo, workerId);
       const { events, overturnedNoShows } = await reliabilityEventsOf(id);
+      const now = clock.now();
       return {
-        assessment: reliabilityFor(events, clock.now()),
-        overturnedNoShows,
+        assessment: reliabilityFor(events, now),
+        // 与 factors 同一个 90 天窗口（共用 withinReliabilityLookback），
+        // 窗口外撤销过的 No-show 不再带到运营页明细里。
+        overturnedNoShows: overturnedNoShows.filter((row) =>
+          withinReliabilityLookback(row.noShowAt, now),
+        ),
       };
     },
 

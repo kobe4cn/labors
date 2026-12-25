@@ -7350,6 +7350,37 @@ describe("reliabilityDetailFor（#2820）", () => {
     ]);
   });
 
+  it("overturnedNoShows 只带 90 天窗口内的撤销 No-show：91 天前撤销的那条不出现（与 factors 同一窗口）", async () => {
+    const store = new InMemoryDisputeStore();
+    const { marketplace, repo } = await setup({ disputes: store });
+    await repo.createUser({ id: "w1", phone: "+64219600101", role: "worker" });
+    const rows: Assignment[] = [];
+    for (const timeWindow of THREE_NON_OVERLAPPING_WINDOWS.slice(0, 2)) {
+      const job = await marketplace.publishJob({
+        ...publishInput("r1"),
+        timeWindow,
+      });
+      rows.push(await marketplace.grab("w1", job.id));
+    }
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const outside = new Date(
+      NOW.getTime() - (RELIABILITY_CONFIG.lookbackDays + 1) * DAY_MS,
+    );
+    const inside = new Date(NOW.getTime() - 10 * DAY_MS);
+    await seedNoShowRow(marketplace, repo, rows[0]!, outside);
+    await seedNoShowAppeal(store, rows[0]!, "noShowOverturned", NOW);
+    await seedNoShowRow(marketplace, repo, rows[1]!, inside);
+    await seedNoShowAppeal(store, rows[1]!, "noShowOverturned", NOW);
+
+    const detail = await marketplace.reliabilityDetailFor("w1");
+
+    expect(detail.overturnedNoShows).toEqual([
+      { assignmentId: rows[1]!.id, noShowAt: inside },
+    ]);
+    // getReliability 行为不变：撤销的都不进 factors。
+    expect(detail.assessment).toEqual(await marketplace.getReliability("w1"));
+  });
+
   it("查库次数与 getReliability 相同：都是一次 listAssignments，不随事件条数增长", async () => {
     const store = new InMemoryDisputeStore();
     const { marketplace, repo } = await setup({ disputes: store });
