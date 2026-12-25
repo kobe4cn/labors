@@ -531,6 +531,70 @@ describe("loadOperatorJobDetail 的事件记录（#2821）", () => {
     expect(spy).toHaveBeenCalledTimes(2);
   });
 
+  it("较早那条 No-show 被撤销：events 带 worker-1 的 noShowOverturned，worker-2 没有；noShow 卡片只看最新一条、不带 overturnedAt", async () => {
+    const repo = new InMemoryRepository();
+    const job = await seedJob(repo);
+    const first = await seedNoShow(repo, job.id);
+    const judged = (await repo.listAssignments()).find(
+      (a) => a.id === first.id,
+    )!;
+    await repo.transitionAssignmentAndJobWithEntries(
+      judged,
+      preconditionOf("withdrawn", judged),
+      "open",
+      [],
+      { reopenedAt: T_REOPEN },
+    );
+    await repo.createUser({
+      id: "worker-2",
+      phone: "+64210000003",
+      role: "worker",
+    });
+    await repo.claimJob(job.id, "worker-2", T_SECOND_GRAB);
+    const second = (await repo.listAssignments()).find(
+      (a) => a.jobId === job.id && a.noShowAt === undefined,
+    )!;
+    await repo.transitionAssignment(
+      { ...second, status: "withdrawn", noShowAt: T_SECOND_NO_SHOW },
+      preconditionOf("grabbed", second),
+    );
+    // 只有较早那条（worker-1）裁定误判成立；最新那条（worker-2）不裁定。
+    const { disputes, store } = disputesFor(repo);
+    await disputes.openNoShowAppeal("worker-1", first.id, {
+      text: "I was there, check-in kept failing.",
+      lang: "en",
+    });
+    await store.resolveNoShowAppeal(first.id, {
+      verdict: "noShowOverturned",
+      operatorId: "operator-1",
+      at: T_RESOLVED,
+    });
+
+    const detail = await loadOperatorJobDetail(repo, job.id, NOW, disputes);
+
+    const overturned = detail?.events
+      .filter((event) => event.kind === "noShowOverturned")
+      .map((event) => ({
+        kind: event.kind,
+        at: event.at,
+        workerId: "workerId" in event ? event.workerId : undefined,
+      }));
+    expect(overturned).toEqual([
+      { kind: "noShowOverturned", workerId: "worker-1", at: T_RESOLVED },
+    ]);
+    expect(
+      detail?.events.some(
+        (event) =>
+          event.kind === "noShowOverturned" &&
+          "workerId" in event &&
+          event.workerId === "worker-2",
+      ),
+    ).toBe(false);
+    // 卡片只看最新一条（worker-2，未裁定）。
+    expect(detail?.noShow).toEqual({ noShowAt: T_SECOND_NO_SHOW });
+    expect(detail?.noShow).not.toHaveProperty("overturnedAt");
+  });
+
   it("Check-in 的定位视图已算好：checkIn 事件带取整后的 exact 距离档，原始坐标不进返回值", async () => {
     const repo = new InMemoryRepository();
     const ADDRESS = { lat: -36.8485, lng: 174.7633 };
