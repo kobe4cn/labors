@@ -7,6 +7,7 @@ import { createRoutesStub } from "react-router";
 import { describe, expect, it } from "vitest";
 
 import OperatorCredentialsPage from "./operator.credentials";
+import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
 import type { Lang } from "../i18n";
 
 // 与 loader 下发的行结构一致（展示串已拼好：Worker 名、类型名、时间）。
@@ -80,12 +81,75 @@ describe("/operator/credentials 渲染：actionData 防御（#226）", () => {
     expect(html).toContain("Enter a future date in YYYY-MM-DD format.");
   });
 
+  // 理由字段错误（#2800）：三种键各有文案，只落在出错的行。
+  it.each([
+    {
+      label: "reasonMissing",
+      copy: "Enter a reason for rejection.",
+    },
+    {
+      label: "reasonTooLong",
+      copy: "The reason must be 500 characters or fewer.",
+    },
+    {
+      label: "invalidCharacters",
+      copy: "Remove control characters or invisible characters.",
+    },
+  ])(
+    "400（fields.reason = $label）时对应行显示理由字段错误文案",
+    ({ label, copy }) => {
+      const html = renderPage({
+        id: "credential-1",
+        fields: { reason: label },
+      });
+
+      expect(html).toContain(copy);
+    },
+  );
+
+  it("理由错误只落在对应行：另一行不出现理由错误文案", () => {
+    const html = renderPage(
+      { id: "credential-1", fields: { reason: "reasonMissing" } },
+      ROWS.concat([
+        { ...ROWS[0]!, id: "credential-2", typeName: "Public Liability Insurance" },
+      ]),
+    );
+
+    const [first, second] = cards(html);
+    expect(first).toContain("Enter a reason for rejection.");
+    expect(second).not.toContain("Enter a reason for rejection.");
+  });
+
   it("404（notFound）时页面顶部显示记录不存在文案", () => {
     const html = renderPage({ id: "credential-1", error: "notFound" });
 
     expect(html).toContain("This application no longer exists.");
   });
+
+  // 理由框（#2800）：单行 Input（核心校验拒绝换行，换行会被打回 400）；
+  // 不加 required——同一 Form 里还有 Approve，加了会被浏览器挡住通过的
+  // 提交，必填由服务端判（写法照 operator.identity.test.ts 的单行控件用例）。
+  it("驳回理由是单行 input 控件，maxLength 取 MAX_REJECTION_REASON_LENGTH", () => {
+    const html = renderPage();
+
+    // 目标存在且唯一：恰好一个 name="reason" 的控件，且是单行 <input>。
+    const controls = html.match(/<(input|textarea)\b[^>]*name="reason"[^>]*>/g);
+    expect(controls).toHaveLength(1);
+    expect(controls![0]).toMatch(/^<input\b/);
+    expect(controls![0]).toContain(
+      `maxLength="${MAX_REJECTION_REASON_LENGTH}"`,
+    );
+    expect(controls![0]).not.toContain("required");
+    expect(html).not.toContain("<textarea");
+  });
 });
+
+/** 每张卡片的原始 HTML（按文档顺序）：卡片之间不嵌套，按开标签切。 */
+function cards(html: string): string[] {
+  return html
+    .split(/(?=<div class="bg-card border border-border rounded-card p-4)/)
+    .slice(1);
+}
 
 // 名字口径（#1689）：Worker 名（每行 <dl> 的第一个 <dd>）按 loader 下发的
 // workerName 渲染——有 displayName 的姓名、非种子无显示名的 id 本身都要
@@ -102,13 +166,6 @@ describe("/operator/credentials 渲染：名字口径（#1689）", () => {
       .replaceAll("&#x27;", "'")
       .replace(/\s+/g, " ")
       .trim();
-  }
-
-  /** 每张卡片的原始 HTML（按文档顺序）：卡片之间不嵌套，按开标签切。 */
-  function cards(html: string): string[] {
-    return html
-      .split(/(?=<div class="bg-card border border-border rounded-card p-4)/)
-      .slice(1);
   }
 
   /** 每张卡片 Worker 名的 <dd>（<dl> 里的第一个）：按元素取，不搜整段 HTML。 */
