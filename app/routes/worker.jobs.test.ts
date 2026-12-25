@@ -22,6 +22,7 @@ import { haversineKm } from "../core/geo";
 import { lookupSuburb } from "../core/nz-suburbs";
 import { DEFAULT_TIER_RULES } from "../core/tier";
 import { InMemoryIdentityVerificationStore } from "../core/identity-verification";
+import { formatDateTime } from "../i18n/datetime";
 import { countingProxy } from "../test/counting-proxy";
 import {
   catchThrown,
@@ -1454,6 +1455,193 @@ describe("/worker/jobs loader：Ban 提示（#2010）", () => {
       jobsLoaderArgs({ Cookie: cookie }),
     )) as { ban: unknown };
     expect(result.ban).toBeNull();
+  });
+});
+
+// #2815 X9：Jobs 列表顶部的受限横幅。只有没被 Ban 且 grabBlock 是
+// suspended 时才下发 suspension——原因码 + 服务端按界面语言格式化好
+// 的恢复时刻，不带分数、事件明细（#898 的隐私口径）；同时被 Ban 时
+// 只出 Ban 横幅（suspension 为 null）。造暂停照
+// worker.jobs.$jobId.test.ts 的 seedSuspendedWorkerAndTargetJob：三次
+// grab + abandon（slot 错开 3 小时），三次放弃都落在夹具时钟这一刻，
+// 暂停到 2027-01-17T08:00Z；放弃的开工前单回到 open、留在列表里。
+describe("/worker/jobs loader：暂停接单受限横幅（#2815 X9）", () => {
+  const NOW = new Date("2027-01-10T08:00:00Z");
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const SUSPENDED_UNTIL = new Date("2027-01-17T08:00:00Z");
+
+  /** 造一个暂停中的 worker-1：三次 Grab 后 Abandon 触发 Reliability
+   *  暂停（abandonment）。返回放弃数（= 3，查库次数断言要用）。 */
+  async function seedSuspension(): Promise<number> {
+    const { getServerMarketplace } = await import("../core/marketplace.server");
+    const marketplace = getServerMarketplace();
+    for (let slot = 0; slot < 3; slot += 1) {
+      const job = await seedOpenJob(workerRouteState.repo!, undefined, {
+        slot,
+      });
+      const assignment = await marketplace.grab("worker-1", job.id);
+      await marketplace.abandon("worker-1", assignment.id);
+    }
+    return 3;
+  }
+
+  async function seedBan() {
+    const ok = await workerRouteState.repo!.banWorker({
+      workerId: "worker-1",
+      operatorId: "operator-1",
+      reason: "Repeated no-shows after acceptance",
+      expiresAt: new Date(NOW.getTime() + 7 * DAY_MS),
+      at: NOW,
+    });
+    if (!ok) {
+      throw new Error("banWorker 意外返回 false");
+    }
+  }
+
+  it("被暂停：suspension 只有 cause 与 untilText 两键，untilText 是服务端按语言格式化好的恢复时刻", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedSuspension();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as {
+      suspension: { cause: string; untilText: string } | null;
+      rows: Array<Record<string, unknown>>;
+    };
+
+    // 开工前放弃的 3 张单回到 open，仍在列表里（行数断言，防计数 /
+    // 下发断言空过）。
+    expect(result.rows).toHaveLength(3);
+    // toEqual 整体比对：多出 score / factors / 事件明细会在这条变红。
+    expect(result.suspension).toEqual({
+      cause: "abandonment",
+      untilText: formatDateTime(SUSPENDED_UNTIL, "en"),
+    });
+  });
+
+  it("没被暂停：suspension 为 null", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as { suspension: unknown };
+
+    expect(result.suspension).toBeNull();
+  });
+
+  it("同时被 Ban 又被暂停：只出 Ban 横幅——suspension 为 null、ban 不为 null", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedSuspension();
+    // 先造暂停再 Ban：被 Ban 期间 Grab 被拦，造暂停的 grab 必须在前。
+    await seedBan();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as {
+      suspension: unknown;
+      ban: { reason: string } | null;
+    };
+
+    expect(result.suspension).toBeNull();
+    expect(result.ban).not.toBeNull();
+  });
+
+  it("时钟推进过暂停到期后：suspension 为 null（grabBlock 不再是 suspended）", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedSuspension();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 推到暂停到期那一刻起不再拦（按 marketplace 的钟，grabBlock 变空）。
+    workerRouteState.clock!.advance(7 * DAY_MS);
+
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as { suspension: unknown };
+
+    expect(result.suspension).toBeNull();
+  });
+
+  // getReliability 读一次全量 listAssignments（查库次数固定），再按本
+  // Worker 的每次放弃各查一次 getJob——只随放弃数变化，不随 Job 数
+  // 增长。照上面「查库次数不随开放单数增长」（#1101）的写法：换上
+  // countingProxy 后每次跑 loader 之前清零，比较 1 张和 5 张开放单时
+  // 整份 repo 的调用表；两次之间的放弃数必须一样（不加新的放弃）。
+  it("只暂停：查库次数不随开放单数增长——1 张和 5 张开放单时整份 repo 调用相同", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedSuspension();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const repoCounted = countingProxy(workerRouteState.repo!);
+    workerRouteState.repo = repoCounted.proxy;
+    const runLoader = async () => {
+      repoCounted.reset();
+      return (await loader(
+        jobsLoaderArgs({ Cookie: cookie }),
+      )) as {
+        rows: Array<Record<string, unknown>>;
+        suspension: unknown;
+      };
+    };
+
+    await seedOpenJob(workerRouteState.repo!, undefined, { slot: 3 });
+    const withOne = await runLoader();
+    expect(withOne.rows).toHaveLength(4); // 3 张放弃回 open + 新 1 张
+    expect(withOne.suspension).not.toBeNull();
+    const one = { ...repoCounted.calls };
+
+    for (const slot of [4, 5, 6, 7]) {
+      await seedOpenJob(workerRouteState.repo!, undefined, { slot });
+    }
+    const withFive = await runLoader();
+    expect(withFive.rows).toHaveLength(8);
+    const five = { ...repoCounted.calls };
+
+    expect(five).toEqual(one);
+  });
+
+  it("暂停 + Ban：查库次数同样不随开放单数增长（suspension 为 null 但仍要判定）", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedSuspension();
+    await seedBan();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const repoCounted = countingProxy(workerRouteState.repo!);
+    workerRouteState.repo = repoCounted.proxy;
+    const runLoader = async () => {
+      repoCounted.reset();
+      return (await loader(
+        jobsLoaderArgs({ Cookie: cookie }),
+      )) as {
+        rows: Array<Record<string, unknown>>;
+        suspension: unknown;
+        ban: unknown;
+      };
+    };
+
+    await seedOpenJob(workerRouteState.repo!, undefined, { slot: 3 });
+    const withOne = await runLoader();
+    expect(withOne.rows).toHaveLength(4);
+    expect(withOne.suspension).toBeNull();
+    expect(withOne.ban).not.toBeNull();
+    const one = { ...repoCounted.calls };
+
+    for (const slot of [4, 5, 6, 7]) {
+      await seedOpenJob(workerRouteState.repo!, undefined, { slot });
+    }
+    const withFive = await runLoader();
+    expect(withFive.rows).toHaveLength(8);
+    const five = { ...repoCounted.calls };
+
+    expect(five).toEqual(one);
   });
 });
 

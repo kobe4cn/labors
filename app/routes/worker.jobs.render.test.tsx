@@ -12,6 +12,7 @@ import WorkerLayout from "./worker";
 import WorkerJobsPage from "./worker.jobs";
 import type { RoundedDistanceKm } from "../core/distance-rounding";
 import { t, type Lang } from "../i18n";
+import { fillTemplate } from "../i18n/template";
 import {
   alertTexts,
   formTags,
@@ -26,6 +27,7 @@ import type { JobSort } from "../worker/open-job-sort";
 import { jobsHref, type JobView } from "../worker/job-view";
 import { LINZ_ATTRIBUTION_URL } from "../worker/job-map-frame";
 import type { WorkerBanView } from "../worker/ban-notice";
+import type { WorkerSuspension } from "../worker/suspension-notice";
 import type { WorkerIdentityStatus } from "../worker/identity-notice";
 
 // 与 worker.jobs.tsx loader 下发的行结构一致（timeWindow 已格式化）。
@@ -141,6 +143,8 @@ function renderJobs(
   view: JobView = "list",
   /** 底图 key（#2574）：loader 下发，默认没配（null）。 */
   basemapKey: string | null = null,
+  /** 受限横幅（#2815 X9）：loader 下发的 suspension，默认没被暂停。 */
+  suspension: WorkerSuspension | null = null,
 ): string {
   const Stub = createRoutesStub([
     {
@@ -172,6 +176,7 @@ function renderJobs(
             view,
             basemapKey,
             ban,
+            suspension,
             identity,
             homeArea,
           },
@@ -731,6 +736,71 @@ describe("/worker/jobs 渲染：Ban 提示（#2010）", () => {
     expect(segment).toContain(UNTIL);
     // 空状态照常渲染。
     expect(html).toContain("No open jobs right now");
+  });
+});
+
+// #2815 X9：被 Reliability 暂停的 Worker 在列表顶部看到受限横幅
+//（WorkerSuspensionNotice，loader 下发 suspension）；正文写明原因与
+// 恢复时刻（en 下 08:00Z 是 NZDT +13）。同时被 Ban 时 loader 不下发
+// suspension（只出 Ban 横幅），没被暂停时横幅不渲染。
+describe("/worker/jobs 渲染：暂停接单受限横幅（#2815 X9）", () => {
+  const UNTIL = "17 Jan 2027, 9:00 pm";
+  const SUSPENSION: WorkerSuspension = {
+    cause: "abandonment",
+    untilText: UNTIL,
+  };
+
+  /** 提示区块内的文本（写法同 Ban describe 的 notice）：按 id 切片
+   *  定位，区块里只有 Alert，取 id 起一段足够。 */
+  function suspensionNotice(html: string): string {
+    const start = html.indexOf('<div id="suspension"');
+    if (start === -1) {
+      return "";
+    }
+    return html.slice(start, start + 2000);
+  }
+
+  it("有 suspension：横幅恰好一处，标题与该原因的完整正文（含恢复时刻）按元素出现，卡片照常渲染", () => {
+    const html = renderJobs(ROWS, "en", false, "start", null, undefined, "verified", "list", null, SUSPENSION);
+
+    // 锚点恰好一处，下面的切片与正文断言才有意义（#1101）。
+    expect(html.match(/id="suspension"/g)).toHaveLength(1);
+    const segment = suspensionNotice(html);
+    expect(segment).toContain(
+      t("en", "worker.jobs.suspension.title"),
+    );
+    // 正文与 Job 详情共用同一条键，{until} 填恢复时刻。
+    expect(segment).toContain(
+      fillTemplate(t("en", "worker.jobDetail.grabRejected.suspended.abandonment"), {
+        until: UNTIL,
+      }).replaceAll("'", "&#x27;"),
+    );
+    // 被暂停期间列表照常显示（不隐藏 Job）。
+    expect(html).toContain("Garden tidy-up");
+  });
+
+  it("同时被 Ban 又被暂停：loader 只下发 Ban——只有 Ban 横幅，不出受限横幅", () => {
+    // loader 在被 Ban 时下发的 suspension 是 null（见 loader 测试），
+    // 页面拿到的就是「ban 有值 + suspension 为 null」，这里照这个形状
+    // 渲染：只出 Ban 横幅。
+    const html = renderJobs(ROWS, "en", false, "start", {
+      reason: "Under investigation",
+      expiresAt: null,
+    });
+
+    // 先断言 Ban 横幅恰好一处，再断言受限横幅没渲染（#1101）。
+    expect(html.match(/id="ban"/g)).toHaveLength(1);
+    expect(html.match(/id="suspension"/g) ?? []).toHaveLength(0);
+  });
+
+  it("没被暂停：不渲染受限横幅", () => {
+    const html = renderJobs(ROWS, "en");
+
+    // 正例（有 suspension 时锚点渲染）在上一条 describe 用例里成立过；
+    // 这里断页面默认（suspension 为 null）没有锚点，Ban 也没渲染。
+    expect(html.match(/id="suspension"/g) ?? []).toHaveLength(0);
+    expect(html.match(/id="ban"/g) ?? []).toHaveLength(0);
+    expect(html).not.toContain(t("en", "worker.jobs.suspension.title"));
   });
 });
 
