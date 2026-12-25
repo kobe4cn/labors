@@ -42,7 +42,7 @@ import {
   nonStrings,
 } from "../test/malicious-inputs";
 import { t, type MessageKey } from "../i18n";
-import { formatDateTime, formatDayKey, localDayKey } from "../i18n/datetime";
+import { formatDayKey, localDayKey } from "../i18n/datetime";
 import { fillTemplate } from "../i18n/template";
 import {
   bankEchoValue,
@@ -1106,7 +1106,11 @@ describe("/worker/me：Ban 提示（#2009）", () => {
     expect(html).toContain(t("en", "worker.ban.title"));
     expect(html).toContain(
       fillTemplate(t("en", "worker.ban.until"), {
-        date: formatDateTime(EXPIRES_AT, "en"),
+        // 按 Operator 定的最后一天显示（存储时刻退 1 毫秒取本地日，#2846）。
+        date: formatDayKey(
+          localDayKey(new Date(EXPIRES_AT.getTime() - 1)),
+          "en",
+        ),
       }),
     );
     expect(html).toContain(REASON);

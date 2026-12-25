@@ -2,20 +2,15 @@
 // 理由原文与说明按元素齐全，en 与 zh-CN 各一遍；理由是 Operator 写的
 // 原文，必须按文本转义渲染（含 <script> 时不产生可执行标签）；ban 为
 // null 时整段输出为空。锚点 id="ban" 整页只能有一个，由组件自己保证。
+// 到期行按 Operator 定的「最后一天」显示并写「含当天」，不带时刻
+// （#2846）：存储是这一天的次日 NZ 00:00，NZDT / NZST 各测一天。
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import { t, type Lang } from "../i18n";
-import { formatDateTime } from "../i18n/datetime";
+import { formatDayKey } from "../i18n/datetime";
 import { fillTemplate } from "../i18n/template";
 import { WorkerBanNotice, type WorkerBanView } from "./ban-notice";
-
-const EXPIRES_AT = "2027-01-17T08:00:00.000Z";
-
-const WITH_EXPIRY: WorkerBanView = {
-  reason: "Repeated no-shows",
-  expiresAt: EXPIRES_AT,
-};
 
 const WITHOUT_EXPIRY: WorkerBanView = {
   reason: "Repeated no-shows",
@@ -24,48 +19,77 @@ const WITHOUT_EXPIRY: WorkerBanView = {
 
 const LANGS = ["en", "zh-CN"] as const satisfies readonly Lang[];
 
+// 到期存的是「最后一天的次日 NZ 00:00」（X13 口径），夏令时换算由 Intl
+// 做：NZDT（+13）一天、NZST（+12）一天，各对应 Operator 定的那一天。
+const UNTIL_INSTANTS = [
+  { dayKey: "2026-12-27", expiresAt: "2026-12-27T11:00:00.000Z" }, // 28 Dec 00:00 NZDT
+  { dayKey: "2027-07-15", expiresAt: "2027-07-15T12:00:00.000Z" }, // 16 Jul 00:00 NZST
+  // 夏令时切换当天作为最后一天：结束日（25 小时）与开始日（23 小时）。
+  { dayKey: "2027-04-04", expiresAt: "2027-04-04T12:00:00.000Z" }, // 5 Apr 00:00 NZST
+  { dayKey: "2027-09-26", expiresAt: "2027-09-26T11:00:00.000Z" }, // 27 Sep 00:00 NZDT
+] as const;
+
+// 文案按票面写死（含「inclusive」/「含当天」），日期用共用 formatDayKey
+// 从 dayKey 生成：测试锁「显示哪一天、带不带时刻」，字典锁「怎么写」。
+const UNTIL_TEXT: Record<Lang, (day: string) => string> = {
+  en: (day) => `Until ${day} (inclusive)`,
+  "zh-CN": (day) => `到 ${day}（含当天）`,
+};
+
+/** 渲染结果里包含指定日期文本的那个 <p>（到期行）；找不到返回空串。 */
+function untilLineOf(html: string, date: string): string {
+  const at = html.indexOf(date);
+  if (at === -1) {
+    return "";
+  }
+  return html.slice(html.lastIndexOf("<p>", at), html.indexOf("</p>", at) + 4);
+}
+
 describe("WorkerBanNotice", () => {
   for (const lang of LANGS) {
-    it(`${lang}：有到期日时标题、到期日、理由原文与说明齐全（按元素断言）`, () => {
-      const html = renderToStaticMarkup(
-        <WorkerBanNotice lang={lang} ban={WITH_EXPIRY} />,
-      );
+    for (const { dayKey, expiresAt } of UNTIL_INSTANTS) {
+      it(`${lang}：到期存次日 NZ 00:00 时显示 Operator 定的那一天并写「含当天」，不带时刻（${dayKey}）`, () => {
+        const html = renderToStaticMarkup(
+          <WorkerBanNotice
+            lang={lang}
+            ban={{ reason: WITHOUT_EXPIRY.reason, expiresAt }}
+          />,
+        );
 
-      // 锚点恰好一处。
-      expect(html.match(/id="ban"/g)).toHaveLength(1);
-      // 标题是 Alert 的标题段；到期 / 理由 / 说明各占一个 <p>（不只整页
-      // 搜字，碰巧出现同样词汇的别处漏渲染要能变红）。
-      expect(html).toContain(
-        `<p class="font-semibold">${t(lang, "worker.ban.title")}</p>`,
-      );
-      const until = fillTemplate(t(lang, "worker.ban.until"), {
-        date: formatDateTime(new Date(EXPIRES_AT), lang),
+        // 横幅存在且唯一，下面的整行断言与否定断言才有意义（#1101）。
+        expect(html.match(/id="ban"/g)).toHaveLength(1);
+        // 到期行整行相等：日期是存储时刻的前一个本地日，且行尾紧跟
+        // </p>——日期后面不可能再拼时刻。
+        const day = formatDayKey(dayKey, lang);
+        const untilLine = untilLineOf(html, day);
+        expect(untilLine).toBe(`<p>${UNTIL_TEXT[lang](day)}</p>`);
+        // 同一行里没有 12 小时制标记与时刻冒号（冒号打在这行而不打整页：
+        // 理由行的「Reason: 」本来就带冒号）。
+        expect(untilLine).not.toMatch(/am|pm|:/);
       });
-      expect(html).toContain(`<p>${until}</p>`);
-      expect(html).toContain(
-        `<p>${fillTemplate(t(lang, "worker.ban.reason"), {
-          reason: WITH_EXPIRY.reason,
-        })}</p>`,
-      );
-      expect(html).toContain(`<p>${t(lang, "worker.ban.body")}</p>`);
-    });
+    }
 
-    it(`${lang}：不设到期时显示「${t(lang, "worker.ban.untilLifted")}」，不出现到期行`, () => {
+    it(`${lang}：不设到期时显示「${t(lang, "worker.ban.untilLifted")}」，标题、理由与说明按元素出现，不出现到期行`, () => {
       const html = renderToStaticMarkup(
         <WorkerBanNotice lang={lang} ban={WITHOUT_EXPIRY} />,
       );
 
       expect(html.match(/id="ban"/g)).toHaveLength(1);
       expect(html).toContain(
-        `<p>${t(lang, "worker.ban.untilLifted")}</p>`,
+        `<p class="font-semibold">${t(lang, "worker.ban.title")}</p>`,
       );
-      // 否定断言的目标先在上一条用例里以 <p> 整行存在过：这里断的是
+      expect(html).toContain(`<p>${t(lang, "worker.ban.untilLifted")}</p>`);
+      expect(html).toContain(
+        `<p>${fillTemplate(t(lang, "worker.ban.reason"), {
+          reason: WITHOUT_EXPIRY.reason,
+        })}</p>`,
+      );
+      expect(html).toContain(`<p>${t(lang, "worker.ban.body")}</p>`);
+      // 否定断言的目标先在上面的用例里以 <p> 整行存在过：这里断的是
       // 「到期行」这个具体串不在（en 的 untilLifted 以「Until 」开头，
       // 不能拿前缀当否定目标）。
-      const until = fillTemplate(t(lang, "worker.ban.until"), {
-        date: formatDateTime(new Date(EXPIRES_AT), lang),
-      });
-      expect(html).not.toContain(until);
+      const day = formatDayKey(UNTIL_INSTANTS[0].dayKey, lang);
+      expect(html).not.toContain(`<p>${UNTIL_TEXT[lang](day)}</p>`);
     });
   }
 
