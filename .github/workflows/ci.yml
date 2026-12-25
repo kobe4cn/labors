@@ -18,8 +18,9 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
-    # e2e 会在 smoke:prod 之后再 build 一次（e2e/run.ts 自己编排），放宽到 25。
-    timeout-minutes: 25
+    # e2e 会在 smoke:prod 之后再 build 一次（e2e/run.ts 自己编排）。用例增多后
+    # 成功的轮次已到 16–21 分钟，25 分钟常被掐断，放宽到 40。
+    timeout-minutes: 40
 
     # 与沙箱同一镜像；PostgreSQL 测试自己跑迁移（app/db/migrate.ts），
     # 有 DATABASE_URL 就不会跳过。
@@ -99,7 +100,7 @@ jobs:
   # 要重新评估这里的跳过。
   mutation:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
