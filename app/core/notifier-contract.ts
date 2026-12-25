@@ -469,6 +469,19 @@ export function notifierContract(
           assignedRepair: true,
         },
       },
+      // 退款已原路退回（#2885，#2826 拆 1/3）：只带 jobId，退款金额
+      // 不进通知（详情页已有金额与状态，#27 的红线）。发出事件的退款
+      // 派发规则由 #2826 的下一片接上，本票只做存取、文案与跳转。
+      {
+        kind: "jobRefunded",
+        event: {
+          kind: "jobRefunded",
+          jobId: "job-r1",
+          amount: "50.00",
+          phone: "0210000002",
+        },
+        expected: { kind: "jobRefunded", jobId: "job-r1" },
+      },
     ] as const;
 
     it.each(strippedCases)(
@@ -703,6 +716,18 @@ export function notifierContract(
           claimId: "claim-wc10",
           assignedRepair: 1,
         },
+      },
+      // 退款已原路退回（#2885，#2826 拆 1/3）：缺 jobId、jobId 不是
+      // 字符串都被拒、不落库（读回侧对应坏行跳过）。
+      {
+        kind: "jobRefunded",
+        label: "缺 jobId",
+        event: { kind: "jobRefunded" },
+      },
+      {
+        kind: "jobRefunded",
+        label: "jobId 是数字",
+        event: { kind: "jobRefunded", jobId: 42 },
       },
     ] as const;
 
