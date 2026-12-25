@@ -131,6 +131,10 @@ const DETAIL = {
     statusLabel: string;
     assignedAt: string;
   },
+  // 没有返修提交：返修凭证整块不渲染（#2804）。
+  repairSubmittedAt: null as string | null,
+  repairPhotos: [] as Array<{ src: string }>,
+  repairNote: null as null | { text: string; lang: string | undefined },
   // 财务才有的表单入口：默认关着，名字口径的用例单独打开。
   isFinance: false,
   canAssign: false,
