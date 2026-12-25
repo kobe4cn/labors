@@ -397,6 +397,9 @@ test.describe.serial("运营 Job 详情页事件记录（#2821）", () => {
         // en，下面的文案断言按英文（语言口径固定，不依赖用例顺序）。
         await page.goto(jobPath);
         await switchLang(page, "en", jobPath);
+        // switchLang 可能在 POST /lang 落库前就返回（同文档导航也触发
+        // framenavigated），等页面真的换成 en 再直接请求 .data。
+        await expect(page.locator("html")).toHaveAttribute("lang", "en");
         const origin = new URL(process.env.E2E_BASE_URL!).origin;
         const response = await page.request.get(
           `${origin}/operator/jobs/${job!.id}.data`,
