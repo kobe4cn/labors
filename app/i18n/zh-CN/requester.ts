@@ -241,6 +241,8 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // 扣款，合计行写明；其余状态用 common.price.total。
   "requester.jobDetail.totalAwaitingPayment": "合计（待付款）",
   "requester.jobDetail.totalNotCharged": "合计（未扣款）",
+  // #2809：Organization 名义等扣款结果的单，与状态签「付款处理中」一致。
+  "requester.jobDetail.totalProcessingPayment": "合计（付款处理中）",
   // 付款回跳后的自动等待（#1874，同 en）：等待期间这条提示替代「去付款」
   // 按钮，付款确认后页面自动切到新状态。
   "requester.jobDetail.confirmingPayment.title": "正在确认付款",

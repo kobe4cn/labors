@@ -1067,8 +1067,7 @@ describe("/requester/jobs/:jobId 渲染：待付款 / 支付失败的单金额�
     const html = renderDetail({ ...PENDING, orgChargeProcessing: true });
 
     // 状态签存在且唯一（#1101），再按元素断言文字——状态签不再回落
-    // 「Awaiting payment」（合计行的「Total due (awaiting payment)」是
-    // 另一处合法文案，不在断言范围）。
+    // 「Awaiting payment」。
     const badge = badges(html);
     expect(badge).toHaveLength(1);
     expect(badgeText(badge[0]!)).toBe("Processing payment");
@@ -1081,6 +1080,15 @@ describe("/requester/jobs/:jobId 渲染：待付款 / 支付失败的单金额�
     // 没有指向付款页的链接（付款页对 Organization 名义的单一律 404）。
     expect(payLinks(html)).toHaveLength(0);
     expect(textsOf(html, "a")).not.toContain("Pay now");
+    // 合计行也换成「付款处理中」：整页不出现「awaiting payment」（验收
+    // 标准 1），三行金额的标签依次是 Job 价格、Service Fee、合计。
+    const card = priceCard(html, "Job price");
+    expect(priceRows(card).map((row) => row[0])).toEqual([
+      "Job price",
+      "Service Fee",
+      "Total due (processing payment)",
+    ]);
+    expect(html.toLowerCase()).not.toContain("awaiting payment");
   });
 
   it("zh-CN Organization 名义待付款：状态签是「付款处理中」+「正在扣款」提示，没有「待付款」", () => {
@@ -1099,6 +1107,9 @@ describe("/requester/jobs/:jobId 渲染：待付款 / 支付失败的单金额�
     expect(html).toContain("稍后自动更新");
     expect(payLinks(html)).toHaveLength(0);
     expect(textsOf(html, "a")).not.toContain("去付款");
+    // 合计行换成「合计（付款处理中）」，整页不出现「待付款」。
+    expect((html.match(/合计（付款处理中）/g) ?? []).length).toBe(1);
+    expect(html).not.toContain("待付款");
   });
 
   // 回归（#2809）：个人发布的待付款单（publishedBy 没有）不受影响，

@@ -266,6 +266,8 @@ export default {
   // 两行金额取付款记录，合计行写明还没扣款；其余状态用 common.price.total。
   "requester.jobDetail.totalAwaitingPayment": "Total due (awaiting payment)",
   "requester.jobDetail.totalNotCharged": "Total (not charged)",
+  // #2809：Organization 名义等扣款结果的单，与状态签「Processing payment」一致。
+  "requester.jobDetail.totalProcessingPayment": "Total due (processing payment)",
   // 付款回跳后的自动等待（#1874）：webhook 通常晚约 1 秒到，页面在付款
   // 记录推进前每 2 秒重新取数；等待期间这条提示替代 Pay now 按钮。
   "requester.jobDetail.confirmingPayment.title": "Confirming your payment",

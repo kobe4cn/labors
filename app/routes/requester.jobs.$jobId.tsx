@@ -2518,8 +2518,12 @@ export default function RequesterJobDetailPage() {
   // 合计行按状态换文案（#695 决定 Q1=A）：待付款、支付失败的单还没记账，
   // 两行金额取付款记录（loader 经 loadRequesterJobAccess 取），合计行
   // 写明「待付款」/「未扣款」；其余状态照旧「Total due」。
+  // #2809：Organization 名义等扣款结果的单合计行写「付款处理中」，与状态签
+  // 一致，页面不出现「待付款」。
   let totalLabel = t(lang, "common.price.total");
-  if (status === "pendingPayment") {
+  if (status === "pendingPayment" && orgChargeProcessing) {
+    totalLabel = t(lang, "requester.jobDetail.totalProcessingPayment");
+  } else if (status === "pendingPayment") {
     totalLabel = t(lang, "requester.jobDetail.totalAwaitingPayment");
   } else if (status === "paymentFailed") {
     totalLabel = t(lang, "requester.jobDetail.totalNotCharged");
