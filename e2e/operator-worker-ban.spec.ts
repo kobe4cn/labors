@@ -99,7 +99,7 @@ test("Operator 从导航「Workers」进入：下 Ban（带到期日）→ 列�
     page.getByRole("heading", { name: "Ban history", level: 2 }),
   ).toBeVisible();
   await expectNavWorkersCurrent(page);
-  const historyRows = page.locator("tbody tr");
+  const historyRows = banHistoryRows(page);
   await expect(historyRows).toHaveCount(1);
   const first = historyRows.nth(0).getByRole("cell");
   await expect(first.nth(0)).toHaveText("Ban");
@@ -129,7 +129,7 @@ test("Operator 从导航「Workers」进入：下 Ban（带到期日）→ 列�
   await expect(
     page.getByRole("heading", { name: "Ban history", level: 2 }),
   ).toBeVisible();
-  const allRows = page.locator("tbody tr");
+  const allRows = banHistoryRows(page);
   await expect(allRows).toHaveCount(2);
   const second = allRows.nth(1).getByRole("cell");
   await expect(second.nth(0)).toHaveText("Unban");
@@ -138,3 +138,13 @@ test("Operator 从导航「Workers」进入：下 Ban（带到期日）→ 列�
   await expect(second.nth(4)).toHaveText("No expiry");
   await fullPageScreenshot(page, "test-results/1940-history-desktop-en.png");
 });
+
+/** Ban 历史区块里的行（#2820 起详情页上还有 Reliability 明细表，不能数全页 tbody tr）。 */
+function banHistoryRows(page: Page) {
+  return page
+    .locator("div")
+    .filter({ has: page.getByRole("heading", { name: "Ban history", level: 2 }) })
+    .filter({ has: page.getByRole("table") })
+    .last()
+    .locator("tbody tr");
+}

@@ -10600,7 +10600,13 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
     await expect(page.getByText("Ban Target 2014", { exact: true })).toBeVisible();
 
-    const rows = page.locator("tbody tr");
+    // #2820 起页面上还有 Reliability 明细表：只数 Ban 历史区块里的行。
+    const rows = page
+      .locator("div")
+      .filter({ has: page.getByRole("heading", { name: "Ban history", level: 2 }) })
+      .filter({ has: page.getByRole("table") })
+      .last()
+      .locator("tbody tr");
     await expect(rows).toHaveCount(2);
     const first = rows.nth(0).getByRole("cell");
     await expect(first.nth(0)).toHaveText("Ban");

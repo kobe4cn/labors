@@ -323,8 +323,9 @@ test.describe.serial("Operator Worker 详情页 Reliability 区块", () => {
       await page.goto("/operator/disputes");
       await switchLang(page, "en", "/operator/disputes");
       // 队列里这一行：按本单详情链接定位（链接 href 带本单 Assignment id）。
+      // 只找本 spec 的 Worker：CI 共享库里别的 spec 也有 No-show 行。
       const assignmentId = (await repo.listAssignments()).find(
-        (row) => row.noShowAt !== undefined,
+        (row) => row.workerId === WORKER_ID && row.noShowAt !== undefined,
       )!.id;
       const link = page.locator(`a[href="/operator/disputes/${assignmentId}"]`);
       await expect(link).toHaveCount(1);
