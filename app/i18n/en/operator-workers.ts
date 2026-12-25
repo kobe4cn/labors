@@ -90,4 +90,33 @@ export default {
     "The reason must not exceed 500 characters.",
   "operator.workers.detail.identity.hold.error.invalidCharacters":
     "The reason is invalid. Enter text that is not empty and contains no control characters.",
+  // Reliability section (#2820, UAT R4 G2-a): read-only, same read-path as
+  // the worker's own page (/worker/me, worker.me.reliability.*) — terms are
+  // kept identical. The overturned No-show row is new on this page: the
+  // worker's own page skips it entirely (#2692), here it is listed with the
+  // refunded points. Scores, the grab threshold and the refund amount come
+  // from RELIABILITY_CONFIG via the loader — nothing is hardcoded here.
+  "operator.workers.detail.reliability.section": "Reliability",
+  "operator.workers.detail.reliability.score": "Reliability score",
+  "operator.workers.detail.reliability.threshold": "Minimum score to grab",
+  "operator.workers.detail.reliability.statusOk": "Normal",
+  "operator.workers.detail.reliability.statusLow":
+    "Score too low to grab new jobs",
+  "operator.workers.detail.reliability.statusSuspendedBefore":
+    "Can't grab new jobs until",
+  "operator.workers.detail.reliability.column.kind": "Type",
+  "operator.workers.detail.reliability.column.day": "Date",
+  "operator.workers.detail.reliability.column.points": "Points",
+  "operator.workers.detail.reliability.light": "Light abandonment",
+  "operator.workers.detail.reliability.heavy": "Heavy abandonment",
+  "operator.workers.detail.reliability.afterStart": "Abandonment after the start",
+  "operator.workers.detail.reliability.noShow": "No-show",
+  "operator.workers.detail.reliability.disputeLoss": "Dispute lost",
+  "operator.workers.detail.reliability.recoveryRefused": "Warranty repair refused",
+  "operator.workers.detail.reliability.recoveryTimedOut": "Warranty repair timed out",
+  "operator.workers.detail.reliability.overturned":
+    "Overturned, {n} points refunded",
+  "operator.workers.detail.reliability.empty": "No deductions yet.",
+  "operator.workers.detail.reliability.lookback":
+    "Only events in the last 90 days count.",
 };

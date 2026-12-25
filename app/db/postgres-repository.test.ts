@@ -11632,6 +11632,60 @@ describePg("PostgresNotifier（#538）", () => {
     expect(rows[0].params).toEqual({ jobId: "job-r1" });
   });
 
+  // #2897 的 No-show 自动取消 kind：读回侧与写入侧对称校验，params 缺
+  // jobId 或不是字符串的行按坏行跳过并记 badParams 日志，同批好行照常
+  // 返回。
+  it("jobNoShowAutoCancelled 的坏参数（缺 jobId、jobId 是数字）：跳过坏行并记 badParams 日志，好行照常返回（#2897）", async () => {
+    const notifier = new PostgresNotifier(pool);
+    await notifier.publish("u1", {
+      kind: "jobNoShowAutoCancelled",
+      jobId: "job-ns-ok",
+    });
+    await pool.query(
+      `INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES
+        ('n-ns-miss', 'u1', 'jobNoShowAutoCancelled', '{}'::jsonb, now()),
+        ('n-ns-num', 'u1', 'jobNoShowAutoCancelled', '{"jobId":42}'::jsonb, now())`,
+    );
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(
+        (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+      ).toEqual([{ kind: "jobNoShowAutoCancelled", jobId: "job-ns-ok" }]);
+      expect(error).toHaveBeenCalledTimes(2);
+      expect(error.mock.calls.map((call) => call[0]).sort()).toEqual(
+        [
+          "notification row n-ns-miss: badParams",
+          "notification row n-ns-num: badParams",
+        ].sort(),
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("jobNoShowAutoCancelled 写进 PG 读回往返，落库的 params 只有 jobId（#2897）", async () => {
+    const notifier = new PostgresNotifier(pool, () => NOTIFY_NOW);
+    await notifier.publish("u1", {
+      kind: "jobNoShowAutoCancelled",
+      jobId: "job-ns1",
+    });
+
+    expect(
+      (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+    ).toEqual([{ kind: "jobNoShowAutoCancelled", jobId: "job-ns1" }]);
+    // 点击通知走 findFor：读不回就没有跳转目标，通知页会把点击当 404。
+    const first = (await notifier.listFor("u1", { limit: 50 }))[0];
+    expect(await notifier.findFor("u1", first.id)).toEqual(first);
+    // 落库的 params 只有 jobId：扣分、取消原因不进库（#27 红线，取消
+    // 状态与退款进度在 Job 详情页看）。
+    const { rows } = await pool.query(
+      `SELECT params FROM notifications WHERE user_id = 'u1' AND kind = 'jobNoShowAutoCancelled'`,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0].params).toEqual({ jobId: "job-ns1" });
+  });
+
   it("新 kind 的合法事件写进 PG 并按 kind 读回，findFor 也读得出（#1778）", async () => {
     const notifier = new PostgresNotifier(pool, () => NOTIFY_NOW);
     const events: NotificationEvent[] = [

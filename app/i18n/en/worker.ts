@@ -22,6 +22,10 @@ export default {
   "worker.ban.reason": "Reason: {reason}",
   "worker.ban.body":
     "You can still sign in, finish the Assignments you already have, and view your earnings.",
+  // Reliability 暂停的受限横幅（#2815 X9）：Jobs 列表顶部；正文按
+  // 原因拆好的三条键与 Job 详情共用（下面 grabRejected.suspended.*），
+  // 标题避开 Ban 横幅的「Paused」说法。
+  "worker.jobs.suspension.title": "Grabbing new jobs is temporarily limited",
   "worker.jobs.empty.incompleteTitle": "Finish your profile to see matched jobs",
   "worker.jobs.empty.incompleteDescription":
     "Add your home suburb and at least one Category in Me, then matched jobs will appear here.",
@@ -159,10 +163,11 @@ export default {
   "worker.jobDetail.grabRejected.credentialMissing":
     "You don't have the credentials this job requires",
   // Reliability 拦截（#898，#2815 X9）：按暂停原因拆三条——窗口内计入
-  // 的事件全是 Abandonment / 全是 No-show / 两种都有。{until} 是恢复
-  // 接单的时刻（suspendedUntil，页面用 fillTemplate 填服务端按 NZ 时区
-  // 格式化好的文字）；不带分数与事件明细（详情看「我的」页的
-  // Reliability 卡片）。
+  // 的事件全是 Abandonment / 全是 No-show / 两种都有；Job 详情和 Jobs
+  // 列表的受限横幅（#2815 X9）共用。{until} 是恢复接单的时刻
+  //（suspendedUntil，页面用 fillTemplate 填服务端按 NZ 时区格式化好
+  // 的文字）；不带分数与事件明细（详情看「我的」页的 Reliability
+  // 卡片）。
   "worker.jobDetail.grabRejected.suspended.abandonment":
     "You've abandoned jobs too many times recently, so you can't grab new jobs until {until}.",
   "worker.jobDetail.grabRejected.suspended.noShow":

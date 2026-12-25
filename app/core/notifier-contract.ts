@@ -482,6 +482,20 @@ export function notifierContract(
         },
         expected: { kind: "jobRefunded", jobId: "job-r1" },
       },
+      // No-show 自动取消（#2897，#2828 拆 1/3）：只带 jobId，与
+      // jobRefunded 同形；assignmentId 等多余字段不进通知（详情页已有
+      // 取消原因，#27 的红线）。发出事件的规则由 #2828 的下一片接上，
+      // 本票只做存取、文案与跳转。
+      {
+        kind: "jobNoShowAutoCancelled",
+        event: {
+          kind: "jobNoShowAutoCancelled",
+          jobId: "job-ns1",
+          assignmentId: "assignment-ns1",
+          phone: "0210000002",
+        },
+        expected: { kind: "jobNoShowAutoCancelled", jobId: "job-ns1" },
+      },
     ] as const;
 
     it.each(strippedCases)(
@@ -728,6 +742,18 @@ export function notifierContract(
         kind: "jobRefunded",
         label: "jobId 是数字",
         event: { kind: "jobRefunded", jobId: 42 },
+      },
+      // No-show 自动取消（#2897）：缺 jobId、jobId 不是字符串都被拒、
+      // 不落库（读回侧对应坏行跳过）。
+      {
+        kind: "jobNoShowAutoCancelled",
+        label: "缺 jobId",
+        event: { kind: "jobNoShowAutoCancelled" },
+      },
+      {
+        kind: "jobNoShowAutoCancelled",
+        label: "jobId 是数字",
+        event: { kind: "jobNoShowAutoCancelled", jobId: 42 },
       },
     ] as const;
 
