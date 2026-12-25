@@ -302,7 +302,7 @@ export default function OperatorJobDetailPage() {
             </DetailRow>
           )}
           <DetailRow label={t(lang, "operator.jobDetail.field.timeWindow")}>
-            <span className="whitespace-nowrap tabular-nums">{timeWindow}</span>
+            <span className="tabular-nums">{timeWindow}</span>
           </DetailRow>
           <DetailRow label={t(lang, "operator.jobDetail.field.price")}>
             <span className="whitespace-nowrap tabular-nums">{price}</span>
