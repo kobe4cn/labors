@@ -1074,6 +1074,65 @@ export function repositoryContract(
       expect((await repo.getCategory(id))?.noShowGraceMinutes).toBe(45);
     });
 
+    // #2884：跟随全局标记的往返语义与 PG 对齐——没有这个键 = 单独设置，
+    // 存 true 读回 true；再存 false 或覆盖保存不带键都回到单独设置（读回
+    // 无键）。PG 的 categoryValues 把 false / 无键都写成列 false，
+    // categoryFromRow 只在列为 true 时放键，读回自然无键；fake 在
+    // copyCategory 里把 false 去掉对齐（两种后端契约一致）。
+    it("跟随全局标记：不传读回无键，存 true 读回 true，再存 false / 不带键读回无键", async () => {
+      const id = `test-${crypto.randomUUID()}`;
+      const base: Category = {
+        id,
+        sortOrder: 903,
+        callOutFee: 4_000,
+        minPhotos: 2,
+        warrantyDays: 7,
+        serviceFeeRate: { bps: 300, fixed: 0 },
+        evidenceType: "before-after",
+        active: true,
+      };
+      const created = await repo.createCategory(base);
+      if (!created.ok) {
+        throw new Error("新建 Category 应成功");
+      }
+      // 新建不带标记：读回没有这个键（单独设置）。
+      expect(created.category).not.toHaveProperty("feeFollowsGlobal");
+      expect(await repo.getCategory(id)).not.toHaveProperty("feeFollowsGlobal");
+
+      // 存 true：读回 true（覆盖保存带键）。
+      const saved = await repo.saveCategory({
+        ...base,
+        feeFollowsGlobal: true,
+      });
+      expect(saved.feeFollowsGlobal).toBe(true);
+      expect((await repo.getCategory(id))?.feeFollowsGlobal).toBe(true);
+      expect(
+        (await repo.listCategories()).find((c) => c.id === id)
+          ?.feeFollowsGlobal,
+      ).toBe(true);
+
+      // 再存 false：读回无键（回到单独设置）。
+      const savedFalse = await repo.saveCategory({
+        ...base,
+        feeFollowsGlobal: false,
+      });
+      expect(savedFalse).not.toHaveProperty("feeFollowsGlobal");
+      expect(await repo.getCategory(id)).not.toHaveProperty("feeFollowsGlobal");
+
+      // 覆盖保存不带键：先存回 true，再不带键覆盖，读回无键（不保留上一次
+      // 的 true）。上一步结束时库里已是 false，直接覆盖测不出「不带键就不写」
+      // 这种改坏，所以这里先把 true 存回去。
+      const savedTrueAgain = await repo.saveCategory({
+        ...base,
+        feeFollowsGlobal: true,
+      });
+      expect(savedTrueAgain.feeFollowsGlobal).toBe(true);
+      expect((await repo.getCategory(id))?.feeFollowsGlobal).toBe(true);
+      const overwritten = await repo.saveCategory(base);
+      expect(overwritten).not.toHaveProperty("feeFollowsGlobal");
+      expect(await repo.getCategory(id)).not.toHaveProperty("feeFollowsGlobal");
+    });
+
     it("saveJob 带不存在的 categoryId 抛 CategoryNotFoundError，且不落库", async () => {
       const input = {
         ...newJob(1),

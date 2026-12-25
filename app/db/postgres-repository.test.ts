@@ -4519,6 +4519,90 @@ describePg("PostgresRepository categories No-show 宽限分钟（迁移兼容）
   });
 });
 
+// #2884「跟随全局」标记：迁移 0102 新增 fee_follows_global（默认 false =
+// 单独设置），并把仍是旧默认费率（fee_bps = 500 且 fee_fixed = 30）的行
+// UPDATE 成 true。UPDATE 原句在 app/db/migration-safety.ts 的白名单里
+// 精确放行（#2876 票面 2026-12-25 用户拍板）；这里是迁移后重放该句的
+// 效果，验证条件只命中 500/30。
+describePg("PostgresRepository categories 跟随全局标记（迁移 0102）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("新列形状：fee_follows_global 为 boolean、NOT NULL、默认 false", async () => {
+    const result = await pool.query<{
+      data_type: string;
+      is_nullable: string;
+      column_default: string | null;
+    }>(
+      `SELECT data_type, is_nullable, column_default
+       FROM information_schema.columns
+       WHERE table_name = 'categories'
+         AND column_name = 'fee_follows_global'`,
+    );
+    expect(result.rows).toEqual([
+      { data_type: "boolean", is_nullable: "NO", column_default: "false" },
+    ]);
+  });
+
+  it("重放 0102 的 UPDATE 原句：只有 500/30 读回 feeFollowsGlobal: true，改过任一项的保持无键", async () => {
+    const ids = [
+      `test-${crypto.randomUUID()}`, // 仍是默认费率 500/30
+      `test-${crypto.randomUUID()}`, // 改过基点：600/30
+      `test-${crypto.randomUUID()}`, // 改过固定额：500/0
+    ];
+    try {
+      // 原生 SQL 插入（不写新列，走列默认 false = 单独设置）。
+      const rates: Array<[string, number, number]> = [
+        [ids[0]!, 500, 30],
+        [ids[1]!, 600, 30],
+        [ids[2]!, 500, 0],
+      ];
+      for (const [id, bps, fixed] of rates) {
+        await pool.query(
+          `INSERT INTO categories (id, sort_order, call_out_fee, min_photos, warranty_days, fee_bps, fee_fixed, evidence_type)
+           VALUES ($1, 99, 0, 1, 0, $2, $3, 'before-after')`,
+          [id, bps, fixed],
+        );
+      }
+      // 0102 的 UPDATE 原句（与 migration-safety.ts 白名单逐字一致）。
+      await pool.query(
+        'UPDATE "categories" SET "fee_follows_global" = true WHERE "fee_bps" = 500 AND "fee_fixed" = 30',
+      );
+
+      const readBack = await repo.listCategories();
+      const onlyDefault = readBack.find((c) => c.id === ids[0]);
+      expect(onlyDefault?.feeFollowsGlobal).toBe(true);
+
+      const changedBps = readBack.find((c) => c.id === ids[1]);
+      expect(changedBps).toBeDefined();
+      expect(changedBps).not.toHaveProperty("feeFollowsGlobal");
+
+      const changedFixed = readBack.find((c) => c.id === ids[2]);
+      expect(changedFixed).toBeDefined();
+      expect(changedFixed).not.toHaveProperty("feeFollowsGlobal");
+
+      // 单行读回同语义（getCategory 与 categoryFromRow 同一路径）。
+      expect((await repo.getCategory(ids[0]!))?.feeFollowsGlobal).toBe(true);
+      expect(await repo.getCategory(ids[1]!)).not.toHaveProperty(
+        "feeFollowsGlobal",
+      );
+    } finally {
+      // categories 不在 truncateAll 里：测试新插的行自己清。
+      await pool.query("DELETE FROM categories WHERE id = ANY($1)", [ids]);
+    }
+  });
+});
+
 // 重新放出两列（#2554，迁移 0094）：只加可空列，不回填——旧 Job 读回
 // 不带两个键，新列 NULL。
 describePg("PostgresRepository jobs 重新放出两列（迁移兼容）", () => {

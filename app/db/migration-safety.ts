@@ -76,6 +76,12 @@ const FORBIDDEN: ReadonlyArray<[string, RegExp]> = [
  *   前，中间隔着 drizzle 生成的加列 / 建索引语句），提交前不会出现
  *   无约束窗口；只新增取值、不改已有行，已有行的 verdict 都在旧集合里、
  *   仍在超集内，不会迁移失败。
+ * - 0102（#2884，#2876 票面 2026-12-25 用户拍板）：仍是旧预置默认费率
+ *   （fee_bps = 500 且 fee_fixed = 30）的 Category 改为「跟随全局」
+ *   （fee_follows_global = true，ADR 0033）。这是改写已有数据的 UPDATE，
+ *   本来不在「只新建」的底线内，例外只放行这一句、只在 0102_ 文件里
+ *   生效；WHERE 条件两个都查（只留 fee_bps 会把改过固定额的行也标成
+ *   跟随全局），被改过任一项的保持单独设置。
  */
 const WHITELIST: ReadonlyArray<{ filePrefix: string; statement: string }> = [
   {
@@ -143,6 +149,11 @@ const WHITELIST: ReadonlyArray<{ filePrefix: string; statement: string }> = [
     filePrefix: "0096_",
     statement:
       'ALTER TABLE "disputes" DROP CONSTRAINT "disputes_verdict_kind_check"',
+  },
+  {
+    filePrefix: "0102_",
+    statement:
+      'UPDATE "categories" SET "fee_follows_global" = true WHERE "fee_bps" = 500 AND "fee_fixed" = 30',
   },
 ];
 

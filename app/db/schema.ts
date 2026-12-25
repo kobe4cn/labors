@@ -112,6 +112,12 @@ export const categories = pgTable(
     requiredCredential: text("required_credential"),
     /** No-show 宽限分钟数（#2544）：迁移回填 30，读取兜底也在 core/no-show.ts。 */
     noShowGraceMinutes: integer("no_show_grace_minutes").notNull().default(30),
+    /**
+     * Service Fee 费率是否跟随全局排期（#2884，ADR 0033）：false =
+     * 单独设置（按本行的 fee_bps / fee_fixed 覆盖全局）；迁移 0102 把
+     * 仍是旧默认值（500/30）的行改为 true。
+     */
+    feeFollowsGlobal: boolean("fee_follows_global").notNull().default(false),
   },
   // 存储层兜底（#198）：evidence_type 只允许两种取值，写法照 system_state。
   (table) => [

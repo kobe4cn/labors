@@ -155,7 +155,7 @@ describe("PRESET_CATEGORIES", () => {
     expect(serviceFeeFor(15_010, plumbing.serviceFeeRate)).toBe(781);
   });
 
-  it("没有 Retention 比例（ADR 0004）：字段只有 Category 的十个键", () => {
+  it("没有 Retention 比例（ADR 0004）：字段只有 Category 的十一个键", () => {
     const allowedKeys = new Set([
       "id",
       "sortOrder",
@@ -167,6 +167,7 @@ describe("PRESET_CATEGORIES", () => {
       "evidenceType",
       "active",
       "requiredCredential",
+      "feeFollowsGlobal",
     ]);
     for (const preset of PRESET_CATEGORIES) {
       for (const key of Object.keys(preset)) {
@@ -189,6 +190,14 @@ describe("PRESET_CATEGORIES", () => {
       } else {
         expect(preset, preset.id).not.toHaveProperty("requiredCredential");
       }
+    }
+  });
+
+  // #2884（2026-12-25 用户拍板）：预置 Category 都还是默认费率 500/30，
+  // 迁移后全部「跟随全局」；preset() 直接带标记，与迁移后的库态一致。
+  it("每个预置 feeFollowsGlobal === true（预置都是默认费率，跟随全局）", () => {
+    for (const preset of PRESET_CATEGORIES) {
+      expect(preset.feeFollowsGlobal, preset.id).toBe(true);
     }
   });
 });
