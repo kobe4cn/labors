@@ -44,14 +44,14 @@ if (PAYMENT_BASE_URL === undefined) {
 }
 
 const JOB_TITLE = "E2E top-up walkthrough job";
-// publishE2eJob 固定价格 12000 分（NZ$120.00，Service Fee NZ$6.30）；改到
-// NZ$150.00 后差额 NZ$30.00、差额的 Service Fee NZ$1.50（数值同
+// publishE2eJob 固定价格 12000 分（NZ$120.00，Service Fee NZ$12.30）；改到
+// NZ$150.00 后差额 NZ$30.00、差额的 Service Fee NZ$3.00（数值同
 // #2353 / #2354）。newPrice 必须等于 job.price + amount，否则 confirmTopUp
 // 判为补付期间降过价、全额退回，详情页不会变成新价。
 const ORIGINAL_PRICE_TEXT = "NZ$120.00";
 const NEW_PRICE_TEXT = "NZ$150.00";
 const TOP_UP_AMOUNT_TEXT = "NZ$30.00";
-const TOP_UP_FEE_TEXT = "NZ$1.50";
+const TOP_UP_FEE_TEXT = "NZ$3.00";
 
 const REQUESTER = {
   phone: "+64210002360",

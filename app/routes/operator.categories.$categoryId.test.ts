@@ -948,7 +948,7 @@ describe("/operator/categories/:categoryId loader", () => {
       priceGuideMin: "",
       priceGuideMax: "",
       warrantyDays: "90",
-      feePercent: "5",
+      feePercent: "10",
       feeFixed: "0.30",
       evidenceType: "before-after",
       // 预置类别由迁移回填 30（#2544）。

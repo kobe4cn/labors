@@ -4333,7 +4333,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     expect(after.postGrabCancel).toEqual({
       refundCents: data.cancelRefundCents,
       callOutFeeCents: data.cancelCallOutFeeCents,
-      serviceFeeCents: 630,
+      serviceFeeCents: 1_230,
       // 网关退款没推进：应退金额全部处理中，已退为 0（#1876）。
       refundedCents: 0,
       processingCents: data.cancelRefundCents,
@@ -4414,12 +4414,12 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
     )) as { refund: RefundCardData | null };
 
-    // general-repair 费率 5% + NZ$0.30：12000 → 630，取消整单退。
+    // general-repair 费率 10% + NZ$0.30：12000 → 1_230，取消整单退。
     expect(data.refund).toEqual({
       // 还没有网关退款记录（调度没推进）：应退金额全部显示为处理中
       //（#1875）。
       jobPrice: { refundedCents: 0, processingCents: 12000, notAutoRefundedCents: 0 },
-      serviceFee: { refundedCents: 0, processingCents: 630, notAutoRefundedCents: 0 },
+      serviceFee: { refundedCents: 0, processingCents: 1_230, notAutoRefundedCents: 0 },
     });
   });
 
@@ -4468,7 +4468,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     // 价格和 Service Fee 两条分录各自拆到两笔 PI，各自和自己的分录金额比。
     await recordPart(priceEntryId, jobId, "pi_original", 10000);
     await recordPart(priceEntryId, jobId, "pi_top_up", 2000);
-    await recordPart(feeEntryId, jobId, "pi_original", 500);
+    await recordPart(feeEntryId, jobId, "pi_original", 1_100);
     await recordPart(feeEntryId, jobId, "pi_top_up", 130);
 
     const data = (await requesterJobDetail.loader(
@@ -4477,7 +4477,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
 
     expect(data.refund).toEqual({
       jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
-      serviceFee: { refundedCents: 630, processingCents: 0, notAutoRefundedCents: 0 },
+      serviceFee: { refundedCents: 1_230, processingCents: 0, notAutoRefundedCents: 0 },
     });
     // parts 只把汇总金额带进 loader 数据，网关原始字段不下发。
     expect(JSON.stringify(data.refund)).not.toContain("paymentIntentId");
@@ -4490,7 +4490,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       await cancelledWithRefundEntryIds();
     // 价格分录只退了原始 PI 的 10000，Top-up 那笔 2000 还没退。
     await recordPart(priceEntryId, jobId, "pi_original", 10000);
-    await recordPart(feeEntryId, jobId, "pi_original", 500);
+    await recordPart(feeEntryId, jobId, "pi_original", 1_100);
     await recordPart(feeEntryId, jobId, "pi_top_up", 130);
 
     const data = (await requesterJobDetail.loader(
@@ -4499,7 +4499,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
 
     expect(data.refund).toEqual({
       jobPrice: { refundedCents: 10000, processingCents: 2000, notAutoRefundedCents: 0 },
-      serviceFee: { refundedCents: 630, processingCents: 0, notAutoRefundedCents: 0 },
+      serviceFee: { refundedCents: 1_230, processingCents: 0, notAutoRefundedCents: 0 },
     });
   });
 
@@ -4523,7 +4523,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
 
     expect(data.refund).toEqual({
       jobPrice: { refundedCents: 9000, processingCents: 0, notAutoRefundedCents: 3000 },
-      serviceFee: { refundedCents: 0, processingCents: 630, notAutoRefundedCents: 0 },
+      serviceFee: { refundedCents: 0, processingCents: 1_230, notAutoRefundedCents: 0 },
     });
   });
 
@@ -4542,7 +4542,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       ledgerEntryId: feeEntryId,
       jobId,
       paymentIntentId: "pi_1",
-      amount: 630,
+      amount: 1_230,
       reference: "re_2",
     });
 
@@ -4552,7 +4552,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
 
     expect(data.refund).toEqual({
       jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
-      serviceFee: { refundedCents: 630, processingCents: 0, notAutoRefundedCents: 0 },
+      serviceFee: { refundedCents: 1_230, processingCents: 0, notAutoRefundedCents: 0 },
     });
     // 只下发两格金额：网关原始记录（paymentIntentId、reference）和
     // shortfall 等内部字样不进 Requester 页面（#1875）。
@@ -4588,7 +4588,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
 
     expect(data.refund).toEqual({
       jobPrice: { refundedCents: 9000, processingCents: 0, notAutoRefundedCents: 3000 },
-      serviceFee: { refundedCents: 0, processingCents: 630, notAutoRefundedCents: 0 },
+      serviceFee: { refundedCents: 0, processingCents: 1_230, notAutoRefundedCents: 0 },
     });
   });
 
@@ -4610,7 +4610,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
 
     expect(data.refund).toEqual({
       jobPrice: { refundedCents: 0, processingCents: 0, notAutoRefundedCents: 12000 },
-      serviceFee: { refundedCents: 0, processingCents: 630, notAutoRefundedCents: 0 },
+      serviceFee: { refundedCents: 0, processingCents: 1_230, notAutoRefundedCents: 0 },
     });
   });
 
@@ -4667,7 +4667,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     expect(data.postGrabCancel).toEqual({
       refundCents: 12000,
       callOutFeeCents: 0,
-      serviceFeeCents: 630,
+      serviceFeeCents: 1_230,
       refundedCents: 12000,
       processingCents: 0,
       notAutoRefundedCents: 0,
@@ -4709,7 +4709,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     expect(data.postGrabCancel).toEqual({
       refundCents: 12000,
       callOutFeeCents: 0,
-      serviceFeeCents: 630,
+      serviceFeeCents: 1_230,
       refundedCents: 9000,
       processingCents: 0,
       notAutoRefundedCents: 3000,
@@ -4779,7 +4779,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     expect(data.postGrabCancel).toEqual({
       refundCents: 12000,
       callOutFeeCents: 0,
-      serviceFeeCents: 630,
+      serviceFeeCents: 1_230,
       refundedCents: 10000,
       processingCents: 2000,
       notAutoRefundedCents: 0,
@@ -4893,7 +4893,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
   it("降价再取消：Service Fee 退款取最后一条 Refund Service Fee，不是把退款分录加总", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const job = await publishMyJob(marketplace);
-    // 降价到 11000：先退 Service Fee 差额 50（memo 也是 Refund Service Fee）。
+    // 降价到 11000：先退 Service Fee 差额 100（memo 也是 Refund Service Fee）。
     await marketplace.changeJobPrice("requester-1", job.id, 11000);
     await marketplace.cancelJob("requester-1", job.id);
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
@@ -4902,11 +4902,11 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
     )) as { refund: RefundCardData | null };
 
-    // 取消退的是净额 580（= 11000 的费率重算），不是 50 + 580 的和。
+    // 取消退的是净额 1_130（= 11000 的费率重算），不是 100 + 1_130 的和。
     expect(data.refund).toEqual({
       // 网关退款同样还没派发：应退金额全部显示为处理中（#1875）。
       jobPrice: { refundedCents: 0, processingCents: 11000, notAutoRefundedCents: 0 },
-      serviceFee: { refundedCents: 0, processingCents: 580, notAutoRefundedCents: 0 },
+      serviceFee: { refundedCents: 0, processingCents: 1_130, notAutoRefundedCents: 0 },
     });
   });
 
@@ -4920,10 +4920,10 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
     )) as { originalAmounts: OriginalAmountsData | null };
 
-    // 有付款记录时取它的 price / fee（12000 → 630），发布时的金额。
+    // 有付款记录时取它的 price / fee（12000 → 1_230），发布时的金额。
     expect(data.originalAmounts).toEqual({
       jobPriceCents: 12000,
-      serviceFeeCents: 630,
+      serviceFeeCents: 1_230,
     });
   });
 
@@ -4979,15 +4979,15 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       originalAmounts: OriginalAmountsData | null;
     };
 
-    // 改价不改付款记录：显示的仍是发布时的 12000 / 630。
+    // 改价不改付款记录：显示的仍是发布时的 12000 / 1_230。
     expect(data.originalAmounts).toEqual({
       jobPriceCents: 12000,
-      serviceFeeCents: 630,
+      serviceFeeCents: 1_230,
     });
-    // 退款区照旧：退的是取消时的净额 11000 / 580（#1875）。
+    // 退款区照旧：退的是取消时的净额 11000 / 1_130（#1875）。
     expect(data.refund).toEqual({
       jobPrice: { refundedCents: 0, processingCents: 11000, notAutoRefundedCents: 0 },
-      serviceFee: { refundedCents: 0, processingCents: 580, notAutoRefundedCents: 0 },
+      serviceFee: { refundedCents: 0, processingCents: 1_130, notAutoRefundedCents: 0 },
     });
   });
 
@@ -5108,27 +5108,27 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
 
     expect(data.status).toBe("expired");
     expect(data.abandonedAfterStart).toBeNull();
-    // 金额取自账本的退款分录（过期整单退，含 Service Fee）：12000 与 630。
+    // 金额取自账本的退款分录（过期整单退，含 Service Fee）：12000 与 1_230。
     const entries = (await workerRouteState.repo!.listLedgerEntries()).filter(
       (entry) => entry.jobId === job.id && entry.memo.startsWith("Refund "),
     );
     expect(entries.map((entry) => [entry.memo, entry.amount])).toEqual([
       ["Refund Secured Amount", 12000],
-      ["Refund Service Fee", 630],
+      ["Refund Service Fee", 1_230],
     ]);
     expect(data.refund).toEqual({
       // 还没有网关退款记录（调度没推进）：应退金额全部显示为处理中
       //（#1875）。
       jobPrice: { refundedCents: 0, processingCents: 12000, notAutoRefundedCents: 0 },
-      serviceFee: { refundedCents: 0, processingCents: 630, notAutoRefundedCents: 0 },
+      serviceFee: { refundedCents: 0, processingCents: 1_230, notAutoRefundedCents: 0 },
     });
   });
 
   it("降价后过期：refund 两项都取最后一条退款分录（过期那笔），不是改价的那笔、也不加总（#1574）", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const job = await publishMyJob(marketplace);
-    // 降价到 11000：先退价差 1000、Service Fee 差额 50（memo 与过期退款
-    // 相同）；到点过期再退剩下的 11000 与 580。
+    // 降价到 11000：先退价差 1000、Service Fee 差额 100（memo 与过期退款
+    // 相同）；到点过期再退剩下的 11000 与 1_130。
     await marketplace.changeJobPrice("requester-1", job.id, 11000);
     await expireByRule(job);
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
@@ -5144,7 +5144,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     expect(data.refund).toEqual({
       // 网关退款同样还没派发：应退金额全部显示为处理中（#1875）。
       jobPrice: { refundedCents: 0, processingCents: 11000, notAutoRefundedCents: 0 },
-      serviceFee: { refundedCents: 0, processingCents: 580, notAutoRefundedCents: 0 },
+      serviceFee: { refundedCents: 0, processingCents: 1_130, notAutoRefundedCents: 0 },
     });
   });
 
@@ -5176,7 +5176,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       // 还没有网关退款记录（调度没推进）：应退金额全部显示为处理中
       //（#1875）。
       jobPrice: { refundedCents: 0, processingCents: 12000, notAutoRefundedCents: 0 },
-      serviceFee: { refundedCents: 0, processingCents: 630, notAutoRefundedCents: 0 },
+      serviceFee: { refundedCents: 0, processingCents: 1_230, notAutoRefundedCents: 0 },
     });
   });
 
@@ -5229,13 +5229,13 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
 
     // 账本里确实有 memo 不带后缀的退款分录（降价的价差 1000、Service Fee
-    // 差额 50）：只按 memo 找会把它当成过期整单退。
+    // 差额 100）：只按 memo 找会把它当成过期整单退。
     const entries = (await workerRouteState.repo!.listLedgerEntries()).filter(
       (entry) => entry.jobId === job.id && entry.memo.startsWith("Refund "),
     );
     expect(entries.map((entry) => [entry.memo, entry.amount])).toEqual([
       ["Refund Secured Amount", 1000],
-      ["Refund Service Fee", 50],
+      ["Refund Service Fee", 100],
       ["Refund Secured Amount (Abandonment)", 11000],
     ]);
 
@@ -5292,11 +5292,11 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     expect(data.originalAmounts).toBeNull();
     // 取消金额卡（#893）：金额全部取自账本——没 Check-in 就取消时
     // Call-out Fee 为 0（账本不写这笔分录），退回整笔托管净额 12000，
-    // Service Fee 取账本 FEE 净额 630（发布时收的）。
+    // Service Fee 取账本 FEE 净额 1_230（发布时收的）。
     expect(data.postGrabCancel).toEqual({
       refundCents: 12000,
       callOutFeeCents: 0,
-      serviceFeeCents: 630,
+      serviceFeeCents: 1_230,
       // 网关退款没推进：应退金额全部处理中（#1876）。
       refundedCents: 0,
       processingCents: 12000,
@@ -5339,11 +5339,11 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     };
 
     // general-repair 的 Call-out Fee 4000（上限 job.price 12000），
-    // 余额 8000 退回：退回 + Call-out Fee = 托管净额，Service Fee 630 不退。
+    // 余额 8000 退回：退回 + Call-out Fee = 托管净额，Service Fee 1_230 不退。
     expect(data.postGrabCancel).toEqual({
       refundCents: 8000,
       callOutFeeCents: 4000,
-      serviceFeeCents: 630,
+      serviceFeeCents: 1_230,
       // 网关退款没推进：应退金额全部处理中（#1876）。
       refundedCents: 0,
       processingCents: 8000,
@@ -5441,7 +5441,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     // #963 起免责退出的 Job 同事务转 cancelled：详情页按已取消显示。
     expect(data.status).toBe("cancelled");
     // 取消金额卡三项逐项对账本：Refund 与 Call-out Fee 按 memo 合计，
-    // Service Fee 是 FEE 账户净额（发布时 630；被拒的 Variation 不记账）。
+    // Service Fee 是 FEE 账户净额（发布时 1_230；被拒的 Variation 不记账）。
     const ledger = await jobLedger(job.id);
     const refundFromLedger = ledger
       .filter((e) => e.memo === "Refund")
@@ -5476,7 +5476,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     expect(data.postGrabCancel).toEqual({
       refundCents: 8000,
       callOutFeeCents: 4000,
-      serviceFeeCents: 630,
+      serviceFeeCents: 1_230,
       refundedCents: 0,
       processingCents: 8000,
       notAutoRefundedCents: 0,
@@ -5504,7 +5504,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
   });
 });
 
-/** 发布（general-repair：费率 5% + $0.30，FEE 630）→ Grab → 拨过
+/** 发布（general-repair：费率 10% + $0.30，FEE 1_230）→ Grab → 拨过
  *  No-show 截止（窗口开始 2027-01-11T20:00Z + 默认宽限 30 分钟）并跑
  *  一轮 noShowRule 判定，时钟停在判定时刻 20:30Z：距窗口结束 22:00Z
  *  90 分钟，正好等于重新放出门槛（宽限 30 + 路程 60，#2660 用）。没有
@@ -5681,7 +5681,7 @@ describe("/requester/jobs/:jobId：No-show 后取消（#2602）", () => {
     expect(data.cancelCheckedIn).toBe(false);
     expect(data.cancelCallOutFeeCents).toBe(0);
     expect(data.cancelRefundCents).toBe(12000);
-    expect(data.cancelFeeNetCents).toBe(630);
+    expect(data.cancelFeeNetCents).toBe(1_230);
     // 确认块带回的阶段：No-show 单的 row.status 是 withdrawn，原样带回，
     // action 与自己比对（一致就不 409）。
     expect(data.cancelPhase).toBe("withdrawn");
@@ -5736,7 +5736,7 @@ describe("/requester/jobs/:jobId：No-show 后取消（#2602）", () => {
         }),
         expect.objectContaining({
           memo: "Refund Service Fee",
-          amount: 630,
+          amount: 1_230,
         }),
       ]),
     );
@@ -5766,7 +5766,7 @@ describe("/requester/jobs/:jobId：No-show 后取消（#2602）", () => {
       },
       serviceFee: {
         refundedCents: 0,
-        processingCents: 630,
+        processingCents: 1_230,
         notAutoRefundedCents: 0,
       },
     });
@@ -5793,7 +5793,7 @@ describe("/requester/jobs/:jobId：No-show 后取消（#2602）", () => {
       noShowAtText: expect.any(String),
       autoCancelAtText: expect.any(String),
       refundCents: 12000,
-      serviceFeeCents: 630,
+      serviceFeeCents: 1_230,
     });
     const judged = await workerRouteState.repo!.getAssignment(grabbed.id);
     const expectedAutoCancelAt = noShowAutoCancelAt(
@@ -6775,7 +6775,7 @@ describe("/requester/jobs/:jobId loader：Variation 展示数据（#602）", () 
   };
 
   /**
-   * 发布过的单（账本里有发布时的 Service Fee 630）推进到有待批准
+   * 发布过的单（账本里有发布时的 Service Fee 1_230）推进到有待批准
    * Variation：worker-1 抢单、签到（带定位）后提出追加 NZ$25。区别于
    * #601 的 seedPendingVariation（seedOpenJob 不写发布费分录）：本组
    * 用例要断言发布时的 Service Fee 与追加部分分开。
@@ -6839,14 +6839,14 @@ describe("/requester/jobs/:jobId loader：Variation 展示数据（#602）", () 
     // 第一条：序号 0，批准 / 拒绝表单带回给 action 比对（#602 验收）。
     expect(data.variationIndex).toBe(0);
     expect(data.variationActionable).toBe(true);
-    // general-repair 快照 500bps + 固定 30：追加 2500 的 Service Fee 只收
-    // 比例部分 125（#18 的决定）。
-    expect(data.pendingVariationFeeCents).toBe(125);
+    // general-repair 快照 1000bps + 固定 30：追加 2500 的 Service Fee 只收
+    // 比例部分 250（#18 的决定）。
+    expect(data.pendingVariationFeeCents).toBe(250);
     // 还没有已批准的：四个汇总字段都是 0 / 发布净额。
     expect(data.approvedVariationCents).toBe(0);
     expect(data.variationServiceFeeCents).toBe(0);
-    expect(data.publishServiceFeeCents).toBe(630);
-    expect(data.serviceFeeCents).toBe(630);
+    expect(data.publishServiceFeeCents).toBe(1_230);
+    expect(data.serviceFeeCents).toBe(1_230);
   });
 
   it("待批准（原文非英文、带 noteEn）：下发英文版本；en 阅读者不翻原文（#809 拆 3/3）", async () => {
@@ -6930,12 +6930,12 @@ describe("/requester/jobs/:jobId loader：Variation 展示数据（#602）", () 
     expect(data.variationActionable).toBe(false);
     expect(data.pendingVariationFeeCents).toBeNull();
     // 追加金额与追加 Service Fee 各自下发；发布时的 Service Fee 不把
-    // 追加部分算进去（直接用 row.serviceFeeCents 会得 755，两笔混成
+    // 追加部分算进去（直接用 row.serviceFeeCents 会得 1_480，两笔混成
     // 一个数违反 ADR 0004）。
     expect(data.approvedVariationCents).toBe(2500);
-    expect(data.variationServiceFeeCents).toBe(125);
-    expect(data.publishServiceFeeCents).toBe(630);
-    expect(data.serviceFeeCents).toBe(755);
+    expect(data.variationServiceFeeCents).toBe(250);
+    expect(data.publishServiceFeeCents).toBe(1_230);
+    expect(data.serviceFeeCents).toBe(1_480);
   });
 
   it("拒绝后：下发 rejected，被拒的不计入追加金额与追加 Service Fee", async () => {
@@ -6960,10 +6960,10 @@ describe("/requester/jobs/:jobId loader：Variation 展示数据（#602）", () 
     expect(data.pendingVariationFeeCents).toBeNull();
     expect(data.approvedVariationCents).toBe(0);
     expect(data.variationServiceFeeCents).toBe(0);
-    expect(data.publishServiceFeeCents).toBe(630);
+    expect(data.publishServiceFeeCents).toBe(1_230);
   });
 
-  it("追加金额需要取整时与 Core 记账同一口径（2510 × 5% = 125.5 → 126）", async () => {
+  it("追加金额需要取整时与 Core 记账同一口径（2510 × 10% = 251）", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const job = await publishMyJob(marketplace);
     const grabbed = await marketplace.grab("worker-1", job.id);
@@ -6982,15 +6982,15 @@ describe("/requester/jobs/:jobId loader：Variation 展示数据（#602）", () 
     const data = (await requesterJobDetail.loader(
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
     )) as VariationLoaderData;
-    expect(data.pendingVariationFeeCents).toBe(126);
+    expect(data.pendingVariationFeeCents).toBe(251);
 
     // 批准后账本里的追加 Service Fee 与页面批准前显示的一致。
     await marketplace.approveVariation("requester-1", grabbed.id);
     const after = (await requesterJobDetail.loader(
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
     )) as VariationLoaderData;
-    expect(after.variationServiceFeeCents).toBe(126);
-    expect(after.publishServiceFeeCents).toBe(630);
+    expect(after.variationServiceFeeCents).toBe(251);
+    expect(after.publishServiceFeeCents).toBe(1_230);
   });
 
   it("满 2 小时未回应、推进还没跑到：variationActionable false（不显示按钮）", async () => {
@@ -7073,7 +7073,7 @@ describe("/requester/jobs/:jobId loader：Variation 展示数据（#602）", () 
     expect(data.pendingVariationFeeCents).toBeNull();
     expect(data.approvedVariationCents).toBe(0);
     expect(data.variationServiceFeeCents).toBe(0);
-    expect(data.publishServiceFeeCents).toBe(630);
+    expect(data.publishServiceFeeCents).toBe(1_230);
   });
 });
 
@@ -7112,13 +7112,13 @@ describe("/requester/jobs/:jobId loader：待补付（#2124）", () => {
     };
 
     // 个人单的发单方：canPay true；totalCents 是差额 + Service Fee
-    //（1000 + 50：费率差值，固定 30 分发布时已收），确认框写明金额用（#2353）。
+    //（1000 + 100：费率差值，固定 30 分发布时已收），确认框写明金额用（#2353）。
     expect(data.pendingTopUp).toEqual({
       id: pending!.id,
       newPrice: 13000,
       stale: false,
       canPay: true,
-      totalCents: 1050,
+      totalCents: 1_100,
     });
     // 价格本身仍是旧价（补付到账前 Job 按旧价开放，ADR 0018）。
     expect(
@@ -7167,15 +7167,15 @@ describe("/requester/jobs/:jobId loader：待补付（#2124）", () => {
       newPrice: 13000,
       stale: true,
       canPay: true,
-      totalCents: 1050,
+      totalCents: 1_100,
     });
   });
 
   // 补付权限（#2353，ADR 0010）：详情页按 canPay 决定给按钮还是给提示。
   // Organization 单走 marketplace 发布（seedOpenJob 缺扣款与记账，改价会
   // 被 assertSecuredMatchesPrice 拒，所以用文件顶层的 seedOrgOpenJob）；
-  // general-repair（5% + 30 分）：加价 $120 → $150，新总额 15000 + 780
-  // = 15780（与 payment-limit.test.ts 同一组数）。
+  // general-repair（10% + 30 分）：加价 $120 → $150，新总额 15000 + 1_530
+  // = 16_530（与 payment-limit.test.ts 同一组数）。
   it("Organization 单：admin 与额度足够的 Member canPay true", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const repo = workerRouteState.repo!;
@@ -7207,18 +7207,18 @@ describe("/requester/jobs/:jobId loader：待补付（#2124）", () => {
       } | null;
     };
     // admin 不限额：canPay true；totalCents 是差额 + Service Fee
-    //（3000 + 150：差额部分的 Service Fee 按快照费率算差值，固定 30 分
+    //（3000 + 300：差额部分的 Service Fee 按快照费率算差值，固定 30 分
     // 发布时已收，不计入差额）。
     expect(adminData.pendingTopUp).toEqual({
       id: pending!.id,
       newPrice: 15000,
       stale: false,
       canPay: true,
-      totalCents: 3150,
+      totalCents: 3_300,
     });
 
-    // 额度恰好等于新总额（15780）：不算超，放行。
-    await repo.setOrganizationMemberPaymentLimit(org.id, "requester-2", 15780);
+    // 额度恰好等于新总额（16_530）：不算超，放行。
+    await repo.setOrganizationMemberPaymentLimit(org.id, "requester-2", 16_530);
     const memberCookie = await commitLogin(
       new Request("http://x/"),
       "requester-2",
@@ -7231,7 +7231,7 @@ describe("/requester/jobs/:jobId loader：待补付（#2124）", () => {
       newPrice: 15000,
       stale: false,
       canPay: true,
-      totalCents: 3150,
+      totalCents: 3_300,
     });
   });
 
@@ -7257,8 +7257,8 @@ describe("/requester/jobs/:jobId loader：待补付（#2124）", () => {
       new Request("http://x/"),
       "requester-2",
     );
-    // 额度差 1 分（15779 < 15780）：拦下。
-    await repo.setOrganizationMemberPaymentLimit(org.id, "requester-2", 15779);
+    // 额度差 1 分（16_529 < 16_530）：拦下。
+    await repo.setOrganizationMemberPaymentLimit(org.id, "requester-2", 16_529);
     const limited = (await requesterJobDetail.loader(
       getDetailLoaderArgs(job.id, { Cookie: memberCookie }),
     )) as { pendingTopUp: { canPay: boolean } | null };
@@ -7697,14 +7697,14 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
     expect(response.status).toBe(302);
     expect(response.headers.get("Location")).toBe(`/requester/jobs/${job.id}`);
     expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(11000);
-    // 价差 -1000、费差 -50（11000 的费率重算是 580，已收 630）。
+    // 价差 -1000、费差 -100（11000 的费率重算是 1_130，已收 1_230）。
     expect(await jobLedger(job.id)).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
           memo: "Refund Secured Amount",
           amount: 1000,
         }),
-        expect.objectContaining({ memo: "Refund Service Fee", amount: 50 }),
+        expect.objectContaining({ memo: "Refund Service Fee", amount: 100 }),
       ]),
     );
     // 降价不调网关：只有发布那笔扣款。
@@ -7729,17 +7729,17 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
     expect(result).toBeInstanceOf(Response);
     expect((result as Response).status).toBe(302);
     expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(13000);
-    // 价差 1000 + 费差 50（13000 的费率重算是 680，已收 630）建一笔
+    // 价差 1000 + 费差 100（13000 的费率重算是 1_330，已收 1_230）建一笔
     // Top-up 的 PI（#2041：加价不再离线扣款）。
     expect(
       workerRouteState
         .gateway!.paymentIntents.filter((intent) => intent.topUpId !== undefined)
         .map((intent) => ({ jobId: intent.jobId, amount: intent.amount })),
-    ).toEqual([{ jobId: job.id, amount: 1050 }]);
+    ).toEqual([{ jobId: job.id, amount: 1_100 }]);
     expect(await jobLedger(job.id)).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ memo: "Secured Amount", amount: 1000 }),
-        expect.objectContaining({ memo: "Service Fee", amount: 50 }),
+        expect.objectContaining({ memo: "Service Fee", amount: 100 }),
       ]),
     );
   });
@@ -8110,7 +8110,7 @@ describe("/requester/jobs/:jobId action：取消（#394）", () => {
           memo: "Refund Secured Amount",
           amount: 12000,
         }),
-        expect.objectContaining({ memo: "Refund Service Fee", amount: 630 }),
+        expect.objectContaining({ memo: "Refund Service Fee", amount: 1_230 }),
       ]),
     );
     expect(topUpIntentCount()).toBe(0);
@@ -8438,8 +8438,8 @@ describe("/requester/jobs/:jobId：取消确认块的阶段核对（#784 审查�
     };
 
     // 托管净额 = 12000 + 2510（FEE 不进 SECURED）：Call-out Fee 4000，
-    // 余额 10510 退回；Service Fee = 发布时 630 + 追加 2510×5%（126）=
-    // 756，是 FEE 账户净额（to FEE 加、from FEE 减，同 job-rows 的
+    // 余额 10510 退回；Service Fee = 发布时 1_230 + 追加 2510×10%（251）=
+    // 1_481，是 FEE 账户净额（to FEE 加、from FEE 减，同 job-rows 的
     // 口径），Grab 后一律不退（ADR 0004）。三项用 toEqual 精确断言，
     // 多退或少退一分都变红。
     const entries = await workerRouteState.repo!.listLedgerEntries();
@@ -8452,7 +8452,7 @@ describe("/requester/jobs/:jobId：取消确认块的阶段核对（#784 审查�
     expect(data.postGrabCancel).toEqual({
       refundCents: 10510,
       callOutFeeCents: 4000,
-      serviceFeeCents: 756,
+      serviceFeeCents: 1_481,
       // 网关退款没推进：应退金额全部处理中（#1876）。
       refundedCents: 0,
       processingCents: 10510,
@@ -8471,7 +8471,7 @@ describe("/requester/jobs/:jobId：取消确认块的阶段核对（#784 审查�
     ).toBe(securedIn);
     expect(securedIn).toBeGreaterThan(job.price);
     expect(data.postGrabCancel!.serviceFeeCents).toBe(feeNet);
-    expect(feeNet).toBe(756);
+    expect(feeNet).toBe(1_481);
   });
 
   it.each(["open", "checkedIn"] as const)(
@@ -8537,8 +8537,8 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
     expect(response.status).toBe(302);
     expect(response.headers.get("Location")).toBe(`/requester/jobs/${job.id}`);
     expect(await latestVariationStatus(assignment.id)).toBe("approved");
-    // general-repair 快照 500bps+30：追加 2500 的 Service Fee 只收比例
-    // 部分 125（#18 的决定），随补付一起在到账时记账（#2185）。
+    // general-repair 快照 1000bps+30：追加 2500 的 Service Fee 只收比例
+    // 部分 250（#18 的决定），随补付一起在到账时记账（#2185）。
     expect(await jobLedger(job.id)).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -8547,7 +8547,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
         }),
         expect.objectContaining({
           memo: "Variation Service Fee",
-          amount: 125,
+          amount: 250,
         }),
       ]),
     );
@@ -8858,15 +8858,15 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
     expect(response.headers.get("Location")).toBe(`/requester/jobs/${job.id}`);
     expect(await latestVariationStatus(assignment.id)).toBe("approved");
     // 批准不再直接扣款：先记待补付（ADR 0018），Fake 网关经
-    // withInstantPayment 立即到账生效，补付 2500 + 追加 Service Fee 125
-    // 走 PI（general-repair 快照 500bps+30 只收比例部分）。
+    // withInstantPayment 立即到账生效，补付 2500 + 追加 Service Fee 250
+    // 走 PI（general-repair 快照 1000bps+30 只收比例部分）。
     expect(topUpIntentCount()).toBe(1);
     expect(await jobLedger(job.id)).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ memo: "Variation", amount: 2500 }),
         expect.objectContaining({
           memo: "Variation Service Fee",
-          amount: 125,
+          amount: 250,
         }),
       ]),
     );
@@ -9161,8 +9161,8 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
     expect(await latestVariationStatus(assignment.id)).toBe("pending");
     expect(await jobLedger(job.id)).toEqual(ledgerBefore);
     expect(topUpIntentCount()).toBe(1);
-    // 差额与对应的 Service Fee 分开记（plumbing 5% 只收比例部分）。
-    expect(pending).toMatchObject({ amount: 2500, fee: 125 });
+    // 差额与对应的 Service Fee 分开记（plumbing 10% 只收比例部分）。
+    expect(pending).toMatchObject({ amount: 2500, fee: 250 });
   });
 
   // 同一条 Variation 再点一次批准（页面重复提交）：Core 沿用同一笔
@@ -10750,14 +10750,14 @@ describe("/requester/jobs/:jobId action：Organization 的单（Member 以 onBeh
     );
     expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(11000);
     // 降价两笔退款差额（写法同本人的降价用例）：Job 价格差额 1000 +
-    // Service Fee 差额 50。
+    // Service Fee 差额 100。
     expect(await jobLedger(job.id)).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
           memo: "Refund Secured Amount",
           amount: 1000,
         }),
-        expect.objectContaining({ memo: "Refund Service Fee", amount: 50 }),
+        expect.objectContaining({ memo: "Refund Service Fee", amount: 100 }),
       ]),
     );
   });
@@ -10813,11 +10813,11 @@ describe("/requester/jobs/:jobId action：Organization 的单（Member 以 onBeh
     const pending = await pendingPriceChangeTopUp(job.id);
     expect(pending).toBeDefined();
     // #2351 起放弃补付按付款权限放行：给 requester-2 恰好等于新总额
-    //（13000 + 650 + 30 = 13680）的上限，等于上限放行。
+    //（13000 + 1_300 + 30 = 14_330）的上限，等于上限放行。
     await workerRouteState.repo!.setOrganizationMemberPaymentLimit(
       job.requesterId,
       "requester-2",
-      13_680,
+      14_330,
     );
     const cancelSpy = vi.spyOn(
       workerRouteState.gateway!,
@@ -11034,7 +11034,7 @@ describe("/requester/jobs/:jobId action：Organization 的单（Member 以 onBeh
       const { requesterJobDetail, marketplace, commitLogin } =
         await loadRoutes();
       const { org, job } = await seedOrgOpenJob(marketplace);
-      // 先授权：上限比新总额（130.00 + 680 = 13680）少 1 分。
+      // 先授权：上限比新总额（130.00 + 1_330 = 14_330）少 1 分。
       await workerRouteState
         .repo!.setOrganizationMemberPaymentLimit(org.id, "requester-2", 13_679);
       const cookie = await memberCookie(commitLogin);
@@ -11131,7 +11131,7 @@ describe("/requester/jobs/:jobId action：Organization 的单（Member 以 onBeh
           memo: "Refund Secured Amount",
           amount: 12000,
         }),
-        expect.objectContaining({ memo: "Refund Service Fee", amount: 630 }),
+        expect.objectContaining({ memo: "Refund Service Fee", amount: 1_230 }),
       ]),
     );
     expect((await jobLedger(job.id)).length).toBe(ledgerBefore + 2);

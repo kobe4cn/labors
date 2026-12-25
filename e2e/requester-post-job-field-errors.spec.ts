@@ -124,26 +124,28 @@ test("发单页：送货字段格式提示；提交被拒后修改字段，红�
 
   // ---- 被拒后：标题（超长）、送达 postcode（非法值）与重量（5kg）各有红框
   // 和错误文案；合法的字段保持现状（送达另外三列没有错误）。----
-  // 先记下错误段落 id（存在且有 -error 关联），改完字段后按 id 断言段落
-  // 消失——否定断言先立存在（#1101）。
-  const postcodeErrorId = await errorIdOf("dropoffPostcode");
-  expect(postcodeErrorId, "dropoffPostcode 应有错误段落关联").toBeDefined();
+  // 提交走 fetch action（无导航），页面早已 networkidle，waitForLoadState
+  // 立即返回，等不到 React Router 把 400 错误渲染 commit 进 DOM——所以先立
+  // 可重试的 aria-invalid 断言等渲染落地，再记错误段落 id（存在且有 -error
+  // 关联），改完字段后按 id 断言段落消失——否定断言先立存在（#1101）。
   const postcodeInput = page.locator('input[name="dropoffPostcode"]');
   await expect(postcodeInput).toHaveAttribute("aria-invalid", "true");
+  const postcodeErrorId = await errorIdOf("dropoffPostcode");
+  expect(postcodeErrorId, "dropoffPostcode 应有错误段落关联").toBeDefined();
   const postcodeError = page.locator(`p[id="${postcodeErrorId}"]`);
   await expect(postcodeError).toHaveCount(1);
   await expect(postcodeError).toHaveText(DELIVERY_INVALID_EN);
-  const weightErrorId = await errorIdOf("cargoWeightKg");
-  expect(weightErrorId, "cargoWeightKg 应有错误段落关联").toBeDefined();
   const weightInput = page.locator('input[name="cargoWeightKg"]');
   await expect(weightInput).toHaveAttribute("aria-invalid", "true");
+  const weightErrorId = await errorIdOf("cargoWeightKg");
+  expect(weightErrorId, "cargoWeightKg 应有错误段落关联").toBeDefined();
   const weightError = page.locator(`p[id="${weightErrorId}"]`);
   await expect(weightError).toHaveCount(1);
   await expect(weightError).toHaveText(DELIVERY_INVALID_EN);
-  const titleErrorId = await errorIdOf("title");
-  expect(titleErrorId, "title 应有错误段落关联").toBeDefined();
   const titleInput = page.locator('input[name="title"]');
   await expect(titleInput).toHaveAttribute("aria-invalid", "true");
+  const titleErrorId = await errorIdOf("title");
+  expect(titleErrorId, "title 应有错误段落关联").toBeDefined();
   const titleError = page.locator(`p[id="${titleErrorId}"]`);
   await expect(titleError).toHaveCount(1);
   for (const name of ["dropoffStreet", "dropoffSuburb", "dropoffCity"] as const) {

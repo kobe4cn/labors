@@ -1,11 +1,11 @@
 // formatServiceFeeRate 的拼接契约（#179）：bps 转百分比、固定额走
-// formatNzd，拼成「5% + NZ$0.30」（默认费率 500 bps + 30 分）。
+// formatNzd，拼成「5% + NZ$0.30」（如 500 bps + 30 分的费率）。
 import { describe, expect, it } from "vitest";
 
 import { formatServiceFeeRate } from "./service-fee-format";
 
 describe("formatServiceFeeRate", () => {
-  it("默认费率 500 bps + 30 分 → 5% + NZ$0.30（中英文一致）", () => {
+  it("费率 500 bps + 30 分 → 5% + NZ$0.30（中英文一致）", () => {
     expect(formatServiceFeeRate({ bps: 500, fixed: 30 }, "en")).toBe(
       "5% + NZ$0.30",
     );

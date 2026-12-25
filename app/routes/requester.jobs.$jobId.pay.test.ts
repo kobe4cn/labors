@@ -115,7 +115,7 @@ async function seedAwaitingPaymentJob(
       publishedAt: new Date("2027-01-10T08:00:00Z"),
       category: snapshotOfPreset("general-repair"),
     },
-    // 费率用预置 general-repair 的初始费率（5% + $0.30）：$120 → $6.30，
+    // 费率用预置 general-repair 的初始费率（10% + $0.30）：$120 → $12.30，
     // 与 serviceFeeFor(DEFAULT_SERVICE_FEE_RATE) 一致，断言快照没被改动。
     { price: 12_000, fee },
   );
@@ -686,13 +686,13 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 补付分支（#2123）", 
     };
 
     // 分支标记 topUp，金额是这笔 Top-up 自己的 amount / fee（ADR 0004
-    // 分开列）：$120 → $150 差额 $30，Fee 按快照费率（5% + $0.30）差
-    // $1.50，不是新价的整单 Service Fee $7.80。
+    // 分开列）：$120 → $150 差额 $30，Fee 按快照费率（10% + $0.30）差
+    // $3.00，不是新价的整单 Service Fee $15.30。
     expect(loaded.kind).toBe("topUp");
     expect(topUp.amount).toBe(3_000);
-    expect(topUp.fee).toBe(150);
+    expect(topUp.fee).toBe(300);
     expect(loaded.topUpAmountCents).toBe(3_000);
-    expect(loaded.topUpFeeCents).toBe(150);
+    expect(loaded.topUpFeeCents).toBe(300);
     // client secret 是这笔 Top-up 自己的 PI 的（不是首次付款那个 intent）。
     expect(topUp.paymentIntentId).toBeDefined();
     const intent = await workerRouteState.gateway!.getPaymentIntent(
@@ -818,8 +818,8 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 补付分支（#2123）", 
    * 普通 Member（#2352）：requester-1 是 admin（seedOrganization），
    * requester-2 加为 member；limitCents 传 undefined 表示未授权额度——
    * 授权只走 setOrganizationMemberPaymentLimit（add 会剥掉带进来的键）。
-   * 夹具金额 $120 → $150：按快照费率（5% + $0.30）新总额
-   * 15000 + 780 = 15780。
+   * 夹具金额 $120 → $150：按快照费率（10% + $0.30）新总额
+   * 15000 + 1_530 = 16_530。
    */
   async function seedOrgPriceChangeTopUpWithMember(
     limitCents: number | undefined,
@@ -888,8 +888,8 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 补付分支（#2123）", 
     expect(spy).not.toHaveBeenCalled();
   });
 
-  it("额度 15779 的普通 Member（比新总额 15780 差 1 分）：同样 404，网关 0 次调用", async () => {
-    const { pay, job, topUp, cookie } = await setupMemberTopUpCase(15_779);
+  it("额度 16529 的普通 Member（比新总额 16530 差 1 分）：同样 404，网关 0 次调用", async () => {
+    const { pay, job, topUp, cookie } = await setupMemberTopUpCase(16_529);
     const spy = vi.spyOn(workerRouteState.gateway!, "getPaymentIntent");
 
     for (const suffix of ["", ".data"]) {
@@ -907,8 +907,8 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 补付分支（#2123）", 
     expect(spy).not.toHaveBeenCalled();
   });
 
-  it("额度 15780 的普通 Member（正好够新总额）：照常下发这笔 Top-up 的付款要素", async () => {
-    const { pay, job, topUp, cookie } = await setupMemberTopUpCase(15_780);
+  it("额度 16530 的普通 Member（正好够新总额）：照常下发这笔 Top-up 的付款要素", async () => {
+    const { pay, job, topUp, cookie } = await setupMemberTopUpCase(16_530);
 
     const loaded = (await pay.loader(
       payLoaderArgs(
@@ -1365,12 +1365,12 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 补付分支的 Job 状态
     };
 
     // 分支标记 topUp，金额是这笔 Top-up 自己的 amount / fee（ADR 0004
-    // 分开列）：追加 $25，比例费率 5%（只收比例部分）→ Fee $1.25。
+    // 分开列）：追加 $25，比例费率 10%（只收比例部分）→ Fee $2.50。
     expect(loaded.kind).toBe("topUp");
     expect(topUp.amount).toBe(2_500);
-    expect(topUp.fee).toBe(125);
+    expect(topUp.fee).toBe(250);
     expect(loaded.topUpAmountCents).toBe(2_500);
-    expect(loaded.topUpFeeCents).toBe(125);
+    expect(loaded.topUpFeeCents).toBe(250);
     // client secret 是这笔 Top-up 自己的 PI 的。
     expect(topUp.paymentIntentId).toBeDefined();
     const intent = await workerRouteState.gateway!.getPaymentIntent(

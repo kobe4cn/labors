@@ -8607,7 +8607,7 @@ describePg("服务端 Marketplace 组装的 Job 过期接线（#393）", () => {
       "SELECT from_account, to_account, amount::int AS amount, memo FROM ledger_entries WHERE memo LIKE 'Refund %' ORDER BY seq",
     );
     expect(refunds.rows).toHaveLength(2);
-    // 15000 的 Service Fee 是 780（general-repair）：价格与 Service Fee 分两笔退
+    // 15000 的 Service Fee 是 1_530（general-repair）：价格与 Service Fee 分两笔退
     expect(refunds.rows[0]).toMatchObject({
       from_account: `SECURED:${job.id}`,
       to_account: "REQUESTER:requester-1",
@@ -8617,7 +8617,7 @@ describePg("服务端 Marketplace 组装的 Job 过期接线（#393）", () => {
     expect(refunds.rows[1]).toMatchObject({
       from_account: "FEE",
       to_account: "REQUESTER:requester-1",
-      amount: 780,
+      amount: 1_530,
       memo: "Refund Service Fee",
     });
   });
@@ -9656,10 +9656,10 @@ describePg("PostgreSQL：命令层的非法 id 不冒成 PG 原始错误（#250 
     const job = await b.publishJob({ ...orgPublishInput(), onBehalfOf: org.id });
     expect(job.requesterId).toBe(org.id);
     expect(job.publishedBy).toBe("requester-2");
-    // 价格 10_000 + general-repair 的 Service Fee（5% + 30 分 = 530）：
+    // 价格 10_000 + general-repair 的 Service Fee（10% + 30 分 = 1_030）：
     // 发布只创建挂在 Job 上的收款意图。
     expect(payments.paymentIntents).toMatchObject([
-      { jobId: job.id, amount: 10_530 },
+      { jobId: job.id, amount: 11_030 },
     ]);
     await expect(repo.getJob(job.id)).resolves.toMatchObject({
       requesterId: org.id,

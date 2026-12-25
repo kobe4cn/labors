@@ -112,7 +112,7 @@ test("已判 No-show 的 Job：详情页 No-show 卡片 → 取消并全额退�
   ).toContainText(nzd(12000));
   await expect(
     noShowCard.getByText("Service Fee", { exact: true }).locator(".."),
-  ).toContainText(nzd(630));
+  ).toContainText(nzd(1230));
 
   // 2. 点卡片上的「Cancel and refund in full」→ #2602 的全退确认框
   //    （Job 价格与 Service Fee 两行退回金额），确认按钮是通用「Cancel job」。
@@ -173,7 +173,7 @@ test("已判 No-show 的 Job：详情页 No-show 卡片 → 取消并全额退�
   ).toContainText(nzd(12000));
   await expect(
     processingCard.getByText("Service Fee", { exact: true }).locator(".."),
-  ).toContainText(nzd(630));
+  ).toContainText(nzd(1230));
 
   // 5. 推进一次退款派发：两行都换成已退，金额与卡片上一致（ADR 0022
   //    全额退，含 Service Fee）。账本 SECURED 与 FEE 各退一笔。
@@ -191,7 +191,7 @@ test("已判 No-show 的 Job：详情页 No-show 卡片 → 取消并全额退�
   ).toContainText(nzd(12000));
   await expect(
     refundedCard.getByText("Service Fee", { exact: true }).locator(".."),
-  ).toContainText(nzd(630));
+  ).toContainText(nzd(1230));
   await expect(
     page.getByRole("heading", { name: "Refund processing", exact: true }),
   ).toHaveCount(0);
@@ -204,7 +204,7 @@ test("已判 No-show 的 Job：详情页 No-show 卡片 → 取消并全额退�
       amount: 12000,
       memo: "Refund Secured Amount",
     },
-    { from: "FEE", amount: 630, memo: "Refund Service Fee" },
+    { from: "FEE", amount: 1230, memo: "Refund Service Fee" },
   ]);
 
   // 6. #2684 验收标准 3：已取消的 No-show 卡片在 1440 与 iPhone 15、
