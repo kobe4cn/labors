@@ -3543,6 +3543,69 @@ describePg("getUsersByIds SQL 次数（PG 专属）", () => {
   });
 });
 
+// getLatestPublishedJobForRequester 的 SQL 次数（#2855，#1101）：地址补全
+// 按它一次读出 Requester 最近一张已发布 Job，这里 spy 连接池证明「一次
+// 调用一条 SQL、不随 Job 数增长；非法 id 不发 SQL」，并对 SQL 文本断言
+// where / order by / limit 形状——把全表读进内存再过滤的写法（listJobs）
+// 会变红。
+describePg("getLatestPublishedJobForRequester SQL 次数（PG 专属）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("非法 id 不发 SQL；同一 Requester 多张 Job 一次调用只发一条 SQL", async () => {
+    const saveJob = (n: number) =>
+      repo.saveJob({
+        requesterId: "requester-1",
+        title: `最近一张 ${n}`,
+        description: { text: "d", lang: "en" },
+        price: 10_000,
+        timeWindow: {
+          start: new Date("2026-01-05T09:00:00.000Z"),
+          end: new Date("2026-01-05T12:00:00.000Z"),
+        },
+        status: "open",
+        publishedAt: new Date(
+          new Date("2026-01-01T08:00:00.000Z").getTime() + n * 60_000,
+        ),
+      });
+    await saveJob(1);
+    await saveJob(2);
+    const newest = await saveJob(3);
+
+    const query = vi.spyOn(pool, "query");
+    try {
+      expect(await repo.getLatestPublishedJobForRequester("not an id")).toBeUndefined();
+      expect(query).not.toHaveBeenCalled();
+
+      const latest = await repo.getLatestPublishedJobForRequester("requester-1");
+      expect(latest?.id).toBe(newest.id);
+      expect(query).toHaveBeenCalledTimes(1);
+      // 单看次数分不出「带 where/limit 的单条查询」和「读全表再过滤」
+      // （两者都是 1 次 pool.query）：再对 SQL 文本断言形状（#2855）。
+      const sqlText = JSON.stringify(query.mock.calls);
+      expect(sqlText).toContain("requester_id");
+      expect(sqlText).toContain("published_at");
+      expect(sqlText).toContain("limit");
+    } finally {
+      query.mockRestore();
+    }
+  });
+});
+
 // listWorkersWithBan 的 SQL 形状（#1937，#1101）：运营列表按它一次读出
 // 全部 Worker 及其当前 Ban 状态，这里 spy 连接池证明「一次调用一条 SQL、
 // 不随 Worker 数增长」——每个 Worker 单独查最后一条事件的写法（N+1）会

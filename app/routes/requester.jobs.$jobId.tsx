@@ -109,11 +109,11 @@ import {
 import { isRatable, isRatingRejectedError } from "../core/rating";
 import { isVariationRejectedError } from "../core/variation-rejected";
 import {
-  callOutFeeFor,
   hasPendingVariation,
   isVariationExpired,
   variationServiceFee,
 } from "../core/variation";
+import { postGrabCancelSplit } from "../core/call-out-settlement";
 import { netForJob } from "../core/job-refund";
 import { noShowAutoCancelAt } from "../core/no-show-auto-cancel";
 import { canPayTopUp } from "../core/payment-limit";
@@ -323,6 +323,23 @@ function refundLineOf(
       ? undefined
       : outcomes.partsCentsByEntry.get(line.ledgerEntryId),
   );
+}
+
+// 取消确认框正文（#2810）按「这次实际要付的 Call-out Fee 是否大于 0」
+// 选，不再按「是否已签到」：签到没带定位或不在 Time Window 内时不付
+// Call-out Fee，正文要说明原因——正文与 Call-out Fee 金额行同出
+// postGrabCancelSplit，两边不能分叉。
+function cancelConfirmBodyKey(
+  callOutFeeCents: number,
+  checkedIn: boolean,
+): "requester.jobDetail.cancelJob.afterCheckInBody" | "requester.jobDetail.cancelJob.afterCheckInNoCallOutBody" | "requester.jobDetail.cancelJob.afterGrabBody" {
+  if (callOutFeeCents > 0) {
+    return "requester.jobDetail.cancelJob.afterCheckInBody";
+  }
+  if (checkedIn) {
+    return "requester.jobDetail.cancelJob.afterCheckInNoCallOutBody";
+  }
+  return "requester.jobDetail.cancelJob.afterGrabBody";
 }
 
 export async function loader({ request, params }: Route.LoaderArgs) {
@@ -665,15 +682,15 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // Grab 后取消的预估金额（#784）：只在 Assignment 处于 grabbed /
   // checkedIn，或已判 No-show（#2602：withdrawn + noShowAt 的当前
   // Assignment，Job 还停在 grabbed）时下发；open 时确认块照旧用 Job
-  // 价格 / Service Fee 两行，金额为 null。算法必须与 Core 的
-  // cancelJob（Grab 后分支）一致：托管净额按账本算（批准过 Variation
-  // 的单净额大于 job.price，不能按价格推算），Call-out Fee 只在已
-  // Check-in 时可能非零（callOutFeeFor：签到带定位且时刻落在时间窗
-  // 内，内部已按 job.price 封顶），再按托管净额封顶；余额退回。No-show
-  // 时全额退：Call-out Fee 恒为 0（Worker 没 Check-in），Service Fee
-  // 的净额另下发给确认块的两行金额（ADR 0004 分开展示）。不要复用
-  // postGrabCancel——那是取消之后从账本分录汇总的结果，不能当取消前的
-  // 预估。
+  // 价格 / Service Fee 两行，金额为 null。金额与 Core 的 cancelJob
+  // （Grab 后分支）用同一个函数 postGrabCancelSplit（#2810，不各算
+  // 一遍）：托管净额按账本算（批准过 Variation 的单净额大于
+  // job.price，不能按价格推算），Call-out Fee 只在 Assignment 仍是
+  // checkedIn 时可能非零（Time Window 内带定位签到，按净额封顶），
+  // 余额退回。No-show 时全额退：Call-out Fee 恒为 0（Worker 没
+  // Check-in），Service Fee 的净额另下发给确认块的两行金额（ADR 0004
+  // 分开展示）。不要复用 postGrabCancel——那是取消之后从账本分录汇总
+  // 的结果，不能当取消前的预估。
   // Dispute 记录（#824）：只对有 Assignment 的单读一次（Disputes 以
   // assignmentId 为主键）。上面的 No-show 撤销标记（#2734）与下面的
   // 评分、自拍窗口、裁决状态视图共用这一条，不重复读。
@@ -703,17 +720,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const cancelNets = cancelGrabbed ? netForJob(job.id, ledger) : null;
   const cancelSecuredNet = cancelNets?.securedNet ?? null;
   const cancelFeeNetCents = cancelNets?.feeNet ?? null;
-  const cancelCallOutFeeCents =
+  const cancelSplit =
     cancelGrabbed && assignment !== undefined && cancelSecuredNet !== null
-      ? Math.min(
-          cancelCheckedIn ? callOutFeeFor(job, assignment) : 0,
-          cancelSecuredNet,
-        )
+      ? postGrabCancelSplit(job, assignment, cancelSecuredNet)
       : null;
-  const cancelRefundCents =
-    cancelSecuredNet !== null && cancelCallOutFeeCents !== null
-      ? cancelSecuredNet - cancelCallOutFeeCents
-      : null;
+  const cancelCallOutFeeCents = cancelSplit?.callOutFee ?? null;
+  const cancelRefundCents = cancelSplit?.refund ?? null;
   // No-show 卡片（#2603）：当前 Assignment 已判 No-show 且 Job 仍是
   // grabbed 时下发（cancelNoShow 为真时 noShowAt 必有值；取消后 Job 是
   // cancelled，卡片不再出现）。判定时间与自动取消时限在服务端按阅读者
@@ -3529,19 +3541,22 @@ export default function RequesterJobDetailPage() {
                   </div>
                 </>
               ) : null}
-              {/* Grab 后（#784）：按 Check-in 前后写明资金后果，金额行复用
-                  取消后金额卡的标签（取消结算卡，#893）——确认时看到的行
-                  就是取消后页面上的行；Service Fee 不退（ADR 0004）。Call-out
-                  Fee 为 0（没签到 / 签到没带定位）时不出该行，同结算卡。 */}
+              {/* Grab 后（#784）：按实际资金后果写明，金额行复用取消后
+                  金额卡的标签（取消结算卡，#893）——确认时看到的行
+                  就是取消后页面上的行；Service Fee 不退（ADR 0004）。
+                  Call-out Fee 为 0（没签到 / 签到没带定位 / 签到在
+                  Time Window 外）时不出该行，正文按 postGrabCancelSplit
+                  的结果选键（#2810）。 */}
               {!cancelNoShow &&
                 (cancelCallOutFeeCents !== null && cancelRefundCents !== null ? (
                 <>
                   <p>
                     {t(
                       lang,
-                      cancelCheckedIn
-                        ? "requester.jobDetail.cancelJob.afterCheckInBody"
-                        : "requester.jobDetail.cancelJob.afterGrabBody",
+                      cancelConfirmBodyKey(
+                        cancelCallOutFeeCents,
+                        cancelCheckedIn,
+                      ),
                     )}
                   </p>
                   <div className="mt-2 flex flex-col gap-1">

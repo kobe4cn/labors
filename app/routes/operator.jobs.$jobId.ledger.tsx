@@ -1,0 +1,336 @@
+// /operator/jobs/:jobId/ledger（#2822，UAT R4 E-8b）：财务 Operator 的
+// 工单资金流水页（只读）。列出该工单的全部账本分录（时间正序）：类型
+// （按 memo 映射）、金额、资金方向（账户只显示种类不显示 id）；退款分录
+// 附网关退款状态（已退 / 待派发 / 差额 / 网关外登记），付工人的分录附
+// Payout 信息（批次序号、待转账 / 已转账 / 失败，还没进批次的显示
+// 「待打款」）；底部合计：收款合计、退款合计、付工人合计、平台服务费
+// 合计。口径与排序在 app/operator/job-ledger.ts（纯函数），这里只查数、
+// 算一次、渲染，Web 进程不存跨请求状态。
+// 财务门禁（ADR 0006）：布局 loader 只挡非 Operator，这里 loader 自己
+// requireOperator(request, "finance")（两个 loader 并行执行，见
+// app/routes.ts）；普通运营、脏权限值都是 403。只读页面，没有 action，
+// 不需要 rejectCrossSitePost。
+import { data, Link, useLoaderData } from "react-router";
+import type { Route } from "./+types/operator.jobs.$jobId.ledger";
+
+import { requireOperator } from "../auth/session.server";
+import { getServerDisputes } from "../core/marketplace.server";
+import { getServerRepository } from "../db/repository.server";
+import { t, type Lang, type MessageKey } from "../i18n";
+import { formatDateTime } from "../i18n/datetime";
+import { getLang } from "../i18n/lang.server";
+import { formatNzd } from "../i18n/money";
+import { fillTemplate } from "../i18n/template";
+import { loadOperatorJobDetail } from "../operator/job-detail";
+import {
+  jobLedgerRows,
+  type JobLedgerRefundStatus,
+  type JobLedgerRow,
+  type JobLedgerTypeKey,
+  type LedgerAccountKind,
+} from "../operator/job-ledger";
+import { Card, CardTitle } from "../ui/card";
+import { DataTable, type DataTableColumn } from "../ui/data-table";
+import { EmptyState } from "../ui/empty-state";
+import { Banknote } from "../ui/icons";
+import { Money } from "../ui/money";
+import { PageHeader } from "../ui/page-header";
+
+export async function loader({ request, params }: Route.LoaderArgs) {
+  const user = await requireOperator(request, "finance");
+  const lang = await getLang(request);
+  // Job 不存在时 404，口径照详情页（loadOperatorJobDetail，路由文件不直
+  // 接 repo.getJob，#203 的 JOB_READ_EXEMPT 不用加）；标题顺路取自详情。
+  const detail = await loadOperatorJobDetail(
+    getServerRepository(),
+    params.jobId,
+    new Date(),
+    // No-show 申诉裁定（#2735）：详情拼装需要它，本页只用标题（区块数据
+    // 不下发）；有 No-show 单时最多多一次 disputes.get。
+    getServerDisputes(),
+  );
+  if (detail === undefined) {
+    throw data(null, { status: 404 });
+  }
+  const repo = getServerRepository();
+  // 查询次数固定（不随分录数增长，#1101 说的是查询条数不是行数）：账本
+  // 一次全表、网关退款两路按 Job 各一次、网关事件一次全表。
+  const [entries, outcomes, parts, events] = await Promise.all([
+    repo.listLedgerEntries(),
+    repo.listGatewayRefundOutcomes([params.jobId]),
+    repo.listGatewayRefundParts([params.jobId]),
+    repo.listGatewayRefundEvents(),
+  ]);
+  // 网关外退款号集合：origin="external" 的事件是「网关外退款」的唯一
+  // 信号（财务登记网关外退款不写事件，只有外部回调写）。已知限制：财务
+  // 在网关外退款、回调还没到时，分录仍按已退 / 待派发显示。
+  const externalRefundIds = new Set(
+    events
+      .filter((event) => event.origin === "external")
+      .map((event) => event.refundId),
+  );
+  // 付工人分录涉及的 Worker：批次行只有按 Worker 的读法
+  // （listPayoutLinesForWorker），按人各取一次，对回 payableEntryIds。
+  const workerIds = new Set(
+    entries
+      .filter(
+        (entry) =>
+          entry.jobId === params.jobId && entry.to.startsWith("PAYABLE:"),
+      )
+      .map((entry) => entry.to.slice("PAYABLE:".length)),
+  );
+  const payoutLines = (
+    await Promise.all(
+      [...workerIds].map((workerId) =>
+        repo.listPayoutLinesForWorker(workerId),
+      ),
+    )
+  ).flat();
+  const { rows, totals } = jobLedgerRows(
+    params.jobId,
+    entries,
+    { ...outcomes, parts },
+    payoutLines,
+    externalRefundIds,
+  );
+  return {
+    lang,
+    jobId: params.jobId,
+    jobTitle: detail.title,
+    // 时间展示串在服务端按语言拼好；账户原文（REQUESTER:/PAYABLE: 后面的
+    // id）不下发（验收标准 2），页面只拿种类与类型键；memo 原文只在未知
+    // 类型（other）时下发，生产里拼了 id 的 memo 都有自己的类型键。
+    rows: rows.map((row) => ({
+      id: row.id,
+      typeKey: row.typeKey,
+      rawMemo: row.rawMemo,
+      amountCents: row.amountCents,
+      fromKind: row.fromKind,
+      toKind: row.toKind,
+      refund: row.refund,
+      payout: row.payout,
+      atText: formatDateTime(row.at, lang),
+    })),
+    totals,
+  };
+}
+
+export function meta({ loaderData }: Route.MetaArgs) {
+  // 404 / 403 时框架不走本模块的 meta，loaderData 回退默认语言 en。
+  return [
+    {
+      title: t(loaderData?.lang ?? "en", "operator.jobLedger.metaTitle"),
+    },
+  ];
+}
+
+/** 下发给页面的一行：at 换成了服务端拼好的 atText。 */
+type LedgerRowData = Omit<JobLedgerRow, "at"> & { atText: string };
+
+/** 账户种类 → 文案键（种类不下发 id）。 */
+const ACCOUNT_KEY: Record<LedgerAccountKind, MessageKey> = {
+  external: "operator.jobLedger.account.external",
+  requester: "operator.jobLedger.account.requester",
+  secured: "operator.jobLedger.account.secured",
+  fee: "operator.jobLedger.account.fee",
+  payable: "operator.jobLedger.account.payable",
+  paidout: "operator.jobLedger.account.paidout",
+  payoutPending: "operator.jobLedger.account.payoutPending",
+  recovery: "operator.jobLedger.account.recovery",
+  guarantee: "operator.jobLedger.account.guarantee",
+  writeoff: "operator.jobLedger.account.writeoff",
+  other: "operator.jobLedger.account.other",
+};
+
+/** 类型键 → 文案键。 */
+const TYPE_KEY: Record<JobLedgerTypeKey, MessageKey> = {
+  securedAmount: "operator.jobLedger.type.securedAmount",
+  serviceFee: "operator.jobLedger.type.serviceFee",
+  variation: "operator.jobLedger.type.variation",
+  variationServiceFee: "operator.jobLedger.type.variationServiceFee",
+  refund: "operator.jobLedger.type.refund",
+  callOutFee: "operator.jobLedger.type.callOutFee",
+  acceptance: "operator.jobLedger.type.acceptance",
+  dispute: "operator.jobLedger.type.dispute",
+  topUp: "operator.jobLedger.type.topUp",
+  warrantyRepairFee: "operator.jobLedger.type.warrantyRepairFee",
+  warrantyGuarantee: "operator.jobLedger.type.warrantyGuarantee",
+  warrantyRecovery: "operator.jobLedger.type.warrantyRecovery",
+  other: "operator.jobLedger.type.other",
+};
+
+/** 网关退款状态 → 文案键。 */
+const REFUND_STATE_KEY: Record<JobLedgerRefundStatus["state"], MessageKey> = {
+  refunded: "operator.jobLedger.refund.refunded",
+  awaitingDispatch: "operator.jobLedger.refund.awaitingDispatch",
+  shortfall: "operator.jobLedger.refund.shortfall",
+  external: "operator.jobLedger.refund.external",
+};
+
+/** 批次行状态复用打款页的文案（待转账 / 已转账 / 失败）。 */
+const LINE_STATUS_KEY: Record<"pending" | "paid" | "failed", MessageKey> = {
+  pending: "operator.payouts.lineStatus.pending",
+  paid: "operator.payouts.lineStatus.paid",
+  failed: "operator.payouts.lineStatus.failed",
+};
+
+/** 状态列：退款分录给网关退款状态，付工人分录给 Payout 信息，其余留空。 */
+function StatusCell({ row, lang }: { row: LedgerRowData; lang: Lang }) {
+  if (row.refund !== null) {
+    const refund = row.refund;
+    // 部分退款：已退与待派发的金额一起给；差额是终态，给已退与差额。
+    let text: string;
+    if (refund.state === "awaitingDispatch" && refund.refundedCents > 0) {
+      text = fillTemplate(t(lang, "operator.jobLedger.refund.partial"), {
+        refunded: formatNzd(refund.refundedCents, lang),
+        processing: formatNzd(refund.processingCents, lang),
+      });
+    } else if (refund.state === "shortfall") {
+      text = fillTemplate(t(lang, "operator.jobLedger.refund.shortfallDetail"), {
+        refunded: formatNzd(refund.refundedCents, lang),
+        notAutoRefunded: formatNzd(refund.notAutoRefundedCents, lang),
+      });
+    } else {
+      text = t(lang, REFUND_STATE_KEY[refund.state]);
+    }
+    return <span className="text-sm text-muted-foreground">{text}</span>;
+  }
+  if (row.payout !== null) {
+    const payout = row.payout;
+    if (payout.state === "awaitingBatch") {
+      return (
+        <span className="text-sm text-muted-foreground">
+          {t(lang, "operator.jobLedger.payout.awaitingBatch")}
+        </span>
+      );
+    }
+    return (
+      <span className="text-sm text-muted-foreground">
+        {fillTemplate(t(lang, "operator.jobLedger.payout.batch"), {
+          seq: String(payout.payoutSeq),
+          status: t(lang, LINE_STATUS_KEY[payout.lineStatus]),
+        })}
+      </span>
+    );
+  }
+  return null;
+}
+
+export default function OperatorJobLedgerPage() {
+  const { lang, jobId, jobTitle, rows, totals } =
+    useLoaderData<typeof loader>();
+
+  const columns: DataTableColumn<LedgerRowData>[] = [
+    {
+      key: "time",
+      header: t(lang, "operator.jobLedger.column.time"),
+      render: (row) => row.atText,
+    },
+    {
+      key: "type",
+      header: t(lang, "operator.jobLedger.column.type"),
+      render: (row) =>
+        row.typeKey === "other" && row.rawMemo !== null
+          ? // 未知类型原样带出 memo（只在「其他」里下发），财务对得上账。
+            fillTemplate(t(lang, "operator.jobLedger.type.otherWithMemo"), {
+              memo: row.rawMemo,
+            })
+          : t(lang, TYPE_KEY[row.typeKey]),
+    },
+    {
+      key: "amount",
+      header: t(lang, "operator.jobLedger.column.amount"),
+      align: "right",
+      render: (row) => <Money cents={row.amountCents} lang={lang} />,
+    },
+    {
+      key: "direction",
+      header: t(lang, "operator.jobLedger.column.direction"),
+      render: (row) =>
+        `${t(lang, ACCOUNT_KEY[row.fromKind])} → ${t(lang, ACCOUNT_KEY[row.toKind])}`,
+    },
+    {
+      key: "status",
+      header: t(lang, "operator.jobLedger.column.status"),
+      render: (row) => <StatusCell row={row} lang={lang} />,
+    },
+  ];
+
+  return (
+    <div className="flex flex-col gap-6">
+      <PageHeader
+        title={jobTitle}
+        description={t(lang, "operator.jobLedger.description")}
+        actions={
+          <Link
+            to={`/operator/jobs/${jobId}`}
+            className="inline-flex min-h-11 items-center font-medium text-primary hover:underline"
+          >
+            {t(lang, "operator.jobLedger.backToJob")}
+          </Link>
+        }
+      />
+      {rows.length === 0 ? (
+        <Card>
+          <EmptyState
+            icon={<Banknote />}
+            title={t(lang, "operator.jobLedger.empty")}
+            description={t(lang, "operator.jobLedger.emptyDescription")}
+          />
+        </Card>
+      ) : (
+        <>
+          <Card>
+            <CardTitle>{t(lang, "operator.jobLedger.title")}</CardTitle>
+            <div className="mt-3">
+              <DataTable
+                columns={columns}
+                rows={rows}
+                getRowKey={(row) => row.id}
+                empty={null}
+              />
+            </div>
+          </Card>
+          {/* 合计按资金方向算（纯函数里口径），与分录加总一致（验收标准 1）。 */}
+          <Card>
+            <CardTitle>{t(lang, "operator.jobLedger.totals.title")}</CardTitle>
+            <dl className="mt-3 grid grid-cols-1 gap-x-8 gap-y-2 sm:grid-cols-2">
+              <div className="flex items-baseline justify-between gap-4">
+                <dt className="text-sm text-muted-foreground">
+                  {t(lang, "operator.jobLedger.totals.collected")}
+                </dt>
+                <dd>
+                  <Money cents={totals.collectedCents} lang={lang} />
+                </dd>
+              </div>
+              <div className="flex items-baseline justify-between gap-4">
+                <dt className="text-sm text-muted-foreground">
+                  {t(lang, "operator.jobLedger.totals.refunded")}
+                </dt>
+                <dd>
+                  <Money cents={totals.refundedCents} lang={lang} />
+                </dd>
+              </div>
+              <div className="flex items-baseline justify-between gap-4">
+                <dt className="text-sm text-muted-foreground">
+                  {t(lang, "operator.jobLedger.totals.paidToWorker")}
+                </dt>
+                <dd>
+                  <Money cents={totals.paidToWorkerCents} lang={lang} />
+                </dd>
+              </div>
+              <div className="flex items-baseline justify-between gap-4">
+                <dt className="text-sm text-muted-foreground">
+                  {t(lang, "operator.jobLedger.totals.serviceFee")}
+                </dt>
+                <dd>
+                  <Money cents={totals.serviceFeeCents} lang={lang} />
+                </dd>
+              </div>
+            </dl>
+          </Card>
+        </>
+      )}
+    </div>
+  );
+}

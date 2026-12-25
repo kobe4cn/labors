@@ -351,10 +351,15 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.cancelJob.refundBody": "取消后将退还这一单已支付的金额：",
   // Grab 后取消的确认框正文（#784）：金额行复用 postGrabCancel 的三个
   // 标签（与取消后的金额卡一致）；Call-out Fee 不译（GLOSSARY 的 Avoid）。
+  // #2810：正文按「这次实际要付的 Call-out Fee 是否大于 0」选，不再按
+  // 「是否已签到」——已签到但这次不付（签到不在 Time Window 内或没带
+  // 定位）用第三段文案说明原因。
   "requester.jobDetail.cancelJob.afterGrabBody":
     "工人还未签到，取消将退还这一单已托管的工单价格，平台服务费不退：",
   "requester.jobDetail.cancelJob.afterCheckInBody":
-    "工人已签到，取消将支付本次上门的 Call-out Fee 给工人、退回余额，平台服务费不退：",
+    "工人在时间窗口内且带定位签到，取消将支付本次上门的 Call-out Fee 给工人、退回余额，平台服务费不退：",
+  "requester.jobDetail.cancelJob.afterCheckInNoCallOutBody":
+    "工人已签到，但不是在时间窗口内带定位签到，这次不支付 Call-out Fee；取消将退还这一单已托管的工单价格，平台服务费不退：",
   // No-show 后取消的确认框正文（#2602，ADR 0022）：工人没有履约，
   // 平台服务费一并全额退（ADR 0004 边界 1 的例外）。下面跟工单价格
   // 与平台服务费两行退回金额（分开展示，ADR 0004）。

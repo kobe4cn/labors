@@ -877,6 +877,8 @@ async function checkAddressLeak(port: number): Promise<void> {
       "/operator/jobs",
       `/operator/jobs/${job.id}`,
       `/operator/jobs/${job.id}/refunds`,
+      // 工单资金流水页（#2822）：财务门禁，地址泄露检查一并挡非财务。
+      `/operator/jobs/${job.id}/ledger`,
       // Dispute 列表页（#1210，Dispute 7a/10）与证据页（#1211，7b/10）：
       // 只读，门禁一并挡非 Operator。
       "/operator/disputes",

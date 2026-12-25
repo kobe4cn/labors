@@ -7,6 +7,7 @@ import type { NewLedgerEntry } from "./ledger";
 import type { Cents } from "./money";
 import { assertCents } from "./money";
 import type { Assignment, Job } from "./ports";
+import { callOutFeeFor } from "./variation";
 
 /**
  * 按已托管净额拆 Call-out Fee 与退款，生成至多两笔分录：
@@ -46,4 +47,26 @@ export function callOutSettlementEntries(
     });
   }
   return entries;
+}
+
+/**
+ * Grab 后 Requester 取消（#2810）的资金拆分：付 Call-out Fee 的
+ * 条件 = Worker 在 Time Window 内、带定位 Check-in（callOutFeeFor
+ * 内部判定，含按 Job 价格封顶），且 Assignment 仍是 checkedIn；
+ * Call-out Fee 再按托管净额封顶（批准过 Variation 的单净额大于
+ * Job 价格，不能按净额放大），余额退 Requester，Service Fee 一律
+ * 不动（ADR 0004：以 Grab 为界不退）。
+ * 取消命令（cancelJob）记账与 Job 详情页取消确认框显示必须调这
+ * 同一个函数，两边金额才不会分叉；不要各自再算一遍。
+ */
+export function postGrabCancelSplit(
+  job: Job,
+  assignment: Assignment,
+  securedNet: Cents,
+): { callOutFee: Cents; refund: Cents } {
+  const callOutFee =
+    assignment.status === "checkedIn"
+      ? Math.min(callOutFeeFor(job, assignment), securedNet)
+      : 0;
+  return { callOutFee, refund: securedNet - callOutFee };
 }

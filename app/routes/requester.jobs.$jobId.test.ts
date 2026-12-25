@@ -4341,6 +4341,56 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     });
   });
 
+  it("checkedIn 但签到不带定位：预估 Call-out Fee 0、退回全额，与实际取消一致（#2810）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    // 推进时钟到时间窗内，但签到不带定位（#165：拿不到定位时不传）：
+    // callOutFeeFor 的前提不满足，这次取消不付 Call-out Fee。
+    workerRouteState.clock!.advance(36.25 * 3600_000);
+    await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [withCapture(new Uint8Array([1]))],
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      canCancel: boolean;
+      cancelCheckedIn: boolean;
+      cancelCallOutFeeCents: number | null;
+      cancelRefundCents: number | null;
+    };
+
+    expect(data.canCancel).toBe(true);
+    expect(data.cancelCheckedIn).toBe(true);
+    // 不付 Call-out Fee：退回托管净额全额（general-repair，Job 价格 12000）。
+    expect(data.cancelCallOutFeeCents).toBe(0);
+    expect(data.cancelRefundCents).toBe(12000);
+
+    // 预估与实际取消的结果一致（同一函数 postGrabCancelSplit）。
+    const cancelled = (await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "cancel" }, { Cookie: cookie }),
+    )) as Response;
+    expect(cancelled.status).toBe(302);
+    const after = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      postGrabCancel: {
+        refundCents: number;
+        callOutFeeCents: number;
+      } | null;
+    };
+    expect(after.postGrabCancel).toEqual({
+      refundCents: data.cancelRefundCents,
+      callOutFeeCents: data.cancelCallOutFeeCents,
+      serviceFeeCents: 630,
+      refundedCents: 0,
+      processingCents: data.cancelRefundCents,
+      notAutoRefundedCents: 0,
+    });
+  });
+
   it("收款开关关着：paymentAvailable false（加价入口隐藏，action 也会拒）", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     workerRouteState.paymentCollectionAvailable = false;

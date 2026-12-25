@@ -26,6 +26,7 @@ import {
   resetWorkerRouteState,
   seedIdentityState,
   seedOpenJob,
+  seedVerifiedIdentity,
   seedWorkerRouteUsers,
   saveWorkerProfileFixture,
   workerRouteMarketplaceModule,
@@ -33,10 +34,14 @@ import {
   workerRouteState,
 } from "../test/worker-routes";
 import {
+  IDENTITY_EXPIRED_ON,
+  IDENTITY_VALID_UNTIL,
+} from "../test/identity-fixtures";
+import {
   emptyAndLong,
   nonStrings,
 } from "../test/malicious-inputs";
-import { t } from "../i18n";
+import { t, type MessageKey } from "../i18n";
 import { formatDateTime, formatDayKey, localDayKey } from "../i18n/datetime";
 import { fillTemplate } from "../i18n/template";
 import {
@@ -2848,19 +2853,66 @@ describe("/worker/me 渲染：「我的 Credential」链接与提醒标记（#76
 
 // #2520：「我的」页的身份核验入口：链接指向 /worker/identity，旁边是
 // 当前状态文字（identity.status.*，重新提交待审核单独一句）。状态由
-// loadIdentityStatus 推导，loader 只下发状态与布尔。
+// loader 推导，只下发状态名与布尔。#2842 起身份已通过时另按工作权利
+// 分三种：verified（公民）、expired（开放工签已到期）、none（存量记录
+// 不带工作权利类型），后两种显示对应的警示文字并用警示色。
 describe("/worker/me 渲染：身份核验入口（#2520）", () => {
-  const CASES = [
-    { state: "none", key: "identity.status.none" },
-    { state: "pending", key: "identity.status.pending" },
-    { state: "rejected", key: "identity.status.rejected" },
-    { state: "expired", key: "identity.status.expired" },
-    { state: "verified", key: "identity.status.verified" },
+  const CASES: {
+    name: string;
+    key: MessageKey;
+    warning?: boolean;
+    seed: () => Promise<void>;
+  }[] = [
     {
-      state: "verifiedPendingResubmission",
-      key: "identity.status.verifiedPendingResubmission",
+      name: "none",
+      key: "identity.status.none",
+      seed: () => seedIdentityState("none"),
     },
-  ] as const;
+    {
+      name: "pending",
+      key: "identity.status.pending",
+      seed: () => seedIdentityState("pending"),
+    },
+    {
+      name: "rejected",
+      key: "identity.status.rejected",
+      seed: () => seedIdentityState("rejected"),
+    },
+    {
+      name: "expired",
+      key: "identity.status.expired",
+      seed: () => seedIdentityState("expired"),
+    },
+    {
+      name: "verified（工作权利已通过）",
+      key: "identity.status.verified",
+      seed: () =>
+        seedVerifiedIdentity("worker-1", IDENTITY_VALID_UNTIL, {
+          type: "citizen",
+        }),
+    },
+    {
+      name: "verified（工作权利已过期）",
+      key: "identity.status.workRightsExpired",
+      warning: true,
+      seed: () =>
+        seedVerifiedIdentity("worker-1", IDENTITY_VALID_UNTIL, {
+          type: "open_work_visa",
+          visaExpiresOn: IDENTITY_EXPIRED_ON,
+        }),
+    },
+    {
+      name: "verified（缺少工作权利）",
+      key: "identity.status.workRightsMissing",
+      warning: true,
+      seed: () => seedVerifiedIdentity("worker-1", IDENTITY_VALID_UNTIL, null),
+    },
+    {
+      name: "verifiedPendingResubmission",
+      key: "identity.status.verifiedPendingResubmission",
+      seed: () => seedIdentityState("verifiedPendingResubmission"),
+    },
+  ];
 
   /** 状态文字所在的 <span>（按 data-testid 定位，整页搜字会撞上别处）。 */
   function statusTexts(html: string): string[] {
@@ -2870,11 +2922,11 @@ describe("/worker/me 渲染：身份核验入口（#2520）", () => {
   }
 
   for (const lang of ["en", "zh-CN"] as const) {
-    for (const { state, key } of CASES) {
-      it(`${lang}：核验记录为 ${state} 时，入口链接指向 /worker/identity，状态文字是「${t(lang, key)}」`, async () => {
+    for (const { name, key, warning, seed } of CASES) {
+      it(`${lang}：核验记录为 ${name} 时，入口链接指向 /worker/identity，状态文字是「${t(lang, key)}」`, async () => {
         const { loader, commitLogin, Page } = await loadMe();
         await seedWorkerRouteUsers(workerRouteState.repo!);
-        await seedIdentityState(state);
+        await seed();
         const cookie = await commitLogin(new Request("http://x/"), "worker-1");
         const data = (await loader(meLoaderArgs({ Cookie: cookie }))) as Record<
           string,
@@ -2887,6 +2939,14 @@ describe("/worker/me 渲染：身份核验入口（#2520）", () => {
           "/worker/identity",
         ]);
         expect(statusTexts(html)).toEqual([t(lang, key)]);
+        // 警示句用警示色（#2842）：元素在（上面的断言已过）再看 class。
+        const tags = html.match(/<span data-testid="identity-status"[^>]*>/g) ?? [];
+        expect(tags).toHaveLength(1);
+        if (warning) {
+          expect(tags[0]).toContain("text-destructive");
+        } else {
+          expect(tags[0]).not.toContain("text-destructive");
+        }
       });
     }
   }
@@ -2960,9 +3020,36 @@ describe("/worker/me 渲染：身份核验入口（#2520）", () => {
 
     expect(data.identityStatus).toBe("verified");
     expect(data.identityPendingResubmission).toBe(true);
+    expect(data.workRightsStatus).toBe("none");
     // 整页数据里不出现核验记录的照片 ref（夹具的 ref 以 identity/ 开头）。
     expect(JSON.stringify(data)).not.toContain("identity/");
-    expect({ ...counted.calls }).toEqual({ latestFor: 1, verifiedWorkerIds: 1 });
+    expect({ ...counted.calls }).toEqual({
+      latestFor: 1,
+      latestVerifiedFor: 1,
+      verifiedWorkerIds: 1,
+    });
+  });
+
+  // #2842：工作权利只下发状态名——签证到期日是隐私数据，不下发、不显示。
+  it("身份已通过、开放工签已到期：workRightsStatus 是 expired，签证到期日不下发", async () => {
+    const { loader, commitLogin } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedVerifiedIdentity("worker-1", IDENTITY_VALID_UNTIL, {
+      type: "open_work_visa",
+      visaExpiresOn: IDENTITY_EXPIRED_ON,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const data = (await loader(meLoaderArgs({ Cookie: cookie }))) as Record<
+      string,
+      unknown
+    >;
+
+    expect(data.identityStatus).toBe("verified");
+    expect(data.workRightsStatus).toBe("expired");
+    const json = JSON.stringify(data);
+    expect(json).not.toContain(IDENTITY_EXPIRED_ON);
+    expect(json).not.toContain("visaExpiresOn");
   });
 });
 

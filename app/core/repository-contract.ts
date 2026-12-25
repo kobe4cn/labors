@@ -1492,6 +1492,134 @@ export function repositoryContract(
       expect(again[0]).toEqual(saved);
     });
 
+    it("getLatestPublishedJobForRequester 返回 publishedAt 最晚的已发布 Job；同值按 id 稳定排序", async () => {
+      const earlier = await repo.saveJob({
+        ...newJob(1),
+        requesterId: "requester-a",
+      });
+      const later = await repo.saveJob({
+        ...newJob(2),
+        requesterId: "requester-a",
+      });
+      const latest = await repo.getLatestPublishedJobForRequester("requester-a");
+      expect(latest?.id).toBe(later.id);
+      expect(latest).toEqual(later);
+
+      // publishedAt 同值时按 id 升序取第一张：无论保存顺序如何结果稳定。
+      const tieAt = new Date(PUBLISHED_AT.getTime() + 30 * 60_000);
+      const tie1 = await repo.saveJob({
+        ...newJob(3),
+        requesterId: "requester-b",
+        publishedAt: tieAt,
+      });
+      const tie2 = await repo.saveJob({
+        ...newJob(4),
+        requesterId: "requester-b",
+        publishedAt: tieAt,
+      });
+      const tieWinner = tie1.id < tie2.id ? tie1 : tie2;
+      expect(
+        (await repo.getLatestPublishedJobForRequester("requester-b"))?.id,
+      ).toBe(tieWinner.id);
+
+      // 把更晚那张改回未发布状态后，前一张重新成为最新已发布。
+      await repo.updateJob({ ...later, status: "pendingPayment" });
+      expect(
+        (await repo.getLatestPublishedJobForRequester("requester-a"))?.id,
+      ).toBe(earlier.id);
+    });
+
+    it("getLatestPublishedJobForRequester 跳过 pendingPayment / paymentFailed 的最新单，其余状态都算已发布", async () => {
+      const open = await repo.saveJob({ ...newJob(1), requesterId: "requester-a" });
+      await repo.saveJob({
+        ...newJob(2),
+        requesterId: "requester-a",
+        status: "pendingPayment",
+      });
+      expect(
+        (await repo.getLatestPublishedJobForRequester("requester-a"))?.id,
+      ).toBe(open.id);
+
+      await repo.saveJob({
+        ...newJob(3),
+        requesterId: "requester-a",
+        status: "paymentFailed",
+      });
+      expect(
+        (await repo.getLatestPublishedJobForRequester("requester-a"))?.id,
+      ).toBe(open.id);
+
+      // cancelled / expired 也算已发布：比 open 单更晚就返回它。
+      const cancelled = await repo.saveJob({
+        ...newJob(4),
+        requesterId: "requester-a",
+        status: "cancelled",
+      });
+      expect(
+        (await repo.getLatestPublishedJobForRequester("requester-a"))?.id,
+      ).toBe(cancelled.id);
+      await repo.saveJob({
+        ...newJob(5),
+        requesterId: "requester-a",
+        status: "expired",
+      });
+      const grabbed = await repo.saveJob({
+        ...newJob(6),
+        requesterId: "requester-a",
+        status: "grabbed",
+      });
+      expect(
+        (await repo.getLatestPublishedJobForRequester("requester-a"))?.id,
+      ).toBe(grabbed.id);
+    });
+
+    it("getLatestPublishedJobForRequester 不返回别的 Requester 的 Job；没有 Job 或 id 非法返回 undefined", async () => {
+      await repo.saveJob({ ...newJob(1), requesterId: "requester-a" });
+      // 别的 Requester 有更晚的已发布单，也不影响 requester-a 的结果。
+      await repo.saveJob({ ...newJob(2), requesterId: "requester-b" });
+
+      const latest = await repo.getLatestPublishedJobForRequester("requester-a");
+      expect(latest?.requesterId).toBe("requester-a");
+
+      expect(
+        await repo.getLatestPublishedJobForRequester("requester-nobody"),
+      ).toBeUndefined();
+      // 非法 id（路由直接进来）按「没有」处理，不抛错。
+      expect(
+        await repo.getLatestPublishedJobForRequester("not an id"),
+      ).toBeUndefined();
+
+      // 全部改成未发布状态后同样返回 undefined。
+      await repo.saveJob({ ...newJob(3), requesterId: "requester-c", status: "pendingPayment" });
+      expect(
+        await repo.getLatestPublishedJobForRequester("requester-c"),
+      ).toBeUndefined();
+    });
+
+    it("getLatestPublishedJobForRequester 返回副本：改返回值不动存储", async () => {
+      const saved = await repo.saveJob({ ...newJob(1), requesterId: "requester-a" });
+      const latest = await repo.getLatestPublishedJobForRequester("requester-a");
+      if (latest === undefined) throw new Error("前置：已发布单要读得到");
+      latest.title = "改了标题";
+      latest.price = 1;
+      latest.description.text = "改了描述";
+
+      const again = await repo.getLatestPublishedJobForRequester("requester-a");
+      expect(again?.id).toBe(saved.id);
+      expect(again).toEqual(saved);
+    });
+
+    // requesterId 由 #2856 的路由直接带进来（#325 同一口径）：形状非法的
+    // 按「没有」处理，返回 undefined，不能抛错或 500。
+    it.each(controlChars)(
+      "非法形状的 id（$label）：getLatestPublishedJobForRequester 返回 undefined，不抛错",
+      async ({ value }) => {
+        expect(
+          await repo.getLatestPublishedJobForRequester(value),
+        ).toBeUndefined();
+      },
+    );
+
     it("updateJob 更新不存在的 Job 抛 not found", async () => {
       const job = await repo.saveJob(newJob(1));
       await expect(

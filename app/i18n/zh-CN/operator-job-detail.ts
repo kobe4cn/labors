@@ -11,6 +11,8 @@ const zhCN: Record<keyof typeof enOperatorJobDetail, string> = {
   "operator.jobDetail.backToList": "返回工单列表",
   // 财务 Operator 专属入口，去网关外退款登记页（#2094）。
   "operator.jobDetail.registerExternalRefund": "登记网关外退款",
+  // 财务 Operator 专属入口，去工单资金流水页（#2822）。
+  "operator.jobDetail.viewLedger": "资金流水",
   "operator.jobDetail.section.job": "工单信息",
   "operator.jobDetail.section.requester": "下单人",
   "operator.jobDetail.section.worker": "当前接单工人",

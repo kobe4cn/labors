@@ -239,6 +239,10 @@ const IV_VERIFIED_HINT_WORKER_PHONE = "+642100026650";
 // #2753 工作权利提交的专用号：现建的已核验 Worker（repo 现建，自动附
 // verified 记录、工作权利列为空），不复用种子 worker，避开 60 秒发码限频。
 const IV_WORK_RIGHTS_WORKER_PHONE = "+642100027530";
+// #2842 工作权利过期 / 缺失时核验页与「我的」页不再说可以接单的专用号：
+// 现建的 Worker（rawRepo，没有核验记录，经 Store 写一条通过记录）。
+const IV_WR_EXPIRED_WORKER_PHONE = "+642100028420";
+const IV_WR_MISSING_WORKER_PHONE = "+642100028421";
 // #1610：从没发过码的临时号（不在 seed / 夹具里，也没有用例给它发码）。
 // 登录页验证码步骤的用例拿它提交错误验证码，action 回 no_challenge：不写
 // 库、不计尝试次数，用几次都不影响别的账号。
@@ -5091,6 +5095,127 @@ test.describe.serial("主链路", () => {
     await expect(row).toBeVisible();
     await expect(row.getByText("Cancelled", { exact: true })).toBeVisible();
     await expect(row.getByText("Withdrawn", { exact: true })).toHaveCount(0);
+  });
+
+  // Check-in 后取消（#2810，UAT R4 G6，票面 Browser check）：确认框正文
+  // 按「这次实际要付的 Call-out Fee 是否大于 0」选，不再按「是否已签到」。
+  // 窗口内带定位签到 → 写会付 Call-out Fee，Call-out Fee / 退回余额 /
+  // Service Fee 不退三行；签到不带定位 → 写不付 Call-out Fee 的原因，只有
+  // 退回全额与 Service Fee 不退两行，确认取消后取消金额卡与确认框一致。
+  // 未签到的文案由上面的 Grab 后取消用例覆盖。现建 Worker 抢单（理由同上）。
+  test("Check-in 后取消：确认框按实际 Call-out Fee 选文案，金额与取消后金额卡一致（#2810）", async () => {
+    const page = requesterPage!;
+
+    // 1. 窗口内带定位签到：会付 Call-out Fee，三行金额。
+    const locatedJob = await publishE2eJobWithOpenWindow(
+      "requester-1",
+      "E2E cancel after located check-in",
+    );
+    const locatedWorker = await repo.createUser({
+      phone: "+642100028100",
+      role: "worker",
+    });
+    const locatedAssignment = await grab(locatedWorker.id, locatedJob.id);
+    // Call-out Fee 只给签到时刻落在 Time Window 内的签到：等真实墙钟越过
+    // start 再签到（同免责退出用例），不靠固定延时。
+    await expect
+      .poll(() => Date.now())
+      .toBeGreaterThan(locatedJob.timeWindow.start.getTime());
+    await checkIn(locatedWorker.id, locatedAssignment.id, {
+      lat: -36.9151,
+      lng: 174.8549,
+      accuracyM: 25,
+      capturedAt: new Date(),
+    });
+    await page.goto(`/requester/jobs/${locatedJob.id}`);
+    await page.getByRole("button", { name: "Cancel job" }).click();
+    const locatedDialog = page.getByRole("dialog");
+    await expect(locatedDialog).toBeVisible();
+    await expect(
+      locatedDialog.getByText(
+        "The worker has checked in within the Time Window with location. Cancelling will pay the Call-out Fee for the visit to the worker and refund the rest; the Service Fee is not refunded:",
+      ),
+    ).toBeVisible();
+    await expect(
+      locatedDialog
+        .getByText("Call-out Fee (paid to worker)", { exact: true })
+        .locator(".."),
+    ).toContainText("NZ$40.00");
+    await expect(
+      locatedDialog.getByText("Job price refunded", { exact: true }).locator(".."),
+    ).toContainText("NZ$80.00");
+    await expect(
+      locatedDialog
+        .getByText("Service Fee (not refunded)", { exact: true })
+        .locator(".."),
+    ).toContainText("NZ$6.30");
+    // 只看不取消：关掉确认框，单子仍是 Worker assigned。
+    await locatedDialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(locatedDialog).toBeHidden();
+
+    // 2. 签到不带定位：不付 Call-out Fee，写明原因，退回全额。
+    const unlocatedJob = await publishE2eJobWithOpenWindow(
+      "requester-1",
+      "E2E cancel after unlocated check-in",
+    );
+    const unlocatedWorker = await repo.createUser({
+      phone: "+642100028101",
+      role: "worker",
+    });
+    const unlocatedAssignment = await grab(unlocatedWorker.id, unlocatedJob.id);
+    await expect
+      .poll(() => Date.now())
+      .toBeGreaterThan(unlocatedJob.timeWindow.start.getTime());
+    await checkIn(unlocatedWorker.id, unlocatedAssignment.id);
+    await page.goto(`/requester/jobs/${unlocatedJob.id}`);
+    await page.getByRole("button", { name: "Cancel job" }).click();
+    const unlocatedDialog = page.getByRole("dialog");
+    await expect(unlocatedDialog).toBeVisible();
+    await expect(
+      unlocatedDialog.getByText(
+        "The worker has checked in, but not within the Time Window with location, so no Call-out Fee applies. Cancelling will refund the job price held for this job; the Service Fee is not refunded:",
+      ),
+    ).toBeVisible();
+    await expect(unlocatedDialog).not.toContainText("Call-out Fee (paid to worker)");
+    await expect(
+      unlocatedDialog.getByText("Job price refunded", { exact: true }).locator(".."),
+    ).toContainText("NZ$120.00");
+    await expect(
+      unlocatedDialog
+        .getByText("Service Fee (not refunded)", { exact: true })
+        .locator(".."),
+    ).toContainText("NZ$6.30");
+
+    // 3. 确认取消：取消金额卡与确认框一致——退回 NZ$120.00、Service Fee
+    //    NZ$6.30 不退，没有 Call-out Fee 行。
+    await unlocatedDialog.getByRole("button", { name: "Cancel job" }).click();
+    const cancelAmountsCard = page
+      .getByText("Amounts after cancelling", { exact: true })
+      .locator("..");
+    await expect(cancelAmountsCard).toBeVisible();
+    await expectJobStatus(page, unlocatedJob.id, "Cancelled");
+    await expect(cancelAmountsCard).toContainText("Job price refund processing");
+    await expect(cancelAmountsCard).toContainText("NZ$120.00");
+    await expect(cancelAmountsCard).toContainText("Service Fee (not refunded)");
+    await expect(cancelAmountsCard).toContainText("NZ$6.30");
+    await expect(cancelAmountsCard).not.toContainText("Call-out Fee");
+
+    // 收尾：带定位那单也取消掉，不把在岗单留给后面的用例。先抹掉签到定位
+    // 再取消：真付 Call-out Fee 会给现建 Worker 留一笔应付，后面 Payout
+    // 页的「缺银行账户」名单按行数断言（#374）。三行金额上面已经核对过。
+    const stripped = await pool.query(
+      "update assignments set check_in_lat = null, check_in_lng = null, check_in_accuracy_m = null, check_in_located_at = null where id = $1",
+      [locatedAssignment.id],
+    );
+    expect(stripped.rowCount).toBe(1);
+    await page.goto(`/requester/jobs/${locatedJob.id}`);
+    await page.getByRole("button", { name: "Cancel job" }).click();
+    await page.getByRole("dialog").getByRole("button", { name: "Cancel job" }).click();
+    const locatedCard = page
+      .getByText("Amounts after cancelling", { exact: true })
+      .locator("..");
+    await expect(locatedCard).toContainText("NZ$120.00");
+    await expect(locatedCard).not.toContainText("Call-out Fee");
   });
 
   // No-show 后取消（#2602，票面 Browser check；ADR 0022）：Worker 被判
@@ -25281,6 +25406,125 @@ test.describe.serial("主链路", () => {
     } finally {
       await context.close();
       await repo.saveOpenPhaseConfig(openPhase);
+    }
+  });
+
+  // #2842（#2815 X17）：身份已核验但工作权利过期（签证到期日早于今天）或
+  // 缺失（通过记录不带工作权利类型）时，/worker/identity 不再说「You can
+  // grab jobs」，换成重新提交说明并出现警示卡片，卡片链接跳到提交表单；
+  // /worker/me 身份核验入口旁换成警示色的状态文字，且不下发签证到期日。
+  // 工作权利 verified 时文案不变由上面 #2520 用例（「我的」页 Verified）与
+  // app/routes/worker.identity.test.tsx、app/routes/worker.me.test.ts 覆盖。
+  test("工作权利过期 / 缺失：核验页不说可以接单、出现警示卡片链到提交表单，「我的」页显示警示色状态，zh-CN 显示中文（#2842）", async ({
+    browser,
+  }) => {
+    const store = new PostgresIdentityVerificationStore(pool);
+    const yesterday = localDayKey(new Date(Date.now() - 24 * 60 * 60 * 1000));
+    const seedVerified = async (phone: string, openWorkVisa: boolean) => {
+      const worker = await rawRepo.createUser({ phone, role: "worker" });
+      await rawRepo.saveWorkerProfile({
+        userId: worker.id,
+        homeSuburb: "Ōtāhuhu",
+        homeCity: "Auckland",
+        radiusKm: 50,
+        categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+        equipment: [...EQUIPMENT_IDS],
+      });
+      const submitted = await store.submit({
+        id: crypto.randomUUID(),
+        workerId: worker.id,
+        documentType: "passport",
+        expiresOn: "2099-12-31",
+        idPhotoRef: `e2e-2842-id-${crypto.randomUUID()}`,
+        selfieRef: `e2e-2842-selfie-${crypto.randomUUID()}`,
+        submittedAt: new Date(),
+        ...(openWorkVisa ? { workRightsType: "open_work_visa" as const } : {}),
+      });
+      if (!submitted.ok) throw new Error(`submit: ${submitted.error}`);
+      const reviewed = await store.review(submitted.record.id, {
+        verified: true,
+        reviewerId: "operator-1",
+        at: new Date(),
+        legalNameEnc: "v1:AAAAAAAAAAAAAAAA:BBBBBBBBBBBBBBBBBBBBBB==:RTJlTGVnYWxOYW1l",
+        idNumberEnc: "v2:CCCCCCCCCCCCCCCC:DDDDDDDDDDDDDDDDDDDDDD==:RTJlSWROdW1iZXI=",
+        ...(openWorkVisa
+          ? {
+              visaExpiresOn: "2099-01-01",
+              visaNumberEnc:
+                "v2:EEEEEEEEEEEEEEEE:FFFFFFFFFFFFFFFFFFFFFF==:RTJlVmlzYU51bQ==",
+            }
+          : {}),
+      });
+      if (!reviewed.ok) throw new Error(`review: ${reviewed.error}`);
+      if (openWorkVisa) {
+        // 审核时签证尚未到期，之后到期：把到期日改成昨天（当地日）。
+        await pool.query(
+          "update worker_identity_verifications set visa_expires_on = $2 where id = $1",
+          [submitted.record.id, yesterday],
+        );
+      }
+    };
+    await seedVerified(IV_WR_EXPIRED_WORKER_PHONE, true);
+    await seedVerified(IV_WR_MISSING_WORKER_PHONE, false);
+
+    const cases = [
+      {
+        phone: IV_WR_EXPIRED_WORKER_PHONE,
+        help: {
+          en: "Your identity is verified, but your work rights have expired. You can't grab jobs right now. Submit again to keep grabbing.",
+          "zh-CN": "身份核验已通过，但工作权利已过期，暂时不能接单，请重新提交。",
+        },
+        me: { en: "Work rights expired, submit again", "zh-CN": "工作权利已过期，请重新提交" },
+      },
+      {
+        phone: IV_WR_MISSING_WORKER_PHONE,
+        help: {
+          en: "Your identity is verified, but your work rights are missing. You can't grab jobs right now. Submit them to keep grabbing.",
+          "zh-CN": "身份核验已通过，但缺少工作权利记录，暂时不能接单，请重新提交。",
+        },
+        me: { en: "Work rights missing, submit now", "zh-CN": "缺少工作权利，请提交" },
+      },
+    ] as const;
+
+    for (const c of cases) {
+      const context = await browser.newContext({ baseURL: process.env.E2E_BASE_URL });
+      try {
+        const page = await context.newPage();
+        await login(page, c.phone, "/worker/identity");
+        for (const lang of ["en", "zh-CN"] as const) {
+          await switchLang(page, lang, "/worker/identity");
+          await expect(page.getByTestId("identity-status")).toHaveText(
+            lang === "en" ? "Verified" : "已通过",
+          );
+          await expect(page.getByTestId("identity-status-help")).toHaveText(c.help[lang]);
+          await expect(page.getByText("You can grab jobs")).toHaveCount(0);
+          const blocked = page.getByTestId("work-rights-blocked");
+          await expect(blocked.getByRole("alert")).toHaveClass(/text-destructive/);
+          await expect(page.getByTestId("work-rights-blocked-help")).toHaveText(c.help[lang]);
+          const link = blocked.getByRole("link", {
+            name: lang === "en" ? "Submit again" : "重新提交",
+          });
+          await expect(link).toHaveAttribute("href", "#identity-submit");
+          await link.click();
+          await expect(page).toHaveURL(/#identity-submit$/);
+          await expect(page.locator("#identity-submit")).toBeInViewport();
+
+          await page.goto("/worker/me");
+          const status = page.getByTestId("identity-status");
+          await expect(status).toHaveText(c.me[lang]);
+          await expect(status).toHaveClass(/text-destructive/);
+          // 「我的」页只下发状态名，不下发签证到期日（隐私数据）。
+          const data = await page.evaluate(() =>
+            fetch("/worker/me.data").then((res) => res.text()),
+          );
+          expect(data).toContain("workRightsStatus");
+          expect(data).not.toContain("visaExpiresOn");
+          expect(data).not.toContain(yesterday);
+          await page.goto("/worker/identity");
+        }
+      } finally {
+        await context.close();
+      }
     }
   });
 
