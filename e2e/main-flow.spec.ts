@@ -17847,8 +17847,9 @@ test.describe.serial("主链路", () => {
       expect(pendingRow.rows).toEqual([{ status: "pending", reject_reason: null }]);
       expect(await reviewedRows(rejected.id)).toEqual([]);
 
-      // 在页面理由框填理由（前后有空白）再驳回：302 回本页，按 trim 后的
-      // 原文落库，记录退出队列。
+      // 在页面理由框填理由（前后有空白）再驳回：按 trim 后的原文落库，
+      // 记录退出队列。`<Form>` 提交走 single-fetch 的 .data POST，成功
+      // redirect 的 HTTP 状态是 202（302 只在原生整页导航可见）。
       await operator
         .getByLabel("Reason for rejection")
         .fill("  照片模糊，请重拍证件页  ");
@@ -17858,7 +17859,7 @@ test.describe.serial("主链路", () => {
           new URL(response.url()).pathname.startsWith("/operator/credentials"),
       );
       await operator.getByRole("button", { name: "Reject" }).click();
-      expect((await rejectWithReason).status()).toBe(302);
+      expect((await rejectWithReason).status()).toBe(202);
       const rejectedRow = await pool.query<{ status: string; reject_reason: string | null }>(
         "select status, reject_reason from worker_credentials where id = $1",
         [rejected.id],

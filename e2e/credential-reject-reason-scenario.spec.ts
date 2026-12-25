@@ -172,7 +172,9 @@ test.describe.serial("Credential 驳回理由场景", () => {
       await expect(approvedCard).toHaveCount(1);
       await expect(rejectedCard).toHaveCount(1);
 
-      // 先通过 Police Vetting：填到期日 → Approve → 302，行退出队列。
+      // 先通过 Police Vetting：填到期日 → Approve，行退出队列。<Form> 提交
+      // 走 single-fetch 的 .data POST，成功 redirect 的 HTTP 状态是 202
+      // （302 只在原生整页导航可见，见 main-flow.spec.ts「付款方式页」用例）。
       await approvedCard.getByLabel("Expiry date").fill(EXPIRES_ON);
       const approveResponse = operator.waitForResponse(
         (response) =>
@@ -180,7 +182,7 @@ test.describe.serial("Credential 驳回理由场景", () => {
           new URL(response.url()).pathname.startsWith("/operator/credentials"),
       );
       await approvedCard.getByRole("button", { name: "Approve" }).click();
-      expect((await approveResponse).status()).toBe(302);
+      expect((await approveResponse).status()).toBe(202);
       await expect(approvedCard).toHaveCount(0);
 
       // 空理由点 Reject：400，该行显示理由必填错误与「Worker 会看到」
@@ -208,7 +210,7 @@ test.describe.serial("Credential 驳回理由场景", () => {
         { full: true },
       );
 
-      // 填理由再驳回：302 回本页，记录退出队列。
+      // 填理由再驳回：202 回本页（同上，.data redirect），记录退出队列。
       await rejectedCard
         .getByLabel("Reason for rejection")
         .fill(REJECT_REASON);
@@ -218,7 +220,7 @@ test.describe.serial("Credential 驳回理由场景", () => {
           new URL(response.url()).pathname.startsWith("/operator/credentials"),
       );
       await rejectedCard.getByRole("button", { name: "Reject" }).click();
-      expect((await rejectWithReason).status()).toBe(302);
+      expect((await rejectWithReason).status()).toBe(202);
       await expect(rejectedCard).toHaveCount(0);
     } finally {
       await operatorContext.close();
