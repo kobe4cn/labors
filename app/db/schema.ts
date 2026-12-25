@@ -20,6 +20,7 @@ import {
 
 import type { Lang } from "../i18n";
 import type { EquipmentId } from "../core/equipment";
+import type { SpokenLanguageId } from "../core/spoken-language";
 import type {
   BadFaithFlagAction,
   DisputeKind,
@@ -1616,6 +1617,12 @@ export const workerProfiles = pgTable(
     radiusKm: integer("radius_km").notNull(),
     categoryIds: jsonb("category_ids").$type<string[]>().notNull().default([]),
     equipment: jsonb("equipment").$type<EquipmentId[]>().notNull().default([]),
+    // 会说的语言（#2813，UAT 第四轮 Q4）：spoken_language.ts 白名单里的
+    // id，jsonb 数组；空数组与缺键等价。取值校验在 core 层，不加 CHECK。
+    spokenLanguages: jsonb("spoken_languages")
+      .$type<SpokenLanguageId[]>()
+      .notNull()
+      .default([]),
     // 短信推送偏好（#650）：免打扰时段 [quiet_start, quiet_end) 与每日新
     // Job 推送上限。null 表示不设；HH:MM 是 Pacific/Auckland 本地墙钟，
     // 可跨午夜。取值校验在 #651 的表单解析里，这里不加 CHECK。

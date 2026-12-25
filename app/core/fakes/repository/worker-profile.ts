@@ -20,13 +20,23 @@ import {
 import { maskNzBankAccount } from "../../../worker/bank-account";
 import { InMemoryOrganizationStore } from "./organization";
 
-/** Worker 资料的两个数组存取都复制（#378），调用方改副本不动存储。 */
+/** Worker 资料里的数组存取都复制（#378），调用方改副本不动存储。 */
 function copyWorkerProfile(profile: WorkerProfile): WorkerProfile {
-  return {
+  const copy: WorkerProfile = {
     ...profile,
     categoryIds: [...profile.categoryIds],
     equipment: [...profile.equipment],
   };
+  // 会说的语言（#2813）：空数组与缺键等价，空数组删掉键；非空复制成
+  // 新数组，返回形状与 PG 的 workerProfileFromRow 一致（契约用 toEqual）。
+  if (copy.spokenLanguages !== undefined) {
+    if (copy.spokenLanguages.length === 0) {
+      delete copy.spokenLanguages;
+    } else {
+      copy.spokenLanguages = [...copy.spokenLanguages];
+    }
+  }
+  return copy;
 }
 
 /**

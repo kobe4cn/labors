@@ -13504,6 +13504,72 @@ export function repositoryContract(
           equipment: ["car"],
         });
       });
+
+      it("spokenLanguages 带两种语言保存后原样读回", async () => {
+        const worker = await repo.createUser({
+          phone: "+64211234567",
+          role: "worker",
+        });
+        const profile: WorkerProfile = {
+          userId: worker.id,
+          homeSuburb: "Ōtāhuhu",
+          homeCity: "Auckland",
+          radiusKm: 15,
+          categoryIds: ["moving"],
+          equipment: ["car"],
+          spokenLanguages: ["zh", "mi"],
+        };
+        const saved = await repo.saveWorkerProfile(profile);
+        expect(saved).toEqual(profile);
+        expect(await repo.getWorkerProfile(worker.id)).toEqual(profile);
+      });
+
+      it("spokenLanguages 保存空数组读回不带这个键（空数组与缺键等价）", async () => {
+        const worker = await repo.createUser({
+          phone: "+64211234567",
+          role: "worker",
+        });
+        const saved = await repo.saveWorkerProfile({
+          userId: worker.id,
+          homeSuburb: "Ōtāhuhu",
+          homeCity: "Auckland",
+          radiusKm: 15,
+          categoryIds: ["moving"],
+          equipment: ["car"],
+          spokenLanguages: [],
+        });
+        // toEqual 分不出「键不存在」和「值为 undefined」，用键不存在断言。
+        expect(Object.keys(saved)).not.toContain("spokenLanguages");
+        const read = (await repo.getWorkerProfile(worker.id))!;
+        expect(Object.keys(read)).not.toContain("spokenLanguages");
+      });
+
+      it("整行覆盖保存不带 spokenLanguages 时清掉旧值，读回不带这个键", async () => {
+        const worker = await repo.createUser({
+          phone: "+64211234567",
+          role: "worker",
+        });
+        await repo.saveWorkerProfile({
+          userId: worker.id,
+          homeSuburb: "Ōtāhuhu",
+          homeCity: "Auckland",
+          radiusKm: 15,
+          categoryIds: ["moving"],
+          equipment: ["car"],
+          spokenLanguages: ["zh", "mi"],
+        });
+        const overwritten = await repo.saveWorkerProfile({
+          userId: worker.id,
+          homeSuburb: "Mount Eden",
+          homeCity: "Auckland",
+          radiusKm: 25,
+          categoryIds: ["moving"],
+          equipment: ["ute"],
+        });
+        expect(Object.keys(overwritten)).not.toContain("spokenLanguages");
+        const read = (await repo.getWorkerProfile(worker.id))!;
+        expect(Object.keys(read)).not.toContain("spokenLanguages");
+      });
     });
 
     describe("Worker 银行账户（getWorkerBankAccount / saveWorkerBankAccount / listWorkerBankAccounts）", () => {

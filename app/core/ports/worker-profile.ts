@@ -2,6 +2,7 @@
 // （#466 从 ports.ts 拆出）。
 
 import type { EquipmentId } from "../equipment";
+import type { SpokenLanguageId } from "../spoken-language";
 import type { WorkerTierStats } from "./assignment";
 
 /**
@@ -59,6 +60,11 @@ export interface WorkerProfile {
   categoryIds: string[];
   /** 拥有的 Equipment，取值在 EQUIPMENT_IDS 白名单里。 */
   equipment: EquipmentId[];
+  /**
+   * 会说的语言（#2813，UAT 第四轮 Q4），取值在 SPOKEN_LANGUAGE_IDS 白名单
+   * 里；空数组与缺键等价。不是身份信息，不用于资格核验。
+   */
+  spokenLanguages?: SpokenLanguageId[];
   /**
    * 免打扰时段 [quietStart, quietEnd)（#650）："HH:MM" 定长的
    * Pacific/Auckland 本地墙钟（24 小时制），start > end 表示跨午夜。
