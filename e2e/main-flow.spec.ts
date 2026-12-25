@@ -1262,6 +1262,10 @@ test.describe.serial("主链路", () => {
     // 选 Plumbing、价格 150：合计卡按预置费率 10% + $0.30 实时算
     //（15000 → 1500 + 30 = 1530）。
     await category.selectOption("plumbing");
+    // #2798 Browser check：价格 120 → Service Fee NZ$12.30、合计 NZ$132.30。
+    await page.getByLabel("Job price").fill("120");
+    await expect(page.getByText("NZ$12.30")).toBeVisible();
+    await expect(page.getByText("NZ$132.30")).toBeVisible();
     await page.getByLabel("Job price").fill("150");
     await expect(page.getByText("NZ$15.30")).toBeVisible();
     await expect(page.getByText("NZ$165.30")).toBeVisible();
@@ -6384,6 +6388,10 @@ test.describe.serial("主链路", () => {
     await expect(card).toBeVisible();
     await expect(card).toContainText("E2E main flow job");
     await expect(card).toContainText("NZ$120.00");
+    // #2798 Browser check：Worker 只看到 Job 价格，看不到 Requester 付的
+    // Service Fee（10% + $0.30 = NZ$12.30）和合计 NZ$132.30。
+    await expect(card).not.toContainText("NZ$12.30");
+    await expect(card).not.toContainText("NZ$132.30");
     // Requester 评分（#490，票面 Browser check）：夹具没有评分，卡片
     // 第三行显示「暂无评分」；有评分的展示走路由与渲染测试。
     await expect(card).toContainText("No ratings yet");
