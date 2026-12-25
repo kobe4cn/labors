@@ -387,7 +387,10 @@ export default function OperatorJobDetailPage() {
           与分档文字，不出现坐标（ADR 0017）。 */}
       <Card>
         <CardTitle>{t(lang, "operator.jobDetail.section.events")}</CardTitle>
-        <div className="mt-3">
+        {/* 表格只在 md 起显示；手机上四列表格比卡片宽，详情列要在表里
+            横滑才看得到，改成一条事件一项的列表（写法同 requester.jobs
+            的表格 / 卡片切换）。 */}
+        <div className="mt-3 hidden md:block">
           <DataTable<EventRow>
             columns={eventColumns(lang)}
             rows={events}
@@ -395,6 +398,41 @@ export default function OperatorJobDetailPage() {
             empty={t(lang, "operator.jobDetail.events.empty")}
           />
         </div>
+        <ul className="mt-3 divide-y divide-border text-sm md:hidden">
+          {events.length === 0 && (
+            <li className="py-3 text-center text-muted-foreground">
+              {t(lang, "operator.jobDetail.events.empty")}
+            </li>
+          )}
+          {events.map((row, index) => (
+            <li key={index} className="py-3 first:pt-0 last:pb-0">
+              <p className="font-semibold">{row.label}</p>
+              <p className="mt-0.5 tabular-nums text-muted-foreground">
+                {row.time}
+              </p>
+              {(row.person !== null || row.detail !== null) && (
+                <dl className="mt-1 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5">
+                  {row.person !== null && (
+                    <>
+                      <dt className="text-muted-foreground">
+                        {t(lang, "operator.jobDetail.events.col.person")}
+                      </dt>
+                      <dd>{row.person}</dd>
+                    </>
+                  )}
+                  {row.detail !== null && (
+                    <>
+                      <dt className="text-muted-foreground">
+                        {t(lang, "operator.jobDetail.events.col.detail")}
+                      </dt>
+                      <dd>{row.detail}</dd>
+                    </>
+                  )}
+                </dl>
+              )}
+            </li>
+          ))}
+        </ul>
       </Card>
     </div>
   );

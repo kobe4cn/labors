@@ -365,6 +365,54 @@ describe("/operator/jobs/:jobId 渲染：事件记录区块（#2821）", () => {
     expect(section).toContain(">未提供定位</td>");
   });
 
+  it("窄屏（< md）不渲染表格而用列表：每条事件一项，列名作 dt、值作 dd，表格只在 md 起显示", () => {
+    const html = render({
+      events: [
+        {
+          label: "Grab",
+          time: "2 Jan 2027, 1:00 pm",
+          person: "Worker 1",
+          detail: null,
+        },
+        {
+          label: "Checked in",
+          time: "8 Jan 2027, 7:40 am",
+          person: "Worker 2",
+          detail: "About 120 m from the address",
+        },
+      ],
+    });
+    const section = sectionHtmlByTitle(html, "Events")!;
+    // 表格容器 hidden md:block；手机首屏不用横滑就能看到详情（UAT 验收
+    // 观察：表格比卡片宽，详情列要在表里横滑才看得到）。
+    expect(section).toMatch(/<div class="[^"]*\bhidden md:block[^"]*">[\s\S]*<table/);
+    const list = /<ul\b[^>]*class="[^"]*md:hidden[^"]*"[^>]*>([\s\S]*?)<\/ul>/.exec(
+      section,
+    )?.[1];
+    expect(list).toBeDefined();
+    const items = [...list!.matchAll(/<li\b[^>]*>([\s\S]*?)<\/li>/g)].map(
+      (m) => m[1]!,
+    );
+    expect(items).toHaveLength(2);
+    expect(items[0]).toContain(">Grab</p>");
+    expect(items[0]).toContain(">2 Jan 2027, 1:00 pm</p>");
+    expect(items[0]).toContain(">Person</dt>");
+    expect(items[0]).toContain(">Worker 1</dd>");
+    // 没有详情的事件：详情行不渲染（列表里不放占位行）。
+    expect(items[0]).not.toContain(">Detail</dt>");
+    expect(items[1]).toContain(">Checked in</p>");
+    expect(items[1]).toContain(">Detail</dt>");
+    expect(items[1]).toContain(">About 120 m from the address</dd>");
+  });
+
+  it("窄屏列表的空态：没有事件时列表里是空态文案", () => {
+    const html = render({ events: [] });
+    const section = sectionHtmlByTitle(html, "Events")!;
+    expect(section).toMatch(
+      /<ul\b[^>]*md:hidden[^>]*><li[^>]*>No events yet\.<\/li><\/ul>/,
+    );
+  });
+
   it("没有事件（events 为空）：渲染空态行，不渲染任何数据行", () => {
     const html = render({ events: [] });
     const section = sectionHtmlByTitle(html, "Events");

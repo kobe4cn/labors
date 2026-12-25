@@ -148,6 +148,8 @@ type Viewport = { width: number; height: number };
 /** 票面指定的两台手机。 */
 const IPHONE_15: Viewport = { width: 393, height: 852 };
 const PIXEL_8: Viewport = { width: 412, height: 915 };
+/** 表格只在 md（768）起显示；逐格断言用桌面视口。 */
+const DESKTOP: Viewport = { width: 1280, height: 800 };
 const DEVICES = [
   { key: "iphone15", viewport: IPHONE_15 },
   { key: "pixel8", viewport: PIXEL_8 },
@@ -384,7 +386,7 @@ test.describe.serial("运营 Job 详情页事件记录（#2821）", () => {
   }) => {
     await withContext(
       browser,
-      { viewport: IPHONE_15, storageState: operatorState },
+      { viewport: DESKTOP, storageState: operatorState },
       async (page) => {
         await expectEventTableBothLangs(page, `/operator/jobs/${job!.id}`);
       },
@@ -396,7 +398,7 @@ test.describe.serial("运营 Job 详情页事件记录（#2821）", () => {
   }) => {
     await withContext(
       browser,
-      { viewport: IPHONE_15, storageState: financeState },
+      { viewport: DESKTOP, storageState: financeState },
       async (page) => {
         await expectEventTableBothLangs(page, `/operator/jobs/${job!.id}`);
       },
@@ -460,22 +462,44 @@ test.describe.serial("运营 Job 详情页事件记录（#2821）", () => {
               })
               .locator("..");
             await expect(section).toHaveCount(1);
-            const table = section.getByRole("table");
-            await expect(table).toBeVisible();
-            await table.scrollIntoViewIfNeeded();
-            await expect(table).toBeInViewport();
-            // 表格交给 DataTable 自己的 overflow-auto 容器横滚；除它之外
-            // 页面本体不横向溢出：外壳的 main 是内层滚动容器（fullPage
-            // 量不到它），横向溢出要看 main 自己的 scrollWidth。
+            // 手机上不显示表格，改成一条事件一项的列表：事件名与详情
+            // 不用横滑就看得到。
+            await expect(section.getByRole("table")).toBeHidden();
+            const items = section.getByRole("listitem");
+            await expect(items).toHaveCount(LABELS[lang].length);
+            for (let index = 0; index < LABELS[lang].length; index += 1) {
+              await expect(items.nth(index)).toContainText(
+                LABELS[lang][index]!,
+              );
+              const detail = DETAILS[lang][index]!;
+              if (detail !== "—") {
+                await expect(items.nth(index).locator("dd").last()).toHaveText(
+                  detail,
+                );
+              }
+            }
+            await items.first().scrollIntoViewIfNeeded();
+            await expect(items.first()).toBeInViewport();
+            // 页面本体与事件区块都不横向溢出：外壳的 main 是内层滚动容器
+            //（fullPage 量不到它），横向溢出要看 main 自己的 scrollWidth；
+            // 列表要在卡片宽度内，不靠任何内层横滚。
             const overflow = await page.evaluate(() => {
               const main = document.querySelector("main");
+              const list = [...document.querySelectorAll("ul")].find((ul) =>
+                ul.className.includes("md:hidden"),
+              );
               return {
                 doc:
                   document.documentElement.scrollWidth > window.innerWidth,
                 main:
                   main !== null && main.scrollWidth > main.clientWidth,
+                list:
+                  list === undefined || list.scrollWidth > list.clientWidth,
               };
             });
+            expect(overflow.list, `${device.key} ${lang}: 事件列表溢出`).toBe(
+              false,
+            );
             expect(overflow.doc, `${device.key} ${lang}: 页面横向溢出`).toBe(
               false,
             );
