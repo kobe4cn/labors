@@ -416,6 +416,82 @@ describe("/operator/categories/new action：Service Fee 只许财务设（#2937�
   });
 });
 
+/**
+ * 全局费率排过新值后（#2937 review）：占位费率必须是「全局当前值」，
+ * 不是 DEFAULT_FEE_RATES 的 500/0（publishJob 的快照读的就是这一列）。
+ * 默认空排期下当前值恰好等于 500/0，测试分不出两者，所以这里先追加一条
+ * 已生效的 450/25，再追加一条未来才生效的 480/40，确认取的不是待生效值。
+ */
+describe("/operator/categories/new：全局费率排过新值时用全局当前 Service Fee（#2937）", () => {
+  const CURRENT_SERVICE_FEE = { bps: 450, fixed: 25 };
+
+  beforeEach(async () => {
+    const past = new Date("2026-01-01T00:00:00.000Z");
+    await state.repo!.appendFeeRateSchedule({
+      effectiveFrom: past,
+      rates: {
+        serviceFee: CURRENT_SERVICE_FEE,
+        paymentFee: { bps: 290, fixed: 30 },
+      },
+      createdAt: past,
+    });
+    await state.repo!.appendFeeRateSchedule({
+      effectiveFrom: new Date("2099-01-01T00:00:00.000Z"),
+      rates: {
+        serviceFee: { bps: 480, fixed: 40 },
+        paymentFee: { bps: 290, fixed: 30 },
+      },
+      createdAt: past,
+    });
+  });
+
+  it("普通运营带 feeMode=custom + 6% 新建：读回跟随全局、费率是全局当前 450/25", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const response = (await route.action(
+      actionArgs(
+        newForm({ feeMode: "custom", feePercent: "6", feeFixed: "0" }),
+        { Cookie: cookie },
+      ),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const saved = await state.repo!.getCategory("test-hvac");
+    expect(saved?.id).toBe("test-hvac");
+    expect(saved?.feeFollowsGlobal).toBe(true);
+    expect(saved?.serviceFeeRate).toEqual(CURRENT_SERVICE_FEE);
+  });
+
+  it("财务选「跟随全局」新建：读回跟随全局、费率是全局当前 450/25", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "finance");
+
+    const form = newForm({ feeMode: "global" });
+    form.delete("feePercent");
+    form.delete("feeFixed");
+
+    const response = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const saved = await state.repo!.getCategory("test-hvac");
+    expect(saved?.id).toBe("test-hvac");
+    expect(saved?.feeFollowsGlobal).toBe(true);
+    expect(saved?.serviceFeeRate).toEqual(CURRENT_SERVICE_FEE);
+  });
+
+  it("loader 下发的 globalServiceFee 是全局当前 450/25（不是待生效值）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const data = await route.loader(loaderArgs({ Cookie: cookie }));
+
+    expect(data.globalServiceFee).toEqual(CURRENT_SERVICE_FEE);
+  });
+});
+
 describe("/operator/categories/new action：门禁", () => {
   it("Worker 登录：403，不建任何行", async () => {
     const { route, commitLogin } = await loadRoute();
