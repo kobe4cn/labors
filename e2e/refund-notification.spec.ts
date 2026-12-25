@@ -42,8 +42,8 @@ const noticeText = {
 /** #2887 验收的两台手机（写法同 no-show-appeal）。 */
 type Viewport = { width: number; height: number };
 const DEVICES = [
-  { key: "iphone15", viewport: { width: 393, height: 852 } },
-  { key: "pixel8", viewport: { width: 412, height: 915 } },
+  { key: "iphone15", viewport: { width: 393, height: 852 }, dpr: 3 },
+  { key: "pixel8", viewport: { width: 412, height: 915 }, dpr: 2.625 },
 ] as const;
 
 /** 手机视口截图（写法同 no-show-appeal 的 takeShot）：按机型命名存进
@@ -54,6 +54,7 @@ async function takeShot(
   name: string,
   page: Page,
   viewport: Viewport,
+  dpr: number,
   focus: Locator,
   alsoVisible: Locator[],
 ): Promise<void> {
@@ -71,8 +72,9 @@ async function takeShot(
   }
   await page.screenshot({ path: file });
   const size = await pngSize(file);
-  expect(size.width, name).toBe(viewport.width);
-  expect(size.height, name).toBe(viewport.height);
+  // 物理像素 = 视口 × DPR（同 worker-jobs-category-groups-scenario）。
+  expect(size.width, name).toBe(Math.round(viewport.width * dpr));
+  expect(size.height, name).toBe(Math.round(viewport.height * dpr));
   await testInfo.attach(name.replace(/\.png$/, ""), {
     path: file,
     contentType: "image/png",
@@ -112,6 +114,7 @@ function noticeButton(page: Page, lang: keyof typeof noticeText) {
 }
 
 test("退款通知场景：Requester 取消已付款 Job → 推进一轮退款派发 → 通知列表恰好一条完整「退款已原路退回」，点开直达详情显示已退款，en 文案为英文，两机型截图（#2887、#2826）", async ({
+  browser,
   page,
 }, testInfo) => {
   const job = await publishE2eJob("requester-1", JOB_TITLE);
@@ -180,20 +183,31 @@ test("退款通知场景：Requester 取消已付款 Job → 推进一轮退款�
 
   // 两机型截图（写法同 no-show-appeal 的循环）：通知列表里本单那条在
   // 视口里，页头标题也要入镜。
-  const zhText = page.getByText(noticeText["zh-CN"], { exact: true });
-  const listHeading = page.getByRole("heading", { name: "通知", exact: true });
+  // 每台机型新开带 deviceScaleFactor 的 context，沿用当前登录态。
+  const storageState = await page.context().storageState();
   for (const device of DEVICES) {
-    await page.setViewportSize(device.viewport);
-    await page.goto(listUrl);
-    await expect(zhText).toHaveCount(1);
-    await takeShot(
-      testInfo,
-      `refund-notification-2887-${device.key}.png`,
-      page,
-      device.viewport,
-      zhText,
-      [listHeading],
-    );
+    const context = await browser.newContext({
+      viewport: device.viewport,
+      deviceScaleFactor: device.dpr,
+      storageState,
+    });
+    try {
+      const shotPage = await context.newPage();
+      await shotPage.goto(listUrl);
+      const zhText = shotPage.getByText(noticeText["zh-CN"], { exact: true });
+      await expect(zhText).toHaveCount(1);
+      await takeShot(
+        testInfo,
+        `refund-notification-2887-${device.key}.png`,
+        shotPage,
+        device.viewport,
+        device.dpr,
+        zhText,
+        [shotPage.getByRole("heading", { name: "通知", exact: true })],
+      );
+    } finally {
+      await context.close();
+    }
   }
 
   // 结束前切回 en，不把语言偏好漏给后面的用例（写法同 main-flow）。
