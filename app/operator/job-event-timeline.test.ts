@@ -1,11 +1,14 @@
-// jobEventTimeline 的业务规则（#2821，运营 Job 详情页「事件记录」）：一张
-// Job 全部 Assignment 的事件按时间正序合并成一条时间线，同一时刻按票面
-// 列出的顺序（Grab → Check-in → 完工凭证 → 放弃 → No-show → No-show 撤销
-// → 重新放出）；放弃分档、自动 Grab 标注、定位视图原样带上（视图由调用方
-// 算好传入，本函数不算距离）。逐条断言事件种类与顺序，不只断言长度。
+// jobEventTimeline 的业务规则（#2821/#2824，运营 Job 详情页「事件记录」）：
+// 一张 Job 全部 Assignment 的事件按时间正序合并成一条时间线，同一时刻按
+// 票面列出的顺序（Grab → Check-in → 完工凭证 → 放弃 → No-show → No-show
+// 撤销 → 重新放出 → 取消）；放弃分档、自动 Grab 标注、定位视图原样带上
+// （视图由调用方算好传入，本函数不算距离）。已取消的单从账本推导出一条
+// 取消事件（#2824：谁取消、何时、退款与 Call-out 金额）。逐条断言事件
+// 种类与顺序，不只断言长度。
 import { describe, expect, it } from "vitest";
 
-import type { Assignment, Job } from "../core/ports";
+import type { LedgerEntry } from "../core/ledger";
+import type { Assignment, Job, JobStatus } from "../core/ports";
 import {
   jobEventTimeline,
   type AssignmentLocationViews,
@@ -42,14 +45,24 @@ function assignment(
 }
 
 function timeline(
-  overrides: { reopenedAt?: Date } = {},
+  overrides: { reopenedAt?: Date; status?: JobStatus } = {},
   assignments: Assignment[] = [],
+  ledger: readonly LedgerEntry[] = [],
   overturnedAtById: ReadonlyMap<string, Date> = new Map(),
   locationViews: ReadonlyMap<string, AssignmentLocationViews> = new Map(),
 ): OperatorJobEvent[] {
   return jobEventTimeline(
-    { ...{ reopenedAt: undefined, timeWindow: TIME_WINDOW }, ...overrides },
+    {
+      ...{
+        id: "job-1",
+        reopenedAt: undefined,
+        status: "grabbed" as JobStatus,
+        timeWindow: TIME_WINDOW,
+      },
+      ...overrides,
+    },
     assignments,
+    ledger,
     overturnedAtById,
     locationViews,
   );
@@ -123,6 +136,7 @@ describe("jobEventTimeline", () => {
     const events = timeline(
       {},
       [assignment({ id: "a-1", status: "withdrawn", noShowAt: T_NO_SHOW })],
+      [],
       new Map([["a-1", T_RESOLVED]]),
     );
 
@@ -162,6 +176,7 @@ describe("jobEventTimeline", () => {
           },
         }),
       ],
+      [],
       new Map(),
       new Map<string, AssignmentLocationViews>([
         ["a-1", { checkIn: checkInView, evidence: evidenceView }],
@@ -241,5 +256,263 @@ describe("jobEventTimeline", () => {
 
   it("没有 Assignment 也没有重新放出：空时间线", () => {
     expect(timeline()).toEqual([]);
+  });
+});
+
+// #2824：已取消 Job 的「取消」事件——谁取消、何时、退款与 Call-out 金额
+// 全部从账本与 Assignment 推导（不加字段、不加迁移）。五种取消组合 +
+// 降价 / 放弃 memo 的排除，逐条断言 by / at / refundCents / callOutCents /
+// fullRefund。
+describe("jobEventTimeline 的取消事件（#2824）", () => {
+  const T_CANCEL = new Date("2027-01-08T21:00:00Z");
+  const T_NO_SHOW = new Date("2027-01-08T20:30:00Z");
+  // 自动取消时限 = min(判定 + 2h, Time Window 结束)：这里结束 22:00 更早。
+  const T_AUTO_CANCEL = new Date("2027-01-08T22:00:00Z");
+  const T_PRE_GRAB_CANCEL = new Date("2027-01-08T18:00:00Z");
+
+  /** 取消会写的分录（默认形状 = 整单退给 Requester 那条）。 */
+  function entry(
+    overrides: Partial<LedgerEntry> & { id: string; memo: string },
+  ): LedgerEntry {
+    return {
+      at: T_CANCEL,
+      from: "SECURED:job-1",
+      to: "REQUESTER:requester-1",
+      amount: 12_000,
+      jobId: "job-1",
+      ...overrides,
+    };
+  }
+
+  function cancelOf(events: OperatorJobEvent[]): Extract<
+    OperatorJobEvent,
+    { kind: "cancel" }
+  > {
+    const cancel = events.find((event) => event.kind === "cancel");
+    if (cancel === undefined) {
+      throw new Error("fixture：这张 Job 应有取消事件");
+    }
+    return cancel;
+  }
+
+  it("Grab 前取消：Requester、价格与 Service Fee 全退，没有 Call-out", () => {
+    const events = timeline(
+      { status: "cancelled" },
+      [],
+      [
+        entry({ id: "l-1", memo: "Refund Secured Amount", at: T_PRE_GRAB_CANCEL }),
+        entry({
+          id: "l-2",
+          memo: "Refund Service Fee",
+          amount: 600,
+          from: "FEE",
+          at: T_PRE_GRAB_CANCEL,
+        }),
+      ],
+    );
+
+    expect(cancelOf(events)).toEqual({
+      at: T_PRE_GRAB_CANCEL,
+      kind: "cancel",
+      by: "requester",
+      refundCents: 12_600,
+      callOutCents: 0,
+      fullRefund: true,
+    });
+  });
+
+  it("Check-in 后 Requester 取消：退款 + Call-out Fee，不是全额退款", () => {
+    const events = timeline(
+      { status: "cancelled" },
+      [assignment({ id: "a-1", status: "withdrawn" })],
+      [
+        entry({
+          id: "l-1",
+          memo: "Call-out Fee",
+          amount: 3_000,
+          to: "PAYABLE:worker-1",
+        }),
+        entry({ id: "l-2", memo: "Refund", amount: 9_000 }),
+      ],
+    );
+
+    expect(cancelOf(events)).toEqual({
+      at: T_CANCEL,
+      kind: "cancel",
+      by: "requester",
+      refundCents: 9_000,
+      callOutCents: 3_000,
+      fullRefund: false,
+    });
+  });
+
+  it("No-show 后到点自动取消：系统自动取消、全额退款；截止前 Requester 手动取消仍显示 Requester", () => {
+    const judged = assignment({
+      id: "a-1",
+      status: "withdrawn",
+      noShowAt: T_NO_SHOW,
+    });
+    const entries = [
+      entry({ id: "l-1", memo: "Refund Secured Amount", at: T_AUTO_CANCEL }),
+      entry({
+        id: "l-2",
+        memo: "Refund Service Fee",
+        amount: 600,
+        from: "FEE",
+        at: T_AUTO_CANCEL,
+      }),
+    ];
+
+    // 到点（时限 22:00）：系统自动取消。
+    expect(cancelOf(timeline({ status: "cancelled" }, [judged], entries))).toEqual(
+      {
+        at: T_AUTO_CANCEL,
+        kind: "cancel",
+        by: "system",
+        refundCents: 12_600,
+        callOutCents: 0,
+        fullRefund: true,
+      },
+    );
+
+    // 截止前 Requester 手动取消（同一资金路径，同为全额退款，ADR 0022）。
+    const manual = entries.map((e) => ({ ...e, at: T_CANCEL }));
+    expect(cancelOf(timeline({ status: "cancelled" }, [judged], manual))).toEqual(
+      {
+        at: T_CANCEL,
+        kind: "cancel",
+        by: "requester",
+        refundCents: 12_600,
+        callOutCents: 0,
+        fullRefund: true,
+      },
+    );
+  });
+
+  it("Worker 免责退出：by 是 worker、workerId 是该 Assignment 的 Worker（分录与 Requester 取消完全相同）", () => {
+    const events = timeline(
+      { status: "cancelled" },
+      [
+        assignment({
+          id: "a-1",
+          status: "withdrawn",
+          variations: [
+            {
+              amount: 2_000,
+              status: "rejected",
+              note: { text: "More work", lang: "en" },
+              proposedAt: T_GRAB_1,
+              respondedAt: T_CANCEL,
+              withdrawnAt: T_CANCEL,
+            },
+          ],
+        }),
+      ],
+      [
+        entry({
+          id: "l-1",
+          memo: "Call-out Fee",
+          amount: 3_000,
+          to: "PAYABLE:worker-1",
+        }),
+        entry({ id: "l-2", memo: "Refund", amount: 9_000 }),
+      ],
+    );
+
+    expect(cancelOf(events)).toEqual({
+      at: T_CANCEL,
+      kind: "cancel",
+      by: "worker",
+      workerId: "worker-1",
+      refundCents: 9_000,
+      callOutCents: 3_000,
+      fullRefund: false,
+    });
+  });
+
+  it("先降价后取消：退款取两种 memo 各自的最后一条，不含降价那笔", () => {
+    const events = timeline(
+      { status: "cancelled" },
+      [],
+      [
+        entry({
+          id: "l-0",
+          memo: "Refund Secured Amount",
+          amount: 2_000,
+          at: T_ABANDON,
+        }),
+        entry({ id: "l-1", memo: "Refund Secured Amount", at: T_PRE_GRAB_CANCEL }),
+        entry({
+          id: "l-2",
+          memo: "Refund Service Fee",
+          amount: 600,
+          from: "FEE",
+          at: T_PRE_GRAB_CANCEL,
+        }),
+      ],
+    );
+
+    expect(cancelOf(events)).toEqual({
+      at: T_PRE_GRAB_CANCEL,
+      kind: "cancel",
+      by: "requester",
+      refundCents: 12_600,
+      callOutCents: 0,
+      fullRefund: true,
+    });
+  });
+
+  it("放弃的退款分录（Abandonment memo）不算取消：时间未记录、金额为 0、固定排最后", () => {
+    const events = timeline(
+      { status: "cancelled" },
+      [assignment({ id: "a-1", status: "withdrawn", abandonedAt: T_ABANDON })],
+      [
+        entry({
+          id: "l-1",
+          memo: "Refund Secured Amount (Abandonment)",
+          at: T_ABANDON,
+        }),
+      ],
+    );
+
+    expect(cancelOf(events)).toEqual({
+      at: null,
+      kind: "cancel",
+      by: "requester",
+      refundCents: 0,
+      callOutCents: 0,
+      fullRefund: false,
+    });
+    // at 未知的取消不参与时刻排序，固定排在最后。
+    expect(events.map((event) => event.kind)).toEqual([
+      "grab",
+      "abandon",
+      "cancel",
+    ]);
+  });
+
+  it("已取消但一条匹配分录都没有：at 为 null、金额为 0（脏数据兜底，不报错）", () => {
+    const events = timeline({ status: "cancelled" }, [
+      assignment({ id: "a-1" }),
+    ]);
+
+    expect(events.at(-1)).toEqual({
+      at: null,
+      kind: "cancel",
+      by: "requester",
+      refundCents: 0,
+      callOutCents: 0,
+      fullRefund: false,
+    });
+  });
+
+  it("没有取消的 Job 不产出取消事件（有 Refund 分录也不行）", () => {
+    const events = timeline(
+      { status: "open" },
+      [],
+      [entry({ id: "l-1", memo: "Refund", at: T_CANCEL })],
+    );
+
+    expect(events.filter((event) => event.kind === "cancel")).toEqual([]);
   });
 });

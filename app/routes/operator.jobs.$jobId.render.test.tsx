@@ -425,3 +425,60 @@ describe("/operator/jobs/:jobId 渲染：事件记录区块（#2821）", () => {
     expect(html).toContain("Events");
   });
 });
+
+// #2824：取消事件的渲染。行（label / time / person / detail）仍由 loader
+// 拼好，这里断言取消行按元素渲染：金额与「Worker exited / 工人退出」等
+// 文案在 detail 列、时间未记录时时间列是「—」占位。中英各一例。
+describe("/operator/jobs/:jobId 渲染：取消事件（#2824）", () => {
+  it("en：取消行渲染相关人与退款 / Call-out 金额；时间未记录行的时间列是「—」", () => {
+    const html = render({
+      events: [
+        {
+          label: "Grab",
+          time: "8 Jan 2027, 8:15 am",
+          person: "Worker 1",
+          detail: null,
+        },
+        {
+          label: "Cancelled",
+          time: "8 Jan 2027, 9:00 am",
+          person: "Requester 1",
+          detail: "Refund NZ$90.00 · Call-out NZ$30.00",
+        },
+        {
+          label: "Cancelled",
+          time: "—",
+          person: "Requester 1",
+          detail: "Cancelled (time not recorded)",
+        },
+      ],
+    });
+    const section = sectionHtmlByTitle(html, "Events");
+    expect(section).toBeDefined();
+    expect(section).toContain(">Cancelled</td>");
+    expect(section).toContain(">Requester 1</td>");
+    expect(section).toContain(">Refund NZ$90.00 · Call-out NZ$30.00</td>");
+    expect(section).toContain(">Cancelled (time not recorded)</td>");
+    // 时间未记录的时间列在 span 里渲染「—」占位。
+    expect(section).toContain(">—</span>");
+  });
+
+  it("zh：系统自动取消与全额退款的取消行按元素渲染", () => {
+    const html = render({
+      lang: "zh-CN",
+      events: [
+        {
+          label: "取消",
+          time: "2027年1月8日 22:00",
+          person: "系统自动取消（No-show）",
+          detail: "退款 NZ$126.00 · 全额退款",
+        },
+      ],
+    });
+    const section = sectionHtmlByTitle(html, "事件记录");
+    expect(section).toBeDefined();
+    expect(section).toContain(">取消</td>");
+    expect(section).toContain(">系统自动取消（No-show）</td>");
+    expect(section).toContain(">退款 NZ$126.00 · 全额退款</td>");
+  });
+});

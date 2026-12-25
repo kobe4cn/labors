@@ -11,6 +11,14 @@
 // 视口图（test-results/ 存档 + 挂附件，尺寸即机型视口），并断言页面不
 // 横向溢出（表格交给 DataTable 自己的 overflow-auto 容器横滚）。
 //
+// 第二个场景组（#2824，UAT R4 G2-b 2/2）：已取消 Job 的「取消」事件，
+// 两张单各走一条取消路径——① Check-in 后 Requester 取消（cancelE2eJob，
+// 取消行显示 Requester 名与退款 + Call-out 金额；Call-out 要 checkedInAt
+// 落在窗口内，callOutFeeFor 才计费，取消前用 SQL 把窗口挪回覆盖签到
+// 时刻）；② No-show 后到点自动取消（规则推进到时限之后，取消行显示
+// 「系统自动取消（No-show）」与全额退款）。同样断言 general 与 finance、
+// 中英逐格文案，两机型 × 中英给两张单各截事件记录区块。
+//
 // No-show 撤销一行不在这张单上：申诉裁定要走 Operator UI（#2736 的
 // no-show-overturned-display.spec 已覆盖裁定流程与 No-show 卡片），行的
 // 渲染与编排由 app/operator/job-event-timeline.test.ts 与
@@ -19,17 +27,26 @@
 // 造数走真实 Marketplace 命令（同 no-show-reopen-detail）：放弃与
 // No-show 都扣 Reliability、7 天内 3 次要暂停（#897/#898），Worker A 每轮
 // 跑都换一个新号（后缀取本轮毫秒的 36 进制），避免重跑把同一账号逼进
-// 暂停期、Grab 被拒；其余账号不扣分，固定号段 + ensureUser 查重复用
-//（写法同 no-show-overturned-display 的号段隔离）。
+// 暂停期、Grab 被拒；#2824 场景 ② 的 No-show 判定同样扣分，Worker C 也
+// 每轮换号；其余账号不扣分（Requester 取消不扣 Worker 的分），固定号段
+// + ensureUser 查重复用（写法同 no-show-overturned-display 的号段隔离）。
 import { expect, test, type Browser, type BrowserContext, type Page, type TestInfo } from "@playwright/test";
 
 import { FakeNotifier } from "../app/core/fakes";
+import { noShowAutoCancelRule } from "../app/core/no-show-auto-cancel-rule";
 import { locationCheck } from "../app/core/location-check";
 import { noShowRule } from "../app/core/no-show-rule";
 import type { Job, OperatorPermission, User, UserRole } from "../app/core/ports";
 
 import { marketplace, pool, repo } from "./support/db";
-import { abandon, checkIn, grab, publishE2eJob, submitEvidence } from "./support/flow";
+import {
+  abandon,
+  cancelE2eJob,
+  checkIn,
+  grab,
+  publishE2eJob,
+  submitEvidence,
+} from "./support/flow";
 import { pngSize } from "./support/job-map";
 import { switchLang } from "./support/lang";
 import { loginSoon } from "./support/login";
@@ -500,6 +517,430 @@ test.describe.serial("运营 Job 详情页事件记录（#2821）", () => {
             );
           },
         );
+      }
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #2824：已取消 Job 的「取消」事件。两张单各走一条取消路径：
+// ① Check-in 后 Requester 取消（#2810 的拆分）：取消行显示 Requester
+//    名、退款与 Call-out 金额。Call-out Fee 只在 checkedInAt 落在
+//    [start, end] 内才计（callOutFeeFor），而 checkIn helper 把窗口开始
+//    挪到了 30 分钟后——取消前再用 SQL 把窗口挪回覆盖签到时刻。
+// ② No-show 后到点自动取消（#2553，ADR 0022）：窗口挪到过去跑
+//    noShowRule 判定，再把规则跑在未来（时限之后）触发到点取消，取消行
+//    显示「系统自动取消（No-show）」与全额退款。
+// 两条路径的资金形状在造数里先钉住（取消行金额断言的依据）；页面断言
+// 照主场景组的口径：general 与 finance 中英逐格，两机型 × 中英截图存档
+// + 不横向溢出。
+// ---------------------------------------------------------------------------
+
+/** #2824 固定账号：Requester 取消不扣 Worker 的分，Worker B 跨轮复用。 */
+const REQUESTER_2824_ID = "requester-2824";
+const REQUESTER_2824_PHONE = "+642100282400";
+/** 场景 ② 的 No-show 判定扣 Reliability（#897）：Worker C 每轮换新号。 */
+const WORKER_C_ID = `worker-2824-${RUN_KEY}`;
+const WORKER_C_PHONE = `+64210031${(parseInt(RUN_KEY, 36) % 1_000_000)
+  .toString()
+  .padStart(6, "0")}`;
+const CANCEL_JOB_TITLE = "E2E operator job cancel job";
+const AUTO_CANCEL_JOB_TITLE = "E2E operator job auto-cancel job";
+
+type Lang = (typeof LANGS)[number];
+
+/** 取消场景的事件表期望：三行（Grab / 触发行 / 取消行）。 */
+type CancelExpectation = {
+  labels: Record<Lang, readonly string[]>;
+  persons: Record<Lang, readonly string[]>;
+  details: Record<Lang, readonly string[]>;
+};
+
+/** 场景 ① 的金额来自真实拆分：价格 12000、general-repair 的 Call-out
+ *  Fee 4000 → 退款 8000、Call-out 4000（Service Fee 不动，ADR 0004）。 */
+const CHECKED_IN_CANCEL: CancelExpectation = {
+  labels: {
+    en: ["Grab", "Checked in", "Cancelled"],
+    "zh-CN": ["抢单", "到场签到", "取消"],
+  },
+  persons: {
+    en: ["E2E Worker B", "E2E Worker B", "E2E Requester"],
+    "zh-CN": ["E2E Worker B", "E2E Worker B", "E2E Requester"],
+  },
+  details: {
+    en: ["—", CHECK_IN_DISTANCE.en, "Refund NZ$80.00 · Call-out NZ$40.00"],
+    "zh-CN": [
+      "—",
+      CHECK_IN_DISTANCE["zh-CN"],
+      "退款 NZ$80.00 · Call-out NZ$40.00",
+    ],
+  },
+};
+
+/** 场景 ② 的全额退款 = 价格 12000 + Service Fee 630（SECURED 与 FEE 都
+ *  退，ADR 0022）；相关人是系统文案，不显示 Worker 或 Requester 名。 */
+const AUTO_CANCEL: CancelExpectation = {
+  labels: {
+    en: ["Grab", "No-show", "Cancelled"],
+    "zh-CN": ["抢单", "已判定 No-show", "取消"],
+  },
+  persons: {
+    en: ["E2E Worker C", "E2E Worker C", "System auto-cancel (No-show)"],
+    "zh-CN": ["E2E Worker C", "E2E Worker C", "系统自动取消（No-show）"],
+  },
+  details: {
+    en: ["—", "—", "Refund NZ$126.30 · Full refund"],
+    "zh-CN": ["—", "—", "退款 NZ$126.30 · 全额退款"],
+  },
+};
+
+/** Grab 前取消：没有 Assignment，只有取消一行；退款 = 价格 12000 +
+ *  Service Fee 630，不含 Call-out。 */
+const PRE_GRAB_CANCEL: CancelExpectation = {
+  labels: { en: ["Cancelled"], "zh-CN": ["取消"] },
+  persons: { en: ["E2E Requester"], "zh-CN": ["E2E Requester"] },
+  details: {
+    en: ["Refund NZ$126.30 · Full refund"],
+    "zh-CN": ["退款 NZ$126.30 · 全额退款"],
+  },
+};
+
+/**
+ * 取消场景的事件表逐格断言：行数与期望一致，事件 / 相关人 / 详情三列
+ * 整列文案，时间列逐格非空（自动取消的时刻随跑变）。调用方保证已登录
+ * Operator、停在 Job 详情页、界面语言是 lang。
+ */
+async function expectCancelEventTable(
+  page: Page,
+  lang: Lang,
+  expected: CancelExpectation,
+): Promise<void> {
+  const section = page
+    .getByRole("heading", { level: 2, name: HEADING[lang], exact: true })
+    .locator("..");
+  await expect(section).toHaveCount(1);
+  const table = section.getByRole("table");
+  await expect(table).toHaveCount(1);
+  const rows = table.locator("tbody tr");
+  const labels = expected.labels[lang];
+  await expect(rows).toHaveCount(labels.length);
+  await expect(rows.locator("td:nth-child(1)")).toHaveText(labels);
+  for (let index = 0; index < labels.length; index += 1) {
+    await expect(rows.nth(index).locator("td:nth-child(2)")).not.toBeEmpty();
+  }
+  await expect(rows.locator("td:nth-child(3)")).toHaveText(
+    expected.persons[lang],
+  );
+  await expect(rows.locator("td:nth-child(4)")).toHaveText(
+    expected.details[lang],
+  );
+}
+
+/** 取消场景：先切语言再逐格断言（写法同 expectEventTableBothLangs）。 */
+async function expectCancelEventTableBothLangs(
+  page: Page,
+  jobPath: string,
+  expected: CancelExpectation,
+): Promise<void> {
+  await page.goto(jobPath);
+  await switchLang(page, "en", jobPath);
+  await expectCancelEventTable(page, "en", expected);
+  await switchLang(page, "zh-CN", jobPath);
+  await page.goto(jobPath);
+  await expectCancelEventTable(page, "zh-CN", expected);
+}
+
+let operatorState2824: StorageState;
+let financeState2824: StorageState;
+let cancelJob2824: Job | undefined;
+let autoCancelJob2824: Job | undefined;
+
+test.describe.serial("运营 Job 详情页事件记录：取消（#2824）", () => {
+  test.beforeAll(async ({ browser }) => {
+    test.setTimeout(240_000);
+    const requester = await ensureUser({
+      id: REQUESTER_2824_ID,
+      phone: REQUESTER_2824_PHONE,
+      role: "requester",
+      displayName: "E2E Requester",
+    });
+    await ensureUser({
+      id: WORKER_B_ID,
+      phone: WORKER_B_PHONE,
+      role: "worker",
+      displayName: "E2E Worker B",
+    });
+    await ensureUser({
+      id: WORKER_C_ID,
+      phone: WORKER_C_PHONE,
+      role: "worker",
+      displayName: "E2E Worker C",
+    });
+    await ensureUser({
+      phone: OPERATOR_PHONE,
+      role: "operator",
+      operatorPermission: "general",
+    });
+    await ensureUser({
+      phone: FINANCE_PHONE,
+      role: "operator",
+      operatorPermission: "finance",
+    });
+
+    // 场景 ①：发布（带精确地址坐标）→ Worker B Grab → 带定位 Check-in
+    //（helper 自己把开始挪到 30 分钟后）→ 取消前把窗口挪回覆盖签到
+    // 时刻（开始提前 5 分钟、结束留 1 小时），Call-out Fee 才会入账。
+    cancelJob2824 = await publishE2eJob(
+      requester.id,
+      CANCEL_JOB_TITLE,
+      "general-repair",
+      undefined,
+      undefined,
+      undefined,
+      { addressLat: ADDRESS.lat, addressLng: ADDRESS.lng },
+    );
+    const grabbed = await grab(WORKER_B_ID, cancelJob2824.id);
+    const checkedIn = await checkIn(WORKER_B_ID, grabbed.id, FIX);
+    expect(checkedIn.status).toBe("checkedIn");
+    const rewound = await pool.query(
+      "update jobs set time_window_start = now() - interval '5 minutes', time_window_end = now() + interval '1 hour' where id = $1",
+      [cancelJob2824.id],
+    );
+    expect(rewound.rowCount).toBe(1);
+    const cancelled = await cancelE2eJob(requester.id, cancelJob2824.id);
+    expect(cancelled.status).toBe("cancelled");
+    // 拆分形状先钉住（#2810：Call-out 应付 Worker、余额退 Requester、
+    // Service Fee 不动）：4000 + 8000 = 托管净额 12000。
+    const cancelEntries = (await repo.listLedgerEntries()).filter(
+      (entry) => entry.jobId === cancelJob2824!.id,
+    );
+    expect(cancelEntries.map((entry) => [entry.memo, entry.amount])).toEqual(
+      expect.arrayContaining([
+        ["Call-out Fee", 4_000],
+        ["Refund", 8_000],
+      ]),
+    );
+
+    // 场景 ②：发布 → Worker C Grab → 窗口挪到过去跑 noShowRule 判定 →
+    // 自动取消时限 = min(判定 + 2h, 窗口结束)，结束留 3 小时所以时限是
+    // 判定 + 2h；规则跑在未来（判定后 2 小时 + 5 分钟）触发到点取消。
+    autoCancelJob2824 = await publishE2eJob(
+      requester.id,
+      AUTO_CANCEL_JOB_TITLE,
+      "general-repair",
+    );
+    const grabbedC = await grab(WORKER_C_ID, autoCancelJob2824.id);
+    const movedPast = await pool.query(
+      "update jobs set time_window_start = now() - interval '2 hours', time_window_end = now() + interval '3 hours' where id = $1",
+      [autoCancelJob2824.id],
+    );
+    expect(movedPast.rowCount).toBe(1);
+    await noShowRule({ repo, notifier: new FakeNotifier() })(new Date());
+    const judgedC = await repo.getAssignment(grabbedC.id);
+    expect(judgedC?.status).toBe("withdrawn");
+    expect(judgedC?.noShowAt).toBeInstanceOf(Date);
+    await noShowAutoCancelRule({ repo })(new Date(Date.now() + 125 * 60_000));
+    const autoCancelled = await repo.getJob(autoCancelJob2824.id);
+    expect(autoCancelled?.status).toBe("cancelled");
+    // 全额退款的账本形状先钉住（ADR 0022：SECURED 与 FEE 都退）：
+    // 12000 + 630，正是取消行「全额退款」的金额。
+    const refundEntries = (await repo.listLedgerEntries()).filter(
+      (entry) =>
+        entry.jobId === autoCancelJob2824!.id &&
+        entry.to === `REQUESTER:${requester.id}`,
+    );
+    expect(refundEntries.map((entry) => [entry.memo, entry.amount])).toEqual([
+      ["Refund Secured Amount", 12_000],
+      ["Refund Service Fee", 630],
+    ]);
+
+    operatorState2824 = await loginAndSaveState(
+      browser,
+      OPERATOR_PHONE,
+      "/operator/jobs",
+    );
+    financeState2824 = await loginAndSaveState(
+      browser,
+      FINANCE_PHONE,
+      "/operator/jobs",
+    );
+  });
+
+  test("general Operator：Check-in 后取消的单显示取消方、退款与 Call-out 金额（中英）", async ({
+    browser,
+  }) => {
+    await withContext(
+      browser,
+      { viewport: DESKTOP, storageState: operatorState2824 },
+      async (page) => {
+        await expectCancelEventTableBothLangs(
+          page,
+          `/operator/jobs/${cancelJob2824!.id}`,
+          CHECKED_IN_CANCEL,
+        );
+      },
+    );
+  });
+
+  test("finance Operator：同样看到取消行（ADR 0006：非资金功能不区分档位）", async ({
+    browser,
+  }) => {
+    await withContext(
+      browser,
+      { viewport: DESKTOP, storageState: financeState2824 },
+      async (page) => {
+        await expectCancelEventTableBothLangs(
+          page,
+          `/operator/jobs/${cancelJob2824!.id}`,
+          CHECKED_IN_CANCEL,
+        );
+      },
+    );
+  });
+
+  test("general Operator：No-show 到点自动取消显示「系统自动取消（No-show）」与全额退款（中英）", async ({
+    browser,
+  }) => {
+    await withContext(
+      browser,
+      { viewport: DESKTOP, storageState: operatorState2824 },
+      async (page) => {
+        await expectCancelEventTableBothLangs(
+          page,
+          `/operator/jobs/${autoCancelJob2824!.id}`,
+          AUTO_CANCEL,
+        );
+      },
+    );
+  });
+
+  test("general Operator：Grab 前取消的单只有一行取消，只显示退款金额、没有 Call-out（中英）", async ({
+    browser,
+  }) => {
+    // Grab 前取消（cancelJob 的 open 分支）：SECURED 与 FEE 原路全退
+    //（12000 + 630），没有 Assignment，事件表只有取消一行，详情里没有
+    // Call-out 段。浏览器验收沉淀（#2824 Browser check 第 2 条）。
+    const preGrab = await publishE2eJob(
+      REQUESTER_2824_ID,
+      "E2E operator job pre-grab cancel job",
+    );
+    const cancelled = await cancelE2eJob(REQUESTER_2824_ID, preGrab.id);
+    expect(cancelled.status).toBe("cancelled");
+    await withContext(
+      browser,
+      { viewport: DESKTOP, storageState: operatorState2824 },
+      async (page) => {
+        await expectCancelEventTableBothLangs(
+          page,
+          `/operator/jobs/${preGrab.id}`,
+          PRE_GRAB_CANCEL,
+        );
+        await expect(page.getByText("Call-out", { exact: false })).toHaveCount(0);
+      },
+    );
+  });
+
+  test("两机型中英截图：两张取消单的事件记录存档，页面不横向溢出", async (
+    { browser },
+    testInfo,
+  ) => {
+    test.setTimeout(300_000);
+    const shots = [
+      {
+        target: cancelJob2824!,
+        expected: CHECKED_IN_CANCEL,
+        prefix: "jobcancel-2824",
+      },
+      {
+        target: autoCancelJob2824!,
+        expected: AUTO_CANCEL,
+        prefix: "jobautocancel-2824",
+      },
+    ];
+    for (const { target, expected, prefix } of shots) {
+      for (const device of DEVICES) {
+        for (const lang of LANGS) {
+          await withContext(
+            browser,
+            { viewport: device.viewport, storageState: operatorState2824 },
+            async (page) => {
+              const jobPath = `/operator/jobs/${target.id}`;
+              await page.goto(jobPath);
+              await switchLang(page, lang, jobPath);
+              await expect(page.locator("html")).toHaveAttribute("lang", lang);
+              // 事件记录区块在本轮语言下可见；手机上不显示表格，改成
+              // 一条事件一项的列表（断言口径同主场景组的截图用例）。
+              const section = page
+                .getByRole("heading", {
+                  level: 2,
+                  name: HEADING[lang],
+                  exact: true,
+                })
+                .locator("..");
+              await expect(section).toHaveCount(1);
+              await expect(section.getByRole("table")).toBeHidden();
+              const items = section.getByRole("listitem");
+              const labels = expected.labels[lang];
+              await expect(items).toHaveCount(labels.length);
+              for (let index = 0; index < labels.length; index += 1) {
+                await expect(items.nth(index)).toContainText(
+                  labels[index]!,
+                );
+                const detail = expected.details[lang][index]!;
+                if (detail !== "—") {
+                  await expect(
+                    items.nth(index).locator("dd").last(),
+                  ).toHaveText(detail);
+                }
+              }
+              // 取消行的事件名、取消方与金额在手机列表里不用横滑就
+              // 看得到——这是本票的核心验收点。
+              const cancelIndex = labels.length - 1;
+              await expect(items.nth(cancelIndex)).toContainText(
+                expected.persons[lang][cancelIndex]!,
+              );
+              await items.first().scrollIntoViewIfNeeded();
+              await expect(items.first()).toBeInViewport();
+              // 页面本体与事件区块都不横向溢出（口径同主场景组）。
+              const overflow = await page.evaluate(() => {
+                const main = document.querySelector("main");
+                const list = [...document.querySelectorAll("ul")].find(
+                  (ul) => ul.className.includes("md:hidden"),
+                );
+                return {
+                  doc:
+                    document.documentElement.scrollWidth > window.innerWidth,
+                  main:
+                    main !== null && main.scrollWidth > main.clientWidth,
+                  list:
+                    list === undefined ||
+                    list.scrollWidth > list.clientWidth,
+                };
+              });
+              expect(overflow.list, `${device.key} ${lang}: 事件列表溢出`).toBe(
+                false,
+              );
+              expect(overflow.doc, `${device.key} ${lang}: 页面横向溢出`).toBe(
+                false,
+              );
+              expect(
+                overflow.main,
+                `${device.key} ${lang}: main 横向溢出`,
+              ).toBe(false);
+              const file = testInfo.outputPath(
+                `${prefix}-${device.key}-${lang}-operator-job.png`,
+              );
+              await page.screenshot({ path: file });
+              const size = await pngSize(file);
+              expect(size.width, file).toBe(device.viewport.width);
+              expect(size.height, file).toBe(device.viewport.height);
+              await testInfo.attach(
+                `${prefix}-${device.key}-${lang}-operator-job`,
+                { path: file, contentType: "image/png" },
+              );
+            },
+          );
+        }
       }
     }
   });

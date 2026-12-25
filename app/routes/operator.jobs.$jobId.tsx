@@ -88,7 +88,43 @@ function locationDetailText(
   }
 }
 
-/** 一行事件的详情列：自动 Grab 标注、放弃分档、定位距离档。 */
+/**
+ * 取消事件的详情列（#2824）：「退款 NZ$x」，有 Call-out 时接
+ * 「· Call-out NZ$y」，全额退款时再接「· 全额退款」；免责退出以
+ * 「Worker 退出」（zh：工人退出——术语表定译，zh 文案不含英文
+ * Worker）开头。取消分录缺失（at 未知）时整格显示
+ * 「已取消（时间未记录）」。{amount} 由 split/join 填——t() 没有插值。
+ */
+function cancelDetailText(
+  lang: Lang,
+  event: Extract<OperatorJobEvent, { kind: "cancel" }>,
+): string {
+  if (event.at === null) {
+    return t(lang, "operator.jobDetail.events.cancel.timeUnknown");
+  }
+  const parts: string[] = [];
+  if (event.by === "worker") {
+    parts.push(t(lang, "operator.jobDetail.events.cancel.byWorker"));
+  }
+  parts.push(
+    t(lang, "operator.jobDetail.events.cancel.refund")
+      .split("{amount}")
+      .join(formatNzd(event.refundCents, lang)),
+  );
+  if (event.callOutCents > 0) {
+    parts.push(
+      t(lang, "operator.jobDetail.events.cancel.callOut")
+        .split("{amount}")
+        .join(formatNzd(event.callOutCents, lang)),
+    );
+  }
+  if (event.fullRefund) {
+    parts.push(t(lang, "operator.jobDetail.events.cancel.fullRefund"));
+  }
+  return parts.join(" · ");
+}
+
+/** 一行事件的详情列：自动 Grab 标注、放弃分档、定位距离档、取消的资金结果。 */
 function eventDetailText(lang: Lang, event: OperatorJobEvent): string | null {
   switch (event.kind) {
     case "grab":
@@ -103,6 +139,8 @@ function eventDetailText(lang: Lang, event: OperatorJobEvent): string | null {
         lang,
         `operator.jobDetail.events.abandon.${event.abandonSeverity}`,
       );
+    case "cancel":
+      return cancelDetailText(lang, event);
     default:
       return null;
   }
@@ -151,12 +189,42 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       .filter((id): id is string => id !== undefined),
     lang,
   );
-  const events: EventRow[] = detail.events.map((event) => ({
-    label: t(lang, `operator.jobDetail.events.event.${event.kind}`),
-    time: formatDateTime(event.at, lang),
-    person: "workerId" in event ? workerName(event.workerId) : null,
-    detail: eventDetailText(lang, event),
-  }));
+  const placedByName = userDisplayName(
+    lang,
+    detail.placedBy.userId,
+    detail.placedBy.displayName,
+  );
+  const organizationName = detail.placedBy.organizationName ?? null;
+  const events: EventRow[] = detail.events.map((event) => {
+    const label = t(lang, `operator.jobDetail.events.event.${event.kind}`);
+    const detailText = eventDetailText(lang, event);
+    if (event.kind === "cancel") {
+      // 取消事件（#2824）的相关人：到点自动取消显示「系统自动取消
+      // （No-show）」；免责退出显示该 Assignment 的 Worker；其余显示
+      // 下单人——Organization 名下的单显示 Organization 名（口径同
+      // 上方「下单人」区块）。取消分录缺失时没有时刻可显示。
+      let person = placedByName;
+      if (event.by === "system") {
+        person = t(lang, "operator.jobDetail.events.cancel.bySystem");
+      } else if (event.by === "worker") {
+        person = workerName(event.workerId);
+      } else if (organizationName !== null) {
+        person = organizationName;
+      }
+      return {
+        label,
+        time: event.at === null ? "—" : formatDateTime(event.at, lang),
+        person,
+        detail: detailText,
+      };
+    }
+    return {
+      label,
+      time: formatDateTime(event.at, lang),
+      person: "workerId" in event ? workerName(event.workerId) : null,
+      detail: detailText,
+    };
+  });
   return {
     lang,
     jobId: params.jobId,
@@ -170,13 +238,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     timeWindow: formatTimeWindow(detail.timeWindow, lang),
     price: formatNzd(detail.price, lang),
     status: detail.status,
-    placedByName: userDisplayName(
-      lang,
-      detail.placedBy.userId,
-      detail.placedBy.displayName,
-    ),
+    placedByName,
     placedByPhone: detail.placedBy.phone,
-    organizationName: detail.placedBy.organizationName ?? null,
+    organizationName,
     // 没有当前 Worker 时为 null：组件整块不渲染 Worker 区块。
     worker,
     // No-show 区块（#2735）：没有被判 No-show 的接单时为 null，整块不
