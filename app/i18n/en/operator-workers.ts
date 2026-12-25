@@ -108,6 +108,16 @@ export default {
   "operator.workers.detail.bank.accountNumber": "Account number",
   "operator.workers.detail.bank.updatedAt": "Last updated",
   "operator.workers.detail.bank.empty": "No bank account on file",
+  // Credential section (#2827, UAT R4 Q2): read-only list of all the
+  // worker's credentials — type, state and expiry. State labels reuse the
+  // worker's own keys (worker.credentials.state.*) so the two pages always
+  // match (decided on this issue). Photos and licence numbers stay on
+  // /operator/credentials.
+  "operator.workers.detail.credentials.title": "Credentials",
+  "operator.workers.detail.credentials.column.type": "Credential",
+  "operator.workers.detail.credentials.column.state": "Status",
+  "operator.workers.detail.credentials.column.expiresOn": "Expires on",
+  "operator.workers.detail.credentials.empty": "No credentials submitted yet.",
   // Reliability section (#2820, UAT R4 G2-a): read-only, same read-path as
   // the worker's own page (/worker/me, worker.me.reliability.*) — terms are
   // kept identical. The overturned No-show row is new on this page: the

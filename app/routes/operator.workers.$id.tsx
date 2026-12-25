@@ -26,6 +26,11 @@
 // 是只读的「银行账户」区块（#2825，UAT R4 Q2）：户名、掩码账号与最后
 // 更新时间（loader 已按语言拼好），或「未填写银行账户」；只有掩码，
 // 完整账号不在本页出现（ADR 0015），general 与 finance 两档都显示。
+// 银行账户之后是只读的「资质」区块（#2827，UAT R4 Q2 2/2）：该 Worker
+// 全部 Credential 的类型名、状态与到期日，状态与到期日的口径和 Worker
+// 自己的页面同源（credentialState / credentialExpiresOn，credential-display
+// 共用）；白名单映射，证书照片 ref 与执照号不下发，审核仍在
+// /operator/credentials。
 // 身份核验区块在工作权利两行下带证明文件（#2825）：与证件照同一套
 // /photos/:ref 访问控制（只有 Operator 能打开），已按保留期删除显示
 // 「已删除」，没上传或 ref 形状不合格整行不渲染。「调查中，暂停删除」标记由本页 action 接上（#2650，15c/15）：
@@ -38,6 +43,8 @@ import type { Route } from "./+types/operator.workers.$id";
 
 import { commandsFor } from "../auth/commands";
 import { requireOperator } from "../auth/session.server";
+import { credentialState } from "../core/credential";
+import type { CredentialType, WorkerCredential } from "../core/ports";
 import { isPlausibleId } from "../core/ids";
 import {
   identityStatusFromLatest,
@@ -50,6 +57,11 @@ import {
   getServerMarketplace,
 } from "../core/marketplace.server";
 import type { WorkerBanEvent } from "../core/worker-ban-state";
+// Credential 区块（#2827）的展示口径与 Worker 自己的页面同源。
+import {
+  credentialExpiresOn,
+  credentialTypeName,
+} from "../credentials/credential-display";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
@@ -69,6 +81,10 @@ import {
   WorkerBankAccountSection,
   type WorkerBankAccountView,
 } from "../operator/worker-bank-account-section";
+import {
+  WorkerCredentialsSection,
+  type WorkerCredentialRowView,
+} from "../operator/worker-credentials-section";
 import {
   WorkerReliabilitySection,
   type WorkerReliabilityFactorRow,
@@ -139,6 +155,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     undeletedIdPhotos,
     undeletedWorkRightsProofs,
     bankAccount,
+    credentials,
+    credentialTypes,
   ] = await Promise.all([
     identityStore.latestFor(params.id),
     identityStore.latestVerifiedFor(params.id),
@@ -147,6 +165,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     identityStore.undeletedIdPhotosFor(params.id),
     identityStore.undeletedWorkRightsProofsFor(params.id),
     getServerRepository().getWorkerBankAccount(params.id),
+    // Credential 区块（#2827）：记录与类型各一次，次数不随条数增长；
+    // 类型含停用的（停用类型的历史记录也要显示名称）。
+    getServerRepository().listWorkerCredentials(params.id),
+    getServerRepository().listCredentialTypes(),
   ]);
   const today = localDayKey(new Date());
   const summary = identityStatusFromLatest(
@@ -222,8 +244,39 @@ export async function loader({ request, params }: Route.LoaderArgs) {
             accountNumberMasked: bankAccount.accountNumberMasked,
             updatedAtLabel: formatDateTime(bankAccount.updatedAt, lang),
           },
+    // Credential 区块（#2827）：白名单映射（见 credentialRowsOf），
+    // photoRef / licenceNumber 不进下发数据。
+    credentials: credentialRowsOf(lang, credentials, credentialTypes),
     reliability: reliabilityViewOf(lang, reliabilityDetail),
   };
+}
+
+/**
+ * Credential 区块的行（#2827）：白名单映射，只带 id、类型名、状态与
+ * 到期日——photoRef、licenceNumber、rejectReason、reviewedBy 都不下发
+ * （证书照片与执照号只在 /operator/credentials）。状态与到期日口径和
+ * Worker 自己的页面同源（credentialState / credentialExpiresOn）；类型
+ * 停用了也按 names 显示（listCredentialTypes 返回全部类型，回落见
+ * credentialTypeName）。
+ */
+function credentialRowsOf(
+  lang: Lang,
+  credentials: WorkerCredential[],
+  types: CredentialType[],
+): WorkerCredentialRowView[] {
+  const now = new Date();
+  const namesOf = (typeId: string) =>
+    types.find((type) => type.id === typeId)?.names;
+  return credentials.map((credential) => ({
+    id: credential.id,
+    typeName: credentialTypeName(
+      namesOf(credential.typeId),
+      lang,
+      credential.typeId,
+    ),
+    state: credentialState(credential, now),
+    expiresOn: credentialExpiresOn(credential.expiresAt),
+  }));
 }
 
 /**
@@ -463,8 +516,16 @@ export function meta({ loaderData }: Route.MetaArgs) {
 }
 
 export default function OperatorWorkerBanHistoryPage() {
-  const { lang, workerName, avatarSrc, rows, identity, bankAccount, reliability } =
-    useLoaderData<typeof loader>();
+  const {
+    lang,
+    workerName,
+    avatarSrc,
+    rows,
+    identity,
+    bankAccount,
+    credentials,
+    reliability,
+  } = useLoaderData<typeof loader>();
   // 标记表单的字段错误（action 400 时下发）；过了序列化，先确认形状再取。
   const reasonError = holdReasonErrorOf(useActionData<typeof action>());
   // seq 是全平台共用序号，不下发；行 key 在组件里按位置生成。
@@ -532,6 +593,8 @@ export default function OperatorWorkerBanHistoryPage() {
       <WorkerIdentitySection lang={lang} identity={identity} reasonError={reasonError} />
       {/* 银行账户区块（#2825，UAT R4 Q2）：只读，紧跟身份核验、在 Reliability 前面（prep decided 第 2 条）；只有掩码（ADR 0015）。 */}
       <WorkerBankAccountSection lang={lang} bankAccount={bankAccount} />
+      {/* Credential 区块（#2827，UAT R4 Q2 2/2）：只读，紧跟银行账户、在 Reliability 前面；类型名、状态、到期日，不含照片与执照号。 */}
+      <WorkerCredentialsSection lang={lang} credentials={credentials} />
       {/* Reliability 区块（#2820，UAT R4 G2-a）：只读，分数 / 门槛 / 状态与按时间倒序的扣分明细，口径同 /worker/me。 */}
       <WorkerReliabilitySection lang={lang} reliability={reliability} />
       {/* Ban 历史区块（#2699 降为区块标题）：写法照身份核验区块。 */}

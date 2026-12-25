@@ -23,13 +23,19 @@ import {
 import type { Route } from "./+types/worker.credentials";
 
 import { requireRole } from "../auth/session.server";
+// 类型名回落、到期日口径与状态色调与 Operator 的 Worker 详情页共用
+//（#2827，UAT R4 Q2 2/2：两页一致是验收标准）。
+import {
+  credentialExpiresOn,
+  credentialTypeName,
+  STATE_TONE,
+} from "../credentials/credential-display";
 import {
   applyForCredential,
   credentialState,
   isCredentialApplyRejectedError,
   type WorkerCredentialState,
 } from "../core/credential";
-import type { CredentialType } from "../core/ports";
 import { getServerRepository } from "../db/repository.server";
 import {
   parseCredentialForm,
@@ -37,8 +43,8 @@ import {
 } from "../worker/credential-form";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
-import { t, type Lang } from "../i18n";
-import { formatDayKey, localDayKey } from "../i18n/datetime";
+import { t } from "../i18n";
+import { formatDayKey } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { fillTemplate } from "../i18n/template";
 import { getServerPhotoStore } from "../photos/photo-store.server";
@@ -65,29 +71,6 @@ type CredentialRow = {
   rejectReason: string | null;
 };
 
-/**
- * Credential 类型的显示名称（本票 decided 决定）：names[lang] →
- * names["zh-CN"] → names.en → typeId。不用 categoryDisplayName——它先查
- * `category.name.<id>`，electrician 一类 id 可能命中 Category 预置文案。
- * names 类型上两键必填，空串兜底按缺名称处理。
- */
-function credentialTypeName(
-  names: CredentialType["names"] | undefined,
-  lang: Lang,
-  typeId: string,
-): string {
-  const nonEmpty = (value: unknown): string | undefined =>
-    typeof value === "string" && value !== "" ? value : undefined;
-  // names 只有 en 与 zh-CN 两键，按界面语言取对应键。
-  const preferred = lang === "en" ? names?.en : names?.["zh-CN"];
-  return (
-    nonEmpty(preferred) ??
-    nonEmpty(names?.["zh-CN"]) ??
-    nonEmpty(names?.en) ??
-    typeId
-  );
-}
-
 export async function loader({ request }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
   const user = await requireRole(request, "worker");
@@ -107,12 +90,7 @@ export async function loader({ request }: Route.LoaderArgs) {
       id: credential.id,
       typeName: credentialTypeName(namesOf(credential.typeId), lang, credential.typeId),
       state,
-      expiresOn:
-        credential.expiresAt === undefined
-          ? null
-          : // expiresAt 是「最后有效日的次日 NZ 00:00」（#497 parseExpiryDate），
-            // 显示 Operator 填的那一天要往前退 1 毫秒再取日期，否则晚一天。
-            localDayKey(new Date(credential.expiresAt.getTime() - 1)),
+      expiresOn: credentialExpiresOn(credential.expiresAt),
       licenceNumber: credential.licenceNumber,
       // 驳回理由只在当前状态是 rejected 时下发（已通过后重新申请被驳回时，
       // 旧的通过仍有效；写法同 worker.identity.tsx）。
@@ -188,15 +166,6 @@ export function meta({ loaderData }: Route.MetaArgs) {
     { title: t(loaderData?.lang ?? "en", "worker.credentials.metaTitle") },
   ];
 }
-
-/** 状态的展示色调（语义 token）：颜色只是辅助，文字本身已可区分。 */
-const STATE_TONE: Record<WorkerCredentialState, string> = {
-  pending: "bg-info-soft text-info",
-  valid: "bg-success-soft text-success",
-  expiringSoon: "bg-warning-soft text-warning",
-  expired: "bg-destructive-soft text-destructive",
-  rejected: "bg-destructive-soft text-destructive",
-};
 
 export default function WorkerCredentialsPage() {
   const { lang, rows, types } = useLoaderData<typeof loader>();
