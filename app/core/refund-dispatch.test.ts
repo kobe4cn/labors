@@ -1120,6 +1120,64 @@ describe("refundDispatchRule 封顶到 PaymentIntent 可退余额（决定 1B，
     );
   });
 
+  it("付款记录带支付手续费（paymentFee > 0）：可退上限按三项合计（price + fee + paymentFee），分录等于三项合计时全额退、无差额记录（#2958）", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    // 直接造「付款记录带支付手续费」的已付款单（收费接入前发布走不到，
+    // 核对口径用 paymentFee > 0 的记录造）：三项合计 10_000 + 500 + 370
+    const job = await repo.saveJobAwaitingPayment(
+      {
+        requesterId: "r1",
+        title: "Move a fridge",
+        description: { text: "Fridge move", lang: "en" },
+        price: 10_000,
+        timeWindow: {
+          start: START,
+          end: new Date("2026-12-09T12:00:00.000Z"),
+        },
+        status: "pendingPayment" as const,
+        publishedAt: NOW,
+      },
+      { price: 10_000, fee: 500, paymentFee: 370 },
+    );
+    const intent = await payments.createPaymentIntent({
+      jobId: job.id,
+      amount: 10_870,
+    });
+    await repo.setJobPaymentIntent(job.id, intent.id);
+    await payments.succeed(intent.id);
+    await marketplace.confirmJobPayment(job.id, intent.id);
+    // 退款分录恰好等于三项合计：可退上限包含支付手续费才能全额退出
+    const entry = await appendRefundEntry(repo, job.id, "r1", 10_870);
+    const shortfallRecord = vi.spyOn(repo, "recordGatewayRefundShortfall");
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect(payments.refunds).toEqual([
+      {
+        paymentIntentId: intent.id,
+        amount: 10_870,
+        idempotencyKey: entry.id,
+        ledgerEntryId: entry.id,
+        reference: expect.any(String),
+      },
+    ]);
+    expect(await repo.listGatewayRefunds()).toEqual([
+      {
+        ledgerEntryId: entry.id,
+        jobId: job.id,
+        paymentIntentId: intent.id,
+        amount: 10_870,
+        reference: payments.refunds[0]?.reference,
+        createdAt: expect.any(Date),
+      },
+    ]);
+    // 上限够：不写差额记录、不告警
+    expect(shortfallRecord).not.toHaveBeenCalled();
+    expect(error).not.toHaveBeenCalled();
+  });
+
   // #2129 / #1996 人的决定：refund.failed 回扣、不自动重新派发
   it("已登记的平台退款收到 failed 事件：下一轮不给这条分录重发，同一 PaymentIntent 后面的分录的可退余额把失败的那笔加回来（#2129）", async () => {
     const { clock, repo, payments, marketplace } = await setup();

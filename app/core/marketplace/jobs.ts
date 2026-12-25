@@ -2,6 +2,7 @@
 
 import { callOutSettlementEntries, postGrabCancelSplit } from "../call-out-settlement";
 import { serviceFeeFor, snapshotOf } from "../category";
+import { paymentTotal } from "../payment-fee";
 import { validCredentialTypeIdsFor } from "../credential";
 import { effectiveFeeRates } from "../fee-rates";
 import { normalizeDeliveryFields, type DeliveryFields } from "../delivery-job";
@@ -181,7 +182,7 @@ export type PaymentFailureReason = (typeof PAYMENT_FAILURE_REASONS)[number];
  * 对时省略；金额、币种缺了就按不符处理，customer 见下。
  */
 export interface ChargedAmount {
-  /** 事件里的金额，最小货币单位（新西兰分），与付款记录的 price + fee 同单位。 */
+  /** 事件里的金额，最小货币单位（新西兰分），与付款记录的 price + fee + paymentFee（三项合计）同单位。 */
   amount?: number;
   /** 事件里的币种码；本平台只收新西兰元，只认小写 nzd。 */
   currency?: string;
@@ -696,7 +697,8 @@ export interface JobCommands {
    * 只在「传了 intent、付款记录存在、记录还没有 intent」时用——上面
    * 的核对只在这一种情况上放宽（离线扣款时 intent id 存库失败，Job
    * 留在 pendingPayment，#1125）。Job 在 pendingPayment、金额等于付款
-   * 记录的 price + fee、币种是 nzd、事件里的 Stripe Customer 与付款
+   * 记录的三项合计（price + fee + paymentFee，#2958）、币种是 nzd、
+   * 事件里的 Stripe Customer 与付款
    * 记录上的一致（#1400：严格相等，两边都不带也算一致）时先补写
    * intent id，再按上面的流程推进；任一不符（含没带金额或币种）时不
    * 推进，只记一行 payment-fallback-mismatch（写 jobId、intentId、
@@ -706,7 +708,8 @@ export interface JobCommands {
    * 失败后到账（#1126，#523 决定 1 (c) 与决定 5）：离线扣款时网关抛错
    * （如超时），Job 记成 paymentFailed、原因 gateway_error，付款记录
    * 没有 intent；钱实际扣成了、succeeded 事件后到。这时不恢复 Job，
-   * 自动全额退款：金额等于付款记录的 price + fee、币种是 nzd、记录的
+   * 自动全额退款：金额等于付款记录的三项合计（price + fee + paymentFee，
+   * #2958）、币种是 nzd、记录的
    * intent 为空（这时事件的 Stripe Customer 还要与付款记录上的一致，
    * #1400）或与事件一致时，先补写 intent id，再调网关 refund（幂等
    * 键 pf-refund:<jobId>），记一行 payment-failed-refunded，不记账、不
@@ -751,7 +754,8 @@ export interface JobCommands {
    * checkedIn、Variation 已被拒或已不是待回应、Top-up 不是最新一条
    * Variation 的、已过 2 小时；或生效的条件更新被并发抢走（返回
    * undefined 且这笔没被别的投递生效）时，把这笔 PaymentIntent 全额
-   * 退回（金额取记录上的 amount + fee，幂等键 topup-refund:<topUpId>，
+   * 退回（金额取记录上的三项合计 amount + fee + paymentFee，幂等键
+   * topup-refund:<topUpId>，
    * 无分录），网关退款成功（或答「已全额退款」）后把 Top-up 转
    * refunded；Job 价格、Assignment 的 Variation 状态与账本不动，不发
    * 批准通知。已 applied 的重投幂等返回、已 refunded 的不再退第二次。
@@ -790,8 +794,8 @@ export interface JobCommands {
    *
    * charged（#1126）：webhook 事件带回的金额、币种与 Stripe Customer
    * （#1400），用法与口径同 confirmJobPayment——付款记录还没有 intent
-   * 时，Job 在 pendingPayment、金额等于付款记录的 price + fee、币种是
-   * nzd、事件的 Stripe Customer 与付款记录上的一致才补写 intent 并推进，
+   * 时，Job 在 pendingPayment、金额等于付款记录的三项合计（price + fee +
+   * paymentFee，#2958）、币种是 nzd、事件的 Stripe Customer 与付款记录上的一致才补写 intent 并推进，
    * 任一不符只记一行 payment-fallback-mismatch（写 jobId、intentId、callback）、不推进。
    * 没有传 intent 时不用。webhook 调用时 reason 传 undefined（事件的
    * 失败原因不入库，原因码留给调度重放写）。
@@ -998,7 +1002,8 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
    * 与事件的一致才推进。记录还没有 intent 时按事件带回的金额币种
    * 兜底关联（#1126，#523 决定 1 (c)）：离线扣款时 intent id 存库
    * 失败、Job 留在 pendingPayment，webhook 只能靠 metadata.jobId 找到
-   * 本单，所以再核对 Job 状态、金额（付款记录的 price + fee）、币
+   * 本单，所以再核对 Job 状态、金额（付款记录的三项合计 price + fee +
+   * paymentFee，#2958）、币
    * 种和 Stripe Customer（#1400），都对上才补写 intent——核对放宽的
    * 只有「记录没有 intent」这一种情况，金额不符时不能只凭
    * metadata.jobId 就确认收款。
@@ -1035,7 +1040,7 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
     const job = await repo.getJob(jobId);
     if (
       job?.status !== "pendingPayment" ||
-      charged?.amount !== payment.price + payment.fee ||
+      charged?.amount !== paymentTotal(payment) ||
       charged?.currency !== "nzd" ||
       !fallbackCustomerMatches(payment, charged)
     ) {
@@ -1106,7 +1111,7 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
     try {
       const { reference } = await payments.refund({
         paymentIntentId,
-        amount: payment.price + payment.fee,
+        amount: paymentTotal(payment),
         idempotencyKey: `pf-refund:${jobId}`,
         // 这笔钱从没入账、没有分录：显式传 null，网关侧不写 metadata，
         // 对账靠幂等键（#1474）
@@ -1132,7 +1137,8 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
 
   /**
    * Top-up 到账但已不能生效时的全额退回（#2066，ADR 0018「到账时已
-   * 不能生效就自动退回」）：金额取 Top-up 记录上的 amount + fee（就是
+   * 不能生效就自动退回」）：金额取 Top-up 记录上的 amount + fee +
+   * paymentFee（就是
    * 建这笔 PaymentIntent 时的金额），幂等键按 Top-up 固定，无分录——
    * 这笔钱从没入账（void 到账的补付没记过账，不写冲正，#2038），网关
    * 侧不写 metadata，对账靠幂等键。只在网关退款成功（或网关明确答
@@ -1167,7 +1173,7 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
     try {
       ({ reference } = await payments.refund({
         paymentIntentId,
-        amount: assertCents(topUp.amount + topUp.fee),
+        amount: assertCents(topUp.amount + topUp.fee + topUp.paymentFee),
         idempotencyKey: `topup-refund:${topUp.id}`,
         ledgerEntryId: null,
       }));
@@ -2162,7 +2168,7 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         // 乱序恢复，把已扣款的 Job 转回 open 并记账。
         (stored.paymentIntentId !== undefined ||
           fallbackCustomerMatches(stored, charged)) &&
-        charged?.amount === stored.price + stored.fee &&
+        charged?.amount === paymentTotal(stored) &&
         charged.currency === "nzd"
       ) {
         await refundFailedJobPayment(jobId, stored, paymentIntentId);

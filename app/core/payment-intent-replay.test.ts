@@ -61,6 +61,7 @@ async function stuckPendingJob(
     requesterId?: string;
     price?: number;
     fee?: number;
+    paymentFee?: number;
     customer?: SavedPaymentMethod;
     start?: Date;
   },
@@ -84,6 +85,9 @@ async function stuckPendingJob(
     {
       price,
       fee,
+      ...(options?.paymentFee === undefined
+        ? {}
+        : { paymentFee: options.paymentFee }),
       ...(options?.customer === undefined ? {} : { customer: options.customer }),
     },
   );
@@ -139,6 +143,40 @@ describe("paymentIntentReplayRule（advanceToNow 注入 dueRules）", () => {
     expect((await marketplace.getJob(job.id))?.status).toBe("pendingPayment");
     expect(await repo.listLedgerEntries()).toEqual([]);
     expect(notifier.items).toEqual([]);
+    expect(opsAlertLines(alert)).toEqual([]);
+  });
+
+  it("23 小时内的 pending 无 intent 记录、paymentFee > 0：按三项合计（price + fee + paymentFee）重放并补存同一个 id（#2958）", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    // 付款记录三项合计 = 10_000 + 530 + 370 = 10_900；发布时网关已按
+    // 同一口径建好意图、但 setJobPaymentIntent 失败（收费接入后的形状）
+    const job = await stuckPendingJob(repo, {
+      customer: SAVED_CUSTOMER,
+      paymentFee: 370,
+    });
+    const original = await payments.createPaymentIntent({
+      jobId: job.id,
+      amount: 10_900,
+      customer: SAVED_CUSTOMER,
+    });
+    const createSpy = vi.spyOn(payments, "createPaymentIntent");
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    clock.set(new Date(NOW.getTime() + 23 * HOUR_MS));
+    await marketplace.advanceToNow();
+
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    // 幂等参数逐字段等于发布时存下的付款记录：金额是三项合计
+    expect(createSpy).toHaveBeenCalledWith({
+      jobId: job.id,
+      amount: 10_900,
+      customer: SAVED_CUSTOMER,
+    });
+    expect(await repo.getJobPayment(job.id)).toMatchObject({
+      paymentIntentId: original.id,
+      status: "pending",
+    });
+    expect((await marketplace.getJob(job.id))?.status).toBe("pendingPayment");
     expect(opsAlertLines(alert)).toEqual([]);
   });
 

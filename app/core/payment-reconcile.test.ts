@@ -89,6 +89,8 @@ function opsAlertLines(spy: { mock: { calls: unknown[][] } }): string[] {
 function noIntentJob(
   status: "no-record" | "record-without-intent",
   start: Date = EARLY_START,
+  // 支付手续费（#2958）：收费接入前的核对口径用 paymentFee > 0 的记录造。
+  paymentFee?: number,
 ) {
   return async (repo: Repo) => {
     const job = {
@@ -105,7 +107,11 @@ function noIntentJob(
     };
     return status === "no-record"
       ? repo.saveJob(job)
-      : repo.saveJobAwaitingPayment(job, { price: 10_000, fee: 530 });
+      : repo.saveJobAwaitingPayment(job, {
+          price: 10_000,
+          fee: 530,
+          ...(paymentFee === undefined ? {} : { paymentFee }),
+        });
   };
 }
 
@@ -402,6 +408,59 @@ describe("paymentReconcileRule（advanceToNow 注入 dueRules）", () => {
     const intent = await payments.createPaymentIntent({
       jobId: job.id,
       amount: 10_000,
+    });
+    await payments.succeed(intent.id);
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    clock.set(PUBLISH_PLUS_24H);
+    await marketplace.advanceToNow();
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("pendingPayment");
+    expect((await repo.getJobPayment(job.id))?.paymentIntentId).toBeUndefined();
+    expect(await repo.listLedgerEntries()).toEqual([]);
+    expect(opsAlertLines(alert)).toEqual([
+      `[ops-alert] payment-reconcile-amount-mismatch jobId=${job.id}`,
+    ]);
+  });
+
+  it("付款记录带支付手续费（paymentFee > 0）、按 Job 找回的意图金额等于三项合计：补记 intent、转 open、按付款记录记两笔账（#2958）", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    // 付款记录三项合计 = 10_000 + 530 + 370 = 10_900；网关意图按同一
+    // 口径建（收费接入后发布即如此，#2959）
+    const job = await noIntentJob("record-without-intent", LATE_START, 370)(
+      repo,
+    );
+    const intent = await payments.createPaymentIntent({
+      jobId: job.id,
+      amount: 10_900,
+    });
+    await payments.succeed(intent.id);
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    clock.set(PUBLISH_PLUS_24H);
+    await marketplace.advanceToNow();
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    expect((await repo.getJobPayment(job.id))?.paymentIntentId).toBe(intent.id);
+    // 记账仍只按付款记录的 price / fee 两笔：支付手续费的科目随 #2959
+    expect(
+      (await repo.listLedgerEntries()).map((e) => [e.to, e.amount]),
+    ).toEqual([
+      [`SECURED:${job.id}`, 10_000],
+      ["FEE", 530],
+    ]);
+    expect(opsAlertLines(alert)).toEqual([]);
+  });
+
+  it("付款记录带支付手续费（paymentFee > 0）、按 Job 找回的意图金额只等于 price + fee：不补记、不推进，记一行 payment-reconcile-amount-mismatch（#2958）", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    // 付款记录三项合计 10_900，网关上这笔只扣了 price + fee = 10_530
+    const job = await noIntentJob("record-without-intent", LATE_START, 370)(
+      repo,
+    );
+    const intent = await payments.createPaymentIntent({
+      jobId: job.id,
+      amount: 10_530,
     });
     await payments.succeed(intent.id);
     const alert = vi.spyOn(console, "error").mockImplementation(() => {});
