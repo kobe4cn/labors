@@ -18,6 +18,7 @@ import Stripe from "stripe";
 import type { Route } from "./+types/payments.stripe.webhook";
 import { FakeClock, FakeNotifier, FakePaymentGateway, FakeSmsSender, InMemoryPhotoStore, InMemoryRepository } from "../core/fakes";
 import { PRESET_CATEGORIES, serviceFeeFor } from "../core/category";
+import { DEFAULT_FEE_RATES } from "../core/fee-rates";
 import { createMarketplace, type Marketplace } from "../core/marketplace";
 import type { Job, NewJob, Organization, SavedPaymentMethod } from "../core/ports";
 import { RefundAlreadyCompletedError } from "../core/ports";
@@ -230,8 +231,8 @@ async function serverMarketplace(): Promise<Marketplace> {
  * marketplace.test.ts 的 orgWithMembers）：creator、admin2 是管理员，m1
  * 是经办的普通 Member。给组织绑一个 NZ BECS Direct Debit 付款方式
  * （Customer → SetupIntent → 完成授权），再保存预置 Category 供
- * publishJob 用。serviceFee 是 10_000 按 general-repair 费率算出的
- * Service Fee，供账本断言。
+ * publishJob 用。serviceFee 是 10_000 按生效全局费率（general-repair
+ * 预置跟随全局（#2884），5% + $0）算出的 Service Fee，供账本断言。
  */
 async function seedOrgWithBecsPaymentMethod(): Promise<{
   org: Organization;
@@ -287,7 +288,7 @@ async function seedOrgWithBecsPaymentMethod(): Promise<{
   return {
     org,
     customer: { customerId, paymentMethodId },
-    serviceFee: serviceFeeFor(10_000, generalRepair.serviceFeeRate),
+    serviceFee: serviceFeeFor(10_000, DEFAULT_FEE_RATES.serviceFee),
   };
 }
 

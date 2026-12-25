@@ -221,7 +221,7 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       );
 
       // 合计与分录按方向的加总一致（页面数字对库重算），并且是已知值：
-      // 统一价 NZ$120 的单——托管 12000、服务费 630（requester 另付）、
+      // 统一价 NZ$120 的单——托管 12000、服务费 600（requester 另付）、
       // 验收应付 12000。
       const totalsCard = page
         .locator("main div.rounded-card")
@@ -237,7 +237,7 @@ test.describe.serial("工单资金流水页（#2822）", () => {
         collected: 12_000,
         refunded: 0,
         paidToWorker: 12_000,
-        serviceFee: 630,
+        serviceFee: 600,
       });
 
       // 没登记银行账户的 Worker：验收行还没进批次 → 待打款。
@@ -268,7 +268,7 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       await expect(cancelledTotalsCard).toContainText(
         nzd(cancelledTotals.refunded),
       );
-      expect(cancelledTotals.refunded).toBe(12_000 + 630);
+      expect(cancelledTotals.refunded).toBe(12_000 + 600);
 
       // 测试进程推进一次退款派发（refund-flow 的约定），重新进来：
       // 同两行变成 Refunded（网关退款记录已落库）。

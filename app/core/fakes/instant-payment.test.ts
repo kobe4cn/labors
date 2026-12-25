@@ -79,7 +79,7 @@ describe("withInstantPayment：发布后立即确认支付（#693）", () => {
     );
     expect(entries.map((entry) => [entry.to, entry.amount])).toEqual([
       [`SECURED:${job.id}`, 10_000],
-      ["FEE", 530],
+      ["FEE", 500],
     ]);
   });
 
@@ -89,7 +89,7 @@ describe("withInstantPayment：发布后立即确认支付（#693）", () => {
     // 记录，等 webhook（这里是包装里的 confirmJobPayment）结算。
     // 桩被调用的次数：证明包装在调用时才取 inner.publishJob（包装时就
     // 解构的话会调到原来的真实 publishJob，计数为 0）。fee 用 777 与真实
-    // 费率算出的 530 区分开（#838 验收）。
+    // 费率算出的 500 区分开（#838 验收）。
     let stubCalls = 0;
     inner.publishJob = async (input) => {
       stubCalls += 1;

@@ -819,7 +819,7 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 补付分支（#2123）", 
    * requester-2 加为 member；limitCents 传 undefined 表示未授权额度——
    * 授权只走 setOrganizationMemberPaymentLimit（add 会剥掉带进来的键）。
    * 夹具金额 $120 → $150：按快照费率（5% + $0.30）新总额
-   * 15000 + 780 = 15780。
+   * 15000 + 750 = 15750。
    */
   async function seedOrgPriceChangeTopUpWithMember(
     limitCents: number | undefined,
@@ -888,8 +888,8 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 补付分支（#2123）", 
     expect(spy).not.toHaveBeenCalled();
   });
 
-  it("额度 15779 的普通 Member（比新总额 15780 差 1 分）：同样 404，网关 0 次调用", async () => {
-    const { pay, job, topUp, cookie } = await setupMemberTopUpCase(15_779);
+  it("额度 15749 的普通 Member（比新总额 15750 差 1 分）：同样 404，网关 0 次调用", async () => {
+    const { pay, job, topUp, cookie } = await setupMemberTopUpCase(15_749);
     const spy = vi.spyOn(workerRouteState.gateway!, "getPaymentIntent");
 
     for (const suffix of ["", ".data"]) {
@@ -907,8 +907,8 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 补付分支（#2123）", 
     expect(spy).not.toHaveBeenCalled();
   });
 
-  it("额度 15780 的普通 Member（正好够新总额）：照常下发这笔 Top-up 的付款要素", async () => {
-    const { pay, job, topUp, cookie } = await setupMemberTopUpCase(15_780);
+  it("额度 15750 的普通 Member（正好够新总额）：照常下发这笔 Top-up 的付款要素", async () => {
+    const { pay, job, topUp, cookie } = await setupMemberTopUpCase(15_750);
 
     const loaded = (await pay.loader(
       payLoaderArgs(

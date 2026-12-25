@@ -57,7 +57,7 @@ function publishInput(requesterId: string, start: Date): PublishJobInput {
     requesterId,
     title: "Move a fridge",
     description: { text: "Fridge move", lang: "en" },
-    // plumbing 预置费率 5% + $0.30：10000 的 Service Fee = 530
+    // plumbing 预置跟随全局（#2884），生效费率 5% + $0：10000 的 Service Fee = 500
     price: 10_000,
     categoryId: "plumbing",
     timeWindow: {
@@ -134,7 +134,7 @@ describe("paymentReconcileRule（advanceToNow 注入 dueRules）", () => {
       ]),
     ).toEqual([
       ["REQUESTER:r1", `SECURED:${job.id}`, 10_000, "Secured Amount"],
-      ["REQUESTER:r1", "FEE", 530, "Service Fee"],
+      ["REQUESTER:r1", "FEE", 500, "Service Fee"],
     ]);
   });
 

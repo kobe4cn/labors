@@ -269,7 +269,7 @@ async function seedAwaitingPaymentJob(requesterId: string) {
       publishedAt: new Date(),
       category: snapshotOf(preset),
     },
-    { price: 12_000, fee: 630 },
+    { price: 12_000, fee: 600 },
   );
   // 付款页 loader 要求付款记录已有 intent id，否则 302 回详情页（详情页页头
   // 也有退出按钮，那样这条用例就测不到付款页了）；门槛不配 Stripe 公钥，

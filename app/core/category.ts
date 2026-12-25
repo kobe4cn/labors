@@ -37,11 +37,27 @@ export function serviceFeeFor(price: Cents, rate: ServiceFeeRate): Cents {
 }
 
 /**
+ * 发单时刻生效的 Service Fee 费率（#2940，GLOSSARY Service Fee，ADR 0033）：
+ * Category 带着「跟随全局」标记时按当时生效的全局 Service Fee 取，单独
+ * 设置的按自己的 serviceFeeRate 取。返回副本，改结果不动 Category 与
+ * 排期。rates 缺省用初始全局费率。
+ */
+export function effectiveServiceFeeRateOf(
+  category: Category,
+  rates: FeeRates = DEFAULT_FEE_RATES,
+): ServiceFeeRate {
+  return category.feeFollowsGlobal === true
+    ? { ...rates.serviceFee }
+    : { ...category.serviceFeeRate };
+}
+
+/**
  * Category 的参数快照（#173 只做存储）：去掉 id / sortOrder / active，带上 categoryId。
- * rates 是发布时刻生效的全局费率（#2939）：支付手续费始终跟随全局
- * （GLOSSARY Payment Fee），按当时生效的值写进快照；Category 不能单独
- * 设置支付手续费。serviceFeeRate 本票仍取 Category 自己的值（是否跟随
- * 全局的取值在费率系列的下一片接上）。rates 缺省用初始全局费率。
+ * rates 是发布时刻生效的全局费率（#2939 / #2940）：支付手续费始终跟随
+ * 全局（GLOSSARY Payment Fee），Category 不能单独设置；Service Fee 按
+ * effectiveServiceFeeRateOf 取（跟随全局用全局生效值，单独设置用
+ * Category 自己的），当时取到的值写进快照，之后改配置不影响已发布的
+ * Job。rates 缺省用初始全局费率。
  */
 export function snapshotOf(
   category: Category,
@@ -52,7 +68,7 @@ export function snapshotOf(
     callOutFee: category.callOutFee,
     minPhotos: category.minPhotos,
     warrantyDays: category.warrantyDays,
-    serviceFeeRate: { ...category.serviceFeeRate },
+    serviceFeeRate: effectiveServiceFeeRateOf(category, rates),
     evidenceType: category.evidenceType,
     paymentFeeRate: { ...rates.paymentFee },
   };
