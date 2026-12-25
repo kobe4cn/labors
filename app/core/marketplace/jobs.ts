@@ -21,7 +21,6 @@ import {
   validateReopenEnd,
   type ReopenEndVerdict,
 } from "../no-show-reopen-extension";
-import { DEFAULT_NO_SHOW_GRACE_MINUTES, noShowGraceMinutesOf } from "../no-show";
 import { opsAlert } from "../ops-alert";
 import { canPayTopUp, exceedsPaymentLimit } from "../payment-limit";
 import { PaymentIntentConflictError, RefundAlreadyCompletedError } from "../ports";
@@ -59,6 +58,7 @@ import {
 import {
   adminsOf,
   currentAssignmentForJob,
+  noShowGraceFor,
   preconditionOf,
   recipientsFor,
 } from "./shared";
@@ -839,24 +839,6 @@ export async function cancelNoShowJob(
     );
   }
   return { ...job, status: "cancelled" };
-}
-
-/**
- * 该 Job 的 No-show 宽限分钟数（#2658 的重新放出用）：口径与
- * assignments.ts 的 noShowGraceFor 相同——读 Category 当前值（#2533
- * D2：不读 Job 快照），没有 categoryId 或查不到时按
- * DEFAULT_NO_SHOW_GRACE_MINUTES 兜底。本文件独立一份，不去改
- * assignments.ts / no-show.ts（同票并行子票都在动那两个文件）。
- */
-async function noShowGraceFor(repo: Repository, job: Job): Promise<number> {
-  const categoryId = job.category?.categoryId;
-  if (categoryId === undefined) {
-    return DEFAULT_NO_SHOW_GRACE_MINUTES;
-  }
-  const category = await repo.getCategory(categoryId);
-  return category === undefined
-    ? DEFAULT_NO_SHOW_GRACE_MINUTES
-    : noShowGraceMinutesOf(category);
 }
 
 export function createJobCommands(ctx: MarketplaceContext): JobCommands {

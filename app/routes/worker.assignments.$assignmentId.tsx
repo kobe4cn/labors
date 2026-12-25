@@ -67,10 +67,6 @@ import {
 } from "../core/check-in-rejected";
 // 截止后签到（#2547）：isCheckInPastNoShowDeadlineError 收口 Core 的拒绝。
 import { isCheckInPastNoShowDeadlineError } from "../core/no-show-errors";
-// 迟到提示（#2816 X10）：截止时刻由 noShowDeadline 单一来源算（与判定、
-// Check-in 拒绝同一口径，本票不改判定），宽限从 Category 快照读。
-import { noShowDeadline } from "../core/no-show-rule";
-import { noShowGraceMinutesOf } from "../core/no-show";
 // 申诉期限（#2671）：入口的过期判断与 Core 同一常量，不在页面重复写 7。
 import { NO_SHOW_APPEAL_WINDOW_MS } from "../core/dispute";
 import { mapSearchUrl } from "../core/map-link";
@@ -568,8 +564,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // now < 截止）时，Check-in 卡片上方提示「已迟到，请在 HH:MM 前签到」。
   // 截止时刻复用 noShowDeadline（本票只改提示，不改判定）：一般单从
   // Time Window 开始起算，重新放出的单按同一口径从 grabbedAt 起算
-  //（+60 分钟路程 + 宽限），窗口起点按 reopenedAt 选，不另写判定；宽限
-  // 从 Category 快照读（旧 Job 无快照回落默认值）。开始前、已签到（离开
+  //（+60 分钟路程 + 宽限），窗口起点按 reopenedAt 选，不另写判定。截止
+  // 时刻由命令层 noShowDeadline 取（Core 内 noShowGraceFor 读 Category
+  // 当前值，与拒签同口径——Job 快照不带宽限，#2533 D2）。开始前、已签到（离开
   // grabbed）、已判 No-show 都不下发；过截止但规则还没跑时也不下发
   //（此时页面会由 409 收起签到卡，与 #2663 一致）。格式化同
   // checkInOpensAtText：同一天只写时间、跨天带日期。
@@ -580,12 +577,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
         ? assignment.grabbedAt
         : job.timeWindow.start;
     if (now.getTime() >= windowStart.getTime()) {
-      const deadline = noShowDeadline(
-        job,
-        assignment,
-        noShowGraceMinutesOf(job.category ?? {}),
-      );
-      if (now.getTime() < deadline.getTime()) {
+      const deadline = await commands.noShowDeadline(assignment.id);
+      if (deadline !== undefined && now.getTime() < deadline.getTime()) {
         lateCheckInDeadlineText = formatCheckInOpensAt(deadline, now, lang);
       }
     }

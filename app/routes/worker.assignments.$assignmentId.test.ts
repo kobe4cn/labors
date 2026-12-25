@@ -3311,12 +3311,24 @@ describe("/worker/assignments/:assignmentId loader：迟到提示（#2816 X10）
     reopen?: { reopenedAt: Date; timeWindow: { start: Date; end: Date } };
     checkIn?: boolean;
     markNoShow?: boolean;
+    /** 改种子单所在 Category 的当前宽限（不改 Job 快照）：Core 的判定
+     *  与截止后拒签都读 Category 当前值（#2533 D2）。 */
+    categoryGraceMinutes?: number;
   } = {}) {
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
       const { loader, commitLogin, marketplace } = await loadAssignment();
       await seedWorkerRouteUsers(workerRouteState.repo!);
       const { job, assignment } = await seedGrabbedAssignment();
+      if (options.categoryGraceMinutes !== undefined) {
+        const repo = workerRouteState.repo!;
+        const category = await repo.getCategory(job.category!.categoryId);
+        expect(category).toBeDefined();
+        await repo.saveCategory({
+          ...category!,
+          noShowGraceMinutes: options.categoryGraceMinutes,
+        });
+      }
       if (options.reopen !== undefined) {
         await workerRouteState.repo!.updateJob({
           ...job,
@@ -3354,6 +3366,22 @@ describe("/worker/assignments/:assignmentId loader：迟到提示（#2816 X10）
     const data = await lateLoaderData({ at: new Date("2027-01-11T20:10:00Z") });
     expect(data.canCheckIn).toBe(true);
     expect(data.lateCheckInDeadlineText).toBe("9:30 am");
+  });
+
+  it("宽限读 Category 当前值：Category 改成 60 分钟、开始后 40 分钟仍下发，截止是开始 + 60（21:00Z → 10:00 am）", async () => {
+    const data = await lateLoaderData({
+      at: new Date("2027-01-11T20:40:00Z"),
+      categoryGraceMinutes: 60,
+    });
+    expect(data.lateCheckInDeadlineText).toBe("10:00 am");
+  });
+
+  it("宽限读 Category 当前值：Category 改成 15 分钟、开始后 20 分钟已过截止，不下发", async () => {
+    const data = await lateLoaderData({
+      at: new Date("2027-01-11T20:20:00Z"),
+      categoryGraceMinutes: 15,
+    });
+    expect(data.lateCheckInDeadlineText).toBeNull();
   });
 
   it("恰在截止时刻：不下发（窗口是 [开始, 截止)，同 Core 口径）", async () => {

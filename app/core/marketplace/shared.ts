@@ -1,16 +1,36 @@
 // Marketplace 多个业务模块共用的内部辅助：完成 Acceptance、解析 Requester 侧通知收件人（#466 从 marketplace.ts 拆出）。
 
+import { DEFAULT_NO_SHOW_GRACE_MINUTES, noShowGraceMinutesOf } from "../no-show";
 import { workerPayableOnAcceptance } from "../payable";
 import type {
   Assignment,
   AssignmentPrecondition,
   AssignmentStatus,
+  Job,
   Notifier,
   Repository,
 } from "../ports";
 import { smsFailureLabel } from "../sms-failure-label";
 import { hasPendingVariation } from "../variation";
 import type { MarketplaceContext } from "./context";
+
+/**
+ * 该 Job 的 No-show 宽限分钟数（#2547、#2658，#2816 合成共用一份）：读
+ * Category 当前值（#2533 D2：不读 Job 快照——snapshotOf 不带
+ * noShowGraceMinutes），与 noShowRule 的单条口径一致；没有 categoryId
+ * 或查不到时按 DEFAULT_NO_SHOW_GRACE_MINUTES 兜底。截止后拒签、重新
+ * 放出与 Worker 页迟到提示都经这里取值。
+ */
+export async function noShowGraceFor(repo: Repository, job: Job): Promise<number> {
+  const categoryId = job.category?.categoryId;
+  if (categoryId === undefined) {
+    return DEFAULT_NO_SHOW_GRACE_MINUTES;
+  }
+  const category = await repo.getCategory(categoryId);
+  return category === undefined
+    ? DEFAULT_NO_SHOW_GRACE_MINUTES
+    : noShowGraceMinutesOf(category);
+}
 
 /**
  * 条件更新的前置条件（#18）：期望状态 + 读到的快照里 rejections /

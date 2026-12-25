@@ -462,6 +462,12 @@ export interface Commands {
    * 不发通知；每次请求现算，不缓存（多实例约束）。
    */
   missingEquipmentForJob(jobId: string): Promise<EquipmentId[] | undefined>;
+  /**
+   * 本单 Worker 读自己这单的 No-show 截止时刻（#2816 X10 迟到提示）：
+   * 与 Check-in 截止后拒签同一口径（宽限读 Category 当前值）。不是本单
+   * Worker 或单不存在时返回 undefined；非 worker 角色拒绝。
+   */
+  noShowDeadline(assignmentId: string): Promise<Date | undefined>;
   /** Worker 到场 Check-in（附 Before Photo）。 */
   checkIn(assignmentId: string, input: CheckInInput): Promise<Assignment>;
   /** Worker 提交 Completion Evidence。 */
@@ -1981,6 +1987,10 @@ export function commandsFor(
           };
     },
     missingEquipmentForJob,
+    async noShowDeadline(assignmentId) {
+      denyIfNot("worker");
+      return marketplace.noShowDeadlineFor(user.id, assignmentId);
+    },
     async checkIn(assignmentId, input) {
       denyIfNot("worker");
       return marketplace.checkIn(user.id, assignmentId, input);
