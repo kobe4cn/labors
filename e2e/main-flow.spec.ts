@@ -16087,8 +16087,21 @@ test.describe.serial("主链路", () => {
       nav.locator('a[href="/operator/reconciliation"]'),
     ).toHaveCount(0);
 
+    // #2934（票面 Browser check 3）：general 的侧栏没有「Fee rates」，
+    // 直接打开费率页是 403 错误页（.data 与其他角色由路由测试覆盖）。
+    await expect(
+      nav.getByRole("link", { name: "Fee rates", exact: true }),
+    ).toHaveCount(0);
+    await expect(nav.locator('a[href="/operator/fee-rates"]')).toHaveCount(0);
+
     const response = await page.goto("/operator/recoveries");
     expect(response?.status()).toBe(403);
+    await expect(
+      page.getByRole("heading", { name: "You don't have access to this page" }),
+    ).toBeVisible();
+
+    const feeRatesResponse = await page.goto("/operator/fee-rates");
+    expect(feeRatesResponse?.status()).toBe(403);
     await expect(
       page.getByRole("heading", { name: "You don't have access to this page" }),
     ).toBeVisible();
@@ -16372,6 +16385,47 @@ test.describe.serial("主链路", () => {
     ]);
     await expect(waiting.getByText("Difference found")).toHaveCount(0);
     await expect(page.getByText("Difference found")).toHaveCount(0);
+
+    // #2934（票面 Browser check 1、2）：finance 的侧栏有「Fee rates」，紧排
+    // 在「Reconciliation」之后；点进去是只读费率页，「Currently effective」
+    // 是迁移写入的初始全局费率：Service Fee 5% + NZ$0.00、Payment fee
+    // 2.7% + NZ$0.30（主链路没有追加排期，待生效为空）。
+    await expect
+      .poll(async () => {
+        const hrefs = await financeNav
+          .getByRole("link")
+          .evaluateAll((links) => links.map((a) => a.getAttribute("href")));
+        const at = hrefs.indexOf("/operator/reconciliation");
+        return at >= 0 ? hrefs[at + 1] : null;
+      })
+      .toBe("/operator/fee-rates");
+    const feeRatesLink = financeNav.getByRole("link", {
+      name: "Fee rates",
+      exact: true,
+    });
+    await expect(feeRatesLink).toHaveCount(1);
+    await feeRatesLink.click();
+    await expect(page).toHaveURL(/\/operator\/fee-rates$/);
+    await expect(feeRatesLink).toHaveAttribute("aria-current", "page");
+    await expect(
+      page.getByRole("heading", { level: 1, name: "Fee rates", exact: true }),
+    ).toBeVisible();
+    const currentRates = page.locator("main div.rounded-card").filter({
+      has: page.getByRole("heading", {
+        level: 2,
+        name: "Currently effective",
+        exact: true,
+      }),
+    });
+    await expect(currentRates.locator("dt")).toHaveText([
+      "Service Fee",
+      "Payment fee",
+    ]);
+    await expect(currentRates.locator("dd")).toHaveText([
+      "5% + NZ$0.00",
+      "2.7% + NZ$0.30",
+    ]);
+    await expect(page.getByText("No scheduled changes.")).toBeVisible();
 
     // 回 Payout 页继续（下面的统计卡断言与 #1026 用例都从这页接着走）。
     await financeNav
