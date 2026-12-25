@@ -10,15 +10,15 @@ import { DEFAULT_MIN_PHOTOS } from "./photo-limits";
  * 中英文案在 i18n 字典的另一张子票里做。没有 Retention 比例（ADR 0004）。
  */
 
-/** 初始 Service Fee 费率：10% + $0.30（UAT 第四轮 Q5，#2798）。 */
-export const DEFAULT_SERVICE_FEE_RATE: ServiceFeeRate = { bps: 1000, fixed: 30 };
+/** 初始 Service Fee 费率：5% + $0.30。 */
+export const DEFAULT_SERVICE_FEE_RATE: ServiceFeeRate = { bps: 500, fixed: 30 };
 
 /**
  * 按费率算 Service Fee：价格的百分比部分四舍五入到分，再加固定额。
  * 价格先过 assertCents，拒绝负数与小数（脏金额不进计算）；
  * 费率 bps 必须是非负整数——负 bps 会把手续费算到低于固定额（#197 验收实测）；
  * 中间乘积 price × bps 超出安全整数时同样抛错（price 接近 MAX_SAFE_INTEGER
- * 时乘上去会丢精度，照常算会静默算错金额）；最后加上固定额的和
+ * 时乘以 500 会丢精度，照常算会静默算错金额）；最后加上固定额的和
  * 也要过 assertCents，fixed 接近 MAX_SAFE_INTEGER 时同样会溢出丢精度。
  */
 export function serviceFeeFor(price: Cents, rate: ServiceFeeRate): Cents {

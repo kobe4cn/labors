@@ -11,6 +11,10 @@ import {
   KEYBOARD_QUERY,
   PARTIAL_CANDIDATE,
   PARTIAL_QUERY,
+  REGION_AUCKLAND_CANDIDATE,
+  REGION_CODE,
+  REGION_HAMILTON_CANDIDATE,
+  REGION_QUERY,
   routeLookupIdCandidate,
   SLOW_CANDIDATE,
   SLOW_DELAY_MS,
@@ -54,6 +58,43 @@ describe("routeLookupIdCandidate 的脚本化候选", () => {
     });
 
     expect(Date.now() - startedAt).toBeGreaterThanOrEqual(SLOW_DELAY_MS);
+  });
+
+  it("偏好大区的查询词：带 region_code=E 时 Hamilton 排前，不带时 Auckland 同名候选在前（#2856）", async () => {
+    const lookup = stubbedLookup();
+
+    // 带 regionCode：适配器并发打两次（{q, region_code} 与 {q}），桩带
+    // E 只回 Hamilton，合并后 Hamilton 在前、pxid 去重。
+    await expect(
+      lookup.suggest(REGION_QUERY, { regionCode: REGION_CODE }),
+    ).resolves.toEqual({
+      ok: true,
+      suggestions: [
+        {
+          id: REGION_HAMILTON_CANDIDATE.id,
+          label: REGION_HAMILTON_CANDIDATE.label,
+        },
+        {
+          id: REGION_AUCKLAND_CANDIDATE.id,
+          label: REGION_AUCKLAND_CANDIDATE.label,
+        },
+      ],
+    });
+    // 不带：桩回 Auckland 在前，适配器原样透传——e2e 靠第一条候选区分
+    // 路由传没传 region_code。
+    await expect(lookup.suggest(REGION_QUERY)).resolves.toEqual({
+      ok: true,
+      suggestions: [
+        {
+          id: REGION_AUCKLAND_CANDIDATE.id,
+          label: REGION_AUCKLAND_CANDIDATE.label,
+        },
+        {
+          id: REGION_HAMILTON_CANDIDATE.id,
+          label: REGION_HAMILTON_CANDIDATE.label,
+        },
+      ],
+    });
   });
 
   it("缺 postcode 的候选：details 解析出空 postcode，其余字段与坐标照常", async () => {

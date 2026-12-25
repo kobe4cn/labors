@@ -408,7 +408,7 @@ describe("getServerMarketplace", () => {
     const fee = (await marketplace.getLedger()).find(
       (entry) => entry.to === "FEE",
     );
-    expect(fee?.amount).toBe(1_530);
+    expect(fee?.amount).toBe(780);
   });
 
   it("同一次进程内复用单例", async () => {
@@ -581,8 +581,8 @@ describe("getServerMarketplace", () => {
     });
 
     expect(state.stripeKeys).toEqual(["sk_test_fake"]);
-    // 15000 + general-repair 的 Service Fee 1_530 = 16_530 分。
-    expect(intents).toEqual([{ jobId: job.id, amount: 16_530 }]);
+    // 15000 + general-repair 的 Service Fee 780 = 15780 分。
+    expect(intents).toEqual([{ jobId: job.id, amount: 15780 }]);
     // 没包 withInstantPayment：由 webhook 推进，发布后停在 pendingPayment。
     expect(job.status).toBe("pendingPayment");
     expect((await marketplace.getJob(job.id))?.status).toBe("pendingPayment");
@@ -590,7 +590,7 @@ describe("getServerMarketplace", () => {
     expect(await state.repo!.getJobPayment(job.id)).toMatchObject({
       paymentIntentId: "pi_test_fake_1010",
       price: 15000,
-      fee: 1_530,
+      fee: 780,
       status: "pending",
     });
   });
@@ -1424,12 +1424,14 @@ describe("Warranty Claim 的服务端组装（#356）", () => {
     expect(state.poolCalls).toBe(0);
 
     const claims = mod.getServerWarrantyClaims();
-    expect(state.poolCalls).toBe(1);
+    // #2823 拆 2/3：claims 组装经 getServerNotifier 再取一次池（notifier
+    // 单例在这里建，getServerPool 只在建单例时调用）
+    expect(state.poolCalls).toBe(2);
     expect(mod.getServerWarrantyClaims()).toBe(claims);
     // 同理 getServerMarketplace 也复用单例（且与 claims 共享同一个池）；
-    // 组装时经 getServerNotifier（#538）、getServerDisputeStore（#587
-    // 评分要读 Dispute 记录）和 getServerIdentityVerificationStore（#2524
-    // 证件照删除规则）再各取一次池，计数加到 4。
+    // 它再经 getServerDisputeStore（#587 评分要读 Dispute 记录）和
+    // getServerIdentityVerificationStore（#2524 证件照删除规则）各取
+    // 一次池（getServerNotifier 的单例已建、不再取），计数加到 4。
     expect(mod.getServerMarketplace()).toBe(mod.getServerMarketplace());
     expect(state.poolCalls).toBe(4);
   });
@@ -1613,7 +1615,7 @@ describe("通知的服务端组装（#538）", () => {
 });
 
 /**
- * 发布一张 open Job（价格 15000，general-repair 的 Service Fee 是 1_530），
+ * 发布一张 open Job（价格 15000，general-repair 的 Service Fee 是 780），
  * Time Window 在 2026-12-10 09:00 开始：#393 与 #863 的 dueRules 接线用例
  * 共用。要在 start 之前调用（publishJob 拒绝 start 在过去的 Job）。
  */
@@ -1685,7 +1687,7 @@ describe("Job 过期规则的服务端组装（#393）", () => {
       entry.memo.startsWith("Refund"),
     );
     expect(refunds).toHaveLength(2);
-    // 15000 的 Service Fee 是 1_530（general-repair），价格与 Service Fee 分两笔退
+    // 15000 的 Service Fee 是 780（general-repair），价格与 Service Fee 分两笔退
     expect(refunds[0]).toMatchObject({
       from: `SECURED:${job.id}`,
       to: "REQUESTER:requester-1",
@@ -1695,7 +1697,7 @@ describe("Job 过期规则的服务端组装（#393）", () => {
     expect(refunds[1]).toMatchObject({
       from: "FEE",
       to: "REQUESTER:requester-1",
-      amount: 1_530,
+      amount: 780,
       memo: "Refund Service Fee",
     });
   });
@@ -1746,12 +1748,12 @@ describe("退款派发规则的服务端组装（#863）", () => {
     const refundEntries = (await marketplace.getLedger()).filter(
       (entry) => entry.to === "REQUESTER:requester-1",
     );
-    // 取消写了两笔退款分录：Secured Amount 15000 与 Service Fee 1_530
+    // 取消写了两笔退款分录：Secured Amount 15000 与 Service Fee 780
     expect(
       refundEntries.map((entry) => [entry.from, entry.amount]),
     ).toEqual([
       [`SECURED:${job.id}`, 15_000],
-      ["FEE", 1_530],
+      ["FEE", 780],
     ]);
     const [securedEntry, feeEntry] = refundEntries;
     if (securedEntry === undefined || feeEntry === undefined) {
@@ -1778,7 +1780,7 @@ describe("退款派发规则的服务端组装（#863）", () => {
       ]),
     ).toEqual([
       [intentId, 15_000, securedEntry.id, securedEntry.id],
-      [intentId, 1_530, feeEntry.id, feeEntry.id],
+      [intentId, 780, feeEntry.id, feeEntry.id],
     ]);
     // 落库的退款记录与网关上的退款一一对应（分录 id、金额、reference）
     expect(await state.repo!.listGatewayRefunds()).toEqual([
@@ -1794,7 +1796,7 @@ describe("退款派发规则的服务端组装（#863）", () => {
         ledgerEntryId: feeEntry.id,
         jobId: job.id,
         paymentIntentId: intentId,
-        amount: 1_530,
+        amount: 780,
         reference: gateway.refunds[1]?.reference,
         createdAt: new Date("2026-12-10T09:00:00.000Z"),
       },
@@ -1826,7 +1828,7 @@ describe("退款派发规则的服务端组装（#863）", () => {
       gateway.refunds.map((refund) => [refund.paymentIntentId, refund.amount]),
     ).toEqual([
       [intentId, 15_000],
-      [intentId, 1_530],
+      [intentId, 780],
     ]);
   });
 });
@@ -1950,7 +1952,7 @@ describe("No-show 自动取消规则的服务端组装（#2553）", () => {
       expect.objectContaining({
         from: "FEE",
         to: "REQUESTER:requester-1",
-        amount: 1_530,
+        amount: 780,
         jobId: job.id,
       }),
     ]);
@@ -1972,8 +1974,8 @@ describe("补付作废规则的服务端组装（#2328）", () => {
     expect(job.status).toBe("open");
     // 组装包了 withInstantPayment：changeJobPrice 会当场 confirmTopUp
     // 生效，留不出 pending 的 Top-up——直接落一笔待补付，同 changeJobPrice
-    // 在到账确认前的中间态。费率照 general-repair 10% + $0.30：16000 的
-    // Service Fee 1_630 − 15000 的 1_530 = 100
+    // 在到账确认前的中间态。费率照 general-repair 5% + $0.30：16000 的
+    // Service Fee 830 − 15000 的 780 = 50
     const topUp = await state.repo!.savePendingTopUp({
       jobId: job.id,
       kind: "price_change",
@@ -2077,7 +2079,7 @@ describe("待付款超时对账规则的服务端组装（#1033）", () => {
 
     // 对账规则先确认成 open 并记账，同一轮排后面的 jobExpiryRule 按
     // Time Window 已开始把它转 expired 并整单退款（15000 的 Service Fee
-    // 是 1_530，general-repair）。规则没接进来的话单会卡在 pendingPayment。
+    // 是 780，general-repair）。规则没接进来的话单会卡在 pendingPayment。
     expect((await marketplace.getJob(job.id))?.status).toBe("expired");
     expect(
       (await state.repo!.listLedgerEntries()).map((e) => [
@@ -2088,14 +2090,14 @@ describe("待付款超时对账规则的服务端组装（#1033）", () => {
       ]),
     ).toEqual([
       ["REQUESTER:requester-1", `SECURED:${job.id}`, 15_000, "Secured Amount"],
-      ["REQUESTER:requester-1", "FEE", 1_530, "Service Fee"],
+      ["REQUESTER:requester-1", "FEE", 780, "Service Fee"],
       [
         `SECURED:${job.id}`,
         "REQUESTER:requester-1",
         15_000,
         "Refund Secured Amount",
       ],
-      ["FEE", "REQUESTER:requester-1", 1_530, "Refund Service Fee"],
+      ["FEE", "REQUESTER:requester-1", 780, "Refund Service Fee"],
     ]);
     // #863：过期规则写的两条退款分录同一轮派发到网关，退到对账确认的
     // 那个 PaymentIntent
@@ -2103,7 +2105,7 @@ describe("待付款超时对账规则的服务端组装（#1033）", () => {
       refundCalls.map((input) => [input.paymentIntentId, input.amount]),
     ).toEqual([
       [intent.id, 15_000],
-      [intent.id, 1_530],
+      [intent.id, 780],
     ]);
   });
 });

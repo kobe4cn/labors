@@ -389,7 +389,10 @@ type DetailActionData =
   | { fieldErrors: { description: string } }
   // #2706 延长重新放出的 400：newEnd 非法（格式 / 控制字符 / 不存在的
   // 日期 / 越界），No-show 卡片的输入框就近显示「结束时间无效」。
-  | { error: "reopenEnd" };
+  | { error: "reopenEnd" }
+  // #2816 延长超上限的 400：单独错误码 + 服务端格式化好的最晚时刻，
+  // 字段错误就近写明最晚能延到几点。
+  | { error: "reopenEndTooLate"; maxEndText: string };
 
 function renderDetail(
   loaderData: DetailData,
@@ -5467,6 +5470,17 @@ describe("/requester/jobs/:jobId 渲染：延长重新放出的提示与输入�
     expect(buttonTagsByName(html, "Re-release to other workers")).toEqual([]);
   });
 
+  it("延长表单带 noValidate：max 只作选择器提示，填超上限时不被浏览器原生校验气泡拦下，请求照常发出、由服务端 400 在字段下显示「最晚只能延到 <时间>」（#2816 X11）", () => {
+    const html = renderDetail(NO_SHOW_EXTEND);
+
+    const forms = [...html.matchAll(/<form[^>]*>[\s\S]*?<\/form>/g)]
+      .map((m) => m[0])
+      .filter((form) => inputTagsByName(form, "newEnd").length === 1);
+    expect(forms, "延长表单没渲染").toHaveLength(1);
+    const formTag = forms[0]!.slice(0, forms[0]!.indexOf(">") + 1);
+    expect(formTag).toMatch(/\snoValidate(=""|\s|>)/i);
+  });
+
   it("zh-CN：kind extend 时卡片里有「延长到 … 之后即可重新放出」、「新的结束时间」输入框与「延长并重新放出」按钮，没有「重新放出」按钮", () => {
     const html = renderDetail(
       {
@@ -5548,6 +5562,31 @@ describe("/requester/jobs/:jobId 渲染：延长重新放出的提示与输入�
     );
     expect(noShowCard(zh, "工人已被判定 No-show（未到场）")).toContain(
       "结束时间无效",
+    );
+    expect(inputTagsByName(zh, "newEnd")).toHaveLength(1);
+  });
+
+  it("newEnd 超上限的 400（error=reopenEndTooLate）：输入框就近显示「最晚只能延到 <时间>」（中英文，#2816 X11），仍是「结束时间无效」之外的独立文案", () => {
+    const en = renderDetail(NO_SHOW_EXTEND, "en", {
+      error: "reopenEndTooLate",
+      maxEndText: "12 Jan 2027, 11:00 pm",
+    });
+    const enCard = noShowCard(en, "Worker marked as No-show");
+    expect(enCard).toContain(
+      "The latest end time allowed is 12 Jan 2027, 11:00 pm",
+    );
+    // 不落回「结束时间无效」：超上限是单独的文案。
+    expect(enCard).not.toContain("The end time is invalid");
+    // 输入框还在：改到上限内可以再提交。
+    expect(inputTagsByName(en, "newEnd")).toHaveLength(1);
+
+    const zh = renderDetail(
+      { ...NO_SHOW_EXTEND, reopen: { ...NO_SHOW_EXTEND.reopen, hint: "延长到 … 之后即可重新放出" } },
+      "zh-CN",
+      { error: "reopenEndTooLate", maxEndText: "2027年1月12日 23:00" },
+    );
+    expect(noShowCard(zh, "工人已被判定 No-show（未到场）")).toContain(
+      "最晚只能延到 2027年1月12日 23:00",
     );
     expect(inputTagsByName(zh, "newEnd")).toHaveLength(1);
   });

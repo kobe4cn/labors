@@ -14,6 +14,7 @@ import { getServerAddressLookup } from "../address/address-lookup.server";
 import { requireRole } from "../auth/session.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
+import { getServerRepository } from "../db/repository.server";
 
 // 地址片段指向用户家里的位置：与照片同款缓存策略（照 app/routes/photos.tsx），
 // 查询结果只给当前会话，不进共享缓存。直接 POST 资源路由时 React Router
@@ -64,18 +65,40 @@ export async function action({ request }: Route.ActionArgs) {
   if (forbidden) {
     return forbidden;
   }
-  await requireRole(request, "requester");
+  const user = await requireRole(request, "requester");
   const lookup = getServerAddressLookup();
   const form = await readFormData(request);
   const intent = form.get("intent");
   if (intent === "suggest") {
     // 无效片段按「没有候选」处理（200），不打上游：页面照常手动输入，
-    // 恶意输入与普通打错字行为一致，不泄露校验细节。
+    // 恶意输入与普通打错字行为一致，不泄露校验细节。校验不通过也不查库。
     const query = parseLookupQuery(form.get("q"));
     if (query === undefined) {
       return data({ status: "ok", suggestions: [] }, { status: 200, headers: NO_STORE });
     }
-    const result = await lookup.suggest(query);
+    // 偏好大区（#2830，ADR 0011）：以本人最近一张已发布 Job 的地址推
+    // region_code，让本大区候选排前。以 Organization 名义发的 Job 不算
+    // （requesterId 是 orgId，ADR 0007），Repository 已排除。region_code
+    // 只进上游请求参数（ADR 0017）：不下发浏览器、不进日志，推算失败
+    // 退回不带 region——补全只是增强，不能拖垮查询本身。
+    let regionCode: string | undefined;
+    try {
+      const job = await getServerRepository().getLatestPublishedJobForRequester(
+        user.id,
+      );
+      if (job !== undefined) {
+        // nz-suburbs 的数据约 234KB 且模块加载即建索引：动态 import，不在
+        // 模块顶层引入（先例：本文件 resolve 分支的 resolveSuburb）。
+        const { regionCodeFor } = await import("../address/region-code");
+        regionCode = regionCodeFor(job.addressSuburb, job.addressCity);
+      }
+    } catch {
+      regionCode = undefined;
+    }
+    const result = await lookup.suggest(
+      query,
+      regionCode === undefined ? undefined : { regionCode },
+    );
     if (!result.ok) {
       return data({ status: "unavailable" }, { status: 200, headers: NO_STORE });
     }

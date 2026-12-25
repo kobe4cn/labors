@@ -687,20 +687,6 @@
       "when": 1798073818018,
       "tag": "0097_work_rights",
       "breakpoints": true
-    },
-    {
-      "idx": 98,
-      "version": "7",
-      "when": 1798243200000,
-      "tag": "0098_service_fee_10_percent",
-      "breakpoints": true
-    },
-    {
-      "idx": 99,
-      "version": "7",
-      "when": 1798179599912,
-      "tag": "0099_black_stephen_strange",
-      "breakpoints": true
     }
   ]
 }

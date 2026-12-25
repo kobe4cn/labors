@@ -59,9 +59,9 @@ function publishInput(requesterId: string): PublishJobInput {
     requesterId,
     title: "Move a fridge",
     description: { text: "Fridge move", lang: "en" },
-    // general-repair 预置费率 10% + $0.30、不要求证照（w1 能直接 Grab）：
-    // 10000 的 Service Fee = 1_030、12000 的 = 1_230，加价 Top-up 的 fee
-    // 差额是 200
+    // general-repair 预置费率 5% + $0.30、不要求证照（w1 能直接 Grab）：
+    // 10000 的 Service Fee = 530、12000 的 = 630，加价 Top-up 的 fee
+    // 差额是 100
     price: 10_000,
     categoryId: "general-repair",
     timeWindow: {
@@ -89,7 +89,7 @@ async function paidOpenJobWithPendingTopUp(
  * checkedIn + 一笔待批 Variation + 一笔带 PI 的 pending Variation
  * Top-up（写法同 marketplace.test.ts 的 seedPendingVariationOn，但走
  * 真实流程：approveVariation 记待补付并建 PI，钱未到账）。general-
- * repair 的 Variation Service Fee 只收比例部分：1_500 × 10% = 150。
+ * repair 的 Variation Service Fee 只收比例部分：1_500 × 5% = 75。
  */
 async function checkedInWithPendingVariationTopUp(
   marketplace: Awaited<ReturnType<typeof setup>>["marketplace"],
@@ -249,7 +249,7 @@ describe("topUpVoidRule（advanceToNow 注入 dueRules）", () => {
     await marketplace.confirmTopUp(topUpId, paymentIntentId);
     expect((await repo.getTopUp(topUpId))?.status).toBe("refunded");
     expect(payments.refunds).toHaveLength(1);
-    expect(payments.refunds[0]?.amount).toBe(2_200);
+    expect(payments.refunds[0]?.amount).toBe(2_100);
     expect((await marketplace.getJob(jobId))?.price).toBe(10_000);
     expect(await marketplace.getLedger()).toHaveLength(ledgerBefore);
   });
@@ -395,13 +395,13 @@ describe("topUpVoidRule（advanceToNow 注入 dueRules）", () => {
     await payments.succeed(paymentIntentId);
     await marketplace.confirmTopUp(topUpId, paymentIntentId);
 
-    // 网关收到恰好一笔全额退款（amount 2_000 + fee 200），幂等键
+    // 网关收到恰好一笔全额退款（amount 2_000 + fee 100），幂等键
     // topup-refund:<topUpId>；Job 价格不变、账本分录不变；Top-up 转 refunded
     expect(payments.refunds).toHaveLength(1);
     const refund = payments.refunds[0];
     assert(refund !== undefined);
     expect(refund.paymentIntentId).toBe(paymentIntentId);
-    expect(refund.amount).toBe(2_200);
+    expect(refund.amount).toBe(2_100);
     expect(refund.idempotencyKey).toBe(`topup-refund:${topUpId}`);
     expect(refund.ledgerEntryId).toBeNull();
     expect((await marketplace.getJob(jobId))?.price).toBe(10_000);
@@ -498,8 +498,8 @@ describe("topUpVoidRule（advanceToNow 注入 dueRules）", () => {
     const refund = payments.refunds[0];
     assert(refund !== undefined);
     expect(refund.paymentIntentId).toBe(seed.paymentIntentId);
-    // 差额 1_500 + Service Fee 150，原路全额退回、无分录（钱从没入账）
-    expect(refund.amount).toBe(1_650);
+    // 差额 1_500 + Service Fee 75，原路全额退回、无分录（钱从没入账）
+    expect(refund.amount).toBe(1_575);
     expect(refund.idempotencyKey).toBe(`topup-refund:${seed.topUpId}`);
     expect(refund.ledgerEntryId).toBeNull();
     // Variation 不批准：Assignment 已 withdrawn、那笔 Variation 仍 pending
@@ -547,7 +547,7 @@ describe("topUpVoidRule（advanceToNow 注入 dueRules）", () => {
     expect(payments.refunds).toHaveLength(1);
     const refund = payments.refunds[0];
     assert(refund !== undefined);
-    expect(refund.amount).toBe(1_650);
+    expect(refund.amount).toBe(1_575);
     expect((await repo.getTopUp(seed.topUpId))?.status).toBe("refunded");
     const assignment = await repo.getAssignment(seed.assignmentId);
     assert(assignment !== undefined);
@@ -716,8 +716,8 @@ describe("topUpVoidRule（advanceToNow 注入 dueRules）", () => {
     const refund = payments.refunds[0];
     assert(refund !== undefined);
     expect(refund.paymentIntentId).toBe(seed.paymentIntentId);
-    // 差额 1_500 + Service Fee 150，原路全额退回、无分录（钱从没入账）
-    expect(refund.amount).toBe(1_650);
+    // 差额 1_500 + Service Fee 75，原路全额退回、无分录（钱从没入账）
+    expect(refund.amount).toBe(1_575);
     expect(refund.idempotencyKey).toBe(`topup-refund:${seed.topUpId}`);
     expect(refund.ledgerEntryId).toBeNull();
     // Variation 不批准：保持 rejected（Assignment 仍是 checkedIn）

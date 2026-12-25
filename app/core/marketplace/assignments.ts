@@ -9,7 +9,6 @@ import { missingCredentials } from "../credential-requirement";
 import { validateCompletionNote } from "../completion-note";
 import { EvidenceRejectedError } from "../evidence-rejected";
 import { normalizeGeoFix } from "../geo-fix";
-import { DEFAULT_NO_SHOW_GRACE_MINUTES, noShowGraceMinutesOf } from "../no-show";
 import { CheckInPastNoShowDeadlineError } from "../no-show-errors";
 import { noShowDeadline } from "../no-show-rule";
 // InMemory 与 PostgreSQL 两个仓库实现共用的 Grab 限制纯函数（#479 起）：
@@ -50,7 +49,7 @@ import {
 import { VariationRejectedError } from "../variation-rejected";
 import { putPhoto, type MarketplaceContext, type PhotoUpload } from "./context";
 import { cancelRejectedVariationTopUps } from "./acceptance";
-import { preconditionOf, recipientsFor } from "./shared";
+import { noShowGraceFor, preconditionOf, recipientsFor } from "./shared";
 
 /**
  * Grab 因平台限制被拒的原因码：#479 的时间段重叠、#482 的按 Tier
@@ -134,22 +133,6 @@ export function isGrabRejectedError(error: unknown): error is GrabRejectedError 
     return true;
   }
   return error instanceof Error && error.name === "GrabRejectedError";
-}
-
-/**
- * 该 Job 的 No-show 宽限分钟数（#2547）：读 Category 当前值（#2533 D2：
- * 不读 Job 快照），与 noShowRule 的单条口径一致；没有 categoryId 或查
- * 不到时按 DEFAULT_NO_SHOW_GRACE_MINUTES 兜底。
- */
-async function noShowGraceFor(repo: Repository, job: Job): Promise<number> {
-  const categoryId = job.category?.categoryId;
-  if (categoryId === undefined) {
-    return DEFAULT_NO_SHOW_GRACE_MINUTES;
-  }
-  const category = await repo.getCategory(categoryId);
-  return category === undefined
-    ? DEFAULT_NO_SHOW_GRACE_MINUTES
-    : noShowGraceMinutesOf(category);
 }
 
 /**
@@ -362,6 +345,14 @@ export interface AssignmentCommands {
    * （#19）也是 withdrawn、不写 abandonedAt。
    */
   getReliability(workerId: string): Promise<ReliabilityAssessment>;
+  /**
+   * 该 Assignment 的 No-show 截止时刻（#2816 X10 的迟到提示用）：口径与
+   * checkIn 的截止后拒签、noShowRule 完全相同——noShowDeadline + 宽限读
+   * Category 当前值（noShowGraceFor）。只回给本单 Worker：Assignment 或
+   * Job 不存在、调用者不是该 Assignment 的 Worker 时返回 undefined。
+   * 只读，不写库、不发通知。
+   */
+  noShowDeadlineFor(workerId: string, assignmentId: string): Promise<Date | undefined>;
   /**
    * 批量读多个 Worker 的 Reliability（#2818 Bonus 候选名单）：结果与逐个
    * 调 getReliability 相同。全表 Assignment 只读一次、按人共用（逐个
@@ -897,6 +888,18 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       // 只读查询，每次现算（#897）：不缓存、不写库（多实例约束）。
       // 计算与 grab 的拦截共用 reliabilityOf（#898）。
       return reliabilityOf(workerId);
+    },
+
+    async noShowDeadlineFor(workerId, assignmentId) {
+      const assignment = await repo.getAssignment(assignmentId);
+      if (assignment === undefined || assignment.workerId !== workerId) {
+        return undefined;
+      }
+      const job = await repo.getJob(assignment.jobId);
+      if (job === undefined) {
+        return undefined;
+      }
+      return noShowDeadline(job, assignment, await noShowGraceFor(repo, job));
     },
 
     async getReliabilities(workerIds) {

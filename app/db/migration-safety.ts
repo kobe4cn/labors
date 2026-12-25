@@ -76,11 +76,6 @@ const FORBIDDEN: ReadonlyArray<[string, RegExp]> = [
  *   前，中间隔着 drizzle 生成的加列 / 建索引语句），提交前不会出现
  *   无约束窗口；只新增取值、不改已有行，已有行的 verdict 都在旧集合里、
  *   仍在超集内，不会迁移失败。
- * - 0098（#2798，UAT 第四轮 Q5，用户 2026-12-25 选方案 C）：把仍是默认
- *   费率（500 = 5% + $0.30）的预置 Category 改成 1000 = 10%。改写已有
- *   数据的 UPDATE，例外只放行这一句、只在 0098_ 文件里生效；WHERE 带
- *   fee_fixed = 30，Operator 手工改过任一项的行不动。已发布 Job 的费率
- *   快照在 jobs.category_snapshot，不追溯。
  */
 const WHITELIST: ReadonlyArray<{ filePrefix: string; statement: string }> = [
   {
@@ -148,11 +143,6 @@ const WHITELIST: ReadonlyArray<{ filePrefix: string; statement: string }> = [
     filePrefix: "0096_",
     statement:
       'ALTER TABLE "disputes" DROP CONSTRAINT "disputes_verdict_kind_check"',
-  },
-  {
-    filePrefix: "0098_",
-    statement:
-      'UPDATE "categories" SET "fee_bps" = 1000 WHERE "fee_bps" = 500 AND "fee_fixed" = 30',
   },
 ];
 

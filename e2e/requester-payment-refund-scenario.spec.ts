@@ -40,8 +40,8 @@ function statusBadge(page: Page, status: string) {
   });
 }
 
-// seed 的付款金额：fee $6.30 = 5% + $0.30，显式 seed、UI 照付款记录显示，
-// 与现行默认费率算出的 NZ$12.30 无关（ADR 0004：Job 价格与 Service Fee 分开）。
+// seed 的付款金额：fee $6.30 = 5% + $0.30，与发布时按 Category 快照费率
+// 算出的一致（ADR 0004：Job 价格与 Service Fee 分开）。
 const PRICE_CENTS = 12_000;
 const FEE_CENTS = 630;
 

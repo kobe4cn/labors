@@ -1,1 +1,0 @@
-ALTER TABLE "worker_credentials" ADD COLUMN "reject_reason" text;
