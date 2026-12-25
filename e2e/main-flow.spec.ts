@@ -3628,6 +3628,121 @@ test.describe.serial("主链路", () => {
     );
   });
 
+  // #2809（UAT4 X8，票面 Browser check）：以 Organization 名义发布、还在
+  // 等离线扣款 webhook 的单，详情页状态签是「Processing payment」、价格
+  // 明细下方有扣款 info 提示，没有「Awaiting payment」状态签和 Pay now；
+  // 不刷新页面，扣款确认后轮询把状态签换成「Waiting for a worker」、提示
+  // 消失。e2e 跑生产构建、没有支付网关，UI 发布走不到：Org 单由
+  // saveJobAwaitingPayment 直接落成 pendingPayment（requesterId 是演示
+  // Organization、publishedBy 是 requester-1，与以 Organization 名义发布
+  // 落库的字段一致），webhook 的推进用测试进程直调 confirmJobPayment
+  // 代替（同 #1414 用例的付款恢复）。中间态在 iPhone 15（393×852）下
+  // 断言。另一张个人 pendingPayment 单做回归：仍是「Awaiting payment」
+  // 和 Pay now 链接，没有「Processing payment」。
+  test("详情页：Organization 名义待扣款显示「Processing payment」并自动更新，个人待付款单不变（#2809）", async () => {
+    const page = requesterPage!;
+    const demoOrg = await demoOrganization();
+    const preset = PRESET_CATEGORIES.find((c) => c.id === "general-repair");
+    if (!preset) {
+      throw new Error("PRESET_CATEGORIES 里没有 general-repair");
+    }
+    const saveAwaiting = (
+      requesterId: string,
+      title: string,
+      publishedBy?: string,
+    ) => {
+      const start = new Date(Date.now() + 24 * 60 * 60 * 1000);
+      return repo.saveJobAwaitingPayment(
+        {
+          requesterId,
+          title,
+          description: { text: "Awaiting payment.", lang: "en" },
+          price: assertCents(12_000),
+          timeWindow: {
+            start,
+            end: new Date(start.getTime() + 2 * 60 * 60 * 1000),
+          },
+          status: "open",
+          publishedAt: new Date(),
+          category: snapshotOf(preset),
+          ...(publishedBy === undefined ? {} : { publishedBy }),
+        },
+        { price: assertCents(12_000), fee: assertCents(630) },
+      );
+    };
+    const orgTitle = "E2E org charge processing job";
+    const orgJob = await saveAwaiting(demoOrg.id, orgTitle, "requester-1");
+    const personalTitle = "E2E personal awaiting payment job";
+    const personalJob = await saveAwaiting("requester-1", personalTitle);
+
+    const viewport = page.viewportSize();
+    await page.setViewportSize({ width: 393, height: 852 });
+    try {
+      await page.goto(`/requester/jobs/${orgJob.id}`);
+      await expect(page.getByRole("heading", { name: orgTitle })).toBeVisible();
+      const processing = page.getByText("Processing payment", { exact: true });
+      await expect(processing).toHaveCount(1);
+      await expect(processing).toBeVisible();
+      const notice = page.getByText(
+        "Charging the Organization's payment method",
+        { exact: true },
+      );
+      await expect(notice).toHaveCount(1);
+      await expect(notice.locator("..")).toContainText(
+        "We are charging the Organization's payment method. This page updates automatically — no need to refresh.",
+      );
+      await expect(
+        page.getByText("Awaiting payment", { exact: true }),
+      ).toHaveCount(0);
+      await expect(page.getByRole("link", { name: "Pay now" })).toHaveCount(0);
+
+      // 不刷新：页面里留个标记，状态推进后标记还在就说明没有整页重载。
+      await page.evaluate(() => {
+        (window as unknown as { __e2e2809?: boolean }).__e2e2809 = true;
+      });
+      await repo.setJobPaymentIntent(orgJob.id, "pi_e2e_2809");
+      await marketplace().confirmJobPayment(orgJob.id, "pi_e2e_2809");
+      const waiting = page.getByText("Waiting for a worker", { exact: true });
+      await expect(waiting).toHaveCount(1);
+      await expect(waiting).toBeVisible();
+      await expect(processing).toHaveCount(0);
+      await expect(notice).toHaveCount(0);
+      expect(
+        await page.evaluate(
+          () => (window as unknown as { __e2e2809?: boolean }).__e2e2809,
+        ),
+      ).toBe(true);
+    } finally {
+      if (viewport) {
+        await page.setViewportSize(viewport);
+      }
+    }
+
+    // 个人待付款单（回归）：状态签仍是「Awaiting payment」，有 Pay now。
+    await page.goto(`/requester/jobs/${personalJob.id}`);
+    await expect(
+      page.getByRole("heading", { name: personalTitle }),
+    ).toBeVisible();
+    const awaiting = page.getByText("Awaiting payment", { exact: true });
+    await expect(awaiting).toHaveCount(1);
+    await expect(awaiting).toBeVisible();
+    await expect(page.getByRole("link", { name: "Pay now" })).toHaveAttribute(
+      "href",
+      `/requester/jobs/${personalJob.id}/pay`,
+    );
+    await expect(
+      page.getByText("Processing payment", { exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByText("Charging the Organization's payment method", {
+        exact: true,
+      }),
+    ).toHaveCount(0);
+
+    // 收尾：Org 单已转 open，取消掉，不留在 Worker 的可抢列表里。
+    await cancelE2eJob(demoOrg.id, orgJob.id);
+  });
+
   // #506：zh-CN 的金额与时间窗口按新西兰格式显示——年月日、24 小时制
   // 补零、紧凑范围符，金额 NZ$ 前缀两位小数。夹具的时间窗口是相对时间，
   // 断言格式而非具体值。断言完切回英文，不把语言偏好漏给后面的步骤
