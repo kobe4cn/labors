@@ -813,6 +813,15 @@ export default function OperatorPayoutsPage() {
                 {t(lang, "operator.payouts.nothingToPay")}
               </p>
             ) : null}
+            {/* Bonus 候选名单入口（#2871，UAT 第四轮 Q5）：财务 Operator
+                的只读名单页；每行的发放链接与打款预填归 #2872。 */}
+            <Button
+              as="link"
+              to="/operator/bonus-candidates"
+              variant="secondary"
+            >
+              {t(lang, "operator.bonusCandidates.link")}
+            </Button>
             <Button
               type="button"
               onClick={() => setConfirmOpen(true)}
