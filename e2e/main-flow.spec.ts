@@ -43,6 +43,7 @@ import {
 } from "../app/i18n/datetime";
 import { detectContentLang } from "../app/i18n/content-lang";
 import { nzLocalToUtc } from "../app/i18n/nz-time";
+import { parseExpiryDate } from "../app/operator/credential-review-form";
 import { roundDistanceKm } from "../app/core/distance-rounding";
 import { haversineKm } from "../app/core/geo";
 import { lookupSuburb } from "../app/core/nz-suburbs";
@@ -20225,7 +20226,10 @@ test.describe.serial("主链路", () => {
       baseURL: process.env.E2E_BASE_URL,
     });
     const page = await context.newPage();
-    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    // 到期按 Operator 表单同一路径存成「最后一天的次日 NZ 00:00」，横幅
+    // 显示最后一天并写含当天（#2846）；最后一天取 7 天后，与墙钟是否跨午夜无关。
+    const lastDay = localDayKey(new Date(Date.now() + 7 * 24 * 60 * 60 * 1000));
+    const expiresAt = parseExpiryDate(lastDay, new Date())!;
     try {
       await login(page, bannedPhone, "/worker/me");
       // 没被 Ban：页面没有提示区块。
@@ -20248,7 +20252,7 @@ test.describe.serial("主链路", () => {
       await expect(notice).toHaveCount(1);
       await expect(notice.getByText("Paused from grabbing new jobs")).toBeVisible();
       await expect(
-        notice.getByText(`Until ${formatDateTime(expiresAt, "en")}`, {
+        notice.getByText(`Until ${formatDayKey(lastDay, "en")} (inclusive)`, {
           exact: true,
         }),
       ).toBeVisible();
@@ -20295,7 +20299,10 @@ test.describe.serial("主链路", () => {
       baseURL: process.env.E2E_BASE_URL,
     });
     const page = await context.newPage();
-    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    // 到期按 Operator 表单同一路径存成「最后一天的次日 NZ 00:00」，横幅
+    // 显示最后一天并写含当天（#2846）；最后一天取 7 天后，与墙钟是否跨午夜无关。
+    const lastDay = localDayKey(new Date(Date.now() + 7 * 24 * 60 * 60 * 1000));
+    const expiresAt = parseExpiryDate(lastDay, new Date())!;
     try {
       await login(page, bannedPhone, "/worker/jobs");
       // 没被 Ban：页面没有提示区块（空状态分支照常渲染，作为已加载标记）。
@@ -20318,7 +20325,7 @@ test.describe.serial("主链路", () => {
         notice.getByText("Paused from grabbing new jobs"),
       ).toBeVisible();
       await expect(
-        notice.getByText(`Until ${formatDateTime(expiresAt, "en")}`, {
+        notice.getByText(`Until ${formatDayKey(lastDay, "en")} (inclusive)`, {
           exact: true,
         }),
       ).toBeVisible();
