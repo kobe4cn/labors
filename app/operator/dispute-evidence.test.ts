@@ -637,15 +637,117 @@ describe("loadDisputeEvidence", () => {
       assignment.id,
     );
 
+    // 记录里的说明：source 是 record（#2805，页面据此不出「Requester
+    // 发起时填写的原因」标注）。
     expect(result!.dispute).toEqual({
       statement: {
         text: "Carpet was wet before I arrived, see photos.",
         lang: "en",
       },
       photos: record.photoRefs,
+      source: "record",
     });
     // 有记录但还没有裁决 / 打回：裁决状态未裁决。
     expect(result!.ruling.status).toBe("none");
+  });
+
+  // #2805（UAT R4 G5）：Requester 第二次打回时点「Open a Dispute」填的
+  // 原因与照片存在最后一条 Rejection 上、不写 Dispute 记录——dispute
+  // 区块回落到最后一条打回（不是第一条），页面不再显示空态。
+  it("两次打回、没有 Dispute 记录：dispute 回落到最后一条打回的原因与照片（source = requesterRejection）", async () => {
+    const assignment = await seedAssignment({
+      status: "disputed",
+      disputedAt: new Date("2026-12-13T23:00:00Z"),
+      rejections: [
+        {
+          reason: en("Part of the job is not finished as described, please redo it."),
+          photoRefs: ["reject-1"],
+          rejectedAt: new Date("2026-12-13T21:30:00Z"),
+        },
+        {
+          reason: en("Tiles still leak along the grout lines."),
+          photoRefs: ["reject-2", "reject-3"],
+          rejectedAt: new Date("2026-12-13T22:55:00Z"),
+        },
+      ],
+    });
+    const { viewer, chat, disputes } = await depsFor();
+
+    const result = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      assignment.id,
+    );
+
+    // 是最后一条（不是第一条）：两条原因、照片不同才区分得出来。
+    expect(result!.dispute).toEqual({
+      statement: { text: "Tiles still leak along the grout lines.", lang: "en" },
+      photos: ["reject-2", "reject-3"],
+      source: "requesterRejection",
+    });
+  });
+
+  // 「或记录没有说明」同样回落（ensure 惰性建出的空记录没有发起人与
+  // 说明，来源判断照走 disputeOrigin）。
+  it("两次打回、记录还没有说明：dispute 同样回落到最后一条打回", async () => {
+    const assignment = await seedAssignment({
+      status: "disputed",
+      disputedAt: new Date("2026-12-13T23:00:00Z"),
+      rejections: [
+        {
+          reason: en("First rejection."),
+          photoRefs: ["reject-1"],
+          rejectedAt: new Date("2026-12-13T21:30:00Z"),
+        },
+        {
+          reason: en("Second rejection, the Requester opened a Dispute."),
+          photoRefs: ["reject-2"],
+          rejectedAt: new Date("2026-12-13T22:55:00Z"),
+        },
+      ],
+    });
+    const { viewer, chat, disputes } = await depsFor();
+    await disputes.ensure(assignment.id);
+
+    const result = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      assignment.id,
+    );
+
+    expect(result!.dispute).toEqual({
+      statement: {
+        text: "Second rejection, the Requester opened a Dispute.",
+        lang: "en",
+      },
+      photos: ["reject-2"],
+      source: "requesterRejection",
+    });
+  });
+
+  // 只有一次打回（Requester 还没第二次打回发起）：不回落，页面照旧
+  // 显示空态。
+  it("只有一次打回、没有 Dispute 记录：dispute 仍是 undefined", async () => {
+    const assignment = await seedAssignment({
+      status: "disputed",
+      disputedAt: new Date("2026-12-13T23:00:00Z"),
+      rejections: [
+        {
+          reason: en("Only one rejection, no Dispute opened."),
+          photoRefs: ["reject-1"],
+          rejectedAt: new Date("2026-12-13T21:30:00Z"),
+        },
+      ],
+    });
+    const { viewer, chat, disputes } = await depsFor();
+
+    const result = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      assignment.id,
+    );
+
+    expect(result!.dispute).toBeUndefined();
   });
 
   it("已要求 Rework：ruling 下发打回人与时刻，确认人与确认时刻为空", async () => {

@@ -4433,6 +4433,227 @@ function createWorkerCredential(workerId: string, id: string) {
   };
 }
 
+// #2808（UAT4 X4）：只缺 Equipment 时直链打开详情不再 404，改显示说明
+// 卡——命令层 missingEquipmentForJob 只在这条例外成立时返回缺的 id；
+// 有任何别的不可见原因（Block、Service Area、Category、Favorite 专属
+// 期、非 open）照旧 undefined，详情页 404，不借说明卡泄露原因。
+describe("missingEquipmentForJob：只缺 Equipment 的直链说明（#2808，UAT4 X4）", () => {
+  // 没有全部装备的 Worker 资料：常驻照夹具（Ōtāhuhu、50km），Category
+  // 全选，装备只留 car / ute（少 van 和 trailer）。
+  async function savePartialEquipmentProfile(repo: InMemoryRepository) {
+    await repo.saveWorkerProfile({
+      userId: "worker-1",
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+      equipment: ["car", "ute"],
+    });
+  }
+
+  it("只缺 Equipment：返回缺的 id（顺序照 Job 的 requiredEquipment）；列表 / 详情 / grab 照旧不可见，装备补齐后 undefined", async () => {
+    const { repo, marketplace } = setup();
+    await savePartialEquipmentProfile(repo);
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+    const job = await requester.publishJob({
+      ...publishInput(),
+      categoryId: "general-repair",
+      address: ADDRESS,
+      requiredEquipment: ["van", "trailer"],
+    });
+
+    // 缺 Equipment 的可抢列表 / 详情 / grab 行为不变（#474 的口径），
+    // 只有 missingEquipmentForJob 给出缺的 id（顺序照 requiredEquipment）。
+    await expect(worker.listOpenJobs()).resolves.toEqual([]);
+    await expect(worker.getJob(job.id)).resolves.toBeUndefined();
+    await expectStatus("缺 Equipment 的 Worker grab", 404, () =>
+      worker.grab(job.id),
+    );
+    await expect(worker.missingEquipmentForJob(job.id)).resolves.toEqual([
+      "van",
+      "trailer",
+    ]);
+
+    // 装备补齐（夹具给全部装备）：不再缺，返回 undefined，详情恢复可见。
+    await saveWorkerProfileFixture(repo, "worker-1");
+    await expect(
+      worker.missingEquipmentForJob(job.id),
+    ).resolves.toBeUndefined();
+    await expect(worker.getJob(job.id)).resolves.toMatchObject({ id: job.id });
+  });
+
+  it("装备齐全：undefined（不算缺，详情本来就能打开）", async () => {
+    const { repo, marketplace } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+    const job = await requester.publishJob({
+      ...publishInput(),
+      categoryId: "general-repair",
+      address: ADDRESS,
+      requiredEquipment: ["van", "trailer"],
+    });
+    await expect(worker.getJob(job.id)).resolves.toMatchObject({ id: job.id });
+    await expect(
+      worker.missingEquipmentForJob(job.id),
+    ).resolves.toBeUndefined();
+  });
+
+  it("Job 不存在：undefined（与不可见同口径）", async () => {
+    const { marketplace } = setup();
+    const worker = commandsFor(USERS.worker, marketplace);
+    await expect(
+      worker.missingEquipmentForJob("no-such-job"),
+    ).resolves.toBeUndefined();
+  });
+
+  it("非 Worker 角色：undefined（只有 Worker 可调）", async () => {
+    const { repo, marketplace } = setup();
+    await savePartialEquipmentProfile(repo);
+    const requester = commandsFor(USERS.requester, marketplace);
+    const job = await requester.publishJob({
+      ...publishInput(),
+      categoryId: "general-repair",
+      address: ADDRESS,
+      requiredEquipment: ["van"],
+    });
+    await expect(
+      requester.missingEquipmentForJob(job.id),
+    ).resolves.toBeUndefined();
+    const operator = commandsFor(USERS.operator, marketplace);
+    await expect(
+      operator.missingEquipmentForJob(job.id),
+    ).resolves.toBeUndefined();
+  });
+
+  it("缺 Equipment 且被该 Requester Block：undefined（照旧 404，不泄露被 Block）", async () => {
+    const { repo, marketplace } = setup();
+    await savePartialEquipmentProfile(repo);
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+    const job = await requester.publishJob({
+      ...publishInput(),
+      categoryId: "general-repair",
+      address: ADDRESS,
+      requiredEquipment: ["van"],
+    });
+    // markWorker 要求 Worker 账号存在（requester-marks 的前置）。
+    await createWorker(repo, "worker-1", "+64210000002");
+    await requester.markWorker("worker-1", "block");
+    await expect(worker.getJob(job.id)).resolves.toBeUndefined();
+    await expect(
+      worker.missingEquipmentForJob(job.id),
+    ).resolves.toBeUndefined();
+  });
+
+  it("缺 Equipment 且不在 Service Area：undefined（照旧 404，不泄露位置距离）", async () => {
+    const { repo, marketplace } = setup();
+    // 常驻 Christchurch：Ōtāhuhu 的 Job 远超 50km。
+    await repo.saveWorkerProfile({
+      userId: "worker-1",
+      homeSuburb: "Riccarton",
+      homeCity: "Christchurch",
+      radiusKm: 50,
+      categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+      equipment: ["car", "ute"],
+    });
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+    const job = await requester.publishJob({
+      ...publishInput(),
+      categoryId: "general-repair",
+      address: ADDRESS,
+      requiredEquipment: ["van"],
+    });
+    await expect(worker.getJob(job.id)).resolves.toBeUndefined();
+    await expect(
+      worker.missingEquipmentForJob(job.id),
+    ).resolves.toBeUndefined();
+  });
+
+  it("缺 Equipment 且 Category 不符：undefined（照旧 404，不泄露原因）", async () => {
+    const { repo, marketplace } = setup();
+    await repo.saveWorkerProfile({
+      userId: "worker-1",
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      // Category 只留 gardening：general-repair 的单对它不可见。
+      categoryIds: ["gardening"],
+      equipment: ["car", "ute"],
+    });
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+    const job = await requester.publishJob({
+      ...publishInput(),
+      categoryId: "general-repair",
+      address: ADDRESS,
+      requiredEquipment: ["van"],
+    });
+    await expect(worker.getJob(job.id)).resolves.toBeUndefined();
+    await expect(
+      worker.missingEquipmentForJob(job.id),
+    ).resolves.toBeUndefined();
+  });
+
+  it("缺 Equipment 且在 Favorite 专属期内（非 Favorite）：undefined；拨过专属期后返回缺的 id", async () => {
+    const { repo, marketplace, clock } = setup();
+    await savePartialEquipmentProfile(repo);
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+    // 发布时该 owner 已有 Favorite（worker-2）：新 Job 进入 Favorite
+    // 专属期，非 Favorite 的 worker-1 暂时不可见。Favorite 候选要求
+    // 持有资料（可见性判定要 Category / Service Area / Equipment），
+    // worker-2 照夹具补齐。
+    await createWorker(repo, "worker-2", "+64210000003");
+    await saveWorkerProfileFixture(repo, "worker-2");
+    await requester.markWorker("worker-2", "favorite");
+    const job = await requester.publishJob({
+      ...publishInput(),
+      categoryId: "general-repair",
+      address: ADDRESS,
+      requiredEquipment: ["van"],
+    });
+    expect((await repo.getJobOpenPhase(job.id))?.favoriteUntil).toEqual(
+      new Date(NOW.getTime() + 30 * 60_000),
+    );
+    await expect(worker.getJob(job.id)).resolves.toBeUndefined();
+    await expect(
+      worker.missingEquipmentForJob(job.id),
+    ).resolves.toBeUndefined();
+
+    // 拨过专属期：剩下的唯一不可见原因是缺 Equipment，说明卡数据放行。
+    clock.advance(30 * 60_000);
+    await expect(worker.getJob(job.id)).resolves.toBeUndefined();
+    await expect(worker.missingEquipmentForJob(job.id)).resolves.toEqual([
+      "van",
+    ]);
+  });
+
+  it("缺 Equipment 且 Job 已不是 open（被抢走）：undefined（照旧 404）", async () => {
+    const { repo, marketplace } = setup();
+    await savePartialEquipmentProfile(repo);
+    await createWorker(repo, "worker-2", "+64210000003");
+    await saveWorkerProfileFixture(repo, "worker-2");
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+    const equipped = commandsAs(marketplace, "worker", "worker-2");
+    const job = await requester.publishJob({
+      ...publishInput(),
+      categoryId: "general-repair",
+      address: ADDRESS,
+      requiredEquipment: ["van"],
+    });
+    await equipped.grab(job.id);
+    expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+    await expect(worker.getJob(job.id)).resolves.toBeUndefined();
+    await expect(
+      worker.missingEquipmentForJob(job.id),
+    ).resolves.toBeUndefined();
+  });
+});
+
 describe("Requester 对 Worker 的 Favorite / Block 标记（#874）", () => {
 
   it("markWorker / unmarkWorker / listWorkerMarks：标记、按 workerId 升序返回、后写覆盖、取消；owner 固定是会话用户（#874）", async () => {

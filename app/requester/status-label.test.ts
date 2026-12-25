@@ -39,6 +39,12 @@ describe("requesterStatusKey", () => {
         const text = dictionaries[lang][key];
         expect(text, `${lang} 缺 key ${key}`).toBeTruthy();
       }
+      // orgCharge 变体（#2809）：只有 pendingPayment 换 key，其余回落，
+      // 两本字典同样都得有非空文案。
+      const orgKey = requesterStatusKey(status, false, { orgCharge: true });
+      for (const lang of ["en", "zh-CN"] as const) {
+        expect(dictionaries[lang][orgKey], `${lang} 缺 key ${orgKey}`).toBeTruthy();
+      }
     }
   });
 
@@ -60,6 +66,40 @@ describe("requesterStatusKey", () => {
         `common.status.${status}`,
       );
     }
+  });
+
+  it("pendingPayment 带 orgCharge 换成 requester.status.processingPayment（#2809）", () => {
+    expect(
+      requesterStatusKey("pendingPayment", false, { orgCharge: true }),
+    ).toBe("requester.status.processingPayment");
+    expect(
+      requesterStatusKey("pendingPayment", false, { orgCharge: false }),
+    ).toBe("common.status.pendingPayment");
+    expect(requesterStatusKey("pendingPayment", false)).toBe(
+      "common.status.pendingPayment",
+    );
+  });
+
+  it("orgCharge 只影响 pendingPayment：其余状态照旧", () => {
+    expect(requesterStatusKey("open", false, { orgCharge: true })).toBe(
+      "requester.status.open",
+    );
+    expect(requesterStatusKey("grabbed", false, { orgCharge: true })).toBe(
+      "requester.status.grabbed",
+    );
+    expect(requesterStatusKey("cancelled", false, { orgCharge: true })).toBe(
+      "common.status.cancelled",
+    );
+  });
+
+  it("中英文下 orgCharge 的 pendingPayment 是「Processing payment / 付款处理中」，且不是「Awaiting payment」", () => {
+    const key = requesterStatusKey("pendingPayment", false, {
+      orgCharge: true,
+    });
+    expect(t("en", key)).toBe("Processing payment");
+    expect(t("zh-CN", key)).toBe("付款处理中");
+    expect(t("en", key)).not.toBe(t("en", "common.status.pendingPayment"));
+    expect(t("zh-CN", key)).not.toBe(t("zh-CN", "common.status.pendingPayment"));
   });
 
   it("送货类 checkedIn 换成取货文案 common.status.pickedUp（#958 拆 3）", () => {

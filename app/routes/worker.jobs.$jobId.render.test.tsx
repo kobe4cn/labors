@@ -19,8 +19,10 @@ import type { BadgeStatus } from "../ui/status-badge";
 
 // 与 worker.jobs.$jobId.tsx loader 下发的结构一致（timeWindow 已格式化；
 // 质保天数来自发布时的 Category 快照，#329；myAssignmentId 只在本单
-// Worker 时非空，#578）。
+// Worker 时非空，#578）。#2808 起 loader 按 kind 区分完整详情与只缺
+// Equipment 的说明卡两个分支。
 const DETAIL = {
+  kind: "detail" as const,
   title: "Garden tidy-up",
   description: { text: "Mow the lawn", lang: "en" },
   // #807 译文：undefined 键序列化后消失，按可选处理。
@@ -81,8 +83,15 @@ const DELIVERY = {
   pickupToDropoffKm: 6 as RoundedDistanceKm,
 };
 
+// 只缺 Equipment 的说明卡（#2808，UAT4 X4）：loader 数据只有 kind /
+// lang / missingEquipment，不带 Job 的任何字段。
+type EQUIPMENT_MISSING = {
+  kind: "equipmentMissing";
+  missingEquipment: string[];
+};
+
 function renderDetail(
-  loaderData: typeof DETAIL,
+  loaderData: typeof DETAIL | EQUIPMENT_MISSING,
   lang: Lang = "en",
   actionData?:
     | { taken: true }
@@ -1212,4 +1221,64 @@ describe("/worker/jobs/:jobId 渲染：Job 发布照片（#2268）", () => {
       expect(images(html)).toEqual([]);
     },
   );
+});
+
+// #2808（UAT4 X4）：只缺 Equipment 的说明卡分支——组件只返回一张
+// warning Alert，没有详情主体、没有 Grab 表单。卡后只剩布局收尾标签
+// 与底栏 TabBar（`<nav` 起，里面也有指向 /worker/me 的导航项），所以
+// 卡内容切到 `<nav` 为止，链接的唯一性在这个切片里断言才不被导航误中。
+describe("/worker/jobs/:jobId 渲染：只缺 Equipment 的说明卡（#2808，UAT4 X4）", () => {
+  function equipmentCard(html: string): string {
+    // 先断言卡存在且唯一，再切内容。
+    expect(html.match(/role="alert"/g)).toHaveLength(1);
+    return html.slice(html.indexOf('role="alert"'), html.indexOf("<nav"));
+  }
+
+  function cardLinkToMe(html: string): string[] {
+    return html.match(/<a\b[^>]*href="\/worker\/me"[^>]*>[\s\S]*?<\/a>/g) ?? [];
+  }
+
+  it("en：恰好一张卡，列出缺的 Equipment 名称与去 /worker/me 的链接；不出现 Job 内容与 Grab 表单", () => {
+    const html = renderDetail(
+      { kind: "equipmentMissing", missingEquipment: ["van", "trailer"] },
+      "en",
+    );
+
+    const card = equipmentCard(html);
+    expect(card).toContain("Equipment required");
+    expect(card).toContain(
+      "This job needs the following equipment. Add it to your profile to see and grab the job:",
+    );
+    // 缺的 Equipment 按 common.equipment.* 翻译成列表项。
+    expect(card).toContain("<li>Van</li>");
+    expect(card).toContain("<li>Trailer</li>");
+    // 唯一的补充入口是指向 /worker/me 的链接（文案在链接内）。
+    const link = cardLinkToMe(card);
+    expect(link).toHaveLength(1);
+    expect(link[0]).toContain("Add equipment");
+    // 不泄露 Job 的任何内容，也没有可提交的 Grab 表单。
+    expect(html).not.toContain("<form");
+    expect(html).not.toContain("Garden tidy-up");
+    expect(html).not.toContain("Mow the lawn");
+    expect(html).not.toContain("You receive");
+    expect(html).not.toContain("Mount Eden, Auckland");
+    expect(html).not.toContain("Grab this job");
+  });
+
+  it("zh-CN：标题、正文与 Equipment 名称按 zh 字典显示，链接指向 /worker/me", () => {
+    const html = renderDetail(
+      { kind: "equipmentMissing", missingEquipment: ["van", "trailer"] },
+      "zh-CN",
+    );
+
+    const card = equipmentCard(html);
+    expect(card).toContain("需要 Equipment");
+    expect(card).toContain("这张单需要以下 Equipment，在资料里补充后就能查看和抢单：");
+    expect(card).toContain("<li>厢式货车</li>");
+    expect(card).toContain("<li>Trailer</li>");
+    const link = cardLinkToMe(card);
+    expect(link).toHaveLength(1);
+    expect(link[0]).toContain("去补充 Equipment");
+    expect(html).not.toContain("<form");
+  });
 });
