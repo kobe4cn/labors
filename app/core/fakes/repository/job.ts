@@ -841,6 +841,25 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
       .map(copyJob);
   }
 
+  async getLatestPublishedJobForRequester(
+    requesterId: string,
+  ): Promise<Job | undefined> {
+    // 口径对齐 PG：publishedAt 降序、同值按 id 升序取第一张。
+    const [latest] = [...this.jobs.values()]
+      .filter(
+        (job) =>
+          job.requesterId === requesterId &&
+          job.status !== "pendingPayment" &&
+          job.status !== "paymentFailed",
+      )
+      .sort(
+        (a, b) =>
+          b.publishedAt.getTime() - a.publishedAt.getTime() ||
+          (a.id < b.id ? -1 : 1),
+      );
+    return latest === undefined ? undefined : copyJob(latest);
+  }
+
   async updateJob(job: Job): Promise<Job> {
     const previous = this.jobs.get(job.id);
     if (previous === undefined) {
