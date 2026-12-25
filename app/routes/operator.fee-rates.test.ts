@@ -768,6 +768,55 @@ describe("action：撤销", () => {
     expect(data.current.paymentFee).toBe("2% + NZ$0.06");
   });
 
+  // 目标 createdAt 等于「现在」时，max(now, 目标.createdAt + 1ms) 走 +1ms 那边：
+  // 少了这 1ms，撤销行与目标同毫秒，「已被替代」的严格更晚判定失效，
+  // 撤销等于没撤，到点后生效的仍是被撤那条的费率。
+  it("目标 createdAt 等于现在：撤销行 createdAt = 目标 + 1ms，目标显示已被替代，到点后生效旧值", async () => {
+    const { operatorFeeRates } = await loadRoute();
+    const cookie = await loginFinance();
+    await appendSchedule({
+      effectiveFrom: T1,
+      rates: OTHER_RATES,
+      createdBy: "operator-1",
+      createdAt: new Date("2026-12-24T00:00:00.000Z"),
+    });
+    await appendSchedule({
+      effectiveFrom: T2,
+      rates: RATES_B,
+      createdBy: "operator-1",
+      createdAt: ACTION_NOW,
+    });
+    const target = (await state.repo!.listFeeRateSchedules()).find(
+      (s) => s.effectiveFrom.getTime() === T2.getTime(),
+    )!;
+    expect(target.createdAt.getTime()).toBe(ACTION_NOW.getTime());
+
+    vi.setSystemTime(ACTION_NOW);
+    const result = (await operatorFeeRates.action(
+      actionArgs(revokeForm(target.id), { Cookie: cookie }),
+    )) as Response;
+    expect(result.status).toBe(302);
+
+    const appended = (await state.repo!.listFeeRateSchedules()).find(
+      (s) => s.effectiveFrom.getTime() === T2.getTime() && s.id !== target.id,
+    )!;
+    expect(appended.createdAt.getTime()).toBe(target.createdAt.getTime() + 1);
+
+    const data = await operatorFeeRates.loader(
+      loaderArgs({ Cookie: cookie }),
+    );
+    const targetRow = data.pending.find((row) => row.id === target.id)!;
+    expect(targetRow.superseded).toBe(true);
+
+    vi.setSystemTime(new Date(T2.getTime() + 60_000));
+    const later = await operatorFeeRates.loader(
+      loaderArgs({ Cookie: cookie }),
+    );
+    // A 的费率（撤销前一刻的值），不是被撤 B 的 9% / 3% + NZ$0.10。
+    expect(later.current.serviceFee).toBe("1% + NZ$0.05");
+    expect(later.current.paymentFee).toBe("2% + NZ$0.06");
+  });
+
   it("撤销已生效的排期：400（notRevocable），不写库", async () => {
     const { operatorFeeRates } = await loadRoute();
     const cookie = await loginFinance();
