@@ -627,3 +627,60 @@ describe("迁移白名单只放行 0096 的那一句 DROP CONSTRAINT（#2559，#
     expect(sql).toContain("no_show_verdict_events is append-only");
   });
 });
+
+describe("迁移白名单只放行 0102 的那一句 UPDATE（#2884，仍是默认费率 500/30 的 Category 改跟随全局）", () => {
+  const whitelistedSql =
+    'UPDATE "categories" SET "fee_follows_global" = true WHERE "fee_bps" = 500 AND "fee_fixed" = 30;';
+
+  it("白名单句子在 0102_ 文件里放行", () => {
+    expect(forbiddenIn("0102_anything.sql", whitelistedSql)).toEqual([]);
+  });
+
+  it("同一句换一个文件名就失败（0032_ 的 UPDATE 白名单不串用）", () => {
+    for (const file of ["0103_next_one.sql", "0032_anything.sql"]) {
+      const violations = forbiddenIn(file, whitelistedSql);
+      expect(violations.length).toBeGreaterThan(0);
+      expect(violations.join("；")).toContain("UPDATE");
+    }
+  });
+
+  it("放宽 WHERE 条件（去掉任一个等值条件）或改数值都失败", () => {
+    for (const sql of [
+      whitelistedSql.replace(' AND "fee_fixed" = 30', ""),
+      whitelistedSql.replace('WHERE "fee_bps" = 500 AND ', "WHERE "),
+      whitelistedSql.replace('"fee_bps" = 500', '"fee_bps" = 600'),
+    ]) {
+      expect(forbiddenIn("0102_anything.sql", sql).length).toBeGreaterThan(0);
+    }
+  });
+
+  it("白名单文件里另有一句 UPDATE 也失败", () => {
+    const sql = `${whitelistedSql}\n--> statement-breakpoint\nUPDATE "categories" SET "fee_bps" = 500;`;
+    expect(forbiddenIn("0102_anything.sql", sql).length).toBeGreaterThan(0);
+  });
+
+  it("真实的 0102 迁移确实依赖白名单：UPDATE 只此一句、在加列之后，且加列默认 false", () => {
+    const files = migrationFiles().filter((name) => name.startsWith("0102_"));
+    expect(files, "drizzle/ 下应有且只有一个 0102_ 迁移").toHaveLength(1);
+    const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
+    expect(forbiddenIn(files[0], sql)).toEqual([]);
+    // 同一内容换成别的文件名就必须报违规——去掉白名单逻辑时这条变红
+    expect(
+      forbiddenIn("0099_not_whitelisted.sql", sql).length,
+    ).toBeGreaterThan(0);
+    // 加列默认 false（单独设置）：不能用列默认 true 代替 UPDATE，
+    // 那会把改过费率的行一起标成跟随全局
+    expect(sql).toContain(
+      'ALTER TABLE "categories" ADD COLUMN "fee_follows_global" boolean DEFAULT false NOT NULL;',
+    );
+    // UPDATE 恰好一句（0037 的四句放行不适用这里），在加列之后
+    expect(sql.match(/UPDATE/g)).toHaveLength(1);
+    const addColumn = sql.indexOf('ADD COLUMN "fee_follows_global"');
+    const update = sql.indexOf('UPDATE "categories" SET "fee_follows_global"');
+    expect(update).toBeGreaterThan(addColumn);
+    // WHERE 两个条件都查：改过任一项费率的行保持单独设置
+    expect(sql).toContain(
+      'WHERE "fee_bps" = 500 AND "fee_fixed" = 30',
+    );
+  });
+});

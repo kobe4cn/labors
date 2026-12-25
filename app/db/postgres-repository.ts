@@ -378,6 +378,11 @@ function categoryFromRow(row: CategoryRow): Category {
   if (row.requiredCredential !== null) {
     category.requiredCredential = row.requiredCredential;
   }
+  // #2884：列 false 不放键——「没有这个键 = 单独设置」（与 priceGuide /
+  // names 同约定），存 true 才写键。
+  if (row.feeFollowsGlobal) {
+    category.feeFollowsGlobal = true;
+  }
   return category;
 }
 
@@ -407,6 +412,10 @@ function categoryValues(category: Category) {
     ...(category.noShowGraceMinutes === undefined
       ? {}
       : { noShowGraceMinutes: category.noShowGraceMinutes }),
+    // #2884 与 noShowGrace 相反：false / 不带键都显式写列 false——
+    // saveCategory 的 upsert 用 set: values，覆盖保存不带键要回到
+    // 「单独设置」，不能保留上一次的 true。
+    feeFollowsGlobal: category.feeFollowsGlobal ?? false,
   };
 }
 

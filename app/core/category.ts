@@ -75,6 +75,10 @@ function preset(
     serviceFeeRate: { ...DEFAULT_SERVICE_FEE_RATE },
     evidenceType: params.evidenceType,
     active: true,
+    // 预置都是默认费率（500/30），迁移 0102 后全部「跟随全局」（#2884，
+    // 2026-12-25 用户拍板）：与迁移后的库态一致，listCategories 的期望值
+    // 自动带该键。
+    feeFollowsGlobal: true,
     // 只在设了时写键：其余预置没有 requiredCredential 键。
     ...(params.requiredCredential === undefined
       ? {}

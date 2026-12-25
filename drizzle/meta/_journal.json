@@ -715,6 +715,13 @@
       "when": 1798210811538,
       "tag": "0101_fee_rate_schedules",
       "breakpoints": true
+    },
+    {
+      "idx": 102,
+      "version": "7",
+      "when": 1798214514831,
+      "tag": "0102_category_fee_follows_global",
+      "breakpoints": true
     }
   ]
 }

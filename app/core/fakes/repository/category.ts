@@ -33,14 +33,20 @@ function withNoShowGrace(
 
 /** Category 的嵌套结构（费率、Price Guide、names）也要复制，防止外部改到存储。 */
 function copyCategory(category: Category): Category {
+  // feeFollowsGlobal 只有 true 才保留键（#2884）：PG 的 categoryValues
+  // 把 false / 无键都写成列 false、categoryFromRow 只在列为 true 时放
+  // 键，读回没有这个键；整对象展开会把 false 原样存下，与 PG 契约
+  // 不一致（「没有这个键 = 单独设置」）。
+  const { feeFollowsGlobal, ...rest } = category;
   return {
-    ...category,
+    ...rest,
     serviceFeeRate: { ...category.serviceFeeRate },
     ...(category.priceGuide === undefined
       ? {}
       : { priceGuide: { ...category.priceGuide } }),
     // names 浅拷贝成新对象：调用方改副本不动存储（ADR 0008）。
     ...(category.names === undefined ? {} : { names: { ...category.names } }),
+    ...(feeFollowsGlobal === true ? { feeFollowsGlobal: true } : {}),
   };
 }
 
