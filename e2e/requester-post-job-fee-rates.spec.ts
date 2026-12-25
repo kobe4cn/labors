@@ -1,0 +1,306 @@
+// 费率（3b/6）场景 e2e（#2940，照父票 #2878 的 Scenario）：Requester 从
+// 导航「发布」进发布页，合计卡的 Service Fee 按所选 Category 的生效费率
+// 显示——跟随全局的预置 house-cleaning 是 5% + $0（NZ$120 单收 NZ$6.00、
+// 合计 NZ$126.00），单独设置 6% + $0.50 的测试 Category 收 NZ$7.70、合计
+// NZ$127.70；两步提交（确认 → Post at this price）发布成功跳付款页，库
+// 里付款记录的 fee 与合计卡一致，快照记当时的 serviceFeeRate 与
+// paymentFeeRate；最后两机型（iPhone 15 / Pixel 8）截图合计卡。
+//
+// 收款实例：e2e 的主服务收款开关关着（run.ts），UI 发布 intent=publish 会
+// 503，所以全流程打收款实例（E2E_PAYMENT_BASE_URL，STRIPE_ALLOW_TEST_KEYS=
+// "true"，Stripe 调用由 run.ts 的外部服务桩接住）——发布落在收款实例后
+// Job 是 pendingPayment（无 webhook），清理时测试进程直调
+// confirmJobPayment 转 open 再取消（写法同 job-photos-scenario 的
+// afterAll，只是先补到账确认）。
+//
+// 账号：+64210002940（Requester），不与别的文件共用（发码 60 秒限频，整场
+// 只登录一次，写法同 top-up-walkthrough）。建号前查重再插：用例超时
+// Playwright 会重启 worker、对同一个共享库重跑，直接插会撞 users 手机号
+// 唯一约束。
+//
+// 测试 Category：saveCategory 覆盖式 upsert（id 固定 test-fee-rates-2940），
+// 从预置 house-cleaning spread、只改费率与「跟随全局」——不与 main-flow
+// 改过的 Category 冲突。不给全局费率加排期：排期表只追加，同一次运行的
+// 并行 spec 都按全局生效费率算，追加会改变别人（main-flow 等）的金额。
+import { expect, test, type BrowserContext, type Page } from "@playwright/test";
+
+import { PRESET_CATEGORIES } from "../app/core/category";
+
+import { marketplace, repo } from "./support/db";
+import { cancelE2eJob } from "./support/flow";
+import { pngSize } from "./support/job-map";
+import { switchLang } from "./support/lang";
+import { loginSoon } from "./support/login";
+import { clickNav, forbidDirectNavigation } from "./support/navigation";
+import { fullPageScreenshot } from "./support/screenshot";
+
+const PAYMENT_BASE_URL = process.env.E2E_PAYMENT_BASE_URL;
+if (PAYMENT_BASE_URL === undefined) {
+  throw new Error(
+    "e2e 缺少 E2E_PAYMENT_BASE_URL：应由 npm run e2e（e2e/run.ts）注入收款实例地址",
+  );
+}
+
+const DESKTOP = { width: 1280, height: 720 };
+
+/** 票面指定的两台手机（合计卡截图）。 */
+const DEVICES = [
+  { key: "iphone15", viewport: { width: 393, height: 852 }, dpr: 3 },
+  { key: "pixel8", viewport: { width: 412, height: 915 }, dpr: 2.625 },
+] as const;
+
+const REQUESTER = {
+  phone: "+64210002940",
+  role: "requester",
+  displayName: "E2E Fee Rates Requester 2940",
+} as const;
+
+/** 单独设置费率的测试 Category：6% + $0.50，不跟随全局。 */
+const TEST_CATEGORY_ID = "test-fee-rates-2940";
+const TEST_CATEGORY_NAME = "E2E fee rates category 2940";
+
+/** 发布页价格框填的字符串与两张单的标题。 */
+const PRICE_INPUT = "120";
+const PRICE_CENTS = 12_000;
+const GLOBAL_TITLE = "E2E fee rates global job";
+const CUSTOM_TITLE = "E2E fee rates custom job";
+
+const GLOBAL_FEE_TEXT = "NZ$6.00";
+const GLOBAL_TOTAL_TEXT = "NZ$126.00";
+const CUSTOM_FEE_TEXT = "NZ$7.70";
+const CUSTOM_TOTAL_TEXT = "NZ$127.70";
+
+const REQUESTER_NAV = /^Requester main navigation$/;
+const POST_JOB_ITEM = /^Post a job$/;
+
+let requesterId: string | undefined;
+let context: BrowserContext | undefined;
+let page: Page | undefined;
+/** 本场 UI 发布的 Job：afterAll 里补到账确认转 open 再取消（见文件头）。 */
+const publishedJobIds: string[] = [];
+
+/**
+ * 合计卡 = main 里含「Service Fee」标签的那张 bg-card。价格输入卡的
+ * Field label 也叫「Job price」，不能用 Job price 定位卡；价格 help 文案
+ * 里虽提到 Service Fee，但那是整句文本，exact 匹配不受影响。行 = 标签的
+ * 父级 flex 行（app/ui/price-breakdown.tsx 的 Row），金额断言在行上，
+ * 写法同 main-flow 的 expectPriceRows。
+ */
+async function expectTotalCard(
+  page: Page,
+  feeText: string,
+  totalText: string,
+): Promise<void> {
+  const card = page
+    .locator("main .bg-card")
+    .filter({ has: page.getByText("Service Fee", { exact: true }) });
+  await expect(card).toHaveCount(1);
+  await expect(card).toBeVisible();
+  for (const [label, amount] of [
+    ["Job price", "NZ$120.00"],
+    ["Service Fee", feeText],
+    ["Total due", totalText],
+  ] as const) {
+    const label$ = card.getByText(label, { exact: true });
+    await expect(label$).toHaveCount(1);
+    await expect(label$.locator("..")).toContainText(amount);
+  }
+}
+
+/** 发布页填表（Category + 内容 + 地址 + 价格）。 */
+async function fillPostJobForm(
+  page: Page,
+  categoryId: string,
+  title: string,
+): Promise<void> {
+  await page.locator('select[name="categoryId"]').selectOption(categoryId);
+  await page.locator('input[name="title"]').fill(title);
+  await page
+    .locator('textarea[name="description"]')
+    .fill("Published to check the effective Service Fee rate.");
+  await page.locator('input[name="addressStreet"]').fill("1 Main St");
+  await page.locator('input[name="addressSuburb"]').fill("Ōtāhuhu");
+  await page.locator('input[name="addressCity"]').fill("Auckland");
+  await page.locator('input[name="addressPostcode"]').fill("1062");
+  await page.locator('input[name="price"]').fill(PRICE_INPUT);
+}
+
+test.beforeAll(async ({ browser }) => {
+  // 建号查重再插（理由见文件头）；saveCategory 是覆盖式 upsert，重跑
+  // 幂等。测试 Category 从预置 spread，补齐全部必填参数，只改费率与
+  // 跟随标记（feeFollowsGlobal: false = 单独设置）。
+  if ((await repo.getUserByPhone(REQUESTER.phone)) === undefined) {
+    await repo.createUser(REQUESTER);
+  }
+  requesterId = (await repo.getUserByPhone(REQUESTER.phone))!.id;
+  const houseCleaning = PRESET_CATEGORIES.find(
+    (category) => category.id === "house-cleaning",
+  );
+  if (houseCleaning === undefined) {
+    throw new Error("预置 Category 里找不到 house-cleaning");
+  }
+  await repo.saveCategory({
+    ...houseCleaning,
+    id: TEST_CATEGORY_ID,
+    names: { en: TEST_CATEGORY_NAME },
+    serviceFeeRate: { bps: 600, fixed: 50 },
+    feeFollowsGlobal: false,
+  });
+  // 全流程打收款实例（文件头）：发布 intent=publish 在主服务会 503。
+  context = await browser.newContext({
+    baseURL: PAYMENT_BASE_URL,
+    viewport: DESKTOP,
+  });
+  page = await context.newPage();
+  // Payment Element 要从 js.stripe.com 加载，CI 不连外网：挡掉，付款页的
+  // 金额行是服务端渲染的，不依赖它（写法同 top-up-walkthrough）。
+  await page.route("https://js.stripe.com/**", (route) => route.abort());
+});
+
+test.afterAll(async () => {
+  // UI 发布的单落在收款实例、没有 webhook，停在 pendingPayment：测试进程
+  // 直调 confirmJobPayment（无 webhook 的现行做法，同 main-flow #1414 用例）
+  // 转 open，再取消，不留在所有 Worker 的可抢列表里。
+  for (const jobId of [...new Set(publishedJobIds)]) {
+    try {
+      const job = await repo.getJob(jobId);
+      if (job?.status === "pendingPayment") {
+        const payment = await repo.getJobPayment(jobId);
+        await marketplace().confirmJobPayment(jobId, payment?.paymentIntentId);
+      }
+      if ((await repo.getJob(jobId))?.status === "open" && requesterId !== undefined) {
+        await cancelE2eJob(requesterId, jobId);
+      }
+    } catch (error) {
+      console.error(`清理 Job ${jobId} 失败：${String(error)}`);
+    }
+  }
+  if (context !== undefined) {
+    await context.close();
+  }
+});
+
+test("场景：跟随全局的预置 Category 发布 NZ$120，合计卡 Service Fee NZ$6.00，库 fee 600、快照 500/0（#2940）", async () => {
+  // 登录 + 建号查重 + 语言可能要等限频窗口：一次 e2e 里 30 秒不够。
+  test.setTimeout(180_000);
+  const requesterPage = page!;
+  // 发码 60 秒限频：worker 重启后的重跑撞 too_soon 时等出窗口重试一次。
+  await loginSoon(requesterPage, REQUESTER.phone, "/");
+  // 本用例断言英文文案；走真实的 /lang action 切回英文（写法同
+  // requester-post-job-field-errors）。
+  await switchLang(requesterPage, "en");
+  forbidDirectNavigation(requesterPage);
+
+  // 场景入口：导航「发布」进发布页（走通检查不直接输网址）。
+  await clickNav(requesterPage, REQUESTER_NAV, POST_JOB_ITEM);
+  await expect(requesterPage).toHaveURL(/\/requester\/jobs\/new$/);
+
+  await fillPostJobForm(requesterPage, "house-cleaning", GLOBAL_TITLE);
+  // 合计卡：跟随全局 → 生效全局费率 5% + $0。
+  await expectTotalCard(requesterPage, GLOBAL_FEE_TEXT, GLOBAL_TOTAL_TEXT);
+
+  // 第一步确认：review 步骤的合计卡同额。
+  await requesterPage.getByRole("button", { name: "Confirm and pay" }).click();
+  await expect(
+    requesterPage.getByText("Review your job", { exact: true }),
+  ).toHaveCount(1);
+  await expectTotalCard(requesterPage, GLOBAL_FEE_TEXT, GLOBAL_TOTAL_TEXT);
+
+  // 发布：302 到付款页。
+  await Promise.all([
+    requesterPage.waitForURL(/\/requester\/jobs\/[^/]+\/pay$/),
+    requesterPage
+      .getByRole("button", { name: "Post at this price" })
+      .click(),
+  ]);
+  const jobId = new URL(requesterPage.url()).pathname.split("/")[3]!;
+  publishedJobIds.push(jobId);
+
+  // 库断言：付款记录 fee = 600 分 = 合计卡的 NZ$6.00；快照记当时的生效
+  // 费率（Service Fee 跟随全局 500/0，支付手续费固定全局 270/30）。
+  const job = await repo.getJob(jobId);
+  expect(job?.status).toBe("pendingPayment");
+  expect(job?.price).toBe(PRICE_CENTS);
+  expect(job?.category?.serviceFeeRate).toEqual({ bps: 500, fixed: 0 });
+  expect(job?.category?.paymentFeeRate).toEqual({ bps: 270, fixed: 30 });
+  const payment = await repo.getJobPayment(jobId);
+  expect(payment?.status).toBe("pending");
+  expect(payment?.price).toBe(PRICE_CENTS);
+  expect(payment?.fee).toBe(600);
+});
+
+test("场景：单独设置 6% + $0.50 的 Category 发布 NZ$120，合计卡 Service Fee NZ$7.70，库 fee 770、快照 600/50（#2940）", async () => {
+  test.setTimeout(120_000);
+  const requesterPage = page!;
+
+  // 当前页停在上一单的付款页：再点导航「发布」回发布页（不直接输网址）。
+  await clickNav(requesterPage, REQUESTER_NAV, POST_JOB_ITEM);
+  await expect(requesterPage).toHaveURL(/\/requester\/jobs\/new$/);
+
+  await fillPostJobForm(requesterPage, TEST_CATEGORY_ID, CUSTOM_TITLE);
+  // 合计卡：单独设置 → Category 自己的 6% + $0.50（12000 × 6% = 720 + 50）。
+  await expectTotalCard(requesterPage, CUSTOM_FEE_TEXT, CUSTOM_TOTAL_TEXT);
+
+  await requesterPage.getByRole("button", { name: "Confirm and pay" }).click();
+  await expect(
+    requesterPage.getByText("Review your job", { exact: true }),
+  ).toHaveCount(1);
+  await expectTotalCard(requesterPage, CUSTOM_FEE_TEXT, CUSTOM_TOTAL_TEXT);
+
+  await Promise.all([
+    requesterPage.waitForURL(/\/requester\/jobs\/[^/]+\/pay$/),
+    requesterPage
+      .getByRole("button", { name: "Post at this price" })
+      .click(),
+  ]);
+  const jobId = new URL(requesterPage.url()).pathname.split("/")[3]!;
+  publishedJobIds.push(jobId);
+
+  const job = await repo.getJob(jobId);
+  expect(job?.status).toBe("pendingPayment");
+  expect(job?.price).toBe(PRICE_CENTS);
+  expect(job?.category?.serviceFeeRate).toEqual({ bps: 600, fixed: 50 });
+  expect(job?.category?.paymentFeeRate).toEqual({ bps: 270, fixed: 30 });
+  const payment = await repo.getJobPayment(jobId);
+  expect(payment?.status).toBe("pending");
+  expect(payment?.price).toBe(PRICE_CENTS);
+  expect(payment?.fee).toBe(770);
+});
+
+test("两机型截图发单页合计卡（2 张，#2940）", async ({ browser }) => {
+  // DPR 只能在建 context 时设：沿用 Requester 已登录的 storageState，每台
+  // 机型新开一个带 deviceScaleFactor 的 context（不重新登录，避开限频；
+  // 写法同 payout-failed-notifications 的两机型截图）。
+  const storageState = await page!.context().storageState();
+  for (const device of DEVICES) {
+    const deviceContext = await browser.newContext({
+      baseURL: PAYMENT_BASE_URL,
+      viewport: device.viewport,
+      deviceScaleFactor: device.dpr,
+      storageState,
+    });
+    try {
+      const devicePage = await deviceContext.newPage();
+      await devicePage.goto("/requester/jobs/new");
+      // 合计卡只取决于 Category 与价格：选跟随全局的预置、填 120，
+      // 断言三行金额都在卡上再截（合计卡在图里）。
+      await devicePage
+        .locator('select[name="categoryId"]')
+        .selectOption("house-cleaning");
+      await devicePage.locator('input[name="price"]').fill(PRICE_INPUT);
+      await expectTotalCard(devicePage, GLOBAL_FEE_TEXT, GLOBAL_TOTAL_TEXT);
+      const file = `test-results/fee-rates-2940-post-job-total-card-${device.key}.png`;
+      await fullPageScreenshot(devicePage, file);
+      // 出图尺寸按 DPR 换算：宽等于视口宽 × DPR，整页截图高不小于视口高 × DPR。
+      const size = await pngSize(file);
+      expect(size.width).toBe(
+        Math.round(device.viewport.width * device.dpr),
+      );
+      expect(size.height).toBeGreaterThanOrEqual(
+        Math.round(device.viewport.height * device.dpr),
+      );
+    } finally {
+      await deviceContext.close();
+    }
+  }
+});
