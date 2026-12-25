@@ -901,6 +901,30 @@ describe("/operator/categories/:categoryId action：Service Fee 只许财务改�
     expect((await state.repo!.getCategory("plumbing"))?.feeFollowsGlobal).toBe(true);
   });
 
+  it.each([
+    { label: "普通运营", permission: "general" as const, feeMode: "custom" },
+    { label: "财务选跟随全局", permission: "finance" as const, feeMode: "global" },
+  ])("$label + Credential 非法：400 不回显未校验的费率原文", async ({ permission, feeMode }) => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, permission);
+
+    const result = (await route.action(
+      actionArgs(
+        "plumbing",
+        editForm({
+          feeMode,
+          feePercent: "<b>x1</b>",
+          feeFixed: "<b>x2</b>",
+          requiredCredential: "no-such-type",
+        }),
+        { Cookie: cookie },
+      ),
+    )) as { data: { values: Record<string, string> }; init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(JSON.stringify(result.data)).not.toContain("<b>");
+  });
+
   it("普通运营提交带费率字段的表单（feeMode=custom + 越界费率）：302，费率与跟随标记不变、其余字段照常保存", async () => {
     const { route, commitLogin } = await loadRoute();
     const cookie = await loginOperator(commitLogin, "general");

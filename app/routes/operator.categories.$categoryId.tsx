@@ -194,13 +194,21 @@ export async function action({ request, params }: Route.ActionArgs) {
       : {}),
   });
   if (!parsed.ok || !parsedCredential.ok) {
+    // parsed.ok 时回填表单原文，但没被读、没被校验的费率字段（普通运营
+    // 的全部费率字段、财务选「跟随全局」时的两个输入框）不回显原文。
+    const echoed = parsed.ok ? categoryFormValues(form) : parsed.values;
+    if (parsed.ok && (!isFinance || echoed.feeMode !== "custom")) {
+      echoed.feePercent = "";
+      echoed.feeFixed = "";
+      if (!isFinance) echoed.feeMode = "";
+    }
     // 任一字段非法都不保存（包括 Credential 合法而参数非法的反向组合）；
     // Credential 的 400 用固定文案，回填值不带提交原文（防 XSS），下拉
     // 回到当前已存的值（组件读 loader 的 requiredCredential）。
     return data(
       {
         errors: parsed.ok ? {} : parsed.errors,
-        values: parsed.ok ? categoryFormValues(form) : parsed.values,
+        values: echoed,
         requiredCredentialError: parsedCredential.ok ? undefined : true,
       },
       { status: 400 },

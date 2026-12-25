@@ -14069,6 +14069,12 @@ test.describe.serial("主链路", () => {
       page.getByText("Repair in progress", { exact: true }),
     ).toBeVisible();
     if (until === "repairSubmitted") {
+      // 提交返修（#2925）：表单要照片（必填）。动文件控件前等 hydrate 翻面
+      //（#2642）：翻面前在原生 input 上设的文件会在重建后整个丢掉。
+      await expect(page.getByText("Take photo", { exact: true })).toBeVisible();
+      await page
+        .locator('input[name="repairPhotos"]')
+        .setInputFiles([PLACEHOLDER_PHOTO]);
       await page.getByRole("button", { name: "Submit repair" }).click();
       await expect(
         page.getByText("Repair submitted, waiting for the requester's review", {
@@ -14401,7 +14407,12 @@ test.describe.serial("主链路", () => {
 
     // 点「Submit repair」：重定向回本页，这条 Claim 变「Repair
     // submitted, waiting for the requester's review」，按钮消失；刷新后
-    // 不变（已落库）。
+    // 不变（已落库）。提交返修（#2925）要照片（必填）：动文件控件前等
+    // hydrate 翻面（#2642），选 1 张再提交。
+    await expect(page.getByText("Take photo", { exact: true })).toBeVisible();
+    await page
+      .locator('input[name="repairPhotos"]')
+      .setInputFiles([PLACEHOLDER_PHOTO]);
     await submit.click();
     const submitted = claims.filter({
       hasText: "Repair submitted, waiting for the requester's review",
