@@ -964,10 +964,12 @@ describe("/operator/categories/:categoryId action：Service Fee 只许财务改�
     const { route, commitLogin } = await loadRoute();
     const cookie = await loginOperator(commitLogin, "general");
 
-    await route.action(
+    const response = (await route.action(
       actionArgs("plumbing", editForm({ feeMode: "global" }), { Cookie: cookie }),
-    );
+    )) as Response;
 
+    // 先确认真的保存了：400 不写库时标记同样是 true，单看读回会假通过。
+    expect(response.status).toBe(302);
     expect((await state.repo!.getCategory("plumbing"))?.feeFollowsGlobal).toBe(true);
   });
 });
