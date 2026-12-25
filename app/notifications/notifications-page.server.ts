@@ -17,6 +17,7 @@ import { RELIABILITY_CONFIG } from "../core/reliability";
 import { getServerRepository } from "../db/repository.server";
 import { t, type Lang } from "../i18n";
 import { formatDateTime, formatDayKey } from "../i18n/datetime";
+import { formatNzd } from "../i18n/money";
 import {
   notificationHref,
   notificationTextKey,
@@ -107,7 +108,8 @@ function jobIdForTitle(event: NotificationEvent): string | undefined {
     // 同样不带业务数据（理由与到期日在「我的」页显示），不插。
     // workRightsExpired（#2752）的到期日在文案里按语言格式化，不插标题。
     // payoutTransferred（#2829 1/2）只带批次行 id，金额、账号等信息收入页
-    // 已有（ADR 0015），文案不需要标题，同样不插。
+    // 已有（ADR 0015），文案不需要标题，同样不插。payoutFailed（#2919）
+    // 的金额在文案里按语言格式化，不需要标题，同样不插。
     case "autoGrabPaused":
     case "credentialReviewed":
     case "identityVerificationReviewed":
@@ -115,6 +117,7 @@ function jobIdForTitle(event: NotificationEvent): string | undefined {
     case "workerUnbanned":
     case "workRightsExpired":
     case "payoutTransferred":
+    case "payoutFailed":
       return undefined;
   }
 }
@@ -204,6 +207,12 @@ function textFor(
     // （#27 的红线，ADR 0015）。
     case "payoutTransferred":
       return template;
+    case "payoutFailed":
+      // 打款失败（#2919）：金额按用户语言格式化（NZ$ 前缀由 formatNzd
+      // 统一提供，#507）；amount 已经过写入与读回两侧校验，这里不会再
+      // 遇到非非负整数的值。批次行 id、账号、失败原因不进文案
+      // （ADR 0015）。
+      return template.split("{amount}").join(formatNzd(event.amount, lang));
     case "workRightsExpired":
       // 签证到期日按用户语言格式化（#2752）：dayKey 已经过写入与读回
       // 两侧校验，这里不会再遇到非法日期。

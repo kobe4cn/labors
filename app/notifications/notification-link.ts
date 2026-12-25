@@ -72,6 +72,13 @@ export function notificationHref(
       // 打款明细。批次行 id 不进地址（金额、账号等信息收入页已有）。
       // Requester 收不到，保底回本页。
       return role === "worker" ? "/worker/earnings" : null;
+    case "payoutFailed":
+      // 打款失败（#2919，#2831 拆 1/2）只发给该 Worker：回「我的」页的
+      // 银行账户区块检查账户信息（写法同上面 workerBanned 的 #ban 锚点；
+      // 锚点 id="bank-account" 由 #2831 的第 2 片在 worker.me.tsx 上补，
+      // 补上之前点击会落到页顶）。批次行 id 与金额不进地址。Requester
+      // 收不到，保底回本页。
+      return role === "worker" ? "/worker/me#bank-account" : null;
     case "assignmentAbandoned":
       // 放弃（Abandonment，#1778）只发给 Requester：Job 重新回到可抢
       // 状态，回 Job 详情。
@@ -262,6 +269,9 @@ export function notificationTextKey(event: NotificationEvent): MessageKey {
     case "payoutTransferred":
       // 收入已转账（#2829 1/2）。
       return "notifications.event.payoutTransferred";
+    case "payoutFailed":
+      // 打款失败（#2919）。
+      return "notifications.event.payoutFailed";
     case "warrantyClaimRaised":
       return "notifications.event.warrantyClaimRaised";
     case "warrantyClaimResponded":
