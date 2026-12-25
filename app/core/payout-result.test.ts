@@ -1241,6 +1241,27 @@ describe("登记「已转账」的 payoutTransferred 通知（#2829 2/2，验收
     ]);
   });
 
+  it("整批登记「转账失败」不发通知", async () => {
+    const { clock, repo, payoutId } = await threeLineBatch();
+    const notifier = new FakeNotifier();
+
+    await expect(
+      recordPayoutBatchResult(deps(clock, repo, { notifier }), {
+        payoutId,
+        outcome: "failed",
+        reason: REASON,
+        operatorId: OPERATOR,
+      }),
+    ).resolves.toEqual({ recorded: 3, skipped: 0 });
+
+    expect(notifier.items).toEqual([]);
+    expect((await repo.listPayoutLines()).map((l) => l.status)).toEqual([
+      "failed",
+      "failed",
+      "failed",
+    ]);
+  });
+
   it("整批登记只给本次登记为已转账的行发通知：已登记过的行（paid / failed）被跳过、不发", async () => {
     const { clock, repo, payoutId, lines } = await threeLineBatch();
     const [, second, third] = lines;
