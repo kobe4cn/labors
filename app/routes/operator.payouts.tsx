@@ -40,6 +40,7 @@ import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { parseFreeText } from "../form-text";
 import { rejectCrossSitePost } from "../http.server";
+import { bonusPrefillFrom } from "../operator/bonus-prefill";
 import { singleString } from "../operator/category-form";
 import { loadUserNames } from "../operator/user-names";
 import { t, type Lang, type MessageKey } from "../i18n";
@@ -168,6 +169,11 @@ export async function loader({ request }: Route.LoaderArgs) {
     // 没有代价（400 不写库）。只在 loader 生成，客户端生成会 SSR 与
     // 水合对不上。
     bonusNonce: crypto.randomUUID(),
+    // 名单页「发放 Bonus」链接带来的预填（#2872）：workerId / reason 的
+    // 不可信输入在 bonusPrefillFrom 里清洗，不合法回落空串；金额不预填
+    //（ADR 0004 边界 2：金额由财务填写）。没有进程内状态，预填只从
+    // URL 来。
+    bonusPrefill: bonusPrefillFrom(new URL(request.url).searchParams),
     // 应付总额（统计卡「待打款总额」）
     total,
     recoveredTotal,
@@ -478,7 +484,15 @@ export function meta({ loaderData }: Route.MetaArgs) {
  *  提交；key={nonce} 让发放成功（loader 重跑、换新 nonce）后整个表单
  *  重建——三个输入框清空、换上新键，再点一次不会多发一笔。useFetcher
  *  留在带 key 的元素外面，成功提示不跟着表单一起被重置。 */
-function GrantBonusForm({ lang, nonce }: { lang: "en" | "zh-CN"; nonce: string }) {
+function GrantBonusForm({
+  lang,
+  nonce,
+  prefill,
+}: {
+  lang: "en" | "zh-CN";
+  nonce: string;
+  prefill: { workerId: string; reason: string };
+}) {
   const fetcher = useFetcher<typeof action>();
   const submitting = fetcher.state !== "idle";
   const result = bonusResultOf(fetcher.data);
@@ -497,7 +511,7 @@ function GrantBonusForm({ lang, nonce }: { lang: "en" | "zh-CN"; nonce: string }
       : undefined;
 
   return (
-    <section className="flex flex-col gap-3">
+    <section id="grant-bonus" className="flex flex-col gap-3">
       <h2 className="text-base font-semibold">
         {t(lang, "operator.payouts.bonus.title")}
       </h2>
@@ -536,7 +550,15 @@ function GrantBonusForm({ lang, nonce }: { lang: "en" | "zh-CN"; nonce: string }
           disabled={submitting}
         >
           {(control) => (
-            <Input {...control} name="workerId" autoComplete="off" required />
+            <Input
+              {...control}
+              name="workerId"
+              autoComplete="off"
+              required
+              // 名单页链接带来的预填（#2872）：不合法参数 loader 已清洗成
+              // 空串；只作初值，提交仍走 action 的全部校验。
+              defaultValue={prefill.workerId}
+            />
           )}
         </Field>
         <Field
@@ -560,6 +582,7 @@ function GrantBonusForm({ lang, nonce }: { lang: "en" | "zh-CN"; nonce: string }
               name="reason"
               maxLength={MAX_ADDITIONAL_BONUS_REASON_LENGTH}
               required
+              defaultValue={prefill.reason}
             />
           )}
         </Field>
@@ -753,6 +776,7 @@ export default function OperatorPayoutsPage() {
     lastPayoutAt,
     rows,
     bonusNonce,
+    bonusPrefill,
   } = useLoaderData<typeof loader>();
   const fetcher = useFetcher<typeof action>();
   const [confirmOpen, setConfirmOpen] = useState(false);
@@ -909,7 +933,7 @@ export default function OperatorPayoutsPage() {
         </Alert>
       ) : null}
       {/* 发放 Additional Bonus（#1223）：财务手动单笔发放，与打款互不影响。 */}
-      <GrantBonusForm lang={lang} nonce={bonusNonce} />
+      <GrantBonusForm lang={lang} nonce={bonusNonce} prefill={bonusPrefill} />
       <section className="flex flex-col gap-3">
         <h2 className="text-base font-semibold">
           {t(lang, "operator.payouts.history.title")}

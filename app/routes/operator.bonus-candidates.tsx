@@ -115,6 +115,30 @@ export default function OperatorBonusCandidatesPage() {
       align: "right",
       render: (row) => <Money cents={row.serviceFeeTotal} lang={lang} />,
     },
+    {
+      key: "actions",
+      header: t(lang, "operator.bonusCandidates.column.actions"),
+      render: (row) => {
+        // 每行的「发放 Bonus」入口（#2872）：跳到打款页的发放表单，
+        // workerId 与按所选月份拼好的原因经 URLSearchParams 编码（空格
+        // 成 +，打款页 searchParams 还原），hash 直达表单；金额不预填
+        //（ADR 0004 边界 2）。打款页对参数自行清洗，不合法不预填。
+        const reason = t(lang, "operator.bonusCandidates.reason")
+          .split("{month}")
+          .join(month);
+        return (
+          <Button
+            as="link"
+            to={`/operator/payouts?${new URLSearchParams({
+              workerId: row.workerId,
+              reason,
+            })}#grant-bonus`}
+          >
+            {t(lang, "operator.bonusCandidates.grant")}
+          </Button>
+        );
+      },
+    },
   ];
 
   return (
