@@ -22,7 +22,11 @@ import { jobExpiryRule } from "../../app/core/job-expiry";
 import { noShowAutoCancelRule } from "../../app/core/no-show-auto-cancel-rule";
 import { noShowRule } from "../../app/core/no-show-rule";
 import { refundDispatchRule } from "../../app/core/refund-dispatch";
-import type { Notifier, PaymentGateway, PhotoStore } from "../../app/core/ports";
+import type {
+  Notifier,
+  PaymentGateway,
+  PhotoStore,
+} from "../../app/core/ports";
 import { createStripeGateway } from "../../app/payments/stripe-gateway.server";
 import { createS3Client, S3PhotoStore } from "../../app/photos/s3-photo-store";
 import { PostgresRepository } from "../../app/db/postgres-repository";
@@ -317,22 +321,33 @@ export async function advanceNoShow(): Promise<void> {
  * jobNoShowAutoCancelled 站内通知写进同一个库，Requester 的通知页才看
  * 得到；短信出口是 FakeSmsSender。时钟只用真实墙钟（system_state 是共享
  * 的：注入未来时间会让之后的推进抛 clock moved backwards），同一毫秒内
- * 的第二次调用直接返回、不执行规则。规则扫的是整个 e2e 库：别的 spec
- * 留下的已到期 No-show 单（如 no-show-appeal 回拨过 no_show_at 的）也会
- * 在这一轮被取消、通知发给各单自己的 Requester——断言通知的用例要按
- * 本 Job 的完整文案计数，或用专用账号。
+ * 的第二次调用直接返回、不执行规则。规则的候选只留 jobId 这一单，别的
+ * spec 留下的已到期 No-show 单不受影响。
  */
-export async function advanceNoShowAutoCancel(): Promise<void> {
+export async function advanceNoShowAutoCancel(jobId: string): Promise<void> {
   const { clock, sms, notifier } = inboxNotifier();
-  let m: ReturnType<typeof createMarketplace>;
-  m = createMarketplace({
+  // 只处理本 Job：候选列表过滤到 jobId，别的 spec 遗留的到期 No-show 单
+  // 这一轮不动（不取消、不发通知）。其余方法原样转交给 repo。
+  const scoped = new Proxy(repo, {
+    get(target, prop, receiver) {
+      if (prop === "listUnresolvedNoShows") {
+        return async () =>
+          (await target.listUnresolvedNoShows()).filter(
+            (row) => row.job.id === jobId,
+          );
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const m = createMarketplace({
     clock,
     repo,
     payments: new FakePaymentGateway(),
     notifier,
     photos: e2ePhotoStore(),
     sms,
-    dueRules: [noShowAutoCancelRule({ repo, notifier })],
+    dueRules: [noShowAutoCancelRule({ repo: scoped, notifier })],
   });
   await m.advanceToNow();
 }
@@ -462,7 +477,9 @@ export async function moveJobStartToPast(jobId: string): Promise<void> {
     [jobId],
   );
   if (result.rowCount !== 1) {
-    throw new Error(`moveJobStartToPast 没有改到 Job（rowCount=${result.rowCount}）`);
+    throw new Error(
+      `moveJobStartToPast 没有改到 Job（rowCount=${result.rowCount}）`,
+    );
   }
 }
 
@@ -493,7 +510,9 @@ export async function moveJobStartToSoon(
     [jobId, minutesFromNow],
   );
   if (result.rowCount !== 1) {
-    throw new Error(`moveJobStartToSoon 没有改到 Job（rowCount=${result.rowCount}）`);
+    throw new Error(
+      `moveJobStartToSoon 没有改到 Job（rowCount=${result.rowCount}）`,
+    );
   }
 }
 

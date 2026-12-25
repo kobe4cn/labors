@@ -13,9 +13,8 @@
 // 的收件箱整套 e2e 共享、每页 20 条，还是演示 Organization 管理员；专用
 // 账号从空状态起，「恰好一条」就是列表全部。判定一步用 FakeNotifier（写
 // 法同 no-show-cancel-scenario）：判定的 assignmentNoShow 通知不在本票
-// 范围，专用收件箱只留自动取消这一条。自动取消规则扫的是整个 e2e 库：
-// 别的 spec 留下的已到期 No-show 单会在同一轮被取消，但通知发给各单自己
-// 的 Requester，不进本票的专用账号。铃铛 zh 下也有（aria-label 两种语言
+// 范围，专用收件箱只留自动取消这一条。自动取消推进只处理本 Job（候选
+// 过滤到 job.id），不动别的 spec 留下的到期 No-show 单。铃铛 zh 下也有（aria-label 两种语言
 // 都配上）；跨文件 helper 照 warranty-notifications 抄过来不 import：
 // 导入 .spec.ts 会把那边的用例一起注册。
 import { expect, test, type Locator, type Page } from "@playwright/test";
@@ -26,7 +25,7 @@ import { advanceNoShowAutoCancel, pool, repo } from "./support/db";
 import { grab, publishE2eJob } from "./support/flow";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
-import { fullPageScreenshot } from "./support/screenshot";
+import { pngSize } from "./support/job-map";
 
 /**
  * 本票专用账号（号码段 …898/899，grep 过整套 e2e 没被占）：发码有 60 秒 /
@@ -41,8 +40,8 @@ const REQUESTER_NOTIFICATIONS = "/requester/notifications";
 
 /** 票面指定的两台手机（写法同 warranty-notifications）。 */
 const DEVICES = [
-  { key: "iphone15", viewport: { width: 393, height: 852 } },
-  { key: "pixel8", viewport: { width: 412, height: 915 } },
+  { key: "iphone15", viewport: { width: 393, height: 852 }, dpr: 3 },
+  { key: "pixel8", viewport: { width: 412, height: 915 }, dpr: 2.625 },
 ] as const;
 
 // 标题整套 e2e 唯一：通知文案里带标题，按完整文案计数才只命中本单。
@@ -91,9 +90,7 @@ async function recordBaseline(page: Page, url: string): Promise<void> {
   await openNotifications(page, url);
   if (!baselines.has(page)) {
     await expect(
-      page
-        .getByRole("list")
-        .or(page.getByText(EMPTY_TITLE, { exact: true })),
+      page.getByRole("list").or(page.getByText(EMPTY_TITLE, { exact: true })),
     ).toBeVisible();
     baselines.set(page, await page.getByRole("listitem").count());
   } else {
@@ -124,6 +121,7 @@ async function expectNotice(
 
 test("No-show 自动取消通知场景：Worker 抢单未到场被判 No-show → 越过自动取消时刻推进一轮 → Requester 通知列表恰好一条完整文案，点开直达详情「已取消」，en 显示英文，两机型截图（#2899、#2828）", async ({
   page,
+  browser,
 }) => {
   // 造数：专用 Requester 发单、现建 Worker 抢单（repo 给 Worker 附带
   // verified 核验记录，过 #2519 的抢单门槛；判 No-show 扣 Reliability，
@@ -163,7 +161,7 @@ test("No-show 自动取消通知场景：Worker 抢单未到场被判 No-show �
   );
   expect(rewound.rowCount).toBe(1);
   // 推进一轮自动取消（notifier 照生产接线）：本单取消，通知真实落库。
-  await advanceNoShowAutoCancel();
+  await advanceNoShowAutoCancel(job.id);
   expect((await repo.getJob(job.id))?.status).toBe("cancelled");
 
   // zh-CN：切换语言落到角色首页（离开通知页，下一步点铃铛不是同址点击）
@@ -188,21 +186,36 @@ test("No-show 自动取消通知场景：Worker 抢单未到场被判 No-show �
   await expect(page).toHaveURL(`/requester/jobs/${job.id}`);
   await expect(statusBadge(page, "Cancelled")).toBeVisible();
 
-  // 两机型截图（写法同 warranty-notifications 的循环）：切 zh 直接落到
-  // 通知页，每台机型先确认列表在、本单那条唯一且完整，再整页截图。语言
-  // 偏好写在本票专用账号上，不漏给后面的用例，不用切回 en。
+  // 两机型截图（写法同 refund-notification）：切 zh 落到通知页，每台机型
+  // 新开带 deviceScaleFactor 的 context（沿用登录态，避开发码限频），先确认
+  // 列表在、本单那条唯一，再截视口图并断言物理像素 = 视口 × DPR。语言偏好
+  // 写在本票专用账号上，不漏给后面的用例，不用切回 en。
   await switchLang(page, "zh-CN", REQUESTER_NOTIFICATIONS);
+  const storageState = await page.context().storageState();
   for (const device of DEVICES) {
-    await page.setViewportSize(device.viewport);
-    const list = page.getByRole("list");
-    await expect(list).toBeVisible();
-    await expect(list).toHaveCount(1);
-    await expect(
-      page.getByRole("button", { name: noticeText["zh-CN"] }),
-    ).toHaveCount(1);
-    await fullPageScreenshot(
-      page,
-      `test-results/no-show-auto-cancel-2899-${device.key}.png`,
-    );
+    const context = await browser.newContext({
+      viewport: device.viewport,
+      deviceScaleFactor: device.dpr,
+      storageState,
+    });
+    try {
+      const shotPage = await context.newPage();
+      await shotPage.goto(REQUESTER_NOTIFICATIONS);
+      const list = shotPage.getByRole("list");
+      await expect(list).toHaveCount(1);
+      await expect(list).toBeVisible();
+      const notice = shotPage.getByRole("button", {
+        name: noticeText["zh-CN"],
+      });
+      await expect(notice).toHaveCount(1);
+      await expect(notice).toBeInViewport();
+      const file = `test-results/no-show-auto-cancel-2899-${device.key}.png`;
+      await shotPage.screenshot({ path: file });
+      const size = await pngSize(file);
+      expect(size.width).toBe(Math.round(device.viewport.width * device.dpr));
+      expect(size.height).toBe(Math.round(device.viewport.height * device.dpr));
+    } finally {
+      await context.close();
+    }
   }
 });
