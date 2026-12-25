@@ -19,6 +19,7 @@ import { createDisputes } from "../../app/core/dispute";
 import { createWarrantyClaims } from "../../app/core/warranty-claim";
 import { autoGrabRule } from "../../app/core/auto-grab-rule";
 import { jobExpiryRule } from "../../app/core/job-expiry";
+import { noShowAutoCancelRule } from "../../app/core/no-show-auto-cancel-rule";
 import { noShowRule } from "../../app/core/no-show-rule";
 import { refundDispatchRule } from "../../app/core/refund-dispatch";
 import type { Notifier, PaymentGateway, PhotoStore } from "../../app/core/ports";
@@ -303,6 +304,35 @@ export async function advanceNoShow(): Promise<void> {
     photos: e2ePhotoStore(),
     sms,
     dueRules: [noShowRule({ repo, notifier })],
+  });
+  await m.advanceToNow();
+}
+
+/**
+ * 推进一步 No-show 自动取消（#2899，#2828 拆 3/3，接法照 advanceNoShow）：
+ * e2e 的 Web 进程不推进（run.ts），自动取消只能靠测试进程调这里。到期规则
+ * 照生产组装（app/core/marketplace.server.ts）只注入 noShowAutoCancelRule
+ * 一条；notifier 必须传（#2916 后不传时照常取消但不发通知），照上面
+ * marketplaceWithInbox 用 SmsNotifier 包 PostgresNotifier——
+ * jobNoShowAutoCancelled 站内通知写进同一个库，Requester 的通知页才看
+ * 得到；短信出口是 FakeSmsSender。时钟只用真实墙钟（system_state 是共享
+ * 的：注入未来时间会让之后的推进抛 clock moved backwards），同一毫秒内
+ * 的第二次调用直接返回、不执行规则。规则扫的是整个 e2e 库：别的 spec
+ * 留下的已到期 No-show 单（如 no-show-appeal 回拨过 no_show_at 的）也会
+ * 在这一轮被取消、通知发给各单自己的 Requester——断言通知的用例要按
+ * 本 Job 的完整文案计数，或用专用账号。
+ */
+export async function advanceNoShowAutoCancel(): Promise<void> {
+  const { clock, sms, notifier } = inboxNotifier();
+  let m: ReturnType<typeof createMarketplace>;
+  m = createMarketplace({
+    clock,
+    repo,
+    payments: new FakePaymentGateway(),
+    notifier,
+    photos: e2ePhotoStore(),
+    sms,
+    dueRules: [noShowAutoCancelRule({ repo, notifier })],
   });
   await m.advanceToNow();
 }
