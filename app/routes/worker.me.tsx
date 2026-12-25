@@ -1130,10 +1130,12 @@ export default function WorkerMePage() {
       </Form>
       {/* 收款银行账户（#1306，ADR 0015）：与另外两张表单分开提交。已存
           的账户只显示户名和掩码，账号输入框不预填；校验失败时两个框回填
-          Worker 刚提交的原串（#1613）。 */}
+          Worker 刚提交的原串（#1613）。id 是 payoutFailed 通知的跳转
+          锚点（#2831 2/2）。 */}
       <Form
         ref={bankFormRef}
         method="post"
+        id="bank-account"
         aria-label={t(lang, "worker.me.bank.section")}
       >
         <input type="hidden" name="intent" value="bank-account" />

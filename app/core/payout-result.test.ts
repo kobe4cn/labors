@@ -1187,7 +1187,7 @@ describe("recordPayoutBatchResult：全批登记（验收 2，#1440）", () => {
   });
 });
 
-describe("登记「已转账」的 payoutTransferred 通知（#2829 2/2，验收 1）", () => {
+describe("登记结果的 payoutTransferred / payoutFailed 通知（#2829 2/2、#2831 2/2，验收 1）", () => {
   /** 通知条目精简成断言用的两样：收件人与事件。 */
   function noticesOf(notifier: FakeNotifier) {
     return notifier.items.map((item) => ({
@@ -1224,7 +1224,7 @@ describe("登记「已转账」的 payoutTransferred 通知（#2829 2/2，验收
     expect(notifier.items).toHaveLength(1);
   });
 
-  it("逐行登记「转账失败」不发通知", async () => {
+  it("逐行登记「转账失败」给该行 Worker 发恰好一条 payoutFailed：事件完整相等（payoutLineId 与行金额），且不发 payoutTransferred；重复登记抛 PayoutLineAlreadySettledError 且不多发", async () => {
     const { clock, repo, line } = await pendingBatch({ payable: 12_345 });
     const notifier = new FakeNotifier();
 
@@ -1235,14 +1235,33 @@ describe("登记「已转账」的 payoutTransferred 通知（#2829 2/2，验收
       operatorId: OPERATOR,
     });
 
-    expect(notifier.items).toEqual([]);
+    expect(noticesOf(notifier)).toEqual([
+      {
+        userId: WORKER,
+        event: {
+          kind: "payoutFailed",
+          payoutLineId: line.id,
+          amount: 12_345,
+        },
+      },
+    ]);
     expect((await repo.listPayoutLines()).map((l) => l.status)).toEqual([
       "failed",
     ]);
+    // 重复登记（already settled）不再发：仍是最初的一条
+    await expect(
+      recordPayoutResult(deps(clock, repo, { notifier }), {
+        lineId: line.id,
+        outcome: "failed",
+        reason: REASON,
+        operatorId: OPERATOR,
+      }),
+    ).rejects.toThrow(PayoutLineAlreadySettledError);
+    expect(notifier.items).toHaveLength(1);
   });
 
-  it("整批登记「转账失败」不发通知", async () => {
-    const { clock, repo, payoutId } = await threeLineBatch();
+  it("整批登记「转账失败」本次实际登记的每一行各发一条 payoutFailed：事件带各自的行金额", async () => {
+    const { clock, repo, payoutId, lines } = await threeLineBatch();
     const notifier = new FakeNotifier();
 
     await expect(
@@ -1254,7 +1273,20 @@ describe("登记「已转账」的 payoutTransferred 通知（#2829 2/2，验收
       }),
     ).resolves.toEqual({ recorded: 3, skipped: 0 });
 
-    expect(notifier.items).toEqual([]);
+    expect(noticesOf(notifier)).toEqual([
+      {
+        userId: "worker-1",
+        event: { kind: "payoutFailed", payoutLineId: lines[0].id, amount: 10_000 },
+      },
+      {
+        userId: "worker-2",
+        event: { kind: "payoutFailed", payoutLineId: lines[1].id, amount: 10_000 },
+      },
+      {
+        userId: "worker-3",
+        event: { kind: "payoutFailed", payoutLineId: lines[2].id, amount: 5_000 },
+      },
+    ]);
     expect((await repo.listPayoutLines()).map((l) => l.status)).toEqual([
       "failed",
       "failed",
@@ -1266,7 +1298,8 @@ describe("登记「已转账」的 payoutTransferred 通知（#2829 2/2，验收
     const { clock, repo, payoutId, lines } = await threeLineBatch();
     const [, second, third] = lines;
     const notifier = new FakeNotifier();
-    // 先逐行登记第 2 行「已转账」（发一条）、第 3 行「失败」（不发）
+    // 先逐行登记第 2 行「已转账」（发 payoutTransferred）、第 3 行「失败」
+    // （发 payoutFailed）
     await recordPayoutResult(deps(clock, repo, { notifier }), {
       payoutId,
       lineId: second.id,
@@ -1280,7 +1313,7 @@ describe("登记「已转账」的 payoutTransferred 通知（#2829 2/2，验收
       reason: REASON,
       operatorId: OPERATOR,
     });
-    expect(notifier.items).toHaveLength(1);
+    expect(notifier.items).toHaveLength(2);
 
     await expect(
       recordPayoutBatchResult(deps(clock, repo, { notifier }), {
@@ -1290,15 +1323,68 @@ describe("登记「已转账」的 payoutTransferred 通知（#2829 2/2，验收
       }),
     ).resolves.toEqual({ recorded: 1, skipped: 2 });
 
-    // 只有本次登记的第 1 行多一条；第 2 行停在逐行登记那条、第 3 行没有
+    // 只有本次登记的第 1 行多一条 payoutTransferred；第 2、3 行停在逐行
+    // 登记的那两条，全批登记不再补发
     expect(noticesOf(notifier)).toEqual([
       {
         userId: "worker-2",
         event: { kind: "payoutTransferred", payoutLineId: second.id },
       },
       {
+        userId: "worker-3",
+        event: { kind: "payoutFailed", payoutLineId: third.id, amount: 5_000 },
+      },
+      {
         userId: "worker-1",
         event: { kind: "payoutTransferred", payoutLineId: lines[0].id },
+      },
+    ]);
+  });
+
+  it("整批登记「转账失败」只给本次登记的行发 payoutFailed：已登记过的行（paid / failed）被跳过、不发", async () => {
+    const { clock, repo, payoutId, lines } = await threeLineBatch();
+    const [, second, third] = lines;
+    const notifier = new FakeNotifier();
+    // 先逐行登记第 2 行「已转账」（发 payoutTransferred）、第 3 行「失败」
+    // （发 payoutFailed）
+    await recordPayoutResult(deps(clock, repo, { notifier }), {
+      payoutId,
+      lineId: second.id,
+      outcome: "paid",
+      operatorId: OPERATOR,
+    });
+    await recordPayoutResult(deps(clock, repo, { notifier }), {
+      payoutId,
+      lineId: third.id,
+      outcome: "failed",
+      reason: REASON,
+      operatorId: OPERATOR,
+    });
+    expect(notifier.items).toHaveLength(2);
+
+    await expect(
+      recordPayoutBatchResult(deps(clock, repo, { notifier }), {
+        payoutId,
+        outcome: "failed",
+        reason: REASON,
+        operatorId: OPERATOR,
+      }),
+    ).resolves.toEqual({ recorded: 1, skipped: 2 });
+
+    // 只有本次登记的第 1 行多一条 payoutFailed；第 2、3 行停在逐行登记的
+    // 那两条，全批登记不再补发
+    expect(noticesOf(notifier)).toEqual([
+      {
+        userId: "worker-2",
+        event: { kind: "payoutTransferred", payoutLineId: second.id },
+      },
+      {
+        userId: "worker-3",
+        event: { kind: "payoutFailed", payoutLineId: third.id, amount: 5_000 },
+      },
+      {
+        userId: "worker-1",
+        event: { kind: "payoutFailed", payoutLineId: lines[0].id, amount: 10_000 },
       },
     ]);
   });
@@ -1340,6 +1426,43 @@ describe("登记「已转账」的 payoutTransferred 通知（#2829 2/2，验收
     ]);
   });
 
+  it("整批登记「转账失败」时读批次之后写之前被别处登记的行：算 skipped、不发通知", async () => {
+    const { clock, repo, payoutId, lines } = await threeLineBatch();
+    const [, second] = lines;
+    const notifier = new FakeNotifier();
+    const record = repo.recordPayoutLineResult.bind(repo);
+    const racing: PayoutResultDeps["repo"] = {
+      exclusive: (key, fn) => repo.exclusive(key, fn),
+      listPayoutLines: () => repo.listPayoutLines(),
+      getPayoutBatchMasked: (id) => repo.getPayoutBatchMasked(id),
+      recordPayoutLineResult: (result, entries) => {
+        if (result.payoutLineId === second.id) {
+          return Promise.reject(new PayoutLineAlreadySettledError());
+        }
+        return record(result, entries);
+      },
+    };
+
+    await expect(
+      recordPayoutBatchResult(
+        { repo: racing, now: () => clock.now(), notifier },
+        { payoutId, outcome: "failed", reason: REASON, operatorId: OPERATOR },
+      ),
+    ).resolves.toEqual({ recorded: 2, skipped: 1 });
+
+    // 第 1、3 行各一条 payoutFailed；被别处抢登的第 2 行没有
+    expect(noticesOf(notifier)).toEqual([
+      {
+        userId: "worker-1",
+        event: { kind: "payoutFailed", payoutLineId: lines[0].id, amount: 10_000 },
+      },
+      {
+        userId: "worker-3",
+        event: { kind: "payoutFailed", payoutLineId: lines[2].id, amount: 5_000 },
+      },
+    ]);
+  });
+
   it("整批登记中途一行写库失败：错误照抛，已落库的前面的行也发通知（重试时它们算跳过，不发就永远收不到）", async () => {
     const { clock, repo, payoutId, lines } = await threeLineBatch();
     const notifier = new FakeNotifier();
@@ -1362,6 +1485,34 @@ describe("登记「已转账」的 payoutTransferred 通知（#2829 2/2，验收
     ]);
     expect((await repo.listPayoutLines()).map((l) => l.status)).toEqual([
       "paid",
+      "pending",
+      "pending",
+    ]);
+  });
+
+  it("整批登记「转账失败」中途一行写库失败：错误照抛，已落库的前面的行也发 payoutFailed（重试时它们算跳过，不发就永远收不到）", async () => {
+    const { clock, repo, payoutId, lines } = await threeLineBatch();
+    const notifier = new FakeNotifier();
+    // 第 2 行的那条账目写失败（第 1 行已落库）
+    repo.failNextLedgerAppend(1);
+
+    await expect(
+      recordPayoutBatchResult(deps(clock, repo, { notifier }), {
+        payoutId,
+        outcome: "failed",
+        reason: REASON,
+        operatorId: OPERATOR,
+      }),
+    ).rejects.toThrow(/ledger append failed/);
+
+    expect(noticesOf(notifier)).toEqual([
+      {
+        userId: "worker-1",
+        event: { kind: "payoutFailed", payoutLineId: lines[0].id, amount: 10_000 },
+      },
+    ]);
+    expect((await repo.listPayoutLines()).map((l) => l.status)).toEqual([
+      "failed",
       "pending",
       "pending",
     ]);
@@ -1439,6 +1590,92 @@ describe("登记「已转账」的 payoutTransferred 通知（#2829 2/2，验收
       "paid",
     ]);
     expect(JSON.stringify(logger.mock.calls)).not.toContain("worker-");
+    expect(JSON.stringify(logger.mock.calls)).not.toContain(
+      "notification channel down",
+    );
+  });
+
+  it("逐行登记「转账失败」publish 失败：登记照常返回、行状态与账本照常落库，只记一条固定文案日志（workerId 与错误类型，行 id、金额、原因、错误文本不进日志）", async () => {
+    const { clock, repo, line } = await pendingBatch({ payable: 12_345 });
+    const logger = vi.fn();
+    const notifier = new FakeNotifier();
+    vi.spyOn(notifier, "publish").mockRejectedValue(
+      new Error("notification channel down"),
+    );
+
+    const result = await recordPayoutResult(
+      deps(clock, repo, { notifier, logger: { error: logger } }),
+      {
+        lineId: line.id,
+        outcome: "failed",
+        reason: REASON,
+        operatorId: OPERATOR,
+      },
+    );
+
+    expect(result.outcome).toBe("failed");
+    expect((await repo.listPayoutLines()).map((l) => l.status)).toEqual([
+      "failed",
+    ]);
+    expect(
+      (await repo.listLedgerEntries()).at(-1),
+    ).toMatchObject({
+      from: `PAYOUT_PENDING:${WORKER}`,
+      to: `PAYABLE:${WORKER}`,
+    });
+    expect(logger).toHaveBeenCalledTimes(1);
+    expect(logger).toHaveBeenCalledWith(
+      `notification payoutFailed ${WORKER}: Error`,
+    );
+    // 行 id、金额、原因与错误文本一概不进日志（failed 记 workerId，与
+    // payoutTransferred 记行 id 的写法不同，票面要求）
+    expect(JSON.stringify(logger.mock.calls)).not.toContain(line.id);
+    expect(JSON.stringify(logger.mock.calls)).not.toContain("12345");
+    expect(JSON.stringify(logger.mock.calls)).not.toContain(REASON);
+    expect(JSON.stringify(logger.mock.calls)).not.toContain(
+      "notification channel down",
+    );
+  });
+
+  it("整批登记「转账失败」publish 失败：每行单独 try/catch，三行各记一条 workerId 日志、登记结果不受影响（logger 注入，identity-review 同款）", async () => {
+    const { clock, repo, payoutId } = await threeLineBatch();
+    const logger = vi.fn();
+    const notifier = new FakeNotifier();
+    vi.spyOn(notifier, "publish").mockRejectedValue(
+      new Error("notification channel down"),
+    );
+
+    await expect(
+      recordPayoutBatchResult(
+        deps(clock, repo, { notifier, logger: { error: logger } }),
+        {
+          payoutId,
+          outcome: "failed",
+          reason: REASON,
+          operatorId: OPERATOR,
+        },
+      ),
+    ).resolves.toEqual({ recorded: 3, skipped: 0 });
+
+    expect(logger).toHaveBeenCalledTimes(3);
+    expect(logger).toHaveBeenCalledWith(
+      `notification payoutFailed ${BATCH_WORKERS[0].workerId}: Error`,
+    );
+    expect(logger).toHaveBeenCalledWith(
+      `notification payoutFailed ${BATCH_WORKERS[1].workerId}: Error`,
+    );
+    expect(logger).toHaveBeenCalledWith(
+      `notification payoutFailed ${BATCH_WORKERS[2].workerId}: Error`,
+    );
+    expect((await repo.listPayoutLines()).map((l) => l.status)).toEqual([
+      "failed",
+      "failed",
+      "failed",
+    ]);
+    // 金额、原因与错误文本不进日志（完整文案相等已保证行 id 之外的东西进不来）
+    expect(JSON.stringify(logger.mock.calls)).not.toContain("10000");
+    expect(JSON.stringify(logger.mock.calls)).not.toContain("5000");
+    expect(JSON.stringify(logger.mock.calls)).not.toContain(REASON);
     expect(JSON.stringify(logger.mock.calls)).not.toContain(
       "notification channel down",
     );
