@@ -1069,6 +1069,27 @@ describe("/photos/:ref loader：Credential 证件照片", () => {
     },
   );
 
+  it("证件照片这一路的查库次数：返修照片按 ref 只多查 1 次，不扫全表（#2924）", async () => {
+    stubS3Env();
+    const warrantyCounting = countingProxy(
+      new InMemoryWarrantyClaimStore(state.repo!),
+    );
+    state.warrantyClaimStore = warrantyCounting.proxy;
+    routes = await loadRoutes();
+    const { ref } = await seedCredentialPhoto();
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "operator-general",
+    );
+
+    warrantyCounting.reset();
+    expect((await routes.loader(loadPhoto(ref, cookie))).status).toBe(200);
+    expect(warrantyCounting.calls).toEqual({
+      findDisputeByPhotoRef: 1,
+      findClaimByRepairPhotoRef: 1,
+    });
+  });
+
   it.each(OPERATOR_TIERS)(
     "$viewerLabel 用 .data 请求读证件照片：同样 200、原字节（门禁不能只挡页面）",
     async ({ userId }) => {
@@ -2457,7 +2478,7 @@ describe("/photos/:ref loader：质保期 Dispute 说明照片", () => {
     },
   );
 
-  it("每次请求的查库次数固定：会话 1 次 + 引用扫描 1 次 + 验收 Dispute、质保期 Dispute 按 ref 各查 1 次，Dispute 命中再查 1 次 Assignment；组织单成员判断再加 1 次（#1979）；不放行时再按 ref 查 1 次 Job 照片（#2266）", async () => {
+  it("每次请求的查库次数固定：会话 1 次 + 引用扫描 1 次 + 验收 Dispute、质保期 Dispute 按 ref 各查 1 次，Dispute 命中再查 1 次 Assignment；组织单成员判断再加 1 次（#1979）；不放行再查返修照片（#2924）与 Job 照片（#2266）各 1 次", async () => {
     stubS3Env();
     // 造数前换上计数代理：loader 经 mock 的 getServerRepository 拿到的
     // 就是它（state.repo 已是 proxy，包着同一个实例）。
@@ -2528,8 +2549,8 @@ describe("/photos/:ref loader：质保期 Dispute 说明照片", () => {
         cookie: cookies["worker-2"],
         status: 404,
         disputeCalls: { findByPhotoRef: 1 },
-        warrantyCalls: { findDisputeByPhotoRef: 1 },
-        // 不放行的路径还会按 ref 查一次 job_photos（#2266）。
+        // 不放行的路径落到返修照片分支与 Job 照片分支，各按 ref 查 1 次。
+        warrantyCalls: { findDisputeByPhotoRef: 1, findClaimByRepairPhotoRef: 1 },
         calls: {
           getUser: 1,
           listAssignments: 1,
@@ -2557,7 +2578,7 @@ describe("/photos/:ref loader：质保期 Dispute 说明照片", () => {
         cookie: cookies["org-x"],
         status: 404,
         disputeCalls: { findByPhotoRef: 1 },
-        warrantyCalls: { findDisputeByPhotoRef: 1 },
+        warrantyCalls: { findDisputeByPhotoRef: 1, findClaimByRepairPhotoRef: 1 },
         calls: {
           getUser: 1,
           listAssignments: 1,
@@ -2580,6 +2601,250 @@ describe("/photos/:ref loader：质保期 Dispute 说明照片", () => {
       expect(disputeCounting.calls).toEqual(view.disputeCalls);
       expect(warrantyCounting.calls).toEqual(view.warrantyCalls);
     }
+  });
+
+  // 返修照片（#2802，#2924，UAT R4 G4）：Worker 提交返修时附的凭证
+  // 照片（warranty_claims.repairPhotoRefs）。可见范围与质保期 Dispute
+  // 说明照片相同：本单 Requester（组织单含现任 Member）、本单 Worker、
+  // Operator 放行；ref 只在 claim.repairPhotoRefs 里，不在任何
+  // Assignment / Dispute 的引用列里，别的 Worker / Requester 与
+  // 「不存在」同一个 404。
+  describe("/photos/:ref loader：返修照片", () => {
+    /**
+     * worker-1 在自己 Assignment 的 Warranty Claim 上提交返修凭证：
+     * 走门面真实路径 raise → accept → submitRepair，照片字节经门面
+     * 写进真实存储，ref 只在 claim.repairPhotoRefs 里。
+     */
+    async function seedRepairPhoto(
+      requesterId: string,
+    ): Promise<{ ref: string; bytes: Uint8Array }> {
+      routes!.getServerWarrantyClaimStore();
+      await seedAcceptedAssignment(requesterId);
+      const assignment = (await state.repo!.listAssignments()).find(
+        (a) => a.requesterId === requesterId && a.workerId === "worker-1",
+      );
+      if (assignment === undefined) {
+        throw new Error("seedRepairPhoto: assignment not seeded");
+      }
+      const { createWarrantyClaims } = await import("../core/warranty-claim");
+      const warranty = createWarrantyClaims({
+        clock: new FakeClock(NOW),
+        repo: state.repo!,
+        store: routes!.getServerWarrantyClaimStore(),
+        photos: routes!.getServerPhotoStore(),
+      });
+      const claim = await warranty.raise(requesterId, assignment.id, {
+        text: "Tap leaking again",
+        lang: "en",
+      });
+      await warranty.accept("worker-1", claim.id);
+      const repaired = await warranty.submitRepair("worker-1", claim.id, {
+        photos: [PNG_BYTES],
+      });
+      const ref = repaired.repairPhotoRefs[0];
+      if (ref === undefined) {
+        throw new Error("seedRepairPhoto: repair has no photo");
+      }
+      return { ref, bytes: PNG_BYTES };
+    }
+
+    /**
+     * 捕获 loader 抛出的 data(null, …) 整对象：404 要和「不存在」逐
+     * 字段相同（状态码、正文），只比状态码锁不住其余字段。
+     */
+    async function catchData(
+      ref: string,
+      cookie?: string,
+      urlSuffix = "",
+    ): Promise<unknown> {
+      try {
+        return await routes!.loader(loadPhoto(ref, cookie, urlSuffix));
+      } catch (error) {
+        return error;
+      }
+    }
+
+    it.each(WARRANTY_VIEWERS)(
+      "$viewerLabel 读返修照片：200、原字节和 contentType（#2924）",
+      async ({ userId }) => {
+        stubS3Env();
+        routes = await loadRoutes();
+        const { ref, bytes } = await seedRepairPhoto("requester-1");
+        const cookie = await routes.commitLogin(
+          new Request("http://x/"),
+          userId,
+        );
+
+        const response = await routes.loader(loadPhoto(ref, cookie));
+
+        expect(response.status).toBe(200);
+        expect(response.headers.get("Content-Type")).toBe("image/png");
+        expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+      },
+    );
+
+    it.each(WARRANTY_VIEWERS)(
+      "$viewerLabel 用 .data 请求读返修照片：同样 200（门禁不能只挡页面）",
+      async ({ userId }) => {
+        stubS3Env();
+        routes = await loadRoutes();
+        const { ref } = await seedRepairPhoto("requester-1");
+        const cookie = await routes.commitLogin(
+          new Request("http://x/"),
+          userId,
+        );
+
+        const response = await routes.loader(loadPhoto(ref, cookie, ".data"));
+
+        expect(response.status).toBe(200);
+      },
+    );
+
+    it.each(WARRANTY_NON_PARTIES)(
+      "$viewerLabel 用已知返修照片 ref：404 且与「不存在」的响应完全相同；存储的 get 没被调用",
+      async ({ userId }) => {
+        stubS3Env();
+        routes = await loadRoutes();
+        const { ref } = await seedRepairPhoto("requester-1");
+        const cookie = await routes.commitLogin(
+          new Request("http://x/"),
+          userId,
+        );
+        const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+
+        const known = await catchData(ref, cookie);
+        const missing = await catchData(randomUUID(), cookie);
+
+        expect((known as { init?: { status?: number } }).init?.status).toBe(
+          404,
+        );
+        // 同状态码、同正文：已知 ref 与随机 ref 抛出的对象逐字段相同。
+        expect(known).toEqual(missing);
+        expect(getSpy).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(WARRANTY_NON_PARTIES)(
+      "$viewerLabel 用 .data 请求已知返修照片 ref：同样 404（与「不存在」不可区分）",
+      async ({ userId }) => {
+        stubS3Env();
+        routes = await loadRoutes();
+        const { ref } = await seedRepairPhoto("requester-1");
+        const cookie = await routes.commitLogin(
+          new Request("http://x/"),
+          userId,
+        );
+
+        expect(await catchStatus(routes, ref, cookie, ".data")).toBe(404);
+      },
+    );
+
+    it.each([
+      { viewerLabel: "普通 Member", userId: "org-m1" },
+      { viewerLabel: "管理员", userId: "org-admin" },
+    ])(
+      "$viewerLabel 读组织单的返修照片：200（#2924）",
+      async ({ userId }) => {
+        stubS3Env();
+        routes = await loadRoutes();
+        const orgId = await seedOrganization();
+        const { ref, bytes } = await seedRepairPhoto(orgId);
+        const cookie = await routes.commitLogin(
+          new Request("http://x/"),
+          userId,
+        );
+
+        const response = await routes.loader(loadPhoto(ref, cookie));
+
+        expect(response.status).toBe(200);
+        expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+        expect(
+          (await routes.loader(loadPhoto(ref, cookie, ".data"))).status,
+        ).toBe(200);
+      },
+    );
+
+    it("非成员读组织单的返修照片：404 且存储的 get 没被调用（含别的 Worker）", async () => {
+      stubS3Env();
+      routes = await loadRoutes();
+      const orgId = await seedOrganization();
+      const { ref } = await seedRepairPhoto(orgId);
+      const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+
+      for (const userId of ["org-x", "worker-2"]) {
+        const cookie = await routes.commitLogin(
+          new Request("http://x/"),
+          userId,
+        );
+        expect(await catchStatus(routes, ref, cookie)).toBe(404);
+        expect(await catchStatus(routes, ref, cookie, ".data")).toBe(404);
+      }
+      expect(getSpy).not.toHaveBeenCalled();
+    });
+
+    it("Member 被移出后读组织单的返修照片：404 且存储的 get 没被调用（成员关系实时查，ADR 0007）", async () => {
+      stubS3Env();
+      routes = await loadRoutes();
+      const orgId = await seedOrganization();
+      const { ref } = await seedRepairPhoto(orgId);
+      await state.repo!.removeOrganizationMember(orgId, "org-m1");
+      const cookie = await routes.commitLogin(
+        new Request("http://x/"),
+        "org-m1",
+      );
+      const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+
+      expect(await catchStatus(routes, ref, cookie)).toBe(404);
+      expect(getSpy).not.toHaveBeenCalled();
+    });
+
+    it("未登录用已知返修照片 ref：302 到 /login", async () => {
+      stubS3Env();
+      routes = await loadRoutes();
+      const { ref } = await seedRepairPhoto("requester-1");
+
+      let caught: unknown;
+      try {
+        await routes.loader(loadPhoto(ref));
+      } catch (error) {
+        caught = error;
+      }
+
+      expect(caught).toBeInstanceOf(Response);
+      expect((caught as Response).status).toBe(302);
+      expect((caught as Response).headers.get("Location")).toMatch(/^\/login/);
+    });
+
+    it("返修照片命中时查库次数固定：会话 1 次 + 引用扫描 1 次 + 两个 Dispute、返修 Claim 按 ref 各查 1 次；不再查 Assignment（claim 自带当事人）", async () => {
+      stubS3Env();
+      const counting = countingProxy(state.repo!);
+      state.repo = counting.proxy;
+      const disputeCounting = countingProxy(
+        new InMemoryDisputeStore(counting.proxy),
+      );
+      state.disputeStore = disputeCounting.proxy;
+      const warrantyCounting = countingProxy(
+        new InMemoryWarrantyClaimStore(counting.proxy),
+      );
+      state.warrantyClaimStore = warrantyCounting.proxy;
+      routes = await loadRoutes();
+      const { ref } = await seedRepairPhoto("requester-1");
+      const cookie = await routes.commitLogin(
+        new Request("http://x/"),
+        "requester-1",
+      );
+
+      counting.reset();
+      disputeCounting.reset();
+      warrantyCounting.reset();
+      expect((await routes.loader(loadPhoto(ref, cookie))).status).toBe(200);
+      expect(counting.calls).toEqual({ getUser: 1, listAssignments: 1 });
+      expect(disputeCounting.calls).toEqual({ findByPhotoRef: 1 });
+      expect(warrantyCounting.calls).toEqual({
+        findDisputeByPhotoRef: 1,
+        findClaimByRepairPhotoRef: 1,
+      });
+    });
   });
 });
 
@@ -2731,7 +2996,7 @@ describe("/photos/:ref loader：Job 发布照片（#2266）", () => {
     expect((caught as Response).headers.get("Location")).toMatch(/^\/login/);
   });
 
-  it("Job 照片命中时查库次数固定：会话 + 引用扫描 + 两个 Dispute 按 ref 各 1 次 + 按 ref 查 Job 照片 1 次 + getJob 1 次；组织单 Member 再加 1 次成员判断", async () => {
+  it("Job 照片命中时查库次数固定：会话 + 引用扫描 + 两个 Dispute、返修照片按 ref 各 1 次 + 按 ref 查 Job 照片 1 次 + getJob 1 次；组织单 Member 再加 1 次成员判断", async () => {
     stubS3Env();
     const counting = countingProxy(state.repo!);
     state.repo = counting.proxy;
@@ -2773,7 +3038,10 @@ describe("/photos/:ref loader：Job 发布照片（#2266）", () => {
       expect((await routes.loader(loadPhoto(view.ref, view.cookie))).status).toBe(200);
       expect(counting.calls).toEqual(view.calls);
       expect(disputeCounting.calls).toEqual({ findByPhotoRef: 1 });
-      expect(warrantyCounting.calls).toEqual({ findDisputeByPhotoRef: 1 });
+      expect(warrantyCounting.calls).toEqual({
+        findDisputeByPhotoRef: 1,
+        findClaimByRepairPhotoRef: 1,
+      });
     }
   });
 });
@@ -2997,7 +3265,7 @@ describe("/photos/:ref loader：Job 照片 × Worker 放行（#2267）", () => {
     expect(getSpy).not.toHaveBeenCalled();
   });
 
-  it("Worker 读 open Job 照片的查库次数固定：会话 + 引用扫描 + 两个 Dispute 按 ref 各 1 次 + 按 ref 查照片 1 次 + getJob 1 次 + 资料 / 标记 / 阶段各 1 次；listOpenJobs 0 次", async () => {
+  it("Worker 读 open Job 照片的查库次数固定：会话 + 引用扫描 + 两个 Dispute、返修照片按 ref 各 1 次 + 按 ref 查照片 1 次 + getJob 1 次 + 资料 / 标记 / 阶段各 1 次；listOpenJobs 0 次", async () => {
     stubS3Env();
     const counting = countingProxy(state.repo!);
     state.repo = counting.proxy;
@@ -3030,13 +3298,17 @@ describe("/photos/:ref loader：Job 照片 × Worker 放行（#2267）", () => {
       getJobOpenPhase: 1,
     });
     expect(disputeCounting.calls).toEqual({ findByPhotoRef: 1 });
-    expect(warrantyCounting.calls).toEqual({ findDisputeByPhotoRef: 1 });
+    expect(warrantyCounting.calls).toEqual({
+      findDisputeByPhotoRef: 1,
+      findClaimByRepairPhotoRef: 1,
+    });
   });
 });
 
 describe("/photos/:ref loader × 恶意 ref 用例集", () => {
   let findSpy: ReturnType<typeof vi.spyOn> | undefined;
   let warrantyFindSpy: ReturnType<typeof vi.spyOn> | undefined;
+  let claimFindSpy: ReturnType<typeof vi.spyOn> | undefined;
   let jobPhotoFindSpy: ReturnType<typeof vi.spyOn> | undefined;
   let identityFindSpy: ReturnType<typeof vi.spyOn> | undefined;
 
@@ -3066,6 +3338,11 @@ describe("/photos/:ref loader × 恶意 ref 用例集", () => {
       state.warrantyClaimStore!,
       "findDisputeByPhotoRef",
     );
+    // 返修照片的查询（#2924）同样不能先于 ref 校验。
+    claimFindSpy = vi.spyOn(
+      state.warrantyClaimStore!,
+      "findClaimByRepairPhotoRef",
+    );
     // Job 照片的查询（#2266）同样不能先于 ref 校验（#2336 代理验收补充）。
     jobPhotoFindSpy = vi.spyOn(state.repo!, "findJobIdByPhotoRef");
     // 身份核验照片的查询（#2515）同样不能先于 ref 校验。
@@ -3083,6 +3360,7 @@ describe("/photos/:ref loader × 恶意 ref 用例集", () => {
     expect(getSpy).not.toHaveBeenCalled();
     expect(findSpy).not.toHaveBeenCalled();
     expect(warrantyFindSpy).not.toHaveBeenCalled();
+    expect(claimFindSpy).not.toHaveBeenCalled();
     expect(jobPhotoFindSpy).not.toHaveBeenCalled();
     expect(identityFindSpy).not.toHaveBeenCalled();
   }
@@ -3125,6 +3403,7 @@ describe("/photos/:ref loader × 恶意 ref 用例集", () => {
     expect(getSpy).not.toHaveBeenCalled();
     expect(findSpy).not.toHaveBeenCalled();
     expect(warrantyFindSpy).not.toHaveBeenCalled();
+    expect(claimFindSpy).not.toHaveBeenCalled();
   });
 
   it.each(invisibleAndBidi)("$label：404 且不读存储", async ({ value }) => {
@@ -3135,6 +3414,7 @@ describe("/photos/:ref loader × 恶意 ref 用例集", () => {
     expect(getSpy).not.toHaveBeenCalled();
     expect(findSpy).not.toHaveBeenCalled();
     expect(warrantyFindSpy).not.toHaveBeenCalled();
+    expect(claimFindSpy).not.toHaveBeenCalled();
   });
 
   it.each(invisibleFormatting)("$label：404 且不读存储", async ({ value }) => {
@@ -3145,6 +3425,7 @@ describe("/photos/:ref loader × 恶意 ref 用例集", () => {
     expect(getSpy).not.toHaveBeenCalled();
     expect(findSpy).not.toHaveBeenCalled();
     expect(warrantyFindSpy).not.toHaveBeenCalled();
+    expect(claimFindSpy).not.toHaveBeenCalled();
   });
 
   it.each(nonStrings)("$label：404 且不读存储", async ({ value }) => {
@@ -3155,6 +3436,7 @@ describe("/photos/:ref loader × 恶意 ref 用例集", () => {
     expect(getSpy).not.toHaveBeenCalled();
     expect(findSpy).not.toHaveBeenCalled();
     expect(warrantyFindSpy).not.toHaveBeenCalled();
+    expect(claimFindSpy).not.toHaveBeenCalled();
   });
 });
 
