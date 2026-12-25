@@ -10,7 +10,7 @@
 4. **Category 只覆盖 Service Fee**：Category 可选择跟随全局费率（`feeFollowsGlobal` 标记）或单独设置；单独设置只覆盖 Service Fee，Payment Fee 始终跟随全局，不提供按类目的支付手续费。
 5. **发单时快照**：Job 发布时按当时的全局生效费率把费率写进发布快照（同 Category 参数快照 #173 的做法），之后费率怎么改，这张 Job 仍按发布时的算。
 6. **支付手续费单列**：Payment Fee 的基数是 Job 价格 + Service Fee，算法是基数 × 比例 + 固定额。每笔 Top-up 单独收（按 Top-up 金额作为基数同口径计算）；Grab 前降价只按降价后的 Job 价格重算 Service Fee 并多退少补，Payment Fee 不退。凡退 Service Fee 的路径（Grab 前取消 / 过期、Time Window 开始前 Abandonment 后无人再 Grab 的照退例外、No-show 全额退）一并退 Payment Fee；Stripe 实扣的部分由平台承担。账本新增平台科目 `PAYMENT_FEE`，与 `FEE` 分开，能直接从账本对出平台在支付通道上花了多少钱（同 `COUPON`、`BONUS` 的总额法做法，ADR 0032）。
-7. **只有财务能改**：查看与追加排期需要财务 Operator Duty（同 Coupon Template 配置的权限口径，ADR 0032 第 8 条），全部写审计。不走四眼原则：改费率不直接把钱给出去，影响的是平台自己的收入口径，有排期审计就够。
+7. **只有财务能改**：查看与追加排期需要财务 Operator Duty。审计口径同第 3 条：先以排期行的 `created_by` / `created_at` 作为审计依据，Audit Log（ADR 0027）上线后补写。
 
 ## 为什么
 
