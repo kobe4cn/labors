@@ -235,6 +235,15 @@ describe("notificationHref：Requester 的跳转表", () => {
     expect(notificationHref("requester", event)).toBeNull();
   });
 
+  it("payoutFailed：Requester → null（打款失败通知只发给 Worker，#2919）", () => {
+    const event: NotificationEvent = {
+      kind: "payoutFailed",
+      payoutLineId: "payout-line-2",
+      amount: 12345,
+    };
+    expect(notificationHref("requester", event)).toBeNull();
+  });
+
   it("autoGrabbed：Requester → null（自动抢到只发给 Worker，#1951）", () => {
     const event: NotificationEvent = {
       kind: "autoGrabbed",
@@ -452,6 +461,18 @@ describe("notificationHref：Worker 的跳转表", () => {
     const href = notificationHref("worker", event);
     expect(href).toBe("/worker/earnings");
     expect(href).not.toContain("payout-line-1");
+  });
+
+  it("payoutFailed → /worker/me#bank-account，payoutLineId 与金额不进地址（#2919）", () => {
+    const event: NotificationEvent = {
+      kind: "payoutFailed",
+      payoutLineId: "payout-line-2",
+      amount: 12345,
+    };
+    const href = notificationHref("worker", event);
+    expect(href).toBe("/worker/me#bank-account");
+    expect(href).not.toContain("payout-line-2");
+    expect(href).not.toContain("12345");
   });
 
   it("variationProposed：Worker → null（提议只发给 Requester，#1778）", () => {
@@ -804,6 +825,16 @@ describe("notificationTextKey：每种 kind 一个文案键", () => {
         payoutLineId: "payout-line-1",
       }),
     ).toBe("notifications.event.payoutTransferred");
+  });
+
+  it("payoutFailed → 打款失败键（#2919）", () => {
+    expect(
+      notificationTextKey({
+        kind: "payoutFailed",
+        payoutLineId: "payout-line-2",
+        amount: 12345,
+      }),
+    ).toBe("notifications.event.payoutFailed");
   });
 
   it("assignmentAbandoned（#1778）", () => {

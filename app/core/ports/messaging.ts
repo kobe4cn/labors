@@ -1,4 +1,5 @@
 // 通知、短信、翻译等消息类外部端口（#466 从 ports.ts 拆出）。
+import type { Cents } from "../money";
 import { nzLocalToUtc } from "../../i18n/nz-time";
 
 /**
@@ -103,6 +104,13 @@ export type NotificationEvent =
   // 一概不进事件（#27 的红线），收入页已有这些信息。发出事件的打款
   // action 由 #2829 的下一片接上，本片只做类型、存取、文案与跳转。
   | { kind: "payoutTransferred"; payoutLineId: string }
+  // 打款失败（#2919，#2831 拆 1/2，ADR 0015）：批次里某一行登记为
+  // 「失败」后发给该 Worker，提醒检查银行账户信息。带批次行 id 和金额
+  // ——金额进事件是 #27「金额不进事件」红线的例外（票面明确要求，
+  // 用户 2026-12-25 拍板，只限这个 kind：文案要把金额说清楚）；银行
+  // 账号、户名、失败原因、流水号仍一概不进事件。发出事件的登记
+  // action 由 #2831 的下一片接上，本票只做类型、存取、文案与跳转。
+  | { kind: "payoutFailed"; payoutLineId: string; amount: Cents }
   // Warranty Claim 流程的四个站内事件（#2850，#2823 拆 1/3）：只带 id
   // 与布尔值（#27 的红线），Claim 描述原文、姓名、金额一概不进事件，
   // 详情在各自的详情页看。发出事件的 Warranty Claim action 由 #2823 的
@@ -139,6 +147,20 @@ export type NotificationEvent =
 function requireString(kind: string, field: string, value: unknown): string {
   if (typeof value !== "string") {
     throw new TypeError(`${kind} 需要 string 类型的 ${field}`);
+  }
+  return value;
+}
+
+/**
+ * payoutFailed 的金额校验（#2919）：内部金额一律用「分」（Cents，
+ * 非负整数，app/core/money）。Cents 在类型上是 number 的别名，挡不住
+ * 运行时塞进来的字符串 / 小数 / 负数，所以运行时也要校验：坏参数
+ * 抛 TypeError（写入侧拒掉、不落库），与读回侧（eventFromRow 按坏行
+ * 跳过）对称。
+ */
+function requireCents(kind: string, field: string, value: unknown): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new TypeError(`${kind} 需要非负整数（Cents）类型的 ${field}`);
   }
   return value;
 }
@@ -399,6 +421,19 @@ export function pickNotificationEvent(
       return {
         kind: event.kind,
         payoutLineId: requireString(event.kind, "payoutLineId", event.payoutLineId),
+      };
+    case "payoutFailed":
+      // 打款失败（#2919）：只留批次行 id 和金额。金额进事件是 #27 红线
+      // 的例外（票面明确要求，文案要说清金额）；银行账号、账号掩码、
+      // 户名、失败原因、流水号等多余字段丢弃、不落库（ADR 0015）。
+      return {
+        kind: event.kind,
+        payoutLineId: requireString(
+          event.kind,
+          "payoutLineId",
+          event.payoutLineId,
+        ),
+        amount: requireCents(event.kind, "amount", event.amount),
       };
     // Warranty Claim 的四个 kind（#2850）：只留声明的 id 与布尔值，
     // Claim 描述原文、姓名、金额等多余字段丢弃，不落库（#27 的红线）。

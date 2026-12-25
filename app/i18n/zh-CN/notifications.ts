@@ -88,6 +88,11 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   // 流水号（#27 的红线），收入页已有这些信息。术语照 GLOSSARY Payout，
   // 译法照收入页状态「已转账」，不写「提现」「结算」。
   "notifications.event.payoutTransferred": "你的一笔收入已转账到银行账户。",
+  // 打款失败（#2919，#2831 拆 1/2，ADR 0015）：金额插进句中（例外，
+  // 票面明确要求）；批次行 id、银行账号、户名、失败原因一概不出现。
+  // 「收款设置」指「我的」页的银行账户区块，术语照 GLOSSARY。
+  "notifications.event.payoutFailed":
+    "你有一笔 {amount} 的打款未成功，请到收款设置检查银行账户信息，核对后平台会重新打款。",
   // Warranty Claim 流程的四个事件（#2850，#2823 拆 1/3）。术语照
   // GLOSSARY：返修专指 Warranty Claim，与质保区块、运营后台一致译
   // 「返修申请」；Worker 照译名表写「工人」。文案只插 Job 标题，

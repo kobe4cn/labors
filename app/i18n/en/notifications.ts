@@ -99,6 +99,11 @@ const en = {
   // Transferred → transferred（不写 withdrawal / settlement）。
   "notifications.event.payoutTransferred":
     "One of your earnings has been transferred to your bank account.",
+  // 打款失败（#2919，#2831 拆 1/2，ADR 0015）：金额插进句中（例外，
+  // 票面明确要求）；payout line id、bank account number、reason
+  // 一概不出现。
+  "notifications.event.payoutFailed":
+    "A payout of {amount} to you didn't go through. Please check your bank account details in payout settings; we'll retry once they're confirmed.",
   // Warranty Claim 流程的四个事件（#2850，#2823 拆 1/3）：文案只插
   // Job 标题，Claim 描述原文、姓名、金额一概不出现（#27 的红线）。
   // responded 按 accepted 分两条（refused 的那条让 Requester 知道
