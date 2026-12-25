@@ -401,6 +401,16 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     canPay && isPaymentReturn(new URL(request.url).searchParams)
       ? (await repo.getJobPayment(job.id))?.status === "pending"
       : false;
+  // Organization 名义扣款的中间态（#2809）：以 Organization 名义发布
+  // （publishedBy 有值，ADR 0007）的单由平台对 Organization 绑定的付款
+  // 方式离线扣款（ADR 0010），扣款结果靠 Stripe webhook 推进（约 1 秒），
+  // 发布后跳到详情页时状态还是 pendingPayment——下发 true 让组件把状态
+  // 签换成「付款处理中」并自动重新取数，等 webhook 把状态推进成 open。
+  // 个人发布的待付款单（publishedBy 没有）要本人去付款页付款，行为不变；
+  // 付款页对 Organization 名义的单一律 404，canPay 已是 false，不轮询、
+  // 不查付款记录。
+  const orgChargeProcessing =
+    job.status === "pendingPayment" && job.publishedBy !== undefined;
   // 内容翻译（#807）：标题 / 描述 / 完工说明按阅读者语言取译文，逐个
   // 串行 await（#806 的决定；#2475 起翻译不再占数据库连接，串行仍保留）。同语言、翻译失败（记 `console.error`）都返回
   // undefined，页面照常显示原文（#28 人的决定）。标题语言沿用描述的
@@ -1209,6 +1219,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // 付款回跳的自动等待（#1874）：true 时组件轮询等付款结果，期间隐藏
     // Pay now、显示「正在确认付款」；付款推进后 loader 重跑自然变 false。
     awaitingPaymentConfirmation,
+    // Organization 名义扣款的中间态（#2809）：true 时状态签换成「付款
+    // 处理中」、显示扣款提示并轮询等 webhook；状态推进成 open 后 loader
+    // 重跑自然变 false。不下发 PaymentIntent、client secret 等付款细节。
+    orgChargeProcessing,
     // 聊天入口（#1529）：有未放弃的 Assignment 才给链接，本人的单和
     // Organization 的 Member 代看都一样。不看 Job 状态（已取消、已验收
     // 的单只要 Assignment 还在就照样能进聊天页）；能否查看由聊天页自己
@@ -2414,18 +2428,28 @@ export default function RequesterJobDetailPage() {
     canPay,
     canHide,
     awaitingPaymentConfirmation,
+    orgChargeProcessing,
     chatHref,
     chatHistoryOnly,
   } = useLoaderData<typeof loader>();
   // 付款回跳的自动等待（#1874）：取数次数留在页面里，计满上限后
   // isConfirmingPayment 变 false，提示换回 Pay now（loader 仍下发 true
   // 也一样）。Organization 代看 canPay 为 false，loader 不会要求等待。
+  // #2809：Organization 名义扣款的等 webhook 期间共用同一条轮询（每 2
+  // 秒重取、最多 15 次），webhook 把状态推进成 open 后 loader 重跑把
+  // orgChargeProcessing 变 false，轮询停。
   const paymentPollAttempts = usePaymentReturnPolling(
-    awaitingPaymentConfirmation,
+    awaitingPaymentConfirmation || orgChargeProcessing,
     jobId,
   );
   const confirmingPayment = isConfirmingPayment(
     awaitingPaymentConfirmation,
+    paymentPollAttempts,
+  );
+  // 扣款提示只在还在轮询时显示：计满上限（webhook 迟迟不到）就停，
+  // 状态签保留「付款处理中」，Member 手动刷新仍能看到最新状态。
+  const orgCharging = isConfirmingPayment(
+    orgChargeProcessing,
     paymentPollAttempts,
   );
   const actionData = useActionData<typeof action>();
@@ -2494,8 +2518,12 @@ export default function RequesterJobDetailPage() {
   // 合计行按状态换文案（#695 决定 Q1=A）：待付款、支付失败的单还没记账，
   // 两行金额取付款记录（loader 经 loadRequesterJobAccess 取），合计行
   // 写明「待付款」/「未扣款」；其余状态照旧「Total due」。
+  // #2809：Organization 名义等扣款结果的单合计行写「付款处理中」，与状态签
+  // 一致，页面不出现「待付款」。
   let totalLabel = t(lang, "common.price.total");
-  if (status === "pendingPayment") {
+  if (status === "pendingPayment" && orgChargeProcessing) {
+    totalLabel = t(lang, "requester.jobDetail.totalProcessingPayment");
+  } else if (status === "pendingPayment") {
     totalLabel = t(lang, "requester.jobDetail.totalAwaitingPayment");
   } else if (status === "paymentFailed") {
     totalLabel = t(lang, "requester.jobDetail.totalNotCharged");
@@ -2750,7 +2778,9 @@ export default function RequesterJobDetailPage() {
       ? "requester.status.noShowOverturned"
       : "requester.status.noShow";
   } else {
-    statusBadgeKey = requesterStatusKey(badgeStatus, isDelivery);
+    statusBadgeKey = requesterStatusKey(badgeStatus, isDelivery, {
+      orgCharge: orgChargeProcessing,
+    });
   }
 
   return (
@@ -2918,6 +2948,24 @@ export default function RequesterJobDetailPage() {
               <Button as="link" to={`/requester/jobs/${jobId}/pay`}>
                 {t(lang, "requester.jobDetail.payNow")}
               </Button>
+            </div>
+          )}
+          {/* Organization 名义扣款的中间态（#2809）：待付款但扣款在平台
+             侧进行（ADR 0010），等 webhook（约 1 秒）的期间在明细下方
+             显示 info 提示——「待付款」状态签已换成「付款处理中」，这
+             条解释扣款在做什么、页面会自动更新。计满轮询上限（webhook
+             迟迟不到）就停，不再显示；状态推进后 loader 重跑把
+             orgChargeProcessing 变 false，提示消失。canPay 与
+             orgChargeProcessing 互斥（付款页对 Organization 名义的单一律
+             404），不会与上面的提示 / 按钮同时出现。 */}
+          {orgCharging && (
+            <div className="mt-4">
+              <Alert
+                tone="info"
+                title={t(lang, "requester.jobDetail.orgCharging.title")}
+              >
+                {t(lang, "requester.jobDetail.orgCharging.body")}
+              </Alert>
             </div>
           )}
           {/* 待补付（#2124，ADR 0018）：加价只记待补付期间，明细仍是
