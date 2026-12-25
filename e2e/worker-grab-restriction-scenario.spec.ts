@@ -9,7 +9,7 @@
 //
 // 截图（#2844 验收标准 2）：Jobs 横幅、Job 详情拦截、/worker/identity
 // 警示卡、/worker/me 身份状态四处，iPhone 15（393×852）与 Pixel 8
-// （412×915）各一张（共 8 张），断言目标元素完整在视口内、页面无横向
+// （412×915，DPR 2.625；iPhone 15 DPR 3）各一张（共 8 张），断言目标元素完整在视口内、页面无横向
 // 溢出；文件存 test-results 并挂成测试附件，供 PR 的 Browser check 引用。
 //
 // 单点行为（横幅与拦截文案矩阵、恢复时刻的换算、409 拒绝、多原因优先
@@ -45,8 +45,8 @@ type Viewport = { width: number; height: number };
 const IPHONE_15: Viewport = { width: 393, height: 852 };
 const PIXEL_8: Viewport = { width: 412, height: 915 };
 const DEVICES = [
-  { key: "iphone15", viewport: IPHONE_15 },
-  { key: "pixel8", viewport: PIXEL_8 },
+  { key: "iphone15", viewport: IPHONE_15, dpr: 3 },
+  { key: "pixel8", viewport: PIXEL_8, dpr: 2.625 },
 ] as const;
 
 type StorageState = Awaited<ReturnType<BrowserContext["storageState"]>>;
@@ -55,13 +55,14 @@ type StorageState = Awaited<ReturnType<BrowserContext["storageState"]>>;
  * 手机视口截图（写法照 identity-verification-scenario 的 takeShot）：
  * 先把 focus 滚进视口、断言 focus 与 alsoVisible 都完整在视口里（ratio
  * 1：不被折叠、不被遮挡）、页面无横向溢出，再截视口图；断言 PNG 尺寸
- * 就是机型视口，存 outputPath 并挂成附件。
+ * 等于机型视口 × DPR，存 outputPath 并挂成附件。
  */
 async function takeShot(
   testInfo: TestInfo,
   name: string,
   page: Page,
   viewport: Viewport,
+  dpr: number,
   options: { focus: Locator; alsoVisible?: Locator[] },
 ): Promise<void> {
   const file = testInfo.outputPath(name);
@@ -78,8 +79,9 @@ async function takeShot(
     .toBe(true);
   await page.screenshot({ path: file });
   const size = await pngSize(file);
-  expect(size.width, name).toBe(viewport.width);
-  expect(size.height, name).toBe(viewport.height);
+  // 按机型 DPR 出图：PNG 像素 = 视口 × DPR（Pixel 8 的 2.625 会有半像素取整）。
+  expect(Math.abs(size.width - viewport.width * dpr), name).toBeLessThanOrEqual(1);
+  expect(Math.abs(size.height - viewport.height * dpr), name).toBeLessThanOrEqual(1);
   await testInfo.attach(name.replace(/\.png$/, ""), {
     path: file,
     contentType: "image/png",
@@ -244,6 +246,7 @@ test.describe.serial("Worker 接单受限场景", () => {
     for (const device of DEVICES) {
       const context = await browser.newContext({
         viewport: device.viewport,
+        deviceScaleFactor: device.dpr,
         storageState: suspendedState,
       });
       try {
@@ -261,6 +264,7 @@ test.describe.serial("Worker 接单受限场景", () => {
           `2844-jobs-banner-${device.key}.png`,
           page,
           device.viewport,
+          device.dpr,
           { focus: banner },
         );
 
@@ -283,6 +287,7 @@ test.describe.serial("Worker 接单受限场景", () => {
           `2844-job-detail-blocked-${device.key}.png`,
           page,
           device.viewport,
+          device.dpr,
           { focus: alert, alsoVisible: [grabButton] },
         );
       } finally {
@@ -297,6 +302,7 @@ test.describe.serial("Worker 接单受限场景", () => {
     for (const device of DEVICES) {
       const context = await browser.newContext({
         viewport: device.viewport,
+        deviceScaleFactor: device.dpr,
         storageState: expiredState,
       });
       try {
@@ -313,6 +319,7 @@ test.describe.serial("Worker 接单受限场景", () => {
           `2844-me-expired-${device.key}.png`,
           page,
           device.viewport,
+          device.dpr,
           { focus: entry },
         );
 
@@ -338,6 +345,7 @@ test.describe.serial("Worker 接单受限场景", () => {
           `2844-identity-expired-${device.key}.png`,
           page,
           device.viewport,
+          device.dpr,
           { focus: blocked },
         );
       } finally {
