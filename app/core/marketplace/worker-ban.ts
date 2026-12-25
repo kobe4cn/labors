@@ -114,8 +114,10 @@ export function parseBanExpiresAt(input: unknown, now: Date): Date | null {
  * NUL / 斜杠 / 非 ASCII 近形 / 超长的串绝不能进仓库），再查库核对
  * 角色（requireWorkerAccount 同款，错误换成 WorkerBanError 交给页面
  * 按 code 区分）。用户不存在与角色不符都是 invalid_worker。
+ * #2820 的 reliabilityDetailFor（Worker 详情页的 Reliability 明细）
+ * 同款复用：非法目标也是 invalid_worker，路由统一转 404。
  */
-async function requireBanTarget(
+export async function requireBanTarget(
   repo: Repository,
   workerId: unknown,
 ): Promise<string> {

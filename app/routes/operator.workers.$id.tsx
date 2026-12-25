@@ -18,7 +18,11 @@
 // 类型与签证到期日，推导与 Worker 核验页同一口径（workRightsStatusFrom）；
 // 法定姓名、证件号码与签证号码不在本页显示（用户 2026-12-23 拍板，ADR
 // 0021）：loader 不解密，也不下发明文与任何 *Enc 密文。五个核验查询各一次、并行，次数不随记录条数与有无「调查中」标记
-// 变化。「调查中，暂停删除」标记由本页 action 接上（#2650，15c/15）：
+// 变化。身份核验区块之后是只读的「Reliability」区块（#2820，UAT R4
+// G2-a）：分数、门槛、状态与按时间倒序的扣分明细，口径与 /worker/me
+// 同一个 reliabilityFor 现算；明细行只有种类 / 日期 / 分值，assignmentId、
+// claimId、Job 标题与地址都不下发，撤销的 No-show 显示「已撤销，已还
+// {n} 分」且分数里没扣（#2692 读取层跳过的口径不变）。「调查中，暂停删除」标记由本页 action 接上（#2650，15c/15）：
 // general、finance 两档都能标记 / 取消，原因必填；存储与删除调度跳过已
 // 由 #2532 / #2524 做好。标记顺序依次挡下：跨站 POST、非 Operator、
 // 未知 intent、形状非法的 id、不存在或不是 Worker（统一 404，不暴露目标
@@ -34,7 +38,7 @@ import {
   type IdentityVerification,
   type LatestRejection,
 } from "../core/identity-verification";
-import { isWorkerBanError } from "../core/marketplace";
+import { isWorkerBanError, type ReliabilityDetail } from "../core/marketplace";
 import {
   getServerIdentityVerificationStore,
   getServerMarketplace,
@@ -44,7 +48,7 @@ import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
 import { t, type Lang } from "../i18n";
-import { formatDateTime, localDayKey } from "../i18n/datetime";
+import { formatDateTime, formatDayKey, localDayKey } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { fillTemplate } from "../i18n/template";
 import { parseRetentionHoldReason } from "../operator/retention-hold-reason";
@@ -55,6 +59,15 @@ import {
   type WorkerIdentityDetailsView,
   type WorkerIdentityView,
 } from "../operator/worker-identity-section";
+import {
+  WorkerReliabilitySection,
+  type WorkerReliabilityFactorRow,
+  type WorkerReliabilityView,
+} from "../operator/worker-reliability-section";
+import {
+  RELIABILITY_CONFIG,
+  type ReliabilityFactor,
+} from "../core/reliability";
 import { loadUserNames } from "../operator/user-names";
 import { workerAvatarSrc } from "../photos/avatar-src";
 import { isValidPhotoRef } from "../photos/photo-ref";
@@ -84,11 +97,16 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const lang = await getLang(request, { user });
   // core 对 id 形状非法、不存在、不是 Worker 都抛 invalid_worker：统一
   // 404（不暴露目标是否存在），写法照 operator.warranty-claims.$claimId。
+  // Reliability 明细（#2820）走同一个 404 门：两个只读命令并行（各一次
+  // requireBanTarget 查用户，明细另读一次 Assignment，次数固定）。
   let events: WorkerBanEvent[];
+  let reliabilityDetail: ReliabilityDetail;
+  const commands = commandsFor(user, getServerMarketplace());
   try {
-    events = await commandsFor(user, getServerMarketplace()).workerBanHistory(
-      params.id,
-    );
+    [events, reliabilityDetail] = await Promise.all([
+      commands.workerBanHistory(params.id),
+      commands.workerReliability(params.id),
+    ]);
   } catch (error) {
     if (isWorkerBanError(error) && error.code === "invalid_worker") {
       throw data(null, { status: 404 });
@@ -172,7 +190,91 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     avatarSrc,
     rows: events.map((event) => historyRowOf(lang, event, nameOf)),
     identity,
+    reliability: reliabilityViewOf(lang, reliabilityDetail),
   };
+}
+
+/**
+ * Reliability 区块的视图（#2820）：分数与门槛来自同一份 assessment 与
+ * RELIABILITY_CONFIG（不在页面写死 60 / 40）；停接单到期日按 NZ 本地日 +
+ * 界面语言格式化（口径同 worker.me）。明细 = factors（撤销的 No-show 已
+ * 按 #2692 在读取层跳过）+ overturnedNoShows（单独带出，显示「已撤销，
+ * 已还 {n} 分」），合并后先按原始时间戳倒序、再格式化日期（格式化后的串
+ * 只有日期，同日先后会丢；sort 稳定，同一时刻保持事件顺序）。行里只有
+ * 种类 / 日期 / 分值：assignmentId、claimId、Job 标题与地址都不下发
+ * （同 worker.me 的裁剪）。
+ */
+function reliabilityViewOf(
+  lang: Lang,
+  detail: ReliabilityDetail,
+): WorkerReliabilityView {
+  const dayOf = (at: Date) => formatDayKey(localDayKey(at), lang);
+  const merged: Array<{ at: Date; row: WorkerReliabilityFactorRow }> = [
+    ...detail.assessment.factors.map((factor) => ({
+      at: factor.at,
+      row: factorRowOf(factor, dayOf(factor.at)),
+    })),
+    ...detail.overturnedNoShows.map(
+      (entry): { at: Date; row: WorkerReliabilityFactorRow } => ({
+        at: entry.noShowAt,
+        row: {
+          kind: "noShow",
+          overturned: true,
+          day: dayOf(entry.noShowAt),
+          points: fillTemplate(
+            t(lang, "operator.workers.detail.reliability.overturned"),
+            { n: String(RELIABILITY_CONFIG.deductions.noShow) },
+          ),
+        },
+      }),
+    ),
+  ];
+  merged.sort((a, b) => b.at.getTime() - a.at.getTime());
+  return {
+    score: detail.assessment.score,
+    threshold: RELIABILITY_CONFIG.minScoreToGrab,
+    suspendedUntilDay:
+      detail.assessment.suspendedUntil === undefined
+        ? null
+        : dayOf(detail.assessment.suspendedUntil),
+    factors: merged.map((entry) => entry.row),
+  };
+}
+
+/** 一条扣分 → 一行展示：分值串在这里拼（「−」+ 扣分数，撤销行不扣分）。 */
+function factorRowOf(
+  factor: ReliabilityFactor,
+  day: string,
+): WorkerReliabilityFactorRow {
+  switch (factor.kind) {
+    case "abandonment":
+      return {
+        kind: "abandonment",
+        severity: factor.severity,
+        day,
+        points: `−${factor.deduction}`,
+      };
+    case "noShow":
+      return {
+        kind: "noShow",
+        overturned: false,
+        day,
+        points: `−${factor.deduction}`,
+      };
+    case "disputeLoss":
+      return { kind: "disputeLoss", day, points: `−${factor.deduction}` };
+    case "recovery":
+      return {
+        kind: "recovery",
+        cause: factor.cause,
+        day,
+        points: `−${factor.deduction}`,
+      };
+    default: {
+      const missing: never = factor;
+      return missing;
+    }
+  }
 }
 
 /**
@@ -317,7 +419,7 @@ export function meta({ loaderData }: Route.MetaArgs) {
 }
 
 export default function OperatorWorkerBanHistoryPage() {
-  const { lang, workerName, avatarSrc, rows, identity } =
+  const { lang, workerName, avatarSrc, rows, identity, reliability } =
     useLoaderData<typeof loader>();
   // 标记表单的字段错误（action 400 时下发）；过了序列化，先确认形状再取。
   const reasonError = holdReasonErrorOf(useActionData<typeof action>());
@@ -384,6 +486,8 @@ export default function OperatorWorkerBanHistoryPage() {
       </div>
       {/* 身份核验区块（#2649）：在页头与 Ban 历史表之间；标记表单的错误由本页 action 下发（#2650）。 */}
       <WorkerIdentitySection lang={lang} identity={identity} reasonError={reasonError} />
+      {/* Reliability 区块（#2820，UAT R4 G2-a）：只读，分数 / 门槛 / 状态与按时间倒序的扣分明细，口径同 /worker/me。 */}
+      <WorkerReliabilitySection lang={lang} reliability={reliability} />
       {/* Ban 历史区块（#2699 降为区块标题）：写法照身份核验区块。 */}
       <Card>
         <CardHeader>
