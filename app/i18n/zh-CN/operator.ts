@@ -126,6 +126,8 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.credentials.field.expiry": "到期日",
   "operator.credentials.field.expiryHelp":
     "格式 YYYY-MM-DD，按新西兰日期理解，当天整天有效。",
+  "operator.credentials.field.reason": "驳回理由",
+  "operator.credentials.reasonHelp": "工人会看到这条理由。",
   "operator.credentials.approve": "通过",
   "operator.credentials.approving": "通过中…",
   "operator.credentials.reject": "驳回",
@@ -134,6 +136,9 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.credentials.emptyDescription": "新的申请会出现在这里等待审核。",
   "operator.credentials.error.expiryInvalid":
     "请填晚于今天的日期，格式 YYYY-MM-DD。",
+  "operator.credentials.error.reasonMissing": "请填写驳回理由。",
+  "operator.credentials.error.reasonTooLong": "驳回理由不能超过 500 个字符。",
+  "operator.credentials.error.invalidCharacters": "请删除控制字符或不可见字符。",
   "operator.credentials.error.notPending": "这条申请已经被审核过了。",
   "operator.credentials.error.notFound": "这条申请已经不存在。",
   "operator.evidence.pickup-delivery": "取货 + 送达照片",
