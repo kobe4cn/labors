@@ -204,6 +204,7 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
     payment: {
       price: Cents;
       fee: Cents;
+      paymentFee?: Cents;
       customer?: SavedPaymentMethod;
       submissionToken?: string;
     },
@@ -231,6 +232,7 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
       jobId: saved.id,
       price: payment.price,
       fee: payment.fee,
+      paymentFee: payment.paymentFee ?? 0,
       status: "pending",
       // 发布时用的付款方式（#1121）：带 customer 才写这个键。
       ...(payment.customer === undefined
@@ -499,6 +501,7 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
             newPrice: topUp.newPrice,
             amount: topUp.amount,
             fee: topUp.fee,
+            paymentFee: topUp.paymentFee ?? 0,
             status: "pending",
             createdAt: now,
             updatedAt: now,
@@ -511,6 +514,7 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
             variationIndex: topUp.variationIndex,
             amount: topUp.amount,
             fee: topUp.fee,
+            paymentFee: topUp.paymentFee ?? 0,
             status: "pending",
             createdAt: now,
             updatedAt: now,
@@ -679,7 +683,7 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
         kind: "top_up",
         topUpId: topUp.id,
         paymentIntentId,
-        amount: topUp.amount + topUp.fee,
+        amount: topUp.amount + topUp.fee + topUp.paymentFee,
         effectiveAt: topUp.updatedAt,
         refunded: refundedByPi.get(paymentIntentId) ?? 0,
       });
@@ -696,7 +700,7 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
       push(payment.jobId, {
         kind: "initial_payment",
         paymentIntentId: payment.paymentIntentId,
-        amount: payment.price + payment.fee,
+        amount: payment.price + payment.fee + payment.paymentFee,
         effectiveAt: payment.createdAt,
         refunded: refundedByPi.get(payment.paymentIntentId) ?? 0,
       });

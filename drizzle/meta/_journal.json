@@ -722,6 +722,13 @@
       "when": 1798214514831,
       "tag": "0102_category_fee_follows_global",
       "breakpoints": true
+    },
+    {
+      "idx": 103,
+      "version": "7",
+      "when": 1798238780618,
+      "tag": "0103_ancient_ultimo",
+      "breakpoints": true
     }
   ]
 }
