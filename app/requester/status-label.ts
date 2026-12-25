@@ -21,13 +21,21 @@ const REQUESTER_VIEW_KEYS: Partial<Record<CommonBadgeStatus, MessageKey>> = {
 
 /** Requester 侧状态徽章用的文案键；只有 Requester 的页面用它，
  *  Worker / Operator 路由继续直接取 common.status.*。isDelivery 是
- *  送货类 Job（按 Category 快照判断）：送货类的 checkedIn 用取货文案。 */
+ *  送货类 Job（按 Category 快照判断）：送货类的 checkedIn 用取货文案。
+ *  opts.orgCharge（#2809）是「以 Organization 名义发布、平台还在向
+ *  Organization 绑定的付款方式离线扣款」（ADR 0010）：pendingPayment
+ *  换成「付款处理中」——个人发布的待付款单要本人去付款页付款，仍是
+ *  「待付款」，不受影响。 */
 export function requesterStatusKey(
   status: CommonBadgeStatus,
   isDelivery: boolean,
+  opts?: { orgCharge?: boolean },
 ): MessageKey {
   if (isDelivery && status === "checkedIn") {
     return "common.status.pickedUp";
+  }
+  if (status === "pendingPayment" && opts?.orgCharge) {
+    return "requester.status.processingPayment";
   }
   return REQUESTER_VIEW_KEYS[status] ?? `common.status.${status}`;
 }
