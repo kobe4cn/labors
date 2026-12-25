@@ -26,7 +26,7 @@ const zhCN: Record<keyof typeof enOperatorWorkers, string> = {
   "operator.workers.ban.reasonHelp": "工人会看到这段理由。",
   "operator.workers.ban.expires": "到期日（可选）",
   "operator.workers.ban.expiresHelp":
-    "Ban 持续到新西兰时间这一天当天结束。不填则不设到期日，直到解除。",
+    "Ban 持续到新西兰时间这一天（含当天）。不填则不设到期日，直到解除。",
   "operator.workers.ban.submit": "下 Ban",
   "operator.workers.ban.submitting": "下 Ban 中…",
   "operator.workers.unban.submit": "解除",

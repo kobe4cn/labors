@@ -56,6 +56,7 @@ import {
 import { getServerChat } from "../core/chat.server";
 import { getServerRepository } from "../db/repository.server";
 import { t, type Lang } from "../i18n";
+import { formatExactDistance } from "../i18n/distance-format";
 import { formatDateTime } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
@@ -1451,10 +1452,11 @@ function PhotoList({ photos, alt }: { photos: PhotoView[]; alt: string }) {
  * 500 米（500 米整不算）加 Location Mismatch 标记（徽章样式照 Requester
  * 验收区，#1901）；没有精确坐标显示按 suburb 中心点的估算、不判定。
  * 没有定位时本行的「未提供定位」已由上面的空位显示、连中心点都查不到
- *（unknown）时无可展示的距离——两者都不渲染这一行，不重复显示。t 不
- * 支持插值，{m} / {km} 由代码 split/join 填；米数满 1 km 换算成一位
- * 小数的公里（loader 已把米取整，不会出现多位小数）。写法同 Requester
- * 验收页的 AcceptanceDistanceRow（#1901），距离行不提对比点是什么。
+ *（unknown）时无可展示的距离——两者都不渲染这一行，不重复显示。精确
+ * 距离文字与 Worker 弹窗、Requester 验收页共用 formatExactDistance
+ *（米数满 1 km 换算成一位小数的公里，loader 已把米取整，#2847）。写法
+ * 同 Requester 验收页的 AcceptanceDistanceRow（#1901），距离行不提对比
+ * 点是什么。
  */
 function CheckDistanceLine({
   lang,
@@ -1464,14 +1466,10 @@ function CheckDistanceLine({
   check: LocationCheckView;
 }) {
   if (check.kind === "exact") {
-    const distance =
-      check.meters < 1000
-        ? t(lang, "operator.disputeEvidence.location.exactMeters")
-            .split("{m}")
-            .join(String(check.meters))
-        : t(lang, "operator.disputeEvidence.location.exactKm")
-            .split("{km}")
-            .join((check.meters / 1000).toFixed(1));
+    const distance = formatExactDistance(check.meters, {
+      meters: t(lang, "operator.disputeEvidence.location.exactMeters"),
+      km: t(lang, "operator.disputeEvidence.location.exactKm"),
+    });
     return (
       <p className="text-sm text-muted-foreground">
         {distance}
