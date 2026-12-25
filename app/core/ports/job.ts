@@ -408,7 +408,7 @@ export interface JobRepository {
     payment: {
       price: Cents;
       fee: Cents;
-      /** 支付手续费（ADR 0033 §6）：缺省 0（费率 4b/6 起才真正按费率算）。 */
+      /** 支付手续费（ADR 0033 §6）：缺省 0（#2959 起才真正按费率算）。 */
       paymentFee?: Cents;
       customer?: SavedPaymentMethod;
       submissionToken?: string;

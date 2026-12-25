@@ -313,7 +313,7 @@ export const jobPayments = pgTable(
     fee: cents("fee"),
     // 支付手续费（ADR 0033 §6，费率 4a/6）：平台代收、覆盖 Stripe 成本，
     // 单独一列、与 price/fee 分开展示。本票先加列，恒为 0；真正收费由
-    // 费率 4b/6 接上。
+    // #2959 接上。
     paymentFee: cents("payment_fee").default(0),
     status: text("status").$type<JobPaymentStatus>().notNull().default("pending"),
     // 发布那一刻用的 Organization 付款方式（Stripe 的两个 id，#1121，
@@ -369,7 +369,7 @@ export const topUps = pgTable(
     amount: cents("amount"),
     fee: cents("fee"),
     // 支付手续费（ADR 0033 §6，费率 4a/6）：覆盖这笔差额的 Stripe 成本，
-    // 平台代收、单独一列。本票先加列，恒为 0；真正收费由费率 4b/6 接上。
+    // 平台代收、单独一列。本票先加列，恒为 0；真正收费由 #2959 接上。
     paymentFee: cents("payment_fee").default(0),
     // 支付网关的 Payment Intent id（NULL）：跨表唯一，一个 intent 至多
     // 挂在一笔 Top-up 上（同 job_payments 的口径）。
