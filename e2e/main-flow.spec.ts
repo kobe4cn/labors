@@ -13120,19 +13120,22 @@ test.describe.serial("主链路", () => {
       await expect(operator).toHaveURL(/\/operator\/categories\/new$/);
       await expect(operator.getByLabel("Key (id)")).toBeVisible();
 
-      // 2. 填 key（唯一后缀）、双语言名称和五个必填参数（evidenceType 有
-      // 默认值、Price Guide 可留空）。两个 "Service Fee" 开头的 label 会
-      // 互相命中，getByLabel 用 exact。
+      // 2. 填 key（唯一后缀）、双语言名称和四个必填参数（evidenceType 有
+      // 默认值、Price Guide 可留空）。Service Fee 只许财务设（#2937）：
+      // operator-2 是普通运营，区块只有只读「Follows global rate」文案，
+      // 没有费率输入框，新建的一律跟随全局。
       await operator.getByLabel("Key (id)").fill(categoryId);
       await operator.getByLabel("Name (English)").fill(nameEn);
       await operator.getByLabel("Name (简体中文)").fill(`端到端类目 ${suffix}`);
       await operator.getByLabel("Call-out Fee").fill("40");
-      await operator
-        .getByLabel("Service Fee (%)", { exact: true })
-        .fill("5");
-      await operator
-        .getByLabel("Service Fee (fixed)", { exact: true })
-        .fill("0.30");
+      await expect(
+        operator.getByText("Follows global rate: 5% + NZ$0.00", {
+          exact: true,
+        }),
+      ).toBeVisible();
+      await expect(operator.locator('input[name="feePercent"]')).toHaveCount(0);
+      await expect(operator.locator('input[name="feeFixed"]')).toHaveCount(0);
+      await expect(operator.locator('input[name="feeMode"]')).toHaveCount(0);
       await operator.getByLabel("Min. photos").fill("2");
       await operator.getByLabel("Warranty (days)").fill("30");
 
@@ -13142,20 +13145,19 @@ test.describe.serial("主链路", () => {
       await expect(
         operator.getByRole("row", { name: new RegExp(nameEn) }),
       ).toBeVisible();
+      // 普通运营建的一律跟随全局（#2937 验收 1）：费率列用全局当前值占位。
+      const created = await repo.getCategory(categoryId);
+      expect(created?.feeFollowsGlobal).toBe(true);
+      expect(created?.serviceFeeRate).toEqual({ bps: 500, fixed: 0 });
 
       // 3.5（#816）：同一个 id 再提交一次：停在新增页，id 字段下出现
       // 重复错误，其他输入保留刚填的值（400 回填），已有行不被覆盖。
       // 参数字段要填全：参数非法的 400 落在参数字段，走不到 duplicate。
+      // 普通运营没有费率输入框（#2937），不用填。
       await operator.goto("/operator/categories/new");
       await operator.getByLabel("Key (id)").fill(categoryId);
       await operator.getByLabel("Name (English)").fill(`Duplicate ${suffix}`);
       await operator.getByLabel("Call-out Fee").fill("45");
-      await operator
-        .getByLabel("Service Fee (%)", { exact: true })
-        .fill("5");
-      await operator
-        .getByLabel("Service Fee (fixed)", { exact: true })
-        .fill("0.30");
       await operator.getByLabel("Min. photos").fill("2");
       await operator.getByLabel("Warranty (days)").fill("30");
       await operator.getByRole("button", { name: "Create category" }).click();
@@ -13178,9 +13180,11 @@ test.describe.serial("主链路", () => {
       await expect(category).toHaveValue(categoryId);
 
       // 发布走夹具（生产构建发布 POST 503），断言快照类目是新建的、
-      // 列表页出现这条 Job（写法同 201-215 行）。
+      // 列表页出现这条 Job（写法同 201-215 行）。普通运营建的新类目
+      // 跟随全局（#2937）：快照费率是全局当前值 500/0，不是表单残值。
       const job = await publishE2eJob("requester-1", jobTitle, categoryId);
       expect(job.category?.categoryId).toBe(categoryId);
+      expect(job.category?.serviceFeeRate).toEqual({ bps: 500, fixed: 0 });
       await requester.goto("/requester/jobs");
       const row = requester
         .getByRole("table")

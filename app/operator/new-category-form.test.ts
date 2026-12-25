@@ -402,3 +402,81 @@ describe("parseNewCategoryForm：合法提交", () => {
     });
   });
 });
+// fee 选项（#2937，照编辑页 #2935）：finance 按 feeMode 单选解析，ignore
+// （普通运营新建）整体忽略费率字段、一律跟随全局——服务端忽略必须在
+// 解析层做，不能只靠前端不渲染输入框。
+describe("parseNewCategoryForm × fee 选项（#2937）", () => {
+  // 用一个与表单值不同的费率，证明读的是 existingFee 而不是表单残留。
+  const existingFee = { bps: 480, fixed: 20 };
+
+  it("finance + feeMode=custom：params 用表单费率、values 原样回显，不带 feeFollowsGlobal", () => {
+    const result = parseNewCategoryForm(formWith({ feeMode: "custom" }), {
+      handling: "finance",
+      existingFee,
+    });
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.params.serviceFeeRate).toEqual({ bps: 525, fixed: 50 });
+      expect("feeFollowsGlobal" in result).toBe(false);
+      expect(result.values.feeMode).toBe("custom");
+      expect(result.values.feePercent).toBe("5.25");
+      expect(result.values.feeFixed).toBe("0.50");
+    }
+  });
+
+  it("finance + feeMode=global：跟随全局（existingFee 占位），残留费率输入不校验也不回显", () => {
+    const result = parseNewCategoryForm(formWith({ feeMode: "global" }), {
+      handling: "finance",
+      existingFee,
+    });
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.feeFollowsGlobal).toBe(true);
+      expect(result.params.serviceFeeRate).toEqual(existingFee);
+      // global 不读输入框：残留值既不校验也不回显（400 回填不泄露未校验原文）。
+      expect(result.values.feePercent).toBe("");
+      expect(result.values.feeFixed).toBe("");
+      expect(result.values.feeMode).toBe("global");
+    }
+  });
+
+  it("ignore（普通运营）：feeMode 与费率字段全部忽略，一律跟随全局、费率按 existingFee 占位，回填清空", () => {
+    const result = parseNewCategoryForm(
+      formWith({ feeMode: "custom", feePercent: "9", feeFixed: "9" }),
+      { handling: "ignore", existingFee, existingFollowsGlobal: true },
+    );
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.feeFollowsGlobal).toBe(true);
+      expect(result.params.serviceFeeRate).toEqual(existingFee);
+      expect(result.values.feeMode).toBe("");
+      expect(result.values.feePercent).toBe("");
+      expect(result.values.feeFixed).toBe("");
+    }
+  });
+
+  it("ignore 且不带 existingFollowsGlobal：结果不带 feeFollowsGlobal（照调用方传入回填）", () => {
+    const result = parseNewCategoryForm(formWith({ feeMode: "custom" }), {
+      handling: "ignore",
+      existingFee,
+    });
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect("feeFollowsGlobal" in result).toBe(false);
+      expect(result.params.serviceFeeRate).toEqual(existingFee);
+    }
+  });
+
+  it("finance + feeMode 脏值（大小写不同）：ok:false，错误落在 feeMode，不回显费率原文", () => {
+    const result = parseNewCategoryForm(
+      formWith({ feeMode: "GLOBAL", feePercent: "<b>x</b>" }),
+      { handling: "finance", existingFee },
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.feeMode).toBe("invalid");
+      // 脏 feeMode 下两个输入框不读：不回显未校验原文。
+      expect(result.values.feePercent).toBe("");
+    }
+  });
+});
