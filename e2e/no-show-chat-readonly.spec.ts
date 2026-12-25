@@ -24,7 +24,7 @@ import { disputes, pool, rawRepo, repo } from "./support/db";
 import { grab, publishE2eJob } from "./support/flow";
 import { pngSize } from "./support/job-map";
 import { switchLang } from "./support/lang";
-import { login } from "./support/login";
+import { loginSoon } from "./support/login";
 
 /** 本文件专用账号（新号段，避开既有场景的号段）。 */
 const WORKER_ID = "worker-2685";
@@ -86,27 +86,6 @@ async function takeShot(
     path: file,
     contentType: "image/png",
   });
-}
-
-/**
- * login 的一层兜底（写法同 identity-verification-scenario）：发码有 60 秒
- * 限频（RESEND_INTERVAL_MS），用例重试会对同一号码再次发码、撞上一轮的
- * lastSentAt 返回 too_soon。等出窗口重试一次即可；其余错误原样抛。
- */
-async function loginSoon(
-  page: Page,
-  phone: string,
-  redirectTo: string,
-): Promise<void> {
-  try {
-    await login(page, phone, redirectTo);
-  } catch (error) {
-    if (!String(error).includes("too_soon")) {
-      throw error;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 61_000));
-    await login(page, phone, redirectTo);
-  }
 }
 
 /** 每个账号整场只登录一次：登录后存 storageState 给换视口的 context 用。 */

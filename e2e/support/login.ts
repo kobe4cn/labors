@@ -73,3 +73,25 @@ export async function login(
     landing ?? (redirectTo === "/" ? ROLE_HOME_URL : `${origin}${redirectTo}`),
   );
 }
+
+/**
+ * login 的一层兜底：发码有 60 秒限频（RESEND_INTERVAL_MS），用例重试或
+ * worker 重启后的重跑会对同一号码再次发码、撞上上一轮的 lastSentAt 返回
+ * too_soon。too_soon 没写挑战、没发短信，等出窗口（61 秒，多留 1 秒余量）
+ * 重试一次即可；其余错误原样抛。
+ */
+export async function loginSoon(
+  page: Page,
+  phone: string,
+  redirectTo: string,
+): Promise<void> {
+  try {
+    await login(page, phone, redirectTo);
+  } catch (error) {
+    if (!String(error).includes("too_soon")) {
+      throw error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 61_000));
+    await login(page, phone, redirectTo);
+  }
+}
