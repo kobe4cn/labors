@@ -52,10 +52,10 @@ const APPROVED_JOB_TITLE = "E2E top-up variation approved job";
 const TIMEOUT_JOB_TITLE = "E2E top-up variation timeout job";
 
 // publishE2eJob 固定价格 12000 分（NZ$120.00）；Variation 追加 4000 分
-// （NZ$40.00），追加的 Service Fee 按 general-repair 的 1000 bps 算是
-// NZ$4.00（不含固定 30c，只收比例部分）。
+// （NZ$40.00），追加的 Service Fee 按 general-repair 的 500 bps 算是
+// NZ$2.00（不含固定 30c，数值同 main-flow 的 #602 用例）。
 const VARIATION_AMOUNT_TEXT = "NZ$40.00";
-const VARIATION_FEE_TEXT = "NZ$4.00";
+const VARIATION_FEE_TEXT = "NZ$2.00";
 const VARIATION_NOTE = "Replace the broken fence paling.";
 
 const APPROVE_REQUESTER = {

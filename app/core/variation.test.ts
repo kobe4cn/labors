@@ -217,7 +217,7 @@ describe("variationCapExceeded（#642，规则定于 #530）", () => {
 
 describe("variationServiceFee（#400 拆 1/2）", () => {
   it("只收比例部分：发布时费率的固定额不计入", () => {
-    // 费率 5% + $0.30（显式传入）：发布时收 530，追加时只按比例收 500
+    // plumbing 预置 5% + $0.30：发布时收 530，追加时只按比例收 500
     expect(variationServiceFee(10_000, { bps: 500, fixed: 30 })).toBe(500);
   });
 
