@@ -10,6 +10,7 @@ import {
   Building2,
   Camera,
   ClipboardList,
+  Percent,
   Plus,
   Receipt,
   Scale,
@@ -194,6 +195,14 @@ export function operatorNavItems(lang: Lang, isFinance: boolean): NavItem[] {
       label: t(lang, "common.nav.operator.reconciliation"),
       icon: Wallet,
       to: "/operator/reconciliation",
+    });
+    // 全局费率页（#2934）：只读，只对 finance Operator 显示，排在「对账」
+    // 之后。文案在页面字典（common.nav.operator.feeRates），不动 common.ts。
+    nav.push({
+      key: "feeRates",
+      label: t(lang, "common.nav.operator.feeRates"),
+      icon: Percent,
+      to: "/operator/fee-rates",
     });
   }
   nav.push({

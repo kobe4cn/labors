@@ -6,6 +6,7 @@ import {
   MAX_FEE_RATE_BPS,
   MAX_FEE_RATE_FIXED_CENTS,
   effectiveFeeRates,
+  groupFeeRateSchedules,
   validateFeeRateSchedule,
 } from "./fee-rates";
 import type { FeeRateSchedule, FeeRates } from "./ports";
@@ -225,5 +226,66 @@ describe("validateFeeRateSchedule", () => {
       now,
     );
     expect(ratesMissing).toEqual({ ok: false, field: "serviceFee.bps", code: "not-integer" });
+  });
+});
+
+describe("groupFeeRateSchedules", () => {
+  const at = new Date("2026-12-25T00:00:00.000Z");
+
+  it("空排期分组为空", () => {
+    expect(groupFeeRateSchedules([], at)).toEqual({ pending: [], history: [] });
+  });
+
+  it("effectiveFrom 晚于 at 的进待生效，其余（含当前生效）进历史，保持传入顺序", () => {
+    const past = schedule({ effectiveFrom: new Date("2026-01-01T00:00:00.000Z") });
+    const current = schedule({
+      effectiveFrom: new Date("2026-12-25T00:00:00.000Z"),
+    });
+    const future = schedule({
+      effectiveFrom: new Date("2027-06-01T00:00:00.000Z"),
+    });
+    const groups = groupFeeRateSchedules([past, current, future], at);
+    // 恰好在 at 生效的一条算已生效（effectiveFeeRates 同一口径）。
+    expect(groups.history.map((row) => row.id)).toEqual([past.id, current.id]);
+    expect(groups.pending.map((row) => row.id)).toEqual([future.id]);
+    expect(groups.history.every((row) => !row.superseded)).toBe(true);
+    expect(groups.pending.every((row) => !row.superseded)).toBe(true);
+  });
+
+  it("同一生效时刻后来又追加了一条：前一条标「已被替代」，与是否已生效无关", () => {
+    const effectiveFrom = new Date("2027-03-01T00:00:00.000Z");
+    const earlier = schedule({
+      effectiveFrom,
+      rates: { serviceFee: { bps: 111, fixed: 1 }, paymentFee: { bps: 222, fixed: 2 } },
+      createdAt: new Date("2026-12-01T00:00:00.000Z"),
+    });
+    const latest = schedule({
+      effectiveFrom,
+      rates: { serviceFee: { bps: 333, fixed: 3 }, paymentFee: { bps: 444, fixed: 4 } },
+      createdAt: new Date("2026-12-02T00:00:00.000Z"),
+    });
+    // 待生效组：同刻追加是在撤销未生效排期（ADR 0033），原排期同样标出。
+    const pending = groupFeeRateSchedules([earlier, latest], at);
+    expect(pending.pending.map((row) => row.superseded)).toEqual([true, false]);
+    // 已生效组：同一口径。
+    const history = groupFeeRateSchedules(
+      [earlier, latest],
+      new Date("2027-06-01T00:00:00.000Z"),
+    );
+    expect(history.history.map((row) => row.superseded)).toEqual([true, false]);
+    // 生效时刻不同不互标。
+    const unrelated = schedule({ effectiveFrom: new Date("2027-09-01T00:00:00.000Z") });
+    const mixed = groupFeeRateSchedules([latest, unrelated], at);
+    expect(mixed.pending.map((row) => row.superseded)).toEqual([false, false]);
+  });
+
+  it("返回副本：改结果不动排期", () => {
+    const entry = schedule({ effectiveFrom: new Date("2027-01-01T00:00:00.000Z") });
+    const { pending } = groupFeeRateSchedules([entry], at);
+    pending[0].rates.serviceFee.bps = 999;
+    pending[0].superseded = true;
+    expect(entry.rates.serviceFee.bps).toBe(100);
+    // 往返回行上新加的标记不会写回传入的排期。
+    expect(Object.hasOwn(entry, "superseded")).toBe(false);
   });
 });
