@@ -88,7 +88,8 @@ export const KEYBOARD_CANDIDATES = [
   },
 ] as const;
 /** 上游正常但 0 条候选（#2451）：发布页街道框下显示「没有找到」提示。 */
-export const NO_MATCH_QUERY = "50 Nomatch";/** 商家名的 0 条候选（#2452）：发布页 streetHelp 写明商家名不支持，
+export const NO_MATCH_QUERY = "50 Nomatch";
+/** 商家名的 0 条候选（#2452）：发布页 streetHelp 写明商家名不支持，
  *  场景用例输入商家名要看到「没有找到」。桩对不认识的查询回 503，503
  *  不显示「没有找到」（#2443 的 decided 评论），所以商家名要一个专门的
  *  前缀走上游 ok 但 0 条的同一条路。 */
