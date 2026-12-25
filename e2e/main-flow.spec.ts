@@ -20106,8 +20106,15 @@ test.describe.serial("主链路", () => {
     await page.goto(`/worker/jobs/${blocked.id}`);
     const grabButton = page.getByRole("button", { name: "Grab this job" });
     const alert = page.getByRole("alert");
+    // #2815 X9：三次都是放弃（没有 No-show），文案按原因写 abandonment
+    // 并写明恢复接单的 NZ 时刻（formatDateTime 的「日期, 时间 am/pm」
+    // 形态；与 formatDateTime 输出的逐字相等由渲染测试锁定，这里不重算
+    // 放弃时刻、只按形态匹配，避免分秒竞态）。
     await expect(alert).toContainText(
-      "You've abandoned jobs too many times recently, so you can't grab jobs for a while.",
+      "You've abandoned jobs too many times recently, so you can't grab new jobs until",
+    );
+    await expect(alert).toHaveText(
+      /until \d{1,2} [A-Za-z]{3} \d{4}, \d{1,2}:\d{2} (am|pm)\./,
     );
     await expect(grabButton).toBeDisabled();
     await expect(
@@ -20116,7 +20123,7 @@ test.describe.serial("主链路", () => {
     // 拦下不等于被抢走：刷新后这张单仍 open（提示与禁用态原样）。
     await page.reload();
     await expect(alert).toContainText(
-      "You've abandoned jobs too many times recently, so you can't grab jobs for a while.",
+      "You've abandoned jobs too many times recently, so you can't grab new jobs until",
     );
     await expect(grabButton).toBeDisabled();
 

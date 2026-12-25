@@ -61,6 +61,7 @@ import {
   IDENTITY_EXPIRED_ON,
   IDENTITY_VALID_UNTIL,
 } from "../test/identity-fixtures";
+import { formatDateTime } from "../i18n/datetime";
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
 vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
@@ -1357,6 +1358,51 @@ describe("/worker/jobs/:jobId loader：不能 Grab 的原因事先评估（#746�
         (a) => a.jobId === target.id,
       ),
     ).toHaveLength(0);
+  });
+
+  // #2815 X9：primary 是 suspended 时 loader 下发 suspension——原因码与
+  // 服务端按界面语言格式化好的恢复时刻；不下发分数或事件明细（#898 的
+  // 隐私口径）。造暂停照上面 AC1 的用例循环 3 次 grab + abandon（不缺
+  // Credential，让 suspended 成为 primary）。
+  it("suspended（#2815 X9）：loader 下发 suspension.cause 与恢复时刻文字，不带分数或事件明细", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { getServerMarketplace } = await import("../core/marketplace.server");
+    const marketplace = getServerMarketplace();
+    for (let slot = 0; slot < 3; slot += 1) {
+      const job = await seedOpenJob(workerRouteState.repo!, undefined, {
+        slot,
+      });
+      const assignment = await marketplace.grab("worker-1", job.id);
+      await marketplace.abandon("worker-1", assignment.id);
+    }
+    const target = await seedOpenJob(workerRouteState.repo!, undefined, {
+      slot: 3,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    for (const url of [
+      `http://x/worker/jobs/${target.id}`,
+      `http://x/worker/jobs/${target.id}.data`,
+    ]) {
+      const result = (await detail.loader({
+        request: new Request(url, { headers: { Cookie: cookie } }),
+        params: { jobId: target.id },
+        context: {},
+      } as Route.LoaderArgs)) as Record<string, unknown>;
+      expect(result.grabBlocker).toBe("suspended");
+      // 夹具时钟 2027-01-10T08:00Z，三次放弃都在这一刻：暂停到
+      // 2027-01-17T08:00Z，untilText 等于 formatDateTime 的输出（默认
+      // 语言 en）。toEqual 整体比对，suspension 只有 cause / untilText
+      // 两键——分数、事件明细不在 loader 数据里。
+      expect(result.suspension).toEqual({
+        cause: "abandonment",
+        untilText: formatDateTime(new Date("2027-01-17T08:00:00Z"), "en"),
+      });
+      const serialized = JSON.stringify(result);
+      expect(serialized).not.toContain('"score"');
+      expect(serialized).not.toContain('"factors"');
+    }
   });
 
   it("被 Ban 且缺 Credential（#1971）：loader 只下发 banned、missing 是 null；直接 POST 409 同码且不带 missing，Job 仍 open、无 Assignment", async () => {

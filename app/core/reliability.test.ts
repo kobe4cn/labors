@@ -258,6 +258,49 @@ describe("暂停与到期恢复", () => {
     expect(recovered.score).toBe(100 - 3 * 5);
   });
 
+  // #2815 X9：暂停原因按窗口内计入的事件推——全是 Abandonment 是
+  // abandonment，全是 No-show 是 noShow，两种都有是 mixed；只在暂停时
+  // 带这个字段（页面按它选拦截文案并写明恢复时刻）。
+  it("3 次 Abandonment 暂停：suspensionCause 是 abandonment", () => {
+    const events = [
+      abandonment("light", ago(24 * 6), "a1"),
+      abandonment("light", ago(24 * 5), "a2"),
+      abandonment("light", ago(24 * 4), "a3"),
+    ];
+    const result = reliabilityFor(events, NOW);
+    expect(result.grabBlock).toBe("suspended");
+    expect(result.suspensionCause).toBe("abandonment");
+  });
+
+  it("3 次 No-show 暂停：suspensionCause 是 noShow", () => {
+    const events = [
+      noShow(ago(24 * 6), "a1"),
+      noShow(ago(24 * 5), "a2"),
+      noShow(ago(24 * 4), "a3"),
+    ];
+    const result = reliabilityFor(events, NOW);
+    expect(result.grabBlock).toBe("suspended");
+    expect(result.suspensionCause).toBe("noShow");
+  });
+
+  it("No-show 与 Abandonment 混合 3 次暂停：suspensionCause 是 mixed", () => {
+    const events = [
+      noShow(ago(24 * 6), "a1"),
+      abandonment("light", ago(24 * 5), "a2"),
+      noShow(ago(24 * 4), "a3"),
+    ];
+    const result = reliabilityFor(events, NOW);
+    expect(result.grabBlock).toBe("suspended");
+    expect(result.suspensionCause).toBe("mixed");
+  });
+
+  it("没有暂停时结果里没有 suspensionCause 字段（分数只扣 5 分也不拦）", () => {
+    const result = reliabilityFor([abandonment("light", ago(24 * 4))], NOW);
+    expect(result.grabBlock).toBeUndefined();
+    expect(result.suspendedUntil).toBeUndefined();
+    expect("suspensionCause" in result).toBe(false);
+  });
+
   it("Dispute 败诉不计入暂停：3 次败诉不暂停", () => {
     const events = [
       disputeLoss(ago(24 * 2), "d1"),
