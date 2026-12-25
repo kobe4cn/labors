@@ -16,12 +16,16 @@ import { nzLocalToUtc } from "../i18n/nz-time";
 // ESM 循环里两边都只在函数体内引用对方的绑定，不在模块顶层（extends、
 // 顶层 instanceof）用，运行时没问题（#1337 拆 4c-1 的四眼错误复用它）。
 import { DisputeSelfConfirmationError } from "./dispute";
+// submitRepair 的说明校验与质保期 Dispute 同一规则（#2802）；dispute.ts
+// 也反过来用本模块的 MAX_CLAIM_DESCRIPTION_LENGTH，见上面的循环说明。
+import { validateDisputeStatement } from "./dispute";
 import type { LedgerEntry, NewLedgerEntry } from "./ledger";
 import { isPlausibleId } from "./ids";
 import type { Cents } from "./money";
 import { isNzPublicHoliday } from "./nz-public-holidays";
 import { putPhoto, type PhotoUpload } from "./marketplace/context";
 import { recipientsFor } from "./marketplace/shared";
+import { isPhotoUpload } from "./photo-limits";
 import { workerPayableOnAcceptance } from "./payable";
 import type {
   Clock,
@@ -38,6 +42,34 @@ export const WARRANTY_CLAIM_WORKING_DAYS = 5;
 
 /** 说明长度上限（UTF-16 码元数）；与打回理由一致（acceptance.ts）。 */
 export const MAX_CLAIM_DESCRIPTION_LENGTH = 500;
+
+/**
+ * 返修照片的张数上限（#2802）：与质保期 Dispute 说明照片一致
+ *（MAX_DISPUTE_PHOTOS）。下限 1 张是本票的决定——没有照片 Requester
+ * 无从确认返修（UAT G4 的影响描述，同完工凭证的思路）。
+ */
+export const MAX_REPAIR_PHOTOS = 5;
+
+/**
+ * 校验 submitRepair 的照片输入（#2802，外部输入）：必须是非空数组，
+ * 1–MAX_REPAIR_PHOTOS 张，元素逐张过 isPhotoUpload。失败抛普通 Error
+ *（写法同 dispute.ts 的 parseDisputePhotos）；调用方在抛错前不得产生
+ * 任何副作用（不上传照片、不推进状态）。返回原数组，上传由调用方做。
+ */
+function validateRepairPhotos(photos: unknown): PhotoUpload[] {
+  if (!Array.isArray(photos)) {
+    throw new Error("repair photos must be an array");
+  }
+  if (photos.length < 1 || photos.length > MAX_REPAIR_PHOTOS) {
+    throw new Error(
+      `repair photos must contain 1 to ${MAX_REPAIR_PHOTOS} photos`,
+    );
+  }
+  if (!photos.every(isPhotoUpload)) {
+    throw new Error("repair photos must contain only photo payloads");
+  }
+  return photos;
+}
 
 export type WarrantyClaimStatus =
   | "open"
@@ -100,6 +132,17 @@ export interface WarrantyClaim {
   respondedAt?: Date;
   repairSubmittedAt?: Date;
   /**
+   * Worker 提交返修时附的说明（#2802）：原文和原文语言，选填——带
+   * input 提交但没写说明时没有；读回端不要假设它存在。
+   */
+  repairNote?: LocalizedText;
+  /**
+   * Worker 返修照片 refs（#2802）：与完工凭证共用同一个照片存储，
+   * 按上传顺序存；/photos/:ref 用 findClaimByRepairPhotoRef 授权。
+   * 没带凭证提交（旧数据 / 过渡口径）就是空数组。
+   */
+  repairPhotoRefs: string[];
+  /**
    * Claim 结束的时刻：Requester 确认关闭（closed）或超时（timedOut）。
    * refused 的结束时刻就是 respondedAt，不重复记。
    */
@@ -111,8 +154,10 @@ export interface WarrantyClaim {
   recoverySettledAt?: Date;
 }
 
-/** 待持久化的 Claim，id 由存储分配。 */
-export type NewWarrantyClaim = Omit<WarrantyClaim, "id">;
+/** 待持久化的 Claim，id 由存储分配；repairPhotoRefs 缺省按 [] 存（旧数据不回填）。 */
+export type NewWarrantyClaim = Omit<WarrantyClaim, "id" | "repairPhotoRefs"> & {
+  repairPhotoRefs?: string[];
+};
 
 /**
  * 返修单状态（#458）：指派（assigned）→ 提交（submitted）→ 完成
@@ -185,6 +230,12 @@ export interface WarrantyClaimUpdate {
   respondedAt?: Date;
   repairSubmittedAt?: Date;
   closedAt?: Date;
+  /**
+   * Worker 提交返修凭证（#2802）写入的两列：只在带 input 的
+   * submitRepair 里提供，其余流转不带（写了也不会清掉已有值）。
+   */
+  repairNote?: LocalizedText;
+  repairPhotoRefs?: string[];
 }
 
 /**
@@ -493,6 +544,12 @@ export interface WarrantyClaimStore {
    * undefined。
    */
   findDisputeByPhotoRef(ref: string): Promise<WarrantyDispute | undefined>;
+  /**
+   * 按返修照片 refs 里的一个 ref 查 Claim（#2802，/photos/:ref 的授权
+   * 分支）：完整相等才算命中（不是子串匹配），命中返回副本，没有
+   *（含 ref 是别的 ref 的前缀）返回 undefined。
+   */
+  findClaimByRepairPhotoRef(ref: string): Promise<WarrantyClaim | undefined>;
   /** 未结案的质保期 Dispute（resolvedAt 为空），按插入顺序返回。 */
   listOpenDisputes(): Promise<WarrantyDispute[]>;
   /**
@@ -593,6 +650,11 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
       ...claim,
       id: crypto.randomUUID(),
       description: { ...claim.description },
+      // 返修凭证（#2802）：insert 不带时按空数组存（PG 列默认 '[]' 同构）
+      repairPhotoRefs: [...(claim.repairPhotoRefs ?? [])],
+      ...(claim.repairNote === undefined
+        ? {}
+        : { repairNote: { ...claim.repairNote } }),
       raisedAt: new Date(claim.raisedAt),
     };
     this.claims.push(saved);
@@ -615,6 +677,12 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     }
     if (update.closedAt !== undefined) {
       found.closedAt = new Date(update.closedAt);
+    }
+    if (update.repairPhotoRefs !== undefined) {
+      found.repairPhotoRefs = [...update.repairPhotoRefs];
+    }
+    if (update.repairNote !== undefined) {
+      found.repairNote = { ...update.repairNote };
     }
   }
 
@@ -1143,6 +1211,18 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     return found === undefined ? undefined : copyDispute(found);
   }
 
+  async findClaimByRepairPhotoRef(
+    ref: string,
+  ): Promise<WarrantyClaim | undefined> {
+    if (!isPlausibleId(ref)) {
+      return undefined;
+    }
+    const found = this.claims.find((claim) =>
+      claim.repairPhotoRefs.includes(ref),
+    );
+    return found === undefined ? undefined : copyClaim(found);
+  }
+
   async listOpenDisputes(): Promise<WarrantyDispute[]> {
     return this.disputes
       .filter((dispute) => dispute.resolvedAt === undefined)
@@ -1303,6 +1383,11 @@ function copyClaim(claim: WarrantyClaim): WarrantyClaim {
   return {
     ...claim,
     description: { ...claim.description },
+    // 返修凭证（#2802）：数组与 LocalizedText 都复制，返回值不共享引用
+    repairPhotoRefs: [...claim.repairPhotoRefs],
+    ...(claim.repairNote === undefined
+      ? {}
+      : { repairNote: { ...claim.repairNote } }),
     raisedAt: new Date(claim.raisedAt),
     ...(claim.respondedAt === undefined
       ? {}
@@ -1706,8 +1791,20 @@ export interface WarrantyClaims {
   accept(workerId: string, claimId: string): Promise<WarrantyClaim>;
   /** 原 Worker 拒绝 Claim：open → refused（之后由 Operator 处理，#331）。 */
   refuse(workerId: string, claimId: string): Promise<WarrantyClaim>;
-  /** 原 Worker 提交返修：accepted → repairSubmitted。 */
-  submitRepair(workerId: string, claimId: string): Promise<WarrantyClaim>;
+  /**
+   * 原 Worker 提交返修：accepted → repairSubmitted。可选 input（#2802，
+   * UAT R4 G4）：传了就附返修凭证——照片 1–5 张必填（形状逐张
+   * isPhotoUpload）、说明选填（给了按 validateDisputeStatement 同一规则
+   * 校验）；不合法时抛错，Claim 仍是 accepted、不上传任何照片（校验
+   * 全部通过后才上传）。照片走与完工凭证同一个照片存储，先上传再流转。
+   * 缺省时照旧只做状态流转（过渡口径：现有路由不传 input；#2803 接上
+   * 表单后改必填并删掉缺省分支）。
+   */
+  submitRepair(
+    workerId: string,
+    claimId: string,
+    input?: { note?: LocalizedText; photos: PhotoUpload[] },
+  ): Promise<WarrantyClaim>;
   /**
    * 被指派的新 Worker 提交另派返修（#459，4b）：返修单 assigned →
    * submitted，Claim 保持 reassigned、等 Requester 确认。只有返修单上的
@@ -2287,14 +2384,35 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
       return next;
     },
 
-    async submitRepair(workerId, claimId) {
+    async submitRepair(workerId, claimId, input) {
       const claim = await requireClaim(claimId, workerId, "worker");
       if (claim.status !== "accepted") {
         throw new WarrantyClaimStateError(claimId, `in status ${claim.status}`);
       }
+      // 返修凭证（#2802）：input 缺省照旧只做状态流转（过渡口径，#2803
+      // 接上表单后改成必填并删掉缺省分支）。校验放在 requireClaim 与
+      // 状态检查之后、上传之前：不合法时抛错，Claim 仍是 accepted，
+      // 一张照片都不会上传（先校验再写库，不留孤儿照片）。
+      let repairPhotoRefs: string[] | undefined;
+      let repairNote: LocalizedText | undefined;
+      if (input !== undefined) {
+        const photosToUpload = validateRepairPhotos(input.photos);
+        if (input.note !== undefined) {
+          repairNote = validateDisputeStatement(input.note);
+        }
+        // 先上传照片再流转：流转失败时最多多出几张没有记录引用的照片，
+        // 不会出现记录引用了不存在照片的半个状态（写法同 raiseDispute，
+        // #427 decided 的失败降级顺序）。
+        repairPhotoRefs = [];
+        for (const photo of photosToUpload) {
+          repairPhotoRefs.push(await putPhoto(photos, photo));
+        }
+      }
       const next = await move(claim, ["accepted"], {
         status: "repairSubmitted",
         repairSubmittedAt: clock.now(),
+        ...(repairPhotoRefs !== undefined ? { repairPhotoRefs } : {}),
+        ...(repairNote !== undefined ? { repairNote } : {}),
       });
       await notifyRequesterSide(notifier, repo, next, {
         kind: "warrantyRepairSubmitted",

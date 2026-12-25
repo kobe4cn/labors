@@ -14,6 +14,7 @@ import {
   InMemoryWarrantyClaimStore,
   type NewWarrantyClaim,
   type NewWarrantyDispute,
+  type WarrantyClaim,
   type WarrantyClaimStatus,
 } from "../core/warranty-claim";
 import { t } from "../i18n";
@@ -24,7 +25,10 @@ import {
   type WarrantyDisputeVerdictView,
 } from "./warranty-dispute-evidence";
 
-const CLAIM: NewWarrantyClaim = {
+// 整条 WarrantyClaim（含 id）：视图用例直接展开传参；seed 里也兼容
+// store.insert（NewWarrantyClaim 的超集）。
+const CLAIM: WarrantyClaim = {
+  id: "claim-1",
   assignmentId: "asg-1",
   jobId: "job-1",
   requesterId: "requester-1",
@@ -32,6 +36,8 @@ const CLAIM: NewWarrantyClaim = {
   description: { text: "Tap still leaking", lang: "en" },
   status: "refused",
   raisedAt: new Date("2026-12-10T10:00:00Z"),
+  // 没提交返修凭证的 Claim 就是空数组（#2802）
+  repairPhotoRefs: [],
 };
 
 const DISPUTE: NewWarrantyDispute = {

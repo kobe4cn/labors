@@ -32,6 +32,8 @@ function claim(
     description: { text: "Tap is leaking again after the repair.", lang: "en" },
     status: "refused",
     raisedAt: T0,
+    // 没提交返修凭证的 Claim 就是空数组（#2802）
+    repairPhotoRefs: [],
     ...overrides,
   };
 }

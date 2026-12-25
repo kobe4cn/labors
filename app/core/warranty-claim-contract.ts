@@ -108,7 +108,12 @@ export function warrantyClaimStoreContract(
     it("insert 分配 id，get 把整条 Claim（含 description 与各时间）原样读回", async () => {
       const saved = await store.insert(newClaim("assignment-1"));
       expect(typeof saved.id).toBe("string");
-      expect(saved).toEqual({ ...newClaim("assignment-1"), id: saved.id });
+      // insert 不带返修凭证（#2802）：repairPhotoRefs 按默认 [] 存
+      expect(saved).toEqual({
+        ...newClaim("assignment-1"),
+        repairPhotoRefs: [],
+        id: saved.id,
+      });
       expect(await store.get(saved.id)).toEqual(saved);
     });
 
@@ -3212,5 +3217,107 @@ export function warrantyClaimStoreContract(
       expect(await handle.ledger()).toEqual(ledgerBefore);
       expect(await store.recoveryEventsForWorker(claim.workerId)).toEqual([]);
     });
+
+    // ---- 返修凭证（#2802）----
+
+    /**
+     * 把 Claim 推到 repairSubmitted 并附上返修照片（#2802）：存储层不管
+     * 状态机的前置（那是 core 的事），从 open 直接流转即可。
+     */
+    async function repairSubmittedClaim(
+      assignmentId: string,
+      photoRefs: string[],
+    ): Promise<WarrantyClaim> {
+      const claim = await store.insert(newClaim(assignmentId));
+      const submitted = await store.transition(claim.id, ["open"], {
+        status: "repairSubmitted",
+        repairSubmittedAt: SUBMITTED_AT,
+        repairPhotoRefs: photoRefs,
+      });
+      if (submitted === undefined) {
+        throw new Error(`repairSubmittedClaim: transition of ${claim.id} failed`);
+      }
+      return submitted;
+    }
+
+    it("transition 写入 repairPhotoRefs / repairNote 后 get 读回；insert 不带时 repairPhotoRefs 默认 []、repairNote 没有", async () => {
+      // insert 不带：默认空数组（PG 列默认 '[]' 同构），不回填
+      const inserted = await store.insert(newClaim("assignment-1"));
+      expect(inserted.repairPhotoRefs).toEqual([]);
+      expect(inserted.repairNote).toBeUndefined();
+
+      const submitted = await store.transition(inserted.id, ["open"], {
+        status: "repairSubmitted",
+        repairSubmittedAt: SUBMITTED_AT,
+        repairPhotoRefs: ["repair-photo-1", "repair-photo-2"],
+        repairNote: { text: "Replaced the tap washer.", lang: "en" },
+      });
+      expect(submitted?.repairPhotoRefs).toEqual([
+        "repair-photo-1",
+        "repair-photo-2",
+      ]);
+      expect(submitted?.repairNote).toEqual({
+        text: "Replaced the tap washer.",
+        lang: "en",
+      });
+      const readBack = await store.get(inserted.id);
+      expect(readBack?.repairPhotoRefs).toEqual([
+        "repair-photo-1",
+        "repair-photo-2",
+      ]);
+      expect(readBack?.repairNote).toEqual({
+        text: "Replaced the tap washer.",
+        lang: "en",
+      });
+
+      // 说明选填：只带照片的流转 repairNote 仍是空（不会写出空对象）
+      const noNote = await repairSubmittedClaim("assignment-2", ["photo-a"]);
+      expect(noNote.repairNote).toBeUndefined();
+      expect(noNote.repairPhotoRefs).toEqual(["photo-a"]);
+
+      // 不带这两个字段的流转不改动已有值（PG 只写提供的列）：先提交
+      // 凭证，再做一次普通流转（closed）
+      const withEvidence = await repairSubmittedClaim("assignment-3", [
+        "photo-b",
+      ]);
+      const closed = await store.transition(withEvidence.id, ["repairSubmitted"], {
+        status: "closed",
+        closedAt: COMPLETED_AT,
+      });
+      expect(closed?.repairPhotoRefs).toEqual(["photo-b"]);
+      expect(closed?.repairNote).toBeUndefined();
+    });
+
+    it("findClaimByRepairPhotoRef：refs 完整相等才命中，子串 / 前缀 / 相似的 ref 不算；返回副本", async () => {
+      const submitted = await repairSubmittedClaim("assignment-1", [
+        "photo-1",
+        "photo-2",
+      ]);
+      expect((await store.findClaimByRepairPhotoRef("photo-2"))?.id).toBe(
+        submitted.id,
+      );
+      expect(await store.findClaimByRepairPhotoRef("photo-")).toBeUndefined();
+      expect(
+        await store.findClaimByRepairPhotoRef("photo-2-extra"),
+      ).toBeUndefined();
+      expect(await store.findClaimByRepairPhotoRef("photo-9")).toBeUndefined();
+
+      // 返回的是副本：改返回值不污染存储
+      const returned = await store.findClaimByRepairPhotoRef("photo-1");
+      returned!.repairPhotoRefs.push("mutated");
+      expect(await store.findClaimByRepairPhotoRef("photo-1")).toEqual(
+        submitted,
+      );
+    });
+
+    it.each(allMaliciousStrings)(
+      "findClaimByRepairPhotoRef：恶意 ref（$label）返回 undefined，不抛错（#2802）",
+      async ({ value }) => {
+        await repairSubmittedClaim("assignment-1", ["photo-1", "photo-2"]);
+        await expect(
+          store.findClaimByRepairPhotoRef(value),
+        ).resolves.toBeUndefined();
+      },
+    );
   });
 }

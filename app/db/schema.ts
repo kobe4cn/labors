@@ -531,6 +531,22 @@ export const warrantyClaims = pgTable(
       withTimezone: true,
       mode: "date",
     }),
+    /**
+     * Worker 提交返修时附的说明（#2802）：原文和原文语言
+     *（LocalizedText，说明选填），可空；NUL 等非法字符在 core 层
+     *（validateDisputeStatement 同一规则）挡掉。
+     */
+    repairNote: jsonb("repair_note").$type<LocalizedText>(),
+    /**
+     * Worker 返修照片 refs（#2802）：与完工凭证同一个照片存储，上传
+     * 后按顺序落这里；/photos/:ref 用 findClaimByRepairPhotoRef 授权。
+     * 没提交返修凭证（旧数据 / 未带 input 的过渡口径）就是空数组，
+     * 不回填。
+     */
+    repairPhotoRefs: jsonb("repair_photo_refs")
+      .$type<string[]>()
+      .notNull()
+      .default([]),
     /** Requester 确认关闭或超时的时刻；refused 时为 NULL（结束即 respondedAt）。 */
     closedAt: timestamp("closed_at", { withTimezone: true, mode: "date" }),
     /**

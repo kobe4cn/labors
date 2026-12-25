@@ -232,8 +232,8 @@ async function assignedRepairCtx(fee = "80.00") {
 }
 
 describe("Warranty Claim 流程（createWarrantyClaims）", () => {
-  it("Requester 在质保期内对 accepted Assignment 提出 Claim；原 Worker 接受、提交返修，Requester 确认后关闭", async () => {
-    const { clock, claims, assignmentId } = await acceptedCtx();
+  it("Requester 在质保期内对 accepted Assignment 提出 Claim；原 Worker 接受、提交返修（附照片和说明），Requester 确认后关闭", async () => {
+    const { clock, claims, assignmentId, photos, store } = await acceptedCtx();
 
     const raised = await claims.raise("r1", assignmentId, DESCRIPTION);
     expect(raised.status).toBe("open");
@@ -250,9 +250,31 @@ describe("Warranty Claim 流程（createWarrantyClaims）", () => {
     expect(acceptedClaim.respondedAt).toEqual(clock.now());
 
     clock.advance(60_000);
-    const submitted = await claims.submitRepair("w1", raised.id);
+    // #2802：提交返修附凭证——照片按上传顺序落 repairPhotoRefs，说明
+    // 原文和原文语言落 repairNote
+    const putsBefore = photos.puts.length;
+    const submitted = await claims.submitRepair("w1", raised.id, {
+      note: { text: "Replaced the washer, tap no longer leaks.", lang: "en" },
+      photos: [withCapture("repair-photo-bytes-1"), withCapture("repair-photo-bytes-2")],
+    });
     expect(submitted.status).toBe("repairSubmitted");
     expect(submitted.repairSubmittedAt).toEqual(clock.now());
+    expect(submitted.repairPhotoRefs).toEqual(
+      photos.puts.slice(putsBefore).map((p) => p.ref),
+    );
+    expect(submitted.repairNote).toEqual({
+      text: "Replaced the washer, tap no longer leaks.",
+      lang: "en",
+    });
+    // 照片真的进了存储，读回带同样的凭证（含在存储里）
+    for (const [i, ref] of submitted.repairPhotoRefs.entries()) {
+      expect((await photos.get(ref))?.data).toEqual(
+        new TextEncoder().encode(`repair-photo-bytes-${i + 1}`),
+      );
+    }
+    const storedAfter = await store.get(raised.id);
+    expect(storedAfter?.repairPhotoRefs).toEqual(submitted.repairPhotoRefs);
+    expect(storedAfter?.repairNote).toEqual(submitted.repairNote);
 
     clock.advance(60_000);
     const closed = await claims.confirm("r1", raised.id);
@@ -260,6 +282,83 @@ describe("Warranty Claim 流程（createWarrantyClaims）", () => {
     expect(closed.closedAt).toEqual(clock.now());
     expect(await claims.listPending()).toEqual([]);
   });
+
+  // ---- 返修凭证（#2802，UAT R4 G4）----
+
+  it("submitRepair 带 input：说明选填，只带照片时 repairNote 不写（验收标准 1）", async () => {
+    const { clock, claims, assignmentId, photos, store } = await acceptedCtx();
+    const raised = await claims.raise("r1", assignmentId, DESCRIPTION);
+    await claims.accept("w1", raised.id);
+
+    clock.advance(60_000);
+    const putsBefore = photos.puts.length;
+    const submitted = await claims.submitRepair("w1", raised.id, {
+      photos: [withCapture("repair-photo-only")],
+    });
+    expect(submitted.status).toBe("repairSubmitted");
+    expect(submitted.repairPhotoRefs).toEqual(
+      photos.puts.slice(putsBefore).map((p) => p.ref),
+    );
+    expect(submitted.repairNote).toBeUndefined();
+    expect((await store.get(raised.id))?.repairNote).toBeUndefined();
+  });
+
+  it.each([
+    { label: "0 张照片", photos: [] as unknown[] },
+    {
+      label: "6 张照片",
+      photos: [1, 2, 3, 4, 5, 6].map((i) => withCapture(`repair-photo-${i}`)),
+    },
+    { label: "photos 不是数组", photos: "repair-photo-bytes" },
+    { label: "元素不是照片载荷", photos: [{ notPhoto: true }] },
+  ])(
+    "submitRepair 带 input：$label → 抛错、Claim 仍是 accepted、photo store 里没有新文件（验收标准 1）",
+    async ({ photos: input }) => {
+      const { clock, claims, assignmentId, photos, store } =
+        await acceptedCtx();
+      const raised = await claims.raise("r1", assignmentId, DESCRIPTION);
+      await claims.accept("w1", raised.id);
+      const putsBefore = photos.puts.length;
+
+      await expect(
+        claims.submitRepair("w1", raised.id, {
+          photos: input as NonNullable<Parameters<typeof claims.submitRepair>[2]>["photos"],
+        }),
+      ).rejects.toThrow(/repair photos/);
+
+      expect(await store.get(raised.id)).toMatchObject({ status: "accepted" });
+      expect(photos.puts).toHaveLength(putsBefore);
+    },
+  );
+
+  it.each([
+    { label: "text 不是字符串", note: { text: 42, lang: "en" } },
+    { label: "空 text", note: { text: "", lang: "en" } },
+    { label: "只有空白", note: { text: "   ", lang: "en" } },
+    { label: "含 NUL", note: { text: "tap\0leak", lang: "en" } },
+    { label: "超长", note: { text: "x".repeat(501), lang: "en" } },
+    { label: "lang 为空串", note: { text: "ok", lang: "" } },
+    { label: "note 不是对象", note: "no note" },
+  ])(
+    "submitRepair 带 input：说明非法（$label）→ 抛错、Claim 仍是 accepted、photo store 里没有新文件（验收标准 1）",
+    async ({ note }) => {
+      const { clock, claims, assignmentId, photos, store } =
+        await acceptedCtx();
+      const raised = await claims.raise("r1", assignmentId, DESCRIPTION);
+      await claims.accept("w1", raised.id);
+      const putsBefore = photos.puts.length;
+
+      await expect(
+        claims.submitRepair("w1", raised.id, {
+          note: note as NonNullable<Parameters<typeof claims.submitRepair>[2]>["note"],
+          photos: [withCapture("repair-photo-bytes")],
+        }),
+      ).rejects.toThrow(/dispute statement/);
+
+      expect(await store.get(raised.id)).toMatchObject({ status: "accepted" });
+      expect(photos.puts).toHaveLength(putsBefore);
+    },
+  );
 
   it("质保期最后一天提出的 Claim，时钟推过到期日后仍能被接受、提交返修、确认关闭（验收 2）", async () => {
     const { clock, claims, assignmentId } = await acceptedCtx();
