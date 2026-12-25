@@ -3039,9 +3039,9 @@ describe("/photos/:ref loader：Job 发布照片（#2266）", () => {
       expect(counting.calls).toEqual(view.calls);
       expect(disputeCounting.calls).toEqual({ findByPhotoRef: 1 });
       expect(warrantyCounting.calls).toEqual({
-      findDisputeByPhotoRef: 1,
-      findClaimByRepairPhotoRef: 1,
-    });
+        findDisputeByPhotoRef: 1,
+        findClaimByRepairPhotoRef: 1,
+      });
     }
   });
 });
