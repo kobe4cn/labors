@@ -36,6 +36,9 @@ async function setup(options: { limit?: number } = {}) {
   const clock = new FakeClock(NOW);
   const repo = new InMemoryRepository();
   const payments = new FakePaymentGateway();
+  // 退款派发规则的 jobRefunded 站内通知（#2886）落在这里；与
+  // createMarketplace 的通知渠道是两个实例，断言各看各的
+  const notifier = new FakeNotifier();
   const marketplace = withInstantPayment(createMarketplace({
     clock,
     repo,
@@ -48,12 +51,13 @@ async function setup(options: { limit?: number } = {}) {
       refundDispatchRule({
         repo,
         payments,
+        notifier,
         // 生产接线不传（走常量），这里只给限量用例覆盖
         ...(options.limit === undefined ? {} : { limit: options.limit }),
       }),
     ],
   }));
-  return { clock, repo, payments, marketplace };
+  return { clock, repo, payments, marketplace, notifier };
 }
 
 function publishInput(requesterId: string): PublishJobInput {
@@ -96,6 +100,17 @@ async function publishPaid(
  */
 function withoutIds(logged: string, ...ids: string[]): string {
   return ids.reduce((text, id) => text.replaceAll(id, ""), logged);
+}
+
+/**
+ * 退款派发规则发出的 jobRefunded 通知（#2886），只取断言关心的两个字段：
+ * id 与 createdAt 是替身生成的，不进断言。
+ */
+function notificationsOf(notifier: FakeNotifier) {
+  return notifier.items.map((item) => ({
+    userId: item.userId,
+    event: item.event,
+  }));
 }
 
 /**
@@ -6438,5 +6453,375 @@ describe("幂等键过期后重放：向网关核对实际已退金额（#2131�
     expect(error).toHaveBeenCalledWith(
       `refund capped for entry ${entry.id} (job ${job.id}, paymentIntent ${intentId}): shortfall recorded for manual handling`,
     );
+  });
+});
+
+describe("refundDispatchRule 的 jobRefunded 通知（#2886）", () => {
+  it("取消产生的两条分录同一轮全部退回并落库后，Requester 恰好收到一条 jobRefunded；再推一轮不重复发", async () => {
+    const { clock, marketplace, payments, notifier } = await setup();
+    const { job } = await publishPaid(marketplace, payments, "r1");
+    await marketplace.cancelJob("r1", job.id);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // Secured Amount 与 Service Fee 两条分录同轮退满并落库：恰好一条，
+    // 收件人是 Requester 本人，事件只带 jobId
+    expect(notificationsOf(notifier)).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId: job.id } },
+    ]);
+
+    // 两条分录已派发完，下一轮 due 为空：不重发
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(notifier.items).toHaveLength(1);
+  });
+
+  it("网关退款失败的那轮一条都不发（失败与被 uncertain 挡住的两条都不算退满），下一轮补退成功后发一条", async () => {
+    const { clock, repo, marketplace, payments, notifier } = await setup();
+    const paid = await publishPaid(marketplace, payments, "r1");
+    await marketplace.cancelJob("r1", paid.job.id);
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(payments, "refund").mockRejectedValueOnce(
+      new Error("gateway unavailable"),
+    );
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 先确认两条分录确实被挡：Secured Amount 网关失败、Service Fee 被
+    // uncertain 挡住，退款记录一条没落、分录都留在待派发
+    expect(payments.refunds).toHaveLength(0);
+    expect(await repo.listGatewayRefundEntryIds()).toEqual(new Set());
+    // 被挡的那轮不发通知
+    expect(notifier.items).toHaveLength(0);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 下一轮两条分录都退满并落库：补发恰好一条
+    expect((await repo.listGatewayRefundEntryIds()).size).toBe(2);
+    expect(notificationsOf(notifier)).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId: paid.job.id } },
+    ]);
+  });
+
+  it("退款成功但落记录失败的那轮一条都不发，下一轮补落记录并退满后发一条", async () => {
+    const { clock, repo, marketplace, payments, notifier } = await setup();
+    const paid = await publishPaid(marketplace, payments, "r1");
+    await marketplace.cancelJob("r1", paid.job.id);
+
+    vi.spyOn(repo, "recordGatewayRefund").mockRejectedValueOnce(
+      new Error("insert failed"),
+    );
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 先确认被挡：钱已退到网关但 gateway_refunds 一条没落，两条分录都
+    // 留在待派发；被挡的那轮不发通知
+    expect(payments.refunds).toHaveLength(1);
+    expect(await repo.listGatewayRefundEntryIds()).toEqual(new Set());
+    expect(notifier.items).toHaveLength(0);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 下一轮同幂等键重放补落记录、Service Fee 接着退满：补发一条
+    expect((await repo.listGatewayRefundEntryIds()).size).toBe(2);
+    expect(notificationsOf(notifier)).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId: paid.job.id } },
+    ]);
+  });
+
+  it("差额 shortfall 的分录算被挡：该 Job 一条都不发，下一轮也不补发（差额是终止状态，交人工处理）", async () => {
+    const { clock, repo, marketplace, payments, notifier } = await setup();
+    const paid = await publishPaid(marketplace, payments, "r1");
+    // 分录 12_000 超出 PaymentIntent 可退余额 10_530：只退 10_530，差额
+    // 1_470 写一条 shortfall（终止状态）
+    const over = await appendRefundEntry(repo, paid.job.id, "r1", 12_000);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const shortfallRecord = vi.spyOn(repo, "recordGatewayRefundShortfall");
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 先确认分录确实被挡：退款记录已落（封顶的 10_530）且差额已写
+    expect(await repo.listGatewayRefundEntryIds()).toEqual(new Set([over.id]));
+    expect(shortfallRecord).toHaveBeenCalledTimes(1);
+    // 钱没退满：不发「退款已完成」的通知
+    expect(notifier.items).toHaveLength(0);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // shortfall 下一轮不再派发，通知也不补发
+    expect(shortfallRecord).toHaveBeenCalledTimes(1);
+    expect(notifier.items).toHaveLength(0);
+  });
+
+  it("同一 Job 一条分录退满落库、另一条网关失败被挡：这一轮不发，下一轮补退成功后发恰好一条", async () => {
+    const { clock, repo, marketplace, payments, notifier } = await setup();
+    const paid = await publishPaid(marketplace, payments, "r1");
+    // 取消产生 Secured Amount 与 Service Fee 两条分录，同一笔 PaymentIntent
+    await marketplace.cancelJob("r1", paid.job.id);
+
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const refundCalls = vi.spyOn(payments, "refund");
+    // 第一次照常退，第二次网关失败
+    const refundOriginal = FakePaymentGateway.prototype.refund;
+    refundCalls
+      .mockImplementationOnce((input) => refundOriginal.call(payments, input))
+      .mockRejectedValueOnce(new Error("gateway unavailable"));
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 原路径的幂等键就是分录 id
+    expect(refundCalls).toHaveBeenCalledTimes(2);
+    const firstId = refundCalls.mock.calls[0]?.[0]?.idempotencyKey;
+    const secondId = refundCalls.mock.calls[1]?.[0]?.idempotencyKey;
+    expect(firstId).toBeDefined();
+    expect(secondId).toBeDefined();
+    expect(firstId).not.toBe(secondId);
+    // 先确认部分被挡：第一条退满落库，第二条没落
+    const refunded = await repo.listGatewayRefundEntryIds();
+    expect(refunded).toEqual(new Set([firstId]));
+    expect(refunded.has(secondId as string)).toBe(false);
+    // 有分录本轮被挡：这一轮不发
+    expect(notifier.items).toEqual([]);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 下一轮第二条补退成功：恰好一条
+    expect(await repo.listGatewayRefundEntryIds()).toEqual(
+      new Set([firstId, secondId]),
+    );
+    expect(notificationsOf(notifier)).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId: paid.job.id } },
+    ]);
+  });
+
+  it("同一 Job 一条分录退满落库、另一条退款成功但落记录失败：这一轮不发，下一轮补落记录后发恰好一条", async () => {
+    const { clock, repo, marketplace, payments, notifier } = await setup();
+    const paid = await publishPaid(marketplace, payments, "r1");
+    await marketplace.cancelJob("r1", paid.job.id);
+
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const record = vi.spyOn(repo, "recordGatewayRefund");
+    const recordOriginal = InMemoryRepository.prototype.recordGatewayRefund;
+    // 第一次照常落库，第二次落记录失败
+    record
+      .mockImplementationOnce((input) => recordOriginal.call(repo, input))
+      .mockRejectedValueOnce(new Error("insert failed"));
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect(record).toHaveBeenCalledTimes(2);
+    const firstId = record.mock.calls[0]?.[0]?.ledgerEntryId;
+    const secondId = record.mock.calls[1]?.[0]?.ledgerEntryId;
+    expect(firstId).toBeDefined();
+    expect(secondId).toBeDefined();
+    expect(firstId).not.toBe(secondId);
+    // 先确认部分被挡：两条都退到了网关，只有第一条落库
+    expect(payments.refunds).toHaveLength(2);
+    const refunded = await repo.listGatewayRefundEntryIds();
+    expect(refunded).toEqual(new Set([firstId]));
+    expect(refunded.has(secondId as string)).toBe(false);
+    expect(notifier.items).toEqual([]);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 下一轮同幂等键重放补落第二条：恰好一条
+    expect(await repo.listGatewayRefundEntryIds()).toEqual(
+      new Set([firstId, secondId]),
+    );
+    expect(notificationsOf(notifier)).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId: paid.job.id } },
+    ]);
+  });
+
+  it("同一 Job 原路径分录退满落库、拆分路径分录在 Top-up 上失败且后一条被 deferred：这一轮不发，下一轮补退成功后发恰好一条", async () => {
+    const { clock, repo, marketplace, payments, notifier } = await setup();
+    const paid = await publishPaid(marketplace, payments, "r1");
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    // 第一条分录产生在 Top-up 生效之前：走原路径、退首次付款
+    const first = await appendRefundEntry(repo, paid.job.id, "r1", 500);
+    const topUpY = await applyPaidTopUp(
+      repo,
+      payments,
+      paid.job.id,
+      10_000,
+      { amount: 1_200, fee: 62 },
+      new Date(NOW.getTime() + 60_000),
+    );
+    // 后两条产生在 Top-up 生效之后：走拆分路径，先退 Y
+    const after = new Date(NOW.getTime() + 120_000);
+    const second = await appendRefundEntry(repo, paid.job.id, "r1", 500, after);
+    const third = await appendRefundEntry(repo, paid.job.id, "r1", 500, after);
+
+    const refundCalls = vi.spyOn(payments, "refund");
+    const refundOriginal = FakePaymentGateway.prototype.refund;
+    // 第一次（原路径）照常退，第二次（拆分路径在 Y 上）网关失败
+    refundCalls
+      .mockImplementationOnce((input) => refundOriginal.call(payments, input))
+      .mockRejectedValueOnce(new Error("gateway unavailable"));
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 先确认部分被挡：第一条退满落库；第二条失败、第三条因 Y 本轮不
+    // 确定被 deferred，都没落
+    const keys = refundCalls.mock.calls.map((call) => call[0]?.idempotencyKey);
+    expect(keys).toEqual([first.id, `${second.id}:${topUpY.paymentIntentId}`]);
+    expect(error.mock.calls.map((call) => call[0])).toContain(
+      `refund deferred for entry ${third.id} (paymentIntent ${topUpY.paymentIntentId}): refunded amount uncertain this round`,
+    );
+    expect(await repo.listGatewayRefundEntryIds()).toEqual(new Set([first.id]));
+    expect(await repo.listGatewayRefundParts([paid.job.id])).toEqual([]);
+    expect(notifier.items).toEqual([]);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 下一轮后两条在 Y 上补退成功（各落一行 parts）：恰好一条
+    const parts = await repo.listGatewayRefundParts([paid.job.id]);
+    expect(parts.map((part) => part.ledgerEntryId).sort()).toEqual(
+      [second.id, third.id].sort(),
+    );
+    expect(notificationsOf(notifier)).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId: paid.job.id } },
+    ]);
+  });
+
+  it("拆分路径三笔来源全部退满并落 parts：也发恰好一条 jobRefunded", async () => {
+    const { clock, repo, marketplace, payments, notifier } = await setup();
+    const paid = await publishPaid(marketplace, payments, "r1");
+    // 两笔 applied Top-up 都生效在分录产生（NOW）之前：来源集合固定，
+    // 整单退款分录走拆分路径
+    await applyPaidTopUp(
+      repo,
+      payments,
+      paid.job.id,
+      10_000,
+      { amount: 1_200, fee: 62 },
+      new Date(NOW.getTime() - 120_000),
+    );
+    await applyPaidTopUp(
+      repo,
+      payments,
+      paid.job.id,
+      11_200,
+      { amount: 3_400, fee: 173 },
+      new Date(NOW.getTime() - 60_000),
+    );
+    // 整单退款分录 15_365 = 三笔来源实收合计（10_530 + 1_262 + 3_573），
+    // 拆三笔正好退完
+    await appendRefundEntry(repo, paid.job.id, "r1", 15_365);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 先确认确实退满：三笔来源各落一行 parts，没有差额记录
+    const parts = await repo.listGatewayRefundParts([paid.job.id]);
+    expect(
+      parts.map((part) => part.amount).sort((a, b) => a - b),
+    ).toEqual([1_262, 3_573, 10_530]);
+    expect((await repo.listGatewayRefundOutcomes([paid.job.id])).shortfalls).toEqual([]);
+    expect(notificationsOf(notifier)).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId: paid.job.id } },
+    ]);
+  });
+
+  it("Organization 名下 Job：jobRefunded 只发给发布 Member，orgId 与管理员不收（ADR 0007）", async () => {
+    const { clock, repo, marketplace, payments, notifier } = await setup();
+    await repo.createUser({ id: "creator", phone: "+64210000010", role: "requester" });
+    await repo.createUser({ id: "m1", phone: "+64210000012", role: "requester" });
+    const org = await repo.createOrganizationWithAdmin(
+      { name: "Acme Ltd", nzbn: "1234567890123", createdAt: NOW },
+      "creator",
+    );
+    await repo.addOrganizationMember({ orgId: org.id, userId: "m1", role: "member" });
+    const job = await marketplace.publishJob({
+      ...publishInput(org.id),
+      publishedBy: "m1",
+    });
+    const intent = payments.paymentIntents.find(
+      (item) => item.jobId === job.id,
+    );
+    if (intent === undefined) {
+      throw new Error(`payment intent for job ${job.id} not found`);
+    }
+    await payments.succeed(intent.id);
+    await appendRefundEntry(repo, job.id, org.id, 10_000);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect((await repo.listGatewayRefundEntryIds()).size).toBe(1);
+    expect(notificationsOf(notifier)).toEqual([
+      { userId: "m1", event: { kind: "jobRefunded", jobId: job.id } },
+    ]);
+  });
+
+  it("查收件人抛错：分录照常退满落库、advanceToNow 照常完成，只记一条日志（不打 userId 与错误文本）", async () => {
+    const { clock, repo, marketplace, payments, notifier } = await setup();
+    const paid = await publishPaid(marketplace, payments, "r1");
+    await marketplace.cancelJob("r1", paid.job.id);
+    vi.spyOn(repo, "getOrganization").mockRejectedValue(
+      new TypeError("secret detail"),
+    );
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    clock.advance(3_600_000);
+    // 通知侧的失败不影响派发结果：规则照常返回，落库照常写成
+    await expect(marketplace.advanceToNow()).resolves.toBeUndefined();
+    expect((await repo.listGatewayRefundEntryIds()).size).toBe(2);
+
+    expect(error.mock.calls).toEqual([
+      [`notification jobRefunded ${paid.job.id}: TypeError`],
+    ]);
+    expect(notifier.items).toHaveLength(0);
+  });
+
+  it("publish 抛错：分录照常退满落库、advanceToNow 照常完成，只记一条日志", async () => {
+    const { clock, repo, marketplace, payments, notifier } = await setup();
+    const paid = await publishPaid(marketplace, payments, "r1");
+    await marketplace.cancelJob("r1", paid.job.id);
+    vi.spyOn(notifier, "publish").mockRejectedValue(new TypeError("sink down"));
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    clock.advance(3_600_000);
+    await expect(marketplace.advanceToNow()).resolves.toBeUndefined();
+
+    // 派发结果不受影响；收件人查到了，只是发布失败，items 里没有
+    expect((await repo.listGatewayRefundEntryIds()).size).toBe(2);
+    expect(error.mock.calls).toEqual([
+      [`notification jobRefunded ${paid.job.id}: TypeError`],
+    ]);
+    expect(notifier.items).toHaveLength(0);
+  });
+
+  it("不注入 notifier：派发照常工作，只是不发通知（seed-demo 等调用方不传）", async () => {
+    const clock = new FakeClock(NOW);
+    const repo = new InMemoryRepository();
+    const payments = new FakePaymentGateway();
+    const marketplace = withInstantPayment(createMarketplace({
+      clock,
+      repo,
+      payments,
+      notifier: new FakeNotifier(),
+      photos: new InMemoryPhotoStore(),
+      sms: new FakeSmsSender(),
+      dueRules: [refundDispatchRule({ repo, payments })],
+    }));
+    const paid = await publishPaid(marketplace, payments, "r1");
+    await marketplace.cancelJob("r1", paid.job.id);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 两条分录照常退满落库
+    expect((await repo.listGatewayRefundEntryIds()).size).toBe(2);
+    expect(payments.refunds).toHaveLength(2);
   });
 });
