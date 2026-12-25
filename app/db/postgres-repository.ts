@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, notExists, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, notExists, notInArray, or, sql } from "drizzle-orm";
 import { alias, unionAll } from "drizzle-orm/pg-core";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
@@ -1195,6 +1195,30 @@ export class PostgresRepository implements Repository {
       .where(eq(schema.jobs.status, "open"))
       .orderBy(schema.jobs.seq);
     return rows.map(jobFromRow);
+  }
+
+  async getLatestPublishedJobForRequester(
+    requesterId: string,
+  ): Promise<Job | undefined> {
+    // requesterId 路由直接进来（#325 同一口径）：非法形状按「不存在」
+    // 处理，不碰数据库。
+    if (!isPlausibleId(requesterId)) return undefined;
+    // 只按 requesterId 匹配（Organization 名义发布的 Job requesterId 是
+    // orgId，ADR 0007，本就不进结果）；排除支付前后的两个状态，「已发布」
+    // 的口径见 ports/job.ts。published_at 降序、同值按 id 升序稳定排序，
+    // limit 1 一次查出，不把全表读进内存（#2830）。
+    const rows = await this.db
+      .select()
+      .from(schema.jobs)
+      .where(
+        and(
+          eq(schema.jobs.requesterId, requesterId),
+          notInArray(schema.jobs.status, ["pendingPayment", "paymentFailed"]),
+        ),
+      )
+      .orderBy(desc(schema.jobs.publishedAt), schema.jobs.id)
+      .limit(1);
+    return rows.length === 0 ? undefined : jobFromRow(rows[0]);
   }
 
   async listCategories(): Promise<Category[]> {

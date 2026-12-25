@@ -354,6 +354,15 @@ export interface JobRepository {
    */
   listOpenJobs(): Promise<Job[]>;
   /**
+   * 返回该 Requester 最近一张已发布的 Job（地址补全推算偏好大区用，
+   * #2830）：publishedAt 最新的那张，同值按 id 稳定排序。「已发布」指
+   * 状态不是 pendingPayment / paymentFailed（open、grabbed、cancelled、
+   * expired 都算）。只按 requesterId 匹配：以 Organization 名义发布的
+   * Job requesterId 是 orgId（ADR 0007），不在结果里。没有 Job 或 id
+   * 形状非法时返回 undefined，不抛错。一次查询查出，不把全表读进内存。
+   */
+  getLatestPublishedJobForRequester(requesterId: string): Promise<Job | undefined>;
+  /**
    * 用传入的 Job 整体覆盖同 id 的记录；Job 不存在时抛错。整体覆盖但不碰
    * 坐标：坐标只在发布时写入一次（#1831），90 天定位清理清空后，拿着旧
    * Job 对象写回不能把已清掉的坐标又写回来。
