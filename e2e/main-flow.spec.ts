@@ -9350,6 +9350,51 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 打款失败通知（#2919，#2831 拆 1/2；浏览器验收沉淀）：payoutFailed
+  // 带金额（NZ$ 格式插进句中），不出现 payoutLineId；点开标记已读并 302
+  // 到「我的」页银行账户区块 /worker/me#bank-account。真正发出在 #2831
+  // 的第 2 片，这里直插未读行，用例结束删掉，不影响后面步骤的通知条数。
+  test("worker-1 打款失败通知：payoutFailed 的 zh-CN / en 文案带 NZ$ 金额、不含 payoutLineId，点开跳 /worker/me#bank-account 并标记已读（#2919）", async () => {
+    const page = workerPage!;
+    const noticeId = crypto.randomUUID();
+    const payoutLineId = `payout-line-e2e-2919-${crypto.randomUUID()}`;
+    const text = {
+      zh: "你有一笔 NZ$123.45 的打款未成功，请到收款设置检查银行账户信息，核对后平台会重新打款。",
+      en: "A payout of NZ$123.45 to you didn't go through. Please check your bank account details in payout settings; we'll retry once they're confirmed.",
+    };
+    try {
+      await pool.query(
+        `insert into notifications (id, user_id, kind, params, created_at)
+         values ($1, 'worker-1', 'payoutFailed', $2::jsonb, now())`,
+        [noticeId, JSON.stringify({ payoutLineId, amount: 12345 })],
+      );
+
+      await switchLang(page, "zh-CN", "/worker/notifications");
+      const zhRow = page.locator("ul li").filter({ hasText: text.zh });
+      await expect(zhRow).toHaveCount(1);
+      await expect(zhRow.locator("[data-unread]")).toHaveCount(1);
+      await expect(page.locator("body")).not.toContainText(payoutLineId);
+
+      await zhRow.getByRole("button").click();
+      await expect(page).toHaveURL("/worker/me#bank-account");
+      await page.goto("/worker/notifications");
+      const readRow = page.locator("ul li").filter({ hasText: text.zh });
+      await expect(readRow).toHaveCount(1);
+      await expect(readRow.locator("[data-unread]")).toHaveCount(0);
+      const read = await pool.query<{ id: string }>(
+        `select id from notifications where id = $1 and read_at is not null`,
+        [noticeId],
+      );
+      expect(read.rows).toHaveLength(1);
+
+      await switchLang(page, "en", "/worker/notifications");
+      await expect(page.locator("ul li").filter({ hasText: text.en })).toHaveCount(1);
+      await expect(page.locator("body")).not.toContainText(payoutLineId);
+    } finally {
+      await pool.query(`delete from notifications where id = $1`, [noticeId]);
+    }
+  });
+
   // No-show 申诉裁定的两个专用通知（#2732，浏览器验收沉淀）：Worker 的
   // noShowAppealResolved 按 overturned 分「申诉成立」「No-show 维持」两条
   // 文案，点开 302 到 Assignment 详情；Requester 的
