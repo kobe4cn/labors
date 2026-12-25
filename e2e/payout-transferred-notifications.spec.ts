@@ -122,6 +122,13 @@ async function expectNotice(
   await expect(button).toHaveCount(1);
   await button.click();
   await expect(page).toHaveURL(targetUrl);
+
+  // 已读：回到通知页，未读数归零、铃铛名字不再带「unread」（全新账号只有这一条）。
+  await openNotifications(page, url);
+  await expect(page.getByText("Unread: 0", { exact: true })).toBeVisible();
+  await expect(
+    page.getByRole("link", { name: /^Notifications$/ }),
+  ).toHaveCount(1);
 }
 
 /** Worker：导航「Earnings」（底栏和桌面是同一个导航）→ 收入页。 */
