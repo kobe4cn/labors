@@ -24,6 +24,7 @@ import {
 import type { NewLedgerEntry } from "./ledger";
 import type {
   ExclusiveRepository,
+  Notifier,
   PayoutBatchLine,
   PayoutLineOutcome,
   PayoutRepository,
@@ -284,7 +285,8 @@ export interface PayoutBatchResultCounts {
 
 /**
  * recordPayoutResult / recordPayoutBatchResult 用到的依赖：仓库只取登记
- * 需要的四个方法。
+ * 需要的四个方法。notifier / logger 是可选依赖（#2829 2/2）：marketplace
+ * 组装时注入，直接调用（既有测试）不注入就不发通知、日志走 console。
  */
 export interface PayoutResultDeps {
   repo: Pick<
@@ -294,6 +296,10 @@ export interface PayoutResultDeps {
     Pick<ExclusiveRepository, "exclusive">;
   /** 登记时刻：调用时再读，不缓存。 */
   now: () => Date;
+  /** 站内通知渠道：登记「已转账」后发给该行 Worker。 */
+  notifier?: Notifier;
+  /** publish 失败时的日志出口：只注入给测试断言，缺省 console。 */
+  logger?: Pick<Console, "error">;
 }
 
 /** 登记对应的账本条目，全部用登记时刻 at，不带 jobId（按 Worker 余额处理）。 */
@@ -392,13 +398,51 @@ function lineResult(
   return result;
 }
 
+/** 发布通知的行：批次行 id 与它的 Worker（锁里能拿到的最小集合）。 */
+interface NotifiedLine {
+  id: string;
+  workerId: string;
+}
+
+/**
+ * 「已转账」行的站内通知（#2829 2/2，ADR 0015）：必须在 exclusive("payout")
+ * 之外调用（锁里不嵌套 exclusive、不做外部 IO；Web 多实例、请求内同步
+ * await，不用定时器或后台任务）。每行单独 try/catch：publish 失败只记
+ * 一条固定文案日志（kind 与行 id，同 credential 的 finishReview），
+ * workerId、金额、流水号与错误文本一概不进日志，也绝不往外抛——通知
+ * 失败不能影响登记结果与返回值。登记为「失败」的行不在 lines 里（通知
+ * 文案与后续动作另定，不在 #2829 范围）。
+ */
+async function notifyPayoutTransferred(
+  deps: PayoutResultDeps,
+  lines: ReadonlyArray<NotifiedLine>,
+): Promise<void> {
+  const { notifier } = deps;
+  if (notifier === undefined) return;
+  for (const line of lines) {
+    try {
+      await notifier.publish(line.workerId, {
+        kind: "payoutTransferred",
+        payoutLineId: line.id,
+      });
+    } catch (error) {
+      const errorName = error instanceof Error ? error.name : typeof error;
+      (deps.logger ?? console).error(
+        `notification payoutTransferred ${line.id}: ${errorName}`,
+      );
+    }
+  }
+}
+
 /**
  * 登记一行批次的转账结果：进锁前校验完全部外部输入（校验失败不进锁、
  * 不读行、不写库），再在 exclusive("payout") 里找到这一行——不存在抛
  * PayoutLineNotFoundError，不是 pending 抛 PayoutLineAlreadySettledError
  * （两次并发登记的后到者在锁里读到的已是登记后的状态）——算好账目
  * 交给 recordPayoutLineResult 同一个事务写入。与 runPayout、Recovery
- * 处理同一把锁（锁里不要再嵌套调 exclusive）。
+ * 处理同一把锁（锁里不要再嵌套调 exclusive）。锁外发布：登记为「已转账」
+ * 时给该行 Worker 发 payoutTransferred 通知（#2829 2/2），登记为「失败」
+ * 或登记本身失败（行不存在、已被登记、写库抛错）都不发。
  *
  * 声明成 async：校验失败也以 rejected promise 返回（同
  * processRecovery），不同步抛——调用方的 await / allSettled 一视同仁。
@@ -420,7 +464,9 @@ export async function recordPayoutResult(
   const { operatorId } = input;
   const { repo } = deps;
 
-  return repo.exclusive("payout", async () => {
+  // 锁里只拿 workerId（PayoutLineResult 上没有），锁外再发通知；返回值
+  // 仍然只有 result。
+  const { result, workerId } = await repo.exclusive("payout", async () => {
     const at = deps.now();
     const line = (await repo.listPayoutLines()).find(
       (candidate) => candidate.id === lineId,
@@ -436,11 +482,16 @@ export async function recordPayoutResult(
     if (line.status !== "pending") {
       throw new PayoutLineAlreadySettledError();
     }
-    return repo.recordPayoutLineResult(
+    const result = await repo.recordPayoutLineResult(
       lineResult(line, operatorId, { outcome, ...details }, at),
       resultEntries(line, outcome, at),
     );
+    return { result, workerId: line.workerId };
   });
+  if (outcome === "paid") {
+    await notifyPayoutTransferred(deps, [{ id: lineId, workerId }]);
+  }
+  return result;
 }
 
 /**
@@ -455,7 +506,10 @@ export async function recordPayoutResult(
  * 被别处登记了（Repo 的条件更新抛 PayoutLineAlreadySettledError）同样算
  * 跳过；其他写库错误原样抛出，前面已登记的行留下、失败的那行由
  * Repository 整行回滚。登记时刻整批取同一个。与 runPayout、逐行登记、
- * Recovery 处理同一把锁（锁里不要再嵌套调 exclusive）。
+ * Recovery 处理同一把锁（锁里不要再嵌套调 exclusive）。锁外发布（#2829
+ * 2/2）：本次实际登记的每一行各发一条 payoutTransferred；跳过的行不发。
+ * 锁内写库中途抛错时，已落库的行也要发——否则重试时这些行被当「已登记」
+ * 跳过，Worker 就永远收不到通知——发完再把原错误抛出去。
  *
  * payoutId 形状不合格抛 invalid_payout 而不是 PayoutLineNotFoundError：
  * 后者会把 id 原文拼进错误信息，不合格的串（控制字符、超长）不能进日志。
@@ -478,34 +532,48 @@ export async function recordPayoutBatchResult(
   const { repo } = deps;
   const fields: PayoutResultFields = { outcome, ...details };
 
-  return repo.exclusive("payout", async () => {
-    const at = deps.now();
-    const batch = await repo.getPayoutBatchMasked(payoutId);
-    if (batch === undefined) {
-      // 批次不存在与「行不存在」同一个错误类型（验收标准）：路由都映射 404。
-      throw new PayoutLineNotFoundError(payoutId);
-    }
-    let recorded = 0;
-    let skipped = 0;
-    for (const line of batch.lines) {
-      if (line.status !== "pending") {
-        skipped += 1;
-        continue;
+  // 锁里收集本次登记的行（跳过的两处不收集），锁外统一发；抛错路径上
+  // 已落库的行同样发（成功路径先清空再返回）。
+  const notified: NotifiedLine[] = [];
+  let counts: PayoutBatchResultCounts;
+  try {
+    counts = await repo.exclusive("payout", async () => {
+      const at = deps.now();
+      const batch = await repo.getPayoutBatchMasked(payoutId);
+      if (batch === undefined) {
+        // 批次不存在与「行不存在」同一个错误类型（验收标准）：路由都映射 404。
+        throw new PayoutLineNotFoundError(payoutId);
       }
-      try {
-        await repo.recordPayoutLineResult(
-          lineResult(line, operatorId, fields, at),
-          resultEntries(line, outcome, at),
-        );
-        recorded += 1;
-      } catch (error) {
-        if (isPayoutLineAlreadySettledError(error)) {
+      let recorded = 0;
+      let skipped = 0;
+      for (const line of batch.lines) {
+        if (line.status !== "pending") {
           skipped += 1;
           continue;
         }
-        throw error;
+        try {
+          await repo.recordPayoutLineResult(
+            lineResult(line, operatorId, fields, at),
+            resultEntries(line, outcome, at),
+          );
+          recorded += 1;
+          if (outcome === "paid") {
+            notified.push({ id: line.id, workerId: line.workerId });
+          }
+        } catch (error) {
+          if (isPayoutLineAlreadySettledError(error)) {
+            skipped += 1;
+            continue;
+          }
+          throw error;
+        }
       }
-    }
-    return { recorded, skipped };
-  });
+      return { recorded, skipped };
+    });
+  } catch (error) {
+    await notifyPayoutTransferred(deps, notified);
+    throw error;
+  }
+  await notifyPayoutTransferred(deps, notified);
+  return counts;
 }

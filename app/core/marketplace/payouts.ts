@@ -278,14 +278,14 @@ export function createPayoutCommands(ctx: MarketplaceContext): PayoutCommands {
       // 批次与操作人以参数为准：字面量里后写的键覆盖 input 里夹带的同名
       // 键（类型上没有，运行时可能带上）。
       return recordPayoutResult(
-        { repo, now: () => ctx.clock.now() },
+        { repo, now: () => ctx.clock.now(), notifier: ctx.notifier },
         { ...input, payoutId, operatorId },
       );
     },
 
     recordPayoutBatchResult(operatorId, payoutId, input) {
       return recordPayoutBatchResult(
-        { repo, now: () => ctx.clock.now() },
+        { repo, now: () => ctx.clock.now(), notifier: ctx.notifier },
         { ...input, payoutId, operatorId },
       );
     },
