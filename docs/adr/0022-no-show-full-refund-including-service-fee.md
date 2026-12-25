@@ -23,4 +23,4 @@
 
 - Service Fee 费率要多覆盖一种支出。抑制手段是 Reliability（扣 40、7 天内 3 次停接单 7 天）与 Category 宽限期；上线后按 No-show 率回看费率是否需要调整。
 - 抢到重新放出 Job 的第二个 Worker 超时未 Check-in 同样判 No-show，本口径再次适用，不区分是第几次判定。
-- 安抚被误判 Requester 的补偿优惠券是后续另议的功能（#2534），不属于本口径。
+- 安抚被误判 Requester 的补偿优惠券是后续另议的功能（#2534），不属于本口径；口径见 [ADR 0032](0032-coupon-discounts-service-fee-only.md)。
