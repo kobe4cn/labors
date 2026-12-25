@@ -23,10 +23,11 @@ import { identityStatusFromLatest, WORK_RIGHTS_TYPES } from "../core/identity-ve
 import { getServerIdentityVerificationStore } from "../core/marketplace.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
-import { t } from "../i18n";
+import { t, type MessageKey } from "../i18n";
 import { formatDayKey, localDayKey } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { getServerPhotoStore } from "../photos/photo-store.server";
+import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Card, CardHeader, CardTitle } from "../ui/card";
 import { Field, Input, Select } from "../ui/field";
@@ -34,6 +35,7 @@ import {
   IDENTITY_DOCUMENT_TYPE_KEY,
   IDENTITY_STATUS_TONE,
   identityStatusKeys,
+  type IdentityStatusView,
   WORK_RIGHTS_TYPE_KEY,
 } from "../ui/identity-status";
 import { PageHeader } from "../ui/page-header";
@@ -42,7 +44,33 @@ import {
   type IdentityFormErrors,
   type WorkRightsTypeOption,
 } from "../worker/identity-form";
-import { workRightsStatusFrom } from "../worker/work-rights-status";
+import {
+  workRightsStatusFrom,
+  type WorkRightsStatusName,
+} from "../worker/work-rights-status";
+
+/**
+ * 身份已通过但工作权利过期 / 缺失（#2842，ADR 0023）时的说明 key：
+ * 不再说「可以接单」，换成对应的重新提交说明；undefined 表示沿用
+ * identityStatusKeys 的说明。有 pending 的重新提交时不叠加——新的提交
+ * 里会重新声明工作权利，页面已是「已通过 · 新提交待审核」。
+ */
+function verifiedWorkRightsHelpKey(
+  status: IdentityStatusView,
+  pendingResubmission: boolean,
+  workRightsStatus: WorkRightsStatusName,
+): MessageKey | undefined {
+  if (status !== "verified" || pendingResubmission) {
+    return undefined;
+  }
+  if (workRightsStatus === "expired") {
+    return "identity.status.verifiedWorkRightsExpiredHelp";
+  }
+  if (workRightsStatus === "none") {
+    return "identity.status.verifiedWorkRightsMissingHelp";
+  }
+  return undefined;
+}
 
 /** 提交页的四个选项：core 的三个白名单值加表单专用的 other_visa（#2753）。 */
 const WORK_RIGHTS_OPTIONS: readonly WorkRightsTypeOption[] = [
@@ -202,6 +230,13 @@ export default function WorkerIdentityPage() {
   const submitting =
     navigation.state === "submitting" && navigation.formMethod === "POST";
   const keys = identityStatusKeys(status, pendingResubmission);
+  // 身份已通过但工作权利过期 / 缺失（#2842）：说明不再说可以接单，同时
+  // 出现下面的警示卡片；其余状态沿用 identityStatusKeys 的说明。
+  const workRightsBlockedHelp = verifiedWorkRightsHelpKey(
+    status,
+    pendingResubmission,
+    workRights.status,
+  );
   // action 失败只回错误码（不带提交值），映射到字段下或表单级的文案。
   const errors: IdentityFormErrors = actionData?.errors ?? {};
   const errorText = (code: IdentityFormErrors[keyof IdentityFormErrors]) =>
@@ -242,7 +277,12 @@ export default function WorkerIdentityPage() {
             {t(lang, keys.label)}
           </span>
         </CardHeader>
-        <p className="mt-3 text-sm text-muted-foreground">{t(lang, keys.help)}</p>
+        <p
+          data-testid="identity-status-help"
+          className="mt-3 text-sm text-muted-foreground"
+        >
+          {t(lang, workRightsBlockedHelp ?? keys.help)}
+        </p>
         {rejectReason !== null && (
           <dl className="mt-4 text-sm">
             <dt className="text-[13px] font-medium text-muted-foreground">
@@ -297,6 +337,21 @@ export default function WorkerIdentityPage() {
           </p>
         )}
       </Card>
+      {/* 工作权利过期 / 缺失的醒目警示（#2842）：身份已通过但暂时不能
+          接单，链接跳到下面的提交表单锚点（表单只在 canSubmit 时渲染，
+          走到这个分支时必在：pendingResubmission 为 false）。 */}
+      {workRightsBlockedHelp !== undefined && (
+        <div data-testid="work-rights-blocked">
+          <Alert tone="destructive">
+            <span data-testid="work-rights-blocked-help">
+              {t(lang, workRightsBlockedHelp)}
+            </span>{" "}
+            <a href="#identity-submit" className="font-semibold underline">
+              {t(lang, "identity.form.resubmitTitle")}
+            </a>
+          </Alert>
+        </div>
+      )}
       {latest !== null && (
         <Card>
           <CardTitle>{t(lang, "identity.latest.title")}</CardTitle>
@@ -318,180 +373,183 @@ export default function WorkerIdentityPage() {
       )}
       {canSubmit && (
         // 只有文件控件，不回显已选的证件照和自拍（隐私，页面不放 <img>）。
-        <Card>
-          <CardTitle>
-            {t(lang, latest === null ? "identity.form.title" : "identity.form.resubmitTitle")}
-          </CardTitle>
-          {/* 已通过才显示说明（ADR 0021：换头像或证件到期才重新提交）。
-              verified 且无 pending 时表单标题必是「重新提交」。 */}
-          {status === "verified" && (
-            <p
-              data-testid="identity-verified-resubmit-hint"
-              className="mt-2 text-sm text-muted-foreground"
-            >
-              {t(lang, "identity.form.verifiedResubmitHint")}
-            </p>
-          )}
-          <Form method="post" encType="multipart/form-data" className="mt-4">
-            <div className="grid gap-4 sm:grid-cols-2">
-              <Field
-                label={t(lang, "identity.form.documentType")}
-                error={errorText(errors.documentType)}
+        // 外面包一层锚点（#2842）：Card 不透传属性，警示卡片的链接跳到这里。
+        <div id="identity-submit">
+          <Card>
+            <CardTitle>
+              {t(lang, latest === null ? "identity.form.title" : "identity.form.resubmitTitle")}
+            </CardTitle>
+            {/* 已通过才显示说明（ADR 0021：换头像或证件到期才重新提交）。
+                verified 且无 pending 时表单标题必是「重新提交」。 */}
+            {status === "verified" && (
+              <p
+                data-testid="identity-verified-resubmit-hint"
+                className="mt-2 text-sm text-muted-foreground"
               >
-                {(control) => (
-                  <Select
-                    name="documentType"
-                    required
-                    value={documentType}
-                    onChange={(event) => {
-                      setDocumentType(event.target.value);
-                      // 换证件类型时清掉签发国，避免留下别的护照的旧选择。
-                      setPassportCountry("");
-                    }}
-                    {...control}
-                  >
-                    <option value="">{t(lang, "identity.form.documentTypePlaceholder")}</option>
-                    <option value="nz_driver_licence">
-                      {t(lang, IDENTITY_DOCUMENT_TYPE_KEY.nz_driver_licence)}
-                    </option>
-                    <option value="passport">{t(lang, IDENTITY_DOCUMENT_TYPE_KEY.passport)}</option>
-                  </Select>
-                )}
-              </Field>
-              <Field
-                label={t(lang, "identity.form.expiresOn")}
-                help={t(lang, "identity.form.expiresOnHelp")}
-                error={errorText(errors.expiresOn)}
-              >
-                {(control) => <Input {...control} type="date" name="expiresOn" required />}
-              </Field>
-              {/* 签发国只在证件是护照时出现（服务端对非护照件忽略该字段）。 */}
-              {documentType === "passport" && (
+                {t(lang, "identity.form.verifiedResubmitHint")}
+              </p>
+            )}
+            <Form method="post" encType="multipart/form-data" className="mt-4">
+              <div className="grid gap-4 sm:grid-cols-2">
                 <Field
-                  label={t(lang, "identity.workRights.passportCountry")}
-                  error={errorText(errors.passportCountry)}
+                  label={t(lang, "identity.form.documentType")}
+                  error={errorText(errors.documentType)}
                 >
                   {(control) => (
                     <Select
-                      name="passportCountry"
+                      name="documentType"
                       required
-                      value={passportCountry}
-                      onChange={(event) => setPassportCountry(event.target.value)}
+                      value={documentType}
+                      onChange={(event) => {
+                        setDocumentType(event.target.value);
+                        // 换证件类型时清掉签发国，避免留下别的护照的旧选择。
+                        setPassportCountry("");
+                      }}
                       {...control}
                     >
-                      <option value="">
-                        {t(lang, "identity.workRights.passportCountryPlaceholder")}
+                      <option value="">{t(lang, "identity.form.documentTypePlaceholder")}</option>
+                      <option value="nz_driver_licence">
+                        {t(lang, IDENTITY_DOCUMENT_TYPE_KEY.nz_driver_licence)}
                       </option>
-                      <option value="nz">{t(lang, "identity.workRights.country.nz")}</option>
-                      <option value="au">{t(lang, "identity.workRights.country.au")}</option>
-                      <option value="other">{t(lang, "identity.workRights.country.other")}</option>
+                      <option value="passport">{t(lang, IDENTITY_DOCUMENT_TYPE_KEY.passport)}</option>
                     </Select>
                   )}
                 </Field>
-              )}
-              <Field
-                label={t(lang, "identity.form.idPhoto")}
-                help={t(lang, "identity.form.idPhotoHelp")}
-                error={errorText(errors.idPhoto)}
-              >
-                {(control) => (
-                  <Input
-                    {...control}
-                    type="file"
-                    name="idPhoto"
-                    // 与服务端 safePhotoContentType 白名单一致（#319）。
-                    accept="image/jpeg,image/png,image/webp,image/heic,image/heif"
-                    required
-                  />
-                )}
-              </Field>
-              <Field
-                label={t(lang, "identity.form.selfie")}
-                help={t(lang, "identity.form.selfieHelp")}
-                error={errorText(errors.selfie)}
-              >
-                {(control) => (
-                  <Input
-                    {...control}
-                    type="file"
-                    name="selfie"
-                    accept="image/jpeg,image/png,image/webp,image/heic,image/heif"
-                    required
-                  />
-                )}
-              </Field>
-              <Field
-                label={t(lang, "identity.workRights.proof")}
-                help={t(
-                  lang,
-                  proofExempt
-                    ? "identity.workRights.proofExemptHelp"
-                    : "identity.workRights.proofHelp",
-                )}
-                error={errorText(errors.workRightsProof)}
-              >
-                {(control) => (
-                  <Input
-                    {...control}
-                    type="file"
-                    name="workRightsProof"
-                    accept="image/jpeg,image/png,image/webp,image/heic,image/heif"
-                  />
-                )}
-              </Field>
-            </div>
-            {/* 工作权利类型单选（#2753）：fieldset + legend，整行放网格后
-                （写法同 Operator 保修裁定表单）。other_visa 只是引导——
-                提示文案加禁用提交，服务端按同一口径兜底拒绝。 */}
-            <fieldset className="mt-4 flex flex-col gap-2">
-              <legend className="mb-1.5 text-sm font-medium">
-                {t(lang, "identity.workRights.typeLabel")}
-              </legend>
-              {WORK_RIGHTS_OPTIONS.map((value) => (
-                <label
-                  key={value}
-                  className="flex min-h-11 items-center gap-2 rounded-control border border-input bg-card px-3 text-sm text-foreground"
+                <Field
+                  label={t(lang, "identity.form.expiresOn")}
+                  help={t(lang, "identity.form.expiresOnHelp")}
+                  error={errorText(errors.expiresOn)}
                 >
-                  <input
-                    type="radio"
-                    name="workRightsType"
-                    value={value}
-                    checked={workRightsType === value}
-                    onChange={() => setWorkRightsType(value)}
-                    required
-                    disabled={submitting}
-                    className="size-4 accent-primary"
-                  />
-                  <span>{t(lang, WORK_RIGHTS_OPTION_KEY[value])}</span>
-                </label>
-              ))}
-              {errors.workRightsType !== undefined && (
-                <p className="text-sm text-destructive">{errorText(errors.workRightsType)}</p>
+                  {(control) => <Input {...control} type="date" name="expiresOn" required />}
+                </Field>
+                {/* 签发国只在证件是护照时出现（服务端对非护照件忽略该字段）。 */}
+                {documentType === "passport" && (
+                  <Field
+                    label={t(lang, "identity.workRights.passportCountry")}
+                    error={errorText(errors.passportCountry)}
+                  >
+                    {(control) => (
+                      <Select
+                        name="passportCountry"
+                        required
+                        value={passportCountry}
+                        onChange={(event) => setPassportCountry(event.target.value)}
+                        {...control}
+                      >
+                        <option value="">
+                          {t(lang, "identity.workRights.passportCountryPlaceholder")}
+                        </option>
+                        <option value="nz">{t(lang, "identity.workRights.country.nz")}</option>
+                        <option value="au">{t(lang, "identity.workRights.country.au")}</option>
+                        <option value="other">{t(lang, "identity.workRights.country.other")}</option>
+                      </Select>
+                    )}
+                  </Field>
+                )}
+                <Field
+                  label={t(lang, "identity.form.idPhoto")}
+                  help={t(lang, "identity.form.idPhotoHelp")}
+                  error={errorText(errors.idPhoto)}
+                >
+                  {(control) => (
+                    <Input
+                      {...control}
+                      type="file"
+                      name="idPhoto"
+                      // 与服务端 safePhotoContentType 白名单一致（#319）。
+                      accept="image/jpeg,image/png,image/webp,image/heic,image/heif"
+                      required
+                    />
+                  )}
+                </Field>
+                <Field
+                  label={t(lang, "identity.form.selfie")}
+                  help={t(lang, "identity.form.selfieHelp")}
+                  error={errorText(errors.selfie)}
+                >
+                  {(control) => (
+                    <Input
+                      {...control}
+                      type="file"
+                      name="selfie"
+                      accept="image/jpeg,image/png,image/webp,image/heic,image/heif"
+                      required
+                    />
+                  )}
+                </Field>
+                <Field
+                  label={t(lang, "identity.workRights.proof")}
+                  help={t(
+                    lang,
+                    proofExempt
+                      ? "identity.workRights.proofExemptHelp"
+                      : "identity.workRights.proofHelp",
+                  )}
+                  error={errorText(errors.workRightsProof)}
+                >
+                  {(control) => (
+                    <Input
+                      {...control}
+                      type="file"
+                      name="workRightsProof"
+                      accept="image/jpeg,image/png,image/webp,image/heic,image/heif"
+                    />
+                  )}
+                </Field>
+              </div>
+              {/* 工作权利类型单选（#2753）：fieldset + legend，整行放网格后
+                  （写法同 Operator 保修裁定表单）。other_visa 只是引导——
+                  提示文案加禁用提交，服务端按同一口径兜底拒绝。 */}
+              <fieldset className="mt-4 flex flex-col gap-2">
+                <legend className="mb-1.5 text-sm font-medium">
+                  {t(lang, "identity.workRights.typeLabel")}
+                </legend>
+                {WORK_RIGHTS_OPTIONS.map((value) => (
+                  <label
+                    key={value}
+                    className="flex min-h-11 items-center gap-2 rounded-control border border-input bg-card px-3 text-sm text-foreground"
+                  >
+                    <input
+                      type="radio"
+                      name="workRightsType"
+                      value={value}
+                      checked={workRightsType === value}
+                      onChange={() => setWorkRightsType(value)}
+                      required
+                      disabled={submitting}
+                      className="size-4 accent-primary"
+                    />
+                    <span>{t(lang, WORK_RIGHTS_OPTION_KEY[value])}</span>
+                  </label>
+                ))}
+                {errors.workRightsType !== undefined && (
+                  <p className="text-sm text-destructive">{errorText(errors.workRightsType)}</p>
+                )}
+              </fieldset>
+              {workRightsType === "other_visa" && (
+                <p data-testid="work-rights-unsupported" className="mt-2 text-sm text-muted-foreground">
+                  {t(lang, "identity.workRights.otherUnsupported")}
+                </p>
               )}
-            </fieldset>
-            {workRightsType === "other_visa" && (
-              <p data-testid="work-rights-unsupported" className="mt-2 text-sm text-muted-foreground">
-                {t(lang, "identity.workRights.otherUnsupported")}
-              </p>
-            )}
-            {/* 表单级错误（已有 pending）：不属于单个字段。 */}
-            {errors.form !== undefined && (
-              <p role="alert" className="mt-4 text-sm text-destructive">
-                {errorText(errors.form)}
-              </p>
-            )}
-            <div className="mt-4">
-              <Button
-                type="submit"
-                disabled={workRightsType === "other_visa"}
-                loading={submitting}
-                loadingLabel={t(lang, "identity.form.submitting")}
-              >
-                {t(lang, "identity.form.submit")}
-              </Button>
-            </div>
-          </Form>
-        </Card>
+              {/* 表单级错误（已有 pending）：不属于单个字段。 */}
+              {errors.form !== undefined && (
+                <p role="alert" className="mt-4 text-sm text-destructive">
+                  {errorText(errors.form)}
+                </p>
+              )}
+              <div className="mt-4">
+                <Button
+                  type="submit"
+                  disabled={workRightsType === "other_visa"}
+                  loading={submitting}
+                  loadingLabel={t(lang, "identity.form.submitting")}
+                >
+                  {t(lang, "identity.form.submit")}
+                </Button>
+              </div>
+            </Form>
+          </Card>
+        </div>
       )}
     </div>
   );

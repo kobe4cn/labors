@@ -20,6 +20,14 @@ export default {
     "新提交审核期间，当前的核验结果仍然有效。",
   "identity.status.rejectedHelp": "你的提交被驳回，请按下面的理由修改后重新提交。",
   "identity.status.expiredHelp": "证件已过期，请提交有效证件以继续抢单。",
+  // 身份已通过但工作权利过期 / 缺失（#2842，ADR 0023）：不再说可以接单。
+  "identity.status.verifiedWorkRightsExpiredHelp":
+    "身份核验已通过，但工作权利已过期，暂时不能接单，请重新提交。",
+  "identity.status.verifiedWorkRightsMissingHelp":
+    "身份核验已通过，但缺少工作权利记录，暂时不能接单，请重新提交。",
+  // 「我的」页身份核验入口旁的状态文字（#2842）。
+  "identity.status.workRightsExpired": "工作权利已过期，请重新提交",
+  "identity.status.workRightsMissing": "缺少工作权利，请提交",
   "identity.status.rejectReason": "驳回理由",
   "identity.latest.title": "最近一次提交",
   "identity.latest.documentType": "证件类型",

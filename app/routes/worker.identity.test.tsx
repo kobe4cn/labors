@@ -543,6 +543,103 @@ describe("/worker/identity：工作权利状态", () => {
     expect(textsOf(html, "work-rights-expired-hint")).toEqual(["已过期，需要重新提交。"]);
     expect(textsOf(html, "work-rights-visa-expires-on")).toEqual([formatDayKey(EXPIRED_ON, "zh-CN")]);
   });
+
+  // 身份已通过但工作权利过期 / 缺失（#2842，ADR 0023）：不再说「可以
+  // 接单」，说明换成对应的重新提交文案，并出现指向提交表单的警示卡片。
+  it.each([
+    [
+      "en",
+      "Verified",
+      "Your identity is verified, but your work rights have expired. You can't grab jobs right now. Submit again to keep grabbing.",
+    ],
+    [
+      "zh-CN",
+      "已通过",
+      "身份核验已通过，但工作权利已过期，暂时不能接单，请重新提交。",
+    ],
+  ] as const)(
+    "%s：身份已通过、开放工签已到期——不再说可以接单，出现警示卡片并指向提交表单",
+    async (lang, badge, help) => {
+      const { loader, Page, commitLogin, store } = await loadPage();
+      const first = await submit(store, VALID_UNTIL, "worker-1", {
+        type: "open_work_visa",
+      });
+      await approve(store, first.id, {
+        type: "open_work_visa",
+        visaExpiresOn: EXPIRED_ON,
+      });
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+      const data = await loader(loaderArgs(cookie));
+
+      expect(data.status).toBe("verified");
+      expect(data.workRights.status).toBe("expired");
+      const html = renderPage(Page, { ...data, lang: lang as Lang });
+
+      // 徽章仍是「已通过」；帮助文案换成重新提交说明（先断言新文案存在，
+      // 「不再说可以接单」的否定断言才不是空过）。
+      expect(textsOf(html, "identity-status")).toEqual([badge]);
+      expect(textsOf(html, "identity-status-help")).toEqual([help]);
+      expect(html).not.toContain("You can grab jobs");
+      // 警示卡片同一句，链接指向提交表单的锚点（锚点先确认存在）。
+      expect(textsOf(html, "work-rights-blocked-help")).toEqual([help]);
+      expect(html).toContain('id="identity-submit"');
+      expect(html).toContain('href="#identity-submit"');
+    },
+  );
+
+  it("身份已通过、存量记录不带工作权利类型——提示缺少工作权利，出现警示卡片", async () => {
+    const { loader, Page, commitLogin, store } = await loadPage();
+    const first = await submit(store, VALID_UNTIL);
+    await approve(store, first.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const data = await loader(loaderArgs(cookie));
+
+    expect(data.status).toBe("verified");
+    expect(data.workRights.status).toBe("none");
+    const html = renderPage(Page, data);
+
+    const missing =
+      "Your identity is verified, but your work rights are missing. You can't grab jobs right now. Submit them to keep grabbing.";
+    expect(textsOf(html, "identity-status-help")).toEqual([missing]);
+    expect(textsOf(html, "work-rights-blocked-help")).toEqual([missing]);
+  });
+
+  it("身份已通过、工作权利已通过（公民）——文案不变，没有警示卡片", async () => {
+    const { loader, Page, commitLogin, store } = await loadPage();
+    const first = await submit(store, VALID_UNTIL, "worker-1", { type: "citizen" });
+    await approve(store, first.id, { type: "citizen" });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const data = await loader(loaderArgs(cookie));
+
+    expect(data.status).toBe("verified");
+    expect(data.workRights.status).toBe("verified");
+    const html = renderPage(Page, data);
+
+    expect(textsOf(html, "identity-status-help")).toEqual([
+      "Your identity is verified. You can grab jobs.",
+    ]);
+    expect(textsOf(html, "work-rights-blocked-help")).toEqual([]);
+    expect(html).not.toContain('href="#identity-submit"');
+  });
+
+  it("已通过且新提交待审核、工作权利未提交——不叠加工作权利警示", async () => {
+    const { loader, Page, commitLogin, store } = await loadPage();
+    const first = await submit(store, VALID_UNTIL);
+    await approve(store, first.id);
+    await submit(store, VALID_UNTIL);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const data = await loader(loaderArgs(cookie));
+
+    expect(data.status).toBe("verified");
+    expect(data.pendingResubmission).toBe(true);
+    expect(data.workRights.status).toBe("none");
+    const html = renderPage(Page, data);
+
+    expect(textsOf(html, "identity-status-help")).toEqual([
+      "Your current verification stays valid while your new submission is reviewed.",
+    ]);
+    expect(textsOf(html, "work-rights-blocked-help")).toEqual([]);
+  });
 });
 
 /** action 的 args：multipart POST 到本页，Origin 默认同站。 */

@@ -28,6 +28,14 @@ export default {
     "Your submission was rejected. Fix the issue below and submit again.",
   "identity.status.expiredHelp":
     "Your ID has expired. Submit a valid ID to keep grabbing jobs.",
+  // 身份已通过但工作权利过期 / 缺失（#2842，ADR 0023）：不再说可以接单。
+  "identity.status.verifiedWorkRightsExpiredHelp":
+    "Your identity is verified, but your work rights have expired. You can't grab jobs right now. Submit again to keep grabbing.",
+  "identity.status.verifiedWorkRightsMissingHelp":
+    "Your identity is verified, but your work rights are missing. You can't grab jobs right now. Submit them to keep grabbing.",
+  // 「我的」页身份核验入口旁的状态文字（#2842）。
+  "identity.status.workRightsExpired": "Work rights expired, submit again",
+  "identity.status.workRightsMissing": "Work rights missing, submit now",
   "identity.status.rejectReason": "Reason",
   "identity.latest.title": "Latest submission",
   "identity.latest.documentType": "Document type",
