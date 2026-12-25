@@ -1086,15 +1086,15 @@ describe("jobRefunded 通知（#2885）：Requester 一侧的双语文案", () =
 
   it("en：完整文案带 Job 标题，标题取不到时回落 Job 编号", async () => {
     expect(await textsOf("en")).toEqual([
-      'Refund for job "Garden tidy-up" has been returned to your original payment method.',
-      'Refund for job "job-gone" has been returned to your original payment method.',
+      'Refund for job "Garden tidy-up" has been issued to your original payment method and usually arrives within a few minutes to a few business days.',
+      'Refund for job "job-gone" has been issued to your original payment method and usually arrives within a few minutes to a few business days.',
     ]);
   });
 
   it("zh-CN：完整文案带 Job 标题（Job 照译名表写「工单」）", async () => {
     expect(await textsOf("zh-CN")).toEqual([
-      "工单「Garden tidy-up」的退款已原路退回。",
-      "工单「job-gone」的退款已原路退回。",
+      "工单「Garden tidy-up」的退款已原路退回，通常几分钟到几个工作日到账。",
+      "工单「job-gone」的退款已原路退回，通常几分钟到几个工作日到账。",
     ]);
   });
 });

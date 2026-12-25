@@ -23,7 +23,7 @@ const en = {
   // Job 详情页看（#27 红线）。发出事件的退款派发规则由 #2826 的下一片
   // 接上，本票只做文案与跳转。
   "notifications.event.jobRefunded":
-    'Refund for job "{title}" has been returned to your original payment method.',
+    'Refund for job "{title}" has been issued to your original payment method and usually arrives within a few minutes to a few business days.',
   // 离线扣卡需要验证（#1449，#1339 的决定）：单没发出去，管理员到付款
   // 方式页（页面标题 "Payment method"）重新绑卡后由 Member 重新发布。
   "notifications.event.paymentVerificationRequired":
