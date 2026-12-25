@@ -20107,24 +20107,38 @@ test.describe.serial("主链路", () => {
     const grabButton = page.getByRole("button", { name: "Grab this job" });
     const alert = page.getByRole("alert");
     // #2815 X9：三次都是放弃（没有 No-show），文案按原因写 abandonment
-    // 并写明恢复接单的 NZ 时刻（formatDateTime 的「日期, 时间 am/pm」
-    // 形态；与 formatDateTime 输出的逐字相等由渲染测试锁定，这里不重算
-    // 放弃时刻、只按形态匹配，避免分秒竞态）。
-    await expect(alert).toContainText(
-      "You've abandoned jobs too many times recently, so you can't grab new jobs until",
-    );
-    await expect(alert).toHaveText(
-      /until \d{1,2} [A-Za-z]{3} \d{4}, \d{1,2}:\d{2} (am|pm)\./,
-    );
+    // 并写明恢复接单的 NZ 时刻：恢复时刻从库里已落的放弃时刻算出（读
+    // getReliability 的 suspendedUntil，不重算墙钟、没有分秒竞态），
+    // 与页面文案按 formatDateTime 逐字比对；旧的通用文案不再出现。
+    const reliability = await marketplace().getReliability("worker-2");
+    expect(reliability.suspensionCause).toBe("abandonment");
+    const suspendedText = `You've abandoned jobs too many times recently, so you can't grab new jobs until ${formatDateTime(reliability.suspendedUntil!, "en")}.`;
+    const oldSuspendedText =
+      "You've abandoned jobs too many times recently, so you can't grab jobs for a while.";
+    await expect(alert).toHaveText(suspendedText);
+    await expect(page.getByText(oldSuspendedText)).toHaveCount(0);
     await expect(grabButton).toBeDisabled();
     await expect(
       page.getByRole("button", { name: "Already grabbed" }),
     ).toHaveCount(0);
     // 拦下不等于被抢走：刷新后这张单仍 open（提示与禁用态原样）。
     await page.reload();
-    await expect(alert).toContainText(
-      "You've abandoned jobs too many times recently, so you can't grab new jobs until",
+    await expect(alert).toHaveText(suspendedText);
+    await expect(grabButton).toBeDisabled();
+    // #2815 X9：action 被拒的路径——绕过禁用按钮直接提交 Grab，action
+    // 回 409 后页面重新渲染，仍只有一条带原因与恢复时刻的提示。
+    const rejected = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname === `/worker/jobs/${blocked.id}`,
     );
+    await submitNativeForm(page, `/worker/jobs/${blocked.id}`, {
+      expectedPrice: "12000",
+    });
+    expect((await rejected).status()).toBe(409);
+    await expect(alert).toHaveCount(1);
+    await expect(alert).toHaveText(suspendedText);
+    await expect(page.getByText(oldSuspendedText)).toHaveCount(0);
     await expect(grabButton).toBeDisabled();
 
     // #746 票面 Browser check：同时缺 Credential 又在暂停期——worker-2
