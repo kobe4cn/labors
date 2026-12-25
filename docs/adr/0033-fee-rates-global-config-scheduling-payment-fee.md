@@ -31,5 +31,5 @@
 - `fee_rate_schedules` 不进 `truncateAll`，是迁移写入初始行的配置表；测试追加排期要用远期时刻、按 id 断言。
 - 发单、Top-up、退款路径接入 Payment Fee 在 #2878 及其后续票做；本票只有存储与解析，任何调用方行为不变。
 - 账本新增 `PAYMENT_FEE` 科目随接入票引入；GST 口径（手续费是否计税）与 #2534 的 Coupon GST 待定项一起上线前确认。
-- Coupon 不抵 Payment Fee（ADR 0032 第 1 条口径的延伸：券只抵 Service Fee）。
+- Coupon 是否抵 Payment Fee 待接入票（#2879 起）由人确认。
 - 费率上限（3000 bps / 1000 分）目前与 Category 单独费率的上限各存一份（core/fee-rates.ts 与 app/operator/category-form.ts），#2877 做配置页时合并成一处。
