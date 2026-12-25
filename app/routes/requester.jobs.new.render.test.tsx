@@ -280,7 +280,7 @@ describe("/requester/jobs/new 渲染：Category 选择器与合计卡（#305）"
       values: { categoryId: "plumbing", price: "150" },
     });
 
-    // 预置费率 5% + $0.30：15000 → 750 + 30 = 780（#8 的决定）。
+    // 夹具费率 5% + $0.30（显式传入，与现行默认费率无关）：15000 → 750 + 30 = 780（#8 的决定）。
     expect(html).toContain("NZ$7.80");
     expect(html).toContain("NZ$157.80");
   });
