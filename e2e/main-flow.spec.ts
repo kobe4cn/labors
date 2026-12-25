@@ -18333,7 +18333,9 @@ test.describe.serial("主链路", () => {
   // 下底栏标签单行、不截断；切回英文是「Organization」。
   test("中文内容按文字识别为 zh-CN，中文界面不显示机器翻译；Requester 导航中文为「企业」（#2806）", async () => {
     const requester = requesterPage!;
-    const worker = workerPage!;
+    // 用 worker-2：worker-1 的资料在 #384 里已改成只剩第一个 Category，
+    // general-repair 的单对它不可见（详情页 404）；同 #807 用例。
+    const worker = worker2Page!;
     const title = "E2E 修理厨房水龙头";
     const text = "厨房水槽下面的水龙头一直滴水，需要更换垫圈。";
     const lang = detectContentLang(`${title}\n${text}`, "en");
@@ -18413,7 +18415,7 @@ test.describe.serial("主链路", () => {
       // 单跑（--grep 过滤）时 Worker 页还没打开过，落在 /login 才补登录。
       await worker.goto("/worker/jobs");
       if (worker.url().includes("/login")) {
-        await login(worker, WORKER_PHONE, "/worker/jobs");
+        await login(worker, WORKER2_PHONE, "/worker/jobs");
       }
       await switchLang(worker, "zh-CN", `/worker/jobs/${job.id}`);
       await expect(worker.getByText(text)).toBeVisible();
