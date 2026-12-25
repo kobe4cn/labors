@@ -105,6 +105,7 @@ import {
 } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
+import { fillTemplate } from "../i18n/template";
 import { getServerContentTranslator } from "../translate/translator.server";
 import { MachineTranslatedMark, TranslatedText } from "../ui/translated-text";
 import { Alert } from "../ui/alert";
@@ -1764,15 +1765,15 @@ export default function WorkerAssignmentPage() {
     .join(checkInTooEarlyOpensAtText ?? checkInOpensAtText);
   const showCheckInHint = !canCheckIn || checkInTooEarlyOpensAtText !== null;
 
-  // 迟到提示（#2816 X10）：{time} 是 loader 下发的截止时刻串，替换写法
-  // 同 checkInOpensAtHint（t 不支持插值）。迟到时签到已开放（canCheckIn
-  // true），与未开放提示互斥，不会同时出现。
+  // 迟到提示（#2816 X10）：{time} 是 loader 下发的截止时刻串，用
+  // fillTemplate 插值（同 Requester 页 reopenEndTooLateText）。迟到时签到
+  // 已开放（canCheckIn true），与未开放提示互斥，不会同时出现。
   const lateCheckInHint =
     lateCheckInDeadlineText === null
       ? null
-      : t(lang, "worker.assignment.checkIn.lateHint")
-          .split("{time}")
-          .join(lateCheckInDeadlineText);
+      : fillTemplate(t(lang, "worker.assignment.checkIn.lateHint"), {
+          time: lateCheckInDeadlineText,
+        });
 
   // 字段错误文案：错误码是固定集合，字典 key 直接拼（同发布页的写法）。
   // tooFew 的文案带本类别最少张数（#2419）：{n} 在这里按 loader 下发的
