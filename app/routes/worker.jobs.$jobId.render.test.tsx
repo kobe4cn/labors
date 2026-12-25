@@ -893,6 +893,69 @@ describe("/worker/jobs/:jobId 渲染：不能 Grab 的原因事先评估（#746�
     expect(html).not.toContain('role="alert"');
     expect(html).not.toContain("open to higher-tier workers");
   });
+
+  // UAT4 X5：绕过禁用按钮直接 POST，服务端 409 openPhase 拒绝后重读
+  // loader 仍落回 waiting 的禁用态——倒计时上方显示同一条拒绝提示，
+  // 按钮保持禁用、无 form（不因显示提示把按钮放开）。
+  it("openPhase（waiting）+ action 409 openPhase（UAT4 X5）：倒计时上方恰一条拒绝提示，按钮仍禁用、无 form", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2027-01-10T08:50:00.000Z"));
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        grabBlocker: "openPhase",
+        opensAt: "2027-01-10T09:00:00.000Z",
+      },
+      "en",
+      { grabRejected: "openPhase" },
+    );
+
+    // alert 恰一条（倒计时不是 alert），文字是 Priority Window 的拒绝
+    // 文案；倒计时仍在。
+    expect(html.match(/role="alert"/g)).toHaveLength(1);
+    const alert = html.slice(
+      html.indexOf('role="alert"'),
+      html.indexOf("<button"),
+    );
+    expect(alert).toContain(
+      "This job is open to higher-tier workers first. Try again shortly.",
+    );
+    expect(html.match(/Opens in 10 min/g)).toHaveLength(1);
+    expect(html.match(/<button[^>]*disabled/g)).toHaveLength(1);
+    expect(html).not.toContain("<form");
+  });
+
+  // UAT4 X5：事先评估与 action 409 的原因不同——两条提示都显示；
+  // 原因相同（只有 409、没有新的原因）时不重复，仍只一条。
+  it("preEvaluated 与 action 409 原因不同（UAT4 X5）：suspended 与 openPhase 两条提示都显示，按钮仍禁用、无 form", () => {
+    const html = renderDetail(
+      { ...DETAIL, grabBlocker: "suspended" },
+      "en",
+      { grabRejected: "openPhase" },
+    );
+
+    expect(html.match(/role="alert"/g)).toHaveLength(2);
+    expect(html).toContain(
+      "This job is open to higher-tier workers first. Try again shortly.",
+    );
+    expect(html).toContain(
+      "You&#x27;ve abandoned jobs too many times recently, so you can&#x27;t grab jobs for a while.",
+    );
+    expect(html.match(/<button[^>]*disabled/g)).toHaveLength(1);
+    expect(html).not.toContain("<form");
+  });
+
+  it("preEvaluated 与 action 409 原因相同（UAT4 X5）：suspended 只显示一条，不重复", () => {
+    const html = renderDetail(
+      { ...DETAIL, grabBlocker: "suspended" },
+      "en",
+      { grabRejected: "suspended" },
+    );
+
+    expect(html.match(/role="alert"/g)).toHaveLength(1);
+    expect(html.match(/<button[^>]*disabled/g)).toHaveLength(1);
+    expect(html).not.toContain("<form");
+  });
 });
 
 /** 页面里指向 /worker/identity 的链接元素（连文案，#2519）：先
