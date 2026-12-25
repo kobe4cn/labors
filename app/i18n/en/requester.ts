@@ -427,6 +427,11 @@ export default {
     "The Time Window can only be extended to {time} — still not enough to re-release",
   "requester.jobDetail.noShow.extendEndLabel": "New Time Window end",
   "requester.jobDetail.noShow.extendInvalid": "The end time is invalid",
+  // 延长超上限（#2816 X11）：newEnd 晚于原结束时间 + 12 小时的 maxReopenEnd
+  // 时，字段错误写明最晚能延到几点。{time} 是上限时刻（服务端按阅读者
+  // 语言格式化），由调用方替换（t 不支持插值，写法同 extendHint 的 {time}）。
+  "requester.jobDetail.noShow.extendTooLate":
+    "The latest end time allowed is {time}",
   "requester.jobDetail.noShow.extendReopen": "Extend and re-release",
   // 误判申诉成立后的卡片（#2734）：卡片只显示标记（与状态签共用
   // requester.status.noShowOverturned）、裁定时间一行与时间线，没有

@@ -390,6 +390,10 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "最多只能延长到 {time}，仍不够重新放出",
   "requester.jobDetail.noShow.extendEndLabel": "新的结束时间",
   "requester.jobDetail.noShow.extendInvalid": "结束时间无效",
+  // 延长超上限（#2816 X11）：newEnd 晚于原结束时间 + 12 小时的 maxReopenEnd
+  // 时，字段错误写明最晚能延到几点。{time} 是上限时刻（服务端按阅读者
+  // 语言格式化），由调用方替换（t 不支持插值，写法同 extendHint 的 {time}）。
+  "requester.jobDetail.noShow.extendTooLate": "最晚只能延到 {time}",
   "requester.jobDetail.noShow.extendReopen": "延长并重新放出",
   // 误判申诉成立后的卡片（#2734）：卡片只显示标记（与状态签共用
   // requester.status.noShowOverturned）、裁定时间一行与时间线，没有

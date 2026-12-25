@@ -169,6 +169,10 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // 签到未开放时 Alert 的正文（#2425）：解释为什么现在不能拍照、签到。
   "worker.assignment.checkIn.notOpenReason":
     "签到在时间窗口开始前 1 小时开放，届时才能拍开工照片并签到。",
+  // 迟到提示（#2816 X10）：时间窗口开始后、No-show 截止前仍未签到。
+  // {time} 是 No-show 截止时刻（noShowDeadline，服务端按 NZ 时间格式化），
+  // 由调用方替换（t 不支持插值，写法同 checkIn.opensAt 的 {time}）。
+  "worker.assignment.checkIn.lateHint": "已迟到，请在 {time} 前签到",
   // No-show（#2550）：任务详情状态卡、时间线节点与截止后签到被拒的固定
   // 提示。{n} 由调用方用 RELIABILITY_CONFIG 的扣分替换（t 不支持插值），
   // 分数不写死在文案里。Check-in 按译名表译成「签到」，No-show 保留英文

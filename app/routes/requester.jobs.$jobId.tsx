@@ -137,6 +137,9 @@ import {
 import { requesterDisputeView } from "../requester/dispute-status";
 import { originalAmountsFor } from "../requester/original-amounts";
 import { parseRejectForm } from "../requester/reject-form";
+// 延长超上限的最晚时刻（#2816 X11）：maxReopenEnd 与 Core 校验同一来源，
+// 路由不另写「+ 12 小时」。
+import { maxReopenEnd } from "../core/no-show-reopen-extension";
 import {
   ceilToMinute,
   parseReopenEnd,
@@ -1703,8 +1706,22 @@ export async function action({ request, params }: Route.ActionArgs) {
       return redirect(`/requester/jobs/${params.jobId}`);
     } catch (error) {
       // 延长目标越界（早于当前结束时间、超原结束 + 12 小时上限，#2705
-      // 的 ReopenEndInvalidError）：400，Job 不动。
+      // 的 ReopenEndInvalidError）：400，Job 不动。超上限（Core tooLate，
+      // #2816 X11）是单独的错误码，带 maxReopenEnd 按阅读者语言格式化的
+      // 最晚时刻，字段错误就近写明；早于当前结束时间等其他非法情况仍是
+      // 原文案。上限由 action 读到的 Job 算——延长写入只在 Core 校验通过
+      // 后发生，走到这里 Job 的时间窗没动，两边一致。
       if (isReopenEndInvalidError(error)) {
+        if (error.reason === "tooLate") {
+          const lang = await getLang(request);
+          return data(
+            {
+              error: "reopenEndTooLate" as const,
+              maxEndText: formatDateTime(maxReopenEnd(job), lang),
+            },
+            { status: 400 },
+          );
+        }
         return data({ error: "reopenEnd" as const }, { status: 400 });
       }
       // Core 抛的都是普通 Error：门槛不足、已被自动取消、当前
@@ -2689,11 +2706,25 @@ export default function RequesterJobDetailPage() {
       : undefined;
   // 延长重新放出的 400（#2706）：表单里的 newEnd 非法（格式、控制字
   // 符、不存在的日期 / 夏令时跳过的时刻、越界）→ No-show 卡片的结束
-  // 时间输入框就近显示一条「结束时间无效」（Field 的 error）。
+  // 时间输入框就近显示一条「结束时间无效」（Field 的 error）。超上限
+  //（#2816 X11）是单独的 400：带服务端按阅读者语言格式化好的最晚时刻，
+  // 字段错误写明「最晚只能延到 <时间>」，不走「无效」那条。
   const reopenEndInvalid =
     actionData !== undefined &&
     "error" in actionData &&
     actionData.error === "reopenEnd";
+  const reopenEndTooLateMaxEndText =
+    actionData !== undefined &&
+    "error" in actionData &&
+    actionData.error === "reopenEndTooLate"
+      ? actionData.maxEndText
+      : undefined;
+  const reopenEndTooLateText =
+    reopenEndTooLateMaxEndText === undefined
+      ? undefined
+      : fillTemplate(t(lang, "requester.jobDetail.noShow.extendTooLate"), {
+          time: reopenEndTooLateMaxEndText,
+        });
   let conflictText: string | undefined = undefined;
   if (actionData !== undefined && "conflict" in actionData) {
     if (!("intent" in actionData)) {
@@ -3344,7 +3375,7 @@ export default function RequesterJobDetailPage() {
                                 lang,
                                 "requester.jobDetail.noShow.extendInvalid",
                               )
-                            : undefined
+                            : reopenEndTooLateText
                         }
                       >
                         {(control) => (

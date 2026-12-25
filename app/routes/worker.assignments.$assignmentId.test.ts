@@ -2190,6 +2190,64 @@ describe("/worker/assignments/:assignmentId 页面：签到未开放的置灰与
   });
 });
 
+// 迟到提示（#2816 X10）：grabbed 且下发 lateCheckInDeadlineText 时签到
+// 卡片顶部出 warning Alert（正文只有一句「已迟到，请在 … 前签到」，没有
+// title——与未开放提示的 title + 正文形状不同）；没下发时不出这条。
+describe("/worker/assignments/:assignmentId 页面：迟到提示（#2816 X10）", () => {
+  const OPENS_AT_TEXT = "12 Jan 2027, 8:00 am";
+  const EN_REASON =
+    "Check-in opens 1 hour before the time window starts. You can take the start photo and check in then.";
+  it("en：下发 lateCheckInDeadlineText 时签到卡片出「You're late — check in before …」warning Alert，按钮可用", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "grabbed",
+      lang: "en",
+      canCheckIn: true,
+      lateCheckInDeadlineText: "9:30 am",
+    });
+
+    // 迟到时签到已开放：按钮可用，只有这一条 Alert。
+    const buttons = buttonTagsByName(html, "Check in");
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0]).not.toMatch(/\bdisabled/);
+    expect(alertTexts(html)).toEqual([
+      { title: "", body: "You're late — check in before 9:30 am" },
+    ]);
+  });
+
+  it("zh-CN：下发时显示「已迟到，请在 … 前签到」", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "grabbed",
+      lang: "zh-CN",
+      canCheckIn: true,
+      // 串由 loader 按阅读者语言格式化好（zh-CN 的时间是 24 小时制），
+      // 组件只替换 {time}。
+      lateCheckInDeadlineText: "09:30",
+    });
+
+    expect(buttonTagsByName(html, "提交签到")).toHaveLength(1);
+    expect(alertTexts(html)).toEqual([
+      { title: "", body: "已迟到，请在 09:30 前签到" },
+    ]);
+  });
+
+  it("没下发（开始前）：签到卡只有未开放提示，没有迟到提示", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "grabbed",
+      lang: "en",
+      canCheckIn: false,
+      checkInOpensAtText: OPENS_AT_TEXT,
+    });
+
+    expect(buttonTagsByName(html, "Check in")).toHaveLength(1);
+    expect(alertTexts(html)).toEqual([
+      { title: `Check-in opens at ${OPENS_AT_TEXT}`, body: EN_REASON },
+    ]);
+  });
+});
+
 describe("/worker/assignments/:assignmentId loader：送货信息（#690）", () => {
   /** loader 下发的 dropoff 形状（宽串写起来短）。 */
   type DropoffData = {
@@ -3232,6 +3290,112 @@ describe("/worker/assignments/:assignmentId loader：签到开放判定（#1619�
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+// 迟到提示（#2816 X10）：grabbed 且时钟在 No-show 窗口内（开始 ≤ now <
+// 截止）时 loader 下发 lateCheckInDeadlineText，格式化同 checkInOpensAtText
+// （同一天只写时间、跨天带日期）；开始前、已签到、已判 No-show 都不下发。
+// 重新放出的单（reopenedAt 有值）按 noShowDeadline 的口径从 grabbedAt 起算
+//（+60 分钟路程 + 宽限）。时钟钉法同上面的签到开放判定组。种子单：
+// Time Window 2027-01-11T20:00–22:00Z，grabbedAt 09:00Z，默认宽限 30 分钟
+// → 截止 20:30Z（奥克兰 12 Jan 9:30 am，NZDT +13）。
+describe("/worker/assignments/:assignmentId loader：迟到提示（#2816 X10）", () => {
+  /** 钉 Date（页面 loader 用 new Date()，同 canCheckIn 的写法）跑 loader，
+   *  返回迟到相关的下发值。options.reopen 有值时把种子单改写成重新放出
+   *  的单（reopenedAt 写入、Time Window 挪到过去——重新放出只发生在窗口
+   *  已过之后，canCheckIn 的 checkInOpensAt 按 Time Window 推）；checkIn
+   *  先走真实命令推进（atCheckInOpen 里拨钟、跑完拨回）。 */
+  async function lateLoaderData(options: {
+    at?: Date;
+    reopen?: { reopenedAt: Date; timeWindow: { start: Date; end: Date } };
+    checkIn?: boolean;
+    markNoShow?: boolean;
+  } = {}) {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const { loader, commitLogin, marketplace } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const { job, assignment } = await seedGrabbedAssignment();
+      if (options.reopen !== undefined) {
+        await workerRouteState.repo!.updateJob({
+          ...job,
+          reopenedAt: options.reopen.reopenedAt,
+          timeWindow: options.reopen.timeWindow,
+        });
+      }
+      if (options.checkIn) {
+        await atCheckInOpen(workerRouteState.clock!, job, () =>
+          marketplace.checkIn("worker-1", assignment.id, {
+            beforePhotos: [withCapture(new Uint8Array([1]))],
+          }),
+        );
+      }
+      if (options.markNoShow) {
+        const withdrawn = await workerRouteState.repo!.transitionAssignment(
+          { ...assignment, status: "withdrawn", noShowAt: new Date("2027-01-11T20:30:00Z") },
+          preconditionOf("grabbed", assignment),
+        );
+        expect(withdrawn).toBeDefined();
+      }
+      const at = options.at ?? workerRouteState.clock!.now();
+      workerRouteState.clock!.set(at);
+      vi.setSystemTime(at);
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+      return (await loader(
+        assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+      )) as { canCheckIn: boolean; lateCheckInDeadlineText: string | null };
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
+  it("开始后宽限内：下发提示，时间是 Time Window 开始 + 宽限（20:30Z → 9:30 am），canCheckIn true", async () => {
+    const data = await lateLoaderData({ at: new Date("2027-01-11T20:10:00Z") });
+    expect(data.canCheckIn).toBe(true);
+    expect(data.lateCheckInDeadlineText).toBe("9:30 am");
+  });
+
+  it("恰在截止时刻：不下发（窗口是 [开始, 截止)，同 Core 口径）", async () => {
+    const data = await lateLoaderData({ at: new Date("2027-01-11T20:30:00Z") });
+    expect(data.lateCheckInDeadlineText).toBeNull();
+  });
+
+  it("开始前：不下发", async () => {
+    const data = await lateLoaderData();
+    expect(data.canCheckIn).toBe(false);
+    expect(data.lateCheckInDeadlineText).toBeNull();
+  });
+
+  it("重新放出的单：截止是 grabbedAt + 60 分钟路程 + 宽限（09:00Z + 90 分 = 10:30Z → 11:30 pm）", async () => {
+    const data = await lateLoaderData({
+      at: new Date("2027-01-10T09:10:00Z"),
+      reopen: {
+        reopenedAt: new Date("2027-01-10T08:00:00Z"),
+        timeWindow: {
+          start: new Date("2027-01-10T06:00:00Z"),
+          end: new Date("2027-01-10T12:00:00Z"),
+        },
+      },
+    });
+    expect(data.canCheckIn).toBe(true);
+    expect(data.lateCheckInDeadlineText).toBe("11:30 pm");
+  });
+
+  it("已签到（checkedIn）：不下发", async () => {
+    const data = await lateLoaderData({
+      at: new Date("2027-01-11T20:10:00Z"),
+      checkIn: true,
+    });
+    expect(data.lateCheckInDeadlineText).toBeNull();
+  });
+
+  it("已判 No-show（withdrawn、noShowAt 有值）：不下发", async () => {
+    const data = await lateLoaderData({
+      at: new Date("2027-01-11T20:10:00Z"),
+      markNoShow: true,
+    });
+    expect(data.lateCheckInDeadlineText).toBeNull();
   });
 });
 
@@ -5961,6 +6125,8 @@ function renderPage(
     timeline?: TimelineData;
     /** #1619 可签到时间文本（loader 下发的展示串）；缺省 "8:00 am"。 */
     checkInOpensAtText?: string;
+    /** #2816 迟到提示的截止时刻串；缺省 null（不渲染迟到提示）。 */
+    lateCheckInDeadlineText?: string | null;
     /** #1903 提交前定位核对的对比点：loader 只在 Worker 看得到完整地址
      *  且 Job 存了精确坐标时下发；缺省 null（旧用例不核对）。 */
     checkInTarget?: { lat: number; lng: number } | null;
@@ -6032,6 +6198,8 @@ function renderPage(
             // #1619 签到开放判定（缺省已开放，旧用例按钮可用、无提示）。
             canCheckIn: hydration.canCheckIn ?? true,
             checkInOpensAtText: hydration.checkInOpensAtText ?? "8:00 am",
+            // #2816 迟到提示（缺省 null，旧用例不渲染）。
+            lateCheckInDeadlineText: hydration.lateCheckInDeadlineText ?? null,
             // #2550 No-show 状态卡（缺省 null，旧用例不渲染）。
             noShowAtText: hydration.noShowAtText ?? null,
             noShowDeduction: hydration.noShowDeduction ?? null,
