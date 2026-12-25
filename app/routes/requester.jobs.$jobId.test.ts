@@ -6509,7 +6509,7 @@ describe("/requester/jobs/:jobId：No-show 后延长重新放出（#2706）", ()
     expect(await jobLedger(job.id)).toEqual(ledgerBefore);
   });
 
-  it("newEnd 超上限 1 分钟（本地 2027-01-12T23:01 = 10:01Z > maxEnd 10:00Z，Core tooLate）→ 400，单、Assignment、账本都不动", async () => {
+  it("newEnd 超上限 1 分钟（本地 2027-01-12T23:01 = 10:01Z > maxEnd 10:00Z，Core tooLate）→ 400 error=reopenEndTooLate 带 maxEndText（#2816 X11），单、Assignment、账本都不动", async () => {
     const { requesterJobDetail, job, grabbed, cookie } =
       await extendableNoShowJob();
     const ledgerBefore = await jobLedger(job.id);
@@ -6520,12 +6520,37 @@ describe("/requester/jobs/:jobId：No-show 后延长重新放出（#2706）", ()
         { intent: "reopen", newEnd: "2027-01-12T23:01" },
         { Cookie: cookie },
       ),
-    )) as { init: ResponseInit; data: { error?: string } };
+    )) as { init: ResponseInit; data: { error?: string; maxEndText?: string } };
     expect(rejected.init.status).toBe(400);
-    expect(rejected.data).toEqual({ error: "reopenEnd" });
+    // maxEnd（原结束 22:00Z + 12 小时 = 2027-01-12T10:00Z）按阅读者语言
+    //（默认 en cookie）格式化：奥克兰 12 Jan 23:00 NZDT +13。
+    expect(rejected.data).toEqual({
+      error: "reopenEndTooLate",
+      maxEndText: "12 Jan 2027, 11:00 pm",
+    });
 
     await expectJobUnchanged(job.id, grabbed.id);
     expect(await jobLedger(job.id)).toEqual(ledgerBefore);
+  });
+
+  it("newEnd 超上限（zh-CN 阅读者）：maxEndText 按中文格式化，仍是 400 reopenEndTooLate（#2816 X11）", async () => {
+    const { requesterJobDetail, job, grabbed, cookie } =
+      await extendableNoShowJob();
+    const zhCookie = await serializeLangCookie("zh-CN");
+
+    const rejected = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "reopen", newEnd: "2027-01-12T23:01" },
+        { Cookie: `${cookie}; ${zhCookie}` },
+      ),
+    )) as { init: ResponseInit; data: { error?: string; maxEndText?: string } };
+    expect(rejected.init.status).toBe(400);
+    expect(rejected.data).toEqual({
+      error: "reopenEndTooLate",
+      maxEndText: "2027年1月12日 23:00",
+    });
+    await expectJobUnchanged(job.id, grabbed.id);
   });
 
   it.each([

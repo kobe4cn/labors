@@ -35,6 +35,7 @@ import { noShowRule } from "../app/core/no-show-rule";
 import type { Assignment, GeoFix } from "../app/core/ports";
 import { PostgresIdentityVerificationStore } from "../app/db/postgres-identity-verification-store";
 import {
+  formatCheckInOpensAt,
   formatDateTime,
   formatDayKey,
   formatTimeWindow,
@@ -5650,6 +5651,189 @@ test.describe.serial("主链路", () => {
     } finally {
       await requesterContext.close();
       await workerContext.close();
+    }
+  });
+
+  // 迟到提示（#2816 X10，票面 Browser check）：Worker 已抢单、Time Window
+  // 开始已过 10 分钟仍未签到，Assignment 详情的 Check-in 卡片顶部出现
+  // 「You're late — check in before HH:MM」，HH:MM 是开始 + 宽限（默认 30
+  // 分钟）按 NZ 时间格式化；中文是「已迟到，请在 HH:MM 前签到」。对照：
+  // 同一 Worker 另一张尚未开始的单不出现提示。现建 Worker（号段
+  // +64210028160），自带登录，不弄脏共享账号；没有迟到种子数据，同 #2547
+  // 把 Time Window 挪到 10 分钟前。
+  test("迟到提示：开始后未签到时 Check-in 卡片显示「请在 开始 + 宽限 前签到」，开始前不显示，en / zh-CN（#2816）", async ({
+    browser,
+  }) => {
+    const lateWorker = await repo.createUser({
+      phone: "+642100028160",
+      role: "worker",
+    });
+    const lateJob = await publishE2eJob("requester-1", "E2E late check-in hint job");
+    const lateAssignment = await grab(lateWorker.id, lateJob.id);
+    const futureJob = await publishE2eJob("requester-1", "E2E late check-in hint future job");
+    const futureAssignment = await grab(lateWorker.id, futureJob.id);
+    const moved = await pool.query<{ time_window_start: Date }>(
+      "update jobs set time_window_start = date_trunc('minute', now()) - interval '10 minutes', time_window_end = now() + interval '3 hours' where id = $1 returning time_window_start",
+      [lateJob.id],
+    );
+    expect(moved.rowCount).toBe(1);
+    const deadline = new Date(
+      moved.rows[0]!.time_window_start.getTime() +
+        DEFAULT_NO_SHOW_GRACE_MINUTES * 60_000,
+    );
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    try {
+      // 1. 迟到的单：提示在 Check-in 卡片里、在 Check in 按钮之上，时刻是
+      //    开始 + 30 分钟（同一天只写时间）。签到仍开放（按钮可点）。
+      await login(page, "+642100028160", `/worker/assignments/${lateAssignment.id}`);
+      const checkInHeading = page.getByRole("heading", { name: "Check in", exact: true });
+      const checkInCard = page.locator("div", { has: checkInHeading }).last();
+      const lateHint = checkInCard.getByText(
+        `You're late — check in before ${formatCheckInOpensAt(deadline, new Date(), "en")}`,
+        { exact: true },
+      );
+      await expect(lateHint).toBeVisible();
+      await expect(lateHint).toHaveText(/ before \d{1,2}:\d{2} [ap]m$/);
+      await expect(
+        checkInCard.getByRole("button", { name: "Check in", exact: true }),
+      ).toBeEnabled();
+
+      // 2. 中文：「已迟到，请在 HH:MM 前签到」（24 小时制）。
+      await switchLang(page, "zh-CN", `/worker/assignments/${lateAssignment.id}`);
+      await expect(
+        page.getByText(
+          `已迟到，请在 ${formatCheckInOpensAt(deadline, new Date(), "zh-CN")} 前签到`,
+          { exact: true },
+        ),
+      ).toBeVisible();
+
+      // 3. 尚未开始的单：签到卡片在（显示开放时刻），没有迟到提示。
+      await switchLang(page, "en", `/worker/assignments/${futureAssignment.id}`);
+      await expect(page.getByText(/^Check-in opens at /)).toBeVisible();
+      await expect(page.getByText(/^You're late/)).toHaveCount(0);
+    } finally {
+      await context.close();
+    }
+  });
+
+  // 延长超上限（#2816 X11，票面 Browser check）：已判 No-show、剩余不足
+  // 门槛的单，Requester 在 No-show 卡片填晚于「原结束时间 + 12 小时」的
+  // 结束时间点「Extend and re-release」：400，字段下写明「The latest end
+  // time allowed is <时间>」/「最晚只能延到 <时间>」，单、Assignment、
+  // 账本都不动；填早于当前结束时间仍是原文案「The end time is invalid」。
+  // 输入框自带 max（= 上限）只作选择器提示；表单带 noValidate，照常点击
+  // 不被 Chromium 原生校验气泡拦下，请求发出后由服务端写明最晚时刻。
+  // 现建 Requester 与 Worker（号段 +64210002816x），同 #2707 判 No-show。
+  test("No-show 延长超上限：字段下写明最晚能延到几点，单子不动；早于当前结束时间仍是原文案，en / zh-CN（#2816）", async ({
+    browser,
+  }) => {
+    const requester = await repo.createUser({
+      phone: "+642100028161",
+      role: "requester",
+    });
+    const noShowWorker = await repo.createUser({
+      phone: "+642100028162",
+      role: "worker",
+    });
+    const job = await publishE2eJob(requester.id, "E2E no-show extend too late job");
+    const assignment = await grab(noShowWorker.id, job.id);
+    const moved = await pool.query(
+      "update jobs set time_window_start = now() - interval '2 hours', time_window_end = date_trunc('minute', now()) + interval '85 minutes' where id = $1",
+      [job.id],
+    );
+    expect(moved.rowCount).toBe(1);
+    await noShowRule({ repo: rawRepo, notifier: new FakeNotifier() })(new Date());
+    expect((await repo.getAssignment(assignment.id))?.status).toBe("withdrawn");
+    const before = await repo.getJob(job.id);
+    expect(before?.status).toBe("grabbed");
+    const maxEnd = new Date(before!.timeWindow.end.getTime() + 12 * 3_600_000);
+    const ledgerCount = async () =>
+      Number(
+        (await pool.query<{ n: string }>("select count(*) as n from ledger_entries"))
+          .rows[0]!.n,
+      );
+    const ledgerBefore = await ledgerCount();
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    /** 在 No-show 卡片照常填 newEnd 并点击提交，等 400 回来。 */
+    const submitNewEnd = async (value: Date, buttonName: string) => {
+      const input = page.locator('input[name="newEnd"]');
+      // 表单自带 noValidate（#2816 X11）：照常点击就会发出请求，不被原生气泡拦下。
+      expect(
+        await input.evaluate(
+          (element) => (element as HTMLInputElement).form!.noValidate,
+        ),
+      ).toBe(true);
+      await input.fill(toDateTimeLocalValue(value));
+      const response = page.waitForResponse(
+        (r) =>
+          r.request().method() === "POST" &&
+          new URL(r.url()).pathname.startsWith(`/requester/jobs/${job.id}`),
+      );
+      await page.getByRole("button", { name: buttonName, exact: true }).click();
+      expect((await response).status()).toBe(400);
+    };
+    try {
+      await login(page, "+642100028161", `/requester/jobs/${job.id}`);
+      const noShowHeading = page.getByRole("heading", {
+        name: "Worker marked as No-show",
+        exact: true,
+      });
+      await expect(noShowHeading).toHaveCount(1);
+      const noShowCard = page.locator("div", { has: noShowHeading }).last();
+      // 输入框的 max 就是上限（原生校验与服务端同一口径）。
+      await expect(noShowCard.getByLabel("New Time Window end")).toHaveAttribute(
+        "max",
+        toDateTimeLocalValue(maxEnd),
+      );
+
+      // 1. 超上限 1 小时：字段下写明最晚时刻，不是「无效」原文案。
+      await submitNewEnd(new Date(maxEnd.getTime() + 3_600_000), "Extend and re-release");
+      await expect(
+        noShowCard.getByText(
+          `The latest end time allowed is ${formatDateTime(maxEnd, "en")}`,
+          { exact: true },
+        ),
+      ).toBeVisible();
+      await expect(noShowCard.getByText("The end time is invalid")).toHaveCount(0);
+
+      // 2. 单子、Assignment、账本都不动；状态签仍是 No-show。
+      const after = await repo.getJob(job.id);
+      expect(after?.status).toBe("grabbed");
+      expect(after?.timeWindow.end).toEqual(before!.timeWindow.end);
+      expect(after?.reopenedAt).toBeUndefined();
+      expect((await repo.getAssignment(assignment.id))?.status).toBe("withdrawn");
+      expect(await ledgerCount()).toBe(ledgerBefore);
+      await expect(noShowHeading).toHaveCount(1);
+
+      // 3. 早于当前结束时间：仍是原文案。
+      await submitNewEnd(
+        new Date(before!.timeWindow.end.getTime() - 3_600_000),
+        "Extend and re-release",
+      );
+      await expect(
+        noShowCard.getByText("The end time is invalid", { exact: true }),
+      ).toBeVisible();
+      await expect(noShowCard.getByText(/^The latest end time allowed/)).toHaveCount(0);
+
+      // 4. 中文：「最晚只能延到 <时间>」。
+      await switchLang(page, "zh-CN", `/requester/jobs/${job.id}`);
+      await submitNewEnd(new Date(maxEnd.getTime() + 3_600_000), "延长并重新放出");
+      await expect(
+        page.getByText(`最晚只能延到 ${formatDateTime(maxEnd, "zh-CN")}`, {
+          exact: true,
+        }),
+      ).toBeVisible();
+      expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+      await switchLang(page, "en", `/requester/jobs/${job.id}`);
+    } finally {
+      await context.close();
     }
   });
 
