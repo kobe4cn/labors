@@ -25605,6 +25605,24 @@ test.describe.serial("主链路", () => {
       const visaNumberInput = row.getByLabel("Visa number");
       const approve = row.getByRole("button", { name: "Approve" });
       await expect(type).toHaveValue("open_work_visa");
+
+      // #2833：签证号输入框的说明（aria-describedby 指向的 help 段）写明
+      // 格式，中英文各看一次；切回英文后继续走下面的审核。
+      await expect(visaNumberInput).toHaveAccessibleDescription(
+        /1–32 letters or digits, no spaces or hyphens/,
+      );
+      await switchLang(operatorPage, "zh-CN", "/operator/identity");
+      const zhRow = operatorPage
+        .locator("main")
+        .locator("div")
+        .filter({ has: operatorPage.getByRole("button", { name: "通过" }) })
+        .filter({ hasText: worker.id })
+        .last();
+      await expect(zhRow.getByLabel("签证号码")).toHaveAccessibleDescription(
+        /1–32 位字母或数字，不含空格和连字符/,
+      );
+      await switchLang(operatorPage, "en", "/operator/identity");
+      await expect(type).toHaveValue("open_work_visa");
       await row.getByLabel("Legal name on ID").fill("Aroha Visa E2E");
       await row.getByLabel("ID number").fill("LA2754E2E");
       await visaNumberInput.fill(visaNumber);
