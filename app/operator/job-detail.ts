@@ -3,7 +3,7 @@
 // #1031：姓名只对 Operator 和本人可见）是隐私数据：只进本模块的返回值
 // （Operator 详情 loader 用），不放进任何共享 loader 或命令，也不做
 // 模块级缓存（Web 多实例约定）。
-import type { Disputes } from "../core/dispute";
+import type { DisputeRecord, Disputes } from "../core/dispute";
 import type {
   Assignment,
   AssignmentStatus,
@@ -14,6 +14,12 @@ import type {
 } from "../core/ports";
 import type { Cents } from "../core/money";
 import { tierForWorker } from "../core/tier";
+import {
+  jobEventTimeline,
+  type AssignmentLocationViews,
+  type OperatorJobEvent,
+} from "./job-event-timeline";
+import { locationCheckView, mapPointOf } from "./dispute-evidence";
 
 /** loadOperatorJobDetail 需要的仓库方法（含 tierForWorker 的三个）。 */
 export type OperatorJobDetailRepo = Pick<
@@ -112,12 +118,32 @@ export interface OperatorJobDetail {
   /** 本 Job 带 noShowAt 的 Assignment 里判定时刻最新的一条；没有
    * No-show 单没有该键，页面整块不渲染（#2735）。 */
   noShow?: OperatorJobNoShow;
+  /** 事件记录（#2821）：全部 Assignment 的事件与重新放出，按时间正序。
+   * 只带 workerId 与距离档定位视图（ADR 0017），名字由路由 loader 批量取。 */
+  events: OperatorJobEvent[];
+}
+
+/**
+ * 误判成立的裁定时刻（fail-closed，#2729 口径）：kind 不是 noShow（拒收
+ * 申诉等）、维持裁定或未裁定都不算撤销。No-show 区块（#2735）与事件记录
+ * （#2821）共用同一口径。
+ */
+function noShowOverturnedAtOf(
+  record: DisputeRecord | undefined,
+): Date | undefined {
+  return record?.kind === "noShow" &&
+    record.noShowVerdict === "noShowOverturned" &&
+    record.resolvedAt !== undefined
+    ? record.resolvedAt
+    : undefined;
 }
 
 /**
  * 拼运营详情。Job 不存在返回 undefined（路由据此 404）。只读查询，互相
  * 独立的三路并行读；Worker 一路要再查用户与 Tier，串在后面。disputes
- * 用于 No-show 申诉裁定（#2735）：整次 load 至多一次 get。
+ * 用于 No-show 申诉裁定（#2735）：每条带 noShowAt 的 Assignment 一次
+ * get（#2821 的事件记录要列出每条的撤销），条数受重新放出次数限制，
+ * 与全表数据量无关（#1101）。
  */
 export async function loadOperatorJobDetail(
   repo: OperatorJobDetailRepo,
@@ -141,29 +167,36 @@ export async function loadOperatorJobDetail(
   ]);
   const assignment = currentAssignment(jobId, assignments);
   // No-show（#2735）：重新放出的 Job 可能有多条带 noShowAt 的
-  // Assignment，只取判定时刻最新的一条——查库次数不随条数增长（#1101），
-  // 区块也只显示一次。没有 No-show 单不调 disputes.get。
-  const latestNoShow = assignments
+  // Assignment，区块只取判定时刻最新的一条；事件记录（#2821）要每条的
+  // 撤销裁定，所以其余的也各查一次（撤销按单记）。没有 No-show 单不调
+  // disputes.get。
+  const noShowAssignments = assignments
     .filter(
       (a): a is Assignment & { noShowAt: Date } =>
         a.jobId === jobId && a.noShowAt !== undefined,
     )
-    .sort((a, b) => a.noShowAt.getTime() - b.noShowAt.getTime())
-    .at(-1);
-  const [workerUser, noShowRecord] = await Promise.all([
+    .sort((a, b) => a.noShowAt.getTime() - b.noShowAt.getTime());
+  const latestNoShow = noShowAssignments.at(-1);
+  const [workerUser, noShowRecord, ...earlierNoShowRecords] = await Promise.all([
     assignment === undefined
       ? undefined
       : repo.getUser(assignment.workerId),
     latestNoShow === undefined ? undefined : disputes.get(latestNoShow.id),
+    ...noShowAssignments.slice(0, -1).map((a) => disputes.get(a.id)),
   ]);
-  // 误判成立只认 kind = noShow 的记录（fail-closed，#2729 口径）：拒收
-  // 申诉（kind 缺省）等别的 Dispute 不算撤销；维持裁定或未裁定同样不认。
-  const noShowOverturnedAt =
-    noShowRecord?.kind === "noShow" &&
-    noShowRecord.noShowVerdict === "noShowOverturned" &&
-    noShowRecord.resolvedAt !== undefined
-      ? noShowRecord.resolvedAt
-      : undefined;
+  const noShowOverturnedAt = noShowOverturnedAtOf(noShowRecord);
+  // 事件记录（#2821）：按 Assignment 归并撤销时刻。误判成立只认
+  // noShowOverturnedAtOf 的口径（fail-closed，#2729）。
+  const overturnedAtById = new Map<string, Date>();
+  for (const record of [noShowRecord, ...earlierNoShowRecords]) {
+    if (record === undefined) {
+      continue;
+    }
+    const at = noShowOverturnedAtOf(record);
+    if (at !== undefined) {
+      overturnedAtById.set(record.assignmentId, at);
+    }
+  }
   const noShow: OperatorJobNoShow | undefined =
     latestNoShow === undefined
       ? undefined
@@ -185,6 +218,36 @@ export async function loadOperatorJobDetail(
           tier: (await tierForWorker(repo, assignment.workerId, now)).tier,
           assignmentStatus: assignment.status,
         };
+  // 事件记录（#2821）：定位核对视图在这里算（async、可能懒加载 suburb
+  // 数据）；原始坐标只在本函数内流转，返回值里只有距离档（ADR 0017）。
+  const jobAssignments = assignments.filter((a) => a.jobId === jobId);
+  const locationViews = new Map<string, AssignmentLocationViews>();
+  for (const a of jobAssignments) {
+    const views: AssignmentLocationViews = {};
+    if (a.checkedInAt !== undefined) {
+      views.checkIn = await locationCheckView(
+        job,
+        "checkIn",
+        mapPointOf(a.checkInLocation),
+      );
+    }
+    if (a.evidence !== undefined) {
+      views.evidence = await locationCheckView(
+        job,
+        "evidence",
+        mapPointOf(a.evidence.location),
+      );
+    }
+    if (views.checkIn !== undefined || views.evidence !== undefined) {
+      locationViews.set(a.id, views);
+    }
+  }
+  const events = jobEventTimeline(
+    job,
+    jobAssignments,
+    overturnedAtById,
+    locationViews,
+  );
   const address = joinedAddress({
     street: job.addressStreet,
     suburb: job.addressSuburb,
@@ -215,5 +278,6 @@ export async function loadOperatorJobDetail(
     },
     ...(worker === undefined ? {} : { worker }),
     ...(noShow === undefined ? {} : { noShow }),
+    events,
   };
 }

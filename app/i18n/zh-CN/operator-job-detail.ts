@@ -35,6 +35,34 @@ const zhCN: Record<keyof typeof enOperatorJobDetail, string> = {
   "operator.jobDetail.field.organization": "Organization",
   "operator.jobDetail.field.tier": "Tier",
   "operator.jobDetail.field.assignmentStatus": "接单状态",
+  // 事件记录区块（#2821，UAT R4 G2-b）：这张工单全部 Assignment 的事件
+  // 按时间正序。行里不带坐标——详情列只显示取整后的距离档（ADR 0017）。
+  "operator.jobDetail.section.events": "事件记录",
+  "operator.jobDetail.events.col.event": "事件",
+  "operator.jobDetail.events.col.time": "时间",
+  "operator.jobDetail.events.col.person": "相关人",
+  "operator.jobDetail.events.col.detail": "详情",
+  "operator.jobDetail.events.empty": "暂无事件。",
+  "operator.jobDetail.events.event.grab": "抢单",
+  "operator.jobDetail.events.event.checkIn": "到场签到",
+  "operator.jobDetail.events.event.evidence": "提交完工凭证",
+  "operator.jobDetail.events.event.abandon": "放弃",
+  "operator.jobDetail.events.event.noShow": "已判定 No-show",
+  "operator.jobDetail.events.event.noShowOverturned":
+    "No-show 已撤销（申诉成立）",
+  "operator.jobDetail.events.event.reopened": "重新放出",
+  "operator.jobDetail.events.autoGrab": "自动抢单",
+  // 放弃分档（app/core/reliability.ts abandonmentSeverity）。
+  "operator.jobDetail.events.abandon.light": "开工前 ≥24 小时",
+  "operator.jobDetail.events.abandon.heavy": "开工前 24 小时内",
+  "operator.jobDetail.events.abandon.afterStart": "开工后",
+  // 定位档（LocationCheckView）：{m} / {km} 由代码 split/join 填入——
+  // t() 没有插值。文案与 Dispute 证据页一致
+  //（operator.disputeEvidence.location.*）。
+  "operator.jobDetail.events.loc.exact": "距地址约 {m} 米",
+  "operator.jobDetail.events.loc.mismatch": "偏离 {km} 公里，超出范围",
+  "operator.jobDetail.events.loc.estimate": "距地址约 {km} 公里（按城区估算）",
+  "operator.jobDetail.events.loc.none": "未提供定位",
 };
 
 export default zhCN;

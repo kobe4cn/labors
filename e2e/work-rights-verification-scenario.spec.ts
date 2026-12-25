@@ -32,7 +32,7 @@ import { nzLocalToUtc } from "../app/i18n/nz-time";
 
 import { pool, rawRepo, repo } from "./support/db";
 import { PLACEHOLDER_PHOTO, publishE2eJobInWindow } from "./support/flow";
-import { login } from "./support/login";
+import { loginSoon } from "./support/login";
 
 /** 本文件专用账号：Worker 与 general Operator。 */
 const WORKER_ID = "worker-2760";
@@ -68,27 +68,6 @@ const blockedDay = dayKeyShift(visaExpiry, 2);
 const BLOCKED_JOB_TITLE = "E2E work rights blocked job";
 
 type StorageState = Awaited<ReturnType<BrowserContext["storageState"]>>;
-
-/**
- * login 的一层兜底（写法照 identity-verification-scenario.spec.ts）：发码
- * 有 60 秒限频（RESEND_INTERVAL_MS），用例重试会撞 too_soon，等出窗口重试
- * 一次即可；其余错误原样抛。
- */
-async function loginSoon(
-  page: Page,
-  phone: string,
-  redirectTo: string,
-): Promise<void> {
-  try {
-    await login(page, phone, redirectTo);
-  } catch (error) {
-    if (!String(error).includes("too_soon")) {
-      throw error;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 61_000));
-    await login(page, phone, redirectTo);
-  }
-}
 
 /** 每个账号整场只登录一次：登录后存 storageState 给后续 context 用。 */
 async function loginAndSaveState(
