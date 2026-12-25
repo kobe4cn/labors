@@ -27,6 +27,7 @@ const zhCN: Record<keyof typeof enOperatorBonusCandidates, string> = {
   "operator.bonusCandidates.column.jobPriceTotal": "工单价格合计",
   "operator.bonusCandidates.column.serviceFeeTotal":
     "平台服务费合计（奖金池参考）",
+  "operator.bonusCandidates.column.actions": "操作",
   "operator.bonusCandidates.empty": "{month} 没有符合条件的工人。",
   "operator.bonusCandidates.grant": "发放 Bonus",
   "operator.bonusCandidates.reason": "{month} 月度履约奖励",

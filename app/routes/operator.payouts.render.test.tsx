@@ -22,6 +22,7 @@ type LoaderData = Awaited<ReturnType<typeof loader>>;
 const EMPTY_DATA: LoaderData = {
   lang: "en",
   bonusNonce: "01234567-89ab-cdef-0123-456789abcdef",
+  bonusPrefill: { workerId: "", reason: "" },
   total: 0,
   recoveredTotal: 0,
   payoutTotal: 0,
@@ -367,6 +368,42 @@ describe("打款页：历史表格", () => {
     const reason = html.match(/<textarea[^>]*name="reason"[^>]*>/g) ?? [];
     expect(reason).toHaveLength(1);
     expect(reason[0]).toMatch(/\srequired(=""|\s|\/|>)/);
+  });
+
+  it("发放表单带唯一的 #grant-bonus 锚点；预填进 Worker id 与原因、金额保持为空（#2872）", () => {
+    const html = renderPayouts({
+      ...EMPTY_DATA,
+      bonusPrefill: {
+        workerId: "worker-1",
+        reason: "2026-12 monthly performance bonus",
+      },
+    });
+
+    // 名单页链接的 hash 直达这个锚点：存在且唯一。
+    expect(html.match(/id="grant-bonus"/g) ?? []).toHaveLength(1);
+    const workerId = html.match(/<input[^>]*name="workerId"[^>]*>/g) ?? [];
+    expect(workerId).toHaveLength(1);
+    expect(workerId[0]).toContain('value="worker-1"');
+    // defaultValue 渲染成 textarea 的内容（React SSR）。
+    const reason =
+      html.match(/<textarea[^>]*name="reason"[^>]*>([^<]*)<\/textarea>/) ?? [];
+    expect(reason[1]).toBe("2026-12 monthly performance bonus");
+    // 金额不预填（ADR 0004 边界 2）：输入框不带 value 属性。
+    const amount = html.match(/<input[^>]*name="amount"[^>]*>/g) ?? [];
+    expect(amount).toHaveLength(1);
+    expect(amount[0]).not.toContain("value=");
+  });
+
+  it("预填为空串时输入框保持空白（不合法参数 loader 清洗后下发空串）（#2872）", () => {
+    const html = renderPayouts(EMPTY_DATA);
+
+    const workerId = html.match(/<input[^>]*name="workerId"[^>]*>/g) ?? [];
+    expect(workerId).toHaveLength(1);
+    // React SSR 把 defaultValue="" 渲染成 value=""。
+    expect(workerId[0]).toContain('value=""');
+    const reason =
+      html.match(/<textarea[^>]*name="reason"[^>]*>([^<]*)<\/textarea>/) ?? [];
+    expect(reason[1]).toBe("");
   });
 
   it("无记录时显示空状态「还没有打款记录」的英文文案", () => {
