@@ -24,6 +24,10 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.status.open": "等待接单",
   "requester.status.grabbed": "已有工人接单",
   "requester.status.withdrawn": "工人已退出",
+  // 以 Organization 名义发布、平台还在离线扣款的中间态（#2809，同 en）：
+  // 不是「待付款」——那种单要本人去付款页付款，这种单是平台向
+  // Organization 绑定的付款方式扣款（ADR 0010），等 webhook。
+  "requester.status.processingPayment": "付款处理中",
   // 已判 No-show 的 grabbed 单的详情页状态签（#2660）：No-show 照
   // GLOSSARY 保留英文（同 requester.jobDetail.noShow.title），括注
   // 「未到场」。
@@ -242,6 +246,11 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.confirmingPayment.title": "正在确认付款",
   "requester.jobDetail.confirmingPayment.body":
     "正在等待支付结果确认，通常只需几秒，页面会自动更新，无需手动刷新。",
+  // Organization 名义扣款的中间态提示（#2809，同 en）：等 webhook 推进
+  // 期间显示，页面自动重新取数。
+  "requester.jobDetail.orgCharging.title": "正在扣款",
+  "requester.jobDetail.orgCharging.body":
+    "正在向 Organization 的付款方式扣款，稍后自动更新。",
   // 工单详情的验收区（#239）：只在待验收（evidenceSubmitted）时出现。
   "requester.jobDetail.acceptance.title": "对比照片并验收",
   // 已验收后的只读完工凭证块（#2437）：规范译名 terms.ts「Completion

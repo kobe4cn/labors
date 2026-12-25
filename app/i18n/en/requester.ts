@@ -27,6 +27,10 @@ export default {
   "requester.status.open": "Waiting for a worker",
   "requester.status.grabbed": "Worker assigned",
   "requester.status.withdrawn": "Worker withdrew",
+  // 以 Organization 名义发布、平台还在离线扣款的中间态（#2809）：不是
+  // 「Awaiting payment」——那种单要本人去付款页付款，Organization 名义的
+  // 单是平台向 Organization 绑定的付款方式扣款（ADR 0010），等 webhook。
+  "requester.status.processingPayment": "Processing payment",
   // 已判 No-show 的 grabbed 单的详情页状态签（#2660）：Worker 是被
   // 规则判定的，不是主动退出，不再用 withdrawn 的「Worker withdrew」。
   "requester.status.noShow": "No-show",
@@ -267,6 +271,12 @@ export default {
   "requester.jobDetail.confirmingPayment.title": "Confirming your payment",
   "requester.jobDetail.confirmingPayment.body":
     "We are waiting for the payment confirmation. This page updates automatically — it usually takes only a few seconds.",
+  // Organization 名义扣款的中间态提示（#2809）：等 webhook 推进期间显示，
+  // 页面自动重新取数。
+  "requester.jobDetail.orgCharging.title":
+    "Charging the Organization's payment method",
+  "requester.jobDetail.orgCharging.body":
+    "We are charging the Organization's payment method. This page updates automatically — no need to refresh.",
   // 工单详情的验收区（#239）：只在待验收（evidenceSubmitted）时出现。
   "requester.jobDetail.acceptance.title": "Review and accept",
   // 已验收后的只读完工凭证块（#2437）：规范译名 terms.ts「Completion
