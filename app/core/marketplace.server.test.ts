@@ -1802,12 +1802,30 @@ describe("退款派发规则的服务端组装（#863）", () => {
       },
     ]);
 
+    // #2886：规则退满后给 Requester 发 jobRefunded 站内通知，走的是
+    // getServerNotifier() 的站内单例（不是上面包短信的 SmsNotifier）：
+    // 两条分录同轮退满，恰好一条，收件人是 Requester 本人
+    const notifier = state.notifiers[0];
+    if (notifier === undefined) {
+      throw new Error("组装后应已创建 Notifier 单例");
+    }
+    expect(
+      notifier.items.map((item) => ({
+        userId: item.userId,
+        event: item.event,
+      })),
+    ).toEqual([
+      { userId: "requester-1", event: { kind: "jobRefunded", jobId: job.id } },
+    ]);
+
     // 再推进一轮：两条分录都已派发，不再对网关发起退款
     vi.setSystemTime(new Date("2026-12-10T09:00:00.001Z"));
     await marketplace.advanceToNow();
     expect(gateway.refunds).toHaveLength(2);
     expect(refundCalls).toHaveBeenCalledTimes(2);
     expect(await state.repo!.listGatewayRefunds()).toHaveLength(2);
+    // 下一轮 due 为空，通知不重发
+    expect(notifier.items).toHaveLength(1);
   });
 
   it("排在 jobExpiryRule 之后：Time Window 已开始的已付款 open Job，同一轮 advanceToNow 先 expired 并整单退款，两笔退款分录当轮就派发到网关", async () => {
