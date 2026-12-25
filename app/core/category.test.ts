@@ -4,6 +4,7 @@ import type { Category, FeeRates } from "./ports";
 import {
   DEFAULT_SERVICE_FEE_RATE,
   PRESET_CATEGORIES,
+  effectiveServiceFeeRateOf,
   serviceFeeFor,
   snapshotOf,
 } from "./category";
@@ -284,5 +285,114 @@ describe("snapshotOf", () => {
     }
     snapshot.paymentFeeRate.bps = 9_999;
     expect(rates.paymentFee.bps).toBe(300);
+  });
+
+  // Service Fee 快照按生效费率取（#2940，ADR 0033）：跟随全局的 Category
+  // 用全局生效值，不是 Category 自己的 serviceFeeRate。
+  it("跟随全局的 Category 快照 serviceFeeRate 取 rates.serviceFee（#2940）", () => {
+    const following: Category = {
+      ...category,
+      feeFollowsGlobal: true,
+      serviceFeeRate: { bps: 500, fixed: 30 },
+    };
+    const rates: FeeRates = {
+      serviceFee: { bps: 0, fixed: 0 },
+      paymentFee: { bps: 270, fixed: 30 },
+    };
+    expect(snapshotOf(following, rates).serviceFeeRate).toEqual({
+      bps: 0,
+      fixed: 0,
+    });
+    // 不传 rates 时按初始全局费率（500/0）写快照。
+    expect(snapshotOf(following).serviceFeeRate).toEqual({
+      bps: 500,
+      fixed: 0,
+    });
+  });
+
+  it("单独设置的 Category 快照 serviceFeeRate 保持自己的值（#2940）", () => {
+    const own: Category = {
+      ...category,
+      feeFollowsGlobal: false,
+      serviceFeeRate: { bps: 600, fixed: 50 },
+    };
+    const rates: FeeRates = {
+      serviceFee: { bps: 0, fixed: 0 },
+      paymentFee: { bps: 270, fixed: 30 },
+    };
+    expect(snapshotOf(own, rates).serviceFeeRate).toEqual({
+      bps: 600,
+      fixed: 50,
+    });
+  });
+
+  it("返回深拷贝：改快照的 serviceFeeRate 不影响传入的 rates（#2940）", () => {
+    const following: Category = { ...category, feeFollowsGlobal: true };
+    const rates: FeeRates = {
+      serviceFee: { bps: 500, fixed: 0 },
+      paymentFee: { bps: 270, fixed: 30 },
+    };
+    snapshotOf(following, rates).serviceFeeRate.bps = 9_999;
+    expect(rates.serviceFee.bps).toBe(500);
+  });
+});
+
+describe("effectiveServiceFeeRateOf", () => {
+  const base: Category = {
+    id: "test-following",
+    sortOrder: 99,
+    callOutFee: 8_000,
+    minPhotos: 2,
+    warrantyDays: 90,
+    serviceFeeRate: { bps: 500, fixed: 30 },
+    evidenceType: "before-after",
+    active: true,
+  };
+
+  it("跟随全局时取 rates.serviceFee，不动 Category 自己的 serviceFeeRate（#2940）", () => {
+    const rates: FeeRates = {
+      serviceFee: { bps: 0, fixed: 0 },
+      paymentFee: { bps: 270, fixed: 30 },
+    };
+    expect(effectiveServiceFeeRateOf({ ...base, feeFollowsGlobal: true }, rates)).toEqual({
+      bps: 0,
+      fixed: 0,
+    });
+  });
+
+  it("单独设置时保持自己的 serviceFeeRate，与全局无关（#2940）", () => {
+    const rates: FeeRates = {
+      serviceFee: { bps: 0, fixed: 0 },
+      paymentFee: { bps: 270, fixed: 30 },
+    };
+    expect(
+      effectiveServiceFeeRateOf(
+        { ...base, feeFollowsGlobal: false, serviceFeeRate: { bps: 600, fixed: 50 } },
+        rates,
+      ),
+    ).toEqual({ bps: 600, fixed: 50 });
+  });
+
+  it("没有跟随标记的按单独设置处理（#2940）", () => {
+    const rates: FeeRates = {
+      serviceFee: { bps: 0, fixed: 0 },
+      paymentFee: { bps: 270, fixed: 30 },
+    };
+    expect(effectiveServiceFeeRateOf(base, rates)).toEqual({ bps: 500, fixed: 30 });
+  });
+
+  it("600/50 对 120 元的 Job 算出 NZ$7.70（770 分，#2940）", () => {
+    expect(serviceFeeFor(12_000, { bps: 600, fixed: 50 })).toBe(770);
+  });
+
+  it("返回副本：改结果不影响传入的 rates 与 Category（#2940）", () => {
+    const rates: FeeRates = {
+      serviceFee: { bps: 500, fixed: 0 },
+      paymentFee: { bps: 270, fixed: 30 },
+    };
+    effectiveServiceFeeRateOf({ ...base, feeFollowsGlobal: true }, rates).bps = 9_999;
+    effectiveServiceFeeRateOf(base, rates).fixed = 9_999;
+    expect(rates.serviceFee.bps).toBe(500);
+    expect(base.serviceFeeRate.fixed).toBe(30);
   });
 });

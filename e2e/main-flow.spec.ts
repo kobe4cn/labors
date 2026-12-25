@@ -1289,16 +1289,16 @@ test.describe.serial("主链路", () => {
     await expect(category).toHaveValue("");
     await expect(options.nth(1)).toHaveText("Delivery / pickup");
 
-    // 选 Plumbing、价格 150：合计卡按预置费率 5% + $0.30 实时算
-    //（15000 → 750 + 30 = 780）。
+    // 选 Plumbing、价格 150：合计卡按生效的全局费率 5% + $0 实时算
+    //（15000 × 5% = 750）。
     await category.selectOption("plumbing");
     await page.getByLabel("Job price").fill("150");
-    await expect(page.getByText("NZ$7.80")).toBeVisible();
-    await expect(page.getByText("NZ$157.80")).toBeVisible();
+    await expect(page.getByText("NZ$7.50")).toBeVisible();
+    await expect(page.getByText("NZ$157.50")).toBeVisible();
 
     // 切回 placeholder：没选 Category 时 fee 回落 0。
     await category.selectOption("");
-    await expect(page.getByText("NZ$7.80")).toHaveCount(0);
+    await expect(page.getByText("NZ$7.50")).toHaveCount(0);
   });
 
   // #362（票面 Browser check）：Category 取名换成集中回退
@@ -3387,7 +3387,7 @@ test.describe.serial("主链路", () => {
       .filter({ hasText: "E2E main flow job" });
     // 列顺序：标题、状态、Time Window、Job price、Service Fee。
     await expect(row.getByRole("cell").nth(3)).toContainText("NZ$120.00");
-    await expect(row.getByRole("cell").nth(4)).toContainText("NZ$6.30");
+    await expect(row.getByRole("cell").nth(4)).toContainText("NZ$6.00");
   });
 
   // #695 决定 Q1=A：支付失败的单还没记账，列表的 Job price 与 Service Fee
@@ -3416,7 +3416,7 @@ test.describe.serial("主链路", () => {
         publishedAt: new Date(),
         category: snapshotOf(preset),
       },
-      { price: 12_000, fee: 630 },
+      { price: 12_000, fee: 600 },
     );
     expect(await repo.settleJobPayment(failedJob.id, "failed", [])).toBe(
       true,
@@ -3432,7 +3432,7 @@ test.describe.serial("主链路", () => {
     await expect(row).toHaveCount(1);
     await expect(row.getByRole("cell").nth(1)).toContainText("Payment failed");
     await expect(row.getByRole("cell").nth(3)).toContainText("NZ$120.00");
-    await expect(row.getByRole("cell").nth(4)).toContainText("NZ$6.30");
+    await expect(row.getByRole("cell").nth(4)).toContainText("NZ$6.00");
     await expect(row).not.toContainText("NZ$0.00");
 
     // 手机卡片（桌面视口被 md:hidden 收起来，文本断言不要求可见）。
@@ -3442,7 +3442,7 @@ test.describe.serial("主链路", () => {
     await expect(card).toHaveCount(1);
     await expect(card).toContainText("Payment failed");
     await expect(card).toContainText("NZ$120.00");
-    await expect(card).toContainText("NZ$6.30");
+    await expect(card).toContainText("NZ$6.00");
     await expect(card).not.toContainText("NZ$0.00");
 
     // zh-CN：徽章「支付失败」，两格金额相同。看完切回英文，不把语言
@@ -3455,14 +3455,14 @@ test.describe.serial("主链路", () => {
     await expect(zhRow).toHaveCount(1);
     await expect(zhRow.getByRole("cell").nth(1)).toContainText("支付失败");
     await expect(zhRow.getByRole("cell").nth(3)).toContainText("NZ$120.00");
-    await expect(zhRow.getByRole("cell").nth(4)).toContainText("NZ$6.30");
+    await expect(zhRow.getByRole("cell").nth(4)).toContainText("NZ$6.00");
     await expect(zhRow).not.toContainText("NZ$0.00");
     const zhCard = page
       .locator('ul[class*="md:hidden"]')
       .locator("li", { hasText: title });
     await expect(zhCard).toHaveCount(1);
     await expect(zhCard).toContainText("支付失败");
-    await expect(zhCard).toContainText("NZ$6.30");
+    await expect(zhCard).toContainText("NZ$6.00");
     await switchLang(page, "en", "/requester/jobs");
     await expect(
       page
@@ -3697,7 +3697,7 @@ test.describe.serial("主链路", () => {
           category: snapshotOf(preset),
           ...(publishedBy === undefined ? {} : { publishedBy }),
         },
-        { price: assertCents(12_000), fee: assertCents(630) },
+        { price: assertCents(12_000), fee: assertCents(600) },
       );
     };
     const orgTitle = "E2E org charge processing job";
@@ -3819,10 +3819,10 @@ test.describe.serial("主链路", () => {
     ).toContainText("NZ$120.00");
     await expect(
       page.getByText("Service Fee", { exact: true }).first().locator(".."),
-    ).toContainText("NZ$6.30");
+    ).toContainText("NZ$6.00");
     // 价格明细行没有 role：从「Total due」文案向上找一行，断言同行金额。
     await expect(page.getByText("Total due").locator("..")).toContainText(
-      "NZ$126.30",
+      "NZ$126.00",
     );
   });
 
@@ -3854,7 +3854,7 @@ test.describe.serial("主链路", () => {
     await expect(page.getByRole("button", { name: "Update price" })).toBeDisabled();
 
     // 降价到 NZ$110：提交后 Job price / Service Fee / Total due 都按新价
-    // 更新（fee = 5% + $0.30 = NZ$5.80）。「Job price」「Service Fee」在
+    // 更新（fee = 生效全局费率 5% + $0 = NZ$5.50）。「Job price」「Service Fee」在
     // 取消确认框里也各出现一行，用 .first() 取价格明细里的那行。
     await page.getByLabel("New job price").fill("110");
     await page.getByRole("button", { name: "Update price" }).click();
@@ -3863,9 +3863,9 @@ test.describe.serial("主链路", () => {
     ).toContainText("NZ$110.00");
     await expect(
       page.getByText("Service Fee", { exact: true }).first().locator(".."),
-    ).toContainText("NZ$5.80");
+    ).toContainText("NZ$5.50");
     await expect(page.getByText("Total due").locator("..")).toContainText(
-      "NZ$115.80",
+      "NZ$115.50",
     );
 
     // 取消：先出二次确认框（正文写明退款两行金额），确认后徽章变
@@ -3877,7 +3877,7 @@ test.describe.serial("主链路", () => {
       dialog.getByText("Cancelling will refund what you paid for this job:"),
     ).toBeVisible();
     await expect(dialog).toContainText("NZ$110.00");
-    await expect(dialog).toContainText("NZ$5.80");
+    await expect(dialog).toContainText("NZ$5.50");
     await dialog.getByRole("button", { name: "Cancel job" }).click();
     // 等提交回合完成（退款卡只在 loader 重读到 cancelled 后出现），
     // 再断言徽章；这里过早 goto 会打断还没发出的提交 POST。网关退款要等
@@ -3892,9 +3892,9 @@ test.describe.serial("主链路", () => {
       .getByText("Refund processing", { exact: true })
       .locator("..");
     await expect(refundCard).toContainText("NZ$110.00");
-    await expect(refundCard).toContainText("NZ$5.80");
+    await expect(refundCard).toContainText("NZ$5.50");
     // 发布时金额卡（#695 拆 4d-4，#1412）：降过价的单照旧显示发布那一刻
-    // 的 NZ$120.00 / NZ$6.30（付款记录的金额），退款区另列降价后的金额。
+    // 的 NZ$120.00 / NZ$6.00（付款记录的金额），退款区另列降价后的金额。
     // 按 h2 定位到这张卡、先断言唯一，再断言两行与卡内没有合计。
     const publishHeading = page.getByRole("heading", {
       name: "Amount at publish",
@@ -3907,7 +3907,7 @@ test.describe.serial("主链路", () => {
     ).toContainText("NZ$120.00");
     await expect(
       publishCard.getByText("Service Fee", { exact: true }).locator(".."),
-    ).toContainText("NZ$6.30");
+    ).toContainText("NZ$6.00");
     await expect(publishCard.getByText("Total due")).toHaveCount(0);
     // 已取消的单一律不渲染 PriceBreakdown（#894，#783 的决定）：
     // 没有「Total due」合计（取消后服务费取账本净额会是 0，对不上）。
@@ -3918,7 +3918,7 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
 
     // #1872：My jobs 列表这一行两格与详情页退款卡两行同口径——
-    // 降过价的单显示取消时的价 NZ$110.00 与最后一条退款分录 NZ$5.80，
+    // 降过价的单显示取消时的价 NZ$110.00 与最后一条退款分录 NZ$5.50，
     // Service Fee 不是账本净额 NZ$0.00。
     await page.goto("/requester/jobs");
     const listRow = page
@@ -3927,7 +3927,7 @@ test.describe.serial("主链路", () => {
       .filter({ hasText: "E2E reprice job" });
     await expect(listRow.getByRole("cell").nth(1)).toContainText("Cancelled");
     await expect(listRow.getByRole("cell").nth(3)).toContainText("NZ$110.00");
-    await expect(listRow.getByRole("cell").nth(4)).toContainText("NZ$5.80");
+    await expect(listRow.getByRole("cell").nth(4)).toContainText("NZ$5.50");
   });
 
   // 退款差额按终态显示（#2335 Browser check）：差额记录是终止状态，不会
@@ -4000,7 +4000,7 @@ test.describe.serial("主链路", () => {
         exact: true,
       });
       await expect(zhRefunded).toHaveCount(1);
-      await expect(zhRefunded.locator("..")).toContainText("NZ$6.30");
+      await expect(zhRefunded.locator("..")).toContainText("NZ$6.00");
       await expect(zhRefunded.locator("..")).not.toContainText("工单价格");
 
       await switchLang(page, "en", detailPath);
@@ -4060,7 +4060,7 @@ test.describe.serial("主链路", () => {
         .filter((entry) => entry.jobId === jobId)
         .map((entry) => `${entry.memo}:${entry.amount}`);
 
-    // 到账前：NZ$120 的单（fee NZ$6.30），pending Top-up 加价到 NZ$150
+    // 到账前：NZ$120 的单（fee NZ$6.00），pending Top-up 加价到 NZ$150
     //（差额 NZ$30、Service Fee NZ$1.50）。
     const job = await publishE2eJob("requester-1", "E2E top-up job");
     const topUp = await repo.savePendingTopUp({
@@ -4114,16 +4114,16 @@ test.describe.serial("主链路", () => {
       "Service Fee:150",
     ]);
 
-    // Requester 详情页按新价显示：NZ$150.00，Service Fee 6.30 + 1.50。
+    // Requester 详情页按新价显示：NZ$150.00，Service Fee 6.00 + 1.50。
     await page.goto(`/requester/jobs/${job.id}`);
     await expect(
       page.getByText("Job price", { exact: true }).first().locator(".."),
     ).toContainText("NZ$150.00");
     await expect(
       page.getByText("Service Fee", { exact: true }).first().locator(".."),
-    ).toContainText("NZ$7.80");
+    ).toContainText("NZ$7.50");
     await expect(page.getByText("Total due").locator("..")).toContainText(
-      "NZ$157.80",
+      "NZ$157.50",
     );
 
     // 第二笔 pending Top-up 的 failed / canceled（带 topUpId）：都 200，
@@ -4438,9 +4438,9 @@ test.describe.serial("主链路", () => {
 
   // 付款页 ?topUp= 的付款权限（#2352，#2172 拆 2/4，ADR 0010）：本场自建
   // Organization（requester-1 唯一 admin + 一个普通 Member）。Price
-  // Change 补付 $120 → $150，新总额 = 150 + general-repair 的 5% + $0.30
-  // = NZ$157.80（15780 分）：没被授予额度、额度 15779 的 Member 页面与
-  // .data 都 404（和其他门禁同一个 404）；额度 15780 的 Member、admin
+  // Change 补付 $120 → $150，新总额 = 150 + general-repair 跟随全局的 5% + $0
+  // = NZ$157.50（15750 分）：没被授予额度、额度 15749 的 Member 页面与
+  // .data 都 404（和其他门禁同一个 404）；额度 15750 的 Member、admin
   // 200。补付期间降过价（stale）时，admin 看到「已不能付款」，无额度
   // Member 仍是 404，不能从 stale 提示探出补付存在。Variation 补付不加
   // 额度门禁，无额度 Member 也能打开。网关 0 次调用（e2e 进程外的服务端
@@ -4542,10 +4542,10 @@ test.describe.serial("主链路", () => {
         memberPage.getByText("Top-up amount", { exact: true }).locator(".."),
       ).toContainText("NZ$20.00");
 
-      // 额度差 1 分（15779）：404；恰好等于新总额（15780）：200。
-      await setLimit(15779);
+      // 额度差 1 分（15749）：404；恰好等于新总额（15750）：200。
+      await setLimit(15749);
       await expectStatus(memberPage, job.id, priceChangeQuery, 404);
-      await setLimit(15780);
+      await setLimit(15750);
       await expectStatus(memberPage, job.id, priceChangeQuery, 200);
       await expect(
         memberPage.getByText("Top-up amount", { exact: true }).locator(".."),
@@ -5078,7 +5078,7 @@ test.describe.serial("主链路", () => {
       ),
     ).toBeVisible();
     await expect(dialog).toContainText("NZ$120.00");
-    await expect(dialog).toContainText("NZ$6.30");
+    await expect(dialog).toContainText("NZ$6.00");
     await expect(dialog).not.toContainText("Call-out Fee");
     await dialog.getByRole("button", { name: "Cancel job" }).click();
     // 等提交回合完成（金额卡只在 loader 重读到 cancelled 后出现），
@@ -5090,7 +5090,7 @@ test.describe.serial("主链路", () => {
     await expectJobStatus(page, job.id, "Cancelled");
     await expect(page.getByText("Refunded", { exact: true })).toHaveCount(0);
     // 取消金额卡（#893）：没 Check-in 就取消，Call-out Fee 为 0 不出行；
-    // 退回整笔托管净额 NZ$120.00，Service Fee NZ$6.30 不退（#893 验收）。
+    // 退回整笔托管净额 NZ$120.00，Service Fee NZ$6.00 不退（#893 验收）。
     const cancelAmountsCard = page
       .getByText("Amounts after cancelling", { exact: true })
       .locator("..");
@@ -5100,7 +5100,7 @@ test.describe.serial("主链路", () => {
     await expect(cancelAmountsCard).not.toContainText("Job price refunded");
     await expect(cancelAmountsCard).toContainText("NZ$120.00");
     await expect(cancelAmountsCard).toContainText("Service Fee (not refunded)");
-    await expect(cancelAmountsCard).toContainText("NZ$6.30");
+    await expect(cancelAmountsCard).toContainText("NZ$6.00");
     await expect(cancelAmountsCard).not.toContainText("Call-out Fee");
     // 发布时金额卡只给 Grab 前取消的单（#1412）：Grab 后取消不渲染。
     await expect(
@@ -5172,7 +5172,7 @@ test.describe.serial("主链路", () => {
       locatedDialog
         .getByText("Service Fee (not refunded)", { exact: true })
         .locator(".."),
-    ).toContainText("NZ$6.30");
+    ).toContainText("NZ$6.00");
     // 只看不取消：关掉确认框，单子仍是 Worker assigned。
     await locatedDialog.getByRole("button", { name: "Cancel", exact: true }).click();
     await expect(locatedDialog).toBeHidden();
@@ -5208,10 +5208,10 @@ test.describe.serial("主链路", () => {
       unlocatedDialog
         .getByText("Service Fee (not refunded)", { exact: true })
         .locator(".."),
-    ).toContainText("NZ$6.30");
+    ).toContainText("NZ$6.00");
 
     // 3. 确认取消：取消金额卡与确认框一致——退回 NZ$120.00、Service Fee
-    //    NZ$6.30 不退，没有 Call-out Fee 行。
+    //    NZ$6.00 不退，没有 Call-out Fee 行。
     await unlocatedDialog.getByRole("button", { name: "Cancel job" }).click();
     const cancelAmountsCard = page
       .getByText("Amounts after cancelling", { exact: true })
@@ -5221,7 +5221,7 @@ test.describe.serial("主链路", () => {
     await expect(cancelAmountsCard).toContainText("Job price refund processing");
     await expect(cancelAmountsCard).toContainText("NZ$120.00");
     await expect(cancelAmountsCard).toContainText("Service Fee (not refunded)");
-    await expect(cancelAmountsCard).toContainText("NZ$6.30");
+    await expect(cancelAmountsCard).toContainText("NZ$6.00");
     await expect(cancelAmountsCard).not.toContainText("Call-out Fee");
 
     // 收尾：带定位那单也取消掉，不把在岗单留给后面的用例。先抹掉签到定位
@@ -5290,7 +5290,7 @@ test.describe.serial("主链路", () => {
     ).toContainText("NZ$120.00");
     await expect(
       dialog.getByText("Service Fee (refunded)", { exact: true }).locator(".."),
-    ).toContainText("NZ$6.30");
+    ).toContainText("NZ$6.00");
     await expect(dialog).not.toContainText("the Service Fee is not refunded");
 
     // 3. 确认取消：标题徽章变 Cancelled，取消按钮消失。
@@ -5309,7 +5309,7 @@ test.describe.serial("主链路", () => {
       .map((entry) => ({ from: entry.from, amount: entry.amount, memo: entry.memo }));
     expect(refunds).toEqual([
       { from: `SECURED:${job.id}`, amount: 12000, memo: "Refund Secured Amount" },
-      { from: "FEE", amount: 630, memo: "Refund Service Fee" },
+      { from: "FEE", amount: 600, memo: "Refund Service Fee" },
     ]);
   });
 
@@ -6635,7 +6635,7 @@ test.describe.serial("主链路", () => {
         row.getByText("Waiting for a worker", { exact: true }),
       ).toBeVisible();
       await expect(row.getByText("NZ$120.00", { exact: true })).toBeVisible();
-      await expect(row.getByText("NZ$6.30", { exact: true })).toBeVisible();
+      await expect(row.getByText("NZ$6.00", { exact: true })).toBeVisible();
       await expect(page.locator("tbody tr")).toHaveCount(1);
       await expect(
         page.locator(`a[href="/requester/jobs/${personalJob.id}"]`),
@@ -12427,7 +12427,7 @@ test.describe.serial("主链路", () => {
         ),
     ).toBeVisible();
     await expect(shown("NZ$120.00")).toBeVisible();
-    await expect(shown("NZ$6.30")).toBeVisible();
+    await expect(shown("NZ$6.00")).toBeVisible();
 
     // 4b. 收款开关关着时入口仍拒（#2186，ADR 0018 先记待补付；#1993 拆
     //    1/3 起入口判定改用收款开关）：
@@ -12460,7 +12460,7 @@ test.describe.serial("主链路", () => {
 
     // 5. 批准（#602）：UI 按钮要收款开关打开，由测试进程直调真实
     //    approveVariation（support/flow 夹具的通行做法），断言批准后的展示：
-    //    Job 价格 NZ$120.00、发布时 Service Fee NZ$6.30、已批准的追加
+    //    Job 价格 NZ$120.00、发布时 Service Fee NZ$6.00、已批准的追加
     //    金额 NZ$50.00、追加的 Service Fee NZ$2.50 四行分开，没有合并成
     //    一个数（ADR 0004 第 4 条）；待批准卡与按钮都消失。
     await approveVariationE2e("requester-1", variationAssignment.id);
@@ -12471,7 +12471,7 @@ test.describe.serial("主链路", () => {
     await expect(shown("NZ$50.00")).toBeVisible();
     await expect(shown("NZ$2.50")).toBeVisible();
     await expect(shown("NZ$120.00")).toBeVisible();
-    await expect(shown("NZ$6.30")).toBeVisible();
+    await expect(shown("NZ$6.00")).toBeVisible();
     await expect(
       requester.getByRole("heading", { name: "Variation from the worker" }),
     ).toHaveCount(0);
@@ -12510,7 +12510,7 @@ test.describe.serial("主链路", () => {
     await expect(shown("NZ$1.00")).toHaveCount(0);
     await expect(shown("NZ$50.00")).toBeVisible();
     await expect(shown("NZ$2.50")).toBeVisible();
-    await expect(shown("NZ$6.30")).toBeVisible();
+    await expect(shown("NZ$6.00")).toBeVisible();
 
     // 7. 原文是 zh-CN、带英文版本的 Variation（#809 拆 3/3）：e2e 的翻译
     //    上游是回 503 的桩（#1359），UI 上用中文提出会被 #932 拒（拿不到
@@ -16365,7 +16365,7 @@ test.describe.serial("主链路", () => {
 
   // #2094（票面 Browser check 1）：网关外退款登记页只开放给财务 Operator。
   // 夹具发一张单再由 Requester 取消（走真实 cancelJob），账本里留下两条
-  // 还没派发的退款分录（工单价格 NZ$120.00、平台服务费 NZ$6.30），这张
+  // 还没派发的退款分录（工单价格 NZ$120.00、平台服务费 NZ$6.00），这张
   // 单给下面 finance 的用例（#1026 之后）接着用。operator-2（general，
   // 前面 Category 用例已登录）：详情页没有入口，直接访问登记页与 .data
   // 都是 403。
@@ -17006,7 +17006,7 @@ test.describe.serial("主链路", () => {
     await expect(securedRow).toHaveCount(1);
     await expect(securedRow).toContainText("NZ$120.00");
     await expect(feeRow).toHaveCount(1);
-    await expect(feeRow).toContainText("NZ$6.30");
+    await expect(feeRow).toContainText("NZ$6.00");
 
     // 选工单价格那条分录，表单卡片出现。
     await securedRow.getByRole("button").click();
@@ -17079,7 +17079,7 @@ test.describe.serial("主链路", () => {
       {
         ledgerEntryId: entryOf("Refund Service Fee"),
         refundId: newRefundId,
-        amount: assertCents(630),
+        amount: assertCents(600),
         at: new Date(Date.now() - 1 * hour),
         status: "canceled" as const,
       },
@@ -17121,7 +17121,7 @@ test.describe.serial("主链路", () => {
     const newRow = failedRows.filter({ hasText: newRefundId });
     await expect(oldRow).toContainText("NZ$120.00");
     await expect(oldRow).toContainText("Failed");
-    await expect(newRow).toContainText("NZ$6.30");
+    await expect(newRow).toContainText("NZ$6.00");
     await expect(newRow).toContainText("Canceled");
 
     // 1 小时前那行：按钮禁用，旁边写明可作废时间。
@@ -17713,7 +17713,7 @@ test.describe.serial("主链路", () => {
   // cancelled）：Worker 在最后一个 Variation 被拒后退出。两侧详情页都
   // 按「已取消」显示，Requester 侧的取消金额卡三项与账本一致——
   // 退回 NZ$80.00（价格 − Call-out Fee）、Call-out Fee NZ$40.00（窗口内
-  // 带定位 Check-in 才有，callOutFeeFor）、Service Fee NZ$6.30 不退
+  // 带定位 Check-in 才有，callOutFeeFor）、Service Fee NZ$6.00 不退
   // （ADR 0004）；被拒的 Variation 不记账，金额和
   // requester.jobs.$jobId.test.ts 的 loader 用例同一组数。页面上也不
   // 给 Worker 的联系方式。
@@ -17767,7 +17767,7 @@ test.describe.serial("主链路", () => {
     );
     await expect(cancelAmountsCard).toContainText("NZ$40.00");
     await expect(cancelAmountsCard).toContainText("Service Fee (not refunded)");
-    await expect(cancelAmountsCard).toContainText("NZ$6.30");
+    await expect(cancelAmountsCard).toContainText("NZ$6.00");
     // 已取消的单不渲染 PriceBreakdown（#894）。
     await expect(page.getByText("Total due")).toHaveCount(0);
     // 不给 Worker 的联系方式：整页没有任何电话号码。

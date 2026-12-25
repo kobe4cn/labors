@@ -46,6 +46,8 @@ export function resetPayoutRouteState(): void {
     ...generalRepair,
     id: ZERO_FEE_CATEGORY_ID,
     serviceFeeRate: { bps: 0, fixed: 0 },
+    // 预置带「跟随全局」（#2884），要 0 费率必须显式单独设置（#2940）。
+    feeFollowsGlobal: false,
   });
 }
 

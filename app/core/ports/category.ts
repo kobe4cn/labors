@@ -83,7 +83,7 @@ export interface Category extends CategoryParams {
   /**
    * 是否跟随全局费率（#2883，ADR 0033）：带 true 时发单按全局生效费率
    * 取 Service Fee，没有这个键 = 单独设置（按自己的 serviceFeeRate）。
-   * 本票只加类型，不存库——存储和迁移由 #2876 的另一张子票做；
+   * 存 categories 表（#2884），迁移把仍是初始费率的预置改成了跟随全局；
    * 覆盖只覆盖 Service Fee，支付手续费始终跟随全局。
    */
   feeFollowsGlobal?: boolean;

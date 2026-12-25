@@ -263,12 +263,12 @@ describe("/requester/jobs/new action：主路径", () => {
     const job = await state.repo!.getJob(jobId!);
     expect(job?.title).toBe("Garden tidy-up");
     expect(job?.price).toBe(15000);
-    // 发布即收 Service Fee：按所选 Category（plumbing）的费率 5% + $0.30
-    // 算：15000 → 780（#305；ADR 0004 价格透明）。
+    // 发布即收 Service Fee：plumbing 跟随全局（#2884），按发单时刻生效的
+    // 全局费率 5% + $0 算：15000 → 750（#305、#2940；ADR 0004 价格透明）。
     const fee = (await state.repo!.listLedgerEntries()).find(
       (entry) => entry.to === "FEE",
     );
-    expect(fee?.amount).toBe(780);
+    expect(fee?.amount).toBe(750);
     expect(fee?.jobId).toBe(jobId);
   });
 
@@ -609,7 +609,7 @@ describe("/requester/jobs/new action：金额精度、上限与控制字符在�
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
   });
 
-  it("价格恰好等于上限 1000000：302，按 Job 价格 + Service Fee 扣款 105_000_030 分", async () => {
+  it("价格恰好等于上限 1000000：302，按 Job 价格 + Service Fee 扣款 105_000_000 分", async () => {
     const { route, cookie } = await loginRequester();
     const form = validForm();
     form.set("price", "1000000");
@@ -622,7 +622,7 @@ describe("/requester/jobs/new action：金额精度、上限与控制字符在�
     const jobId = (response.headers.get("Location") ?? "").split("/").pop();
     // Service Fee 按预置费率 5% + $0.30：100_000_000 → 5_000_030。
     expect(state.gateway!.paymentIntents).toMatchObject([
-      { jobId, amount: 105_000_030 },
+      { jobId, amount: 105_000_000 },
     ]);
   });
 });
@@ -1743,7 +1743,7 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
     const job = await state.repo!.getJob(jobId!);
     expect(job?.price).toBe(15_000);
     expect(state.gateway!.paymentIntents).toMatchObject([
-      { jobId: job!.id, amount: 15_780 },
+      { jobId: job!.id, amount: 15_750 },
     ]);
   });
 });
@@ -3298,7 +3298,9 @@ describe("/requester/jobs/new loader", () => {
     expect(data.categories[0]).toEqual({
       id: "delivery",
       name: "Delivery / pickup",
-      serviceFeeRate: { bps: 500, fixed: 30 },
+      // 预置都跟随全局（#2884）：下发发单时刻生效的全局 Service Fee
+      // 500/0（#2940），不是预置自己的 500/30。
+      serviceFeeRate: { bps: 500, fixed: 0 },
     });
 
     // 界面语言是 zh-CN 时名称按字典取中文（getLang：用户无偏好时读 lang cookie）。
@@ -3349,6 +3351,53 @@ describe("/requester/jobs/new loader", () => {
     );
     expect(find(zh.categories, "test-hvac")!.name).toBe("暖通空调");
     expect(find(zh.categories, "test-painting")!.name).toBe("油漆粉刷");
+  });
+
+  // #2940：合计卡的 Service Fee 与发布快照同一口径——单独设置费率的
+  // Category 下发自己的费率，跟随全局的下发当时生效的全局费率。
+  it("loader 下发 categories：单独设置 600/50 的 Category 下发自己的费率，全局排期生效后跟随全局的按新费率", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const plumbing = (await state.repo!.getCategory("plumbing"))!;
+    await state.repo!.saveCategory({
+      ...plumbing,
+      id: "test-own-rate",
+      serviceFeeRate: { bps: 600, fixed: 50 },
+      feeFollowsGlobal: false,
+    });
+
+    const data = await route.loader(loaderArgs({ Cookie: cookie }));
+    expect(
+      data.categories.find((category) => category.id === "test-own-rate"),
+    ).toMatchObject({ serviceFeeRate: { bps: 600, fixed: 50 } });
+    // 跟随全局的预置仍按当前生效的全局费率（无排期时初始 500/0）。
+    expect(
+      data.categories.find((category) => category.id === "plumbing"),
+    ).toMatchObject({ serviceFeeRate: { bps: 500, fixed: 0 } });
+
+    // 排期到点后，跟随全局的按新费率下发，单独设置的不受影响。
+    // repo 层不校验时刻，直接追加一条已生效的（此刻生效的 0 费率）。
+    await state.repo!.appendFeeRateSchedule({
+      effectiveFrom: new Date(Date.now() - 60_000),
+      rates: {
+        serviceFee: { bps: 0, fixed: 0 },
+        paymentFee: { bps: 270, fixed: 30 },
+      },
+      createdAt: new Date(),
+    });
+    const after = await route.loader(loaderArgs({ Cookie: cookie }));
+    expect(
+      after.categories.find((category) => category.id === "plumbing"),
+    ).toMatchObject({ serviceFeeRate: { bps: 0, fixed: 0 } });
+    expect(
+      after.categories.find((category) => category.id === "test-own-rate"),
+    ).toMatchObject({ serviceFeeRate: { bps: 600, fixed: 50 } });
   });
 
   // #395：loader 把 Category 的 Price Guide 一并下发给发布页（区间提示与

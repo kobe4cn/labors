@@ -543,7 +543,7 @@ test("误判裁定场景：Operator 裁定误判成立后 Worker 的 Reliability
       .map(({ from, amount, memo }) => ({ from, amount, memo })),
   ).toEqual([
     { from: `SECURED:${job.id}`, amount: 12000, memo: "Refund Secured Amount" },
-    { from: "FEE", amount: 630, memo: "Refund Service Fee" },
+    { from: "FEE", amount: 600, memo: "Refund Service Fee" },
   ]);
 
   const requesterContext = await browser.newContext({
@@ -579,7 +579,7 @@ test("误判裁定场景：Operator 裁定误判成立后 Worker 的 Reliability
       .getByText("Service Fee", { exact: true })
       .locator("..");
     await expect(jobPriceRow).toContainText(nzd(12000));
-    await expect(serviceFeeRow).toContainText(nzd(630));
+    await expect(serviceFeeRow).toContainText(nzd(600));
 
     // 4. 裁定前 Worker「我的」页：Reliability 卡唯一，分数 60（100 − 40），
     //    含「No-show」的明细恰好一条。分数与「Minimum score to grab」的
@@ -649,7 +649,7 @@ test("误判裁定场景：Operator 裁定误判成立后 Worker 的 Reliability
     await requesterPage.reload();
     await expect(refundedHeading).toHaveCount(1);
     await expect(jobPriceRow).toContainText(nzd(12000));
-    await expect(serviceFeeRow).toContainText(nzd(630));
+    await expect(serviceFeeRow).toContainText(nzd(600));
     expect(await jobEntries()).toEqual(entriesBeforeRuling);
 
     // 8. Requester 详情页撤销卡（#2734）：Job 已取消，状态签照旧是

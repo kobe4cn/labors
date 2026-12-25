@@ -3,7 +3,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { beforePhotoRefsOf } from "../core/before-photos";
-import { DEFAULT_SERVICE_FEE_RATE, serviceFeeFor } from "../core/category";
+import { serviceFeeFor } from "../core/category";
 import {
   FakeClock,
   FakeNotifier,
@@ -12,6 +12,7 @@ import {
   InMemoryPhotoStore,
   InMemoryRepository,
 } from "../core/fakes";
+import { DEFAULT_FEE_RATES } from "../core/fee-rates";
 import { jobDistancesKm } from "../core/job-distance";
 import { lookupSuburb } from "../core/nz-suburbs";
 import { createMarketplace } from "../core/marketplace";
@@ -139,7 +140,7 @@ describe("seedDemo", () => {
     );
     for (const row of rows) {
       expect(row.serviceFeeCents).toBe(
-        serviceFeeFor(row.jobPriceCents, DEFAULT_SERVICE_FEE_RATE),
+        serviceFeeFor(row.jobPriceCents, DEFAULT_FEE_RATES.serviceFee),
       );
     }
   });

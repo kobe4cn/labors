@@ -19,7 +19,7 @@ const WORKER_PHONE = "+64210000002";
 
 /**
  * 一张停在 pendingPayment 的 $120 general-repair 单 + pending 付款记录
- * （fee $6.30 = 5% + $0.30，与发布时按 Category 快照费率算出的一致）。
+ * （fee $6.00 = 生效全局费率 5% + $0，与发布时按 Category 快照费率算出的一致）。
  * repo 直写（saveJobAwaitingPayment 同一事务落 Job 与付款记录），时间窗
  * 取明天，与生产发布的形状一致。
  */
@@ -43,7 +43,7 @@ async function seedAwaitingPaymentJob() {
       publishedAt: new Date(),
       category: snapshotOf(preset),
     },
-    { price: 12_000, fee: 630 },
+    { price: 12_000, fee: 600 },
   );
   // #1012 起 loader 要求付款记录已有 intent id 才往下走，否则 302 回详情；
   // 门槛不配 Stripe 公钥（网关不被调用），id 用占位即可；intent id 全局
@@ -64,9 +64,9 @@ async function expectPayPageWithoutStripe(page: Page) {
   ).toContainText("NZ$120.00");
   await expect(
     page.getByText("Service Fee", { exact: true }).locator(".."),
-  ).toContainText("NZ$6.30");
+  ).toContainText("NZ$6.00");
   await expect(page.getByText("Total due").locator("..")).toContainText(
-    "NZ$126.30",
+    "NZ$126.00",
   );
   await expect(
     page.getByText("Online payment is temporarily unavailable"),
@@ -131,9 +131,9 @@ test("本人打开：Job 价格、Service Fee、合计三行分开，没配 Stri
   ).toContainText("NZ$120.00");
   await expect(
     page.getByText("Service Fee", { exact: true }).locator(".."),
-  ).toContainText("NZ$6.30");
+  ).toContainText("NZ$6.00");
   await expect(page.getByText("Total due").locator("..")).toContainText(
-    "NZ$126.30",
+    "NZ$126.00",
   );
   // 门槛不配 Stripe 公钥：显示「暂时无法付款」提示，不渲染付款控件
   // （Payment Element 只在公钥与 client secret 齐了才出现，#1012）。

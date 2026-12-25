@@ -3007,7 +3007,7 @@ describe("命令门面的角色收口", () => {
     });
   });
 
-  // 扣款 = 价格 10_000 + general-repair 的 Service Fee（5% + 30 分 = 530）。
+  // 扣款 = 价格 10_000 + general-repair 的 Service Fee（预置跟随全局 #2884，5% + $0 = 500）。
   it("不带 onBehalfOf 发布时 requesterId 是本人、没有 publishedBy 键，夹带的 publishedBy 被去掉（#250 AC2）", async () => {
     const { repo, marketplace, payments } = setup();
     const requester = commandsFor(USERS.requester, marketplace);
@@ -3029,7 +3029,7 @@ describe("命令门面的角色收口", () => {
     // 发布只创建挂在 Job 上的收款意图（不带付款方身份），金额照认证后
     // 本人（requester-1）的 Job 价格 + Service Fee 算。
     expect(payments.paymentIntents).toMatchObject([
-      { jobId: job.id, amount: 10_530 },
+      { jobId: job.id, amount: 10_500 },
     ]);
   });
 
@@ -8646,7 +8646,7 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     // Organization（ADR 0007），真实付款绑定归 #23。发布不扣款，
     // 只创建挂在 Job 上的收款意图（金额 = 价格 + Service Fee）。
     expect(payments.paymentIntents).toMatchObject([
-      { jobId: job.id, amount: 10_530 },
+      { jobId: job.id, amount: 10_500 },
     ]);
     const financeOperator = commandsFor(
       { ...USERS.operator, operatorPermission: "finance" },
@@ -8665,7 +8665,7 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     // 收款意图挂在 B 个人的 Job 上（金额 = 价格 + Service Fee）
     expect(payments.paymentIntents.at(-1)).toMatchObject({
       jobId: personal.id,
-      amount: 10_530,
+      amount: 10_500,
     });
 
     // 不是发布者的管理员 A 验收 B 发布的 Organization Job。
@@ -9036,15 +9036,15 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     });
     expect(job.requesterId).toBe(org.id);
     expect(payments.paymentIntents).toMatchObject([
-      { jobId: job.id, amount: 945_030 },
+      { jobId: job.id, amount: 945_000 },
     ]);
     expect((await repo.listJobs()).length).toBe(jobsBefore + 1);
   });
 
   it("已授权的 Member 发布：价格 + Service Fee 超上限 400、恰好等于上限放行；上限比的是 core 算出的总额，输入夹带的 paymentLimitCents 被覆盖（#866 AC2）", async () => {
     const { repo, payments, a, b, userB, org } = await orgWithMemberB();
-    // general-repair 预置 5% + $0.30：价格 10_000 → 总额 10_530。
-    await a.setOrganizationMemberPaymentLimit(org.id, userB.id, "10529");
+    // general-repair 预置跟随全局（#2884，5% + $0）：价格 10_000 → 总额 10_500。
+    await a.setOrganizationMemberPaymentLimit(org.id, userB.id, "10499");
 
     const jobsBefore = (await repo.listJobs()).length;
     await expectStatus("超上限 1 分", 400, () =>
@@ -9059,7 +9059,7 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     expect(payments.paymentIntents).toEqual([]);
 
     // 恰好等于上限：放行（含边界值本身）。
-    await a.setOrganizationMemberPaymentLimit(org.id, userB.id, "10530");
+    await a.setOrganizationMemberPaymentLimit(org.id, userB.id, "10500");
     const job = await b.publishJob({
       ...publishInput(),
       onBehalfOf: org.id,
@@ -9068,7 +9068,7 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     } as unknown as PublishJobCommand);
     expect(job.requesterId).toBe(org.id);
     expect(payments.paymentIntents).toMatchObject([
-      { jobId: job.id, amount: 10_530 },
+      { jobId: job.id, amount: 10_500 },
     ]);
     expect((await repo.listJobs()).length).toBe(jobsBefore + 1);
   });
@@ -9197,10 +9197,10 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
   it("已授权的 Member 以 Organization 名义加价：新总额（新价 + 按新价重算的 Service Fee）超本人上限 400、恰好等于上限放行；上限用操作人的（B 400、发布人 A 同价放行）、每次实时读取、夹带的 paymentLimitCents 被覆盖；个人名义不受影响（#867 AC1、AC3）", async () => {
     const { marketplace, payments, a, b, userB, org } = await orgWithMemberB();
     // 管理员 A 发布（不受限），B 的上限偏小：general-repair 预置
-    // 5% + $0.30，10_000 的总额 10_530；加价到 12_000 → 新总额
-    // 12_630（12_000 + 630）。
+    // 跟随全局（#2884）5% + $0，10_000 的总额 10_500；加价到 12_000 → 新总额
+    // 12_600（12_000 + 600）。
     const job = await a.publishJob({ ...publishInput(), onBehalfOf: org.id });
-    await a.setOrganizationMemberPaymentLimit(org.id, userB.id, "12629");
+    await a.setOrganizationMemberPaymentLimit(org.id, userB.id, "12599");
     const ledgerBefore = (await marketplace.getLedger()).length;
 
     await expectStatus("B 加价超本人上限 1 分", 400, () =>
@@ -9241,8 +9241,8 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     ).toHaveLength(1);
 
     // 上限每次实时读成员表：A 把 B 的上限提到恰好等于新总额
-    //（12_000 + 630 = 12_630）后，B 加价放行。
-    await a.setOrganizationMemberPaymentLimit(org.id, userB.id, "12630");
+    //（12_000 + 600 = 12_600）后，B 加价放行。
+    await a.setOrganizationMemberPaymentLimit(org.id, userB.id, "12600");
     const raised = changedJob(await b.changeJobPrice(job.id, 12_000, {
       onBehalfOf: org.id,
     }));
@@ -9268,7 +9268,7 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
       amount: 2000,
       note: { text: "Extra panel.", lang: "en" },
     });
-    // 累计总额 = 10_530 + 本笔（2_000 + 100）= 12_630，远超 B 授权的
+    // 累计总额 = 10_500 + 本笔（2_000 + 100）= 12_600，远超 B 授权的
     // 上限：#1038 B1 之后批准不比本人上限，1 分的授权也照常放行。
     await a.setOrganizationMemberPaymentLimit(org.id, userB.id, "1");
     const ledgerBefore = (await marketplace.getLedger()).length;
@@ -9290,7 +9290,7 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     // 笔：补付进 SECURED、追加费进 FEE（Fake 网关立即到账，#693）。
     expect(await marketplace.getLedger()).toHaveLength(ledgerBefore + 2);
 
-    // 第二笔：累计 = 10_530 + 已批准 2_100 + 本笔 2_100 = 14_730，
+    // 第二笔：累计 = 10_500 + 已批准 2_100 + 本笔 2_100 = 14_700，
     // 更超 B 的上限，也照常成功。
     await marketplace.proposeVariation("worker-1", assignment.id, {
       amount: 2000,

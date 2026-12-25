@@ -577,7 +577,7 @@ const CHECKED_IN_CANCEL: CancelExpectation = {
   },
 };
 
-/** 场景 ② 的全额退款 = 价格 12000 + Service Fee 630（SECURED 与 FEE 都
+/** 场景 ② 的全额退款 = 价格 12000 + Service Fee 600（SECURED 与 FEE 都
  *  退，ADR 0022）；相关人是系统文案，不显示 Worker 或 Requester 名。 */
 const AUTO_CANCEL: CancelExpectation = {
   labels: {
@@ -589,19 +589,19 @@ const AUTO_CANCEL: CancelExpectation = {
     "zh-CN": ["E2E Worker C", "E2E Worker C", "系统自动取消（No-show）"],
   },
   details: {
-    en: ["—", "—", "Refund NZ$126.30 · Full refund"],
-    "zh-CN": ["—", "—", "退款 NZ$126.30 · 全额退款"],
+    en: ["—", "—", "Refund NZ$126.00 · Full refund"],
+    "zh-CN": ["—", "—", "退款 NZ$126.00 · 全额退款"],
   },
 };
 
 /** Grab 前取消：没有 Assignment，只有取消一行；退款 = 价格 12000 +
- *  Service Fee 630，不含 Call-out。 */
+ *  Service Fee 600，不含 Call-out。 */
 const PRE_GRAB_CANCEL: CancelExpectation = {
   labels: { en: ["Cancelled"], "zh-CN": ["取消"] },
   persons: { en: ["E2E Requester"], "zh-CN": ["E2E Requester"] },
   details: {
-    en: ["Refund NZ$126.30 · Full refund"],
-    "zh-CN": ["退款 NZ$126.30 · 全额退款"],
+    en: ["Refund NZ$126.00 · Full refund"],
+    "zh-CN": ["退款 NZ$126.00 · 全额退款"],
   },
 };
 
@@ -743,7 +743,7 @@ test.describe.serial("运营 Job 详情页事件记录：取消（#2824）", () 
     const autoCancelled = await repo.getJob(autoCancelJob2824.id);
     expect(autoCancelled?.status).toBe("cancelled");
     // 全额退款的账本形状先钉住（ADR 0022：SECURED 与 FEE 都退）：
-    // 12000 + 630，正是取消行「全额退款」的金额。
+    // 12000 + 600，正是取消行「全额退款」的金额。
     const refundEntries = (await repo.listLedgerEntries()).filter(
       (entry) =>
         entry.jobId === autoCancelJob2824!.id &&
@@ -751,7 +751,7 @@ test.describe.serial("运营 Job 详情页事件记录：取消（#2824）", () 
     );
     expect(refundEntries.map((entry) => [entry.memo, entry.amount])).toEqual([
       ["Refund Secured Amount", 12_000],
-      ["Refund Service Fee", 630],
+      ["Refund Service Fee", 600],
     ]);
 
     operatorState2824 = await loginAndSaveState(
@@ -818,7 +818,7 @@ test.describe.serial("运营 Job 详情页事件记录：取消（#2824）", () 
     browser,
   }) => {
     // Grab 前取消（cancelJob 的 open 分支）：SECURED 与 FEE 原路全退
-    //（12000 + 630），没有 Assignment，事件表只有取消一行，详情里没有
+    //（12000 + 600），没有 Assignment，事件表只有取消一行，详情里没有
     // Call-out 段。浏览器验收沉淀（#2824 Browser check 第 2 条）。
     const preGrab = await publishE2eJob(
       REQUESTER_2824_ID,

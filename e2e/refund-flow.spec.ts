@@ -219,7 +219,7 @@ async function expectRefundCardRows(
 /**
  * Grab 前取消的单的「发布时金额」卡（#1412）：按 h2 标题定位、先断言唯一，
  * 再断言两行金额等于付款记录的 price / fee，卡内没有合计标签。价格 12000
- * 时 Service Fee 630 与退款金额相同，只能按卡断言。
+ * 时 Service Fee 600 与退款金额相同，只能按卡断言。
  */
 async function expectPublishAmountsCard(
   page: Page,

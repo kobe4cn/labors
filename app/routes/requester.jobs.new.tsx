@@ -31,7 +31,8 @@ import { verifiedCoordinates } from "../address/verified-coordinates.server";
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
 import { ACCEPTANCE_WINDOW_MS } from "../core/acceptance";
-import { serviceFeeFor } from "../core/category";
+import { serviceFeeFor, effectiveServiceFeeRateOf } from "../core/category";
+import { effectiveFeeRates } from "../core/fee-rates";
 import { MAX_CARGO_SIZE_LENGTH } from "../core/delivery-job";
 import { EQUIPMENT_IDS } from "../core/equipment";
 import { MAX_ADDRESS_FIELD_LENGTH } from "../core/job-address";
@@ -101,6 +102,15 @@ export async function loader({ request }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
   const user = await requireRole(request, "requester");
   const lang = await getLang(request);
+  // 合计卡的 Service Fee 按发单时刻生效的费率算（#2940，ADR 0033）：
+  // Category 跟随全局时用当时生效的全局费率，单独设置时用自己的费率，
+  // 与发布时快照（serviceFeeRate）同一口径——之后改配置不影响已发布的
+  // Job。实时查库（ADR 0007），不缓存（多实例约定）。
+  const now = new Date();
+  const rates = effectiveFeeRates(
+    await getServerRepository().listFeeRateSchedules(),
+    now,
+  );
   // 下拉只列启用的 Category（#305）：listCategories 已按 sortOrder（同序
   // 按 id）升序返回；名称按界面语言从字典取。格式与可用性由服务端 Core
   // 把关，下拉只是界面。
@@ -109,7 +119,7 @@ export async function loader({ request }: Route.LoaderArgs) {
     .map((category) => ({
       id: category.id,
       name: categoryDisplayName(lang, category),
-      serviceFeeRate: category.serviceFeeRate,
+      serviceFeeRate: effectiveServiceFeeRateOf(category, rates),
       // Price Guide（#395）：区间提示与确认步骤的偏低判定都在客户端做，
       // loader 把区间一并下发；没配置的（预置 15 个全为 NULL）不下发。
       priceGuide: category.priceGuide
@@ -174,7 +184,6 @@ export async function loader({ request }: Route.LoaderArgs) {
   //（ISO 字符串，不下发 Date 对象）——渲染时不再取当刻，SSR 与 hydration
   // 输出一致。defaults 的「明天」与 now 取同一时刻。
   const openPhaseConfig = await getServerRepository().getOpenPhaseConfig();
-  const now = new Date();
   // 地址自动补全（#830，ADR 0011）恒开启、不按配置切换（#1360，ADR 0016）：
   // 凭据缺失的进程在启动挂点就起不来，补全由 /requester/address-lookup
   // 在请求时组装，本页 loader 不读地址补全的配置、不下发开关。
