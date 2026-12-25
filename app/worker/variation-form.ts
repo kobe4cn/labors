@@ -12,6 +12,7 @@ import {
 } from "../core/variation";
 import { parseFreeText } from "../form-text";
 import type { Lang } from "../i18n";
+import { detectContentLang } from "../i18n/content-lang";
 import { parsePrice } from "../requester/publish-form";
 
 /**
@@ -70,7 +71,8 @@ export function parseVariationForm(
     if ("error" in parsed) {
       fieldErrors.variationNote = parsed.error;
     } else {
-      note = { text: parsed.text, lang };
+      // 原文语言按内容识别（UAT4 X1，#2806），界面语言只兜底。
+      note = { text: parsed.text, lang: detectContentLang(parsed.text, lang) };
     }
   }
 

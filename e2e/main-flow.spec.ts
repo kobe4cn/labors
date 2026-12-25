@@ -40,6 +40,7 @@ import {
   formatTimeWindow,
   localDayKey,
 } from "../app/i18n/datetime";
+import { detectContentLang } from "../app/i18n/content-lang";
 import { nzLocalToUtc } from "../app/i18n/nz-time";
 import { roundDistanceKm } from "../app/core/distance-rounding";
 import { haversineKm } from "../app/core/geo";
@@ -4180,7 +4181,9 @@ test.describe.serial("主链路", () => {
     };
 
     // pending、属于这张 open 单、本人：标题「Pay the top-up」，差额
-    // NZ$30.00 与 Service Fee 差额 NZ$1.50 各一行，没有首次付款的合计行。
+    // NZ$30.00 与 Service Fee 差额 NZ$1.50 各一行，下方一行加粗的「Total
+    // due」是两者之和 NZ$31.50（#2812，= topUp.amount + topUp.fee），只有
+    // 这一个合计行。
     const ok = await page.goto(payPath(job.id, `topUp=${topUp.id}`));
     expect(ok?.status()).toBe(200);
     await expect(
@@ -4195,7 +4198,10 @@ test.describe.serial("主链路", () => {
         .getByText("Service Fee for the top-up", { exact: true })
         .locator(".."),
     ).toContainText("NZ$1.50");
-    await expect(page.getByText("Total due")).toHaveCount(0);
+    await expect(page.getByText("Total due", { exact: true })).toHaveCount(1);
+    await expect(
+      page.getByText("Total due", { exact: true }).locator(".."),
+    ).toContainText("NZ$31.50");
     const okData = await page.request.get(
       `/requester/jobs/${job.id}/pay.data?topUp=${topUp.id}`,
     );
@@ -18364,6 +18370,129 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
+  // UAT4 X1 / X7（#2806，票面 Browser check）：用户内容按文字识别原文语
+  // 言。UI 发布要真去 Stripe 建 PaymentIntent，e2e 发不了（发单 action 的
+  // 识别由 app/routes/requester.jobs.new.test.ts 覆盖），这里照 action 的
+  // 写法用 detectContentLang(标题 + "\n" + 描述, 界面语言 en) 定语言，经
+  // 夹具发一张中文单：存下来是 zh-CN。为了让「没有机器翻译」可区分，把
+  // 「误记成 en 才会命中」的中文译文预置进 content_translations：语言记
+  // 对了就不查缓存、只显示原文。中文界面下 Requester 详情页、Worker 详
+  // 情页都显示原文，没有「机器翻译」「查看原文」。导航：中文界面桌面顶
+  // 栏与手机底栏显示「企业」，iPhone 15（393×852）、Pixel 8（412×915）
+  // 下底栏标签单行、不截断；切回英文是「Organization」。
+  test("中文内容按文字识别为 zh-CN，中文界面不显示机器翻译；Requester 导航中文为「企业」（#2806）", async () => {
+    const requester = requesterPage!;
+    // 用 worker-2：worker-1 的资料在 #384 里已改成只剩第一个 Category，
+    // general-repair 的单对它不可见（详情页 404）；同 #807 用例。
+    const worker = worker2Page!;
+    const title = "E2E 修理厨房水龙头";
+    const text = "厨房水槽下面的水龙头一直滴水，需要更换垫圈。";
+    const lang = detectContentLang(`${title}\n${text}`, "en");
+    expect(lang).toBe("zh-CN");
+    const job = await publishE2eJob(
+      "requester-1",
+      title,
+      "general-repair",
+      undefined,
+      { text, lang },
+    );
+    expect(job.description.lang).toBe("zh-CN");
+    const wrongHashes = [title, text].map((source) =>
+      sourceHashOf({ text: source, lang: "en" }),
+    );
+    for (const [index, sourceHash] of wrongHashes.entries()) {
+      await pool.query(
+        `insert into content_translations (source_hash, target_lang, translated, created_at)
+         values ($1, 'zh-CN', $2, now())
+         on conflict (source_hash, target_lang) do update set translated = excluded.translated`,
+        [sourceHash, `【E2E 误判译文 ${index}】`],
+      );
+    }
+    const originalViewport = requester.viewportSize();
+    try {
+      await requester.goto("/requester/jobs");
+      if (requester.url().includes("/login")) {
+        await login(requester, REQUESTER_PHONE, "/requester/jobs");
+      }
+      await switchLang(requester, "zh-CN", `/requester/jobs/${job.id}`);
+      await expect(
+        requester.getByRole("heading", { level: 1, name: title }),
+      ).toBeVisible();
+      await expect(requester.getByText(text)).toBeVisible();
+      await expect(requester.getByText("机器翻译")).toHaveCount(0);
+      await expect(requester.getByText("查看原文")).toHaveCount(0);
+      await expect(requester.getByText(/E2E 误判译文/)).toHaveCount(0);
+
+      // 桌面顶栏与手机底栏（桌面视口下底栏隐藏，按 aria-label 定位）。
+      const desktopNav = requester.getByRole("navigation", {
+        name: t("zh-CN", "requester.shell.navLabel"),
+      });
+      await expect(
+        desktopNav.getByRole("link", { name: "企业", exact: true }),
+      ).toHaveAttribute("href", "/requester/organizations");
+      const mobileOrgLink = requester.locator(
+        `nav[aria-label="${t("zh-CN", "requester.shell.mobileNavLabel")}"] a[href="/requester/organizations"]`,
+      );
+      await expect(mobileOrgLink).toHaveText("企业");
+      for (const viewport of [
+        { width: 393, height: 852 },
+        { width: 412, height: 915 },
+      ]) {
+        await requester.setViewportSize(viewport);
+        await expect(mobileOrgLink).toBeVisible();
+        // 单行、不截断：标签文字节点的高度不超过一行行高，内容宽度不超
+        // 出盒子。
+        const metrics = await mobileOrgLink.evaluate((link) => {
+          const label = [...link.querySelectorAll("*")].find(
+            (el) => el.children.length === 0 && el.textContent?.trim() === "企业",
+          ) as HTMLElement | undefined;
+          if (!label) return undefined;
+          const style = getComputedStyle(label);
+          return {
+            height: label.getBoundingClientRect().height,
+            lineHeight: parseFloat(style.lineHeight),
+            scrollWidth: label.scrollWidth,
+            clientWidth: label.clientWidth,
+          };
+        });
+        expect(metrics).toBeDefined();
+        expect(metrics!.height).toBeLessThanOrEqual(metrics!.lineHeight + 1);
+        expect(metrics!.scrollWidth).toBeLessThanOrEqual(metrics!.clientWidth);
+      }
+      if (originalViewport) await requester.setViewportSize(originalViewport);
+
+      // 单跑（--grep 过滤）时 Worker 页还没打开过，落在 /login 才补登录。
+      await worker.goto("/worker/jobs");
+      if (worker.url().includes("/login")) {
+        await login(worker, WORKER2_PHONE, "/worker/jobs");
+      }
+      await switchLang(worker, "zh-CN", `/worker/jobs/${job.id}`);
+      await expect(worker.getByText(text)).toBeVisible();
+      await expect(worker.getByText("机器翻译")).toHaveCount(0);
+      await expect(worker.getByText("查看原文")).toHaveCount(0);
+      await expect(worker.getByText(/E2E 误判译文/)).toHaveCount(0);
+    } finally {
+      if (originalViewport) await requester.setViewportSize(originalViewport);
+      await pool.query(
+        `delete from content_translations where source_hash = any($1) and target_lang = 'zh-CN'`,
+        [wrongHashes],
+      );
+      await switchLang(worker, "en", "/worker/jobs");
+      await switchLang(requester, "en", "/requester/jobs");
+    }
+    // 英文界面：导航仍是「Organization」。
+    await expect(
+      requester
+        .getByRole("navigation", { name: "Requester main navigation" })
+        .getByRole("link", { name: "Organization", exact: true }),
+    ).toHaveAttribute("href", "/requester/organizations");
+    await expect(
+      requester.locator(
+        'nav[aria-label="Requester mobile navigation"] a[href="/requester/organizations"]',
+      ),
+    ).toHaveText("Organization");
+  });
+
   // #839（票面 Browser check）：运营后台的只读 Job 列表与状态筛选。
   // operator-2 在上面 Tier 用例里已登录（发码 60 秒限频，整场只登录一
   // 次），直接复用会话。放最后：新发的单不进前面用例的列表与统计断
@@ -19936,6 +20065,16 @@ test.describe.serial("主链路", () => {
     const payoutsBefore = await repo.listPayouts();
     await runButton.click();
     const dialog = page.getByRole("dialog");
+    // #2812：没有 Recovery 扣回时弹窗也固定四行，扣回一行是 -NZ$0.00，
+    // Payable 等于 Actual payout。先点取消：弹窗关闭、不建批次。
+    await expect(dialog.getByText("Workers to pay: 1")).toBeVisible();
+    await expect(dialog.getByText("Payable: NZ$120.00")).toBeVisible();
+    await expect(dialog.getByText("Recovery deducted: -NZ$0.00")).toBeVisible();
+    await expect(dialog.getByText("Actual payout: NZ$120.00")).toBeVisible();
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(dialog).toBeHidden();
+    expect(await repo.listPayouts()).toHaveLength(payoutsBefore.length);
+    await runButton.click();
     await expect(dialog.getByText("Workers to pay: 1")).toBeVisible();
     await expect(dialog.getByText("Actual payout: NZ$120.00")).toBeVisible();
     const payoutPost = recordPost("/operator/payouts");
