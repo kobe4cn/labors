@@ -22,6 +22,9 @@ export default {
   "operator.jobLedger.type.acceptance": "Acceptance",
   "operator.jobLedger.type.dispute": "Dispute",
   "operator.jobLedger.type.topUp": "Top-up",
+  "operator.jobLedger.type.warrantyRepairFee": "Warranty repair fee",
+  "operator.jobLedger.type.warrantyGuarantee": "Guarantee payout",
+  "operator.jobLedger.type.warrantyRecovery": "Recovery",
   "operator.jobLedger.type.other": "Other",
   // Account kinds (no ids: only the kind is shown, #2822 AC 2).
   "operator.jobLedger.account.external": "External (gateway)",

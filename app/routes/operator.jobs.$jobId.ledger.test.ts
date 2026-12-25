@@ -346,4 +346,45 @@ describe("/operator/jobs/:jobId/ledger loader：权限门禁", () => {
       "secured",
     ]);
   });
+
+  // 质保分录的 memo 拼了 workerId / operatorId / claim id（app/core/
+  // warranty-claim.ts）：映射成类型键，原文与 id 都不下发（验收标准 2）。
+  it("finance 用 .data 请求：质保分录的 memo 原文（workerId / operatorId）不下发", async () => {
+    const { route } = await loadRoute();
+    const job = await seedJobWithEntries();
+    await state.repo!.appendLedgerEntry({
+      at: new Date("2027-01-05T01:00:00Z"),
+      from: "GUARANTEE",
+      to: "PAYABLE:worker-77",
+      amount: 6000,
+      jobId: job.id,
+      memo: "Repair fee payout for warranty claim claim-5 to worker worker-77",
+    });
+    await state.repo!.appendLedgerEntry({
+      at: new Date("2027-01-05T02:00:00Z"),
+      from: "GUARANTEE",
+      to: "REQUESTER:requester-1",
+      amount: 3000,
+      jobId: job.id,
+      memo: "Guarantee payout for warranty claim claim-5 by operator operator-88",
+    });
+    const cookie = await createOperator("operator-1", "+64210000004", "finance");
+
+    const data = await route.loader(
+      loaderArgs(
+        job.id,
+        { Cookie: cookie },
+        `http://x/operator/jobs/${job.id}/ledger.data`,
+      ),
+    );
+    const serialized = JSON.stringify(data);
+
+    expect(serialized).not.toContain("worker-77");
+    expect(serialized).not.toContain("operator-88");
+    expect(serialized).not.toContain("claim-5");
+    expect(data.rows.slice(-2).map((row) => row.typeKey)).toEqual([
+      "warrantyRepairFee",
+      "warrantyGuarantee",
+    ]);
+  });
 });

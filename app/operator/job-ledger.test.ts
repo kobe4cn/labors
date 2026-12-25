@@ -628,6 +628,57 @@ describe("jobLedgerRows：Dispute 与未知 memo", () => {
   });
 });
 
+describe("jobLedgerRows：质保（warranty claim）分录", () => {
+  // 生产 memo 拼了 claim id / workerId / operatorId（app/core/warranty-claim.ts），
+  // 归「其他」会把原文连同 id 下发（验收标准 2）：各归各的类型键、不留原文。
+  it("质保维修费 / Guarantee 赔付 / Recovery 各得类型键，rawMemo 为 null", () => {
+    const entries: LedgerEntry[] = [
+      entry({
+        id: "w-repair",
+        from: "GUARANTEE",
+        to: "PAYABLE:worker-9",
+        amount: 8000,
+        memo: "Repair fee payout for warranty claim claim-1 to worker worker-9",
+      }),
+      entry({
+        id: "w-guarantee",
+        from: "GUARANTEE",
+        to: "REQUESTER:r-1",
+        amount: 5000,
+        memo: "Guarantee payout for warranty claim claim-1 by operator op-7",
+      }),
+      entry({
+        id: "w-recovery",
+        from: "RECOVERY:worker-9",
+        to: "GUARANTEE",
+        amount: 5000,
+        memo: "Recovery for warranty claim claim-1",
+      }),
+      entry({
+        id: "w-recovery-reassigned",
+        from: "RECOVERY:worker-9",
+        to: "GUARANTEE",
+        amount: 8000,
+        memo: "Recovery for reassigned repair on warranty claim claim-1",
+      }),
+    ];
+
+    const { rows } = jobLedgerRows(JOB, entries, NO_OUTCOMES, [], new Set());
+
+    expect(rows.map((row) => row.typeKey)).toEqual([
+      "warrantyRepairFee",
+      "warrantyGuarantee",
+      "warrantyRecovery",
+      "warrantyRecovery",
+    ]);
+    expect(rows.map((row) => row.rawMemo)).toEqual([null, null, null, null]);
+    const serialized = JSON.stringify(rows);
+    expect(serialized).not.toContain("worker-9");
+    expect(serialized).not.toContain("op-7");
+    expect(serialized).not.toContain("claim-1");
+  });
+});
+
 describe("jobLedgerRows：过滤与排序", () => {
   it("别的 Job 的分录不出现；传入乱序时按时间正序、同一时刻保持传入顺序", () => {
     const entries: LedgerEntry[] = [

@@ -152,6 +152,9 @@ const TYPE_KEY: Record<JobLedgerTypeKey, MessageKey> = {
   acceptance: "operator.jobLedger.type.acceptance",
   dispute: "operator.jobLedger.type.dispute",
   topUp: "operator.jobLedger.type.topUp",
+  warrantyRepairFee: "operator.jobLedger.type.warrantyRepairFee",
+  warrantyGuarantee: "operator.jobLedger.type.warrantyGuarantee",
+  warrantyRecovery: "operator.jobLedger.type.warrantyRecovery",
   other: "operator.jobLedger.type.other",
 };
 

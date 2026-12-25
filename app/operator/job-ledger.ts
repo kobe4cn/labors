@@ -51,6 +51,9 @@ export type JobLedgerTypeKey =
   | "acceptance"
   | "dispute"
   | "topUp"
+  | "warrantyRepairFee"
+  | "warrantyGuarantee"
+  | "warrantyRecovery"
   | "other";
 
 /** 网关退款状态：已退 / 待派发 / 差额 / 网关外登记。三个金额互相说明：
@@ -119,7 +122,10 @@ export function ledgerAccountKind(account: string): LedgerAccountKind {
 }
 
 /** memo → 类型键：生产里出现过的分录各归各位，Refund / Dispute / Top-up
- *  按前缀（同一动作的变体文案一起收进来），其余归 other。 */
+ *  按前缀（同一动作的变体文案一起收进来），其余归 other。
+ *  质保分录（app/core/warranty-claim.ts）的 memo 拼了 claim id、workerId、
+ *  operatorId：必须按前缀收成自己的类型键，不能落到 other（other 会原样
+ *  下发 memo，把 id 暴露出去，验收标准 2）。 */
 export function jobLedgerTypeKey(memo: string): JobLedgerTypeKey {
   if (memo === "Secured Amount") return "securedAmount";
   if (memo === "Service Fee") return "serviceFee";
@@ -130,6 +136,13 @@ export function jobLedgerTypeKey(memo: string): JobLedgerTypeKey {
   if (memo.startsWith("Refund")) return "refund";
   if (memo.startsWith("Dispute:")) return "dispute";
   if (memo.startsWith("Top-up ")) return "topUp";
+  if (memo.startsWith("Repair fee payout for warranty claim ")) {
+    return "warrantyRepairFee";
+  }
+  if (memo.startsWith("Guarantee payout for warranty claim ")) {
+    return "warrantyGuarantee";
+  }
+  if (memo.startsWith("Recovery for ")) return "warrantyRecovery";
   return "other";
 }
 
