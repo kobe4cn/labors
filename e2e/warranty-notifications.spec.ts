@@ -23,6 +23,7 @@ import { cardOf } from "./support/detail-rows";
 import {
   acceptAssignment,
   grabAndCheckIn,
+  PLACEHOLDER_PHOTO,
   publishE2eJob,
   submitEvidence,
 } from "./support/flow";
@@ -350,8 +351,15 @@ test.describe.serial("Warranty Claim 通知", () => {
       `/requester/jobs/${job.id}`,
     );
 
-    // 提交返修：原 Worker 进详情点「Submit repair」。
+    // 提交返修：原 Worker 进详情，选 1 张返修照片（#2925 起必填；动文件
+    // 控件前等 hydrate 翻面 #2642）再点「Submit repair」。
     await openWorkerAssignment(workerA, assignmentId);
+    await expect(
+      workerA.getByText("Take photo", { exact: true }),
+    ).toBeVisible();
+    await workerA
+      .locator('input[name="repairPhotos"]')
+      .setInputFiles([PLACEHOLDER_PHOTO]);
     await workerA
       .getByRole("button", { name: "Submit repair", exact: true })
       .click();

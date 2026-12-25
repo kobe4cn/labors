@@ -31,6 +31,7 @@ import { cardOf, cell, rowsOf } from "./support/detail-rows";
 import {
   acceptAssignment,
   grabAndCheckIn,
+  PLACEHOLDER_PHOTO,
   publishE2eJob,
   submitEvidence,
 } from "./support/flow";
@@ -42,6 +43,12 @@ type Viewport = { width: number; height: number };
 
 const DESKTOP: Viewport = { width: 1280, height: 720 };
 const MOBILE: Viewport = { width: 390, height: 844 };
+
+/** 票面指定的两台手机（#2925）：各检查返修表单与提交后的卡片。 */
+const DEVICES = [
+  { key: "iphone15", viewport: { width: 393, height: 852 } },
+  { key: "pixel8", viewport: { width: 412, height: 915 } },
+] as const;
 
 /**
  * 本文件独有的账号（号码段 …171–174）：发码有 60 秒 / 号码的限频，种子账号在
@@ -194,7 +201,13 @@ function requesterWarranty(page: Page) {
  * 总数，再逐个断言恰好一个。names 为空即「这一块没有按钮」。
  */
 async function expectButtons(scope: Locator, names: readonly string[]) {
-  await expect(scope.getByRole("button")).toHaveCount(names.length);
+  // input[type=file] 在 Chromium 的无障碍树里也是 button 角色（#2925：返修
+  // 表单带照片控件后才出现在这个卡片里），不是可点的动作按钮：数按钮总数
+  // 时与「是 <button> 元素」取交集排除掉；逐名断言不受影响（照片控件的
+  // 可访问名是字段标签，与动作按钮不同名）。
+  await expect(
+    scope.getByRole("button").and(scope.locator("button")),
+  ).toHaveCount(names.length);
   for (const name of names) {
     await expect(scope.getByRole("button", { name, exact: true })).toHaveCount(
       1,
@@ -277,6 +290,33 @@ async function expectWorkerClaim(
   await expect(claims.getByText(status, { exact: true })).toHaveCount(1);
   await expect(claims.getByText(description, { exact: true })).toHaveCount(1);
   await expectButtons(card, buttons);
+}
+
+/**
+ * 提交返修后的 Worker 卡片（#2925）：状态、说明、按钮全没了之外，还有
+ * 自己交的恰好 2 张返修照片（src 都以 /photos/ 开头）和说明原文（有译文
+ * 时原文收进「查看原文」，仍恰好一处）。
+ */
+async function expectWorkerRepairSubmitted(
+  page: Page,
+  description: string,
+  note: string,
+): Promise<void> {
+  await expectWorkerClaim(
+    page,
+    description,
+    "Repair submitted, waiting for the requester's review",
+    [],
+  );
+  const card = cardOf(page, "Warranty Claim");
+  const photos = card.getByAltText("Repair photo");
+  await expect(photos).toHaveCount(2);
+  for (const src of await photos.evaluateAll((imgs) =>
+    imgs.map((img) => img.getAttribute("src")),
+  )) {
+    expect(src).toMatch(/^\/photos\//);
+  }
+  await expect(card.getByText(note, { exact: true })).toHaveCount(1);
 }
 
 /** Operator 的 Claim 详情页：三块（Claim 卡、返修单卡、另派表单）的定位。 */
@@ -419,6 +459,24 @@ async function capture(page: Page, shot: string, viewport: Viewport) {
     page,
     `test-results/warranty-1490-${shot}-${width}-en.png`,
   );
+}
+
+/** 票面指定的两台手机（#2925）：各进一次详情页截一张整页图。 */
+async function captureDevices(
+  page: Page,
+  enter: () => Promise<void>,
+  verify: () => Promise<void>,
+  shot: string,
+): Promise<void> {
+  for (const device of DEVICES) {
+    await page.setViewportSize(device.viewport);
+    await enter();
+    await verify();
+    await fullPageScreenshot(
+      page,
+      `test-results/warranty-1490-${shot}-${device.key}-en.png`,
+    );
+  }
 }
 
 /** 走一步：另一宽度进一次并截图 → 主宽度进一次、截图 → 做动作。 */
@@ -580,8 +638,9 @@ test.describe.serial("质保走通检查", () => {
       },
     });
 
-    // 5. 原 Worker：同一条路进详情，状态 Accepted（返修中），只剩
-    //    「Submit repair」。点了它。
+    // 5. 原 Worker：同一条路进详情，状态 Accepted（返修中），「Submit
+    //    repair」是表单：选 1–5 张返修照片（必填）+ 返修说明（选填）。
+    //    票面两台手机先各截一张表单图；再选 2 张照片、填说明提交（#2925）。
     await step({
       shot: "05-worker-a-accepted",
       page: workerA,
@@ -591,30 +650,55 @@ test.describe.serial("质保走通检查", () => {
           "Submit repair",
         ]),
       act: async () => {
+        await captureDevices(
+          workerA,
+          () => openWorkerAssignment(workerA, assignmentId),
+          () =>
+            expectWorkerClaim(workerA, description, "Repair in progress", [
+              "Submit repair",
+            ]),
+          "flow1-05-worker-a-accepted",
+        );
+        // 动文件控件前等 hydrate 翻面（#2642）：翻面前在原生 input 上设的
+        // 文件会在重建后整个丢掉。一次选 2 张返修照片，说明填中文（说明
+        // 语言按内容识别，与界面语言无关）。
+        await expect(
+          workerA.getByText("Take photo", { exact: true }),
+        ).toBeVisible();
+        await workerA
+          .locator('input[name="repairPhotos"]')
+          .setInputFiles([
+            PLACEHOLDER_PHOTO,
+            { ...PLACEHOLDER_PHOTO, name: "placeholder-2.png" },
+          ]);
+        await workerA
+          .getByLabel("Repair note", { exact: true })
+          .fill("已更换漏水接头");
         await workerA
           .getByRole("button", { name: "Submit repair", exact: true })
           .click();
-        await expectWorkerClaim(
+        await expectWorkerRepairSubmitted(
           workerA,
           description,
-          "Repair submitted, waiting for the requester's review",
-          [],
+          "已更换漏水接头",
         );
         await expectClaimInDb(claimId, "repairSubmitted");
       },
     });
 
-    // 6. 原 Worker：同一条路进详情，状态 Submitted，按钮全没了。
+    // 6. 原 Worker：同一条路进详情，状态 Submitted，按钮全没了；卡片列出
+    //    自己交的 2 张返修照片和说明。票面两台手机再各截一张提交后的卡片。
     await step({
       shot: "06-worker-a-submitted",
       page: workerA,
       enter: () => openWorkerAssignment(workerA, assignmentId),
-      verify: () =>
-        expectWorkerClaim(
+      verify: () => expectWorkerRepairSubmitted(workerA, description, "已更换漏水接头"),
+      act: () =>
+        captureDevices(
           workerA,
-          description,
-          "Repair submitted, waiting for the requester's review",
-          [],
+          () => openWorkerAssignment(workerA, assignmentId),
+          () => expectWorkerRepairSubmitted(workerA, description, "已更换漏水接头"),
+          "flow1-06-worker-a-submitted",
         ),
     });
 

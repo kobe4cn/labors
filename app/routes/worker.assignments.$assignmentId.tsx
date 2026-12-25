@@ -88,6 +88,7 @@ import { DEFAULT_MIN_PHOTOS } from "../core/photo-limits";
 import { warrantyEndsAt } from "../core/warranty";
 import {
   MAX_CLAIM_DESCRIPTION_LENGTH,
+  MAX_REPAIR_PHOTOS,
   type WarrantyClaimStatus,
 } from "../core/warranty-claim";
 import { isPlausibleId } from "../core/ids";
@@ -144,6 +145,10 @@ import {
   parseVariationForm,
   type VariationFieldErrors,
 } from "../worker/variation-form";
+import {
+  parseRepairForm,
+  type RepairFieldErrors,
+} from "../worker/repair-form";
 
 /** GeoFix 下发前的串行化：capturedAt 转 ISO 字符串，组件里 new Date 还原。 */
 type SerializedGeoFix = {
@@ -201,13 +206,18 @@ function OpenInMapsLink({ href, lang }: { href: string; lang: Lang }) {
 }
 
 /** 返修区块下发给页面的一条 Warranty Claim（#1569）：只有展示要用的
- *  字段，不带 requesterId / workerId。 */
+ *  字段，不带 requesterId / workerId。repairPhotos / repairNote 是提交
+ *  返修后的凭证（#2925）：src 只带 `/photos/<ref>` 形式，说明按阅读者
+ *  语言附译文（没有译文时不留键，写法同上面的 translated）。 */
 type WarrantyClaimView = {
   id: string;
   status: WarrantyClaimStatus;
   raisedAt: string;
   description: { text: string; lang: string };
   translated?: string;
+  repairPhotos: Array<{ src: string }>;
+  repairNote?: { text: string; lang: string };
+  translatedRepairNote?: string;
 };
 
 /** 返修区块的三个 intent：回应两个（#1569）、提交返修（#1582）。409 的
@@ -537,6 +547,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const warrantyClaims: WarrantyClaimView[] = [];
   for (const claim of claims) {
     const translated = await translateContent(claim.description, lang);
+    // 返修凭证（#2925）：照片 src 与打回照片同一写法；说明的译文排在
+    // Claim 说明之后串行 await（#806），不新增查库。
+    const translatedRepairNote =
+      claim.repairNote === undefined
+        ? undefined
+        : await translateContent(claim.repairNote, lang);
     warrantyClaims.push({
       id: claim.id,
       status: claim.status,
@@ -547,6 +563,21 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       },
       // 没有译文时不放键（序列化后与 undefined 同形）。
       ...(translated === undefined ? {} : { translated }),
+      // 没提交过返修（open 等）时是空列表。
+      repairPhotos: (claim.repairPhotoRefs ?? []).map((ref) => ({
+        src: `/photos/${ref}`,
+      })),
+      ...(claim.repairNote === undefined
+        ? {}
+        : {
+            repairNote: {
+              text: claim.repairNote.text,
+              lang: claim.repairNote.lang,
+            },
+            ...(translatedRepairNote === undefined
+              ? {}
+              : { translatedRepairNote }),
+          }),
     });
   }
   const byRef = capturedAtByRef(assignment);
@@ -935,6 +966,20 @@ type RouteVariationFieldErrors = Omit<
 };
 
 /**
+ * action 各表单 400 带回的 fieldErrors 的联合（键互不重叠）：页面与
+ * 返修卡片都逐键用 in 判存在再取值（联合类型收窄），运行时语义同直接
+ * 访问。返修卡片只按 repairPhoto / repairNote 两个键取（#2925）；评分
+ * 的 { score } 是 action 里的内联字面量（没有对应的表单层类型）。
+ */
+type RouteFieldErrors =
+  | EvidenceFieldErrors
+  | RouteVariationFieldErrors
+  | DisputeFieldErrors
+  | NoShowAppealFieldErrors
+  | RepairFieldErrors
+  | { score?: "invalid" };
+
+/**
  * Core 拒绝 Variation 提出（累计上限 #642、英文版本 #931）：400 对应
  * 字段错误，形状与表单校验错误一致（组件按同一 key 渲染字典文案）。
  * 必须在 conflictOrRethrow 之前判断——被拒时单子仍是 checkedIn 且无
@@ -1305,7 +1350,18 @@ export async function action({ request, params }: Route.ActionArgs) {
       } else if (claimIntent === "refuseWarrantyClaim") {
         await commands.refuseWarrantyClaim(claimId);
       } else {
-        await commands.submitWarrantyRepair(claimId);
+        // 提交返修（#2925）：解析放在归属检查之后——形状没过就 404 的
+        // 用例不用带照片。失败 400 只带字段错误码，不回显提交值（照片
+        // 与说明都可能含隐私内容）。input 从本票起每次都带（#2926 再把
+        // commands 的 input 改成必填）。
+        const parsed = await parseRepairForm(fd, lang);
+        if (!parsed.ok) {
+          return data({ fieldErrors: parsed.fieldErrors }, { status: 400 });
+        }
+        await commands.submitWarrantyRepair(claimId, {
+          ...(parsed.note === undefined ? {} : { note: parsed.note }),
+          photos: parsed.photos,
+        });
       }
       return redirect(`/worker/assignments/${params.assignmentId}`);
     } catch (error) {
@@ -1604,14 +1660,38 @@ function WarrantyClaimsCard({
   lang,
   claims,
   conflictIntent,
+  fieldErrors,
   busy,
 }: {
   lang: Lang;
   claims: WarrantyClaimView[];
   /** 撞上 409 的那个 intent；没有冲突时 undefined。 */
   conflictIntent: WarrantyClaimIntent | undefined;
+  /** action 400 带回的字段错误（#2925）：只按 repairPhoto / repairNote
+   *  两个键取值（in 收窄，写法同页面其他字段错误）。 */
+  fieldErrors: RouteFieldErrors | undefined;
   busy: boolean;
 }) {
+  // 提交返修表单的字段错误文案：错误码是固定集合，字典 key 直接拼
+  //（同页面其他表单的写法）。
+  const repairPhotoError =
+    fieldErrors !== undefined &&
+    "repairPhoto" in fieldErrors &&
+    fieldErrors.repairPhoto !== undefined
+      ? t(
+          lang,
+          `worker.assignment.warranty.repair.error.photo.${fieldErrors.repairPhoto}`,
+        )
+      : undefined;
+  const repairNoteError =
+    fieldErrors !== undefined &&
+    "repairNote" in fieldErrors &&
+    fieldErrors.repairNote !== undefined
+      ? t(
+          lang,
+          `worker.assignment.warranty.repair.error.note.${fieldErrors.repairNote}`,
+        )
+      : undefined;
   return (
     <Card>
       <h3 className="text-base font-semibold">
@@ -1648,9 +1728,7 @@ function WarrantyClaimsCard({
               </div>
             </div>
             {/* 只有 open 的 Claim 能回应：接受 / 拒绝之后（以及已结束的
-                Claim）按钮消失。两个表单只差 intent，各带隐藏的 claimId。
-                提交返修（#1582）同理：只有 accepted（返修中）的那张有，
-                提交之后和已结束的 Claim 都没有。 */}
+                Claim）按钮消失。两个表单只差 intent，各带隐藏的 claimId。 */}
             {claim.status === "open" && (
               <div className="flex flex-wrap gap-2">
                 <Form method="post">
@@ -1677,19 +1755,111 @@ function WarrantyClaimsCard({
                 </Form>
               </div>
             )}
+            {/* 提交返修（#2925）：accepted（返修中）的那张带照片（必填，
+                1–MAX_REPAIR_PHOTOS 张）加说明（选填）的表单，不再是单独
+                的按钮。encType 让文件以 multipart 提交；不套
+                GeoLocatingForm——返修不采集定位。提交之后和已结束的
+                Claim 都没有这个表单。 */}
             {claim.status === "accepted" && (
-              <Form method="post">
+              <Form
+                method="post"
+                encType="multipart/form-data"
+                className="mt-1 flex flex-col gap-3"
+              >
                 <input
                   type="hidden"
                   name="intent"
                   value="submitWarrantyRepair"
                 />
                 <input type="hidden" name="claimId" value={claim.id} />
-                <Button type="submit" disabled={busy}>
-                  {t(lang, "worker.assignment.warranty.submitRepair")}
-                </Button>
+                <Field
+                  label={t(
+                    lang,
+                    "worker.assignment.warranty.repair.photoLabel",
+                  )}
+                  error={repairPhotoError}
+                >
+                  {(control) => (
+                    <CameraPhotoInput
+                      name="repairPhotos"
+                      lang={lang}
+                      required
+                      maxCount={MAX_REPAIR_PHOTOS}
+                      {...control}
+                    />
+                  )}
+                </Field>
+                <Field
+                  label={t(
+                    lang,
+                    "worker.assignment.warranty.repair.noteLabel",
+                  )}
+                  help={t(lang, "worker.assignment.warranty.repair.noteHint")}
+                  error={repairNoteError}
+                >
+                  {(control) => (
+                    <Textarea
+                      name="repairNote"
+                      maxLength={MAX_CLAIM_DESCRIPTION_LENGTH}
+                      {...control}
+                    />
+                  )}
+                </Field>
+                <div>
+                  <Button type="submit" disabled={busy}>
+                    {t(lang, "worker.assignment.warranty.submitRepair")}
+                  </Button>
+                </div>
               </Form>
             )}
+            {/* 提交后的凭证（#2925）：缩略图与说明。照片 src 是 loader
+                下发的 `/photos/<ref>`（#2924 的返修分支：原 Worker 一直
+                能看自己提交的）；水印不渲染「未提供定位」（#40 决定
+                2-A，写法同打回照片）；说明按阅读者语言显示译文，没有
+                译文时只有原文。 */}
+            {claim.status === "repairSubmitted" &&
+              (claim.repairPhotos.length > 0 ||
+                claim.repairNote !== undefined) && (
+                <div className="mt-1 flex flex-col gap-2">
+                  {claim.repairPhotos.length > 0 && (
+                    <div className="flex flex-col gap-2">
+                      <h4 className="text-sm font-medium">
+                        {t(
+                          lang,
+                          "worker.assignment.warranty.repair.photoTitle",
+                        )}
+                      </h4>
+                      {claim.repairPhotos.map((photo) => (
+                        <PhotoWatermark
+                          key={photo.src}
+                          src={photo.src}
+                          alt={t(
+                            lang,
+                            "worker.assignment.warranty.repair.photoAlt",
+                          )}
+                          location={undefined}
+                          lang={lang}
+                          showNoLocation={false}
+                        />
+                      ))}
+                    </div>
+                  )}
+                  {claim.repairNote !== undefined && (
+                    <div>
+                      <h4 className="text-sm font-medium">
+                        {t(lang, "worker.assignment.warranty.repair.noteTitle")}
+                      </h4>
+                      <div className="mt-1 text-sm text-foreground">
+                        <TranslatedText
+                          lang={lang}
+                          original={claim.repairNote.text}
+                          translated={claim.translatedRepairNote}
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
           </li>
         ))}
       </ul>
@@ -2172,6 +2342,7 @@ export default function WorkerAssignmentPage() {
           lang={lang}
           claims={warrantyClaims}
           conflictIntent={warrantyClaimConflictIntent}
+          fieldErrors={fieldErrors}
           busy={busy}
         />
       )}
