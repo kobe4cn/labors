@@ -163,7 +163,7 @@ async function fullShotAtViewport(
   });
 }
 
-test("Worker 偏离约 3.5 km 签到：确认弹窗显示公里不显示米数，两视口截图（#2847）", async (_fixtures, testInfo) => {
+test("Worker 偏离约 3.5 km 签到：确认弹窗显示公里不显示米数，两视口截图（#2847）", async ({}, testInfo) => {
   test.setTimeout(180_000);
   // 期望公里数按弹窗同一口径现算（formatExactDistance：米数 Math.round 后
   // toFixed(1)），不写死距离值；坐标选在「约 3.5 km」量级（票面场景），
@@ -251,7 +251,7 @@ test("Worker 偏离约 3.5 km 签到：确认弹窗显示公里不显示米数�
   }
 });
 
-test("Operator 下带到期日的 Ban：Worker 打开 Jobs 横幅显示同一天（含当天）无时刻，两视口截图（#2847）", async (_fixtures, testInfo) => {
+test("Operator 下带到期日的 Ban：Worker 打开 Jobs 横幅显示同一天（含当天）无时刻，两视口截图（#2847）", async ({}, testInfo) => {
   test.setTimeout(180_000);
   // 到期日取 NZ 今天 + 7 天（现算，不写死日期；+7 天怎么跨 NZ 午夜都不会
   // 撞「必须晚于今天」的 400，#2299）。
