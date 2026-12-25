@@ -1713,6 +1713,239 @@ describe("/worker/jobs 可见性（#387，ADR 0009）", () => {
     }
   });
 
+  // #2808（UAT4 X4）：只缺 Equipment 是 ADR 0009 的唯一例外——页面与
+  // .data 都 200，但 loader 数据只有 kind / lang / missingEquipment，
+  // 不带 Job 的任何字段（标题、价格、描述、地址都不存在）。
+  it("只缺 Equipment：列表不含、页面与 .data 都 200 且只有 kind / lang / missingEquipment，Grab 的 action 照旧 404（#2808）", async () => {
+    const { detail, list, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!, undefined, {
+      requiredEquipment: ["van"],
+    });
+    // seedWorkerRouteUsers 给全部装备；改成没有 van（Category 与
+    // Service Area 照旧符合，唯一不可见原因是缺 Equipment）。
+    await workerRouteState.repo!.saveWorkerProfile({
+      userId: "worker-1",
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      categoryIds: ["general-repair"],
+      equipment: ["car", "ute"],
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 抢单列表照旧不出现这张单（设计行为不变，GLOSSARY「Equipment」）。
+    const rows = (await list.loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as { rows: Array<{ id: string }> };
+    expect(rows.rows.map((row) => row.id)).not.toContain(job.id);
+
+    for (const url of [
+      `http://x/worker/jobs/${job.id}`,
+      `http://x/worker/jobs/${job.id}.data`,
+    ]) {
+      const result = (await detail.loader({
+        request: new Request(url, { headers: { Cookie: cookie } }),
+        params: { jobId: job.id },
+        context: {},
+      } as Route.LoaderArgs)) as Record<string, unknown>;
+      expect(result).toEqual({
+        kind: "equipmentMissing",
+        lang: "en",
+        missingEquipment: ["van"],
+      });
+    }
+
+    // POST Grab 照旧 404（说明卡不放行抢单），Job 仍 open、没有 Assignment。
+    for (const args of [
+      actionArgs(job.id, { Cookie: cookie }),
+      actionDataArgs(job.id, cookie),
+    ]) {
+      const caught = await catchThrown(() => detail.action(args));
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    }
+    expect((await workerRouteState.repo!.getJob(job.id))?.status).toBe("open");
+    expect(await workerRouteState.repo!.listAssignments()).toEqual([]);
+  });
+
+  // AC3：同一张单、同一个 Worker——在 /worker/me 补上 Van（等价于
+  // saveWorkerProfile 补齐装备）之前是说明卡，补上后同一链接走完整
+  // 详情，Grab 的 action 放行并建立 Assignment。
+  it("补上 Equipment 后再打开同一链接：完整详情 + Grab 放行 302 到 Assignment（#2808）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!, undefined, {
+      requiredEquipment: ["van"],
+    });
+    await workerRouteState.repo!.saveWorkerProfile({
+      userId: "worker-1",
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      categoryIds: ["general-repair"],
+      equipment: ["car", "ute"],
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const loaderCall = () =>
+      detail.loader({
+        request: new Request(`http://x/worker/jobs/${job.id}`, {
+          headers: { Cookie: cookie },
+        }),
+        params: { jobId: job.id },
+        context: {},
+      } as Route.LoaderArgs) as Promise<Record<string, unknown>>;
+
+    // 补之前：说明卡。
+    expect(await loaderCall()).toEqual({
+      kind: "equipmentMissing",
+      lang: "en",
+      missingEquipment: ["van"],
+    });
+
+    // 补上 Van 保存后再打开同一链接：完整详情（title 等字段都下发）。
+    await workerRouteState.repo!.saveWorkerProfile({
+      userId: "worker-1",
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      categoryIds: ["general-repair"],
+      equipment: ["car", "ute", "van"],
+    });
+    const after = await loaderCall();
+    expect(after.kind).toBe("detail");
+    expect(after.title).toBe("Garden tidy-up");
+
+    // Grab 放行：302 到 Assignment 详情，Assignment 已建立。
+    const result = await detail.action(
+      actionArgs(job.id, { Cookie: cookie }, { form: GRAB_FORM }),
+    );
+    expect(result).toBeInstanceOf(Response);
+    expect((result as Response).status).toBe(302);
+    const assignments = await workerRouteState.repo!.listAssignments();
+    expect(assignments).toHaveLength(1);
+    expect(assignments[0].workerId).toBe("worker-1");
+    expect(assignments[0].jobId).toBe(job.id);
+    expect((result as Response).headers.get("Location")).toBe(
+      `/worker/assignments/${assignments[0].id}`,
+    );
+  });
+
+  // 同时有别的不可见原因时说明卡不放行：仍 404，不借说明卡泄露原因
+  //（#2808 AC2）。每条都测列表不含、页面与 .data 请求 404、Grab 的
+  // action 404。
+  it.each([
+    {
+      label: "被该 Requester Block",
+      prepare: async () => {
+        await workerRouteState.repo!.setRequesterMark(
+          "requester-1",
+          "worker-1",
+          "block",
+        );
+      },
+      workerId: "worker-1",
+    },
+    {
+      label: "不在 Service Area",
+      prepare: async () => {
+        await workerRouteState.repo!.saveWorkerProfile({
+          userId: "worker-1",
+          homeSuburb: "Riccarton",
+          homeCity: "Christchurch",
+          radiusKm: 50,
+          categoryIds: ["general-repair"],
+          equipment: ["car", "ute"],
+        });
+      },
+      workerId: "worker-1",
+    },
+    {
+      label: "Category 不符",
+      prepare: async () => {
+        await workerRouteState.repo!.saveWorkerProfile({
+          userId: "worker-1",
+          homeSuburb: "Ōtāhuhu",
+          homeCity: "Auckland",
+          radiusKm: 50,
+          // Job 是 general-repair，资料只留 gardening。
+          categoryIds: ["gardening"],
+          equipment: ["car", "ute"],
+        });
+      },
+      workerId: "worker-1",
+    },
+    {
+      label: "Favorite 专属期内",
+      prepare: async (jobId: string) => {
+        // 夹具时钟 2027-01-10T08:00Z：专属期到 08:30Z，非 Favorite 的
+        // worker-2 hidden（写法照 #742 回归用例）。
+        await workerRouteState.repo!.saveJobOpenPhase(jobId, {
+          favoriteUntil: new Date("2027-01-10T08:30:00.000Z"),
+          priorityUntil: new Date("2027-01-10T09:00:00.000Z"),
+        });
+      },
+      workerId: "worker-2",
+    },
+    {
+      label: "Job 不是 open",
+      prepare: async () => {},
+      workerId: "worker-1",
+      status: "grabbed" as const,
+    },
+  ])(
+    "缺 Equipment 且 $label：列表不含、页面与 .data 都 404，Grab 的 action 也 404（#2808）",
+    async ({ label: _label, prepare, workerId, status }) => {
+      const { detail, list, commitLogin } = await loadRoutes();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const job = await seedOpenJob(
+        workerRouteState.repo!,
+        undefined,
+        status === undefined
+          ? { requiredEquipment: ["van"] }
+          : { requiredEquipment: ["van"], status },
+      );
+      // 两种 Worker 都改成没有 van：不可见原因是 Equipment + prepare
+      // 里那一条，不掺别的。
+      await workerRouteState.repo!.saveWorkerProfile({
+        userId: workerId,
+        homeSuburb: "Ōtāhuhu",
+        homeCity: "Auckland",
+        radiusKm: 50,
+        categoryIds: ["general-repair"],
+        equipment: ["car", "ute"],
+      });
+      await prepare(job.id);
+      const cookie = await commitLogin(new Request("http://x/"), workerId);
+
+      const rows = (await list.loader(
+        jobsLoaderArgs({ Cookie: cookie }),
+      )) as { rows: Array<{ id: string }> };
+      expect(rows.rows.map((row) => row.id)).not.toContain(job.id);
+
+      for (const url of [
+        `http://x/worker/jobs/${job.id}`,
+        `http://x/worker/jobs/${job.id}.data`,
+      ]) {
+        const caught = await catchThrown(() =>
+          detail.loader({
+            request: new Request(url, { headers: { Cookie: cookie } }),
+            params: { jobId: job.id },
+            context: {},
+          } as Route.LoaderArgs),
+        );
+        expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+      }
+
+      for (const args of [
+        actionArgs(job.id, { Cookie: cookie }),
+        actionDataArgs(job.id, cookie),
+      ]) {
+        const caught = await catchThrown(() => detail.action(args));
+        expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+      }
+    },
+  );
+
   it("没有资料的 Worker 看不到任何 Job：列表空、详情 404；旧 Job（无 Category 快照）对有资料的 Worker 也不可见", async () => {
     const { detail, list, commitLogin } = await loadRoutes();
     await seedWorkerRouteUsers(workerRouteState.repo!);
