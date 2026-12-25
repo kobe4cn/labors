@@ -1,0 +1,356 @@
+// Worker 接单受限场景（#2844，父票 #2815 的 Scenario）：
+// 场景一：新 Worker 抢单后连续放弃 3 次（7 天内 ≥3 次触发 Reliability
+//   暂停，app/core/reliability.ts）→ Jobs 列表顶部出现受限横幅（原因
+//   abandonment + NZ 恢复时刻）→ 从列表点进一张 open 的 Job，详情页是
+//   同一原因、同一恢复时刻的拦截文案，Grab 按钮禁用。
+// 场景二：签证过期的已核验 Worker 打开 /worker/me，身份核验入口旁显示
+//   警示色状态 → 点入口进 /worker/identity：不再出现「You can grab
+//   jobs」，出现重新提交提示与链到提交表单的警示卡片。
+//
+// 截图（#2844 验收标准 2）：Jobs 横幅、Job 详情拦截、/worker/identity
+// 警示卡、/worker/me 身份状态四处，iPhone 15（393×852）与 Pixel 8
+// （412×915，DPR 2.625；iPhone 15 DPR 3）各一张（共 8 张），断言目标元素完整在视口内、页面无横向
+// 溢出；文件存 test-results 并挂成测试附件，供 PR 的 Browser check 引用。
+//
+// 单点行为（横幅与拦截文案矩阵、恢复时刻的换算、409 拒绝、多原因优先
+// 级、zh-CN 文案、工作权利过期 / 缺失的其余组合）由 main-flow 的 #898 /
+// #746 / #2841 / #2842 / #2843 用例覆盖，这里只走用户路径与截图，不重
+// 复逐字比 zh-CN。账号（号段 +64210002844x）归本文件专用；发码 60 秒
+// 限频，每个账号整场只登录一次，换视口用 storageState 新建 context，
+// 不重新登录。
+import { expect, test, type Browser, type BrowserContext, type Locator, type Page, type TestInfo } from "@playwright/test";
+
+import { formatDateTime, localDayKey } from "../app/i18n/datetime";
+import { PRESET_CATEGORIES } from "../app/core/category";
+import { EQUIPMENT_IDS } from "../app/core/equipment";
+import { PostgresIdentityVerificationStore } from "../app/db/postgres-identity-verification-store";
+
+import { marketplace, pool, rawRepo, repo } from "./support/db";
+import { abandon, grab, publishE2eJob } from "./support/flow";
+import { pngSize } from "./support/job-map";
+import { loginSoon } from "./support/login";
+
+/** 本文件专用账号（号段 +64210002844x，避开 main-flow 的 IV_* 号段）。 */
+const SUSPENDED_WORKER_ID = "worker-2844-suspended";
+const SUSPENDED_PHONE = "+642100028441";
+const EXPIRED_WORKER_ID = "worker-2844-expired";
+const EXPIRED_PHONE = "+642100028442";
+
+// 用 requester-1 发的单进公共池：标题带本票专用前缀，列表里按标题定位。
+const TITLE_PREFIX = "E2E 2844";
+
+type Viewport = { width: number; height: number };
+
+/** 票面指定的两台手机（#2844 验收标准 2）。 */
+const IPHONE_15: Viewport = { width: 393, height: 852 };
+const PIXEL_8: Viewport = { width: 412, height: 915 };
+const DEVICES = [
+  { key: "iphone15", viewport: IPHONE_15, dpr: 3 },
+  { key: "pixel8", viewport: PIXEL_8, dpr: 2.625 },
+] as const;
+
+type StorageState = Awaited<ReturnType<BrowserContext["storageState"]>>;
+
+/**
+ * 手机视口截图（写法照 identity-verification-scenario 的 takeShot）：
+ * 先把 focus 滚进视口、断言 focus 与 alsoVisible 都完整在视口里（ratio
+ * 1：不被折叠、不被遮挡）、页面无横向溢出，再截视口图；断言 PNG 尺寸
+ * 等于机型视口 × DPR，存 outputPath 并挂成附件。
+ */
+async function takeShot(
+  testInfo: TestInfo,
+  name: string,
+  page: Page,
+  viewport: Viewport,
+  dpr: number,
+  options: { focus: Locator; alsoVisible?: Locator[] },
+): Promise<void> {
+  const file = testInfo.outputPath(name);
+  await options.focus.scrollIntoViewIfNeeded();
+  for (const locator of [options.focus, ...(options.alsoVisible ?? [])]) {
+    await expect(locator).toBeInViewport({ ratio: 1 });
+  }
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () => document.documentElement.scrollWidth <= window.innerWidth,
+      ),
+    )
+    .toBe(true);
+  await page.screenshot({ path: file });
+  const size = await pngSize(file);
+  // 按机型 DPR 出图：PNG 像素 = 视口 × DPR（Pixel 8 的 2.625 会有半像素取整）。
+  expect(Math.abs(size.width - viewport.width * dpr), name).toBeLessThanOrEqual(1);
+  expect(Math.abs(size.height - viewport.height * dpr), name).toBeLessThanOrEqual(1);
+  await testInfo.attach(name.replace(/\.png$/, ""), {
+    path: file,
+    contentType: "image/png",
+  });
+}
+
+/** 每个账号整场只登录一次：登录后存 storageState 给换视口的 context 用。 */
+async function loginAndSaveState(
+  browser: Browser,
+  phone: string,
+  redirectTo: string,
+): Promise<StorageState> {
+  const context = await browser.newContext({ viewport: IPHONE_15 });
+  try {
+    const page = await context.newPage();
+    await loginSoon(page, phone, redirectTo);
+    return await context.storageState();
+  } finally {
+    await context.close();
+  }
+}
+
+/**
+ * 造「签证过期的已核验 Worker」（造法照 main-flow 的 #2842 用例）：
+ * rawRepo 建号不带核验记录，手工提交并通过一条 open_work_visa 记录（要
+ * 带 visaNumberEnc），通过时签证未到期，之后用 SQL 把到期日改成 NZ 当地
+ * 的昨天。超时重启 worker 后 beforeAll 会重跑：先删本 Worker 的核验行
+ * （专用账号，删的是本文件自己造的数据），否则 submit 撞
+ * one_pending_per_worker 约束。
+ */
+async function seedWorkRightsExpired(
+  workerId: string,
+  phone: string,
+): Promise<void> {
+  const store = new PostgresIdentityVerificationStore(pool);
+  await pool.query(
+    "delete from worker_identity_verifications where worker_id = $1",
+    [workerId],
+  );
+  const yesterday = localDayKey(new Date(Date.now() - 24 * 60 * 60 * 1000));
+  const submitted = await store.submit({
+    id: crypto.randomUUID(),
+    workerId,
+    documentType: "passport",
+    expiresOn: "2099-12-31",
+    idPhotoRef: `e2e-2844-id-${crypto.randomUUID()}`,
+    selfieRef: `e2e-2844-selfie-${crypto.randomUUID()}`,
+    submittedAt: new Date(),
+    workRightsType: "open_work_visa",
+  });
+  if (!submitted.ok) throw new Error(`submit: ${submitted.error}`);
+  const reviewed = await store.review(submitted.record.id, {
+    verified: true,
+    reviewerId: "operator-1",
+    at: new Date(),
+    legalNameEnc: "v1:AAAAAAAAAAAAAAAA:BBBBBBBBBBBBBBBBBBBBBB==:RTJlTGVnYWxOYW1l",
+    idNumberEnc: "v2:CCCCCCCCCCCCCCCC:DDDDDDDDDDDDDDDDDDDDDD==:RTJlSWROdW1iZXI=",
+    visaExpiresOn: "2099-01-01",
+    visaNumberEnc:
+      "v2:EEEEEEEEEEEEEEEE:FFFFFFFFFFFFFFFFFFFFFF==:RTJlVmlzYU51bQ==",
+  });
+  if (!reviewed.ok) throw new Error(`review: ${reviewed.error}`);
+  await pool.query(
+    "update worker_identity_verifications set visa_expires_on = $2 where id = $1",
+    [submitted.record.id, yesterday],
+  );
+}
+
+test.describe.serial("Worker 接单受限场景", () => {
+  let suspendedState: StorageState;
+  let expiredState: StorageState;
+  let blockedJobId = "";
+  let blockedJobTitle = "";
+
+  test.beforeAll(async ({ browser }) => {
+    test.setTimeout(240_000);
+
+    // ---- 场景一：暂停的 Worker（repo 建号自带未过期的 verified 记录，
+    // #2518）+ 完整 Worker 资料（缺资料列表会出资料不全提示、单子可能
+    // 不显示）。----
+    if ((await repo.getUser(SUSPENDED_WORKER_ID)) === undefined) {
+      await repo.createUser({
+        id: SUSPENDED_WORKER_ID,
+        phone: SUSPENDED_PHONE,
+        role: "worker",
+      });
+    }
+    await rawRepo.saveWorkerProfile({
+      userId: SUSPENDED_WORKER_ID,
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+      equipment: [...EQUIPMENT_IDS],
+    });
+    // 连造三次「抢了就放弃」（时间窗在明天，light 档）即触发 7 天内 3 次
+    // 的暂停（写法同 main-flow 的 #898 用例）。重跑时已暂停就不再连抢连
+    // 放（事件翻倍会让恢复时刻后移），只补发第 4 张用来点进详情的单；
+    // 上一轮遗留的同名 open 单先撤掉，列表按标题定位才能锚定唯一。
+    // 判断用 grabBlock：暂停到期后 suspensionCause 仍在（reliability.ts）。
+    const existing = await marketplace().getReliability(SUSPENDED_WORKER_ID);
+    if (existing.grabBlock !== "suspended") {
+      for (let i = 1; i <= 3; i++) {
+        const job = await publishE2eJob(
+          "requester-1",
+          `${TITLE_PREFIX} abandon job ${i}`,
+        );
+        const assignment = await grab(SUSPENDED_WORKER_ID, job.id);
+        await abandon(SUSPENDED_WORKER_ID, assignment.id);
+      }
+    }
+    const stale = await pool.query<{ id: string }>(
+      "select id from jobs where title = $1 and status = 'open' and requester_id = 'requester-1'",
+      [`${TITLE_PREFIX} blocked job`],
+    );
+    for (const row of stale.rows) {
+      await marketplace().cancelJob("requester-1", row.id);
+    }
+    const blocked = await publishE2eJob(
+      "requester-1",
+      `${TITLE_PREFIX} blocked job`,
+    );
+    blockedJobId = blocked.id;
+    blockedJobTitle = blocked.title;
+    suspendedState = await loginAndSaveState(
+      browser,
+      SUSPENDED_PHONE,
+      "/worker/jobs",
+    );
+
+    // ---- 场景二：签证过期的已核验 Worker（rawRepo 建号不带核验记录）。
+    // ----
+    if ((await rawRepo.getUser(EXPIRED_WORKER_ID)) === undefined) {
+      await rawRepo.createUser({
+        id: EXPIRED_WORKER_ID,
+        phone: EXPIRED_PHONE,
+        role: "worker",
+      });
+    }
+    await rawRepo.saveWorkerProfile({
+      userId: EXPIRED_WORKER_ID,
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+      equipment: [...EQUIPMENT_IDS],
+    });
+    await seedWorkRightsExpired(EXPIRED_WORKER_ID, EXPIRED_PHONE);
+    expiredState = await loginAndSaveState(browser, EXPIRED_PHONE, "/worker/me");
+  });
+
+  test("场景一：暂停 Worker 在 Jobs 列表看到受限横幅、点进详情看到同一原因的拦截文案且按钮禁用，两种机型截图（#2844）", async ({
+    browser,
+  }, testInfo) => {
+    // 原因与恢复时刻都从库里读：三次全是放弃（没有 No-show）按
+    // abandonment 当原因，恢复时刻 = 窗口内最近一次放弃 + 7 天，页面
+    // 文案按 formatDateTime（Pacific/Auckland）逐字比对，不按墙钟算。
+    const reliability = await marketplace().getReliability(SUSPENDED_WORKER_ID);
+    expect(reliability.suspensionCause).toBe("abandonment");
+    const suspendedText = `You've abandoned jobs too many times recently, so you can't grab new jobs until ${formatDateTime(reliability.suspendedUntil!, "en")}.`;
+
+    for (const device of DEVICES) {
+      const context = await browser.newContext({
+        viewport: device.viewport,
+        deviceScaleFactor: device.dpr,
+        storageState: suspendedState,
+      });
+      try {
+        const page = await context.newPage();
+        await page.goto("/worker/jobs");
+        // 横幅存在且唯一，先锚定再比文案（#1101）。
+        const banner = page.locator("#suspension");
+        await expect(banner).toHaveCount(1);
+        await expect(banner.locator("p")).toHaveText([
+          "Grabbing new jobs is temporarily limited",
+          suspendedText,
+        ]);
+        await takeShot(
+          testInfo,
+          `2844-jobs-banner-${device.key}.png`,
+          page,
+          device.viewport,
+          device.dpr,
+          { focus: banner },
+        );
+
+        // 从列表点进第 4 张 open 的单（整张卡是一个链接，按标题锚定唯一）。
+        const card = page
+          .getByRole("link")
+          .filter({ hasText: blockedJobTitle });
+        await expect(card).toHaveCount(1);
+        await card.click();
+        await expect(page).toHaveURL(
+          new RegExp(`/worker/jobs/${blockedJobId}$`),
+        );
+        const alert = page.getByRole("alert");
+        await expect(alert).toHaveCount(1);
+        await expect(alert).toHaveText(suspendedText);
+        const grabButton = page.getByRole("button", { name: "Grab this job" });
+        await expect(grabButton).toBeDisabled();
+        await takeShot(
+          testInfo,
+          `2844-job-detail-blocked-${device.key}.png`,
+          page,
+          device.viewport,
+          device.dpr,
+          { focus: alert, alsoVisible: [grabButton] },
+        );
+      } finally {
+        await context.close();
+      }
+    }
+  });
+
+  test("场景二：签证过期的已核验 Worker 在「我的」页看到警示状态，核验页不说可以接单、出现重新提交提示，两种机型截图（#2844）", async ({
+    browser,
+  }, testInfo) => {
+    for (const device of DEVICES) {
+      const context = await browser.newContext({
+        viewport: device.viewport,
+        deviceScaleFactor: device.dpr,
+        storageState: expiredState,
+      });
+      try {
+        const page = await context.newPage();
+        await page.goto("/worker/me");
+        // 身份核验入口旁的状态文字变警示色（先锚定 entry 再取内部 testid）。
+        const entry = page.getByTestId("identity-entry");
+        await expect(entry).toHaveCount(1);
+        const status = entry.getByTestId("identity-status");
+        await expect(status).toHaveText("Work rights expired, submit again");
+        await expect(status).toHaveClass(/text-destructive/);
+        await takeShot(
+          testInfo,
+          `2844-me-expired-${device.key}.png`,
+          page,
+          device.viewport,
+          device.dpr,
+          { focus: entry },
+        );
+
+        // 点身份核验入口进核验页：不出现「You can grab jobs」，警示卡片
+        // 链到提交表单（否定断言先锚定目标，#1101）。
+        await entry
+          .getByRole("link", { name: "Identity verification" })
+          .click();
+        await expect(page).toHaveURL(/\/worker\/identity$/);
+        const blocked = page.getByTestId("work-rights-blocked");
+        await expect(blocked).toHaveCount(1);
+        await expect(
+          blocked.getByRole("link", { name: "Submit again" }),
+        ).toHaveAttribute("href", "#identity-submit");
+        const help = page.getByTestId("identity-status-help");
+        await expect(help).toHaveCount(1);
+        await expect(help).toHaveText(
+          "Your identity is verified, but your work rights have expired. You can't grab jobs right now. Submit again to keep grabbing.",
+        );
+        await expect(help).not.toContainText("You can grab jobs");
+        await takeShot(
+          testInfo,
+          `2844-identity-expired-${device.key}.png`,
+          page,
+          device.viewport,
+          device.dpr,
+          { focus: blocked },
+        );
+      } finally {
+        await context.close();
+      }
+    }
+  });
+});
