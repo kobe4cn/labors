@@ -66,11 +66,6 @@ import { Card } from "../ui/card";
 import { Money } from "../ui/money";
 import { StatusBadge } from "../ui/status-badge";
 
-/** 拦截原因码 → 界面文案键（#483）：文案不带具体上限数值（t 不支持
- *  插值，错误也不携带 limit）。#898 的 reliabilityLow 不带分数（详情在
- *  「我的」页的 Reliability 卡片）；suspended（#2815 X9）按暂停原因拆
- *  三条键，由 GrabRejectedAlert 用 loader 下发的 suspension 选中，不进
- *  这份单值表。 */
 /** 暂停拦截的下发形状（#2815 X9）：原因码 + 服务端按界面语言格式化好
  *  的恢复时刻。只下发这两样——分数、事件明细、assignmentId 都不进
  *  loader 数据（#898 的隐私口径，恢复时刻是 Worker 自己的暂停截止）。 */
@@ -79,6 +74,11 @@ type SuspensionNotice = {
   untilText: string;
 };
 
+/** 拦截原因码 → 界面文案键（#483）：文案不带具体上限数值（t 不支持
+ *  插值，错误也不携带 limit）。#898 的 reliabilityLow 不带分数（详情在
+ *  「我的」页的 Reliability 卡片）；suspended（#2815 X9）按暂停原因拆
+ *  三条键，由 GrabRejectedAlert 用 loader 下发的 suspension 选中，不进
+ *  这份单值表。 */
 const GRAB_REJECTED_MESSAGE_KEYS: Record<
   Exclude<GrabRejectedCode, "suspended">,
   MessageKey
