@@ -312,6 +312,19 @@ export function notifierContract(
         },
         expected: { kind: "workRightsExpired", visaExpiresOn: "2027-03-12" },
       },
+      // 收入已转账（#2829 1/2，ADR 0015）：只留批次行 id；金额、账号、
+      // 流水号一概不落库（#27 的红线，收入页已有这些信息）。
+      {
+        kind: "payoutTransferred",
+        event: {
+          kind: "payoutTransferred",
+          payoutLineId: "payout-line-1",
+          amount: 120,
+          accountNumber: "12-3456-7890123-00",
+          reference: "WO-PAYOUT-1",
+        },
+        expected: { kind: "payoutTransferred", payoutLineId: "payout-line-1" },
+      },
       // 自动抢单的两个 kind（#1951）：autoGrabbed 只留 jobId 与
       // assignmentId；autoGrabPaused 没有 params，多余的分数、地址、
       // 电话一概不落库（#27 的红线）。
@@ -754,6 +767,18 @@ export function notifierContract(
         kind: "jobNoShowAutoCancelled",
         label: "jobId 是数字",
         event: { kind: "jobNoShowAutoCancelled", jobId: 42 },
+      },
+      // 收入已转账（#2829 1/2）：缺批次行 id、id 不是字符串都被拒、
+      // 不落库（读回侧对应坏行跳过）。
+      {
+        kind: "payoutTransferred",
+        label: "缺 payoutLineId",
+        event: { kind: "payoutTransferred" },
+      },
+      {
+        kind: "payoutTransferred",
+        label: "payoutLineId 是数字",
+        event: { kind: "payoutTransferred", payoutLineId: 42 },
       },
     ] as const;
 

@@ -269,6 +269,19 @@ function eventFromRow(row: NotificationRow): RowParse {
             },
           }
         : { ok: false, reason: "badParams" };
+    // 收入已转账（#2829 1/2，ADR 0015）：读回校验与写入侧
+    // （pickNotificationEvent 的 requireString）对称——payoutLineId
+    // 不是字符串的行按坏行跳过，不编造半截事件。
+    case "payoutTransferred":
+      return typeof row.params.payoutLineId === "string"
+        ? {
+            ok: true,
+            event: {
+              kind: row.kind,
+              payoutLineId: row.params.payoutLineId,
+            },
+          }
+        : { ok: false, reason: "badParams" };
     // Warranty Claim 的四个 kind（#2850）：读回校验与写入侧
     // （pickNotificationEvent 的 requireString / requireBoolean）对称，
     // 布尔字段不是 boolean 的行按坏行跳过，不编造半截事件。

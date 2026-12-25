@@ -67,6 +67,11 @@ export function notificationHref(
       // 信息（身份与工作权利同一次提交，页面同一个）。到期日已在文案
       // 里显示，不进地址。Requester 收不到，保底回本页。
       return role === "worker" ? "/worker/identity" : null;
+    case "payoutTransferred":
+      // 收入已转账（#2829 1/2，ADR 0015）只发给该 Worker：回收入页看
+      // 打款明细。批次行 id 不进地址（金额、账号等信息收入页已有）。
+      // Requester 收不到，保底回本页。
+      return role === "worker" ? "/worker/earnings" : null;
     case "assignmentAbandoned":
       // 放弃（Abandonment，#1778）只发给 Requester：Job 重新回到可抢
       // 状态，回 Job 详情。
@@ -254,6 +259,9 @@ export function notificationTextKey(event: NotificationEvent): MessageKey {
       return "notifications.event.workerUnbanned";
     case "workRightsExpired":
       return "notifications.event.workRightsExpired";
+    case "payoutTransferred":
+      // 收入已转账（#2829 1/2）。
+      return "notifications.event.payoutTransferred";
     case "warrantyClaimRaised":
       return "notifications.event.warrantyClaimRaised";
     case "warrantyClaimResponded":

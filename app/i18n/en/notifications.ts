@@ -94,6 +94,11 @@ const en = {
   // 日），服务端按语言格式化；不带签证号码、证件信息（#27 的红线）。
   "notifications.event.workRightsExpired":
     "Your work rights expired on {date}. Please resubmit your visa details to keep grabbing jobs.",
+  // 收入已转账（#2829 1/2，ADR 0015）：不带批次行 id、金额、银行账号、
+  // 流水号（#27 的红线），收入页已有这些信息。译法照收入页状态
+  // Transferred → transferred（不写 withdrawal / settlement）。
+  "notifications.event.payoutTransferred":
+    "One of your earnings has been transferred to your bank account.",
   // Warranty Claim 流程的四个事件（#2850，#2823 拆 1/3）：文案只插
   // Job 标题，Claim 描述原文、姓名、金额一概不出现（#27 的红线）。
   // responded 按 accepted 分两条（refused 的那条让 Requester 知道
