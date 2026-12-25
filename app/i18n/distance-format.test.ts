@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { formatExactDistance } from "./distance-format";
+import { t } from "./index";
 
 // 模板由调用方传入（函数不取字典），测试里用带占位符的最小模板。
 const templates = { meters: "约 {m} m", km: "约 {km} km" };
@@ -25,5 +26,34 @@ describe("formatExactDistance", () => {
 
   it("米档对非整数米数先取整再填模板", () => {
     expect(formatExactDistance(890.6, templates)).toBe("约 891 m");
+  });
+});
+
+describe("formatExactDistance（Worker 弹窗实际字典，中英文）", () => {
+  const dict = (lang: "en" | "zh-CN") => ({
+    meters: t(lang, "worker.assignment.location.mismatch.body"),
+    km: t(lang, "worker.assignment.location.mismatch.bodyKm"),
+  });
+  it.each([
+    [
+      999,
+      "en",
+      "Your location is about 999 m from the Job address. Are you on site?",
+    ],
+    [
+      1000,
+      "en",
+      "Your location is about 1.0 km from the Job address. Are you on site?",
+    ],
+    [
+      1500,
+      "en",
+      "Your location is about 1.5 km from the Job address. Are you on site?",
+    ],
+    [999, "zh-CN", "你的定位离工单地址约 999 米，确认在现场吗？"],
+    [1000, "zh-CN", "你的定位离工单地址约 1.0 公里，确认在现场吗？"],
+    [1500, "zh-CN", "你的定位离工单地址约 1.5 公里，确认在现场吗？"],
+  ] as const)("%i m（%s）", (m, lang, expected) => {
+    expect(formatExactDistance(m, dict(lang))).toBe(expected);
   });
 });
