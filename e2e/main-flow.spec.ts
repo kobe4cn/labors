@@ -5695,7 +5695,7 @@ test.describe.serial("主链路", () => {
     const page = await context.newPage();
     try {
       // 1. 迟到的单：提示在 Check-in 卡片里、在 Check in 按钮之上，时刻是
-      //    开始 + 30 分钟（同一天只写时间）。签到仍开放（按钮可点）。
+      //    开始 + 30 分钟（同一天只写时间，跨 NZ 午夜带日期）。签到仍开放（按钮可点）。
       await login(page, "+642100028160", `/worker/assignments/${lateAssignment.id}`);
       const checkInHeading = page.getByRole("heading", { name: "Check in", exact: true });
       const checkInCard = page.locator("div", { has: checkInHeading }).last();
@@ -5704,7 +5704,11 @@ test.describe.serial("主链路", () => {
         { exact: true },
       );
       await expect(lateHint).toBeVisible();
-      await expect(lateHint).toHaveText(/ before \d{1,2}:\d{2} [ap]m$/);
+      // 开始 + 宽限跨过 NZ 午夜时（NZ 23:40 之后跑）提示带日期
+      // （formatCheckInOpensAt 跨天规则），日期段可选。
+      await expect(lateHint).toHaveText(
+        / before (\d{1,2} [A-Za-z]{3} 20\d\d, )?\d{1,2}:\d{2} [ap]m$/,
+      );
       await expect(
         checkInCard.getByRole("button", { name: "Check in", exact: true }),
       ).toBeEnabled();
