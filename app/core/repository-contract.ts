@@ -1119,7 +1119,15 @@ export function repositoryContract(
       expect(savedFalse).not.toHaveProperty("feeFollowsGlobal");
       expect(await repo.getCategory(id)).not.toHaveProperty("feeFollowsGlobal");
 
-      // 覆盖保存不带键：读回无键（不保留上一次的 true）。
+      // 覆盖保存不带键：先存回 true，再不带键覆盖，读回无键（不保留上一次
+      // 的 true）。上一步结束时库里已是 false，直接覆盖测不出「不带键就不写」
+      // 这种改坏，所以这里先把 true 存回去。
+      const savedTrueAgain = await repo.saveCategory({
+        ...base,
+        feeFollowsGlobal: true,
+      });
+      expect(savedTrueAgain.feeFollowsGlobal).toBe(true);
+      expect((await repo.getCategory(id))?.feeFollowsGlobal).toBe(true);
       const overwritten = await repo.saveCategory(base);
       expect(overwritten).not.toHaveProperty("feeFollowsGlobal");
       expect(await repo.getCategory(id)).not.toHaveProperty("feeFollowsGlobal");
