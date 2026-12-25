@@ -83,6 +83,12 @@ function jobIdForTitle(event: NotificationEvent): string | undefined {
     // 把整页的 jobId 合并后只查一次 getJobTitles）。
     case "noShowAppealResolved":
     case "noShowOverturnedRequester":
+    // Warranty Claim 的四个 kind（#2850）的文案都插 Job 标题：claimId /
+    // assignmentId 不进文案（详情页自己展示）。
+    case "warrantyClaimRaised":
+    case "warrantyClaimResponded":
+    case "warrantyRepairSubmitted":
+    case "warrantyClaimClosed":
       return event.jobId;
     case "autoGrabbed":
       // 自动抢到（#1951）的文案插 Job 标题（loadNotificationsPage 已把
@@ -140,6 +146,12 @@ function textFor(
     case "noShowAppealResolved":
     case "noShowOverturnedRequester":
     case "autoGrabbed":
+    // Warranty Claim 的四个 kind（#2850）：文案只插 Job 标题，accepted /
+    // assignedRepair 已在文案键的选择里用掉，claimId 不进文案。
+    case "warrantyClaimRaised":
+    case "warrantyClaimResponded":
+    case "warrantyRepairSubmitted":
+    case "warrantyClaimClosed":
       return template
         .split("{title}")
         .join(titles.get(event.jobId) ?? event.jobId);

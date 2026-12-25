@@ -128,6 +128,31 @@ export function notificationHref(
       // Member，#692、#858）：跳到 Job 详情页看状态；Worker 收不到，
       // 保底回本页。
       return role === "requester" ? `/requester/jobs/${event.jobId}` : null;
+    case "warrantyClaimRaised":
+      // 返修申请（#2850）发给原 Worker：直达 Assignment 详情。Requester
+      // 一侧收不到，保底回本页。
+      return role === "worker"
+        ? `/worker/assignments/${event.assignmentId}`
+        : null;
+    case "warrantyClaimResponded":
+      // 接受 / 拒绝（#2850）发给 Requester 一侧：回 Job 详情看状态；
+      // Worker 一侧收不到，保底回本页。布尔值只影响文案，跳转目标相同。
+      return role === "requester" ? `/requester/jobs/${event.jobId}` : null;
+    case "warrantyRepairSubmitted":
+      // 返修提交（#2850）发给 Requester 一侧：回 Job 详情确认；Worker
+      // 一侧收不到，保底回本页。
+      return role === "requester" ? `/requester/jobs/${event.jobId}` : null;
+    case "warrantyClaimClosed": {
+      // 返修完成（#2850）发给做返修的 Worker：另派返修时跳返修单详情
+      // （做返修的 Worker 不是原 Assignment 的 Worker），原 Worker 继续
+      // 时跳 Assignment 详情。Requester 一侧收不到，保底回本页。
+      if (role !== "worker") {
+        return null;
+      }
+      return event.assignedRepair
+        ? `/worker/warranty-repairs/${event.claimId}`
+        : `/worker/assignments/${event.assignmentId}`;
+    }
     case "paymentVerificationRequired":
       // #1449（#1339 的决定 Q1 / Q3）：离线扣卡需要验证的单不自动恢复，
       // 回来完成验证 = 管理员在付款方式页重新绑卡，所以跳该 Organization
@@ -215,6 +240,18 @@ export function notificationTextKey(event: NotificationEvent): MessageKey {
       return "notifications.event.workerUnbanned";
     case "workRightsExpired":
       return "notifications.event.workRightsExpired";
+    case "warrantyClaimRaised":
+      return "notifications.event.warrantyClaimRaised";
+    case "warrantyClaimResponded":
+      // 已接受 / 已拒绝各一条文案（#2850）：Requester 靠「已拒绝」知道
+      // Claim 已转 Operator 处理。
+      return event.accepted
+        ? "notifications.event.warrantyClaimAccepted"
+        : "notifications.event.warrantyClaimRefused";
+    case "warrantyRepairSubmitted":
+      return "notifications.event.warrantyRepairSubmitted";
+    case "warrantyClaimClosed":
+      return "notifications.event.warrantyClaimClosed";
     default: {
       // 只可能是上面没列到的 kind：类型上不可达。
       const exhaustive: never = event;

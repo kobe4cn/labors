@@ -182,6 +182,7 @@ import {
   isPlausibleUserId,
 } from "../core/ids";
 import type { LedgerEntry } from "../core/ledger";
+import type { EquipmentId } from "../core/equipment";
 import type { Cents } from "../core/money";
 import type { PayoutBatchResultCounts } from "../core/payout-result";
 import type { PayoutPlanLine } from "../core/payout-summary";
@@ -447,6 +448,20 @@ export interface Commands {
   ): Promise<
     { code: GrabRejectedCode; missing?: string[]; visaExpiresOn?: string } | undefined
   >;
+  /**
+   * 只有 Worker 可调（其他角色一律 undefined）。#2808（UAT4 X4）：Job
+   * 要求 Equipment 而 Worker 没有时，这张单不出现在可抢列表是设计行为
+   *（GLOSSARY「Equipment」），但从短信 / 通知 / 分享的直链打开详情会
+   * 404，Worker 不知道原因——这是 ADR 0009「不可见与不存在同口径」的
+   * 唯一例外：仅当**只**因为缺 Equipment 才不可见时，返回缺的 Equipment
+   * id（顺序与 Job 的 requiredEquipment 一致），详情页据此显示说明卡；
+   * 例外只说明原因，不露出 Job 的任何内容。有任何其他不可见原因——
+   * 不存在、待付款 / 支付失败、非 open、被该 Requester Block、不在
+   * Service Area、Category 不符、Favorite 专属期（hidden）——一律返回
+   * undefined，详情页照旧 404，不泄露原因。只读评估，不产生任何写入、
+   * 不发通知；每次请求现算，不缓存（多实例约束）。
+   */
+  missingEquipmentForJob(jobId: string): Promise<EquipmentId[] | undefined>;
   /** Worker 到场 Check-in（附 Before Photo）。 */
   checkIn(assignmentId: string, input: CheckInInput): Promise<Assignment>;
   /** Worker 提交 Completion Evidence。 */
@@ -1407,6 +1422,51 @@ export function commandsFor(
   }
 
   /**
+   * missingEquipmentForJob 的实现（#2808）：逐项判断，判断顺序照
+   * visibleJobAndAssignment——先 Block，再判阶段；任一项不满足就返回
+   * undefined（其他不可见原因照旧 404，不泄露）。Equipment 条件单独
+   * 摘出来判：isJobVisibleToWorker 把 Job 的 requiredEquipment 清空后
+   * 再判一次可见性（不改 worker-visibility.ts），为真说明除 Equipment
+   * 外全部符合，此时才算缺了哪些。isJobVisibleToWorker 动态 import，
+   * 理由同 visibleJobAndAssignment（nz-suburbs 大表不进 bundle）。查库
+   * 次数是常数：Job、标记、资料、阶段各一次；不下发 Job 的任何字段，
+   * Worker 的常驻 suburb 是位置隐私，不进日志与返回值。
+   */
+  async function missingEquipmentForJob(
+    jobId: string,
+  ): Promise<EquipmentId[] | undefined> {
+    if (user.role !== "worker") {
+      return undefined;
+    }
+    const job = await marketplace.getJob(jobId);
+    if (job === undefined || hiddenFromWorker(job) || job.status !== "open") {
+      return undefined;
+    }
+    const mark = await marketplace.requesterMarkFor(job.requesterId, user.id);
+    if (mark === "block") {
+      return undefined;
+    }
+    const [profile, { isJobVisibleToWorker }] = await Promise.all([
+      marketplace.getWorkerProfile(user.id),
+      import("../core/worker-visibility"),
+    ]);
+    if (
+      profile === undefined ||
+      !isJobVisibleToWorker(profile, { ...job, requiredEquipment: [] })
+    ) {
+      return undefined;
+    }
+    const access = await marketplace.openPhaseAccessFor(job, user.id, mark);
+    if (access.kind === "hidden") {
+      return undefined;
+    }
+    const missing = (job.requiredEquipment ?? []).filter(
+      (id) => !profile.equipment.includes(id),
+    );
+    return missing.length > 0 ? missing : undefined;
+  }
+
+  /**
    * grab 与 grabBlockerFor（#746）共用的可见性门禁（#387 / #874 / #742，
    * 原是 grab 内联的一段，抽出来保证两条命令口径一致）：不可见的 Job
    * 抛 404，与不存在同口径（ADR 0009），必须在对 Job 做任何事之前拒绝，
@@ -1920,6 +1980,7 @@ export function commandsFor(
               : {}),
           };
     },
+    missingEquipmentForJob,
     async checkIn(assignmentId, input) {
       denyIfNot("worker");
       return marketplace.checkIn(user.id, assignmentId, input);

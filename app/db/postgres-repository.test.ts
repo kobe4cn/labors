@@ -92,6 +92,7 @@ import { PostgresDisputeStore } from "./postgres-dispute-store";
 import { PostgresIdentityVerificationStore } from "./postgres-identity-verification-store";
 import { PostgresNotifier } from "./postgres-notifier";
 import {
+  createDisputes,
   DisputeAlreadyExistsError,
   type DisputeRecord,
   type DisputeVerdictRejection,
@@ -150,6 +151,10 @@ import { loader as categoriesLoader } from "../routes/operator.categories";
 import { loader as categoryLoader } from "../routes/operator.categories.$categoryId";
 import { loader as categoryNewLoader } from "../routes/operator.categories.new";
 import { describePg, pgTestUrl, truncateAll } from "./test-db";
+import {
+  loadBonusCandidates,
+  type BonusCandidateSources,
+} from "../operator/bonus-candidates.server";
 import { createPgListener } from "./pg-listener";
 import type { ListenerTimers } from "./pg-listener";
 import {
@@ -11399,6 +11404,123 @@ describePg("PostgresNotifier（#538）", () => {
     expect(rows[0].params).toEqual({ visaExpiresOn: "2027-03-12" });
   });
 
+  // #2850 的 Warranty Claim 四个 kind：读回侧与写入侧对称校验，布尔
+  // 字段不是 boolean 的行按坏行跳过并记 badParams 日志，同批好行照常
+  // 返回。
+  it("Warranty Claim 的坏参数（accepted 是字符串、assignedRepair 是数字、缺 claimId）：跳过坏行并记 badParams 日志，好行照常返回（#2850）", async () => {
+    const notifier = new PostgresNotifier(pool);
+    await notifier.publish("u1", {
+      kind: "warrantyClaimResponded",
+      jobId: "job-wc-ok",
+      claimId: "claim-wc-ok",
+      accepted: false,
+    });
+    await pool.query(
+      `INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES
+        ('n-wcr-str', 'u1', 'warrantyClaimResponded', '{"jobId":"job-wc1","claimId":"claim-wc1","accepted":"yes"}'::jsonb, now()),
+        ('n-wcc-num', 'u1', 'warrantyClaimClosed', '{"jobId":"job-wc2","assignmentId":"a-wc2","claimId":"claim-wc2","assignedRepair":1}'::jsonb, now()),
+        ('n-wcr-miss-c', 'u1', 'warrantyClaimResponded', '{"jobId":"job-wc3","accepted":true}'::jsonb, now()),
+        ('n-wrs-miss-c', 'u1', 'warrantyRepairSubmitted', '{"jobId":"job-wc4"}'::jsonb, now())`,
+    );
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(
+        (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+      ).toEqual([
+        {
+          kind: "warrantyClaimResponded",
+          jobId: "job-wc-ok",
+          claimId: "claim-wc-ok",
+          accepted: false,
+        },
+      ]);
+      expect(error).toHaveBeenCalledTimes(4);
+      expect(error.mock.calls.map((call) => call[0]).sort()).toEqual(
+        [
+          "notification row n-wcr-str: badParams",
+          "notification row n-wcc-num: badParams",
+          "notification row n-wcr-miss-c: badParams",
+          "notification row n-wrs-miss-c: badParams",
+        ].sort(),
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("Warranty Claim 的四个 kind 写进 PG 读回往返，落库的 params 只有声明的 id 与布尔值（#2850）", async () => {
+    const notifier = new PostgresNotifier(pool, () => NOTIFY_NOW);
+    await notifier.publish("u1", {
+      kind: "warrantyClaimRaised",
+      jobId: "job-wc5",
+      assignmentId: "a-wc5",
+      claimId: "claim-wc5",
+    });
+    await notifier.publish("u1", {
+      kind: "warrantyClaimResponded",
+      jobId: "job-wc6",
+      claimId: "claim-wc6",
+      accepted: true,
+    });
+    await notifier.publish("u1", {
+      kind: "warrantyRepairSubmitted",
+      jobId: "job-wc7",
+      claimId: "claim-wc7",
+    });
+    await notifier.publish("u1", {
+      kind: "warrantyClaimClosed",
+      jobId: "job-wc8",
+      assignmentId: "a-wc8",
+      claimId: "claim-wc8",
+      assignedRepair: true,
+    });
+
+    expect(
+      (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+    ).toEqual([
+      {
+        kind: "warrantyClaimClosed",
+        jobId: "job-wc8",
+        assignmentId: "a-wc8",
+        claimId: "claim-wc8",
+        assignedRepair: true,
+      },
+      {
+        kind: "warrantyRepairSubmitted",
+        jobId: "job-wc7",
+        claimId: "claim-wc7",
+      },
+      {
+        kind: "warrantyClaimResponded",
+        jobId: "job-wc6",
+        claimId: "claim-wc6",
+        accepted: true,
+      },
+      {
+        kind: "warrantyClaimRaised",
+        jobId: "job-wc5",
+        assignmentId: "a-wc5",
+        claimId: "claim-wc5",
+      },
+    ]);
+    // 点击通知走 findFor：读不回就没有跳转目标，通知页会把点击当 404。
+    const first = (await notifier.listFor("u1", { limit: 50 }))[0];
+    expect(await notifier.findFor("u1", first.id)).toEqual(first);
+    // 落库的 params 只有声明的 id 与布尔值：Claim 描述原文、姓名、金额
+    // 不进库（#27 红线）。
+    const { rows } = await pool.query(
+      `SELECT kind, params FROM notifications WHERE user_id = 'u1' AND kind LIKE 'warranty%' ORDER BY kind`,
+    );
+    expect(rows).toHaveLength(4);
+    expect(rows.map((r) => r.params)).toEqual([
+      { jobId: "job-wc8", assignmentId: "a-wc8", claimId: "claim-wc8", assignedRepair: true },
+      { jobId: "job-wc5", assignmentId: "a-wc5", claimId: "claim-wc5" },
+      { jobId: "job-wc6", claimId: "claim-wc6", accepted: true },
+      { jobId: "job-wc7", claimId: "claim-wc7" },
+    ]);
+  });
+
   it("新 kind 的合法事件写进 PG 并按 kind 读回，findFor 也读得出（#1778）", async () => {
     const notifier = new PostgresNotifier(pool, () => NOTIFY_NOW);
     const events: NotificationEvent[] = [
@@ -17137,5 +17259,501 @@ describePg("seed 的核验记录（#2518：ensureSeedVerified / pgSeedIdentity�
       ["seed-identity-worker-1"],
     );
     expect(count.rows[0].n).toBe(1);
+  });
+});
+
+// loadBonusCandidates 的 PG 集成测试（#2818；守卫 #129 规定连库用例只能
+// 放本文件）：起真库，按 5 条条件造一组数据（每人各踩中一条被排除的条
+// 件，剩下的入名单），断言最终行、合计与「查库次数固定」（验收标准 3）：
+// 名单的 6 类全量读取各一次，Assignment 在名单加载与批量 Reliability 各
+// 读一次（listAssignments 共 2 次，批量内部不按人数重读），不随数据量
+// 增长。
+describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
+  // 2026-12-07 15:00（NZDT）：报表在月末次周跑的时点，目标月份是 2026-11
+  //（defaultBonusMonth 的口径）。12 月的事件都是「本月」，用来验证条件
+  // 2–5 按目标月份筛，本月的新劣迹不排除上月的名单。
+  const MONTH = "2026-11";
+  const NOW = new Date("2026-12-07T02:00:00.000Z");
+
+  let pool: Pool;
+  let repo: PostgresRepository;
+  let clock: FakeClock;
+  let disputes: ReturnType<typeof createDisputes>;
+
+  // 查库计数（验收标准 3）：直接盖在共享 repo 实例上（遮住原型方法），
+  // 名单加载与批量 Reliability 内部的读取都经过同一个计数器；造数的命令
+  // 不用这 6 个读方法，计数只反映 loadBonusCandidates 本身。
+  const calls: Record<string, number> = {
+    listAssignments: 0,
+    listJobs: 0,
+    listLedgerEntries: 0,
+    listWorkersWithBan: 0,
+    listWorkerTierInputs: 0,
+    listTierRules: 0,
+    disputesListAll: 0,
+    getReliabilities: 0,
+  };
+  let reliabilitiesIds: string[] = [];
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+    const patchable = repo as unknown as Record<string, unknown>;
+    for (const method of [
+      "listAssignments",
+      "listJobs",
+      "listLedgerEntries",
+      "listWorkersWithBan",
+      "listWorkerTierInputs",
+      "listTierRules",
+    ] as const) {
+      const original = repo[method] as (...args: unknown[]) => unknown;
+      patchable[method] = (...args: unknown[]) => {
+        calls[method] += 1;
+        return original.apply(repo, args);
+      };
+    }
+    clock = new FakeClock(NOW);
+    disputes = createDisputes({
+      clock,
+      repo,
+      store: new PostgresDisputeStore(pool),
+      photos: new InMemoryPhotoStore(),
+    });
+  });
+
+  beforeEach(async () => {
+    for (const key of Object.keys(calls)) calls[key] = 0;
+    reliabilitiesIds = [];
+    await truncateAll(pool);
+    await seedScenario();
+  });
+
+  afterAll(async () => {
+    // truncateAll 不清 tier_rules：下面的用例把 skilled 档降到 2 单，
+    // 不恢复会留在共用测试库里，让后续「listTierRules 返回默认四行」变红。
+    await repo.saveTierRules(DEFAULT_TIER_RULES.map((rule) => ({ ...rule })));
+    await pool.end();
+  });
+
+  /** publish → grab 的半张单，返回快照供后续条件转移。 */
+  async function seedGrabbed(
+    workerId: string,
+    price: number,
+    window: { start: Date; end: Date },
+    publishedAt: Date,
+    grabbedAt: Date,
+  ): Promise<Assignment> {
+    const job = await repo.saveJob({
+      requesterId: "requester-1",
+      title: "Bonus scenario",
+      description: { text: "seed", lang: "en" },
+      price,
+      timeWindow: window,
+      status: "open",
+      publishedAt,
+    });
+    const claimed = await repo.claimJob(job.id, workerId, grabbedAt);
+    if (claimed === undefined) {
+      throw new Error(`claim failed for ${workerId}`);
+    }
+    return claimed;
+  }
+
+  const FROM_GRABBED = {
+    status: "grabbed" as const,
+    rejections: 0,
+    variations: 0,
+    variationPending: false,
+    disputed: false,
+  };
+
+  async function seedScenario(): Promise<void> {
+    // Worker 都要真建（listWorkersWithBan 从 users 出显示名与 Ban）。
+    const workers: Array<[id: string, displayName: string]> = [
+      ["w-ok", "Olive Okay"],
+      ["w-low", "Low Reliability"],
+      ["w-noshow", "No Show Nova"],
+      ["w-abandon", "Wasteful Wanda"],
+      ["w-dispute", "Disputed Dan"],
+      ["w-guarantee", "Guaranteed Gwen"],
+      ["w-banned", "Banned Bob"],
+      ["w-susp", "Suspended Sue"],
+    ];
+    for (const [n, [id, displayName]] of workers.entries()) {
+      await repo.createUser({
+        id,
+        phone: `+642200000${n + 1}`,
+        role: "worker",
+        displayName,
+      });
+    }
+    // 裁决的提交与确认是两个人（四眼原则，#1512）。
+    await repo.createUser({ id: "op-gen-1", phone: "+6423000001", role: "operator" });
+    await repo.createUser({
+      id: "op-fin-1",
+      phone: "+6423000002",
+      role: "operator",
+      operatorPermission: "finance",
+    });
+
+    // Tier 规则降到「skilled = 2 完成单」：不然 seed 十张单才能测出
+    // 非 newcomer 的 Tier。其余三档不动（门槛单调仍成立）。
+    const rules = DEFAULT_TIER_RULES.map((rule) => ({ ...rule }));
+    rules[1] = {
+      tier: "skilled",
+      minCompletedJobs: 2,
+      minAverageRating: null,
+      requiresCredential: false,
+      maxConcurrentAssignments: 5,
+    };
+    await repo.saveTierRules(rules);
+    // 只有 w-ok 存资料：listWorkerTierInputs 只返回有资料的人，w-low 落
+    // 到零统计兜底（newcomer）。
+    await repo.saveWorkerProfile({
+      userId: "w-ok",
+      homeSuburb: "Mount Eden",
+      homeCity: "Auckland",
+      radiusKm: 15,
+      categoryIds: ["general-repair"],
+      equipment: [],
+    });
+
+    // —— 11 月（NZDT = UTC+13）：所有「完成」都在目标月份 ——
+    const publishedNov = new Date("2026-11-14T22:00:00.000Z");
+    const grabbedNov = new Date("2026-11-14T23:00:00.000Z");
+    const novWindow = {
+      start: new Date("2026-11-19T20:00:00.000Z"),
+      end: new Date("2026-11-19T23:00:00.000Z"),
+    };
+
+    // w-ok：2 张完成单（11 月 20 / 24 日，NZ 本地），Service Fee 净入账
+    // 700 + 250（j-ok1 有一笔转出 100 的退费，按净额算）。
+    const aOk1 = await seedGrabbed("w-ok", 10_000, novWindow, publishedNov, grabbedNov);
+    await repo.transitionAssignment(
+      { ...aOk1, status: "accepted", acceptedAt: new Date("2026-11-19T22:00:00.000Z") },
+      FROM_GRABBED,
+    );
+    const aOk2 = await seedGrabbed(
+      "w-ok",
+      5_000,
+      {
+        start: new Date("2026-11-23T20:00:00.000Z"),
+        end: new Date("2026-11-23T23:00:00.000Z"),
+      },
+      publishedNov,
+      grabbedNov,
+    );
+    await repo.transitionAssignment(
+      { ...aOk2, status: "accepted", acceptedAt: new Date("2026-11-23T22:00:00.000Z") },
+      FROM_GRABBED,
+    );
+
+    // w-low：1 张完成单 + 12 月两次弃单（afterStart，各扣 30 → 40 分，
+    // reliabilityLow 不排除）。
+    const aLow = await seedGrabbed("w-low", 8_000, novWindow, publishedNov, grabbedNov);
+    await repo.transitionAssignment(
+      { ...aLow, status: "accepted", acceptedAt: new Date("2026-11-19T21:00:00.000Z") },
+      FROM_GRABBED,
+    );
+
+    // w-noshow：1 张完成单 + 11 月一张被判 No-show（条件 2 排除）。
+    const aNoShow = await seedGrabbed("w-noshow", 6_000, novWindow, publishedNov, grabbedNov);
+    await repo.transitionAssignment(
+      { ...aNoShow, status: "accepted", acceptedAt: new Date("2026-11-19T22:00:00.000Z") },
+      FROM_GRABBED,
+    );
+    const aNoShowRow = await seedGrabbed(
+      "w-noshow",
+      3_000,
+      {
+        start: new Date("2026-11-20T20:00:00.000Z"),
+        end: new Date("2026-11-20T23:00:00.000Z"),
+      },
+      publishedNov,
+      grabbedNov,
+    );
+    await repo.transitionAssignment(
+      {
+        ...aNoShowRow,
+        status: "withdrawn",
+        noShowAt: new Date("2026-11-20T22:30:00.000Z"),
+      },
+      FROM_GRABBED,
+    );
+
+    // w-abandon：1 张完成单 + 11 月一次弃单（条件 3 排除，任何档位）。
+    const aAbandon = await seedGrabbed("w-abandon", 7_000, novWindow, publishedNov, grabbedNov);
+    await repo.transitionAssignment(
+      { ...aAbandon, status: "accepted", acceptedAt: new Date("2026-11-19T22:00:00.000Z") },
+      FROM_GRABBED,
+    );
+    const aAbandonRow = await seedGrabbed(
+      "w-abandon",
+      3_000,
+      {
+        start: new Date("2026-11-20T20:00:00.000Z"),
+        end: new Date("2026-11-20T23:00:00.000Z"),
+      },
+      publishedNov,
+      grabbedNov,
+    );
+    await repo.transitionAssignment(
+      {
+        ...aAbandonRow,
+        status: "withdrawn",
+        abandonedAt: new Date("2026-11-21T21:00:00.000Z"),
+      },
+      FROM_GRABBED,
+    );
+
+    // w-dispute：1 张完成单，11 月被裁决全退 Requester 且财务确认
+    //（条件 4 的 Acceptance 一半；提交与确认是两个人）。
+    const aDisp = await seedGrabbed("w-dispute", 9_000, novWindow, publishedNov, grabbedNov);
+    const aDispAccepted = await repo.transitionAssignment(
+      { ...aDisp, status: "accepted", acceptedAt: new Date("2026-11-19T22:00:00.000Z") },
+      FROM_GRABBED,
+    );
+    if (aDispAccepted === undefined) throw new Error("accept failed for w-dispute");
+    const aDispDisputed = await repo.transitionAssignment(
+      {
+        ...aDispAccepted,
+        status: "disputed",
+        disputedAt: new Date("2026-11-24T21:00:00.000Z"),
+      },
+      {
+        status: "accepted",
+        rejections: 0,
+        variations: 0,
+        variationPending: false,
+        disputed: false,
+      },
+    );
+    if (aDispDisputed === undefined) throw new Error("dispute transition failed");
+    clock.set(new Date("2026-11-25T21:00:00.000Z"));
+    await disputes.ensure(aDispDisputed.id);
+    await disputes.submitMoneyVerdict("op-gen-1", aDispDisputed.id, {
+      kind: "refundRequester",
+    });
+    clock.set(new Date("2026-11-26T21:00:00.000Z"));
+    await disputes.confirmVerdict("op-fin-1", aDispDisputed.id);
+
+    // w-guarantee：1 张完成单 + 11 月质保期 Guarantee 赔付 Requester
+    //（条件 4 的质保一半，GUARANTEE → REQUESTER:*）。
+    const aGua = await seedGrabbed(
+      "w-guarantee",
+      12_000,
+      {
+        start: new Date("2026-11-17T20:00:00.000Z"),
+        end: new Date("2026-11-17T23:00:00.000Z"),
+      },
+      publishedNov,
+      grabbedNov,
+    );
+    await repo.transitionAssignment(
+      { ...aGua, status: "accepted", acceptedAt: new Date("2026-11-17T22:00:00.000Z") },
+      FROM_GRABBED,
+    );
+
+    // w-banned：1 张完成单 + 11 月末被无限期 Ban（条件 5 的 Ban 一半）。
+    const aBan = await seedGrabbed("w-banned", 4_000, novWindow, publishedNov, grabbedNov);
+    await repo.transitionAssignment(
+      { ...aBan, status: "accepted", acceptedAt: new Date("2026-11-19T22:00:00.000Z") },
+      FROM_GRABBED,
+    );
+    await repo.banWorker({
+      workerId: "w-banned",
+      operatorId: "op-gen-1",
+      reason: "scenario",
+      expiresAt: null,
+      at: new Date("2026-11-28T20:00:00.000Z"),
+    });
+
+    // w-susp：1 张完成单 + 12 月 7 天内 3 次弃单 → 停接到 12 月 13 日，
+    // NOW（12 月 7 日）仍在停接期（条件 5 的停接一半）。
+    const aSusp = await seedGrabbed("w-susp", 5_000, novWindow, publishedNov, grabbedNov);
+    await repo.transitionAssignment(
+      { ...aSusp, status: "accepted", acceptedAt: new Date("2026-11-19T22:00:00.000Z") },
+      FROM_GRABBED,
+    );
+
+    // —— 12 月（本月）的弃单：只影响 Reliability，不影响 11 月名单 ——
+    const publishedDec = new Date("2026-12-01T22:00:00.000Z");
+    const grabbedDec = new Date("2026-12-01T23:00:00.000Z");
+    async function seedDecemberAbandon(
+      workerId: string,
+      start: Date,
+      abandonedAt: Date,
+    ): Promise<void> {
+      const claimed = await seedGrabbed(
+        workerId,
+        1_000,
+        { start, end: new Date(start.getTime() + 3 * 60 * 60 * 1000) },
+        publishedDec,
+        grabbedDec,
+      );
+      await repo.transitionAssignment(
+        { ...claimed, status: "withdrawn", abandonedAt },
+        FROM_GRABBED,
+      );
+    }
+    // w-low：两次 afterStart（窗口开始后弃），扣 60 → 40 分。
+    await seedDecemberAbandon(
+      "w-low",
+      new Date("2026-12-04T19:00:00.000Z"),
+      new Date("2026-12-04T20:00:00.000Z"),
+    );
+    await seedDecemberAbandon(
+      "w-low",
+      new Date("2026-12-06T19:00:00.000Z"),
+      new Date("2026-12-06T20:00:00.000Z"),
+    );
+    // w-susp：7 天内第三次，停接到 12 月 13 日。
+    await seedDecemberAbandon(
+      "w-susp",
+      new Date("2026-12-03T19:00:00.000Z"),
+      new Date("2026-12-03T20:00:00.000Z"),
+    );
+    await seedDecemberAbandon(
+      "w-susp",
+      new Date("2026-12-04T19:00:00.000Z"),
+      new Date("2026-12-04T20:00:00.000Z"),
+    );
+    await seedDecemberAbandon(
+      "w-susp",
+      new Date("2026-12-05T19:00:00.000Z"),
+      new Date("2026-12-05T20:00:00.000Z"),
+    );
+
+    // —— 账本：Service Fee 按净入账，j-ok1 的退费把净额压到 700 ——
+    await repo.appendLedgerEntry({
+      at: new Date("2026-11-20T23:00:00.000Z"),
+      from: `SECURED:${aOk1.jobId}`,
+      to: "FEE",
+      amount: 800,
+      jobId: aOk1.jobId,
+      memo: "service fee",
+    });
+    await repo.appendLedgerEntry({
+      at: new Date("2026-11-20T23:30:00.000Z"),
+      from: "FEE",
+      to: "REQUESTER:requester-1",
+      amount: 100,
+      jobId: aOk1.jobId,
+      memo: "fee refund",
+    });
+    await repo.appendLedgerEntry({
+      at: new Date("2026-11-24T23:00:00.000Z"),
+      from: `SECURED:${aOk2.jobId}`,
+      to: "FEE",
+      amount: 250,
+      jobId: aOk2.jobId,
+      memo: "service fee",
+    });
+    await repo.appendLedgerEntry({
+      at: new Date("2026-11-20T23:00:00.000Z"),
+      from: `SECURED:${aLow.jobId}`,
+      to: "FEE",
+      amount: 123,
+      jobId: aLow.jobId,
+      memo: "service fee",
+    });
+    // 质保期赔付（确认时刻即出账时刻，账本只追加）。
+    await repo.appendLedgerEntry({
+      at: new Date("2026-11-27T22:00:00.000Z"),
+      from: "GUARANTEE",
+      to: "REQUESTER:requester-1",
+      amount: 12_000,
+      jobId: aGua.jobId,
+      memo: "guarantee payout",
+    });
+  }
+
+  /** 生产默认来源（repo 已带计数），disputes 与批量 Reliability 也计数。 */
+  function sourcesWithCounters(): BonusCandidateSources {
+    const marketplace = createMarketplace({
+      clock,
+      repo,
+      payments: new FakePaymentGateway(),
+      notifier: new FakeNotifier(),
+      photos: new InMemoryPhotoStore(),
+      sms: new FakeSmsSender(),
+    });
+    return {
+      repo,
+      disputes: {
+        listAll: () => {
+          calls.disputesListAll += 1;
+          return disputes.listAll();
+        },
+      },
+      marketplace: {
+        getReliabilities: (workerIds) => {
+          calls.getReliabilities += 1;
+          reliabilitiesIds = [...workerIds];
+          return marketplace.getReliabilities(workerIds);
+        },
+      },
+    };
+  }
+
+  it("按 5 条条件筛出 11 月名单：2 行、合计与查库次数固定（验收标准 1–3）", async () => {
+    const result = await loadBonusCandidates(MONTH, NOW, "en", sourcesWithCounters());
+
+    // 入名单：w-ok（2 完成单、skilled、Fee 净额 950）与 w-low（1 完成单、
+    // 40 分 reliabilityLow 照常展示、newcomer）。被排除：w-noshow（条件 2）、
+    // w-abandon（条件 3）、w-dispute 与 w-guarantee（条件 4 两半）、
+    // w-banned 与 w-susp（条件 5 两半）。
+    expect(result.rows).toEqual([
+      {
+        workerId: "w-ok",
+        displayName: "Olive Okay",
+        tier: "skilled",
+        reliabilityScore: 100,
+        completedCount: 2,
+        jobPriceTotal: 15_000,
+        serviceFeeTotal: 950,
+      },
+      {
+        workerId: "w-low",
+        displayName: "Low Reliability",
+        tier: "newcomer",
+        reliabilityScore: 40,
+        completedCount: 1,
+        jobPriceTotal: 8_000,
+        serviceFeeTotal: 123,
+      },
+    ]);
+    expect(result.totals).toEqual({
+      workers: 2,
+      completedCount: 3,
+      jobPriceTotal: 23_000,
+      serviceFeeTotal: 1_073,
+    });
+
+    // 查库次数固定（验收标准 3）：6 类全量读取各一次；Assignment 共 2 次
+    //（名单加载 1 次 + 批量 Reliability 内部 1 次，不按人数重读）。
+    expect(calls).toEqual({
+      listAssignments: 2,
+      listJobs: 1,
+      listLedgerEntries: 1,
+      listWorkersWithBan: 1,
+      listWorkerTierInputs: 1,
+      listTierRules: 1,
+      disputesListAll: 1,
+      getReliabilities: 1,
+    });
+    // 批量 Reliability 查通过了条件 1–4 与 Ban 的人：w-susp 的「停接单」
+    //（条件 5）要拿到 Reliability 的 grabBlock 才能判，也在查询里；名单
+    // 行里被排除发生在 bonusCandidatesFor（上面的 rows 断言已锁）。
+    expect([...reliabilitiesIds].sort()).toEqual(["w-low", "w-ok", "w-susp"]);
+  });
+
+  it("月份超出范围直接抛错，一次库都不读", async () => {
+    await expect(
+      loadBonusCandidates("2025-11", NOW, "en", sourcesWithCounters()),
+    ).rejects.toThrow("loadBonusCandidates: month is not a bonus month");
+    expect(Object.values(calls)).toEqual([0, 0, 0, 0, 0, 0, 0, 0]);
   });
 });

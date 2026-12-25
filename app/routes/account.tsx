@@ -6,7 +6,6 @@
 import {
   Form,
   data,
-  redirect,
   useActionData,
   useLoaderData,
   useNavigation,
@@ -78,8 +77,9 @@ export async function action({ request }: Route.ActionArgs) {
   const repo = getServerRepository();
   // value 为 null 就是清空（库里变回 NULL）。
   await repo.updateUserDisplayName(user.id, parsed.value);
-  // 成功后框架默认重验证 loader，页面回到新姓名。
-  return redirect("/account");
+  // 成功带 saved 回页面显示「已保存」提示（#2832）；框架照常重验证
+  // loader，输入框拿到新姓名。
+  return data({ saved: true as const });
 }
 
 export function meta({ loaderData }: Route.MetaArgs) {
@@ -94,10 +94,26 @@ export default function AccountPage() {
   const navigation = useNavigation();
   const submitting =
     navigation.state === "submitting" && navigation.formMethod === "POST";
-  // 400 时错误只按错误码取文案；输入框的 defaultValue 来自 loader，
-  // 不回填提交值。
+  // 400（载荷带 error）时错误只按错误码取文案；成功（带 saved）不算
+  // 错误。
   const errorText =
-    actionData === undefined ? undefined : t(lang, `account.error.${actionData.error}`);
+    actionData !== undefined && "error" in actionData
+      ? t(lang, `account.error.${actionData.error}`)
+      : undefined;
+  const saved = actionData !== undefined && !("error" in actionData);
+  // 400 时输入框回到 loader 的旧值、不留在提交值上（ADR 0013 不回显姓名
+  // 原文）：React Router 只在重定向后重置非受控输入框，非重定向的响应
+  // 不重置，所以按「动作结果 + 当前姓名」换 key 重挂，defaultValue 重新
+  // 生效。成功后框架重验证 loader，姓名变化本身也换 key 重挂成新值。
+  let inputKeyState: "fresh" | "rejected" | "saved";
+  if (actionData === undefined) {
+    inputKeyState = "fresh";
+  } else if ("error" in actionData) {
+    inputKeyState = "rejected";
+  } else {
+    inputKeyState = "saved";
+  }
+  const inputKey = `${inputKeyState}:${displayName}`;
 
   const content = (
     <div className="flex flex-col gap-6">
@@ -115,12 +131,8 @@ export default function AccountPage() {
               error={errorText}
             >
               {(control) => (
-                // 400 时输入框回到 loader 的旧值、不留在提交值上（ADR 0013
-                // 不回显姓名原文）：React Router 只在重定向后重置非受控
-                // 输入框，非重定向的 400 不重置，所以按「动作结果 + 当前
-                // 姓名」换 key 重挂，defaultValue 重新生效。
                 <Input
-                  key={`${actionData === undefined ? "fresh" : "rejected"}:${displayName}`}
+                  key={inputKey}
                   {...control}
                   name="displayName"
                   type="text"
@@ -129,7 +141,7 @@ export default function AccountPage() {
                 />
               )}
             </Field>
-            <div>
+            <div className="flex items-center gap-3">
               <Button
                 type="submit"
                 loading={submitting}
@@ -137,6 +149,13 @@ export default function AccountPage() {
               >
                 {t(lang, "account.save")}
               </Button>
+              {/* 「已保存」提示（#2832）：写法同 worker.me 的资料表单，只在
+                  成功响应后渲染；400 时只留唯一的错误提示。 */}
+              {saved && (
+                <p role="status" className="text-sm text-muted-foreground">
+                  {t(lang, "account.saved")}
+                </p>
+              )}
             </div>
           </div>
         </Card>
