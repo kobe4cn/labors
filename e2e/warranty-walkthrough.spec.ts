@@ -732,6 +732,22 @@ test.describe.serial("质保走通检查", () => {
         ),
     });
 
+    // 6b. 返修照片的可见性（UAT R4 G4）：从卡片取第一张返修照片的地址，
+    //     本单 Requester 取回图片（200、image/*）；另一个 Worker 不是本单
+    //     当事人，与「不存在」一样 404。正例在前，404 不是「人人 404」的
+    //     假通过（写法同 job-photos-scenario 的 #2269）。forbidDirectNavigation
+    //     只拦 page.goto，不影响 request.get。
+    const repairSrc = await cardOf(workerA, "Warranty Claim")
+      .getByAltText("Repair photo")
+      .first()
+      .getAttribute("src");
+    expect(repairSrc).toMatch(/^\/photos\//);
+    const seenByRequester = await requester.request.get(repairSrc!);
+    expect(seenByRequester.status()).toBe(200);
+    expect(seenByRequester.headers()["content-type"]).toMatch(/^image\//);
+    const seenByOtherWorker = await workerB.request.get(repairSrc!);
+    expect(seenByOtherWorker.status()).toBe(404);
+
     // 7. Requester：进详情，状态「Repair submitted, waiting for your
     //    review」，有「Confirm repair is done」，没有发起表单。点了确认。
     await step({

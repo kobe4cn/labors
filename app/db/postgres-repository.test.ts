@@ -15,6 +15,7 @@ import {
 } from "vitest";
 
 import { AdditionalBonusDuplicateError } from "../core/additional-bonus";
+import { PNG_BYTES } from "../test/photo-bytes";
 import { autoGrabRule } from "../core/auto-grab-rule";
 import {
   checkInOpensAt,
@@ -10043,7 +10044,7 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
     clock.advance(60_000);
     await claims.accept("w1", raised.id);
     clock.advance(60_000);
-    await claims.submitRepair("w1", raised.id);
+    await claims.submitRepair("w1", raised.id, { photos: [PNG_BYTES] });
     clock.advance(60_000);
     await claims.confirm("r1", raised.id);
 
