@@ -1207,6 +1207,8 @@ export function repositoryContract(
         fee: 530,
         status: "pending",
       });
+      // 不传 paymentFee 读回 0（费率 4a/6：列有默认值，写入侧缺省补 0）
+      expect(payment?.paymentFee).toBe(0);
       // intent 落库时还没有（支付网关还没接），createdAt 是日期
       expect(payment?.paymentIntentId).toBeUndefined();
       expect(payment?.createdAt).toBeInstanceOf(Date);
@@ -5434,7 +5436,12 @@ export function repositoryContract(
     async function settledJobWithTopUps(
       repo: Repository,
       n: number,
-      topUps: ReadonlyArray<{ amount: number; fee: number }>,
+      topUps: ReadonlyArray<{
+        amount: number;
+        fee: number;
+        paymentFee?: number;
+      }>,
+      initialPaymentFee?: number,
     ): Promise<{
       job: Job;
       initialPaymentIntentId: string;
@@ -5443,19 +5450,26 @@ export function repositoryContract(
     }> {
       const price = 10_000 + n;
       const fee = 500;
-      const job = await repo.saveJobAwaitingPayment(newJob(n), { price, fee });
+      const job = await repo.saveJobAwaitingPayment(newJob(n), {
+        price,
+        fee,
+        ...(initialPaymentFee === undefined
+          ? {}
+          : { paymentFee: initialPaymentFee }),
+      });
       const initialPaymentIntentId = `pi_funding_initial_${n}`;
       await repo.setJobPaymentIntent(job.id, initialPaymentIntentId);
       expect(await repo.settleJobPayment(job.id, "succeeded", [])).toBe(true);
       const applied: { topUp: TopUp; paymentIntentId: string; effectiveAt: Date }[] = [];
       let currentPrice = price;
-      for (const [i, { amount, fee: topUpFee }] of topUps.entries()) {
+      for (const [i, { amount, fee: topUpFee, paymentFee }] of topUps.entries()) {
         const topUp = await repo.savePendingTopUp({
           jobId: job.id,
           kind: "price_change",
           newPrice: currentPrice + amount,
           amount,
           fee: topUpFee,
+          ...(paymentFee === undefined ? {} : { paymentFee }),
         });
         const paymentIntentId = `pi_funding_topup_${n}_${i}`;
         await repo.setTopUpPaymentIntent(topUp.id, paymentIntentId);
@@ -5477,12 +5491,13 @@ export function repositoryContract(
       return {
         job,
         initialPaymentIntentId,
-        initialAmount: price + fee,
+        // 资金来源金额是三项合计：price + fee + paymentFee（费率 4a/6）
+        initialAmount: price + fee + (initialPaymentFee ?? 0),
         applied,
       };
     }
 
-    it("savePendingTopUp 新建 pending：price_change 带 newPrice、variation 带 Assignment 与下标；读回形状一致", async () => {
+    it("savePendingTopUp 新建 pending：price_change 带 newPrice、variation 带 Assignment 与下标；不传 paymentFee 读回 0；读回形状一致", async () => {
       const { job, topUp } = await openJobWithPriceChangeTopUp(repo, 1);
       expect(topUp).toEqual({
         id: topUp.id,
@@ -5491,6 +5506,7 @@ export function repositoryContract(
         newPrice: job.price + 2_000,
         amount: 2_000,
         fee: 106,
+        paymentFee: 0,
         status: "pending",
         createdAt: expect.any(Date),
         updatedAt: expect.any(Date),
@@ -5510,11 +5526,57 @@ export function repositoryContract(
         variationIndex: 0,
         amount: 1_500,
         fee: 80,
+        paymentFee: 0,
         status: "pending",
         createdAt: expect.any(Date),
         updatedAt: expect.any(Date),
       });
       expect(await repo.getTopUp(variationTopUp.id)).toEqual(variationTopUp);
+    });
+
+    it("savePendingTopUp 传 paymentFee 时读回一致；saveJobAwaitingPayment 传 paymentFee 时付款记录读回一致（费率 4a/6）", async () => {
+      // Top-up 两类来源都带 paymentFee 落库、原样读回
+      const priceChange = await repo.savePendingTopUp({
+        jobId: (await repo.saveJob(newJob(1))).id,
+        kind: "price_change",
+        newPrice: 12_000,
+        amount: 2_000,
+        fee: 106,
+        paymentFee: 88,
+      });
+      expect(await repo.getTopUp(priceChange.id)).toMatchObject({
+        paymentFee: 88,
+      });
+      expect(priceChange.paymentFee).toBe(88);
+
+      const job = await repo.saveJob(newJob(2));
+      const assignment = await claimOrFail(repo, job.id, "worker-2");
+      const variation = await repo.savePendingTopUp({
+        jobId: job.id,
+        kind: "variation",
+        assignmentId: assignment.id,
+        variationIndex: 0,
+        amount: 1_500,
+        fee: 80,
+        paymentFee: 55,
+      });
+      expect(await repo.getTopUp(variation.id)).toMatchObject({
+        paymentFee: 55,
+      });
+      expect(variation.paymentFee).toBe(55);
+
+      // 首次付款带 paymentFee 落库、原样读回
+      const saved = await repo.saveJobAwaitingPayment(newJob(3), {
+        price: 10_003,
+        fee: 532,
+        paymentFee: 300,
+      });
+      expect(await repo.getJobPayment(saved.id)).toMatchObject({
+        price: 10_003,
+        fee: 532,
+        paymentFee: 300,
+        status: "pending",
+      });
     });
 
     it("savePendingTopUp 已有 pending 时沿用：再提交返回同一条记录、金额与新价不被改写；不同下标是另一笔；转 void 后同槽位再提交新建一笔", async () => {
@@ -6725,9 +6787,10 @@ export function repositoryContract(
     // 款派发按「最新 Top-up 在先、首次付款最后」拆分退款用。金额含
     // Service Fee（与收款、网关退款口径一致）；已退金额是
     // gateway_refunds 与 gateway_refund_parts 记在这笔 PI 上的合计。
-    it("getJobFundingSources 没有 Top-up 的 Job：只有一条首次付款，amount 是 price + fee、refunded 是 0、没有 topUpId", async () => {
+    it("getJobFundingSources 没有 Top-up 的 Job：只有一条首次付款，amount 是 price + fee + paymentFee 三项合计、refunded 是 0、没有 topUpId", async () => {
       const { job, initialPaymentIntentId, initialAmount } =
-        await settledJobWithTopUps(repo, 1, []);
+        await settledJobWithTopUps(repo, 1, [], 37);
+      expect(initialAmount).toBe(10_001 + 500 + 37);
 
       const sources = await repo.getJobFundingSources([job.id]);
       expect([...sources.keys()]).toEqual([job.id]);
@@ -6743,12 +6806,17 @@ export function repositoryContract(
       expect(list[0]).not.toHaveProperty("topUpId");
     });
 
-    it("getJobFundingSources 有两笔 Top-up：顺序是第二笔、第一笔、首次付款，逐项带各自的 PI、金额与生效时间", async () => {
+    it("getJobFundingSources 有两笔 Top-up：顺序是第二笔、第一笔、首次付款，逐项带各自的 PI、金额（三项合计）与生效时间", async () => {
       const { job, initialPaymentIntentId, initialAmount, applied } =
-        await settledJobWithTopUps(repo, 2, [
-          { amount: 1_200, fee: 62 },
-          { amount: 3_400, fee: 173 },
-        ]);
+        await settledJobWithTopUps(
+          repo,
+          2,
+          [
+            { amount: 1_200, fee: 62, paymentFee: 13 },
+            { amount: 3_400, fee: 173, paymentFee: 29 },
+          ],
+          37,
+        );
 
       const list = (await repo.getJobFundingSources([job.id])).get(job.id)!;
       expect(list).toHaveLength(3);
@@ -6758,7 +6826,7 @@ export function repositoryContract(
         kind: "top_up",
         topUpId: applied[1].topUp.id,
         paymentIntentId: applied[1].paymentIntentId,
-        amount: 3_400 + 173,
+        amount: 3_400 + 173 + 29,
         effectiveAt: applied[1].effectiveAt,
         refunded: 0,
       });
@@ -6766,7 +6834,7 @@ export function repositoryContract(
         kind: "top_up",
         topUpId: applied[0].topUp.id,
         paymentIntentId: applied[0].paymentIntentId,
-        amount: 1_200 + 62,
+        amount: 1_200 + 62 + 13,
         effectiveAt: applied[0].effectiveAt,
         refunded: 0,
       });

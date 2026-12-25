@@ -288,6 +288,7 @@ function jobPaymentFromRow(row: JobPaymentRow): JobPayment {
     jobId: row.jobId,
     price: row.price,
     fee: row.fee,
+    paymentFee: row.paymentFee,
     status: row.status,
     createdAt: row.createdAt,
   };
@@ -320,6 +321,7 @@ function topUpFromRow(row: TopUpRow): TopUp {
     jobId: row.jobId,
     amount: row.amount,
     fee: row.fee,
+    paymentFee: row.paymentFee,
     status: row.status,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -1566,6 +1568,7 @@ export class PostgresRepository implements Repository {
     payment: {
       price: Cents;
       fee: Cents;
+      paymentFee?: Cents;
       customer?: SavedPaymentMethod;
       submissionToken?: string;
     },
@@ -1591,6 +1594,7 @@ export class PostgresRepository implements Repository {
           jobId: rows[0].id,
           price: payment.price,
           fee: payment.fee,
+          paymentFee: payment.paymentFee ?? 0,
           status: "pending",
           // 发布时用的付款方式（#1121）：带 customer 才写两个 id。
           ...(payment.customer === undefined
@@ -1893,6 +1897,7 @@ export class PostgresRepository implements Repository {
       kind: topUp.kind,
       amount: topUp.amount,
       fee: topUp.fee,
+      paymentFee: topUp.paymentFee ?? 0,
       status: "pending" as const,
       createdAt: now,
       updatedAt: now,
@@ -2191,7 +2196,7 @@ export class PostgresRepository implements Repository {
         kind: "top_up",
         topUpId: row.id,
         paymentIntentId,
-        amount: row.amount + row.fee,
+        amount: row.amount + row.fee + row.paymentFee,
         effectiveAt: row.updatedAt,
         refunded: refundedByPi.get(paymentIntentId) ?? 0,
       });
@@ -2202,7 +2207,7 @@ export class PostgresRepository implements Repository {
       push(row.jobId, {
         kind: "initial_payment",
         paymentIntentId,
-        amount: row.price + row.fee,
+        amount: row.price + row.fee + row.paymentFee,
         effectiveAt: row.createdAt,
         refunded: refundedByPi.get(paymentIntentId) ?? 0,
       });

@@ -31,6 +31,7 @@ const PAYMENT: JobPayment = {
   jobId: "job-1",
   price: 12000,
   fee: 630,
+  paymentFee: 0,
   status: "succeeded",
   createdAt: AT,
 };

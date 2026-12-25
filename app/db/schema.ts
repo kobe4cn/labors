@@ -311,6 +311,10 @@ export const jobPayments = pgTable(
     paymentIntentId: text("payment_intent_id").unique(),
     price: cents("price"),
     fee: cents("fee"),
+    // 支付手续费（ADR 0033 §6，费率 4a/6）：平台代收、覆盖 Stripe 成本，
+    // 单独一列、与 price/fee 分开展示。本票先加列，恒为 0；真正收费由
+    // #2959 接上。
+    paymentFee: cents("payment_fee").default(0),
     status: text("status").$type<JobPaymentStatus>().notNull().default("pending"),
     // 发布那一刻用的 Organization 付款方式（Stripe 的两个 id，#1121，
     // ADR 0010）：落库带 customer 才写，可空。只存 id 不存卡号。
@@ -327,6 +331,11 @@ export const jobPayments = pgTable(
     check(
       "job_payments_status_check",
       sql`${table.status} in ('pending', 'succeeded', 'failed')`,
+    ),
+    // 支付手续费不为负（同 top_ups_amount_check 的金额兜底）。
+    check(
+      "job_payments_payment_fee_check",
+      sql`${table.paymentFee} >= 0`,
     ),
   ],
 );
@@ -359,6 +368,9 @@ export const topUps = pgTable(
     newPrice: bigint("new_price", { mode: "number" }),
     amount: cents("amount"),
     fee: cents("fee"),
+    // 支付手续费（ADR 0033 §6，费率 4a/6）：覆盖这笔差额的 Stripe 成本，
+    // 平台代收、单独一列。本票先加列，恒为 0；真正收费由 #2959 接上。
+    paymentFee: cents("payment_fee").default(0),
     // 支付网关的 Payment Intent id（NULL）：跨表唯一，一个 intent 至多
     // 挂在一笔 Top-up 上（同 job_payments 的口径）。
     paymentIntentId: text("payment_intent_id").unique(),
@@ -386,6 +398,11 @@ export const topUps = pgTable(
     check(
       "top_ups_amount_check",
       sql`${table.amount} > 0 and ${table.fee} >= 0 and (${table.newPrice} is null or ${table.newPrice} > 0) and (${table.variationIndex} is null or ${table.variationIndex} >= 0)`,
+    ),
+    // 支付手续费不为负（同 job_payments_payment_fee_check）。
+    check(
+      "top_ups_payment_fee_check",
+      sql`${table.paymentFee} >= 0`,
     ),
     // 一次只有一笔 pending（ADR 0018）：两个部分唯一索引，NULL 不参与
     // 唯一，非 pending 的行不受限。

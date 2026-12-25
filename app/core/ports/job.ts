@@ -163,6 +163,8 @@ export interface JobPayment {
   price: Cents;
   /** Service Fee（平台收）。 */
   fee: Cents;
+  /** 支付手续费（平台代收、覆盖 Stripe 成本，ADR 0033 §6）。 */
+  paymentFee: Cents;
   status: JobPaymentStatus;
   createdAt: Date;
   /**
@@ -250,6 +252,8 @@ export interface TopUpFields {
   amount: Cents;
   /** 这笔差额对应的 Service Fee（平台收）。 */
   fee: Cents;
+  /** 支付手续费（平台代收、覆盖 Stripe 成本，ADR 0033 §6）。 */
+  paymentFee: Cents;
   /** 支付网关的 Payment Intent id：先记待补付、后建 PI，拿到后补写。 */
   paymentIntentId?: string;
   status: TopUpStatus;
@@ -271,7 +275,11 @@ export interface JobFundingSource {
   /** kind=top_up 时有值：这笔补付的 id。 */
   topUpId?: string;
   paymentIntentId: string;
-  /** 这笔来源收到的金额（含 Service Fee，ADR 0004）：首次付款是 price + fee，Top-up 是 amount + fee。 */
+  /**
+   * 这笔来源收到的金额（含 Service Fee 与支付手续费，ADR 0004 /
+   * ADR 0033）：首次付款是 price + fee + paymentFee，Top-up 是
+   * amount + fee + paymentFee。
+   */
   amount: Cents;
   /**
    * 生效时间：Top-up 取 updated_at（转 applied 只有
@@ -296,6 +304,8 @@ export interface NewPriceChangeTopUp {
   newPrice: Cents;
   amount: Cents;
   fee: Cents;
+  /** 支付手续费（ADR 0033 §6）：缺省 0。 */
+  paymentFee?: Cents;
 }
 
 /** 待持久化的 Variation Top-up：Variation 没有 id，用下标定位。 */
@@ -308,6 +318,8 @@ export interface NewVariationTopUp {
   variationIndex: number;
   amount: Cents;
   fee: Cents;
+  /** 支付手续费（ADR 0033 §6）：缺省 0。 */
+  paymentFee?: Cents;
 }
 
 export type NewTopUp = NewPriceChangeTopUp | NewVariationTopUp;
@@ -396,6 +408,8 @@ export interface JobRepository {
     payment: {
       price: Cents;
       fee: Cents;
+      /** 支付手续费（ADR 0033 §6）：缺省 0（#2959 起才真正按费率算）。 */
+      paymentFee?: Cents;
       customer?: SavedPaymentMethod;
       submissionToken?: string;
     },

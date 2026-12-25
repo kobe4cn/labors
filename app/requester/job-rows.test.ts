@@ -313,6 +313,7 @@ describe("requesterJobRows", () => {
       jobId,
       price: 23456,
       fee: 789,
+      paymentFee: 0,
       status,
       createdAt: new Date("2027-01-02T00:00:00Z"),
     });
@@ -623,6 +624,7 @@ describe("requesterJobRows", () => {
               jobId: "job-1",
               price: 23456,
               fee: 789,
+              paymentFee: 0,
               status: "pending" as const,
               createdAt: new Date("2027-01-02T00:00:00Z"),
             },
