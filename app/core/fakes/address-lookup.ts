@@ -14,6 +14,9 @@ export class FakeAddressLookup implements AddressLookup {
   private unavailable = false;
   /** 记录调用参数，供断言页面传了什么。 */
   readonly suggestQueries: string[] = [];
+  /** 每次 suggest 带的 regionCode（没传时是 undefined），与 suggestQueries
+   *  一一对应（#2856）：断言路由只推得出大区才传、且不下发浏览器。 */
+  readonly suggestRegionCodes: (string | undefined)[] = [];
   readonly detailsIds: string[] = [];
 
   constructor(
@@ -28,10 +31,12 @@ export class FakeAddressLookup implements AddressLookup {
 
   async suggest(
     query: string,
+    options?: { regionCode?: string },
   ): Promise<
     { ok: true; suggestions: AddressSuggestion[] } | { ok: false }
   > {
     this.suggestQueries.push(query);
+    this.suggestRegionCodes.push(options?.regionCode);
     if (this.unavailable) return { ok: false };
     const needle = query.trim().toLowerCase();
     return {
