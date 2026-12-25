@@ -391,6 +391,8 @@ describe("parseNewCategoryForm：合法提交", () => {
         priceGuideMin: "50",
         priceGuideMax: "100",
         warrantyDays: "30",
+        // 新建页不提交 feeMode（#2935 财务单选是编辑页的键）：回填键在、值为空。
+        feeMode: "",
         feePercent: "5.25",
         feeFixed: "0.50",
         evidenceType: "before-after",
