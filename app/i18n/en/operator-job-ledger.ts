@@ -26,6 +26,8 @@ export default {
   "operator.jobLedger.type.warrantyGuarantee": "Guarantee payout",
   "operator.jobLedger.type.warrantyRecovery": "Recovery",
   "operator.jobLedger.type.other": "Other",
+  // Unknown memo shown verbatim next to "Other" ({memo} = raw memo).
+  "operator.jobLedger.type.otherWithMemo": "Other ({memo})",
   // Account kinds (no ids: only the kind is shown, #2822 AC 2).
   "operator.jobLedger.account.external": "External (gateway)",
   "operator.jobLedger.account.requester": "Requester",

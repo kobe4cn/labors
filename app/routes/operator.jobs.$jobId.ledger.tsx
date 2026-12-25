@@ -98,7 +98,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     jobId: params.jobId,
     jobTitle: detail.title,
     // 时间展示串在服务端按语言拼好；账户原文（REQUESTER:/PAYABLE: 后面的
-    // id）与 memo 原文不下发（验收标准 2），页面只拿种类与类型键。
+    // id）不下发（验收标准 2），页面只拿种类与类型键；memo 原文只在未知
+    // 类型（other）时下发，生产里拼了 id 的 memo 都有自己的类型键。
     rows: rows.map((row) => ({
       id: row.id,
       typeKey: row.typeKey,
@@ -231,7 +232,9 @@ export default function OperatorJobLedgerPage() {
       render: (row) =>
         row.typeKey === "other" && row.rawMemo !== null
           ? // 未知类型原样带出 memo（只在「其他」里下发），财务对得上账。
-            `${t(lang, TYPE_KEY.other)}（${row.rawMemo}）`
+            fillTemplate(t(lang, "operator.jobLedger.type.otherWithMemo"), {
+              memo: row.rawMemo,
+            })
           : t(lang, TYPE_KEY[row.typeKey]),
     },
     {

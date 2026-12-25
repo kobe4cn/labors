@@ -29,6 +29,8 @@ const zhCN: Record<keyof typeof enOperatorJobLedger, string> = {
   "operator.jobLedger.type.warrantyGuarantee": "Guarantee 赔付",
   "operator.jobLedger.type.warrantyRecovery": "Recovery 追回",
   "operator.jobLedger.type.other": "其他",
+  // 未知 memo 原样跟在「其他」后面（{memo} = memo 原文）。
+  "operator.jobLedger.type.otherWithMemo": "其他（{memo}）",
   // 账户种类（只显示种类不显示 id，#2822 验收标准 2）。
   "operator.jobLedger.account.external": "外部（网关）",
   "operator.jobLedger.account.requester": "发单方",
