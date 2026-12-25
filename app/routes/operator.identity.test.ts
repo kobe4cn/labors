@@ -38,6 +38,7 @@ import {
 import { FakeNotifier, InMemoryRepository } from "../core/fakes";
 import { InMemoryIdentityVerificationStore } from "../core/identity-verification";
 import { countingProxy } from "../test/counting-proxy";
+import { descriptionByLabel } from "../test/markup";
 import { serializeLangCookie } from "../i18n/lang.server";
 
 const state = vi.hoisted(() => ({
@@ -1496,34 +1497,18 @@ describe("/operator/identity 页面：通过表单", () => {
     expect(visaNumber).not.toContain("value=");
   });
 
-  /** aria-describedby 指向的段落（Field 的 help 段 id 以 -help 结尾，写法同 operator.categories.$categoryId.render.test.tsx）。 */
-  function describedParagraph(
-    markup: string,
-    input: string,
-    suffix: "-help" | "-error",
-  ): string {
-    const describedBy = (/aria-describedby="([^"]+)"/.exec(input)?.[1] ?? "").split(" ");
-    const id = describedBy.find((candidate) => candidate.endsWith(suffix));
-    expect(id).toBeDefined();
-    const paragraphs = [...markup.matchAll(/<p[^>]*id="([^"]+)"[^>]*>([\s\S]*?)<\/p>/g)]
-      .filter((match) => match[1] === id)
-      .map((match) => match[2]);
-    expect(paragraphs).toHaveLength(1);
-    return paragraphs[0]!;
-  }
-
   it.each([
-    ["en", undefined, "1–32 letters or digits", "no spaces or hyphens"],
-    ["zh-CN", "zh-CN", "1–32 位字母或数字", "不含空格和连字符"],
-  ] as const)("%s：签证号说明写明格式，挂在 aria-describedby 指向的 help 段落上（#2833）", async (_name, lang, range, noSpaces) => {
+    ["en", undefined, "Visa number", "1–32 letters or digits", "no spaces or hyphens"],
+    ["zh-CN", "zh-CN", "签证号码", "1–32 位字母或数字", "不含空格和连字符"],
+  ] as const)("%s：签证号说明写明格式，挂在 aria-describedby 指向的 help 段落上（#2833）", async (_name, lang, label, range, noSpaces) => {
     await seedPending({ workRightsType: "open_work_visa" });
     const { commitLogin } = await loadRoute();
     const cookie = await loginOperator(commitLogin, "general");
 
     const markup = await renderPage(cookie, undefined, "", lang);
 
-    const visaNumber = singleInput(markup, "visaNumber");
-    const help = describedParagraph(markup, visaNumber, "-help");
+    const help = descriptionByLabel(markup, label);
+    expect(help).toBeDefined();
     expect(help).toContain(range);
     expect(help).toContain(noSpaces);
   });
