@@ -16,7 +16,7 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.jobs.profileIncomplete.link": "去完善资料",
   // 被 Ban 的暂停接单提示（#2009），键与 en/worker.ts 一一对应。
   "worker.ban.title": "已被平台暂停接单",
-  "worker.ban.until": "到期：{date}",
+  "worker.ban.until": "到 {date}（含当天）",
   "worker.ban.untilLifted": "直到平台解除",
   "worker.ban.reason": "理由：{reason}",
   // 「Assignment」按译名表写中文（terms.test.ts 会拦英文术语写回）。

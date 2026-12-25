@@ -4,9 +4,12 @@
 // 是否被 Ban 的判定在 loader（走命令层 myActiveBan，按 marketplace 的
 // clock），组件只负责展示。operatorId / bannedAt 不进这里：loader 只
 // 下发 reason 与 expiresAt（ISO 字符串）。理由是 Operator 写的原文，
-// 走 React 文本节点转义渲染，不做 HTML。
+// 走 React 文本节点转义渲染，不做 HTML。到期行按 Operator 定的「最后
+// 一天」显示（#2846）：存储是这一天的次日 NZ 00:00，显示前退 1 毫秒取
+// 前一个本地日（与 operator.workers 的到期列同口径），不带时刻；Ban
+// 是否生效仍按存储时刻判定，这里只管展示。
 import { t, type Lang } from "../i18n";
-import { formatDateTime } from "../i18n/datetime";
+import { formatDayKey, localDayKey } from "../i18n/datetime";
 import { fillTemplate } from "../i18n/template";
 import { Alert } from "../ui/alert";
 
@@ -33,7 +36,10 @@ export function WorkerBanNotice({
           {ban.expiresAt === null
             ? t(lang, "worker.ban.untilLifted")
             : fillTemplate(t(lang, "worker.ban.until"), {
-                date: formatDateTime(new Date(ban.expiresAt), lang),
+                date: formatDayKey(
+                  localDayKey(new Date(Date.parse(ban.expiresAt) - 1)),
+                  lang,
+                ),
               })}
         </p>
         <p>
