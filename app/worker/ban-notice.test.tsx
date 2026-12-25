@@ -24,6 +24,9 @@ const LANGS = ["en", "zh-CN"] as const satisfies readonly Lang[];
 const UNTIL_INSTANTS = [
   { dayKey: "2026-12-27", expiresAt: "2026-12-27T11:00:00.000Z" }, // 28 Dec 00:00 NZDT
   { dayKey: "2027-07-15", expiresAt: "2027-07-15T12:00:00.000Z" }, // 16 Jul 00:00 NZST
+  // 夏令时切换当天作为最后一天：结束日（25 小时）与开始日（23 小时）。
+  { dayKey: "2027-04-04", expiresAt: "2027-04-04T12:00:00.000Z" }, // 5 Apr 00:00 NZST
+  { dayKey: "2027-09-26", expiresAt: "2027-09-26T11:00:00.000Z" }, // 27 Sep 00:00 NZDT
 ] as const;
 
 // 文案按票面写死（含「inclusive」/「含当天」），日期用共用 formatDayKey
@@ -59,9 +62,7 @@ describe("WorkerBanNotice", () => {
         // </p>——日期后面不可能再拼时刻。
         const day = formatDayKey(dayKey, lang);
         const untilLine = untilLineOf(html, day);
-        expect(untilLine).toBe(
-          `<p>${UNTIL_TEXT[lang](day)}</p>`,
-        );
+        expect(untilLine).toBe(`<p>${UNTIL_TEXT[lang](day)}</p>`);
         // 同一行里没有 12 小时制标记与时刻冒号（冒号打在这行而不打整页：
         // 理由行的「Reason: 」本来就带冒号）。
         expect(untilLine).not.toMatch(/am|pm|:/);
@@ -77,9 +78,7 @@ describe("WorkerBanNotice", () => {
       expect(html).toContain(
         `<p class="font-semibold">${t(lang, "worker.ban.title")}</p>`,
       );
-      expect(html).toContain(
-        `<p>${t(lang, "worker.ban.untilLifted")}</p>`,
-      );
+      expect(html).toContain(`<p>${t(lang, "worker.ban.untilLifted")}</p>`);
       expect(html).toContain(
         `<p>${fillTemplate(t(lang, "worker.ban.reason"), {
           reason: WITHOUT_EXPIRY.reason,
@@ -90,9 +89,7 @@ describe("WorkerBanNotice", () => {
       // 「到期行」这个具体串不在（en 的 untilLifted 以「Until 」开头，
       // 不能拿前缀当否定目标）。
       const day = formatDayKey(UNTIL_INSTANTS[0].dayKey, lang);
-      expect(html).not.toContain(
-        `<p>${UNTIL_TEXT[lang](day)}</p>`,
-      );
+      expect(html).not.toContain(`<p>${UNTIL_TEXT[lang](day)}</p>`);
     });
   }
 
