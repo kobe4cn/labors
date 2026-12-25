@@ -37,6 +37,7 @@ import {
 } from "./support/flow";
 import { login } from "./support/login";
 import { clickNav, forbidDirectNavigation } from "./support/navigation";
+import { pngSize } from "./support/job-map";
 import { fullPageScreenshot } from "./support/screenshot";
 
 type Viewport = { width: number; height: number };
@@ -44,10 +45,11 @@ type Viewport = { width: number; height: number };
 const DESKTOP: Viewport = { width: 1280, height: 720 };
 const MOBILE: Viewport = { width: 390, height: 844 };
 
-/** 票面指定的两台手机（#2925）：各检查返修表单与提交后的卡片。 */
+/** 票面指定的两台手机（#2925）：各检查返修表单与提交后的卡片。DPR 按
+ *  真机（393×852@3、412×915@2.625），出图尺寸按视口 × DPR 断言。 */
 const DEVICES = [
-  { key: "iphone15", viewport: { width: 393, height: 852 } },
-  { key: "pixel8", viewport: { width: 412, height: 915 } },
+  { key: "iphone15", viewport: { width: 393, height: 852 }, dpr: 3 },
+  { key: "pixel8", viewport: { width: 412, height: 915 }, dpr: 2.625 },
 ] as const;
 
 /**
@@ -461,21 +463,47 @@ async function capture(page: Page, shot: string, viewport: Viewport) {
   );
 }
 
-/** 票面指定的两台手机（#2925）：各进一次详情页截一张整页图。 */
+/**
+ * 票面指定的两台手机（#2925）：每台机型新开一个带 deviceScaleFactor 的
+ * context（沿用 page 的登录态，避开发码限频；写法同
+ * refund-notification.spec.ts），从首页走界面进详情、verify 后把
+ * focus（默认 Warranty Claim 卡片）滚进视口截一张视口图，断言 PNG 是视口 × DPR 的
+ * 物理像素。
+ */
 async function captureDevices(
   page: Page,
-  enter: () => Promise<void>,
-  verify: () => Promise<void>,
+  enter: (shotPage: Page) => Promise<void>,
+  verify: (shotPage: Page) => Promise<void>,
   shot: string,
+  focus: (shotPage: Page) => Locator = (p) => cardOf(p, "Warranty Claim"),
 ): Promise<void> {
+  const browser = page.context().browser();
+  if (browser === null) throw new Error("captureDevices: no browser");
+  const storageState = await page.context().storageState();
   for (const device of DEVICES) {
-    await page.setViewportSize(device.viewport);
-    await enter();
-    await verify();
-    await fullPageScreenshot(
-      page,
-      `test-results/warranty-1490-${shot}-${device.key}-en.png`,
-    );
+    const context = await browser.newContext({
+      viewport: device.viewport,
+      deviceScaleFactor: device.dpr,
+      storageState,
+    });
+    try {
+      const shotPage = await context.newPage();
+      await shotPage.goto("/");
+      forbidDirectNavigation(shotPage);
+      await enter(shotPage);
+      await verify(shotPage);
+      const target = focus(shotPage);
+      await target.scrollIntoViewIfNeeded();
+      await expect(target).toBeInViewport();
+      const file = `test-results/warranty-1490-${shot}-${device.key}-en.png`;
+      await shotPage.screenshot({ path: file });
+      expect(await pngSize(file), file).toEqual({
+        width: Math.round(device.viewport.width * device.dpr),
+        height: Math.round(device.viewport.height * device.dpr),
+      });
+    } finally {
+      await context.close();
+    }
   }
 }
 
@@ -652,9 +680,9 @@ test.describe.serial("质保走通检查", () => {
       act: async () => {
         await captureDevices(
           workerA,
-          () => openWorkerAssignment(workerA, assignmentId),
-          () =>
-            expectWorkerClaim(workerA, description, "Repair in progress", [
+          (p) => openWorkerAssignment(p, assignmentId),
+          (p) =>
+            expectWorkerClaim(p, description, "Repair in progress", [
               "Submit repair",
             ]),
           "flow1-05-worker-a-accepted",
@@ -696,9 +724,11 @@ test.describe.serial("质保走通检查", () => {
       act: () =>
         captureDevices(
           workerA,
-          () => openWorkerAssignment(workerA, assignmentId),
-          () => expectWorkerRepairSubmitted(workerA, description, "已更换漏水接头"),
+          (p) => openWorkerAssignment(p, assignmentId),
+          (p) => expectWorkerRepairSubmitted(p, description, "已更换漏水接头"),
           "flow1-06-worker-a-submitted",
+          // 两张照片已占满一屏：对准说明，入镜的是照片下半和说明。
+          (p) => cardOf(p, "Warranty Claim").getByText("已更换漏水接头", { exact: true }),
         ),
     });
 
