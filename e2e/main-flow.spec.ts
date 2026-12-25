@@ -17498,6 +17498,7 @@ test.describe.serial("主链路", () => {
       "Completed assignments",
       "Job price total",
       "Service Fee total (bonus pool reference)",
+      "Actions",
     ]);
     const bonusRow = table.locator("tbody tr").filter({
       has: page.getByRole("cell", { name: "E2E Bonus Worker", exact: true }),
@@ -17509,6 +17510,7 @@ test.describe.serial("主链路", () => {
       "1",
       nzd(job.price),
       nzd(feeCents),
+      "Grant Bonus",
     ]);
 
     // 页头合计与各行之和一致。
