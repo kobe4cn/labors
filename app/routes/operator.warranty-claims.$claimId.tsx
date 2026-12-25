@@ -174,6 +174,26 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     blockingClaimId: blockingClaim?.id ?? null,
     // Claim 卡片的「查看 Dispute」链接只看这个布尔（#2026）。
     hasWarrantyDispute,
+    // 返修凭证（#2804）：有返修提交（原 Worker 提交返修）时 Claim 卡片
+    // 出返修块——提交时间、照片、说明。时间没有时是 null（组件整块不
+    // 渲染）；照片 src 是 /photos/<ref>（#2924 的返修分支授权 Operator
+    // 可看）。说明是用户内容：只给原文（Operator 看原文，不翻译、不
+    // 新增查库），原文语言照 description 的口径经 supportedLang 过滤
+    // （description.lang 是用户提交的任意串，不回显）。
+    repairSubmittedAt:
+      claim.repairSubmittedAt === undefined
+        ? null
+        : formatDateTime(claim.repairSubmittedAt, lang),
+    repairPhotos: claim.repairPhotoRefs.map((ref) => ({
+      src: `/photos/${ref}`,
+    })),
+    repairNote:
+      claim.repairNote === undefined
+        ? null
+        : {
+            text: claim.repairNote.text,
+            lang: supportedLang(claim.repairNote.lang),
+          },
   };
 }
 
@@ -505,6 +525,9 @@ export default function OperatorWarrantyClaimDetailPage() {
     canCancel,
     blockingClaimId,
     hasWarrantyDispute,
+    repairSubmittedAt,
+    repairPhotos,
+    repairNote,
   } = useLoaderData<typeof loader>();
   const error = formErrorOf(useActionData<typeof action>());
   const submitting = useNavigation().state !== "idle";
@@ -571,6 +594,61 @@ export default function OperatorWarrantyClaimDetailPage() {
             )}
           </DetailRow>
         </dl>
+        {/* 返修凭证（#2804）：有返修提交（原 Worker 提交返修）时显示提交
+            时间、照片与说明；没有时整块不渲染。照片网格照
+            operator.disputes.warranty.$claimId.tsx 的 PhotoList：缩略图
+            是指向原图的普通 <a>（新标签页打开）。「点开大图」即此。 */}
+        {repairSubmittedAt !== null && (
+          <div className="mt-3 border-t border-border pt-3 text-sm">
+            <dl className="flex flex-col gap-1">
+              <DetailRow
+                label={t(lang, "operator.warranty.detail.repairSubmittedAt")}
+              >
+                <span className="whitespace-nowrap tabular-nums">
+                  {repairSubmittedAt}
+                </span>
+              </DetailRow>
+            </dl>
+            {repairPhotos.length > 0 && (
+              <div className="mt-2">
+                <h3 className="font-medium text-muted-foreground">
+                  {t(lang, "operator.warranty.detail.repairPhotos")}
+                </h3>
+                <div className="mt-2 grid grid-cols-[repeat(auto-fill,minmax(8rem,1fr))] gap-2">
+                  {repairPhotos.map((photo) => (
+                    <a
+                      key={photo.src}
+                      href={photo.src}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      <img
+                        src={photo.src}
+                        alt={t(lang, "operator.warranty.detail.repairPhotoAlt")}
+                        className="aspect-square w-full object-cover rounded-control border border-border"
+                      />
+                    </a>
+                  ))}
+                </div>
+              </div>
+            )}
+            {repairNote !== null && (
+              <div className="mt-2">
+                <h3 className="font-medium text-muted-foreground">
+                  {t(lang, "operator.warranty.detail.repairNote")}
+                </h3>
+                {/* 说明显示原文（不翻译），保留换行；原文语言是 en /
+                    zh-CN 时照 description 标出来。 */}
+                <p className="mt-1 whitespace-pre-line">{repairNote.text}</p>
+                {repairNote.lang !== undefined && (
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    {t(lang, `common.lang.${repairNote.lang}`)}
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+        )}
         {/* 质保期 Dispute 的只读证据页（#2025）：有 Dispute 才出链接，
             未结案和已结案都算；写模板插值是给 wiring-check 认入口（#2026）。 */}
         {hasWarrantyDispute && (

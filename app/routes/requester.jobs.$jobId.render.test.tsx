@@ -261,6 +261,10 @@ type WarrantyView = {
     canConfirm: boolean;
     dispute: { pending: boolean } | null;
     canRaiseDispute: boolean;
+    // 返修凭证（#2804）：原 Worker 已提交返修且带照片时 loader 才下发；
+    // 没有说明是 null。
+    repairPhotos?: Array<{ src: string }>;
+    repairNote?: { lang: string; original: string; translated?: string } | null;
   }[];
 };
 
@@ -6408,6 +6412,73 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，en）", () => {
     const [form] = confirmFormHtmls(html);
     expect(hiddenValues(form!, "claimId")).toEqual(["claim-1"]);
     expect(hasClaimForm(html)).toBe(false);
+  });
+
+  // 返修凭证（#2804）：原 Worker 已提交返修的 Claim 在确认按钮上方显示
+  // Worker 交的返修照片（缩略图链到原图，新标签页打开）与说明（有译文
+  // 显示译文、原文收进「查看原文」，同 Claim 说明）。
+  it("repairSubmitted 带返修凭证：确认按钮上方恰好 2 张照片（alt 相同）各链到 /photos/ 原图，说明出译文与原文", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "accepted" as BadgeStatus,
+      warranty: {
+        ...WARRANTY_IN_PERIOD,
+        claims: [
+          {
+            ...claimWithStatus("repairSubmitted"),
+            repairPhotos: [
+              { src: "/photos/repair-1" },
+              { src: "/photos/repair-2" },
+            ],
+            repairNote: {
+              lang: "zh-CN",
+              original: "已更换漏水接头",
+              translated: "[en] Replaced the leaking connector",
+            },
+          },
+        ],
+      },
+    });
+
+    const cards = warrantyCards(html, "Warranty");
+    expect(cards).toHaveLength(1);
+    const [card] = cards;
+    const [item] = claimItems(card);
+    // 照片按元素数：恰好 2 张、alt 相同（「Repair photo」），包在指向
+    // 原图的 <a> 里（点开大图 = 新标签页打开 /photos/<ref>）。
+    const photos =
+      item!.match(
+        /<a [^>]*href="(\/photos\/[^"]+)"[^>]*><img [^>]*alt="Repair photo"/g,
+      ) ?? [];
+    expect(photos).toHaveLength(2);
+    expect(photos.every((photo) => photo.includes('target="_blank"'))).toBe(
+      true,
+    );
+    // 返修块在确认按钮之前（确认按钮上方）。
+    expect(item!.indexOf('href="/photos/repair-1"')).toBeLessThan(
+      item!.indexOf("<form"),
+    );
+    expect(textsOf(item!, "button")).toEqual([CONFIRM_REPAIR]);
+    // 说明：有译文显示译文，原文收进「查看原文」的 details。
+    expect(textsOf(card, "p")).toContain("[en] Replaced the leaking connector");
+    expect(textsOf(card, "p")).toContain("已更换漏水接头");
+  });
+
+  // 没有返修凭证的 Claim（open / 另派返修已提交的 reassigned）：不出现
+  // 返修照片块；能确认的照旧带确认按钮（#1595）。
+  it("没有 repairPhotos：确认按钮恰好一个，没有返修照片块", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "accepted" as BadgeStatus,
+      warranty: warrantyWithClaimStatus("repairSubmitted"),
+    });
+
+    const cards = warrantyCards(html, "Warranty");
+    expect(cards).toHaveLength(1);
+    // 先断言确认按钮恰好 1 个（目标存在且唯一），再否定断言返修块不在。
+    expect(textsOf(cards[0]!, "button")).toEqual([CONFIRM_REPAIR]);
+    expect(html).not.toContain("Repair evidence");
+    expect(html).not.toContain("alt=\"Repair photo\"");
   });
 
   // 另派返修已提交（#1595，#1488 拆 3/3）：Claim 是 reassigned、最新返修单
