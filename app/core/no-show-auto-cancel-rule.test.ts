@@ -51,7 +51,7 @@ function setup() {
     repo,
     notifier,
     marketplace,
-    rule: noShowAutoCancelRule({ repo }),
+    rule: noShowAutoCancelRule({ repo, notifier }),
   };
 }
 
@@ -106,6 +106,16 @@ function opsAlertLines(spy: { mock: { calls: unknown[][] } }): string[] {
   return spy.mock.calls
     .map((call) => call.join(" "))
     .filter((line) => line.startsWith("[ops-alert]"));
+}
+
+/**
+ * 夹具里 publish、grab 等也往同一个 FakeNotifier 写通知（如 jobGrabbed），
+ * 断言自动取消通知前按 kind 过滤。
+ */
+function autoCancelledNotifications(notifier: FakeNotifier) {
+  return notifier.items
+    .filter((item) => item.event.kind === "jobNoShowAutoCancelled")
+    .map((item) => ({ userId: item.userId, event: item.event }));
 }
 
 function capture<T>(
@@ -172,6 +182,28 @@ describe("noShowAutoCancelRule", () => {
     expect(after?.abandonedAt).toBeUndefined();
   });
 
+  it("取消成功后恰好一条 jobNoShowAutoCancelled 给 Requester；再跑一轮不重发", async () => {
+    const { clock, marketplace, notifier, job, rule } =
+      await noShowJudged(JUDGED_TWO_HOURS_FIRST);
+
+    clock.set(DEADLINE_TWO_HOURS_FIRST);
+    await rule(clock.now());
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("cancelled");
+    // 夹具的 grab 等也写通知，按 kind 过滤后恰好一条、收件人是 Requester 本人。
+    expect(autoCancelledNotifications(notifier)).toEqual([
+      {
+        userId: "r1",
+        event: { kind: "jobNoShowAutoCancelled", jobId: job.id },
+      },
+    ]);
+
+    // 重复推进：通知不重复（取消只发生一次）。
+    clock.advance(3_600_000);
+    await rule(clock.now());
+    expect(autoCancelledNotifications(notifier)).toHaveLength(1);
+  });
+
   it("Time Window 结束先到：判定 10:30、时限 12:00（窗口结束）到点整单取消并全额退款", async () => {
     const { clock, marketplace, job, rule } = await noShowJudged(
       JUDGED_WINDOW_END_FIRST,
@@ -208,15 +240,17 @@ describe("noShowAutoCancelRule", () => {
       deadline: DEADLINE_WINDOW_END_FIRST,
     },
   ])(
-    "时限早 1 毫秒不动（$name）：Job 仍 grabbed、账本不追加",
+    "时限早 1 毫秒不动（$name）：Job 仍 grabbed、账本不追加、不发通知",
     async ({ judgedAt, deadline }) => {
-      const { clock, marketplace, job, rule } = await noShowJudged(judgedAt);
+      const { clock, marketplace, job, rule, notifier } =
+        await noShowJudged(judgedAt);
       const ledgerBefore = await marketplace.getLedger();
 
       await rule(new Date(deadline.getTime() - 1));
 
       expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
       expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+      expect(autoCancelledNotifications(notifier)).toEqual([]);
     },
   );
 
@@ -235,8 +269,8 @@ describe("noShowAutoCancelRule", () => {
     expect(opsAlertLines(alert)).toEqual([]);
   });
 
-  it("Requester 已重新放出的不动：Job 回 open（还没被再 Grab）不被取消", async () => {
-    const { clock, repo, marketplace, job, rule } =
+  it("Requester 已重新放出的不动：Job 回 open（还没被再 Grab）不被取消，不发通知", async () => {
+    const { clock, repo, marketplace, job, rule, notifier } =
       await noShowJudged(JUDGED_TWO_HOURS_FIRST);
     // 重新放出（#2557 的页面做的事，照 #2598 契约测试直接改 Job 状态）。
     await repo.updateJob({
@@ -251,6 +285,7 @@ describe("noShowAutoCancelRule", () => {
 
     expect((await marketplace.getJob(job.id))?.status).toBe("open");
     expect(await marketplace.getLedger()).toEqual(ledgerAfterReopen);
+    expect(autoCancelledNotifications(notifier)).toEqual([]);
   });
 
   it("重新放出后又被别的 Worker 再 Grab：规则拿到的旧快照不触发取消（取消前重新核对当前 Assignment）", async () => {
@@ -398,12 +433,12 @@ describe("noShowAutoCancelRule", () => {
     expect(opsAlertLines(alert)).toEqual([]);
   });
 
-  it("输给手动取消（核对通过后、写库前被手动取消抢先）：静默跳过，账本只有手动取消那一套，无告警", async () => {
+  it("输给手动取消（核对通过后、写库前被手动取消抢先）：静默跳过，账本只有手动取消那一套，不发通知，无告警", async () => {
     // Promise.all 那条在 InMemory 下总是规则先写成，走不到这条分支；这里
     // 在规则核对当前 Assignment 之后、cancelNoShowJob 写库之前确定性地插
     // 进一次手动取消：规则手上仍是旧的 withdrawn 行、能通过核对，随后
     // cancelNoShowJob 条件不满足抛 concurrent state change。
-    const { clock, repo, marketplace, job, rule } =
+    const { clock, repo, marketplace, job, rule, notifier } =
       await noShowJudged(JUDGED_TWO_HOURS_FIRST);
     const alert = vi.spyOn(console, "error").mockImplementation(() => {});
     const realListAssignments = repo.listAssignments.bind(repo);
@@ -429,11 +464,13 @@ describe("noShowAutoCancelRule", () => {
     expect((await marketplace.getJob(job.id))?.status).toBe("cancelled");
     // 规则一条分录没加：账本与手动取消后整体相同。
     expect(await marketplace.getLedger()).toEqual(ledgerAfterManual);
+    // 被手动取消抢先：不发自动取消通知。
+    expect(autoCancelledNotifications(notifier)).toEqual([]);
     expect(opsAlertLines(alert)).toEqual([]);
   });
 
-  it("取消抛非并发错误：恰好一条告警（完整文案），规则不抛、Job 不动", async () => {
-    const { clock, repo, marketplace, job, rule } =
+  it("取消抛非并发错误：恰好一条告警（完整文案），规则不抛、Job 不动、不发通知", async () => {
+    const { clock, repo, marketplace, job, rule, notifier } =
       await noShowJudged(JUDGED_TWO_HOURS_FIRST);
     const ledgerBefore = await marketplace.getLedger();
     const alert = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -449,6 +486,7 @@ describe("noShowAutoCancelRule", () => {
     ]);
     expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
     expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+    expect(autoCancelledNotifications(notifier)).toEqual([]);
   });
 
   it("输给重新放出 + 再 Grab（核对通过后、写库前 Job 被重新放出又被别的 Worker Grab）：静默跳过，Job 仍 grabbed、A2 不变、账本不变，无告警（#2657）", async () => {
@@ -570,5 +608,115 @@ describe("noShowAutoCancelRule", () => {
     expect(entries.filter((e) => e.jobId === job1.id)).toEqual(
       ledgerBefore.filter((e) => e.jobId === job1.id),
     );
+  });
+
+  it("Organization 名下 Job：jobNoShowAutoCancelled 只发给发布 Member，orgId 与管理员不收（#2828，ADR 0007）", async () => {
+    const ctx = setup();
+    await grantPlumberCredential(ctx.repo);
+    // 照 no-show-rule.test.ts 的 Organization 用例建组织：creator 是管理员、
+    // m1 是普通 Member 且记为发布人。
+    await ctx.repo.createUser({
+      id: "creator",
+      phone: "+64210000010",
+      role: "requester",
+    });
+    await ctx.repo.createUser({
+      id: "m1",
+      phone: "+64210000012",
+      role: "requester",
+    });
+    const org = await ctx.repo.createOrganizationWithAdmin(
+      { name: "Acme Ltd", nzbn: "1234567890123", createdAt: NOW },
+      "creator",
+    );
+    await ctx.repo.addOrganizationMember({
+      orgId: org.id,
+      userId: "m1",
+      role: "member",
+    });
+    const job = await ctx.marketplace.publishJob({
+      ...publishInput(org.id),
+      publishedBy: "m1",
+    });
+    const assignment = await ctx.marketplace.grab("w1", job.id);
+    ctx.clock.set(JUDGED_TWO_HOURS_FIRST);
+    await noShowRule({ repo: ctx.repo, notifier: new FakeNotifier() })(
+      ctx.clock.now(),
+    );
+    expect((await ctx.marketplace.getAssignment(assignment.id))?.status).toBe(
+      "withdrawn",
+    );
+
+    ctx.clock.set(DEADLINE_TWO_HOURS_FIRST);
+    await ctx.rule(ctx.clock.now());
+
+    // 守卫：确实取消了（否则「只发一个人」可能空过）。
+    expect((await ctx.marketplace.getJob(job.id))?.status).toBe("cancelled");
+    expect(autoCancelledNotifications(ctx.notifier)).toEqual([
+      {
+        userId: "m1",
+        event: { kind: "jobNoShowAutoCancelled", jobId: job.id },
+      },
+    ]);
+  });
+
+  it("publish 抛错只记日志（完整文案）：Job 照常 cancelled、无 ops 告警、通知一条没发", async () => {
+    const { clock, marketplace, notifier, job, rule } =
+      await noShowJudged(JUDGED_TWO_HOURS_FIRST);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const publish = vi
+      .spyOn(notifier, "publish")
+      .mockRejectedValueOnce(new TypeError("notifier down"));
+
+    clock.set(DEADLINE_TWO_HOURS_FIRST);
+    try {
+      await expect(rule(clock.now())).resolves.toBeUndefined();
+
+      expect((await marketplace.getJob(job.id))?.status).toBe("cancelled");
+      expect(opsAlertLines(error)).toEqual([]);
+      expect(error.mock.calls).toEqual([
+        [`notification jobNoShowAutoCancelled ${job.id}: TypeError`],
+      ]);
+      expect(autoCancelledNotifications(notifier)).toEqual([]);
+    } finally {
+      publish.mockRestore();
+      error.mockRestore();
+    }
+  });
+
+  it("查收件人抛错（getOrganization 失败）只记日志（完整文案）：Job 照常 cancelled、无 ops 告警、一条没发", async () => {
+    const { clock, repo, marketplace, notifier, job, rule } =
+      await noShowJudged(JUDGED_TWO_HOURS_FIRST);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const getOrganization = vi
+      .spyOn(repo, "getOrganization")
+      .mockRejectedValueOnce(new Error("org down"));
+
+    clock.set(DEADLINE_TWO_HOURS_FIRST);
+    try {
+      await expect(rule(clock.now())).resolves.toBeUndefined();
+
+      expect((await marketplace.getJob(job.id))?.status).toBe("cancelled");
+      expect(opsAlertLines(error)).toEqual([]);
+      expect(error.mock.calls).toEqual([
+        [`notification jobNoShowAutoCancelled ${job.id}: Error`],
+      ]);
+      expect(autoCancelledNotifications(notifier)).toEqual([]);
+    } finally {
+      getOrganization.mockRestore();
+      error.mockRestore();
+    }
+  });
+
+  it("不注入 notifier：取消照常成功、不发通知、不报错", async () => {
+    const { clock, repo, marketplace, notifier, job } =
+      await noShowJudged(JUDGED_TWO_HOURS_FIRST);
+    const rule = noShowAutoCancelRule({ repo });
+
+    clock.set(DEADLINE_TWO_HOURS_FIRST);
+    await expect(rule(clock.now())).resolves.toBeUndefined();
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("cancelled");
+    expect(autoCancelledNotifications(notifier)).toEqual([]);
   });
 });

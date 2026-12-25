@@ -316,7 +316,13 @@ export function getServerMarketplace(): Marketplace {
       // 取较早者，Requester 仍不处理时整单取消并全额退款，ADR 0022）。
       // 排在判定规则之后（同一轮先判定、再自动取消）、退款派发规则之前
       //（cancelNoShowJob 写出的 SECURED 与 FEE 退款分录当轮就原路退回）。
-      noShowAutoCancelRule({ repo: getServerRepository() }),
+      // #2828：取消成功后给 Requester 一侧发 jobNoShowAutoCancelled 站内
+      // 通知。notifier 用 getServerNotifier()——只写站内、不挂短信出口
+      //（写法同下面的 refundDispatchRule），不用上面的 SmsNotifier。
+      noShowAutoCancelRule({
+        repo: getServerRepository(),
+        notifier: getServerNotifier(),
+      }),
       // #2886：退款派发规则退满后给 Requester 一侧发 jobRefunded 站内
       // 通知。notifier 用 getServerNotifier()——只写站内、不挂短信出口
       //（写法同下面的 workRightsExpiryRule），不用上面的 SmsNotifier。

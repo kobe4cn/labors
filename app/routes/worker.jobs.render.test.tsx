@@ -677,9 +677,10 @@ describe("/worker/jobs 渲染：距离说明（#2426）", () => {
 describe("/worker/jobs 渲染：Ban 提示（#2010）", () => {
   const BAN: WorkerBanView = {
     reason: "Repeated no-shows after acceptance",
-    expiresAt: "2027-01-17T08:00:00.000Z",
+    // 到期存「最后一天的次日 NZ 00:00」（#2846）：17 Jan 00:00 NZDT。
+    expiresAt: "2027-01-16T11:00:00.000Z",
   };
-  const UNTIL = "Until 17 Jan 2027, 9:00 pm"; // 08:00Z 是 NZDT +13。
+  const UNTIL = "Until 16 Jan 2027 (inclusive)"; // 按前一天显示，不带时刻。
 
   /** 提示区块内的文本（按 id 切片定位，整页 contain 会撞上别处同样的
    *  词；区块里只有 Alert，取 id 起一段足够）。 */
@@ -714,7 +715,7 @@ describe("/worker/jobs 渲染：Ban 提示（#2010）", () => {
     const segment = notice(html);
     expect(segment).toContain("Until the platform lifts it");
     expect(segment).toContain("Reason: Under investigation");
-    expect(segment).not.toContain("Until 17 Jan 2027");
+    expect(segment).not.toContain("Until 16 Jan 2027");
   });
 
   it("无 ban：不渲染提示，列表标题照常显示", () => {

@@ -36,6 +36,7 @@ import {
   WorkerBankAccountSection,
   type WorkerBankAccountView,
 } from "../operator/worker-bank-account-section";
+import type { WorkerCredentialRowView } from "../operator/worker-credentials-section";
 import type { WorkerReliabilityView } from "../operator/worker-reliability-section";
 import { countingProxy } from "../test/counting-proxy";
 import { seedOpenJob } from "../test/worker-routes";
@@ -276,6 +277,8 @@ type LoaderData = {
     accountNumberMasked: string;
     updatedAtLabel: string;
   } | null;
+  /** Credential 区块（#2827）：白名单行，没有 photoRef / licenceNumber。 */
+  credentials: WorkerCredentialRowView[];
   identity: {
     status: "none" | "pending" | "verified" | "rejected" | "expired";
     pendingResubmission: boolean;
@@ -1465,6 +1468,132 @@ describe("/operator/workers/:id loader：银行账户区块（#2825）", () => {
   });
 });
 
+// ---- Credential 区块（#2827，UAT R4 Q2 2/2）------------------------------
+
+// 执照号与照片 ref 故意起可识别的名字：先断言它们在库里（目标存在），
+// 再断言不在整份下发数据里，否定断言才不空过（#1101）。
+const DETAIL_CREDENTIAL_LICENCE = "EW 2827 secret";
+const DETAIL_CREDENTIAL_PHOTO_REF = "photo-secret-ref-2827";
+
+/** 五种状态各一条（状态由 credentialState 在读取时判定，expiresAt 按
+    NOW＝2026-12-11T05:00:00Z 摆）：pending / rejected 无 expiresAt，
+    valid 在 30 天提醒窗口外，expiringSoon 在窗口内，expired 已过。 */
+async function seedDetailCredentials(repo: InMemoryRepository): Promise<void> {
+  const seed = (overrides: {
+    id: string;
+    typeId: string;
+    status: "pending" | "verified" | "rejected";
+    expiresAt?: Date;
+  }) =>
+    repo.createWorkerCredential({
+      workerId: WORKER_ID,
+      licenceNumber: DETAIL_CREDENTIAL_LICENCE,
+      photoRef: DETAIL_CREDENTIAL_PHOTO_REF,
+      submittedAt: new Date("2026-12-01T00:00:00Z"),
+      ...overrides,
+    });
+  await seed({ id: "cred-2827-pending", typeId: "electrician", status: "pending" });
+  await seed({ id: "cred-2827-rejected", typeId: "plumber", status: "rejected" });
+  // 2027-06-20 的次日 NZ 00:00（冬令时 UTC+12）：距今 190+ 天，提醒窗口外。
+  await seed({
+    id: "cred-2827-valid",
+    typeId: "gasfitter",
+    status: "verified",
+    expiresAt: new Date("2027-06-19T12:00:00Z"),
+  });
+  // 最后有效日 2026-12-19 的次日 NZ 00:00（夏令时 UTC+13）：距今 8 天，
+  // 提醒窗口内。
+  await seed({
+    id: "cred-2827-expiring",
+    typeId: "police-vetting",
+    status: "verified",
+    expiresAt: new Date("2026-12-19T11:00:00Z"),
+  });
+  await seed({
+    id: "cred-2827-expired",
+    typeId: "public-liability",
+    status: "verified",
+    expiresAt: new Date("2026-12-04T11:00:00Z"),
+  });
+}
+
+/** loader 下发的行，掐掉 id（造数用随机/固定 id，断言只看展示三元组）。 */
+function credentialTriples(data: LoaderData): Array<
+  [string, string, string | null]
+> {
+  return data.credentials.map((row) => [row.typeName, row.state, row.expiresOn]);
+}
+
+describe("/operator/workers/:id loader：Credential 区块（#2827）", () => {
+  it("general：五种状态各一条，类型名、状态与到期日与 Worker 自己的口径一致", async () => {
+    await seedWorkers(state.repo!);
+    await seedDetailCredentials(state.repo!);
+
+    const data = await loadDetail("general");
+
+    // listWorkerCredentials 按插入顺序：pending、rejected、valid、
+    // expiringSoon、expired。到期日是「Operator 填的那一天」（credential-
+    // display 的退 1 毫秒口径），pending / rejected 没有（null）。
+    expect(credentialTriples(data)).toEqual([
+      ["Licensed Electrician", "pending", null],
+      ["Licensed Plumber", "rejected", null],
+      ["Licensed Gasfitter", "valid", "2027-06-19"],
+      ["Police Vetting", "expiringSoon", "2026-12-19"],
+      ["Public Liability Insurance", "expired", "2026-12-04"],
+    ]);
+  });
+
+  it("finance：同样放行、同样下发三元组", async () => {
+    await seedWorkers(state.repo!);
+    await seedDetailCredentials(state.repo!);
+
+    const data = await loadDetail("finance");
+
+    expect(credentialTriples(data)).toEqual([
+      ["Licensed Electrician", "pending", null],
+      ["Licensed Plumber", "rejected", null],
+      ["Licensed Gasfitter", "valid", "2027-06-19"],
+      ["Police Vetting", "expiringSoon", "2026-12-19"],
+      ["Public Liability Insurance", "expired", "2026-12-04"],
+    ]);
+  });
+
+  it("没有任何 Credential：credentials 为空数组", async () => {
+    await seedWorkers(state.repo!);
+
+    const data = await loadDetail("general");
+
+    expect(data.credentials).toEqual([]);
+  });
+
+  it("执照号与照片 ref 在库里、不在整份 .data 里（白名单映射）", async () => {
+    await seedWorkers(state.repo!);
+    await seedDetailCredentials(state.repo!);
+
+    // 目标存在：先断言执照号 / photoRef 确实写进了库。
+    const inDb = await state.repo!.listWorkerCredentials(WORKER_ID);
+    expect(inDb).toHaveLength(5);
+    expect(inDb.every((row) => row.licenceNumber === DETAIL_CREDENTIAL_LICENCE)).toBe(true);
+    expect(inDb.every((row) => row.photoRef === DETAIL_CREDENTIAL_PHOTO_REF)).toBe(true);
+
+    const data = await loadDetail("general");
+
+    // 正向目标也在：类型名确实下发了（区块有内容），执照号与照片 ref 不在。
+    const serialized = JSON.stringify(lastLoaderData);
+    expect(serialized).toContain("Licensed Electrician");
+    expect(serialized).not.toContain(DETAIL_CREDENTIAL_LICENCE);
+    expect(serialized).not.toContain(DETAIL_CREDENTIAL_PHOTO_REF);
+    // 行上没有 licenceNumber / photoRef / rejectReason / reviewedBy 键。
+    expect(data.credentials[0]!.state).toBeDefined();
+    expect(Object.keys(data.credentials[0]!).sort()).toEqual([
+      "expiresOn",
+      "id",
+      "state",
+      "typeName",
+    ]);
+  });
+});
+
 // ---- 工作权利证明文件（#2825，UAT R4 Q2 1/2）------------------------------
 
 const DETAIL_PROOF_REF = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d";
@@ -1587,10 +1716,39 @@ describe("/operator/workers/:id loader：工作权利证明文件（#2825）", (
 });
 
 describe("/operator/workers/:id loader：身份核验查库次数固定", () => {
-  it("五个核验方法与证明查询、getWorkerBankAccount 各 1 次、getUsersByIds 仍 1 次；记录加多、有驳回、有无 hold 都不变", async () => {
+  it("五个核验方法与证明查询、getWorkerBankAccount、Credential 查询各 1 次、getUsersByIds 仍 1 次；记录加多、有驳回、有无 hold 都不变", async () => {
     const { route, commitLogin } = await loadRoute();
     await seedWorkers(state.repo!);
     await seedVerifiedIdentity();
+    // Credential 区块（#2827）先放三条，验证次数不随条数增长。
+    await state.repo!.createWorkerCredential({
+      id: "cred-count-1",
+      workerId: WORKER_ID,
+      typeId: "electrician",
+      licenceNumber: "COUNT 1",
+      photoRef: "photo-count-ref-1",
+      status: "pending",
+      submittedAt: new Date("2026-12-01T00:00:00Z"),
+    });
+    await state.repo!.createWorkerCredential({
+      id: "cred-count-2",
+      workerId: WORKER_ID,
+      typeId: "plumber",
+      licenceNumber: "COUNT 2",
+      photoRef: "photo-count-ref-2",
+      status: "verified",
+      expiresAt: new Date("2027-06-19T12:00:00Z"),
+      submittedAt: new Date("2026-12-01T01:00:00Z"),
+    });
+    await state.repo!.createWorkerCredential({
+      id: "cred-count-3",
+      workerId: WORKER_ID,
+      typeId: "gasfitter",
+      licenceNumber: "COUNT 3",
+      photoRef: "photo-count-ref-3",
+      status: "rejected",
+      submittedAt: new Date("2026-12-01T02:00:00Z"),
+    });
     const cookie = await loginOperator(commitLogin, "general");
 
     // 造数的调用不计入：跑 loader 之前换上 proxy，跑完断言调用表。
@@ -1609,14 +1767,27 @@ describe("/operator/workers/:id loader：身份核验查库次数固定", () => 
     // 工作权利证明（#2825）与银行账户也是固定各 1 次，不随记录数增长。
     expect(countedStore.calls.undeletedWorkRightsProofsFor).toBe(1);
     expect(countedRepo.calls.getWorkerBankAccount).toBe(1);
+    // Credential 区块（#2827）：记录与类型各 1 次，不逐条查类型。
+    expect(countedRepo.calls.listWorkerCredentials).toBe(1);
+    expect(countedRepo.calls.listCredentialTypes).toBe(1);
     // 头像照旧走 currentAvatarRef，也是固定 1 次。
     expect(countedStore.calls.currentAvatarRef).toBe(1);
     expect(countedRepo.calls.getUsersByIds).toBe(1);
 
     // 记录从 1 条加到 4 条（一条驳回、pending 审成 verified、再提交一条
-    // pending），并设置「调查中」标记：次数不变。
+    // pending），并设置「调查中」标记；Credential 再加一条：次数不变。
     await seedRejectedIdentity("iv-detail-r1", "Photo is blurry", new Date("2026-12-05T00:00:00Z"));
     await seedPendingIdentity();
+    await state.repo!.createWorkerCredential({
+      id: "cred-count-4",
+      workerId: WORKER_ID,
+      typeId: "public-liability",
+      licenceNumber: "COUNT 4",
+      photoRef: "photo-count-ref-4",
+      status: "verified",
+      expiresAt: new Date("2026-12-19T11:00:00Z"),
+      submittedAt: new Date("2026-12-01T03:00:00Z"),
+    });
     const reviewed = await state.identityStore!.review("iv-detail-2", {
       verified: true,
       reviewerId: "operator-a",
@@ -1643,6 +1814,9 @@ describe("/operator/workers/:id loader：身份核验查库次数固定", () => 
     expect(countedStore.calls.undeletedIdPhotosFor).toBe(1);
     expect(countedStore.calls.undeletedWorkRightsProofsFor).toBe(1);
     expect(countedRepo.calls.getWorkerBankAccount).toBe(1);
+    // Credential 加到 4 条后次数仍是各 1 次。
+    expect(countedRepo.calls.listWorkerCredentials).toBe(1);
+    expect(countedRepo.calls.listCredentialTypes).toBe(1);
     expect(countedStore.calls.currentAvatarRef).toBe(1);
     expect(countedRepo.calls.getUsersByIds).toBe(1);
 
@@ -1656,6 +1830,8 @@ describe("/operator/workers/:id loader：身份核验查库次数固定", () => 
     expect(countedStore.calls.retentionHoldFor).toBe(1);
     expect(countedStore.calls.undeletedWorkRightsProofsFor).toBe(1);
     expect(countedRepo.calls.getWorkerBankAccount).toBe(1);
+    expect(countedRepo.calls.listWorkerCredentials).toBe(1);
+    expect(countedRepo.calls.listCredentialTypes).toBe(1);
     expect(countedRepo.calls.getUsersByIds).toBe(1);
   });
 });

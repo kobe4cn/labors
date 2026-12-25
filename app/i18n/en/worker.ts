@@ -17,7 +17,7 @@ export default {
   // 被 Ban 的暂停接单提示（#2009）：「我的」页与接单列表（#2010）共用
   // WorkerBanNotice。理由是 Operator 写的原文，按纯文本渲染。
   "worker.ban.title": "Paused from grabbing new jobs",
-  "worker.ban.until": "Until {date}",
+  "worker.ban.until": "Until {date} (inclusive)",
   "worker.ban.untilLifted": "Until the platform lifts it",
   "worker.ban.reason": "Reason: {reason}",
   "worker.ban.body":

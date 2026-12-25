@@ -6,6 +6,10 @@
 // <img>（src 是 /photos/<ref>），Operator 请求该图 200，Requester 用同一
 // URL 请求 404（与证件照同一套访问控制：只有 Operator 能打开）；空
 // Worker 显示「未填写银行账户」与「工作权利证明已删除」。
+// 有账户的 Worker 另造一有效一过期两条 Credential（#2827，UAT R4 Q2
+// 2/2）：「资质」区块恰好两行，状态徽章 en「Verified / Expired」、
+// zh-CN「已核验 / 已过期」，整页不含执照号；空 Worker 显示「尚未提交
+// Credential」。
 //
 // 截图（#2825 验收标准）：有账户 Worker 的详情页 iPhone 15（393×852）截
 // en、Pixel 8（412×915）截 zh-CN，整页（fullPageScreenshot，写法照
@@ -62,6 +66,11 @@ const OPERATOR_PHONE = "+642100028304";
 const ACCOUNT_NAME = "E2E Bank 2825";
 const ACCOUNT_NUMBER = "01-0084-7712584-026";
 const ACCOUNT_MASKED = "01-••••-•••••84-26";
+
+/** Credential 造数的执照号（#2827）：页面只显示类型名、状态、到期日，
+ * 执照号不该出现——否定断言整页不含这两个串。 */
+const CREDENTIAL_LICENCE_VALID = "LIC-2827-VALID";
+const CREDENTIAL_LICENCE_EXPIRED = "LIC-2827-EXPIRED";
 
 /**
  * 已删证明 Worker 的证明 ref：UUID 形状合法（行会渲染成「已删除」），
@@ -324,6 +333,31 @@ test.describe.serial("Operator Worker 详情页银行账户与工作权利证明
       },
       new Date(),
     );
+    // Credential 区块（#2827，UAT R4 Q2 2/2）造数：一条有效（一年后到期，
+    // 30 天提醒窗口外）、一条已过期。执照号故意可识别，断言整页不显示；
+    // 证书照片照 submitE2eCredential 的写法放 S3 桩（本页不显示照片，
+    // ref 形状合法即可被 /photos 访问控制接管）。worker_credentials 每
+    // 轮开跑被 TRUNCATE（见 support/flow.ts 的说明），固定 id 不撞行。
+    await rawRepo.createWorkerCredential({
+      id: "cred-e2e-2827-valid",
+      workerId: WORKER_ID,
+      typeId: "electrician",
+      licenceNumber: CREDENTIAL_LICENCE_VALID,
+      photoRef: await e2ePhotoStore().put(PROOF.buffer, PROOF.mimeType),
+      status: "verified",
+      expiresAt: new Date(Date.now() + 365 * 24 * 3600_000),
+      submittedAt: new Date(),
+    });
+    await rawRepo.createWorkerCredential({
+      id: "cred-e2e-2827-expired",
+      workerId: WORKER_ID,
+      typeId: "plumber",
+      licenceNumber: CREDENTIAL_LICENCE_EXPIRED,
+      photoRef: await e2ePhotoStore().put(PROOF.buffer, PROOF.mimeType),
+      status: "verified",
+      expiresAt: new Date(Date.now() - 24 * 3600_000),
+      submittedAt: new Date(),
+    });
     await seedVerifiedWithProof({
       workerId: WORKER_ID,
       workRightsProofRef: proofRef,
@@ -398,6 +432,24 @@ test.describe.serial("Operator Worker 详情页银行账户与工作权利证明
         "证明图比身份区块卡片还宽（撑破了布局）",
       ).toBeLessThanOrEqual(cardBox!.width);
 
+      // Credential 区块（#2827）：恰好两行——有效电工（Verified 徽章）与
+      // 已过期水管工（Expired 徽章），行内执照号不显示；先断言行存在
+      //（目标唯一），否定断言整页不含执照号才不空过。
+      const validRow = page.getByRole("row", { name: /Licensed Electrician/ });
+      await expect(validRow).toHaveCount(1);
+      await expect(validRow).toContainText("Verified");
+      const expiredRow = page.getByRole("row", { name: /Licensed Plumber/ });
+      await expect(expiredRow).toHaveCount(1);
+      await expect(expiredRow).toContainText("Expired");
+      await expect(
+        page.getByTestId("operator-worker-credential-state-valid"),
+      ).toHaveCount(1);
+      await expect(
+        page.getByTestId("operator-worker-credential-state-expired"),
+      ).toHaveCount(1);
+      await expect(body).not.toContainText(CREDENTIAL_LICENCE_VALID);
+      await expect(body).not.toContainText(CREDENTIAL_LICENCE_EXPIRED);
+
       await takeShot(testInfo, "2825-bank-proof-iphone15-en.png", page, IPHONE_15);
 
       // 切中文 + 换 Pixel 8 视口：卡片文案是中文、掩码不变、证明图还在。
@@ -412,6 +464,14 @@ test.describe.serial("Operator Worker 详情页银行账户与工作权利证明
         page.getByTestId("operator-worker-identity-work-rights-proof"),
       ).toHaveCount(1);
       await expect(body).not.toContainText(ACCOUNT_NUMBER);
+      // Credential 区块（#2827）：中文状态徽章与类型名（截进 Pixel 8 图）。
+      const zhValidRow = page.getByRole("row", { name: /持牌电工/ });
+      await expect(zhValidRow).toHaveCount(1);
+      await expect(zhValidRow).toContainText("已核验");
+      const zhExpiredRow = page.getByRole("row", { name: /持牌水管工/ });
+      await expect(zhExpiredRow).toHaveCount(1);
+      await expect(zhExpiredRow).toContainText("已过期");
+      await expect(body).not.toContainText(CREDENTIAL_LICENCE_VALID);
       await takeShot(testInfo, "2825-bank-proof-pixel8-zh-CN.png", page, PIXEL_8);
     } finally {
       await context.close();
@@ -459,6 +519,15 @@ test.describe.serial("Operator Worker 详情页银行账户与工作权利证明
         page.getByTestId("operator-worker-identity-work-rights-proof"),
       ).toHaveCount(0);
 
+      // Credential 区块（#2827）：没有任何 Credential 时显示空状态文案，
+      // 状态徽章一个都不出现。
+      await expect(
+        page.getByTestId("operator-worker-credentials-empty"),
+      ).toHaveText("No credentials submitted yet.");
+      await expect(
+        page.getByTestId("operator-worker-credential-state-valid"),
+      ).toHaveCount(0);
+
       // 中文：同一套 testid，文案换中文。
       await switchLang(page, "zh-CN", EMPTY_DETAIL_PATH);
       await expect(
@@ -467,6 +536,9 @@ test.describe.serial("Operator Worker 详情页银行账户与工作权利证明
       await expect(
         page.getByTestId("operator-worker-identity-work-rights-proof-deleted"),
       ).toHaveText("工作权利证明已删除");
+      await expect(
+        page.getByTestId("operator-worker-credentials-empty"),
+      ).toHaveText("尚未提交 Credential");
     } finally {
       await context.close();
     }
