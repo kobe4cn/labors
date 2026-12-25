@@ -367,8 +367,8 @@ export interface AssignmentCommands {
    * 调 getReliability 相同。全表 Assignment 只读一次、按人共用（逐个
    * getReliability 会每人读一次全表）；剩余的每人查询（No-show 撤销
    * 集合、Dispute 败诉、Recovery 事件、放弃分档要的 Job）按人数增长、
-   * 不按全表增长。空数组直接返回空 Map、不读库。去重由调用方不重复传
-   * 即可，返回的 Map 按 id 去重后的每个 id 各有一项。
+   * 不按全表增长。空数组直接返回空 Map、不读库。入参里重复的 id 会先
+   * 去重，返回的 Map 每个 id 一项。
    */
   getReliabilities(
     workerIds: readonly string[],

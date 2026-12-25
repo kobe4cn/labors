@@ -339,7 +339,7 @@ export function bonusCandidatesFor(
   return { rows, totals };
 }
 
-/** 显示名升序：先按 Unicode 码元比较（确定性），同码元再比长度。 */
+/** 显示名升序：按 UTF-16 码元比较，不依赖运行环境的 locale，结果确定。 */
 function compareDisplayNames(a: string, b: string): number {
   if (a === b) return 0;
   return a < b ? -1 : 1;
