@@ -594,6 +594,17 @@ const AUTO_CANCEL: CancelExpectation = {
   },
 };
 
+/** Grab 前取消：没有 Assignment，只有取消一行；退款 = 价格 12000 +
+ *  Service Fee 630，不含 Call-out。 */
+const PRE_GRAB_CANCEL: CancelExpectation = {
+  labels: { en: ["Cancelled"], "zh-CN": ["取消"] },
+  persons: { en: ["E2E Requester"], "zh-CN": ["E2E Requester"] },
+  details: {
+    en: ["Refund NZ$126.30 · Full refund"],
+    "zh-CN": ["退款 NZ$126.30 · 全额退款"],
+  },
+};
+
 /**
  * 取消场景的事件表逐格断言：行数与期望一致，事件 / 相关人 / 详情三列
  * 整列文案，时间列逐格非空（自动取消的时刻随跑变）。调用方保证已登录
@@ -799,6 +810,32 @@ test.describe.serial("运营 Job 详情页事件记录：取消（#2824）", () 
           `/operator/jobs/${autoCancelJob2824!.id}`,
           AUTO_CANCEL,
         );
+      },
+    );
+  });
+
+  test("general Operator：Grab 前取消的单只有一行取消，只显示退款金额、没有 Call-out（中英）", async ({
+    browser,
+  }) => {
+    // Grab 前取消（cancelJob 的 open 分支）：SECURED 与 FEE 原路全退
+    //（12000 + 630），没有 Assignment，事件表只有取消一行，详情里没有
+    // Call-out 段。浏览器验收沉淀（#2824 Browser check 第 2 条）。
+    const preGrab = await publishE2eJob(
+      REQUESTER_2824_ID,
+      "E2E operator job pre-grab cancel job",
+    );
+    const cancelled = await cancelE2eJob(REQUESTER_2824_ID, preGrab.id);
+    expect(cancelled.status).toBe("cancelled");
+    await withContext(
+      browser,
+      { viewport: DESKTOP, storageState: operatorState2824 },
+      async (page) => {
+        await expectCancelEventTableBothLangs(
+          page,
+          `/operator/jobs/${preGrab.id}`,
+          PRE_GRAB_CANCEL,
+        );
+        await expect(page.getByText("Call-out", { exact: false })).toHaveCount(0);
       },
     );
   });
