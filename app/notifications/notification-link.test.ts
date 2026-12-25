@@ -38,6 +38,14 @@ describe("notificationHref：Requester 的跳转表", () => {
     expect(notificationHref("requester", event)).toBe("/requester/jobs/j-60");
   });
 
+  it("jobNoShowAutoCancelled → /requester/jobs/:jobId（#2897）", () => {
+    const event: NotificationEvent = {
+      kind: "jobNoShowAutoCancelled",
+      jobId: "j-62",
+    };
+    expect(notificationHref("requester", event)).toBe("/requester/jobs/j-62");
+  });
+
   it("paymentVerificationRequired → 该 Organization 的付款方式页（#1449）", () => {
     const event: NotificationEvent = {
       kind: "paymentVerificationRequired",
@@ -333,6 +341,14 @@ describe("notificationHref：Worker 的跳转表", () => {
     expect(notificationHref("worker", event)).toBeNull();
   });
 
+  it("jobNoShowAutoCancelled：Worker → null（No-show 自动取消只发给 Requester，#2897）", () => {
+    const event: NotificationEvent = {
+      kind: "jobNoShowAutoCancelled",
+      jobId: "j-63",
+    };
+    expect(notificationHref("worker", event)).toBeNull();
+  });
+
   it("paymentVerificationRequired：Worker → null（付款方式页只对管理员开放，#1449）", () => {
     const event: NotificationEvent = {
       kind: "paymentVerificationRequired",
@@ -595,6 +611,12 @@ describe("notificationTextKey：每种 kind 一个文案键", () => {
     expect(
       notificationTextKey({ kind: "jobRefunded", jobId: "j" }),
     ).toBe("notifications.event.jobRefunded");
+  });
+
+  it("jobNoShowAutoCancelled（#2897）", () => {
+    expect(
+      notificationTextKey({ kind: "jobNoShowAutoCancelled", jobId: "j" }),
+    ).toBe("notifications.event.jobNoShowAutoCancelled");
   });
 
   it("paymentVerificationRequired（#1449）", () => {

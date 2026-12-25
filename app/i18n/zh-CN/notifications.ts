@@ -28,6 +28,11 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   // 要几分钟到几个工作日，文案不说已到账，与详情页「退款处理中」说明同口径。
   "notifications.event.jobRefunded":
     "工单「{title}」的退款已原路退回，通常几分钟到几个工作日到账。",
+  // No-show 自动取消（#2897，#2828 拆 1/3）：不带扣分与取消原因，状态与
+  // 退款进度在工单详情页看（#27 红线）。发出事件的 No-show 自动取消规则
+  // 由 #2828 的下一片接上，本票只做文案与跳转。Worker 照译名表写「工人」。
+  "notifications.event.jobNoShowAutoCancelled":
+    "工人未到场，工单「{title}」已自动取消，款项将全额原路退回。",
   // 离线扣卡需要验证（#1449，#1339 的决定）：单没发出去，管理员到付款
   // 方式页（页面标题「付款方式」）重新绑定后由 Member 重新发布。
   "notifications.event.paymentVerificationRequired":

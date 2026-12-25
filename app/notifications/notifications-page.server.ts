@@ -71,6 +71,8 @@ function jobIdForTitle(event: NotificationEvent): string | undefined {
     case "jobPaymentSucceeded":
     // 退款已原路退回（#2885）的文案插 Job 标题。
     case "jobRefunded":
+    // No-show 自动取消（#2897）的文案插 Job 标题。
+    case "jobNoShowAutoCancelled":
     case "evidenceRejected":
     case "paymentVerificationRequired":
     case "variationProposed":
@@ -139,6 +141,9 @@ function textFor(
     // 退款已原路退回（#2885）：文案只插 Job 标题，金额与状态在 Job
     // 详情页看。
     case "jobRefunded":
+    // No-show 自动取消（#2897）：文案只插 Job 标题，取消原因与退款
+    // 状态在 Job 详情页看。
+    case "jobNoShowAutoCancelled":
     case "evidenceRejected":
     case "paymentVerificationRequired":
     case "variationProposed":
