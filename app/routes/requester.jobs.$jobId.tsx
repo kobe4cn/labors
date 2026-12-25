@@ -1059,6 +1059,17 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // 是 null。canRaiseDispute 的口径同 Core 的 raiseDispute（#432 决定
     // 2A）：refused / timedOut、还在质保期内、还没有 Dispute。
     const claimDispute = disputeByClaim.get(claim.id) ?? null;
+    // 返修凭证（#2804）：原 Worker 已提交返修（repairSubmitted）的 Claim
+    // 在确认按钮上方显示 Worker 交的照片和说明。是否带只看状态与照片
+    // refs——另派返修已提交的 reassigned 也能确认，但它没有照片，不出现
+    // 这一块；旧数据（input 必填之前）repairPhotoRefs 是 []。说明的译文
+    // 排在 Claim 说明之后串行 await（#806），有说明才调用，不新增查库。
+    const hasRepairEvidence =
+      claim.status === "repairSubmitted" && claim.repairPhotoRefs.length > 0;
+    const translatedRepairNote =
+      hasRepairEvidence && claim.repairNote !== undefined
+        ? await translateContent(claim.repairNote, lang)
+        : undefined;
     claimViews.push({
       id: claim.id,
       descriptionText: claim.description.text,
@@ -1070,6 +1081,25 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       status: claim.status,
       displayStatus: repairSubmitted ? "reassignedRepairSubmitted" : claim.status,
       canConfirm: claim.status === "repairSubmitted" || repairSubmitted,
+      // 返修凭证（#2804）：只在带照片时下发；说明有原文（lang 是原文
+      // 语言）、没有译文时不放 translated。
+      ...(hasRepairEvidence
+        ? {
+            repairPhotos: claim.repairPhotoRefs.map((ref) => ({
+              src: `/photos/${ref}`,
+            })),
+            repairNote:
+              claim.repairNote === undefined
+                ? null
+                : {
+                    lang: claim.repairNote.lang,
+                    original: claim.repairNote.text,
+                    ...(translatedRepairNote === undefined
+                      ? {}
+                      : { translated: translatedRepairNote }),
+                  },
+          }
+        : {}),
       dispute:
         claimDispute === null
           ? null
@@ -1451,6 +1481,14 @@ type WarrantyClaimView = {
   /** 是否带「发起 Dispute」表单（#1978）：refused / timedOut、还在质保
    *  期内（按页面加载时刻）、还没有 Dispute。 */
   canRaiseDispute: boolean;
+  /** 返修凭证（#2804）：原 Worker 已提交返修（repairSubmitted）且带照片
+   *  时才下发，src 是 /photos/<ref>；另派返修能确认但没有照片，旧数据
+   *  是空 refs，都不下发。 */
+  repairPhotos?: Array<{ src: string }>;
+  /** 返修说明（#2804）：repairPhotos 存在时才有这个键——有说明是
+   *  { lang（原文语言）, original, translated? }（没有译文时不放
+   *  translated），没写说明是 null；没有照片时整个键不下发。 */
+  repairNote?: { lang: string; original: string; translated?: string } | null;
 };
 
 /** 发起 Warranty Claim 的三种冲突（#1542）：未验收、质保期已过、已有未
@@ -4214,6 +4252,58 @@ export default function RequesterJobDetailPage() {
                       />
                     </div>
                   </div>
+                  {/* 返修凭证（#2804）：原 Worker 已提交返修的 Claim 在确认
+                      按钮上方显示 Worker 交的照片与说明。是否显示只看
+                      loader 下发的 repairPhotos——另派返修已提交的
+                      reassigned 也能确认，但没有照片，不出现这一块。
+                      「点开大图」是新标签页打开 /photos/<ref>（#2924 的
+                      返修分支授权本单 Requester 可看）；说明按阅读者语言
+                      显示译文，没有译文时只有原文（TranslatedText）。 */}
+                  {claim.repairPhotos !== undefined &&
+                    claim.repairPhotos.length > 0 && (
+                      <div className="flex flex-col gap-2">
+                        <h3 className="text-sm font-medium">
+                          {t(lang, "requester.jobDetail.warranty.repairEvidence")}
+                        </h3>
+                        <div className="grid grid-cols-[repeat(auto-fill,minmax(8rem,1fr))] gap-2">
+                          {claim.repairPhotos.map((photo) => (
+                            <a
+                              key={photo.src}
+                              href={photo.src}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                            >
+                              <img
+                                src={photo.src}
+                                alt={t(
+                                  lang,
+                                  "requester.jobDetail.warranty.repairPhotoAlt",
+                                )}
+                                className="aspect-square w-full object-cover rounded-control border border-border"
+                              />
+                            </a>
+                          ))}
+                        </div>
+                        {claim.repairNote !== undefined &&
+                          claim.repairNote !== null && (
+                            <div>
+                              <h3 className="text-sm font-medium">
+                                {t(
+                                  lang,
+                                  "requester.jobDetail.warranty.repairNote",
+                                )}
+                              </h3>
+                              <div className="mt-1 text-sm text-foreground">
+                                <TranslatedText
+                                  lang={lang}
+                                  original={claim.repairNote.original}
+                                  translated={claim.repairNote.translated}
+                                />
+                              </div>
+                            </div>
+                          )}
+                      </div>
+                    )}
                   {/* 确认返修完成（#1583，#1487 拆 2/2；#1595 起另派返修已提交
                       的那条也带）：按 loader 算好的 canConfirm 出现——原
                       Worker 返修已提交的至多一张，另派已提交的也可能同

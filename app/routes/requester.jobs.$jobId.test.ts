@@ -11502,7 +11502,9 @@ async function allClaims(): Promise<WarrantyClaim[]> {
 
 /** loader 下发的质保区块里的一张 Claim（#1543）：id 只给列表项当 React
  *  key；没有译文时不放 translatedDescriptionText 键。#1978 起每张还带
- *  这张 Claim 的 Dispute 状态（无记录是 null）与 canRaiseDispute。 */
+ *  这张 Claim 的 Dispute 状态（无记录是 null）与 canRaiseDispute。
+ *  #2804 起原 Worker 已提交返修且带照片的还带 repairPhotos 与 repairNote
+ *  （没有说明是 null）。 */
 type LoaderClaim = {
   id: string;
   descriptionText: string;
@@ -11513,6 +11515,8 @@ type LoaderClaim = {
   canConfirm: boolean;
   dispute: { pending: boolean } | null;
   canRaiseDispute: boolean;
+  repairPhotos?: Array<{ src: string }>;
+  repairNote?: { lang: string; original: string; translated?: string } | null;
 };
 
 /** loader 下发的质保区块：claims 是这个 Assignment 的全部 Claim，按发起
@@ -13720,6 +13724,112 @@ describe("/requester/jobs/:jobId loader：质保区块（#1542）", () => {
         canRaise: false,
         claims: [{ id: claim.id, descriptionText: DESCRIPTION, status: "closed" }],
       });
+    });
+  });
+
+  // 返修凭证（#2804，UAT R4 G4）：原 Worker 已提交返修的 Claim 给确认
+  // 按钮之前，Requester 要看到 Worker 交的返修照片和返修说明（说明按
+  // 阅读者语言给译文、可看原文，同 Claim 说明）。
+  describe("返修凭证（#2804）", () => {
+    const NOTE = "已更换漏水接头";
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    /** requester-1 已验收的单 + 原 Worker 已提交返修（2 张照片 + 中文
+     *  说明）的 Claim + requester-1 的会话，系统时间 = fake clock（写法
+     *  同上面确认返修后的用例）。 */
+    async function seedRepairSubmittedWithCookie() {
+      const routes = await loadRoutes();
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(workerRouteState.clock!.now());
+      const { job, assignment } = await seedAcceptedJob(routes.marketplace);
+      const claim = await routes.warrantyClaims.raise(
+        "requester-1",
+        assignment.id,
+        { text: "Tap in the kitchen is still dripping", lang: "en" },
+      );
+      await routes.warrantyClaims.accept("worker-1", claim.id);
+      await routes.warrantyClaims.submitRepair("worker-1", claim.id, {
+        photos: [PNG_BYTES, PNG_BYTES],
+        note: { text: NOTE, lang: "zh-CN" },
+      });
+      const cookie = await routes.commitLogin(new Request("http://x/"), "requester-1");
+      return { ...routes, job, claim, cookie };
+    }
+
+    it("repairSubmitted 且带照片：loader 下发恰好 2 条 /photos/ 开头的 src 与说明（原文和译文）；译文串行翻译（maxInFlight 为 1）", async () => {
+      const { requesterJobDetail, job, claim, cookie } =
+        await seedRepairSubmittedWithCookie();
+
+      const warranty = await loadWarranty(requesterJobDetail, job.id, cookie);
+      const [view] = warranty?.claims ?? [];
+      expect(view).toMatchObject({ id: claim.id, status: "repairSubmitted" });
+      expect(view?.repairPhotos?.map((photo) => photo.src)).toMatchObject([
+        expect.stringMatching(/^\/photos\//),
+        expect.stringMatching(/^\/photos\//),
+      ]);
+      expect(new Set(view?.repairPhotos?.map((photo) => photo.src)).size).toBe(2);
+      // 说明：原文不变，译文按阅读者语言（en）给（RecordingTranslator 的
+      // `[en] 原文` 形状）。
+      expect(view?.repairNote).toEqual({
+        lang: "zh-CN",
+        original: NOTE,
+        translated: "[en] 已更换漏水接头",
+      });
+      // 说明与 Claim 说明一样逐条串行 await（#806）：翻译请求数 = 说明
+      // 1 次（Claim 说明同语言不调），同时在跑的至多 1。
+      const translator = mockTranslation.translator;
+      if (!(translator instanceof RecordingTranslator)) {
+        throw new Error("翻译替身不是 RecordingTranslator");
+      }
+      expect(translator.calls).toEqual([{ text: NOTE, toLang: "en" }]);
+      expect(translator.maxInFlight).toBe(1);
+    });
+
+    it("没有返修照片的 Claim（open）：不带 repairPhotos / repairNote 两个字段", async () => {
+      const routes = await loadRoutes();
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(workerRouteState.clock!.now());
+      const { job, assignment } = await seedAcceptedJob(routes.marketplace);
+      await routes.warrantyClaims.raise("requester-1", assignment.id, {
+        text: "Tap in the kitchen is still dripping",
+        lang: "en",
+      });
+      const cookie = await routes.commitLogin(new Request("http://x/"), "requester-1");
+
+      const warranty = await loadWarranty(routes.requesterJobDetail, job.id, cookie);
+      const [view] = warranty?.claims ?? [];
+      expect(view?.status).toBe("open");
+      expect(view).not.toHaveProperty("repairPhotos");
+      expect(view).not.toHaveProperty("repairNote");
+    });
+
+    it("另派返修已提交的 reassigned：能确认但不带这两个字段（返修凭证只认原 Worker 提交的）", async () => {
+      const routes = await loadRoutes();
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(workerRouteState.clock!.now());
+      const { job, assignment } = await seedAcceptedJob(routes.marketplace);
+      const raised = await routes.warrantyClaims.raise(
+        "requester-1",
+        assignment.id,
+        { text: "Tap in the kitchen is still dripping", lang: "en" },
+      );
+      await routes.warrantyClaims.refuse("worker-1", raised.id);
+      await routes.warrantyClaims.assignRepair("operator-1", raised.id, "worker-2", "50");
+      await routes.warrantyClaims.submitAssignedRepair("worker-2", raised.id);
+      const cookie = await routes.commitLogin(new Request("http://x/"), "requester-1");
+
+      const warranty = await loadWarranty(routes.requesterJobDetail, job.id, cookie);
+      const [view] = warranty?.claims ?? [];
+      expect(view).toMatchObject({
+        status: "reassigned",
+        displayStatus: "reassignedRepairSubmitted",
+        canConfirm: true,
+      });
+      expect(view).not.toHaveProperty("repairPhotos");
+      expect(view).not.toHaveProperty("repairNote");
     });
   });
 });

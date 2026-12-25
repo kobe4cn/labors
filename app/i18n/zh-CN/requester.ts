@@ -550,6 +550,12 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.warranty.confirmRepair": "确认返修完成",
   "requester.jobDetail.warranty.confirmConflict":
     "这张返修申请现在不能确认，刷新后查看最新状态。",
+  // 返修凭证（#2804）：原 Worker 已提交返修的 Claim 在确认按钮上方显示
+  // Worker 交的返修照片与说明（说明的译文走 TranslatedText，这里是标题
+  // 和照片 alt）。
+  "requester.jobDetail.warranty.repairEvidence": "返修凭证",
+  "requester.jobDetail.warranty.repairNote": "返修说明",
+  "requester.jobDetail.warranty.repairPhotoAlt": "返修照片",
   // 发起质保期 Dispute（#1978，#1335 拆 1/2）：refused / timedOut、还在
   // 质保期内且没有 Dispute 的 Claim 带「发起 Dispute」表单（说明加照片，
   // 与 Worker 发起 Dispute 同一套规则）；提交后这条 Claim 显示等待运营

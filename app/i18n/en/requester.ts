@@ -615,6 +615,12 @@ export default {
   "requester.jobDetail.warranty.confirmRepair": "Confirm repair is done",
   "requester.jobDetail.warranty.confirmConflict":
     "This Warranty Claim can't be confirmed right now. Refresh to see its latest status.",
+  // 返修凭证（#2804）：原 Worker 已提交返修的 Claim 在确认按钮上方显示
+  // Worker 交的返修照片与说明（说明的译文走 TranslatedText，这里是标题
+  // 和照片 alt）。
+  "requester.jobDetail.warranty.repairEvidence": "Repair evidence",
+  "requester.jobDetail.warranty.repairNote": "Repair note",
+  "requester.jobDetail.warranty.repairPhotoAlt": "Repair photo",
   // 发起质保期 Dispute（#1978，#1335 拆 1/2）：refused / timedOut、还在
   // 质保期内且没有 Dispute 的 Claim 带「发起 Dispute」表单（说明加照片，
   // 与 Worker 发起 Dispute 同一套规则）；提交后这条 Claim 显示等待

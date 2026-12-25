@@ -33,6 +33,13 @@ export default {
   "operator.warranty.detail.claim": "Claim",
   "operator.warranty.detail.description": "Description",
   "operator.warranty.detail.descriptionLang": "Original language",
+  // Repair evidence on the claim card (#2804): shown only when the original
+  // Worker has submitted a repair. The note is user content: original text
+  // only (no translation), labelled with its original language.
+  "operator.warranty.detail.repairSubmittedAt": "Repair submitted at",
+  "operator.warranty.detail.repairPhotos": "Repair photos",
+  "operator.warranty.detail.repairNote": "Repair note",
+  "operator.warranty.detail.repairPhotoAlt": "Repair photo",
   // Link to the other claim that blocks reassigning (#1698).
   "operator.warranty.detail.blockingClaimLink": "Open that claim",
   "operator.warranty.repair.title": "Reassigned repair",
