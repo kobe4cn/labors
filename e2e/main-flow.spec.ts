@@ -40,6 +40,7 @@ import {
   formatDayKey,
   formatTimeWindow,
   localDayKey,
+  TIME_ZONE,
 } from "../app/i18n/datetime";
 import { detectContentLang } from "../app/i18n/content-lang";
 import { nzLocalToUtc } from "../app/i18n/nz-time";
@@ -16577,6 +16578,138 @@ test.describe.serial("主链路", () => {
       "2.7% + NZ$0.30",
     ]);
     await expect(page.getByText("No scheduled changes.")).toBeVisible();
+
+    // #2936（票面 Browser check 1–4）：财务排期 / 撤销 / 立即生效 / 超限。
+    // 费率排期表不进 truncateAll 的整表清空（run.ts 开跑时只留 initial），
+    // 改动会影响本次运行里后续用例的费用计算：撤销自己排的明天那条，立即
+    // 生效那步之后再立即排回默认 5% + $0 / 2.7% + $0.30。
+    const scheduleCard = page.locator("main div.rounded-card").filter({
+      has: page.getByRole("heading", {
+        level: 2,
+        name: "Schedule a change",
+        exact: true,
+      }),
+    });
+    const pendingRows = page
+      .locator("main div.rounded-card")
+      .filter({
+        has: page.getByRole("heading", {
+          level: 2,
+          name: "Scheduled, not yet effective",
+          exact: true,
+        }),
+      })
+      .locator("tbody tr");
+    const submitFeeRates = async (fields: {
+      date?: string;
+      time?: string;
+      immediate?: boolean;
+      serviceFeePercent: string;
+      serviceFeeFixed: string;
+      paymentFeePercent?: string;
+      paymentFeeFixed?: string;
+    }) => {
+      const fill = (label: string, value: string) =>
+        scheduleCard.getByLabel(label, { exact: true }).fill(value);
+      await fill("Effective date (New Zealand time)", fields.date ?? "");
+      await fill("Effective time (New Zealand time)", fields.time ?? "");
+      await fill("Service Fee percent (%)", fields.serviceFeePercent);
+      await fill("Service Fee fixed amount (NZ$)", fields.serviceFeeFixed);
+      await fill("Payment fee percent (%)", fields.paymentFeePercent ?? "2.7");
+      await fill("Payment fee fixed amount (NZ$)", fields.paymentFeeFixed ?? "0.30");
+      await scheduleCard
+        .getByRole("checkbox", { name: "Effective immediately" })
+        .setChecked(fields.immediate ?? false);
+      await scheduleCard.getByRole("button", { name: "Save changes" }).click();
+    };
+
+    // 1. 明天 10:00（新西兰时间）、Service Fee 6% + $0：?saved=1，待生效
+    //    出现这一条，生效时刻按新西兰时间展示、录入人是 Operator 1。
+    const tomorrowNz = new Intl.DateTimeFormat("en-CA", {
+      timeZone: TIME_ZONE,
+    }).format(new Date(Date.now() + 24 * 60 * 60 * 1000));
+    const tomorrowTen = nzLocalToUtc(tomorrowNz, "10:00");
+    expect(tomorrowTen).not.toBeNull();
+    const tomorrowTenText = formatDateTime(tomorrowTen!, "en");
+    await submitFeeRates({
+      date: tomorrowNz,
+      time: "10:00",
+      serviceFeePercent: "6",
+      serviceFeeFixed: "0",
+    });
+    await expect(page).toHaveURL(/\/operator\/fee-rates\?saved=1$/);
+    await expect(
+      page.getByText(
+        "Saved. The schedule takes effect automatically at its effective time.",
+      ),
+    ).toBeVisible();
+    await expect(pendingRows).toHaveCount(1);
+    await expect(pendingRows.nth(0).locator("td").nth(0)).toHaveText(
+      tomorrowTenText,
+    );
+    await expect(pendingRows.nth(0).locator("td").nth(1)).toHaveText(
+      "6% + NZ$0.00",
+    );
+    await expect(pendingRows.nth(0).locator("td").nth(2)).toHaveText(
+      "2.7% + NZ$0.30",
+    );
+    await expect(pendingRows.nth(0).locator("td").nth(3)).toHaveText(
+      "Operator 1",
+    );
+
+    // 2. 撤销：原那条标「Superseded」、没有撤销按钮；同一生效时刻多出
+    //    一条 5% + NZ$0.00（撤销前那一刻的生效值）。
+    await pendingRows.nth(0).getByRole("button", { name: "Revoke" }).click();
+    await expect(pendingRows).toHaveCount(2);
+    const supersededRow = pendingRows.filter({ hasText: "6% + NZ$0.00" });
+    await expect(supersededRow.getByText("Superseded")).toBeVisible();
+    await expect(supersededRow.getByRole("button", { name: "Revoke" })).toHaveCount(0);
+    const revokeRow = pendingRows.filter({ hasText: "5% + NZ$0.00" });
+    await expect(revokeRow.locator("td").nth(0)).toHaveText(tomorrowTenText);
+    await expect(revokeRow.getByText("Superseded")).toHaveCount(0);
+    await expect(currentRates.locator("dd")).toHaveText([
+      "5% + NZ$0.00",
+      "2.7% + NZ$0.30",
+    ]);
+
+    // 3. 立即生效 Service Fee 0 + 0：当前生效显示「不收（平台承担）」。
+    await submitFeeRates({
+      immediate: true,
+      serviceFeePercent: "0",
+      serviceFeeFixed: "0",
+    });
+    await expect(currentRates.locator("dd")).toHaveText([
+      "Not charged (covered by the platform)",
+      "2.7% + NZ$0.30",
+    ]);
+
+    // 4. 比例 31：比例输入框标 invalid、下面出现超限提示，待生效行数不变。
+    await submitFeeRates({
+      date: tomorrowNz,
+      time: "11:00",
+      serviceFeePercent: "31",
+      serviceFeeFixed: "0",
+    });
+    const percentInput = scheduleCard.getByLabel("Service Fee percent (%)", {
+      exact: true,
+    });
+    await expect(percentInput).toHaveAttribute("aria-invalid", "true");
+    await expect(
+      scheduleCard.getByText("The percentage can be at most 30%."),
+    ).toBeVisible();
+    await expect(pendingRows).toHaveCount(2);
+
+    // 立即排回默认费率，后续用例的费用计算不受影响。
+    await submitFeeRates({
+      immediate: true,
+      serviceFeePercent: "5",
+      serviceFeeFixed: "0",
+    });
+    await expect(page).toHaveURL(/\/operator\/fee-rates\?saved=1$/);
+    await expect(currentRates.locator("dd")).toHaveText([
+      "5% + NZ$0.00",
+      "2.7% + NZ$0.30",
+    ]);
 
     // 回 Payout 页继续（下面的统计卡断言与 #1026 用例都从这页接着走）。
     await financeNav

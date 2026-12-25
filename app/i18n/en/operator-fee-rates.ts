@@ -1,10 +1,10 @@
 // English dictionary, keys for the Operator fee-rates page
-// (operator.feeRates.*, #2934, ADR 0033). The sidebar entry
+// (operator.feeRates.*, #2934 / #2936, ADR 0033). The sidebar entry
 // common.nav.operator.feeRates lives here too, so this ticket touches no
 // shared dictionary file. Key sets across languages are kept identical via
 // Record<keyof typeof en, string> in the zh-CN file. Terms follow
 // GLOSSARY.md: Service Fee / Payment Fee, one global set scheduled by
-// finance (this page is read-only; the form lands with #2936).
+// finance.
 export default {
   "common.nav.operator.feeRates": "Fee rates",
   "operator.feeRates.metaTitle": "Fee rates · Worko",
@@ -26,4 +26,33 @@ export default {
   "operator.feeRates.superseded": "Superseded",
   "operator.feeRates.pending.empty": "No scheduled changes.",
   "operator.feeRates.history.empty": "No past schedules.",
+  // 排期表单（#2936）：生效时刻按新西兰时间，勾「立即生效」则忽略日期
+  // 与时间；上限与 Category 单独费率一致（30% / NZ$10，ADR 0033）。
+  "operator.feeRates.form.title": "Schedule a change",
+  "operator.feeRates.form.description":
+    "Enter the effective date and time in New Zealand time, or tick “effective immediately”. The percentage is at most 30% and each fixed amount at most NZ$10.",
+  "operator.feeRates.form.effectiveDate": "Effective date (New Zealand time)",
+  "operator.feeRates.form.effectiveTime": "Effective time (New Zealand time)",
+  "operator.feeRates.form.immediate": "Effective immediately",
+  "operator.feeRates.form.serviceFeePercent": "Service Fee percent (%)",
+  "operator.feeRates.form.serviceFeeFixed": "Service Fee fixed amount (NZ$)",
+  "operator.feeRates.form.paymentFeePercent": "Payment fee percent (%)",
+  "operator.feeRates.form.paymentFeeFixed": "Payment fee fixed amount (NZ$)",
+  "operator.feeRates.error.invalidDate":
+    "Enter a valid date and time in New Zealand time.",
+  "operator.feeRates.error.invalidNumber":
+    "Enter a non-negative number with at most two decimal places.",
+  "operator.feeRates.error.percentOutOfRange":
+    "The percentage can be at most 30%.",
+  "operator.feeRates.error.fixedOutOfRange":
+    "The fixed amount can be at most NZ$10.",
+  "operator.feeRates.error.inThePast": "The effective time must not be in the past.",
+  "operator.feeRates.error.tooFarFuture":
+    "The effective time can be at most 366 days ahead.",
+  // 撤销（ADR 0033 第 3 条）：只追加，不删行；已生效或已被替代的不能撤。
+  "operator.feeRates.revoke": "Revoke",
+  "operator.feeRates.revokeError":
+    "This schedule can no longer be revoked — it is already effective or already replaced. Refresh the page and try again.",
+  "operator.feeRates.saved":
+    "Saved. The schedule takes effect automatically at its effective time.",
 };
