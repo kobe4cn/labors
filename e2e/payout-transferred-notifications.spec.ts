@@ -34,8 +34,8 @@ const DESKTOP = { width: 1280, height: 720 };
 
 /** 票面指定的两台手机。 */
 const DEVICES = [
-  { key: "iphone15", viewport: { width: 393, height: 852 } },
-  { key: "pixel8", viewport: { width: 412, height: 915 } },
+  { key: "iphone15", viewport: { width: 393, height: 852 }, dpr: 3 },
+  { key: "pixel8", viewport: { width: 412, height: 915 }, dpr: 2.625 },
 ] as const;
 
 const WORKER_NOTIFICATIONS = "/worker/notifications";
@@ -93,9 +93,7 @@ async function recordBaseline(page: Page, url: string): Promise<void> {
   await openNotifications(page, url);
   if (!baselines.has(page)) {
     await expect(
-      page
-        .getByRole("list")
-        .or(page.getByText(EMPTY_TITLE, { exact: true })),
+      page.getByRole("list").or(page.getByText(EMPTY_TITLE, { exact: true })),
     ).toBeVisible();
     baselines.set(page, await page.getByRole("listitem").count());
   } else {
@@ -126,9 +124,9 @@ async function expectNotice(
   // 已读：回到通知页，未读数归零、铃铛名字不再带「unread」（全新账号只有这一条）。
   await openNotifications(page, url);
   await expect(page.getByText("Unread: 0", { exact: true })).toBeVisible();
-  await expect(
-    page.getByRole("link", { name: /^Notifications$/ }),
-  ).toHaveCount(1);
+  await expect(page.getByRole("link", { name: /^Notifications$/ })).toHaveCount(
+    1,
+  );
 }
 
 /** Worker：导航「Earnings」（底栏和桌面是同一个导航）→ 收入页。 */
@@ -209,10 +207,7 @@ test.beforeAll(async ({ browser }) => {
     { userId: ACCOUNTS.worker.id, ...ACCOUNTS.worker.bank },
     new Date(),
   );
-  const job = await publishE2eJob(
-    "requester-1",
-    ACCOUNTS.worker.jobTitle,
-  );
+  const job = await publishE2eJob("requester-1", ACCOUNTS.worker.jobTitle);
   const assignment = await grabAndCheckIn(ACCOUNTS.worker.id, job.id);
   await submitEvidence(ACCOUNTS.worker.id, assignment.id);
   await acceptAssignment("requester-1", assignment.id);
@@ -297,41 +292,44 @@ test("切换 zh-CN 后文案完整，切回 en 后文案也完整", async () => 
   // zh-CN：切换语言直接落到通知页；已读的通知仍在列表里，文案完整。
   await switchLang(worker, "zh-CN", WORKER_NOTIFICATIONS);
   await expect(worker.getByRole("listitem").first()).toBeVisible();
-  await expect(
-    worker.getByRole("button", { name: ZH_TEXT }),
-  ).toHaveCount(1);
-  await expect(
-    worker.getByRole("button", { name: ZH_TEXT }),
-  ).toBeVisible();
+  await expect(worker.getByRole("button", { name: ZH_TEXT })).toHaveCount(1);
+  await expect(worker.getByRole("button", { name: ZH_TEXT })).toBeVisible();
 
   // 切回 en：同一份通知，英文文案也完整。
   await switchLang(worker, "en", WORKER_NOTIFICATIONS);
-  await expect(
-    worker.getByRole("button", { name: EN_TEXT }),
-  ).toHaveCount(1);
-  await expect(
-    worker.getByRole("button", { name: EN_TEXT }),
-  ).toBeVisible();
+  await expect(worker.getByRole("button", { name: EN_TEXT })).toHaveCount(1);
+  await expect(worker.getByRole("button", { name: EN_TEXT })).toBeVisible();
 });
 
-test("两机型截图 Worker 通知列表（2 张）", async () => {
+test("两机型截图 Worker 通知列表（2 张）", async ({ browser }) => {
+  // DPR 只能在建 context 时设：沿用 Worker 已登录的 storageState，每台
+  // 机型新开一个带 deviceScaleFactor 的 context（不重新登录，避开限频）。
+  const storageState = await worker.context().storageState();
   for (const device of DEVICES) {
-    await worker.setViewportSize(device.viewport);
-    // 每张之前：列表可见、条目数与基线一致（≥1）、本票通知在图里。
-    const list = worker.getByRole("list");
-    await expect(list).toBeVisible();
-    await expect(list).toHaveCount(1);
-    await expect(worker.getByRole("listitem")).toHaveCount(
-      baselines.get(worker)!,
-    );
-    const notice = worker.getByRole("button", { name: EN_TEXT });
-    await expect(notice).toHaveCount(1);
-    await expect(notice).toBeVisible();
-    await fullPageScreenshot(
-      worker,
-      `test-results/payout-2901-worker-notifications-${device.key}.png`,
-    );
+    const context = await browser.newContext({
+      viewport: device.viewport,
+      deviceScaleFactor: device.dpr,
+      storageState,
+    });
+    try {
+      const page = await context.newPage();
+      await page.goto(WORKER_NOTIFICATIONS);
+      // 每张之前：列表可见、条目数与基线一致（≥1）、本票通知在图里。
+      const list = page.getByRole("list");
+      await expect(list).toBeVisible();
+      await expect(list).toHaveCount(1);
+      await expect(page.getByRole("listitem")).toHaveCount(
+        baselines.get(worker)!,
+      );
+      const notice = page.getByRole("button", { name: EN_TEXT });
+      await expect(notice).toHaveCount(1);
+      await expect(notice).toBeVisible();
+      await fullPageScreenshot(
+        page,
+        `test-results/payout-2901-worker-notifications-${device.key}.png`,
+      );
+    } finally {
+      await context.close();
+    }
   }
-  // 还原视口：流程用例是桌面宽度。
-  await worker.setViewportSize(DESKTOP);
 });
