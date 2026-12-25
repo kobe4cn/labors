@@ -546,8 +546,7 @@ export const warrantyClaims = pgTable(
     /**
      * Worker 返修照片 refs（#2802）：与完工凭证同一个照片存储，上传
      * 后按顺序落这里；/photos/:ref 用 findClaimByRepairPhotoRef 授权。
-     * 没提交返修凭证（旧数据 / 未带 input 的过渡口径）就是空数组，
-     * 不回填。
+     * 没提交返修凭证（input 必填之前的旧数据）就是空数组，不回填。
      */
     repairPhotoRefs: jsonb("repair_photo_refs")
       .$type<string[]>()

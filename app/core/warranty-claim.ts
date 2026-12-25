@@ -139,7 +139,7 @@ export interface WarrantyClaim {
   /**
    * Worker 返修照片 refs（#2802）：与完工凭证共用同一个照片存储，
    * 按上传顺序存；/photos/:ref 用 findClaimByRepairPhotoRef 授权。
-   * 没带凭证提交（旧数据 / 过渡口径）就是空数组。
+   * 旧数据（input 必填之前提交的）就是空数组。
    */
   repairPhotoRefs: string[];
   /**
@@ -231,8 +231,8 @@ export interface WarrantyClaimUpdate {
   repairSubmittedAt?: Date;
   closedAt?: Date;
   /**
-   * Worker 提交返修凭证（#2802）写入的两列：只在带 input 的
-   * submitRepair 里提供，其余流转不带（写了也不会清掉已有值）。
+   * Worker 提交返修凭证（#2802）写入的两列：只在 submitRepair 里
+   * 提供，其余流转不带（写了也不会清掉已有值）。
    */
   repairNote?: LocalizedText;
   repairPhotoRefs?: string[];
@@ -1792,18 +1792,16 @@ export interface WarrantyClaims {
   /** 原 Worker 拒绝 Claim：open → refused（之后由 Operator 处理，#331）。 */
   refuse(workerId: string, claimId: string): Promise<WarrantyClaim>;
   /**
-   * 原 Worker 提交返修：accepted → repairSubmitted。可选 input（#2802，
-   * UAT R4 G4）：传了就附返修凭证——照片 1–5 张必填（形状逐张
-   * isPhotoUpload）、说明选填（给了按 validateDisputeStatement 同一规则
-   * 校验）；不合法时抛错，Claim 仍是 accepted、不上传任何照片（校验
-   * 全部通过后才上传）。照片走与完工凭证同一个照片存储，先上传再流转。
-   * 缺省时照旧只做状态流转（过渡口径：现有路由不传 input；#2803 接上
-   * 表单后改必填并删掉缺省分支）。
+   * 原 Worker 提交返修：accepted → repairSubmitted。input 必填（#2926，
+   * UAT R4 G4）：照片 1–5 张必填（形状逐张 isPhotoUpload）、说明选填
+   * （给了按 validateDisputeStatement 同一规则校验）；不合法时抛错，
+   * Claim 仍是 accepted、不上传任何照片（校验全部通过后才上传）。照片
+   * 走与完工凭证同一个照片存储，先上传再流转。
    */
   submitRepair(
     workerId: string,
     claimId: string,
-    input?: { note?: LocalizedText; photos: PhotoUpload[] },
+    input: { note?: LocalizedText; photos: PhotoUpload[] },
   ): Promise<WarrantyClaim>;
   /**
    * 被指派的新 Worker 提交另派返修（#459，4b）：返修单 assigned →
@@ -2389,29 +2387,28 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
       if (claim.status !== "accepted") {
         throw new WarrantyClaimStateError(claimId, `in status ${claim.status}`);
       }
-      // 返修凭证（#2802）：input 缺省照旧只做状态流转（过渡口径，#2803
-      // 接上表单后改成必填并删掉缺省分支）。校验放在 requireClaim 与
-      // 状态检查之后、上传之前：不合法时抛错，Claim 仍是 accepted，
-      // 一张照片都不会上传（先校验再写库，不留孤儿照片）。
-      let repairPhotoRefs: string[] | undefined;
-      let repairNote: LocalizedText | undefined;
-      if (input !== undefined) {
-        const photosToUpload = validateRepairPhotos(input.photos);
-        if (input.note !== undefined) {
-          repairNote = validateDisputeStatement(input.note);
-        }
-        // 先上传照片再流转：流转失败时最多多出几张没有记录引用的照片，
-        // 不会出现记录引用了不存在照片的半个状态（写法同 raiseDispute，
-        // #427 decided 的失败降级顺序）。
-        repairPhotoRefs = [];
-        for (const photo of photosToUpload) {
-          repairPhotoRefs.push(await putPhoto(photos, photo));
-        }
+      // 返修凭证（#2926）必填。input 不是对象时先显式挡下（抛
+      // /repair photos/ 校验错误），否则 undefined / null 会以读属性的
+      // TypeError 冒出来。校验放在 requireClaim 与状态检查之后、上传
+      // 之前：不合法时抛错，Claim 仍是 accepted，一张照片都不会上传
+      // （先校验再写库，不留孤儿照片）。
+      if (typeof input !== "object" || input === null) {
+        throw new Error("repair photos must be an array");
+      }
+      const photosToUpload = validateRepairPhotos(input.photos);
+      const repairNote =
+        input.note !== undefined ? validateDisputeStatement(input.note) : undefined;
+      // 先上传照片再流转：流转失败时最多多出几张没有记录引用的照片，
+      // 不会出现记录引用了不存在照片的半个状态（写法同 raiseDispute，
+      // #427 decided 的失败降级顺序）。
+      const repairPhotoRefs: string[] = [];
+      for (const photo of photosToUpload) {
+        repairPhotoRefs.push(await putPhoto(photos, photo));
       }
       const next = await move(claim, ["accepted"], {
         status: "repairSubmitted",
         repairSubmittedAt: clock.now(),
-        ...(repairPhotoRefs !== undefined ? { repairPhotoRefs } : {}),
+        repairPhotoRefs,
         ...(repairNote !== undefined ? { repairNote } : {}),
       });
       await notifyRequesterSide(notifier, repo, next, {

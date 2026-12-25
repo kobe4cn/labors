@@ -16,6 +16,7 @@
 // mock 夹具见 app/test/worker-routes.ts，
 // 状态推进走 marketplace 命令（grab → checkIn → evidence → accept）。
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { PNG_BYTES } from "../test/photo-bytes";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
@@ -623,7 +624,7 @@ describe("/worker/assignments loader：质保待处理标记（#1570）", () => 
       repairSubmittedId,
     );
     await warrantyClaims.accept("worker-1", repairSubmittedClaim.id);
-    await warrantyClaims.submitRepair("worker-1", repairSubmittedClaim.id);
+    await warrantyClaims.submitRepair("worker-1", repairSubmittedClaim.id, { photos: [PNG_BYTES] });
     await warrantyClaims.refuse(
       "worker-1",
       (await raiseClaim(warrantyClaims, refusedId)).id,
