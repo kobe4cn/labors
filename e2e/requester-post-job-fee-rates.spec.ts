@@ -175,6 +175,12 @@ test.afterAll(async () => {
       console.error(`清理 Job ${jobId} 失败：${String(error)}`);
     }
   }
+  // 测试 Category 用完停用：main-flow 等按下拉/勾选项数断言（16 个
+  // option、15 个 Category），留着启用的会让换序或单独重跑时数目对不上。
+  const testCategory = await repo.getCategory(TEST_CATEGORY_ID);
+  if (testCategory !== undefined) {
+    await repo.saveCategory({ ...testCategory, active: false });
+  }
   if (context !== undefined) {
     await context.close();
   }
