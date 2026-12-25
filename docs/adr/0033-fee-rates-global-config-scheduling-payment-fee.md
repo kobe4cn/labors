@@ -8,9 +8,9 @@
 2. **读取时解析的排期生效**：财务可以预先排「从某时刻起改为多少」，排期存 `fee_rate_schedules`（每条记 `effective_from` 与四个费率数）。生效不加调度任务：每次读取时调 `effectiveFeeRates(schedules, at)`，取 `effective_from ≤ at` 中最晚的一条，同一生效时刻取 `created_at` 最晚（最后录入）的一条，没有任何一条已生效时回落默认值（Service Fee 500 bps + 0 分、Payment Fee 270 bps + 30 分，上线前按 Stripe 账户实际费率核对，#512）。这与 Web 多实例约定一致：进程内不缓存、不启动定时器，配置到点自动生效靠「读的时候算」。
 3. **排期只追加**：不提供 update / delete。撤销一条未生效的排期不删行，而是在同一生效时刻追加一条当前值（后录入的 `created_at` 更晚，读取时压住要撤销的那条）；已生效的排期不可撤销，要改就再排一条新时刻。每条记下操作人（`created_by`）与录入时间，先当审计依据，Audit Log（ADR 0027）上线后再补写审计事件。排期的录入范围由命令层校验（`validateFeeRateSchedule`）：生效时刻 ≥ 当前时刻、不晚于 366 天后，比例 0–3000 bps、固定额 0–1000 分，上限与 Category 单独费率的上限一致。
 4. **Category 只覆盖 Service Fee**：Category 可选择跟随全局费率（`feeFollowsGlobal` 标记）或单独设置；单独设置只覆盖 Service Fee，Payment Fee 始终跟随全局，不提供按类目的支付手续费。
-5. **发单时快照**：Job 发布时按当时的全局生效费率把费率写进发布快照（同 Category 参数快照 #173 的做法），之后费率怎么改，这张 Job 仍按发布时的算。
+5. **发单时快照**：Job 发布时按当时的全局生效费率把费率写进发布快照（同 Category 参数快照 #173 的做法），之后费率怎么改，这张 Job 仍按发布时的算。本决定之前发布的 Job 快照里没有 Payment Fee 费率，一律按 0 处理（不补收）。
 6. **支付手续费单列**：Payment Fee 的基数是 Job 价格 + Service Fee，算法是基数 × 比例 + 固定额。每笔 Top-up 单独收，基数是该笔 Top-up 补收的 Job 价格加上对应的 Service Fee，同样按基数 × 比例 + 固定额计算；Grab 前降价只按降价后的 Job 价格重算 Service Fee 并多退少补，Payment Fee 不退。凡退 Service Fee 的路径（Grab 前取消 / 过期、Time Window 开始前 Abandonment 后无人再 Grab 的照退例外、No-show 全额退）一并退 Payment Fee；Stripe 实扣的部分由平台承担。账本新增平台科目 `PAYMENT_FEE`，与 `FEE` 分开，能直接从账本对出平台在支付通道上花了多少钱（同 `COUPON`、`BONUS` 的总额法做法，ADR 0032）。
-7. **只有财务能改**：查看与追加排期需要财务 Operator Duty。审计口径同第 3 条：先以排期行的 `created_by` / `created_at` 作为审计依据，Audit Log（ADR 0027）上线后补写。
+7. **只有财务能改**：查看与追加排期需要财务 Operator Duty。Category 的单独费率同样只有财务能改（现有 Category 编辑页只校验 Operator 身份，收紧到财务 Duty 随 #2877 做）。审计口径同第 3 条：先以排期行的 `created_by` / `created_at` 作为审计依据，Audit Log（ADR 0027）上线后补写。
 
 ## 为什么
 
@@ -18,7 +18,7 @@
 - **读取时解析**：排期到点自动生效如果靠调度任务，就要引入独立调度进程的状态与补偿；而生效规则是「读哪个值」的纯函数，读取时算一次即可，多实例下天然一致，也不存在漏跑、重跑的问题。
 - **只追加**：配置历史就是最简单的审计；删行会让「当时收多少」对不出来。同刻追加当前值实现撤销，读写路径都只有一条规则（取 `created_at` 最晚），不需要 delete 语义。
 - **Payment Fee 单列**：ADR 0004 定下 Service Fee 付款后就是平台收入、不按单留存；把支付通道成本混进 Service Fee 会让「平台抽成」和「通道成本」在账上分不开，调价时也无法只动其中一项。单列后 Requester 看到的收费构成透明（Job 价格、Service Fee、Payment Fee 三行），平台承担的部分（设为 0 或退款时的 Stripe 实扣）也在自己的科目里可见。
-- **不推翻 ADR 0004**：Service Fee 付款后仍是平台收入，不按单留存、不因单笔 Job 的退款义务从收入里预扣；Payment Fee 同样是付款时点的对价，退款路径跟随 Service Fee，不引入新的留存规则。
+- **不推翻 ADR 0004**：Service Fee 付款后仍是平台收入，不按单留存、不因单笔 Job 的退款义务从收入里预扣；Payment Fee 同样是付款时点的对价，退款路径跟随 Service Fee，不引入新的留存规则。首发不扣 Retention，ADR 0004 不变。
 
 ## 考虑过的方案
 

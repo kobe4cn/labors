@@ -79,6 +79,8 @@ describe("effectiveFeeRates", () => {
     });
     const schedules = [earlier, latest];
     expect(effectiveFeeRates(schedules, at)).toEqual(latest.rates);
+    // 与数组次序无关：倒序传入结果相同。
+    expect(effectiveFeeRates([latest, earlier], at)).toEqual(latest.rates);
   });
 
   it("返回副本：改结果不动排期里的 rates", () => {
