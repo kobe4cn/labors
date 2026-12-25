@@ -19,6 +19,11 @@ const en = {
   "notifications.event.jobPaymentFailed": 'Payment for job "{title}" failed.',
   "notifications.event.jobPaymentSucceeded":
     'Payment for job "{title}" succeeded.',
+  // 退款已原路退回（#2885，#2826 拆 1/3）：不带金额，金额与状态在
+  // Job 详情页看（#27 红线）。发出事件的退款派发规则由 #2826 的下一片
+  // 接上，本票只做文案与跳转。
+  "notifications.event.jobRefunded":
+    'Refund for job "{title}" has been returned to your original payment method.',
   // 离线扣卡需要验证（#1449，#1339 的决定）：单没发出去，管理员到付款
   // 方式页（页面标题 "Payment method"）重新绑卡后由 Member 重新发布。
   "notifications.event.paymentVerificationRequired":
