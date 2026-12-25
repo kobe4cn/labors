@@ -228,7 +228,7 @@ describe("/operator/categories loader：列表内容", () => {
     expect(plumbing!.callOutFee).toBe("NZ$80.00");
     expect(plumbing!.minPhotos).toBe(2);
     expect(plumbing!.warrantyDays).toBe(90);
-    expect(plumbing!.serviceFee).toBe("10% + NZ$0.30");
+    expect(plumbing!.serviceFee).toBe("5% + NZ$0.30");
     expect(plumbing!.evidenceType).toBe("Before / after photos");
     // Price Guide 占位为空（预置数据不带区间）。
     expect(plumbing!.priceGuide).toBe("—");

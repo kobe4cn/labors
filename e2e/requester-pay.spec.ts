@@ -19,8 +19,7 @@ const WORKER_PHONE = "+64210000002";
 
 /**
  * 一张停在 pendingPayment 的 $120 general-repair 单 + pending 付款记录
- * （fee $6.30 = 5% + $0.30，显式 seed；UI 照付款记录显示，与现行默认
- * 费率算出的 NZ$12.30 无关）。
+ * （fee $6.30 = 5% + $0.30，与发布时按 Category 快照费率算出的一致）。
  * repo 直写（saveJobAwaitingPayment 同一事务落 Job 与付款记录），时间窗
  * 取明天，与生产发布的形状一致。
  */

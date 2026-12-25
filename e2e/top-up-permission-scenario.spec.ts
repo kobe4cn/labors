@@ -33,11 +33,11 @@ import { login } from "./support/login";
 
 const JOB_TITLE = "E2E top-up permission scenario job";
 // publishE2eJob 固定价格 12000 分（NZ$120.00）；加价 NZ$30、Service Fee
-// NZ$3.00，确认框写 NZ$33.00（数值同 #2353）。newPrice 必须等于
+// NZ$1.50，确认框写 NZ$31.50（数值同 #2353）。newPrice 必须等于
 // job.price + amount，否则补付判为失效，「Pay the top-up」消失。
 const NEW_PRICE_CENTS = 15000;
 const TOP_UP_AMOUNT_CENTS = 3000;
-const TOP_UP_FEE_CENTS = 300;
+const TOP_UP_FEE_CENTS = 150;
 
 const ADMIN = {
   phone: "+64210002354",
@@ -149,7 +149,7 @@ test("场景：admin 从「我的 Job」进待补付详情可付可放弃，无�
     ).toBeVisible();
     await expect(
       dialog.getByText("Top-up amount (incl. Service Fee)").locator(".."),
-    ).toContainText("NZ$33.00");
+    ).toContainText("NZ$31.50");
     await dialog.getByRole("button", { name: "Cancel" }).click();
     await expect(dialog).toHaveCount(0);
     expect((await repo.getTopUp(topUp.id))?.status).toBe("pending");

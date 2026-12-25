@@ -218,7 +218,7 @@ ADVANCE_INTERVAL_MS=10000 npx tsx app/scheduler-cli.ts 2>&1 | tee /tmp/labors-ua
 
 ## 6. 验收剧本（按顺序走，每步记下「通过」或「问题 + 截图」）
 
-> 金额是在全新的 seed-demo 数据上按本顺序走出来的。Service Fee 的规则是 **工单价格 × 5% + NZ$0.30**（2026-12-25 起初始费率改为 10% + NZ$0.30，#2798）；Variation 的追加 Service Fee 只收 5%，不加 0.30。
+> 金额是在全新的 seed-demo 数据上按本顺序走出来的。Service Fee 的规则是 **工单价格 × 5% + NZ$0.30**；Variation 的追加 Service Fee 只收 5%，不加 0.30。
 > **Worker 拿到的是全额工单价格，没有抽成**，Service Fee 由 Requester 另外支付。旧文档写的「价格减去平台抽成」是错的。
 
 ### A. 登录与语言
