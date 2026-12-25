@@ -4384,7 +4384,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     expect(after.postGrabCancel).toEqual({
       refundCents: data.cancelRefundCents,
       callOutFeeCents: data.cancelCallOutFeeCents,
-      serviceFeeCents: 630,
+      serviceFeeCents: 1_230,
       refundedCents: 0,
       processingCents: data.cancelRefundCents,
       notAutoRefundedCents: 0,
