@@ -586,17 +586,15 @@ export interface Commands {
   acceptWarrantyClaim(claimId: string): Promise<WarrantyClaim>;
   /** Worker 拒绝 Warranty Claim：open → refused（#356）。 */
   refuseWarrantyClaim(claimId: string): Promise<WarrantyClaim>;
-  /** Worker 提交返修：accepted → repairSubmitted（#356）。 */
   /**
-   * Worker 提交返修：accepted → repairSubmitted（#356）。可选 input
-   * （#2802）：原样交给 core `submitRepair`——照片 1–5 张必填、说明
+   * Worker 提交返修：accepted → repairSubmitted（#356）。input 必填
+   * （#2926）：原样交给 core `submitRepair`——照片 1–5 张必填、说明
    * 选填，校验（张数、形状、说明规则）与「先上传再流转」都在 core；
-   * 不合法时 core 抛错，这层不转 403。缺省照旧只做状态流转（过渡
-   * 口径，#2803 接上表单后改必填）。
+   * 不合法时 core 抛错，这层不转 403。
    */
   submitWarrantyRepair(
     claimId: string,
-    input?: { note?: LocalizedText; photos: PhotoUpload[] },
+    input: { note?: LocalizedText; photos: PhotoUpload[] },
   ): Promise<WarrantyClaim>;
   /**
    * 被指派的新 Worker 提交另派返修（#459，4b）：返修单 assigned →
@@ -2173,7 +2171,7 @@ export function commandsFor(
     },
     async submitWarrantyRepair(claimId, input) {
       denyIfNot("worker");
-      // input 原样透传（#2802）：校验与上传都在 core，缺省只做状态流转
+      // input 原样透传（#2926）：校验与上传都在 core
       return denyIfNoWarrantyClaims().submitRepair(user.id, claimId, input);
     },
     async submitAssignedWarrantyRepair(claimId) {

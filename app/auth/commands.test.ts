@@ -6,6 +6,7 @@
 import { randomUUID } from "node:crypto";
 
 import { describe, expect, it, vi } from "vitest";
+import { PNG_BYTES } from "../test/photo-bytes";
 
 import {
   FakeClock,
@@ -861,7 +862,7 @@ const FORBIDDEN_CELLS: Array<{
   {
     command: "submitWarrantyRepair",
     roles: ["requester", "operator"],
-    call: (c) => c.submitWarrantyRepair("claim-1"),
+    call: (c) => c.submitWarrantyRepair("claim-1", { photos: [PNG_BYTES] }),
   },
   {
     command: "submitAssignedWarrantyRepair",
@@ -5938,7 +5939,7 @@ describe("Warranty Claim 命令（#356）", () => {
 
     const accepted = await worker.acceptWarrantyClaim(raised.id);
     expect(accepted.status).toBe("accepted");
-    const submitted = await worker.submitWarrantyRepair(raised.id);
+    const submitted = await worker.submitWarrantyRepair(raised.id, { photos: [PNG_BYTES] });
     expect(submitted.status).toBe("repairSubmitted");
     const closed = await requester.confirmWarrantyRepair(raised.id);
     expect(closed.status).toBe("closed");
@@ -6016,6 +6017,45 @@ describe("Warranty Claim 命令（#356）", () => {
     });
     expect(photos.puts).toHaveLength(putsBefore);
   });
+
+  it.each([
+    { label: "不传 input", input: undefined },
+    { label: "input 是 null", input: null },
+  ])(
+    "submitWarrantyRepair 不传 input（$label）→ core 抛 /repair photos/ 校验错误、Claim 仍 accepted、不上传照片（#2926）",
+    async ({ input }) => {
+      const { marketplace, warrantyClaims, warrantyStore, photos } = setup();
+      const requester = commandsFor(
+        USERS.requester,
+        marketplace,
+        undefined,
+        warrantyClaims,
+      );
+      const worker = commandsFor(
+        USERS.worker,
+        marketplace,
+        undefined,
+        warrantyClaims,
+      );
+      const assignment = await acceptOne(marketplace);
+
+      const raised = await requester.raiseWarrantyClaim(
+        assignment.id,
+        CLAIM_DESCRIPTION,
+      );
+      await worker.acceptWarrantyClaim(raised.id);
+      const putsBefore = photos.puts.length;
+
+      // `as never` 绕过编译期必填：命令层透传，运行时由 core 挡下
+      await expect(
+        worker.submitWarrantyRepair(raised.id, input as never),
+      ).rejects.toThrow(/repair photos/);
+      const stored = await warrantyStore.get(raised.id);
+      expect(stored?.status).toBe("accepted");
+      expect(stored?.repairSubmittedAt).toBeUndefined();
+      expect(photos.puts).toHaveLength(putsBefore);
+    },
+  );
 
   it("Worker 拒绝 Claim：open → refused，回应时间落在 refused 上", async () => {
     const { marketplace, warrantyClaims } = setup();
@@ -6292,7 +6332,7 @@ describe("Warranty Claim 命令（#356）", () => {
       worker.refuseWarrantyClaim("claim-1"),
     );
     await expectForbidden("三参调用提交返修", () =>
-      worker.submitWarrantyRepair("claim-1"),
+      worker.submitWarrantyRepair("claim-1", { photos: [PNG_BYTES] }),
     );
     // 质保期 Dispute（#1334）同样要接线后才能调：未接时 403
     await expectForbidden("三参调用发起质保期 Dispute", () =>
@@ -10369,7 +10409,7 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     expect(raised.status).toBe("open");
 
     await worker.acceptWarrantyClaim(raised.id);
-    await worker.submitWarrantyRepair(raised.id);
+    await worker.submitWarrantyRepair(raised.id, { photos: [PNG_BYTES] });
     // 别的 Member（管理员 A，不是发起者）以组织名义确认：成员关系实时查。
     const closed = await a.confirmWarrantyRepair(raised.id, {
       onBehalfOf: org.id,
@@ -10410,7 +10450,7 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     // 拿本人 id 去 core 比较，走 WarrantyClaimAccessError（不是 403），
     // 这是预期行为（Watch out）。
     await worker.acceptWarrantyClaim(raised2.id);
-    await worker.submitWarrantyRepair(raised2.id);
+    await worker.submitWarrantyRepair(raised2.id, { photos: [PNG_BYTES] });
     await expect(a.confirmWarrantyRepair(raised2.id)).rejects.toThrow(
       /not available for this user/,
     );

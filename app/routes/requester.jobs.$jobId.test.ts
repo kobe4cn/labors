@@ -11,6 +11,7 @@
 // 错误且不扣款不记账，非 open 的伪造 POST 409。repository.server /
 // marketplace.server 都换成内存 fake，夹具复用 app/test/worker-routes.ts。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { PNG_BYTES } from "../test/photo-bytes";
 import { createElement, type ComponentType } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
@@ -11538,7 +11539,7 @@ async function closeClaim(
   claim: WarrantyClaim,
 ): Promise<void> {
   const accepted = await warrantyClaims.accept("worker-1", claim.id);
-  const submitted = await warrantyClaims.submitRepair("worker-1", accepted.id);
+  const submitted = await warrantyClaims.submitRepair("worker-1", accepted.id, { photos: [PNG_BYTES] });
   await warrantyClaims.confirm("requester-1", submitted.id);
 }
 
@@ -12203,7 +12204,7 @@ describe("/requester/jobs/:jobId action：确认返修完成（#1583）", () => 
       if (until !== "raise") {
         await routes.warrantyClaims.accept("worker-1", raised.id);
         if (until === "submit") {
-          await routes.warrantyClaims.submitRepair("worker-1", raised.id);
+          await routes.warrantyClaims.submitRepair("worker-1", raised.id, { photos: [PNG_BYTES] });
         }
       }
     }
@@ -12484,7 +12485,7 @@ describe("/requester/jobs/:jobId action：确认返修完成（#1583）", () => 
       );
       if (kind === "repairSubmitted") {
         await warrantyClaims.accept("worker-1", otherRaised.id);
-        await warrantyClaims.submitRepair("worker-1", otherRaised.id);
+        await warrantyClaims.submitRepair("worker-1", otherRaised.id, { photos: [PNG_BYTES] });
       } else {
         await reassignToWorker2(warrantyClaims, otherRaised);
       }
@@ -12868,7 +12869,7 @@ describe("/requester/jobs/:jobId action：确认返修完成（#1583）", () => 
       });
       if (kind === "repairSubmitted") {
         await routes.warrantyClaims.accept("worker-1", claim.id);
-        await routes.warrantyClaims.submitRepair("worker-1", claim.id);
+        await routes.warrantyClaims.submitRepair("worker-1", claim.id, { photos: [PNG_BYTES] });
       } else {
         await reassignToWorker2(routes.warrantyClaims, claim);
       }
@@ -13695,7 +13696,7 @@ describe("/requester/jobs/:jobId loader：质保区块（#1542）", () => {
         { text: DESCRIPTION, lang: "en" },
       );
       await warrantyClaims.accept("worker-1", claim.id);
-      await warrantyClaims.submitRepair("worker-1", claim.id);
+      await warrantyClaims.submitRepair("worker-1", claim.id, { photos: [PNG_BYTES] });
       await warrantyClaims.confirm("requester-1", claim.id);
       const inPeriod = await loadWarranty(requesterJobDetail, job.id, cookie);
 

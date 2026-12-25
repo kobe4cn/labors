@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { PNG_BYTES } from "../test/photo-bytes";
 
 import { DisputeSelfConfirmationError } from "./dispute";
 import {
@@ -360,6 +361,33 @@ describe("Warranty Claim 流程（createWarrantyClaims）", () => {
     },
   );
 
+  it.each([
+    { label: "不传 input", input: undefined },
+    { label: "input 是 null", input: null },
+    { label: "缺 photos", input: { note: { text: "Fixed.", lang: "en" } } },
+    { label: "photos 为空数组", input: { photos: [] } },
+  ])(
+    "submitRepair 不带合法凭证（$label）→ 抛 /repair photos/ 校验错误、Claim 仍是 accepted、没有 repairSubmittedAt、不上传照片（验收标准 1）",
+    async ({ input }) => {
+      const { claims, assignmentId, photos, store } = await acceptedCtx();
+      const raised = await claims.raise("r1", assignmentId, DESCRIPTION);
+      await claims.accept("w1", raised.id);
+      const putsBefore = photos.puts.length;
+
+      // `as never` 绕过编译期必填：运行时必须挡下且抛校验错误（不是
+      // 读属性的 TypeError）
+      await expect(
+        claims.submitRepair("w1", raised.id, input as never),
+      ).rejects.toThrow(/repair photos/);
+
+      const stored = await store.get(raised.id);
+      expect(stored?.status).toBe("accepted");
+      expect(stored?.repairSubmittedAt).toBeUndefined();
+      expect(stored?.repairPhotoRefs).toEqual([]);
+      expect(photos.puts).toHaveLength(putsBefore);
+    },
+  );
+
   it("submitRepair 带 input：别的 Worker / Requester 提交 → AccessError，Claim 已关闭再提交 → StateError，均不上传照片", async () => {
     const { claims, assignmentId, photos, store } = await acceptedCtx();
     const raised = await claims.raise("r1", assignmentId, DESCRIPTION);
@@ -394,7 +422,7 @@ describe("Warranty Claim 流程（createWarrantyClaims）", () => {
     // 时钟推过到期日：「质保期内」只在 raise 时检查，之后的步骤不再看
     clock.set(new Date(WARRANTY_END.getTime() + 24 * 3600_000));
     expect((await claims.accept("w1", raised.id)).status).toBe("accepted");
-    expect((await claims.submitRepair("w1", raised.id)).status).toBe(
+    expect((await claims.submitRepair("w1", raised.id, { photos: [PNG_BYTES] })).status).toBe(
       "repairSubmitted",
     );
     expect((await claims.confirm("r1", raised.id)).status).toBe("closed");
@@ -404,7 +432,7 @@ describe("Warranty Claim 流程（createWarrantyClaims）", () => {
     const { clock, claims, assignmentId } = await acceptedCtx();
     const first = await claims.raise("r1", assignmentId, DESCRIPTION);
     await claims.accept("w1", first.id);
-    await claims.submitRepair("w1", first.id);
+    await claims.submitRepair("w1", first.id, { photos: [PNG_BYTES] });
     await claims.confirm("r1", first.id);
 
     clock.advance(60_000);
@@ -602,7 +630,7 @@ describe("Warranty Claim 流程（createWarrantyClaims）", () => {
     await expect(claims.confirm("r1", raised.id)).rejects.toThrow(
       WarrantyClaimStateError,
     );
-    await expect(claims.submitRepair("w1", raised.id)).rejects.toThrow(
+    await expect(claims.submitRepair("w1", raised.id, { photos: [PNG_BYTES] })).rejects.toThrow(
       WarrantyClaimStateError,
     );
 
@@ -614,12 +642,12 @@ describe("Warranty Claim 流程（createWarrantyClaims）", () => {
       WarrantyClaimStateError,
     );
 
-    await claims.submitRepair("w1", raised.id);
+    await claims.submitRepair("w1", raised.id, { photos: [PNG_BYTES] });
     await claims.confirm("r1", raised.id);
     await expect(claims.accept("w1", raised.id)).rejects.toThrow(
       WarrantyClaimStateError,
     );
-    await expect(claims.submitRepair("w1", raised.id)).rejects.toThrow(
+    await expect(claims.submitRepair("w1", raised.id, { photos: [PNG_BYTES] })).rejects.toThrow(
       WarrantyClaimStateError,
     );
   });
@@ -632,7 +660,7 @@ describe("Warranty Claim 流程（createWarrantyClaims）", () => {
     await expect(claims.accept("w1", raised.id)).rejects.toThrow(
       WarrantyClaimStateError,
     );
-    await expect(claims.submitRepair("w1", raised.id)).rejects.toThrow(
+    await expect(claims.submitRepair("w1", raised.id, { photos: [PNG_BYTES] })).rejects.toThrow(
       WarrantyClaimStateError,
     );
   });
@@ -665,7 +693,7 @@ describe("5 个工作日超时（advanceToNow 注入 dueRules）", () => {
     await expect(claims.accept("w1", raised.id)).rejects.toThrow(
       WarrantyClaimStateError,
     );
-    await expect(claims.submitRepair("w1", raised.id)).rejects.toThrow(
+    await expect(claims.submitRepair("w1", raised.id, { photos: [PNG_BYTES] })).rejects.toThrow(
       WarrantyClaimStateError,
     );
   });
@@ -687,7 +715,7 @@ describe("5 个工作日超时（advanceToNow 注入 dueRules）", () => {
       await acceptedCtx();
     const raised = await claims.raise("r1", assignmentId, DESCRIPTION);
     await claims.accept("w1", raised.id);
-    await claims.submitRepair("w1", raised.id);
+    await claims.submitRepair("w1", raised.id, { photos: [PNG_BYTES] });
 
     clock.set(TIMEOUT_DUE);
     await marketplace.advanceToNow();
@@ -791,7 +819,7 @@ describe("质保期 Dispute（Requester 对 refused / timedOut 的 Claim 发起�
     }
     await ctx.claims.accept("w1", raised.id);
     if (status === "accepted") return { ...ctx, raised };
-    await ctx.claims.submitRepair("w1", raised.id);
+    await ctx.claims.submitRepair("w1", raised.id, { photos: [PNG_BYTES] });
     if (status === "repairSubmitted") return { ...ctx, raised };
     // closed：Requester 确认返修完成
     await ctx.claims.confirm("r1", raised.id);
@@ -1885,7 +1913,7 @@ describe("Guarantee 退款（Operator 处理 refused / timedOut，#331）", () =
       ctx.claims.guarantee("operator-1", raised.id, AMOUNT),
     ).rejects.toThrow(WarrantyClaimStateError);
     // repairSubmitted
-    await ctx.claims.submitRepair("w1", raised.id);
+    await ctx.claims.submitRepair("w1", raised.id, { photos: [PNG_BYTES] });
     await expect(
       ctx.claims.guarantee("operator-1", raised.id, AMOUNT),
     ).rejects.toThrow(WarrantyClaimStateError);
@@ -2259,7 +2287,7 @@ describe("返修指派（财务 Operator 另派 Worker，#458）", () => {
 
     const raised = await ctx.claims.raise("r1", ctx.assignmentId, DESCRIPTION);
     await ctx.claims.accept("w1", raised.id);
-    await expect(ctx.claims.submitRepair("w1", raised.id)).resolves.toMatchObject(
+    await expect(ctx.claims.submitRepair("w1", raised.id, { photos: [PNG_BYTES] })).resolves.toMatchObject(
       { status: "repairSubmitted" },
     );
   });
@@ -2293,7 +2321,7 @@ describe("返修指派（财务 Operator 另派 Worker，#458）", () => {
       ctx.claims.assignRepair("operator-1", raised.id, "w2", FEE),
     ).rejects.toThrow(WarrantyClaimStateError);
     // repairSubmitted
-    await ctx.claims.submitRepair("w1", raised.id);
+    await ctx.claims.submitRepair("w1", raised.id, { photos: [PNG_BYTES] });
     await expect(
       ctx.claims.assignRepair("operator-1", raised.id, "w2", FEE),
     ).rejects.toThrow(WarrantyClaimStateError);
@@ -2577,7 +2605,7 @@ describe("另派返修的提交与确认（#459）", () => {
     ).rejects.toThrow(WarrantyClaimStateError);
     // 旧的 submitRepair 只认原 Worker + accepted，reassigned 一律拒
     await expect(
-      ctx.claims.submitRepair("w1", ctx.raised.id),
+      ctx.claims.submitRepair("w1", ctx.raised.id, { photos: [PNG_BYTES] }),
     ).rejects.toThrow(WarrantyClaimStateError);
     expect(
       (await ctx.store.getRepairByClaim(ctx.raised.id))?.status,
@@ -3146,14 +3174,14 @@ describe("运营后台的队列与详情（listOperatorQueue / getForOperator，
       DESCRIPTION,
     );
     await ctx.claims.accept("w1", submittedClaim.id);
-    await ctx.claims.submitRepair("w1", submittedClaim.id);
+    await ctx.claims.submitRepair("w1", submittedClaim.id, { photos: [PNG_BYTES] });
     const closedClaim = await ctx.claims.raise(
       "r1",
       await acceptOne(ctx.marketplace),
       DESCRIPTION,
     );
     await ctx.claims.accept("w1", closedClaim.id);
-    await ctx.claims.submitRepair("w1", closedClaim.id);
+    await ctx.claims.submitRepair("w1", closedClaim.id, { photos: [PNG_BYTES] });
     await ctx.claims.confirm("r1", closedClaim.id);
 
     const refusedAgain = await ctx.claims.raise(
@@ -3516,7 +3544,7 @@ describe("Warranty Claim 四步的站内通知（#2823 拆 2/3）", () => {
     expect(sent(notifier)).toEqual(acceptedSent);
 
     clock.advance(60_000);
-    await claims.submitRepair("w1", raised.id);
+    await claims.submitRepair("w1", raised.id, { photos: [PNG_BYTES] });
     const submittedSent = [
       ...acceptedSent,
       {
@@ -3806,7 +3834,7 @@ describe("Warranty Claim 四步的站内通知（#2823 拆 2/3）", () => {
     base.clock.advance(60_000);
     expect((await claims.accept("w1", raised.id)).status).toBe("accepted");
     base.clock.advance(60_000);
-    expect((await claims.submitRepair("w1", raised.id)).status).toBe(
+    expect((await claims.submitRepair("w1", raised.id, { photos: [PNG_BYTES] })).status).toBe(
       "repairSubmitted",
     );
     base.clock.advance(60_000);
