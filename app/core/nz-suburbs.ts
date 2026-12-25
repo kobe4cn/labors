@@ -150,6 +150,13 @@ interface CentroidIndex {
   byUniqueSuburb: ReadonlyMap<string, IndexedCentroid>;
   /** 大区 → 该大区里的城镇名、地方政府名和大区名本身（都已归一化）。 */
   placesByRegion: ReadonlyMap<string, ReadonlySet<string>>;
+  /**
+   * 条目 → 所在大区（#2854）：byCity / byTerritorialAuthority 的条目
+   * 本身不带 regions，resolveRegion 按条目的对象身份在这里补查。条目
+   * 都是建索引时的模块级对象，Map 不额外驻留数据，这里用 WeakMap 只
+   * 是表明不拥有它们。
+   */
+  regionsByEntry: WeakMap<SuburbCentroid, readonly string[]>;
 }
 
 function onlyUnambiguous<T>(candidates: Map<string, T[]>): Map<string, T> {
@@ -176,6 +183,7 @@ export function buildCentroidIndex(
   const taCandidates = new Map<string, SuburbCentroid[]>();
   const suburbCandidates = new Map<string, IndexedCentroid[]>();
   const placesByRegion = new Map<string, Set<string>>();
+  const regionsByEntry = new WeakMap<SuburbCentroid, readonly string[]>();
   const addPlace = (region: string, place: string | undefined) => {
     if (place === undefined) return;
     const places = placesByRegion.get(region) ?? new Set<string>();
@@ -210,6 +218,9 @@ export function buildCentroidIndex(
         pushTo(taCandidates, centroidKey(name, taCity), entry);
       }
     }
+    // byCity、别名表和地方政府索引里放的都是同一个 entry 对象，
+    // resolveRegion 凭对象身份在这里补查大区（#2854）。
+    regionsByEntry.set(entry, regions);
     for (const name of [fullName!, ...aliases]) {
       pushTo(suburbCandidates, name, { entry, regions });
     }
@@ -222,6 +233,7 @@ export function buildCentroidIndex(
     byTerritorialAuthority: onlyUnambiguous(taCandidates),
     byUniqueSuburb: onlyUnambiguous(suburbCandidates),
     placesByRegion,
+    regionsByEntry,
   };
 }
 
@@ -246,6 +258,29 @@ export function lookupSuburb(
 }
 
 /**
+ * resolveSuburb / resolveRegion 的共同部分（#2854）：按同样的顺序匹配
+ * （见 resolveSuburb 的注释），返回带 regions 的索引条目——resolveSuburb
+ * 只要条目本身，resolveRegion 还要条目所在的大区。
+ */
+function resolveIndexed(
+  suburb: unknown,
+  city: unknown,
+): IndexedCentroid | undefined {
+  const normalizedSuburb = normalizeSuburbName(suburb);
+  const normalizedCity = normalizeSuburbName(city);
+  if (normalizedSuburb === undefined || normalizedCity === undefined) {
+    return undefined;
+  }
+  const key = centroidKey(normalizedSuburb, normalizedCity);
+  const entry =
+    INDEX.byCity.get(key) ?? INDEX.byTerritorialAuthority.get(key);
+  if (entry !== undefined) {
+    return { entry, regions: INDEX.regionsByEntry.get(entry) ?? [] };
+  }
+  return uniqueInRegion(normalizedSuburb, normalizedCity);
+}
+
+/**
  * 查 suburb 中心点并返回 LINZ 表里的规范名（#828）：AddressFinder 返回的
  * suburb / city 是上游的写法，Service Area 判定和展示都要用 LINZ 的
  * 规范名。匹配规则与 lookupSuburb 相同（见上方注释）。注意 LINZ 的
@@ -257,30 +292,39 @@ export function resolveSuburb(
   suburb: unknown,
   city: unknown,
 ): SuburbCentroid | undefined {
-  const normalizedSuburb = normalizeSuburbName(suburb);
-  const normalizedCity = normalizeSuburbName(city);
-  if (normalizedSuburb === undefined || normalizedCity === undefined) {
+  const indexed = resolveIndexed(suburb, city);
+  // 返回副本：调用方改名称或坐标不能污染内置表。
+  return indexed === undefined ? undefined : { ...indexed.entry };
+}
+
+/**
+ * 按 suburb 与 city 推大区名（#2854）：地址补全偏好大区用，匹配规则
+ * 与 resolveSuburb 相同。条目恰好落在一个大区时返回大区名（写法照
+ * REGION_BY_TERRITORIAL_AUTHORITY 的值，如 "Waikato"）；一条 suburb 跨
+ * 多个大区、查不到（含空串、非字符串）时返回 undefined——推不出就不做
+ * 偏好，宁可不用。
+ */
+export function resolveRegion(
+  suburb: unknown,
+  city: unknown,
+): string | undefined {
+  const indexed = resolveIndexed(suburb, city);
+  if (indexed === undefined || indexed.regions.length !== 1) {
     return undefined;
   }
-  const key = centroidKey(normalizedSuburb, normalizedCity);
-  const entry =
-    INDEX.byCity.get(key) ??
-    INDEX.byTerritorialAuthority.get(key) ??
-    uniqueInRegion(normalizedSuburb, normalizedCity);
-  // 返回副本：调用方改名称或坐标不能污染内置表。
-  return entry === undefined ? undefined : { ...entry };
+  return indexed.regions[0];
 }
 
 function uniqueInRegion(
   normalizedSuburb: string,
   normalizedCity: string,
-): SuburbCentroid | undefined {
+): IndexedCentroid | undefined {
   const unique = INDEX.byUniqueSuburb.get(normalizedSuburb);
   if (unique === undefined) return undefined;
   const inRegion = unique.regions.some((region) =>
     INDEX.placesByRegion.get(region)?.has(normalizedCity),
   );
-  return inRegion ? unique.entry : undefined;
+  return inRegion ? unique : undefined;
 }
 
 /**

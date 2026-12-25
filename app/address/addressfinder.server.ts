@@ -29,6 +29,10 @@ import type {
  *   的 { lat, lng }（见下面的 coordinatesOf），解析不出来不带坐标，
  *   地址本身照常返回（ADR 0011：补全是增强，不因坐标退化）。坐标是
  *   隐私数据：本模块不打日志的照旧，也不下发浏览器（ADR 0017）。
+ * - 偏好大区（#2854）：suggest 带 regionCode 时并发两次 autocomplete
+ *   （带 / 不带 region_code），合并后本大区排前、按 pxid 去重、截到
+ *   MAX_SUGGESTIONS。region_code 只进上游请求的查询参数：不下发浏览器、
+ *   不进日志（ADR 0017）。
  * - 不在进程内缓存候选、不限流：Web 服务多实例部署，跨请求状态
  *   不能放在进程里。
  */
@@ -39,6 +43,9 @@ const AUTOCOMPLETE_PATH = "/api/nz/address/autocomplete";
 const METADATA_PATH = "/api/nz/address/metadata";
 
 const DEFAULT_TIMEOUT_MS = 3000;
+
+/** 联想候选的上限（#2854）：偏好大区合并两边的候选后也不放大。 */
+const MAX_SUGGESTIONS = 10;
 
 export interface AddressFinderOptions {
   key: string;
@@ -98,17 +105,43 @@ export function createAddressFinderLookup(
   }
 
   return {
-    async suggest(query: string) {
+    async suggest(query: string, options?: { regionCode?: string }) {
       if (query.trim().length === 0) {
         // 空白查询不打上游：不为空输入花配额，也不把垃圾发出去。
         return { ok: true as const, suggestions: [] };
       }
-      const suggestions = completionsOf(
-        await callUpstream(autocompleteUrl, { q: query }),
-      );
-      return suggestions === undefined
-        ? { ok: false as const }
-        : { ok: true as const, suggestions };
+      const regionCode = options?.regionCode;
+      if (regionCode === undefined) {
+        const suggestions = completionsOf(
+          await callUpstream(autocompleteUrl, { q: query }),
+        );
+        return suggestions === undefined
+          ? { ok: false as const }
+          : {
+              ok: true as const,
+              suggestions: suggestions.slice(0, MAX_SUGGESTIONS),
+            };
+      }
+      // region_code 是过滤不是排序（上游文档）：要「本大区排前」只能同时
+      // 发带 region 和不带 region 两次请求再合并（#2854）。并发：联想是
+      // 打字时的辅助，串行会把等待翻倍。
+      const [preferred, all] = await Promise.all([
+        callUpstream(autocompleteUrl, { q: query, region_code: regionCode }),
+        callUpstream(autocompleteUrl, { q: query }),
+      ]);
+      const preferredCompletions = completionsOf(preferred);
+      const allCompletions = completionsOf(all);
+      if (preferredCompletions === undefined && allCompletions === undefined) {
+        return { ok: false as const };
+      }
+      // 一边失败就用另一边的结果（失败的那次是 undefined → 空数组）。
+      return {
+        ok: true as const,
+        suggestions: preferredFirst(
+          preferredCompletions ?? [],
+          allCompletions ?? [],
+        ),
+      };
     },
 
     async details(id: string) {
@@ -124,6 +157,26 @@ export function createAddressFinderLookup(
         : { ok: true as const, address };
     },
   };
+}
+
+/**
+ * 偏好大区的候选排前、按 pxid（id）去重、截到上限（#2854）。preferred
+ * 是带 region_code 那次的结果，all 是不带的那次；一边失败时调用方传
+ * 空数组，等于只用另一边的结果。
+ */
+function preferredFirst(
+  preferred: AddressSuggestion[],
+  all: AddressSuggestion[],
+): AddressSuggestion[] {
+  const seen = new Set<string>();
+  const merged: AddressSuggestion[] = [];
+  for (const suggestion of [...preferred, ...all]) {
+    if (seen.has(suggestion.id)) continue;
+    seen.add(suggestion.id);
+    merged.push(suggestion);
+    if (merged.length === MAX_SUGGESTIONS) break;
+  }
+  return merged;
 }
 
 /**
