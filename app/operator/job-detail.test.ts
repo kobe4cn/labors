@@ -9,8 +9,10 @@ import { createDisputes, InMemoryDisputeStore } from "../core/dispute";
 import type { DisputeRecord } from "../core/dispute";
 import { FakeClock, InMemoryPhotoStore, InMemoryRepository } from "../core/fakes";
 import { preconditionOf } from "../core/marketplace/shared";
+import { locationCheck } from "../core/location-check";
 import type { Assignment, Job } from "../core/ports";
 import { currentAssignment, loadOperatorJobDetail } from "./job-detail";
+import type { OperatorJobEvent } from "./job-event-timeline";
 
 const NOW = new Date("2027-01-05T00:00:00Z");
 // No-show 判定与裁定时刻（#2735 用例共用）。
@@ -419,7 +421,7 @@ describe("loadOperatorJobDetail 的 No-show 区块（#2735）", () => {
     expect(spy).toHaveBeenCalledTimes(0);
   });
 
-  it("重新放出后两条 No-show 接单：取判定时刻最新的一条，仍只调一次 disputes.get", async () => {
+  it("重新放出后两条 No-show 接单：区块取判定时刻最新的一条；disputes.get 每条带 noShowAt 的 Assignment 一次（#2821）", async () => {
     const repo = new InMemoryRepository();
     const job = await seedJob(repo);
     const first = await seedNoShow(repo, job.id);
@@ -457,6 +459,122 @@ describe("loadOperatorJobDetail 的 No-show 区块（#2735）", () => {
       noShowAt: T_SECOND,
       overturnedAt: T_RESOLVED,
     });
-    expect(spy).toHaveBeenCalledTimes(1);
+    // #2821：事件记录要列出每条 Assignment 的 No-show 撤销，两条各查一次。
+    expect(spy).toHaveBeenCalledTimes(2);
+  });
+});
+
+// #2821：事件记录（events）的拼装接线。事件编排与并列顺序本身在
+// job-event-timeline.test.ts；这里测 loadOperatorJobDetail：全部
+// Assignment 的事件都在、撤销裁定按单各查一次、原始坐标不进返回值、
+// Check-in 的定位视图已算好传入。
+describe("loadOperatorJobDetail 的事件记录（#2821）", () => {
+  const T_REOPEN = new Date("2027-01-10T09:00:00Z");
+  const T_SECOND_GRAB = new Date("2027-01-10T10:00:00Z");
+  const T_SECOND_NO_SHOW = new Date("2027-01-11T06:00:00Z");
+
+  it("重新放出后两条接单：events 含两条 Assignment 的事件与重新放出；事件只带 workerId、不带坐标", async () => {
+    const repo = new InMemoryRepository();
+    const job = await seedJob(repo);
+    const first = await seedNoShow(repo, job.id);
+    // 重新放出照存储直写：Assignment 一字不动，Job 回 open 并写
+    // reopenedAt（同 marketplace.test.ts 的 noShowJudgedReopenedJob 夹具）。
+    const judged = (await repo.listAssignments()).find(
+      (a) => a.id === first.id,
+    )!;
+    await repo.transitionAssignmentAndJobWithEntries(
+      judged,
+      preconditionOf("withdrawn", judged),
+      "open",
+      [],
+      { reopenedAt: T_REOPEN },
+    );
+    await repo.createUser({
+      id: "worker-2",
+      phone: "+64210000003",
+      role: "worker",
+    });
+    await repo.claimJob(job.id, "worker-2", T_SECOND_GRAB);
+    const second = (await repo.listAssignments()).find(
+      (a) => a.jobId === job.id && a.noShowAt === undefined,
+    )!;
+    await repo.transitionAssignment(
+      { ...second, status: "withdrawn", noShowAt: T_SECOND_NO_SHOW },
+      preconditionOf("grabbed", second),
+    );
+    const { disputes } = disputesFor(repo);
+    const spy = vi.spyOn(disputes, "get");
+
+    const detail = await loadOperatorJobDetail(repo, job.id, NOW, disputes);
+
+    expect(
+      detail?.events.map((event) => ({
+        kind: event.kind,
+        at: event.at,
+        workerId: "workerId" in event ? event.workerId : undefined,
+      })),
+    ).toEqual([
+      { kind: "grab", at: first.grabbedAt, workerId: "worker-1" },
+      { kind: "noShow", at: T_NO_SHOW, workerId: "worker-1" },
+      { kind: "reopened", at: T_REOPEN, workerId: undefined },
+      { kind: "grab", at: T_SECOND_GRAB, workerId: "worker-2" },
+      { kind: "noShow", at: T_SECOND_NO_SHOW, workerId: "worker-2" },
+    ]);
+    // 事件只带 workerId：两位 Worker 的 id 在，坐标不在。
+    const serialized = JSON.stringify(detail?.events);
+    expect(serialized).toContain("worker-1");
+    expect(serialized).toContain("worker-2");
+    expect(serialized).not.toContain('"lat"');
+    expect(serialized).not.toContain('"lng"');
+    expect(serialized).not.toContain('"checkInLocation"');
+    // 撤销裁定按单查：两条各一次。
+    expect(spy).toHaveBeenCalledTimes(2);
+  });
+
+  it("Check-in 的定位视图已算好：checkIn 事件带取整后的 exact 距离档，原始坐标不进返回值", async () => {
+    const repo = new InMemoryRepository();
+    const ADDRESS = { lat: -36.8485, lng: 174.7633 };
+    const FIX = {
+      lat: -36.8487,
+      lng: 174.7636,
+      accuracyM: 10,
+      capturedAt: new Date("2027-01-08T19:30:00Z"),
+    };
+    const job = await seedJob(repo, {
+      addressLat: ADDRESS.lat,
+      addressLng: ADDRESS.lng,
+    });
+    await grabJob(repo, job.id);
+    const [stored] = (await repo.listAssignments()).filter(
+      (a) => a.jobId === job.id,
+    );
+    await repo.transitionAssignment(
+      {
+        ...stored,
+        status: "checkedIn",
+        checkedInAt: FIX.capturedAt,
+        checkInLocation: FIX,
+      },
+      preconditionOf("grabbed", stored!),
+    );
+
+    const detail = await loadDetail(repo, job.id);
+
+    const checkInEvent = detail?.events.find(
+      (event): event is Extract<OperatorJobEvent, { kind: "checkIn" }> =>
+        event.kind === "checkIn",
+    );
+    expect(checkInEvent?.workerId).toBe("worker-1");
+    // 期望值用 core 的 locationCheck 现算（不重写距离逻辑），取整口径同
+    // locationCheckView。
+    const expected = locationCheck(ADDRESS, undefined, FIX);
+    expect(checkInEvent?.location).toEqual({
+      kind: "exact",
+      meters: Math.round(expected.kind === "exact" ? expected.meters : NaN),
+      mismatch: false,
+    });
+    // 整个 detail（含 events）不带任何原始定位。
+    expect(JSON.stringify(detail)).not.toContain('"lat"');
+    expect(JSON.stringify(detail)).not.toContain('"checkInLocation"');
   });
 });

@@ -32,4 +32,37 @@ export default {
   "operator.jobDetail.field.organization": "Organization",
   "operator.jobDetail.field.tier": "Tier",
   "operator.jobDetail.field.assignmentStatus": "Assignment status",
+  // Event log section (#2821, UAT R4 G2-b): every Assignment of this Job in
+  // chronological order. Rows never carry coordinates — the detail column
+  // shows the rounded distance tier only (ADR 0017).
+  "operator.jobDetail.section.events": "Events",
+  "operator.jobDetail.events.col.event": "Event",
+  "operator.jobDetail.events.col.time": "Time",
+  "operator.jobDetail.events.col.person": "Person",
+  "operator.jobDetail.events.col.detail": "Detail",
+  "operator.jobDetail.events.empty": "No events yet.",
+  "operator.jobDetail.events.event.grab": "Grab",
+  "operator.jobDetail.events.event.checkIn": "Checked in",
+  "operator.jobDetail.events.event.evidence": "Completion evidence submitted",
+  "operator.jobDetail.events.event.abandon": "Abandoned",
+  "operator.jobDetail.events.event.noShow": "No-show",
+  "operator.jobDetail.events.event.noShowOverturned":
+    "No-show overturned (appeal upheld)",
+  "operator.jobDetail.events.event.reopened": "Reopened for grabbing",
+  "operator.jobDetail.events.autoGrab": "Auto grab",
+  // Abandonment severity tiers (app/core/reliability.ts abandonmentSeverity).
+  "operator.jobDetail.events.abandon.light":
+    "24+ hours before the time window",
+  "operator.jobDetail.events.abandon.heavy":
+    "Less than 24 hours before the time window",
+  "operator.jobDetail.events.abandon.afterStart":
+    "After the time window started",
+  // Location tiers (LocationCheckView): {m} / {km} filled by code with
+  // split/join — t() has no interpolation. Wording aligns with the Dispute
+  // evidence page (operator.disputeEvidence.location.*).
+  "operator.jobDetail.events.loc.exact": "About {m} m from the address",
+  "operator.jobDetail.events.loc.mismatch": "Off by {km} km, out of range",
+  "operator.jobDetail.events.loc.estimate":
+    "About {km} km from the address (estimated by suburb)",
+  "operator.jobDetail.events.loc.none": "Location not provided",
 };
