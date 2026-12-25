@@ -61,6 +61,8 @@ type CredentialRow = {
   /** localDayKey（YYYY-MM-DD）；pending / rejected 没有到期日。 */
   expiresOn: string | null;
   licenceNumber: string;
+  /** 驳回理由原文（#2800）：只在当前状态是 rejected 时下发，其余为 null。 */
+  rejectReason: string | null;
 };
 
 /**
@@ -99,18 +101,25 @@ export async function loader({ request }: Route.LoaderArgs) {
   const namesOf = (typeId: string) =>
     types.find((type) => type.id === typeId)?.names;
   // 白名单下发：photoRef 不出服务端（票面「隐私」）。
-  const rows: CredentialRow[] = credentials.map((credential) => ({
-    id: credential.id,
-    typeName: credentialTypeName(namesOf(credential.typeId), lang, credential.typeId),
-    state: credentialState(credential, now),
-    expiresOn:
-      credential.expiresAt === undefined
-        ? null
-        : // expiresAt 是「最后有效日的次日 NZ 00:00」（#497 parseExpiryDate），
-          // 显示 Operator 填的那一天要往前退 1 毫秒再取日期，否则晚一天。
-          localDayKey(new Date(credential.expiresAt.getTime() - 1)),
-    licenceNumber: credential.licenceNumber,
-  }));
+  const rows: CredentialRow[] = credentials.map((credential) => {
+    const state = credentialState(credential, now);
+    return {
+      id: credential.id,
+      typeName: credentialTypeName(namesOf(credential.typeId), lang, credential.typeId),
+      state,
+      expiresOn:
+        credential.expiresAt === undefined
+          ? null
+          : // expiresAt 是「最后有效日的次日 NZ 00:00」（#497 parseExpiryDate），
+            // 显示 Operator 填的那一天要往前退 1 毫秒再取日期，否则晚一天。
+            localDayKey(new Date(credential.expiresAt.getTime() - 1)),
+      licenceNumber: credential.licenceNumber,
+      // 驳回理由只在当前状态是 rejected 时下发（已通过后重新申请被驳回时，
+      // 旧的通过仍有效；写法同 worker.identity.tsx）。
+      rejectReason:
+        state === "rejected" ? (credential.rejectReason ?? null) : null,
+    };
+  });
   return {
     lang,
     rows,
@@ -284,6 +293,21 @@ export default function WorkerCredentialsPage() {
                     {row.expiresOn ? formatDayKey(row.expiresOn, lang) : "—"}
                   </dd>
                 </div>
+                {row.rejectReason !== null && (
+                  // 驳回理由整行占满（原文可能很长），完整显示不截断（#2800）。
+                  <div className="sm:col-span-2">
+                    <dt className="text-[13px] font-medium text-muted-foreground">
+                      {t(lang, "worker.credentials.column.rejectReason")}
+                    </dt>
+                    {/* 驳回理由是 Operator 写的原文，按原样显示。 */}
+                    <dd
+                      data-testid="credential-reject-reason"
+                      className="mt-0.5 whitespace-pre-wrap break-words"
+                    >
+                      {row.rejectReason}
+                    </dd>
+                  </div>
+                )}
               </dl>
             </Card>
           </section>

@@ -1,7 +1,8 @@
 // /operator/credentials 的 loader / action 契约（#497，Credential 6/11）：
 // Operator（general / finance 都放行，ADR 0006）看到待审核队列（按
 // submittedAt 升序），通过后 verified + expiresAt（次日 NZ 00:00 的 UTC）
-// + 审核人；驳回后 rejected。两种都退出队列；再提交 409、不存在的 id
+// + 审核人；驳回后 rejected（必须带理由，不合法时 400 落到理由字段）。
+// 两种都退出队列；再提交 409、不存在的 id
 // 404、到期日非法 400，记录都不变。未登录 302、Worker / Requester 403
 //（页面与 .data 请求都挡，#339）、跨站 POST 403 且无副作用。到期日的
 // 恶意输入矩阵在 app/test/malicious-inputs.test.ts（纯函数层）。mock 写
@@ -482,28 +483,52 @@ describe("/operator/credentials action：驳回", () => {
     expect(data.rows).toEqual([]);
   });
 
-  it("驳回缺理由：400 错误码 reason.invalid，记录仍 pending、不发通知", async () => {
-    const { route, commitLogin } = await loadRoute();
-    const created = await seedPending(state.repo!);
-    const cookie = await loginOperator(commitLogin, "general");
+  it.each([
+    { label: "缺理由", setReason: false, reason: "", key: "reasonMissing" },
+    { label: "只有空白", setReason: true, reason: "   ", key: "reasonMissing" },
+    {
+      label: "超过 500 字符",
+      setReason: true,
+      reason: "长".repeat(501),
+      key: "reasonTooLong",
+    },
+    {
+      label: "带控制字符（TAB）",
+      setReason: true,
+      reason: "照片模糊\t请重拍",
+      key: "invalidCharacters",
+    },
+  ])(
+    "驳回理由不合法（$label）：400 落到理由字段 $key，记录仍 pending、不发通知",
+    async ({ setReason, reason, key }) => {
+      const { route, commitLogin } = await loadRoute();
+      const created = await seedPending(state.repo!);
+      const cookie = await loginOperator(commitLogin, "general");
 
-    const form = new FormData();
-    form.set("id", created.id);
-    form.set("intent", "reject");
-    const result = (await route.action(
-      actionArgs(form, { Cookie: cookie }),
-    )) as { data: { id: string; error: string }; init: ResponseInit };
+      const form = new FormData();
+      form.set("id", created.id);
+      form.set("intent", "reject");
+      if (setReason) {
+        form.set("reason", reason);
+      }
+      const result = (await route.action(
+        actionArgs(form, { Cookie: cookie }),
+      )) as {
+        data: { id: string; fields: { reason: string } };
+        init: ResponseInit;
+      };
 
-    expect(result.init.status).toBe(400);
-    expect(result.data).toEqual({ id: created.id, error: "reason.invalid" });
-    const saved = await workerCredential();
-    expect(saved.status).toBe("pending");
-    expect(saved.rejectReason).toBeUndefined();
-    // notifier 由 action 里的 getServerNotifier 惰性创建：存在且没有任何
-    // 通知，证明校验失败发生在写库与通知之前。
-    expect(state.notifier).toBeDefined();
-    expect(state.notifier!.items).toEqual([]);
-  });
+      expect(result.init.status).toBe(400);
+      expect(result.data).toEqual({ id: created.id, fields: { reason: key } });
+      const saved = await workerCredential();
+      expect(saved.status).toBe("pending");
+      expect(saved.rejectReason).toBeUndefined();
+      // notifier 由 action 里的 getServerNotifier 惰性创建：存在且没有任何
+      // 通知，证明校验失败发生在写库与通知之前。
+      expect(state.notifier).toBeDefined();
+      expect(state.notifier!.items).toEqual([]);
+    },
+  );
 });
 
 describe("/operator/credentials action：已审过 / 不存在", () => {
