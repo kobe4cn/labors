@@ -111,13 +111,17 @@ _Avoid_: 区域、Zone、Territory
 ### 工作
 
 **Job**:
-Requester 发布的一项工作，写明工作内容、地址和一口价。发布时可以附照片（Job 照片）：最多 5 张，只收 JPEG、PNG、WebP，不要求现场拍摄（与 Evidence 不同）；只在发布时写一次，之后不增不改。可见范围随 Job 所处阶段变化：
+Requester 发布的一项工作，写明工作内容、地址和价格（按 Engagement Model，是一口价或 Hourly Rate）。发布时可以附照片（Job 照片）：最多 5 张，只收 JPEG、PNG、WebP，不要求现场拍摄（与 Evidence 不同）；只在发布时写一次，之后不增不改。可见范围随 Job 所处阶段变化：
 - 开放阶段（还没被 Grab）：能打开这张 Job 详情的 Worker（按 Eligibility 判断；缺 Credential 时详情仍可见，照片也可见）、本单 Requester（含同一 Organization 的成员）、Operator 可见。
 - Grab 之后：只有本单 Worker、本单 Requester、Operator 可见，其他 Worker 不再可见。
 - 取消或过期之后：照片保留，只有本单 Requester 和 Operator 可见；照片文件不删除。
 - 未登录一律不可见。
 
 _Avoid_: 订单、Order、需求、Task、单子
+
+**Engagement Model**:
+Job 的用工方式，即平台买的是什么、按什么结算，有两种：Outcome-based 按成果付一口价，Worker 自行判断接不接、怎么做，验收后结算；Hourly 按 Requester 定的时薪和实际工时结算，Time Window 就是排定的班次，只有 Requesting 类型的 Organization 能发。Hourly 在平台总开关打开、并由 Operator 为该 Organization 开通后才能使用，总开关等律师意见再打开（ADR 0030）。「按班次」不是单独一种 Engagement Model。
+_Avoid_: 用工模式、Employment type、Job type、Contract type
 
 **Time Window**:
 Job 要求完成的开始与截止时间；到开始时间仍无人 Grab 则 Job 过期并全额退款（含 Service Fee）。
@@ -143,8 +147,12 @@ _Avoid_: 大类目、分类、Group、类目组
 平台根据历史成交价和指导价，对某类 Job 给出的参考价格区间，用于提示 Requester 出价是否偏低。
 _Avoid_: 报价、Quote、Estimate
 
+**Hourly Rate**:
+Hourly Job 上 Requester 定的时薪，Worker 按这个时薪 Grab，不议价；不能低于 Operator 配置的下限（默认等于成人最低工资）。
+_Avoid_: 工资、Wage、Pay rate、时价
+
 **Grab**:
-Worker 以 Job 上的一口价认领这个 Job 的动作，先到先得，不议价。同时是 Requester 的 Worker 不能 Grab 自己发布的 Job，也不能 Grab 自己所在 Organization 发布的 Job（Auto-Grab 与新单推送同样排除）。
+Worker 以 Job 上的一口价（Hourly Job 为 Hourly Rate）认领这个 Job 的动作，先到先得，不议价。同时是 Requester 的 Worker 不能 Grab 自己发布的 Job，也不能 Grab 自己所在 Organization 发布的 Job（Auto-Grab 与新单推送同样排除）。
 _Avoid_: 接单、抢单、Bid、Apply
 
 **Eligibility**:
@@ -175,9 +183,21 @@ _Avoid_: Early access、VIP 时段
 某个 Job 被某个 Worker 抢到之后形成的履约关系，从抢到那一刻开始，到结算完毕为止。
 _Avoid_: 派单、Order
 
+**Worker Status**:
+Worker 在某个 Assignment 里的劳动者身份，由 Job 的 Engagement Model 决定，不是 Worker 本人的固定属性：同一个人在不同 Assignment 里可以有不同的 Worker Status。目前只有 Independent Contractor（独立承包人）一种。
+_Avoid_: 雇佣类型、Employment status（作为 Worker 档案字段时）、Contractor（指 Worker 本人时）
+
 **Check-in**:
 Worker 到达 Job 地址后在平台上的到场确认，附带定位（可选）和至少 1 张 Before Photo；最早在 Time Window 开始前 1 小时。送货类在取货点 Check-in，Before Photo 即取货照片，最早可取货时间同上。Time Window 开始后超过 Category 的宽限分钟数仍未 Check-in 即判 No-show，宽限期内到达仍可 Check-in；重新放出后抢到单的 Worker 不按「Time Window 开始 + 宽限」算，Check-in 截止 = 抢单时间 + 60 分钟 + 宽限分钟数（见 No-show）。
 _Avoid_: 签到、打卡、Arrival
+
+**Check-out**:
+Hourly Job 里 Worker 结束工作时在平台上的离场确认，附带定位（可选），用来预填 Timesheet 的结束时间。Outcome-based Job 没有 Check-out。
+_Avoid_: 签退、下班打卡、Clock-out
+
+**Timesheet**:
+Hourly Job 里 Worker 提交的实际工作时段，写明开始、结束时间和休息时长，按 Check-in 和 Check-out 预填，改动须写原因；一个 Assignment 一张，实际工时不超过 Time Window。Requester 批准后按 Hourly Rate 结算，超时未回应视为批准，有分歧走 Dispute。它在 Hourly Job 里代替 Completion Evidence 和 Acceptance。
+_Avoid_: 工时单、工时表、Time record、Log
 
 **Completion Evidence**:
 Worker 提交完工时附带的现场拍摄照片和说明，带时间和定位水印；施工类为 Before Photo 与 After Photo 的对比，送货类为取货照片与送达照片。照片张数不少于 Category 的最少张数；拍摄时间须在 Grab 到提交之间（前后各容差 10 分钟）。
@@ -234,7 +254,7 @@ _Avoid_: 缺席、未到场、爽约、Absence
 ### 资金
 
 **Secured Amount**:
-Requester 已付、由平台托管并锁定给某个 Assignment 的 Job 价格，Worker 抢单后即可看到，Acceptance 时全额打款。
+Requester 已付、由平台托管并锁定给某个 Assignment 的 Job 价格，Worker 抢单后即可看到，Acceptance 时全额打款；Hourly Job 为 Hourly Rate × Time Window 时长，Timesheet 批准后按实际工时打款，余额退回 Requester。
 _Avoid_: Deposit、定金、预付款
 
 **Retention**:
@@ -274,7 +294,7 @@ _Avoid_: 还款、回款、Repayment
 _Avoid_: 催款中、逾期
 
 **Call-out Fee**:
-Worker 已 Check-in 后，因 Requester 取消或拒绝 Variation 而从 Secured Amount 中付给 Worker 的固定上门费，金额按 Category 设定且不超过 Job 价格，余额退回 Requester。
+Outcome-based Job 中，Worker 已 Check-in 后，因 Requester 取消或拒绝 Variation 而从 Secured Amount 中付给 Worker 的固定上门费（Hourly Job 改为按已工作时长付，至少 1 小时），金额按 Category 设定且不超过 Job 价格，余额退回 Requester。
 _Avoid_: 上门费、Visit fee、Cancellation fee
 
 **Service Fee**:
