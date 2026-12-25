@@ -9,7 +9,10 @@
 import enOrganizations from "../en/organizations";
 
 const zhCN: Record<keyof typeof enOrganizations, string> = {
-  "organizations.nav": "Organization",
+  // 导航标签例外（UAT4 X7，#2806）：译名表把 Organization 列为「保留英文」
+  // 管的是正文术语；导航标签位置窄、要让中文用户一眼认出，只有导航这一项
+  // 用中文。页面标题「我的 Organization」等其他地方不改。
+  "organizations.nav": "企业",
   "organizations.metaTitle": "我的 Organization · Worko",
   "organizations.title": "我的 Organization",
   "organizations.description": "你所属的 Organization 以及你在其中的角色。",

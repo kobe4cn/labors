@@ -296,6 +296,80 @@ describe("/requester/jobs/new action：主路径", () => {
   });
 });
 
+// 原文语言按内容识别（UAT4 X1，#2806）：不是按发单时的界面语言记录，
+// 界面语言只在内容里既没有汉字也没有拉丁字母时兜底。标题没有单独的
+// 语言字段，展示时沿用 description.lang，所以标题和描述合起来判断。
+describe("/requester/jobs/new action：原文语言按内容识别（#2806）", () => {
+  async function loginRequester() {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    return { route, cookie };
+  }
+
+  it("英文界面（无偏好）提交中文标题和描述：description.lang 记 zh-CN（验收标准 1）", async () => {
+    const { route, cookie } = await loginRequester();
+    const form = validForm();
+    form.set("title", "修水龙头");
+    form.set("description", "厨房的水龙头漏水，需要更换新的。");
+
+    const response = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const jobId = (response.headers.get("Location") ?? "").split("/").pop();
+    const job = await state.repo!.getJob(jobId!);
+    expect(job?.description).toEqual({
+      text: "厨房的水龙头漏水，需要更换新的。",
+      lang: "zh-CN",
+    });
+  });
+
+  it("中文界面提交英文标题和描述：description.lang 记 en（验收标准 1）", async () => {
+    const { route, cookie } = await loginRequester();
+    const form = validForm();
+    form.set("title", "Fix the tap");
+    form.set("description", "The kitchen tap is leaking and needs replacing.");
+
+    const response = (await route.action(
+      actionArgs(form, {
+        Cookie: `${cookie}; ${await serializeLangCookie("zh-CN")}`,
+      }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const jobId = (response.headers.get("Location") ?? "").split("/").pop();
+    const job = await state.repo!.getJob(jobId!);
+    expect(job?.description).toEqual({
+      text: "The kitchen tap is leaking and needs replacing.",
+      lang: "en",
+    });
+  });
+
+  it("内容里既没有汉字也没有拉丁字母（只有数字）：回落界面语言 zh-CN", async () => {
+    const { route, cookie } = await loginRequester();
+    const form = validForm();
+    form.set("title", "123 456");
+    form.set("description", "!!! ???");
+
+    const response = (await route.action(
+      actionArgs(form, {
+        Cookie: `${cookie}; ${await serializeLangCookie("zh-CN")}`,
+      }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const jobId = (response.headers.get("Location") ?? "").split("/").pop();
+    const job = await state.repo!.getJob(jobId!);
+    expect(job?.description).toEqual({ text: "!!! ???", lang: "zh-CN" });
+  });
+});
+
 describe("/requester/jobs/new action：照片随发布提交（#2301）", () => {
   async function loginRequester() {
     const { route, commitLogin } = await loadRoutes();

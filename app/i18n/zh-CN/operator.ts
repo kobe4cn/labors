@@ -182,7 +182,7 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.payouts.emptyDescription": "这里会列出每次打款的时间和金额。",
   // 执行打款（#375）：按钮、二次确认弹窗与 action 错误提示。弹窗和确认
   // 按钮显示实付金额（扣除 Recovery 后，等于批次合计，#375 人工决定 2）；
-  // 有扣回时弹窗另列应付与扣回。
+  // 应付 / 扣回 / 实付三行固定显示（#2812），没有扣回时扣回行是 -NZ$0.00。
   "operator.payouts.run": "执行打款",
   "operator.payouts.runLoading": "打款中…",
   "operator.payouts.nothingToPay": "还没有待打款余额。",

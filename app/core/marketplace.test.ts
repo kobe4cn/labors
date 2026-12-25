@@ -7212,6 +7212,88 @@ describe("getReliability（#897）", () => {
   });
 });
 
+describe("getReliabilities（#2818 Bonus 候选名单的批量读取）", () => {
+  it("两个 Worker 的结果与逐个 getReliability 相同；listAssignments 只调 1 次", async () => {
+    const { marketplace, repo, clock } = await setup();
+    // w1 开工后放弃 2 次（40 分），w2 放弃 1 次（70 分）：批量的结果必须
+    // 与逐个读完全一致（同一份预取列表）。
+    const windows = [
+      { start: "2026-12-09T09:00:00.000Z", publish: "2026-12-10T08:00:00.000Z", end: "2026-12-10T12:00:00.000Z" },
+      { start: "2026-12-11T09:00:00.000Z", publish: "2026-12-12T08:00:00.000Z", end: "2026-12-12T12:00:00.000Z" },
+    ];
+    for (const window of windows) {
+      const job = await marketplace.publishJob({
+        ...publishInput("r1"),
+        timeWindow: {
+          start: new Date(window.publish),
+          end: new Date(window.end),
+        },
+      });
+      const w1Assignment = await marketplace.grab("w1", job.id);
+      clock.set(new Date(window.start));
+      await marketplace.abandon("w1", w1Assignment.id);
+    }
+    const w2Job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: {
+        start: new Date("2026-12-13T09:00:00.000Z"),
+        end: new Date("2026-12-13T12:00:00.000Z"),
+      },
+    });
+    const w2Assignment = await marketplace.grab("w2", w2Job.id);
+    clock.set(new Date("2026-12-13T10:00:00.000Z"));
+    await marketplace.abandon("w2", w2Assignment.id);
+
+    const singleW1 = await marketplace.getReliability("w1");
+    const singleW2 = await marketplace.getReliability("w2");
+
+    let listCalls = 0;
+    const originalListAssignments = repo.listAssignments.bind(repo);
+    repo.listAssignments = async () => {
+      listCalls += 1;
+      return originalListAssignments();
+    };
+
+    const batch = await marketplace.getReliabilities(["w1", "w2"]);
+
+    expect(listCalls).toBe(1);
+    expect(batch.size).toBe(2);
+    expect(batch.get("w1")).toEqual(singleW1);
+    expect(batch.get("w2")).toEqual(singleW2);
+  });
+
+  it("重复 id 去重后仍只读一次全表，同一 id 一项", async () => {
+    const { marketplace, repo } = await setup();
+    let listCalls = 0;
+    const originalListAssignments = repo.listAssignments.bind(repo);
+    repo.listAssignments = async () => {
+      listCalls += 1;
+      return originalListAssignments();
+    };
+
+    const batch = await marketplace.getReliabilities(["w1", "w1"]);
+
+    expect(listCalls).toBe(1);
+    expect(batch.size).toBe(1);
+    expect(batch.get("w1")?.score).toBe(100);
+  });
+
+  it("空数组：空 Map，不读库", async () => {
+    const { marketplace, repo } = await setup();
+    let listCalls = 0;
+    const originalListAssignments = repo.listAssignments.bind(repo);
+    repo.listAssignments = async () => {
+      listCalls += 1;
+      return originalListAssignments();
+    };
+
+    const batch = await marketplace.getReliabilities([]);
+
+    expect(listCalls).toBe(0);
+    expect(batch.size).toBe(0);
+  });
+});
+
 describe("grab 按 Reliability 拦截（#898）", () => {
   it("暂停期内 Grab 被拒（suspended）：7 天内同刻放弃 3 次 → 85 分但仍暂停，Job 仍 open、无新 Assignment；推过暂停期后又能抢", async () => {
     const { marketplace, repo, clock } = await setup();

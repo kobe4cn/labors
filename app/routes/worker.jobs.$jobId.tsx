@@ -117,6 +117,18 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 的 getJob 不带这个选项——抢单资格与 409 判断不受浏览口径影响。
   const job = await commands.getJob(params.jobId, { openJobBrowsing: true });
   if (job === undefined) {
+    // #2808（UAT4 X4）：只因为缺 Equipment 才不可见时，不再 404，改
+    // 显示说明卡——这条例外只下发缺的 Equipment id（ADR 0009 的唯一
+    // 例外），不带 Job 的标题、描述、价格、地址；其他不可见原因（被
+    // Block、不在 Service Area、Category 不符、Favorite 专属期、非
+    // open、待付款）照旧 404，不泄露原因。要在 getJobRequesterRating
+    // 等后续查询之前返回：不可见时它们同样 404，不白查。
+    const missingEquipment = await commands.missingEquipmentForJob(
+      params.jobId,
+    );
+    if (missingEquipment !== undefined) {
+      return { kind: "equipmentMissing" as const, lang, missingEquipment };
+    }
     throw data(null, { status: 404 });
   }
   // Requester 的评分聚合（#593）：无评分时 { average: null, count: 0 }；
@@ -249,6 +261,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 质保天数来自发布时的 Category 快照（#329）：没有快照的旧 Job 下发
   // null（页面显示「无质保」），N = 0 原样下发、同样显示「无质保」。
   return {
+    // kind 区分两个 loader 分支（#2808）：equipmentMissing 说明卡与
+    // detail 完整详情，页面组件开头按它分支。
+    kind: "detail" as const,
     lang,
     title: job.title,
     translatedTitle,
@@ -406,6 +421,33 @@ export function shouldRevalidate({
 }
 
 export default function WorkerJobDetailPage() {
+  const loaderData = useLoaderData<typeof loader>();
+  // #2808：只缺 Equipment 的说明卡分支。loader 已按 kind 区分并在这之前
+  // 返回（不查评分、开放时刻等），这里只渲染缺的 Equipment 与补充入口，
+  // 不读 Job 的任何字段（标题、价格、地址都不在 loader 数据里）。
+  if (loaderData.kind === "equipmentMissing") {
+    return (
+      <Alert
+        tone="warning"
+        title={t(loaderData.lang, "worker.jobDetail.equipmentMissing.title")}
+      >
+        <p>{t(loaderData.lang, "worker.jobDetail.equipmentMissing.body")}</p>
+        <ul className="mt-1 list-disc pl-4">
+          {loaderData.missingEquipment.map((id) => (
+            <li key={id}>{t(loaderData.lang, `common.equipment.${id}`)}</li>
+          ))}
+        </ul>
+        <Button
+          as="link"
+          to="/worker/me"
+          variant="secondary"
+          className="mt-2"
+        >
+          {t(loaderData.lang, "worker.jobDetail.equipmentMissing.link")}
+        </Button>
+      </Alert>
+    );
+  }
   const {
     lang,
     title,
@@ -437,7 +479,7 @@ export default function WorkerJobDetailPage() {
     missing,
     visaExpiresOn,
     requesterFlagged,
-  } = useLoaderData<typeof loader>();
+  } = loaderData;
   // action 的 409 有三种形态，分开读（联合类型用 in 收窄）：taken＝已被
   // 抢走、unavailable（#1415）＝Job 已取消 / 过期，这两种按钮都变禁用
   //（文案不同）；grabRejected（#483）＝页面打开后才出现的拒绝
@@ -714,7 +756,8 @@ export default function WorkerJobDetailPage() {
  *  事先评估出不能 Grab 的原因（#746，openPhase 除外——落回下一分支的
  *  「X 分钟后开放」）→ 禁用的抢单按钮 + 唯一的原因提示，不渲染可提交的
  *  form；Priority Window 内 Tier 不够（#744，opensAt 非 null）→
- *  禁用的抢单按钮 + 「X 分钟后开放」（与列表卡片同一条文案）；open
+ *  禁用的抢单按钮 + 「X 分钟后开放」（与列表卡片同一条文案；绕过禁用
+ *  按钮 POST 被 409 拒时上方加一条拒绝提示，UAT4 X5）；open
  *  → 抢单（页面打开后才出现的拒绝走 action 的 409 grabRejected：
  *  priceChanged / 竞争，按钮保持可用、原因提示放按钮上方）。
  *  credentialMissing 的提示逐项列出缺少的 Credential 名称，并给出去
@@ -789,6 +832,17 @@ function BottomAction({
   if (preEvaluated !== undefined) {
     return (
       <div className="flex flex-col gap-3">
+        {/* 绕过禁用按钮提交被拒（UAT4 X5）：action 的 409 原因与事先
+            评估不同时加一条提示；相同或没有 409 时不加，同一原因不显示
+            两条。 */}
+        {grabRejected !== undefined && grabRejected !== preEvaluated && (
+          <GrabRejectedAlert
+            lang={lang}
+            code={grabRejected}
+            missingCredentials={missingCredentials}
+            visaExpiresOn={visaExpiresOn}
+          />
+        )}
         <GrabRejectedAlert
           lang={lang}
           code={preEvaluated}
@@ -804,10 +858,20 @@ function BottomAction({
   // Priority Window（#744）：还没到能抢的时候，按钮禁用、提示与列表
   // 卡片同一条。分钟数渲染时现算（loader 只下发 opensAt，#744 的
   // decided 评论），suppressHydrationWarning 兜跨分钟边界的 ±1 差异；
-  // 409 openPhase 的兜底仍是 action 的拒绝分支（按钮禁用后正常到不了）。
+  // 绕过禁用按钮直接 POST 被服务端 409 openPhase 拒时（UAT4 X5），倒
+  // 计时上方显示同一条拒绝提示（重读 loader 后仍落在本分支，按钮保持
+  // 禁用、不渲染 form）。
   if (opensAt !== null) {
     return (
       <div className="flex flex-col gap-3">
+        {grabRejected !== undefined && (
+          <GrabRejectedAlert
+            lang={lang}
+            code={grabRejected}
+            missingCredentials={missingCredentials}
+            visaExpiresOn={visaExpiresOn}
+          />
+        )}
         <p
           suppressHydrationWarning
           className="text-sm text-muted-foreground"

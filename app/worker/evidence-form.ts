@@ -13,6 +13,7 @@ import { MAX_PHOTOS } from "../core/photo-limits";
 import type { GeoFix, LocalizedText } from "../core/ports";
 import { parseFreeText } from "../form-text";
 import type { Lang } from "../i18n";
+import { detectContentLang } from "../i18n/content-lang";
 
 /** 完工说明的长度上限：与发布页描述同一档（自由文本，#227 非 ASCII 放行）。 */
 export const MAX_NOTE_LENGTH = 2000;
@@ -332,7 +333,11 @@ export async function parseEvidenceForm(
   if ("error" in noteParsed) {
     fieldErrors.note = noteParsed.error;
   } else {
-    note = { text: noteParsed.text, lang };
+    // 原文语言按内容识别（UAT4 X1，#2806），界面语言只兜底。
+    note = {
+      text: noteParsed.text,
+      lang: detectContentLang(noteParsed.text, lang),
+    };
   }
   if (
     photoFiles === undefined ||

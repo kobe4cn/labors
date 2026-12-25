@@ -29,7 +29,16 @@ export interface AddressDetails {
 
 /** 地址补全外部接口。约定：实现不抛错，失败一律返回 { ok: false }。 */
 export interface AddressLookup {
-  suggest(query: string): Promise<
+  /**
+   * 联想候选。options.regionCode（#2854）：AddressFinder 的 region_code，
+   * 有值时实现让本大区候选排前（上游的 region_code 是过滤不是排序，
+   * 见 ADR 0011）。只用于服务端调上游：不下发浏览器、不进日志
+   * （ADR 0017，地址是隐私数据）。
+   */
+  suggest(
+    query: string,
+    options?: { regionCode?: string },
+  ): Promise<
     | { ok: true; suggestions: AddressSuggestion[] }
     | { ok: false }
   >;
