@@ -1,0 +1,862 @@
+// jobLedgerRows 的纯函数测试：一张走完 收款 → Variation → 验收 → Payout
+// 已转账 的 Job、一张 Check-in 后取消（Refund + Call-out）的 Job、网关退款
+// 四种状态（已退 / 待派发 / 差额 / 网关外登记）、Payout 三种状态与「待打款」、
+// Dispute 四种裁决分录、未知 memo 归「其他」、时间正序与按 Job 过滤、合计
+// 等于分录加总。行不下发账户原文（loader 数据里不能出现
+// REQUESTER:/PAYABLE: 后面的 id），账户只留种类。
+import { describe, expect, it } from "vitest";
+
+import type { LedgerEntry } from "../core/ledger";
+import type { GatewayRefundPartRecord } from "../core/ports/ledger";
+import type { WorkerPayoutLine } from "../core/ports/payout";
+import { refundLineDisplay } from "../requester/refund-status";
+import {
+  jobLedgerRows,
+  ledgerAccountKind,
+  jobLedgerTypeKey,
+  type JobLedgerOutcomes,
+} from "./job-ledger";
+
+const JOB = "job-1";
+
+function entry(overrides: Partial<LedgerEntry> & { id: string }): LedgerEntry {
+  return {
+    at: new Date("2027-01-01T00:00:00Z"),
+    from: `REQUESTER:r-1`,
+    to: `SECURED:${JOB}`,
+    amount: 1000,
+    jobId: JOB,
+    memo: "Secured Amount",
+    ...overrides,
+  };
+}
+
+function payoutLine(
+  overrides: Partial<WorkerPayoutLine> & {
+    id: string;
+    payableEntryIds: string[];
+  },
+): WorkerPayoutLine {
+  return {
+    payoutId: "payout-1",
+    payoutSeq: 3,
+    payoutAt: new Date("2027-01-05T00:00:00Z"),
+    lineNo: 1,
+    workerId: "w-1",
+    amount: 15000,
+    recovered: 0,
+    status: "paid",
+    accountNumberMasked: "##-####-1234567-890",
+    ...overrides,
+  };
+}
+
+const NO_OUTCOMES: JobLedgerOutcomes = {
+  refunds: [],
+  shortfalls: [],
+  parts: [],
+};
+
+/** 全链路 Job 的账本：收款 + 两费、Variation + 两费、验收付 Worker。
+ *  同刻的分录按写入先后传入（排序稳定，同刻保持传入顺序）。 */
+function fullFlowEntries(): LedgerEntry[] {
+  return [
+    entry({ id: "e-secure", amount: 12000 }),
+    entry({
+      id: "e-fee",
+      memo: "Service Fee",
+      to: "FEE",
+      amount: 2400,
+    }),
+    entry({
+      id: "e-variation",
+      at: new Date("2027-01-02T00:00:00Z"),
+      memo: "Variation",
+      amount: 3000,
+    }),
+    entry({
+      id: "e-variation-fee",
+      at: new Date("2027-01-02T00:00:00Z"),
+      memo: "Variation Service Fee",
+      to: "FEE",
+      amount: 600,
+    }),
+    entry({
+      id: "e-acceptance",
+      at: new Date("2027-01-03T00:00:00Z"),
+      from: `SECURED:${JOB}`,
+      to: "PAYABLE:w-1",
+      amount: 15000,
+      memo: "Acceptance",
+    }),
+  ];
+}
+
+describe("jobLedgerRows：全链路（收款 → Variation → 验收 → Payout 已转账）", () => {
+  it("按时间正序返回全部五条分录，类型与账户种类齐全", () => {
+    const { rows } = jobLedgerRows(
+      JOB,
+      fullFlowEntries(),
+      NO_OUTCOMES,
+      [payoutLine({ id: "line-1", payableEntryIds: ["e-acceptance"] })],
+      new Set(),
+    );
+
+    expect(rows.map((row) => row.id)).toEqual([
+      "e-secure",
+      "e-fee",
+      "e-variation",
+      "e-variation-fee",
+      "e-acceptance",
+    ]);
+    expect(rows.map((row) => row.typeKey)).toEqual([
+      "securedAmount",
+      "serviceFee",
+      "variation",
+      "variationServiceFee",
+      "acceptance",
+    ]);
+    // 账户只有种类，不带 id。
+    expect(rows[4]).toMatchObject({
+      fromKind: "secured",
+      toKind: "payable",
+      rawMemo: null,
+    });
+  });
+
+  it("验收分录带上 Payout 批次序号与状态（已转账）", () => {
+    const { rows } = jobLedgerRows(
+      JOB,
+      fullFlowEntries(),
+      NO_OUTCOMES,
+      [payoutLine({ id: "line-1", payableEntryIds: ["e-acceptance"] })],
+      new Set(),
+    );
+
+    expect(rows[4]!.payout).toEqual({
+      state: "inBatch",
+      payoutSeq: 3,
+      lineStatus: "paid",
+    });
+  });
+
+  it("合计：收款、付 Worker、平台服务费与分录加总一致", () => {
+    const { totals } = jobLedgerRows(
+      JOB,
+      fullFlowEntries(),
+      NO_OUTCOMES,
+      [],
+      new Set(),
+    );
+
+    // 收款 = Secured Amount 12000 + Variation 3000。
+    expect(totals.collectedCents).toBe(15000);
+    expect(totals.paidToWorkerCents).toBe(15000);
+    // 平台服务费 = 2400 + 600。
+    expect(totals.serviceFeeCents).toBe(3000);
+    expect(totals.refundedCents).toBe(0);
+  });
+});
+
+describe("jobLedgerRows：Check-in 后取消（Refund + Call-out）", () => {
+  function cancelledEntries(): LedgerEntry[] {
+    return [
+      entry({ id: "c-secure", amount: 14400 }),
+      entry({ id: "c-fee", memo: "Service Fee", to: "FEE", amount: 2400 }),
+      entry({
+        id: "c-callout",
+        at: new Date("2027-01-02T00:00:00Z"),
+        from: `SECURED:${JOB}`,
+        to: "PAYABLE:w-2",
+        amount: 3000,
+        memo: "Call-out Fee",
+      }),
+      entry({
+        id: "c-refund",
+        at: new Date("2027-01-02T00:00:00Z"),
+        from: `SECURED:${JOB}`,
+        to: "REQUESTER:r-1",
+        amount: 11400,
+        memo: "Refund",
+      }),
+    ];
+  }
+
+  it("退款行没有网关记录时是待派发，Call-out 行在待转账批次里", () => {
+    const { rows } = jobLedgerRows(
+      JOB,
+      cancelledEntries(),
+      NO_OUTCOMES,
+      [
+        payoutLine({
+          id: "line-2",
+          payoutSeq: 7,
+          workerId: "w-2",
+          status: "pending",
+          payableEntryIds: ["c-callout"],
+        }),
+      ],
+      new Set(),
+    );
+
+    expect(rows[3]!.refund).toEqual({
+      state: "awaitingDispatch",
+      refundedCents: 0,
+      processingCents: 11400,
+      notAutoRefundedCents: 0,
+    });
+    expect(rows[2]!.payout).toEqual({
+      state: "inBatch",
+      payoutSeq: 7,
+      lineStatus: "pending",
+    });
+  });
+
+  it("合计：退款、付 Worker、平台服务费各自等于分录加总", () => {
+    const { totals } = jobLedgerRows(
+      JOB,
+      cancelledEntries(),
+      NO_OUTCOMES,
+      [],
+      new Set(),
+    );
+
+    expect(totals.collectedCents).toBe(14400);
+    expect(totals.refundedCents).toBe(11400);
+    expect(totals.paidToWorkerCents).toBe(3000);
+    expect(totals.serviceFeeCents).toBe(2400);
+  });
+
+  it("FEE 出资的退款（Refund Service Fee）同样算退款合计、带网关状态", () => {
+    const entries = [
+      ...cancelledEntries(),
+      entry({
+        id: "c-fee-refund",
+        at: new Date("2027-01-02T01:00:00Z"),
+        from: "FEE",
+        to: "REQUESTER:r-1",
+        amount: 2400,
+        memo: "Refund Service Fee",
+      }),
+    ];
+
+    const { rows, totals } = jobLedgerRows(
+      JOB,
+      entries,
+      NO_OUTCOMES,
+      [],
+      new Set(),
+    );
+
+    const feeRefund = rows.find((row) => row.id === "c-fee-refund")!;
+    expect(feeRefund.refund).toMatchObject({
+      state: "awaitingDispatch",
+      processingCents: 2400,
+    });
+    expect(totals.refundedCents).toBe(13800);
+  });
+});
+
+describe("jobLedgerRows：网关退款状态", () => {
+  const REFUND_ENTRY = entry({
+    id: "r-entry",
+    from: `SECURED:${JOB}`,
+    to: "REQUESTER:r-1",
+    amount: 12000,
+    memo: "Refund Secured Amount",
+  });
+
+  it("有网关退款记录且全额：已退", () => {
+    const { rows } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      {
+        refunds: [
+          {
+            ledgerEntryId: "r-entry",
+            jobId: JOB,
+            paymentIntentId: "pi_1",
+            amount: 12000,
+            reference: "re_1",
+          },
+        ],
+        shortfalls: [],
+        parts: [],
+      },
+      [],
+      new Set(),
+    );
+
+    expect(rows[0]!.refund).toEqual({
+      state: "refunded",
+      refundedCents: 12000,
+      processingCents: 0,
+      notAutoRefundedCents: 0,
+    });
+  });
+
+  it("部分退款、剩余待派发：已退金额与待派发金额分开", () => {
+    const { rows } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      {
+        refunds: [
+          {
+            ledgerEntryId: "r-entry",
+            jobId: JOB,
+            paymentIntentId: "pi_1",
+            amount: 5000,
+            reference: "re_2",
+          },
+        ],
+        shortfalls: [],
+        parts: [],
+      },
+      [],
+      new Set(),
+    );
+
+    expect(rows[0]!.refund).toEqual({
+      state: "awaitingDispatch",
+      refundedCents: 5000,
+      processingCents: 7000,
+      notAutoRefundedCents: 0,
+    });
+  });
+
+  it("有差额记录：差额是终态，已退部分按差额记录口径", () => {
+    const { rows } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      {
+        refunds: [
+          {
+            ledgerEntryId: "r-entry",
+            jobId: JOB,
+            paymentIntentId: "pi_1",
+            amount: 8000,
+            reference: "re_3",
+          },
+        ],
+        shortfalls: [
+          {
+            ledgerEntryId: "r-entry",
+            jobId: JOB,
+            paymentIntentId: "pi_1",
+            entryAmount: 12000,
+            refundedAmount: 8000,
+            shortfall: 4000,
+          },
+        ],
+        parts: [],
+      },
+      [],
+      new Set(),
+    );
+
+    expect(rows[0]!.refund).toEqual({
+      state: "shortfall",
+      refundedCents: 8000,
+      processingCents: 0,
+      notAutoRefundedCents: 4000,
+    });
+  });
+
+  // 金额沿用 Requester 退款状态口径（refundLineDisplay）：差额 = 分录 −
+  // 已退，不读 shortfall 字段；两者不一致时以共用函数为准。
+  it("差额记录的 shortfall 字段与 entry − refundedAmount 不一致：金额与 refundLineDisplay 一致", () => {
+    const refund = {
+      ledgerEntryId: "r-entry",
+      jobId: JOB,
+      paymentIntentId: "pi_1",
+      amount: 8000,
+      reference: "re_6",
+    };
+    const shortfall = {
+      ledgerEntryId: "r-entry",
+      jobId: JOB,
+      paymentIntentId: "pi_1",
+      entryAmount: 12000,
+      refundedAmount: 7000,
+      shortfall: 1000,
+    };
+    const { rows } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      { refunds: [refund], shortfalls: [shortfall], parts: [] },
+      [],
+      new Set(),
+    );
+
+    expect(rows[0]!.refund).toEqual({
+      state: "shortfall",
+      ...refundLineDisplay(12000, refund, shortfall, undefined),
+    });
+    expect(rows[0]!.refund).toMatchObject({
+      refundedCents: 7000,
+      notAutoRefundedCents: 5000,
+    });
+  });
+
+  it("拆分路径只有 parts：按合计算已退，满额即已退", () => {
+    const parts: GatewayRefundPartRecord[] = [
+      {
+        ledgerEntryId: "r-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_1",
+        amount: 7000,
+        reference: "re_4",
+        createdAt: new Date("2027-01-02T00:00:00Z"),
+      },
+      {
+        ledgerEntryId: "r-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_2",
+        amount: 5000,
+        reference: "re_5",
+        createdAt: new Date("2027-01-02T01:00:00Z"),
+      },
+    ];
+    const { rows } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      { refunds: [], shortfalls: [], parts },
+      [],
+      new Set(),
+    );
+
+    expect(rows[0]!.refund).toEqual({
+      state: "refunded",
+      refundedCents: 12000,
+      processingCents: 0,
+      notAutoRefundedCents: 0,
+    });
+  });
+
+  it("退款号在网关外事件集合里：网关外登记（覆盖已退状态）", () => {
+    const { rows } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      {
+        refunds: [
+          {
+            ledgerEntryId: "r-entry",
+            jobId: JOB,
+            paymentIntentId: "pi_1",
+            amount: 12000,
+            reference: "re_ext",
+          },
+        ],
+        shortfalls: [],
+        parts: [],
+      },
+      [],
+      new Set(["re_ext"]),
+    );
+
+    expect(rows[0]!.refund).toMatchObject({ state: "external" });
+  });
+
+  it("别条分录的网关外事件不串到这条上", () => {
+    const { rows } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      {
+        refunds: [
+          {
+            ledgerEntryId: "r-entry",
+            jobId: JOB,
+            paymentIntentId: "pi_1",
+            amount: 12000,
+            reference: "re_platform",
+          },
+        ],
+        shortfalls: [],
+        parts: [],
+      },
+      [],
+      new Set(["re_other_entry"]),
+    );
+
+    expect(rows[0]!.refund).toMatchObject({ state: "refunded" });
+  });
+});
+
+describe("jobLedgerRows：Payout 状态", () => {
+  const ACCEPTANCE = entry({
+    id: "p-entry",
+    at: new Date("2027-01-03T00:00:00Z"),
+    from: `SECURED:${JOB}`,
+    to: "PAYABLE:w-1",
+    amount: 15000,
+    memo: "Acceptance",
+  });
+
+  it("还没进任何批次：待打款", () => {
+    const { rows } = jobLedgerRows(
+      JOB,
+      [ACCEPTANCE],
+      NO_OUTCOMES,
+      [],
+      new Set(),
+    );
+
+    expect(rows[0]!.payout).toEqual({ state: "awaitingBatch" });
+  });
+
+  it("批次行失败：显示失败（钱已退回待打款，但批次事实要可见）", () => {
+    const { rows } = jobLedgerRows(
+      JOB,
+      [ACCEPTANCE],
+      NO_OUTCOMES,
+      [
+        payoutLine({
+          id: "line-f",
+          payoutSeq: 2,
+          status: "failed",
+          payableEntryIds: ["p-entry"],
+        }),
+      ],
+      new Set(),
+    );
+
+    expect(rows[0]!.payout).toEqual({
+      state: "inBatch",
+      payoutSeq: 2,
+      lineStatus: "failed",
+    });
+  });
+
+  it("失败后又进了新批次：按最新批次的状态显示（pending 盖过 failed）", () => {
+    const { rows } = jobLedgerRows(
+      JOB,
+      [ACCEPTANCE],
+      NO_OUTCOMES,
+      [
+        payoutLine({
+          id: "line-f",
+          payoutSeq: 2,
+          status: "failed",
+          payableEntryIds: ["p-entry"],
+        }),
+        payoutLine({
+          id: "line-p",
+          payoutSeq: 4,
+          status: "pending",
+          payableEntryIds: ["p-entry"],
+        }),
+      ],
+      new Set(),
+    );
+
+    expect(rows[0]!.payout).toEqual({
+      state: "inBatch",
+      payoutSeq: 4,
+      lineStatus: "pending",
+    });
+  });
+
+  it("别的 Worker 的批次行不对到这条分录", () => {
+    const { rows } = jobLedgerRows(
+      JOB,
+      [ACCEPTANCE],
+      NO_OUTCOMES,
+      [
+        payoutLine({
+          id: "line-x",
+          workerId: "w-other",
+          payableEntryIds: ["p-entry"],
+        }),
+      ],
+      new Set(),
+    );
+
+    expect(rows[0]!.payout).toEqual({ state: "awaitingBatch" });
+  });
+
+  it("同一 Worker 别的分录的批次行不对到这条分录（按 payableEntryIds 对回）", () => {
+    const { rows } = jobLedgerRows(
+      JOB,
+      [ACCEPTANCE],
+      NO_OUTCOMES,
+      [
+        payoutLine({
+          id: "line-other",
+          workerId: "w-1",
+          status: "paid",
+          payableEntryIds: ["p-other-job-entry"],
+        }),
+      ],
+      new Set(),
+    );
+
+    expect(rows[0]!.payout).toEqual({ state: "awaitingBatch" });
+  });
+
+  it("同一 Job 两条 PAYABLE 分录分属不同批次：各显示自己的批次序号和状态", () => {
+    const CALL_OUT = entry({
+      id: "p-callout",
+      at: new Date("2027-01-02T00:00:00Z"),
+      from: `SECURED:${JOB}`,
+      to: "PAYABLE:w-1",
+      amount: 3000,
+      memo: "Call-out Fee",
+    });
+
+    const { rows } = jobLedgerRows(
+      JOB,
+      [CALL_OUT, ACCEPTANCE],
+      NO_OUTCOMES,
+      [
+        payoutLine({
+          id: "line-callout",
+          payoutSeq: 2,
+          status: "paid",
+          amount: 3000,
+          payableEntryIds: ["p-callout"],
+        }),
+        payoutLine({
+          id: "line-acceptance",
+          payoutSeq: 5,
+          status: "pending",
+          payableEntryIds: ["p-entry"],
+        }),
+      ],
+      new Set(),
+    );
+
+    const callOutRow = rows.find((r) => r.id === "p-callout");
+    const acceptanceRow = rows.find((r) => r.id === "p-entry");
+    expect(callOutRow!.payout).toEqual({
+      state: "inBatch",
+      payoutSeq: 2,
+      lineStatus: "paid",
+    });
+    expect(acceptanceRow!.payout).toEqual({
+      state: "inBatch",
+      payoutSeq: 5,
+      lineStatus: "pending",
+    });
+  });
+});
+
+describe("jobLedgerRows：Dispute 与未知 memo", () => {
+  it("四种 Dispute 裁决分录：付 Worker 与退 Requester 各进对应合计", () => {
+    const entries: LedgerEntry[] = [
+      entry({
+        id: "d-pay",
+        from: `SECURED:${JOB}`,
+        to: "PAYABLE:w-1",
+        amount: 8000,
+        memo: "Dispute: Pay Worker",
+      }),
+      entry({
+        id: "d-refund",
+        from: `SECURED:${JOB}`,
+        to: "REQUESTER:r-1",
+        amount: 4000,
+        memo: "Dispute: Refund Requester",
+      }),
+      entry({
+        id: "d-split-worker",
+        from: `SECURED:${JOB}`,
+        to: "PAYABLE:w-1",
+        amount: 6000,
+        memo: "Dispute: Split Worker Share",
+      }),
+      entry({
+        id: "d-split-requester",
+        from: `SECURED:${JOB}`,
+        to: "REQUESTER:r-1",
+        amount: 6000,
+        memo: "Dispute: Split Requester Share",
+      }),
+    ];
+
+    const { rows, totals } = jobLedgerRows(
+      JOB,
+      entries,
+      NO_OUTCOMES,
+      [],
+      new Set(),
+    );
+
+    expect(rows.every((row) => row.typeKey === "dispute")).toBe(true);
+    // 退 Requester 的 Dispute 分录也是退款分录，带网关状态（派发规则纳入）。
+    expect(rows.find((row) => row.id === "d-refund")!.refund).toMatchObject({
+      state: "awaitingDispatch",
+    });
+    expect(totals.paidToWorkerCents).toBe(14000);
+    expect(totals.refundedCents).toBe(10000);
+  });
+
+  it("未知 memo 归「其他」、原样保留 memo，不进任何合计", () => {
+    const entries: LedgerEntry[] = [
+      entry({
+        id: "u-1",
+        from: "PAYOUT_PENDING:w-1",
+        to: "PAIDOUT:w-1",
+        amount: 5000,
+        memo: "Mystery adjustment",
+      }),
+      entry({
+        id: "u-2",
+        from: "GUARANTEE",
+        to: "REQUESTER:r-1",
+        amount: 1234,
+        memo: "Guarantee refund",
+      }),
+    ];
+
+    const { rows, totals } = jobLedgerRows(
+      JOB,
+      entries,
+      NO_OUTCOMES,
+      [],
+      new Set(),
+    );
+
+    expect(rows.map((row) => row.typeKey)).toEqual(["other", "other"]);
+    expect(rows[0]!.rawMemo).toBe("Mystery adjustment");
+    expect(rows[1]!.rawMemo).toBe("Guarantee refund");
+    // 合计按资金方向算：这两条的方向不在四个合计的口径里；GUARANTEE
+    // 出资的退款不是托管资金的退款。
+    expect(totals).toEqual({
+      collectedCents: 0,
+      refundedCents: 0,
+      paidToWorkerCents: 0,
+      serviceFeeCents: 0,
+    });
+  });
+});
+
+describe("jobLedgerRows：质保（warranty claim）分录", () => {
+  // 生产 memo 拼了 claim id / workerId / operatorId（app/core/warranty-claim.ts），
+  // 归「其他」会把原文连同 id 下发（验收标准 2）：各归各的类型键、不留原文。
+  it("质保维修费 / Guarantee 赔付 / Recovery 各得类型键，rawMemo 为 null", () => {
+    const entries: LedgerEntry[] = [
+      entry({
+        id: "w-repair",
+        from: "GUARANTEE",
+        to: "PAYABLE:worker-9",
+        amount: 8000,
+        memo: "Repair fee payout for warranty claim claim-1 to worker worker-9",
+      }),
+      entry({
+        id: "w-guarantee",
+        from: "GUARANTEE",
+        to: "REQUESTER:r-1",
+        amount: 5000,
+        memo: "Guarantee payout for warranty claim claim-1 by operator op-7",
+      }),
+      entry({
+        id: "w-recovery",
+        from: "RECOVERY:worker-9",
+        to: "GUARANTEE",
+        amount: 5000,
+        memo: "Recovery for warranty claim claim-1",
+      }),
+      entry({
+        id: "w-recovery-reassigned",
+        from: "RECOVERY:worker-9",
+        to: "GUARANTEE",
+        amount: 8000,
+        memo: "Recovery for reassigned repair on warranty claim claim-1",
+      }),
+    ];
+
+    const { rows } = jobLedgerRows(JOB, entries, NO_OUTCOMES, [], new Set());
+
+    expect(rows.map((row) => row.typeKey)).toEqual([
+      "warrantyRepairFee",
+      "warrantyGuarantee",
+      "warrantyRecovery",
+      "warrantyRecovery",
+    ]);
+    expect(rows.map((row) => row.rawMemo)).toEqual([null, null, null, null]);
+    const serialized = JSON.stringify(rows);
+    expect(serialized).not.toContain("worker-9");
+    expect(serialized).not.toContain("op-7");
+    expect(serialized).not.toContain("claim-1");
+  });
+});
+
+describe("jobLedgerRows：过滤与排序", () => {
+  it("别的 Job 的分录不出现；传入乱序时按时间正序、同一时刻保持传入顺序", () => {
+    const entries: LedgerEntry[] = [
+      entry({
+        id: "other-job",
+        jobId: "job-2",
+        memo: "Service Fee",
+        to: "FEE",
+      }),
+      entry({ id: "b-later", at: new Date("2027-01-02T00:00:00Z") }),
+      entry({ id: "a-early", at: new Date("2027-01-01T00:00:00Z") }),
+      entry({
+        id: "c-same-time",
+        at: new Date("2027-01-02T00:00:00Z"),
+        memo: "Service Fee",
+        to: "FEE",
+      }),
+    ];
+
+    const { rows } = jobLedgerRows(JOB, entries, NO_OUTCOMES, [], new Set());
+
+    expect(rows.map((row) => row.id)).toEqual([
+      "a-early",
+      "b-later",
+      "c-same-time",
+    ]);
+  });
+
+  it("jobId 为空的分录（Payout 批次等按 Worker 记的账）不出现", () => {
+    const entries: LedgerEntry[] = [
+      entry({ id: "no-job", jobId: undefined, memo: "Payout" }),
+      entry({ id: "has-job" }),
+    ];
+
+    const { rows } = jobLedgerRows(JOB, entries, NO_OUTCOMES, [], new Set());
+
+    expect(rows.map((row) => row.id)).toEqual(["has-job"]);
+  });
+});
+
+describe("ledgerAccountKind / jobLedgerTypeKey：映射表", () => {
+  it("账户种类只看前缀，不带 id；未知前缀归 other", () => {
+    expect(ledgerAccountKind("EXTERNAL")).toBe("external");
+    expect(ledgerAccountKind("FEE")).toBe("fee");
+    expect(ledgerAccountKind("GUARANTEE")).toBe("guarantee");
+    expect(ledgerAccountKind("WRITEOFF")).toBe("writeoff");
+    expect(ledgerAccountKind("REQUESTER:r-9")).toBe("requester");
+    expect(ledgerAccountKind("SECURED:job-9")).toBe("secured");
+    expect(ledgerAccountKind("PAYABLE:w-9")).toBe("payable");
+    expect(ledgerAccountKind("PAIDOUT:w-9")).toBe("paidout");
+    expect(ledgerAccountKind("PAYOUT_PENDING:w-9")).toBe("payoutPending");
+    expect(ledgerAccountKind("RECOVERY:w-9")).toBe("recovery");
+    expect(ledgerAccountKind("BONUS")).toBe("other");
+    expect(ledgerAccountKind("MYSTERY:x")).toBe("other");
+    expect(ledgerAccountKind("NOTANACCOUNT")).toBe("other");
+  });
+
+  it("memo 到类型键：Refund 前缀、Dispute 前缀、Top-up 前缀，未知归 other", () => {
+    expect(jobLedgerTypeKey("Secured Amount")).toBe("securedAmount");
+    expect(jobLedgerTypeKey("Service Fee")).toBe("serviceFee");
+    expect(jobLedgerTypeKey("Variation")).toBe("variation");
+    expect(jobLedgerTypeKey("Variation Service Fee")).toBe(
+      "variationServiceFee",
+    );
+    expect(jobLedgerTypeKey("Refund")).toBe("refund");
+    expect(jobLedgerTypeKey("Refund Secured Amount")).toBe("refund");
+    expect(jobLedgerTypeKey("Refund Secured Amount (Abandonment)")).toBe(
+      "refund",
+    );
+    expect(jobLedgerTypeKey("Refund Service Fee")).toBe("refund");
+    expect(jobLedgerTypeKey("Call-out Fee")).toBe("callOutFee");
+    expect(jobLedgerTypeKey("Acceptance")).toBe("acceptance");
+    expect(jobLedgerTypeKey("Dispute: Pay Worker")).toBe("dispute");
+    expect(jobLedgerTypeKey("Top-up Secured Amount")).toBe("topUp");
+    expect(jobLedgerTypeKey("Guarantee payout")).toBe("other");
+    expect(jobLedgerTypeKey("Payout")).toBe("other");
+    expect(jobLedgerTypeKey("")).toBe("other");
+  });
+});

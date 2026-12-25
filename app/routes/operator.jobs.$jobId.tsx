@@ -172,6 +172,16 @@ export default function OperatorJobDetailPage() {
         description={t(lang, "operator.jobDetail.description")}
         actions={
           <div className="flex items-center gap-4">
+            {/* 财务 Operator 的工单资金流水入口（#2822）：普通运营不显示，
+                直接访问流水页会被那里的 loader 挡。 */}
+            {isFinance && (
+              <Link
+                to={`/operator/jobs/${jobId}/ledger`}
+                className="inline-flex min-h-11 items-center font-medium text-primary hover:underline"
+              >
+                {t(lang, "operator.jobDetail.viewLedger")}
+              </Link>
+            )}
             {/* 财务 Operator 的网关外退款登记入口（#2094）：普通运营不显示。 */}
             {isFinance && (
               <Link

@@ -1,0 +1,390 @@
+// /operator/jobs/:jobId/ledger 的 loader 契约（#2822，UAT R4 E-8b）：
+// 财务 Operator 的只读工单资金流水。门禁矩阵：未登录 302、Worker /
+// Requester / general Operator / 未设权限的 Operator（脏权限值按最小
+// 权限）403，页面与 .data 请求都挡（ADR 0006，这里 loader 自己
+// requireOperator）；finance 放行并下发全部行的数据；不存在的 Job 404。
+// 泄露检查：下发的行里没有账户原文（REQUESTER:/SECURED:/PAYABLE: 前缀），
+// 只有账户种类。mock 写法照 operator.jobs.$jobId.test.ts。
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { Route } from "./+types/operator.jobs.$jobId.ledger";
+import type { InMemoryDisputeStore } from "../core/dispute";
+import { InMemoryRepository } from "../core/fakes";
+
+const state = vi.hoisted(() => ({
+  repo: undefined as InMemoryRepository | undefined,
+  // getServerDisputes 与测试共用的 store（#2735）：懒建挂到 state，
+  // beforeEach 清掉即与 repo 同轮换新。
+  disputeStore: undefined as InMemoryDisputeStore | undefined,
+}));
+
+vi.mock("../db/repository.server", async () => {
+  const { InMemoryRepository } = await import("../core/fakes");
+  return {
+    getServerRepository: () => (state.repo ??= new InMemoryRepository()),
+    closeServerRepository: async () => {},
+  };
+});
+
+vi.mock("../core/marketplace.server", async () => {
+  const { createDisputes, InMemoryDisputeStore } = await import(
+    "../core/dispute"
+  );
+  const { FakeClock, InMemoryPhotoStore } = await import("../core/fakes");
+  return {
+    getServerDisputes: () => {
+      const repo = state.repo!;
+      return createDisputes({
+        clock: new FakeClock(new Date()),
+        repo,
+        store: (state.disputeStore ??= new InMemoryDisputeStore(repo)),
+        photos: new InMemoryPhotoStore(),
+      });
+    },
+  };
+});
+
+async function loadRoute() {
+  vi.resetModules();
+  const route = await import("./operator.jobs.$jobId.ledger");
+  const { commitLogin } = await import("../auth/session.server");
+  return { route, commitLogin };
+}
+
+function loaderArgs(
+  jobId: string,
+  headers: Record<string, string> = {},
+  url?: string,
+): Route.LoaderArgs {
+  return {
+    request: new Request(url ?? `http://x/operator/jobs/${jobId}/ledger`, {
+      headers,
+    }),
+    params: { jobId },
+    context: {},
+  } as Route.LoaderArgs;
+}
+
+/** 把 loader 抛出的重定向 / 403 / 404 捕下来。 */
+async function catchThrown(fn: () => Promise<unknown>) {
+  let caught: unknown;
+  try {
+    await fn();
+  } catch (error) {
+    caught = error;
+  }
+  return caught;
+}
+
+/** 建一个非 Operator 账号并登录，返回 Cookie。 */
+async function createUserAndLogin(
+  id: string,
+  phone: string,
+  role: "worker" | "requester",
+): Promise<string> {
+  await state.repo!.createUser({ id, phone, role });
+  const { commitLogin } = await import("../auth/session.server");
+  return commitLogin(new Request("http://x/"), id);
+}
+
+/** 建一个 Operator 账号（权限按入参；不传即未设权限的脏值场景）。 */
+async function createOperator(
+  id: string,
+  phone: string,
+  operatorPermission?: "general" | "finance",
+): Promise<string> {
+  await state.repo!.createUser({
+    id,
+    phone,
+    role: "operator",
+    ...(operatorPermission === undefined ? {} : { operatorPermission }),
+  });
+  const { commitLogin } = await import("../auth/session.server");
+  return commitLogin(new Request("http://x/"), id);
+}
+
+/** 建一张 Job 并写入一整套分录（收款 + 服务费 + 验收付工人 + 退款）。 */
+async function seedJobWithEntries() {
+  const repo = state.repo!;
+  await repo.createUser({
+    id: "requester-1",
+    phone: "+64210000001",
+    role: "requester",
+  });
+  const job = await repo.saveJob({
+    requesterId: "requester-1",
+    title: "Garden tidy-up",
+    description: { text: "Trim the hedge", lang: "en" },
+    price: 12000,
+    timeWindow: {
+      start: new Date("2027-01-08T20:00:00Z"),
+      end: new Date("2027-01-08T22:00:00Z"),
+    },
+    status: "open",
+    publishedAt: new Date("2027-01-01T00:00:00Z"),
+  });
+  await repo.appendLedgerEntry({
+    at: new Date("2027-01-01T01:00:00Z"),
+    from: "REQUESTER:requester-1",
+    to: `SECURED:${job.id}`,
+    amount: 14400,
+    jobId: job.id,
+    memo: "Secured Amount",
+  });
+  await repo.appendLedgerEntry({
+    at: new Date("2027-01-01T01:00:01Z"),
+    from: "REQUESTER:requester-1",
+    to: "FEE",
+    amount: 2400,
+    jobId: job.id,
+    memo: "Service Fee",
+  });
+  await repo.appendLedgerEntry({
+    at: new Date("2027-01-03T01:00:00Z"),
+    from: `SECURED:${job.id}`,
+    to: "PAYABLE:worker-1",
+    amount: 9000,
+    jobId: job.id,
+    memo: "Acceptance",
+  });
+  await repo.appendLedgerEntry({
+    at: new Date("2027-01-04T01:00:00Z"),
+    from: `SECURED:${job.id}`,
+    to: "REQUESTER:requester-1",
+    amount: 5400,
+    jobId: job.id,
+    memo: "Refund",
+  });
+  return job;
+}
+
+beforeEach(() => {
+  state.repo = new InMemoryRepository();
+  // Dispute store 绑着旧 repo：随 repo 一起重建。
+  state.disputeStore = undefined;
+});
+
+describe("/operator/jobs/:jobId/ledger loader：权限门禁", () => {
+  it("未登录：302 到 /login?redirectTo=<本页>", async () => {
+    const { route } = await loadRoute();
+    const job = await seedJobWithEntries();
+
+    const caught = await catchThrown(() =>
+      route.loader(loaderArgs(job.id)),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    const response = caught as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(
+      `/login?redirectTo=${encodeURIComponent(`/operator/jobs/${job.id}/ledger`)}`,
+    );
+  });
+
+  // 单页路由的 .data 请求与页面请求走同一个 loader，未登录也要跳登录页。
+  it("未登录用 .data 请求：302 到登录页", async () => {
+    const { route } = await loadRoute();
+    const job = await seedJobWithEntries();
+
+    const caught = await catchThrown(() =>
+      route.loader(
+        loaderArgs(
+          job.id,
+          {},
+          `http://x/operator/jobs/${job.id}/ledger.data`,
+        ),
+      ),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    const response = caught as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toMatch(/^\/login\?redirectTo=/);
+  });
+
+  it("general Operator：403（财务门禁，ADR 0006）", async () => {
+    const { route } = await loadRoute();
+    const job = await seedJobWithEntries();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const caught = await catchThrown(() =>
+      route.loader(loaderArgs(job.id, { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  });
+
+  it("未设权限的 Operator：403（脏权限值按最小权限处理）", async () => {
+    const { route } = await loadRoute();
+    const job = await seedJobWithEntries();
+    const cookie = await createOperator("operator-none", "+64219941099");
+
+    const caught = await catchThrown(() =>
+      route.loader(loaderArgs(job.id, { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  });
+
+  it("general Operator 用 .data 请求：同样 403", async () => {
+    const { route } = await loadRoute();
+    const job = await seedJobWithEntries();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const caught = await catchThrown(() =>
+      route.loader(
+        loaderArgs(
+          job.id,
+          { Cookie: cookie },
+          `http://x/operator/jobs/${job.id}/ledger.data`,
+        ),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  });
+
+  it("Worker / Requester：页面与 .data 都 403，响应里没有姓名（#1031）", async () => {
+    const { route } = await loadRoute();
+    const job = await seedJobWithEntries();
+    await state.repo!.updateUserDisplayName("requester-1", "保密姓名甲");
+    const workerCookie = await createUserAndLogin(
+      "worker-1",
+      "+64210000002",
+      "worker",
+    );
+    const requesterCookie = await createUserAndLogin(
+      "requester-2",
+      "+64210000009",
+      "requester",
+    );
+
+    for (const cookie of [workerCookie, requesterCookie]) {
+      for (const url of [
+        undefined,
+        `http://x/operator/jobs/${job.id}/ledger.data`,
+      ]) {
+        const caught = await catchThrown(() =>
+          route.loader(loaderArgs(job.id, { Cookie: cookie }, url)),
+        );
+
+        expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+        expect(JSON.stringify(caught)).not.toContain("保密姓名甲");
+      }
+    }
+  });
+
+  it("finance Operator：放行，行与合计都下发", async () => {
+    const { route } = await loadRoute();
+    const job = await seedJobWithEntries();
+    const cookie = await createOperator("operator-1", "+64210000004", "finance");
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    expect(data.jobTitle).toBe("Garden tidy-up");
+    expect(data.rows.map((row) => row.typeKey)).toEqual([
+      "securedAmount",
+      "serviceFee",
+      "acceptance",
+      "refund",
+    ]);
+    // 合计与分录加总一致（验收标准 1）。
+    expect(data.totals).toEqual({
+      collectedCents: 14400,
+      refundedCents: 5400,
+      paidToWorkerCents: 9000,
+      serviceFeeCents: 2400,
+    });
+    // 退款行有待派发的网关状态（没有网关记录 → 待派发）。
+    expect(data.rows[3]!.refund).toMatchObject({
+      state: "awaitingDispatch",
+      processingCents: 5400,
+    });
+    // 验收行还没进批次 → 待打款。
+    expect(data.rows[2]!.payout).toEqual({ state: "awaitingBatch" });
+  });
+
+  it("不存在的 Job id：404", async () => {
+    const { route } = await loadRoute();
+    await seedJobWithEntries();
+    const cookie = await createOperator("operator-1", "+64210000004", "finance");
+
+    const caught = await catchThrown(() =>
+      route.loader(loaderArgs("no-such-job", { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+  });
+
+  // 验收标准 2：账户只显示种类不显示 id——页面与 .data 的下发内容里
+  // 都不得出现账户原文（前缀 + 用户 id）。
+  it("finance 用 .data 请求：下发内容里没有账户原文（REQUESTER:/SECURED:/PAYABLE:）", async () => {
+    const { route } = await loadRoute();
+    const job = await seedJobWithEntries();
+    const cookie = await createOperator("operator-1", "+64210000004", "finance");
+
+    const data = await route.loader(
+      loaderArgs(
+        job.id,
+        { Cookie: cookie },
+        `http://x/operator/jobs/${job.id}/ledger.data`,
+      ),
+    );
+    const serialized = JSON.stringify(data);
+
+    expect(serialized).not.toContain("REQUESTER:");
+    expect(serialized).not.toContain("SECURED:");
+    expect(serialized).not.toContain("PAYABLE:");
+    // 用户 id 本身也不出现（REQUESTER:requester-1 / PAYABLE:worker-1 的 id）。
+    expect(serialized).not.toContain("requester-1");
+    expect(serialized).not.toContain("worker-1");
+    // 种类键照常下发，页面有东西可渲染。
+    expect(data.rows.map((row) => row.fromKind)).toEqual([
+      "requester",
+      "requester",
+      "secured",
+      "secured",
+    ]);
+  });
+
+  // 质保分录的 memo 拼了 workerId / operatorId / claim id（app/core/
+  // warranty-claim.ts）：映射成类型键，原文与 id 都不下发（验收标准 2）。
+  it("finance 用 .data 请求：质保分录的 memo 原文（workerId / operatorId）不下发", async () => {
+    const { route } = await loadRoute();
+    const job = await seedJobWithEntries();
+    await state.repo!.appendLedgerEntry({
+      at: new Date("2027-01-05T01:00:00Z"),
+      from: "GUARANTEE",
+      to: "PAYABLE:worker-77",
+      amount: 6000,
+      jobId: job.id,
+      memo: "Repair fee payout for warranty claim claim-5 to worker worker-77",
+    });
+    await state.repo!.appendLedgerEntry({
+      at: new Date("2027-01-05T02:00:00Z"),
+      from: "GUARANTEE",
+      to: "REQUESTER:requester-1",
+      amount: 3000,
+      jobId: job.id,
+      memo: "Guarantee payout for warranty claim claim-5 by operator operator-88",
+    });
+    const cookie = await createOperator("operator-1", "+64210000004", "finance");
+
+    const data = await route.loader(
+      loaderArgs(
+        job.id,
+        { Cookie: cookie },
+        `http://x/operator/jobs/${job.id}/ledger.data`,
+      ),
+    );
+    const serialized = JSON.stringify(data);
+
+    expect(serialized).not.toContain("worker-77");
+    expect(serialized).not.toContain("operator-88");
+    expect(serialized).not.toContain("claim-5");
+    expect(data.rows.slice(-2).map((row) => row.typeKey)).toEqual([
+      "warrantyRepairFee",
+      "warrantyGuarantee",
+    ]);
+  });
+});
