@@ -22,7 +22,7 @@ import { PRESET_CATEGORIES } from "../app/core/category";
 import { EQUIPMENT_IDS } from "../app/core/equipment";
 import type { Job } from "../app/core/ports";
 
-import { pool, rawRepo, repo } from "./support/db";
+import { rawRepo, repo } from "./support/db";
 import { grab, publishE2eJob } from "./support/flow";
 import { pngSize } from "./support/job-map";
 import { loginSoon } from "./support/login";
