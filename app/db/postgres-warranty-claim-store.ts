@@ -85,7 +85,11 @@ function claimFromRow(row: WarrantyClaimRow): WarrantyClaim {
     description: row.description,
     status: row.status,
     raisedAt: row.raisedAt,
+    // repair_photo_refs 是 notNull 的 jsonb（默认 '[]'），读回总是数组；
+    // repair_note 可空，NULL 表示没写说明（不带该键，对齐内存实现）。
+    repairPhotoRefs: row.repairPhotoRefs,
   };
+  if (row.repairNote !== null) claim.repairNote = row.repairNote;
   if (row.respondedAt !== null) claim.respondedAt = row.respondedAt;
   if (row.repairSubmittedAt !== null) {
     claim.repairSubmittedAt = row.repairSubmittedAt;
@@ -110,6 +114,12 @@ function columnsOf(update: WarrantyClaimUpdate) {
   }
   if (update.closedAt !== undefined) {
     columns.closedAt = update.closedAt;
+  }
+  if (update.repairPhotoRefs !== undefined) {
+    columns.repairPhotoRefs = update.repairPhotoRefs;
+  }
+  if (update.repairNote !== undefined) {
+    columns.repairNote = update.repairNote;
   }
   return columns;
 }
@@ -237,6 +247,10 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
             description: claim.description,
             status: claim.status,
             raisedAt: claim.raisedAt,
+            // 返修凭证（#2802）：insert 不带时按空数组存（列默认 '[]'
+            // 同构）；说明可空。
+            repairPhotoRefs: claim.repairPhotoRefs ?? [],
+            repairNote: claim.repairNote ?? null,
             respondedAt: claim.respondedAt,
             repairSubmittedAt: claim.repairSubmittedAt,
             closedAt: claim.closedAt,
@@ -968,6 +982,24 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
       )
       .limit(1);
     return rows[0] === undefined ? undefined : disputeFromRow(rows[0]);
+  }
+
+  // 返修照片的 ref 查 Claim（#2802）：repair_photo_refs 同样是 jsonb
+  //（不是 text[]），@> jsonb_build_array 做包含判断（完整相等才算命中，
+  // 写法同上面的 findDisputeByPhotoRef）。ref 走参数绑定，不拼字符串。
+  // 每个请求固定 1 次查询。
+  async findClaimByRepairPhotoRef(
+    ref: string,
+  ): Promise<WarrantyClaim | undefined> {
+    if (!isPlausibleId(ref)) return undefined;
+    const rows = await this.db
+      .select()
+      .from(schema.warrantyClaims)
+      .where(
+        sql`${schema.warrantyClaims.repairPhotoRefs} @> jsonb_build_array(${ref}::text)`,
+      )
+      .limit(1);
+    return rows[0] === undefined ? undefined : claimFromRow(rows[0]);
   }
 
   async listOpenDisputes(): Promise<WarrantyDispute[]> {

@@ -202,6 +202,9 @@ import type { ActiveBan, WorkerBanEvent } from "../core/worker-ban-state";
 // #746：多个不能 Grab 的原因只显示一个——展示优先级的取舍在纯函数里，
 // 命令层（grabBlockerFor / grab）负责把原因收集全后交给它取一个。
 import { primaryGrabBlocker } from "../core/grab-eligibility";
+// submitWarrantyRepair 的照片输入类型（#2802）：core 校验形状与张数，
+// 这层只透传。
+import type { PhotoUpload } from "../core/marketplace/context";
 import type { IdentityVerificationStore } from "../core/identity-verification";
 import { visaCoversJob } from "../core/work-rights";
 import { localDayKey } from "../i18n/datetime";
@@ -584,7 +587,17 @@ export interface Commands {
   /** Worker 拒绝 Warranty Claim：open → refused（#356）。 */
   refuseWarrantyClaim(claimId: string): Promise<WarrantyClaim>;
   /** Worker 提交返修：accepted → repairSubmitted（#356）。 */
-  submitWarrantyRepair(claimId: string): Promise<WarrantyClaim>;
+  /**
+   * Worker 提交返修：accepted → repairSubmitted（#356）。可选 input
+   * （#2802）：原样交给 core `submitRepair`——照片 1–5 张必填、说明
+   * 选填，校验（张数、形状、说明规则）与「先上传再流转」都在 core；
+   * 不合法时 core 抛错，这层不转 403。缺省照旧只做状态流转（过渡
+   * 口径，#2803 接上表单后改必填）。
+   */
+  submitWarrantyRepair(
+    claimId: string,
+    input?: { note?: LocalizedText; photos: PhotoUpload[] },
+  ): Promise<WarrantyClaim>;
   /**
    * 被指派的新 Worker 提交另派返修（#459，4b）：返修单 assigned →
    * submitted，Claim 保持 reassigned、等 Requester 确认。只有返修单上的
@@ -2158,9 +2171,10 @@ export function commandsFor(
       denyIfNot("worker");
       return denyIfNoWarrantyClaims().refuse(user.id, claimId);
     },
-    async submitWarrantyRepair(claimId) {
+    async submitWarrantyRepair(claimId, input) {
       denyIfNot("worker");
-      return denyIfNoWarrantyClaims().submitRepair(user.id, claimId);
+      // input 原样透传（#2802）：校验与上传都在 core，缺省只做状态流转
+      return denyIfNoWarrantyClaims().submitRepair(user.id, claimId, input);
     },
     async submitAssignedWarrantyRepair(claimId) {
       // 只有返修单上的新 Worker 能调：被指派者判断在 core（AccessError，

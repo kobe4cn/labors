@@ -5945,6 +5945,78 @@ describe("Warranty Claim 命令（#356）", () => {
     expect(closed.closedAt).toEqual(CHECK_IN_OPEN_AT);
   });
 
+  it("submitWarrantyRepair 带 input：原样透传给 core，照片上传、说明与 refs 落库（#2802）", async () => {
+    const { marketplace, warrantyClaims, warrantyStore, photos } = setup();
+    const requester = commandsFor(
+      USERS.requester,
+      marketplace,
+      undefined,
+      warrantyClaims,
+    );
+    const worker = commandsFor(
+      USERS.worker,
+      marketplace,
+      undefined,
+      warrantyClaims,
+    );
+    const assignment = await acceptOne(marketplace);
+
+    const raised = await requester.raiseWarrantyClaim(
+      assignment.id,
+      CLAIM_DESCRIPTION,
+    );
+    await worker.acceptWarrantyClaim(raised.id);
+
+    const putsBefore = photos.puts.length;
+    const submitted = await worker.submitWarrantyRepair(raised.id, {
+      note: { text: "Replaced the washer.", lang: "en" },
+      photos: [withCapture("repair-photo-bytes")],
+    });
+    expect(submitted.status).toBe("repairSubmitted");
+    expect(submitted.repairPhotoRefs).toEqual(
+      photos.puts.slice(putsBefore).map((p) => p.ref),
+    );
+    expect(submitted.repairNote).toEqual({
+      text: "Replaced the washer.",
+      lang: "en",
+    });
+    const stored = await warrantyStore.get(raised.id);
+    expect(stored?.repairPhotoRefs).toEqual(submitted.repairPhotoRefs);
+    expect(stored?.repairNote).toEqual(submitted.repairNote);
+  });
+
+  it("submitWarrantyRepair 带 input：core 的校验照常生效——0 张照片抛错、Claim 仍 accepted、不上传照片（#2802）", async () => {
+    const { marketplace, warrantyClaims, warrantyStore, photos } = setup();
+    const requester = commandsFor(
+      USERS.requester,
+      marketplace,
+      undefined,
+      warrantyClaims,
+    );
+    const worker = commandsFor(
+      USERS.worker,
+      marketplace,
+      undefined,
+      warrantyClaims,
+    );
+    const assignment = await acceptOne(marketplace);
+
+    const raised = await requester.raiseWarrantyClaim(
+      assignment.id,
+      CLAIM_DESCRIPTION,
+    );
+    await worker.acceptWarrantyClaim(raised.id);
+    const putsBefore = photos.puts.length;
+
+    await expect(
+      worker.submitWarrantyRepair(raised.id, { photos: [] }),
+    ).rejects.toThrow(/repair photos/);
+    expect(await warrantyStore.get(raised.id)).toMatchObject({
+      status: "accepted",
+    });
+    expect(photos.puts).toHaveLength(putsBefore);
+  });
+
   it("Worker 拒绝 Claim：open → refused，回应时间落在 refused 上", async () => {
     const { marketplace, warrantyClaims } = setup();
     const requester = commandsFor(
