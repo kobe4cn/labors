@@ -39,6 +39,10 @@ const view = (overrides?: Partial<WorkerIdentityView>): WorkerIdentityView => ({
     idPhotoDeleted: false,
     idPhotoSrc: `/photos/${ID_PHOTO_REF}`,
     selfieSrc: `/photos/${SELFIE_REF}`,
+    // 没上传证明（#2825）：整行不渲染；证明行的用例在
+    // operator.workers.$id.test.ts（loader 造数口径同页面）。
+    workRightsProofDeleted: false,
+    workRightsProofSrc: null,
   },
   // 记录没带工作权利（#2760 之前的旧记录）：两行都不渲染。
   workRights: { type: null, visaExpiresOn: null, reviewedAt: null },
