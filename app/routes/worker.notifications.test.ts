@@ -944,6 +944,82 @@ describe("No-show 申诉裁定通知（#2732）：Worker 一侧的双语文案",
   });
 });
 
+describe("Warranty Claim 通知（#2850）：Worker 一侧的双语文案", () => {
+  /**
+   * 共用 loader 直测（写法照上面 #2612 describe 的 textsOf）：造一张
+   * 默认种子的 Job（标题 "Garden tidy-up"），发 warrantyClaimRaised、
+   * warrantyClaimClosed 各两条（一条 jobId 不存在，回落编号）。
+   * warrantyClaimClosed 发 assignedRepair 两种取值，文案相同
+   * （布尔值只影响跳转目标），一并覆盖。
+   */
+  async function textsOf(lang: "en" | "zh-CN") {
+    vi.resetModules();
+    const { loadNotificationsPage } = await import(
+      "../notifications/notifications-page.server"
+    );
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const notifier = getServerNotifier() as FakeNotifier;
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await publish(notifier, "worker-1", {
+      kind: "warrantyClaimRaised",
+      jobId: job.id,
+      assignmentId: "asg-wc1",
+      claimId: "claim-wc1",
+    });
+    await publish(notifier, "worker-1", {
+      kind: "warrantyClaimRaised",
+      jobId: "job-gone",
+      assignmentId: "asg-wc2",
+      claimId: "claim-wc2",
+    });
+    await publish(notifier, "worker-1", {
+      kind: "warrantyClaimClosed",
+      jobId: job.id,
+      assignmentId: "asg-wc3",
+      claimId: "claim-wc3",
+      assignedRepair: false,
+    });
+    await publish(notifier, "worker-1", {
+      kind: "warrantyClaimClosed",
+      jobId: "job-gone",
+      assignmentId: "asg-wc4",
+      claimId: "claim-wc4",
+      assignedRepair: true,
+    });
+    const user: User = {
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+      sessionVersion: 0,
+      createdAt: new Date(),
+    };
+    const data = await loadNotificationsPage(
+      user,
+      lang,
+      new URL("http://x/worker/notifications"),
+    );
+    return data.rows.map((row) => row.text).reverse();
+  }
+
+  it("en：完整文案带 Job 标题，标题取不到时回落 Job 编号", async () => {
+    expect(await textsOf("en")).toEqual([
+      'A warranty claim has been raised for job "Garden tidy-up". Please review it.',
+      'A warranty claim has been raised for job "job-gone". Please review it.',
+      'The repair for job "Garden tidy-up" is confirmed done and the warranty claim is closed.',
+      'The repair for job "job-gone" is confirmed done and the warranty claim is closed.',
+    ]);
+  });
+
+  it("zh-CN：完整文案带 Job 标题（Warranty Claim 照 GLOSSARY 译「返修申请」）", async () => {
+    expect(await textsOf("zh-CN")).toEqual([
+      "工单「Garden tidy-up」有一张返修申请待你处理。",
+      "工单「job-gone」有一张返修申请待你处理。",
+      "工单「Garden tidy-up」的返修已确认完成，返修申请已关闭。",
+      "工单「job-gone」的返修已确认完成，返修申请已关闭。",
+    ]);
+  });
+});
+
 describe("/worker/notifications loader：翻页（before 游标，#655）", () => {
   /** 给 worker-1 造 count 条通知，返回按发布顺序的 id 数组。 */
   async function seedNotifications(notifier: FakeNotifier, count: number) {
@@ -1543,6 +1619,64 @@ describe("/worker/notifications action：标记已读并跳转", () => {
 
     expect(result.status).toBe(302);
     expect(result.headers.get("Location")).toBe("/worker/me");
+    expect(await notifier.unreadCount("worker-1")).toBe(0);
+  });
+
+  it("warrantyClaimRaised：302 到 /worker/assignments/:assignmentId，仍标记已读（#2850）", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "worker-1", {
+      kind: "warrantyClaimRaised",
+      jobId: "job-wcr",
+      assignmentId: "asg-wcr",
+      claimId: "claim-wcr",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe("/worker/assignments/asg-wcr");
+    expect(await notifier.unreadCount("worker-1")).toBe(0);
+  });
+
+  it("warrantyClaimClosed assignedRepair=false：302 到 /worker/assignments/:assignmentId，仍标记已读（#2850）", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "worker-1", {
+      kind: "warrantyClaimClosed",
+      jobId: "job-wcc",
+      assignmentId: "asg-wcc",
+      claimId: "claim-wcc",
+      assignedRepair: false,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe("/worker/assignments/asg-wcc");
+    expect(await notifier.unreadCount("worker-1")).toBe(0);
+  });
+
+  it("warrantyClaimClosed assignedRepair=true：302 到 /worker/warranty-repairs/:claimId（另派返修），仍标记已读（#2850）", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "worker-1", {
+      kind: "warrantyClaimClosed",
+      jobId: "job-wcc2",
+      assignmentId: "asg-wcc2",
+      claimId: "claim-wcc2",
+      assignedRepair: true,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe(
+      "/worker/warranty-repairs/claim-wcc2",
+    );
     expect(await notifier.unreadCount("worker-1")).toBe(0);
   });
 
