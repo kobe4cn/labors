@@ -251,6 +251,9 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.location.mismatch.title": "定位偏离",
   "worker.assignment.location.mismatch.body":
     "你的定位离工单地址约 {m} 米，确认在现场吗？",
+  // {km} 由 formatExactDistance 填（≥1000 m 时换用这条，一位小数）
+  "worker.assignment.location.mismatch.bodyKm":
+    "你的定位离工单地址约 {km} 公里，确认在现场吗？",
   "worker.assignment.location.mismatch.confirm": "确认在现场",
   "worker.assignment.location.mismatch.cancel": "取消",
   // 字段错误与 409：文案不带任何提交值（定位是隐私数据）
