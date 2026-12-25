@@ -64,6 +64,17 @@ export function defaultBonusMonth(now: Date): string {
   return shiftMonthKey(monthKeyOf(now), -1);
 }
 
+/**
+ * 名单页月份下拉的选项：当月和往前 12 个月，共 13 个，新的在前。范围与
+ * parseBonusMonth 一致——每一项都能过它，页面不用再对选项做第二次校验。
+ */
+export function bonusMonthOptions(now: Date): string[] {
+  const current = monthKeyOf(now);
+  return Array.from({ length: 13 }, (_, back) =>
+    shiftMonthKey(current, -back),
+  );
+}
+
 /** 名单一行里的 Worker 基本信息：显示名由服务端按 lang 预先取好。 */
 export interface BonusWorkerInput {
   readonly id: string;

@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import {
   bonusCandidateWorkerIds,
   bonusCandidatesFor,
+  bonusMonthOptions,
   defaultBonusMonth,
   monthKeyOf,
   parseBonusMonth,
@@ -258,6 +259,45 @@ describe("defaultBonusMonth（NZ 本地上一个自然月）", () => {
     expect(defaultBonusMonth(new Date("2026-12-31T12:30:00.000Z"))).toBe(
       "2026-12",
     );
+  });
+});
+
+describe("bonusMonthOptions（名单页月份下拉的选项）", () => {
+  it("共 13 项：当月和往前 12 个月，新的在前", () => {
+    expect(bonusMonthOptions(NOW)).toEqual([
+      "2026-12",
+      "2026-11",
+      "2026-10",
+      "2026-09",
+      "2026-08",
+      "2026-07",
+      "2026-06",
+      "2026-05",
+      "2026-04",
+      "2026-03",
+      "2026-02",
+      "2026-01",
+      "2025-12",
+    ]);
+  });
+
+  it("第 0 项是当月（monthKeyOf 的口径，NZ 本地）", () => {
+    expect(bonusMonthOptions(NOW)[0]).toBe(monthKeyOf(NOW));
+  });
+
+  it("每一项都能过 parseBonusMonth（与可选范围一致）", () => {
+    for (const option of bonusMonthOptions(NOW)) {
+      expect(parseBonusMonth(option, NOW)).toBe(option);
+    }
+  });
+
+  it("跨年正确：1 月的选项回到上一年 12 月", () => {
+    // NZ 2027-01-10：当月 2027-01，最早一项 2025-12。
+    const options = bonusMonthOptions(new Date("2026-12-31T12:30:00.000Z"));
+    expect(options).toHaveLength(13);
+    expect(options[0]).toBe("2027-01");
+    expect(options[1]).toBe("2026-12");
+    expect(options[12]).toBe("2026-01");
   });
 });
 

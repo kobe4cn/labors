@@ -48,6 +48,10 @@ import { haversineKm } from "../app/core/geo";
 import { lookupSuburb } from "../app/core/nz-suburbs";
 import { sourceHashOf } from "../app/core/translation";
 import { tierForWorker } from "../app/core/tier";
+import {
+  bonusMonthOptions,
+  defaultBonusMonth,
+} from "../app/core/bonus-candidates";
 import { REWORK_WINDOW_MS } from "../app/core/acceptance";
 import { maskNzBankAccount } from "../app/worker/bank-account";
 import { toDateTimeLocalValue } from "../app/requester/reopen-end-form";
@@ -243,6 +247,10 @@ const IV_WORK_RIGHTS_WORKER_PHONE = "+642100027530";
 // 现建的 Worker（rawRepo，没有核验记录，经 Store 写一条通过记录）。
 const IV_WR_EXPIRED_WORKER_PHONE = "+642100028420";
 const IV_WR_MISSING_WORKER_PHONE = "+642100028421";
+// #2871 Bonus 候选名单的专用号：当月完成 1 单的 Worker（repo 现建，不登录）
+// 与现建的 general Operator（不复用 operator-2，避开 60 秒发码限频）。
+const BONUS_WORKER_PHONE = "+642100028710";
+const BONUS_GENERAL_OPERATOR_PHONE = "+642100028711";
 // #1610：从没发过码的临时号（不在 seed / 夹具里，也没有用例给它发码）。
 // 登录页验证码步骤的用例拿它提交错误验证码，action 回 no_challenge：不写
 // 库、不计尝试次数，用几次都不影响别的账号。
@@ -17400,6 +17408,194 @@ test.describe.serial("主链路", () => {
     expect((await probeJobListEvents(page)).map((r) => r.status)).toEqual([
       403, 403,
     ]);
+  });
+
+  // #2871（UAT 第四轮 Q5，票面 Browser check）：Bonus 候选名单页。放在
+  // #2192 之后：operatorPage 此刻登录的是 operator-1（finance）。现建一个
+  // Worker（专用号，不登录）在当月完成 1 单 Acceptance，名单里断言它这一行；
+  // 主链路此前别的 Worker 也可能入选，所以页头合计按各行之和断言、CSV
+  // 按页面上的每一行逐行比对。general Operator 用现建的专用号在独立
+  // context 里登录（不复用 operator-2，避开 60 秒发码限频，也不动
+  // operatorPage 的 finance 会话）。权限脏值、Worker / Requester 403、
+  // 非法月份的恶意输入类别由 app/routes/operator.bonus-candidates.test.ts 覆盖。
+  test("Bonus 候选名单：打款页链接进入，默认上月、13 个选项，当月名单与合计一致，CSV 与页面一致，general 403（#2871）", async ({
+    browser,
+  }) => {
+    const page = operatorPage!;
+    const bonusWorker = await repo.createUser({
+      phone: BONUS_WORKER_PHONE,
+      role: "worker",
+      displayName: "E2E Bonus Worker",
+    });
+    await repo.createUser({
+      phone: BONUS_GENERAL_OPERATOR_PHONE,
+      role: "operator",
+      operatorPermission: "general",
+    });
+    const job = await publishE2eJob("requester-1", "E2E bonus candidate job");
+    const assignment = await grabAndCheckIn(bonusWorker.id, job.id);
+    await submitEvidence(bonusWorker.id, assignment.id);
+    await acceptAssignment("requester-1", assignment.id);
+    // 该单在账本 FEE 账户的净入账（名单的 Service Fee 口径，#2818）。
+    let feeCents = 0;
+    for (const entry of await repo.listLedgerEntries()) {
+      if (entry.jobId !== job.id) continue;
+      if (entry.to === "FEE") feeCents += entry.amount;
+      if (entry.from === "FEE") feeCents -= entry.amount;
+    }
+    const nzd = (cents: number) =>
+      `NZ$${(cents / 100).toLocaleString("en-NZ", {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      })}`;
+
+    const payouts = await page.goto("/operator/payouts");
+    // 单跑（-g 过滤）时前面用例的登录被跳过：补登录 operator-1。
+    if (page.url().includes("/login") || payouts?.status() === 403) {
+      await login(page, "+64210000004", "/operator/payouts");
+    }
+    // 打款页页头的入口链接（验收标准 3）：按元素断言后点击进入。
+    const entry = page
+      .getByRole("main")
+      .getByRole("link", { name: "Bonus candidates", exact: true });
+    await expect(entry).toHaveAttribute("href", "/operator/bonus-candidates");
+    await entry.click();
+    await expect(page).toHaveURL(/\/operator\/bonus-candidates$/);
+    await expect(
+      page.getByRole("heading", { level: 1, name: "Bonus candidates" }),
+    ).toBeVisible();
+
+    // 月份下拉：默认 NZ 上一个自然月，选项是当月与往前 12 个月。
+    const now = new Date();
+    const monthSelect = page.getByLabel("Month");
+    await expect(monthSelect).toHaveValue(defaultBonusMonth(now));
+    await expect(monthSelect.locator("option")).toHaveText(
+      bonusMonthOptions(now),
+    );
+    // 月份非法时回落到默认月份（页面不 400）。
+    const invalid = await page.goto("/operator/bonus-candidates?month=2099-01");
+    expect(invalid?.status()).toBe(200);
+    await expect(monthSelect).toHaveValue(defaultBonusMonth(now));
+
+    // 选当月并提交：新建 Worker 这一行完成 1 单，金额等于该单。
+    const current = bonusMonthOptions(now)[0]!;
+    await monthSelect.selectOption(current);
+    await page.getByRole("button", { name: "View", exact: true }).click();
+    await expect(page).toHaveURL(
+      new RegExp(`/operator/bonus-candidates\\?month=${current}$`),
+    );
+    const table = page.getByRole("main").locator("table");
+    await expect(table.locator("thead th")).toHaveText([
+      "Worker",
+      "Tier",
+      "Reliability",
+      "Completed assignments",
+      "Job price total",
+      "Service Fee total (bonus pool reference)",
+    ]);
+    const bonusRow = table.locator("tbody tr").filter({
+      has: page.getByRole("cell", { name: "E2E Bonus Worker", exact: true }),
+    });
+    await expect(bonusRow.getByRole("cell")).toHaveText([
+      "E2E Bonus Worker",
+      "Newcomer",
+      /^\d+$/,
+      "1",
+      nzd(job.price),
+      nzd(feeCents),
+    ]);
+
+    // 页头合计与各行之和一致。
+    const rowCells = await table
+      .locator("tbody tr")
+      .evaluateAll((rows) =>
+        rows.map((row) =>
+          [...row.querySelectorAll("td")].map((td) => td.textContent ?? ""),
+        ),
+      );
+    const centsOf = (text: string) =>
+      Math.round(Number(text.replace(/[^\d.]/g, "")) * 100);
+    const statValue = (label: string) =>
+      page
+        .getByRole("main")
+        .locator("p")
+        .filter({ hasText: label })
+        .locator("xpath=following-sibling::p[1]");
+    const sumCompleted = rowCells.reduce((s, r) => s + Number(r[3]), 0);
+    const sumPrice = rowCells.reduce((s, r) => s + centsOf(r[4]!), 0);
+    const sumFee = rowCells.reduce((s, r) => s + centsOf(r[5]!), 0);
+    await expect(statValue("Workers on the list")).toHaveText(
+      String(rowCells.length),
+    );
+    await expect(statValue("Completed assignments")).toHaveText(
+      String(sumCompleted),
+    );
+    await expect(statValue("Job price total")).toHaveText(nzd(sumPrice));
+    await expect(statValue("Service Fee total")).toHaveText(nzd(sumFee));
+
+    // 「导出 CSV」：点击下载，文件表头 7 列，各行与页面一致，末行 Total；
+    // 不含手机号。
+    const exportLink = page.getByRole("link", { name: "Export CSV" });
+    await expect(exportLink).toHaveAttribute(
+      "href",
+      `/operator/bonus-candidates/csv?month=${current}`,
+    );
+    const [download] = await Promise.all([
+      page.waitForEvent("download"),
+      exportLink.click(),
+    ]);
+    expect(download.suggestedFilename()).toBe(
+      `bonus-candidates-${current}.csv`,
+    );
+    const csv = await readFile((await download.path())!, "utf8");
+    const amount = (cents: number) => (cents / 100).toFixed(2);
+    expect(csv.startsWith("﻿")).toBe(true);
+    expect(csv.slice(1).split("\r\n")).toEqual([
+      "Month,Worker,Tier,Reliability,Completed assignments,Job price total,Service Fee total",
+      ...rowCells.map((r) =>
+        [
+          current,
+          r[0],
+          r[1],
+          r[2],
+          r[3],
+          amount(centsOf(r[4]!)),
+          amount(centsOf(r[5]!)),
+        ].join(","),
+      ),
+      `Total,,,,${sumCompleted},${amount(sumPrice)},${amount(sumFee)}`,
+      "",
+    ]);
+    expect(csv).not.toContain("+6421");
+    // 非法月份 400。
+    const badCsv = await page.request.get(
+      "/operator/bonus-candidates/csv?month=2099-01",
+    );
+    expect(badCsv.status()).toBe(400);
+
+    // general Operator：页面、.data 与 CSV 都是 403。
+    const generalContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const generalPage = await generalContext.newPage();
+      await login(generalPage, BONUS_GENERAL_OPERATOR_PHONE, "/operator/jobs");
+      const forbidden = await generalPage.goto("/operator/bonus-candidates");
+      expect(forbidden?.status()).toBe(403);
+      await expect(
+        generalPage.getByRole("heading", {
+          name: "You don't have access to this page",
+        }),
+      ).toBeVisible();
+      for (const path of [
+        "/operator/bonus-candidates.data",
+        `/operator/bonus-candidates/csv?month=${current}`,
+      ]) {
+        expect((await generalPage.request.get(path)).status(), path).toBe(403);
+      }
+    } finally {
+      await generalContext.close();
+    }
   });
 
   // #497（Credential 6/11，票面 Browser check）：Operator 审核队列。
