@@ -2423,14 +2423,43 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     expect(html).not.toContain("New job price");
     expect(html).not.toContain('name="intent" value="changePrice"');
     // Check-in 后三行：Call-out Fee 付给 Worker、退回余额、Service Fee
-    // 不退（ADR 0004：分行展示，不加合计行）。
-    expect(html).toContain("The worker has checked in. Cancelling will pay");
+    // 不退（ADR 0004：分行展示，不加合计行）。#2810：正文写明是在
+    // Time Window 内带定位签到。
+    expect(html).toContain(
+      "The worker has checked in within the Time Window with location. Cancelling will pay",
+    );
     expect(html).toContain("Call-out Fee (paid to worker)");
     expect(html).toContain("NZ$40.00");
     expect(html).toContain("Job price refunded");
     expect(html).toContain("NZ$80.00");
     expect(html).toContain("Service Fee (not refunded)");
     expect(html).toContain("NZ$9.00");
+  });
+
+  it("checkedIn 但 Call-out Fee 为 0：正文说明不付的原因，没有 Call-out Fee 行，退回全额（#2810）", () => {
+    // 签到没带定位或不在 Time Window 内：postGrabCancelSplit 的
+    // Call-out Fee 为 0，正文按金额选键，不再照「已签到」写会付费。
+    const html = renderDetail({
+      ...DETAIL,
+      status: "checkedIn",
+      canEdit: false,
+      canCancel: true,
+      cancelCheckedIn: true,
+      cancelCallOutFeeCents: 0,
+      cancelRefundCents: 12000,
+    });
+
+    // 新文案说明原因（撇号会被转义，断言取没有撇号的后半句）。
+    expect(html).toContain(
+      "checked in, but not within the Time Window with location, so no Call-out Fee applies",
+    );
+    // 「会付 Call-out Fee」的旧文案与金额行都不出现。
+    expect(html).not.toContain("Cancelling will pay the Call-out Fee");
+    expect(html).not.toContain("Call-out Fee (paid to worker)");
+    // 退回全额 + Service Fee 不退两行。
+    expect(html).toContain("Job price refunded");
+    expect(html).toContain("NZ$120.00");
+    expect(html).toContain("Service Fee (not refunded)");
   });
 
   it("No-show 后取消：确认块是全退正文，Job 价格与 Service Fee 两行退回金额（#2602，ADR 0004 / 0022）", () => {
@@ -2968,11 +2997,37 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，zh-CN）", ()
     expect(html).toContain("取消工单");
     expect(html).not.toContain("新的工单价格");
     // Check-in 后：支付 Call-out Fee、退回余额、平台服务费不退。
-    expect(html).toContain("工人已签到，取消将支付本次上门的 Call-out Fee");
+    // #2810：正文写明是在时间窗口内带定位签到。
+    expect(html).toContain(
+      "工人在时间窗口内且带定位签到，取消将支付本次上门的 Call-out Fee",
+    );
     expect(html).toContain("Call-out Fee（付给工人）");
     expect(html).toContain("NZ$40.00");
     expect(html).toContain("退回工单价格");
     expect(html).toContain("NZ$80.00");
+    expect(html).toContain("平台服务费（不退）");
+  });
+
+  it("checkedIn 但 Call-out Fee 为 0：中文正文说明不付的原因，没有 Call-out Fee 行（#2810）", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "checkedIn",
+        canEdit: false,
+        canCancel: true,
+        cancelCheckedIn: true,
+        cancelCallOutFeeCents: 0,
+        cancelRefundCents: 12000,
+      },
+      "zh-CN",
+    );
+
+    expect(html).toContain(
+      "工人已签到，但不是在时间窗口内带定位签到，这次不支付 Call-out Fee",
+    );
+    expect(html).not.toContain("取消将支付本次上门的 Call-out Fee");
+    expect(html).not.toContain("Call-out Fee（付给工人）");
+    expect(html).toContain("退回工单价格");
     expect(html).toContain("平台服务费（不退）");
   });
 

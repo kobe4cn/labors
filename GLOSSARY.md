@@ -244,7 +244,7 @@ Operator 暂停某个 Worker 接新单的处罚，须写明理由（Worker 可�
 _Avoid_: 封号、Suspension、Block（Block 指 Requester 拉黑 Worker）
 
 **Cancellation**:
-Requester 在 Assignment 期间撤销 Job；Worker 已 Check-in 时需支付 Call-out Fee。No-show 后的取消是退款例外：Requester 主动取消、不处理被自动取消，或重新放出后无人 Grab 过期，都全额退款，包含 Service Fee（见 No-show、ADR 0022）。
+Requester 在 Assignment 期间撤销 Job；Worker 在 Time Window 内、带定位 Check-in 时需支付 Call-out Fee（签到没带定位或不在 Time Window 内则不付）。No-show 后的取消是退款例外：Requester 主动取消、不处理被自动取消，或重新放出后无人 Grab 过期，都全额退款，包含 Service Fee（见 No-show、ADR 0022）。
 _Avoid_: 撤单、Refund request
 
 **Abandonment**:
@@ -298,7 +298,7 @@ _Avoid_: 还款、回款、Repayment
 _Avoid_: 催款中、逾期
 
 **Call-out Fee**:
-Outcome-based Job 中，Worker 已 Check-in 后，因 Requester 取消或拒绝 Variation 而从 Secured Amount 中付给 Worker 的固定上门费（Hourly Job 改为按已工作时长付，至少 1 小时），金额按 Category 设定且不超过 Job 价格，余额退回 Requester。
+Outcome-based Job 中，Worker 在 Time Window 内、带定位 Check-in 后，因 Requester 取消或拒绝 Variation 而从 Secured Amount 中付给 Worker 的固定上门费（签到没带定位或不在 Time Window 内则不付；Hourly Job 改为按已工作时长付，至少 1 小时），金额按 Category 设定且不超过 Job 价格，余额退回 Requester。
 _Avoid_: 上门费、Visit fee、Cancellation fee
 
 **Service Fee**:
