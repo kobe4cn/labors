@@ -127,6 +127,18 @@ describe("Bonus 候选名单页：统计与表头", () => {
     expect(html).toContain("The list is a reference only");
   });
 
+  it("说明文字跟着所选月份走，不写死「上月」（英文与中文）", () => {
+    const en = renderPage({ ...TWO_ROWS, month: "2026-12" });
+    expect(en).toContain(
+      "Workers who met the default conditions in 2026-12.",
+    );
+    expect(en).not.toContain("last month");
+
+    const zh = renderPage({ ...TWO_ROWS, month: "2026-10", lang: "zh-CN" });
+    expect(zh).toContain("2026-10 满足默认条件的工人。");
+    expect(zh).not.toContain("上月");
+  });
+
   it("表头六列（按顺序）：Worker、Tier、Reliability、完成单数、Job 价格合计、Service Fee 合计；后四列右对齐", () => {
     const html = renderPage(TWO_ROWS);
 

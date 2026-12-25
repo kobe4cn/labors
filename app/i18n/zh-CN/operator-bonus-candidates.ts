@@ -11,7 +11,7 @@ const zhCN: Record<keyof typeof enOperatorBonusCandidates, string> = {
   // 打款页页头进名单页的链接文字（#2871）。
   "operator.bonusCandidates.link": "Bonus 候选名单",
   "operator.bonusCandidates.description":
-    "上月满足默认条件的工人。名单只是参考——金额由财务决定，不按单计算。",
+    "{month} 满足默认条件的工人。名单只是参考——金额由财务决定，不按单计算。",
   "operator.bonusCandidates.month": "月份",
   "operator.bonusCandidates.monthView": "查看",
   "operator.bonusCandidates.exportCsv": "导出 CSV",

@@ -121,7 +121,9 @@ export default function OperatorBonusCandidatesPage() {
     <div className="flex flex-col gap-6">
       <PageHeader
         title={t(lang, "operator.bonusCandidates.title")}
-        description={t(lang, "operator.bonusCandidates.description")}
+        description={t(lang, "operator.bonusCandidates.description")
+          .split("{month}")
+          .join(month)}
         actions={
           // 普通的整页请求：资源路由没有组件，走客户端路由拿不到文件
           //（写法同批次明细页的付款文件下载）。

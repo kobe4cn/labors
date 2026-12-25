@@ -11,7 +11,7 @@ export default {
   // 打款页页头进名单页的链接文字（#2871）。
   "operator.bonusCandidates.link": "Bonus candidates",
   "operator.bonusCandidates.description":
-    "Workers who met last month's default conditions. The list is a reference only — amounts are decided by finance and are not calculated per assignment.",
+    "Workers who met the default conditions in {month}. The list is a reference only — amounts are decided by finance and are not calculated per assignment.",
   "operator.bonusCandidates.month": "Month",
   "operator.bonusCandidates.monthView": "View",
   "operator.bonusCandidates.exportCsv": "Export CSV",
