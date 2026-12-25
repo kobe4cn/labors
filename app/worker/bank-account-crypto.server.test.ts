@@ -1316,6 +1316,7 @@ describe("encryptSensitiveText / decryptSensitiveText：往返与密文格式（
 
   it("换 userId（AAD）解密失败：抛固定文案，错误里不带明文和密文", () => {
     useKeys(KEY_V1);
+    randomSource.iv = FIXED_IV; // 片段比对要可复现（见文件开头 randomSource 的说明）
     const ciphertext = encryptSensitiveText("legalName", USER, NAME_PLAINTEXT);
     expectCryptoError(
       () => decryptSensitiveText("legalName", "worker-2", ciphertext),
@@ -1326,6 +1327,9 @@ describe("encryptSensitiveText / decryptSensitiveText：往返与密文格式（
 
   it("密文被篡改：tag、密文段各改一个字符，解密都失败且错误里不带明文", () => {
     useKeys(KEY_V1);
+    // 固定 iv：随机 iv 时密文的 4 位片段约千分之一会碰巧撞上 stack 里的
+    // 行列号或函数名（如「1:15」「tchE」），片段比对偶发误报。
+    randomSource.iv = FIXED_IV;
     const ciphertext = encryptSensitiveText("legalName", USER, NAME_PLAINTEXT);
     const [prefix = "", iv = "", tag = "", data = ""] = ciphertext.split(":");
     const others = ["A", "B", "C"];
@@ -1427,6 +1431,7 @@ describe("敏感文本加解密 × 字段域（#2608 验收标准 1）", () => {
 
   it("同一用户的银行账号密文拿去当法定姓名、证件号、签证号解：抛固定文案，错误里不带账号和密文", () => {
     useKeys(KEY_V1);
+    randomSource.iv = FIXED_IV; // 片段比对要可复现（见文件开头 randomSource 的说明）
     const bankCiphertext = encryptBankAccountNumber(USER, ACCOUNT);
     for (const field of ["legalName", "idNumber", "visaNumber"] as const) {
       expectCryptoError(
@@ -1439,6 +1444,7 @@ describe("敏感文本加解密 × 字段域（#2608 验收标准 1）", () => {
 
   it("legalName 的密文用 idNumber 解、idNumber 的密文用 legalName 解：都抛固定文案", () => {
     useKeys(KEY_V1);
+    randomSource.iv = FIXED_IV; // 片段比对要可复现（见文件开头 randomSource 的说明）
     const name = encryptSensitiveText("legalName", USER, NAME_PLAINTEXT);
     const id = encryptSensitiveText("idNumber", USER, ID_PLAINTEXT);
     expect(decryptSensitiveText("idNumber", USER, id)).toBe(ID_PLAINTEXT);
@@ -1456,6 +1462,7 @@ describe("敏感文本加解密 × 字段域（#2608 验收标准 1）", () => {
 
   it("visaNumber 的密文往返；用 idNumber、legalName 解都抛固定文案（#2751）", () => {
     useKeys(KEY_V1);
+    randomSource.iv = FIXED_IV; // 片段比对要可复现（见文件开头 randomSource 的说明）
     const visa = encryptSensitiveText("visaNumber", USER, VISA_PLAINTEXT);
     expect(ciphertextKeyVersion(visa)).toBe(1);
     expect(decryptSensitiveText("visaNumber", USER, visa)).toBe(VISA_PLAINTEXT);
@@ -1485,6 +1492,7 @@ describe("敏感文本加解密 × 字段域（#2608 验收标准 1）", () => {
 
   it("legalName、idNumber 的密文用 visaNumber 解：都抛固定文案（#2751）", () => {
     useKeys(KEY_V1);
+    randomSource.iv = FIXED_IV; // 片段比对要可复现（见文件开头 randomSource 的说明）
     const name = encryptSensitiveText("legalName", USER, NAME_PLAINTEXT);
     const id = encryptSensitiveText("idNumber", USER, ID_PLAINTEXT);
     expectCryptoError(
@@ -1501,6 +1509,7 @@ describe("敏感文本加解密 × 字段域（#2608 验收标准 1）", () => {
 
   it("敏感文本的密文不能当银行账号解（银行账号 AAD 仍只用 userId）", () => {
     useKeys(KEY_V1);
+    randomSource.iv = FIXED_IV; // 片段比对要可复现（见文件开头 randomSource 的说明）
     const name = encryptSensitiveText("legalName", USER, NAME_PLAINTEXT);
     expectCryptoError(() => decryptBankAccountNumber(USER, name), AUTH_FAILED, [
       NAME_PLAINTEXT,
