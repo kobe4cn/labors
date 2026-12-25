@@ -21,7 +21,7 @@ import { autoGrabRule } from "../../app/core/auto-grab-rule";
 import { jobExpiryRule } from "../../app/core/job-expiry";
 import { noShowRule } from "../../app/core/no-show-rule";
 import { refundDispatchRule } from "../../app/core/refund-dispatch";
-import type { PaymentGateway, PhotoStore } from "../../app/core/ports";
+import type { Notifier, PaymentGateway, PhotoStore } from "../../app/core/ports";
 import { createStripeGateway } from "../../app/payments/stripe-gateway.server";
 import { createS3Client, S3PhotoStore } from "../../app/photos/s3-photo-store";
 import { PostgresRepository } from "../../app/db/postgres-repository";
@@ -206,6 +206,50 @@ export async function advanceRefunds(): Promise<void> {
     dueRules: [
       jobExpiryRule({ repo }),
       refundDispatchRule({ repo, payments, limit: 5000 }),
+    ],
+  }).advanceToNow();
+}
+
+/**
+ * 推进一步并派发退款，jobRefunded 站内通知只落本 Job 的（#2887，#2826
+ * 拆 3/3）：写法照上面的 advanceRefunds，只是 refundDispatchRule 多传
+ * notifier——照生产组装（inboxNotifier 的 SmsNotifier 包
+ * PostgresNotifier），通知写进同一个库，Requester 的通知页看得到。
+ * 外面再包一层只转发 event.jobId === jobId 的事件：advanceRefunds 扫的
+ * 是整个 e2e 库，这一轮会把前面用例遗留的待派发退款一起派掉，不过滤的
+ * 话那些 Job 的 jobRefunded 也会写进 requester-1 的收件箱（main-flow 的
+ * 翻页用例按 requester-1 的通知总数计数）。时钟只用真实墙钟，同一毫秒
+ * 内的第二次调用直接返回、不执行规则。
+ */
+export async function advanceRefundsWithInbox(jobId: string): Promise<void> {
+  const payments = refundGateway();
+  const { notifier: inbox } = inboxNotifier();
+  // SmsNotifier 的方法在原型上，展开拷贝不到：逐个转交，只有 publish
+  // 换成过滤版。
+  const notifier: Notifier = {
+    publish: (userId, event) =>
+      "jobId" in event && event.jobId === jobId
+        ? inbox.publish(userId, event)
+        : Promise.resolve(),
+    listFor: (userId, page) => inbox.listFor(userId, page),
+    listPageFor: (userId, page) => inbox.listPageFor(userId, page),
+    unreadCount: (userId) => inbox.unreadCount(userId),
+    markRead: (userId, id) => inbox.markRead(userId, id),
+    findFor: (userId, id) => inbox.findFor(userId, id),
+  };
+  await createMarketplace({
+    clock: { now: () => new Date() },
+    repo,
+    payments,
+    notifier: new FakeNotifier(),
+    photos: e2ePhotoStore(),
+    sms: new FakeSmsSender(),
+    // Dispute 存储照 advanceRefunds 注入：不注入时 autoDisputeDue 按
+    // 「没有候选」空转，行为一致，这里显式写出来与它对齐。
+    disputes: new PostgresDisputeStore(pool),
+    dueRules: [
+      jobExpiryRule({ repo }),
+      refundDispatchRule({ repo, payments, limit: 5000, notifier }),
     ],
   }).advanceToNow();
 }
