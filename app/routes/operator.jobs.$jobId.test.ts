@@ -9,6 +9,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Route } from "./+types/operator.jobs.$jobId";
 import type { InMemoryDisputeStore } from "../core/dispute";
 import { InMemoryRepository } from "../core/fakes";
+import { locationCheck } from "../core/location-check";
 import { preconditionOf } from "../core/marketplace/shared";
 
 const state = vi.hoisted(() => ({
@@ -612,5 +613,203 @@ describe("/operator/jobs/:jobId loader：No-show 区块下发（#2735）", () =>
     const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
 
     expect(data.noShow).toBeNull();
+  });
+});
+
+// #2821：事件记录区块的 loader 下发契约。事件编排与定位档口径在
+// app/operator/job-event-timeline.test.ts 与 app/operator/job-detail.test.ts；
+// 这里只测路由接线：名字一次批量取（getUsersByIds 一次）、时间在服务端
+// 格式化、坐标不进 .data（ADR 0017）。
+describe("/operator/jobs/:jobId loader：事件记录下发（#2821）", () => {
+  const ADDRESS = { lat: -36.8485, lng: 174.7633 };
+  const FIX = {
+    lat: -36.8487,
+    lng: 174.7636,
+    accuracyM: 10,
+    capturedAt: new Date("2027-01-08T19:40:00Z"),
+  };
+  const T_ABANDON = new Date("2027-01-03T00:00:00Z");
+  const T_REOPEN = new Date("2027-01-03T06:00:00Z");
+  const T_GRAB_2 = new Date("2027-01-04T00:00:00Z");
+  const T_CHECK_IN = new Date("2027-01-08T19:40:00Z");
+  const T_ABANDON_2 = new Date("2027-01-08T19:50:00Z");
+  const T_REOPEN_2 = new Date("2027-01-08T19:52:00Z");
+  const T_GRAB_3 = new Date("2027-01-08T19:55:00Z");
+
+  /**
+   * 造一张三条 Assignment 的 Job：worker-1 Grab 后放弃 → 重新放出 →
+   * worker-2 Grab、Check-in（带定位）→ 开工前再放弃 → 重新放出 →
+   * worker-3 Grab（当前）。两次放弃都在 Time Window 开始前（Job 回
+   * open 才接得上第三次 Grab），分档分别为 light（≥24 小时）与
+   * heavy（24 小时内，距开始 10 分钟）。
+   */
+  async function seedThreeAssignments() {
+    const repo = state.repo!;
+    await repo.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const job = await repo.saveJob({
+      requesterId: "requester-1",
+      title: "Garden tidy-up",
+      description: { text: "Trim the hedge", lang: "en" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-01T00:00:00Z"),
+      addressStreet: "12 Main Street",
+      addressSuburb: "Parnell",
+      addressCity: "Auckland",
+      addressPostcode: "1010",
+      addressLat: ADDRESS.lat,
+      addressLng: ADDRESS.lng,
+    });
+    for (const [id, phone] of [
+      ["worker-1", "+64210000002"],
+      ["worker-2", "+64210000003"],
+      ["worker-3", "+64210000006"],
+    ] as const) {
+      await repo.createUser({ id, phone, role: "worker" });
+    }
+    await repo.claimJob(job.id, "worker-1", new Date("2027-01-02T00:00:00Z"));
+    const [first] = (await repo.listAssignments()).filter(
+      (a) => a.jobId === job.id,
+    );
+    // 放弃 + 重新放出是一次转移（#631：库里的行已有 abandonedAt 时不许
+    // 再触发 Job 转移，所以先 transitionAssignment 再补 Job 状态会失败）。
+    await repo.transitionAssignmentAndJobWithEntries(
+      { ...first, status: "withdrawn", abandonedAt: T_ABANDON },
+      preconditionOf("grabbed", first!),
+      "open",
+      [],
+      { reopenedAt: T_REOPEN },
+    );
+    await repo.claimJob(job.id, "worker-2", T_GRAB_2);
+    const second = (await repo.listAssignments()).find(
+      (a) => a.jobId === job.id && a.abandonedAt === undefined,
+    )!;
+    await repo.transitionAssignment(
+      {
+        ...second,
+        status: "checkedIn",
+        checkedInAt: T_CHECK_IN,
+        checkInLocation: FIX,
+      },
+      preconditionOf("grabbed", second!),
+    );
+    // worker-2 开工前放弃（从库里重读新鲜快照，否则覆盖掉 Check-in）。
+    const checkedIn = (await repo.listAssignments()).find(
+      (a) => a.id === second.id,
+    )!;
+    await repo.transitionAssignmentAndJobWithEntries(
+      { ...checkedIn, status: "withdrawn", abandonedAt: T_ABANDON_2 },
+      preconditionOf("checkedIn", checkedIn),
+      "open",
+      [],
+      { reopenedAt: T_REOPEN_2 },
+    );
+    await repo.claimJob(job.id, "worker-3", T_GRAB_3);
+    return job;
+  }
+
+  it("general Operator：三条 Assignment 的事件按时间正序下发，相关人是名字、Check-in 带取整距离", async () => {
+    const { route } = await loadRoute();
+    const job = await seedThreeAssignments();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    const check = locationCheck(ADDRESS, undefined, FIX);
+    if (check.kind !== "exact") {
+      throw new Error("fixture：FIX 与地址的核对结果应是 exact");
+    }
+    const expectedMeters = Math.round(check.meters);
+    // Job 只有一个 reopenedAt 列（最后一次重新放出的时刻），所以两次
+    // 重新放出只显示最后那次；更早的一次由 放弃 → 再 Grab 的先后关系
+    // 呈现。这是数据模型的上限，不是漏排。
+    expect(data.events.map((row) => row.label)).toEqual([
+      "Grab",
+      "Abandoned",
+      "Grab",
+      "Checked in",
+      "Abandoned",
+      "Reopened for grabbing",
+      "Grab",
+    ]);
+    expect(data.events.map((row) => row.person)).toEqual([
+      "Worker 1",
+      "Worker 1",
+      "Worker 2",
+      "Worker 2",
+      "Worker 2",
+      null,
+      // worker-3 不是种子账号、fixture 也没给姓名：按 #1536 回落显示 id。
+      "worker-3",
+    ]);
+    // 第一行的时间在服务端格式化（2 Jan 2027, 1:00 pm NZDT）。
+    expect(data.events[0]!.time).toBe("2 Jan 2027, 1:00 pm");
+    // Check-in 行的详情是取整距离档，不是坐标。
+    expect(data.events[3]!.detail).toBe(
+      `About ${expectedMeters} m from the address`,
+    );
+    // 放弃分档：worker-1 距开工 5 天（light）、worker-2 距开工 10 分钟（heavy）。
+    expect(data.events[1]!.detail).toBe(
+      "24+ hours before the time window",
+    );
+    expect(data.events[4]!.detail).toBe(
+      "Less than 24 hours before the time window",
+    );
+  });
+
+  it("finance Operator：同样拿到事件记录（非资金功能不区分权限，ADR 0006）", async () => {
+    const { route } = await loadRoute();
+    const job = await seedThreeAssignments();
+    const cookie = await createOperator("operator-1", "+64210000004", "finance");
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    expect(data.events.length).toBeGreaterThan(0);
+    expect(data.events.map((row) => row.label)).toContain("Reopened for grabbing");
+  });
+
+  it("三条 Assignment 的 Worker 名一次批量取：getUsersByIds 只调一次（#1101）", async () => {
+    const { route } = await loadRoute();
+    const job = await seedThreeAssignments();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+    const spy = vi.spyOn(state.repo!, "getUsersByIds");
+
+    await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  // 单页路由的 .data 请求走同一个 loader：序列化后的载荷不得带出任何
+  // 坐标（ADR 0017）。先断言 events 非空（含定位行），否定断言才不空过。
+  it(".data 请求：events 非空且序列化后不含 lat / lng / 原始定位", async () => {
+    const { route } = await loadRoute();
+    const job = await seedThreeAssignments();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const data = await route.loader(
+      loaderArgs(
+        job.id,
+        { Cookie: cookie },
+        `http://x/operator/jobs/${job.id}.data`,
+      ),
+    );
+
+    expect(data.events.length).toBeGreaterThan(0);
+    expect(data.events.some((row) => row.detail?.includes("from the address"))).toBe(
+      true,
+    );
+    const serialized = JSON.stringify(data);
+    expect(serialized).not.toContain('"lat"');
+    expect(serialized).not.toContain('"lng"');
+    expect(serialized).not.toContain('"checkInLocation"');
+    expect(serialized).not.toContain('"addressLat"');
   });
 });

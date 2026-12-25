@@ -16,6 +16,14 @@ type NoShowView = {
   timeline: Array<{ label: string; time?: string; state: string }>;
 };
 
+/** 事件记录的一行（#2821）：loader 已在服务端按语言拼好。 */
+type EventRowView = {
+  label: string;
+  time: string;
+  person: string | null;
+  detail: string | null;
+};
+
 const BASE = {
   lang: "en" as Lang,
   jobId: "job-1",
@@ -42,6 +50,7 @@ const BASE = {
     assignmentStatus: string;
   },
   noShow: null as NoShowView | null,
+  events: [] as EventRowView[],
 };
 
 function render(overrides: Partial<typeof BASE> = {}): string {
@@ -123,10 +132,11 @@ describe("/operator/jobs/:jobId 渲染（#706）", () => {
 //（区块内断言徽章文案与时间线节点，别处的同词不干扰）；否定断言前先
 // 确认区块存在且唯一（#1101）。时间线节点提取照 worker 路由测试的
 // timelineNodes 辅助函数。
-function noShowSectionHtml(html: string): string | undefined {
+/** 按卡片标题（h2 文本）切出区块：从标题所在 h2 起、到下一个 h2 止。 */
+function sectionHtmlByTitle(html: string, title: string): string | undefined {
   const h2s = [...html.matchAll(/<h2\b[^>]*>[\s\S]*?<\/h2>/g)];
   const index = h2s.findIndex(
-    (m) => m[0].replace(/<[^>]+>/g, "").trim() === "No-show",
+    (m) => m[0].replace(/<[^>]+>/g, "").trim() === title,
   );
   if (index === -1) {
     return undefined;
@@ -134,6 +144,10 @@ function noShowSectionHtml(html: string): string | undefined {
   const start = h2s[index]!.index;
   const end = index + 1 < h2s.length ? h2s[index + 1]!.index : html.length;
   return html.slice(start, end);
+}
+
+function noShowSectionHtml(html: string): string | undefined {
+  return sectionHtmlByTitle(html, "No-show");
 }
 
 function timelineNodes(html: string): Array<{ label: string; time?: string }> {
@@ -228,5 +242,186 @@ describe("/operator/jobs/:jobId 渲染：No-show 区块（#2735）", () => {
     expect(noShowSectionHtml(html)).toBeUndefined();
     expect(html).not.toContain("Appeal upheld");
     expect(html).not.toContain("No-show overturned (appeal upheld)");
+  });
+});
+
+// #2821：事件记录区块的渲染。行已在服务端按语言拼好（label / time /
+// person / detail 四列），这里只断言表格按行渲染：表头与单元格按元素
+// 断言（>文本</th> / >文本</td>，前置 > 保证整格文本而不是子串），
+// 不耦合布局类名。断言范围圈进标题那张卡，别处的同词不干扰。
+describe("/operator/jobs/:jobId 渲染：事件记录区块（#2821）", () => {
+  it("en：区块标题 Events，四列表头、事件行与占位符按元素渲染", () => {
+    const html = render({
+      events: [
+        {
+          label: "Grab",
+          time: "2 Jan 2027, 1:00 pm",
+          person: "Worker 1",
+          detail: null,
+        },
+        {
+          label: "Abandoned",
+          time: "3 Jan 2027, 1:00 pm",
+          person: "Worker 1",
+          detail: "24+ hours before the time window",
+        },
+        {
+          label: "Reopened for grabbing",
+          time: "3 Jan 2027, 7:00 pm",
+          person: null,
+          detail: null,
+        },
+        {
+          label: "Checked in",
+          time: "8 Jan 2027, 7:40 am",
+          person: "Worker 2",
+          detail: "About 120 m from the address",
+        },
+      ],
+    });
+    const section = sectionHtmlByTitle(html, "Events");
+    expect(section).toBeDefined();
+    expect(section).toContain(">Event</th>");
+    expect(section).toContain(">Time</th>");
+    expect(section).toContain(">Person</th>");
+    expect(section).toContain(">Detail</th>");
+    expect(section).toContain(">Grab</td>");
+    expect(section).toContain(">Abandoned</td>");
+    expect(section).toContain(">Reopened for grabbing</td>");
+    expect(section).toContain(">Checked in</td>");
+    expect(section).toContain(">About 120 m from the address</td>");
+    expect(section).toContain(">24+ hours before the time window</td>");
+    // 时间列包在 span 里（whitespace-nowrap tabular-nums）。
+    expect(section).toContain(">2 Jan 2027, 1:00 pm</span>");
+    // 没有相关人 / 详情的格子渲染占位（span 里的 —）。
+    expect(section).toContain(">—</span>");
+    // 有数据行时不出空态文案。
+    expect(section).not.toContain("No events yet");
+  });
+
+  it("zh：文案齐全，定位四档与自动抢单标注都按元素渲染", () => {
+    const html = render({
+      lang: "zh-CN",
+      events: [
+        {
+          label: "抢单",
+          time: "2027年1月2日 13:00",
+          person: "张三",
+          detail: "自动抢单",
+        },
+        {
+          label: "到场签到",
+          time: "2027年1月8日 07:40",
+          person: "李四",
+          detail: "距地址约 120 米",
+        },
+        {
+          label: "提交完工凭证",
+          time: "2027年1月9日 13:00",
+          person: "李四",
+          detail: "偏离 1.2 公里，超出范围",
+        },
+        {
+          label: "已判定 No-show",
+          time: "2027年1月10日 17:00",
+          person: "王五",
+          detail: "距地址约 <1 公里（按城区估算）",
+        },
+        {
+          label: "No-show 已撤销（申诉成立）",
+          time: "2027年1月12日 22:00",
+          person: "王五",
+          detail: "未提供定位",
+        },
+        {
+          label: "重新放出",
+          time: "2027年1月10日 18:00",
+          person: null,
+          detail: null,
+        },
+      ],
+    });
+    const section = sectionHtmlByTitle(html, "事件记录");
+    expect(section).toBeDefined();
+    expect(section).toContain(">事件</th>");
+    expect(section).toContain(">时间</th>");
+    expect(section).toContain(">相关人</th>");
+    expect(section).toContain(">详情</th>");
+    for (const label of [
+      "抢单",
+      "到场签到",
+      "提交完工凭证",
+      "已判定 No-show",
+      "No-show 已撤销（申诉成立）",
+      "重新放出",
+    ]) {
+      expect(section).toContain(`>${label}</td>`);
+    }
+    // 详情列：自动 Grab 标注与定位四档（<1 会被转义成 &lt;1）。
+    expect(section).toContain(">自动抢单</td>");
+    expect(section).toContain(">距地址约 120 米</td>");
+    expect(section).toContain(">偏离 1.2 公里，超出范围</td>");
+    expect(section).toContain(">距地址约 &lt;1 公里（按城区估算）</td>");
+    expect(section).toContain(">未提供定位</td>");
+  });
+
+  it("窄屏（< md）不渲染表格而用列表：每条事件一项，列名作 dt、值作 dd，表格只在 md 起显示", () => {
+    const html = render({
+      events: [
+        {
+          label: "Grab",
+          time: "2 Jan 2027, 1:00 pm",
+          person: "Worker 1",
+          detail: null,
+        },
+        {
+          label: "Checked in",
+          time: "8 Jan 2027, 7:40 am",
+          person: "Worker 2",
+          detail: "About 120 m from the address",
+        },
+      ],
+    });
+    const section = sectionHtmlByTitle(html, "Events")!;
+    // 表格容器 hidden md:block；手机首屏不用横滑就能看到详情（UAT 验收
+    // 观察：表格比卡片宽，详情列要在表里横滑才看得到）。
+    expect(section).toMatch(/<div class="[^"]*\bhidden md:block[^"]*">[\s\S]*<table/);
+    const list = /<ul\b[^>]*class="[^"]*md:hidden[^"]*"[^>]*>([\s\S]*?)<\/ul>/.exec(
+      section,
+    )?.[1];
+    expect(list).toBeDefined();
+    const items = [...list!.matchAll(/<li\b[^>]*>([\s\S]*?)<\/li>/g)].map(
+      (m) => m[1]!,
+    );
+    expect(items).toHaveLength(2);
+    expect(items[0]).toContain(">Grab</p>");
+    expect(items[0]).toContain(">2 Jan 2027, 1:00 pm</p>");
+    expect(items[0]).toContain(">Person</dt>");
+    expect(items[0]).toContain(">Worker 1</dd>");
+    // 没有详情的事件：详情行不渲染（列表里不放占位行）。
+    expect(items[0]).not.toContain(">Detail</dt>");
+    expect(items[1]).toContain(">Checked in</p>");
+    expect(items[1]).toContain(">Detail</dt>");
+    expect(items[1]).toContain(">About 120 m from the address</dd>");
+  });
+
+  it("窄屏列表的空态：没有事件时列表里是空态文案", () => {
+    const html = render({ events: [] });
+    const section = sectionHtmlByTitle(html, "Events")!;
+    expect(section).toMatch(
+      /<ul\b[^>]*md:hidden[^>]*><li[^>]*>No events yet\.<\/li><\/ul>/,
+    );
+  });
+
+  it("没有事件（events 为空）：渲染空态行，不渲染任何数据行", () => {
+    const html = render({ events: [] });
+    const section = sectionHtmlByTitle(html, "Events");
+    expect(section).toBeDefined();
+    expect(section).toContain(">Event</th>");
+    expect(section).toContain(">No events yet.</td>");
+    expect(section).not.toContain(">Grab</td>");
+    // 区块常驻：没有事件时卡片标题仍在（与 No-show 卡片「整块不渲染」
+    // 的口径不同——事件记录是这页的固定区块）。
+    expect(html).toContain("Events");
   });
 });

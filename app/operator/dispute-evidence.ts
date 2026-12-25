@@ -243,9 +243,10 @@ export type LocationCheckView =
  * 没有精确坐标才查 suburb 中心点（nz-suburbs 大表只在服务端动态
  * import，不进客户端 bundle，写法同 requester.jobs.$jobId 的
  * acceptanceDistanceRow）。Job 读不到（脏数据）按空 Job 选点：有定位也
- * 没有可对比的点，unknown。
+ * 没有可对比的点，unknown。运营 Job 详情页的事件记录（#2821）对每条
+ * Assignment 的两个相各调一次，距离口径与本页一致，不另写距离逻辑。
  */
-async function locationCheckView(
+export async function locationCheckView(
   job: LocationCheckJob,
   phase: LocationCheckPhase,
   fix: MapPoint | null,
@@ -321,8 +322,10 @@ export interface DisputeEvidence {
  * 取定位点的经纬度。落库前 normalizeGeoFix 已校验并四舍五入到 4 位，
  * 这里只兜住脏数据：纬度或经度不是有限数就当没有定位，一条坏记录不把
  * 整页变成 500（越界的坐标照常下发，由 loader 决定不拼地图链接）。
+ * 运营 Job 详情页的事件记录（#2821）把 Assignment 的原始定位过同一
+ * 函数再喂 locationCheckView，不另写坐标转换。
  */
-function mapPointOf(location: GeoFix | undefined): MapPoint | null {
+export function mapPointOf(location: GeoFix | undefined): MapPoint | null {
   if (location === undefined) {
     return null;
   }

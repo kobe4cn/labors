@@ -20,13 +20,16 @@ import { requireOperator } from "../auth/session.server";
 import { getServerDisputes } from "../core/marketplace.server";
 import type { AssignmentStatus, Tier } from "../core/ports";
 import { getServerRepository } from "../db/repository.server";
-import { t } from "../i18n";
-import { formatTimeWindow } from "../i18n/datetime";
+import { t, type Lang } from "../i18n";
+import { formatDateTime, formatTimeWindow } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
 import { loadOperatorJobDetail } from "../operator/job-detail";
-import { userDisplayName } from "../operator/user-names";
+import type { OperatorJobEvent } from "../operator/job-event-timeline";
+import type { LocationCheckView } from "../operator/dispute-evidence";
+import { loadUserNames, userDisplayName } from "../operator/user-names";
 import { Card, CardTitle } from "../ui/card";
+import { DataTable, type DataTableColumn } from "../ui/data-table";
 import { PageHeader } from "../ui/page-header";
 import { noShowTimelineItems } from "../ui/no-show-timeline";
 import { StatusBadge } from "../ui/status-badge";
@@ -40,6 +43,71 @@ type WorkerView = {
   assignmentStatus: AssignmentStatus;
 };
 
+/**
+ * 事件记录的一行（#2821）：事件名、时间、相关人、详情都在服务端按语言
+ * 拼好——组件不做 Date 格式化、不查字典（免 SSR 水合不一致）。没有相关
+ * 人（重新放出）或详情（普通 Grab 等）时为 null，组件渲染占位。
+ */
+type EventRow = {
+  label: string;
+  time: string;
+  person: string | null;
+  detail: string | null;
+};
+
+/**
+ * 定位档的详情文字（#2821）：只显示取整后的距离或「未提供定位」，
+ * 坐标不进页面也不进 .data（ADR 0017）。unknown（无可对比的点）没有
+ * 可展示的距离，不渲染这一格（写法同 Dispute 证据页的核对结果行）。
+ * {m} / {km} 由 split/join 填——t() 没有插值。
+ */
+function locationDetailText(
+  lang: Lang,
+  location: LocationCheckView | undefined,
+): string | null {
+  if (location === undefined) {
+    return null;
+  }
+  switch (location.kind) {
+    case "exact":
+      return location.mismatch
+        ? t(lang, "operator.jobDetail.events.loc.mismatch")
+            .split("{km}")
+            .join((location.meters / 1000).toFixed(1))
+        : t(lang, "operator.jobDetail.events.loc.exact")
+            .split("{m}")
+            .join(String(location.meters));
+    case "estimate":
+      return t(lang, "operator.jobDetail.events.loc.estimate")
+        .split("{km}")
+        .join(String(location.km));
+    case "noLocation":
+      return t(lang, "operator.jobDetail.events.loc.none");
+    case "unknown":
+      return null;
+  }
+}
+
+/** 一行事件的详情列：自动 Grab 标注、放弃分档、定位距离档。 */
+function eventDetailText(lang: Lang, event: OperatorJobEvent): string | null {
+  switch (event.kind) {
+    case "grab":
+      return event.autoGrab === true
+        ? t(lang, "operator.jobDetail.events.autoGrab")
+        : null;
+    case "checkIn":
+    case "evidence":
+      return locationDetailText(lang, event.location);
+    case "abandon":
+      return t(
+        lang,
+        `operator.jobDetail.events.abandon.${event.abandonSeverity}`,
+      );
+    default:
+      return null;
+  }
+}
+
 export async function loader({ request, params }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
   // 不传 permission：普通运营和财务都能核对（ADR 0006）；权限只用来决定
@@ -47,11 +115,13 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 这里只是入口可见性）。
   const user = await requireOperator(request);
   const lang = await getLang(request);
+  const repo = getServerRepository();
   const detail = await loadOperatorJobDetail(
-    getServerRepository(),
+    repo,
     params.jobId,
     new Date(),
-    // No-show 申诉裁定（#2735）：有 No-show 单时最多多一次 disputes.get。
+    // No-show 申诉裁定（#2735、#2821）：每条带 noShowAt 的 Assignment
+    // 一次 disputes.get，条数受重新放出次数限制。
     getServerDisputes(),
   );
   if (detail === undefined) {
@@ -72,6 +142,21 @@ export async function loader({ request, params }: Route.LoaderArgs) {
           tierKey: `operator.tiers.tier.${detail.worker.tier}`,
           assignmentStatus: detail.worker.assignmentStatus,
         };
+  // 事件记录（#2821）：相关 Worker 的名字一次批量取（getUsersByIds，
+  // 查库次数不随事件数增长，#1396），时间在服务端格式化成串。
+  const workerName = await loadUserNames(
+    repo,
+    detail.events
+      .map((event) => ("workerId" in event ? event.workerId : undefined))
+      .filter((id): id is string => id !== undefined),
+    lang,
+  );
+  const events: EventRow[] = detail.events.map((event) => ({
+    label: t(lang, `operator.jobDetail.events.event.${event.kind}`),
+    time: formatDateTime(event.at, lang),
+    person: "workerId" in event ? workerName(event.workerId) : null,
+    detail: eventDetailText(lang, event),
+  }));
   return {
     lang,
     jobId: params.jobId,
@@ -110,6 +195,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
               ),
             }),
           },
+    // 事件记录（#2821）：已在服务端按语言拼成行，组件不拼文案。
+    events,
   };
 }
 
@@ -163,6 +250,7 @@ export default function OperatorJobDetailPage() {
     organizationName,
     worker,
     noShow,
+    events,
   } = useLoaderData<typeof loader>();
 
   return (
@@ -214,7 +302,7 @@ export default function OperatorJobDetailPage() {
             </DetailRow>
           )}
           <DetailRow label={t(lang, "operator.jobDetail.field.timeWindow")}>
-            <span className="whitespace-nowrap tabular-nums">{timeWindow}</span>
+            <span className="tabular-nums">{timeWindow}</span>
           </DetailRow>
           <DetailRow label={t(lang, "operator.jobDetail.field.price")}>
             <span className="whitespace-nowrap tabular-nums">{price}</span>
@@ -291,6 +379,88 @@ export default function OperatorJobDetailPage() {
           </div>
         </Card>
       )}
+      {/* 事件记录（#2821）：这张 Job 全部 Assignment 的事件按时间正序，
+          是上面 No-show 卡片（只取最新一条）的补充。详情列只有距离档
+          与分档文字，不出现坐标（ADR 0017）。 */}
+      <Card>
+        <CardTitle>{t(lang, "operator.jobDetail.section.events")}</CardTitle>
+        {/* 表格只在 md 起显示；手机上四列表格比卡片宽，详情列要在表里
+            横滑才看得到，改成一条事件一项的列表（写法同 requester.jobs
+            的表格 / 卡片切换）。 */}
+        <div className="mt-3 hidden md:block">
+          <DataTable<EventRow>
+            columns={eventColumns(lang)}
+            rows={events}
+            getRowKey={(_, index) => String(index)}
+            empty={t(lang, "operator.jobDetail.events.empty")}
+          />
+        </div>
+        <ul className="mt-3 divide-y divide-border text-sm md:hidden">
+          {events.length === 0 && (
+            <li className="py-3 text-center text-muted-foreground">
+              {t(lang, "operator.jobDetail.events.empty")}
+            </li>
+          )}
+          {events.map((row, index) => (
+            <li key={index} className="py-3 first:pt-0 last:pb-0">
+              <p className="font-semibold">{row.label}</p>
+              <p className="mt-0.5 tabular-nums text-muted-foreground">
+                {row.time}
+              </p>
+              {(row.person !== null || row.detail !== null) && (
+                <dl className="mt-1 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5">
+                  {row.person !== null && (
+                    <>
+                      <dt className="text-muted-foreground">
+                        {t(lang, "operator.jobDetail.events.col.person")}
+                      </dt>
+                      <dd>{row.person}</dd>
+                    </>
+                  )}
+                  {row.detail !== null && (
+                    <>
+                      <dt className="text-muted-foreground">
+                        {t(lang, "operator.jobDetail.events.col.detail")}
+                      </dt>
+                      <dd>{row.detail}</dd>
+                    </>
+                  )}
+                </dl>
+              )}
+            </li>
+          ))}
+        </ul>
+      </Card>
     </div>
   );
+}
+
+/** 事件记录表的四列（事件、时间、相关人、详情）；文案已在服务端拼好。 */
+function eventColumns(lang: Lang): DataTableColumn<EventRow>[] {
+  return [
+    {
+      key: "event",
+      header: t(lang, "operator.jobDetail.events.col.event"),
+      render: (row) => row.label,
+    },
+    {
+      key: "time",
+      header: t(lang, "operator.jobDetail.events.col.time"),
+      render: (row) => (
+        <span className="whitespace-nowrap tabular-nums">{row.time}</span>
+      ),
+    },
+    {
+      key: "person",
+      header: t(lang, "operator.jobDetail.events.col.person"),
+      render: (row) =>
+        row.person ?? <span className="text-muted-foreground">—</span>,
+    },
+    {
+      key: "detail",
+      header: t(lang, "operator.jobDetail.events.col.detail"),
+      render: (row) =>
+        row.detail ?? <span className="text-muted-foreground">—</span>,
+    },
+  ];
 }
