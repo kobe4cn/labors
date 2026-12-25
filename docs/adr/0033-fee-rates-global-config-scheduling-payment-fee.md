@@ -9,7 +9,7 @@
 3. **排期只追加**：不提供 update / delete。撤销一条未生效的排期不删行，而是在同一生效时刻追加一条当前值（后录入的 `created_at` 更晚，读取时压住要撤销的那条）；已生效的排期不可撤销，要改就再排一条新时刻。每条记下操作人（`created_by`）与录入时间，先当审计依据，Audit Log（ADR 0027）上线后再补写审计事件。排期的录入范围由命令层校验（`validateFeeRateSchedule`）：生效时刻 ≥ 当前时刻、不晚于 366 天后，比例 0–3000 bps、固定额 0–1000 分，上限与 Category 单独费率的上限一致。
 4. **Category 只覆盖 Service Fee**：Category 可选择跟随全局费率（`feeFollowsGlobal` 标记）或单独设置；单独设置只覆盖 Service Fee，Payment Fee 始终跟随全局，不提供按类目的支付手续费。
 5. **发单时快照**：Job 发布时按当时的全局生效费率把费率写进发布快照（同 Category 参数快照 #173 的做法），之后费率怎么改，这张 Job 仍按发布时的算。
-6. **支付手续费单列**：Payment Fee 的基数是 Job 价格 + Service Fee，算法是基数 × 比例 + 固定额。每笔 Top-up 单独收（按 Top-up 金额作为基数同口径计算）；Grab 前降价只按降价后的 Job 价格重算 Service Fee 并多退少补，Payment Fee 不退。凡退 Service Fee 的路径（Grab 前取消 / 过期、Time Window 开始前 Abandonment 后无人再 Grab 的照退例外、No-show 全额退）一并退 Payment Fee；Stripe 实扣的部分由平台承担。账本新增平台科目 `PAYMENT_FEE`，与 `FEE` 分开，能直接从账本对出平台在支付通道上花了多少钱（同 `COUPON`、`BONUS` 的总额法做法，ADR 0032）。
+6. **支付手续费单列**：Payment Fee 的基数是 Job 价格 + Service Fee，算法是基数 × 比例 + 固定额。每笔 Top-up 单独收，基数是该笔 Top-up 补收的 Job 价格加上对应的 Service Fee，同样按基数 × 比例 + 固定额计算；Grab 前降价只按降价后的 Job 价格重算 Service Fee 并多退少补，Payment Fee 不退。凡退 Service Fee 的路径（Grab 前取消 / 过期、Time Window 开始前 Abandonment 后无人再 Grab 的照退例外、No-show 全额退）一并退 Payment Fee；Stripe 实扣的部分由平台承担。账本新增平台科目 `PAYMENT_FEE`，与 `FEE` 分开，能直接从账本对出平台在支付通道上花了多少钱（同 `COUPON`、`BONUS` 的总额法做法，ADR 0032）。
 7. **只有财务能改**：查看与追加排期需要财务 Operator Duty。审计口径同第 3 条：先以排期行的 `created_by` / `created_at` 作为审计依据，Audit Log（ADR 0027）上线后补写。
 
 ## 为什么
