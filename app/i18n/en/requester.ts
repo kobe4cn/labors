@@ -370,7 +370,7 @@ export default {
   "requester.jobDetail.topUp.noPermission":
     "This top-up needs to be completed by a member with permission to pay",
   "requester.jobDetail.topUp.abandonConfirmAmount":
-    "Top-up amount (incl. Service Fee)",
+    "Top-up amount (incl. Service Fee and Payment Fee)",
   "requester.jobDetail.topUp.stale":
     "The price has changed; this top-up no longer applies",
   "requester.jobDetail.topUp.abandonFailed":

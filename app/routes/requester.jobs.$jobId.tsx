@@ -3124,7 +3124,7 @@ export default function RequesterJobDetailPage() {
               )}
               {/* 涉及资金的确认（MASTER.md 第 7 节：写明金额与对象）——
                   还没扣款，正文写明是取消待补付的付款、价格保持现价，再
-                  跟一行这笔待补付的金额（差额 + Service Fee）；POST 用
+                  跟一行这笔待补付的金额（差额 + Service Fee + 支付手续费）；POST 用
                   useSubmit 提交到本路由（同上面取消工单的写法）。 */}
               {pendingTopUp.canPay && (
                 <ConfirmDialog

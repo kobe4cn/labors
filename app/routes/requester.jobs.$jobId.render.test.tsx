@@ -165,7 +165,7 @@ const DETAIL_BASE = {
     // #2353 loader 新增：补付权限（个人单发单方、admin、额度足够的
     // Member）——false 时按钮换成「需要由有付款权限的成员完成补付」。
     canPay: boolean;
-    // #2353 loader 新增：这笔待补付的金额（差额 + Service Fee），确认
+    // #2353 loader 新增：这笔待补付的金额（差额 + Service Fee + 支付手续费），确认
     // 框写明用。
     totalCents: number;
   } | null,
@@ -3218,7 +3218,7 @@ describe("/requester/jobs/:jobId 渲染：待补付（#2124，en）", () => {
       ["Service Fee", "NZ$9.00"],
       ["Total due", "NZ$129.00"],
       ["Top-up pending", "NZ$130.00"],
-      ["Top-up amount (incl. Service Fee)", "NZ$10.50"],
+      ["Top-up amount (incl. Service Fee and Payment Fee)", "NZ$10.50"],
     ]);
     // 链接去付款页的 ?topUp= 分支（#2123）：带这笔 Top-up 的 id。
     expect(linkHrefsByName(html, "Pay the top-up")).toEqual([
@@ -3426,7 +3426,7 @@ describe("/requester/jobs/:jobId 渲染：待补付（#2124，zh-CN）", () => {
       ["平台服务费", "NZ$9.00"],
       ["合计应付", "NZ$129.00"],
       ["待补付", "NZ$130.00"],
-      ["待补付金额（含平台服务费）", "NZ$10.50"],
+      ["待补付金额（含平台服务费和支付手续费）", "NZ$10.50"],
     ]);
     expect(linkHrefsByName(html, "去付款")).toEqual([
       "/requester/jobs/job-1/pay?topUp=top-up-1",
