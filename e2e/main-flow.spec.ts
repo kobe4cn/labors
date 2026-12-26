@@ -5629,14 +5629,18 @@ test.describe.serial("主链路", () => {
     });
     // 下一个 Worker 的资料：常驻 Ōtāhuhu（离夹具的 Mount Wellington 约
     // 3.5 km），Category / Equipment 全选，可抢列表里才看得到这张单。
-    await repo.saveWorkerProfile({
-      userId: nextWorker.id,
-      homeSuburb: "Ōtāhuhu",
-      homeCity: "Auckland",
-      radiusKm: 50,
-      categoryIds: PRESET_CATEGORIES.map((category) => category.id),
-      equipment: [...EQUIPMENT_IDS],
-    });
+    // 被判 No-show 的 Worker 同样存一份（#3062：要打开 Job 详情看禁用的
+    // Grab，没有资料详情页会 404）。
+    for (const worker of [nextWorker, noShowWorker]) {
+      await repo.saveWorkerProfile({
+        userId: worker.id,
+        homeSuburb: "Ōtāhuhu",
+        homeCity: "Auckland",
+        radiusKm: 50,
+        categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+        equipment: [...EQUIPMENT_IDS],
+      });
+    }
 
     /** 发一张单让 noShowWorker 抢，窗口挪到 2 小时前开始、endMinutes 分钟后结束，再判 No-show。 */
     const judgedNoShowJob = async (title: string, endMinutes: number) => {
@@ -5801,6 +5805,53 @@ test.describe.serial("主链路", () => {
       const reopened = await repo.getJob(job.id);
       expect(reopened?.status).toBe("open");
       expect(reopened?.reopenedAt).toBeInstanceOf(Date);
+
+      // 4b. 原 No-show 的 Worker 打开重新放出的单（#3062）：loader 事先
+      //     评估下发 noShowOnThisJob，Grab 按钮直接禁用、原因提示恰好一条，
+      //     不渲染可提交的抢单表单；绕过禁用按钮直接 POST 仍是 409，没有
+      //     新 Assignment。
+      const noShowContext = await browser.newContext({
+        baseURL: process.env.E2E_BASE_URL,
+      });
+      try {
+        const noShowPage = await noShowContext.newPage();
+        await login(noShowPage, "+642100026601", `/worker/jobs/${job.id}`);
+        await expect(noShowPage).toHaveURL(
+          new RegExp(`/worker/jobs/${job.id}$`),
+        );
+        const noShowReason = noShowPage.getByRole("alert").filter({
+          hasText:
+            "You were marked a No-show on this job and can't grab it again.",
+        });
+        await expect(noShowReason).toHaveCount(1);
+        await expect(noShowReason).toBeVisible();
+        const disabledGrab = noShowPage.getByRole("button", {
+          name: "Grab this job",
+        });
+        await expect(disabledGrab).toHaveCount(1);
+        await expect(disabledGrab).toBeDisabled();
+        await expect(
+          noShowPage.locator('form input[name="expectedPrice"]'),
+        ).toHaveCount(0);
+        const forcedGrab = await noShowPage.evaluate(async (path) => {
+          const response = await fetch(path, {
+            method: "POST",
+            body: new URLSearchParams({ expectedPrice: "1" }),
+          });
+          return response.status;
+        }, `/worker/jobs/${job.id}`);
+        expect(forcedGrab).toBe(409);
+        await expect
+          .poll(
+            async () =>
+              (await repo.listAssignments()).filter((a) => a.jobId === job.id)
+                .length,
+          )
+          .toBe(1);
+        expect((await repo.getJob(job.id))?.status).toBe("open");
+      } finally {
+        await noShowContext.close();
+      }
 
       // 5. 另一个 Worker 在可抢列表里看到这张单，点进去 Grab 成功。
       await workerPage.goto("/worker/jobs");
