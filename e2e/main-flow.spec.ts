@@ -4059,8 +4059,12 @@ test.describe.serial("主链路", () => {
       throw new Error("推进后这张单没有两笔网关退款记录");
     }
     const startedAt = Math.floor(Date.now() / 1000);
-    const postStatus = async (status: string, created: number) => {
-      for (const record of records) {
+    const postStatus = async (
+      status: string,
+      created: number,
+      targets: readonly (typeof records)[number][] = records,
+    ) => {
+      for (const record of targets) {
         expect(
           await postStripeWebhookEvent(page.request, {
             id: `evt_e2e_2946_${record.reference}_${status}`,
@@ -4108,7 +4112,15 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
     await expect(refundNotice).toHaveCount(0);
 
-    await postStatus("succeeded", startedAt + 120);
+    // 逐笔确认（#2976）：第一笔确认时另一笔还 pending，不发；先等通知页
+    // 标题可见，0 条才不是空过
+    await postStatus("succeeded", startedAt + 120, [records[0]!]);
+    await page.reload();
+    await expect(
+      page.getByRole("heading", { name: "Notifications", exact: true }),
+    ).toBeVisible();
+    await expect(refundNotice).toHaveCount(0);
+    await postStatus("succeeded", startedAt + 120, [records[1]!]);
     await page.goto(detailPath);
     const refunded = page.getByRole("heading", {
       name: "Refunded",
