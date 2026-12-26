@@ -257,6 +257,116 @@ describe("jobLedgerRows：Check-in 后取消（Refund + Call-out）", () => {
   });
 });
 
+describe("jobLedgerRows：支付手续费（PAYMENT_FEE，#2995）", () => {
+  // 120 元 Job 在初始费率（Service Fee 5%、支付手续费 2.7% + $0.30，
+  // 基数是价格 + Service Fee）下的账本：收款 12000、Service Fee 600、
+  // Payment Fee 370；加价补付 2000 另收 Variation Payment Fee 70。
+  function paidEntries(): LedgerEntry[] {
+    return [
+      entry({ id: "p-secure", amount: 12000 }),
+      entry({ id: "p-fee", memo: "Service Fee", to: "FEE", amount: 600 }),
+      entry({
+        id: "p-payfee",
+        memo: "Payment Fee",
+        to: "PAYMENT_FEE",
+        amount: 370,
+      }),
+      entry({
+        id: "p-topup",
+        at: new Date("2027-01-02T00:00:00Z"),
+        memo: "Variation",
+        amount: 2000,
+      }),
+      entry({
+        id: "p-topup-payfee",
+        at: new Date("2027-01-02T00:00:00Z"),
+        memo: "Variation Payment Fee",
+        to: "PAYMENT_FEE",
+        amount: 70,
+      }),
+    ];
+  }
+
+  it("Payment Fee 与 Variation Payment Fee 都是 paymentFee 类型（不再按 memo 原文显示）", () => {
+    const { rows } = jobLedgerRows(
+      JOB,
+      paidEntries(),
+      NO_OUTCOMES,
+      [],
+      new Set(),
+    );
+
+    const payfeeRows = rows.filter((row) => row.toKind === "paymentFee");
+    expect(payfeeRows.map((row) => row.id)).toEqual([
+      "p-payfee",
+      "p-topup-payfee",
+    ]);
+    for (const row of payfeeRows) {
+      expect(row.typeKey).toBe("paymentFee");
+      expect(row.rawMemo).toBeNull();
+      expect(row.fromKind).toBe("requester");
+    }
+  });
+
+  it("合计：支付手续费单独合计，收款合计包含支付手续费", () => {
+    const { totals } = jobLedgerRows(
+      JOB,
+      paidEntries(),
+      NO_OUTCOMES,
+      [],
+      new Set(),
+    );
+
+    // 支付手续费 = Payment Fee 370 + Variation Payment Fee 70。
+    expect(totals.paymentFeeCents).toBe(440);
+    // 收款 = Secured Amount 12000 + Variation 2000 + 两笔支付手续费 440。
+    expect(totals.collectedCents).toBe(14440);
+    expect(totals.serviceFeeCents).toBe(600);
+    expect(totals.refundedCents).toBe(0);
+    expect(totals.paidToWorkerCents).toBe(0);
+  });
+
+  it("Grab 前取消：Refund Payment Fee 是 paymentFee 类型的退款行（不是 refund/other），带网关状态、进退款合计", () => {
+    const entries = [
+      ...paidEntries(),
+      entry({
+        id: "p-refund-payfee",
+        at: new Date("2027-01-03T00:00:00Z"),
+        from: "PAYMENT_FEE",
+        to: "REQUESTER:r-1",
+        amount: 440,
+        memo: "Refund Payment Fee",
+      }),
+    ];
+
+    const { rows, totals } = jobLedgerRows(
+      JOB,
+      entries,
+      NO_OUTCOMES,
+      [],
+      new Set(),
+    );
+
+    const refundRow = rows.find((row) => row.id === "p-refund-payfee")!;
+    expect(refundRow.typeKey).toBe("paymentFee");
+    expect(refundRow.rawMemo).toBeNull();
+    // 资金方向 PAYMENT_FEE → REQUESTER，读作「支付手续费的退款」。
+    expect(refundRow.fromKind).toBe("paymentFee");
+    expect(refundRow.toKind).toBe("requester");
+    // 与其他退款行同口径：没有网关记录 → 待派发。
+    expect(refundRow.refund).toEqual({
+      state: "awaitingDispatch",
+      refundedCents: 0,
+      processingCents: 440,
+      notAutoRefundedCents: 0,
+    });
+    // 退款合计包含这一笔；支付手续费合计仍按进账算（440），收款合计不变。
+    expect(totals.refundedCents).toBe(440);
+    expect(totals.paymentFeeCents).toBe(440);
+    expect(totals.collectedCents).toBe(14440);
+  });
+});
+
 describe("jobLedgerRows：网关退款状态", () => {
   const REFUND_ENTRY = entry({
     id: "r-entry",
@@ -719,13 +829,14 @@ describe("jobLedgerRows：Dispute 与未知 memo", () => {
     expect(rows.map((row) => row.typeKey)).toEqual(["other", "other"]);
     expect(rows[0]!.rawMemo).toBe("Mystery adjustment");
     expect(rows[1]!.rawMemo).toBe("Guarantee refund");
-    // 合计按资金方向算：这两条的方向不在四个合计的口径里；GUARANTEE
+    // 合计按资金方向算：这两条的方向不在五个合计的口径里；GUARANTEE
     // 出资的退款不是托管资金的退款。
     expect(totals).toEqual({
       collectedCents: 0,
       refundedCents: 0,
       paidToWorkerCents: 0,
       serviceFeeCents: 0,
+      paymentFeeCents: 0,
     });
   });
 });
@@ -825,6 +936,7 @@ describe("ledgerAccountKind / jobLedgerTypeKey：映射表", () => {
   it("账户种类只看前缀，不带 id；未知前缀归 other", () => {
     expect(ledgerAccountKind("EXTERNAL")).toBe("external");
     expect(ledgerAccountKind("FEE")).toBe("fee");
+    expect(ledgerAccountKind("PAYMENT_FEE")).toBe("paymentFee");
     expect(ledgerAccountKind("GUARANTEE")).toBe("guarantee");
     expect(ledgerAccountKind("WRITEOFF")).toBe("writeoff");
     expect(ledgerAccountKind("REQUESTER:r-9")).toBe("requester");
@@ -845,6 +957,10 @@ describe("ledgerAccountKind / jobLedgerTypeKey：映射表", () => {
     expect(jobLedgerTypeKey("Variation Service Fee")).toBe(
       "variationServiceFee",
     );
+    expect(jobLedgerTypeKey("Payment Fee")).toBe("paymentFee");
+    expect(jobLedgerTypeKey("Variation Payment Fee")).toBe("paymentFee");
+    // Refund Payment Fee 在 Refund 前缀之前判断：是支付手续费，不是普通退款。
+    expect(jobLedgerTypeKey("Refund Payment Fee")).toBe("paymentFee");
     expect(jobLedgerTypeKey("Refund")).toBe("refund");
     expect(jobLedgerTypeKey("Refund Secured Amount")).toBe("refund");
     expect(jobLedgerTypeKey("Refund Secured Amount (Abandonment)")).toBe(

@@ -288,12 +288,13 @@ describe("/operator/jobs/:jobId/ledger loader：权限门禁", () => {
       "acceptance",
       "refund",
     ]);
-    // 合计与分录加总一致（验收标准 1）。
+    // 合计与分录加总一致（验收标准 1）；夹具没有支付手续费分录，为 0。
     expect(data.totals).toEqual({
       collectedCents: 14400,
       refundedCents: 5400,
       paidToWorkerCents: 9000,
       serviceFeeCents: 2400,
+      paymentFeeCents: 0,
     });
     // 退款行有待派发的网关状态（没有网关记录 → 待派发）。
     expect(data.rows[3]!.refund).toMatchObject({

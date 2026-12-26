@@ -1,8 +1,8 @@
 // Job 资金流水页（#2822，只读）的口径：把一个 Job 的账本分录整理成
 // 时间正序的列表行（类型、金额、资金方向），并附两类状态：
-// - 退款分录（to=REQUESTER 且 from=SECURED/FEE，与退款派发的纳入口径
-//   一致，app/core/refund-dispatch.ts）附网关退款状态：已退 / 待派发 /
-//   差额 / 网关外登记。三格金额直接调 Requester 退款状态页的
+// - 退款分录（to=REQUESTER 且 from=SECURED/FEE/PAYMENT_FEE，与退款派发
+//   的纳入口径一致，app/core/refund-dispatch.ts）附网关退款状态：已退 /
+//   待派发 / 差额 / 网关外登记。三格金额直接调 Requester 退款状态页的
 //   refundLineDisplay（app/requester/refund-status.ts），本模块只判断
 //   状态；差额是终态，不再自动派发。网关外登记：退款号出现在
 //   origin=external 的网关事件里（外部回调），覆盖已退状态。
@@ -12,9 +12,10 @@
 //   取最新批次。已知限制：#1307 之前的老批次（明细在 jsonb lines、没有
 //   批次行）看不到批次信息，这类分录显示「待打款」——Guide 的读数清单
 //   不含 listPayouts，这里不为此多查一张表。
-// 合计按资金方向算：收款=进 SECURED，退款=SECURED/FEE 出、进 REQUESTER，
-// 付 Worker=进 PAYABLE，平台服务费=进 FEE。方向口径天然与分录加总一致
-// （验收标准 1）；类型只影响文案，不影响合计。
+// 合计按资金方向算：收款=进 SECURED/PAYMENT_FEE，退款=SECURED/FEE/
+// PAYMENT_FEE 出、进 REQUESTER，付 Worker=进 PAYABLE，平台服务费=进 FEE，
+// 支付手续费=进 PAYMENT_FEE（#2995，单列展示）。方向口径天然与分录加总
+// 一致（验收标准 1）；类型只影响文案，不影响合计。
 // 账户只下发种类（ledgerAccountKind），不带 id：页面和 .data 都不能出现
 // REQUESTER:/PAYABLE: 后面的用户 id（验收标准 2）。
 import type { LedgerEntry } from "../core/ledger";
@@ -33,6 +34,7 @@ export type LedgerAccountKind =
   | "requester"
   | "secured"
   | "fee"
+  | "paymentFee"
   | "payable"
   | "paidout"
   | "payoutPending"
@@ -47,6 +49,7 @@ export type JobLedgerTypeKey =
   | "serviceFee"
   | "variation"
   | "variationServiceFee"
+  | "paymentFee"
   | "refund"
   | "callOutFee"
   | "acceptance"
@@ -90,12 +93,13 @@ export interface JobLedgerRow {
   payout: JobLedgerPayoutStatus | null;
 }
 
-/** 底部合计：四个口径互不重叠（按资金方向）。 */
+/** 底部合计：五个口径互不重叠（按资金方向）。 */
 export interface JobLedgerTotals {
   collectedCents: Cents;
   refundedCents: Cents;
   paidToWorkerCents: Cents;
   serviceFeeCents: Cents;
+  paymentFeeCents: Cents;
 }
 
 /** 网关退款读数：listGatewayRefundOutcomes + listGatewayRefundParts 的
@@ -111,6 +115,7 @@ export interface JobLedgerOutcomes {
 export function ledgerAccountKind(account: string): LedgerAccountKind {
   if (account === "EXTERNAL") return "external";
   if (account === "FEE") return "fee";
+  if (account === "PAYMENT_FEE") return "paymentFee";
   if (account === "GUARANTEE") return "guarantee";
   if (account === "WRITEOFF") return "writeoff";
   if (account.startsWith("REQUESTER:")) return "requester";
@@ -132,6 +137,17 @@ export function jobLedgerTypeKey(memo: string): JobLedgerTypeKey {
   if (memo === "Service Fee") return "serviceFee";
   if (memo === "Variation") return "variation";
   if (memo === "Variation Service Fee") return "variationServiceFee";
+  // 支付手续费（#2995，PAYMENT_FEE 账户）：收款（Payment Fee /
+  // Variation Payment Fee）与退款（Refund Payment Fee）都显示为
+  // 「支付手续费」，退款靠资金方向读出来；必须在下面的 Refund 前缀
+  // 之前判断，否则被普通退款吃掉。
+  if (
+    memo === "Payment Fee" ||
+    memo === "Variation Payment Fee" ||
+    memo === "Refund Payment Fee"
+  ) {
+    return "paymentFee";
+  }
   if (memo === "Call-out Fee") return "callOutFee";
   if (memo === "Acceptance") return "acceptance";
   if (memo.startsWith("Refund")) return "refund";
@@ -167,7 +183,10 @@ function refundStatusFor(
 ): JobLedgerRefundStatus | null {
   const fromKind = ledgerAccountKind(entry.from);
   const toKind = ledgerAccountKind(entry.to);
-  if (toKind !== "requester" || (fromKind !== "secured" && fromKind !== "fee")) {
+  if (
+    toKind !== "requester" ||
+    (fromKind !== "secured" && fromKind !== "fee" && fromKind !== "paymentFee")
+  ) {
     return null;
   }
   const refund = outcomes.refunds.find((r) => r.ledgerEntryId === entry.id);
@@ -242,6 +261,7 @@ export function jobLedgerRows(
     refundedCents: 0,
     paidToWorkerCents: 0,
     serviceFeeCents: 0,
+    paymentFeeCents: 0,
   };
   const rows: JobLedgerRow[] = entries
     .filter((entry) => entry.jobId === jobId)
@@ -249,15 +269,20 @@ export function jobLedgerRows(
     .map((entry) => {
       const fromKind = ledgerAccountKind(entry.from);
       const toKind = ledgerAccountKind(entry.to);
-      if (toKind === "secured") totals.collectedCents += entry.amount;
+      if (toKind === "secured" || toKind === "paymentFee") {
+        totals.collectedCents += entry.amount;
+      }
       if (
         toKind === "requester" &&
-        (fromKind === "secured" || fromKind === "fee")
+        (fromKind === "secured" ||
+          fromKind === "fee" ||
+          fromKind === "paymentFee")
       ) {
         totals.refundedCents += entry.amount;
       }
       if (toKind === "payable") totals.paidToWorkerCents += entry.amount;
       if (toKind === "fee") totals.serviceFeeCents += entry.amount;
+      if (toKind === "paymentFee") totals.paymentFeeCents += entry.amount;
       const typeKey = jobLedgerTypeKey(entry.memo);
       return {
         id: entry.id,
