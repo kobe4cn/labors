@@ -50,6 +50,8 @@ export default {
   "operator.jobLedger.refund.failed": "Refund failed",
   "operator.jobLedger.refund.partialFailed":
     "{refunded} refunded · {failed} refund failed",
+  "operator.jobLedger.refund.partialFailedWithProcessing":
+    "{refunded} refunded · {failed} refund failed · {processing} awaiting dispatch",
   "operator.jobLedger.refund.partial":
     "{refunded} refunded · {processing} awaiting dispatch",
   "operator.jobLedger.refund.shortfallDetail":
@@ -60,8 +62,9 @@ export default {
   "operator.jobLedger.payout.awaitingBatch": "Awaiting payout",
   // Bottom totals.
   "operator.jobLedger.totals.title": "Totals",
-  // Collected covers secured amounts and payment fees (#2995), so the
-  // old "(secured)" qualifier no longer describes this number.
+  // Collected is the requester-paid total: job price + platform service
+  // fee + payment fee (#3003), i.e. the sum of this job's successful
+  // PaymentIntents.
   "operator.jobLedger.totals.collected": "Collected",
   "operator.jobLedger.totals.refunded": "Refunded to requester",
   "operator.jobLedger.totals.paidToWorker": "Paid to workers",

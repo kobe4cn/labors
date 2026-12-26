@@ -293,9 +293,11 @@ describe("/operator/jobs/:jobId/ledger loader：权限门禁", () => {
       "acceptance",
       "refund",
     ]);
-    // 合计与分录加总一致（验收标准 1）；夹具没有支付手续费分录，为 0。
+    // 合计与分录加总一致（验收标准 1）；收款合计 = Secured Amount 14400
+    // + Service Fee 2400（发单方实付三项之和）。夹具没有支付手续费分录，
+    // 为 0。
     expect(data.totals).toEqual({
-      collectedCents: 14400,
+      collectedCents: 16800,
       refundedCents: 5400,
       paidToWorkerCents: 9000,
       serviceFeeCents: 2400,

@@ -15,10 +15,13 @@
 //   取最新批次。已知限制：#1307 之前的老批次（明细在 jsonb lines、没有
 //   批次行）看不到批次信息，这类分录显示「待打款」——Guide 的读数清单
 //   不含 listPayouts，这里不为此多查一张表。
-// 合计按资金方向算：收款=进 SECURED/PAYMENT_FEE，退款=SECURED/FEE/
-// PAYMENT_FEE 出、进 REQUESTER，付 Worker=进 PAYABLE，平台服务费=进 FEE，
-// 支付手续费=进 PAYMENT_FEE（#2995，单列展示）。方向口径天然与分录加总
-// 一致（验收标准 1）；类型只影响文案，不影响合计。
+// 合计按资金方向算：收款=发单方实付合计（REQUESTER 进 SECURED/FEE/
+// PAYMENT_FEE，即 Job 价格 + 平台服务费 + 支付手续费三项之和，等于该单
+// 全部成功 PaymentIntent 之和，#3003），退款=SECURED/FEE/PAYMENT_FEE 出、
+// 进 REQUESTER，付 Worker=进 PAYABLE，平台服务费=进 FEE，支付手续费=进
+// PAYMENT_FEE（#2995，单列展示；服务费、手续费是收款的分项，已包含在
+// 收款合计里）。方向口径天然与分录加总一致（验收标准 1）；类型只影响
+// 文案，不影响合计。
 // 账户只下发种类（ledgerAccountKind），不带 id：页面和 .data 都不能出现
 // REQUESTER:/PAYABLE: 后面的用户 id（验收标准 2）。
 import type { LedgerEntry } from "../core/ledger";
@@ -100,7 +103,8 @@ export interface JobLedgerRow {
   payout: JobLedgerPayoutStatus | null;
 }
 
-/** 底部合计：五个口径互不重叠（按资金方向）。 */
+/** 底部合计（按资金方向）：平台服务费、支付手续费是收款的分项（已包含
+ *  在收款合计里，单列展示），其余口径互不重叠。 */
 export interface JobLedgerTotals {
   collectedCents: Cents;
   refundedCents: Cents;
@@ -313,7 +317,14 @@ export function jobLedgerRows(
     .map((entry) => {
       const fromKind = ledgerAccountKind(entry.from);
       const toKind = ledgerAccountKind(entry.to);
-      if (toKind === "secured" || toKind === "paymentFee") {
+      // 收款 = 发单方实付合计（#3003）：REQUESTER 进 SECURED / FEE /
+      // PAYMENT_FEE 三处都是发单方付的钱（首次付款、价格 Top-up、
+      // Variation），三项之和等于该单成功 PaymentIntent 之和；限定来源
+      // 是「发单方实付」的字面口径，非发单方出的进账不算。
+      if (
+        fromKind === "requester" &&
+        (toKind === "secured" || toKind === "fee" || toKind === "paymentFee")
+      ) {
         totals.collectedCents += entry.amount;
       }
       if (

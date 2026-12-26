@@ -86,8 +86,9 @@ let payoutSeq: number;
 /**
  * 一张 Job 的五个合计（与 app/operator/job-ledger.ts 同口径、独立重算）：
  * 验收标准 1 的「合计与分录加总一致」拿页面实际数字对这份，页面写错或
- * 纯函数口径改动都会红。收款含支付手续费（#2995），退款含 Refund
- * Payment Fee。
+ * 纯函数口径改动都会红。收款 = 发单方实付：REQUESTER 进 SECURED / FEE /
+ * PAYMENT_FEE（价格 + 服务费 + 手续费，等于成功 PaymentIntent 之和，
+ * #3003），退款含 Refund Payment Fee。
  */
 async function jobTotals(jobId: string): Promise<{
   collected: number;
@@ -105,7 +106,12 @@ async function jobTotals(jobId: string): Promise<{
     if (entry.jobId !== jobId) {
       continue;
     }
-    if (entry.to.startsWith("SECURED:") || entry.to === "PAYMENT_FEE") {
+    if (
+      entry.from.startsWith("REQUESTER:") &&
+      (entry.to.startsWith("SECURED:") ||
+        entry.to === "FEE" ||
+        entry.to === "PAYMENT_FEE")
+    ) {
       collected += entry.amount;
     }
     if (
@@ -284,8 +290,10 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       );
 
       // 合计与分录按方向的加总一致（页面数字对库重算），并且是已知值：
-      // 统一价 NZ$120 的单——托管 12000、服务费 600（requester 另付）、
-      // 支付手续费 370（初始费率，基数是价格 + 服务费）、验收应付 12000。
+      // 统一价 NZ$120 的单——托管 12000、服务费 600、支付手续费 370
+      // （初始费率，基数是价格 + 服务费）、验收应付 12000；收款合计 =
+      // 价格 + 服务费 + 手续费 = 12970，即首笔 PaymentIntent 的金额
+      // （NZ$129.70，#3003）。
       const totalsCard = page
         .locator("main div.rounded-card")
         .filter({
@@ -298,7 +306,7 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       await expect(totalsCard).toContainText(nzd(totals.serviceFee));
       await expect(totalsCard).toContainText(nzd(totals.paymentFee));
       expect(totals).toEqual({
-        collected: 12_000 + 370,
+        collected: 12_000 + 600 + 370,
         refunded: 0,
         paidToWorker: 12_000,
         serviceFee: 600,
@@ -346,7 +354,9 @@ test.describe.serial("工单资金流水页（#2822）", () => {
 
       // Variation 单：首付的 Payment Fee（NZ$3.70）与 Variation Payment
       // Fee（NZ$1.15）两行类型格都是「Payment fee」，不按 memo 原文显示；
-      // 合计区支付手续费 = 两者之和 NZ$4.85，收款合计包含两笔。
+      // 合计区支付手续费 = 两者之和 NZ$4.85；收款合计 = 价格 + 服务费
+      // （首付 600 + Variation 150）+ 两笔手续费 = NZ$162.35（两笔
+      // PaymentIntent 之和，#3003）。
       await page.goto(`/operator/jobs/${variationJobId}/ledger`);
       const variationFeeRows = page
         .getByRole("table")
@@ -370,7 +380,7 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       );
       const variationTotals = await jobTotals(variationJobId);
       expect(variationTotals).toMatchObject({
-        collected: 12_000 + 370 + 3_000 + 115,
+        collected: 12_000 + 600 + 370 + 3_000 + 150 + 115,
         paymentFee: 370 + 115,
       });
       const variationTotalsCard = page

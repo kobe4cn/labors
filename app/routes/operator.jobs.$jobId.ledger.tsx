@@ -3,8 +3,9 @@
 // （按 memo 映射）、金额、资金方向（账户只显示种类不显示 id）；退款分录
 // 附网关退款状态（已退 / 待派发 / 差额 / 网关外登记），付工人的分录附
 // Payout 信息（批次序号、待转账 / 已转账 / 失败，还没进批次的显示
-// 「待打款」）；底部合计：收款合计、退款合计、付工人合计、平台服务费
-// 合计、支付手续费合计（#2995）。口径与排序在 app/operator/job-ledger.ts（纯函数），这里只查数、
+// 「待打款」）；底部合计：收款合计（发单方实付：Job 价格 + 平台服务费
+// + 支付手续费，#3003）、退款合计、付工人合计、平台服务费合计、支付
+// 手续费合计（#2995）。口径与排序在 app/operator/job-ledger.ts（纯函数），这里只查数、
 // 算一次、渲染，Web 进程不存跨请求状态。
 // 财务门禁（ADR 0006）：布局 loader 只挡非 Operator，这里 loader 自己
 // requireOperator(request, "finance")（两个 loader 并行执行，见
@@ -182,7 +183,8 @@ function StatusCell({ row, lang }: { row: LedgerRowData; lang: Lang }) {
   if (row.refund !== null) {
     const refund = row.refund;
     // 部分退款：已退与待派发的金额一起给；差额是终态，给已退与差额；
-    // 退款失败里已退了的部分（拆分路径一成一败）给已退与失败金额（#2999），
+    // 退款失败里已退了的部分给已退与失败金额（#2999），还有待派发余额
+    // 时（拆分路径一成一败一未派）三段一起给，余额不丢（#3003 连带）；
     // 纯失败行走下面的状态键。
     let text: string;
     if (refund.state === "awaitingDispatch" && refund.refundedCents > 0) {
@@ -196,10 +198,21 @@ function StatusCell({ row, lang }: { row: LedgerRowData; lang: Lang }) {
         notAutoRefunded: formatNzd(refund.notAutoRefundedCents, lang),
       });
     } else if (refund.state === "failed" && refund.refundedCents > 0) {
-      text = fillTemplate(t(lang, "operator.jobLedger.refund.partialFailed"), {
-        refunded: formatNzd(refund.refundedCents, lang),
-        failed: formatNzd(refund.failedCents, lang),
-      });
+      if (refund.processingCents > 0) {
+        text = fillTemplate(
+          t(lang, "operator.jobLedger.refund.partialFailedWithProcessing"),
+          {
+            refunded: formatNzd(refund.refundedCents, lang),
+            failed: formatNzd(refund.failedCents, lang),
+            processing: formatNzd(refund.processingCents, lang),
+          },
+        );
+      } else {
+        text = fillTemplate(t(lang, "operator.jobLedger.refund.partialFailed"), {
+          refunded: formatNzd(refund.refundedCents, lang),
+          failed: formatNzd(refund.failedCents, lang),
+        });
+      }
     } else {
       text = t(lang, REFUND_STATE_KEY[refund.state]);
     }
