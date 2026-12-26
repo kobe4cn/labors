@@ -1229,6 +1229,20 @@ export function repositoryContract(
       expect((await repo.getCategory(id))?.paymentFeeMode).toBe("off");
       expect(await repo.getCategory(id)).not.toHaveProperty("paymentFeeRate");
 
+      // 存 off 但传了费率：费率也要被去掉（非 custom 不带费率键；PG 把两列
+      // 写成 0，fake 在 copyCategory 里丢弃键）。上一步的 off 没带费率，
+      // 测不出「非 custom 也保留传入的费率键」这种改坏，这里显式传入。
+      const savedOffWithRate = await repo.saveCategory({
+        ...base,
+        paymentFeeMode: "off",
+        paymentFeeRate: { bps: 120, fixed: 40 },
+      });
+      expect(savedOffWithRate.paymentFeeMode).toBe("off");
+      expect(savedOffWithRate).not.toHaveProperty("paymentFeeRate");
+      const readOffWithRate = await repo.getCategory(id);
+      expect(readOffWithRate?.paymentFeeMode).toBe("off");
+      expect(readOffWithRate).not.toHaveProperty("paymentFeeRate");
+
       // 存 custom 但不带费率（类型上允许的退化输入）：两种后端都按
       // { bps: 0, fixed: 0 } 读回，PG 的 categoryFromRow 在 custom 下
       // 总是放费率键，fake 归一成同一形状。
@@ -1254,6 +1268,15 @@ export function repositoryContract(
       expect(
         (await repo.listCategories()).find((c) => c.id === id),
       ).not.toHaveProperty("paymentFeeMode");
+
+      // 不带模式但传了费率（跟随全局）：读回两个键都没有，费率不保留。
+      await repo.saveCategory({
+        ...base,
+        paymentFeeRate: { bps: 120, fixed: 40 },
+      });
+      const readGlobalWithRate = await repo.getCategory(id);
+      expect(readGlobalWithRate).not.toHaveProperty("paymentFeeMode");
+      expect(readGlobalWithRate).not.toHaveProperty("paymentFeeRate");
     });
 
     it("saveJob 带不存在的 categoryId 抛 CategoryNotFoundError，且不落库", async () => {
