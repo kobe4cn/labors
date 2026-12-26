@@ -19,6 +19,7 @@ import {
   type Page,
 } from "@playwright/test";
 
+import { assertCents } from "../app/core/money";
 import type { Payout } from "../app/core/ports";
 import { advanceRefunds, marketplace, repo } from "./support/db";
 import {
@@ -517,6 +518,103 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       expect(response?.status()).toBe(403);
 
       await context.close();
+    },
+  );
+
+  // #2999（票面 Browser check）：原路径网关退款 failed 的取消单，退款行
+  // 状态列显示「退款失败」/ "Refund failed"，不再是「待派发」；succeeded
+  // 的仍是「已退」。网关 failed 事件只有真实 Stripe webhook 才会来，写法照
+  // main-flow 的 #2371：给 Refund Secured Amount 分录直接落一笔网关退款，
+  // 再落一条事件。只断言这一行（另两条退款分录没有网关记录，可能被别的
+  // 文件的 advanceRefunds() 推进，不碰）。
+  test(
+    "财务：原路径网关退款 failed 的退款行显示「退款失败」/ Refund failed，succeeded 的仍是「已退」（#2999）",
+    async () => {
+      const page = financePage;
+      await page.setViewportSize(DESKTOP);
+
+      const seedRefund = async (
+        title: string,
+        status: "failed" | "succeeded",
+      ): Promise<string> => {
+        const job = await publishE2eJob("requester-1", title);
+        await cancelE2eJob("requester-1", job.id);
+        const entry = (await repo.listLedgerEntries()).find(
+          (e) => e.jobId === job.id && e.memo === "Refund Secured Amount",
+        );
+        if (entry === undefined) {
+          throw new Error(`夹具缺少退款分录：${job.id}`);
+        }
+        const refundId = `re_e2e2999_${status}_${Date.now()}`;
+        const at = new Date();
+        await repo.recordGatewayRefund({
+          ledgerEntryId: entry.id,
+          jobId: job.id,
+          paymentIntentId: "pi_e2e2999",
+          amount: assertCents(entry.amount),
+          reference: refundId,
+          createdAt: at,
+        });
+        await repo.recordGatewayRefundEvent({
+          refundId,
+          paymentIntentId: "pi_e2e2999",
+          amount: assertCents(entry.amount),
+          origin: "platform",
+          status,
+          at,
+        });
+        return job.id;
+      };
+      const failedJobId = await seedRefund(
+        "E2E ledger failed refund job",
+        "failed",
+      );
+      const succeededJobId = await seedRefund(
+        "E2E ledger succeeded refund job",
+        "succeeded",
+      );
+
+      // 状态列是第 5 格；行按资金方向（托管 → 发单方）找，先断言唯一。
+      const securedRefundRow = (direction: string) =>
+        page.getByRole("table").locator("tbody tr").filter({
+          hasText: direction,
+        });
+
+      // 中文：switchLang 等跳转加载完，再按标题等页面就绪。
+      await switchLang(page, "zh-CN", `/operator/jobs/${failedJobId}/ledger`);
+      await expect(
+        page.getByRole("heading", { name: "资金流水", exact: true }),
+      ).toBeVisible();
+      const zhFailedRow = securedRefundRow("托管 → 发单方");
+      await expect(zhFailedRow).toHaveCount(1);
+      await expect(zhFailedRow.locator("td").nth(4)).toHaveText("退款失败");
+      await expect(zhFailedRow.locator("td").nth(4)).not.toContainText(
+        "待派发",
+      );
+
+      // 切英文：同一单元格是 Refund failed。
+      await switchLang(page, "en", `/operator/jobs/${failedJobId}/ledger`);
+      await expect(
+        page.getByRole("heading", { name: "Funds ledger", exact: true }),
+      ).toBeVisible();
+      const enFailedRow = securedRefundRow("Secured (escrow) → Requester");
+      await expect(enFailedRow).toHaveCount(1);
+      await expect(enFailedRow.locator("td").nth(4)).toHaveText(
+        "Refund failed",
+      );
+
+      // succeeded 的退款：中文状态列仍是「已退」。
+      await switchLang(
+        page,
+        "zh-CN",
+        `/operator/jobs/${succeededJobId}/ledger`,
+      );
+      await expect(
+        page.getByRole("heading", { name: "资金流水", exact: true }),
+      ).toBeVisible();
+      const zhSucceededRow = securedRefundRow("托管 → 发单方");
+      await expect(zhSucceededRow).toHaveCount(1);
+      await expect(zhSucceededRow.locator("td").nth(4)).toHaveText("已退");
     },
   );
 

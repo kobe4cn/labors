@@ -204,6 +204,7 @@ describe("jobLedgerRows：Check-in 后取消（Refund + Call-out）", () => {
       refundedCents: 0,
       processingCents: 11400,
       notAutoRefundedCents: 0,
+      failedCents: 0,
     });
     expect(rows[2]!.payout).toEqual({
       state: "inBatch",
@@ -359,6 +360,7 @@ describe("jobLedgerRows：支付手续费（PAYMENT_FEE，#2995）", () => {
       refundedCents: 0,
       processingCents: 440,
       notAutoRefundedCents: 0,
+      failedCents: 0,
     });
     // 退款合计包含这一笔；支付手续费合计仍按进账算（440），收款合计不变。
     expect(totals.refundedCents).toBe(440);
@@ -402,6 +404,7 @@ describe("jobLedgerRows：网关退款状态", () => {
       refundedCents: 12000,
       processingCents: 0,
       notAutoRefundedCents: 0,
+      failedCents: 0,
     });
   });
 
@@ -431,6 +434,7 @@ describe("jobLedgerRows：网关退款状态", () => {
       refundedCents: 5000,
       processingCents: 7000,
       notAutoRefundedCents: 0,
+      failedCents: 0,
     });
   });
 
@@ -469,6 +473,7 @@ describe("jobLedgerRows：网关退款状态", () => {
       refundedCents: 8000,
       processingCents: 0,
       notAutoRefundedCents: 4000,
+      failedCents: 0,
     });
   });
 
@@ -501,6 +506,7 @@ describe("jobLedgerRows：网关退款状态", () => {
     expect(rows[0]!.refund).toEqual({
       state: "shortfall",
       ...refundLineDisplay(12000, refund, shortfall, undefined),
+      failedCents: 0,
     });
     expect(rows[0]!.refund).toMatchObject({
       refundedCents: 7000,
@@ -540,6 +546,263 @@ describe("jobLedgerRows：网关退款状态", () => {
       refundedCents: 12000,
       processingCents: 0,
       notAutoRefundedCents: 0,
+      failedCents: 0,
+    });
+  });
+
+  // 运营侧口径（#2999）：failed / canceled 的网关退款（未作废）单独成
+  // 「退款失败」态，不沿用发单方的「处理中」，金额不计入已退 / 待派发。
+  it("原路径网关退款 failed：退款失败，金额不计入已退 / 待派发", () => {
+    const { rows } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      {
+        refunds: [
+          {
+            ledgerEntryId: "r-entry",
+            jobId: JOB,
+            paymentIntentId: "pi_1",
+            amount: 12000,
+            reference: "re_f1",
+            gatewayStatus: "failed",
+          },
+        ],
+        shortfalls: [],
+        parts: [],
+      },
+      [],
+      new Set(),
+    );
+
+    expect(rows[0]!.refund).toEqual({
+      state: "failed",
+      refundedCents: 0,
+      processingCents: 0,
+      notAutoRefundedCents: 0,
+      failedCents: 12000,
+    });
+  });
+
+  it("原路径网关退款 canceled：同样退款失败", () => {
+    const { rows } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      {
+        refunds: [
+          {
+            ledgerEntryId: "r-entry",
+            jobId: JOB,
+            paymentIntentId: "pi_1",
+            amount: 12000,
+            reference: "re_f2",
+            gatewayStatus: "canceled",
+          },
+        ],
+        shortfalls: [],
+        parts: [],
+      },
+      [],
+      new Set(),
+    );
+
+    expect(rows[0]!.refund).toEqual({
+      state: "failed",
+      refundedCents: 0,
+      processingCents: 0,
+      notAutoRefundedCents: 0,
+      failedCents: 12000,
+    });
+  });
+
+  it("Refund Payment Fee 的网关退款 failed：同样退款失败", () => {
+    const payFeeRefund = entry({
+      id: "pf-entry",
+      from: "PAYMENT_FEE",
+      to: "REQUESTER:r-1",
+      amount: 440,
+      memo: "Refund Payment Fee",
+    });
+    const { rows } = jobLedgerRows(
+      JOB,
+      [payFeeRefund],
+      {
+        refunds: [
+          {
+            ledgerEntryId: "pf-entry",
+            jobId: JOB,
+            paymentIntentId: "pi_1",
+            amount: 440,
+            reference: "re_pf",
+            gatewayStatus: "failed",
+          },
+        ],
+        shortfalls: [],
+        parts: [],
+      },
+      [],
+      new Set(),
+    );
+
+    expect(rows[0]!.refund).toEqual({
+      state: "failed",
+      refundedCents: 0,
+      processingCents: 0,
+      notAutoRefundedCents: 0,
+      failedCents: 440,
+    });
+  });
+
+  it("拆分路径 parts 全部 failed / canceled：退款失败，金额全部进退款失败格", () => {
+    const parts: GatewayRefundPartRecord[] = [
+      {
+        ledgerEntryId: "r-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_1",
+        amount: 7000,
+        reference: "re_f3",
+        createdAt: new Date("2027-01-02T00:00:00Z"),
+        gatewayStatus: "failed",
+      },
+      {
+        ledgerEntryId: "r-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_2",
+        amount: 5000,
+        reference: "re_f4",
+        createdAt: new Date("2027-01-02T01:00:00Z"),
+        gatewayStatus: "canceled",
+      },
+    ];
+    const { rows } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      { refunds: [], shortfalls: [], parts },
+      [],
+      new Set(),
+    );
+
+    expect(rows[0]!.refund).toEqual({
+      state: "failed",
+      refundedCents: 0,
+      processingCents: 0,
+      notAutoRefundedCents: 0,
+      failedCents: 12000,
+    });
+  });
+
+  it("拆分路径一成一败：已退与退款失败分开，状态是退款失败", () => {
+    const parts: GatewayRefundPartRecord[] = [
+      {
+        ledgerEntryId: "r-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_1",
+        amount: 7000,
+        reference: "re_s1",
+        createdAt: new Date("2027-01-02T00:00:00Z"),
+        gatewayStatus: "succeeded",
+      },
+      {
+        ledgerEntryId: "r-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_2",
+        amount: 5000,
+        reference: "re_s2",
+        createdAt: new Date("2027-01-02T01:00:00Z"),
+        gatewayStatus: "failed",
+      },
+    ];
+    const { rows } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      { refunds: [], shortfalls: [], parts },
+      [],
+      new Set(),
+    );
+
+    expect(rows[0]!.refund).toEqual({
+      state: "failed",
+      refundedCents: 7000,
+      processingCents: 0,
+      notAutoRefundedCents: 0,
+      failedCents: 5000,
+    });
+  });
+
+  it("拆分路径一成一 pending：pending 照旧计入已退口径，不显示退款失败", () => {
+    const parts: GatewayRefundPartRecord[] = [
+      {
+        ledgerEntryId: "r-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_1",
+        amount: 7000,
+        reference: "re_p1",
+        createdAt: new Date("2027-01-02T00:00:00Z"),
+        gatewayStatus: "succeeded",
+      },
+      {
+        ledgerEntryId: "r-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_2",
+        amount: 5000,
+        reference: "re_p2",
+        createdAt: new Date("2027-01-02T01:00:00Z"),
+        gatewayStatus: "pending",
+      },
+    ];
+    const { rows } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      { refunds: [], shortfalls: [], parts },
+      [],
+      new Set(),
+    );
+
+    expect(rows[0]!.refund).toEqual({
+      state: "refunded",
+      refundedCents: 12000,
+      processingCents: 0,
+      notAutoRefundedCents: 0,
+      failedCents: 0,
+    });
+  });
+
+  it("有差额记录且网关退款 failed：差额终态优先，不另计退款失败", () => {
+    const { rows } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      {
+        refunds: [
+          {
+            ledgerEntryId: "r-entry",
+            jobId: JOB,
+            paymentIntentId: "pi_1",
+            amount: 8000,
+            reference: "re_sf",
+            gatewayStatus: "failed",
+          },
+        ],
+        shortfalls: [
+          {
+            ledgerEntryId: "r-entry",
+            jobId: JOB,
+            paymentIntentId: "pi_1",
+            entryAmount: 12000,
+            refundedAmount: 8000,
+            shortfall: 4000,
+          },
+        ],
+        parts: [],
+      },
+      [],
+      new Set(),
+    );
+
+    expect(rows[0]!.refund).toEqual({
+      state: "shortfall",
+      refundedCents: 8000,
+      processingCents: 0,
+      notAutoRefundedCents: 4000,
+      failedCents: 0,
     });
   });
 
