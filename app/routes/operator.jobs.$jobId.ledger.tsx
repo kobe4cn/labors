@@ -167,6 +167,7 @@ const REFUND_STATE_KEY: Record<JobLedgerRefundStatus["state"], MessageKey> = {
   awaitingDispatch: "operator.jobLedger.refund.awaitingDispatch",
   shortfall: "operator.jobLedger.refund.shortfall",
   external: "operator.jobLedger.refund.external",
+  failed: "operator.jobLedger.refund.failed",
 };
 
 /** 批次行状态复用打款页的文案（待转账 / 已转账 / 失败）。 */
@@ -180,7 +181,9 @@ const LINE_STATUS_KEY: Record<"pending" | "paid" | "failed", MessageKey> = {
 function StatusCell({ row, lang }: { row: LedgerRowData; lang: Lang }) {
   if (row.refund !== null) {
     const refund = row.refund;
-    // 部分退款：已退与待派发的金额一起给；差额是终态，给已退与差额。
+    // 部分退款：已退与待派发的金额一起给；差额是终态，给已退与差额；
+    // 退款失败里已退了的部分（拆分路径一成一败）给已退与失败金额（#2999），
+    // 纯失败行走下面的状态键。
     let text: string;
     if (refund.state === "awaitingDispatch" && refund.refundedCents > 0) {
       text = fillTemplate(t(lang, "operator.jobLedger.refund.partial"), {
@@ -191,6 +194,11 @@ function StatusCell({ row, lang }: { row: LedgerRowData; lang: Lang }) {
       text = fillTemplate(t(lang, "operator.jobLedger.refund.shortfallDetail"), {
         refunded: formatNzd(refund.refundedCents, lang),
         notAutoRefunded: formatNzd(refund.notAutoRefundedCents, lang),
+      });
+    } else if (refund.state === "failed" && refund.refundedCents > 0) {
+      text = fillTemplate(t(lang, "operator.jobLedger.refund.partialFailed"), {
+        refunded: formatNzd(refund.refundedCents, lang),
+        failed: formatNzd(refund.failedCents, lang),
       });
     } else {
       text = t(lang, REFUND_STATE_KEY[refund.state]);

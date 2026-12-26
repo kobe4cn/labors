@@ -50,6 +50,8 @@ const zhCN: Record<keyof typeof enOperatorJobLedger, string> = {
   "operator.jobLedger.refund.awaitingDispatch": "待派发",
   "operator.jobLedger.refund.shortfall": "差额",
   "operator.jobLedger.refund.external": "网关外登记",
+  "operator.jobLedger.refund.failed": "退款失败",
+  "operator.jobLedger.refund.partialFailed": "已退 {refunded} · 退款失败 {failed}",
   "operator.jobLedger.refund.partial": "已退 {refunded} · 待派发 {processing}",
   "operator.jobLedger.refund.shortfallDetail":
     "已退 {refunded} · 差额 {notAutoRefunded}",
