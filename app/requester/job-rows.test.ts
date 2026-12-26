@@ -409,6 +409,105 @@ describe("requesterJobRows", () => {
     });
   });
 
+  describe("支付手续费（#2994）", () => {
+    // 三个来源的金额故意写成不同的值，断言分得清每一格取自哪里
+    //（去掉改动时变红）。
+    const paymentWithFee = (jobId: string): JobPayment => ({
+      jobId,
+      price: 12000,
+      fee: 600,
+      paymentFee: 370,
+      status: "pending",
+      createdAt: new Date("2027-01-02T00:00:00Z"),
+    });
+    const paymentFeeEntry = (
+      id: string,
+      jobId: string,
+      amount: number,
+      memo = "Payment Fee",
+      at = "2027-01-03T00:00:00Z",
+    ): LedgerEntry => ({
+      id,
+      at: new Date(at),
+      from: "REQUESTER:requester-1",
+      to: "PAYMENT_FEE",
+      amount,
+      jobId,
+      memo,
+    });
+
+    it("待付款的单还没记账：支付手续费取付款记录的 paymentFee", () => {
+      const rows = requesterJobRows(
+        "requester-1",
+        [job({ id: "job-1", status: "pendingPayment", price: 12000 })],
+        [],
+        [],
+        new Map([["job-1", paymentWithFee("job-1")]]),
+      );
+
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.paymentFeeCents).toBe(370);
+    });
+
+    it("已入账的单：支付手续费取账本第一条 Payment Fee 分录，不是付款记录", () => {
+      const rows = requesterJobRows(
+        "requester-1",
+        [job({ id: "job-1", status: "open", price: 12000 })],
+        [],
+        [paymentFeeEntry("pf-1", "job-1", 340)],
+        new Map([["job-1", paymentWithFee("job-1")]]),
+      );
+
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.paymentFeeCents).toBe(340);
+    });
+
+    it("改价 Top-up 到账的同名 Payment Fee 分录不计入：只取首条，不求和", () => {
+      const rows = requesterJobRows(
+        "requester-1",
+        [job({ id: "job-1", status: "open", price: 13000 })],
+        [],
+        [
+          paymentFeeEntry("pf-1", "job-1", 340),
+          // 降价 Top-up 到账时又写一笔同名分录（#2964）。
+          paymentFeeEntry("pf-2", "job-1", 10, "Payment Fee", "2027-01-04T00:00:00Z"),
+        ],
+      );
+
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.paymentFeeCents).toBe(340);
+    });
+
+    it("Variation Payment Fee（追加补付，memo 不同）不计入；两条都不是首条时取首条", () => {
+      const rows = requesterJobRows(
+        "requester-1",
+        [job({ id: "job-1", status: "grabbed", price: 14500 })],
+        [],
+        [
+          paymentFeeEntry("pf-1", "job-1", 340),
+          // 追加补付的支付手续费 memo 是 "Variation Payment Fee"
+          //（#2965），精确比对排除；它比首条晚。
+          paymentFeeEntry("pf-2", "job-1", 71, "Variation Payment Fee"),
+        ],
+      );
+
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.paymentFeeCents).toBe(340);
+    });
+
+    it("别的 Job 的 Payment Fee 分录不计入；没有分录时为 0（旧快照为 0 不记账）", () => {
+      const rows = requesterJobRows(
+        "requester-1",
+        [job({ id: "job-1", status: "open", price: 12000 })],
+        [],
+        [paymentFeeEntry("pf-9", "job-9", 340)],
+      );
+
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.paymentFeeCents).toBe(0);
+    });
+  });
+
   it("按发布时间倒序，最新的在最前面", () => {
     const rows = requesterJobRows(
       "requester-1",

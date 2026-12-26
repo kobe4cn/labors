@@ -3808,7 +3808,7 @@ test.describe.serial("主链路", () => {
     );
   });
 
-  test("详情页：Job price、Service Fee、Total due 三行分开", async () => {
+  test("详情页：Job price、Service Fee、Payment Fee、Total due 分行", async () => {
     const page = requesterPage!;
     await page.goto(`/requester/jobs/${jobId}`);
     await expect(
@@ -3823,9 +3823,16 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByText("Service Fee", { exact: true }).first().locator(".."),
     ).toContainText("NZ$6.00");
-    // 价格明细行没有 role：从「Total due」文案向上找一行，断言同行金额。
+    // 支付手续费（#2994）：夹具发布即扣款（withInstantPayment），已入账
+    // 的取账本首条 Payment Fee——120+6 的 2.7% 取 3.40 加固定 0.30 得
+    // 3.70；价格明细行没有 role：从行文案向上找一行，断言同行金额。
+    await expect(page.getByText("Payment Fee").locator("..")).toContainText(
+      "NZ$3.70",
+    );
+    // 价格明细行没有 role：从「Total due」文案向上找一行，断言同行金额
+    // （#2994 起合计按三项算：120 + 6 + 3.70 = 129.70）。
     await expect(page.getByText("Total due").locator("..")).toContainText(
-      "NZ$126.00",
+      "NZ$129.70",
     );
   });
 
@@ -3867,8 +3874,11 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByText("Service Fee", { exact: true }).first().locator(".."),
     ).toContainText("NZ$5.50");
+    // 支付手续费不变（#2994）：价格区一律按首次付款的 Payment Fee
+    //（NZ$3.70）算，降价的差额退款不是 to PAYMENT_FEE 的「Payment Fee」
+    // 分录。合计 110 + 5.50 + 3.70 = 119.20。
     await expect(page.getByText("Total due").locator("..")).toContainText(
-      "NZ$115.50",
+      "NZ$119.20",
     );
 
     // 取消：先出二次确认框（正文写明退款两行金额），确认后徽章变
@@ -4250,8 +4260,11 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByText("Service Fee", { exact: true }).first().locator(".."),
     ).toContainText("NZ$7.50");
+    // 支付手续费（#2994）：夹具 Top-up 是 repo 直写（paymentFee 0），
+    // 到账不写 PAYMENT_FEE 分录；价格区仍取首次付款的 NZ$3.70。合计
+    // 150 + 7.50 + 3.70 = 161.20。
     await expect(page.getByText("Total due").locator("..")).toContainText(
-      "NZ$157.50",
+      "NZ$161.20",
     );
 
     // 第二笔 pending Top-up 的 failed / canceled（带 topUpId）：都 200，
@@ -12578,6 +12591,18 @@ test.describe.serial("主链路", () => {
       requester.getByText("Need to replace the tap washer."),
     ).toBeVisible();
     await expect(shown("NZ$2.50")).toBeVisible();
+    // 待批准卡的支付手续费与合计（#2994，ADR 0033 §6）：基数是追加金额 +
+    // 追加 Service Fee，比例与固定额都收——(5000 + 250) × 2.7% 取 142，
+    // 加 30 得 NZ$1.72；合计 50 + 2.50 + 1.72 = NZ$54.22，等于批准后补付
+    // PaymentIntent 的金额（第 5 步批准后账本 Variation Payment Fee 也是 172）。
+    // 价格明细行没有 role：从行文案向上找一行，断言同行金额。
+    const pendingCard = requester.locator("#variation");
+    await expect(
+      pendingCard.getByText("Payment Fee", { exact: true }).locator(".."),
+    ).toContainText("NZ$1.72");
+    await expect(
+      pendingCard.getByText("Total due", { exact: true }).locator(".."),
+    ).toContainText("NZ$54.22");
     await expect(
       requester.getByRole("button", { name: "Approve" }),
     ).toHaveCount(0);
@@ -12722,6 +12747,26 @@ test.describe.serial("主链路", () => {
     await expect(requester.getByText("Machine translated")).toHaveCount(0);
     await requester.getByText("Original", { exact: true }).click();
     await expect(requester.getByText("需要把沙发搬上三楼。")).toBeVisible();
+    // 价格区的支付手续费只取首次付款（#2994）：第 5 步批准后账本多了一条
+    // Variation Payment Fee（172），价格区仍是 NZ$3.70、合计 NZ$129.70。
+    await expect(
+      requester.getByText("Payment Fee", { exact: true }).first().locator(".."),
+    ).toContainText("NZ$3.70");
+    await expect(
+      requester.getByText("Total due", { exact: true }).first().locator(".."),
+    ).toContainText("NZ$129.70");
+    // 第二张待批准卡（NZ$0.30）：追加 Service Fee NZ$0.02，支付手续费
+    // (30 + 2) × 2.7% 取 1、加 30 得 NZ$0.31，合计 NZ$0.63。
+    const sofaCard = requester.locator("#variation");
+    await expect(
+      sofaCard.getByText("Additional Service Fee", { exact: true }).locator(".."),
+    ).toContainText("NZ$0.02");
+    await expect(
+      sofaCard.getByText("Payment Fee", { exact: true }).locator(".."),
+    ).toContainText("NZ$0.31");
+    await expect(
+      sofaCard.getByText("Total due", { exact: true }).locator(".."),
+    ).toContainText("NZ$0.63");
   });
 
   // Variation 批准 / 拒绝后通知 Worker，Assignment 详情显示「已批准」
