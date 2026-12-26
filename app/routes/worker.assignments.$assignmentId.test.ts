@@ -6140,6 +6140,11 @@ function renderPage(
     /** #2685 聊天入口文案：No-show / Job 取消后是「查看聊天记录」；
      * 缺省 false（「聊天」，旧用例不变）。 */
     chatHistoryOnly?: boolean;
+    /** #3027 被发单方取消：徽章换「发单方已取消」的开关与徽章下
+     *  Call-out 行的金额（loader formatNzd 好的串）；缺省 false / null
+     *  （旧用例徽章照旧 Withdrawn、不渲染 Call-out 行）。 */
+    cancelledByRequester?: boolean;
+    cancelledCallOutFee?: string | null;
     /** #1569 返修区块：这个 Assignment 的 Warranty Claim 列表（loader
      *  的形状）；缺省 []，旧用例不渲染返修区块。 */
     warrantyClaims?: WarrantyClaimView[];
@@ -6229,6 +6234,10 @@ function renderPage(
             assignmentId: hydration.assignmentId ?? "a-1",
             // #2685 聊天入口文案开关（缺省 false：旧用例仍是「聊天」）。
             chatHistoryOnly: hydration.chatHistoryOnly ?? false,
+            // #3027 被发单方取消（缺省 false / null：旧用例徽章照旧
+            // Withdrawn、不渲染 Call-out 行）。
+            cancelledByRequester: hydration.cancelledByRequester ?? false,
+            cancelledCallOutFee: hydration.cancelledCallOutFee ?? null,
             // #1569 返修区块（已验收才查 Claim；缺省空列表，不渲染区块）。
             warrantyClaims: hydration.warrantyClaims ?? [],
             // #1619 签到开放判定（缺省已开放，旧用例按钮可用、无提示）。
@@ -11949,6 +11958,247 @@ describe("/worker/assignments/:assignmentId 页面：No-show 误判撤销状态�
         timeline.map((item) => item.label),
       );
       expect(nodes.some((node) => node.label === "Appeal upheld")).toBe(false);
+    },
+  );
+});
+
+// #3027 被发单方取消：徽章从「Withdrawn」换成「发单方已取消」，有
+// Call-out 时徽章下另起一行金额。loader 与页面两侧覆盖三种情况（签到后
+// 取消 / 只 Grab 未签到取消 / 工人自己的 Abandonment 与 No-show 不变）；
+// 金额口径与收入页同源——按账本实付（memo "Call-out Fee" 的本人
+// PAYABLE 分录之和）求和，不按费率重算（取消后 Assignment 已 withdrawn、
+// postGrabCancelSplit 的 status 守卫挡住重算路径）。
+describe("/worker/assignments/:assignmentId loader：被发单方取消（#3027）", () => {
+  beforeEach(() => {
+    // loader 的 canCheckIn 等判定用 new Date()、Core 用 FakeClock：两边
+    // 钉在同一起点（写法同免责退出的 describe）。
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(workerRouteState.clock!.now());
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** 本人这一单实拿的 Call-out Fee（账本实付求和，收入页口径 #2811）。 */
+  async function paidCallOutFee(jobId: string): Promise<number> {
+    const entries = await workerRouteState.repo!.listLedgerEntries();
+    return entries
+      .filter(
+        (entry) =>
+          entry.to === "PAYABLE:worker-1" &&
+          entry.jobId === jobId &&
+          entry.memo === "Call-out Fee",
+      )
+      .reduce((total, entry) => total + entry.amount, 0);
+  }
+
+  it("签到（带定位、窗口内）后被发单方取消：cancelledByRequester 为 true，金额是账本实付的 NZ$40.00", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedSecuredCheckedInAssignment(marketplace, {
+      checkInInWindowWithLocation: true,
+    });
+    await marketplace.cancelJob("requester-1", checkedIn.jobId);
+
+    // 造数核对：取消确实按 Call-out 结算了（快照 callOutFee 4000 分、
+    // 托管净额 12000 分，取小）——页面展示的金额必须就是这笔实付，
+    // 不是取消后再算出来的另一个数。
+    expect(await paidCallOutFee(checkedIn.jobId)).toBe(4000);
+    expect(
+      (await workerRouteState.repo!.getAssignment(checkedIn.id))!.status,
+    ).toBe("withdrawn");
+
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const result = (await loader(
+      assignmentLoaderArgs(checkedIn.id, { Cookie: cookie }),
+    )) as {
+      cancelledByRequester: boolean;
+      cancelledCallOutFee: string | null;
+    };
+
+    expect(result.cancelledByRequester).toBe(true);
+    // 金额在服务端格式化（同 withdrawCallOutFee 的先例），en 为 NZ$40.00。
+    expect(result.cancelledCallOutFee).toBe("NZ$40.00");
+  });
+
+  it("只 Grab 未签到被发单方取消：cancelledByRequester 为 true，没有 Call-out 分录 → 金额为 null（只换徽章、不加行）", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { job, assignment } = await seedGrabbedAssignment();
+    await marketplace.cancelJob("requester-1", job.id);
+
+    // 造数核对：没签到就没有 Call-out 分录（#19 的整单退款只退
+    // Requester，Worker 不拿钱）。
+    expect(await paidCallOutFee(job.id)).toBe(0);
+
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as {
+      cancelledByRequester: boolean;
+      cancelledCallOutFee: string | null;
+    };
+
+    expect(result.cancelledByRequester).toBe(true);
+    expect(result.cancelledCallOutFee).toBeNull();
+  });
+
+  it("工人自己放弃（Abandonment）：cancelledByRequester 为 false（徽章与显示照旧）", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    // FakeClock 早于开工时间：开工前放弃，Job 回 open（#629），
+    // abandonedAt 有值——两种条件都把它挡在「发单方已取消」之外。
+    await marketplace.abandon("worker-1", assignment.id);
+
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as {
+      cancelledByRequester: boolean;
+      cancelledCallOutFee: string | null;
+    };
+
+    expect(result.cancelledByRequester).toBe(false);
+    expect(result.cancelledCallOutFee).toBeNull();
+  });
+
+  it("No-show 后发单方整单取消（ADR 0022）：cancelledByRequester 为 false（No-show 的显示不变）", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const assignment = await seedNoShow();
+    // 真实流程（#2602）：withdrawn + noShowAt 的行整单取消，Assignment
+    // 原样保留 noShowAt、Job 转 cancelled——这时不能改叫「发单方已取消」。
+    await marketplace.cancelJob("requester-1", assignment.jobId);
+    expect(
+      (await workerRouteState.repo!.getJob(assignment.jobId))!.status,
+    ).toBe("cancelled");
+
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as {
+      status: string;
+      cancelledByRequester: boolean;
+      cancelledCallOutFee: string | null;
+    };
+
+    expect(result.status).toBe("withdrawn");
+    expect(result.cancelledByRequester).toBe(false);
+    expect(result.cancelledCallOutFee).toBeNull();
+  });
+
+  it("免责退出（withdrawAfterRejectedVariation）后 Job 也是 cancelled：cancelledByRequester 为 false（withdrawnAt 守卫，金额也不显示）", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // 带定位、窗口内签到：免责退出会付 Call-out（#403）、Job 也转
+    // cancelled——没有 withdrawnAt 守卫的话，这个用例会被误标成
+    // 「发单方已取消」并显示金额，正好锁住守卫。
+    const checkedIn = await seedSecuredCheckedInAssignment(marketplace, {
+      checkInInWindowWithLocation: true,
+    });
+    await marketplace.proposeVariation("worker-1", checkedIn.id, {
+      amount: 5000,
+      note: { text: "Tap replacement", lang: "en" },
+    });
+    await marketplace.rejectVariation("requester-1", checkedIn.id);
+    await marketplace.withdrawAfterRejectedVariation("worker-1", checkedIn.id);
+
+    // 造数核对：免责退出同样付了 Call-out、Job 同样是 cancelled——
+    // 下面的 false 只能来自 withdrawnAt 守卫，不是数据缺条件。
+    expect(await paidCallOutFee(checkedIn.jobId)).toBe(4000);
+    expect(
+      (await workerRouteState.repo!.getJob(checkedIn.jobId))!.status,
+    ).toBe("cancelled");
+
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const result = (await loader(
+      assignmentLoaderArgs(checkedIn.id, { Cookie: cookie }),
+    )) as {
+      status: string;
+      cancelledByRequester: boolean;
+      cancelledCallOutFee: string | null;
+    };
+
+    expect(result.status).toBe("withdrawn");
+    expect(result.cancelledByRequester).toBe(false);
+    expect(result.cancelledCallOutFee).toBeNull();
+  });
+});
+
+describe("/worker/assignments/:assignmentId 页面：被发单方取消（#3027）", () => {
+  it.each([
+    {
+      lang: "en" as const,
+      badge: "Cancelled by requester",
+      callOut: "Call-out Fee NZ$40.00 credited to your earnings",
+    },
+    {
+      lang: "zh-CN" as const,
+      badge: "发单方已取消",
+      callOut: "Call-out Fee：NZ$40.00 已计入收入",
+    },
+  ])(
+    "签到后被发单方取消（$lang）：徽章换「发单方已取消」、徽章下另起一行 Call-out 金额，外观仍是 withdrawn 的灰叉",
+    async ({ lang, badge, callOut }) => {
+      const { Page } = await loadAssignment();
+      const html = renderPage(Page, {
+        status: "withdrawn",
+        lang,
+        cancelledByRequester: true,
+        cancelledCallOutFee: "NZ$40.00",
+      });
+
+      expect(h1BadgeTexts(html)).toEqual([badge]);
+      // Call-out 行按元素断言（不在整段 HTML 里搜字），恰有一行。
+      expect(paragraphTagsByText(html, callOut)).toHaveLength(1);
+      // 「另起一行」的位置：这一行在状态徽章所在的 h1 之后。
+      const h1 = /<h1\b[\s\S]*?<\/h1>/.exec(html)?.[0] ?? "";
+      expect(html.indexOf(callOut)).toBeGreaterThan(html.indexOf(h1));
+      // 外观不变：只换文案，图标仍是 withdrawn 的 XCircle 灰叉
+      //（区分方式同 #2769）。
+      const badges = h1Badges(html);
+      expect(badges).toHaveLength(1);
+      expect(badges[0]!).toContain('d="m15 9-6 6M9 9l6 6"');
+      expect(badges[0]!).not.toContain('d="m9 12 2 2 4-4"');
+    },
+  );
+
+  it("只 Grab 未签到被取消（金额 null）：徽章换文案，不渲染 Call-out 行", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "withdrawn",
+      lang: "en",
+      cancelledByRequester: true,
+      cancelledCallOutFee: null,
+    });
+
+    expect(h1BadgeTexts(html)).toEqual(["Cancelled by requester"]);
+    expect(
+      paragraphTagsByText(
+        html,
+        "Call-out Fee NZ$40.00 credited to your earnings",
+      ),
+    ).toHaveLength(0);
+    expect(html).not.toContain("credited to your earnings");
+  });
+
+  it.each([
+    { lang: "en" as const, badge: "Withdrawn" },
+    { lang: "zh-CN" as const, badge: "已退出" },
+  ])(
+    "非发单方取消（$lang）：cancelledByRequester 为 false 时徽章照旧（Abandonment / No-show 的显示不变）",
+    async ({ lang, badge }) => {
+      const { Page } = await loadAssignment();
+      const html = renderPage(Page, {
+        status: "withdrawn",
+        lang,
+      });
+
+      expect(h1BadgeTexts(html)).toEqual([badge]);
+      expect(html).not.toContain("credited to your earnings");
+      expect(html).not.toContain("已计入收入");
     },
   );
 });
