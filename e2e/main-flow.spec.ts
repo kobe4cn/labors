@@ -10630,6 +10630,36 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(1);
   });
 
+  // #2949：zh-CN 下 Credential 保留英文（app/i18n/terms.ts），不再译成
+  //「资质」。operator-2 沿用上一步的会话（单跑时落在 /login 才补登录），点
+  // 侧栏「Credential 审核」进审核队列，<h1> 与页标题都是新文案、页面上没
+  // 有「资质」；断言完切回英文，不把语言偏好漏给后面的步骤。
+  test("Credential 审核页 zh-CN：导航进入后标题是「Credential 审核」，没有「资质」（#2949）", async () => {
+    const page = operatorPage!;
+    await page.goto("/operator/categories");
+    if (page.url().includes("/login")) {
+      await login(page, "+64210000005", "/operator/categories");
+    }
+    await switchLang(page, "zh-CN", "/operator/categories");
+    const nav = page.getByRole("navigation", { name: "运营主导航" });
+    await expect(nav.getByRole("link", { name: "Credential 审核" })).toHaveCount(1);
+    await expect(nav).not.toContainText("资质");
+    await nav.getByRole("link", { name: "Credential 审核" }).click();
+    await expect(page).toHaveURL(/\/operator\/credentials$/);
+    await expect(
+      page.getByRole("heading", { level: 1, name: "Credential 审核" }),
+    ).toBeVisible();
+    await expect(page).toHaveTitle("Credential 审核 · Worko");
+    await expect(
+      page.getByRole("link", { name: "Credential 类型" }),
+    ).toHaveAttribute("href", "/operator/credential-types");
+    await expect(page.locator("body")).not.toContainText("资质");
+    await switchLang(page, "en", "/operator/categories");
+    await expect(
+      page.getByRole("navigation", { name: "Operator main navigation" }),
+    ).toHaveCount(1);
+  });
+
   // #1316：Operator 不是 Requester，Organization 管理员的付款方式页同样 403
   //（页面与 .data）。operator-2 的会话沿用上一步（整场只登录一次）；单跑
   //（-g 过滤）时上一步的登录被跳过，落在 /login 才补登录。
@@ -26981,6 +27011,16 @@ test.describe.serial("主链路", () => {
       expect(credBox).not.toBeNull();
       expect(entryBox).not.toBeNull();
       expect(entryBox!.y).toBeGreaterThanOrEqual(credBox!.y + credBox!.height);
+
+      // #2949：点「我的 Credential」进 /worker/credentials，页面标题 <h1>
+      // 是「我的 Credential」（顶栏与页头各一个），页面上没有旧译「资质」。
+      await credentials.click();
+      await expect(page).toHaveURL(/\/worker\/credentials$/);
+      await expect(
+        page.getByRole("heading", { level: 1, name: "我的 Credential" }).first(),
+      ).toBeVisible();
+      await expect(page).toHaveTitle("我的 Credential · Worko");
+      await expect(page.locator("body")).not.toContainText("资质");
     } finally {
       await context.close();
     }
