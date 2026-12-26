@@ -3,8 +3,9 @@
 // 语言）和返修单（Worker、返修费、状态、指派时间；没有返修单时整块不渲染）。
 // 页头「返回返修申请队列」跟随来源（#2983）：从全部视图进来（?from=all，
 // 只认恰好一个）回到 ?view=all，其余回默认队列；href 只从常量拼，from
-// 原值不进 href（防开放跳转）。做完另派 / 取消另派后的来源保留不在
-// 本票范围（#2985）。
+// 原值不进 href（防开放跳转）。另派 / 取消另派后的来源同样保留（#2985）：
+// 成功后的 PRG 重定向在 from 是 all 时带上常量 ?from=all，取消提交显式
+// 给带 ?from=all 的地址（显式 "." 不带 query），原值一律不回显。
 // Claim 有质保期 Dispute 时（#2026），Claim 卡片出「查看 Dispute」链接，
 // 指向只读证据页 /operator/disputes/warranty/:claimId（#2025）；只下发
 // 有没有，Dispute 的说明、照片仍归证据页。
@@ -110,14 +111,23 @@ function fromViewOf(request: Request): WarrantyClaimView {
   return values.length === 1 ? parseClaimView(values[0]) : "queue";
 }
 
+/** 动作后回本页的地址（#2985）：from 是 all 时带上常量 ?from=all，另派 /
+ *  取消另派后的重定向与取消提交才保得住「全部」来源；地址只从常量拼，
+ *  from 原值不回显（防开放跳转）。 */
+export function claimDetailHref(claimId: string, fromAll: boolean): string {
+  const path = `/operator/warranty-claims/${encodeURIComponent(claimId)}`;
+  return fromAll ? `${path}?from=all` : path;
+}
+
 export async function loader({ request, params }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
   // 不传 permission：普通运营和财务都能看（ADR 0006）。
   const viewer = await requireOperator(request);
   const lang = await getLang(request);
-  // 返回链接跟随来源（#2983）：只从常量拼，不拼 from 原值。
-  const backHref =
-    fromViewOf(request) === "all" ? CLAIMS_QUEUE_ALL_HREF : CLAIMS_QUEUE_HREF;
+  // 返回链接跟随来源（#2983）：只从常量拼，不拼 from 原值；fromAll 另给
+  // 取消提交拼目标用（#2985）。
+  const fromAll = fromViewOf(request) === "all";
+  const backHref = fromAll ? CLAIMS_QUEUE_ALL_HREF : CLAIMS_QUEUE_HREF;
   const detail = await loadWarrantyClaimDetail(
     getServerRepository(),
     getServerWarrantyClaims(),
@@ -159,6 +169,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   return {
     lang,
     backHref,
+    fromAll,
     claimId: claim.id,
     // Job 标题链到运营 Job 详情页（/operator/jobs/:jobId）。
     jobId: claim.jobId,
@@ -377,9 +388,10 @@ export async function action({ request, params }: Route.ActionArgs) {
       return failure(commandErrorOf(error));
     }
   }
-  // PRG：重定向回本页，loader 重跑后显示最新的 Claim 与返修单。
+  // PRG：重定向回本页，loader 重跑后显示最新的 Claim 与返修单；从全部
+  // 视图进来时带上 ?from=all（#2985），返回链接不落回「待处理」。
   return redirect(
-    `/operator/warranty-claims/${encodeURIComponent(params.claimId)}`,
+    claimDetailHref(params.claimId, fromViewOf(request) === "all"),
   );
 }
 
@@ -469,11 +481,15 @@ function AssignRepairForm({
 /** 返修单卡片底部的取消入口（财务专属）：改状态前过弹窗，写明工单、Worker 与返修费。 */
 function CancelRepairSection({
   lang,
+  claimId,
+  fromAll,
   title,
   repair,
   submitting,
 }: {
   lang: "en" | "zh-CN";
+  claimId: string;
+  fromAll: boolean;
   title: string;
   repair: RepairView;
   submitting: boolean;
@@ -500,11 +516,16 @@ function CancelRepairSection({
         confirmLabel={t(lang, "operator.warranty.cancel.button")}
         cancelLabel={t(lang, "common.ui.cancel")}
         onConfirm={() =>
-          // action 要显式给 "."（提交到本路由）：原因同 operator.payouts
-          //（不指定 action 时解析不出目标，POST 发不出去）。
+          // action 要显式给（提交到本路由）：原因同 operator.payouts
+          //（不指定 action 时解析不出目标，POST 发不出去）。显式的 "."
+          // 不带当前 query，从全部视图进来时改成带 ?from=all 的完整地址
+          //（#2985），action 的 PRG 重定向才保得住来源。
           submit(
             { intent: "cancel", repairId: repair.id },
-            { method: "post", action: "." },
+            {
+              method: "post",
+              action: fromAll ? claimDetailHref(claimId, true) : ".",
+            },
           )
         }
       >
@@ -533,6 +554,7 @@ export default function OperatorWarrantyClaimDetailPage() {
   const {
     lang,
     backHref,
+    fromAll,
     claimId,
     jobId,
     title,
@@ -703,6 +725,8 @@ export default function OperatorWarrantyClaimDetailPage() {
           {isFinance && canCancel && (
             <CancelRepairSection
               lang={lang}
+              claimId={claimId}
+              fromAll={fromAll}
               title={title}
               repair={repair}
               submitting={submitting}
