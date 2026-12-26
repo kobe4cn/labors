@@ -5,8 +5,8 @@
 // refund-registration-mobile 的 DEVICES + takeShot + overflowOf）。
 //
 // 造数据（support API，整场共用一个库，标题 / 组织名本场独一）：
-// requester-1 发布个人单并由 worker-1 Grab，再 repo.setRequesterMark
-// 收藏 worker-1——名单行有 jobId（链接与撤销按钮都在）；
+// requester-1 发布个人单并由本用例新建的 Worker Grab，再
+// repo.setRequesterMark 收藏他——名单行有 jobId（链接与撤销按钮都在）；
 // seedE2eOrganization 让 requester-1 当 admin Member，以其名义发布一张
 // open 的组织单。登录照 refund-registration-scenario：requester-1 整场
 // 只登录一次，桌面与两台手机共用 storageState。
@@ -95,11 +95,17 @@ test("Favorites 名单与 Organization 工单页手机窄屏：卡片列表、�
   page,
   browser,
 }, testInfo) => {
-  // 名单行要带 jobId（标题链接 + 撤销按钮）：worker-1 给 requester-1
-  // 做过一张个人单，再收藏 worker-1。
+  // 名单行要带 jobId（标题链接 + 撤销按钮）：一个 Worker 给 requester-1
+  // 做过一张个人单，再收藏他。另建 Worker（号码 3033 没有别的用例占用）：
+  // 整套 e2e 共用库，worker-1 的在途单可能已顶满档位并发上限，抢单会撞
+  // concurrencyLimit（写法同 main-flow #1903 用例）。
+  const favWorker = await repo.createUser({
+    phone: "+64210003033",
+    role: "worker",
+  });
   const favJob = await publishE2eJob("requester-1", FAV_JOB_TITLE);
-  await grab("worker-1", favJob.id);
-  await repo.setRequesterMark("requester-1", "worker-1", "favorite");
+  await grab(favWorker.id, favJob.id);
+  await repo.setRequesterMark("requester-1", favWorker.id, "favorite");
   // requester-1 当 admin Member 的 Organization，名下一张 open 的单。
   const org = await seedE2eOrganization(ORG_NAME);
   const orgJob = await publishE2eJob(org.id, ORG_JOB_TITLE);
@@ -142,7 +148,7 @@ test("Favorites 名单与 Organization 工单页手机窄屏：卡片列表、�
           name: "Favorites & blocks",
         }),
       ).toBeVisible();
-      // 收藏过的 worker-1 恰好一条记录（DOM 里恰一个 li 卡片）。
+      // 收藏过的 Worker 恰好一条记录（DOM 里恰一个 li 卡片）。
       const favCard = favoritesPage
         .locator("li")
         .filter({ hasText: FAV_JOB_TITLE });
@@ -161,13 +167,11 @@ test("Favorites 名单与 Organization 工单页手机窄屏：卡片列表、�
         await expect(favoritesPage.locator("div.hidden.md\\:block")).not.toBeVisible();
         await expect(favoritesPage.locator("ul.md\\:hidden")).toBeVisible();
         await assertNoHorizontalOverflow(favoritesPage);
-        // 撤销按钮可点：点掉后名单空、卡片消失（下个视口前补回标记）。
+        // 撤销按钮可点：点掉后卡片消失（下个视口前补回标记）。不断言
+        // 名单整体为空：共用库里 requester-1 可能还有别的用例留下的标记。
         await unmark.click();
-        await expect(
-          favoritesPage.getByText("You have not marked any workers yet."),
-        ).toBeVisible();
         await expect(favCard).toHaveCount(0);
-        await repo.setRequesterMark("requester-1", "worker-1", "favorite");
+        await repo.setRequesterMark("requester-1", favWorker.id, "favorite");
         // 标记补回后重开名单页截卡片图（focus 是撤销按钮）。
         await favoritesPage.goto(favoritesUrl);
         await expect(favCard).toHaveCount(1);
