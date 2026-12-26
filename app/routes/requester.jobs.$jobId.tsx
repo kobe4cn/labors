@@ -933,11 +933,37 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const approvedVariationCents = (assignment?.variations ?? [])
     .filter((entry) => entry.status === "approved")
     .reduce((sum, entry) => sum + entry.amount, 0);
-  // 已收的追加 Service Fee：本 Job 账本里 memo "Variation Service Fee"
-  // 且汇入 FEE 的合计（过滤写法同上面的退款区）。发布时的 Service Fee
-  // 从净额里减掉追加部分——row.serviceFeeCents 批准后会含追加，直接用
-  // 会把两笔混成一个数（ADR 0004 分列展示）。
+  // 上面这些 Variation 的批准时刻集合（#3014）：账本分录没有
+  // assignmentId，靠时间归属——confirmTopUp 的时钟只读一次，分录 at
+  // 与 respondedAt 是同一个 now（jobs.ts「时钟只读一次」）。respondedAt
+  // 经 jsonb 存取可能是字符串，统一过 new Date(...)。
+  const approvedVariationAtMs = new Set(
+    (assignment?.variations ?? [])
+      .filter(
+        (entry): entry is typeof entry & { respondedAt: Date } =>
+          entry.status === "approved" && entry.respondedAt !== undefined,
+      )
+      .map((entry) => new Date(entry.respondedAt).getTime()),
+  );
+  // 已收的追加 Service Fee（#3014 起只算当前 Assignment）：本 Job 账本
+  // 里 memo "Variation Service Fee" 且汇入 FEE、批准时刻在上面集合里的
+  // 合计——与追加金额同一批 Variation，前一个 Assignment 放弃后批的
+  // 不算（那笔不延续到新 Assignment：A2 验收只付 job.price + A2 追加）。
+  // 过滤写法同上面的退款区。
   const variationServiceFeeCents = ledger
+    .filter(
+      (entry) =>
+        entry.jobId === job.id &&
+        entry.memo === "Variation Service Fee" &&
+        entry.to === "FEE" &&
+        approvedVariationAtMs.has(entry.at.getTime()),
+    )
+    .reduce((sum, entry) => sum + entry.amount, 0);
+  // 全单的追加 Service Fee：只给发布 Service Fee 的净额用——
+  // row.serviceFeeCents 是全单合计，减数也得是全单口径，前一个
+  // Assignment 的追加才不会混进价格区的发布 Service Fee（ADR 0004
+  // 分列展示）。
+  const allVariationServiceFeeCents = ledger
     .filter(
       (entry) =>
         entry.jobId === job.id &&
@@ -945,9 +971,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
         entry.to === "FEE",
     )
     .reduce((sum, entry) => sum + entry.amount, 0);
-  // 已收的追加支付手续费（#3012，D3：每笔 Variation Top-up 单独收）：
-  // 本 Job 账本里 memo 恰为 "Variation Payment Fee" 且汇入 PAYMENT_FEE
-  // 的合计——按实际已收，不按当前费率重算。过滤写法同 job-rows 的
+  // 已收的追加支付手续费（#3012，D3：每笔 Variation Top-up 单独收；
+  // #3014 起只算当前 Assignment，时刻归属同上面）：本 Job 账本里 memo
+  // 恰为 "Variation Payment Fee" 且汇入 PAYMENT_FEE 的合计——按实际
+  // 已收，不按当前费率重算。过滤写法同 job-rows 的
   // paymentFeeCollectedCents，只换 memo（价格区 "Payment Fee" 与退款
   // "Refund Payment Fee" 是别的 memo，精确比对自然排除）。旧快照批准时
   // paymentFee 为 0、不写分录，求和为 0、页面不显示这一行。
@@ -956,7 +983,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       (entry) =>
         entry.jobId === job.id &&
         entry.memo === "Variation Payment Fee" &&
-        entry.to === PAYMENT_FEE_ACCOUNT,
+        entry.to === PAYMENT_FEE_ACCOUNT &&
+        approvedVariationAtMs.has(entry.at.getTime()),
     )
     .reduce((sum, entry) => sum + entry.amount, 0);
   // 本方（Requester）对这张 Assignment 的评分（#591、#850）：可评口径
@@ -1232,7 +1260,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // 支付手续费（#2994）：价格区单列一行（row 上已按付款记录 / 账本
     // 求和取好，#3007），为 0 时 PriceBreakdown 自己不渲染。
     paymentFeeCents: row.paymentFeeCents,
-    publishServiceFeeCents: row.serviceFeeCents - variationServiceFeeCents,
+    publishServiceFeeCents: row.serviceFeeCents - allVariationServiceFeeCents,
     variation,
     variationIndex,
     variationActionable,
