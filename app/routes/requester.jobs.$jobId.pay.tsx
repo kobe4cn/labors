@@ -34,6 +34,7 @@ import {
 import { readAppOrigin } from "../http.server";
 import { loadRequesterJobAccess } from "../requester/job-access";
 import { canPayTopUp } from "../core/payment-limit";
+import { paymentTotal } from "../core/payment-fee";
 import { Alert } from "../ui/alert";
 import { Card } from "../ui/card";
 import { Money } from "../ui/money";
@@ -151,14 +152,21 @@ async function paymentElements(
 
 /**
  * 补付的 PI 还能不能付（#2125，人的决定见 #2125 评论问题 2）：只有
- * canceled 与金额对不上（≠ amount + fee）算不能付。requires_payment_method
- * ——包括付款失败后带 declineCode 的——按 Stripe 的 PaymentIntent 生命
- * 周期可以用同一个 client secret 重试。Core 沿用旧 PI 时不查状态，这里
- * 是唯一防线。
+ * canceled 与金额对不上（≠ amount + fee + paymentFee 三项合计，#2964
+ * ——金额只有两项的是费率功能上线前建的旧 PI，不复用，放弃后重新
+ * 加价会另建）算不能付。requires_payment_method——包括付款失败后带
+ * declineCode 的——按 Stripe 的 PaymentIntent 生命周期可以用同一个
+ * client secret 重试。Core 沿用旧 PI 时不查状态，这里是唯一防线。
  */
 function topUpIntentUsable(topUp: TopUp, intent: PaymentIntentInfo): boolean {
   return (
-    intent.status !== "canceled" && intent.amount === topUp.amount + topUp.fee
+    intent.status !== "canceled" &&
+    intent.amount ===
+      paymentTotal({
+        price: topUp.amount,
+        fee: topUp.fee,
+        paymentFee: topUp.paymentFee,
+      })
   );
 }
 
@@ -413,8 +421,9 @@ export default function RequesterJobPayPage() {
             // 补付分支（#2123，ADR 0004）：差额与 Service Fee 差额分两行，
             // 不与首次付款的三行混排；行样式与 PriceBreakdown 的 Row、详情
             // 页的金额行一致（Money 展示，不重算费率）。合计行（#2812）
-            // 样式照 PriceBreakdown 的合计行，金额是两个分项之和，与这笔
-            // 补付 PaymentIntent 的金额（topUp.amount + topUp.fee）同源。
+            // 样式照 PriceBreakdown 的合计行，金额是两个分项之和；#2964 起
+            // 补付 PaymentIntent 另收支付手续费，这里的合计暂不含它，分项
+            // 与合计改成三项由 #2881 接上。
             <div className="text-sm">
               <div className="flex items-baseline justify-between gap-4 py-1.5">
                 <span className="text-muted-foreground">

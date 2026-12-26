@@ -341,7 +341,7 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   //「去付款」「放弃补付」两个按钮都不给；abandonConfirmAmount 是确认
   // 框里金额行的标签（金额由 <Money> 单独渲染，t 不支持插值）。
   "requester.jobDetail.topUp.noPermission": "需要由有付款权限的成员完成补付",
-  "requester.jobDetail.topUp.abandonConfirmAmount": "待补付金额（含平台服务费）",
+  "requester.jobDetail.topUp.abandonConfirmAmount": "待补付金额（含平台服务费和支付手续费）",
   "requester.jobDetail.topUp.stale": "价格已变，这笔补付已失效",
   "requester.jobDetail.topUp.abandonFailed": "这笔补付已经付款成功，无法放弃",
   "requester.jobDetail.topUp.abandonFirst": "已有一笔失效的待补付，请先放弃再改价",

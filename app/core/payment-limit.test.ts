@@ -90,10 +90,13 @@ describe("parsePaymentLimitCents（数值边界，AC2）", () => {
  * Top-up 的付款权限（#2351，#2172 人的决定「谁有权发起这笔补付，谁就
  * 能付」）：Price Change 补付与加价同一口径（新价 + 按新价重算的
  * Service Fee 不超过上限），Variation 任何 Member 都可以（ADR 0010）。
- * 测试数据：$120 → $150，费率 5% + 30 分，新总额 15000 + 780 = 15780。
+ * 测试数据：$120 → $150，费率 5% + 30 分，两项新总额 15000 + 780 =
+ * 15780；加支付手续费（2.7% + 30 分，基数两项合计）：15780 × 2.7% =
+ * 426.06 → 426 + 30 = 456，三项合计 16236（#2964）。
  */
 describe("exceedsPaymentLimit", () => {
   const rate = { bps: 500, fixed: 30 };
+  const paymentRate = { bps: 270, fixed: 30 };
 
   it("新总额恰好等于上限：不超限", () => {
     expect(exceedsPaymentLimit(15000, rate, 15780)).toBe(false);
@@ -109,6 +112,22 @@ describe("exceedsPaymentLimit", () => {
 
   it("上限 0：任何正价都超限", () => {
     expect(exceedsPaymentLimit(1, rate, 0)).toBe(true);
+  });
+
+  it("价格 + Service Fee 未超上限、加上支付手续费后超：超限（#2964）", () => {
+    // 两项 15780 ≤ 16200，三项 16236 > 16200。
+    expect(exceedsPaymentLimit(15000, rate, 16200, paymentRate)).toBe(true);
+  });
+
+  it("三项合计恰好等于上限：不超限（#2964）", () => {
+    expect(exceedsPaymentLimit(15000, rate, 16236, paymentRate)).toBe(false);
+    // 差 1 分就超。
+    expect(exceedsPaymentLimit(15000, rate, 16235, paymentRate)).toBe(true);
+  });
+
+  it("不传支付手续费费率：按 0 算，两项合计口径（#2964 前的旧 Job）", () => {
+    expect(exceedsPaymentLimit(15000, rate, 16200)).toBe(false);
+    expect(exceedsPaymentLimit(15000, rate, 16200, undefined)).toBe(false);
   });
 });
 
@@ -154,6 +173,35 @@ describe("canPayTopUp", () => {
     expect(
       canPayTopUp(member({ paymentLimitCents: 15779 }), priceChange, job),
     ).toBe(false);
+  });
+
+  it("快照带支付手续费费率：价格 + Service Fee 未超、加上支付手续费后超的 Member 拦下（#2964）", () => {
+    const jobWithPaymentFee = {
+      ...job,
+      category: { ...job.category, paymentFeeRate: { bps: 270, fixed: 30 } },
+    };
+    // 两项 15780 ≤ 16200，三项 16236 > 16200。
+    expect(
+      canPayTopUp(
+        member({ paymentLimitCents: 16200 }),
+        priceChange,
+        jobWithPaymentFee,
+      ),
+    ).toBe(false);
+  });
+
+  it("三项合计恰好等于上限的 Member：放行（#2964）", () => {
+    const jobWithPaymentFee = {
+      ...job,
+      category: { ...job.category, paymentFeeRate: { bps: 270, fixed: 30 } },
+    };
+    expect(
+      canPayTopUp(
+        member({ paymentLimitCents: 16236 }),
+        priceChange,
+        jobWithPaymentFee,
+      ),
+    ).toBe(true);
   });
 
   it("Variation：没有上限键的普通 Member 也放行", () => {
