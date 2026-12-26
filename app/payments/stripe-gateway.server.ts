@@ -39,6 +39,7 @@ import type {
   PaymentIntentInfo,
   PaymentMethodSummary,
   RefundInput,
+  RefundResult,
   SetupIntentInfo,
 } from "../core/ports";
 
@@ -499,13 +500,7 @@ export function createStripeGateway(
       return intent === undefined ? undefined : toPaymentIntentInfo(intent);
     },
 
-    async refund(
-      input: RefundInput,
-    ): Promise<{
-      reference: string;
-      status?: GatewayRefundStatus;
-      createdAt?: Date;
-    }> {
+    async refund(input: RefundInput): Promise<RefundResult> {
       const params: Stripe.RefundCreateParams = {
         payment_intent: input.paymentIntentId,
         amount: input.amount,
@@ -541,11 +536,7 @@ export function createStripeGateway(
       // 规则不发 jobRefunded、先记 pending 事件。status 判不出（SDK 加了
       // 新枚举而这里没跟上）时不带这个字段，调用方按 succeeded 处理；
       // created 是秒，转成 Date
-      const result: {
-        reference: string;
-        status?: GatewayRefundStatus;
-        createdAt?: Date;
-      } = { reference: refund.id };
+      const result: RefundResult = { reference: refund.id };
       if (isGatewayRefundStatus(refund.status)) {
         result.status = refund.status;
       }

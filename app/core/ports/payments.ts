@@ -161,6 +161,13 @@ export interface GatewayRefundInfo {
 }
 
 /** 支付网关：真实实现涉及真实资金，红线外另票处理；Core 只面对接口。 */
+/** PaymentGateway.refund 的返回值；字段含义见 refund 的注释（#2945）。 */
+export interface RefundResult {
+  reference: string;
+  status?: GatewayRefundStatus;
+  createdAt?: Date;
+}
+
 export interface PaymentGateway {
   payout(workerId: string, amount: Cents): Promise<{ reference: string }>;
 
@@ -226,11 +233,7 @@ export interface PaymentGateway {
    * createdAt 是网关侧退款创建时间：pending 事件的 at 用它而不是调用方
    * 的时钟，晚到的 refund.updated 事件才不会被打成乱序丢掉（#2945）。
    */
-  refund(input: RefundInput): Promise<{
-    reference: string;
-    status?: GatewayRefundStatus;
-    createdAt?: Date;
-  }>;
+  refund(input: RefundInput): Promise<RefundResult>;
 
   /**
    * 按 Stripe 退款号取退款（#2091，退款对账 1/5）：对账入口拿 Stripe

@@ -26,6 +26,7 @@ import type {
   PaymentIntentInfo,
   PaymentMethodSummary,
   RefundInput,
+  RefundResult,
   SetupIntentInfo,
 } from "../ports";
 
@@ -371,13 +372,7 @@ export class FakePaymentGateway implements PaymentGateway {
     intent.paymentMethodId = paymentMethodId;
   }
 
-  async refund(
-    input: RefundInput,
-  ): Promise<{
-    reference: string;
-    status?: GatewayRefundStatus;
-    createdAt?: Date;
-  }> {
+  async refund(input: RefundInput): Promise<RefundResult> {
     // 失败旋钮先于一切（含幂等重放的判断）：模拟网关这次请求整个没
     // 受理，重放撞上它同样是失败，由调用方重试。
     if (this.nextRefundError !== undefined) {
