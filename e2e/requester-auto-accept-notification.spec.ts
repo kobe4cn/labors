@@ -9,6 +9,10 @@
 // Pixel 8（412×915）两机型下截图通知列表（写法同 no-show-auto-cancel；
 // 语言取 zh，与 no-show / refund-notification 同口径——AC 以中文文案为准）。
 //
+// 文件名以 requester- 开头、排在 main-flow 之后（同 requester-split-verdict）：
+// 自动验收会给没绑银行账户的 worker-3022 记一笔 PAYABLE，排在前面会改坏
+// main-flow #374「Payables waiting on a bank account」写死的行数。
+//
 // 入口说明：AC3 写「发单方从底部导航进入通知页」，但 Requester 外壳的底栏
 // 标签栏只有工单 / 发布 / 名单 / Organization 四项（app/ui/role-navs.ts 的
 // mobileNav，#1051 起通知页就不在底栏里），通知入口是顶栏铃铛（#837），
