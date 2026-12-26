@@ -58,6 +58,8 @@ const TOP_UP_FEE_TEXT = "NZ$1.50";
 const TOP_UP_PAYMENT_FEE_CENTS = 115;
 const TOP_UP_TOTAL_CENTS = 3265;
 const TOP_UP_TOTAL_TEXT = "NZ$32.65";
+// 到账后再降价到 NZ$100.00（#2964：降价不退支付手续费）。
+const LOWERED_PRICE_TEXT = "NZ$100.00";
 
 const REQUESTER = {
   phone: "+64210002360",
@@ -295,6 +297,33 @@ test("场景：Requester 详情页加价、付款页补付到账，Worker 在抢
       .getByText("You receive", { exact: true })
       .locator("..");
     await expect(youReceive).toContainText(NEW_PRICE_TEXT);
+
+    // ---- 降价到 100.00（#2964，ADR 0033 §6）：只退 Secured Amount 与
+    // Service Fee 的差额（5000 / 250），支付手续费不退——账本里没有任何
+    // 从 PAYMENT_FEE 转出的分录。降价直接生效、没有确认框，回本页后价格
+    // 处显示 NZ$100.00 ----
+    await requesterPage.goto(`/requester/jobs/${job.id}`);
+    await requesterPage.getByLabel("New job price").fill("100.00");
+    await requesterPage
+      .getByRole("button", { name: "Update price" })
+      .click();
+    await expect(jobPrice).toContainText(LOWERED_PRICE_TEXT);
+    const jobEntries = (await repo.listLedgerEntries()).filter(
+      (entry) => entry.jobId === job.id,
+    );
+    expect(
+      jobEntries
+        .filter((entry) => entry.to === `REQUESTER:${requester.id}`)
+        .map((entry) => `${entry.from}|${entry.memo}|${entry.amount}`),
+    ).toEqual(
+      expect.arrayContaining([
+        `SECURED:${job.id}|Refund Secured Amount|5000`,
+        `FEE|Refund Service Fee|250`,
+      ]),
+    );
+    expect(jobEntries.filter((entry) => entry.from === "PAYMENT_FEE")).toEqual(
+      [],
+    );
   } finally {
     await workerContext.close();
     await requesterContext.close();
