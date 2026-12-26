@@ -421,8 +421,9 @@ export default function RequesterJobPayPage() {
             // 补付分支（#2123，ADR 0004）：差额与 Service Fee 差额分两行，
             // 不与首次付款的三行混排；行样式与 PriceBreakdown 的 Row、详情
             // 页的金额行一致（Money 展示，不重算费率）。合计行（#2812）
-            // 样式照 PriceBreakdown 的合计行，金额是两个分项之和，与这笔
-            // 补付 PaymentIntent 的金额（topUp.amount + topUp.fee）同源。
+            // 样式照 PriceBreakdown 的合计行，金额是两个分项之和；#2964 起
+            // 补付 PaymentIntent 另收支付手续费，这里的合计暂不含它，分项
+            // 与合计改成三项由 #2881 接上。
             <div className="text-sm">
               <div className="flex items-baseline justify-between gap-4 py-1.5">
                 <span className="text-muted-foreground">
