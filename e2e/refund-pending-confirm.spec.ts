@@ -167,16 +167,26 @@ test("退款 pending→确认场景：派发回 pending 时详情「退款处理
   ).toHaveCount(1);
 
   // 推进一轮退款派发（通知照生产接线）：桩对本单的 PaymentIntent 回
-  // pending，gateway_refunds 落 2 行（工单价格 NZ$120.00 + Service Fee
-  // NZ$6.00），网关状态都是 pending——证明派发真的发生了。
+  // pending，gateway_refunds 每笔退款分录落 1 行（工单价格 NZ$120.00 +
+  // Service Fee NZ$6.00；费率 5d #2967 起还有 Refund Payment Fee），
+  // 网关状态都是 pending——证明派发真的发生了。期望笔数按账本里本单
+  // 退给 Requester 的分录取，不写死，费率规则变了也只验派发与之一致。
   await advanceRefundsWithInbox(job.id);
+  const refundAmounts = (await repo.listLedgerEntries())
+    .filter(
+      (entry) =>
+        entry.jobId === job.id && entry.to === "REQUESTER:requester-1",
+    )
+    .map((entry) => entry.amount)
+    .sort((a, b) => a - b);
+  expect(refundAmounts).toEqual(expect.arrayContaining([600, 12_000]));
   const dispatched = (await repo.listGatewayRefundOutcomes([job.id])).refunds;
-  if (dispatched.length !== 2) {
-    throw new Error("推进后这张单没有两笔网关退款记录");
+  if (dispatched.length < 2) {
+    throw new Error("推进后这张单没有两笔以上网关退款记录");
   }
   expect(
     dispatched.map((record) => record.amount).sort((a, b) => a - b),
-  ).toEqual([600, 12_000]);
+  ).toEqual(refundAmounts);
   for (const record of dispatched) {
     expect(record.gatewayStatus).toBe("pending");
   }
@@ -286,13 +296,17 @@ test("退款 pending→确认场景：派发回 pending 时详情「退款处理
     }
   }
 
-  // 确认第一笔：状态落库（一笔 succeeded、另一笔仍 pending），同 Job 还有
-  // 未到账的退款，通知照旧 0 条——「不发通知」不是 webhook 没处理。
-  await postEvent(succeededEvent(dispatched[0]));
+  // 确认除最后一笔外的各笔：状态落库（已确认的 succeeded、最后一笔仍
+  // pending），同 Job 还有未到账的退款，通知照旧 0 条——「不发通知」不是
+  // webhook 没处理。
+  const lastRefund = dispatched[dispatched.length - 1];
+  for (const record of dispatched.slice(0, -1)) {
+    await postEvent(succeededEvent(record));
+  }
   const afterFirst = (await repo.listGatewayRefundOutcomes([job.id])).refunds;
   expect(
     afterFirst.filter((record) => record.gatewayStatus === "succeeded"),
-  ).toHaveLength(1);
+  ).toHaveLength(dispatched.length - 1);
   expect(
     afterFirst.filter((record) => record.gatewayStatus === "pending"),
   ).toHaveLength(1);
@@ -302,9 +316,9 @@ test("退款 pending→确认场景：派发回 pending 时详情「退款处理
   ).toBeVisible();
   await expect(page.getByText(noticeText["zh-CN"], { exact: true })).toHaveCount(0);
 
-  // 确认第二笔：同 Job 所有退款都 succeeded，详情页「已退款」带两笔金额、
+  // 确认最后一笔：同 Job 所有退款都 succeeded，详情页「已退款」带两笔金额、
   // 「退款处理中」消失，通知恰好一条，点开直达本单详情。
-  await postEvent(succeededEvent(dispatched[1]));
+  await postEvent(succeededEvent(lastRefund));
   const afterSecond = (await repo.listGatewayRefundOutcomes([job.id])).refunds;
   for (const record of afterSecond) {
     expect(record.gatewayStatus).toBe("succeeded");
@@ -334,7 +348,7 @@ test("退款 pending→确认场景：派发回 pending 时详情「退款处理
 
   // 同一事件原样重放：乱序守卫（updated_at <= at 不覆盖）幂等，通知仍恰
   // 好一条。
-  await postEvent(succeededEvent(dispatched[1]));
+  await postEvent(succeededEvent(lastRefund));
   await page.goto(listUrl);
   await expect(noticeButton(page, "zh-CN")).toHaveCount(1);
   await expect(page.getByText(noticeText["zh-CN"], { exact: true })).toHaveCount(1);
