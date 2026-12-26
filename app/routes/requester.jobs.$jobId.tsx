@@ -1209,7 +1209,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     jobPriceCents: row.jobPriceCents,
     serviceFeeCents: row.serviceFeeCents,
     // 支付手续费（#2994）：价格区单列一行（row 上已按付款记录 / 账本
-    // 首条取好），为 0 时 PriceBreakdown 自己不渲染。
+    // 求和取好，#3007），为 0 时 PriceBreakdown 自己不渲染。
     paymentFeeCents: row.paymentFeeCents,
     publishServiceFeeCents: row.serviceFeeCents - variationServiceFeeCents,
     variation,
