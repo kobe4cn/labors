@@ -895,21 +895,26 @@ describe("loadOperatorJobDetail 的事件记录：Dispute（#3024）", () => {
     ]);
   });
 
-  it("No-show 申诉（kind = noShow）不生成 Dispute 事件行：事件照旧只有 grab 与 noShow", async () => {
+  it("No-show 申诉（kind = noShow）裁定后不生成 Dispute 事件行：事件只有 grab、noShow 与 noShowOverturned", async () => {
     const repo = new InMemoryRepository();
     const job = await seedJob(repo);
     const stored = await seedNoShow(repo, job.id);
-    const { disputes } = disputesFor(repo);
+    const { disputes, store } = disputesFor(repo);
     await disputes.openNoShowAppeal("worker-1", stored.id, {
       text: "I was there, check-in kept failing.",
       lang: "en",
     });
+    await store.resolveNoShowAppeal(stored.id, {
+      verdict: "noShowOverturned",
+      operatorId: "operator-1",
+      at: T_RESOLVED,
+    });
 
     const detail = await loadOperatorJobDetail(repo, job.id, NOW, disputes);
+    const kinds = detail?.events.map((event) => event.kind);
 
-    expect(detail?.events.map((event) => event.kind)).toEqual([
-      "grab",
-      "noShow",
-    ]);
+    expect(kinds).toEqual(["grab", "noShow", "noShowOverturned"]);
+    expect(kinds).not.toContain("verdictSubmitted");
+    expect(kinds).not.toContain("disputeResolved");
   });
 });
