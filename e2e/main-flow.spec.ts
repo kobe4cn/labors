@@ -4114,15 +4114,15 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
     await expect(refundNotice).toHaveCount(0);
 
-    // 逐笔确认（#2976）：第一笔确认时另一笔还 pending，不发；先等通知页
-    // 标题可见，0 条才不是空过
-    await postStatus("succeeded", startedAt + 120, [records[0]!]);
+    // 逐笔确认（#2976）：前两笔确认时第三笔（#2967 起多了支付手续费）还
+    // pending，不发；先等通知页标题可见，0 条才不是空过
+    await postStatus("succeeded", startedAt + 120, records.slice(0, 2));
     await page.reload();
     await expect(
       page.getByRole("heading", { name: "Notifications", exact: true }),
     ).toBeVisible();
     await expect(refundNotice).toHaveCount(0);
-    await postStatus("succeeded", startedAt + 120, [records[1]!]);
+    await postStatus("succeeded", startedAt + 120, [records[2]!]);
     await page.goto(detailPath);
     const refunded = page.getByRole("heading", {
       name: "Refunded",
