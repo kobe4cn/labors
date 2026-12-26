@@ -9166,6 +9166,32 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     expect(await marketplace.getLedger()).toEqual(ledgerBefore);
   });
 
+  it("pending 那一笔只有 paymentFee 与本次算出的不同（上线前存的 0）：抛 TopUpAlreadyPendingError，不沿用（#2964）", async () => {
+    const { marketplace, payments, repo } = await setup({
+      instantPayment: false,
+      zeroPaymentFee: false,
+    });
+    // 10000 → 12000：amount 2000、fee 100 都对得上，本次 paymentFee 87。
+    const awaiting = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "general-repair",
+    });
+    await marketplace.confirmJobPayment(awaiting.id);
+    await repo.savePendingTopUp({
+      jobId: awaiting.id,
+      kind: "price_change",
+      newPrice: 12_000,
+      amount: 2_000,
+      fee: 100,
+    });
+    const createSpy = vi.spyOn(payments, "createTopUpPaymentIntent");
+
+    await expect(
+      marketplace.changeJobPrice("r1", awaiting.id, 12_000),
+    ).rejects.toThrow(TopUpAlreadyPendingError);
+    expect(createSpy).toHaveBeenCalledTimes(0);
+  });
+
   it.each([
     { label: "负数", price: -100 },
     { label: "小数", price: 100.5 },
