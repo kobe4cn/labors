@@ -17323,6 +17323,9 @@ test.describe.serial("主链路", () => {
     await expect(numberBox("Payment fee fixed amount (NZ$)")).toHaveValue("0.30");
 
     // 勾「支付手续费不收」：Payment fee 两个框禁用，Service Fee 不受影响。
+    // 禁用靠水合后的 onChange：先等 JS 加载完、hydration 结束再勾，
+    // 否则水合前的勾选不触发 onChange，数字框不会变禁用（偶发失败）。
+    await page.waitForLoadState("networkidle");
     await paymentFeeOffBox.check();
     await expect(numberBox("Payment fee percent (%)")).toBeDisabled();
     await expect(numberBox("Payment fee fixed amount (NZ$)")).toBeDisabled();
