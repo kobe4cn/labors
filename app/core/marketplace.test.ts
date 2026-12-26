@@ -16090,6 +16090,13 @@ describe("72 小时自动 Acceptance（advanceToNow）", () => {
           n.event.assignmentId === assignment.id,
       ),
     ).toHaveLength(1);
+    // 发单方一侧的自动验收通知（R5-02）重跑也只有一条
+    expect(
+      notifier.items.filter(
+        (n) =>
+          n.userId === "r1" && n.event.kind === "jobAutoAcceptedRequester",
+      ),
+    ).toHaveLength(1);
     expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
       "accepted",
     );
