@@ -224,13 +224,15 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 返修事件的操作人（#3024），时间在服务端格式化成串。
   const userName = await loadUserNames(
     repo,
-    detail.events.flatMap((event) =>
-      "workerId" in event
-        ? [event.workerId]
-        : "actorId" in event
-          ? [event.actorId]
-          : [],
-    ),
+    detail.events.flatMap((event) => {
+      if ("workerId" in event) {
+        return [event.workerId];
+      }
+      if ("actorId" in event) {
+        return [event.actorId];
+      }
+      return [];
+    }),
     lang,
   );
   const placedByName = userDisplayName(
