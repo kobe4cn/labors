@@ -169,9 +169,10 @@ describe("refundLineDisplay（#1875）", () => {
     });
   });
 
-  // #2946：网关退款在 Stripe 上还没确认（gateway_refund_events 最新
-  // 状态 pending / requires_action）时按「还没退」处理；succeeded 或
-  // 没有事件行（不带 gatewayStatus）维持现有显示。
+  // #2946：网关退款还没退到账（gateway_refund_events 最新状态
+  // pending / requires_action）时按「还没退」处理；#2975 按方案 A 把
+  // failed / canceled（没退成，等运营作废后重新派发）也归「还没退」；
+  // succeeded 或没有事件行（不带 gatewayStatus）才算已退。
   describe("网关退款状态 pending（#2946）", () => {
     it("gatewayStatus 是 pending：金额全部显示处理中，不显示 Refunded", () => {
       expect(refundLineDisplay(12000, refund({ gatewayStatus: "pending" }))).toEqual({
@@ -208,14 +209,11 @@ describe("refundLineDisplay（#1875）", () => {
     });
 
     it.each(["failed", "canceled"] as const)(
-      "gatewayStatus 是 %s：显示与现在完全一致（不在 #2946 改），全部 Refunded",
+      "gatewayStatus 是 %s：没退成（#2975），金额全部显示处理中，不显示 Refunded",
       (gatewayStatus) => {
-        expect(refundLineDisplay(12000, refund({ gatewayStatus }))).toEqual(
-          refundLineDisplay(12000, refund()),
-        );
         expect(refundLineDisplay(12000, refund({ gatewayStatus }))).toEqual({
-          refundedCents: 12000,
-          processingCents: 0,
+          refundedCents: 0,
+          processingCents: 12000,
           notAutoRefundedCents: 0,
         });
       },
