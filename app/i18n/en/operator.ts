@@ -20,6 +20,9 @@ export default {
   "operator.categories.column.edit": "Actions",
   "operator.categories.empty": "No categories yet.",
   "operator.categories.edit": "Edit",
+  // Service Fee 列，跟随全局的 Category（#3028）：显示当前生效的全局费率，
+  // 库里残留的列值不透出（供以后切回单独设置时回填）。
+  "operator.categories.serviceFee.followsGlobal": "Follows global (currently {rate})",
   // Category edit page (#180)
   "operator.categoryEdit.metaTitle": "Edit category · Worko",
   "operator.categoryEdit.description":

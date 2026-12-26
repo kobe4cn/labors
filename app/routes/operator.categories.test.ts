@@ -173,6 +173,7 @@ describe("/operator/categories loader：列表内容", () => {
     minPhotos: number;
     warrantyDays: number;
     serviceFee: string;
+    feeFollowsGlobal: boolean;
     evidenceType: string;
     priceGuide: string;
     status: string;
@@ -228,7 +229,10 @@ describe("/operator/categories loader：列表内容", () => {
     expect(plumbing!.callOutFee).toBe("NZ$80.00");
     expect(plumbing!.minPhotos).toBe(2);
     expect(plumbing!.warrantyDays).toBe(90);
-    expect(plumbing!.serviceFee).toBe("5% + NZ$0.30");
+    // plumbing 跟随全局（迁移 0102 后预置都跟随）：费率取全局当前生效值
+    //（初始排期 5% + NZ$0.00），不是库里残留的 5% + NZ$0.30（#3028）。
+    expect(plumbing!.serviceFee).toBe("5% + NZ$0.00");
+    expect(plumbing!.feeFollowsGlobal).toBe(true);
     expect(plumbing!.evidenceType).toBe("Before / after photos");
     // Price Guide 占位为空（预置数据不带区间）。
     expect(plumbing!.priceGuide).toBe("—");
@@ -264,6 +268,86 @@ describe("/operator/categories loader：列表内容", () => {
     const zh = await loadAsOperator("general", "zh-CN");
     expect(zh.find((row) => row.id === "test-hvac")!.name).toBe("暖通空调");
     expect(zh.find((row) => row.id === "test-painting")!.name).toBe("油漆粉刷");
+  });
+
+  describe("跟随全局的 Service Fee（#3028）", () => {
+    /**
+     * 复现议题里的残留场景：把 plumbing 先设成单独 0%（feeFollowsGlobal
+     * 键去掉、列值存 0% + NZ$0.00），再切回跟随全局——现有设计有意保留
+     * 旧列值供以后切回单独设置时回填，库里 serviceFeeRate 留着
+     * 0% + NZ$0.00。
+     */
+    async function leaveStaleRateOnFollowGlobal(): Promise<void> {
+      const plumbing = (await state.repo!.getCategory("plumbing"))!;
+      // 先设单独 0%：不带 feeFollowsGlobal 键 = 单独设置。
+      const { feeFollowsGlobal: _follows, ...separate } = plumbing;
+      await state.repo!.saveCategory({
+        ...separate,
+        serviceFeeRate: { bps: 0, fixed: 0 },
+      });
+      // 再切回跟随全局：列值不清（category-form 保留旧值回填）。
+      await state.repo!.saveCategory({
+        ...separate,
+        serviceFeeRate: { bps: 0, fixed: 0 },
+        feeFollowsGlobal: true,
+      });
+    }
+
+    it("跟随全局的 Category：下发全局当前生效费率与跟随标记，不读库里残留的列值", async () => {
+      await leaveStaleRateOnFollowGlobal();
+      const rows = await loadAsOperator("general");
+      const plumbing = rows.find((row) => row.id === "plumbing");
+
+      // 全局当前生效的是初始排期 5% + NZ$0.00；残留列值 0% + NZ$0.00 不能透出。
+      expect(plumbing!.serviceFee).toBe("5% + NZ$0.00");
+      expect(plumbing!.feeFollowsGlobal).toBe(true);
+    });
+
+    it("单独设置的 Category：照旧显示自己的费率", async () => {
+      const plumbing = (await state.repo!.getCategory("plumbing"))!;
+      const { feeFollowsGlobal: _follows, ...separate } = plumbing;
+      await state.repo!.saveCategory({
+        ...separate,
+        serviceFeeRate: { bps: 300, fixed: 0 },
+      });
+      const rows = await loadAsOperator("general");
+      const plumbingRow = rows.find((row) => row.id === "plumbing");
+
+      expect(plumbingRow!.serviceFee).toBe("3% + NZ$0.00");
+      expect(plumbingRow!.feeFollowsGlobal).toBe(false);
+    });
+
+    it("全局费率排期生效前后：未生效的排期不影响当前值，到点后取最新生效的一条", async () => {
+      // 未生效的排期（一年后 1% + NZ$0.05）：当前仍显示 5% + NZ$0.00。
+      await state.repo!.appendFeeRateSchedule({
+        effectiveFrom: new Date(Date.now() + 365 * 86_400_000),
+        rates: {
+          serviceFee: { bps: 100, fixed: 5 },
+          paymentFee: { bps: 270, fixed: 30 },
+        },
+        createdBy: "operator-test",
+        createdAt: new Date(),
+      });
+      let rows = await loadAsOperator("general");
+      let plumbing = rows.find((row) => row.id === "plumbing");
+      expect(plumbing!.serviceFee).toBe("5% + NZ$0.00");
+      expect(plumbing!.feeFollowsGlobal).toBe(true);
+
+      // 已生效的排期（1 秒前 1% + NZ$0.05）：列表立即取它。
+      await state.repo!.appendFeeRateSchedule({
+        effectiveFrom: new Date(Date.now() - 1_000),
+        rates: {
+          serviceFee: { bps: 100, fixed: 5 },
+          paymentFee: { bps: 270, fixed: 30 },
+        },
+        createdBy: "operator-test",
+        createdAt: new Date(),
+      });
+      rows = await loadAsOperator("general");
+      plumbing = rows.find((row) => row.id === "plumbing");
+      expect(plumbing!.serviceFee).toBe("1% + NZ$0.05");
+      expect(plumbing!.feeFollowsGlobal).toBe(true);
+    });
   });
 });
 

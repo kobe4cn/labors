@@ -1,5 +1,6 @@
-// Category 列表页渲染测试（#180）：每行带「编辑」链接，href 指向
-// /operator/categories/<id>。写法照 app/routes/requester.jobs.render.test.tsx
+// Category 列表页渲染测试（#180：每行带「编辑」链接，href 指向
+// /operator/categories/<id>；#3028：跟随全局的 Service Fee 显示
+// 「跟随全局（当前 …）」）。写法照 app/routes/requester.jobs.render.test.tsx
 //（createRoutesStub + hydrationData）；repository.server 顶层不建连接池，
 // 组件渲染不碰库，无需 mock。
 import { renderToStaticMarkup } from "react-dom/server";
@@ -18,7 +19,8 @@ const ROWS = [
     callOutFee: "NZ$80.00",
     minPhotos: 2,
     warrantyDays: 90,
-    serviceFee: "5% + NZ$0.30",
+    serviceFee: "5% + NZ$0.00",
+    feeFollowsGlobal: true,
     evidenceType: "Before / after photos",
     priceGuide: "—",
     status: "Active",
@@ -30,7 +32,8 @@ const ROWS = [
     callOutFee: "NZ$40.00",
     minPhotos: 2,
     warrantyDays: 0,
-    serviceFee: "5% + NZ$0.30",
+    serviceFee: "6% + NZ$0.00",
+    feeFollowsGlobal: false,
     evidenceType: "Pickup + delivery photos",
     priceGuide: "—",
     status: "Active",
@@ -53,6 +56,18 @@ function renderCategories(rows: typeof ROWS, lang: Lang = "en"): string {
       }}
     />,
   );
+}
+
+/** 取出含指定 Category 编辑链接的那一行（<tr>…</tr>）的 HTML。 */
+function rowHtml(html: string, id: string): string {
+  // (?!</tr) 保证匹配不跨行（#1101：不在整页 HTML 里搜字）。
+  const row = html.match(
+    new RegExp(
+      `<tr[^>]*>(?:(?!</tr)[\\s\\S])*?href="/operator/categories/${id}"(?:(?!</tr)[\\s\\S])*?</tr>`,
+    ),
+  )?.[0];
+  expect(row, `找不到 ${id} 的表格行`).toBeDefined();
+  return row!;
 }
 
 describe("Category 列表页：编辑链接（#180）", () => {
@@ -112,5 +127,31 @@ describe("Category 列表页：编辑链接（#180）", () => {
 
     expect(html).toContain(">编辑</a>");
     expect(html).toContain(">Tier 规则</a>");
+  });
+
+  describe("Service Fee 列：跟随全局显示「跟随全局（当前 …）」（#3028）", () => {
+    it("en：跟随全局的行带标签和费率，单独设置的只显示自己的费率", () => {
+      const html = renderCategories(ROWS);
+
+      const plumbing = rowHtml(html, "plumbing");
+      expect(plumbing).toContain(
+        "Follows global (currently 5% + NZ$0.00)",
+      );
+      // 单独设置的行没有标签（#1101：先断言 plumbing 行有标签，这里再
+      // 反断言 delivery 行没有）。
+      const delivery = rowHtml(html, "delivery");
+      expect(delivery).toContain("6% + NZ$0.00");
+      expect(delivery).not.toContain("Follows global");
+    });
+
+    it("zh-CN：跟随全局的行显示「跟随全局（当前 …）」", () => {
+      const html = renderCategories(ROWS, "zh-CN");
+
+      const plumbing = rowHtml(html, "plumbing");
+      expect(plumbing).toContain("跟随全局（当前 5% + NZ$0.00）");
+      const delivery = rowHtml(html, "delivery");
+      expect(delivery).toContain("6% + NZ$0.00");
+      expect(delivery).not.toContain("跟随全局");
+    });
   });
 });
