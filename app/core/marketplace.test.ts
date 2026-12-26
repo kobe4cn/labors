@@ -5055,6 +5055,38 @@ describe("cancelJob：Grab 前取消并整单退款（#389）", () => {
     ).toEqual([]);
   });
 
+  it("初始费率（270/30）的 Job：退 Service Fee 时一并退支付手续费，多一笔 PAYMENT_FEE → Requester 的 Refund Payment Fee（#2967，ADR 0033 §6）", async () => {
+    const { marketplace, clock } = await setup({ zeroPaymentFee: false });
+    // plumbing 跟随全局（初始 5% + $0）：12000 的 Service Fee = 600，
+    // 支付手续费 = (12000 + 600) × 2.7% = 340.2 → 340 + 30 = 370。
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      price: 12_000,
+      categoryId: "plumbing",
+    });
+
+    clock.advance(60_000);
+    await marketplace.cancelJob("r1", job.id);
+
+    const entries = await marketplace.getLedger();
+    expect(entries.filter((e) => e.memo === "Refund Payment Fee")).toEqual([
+      expect.objectContaining({
+        at: new Date(NOW.getTime() + 60_000),
+        from: "PAYMENT_FEE",
+        to: "REQUESTER:r1",
+        amount: 370,
+        jobId: job.id,
+      }),
+    ]);
+    // 退款恰好三笔（Secured / Service Fee / Payment Fee），三个账户都
+    // 退干净。
+    expect(entries.filter((e) => e.to === "REQUESTER:r1")).toHaveLength(3);
+    const accountBalances = balances(entries);
+    expect(accountBalances.get(`SECURED:${job.id}`)).toBe(0);
+    expect(accountBalances.get("FEE")).toBe(0);
+    expect(accountBalances.get("PAYMENT_FEE")).toBe(0);
+  });
+
   it("已提交凭证（evidenceSubmitted）后取消被拒：状态不变、账本不动（#632 起允许的是 Check-in 前后，交证之后不行）", async () => {
     const { marketplace, job } = await submittedAssignment();
 
@@ -5362,6 +5394,43 @@ describe("cancelJob：Grab 后取消（#19）", () => {
     expect(sumOfAll).toBe(0);
   });
 
+  it("初始费率（270/30）的 Job：Grab 后取消只退 Secured 净额，账本没有动 PAYMENT_FEE 的分录（#2967，ADR 0033 §6 支付手续费随 Service Fee、以 Grab 为界）", async () => {
+    const ctx = await setup({ zeroPaymentFee: false });
+    await grantPlumberCredential(ctx.repo);
+    // plumbing 跟随全局（初始 5% + $0）：Service Fee 600、支付手续费 370
+    //（(12000 + 600) × 2.7% = 340.2 → 340 + 30）。
+    const job = await ctx.marketplace.publishJob({
+      ...publishInput("r1"),
+      price: 12_000,
+      categoryId: "plumbing",
+    });
+    await ctx.marketplace.grab("w1", job.id);
+
+    await ctx.marketplace.cancelJob("r1", job.id);
+
+    const entries = await ctx.marketplace.getLedger();
+    // 退给 Requester 的只有一笔普通 Refund（Secured 净额），没有
+    // Refund Payment Fee。
+    expect(entries.filter((e) => e.to === "REQUESTER:r1")).toEqual([
+      expect.objectContaining({
+        from: `SECURED:${job.id}`,
+        to: "REQUESTER:r1",
+        amount: 12_000,
+        memo: "Refund",
+      }),
+    ]);
+    // PAYMENT_FEE 上只有发布时的进账，没有出账。
+    expect(
+      entries.filter((e) => e.from === "PAYMENT_FEE" || e.to === "PAYMENT_FEE"),
+    ).toEqual([
+      expect.objectContaining({
+        from: "REQUESTER:r1",
+        to: "PAYMENT_FEE",
+        amount: 370,
+      }),
+    ]);
+  });
+
   it("Check-in 后取消但没带定位（不在 Time Window）：Call-out Fee 为 0，照 #402 的规则全额退款", async () => {
     const { marketplace, clock, job, assignment } = await grabbedPlumbingAssignment();
     // 签到时间规则（#1541，#1615 调夹具）：最早拨到开放时刻（开始前 1
@@ -5550,8 +5619,8 @@ describe("cancelJob：No-show 后取消并全额退款（#2602，ADR 0022）", (
    * …（#2547）」造：窗口 12-09 08:00–12:00Z，默认宽限 30 分钟，09:00
    * 判定。没有 No-show 种子数据，测试里自己跑 noShowRule。
    */
-  async function noShowJudgedPlumbingAssignment() {
-    const ctx = await setup();
+  async function noShowJudgedPlumbingAssignment(options?: SetupOptions) {
+    const ctx = await setup(options);
     await grantPlumberCredential(ctx.repo);
     const job = await ctx.marketplace.publishJob({
       ...publishInput("r1"),
@@ -5615,6 +5684,30 @@ describe("cancelJob：No-show 后取消并全额退款（#2602，ADR 0022）", (
       sumOfAll += balance;
     }
     expect(sumOfAll).toBe(0);
+  });
+
+  it("初始费率（270/30）的 Job：No-show 取消退 Service Fee 时一并退支付手续费，多一笔 Refund Payment Fee（#2967，ADR 0022 决定 3 沿用 refundEntriesForJob）", async () => {
+    const { marketplace, clock, job } = await noShowJudgedPlumbingAssignment({
+      zeroPaymentFee: false,
+    });
+    const cancelledAt = clock.now();
+
+    await marketplace.cancelJob("r1", job.id);
+
+    const entries = await marketplace.getLedger();
+    expect(entries.filter((e) => e.memo === "Refund Payment Fee")).toEqual([
+      expect.objectContaining({
+        at: cancelledAt,
+        from: "PAYMENT_FEE",
+        to: "REQUESTER:r1",
+        // (10000 + 500) × 2.7% = 283.5 → 进位 284 + 30 = 314
+        amount: 314,
+        jobId: job.id,
+      }),
+    ]);
+    // 三笔退款：SECURED、FEE、PAYMENT_FEE 各一笔，PAYMENT_FEE 退干净。
+    expect(entries.filter((e) => e.to === "REQUESTER:r1")).toHaveLength(3);
+    expect(balances(entries).get("PAYMENT_FEE")).toBe(0);
   });
 
   it("重复取消：第二次抛错、不追加分录（ABA，#2602）", async () => {

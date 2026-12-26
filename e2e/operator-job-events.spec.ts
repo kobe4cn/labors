@@ -742,8 +742,9 @@ test.describe.serial("运营 Job 详情页事件记录：取消（#2824）", () 
     await noShowAutoCancelRule({ repo })(new Date(Date.now() + 125 * 60_000));
     const autoCancelled = await repo.getJob(autoCancelJob2824.id);
     expect(autoCancelled?.status).toBe("cancelled");
-    // 全额退款的账本形状先钉住（ADR 0022：SECURED 与 FEE 都退）：
-    // 12000 + 600，正是取消行「全额退款」的金额。
+    // 全额退款的账本形状先钉住（ADR 0022：SECURED 与 FEE 都退；#2967：
+    // PAYMENT_FEE 随 Service Fee 一起退）：12000 + 600 + 370，正是取消行
+    // 「全额退款」的金额。
     const refundEntries = (await repo.listLedgerEntries()).filter(
       (entry) =>
         entry.jobId === autoCancelJob2824!.id &&
@@ -752,6 +753,7 @@ test.describe.serial("运营 Job 详情页事件记录：取消（#2824）", () 
     expect(refundEntries.map((entry) => [entry.memo, entry.amount])).toEqual([
       ["Refund Secured Amount", 12_000],
       ["Refund Service Fee", 600],
+      ["Refund Payment Fee", 370],
     ]);
 
     operatorState2824 = await loginAndSaveState(

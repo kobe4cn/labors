@@ -63,6 +63,18 @@ const SPLIT_ENTRY: EntryRow = {
   remainingAmount: 9_720,
 };
 
+/** 支付手续费分录（#2967）：单独放，不并进 ENTRIES——那边的用例按
+ * 「Job price / Service Fee 单元格恰好一个」断言。 */
+const PAYMENT_FEE_ENTRY: EntryRow = {
+  id: "entry-4",
+  source: "paymentFee",
+  amount: 370,
+  at: "8 Dec, 8:00 pm",
+  path: "original",
+  registeredAmount: 0,
+  remainingAmount: 370,
+};
+
 // 失败的退款（#2371）：一条已满 24 小时（按钮可用）、一条未满（按钮禁用
 // 且要显示可作废时刻）。voidableAt 定死时刻，期望的可作废时间串用同一个
 // formatDateTime 现算，测试不自己拼日期格式。
@@ -192,6 +204,44 @@ describe("/operator/jobs/:jobId/refunds 渲染（#2094、#2196）", () => {
     expect(html).not.toContain("Refund Service Fee");
   });
 
+  it("en：PAYMENT_FEE 分录的表格摘要列显示 Payment Fee，Job price / Service Fee 两行不受影响（#2967）", () => {
+    const html = render({ entries: [...ENTRIES, PAYMENT_FEE_ENTRY] });
+    expect(cellTags(html, "Payment Fee")).toHaveLength(1);
+    expect(cellTags(html, "Job price")).toHaveLength(1);
+    expect(cellTags(html, "Service Fee")).toHaveLength(1);
+  });
+
+  it("zh-CN：PAYMENT_FEE 分录的表格摘要列显示 支付手续费，工单价格 / 平台服务费两行不受影响（#2967）", () => {
+    const html = render({
+      lang: "zh-CN",
+      entries: [...ENTRIES, PAYMENT_FEE_ENTRY],
+    });
+    expect(cellTags(html, "支付手续费")).toHaveLength(1);
+    expect(cellTags(html, "工单价格")).toHaveLength(1);
+    expect(cellTags(html, "平台服务费")).toHaveLength(1);
+  });
+
+  it("PAYMENT_FEE 分录的确认框与表单摘要显示 Payment Fee（en）/ 支付手续费（zh-CN），不显示 memo 原文（#2967）", () => {
+    const en = renderToStaticMarkup(
+      <RegistrationConfirmDetails
+        entry={PAYMENT_FEE_ENTRY}
+        draft={{ refundId: "re_confirm_3", reason: "Refunded in Stripe" }}
+        lang="en"
+      />,
+    );
+    expect(en.match(/<dd[^>]*>Payment Fee<\/dd>/)).toHaveLength(1);
+    expect(en).not.toContain("Refund Payment Fee");
+    const zh = renderToStaticMarkup(
+      <RegistrationFormSummary entry={PAYMENT_FEE_ENTRY} lang="zh-CN" />,
+    );
+    // 表单摘要容器存在且唯一（来源标签与金额都在），再断言标签正确。
+    expect(
+      zh.match(/<div class="flex items-baseline justify-between gap-4 text-sm">/g),
+    ).toHaveLength(1);
+    expect(zh).toContain("支付手续费");
+    expect(zh).toContain("NZ$3.70");
+  });
+
   it("en：确认框的分录一项显示 Job price，不显示 memo 原文", () => {
     const html = renderToStaticMarkup(
       <RegistrationConfirmDetails
@@ -225,6 +275,11 @@ describe("/operator/jobs/:jobId/refunds 渲染（#2094、#2196）", () => {
     const hints = statusTexts(render());
     expect(hints).toHaveLength(1);
     const hint = hints[0]!;
+    // #2967：整单退款多一条支付手续费分录，提示不再写「两条」。
+    expect(hint).toContain(
+      "A full refund is recorded as up to three entries: one for the job price, one for the service fee, and one for the payment fee if the job was charged one.",
+    );
+    expect(hint).not.toContain("two entries");
     expect(hint).toContain("Refund each entry separately in the Stripe dashboard.");
     expect(hint).toContain(
       "A regular entry is refunded once on the first payment; the refund amount must not exceed the entry amount, and a smaller refund can be registered only after you confirm the shortfall, which will not be refunded automatically.",
@@ -239,6 +294,11 @@ describe("/operator/jobs/:jobId/refunds 渲染（#2094、#2196）", () => {
     const hints = statusTexts(render({ lang: "zh-CN" }));
     expect(hints).toHaveLength(1);
     const hint = hints[0]!;
+    // #2967：整单退款多一条支付手续费分录，提示不再写「两条」。
+    expect(hint).toContain(
+      "整单退款在账本里最多记三条分录：工单价格一条、平台服务费一条，收过支付手续费的再加支付手续费一条，请在 Stripe 后台按分录分别退款。",
+    );
+    expect(hint).not.toContain("两条分录");
     expect(hint).toContain("普通分录一次退在首次付款上，退款金额不能超过分录金额；比分录少时须先确认差额才能登记，差额不会再自动退。");
     expect(hint).not.toContain("完全相等");
     expect(hint).toContain(

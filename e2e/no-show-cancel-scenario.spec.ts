@@ -205,6 +205,9 @@ test("已判 No-show 的 Job：详情页 No-show 卡片 → 取消并全额退�
       memo: "Refund Secured Amount",
     },
     { from: "FEE", amount: 600, memo: "Refund Service Fee" },
+    // 退 Service Fee 时一并退支付手续费（#2967，ADR 0033 §6）：
+    // (12000 + 600) × 2.7% = 340.2 → 340 + 30 = 370。
+    { from: "PAYMENT_FEE", amount: 370, memo: "Refund Payment Fee" },
   ]);
 
   // 6. #2684 验收标准 3：已取消的 No-show 卡片在 1440 与 iPhone 15、

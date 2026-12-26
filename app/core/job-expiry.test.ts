@@ -31,10 +31,12 @@ function assert(condition: boolean): asserts condition {
   }
 }
 
-async function setup() {
+async function setup(options?: { zeroPaymentFee?: boolean }) {
   const clock = new FakeClock(NOW);
   const repo = new InMemoryRepository();
-  await useZeroPaymentFee(repo);
+  if (options?.zeroPaymentFee !== false) {
+    await useZeroPaymentFee(repo);
+  }
   const marketplace = withInstantPayment(createMarketplace({
     clock,
     repo,
@@ -94,6 +96,35 @@ describe("jobExpiryRule（advanceToNow 注入 dueRules）", () => {
     const after = balances(entries);
     expect(after.get(`SECURED:${job.id}`)).toBe(0);
     expect(after.get("FEE")).toBe(0);
+    expect(after.get("REQUESTER:r1")).toBe(0);
+  });
+
+  it("初始费率（270/30）的 Job 过期：退 Service Fee 时一并退支付手续费，多一笔 Refund Payment Fee（#2967，ADR 0033 §6）", async () => {
+    const { clock, marketplace } = await setup({ zeroPaymentFee: false });
+    // plumbing 预置跟随全局（初始 5% + $0）：Service Fee 500；支付手续费
+    // = (10000 + 500) × 2.7% = 283.5 → 进位 284 + 30 = 314。
+    const job = await marketplace.publishJob(publishInput("r1"));
+
+    clock.set(START);
+    await marketplace.advanceToNow();
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("expired");
+    const entries = await marketplace.getLedger();
+    expect(entries).toHaveLength(6);
+    expect(entries[5]).toMatchObject({
+      at: START,
+      from: "PAYMENT_FEE",
+      to: "REQUESTER:r1",
+      amount: 314,
+      jobId: job.id,
+      memo: "Refund Payment Fee",
+    });
+
+    // 三笔全退干净：PAYMENT_FEE 也归零
+    const after = balances(entries);
+    expect(after.get(`SECURED:${job.id}`)).toBe(0);
+    expect(after.get("FEE")).toBe(0);
+    expect(after.get("PAYMENT_FEE")).toBe(0);
     expect(after.get("REQUESTER:r1")).toBe(0);
   });
 

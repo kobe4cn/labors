@@ -155,10 +155,11 @@ test("退款登记入口场景：财务 Operator 从详情页入口登记站外�
   await entryLink.click();
   await expect(page).toHaveURL(new RegExp(`/operator/jobs/${job.id}/refunds$`));
 
-  // Scenario 3：待登记列表里两条分录（工单价格、平台服务费），选工单
-  // 价格那条（来源标签按来源本地化显示，#2196）。
+  // Scenario 3：待登记列表里三条分录（工单价格、平台服务费、#2967 起的
+  // 支付手续费），选工单价格那条（来源标签按来源本地化显示，#2196）。
   const priceRow = await entryRow(page, "Job price");
   await entryRow(page, "Service Fee");
+  await entryRow(page, "Payment Fee");
   await priceRow.getByRole("button", { name: "Register refund" }).click();
 
   // Scenario 4：填退款号和原因，提交（首提交只弹确认框）。
@@ -466,7 +467,7 @@ test("拆分路径登记场景：Top-up 后整单取消，工单价格分录按 
   // 付款还能退的金额」；空状态说明同步。看完切回 en。
   await switchLang(page, "zh-CN", `/operator/jobs/${settled.id}/refunds`);
   const zhHint = page.getByText(
-    "整单退款在账本里记两条分录：工单价格一条、平台服务费一条，请在 Stripe 后台按分录分别退款。普通分录一次退在首次付款上，退款金额不能超过分录金额；比分录少时须先确认差额才能登记，差额不会再自动退。拆分登记的分录（显示已登记 / 剩余金额，退款前工单有过补付）按付款逐笔退、逐笔登记：每笔应等于登记时该笔付款还能退的金额与分录剩余金额中较小的那个，所以先登哪一笔会影响后一笔的应登金额。",
+    "整单退款在账本里最多记三条分录：工单价格一条、平台服务费一条，收过支付手续费的再加支付手续费一条，请在 Stripe 后台按分录分别退款。普通分录一次退在首次付款上，退款金额不能超过分录金额；比分录少时须先确认差额才能登记，差额不会再自动退。拆分登记的分录（显示已登记 / 剩余金额，退款前工单有过补付）按付款逐笔退、逐笔登记：每笔应等于登记时该笔付款还能退的金额与分录剩余金额中较小的那个，所以先登哪一笔会影响后一笔的应登金额。",
     { exact: true },
   );
   await expect(zhHint).toHaveCount(1);

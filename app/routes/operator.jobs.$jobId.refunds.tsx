@@ -1,6 +1,7 @@
 // /operator/jobs/:jobId/refunds（#2094，#1995 拆 4/5）：财务 Operator 的
 // 网关外退款登记页。网关外退款是财务在 Stripe 后台手工退的款（#2139 补充：
-// 整单退款在账本里是两条分录——工单价格一条、平台服务费一条，要按分录
+// 整单退款在账本里是两条分录——工单价格一条、平台服务费一条（#2967 起
+// 收过支付手续费的再加一条支付手续费），要按分录
 // 逐条退、一笔退款对应一条分录），退完把 Stripe 退款号登记回来，派发
 // 对账才能把这条例入已退。列表来自 listRegistrableRefundEntries（有网关
 // 记录的分录不出现，拆分路径的分录登满才消失），登记走
@@ -39,7 +40,7 @@ import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { parseStrictText } from "../form-text";
 import { rejectCrossSitePost } from "../http.server";
-import { t } from "../i18n";
+import { t, type MessageKey } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { fillTemplate } from "../i18n/template";
@@ -648,14 +649,18 @@ export function RegistrationFormSummary({
   );
 }
 
-/** 分录摘要的本地化标签：SECURED: 出资是工单价格、FEE 出资是平台服务费
- * （判定在 Repository 的 refundEntrySource，#2196）。表格、表单摘要与
- * 确认框都用这一个来源，不显示账本 memo 原文。 */
+/** 分录摘要的本地化标签：SECURED: 出资是工单价格、FEE 出资是平台服务费、
+ * PAYMENT_FEE 出资是支付手续费（判定在 Repository 的 refundEntrySource，
+ * #2196；#2966 认 PAYMENT_FEE，#2967 补标签）。表格、表单摘要与确认框都
+ * 用这一个来源，不显示账本 memo 原文。 */
+const SOURCE_LABEL_KEYS: Record<RefundEntrySource, MessageKey> = {
+  jobPrice: "common.term.jobPrice",
+  serviceFee: "common.term.serviceFee",
+  paymentFee: "common.term.paymentFee",
+};
+
 function sourceLabel(source: RefundEntrySource, lang: "en" | "zh-CN"): string {
-  return t(
-    lang,
-    source === "serviceFee" ? "common.term.serviceFee" : "common.term.jobPrice",
-  );
+  return t(lang, SOURCE_LABEL_KEYS[source]);
 }
 
 /**

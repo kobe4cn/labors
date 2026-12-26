@@ -96,7 +96,7 @@ function refundEntryOf(
   return entry;
 }
 
-/** 夹具发布即付款：这张单付过的 Job 价格、Service Fee，以及退款原路退回的 PaymentIntent。 */
+/** 夹具发布即付款：这张单付过的 Job 价格、Service Fee、支付手续费，以及退款原路退回的 PaymentIntent。 */
 async function paidIntentOf(jobId: string) {
   const payment = await repo.getJobPayment(jobId);
   if (payment === undefined || payment.paymentIntentId === undefined) {
@@ -108,6 +108,7 @@ async function paidIntentOf(jobId: string) {
     paymentIntent: payment.paymentIntentId,
     price: payment.price,
     fee: payment.fee,
+    paymentFee: payment.paymentFee,
   };
 }
 
@@ -157,36 +158,42 @@ async function advanceOnce(): Promise<number> {
   return advancedAfter;
 }
 
-/** 桩上这张单的两笔退款请求，和账本里各自对应的那条退款分录。 */
+/** 桩上这张单的三笔退款请求，和账本里各自对应的那条退款分录。 */
 interface RefundsOnStub {
   readonly refunds: StubRefundRequest[];
   readonly securedRefund: LedgerEntry;
   readonly feeRefund: LedgerEntry;
+  readonly paymentFeeRefund: LedgerEntry;
 }
 
 /**
- * 桩上这张单的 PaymentIntent 恰好收到 2 个退款请求（Job 价格、Service
- * Fee 各一笔），一一对应账本里的两条退款分录：金额是发布时付款的金额，
- * metadata 里带的是对应分录的 id。
+ * 桩上这张单的 PaymentIntent 恰好收到 3 个退款请求（Job 价格、Service
+ * Fee、支付手续费各一笔，#2967），一一对应账本里的三条退款分录：金额是
+ * 发布时付款的金额，metadata 里带的是对应分录的 id。
  */
 async function expectRefundsOnStub(
   job: Job,
   paid: Awaited<ReturnType<typeof paidIntentOf>>,
 ): Promise<RefundsOnStub> {
   const refunds = await refundRequestsFor(paid.paymentIntent);
-  expect(refunds).toHaveLength(2);
+  expect(refunds).toHaveLength(3);
   const ledger = await repo.listLedgerEntries();
   const securedRefund = refundEntryOf(ledger, job.id, "Refund Secured Amount");
   const feeRefund = refundEntryOf(ledger, job.id, "Refund Service Fee");
-  // 两条分录的金额就是发布时付的 Job 价格与 Service Fee。
+  const paymentFeeRefund = refundEntryOf(ledger, job.id, "Refund Payment Fee");
+  // 三条分录的金额就是发布时付的 Job 价格、Service Fee 与支付手续费。
   expect(securedRefund.amount).toBe(paid.price);
   expect(feeRefund.amount).toBe(paid.fee);
+  expect(paymentFeeRefund.amount).toBe(paid.paymentFee);
   const refundByEntry = new Map(
     refunds.map((refund) => [refund.ledgerEntryId, refund]),
   );
   expect(refundByEntry.get(securedRefund.id)?.amount).toBe(securedRefund.amount);
   expect(refundByEntry.get(feeRefund.id)?.amount).toBe(feeRefund.amount);
-  return { refunds, securedRefund, feeRefund };
+  expect(refundByEntry.get(paymentFeeRefund.id)?.amount).toBe(
+    paymentFeeRefund.amount,
+  );
+  return { refunds, securedRefund, feeRefund, paymentFeeRefund };
 }
 
 /**
@@ -277,7 +284,7 @@ async function expectNoFurtherRefunds(
   expect(await refundRequestsFor(paymentIntent)).toEqual(refunds);
 }
 
-test("取消后退款：详情页取消先显示 Refund processing → 推进一次 → Stripe 桩按这张单的 PaymentIntent 收到 Job 价格、Service Fee 两笔退款，详情页显示 Refunded；再推进不重复退款（#1573、#1875）", async ({
+test("取消后退款：详情页取消先显示 Refund processing → 推进一次 → Stripe 桩按这张单的 PaymentIntent 收到 Job 价格、Service Fee、支付手续费三笔退款，详情页显示 Refunded；再推进不重复退款（#1573、#1875、#2967）", async ({
   page,
 }) => {
   const job = await publishE2eJob(
@@ -329,20 +336,22 @@ test("取消后退款：详情页取消先显示 Refund processing → 推进一
   await expect(statusBadge(page, "Cancelled")).toBeVisible();
 
   // 取消本身不碰 Stripe：服务进程收款开关关着，推进之前桩上这张单的
-  // PaymentIntent 一笔退款都没有（下面的 2 笔只能是推进发出去的）。
+  // PaymentIntent 一笔退款都没有（下面的 3 笔只能是推进发出去的）。
   expect(await refundRequestsFor(paid.paymentIntent)).toEqual([]);
 
   // 推进一次。
   const advancedAfter = await advanceOnce();
 
-  const { refunds, securedRefund, feeRefund } = await expectRefundsOnStub(
-    job,
-    paid,
-  );
-  // gateway_refunds 落了这两笔（分录 id、金额、PaymentIntent 一一对应）。
+  const { refunds, securedRefund, feeRefund, paymentFeeRefund } =
+    await expectRefundsOnStub(job, paid);
+  // gateway_refunds 落了这三笔（分录 id、金额、PaymentIntent 一一对应）。
   const expectedRecords = new Map([
     [securedRefund.id, [securedRefund.amount, paid.paymentIntent] as const],
     [feeRefund.id, [feeRefund.amount, paid.paymentIntent] as const],
+    [
+      paymentFeeRefund.id,
+      [paymentFeeRefund.amount, paid.paymentIntent] as const,
+    ],
   ]);
   expect(refundRecordsByEntry(await gatewayRefundsFor(job.id))).toEqual(
     expectedRecords,
@@ -398,7 +407,7 @@ test("取消后退款：详情页取消先显示 Refund processing → 推进一
   await expectNoFurtherRefunds(paid.paymentIntent, refunds, advancedAfter);
 
   const records = await gatewayRefundsFor(job.id);
-  expect(records).toHaveLength(2);
+  expect(records).toHaveLength(3);
   expect(refundRecordsByEntry(records)).toEqual(expectedRecords);
   // reference 是桩给的退款 id（网关 refund() 返回的就是它）。
   expect(
@@ -415,14 +424,16 @@ test("取消后退款：详情页取消先显示 Refund processing → 推进一
   );
   expect(shortfalls.rows).toEqual([]);
 
-  // 账本这张单抵平：SECURED 与 FEE 两个账户上该 Job 的净额都是 0。
+  // 账本这张单抵平：SECURED、FEE 与 PAYMENT_FEE 三个账户上该 Job 的净额
+  // 都是 0。
   expect(netForJob(job.id, await repo.listLedgerEntries())).toEqual({
     securedNet: 0,
     feeNet: 0,
+    paymentFeeNet: 0,
   });
 });
 
-test("过期后退款：开工时间到点 → 推进一次 → Job 过期，Stripe 桩按这张单的 PaymentIntent 收到 Job 价格、Service Fee 两笔退款，账本抵平；再推进不重复退款；详情页显示 Expired 与已退款两行金额（#1574）", async ({
+test("过期后退款：开工时间到点 → 推进一次 → Job 过期，Stripe 桩按这张单的 PaymentIntent 收到 Job 价格、Service Fee、支付手续费三笔退款，账本抵平；再推进不重复退款；详情页显示 Expired 与已退款两行金额（#1574，#2967）", async ({
   page,
 }) => {
   const job = await publishE2eJob(
@@ -432,7 +443,7 @@ test("过期后退款：开工时间到点 → 推进一次 → Job 过期，Str
   const paid = await paidIntentOf(job.id);
 
   // 夹具的开工时间在明天：改库挪到过去。Job 还是 open、账本没动，桩上
-  // 这张单也还没有退款——下面的过期和两笔退款只能是推进做出来的。
+  // 这张单也还没有退款——下面的过期和三笔退款只能是推进做出来的。
   await moveJobStartToPast(job.id);
   expect((await repo.getJob(job.id))?.status).toBe("open");
   expect(await refundRequestsFor(paid.paymentIntent)).toEqual([]);
@@ -447,10 +458,12 @@ test("过期后退款：开工时间到点 → 推进一次 → Job 过期，Str
     paid,
   );
 
-  // 账本这张单抵平：SECURED 与 FEE 两个账户上该 Job 的净额都是 0。
+  // 账本这张单抵平：SECURED、FEE 与 PAYMENT_FEE 三个账户上该 Job 的净额
+  // 都是 0。
   expect(netForJob(job.id, await repo.listLedgerEntries())).toEqual({
     securedNet: 0,
     feeNet: 0,
+    paymentFeeNet: 0,
   });
 
   await expectNoFurtherRefunds(paid.paymentIntent, refunds, advancedAfter);
@@ -545,10 +558,12 @@ test("Grab 后取消：取消金额卡先显示 Job 价格退款处理中 → �
   expect(records[0]!.amount).toBe(paid.price);
   expect(records[0]!.paymentIntentId).toBe(paid.paymentIntent);
 
-  // 账本这张单：SECURED 抵平；FEE 净额还是 Service Fee（Grab 后不退）。
+  // 账本这张单：SECURED 抵平；FEE 净额还是 Service Fee（Grab 后不退）；
+  // PAYMENT_FEE 净额还是支付手续费（随 Service Fee、以 Grab 为界，#2967）。
   expect(netForJob(job.id, await repo.listLedgerEntries())).toEqual({
     securedNet: 0,
     feeNet: paid.fee,
+    paymentFeeNet: paid.paymentFee,
   });
 
   // 推进后：卡里换成已退实际金额的一行，处理中行不再出现（验收标准 1

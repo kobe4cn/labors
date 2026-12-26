@@ -5232,7 +5232,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
   });
 
   /** 把一张 open 的单按真实的过期规则（jobExpiryRule，#391）推到 expired：
-   *  过期时按账本净额写 Job 价格、Service Fee 两笔退款分录。测试的
+   *  过期时按账本净额写 Job 价格、Service Fee、支付手续费三笔退款分录。测试的
    *  Marketplace 不注入 dueRules，所以直接调规则（规则自己不拿 advance
    *  锁，锁在 advanceToNow 里）。 */
   async function expireByRule(job: Job) {
@@ -5261,13 +5261,15 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
 
     expect(data.status).toBe("expired");
     expect(data.abandonedAfterStart).toBeNull();
-    // 金额取自账本的退款分录（过期整单退，含 Service Fee）：12000 与 600。
+    // 金额取自账本的退款分录（过期整单退，含 Service Fee）：12000 与 600；
+    // 另有一笔支付手续费退款 370（初始费率，#2967），不进 refund 卡片。
     const entries = (await workerRouteState.repo!.listLedgerEntries()).filter(
       (entry) => entry.jobId === job.id && entry.memo.startsWith("Refund "),
     );
     expect(entries.map((entry) => [entry.memo, entry.amount])).toEqual([
       ["Refund Secured Amount", 12000],
       ["Refund Service Fee", 600],
+      ["Refund Payment Fee", 370],
     ]);
     expect(data.refund).toEqual({
       // 还没有网关退款记录（调度没推进）：应退金额全部显示为处理中
@@ -11420,7 +11422,7 @@ describe("/requester/jobs/:jobId action：Organization 的单（Member 以 onBeh
     expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe(
       "cancelled",
     );
-    // open 单取消记整单两笔退款（Job 价格 + Service Fee）。
+    // open 单取消记整单三笔退款（Job 价格 + Service Fee + 支付手续费，#2967）。
     expect(await jobLedger(job.id)).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -11428,9 +11430,10 @@ describe("/requester/jobs/:jobId action：Organization 的单（Member 以 onBeh
           amount: 12000,
         }),
         expect.objectContaining({ memo: "Refund Service Fee", amount: 600 }),
+        expect.objectContaining({ memo: "Refund Payment Fee", amount: 370 }),
       ]),
     );
-    expect((await jobLedger(job.id)).length).toBe(ledgerBefore + 2);
+    expect((await jobLedger(job.id)).length).toBe(ledgerBefore + 3);
   });
 
   it("Member 确认验收：302 回本页，Assignment 推进 accepted、账本记 Acceptance（onBehalfOf）", async () => {

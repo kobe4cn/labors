@@ -544,6 +544,8 @@ test("误判裁定场景：Operator 裁定误判成立后 Worker 的 Reliability
   ).toEqual([
     { from: `SECURED:${job.id}`, amount: 12000, memo: "Refund Secured Amount" },
     { from: "FEE", amount: 600, memo: "Refund Service Fee" },
+    // 退 Service Fee 时一并退支付手续费（#2967，ADR 0033 §6）：370。
+    { from: "PAYMENT_FEE", amount: 370, memo: "Refund Payment Fee" },
   ]);
 
   const requesterContext = await browser.newContext({
