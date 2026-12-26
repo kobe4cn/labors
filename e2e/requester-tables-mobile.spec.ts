@@ -71,6 +71,24 @@ async function assertNoHorizontalOverflow(page: Page): Promise<void> {
   await expect.poll(() => overflowOf(page.locator("main"))).toBeLessThanOrEqual(0);
   const rootWrap = page.locator("body > div.flex.min-h-0");
   await expect.poll(() => overflowOf(rootWrap)).toBeLessThanOrEqual(0);
+  // 页内可横滚容器也算溢出：R5-16 的症状正是表格在 DataTable 的
+  // overflow-auto 外层里横滚，main 本身量不出来。
+  await expect
+    .poll(() =>
+      page.locator("main").evaluate((m) =>
+        Math.max(
+          0,
+          ...Array.from(m.querySelectorAll<HTMLElement>("*"))
+            .filter(
+              (el) =>
+                el.offsetParent !== null &&
+                /auto|scroll/.test(getComputedStyle(el).overflowX),
+            )
+            .map((el) => el.scrollWidth - el.clientWidth),
+        ),
+      ),
+    )
+    .toBeLessThanOrEqual(0);
 }
 
 test("Favorites 名单与 Organization 工单页手机窄屏：卡片列表、页面不横滚，桌面仍是表格（R5-16）", async ({
@@ -174,6 +192,14 @@ test("Favorites 名单与 Organization 工单页手机窄屏：卡片列表、�
         ).toBeVisible();
         await expect(favRow.getByRole("button", { name: "Remove" })).toBeVisible();
         await expect(favoritesPage.locator("ul.md\\:hidden")).not.toBeVisible();
+        await takeShot(
+          testInfo,
+          `requester-favorites-3033-${device.key}.png`,
+          favoritesPage,
+          device.viewport,
+          device.dpr,
+          favRow,
+        );
       }
 
       // Organization jobs：手机从底部导航「企业」进组织列表，再进本组织的
@@ -242,6 +268,14 @@ test("Favorites 名单与 Organization 工单页手机窄屏：卡片列表、�
           orgRow.locator(`a[href="/requester/jobs/${orgJob.id}"]`),
         ).toBeVisible();
         await expect(orgJobsPage.locator("ul.md\\:hidden")).not.toBeVisible();
+        await takeShot(
+          testInfo,
+          `org-jobs-3033-${device.key}.png`,
+          orgJobsPage,
+          device.viewport,
+          device.dpr,
+          orgRow,
+        );
       }
     } finally {
       await context.close();
