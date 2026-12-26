@@ -1,0 +1,1 @@
+ALTER TABLE "warranty_claims" ADD COLUMN "guaranteed_by" text;

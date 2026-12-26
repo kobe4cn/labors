@@ -140,9 +140,10 @@ export function ledgerAccountKind(account: string): LedgerAccountKind {
 
 /** memo → 类型键：生产里出现过的分录各归各位，Refund / Dispute / Top-up
  *  按前缀（同一动作的变体文案一起收进来），其余归 other。
- *  质保分录（app/core/warranty-claim.ts）的 memo 拼了 claim id、workerId、
- *  operatorId：必须按前缀收成自己的类型键，不能落到 other（other 会原样
- *  下发 memo，把 id 暴露出去，验收标准 2）。 */
+ *  质保分录（app/core/warranty-claim.ts）的 memo 拼了 claim id、workerId
+ * （Guarantee 分录 R5-19 起不再拼 operatorId，存量的还带）：必须按前缀
+ *  收成自己的类型键，不能落到 other（other 会原样下发 memo，把 id 暴露
+ *  出去，验收标准 2）。 */
 export function jobLedgerTypeKey(memo: string): JobLedgerTypeKey {
   if (memo === "Secured Amount") return "securedAmount";
   if (memo === "Service Fee") return "serviceFee";
