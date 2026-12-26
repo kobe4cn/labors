@@ -4,7 +4,9 @@
 // 空值 / 脏值一律 403（在读表单之前判断，带非法返修费、发不出表单的请求体
 // 也是 403 不是 400），外站 Origin 403，拒绝路径 Claim 与返修单都不变。
 // 另派的字段错误（返修费、被指派的 Worker）是 400 + 错误键，Claim 不变、
-// 不留返修单；按过期页面提交 409；Claim 不存在 404。loader 契约（含
+// 不留返修单；按过期页面提交 409；Claim 不存在 404。成功后的 PRG 重定向
+// 与取消提交保留 ?from=all 来源（#2985）：只有 from 是 all 才带上，原值
+// 不回显。loader 契约（含
 // isFinance / canAssign / canCancel 的下发）在 operator.warranty-claims.test.ts，
 // 这里只测 action 接线，以及普通运营的详情页不出两个表单。mock 与夹具照
 // operator.warranty-claims.test.ts 与 operator.disputes.$assignmentId.test.ts。
@@ -13,7 +15,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 
 import type { Route } from "./+types/operator.warranty-claims.$claimId";
-import OperatorWarrantyClaimDetailPage from "./operator.warranty-claims.$claimId";
+import OperatorWarrantyClaimDetailPage, {
+  claimDetailHref,
+} from "./operator.warranty-claims.$claimId";
 import { InMemoryRepository } from "../core/fakes";
 import {
   InMemoryWarrantyClaimStore,
@@ -309,10 +313,12 @@ function actionArgs(
   claimId: string,
   body: BodyInit,
   headers: Record<string, string> = {},
+  // URL 的 query 部分：来源（?from=…）测试拼在详情页地址后面（#2985）。
+  suffix = "",
 ): Route.ActionArgs {
   return {
     request: new Request(
-      `http://x/operator/warranty-claims/${encodeURIComponent(claimId)}`,
+      `http://x/operator/warranty-claims/${encodeURIComponent(claimId)}${suffix}`,
       { method: "post", body, headers },
     ),
     params: { claimId },
@@ -320,10 +326,14 @@ function actionArgs(
   } as Route.ActionArgs;
 }
 
-function loaderArgs(claimId: string, cookie: string): Route.LoaderArgs {
+function loaderArgs(
+  claimId: string,
+  cookie: string,
+  suffix = "",
+): Route.LoaderArgs {
   return {
     request: new Request(
-      `http://x/operator/warranty-claims/${encodeURIComponent(claimId)}`,
+      `http://x/operator/warranty-claims/${encodeURIComponent(claimId)}${suffix}`,
       { headers: { Cookie: cookie } },
     ),
     params: { claimId },
@@ -562,6 +572,28 @@ const BAD_INTENTS: ReadonlyArray<readonly [string, (form: FormData) => void]> = 
   ["重复键", (form) => void form.append("intent", "assign")],
 ];
 
+/**
+ * from 的非法值（#2985）：照 operator.warranty-claims.test.ts 的 suffixes
+ * ——大小写、空白、控制字符、路径、绝对地址、全角、空串、超长、多值，
+ * 一律按没有来源处理，重定向不带 query。
+ */
+const FROM_SUFFIXES: readonly string[] = [
+  "?from=ALL",
+  "?from=%20all",
+  "?from=all%20",
+  "?from=%09all",
+  "?from=%0Aall",
+  "?from=%0Dall",
+  "?from=%00",
+  "?from=%7F",
+  "?from=//all",
+  "?from=https://evil.example",
+  "?from=ａｌｌ",
+  "?from=",
+  `?from=${"a".repeat(400)}`,
+  "?from=all&from=all",
+];
+
 describe("action：另派返修", () => {
   it("finance 另派：302 回本页，Claim 变 reassigned，落一张 assigned 的返修单，不记账", async () => {
     const claimId = await seedRefused();
@@ -588,6 +620,38 @@ describe("action：另派返修", () => {
     });
     // 只占用 Guarantee 额度、不记账（ADR 0004：返修费在 Requester 确认后入账）。
     expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+  });
+
+  it("finance 带 ?from=all 另派：302 回带 ?from=all 的本页，来源保留", async () => {
+    const claimId = await seedRefused();
+    const route = await loadRoute();
+    const cookie = await financeCookie();
+
+    const result = await route.action(
+      actionArgs(claimId, validAssignForm(), sameOrigin(cookie), "?from=all"),
+    );
+
+    expect(redirectOf(result)).toEqual({
+      status: 302,
+      location: `/operator/warranty-claims/${claimId}?from=all`,
+    });
+    expect((await claimStatus(claimId))?.status).toBe("reassigned");
+  });
+
+  it.each(FROM_SUFFIXES)("另派 %s：302 回不带 query 的本页，非法来源丢弃", async (suffix) => {
+    const claimId = await seedRefused();
+    const route = await loadRoute();
+    const cookie = await financeCookie();
+
+    const result = await route.action(
+      actionArgs(claimId, validAssignForm(), sameOrigin(cookie), suffix),
+    );
+
+    expect(redirectOf(result)).toEqual({
+      status: 302,
+      location: `/operator/warranty-claims/${claimId}`,
+    });
+    expect((await claimStatus(claimId))?.status).toBe("reassigned");
   });
 
   it("timedOut 的 Claim 同样能另派：302 回本页，Claim 变 reassigned", async () => {
@@ -869,6 +933,52 @@ describe("action：取消另派", () => {
     },
   );
 
+  it("finance 带 ?from=all 取消：302 回带 ?from=all 的本页，来源保留", async () => {
+    const claimId = await seedRefused();
+    await seedRepair(claimId);
+    const route = await loadRoute();
+    const cookie = await financeCookie();
+    const repairId = (await repairOf(claimId))?.id;
+    if (repairId === undefined) {
+      throw new Error("夹具里没有返修单");
+    }
+
+    const result = await route.action(
+      actionArgs(claimId, cancelForm(repairId), sameOrigin(cookie), "?from=all"),
+    );
+
+    expect(redirectOf(result)).toEqual({
+      status: 302,
+      location: `/operator/warranty-claims/${claimId}?from=all`,
+    });
+    expect((await claimStatus(claimId))?.status).toBe("refused");
+    expect(await repairOf(claimId)).toMatchObject({
+      id: repairId,
+      status: "cancelled",
+    });
+  });
+
+  it.each(FROM_SUFFIXES)("取消 %s：302 回不带 query 的本页，非法来源丢弃", async (suffix) => {
+    const claimId = await seedRefused();
+    await seedRepair(claimId);
+    const route = await loadRoute();
+    const cookie = await financeCookie();
+    const repairId = (await repairOf(claimId))?.id;
+    if (repairId === undefined) {
+      throw new Error("夹具里没有返修单");
+    }
+
+    const result = await route.action(
+      actionArgs(claimId, cancelForm(repairId), sameOrigin(cookie), suffix),
+    );
+
+    expect(redirectOf(result)).toEqual({
+      status: 302,
+      location: `/operator/warranty-claims/${claimId}`,
+    });
+    expect((await claimStatus(claimId))?.status).toBe("refused");
+  });
+
   it("返修单已提交（submitted）：页面 canCancel 是 false，finance 也没有取消入口", async () => {
     const claimId = await seedRefused();
     await seedRepair(claimId);
@@ -998,6 +1108,8 @@ const DETAIL: LoaderData = {
   lang: "en",
   // 默认队列（不带 ?from）的返回链接（#2983）。
   backHref: "/operator/warranty-claims",
+  // 来源不是「全部」视图（#2985）。
+  fromAll: false,
   claimId: "c-1",
   jobId: "job-1",
   title: "Garden tidy-up",
@@ -1031,7 +1143,12 @@ const ASSIGNED_REPAIR = {
 } as const;
 
 /** 用 loader 的真实输出渲染（静态标记；关着的 <dialog> 也在标记里）。 */
-function renderPage(loaderData: LoaderData, actionData?: unknown): string {
+function renderPage(
+  loaderData: LoaderData,
+  actionData?: unknown,
+  // 页面地址（含 query）：另派表单的提交目标由它解析（useFormAction）。
+  path = "/operator/warranty-claims/c-1",
+): string {
   const Stub = createRoutesStub([
     {
       id: "routes/operator.warranty-claims.$claimId",
@@ -1041,7 +1158,7 @@ function renderPage(loaderData: LoaderData, actionData?: unknown): string {
   ]);
   return renderToStaticMarkup(
     <Stub
-      initialEntries={["/operator/warranty-claims/c-1"]}
+      initialEntries={[path]}
       hydrationData={{
         loaderData: {
           "routes/operator.warranty-claims.$claimId": loaderData,
@@ -1057,8 +1174,12 @@ function renderPage(loaderData: LoaderData, actionData?: unknown): string {
 }
 
 /** 在手拼的 DETAIL 上改几项再渲染。 */
-function renderDetail(overrides: Partial<LoaderData> = {}, actionData?: unknown): string {
-  return renderPage({ ...DETAIL, ...overrides }, actionData);
+function renderDetail(
+  overrides: Partial<LoaderData> = {},
+  actionData?: unknown,
+  path = "/operator/warranty-claims/c-1",
+): string {
+  return renderPage({ ...DETAIL, ...overrides }, actionData, path);
 }
 
 /** 标签里的文本（去掉嵌套标签）。 */
@@ -1135,6 +1256,11 @@ function describedTexts(html: string, inputName: string): string[] {
 
 function inputTags(html: string): string[] {
   return [...html.matchAll(/<input([^>]*)>/g)].map((match) => match[1]);
+}
+
+/** 所有 <form> 的属性串（另派表单的提交目标断言用）。 */
+function formTags(html: string): string[] {
+  return [...html.matchAll(/<form([^>]*)>/g)].map((match) => match[1]);
 }
 
 describe("详情页（loader → 页面）：非财务的 Operator 看不到两个表单", () => {
@@ -1574,5 +1700,87 @@ describe("/operator/warranty-claims/:claimId 渲染：处理表单只对财务�
     expect(refused).toContain(">工人 id</label>");
     expect(refused).toContain(">返修费（NZD）</label>");
     expect(buttons(reassigned)).toEqual(["取消另派", "取消", "取消另派"]);
+  });
+});
+
+describe("claimDetailHref（动作后回本页的地址，#2985）", () => {
+  it("from 是 all：带常量 ?from=all，重定向与取消提交的来源保留", () => {
+    expect(claimDetailHref("c-1", true)).toBe(
+      "/operator/warranty-claims/c-1?from=all",
+    );
+  });
+
+  it("from 不是 all：不带 query，地址与现状一致", () => {
+    expect(claimDetailHref("c-1", false)).toBe("/operator/warranty-claims/c-1");
+  });
+
+  it("claimId 转义后再拼：id 不直接进地址", () => {
+    expect(claimDetailHref("c 1", true)).toBe(
+      "/operator/warranty-claims/c%201?from=all",
+    );
+  });
+});
+
+describe("loader 下发来源（#2985）", () => {
+  it("带 ?from=all：fromAll 是 true，返回链接指向 ?view=all", async () => {
+    const claimId = await seedRefused();
+    const route = await loadRoute();
+    const cookie = await financeCookie();
+
+    const page = await route.loader(loaderArgs(claimId, cookie, "?from=all"));
+
+    expect(page.fromAll).toBe(true);
+    expect(page.backHref).toBe("/operator/warranty-claims?view=all");
+  });
+
+  it("不带 from：fromAll 是 false，返回链接指向默认队列", async () => {
+    const claimId = await seedRefused();
+    const route = await loadRoute();
+    const cookie = await financeCookie();
+
+    const page = await route.loader(loaderArgs(claimId, cookie));
+
+    expect(page.fromAll).toBe(false);
+    expect(page.backHref).toBe("/operator/warranty-claims");
+  });
+});
+
+describe("渲染：另派表单的提交目标沿用来源（#2985）", () => {
+  /** 另派表单的 action 属性（页面上恰好一个 <form> 时）。 */
+  function formAction(html: string): string | undefined {
+    expect(formTags(html)).toHaveLength(1);
+    return formTags(html)[0].match(/\saction="([^"]*)"/)?.[1];
+  }
+
+  it("带 ?from=all：提交目标带 ?from=all，返回链接指向 ?view=all", () => {
+    const html = renderDetail(
+      {
+        fromAll: true,
+        backHref: "/operator/warranty-claims?view=all",
+        isFinance: true,
+        canAssign: true,
+      },
+      undefined,
+      "/operator/warranty-claims/c-1?from=all",
+    );
+
+    expect(links(html)).toContainEqual({
+      href: "/operator/warranty-claims?view=all",
+      label: "Back to warranty claims",
+    });
+    // <Form> 没写 action：useFormAction 沿用当前 query，来源随提交带给
+    // action（无 action 时解析不出目标、POST 发不出去的问题只出现在
+    // useSubmit 的显式 action 上）。
+    expect(formAction(html)).toBe("/operator/warranty-claims/c-1?from=all");
+  });
+
+  it("不带 from：提交目标不带 query，返回链接指向默认队列", () => {
+    const html = renderDetail({ isFinance: true, canAssign: true });
+
+    expect(links(html)).toContainEqual({
+      href: "/operator/warranty-claims",
+      label: "Back to warranty claims",
+    });
+    expect(formAction(html)).toBe("/operator/warranty-claims/c-1");
   });
 });

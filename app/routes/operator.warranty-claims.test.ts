@@ -893,8 +893,9 @@ describe("/operator/warranty-claims/:claimId loader：详情", () => {
 
     expect(data).toEqual({
       lang: "en",
-      // 默认队列（不带 ?from）：返回链接不带 query（#2983）。
+      // 默认队列（不带 ?from）：返回链接不带 query（#2983），fromAll 是 false。
       backHref: "/operator/warranty-claims",
+      fromAll: false,
       claimId: claim.id,
       jobId: jobId,
       title: "Fix kitchen tap",
@@ -937,6 +938,7 @@ describe("/operator/warranty-claims/:claimId loader：详情", () => {
     expect(data).toEqual({
       lang: "en",
       backHref: "/operator/warranty-claims",
+      fromAll: false,
       claimId: claim.id,
       jobId: jobId,
       title: "Fix kitchen tap",
@@ -1025,6 +1027,7 @@ describe("/operator/warranty-claims/:claimId loader：详情", () => {
     expect(data).toEqual({
       lang: "zh-CN",
       backHref: "/operator/warranty-claims",
+      fromAll: false,
       claimId: claim.id,
       jobId: jobId,
       title: "Fix kitchen tap",
