@@ -77,13 +77,14 @@ describe("warrantyDisputeEvidenceView：字段组装", () => {
     ).toBe(t("zh-CN", "operator.warranty.claimStatus.refused"));
   });
 
-  // claimStatusLabelKey 只给 refused / timedOut / reassigned 配了文案；
-  // 其余状态（含结案的 closed）下发 null，页面出兜底文案，不自己造词。
-  it("队列外的状态没有文案：statusLabel 为 null", () => {
+  // #2950 起 claimStatusLabelKey 九种状态都有键：closed 走统一键，不再
+  // 下发 null（页面兜底文案只对 statusLabel 为 null 的历史调用生效）。
+  it("closed 状态走统一的 claimStatus 键，不下发 null", () => {
     const claim = { ...CLAIM, id: "claim-1", status: "closed" as const };
     const dispute = { ...DISPUTE, id: "dispute-1" };
     const view = warrantyDisputeEvidenceView(claim, dispute, "Alice", "en");
-    expect(view.statusLabel).toBeNull();
+    expect(view.statusLabel).toBe(t("en", "operator.warranty.claimStatus.closed"));
+    expect(view.statusLabel).toBe("Closed");
   });
 
   // 退款裁决经财务确认后 Claim 变成 guaranteed（#2109）：文案与

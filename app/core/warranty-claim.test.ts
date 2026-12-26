@@ -3231,6 +3231,43 @@ describe("运营后台的队列与详情（listOperatorQueue / getForOperator，
     }
   });
 
+  // #2950「全部」视图的入口：不走队列的状态过滤，store 里所有状态的
+  // Claim 都出来（排序口径与 listOperatorQueue 相同，按 seq）。
+  it("listAllForOperator：队列外的状态（open / accepted / repairSubmitted / closed）也出现，七张全出", async () => {
+    const { claims, store, reassigned, timedOutClaim, refusedClaim2, openClaim, acceptedClaim, submittedClaim, closedClaim } =
+      await seedQueue();
+
+    const all = await claims.listAllForOperator();
+
+    expect(all).toHaveLength(7);
+    const ids = all.map((claim) => claim.id);
+    for (const claim of [reassigned, timedOutClaim, refusedClaim2, openClaim, acceptedClaim, submittedClaim, closedClaim]) {
+      expect(ids).toContain(claim.id);
+    }
+    // 与 store 的全状态查询同一口径（同一批记录、同一排序）。
+    expect(ids).toEqual(
+      (
+        await store.listByStatuses([
+          "open",
+          "accepted",
+          "repairSubmitted",
+          "closed",
+          "refused",
+          "timedOut",
+          "guaranteed",
+          "recoveryEscalated",
+          "reassigned",
+        ])
+      ).map((claim) => claim.id),
+    );
+    // 队列外四种的行里状态原样保留（页面按它出文案）。
+    const byStatus = new Map(all.map((claim) => [claim.status, claim]));
+    expect(byStatus.get("open")?.id).toBe(openClaim.id);
+    expect(byStatus.get("accepted")?.id).toBe(acceptedClaim.id);
+    expect(byStatus.get("repairSubmitted")?.id).toBe(submittedClaim.id);
+    expect(byStatus.get("closed")?.id).toBe(closedClaim.id);
+  });
+
   it("getForOperator：有返修单时带上最新一张", async () => {
     const { claims, store, reassigned } = await seedQueue();
 

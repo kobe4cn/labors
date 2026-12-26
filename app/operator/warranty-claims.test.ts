@@ -1,18 +1,21 @@
 // listWarrantyClaimRows / loadWarrantyClaimDetail 的契约（#1544，质保
-// 4a/6）：行按提出时间倒序、只有队列内的三种状态、标题取不到回落 jobId；
-// 查库次数固定，不随 Claim 数量增长（#1544 验收标准 3，写法照
+// 4a/6；「全部」视图在 #2950）：行按提出时间倒序、queue 视图只有队列内的
+// 三种状态（all 视图九种都有）、标题取不到回落 jobId；查库次数固定，不随
+// Claim 数量增长（#1544 验收标准 3，写法照
 // app/operator/disputes.test.ts 的「查库次数固定」）。
 import { describe, expect, it } from "vitest";
 
 import type {
-  OperatorQueueClaimStatus,
   WarrantyClaim,
+  WarrantyClaimStatus,
   WarrantyRepair,
 } from "../core/warranty-claim";
+import { ALL_WARRANTY_CLAIM_STATUSES } from "../core/warranty-claim";
 import {
   claimStatusLabelKey,
   listWarrantyClaimRows,
   loadWarrantyClaimDetail,
+  parseClaimView,
   repairStatusLabelKey,
   supportedLang,
 } from "./warranty-claims";
@@ -40,7 +43,12 @@ function claim(
 
 /** 计数替身：记下每次调用的次数与入参（写法同 disputes.test.ts）。 */
 function countingDeps(claims: readonly WarrantyClaim[]) {
-  const calls = { listOperatorQueue: 0, getForOperator: 0, getJobTitles: 0 };
+  const calls = {
+    listOperatorQueue: 0,
+    listAllForOperator: 0,
+    getForOperator: 0,
+    getJobTitles: 0,
+  };
   const titleIdBatches: string[][] = [];
   return {
     calls,
@@ -60,6 +68,10 @@ function countingDeps(claims: readonly WarrantyClaim[]) {
     claims: {
       async listOperatorQueue() {
         calls.listOperatorQueue += 1;
+        return [...claims];
+      },
+      async listAllForOperator() {
+        calls.listAllForOperator += 1;
         return [...claims];
       },
       async getForOperator(claimId: string) {
@@ -93,7 +105,7 @@ const REPAIR_BY_CLAIM = new Map<string, WarrantyRepair>([
   ],
 ]);
 
-describe("listWarrantyClaimRows", () => {
+describe("listWarrantyClaimRows（view=queue，默认）", () => {
   it("行字段齐、按提出时间倒序；listOperatorQueue 与 getJobTitles 各 1 次", async () => {
     const claims = [
       claim("c-old", { raisedAt: new Date(T0.getTime() + 60_000) }),
@@ -112,10 +124,11 @@ describe("listWarrantyClaimRows", () => {
     const { calls, titleIdBatches, repo, claims: facade } =
       countingDeps(claims);
 
-    const rows = await listWarrantyClaimRows(repo, facade);
+    const rows = await listWarrantyClaimRows(repo, facade, "queue");
 
     expect(calls).toEqual({
       listOperatorQueue: 1,
+      listAllForOperator: 0,
       getForOperator: 0,
       getJobTitles: 1,
     });
@@ -173,7 +186,7 @@ describe("listWarrantyClaimRows", () => {
     ];
     const { repo, claims: facade } = countingDeps(claims);
 
-    const rows = await listWarrantyClaimRows(repo, facade);
+    const rows = await listWarrantyClaimRows(repo, facade, "queue");
 
     // 先断言恰好一行，下面的「不出现」才有定位（#1101）
     expect(rows).toHaveLength(1);
@@ -188,13 +201,23 @@ describe("listWarrantyClaimRows", () => {
       ),
     );
 
-    const oneRows = await listWarrantyClaimRows(one.repo, one.claims);
-    const manyRows = await listWarrantyClaimRows(many.repo, many.claims);
+    const oneRows = await listWarrantyClaimRows(one.repo, one.claims, "queue");
+    const manyRows = await listWarrantyClaimRows(many.repo, many.claims, "queue");
 
     expect(oneRows).toHaveLength(1);
     expect(manyRows).toHaveLength(60);
-    expect(one.calls).toEqual({ listOperatorQueue: 1, getForOperator: 0, getJobTitles: 1 });
-    expect(many.calls).toEqual({ listOperatorQueue: 1, getForOperator: 0, getJobTitles: 1 });
+    expect(one.calls).toEqual({
+      listOperatorQueue: 1,
+      listAllForOperator: 0,
+      getForOperator: 0,
+      getJobTitles: 1,
+    });
+    expect(many.calls).toEqual({
+      listOperatorQueue: 1,
+      listAllForOperator: 0,
+      getForOperator: 0,
+      getJobTitles: 1,
+    });
     // 多条时仍按提出时间倒序：最新的在最上
     expect(manyRows[0]?.claimId).toBe("c-59");
     expect(manyRows.at(-1)?.claimId).toBe("c-0");
@@ -203,10 +226,68 @@ describe("listWarrantyClaimRows", () => {
   it("没有行时不查标题", async () => {
     const { calls, repo, claims } = countingDeps([]);
 
-    const rows = await listWarrantyClaimRows(repo, claims);
+    const rows = await listWarrantyClaimRows(repo, claims, "queue");
 
     expect(rows).toEqual([]);
-    expect(calls).toEqual({ listOperatorQueue: 1, getForOperator: 0, getJobTitles: 0 });
+    expect(calls).toEqual({
+      listOperatorQueue: 1,
+      listAllForOperator: 0,
+      getForOperator: 0,
+      getJobTitles: 0,
+    });
+  });
+});
+
+describe("listWarrantyClaimRows（view=all，#2950）", () => {
+  it("九种状态的 Claim 都出行、状态原样带出，按提出时间倒序；listAllForOperator 与 getJobTitles 各 1 次、不走 listOperatorQueue", async () => {
+    const raisedAts: WarrantyClaimStatus[] = [
+      "open",
+      "accepted",
+      "repairSubmitted",
+      "closed",
+      "refused",
+      "timedOut",
+      "guaranteed",
+      "recoveryEscalated",
+      "reassigned",
+    ];
+    const claims = raisedAts.map((status, index) =>
+      claim(`c-${status}`, {
+        status,
+        raisedAt: new Date(T0.getTime() + index * 60_000),
+      }),
+    );
+    const { calls, repo, claims: facade } = countingDeps(claims);
+
+    const rows = await listWarrantyClaimRows(repo, facade, "all");
+
+    expect(calls).toEqual({
+      listOperatorQueue: 0,
+      listAllForOperator: 1,
+      getForOperator: 0,
+      getJobTitles: 1,
+    });
+    expect(rows).toHaveLength(9);
+    // 队列外的状态也在行里，状态原样带出（页面按它出文案）。
+    expect(rows.map((row) => [row.claimId, row.status])).toEqual(
+      raisedAts
+        .map((status, index) => [`c-${status}`, status])
+        .reverse(),
+    );
+  });
+
+  it("没有行时不查标题", async () => {
+    const { calls, repo, claims } = countingDeps([]);
+
+    const rows = await listWarrantyClaimRows(repo, claims, "all");
+
+    expect(rows).toEqual([]);
+    expect(calls).toEqual({
+      listOperatorQueue: 0,
+      listAllForOperator: 1,
+      getForOperator: 0,
+      getJobTitles: 0,
+    });
   });
 });
 
@@ -229,7 +310,12 @@ describe("loadWarrantyClaimDetail", () => {
       claim: refused,
       title: "title-job-c-refused",
     });
-    expect(calls).toEqual({ listOperatorQueue: 0, getForOperator: 2, getJobTitles: 2 });
+    expect(calls).toEqual({
+      listOperatorQueue: 0,
+      listAllForOperator: 0,
+      getForOperator: 2,
+      getJobTitles: 2,
+    });
     expect(titleIdBatches).toEqual([["job-c-reassigned"], ["job-c-refused"]]);
   });
 
@@ -239,7 +325,12 @@ describe("loadWarrantyClaimDetail", () => {
     const detail = await loadWarrantyClaimDetail(repo, claims, "no-such-claim");
 
     expect(detail).toBeUndefined();
-    expect(calls).toEqual({ listOperatorQueue: 0, getForOperator: 1, getJobTitles: 0 });
+    expect(calls).toEqual({
+      listOperatorQueue: 0,
+      listAllForOperator: 0,
+      getForOperator: 1,
+      getJobTitles: 0,
+    });
   });
 });
 
@@ -256,26 +347,27 @@ describe("claimStatusLabelKey / repairStatusLabelKey（状态文案键）", () =
     );
   });
 
-  // 详情页用 store.get 取，可能拿到队列外的 Claim：那几种状态没有文案，
-  // 返回 undefined，页面不出状态行（不自己造词，留给 #1546 / #1337）。
-  // satisfies 逼着这张表列全：以后 Claim 加了新状态而没归进队列，这里
-  // 类型报错。
-  const OUTSIDE_QUEUE = {
-    open: true,
-    accepted: true,
-    repairSubmitted: true,
-    closed: true,
-    guaranteed: true,
-    recoveryEscalated: true,
-  } as const satisfies Record<
-    Exclude<WarrantyClaim["status"], OperatorQueueClaimStatus>,
-    true
-  >;
-
-  it("队列外的六种状态没有文案键", () => {
-    for (const status of Object.keys(OUTSIDE_QUEUE) as WarrantyClaim["status"][]) {
-      expect(claimStatusLabelKey(status)).toBeUndefined();
+  // #2950 起九种状态全覆盖（全部视图与详情页都要出文案）：每种状态有键、
+  // 且键互不相同。ALL_WARRANTY_CLAIM_STATUSES 与 WarrantyClaimStatus 的
+  // 一致性在 core 用类型断言守住；这里运行时再核一遍两处（键表与状态
+  // 清单）都没有漏。
+  it("九种状态各有文案键，键互不相同，与 core 的全状态清单一致", () => {
+    const keys = ALL_WARRANTY_CLAIM_STATUSES.map(claimStatusLabelKey);
+    expect(new Set(ALL_WARRANTY_CLAIM_STATUSES).size).toBe(9);
+    expect(new Set(keys).size).toBe(9);
+    for (const key of keys) {
+      expect(key).toMatch(/^operator\.warranty\.claimStatus\./);
     }
+    // 队列三种状态的键名与状态同名（detailStatus 之外的老约定）。
+    expect(claimStatusLabelKey("refused")).toBe(
+      "operator.warranty.claimStatus.refused",
+    );
+    expect(claimStatusLabelKey("timedOut")).toBe(
+      "operator.warranty.claimStatus.timedOut",
+    );
+    expect(claimStatusLabelKey("reassigned")).toBe(
+      "operator.warranty.claimStatus.reassigned",
+    );
   });
 
   it("返修单的五种状态各有文案键", () => {
@@ -294,6 +386,27 @@ describe("claimStatusLabelKey / repairStatusLabelKey（状态文案键）", () =
     expect(repairStatusLabelKey("cancelled")).toBe(
       "operator.warranty.repair.status.cancelled",
     );
+  });
+});
+
+describe("parseClaimView（?view= 白名单）", () => {
+  it("只认 all：返回 all", () => {
+    expect(parseClaimView("all")).toBe("all");
+  });
+
+  // 白名单外的值一律回落默认队列，不回 400（写法照 parseStatusFilter 的
+  // 用例口径）。
+  it.each([
+    ["缺省（null）", null],
+    ["空串", ""],
+    ["只有空白", " all "],
+    ["大小写不对", "ALL"],
+    ["别的词", "history"],
+    ["数字", 1],
+    ["数组", ["all"]],
+    ["对象", {}],
+  ])("%s：回落 queue", (_label, value) => {
+    expect(parseClaimView(value)).toBe("queue");
   });
 });
 
