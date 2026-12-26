@@ -192,9 +192,20 @@ async function openOperatorClaim(
   });
   await expect(title).toHaveCount(1);
   await title.click();
+  // 全部视图的行带 ?from=all（#2983）：详情页照它把返回链接带回 ?view=all。
   await expect(page).toHaveURL(
-    new RegExp(`/operator/warranty-claims/${claimId}$`),
+    new RegExp(
+      `/operator/warranty-claims/${claimId}${view === "all" ? "\\?from=all" : ""}$`,
+    ),
   );
+  if (view === "all") {
+    const back = page.getByRole("link", { name: "Back to warranty claims" });
+    await expect(back).toHaveCount(1);
+    await expect(back).toHaveAttribute(
+      "href",
+      "/operator/warranty-claims?view=all",
+    );
+  }
 }
 
 /** 列表页里标题为 title 的分组（<section> 里一个 h2）。 */
@@ -878,6 +889,27 @@ test.describe.serial("质保走通检查", () => {
       page: operator,
       enter: () => openOperatorClaim(operator, job, claimId, "all"),
       verify: () => expectOperatorRepairEvidence(operator, job),
+      // 返回链接跟随来源（#2983）：从全部视图进来的，点「Back to warranty
+      // claims」回到 ?view=all，「All」带 aria-current，页头是全部视图的说明。
+      act: async () => {
+        await Promise.all([
+          operator.waitForURL(/\/operator\/warranty-claims\?view=all$/),
+          operator
+            .getByRole("link", { name: "Back to warranty claims" })
+            .click(),
+        ]);
+        await expect(
+          operator
+            .getByRole("navigation", { name: "Filter warranty claims" })
+            .getByRole("link", { name: "All", exact: true }),
+        ).toHaveAttribute("aria-current", "page");
+        await expect(
+          operator.getByText(
+            "All warranty claims, including redone and closed ones.",
+            { exact: true },
+          ),
+        ).toBeVisible();
+      },
     });
   });
 

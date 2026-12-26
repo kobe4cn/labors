@@ -82,6 +82,15 @@ function filterNav(html: string): string {
   return html.slice(start, end);
 }
 
+/** PageHeader 的说明元素（<p class="mt-1 …">，整页恰好一个）：完整文案断言用。 */
+function headerDescription(html: string): string {
+  const matches = [
+    ...html.matchAll(/<p class="mt-1 text-sm text-muted-foreground">([\s\S]*?)<\/p>/g),
+  ];
+  expect(matches).toHaveLength(1);
+  return text(matches[0]![1]!);
+}
+
 /** 切出确认弹窗（<dialog>…</dialog>），断言限定在弹窗内。 */
 function dialogMarkup(html: string): string {
   const start = html.indexOf("<dialog");
@@ -131,6 +140,8 @@ function renderList(
 // 返修单带 id；表单入口的三个开关也是 loader 下发的）。
 const DETAIL = {
   lang: "en" as Lang,
+  // 返回队列的链接（#2983）：loader 按来源 ?from=all 拼好，默认队列不带 query。
+  backHref: "/operator/warranty-claims",
   claimId: "c-3",
   jobId: "job-1",
   title: "Paint the fence",
@@ -307,6 +318,33 @@ describe("/operator/warranty-claims 渲染（en）", () => {
       ">No warranty claims waiting for an Operator.<",
     );
   });
+
+  // 页头说明跟随视图（#2983）：按 PageHeader 的说明元素断言完整文案。
+  it("页头说明：默认视图是队列说明（description）", () => {
+    const html = renderList(ROWS);
+
+    expect(headerDescription(html)).toBe(
+      "Warranty claims waiting for an Operator: refused by the original Worker, timed out, or reassigned to another Worker.",
+    );
+  });
+
+  it("页头说明：?view=all 是全部视图的说明（descriptionAll）", () => {
+    const html = renderList(ROWS, "en", "all");
+
+    expect(headerDescription(html)).toBe(
+      "All warranty claims, including redone and closed ones.",
+    );
+  });
+
+  it("all 视图：行链接 href 以 ?from=all 结尾（默认视图的链接不带 query 的用例在上方）", () => {
+    const html = renderList(ROWS, "en", "all");
+
+    expect(dataRows(html).map((row) => row[0])).toEqual([
+      expect.stringContaining('href="/operator/warranty-claims/c-1?from=all"'),
+      expect.stringContaining('href="/operator/warranty-claims/c-2?from=all"'),
+      expect.stringContaining('href="/operator/warranty-claims/c-3?from=all"'),
+    ]);
+  });
 });
 
 describe("/operator/warranty-claims 渲染（zh-CN）", () => {
@@ -380,6 +418,19 @@ describe("/operator/warranty-claims 渲染（zh-CN）", () => {
     expect(rows).toHaveLength(1);
     expect(text(rows[0][0])).toBe("还没有返修申请。");
     expect(html).not.toContain(">没有等待运营处理的返修申请。<");
+  });
+
+  // 页头说明跟随视图（#2983）：默认队列与 ?view=all 各一句。
+  it("页头说明：默认视图用队列说明", () => {
+    expect(headerDescription(renderList(ROWS, "zh-CN"))).toBe(
+      "等待运营处理的质保返修请求：原工人拒绝、超时未响应，或已另派工人返修。",
+    );
+  });
+
+  it("页头说明：?view=all 用全部视图的说明", () => {
+    expect(headerDescription(renderList(ROWS, "zh-CN", "all"))).toBe(
+      "全部返修申请，含已返修、已关闭。",
+    );
   });
 });
 
@@ -470,6 +521,17 @@ describe("/operator/warranty-claims/:claimId 渲染（en）", () => {
 
     expect(definitionRows(html)[5]).toEqual(["Original language", "—"]);
   });
+
+  // 返回链接跟随来源（#2983）：全部视图进来的 backHref 带 ?view=all，
+  // 文案不变；默认队列的 href 已由上方用例断言。
+  it("backHref 为全部视图：返回链接指向 /operator/warranty-claims?view=all", () => {
+    const html = renderDetail({
+      backHref: "/operator/warranty-claims?view=all",
+    });
+
+    expect(html).toContain('href="/operator/warranty-claims?view=all"');
+    expect(html).toContain(">Back to warranty claims</a>");
+  });
 });
 
 describe("/operator/warranty-claims/:claimId 渲染（zh-CN）", () => {
@@ -506,6 +568,16 @@ describe("/operator/warranty-claims/:claimId 渲染（zh-CN）", () => {
     ]);
     expect(html).toContain(">说明</h3>");
     expect(html).toContain(">返修单</h2>");
+  });
+
+  it("从全部视图进来：返回链接指向 /operator/warranty-claims?view=all，文案仍是「返回返修申请队列」", () => {
+    const html = renderDetail({
+      lang: "zh-CN",
+      backHref: "/operator/warranty-claims?view=all",
+    });
+
+    expect(html).toContain('href="/operator/warranty-claims?view=all"');
+    expect(html).toContain(">返回返修申请队列</a>");
   });
 });
 
