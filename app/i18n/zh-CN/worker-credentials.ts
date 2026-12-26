@@ -1,14 +1,14 @@
 // 简体中文字典，Worker Credential 页面的键（worker.credentials.*），
 // 与 en/worker-credentials.ts 的键集合一致（Record 强制齐全）。
-// 领域术语按统一译名表（Credential「资质」，见 GLOSSARY）。
+// Credential 保留英文，见 app/i18n/terms.ts。
 import enWorkerCredentials from "../en/worker-credentials";
 
 const zhCN: Record<keyof typeof enWorkerCredentials, string> = {
-  "worker.credentials.metaTitle": "我的资质 · Worko",
-  "worker.credentials.title": "我的资质",
+  "worker.credentials.metaTitle": "我的 Credential · Worko",
+  "worker.credentials.title": "我的 Credential",
   "worker.credentials.description": "提交执照与背景审查申请，并留意到期时间。",
   // 空状态
-  "worker.credentials.empty.title": "还没有资质记录",
+  "worker.credentials.empty.title": "还没有 Credential 记录",
   "worker.credentials.empty.description": "在下方提交第一个申请。",
   // 五种状态（credentialState：审核状态 + 有效性的组合）
   "worker.credentials.state.pending": "待审核",
@@ -25,7 +25,7 @@ const zhCN: Record<keyof typeof enWorkerCredentials, string> = {
   "worker.credentials.reminder": "你的{type}将于{date}到期，请及时提交新的申请。",
   // 申请表单
   "worker.credentials.form.title": "提交申请",
-  "worker.credentials.form.type": "资质类型",
+  "worker.credentials.form.type": "Credential 类型",
   "worker.credentials.form.typePlaceholder": "请选择类型",
   "worker.credentials.form.licenceNumber": "执照号",
   "worker.credentials.form.licenceNumberHelp": "执照上的编号，如 EW 123456。",
@@ -36,8 +36,8 @@ const zhCN: Record<keyof typeof enWorkerCredentials, string> = {
   // 提交失败的逐项错误文案（#621）：只描述问题，不带提交值（隐私数据）。
   "worker.credentials.error.licenceInvalid":
     "执照号只能含字母、数字、空格和连字符，最长 64 个字符。",
-  "worker.credentials.error.typeUnknown": "请选择资质类型。",
-  "worker.credentials.error.typeInactive": "该资质类型已停止接受申请。",
+  "worker.credentials.error.typeUnknown": "请选择 Credential 类型。",
+  "worker.credentials.error.typeInactive": "该 Credential 类型已停止接受申请。",
   "worker.credentials.error.photoMissing": "请上传证件照片。",
   "worker.credentials.error.photoTooLarge": "照片不能超过 10 MB。",
   "worker.credentials.error.photoNotImage": "文件必须是 JPG、PNG、WebP 或 HEIC 图片。",

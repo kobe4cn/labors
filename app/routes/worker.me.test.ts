@@ -2962,7 +2962,7 @@ describe("/worker/me 渲染：「我的 Credential」链接与提醒标记（#76
   it("中文界面：链接与标记都用字典文案（全角标点）", async () => {
     const html = await renderWithCredentials({ lang: "zh-CN" });
 
-    expect(html).toContain("我的资质");
+    expect(html).toContain("我的 Credential");
     expect(html).toContain("需要处理");
   });
 

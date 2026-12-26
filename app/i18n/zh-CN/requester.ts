@@ -111,9 +111,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "必填。整数公斤，1–10000，只填数字（例如 5）。",
   // 所需 Credential（#500）：类型名来自数据库（ADR 0008），只有标签与
   // 说明走字典。
-  "requester.postJob.field.requiredCredentials": "所需资质",
+  "requester.postJob.field.requiredCredentials": "所需 Credential",
   "requester.postJob.field.requiredCredentials.help":
-    "只有持有全部所选资质的工人才能抢这一单；不选则所有工人都可以抢。",
+    "只有持有全部所选 Credential 的工人才能抢这一单；不选则所有工人都可以抢。",
   "requester.postJob.submit": "确认并付款",
   "requester.postJob.testPayment.title": "测试支付",
   "requester.postJob.testPayment.body": "测试支付，不会真实扣款。",
@@ -167,7 +167,7 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "请从列表里选择所需装备（轿车、Ute、厢式货车或拖车）。",
   // 表单 400 与 Core 拒绝共用的 requiredCredentials 错误（#500）；不回显
   // 用户输入。
-  "requester.postJob.error.credentialInvalid": "请从列表里选择资质。",
+  "requester.postJob.error.credentialInvalid": "请从列表里选择 Credential。",
   // 提交令牌格式非法（#1433）：字段是 hidden 的、错误不显示在界面上，
   // 文案只为 errorText 的取值兜底；不回显用户输入。
   "requester.postJob.error.invalidSubmissionToken":

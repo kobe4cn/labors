@@ -364,7 +364,7 @@ describe("/worker/earnings 渲染（zh-CN）", () => {
     });
     const list = sectionOf(html, "按单资金状态");
 
-    expect(headerTexts(list)).toEqual(["工单", "金额", "状态"]);
+    expect(headerTexts(list)).toEqual(["工单", "到手金额", "状态"]);
     expect(historyRows(list)).toEqual([
       ["整理花园", "NZ$120.00", "已锁定"],
       ["修水龙头", "NZ$80.00", "待打款"],
