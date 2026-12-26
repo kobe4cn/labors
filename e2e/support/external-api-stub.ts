@@ -144,3 +144,28 @@ export async function registerStubRefund(refund: {
     throw new Error(`外部服务桩登记退款失败：HTTP ${response.status}`);
   }
 }
+
+/**
+ * 往桩里登记一个「退款回 pending」的 PaymentIntent（控制路由 POST
+ * /__stub/stripe-refund-pending-intents，#2977）：之后这张单派发退款时，
+ * 桩对它的 POST /v1/refunds 回 status pending（其余 PaymentIntent 照旧
+ * succeeded）。登记请求本身不计入桩的请求记录。要在取消、推进退款派发
+ * 之前调——派发发出去就回 succeeded 了。
+ */
+export async function registerStubPendingRefundIntent(
+  paymentIntentId: string,
+): Promise<void> {
+  const response = await fetch(
+    `${stubUrl}/__stub/stripe-refund-pending-intents`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paymentIntentId }),
+    },
+  );
+  if (response.status !== 200) {
+    throw new Error(
+      `外部服务桩登记 pending 退款 PaymentIntent 失败：HTTP ${response.status}`,
+    );
+  }
+}
