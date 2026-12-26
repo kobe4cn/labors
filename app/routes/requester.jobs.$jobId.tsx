@@ -654,9 +654,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       refundCents: postGrabCancelBase.refundCents,
       callOutFeeCents: postGrabCancelBase.callOutFeeCents,
       serviceFeeCents: row.serviceFeeCents,
-      // 支付手续费 Grab 后不退（ADR 0033 §6，#3020）：只下发原额，
-      // 弹窗与取消卡都按「不退」写。
-      paymentFeeCents: row.paymentFeeCents,
+      // 支付手续费 Grab 后不退（ADR 0033 §6，#3020）：取账本 PAYMENT_FEE
+      // 净额（netForJob），含批准 Variation 时补付的 "Variation Payment
+      // Fee"——不能用 row.paymentFeeCents（只认 memo 恰为 "Payment Fee"
+      // 的发布时分录），否则批准过 Variation 的单少写不退的金额。
+      paymentFeeCents: netForJob(job.id, ledger).paymentFeeNet,
       refundedCents,
       processingCents,
       notAutoRefundedCents,
@@ -693,6 +695,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       notAutoRefundedCents: display.notAutoRefundedCents,
     };
   })();
+  // 开工后放弃提示里不退的支付手续费（ADR 0033 §6，#3020）：同 Grab 后
+  // 取消卡，取账本 PAYMENT_FEE 净额——放弃前可能批准过 Variation，补付的
+  // "Variation Payment Fee" 一样不退。没有开工后放弃时 null。
+  const abandonedPaymentFeeCents = abandoned
+    ? netForJob(job.id, ledger).paymentFeeNet
+    : null;
   // 发布时金额（#695 拆 4d-4，#1412）：Grab 前取消的单显示发布那一刻的
   // Job 价格与 Service Fee，让 Requester 看到「当初付了多少」。条件不能
   // 只看 refundCard：没人抢、到点过期的单也有退款卡（#1574），不在本票
@@ -1372,6 +1380,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // 开工后放弃的提示数据（#1876）：null 是没有放弃（只显示链接），
     // processing 区分「已退回」与「处理中」两种提示文案。
     abandonedAfterStart: abandonedAfterStartHint,
+    abandonedPaymentFeeCents,
     // 去付款按钮（#1482）：href 用同一个 jobId 拼。
     canPay,
     // 隐藏支付失败的单（#1414）：只下发布尔值，不下发 hiddenAt
@@ -2611,6 +2620,7 @@ export default function RequesterJobDetailPage() {
     jobId,
     canRepublish,
     abandonedAfterStart,
+    abandonedPaymentFeeCents,
     canPay,
     canHide,
     awaitingPaymentConfirmation,
@@ -2817,7 +2827,8 @@ export default function RequesterJobDetailPage() {
   // 2）；0（旧快照平台承担）用不提支付手续费的原文案。
   let abandonedAfterStartHintText: string | undefined = undefined;
   if (abandonedAfterStart !== null) {
-    const withPaymentFee = paymentFeeCents > 0;
+    const abandonedPaymentFee = abandonedPaymentFeeCents ?? 0;
+    const withPaymentFee = abandonedPaymentFee > 0;
     const hintKey =
       abandonedAfterStart.status === "processing"
         ? withPaymentFee
@@ -2833,7 +2844,7 @@ export default function RequesterJobDetailPage() {
     abandonedAfterStartHintText = fillTemplate(t(lang, hintKey), {
       refunded: formatNzd(abandonedAfterStart.refundedCents, lang),
       shortfall: formatNzd(abandonedAfterStart.notAutoRefundedCents, lang),
-      paymentFee: formatNzd(paymentFeeCents, lang),
+      paymentFee: formatNzd(abandonedPaymentFee, lang),
     });
   }
 
@@ -3895,9 +3906,12 @@ export default function RequesterJobDetailPage() {
                       </span>
                       <Money cents={serviceFeeCents} lang={lang} />
                     </div>
-                    {/* 支付手续费 Grab 后不退（ADR 0033 §6，#3020）：金额
-                        大于 0 才出该行（旧快照平台承担时没有这笔）。 */}
-                    {paymentFeeCents > 0 && (
+                    {/* 支付手续费 Grab 后不退（ADR 0033 §6，#3020）：取账本
+                        PAYMENT_FEE 净额（loader 的 cancelPaymentFeeNetCents，
+                        含 Variation Payment Fee），同 Service Fee 行用 FEE
+                        净额的口径；大于 0 才出该行（旧快照平台承担时没有
+                        这笔）。 */}
+                    {(cancelPaymentFeeNetCents ?? 0) > 0 && (
                       <div className="flex items-baseline justify-between gap-4">
                         <span>
                           {t(
@@ -3905,7 +3919,7 @@ export default function RequesterJobDetailPage() {
                             "requester.jobDetail.postGrabCancel.paymentFeeKept",
                           )}
                         </span>
-                        <Money cents={paymentFeeCents} lang={lang} />
+                        <Money cents={cancelPaymentFeeNetCents ?? 0} lang={lang} />
                       </div>
                     )}
                   </div>

@@ -168,6 +168,9 @@ const DETAIL_BASE = {
     refundedCents: number;
     notAutoRefundedCents: number;
   } | null,
+  // #3020 loader 新增：开工后放弃提示里不退的支付手续费（账本
+  // PAYMENT_FEE 净额，含 Variation Payment Fee）；没有开工后放弃时 null。
+  abandonedPaymentFeeCents: null as number | null,
   // #1482 loader 新增：本人待付款的单的「去付款」入口（canPay =
   // pendingPayment 且是本人的单；支付失败、Organization Member 代看是
   // false），按钮在价格卡里。
@@ -2486,15 +2489,19 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
       cancelCheckedIn: false,
       cancelCallOutFeeCents: 0,
       cancelRefundCents: 12000,
+      // 价格区是发布时的 370；弹窗取 PAYMENT_FEE 净额（含批准 Variation
+      // 时补付的 Variation Payment Fee 101），两者不同时弹窗按净额写。
       paymentFeeCents: 370,
+      cancelPaymentFeeNetCents: 471,
     });
 
     // 正文 + 金额行都写明支付手续费不退（部分退款路径）。
     expect(html).toContain(
       "the Service Fee and Payment Fee are not refunded:",
     );
-    expect(html).toContain("Payment Fee (not refunded)");
-    expect(html).toContain("NZ$3.70");
+    expect(
+      priceRows(html).filter(([label]) => label === "Payment Fee (not refunded)"),
+    ).toEqual([["Payment Fee (not refunded)", "NZ$4.71"]]);
     // Grab 后不退是部分退款，不加退款合计行。
     expect(html).not.toContain("Refund total");
   });
@@ -5307,17 +5314,17 @@ describe("/requester/jobs/:jobId 渲染：重新发布（#637，en）", () => {
     [
       "refunded",
       { status: "refunded" as const, refundedCents: 0, notAutoRefundedCents: 0 },
-      "The worker abandoned this job after the start time. The job price has been refunded; the Service Fee and the Payment Fee (NZ$3.70) are not refunded. You can re-publish it with the same details.",
+      "The worker abandoned this job after the start time. The job price has been refunded; the Service Fee and the Payment Fee (NZ$4.71) are not refunded. You can re-publish it with the same details.",
     ],
     [
       "processing",
       { status: "processing" as const, refundedCents: 0, notAutoRefundedCents: 0 },
-      "The worker abandoned this job after the start time. Your job price refund is being processed; the Service Fee and the Payment Fee (NZ$3.70) are not refunded. You can re-publish it with the same details.",
+      "The worker abandoned this job after the start time. Your job price refund is being processed; the Service Fee and the Payment Fee (NZ$4.71) are not refunded. You can re-publish it with the same details.",
     ],
     [
       "partial",
       { status: "partial" as const, refundedCents: 9000, notAutoRefundedCents: 3000 },
-      "The worker abandoned this job after the start time. NZ$90.00 of the job price has been refunded; NZ$30.00 will not be refunded automatically. The Service Fee and the Payment Fee (NZ$3.70) are not refunded. You can re-publish it with the same details.",
+      "The worker abandoned this job after the start time. NZ$90.00 of the job price has been refunded; NZ$30.00 will not be refunded automatically. The Service Fee and the Payment Fee (NZ$4.71) are not refunded. You can re-publish it with the same details.",
     ],
   ])("开工后 Abandonment（#3020，%s）：提示写明支付手续费不退及金额", (_status, hint, text) => {
     const html = renderDetail({
@@ -5326,7 +5333,10 @@ describe("/requester/jobs/:jobId 渲染：重新发布（#637，en）", () => {
       canEdit: false,
       canCancel: false,
       canRepublish: true,
+      // 价格区是发布时的 370；提示按账本 PAYMENT_FEE 净额（含 Variation
+      // Payment Fee 101）写 471。
       paymentFeeCents: 370,
+      abandonedPaymentFeeCents: 471,
       abandonedAfterStart: hint,
     });
 
@@ -5407,17 +5417,17 @@ describe("/requester/jobs/:jobId 渲染：重新发布（#637，zh-CN）", () =>
     [
       "refunded",
       { status: "refunded" as const, refundedCents: 0, notAutoRefundedCents: 0 },
-      "工人在开工后放弃了这单，工单价格已退回，平台服务费与支付手续费（NZ$3.70）不退；可以一键重新发布",
+      "工人在开工后放弃了这单，工单价格已退回，平台服务费与支付手续费（NZ$4.71）不退；可以一键重新发布",
     ],
     [
       "processing",
       { status: "processing" as const, refundedCents: 0, notAutoRefundedCents: 0 },
-      "工人在开工后放弃了这单，工单价格退款处理中，平台服务费与支付手续费（NZ$3.70）不退；可以一键重新发布",
+      "工人在开工后放弃了这单，工单价格退款处理中，平台服务费与支付手续费（NZ$4.71）不退；可以一键重新发布",
     ],
     [
       "partial",
       { status: "partial" as const, refundedCents: 9000, notAutoRefundedCents: 3000 },
-      "工人在开工后放弃了这单，工单价格已退 NZ$90.00，差额 NZ$30.00 不会自动退回，平台服务费与支付手续费（NZ$3.70）不退；可以一键重新发布",
+      "工人在开工后放弃了这单，工单价格已退 NZ$90.00，差额 NZ$30.00 不会自动退回，平台服务费与支付手续费（NZ$4.71）不退；可以一键重新发布",
     ],
   ])("开工后 Abandonment（#3020，%s）：中文提示写明支付手续费不退及金额", (_status, hint, text) => {
     const html = renderDetail(
@@ -5428,6 +5438,7 @@ describe("/requester/jobs/:jobId 渲染：重新发布（#637，zh-CN）", () =>
         canCancel: false,
         canRepublish: true,
         paymentFeeCents: 370,
+        abandonedPaymentFeeCents: 471,
         abandonedAfterStart: hint,
       },
       "zh-CN",

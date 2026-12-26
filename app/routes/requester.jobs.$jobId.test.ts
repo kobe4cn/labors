@@ -9237,6 +9237,12 @@ describe("/requester/jobs/:jobId：取消确认块的阶段核对（#784 审查�
     });
     await marketplace.approveVariation("requester-1", grabbed.id);
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    // 取消前：Grab 后弹窗的「Payment Fee (not refunded)」取 PAYMENT_FEE
+    // 净额（netForJob），含 Variation Payment Fee：370 + 101 = 471（#3020）。
+    const before = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { cancelPaymentFeeNetCents: number | null };
+    expect(before.cancelPaymentFeeNetCents).toBe(471);
     const cancelled = (await requesterJobDetail.action(
       formActionArgs(
         job.id,
@@ -9253,6 +9259,7 @@ describe("/requester/jobs/:jobId：取消确认块的阶段核对（#784 审查�
         refundCents: number;
         callOutFeeCents: number;
         serviceFeeCents: number;
+        paymentFeeCents: number;
       } | null;
     };
 
@@ -9272,9 +9279,10 @@ describe("/requester/jobs/:jobId：取消确认块的阶段核对（#784 审查�
       refundCents: 10510,
       callOutFeeCents: 4000,
       serviceFeeCents: 726,
-      // 支付手续费仍是发布时的 370：Variation 追加款不写 Payment Fee
-      // 分录（#3020，同 job-rows paymentFeeCollectedCents 的口径）。
-      paymentFeeCents: 370,
+      // 支付手续费 = PAYMENT_FEE 账户净额（netForJob，#3020）：发布时
+      // 370 + Variation 补付时写的 "Variation Payment Fee" 101 = 471，
+      // Grab 后都不退（ADR 0033 §6），与 Service Fee 用 FEE 净额同口径。
+      paymentFeeCents: 471,
       // 网关退款没推进：应退金额全部处理中（#1876）。
       refundedCents: 0,
       processingCents: 10510,
@@ -9294,6 +9302,47 @@ describe("/requester/jobs/:jobId：取消确认块的阶段核对（#784 审查�
     expect(securedIn).toBeGreaterThan(job.price);
     expect(data.postGrabCancel!.serviceFeeCents).toBe(feeNet);
     expect(feeNet).toBe(726);
+    const paymentFeeNet = entries
+      .filter((e) => e.jobId === job.id && e.to === "PAYMENT_FEE")
+      .reduce((sum, e) => sum + e.amount, 0) -
+      entries
+        .filter((e) => e.jobId === job.id && e.from === "PAYMENT_FEE")
+        .reduce((sum, e) => sum + e.amount, 0);
+    expect(data.postGrabCancel!.paymentFeeCents).toBe(paymentFeeNet);
+  });
+
+  it("已批准 Variation（2510）后开工后放弃：abandonedPaymentFeeCents 取 PAYMENT_FEE 净额（含 Variation Payment Fee，#3020）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    await checkInInWindow(marketplace, grabbed.id);
+    await marketplace.proposeVariation("worker-1", grabbed.id, {
+      amount: 2510,
+      note: { text: "Extra trips", lang: "en" },
+    });
+    await marketplace.approveVariation("requester-1", grabbed.id);
+    await marketplace.abandon("worker-1", grabbed.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      abandonedAfterStart: unknown;
+      abandonedPaymentFeeCents: number | null;
+    };
+
+    // 提示里不退的支付手续费 = 发布时 370 + Variation Payment Fee 101，
+    // 与账本 PAYMENT_FEE 净额一致（不是价格区的发布时金额）。
+    const entries = await workerRouteState.repo!.listLedgerEntries();
+    const paymentFeeNet = entries
+      .filter((e) => e.jobId === job.id && e.to === "PAYMENT_FEE")
+      .reduce((sum, e) => sum + e.amount, 0) -
+      entries
+        .filter((e) => e.jobId === job.id && e.from === "PAYMENT_FEE")
+        .reduce((sum, e) => sum + e.amount, 0);
+    expect(data.abandonedAfterStart).not.toBeNull();
+    expect(data.abandonedPaymentFeeCents).toBe(471);
+    expect(data.abandonedPaymentFeeCents).toBe(paymentFeeNet);
   });
 
   it.each(["open", "checkedIn"] as const)(
