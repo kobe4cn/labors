@@ -612,6 +612,22 @@ describe("/requester/organizations/:orgId/jobs：手机卡片列表与桌面表�
     expect(list).toContain("NZ$90.00");
   });
 
+  it("卡片标题独占整行：标题段落里只有标题链接，状态徽章另起一行（浏览器验收：标题不与徽章挤在一行）", () => {
+    const html = renderPage("org-3033", { lang: "en", rows: CARD_ROWS });
+    const list = cardList(html);
+    // 标题包在自己的段落里，段落里只有这一个链接（徽章不在同一行容器）。
+    const titleLine =
+      /<p class="[^"]*">(<a [^>]*href="\/requester\/jobs\/job-3033-org"[^>]*>Site cleanup<\/a>)<\/p>/.exec(
+        list,
+      );
+    expect(titleLine, "标题独占一个段落").not.toBeNull();
+    // 状态徽章在标题段落之后另起一行。
+    const afterTitle = list.slice(list.indexOf(titleLine![0]) + titleLine![0].length);
+    expect(afterTitle).toContain("Waiting for a worker");
+    // 不再用「标题 + 徽章」左右分布的 flex 行。
+    expect(list).not.toContain("flex items-start justify-between gap-3");
+  });
+
   it("zh-CN：卡片状态与金额标签和表格同源", () => {
     const html = renderPage("org-3033", { lang: "zh-CN", rows: CARD_ROWS });
     const list = cardList(html);

@@ -163,14 +163,18 @@ export default function OrganizationJobsPage() {
               empty={null}
             />
           </div>
-          {/* 手机卡片：标题（链到详情页）+ 状态徽章一行，时间窗口、
-              Job 价格与 Service Fee 两行收尾；字段与表格五列一一对应。 */}
+          {/* 手机卡片：标题（链到详情页）独占整行、状态徽章另起一行
+              （浏览器验收：标题与徽章同排时窄屏仍被挤成两行），时间
+              窗口、Job 价格与 Service Fee 两行收尾；字段与表格五列
+              一一对应。 */}
           <ul className="flex flex-col gap-3 md:hidden">
             {rows.map((row) => (
               <li key={row.id}>
                 <Card>
-                  <div className="flex items-start justify-between gap-3">
+                  <p className="break-words">
                     <TitleLink row={row} />
+                  </p>
+                  <div className="mt-1">
                     <StatusBadge
                       status={row.status}
                       label={t(lang, requesterStatusKey(row.status, row.isDelivery))}
