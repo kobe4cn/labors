@@ -229,6 +229,23 @@ describe("parseWorkerProfileForm：Equipment 多选", () => {
     }
   });
 
+  it.each(["x".repeat(5000), "<script>alert(1)</script>"])(
+    "超长 / 脚本片段（Category 和 Equipment）：invalid，values 不回显原文",
+    async (raw) => {
+      const form = validForm();
+      form.append("categoryIds", raw);
+      form.append("equipment", raw);
+      const result = await parseWorkerProfileForm(form, allCategories());
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.errors).toMatchObject({ categoryIds: "invalid", equipment: "invalid" });
+        expect(result.values.categoryIds).toEqual(["delivery", "plumbing"]);
+        expect(result.values.equipment).toEqual(["car", "ute"]);
+        expect(JSON.stringify(result.values)).not.toContain(raw);
+      }
+    },
+  );
+
   it("File 条目：invalid", async () => {
     const form = validForm();
     form.append("equipment", new File(["x"], "oops.txt"));
