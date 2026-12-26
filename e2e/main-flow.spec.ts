@@ -23805,6 +23805,120 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
+  // #2985（#2983 后续，票面 Browser check 的沉淀）：财务 Operator 从质保
+  // 队列的「All」视图进 Claim 详情（地址带 ?from=all），另派返修、再经弹窗
+  // 确认取消另派，两次动作后地址仍带 ?from=all，「Back to warranty claims」
+  // 仍指向 ?view=all，点它回到「All」视图。造数照上面 #1586 用例（另建
+  // Worker 与新单、Claim 直插表），手机号、Job 标题、Claim id 换一套不撞；
+  // 另派只能给 worker-2（理由同 #1586）。另派和取消都不写账本，排在质保
+  // 用例之间不影响后面的金额断言。
+  test("财务从「All」视图进 Claim 详情，另派与取消另派后地址仍带 ?from=all、返回链接仍指向 ?view=all（#2985）", async () => {
+    const claimWorker = await repo.createUser({
+      phone: "+64210000987",
+      role: "worker",
+    });
+    const jobTitle = "E2E warranty from-all job";
+    const job = await publishE2eJob("requester-1", jobTitle);
+    const assignment = await grabAndCheckIn(claimWorker.id, job.id);
+    const claimId = "e2e-wc-from-all-2985";
+    await pool.query(
+      `insert into warranty_claims
+         (id, assignment_id, job_id, requester_id, worker_id, description,
+          status, raised_at)
+       values
+         ($1, $2, $3, 'requester-1', $4,
+          '{"text":"Shelf still wobbles","lang":"en"}'::jsonb, 'refused', now())`,
+      [claimId, assignment.id, job.id, claimWorker.id],
+    );
+
+    // 复用登好的 operatorPage（理由同 #1586）：单跑或页头不是 Finance 档位
+    // 时补登 operator-1。
+    const page = operatorPage!;
+    await page.goto("/operator/categories");
+    const financeTag = page.getByText("Finance", { exact: true });
+    if (page.url().includes("/login") || !(await financeTag.isVisible())) {
+      await login(page, "+64210000004", "/operator/categories");
+      await page.goto("/operator/categories");
+    }
+    await expect(financeTag).toBeVisible();
+
+    // 1. 侧栏进质保队列，点筛选里的「All」：地址是 ?view=all；按标题找到
+    //    唯一一行，标题链接带 ?from=all，点进去地址带 ?from=all。
+    await page
+      .getByRole("navigation", { name: "Operator main navigation" })
+      .getByRole("link", { name: "Warranty claims", exact: true })
+      .click();
+    await expect(page).toHaveURL(/\/operator\/warranty-claims$/);
+    await page
+      .getByRole("navigation", { name: "Filter warranty claims" })
+      .getByRole("link", { name: "All", exact: true })
+      .click();
+    await expect(page).toHaveURL(/\/operator\/warranty-claims\?view=all$/);
+    const row = page.locator("table tbody tr").filter({ hasText: jobTitle });
+    await expect(row).toHaveCount(1);
+    const titleLink = row.getByRole("link", { name: jobTitle, exact: true });
+    await expect(titleLink).toHaveAttribute(
+      "href",
+      `/operator/warranty-claims/${claimId}?from=all`,
+    );
+    await titleLink.click();
+    const detailUrl = new RegExp(
+      `/operator/warranty-claims/${claimId}\\?from=all$`,
+    );
+    await expect(page).toHaveURL(detailUrl);
+    const backLink = page.getByRole("link", {
+      name: "Back to warranty claims",
+      exact: true,
+    });
+    await expect(backLink).toHaveCount(1);
+    await expect(backLink).toHaveAttribute(
+      "href",
+      "/operator/warranty-claims?view=all",
+    );
+
+    const claimRows = rowsOf(cardOf(page, "Claim"));
+    const repairCard = cardOf(page, "Reassigned repair");
+    const repairRows = rowsOf(repairCard);
+    await expect(cell(claimRows, "Status")).toHaveText(/^Refused$/);
+    await expect(repairCard).toHaveCount(0);
+
+    // 2. 另派 worker-2、返修费 50：PRG 回来后 Claim 是 Reassigned、返修单
+    //    Assigned，地址仍带 ?from=all，返回链接仍指向 ?view=all。
+    await page.getByLabel("Worker id", { exact: true }).fill("worker-2");
+    await page.getByLabel("Repair fee (NZD)", { exact: true }).fill("50");
+    await page.getByRole("button", { name: "Reassign", exact: true }).click();
+    await expect(cell(claimRows, "Status")).toHaveText(/^Reassigned$/);
+    await expect(cell(repairRows, "Status")).toHaveText(/^Assigned$/);
+    await expect(page).toHaveURL(detailUrl);
+    await expect(backLink).toHaveAttribute(
+      "href",
+      "/operator/warranty-claims?view=all",
+    );
+
+    // 3. 取消另派：点入口开弹窗，在弹窗里确认；Claim 回到 Refused、返修单
+    //    Cancelled，地址仍带 ?from=all，返回链接仍指向 ?view=all。
+    await page
+      .getByRole("button", { name: "Cancel reassignment", exact: true })
+      .click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toBeVisible();
+    await dialog
+      .getByRole("button", { name: "Cancel reassignment", exact: true })
+      .click();
+    await expect(cell(claimRows, "Status")).toHaveText(/^Refused$/);
+    await expect(cell(repairRows, "Status")).toHaveText(/^Cancelled$/);
+    await expect(page).toHaveURL(detailUrl);
+    await expect(backLink).toHaveAttribute(
+      "href",
+      "/operator/warranty-claims?view=all",
+    );
+
+    // 4. 点返回链接：回到「All」视图，这一行仍在。
+    await backLink.click();
+    await expect(page).toHaveURL(/\/operator\/warranty-claims\?view=all$/);
+    await expect(row).toHaveCount(1);
+  });
+
   // #1593（质保 5a/6）：被另派的 Worker 打开返修单并提交。造数同上一个用例
   //（#1546；Claim id、手机号、Job 标题都换一套）：财务另派 worker-2、NZ$50
   // 后，worker-2 从「我的工单」列表的 Repairs 分组点进返修单页（列表入口是
