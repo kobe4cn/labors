@@ -1520,6 +1520,51 @@ describe("/worker/me action：非法输入 400 不写库", () => {
     expect(result.data?.values?.spokenLanguages).toEqual([]);
   });
 
+  it("Category 提交白名单外的值：categoryIds = invalid，400 不写库，values 只含白名单内 id（验收标准 1）", async () => {
+    const { action, commitLogin } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const fd = validForm();
+    fd.append("categoryIds", "klingon");
+    const result = (await action(
+      meActionArgs(fd, { Cookie: cookie }),
+    )) as ActionData;
+
+    expect(result.init?.status).toBe(400);
+    expect(result.data?.errors?.categoryIds).toBe("invalid");
+    // 库不变：种子资料的 categoryIds 是全部 15 个预置类目，若 action
+    // 真写了库会被表单值 ["general-repair"] 覆盖，arrayContaining 就红。
+    expect(await workerRouteState.repo!.getWorkerProfile("worker-1"))
+      .toMatchObject({ categoryIds: expect.arrayContaining(["delivery", "plumbing"]) });
+    // 400 回填只含白名单内 id，不回显白名单外原文（#383）：先断言
+    // values 有值（不空过），再断言整包 data 里没有原文。
+    expect(result.data?.values?.categoryIds).toEqual(["general-repair"]);
+    expect(JSON.stringify(result.data)).not.toContain("klingon");
+  });
+
+  it("Equipment 提交白名单外的值：equipment = invalid，400 不写库，values 只含白名单内 id（验收标准 1）", async () => {
+    const { action, commitLogin } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const fd = validForm();
+    fd.append("equipment", "klingon");
+    const result = (await action(
+      meActionArgs(fd, { Cookie: cookie }),
+    )) as ActionData;
+
+    expect(result.init?.status).toBe(400);
+    expect(result.data?.errors?.equipment).toBe("invalid");
+    // 库不变：已有资料里勾过的 equipment 原样保留。
+    expect(await workerRouteState.repo!.getWorkerProfile("worker-1"))
+      .toMatchObject({ equipment: expect.arrayContaining(["car", "ute"]) });
+    // 400 回填只含白名单内 id，不回显白名单外原文（#383）：先断言
+    // values 有值（不空过），再断言整包 data 里没有原文。
+    expect(result.data?.values?.equipment).toEqual(["ute"]);
+    expect(JSON.stringify(result.data)).not.toContain("klingon");
+  });
+
   it("会说的语言重复提交同一值：invalid，不写库", async () => {
     const { action, commitLogin } = await loadMe();
     await seedWorkerRouteUsers(workerRouteState.repo!);
