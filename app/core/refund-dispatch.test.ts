@@ -7060,9 +7060,9 @@ describe("refundDispatchRule 的 jobRefunded 通知（#2886）", () => {
   // jobRefunded，退款记录照常落库，事件按已有的失败处理路径走（core 的
   // recordGatewayRefundEvent：首次转失败告警财务、refund-ledger 读侧
   // 回扣已退口径）
-  it.each(["failed", "canceled"] as const)(
-    "网关同步返回 %s 的退款：分录照常退满落库、该轮不发 jobRefunded，events 落 platform/%s、at 取网关创建时间（#2974）",
-    async (status) => {
+  it.each([{ status: "failed" }, { status: "canceled" }] as const)(
+    "网关同步返回 $status 的退款：分录照常退满落库、该轮不发 jobRefunded，events 落 platform/$status、at 取网关创建时间（#2974）",
+    async ({ status }) => {
       const { clock, repo, marketplace, payments, notifier } = await setup();
       const paid = await publishPaid(marketplace, payments, "r1");
       await marketplace.cancelJob("r1", paid.job.id);
