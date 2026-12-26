@@ -32,6 +32,7 @@ import {
 } from "./support/flow";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
+import { pngSize } from "./support/job-map";
 import { fullPageScreenshot } from "./support/screenshot";
 
 type Viewport = { width: number; height: number };
@@ -40,6 +41,11 @@ const DESKTOP: Viewport = { width: 1280, height: 720 };
 // 验收标准 3 点名的两台设备。
 const IPHONE_15: Viewport = { width: 393, height: 852 };
 const PIXEL_8: Viewport = { width: 412, height: 915 };
+// 截图按真机像素比出图（写法照 e2e/refund-notification.spec.ts）。
+const DPR = new Map<Viewport, number>([
+  [IPHONE_15, 3],
+  [PIXEL_8, 2.625],
+]);
 
 /**
  * 本票的账号：财务与普通 Operator 各一，两位 Worker——A 登记了银行账户
@@ -142,7 +148,26 @@ async function screenshotIfFits(
     scrollWidth,
     `${device}（${viewport.width}px）：页面出现横向溢出`,
   ).toBeLessThanOrEqual(viewport.width);
-  await fullPageScreenshot(page, path);
+  // 每台机型新开带 deviceScaleFactor 的 context（沿用登录态）出图，
+  // 断言出图宽 = 视口 × DPR；整页图高度不小于视口 × DPR。
+  const dpr = DPR.get(viewport) ?? 1;
+  const context = await page.context().browser()!.newContext({
+    viewport,
+    deviceScaleFactor: dpr,
+    storageState: await page.context().storageState(),
+  });
+  try {
+    const shotPage = await context.newPage();
+    await shotPage.goto(page.url());
+    await fullPageScreenshot(shotPage, path);
+  } finally {
+    await context.close();
+  }
+  const size = await pngSize(path);
+  expect(size.width, path).toBe(Math.round(viewport.width * dpr));
+  expect(size.height, path).toBeGreaterThanOrEqual(
+    Math.round(viewport.height * dpr),
+  );
 }
 
 test.describe.serial("工单资金流水页（#2822）", () => {
