@@ -38,6 +38,7 @@ import type { Translator } from "../core/ports";
 // Core 靠 name 兜底识别（isRatingAlreadyExistsError），无需同实例。
 import { RatingAlreadyExistsError } from "../core/ports";
 import { preconditionOf } from "../core/marketplace/shared";
+import { refundDispatchRule } from "../core/refund-dispatch";
 import { noShowAutoCancelAt } from "../core/no-show-auto-cancel";
 import type { SpokenLanguageId } from "../core/spoken-language";
 import { noShowAutoCancelRule } from "../core/no-show-auto-cancel-rule";
@@ -167,6 +168,46 @@ function getDetailLoaderArgs(
     params: { jobId },
     context: {},
   } as Route.LoaderArgs;
+}
+
+/** createRoutesStub 渲染整页（布局 + 页面两层，写法同
+ *  requester.jobs.$jobId.render.test.tsx 的 renderDetail）；本文件是
+ *  .ts，用 createElement 挂。布局在用例里动态 import（loadRoutes 已
+ *  resetModules；静态 import 会抢在 mock 夹具前拉起真实 server 模块）。 */
+function renderDetail(
+  Page: ComponentType,
+  Layout: ComponentType,
+  loaderData: unknown,
+): string {
+  const jobId =
+    typeof (loaderData as { jobId?: unknown }).jobId === "string"
+      ? (loaderData as { jobId: string }).jobId
+      : "job-1";
+  const Stub = createRoutesStub([
+    {
+      id: "routes/requester",
+      path: "/requester",
+      Component: Layout,
+      children: [
+        {
+          id: "routes/requester.jobs.$jobId",
+          path: "jobs/:jobId",
+          Component: Page,
+        },
+      ],
+    },
+  ]);
+  return renderToStaticMarkup(
+    createElement(Stub, {
+      initialEntries: [`/requester/jobs/${jobId}`],
+      hydrationData: {
+        loaderData: {
+          "routes/requester": { lang: "en" },
+          "routes/requester.jobs.$jobId": loaderData,
+        },
+      },
+    }),
+  );
 }
 
 beforeEach(() => {
@@ -4668,8 +4709,10 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     });
   });
 
+  // #2975：failed / canceled 的退款没退成（等运营作废后重新派发），原
+  // 路径与拆分路径（parts）同一口径——全部金额落在处理中，不算已退。
   it.each(["failed", "canceled"] as const)(
-    "网关退款 / 拆分 part 的最新状态是 %s：显示与现在一致，算已退（不在 #2946 改）",
+    "网关退款 / 拆分 part 的最新状态是 %s：没退成，两行都显示处理中，不算已退（#2975）",
     async (status) => {
       const { requesterJobDetail, cookie, jobId, priceEntryId, feeEntryId } =
         await cancelledWithRefundEntryIds();
@@ -4708,12 +4751,58 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       )) as { refund: RefundCardData | null };
 
       expect(data.refund).toEqual({
-        jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
-        serviceFee: { refundedCents: 600, processingCents: 0, notAutoRefundedCents: 0 },
+        jobPrice: { refundedCents: 0, processingCents: 12000, notAutoRefundedCents: 0 },
+        serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
       });
       expect(JSON.stringify(data.refund)).not.toContain(status);
     },
   );
+
+  // #2975：开工后放弃的退款提示同一口径——派发同步返回 failed 时不
+  // 算已退，提示停在 processing（改前这类退款被当已退、提示会翻成
+  // refunded）；运营作废并重新派发成功后才回到 refunded。
+  it("开工后放弃：派发同步返回 failed 时提示停在 processing，不算已退（#2975）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    const job = await publishMyJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    const clock = workerRouteState.clock!;
+    clock.advance(job.timeWindow.start.getTime() - clock.now().getTime() + 60_000);
+    await marketplace.abandon("worker-1", grabbed.id);
+    // 派发同步回 failed（#2974 的结果）：退款记录照常落库，事件落 failed。
+    vi.spyOn(workerRouteState.gateway!, "refund").mockResolvedValue({
+      reference: "re_abandon_failed",
+      status: "failed",
+      createdAt: new Date("2027-01-10T08:01:00Z"),
+    });
+    // 首次转失败的告警不进测试输出；restore 拿回来，别把后续用例的
+    // 真实报错也吞了。
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await refundDispatchRule({ repo, payments: workerRouteState.gateway! })(
+      clock.now(),
+    );
+    alert.mockRestore();
+
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      abandonedAfterStart: {
+        status: "refunded" | "processing" | "partial";
+        refundedCents: number;
+        notAutoRefundedCents: number;
+      } | null;
+    };
+
+    // 这笔退款没有真的退出去：提示不算已退（refundedCents 为 0），
+    // 停在处理中；有差额记录才会进 notAutoRefundedCents。
+    expect(data.abandonedAfterStart).toEqual({
+      status: "processing",
+      refundedCents: 0,
+      notAutoRefundedCents: 0,
+    });
+  });
 
   it("gateway_refund_shortfalls 有记录（封顶部分退款）：已退部分 Refunded、差额按终态下发，不算处理中（#1875，#2335）", async () => {
     const { requesterJobDetail, cookie, jobId, priceEntryId } =
@@ -14649,46 +14738,6 @@ describe("/requester/jobs/:jobId loader：Worker 被 Ban 时 Requester 侧看不
     return into;
   }
 
-  /** createRoutesStub 渲染整页（布局 + 页面两层，写法同
-   *  requester.jobs.$jobId.render.test.tsx 的 renderDetail）；本文件是
-   *  .ts，用 createElement 挂。布局在用例里动态 import（loadRoutes 已
-   *  resetModules；静态 import 会抢在 mock 夹具前拉起真实 server 模块）。 */
-  function renderDetail(
-    Page: ComponentType,
-    Layout: ComponentType,
-    loaderData: unknown,
-  ): string {
-    const jobId =
-      typeof (loaderData as { jobId?: unknown }).jobId === "string"
-        ? (loaderData as { jobId: string }).jobId
-        : "job-1";
-    const Stub = createRoutesStub([
-      {
-        id: "routes/requester",
-        path: "/requester",
-        Component: Layout,
-        children: [
-          {
-            id: "routes/requester.jobs.$jobId",
-            path: "jobs/:jobId",
-            Component: Page,
-          },
-        ],
-      },
-    ]);
-    return renderToStaticMarkup(
-      createElement(Stub, {
-        initialEntries: [`/requester/jobs/${jobId}`],
-        hydrationData: {
-          loaderData: {
-            "routes/requester": { lang: "en" },
-            "routes/requester.jobs.$jobId": loaderData,
-          },
-        },
-      }),
-    );
-  }
-
   it("本单 Worker 被 Ban（含理由）：loader 数据不含理由文本与 ban 相关键，字段集合与值和 Ban 前相同，渲染结果也不含理由", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const { default: RequesterLayout } = await import("./requester");
@@ -14735,5 +14784,159 @@ describe("/requester/jobs/:jobId loader：Worker 被 Ban 时 Requester 侧看不
     expect(html).toContain("Garden tidy-up");
     expect(html.match(/id="ban"/g) ?? []).toHaveLength(0);
     expect(html).not.toContain(BAN_REASON);
+  });
+});
+
+// #2975（验收标准 2）：网关状态 failed / canceled 的退款在发单方详情页
+// 归「退款处理中」——整页渲染的标题断言：钱没到账（派发同步返回
+// failed、webhook refund.failed）不出现「已退款」卡；作废并重新派发
+// 成功后才翻回「已退款」。loader 真跑、renderDetail 渲染整页（写法照
+// 上面 Worker 被 Ban 的用例）。
+describe("/requester/jobs/:jobId 页面：failed / canceled 退款显示「退款处理中」（#2975）", () => {
+  /** 取消一张单并把两条退款分录都派发成同步 failed（#2974 的结果）。
+   *  两笔都失败是刻意的：只 mock 第一笔的话 Service Fee 照常退成，页面
+   *  仍会有一张「已退款」卡，「已退款」标题计数为 0 的断言就空过了。 */
+  async function cancelledWithSyncFailedDispatch() {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    await marketplace.cancelJob("requester-1", job.id);
+    vi.spyOn(workerRouteState.gateway!, "refund").mockResolvedValue({
+      reference: "re_sync_failed",
+      status: "failed",
+      createdAt: new Date("2027-01-10T08:01:00Z"),
+    });
+    // 首次转失败的告警不进测试输出。
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+    await refundDispatchRule({
+      repo: workerRouteState.repo!,
+      payments: workerRouteState.gateway!,
+    })(workerRouteState.clock!.now());
+    alert.mockRestore();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    return { requesterJobDetail, marketplace, job, cookie };
+  }
+
+  /** webhook `refund.failed`（落 platform 事件）后的单与会话：原路径
+   *  （gateway_refunds）与拆分路径（parts）各一条 failed。 */
+  async function cancelledWithFailedWebhookEvents() {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    await marketplace.cancelJob("requester-1", job.id);
+    const repo = workerRouteState.repo!;
+    const entries = (await repo.listLedgerEntries()).filter(
+      (entry) => entry.jobId === job.id && entry.memo.startsWith("Refund "),
+    );
+    const priceEntryId = entries
+      .filter((entry) => entry.memo === "Refund Secured Amount")
+      .at(-1)!.id;
+    const feeEntryId = entries
+      .filter((entry) => entry.memo === "Refund Service Fee")
+      .at(-1)!.id;
+    await repo.recordGatewayRefund({
+      ledgerEntryId: priceEntryId,
+      jobId: job.id,
+      paymentIntentId: "pi_1",
+      amount: 12000,
+      reference: "re_webhook_failed",
+    });
+    await repo.recordGatewayRefundPart({
+      ledgerEntryId: feeEntryId,
+      jobId: job.id,
+      paymentIntentId: "pi_original",
+      amount: 600,
+      reference: "re_part_webhook_failed",
+      createdAt: new Date("2026-12-18T00:00:00Z"),
+    });
+    for (const [refundId, paymentIntentId, amount] of [
+      ["re_webhook_failed", "pi_1", 12000],
+      ["re_part_webhook_failed", "pi_original", 600],
+    ] as const) {
+      await repo.recordGatewayRefundEvent({
+        refundId,
+        paymentIntentId,
+        amount,
+        origin: "platform",
+        status: "failed",
+        at: new Date("2026-12-18T00:00:00Z"),
+      });
+    }
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    return { requesterJobDetail, job, cookie };
+  }
+
+  it("派发同步返回 failed：页面只有「退款处理中」标题，没有「已退款」（验收标准 2）", async () => {
+    const { requesterJobDetail, job, cookie } =
+      await cancelledWithSyncFailedDispatch();
+    const { default: RequesterLayout } = await import("./requester");
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as Record<string, unknown>;
+
+    const html = renderDetail(requesterJobDetail.default, RequesterLayout, data);
+    // 页面确实渲染了这张单（否定断言不空过，#1101）：「退款处理中」
+    // 标题恰好一个，「已退款」标题一个都没有。
+    expect(html).toContain("Garden tidy-up");
+    expect(html.match(/<h2[^>]*>Refund processing<\/h2>/g) ?? []).toHaveLength(1);
+    expect(html.match(/<h2[^>]*>Refunded<\/h2>/g) ?? []).toHaveLength(0);
+  });
+
+  it("webhook refund.failed 之后：页面只有「退款处理中」标题，没有「已退款」（验收标准 2）", async () => {
+    const { requesterJobDetail, job, cookie } =
+      await cancelledWithFailedWebhookEvents();
+    const { default: RequesterLayout } = await import("./requester");
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as Record<string, unknown>;
+
+    const html = renderDetail(requesterJobDetail.default, RequesterLayout, data);
+    expect(html).toContain("Garden tidy-up");
+    expect(html.match(/<h2[^>]*>Refund processing<\/h2>/g) ?? []).toHaveLength(1);
+    expect(html.match(/<h2[^>]*>Refunded<\/h2>/g) ?? []).toHaveLength(0);
+  });
+
+  it("作废并重新派发 succeeded：翻回「已退款」，处理中标题消失（#2975）", async () => {
+    const { requesterJobDetail, marketplace, job, cookie } =
+      await cancelledWithSyncFailedDispatch();
+    const repo = workerRouteState.repo!;
+    // 作废要等退款发出满 24 小时（#2276：Stripe 幂等键 24 小时后失效，
+    // 提前作废会让重新派发拿回失败的旧退款号）。
+    workerRouteState.clock!.advance(25 * 60 * 60 * 1000);
+    const entries = (await repo.listLedgerEntries()).filter(
+      (entry) => entry.jobId === job.id && entry.memo.startsWith("Refund "),
+    );
+    for (const ledgerEntryId of [
+      entries.filter((entry) => entry.memo === "Refund Secured Amount").at(-1)!
+        .id,
+      entries.filter((entry) => entry.memo === "Refund Service Fee").at(-1)!.id,
+    ]) {
+      await marketplace.voidGatewayRefund({
+        jobId: job.id,
+        ledgerEntryId,
+        refundId: "re_sync_failed",
+        reason: "Bank rejected the refund; re-dispatching",
+        operatorId: "operator-1",
+      });
+    }
+
+    // 下一轮重新派发：spy 改回 succeeded（publish 的即时付款在 fake 上
+    // 留的 intent 不是 succeeded，真实替身会拒退；sync 成功不写事件，
+    // 与「Stripe 确认成功」在显示上同一条路），新退款不带 failed 状态，
+    // 两行都显示已退。
+    vi.spyOn(workerRouteState.gateway!, "refund").mockResolvedValue({
+      reference: "re_redispatched",
+      status: "succeeded",
+      createdAt: new Date("2027-01-11T09:01:00Z"),
+    });
+    await refundDispatchRule({ repo, payments: workerRouteState.gateway! })(
+      workerRouteState.clock!.now(),
+    );
+
+    const { default: RequesterLayout } = await import("./requester");
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as Record<string, unknown>;
+    const html = renderDetail(requesterJobDetail.default, RequesterLayout, data);
+    expect(html.match(/<h2[^>]*>Refunded<\/h2>/g) ?? []).toHaveLength(1);
+    expect(html.match(/<h2[^>]*>Refund processing<\/h2>/g) ?? []).toHaveLength(0);
   });
 });
