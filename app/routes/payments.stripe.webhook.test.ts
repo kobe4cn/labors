@@ -87,6 +87,9 @@ vi.mock("../core/marketplace.server", async () => {
         photos: new InMemoryPhotoStore(),
         sms: new FakeSmsSender(),
       }),
+    // #2947：退款事件补发 jobRefunded 也从这里拿 notifier，与
+    // getServerMarketplace 里建的是同一个共享实例
+    getServerNotifier: () => (state.notifier ??= new FakeNotifier()),
   };
 });
 
@@ -1853,6 +1856,87 @@ describe("POST /payments/stripe/webhook：退款事件（#2130）", () => {
     refundCalls.mockClear();
     await dispatch();
     expect(refundCalls).toHaveBeenCalledTimes(0);
+  });
+
+  it("平台退款 pending → succeeded（refund.updated）：200、给发单方补发恰好一条 jobRefunded；pending 当场与重放都不发（#2947 验收标准 1）", async () => {
+    const route = await loadRoute();
+    const jobId = await seedPaidJob(route);
+    const entry = await appendRefundEntry(jobId, 4_000);
+    // 直接落一条平台退款记录（派发发出的形状），webhook 事件按退款号路由回本单
+    await state.repo!.recordGatewayRefund({
+      ledgerEntryId: entry.id,
+      jobId,
+      paymentIntentId: REFUND_INTENT,
+      amount: 4_000,
+      reference: "re_direct_1",
+    });
+    const pending = refundEvent("refund.updated", {
+      id: "re_direct_1",
+      amount: 4_000,
+      status: "pending",
+      ledgerEntryId: entry.id,
+      created: CREATED + 60,
+    });
+    expect((await post(route, pending)).status).toBe(200);
+    // pending 当场不发（#2945 起派发也不发）
+    expect(state.notifier!.items).toEqual([]);
+
+    const succeeded = refundEvent("refund.updated", {
+      id: "re_direct_1",
+      amount: 4_000,
+      status: "succeeded",
+      ledgerEntryId: entry.id,
+      created: CREATED + 120,
+    });
+    expect((await post(route, succeeded)).status).toBe(200);
+    expect(
+      state.notifier!.items.map((item) => ({
+        userId: item.userId,
+        event: item.event,
+      })),
+    ).toEqual([{ userId: "r1", event: { kind: "jobRefunded", jobId } }]);
+
+    // 同一 succeeded 事件重放：webhook 仍 200，不重发
+    expect((await post(route, succeeded)).status).toBe(200);
+    expect(state.notifier!.items).toHaveLength(1);
+  });
+
+  it("平台退款确认时通知发送失败：webhook 仍回 200、只打一行日志（完整文案），不叫 Stripe 重投（#2947 验收标准 2）", async () => {
+    const route = await loadRoute();
+    const jobId = await seedPaidJob(route);
+    const entry = await appendRefundEntry(jobId, 4_000);
+    await state.repo!.recordGatewayRefund({
+      ledgerEntryId: entry.id,
+      jobId,
+      paymentIntentId: REFUND_INTENT,
+      amount: 4_000,
+      reference: "re_direct_1",
+    });
+    await post(route, refundEvent("refund.updated", {
+      id: "re_direct_1",
+      amount: 4_000,
+      status: "pending",
+      ledgerEntryId: entry.id,
+      created: CREATED + 60,
+    }));
+    vi.spyOn(state.notifier!, "publish").mockRejectedValueOnce(
+      new TypeError("sink down"),
+    );
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const response = await post(route, refundEvent("refund.updated", {
+      id: "re_direct_1",
+      amount: 4_000,
+      status: "succeeded",
+      ledgerEntryId: entry.id,
+      created: CREATED + 120,
+    }));
+
+    expect(response.status).toBe(200);
+    expect(errorSpy.mock.calls).toEqual([
+      [`notification jobRefunded ${jobId}: TypeError`],
+    ]);
+    expect(state.notifier!.items).toEqual([]);
   });
 
   it("乱序：succeeded（t2）先到、failed（t1）后到：都 200，存的仍是 succeeded，不告警（验收标准 4）", async () => {

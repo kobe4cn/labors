@@ -16,7 +16,10 @@
 import { existsSync } from "node:fs";
 
 import { recordGatewayRefundEvent } from "../core/gateway-refund-events";
-import { getServerMarketplace } from "../core/marketplace.server";
+import {
+  getServerMarketplace,
+  getServerNotifier,
+} from "../core/marketplace.server";
 import { opsAlert } from "../core/ops-alert";
 import { getServerRepository } from "../db/repository.server";
 import {
@@ -105,7 +108,19 @@ export async function action({
         // 退款事件（#2130）只落 gateway_refund_events、首次转失败时告警；
         // 不调网关、不触发派发——已退口径由下一轮退款派发读到。幂等靠
         // 表的主键（退款号）与终态 / 乱序守卫，重放不重复计入、不重复告警。
-        await recordGatewayRefundEvent({ repo: getServerRepository() }, event);
+        // #2947：pending 退款确认成功时补发 jobRefunded 站内通知，
+        // notifier 用 getServerNotifier()——只写站内、不挂短信出口（写法
+        // 同 marketplace.server 里 refundDispatchRule 的接法）。
+        await recordGatewayRefundEvent(
+          {
+            repo: getServerRepository(),
+            notify: {
+              notifier: getServerNotifier(),
+              repo: getServerRepository(),
+            },
+          },
+          event,
+        );
         break;
       case "ignored":
         break;
