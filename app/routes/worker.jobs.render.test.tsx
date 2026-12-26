@@ -145,6 +145,11 @@ function renderJobs(
   basemapKey: string | null = null,
   /** 受限横幅（#2815 X9）：loader 下发的 suspension，默认没被暂停。 */
   suspension: WorkerSuspension | null = null,
+  /** 工作权利过期横幅（#3030）：loader 下发的 workRightsExpired，默认
+   *  不显示。 */
+  workRightsExpired = false,
+  /** 分数过低横幅（#3030）：loader 下发的 reliabilityLow，默认不显示。 */
+  reliabilityLow = false,
 ): string {
   const Stub = createRoutesStub([
     {
@@ -177,6 +182,8 @@ function renderJobs(
             basemapKey,
             ban,
             suspension,
+            workRightsExpired,
+            reliabilityLow,
             identity,
             homeArea,
           },
@@ -802,6 +809,178 @@ describe("/worker/jobs 渲染：暂停接单受限横幅（#2815 X9）", () => {
     expect(html.match(/id="suspension"/g) ?? []).toHaveLength(0);
     expect(html.match(/id="ban"/g) ?? []).toHaveLength(0);
     expect(html).not.toContain(t("en", "worker.jobs.suspension.title"));
+  });
+});
+
+// #3030：工作权利过期 / Reliability 过低两种受限横幅（通用
+// WorkerRestrictionNotice，loader 下发 workRightsExpired / reliabilityLow）。
+// 过期横幅带去核验页更新的链接；低分横幅不带分数（#898 的隐私口径，
+// 正文只说不能抢单）。同时被 Ban 时 loader 不下发这两种（只出 Ban
+// 横幅），都没触发时不渲染。
+describe("/worker/jobs 渲染：工作权利过期与分数过低受限横幅（#3030）", () => {
+  /** 提示区块内的文本（写法同 suspension describe 的切片）：按 id 切
+   *  片定位，区块里只有 Alert，取 id 起一段足够。 */
+  function noticeHtml(html: string, id: string): string {
+    const start = html.indexOf(`<div id="${id}"`);
+    if (start === -1) {
+      return "";
+    }
+    return html.slice(start, start + 2000);
+  }
+
+  /** 横幅自己的两段文字：标题（font-semibold 的 <p>）与正文（紧随其
+   *  后的 <div><p>）。切片会延伸进后面的卡片（有价格数字），不能对整
+   *  段做「无数字」断言，按 Alert 的结构把两段抠出来。 */
+  function bannerTexts(segment: string): [string, string] {
+    const title = segment.match(/<p class="font-semibold">([\s\S]*?)<\/p>/);
+    const body = segment.match(/<\/p><div><p>([\s\S]*?)<\/p>/);
+    expect(title).not.toBeNull();
+    expect(body).not.toBeNull();
+    return [title![1], body![1]];
+  }
+
+  it("en：工作权利过期横幅恰好一处，标题与正文按元素出现，链接指向 /worker/identity，卡片照常渲染", () => {
+    const html = renderJobs(
+      ROWS,
+      "en",
+      false,
+      "start",
+      null,
+      undefined,
+      "verified",
+      "list",
+      null,
+      null,
+      true,
+    );
+
+    // 锚点恰好一处，下面的切片与正文断言才有意义（#1101）。
+    expect(html.match(/id="work-rights-expired"/g)).toHaveLength(1);
+    const segment = noticeHtml(html, "work-rights-expired");
+    // 标题与停接单横幅共用同一条键；正文里的引号 SSR 转义成 &#x27;。
+    expect(segment).toContain(t("en", "worker.jobs.suspension.title"));
+    expect(segment).toContain(
+      t("en", "worker.jobs.notice.workRightsExpired").replaceAll("'", "&#x27;"),
+    );
+    // 链接（与正文同一段）：label 是链接文字，不是裸 href（按元素取）。
+    const link = segment.match(
+      /<a [^>]*href="\/worker\/identity"[^>]*>([^<]*)</,
+    );
+    expect(link).not.toBeNull();
+    expect(link![1]).toBe(t("en", "worker.jobs.notice.workRightsExpiredLink"));
+    // 被受限期间列表照常显示（不隐藏 Job）。
+    expect(html).toContain("Garden tidy-up");
+  });
+
+  it("zh-CN：过期横幅文案与链接「去更新工作权利」", () => {
+    const html = renderJobs(
+      ROWS,
+      "zh-CN",
+      false,
+      "start",
+      null,
+      undefined,
+      "verified",
+      "list",
+      null,
+      null,
+      true,
+    );
+
+    expect(html.match(/id="work-rights-expired"/g)).toHaveLength(1);
+    const segment = noticeHtml(html, "work-rights-expired");
+    expect(segment).toContain(t("zh-CN", "worker.jobs.suspension.title"));
+    expect(segment).toContain(
+      t("zh-CN", "worker.jobs.notice.workRightsExpired"),
+    );
+    const zhLink = segment.match(
+      /<a [^>]*href="\/worker\/identity"[^>]*>([^<]*)</,
+    );
+    expect(zhLink).not.toBeNull();
+    expect(zhLink![1]).toBe(
+      t("zh-CN", "worker.jobs.notice.workRightsExpiredLink"),
+    );
+  });
+
+  it("en：低分横幅恰好一处，正文写明暂时不能抢单，标题与正文都不带分数（#898）", () => {
+    const html = renderJobs(
+      ROWS,
+      "en",
+      false,
+      "start",
+      null,
+      undefined,
+      "verified",
+      "list",
+      null,
+      null,
+      false,
+      true,
+    );
+
+    expect(html.match(/id="reliability-low"/g)).toHaveLength(1);
+    const segment = noticeHtml(html, "reliability-low");
+    expect(segment).toContain(t("en", "worker.jobs.suspension.title"));
+    expect(segment).toContain(
+      t("en", "worker.jobDetail.grabRejected.reliabilityLow"),
+    );
+    // 不带分数：横幅自己的两段文字（标题、正文）里没有数字。
+    for (const text of bannerTexts(segment)) {
+      expect(text).not.toMatch(/\d/);
+    }
+  });
+
+  it("zh-CN：低分横幅文案，同样不带分数", () => {
+    const html = renderJobs(
+      ROWS,
+      "zh-CN",
+      false,
+      "start",
+      null,
+      undefined,
+      "verified",
+      "list",
+      null,
+      null,
+      false,
+      true,
+    );
+
+    expect(html.match(/id="reliability-low"/g)).toHaveLength(1);
+    const segment = noticeHtml(html, "reliability-low");
+    expect(segment).toContain(t("zh-CN", "worker.jobs.suspension.title"));
+    expect(segment).toContain(
+      t("zh-CN", "worker.jobDetail.grabRejected.reliabilityLow"),
+    );
+    // 不带分数：同 en 的口径，标题与正文都没有数字。
+    for (const text of bannerTexts(segment)) {
+      expect(text).not.toMatch(/\d/);
+    }
+  });
+
+  it("同时被 Ban：loader 不下发两种受限——只有 Ban 横幅", () => {
+    // loader 在被 Ban 时下发的 workRightsExpired / reliabilityLow 都是
+    // false（见 loader 测试），页面拿到的就是「ban 有值 + 两种 false」，
+    // 这里照这个形状渲染：只出 Ban 横幅。
+    const html = renderJobs(ROWS, "en", false, "start", {
+      reason: "Under investigation",
+      expiresAt: null,
+    });
+
+    // 先断言 Ban 横幅恰好一处，再断言受限横幅没渲染（#1101）。
+    expect(html.match(/id="ban"/g)).toHaveLength(1);
+    expect(html.match(/id="work-rights-expired"/g) ?? []).toHaveLength(0);
+    expect(html.match(/id="reliability-low"/g) ?? []).toHaveLength(0);
+  });
+
+  it("两种都没触发：不渲染两种横幅", () => {
+    const html = renderJobs(ROWS, "en");
+
+    // 正例（各自触发时锚点渲染）在上面的用例里成立过；这里断页面默认
+    // （两种 false）没有锚点，文案键也不出现。
+    expect(html.match(/id="work-rights-expired"/g) ?? []).toHaveLength(0);
+    expect(html.match(/id="reliability-low"/g) ?? []).toHaveLength(0);
+    expect(html).not.toContain(t("en", "worker.jobs.notice.workRightsExpired"));
   });
 });
 

@@ -6,10 +6,14 @@
 // 场景二：签证过期的已核验 Worker 打开 /worker/me，身份核验入口旁显示
 //   警示色状态 → 点入口进 /worker/identity：不再出现「You can grab
 //   jobs」，出现重新提交提示与链到提交表单的警示卡片。
+// 场景三 / 四（#3030）：签证过期的 Worker 与 Reliability 过低的 Worker
+//   各自从底部导航进 /worker/jobs，顶部出现对应的受限横幅（过期横幅带
+//   去核验页更新的链接；低分横幅不带分数数字），两种机型各截一张。
 //
-// 截图（#2844 验收标准 2）：Jobs 横幅、Job 详情拦截、/worker/identity
-// 警示卡、/worker/me 身份状态四处，iPhone 15（393×852）与 Pixel 8
-// （412×915，DPR 2.625；iPhone 15 DPR 3）各一张（共 8 张），断言目标元素完整在视口内、页面无横向
+// 截图（#2844 验收标准 2 与 #3030 验收标准 2）：Jobs 横幅、Job 详情拦
+// 截、/worker/identity 警示卡、/worker/me 身份状态与 #3030 的两种受限
+// 横幅，iPhone 15（393×852）与 Pixel 8
+// （412×915，DPR 2.625；iPhone 15 DPR 3）各一张（共 12 张），断言目标元素完整在视口内、页面无横向
 // 溢出；文件存 test-results 并挂成测试附件，供 PR 的 Browser check 引用。
 //
 // 单点行为（横幅与拦截文案矩阵、恢复时刻的换算、409 拒绝、多原因优先
@@ -26,7 +30,8 @@ import { EQUIPMENT_IDS } from "../app/core/equipment";
 import { PostgresIdentityVerificationStore } from "../app/db/postgres-identity-verification-store";
 
 import { marketplace, pool, rawRepo, repo } from "./support/db";
-import { abandon, grab, publishE2eJob } from "./support/flow";
+import { abandon, grab, publishE2eJob, publishE2eJobWithOpenWindow } from "./support/flow";
+import { clickNav } from "./support/navigation";
 import { pngSize } from "./support/job-map";
 import { loginSoon } from "./support/login";
 
@@ -35,6 +40,9 @@ const SUSPENDED_WORKER_ID = "worker-2844-suspended";
 const SUSPENDED_PHONE = "+642100028441";
 const EXPIRED_WORKER_ID = "worker-2844-expired";
 const EXPIRED_PHONE = "+642100028442";
+// #3030：Reliability 过低（开工后放弃 2 次，40 分 < 60）的已核验 Worker。
+const LOW_WORKER_ID = "worker-2844-low";
+const LOW_PHONE = "+642100028443";
 
 // 用 requester-1 发的单进公共池：标题带本票专用前缀，列表里按标题定位。
 const TITLE_PREFIX = "E2E 2844";
@@ -153,6 +161,7 @@ async function seedWorkRightsExpired(
 test.describe.serial("Worker 接单受限场景", () => {
   let suspendedState: StorageState;
   let expiredState: StorageState;
+  let lowState: StorageState;
   let blockedJobId = "";
   let blockedJobTitle = "";
 
@@ -231,6 +240,51 @@ test.describe.serial("Worker 接单受限场景", () => {
     });
     await seedWorkRightsExpired(EXPIRED_WORKER_ID, EXPIRED_PHONE);
     expiredState = await loginAndSaveState(browser, EXPIRED_PHONE, "/worker/me");
+
+    // ---- 场景四（#3030）：Reliability 过低的已核验 Worker（repo 建号
+    // 自带未过期的 verified 记录，#2518——只出低分横幅，不出未核验 /
+    // 过期横幅）。----
+    if ((await repo.getUser(LOW_WORKER_ID)) === undefined) {
+      await repo.createUser({
+        id: LOW_WORKER_ID,
+        phone: LOW_PHONE,
+        role: "worker",
+      });
+    }
+    await rawRepo.saveWorkerProfile({
+      userId: LOW_WORKER_ID,
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+      equipment: [...EQUIPMENT_IDS],
+    });
+    // 连造两次「开工后放弃」（afterStart −30 × 2 → 40 分 < 60 的抢单
+    // 门槛；2 次 < 暂停门槛的 3 次，只有低分没有暂停）：窗口在发布 3
+    // 秒后开始，抢到后等越过 start 再放弃。第一次放弃后 70 分仍过门槛，
+    // 第二张抢得到。重跑幂等：已低分就不再连抢连放（事件翻倍会让分数
+    // 更往下滑）。放弃后的单转 expired，不留 open 单进列表。
+    const lowReliability = await marketplace().getReliability(LOW_WORKER_ID);
+    if (
+      lowReliability.grabBlock !== "reliabilityLow" &&
+      lowReliability.grabBlock !== "suspended"
+    ) {
+      for (let i = 1; i <= 2; i++) {
+        const job = await publishE2eJobWithOpenWindow(
+          "requester-1",
+          `${TITLE_PREFIX} low-score job ${i}`,
+        );
+        const assignment = await grab(LOW_WORKER_ID, job.id);
+        // 开工前放弃只扣 5（light 档）：等墙钟越过窗口开始（加 0.5s
+        // 余量）再放弃，扣分才落 afterStart 档。发布与放弃都走测试进程
+        // 的 marketplace（同一墙钟），没有跨进程时钟偏差。
+        await expect
+          .poll(() => Date.now())
+          .toBeGreaterThan(job.timeWindow.start.getTime() + 500);
+        await abandon(LOW_WORKER_ID, assignment.id);
+      }
+    }
+    lowState = await loginAndSaveState(browser, LOW_PHONE, "/worker/me");
   });
 
   test("场景一：暂停 Worker 在 Jobs 列表看到受限横幅、点进详情看到同一原因的拦截文案且按钮禁用，两种机型截图（#2844）", async ({
@@ -347,6 +401,88 @@ test.describe.serial("Worker 接单受限场景", () => {
           device.viewport,
           device.dpr,
           { focus: blocked },
+        );
+      } finally {
+        await context.close();
+      }
+    }
+  });
+
+  // #3030 场景三：签证过期的工人从底部导航进抢单列表，顶部出现工作
+  // 权利过期的受限横幅（标题与停接单横幅共用，正文写明过期并带去核验
+  // 页更新的链接）。
+  test("场景三：签证过期的工人从底部导航进入抢单列表看到过期横幅与更新链接，两种机型截图（#3030）", async ({
+    browser,
+  }, testInfo) => {
+    for (const device of DEVICES) {
+      const context = await browser.newContext({
+        viewport: device.viewport,
+        deviceScaleFactor: device.dpr,
+        storageState: expiredState,
+      });
+      try {
+        const page = await context.newPage();
+        await page.goto("/worker/me");
+        // 从底部导航进抢单列表（#3030 验收标准 2 的入口要求）。
+        await clickNav(page, /^Worker main navigation$/, /^Jobs$/);
+        await expect(page).toHaveURL(/\/worker\/jobs$/);
+        // 横幅存在且唯一，先锚定再比文案（#1101）：标题 + 正文（正文
+        // 与链接同一段，文字以空格相接）。
+        const banner = page.locator("#work-rights-expired");
+        await expect(banner).toHaveCount(1);
+        await expect(banner.locator("p")).toHaveText([
+          "Grabbing new jobs is temporarily limited",
+          "Your work rights have expired, so you can't grab new jobs right now. Update your work rights",
+        ]);
+        // 链接按元素断言：文字与指向核验页的 href。
+        await expect(
+          banner.getByRole("link", { name: "Update your work rights" }),
+        ).toHaveAttribute("href", "/worker/identity");
+        await takeShot(
+          testInfo,
+          `3030-jobs-work-rights-expired-${device.key}.png`,
+          page,
+          device.viewport,
+          device.dpr,
+          { focus: banner },
+        );
+      } finally {
+        await context.close();
+      }
+    }
+  });
+
+  // #3030 场景四：Reliability 过低的工人从底部导航进抢单列表，顶部出
+  // 现暂时不能抢单的横幅；横幅不带分数数字（#898 的隐私口径）。
+  test("场景四：Reliability 过低的工人从底部导航进入抢单列表看到低分横幅（不带分数），两种机型截图（#3030）", async ({
+    browser,
+  }, testInfo) => {
+    for (const device of DEVICES) {
+      const context = await browser.newContext({
+        viewport: device.viewport,
+        deviceScaleFactor: device.dpr,
+        storageState: lowState,
+      });
+      try {
+        const page = await context.newPage();
+        await page.goto("/worker/me");
+        await clickNav(page, /^Worker main navigation$/, /^Jobs$/);
+        await expect(page).toHaveURL(/\/worker\/jobs$/);
+        const banner = page.locator("#reliability-low");
+        await expect(banner).toHaveCount(1);
+        await expect(banner.locator("p")).toHaveText([
+          "Grabbing new jobs is temporarily limited",
+          "Your Reliability score is too low to grab jobs right now.",
+        ]);
+        // 横幅整块没有数字（不出现具体分数，#3030 验收标准 1）。
+        await expect(banner).not.toContainText(/\d/);
+        await takeShot(
+          testInfo,
+          `3030-jobs-reliability-low-${device.key}.png`,
+          page,
+          device.viewport,
+          device.dpr,
+          { focus: banner },
         );
       } finally {
         await context.close();
