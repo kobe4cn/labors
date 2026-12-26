@@ -768,8 +768,24 @@ describe("jobEventTimeline 的 Dispute 与返修事件（#3024）", () => {
       }),
     );
 
-    // 先确认提交行存在，再断言两行不在（否定断言不空过，#1101）。
-    expect(events.some((e) => e.kind === "verdictSubmitted")).toBe(true);
+    // 先确认提交行恰好一条，再断言两行不在（否定断言不空过，#1101）。
+    expect(events.filter((e) => e.kind === "verdictSubmitted")).toHaveLength(1);
+    expect(events.filter((e) => e.kind === "verdictConfirmed")).toEqual([]);
+    expect(events.filter((e) => e.kind === "disputeResolved")).toEqual([]);
+  });
+
+  it("资金类裁决待财务确认（没有 confirmedAt / resolvedAt）：只有裁决提交行，没有财务确认与裁决生效行", () => {
+    const events = disputeTimeline(
+      dispute({
+        raisedBy: "worker-1",
+        verdictKind: "refundRequester",
+        submittedBy: "op-1",
+        submittedAt: T_SUBMIT,
+      }),
+    );
+
+    // 先确认提交行恰好一条，再断言两行不在（否定断言不空过，#1101）。
+    expect(events.filter((e) => e.kind === "verdictSubmitted")).toHaveLength(1);
     expect(events.filter((e) => e.kind === "verdictConfirmed")).toEqual([]);
     expect(events.filter((e) => e.kind === "disputeResolved")).toEqual([]);
   });
