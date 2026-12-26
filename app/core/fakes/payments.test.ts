@@ -6,7 +6,7 @@
 import { describe, expect, it } from "vitest";
 
 import { GatewayIdempotencyConflictError } from "../ports";
-import { FakePaymentGateway } from "./payments";
+import { FAKE_REFUND_CREATED_AT, FakePaymentGateway } from "./payments";
 
 describe("FakePaymentGateway.createTopUpPaymentIntent", () => {
   const input = {
@@ -93,8 +93,11 @@ describe("FakePaymentGateway.failRefund", () => {
     gateway.failRefund(first.reference);
 
     expect((await gateway.getRefund(first.reference))?.status).toBe("failed");
+    // 旋钮没设时默认回 succeeded；createdAt 是固定值（#2945）
     await expect(gateway.refund(overRefund)).resolves.toEqual({
       reference: expect.any(String),
+      status: "succeeded",
+      createdAt: FAKE_REFUND_CREATED_AT,
     });
   });
 
@@ -112,6 +115,74 @@ describe("FakePaymentGateway.failRefund", () => {
     );
     expect(() => gateway.failRefund("refund-404")).toThrow(
       "failRefund: refund refund-404 was not issued by refund()",
+    );
+  });
+});
+
+// #2945：pending 旋钮与 settle——refund() 默认回 succeeded，nextRefundPending
+// 让下一次回 pending（网关侧 refundsById 一致），settleRefund 把 pending
+// 改回 succeeded（对应 #2947 的 webhook 确认）。派发侧回归靠它。
+describe("FakePaymentGateway.nextRefundPending / settleRefund", () => {
+  async function paidIntent(gateway: FakePaymentGateway) {
+    const intent = await gateway.createTopUpPaymentIntent({
+      jobId: "job-2945",
+      topUpId: "topup-2945",
+      amount: 1_000,
+    });
+    await gateway.succeed(intent.id);
+    return intent.id;
+  }
+
+  it("nextRefundPending：下一次 refund() 回 pending 且 getRefund 读回 pending；只作用一次，下一笔回 succeeded", async () => {
+    const gateway = new FakePaymentGateway();
+    const paymentIntentId = await paidIntent(gateway);
+    gateway.nextRefundPending();
+    const input = {
+      paymentIntentId,
+      amount: 400,
+      idempotencyKey: "entry-p1",
+      ledgerEntryId: "entry-p1",
+    };
+    const pending = await gateway.refund(input);
+    expect(pending).toEqual({
+      reference: expect.any(String),
+      status: "pending",
+      createdAt: FAKE_REFUND_CREATED_AT,
+    });
+    expect((await gateway.getRefund(pending.reference))?.status).toBe(
+      "pending",
+    );
+
+    const next = await gateway.refund({
+      ...input,
+      amount: 100,
+      idempotencyKey: "entry-p2",
+      ledgerEntryId: "entry-p2",
+    });
+    expect(next.status).toBe("succeeded");
+  });
+
+  it("settleRefund：pending 改回 succeeded；非 pending 或非 refund() 发出的退款号抛错", async () => {
+    const gateway = new FakePaymentGateway();
+    const paymentIntentId = await paidIntent(gateway);
+    gateway.nextRefundPending();
+    const refund = await gateway.refund({
+      paymentIntentId,
+      amount: 400,
+      idempotencyKey: "entry-s1",
+      ledgerEntryId: "entry-s1",
+    });
+
+    gateway.settleRefund(refund.reference);
+    expect((await gateway.getRefund(refund.reference))?.status).toBe(
+      "succeeded",
+    );
+
+    expect(() => gateway.settleRefund(refund.reference)).toThrow(
+      `settleRefund: refund ${refund.reference} is succeeded, only pending refunds can be settled`,
+    );
+    expect(() => gateway.settleRefund("refund-404")).toThrow(
+      "settleRefund: refund refund-404 was not issued by refund()",
     );
   });
 });

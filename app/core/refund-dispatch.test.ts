@@ -8,6 +8,7 @@ import { randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  FAKE_REFUND_CREATED_AT,
   FakeClock,
   FakeNotifier,
   FakePaymentGateway,
@@ -6885,5 +6886,170 @@ describe("refundDispatchRule 的 jobRefunded 通知（#2886）", () => {
     // 两条分录照常退满落库
     expect((await repo.listGatewayRefundEntryIds()).size).toBe(2);
     expect(payments.refunds).toHaveLength(2);
+  });
+
+  it("网关回 pending 的退款：分录照常退满落库、该轮不发 jobRefunded，events 落 platform/pending、at 取网关创建时间（#2945）", async () => {
+    const { clock, repo, marketplace, payments, notifier } = await setup();
+    const paid = await publishPaid(marketplace, payments, "r1");
+    await marketplace.cancelJob("r1", paid.job.id);
+    // 两条分录各退一笔：先派发的那笔回 pending，另一笔回 succeeded——
+    // 只要有一条没到账，该 Job 本轮就不发
+    payments.nextRefundPending();
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 分录照常退满落库：gateway_refunds 两条、金额账本口径不变（对照
+    // #2886 的用例，只多出 pending 的差异）
+    expect((await repo.listGatewayRefundEntryIds()).size).toBe(2);
+    expect(payments.refunds).toHaveLength(2);
+    // 该 Job 本轮不发 jobRefunded
+    expect(notifier.items).toHaveLength(0);
+    // gateway_refund_events 里恰好一行：pending 那笔，origin platform、
+    // status pending，at 是网关侧退款创建时间（FAKE_REFUND_CREATED_AT），
+    // 不是派发时钟；succeeded 那笔不写事件
+    const pendingReference = payments.refunds[0]!.reference;
+    const events = await repo.listGatewayRefundEvents();
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      refundId: pendingReference,
+      origin: "platform",
+      status: "pending",
+    });
+    expect(events[0]!.recordedAt).toEqual(FAKE_REFUND_CREATED_AT);
+    expect(events[0]!.updatedAt).toEqual(FAKE_REFUND_CREATED_AT);
+
+    // 随后到达的 refund.updated(succeeded)：事件时间晚于网关创建时间、
+    // 早于派发时钟，乱序守卫（updated_at <= at）必须接受它；若 pending
+    // 行的 at 取了派发时钟，这条会被当成旧事件丢掉
+    const webhookResult = await repo.recordGatewayRefundEvent({
+      refundId: pendingReference,
+      paymentIntentId: events[0]!.paymentIntentId,
+      amount: events[0]!.amount,
+      origin: "platform",
+      status: "succeeded",
+      at: new Date(clock.now().getTime() - 30 * 60_000),
+    });
+    expect(webhookResult).toEqual({
+      previousStatus: "pending",
+      status: "succeeded",
+    });
+
+    // settle 之后也不补发（通知由 #2947 的 webhook 入口接）：下一轮
+    // 分录已处理完，due 为空
+    payments.settleRefund(pendingReference);
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(notifier.items).toHaveLength(0);
+  });
+
+  it("拆分路径三笔来源全部退满并落 parts：有一笔回 pending 就不发通知，events 落那笔的 platform/pending（#2945）", async () => {
+    const { clock, repo, marketplace, payments, notifier } = await setup();
+    const paid = await publishPaid(marketplace, payments, "r1");
+    // 两笔 applied Top-up 都生效在分录产生（NOW）之前：来源集合固定，
+    // 整单退款分录走拆分路径（同 #2886 的拆分用例）
+    await applyPaidTopUp(
+      repo,
+      payments,
+      paid.job.id,
+      10_000,
+      { amount: 1_200, fee: 62 },
+      new Date(NOW.getTime() - 120_000),
+    );
+    await applyPaidTopUp(
+      repo,
+      payments,
+      paid.job.id,
+      11_200,
+      { amount: 3_400, fee: 173 },
+      new Date(NOW.getTime() - 60_000),
+    );
+    await appendRefundEntry(repo, paid.job.id, "r1", 15_335);
+    // 三笔来源里先派发的那笔回 pending，其余 succeeded——只要有一笔
+    // 没到账，该 Job 本轮就不发
+    payments.nextRefundPending();
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // parts 照常三行落库、没有差额
+    const parts = await repo.listGatewayRefundParts([paid.job.id]);
+    expect(
+      parts.map((part) => part.amount).sort((a, b) => a - b),
+    ).toEqual([1_262, 3_573, 10_500]);
+    expect(
+      (await repo.listGatewayRefundOutcomes([paid.job.id])).shortfalls,
+    ).toEqual([]);
+    // 该 Job 本轮不发 jobRefunded；events 恰好一行：pending 那笔
+    expect(notifier.items).toHaveLength(0);
+    const pendingReference = payments.refunds[0]!.reference;
+    const events = await repo.listGatewayRefundEvents();
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      refundId: pendingReference,
+      origin: "platform",
+      status: "pending",
+    });
+  });
+
+  it("幂等键过期后的重放走对账、自家退款是 pending：同样不发通知，记录照常补落、同轮 succeeded 的另一条分录照常退满（#2945）", async () => {
+    const { clock, repo, marketplace, payments, notifier } = await setup();
+    const paid = await publishPaid(marketplace, payments, "r1");
+    await marketplace.cancelJob("r1", paid.job.id);
+    // 第一轮：pending 退款发出但落库失败，分录留在待派发（Service Fee
+    // 那条被 uncertain 挡住、没调网关）
+    payments.nextRefundPending();
+    vi.spyOn(repo, "recordGatewayRefund").mockRejectedValueOnce(
+      new Error("insert failed"),
+    );
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(payments.refunds).toHaveLength(1);
+    expect(await repo.listGatewayRefunds()).toHaveLength(0);
+    expect(notifier.items).toHaveLength(0);
+
+    // 幂等键过期；重放直接撞「这笔已全额退款」→ 走 reconcileAlreadyCompleted
+    payments.expireIdempotencyKeys();
+    payments.failNextRefund(new RefundAlreadyCompletedError());
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 对账一致（succeeded 与 pending 都计入合计）：记录照常补落，第一
+    // 条的 reference 是网关那笔 pending 退款号；Service Fee 那条同轮
+    // 照常退满落库
+    expect((await repo.listGatewayRefundEntryIds()).size).toBe(2);
+    const refunds = await repo.listGatewayRefunds();
+    expect(refunds).toHaveLength(2);
+    expect(refunds.map((refund) => refund.reference)).toContain(
+      payments.refunds[0]!.reference,
+    );
+    // 该 Job 本轮不发 jobRefunded：pending（对账）与 succeeded 混合也不发
+    expect(notifier.items).toHaveLength(0);
+  });
+
+  it("写 pending 事件失败只记一行日志：不算派发失败、分录照常退满落库（#2945）", async () => {
+    const { clock, repo, marketplace, payments, notifier } = await setup();
+    const paid = await publishPaid(marketplace, payments, "r1");
+    await marketplace.cancelJob("r1", paid.job.id);
+    payments.nextRefundPending();
+    vi.spyOn(repo, "recordGatewayRefundEvent").mockRejectedValueOnce(
+      new Error("event insert failed"),
+    );
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 分录照常落库、通知不发（pending 不发不受事件写失败影响）
+    expect((await repo.listGatewayRefundEntryIds()).size).toBe(2);
+    expect(notifier.items).toHaveLength(0);
+    // 日志恰好一行，只带分录 id 与退款号，不带金额与错误 message。
+    // 旋钮只作用一次：先派发的那条分录拿 pending（refund-0），另一条
+    // succeeded 不写事件
+    expect(error.mock.calls).toHaveLength(1);
+    expect(error.mock.calls[0]![0]).toMatch(
+      /^refund pending event record failed for entry .+ \(reference refund-1\): Error$/,
+    );
+    expect(error.mock.calls[0]![0]).not.toContain("insert failed");
   });
 });
