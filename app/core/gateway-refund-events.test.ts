@@ -309,6 +309,47 @@ describe("recordGatewayRefundEvent：pending 退款确认成功后补发 jobRefu
     ]);
   });
 
+  it("同 Job 拆分路径的 part 还在 pending：第一笔确认不发，part 确认才发一条", async () => {
+    const setup = await seedRefundedJob();
+    // 拆分路径（gateway_refund_parts）：同一分录拆到另一笔 PaymentIntent
+    await setup.repo.recordGatewayRefundPart({
+      ledgerEntryId: "le-2",
+      jobId: setup.jobId,
+      paymentIntentId: "pi_top_up",
+      amount: 1_000,
+      reference: "re_part_1",
+      createdAt: T1,
+    });
+    await recordGatewayRefundEvent(
+      { repo: setup.repo, notify: setup },
+      notice({
+        refundId: "re_part_1",
+        paymentIntentId: "pi_top_up",
+        ledgerEntryId: "le-2",
+        status: "pending",
+        at: T1,
+      }),
+    );
+    // 第一笔（re_1）确认：part 还在途，不发
+    await confirmRefund(setup, ["pending"]);
+    const afterFirst = notified(setup);
+    // part 确认：这时才发，整张单只此一条（先断言正例）
+    await recordGatewayRefundEvent(
+      { repo: setup.repo, notify: setup },
+      notice({
+        refundId: "re_part_1",
+        paymentIntentId: "pi_top_up",
+        ledgerEntryId: "le-2",
+        status: "succeeded",
+        at: T4,
+      }),
+    );
+    expect(notified(setup)).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId: setup.jobId } },
+    ]);
+    expect(afterFirst).toEqual([]);
+  });
+
   it("Job 有退款差额记录（shortfall）：确认成功也不发", async () => {
     const setup = await seedRefundedJob();
     await setup.repo.recordGatewayRefundShortfall({
