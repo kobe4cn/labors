@@ -317,10 +317,19 @@ export class InMemoryLedgerStore
     if (ids.size === 0) {
       return { refunds: [], shortfalls: [] };
     }
+    // 退款按退款号带 gateway_refund_events 里的最新状态（#2946），没有
+    // 事件行时不放键，与 PG 的 left join 同形状
+    const statusOf = (refundId: string): GatewayRefundStatus | undefined =>
+      this.gatewayRefundEvents.get(refundId)?.status;
     return {
-      refunds: [...this.gatewayRefunds.values()].filter((record) =>
-        ids.has(record.jobId),
-      ),
+      refunds: [...this.gatewayRefunds.values()]
+        .filter((record) => ids.has(record.jobId))
+        .map((record) => {
+          const status = statusOf(record.reference);
+          return status === undefined
+            ? record
+            : { ...record, gatewayStatus: status };
+        }),
       shortfalls: [...this.gatewayRefundShortfalls.values()].filter(
         (record) => ids.has(record.jobId),
       ),
@@ -365,14 +374,43 @@ export class InMemoryLedgerStore
   async listGatewayRefundParts(
     jobIds: readonly string[],
   ): Promise<GatewayRefundPartRecord[]> {
-    // 与 PG 同语义：非法形状的 id 按查无处理，整理后为空直接返回空结果
+    // 与 PG 同语义：非法形状的 id 按查无处理，整理后为空直接返回空结果。
+    // part 按退款号带 gateway_refund_events 里的最新状态（#2946），没有
+    // 事件行时不放键
     const ids = new Set(jobIds.filter(isPlausibleId));
     if (ids.size === 0) {
       return [];
     }
-    return [...this.gatewayRefundParts.values()].filter((record) =>
-      ids.has(record.jobId),
+    return [...this.gatewayRefundParts.values()]
+      .filter((record) => ids.has(record.jobId))
+      .map((record) => {
+        const status = this.gatewayRefundEvents.get(record.reference)?.status;
+        return status === undefined
+          ? record
+          : { ...record, gatewayStatus: status };
+      });
+  }
+
+  async findGatewayRefundJobId(
+    reference: string,
+  ): Promise<string | undefined> {
+    // 与 PG 同语义：非法形状的退款号按查无处理。gatewayRefunds /
+    // gatewayRefundParts 两个 Map 里只有未作废的行（作废行移到了
+    // voidedGatewayRefunds / voidedGatewayRefundParts），已作废的退款号
+    // 自然查无；原路径在前、拆分路径在后
+    if (!isPlausibleId(reference)) {
+      return undefined;
+    }
+    const refund = [...this.gatewayRefunds.values()].find(
+      (record) => record.reference === reference,
     );
+    if (refund !== undefined) {
+      return refund.jobId;
+    }
+    const part = [...this.gatewayRefundParts.values()].find(
+      (record) => record.reference === reference,
+    );
+    return part?.jobId;
   }
 
   async listVoidableGatewayRefunds(

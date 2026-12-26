@@ -602,6 +602,14 @@ export async function loader({ request, params }: Route.LoaderArgs) {
           ]);
           const partsCentsByEntry = new Map<string, Cents>();
           for (const part of parts) {
+            // Stripe 还没确认的 part（#2946：pending / requires_action）
+            // 不进已退合计，该笔金额由 refundLineDisplay 落到处理中
+            if (
+              part.gatewayStatus === "pending" ||
+              part.gatewayStatus === "requires_action"
+            ) {
+              continue;
+            }
             partsCentsByEntry.set(
               part.ledgerEntryId,
               (partsCentsByEntry.get(part.ledgerEntryId) ?? 0) + part.amount,
