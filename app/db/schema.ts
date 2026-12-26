@@ -1539,7 +1539,10 @@ export const notifications = pgTable(
     seq: bigserial("seq", { mode: "number" }).notNull().unique(),
     userId: text("user_id").notNull(),
     kind: text("kind").$type<NotificationEvent["kind"]>().notNull(),
-    params: jsonb("params").$type<Record<string, string | boolean | number>>().notNull(),
+    // null 在白名单里（R5-02 的 jobAutoAcceptedRequester：无质保期时
+    // warrantyEndsOn 存 JSON null），只是类型注解，不是数据迁移。
+    params:
+      jsonb("params").$type<Record<string, string | boolean | number | null>>().notNull(),
     createdAt: at("created_at"),
     /** 标记已读的时间；NULL 表示未读。 */
     readAt: timestamp("read_at", { withTimezone: true, mode: "date" }),
