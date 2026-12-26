@@ -11977,6 +11977,16 @@ describe("手动 Grab 的身份核验门槛（#2519，ADR 0021）", () => {
         await seedIdentityRecord(store, "worker-1", "rejected");
       },
     },
+    {
+      // #3029：证件与签证都已过期——身份本身未核验，按优先级报
+      // identityUnverified，不报 workRightsExpired。
+      name: "证件与签证都已过期",
+      seed: (store) =>
+        seedIdentityRecord(store, "worker-1", "verified", IDENTITY_EXPIRED_ON, {
+          type: "open_work_visa",
+          visaExpiresOn: IDENTITY_EXPIRED_ON,
+        }),
+    },
   ];
 
   it.each(UNVERIFIED)(

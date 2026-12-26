@@ -1263,12 +1263,13 @@ export function commandsFor(
     if (record !== undefined) {
       return { kind: "verified", visaExpiresOn: record.visaExpiresOn };
     }
-    const status = workRightsStatusFrom(
-      undefined,
-      await identity.latestVerifiedFor(user.id),
-      today,
-    );
-    return status.status === "expired"
+    const latestVerified = await identity.latestVerifiedFor(user.id);
+    const status = workRightsStatusFrom(undefined, latestVerified, today);
+    // 证件也已过期时身份本身不算核验（与 identityStatusOf 同口径），按
+    // 优先级报 identityUnverified，不报 workRightsExpired。
+    return status.status === "expired" &&
+      latestVerified !== undefined &&
+      latestVerified.expiresOn >= today
       ? { kind: "expired" }
       : { kind: "unverified" };
   }
