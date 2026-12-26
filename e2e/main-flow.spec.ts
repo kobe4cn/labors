@@ -17164,6 +17164,33 @@ test.describe.serial("主链路", () => {
     await expect(dialog).toBeHidden();
     await expect(rows).toHaveCount(3);
     await expect(securedRow).toHaveCount(1);
+
+    // #2967 Browser check 3：切到 zh-CN，同一行显示「支付手续费」，
+    // 工单价格 / 平台服务费仍各恰好一行。结束时切回 English，不影响
+    // 后面的用例。
+    await switchLang(page, "zh-CN", `/operator/jobs/${jobId}/refunds`);
+    const zhCard = page
+      .getByRole("heading", { level: 2, name: "网关外退款登记" })
+      .locator("..");
+    const zhRows = zhCard.locator("tbody tr");
+    await expect(zhRows).toHaveCount(3);
+    const zhPaymentFeeRow = zhRows.filter({
+      has: page.getByRole("cell", { name: "支付手续费", exact: true }),
+    });
+    await expect(zhPaymentFeeRow).toHaveCount(1);
+    await expect(zhPaymentFeeRow).toContainText("NZ$3.70");
+    await expect(
+      zhRows.filter({
+        has: page.getByRole("cell", { name: "工单价格", exact: true }),
+      }),
+    ).toHaveCount(1);
+    await expect(
+      zhRows.filter({
+        has: page.getByRole("cell", { name: "平台服务费", exact: true }),
+      }),
+    ).toHaveCount(1);
+    await switchLang(page, "en", `/operator/jobs/${jobId}/refunds`);
+    await expect(registrationHeading).toBeVisible();
   });
 
   // #2371（票面 Browser check）：登记页「失败的退款」区块与作废。网关
