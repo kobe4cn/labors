@@ -18759,6 +18759,25 @@ describe("confirmJobPayment / failJobPayment：幂等结算与支付失败通知
       error.mockRestore();
     }
   });
+
+  it("旧付款记录（#2959 之前落库、没有 paymentFee）：即使当前全局支付手续费 270/30，结算也按 0 只记两笔、不写 PAYMENT_FEE", async () => {
+    const { marketplace, repo } = await setup({ zeroPaymentFee: false });
+    const job = await repo.saveJobAwaitingPayment(awaitingPaymentJob("r1"), {
+      price: 10_000,
+      fee: 500,
+    });
+    expect((await repo.getJobPayment(job.id))?.paymentFee).toBe(0);
+
+    await marketplace.confirmJobPayment(job.id);
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    expect(
+      (await marketplace.getLedger()).map((e) => [e.to, e.amount]),
+    ).toEqual([
+      [`SECURED:${job.id}`, 10_000],
+      ["FEE", 500],
+    ]);
+  });
 });
 
 describe("confirmJobPayment：按付款记录记账并把 Job 转 open（#692）", () => {
