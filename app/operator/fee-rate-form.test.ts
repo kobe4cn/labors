@@ -50,6 +50,15 @@ function formWith(
   return form;
 }
 
+/** 删掉若干字段：勾「不收」后浏览器不再提交被禁用的数字框。 */
+function formWithout(...fields: FeeRateFormField[]): FormData {
+  const form = validForm();
+  for (const field of fields) {
+    form.delete(field);
+  }
+  return form;
+}
+
 /** 四个数字字段（日期 / 时间 / 复选框的字段错误另测）。 */
 const NUMBER_FIELDS: readonly FeeRateFormField[] = [
   "serviceFeePercent",
@@ -301,6 +310,101 @@ describe("parseFeeRateForm：生效时刻", () => {
         expect(valid.code).toBe("tooFarFuture");
       }
     }
+  });
+});
+
+describe("parseFeeRateForm：「不收」勾选框（#3041）", () => {
+  /** 勾「不收」的表单：那一项的两个数字框按 mode 造「没填」的形态
+   *  （缺失 = 页面上禁用后浏览器不再提交；空串 / 留旧值 = 篡改或 JS
+   *  没跑时的提交），另一项照常。 */
+  function offForm(
+    fee: "serviceFee" | "paymentFee",
+    mode: "missing" | "empty" | "stale",
+  ): FormData {
+    const percent = `${fee}Percent` as FeeRateFormField;
+    const fixed = `${fee}Fixed` as FeeRateFormField;
+    const form =
+      mode === "missing"
+        ? formWithout(percent, fixed)
+        : formWith(
+            mode === "empty"
+              ? { [percent]: "", [fixed]: "" }
+              : { [percent]: "6", [fixed]: "0.50" },
+          );
+    form.set(`${fee}Off`, "on");
+    return form;
+  }
+
+  it.each(["serviceFee", "paymentFee"] as const)(
+    "只勾 %sOff：这一项按 0/0（数字框缺失 / 空串 / 留旧值都放行），另一项照常解析",
+    (fee) => {
+      const other = fee === "serviceFee" ? "paymentFee" : "serviceFee";
+      for (const mode of ["missing", "empty", "stale"] as const) {
+        const result = parseFeeRateForm(offForm(fee, mode), NOW);
+
+        expect(result.ok).toBe(true);
+        if (!result.ok) continue;
+        expect(result.rates[fee]).toEqual({ bps: 0, fixed: 0 });
+        // 另一项不受勾选影响，照常按表单值解析。
+        expect(result.rates[other]).toEqual(
+          fee === "serviceFee"
+            ? { bps: 270, fixed: 30 }
+            : { bps: 500, fixed: 0 },
+        );
+        expect(result.values[`${fee}Off`]).toBe("on");
+        // 跳过的数字框回填空串：400 重渲染时框保持禁用且为空。
+        expect(result.values[`${fee}Percent`]).toBe("");
+      }
+    },
+  );
+
+  it("两项都勾：四个数字框整个缺失也通过，两项都按 0/0", () => {
+    const form = formWithout(...NUMBER_FIELDS);
+    form.set("serviceFeeOff", "on");
+    form.set("paymentFeeOff", "on");
+
+    const result = parseFeeRateForm(form, NOW);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.rates).toEqual({
+      serviceFee: { bps: 0, fixed: 0 },
+      paymentFee: { bps: 0, fixed: 0 },
+    });
+  });
+
+  it("勾选框原样回填：日期非法时 values.serviceFeeOff 带回 on（400 重渲染勾选保持）", () => {
+    const result = parseFeeRateForm(
+      formWith({ serviceFeeOff: "on", effectiveDate: "26-12-2026" }),
+      NOW,
+    );
+
+    expectRejected(result);
+    expect(result.errors.effectiveDate).toBe("invalidDate");
+    expect(result.values.serviceFeeOff).toBe("on");
+  });
+
+  it("勾选框是 File 或重复键：按未勾选处理，数字框缺失照旧 invalidNumber", () => {
+    const file = formWithout("serviceFeePercent");
+    file.set("serviceFeeOff", new File(["x"], "x.txt", { type: "text/plain" }));
+    const fileResult = parseFeeRateForm(file, NOW);
+    expectRejected(fileResult);
+    expect(fileResult.errors.serviceFeePercent).toBe("invalidNumber");
+
+    const duplicated = formWithout("paymentFeePercent");
+    duplicated.append("paymentFeeOff", "on");
+    duplicated.append("paymentFeeOff", "on");
+    const dupResult = parseFeeRateForm(duplicated, NOW);
+    expectRejected(dupResult);
+    expect(dupResult.errors.paymentFeePercent).toBe("invalidNumber");
+  });
+
+  it("没勾（键缺失）：数字框缺失照旧 invalidNumber，不放宽现有校验", () => {
+    const result = parseFeeRateForm(formWithout("paymentFeePercent"), NOW);
+
+    expectRejected(result);
+    expect(result.errors.paymentFeePercent).toBe("invalidNumber");
+    expect(result.errors.paymentFeeFixed).toBeUndefined();
   });
 });
 
