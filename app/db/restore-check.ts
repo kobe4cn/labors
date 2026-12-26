@@ -140,11 +140,13 @@ export async function runRestoreCheck(
   // 「恢复后的外部资金对账」第 1 类：待派发的退款分录（无未作废的网关
   // 退款、无差额记录、按资金来源拆的未作废 parts 合计不满额——拆满额即整条已处理，
   // 只拆一部分的还在续退，仍算待派发），按 seq 排序，照 runbook 原文。
+  // from 账户口径与 PG 的 listPendingRefundEntries 同一口径（含
+  // PAYMENT_FEE，#2966），改这里要同步改适配器。
   sections.push({
     title: SECTION_TITLES.pendingRefund,
     rows: (
       await client.query(
-        `SELECT e.id, e.job_id, e.amount, e.at FROM ledger_entries e WHERE e.job_id IS NOT NULL AND e.to_account LIKE 'REQUESTER:%' AND (e.from_account LIKE 'SECURED:%' OR e.from_account = 'FEE') AND NOT EXISTS (SELECT 1 FROM gateway_refunds r WHERE r.ledger_entry_id = e.id AND r.voided_at IS NULL) AND NOT EXISTS (SELECT 1 FROM gateway_refund_shortfalls s WHERE s.ledger_entry_id = e.id) AND (SELECT coalesce(sum(p.amount),0) FROM gateway_refund_parts p WHERE p.ledger_entry_id = e.id AND p.voided_at IS NULL) < e.amount ORDER BY e.seq`,
+        `SELECT e.id, e.job_id, e.amount, e.at FROM ledger_entries e WHERE e.job_id IS NOT NULL AND e.to_account LIKE 'REQUESTER:%' AND (e.from_account LIKE 'SECURED:%' OR e.from_account = 'FEE' OR e.from_account = 'PAYMENT_FEE') AND NOT EXISTS (SELECT 1 FROM gateway_refunds r WHERE r.ledger_entry_id = e.id AND r.voided_at IS NULL) AND NOT EXISTS (SELECT 1 FROM gateway_refund_shortfalls s WHERE s.ledger_entry_id = e.id) AND (SELECT coalesce(sum(p.amount),0) FROM gateway_refund_parts p WHERE p.ledger_entry_id = e.id AND p.voided_at IS NULL) < e.amount ORDER BY e.seq`,
       )
     ).rows,
   });
