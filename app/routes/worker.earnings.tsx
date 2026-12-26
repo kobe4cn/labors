@@ -254,16 +254,19 @@ export default function WorkerEarningsPage() {
                 <div>
                   <Money cents={row.amount} lang={lang} />
                   {/* 分项（#2811）：非 0 的逐行列在金额下方，之和等于
-                      行金额；窄屏与宽屏同一张表（DataTable 横滚）。 */}
+                      行金额。不整行 nowrap：那样列宽按最长分项撑开，
+                      iPhone 15 / Pixel 8 上表格溢出、状态徽章被截；
+                      标签与金额各自不折，窄屏时金额折到标签下一行。 */}
                   {BREAKDOWN_KEYS.filter(
                     (key) => row.breakdown[key] !== 0,
                   ).map((key) => (
-                    <div
-                      key={key}
-                      className="whitespace-nowrap text-muted-foreground text-xs"
-                    >
-                      {t(lang, `worker.earnings.list.breakdown.${key}`)}{" "}
-                      <Money cents={row.breakdown[key]} lang={lang} />
+                    <div key={key} className="text-muted-foreground text-xs">
+                      <span className="whitespace-nowrap">
+                        {t(lang, `worker.earnings.list.breakdown.${key}`)}
+                      </span>{" "}
+                      <span className="whitespace-nowrap">
+                        <Money cents={row.breakdown[key]} lang={lang} />
+                      </span>
                     </div>
                   ))}
                 </div>

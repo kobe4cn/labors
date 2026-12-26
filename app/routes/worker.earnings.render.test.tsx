@@ -315,6 +315,27 @@ describe("/worker/earnings 渲染（en）", () => {
     expect(rows[0]![1]).not.toContain("Other adjustments");
   });
 
+  it("按单列表：分项行不整行 nowrap，窄屏可在标签与金额之间折行（#2811 验收：不撑宽表格）", () => {
+    const html = renderEarnings({
+      assignmentFunds: [
+        {
+          jobId: "job-1",
+          title: "Garden tidy-up",
+          amount: 17_000,
+          breakdown: { jobPrice: 15_000, variation: 2_000, callOutFee: 0, other: 0 },
+          status: "payable",
+        },
+      ],
+    });
+    const list = sectionOf(html, "Funds by assignment");
+
+    // 整行 nowrap 会让「Amount to you」列按最长分项撑宽，iPhone 15 /
+    // Pixel 8 上表格溢出、状态徽章被截。标签与金额各自不折，之间可折行。
+    expect(list).not.toMatch(/<div class="[^"]*whitespace-nowrap[^"]*">Job price/);
+    expect(list).toContain('<span class="whitespace-nowrap">Job price</span>');
+    expect(list).toContain('<span class="whitespace-nowrap">Variation</span>');
+  });
+
   it("按单列表：withdrawn 拿 Call-out Fee 的行只列 Call-out Fee 一项（#2811）", () => {
     const html = renderEarnings({
       assignmentFunds: [
