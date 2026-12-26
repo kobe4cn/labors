@@ -275,6 +275,11 @@ describe("/operator/jobs/:jobId/refunds 渲染（#2094、#2196）", () => {
     const hints = statusTexts(render());
     expect(hints).toHaveLength(1);
     const hint = hints[0]!;
+    // #2967：整单退款多一条支付手续费分录，提示不再写「两条」。
+    expect(hint).toContain(
+      "A full refund is recorded as up to three entries: one for the job price, one for the service fee, and one for the payment fee if the job was charged one.",
+    );
+    expect(hint).not.toContain("two entries");
     expect(hint).toContain("Refund each entry separately in the Stripe dashboard.");
     expect(hint).toContain(
       "A regular entry is refunded once on the first payment; the refund amount must not exceed the entry amount, and a smaller refund can be registered only after you confirm the shortfall, which will not be refunded automatically.",
@@ -289,6 +294,11 @@ describe("/operator/jobs/:jobId/refunds 渲染（#2094、#2196）", () => {
     const hints = statusTexts(render({ lang: "zh-CN" }));
     expect(hints).toHaveLength(1);
     const hint = hints[0]!;
+    // #2967：整单退款多一条支付手续费分录，提示不再写「两条」。
+    expect(hint).toContain(
+      "整单退款在账本里最多记三条分录：工单价格一条、平台服务费一条，收过支付手续费的再加支付手续费一条，请在 Stripe 后台按分录分别退款。",
+    );
+    expect(hint).not.toContain("两条分录");
     expect(hint).toContain("普通分录一次退在首次付款上，退款金额不能超过分录金额；比分录少时须先确认差额才能登记，差额不会再自动退。");
     expect(hint).not.toContain("完全相等");
     expect(hint).toContain(
