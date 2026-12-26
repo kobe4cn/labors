@@ -256,14 +256,30 @@ test("退款 pending→确认场景：派发回 pending 时详情「退款处理
         exact: true,
       });
       await expect(processing).toHaveCount(1);
+      // 退款区整卡居中入镜（标题 + 两笔金额），不硬拉页头：iPhone 上
+      // 同框页头会把金额挤到底栏下面，也免得地址入镜。
+      const processingCard = processing.locator("..");
+      await processingCard.evaluate((el) =>
+        el.scrollIntoView({ block: "center", inline: "nearest" }),
+      );
+      // 门牌地址不入镜（写法同 distance-and-ban-display：visibility: hidden，
+      // 不用 mask）；context 截完即关，不用复原。
+      const street = job.addressStreet ?? "";
+      expect(street).not.toBe("");
+      const addressLine = shotPage.locator("p", { hasText: street });
+      await expect(addressLine).toHaveCount(1);
+      await addressLine.evaluate((el) => {
+        (el as HTMLElement).style.visibility = "hidden";
+      });
+      await expect(shotPage.getByText(street)).toBeHidden();
       await takeShot(
         testInfo,
         `refund-pending-confirm-2977-processing-${device.key}.png`,
         shotPage,
         device.viewport,
         device.dpr,
-        processing,
-        [shotPage.getByRole("heading", { name: job.title })],
+        processingCard,
+        [processing],
       );
     } finally {
       await context.close();
