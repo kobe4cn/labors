@@ -2737,7 +2737,7 @@ export default function RequesterJobDetailPage() {
   // 不渲染（退款还没派发时不许显示「Refunded」）；两格都是 0 的行
   //（如没有退款分录的 0 元 Service Fee）跟着 Refunded 区按现状显示，
   // 不显示成「处理中 NZ$0」。Refunded 区在三项全退齐全时给一行退款
-  // 合计（#3020，口径见下）。
+  // 合计；三项都还在途时 Refund processing 区给（#3020，口径见下）。
   const refundCardLines =
     refund === null
       ? []
@@ -2796,6 +2796,24 @@ export default function RequesterJobDetailPage() {
     refundedKinds.has("serviceFee") &&
     refundedKinds.has("paymentFee")
       ? refundedRefundLines.reduce((sum, line) => sum + line.refundedCents, 0)
+      : null;
+  // 刚取消、三项全退都还在途时（Refunded 区不渲染）同样在 Refund
+  // processing 卡三行下给一行退款合计，等于三项处理中金额之和（#3020
+  // 验收：确认取消后退款卡就有合计行）。三项分在两张卡里（部分已退、
+  // 部分在途）或有差额时哪张都不出合计。
+  const processingKinds = new Set(
+    processingRefundLines.map((line) => line.kind),
+  );
+  const processingRefundTotalCents =
+    refundedRefundLines.length === 0 &&
+    partialRefundLines.length === 0 &&
+    processingKinds.has("jobPrice") &&
+    processingKinds.has("serviceFee") &&
+    processingKinds.has("paymentFee")
+      ? processingRefundLines.reduce(
+          (sum, line) => sum + line.processingCents,
+          0,
+        )
       : null;
   // 发布时金额卡的合计行能不能叫「退款合计」（#3020）：Job 价格、
   // Service Fee、支付手续费三项的退款金额（已退 + 处理中 + 差额，即
@@ -4051,7 +4069,7 @@ export default function RequesterJobDetailPage() {
           分行显示（ADR 0004），净额来自账本；按网关结果拆成 Refunded、
           终态差额与 Refund processing 三区（#1875，#2335）。三项全退
           齐全（没有在途、没有差额）时加一行退款合计（#3020），等于
-          三项退款之和。 */}
+          三项退款之和；三项都还在途时合计行加在 Refund processing 卡。 */}
       {showRefundedCard && (
         <Card>
           <h2 className="text-base font-semibold">
@@ -4119,6 +4137,12 @@ export default function RequesterJobDetailPage() {
                 <Money cents={line.processingCents} lang={lang} />
               </div>
             ))}
+            {processingRefundTotalCents !== null && (
+              <div className="mt-1.5 flex items-baseline justify-between gap-4 border-t-2 border-foreground pt-1.5 font-semibold">
+                <span>{t(lang, "requester.jobDetail.refundTotal")}</span>
+                <Money cents={processingRefundTotalCents} lang={lang} />
+              </div>
+            )}
           </div>
           <p className="mt-2 text-sm text-muted-foreground">
             {t(lang, "requester.jobDetail.refundProcessing.note")}

@@ -2747,6 +2747,74 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     );
     expect(processingCards).toHaveLength(1);
     expect(priceRows(processingCards[0]!)).toEqual([["Payment Fee", "NZ$3.70"]]);
+    // 三项分在两张卡里：哪张都不出合计（合计只给三项齐全的那张卡，#3020）。
+    expect(html).not.toContain("Refund total");
+  });
+
+  it("已取消：三项全退都还在处理中时，Refund processing 卡三行下加退款合计（#3020）", () => {
+    const html = renderDetail({
+      ...CANCELLED,
+      refund: {
+        jobPrice: { refundedCents: 0, processingCents: 12000, notAutoRefundedCents: 0 },
+        serviceFee: { refundedCents: 0, processingCents: 630, notAutoRefundedCents: 0 },
+        paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
+      },
+    });
+
+    expect(textsOf(html, "h2")).not.toContain("Refunded");
+    const processingCards = cardContents(html).filter((card) =>
+      textsOf(card, "h2").includes("Refund processing"),
+    );
+    expect(processingCards).toHaveLength(1);
+    expect(priceRows(processingCards[0]!)).toEqual([
+      ["Job price", "NZ$120.00"],
+      ["Service Fee", "NZ$6.30"],
+      ["Payment Fee", "NZ$3.70"],
+      ["Refund total", "NZ$130.00"],
+    ]);
+    expect(processingCards[0]!).not.toContain("Total due");
+  });
+
+  it("zh-CN：三项全退都还在处理中时，退款处理中卡三行下加「退款合计」（#3020）", () => {
+    const html = renderDetail(
+      {
+        ...CANCELLED,
+        refund: {
+          jobPrice: { refundedCents: 0, processingCents: 12000, notAutoRefundedCents: 0 },
+          serviceFee: { refundedCents: 0, processingCents: 630, notAutoRefundedCents: 0 },
+          paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
+        },
+      },
+      "zh-CN",
+    );
+
+    const processingCards = cardContents(html).filter((card) =>
+      textsOf(card, "h2").includes("退款处理中"),
+    );
+    expect(processingCards).toHaveLength(1);
+    const rows = priceRows(processingCards[0]!);
+    expect(rows).toHaveLength(4);
+    expect(rows[3]).toEqual(["退款合计", "NZ$130.00"]);
+  });
+
+  it("已取消：旧单两行都在处理中（没有支付手续费行）时 Refund processing 卡不加合计（#3020）", () => {
+    const html = renderDetail({
+      ...CANCELLED,
+      refund: {
+        jobPrice: { refundedCents: 0, processingCents: 12000, notAutoRefundedCents: 0 },
+        serviceFee: { refundedCents: 0, processingCents: 630, notAutoRefundedCents: 0 },
+      },
+    });
+
+    const processingCards = cardContents(html).filter((card) =>
+      textsOf(card, "h2").includes("Refund processing"),
+    );
+    expect(processingCards).toHaveLength(1);
+    expect(priceRows(processingCards[0]!)).toEqual([
+      ["Job price", "NZ$120.00"],
+      ["Service Fee", "NZ$6.30"],
+    ]);
+    expect(html).not.toContain("Refund total");
   });
 
   it("Grab 前取消：「Amount at publish」卡显示发布时的 Job 价格与 Service Fee，旧快照（支付手续费 0）两行加退款合计（#695 拆 4d-4，#3020）", () => {
@@ -2855,7 +2923,13 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
       textsOf(card, "h2").includes("Amount at publish"),
     );
     expect(priceRows(publishCards[0]!)).toContainEqual(["Total paid", "NZ$130.00"]);
-    expect(html).not.toContain("Refund total");
+    expect(publishCards[0]!).not.toContain("Refund total");
+    // 全页只有 Refund processing 卡一个退款合计，金额是在途退款之和。
+    expect(html.match(/>Refund total</g)).toHaveLength(1);
+    const processingCards = cardContents(html).filter((card) =>
+      textsOf(card, "h2").includes("Refund processing"),
+    );
+    expect(priceRows(processingCards[0]!)).toContainEqual(["Refund total", "NZ$97.24"]);
   });
 
   it("Grab 后取消：金额卡三行分开显示，没有 Total due 也没有退款区（#893，ADR 0004）", () => {
