@@ -17,6 +17,7 @@ import { PRESET_CATEGORIES, snapshotOf } from "./category";
 import { PRESET_CREDENTIAL_TYPES } from "./credential-type";
 import { noShowGraceMinutesOf } from "./no-show";
 import type { NewLedgerEntry } from "./ledger";
+import { PAYMENT_FEE_ACCOUNT } from "./payment-fee";
 import { maskNzBankAccount } from "../worker/bank-account";
 import { isGrabRejectedError } from "./marketplace/assignments";
 import { preconditionOf } from "./marketplace/shared";
@@ -10283,6 +10284,38 @@ export function repositoryContract(
         expect(await repo.listPendingRefundEntries(50)).toEqual([feeEntry]);
       });
 
+      it("PAYMENT_FEE 出资、退给 Requester 的支付手续费退款分录进结果（#2966）", async () => {
+        const jobId = await paidJob(1, "pi_pending_payment_fee");
+        const entry = await seedEntry({
+          jobId,
+          from: PAYMENT_FEE_ACCOUNT,
+          amount: 212,
+        });
+        expect(await repo.listPendingRefundEntries(50)).toEqual([entry]);
+      });
+
+      it("PAYMENT_FEE 出资但 to 不是 Requester 的分录不进结果（#2966）", async () => {
+        const jobId = await paidJob(1, "pi_pending_payment_fee_shape");
+        // PAYMENT_FEE 出资、退给 Worker 的分录（to 不是 REQUESTER:%）
+        await seedEntry({
+          jobId,
+          from: PAYMENT_FEE_ACCOUNT,
+          to: "PAYABLE:worker-1",
+        });
+        // 首次付款的 Payment Fee 入账（REQUESTER:<id> → PAYMENT_FEE）
+        await repo.appendLedgerEntry({
+          at: PUBLISHED_AT,
+          from: "REQUESTER:requester-1",
+          to: PAYMENT_FEE_ACCOUNT,
+          amount: 212,
+          jobId,
+          memo: "Payment Fee",
+        } satisfies NewLedgerEntry);
+        // 没有 jobId 的 PAYMENT_FEE → Requester 分录也排除
+        await seedEntry({ from: PAYMENT_FEE_ACCOUNT, amount: 212 });
+        expect(await repo.listPendingRefundEntries(50)).toEqual([]);
+      });
+
       it("先过滤再限量：排在前面的已处理、没有 PI 的分录不占名额（#2189 代理验收补充）", async () => {
         const refundedJobId = await paidJob(1, "pi_pending_order_done");
         const refunded = await seedEntry({ jobId: refundedJobId });
@@ -10801,6 +10834,54 @@ export function repositoryContract(
             remainingAmount: 500,
           },
         ]);
+      });
+
+      // #2966：PAYMENT_FEE 出资是支付手续费，memo 故意写成工单价格的
+      // 变体——按 memo 映射的实现会在这里变红。
+      it("同一个 Job 的 PAYMENT_FEE 退款分录：source 判为 paymentFee，不按 memo", async () => {
+        const paymentFee = await repo.appendLedgerEntry({
+          at: REGISTERED_AT,
+          from: PAYMENT_FEE_ACCOUNT,
+          to: "REQUESTER:requester-1",
+          amount: 212,
+          jobId: "job-1",
+          memo: "Refund Secured Amount",
+        } satisfies NewLedgerEntry);
+
+        expect(await repo.listRegistrableRefundEntries("job-1")).toEqual([
+          {
+            id: paymentFee.id,
+            amount: 212,
+            at: REGISTERED_AT,
+            memo: "Refund Secured Amount",
+            source: "paymentFee",
+            path: "original",
+            registeredAmount: 0,
+            remainingAmount: 212,
+          },
+        ]);
+      });
+
+      it("PAYMENT_FEE 出资但 to 不是 Requester 的分录不进候选（#2966）", async () => {
+        // PAYMENT_FEE 出资、退给 Worker 的分录（to 不是 REQUESTER:%）
+        await repo.appendLedgerEntry({
+          at: REGISTERED_AT,
+          from: PAYMENT_FEE_ACCOUNT,
+          to: "PAYABLE:worker-1",
+          amount: 212,
+          jobId: "job-1",
+          memo: "Payment Fee payout",
+        } satisfies NewLedgerEntry);
+        // 首次付款的 Payment Fee 入账（REQUESTER:<id> → PAYMENT_FEE）
+        await repo.appendLedgerEntry({
+          at: REGISTERED_AT,
+          from: "REQUESTER:requester-1",
+          to: PAYMENT_FEE_ACCOUNT,
+          amount: 212,
+          jobId: "job-1",
+          memo: "Payment Fee",
+        } satisfies NewLedgerEntry);
+        expect(await repo.listRegistrableRefundEntries("job-1")).toEqual([]);
       });
 
       it.each(["job\u00001", "job/1", "job／1", ""])(

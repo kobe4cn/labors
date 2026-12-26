@@ -63,10 +63,10 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.categoryEdit.error.priceGuideIncomplete": "区间要两端都填，或两端都留空。",
   "operator.categoryEdit.error.priceGuideOrder": "下限不能高于上限。",
   // 接单所需 Credential（#719）：下拉与 400 固定文案（不带回提交原文）。
-  "operator.categoryEdit.field.requiredCredential": "接单所需资质",
+  "operator.categoryEdit.field.requiredCredential": "接单所需 Credential",
   "operator.categoryEdit.requiredCredential.none": "不要求",
   "operator.categoryEdit.requiredCredential.inactiveSuffix": "（已停用）",
-  "operator.categoryEdit.error.requiredCredential": "请从列表中选择资质类型。",
+  "operator.categoryEdit.error.requiredCredential": "请从列表中选择 Credential 类型。",
   // Category 新增页（#364）。参数字段的标签和错误码复用
   // operator.categoryEdit.*；Category 按术语表保留英文。
   "operator.categoryNew.metaTitle": "新增 Category · Worko",
@@ -91,17 +91,17 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.categoryNew.error.nameTooLong": "名称不能超过 80 个字符。",
   // Credential 类型维护页（#493，Credential 2/11）：列表、新增表单与
   // 启用 / 停用按钮；导航入口由 #14 的最后一张子票接上。
-  "operator.credentialTypes.metaTitle": "资质类型 · Worko",
-  "operator.credentialTypes.title": "资质类型",
+  "operator.credentialTypes.metaTitle": "Credential 类型 · Worko",
+  "operator.credentialTypes.title": "Credential 类型",
   "operator.credentialTypes.description":
-    "维护工人可以持有的资质类型；停用只是不再被新使用，不会删除。",
+    "维护工人可以持有的 Credential 类型；停用只是不再被新使用，不会删除。",
   "operator.credentialTypes.column.id": "Key（id）",
   "operator.credentialTypes.column.nameEn": "名称（英文）",
   "operator.credentialTypes.column.nameZhCn": "名称（简体中文）",
   "operator.credentialTypes.column.status": "状态",
   "operator.credentialTypes.column.actions": "操作",
-  "operator.credentialTypes.empty": "还没有资质类型。",
-  "operator.credentialTypes.section.new": "新增资质类型",
+  "operator.credentialTypes.empty": "还没有 Credential 类型。",
+  "operator.credentialTypes.section.new": "新增 Credential 类型",
   "operator.credentialTypes.field.id": "Key（id）",
   "operator.credentialTypes.field.idHelp":
     "小写字母、数字和连字符，最多 64 个字符；用于引用该类型，创建后不能改。",
@@ -121,13 +121,13 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.credentialTypes.error.nameTooLong": "名称不能超过 80 个字符。",
   // Credential 审核队列（#497，Credential 6/11）：待审核申请，通过要填
   // 到期日，驳回不填；导航入口由 #14 的最后一张子票接上。
-  "operator.credentials.metaTitle": "资质审核 · Worko",
-  "operator.credentials.title": "资质审核",
+  "operator.credentials.metaTitle": "Credential 审核 · Worko",
+  "operator.credentials.title": "Credential 审核",
   "operator.credentials.description":
-    "工人提交的待审核资质申请，按提交时间从早到晚排。",
-  "operator.credentials.typesLink": "资质类型",
+    "工人提交的待审核 Credential 申请，按提交时间从早到晚排。",
+  "operator.credentials.typesLink": "Credential 类型",
   "operator.credentials.column.worker": "工人",
-  "operator.credentials.column.type": "资质",
+  "operator.credentials.column.type": "Credential",
   "operator.credentials.column.licence": "执照号",
   "operator.credentials.column.submittedAt": "提交时间",
   "operator.credentials.column.photo": "照片",

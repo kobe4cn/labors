@@ -8465,6 +8465,152 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     const after = balances(entries);
     expect(after.get(`SECURED:${job.id}`)).toBe(20_000);
     expect(after.get("FEE")).toBe(1_000);
+    // 零费率（本文件的默认夹具）：加价 Top-up 不记 PAYMENT_FEE 分录。
+    expect(
+      entries.filter((e) => e.from === "PAYMENT_FEE" || e.to === "PAYMENT_FEE"),
+    ).toEqual([]);
+  });
+
+  /** 以 270/30 的初始费率发布一张已付款的 120 元 open 单（plumbing
+   * 跟随全局 5% + 0：fee 600、paymentFee 370、首次付款 PI 12970）。 */
+  async function publishPaid120Job(
+    marketplace: Awaited<ReturnType<typeof setup>>["marketplace"],
+  ) {
+    const job = await marketplace.publishJob({
+      requesterId: "r1",
+      title: "Move a fridge",
+      description: { text: "Fridge move", lang: "en" },
+      price: 12_000,
+      categoryId: "plumbing",
+      timeWindow: validTimeWindow(),
+    });
+    return job;
+  }
+
+  it("加价收支付手续费（初始 270/30）：pending Top-up 三项分开存并落库、PI 三项合计，Job 价格、账本、阶段都不变（#2964）", async () => {
+    const { marketplace, payments, clock, repo } = await setup({
+      instantPayment: false,
+      zeroPaymentFee: false,
+    });
+    // instantPayment 关掉时发布只建 pendingPayment，手动确认到账。
+    const awaiting = await publishPaid120Job(marketplace);
+    await marketplace.confirmJobPayment(awaiting.id);
+    const job = await marketplace.getJob(awaiting.id);
+    assert(job !== undefined && job.status === "open");
+    const ledgerBefore = await marketplace.getLedger();
+    expect(ledgerBefore.map((e) => e.to)).toEqual([
+      `SECURED:${job.id}`,
+      "FEE",
+      "PAYMENT_FEE",
+    ]);
+
+    clock.advance(60_000);
+    const result = await marketplace.changeJobPrice("r1", job.id, 15_000);
+
+    // Top-up 三项分开存：价差 3000、Fee 差额 150；paymentFee =
+    // (3000 + 150) × 2.7% = 85.05 → 85 + 30 = 115。
+    assert(result.kind === "topUpPending");
+    expect(result.topUp).toMatchObject({
+      jobId: job.id,
+      kind: "price_change",
+      newPrice: 15_000,
+      amount: 3_000,
+      fee: 150,
+      paymentFee: 115,
+      status: "pending",
+    });
+    // PI 一笔收三项合计 3265，PI id 立刻落库。
+    const intent = payments.paymentIntents.find(
+      (i) => i.topUpId === result.topUp.id,
+    );
+    assert(intent !== undefined);
+    expect(intent).toMatchObject({ jobId: job.id, amount: 3_265 });
+    expect(result.topUp.paymentIntentId).toBe(intent.id);
+    expect(result.clientSecret).toBe(intent.clientSecret);
+    expect((await repo.getTopUp(result.topUp.id))?.paymentIntentId).toBe(
+      intent.id,
+    );
+    // 到账前：Job 价格、账本不变，不扣款。
+    expect(await marketplace.getJob(job.id)).toEqual(job);
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+  });
+
+  it("加价 Top-up 到账：账本在 Service Fee 之后多一笔 to PAYMENT_FEE、memo Payment Fee、金额 115 的分录（#2964）", async () => {
+    const { marketplace, payments, clock, repo } = await setup({
+      zeroPaymentFee: false,
+    });
+    // 120 元的单先按 270/30 付款（账本三笔），再加价到 150。
+    const job = await publishPaid120Job(marketplace);
+
+    clock.advance(60_000);
+    const result = await marketplace.changeJobPrice("r1", job.id, 15_000);
+    expect(result.kind).toBe("changed");
+
+    const [topUp] = await topUpsOf(repo, job.id);
+    assert(topUp !== undefined);
+    expect(topUp).toMatchObject({
+      status: "applied",
+      amount: 3_000,
+      fee: 150,
+      paymentFee: 115,
+    });
+    expect(topUpIntents(payments)).toEqual([
+      { jobId: job.id, topUpId: topUp.id, amount: 3_265 },
+    ]);
+
+    // 加价的三笔排在发布的三笔之后，顺序与首次付款一致：Secured、
+    // Service Fee、Payment Fee。
+    const entries = await marketplace.getLedger();
+    expect(entries).toHaveLength(6);
+    expect(
+      entries.slice(3).map((e) => [e.from, e.to, e.amount, e.memo]),
+    ).toEqual([
+      ["REQUESTER:r1", `SECURED:${job.id}`, 3_000, "Secured Amount"],
+      ["REQUESTER:r1", "FEE", 150, "Service Fee"],
+      ["REQUESTER:r1", "PAYMENT_FEE", 115, "Payment Fee"],
+    ]);
+    expect(
+      entries.slice(3).every((e) => e.at.getTime() === NOW.getTime() + 60_000),
+    ).toBe(true);
+
+    // 托管、Service Fee、支付手续费账户余额与账目一致。
+    const after = balances(entries);
+    expect(after.get(`SECURED:${job.id}`)).toBe(15_000);
+    expect(after.get("FEE")).toBe(750);
+    expect(after.get("PAYMENT_FEE")).toBe(370 + 115);
+  });
+
+  it("降价不退支付手续费（初始 270/30）：只退 Secured Amount 与 Service Fee 的差额，账本没有动 PAYMENT_FEE 的分录（#2964，ADR 0033 §6）", async () => {
+    const { marketplace, payments, clock } = await setup({
+      zeroPaymentFee: false,
+    });
+    const job = await publishPaid120Job(marketplace);
+
+    clock.advance(60_000);
+    const changed = changedJob(
+      await marketplace.changeJobPrice("r1", job.id, 10_000),
+    );
+    expect(changed.price).toBe(10_000);
+
+    // 只退两笔：价差 2000 与 Service Fee 差额 100；发布时收的 370
+    // 支付手续费不退。
+    const entries = await marketplace.getLedger();
+    expect(entries).toHaveLength(5);
+    expect(
+      entries.slice(3).map((e) => [e.from, e.to, e.amount, e.memo]),
+    ).toEqual([
+      [`SECURED:${job.id}`, "REQUESTER:r1", 2_000, "Refund Secured Amount"],
+      ["FEE", "REQUESTER:r1", 100, "Refund Service Fee"],
+    ]);
+    expect(
+      entries.slice(3).filter((e) => e.from === "PAYMENT_FEE" || e.to === "PAYMENT_FEE"),
+    ).toEqual([]);
+    // 降价不调网关。
+    expect(topUpIntents(payments)).toEqual([]);
+    const after = balances(entries);
+    expect(after.get(`SECURED:${job.id}`)).toBe(10_000);
+    expect(after.get("FEE")).toBe(500);
+    expect(after.get("PAYMENT_FEE")).toBe(370);
   });
 
   it("降价：不调网关，追加两笔退给 Requester 的反向分录", async () => {
@@ -8658,6 +8804,34 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     expect(changed.price).toBe(20_000);
     // Top-up 的 PI：价差 10_000 + Service Fee 差额 500
     expect(topUpIntents(payments).map((i) => i.amount)).toEqual([10_500]);
+  });
+
+  it("加价：新价 + Service Fee 未超上限、加上支付手续费后超——记 Top-up 之前拒绝，不建 Top-up 和 PI、不记账（#2964）；三项恰好等于上限照常放行", async () => {
+    const { marketplace, payments, repo } = await setup({
+      zeroPaymentFee: false,
+    });
+    const job = await publishPaid120Job(marketplace);
+    const ledgerBefore = await marketplace.getLedger();
+
+    // 新价 20_000：两项合计 21_000 ≤ 21_500；paymentFee =
+    // 21_000 × 2.7% = 567 + 30 = 597，三项合计 21_597 > 21_500。
+    await expect(
+      marketplace.changeJobPrice("r1", job.id, 20_000, 21_500),
+    ).rejects.toThrow(PaymentLimitExceededError);
+
+    expect((await marketplace.getJob(job.id))?.price).toBe(12_000);
+    expect(await marketplace.getLedger()).toHaveLength(ledgerBefore.length);
+    expect(topUpIntents(payments)).toEqual([]);
+    expect(await topUpsOf(repo, job.id)).toEqual([]);
+
+    // 上限恰好等于三项合计：照常加价（含边界值本身）。
+    const changed = changedJob(
+      await marketplace.changeJobPrice("r1", job.id, 20_000, 21_597),
+    );
+    expect(changed.price).toBe(20_000);
+    // Top-up 的 PI：价差 8_000 + Fee 差额 400 + paymentFee =
+    // 8_400 × 2.7% = 226.8 → 227 + 30 = 257
+    expect(topUpIntents(payments).map((i) => i.amount)).toEqual([8_657]);
   });
 
   it("降价不受单张付款上限约束：上限比现价还小也照降（#867）", async () => {
@@ -8990,6 +9164,32 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     expect(await topUpsOf(repo, awaiting.id)).toEqual(topUpsBefore);
     expect(await marketplace.getJob(awaiting.id)).toEqual(jobBefore);
     expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+  });
+
+  it("pending 那一笔只有 paymentFee 与本次算出的不同（上线前存的 0）：抛 TopUpAlreadyPendingError，不沿用（#2964）", async () => {
+    const { marketplace, payments, repo } = await setup({
+      instantPayment: false,
+      zeroPaymentFee: false,
+    });
+    // 10000 → 12000：amount 2000、fee 100 都对得上，本次 paymentFee 87。
+    const awaiting = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "general-repair",
+    });
+    await marketplace.confirmJobPayment(awaiting.id);
+    await repo.savePendingTopUp({
+      jobId: awaiting.id,
+      kind: "price_change",
+      newPrice: 12_000,
+      amount: 2_000,
+      fee: 100,
+    });
+    const createSpy = vi.spyOn(payments, "createTopUpPaymentIntent");
+
+    await expect(
+      marketplace.changeJobPrice("r1", awaiting.id, 12_000),
+    ).rejects.toThrow(TopUpAlreadyPendingError);
+    expect(createSpy).toHaveBeenCalledTimes(0);
   });
 
   it.each([
@@ -12806,6 +13006,81 @@ describe("Variation 提出（#18）", () => {
       expect(notifier.items).toHaveLength(notificationsBefore);
       // repo 里的 Top-up 与返回的一致
       expect(await topUpsOf(repo, job.id)).toHaveLength(1);
+    });
+
+    it("批准收支付手续费（初始 270/30）：pending Top-up 三项分开存并落库、PI 三项合计——Variation、账本不动（#2965，ADR 0033 §6）", async () => {
+      const { marketplace, payments, repo, job, assignment } =
+        await pendingVariationOn("plumbing", {
+          instantPayment: false,
+          zeroPaymentFee: false,
+        });
+      const ledgerBefore = await marketplace.getLedger();
+      const createSpy = vi.spyOn(payments, "createTopUpPaymentIntent");
+
+      const result = await marketplace.approveVariation("r1", assignment.id);
+
+      // 追加 2_500、Variation Service Fee 只收比例 125；支付手续费按
+      //（2_500 + 125）× 2.7% = 70.875 → 71 再加固定 30 = 101——比例与
+      // 固定都收，口径与 Variation Service Fee 只收比例不同（用户拍板，
+      // 不统一，ADR 0033 §6）。
+      expect(result.kind).toBe("topUpPending");
+      assert(result.kind === "topUpPending");
+      expect(result.topUp).toMatchObject({
+        jobId: job.id,
+        kind: "variation",
+        assignmentId: assignment.id,
+        variationIndex: 0,
+        amount: 2_500,
+        fee: 125,
+        paymentFee: 101,
+        status: "pending",
+      });
+      // PI 一笔收三项合计 2_726，PI id 立刻落库
+      const intent = payments.paymentIntents.find(
+        (i) => i.topUpId === result.topUp.id,
+      );
+      assert(intent !== undefined);
+      expect(intent).toMatchObject({ jobId: job.id, amount: 2_726 });
+      expect(result.topUp.paymentIntentId).toBe(intent.id);
+      expect(result.clientSecret).toBe(intent.clientSecret);
+      expect((await repo.getTopUp(result.topUp.id))?.paymentIntentId).toBe(
+        intent.id,
+      );
+      // 到账前：Variation、账本不动，只建一笔 PI
+      const current = await marketplace.getAssignment(assignment.id);
+      expect(current?.status).toBe("checkedIn");
+      expect(current?.variations[0].status).toBe("pending");
+      expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+      expect(createSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it("pending 那一笔只有 paymentFee 与本次算出的不同（上线前存的 0）：抛 TopUpAlreadyPendingError，不沿用（#2965，同 changeJobPrice #2964）", async () => {
+      const { marketplace, payments, repo, job, assignment } =
+        await pendingVariationOn("plumbing", {
+          instantPayment: false,
+          zeroPaymentFee: false,
+        });
+      // 上线前存的 pending Top-up：amount / fee 都对得上，paymentFee
+      // 没有键（读回 0），本次算出 101
+      await repo.savePendingTopUp({
+        jobId: job.id,
+        kind: "variation",
+        assignmentId: assignment.id,
+        variationIndex: 0,
+        amount: 2_500,
+        fee: 125,
+      });
+      const ledgerBefore = await marketplace.getLedger();
+      const createSpy = vi.spyOn(payments, "createTopUpPaymentIntent");
+
+      await expect(
+        marketplace.approveVariation("r1", assignment.id),
+      ).rejects.toThrow(TopUpAlreadyPendingError);
+      // 不另建 PI、不写账，Variation 保持 pending
+      expect(createSpy).toHaveBeenCalledTimes(0);
+      expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+      const current = await marketplace.getAssignment(assignment.id);
+      expect(current?.variations[0].status).toBe("pending");
     });
 
     it("Fake 网关下批准立即到账生效：返回 approved，补付记入 SECURED、追加的 Service Fee（只比例部分）记 FEE，Worker 收到批准通知（#2186）", async () => {
@@ -19829,6 +20104,8 @@ describe("confirmTopUp：Variation Top-up 到账（#1989）", () => {
     categoryId?: string;
     amount?: number;
     fee?: number;
+    /** 记进 pending Top-up 的支付手续费（#2965）：缺省 0。 */
+    paymentFee?: number;
     variationIndex?: number;
     /** false 时跳过建 PI、标已支付、回写三步：Top-up 落库后没有 paymentIntentId。 */
     withIntent?: boolean;
@@ -19881,13 +20158,15 @@ describe("confirmTopUp：Variation Top-up 到账（#1989）", () => {
       variationIndex: options?.variationIndex ?? 0,
       amount,
       fee,
+      paymentFee: options?.paymentFee,
     });
     let paymentIntentId: string | undefined;
     if (options?.withIntent !== false) {
       const intent = await payments.createTopUpPaymentIntent({
         jobId: job.id,
         topUpId: topUp.id,
-        amount: amount + fee,
+        // PI 实收三项合计（#2965，口径同 approveVariation 建的 PI）
+        amount: amount + fee + (options?.paymentFee ?? 0),
       });
       await payments.succeed(intent.id);
       await repo.setTopUpPaymentIntent(topUp.id, intent.id);
@@ -19992,6 +20271,104 @@ describe("confirmTopUp：Variation Top-up 到账（#1989）", () => {
       ["Variation", VARIATION_AMOUNT],
       ["Variation Service Fee", 120],
     ]);
+  });
+
+  it("Top-up 带 paymentFee 到账：分录在 Variation Service Fee 之后多一笔 to PAYMENT_FEE、memo Variation Payment Fee，金额取记录上的 paymentFee、不按费率重算（#2965，ADR 0033 §6）", async () => {
+    // 造数不按费率：记录上的 paymentFee 41 与按当前费率重算的 0 不同，
+    // 分录必须取记录上的 41（口径同上面 fee 不重算的 #2223）
+    const { marketplace, repo, clock, job, topUpId, paymentIntentId } =
+      await seedPendingVariationOn({ paymentFee: 41 });
+    clock.advance(90 * 1000);
+    const now = clock.now();
+    const ledgerBefore = await marketplace.getLedger();
+
+    await marketplace.confirmTopUp(topUpId, paymentIntentId);
+
+    // 获批的三笔按顺序排在发布两笔之后：差额、Service Fee、Payment Fee
+    const entries = await marketplace.getLedger();
+    expect(entries).toHaveLength(ledgerBefore.length + 3);
+    expect(ledgerRows(entries.slice(-3))).toEqual([
+      {
+        at: now,
+        from: "REQUESTER:r1",
+        to: `SECURED:${job.id}`,
+        amount: VARIATION_AMOUNT,
+        jobId: job.id,
+        memo: "Variation",
+      },
+      {
+        at: now,
+        from: "REQUESTER:r1",
+        to: "FEE",
+        amount: VARIATION_FEE,
+        jobId: job.id,
+        memo: "Variation Service Fee",
+      },
+      {
+        at: now,
+        from: "REQUESTER:r1",
+        to: "PAYMENT_FEE",
+        amount: 41,
+        jobId: job.id,
+        memo: "Variation Payment Fee",
+      },
+    ]);
+    // 托管、Service Fee、支付手续费账户余额与账目一致
+    const after = balances(entries);
+    expect(after.get(`SECURED:${job.id}`)).toBe(10_000 + VARIATION_AMOUNT);
+    expect(after.get("FEE")).toBe(500 + VARIATION_FEE);
+    expect(after.get("PAYMENT_FEE")).toBe(41);
+    // Top-up 转 applied
+    expect((await repo.getTopUp(topUpId))?.status).toBe("applied");
+  });
+
+  it("支付手续费比例 0（默认夹具）：到账只有差额与 Service Fee 两笔，没有动 PAYMENT_FEE 的分录，其余分录与改动前完全相同（#2965）", async () => {
+    const { marketplace, clock, job, topUpId, paymentIntentId } =
+      await seedPendingVariationOn();
+    clock.advance(90 * 1000);
+    const now = clock.now();
+
+    await marketplace.confirmTopUp(topUpId, paymentIntentId);
+
+    // 发布两笔（默认夹具支付手续费 0、发布也不记 PAYMENT_FEE）+ 获批两笔
+    const entries = await marketplace.getLedger();
+    expect(ledgerRows(entries)).toEqual([
+      {
+        at: expect.any(Date),
+        from: "REQUESTER:r1",
+        to: `SECURED:${job.id}`,
+        amount: 10_000,
+        jobId: job.id,
+        memo: "Secured Amount",
+      },
+      {
+        at: expect.any(Date),
+        from: "REQUESTER:r1",
+        to: "FEE",
+        amount: 500,
+        jobId: job.id,
+        memo: "Service Fee",
+      },
+      {
+        at: now,
+        from: "REQUESTER:r1",
+        to: `SECURED:${job.id}`,
+        amount: VARIATION_AMOUNT,
+        jobId: job.id,
+        memo: "Variation",
+      },
+      {
+        at: now,
+        from: "REQUESTER:r1",
+        to: "FEE",
+        amount: VARIATION_FEE,
+        jobId: job.id,
+        memo: "Variation Service Fee",
+      },
+    ]);
+    expect(
+      entries.filter((e) => e.from === "PAYMENT_FEE" || e.to === "PAYMENT_FEE"),
+    ).toEqual([]);
   });
 
   it("到账：批准最新一条 Variation（respondedAt 用到账时刻）、写两笔分录、Top-up 转 applied、发一次批准通知；Assignment 仍 checkedIn、Job 价格不变、不再扣款", async () => {

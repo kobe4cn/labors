@@ -111,9 +111,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "必填。整数公斤，1–10000，只填数字（例如 5）。",
   // 所需 Credential（#500）：类型名来自数据库（ADR 0008），只有标签与
   // 说明走字典。
-  "requester.postJob.field.requiredCredentials": "所需资质",
+  "requester.postJob.field.requiredCredentials": "所需 Credential",
   "requester.postJob.field.requiredCredentials.help":
-    "只有持有全部所选资质的工人才能抢这一单；不选则所有工人都可以抢。",
+    "只有持有全部所选 Credential 的工人才能抢这一单；不选则所有工人都可以抢。",
   "requester.postJob.submit": "确认并付款",
   "requester.postJob.testPayment.title": "测试支付",
   "requester.postJob.testPayment.body": "测试支付，不会真实扣款。",
@@ -167,7 +167,7 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "请从列表里选择所需装备（轿车、Ute、厢式货车或拖车）。",
   // 表单 400 与 Core 拒绝共用的 requiredCredentials 错误（#500）；不回显
   // 用户输入。
-  "requester.postJob.error.credentialInvalid": "请从列表里选择资质。",
+  "requester.postJob.error.credentialInvalid": "请从列表里选择 Credential。",
   // 提交令牌格式非法（#1433）：字段是 hidden 的、错误不显示在界面上，
   // 文案只为 errorText 的取值兜底；不回显用户输入。
   "requester.postJob.error.invalidSubmissionToken":
@@ -341,7 +341,7 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   //「去付款」「放弃补付」两个按钮都不给；abandonConfirmAmount 是确认
   // 框里金额行的标签（金额由 <Money> 单独渲染，t 不支持插值）。
   "requester.jobDetail.topUp.noPermission": "需要由有付款权限的成员完成补付",
-  "requester.jobDetail.topUp.abandonConfirmAmount": "待补付金额（含平台服务费）",
+  "requester.jobDetail.topUp.abandonConfirmAmount": "待补付金额（含平台服务费和支付手续费）",
   "requester.jobDetail.topUp.stale": "价格已变，这笔补付已失效",
   "requester.jobDetail.topUp.abandonFailed": "这笔补付已经付款成功，无法放弃",
   "requester.jobDetail.topUp.abandonFirst": "已有一笔失效的待补付，请先放弃再改价",

@@ -103,7 +103,7 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.jobDetail.photosTitle": "照片",
   "worker.jobDetail.photoAlt": "工单照片",
   // 所需 Credential 列表的标题（#501）；空列表整块不显示。
-  "worker.jobDetail.requiredCredentials": "所需资质",
+  "worker.jobDetail.requiredCredentials": "所需 Credential",
   "worker.jobDetail.grab": "抢单",
   "worker.jobDetail.taken": "已被抢走",
   // 已取消 / 已过期的 Job（#1415）：不是被别人抢走，是这张单没法再抢。
@@ -134,7 +134,7 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // 缺少 Job 要求的 Credential（#624 / #501）：引导语，冒号后逐项列出
   // 缺少项的名称，再跟「去申请」链接。
   "worker.jobDetail.grabRejected.credentialMissing":
-    "你没有这张单要求的资质",
+    "你没有这张单要求的 Credential",
   // Reliability 拦截（#898，#2815 X9）：按暂停原因拆三条——窗口内计入
   // 的事件全是 Abandonment / 全是 No-show / 两种都有；Job 详情和 Jobs
   // 列表的受限横幅共用。{until} 是恢复接单的时刻（suspendedUntil，
@@ -159,7 +159,7 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // No-show 照 GLOSSARY 保留英文。
   "worker.jobDetail.grabRejected.noShowOnThisJob":
     "你在这张工单上已被判定 No-show（未到场），不能再抢这单。",
-  "worker.jobDetail.applyCredentials": "去申请资质",
+  "worker.jobDetail.applyCredentials": "去申请 Credential",
   // 只缺 Equipment 时的说明卡（#2808，UAT4 X4）：这张单对 Worker 仍不可
   // 见（可抢列表不出现、Grab 404），说明卡只列缺的 Equipment 与补充
   // 入口，不带 Job 的标题、描述、价格、地址。
@@ -515,7 +515,7 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.me.tier.jobsShortBefore": "还差",
   "worker.me.tier.jobsShortAfter": "单",
   "worker.me.tier.minAverageRating": "平均分需达到",
-  "worker.me.tier.requiresCredential": "需要平台核验的资质",
+  "worker.me.tier.requiresCredential": "需要平台核验的 Credential",
   "worker.me.tier.reachedTop": "已达最高档。",
   // Reliability 卡片（#635）：分数、抢单阈值与逐条扣分记录；带日期的句子
   // 按 Before 拆键（t 不支持插值，写法同 tier 的 jobsShort）。
@@ -537,7 +537,7 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.me.reliability.low": "Reliability 过低，暂时不能抢单。",
   // 「我的 Credential」链接与提醒标记（#761）：标记在有记录处于提醒期或
   //（未续期的）过期时出现。
-  "worker.me.credentialsLink": "我的资质",
+  "worker.me.credentialsLink": "我的 Credential",
   "worker.me.credentialsAttention": "需要处理",
   // 收入页（#686 拆 1/3）：汇总五个数与本人的 Payout 记录。说法按
   // GLOSSARY「资金」一节：锁定中 / 待打款 / 未结 Recovery / 已打款累计；
@@ -567,7 +567,7 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // ADR 0004：没有 Retention 状态。
   "worker.earnings.list.title": "按单资金状态",
   "worker.earnings.list.column.job": "工单",
-  "worker.earnings.list.column.amount": "金额",
+  "worker.earnings.list.column.amount": "到手金额",
   "worker.earnings.list.column.status": "状态",
   "worker.earnings.list.empty": "还没有接的单",
   "worker.earnings.list.emptyDescription":

@@ -1,3 +1,4 @@
+import { recordGatewayRefundEvent } from "./gateway-refund-events";
 import type { LedgerEntry } from "./ledger";
 import { recipientsFor } from "./marketplace/shared";
 import type { Cents } from "./money";
@@ -150,6 +151,13 @@ export function refundDispatchRule(deps: {
     // Job：本轮不发 jobRefunded，等 #2947 的 webhook 确认 succeeded 后
     // 再由那个入口补发。闭包局部变量，不放模块级（多实例约束）
     const pendingJobs = new Set<string>();
+    // 网关同步返回 failed / canceled（#2974）的 Job：本轮同样不发
+    // jobRefunded——钱没退出去，报「已退回」是误报；退款按已有的失败
+    // 处理路径走（事件落库、首次转失败告警财务、已退口径由读侧回扣），
+    // 不自动重新派发，恢复靠 Operator 作废后重派。不复用 pendingJobs
+    // （语义不同）与 blockedJobs（它影响 #2886 的派发结果统计）。闭包
+    // 局部变量，不放模块级（多实例约束）
+    const failedJobs = new Set<string>();
     const fundingByJob = await deps.repo.getJobFundingSources(jobIds);
     const partsByEntry = new Map<
       string,
@@ -292,34 +300,53 @@ export function refundDispatchRule(deps: {
         `refund capped for entry ${entry.id} (job ${entry.jobId}, paymentIntent ${paymentIntentId}): shortfall recorded for manual handling`,
       );
     };
-    // pending 退款的事件记录（#2945）：网关受理了但还没到账，先落一条
-    // origin=platform、status=pending 的事件（#2946 详情页显示「退款处
-    // 理中」、#2947 webhook 确认后补发通知用）。主键是退款号，
-    // refund.created webhook 之后写同一行同状态无副作用。at 用网关退款
-    // 创建时间而不是规则时钟：存储的乱序守卫是 updated_at <= at 才覆盖，
-    // 规则时钟可能晚于随后到达的 refund.updated 事件时间，把 succeeded
-    // 当成旧事件丢掉、通知永远不发。写失败只打一行日志（只带分录 id 与
-    // 退款号，不带金额与错误 message）——不算派发失败、不进 blockedJobs、
-    // 不影响 advanced，通知侧由 webhook 入口兜（#2947）
-    const recordPendingRefundEvent = async (input: {
+    // 网关同步返回未到账状态时的事件记录（#2945、#2974）：按实际状态记
+    // 事件。主键是退款号，refund.created webhook 之后写同一行同状态无副
+    // 作用。at 用网关退款创建时间而不是规则时钟：存储的乱序守卫是
+    // updated_at <= at 才覆盖，规则时钟可能晚于随后到达的 refund.updated
+    // 事件时间，把 succeeded 当成旧事件丢掉、通知永远不发。写失败只打
+    // 一行日志（只带分录 id 与退款号，不带金额与错误 message）——不算
+    // 派发失败、不进 blockedJobs、不影响 advanced：pending 侧由 webhook
+    // 入口兜（#2947），failed / canceled 侧落库记录还在、读侧照常回扣
+    //（#2974）
+    const recordUnsettledRefundEvent = async (input: {
       entry: LedgerEntry & { jobId: string };
       paymentIntentId: string;
       amount: Cents;
       reference: string;
+      status: GatewayRefundStatus;
       createdAt: Date | undefined;
     }): Promise<void> => {
       try {
+        if (isFailedRefundStatus(input.status)) {
+          // failed / canceled（#2974）：按已有的失败处理路径走——调 core
+          // 的 recordGatewayRefundEvent（带 ledgerEntryId 记成 platform），
+          // 首次转失败告警财务，已退口径由 refund-ledger 读事件回扣；
+          // 不自动重新派发，恢复靠 Operator 作废后重派
+          await recordGatewayRefundEvent(deps, {
+            refundId: input.reference,
+            paymentIntentId: input.paymentIntentId,
+            amount: input.amount,
+            status: input.status,
+            ledgerEntryId: input.entry.id,
+            at: input.createdAt ?? now,
+          });
+          return;
+        }
+        // pending / requires_action（#2945）：先落一条 origin=platform、
+        // status=实际状态的事件（#2946 详情页显示「退款处理中」、#2947
+        // webhook 确认后补发通知用）
         await deps.repo.recordGatewayRefundEvent({
           refundId: input.reference,
           paymentIntentId: input.paymentIntentId,
           amount: input.amount,
           origin: "platform",
-          status: "pending",
+          status: input.status,
           at: input.createdAt ?? now,
         });
       } catch (error) {
         console.error(
-          `refund pending event record failed for entry ${input.entry.id} (reference ${input.reference}): ${errorNameOf(error)}`,
+          `refund ${isFailedRefundStatus(input.status) ? "failed" : "pending"} event record failed for entry ${input.entry.id} (reference ${input.reference}): ${errorNameOf(error)}`,
         );
       }
     };
@@ -327,7 +354,15 @@ export function refundDispatchRule(deps: {
     // 都算（Stripe 受理了、钱没到）；适配器没给 status 的按 succeeded 处理
     const isUndisbursedRefundStatus = (
       status: GatewayRefundStatus | undefined,
-    ): boolean => status === "pending" || status === "requires_action";
+    ): status is GatewayRefundStatus =>
+      status === "pending" || status === "requires_action";
+    // 网关同步判定这笔退款不会到账（#2974）：failed 与 canceled 都算，
+    // 与 gateway-refund-events 的首次失败告警、refund-ledger 的读侧回扣
+    // 同一状态口径
+    const isFailedRefundStatus = (
+      status: GatewayRefundStatus | undefined,
+    ): status is GatewayRefundStatus =>
+      status === "failed" || status === "canceled";
     // 幂等键过期后的重放：网关答「这笔已全额退款」（端口错误
     // RefundAlreadyCompletedError，#1341），钱多半是已经退过——但账上
     // 也可能有一笔不知道的网关外退款（Stripe 后台手工退、webhook 漏
@@ -652,18 +687,29 @@ export function refundDispatchRule(deps: {
               `refund part record mismatch for entry ${entry.id} (paymentIntent ${source.paymentIntentId}): recorded amount or reference differs from the dispatched refund`,
             );
           }
-          // 网关受理了但还没到账（#2945）：金额与 parts 照常落，另记一条
-          // platform/pending 事件（失败只打日志）并把 Job 归入 pendingJobs
-          // ——本轮不发 jobRefunded，等 webhook 确认 succeeded 后补发（#2947）
-          if (isUndisbursedRefundStatus(refundStatus)) {
-            await recordPendingRefundEvent({
+          // 网关同步返回未到账状态：金额与 parts 照常落。pending /
+          // requires_action（#2945）另记一条 platform 事件（失败只打日志）
+          // 并把 Job 归入 pendingJobs——本轮不发 jobRefunded，等 webhook
+          // 确认 succeeded 后补发（#2947）；failed / canceled（#2974）按
+          // 失败路径记事件（首次转失败告警财务、读侧回扣），Job 归入
+          // failedJobs——同样不发，也不自动重新派发
+          if (
+            isUndisbursedRefundStatus(refundStatus) ||
+            isFailedRefundStatus(refundStatus)
+          ) {
+            await recordUnsettledRefundEvent({
               entry,
               paymentIntentId: source.paymentIntentId,
               amount: toRefund,
               reference,
+              status: refundStatus,
               createdAt: refundCreatedAt,
             });
-            pendingJobs.add(entry.jobId);
+            if (isFailedRefundStatus(refundStatus)) {
+              failedJobs.add(entry.jobId);
+            } else {
+              pendingJobs.add(entry.jobId);
+            }
           }
         } catch (error) {
           const errorName = errorNameOf(error);
@@ -884,19 +930,29 @@ export function refundDispatchRule(deps: {
           });
           // 落库成功才算推进；退款成功但落记录失败不算（下一轮重放）
           advanced = true;
-          // 网关受理了但还没到账（#2945）：金额与 gateway_refunds 照常落，
-          // 另记一条 platform/pending 事件（失败只打日志）并把 Job 归入
-          // pendingJobs——本轮不发 jobRefunded，等 webhook 确认 succeeded
-          // 后补发（#2947）
-          if (isUndisbursedRefundStatus(refundStatus)) {
-            await recordPendingRefundEvent({
+          // 网关同步返回未到账状态：金额与 gateway_refunds 照常落。
+          // pending / requires_action（#2945）另记一条 platform 事件（失败
+          // 只打日志）并把 Job 归入 pendingJobs——本轮不发 jobRefunded，
+          // 等 webhook 确认 succeeded 后补发（#2947）；failed / canceled
+          //（#2974）按失败路径记事件（首次转失败告警财务、读侧回扣），
+          // Job 归入 failedJobs——同样不发，也不自动重新派发
+          if (
+            isUndisbursedRefundStatus(refundStatus) ||
+            isFailedRefundStatus(refundStatus)
+          ) {
+            await recordUnsettledRefundEvent({
               entry,
               paymentIntentId,
               amount: toRefund,
               reference,
+              status: refundStatus,
               createdAt: refundCreatedAt,
             });
-            pendingJobs.add(entry.jobId);
+            if (isFailedRefundStatus(refundStatus)) {
+              failedJobs.add(entry.jobId);
+            } else {
+              pendingJobs.add(entry.jobId);
+            }
           }
         } catch (error) {
           // 不往外抛：下一轮同一个幂等键重放补落记录。只写分录 id、
@@ -950,12 +1006,14 @@ export function refundDispatchRule(deps: {
     if (notifier !== undefined) {
       for (const jobId of jobIds) {
         // pending（#2945）的 Job 不发：退款被网关受理了但还没到账，
-        // 通知由 webhook 确认 succeeded 后的入口补发（#2947），避免
-        // 误报「已退回」
+        // 通知由 webhook 确认 succeeded 后的入口补发（#2947）；failed /
+        // canceled（#2974）的 Job 也不发：钱没退出去，报「已退回」是
+        // 误报，作废重派成功的轮次再发。都避免误报
         if (
           !refundedJobs.has(jobId) ||
           blockedJobs.has(jobId) ||
-          pendingJobs.has(jobId)
+          pendingJobs.has(jobId) ||
+          failedJobs.has(jobId)
         ) {
           continue;
         }

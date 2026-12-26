@@ -245,11 +245,13 @@ describe("topUpVoidRule（advanceToNow 注入 dueRules）", () => {
     );
 
     // 真实网关上的到账链路（#2338 代理验收补充）：PI 先成功、规则跳过，
-    // webhook 到后 confirmTopUp 因 Job 已不是 open 全额退回
+    // webhook 到后 confirmTopUp 因 Job 已不是 open 全额退回。金额是 PI
+    // 的三项合计 2187 = 价差 2000 + Fee 差额 100 + paymentFee 87
+    //（2100 × 2.7% = 56.7 → 57 + 30，#2964）。
     await marketplace.confirmTopUp(topUpId, paymentIntentId);
     expect((await repo.getTopUp(topUpId))?.status).toBe("refunded");
     expect(payments.refunds).toHaveLength(1);
-    expect(payments.refunds[0]?.amount).toBe(2_100);
+    expect(payments.refunds[0]?.amount).toBe(2_187);
     expect((await marketplace.getJob(jobId))?.price).toBe(10_000);
     expect(await marketplace.getLedger()).toHaveLength(ledgerBefore);
   });
@@ -395,13 +397,14 @@ describe("topUpVoidRule（advanceToNow 注入 dueRules）", () => {
     await payments.succeed(paymentIntentId);
     await marketplace.confirmTopUp(topUpId, paymentIntentId);
 
-    // 网关收到恰好一笔全额退款（amount 2_000 + fee 100），幂等键
-    // topup-refund:<topUpId>；Job 价格不变、账本分录不变；Top-up 转 refunded
+    // 网关收到恰好一笔全额退款（amount 2_000 + fee 100 + paymentFee 87
+    // = PI 的三项合计，#2964），幂等键 topup-refund:<topUpId>；Job 价格
+    // 不变、账本分录不变；Top-up 转 refunded
     expect(payments.refunds).toHaveLength(1);
     const refund = payments.refunds[0];
     assert(refund !== undefined);
     expect(refund.paymentIntentId).toBe(paymentIntentId);
-    expect(refund.amount).toBe(2_100);
+    expect(refund.amount).toBe(2_187);
     expect(refund.idempotencyKey).toBe(`topup-refund:${topUpId}`);
     expect(refund.ledgerEntryId).toBeNull();
     expect((await marketplace.getJob(jobId))?.price).toBe(10_000);
@@ -498,8 +501,9 @@ describe("topUpVoidRule（advanceToNow 注入 dueRules）", () => {
     const refund = payments.refunds[0];
     assert(refund !== undefined);
     expect(refund.paymentIntentId).toBe(seed.paymentIntentId);
-    // 差额 1_500 + Service Fee 75，原路全额退回、无分录（钱从没入账）
-    expect(refund.amount).toBe(1_575);
+    // 差额 1_500 + Service Fee 75 + 支付手续费 73（1_575 × 2.7% ≈ 43，
+    // 加固定 30）：原路全额退回三项合计、无分录（钱从没入账，#2965）
+    expect(refund.amount).toBe(1_648);
     expect(refund.idempotencyKey).toBe(`topup-refund:${seed.topUpId}`);
     expect(refund.ledgerEntryId).toBeNull();
     // Variation 不批准：Assignment 已 withdrawn、那笔 Variation 仍 pending
@@ -547,7 +551,8 @@ describe("topUpVoidRule（advanceToNow 注入 dueRules）", () => {
     expect(payments.refunds).toHaveLength(1);
     const refund = payments.refunds[0];
     assert(refund !== undefined);
-    expect(refund.amount).toBe(1_575);
+    // 三项合计：差额 1_500 + Service Fee 75 + 支付手续费 73（#2965）
+    expect(refund.amount).toBe(1_648);
     expect((await repo.getTopUp(seed.topUpId))?.status).toBe("refunded");
     const assignment = await repo.getAssignment(seed.assignmentId);
     assert(assignment !== undefined);
@@ -716,8 +721,9 @@ describe("topUpVoidRule（advanceToNow 注入 dueRules）", () => {
     const refund = payments.refunds[0];
     assert(refund !== undefined);
     expect(refund.paymentIntentId).toBe(seed.paymentIntentId);
-    // 差额 1_500 + Service Fee 75，原路全额退回、无分录（钱从没入账）
-    expect(refund.amount).toBe(1_575);
+    // 差额 1_500 + Service Fee 75 + 支付手续费 73（1_575 × 2.7% ≈ 43，
+    // 加固定 30）：原路全额退回三项合计、无分录（钱从没入账，#2965）
+    expect(refund.amount).toBe(1_648);
     expect(refund.idempotencyKey).toBe(`topup-refund:${seed.topUpId}`);
     expect(refund.ledgerEntryId).toBeNull();
     // Variation 不批准：保持 rejected（Assignment 仍是 checkedIn）

@@ -118,6 +118,7 @@ import { postGrabCancelSplit } from "../core/call-out-settlement";
 import { netForJob } from "../core/job-refund";
 import { noShowAutoCancelAt } from "../core/no-show-auto-cancel";
 import { canPayTopUp } from "../core/payment-limit";
+import { paymentTotal } from "../core/payment-fee";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { workerAvatarSrc as loadWorkerAvatarSrc } from "../photos/avatar-src";
@@ -1270,9 +1271,14 @@ export async function loader({ request, params }: Route.LoaderArgs) {
             // 发单方、admin、额度足够的 Member）页面才给「去付款」与
             //「放弃补付」，其余 Member 只看到待补付与金额。
             canPay: canPayTopUp(access.member, pendingPriceChangeTopUp, job),
-            // 确认框写明金额（MASTER.md 第 7 节）：差额 + Service Fee。
-            totalCents:
-              pendingPriceChangeTopUp.amount + pendingPriceChangeTopUp.fee,
+            // 确认框写明金额（MASTER.md 第 7 节）：差额 + Service Fee +
+            // 支付手续费（#2964），与这笔 Top-up PaymentIntent 的金额
+            // 同一口径。
+            totalCents: paymentTotal({
+              price: pendingPriceChangeTopUp.amount,
+              fee: pendingPriceChangeTopUp.fee,
+              paymentFee: pendingPriceChangeTopUp.paymentFee,
+            }),
           },
     refund,
     postGrabCancel,
@@ -3126,7 +3132,7 @@ export default function RequesterJobDetailPage() {
               )}
               {/* 涉及资金的确认（MASTER.md 第 7 节：写明金额与对象）——
                   还没扣款，正文写明是取消待补付的付款、价格保持现价，再
-                  跟一行这笔待补付的金额（差额 + Service Fee）；POST 用
+                  跟一行这笔待补付的金额（差额 + Service Fee + 支付手续费）；POST 用
                   useSubmit 提交到本路由（同上面取消工单的写法）。 */}
               {pendingTopUp.canPay && (
                 <ConfirmDialog

@@ -13,6 +13,11 @@ import type { NewLedgerEntry } from "../ledger";
 import { assertCents } from "../money";
 import type { Cents } from "../money";
 import { opsAlert } from "../ops-alert";
+import {
+  PAYMENT_FEE_ACCOUNT,
+  paymentFeeFor,
+  paymentTotal,
+} from "../payment-fee";
 import type {
   Assignment,
   LocalizedText,
@@ -447,22 +452,25 @@ export async function cancelRejectedVariationTopUps(
 }
 
 /**
- * Variation 获批要记的两笔分录（#1989 从 approveVariation 抽出，给
+ * Variation 获批要记的分录（#1989 从 approveVariation 抽出，给
  * confirmTopUp 的 Variation 分支复用）：补付的差额进 SECURED:<jobId>，
- * 追加的 Service Fee 进 FEE。FEE 为 0 也写（照 approveVariation 的
- * 口径，与 changeJobPrice「差额为 0 不写」不同）；金额用调用方传入的
- * 值、不按费率重算——confirmTopUp 用 Top-up 记录上的 amount / fee
- *（费率是记待补付那一刻定下的，ADR 0018）。memo 与 from 的口径同
- * approveVariation 原来的分录。
+ * 追加的 Service Fee 进 FEE，支付手续费在 Service Fee 之后单独进
+ * PAYMENT_FEE（#2965，ADR 0033 §6；为 0 不写——平台承担，口径同首次
+ * 付款与 Price Change Top-up；Variation 的 FEE 为 0 也照写，这是既有
+ * 行为，不改）。金额用调用方传入的值、不按费率重算——confirmTopUp
+ * 用 Top-up 记录上的 amount / fee / paymentFee（费率是记待补付那一刻
+ * 定下的，ADR 0018）。memo 与 from 的口径同 approveVariation 原来的
+ * 分录。
  */
 export function variationApprovalEntries(input: {
   requesterId: string;
   jobId: string;
   amount: Cents;
   fee: Cents;
+  paymentFee: Cents;
   at: Date;
 }): NewLedgerEntry[] {
-  return [
+  const entries: NewLedgerEntry[] = [
     {
       at: input.at,
       from: `REQUESTER:${input.requesterId}`,
@@ -480,6 +488,17 @@ export function variationApprovalEntries(input: {
       memo: "Variation Service Fee",
     },
   ];
+  if (input.paymentFee !== 0) {
+    entries.push({
+      at: input.at,
+      from: `REQUESTER:${input.requesterId}`,
+      to: PAYMENT_FEE_ACCOUNT,
+      amount: assertCents(input.paymentFee),
+      jobId: input.jobId,
+      memo: "Variation Payment Fee",
+    });
+  }
+  return entries;
 }
 
 /**
@@ -640,6 +659,14 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
         throw new VariationRejectedError("cumulativeCapExceeded");
       }
       const fee = variationServiceFee(amount, job.category.serviceFeeRate);
+      // 支付手续费（#2965，ADR 0033 §6）：基数是追加金额 + 追加的
+      // Service Fee，比例与固定额都收（口径与 Variation Service Fee
+      // 只收比例不同，是用户拍板的，不统一）；费率取发布时快照（旧
+      // Job 没有 paymentFeeRate 键按 0）。
+      const paymentFee = paymentFeeFor(
+        amount + fee,
+        job.category.paymentFeeRate,
+      );
       // ADR 0018「先记待补付，到账再生效」（#2186）：批准只记 pending 的
       // Variation Top-up 并建 PaymentIntent，不改 Assignment、不写分录、
       // 不发通知——这些由 confirmTopUp 在到账时做（#2185）。不设单张
@@ -654,21 +681,26 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
         variationIndex,
         amount,
         fee,
+        paymentFee,
       });
       // savePendingTopUp 已有 pending 时原样返回那一笔：属性对不上就
       // 不能沿用（另一条 Variation 的补付到账也会被 confirmTopUp 退回），
-      // 拒绝而不是另开付款。
+      // 拒绝而不是另开付款。paymentFee 一并比：费率排期变了或旧记录
+      //（上线前存的 0）都会对不上——按预期拒绝、走放弃后重新批准，
+      // 不放宽（同 changeJobPrice，#2964）。
       if (
         topUp.kind !== "variation" ||
         topUp.assignmentId !== current.id ||
         topUp.variationIndex !== variationIndex ||
         topUp.amount !== amount ||
-        topUp.fee !== fee
+        topUp.fee !== fee ||
+        topUp.paymentFee !== paymentFee
       ) {
         throw new TopUpAlreadyPendingError(job.id, topUp.id);
       }
-      // 金额与费率都在安全整数内，过 assertCents 只是兜底（不把非整数
-      // 交给网关）。
+      // 金额与费率都在安全整数内（amount 提出时过校验、fee 与
+      // paymentFee 走 serviceFeeFor 的 assertCents），PI 一笔收三项
+      // 合计（#2965，口径同首次付款与 Price Change Top-up）。
       let intent: PaymentIntentInfo;
       if (topUp.paymentIntentId !== undefined) {
         intent = await payments.getPaymentIntent(topUp.paymentIntentId);
@@ -676,7 +708,7 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
         intent = await payments.createTopUpPaymentIntent({
           jobId: job.id,
           topUpId: topUp.id,
-          amount: assertCents(amount + fee),
+          amount: paymentTotal({ price: amount, fee, paymentFee }),
         });
         await repo.setTopUpPaymentIntent(topUp.id, intent.id);
       }
