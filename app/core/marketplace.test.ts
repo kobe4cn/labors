@@ -18853,7 +18853,12 @@ describe("confirmTopUp：Price Change Top-up 到账（#1987）", () => {
   async function seedPendingTopUp(
     repo: InMemoryRepository,
     jobId: string,
-    overrides?: { amount?: number; fee?: number; newPrice?: number },
+    overrides?: {
+      amount?: number;
+      fee?: number;
+      newPrice?: number;
+      paymentFee?: number;
+    },
     payments?: FakePaymentGateway,
   ): Promise<{ topUpId: string; paymentIntentId: string }> {
     const topUp = await repo.savePendingTopUp({
@@ -18862,13 +18867,20 @@ describe("confirmTopUp：Price Change Top-up 到账（#1987）", () => {
       newPrice: overrides?.newPrice ?? 12_000,
       amount: overrides?.amount ?? 2_000,
       fee: overrides?.fee ?? 100,
+      ...(overrides?.paymentFee === undefined
+        ? {}
+        : { paymentFee: overrides.paymentFee }),
     });
     let paymentIntentId = TOP_UP_INTENT;
     if (payments !== undefined) {
       const intent = await payments.createTopUpPaymentIntent({
         jobId,
         topUpId: topUp.id,
-        amount: (overrides?.amount ?? 2_000) + (overrides?.fee ?? 100),
+        // 网关意图按三项合计建（收费接入后 Top-up 即如此，#2959）
+        amount:
+          (overrides?.amount ?? 2_000) +
+          (overrides?.fee ?? 100) +
+          (overrides?.paymentFee ?? 0),
       });
       await payments.succeed(intent.id);
       paymentIntentId = intent.id;
@@ -19486,6 +19498,34 @@ describe("confirmTopUp：Price Change Top-up 到账（#1987）", () => {
       topUpId,
       paymentIntentId,
       refundedAmount: 2_100,
+      expectedPrice: 10_000,
+      ledgerBefore,
+    });
+  });
+
+  it("Top-up 已 void、paymentFee > 0：全额退回三项合计（amount + fee + paymentFee），Top-up 转 refunded，Job 价格与账本不变（#2958）", async () => {
+    const { marketplace, repo, payments, job } = await seedPaidOpenJob();
+    // Top-up 记录带支付手续费（收费接入后 Top-up 即如此，#2959）：退款
+    // 金额要包含它，钱不能留在平台
+    const { topUpId, paymentIntentId } = await seedPendingTopUp(
+      repo,
+      job.id,
+      { amount: 2_000, fee: 100, newPrice: 12_000, paymentFee: 54 },
+      payments,
+    );
+    expect(await repo.voidTopUp(topUpId)).toBe(true);
+    const ledgerBefore = await marketplace.getLedger();
+
+    await marketplace.confirmTopUp(topUpId, paymentIntentId);
+
+    await expectTopUpRefunded({
+      marketplace,
+      repo,
+      payments,
+      jobId: job.id,
+      topUpId,
+      paymentIntentId,
+      refundedAmount: 2_154,
       expectedPrice: 10_000,
       ledgerBefore,
     });
@@ -20681,10 +20721,17 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
       repo: InMemoryRepository,
       requesterId = "r1",
       customer?: SavedPaymentMethod,
+      // 支付手续费（#2958）：三项合计的核对口径用 paymentFee > 0 的记录造。
+      paymentFee?: number,
     ): Promise<string> {
       const job = await repo.saveJobAwaitingPayment(
         awaitingPaymentJob(requesterId),
-        { price: 10_000, fee: 500, ...(customer === undefined ? {} : { customer }) },
+        {
+          price: 10_000,
+          fee: 500,
+          ...(paymentFee === undefined ? {} : { paymentFee }),
+          ...(customer === undefined ? {} : { customer }),
+        },
       );
       expect((await repo.getJobPayment(job.id))?.paymentIntentId).toBeUndefined();
       return job.id;
@@ -20692,6 +20739,12 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
 
     /** 事件带回的金额币种：与上面那张 Job 的 price + fee 一致。 */
     const CHARGED = { amount: 10_500, currency: "nzd" };
+
+    /**
+     * 事件带回的金额币种：与 paymentFee 370 的付款记录三项合计一致
+     * （10_000 + 500 + 370，#2958）。
+     */
+    const CHARGED_WITH_PAYMENT_FEE = { amount: 10_870, currency: "nzd" };
 
     /** 付款记录上的 Organization 付款方式（#1400：离线扣款的记录才带）。 */
     const SAVED_CUSTOMER: SavedPaymentMethod = {
@@ -20825,6 +20878,89 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
         expect(notifier.items).toEqual([]);
       },
     );
+
+    // 兜底核对按三项合计（#2958）：付款记录带支付手续费时，金额要等于
+    // price + fee + paymentFee 才放行；只等于 price + fee 的按不一致处理。
+    it("confirm 带上与付款记录三项合计一致的金额（含支付手续费）：先补写 intent，再转 open、按付款记录记两笔账（#2958）", async () => {
+      const { marketplace, repo, notifier } = await setup();
+      const jobId = await jobWithoutIntent(repo, "r1", undefined, 370);
+      const setIntent = vi.spyOn(repo, "setJobPaymentIntent");
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        await marketplace.confirmJobPayment(
+          jobId,
+          "pi_2958",
+          CHARGED_WITH_PAYMENT_FEE,
+        );
+
+        expect(setIntent).toHaveBeenCalledTimes(1);
+        expect(setIntent).toHaveBeenCalledWith(jobId, "pi_2958");
+        expect((await repo.getJobPayment(jobId))?.paymentIntentId).toBe(
+          "pi_2958",
+        );
+        expect((await repo.getJobPayment(jobId))?.status).toBe("succeeded");
+        expect((await marketplace.getJob(jobId))?.status).toBe("open");
+        // 金额仍只取付款记录的 price / fee 记两笔：支付手续费科目随 #2959，
+        // 账本两笔合计不等于实收是有意的（别按合计断言）
+        expect(await ledgerRows(marketplace)).toEqual([
+          ["REQUESTER:r1", `SECURED:${jobId}`, 10_000, "Secured Amount"],
+          ["REQUESTER:r1", "FEE", 500, "Service Fee"],
+        ]);
+        expect(notifier.items).toEqual([]);
+        expect(error.mock.calls).toEqual([]);
+      } finally {
+        setIntent.mockRestore();
+        error.mockRestore();
+      }
+    });
+
+    it("confirm 只带 price + fee 的金额（少算支付手续费）：payment-fallback-mismatch，不推进、不补写 intent（#2958）", async () => {
+      const { marketplace, repo, payments } = await setup();
+      const jobId = await jobWithoutIntent(repo, "r1", undefined, 370);
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        await marketplace.confirmJobPayment(jobId, "pi_2958", CHARGED);
+
+        expect((await marketplace.getJob(jobId))?.status).toBe(
+          "pendingPayment",
+        );
+        expect(
+          (await repo.getJobPayment(jobId))?.paymentIntentId,
+        ).toBeUndefined();
+        expect(error.mock.calls).toEqual([
+          [
+            `[ops-alert] payment-fallback-mismatch jobId=${jobId} intentId=pi_2958 callback=succeeded`,
+          ],
+        ]);
+        expect(payments.refunds).toEqual([]);
+      } finally {
+        error.mockRestore();
+      }
+    });
+
+    it("fail 带上与付款记录三项合计一致的金额（含支付手续费）：先补写 intent，再转 paymentFailed、不记账（#2958）", async () => {
+      const { marketplace, repo } = await setup();
+      const jobId = await jobWithoutIntent(repo, "r1", undefined, 370);
+      const setIntent = vi.spyOn(repo, "setJobPaymentIntent");
+      const settle = vi.spyOn(repo, "settleJobPayment");
+      try {
+        await marketplace.failJobPayment(
+          jobId,
+          "pi_2958",
+          undefined,
+          CHARGED_WITH_PAYMENT_FEE,
+        );
+
+        expect(setIntent).toHaveBeenCalledWith(jobId, "pi_2958");
+        expect(settle).toHaveBeenCalledTimes(1);
+        expect((await repo.getJobPayment(jobId))?.status).toBe("failed");
+        expect((await marketplace.getJob(jobId))?.status).toBe("paymentFailed");
+        expect(await ledgerRows(marketplace)).toEqual([]);
+      } finally {
+        setIntent.mockRestore();
+        settle.mockRestore();
+      }
+    });
 
     // #1342：自动退款只认 gateway_error（#1126 拆 2/2），其他原因的
     // paymentFailed + 记录没有 intent（在线发布建 intent 时网关抛错，
@@ -21017,13 +21153,16 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
         repo: InMemoryRepository,
         payments: FakePaymentGateway,
         customer?: SavedPaymentMethod,
+        // 支付手续费（#2958）：三项合计的核对与退款口径用 paymentFee > 0
+        // 的记录造，网关上的意图也按三项合计建（收费接入后的形状）。
+        paymentFee?: number,
       ): Promise<string> {
-        const jobId = await jobWithoutIntent(repo, "r1", customer);
+        const jobId = await jobWithoutIntent(repo, "r1", customer, paymentFee);
         await repo.settleJobPayment(jobId, "failed", [], "gateway_error");
         payments.paymentIntents.push({
           id: INTENT,
           jobId,
-          amount: 10_500,
+          amount: paymentFee === undefined ? 10_500 : 10_870,
           status: "succeeded",
           clientSecret: null,
         });
@@ -21078,6 +21217,81 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
         } finally {
           error.mockRestore();
           setIntent.mockRestore();
+          refund.mockRestore();
+        }
+      });
+
+      // 三项合计的核对与退款口径（#2958）：付款记录带支付手续费时，
+      // 到账金额要等于 price + fee + paymentFee 才自动全额退款，退款金额
+      // 也是三项合计；只等于 price + fee 的按不一致处理、不退款。
+      it("付款记录带支付手续费（paymentFee > 0）：金额等于三项合计才自动全额退款，退的也是三项合计（#2958）", async () => {
+        const { marketplace, repo, payments } = await setup();
+        const jobId = await jobFailedAfterGatewayError(
+          repo,
+          payments,
+          undefined,
+          370,
+        );
+        const refund = vi.spyOn(payments, "refund");
+        const error = vi.spyOn(console, "error").mockImplementation(() => {});
+        try {
+          await marketplace.confirmJobPayment(
+            jobId,
+            INTENT,
+            CHARGED_WITH_PAYMENT_FEE,
+          );
+
+          expect(refund.mock.calls).toEqual([
+            [
+              {
+                paymentIntentId: INTENT,
+                amount: 10_870,
+                idempotencyKey: `pf-refund:${jobId}`,
+                ledgerEntryId: null,
+              },
+            ],
+          ]);
+          expect((await marketplace.getJob(jobId))?.status).toBe(
+            "paymentFailed",
+          );
+          expect(error.mock.calls).toEqual([
+            [
+              `[ops-alert] payment-failed-refunded jobId=${jobId} intentId=${INTENT} reference=refund-1`,
+            ],
+          ]);
+        } finally {
+          error.mockRestore();
+          refund.mockRestore();
+        }
+      });
+
+      it("付款记录带支付手续费（paymentFee > 0）、金额只等于 price + fee：payment-fallback-mismatch，不退款、Job 保持 paymentFailed（#2958）", async () => {
+        const { marketplace, repo, payments } = await setup();
+        const jobId = await jobFailedAfterGatewayError(
+          repo,
+          payments,
+          undefined,
+          370,
+        );
+        const refund = vi.spyOn(payments, "refund");
+        const error = vi.spyOn(console, "error").mockImplementation(() => {});
+        try {
+          await marketplace.confirmJobPayment(jobId, INTENT, CHARGED);
+
+          expect(refund.mock.calls).toEqual([]);
+          expect((await marketplace.getJob(jobId))?.status).toBe(
+            "paymentFailed",
+          );
+          expect(
+            (await repo.getJobPayment(jobId))?.paymentIntentId,
+          ).toBeUndefined();
+          expect(error.mock.calls).toEqual([
+            [
+              `[ops-alert] payment-fallback-mismatch jobId=${jobId} intentId=${INTENT} callback=succeeded`,
+            ],
+          ]);
+        } finally {
+          error.mockRestore();
           refund.mockRestore();
         }
       });

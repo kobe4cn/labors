@@ -23,6 +23,7 @@
 // 条件转移，重放不重复记账。
 import { opsAlert } from "./ops-alert";
 import type { Marketplace } from "./marketplace";
+import { paymentTotal } from "./payment-fee";
 import type { Job, PaymentGateway, Repository } from "./ports";
 
 /** 进入待付款后多久必须对上账（#861 人的决定）。 */
@@ -72,11 +73,12 @@ export function paymentReconcileRule(deps: {
             const found =
               await deps.payments.findSucceededPaymentIntentByJob(job.id);
             if (found !== undefined && found.jobId === job.id) {
-              // 金额也要对得上付款记录（Job 价格 + Service Fee）：找回
-              // 只靠 metadata.jobId 关联，不能只凭「意图一定由平台按记录
+              // 金额也要对得上付款记录（Job 价格 + Service Fee + 支付
+              // 手续费，paymentTotal 三项合计，#2958）：找回只靠
+              // metadata.jobId 关联，不能只凭「意图一定由平台按记录
               // 金额创建」这个前提就确认收款。对不上不补记、不推进，单独
               // 告警交给人（整行只有 jobId，不写金额）。
-              if (found.amount !== payment.price + payment.fee) {
+              if (found.amount !== paymentTotal(payment)) {
                 opsAlert("payment-reconcile-amount-mismatch", {
                   jobId: job.id,
                 });

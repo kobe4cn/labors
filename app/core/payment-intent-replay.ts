@@ -3,7 +3,8 @@
 // PaymentIntent 但 setJobPaymentIntent 落库失败，留下 status=pending、
 // 没有 paymentIntentId、带 customer 的付款记录。
 // 本规则在 createdAt 距今不到 24 小时内（Stripe 幂等键缓存 24 小时，
-// #515 / #861）用同一 jobId 幂等键、price + fee 与发布时存下的 customer
+// #515 / #861）用同一 jobId 幂等键、price + fee + paymentFee（paymentTotal
+// 三项合计，#2958）与发布时存下的 customer
 // 重放 createPaymentIntent，拿回同一个 intent id 后补存；达到或超过 24
 // 小时不再重放（重放会变成第二笔扣款），只记一行告警留给 webhook 兜底。
 // 补存成功后，若重放返回的意图状态是 requires_action 或
@@ -19,6 +20,7 @@
 import type { Marketplace } from "./marketplace";
 import type { PaymentFailureReason } from "./marketplace/jobs";
 import { opsAlert } from "./ops-alert";
+import { paymentTotal } from "./payment-fee";
 import {
   PaymentIntentConflictError,
   type GatewayIntentStatus,
@@ -73,7 +75,7 @@ export function paymentIntentReplayRule(deps: {
         // 幂等参数逐字段从付款记录取，不读 Organization 当前绑定的付款方式
         const intent = await deps.payments.createPaymentIntent({
           jobId: payment.jobId,
-          amount: payment.price + payment.fee,
+          amount: paymentTotal(payment),
           customer: payment.customer,
         });
         // 必须先补存 intent id 再调 failJobPayment：failJobPayment 会与付款

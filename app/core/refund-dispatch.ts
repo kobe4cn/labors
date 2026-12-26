@@ -2,6 +2,7 @@ import type { LedgerEntry } from "./ledger";
 import { recipientsFor } from "./marketplace/shared";
 import type { Cents } from "./money";
 import { opsAlert } from "./ops-alert";
+import { paymentTotal } from "./payment-fee";
 import type {
   JobFundingSource,
   JobPayment,
@@ -33,7 +34,8 @@ import { refundedByIntent as computeRefundedByIntent } from "./refund-ledger";
  * 就抛错时还拿不到，告警里不写这个字段。
  *
  * 封顶（#863 决定 1B，#1037）：原路径（没有 Top-up 的分录，见下）可退
- * 余额 = PaymentIntent 实收（job_payments 的 price + fee）− 这笔
+ * 余额 = PaymentIntent 实收（job_payments 的 price + fee + paymentFee，
+ * paymentTotal 三项合计，#2958）− 这笔
  * PaymentIntent 已退出的金额（gateway_refunds 与 gateway_refund_parts
  * 的落库合计，按 gateway_refund_events 加上网关外退款、减去失败的落库
  * 退款，口径见 refund-ledger.ts，#2129；再加本轮已退），多条分录按分录
@@ -698,11 +700,11 @@ export function refundDispatchRule(deps: {
           continue;
         }
         paymentIntentId = payment.paymentIntentId;
-        // 可退余额 = PaymentIntent 实收 − 已经退出去的（开轮时已落库的
-        // gateway_refunds 与 parts，加本轮两条路径已退的，#1996），下限 0
+        // 可退余额 = PaymentIntent 实收（三项合计，#2958）− 已经退出去的
+        // （开轮时已落库的 gateway_refunds 与 parts，加本轮两条路径已退的，
+        // #1996），下限 0
         const refundable = Math.max(
-          payment.price +
-            payment.fee -
+          paymentTotal(payment) -
             (refundedByIntent.get(paymentIntentId) ?? 0) -
             (roundRefundedByIntent.get(paymentIntentId) ?? 0),
           0,
