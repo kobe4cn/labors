@@ -746,3 +746,175 @@ describe("loadOperatorJobDetail 的事件记录：取消（#2824）", () => {
     ]);
   });
 });
+
+// #3024：Dispute 事件行走真实命令层造数——存储直写推进到 disputed（记
+// disputedAt），门面补写发起与裁决留痕（写法同 dispute-evidence.test.ts）。
+// 相关人取 DisputeRecord 上对应动作的操作人；No-show 申诉（kind = noShow）
+// 不算 Dispute 事件行。事件编排本身的规则在 job-event-timeline.test.ts。
+describe("loadOperatorJobDetail 的事件记录：Dispute（#3024）", () => {
+  const T_RAISE = new Date("2027-01-09T02:00:00Z");
+  const T_REWORK = new Date("2027-01-09T06:00:00Z");
+  const T_SUBMIT = new Date("2027-01-09T10:00:00Z");
+  const T_CONFIRM = new Date("2027-01-09T12:00:00Z");
+
+  /** 把唯一的 Assignment 从 grabbed 直写推进 disputed（记 disputedAt）。 */
+  async function seedDisputed(repo: InMemoryRepository, jobId: string) {
+    await grabJob(repo, jobId);
+    const stored = (await repo.listAssignments()).find(
+      (a) => a.jobId === jobId,
+    )!;
+    await repo.transitionAssignment(
+      { ...stored, status: "disputed", disputedAt: T_RAISE },
+      preconditionOf("grabbed", stored),
+    );
+    return stored;
+  }
+
+  /** 受控时钟的 Disputes 门面（内存 store），与被测函数同一个 repo。 */
+  function disputesAt(repo: InMemoryRepository, clock: FakeClock) {
+    return createDisputes({
+      clock,
+      repo,
+      store: new InMemoryDisputeStore(repo),
+      photos: new InMemoryPhotoStore(),
+    });
+  }
+
+  /** 事件行的精简视图：actor 行带操作人，系统行带 system 标记。 */
+  function summarize(events: OperatorJobEvent[]) {
+    return events.map((event) => ({
+      kind: event.kind,
+      at: event.at,
+      workerId: "workerId" in event ? event.workerId : undefined,
+      actorId: "actorId" in event ? event.actorId : undefined,
+      system: "system" in event ? true : undefined,
+    }));
+  }
+
+  it("拒收 Dispute 加返工指令：Dispute 提交（Worker 发起）与返工指令（运营下达）按时间排，相关人取留痕操作人", async () => {
+    const repo = new InMemoryRepository();
+    const job = await seedJob(repo);
+    const stored = await seedDisputed(repo, job.id);
+    const clock = new FakeClock(T_REWORK);
+    const disputes = disputesAt(repo, clock);
+    await disputes.recordRaise("worker-1", stored.id, {
+      statement: { text: "I finished the hedge.", lang: "en" },
+      photos: [],
+    });
+    await disputes.orderRework("operator-1", stored.id);
+
+    // orderRework 把 Assignment 退回 rejected 但保留 disputedAt：记录仍按
+    // 单查到，事件行不丢。
+    const detail = await loadOperatorJobDetail(repo, job.id, T_REWORK, disputes);
+
+    expect(summarize(detail?.events ?? [])).toEqual([
+      {
+        kind: "grab",
+        at: stored.grabbedAt,
+        workerId: "worker-1",
+        actorId: undefined,
+        system: undefined,
+      },
+      {
+        kind: "disputeRaised",
+        at: T_RAISE,
+        workerId: undefined,
+        actorId: "worker-1",
+        system: undefined,
+      },
+      {
+        kind: "reworkOrdered",
+        at: T_REWORK,
+        workerId: undefined,
+        actorId: "operator-1",
+        system: undefined,
+      },
+    ]);
+  });
+
+  it("资金类裁决经财务确认：裁决提交、财务确认、裁决生效三行——相关人分别是提交运营、确认财务、提交运营", async () => {
+    const repo = new InMemoryRepository();
+    const job = await seedJob(repo);
+    const stored = await seedDisputed(repo, job.id);
+    const clock = new FakeClock(T_RAISE);
+    const disputes = disputesAt(repo, clock);
+    await disputes.recordRaise("worker-1", stored.id, {
+      statement: { text: "Wrongly rejected.", lang: "en" },
+      photos: [],
+    });
+    clock.set(T_SUBMIT);
+    await disputes.submitMoneyVerdict("op-1", stored.id, {
+      kind: "refundRequester",
+    });
+    clock.set(T_CONFIRM);
+    await disputes.confirmVerdict("fin-1", stored.id);
+
+    const detail = await loadOperatorJobDetail(
+      repo,
+      job.id,
+      T_CONFIRM,
+      disputes,
+    );
+
+    expect(summarize(detail?.events ?? [])).toEqual([
+      {
+        kind: "grab",
+        at: stored.grabbedAt,
+        workerId: "worker-1",
+        actorId: undefined,
+        system: undefined,
+      },
+      {
+        kind: "disputeRaised",
+        at: T_RAISE,
+        workerId: undefined,
+        actorId: "worker-1",
+        system: undefined,
+      },
+      {
+        kind: "verdictSubmitted",
+        at: T_SUBMIT,
+        workerId: undefined,
+        actorId: "op-1",
+        system: undefined,
+      },
+      {
+        kind: "verdictConfirmed",
+        at: T_CONFIRM,
+        workerId: undefined,
+        actorId: "fin-1",
+        system: undefined,
+      },
+      {
+        kind: "disputeResolved",
+        at: T_CONFIRM,
+        workerId: undefined,
+        actorId: "op-1",
+        system: undefined,
+      },
+    ]);
+  });
+
+  it("No-show 申诉（kind = noShow）裁定后不生成 Dispute 事件行：事件只有 grab、noShow 与 noShowOverturned", async () => {
+    const repo = new InMemoryRepository();
+    const job = await seedJob(repo);
+    const stored = await seedNoShow(repo, job.id);
+    const { disputes, store } = disputesFor(repo);
+    await disputes.openNoShowAppeal("worker-1", stored.id, {
+      text: "I was there, check-in kept failing.",
+      lang: "en",
+    });
+    await store.resolveNoShowAppeal(stored.id, {
+      verdict: "noShowOverturned",
+      operatorId: "operator-1",
+      at: T_RESOLVED,
+    });
+
+    const detail = await loadOperatorJobDetail(repo, job.id, NOW, disputes);
+    const kinds = detail?.events.map((event) => event.kind);
+
+    expect(kinds).toEqual(["grab", "noShow", "noShowOverturned"]);
+    expect(kinds).not.toContain("verdictSubmitted");
+    expect(kinds).not.toContain("disputeResolved");
+  });
+});
