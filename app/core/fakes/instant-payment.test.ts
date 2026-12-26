@@ -16,6 +16,9 @@ import {
   InMemoryRepository,
 } from "../fakes";
 import { withInstantPayment } from "./instant-payment";
+// 支付手续费保持 0（#2959 前的口径）：包装后的账本断言都是两笔口径写的；
+// 三项合计本身由 marketplace.test.ts 的 #2959 用例专测。
+import { useZeroPaymentFee } from "../../test/fee-rate-fixtures";
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
 
@@ -55,6 +58,7 @@ async function setup(): Promise<{
   marketplace: Marketplace;
 }> {
   const repo = new InMemoryRepository();
+  await useZeroPaymentFee(repo);
   const clock = new FakeClock(NOW);
   const inner = createMarketplace({
     clock,

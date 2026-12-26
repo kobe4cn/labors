@@ -22,6 +22,9 @@ import { createMarketplace } from "./marketplace";
 import { newJobPushRule } from "./new-job-push-rule";
 import type { WorkerProfile } from "./ports";
 import { SmsNotifier } from "./sms-notifier";
+// 支付手续费保持 0（#2959 前的口径）：账本行数断言是两笔口径写的；
+// 三项合计本身由 marketplace.test.ts 的 #2959 用例专测。
+import { useZeroPaymentFee } from "../test/fee-rate-fixtures";
 
 // NOW 是 Auckland 21:00：baseProfile 没设免打扰时段，21:00 照推。Time
 // Window 开始时间离 NOW 48 小时：过期前 24 小时的加价提醒（内置规则）
@@ -45,6 +48,7 @@ async function setup(options: {
 } = {}) {
   const clock = new FakeClock(NOW);
   const repo = new InMemoryRepository();
+  await useZeroPaymentFee(repo);
   const pushNotifier = new FakeNotifier();
   const sms = new FakeSmsSender();
   const payments = new FakePaymentGateway();

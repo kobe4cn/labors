@@ -18,6 +18,9 @@ import {
 } from "./fakes";
 import { withInstantPayment } from "./fakes/instant-payment";
 import { balances, type LedgerEntry } from "./ledger";
+// 支付手续费保持 0（#2959 前的口径）：裁决写账的分录组断言是两笔口径
+// 写的；三项合计本身由 marketplace.test.ts 的 #2959 用例专测。
+import { useZeroPaymentFee } from "../test/fee-rate-fixtures";
 import { REWORK_WINDOW_MS } from "./acceptance";
 import { createMarketplace } from "./marketplace";
 import { preconditionOf } from "./marketplace/shared";
@@ -679,6 +682,7 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     const clock = new FakeClock(T0);
     activeClock = clock;
     const repo = new InMemoryRepository();
+    await useZeroPaymentFee(repo);
     const store = new InMemoryDisputeStore(repo);
     // #657：说明所附照片走独立仓库（与 marketplace 各一个，ref 从 photo-1
     // 起数），断言照片内容的用例直接读它。

@@ -24,6 +24,9 @@ import {
 } from "../core/fakes";
 import { withInstantPayment } from "../core/fakes/instant-payment";
 import { PublishJobRejectedError } from "../core/marketplace";
+// 断言两相加扣款金额的个别用例（#2959 前的口径）在用例内自己把支付手续
+// 费压成 0；排期用例（断言初始 500/0）保持全局费率不动。
+import { useZeroPaymentFee } from "../test/fee-rate-fixtures";
 import { serializeLangCookie } from "../i18n/lang.server";
 import {
   controlChars,
@@ -611,6 +614,9 @@ describe("/requester/jobs/new action：金额精度、上限与控制字符在�
 
   it("价格恰好等于上限 1000000：302，按 Job 价格 + Service Fee 扣款 105_000_000 分", async () => {
     const { route, cookie } = await loginRequester();
+    // 扣款金额断言是「价格 + Service Fee」两相加口径（#2959 前写的）：
+    // 把支付手续费压成 0，保持原断言；三项合计由 marketplace.test.ts 专测。
+    await useZeroPaymentFee(state.repo!);
     const form = validForm();
     form.set("price", "1000000");
 
@@ -1725,6 +1731,9 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
 
   it("价格低于 Price Guide 下限：服务端不拒绝，照常扣款发布（验收标准 3）", async () => {
     const { route, cookie } = await loginRequester();
+    // 扣款金额断言是「价格 + Service Fee」两相加口径（#2959 前写的）：
+    // 把支付手续费压成 0，保持原断言。
+    await useZeroPaymentFee(state.repo!);
     // 给 plumbing 设 NZ$200–400 的区间，价格 150 低于下限。
     const plumbing = (await state.repo!.getCategory("plumbing"))!;
     await state.repo!.saveCategory({

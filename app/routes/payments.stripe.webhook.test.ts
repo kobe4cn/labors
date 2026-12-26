@@ -19,6 +19,10 @@ import type { Route } from "./+types/payments.stripe.webhook";
 import { FakeClock, FakeNotifier, FakePaymentGateway, FakeSmsSender, InMemoryPhotoStore, InMemoryRepository } from "../core/fakes";
 import { PRESET_CATEGORIES, serviceFeeFor } from "../core/category";
 import { DEFAULT_FEE_RATES } from "../core/fee-rates";
+// 发布路径的支付手续费保持 0（#2959 前的口径）：webhook 记账断言按两笔
+// 造（seed 的记录 paymentFee 缺省 0 本就不写第三笔）；三项合计由
+// marketplace.test.ts 的 #2959 用例专测。
+import { useZeroPaymentFee } from "../test/fee-rate-fixtures";
 import { createMarketplace, type Marketplace } from "../core/marketplace";
 import type { Job, NewJob, Organization, SavedPaymentMethod } from "../core/ports";
 import { RefundAlreadyCompletedError } from "../core/ports";
@@ -380,8 +384,10 @@ function alertLines(alert: Mock<typeof console.error>): string[] {
   return alert.mock.calls.map((call) => call.join(" "));
 }
 
-beforeEach(() => {
-  state.repo = new InMemoryRepository();
+beforeEach(async () => {
+  const repo = new InMemoryRepository();
+  await useZeroPaymentFee(repo);
+  state.repo = repo;
   state.clock = undefined;
   state.notifier = undefined;
   state.payments = undefined;
