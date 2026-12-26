@@ -90,8 +90,8 @@ type Viewport = { width: number; height: number };
 const IPHONE_15: Viewport = { width: 393, height: 852 };
 const PIXEL_8: Viewport = { width: 412, height: 915 };
 const DEVICES = [
-  { key: "iphone15", viewport: IPHONE_15 },
-  { key: "pixel8", viewport: PIXEL_8 },
+  { key: "iphone15", viewport: IPHONE_15, dpr: 3 },
+  { key: "pixel8", viewport: PIXEL_8, dpr: 2.625 },
 ] as const;
 
 const LANGS = ["en", "zh-CN"] as const;
@@ -101,13 +101,14 @@ type StorageState = Awaited<ReturnType<BrowserContext["storageState"]>>;
 /**
  * 手机视口截图：按机型、语言、状态命名存进 test-results 并挂成附件（写法
  * 同 no-show-chat-readonly 的 takeShot）。先滚动 focus、断言 focus 与
- * alsoVisible 都在视口里再截，断言尺寸就是机型视口。
+ * alsoVisible 都在视口里再截，断言尺寸是机型视口 × DPR（四舍五入）。
  */
 async function takeShot(
   testInfo: TestInfo,
   name: string,
   page: Page,
   viewport: Viewport,
+  dpr: number,
   options: { focus?: Locator; alsoVisible?: Locator[] } = {},
 ): Promise<void> {
   const file = testInfo.outputPath(name);
@@ -121,8 +122,8 @@ async function takeShot(
   }
   await page.screenshot({ path: file });
   const size = await pngSize(file);
-  expect(size.width, name).toBe(viewport.width);
-  expect(size.height, name).toBe(viewport.height);
+  expect(size.width, name).toBe(Math.round(viewport.width * dpr));
+  expect(size.height, name).toBe(Math.round(viewport.height * dpr));
   await testInfo.attach(name.replace(/\.png$/, ""), {
     path: file,
     contentType: "image/png",
@@ -236,6 +237,7 @@ test.describe.serial("重新放出后的详情页", () => {
       for (const lang of LANGS) {
         const context = await browser.newContext({
           viewport: device.viewport,
+          deviceScaleFactor: device.dpr,
           storageState: requesterState,
         });
         try {
@@ -304,6 +306,7 @@ test.describe.serial("重新放出后的详情页", () => {
             `nosrd-2687-${device.key}-${lang}-reopened.png`,
             page,
             device.viewport,
+            device.dpr,
             // 截图聚焦精简说明卡；「查看聊天记录」不再要求同屏入镜：价格区
             // 多了支付手续费一行（#2994）后，页顶入口与说明卡在手机视口里
             // 放不进同一屏（聚焦哪个另一个都是 ratio 0）。入口的存在与指向
@@ -351,6 +354,7 @@ test.describe.serial("重新放出后的详情页", () => {
       for (const lang of LANGS) {
         const context = await browser.newContext({
           viewport: device.viewport,
+          deviceScaleFactor: device.dpr,
           storageState: requesterState,
         });
         try {
@@ -406,6 +410,7 @@ test.describe.serial("重新放出后的详情页", () => {
             `nosrd-2687-${device.key}-${lang}-regrabbed.png`,
             page,
             device.viewport,
+            device.dpr,
             { focus: workerCard },
           );
         } finally {
