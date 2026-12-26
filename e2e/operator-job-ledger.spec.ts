@@ -23,8 +23,10 @@ import type { Payout } from "../app/core/ports";
 import { advanceRefunds, marketplace, repo } from "./support/db";
 import {
   acceptAssignment,
+  approveVariationE2e,
   cancelE2eJob,
   grabAndCheckIn,
+  proposeVariation,
   publishE2eJob,
   submitEvidence,
 } from "./support/flow";
@@ -71,6 +73,7 @@ const WORKER_B = {
 let paidJobId: string;
 let awaitingJobId: string;
 let cancelledJobId: string;
+let variationJobId: string;
 let payoutSeq: number;
 
 /**
@@ -181,6 +184,25 @@ test.describe.serial("工单资金流水页（#2822）", () => {
     );
     await cancelE2eJob("requester-1", cancelled.id);
 
+    // Variation 单（#2995 验收标准 1 的 `Variation Payment Fee`）：Worker B
+    // 抢单签到后提出 NZ$30 的 Variation，Requester 批准（e2e 夹具
+    // withInstantPayment 让补付当场到账），账本多出 Variation / Variation
+    // Service Fee / Variation Payment Fee 三笔（3000 / 150 / 115）。不验收，
+    // 不进打款批次。
+    const variation = await publishE2eJob(
+      "requester-1",
+      "E2E ledger variation job",
+    );
+    const variationAssignment = await grabAndCheckIn(
+      WORKER_B.id,
+      variation.id,
+    );
+    await proposeVariation(WORKER_B.id, variationAssignment.id, {
+      amount: 3_000,
+      note: "Extra shelf to assemble.",
+    });
+    await approveVariationE2e("requester-1", variationAssignment.id);
+
     // 一批扫走当前全部应付（含残留）：worker-2822-bank 的 NZ$120.00 进批
     // 并登记已转账；worker-2822-nobank 没有银行账户，不进批。
     const payout = await marketplace().runPayout(FINANCE.id);
@@ -192,6 +214,7 @@ test.describe.serial("工单资金流水页（#2822）", () => {
     paidJobId = paid.id;
     awaitingJobId = awaiting.id;
     cancelledJobId = cancelled.id;
+    variationJobId = variation.id;
 
     financeContext = await browser.newContext({ viewport: DESKTOP });
     financePage = await financeContext.newPage();
@@ -294,6 +317,47 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       );
       expect(cancelledTotals.refunded).toBe(12_000 + 600 + 370);
       expect(cancelledTotals.paymentFee).toBe(370);
+
+      // Variation 单：首付的 Payment Fee（NZ$3.70）与 Variation Payment
+      // Fee（NZ$1.15）两行类型格都是「Payment fee」，不按 memo 原文显示；
+      // 合计区支付手续费 = 两者之和 NZ$4.85，收款合计包含两笔。
+      await page.goto(`/operator/jobs/${variationJobId}/ledger`);
+      const variationFeeRows = page
+        .getByRole("table")
+        .locator("tbody tr")
+        .filter({ hasText: "Requester → Payment fee" });
+      await expect(variationFeeRows).toHaveCount(2);
+      await expect(variationFeeRows.nth(0).locator("td").nth(1)).toHaveText(
+        "Payment fee",
+      );
+      await expect(variationFeeRows.nth(0).locator("td").nth(2)).toHaveText(
+        "NZ$3.70",
+      );
+      await expect(variationFeeRows.nth(1).locator("td").nth(1)).toHaveText(
+        "Payment fee",
+      );
+      await expect(variationFeeRows.nth(1).locator("td").nth(2)).toHaveText(
+        "NZ$1.15",
+      );
+      await expect(page.getByRole("table")).not.toContainText(
+        "Variation Payment Fee",
+      );
+      const variationTotals = await jobTotals(variationJobId);
+      expect(variationTotals).toMatchObject({
+        collected: 12_000 + 370 + 3_000 + 115,
+        paymentFee: 370 + 115,
+      });
+      const variationTotalsCard = page
+        .locator("main div.rounded-card")
+        .filter({
+          has: page.getByRole("heading", { name: "Totals", exact: true }),
+        });
+      await expect(variationTotalsCard).toContainText(
+        nzd(variationTotals.paymentFee),
+      );
+      await expect(variationTotalsCard).toContainText(
+        nzd(variationTotals.collected),
+      );
 
       // 测试进程推进一次退款派发（refund-flow 的约定），重新进来：三行
       // 都变成 Refunded（网关退款记录已落库；支付手续费那笔的派发候选
