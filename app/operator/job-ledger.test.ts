@@ -614,6 +614,44 @@ describe("jobLedgerRows：网关退款状态", () => {
     });
   });
 
+  it("Refund Payment Fee 的网关退款 failed：同样退款失败", () => {
+    const payFeeRefund = entry({
+      id: "pf-entry",
+      from: "PAYMENT_FEE",
+      to: "REQUESTER:r-1",
+      amount: 440,
+      memo: "Refund Payment Fee",
+    });
+    const { rows } = jobLedgerRows(
+      JOB,
+      [payFeeRefund],
+      {
+        refunds: [
+          {
+            ledgerEntryId: "pf-entry",
+            jobId: JOB,
+            paymentIntentId: "pi_1",
+            amount: 440,
+            reference: "re_pf",
+            gatewayStatus: "failed",
+          },
+        ],
+        shortfalls: [],
+        parts: [],
+      },
+      [],
+      new Set(),
+    );
+
+    expect(rows[0]!.refund).toEqual({
+      state: "failed",
+      refundedCents: 0,
+      processingCents: 0,
+      notAutoRefundedCents: 0,
+      failedCents: 440,
+    });
+  });
+
   it("拆分路径 parts 全部 failed / canceled：退款失败，金额全部进退款失败格", () => {
     const parts: GatewayRefundPartRecord[] = [
       {

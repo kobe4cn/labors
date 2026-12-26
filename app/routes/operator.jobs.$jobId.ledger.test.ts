@@ -27,9 +27,8 @@ vi.mock("../db/repository.server", async () => {
 });
 
 vi.mock("../core/marketplace.server", async () => {
-  const { createDisputes, InMemoryDisputeStore } = await import(
-    "../core/dispute"
-  );
+  const { createDisputes, InMemoryDisputeStore } =
+    await import("../core/dispute");
   const { FakeClock, InMemoryPhotoStore } = await import("../core/fakes");
   return {
     getServerDisputes: () => {
@@ -169,9 +168,7 @@ describe("/operator/jobs/:jobId/ledger loader：权限门禁", () => {
     const { route } = await loadRoute();
     const job = await seedJobWithEntries();
 
-    const caught = await catchThrown(() =>
-      route.loader(loaderArgs(job.id)),
-    );
+    const caught = await catchThrown(() => route.loader(loaderArgs(job.id)));
 
     expect(caught).toBeInstanceOf(Response);
     const response = caught as Response;
@@ -188,11 +185,7 @@ describe("/operator/jobs/:jobId/ledger loader：权限门禁", () => {
 
     const caught = await catchThrown(() =>
       route.loader(
-        loaderArgs(
-          job.id,
-          {},
-          `http://x/operator/jobs/${job.id}/ledger.data`,
-        ),
+        loaderArgs(job.id, {}, `http://x/operator/jobs/${job.id}/ledger.data`),
       ),
     );
 
@@ -205,7 +198,11 @@ describe("/operator/jobs/:jobId/ledger loader：权限门禁", () => {
   it("general Operator：403（财务门禁，ADR 0006）", async () => {
     const { route } = await loadRoute();
     const job = await seedJobWithEntries();
-    const cookie = await createOperator("operator-2", "+64210000005", "general");
+    const cookie = await createOperator(
+      "operator-2",
+      "+64210000005",
+      "general",
+    );
 
     const caught = await catchThrown(() =>
       route.loader(loaderArgs(job.id, { Cookie: cookie })),
@@ -229,7 +226,11 @@ describe("/operator/jobs/:jobId/ledger loader：权限门禁", () => {
   it("general Operator 用 .data 请求：同样 403", async () => {
     const { route } = await loadRoute();
     const job = await seedJobWithEntries();
-    const cookie = await createOperator("operator-2", "+64210000005", "general");
+    const cookie = await createOperator(
+      "operator-2",
+      "+64210000005",
+      "general",
+    );
 
     const caught = await catchThrown(() =>
       route.loader(
@@ -277,7 +278,11 @@ describe("/operator/jobs/:jobId/ledger loader：权限门禁", () => {
   it("finance Operator：放行，行与合计都下发", async () => {
     const { route } = await loadRoute();
     const job = await seedJobWithEntries();
-    const cookie = await createOperator("operator-1", "+64210000004", "finance");
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
 
     const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
 
@@ -308,7 +313,11 @@ describe("/operator/jobs/:jobId/ledger loader：权限门禁", () => {
   it("不存在的 Job id：404", async () => {
     const { route } = await loadRoute();
     await seedJobWithEntries();
-    const cookie = await createOperator("operator-1", "+64210000004", "finance");
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
 
     const caught = await catchThrown(() =>
       route.loader(loaderArgs("no-such-job", { Cookie: cookie })),
@@ -322,7 +331,11 @@ describe("/operator/jobs/:jobId/ledger loader：权限门禁", () => {
   it("finance 用 .data 请求：下发内容里没有账户原文（REQUESTER:/SECURED:/PAYABLE:）", async () => {
     const { route } = await loadRoute();
     const job = await seedJobWithEntries();
-    const cookie = await createOperator("operator-1", "+64210000004", "finance");
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
 
     const data = await route.loader(
       loaderArgs(
@@ -369,7 +382,11 @@ describe("/operator/jobs/:jobId/ledger loader：权限门禁", () => {
       jobId: job.id,
       memo: "Guarantee payout for warranty claim claim-5 by operator operator-88",
     });
-    const cookie = await createOperator("operator-1", "+64210000004", "finance");
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
 
     const data = await route.loader(
       loaderArgs(
@@ -425,7 +442,11 @@ describe("/operator/jobs/:jobId/ledger loader：退款失败（#2999）", () => 
       status: "failed",
       at: new Date("2027-01-04T02:00:00Z"),
     });
-    const cookie = await createOperator("operator-1", "+64210000004", "finance");
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
 
     const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
 
@@ -438,6 +459,63 @@ describe("/operator/jobs/:jobId/ledger loader：退款失败（#2999）", () => 
     });
     // 退款失败不计入已退 / 待派发两格，合计照旧按分录方向（#2822 口径）。
     expect(data.totals.refundedCents).toBe(5400);
+  });
+
+  it("原路径 failed 作废后重新派发成功：作废记录不显示，下发已退", async () => {
+    const { route } = await loadRoute();
+    const job = await seedJobWithEntries();
+    const repo = state.repo!;
+    const entryId = await refundEntryId(job.id);
+    const base = {
+      ledgerEntryId: entryId,
+      jobId: job.id,
+      paymentIntentId: "pi_1",
+      amount: 5400,
+    };
+    const event = {
+      paymentIntentId: "pi_1",
+      amount: 5400,
+      origin: "platform" as const,
+    };
+    await repo.recordGatewayRefund({ ...base, reference: "re_fail_v" });
+    await repo.recordGatewayRefundEvent({
+      ...event,
+      refundId: "re_fail_v",
+      status: "failed",
+      at: new Date("2027-01-04T02:00:00Z"),
+    });
+    const voidAt = new Date("2027-01-04T03:00:00Z");
+    expect(
+      await repo.voidGatewayRefund({
+        ledgerEntryId: entryId,
+        refundId: "re_fail_v",
+        operatorId: "operator-1",
+        reason: "重新派发",
+        at: voidAt,
+      }),
+    ).toBe(true);
+    await repo.recordGatewayRefund({ ...base, reference: "re_ok_v" });
+    await repo.recordGatewayRefundEvent({
+      ...event,
+      refundId: "re_ok_v",
+      status: "succeeded",
+      at: new Date("2027-01-04T04:00:00Z"),
+    });
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    expect(data.rows[3]!.refund).toEqual({
+      state: "refunded",
+      refundedCents: 5400,
+      processingCents: 0,
+      notAutoRefundedCents: 0,
+      failedCents: 0,
+    });
   });
 
   it("拆分路径一成一败：下发 failed，已退与 failedCents 分开", async () => {
@@ -477,7 +555,11 @@ describe("/operator/jobs/:jobId/ledger loader：退款失败（#2999）", () => 
       status: "failed",
       at: new Date("2027-01-04T03:01:00Z"),
     });
-    const cookie = await createOperator("operator-1", "+64210000004", "finance");
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
 
     const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
 
