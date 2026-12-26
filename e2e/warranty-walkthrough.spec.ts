@@ -889,6 +889,27 @@ test.describe.serial("质保走通检查", () => {
       page: operator,
       enter: () => openOperatorClaim(operator, job, claimId, "all"),
       verify: () => expectOperatorRepairEvidence(operator, job),
+      // 返回链接跟随来源（#2983）：从全部视图进来的，点「Back to warranty
+      // claims」回到 ?view=all，「All」带 aria-current，页头是全部视图的说明。
+      act: async () => {
+        await Promise.all([
+          operator.waitForURL(/\/operator\/warranty-claims\?view=all$/),
+          operator
+            .getByRole("link", { name: "Back to warranty claims" })
+            .click(),
+        ]);
+        await expect(
+          operator
+            .getByRole("navigation", { name: "Filter warranty claims" })
+            .getByRole("link", { name: "All", exact: true }),
+        ).toHaveAttribute("aria-current", "page");
+        await expect(
+          operator.getByText(
+            "All warranty claims, including redone and closed ones.",
+            { exact: true },
+          ),
+        ).toBeVisible();
+      },
     });
   });
 
