@@ -1,9 +1,10 @@
-// 费率（3b/6）场景 e2e（#2940，照父票 #2878 的 Scenario）：Requester 从
-// 导航「发布」进发布页，合计卡的 Service Fee 按所选 Category 的生效费率
-// 显示——跟随全局的预置 house-cleaning 是 5% + $0（NZ$120 单收 NZ$6.00、
-// 合计 NZ$126.00），单独设置 6% + $0.50 的测试 Category 收 NZ$7.70、合计
-// NZ$127.70；两步提交（确认 → Post at this price）发布成功跳付款页，库
-// 里付款记录的 fee 与合计卡一致，快照记当时的 serviceFeeRate 与
+// 费率（3b/6）场景 e2e（#2940，照父票 #2878 的 Scenario；合计卡自 #2993
+// 起单列支付手续费）：Requester 从导航「发布」进发布页，合计卡的 Service
+// Fee 按所选 Category 的生效费率显示——跟随全局的预置 house-cleaning 是
+// 5% + $0（NZ$120 单收 NZ$6.00、支付手续费 NZ$3.70、合计 NZ$129.70），
+// 单独设置 6% + $0.50 的测试 Category 收 NZ$7.70、支付手续费 NZ$3.75、
+// 合计 NZ$131.45；两步提交（确认 → Post at this price）发布成功跳付款页，
+// 库里付款记录的 fee 与合计卡一致，快照记当时的 serviceFeeRate 与
 // paymentFeeRate；最后两机型（iPhone 15 / Pixel 8）截图合计卡。
 //
 // 收款实例：e2e 的主服务收款开关关着（run.ts），UI 发布 intent=publish 会
@@ -67,9 +68,15 @@ const GLOBAL_TITLE = "E2E fee rates global job";
 const CUSTOM_TITLE = "E2E fee rates custom job";
 
 const GLOBAL_FEE_TEXT = "NZ$6.00";
-const GLOBAL_TOTAL_TEXT = "NZ$126.00";
+// 支付手续费（#2993）：基数 = 价格 + Service Fee，全局 270/30——12600 ×
+// 270‰ + 30 = 370。合计 = 价格 + Service Fee + 支付手续费 = 12970。
+const GLOBAL_PAYMENT_FEE_TEXT = "NZ$3.70";
+const GLOBAL_TOTAL_TEXT = "NZ$129.70";
 const CUSTOM_FEE_TEXT = "NZ$7.70";
-const CUSTOM_TOTAL_TEXT = "NZ$127.70";
+// 单独设置 Service Fee 的 Category：支付手续费仍按全局 270/30 算，基数
+// 12770 分 → round(344.79) + 30 = 375。合计 13145。
+const CUSTOM_PAYMENT_FEE_TEXT = "NZ$3.75";
+const CUSTOM_TOTAL_TEXT = "NZ$131.45";
 
 const REQUESTER_NAV = /^Requester main navigation$/;
 const POST_JOB_ITEM = /^Post a job$/;
@@ -85,11 +92,13 @@ const publishedJobIds: string[] = [];
  * Field label 也叫「Job price」，不能用 Job price 定位卡；价格 help 文案
  * 里虽提到 Service Fee，但那是整句文本，exact 匹配不受影响。行 = 标签的
  * 父级 flex 行（app/ui/price-breakdown.tsx 的 Row），金额断言在行上，
- * 写法同 main-flow 的 expectPriceRows。
+ * 写法同 main-flow 的 expectPriceRows。#2993 起合计卡是四行：Job price /
+ * Service Fee / Payment Fee / Total due。
  */
 async function expectTotalCard(
   page: Page,
   feeText: string,
+  paymentFeeText: string,
   totalText: string,
 ): Promise<void> {
   const card = page
@@ -100,6 +109,7 @@ async function expectTotalCard(
   for (const [label, amount] of [
     ["Job price", "NZ$120.00"],
     ["Service Fee", feeText],
+    ["Payment Fee", paymentFeeText],
     ["Total due", totalText],
   ] as const) {
     const label$ = card.getByText(label, { exact: true });
@@ -204,14 +214,14 @@ test("场景：跟随全局的预置 Category 发布 NZ$120，合计卡 Service 
 
   await fillPostJobForm(requesterPage, "house-cleaning", GLOBAL_TITLE);
   // 合计卡：跟随全局 → 生效全局费率 5% + $0。
-  await expectTotalCard(requesterPage, GLOBAL_FEE_TEXT, GLOBAL_TOTAL_TEXT);
+  await expectTotalCard(requesterPage, GLOBAL_FEE_TEXT, GLOBAL_PAYMENT_FEE_TEXT, GLOBAL_TOTAL_TEXT);
 
   // 第一步确认：review 步骤的合计卡同额。
   await requesterPage.getByRole("button", { name: "Confirm and pay" }).click();
   await expect(
     requesterPage.getByText("Review your job", { exact: true }),
   ).toHaveCount(1);
-  await expectTotalCard(requesterPage, GLOBAL_FEE_TEXT, GLOBAL_TOTAL_TEXT);
+  await expectTotalCard(requesterPage, GLOBAL_FEE_TEXT, GLOBAL_PAYMENT_FEE_TEXT, GLOBAL_TOTAL_TEXT);
 
   // 建意图金额断言的基线：桩的记录跨用例累积，发布后按增量断言。
   const intentAmountsBefore = (await stubPaymentIntentAmounts()).length;
@@ -227,8 +237,9 @@ test("场景：跟随全局的预置 Category 发布 NZ$120，合计卡 Service 
   publishedJobIds.push(jobId);
 
   // 库断言：付款记录 fee = 600 分 = 合计卡的 NZ$6.00，paymentFee =
-  // 12600 × 270‰ + 30 = 370（#2959，合计卡不显示它，随 #2881）；
-  // 快照记当时的生效费率（Service Fee 跟随全局 500/0，支付手续费 270/30）。
+  // 12600 × 270‰ + 30 = 370 = 合计卡的 NZ$3.70（#2959，合计卡自 #2993
+  // 起显示这一行）；快照记当时的生效费率（Service Fee 跟随全局 500/0，
+  // 支付手续费 270/30）。
   const job = await repo.getJob(jobId);
   expect(job?.status).toBe("pendingPayment");
   expect(job?.price).toBe(PRICE_CENTS);
@@ -275,13 +286,13 @@ test("场景：单独设置 6% + $0.50 的 Category 发布 NZ$120，合计卡 Se
 
   await fillPostJobForm(requesterPage, TEST_CATEGORY_ID, CUSTOM_TITLE);
   // 合计卡：单独设置 → Category 自己的 6% + $0.50（12000 × 6% = 720 + 50）。
-  await expectTotalCard(requesterPage, CUSTOM_FEE_TEXT, CUSTOM_TOTAL_TEXT);
+  await expectTotalCard(requesterPage, CUSTOM_FEE_TEXT, CUSTOM_PAYMENT_FEE_TEXT, CUSTOM_TOTAL_TEXT);
 
   await requesterPage.getByRole("button", { name: "Confirm and pay" }).click();
   await expect(
     requesterPage.getByText("Review your job", { exact: true }),
   ).toHaveCount(1);
-  await expectTotalCard(requesterPage, CUSTOM_FEE_TEXT, CUSTOM_TOTAL_TEXT);
+  await expectTotalCard(requesterPage, CUSTOM_FEE_TEXT, CUSTOM_PAYMENT_FEE_TEXT, CUSTOM_TOTAL_TEXT);
 
   await Promise.all([
     requesterPage.waitForURL(/\/requester\/jobs\/[^/]+\/pay$/),
@@ -302,7 +313,7 @@ test("场景：单独设置 6% + $0.50 的 Category 发布 NZ$120，合计卡 Se
   expect(payment?.price).toBe(PRICE_CENTS);
   expect(payment?.fee).toBe(770);
   // 支付手续费按全局 270/30 算（与 Service Fee 是否跟随全局无关）：
-  // 12770 × 270‰ + 30 = 375（#2959）。
+  // 12770 × 270‰ + 30 = 375 = 合计卡的 NZ$3.75（#2959、#2993）。
   expect(payment?.paymentFee).toBe(375);
 });
 
@@ -322,12 +333,12 @@ test("两机型截图发单页合计卡（2 张，#2940）", async ({ browser })
       const devicePage = await deviceContext.newPage();
       await devicePage.goto("/requester/jobs/new");
       // 合计卡只取决于 Category 与价格：选跟随全局的预置、填 120，
-      // 断言三行金额都在卡上再截（合计卡在图里）。
+      // 断言四行金额都在卡上再截（合计卡在图里）。
       await devicePage
         .locator('select[name="categoryId"]')
         .selectOption("house-cleaning");
       await devicePage.locator('input[name="price"]').fill(PRICE_INPUT);
-      await expectTotalCard(devicePage, GLOBAL_FEE_TEXT, GLOBAL_TOTAL_TEXT);
+      await expectTotalCard(devicePage, GLOBAL_FEE_TEXT, GLOBAL_PAYMENT_FEE_TEXT, GLOBAL_TOTAL_TEXT);
       const file = `test-results/fee-rates-2940-post-job-total-card-${device.key}.png`;
       await fullPageScreenshot(devicePage, file);
       // 出图尺寸按 DPR 换算：宽等于视口宽 × DPR，整页截图高不小于视口高 × DPR。

@@ -100,6 +100,8 @@ async function seedAwaitingPaymentJob(
   repo: InMemoryRepository,
   requesterId = "requester-1",
   fee: number = serviceFeeFor(12_000, DEFAULT_SERVICE_FEE_RATE),
+  // 支付手续费（#2993）：快照口径，loader 必须原样下发、不重算。
+  paymentFee: number = 0,
 ) {
   return repo.saveJobAwaitingPayment(
     {
@@ -117,7 +119,7 @@ async function seedAwaitingPaymentJob(
     },
     // 费率用预置 general-repair 的初始费率（5% + $0.30）：$120 → $6.30，
     // 与 serviceFeeFor(DEFAULT_SERVICE_FEE_RATE) 一致，断言快照没被改动。
-    { price: 12_000, fee },
+    { price: 12_000, fee, paymentFee },
   );
 }
 
@@ -260,15 +262,17 @@ beforeEach(() => {
 });
 
 describe("/requester/jobs/:jobId/pay loader：本人", () => {
-  it("返回付款记录的 price / fee 快照，不按当前费率重算", async () => {
+  it("返回付款记录的 price / fee / paymentFee 快照，不按当前费率重算", async () => {
     const { pay, commitLogin } = await loadPayRoute();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     // 付款记录的 fee 故意和默认费率算出的 630 不同（模拟发布后 Category
-    // 费率改过）：页面必须展示快照里的 999，而不是现算。
+    // 费率改过）：页面必须展示快照里的 999，而不是现算。支付手续费同口径
+    //（#2993）：快照里的 888 原样下发。
     const job = await seedAwaitingPaymentJob(
       workerRouteState.repo!,
       "requester-1",
       999,
+      888,
     );
     // intent id 必须是网关上真实存在的（#1012）：没配公钥时 loader 不调
     // 网关，这条用例不触网；配了公钥的用例见下一组。
@@ -285,12 +289,14 @@ describe("/requester/jobs/:jobId/pay loader：本人", () => {
       lang: string;
       jobPriceCents: number;
       serviceFeeCents: number;
+      paymentFeeCents: number;
       publishableKey?: string;
       clientSecret?: string;
     };
 
     expect(loaded.jobPriceCents).toBe(12_000);
     expect(loaded.serviceFeeCents).toBe(999);
+    expect(loaded.paymentFeeCents).toBe(888);
     expect(serviceFeeFor(12_000, DEFAULT_SERVICE_FEE_RATE)).not.toBe(999);
     // 没配公钥：不下发付款要素（页面显示「暂时无法付款」）。
     expect(loaded.publishableKey).toBeUndefined();
@@ -681,18 +687,22 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 补付分支（#2123）", 
       kind?: string;
       topUpAmountCents?: number;
       topUpFeeCents?: number;
+      topUpPaymentFeeCents?: number;
       clientSecret?: string;
       returnUrl?: string;
     };
 
-    // 分支标记 topUp，金额是这笔 Top-up 自己的 amount / fee（ADR 0004
-    // 分开列）：$120 → $150 差额 $30，Fee 按快照费率（5% + $0.30）差
-    // $1.50，不是新价的整单 Service Fee $7.80。
+    // 分支标记 topUp，金额是这笔 Top-up 自己的 amount / fee / paymentFee
+    //（ADR 0004 分开列；#2993 起支付手续费也下发）：$120 → $150 差额 $30，
+    // Fee 按快照费率（5% + $0.30）差 $1.50，不是新价的整单 Service Fee
+    // $7.80；支付手续费按基数（差额 + 对应 Service Fee）走全局 270/30。
     expect(loaded.kind).toBe("topUp");
     expect(topUp.amount).toBe(3_000);
     expect(topUp.fee).toBe(150);
+    expect(topUp.paymentFee).toBe(115);
     expect(loaded.topUpAmountCents).toBe(3_000);
     expect(loaded.topUpFeeCents).toBe(150);
+    expect(loaded.topUpPaymentFeeCents).toBe(115);
     // client secret 是这笔 Top-up 自己的 PI 的（不是首次付款那个 intent）。
     expect(topUp.paymentIntentId).toBeDefined();
     const intent = await workerRouteState.gateway!.getPaymentIntent(
@@ -1360,17 +1370,21 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 补付分支的 Job 状态
       kind?: string;
       topUpAmountCents?: number;
       topUpFeeCents?: number;
+      topUpPaymentFeeCents?: number;
       clientSecret?: string;
       returnUrl?: string;
     };
 
     // 分支标记 topUp，金额是这笔 Top-up 自己的 amount / fee（ADR 0004
-    // 分开列）：追加 $25，比例费率 5%（只收比例部分）→ Fee $1.25。
+    // 分开列）：追加 $25，比例费率 5%（只收比例部分）→ Fee $1.25；支付
+    // 手续费按基数（差额 + 对应 Service Fee）走全局 270/30（#2993）。
     expect(loaded.kind).toBe("topUp");
     expect(topUp.amount).toBe(2_500);
     expect(topUp.fee).toBe(125);
+    expect(topUp.paymentFee).toBe(101);
     expect(loaded.topUpAmountCents).toBe(2_500);
     expect(loaded.topUpFeeCents).toBe(125);
+    expect(loaded.topUpPaymentFeeCents).toBe(101);
     // client secret 是这笔 Top-up 自己的 PI 的。
     expect(topUp.paymentIntentId).toBeDefined();
     const intent = await workerRouteState.gateway!.getPaymentIntent(

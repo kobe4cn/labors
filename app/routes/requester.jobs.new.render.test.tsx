@@ -17,7 +17,8 @@ import {
 } from "../test/markup";
 
 // 与 requester.jobs.new.tsx loader 下发的结构一致（#305 起含 categories：
-// id / 界面语言名称 / Service Fee 费率；#395 起含 Price Guide——delivery
+// id / 界面语言名称 / Service Fee 费率；#2993 起含支付手续费费率——始终
+// 跟随全局；#395 起含 Price Guide——delivery
 // 配了 50–100，plumbing 故意不配，覆盖「没配就不显示」；#500 起含
 // credentialTypes：id / 界面语言名称，预置五个里的四个——gasfitter 故意
 // 不放，覆盖「停用不下发」；#736 起含 openPhaseConfig 与 now——预计公开
@@ -44,12 +45,14 @@ const LOADER_DATA = {
       id: "delivery",
       name: "Delivery / pickup",
       serviceFeeRate: { bps: 500, fixed: 30 },
+      paymentFeeRate: { bps: 270, fixed: 30 },
       priceGuide: { min: 5000, max: 10000 },
     },
     {
       id: "plumbing",
       name: "Plumbing",
       serviceFeeRate: { bps: 500, fixed: 30 },
+      paymentFeeRate: { bps: 270, fixed: 30 },
     },
   ],
   credentialTypes: [
@@ -274,24 +277,30 @@ describe("/requester/jobs/new 渲染：Category 选择器与合计卡（#305）"
     expect(select).toContain('<option value="plumbing">Plumbing</option>');
   });
 
-  it("经 400 回填预选 plumbing + 价格 150：合计卡 Service Fee NZ$7.80、合计 NZ$157.80", () => {
+  it("经 400 回填预选 plumbing + 价格 150：合计卡 Service Fee NZ$7.80、支付手续费 NZ$4.56、合计 NZ$162.36（#2993）", () => {
     const html = renderNewJob(true, "en", {
       errors: {},
       values: { categoryId: "plumbing", price: "150" },
     });
 
-    // 预置费率 5% + $0.30：15000 → 750 + 30 = 780（#8 的决定）。
+    // 预置费率 5% + $0.30：15000 → 750 + 30 = 780（#8 的决定）。支付
+    // 手续费按基数（价格 + Service Fee = 15780 分）走全局 270/30（#2993）：
+    // round(15780 × 270‰) = 426 + 30 = 456。
     expect(html).toContain("NZ$7.80");
-    expect(html).toContain("NZ$157.80");
+    expect(html).toContain("Payment Fee");
+    expect(html).toContain("NZ$4.56");
+    expect(html).toContain("NZ$162.36");
   });
 
-  it("没选 Category 时价格 150：Service Fee 与合计都回落 NZ$0.00 / 按原价", () => {
+  it("没选 Category 时价格 150：Service Fee 与合计都回落 NZ$0.00 / 按原价，没有支付手续费行", () => {
     const html = renderNewJob(true, "en", {
       errors: {},
       values: { price: "150" },
     });
 
     expect(html).toContain("NZ$0.00");
+    // 没选 Category：支付手续费没有费率可算，行不显示（合计 = 原价）。
+    expect(html).not.toContain("Payment Fee");
   });
 
   it("errors.categoryId = required：Category 字段下显示 category.error.required 文案", () => {
@@ -425,13 +434,16 @@ const review = {
 
 describe("/requester/jobs/new 渲染：确认步骤（#395）", () => {
 
-  it("汇总三项金额 + 偏低提示 + 二选一按钮；不再渲染表单", () => {
+  it("汇总四项金额 + 偏低提示 + 二选一按钮；不再渲染表单", () => {
     const html = renderNewJob(true, "en", { review });
 
-    // 汇总：Job 价格 30、Service Fee 5% + $0.30 = 1.80、合计 31.80。
+    // 汇总：Job 价格 30、Service Fee 5% + $0.30 = 1.80、支付手续费按基数
+    // 3180 分走全局 270/30 = round(85.86) + 30 = 116（#2993）、合计 32.96。
     expect(html).toContain("NZ$30.00");
     expect(html).toContain("NZ$1.80");
-    expect(html).toContain("NZ$31.80");
+    expect(html).toContain("Payment Fee");
+    expect(html).toContain("NZ$1.16");
+    expect(html).toContain("NZ$32.96");
     // 偏低提示（40%）与二选一按钮。
     expect(html).toContain("This price is 40% below the suggested minimum");
     expect(html).toContain("Post at this price");

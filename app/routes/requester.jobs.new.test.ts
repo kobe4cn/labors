@@ -3308,8 +3308,10 @@ describe("/requester/jobs/new loader", () => {
       id: "delivery",
       name: "Delivery / pickup",
       // 预置都跟随全局（#2884）：下发发单时刻生效的全局 Service Fee
-      // 500/0（#2940），不是预置自己的 500/30。
+      // 500/0（#2940），不是预置自己的 500/30。支付手续费始终跟随全局
+      //（#2993，GLOSSARY Payment Fee）：下发当时生效的全局 270/30。
       serviceFeeRate: { bps: 500, fixed: 0 },
+      paymentFeeRate: { bps: 270, fixed: 30 },
     });
 
     // 界面语言是 zh-CN 时名称按字典取中文（getLang：用户无偏好时读 lang cookie）。
