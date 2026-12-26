@@ -531,6 +531,25 @@ export function notifierContract(
         },
         expected: { kind: "jobNoShowAutoCancelled", jobId: "job-ns1" },
       },
+      // 发单方取消已被抢的单（#3026，R5-05）：带 jobId / assignmentId /
+      // callOutPaid，金额等多余字段不进通知（#27 的红线，金额与状态在
+      // Assignment 详情页看，#3027）。
+      {
+        kind: "jobCancelledByRequester",
+        event: {
+          kind: "jobCancelledByRequester",
+          jobId: "job-cr1",
+          assignmentId: "assignment-cr1",
+          callOutPaid: true,
+          phone: "0210000002",
+        },
+        expected: {
+          kind: "jobCancelledByRequester",
+          jobId: "job-cr1",
+          assignmentId: "assignment-cr1",
+          callOutPaid: true,
+        },
+      },
     ] as const;
 
     it.each(strippedCases)(
@@ -789,6 +808,42 @@ export function notifierContract(
         kind: "jobNoShowAutoCancelled",
         label: "jobId 是数字",
         event: { kind: "jobNoShowAutoCancelled", jobId: 42 },
+      },
+      // 发单方取消（#3026）：id 与布尔值缺一个或类型不对都被拒、
+      // 不落库（读回侧对应坏行跳过）。
+      {
+        kind: "jobCancelledByRequester",
+        label: "缺 jobId",
+        event: {
+          kind: "jobCancelledByRequester",
+          assignmentId: "assignment-cr2",
+          callOutPaid: false,
+        },
+      },
+      {
+        kind: "jobCancelledByRequester",
+        label: "jobId 是数字",
+        event: {
+          kind: "jobCancelledByRequester",
+          jobId: 42,
+          assignmentId: "assignment-cr2",
+          callOutPaid: false,
+        },
+      },
+      {
+        kind: "jobCancelledByRequester",
+        label: "缺 assignmentId",
+        event: { kind: "jobCancelledByRequester", jobId: "job-cr2", callOutPaid: false },
+      },
+      {
+        kind: "jobCancelledByRequester",
+        label: "callOutPaid 是字符串",
+        event: {
+          kind: "jobCancelledByRequester",
+          jobId: "job-cr2",
+          assignmentId: "assignment-cr2",
+          callOutPaid: "yes",
+        },
       },
       // 收入已转账（#2829 1/2）：缺批次行 id、id 不是字符串都被拒、
       // 不落库（读回侧对应坏行跳过）。

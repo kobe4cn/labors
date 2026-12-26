@@ -11779,6 +11779,81 @@ describePg("PostgresNotifier（#538）", () => {
     expect(rows[0].params).toEqual({ jobId: "job-ns1" });
   });
 
+  // #3026 的发单方取消 kind：读回侧与写入侧对称校验，params 缺字段或
+  // 类型不对的行按坏行跳过并记 badParams 日志，同批好行照常返回。
+  it("jobCancelledByRequester 的坏参数（缺 jobId、callOutPaid 是字符串）：跳过坏行并记 badParams 日志，好行照常返回（#3026）", async () => {
+    const notifier = new PostgresNotifier(pool);
+    await notifier.publish("u1", {
+      kind: "jobCancelledByRequester",
+      jobId: "job-cr-ok",
+      assignmentId: "assignment-cr-ok",
+      callOutPaid: false,
+    });
+    await pool.query(
+      `INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES
+        ('n-cr-miss', 'u1', 'jobCancelledByRequester', '{"assignmentId":"a","callOutPaid":false}'::jsonb, now()),
+        ('n-cr-str', 'u1', 'jobCancelledByRequester', '{"jobId":"job-cr-x","assignmentId":"a","callOutPaid":"yes"}'::jsonb, now())`,
+    );
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(
+        (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+      ).toEqual([
+        {
+          kind: "jobCancelledByRequester",
+          jobId: "job-cr-ok",
+          assignmentId: "assignment-cr-ok",
+          callOutPaid: false,
+        },
+      ]);
+      expect(error).toHaveBeenCalledTimes(2);
+      expect(error.mock.calls.map((call) => call[0]).sort()).toEqual(
+        [
+          "notification row n-cr-miss: badParams",
+          "notification row n-cr-str: badParams",
+        ].sort(),
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("jobCancelledByRequester 写进 PG 读回往返，落库的 params 只有 id 和布尔值（#3026）", async () => {
+    const notifier = new PostgresNotifier(pool, () => NOTIFY_NOW);
+    await notifier.publish("u1", {
+      kind: "jobCancelledByRequester",
+      jobId: "job-cr1",
+      assignmentId: "assignment-cr1",
+      callOutPaid: true,
+    });
+
+    expect(
+      (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+    ).toEqual([
+      {
+        kind: "jobCancelledByRequester",
+        jobId: "job-cr1",
+        assignmentId: "assignment-cr1",
+        callOutPaid: true,
+      },
+    ]);
+    // 点击通知走 findFor：读不回就没有跳转目标，通知页会把点击当 404。
+    const first = (await notifier.listFor("u1", { limit: 50 }))[0];
+    expect(await notifier.findFor("u1", first.id)).toEqual(first);
+    // 落库的 params 只有 id 和布尔值：金额不进库（#27 红线，金额与状态
+    // 在 Assignment 详情页看，#3027）。
+    const { rows } = await pool.query(
+      `SELECT params FROM notifications WHERE user_id = 'u1' AND kind = 'jobCancelledByRequester'`,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0].params).toEqual({
+      jobId: "job-cr1",
+      assignmentId: "assignment-cr1",
+      callOutPaid: true,
+    });
+  });
+
   it("payoutTransferred 的坏参数（缺 payoutLineId、payoutLineId 是数字）：跳过坏行并记 badParams 日志，好行照常返回（#2900）", async () => {
     const notifier = new PostgresNotifier(pool);
     await notifier.publish("u1", {

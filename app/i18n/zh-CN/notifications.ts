@@ -33,6 +33,12 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   // 由 #2828 的下一片接上，本票只做文案与跳转。Worker 照译名表写「工人」。
   "notifications.event.jobNoShowAutoCancelled":
     "工人未到场，工单「{title}」已自动取消，款项将全额原路退回。",
+  // 发单方取消已被抢的单（#3026，R5-05）：发给本单工人。金额不进通知
+  //（#27 红线）；有 Call-out Fee 时另说一句已计入收入，具体金额在
+  // Assignment 详情页看（#3027，「已计入收入」与那页同口径）。
+  "notifications.event.jobCancelledByRequester": "工单「{title}」已被发单方取消。",
+  "notifications.event.jobCancelledByRequesterWithCallOut":
+    "工单「{title}」已被发单方取消，Call-out Fee 已计入收入。",
   // 离线扣卡需要验证（#1449，#1339 的决定）：单没发出去，管理员到付款
   // 方式页（页面标题「付款方式」）重新绑定后由 Member 重新发布。
   "notifications.event.paymentVerificationRequired":

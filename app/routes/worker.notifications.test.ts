@@ -2012,3 +2012,98 @@ describe("/worker/notifications action：翻页中点通知回本页保留 befor
     expect(result.headers.get("Location")).toBe("/worker/notifications");
   });
 });
+
+describe("发单方取消已被抢的单的通知（#3026，R5-05）：Worker 一侧的双语文案与跳转", () => {
+  /**
+   * 共用 loader 直测（写法照上面 #2752 describe 的 textsOf）：给 Worker
+   * 发一条 jobCancelledByRequester，按登录语言取整句文案。文案插 Job
+   * 标题（#1052 的 getJobTitles 复用）；金额不进事件也不进文案（#27 的
+   * 红线），callOutPaid 只决定有没有「已计入收入」那一句。
+   */
+  async function textsOf(
+    callOutPaid: boolean,
+    lang: "en" | "zh-CN",
+  ): Promise<{ texts: string[]; jobId: string }> {
+    const { loader, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const userId = lang === "zh-CN" ? "worker-zh-3026" : "worker-1";
+    if (lang === "zh-CN") {
+      await workerRouteState.repo!.createUser({
+        id: "worker-zh-3026",
+        phone: "+64219990326",
+        role: "worker",
+        lang: "zh-CN",
+      });
+    }
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await publish(notifier, userId, {
+      kind: "jobCancelledByRequester",
+      jobId: job.id,
+      assignmentId: "asg-cancelled-3026",
+      callOutPaid,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), userId);
+
+    const data = (await loader(
+      loaderArgs({ Cookie: cookie }),
+    )) as unknown as { rows: Array<{ text: string }> };
+
+    return { texts: data.rows.map((row) => row.text), jobId: job.id };
+  }
+
+  it("en·签到后取消（callOutPaid=true）：取消句 + Call-out 已计入收入句，插标题不出现 jobId（#3026）", async () => {
+    const { texts, jobId } = await textsOf(true, "en");
+    expect(texts).toEqual([
+      'Job "Garden tidy-up" has been cancelled by the requester. Your Call-out Fee has been credited to your earnings.',
+    ]);
+    expect(texts.join("\n")).not.toContain(jobId);
+    // 金额不进文案（#27 红线）
+    expect(texts.join("\n")).not.toContain("NZ$");
+  });
+
+  it("en·Grab 后未签到取消（callOutPaid=false）：只有取消句，没有 Call-out 那一句（#3026）", async () => {
+    const { texts } = await textsOf(false, "en");
+    // 先钉住整句存在，否定断言才不会空过（#1101）
+    expect(texts).toEqual([
+      'Job "Garden tidy-up" has been cancelled by the requester.',
+    ]);
+    expect(texts[0]).not.toContain("Call-out Fee");
+    expect(texts[0]).not.toContain("credited to your earnings");
+  });
+
+  it("zh-CN·签到后取消：取消句 + Call-out Fee 已计入收入，标题用「」括住（#3026）", async () => {
+    const { texts, jobId } = await textsOf(true, "zh-CN");
+    expect(texts).toEqual([
+      "工单「Garden tidy-up」已被发单方取消，Call-out Fee 已计入收入。",
+    ]);
+    expect(texts.join("\n")).not.toContain(jobId);
+  });
+
+  it("zh-CN·Grab 后未签到取消：只有取消句（#3026）", async () => {
+    const { texts } = await textsOf(false, "zh-CN");
+    expect(texts).toEqual(["工单「Garden tidy-up」已被发单方取消。"]);
+    expect(texts[0]).not.toContain("Call-out Fee");
+    expect(texts[0]).not.toContain("已计入收入");
+  });
+
+  it("action：标记已读，302 到 /worker/assignments/:assignmentId（#3026）", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "worker-1", {
+      kind: "jobCancelledByRequester",
+      jobId: "job-a",
+      assignmentId: "asg-cancelled-3026",
+      callOutPaid: true,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+
+    expect(result).toBeInstanceOf(Response);
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe(
+      "/worker/assignments/asg-cancelled-3026",
+    );
+    expect(await notifier.unreadCount("worker-1")).toBe(0);
+  });
+});

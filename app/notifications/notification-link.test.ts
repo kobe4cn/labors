@@ -46,6 +46,16 @@ describe("notificationHref：Requester 的跳转表", () => {
     expect(notificationHref("requester", event)).toBe("/requester/jobs/j-62");
   });
 
+  it("jobCancelledByRequester：Requester → null（取消通知只发给本单 Worker，#3026）", () => {
+    const event: NotificationEvent = {
+      kind: "jobCancelledByRequester",
+      jobId: "j-70",
+      assignmentId: "a-70",
+      callOutPaid: true,
+    };
+    expect(notificationHref("requester", event)).toBeNull();
+  });
+
   it("paymentVerificationRequired → 该 Organization 的付款方式页（#1449）", () => {
     const event: NotificationEvent = {
       kind: "paymentVerificationRequired",
@@ -385,6 +395,16 @@ describe("notificationHref：Worker 的跳转表", () => {
     expect(notificationHref("worker", event)).toBe("/worker/assignments/a-10");
   });
 
+  it("jobCancelledByRequester → /worker/assignments/:assignmentId（#3026）", () => {
+    const event: NotificationEvent = {
+      kind: "jobCancelledByRequester",
+      jobId: "j-70",
+      assignmentId: "a-70",
+      callOutPaid: true,
+    };
+    expect(notificationHref("worker", event)).toBe("/worker/assignments/a-70");
+  });
+
   it("evidenceSubmitted：Worker → null", () => {
     const event: NotificationEvent = {
       kind: "evidenceSubmitted",
@@ -656,6 +676,25 @@ describe("notificationTextKey：每种 kind 一个文案键", () => {
     expect(
       notificationTextKey({ kind: "jobNoShowAutoCancelled", jobId: "j" }),
     ).toBe("notifications.event.jobNoShowAutoCancelled");
+  });
+
+  it("jobCancelledByRequester 按 callOutPaid 分两条文案（#3026）", () => {
+    expect(
+      notificationTextKey({
+        kind: "jobCancelledByRequester",
+        jobId: "j",
+        assignmentId: "a",
+        callOutPaid: true,
+      }),
+    ).toBe("notifications.event.jobCancelledByRequesterWithCallOut");
+    expect(
+      notificationTextKey({
+        kind: "jobCancelledByRequester",
+        jobId: "j",
+        assignmentId: "a",
+        callOutPaid: false,
+      }),
+    ).toBe("notifications.event.jobCancelledByRequester");
   });
 
   it("paymentVerificationRequired（#1449）", () => {

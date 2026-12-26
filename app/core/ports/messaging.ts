@@ -30,6 +30,16 @@ export type NotificationEvent =
   // 事件的 No-show 自动取消规则由 #2828 的下一片接上，本票只做存储、
   // 文案与跳转。
   | { kind: "jobNoShowAutoCancelled"; jobId: string }
+  // 发单方取消已被抢的单（#3026，R5-05）：发给本单 Worker，callOutPaid
+  // 只说有没有 Call-out Fee 入账（Time Window 内带定位签到后取消为
+  // true），金额不进事件（#27 的红线，金额与状态在 Assignment 详情页看，
+  // #3027）。No-show 后的取消走 cancelNoShowJob，不发本事件。
+  | {
+      kind: "jobCancelledByRequester";
+      jobId: string;
+      assignmentId: string;
+      callOutPaid: boolean;
+    }
   | {
       kind: "evidenceRejected";
       jobId: string;
@@ -258,6 +268,19 @@ export function pickNotificationEvent(
       return {
         kind: event.kind,
         jobId: requireString(event.kind, "jobId", event.jobId),
+      };
+    case "jobCancelledByRequester":
+      // 发单方取消（#3026）：id 与布尔值走写入侧校验，金额等多余字段
+      // 丢弃、不落库（#27 的红线）。
+      return {
+        kind: event.kind,
+        jobId: requireString(event.kind, "jobId", event.jobId),
+        assignmentId: requireString(
+          event.kind,
+          "assignmentId",
+          event.assignmentId,
+        ),
+        callOutPaid: requireBoolean(event.kind, "callOutPaid", event.callOutPaid),
       };
     case "evidenceRejected":
       return {

@@ -109,6 +109,22 @@ function eventFromRow(row: NotificationRow): RowParse {
         ? { ok: true, event: { kind: row.kind, jobId } }
         : { ok: false, reason: "badParams" };
     }
+    case "jobCancelledByRequester": {
+      // 发单方取消（#3026）：读回校验与写入侧（pickNotificationEvent 的
+      // requireString / requireBoolean）对称，params 缺字段或类型不对
+      // 按坏行跳过，不编造半截事件。
+      const { jobId, assignmentId, callOutPaid } = row.params;
+      const valid =
+        typeof jobId === "string" &&
+        typeof assignmentId === "string" &&
+        typeof callOutPaid === "boolean";
+      return valid
+        ? {
+            ok: true,
+            event: { kind: row.kind, jobId, assignmentId, callOutPaid },
+          }
+        : { ok: false, reason: "badParams" };
+    }
     case "evidenceRejected": {
       const { jobId, assignmentId, disputed } = row.params;
       const valid =

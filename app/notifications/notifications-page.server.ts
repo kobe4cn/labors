@@ -74,6 +74,8 @@ function jobIdForTitle(event: NotificationEvent): string | undefined {
     case "jobRefunded":
     // No-show 自动取消（#2897）的文案插 Job 标题。
     case "jobNoShowAutoCancelled":
+    // 发单方取消已被抢的单（#3026，R5-05）的文案插 Job 标题。
+    case "jobCancelledByRequester":
     case "evidenceRejected":
     case "paymentVerificationRequired":
     case "variationProposed":
@@ -150,6 +152,9 @@ function textFor(
     // No-show 自动取消（#2897）：文案只插 Job 标题，取消原因与退款
     // 状态在 Job 详情页看。
     case "jobNoShowAutoCancelled":
+    // 发单方取消已被抢的单（#3026，R5-05）：callOutPaid 已在文案键的
+    // 选择里用掉，文案只插 Job 标题，金额在 Assignment 详情页看。
+    case "jobCancelledByRequester":
     case "evidenceRejected":
     case "paymentVerificationRequired":
     case "variationProposed":
