@@ -39,7 +39,7 @@ import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { parseStrictText } from "../form-text";
 import { rejectCrossSitePost } from "../http.server";
-import { t } from "../i18n";
+import { t, type MessageKey } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { fillTemplate } from "../i18n/template";
@@ -648,14 +648,18 @@ export function RegistrationFormSummary({
   );
 }
 
-/** 分录摘要的本地化标签：SECURED: 出资是工单价格、FEE 出资是平台服务费
- * （判定在 Repository 的 refundEntrySource，#2196）。表格、表单摘要与
- * 确认框都用这一个来源，不显示账本 memo 原文。 */
+/** 分录摘要的本地化标签：SECURED: 出资是工单价格、FEE 出资是平台服务费、
+ * PAYMENT_FEE 出资是支付手续费（判定在 Repository 的 refundEntrySource，
+ * #2196；#2966 认 PAYMENT_FEE，#2967 补标签）。表格、表单摘要与确认框都
+ * 用这一个来源，不显示账本 memo 原文。 */
+const SOURCE_LABEL_KEYS: Record<RefundEntrySource, MessageKey> = {
+  jobPrice: "common.term.jobPrice",
+  serviceFee: "common.term.serviceFee",
+  paymentFee: "common.term.paymentFee",
+};
+
 function sourceLabel(source: RefundEntrySource, lang: "en" | "zh-CN"): string {
-  return t(
-    lang,
-    source === "serviceFee" ? "common.term.serviceFee" : "common.term.jobPrice",
-  );
+  return t(lang, SOURCE_LABEL_KEYS[source]);
 }
 
 /**

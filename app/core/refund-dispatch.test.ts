@@ -6867,6 +6867,9 @@ describe("refundDispatchRule 的 jobRefunded 通知（#2886）", () => {
   it("不注入 notifier：派发照常工作，只是不发通知（seed-demo 等调用方不传）", async () => {
     const clock = new FakeClock(NOW);
     const repo = new InMemoryRepository();
+    // 默认夹具支付手续费为 0：本用例只关注 notifier 不注入，不关心
+    // PAYMENT_FEE 那笔（#2967）。
+    await useZeroPaymentFee(repo);
     const payments = new FakePaymentGateway();
     const marketplace = withInstantPayment(createMarketplace({
       clock,

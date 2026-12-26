@@ -155,10 +155,11 @@ test("退款登记入口场景：财务 Operator 从详情页入口登记站外�
   await entryLink.click();
   await expect(page).toHaveURL(new RegExp(`/operator/jobs/${job.id}/refunds$`));
 
-  // Scenario 3：待登记列表里两条分录（工单价格、平台服务费），选工单
-  // 价格那条（来源标签按来源本地化显示，#2196）。
+  // Scenario 3：待登记列表里三条分录（工单价格、平台服务费、#2967 起的
+  // 支付手续费），选工单价格那条（来源标签按来源本地化显示，#2196）。
   const priceRow = await entryRow(page, "Job price");
   await entryRow(page, "Service Fee");
+  await entryRow(page, "Payment Fee");
   await priceRow.getByRole("button", { name: "Register refund" }).click();
 
   // Scenario 4：填退款号和原因，提交（首提交只弹确认框）。

@@ -70,17 +70,24 @@ describe("netForJob（该 Job 在账本里的净额，#390 抽出供改价复用
         ...publishEntries(job, 530),
         entryOf("e-out-secured", `SECURED:${job.id}`, "REQUESTER:requester-1", 2_000, job.id),
         entryOf("e-out-fee", "FEE", "REQUESTER:requester-1", 30, job.id),
+        // 支付手续费（PAYMENT_FEE）：进 375 出 5，净额 370
+        entryOf("e-pfee", "REQUESTER:requester-1", "PAYMENT_FEE", 375, job.id),
+        entryOf("e-out-pfee", "PAYMENT_FEE", "REQUESTER:requester-1", 5, job.id),
         // 别的 Job / 无 jobId 的账目不算
         entryOf("o-fee", "REQUESTER:requester-1", "FEE", 88_888, other.id),
         entryOf("n-fee", "PLATFORM", "FEE", 7_777),
       ),
     );
 
-    expect(net).toEqual({ securedNet: 8_000, feeNet: 500 });
+    expect(net).toEqual({ securedNet: 8_000, feeNet: 500, paymentFeeNet: 370 });
   });
 
-  it("没有任何分录时两个净额都是 0", () => {
-    expect(netForJob("job-1", [])).toEqual({ securedNet: 0, feeNet: 0 });
+  it("没有任何分录时三个净额都是 0", () => {
+    expect(netForJob("job-1", [])).toEqual({
+      securedNet: 0,
+      feeNet: 0,
+      paymentFeeNet: 0,
+    });
   });
 });
 
@@ -175,6 +182,41 @@ describe("refundEntriesForJob（Grab 前整单退款，#389）", () => {
       [`SECURED:${job.id}`, 7_000],
       ["FEE", 400],
     ]);
+  });
+
+  it("有 PAYMENT_FEE 净额时多一笔 Refund Payment Fee 退给 Requester（ADR 0033 §6：退 Service Fee 一并退支付手续费）", () => {
+    const job = jobFixture();
+    const entries = refundEntriesForJob(
+      job,
+      job.requesterId,
+      ledgerOf(
+        ...publishEntries(job, 530),
+        entryOf("e-pfee", `REQUESTER:${job.requesterId}`, "PAYMENT_FEE", 370, job.id),
+      ),
+      REFUND_AT,
+    );
+
+    expect(entries.map((e) => [e.from, e.to, e.amount, e.memo])).toEqual([
+      [`SECURED:${job.id}`, "REQUESTER:requester-1", 10_000, "Refund Secured Amount"],
+      ["FEE", "REQUESTER:requester-1", 530, "Refund Service Fee"],
+      ["PAYMENT_FEE", "REQUESTER:requester-1", 370, "Refund Payment Fee"],
+    ]);
+  });
+
+  it("PAYMENT_FEE 净额为 0 不生成这笔：没收过支付手续费或已全额退过（进 370 出 370）就只有前两笔", () => {
+    const job = jobFixture();
+    const entries = refundEntriesForJob(
+      job,
+      job.requesterId,
+      ledgerOf(
+        ...publishEntries(job, 530),
+        entryOf("e-pfee", `REQUESTER:${job.requesterId}`, "PAYMENT_FEE", 370, job.id),
+        entryOf("e-out-pfee", "PAYMENT_FEE", `REQUESTER:${job.requesterId}`, 370, job.id),
+      ),
+      REFUND_AT,
+    );
+
+    expect(entries.map((e) => e.from)).toEqual([`SECURED:${job.id}`, "FEE"]);
   });
 
   it("两个账户净额都是 0：不生成任何分录（已全额退过的 Job）", () => {

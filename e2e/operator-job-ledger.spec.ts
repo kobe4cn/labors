@@ -251,13 +251,15 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       await expect(awaitingRow).toHaveCount(1);
       await expect(awaitingRow).toContainText("Awaiting payout");
 
-      // 取消单：两条退款分录都还没派发 → Awaiting dispatch。
+      // 取消单：三条退款分录都还没派发 → 前两行 Awaiting dispatch；第三
+      // 行是支付手续费那笔（#2967），它的网关状态在资金流水里的展示归
+      // #2881，状态列暂为空。
       await page.goto(`/operator/jobs/${cancelledJobId}/ledger`);
       const refundRows = page
         .getByRole("table")
         .locator("tbody tr")
         .filter({ hasText: "Refund" });
-      await expect(refundRows).toHaveCount(2);
+      await expect(refundRows).toHaveCount(3);
       await expect(refundRows.nth(0)).toContainText("Awaiting dispatch");
       await expect(refundRows.nth(1)).toContainText("Awaiting dispatch");
       // 退款合计 = 两条退款分录之和（价格 + 平台服务费）。
@@ -272,15 +274,16 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       );
       expect(cancelledTotals.refunded).toBe(12_000 + 600);
 
-      // 测试进程推进一次退款派发（refund-flow 的约定），重新进来：
-      // 同两行变成 Refunded（网关退款记录已落库）。
+      // 测试进程推进一次退款派发（refund-flow 的约定），重新进来：同前
+      // 两行变成 Refunded（网关退款记录已落库）；支付手续费行（#2967）
+      // 的状态列仍为空（#2881 接手）。
       await advanceRefunds();
       await page.goto(`/operator/jobs/${cancelledJobId}/ledger`);
       const refundedRows = page
         .getByRole("table")
         .locator("tbody tr")
         .filter({ hasText: "Refund" });
-      await expect(refundedRows).toHaveCount(2);
+      await expect(refundedRows).toHaveCount(3);
       await expect(refundedRows.nth(0)).toContainText("Refunded");
       await expect(refundedRows.nth(1)).toContainText("Refunded");
 

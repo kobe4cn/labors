@@ -37,6 +37,7 @@ export default {
   "common.term.accept": "Accept",
   "common.term.jobPrice": "Job price",
   "common.term.serviceFee": "Service Fee",
+  "common.term.paymentFee": "Payment Fee",
   "common.term.payout": "Payout",
   "common.term.timeWindow": "Time Window",
   // Job statuses

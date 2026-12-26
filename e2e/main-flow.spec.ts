@@ -3934,7 +3934,7 @@ test.describe.serial("主链路", () => {
   // 退款差额按终态显示（#2335 Browser check）：差额记录是终止状态，不会
   // 自动补退，Requester 详情页单独成「Refund shortfall」卡，写已退与差额
   // 两个金额，不再算进「Refund processing」。夹具发一张单、Grab 前取消
-  //（账本两条退款分录），直写网关结果：平台服务费全额退出（gateway_refunds），
+  //（账本三条退款分录，#2967 起含支付手续费那笔），直写网关结果：平台服务费全额退出（gateway_refunds），
   // 工单价格只退 NZ$80.00、差额 NZ$40.00（gateway_refunds +
   // gateway_refund_shortfalls，同派发封顶的写法）。先 zh-CN 再 English，
   // 结束时切回 English 不影响后面的用例。
@@ -4046,8 +4046,10 @@ test.describe.serial("主链路", () => {
     const records = (await repo.listGatewayRefunds()).filter(
       (record) => record.jobId === job.id,
     );
-    if (intentId === undefined || records.length !== 2) {
-      throw new Error("推进后这张单没有两笔网关退款记录");
+    if (intentId === undefined || records.length !== 3) {
+      // 三笔：工单价格、平台服务费、支付手续费（#2967，派发候选自 #2966
+      // 起 认 PAYMENT_FEE 出资的分录）。
+      throw new Error("推进后这张单没有三笔网关退款记录");
     }
     const startedAt = Math.floor(Date.now() / 1000);
     const postStatus = async (status: string, created: number) => {
@@ -4276,8 +4278,8 @@ test.describe.serial("主链路", () => {
       throw new Error("publishE2eJob 之后没有这张单的 PaymentIntent");
     }
     // 可退余额按 PaymentIntent 实收（#2958）：#2959 起发布实收三项合计，
-    // 封顶与派发随之按 price + fee + paymentFee（账本退款分录仍只有
-    // price + fee，支付手续费的退还随 #2880）。
+    // 封顶与派发随之按 price + fee + paymentFee（#2967 起账本退款分录
+    // 含支付手续费那笔）。
     const paidTotal = payment.price + payment.fee + payment.paymentFee;
 
     // 网关外退款 NZ$50：200，记成 external / succeeded。
@@ -5383,7 +5385,8 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
     await expect(cancelButton).toHaveCount(0);
 
-    // 账本：SECURED 与 FEE 各退一笔给 Requester，金额等于托管与服务费。
+    // 账本：SECURED、FEE 与 PAYMENT_FEE 各退一笔给 Requester，金额等于
+    // 托管、服务费与支付手续费。
     expect((await repo.getJob(job.id))?.status).toBe("cancelled");
     const refunds = (await repo.listLedgerEntries())
       .filter((entry) => entry.jobId === job.id && entry.to === "REQUESTER:requester-1")
@@ -5391,6 +5394,8 @@ test.describe.serial("主链路", () => {
     expect(refunds).toEqual([
       { from: `SECURED:${job.id}`, amount: 12000, memo: "Refund Secured Amount" },
       { from: "FEE", amount: 600, memo: "Refund Service Fee" },
+      // 退 Service Fee 时一并退支付手续费（#2967，ADR 0033 §6）：370。
+      { from: "PAYMENT_FEE", amount: 370, memo: "Refund Payment Fee" },
     ]);
   });
 
@@ -17100,7 +17105,9 @@ test.describe.serial("主链路", () => {
     // 「失败的退款」区块（#2371），其空状态也渲染成一行 tbody tr。
     const registrationCard = registrationHeading.locator("..");
     const rows = registrationCard.locator("tbody tr");
-    await expect(rows).toHaveCount(2);
+    // 三条分录：工单价格、平台服务费、支付手续费（#2967 起退 Service Fee
+    // 时一并退支付手续费，待登记候选自 #2966 起认 PAYMENT_FEE 出资）。
+    await expect(rows).toHaveCount(3);
     // #2196：摘要列按分录来源显示本地化标签，不出现 memo 原文。
     await expect(
       page.getByRole("columnheader", { name: "Source", exact: true }),
@@ -17111,6 +17118,9 @@ test.describe.serial("主链路", () => {
     const feeRow = rows.filter({
       has: page.getByRole("cell", { name: "Service Fee", exact: true }),
     });
+    const paymentFeeRow = rows.filter({
+      has: page.getByRole("cell", { name: "Payment Fee", exact: true }),
+    });
     await expect(
       rows.filter({ hasText: /Refund (Secured Amount|Service Fee)/ }),
     ).toHaveCount(0);
@@ -17118,6 +17128,9 @@ test.describe.serial("主链路", () => {
     await expect(securedRow).toContainText("NZ$120.00");
     await expect(feeRow).toHaveCount(1);
     await expect(feeRow).toContainText("NZ$6.00");
+    // 支付手续费 = (12000 + 600) × 2.7% = 340.2 → 340 + 30 = 370。
+    await expect(paymentFeeRow).toHaveCount(1);
+    await expect(paymentFeeRow).toContainText("NZ$3.70");
 
     // 选工单价格那条分录，表单卡片出现。
     await securedRow.getByRole("button").click();
@@ -17146,10 +17159,10 @@ test.describe.serial("主链路", () => {
     await expect(dialog).toContainText("re_e2e2094");
     await expect(dialog).toContainText("Refunded manually in Stripe dashboard");
 
-    // 取消：框关，两条分录都还在。
+    // 取消：框关，三条分录都还在。
     await dialog.getByRole("button", { name: "Cancel" }).click();
     await expect(dialog).toBeHidden();
-    await expect(rows).toHaveCount(2);
+    await expect(rows).toHaveCount(3);
     await expect(securedRow).toHaveCount(1);
   });
 

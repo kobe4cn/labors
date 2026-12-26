@@ -39,6 +39,7 @@ const zhCN: Record<keyof typeof enCommon, string> = {
   "common.term.accept": "确认验收",
   "common.term.jobPrice": "工单价格",
   "common.term.serviceFee": "平台服务费",
+  "common.term.paymentFee": "支付手续费",
   "common.term.payout": "打款",
   "common.term.timeWindow": "时间窗口",
   // 工单状态

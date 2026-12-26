@@ -225,6 +225,8 @@ test("No-show 场景：回拨 Time Window 推进判定 → 双方通知点进详
         memo: "Refund Secured Amount",
       },
       { from: "FEE", amount: 600, memo: "Refund Service Fee" },
+      // 退 Service Fee 时一并退支付手续费（#2967，ADR 0033 §6）：370。
+      { from: "PAYMENT_FEE", amount: 370, memo: "Refund Payment Fee" },
     ]);
   } finally {
     await workerContext.close();
