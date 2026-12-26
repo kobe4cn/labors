@@ -276,6 +276,18 @@ test.describe.serial("被发单方取消显示场景（#3027）", () => {
             device.dpr,
             badge,
           );
+          // 只 Grab 未签到被取消：只换徽章、没有 Call-out 行，同机型各一张。
+          await page.goto(`/worker/assignments/${grabOnlyAssignmentId}`);
+          await expect(statusBadge(page)).toHaveText(CANCELLED_BADGE.en);
+          await expect(page.getByText("credited to your earnings")).toHaveCount(0);
+          await takeShot(
+            testInfo,
+            `cancelled-by-requester-3027-no-callout-${device.key}.png`,
+            page,
+            device.viewport,
+            device.dpr,
+            statusBadge(page),
+          );
         },
       );
     }
