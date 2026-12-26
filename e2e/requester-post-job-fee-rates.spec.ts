@@ -33,6 +33,7 @@ import { switchLang } from "./support/lang";
 import { loginSoon } from "./support/login";
 import { clickNav, forbidDirectNavigation } from "./support/navigation";
 import { fullPageScreenshot } from "./support/screenshot";
+import { stubPaymentIntentAmounts } from "./support/external-api-stub";
 
 const PAYMENT_BASE_URL = process.env.E2E_PAYMENT_BASE_URL;
 if (PAYMENT_BASE_URL === undefined) {
@@ -186,7 +187,7 @@ test.afterAll(async () => {
   }
 });
 
-test("场景：跟随全局的预置 Category 发布 NZ$120，合计卡 Service Fee NZ$6.00，库 fee 600、快照 500/0（#2940）", async () => {
+test("场景：跟随全局的预置 Category 发布 NZ$120，合计卡 Service Fee NZ$6.00，库 fee 600、paymentFee 370、PaymentIntent 12970、账本含 PAYMENT_FEE（#2940、#2959）", async () => {
   // 登录 + 建号查重 + 语言可能要等限频窗口：一次 e2e 里 30 秒不够。
   test.setTimeout(180_000);
   const requesterPage = page!;
@@ -212,6 +213,9 @@ test("场景：跟随全局的预置 Category 发布 NZ$120，合计卡 Service 
   ).toHaveCount(1);
   await expectTotalCard(requesterPage, GLOBAL_FEE_TEXT, GLOBAL_TOTAL_TEXT);
 
+  // 建意图金额断言的基线：桩的记录跨用例累积，发布后按增量断言。
+  const intentAmountsBefore = (await stubPaymentIntentAmounts()).length;
+
   // 发布：302 到付款页。
   await Promise.all([
     requesterPage.waitForURL(/\/requester\/jobs\/[^/]+\/pay$/),
@@ -222,8 +226,9 @@ test("场景：跟随全局的预置 Category 发布 NZ$120，合计卡 Service 
   const jobId = new URL(requesterPage.url()).pathname.split("/")[3]!;
   publishedJobIds.push(jobId);
 
-  // 库断言：付款记录 fee = 600 分 = 合计卡的 NZ$6.00；快照记当时的生效
-  // 费率（Service Fee 跟随全局 500/0，支付手续费固定全局 270/30）。
+  // 库断言：付款记录 fee = 600 分 = 合计卡的 NZ$6.00，paymentFee =
+  // 12600 × 270‰ + 30 = 370（#2959，合计卡不显示它，随 #2881）；
+  // 快照记当时的生效费率（Service Fee 跟随全局 500/0，支付手续费 270/30）。
   const job = await repo.getJob(jobId);
   expect(job?.status).toBe("pendingPayment");
   expect(job?.price).toBe(PRICE_CENTS);
@@ -233,6 +238,31 @@ test("场景：跟随全局的预置 Category 发布 NZ$120，合计卡 Service 
   expect(payment?.status).toBe("pending");
   expect(payment?.price).toBe(PRICE_CENTS);
   expect(payment?.fee).toBe(600);
+  expect(payment?.paymentFee).toBe(370);
+
+  // PaymentIntent 三项合计一笔收：本次发布只建了这一条意图，金额
+  // 12000 + 600 + 370 = 12970（#2959）。
+  expect((await stubPaymentIntentAmounts()).slice(intentAmountsBefore)).toEqual(
+    [12_970],
+  );
+
+  // 确认付款（webhook 不会来，测试进程直调，写法同文件头说明）：账本
+  // 三笔——Secured Amount、Service Fee、Payment Fee（from REQUESTER、
+  // to PAYMENT_FEE、370）。afterAll 里再补的 confirm 对已 open 的单
+  // 是空操作，取消清理照旧。
+  await marketplace().confirmJobPayment(jobId);
+  const entries = (await repo.listLedgerEntries()).filter(
+    (entry) => entry.jobId === jobId,
+  );
+  expect(entries.map((entry) => [entry.to, entry.amount])).toEqual([
+    [`SECURED:${jobId}`, 12_000],
+    ["FEE", 600],
+    ["PAYMENT_FEE", 370],
+  ]);
+  expect(entries[2]).toMatchObject({
+    from: `REQUESTER:${requesterId}`,
+    memo: "Payment Fee",
+  });
 });
 
 test("场景：单独设置 6% + $0.50 的 Category 发布 NZ$120，合计卡 Service Fee NZ$7.70，库 fee 770、快照 600/50（#2940）", async () => {
@@ -271,6 +301,9 @@ test("场景：单独设置 6% + $0.50 的 Category 发布 NZ$120，合计卡 Se
   expect(payment?.status).toBe("pending");
   expect(payment?.price).toBe(PRICE_CENTS);
   expect(payment?.fee).toBe(770);
+  // 支付手续费按全局 270/30 算（与 Service Fee 是否跟随全局无关）：
+  // 12770 × 270‰ + 30 = 375（#2959）。
+  expect(payment?.paymentFee).toBe(375);
 });
 
 test("两机型截图发单页合计卡（2 张，#2940）", async ({ browser }) => {

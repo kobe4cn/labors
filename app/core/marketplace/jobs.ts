@@ -2,7 +2,11 @@
 
 import { callOutSettlementEntries, postGrabCancelSplit } from "../call-out-settlement";
 import { serviceFeeFor, snapshotOf } from "../category";
-import { paymentTotal } from "../payment-fee";
+import {
+  PAYMENT_FEE_ACCOUNT,
+  paymentFeeFor,
+  paymentTotal,
+} from "../payment-fee";
 import { validCredentialTypeIdsFor } from "../credential";
 import { effectiveFeeRates } from "../fee-rates";
 import { normalizeDeliveryFields, type DeliveryFields } from "../delivery-job";
@@ -82,14 +86,17 @@ export {
 } from "../publish-job-rejected";
 
 /**
- * publishJob 因「Organization 实际要付的总额（Job 价格 + Service Fee）
- * 超过 Member 的单张付款上限」拒绝发布（#866，ADR 0010）：HTTP 层映射
+ * publishJob 因「Organization 实际要付的总额（Job 价格 + Service Fee +
+ * 支付手续费，#2959）超过 Member 的单张付款上限」拒绝发布（#866，
+ * ADR 0010）：HTTP 层映射
  * 400，不落库、不创建 PaymentIntent。与 PublishJobRejectedError 分开：
  * 那个按字段回填表单，这个没有对应字段（上限来自授权，不是表单输入）。
  */
 export class PaymentLimitExceededError extends Error {
   constructor() {
-    super("job price plus service fee exceeds the payment limit");
+    super(
+      "job price plus service fee plus payment fee exceeds the payment limit",
+    );
     this.name = "PaymentLimitExceededError";
   }
 }
@@ -678,7 +685,8 @@ export interface JobCommands {
   /**
    * 支付成功结算（#692，#517 / #523 的决定 Q1=A：先落库、webhook 推进）：
    * 只对 pendingPayment 的 Job 生效——按付款记录（getJobPayment）的
-   * price / fee 记 Secured Amount 与 Service Fee 两笔分录，同一事务里
+   * price / fee / paymentFee 记 Secured Amount、Service Fee 与 Payment
+   * Fee 三笔分录（paymentFee 为 0 不写，#2959），同一事务里
    * 把 Job 转 open。金额只取付款记录，不用网关或 webhook 回传的值。
    * Job 已结算过（open、paymentFailed）或不存在时什么都不做（幂等，
    * webhook 重放不重复记账）。pendingPayment 却没有付款记录属于数据
@@ -690,7 +698,7 @@ export interface JobCommands {
    * （只写 jobId）、不抛错、什么都不动。一致时先走上面的 settle
    * （pendingPayment → open）；settle 没够着（webhook 乱序，failed
    * 先到、Job 已是 paymentFailed）时把它转回 open、付款记录转
-   * succeeded 并补记同样的两笔账（recoverFailedJobPayment），成功后
+   * succeeded 并补记同样的三笔账（recoverFailedJobPayment），成功后
    * 给 Requester 补发一条 jobPaymentSucceeded 通知（#858）。
    *
    * charged（#1126，#523 决定 1 (c)）：webhook 事件带回的金额与币种，
@@ -1347,6 +1355,9 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       const now = clock.now();
       const category = await loadCategorySnapshot(repo, input.categoryId, now);
       const fee = serviceFeeFor(price, category.serviceFeeRate);
+      // 支付手续费（#2959，ADR 0033 §6）：基数是价格 + Service Fee，按
+      // 快照费率算（快照缺 paymentFeeRate 按 0，ADR 0033 §5 的旧 Job 口径）。
+      const paymentFee = paymentFeeFor(price + fee, category.paymentFeeRate);
 
       const { start, end } = input.timeWindow;
       if (start.getTime() < now.getTime()) {
@@ -1406,12 +1417,13 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       }
 
       // Member 的单张付款上限（#866，ADR 0010）：比的是这里算出的
-      // 「Job 价格 + Service Fee」总额（与 PaymentIntent 的金额同一口径），
-      // 不是调用方传进来的任何金额；等于上限放行。放在所有字段校验
-      // 之后、落库之前——超限不产生任何副作用。
+      // 「Job 价格 + Service Fee + 支付手续费」三项合计（#2959，与
+      // PaymentIntent 的金额同一口径），不是调用方传进来的任何金额；
+      // 等于上限放行。放在所有字段校验之后、落库之前——超限不产生
+      // 任何副作用。
       if (
         input.paymentLimitCents !== undefined &&
-        price + fee > input.paymentLimitCents
+        paymentTotal({ price, fee, paymentFee }) > input.paymentLimitCents
       ) {
         throw new PaymentLimitExceededError();
       }
@@ -1482,6 +1494,9 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
           {
             price,
             fee,
+            // 支付手续费（#2959）：与上面 PaymentIntent、付款上限同一
+            // 口径的三项合计，落库时定下，结算只取付款记录。
+            paymentFee,
             // 离线扣款（#1125）：发布那一刻用的付款方式存进付款记录，调度
             // 进程重放（#1127）用存下的值，不读 Organization 当前的卡。
             ...(input.customer === undefined
@@ -1585,7 +1600,7 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         try {
           const intent = await payments.createPaymentIntent({
             jobId: job.id,
-            amount: price + fee,
+            amount: paymentTotal({ price, fee, paymentFee }),
           });
           await repo.setJobPaymentIntent(job.id, intent.id);
         } catch (err) {
@@ -1611,7 +1626,7 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       try {
         intent = await payments.createPaymentIntent({
           jobId: job.id,
-          amount: price + fee,
+          amount: paymentTotal({ price, fee, paymentFee }),
           customer: input.customer,
         });
       } catch (err) {
@@ -2199,9 +2214,9 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         console.error(`job ${jobId} awaiting payment has no payment record`);
         throw new Error(`job ${jobId} awaiting payment has no payment record`);
       }
-      // 金额只取付款记录（落库时定下的 price / fee），不用网关或
-      // webhook 回传的金额；状态转移与记账在 settleJobPayment 的同一
-      // 事务里，记账抛错时一起回滚。
+      // 金额只取付款记录（落库时定下的 price / fee / paymentFee），不用
+      // 网关或 webhook 回传的金额；状态转移与记账在 settleJobPayment 的
+      // 同一事务里，记账抛错时一起回滚。
       const at = clock.now();
       const entries: NewLedgerEntry[] = [
         {
@@ -2221,6 +2236,19 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
           memo: "Service Fee",
         },
       ];
+      // 支付手续费（#2959，ADR 0033 §6）：在 Service Fee 之后单独记一笔
+      // 到 PAYMENT_FEE（与 Service Fee 分开记），为 0 不写（平台承担，
+      // 口径同 Top-up「为 0 的那笔不写」）。
+      if (payment.paymentFee !== 0) {
+        entries.push({
+          at,
+          from: `REQUESTER:${job.requesterId}`,
+          to: PAYMENT_FEE_ACCOUNT,
+          amount: payment.paymentFee,
+          jobId,
+          memo: "Payment Fee",
+        });
+      }
       const settled = await repo.settleJobPayment(jobId, "succeeded", entries);
       // 付款晚于发布才转 open（webhook 或付款对账兜底，#2070）：按确认
       // 时刻重算开放阶段。发布同一时刻确认的（按时付款）阶段不变。

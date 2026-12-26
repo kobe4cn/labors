@@ -40,7 +40,7 @@ export type WorkerProfileField =
  */
 export type WorkerProfileErrorCode = TextErrorCode | "invalid" | "outOfRange" | "notFound";
 
-/** 失败时回填表单的值：单值字段原样字符串（非字符串记空串），多选只含字符串条目。 */
+/** 失败时回填表单的值：单值字段原样字符串（非字符串记空串），多选只含白名单内、去重后的 id。 */
 export interface WorkerProfileFormValues {
   homeSuburb: string;
   homeCity: string;
@@ -156,10 +156,8 @@ export async function parseWorkerProfileForm(
     form.getAll("spokenLanguages"),
     isSpokenLanguageId,
   );
-  // 回填只留白名单内、去重后的 id，不回显白名单外的原文。
-  values.spokenLanguages = [...new Set(spokenLanguages.kept)].filter(
-    isSpokenLanguageId,
-  );
+  // 回填只含白名单内、去重后的 id，不回显白名单外的原文（#383）。
+  values.spokenLanguages = spokenLanguages.kept;
   if (!spokenLanguages.ok) {
     errors.spokenLanguages = "invalid";
   }
@@ -190,10 +188,11 @@ export async function parseWorkerProfileForm(
 }
 
 /**
- * 多选字段（Category / Equipment）的判定：每个条目必须是字符串、过
- * 白名单且不重复（File 等非字符串条目一律拒绝，#383 的约定）；返回
- * 只含字符串条目的勾选值（400 回填复选框用，未知值对应不上任何复选
- * 框，自然不勾）。合法时 kept 就是入库值。
+ * 多选字段（Category / Equipment / 会说的语言）的判定：每个条目必须是
+ * 字符串、过白名单且不重复（File 等非字符串条目一律拒绝，#383 的约定）；
+ * 返回只含白名单内、去重后的 id，不回显白名单外原文（#383——400 回填
+ * 复选框用，白名单外的值对应不上任何复选框，自然不勾）。合法时 kept
+ * 就是入库值。
  */
 function parseMultiChoice(
   entries: FormDataEntryValue[],
@@ -207,12 +206,12 @@ function parseMultiChoice(
       ok = false;
       continue;
     }
-    kept.push(entry);
     if (!isKnown(entry) || seen.has(entry)) {
       ok = false;
       continue;
     }
     seen.add(entry);
+    kept.push(entry);
   }
   return { ok, kept };
 }

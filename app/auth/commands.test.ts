@@ -7,6 +7,9 @@ import { randomUUID } from "node:crypto";
 
 import { describe, expect, it, vi } from "vitest";
 import { PNG_BYTES } from "../test/photo-bytes";
+// 支付手续费保持 0（#2959 前的口径）：扣款金额/上限边界/账本断言都是
+// 两相加口径写的；三项合计本身由 marketplace.test.ts 的 #2959 用例专测。
+import { useZeroPaymentFee } from "../test/fee-rate-fixtures";
 
 import {
   FakeClock,
@@ -140,6 +143,10 @@ function changedJob(result: ChangeJobPriceResult): Job {
 
 function setup(opts?: { sharePhotos?: boolean }) {
   const repo = new InMemoryRepository();
+  // setup 是同步的、两百余个调用点直接解构：InMemory 的
+  // appendFeeRateSchedule 无内部 await，入列同步完成，这里不 await 也
+  // 在本用例任何发布之前生效。
+  void useZeroPaymentFee(repo);
   const clock = new FakeClock(NOW);
   activeClock = clock;
   const payments = new FakePaymentGateway();

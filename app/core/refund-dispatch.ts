@@ -4,6 +4,7 @@ import type { Cents } from "./money";
 import { opsAlert } from "./ops-alert";
 import { paymentTotal } from "./payment-fee";
 import type {
+  GatewayRefundStatus,
   JobFundingSource,
   JobPayment,
   Notifier,
@@ -145,6 +146,10 @@ export function refundDispatchRule(deps: {
     // jobRefunded 站内通知。闭包局部变量，不放模块级（多实例约束）
     const refundedJobs = new Set<string>();
     const blockedJobs = new Set<string>();
+    // 退款已被网关受理但还没到账（pending / requires_action，#2945）的
+    // Job：本轮不发 jobRefunded，等 #2947 的 webhook 确认 succeeded 后
+    // 再由那个入口补发。闭包局部变量，不放模块级（多实例约束）
+    const pendingJobs = new Set<string>();
     const fundingByJob = await deps.repo.getJobFundingSources(jobIds);
     const partsByEntry = new Map<
       string,
@@ -287,6 +292,42 @@ export function refundDispatchRule(deps: {
         `refund capped for entry ${entry.id} (job ${entry.jobId}, paymentIntent ${paymentIntentId}): shortfall recorded for manual handling`,
       );
     };
+    // pending 退款的事件记录（#2945）：网关受理了但还没到账，先落一条
+    // origin=platform、status=pending 的事件（#2946 详情页显示「退款处
+    // 理中」、#2947 webhook 确认后补发通知用）。主键是退款号，
+    // refund.created webhook 之后写同一行同状态无副作用。at 用网关退款
+    // 创建时间而不是规则时钟：存储的乱序守卫是 updated_at <= at 才覆盖，
+    // 规则时钟可能晚于随后到达的 refund.updated 事件时间，把 succeeded
+    // 当成旧事件丢掉、通知永远不发。写失败只打一行日志（只带分录 id 与
+    // 退款号，不带金额与错误 message）——不算派发失败、不进 blockedJobs、
+    // 不影响 advanced，通知侧由 webhook 入口兜（#2947）
+    const recordPendingRefundEvent = async (input: {
+      entry: LedgerEntry & { jobId: string };
+      paymentIntentId: string;
+      amount: Cents;
+      reference: string;
+      createdAt: Date | undefined;
+    }): Promise<void> => {
+      try {
+        await deps.repo.recordGatewayRefundEvent({
+          refundId: input.reference,
+          paymentIntentId: input.paymentIntentId,
+          amount: input.amount,
+          origin: "platform",
+          status: "pending",
+          at: input.createdAt ?? now,
+        });
+      } catch (error) {
+        console.error(
+          `refund pending event record failed for entry ${input.entry.id} (reference ${input.reference}): ${errorNameOf(error)}`,
+        );
+      }
+    };
+    // 网关退款当前状态是否还没到账（#2945）：pending 与 requires_action
+    // 都算（Stripe 受理了、钱没到）；适配器没给 status 的按 succeeded 处理
+    const isUndisbursedRefundStatus = (
+      status: GatewayRefundStatus | undefined,
+    ): boolean => status === "pending" || status === "requires_action";
     // 幂等键过期后的重放：网关答「这笔已全额退款」（端口错误
     // RefundAlreadyCompletedError，#1341），钱多半是已经退过——但账上
     // 也可能有一笔不知道的网关外退款（Stripe 后台手工退、webhook 漏
@@ -428,6 +469,16 @@ export function refundDispatchRule(deps: {
       }
       // 补落成功：本轮算有推进（recordFailed 不算，下一轮重放再核对）
       advanced = true;
+      // 自家的有效退款还没到账（pending / requires_action，#2945）时该
+      // Job 同样不发本轮的 jobRefunded：钱没到账，等 webhook 确认
+      // succeeded 后由那个入口补发（#2947）。金额判断与上面的
+      // succeeded/pending 过滤不改——pending 计入合计的口径不变
+      if (
+        ownRefund !== undefined &&
+        isUndisbursedRefundStatus(ownRefund.status)
+      ) {
+        pendingJobs.add(entry.jobId);
+      }
       // 退款号记进本轮已用掉的集合（#2221）：同一轮同一 PI 后面的分录再
       // 核对时不再把它当候选，不会两条分录落同一个 reference。对开轮时
       // 已算完的 refundedByIntent 没有影响——这笔钱刚补落进落库记录，本
@@ -501,14 +552,17 @@ export function refundDispatchRule(deps: {
         }
         paymentIntentId = source.paymentIntentId;
         let reference: string;
+        let refundStatus: GatewayRefundStatus | undefined;
+        let refundCreatedAt: Date | undefined;
         try {
-          ({ reference } = await deps.payments.refund({
-            paymentIntentId: source.paymentIntentId,
-            amount: toRefund,
-            idempotencyKey: `${entry.id}:${source.paymentIntentId}`,
-            // 分录 id 写进网关退款的 metadata，对账用（#1474）
-            ledgerEntryId: entry.id,
-          }));
+          ({ reference, status: refundStatus, createdAt: refundCreatedAt } =
+            await deps.payments.refund({
+              paymentIntentId: source.paymentIntentId,
+              amount: toRefund,
+              idempotencyKey: `${entry.id}:${source.paymentIntentId}`,
+              // 分录 id 写进网关退款的 metadata，对账用（#1474）
+              ledgerEntryId: entry.id,
+            }));
         } catch (error) {
           // 幂等键过期后的重放（#2131）：网关答「这笔已全额退款」时不当
           // 成失败——向网关核对这笔来源的 PI 实际已退金额，一致当作这
@@ -597,6 +651,19 @@ export function refundDispatchRule(deps: {
             console.error(
               `refund part record mismatch for entry ${entry.id} (paymentIntent ${source.paymentIntentId}): recorded amount or reference differs from the dispatched refund`,
             );
+          }
+          // 网关受理了但还没到账（#2945）：金额与 parts 照常落，另记一条
+          // platform/pending 事件（失败只打日志）并把 Job 归入 pendingJobs
+          // ——本轮不发 jobRefunded，等 webhook 确认 succeeded 后补发（#2947）
+          if (isUndisbursedRefundStatus(refundStatus)) {
+            await recordPendingRefundEvent({
+              entry,
+              paymentIntentId: source.paymentIntentId,
+              amount: toRefund,
+              reference,
+              createdAt: refundCreatedAt,
+            });
+            pendingJobs.add(entry.jobId);
           }
         } catch (error) {
           const errorName = errorNameOf(error);
@@ -717,15 +784,18 @@ export function refundDispatchRule(deps: {
           continue;
         }
         let reference: string;
+        let refundStatus: GatewayRefundStatus | undefined;
+        let refundCreatedAt: Date | undefined;
         try {
-          ({ reference } = await deps.payments.refund({
-            paymentIntentId,
-            amount: toRefund,
-            idempotencyKey: entry.id,
-            // 分录 id 写进网关退款的 metadata，对账用（#1474）：幂等键只存
-            // 24 小时，过期后的重放会真的再退一次，靠它查出重复退款
-            ledgerEntryId: entry.id,
-          }));
+          ({ reference, status: refundStatus, createdAt: refundCreatedAt } =
+            await deps.payments.refund({
+              paymentIntentId,
+              amount: toRefund,
+              idempotencyKey: entry.id,
+              // 分录 id 写进网关退款的 metadata，对账用（#1474）：幂等键只存
+              // 24 小时，过期后的重放会真的再退一次，靠它查出重复退款
+              ledgerEntryId: entry.id,
+            }));
         } catch (error) {
           // 幂等键过期后的重放（#2131）：网关答「这笔已全额退款」时不当
           // 成失败重试——重试只会每轮撞同一个错。向网关核对实际已退金
@@ -814,6 +884,20 @@ export function refundDispatchRule(deps: {
           });
           // 落库成功才算推进；退款成功但落记录失败不算（下一轮重放）
           advanced = true;
+          // 网关受理了但还没到账（#2945）：金额与 gateway_refunds 照常落，
+          // 另记一条 platform/pending 事件（失败只打日志）并把 Job 归入
+          // pendingJobs——本轮不发 jobRefunded，等 webhook 确认 succeeded
+          // 后补发（#2947）
+          if (isUndisbursedRefundStatus(refundStatus)) {
+            await recordPendingRefundEvent({
+              entry,
+              paymentIntentId,
+              amount: toRefund,
+              reference,
+              createdAt: refundCreatedAt,
+            });
+            pendingJobs.add(entry.jobId);
+          }
         } catch (error) {
           // 不往外抛：下一轮同一个幂等键重放补落记录。只写分录 id、
           // job id、PaymentIntent id、reference 与错误类型：message、金额
@@ -865,7 +949,14 @@ export function refundDispatchRule(deps: {
     const notifier = deps.notifier;
     if (notifier !== undefined) {
       for (const jobId of jobIds) {
-        if (!refundedJobs.has(jobId) || blockedJobs.has(jobId)) {
+        // pending（#2945）的 Job 不发：退款被网关受理了但还没到账，
+        // 通知由 webhook 确认 succeeded 后的入口补发（#2947），避免
+        // 误报「已退回」
+        if (
+          !refundedJobs.has(jobId) ||
+          blockedJobs.has(jobId) ||
+          pendingJobs.has(jobId)
+        ) {
           continue;
         }
         let recipients: string[];

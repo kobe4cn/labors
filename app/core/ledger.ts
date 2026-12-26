@@ -8,6 +8,8 @@ import type { Cents } from "./money";
  * - `REQUESTER:<userId>`：Requester 已付出的钱
  * - `SECURED:<jobId>`：平台托管、锁定给某个 Job 的 Secured Amount
  * - `FEE`：平台收取的 Service Fee
+ * - `PAYMENT_FEE`：平台代收的支付手续费（#2959，与 `FEE` 分开记，ADR 0033）；
+ *   首次付款结算时由 `REQUESTER:<userId>` 转入，为 0 不写（平台承担）
  * - `PAYABLE:<workerId>`：Worker 应付，Acceptance 时由 `SECURED:<jobId>` 全额转入（不扣 Retention，ADR 0004）
  * - `PAYOUT_PENDING:<workerId>`：待转账（#1308，ADR 0015）。runPayout 建批时
  *   由 `PAYABLE:<workerId>` 的净额（扣回 Recovery 后）转入；财务登记转账

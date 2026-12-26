@@ -22,6 +22,9 @@ import { createMarketplace } from "./marketplace";
 import { paymentReconcileRule } from "./payment-reconcile";
 import type { InMemoryRepository as Repo } from "./fakes";
 import type { PaymentIntentInfo } from "./ports";
+// 发布路径的支付手续费保持 0（#2959 前的口径）：账本/金额断言多数是两
+// 笔口径写的；带 paymentFee 的记录走 #2958/#2959 专用用例。
+import { useZeroPaymentFee } from "../test/fee-rate-fixtures";
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
 // Time Window 开始早于「发布 + 24h」（当天 20:00 vs 次日 08:00）：
@@ -34,6 +37,7 @@ const PUBLISH_PLUS_24H = new Date("2026-12-09T08:00:00.000Z");
 async function setup() {
   const clock = new FakeClock(NOW);
   const repo = new InMemoryRepository();
+  await useZeroPaymentFee(repo);
   const payments = new FakePaymentGateway();
   const marketplace = createMarketplace({
     clock,
@@ -423,7 +427,7 @@ describe("paymentReconcileRule（advanceToNow 注入 dueRules）", () => {
     ]);
   });
 
-  it("付款记录带支付手续费（paymentFee > 0）、按 Job 找回的意图金额等于三项合计：补记 intent、转 open、按付款记录记两笔账（#2958）", async () => {
+  it("付款记录带支付手续费（paymentFee > 0）、按 Job 找回的意图金额等于三项合计：补记 intent、转 open、按付款记录记三笔账（#2958、#2959）", async () => {
     const { clock, repo, payments, marketplace } = await setup();
     // 付款记录三项合计 = 10_000 + 530 + 370 = 10_900；网关意图按同一
     // 口径建（收费接入后发布即如此，#2959）
@@ -442,12 +446,13 @@ describe("paymentReconcileRule（advanceToNow 注入 dueRules）", () => {
 
     expect((await marketplace.getJob(job.id))?.status).toBe("open");
     expect((await repo.getJobPayment(job.id))?.paymentIntentId).toBe(intent.id);
-    // 记账仍只按付款记录的 price / fee 两笔：支付手续费的科目随 #2959
+    // 记账按付款记录的 price / fee / paymentFee 三笔（第三笔随 #2959 落地）
     expect(
       (await repo.listLedgerEntries()).map((e) => [e.to, e.amount]),
     ).toEqual([
       [`SECURED:${job.id}`, 10_000],
       ["FEE", 530],
+      ["PAYMENT_FEE", 370],
     ]);
     expect(opsAlertLines(alert)).toEqual([]);
   });
