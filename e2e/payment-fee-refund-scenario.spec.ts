@@ -320,6 +320,19 @@ test("场景：加价补付含支付手续费，Grab 前取消，退款含支付
     await expect(ddAfter(feeRow, "剩余")).toHaveText(nzd(750));
     await expect(ddAfter(paymentFeeRow, "已登记")).toHaveText(nzd(0));
     await expect(ddAfter(paymentFeeRow, "剩余")).toHaveText(nzd(485));
+    // #2992：393 宽下拆分金额的「已登记 / 剩余」六行各占一行（不折行）。
+    await operatorPage.setViewportSize({ width: 393, height: 852 });
+    const splitLines = operatorPage.locator("td dl > div");
+    await expect(splitLines).toHaveCount(6);
+    for (const line of await splitLines.all()) {
+      const lines = await line.evaluate(
+        (el) =>
+          el.getBoundingClientRect().height /
+          parseFloat(getComputedStyle(el).lineHeight),
+      );
+      expect(lines).toBeLessThan(1.5);
+    }
+    await operatorPage.setViewportSize({ width: 1280, height: 720 });
 
     // ---- 看完登记页才推进退款（登记页只列还没派发的分录）：桩按分录
     // 收到退款请求，支付手续费那笔合计 485（NZ$4.85；拆到哪张

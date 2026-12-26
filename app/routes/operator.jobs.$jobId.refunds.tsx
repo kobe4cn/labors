@@ -610,15 +610,17 @@ function SplitAmounts({ entry, lang }: { entry: EntryRow; lang: "en" | "zh-CN" }
   if (entry.path !== "split") {
     return null;
   }
+  // 每行 nowrap（#2992）：金额与标签在窄屏被表格布局挤压时不能折行，
+  // 溢出交给 DataTable 自己的 overflow-auto 容器横滚。
   return (
     <dl className="mt-1 flex flex-col gap-0.5 text-xs text-muted-foreground">
-      <div className="flex justify-end gap-2">
+      <div className="flex justify-end gap-2 whitespace-nowrap">
         <dt>{t(lang, "operator.refundRegistration.registered")}</dt>
         <dd className="tabular-nums">
           <Money cents={entry.registeredAmount} lang={lang} />
         </dd>
       </div>
-      <div className="flex justify-end gap-2">
+      <div className="flex justify-end gap-2 whitespace-nowrap">
         <dt>{t(lang, "operator.refundRegistration.remaining")}</dt>
         <dd className="tabular-nums">
           <Money cents={entry.remainingAmount} lang={lang} />
@@ -1057,9 +1059,14 @@ export function RegistrationTable({
       key: "amount",
       header: t(lang, "operator.refundRegistration.column.amount"),
       align: "right",
+      // 金额不折行（#2992）：窄屏下列被挤压时保持完整，溢出交给
+      // DataTable 自己的 overflow-auto 容器横滚；只包内容的 span，
+      // 不给 td 加类（td 全站共用，#2258 同款写法）。
       render: (row) => (
         <>
-          <Money cents={row.amount} lang={lang} />
+          <span className="whitespace-nowrap">
+            <Money cents={row.amount} lang={lang} />
+          </span>
           <SplitAmounts entry={row} lang={lang} />
         </>
       ),
@@ -1160,7 +1167,12 @@ export function FailedRefundsTable({
       key: "amount",
       header: t(lang, "operator.refundRegistration.column.amount"),
       align: "right",
-      render: (row) => <Money cents={row.amount} lang={lang} />,
+      // 金额不折行（#2992），同 RegistrationTable。
+      render: (row) => (
+        <span className="whitespace-nowrap">
+          <Money cents={row.amount} lang={lang} />
+        </span>
+      ),
     },
     {
       key: "status",
