@@ -24,6 +24,8 @@ const zhCN: Record<keyof typeof enOperatorWarranty, string> = {
   "operator.warranty.column.raisedAt": "提出时间",
   "operator.warranty.empty": "没有等待运营处理的返修申请。",
   "operator.warranty.emptyAll": "还没有返修申请。",
+  // 全部视图的页头说明（#2983）：队列页的说明跟随视图；默认队列仍用上面的说明。
+  "operator.warranty.descriptionAll": "全部返修申请，含已返修、已关闭。",
   // 视图筛选（#2950）：默认队列仍是 #1544 的待处理含义；?view=all 是只读
   // 的全部视图，列出所有状态的返修申请。
   "operator.warranty.viewLabel": "筛选返修申请",

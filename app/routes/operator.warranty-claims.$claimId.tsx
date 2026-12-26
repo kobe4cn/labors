@@ -1,6 +1,10 @@
 // /operator/warranty-claims/:claimId（#1544，质保 4a/6；#1546，质保 4c/6
 // 加处理表单）：运营后台的 Warranty Claim 详情页：Claim 的说明原文（标原文
 // 语言）和返修单（Worker、返修费、状态、指派时间；没有返修单时整块不渲染）。
+// 页头「返回返修申请队列」跟随来源（#2983）：从全部视图进来（?from=all，
+// 只认恰好一个）回到 ?view=all，其余回默认队列；href 只从常量拼，from
+// 原值不进 href（防开放跳转）。做完另派 / 取消另派后的来源保留不在
+// 本票范围（#2985）。
 // Claim 有质保期 Dispute 时（#2026），Claim 卡片出「查看 Dispute」链接，
 // 指向只读证据页 /operator/disputes/warranty/:claimId（#2025）；只下发
 // 有没有，Dispute 的说明、照片仍归证据页。
@@ -57,8 +61,10 @@ import { loadUserNames } from "../operator/user-names";
 import {
   claimStatusLabelKey,
   loadWarrantyClaimDetail,
+  parseClaimView,
   repairStatusLabelKey,
   supportedLang,
+  type WarrantyClaimView,
 } from "../operator/warranty-claims";
 import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
@@ -92,11 +98,26 @@ type RepairView = {
   assignedAt: string;
 };
 
+/** 返回队列链接的两个常量取值（#2983）：from 原值不进 href，防开放跳转。 */
+const CLAIMS_QUEUE_HREF = "/operator/warranty-claims";
+const CLAIMS_QUEUE_ALL_HREF = `${CLAIMS_QUEUE_HREF}?view=all`;
+
+/** 来源视图（#2983）：全部视图的行带 ?from=all。只认恰好一个值（重复键
+ *  一律当作没有，写法照 operator.identity.tsx 的 doneOf），解析复用
+ *  parseClaimView——大小写、空白、脏值都回落默认队列。 */
+function fromViewOf(request: Request): WarrantyClaimView {
+  const values = new URL(request.url).searchParams.getAll("from");
+  return values.length === 1 ? parseClaimView(values[0]) : "queue";
+}
+
 export async function loader({ request, params }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
   // 不传 permission：普通运营和财务都能看（ADR 0006）。
   const viewer = await requireOperator(request);
   const lang = await getLang(request);
+  // 返回链接跟随来源（#2983）：只从常量拼，不拼 from 原值。
+  const backHref =
+    fromViewOf(request) === "all" ? CLAIMS_QUEUE_ALL_HREF : CLAIMS_QUEUE_HREF;
   const detail = await loadWarrantyClaimDetail(
     getServerRepository(),
     getServerWarrantyClaims(),
@@ -137,6 +158,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     undefined;
   return {
     lang,
+    backHref,
     claimId: claim.id,
     // Job 标题链到运营 Job 详情页（/operator/jobs/:jobId）。
     jobId: claim.jobId,
@@ -510,6 +532,7 @@ function CancelRepairSection({
 export default function OperatorWarrantyClaimDetailPage() {
   const {
     lang,
+    backHref,
     claimId,
     jobId,
     title,
@@ -540,7 +563,7 @@ export default function OperatorWarrantyClaimDetailPage() {
         description={claimId}
         actions={
           <Link
-            to="/operator/warranty-claims"
+            to={backHref}
             className="inline-flex min-h-11 items-center font-medium text-primary hover:underline"
           >
             {t(lang, "operator.warranty.detail.back")}

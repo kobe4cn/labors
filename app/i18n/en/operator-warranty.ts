@@ -24,6 +24,10 @@ export default {
   "operator.warranty.column.raisedAt": "Raised",
   "operator.warranty.empty": "No warranty claims waiting for an Operator.",
   "operator.warranty.emptyAll": "No warranty claims yet.",
+  // All view's page header (#2983): the queue page's description follows
+  // the view; the default queue keeps the description above.
+  "operator.warranty.descriptionAll":
+    "All warranty claims, including redone and closed ones.",
   // View filter (#2950): the default queue keeps its #1544 meaning; ?view=all
   // is a read-only browsing view listing claims in every status.
   "operator.warranty.viewLabel": "Filter warranty claims",

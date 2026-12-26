@@ -996,6 +996,8 @@ describe("action：取消另派", () => {
 /** 手拼的详情页数据（refused 的 Claim，类型就是 loader 的返回值）。 */
 const DETAIL: LoaderData = {
   lang: "en",
+  // 默认队列（不带 ?from）的返回链接（#2983）。
+  backHref: "/operator/warranty-claims",
   claimId: "c-1",
   jobId: "job-1",
   title: "Garden tidy-up",

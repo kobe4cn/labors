@@ -42,7 +42,10 @@ import {
 import { resolveLang } from "../i18n";
 import { isInQuietHours } from "../core/quiet-hours";
 import { parseExpiryDate } from "../operator/credential-review-form";
-import { supportedLang } from "../operator/warranty-claims";
+import {
+  parseClaimView,
+  supportedLang,
+} from "../operator/warranty-claims";
 import { isValidPhotoRef } from "../photos/photo-ref";
 import {
   bankEchoValue,
@@ -1304,6 +1307,40 @@ describe("supportedLang × 恶意输入用例集", () => {
   it("只有 en / zh-CN 放行", () => {
     expect(supportedLang("en")).toBe("en");
     expect(supportedLang("zh-CN")).toBe("zh-CN");
+  });
+});
+
+describe("parseClaimView × 恶意输入用例集", () => {
+  // /operator/warranty-claims 的 ?view=（#2950）与详情页的 ?from=（#2983）
+  // 共用这个解析：只认字符串 "all"，其余（控制字符、反斜杠、近形字符、
+  // 空串、超长串、非字符串）一律回落默认队列，页面照常展示、不回 400。
+  it.each(controlChars)("$label：回落 queue", ({ value }) => {
+    expect(parseClaimView(value)).toBe("queue");
+  });
+
+  it.each(slashBackslash)("$label：回落 queue", ({ value }) => {
+    expect(parseClaimView(value)).toBe("queue");
+  });
+
+  it.each(protocolAndAt)("$label：回落 queue", ({ value }) => {
+    expect(parseClaimView(value)).toBe("queue");
+  });
+
+  it.each(nonAsciiLookalikes)("$label：回落 queue", ({ value }) => {
+    expect(parseClaimView(value)).toBe("queue");
+  });
+
+  it.each(emptyAndLong)("$label：回落 queue", ({ value }) => {
+    expect(parseClaimView(value)).toBe("queue");
+  });
+
+  it.each(nonStrings)("$label：回落 queue，不抛 TypeError", ({ value }) => {
+    expect(parseClaimView(value)).toBe("queue");
+  });
+
+  it("只有字符串 \"all\" 放行", () => {
+    expect(parseClaimView("all")).toBe("all");
+    expect(parseClaimView("queue")).toBe("queue");
   });
 });
 

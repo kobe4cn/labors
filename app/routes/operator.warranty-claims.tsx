@@ -3,7 +3,9 @@
 // 的三种 Claim（refused、timedOut、reassigned）；?view=all 切到全部视图，
 // 所有状态的 Claim 都列出、也能点进详情（只读浏览入口，队列的含义不变，
 // 方案 B 见本票的 sandcastle:decided 评论）。筛选只靠 URL（不认识的 view
-// 值回落默认队列），Web 进程里不存状态。拼行规则在
+// 值回落默认队列），Web 进程里不存状态。页头说明跟随视图（#2983）；
+// 全部视图进详情的行（链接与整行点击）带 ?from=all，详情页照它把返回
+// 链接带回 ?view=all。拼行规则在
 // app/operator/warranty-claims.ts。点行进入详情页
 // /operator/warranty-claims/<claimId>（Job 标题同时是真实链接：键盘可达、
 // 可在新标签页打开）。普通运营和财务都放行（ADR 0006：非资金功能不区分
@@ -24,6 +26,7 @@ import {
   claimStatusLabelKey,
   listWarrantyClaimRows,
   parseClaimView,
+  type WarrantyClaimView,
 } from "../operator/warranty-claims";
 import { DataTable, type DataTableColumn } from "../ui/data-table";
 import { PageHeader } from "../ui/page-header";
@@ -95,12 +98,20 @@ export function meta({ loaderData }: Route.MetaArgs) {
   return [{ title: t(loaderData?.lang ?? "en", "operator.warranty.metaTitle") }];
 }
 
+/** 行进详情的地址（#2983）：全部视图带 ?from=all，详情页照它把返回链接
+ *  带回 ?view=all；默认队列不带 query。链接与整行点击共用这一份。 */
+function claimHref(claimId: string, view: WarrantyClaimView): string {
+  return view === "all"
+    ? `/operator/warranty-claims/${claimId}?from=all`
+    : `/operator/warranty-claims/${claimId}`;
+}
+
 /** Job 标题链到详情页。行本身可点击（见 onRowClick），链接的点击与 Enter
  *  不冒泡到行，免得同一次点击跳两遍（写法照 operator.payouts.tsx）。 */
-function ClaimLink({ row }: { row: Row }) {
+function ClaimLink({ row, view }: { row: Row; view: WarrantyClaimView }) {
   return (
     <Link
-      to={`/operator/warranty-claims/${row.claimId}`}
+      to={claimHref(row.claimId, view)}
       className="font-medium text-primary hover:underline"
       onClick={(event) => event.stopPropagation()}
       onKeyDown={(event) => {
@@ -124,7 +135,7 @@ export default function OperatorWarrantyClaimsPage() {
     {
       key: "job",
       header: t(lang, "operator.warranty.column.job"),
-      render: (row) => <ClaimLink row={row} />,
+      render: (row) => <ClaimLink row={row} view={view} />,
     },
     {
       key: "requester",
@@ -161,7 +172,12 @@ export default function OperatorWarrantyClaimsPage() {
     <div className="flex flex-col gap-6">
       <PageHeader
         title={t(lang, "operator.warranty.title")}
-        description={t(lang, "operator.warranty.description")}
+        description={t(
+          lang,
+          view === "all"
+            ? "operator.warranty.descriptionAll"
+            : "operator.warranty.description",
+        )}
       />
       {/* 视图筛选是纯 GET 导航（链接换 ?view=），当前项高亮 + aria-current
           （写法照 operator.jobs.tsx 的状态筛选）。 */}
@@ -194,7 +210,7 @@ export default function OperatorWarrantyClaimsPage() {
             ? "operator.warranty.emptyAll"
             : "operator.warranty.empty",
         )}
-        onRowClick={(row) => navigate(`/operator/warranty-claims/${row.claimId}`)}
+        onRowClick={(row) => navigate(claimHref(row.claimId, view))}
       />
     </div>
   );

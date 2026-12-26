@@ -893,6 +893,8 @@ describe("/operator/warranty-claims/:claimId loader：详情", () => {
 
     expect(data).toEqual({
       lang: "en",
+      // 默认队列（不带 ?from）：返回链接不带 query（#2983）。
+      backHref: "/operator/warranty-claims",
       claimId: claim.id,
       jobId: jobId,
       title: "Fix kitchen tap",
@@ -934,6 +936,7 @@ describe("/operator/warranty-claims/:claimId loader：详情", () => {
 
     expect(data).toEqual({
       lang: "en",
+      backHref: "/operator/warranty-claims",
       claimId: claim.id,
       jobId: jobId,
       title: "Fix kitchen tap",
@@ -1021,6 +1024,7 @@ describe("/operator/warranty-claims/:claimId loader：详情", () => {
 
     expect(data).toEqual({
       lang: "zh-CN",
+      backHref: "/operator/warranty-claims",
       claimId: claim.id,
       jobId: jobId,
       title: "Fix kitchen tap",
@@ -1046,6 +1050,64 @@ describe("/operator/warranty-claims/:claimId loader：详情", () => {
       blockingClaimId: null,
       hasWarrantyDispute: false,
     });
+  });
+
+  // 返回链接跟随来源（#2983）：?from=all 回全部视图，无 from 回默认队列。
+  it("来源 ?from=all：backHref 带 ?view=all；无 from：backHref 不带 query", async () => {
+    await seedJob();
+    const claim = await seedClaim();
+    const routes = await loadRoutes();
+    const cookie = await createOperator(
+      "operator-2",
+      "+64210000005",
+      "general",
+    );
+
+    const fromAll = await routes.detail.loader(
+      detailArgs(claim.id, "?from=all", { Cookie: cookie }),
+    );
+    const noFrom = await routes.detail.loader(
+      detailArgs(claim.id, "", { Cookie: cookie }),
+    );
+
+    expect(fromAll.backHref).toBe("/operator/warranty-claims?view=all");
+    expect(noFrom.backHref).toBe("/operator/warranty-claims");
+  });
+
+  // from 的非法取值一律回落默认队列的返回链接（#2983 验收标准 2）：
+  // 大小写、空白、控制字符、斜杠、协议形式、全角近形、空串、超长串、
+  // 重复键（多值取不到「恰好一个」）。
+  it("from 非法值：backHref 一律是 /operator/warranty-claims", async () => {
+    await seedJob();
+    const claim = await seedClaim();
+    const routes = await loadRoutes();
+    const cookie = await createOperator(
+      "operator-2",
+      "+64210000005",
+      "general",
+    );
+
+    const suffixes = [
+      "?from=ALL",
+      "?from=%20all",
+      "?from=%09all",
+      "?from=%0Aall",
+      "?from=%0Dall",
+      "?from=%00",
+      "?from=%7F",
+      "?from=//all",
+      "?from=https://evil.example",
+      "?from=ａｌｌ",
+      "?from=",
+      `?from=${"a".repeat(400)}`,
+      "?from=all&from=all",
+    ];
+    for (const suffix of suffixes) {
+      const data = await routes.detail.loader(
+        detailArgs(claim.id, suffix, { Cookie: cookie }),
+      );
+      expect(data.backHref, suffix).toBe("/operator/warranty-claims");
+    }
   });
 
   it("Claim 不在队列的三种状态里（open）：详情照常，状态行出具体文案（#2950）", async () => {

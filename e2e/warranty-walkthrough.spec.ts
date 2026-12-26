@@ -192,9 +192,20 @@ async function openOperatorClaim(
   });
   await expect(title).toHaveCount(1);
   await title.click();
+  // 全部视图的行带 ?from=all（#2983）：详情页照它把返回链接带回 ?view=all。
   await expect(page).toHaveURL(
-    new RegExp(`/operator/warranty-claims/${claimId}$`),
+    new RegExp(
+      `/operator/warranty-claims/${claimId}${view === "all" ? "\\?from=all" : ""}$`,
+    ),
   );
+  if (view === "all") {
+    const back = page.getByRole("link", { name: "Back to warranty claims" });
+    await expect(back).toHaveCount(1);
+    await expect(back).toHaveAttribute(
+      "href",
+      "/operator/warranty-claims?view=all",
+    );
+  }
 }
 
 /** 列表页里标题为 title 的分组（<section> 里一个 h2）。 */
