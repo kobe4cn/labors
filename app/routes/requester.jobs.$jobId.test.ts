@@ -7454,6 +7454,37 @@ describe("/requester/jobs/:jobId loader：Variation 展示数据（#602）", () 
     ).toBe(16_235);
   });
 
+  it("两笔不同金额的已批准 Variation：支付手续费按每笔实收之和（115 + 172），不按合计金额重套费率（#3012）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    await atCheckInOpen(workerRouteState.clock!, job, () =>
+      marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1]))],
+        location: CHECK_IN_LOCATION,
+      }),
+    );
+    for (const amount of [3000, 5000]) {
+      await marketplace.proposeVariation("worker-1", grabbed.id, {
+        amount,
+        note: { text: "Stairs", lang: "en" },
+      });
+      await marketplace.approveVariation("requester-1", grabbed.id);
+    }
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as VariationLoaderData;
+
+    // 每笔 Top-up 单独收（D3）：30 元 → 115，50 元 → (5000 + 250) × 2.7%
+    // = 141.75 → 142 + 30 = 172；合计 287。按合计 8400 重套费率会得到
+    // 257（固定 30 分只算一次），与实际扣款不符。
+    expect(data.approvedVariationCents).toBe(8000);
+    expect(data.variationServiceFeeCents).toBe(400);
+    expect(data.variationPaymentFeeCents).toBe(287);
+  });
+
   it("旧快照没有 paymentFeeRate（平台承担）的单：批准后支付手续费为 0（无分录），小计两项（#3012）", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const snapshot = snapshotOf(
