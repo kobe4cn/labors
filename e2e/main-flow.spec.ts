@@ -17301,14 +17301,20 @@ test.describe.serial("主链路", () => {
     // #3041（票面 Browser check）：两项各一个「不收（平台承担）」勾选框。
     // 从导航重新进入（外壳导航是普通 <a>，整页加载，清掉上面 400 的回填）；
     // 此刻 Service Fee 是 0/0，按规则预填默认 5 / 0.00，Payment fee 预填
-    // 当前生效的 2.7 / 0.30，两个勾选框都不勾。两个勾选框文案相同，按
-    // name 定位。
+    // 当前生效的 2.7 / 0.30，两个勾选框都不勾。两个勾选框的可访问名称
+    // 各带费用名，按名称定位。
     await Promise.all([page.waitForEvent("load"), feeRatesLink.click()]);
     await expect(page).toHaveURL(/\/operator\/fee-rates$/);
     const numberBox = (label: string) =>
       scheduleCard.getByLabel(label, { exact: true });
-    const serviceFeeOffBox = scheduleCard.locator('input[name="serviceFeeOff"]');
-    const paymentFeeOffBox = scheduleCard.locator('input[name="paymentFeeOff"]');
+    const serviceFeeOffBox = scheduleCard.getByRole("checkbox", {
+      name: "Don't charge Service Fee (covered by the platform)",
+      exact: true,
+    });
+    const paymentFeeOffBox = scheduleCard.getByRole("checkbox", {
+      name: "Don't charge payment fee (covered by the platform)",
+      exact: true,
+    });
     await expect(serviceFeeOffBox).not.toBeChecked();
     await expect(paymentFeeOffBox).not.toBeChecked();
     await expect(numberBox("Service Fee percent (%)")).toHaveValue("5");
@@ -17349,6 +17355,19 @@ test.describe.serial("主链路", () => {
     await expect(
       historyRows.filter({ hasText: "Not charged (covered by the platform)" }).filter({ hasText: "5% + NZ$0.00" }).locator("td").nth(3),
     ).toHaveText("Operator 1");
+
+    // 提交成功是客户端导航（不整页加载）：表单也按新预填重置——勾选框
+    // 不勾、Payment fee 两个框可填且预填默认 2.7 / 0.30（当前 0/0），
+    // 「立即生效」不勾，不留上次的勾选与输入。
+    await expect(paymentFeeOffBox).not.toBeChecked();
+    await expect(serviceFeeOffBox).not.toBeChecked();
+    await expect(numberBox("Payment fee percent (%)")).toBeEnabled();
+    await expect(numberBox("Payment fee percent (%)")).toHaveValue("2.7");
+    await expect(numberBox("Payment fee fixed amount (NZ$)")).toHaveValue("0.30");
+    await expect(numberBox("Service Fee percent (%)")).toHaveValue("5");
+    await expect(
+      scheduleCard.getByRole("checkbox", { name: "Effective immediately" }),
+    ).not.toBeChecked();
 
     // 再排一条：从导航重新进入，Payment fee 当前是 0/0，预填默认
     // 2.7 / 0.30，勾选框不勾、两个框可填。

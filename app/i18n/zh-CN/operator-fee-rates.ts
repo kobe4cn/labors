@@ -38,9 +38,10 @@ const zhCN: Record<keyof typeof enOperatorFeeRates, string> = {
   "operator.feeRates.form.paymentFeePercent": "支付手续费比例（%）",
   "operator.feeRates.form.paymentFeeFixed": "支付手续费固定额（NZ$）",
   // 「不收（平台承担）」勾选框（#3041）：勾上那一项按 0% + NZ$0.00 排期、
-  // 输入框禁用；两项各一个、互不影响（ADR 0033 §1）。
-  "operator.feeRates.form.serviceFeeOff": "不收（平台承担）",
-  "operator.feeRates.form.paymentFeeOff": "不收（平台承担）",
+  // 输入框禁用；两项各一个、互不影响（ADR 0033 §1）。文案带上费用名，
+  // 两个勾选框的可访问名称才能区分（读屏 / 按名称定位）。
+  "operator.feeRates.form.serviceFeeOff": "平台服务费不收（平台承担）",
+  "operator.feeRates.form.paymentFeeOff": "支付手续费不收（平台承担）",
   "operator.feeRates.error.invalidDate": "请填写有效的新西兰时间日期与时间。",
   "operator.feeRates.error.invalidNumber": "请填写非负数字，最多两位小数。",
   "operator.feeRates.error.percentOutOfRange": "比例最高 30%。",

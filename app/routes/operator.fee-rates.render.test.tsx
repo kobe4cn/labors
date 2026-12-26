@@ -86,6 +86,17 @@ function checkboxTag(html: string, name: string): string {
   return tags[0]!;
 }
 
+/** 勾选框的可访问名称：包住它的 <label> 里的文字（勾选框是 label 的
+ *  子元素，名称即 label 文本）。找不到是 undefined。 */
+function checkboxLabel(html: string, name: string): string | undefined {
+  const match = new RegExp(
+    `<label[^>]*>\\s*<input[^>]*name="${name}"[^>]*/?>([\\s\\S]*?)</label>`,
+  ).exec(html);
+  return match
+    ? unescapeEntities(match[1]!.replace(/<[^>]+>/g, "")).trim()
+    : undefined;
+}
+
 /** 数字框的标记：恰好一个，且带指定的 value。 */
 function numberInputTag(html: string, name: string, value: string): string {
   const tags = inputTagsByName(html, name);
@@ -116,18 +127,20 @@ const EN_DATA = loaderData(
 );
 
 describe("operator.fee-rates 渲染（#3041）", () => {
-  it("en：「当前生效」卡按项显示「Not charged」与另一项的费率串；预填下发数字框初值、勾选框默认不勾", () => {
+  it("en：「当前生效」卡按项显示「Not charged」与另一项的费率串；两个勾选框名称可区分；预填下发数字框初值、勾选框默认不勾", () => {
     const html = renderPage(EN_DATA);
 
     expect(currentRow(html, "Payment fee")).toBe(
       "Not charged (covered by the platform)",
     );
     expect(currentRow(html, "Service Fee")).toBe("6% + NZ$0.00");
-    // 两个勾选框都在（文案与「不收」卡值不同，恰好出现两次）。
-    expect(
-      unescapeEntities(html).split("Don't charge (covered by the platform)")
-        .length - 1,
-    ).toBe(2);
+    // 两个勾选框的可访问名称各自点明是哪一项，读屏 / 按名称定位能区分。
+    expect(checkboxLabel(html, "serviceFeeOff")).toBe(
+      "Don't charge Service Fee (covered by the platform)",
+    );
+    expect(checkboxLabel(html, "paymentFeeOff")).toBe(
+      "Don't charge payment fee (covered by the platform)",
+    );
     // 预填：数字框初值是 loader 下发的串，都可用（不禁用、不勾选）。
     expect(disabledAttr(numberInputTag(html, "serviceFeePercent", "6"))).toBe(
       false,
@@ -142,7 +155,7 @@ describe("operator.fee-rates 渲染（#3041）", () => {
     expect(checkboxTag(html, "serviceFeeOff")).not.toContain("checked");
   });
 
-  it("zh-CN：「不收（平台承担）」落在支付手续费一行，勾选框文案是中文；预填串与语言无关", () => {
+  it("zh-CN：「不收（平台承担）」落在支付手续费一行，两个勾选框中文名称各带费用名；预填串与语言无关", () => {
     const html = renderPage(
       loaderData(
         "zh-CN",
@@ -156,10 +169,13 @@ describe("operator.fee-rates 渲染（#3041）", () => {
 
     expect(currentRow(html, "支付手续费")).toBe("不收（平台承担）");
     expect(currentRow(html, "平台服务费")).toBe("6% + NZ$0.00");
-    // 中文里勾选框文案与卡上的「不收」同串：两个勾选框 + 卡值共三处。
-    expect(
-      unescapeEntities(html).split("不收（平台承担）").length - 1,
-    ).toBe(3);
+    // 勾选框名称带上费用名，两项可区分。
+    expect(checkboxLabel(html, "serviceFeeOff")).toBe(
+      "平台服务费不收（平台承担）",
+    );
+    expect(checkboxLabel(html, "paymentFeeOff")).toBe(
+      "支付手续费不收（平台承担）",
+    );
     numberInputTag(html, "paymentFeePercent", "2.7");
     numberInputTag(html, "paymentFeeFixed", "0.30");
   });
