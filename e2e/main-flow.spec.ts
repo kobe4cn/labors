@@ -4130,6 +4130,15 @@ test.describe.serial("主链路", () => {
       page.getByRole("heading", { name: "Notifications", exact: true }),
     ).toBeVisible();
     await expect(refundNotice).toHaveCount(1);
+
+    // 断言完删掉这条通知：后面的铃铛用例（#654 / #837）要求 requester-1
+    // 只有一条未读 jobGrabbed，翻页用例（#655）按通知总条数计数
+    await pool.query(
+      `delete from notifications
+       where user_id = 'requester-1' and kind = 'jobRefunded'
+         and params->>'jobId' = $1`,
+      [job.id],
+    );
   });
 
   // Price Change 的 Top-up 到账（#2039，#1987 拆 3/5，ADR 0018）：e2e 跑
