@@ -9,7 +9,9 @@
 // （#1158 的补全候选）用 route(pathname, handler) 另注册；Stripe 退款
 // 接口用 routeStripeRefunds(stub)（#1573），按退款号查单笔由控制路由
 // POST /__stub/stripe-refunds 登记后应答（#2197）；Stripe 的 PaymentIntent
-// 创建与按号查（#1994）用 routeStripePaymentIntents(stub)；AddressFinder 的
+// 创建与按号查（#1994）用 routeStripePaymentIntents(stub)；按 PaymentIntent
+// 登记「退款回 pending」用控制路由 POST /__stub/stripe-refund-pending-intents
+//（#2977）；AddressFinder 的
 // 地址详情用 routeAddressFinderMetadata（scripts/address-finder-stub.ts，#1832）。
 //
 // 记录（跨进程经控制路由读，见 startExternalApiStub）：每条上游请求的
@@ -77,6 +79,12 @@ export interface ExternalApiStub {
    *（同退款登记的 Map）：同进程先后起的多个桩互不可见。
    */
   readonly stripePaymentIntents: Map<string, StubbedStripePaymentIntent>;
+  /**
+   * 控制路由登记过「退款回 pending」的 PaymentIntent 号（#2977）：POST
+   * /v1/refunds 的 payment_intent 命中它时回 pending，否则照旧 succeeded。
+   * 按桩实例一份（同退款登记的 Map）：同进程先后起的多个桩互不可见。
+   */
+  readonly stripeRefundPendingIntents: Set<string>;
   close(): Promise<void>;
 }
 
@@ -125,6 +133,9 @@ interface StubbedStripeRefund {
 const STRIPE_REFUND_PATH_PREFIX = "/v1/refunds/";
 /** 控制路由：e2e / smoke 用它往桩里登记一笔退款（#2197），不计入记录。 */
 const STRIPE_REFUNDS_CONTROL_PATH = "/__stub/stripe-refunds";
+/** 控制路由：e2e 用它登记「退款回 pending」的 PaymentIntent（#2977），不计入记录。 */
+const STRIPE_REFUND_PENDING_INTENTS_CONTROL_PATH =
+  "/__stub/stripe-refund-pending-intents";
 
 /** Stripe PaymentIntent 号在路径上的前缀：GET /v1/payment_intents/<id> 按号查（#1994）。 */
 const STRIPE_PAYMENT_INTENT_PATH_PREFIX = "/v1/payment_intents/";
@@ -186,28 +197,59 @@ function parseStubbedRefund(body: string): StubbedStripeRefund | undefined {
 }
 
 /**
+ * 控制路由 POST /__stub/stripe-refund-pending-intents 的请求体（#2977）：
+ * JSON，`paymentIntentId` 是非空字符串——登记的只是号，形状不对宁可
+ * 拒绝，不让应答分支对着空号乱命中。回这个号；不合法回 undefined。
+ */
+function parseStubbedPendingRefundIntent(body: string): string | undefined {
+  let payload: unknown;
+  try {
+    payload = JSON.parse(body);
+  } catch {
+    return undefined;
+  }
+  if (typeof payload !== "object" || payload === null) {
+    return undefined;
+  }
+  const { paymentIntentId } = payload as Record<string, unknown>;
+  if (typeof paymentIntentId !== "string" || paymentIntentId === "") {
+    return undefined;
+  }
+  return paymentIntentId;
+}
+
+/**
  * 让桩应答 Stripe 的退款接口（#1573）：之后 POST /v1/refunds 回一笔 Stripe
- * 形状的成功退款——amount、payment_intent 取自请求体，id 是每个桩自增的
- * re_e2e_<n>。测试进程里的 Stripe 网关（createStripeGateway 的 apiBase
- * 指向桩）用它发退款：e2e 是 advanceRefunds()。服务进程也指向桩
- * （#2197），收款开关拦住的路径不发 refunds.create；不看开关的 webhook
- * 退款（refundFailedJobPayment、refundTopUp）现有 e2e 走不到——将来走到
- * 或收款开关打开，也会被这个成功桩接住（一律回成功，不会走到真 Stripe）。按退款号查单笔（GET
- * /v1/refunds/<id>，#2197）不在路由表里，由控制路由登记的退款应答。
+ * 形状的退款——amount、payment_intent 取自请求体，id 是每个桩自增的
+ * re_e2e_<n>；payment_intent 命中控制路由（#2977）登记的 PaymentIntent 时
+ * status 回 pending（受理了还没到账，最终状态靠 refund.updated webhook
+ * 推进），否则照旧 succeeded。应答都带 created（当前秒，Stripe 的秒级
+ * 时间戳）：派发侧乱序守卫拿它当 pending 事件的时间，不带会都落成
+ * now、确认事件早于它就被当旧事件丢掉。测试进程里的 Stripe 网关
+ *（createStripeGateway 的 apiBase 指向桩）用它发退款：e2e 是
+ * advanceRefunds()。服务进程也指向桩（#2197），收款开关拦住的路径不发
+ * refunds.create；不看开关的 webhook 退款（refundFailedJobPayment、
+ * refundTopUp）现有 e2e 走不到——将来走到或收款开关打开，也会被这个
+ * 桩接住（不会走到真 Stripe）。按退款号查单笔（GET /v1/refunds/<id>，
+ * #2197）不在路由表里，由控制路由登记的退款应答。
  */
 export function routeStripeRefunds(stub: ExternalApiStub): void {
   let nextId = 0;
   stub.route("/v1/refunds", ({ body }) => {
     const form = new URLSearchParams(body.toString("utf8"));
+    const paymentIntent = form.get("payment_intent");
     nextId += 1;
     return {
       contentType: "application/json",
       body: JSON.stringify({
         id: `re_e2e_${nextId}`,
         object: "refund",
-        status: "succeeded",
+        status: stub.stripeRefundPendingIntents.has(paymentIntent ?? "")
+          ? "pending"
+          : "succeeded",
         amount: Number(form.get("amount")),
-        payment_intent: form.get("payment_intent"),
+        payment_intent: paymentIntent,
+        created: Math.floor(Date.now() / 1000),
       }),
     };
   });
@@ -271,8 +313,20 @@ export function startExternalApiStub(): Promise<ExternalApiStub> {
   // routeStripePaymentIntents 建出的 PaymentIntent（#1994）：同一份给
   // handle 的按号查分支和 POST 路由（经 stub 对象）。
   const stripePaymentIntents = new Map<string, StubbedStripePaymentIntent>();
+  // 控制路由登记的「退款回 pending」PaymentIntent（#2977）：同一份给
+  // pending 控制分支（经 handle）和退款应答分支（经 stub 对象）。
+  const stripeRefundPendingIntents = new Set<string>();
   const server = createServer((req, res) => {
-    void handle(req, res, baseUrl, records, routes, stripeRefunds, stripePaymentIntents);
+    void handle(
+      req,
+      res,
+      baseUrl,
+      records,
+      routes,
+      stripeRefunds,
+      stripePaymentIntents,
+      stripeRefundPendingIntents,
+    );
   });
   let closing: Promise<void> | undefined;
   let baseUrl = "";
@@ -298,6 +352,7 @@ export function startExternalApiStub(): Promise<ExternalApiStub> {
           routes.set(pathname, handler);
         },
         stripePaymentIntents,
+        stripeRefundPendingIntents,
         // 可以重复调：第二次直接返回第一次的 Promise，不会再碰已经关掉的 server。
         close: () => (closing ??= closeServer(server)),
       });
@@ -315,6 +370,8 @@ async function handle(
   stripeRefunds: Map<string, StubbedStripeRefund>,
   // routeStripePaymentIntents 往里写建出的意图，同样不能收窄成 ReadonlyMap。
   stripePaymentIntents: Map<string, StubbedStripePaymentIntent>,
+  // pending 控制路由要往里登记，同样不能收窄成 ReadonlySet。
+  stripeRefundPendingIntents: Set<string>,
 ): Promise<void> {
   const url = parseUrl(req.url, baseUrl);
   // 控制路由：给另一个进程（Playwright）读请求记录、登记退款用，不计入
@@ -349,6 +406,30 @@ async function handle(
       }
       stripeRefunds.set(refund.id, refund);
       respondJson(res, refund);
+      return;
+    }
+    // 登记「退款回 pending」的 PaymentIntent（#2977）：之后 POST
+    // /v1/refunds 对它回 pending，别的照旧 succeeded。形状不对回 400，
+    // 不登记。
+    if (
+      req.method === "POST" &&
+      url.pathname === STRIPE_REFUND_PENDING_INTENTS_CONTROL_PATH
+    ) {
+      let body: Buffer;
+      try {
+        body = await readBody(req);
+      } catch {
+        // 请求体没传完连接就断了：这条连接已经不可用，响应发不出去，直接销毁。
+        req.destroy();
+        return;
+      }
+      const intentId = parseStubbedPendingRefundIntent(body.toString("utf8"));
+      if (intentId === undefined) {
+        respondJson(res, { error: "invalid paymentIntentId payload" }, 400);
+        return;
+      }
+      stripeRefundPendingIntents.add(intentId);
+      respondJson(res, { paymentIntentId: intentId });
       return;
     }
     res.writeHead(404).end();

@@ -232,6 +232,7 @@ describe("外部服务桩：routeStripeRefunds 注册的退款路由", () => {
       status: "succeeded",
       amount: 12_000,
       payment_intent: "pi_fake_1",
+      created: expect.any(Number),
     });
     const second = await request(
       "POST",
@@ -244,6 +245,7 @@ describe("外部服务桩：routeStripeRefunds 注册的退款路由", () => {
       status: "succeeded",
       amount: 630,
       payment_intent: "pi_fake_1",
+      created: expect.any(Number),
     });
   });
 
@@ -351,6 +353,80 @@ describe("外部服务桩：按退款号查单笔（#2197）", () => {
     const broken = await request("POST", "/__stub/stripe-refunds", "not json");
     expect(broken.status).toBe(400);
     expect((await request("GET", "/v1/refunds/re_e2e_reg_4")).status).toBe(404);
+  });
+});
+
+describe("外部服务桩：登记退款回 pending 的 PaymentIntent（#2977）", () => {
+  /** 控制路由 POST /__stub/stripe-refund-pending-intents 的原始请求体。 */
+  function registerPendingIntent(body: string): Promise<Response> {
+    return request("POST", "/__stub/stripe-refund-pending-intents", body);
+  }
+
+  it("登记后 POST /v1/refunds 对它回 pending、created 是当前秒，别的 PaymentIntent 仍回 succeeded", async () => {
+    routeStripeRefunds(stub);
+    const registered = await registerPendingIntent(
+      JSON.stringify({ paymentIntentId: "pi_fake_pending_1" }),
+    );
+    expect(registered.status).toBe(200);
+    expect(await registered.json()).toEqual({
+      paymentIntentId: "pi_fake_pending_1",
+    });
+
+    const before = Math.floor(Date.now() / 1000);
+    const pending = await request(
+      "POST",
+      "/v1/refunds",
+      "payment_intent=pi_fake_pending_1&amount=12000",
+    );
+    expect(pending.status).toBe(200);
+    const refund = (await pending.json()) as Record<string, unknown>;
+    expect(refund).toEqual({
+      id: "re_e2e_1",
+      object: "refund",
+      status: "pending",
+      amount: 12_000,
+      payment_intent: "pi_fake_pending_1",
+      created: expect.any(Number),
+    });
+    // created 是秒级时间戳：派发侧乱序守卫拿它当 pending 事件的时间，
+    // 比它早的确认事件会被当旧事件丢掉，所以必须是登记时的当前秒。
+    const created = (refund as { created: number }).created;
+    expect(created).toBeGreaterThanOrEqual(before);
+    expect(created).toBeLessThanOrEqual(Math.floor(Date.now() / 1000));
+
+    const other = await request(
+      "POST",
+      "/v1/refunds",
+      "payment_intent=pi_fake_pending_other&amount=630",
+    );
+    expect((await other.json()) as { status: string }).toEqual({
+      id: "re_e2e_2",
+      object: "refund",
+      status: "succeeded",
+      amount: 630,
+      payment_intent: "pi_fake_pending_other",
+      created: expect.any(Number),
+    });
+  });
+
+  it("请求体非 JSON / 缺字段 / 非字符串 / 空串回 400，不登记：之后该 PaymentIntent 仍回 succeeded", async () => {
+    routeStripeRefunds(stub);
+    for (const body of [
+      "not json",
+      JSON.stringify({}),
+      JSON.stringify({ paymentIntentId: 42 }),
+      JSON.stringify({ paymentIntentId: "" }),
+    ]) {
+      expect((await registerPendingIntent(body)).status).toBe(400);
+    }
+    const refund = await request(
+      "POST",
+      "/v1/refunds",
+      "payment_intent=pi_fake_pending_2&amount=12000",
+    );
+    expect(((await refund.json()) as { status: string }).status).toBe(
+      "succeeded",
+    );
   });
 });
 

@@ -497,7 +497,8 @@ async function main(): Promise<number> {
       // 路径也不看收款开关：webhook 触发的退款（refundFailedJobPayment、
       // refundTopUp）和付款方式页的 intent=remove（detach）；现有 e2e 都
       // 走不到，将来走到的话 POST /v1/refunds 会被 routeStripeRefunds 的
-      // 成功桩接住（一律回成功），其余接口回 503，都不会打到真 Stripe。
+      // 桩接住（默认回 succeeded，控制路由登记过的 PaymentIntent 回
+      // pending，#2977），其余接口回 503，都不会打到真 Stripe。
       STRIPE_SECRET_KEY: "sk_test_e2e",
       STRIPE_PUBLISHABLE_KEY: "pk_test_e2e",
       STRIPE_WEBHOOK_SECRET: "whsec_e2e",
