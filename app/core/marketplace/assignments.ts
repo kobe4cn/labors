@@ -62,7 +62,9 @@ import { requireBanTarget } from "./worker-ban";
  * #1049 的 Priority Window 内 Tier 不够（由命令层判定抛出）、
  * #747 的 Worker 被 Ban（#1960）、身份核验未通过（#2519，由命令层判定
  * 抛出，ADR 0021）、#2757 的签证到期早于 Time Window 结束（由命令层
- * 判定抛出，ADR 0023）、#2659 的本 Job 已判 No-show。
+ * 判定抛出，ADR 0023）、#2659 的本 Job 已判 No-show、工作权利（签证）
+ * 已过期（#3029，由命令层判定抛出：已核验但签证过期的 Worker 不再归为
+ * 未核验，单独成受限原因）。
  */
 export type GrabRejectedCode =
   | "timeWindowOverlap"
@@ -74,6 +76,7 @@ export type GrabRejectedCode =
   | "openPhase"
   | "banned"
   | "identityUnverified"
+  | "workRightsExpired"
   | "visaExpiresBeforeJob"
   | "noShowOnThisJob";
 
@@ -95,6 +98,8 @@ const GRAB_REJECT_MESSAGES: Record<GrabRejectedCode, string> = {
   banned: "worker is banned from grabbing new jobs",
   identityUnverified:
     "worker has no current verified identity",
+  workRightsExpired:
+    "worker's work rights (visa) have expired",
   visaExpiresBeforeJob:
     "worker's visa expires before the job's time window ends",
   noShowOnThisJob:

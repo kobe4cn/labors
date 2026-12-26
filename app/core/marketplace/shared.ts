@@ -12,6 +12,7 @@ import type {
 } from "../ports";
 import { smsFailureLabel } from "../sms-failure-label";
 import { hasPendingVariation } from "../variation";
+import { warrantyEndsAt } from "../warranty";
 import type { MarketplaceContext } from "./context";
 
 /**
@@ -153,7 +154,60 @@ export async function completeAcceptance(
     const errorName = error instanceof Error ? error.name : typeof error;
     console.error(`notification jobAccepted ${current.id}: ${errorName}`);
   }
+  // 自动验收（R5-02）再给发单方一侧发「已自动验收」通知；手动验收不发
+  // ——发单方自己刚操作完，再发一条自动验收反而误导。
+  if (auto) {
+    await publishAutoAcceptedToRequester(ctx, current, now, job);
+  }
   return next;
+}
+
+/**
+ * 自动验收后给发单方一侧发 jobAutoAcceptedRequester（R5-02）：收件人由
+ * recipientsFor 现查（口径同 publishDisputeToEach 的 requesterSide），
+ * 查库抛错只记一条日志、不往外抛——autoAcceptDue 在 advanceToNow 的
+ * 推进里跑，落库后再抛会中断整轮推进，而这条已经 accepted，下一轮不会
+ * 重发。每个收件人单独 try/catch（#536，决定见 #468 的评论），publish
+ * 失败只记一条日志，一个失败不挡后面的收件人，也不影响 Acceptance
+ * 结果。质保到期日用验收时刻算（warrantyEndsAt 纯函数，与发单方 Job
+ * 详情页同口径），没有 Category 快照或 warrantyDays <= 0 时为 null，
+ * 展示层换不带日期的文案。
+ */
+async function publishAutoAcceptedToRequester(
+  ctx: MarketplaceContext,
+  assignment: Pick<Assignment, "id" | "jobId" | "requesterId">,
+  acceptedAt: Date,
+  job: Pick<Job, "category">,
+): Promise<void> {
+  const warrantyEndsOn = warrantyEndsAt(
+    acceptedAt,
+    job.category?.warrantyDays,
+  );
+  let recipients: ReadonlyArray<string>;
+  try {
+    recipients = await recipientsFor(ctx, assignment.requesterId, assignment.jobId);
+  } catch (error) {
+    const errorName = error instanceof Error ? error.name : typeof error;
+    console.error(
+      `notification jobAutoAcceptedRequester ${assignment.id}: ${errorName}`,
+    );
+    return;
+  }
+  for (const userId of recipients) {
+    try {
+      await ctx.notifier.publish(userId, {
+        kind: "jobAutoAcceptedRequester",
+        jobId: assignment.jobId,
+        assignmentId: assignment.id,
+        warrantyEndsOn,
+      });
+    } catch (error) {
+      const errorName = error instanceof Error ? error.name : typeof error;
+      console.error(
+        `notification jobAutoAcceptedRequester ${assignment.id}: ${errorName}`,
+      );
+    }
+  }
 }
 
 /**

@@ -43,9 +43,15 @@ import {
   abandon,
   cancelE2eJob,
   checkIn,
+  confirmMoneyVerdict,
   grab,
+  grabAndCheckIn,
+  orderRework,
   publishE2eJob,
+  raiseE2eDisputeWithPhoto,
+  rejectOnce,
   submitEvidence,
+  submitMoneyVerdict,
 } from "./support/flow";
 import { pngSize } from "./support/job-map";
 import { switchLang } from "./support/lang";
@@ -549,8 +555,8 @@ const AUTO_CANCEL_JOB_TITLE = "E2E operator job auto-cancel job";
 
 type Lang = (typeof LANGS)[number];
 
-/** 取消场景的事件表期望：三行（Grab / 触发行 / 取消行）。 */
-type CancelExpectation = {
+/** 事件表一行块的期望：事件 / 相关人 / 详情三列整列文案（时间列只断非空）。 */
+type EventTableExpectation = {
   labels: Record<Lang, readonly string[]>;
   persons: Record<Lang, readonly string[]>;
   details: Record<Lang, readonly string[]>;
@@ -558,7 +564,7 @@ type CancelExpectation = {
 
 /** 场景 ① 的金额来自真实拆分：价格 12000、general-repair 的 Call-out
  *  Fee 4000 → 退款 8000、Call-out 4000（Service Fee 不动，ADR 0004）。 */
-const CHECKED_IN_CANCEL: CancelExpectation = {
+const CHECKED_IN_CANCEL: EventTableExpectation = {
   labels: {
     en: ["Grab", "Checked in", "Cancelled"],
     "zh-CN": ["抢单", "到场签到", "取消"],
@@ -580,7 +586,7 @@ const CHECKED_IN_CANCEL: CancelExpectation = {
 /** 场景 ② 的全额退款 = 价格 12000 + Service Fee 600 + 支付手续费 370
  *  （SECURED、FEE 与 PAYMENT_FEE 三项都退，ADR 0022 / 0033，#2996）；
  *  相关人是系统文案，不显示 Worker 或 Requester 名。 */
-const AUTO_CANCEL: CancelExpectation = {
+const AUTO_CANCEL: EventTableExpectation = {
   labels: {
     en: ["Grab", "No-show", "Cancelled"],
     "zh-CN": ["抢单", "已判定 No-show", "取消"],
@@ -597,7 +603,7 @@ const AUTO_CANCEL: CancelExpectation = {
 
 /** Grab 前取消：没有 Assignment，只有取消一行；退款 = 价格 12000 +
  *  Service Fee 600 + 支付手续费 370（ADR 0033，#2996），不含 Call-out。 */
-const PRE_GRAB_CANCEL: CancelExpectation = {
+const PRE_GRAB_CANCEL: EventTableExpectation = {
   labels: { en: ["Cancelled"], "zh-CN": ["取消"] },
   persons: { en: ["E2E Requester"], "zh-CN": ["E2E Requester"] },
   details: {
@@ -607,14 +613,14 @@ const PRE_GRAB_CANCEL: CancelExpectation = {
 };
 
 /**
- * 取消场景的事件表逐格断言：行数与期望一致，事件 / 相关人 / 详情三列
- * 整列文案，时间列逐格非空（自动取消的时刻随跑变）。调用方保证已登录
- * Operator、停在 Job 详情页、界面语言是 lang。
+ * 事件表的逐格断言（#2824 起各场景组共用）：行数与期望一致，事件 /
+ * 相关人 / 详情三列整列文案，时间列逐格非空（自动取消的时刻随跑变）。
+ * 调用方保证已登录 Operator、停在 Job 详情页、界面语言是 lang。
  */
-async function expectCancelEventTable(
+async function expectEventRowsTable(
   page: Page,
   lang: Lang,
-  expected: CancelExpectation,
+  expected: EventTableExpectation,
 ): Promise<void> {
   const section = page
     .getByRole("heading", { level: 2, name: HEADING[lang], exact: true })
@@ -637,18 +643,18 @@ async function expectCancelEventTable(
   );
 }
 
-/** 取消场景：先切语言再逐格断言（写法同 expectEventTableBothLangs）。 */
-async function expectCancelEventTableBothLangs(
+/** 先切语言再逐格断言（写法同 expectEventTableBothLangs）。 */
+async function expectEventRowsTableBothLangs(
   page: Page,
   jobPath: string,
-  expected: CancelExpectation,
+  expected: EventTableExpectation,
 ): Promise<void> {
   await page.goto(jobPath);
   await switchLang(page, "en", jobPath);
-  await expectCancelEventTable(page, "en", expected);
+  await expectEventRowsTable(page, "en", expected);
   await switchLang(page, "zh-CN", jobPath);
   await page.goto(jobPath);
-  await expectCancelEventTable(page, "zh-CN", expected);
+  await expectEventRowsTable(page, "zh-CN", expected);
 }
 
 let operatorState2824: StorageState;
@@ -776,7 +782,7 @@ test.describe.serial("运营 Job 详情页事件记录：取消（#2824）", () 
       browser,
       { viewport: DESKTOP, storageState: operatorState2824 },
       async (page) => {
-        await expectCancelEventTableBothLangs(
+        await expectEventRowsTableBothLangs(
           page,
           `/operator/jobs/${cancelJob2824!.id}`,
           CHECKED_IN_CANCEL,
@@ -792,7 +798,7 @@ test.describe.serial("运营 Job 详情页事件记录：取消（#2824）", () 
       browser,
       { viewport: DESKTOP, storageState: financeState2824 },
       async (page) => {
-        await expectCancelEventTableBothLangs(
+        await expectEventRowsTableBothLangs(
           page,
           `/operator/jobs/${cancelJob2824!.id}`,
           CHECKED_IN_CANCEL,
@@ -808,7 +814,7 @@ test.describe.serial("运营 Job 详情页事件记录：取消（#2824）", () 
       browser,
       { viewport: DESKTOP, storageState: operatorState2824 },
       async (page) => {
-        await expectCancelEventTableBothLangs(
+        await expectEventRowsTableBothLangs(
           page,
           `/operator/jobs/${autoCancelJob2824!.id}`,
           AUTO_CANCEL,
@@ -833,7 +839,7 @@ test.describe.serial("运营 Job 详情页事件记录：取消（#2824）", () 
       browser,
       { viewport: DESKTOP, storageState: operatorState2824 },
       async (page) => {
-        await expectCancelEventTableBothLangs(
+        await expectEventRowsTableBothLangs(
           page,
           `/operator/jobs/${preGrab.id}`,
           PRE_GRAB_CANCEL,
@@ -946,5 +952,258 @@ test.describe.serial("运营 Job 详情页事件记录：取消（#2824）", () 
         }
       }
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #3024：Dispute 与返修申请的事件行（UAT R5-03 N2）。两张单各走一条链：
+// ① 打回 → Worker 发起 Dispute → Operator 下 Rework：「提交完工凭证」后
+//    多「Dispute 提交」（相关人 = 发起的 Worker）与「返工指令」（相关人
+//    = 下令的 Operator）两行；disputed → rejected 的转移保留 disputedAt，
+//    两行的时刻都落得下来。
+// ② 打回 → Worker 发起 Dispute → general 提交全额退 Requester 的资金类
+//    裁决 → finance 确认（四眼）：依次多「裁决提交」「财务确认」「裁决
+//    生效」三行，相关人分别是提交运营、确认财务、提交运营（确认与生效
+//    同一时刻，财务确认按 KIND_ORDER 排前）。裁决选 refundRequester：
+//    payWorker / split 会写 PAYABLE，改坏按文件名排在后面的
+//    payout-walkthrough 的行数断言；refundRequester 不写 PAYABLE，只在
+//    确认时给 Worker 记一次 Reliability 扣分——Worker 每轮换新号。
+// 断言口径同 #2824：general Operator 中英逐格，时间列只断非空。
+// ---------------------------------------------------------------------------
+
+/** #3024 固定账号（新号段 2826，避开既有场景的号段）。 */
+const REQUESTER_3024_ID = "requester-3024";
+const REQUESTER_3024_PHONE = "+642100282600";
+const OPERATOR_3024_ID = "operator-3024";
+const OPERATOR_3024_PHONE = "+642100282601";
+const FINANCE_3024_ID = "operator-3024-finance";
+const FINANCE_3024_PHONE = "+642100282602";
+/** refundRequester 确认时扣 Worker Reliability（#437）：每轮换新号。 */
+const WORKER_3024_ID = `worker-3024-${RUN_KEY}`;
+const WORKER_3024_PHONE = `+64210033${(parseInt(RUN_KEY, 36) % 1_000_000)
+  .toString()
+  .padStart(6, "0")}`;
+const REWORK_JOB_TITLE_3024 = "E2E operator job dispute rework job";
+const VERDICT_JOB_TITLE_3024 = "E2E operator job money verdict job";
+
+/** 场景 ① 的事件表期望：五行，Check-in 与凭证都没带定位。 */
+const REWORK_EVENTS_3024: EventTableExpectation = {
+  labels: {
+    en: [
+      "Grab",
+      "Checked in",
+      "Completion evidence submitted",
+      "Dispute raised",
+      "Rework ordered",
+    ],
+    "zh-CN": ["抢单", "到场签到", "提交完工凭证", "Dispute 提交", "返工指令"],
+  },
+  persons: {
+    en: [
+      "E2E Worker B",
+      "E2E Worker B",
+      "E2E Worker B",
+      "E2E Worker B",
+      "E2E Operator 3024",
+    ],
+    "zh-CN": [
+      "E2E Worker B",
+      "E2E Worker B",
+      "E2E Worker B",
+      "E2E Worker B",
+      "E2E Operator 3024",
+    ],
+  },
+  details: {
+    en: [
+      "—",
+      EVIDENCE_NO_LOCATION.en,
+      EVIDENCE_NO_LOCATION.en,
+      "—",
+      "—",
+    ],
+    "zh-CN": [
+      "—",
+      EVIDENCE_NO_LOCATION["zh-CN"],
+      EVIDENCE_NO_LOCATION["zh-CN"],
+      "—",
+      "—",
+    ],
+  },
+};
+
+/** 场景 ② 的事件表期望：七行，末三行是裁决链（提交 → 确认 → 生效）。 */
+const VERDICT_EVENTS_3024: EventTableExpectation = {
+  labels: {
+    en: [
+      "Grab",
+      "Checked in",
+      "Completion evidence submitted",
+      "Dispute raised",
+      "Verdict submitted",
+      "Verdict confirmed",
+      "Dispute resolved",
+    ],
+    "zh-CN": [
+      "抢单",
+      "到场签到",
+      "提交完工凭证",
+      "Dispute 提交",
+      "裁决提交",
+      "财务确认",
+      "裁决生效",
+    ],
+  },
+  persons: {
+    en: [
+      "E2E Worker 3024",
+      "E2E Worker 3024",
+      "E2E Worker 3024",
+      "E2E Worker 3024",
+      "E2E Operator 3024",
+      "E2E Finance 3024",
+      "E2E Operator 3024",
+    ],
+    "zh-CN": [
+      "E2E Worker 3024",
+      "E2E Worker 3024",
+      "E2E Worker 3024",
+      "E2E Worker 3024",
+      "E2E Operator 3024",
+      "E2E Finance 3024",
+      "E2E Operator 3024",
+    ],
+  },
+  details: {
+    en: [
+      "—",
+      EVIDENCE_NO_LOCATION.en,
+      EVIDENCE_NO_LOCATION.en,
+      "—",
+      "—",
+      "—",
+      "—",
+    ],
+    "zh-CN": [
+      "—",
+      EVIDENCE_NO_LOCATION["zh-CN"],
+      EVIDENCE_NO_LOCATION["zh-CN"],
+      "—",
+      "—",
+      "—",
+      "—",
+    ],
+  },
+};
+
+let operatorState3024: StorageState;
+let reworkJob3024: Job | undefined;
+let verdictJob3024: Job | undefined;
+
+test.describe.serial("运营 Job 详情页事件记录：Dispute 与返修申请（#3024）", () => {
+  test.beforeAll(async ({ browser }) => {
+    test.setTimeout(240_000);
+    const requester = await ensureUser({
+      id: REQUESTER_3024_ID,
+      phone: REQUESTER_3024_PHONE,
+      role: "requester",
+    });
+    await ensureUser({
+      id: WORKER_B_ID,
+      phone: WORKER_B_PHONE,
+      role: "worker",
+      displayName: "E2E Worker B",
+    });
+    await ensureUser({
+      id: WORKER_3024_ID,
+      phone: WORKER_3024_PHONE,
+      role: "worker",
+      displayName: "E2E Worker 3024",
+    });
+    await ensureUser({
+      id: OPERATOR_3024_ID,
+      phone: OPERATOR_3024_PHONE,
+      role: "operator",
+      operatorPermission: "general",
+      displayName: "E2E Operator 3024",
+    });
+    await ensureUser({
+      id: FINANCE_3024_ID,
+      phone: FINANCE_3024_PHONE,
+      role: "operator",
+      operatorPermission: "finance",
+      displayName: "E2E Finance 3024",
+    });
+
+    // 场景 ①：发布 → Grab + 签到 → 交证据 → Requester 打回一次 → Worker
+    // 发起 Dispute → Operator 下 Rework（disputed → rejected，留痕在
+    // reworkOrderedAt/By，disputedAt 保留给「Dispute 提交」行）。
+    reworkJob3024 = await publishE2eJob(requester.id, REWORK_JOB_TITLE_3024);
+    const rework = await grabAndCheckIn(WORKER_B_ID, reworkJob3024.id);
+    await submitEvidence(WORKER_B_ID, rework.id);
+    await rejectOnce(requester.id, rework.id);
+    await raiseE2eDisputeWithPhoto(WORKER_B_ID, rework.id);
+    // 留痕钉住时间线两行的数据来源：返工指令取 reworkOrderedAt/By，
+    // Dispute 提交的时刻取 Assignment.disputedAt（Rework 保留不清零）。
+    const reworkRecord = await orderRework(OPERATOR_3024_ID, rework.id);
+    expect(reworkRecord.reworkOrderedBy).toBe(OPERATOR_3024_ID);
+    expect(reworkRecord.reworkOrderedAt).toBeInstanceOf(Date);
+    const reworkAssignment = await repo.getAssignment(rework.id);
+    expect(reworkAssignment?.disputedAt).toBeInstanceOf(Date);
+
+    // 场景 ②：同一条打回链走完后，general 提交 refundRequester 裁决、
+    // finance 确认（确认人 ≠ 提交人）：confirmedAt 与 resolvedAt 同一笔
+    // 写入，Assignment 保持 disputed 但已结案。
+    verdictJob3024 = await publishE2eJob(requester.id, VERDICT_JOB_TITLE_3024);
+    const verdict = await grabAndCheckIn(WORKER_3024_ID, verdictJob3024.id);
+    await submitEvidence(WORKER_3024_ID, verdict.id);
+    await rejectOnce(requester.id, verdict.id);
+    await raiseE2eDisputeWithPhoto(WORKER_3024_ID, verdict.id);
+    await submitMoneyVerdict(OPERATOR_3024_ID, verdict.id, {
+      kind: "refundRequester",
+    });
+    // 留痕钉住末三行的数据来源：提交人、确认人与结案时刻（= 确认时刻）。
+    const verdictRecord = await confirmMoneyVerdict(FINANCE_3024_ID, verdict.id);
+    expect(verdictRecord.submittedBy).toBe(OPERATOR_3024_ID);
+    expect(verdictRecord.confirmedBy).toBe(FINANCE_3024_ID);
+    expect(verdictRecord.resolvedAt).toBeInstanceOf(Date);
+
+    operatorState3024 = await loginAndSaveState(
+      browser,
+      OPERATOR_3024_PHONE,
+      "/operator/jobs",
+    );
+  });
+
+  test("general Operator：Dispute 提交与返工指令两行显示发起 Worker 与下令运营（中英）", async ({
+    browser,
+  }) => {
+    await withContext(
+      browser,
+      { viewport: DESKTOP, storageState: operatorState3024 },
+      async (page) => {
+        await expectEventRowsTableBothLangs(
+          page,
+          `/operator/jobs/${reworkJob3024!.id}`,
+          REWORK_EVENTS_3024,
+        );
+      },
+    );
+  });
+
+  test("general Operator：资金裁决经财务确认后依次显示裁决提交、财务确认、裁决生效（中英）", async ({
+    browser,
+  }) => {
+    await withContext(
+      browser,
+      { viewport: DESKTOP, storageState: operatorState3024 },
+      async (page) => {
+        await expectEventRowsTableBothLangs(
+          page,
+          `/operator/jobs/${verdictJob3024!.id}`,
+          VERDICT_EVENTS_3024,
+        );
+      },
+    );
   });
 });

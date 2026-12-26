@@ -46,6 +46,27 @@ describe("notificationHref：Requester 的跳转表", () => {
     expect(notificationHref("requester", event)).toBe("/requester/jobs/j-62");
   });
 
+  it("jobAutoAcceptedRequester → /requester/jobs/:jobId（R5-02，两种文案键跳同一个详情页）", () => {
+    const withWarranty: NotificationEvent = {
+      kind: "jobAutoAcceptedRequester",
+      jobId: "j-70",
+      assignmentId: "a-70",
+      warrantyEndsOn: "2027-01-10",
+    };
+    expect(notificationHref("requester", withWarranty)).toBe(
+      "/requester/jobs/j-70",
+    );
+    const noWarranty: NotificationEvent = {
+      kind: "jobAutoAcceptedRequester",
+      jobId: "j-70",
+      assignmentId: "a-70",
+      warrantyEndsOn: null,
+    };
+    expect(notificationHref("requester", noWarranty)).toBe(
+      "/requester/jobs/j-70",
+    );
+  });
+
   it("paymentVerificationRequired → 该 Organization 的付款方式页（#1449）", () => {
     const event: NotificationEvent = {
       kind: "paymentVerificationRequired",
@@ -366,6 +387,16 @@ describe("notificationHref：Worker 的跳转表", () => {
     expect(notificationHref("worker", event)).toBeNull();
   });
 
+  it("jobAutoAcceptedRequester：Worker → null（自动验收通知只发给发单方一侧，R5-02）", () => {
+    const event: NotificationEvent = {
+      kind: "jobAutoAcceptedRequester",
+      jobId: "j-71",
+      assignmentId: "a-71",
+      warrantyEndsOn: "2027-01-10",
+    };
+    expect(notificationHref("worker", event)).toBeNull();
+  });
+
   it("paymentVerificationRequired：Worker → null（付款方式页只对管理员开放，#1449）", () => {
     const event: NotificationEvent = {
       kind: "paymentVerificationRequired",
@@ -656,6 +687,25 @@ describe("notificationTextKey：每种 kind 一个文案键", () => {
     expect(
       notificationTextKey({ kind: "jobNoShowAutoCancelled", jobId: "j" }),
     ).toBe("notifications.event.jobNoShowAutoCancelled");
+  });
+
+  it("jobAutoAcceptedRequester：带质保期与无质保期各一条文案（R5-02）", () => {
+    expect(
+      notificationTextKey({
+        kind: "jobAutoAcceptedRequester",
+        jobId: "j",
+        assignmentId: "a",
+        warrantyEndsOn: "2027-01-10",
+      }),
+    ).toBe("notifications.event.jobAutoAcceptedRequester");
+    expect(
+      notificationTextKey({
+        kind: "jobAutoAcceptedRequester",
+        jobId: "j",
+        assignmentId: "a",
+        warrantyEndsOn: null,
+      }),
+    ).toBe("notifications.event.jobAutoAcceptedRequesterNoWarranty");
   });
 
   it("paymentVerificationRequired（#1449）", () => {
