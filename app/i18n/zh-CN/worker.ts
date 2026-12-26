@@ -572,9 +572,16 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.earnings.list.empty": "还没有接的单",
   "worker.earnings.list.emptyDescription":
     "每个接过的工单会和它的资金状态一起列在这里。",
-  // 行金额是工单标价、不是账本实额（#1707）：调整类条目只在上方汇总里。
+  // 行内分项（#2811）：非 0 的分项逐行列在该行金额下方，之和等于行金额；
+  // 术语按 terms.ts：Variation、Call-out Fee 保留英文。
+  "worker.earnings.list.breakdown.jobPrice": "工单价格",
+  "worker.earnings.list.breakdown.variation": "Variation",
+  "worker.earnings.list.breakdown.callOutFee": "Call-out Fee",
+  "worker.earnings.list.breakdown.other": "其他调整",
+  // 行金额是这一单进账的金额（#2811）：分项之和等于行金额；Recovery 扣回
+  // 在打款批次里扣，不在按单列表里。
   "worker.earnings.list.note":
-    "金额为工单标价；Variation、扣回、Additional Bonus、返修费等调整只计入上方汇总。",
+    "每行金额是这一单进账的金额，下方分项相加等于行金额；Recovery 扣回（在打款批次里扣）和 Additional Bonus 不在按单列表里，只计入上方汇总。",
   "worker.earnings.fundStatus.locked": "已锁定",
   "worker.earnings.fundStatus.payable": "待打款",
   "worker.earnings.fundStatus.inTransfer": "转账中",
