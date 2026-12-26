@@ -4072,6 +4072,20 @@ test.describe.serial("主链路", () => {
       amount: assertCents(8000),
       reference: "re_e2e_2335_price",
     });
+    // 支付手续费随整单退款一起退（ADR 0033，#2996）：这笔也全额退出，
+    // 和平台服务费一样进「已退款」卡，不留在处理中。
+    const paymentFeeEntry = entries.find(
+      (entry) => entry.memo === "Refund Payment Fee",
+    );
+    if (paymentFeeEntry !== undefined) {
+      await repo.recordGatewayRefund({
+        ledgerEntryId: paymentFeeEntry.id,
+        jobId: job.id,
+        paymentIntentId,
+        amount: assertCents(paymentFeeEntry.amount),
+        reference: "re_e2e_2335_payment_fee",
+      });
+    }
     await repo.recordGatewayRefundShortfall({
       ledgerEntryId: priceEntry.id,
       jobId: job.id,

@@ -998,7 +998,8 @@ describe("/operator/jobs/:jobId loader：取消事件下发（#2824）", () => {
     const { route } = await loadRoute();
     // 判定 20:30 → 自动取消时限 = min(判定 + 2h, 窗口结束 22:00) = 22:00；
     // 分录落在时限上 → 系统自动取消。Refund Secured + Service Fee
-    //（ADR 0022：No-show 全额退款）→ 12_000 + 600。
+    //（ADR 0022：No-show 全额退款）+ Refund Payment Fee（ADR 0033）→
+    // 12_000 + 600 + 370 = 12_970（#2996：退款金额按三项合计）。
     const T_AUTO = new Date("2027-01-08T22:00:00Z");
     const job = await seedCancelledJob(
       (jobId) => [
@@ -1018,6 +1019,14 @@ describe("/operator/jobs/:jobId loader：取消事件下发（#2824）", () => {
           jobId,
           memo: "Refund Service Fee",
         },
+        {
+          at: T_AUTO,
+          from: "PAYMENT_FEE",
+          to: "REQUESTER:requester-1",
+          amount: 370,
+          jobId,
+          memo: "Refund Payment Fee",
+        },
       ],
       { noShowAt: new Date("2027-01-08T20:30:00Z") },
     );
@@ -1029,7 +1038,7 @@ describe("/operator/jobs/:jobId loader：取消事件下发（#2824）", () => {
       label: "Cancelled",
       time: "9 Jan 2027, 11:00 am",
       person: "System auto-cancel (No-show)",
-      detail: "Refund NZ$126.00 · Full refund",
+      detail: "Refund NZ$129.70 · Full refund",
     });
   });
 

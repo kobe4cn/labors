@@ -84,12 +84,14 @@ const KIND_ORDER: Record<OperatorJobEventKind, number> = {
 
 /** 取消会写的账本分录 memo（精确匹配）：Grab 后取消与免责退出写前两种
  *（callOutSettlementEntries，金额为 0 的那笔不写），Grab 前取消与
- * No-show 取消写后两种（refundEntriesForJob）。放弃退款的 memo 是
+ * No-show 取消写后三种（refundEntriesForJob，支付手续费随整单退款一起
+ * 退，ADR 0033）。放弃退款的 memo 是
  * "Refund Secured Amount (Abandonment)"，不在这组里——它不是取消。 */
 const POST_GRAB_CANCEL_MEMOS = ["Refund", "Call-out Fee"] as const;
 const FULL_REFUND_MEMOS = [
   "Refund Secured Amount",
   "Refund Service Fee",
+  "Refund Payment Fee",
 ] as const;
 
 /** 本 Job 账本里 memos 中的最后一条分录的时刻（按数组顺序，同 seq；
@@ -144,8 +146,9 @@ function cancelBy(
  *   Call-out Fee，按 postGrabCancelAmounts 取数，Service Fee 不退
  *  （ADR 0004）；
  * - Grab 前取消与 No-show 取消（refundEntriesForJob）：整单退款，按
- *   expiredRefundAmounts 取数——它取两种 memo 各自的最后一条，降价写
- *   的同 memo 分录不会混进来；价格与 Service Fee 全退（ADR 0022）。
+ *   expiredRefundAmounts 取数——它取各种 memo 各自的最后一条，降价写
+ *   的同 memo 分录不会混进来；价格与 Service Fee 全退（ADR 0022），
+ *   支付手续费也退（ADR 0033），退款金额按三项合计（#2996）。
  * 一条匹配分录都没有的已取消单（脏数据兜底）：at 为 null、金额为 0。
  */
 function cancelEvent(
@@ -169,7 +172,8 @@ function cancelEvent(
   } else if (expired !== null) {
     at = lastEntryAt(job.id, ledger, FULL_REFUND_MEMOS) ?? null;
     money = {
-      refundCents: expired.jobPriceCents + expired.serviceFeeCents,
+      refundCents:
+        expired.jobPriceCents + expired.serviceFeeCents + expired.paymentFeeCents,
       callOutCents: 0,
       fullRefund: true,
     };

@@ -675,6 +675,10 @@ test("按资金来源拆退（#2090）：取消后退款分录只有 gateway_ref
     paid.paymentIntent,
     securedRefund.amount - topUpShare,
   );
+  // 支付手续费随整单退款一起退（ADR 0033，#2996）：这条分录也退满，
+  // 否则第三行留在 Refund processing。
+  const paymentFeeRefund = refundEntryOf(ledger, job.id, "Refund Payment Fee");
+  await part(paymentFeeRefund, paid.paymentIntent, paymentFeeRefund.amount);
   await page.reload();
   await expect(statusBadge(page, "Cancelled")).toBeVisible();
   await expectRefundCardRows(page, securedRefund, feeRefund);
