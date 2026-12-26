@@ -10,7 +10,11 @@ import { describe, expect, it } from "vitest";
 
 import OperatorJobLedgerPage from "./operator.jobs.$jobId.ledger";
 import type { Lang } from "../i18n";
-import type { JobLedgerRow, JobLedgerTotals } from "../operator/job-ledger";
+import type {
+  JobLedgerRefundStatus,
+  JobLedgerRow,
+  JobLedgerTotals,
+} from "../operator/job-ledger";
 
 const ROUTE_ID = "routes/operator.jobs.$jobId.ledger";
 
@@ -68,6 +72,103 @@ const ZERO_TOTALS: JobLedgerTotals = {
   serviceFeeCents: 0,
   paymentFeeCents: 0,
 };
+
+/** 状态单元格是每行最后一列；行用唯一的 atText 定位（表头没有 atText）。 */
+function statusCellOf(html: string, atText: string): string {
+  const tr = html.split("<tr").find((chunk) => chunk.includes(atText));
+  if (tr === undefined) return "";
+  const tds = [...tr.matchAll(/<td[^>]*>[\s\S]*?<\/td>/g)].map((m) => m[0]);
+  return tds[tds.length - 1] ?? "";
+}
+
+/** failed / canceled 网关退款的行（#2999）：纯失败（全部金额失败）与
+ *  一成一败（拆分路径，已退与失败并存）各一条。 */
+function failedRefundRows(
+  refund: JobLedgerRefundStatus,
+  id: string,
+): RowData[] {
+  return [
+    {
+      id,
+      typeKey: "refund",
+      rawMemo: null,
+      amountCents: refund.refundedCents + refund.failedCents,
+      fromKind: "secured",
+      toKind: "requester",
+      refund,
+      payout: null,
+      atText: "2027-01-02 10:00",
+    },
+  ];
+}
+
+describe("/operator/jobs/:jobId/ledger 渲染：退款失败（#2999）", () => {
+  const pureFailed: JobLedgerRefundStatus = {
+    state: "failed",
+    refundedCents: 0,
+    processingCents: 0,
+    notAutoRefundedCents: 0,
+    failedCents: 12000,
+  };
+  const mixedFailed: JobLedgerRefundStatus = {
+    state: "failed",
+    refundedCents: 7000,
+    processingCents: 0,
+    notAutoRefundedCents: 0,
+    failedCents: 5000,
+  };
+
+  it("zh-CN 纯失败：状态单元格是 退款失败，不含 待派发 / 已退", () => {
+    const html = renderPage("zh-CN", {
+      rows: failedRefundRows(pureFailed, "fr-1"),
+      totals: ZERO_TOTALS,
+    });
+
+    // 单元格存在且唯一：整页只有这一处「退款失败」，且在状态列里。
+    const texts = html.match(/退款失败/g) ?? [];
+    expect(texts).toHaveLength(1);
+    const cell = statusCellOf(html, "2027-01-02 10:00");
+    expect(cell).toContain("退款失败");
+    expect(cell).not.toContain("待派发");
+    expect(cell).not.toContain("已退");
+  });
+
+  it("en 纯失败：状态单元格是 Refund failed，不含 Awaiting dispatch / Refunded", () => {
+    const html = renderPage("en", {
+      rows: failedRefundRows(pureFailed, "fr-2"),
+      totals: ZERO_TOTALS,
+    });
+
+    const texts = html.match(/Refund failed/g) ?? [];
+    expect(texts).toHaveLength(1);
+    const cell = statusCellOf(html, "2027-01-02 10:00");
+    expect(cell).toContain("Refund failed");
+    expect(cell).not.toContain("Awaiting dispatch");
+    expect(cell).not.toContain("Refunded");
+  });
+
+  it("zh-CN 一成一败：同一单元格 已退金额 · 退款失败金额，不含 待派发", () => {
+    const html = renderPage("zh-CN", {
+      rows: failedRefundRows(mixedFailed, "fr-3"),
+      totals: ZERO_TOTALS,
+    });
+
+    const cell = statusCellOf(html, "2027-01-02 10:00");
+    expect(cell).toContain("已退 NZ$70.00 · 退款失败 NZ$50.00");
+    expect(cell).not.toContain("待派发");
+  });
+
+  it("en 一成一败：同一单元格 {refunded} refunded · {failed} refund failed", () => {
+    const html = renderPage("en", {
+      rows: failedRefundRows(mixedFailed, "fr-4"),
+      totals: ZERO_TOTALS,
+    });
+
+    const cell = statusCellOf(html, "2027-01-02 10:00");
+    expect(cell).toContain("NZ$70.00 refunded · NZ$50.00 refund failed");
+    expect(cell).not.toContain("Awaiting dispatch");
+  });
+});
 
 describe("/operator/jobs/:jobId/ledger 渲染：「其他」类型带 memo", () => {
   it("en：半角括号 Other (memo)，没有全角括号", () => {
@@ -128,6 +229,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：支付手续费（#2995）", () 
         refundedCents: 0,
         processingCents: 440,
         notAutoRefundedCents: 0,
+        failedCents: 0,
       },
       payout: null,
       atText: "2027-01-02 10:00",

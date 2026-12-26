@@ -389,3 +389,104 @@ describe("/operator/jobs/:jobId/ledger loader：权限门禁", () => {
     ]);
   });
 });
+
+// failed / canceled 的网关退款（未作废）在运营资金流水页单独下发
+// 「退款失败」状态（#2999），金额不计入已退 / 待派发；原路径与拆分路径
+// 一致。记录经 recordGatewayRefund / recordGatewayRefundPart 写入，状态
+// 由 recordGatewayRefundEvent 的事件行给出（读侧按退款号填 gatewayStatus）。
+describe("/operator/jobs/:jobId/ledger loader：退款失败（#2999）", () => {
+  /** 夹具退款分录（seedJobWithEntries 的最后一条，Refund 5400）的 id。 */
+  async function refundEntryId(jobId: string): Promise<string> {
+    const entries = await state.repo!.listLedgerEntries();
+    const entry = entries.find(
+      (candidate) => candidate.jobId === jobId && candidate.memo === "Refund",
+    );
+    expect(entry).toBeDefined();
+    return entry!.id;
+  }
+
+  it("原路径 failed：下发 failed，金额全进 failedCents", async () => {
+    const { route } = await loadRoute();
+    const job = await seedJobWithEntries();
+    const repo = state.repo!;
+    const entryId = await refundEntryId(job.id);
+    await repo.recordGatewayRefund({
+      ledgerEntryId: entryId,
+      jobId: job.id,
+      paymentIntentId: "pi_1",
+      amount: 5400,
+      reference: "re_fail_1",
+    });
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_fail_1",
+      paymentIntentId: "pi_1",
+      amount: 5400,
+      origin: "platform",
+      status: "failed",
+      at: new Date("2027-01-04T02:00:00Z"),
+    });
+    const cookie = await createOperator("operator-1", "+64210000004", "finance");
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    expect(data.rows[3]!.refund).toEqual({
+      state: "failed",
+      refundedCents: 0,
+      processingCents: 0,
+      notAutoRefundedCents: 0,
+      failedCents: 5400,
+    });
+    // 退款失败不计入已退 / 待派发两格，合计照旧按分录方向（#2822 口径）。
+    expect(data.totals.refundedCents).toBe(5400);
+  });
+
+  it("拆分路径一成一败：下发 failed，已退与 failedCents 分开", async () => {
+    const { route } = await loadRoute();
+    const job = await seedJobWithEntries();
+    const repo = state.repo!;
+    const entryId = await refundEntryId(job.id);
+    await repo.recordGatewayRefundPart({
+      ledgerEntryId: entryId,
+      jobId: job.id,
+      paymentIntentId: "pi_1",
+      amount: 2700,
+      reference: "re_part_ok",
+      createdAt: new Date("2027-01-04T02:00:00Z"),
+    });
+    await repo.recordGatewayRefundPart({
+      ledgerEntryId: entryId,
+      jobId: job.id,
+      paymentIntentId: "pi_2",
+      amount: 2700,
+      reference: "re_part_bad",
+      createdAt: new Date("2027-01-04T02:01:00Z"),
+    });
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_part_ok",
+      paymentIntentId: "pi_1",
+      amount: 2700,
+      origin: "platform",
+      status: "succeeded",
+      at: new Date("2027-01-04T03:00:00Z"),
+    });
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_part_bad",
+      paymentIntentId: "pi_2",
+      amount: 2700,
+      origin: "platform",
+      status: "failed",
+      at: new Date("2027-01-04T03:01:00Z"),
+    });
+    const cookie = await createOperator("operator-1", "+64210000004", "finance");
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    expect(data.rows[3]!.refund).toEqual({
+      state: "failed",
+      refundedCents: 2700,
+      processingCents: 0,
+      notAutoRefundedCents: 0,
+      failedCents: 2700,
+    });
+  });
+});

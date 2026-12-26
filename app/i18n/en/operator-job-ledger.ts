@@ -47,6 +47,9 @@ export default {
   "operator.jobLedger.refund.awaitingDispatch": "Awaiting dispatch",
   "operator.jobLedger.refund.shortfall": "Shortfall",
   "operator.jobLedger.refund.external": "Registered outside gateway",
+  "operator.jobLedger.refund.failed": "Refund failed",
+  "operator.jobLedger.refund.partialFailed":
+    "{refunded} refunded · {failed} refund failed",
   "operator.jobLedger.refund.partial":
     "{refunded} refunded · {processing} awaiting dispatch",
   "operator.jobLedger.refund.shortfallDetail":

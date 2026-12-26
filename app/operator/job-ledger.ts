@@ -2,10 +2,13 @@
 // 时间正序的列表行（类型、金额、资金方向），并附两类状态：
 // - 退款分录（to=REQUESTER 且 from=SECURED/FEE/PAYMENT_FEE，与退款派发
 //   的纳入口径一致，app/core/refund-dispatch.ts）附网关退款状态：已退 /
-//   待派发 / 差额 / 网关外登记。三格金额直接调 Requester 退款状态页的
-//   refundLineDisplay（app/requester/refund-status.ts），本模块只判断
-//   状态；差额是终态，不再自动派发。网关外登记：退款号出现在
-//   origin=external 的网关事件里（外部回调），覆盖已退状态。
+//   待派发 / 差额 / 网关外登记 / 退款失败。金额直接调 Requester 退款状态
+//   页的 refundLineDisplay（app/requester/refund-status.ts），本模块只判断
+//   状态；差额是终态，不再自动派发。failed / canceled 的网关退款（原
+//   路径或拆分 part，未作废）运营侧单独显示「退款失败」（#2999，不沿用
+//   发单方的「处理中」口径），金额不计入已退 / 待派发，作废后回到待派
+//   发。网关外登记：退款号出现在 origin=external 的网关事件里（外部
+//   回调），覆盖已退状态。
 // - 付 Worker 的分录（to=PAYABLE:<workerId>）附 Payout 信息：批次序号 +
 //   待转账 / 已转账 / 失败；还没进任何批次显示「待打款」。同一分录可能
 //   先失败又重进新批次，按最靠前的状态（paid > pending > failed）、并列
@@ -26,6 +29,7 @@ import type {
   GatewayRefundShortfallRecord,
 } from "../core/ports/ledger";
 import type { WorkerPayoutLine } from "../core/ports/payout";
+import type { GatewayRefundStatus } from "../core/ports/payments";
 import { refundLineDisplay } from "../requester/refund-status";
 
 /** 账户种类：只看前缀，id 不下发；未知前缀归 other。 */
@@ -60,13 +64,16 @@ export type JobLedgerTypeKey =
   | "warrantyRecovery"
   | "other";
 
-/** 网关退款状态：已退 / 待派发 / 差额 / 网关外登记。三个金额互相说明：
- *  分录金额 = 已退 + 待派发 + 差额（差额是终态时待派发为 0）。 */
+/** 网关退款状态：已退 / 待派发 / 差额 / 网关外登记 / 退款失败（#2999）。
+ *  金额互相说明：分录金额 = 已退 + 待派发 + 差额 + 退款失败（差额是终态
+ *  时待派发为 0；退款失败的金额不计入已退 / 待派发，未作废时等运营
+ *  作废后重新派发）。 */
 export type JobLedgerRefundStatus = {
-  state: "refunded" | "awaitingDispatch" | "shortfall" | "external";
+  state: "refunded" | "awaitingDispatch" | "shortfall" | "external" | "failed";
   refundedCents: Cents;
   processingCents: Cents;
   notAutoRefundedCents: Cents;
+  failedCents: Cents;
 };
 
 /** Payout 状态：没进批次 → awaitingBatch（待打款）；进了批次 → 批次
@@ -171,11 +178,15 @@ const PAYOUT_RANK: Record<"pending" | "paid" | "failed", number> = {
   failed: 0,
 };
 
-/** 退款分录的网关状态（非退款分录返回 null）。三格金额直接用 Requester
- *  退款状态页的 refundLineDisplay（同一口径，不在这里另算；记录按
+/** 退款分录的网关状态（非退款分录返回 null）。金额直接用 Requester 退款
+ *  状态页的 refundLineDisplay（同一口径，不在这里另算；记录按
  *  ledgerEntryId 取第一条，与 Requester 详情页 refundLineOf 一致）；本函数
  *  只在它之上判断状态：退款号在网关外事件集合里 → 网关外登记；有差额
- *  记录 → 差额（终态）；没有待派发 → 已退；否则待派发。 */
+ *  记录 → 差额（终态）；有未作废的 failed / canceled 网关退款 → 退款失败
+ *  （#2999：运营侧单独成态，不沿用发单方的「处理中」口径——运营要看到
+ *  「作废后重新派发」的动作信号）；没有待派发 → 已退；否则待派发。
+ *  优先级：网关外登记 > 差额 > 退款失败 > 待派发 > 已退（前两者已是终态
+ *  说明，盖过失败）。 */
 function refundStatusFor(
   entry: LedgerEntry,
   outcomes: JobLedgerOutcomes,
@@ -194,11 +205,41 @@ function refundStatusFor(
     (s) => s.ledgerEntryId === entry.id,
   );
   const parts = outcomes.parts.filter((p) => p.ledgerEntryId === entry.id);
-  const partsCents =
+  // failed / canceled 的 part 金额单独求和；pending / requires_action /
+  // succeeded 的 part 照旧计入 partsCents（pending 的显示不在本票范围）。
+  const isFailedStatus = (status: GatewayRefundStatus | undefined) =>
+    status === "failed" || status === "canceled";
+  const failedPartsCents = parts
+    .filter((p) => isFailedStatus(p.gatewayStatus))
+    .reduce((sum, p) => sum + p.amount, 0);
+  const settledPartsCents =
     parts.length === 0
       ? undefined
-      : parts.reduce((sum, p) => sum + p.amount, 0);
-  const amounts = refundLineDisplay(entry.amount, refund, shortfall, partsCents);
+      : parts
+          .filter((p) => !isFailedStatus(p.gatewayStatus))
+          .reduce((sum, p) => sum + p.amount, 0);
+  // 原路径 failed / canceled 时按「没有网关记录」算三格（refund 传
+  // undefined），再把这笔退款自己的金额挪进 failedCents——与拆分路径用
+  // 同一套挪法：失败金额封顶在待派发格内，从待派发里扣除。
+  let failedRefundCents = 0;
+  if (refund !== undefined && isFailedStatus(refund.gatewayStatus)) {
+    failedRefundCents = refund.amount;
+  }
+  const display = refundLineDisplay(
+    entry.amount,
+    failedRefundCents > 0 ? undefined : refund,
+    shortfall,
+    settledPartsCents,
+  );
+  const failedCents = Math.min(
+    failedRefundCents + failedPartsCents,
+    display.processingCents,
+  );
+  const amounts = {
+    ...display,
+    processingCents: display.processingCents - failedCents,
+    failedCents,
+  };
   const references = [
     ...(refund === undefined ? [] : [refund.reference]),
     ...parts.map((p) => p.reference),
@@ -208,6 +249,9 @@ function refundStatusFor(
   }
   if (shortfall !== undefined) {
     return { state: "shortfall", ...amounts };
+  }
+  if (failedCents > 0) {
+    return { state: "failed", ...amounts };
   }
   return {
     state: amounts.processingCents === 0 ? "refunded" : "awaitingDispatch",
