@@ -268,6 +268,22 @@ test("场景：加价补付含支付手续费，Grab 前取消，退款含支付
       exact: true,
     });
     await expect(processingHeading).toHaveCount(1);
+    // 退款卡三行（#2996，ADR 0033）：工单价格、Service Fee、支付手续费
+    // 各一行，金额是三条退款分录的净额；照旧不加合计行（ADR 0004、
+    // #783）——行数恰好 3。
+    const processingRows = processingHeading
+      .locator("..")
+      .locator(":scope > div > div");
+    await expect(processingRows.locator(":scope > span:first-child")).toHaveText([
+      "Job price",
+      "Service Fee",
+      "Payment Fee",
+    ]);
+    await expect(processingRows).toHaveText([
+      new RegExp(`Job price\\s*${nzd(15_000).replace(/[$.]/g, "\\$&")}`),
+      new RegExp(`Service Fee\\s*${nzd(750).replace(/[$.]/g, "\\$&")}`),
+      new RegExp(`Payment Fee\\s*${nzd(485).replace(/[$.]/g, "\\$&")}`),
+    ]);
 
     // ---- 账本三条退款分录：价格 15000、Service Fee 750、支付手续费
     // 485（370 + 115，#2967）----
