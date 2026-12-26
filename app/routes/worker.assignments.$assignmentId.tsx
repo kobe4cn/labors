@@ -2169,6 +2169,19 @@ export default function WorkerAssignmentPage() {
             <StatusBadge status={headerBadgeStatus} label={badgeLabel} />
           </span>
         }
+        description={
+          /* 被发单方取消且实拿了 Call-out Fee（#3027）：徽章下另起一行
+             说明金额已计入收入（金额是 loader 按账本实付 formatNzd 好的
+             串，与收入页同源）；只 Grab 未签到被取消（null）时不渲染。
+             放 PageHeader 的 description（标题列里、h1 正下方），不放在
+             PageHeader 之后——否则手机上会被换行的两个按钮隔开、离徽章
+             太远（浏览器验收 R5-05）。 */
+          cancelledCallOutFee !== null
+            ? fillTemplate(t(lang, "worker.assignment.cancelled.callOut"), {
+                amount: cancelledCallOutFee,
+              })
+            : undefined
+        }
         actions={
           /* PageHeader 的 actions 容器只收缩不换行：「查看聊天记录」比
              「聊天」长（#2685），393 宽的 iPhone 上两个按钮超出可用宽度，
@@ -2190,16 +2203,6 @@ export default function WorkerAssignmentPage() {
           </div>
         }
       />
-      {/* 被发单方取消且实拿了 Call-out Fee（#3027）：徽章下另起一行说明
-          金额已计入收入（金额是 loader 按账本实付 formatNzd 好的串，与
-          收入页同源）；只 Grab 未签到被取消（null）时不渲染。 */}
-      {cancelledCallOutFee !== null && (
-        <p className="text-sm text-muted-foreground">
-          {fillTemplate(t(lang, "worker.assignment.cancelled.callOut"), {
-            amount: cancelledCallOutFee,
-          })}
-        </p>
-      )}
       {/* 标题的原文（#807）：本页不显示 Job 描述，没有描述区的
           <details> 可收；有标题译文时在 PageHeader 下方单独放标记加
           展开区（代拍板，见 #807 的 decided 评论），结构与 TranslatedText

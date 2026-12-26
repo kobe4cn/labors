@@ -12156,6 +12156,14 @@ describe("/worker/assignments/:assignmentId 页面：被发单方取消（#3027�
       // 「另起一行」的位置：这一行在状态徽章所在的 h1 之后。
       const h1 = /<h1\b[\s\S]*?<\/h1>/.exec(html)?.[0] ?? "";
       expect(html.indexOf(callOut)).toBeGreaterThan(html.indexOf(h1));
+      // 紧贴徽章（浏览器验收 R5-05）：Call-out 行在 PageHeader 标题列里、
+      // 「查看聊天记录 / 返回我的工单」两个按钮之前，不被按钮隔开。
+      const backHref = html.indexOf('href="/worker/assignments"');
+      const chatHref = html.search(/href="\/assignments\/[^"]+\/chat"/);
+      expect(backHref).toBeGreaterThan(-1);
+      expect(chatHref).toBeGreaterThan(-1);
+      expect(html.indexOf(callOut)).toBeLessThan(backHref);
+      expect(html.indexOf(callOut)).toBeLessThan(chatHref);
       // 外观不变：只换文案，图标仍是 withdrawn 的 XCircle 灰叉
       //（区分方式同 #2769）。
       const badges = h1Badges(html);
