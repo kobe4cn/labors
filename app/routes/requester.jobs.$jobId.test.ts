@@ -4564,6 +4564,110 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     expect(JSON.stringify(data.refund)).not.toContain("ledgerEntryId");
   });
 
+  // #2946：网关退款已发出、但 gateway_refund_events 里该退款号还是
+  // pending 时，这笔退款按「还没退」处理——金额显示在处理中，不出现
+  // Refunded；Stripe 确认 succeeded 后才进 Refunded。
+  it("网关退款在 Stripe 上还是 pending（refund.updated pending 事件）：该行全部显示处理中，不显示 Refunded（#2946）", async () => {
+    const { requesterJobDetail, cookie, jobId, priceEntryId } =
+      await cancelledWithRefundEntryIds();
+    const repo = workerRouteState.repo!;
+    await repo.recordGatewayRefund({
+      ledgerEntryId: priceEntryId,
+      jobId,
+      paymentIntentId: "pi_1",
+      amount: 12000,
+      reference: "re_pending",
+    });
+    // webhook 先写下 pending（#2945 派发时也写）：确认前不算已退
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_pending",
+      paymentIntentId: "pi_1",
+      amount: 12000,
+      origin: "platform",
+      status: "pending",
+      at: new Date("2026-12-18T00:00:00Z"),
+    });
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    )) as { refund: RefundCardData | null };
+
+    expect(data.refund).toEqual({
+      jobPrice: { refundedCents: 0, processingCents: 12000, notAutoRefundedCents: 0 },
+      serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
+    });
+    // 状态词与 gatewayStatus 字段不下发（#1875：内部字样不进页面）
+    expect(JSON.stringify(data.refund)).not.toContain("gatewayStatus");
+    expect(JSON.stringify(data.refund)).not.toContain("pending");
+
+    // Stripe 确认 succeeded（created 更晚的 refund.updated）后刷新：
+    // 与现有显示一致，全部 Refunded
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_pending",
+      paymentIntentId: "pi_1",
+      amount: 12000,
+      origin: "platform",
+      status: "succeeded",
+      at: new Date("2026-12-18T00:01:00Z"),
+    });
+    const confirmed = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    )) as { refund: RefundCardData | null };
+    expect(confirmed.refund).toEqual({
+      jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
+      serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
+    });
+  });
+
+  it("拆分路径的 part 在 Stripe 上还是 pending：该笔金额不算已退，整行显示处理中（#2946）", async () => {
+    const { requesterJobDetail, cookie, jobId, priceEntryId } =
+      await cancelledWithRefundEntryIds();
+    const repo = workerRouteState.repo!;
+    await repo.recordGatewayRefundPart({
+      ledgerEntryId: priceEntryId,
+      jobId,
+      paymentIntentId: "pi_original",
+      amount: 12000,
+      reference: "re_part_pending",
+      createdAt: new Date("2026-12-18T00:00:00Z"),
+    });
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_part_pending",
+      paymentIntentId: "pi_original",
+      amount: 12000,
+      origin: "platform",
+      status: "pending",
+      at: new Date("2026-12-18T00:00:00Z"),
+    });
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    )) as { refund: RefundCardData | null };
+
+    // part 还没被 Stripe 确认：不进已退合计，整行落在处理中
+    expect(data.refund).toEqual({
+      jobPrice: { refundedCents: 0, processingCents: 12000, notAutoRefundedCents: 0 },
+      serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
+    });
+
+    // 确认 succeeded 后：与现有显示一致，全部 Refunded
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_part_pending",
+      paymentIntentId: "pi_original",
+      amount: 12000,
+      origin: "platform",
+      status: "succeeded",
+      at: new Date("2026-12-18T00:01:00Z"),
+    });
+    const confirmed = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    )) as { refund: RefundCardData | null };
+    expect(confirmed.refund).toEqual({
+      jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
+      serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
+    });
+  });
+
   it("gateway_refund_shortfalls 有记录（封顶部分退款）：已退部分 Refunded、差额按终态下发，不算处理中（#1875，#2335）", async () => {
     const { requesterJobDetail, cookie, jobId, priceEntryId } =
       await cancelledWithRefundEntryIds();

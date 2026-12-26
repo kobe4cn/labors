@@ -8563,6 +8563,170 @@ export function repositoryContract(
       expect(outcomes.shortfalls).toEqual([shortfall]);
     });
 
+    // #2946：读侧按退款号把 gateway_refund_events 里的最新状态带出来
+    //（gatewayStatus），详情页据此区分「已退」与「退款处理中」。没有
+    // 事件行时不放键（undefined 与缺键 toEqual 同形，与 PG 的 null 同义）。
+    it("listGatewayRefundOutcomes / listGatewayRefundParts 带退款事件的最新状态：有事件行时带 gatewayStatus、没有时不带，别的退款号的事件不串", async () => {
+      // 一条分录最多一条未作废退款（#2342 部分唯一索引）：三条原路径
+      // 记录各用一条分录
+      const entry = (n: number) =>
+        repo.appendLedgerEntry({
+          at: PUBLISHED_AT,
+          from: `SECURED:job-1`,
+          to: "REQUESTER:requester-1",
+          amount: 12_345,
+          jobId: "job-1",
+          memo: `Refund Secured Amount ${n}`,
+        } satisfies NewLedgerEntry);
+      const priceEntry = await entry(1);
+      const partEntry = await entry(2);
+      const record = (
+        entryId: string,
+        reference: string,
+        paymentIntentId: string,
+      ): {
+        ledgerEntryId: string;
+        jobId: string;
+        paymentIntentId: string;
+        amount: number;
+        reference: string;
+        createdAt: Date;
+      } => ({
+        ledgerEntryId: entryId,
+        jobId: "job-1",
+        paymentIntentId,
+        amount: 12_345,
+        reference,
+        createdAt: PUBLISHED_AT,
+      });
+      // 原路径三条：pending、succeeded、没有事件行
+      await repo.recordGatewayRefund(
+        record(priceEntry.id, "re_st_pending", "pi_1"),
+      );
+      await repo.recordGatewayRefund(
+        record((await entry(3)).id, "re_st_succeeded", "pi_1"),
+      );
+      await repo.recordGatewayRefund(
+        record((await entry(4)).id, "re_st_none", "pi_1"),
+      );
+      // 拆分路径两条（同一分录拆到两笔 PI）：pending、没有事件行
+      await repo.recordGatewayRefundPart({
+        ...record(partEntry.id, "re_st_part_pending", "pi_first"),
+        createdAt: PUBLISHED_AT,
+      });
+      await repo.recordGatewayRefundPart({
+        ...record(partEntry.id, "re_st_part_none", "pi_top_up"),
+        createdAt: PUBLISHED_AT,
+      });
+      await repo.recordGatewayRefundEvent({
+        refundId: "re_st_pending",
+        paymentIntentId: "pi_1",
+        amount: 12_345,
+        origin: "platform",
+        status: "pending",
+        at: PUBLISHED_AT,
+      });
+      await repo.recordGatewayRefundEvent({
+        refundId: "re_st_succeeded",
+        paymentIntentId: "pi_1",
+        amount: 12_345,
+        origin: "platform",
+        status: "succeeded",
+        at: PUBLISHED_AT,
+      });
+      await repo.recordGatewayRefundEvent({
+        refundId: "re_st_part_pending",
+        paymentIntentId: "pi_first",
+        amount: 12_345,
+        origin: "platform",
+        status: "pending",
+        at: PUBLISHED_AT,
+      });
+      // 别的退款号（别的 Job）的事件不串进来
+      await repo.recordGatewayRefundEvent({
+        refundId: "re_st_other",
+        paymentIntentId: "pi_9",
+        amount: 1,
+        origin: "platform",
+        status: "succeeded",
+        at: PUBLISHED_AT,
+      });
+
+      const outcomes = await repo.listGatewayRefundOutcomes(["job-1"]);
+      const byReference = new Map(
+        outcomes.refunds.map((row) => [row.reference, row]),
+      );
+      expect(byReference.get("re_st_pending")?.gatewayStatus).toBe("pending");
+      expect(byReference.get("re_st_succeeded")?.gatewayStatus).toBe(
+        "succeeded",
+      );
+      expect(byReference.get("re_st_none")?.gatewayStatus).toBeUndefined();
+
+      const parts = await repo.listGatewayRefundParts(["job-1"]);
+      const partByReference = new Map(
+        parts.map((row) => [row.reference, row]),
+      );
+      expect(partByReference.get("re_st_part_pending")?.gatewayStatus).toBe(
+        "pending",
+      );
+      expect(partByReference.get("re_st_part_none")?.gatewayStatus).toBeUndefined();
+    });
+
+    // #2946：按退款号查所属 Job（#2947 的 webhook 入口用），先原路径
+    // 再拆分路径，只认未作废的行；查不到（未知、已作废、形状非法）返回
+    // undefined。
+    it("findGatewayRefundJobId：按退款号返回所属 Job，已作废 / 未知 / 形状非法查无", async () => {
+      const entry = await repo.appendLedgerEntry({
+        at: PUBLISHED_AT,
+        from: "SECURED:job-1",
+        to: "REQUESTER:requester-1",
+        amount: 12_345,
+        jobId: "job-1",
+        memo: "Refund Secured Amount",
+      } satisfies NewLedgerEntry);
+      await repo.recordGatewayRefund({
+        ledgerEntryId: entry.id,
+        jobId: "job-1",
+        paymentIntentId: "pi_1",
+        amount: 8_000,
+        reference: "re_find_main",
+        createdAt: PUBLISHED_AT,
+      });
+      await repo.recordGatewayRefundPart({
+        ledgerEntryId: entry.id,
+        jobId: "job-1",
+        paymentIntentId: "pi_top_up",
+        amount: 4_345,
+        reference: "re_find_part",
+        createdAt: PUBLISHED_AT,
+      });
+
+      expect(await repo.findGatewayRefundJobId("re_find_main")).toBe("job-1");
+      expect(await repo.findGatewayRefundJobId("re_find_part")).toBe("job-1");
+      expect(await repo.findGatewayRefundJobId("re_find_missing")).toBeUndefined();
+
+      // 作废后（#2342：行不删、只置 voided_at）退款号查无
+      expect(
+        await repo.voidGatewayRefund({
+          ledgerEntryId: entry.id,
+          refundId: "re_find_main",
+          operatorId: "operator-1",
+          reason: "refund.failed 后作废重派",
+          at: PUBLISHED_AT,
+        }),
+      ).toBe(true);
+      expect(await repo.findGatewayRefundJobId("re_find_main")).toBeUndefined();
+      // 拆分路径的那笔不受影响
+      expect(await repo.findGatewayRefundJobId("re_find_part")).toBe("job-1");
+
+      // 形状非法的退款号（控制字符、斜杠、非 ASCII 近形字符）按查无
+      // 处理，不发 SQL、不抛 500
+      expect(await repo.findGatewayRefundJobId("re\u00001")).toBeUndefined();
+      expect(await repo.findGatewayRefundJobId("re/1")).toBeUndefined();
+      expect(await repo.findGatewayRefundJobId("re／1")).toBeUndefined();
+      expect(await repo.findGatewayRefundJobId("")).toBeUndefined();
+    });
+
     // #2042（ADR 0018）：退款按资金来源退，一条分录可拆到首次付款和几笔
     // Top-up 上，gateway_refund_parts 按 (ledgerEntryId, paymentIntentId)
     // 幂等记录每笔付款退了多少。

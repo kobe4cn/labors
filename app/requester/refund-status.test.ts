@@ -168,4 +168,57 @@ describe("refundLineDisplay（#1875）", () => {
       });
     });
   });
+
+  // #2946：网关退款在 Stripe 上还没确认（gateway_refund_events 最新
+  // 状态 pending / requires_action）时按「还没退」处理；succeeded 或
+  // 没有事件行（不带 gatewayStatus）维持现有显示。
+  describe("网关退款状态 pending（#2946）", () => {
+    it("gatewayStatus 是 pending：金额全部显示处理中，不显示 Refunded", () => {
+      expect(refundLineDisplay(12000, refund({ gatewayStatus: "pending" }))).toEqual({
+        refundedCents: 0,
+        processingCents: 12000,
+        notAutoRefundedCents: 0,
+      });
+    });
+
+    it("gatewayStatus 是 requires_action：同样全部显示处理中", () => {
+      expect(
+        refundLineDisplay(12000, refund({ gatewayStatus: "requires_action" })),
+      ).toEqual({
+        refundedCents: 0,
+        processingCents: 12000,
+        notAutoRefundedCents: 0,
+      });
+    });
+
+    it("gatewayStatus 是 succeeded：与没有状态时一致，全部显示 Refunded", () => {
+      expect(refundLineDisplay(12000, refund({ gatewayStatus: "succeeded" }))).toEqual({
+        refundedCents: 12000,
+        processingCents: 0,
+        notAutoRefundedCents: 0,
+      });
+    });
+
+    it("没有 gatewayStatus（网关上还没有事件行）：维持现有显示，全部 Refunded", () => {
+      expect(refundLineDisplay(12000, refund())).toEqual({
+        refundedCents: 12000,
+        processingCents: 0,
+        notAutoRefundedCents: 0,
+      });
+    });
+
+    it("pending + shortfall：终态优先（#2335），已退部分按 shortfall.refundedAmount、差额进终态，不因 pending 变成处理中", () => {
+      expect(
+        refundLineDisplay(
+          12000,
+          refund({ amount: 9000, gatewayStatus: "pending" }),
+          shortfall({
+            entryAmount: 12000,
+            refundedAmount: 9000,
+            shortfall: 3000,
+          }),
+        ),
+      ).toEqual({ refundedCents: 9000, processingCents: 0, notAutoRefundedCents: 3000 });
+    });
+  });
 });

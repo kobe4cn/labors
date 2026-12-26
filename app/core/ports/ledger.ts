@@ -20,6 +20,13 @@ export interface GatewayRefundRecord {
    * 外部退款时是登记时刻（at）。作废记录的 refunded_at 取它。
    */
   createdAt?: Date;
+  /**
+   * 该退款号在 gateway_refund_events 里的最新状态（#2946，Stripe 退款
+   * pending 时显示退款处理中）：只由 listGatewayRefundOutcomes /
+   * listGatewayRefundParts 填，网关上还没有事件行时不带（读侧与写侧
+   * 共用本类型，recordGatewayRefund 不写它）。
+   */
+  gatewayStatus?: GatewayRefundStatus;
 }
 
 /**
@@ -72,6 +79,12 @@ export interface GatewayRefundPartRecord {
   /** 网关返回的退款参考号。 */
   reference: string;
   createdAt: Date;
+  /**
+   * 该退款号在 gateway_refund_events 里的最新状态（#2946）：只由
+   * listGatewayRefundOutcomes / listGatewayRefundParts 填，网关上还没
+   * 有事件行时不带（recordGatewayRefundPart 不写它）。
+   */
+  gatewayStatus?: GatewayRefundStatus;
 }
 
 /**
@@ -295,6 +308,14 @@ export interface LedgerRepository {
    * （或整理后全是非法形状的 id）直接返回空结果、不查库。顺序不作约定。
    */
   listGatewayRefundParts(jobIds: readonly string[]): Promise<GatewayRefundPartRecord[]>;
+  /**
+   * 按退款号查所属 Job（#2946）：返回未作废的 gateway_refunds 或
+   * gateway_refund_parts 记录（两条表的 reference 同为退款号）所属的
+   * jobId，先查原路径、没有再查拆分路径；查不到（未知退款号、已作废、
+   * 形状非法的退款号）返回 undefined。#2947 的 webhook 入口用它把
+   * refund.updated / refund.succeeded 事件路由回所属 Job。
+   */
+  findGatewayRefundJobId(reference: string): Promise<string | undefined>;
   /**
    * 按 Job 一次查出可作废的退款（#2343，作废命令与登记页的候选列表）：
    * 该 Job 未作废的 gateway_refunds 行与 gateway_refund_parts 行，一条
