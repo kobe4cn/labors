@@ -38,6 +38,12 @@ export default {
   "operator.feeRates.form.serviceFeeFixed": "Service Fee fixed amount (NZ$)",
   "operator.feeRates.form.paymentFeePercent": "Payment fee percent (%)",
   "operator.feeRates.form.paymentFeeFixed": "Payment fee fixed amount (NZ$)",
+  // 「不收（平台承担）」勾选框（#3041）：勾上那一项按 0% + NZ$0.00 排期、
+  // 输入框禁用；两项各一个、互不影响（ADR 0033 §1）。
+  "operator.feeRates.form.serviceFeeOff":
+    "Don't charge (covered by the platform)",
+  "operator.feeRates.form.paymentFeeOff":
+    "Don't charge (covered by the platform)",
   "operator.feeRates.error.invalidDate":
     "Enter a valid date and time in New Zealand time.",
   "operator.feeRates.error.invalidNumber":

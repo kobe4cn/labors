@@ -15,11 +15,12 @@ import {
   useLoaderData,
   useNavigation,
 } from "react-router";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import type { Route } from "./+types/operator.fee-rates";
 
 import { requireOperator } from "../auth/session.server";
 import {
+  DEFAULT_FEE_RATES,
   effectiveFeeRates,
   groupFeeRateSchedules,
   type FeeRateScheduleRow,
@@ -32,6 +33,7 @@ import { rejectCrossSitePost } from "../http.server";
 import { t, type Lang } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
+import { bpsToInput, centsToInput } from "../i18n/money";
 import { formatServiceFeeRate } from "../i18n/service-fee-format";
 import { singleString } from "../operator/category-form";
 import {
@@ -103,6 +105,17 @@ export async function loader({ request }: Route.LoaderArgs) {
   const now = new Date();
   const current = effectiveFeeRates(schedules, now);
   const { pending, history } = groupFeeRateSchedules(schedules, now);
+  // 排期表单的预填（#3041）：输入框预填当前生效值；某项当前是 0/0
+  // （不收，ADR 0033 §1）时预填默认费率，重新打开就能直接排回正常值。
+  // 勾选框始终默认不勾——预填默认值表达「排回正常费率」，不是「继续不收」。
+  const serviceFeePrefill =
+    current.serviceFee.bps === 0 && current.serviceFee.fixed === 0
+      ? DEFAULT_FEE_RATES.serviceFee
+      : current.serviceFee;
+  const paymentFeePrefill =
+    current.paymentFee.bps === 0 && current.paymentFee.fixed === 0
+      ? DEFAULT_FEE_RATES.paymentFee
+      : current.paymentFee;
   const nameOf = await loadUserNames(
     repo,
     schedules.flatMap((schedule) =>
@@ -123,6 +136,13 @@ export async function loader({ request }: Route.LoaderArgs) {
     // 待生效行下发 id：撤销表单把它放进隐藏字段（不整行展示裸 id）。
     pending: pending.map((row) => viewRow(row, lang, nameOf)),
     history: history.map((row) => viewRow(row, lang, nameOf)),
+    // 四个数字框的预填值：400 重渲染时组件优先用用户提交的原值。
+    formPrefill: {
+      serviceFeePercent: bpsToInput(serviceFeePrefill.bps),
+      serviceFeeFixed: centsToInput(serviceFeePrefill.fixed),
+      paymentFeePercent: bpsToInput(paymentFeePrefill.bps),
+      paymentFeeFixed: centsToInput(paymentFeePrefill.fixed),
+    },
   };
 }
 
@@ -323,9 +343,8 @@ function scheduleColumns(
 }
 
 export default function OperatorFeeRatesPage() {
-  const { lang, saved, current, pending, history } = useLoaderData<
-    typeof loader
-  >();
+  const { lang, saved, current, pending, history, formPrefill } =
+    useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
   const submitting =
@@ -349,6 +368,19 @@ export default function OperatorFeeRatesPage() {
   };
   const valueFor = (field: FeeRateFormField): string =>
     scheduleForm?.values[field] ?? "";
+  // 四个数字框的回填（#3041）：400 时用用户提交的原值，否则用 loader
+  // 按当前生效值下发的预填。
+  const numberValueFor = (field: keyof typeof formPrefill): string =>
+    scheduleForm?.values[field] ?? formPrefill[field];
+  // 「不收」勾选框：勾上的那一项两个数字框禁用。初值取服务端已知的提交
+  // 值（SSR 与水合一致，400 重渲染也保持），勾选 / 取消后本地即时切换；
+  // 解析始终以勾选框为准，不依赖 JS（fee-rate-form.ts）。
+  const [serviceFeeOff, setServiceFeeOff] = useState(
+    valueFor("serviceFeeOff") !== "",
+  );
+  const [paymentFeeOff, setPaymentFeeOff] = useState(
+    valueFor("paymentFeeOff") !== "",
+  );
 
   return (
     <div className="flex flex-col gap-6">
@@ -430,55 +462,88 @@ export default function OperatorFeeRatesPage() {
                 />
               )}
             </Field>
+            {/* 「不收（平台承担）」勾选框（#3041）：勾上那一项按
+                0% + NZ$0.00 排期、两个数字框禁用（不依赖 JS；解析层以
+                勾选框为准）。两项各一个、互不影响。 */}
+            <label className="mt-4 flex min-h-11 items-center gap-2 text-sm text-foreground sm:col-span-2">
+              <input
+                type="checkbox"
+                name="serviceFeeOff"
+                value="on"
+                defaultChecked={serviceFeeOff}
+                onChange={(event) => setServiceFeeOff(event.target.checked)}
+                className="size-4 accent-primary"
+              />
+              <span>
+                {t(lang, "operator.feeRates.form.serviceFeeOff")}
+              </span>
+            </label>
             <Field
               label={t(lang, "operator.feeRates.form.serviceFeePercent")}
               error={errorFor("serviceFeePercent")}
+              disabled={serviceFeeOff}
             >
               {(control) => (
                 <Input
                   {...control}
                   name="serviceFeePercent"
                   inputMode="decimal"
-                  defaultValue={valueFor("serviceFeePercent")}
+                  defaultValue={numberValueFor("serviceFeePercent")}
                 />
               )}
             </Field>
             <Field
               label={t(lang, "operator.feeRates.form.serviceFeeFixed")}
               error={errorFor("serviceFeeFixed")}
+              disabled={serviceFeeOff}
             >
               {(control) => (
                 <Input
                   {...control}
                   name="serviceFeeFixed"
                   inputMode="decimal"
-                  defaultValue={valueFor("serviceFeeFixed")}
+                  defaultValue={numberValueFor("serviceFeeFixed")}
                 />
               )}
             </Field>
+            <label className="mt-4 flex min-h-11 items-center gap-2 text-sm text-foreground sm:col-span-2">
+              <input
+                type="checkbox"
+                name="paymentFeeOff"
+                value="on"
+                defaultChecked={paymentFeeOff}
+                onChange={(event) => setPaymentFeeOff(event.target.checked)}
+                className="size-4 accent-primary"
+              />
+              <span>
+                {t(lang, "operator.feeRates.form.paymentFeeOff")}
+              </span>
+            </label>
             <Field
               label={t(lang, "operator.feeRates.form.paymentFeePercent")}
               error={errorFor("paymentFeePercent")}
+              disabled={paymentFeeOff}
             >
               {(control) => (
                 <Input
                   {...control}
                   name="paymentFeePercent"
                   inputMode="decimal"
-                  defaultValue={valueFor("paymentFeePercent")}
+                  defaultValue={numberValueFor("paymentFeePercent")}
                 />
               )}
             </Field>
             <Field
               label={t(lang, "operator.feeRates.form.paymentFeeFixed")}
               error={errorFor("paymentFeeFixed")}
+              disabled={paymentFeeOff}
             >
               {(control) => (
                 <Input
                   {...control}
                   name="paymentFeeFixed"
                   inputMode="decimal"
-                  defaultValue={valueFor("paymentFeeFixed")}
+                  defaultValue={numberValueFor("paymentFeeFixed")}
                 />
               )}
             </Field>

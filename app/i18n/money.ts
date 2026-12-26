@@ -28,3 +28,16 @@ export function parseNzdToCents(input: string): number | null {
   // 按解析失败处理，不放行不精确的金额。
   return Number.isSafeInteger(cents) ? cents : null;
 }
+
+/** cents → 表单输入串（两位小数，8000 → "80.00"）：编辑页回显用。 */
+export function centsToInput(cents: number): string {
+  return (cents / 100).toFixed(2);
+}
+
+/**
+ * bps → 百分比输入串（500 → "5"、525 → "5.25"）：parseNzdToCents 能把
+ * 它原样解析回 bps（"5.25" → 525），回显与提交用同一套换算。
+ */
+export function bpsToInput(bps: number): string {
+  return String(bps / 100);
+}
