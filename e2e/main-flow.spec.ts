@@ -20115,10 +20115,11 @@ test.describe.serial("主链路", () => {
       has: page.getByRole("heading", { name: "Funds by assignment" }),
     });
     await expect(fundsSection.locator("tbody tr")).toHaveCount(12);
-    // #1707：标题下注明行金额是 Job 标价，调整类条目只计入上方汇总。
+    // #2811：标题下注明行金额是这一单进账、分项相加等于行金额，Recovery
+    // 扣回在打款批次里扣。
     await expect(
       fundsSection.getByText(
-        "Amounts are the Job price. Variations, Recovery deductions, Additional Bonuses and repair fees are counted only in the totals above.",
+        "The amount on each row is what you will receive for that assignment; the items under it add up to it. Recovery deductions are taken in the payout batch and are not listed per assignment.",
         { exact: true },
       ),
     ).toBeVisible();
@@ -20126,10 +20127,14 @@ test.describe.serial("主链路", () => {
       .getByRole("row")
       .filter({ hasText: "E2E main flow job" });
     await expect(mainFlowRow).toHaveCount(1);
-    // #1707：已验收那一行的金额是 Job 标价 NZ$120.00，不按 #376 的扣回
-    // （NZ$12.34）减成实付 NZ$107.66。
-    await expect(mainFlowRow.getByRole("cell").nth(1)).toHaveText(
+    // #2811：已验收那一行的金额是这一单进账 NZ$120.00，金额下方带分项
+    // 「Job price NZ$120.00」（无 Variation 等调整时只有工单价格一项），
+    // 不按 #376 的扣回（NZ$12.34）减成实付 NZ$107.66。
+    await expect(mainFlowRow.getByRole("cell").nth(1)).toContainText(
       "NZ$120.00",
+    );
+    await expect(mainFlowRow.getByRole("cell").nth(1)).toContainText(
+      "Job price NZ$120.00",
     );
     await expect(mainFlowRow).not.toContainText("NZ$107.66");
     await expect(
@@ -20141,14 +20146,14 @@ test.describe.serial("主链路", () => {
     // 全程没有 Retention 字样（#1314 Scenario）。
     await expect(page.getByText(/Retention/i)).toHaveCount(0);
 
-    // #1707：zh-CN 下说明文案同样出现在按单列表区块里；看完切回 en。
+    // #2811：zh-CN 下说明文案同样出现在按单列表区块里；看完切回 en。
     await switchLang(page, "zh-CN", "/worker/earnings");
     const zhFundsSection = page.locator("section", {
       has: page.getByRole("heading", { name: "按单资金状态" }),
     });
     await expect(
       zhFundsSection.getByText(
-        "金额为工单标价；Variation、扣回、Additional Bonus、返修费等调整只计入上方汇总。",
+        "每行金额是这一单进账的金额，下方分项相加等于行金额；Recovery 扣回在打款批次里扣，不在按单列表里。",
         { exact: true },
       ),
     ).toBeVisible();

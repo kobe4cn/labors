@@ -1,11 +1,13 @@
 // Worker「收入」页的渲染测试（#686 拆 1/3）：五个汇总数各有标签与 NZ$
 // 金额（#1705 起含「转账中」，总是显示）；未结 Recovery 为 0 时不渲染
 // 这一项与扣回提示（#686 口径），> 0 时出现并显示下一次扣回额；按单
-// 列表（#1706）每行显示 Job 标题、金额（Job 价格）与资金状态徽章；
-// 标题下有标价说明，行金额不按 Recovery 扣减（#1707：Recovery 只在
-// 汇总卡里单独显示）；Payout 记录列出日期与实付，「本次扣回」列只在
-// 至少一行带扣回时出现，状态列常驻（#1705：待转账 / 已转账，失败行
-// loader 不会下发）；没有记录时显示空状态。en / zh-CN 都测。
+// 列表（#1706）每行显示 Job 标题、金额（#2811 起是这一单进账的金额，
+// 下方小字逐行列出非 0 分项，之和等于行金额）与资金状态徽章；标题下有
+// 口径说明（#2811：Recovery 扣回在打款批次里扣、不在按单列出）；行金额
+// 不按 Recovery 扣减（#1707：Recovery 只在汇总卡里单独显示）；Payout
+// 记录列出日期与实付，「本次扣回」列只在至少一行带扣回时出现，状态列
+// 常驻（#1705：待转账 / 已转账，失败行 loader 不会下发）；没有记录时
+// 显示空状态。en / zh-CN 都测。
 // 写法照 app/routes/worker.assignments.render.test.tsx（createRoutesStub
 // + 两层 hydrationData + renderToStaticMarkup 查串），布局与页面两层
 // 一起挂进 stub。#1706 起页面有两个表，行 / 表头断言各按小节标题锚定，
@@ -31,6 +33,12 @@ type AssignmentFundRow = {
   jobId: string;
   title: string;
   amount: number;
+  breakdown: {
+    jobPrice: number;
+    variation: number;
+    callOutFee: number;
+    other: number;
+  };
   status: "locked" | "payable" | "inTransfer" | "paid";
 };
 
@@ -126,6 +134,21 @@ function headerTexts(html: string): string[] {
   return [...html.matchAll(/<th\b[^>]*>([\s\S]*?)<\/th>/g)].map((match) =>
     stripTags(match[1]!),
   );
+}
+
+/** 只有 Job 价格一项分价的按单行（#2811：金额单元格含金额与分项小字）。 */
+function priceOnlyRow(
+  title: string,
+  cents: number,
+  status: AssignmentFundRow["status"],
+): AssignmentFundRow {
+  return {
+    jobId: `job-${title}`,
+    title,
+    amount: cents,
+    breakdown: { jobPrice: cents, variation: 0, callOutFee: 0, other: 0 },
+    status,
+  };
 }
 
 describe("/worker/earnings 渲染（en）", () => {
@@ -225,25 +248,25 @@ describe("/worker/earnings 渲染（en）", () => {
     expect(html).not.toContain("Failed");
   });
 
-  it("按单列表：每行 Job 标题、金额（Job 价格）与四种资金状态徽章（#1706）", () => {
+  it("按单列表：每行 Job 标题、金额（列名 Amount to you）与四种资金状态徽章（#1706、#2811）", () => {
     const html = renderEarnings({
       assignmentFunds: [
-        { jobId: "job-1", title: "Garden tidy-up", amount: 12_000, status: "locked" },
-        { jobId: "job-2", title: "Fix leaking tap", amount: 8_000, status: "payable" },
-        { jobId: "job-3", title: "Move a sofa", amount: 9_000, status: "inTransfer" },
-        { jobId: "job-4", title: "Move packed boxes", amount: 7_000, status: "paid" },
+        priceOnlyRow("Garden tidy-up", 12_000, "locked"),
+        priceOnlyRow("Fix leaking tap", 8_000, "payable"),
+        priceOnlyRow("Move a sofa", 9_000, "inTransfer"),
+        priceOnlyRow("Move packed boxes", 7_000, "paid"),
       ],
     });
     const list = sectionOf(html, "Funds by assignment");
 
-    // 表头与每行的标题 / 金额 / 徽章文字按单元格断言（徽章的 svg 已剥掉，
-    // 文字在 td 里），不在整页 HTML 里搜字（#1101）。
-    expect(headerTexts(list)).toEqual(["Job", "Amount", "Status"]);
+    // 表头与每行的标题 / 金额（含分项小字）/ 徽章文字按单元格断言
+    // （徽章的 svg 已剥掉，文字在 td 里），不在整页 HTML 里搜字（#1101）。
+    expect(headerTexts(list)).toEqual(["Job", "Amount to you", "Status"]);
     expect(historyRows(list)).toEqual([
-      ["Garden tidy-up", "NZ$120.00", "Locked"],
-      ["Fix leaking tap", "NZ$80.00", "Ready for payout"],
-      ["Move a sofa", "NZ$90.00", "In transfer"],
-      ["Move packed boxes", "NZ$70.00", "Paid out"],
+      ["Garden tidy-up", "NZ$120.00Job price NZ$120.00", "Locked"],
+      ["Fix leaking tap", "NZ$80.00Job price NZ$80.00", "Ready for payout"],
+      ["Move a sofa", "NZ$90.00Job price NZ$90.00", "In transfer"],
+      ["Move packed boxes", "NZ$70.00Job price NZ$70.00", "Paid out"],
     ]);
 
     // 徽章色调也断言（MASTER.md 第 7 节：状态 = 颜色 + 图标 + 文字）：
@@ -265,6 +288,80 @@ describe("/worker/earnings 渲染（en）", () => {
     expect(badgeClass("Paid out")).toContain("bg-success-soft");
   });
 
+  it("按单列表：Variation 行金额下方列出 Job 价格与 Variation 两项分项（#2811）", () => {
+    const html = renderEarnings({
+      assignmentFunds: [
+        {
+          jobId: "job-1",
+          title: "Garden tidy-up",
+          // UAT X15 的例子：Job NZ$150 加 Variation NZ$20，行金额 NZ$170。
+          amount: 17_000,
+          breakdown: { jobPrice: 15_000, variation: 2_000, callOutFee: 0, other: 0 },
+          status: "payable",
+        },
+      ],
+    });
+    const list = sectionOf(html, "Funds by assignment");
+
+    const rows = historyRows(list);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toEqual([
+      "Garden tidy-up",
+      "NZ$170.00Job price NZ$150.00Variation NZ$20.00",
+      "Ready for payout",
+    ]);
+    // 分项为 0 的不显示。
+    expect(rows[0]![1]).not.toContain("Call-out Fee");
+    expect(rows[0]![1]).not.toContain("Other adjustments");
+  });
+
+  it("按单列表：withdrawn 拿 Call-out Fee 的行只列 Call-out Fee 一项（#2811）", () => {
+    const html = renderEarnings({
+      assignmentFunds: [
+        {
+          jobId: "job-1",
+          title: "Emergency unlock",
+          amount: 2_000,
+          breakdown: { jobPrice: 0, variation: 0, callOutFee: 2_000, other: 0 },
+          status: "payable",
+        },
+      ],
+    });
+    const list = sectionOf(html, "Funds by assignment");
+
+    const rows = historyRows(list);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toEqual([
+      "Emergency unlock",
+      "NZ$20.00Call-out Fee NZ$20.00",
+      "Ready for payout",
+    ]);
+    expect(rows[0]![1]).not.toContain("Job price");
+  });
+
+  it("按单列表：Dispute 部分裁决的差额列在「其他调整」（#2811）", () => {
+    const html = renderEarnings({
+      assignmentFunds: [
+        {
+          jobId: "job-1",
+          title: "Garden tidy-up",
+          amount: 8_000,
+          breakdown: { jobPrice: 0, variation: 0, callOutFee: 0, other: 8_000 },
+          status: "payable",
+        },
+      ],
+    });
+    const list = sectionOf(html, "Funds by assignment");
+
+    const rows = historyRows(list);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toEqual([
+      "Garden tidy-up",
+      "NZ$80.00Other adjustments NZ$80.00",
+      "Ready for payout",
+    ]);
+  });
+
   it("按单列表：空列表显示空态、不出数据行（#1706）", () => {
     const html = renderEarnings({ assignmentFunds: [] });
     const list = sectionOf(html, "Funds by assignment");
@@ -278,21 +375,23 @@ describe("/worker/earnings 渲染（en）", () => {
     expect(list).not.toContain("Paid out");
   });
 
-  it("行金额是 Job 标价不按 Recovery 扣减，Recovery 在汇总里单独一张卡（#1707）", () => {
+  it("行金额不按 Recovery 扣减，Recovery 在汇总里单独一张卡（#1707）", () => {
     const html = renderEarnings({
       recoveryOutstanding: 4_000,
       recoveryNextDeduction: 4_000,
-      assignmentFunds: [
-        { jobId: "job-1", title: "Garden tidy-up", amount: 12_000, status: "paid" },
-      ],
+      assignmentFunds: [priceOnlyRow("Garden tidy-up", 12_000, "paid")],
     });
     const list = sectionOf(html, "Funds by assignment");
 
-    // 行存在且唯一，金额单元格等于 Job 价格 NZ$120.00——不按 Recovery
+    // 行存在且唯一，金额单元格等于这一单进账 NZ$120.00——不按 Recovery
     // 扣减成 NZ$80.00（#1101：先断言行数恰好是 1，再逐格比对）。
     const rows = historyRows(list);
     expect(rows).toHaveLength(1);
-    expect(rows[0]).toEqual(["Garden tidy-up", "NZ$120.00", "Paid out"]);
+    expect(rows[0]).toEqual([
+      "Garden tidy-up",
+      "NZ$120.00Job price NZ$120.00",
+      "Paid out",
+    ]);
 
     // Recovery 只在汇总卡里单独显示：recoveryOutstanding > 0 时共 5 张卡，
     // Recovery 是第 4 张（cards[3]，locked / payable / inTransfer 之后）。
@@ -302,11 +401,9 @@ describe("/worker/earnings 渲染（en）", () => {
     expect(cards[3]).toContain("NZ$40.00");
   });
 
-  it("按单列表标题下有标价说明：调整只计入上方汇总（#1707）", () => {
+  it("按单列表标题下有口径说明：行金额是这一单进账，Recovery 扣回在打款批次里扣（#2811）", () => {
     const html = renderEarnings({
-      assignmentFunds: [
-        { jobId: "job-1", title: "Garden tidy-up", amount: 12_000, status: "paid" },
-      ],
+      assignmentFunds: [priceOnlyRow("Garden tidy-up", 12_000, "paid")],
     });
     const list = sectionOf(html, "Funds by assignment");
 
@@ -316,7 +413,7 @@ describe("/worker/earnings 渲染（en）", () => {
     );
     expect(note).not.toBeNull();
     expect(stripTags(note![1]!)).toBe(
-      "Amounts are the Job price. Variations, Recovery deductions, Additional Bonuses and repair fees are counted only in the totals above.",
+      "The amount on each row is what you will receive for that assignment; the items under it add up to it. Recovery deductions are taken in the payout batch and are not listed per assignment.",
     );
   });
 
@@ -356,31 +453,65 @@ describe("/worker/earnings 渲染（zh-CN）", () => {
     const html = renderEarnings({
       lang: "zh-CN",
       assignmentFunds: [
-        { jobId: "job-1", title: "整理花园", amount: 12_000, status: "locked" },
-        { jobId: "job-2", title: "修水龙头", amount: 8_000, status: "payable" },
-        { jobId: "job-3", title: "搬沙发", amount: 9_000, status: "inTransfer" },
-        { jobId: "job-4", title: "搬纸箱", amount: 7_000, status: "paid" },
+        priceOnlyRow("整理花园", 12_000, "locked"),
+        priceOnlyRow("修水龙头", 8_000, "payable"),
+        priceOnlyRow("搬沙发", 9_000, "inTransfer"),
+        priceOnlyRow("搬纸箱", 7_000, "paid"),
       ],
     });
     const list = sectionOf(html, "按单资金状态");
 
     expect(headerTexts(list)).toEqual(["工单", "金额", "状态"]);
     expect(historyRows(list)).toEqual([
-      ["整理花园", "NZ$120.00", "已锁定"],
-      ["修水龙头", "NZ$80.00", "待打款"],
-      ["搬沙发", "NZ$90.00", "转账中"],
-      ["搬纸箱", "NZ$70.00", "已打款"],
+      ["整理花园", "NZ$120.00工单价格 NZ$120.00", "已锁定"],
+      ["修水龙头", "NZ$80.00工单价格 NZ$80.00", "待打款"],
+      ["搬沙发", "NZ$90.00工单价格 NZ$90.00", "转账中"],
+      ["搬纸箱", "NZ$70.00工单价格 NZ$70.00", "已打款"],
     ]);
     const empty = renderEarnings({ lang: "zh-CN", assignmentFunds: [] });
     expect(empty).toContain("还没有接的单");
   });
 
-  it("按单列表标题下有标价说明（zh-CN，#1707）", () => {
+  it("按单列表的分项中文文案：工单价格 / Variation / Call-out Fee / 其他调整（#2811）", () => {
     const html = renderEarnings({
       lang: "zh-CN",
       assignmentFunds: [
-        { jobId: "job-1", title: "整理花园", amount: 12_000, status: "paid" },
+        {
+          jobId: "job-1",
+          title: "整理花园",
+          amount: 17_000,
+          breakdown: { jobPrice: 15_000, variation: 2_000, callOutFee: 0, other: 0 },
+          status: "payable",
+        },
+        {
+          jobId: "job-2",
+          title: "开锁",
+          amount: 2_000,
+          breakdown: { jobPrice: 0, variation: 0, callOutFee: 2_000, other: 0 },
+          status: "payable",
+        },
+        {
+          jobId: "job-3",
+          title: "修水龙头",
+          amount: 8_000,
+          breakdown: { jobPrice: 0, variation: 0, callOutFee: 0, other: 8_000 },
+          status: "payable",
+        },
       ],
+    });
+    const list = sectionOf(html, "按单资金状态");
+
+    expect(historyRows(list)).toEqual([
+      ["整理花园", "NZ$170.00工单价格 NZ$150.00Variation NZ$20.00", "待打款"],
+      ["开锁", "NZ$20.00Call-out Fee NZ$20.00", "待打款"],
+      ["修水龙头", "NZ$80.00其他调整 NZ$80.00", "待打款"],
+    ]);
+  });
+
+  it("按单列表标题下有口径说明（zh-CN，#2811）", () => {
+    const html = renderEarnings({
+      lang: "zh-CN",
+      assignmentFunds: [priceOnlyRow("整理花园", 12_000, "paid")],
     });
     const list = sectionOf(html, "按单资金状态");
 
@@ -389,7 +520,7 @@ describe("/worker/earnings 渲染（zh-CN）", () => {
     );
     expect(note).not.toBeNull();
     expect(stripTags(note![1]!)).toBe(
-      "金额为工单标价；Variation、扣回、Additional Bonus、返修费等调整只计入上方汇总。",
+      "每行金额是这一单进账的金额，下方分项相加等于行金额；Recovery 扣回在打款批次里扣，不在按单列表里。",
     );
   });
 
@@ -431,10 +562,16 @@ describe.each(["en", "zh-CN"] as const)(
           { id: "line-1", at: "10 Jan 2027, 9:00 am", amount: 6_000, recovered: 6_000, status: "pending" },
           { id: "po-1", at: "3 Jan 2027, 9:00 am", amount: 5_000, status: "paid" },
         ],
-        // 按单列表（#1706）也在页面上：四种徽章一起过禁用说法检查。
+        // 按单列表（#1706）也在页面上：四种徽章与分项小字一起过禁用说法检查。
         assignmentFunds: [
-          { jobId: "job-1", title: "Garden tidy-up", amount: 12_000, status: "locked" },
-          { jobId: "job-2", title: "Fix leaking tap", amount: 8_000, status: "paid" },
+          priceOnlyRow("Garden tidy-up", 12_000, "locked"),
+          {
+            jobId: "job-2",
+            title: "Emergency unlock",
+            amount: 2_000,
+            breakdown: { jobPrice: 0, variation: 0, callOutFee: 2_000, other: 0 },
+            status: "paid",
+          },
         ],
       });
 

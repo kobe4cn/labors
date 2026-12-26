@@ -27,7 +27,10 @@ import {
   StatusBadge,
   type BadgeStatus,
 } from "../ui/status-badge";
-import type { AssignmentFundStatus } from "../worker/assignment-funds";
+import type {
+  AssignmentFundBreakdown,
+  AssignmentFundStatus,
+} from "../worker/assignment-funds";
 import { workerAssignmentFunds } from "../worker/assignment-funds";
 import { workerEarnings } from "../worker/earnings";
 
@@ -43,15 +46,23 @@ type PayoutRow = {
   status: "pending" | "paid";
 };
 
-/** loader 下发给组件的按单行（#1706）：Job 标题、价格（Job 标价，
- *  不等于 Worker 实际到手：不含 Variation 加价、Dispute 拆分与 Recovery
- *  扣回）与资金状态，只这四个字段。 */
+/** loader 下发给组件的按单行（#1706、#2811）：Job 标题、金额（这一单
+ *  Worker 实际进账，分项 breakdown 之和等于它）与资金状态。 */
 type AssignmentFundView = {
   jobId: string;
   title: string;
   amount: number;
+  breakdown: AssignmentFundBreakdown;
   status: AssignmentFundStatus;
 };
+
+// 分项展示顺序（#2811）：金额下方逐行列出非 0 项。
+const BREAKDOWN_KEYS = [
+  "jobPrice",
+  "variation",
+  "callOutFee",
+  "other",
+] as const;
 
 // 资金状态 → 徽章状态：已打款复用 paidOut，其余在 UI 层各有一个
 // funds* 徽章（app/ui/status-badge.tsx）。
@@ -91,12 +102,21 @@ export async function loader({ request }: Route.LoaderArgs) {
       ledgerEntries,
       batchLines,
       payouts,
+      jobs,
     ).flatMap((row) => {
       const job = jobById.get(row.jobId);
-      // Assignment 一定指向存在的 Job；兜一层：查不到就没法展示标题与
-      // 价格，这行不出。
+      // Assignment 一定指向存在的 Job；兜一层：查不到就没法展示标题，
+      // 这行不出。
       return job
-        ? [{ jobId: row.jobId, title: job.title, amount: job.price, status: row.status }]
+        ? [
+            {
+              jobId: row.jobId,
+              title: job.title,
+              amount: row.amount,
+              breakdown: row.breakdown,
+              status: row.status,
+            },
+          ]
         : [];
     });
   return {
@@ -214,8 +234,8 @@ export default function WorkerEarningsPage() {
         <h2 className="text-base font-semibold">
           {t(lang, "worker.earnings.list.title")}
         </h2>
-        {/* 行金额是 Job 标价、不是账本实额（#1707）：Variation、Recovery
-            扣回、Bonus、返修费这类调整只计入上方汇总，两边相加不相等。 */}
+        {/* 行金额是这一单进账的金额（#2811）：分项之和等于行金额；
+            Recovery 扣回在打款批次里扣，不在按单列表里。 */}
         <p className="text-sm text-muted-foreground">
           {t(lang, "worker.earnings.list.note")}
         </p>
@@ -230,7 +250,24 @@ export default function WorkerEarningsPage() {
               key: "amount",
               header: t(lang, "worker.earnings.list.column.amount"),
               align: "right",
-              render: (row) => <Money cents={row.amount} lang={lang} />,
+              render: (row) => (
+                <div>
+                  <Money cents={row.amount} lang={lang} />
+                  {/* 分项（#2811）：非 0 的逐行列在金额下方，之和等于
+                      行金额；窄屏与宽屏同一张表（DataTable 横滚）。 */}
+                  {BREAKDOWN_KEYS.filter(
+                    (key) => row.breakdown[key] !== 0,
+                  ).map((key) => (
+                    <div
+                      key={key}
+                      className="whitespace-nowrap text-muted-foreground text-xs"
+                    >
+                      {t(lang, `worker.earnings.list.breakdown.${key}`)}{" "}
+                      <Money cents={row.breakdown[key]} lang={lang} />
+                    </div>
+                  ))}
+                </div>
+              ),
             },
             {
               key: "status",

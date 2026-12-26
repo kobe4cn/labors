@@ -640,14 +640,20 @@ export default {
   // fundStatus.* 取（ADR 0004：没有 Retention 状态）。
   "worker.earnings.list.title": "Funds by assignment",
   "worker.earnings.list.column.job": "Job",
-  "worker.earnings.list.column.amount": "Amount",
+  "worker.earnings.list.column.amount": "Amount to you",
   "worker.earnings.list.column.status": "Status",
   "worker.earnings.list.empty": "No assignments yet.",
   "worker.earnings.list.emptyDescription":
     "Each assignment will appear here with its funds status.",
-  // 行金额是 Job 标价、不是账本实额（#1707）：调整类条目只在上方汇总里。
+  // 行内分项（#2811）：非 0 的分项逐行列在该行金额下方，之和等于行金额。
+  "worker.earnings.list.breakdown.jobPrice": "Job price",
+  "worker.earnings.list.breakdown.variation": "Variation",
+  "worker.earnings.list.breakdown.callOutFee": "Call-out Fee",
+  "worker.earnings.list.breakdown.other": "Other adjustments",
+  // 行金额是这一单进账的金额（#2811）：分项之和等于行金额；Recovery 扣回
+  // 在打款批次里扣，不在按单列表里。
   "worker.earnings.list.note":
-    "Amounts are the Job price. Variations, Recovery deductions, Additional Bonuses and repair fees are counted only in the totals above.",
+    "The amount on each row is what you will receive for that assignment; the items under it add up to it. Recovery deductions are taken in the payout batch and are not listed per assignment.",
   "worker.earnings.fundStatus.locked": "Locked",
   "worker.earnings.fundStatus.payable": "Ready for payout",
   "worker.earnings.fundStatus.inTransfer": "In transfer",

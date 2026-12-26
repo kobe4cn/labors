@@ -13,7 +13,8 @@
 // mock 夹具见 app/test/worker-routes.ts，状态推进走 marketplace 命令
 //（grab → checkIn → evidence → accept、runPayout、recordPayoutLineResult）。
 // #1706 起还下发按单列表 assignmentFunds（workerAssignmentFunds 算出的
-// jobId + Job 标题 / 价格 + 资金状态，只这四个字段），同样只看本人。
+// jobId + Job 标题 + 金额与分项 + 资金状态，#2811 起金额是这一单进账、
+// 带 breakdown 分项），同样只看本人。
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/worker.earnings";
@@ -275,6 +276,12 @@ describe("/worker/earnings loader：本人的汇总与 Payout 记录", () => {
         jobId: string;
         title: string;
         amount: number;
+        breakdown: {
+          jobPrice: number;
+          variation: number;
+          callOutFee: number;
+          other: number;
+        };
         status: string;
       }>;
     };
@@ -289,13 +296,14 @@ describe("/worker/earnings loader：本人的汇总与 Payout 记录", () => {
     // 打款记录出现这一行（新批次的批次行），状态待转账
     expect(result.payouts).toHaveLength(1);
     // 按单列表（#1706）：条目在 pending 批次行里，按单显示转账中；金额
-    // 是 Job 价格（12_000），不是扣回后的实付。
+    // 是这一单进账（12_000，#2811），不是扣回后的实付；分项只有 Job 价格。
     const assignment = (await workerRouteState.repo!.listAssignments())[0]!;
     expect(result.assignmentFunds).toEqual([
       {
         jobId: assignment.jobId,
         title: "Garden tidy-up",
         amount: 12_000,
+        breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, other: 0 },
         status: "inTransfer",
       },
     ]);
@@ -465,8 +473,8 @@ describe("/worker/earnings loader：本人的汇总与 Payout 记录", () => {
     expect(result1.assignmentFunds).toHaveLength(2);
     expect(result1.assignmentFunds).toEqual(
       expect.arrayContaining([
-        { jobId: open, title: "Garden tidy-up", amount: 12_000, status: "locked" },
-        { jobId: accepted1JobId, title: "Garden tidy-up", amount: 12_000, status: "inTransfer" },
+        { jobId: open, title: "Garden tidy-up", amount: 12_000, breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, other: 0 }, status: "locked" },
+        { jobId: accepted1JobId, title: "Garden tidy-up", amount: 12_000, breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, other: 0 }, status: "inTransfer" },
       ]),
     );
     const serialized1 = JSON.stringify(result1);
@@ -494,8 +502,8 @@ describe("/worker/earnings loader：本人的汇总与 Payout 记录", () => {
     expect(result2.assignmentFunds).toHaveLength(2);
     expect(result2.assignmentFunds).toEqual(
       expect.arrayContaining([
-        { jobId: other, title: "Garden tidy-up", amount: 12_000, status: "locked" },
-        { jobId: accepted2JobId, title: "Garden tidy-up", amount: 12_000, status: "inTransfer" },
+        { jobId: other, title: "Garden tidy-up", amount: 12_000, breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, other: 0 }, status: "locked" },
+        { jobId: accepted2JobId, title: "Garden tidy-up", amount: 12_000, breakdown: { jobPrice: 12_000, variation: 0, callOutFee: 0, other: 0 }, status: "inTransfer" },
       ]),
     );
     const serialized2 = JSON.stringify(result2);
