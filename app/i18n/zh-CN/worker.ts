@@ -170,6 +170,12 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // Assignment 详情（#235 最小版：标题 + 状态 + 时间窗口）
   "worker.assignment.metaTitle": "我的工单 · Worko",
   "worker.assignment.backToAssignments": "返回我的工单",
+  // 被发单方取消（#3027）：徽章文案（withdrawn 且 Job 已 cancelled、不是
+  // 工人自己的退出路径）；Call-out 行的 {amount} 由调用方替换（t 不支持
+  // 插值，写法同 checkIn.opensAt 的 {time}），金额是账本实付、与收入页
+  // 同源，只 Grab 未签到被取消时不显示这一行。
+  "worker.assignment.status.cancelledByRequester": "发单方已取消",
+  "worker.assignment.cancelled.callOut": "Call-out Fee：{amount} 已计入收入",
   // 到场签到 / 完工凭证（#320）
   "worker.assignment.checkIn.title": "到场签到",
   "worker.assignment.checkIn.photoLabel": "开工前照片",

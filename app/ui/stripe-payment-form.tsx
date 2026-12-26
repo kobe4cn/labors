@@ -106,7 +106,9 @@ function PaymentFormInner({
   return (
     <form onSubmit={handleSubmit}>
       <div className="mt-4">
-        <PaymentElement />
+        {/* 与绑定表单同款（#3025）：card 排第一，以后这里再开别的付款
+            方式时不会被挤到布局外。 */}
+        <PaymentElement options={{ paymentMethodOrder: ["card"] }} />
       </div>
       {errorMessage !== undefined ? (
         <p role="alert" className="mt-3 text-sm text-destructive">

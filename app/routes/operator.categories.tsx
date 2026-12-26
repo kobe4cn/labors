@@ -1,11 +1,16 @@
 // Category 列表页（#179，只读列表；#180 起每行链接到编辑页）：按
 // sortOrder 列出全部 Category（含停用），名称随界面语言、金额走
-// formatNzd、费率拼接走 formatServiceFeeRate。本页不导出 action，修改
-// 在 /operator/categories/:categoryId。权限门禁走 requireOperator（两种
-// 权限都放行）；布局 loader 挡一次，这里自己再挡一次（loader 并行执行）。
+// formatNzd、费率拼接走 formatServiceFeeRate。跟随全局的 Category 显示
+// 全局当前生效的 Service Fee（#3028，读取时解析，不缓存——Web 多实例
+// 约定），库里的 serviceFeeRate 只是单独设置时的回填值。本页不导出
+// action，修改在 /operator/categories/:categoryId。权限门禁走
+// requireOperator（两种权限都放行）；布局 loader 挡一次，这里自己再挡
+// 一次（loader 并行执行）。
 import { Link, useLoaderData } from "react-router";
 import type { Route } from "./+types/operator.categories";
 
+import { effectiveFeeRates } from "../core/fee-rates";
+import { effectiveServiceFeeRateOf } from "../core/category";
 import { requireOperator } from "../auth/session.server";
 import { getServerRepository } from "../db/repository.server";
 import { categoryDisplayName, t } from "../i18n";
@@ -23,7 +28,10 @@ type CategoryRow = {
   callOutFee: string;
   minPhotos: number;
   warrantyDays: number;
+  /** 跟随全局时取全局当前生效的费率，单独设置时取自己的费率。 */
   serviceFee: string;
+  /** 跟随全局标记：渲染处在显示上加上「跟随全局（当前 …）」。 */
+  feeFollowsGlobal: boolean;
   evidenceType: string;
   priceGuide: string;
   status: string;
@@ -32,7 +40,11 @@ type CategoryRow = {
 export async function loader({ request }: Route.LoaderArgs) {
   await requireOperator(request);
   const lang = await getLang(request);
-  const categories = await getServerRepository().listCategories();
+  const repo = getServerRepository();
+  const [categories, globalRates] = await Promise.all([
+    repo.listCategories(),
+    effectiveFeeRates(await repo.listFeeRateSchedules(), new Date()),
+  ]);
   const rows: CategoryRow[] = categories.map((category) => ({
     id: category.id,
     sortOrder: category.sortOrder,
@@ -40,7 +52,11 @@ export async function loader({ request }: Route.LoaderArgs) {
     callOutFee: formatNzd(category.callOutFee, lang),
     minPhotos: category.minPhotos,
     warrantyDays: category.warrantyDays,
-    serviceFee: formatServiceFeeRate(category.serviceFeeRate, lang),
+    serviceFee: formatServiceFeeRate(
+      effectiveServiceFeeRateOf(category, globalRates),
+      lang,
+    ),
+    feeFollowsGlobal: category.feeFollowsGlobal === true,
     evidenceType: t(lang, `operator.evidence.${category.evidenceType}`),
     priceGuide:
       category.priceGuide === undefined
@@ -89,7 +105,19 @@ export default function OperatorCategoriesPage() {
       key: "serviceFee",
       header: t(lang, "operator.categories.column.serviceFee"),
       align: "right",
-      render: (row) => <span className="whitespace-nowrap">{row.serviceFee}</span>,
+      render: (row) =>
+        // 跟随全局的显示「跟随全局（当前 …）」：全局当前生效值由 loader
+        // 下发，库里残留的列值不透出（#3028）。t() 没有插值，{rate} 由
+        // split/join 填（同 operator.jobs.$jobId 的 {amount}）。
+        row.feeFollowsGlobal ? (
+          <span className="whitespace-nowrap">
+            {t(lang, "operator.categories.serviceFee.followsGlobal")
+              .split("{rate}")
+              .join(row.serviceFee)}
+          </span>
+        ) : (
+          <span className="whitespace-nowrap">{row.serviceFee}</span>
+        ),
     },
     {
       key: "evidenceType",

@@ -27,7 +27,19 @@ vi.mock("@stripe/react-stripe-js", () => ({
       { "data-elements-options": JSON.stringify(options) },
       children,
     ),
-  PaymentElement: () => createElement("div", { "data-payment-element": "" }),
+  PaymentElement: ({
+    options,
+  }: {
+    options?: unknown;
+  }) =>
+    createElement("div", {
+      "data-payment-element": "",
+      // 传给 PaymentElement 的 options 序列化进 DOM 才能静态断言（#3025
+      // 的付款方式顺序下发给 Stripe）。
+      ...(options === undefined
+        ? {}
+        : { "data-payment-element-options": JSON.stringify(options) }),
+    }),
   useStripe: () => ({}),
   useElements: () => ({}),
 }));
@@ -51,6 +63,25 @@ describe("StripePaymentForm", () => {
     expect(mockLoadStripe).toHaveBeenCalledWith("pk_test_render");
     expect(html).toContain("pi_secret_render");
     expect(html).toContain("data-payment-element");
+  });
+
+  it("PaymentElement 收到 card 排第一的付款方式顺序（#3025，与绑定表单同款）", () => {
+    const html = renderToStaticMarkup(
+      createElement(StripePaymentForm, {
+        publishableKey: "pk_test_render",
+        clientSecret: "pi_secret_render",
+        returnUrl: "https://labors.example/requester/jobs/j1",
+        lang: "en",
+      }),
+    );
+
+    const attr = html.match(/data-payment-element-options="([^"]*)"/)?.[1];
+    expect(attr).toBeDefined();
+    const options = JSON.parse(
+      // renderToStaticMarkup 把属性值里的引号转义成 &quot;。
+      attr!.replaceAll("&quot;", '"'),
+    ) as Record<string, unknown>;
+    expect(options).toEqual({ paymentMethodOrder: ["card"] });
   });
 
   it.each([

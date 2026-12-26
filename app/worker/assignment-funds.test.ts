@@ -28,7 +28,7 @@ import type { Variation } from "../core/ports";
 import type { Job } from "../core/ports";
 import type { Payout, PayoutLine, WorkerPayoutLine } from "../core/ports";
 
-import { workerAssignmentFunds } from "./assignment-funds";
+import { workerAssignmentFunds, workerCallOutFeeOnJob } from "./assignment-funds";
 import { workerEarnings } from "./earnings";
 
 const NOW = new Date("2027-01-10T08:00:00Z");
@@ -944,5 +944,65 @@ describe("workerAssignmentFunds：金额与分项（#2811）", () => {
         .filter((row) => row.status === "payable")
         .reduce((sum, row) => sum + row.amount, 0),
     ).toBe(workerEarnings("worker-1", assignments, ledgerEntries, [], []).payable);
+  });
+});
+
+// workerCallOutFeeOnJob（#3027）：本人这一单实拿的 Call-out Fee，按账本
+// 实付求和（memo 精确 "Call-out Fee" 的本人 PAYABLE 分录）。收入页
+//（#2811 的 breakdown 分项）与 Assignment 详情页（#3027 的取消行）共用，
+// 三个维度（workerId / jobId / memo）都不匹配的不算。
+describe("workerCallOutFeeOnJob", () => {
+  const callOut = entry("SECURED:job-1", "PAYABLE:worker-1", 4_000, "job-1", NOW, "Call-out Fee");
+
+  it("本人这一单的 Call-out Fee 分录之和", () => {
+    const ledger = [
+      entry("REQUESTER:requester-1", "SECURED:job-1", 12_000, "job-1", NOW, "Secured Amount"),
+      callOut,
+    ];
+    expect(workerCallOutFeeOnJob("worker-1", "job-1", ledger)).toBe(4_000);
+  });
+
+  it("同 worker 同 jobId 的多条 Call-out Fee 相加；分录是唯一事实，不按费率重算", () => {
+    const ledger = [
+      callOut,
+      entry("SECURED:job-1", "PAYABLE:worker-1", 1_500, "job-1", NOW, "Call-out Fee"),
+    ];
+    expect(workerCallOutFeeOnJob("worker-1", "job-1", ledger)).toBe(5_500);
+  });
+
+  it("别的 Worker 的 Call-out Fee（同 jobId）不算", () => {
+    const ledger = [
+      callOut,
+      entry("SECURED:job-1", "PAYABLE:worker-2", 4_000, "job-1", NOW, "Call-out Fee"),
+    ];
+    expect(workerCallOutFeeOnJob("worker-1", "job-1", ledger)).toBe(4_000);
+    expect(workerCallOutFeeOnJob("worker-2", "job-1", ledger)).toBe(4_000);
+  });
+
+  it("别的 jobId 的 Call-out Fee 不算", () => {
+    const ledger = [
+      callOut,
+      entry("SECURED:job-2", "PAYABLE:worker-1", 8_000, "job-2", NOW, "Call-out Fee"),
+    ];
+    expect(workerCallOutFeeOnJob("worker-1", "job-1", ledger)).toBe(4_000);
+    expect(workerCallOutFeeOnJob("worker-1", "job-2", ledger)).toBe(8_000);
+  });
+
+  it("memo 不精确等于 Call-out Fee 的不算（含没进 PAYABLE 的 SECURED 托管）", () => {
+    const ledger = [
+      callOut,
+      entry("SECURED:job-1", "PAYABLE:worker-1", 9_000, "job-1", NOW, "Acceptance"),
+      entry("SECURED:job-1", "PAYABLE:worker-1", 4_000, "job-1", NOW, "Call-out Fee (reversal)"),
+    ];
+    expect(workerCallOutFeeOnJob("worker-1", "job-1", ledger)).toBe(4_000);
+  });
+
+  it("没有分录（只 Grab 未签到被取消）：0", () => {
+    expect(workerCallOutFeeOnJob("worker-1", "job-1", [])).toBe(0);
+    expect(
+      workerCallOutFeeOnJob("worker-1", "job-1", [
+        entry("REQUESTER:requester-1", "SECURED:job-1", 12_000, "job-1", NOW, "Secured Amount"),
+      ]),
+    ).toBe(0);
   });
 });
