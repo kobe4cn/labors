@@ -304,7 +304,11 @@ test.describe.serial("重新放出后的详情页", () => {
             `nosrd-2687-${device.key}-${lang}-reopened.png`,
             page,
             device.viewport,
-            { focus: cardTitle, alsoVisible: [historyEntry] },
+            // 截图聚焦精简说明卡；「查看聊天记录」不再要求同屏入镜：价格区
+            // 多了支付手续费一行（#2994）后，页顶入口与说明卡在手机视口里
+            // 放不进同一屏（聚焦哪个另一个都是 ratio 0）。入口的存在与指向
+            // 由上面的 count + href 断言覆盖，同状态 2 的写法。
+            { focus: cardTitle },
           );
 
           // 点「查看聊天记录」进到 A1 的聊天页：No-show 只读提示在，
@@ -396,8 +400,7 @@ test.describe.serial("重新放出后的详情页", () => {
           // 截图聚焦工人卡片；聊天入口不要求入镜——它在 PageHeader 的
           // actions 里（页顶），工人卡片在页面下方，聚焦卡片后入口必然在
           // 视口外（iPhone 15 上实测 ratio 0）。入口的存在与指向由上面的
-          // count + href 断言覆盖（上面的入镜断言只留给状态 1：精简说明
-          // 卡就在页顶附近，与「查看聊天记录」同屏）。
+          // count + href 断言覆盖。
           await takeShot(
             testInfo,
             `nosrd-2687-${device.key}-${lang}-regrabbed.png`,
