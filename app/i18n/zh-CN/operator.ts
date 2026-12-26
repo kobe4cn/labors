@@ -20,6 +20,9 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.categories.column.edit": "操作",
   "operator.categories.empty": "还没有 Category。",
   "operator.categories.edit": "编辑",
+  // Service Fee 列，跟随全局的 Category（#3028）：显示当前生效的全局费率，
+  // 库里残留的列值不透出（供以后切回单独设置时回填）。
+  "operator.categories.serviceFee.followsGlobal": "跟随全局（当前 {rate}）",
   // Category 编辑页（#180）
   "operator.categoryEdit.metaTitle": "编辑 Category · Worko",
   "operator.categoryEdit.description":
