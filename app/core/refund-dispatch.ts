@@ -346,7 +346,7 @@ export function refundDispatchRule(deps: {
         });
       } catch (error) {
         console.error(
-          `refund event record failed for entry ${input.entry.id} (reference ${input.reference}): ${errorNameOf(error)}`,
+          `refund ${isFailedRefundStatus(input.status) ? "failed" : "pending"} event record failed for entry ${input.entry.id} (reference ${input.reference}): ${errorNameOf(error)}`,
         );
       }
     };

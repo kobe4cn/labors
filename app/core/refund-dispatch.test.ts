@@ -20,6 +20,7 @@ import { withInstantPayment } from "./fakes/instant-payment";
 import { jobExpiryRule } from "./job-expiry";
 import type { PublishJobInput } from "./marketplace";
 import { createMarketplace } from "./marketplace";
+import { recordGatewayRefundEvent } from "./gateway-refund-events";
 import { refundDispatchRule } from "./refund-dispatch";
 import { RefundAlreadyCompletedError } from "./ports";
 // 支付手续费保持 0（#2959 前的口径）：退款可退余额/封顶的金额断言都是
@@ -7047,11 +7048,11 @@ describe("refundDispatchRule 的 jobRefunded 通知（#2886）", () => {
     expect((await repo.listGatewayRefundEntryIds()).size).toBe(2);
     expect(notifier.items).toHaveLength(0);
     // 日志恰好一行，只带分录 id 与退款号，不带金额与错误 message。
-    // 旋钮只作用一次：先派发的那条分录拿 pending（refund-1），另一条
+    // 旋钮只作用一次：先派发的那条分录拿 pending（refund-0），另一条
     // succeeded 不写事件
     expect(error.mock.calls).toHaveLength(1);
     expect(error.mock.calls[0]![0]).toMatch(
-      /^refund event record failed for entry .+ \(reference refund-1\): Error$/,
+      /^refund pending event record failed for entry .+ \(reference refund-1\): Error$/,
     );
     expect(error.mock.calls[0]![0]).not.toContain("insert failed");
   });
@@ -7250,7 +7251,7 @@ describe("refundDispatchRule 的 jobRefunded 通知（#2886）", () => {
     // message；告警不发（写入没成功，不算「首次转失败」落库）
     expect(error.mock.calls).toHaveLength(1);
     expect(error.mock.calls[0]![0]).toMatch(
-      /^refund event record failed for entry .+ \(reference re_sync_failed_1\): Error$/,
+      /^refund failed event record failed for entry .+ \(reference re_sync_failed_1\): Error$/,
     );
     expect(error.mock.calls[0]![0]).not.toContain("insert failed");
     expect(
@@ -7318,5 +7319,61 @@ describe("refundDispatchRule 的 jobRefunded 通知（#2886）", () => {
     );
     expect(initial).toBeDefined();
     expect(initial!.refunded).toBe(500);
+  });
+
+  it("同步 failed 之后 refund.failed webhook 到达：不再回扣、不再告警，下一轮也不自动重新派发（#2974）", async () => {
+    const { clock, repo, marketplace, payments, notifier } = await setup();
+    const paid = await publishPaid(marketplace, payments, "r1");
+    await marketplace.cancelJob("r1", paid.job.id);
+    vi.spyOn(payments, "refund").mockResolvedValueOnce({
+      reference: SYNC_FAILED_REFERENCE,
+      status: "failed",
+      createdAt: FAKE_REFUND_CREATED_AT,
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    const failed = (await repo.listGatewayRefunds()).find(
+      (refund) => refund.reference === SYNC_FAILED_REFERENCE,
+    );
+    expect(failed?.ledgerEntryId).toBeDefined();
+
+    // Stripe 随后推来同一笔退款的 refund.failed（metadata 带分录 id），
+    // 走 webhook 同一个入口
+    await recordGatewayRefundEvent(
+      { repo },
+      {
+        refundId: SYNC_FAILED_REFERENCE,
+        paymentIntentId: paid.intentId,
+        amount: 10_000,
+        status: "failed",
+        ledgerEntryId: failed!.ledgerEntryId,
+        at: new Date(clock.now().getTime() + 60_000),
+      },
+    );
+
+    // 告警全程恰好一次（派发那次），webhook 重复的 failed 不再告警
+    expect(
+      error.mock.calls.filter((call) =>
+        String(call[0]).startsWith("[ops-alert] refund-failed"),
+      ),
+    ).toHaveLength(1);
+    // 事件仍是同一行，已退口径只回扣一次：refunded 仍是 500
+    expect(await repo.listGatewayRefundEvents()).toMatchObject([
+      { refundId: SYNC_FAILED_REFERENCE, origin: "platform", status: "failed" },
+    ]);
+    const initial = (await repo.getJobFundingSources([paid.job.id]))
+      .get(paid.job.id)
+      ?.find((source) => source.kind === "initial_payment");
+    expect(initial!.refunded).toBe(500);
+
+    // 下一轮不自动重新派发：网关不再被调用，也不补发 jobRefunded
+    const refundCalls = payments.refunds.length;
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(payments.refunds).toHaveLength(refundCalls);
+    expect((await repo.listGatewayRefunds()).length).toBe(2);
+    expect(notifier.items).toHaveLength(0);
   });
 });
