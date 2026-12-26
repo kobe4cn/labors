@@ -1373,7 +1373,7 @@ test.describe.serial("主链路", () => {
     }
 
     await switchLang(page, "zh-CN", "/requester/jobs/new");
-    await expect(page.getByText("所需资质")).toBeVisible();
+    await expect(page.getByText("所需 Credential")).toBeVisible();
     for (const name of ["持牌电工", "持牌燃气工", "公众责任险"]) {
       await expect(page.getByLabel(name, { exact: true })).toBeVisible();
     }
@@ -4519,8 +4519,9 @@ test.describe.serial("主链路", () => {
   // 付款页 ?topUp= 的付款权限（#2352，#2172 拆 2/4，ADR 0010）：本场自建
   // Organization（requester-1 唯一 admin + 一个普通 Member）。Price
   // Change 补付 $120 → $150，新总额 = 150 + general-repair 跟随全局的 5% + $0
-  // = NZ$157.50（15750 分）：没被授予额度、额度 15749 的 Member 页面与
-  // .data 都 404（和其他门禁同一个 404）；额度 15750 的 Member、admin
+  // = NZ$157.50（15750 分），加支付手续费 455 后三项合计 16205（#2964）：
+  // 没被授予额度、额度 16204 的 Member 页面与 .data 都 404（和其他门禁
+  // 同一个 404）；额度 16205 的 Member、admin
   // 200。补付期间降过价（stale）时，admin 看到「已不能付款」，无额度
   // Member 仍是 404，不能从 stale 提示探出补付存在。Variation 补付不加
   // 额度门禁，无额度 Member 也能打开。网关 0 次调用（e2e 进程外的服务端
@@ -4622,10 +4623,10 @@ test.describe.serial("主链路", () => {
         memberPage.getByText("Top-up amount", { exact: true }).locator(".."),
       ).toContainText("NZ$20.00");
 
-      // 额度差 1 分（15749）：404；恰好等于新总额（15750）：200。
-      await setLimit(15749);
+      // 额度差 1 分（16204）：404；恰好等于三项合计（16205，#2964：15750 + 支付手续费 15750 × 2.7% → 425 + 30）：200。
+      await setLimit(16204);
       await expectStatus(memberPage, job.id, priceChangeQuery, 404);
-      await setLimit(15750);
+      await setLimit(16205);
       await expectStatus(memberPage, job.id, priceChangeQuery, 200);
       await expect(
         memberPage.getByText("Top-up amount", { exact: true }).locator(".."),
@@ -4909,7 +4910,7 @@ test.describe.serial("主链路", () => {
       dialog.getByRole("heading", { name: "Abandon this top-up?" }),
     ).toBeVisible();
     await expect(
-      dialog.getByText("Top-up amount (incl. Service Fee)").locator(".."),
+      dialog.getByText("Top-up amount (incl. Service Fee and Payment Fee)").locator(".."),
     ).toContainText("NZ$31.50");
     await dialog.getByRole("button", { name: "Cancel" }).click();
     await expect(dialog).toHaveCount(0);
@@ -4925,7 +4926,7 @@ test.describe.serial("主链路", () => {
       dialogZh.getByRole("heading", { name: "确定放弃这笔补付吗？" }),
     ).toBeVisible();
     await expect(
-      dialogZh.getByText("待补付金额（含平台服务费）").locator(".."),
+      dialogZh.getByText("待补付金额（含平台服务费和支付手续费）").locator(".."),
     ).toContainText("NZ$31.50");
     await dialogZh.getByRole("button", { name: "取消" }).click();
     await expect(dialogZh).toHaveCount(0);
@@ -10695,12 +10696,42 @@ test.describe.serial("主链路", () => {
     await switchLang(page, "zh-CN", "/operator/categories");
     const nav = page.getByRole("navigation", { name: "运营主导航" });
     // 正向锚点（#1101）：先断言导航里的 zh 项目存在，再做否定断言。
-    await expect(nav.getByRole("link", { name: "资质审核" })).toHaveCount(1);
+    await expect(nav.getByRole("link", { name: "Credential 审核" })).toHaveCount(1);
     // #1545：general 档的侧栏同样有质保入口（zh-CN 文案「质保」）。
     await expect(
       nav.getByRole("link", { name: "质保", exact: true }),
     ).toHaveCount(1);
     await expect(nav).not.toContainText("争议");
+    await switchLang(page, "en", "/operator/categories");
+    await expect(
+      page.getByRole("navigation", { name: "Operator main navigation" }),
+    ).toHaveCount(1);
+  });
+
+  // #2949：zh-CN 下 Credential 保留英文（app/i18n/terms.ts），不再译成
+  //「资质」。operator-2 沿用上一步的会话（单跑时落在 /login 才补登录），点
+  // 侧栏「Credential 审核」进审核队列，<h1> 与页标题都是新文案、页面上没
+  // 有「资质」；断言完切回英文，不把语言偏好漏给后面的步骤。
+  test("Credential 审核页 zh-CN：导航进入后标题是「Credential 审核」，没有「资质」（#2949）", async () => {
+    const page = operatorPage!;
+    await page.goto("/operator/categories");
+    if (page.url().includes("/login")) {
+      await login(page, "+64210000005", "/operator/categories");
+    }
+    await switchLang(page, "zh-CN", "/operator/categories");
+    const nav = page.getByRole("navigation", { name: "运营主导航" });
+    await expect(nav.getByRole("link", { name: "Credential 审核" })).toHaveCount(1);
+    await expect(nav).not.toContainText("资质");
+    await nav.getByRole("link", { name: "Credential 审核" }).click();
+    await expect(page).toHaveURL(/\/operator\/credentials$/);
+    await expect(
+      page.getByRole("heading", { level: 1, name: "Credential 审核" }),
+    ).toBeVisible();
+    await expect(page).toHaveTitle("Credential 审核 · Worko");
+    await expect(
+      page.getByRole("link", { name: "Credential 类型" }),
+    ).toHaveAttribute("href", "/operator/credential-types");
+    await expect(page.locator("body")).not.toContainText("资质");
     await switchLang(page, "en", "/operator/categories");
     await expect(
       page.getByRole("navigation", { name: "Operator main navigation" }),
@@ -20752,7 +20783,7 @@ test.describe.serial("主链路", () => {
         page.locator("form:has(input[name=\"expectedPrice\"])"),
       ).toHaveCount(0);
       await expect(page.getByText(enText)).toHaveCount(0);
-      await expect(page.getByText("你没有这张单要求的资质")).toHaveCount(0);
+      await expect(page.getByText("你没有这张单要求的 Credential")).toHaveCount(0);
       await fullPageScreenshot(page, "test-results/worker-1960-banned-grab-zh.png");
 
       // 拦下不留写入：Job 仍 open，没有任何 Assignment。
@@ -27053,9 +27084,9 @@ test.describe.serial("主链路", () => {
         entry.getByRole("link", { name: "身份核验" }),
       ).toHaveAttribute("href", "/worker/identity");
       await expect(entry.getByTestId("identity-status")).toHaveText("未提交");
-      const credentials = page.getByRole("link", { name: "我的资质" });
+      const credentials = page.getByRole("link", { name: "我的 Credential" });
       await expect(credentials).toHaveCount(1);
-      await expect(entry.getByRole("link", { name: "我的资质" })).toHaveCount(0);
+      await expect(entry.getByRole("link", { name: "我的 Credential" })).toHaveCount(0);
       // 验收回退：界面上也要看得出分组——核验入口独立成行，顶边在「我的
       // 资质」底边之下，不和它同一行。
       const credBox = await credentials.boundingBox();
@@ -27063,6 +27094,16 @@ test.describe.serial("主链路", () => {
       expect(credBox).not.toBeNull();
       expect(entryBox).not.toBeNull();
       expect(entryBox!.y).toBeGreaterThanOrEqual(credBox!.y + credBox!.height);
+
+      // #2949：点「我的 Credential」进 /worker/credentials，页面标题 <h1>
+      // 是「我的 Credential」（顶栏与页头各一个），页面上没有旧译「资质」。
+      await credentials.click();
+      await expect(page).toHaveURL(/\/worker\/credentials$/);
+      await expect(
+        page.getByRole("heading", { level: 1, name: "我的 Credential" }).first(),
+      ).toBeVisible();
+      await expect(page).toHaveTitle("我的 Credential · Worko");
+      await expect(page.locator("body")).not.toContainText("资质");
     } finally {
       await context.close();
     }

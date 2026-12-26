@@ -911,20 +911,31 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
     }
     const amount = assertCents(priceDelta);
     const fee = assertCents(feeDelta);
+    // 支付手续费（ADR 0033 §6）：基数是该笔补收的价格加对应 Service
+    // Fee，费率取 Job 的快照（旧 Job 没有 paymentFeeRate 键按 0；
+    // changeJobPrice 已拒绝没有快照的 Job，这里只是类型上的可空）。
+    const paymentFee = paymentFeeFor(
+      amount + fee,
+      job.category?.paymentFeeRate,
+    );
     const topUp = await repo.savePendingTopUp({
       jobId: job.id,
       kind: "price_change",
       newPrice,
       amount,
       fee,
+      paymentFee,
     });
     // savePendingTopUp 已有 pending 时原样返回那一笔：价格或差额对不上
     // 就不能沿用（差额过期的那笔到账也会被退回），拒绝而不是另开付款。
+    // paymentFee 一并比：费率排期变了或旧记录（上线前存的，paymentFee
+    // 为 0）都会对不上——按预期拒绝、走放弃后重新加价，不放宽。
     if (
       topUp.kind !== "price_change" ||
       topUp.newPrice !== newPrice ||
       topUp.amount !== amount ||
-      topUp.fee !== fee
+      topUp.fee !== fee ||
+      topUp.paymentFee !== paymentFee
     ) {
       throw new TopUpAlreadyPendingError(job.id, topUp.id);
     }
@@ -935,7 +946,7 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       intent = await payments.createTopUpPaymentIntent({
         jobId: job.id,
         topUpId: topUp.id,
-        amount: assertCents(amount + fee),
+        amount: paymentTotal({ price: amount, fee, paymentFee }),
       });
       await repo.setTopUpPaymentIntent(topUp.id, intent.id);
     }
@@ -2036,9 +2047,10 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       const newFee = serviceFeeFor(price, job.category.serviceFeeRate);
       // Member 的单张付款上限（#867，ADR 0010）：只约束加价——降价花的
       // 钱只会更少，即使管理员事后把上限调低，旧单也照样能降（人的
-      // 决定见 #867）。比的是按新价重算的「价格 + Service Fee」总额
-      // （与发布的口径一致），恰好等于上限放行。记 Top-up 之前抛：不
-      // 建 PaymentIntent、不记账、价格不动。
+      // 决定见 #867）。比的是按新价重算的「价格 + Service Fee + 支付
+      // 手续费」三项合计（#2964，与发布 #2959 的口径一致），恰好等于
+      // 上限放行。记 Top-up 之前抛：不建 PaymentIntent、不记账、价格
+      // 不动。
       // 判定与 Top-up 补付共用 exceedsPaymentLimit（#2351）。
       if (
         price > job.price &&
@@ -2046,6 +2058,7 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
           price,
           job.category.serviceFeeRate,
           paymentLimitCents,
+          job.category.paymentFeeRate,
         )
       ) {
         throw new PaymentLimitExceededError();
@@ -2069,6 +2082,9 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
           `job ${jobId} ledger is inconsistent with its price; cannot reprice`,
         );
       }
+      // 降价不退支付手续费（ADR 0033 §6）：发布 / 上一次加价收的
+      // PAYMENT_FEE 原样留在账上，下面只退 Secured Amount 与 Service
+      // Fee 的差额。
       const now = clock.now();
       const entries: NewLedgerEntry[] = [
         {
@@ -2372,6 +2388,19 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
           amount: assertCents(topUp.fee),
           jobId: job.id,
           memo: "Service Fee",
+        });
+      }
+      // 支付手续费（#2964，ADR 0033 §6）：在 Service Fee 之后单独记一
+      // 笔到 PAYMENT_FEE（照首次付款的顺序），为 0 不写（平台承担，
+      // 口径同上面两笔「为 0 的那笔不写」）。
+      if (topUp.paymentFee !== 0) {
+        entries.push({
+          at: now,
+          from: `REQUESTER:${job.requesterId}`,
+          to: PAYMENT_FEE_ACCOUNT,
+          amount: assertCents(topUp.paymentFee),
+          jobId: job.id,
+          memo: "Payment Fee",
         });
       }
       // 条件更新（status + price）把改价、记账与 Top-up 转 applied 绑在

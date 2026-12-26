@@ -136,7 +136,7 @@ describe("/worker 外壳渲染：底部导航高亮（zh-CN）", () => {
     expect(html).toMatch(currentLink("/worker/me"));
     expect(html).not.toMatch(currentLink("/worker/jobs"));
     expect(html).not.toMatch(currentLink("/worker/assignments"));
-    expect(html).toMatch(/<h1[^>]*>我的资质<\/h1>/);
+    expect(html).toMatch(/<h1[^>]*>我的 Credential<\/h1>/);
   });
 
   it("/worker/earnings：高亮「收入」，「抢单」与「我的工单」不高亮，顶栏是「收入」（#910）", () => {
@@ -191,7 +191,7 @@ describe.each([
   ["en", "/worker/jobs/j1", "Jobs"],
   ["zh-CN", "/worker/assignments", "我的工单"],
   ["zh-CN", "/worker/assignments/a1", "我的工单"],
-  ["zh-CN", "/worker/credentials", "我的资质"],
+  ["zh-CN", "/worker/credentials", "我的 Credential"],
   ["zh-CN", "/worker/identity", "身份核验"],
   ["zh-CN", "/worker/earnings", "收入"],
   ["zh-CN", "/worker/jobs", "可抢工单"],

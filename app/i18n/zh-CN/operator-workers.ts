@@ -101,8 +101,8 @@ const zhCN: Record<keyof typeof enOperatorWorkers, string> = {
   // Credential——类型名、状态、到期日。状态文案复用 Worker 自己页面的
   // worker.credentials.state.*（本票 decided 决定），保证两页一致；证书
   // 照片与执照号只在 /operator/credentials 显示。空状态文案照票面原文。
-  "operator.workers.detail.credentials.title": "资质",
-  "operator.workers.detail.credentials.column.type": "资质",
+  "operator.workers.detail.credentials.title": "Credential",
+  "operator.workers.detail.credentials.column.type": "Credential",
   "operator.workers.detail.credentials.column.state": "状态",
   "operator.workers.detail.credentials.column.expiresOn": "到期日",
   "operator.workers.detail.credentials.empty": "尚未提交 Credential",

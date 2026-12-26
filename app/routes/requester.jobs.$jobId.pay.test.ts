@@ -888,8 +888,8 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 补付分支（#2123）", 
     expect(spy).not.toHaveBeenCalled();
   });
 
-  it("额度 15749 的普通 Member（比新总额 15750 差 1 分）：同样 404，网关 0 次调用", async () => {
-    const { pay, job, topUp, cookie } = await setupMemberTopUpCase(15_749);
+  it("额度 16204 的普通 Member（比三项合计 16205 差 1 分，#2964）：同样 404，网关 0 次调用", async () => {
+    const { pay, job, topUp, cookie } = await setupMemberTopUpCase(16_204);
     const spy = vi.spyOn(workerRouteState.gateway!, "getPaymentIntent");
 
     for (const suffix of ["", ".data"]) {
@@ -907,8 +907,8 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 补付分支（#2123）", 
     expect(spy).not.toHaveBeenCalled();
   });
 
-  it("额度 15750 的普通 Member（正好够新总额）：照常下发这笔 Top-up 的付款要素", async () => {
-    const { pay, job, topUp, cookie } = await setupMemberTopUpCase(15_750);
+  it("额度 16205 的普通 Member（正好够「新价 + Service Fee + 支付手续费」三项合计，#2964）：照常下发这笔 Top-up 的付款要素", async () => {
+    const { pay, job, topUp, cookie } = await setupMemberTopUpCase(16_205);
 
     const loaded = (await pay.loader(
       payLoaderArgs(
@@ -1486,12 +1486,30 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 的 PI 核对（#2125）",
   it("PI 正常（requires_payment_method、金额对得上）：照常下发 clientSecret，topUpStale false", async () => {
     const { job, topUp, intent } = await seedWithKey();
     expect(intent.status).toBe("requires_payment_method");
-    expect(intent.amount).toBe(topUp.amount + topUp.fee);
+    // 金额是三项合计（#2964）：seed 走真实费率（270/30），paymentFee
+    // = (3000 + 150) × 2.7% = 85.05 → 85 + 30 = 115，PI 3265。
+    expect(topUp.paymentFee).toBe(115);
+    expect(intent.amount).toBe(topUp.amount + topUp.fee + topUp.paymentFee);
+    expect(intent.amount).toBe(3_265);
 
     const loaded = await loadTopUpPage(job.id, topUp.id);
 
     expect(loaded.topUpStale).toBe(false);
     expect(loaded.clientSecret).toBe(intent.clientSecret);
+  });
+
+  it("PI 金额等于 amount + fee、不含 paymentFee（#2964 上线前建的旧 PI）：不复用，标 topUpStale 不下发 clientSecret", async () => {
+    const { job, topUp, intent } = await seedWithKey();
+    // 把 PI 金额改回两项合计，模拟本功能上线前建出的旧 PI。
+    intent.amount = topUp.amount + topUp.fee;
+    expect(topUp.paymentFee).toBeGreaterThan(0);
+
+    const loaded = await loadTopUpPage(job.id, topUp.id);
+
+    expectNotPayable(loaded);
+    // 金额仍按 Top-up 自己的三项展示，Requester 能看到是哪一笔。
+    expect(loaded.topUpAmountCents).toBe(topUp.amount);
+    expect(loaded.topUpFeeCents).toBe(topUp.fee);
   });
 
   it("PI 已 canceled：不下发 clientSecret，标 topUpStale", async () => {
@@ -1535,10 +1553,10 @@ describe("/requester/jobs/:jobId/pay loader：?topUp= 的 PI 核对（#2125）",
     { label: "少 1 分", delta: -1 },
     { label: "多 1 分", delta: 1 },
   ])(
-    "PI 金额与 amount + fee 对不上（$label）：不下发 clientSecret，标 topUpStale",
+    "PI 金额与三项合计对不上（$label）：不下发 clientSecret，标 topUpStale",
     async ({ delta }) => {
       const { job, topUp, intent } = await seedWithKey();
-      intent.amount = topUp.amount + topUp.fee + delta;
+      intent.amount = topUp.amount + topUp.fee + topUp.paymentFee + delta;
 
       const loaded = await loadTopUpPage(job.id, topUp.id);
 

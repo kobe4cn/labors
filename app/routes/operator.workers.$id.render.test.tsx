@@ -359,7 +359,7 @@ describe("/operator/workers/:id 详情页：Credential 区块（#2827）", () =>
     ],
     [
       "zh-CN",
-      ["资质", "状态", "到期日"],
+      ["Credential", "状态", "到期日"],
       "即将到期",
       "2026年12月20日",
       "2026年12月4日",
@@ -394,7 +394,7 @@ describe("/operator/workers/:id 详情页：Credential 区块（#2827）", () =>
       expect(text).toContain(expiredDay);
       expect(text).toContain("—");
       // 区块标题在页面上（en 与 zh-CN：Credentials / 资质）。
-      expect(text).toContain(lang === "en" ? "Credentials" : "资质");
+      expect(text).toContain(lang === "en" ? "Credentials" : "Credential");
       // 渲染 HTML 不含执照号（区块不显示证书号，票面要求）。
       expect(html).not.toContain("EW 123456");
     },

@@ -106,6 +106,7 @@ describe("zh-CN 译名表自动检查（#1172）", () => {
     expect(ZH_CN_FORBIDDEN_CHINESE).toEqual([
       { zhCN: "档位", use: "Tier" },
       { zhCN: "争议", use: "Dispute" },
+      { zhCN: "资质", use: "Credential" },
     ]);
   });
 });

@@ -386,7 +386,7 @@ describe("/operator 外壳渲染：Recovery 入口（#1027）", () => {
       "/operator/categories",
     );
     // 先确认导航渲染出来了（资质审核在且唯一），否定断言才不会空过。
-    expect(navLink(general, "/operator/credentials")?.name).toBe("资质审核");
+    expect(navLink(general, "/operator/credentials")?.name).toBe("Credential 审核");
     expect(
       navLinks(general).some((link) => link.href === "/operator/recoveries"),
     ).toBe(false);
@@ -461,7 +461,7 @@ describe("/operator 外壳渲染：对账入口（#1498）", () => {
       "/operator/categories",
     );
     // 先确认导航渲染出来了（资质审核在且唯一），否定断言才不会空过。
-    expect(navLink(general, "/operator/credentials")?.name).toBe("资质审核");
+    expect(navLink(general, "/operator/credentials")?.name).toBe("Credential 审核");
     expect(
       navLinks(general).some(
         (link) =>
@@ -526,7 +526,7 @@ describe("/operator 外壳渲染：Dispute 入口（#1292）", () => {
       "/operator/categories",
     );
     // 先确认导航渲染出来了（资质审核在且唯一），否定断言才不会空过。
-    expect(navLink(general, "/operator/credentials")?.name).toBe("资质审核");
+    expect(navLink(general, "/operator/credentials")?.name).toBe("Credential 审核");
     expect(navLink(general, "/operator/disputes")?.name).toBe("Dispute");
 
     const finance = renderLayout(
