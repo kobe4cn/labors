@@ -1,6 +1,10 @@
-// /operator/warranty-claims（#1544，质保 4a/6）：运营后台的只读 Warranty
-// Claim 队列，列出等运营处理的三种 Claim（refused、timedOut、reassigned，
-// 拼行规则在 app/operator/warranty-claims.ts）。点行进入详情页
+// /operator/warranty-claims（#1544，质保 4a/6；「全部」视图在 #2950）：
+// 运营后台的只读 Warranty Claim 列表。默认是待处理队列，列出等运营处理
+// 的三种 Claim（refused、timedOut、reassigned）；?view=all 切到全部视图，
+// 所有状态的 Claim 都列出、也能点进详情（只读浏览入口，队列的含义不变，
+// 方案 B 见本票的 sandcastle:decided 评论）。筛选只靠 URL（不认识的 view
+// 值回落默认队列），Web 进程里不存状态。拼行规则在
+// app/operator/warranty-claims.ts。点行进入详情页
 // /operator/warranty-claims/<claimId>（Job 标题同时是真实链接：键盘可达、
 // 可在新标签页打开）。普通运营和财务都放行（ADR 0006：非资金功能不区分
 // 档位）；布局 loader 虽然也调了 requireOperator，但两个 loader 并行执行，
@@ -19,6 +23,7 @@ import { loadUserNames } from "../operator/user-names";
 import {
   claimStatusLabelKey,
   listWarrantyClaimRows,
+  parseClaimView,
 } from "../operator/warranty-claims";
 import { DataTable, type DataTableColumn } from "../ui/data-table";
 import { PageHeader } from "../ui/page-header";
@@ -34,13 +39,34 @@ type Row = {
   raisedAt: string;
 };
 
+/** 视图筛选的两个选项：queue 是默认（不带参数的 URL），all 带 ?view=all。 */
+const VIEWS = [
+  {
+    view: "queue",
+    labelKey: "operator.warranty.view.queue",
+    href: "/operator/warranty-claims",
+  },
+  {
+    view: "all",
+    labelKey: "operator.warranty.view.all",
+    href: "/operator/warranty-claims?view=all",
+  },
+] as const;
+
 export async function loader({ request }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
   // 不传 permission：普通运营和财务都能看（ADR 0006）。
   await requireOperator(request);
   const lang = await getLang(request);
+  const view = parseClaimView(
+    new URL(request.url).searchParams.get("view"),
+  );
   const repo = getServerRepository();
-  const rows = await listWarrantyClaimRows(repo, getServerWarrantyClaims());
+  const rows = await listWarrantyClaimRows(
+    repo,
+    getServerWarrantyClaims(),
+    view,
+  );
   // 双方名字的取法（#1536 2/3，#1689 同口径）：displayName → 种子预置名
   // → id 本身；两列的 id 去重后一次批量取回，查库次数不随行数增长。
   const nameOf = await loadUserNames(
@@ -51,6 +77,8 @@ export async function loader({ request }: Route.LoaderArgs) {
   // 逐字段下发：双方只下发人名，jobId、双方 id 不下发（页面用不到）。
   return {
     lang,
+    // 筛选状态也下发：nav 的当前项高亮和空态文案按它渲染。
+    view,
     rows: rows.map((row) => ({
       claimId: row.claimId,
       title: row.title,
@@ -89,7 +117,7 @@ function ClaimLink({ row }: { row: Row }) {
 }
 
 export default function OperatorWarrantyClaimsPage() {
-  const { lang, rows } = useLoaderData<typeof loader>();
+  const { lang, view, rows } = useLoaderData<typeof loader>();
   const navigate = useNavigate();
 
   const columns: DataTableColumn<Row>[] = [
@@ -130,11 +158,37 @@ export default function OperatorWarrantyClaimsPage() {
         title={t(lang, "operator.warranty.title")}
         description={t(lang, "operator.warranty.description")}
       />
+      {/* 视图筛选是纯 GET 导航（链接换 ?view=），当前项高亮 + aria-current
+          （写法照 operator.jobs.tsx 的状态筛选）。 */}
+      <nav
+        aria-label={t(lang, "operator.warranty.viewLabel")}
+        className="flex flex-wrap gap-2"
+      >
+        {VIEWS.map((option) => (
+          <Link
+            key={option.view}
+            to={option.href}
+            aria-current={view === option.view ? "page" : undefined}
+            className={`inline-flex min-h-11 items-center rounded-control border px-4 text-sm font-medium ${
+              view === option.view
+                ? "border-primary bg-info-soft text-primary"
+                : "border-border text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            {t(lang, option.labelKey)}
+          </Link>
+        ))}
+      </nav>
       <DataTable
         columns={columns}
         rows={rows}
         getRowKey={(row) => row.claimId}
-        empty={t(lang, "operator.warranty.empty")}
+        empty={t(
+          lang,
+          view === "all"
+            ? "operator.warranty.emptyAll"
+            : "operator.warranty.empty",
+        )}
         onRowClick={(row) => navigate(`/operator/warranty-claims/${row.claimId}`)}
       />
     </div>

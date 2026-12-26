@@ -82,6 +82,33 @@ export type WarrantyClaimStatus =
   | "recoveryEscalated"
   | "reassigned";
 
+/**
+ * Claim 的全部九种状态（#2950）：运营后台「全部」视图一次列出所有状态
+ * 的 Claim，只读浏览入口（默认队列的含义不变）。satisfies 只挡多写、
+ * 不挡漏写，下面的类型断言逼着列全：WarrantyClaimStatus 加了新状态而
+ * 这里没跟，编译就失败。
+ */
+export const ALL_WARRANTY_CLAIM_STATUSES = [
+  "open",
+  "accepted",
+  "repairSubmitted",
+  "closed",
+  "refused",
+  "timedOut",
+  "guaranteed",
+  "recoveryEscalated",
+  "reassigned",
+] as const satisfies readonly WarrantyClaimStatus[];
+
+type UnlistedClaimStatus = Exclude<
+  WarrantyClaimStatus,
+  (typeof ALL_WARRANTY_CLAIM_STATUSES)[number]
+>;
+const allClaimStatusesListed: [UnlistedClaimStatus] extends [never]
+  ? true
+  : never = true;
+void allClaimStatusesListed;
+
 /** 未结束（Worker 仍可能完成返修）的状态：同一 Assignment 至多一张。 */
 export const OPEN_WARRANTY_CLAIM_STATUSES: readonly WarrantyClaimStatus[] = [
   "open",
@@ -1865,6 +1892,12 @@ export interface WarrantyClaims {
    */
   listOperatorQueue(): Promise<WarrantyClaim[]>;
   /**
+   * 「全部」视图（#2950，方案 B）：所有状态的 Claim 一次列出（只读的
+   * 历史浏览入口），排序同 store 的插入顺序。不做权限判断——两档
+   * Operator 都能看（ADR 0006），门禁在路由的 requireOperator。
+   */
+  listAllForOperator(): Promise<WarrantyClaim[]>;
+  /**
    * 运营后台的 Claim 详情（#1544）：Claim 加它的最新一张返修单（没有时
    * 不带 repair）；Claim 不存在返回 undefined。
    */
@@ -2658,6 +2691,10 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
 
     listOperatorQueue() {
       return store.listByStatuses(OPERATOR_QUEUE_CLAIM_STATUSES);
+    },
+
+    listAllForOperator() {
+      return store.listByStatuses(ALL_WARRANTY_CLAIM_STATUSES);
     },
 
     async getForOperator(claimId) {

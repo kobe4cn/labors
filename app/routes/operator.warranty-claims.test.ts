@@ -394,6 +394,24 @@ describe.each(GATE_TARGETS)("$name loader：权限门禁", (target) => {
     }
   });
 
+  // 全部视图（#2950）的 URL 带查询串，门禁对页面与 .data 两种请求都要挡。
+  it("Worker 登录用 ?view=all 的页面与 .data 请求：同样 403", async () => {
+    const routes = await loadRoutes();
+    const cookie = await createUserAndLogin(
+      "worker-1",
+      "+64210000002",
+      "worker",
+    );
+
+    for (const url of [`${PAGE_URL}?view=all`, `${DATA_URL}?view=all`]) {
+      const caught = await catchThrown(() =>
+        routes.list.loader(listArgs({ Cookie: cookie }, url)),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    }
+  });
+
   it("general Operator：放行", async () => {
     const routes = await loadRoutes();
     const cookie = await createOperator(
@@ -563,10 +581,67 @@ describe("/operator/warranty-claims loader：行接线", () => {
 
     const data = await routes.list.loader(listArgs({ Cookie: cookie }));
 
+    expect(data.view).toBe("queue");
     expect(data.rows).toHaveLength(3);
     const ids = data.rows.map((row) => row.claimId);
     expect(ids).not.toContain(open.id);
     expect(ids).not.toContain(closed.id);
+  });
+
+  // 全部视图（#2950，方案 B）：队列外的 Claim 也出行、带状态文案，能点进
+  // 详情；默认队列的含义不变（上面的用例守住）。
+  it("?view=all：五张 Claim 都出行、队列外状态带文案，按提出时间倒序", async () => {
+    const { refused, timedOut, reassigned, open, closed } = await seedQueue();
+    // 先断言两张队列外的确实在 store 里，「都出行」才有定位（#1101）。
+    expect(await claimStore().get(open.id)).toMatchObject({ status: "open" });
+    expect(await claimStore().get(closed.id)).toMatchObject({
+      status: "closed",
+    });
+    const routes = await loadRoutes();
+    const cookie = await createOperator(
+      "operator-2",
+      "+64210000005",
+      "general",
+    );
+
+    const data = await routes.list.loader(
+      listArgs({ Cookie: cookie }, `${PAGE_URL}?view=all`),
+    );
+
+    expect(data.view).toBe("all");
+    expect(data.rows.map((row) => [row.claimId, row.statusLabel])).toEqual([
+      [timedOut.id, "Timed out"],
+      [reassigned.id, "Reassigned"],
+      [refused.id, "Refused"],
+      // 同一提出时间的三张保持插入顺序（稳定排序）。
+      [open.id, "Waiting for Worker response"],
+      [closed.id, "Closed"],
+    ]);
+  });
+
+  // ?view= 只认 "all"：白名单外的值（大小写不同、空串、脏值）一律回落
+  // 默认队列（写法照 operator.jobs 的 ?status=bogus）。先断言默认队列的
+  // 行在、再断言 closed 不在，否定断言才有定位（#1101）。
+  it.each([
+    ["?view=bogus", "?view=bogus"],
+    ["?view=ALL（大小写不对）", "?view=ALL"],
+    ["?view=（空值）", "?view="],
+  ])("%s：回落默认队列，closed 不出行", async (_label, query) => {
+    const { closed } = await seedQueue();
+    const routes = await loadRoutes();
+    const cookie = await createOperator(
+      "operator-2",
+      "+64210000005",
+      "general",
+    );
+
+    const data = await routes.list.loader(
+      listArgs({ Cookie: cookie }, `${PAGE_URL}${query}`),
+    );
+
+    expect(data.view).toBe("queue");
+    expect(data.rows).toHaveLength(3);
+    expect(data.rows.map((row) => row.claimId)).not.toContain(closed.id);
   });
 
   it("没有队列内的 Claim：空列表", async () => {
@@ -974,7 +1049,7 @@ describe("/operator/warranty-claims/:claimId loader：详情", () => {
     });
   });
 
-  it("Claim 不在队列的三种状态里（open）：详情照常，状态不下发文案", async () => {
+  it("Claim 不在队列的三种状态里（open）：详情照常，状态行出具体文案（#2950）", async () => {
     await seedJob();
     const claim = await seedClaim({ status: "open", respondedAt: undefined });
     const routes = await loadRoutes();
@@ -988,7 +1063,7 @@ describe("/operator/warranty-claims/:claimId loader：详情", () => {
       detailArgs(claim.id, "", { Cookie: cookie }),
     );
 
-    expect(data.statusLabel).toBeNull();
+    expect(data.statusLabel).toBe("Waiting for Worker response");
     expect(data.description).toBe(DESCRIPTION);
     expect(data.repair).toBeNull();
   });

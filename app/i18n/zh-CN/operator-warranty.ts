@@ -23,8 +23,22 @@ const zhCN: Record<keyof typeof enOperatorWarranty, string> = {
   "operator.warranty.column.status": "状态",
   "operator.warranty.column.raisedAt": "提出时间",
   "operator.warranty.empty": "没有等待运营处理的返修申请。",
+  "operator.warranty.emptyAll": "还没有返修申请。",
+  // 视图筛选（#2950）：默认队列仍是 #1544 的待处理含义；?view=all 是只读
+  // 的全部视图，列出所有状态的返修申请。
+  "operator.warranty.viewLabel": "筛选返修申请",
+  "operator.warranty.view.queue": "待处理",
+  "operator.warranty.view.all": "全部",
+  // 九种状态全覆盖（措辞对齐 Requester 侧的同名状态，改成 Operator 视角的
+  // 中性说法；guaranteed 与证据页的同名键一致）。
+  "operator.warranty.claimStatus.open": "等待工人回应",
+  "operator.warranty.claimStatus.accepted": "工人已接受返修",
+  "operator.warranty.claimStatus.repairSubmitted": "已提交返修，等待发单方确认",
+  "operator.warranty.claimStatus.closed": "已关闭",
   "operator.warranty.claimStatus.refused": "已拒绝",
   "operator.warranty.claimStatus.timedOut": "超时",
+  "operator.warranty.claimStatus.guaranteed": "已由平台兜底赔付",
+  "operator.warranty.claimStatus.recoveryEscalated": "Recovery 追偿已升级",
   "operator.warranty.claimStatus.reassigned": "已另派",
   "operator.warranty.detail.metaTitle": "返修申请 · Worko",
   "operator.warranty.detail.title": "返修申请",
@@ -88,8 +102,8 @@ const zhCN: Record<keyof typeof enOperatorWarranty, string> = {
   // 退款裁决经财务确认后 Claim 变成 guaranteed（#2109），措辞同
   // requester.jobDetail.warranty.status.guaranteed。
   "operator.warranty.dispute.claimStatus.guaranteed": "已由平台兜底赔付",
-  // claimStatusLabelKey 只给 refused / timedOut / reassigned 配了文案（另加
-  // 上面的 guaranteed），其余状态兜底显示这段，不空着。
+  // #2950 起 claimStatusLabelKey 九种状态都有键，证据页的 statusLabel 实际
+  // 不会再是 null；这段兜底留着（null 时不空着），不在本票范围删。
   "operator.warranty.dispute.statusFallback": "其他状态",
   "operator.warranty.dispute.statement": "Dispute 说明",
   "operator.warranty.dispute.photos": "照片",

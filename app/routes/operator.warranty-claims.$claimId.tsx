@@ -118,7 +118,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   );
   // 逐字段下发：Claim 与返修单都只列页面用到的字段；人名、状态、时间、
   // 金额在服务端按语言拼好，组件不再拿原始数据拼文案。
-  // 队列外的状态（open、closed 等）没有文案：下发 null，组件不出状态行。
+  // 九种状态都有文案（#2950 起 claimStatusLabelKey 全覆盖），不再下发 null。
   const statusKey = claimStatusLabelKey(claim.status);
   // 原文语言只认 en / zh-CN；其余不标语言（description.lang 是用户提交的
   // 任意串，不回显）。
@@ -143,7 +143,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     title: detail.title,
     requesterName: nameOf(claim.requesterId),
     workerName: nameOf(claim.workerId),
-    statusLabel: statusKey === undefined ? null : t(lang, statusKey),
+    statusLabel: t(lang, statusKey),
     raisedAt: formatDateTime(claim.raisedAt, lang),
     description: claim.description.text,
     descriptionLangLabel:
@@ -579,12 +579,9 @@ export default function OperatorWarrantyClaimDetailPage() {
           <DetailRow label={t(lang, "operator.warranty.column.worker")}>
             {workerName}
           </DetailRow>
-          {/* 队列外的状态没有文案，不出这一行（文案留给 #1337）。 */}
-          {statusLabel !== null && (
-            <DetailRow label={t(lang, "operator.warranty.column.status")}>
-              <TextLabel label={statusLabel} />
-            </DetailRow>
-          )}
+          <DetailRow label={t(lang, "operator.warranty.column.status")}>
+            <TextLabel label={statusLabel} />
+          </DetailRow>
           <DetailRow label={t(lang, "operator.warranty.column.raisedAt")}>
             <span className="whitespace-nowrap tabular-nums">{raisedAt}</span>
           </DetailRow>

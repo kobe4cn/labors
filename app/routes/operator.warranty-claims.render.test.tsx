@@ -68,6 +68,20 @@ function definitionRows(html: string): Array<[string, string]> {
   );
 }
 
+/**
+ * 切出视图筛选的 <nav>。页面里还有 OperatorLayout 的主导航（在前面），
+ * 不能从第一个 <nav> 切：从「全部」链接的 href 反查这段 nav 的起点。
+ */
+function filterNav(html: string): string {
+  const anchorAt = html.indexOf('href="/operator/warranty-claims?view=all"');
+  expect(anchorAt).toBeGreaterThan(-1);
+  const start = html.lastIndexOf("<nav", anchorAt);
+  const end = html.indexOf("</nav>", anchorAt);
+  expect(start).toBeGreaterThan(-1);
+  expect(end).toBeGreaterThan(start);
+  return html.slice(start, end);
+}
+
 /** 切出确认弹窗（<dialog>…</dialog>），断言限定在弹窗内。 */
 function dialogMarkup(html: string): string {
   const start = html.indexOf("<dialog");
@@ -77,7 +91,11 @@ function dialogMarkup(html: string): string {
   return html.slice(start, end);
 }
 
-function renderList(rows: typeof ROWS, lang: Lang = "en"): string {
+function renderList(
+  rows: typeof ROWS,
+  lang: Lang = "en",
+  view: "queue" | "all" = "queue",
+): string {
   const Stub = createRoutesStub([
     {
       id: "routes/operator",
@@ -94,11 +112,15 @@ function renderList(rows: typeof ROWS, lang: Lang = "en"): string {
   ]);
   return renderToStaticMarkup(
     <Stub
-      initialEntries={["/operator/warranty-claims"]}
+      initialEntries={[
+        view === "all"
+          ? "/operator/warranty-claims?view=all"
+          : "/operator/warranty-claims",
+      ]}
       hydrationData={{
         loaderData: {
           "routes/operator": { lang, userId: "user-1", isFinance: false },
-          "routes/operator.warranty-claims": { lang, rows },
+          "routes/operator.warranty-claims": { lang, view, rows },
         },
       }}
     />,
@@ -236,6 +258,55 @@ describe("/operator/warranty-claims 渲染（en）", () => {
     expect(dataRows(html)).toHaveLength(3);
     expect(html).not.toContain(">No warranty claims waiting for an Operator.<");
   });
+
+  // 视图筛选（#2950）：两条 GET 链接，当前项带 aria-current="page"。
+  it("视图筛选：Pending / All 两条链接，默认视图下 Pending 带 aria-current", () => {
+    const html = renderList(ROWS);
+    const nav = filterNav(html);
+    const anchors = [...nav.matchAll(/<a[^>]*>/g)].map((match) => match[0]);
+
+    expect(html).toContain('aria-label="Filter warranty claims"');
+    expect(anchors).toHaveLength(2);
+    const queue = anchors.find((a) =>
+      a.includes('href="/operator/warranty-claims"'),
+    );
+    const all = anchors.find((a) =>
+      a.includes('href="/operator/warranty-claims?view=all"'),
+    );
+    expect(queue).toBeDefined();
+    expect(all).toBeDefined();
+    // 当前项：默认队列视图下 Pending 高亮、All 没有。
+    expect(nav).toContain(">Pending</a>");
+    expect(nav).toContain(">All</a>");
+    expect(queue).toContain('aria-current="page"');
+    expect(all).not.toContain("aria-current");
+  });
+
+  it("视图筛选：?view=all 下 All 带 aria-current，Pending 没有", () => {
+    const html = renderList(ROWS, "en", "all");
+    const nav = filterNav(html);
+    const anchors = [...nav.matchAll(/<a[^>]*>/g)].map((match) => match[0]);
+
+    const queue = anchors.find((a) =>
+      a.includes('href="/operator/warranty-claims"'),
+    );
+    const all = anchors.find((a) =>
+      a.includes('href="/operator/warranty-claims?view=all"'),
+    );
+    expect(queue).not.toContain("aria-current");
+    expect(all).toContain('aria-current="page"');
+  });
+
+  it("空列表（all 视图）：空态用 emptyAll 文案，不用队列的空态", () => {
+    const html = renderList([], "en", "all");
+    const rows = dataRows(html);
+
+    expect(rows).toHaveLength(1);
+    expect(text(rows[0][0])).toBe("No warranty claims yet.");
+    expect(html).not.toContain(
+      ">No warranty claims waiting for an Operator.<",
+    );
+  });
 });
 
 describe("/operator/warranty-claims 渲染（zh-CN）", () => {
@@ -286,6 +357,29 @@ describe("/operator/warranty-claims 渲染（zh-CN）", () => {
 
     expect(dataRows(html)).toHaveLength(1);
     expect(text(dataRows(html)[0][0])).toBe("没有等待运营处理的返修申请。");
+  });
+
+  // 视图筛选（#2950）：zh-CN 的两条链接是「待处理 / 全部」，当前项带
+  // aria-current；全部视图的空态用「还没有返修申请。」。
+  it("视图筛选：待处理 / 全部 两条链接，全部视图下「全部」带 aria-current，空态用 emptyAll 文案", () => {
+    const html = renderList([], "zh-CN", "all");
+    const nav = filterNav(html);
+    const anchors = [...nav.matchAll(/<a[^>]*>/g)].map((match) => match[0]);
+    const rows = dataRows(html);
+
+    expect(nav).toContain(">待处理</a>");
+    expect(nav).toContain(">全部</a>");
+    const queue = anchors.find((a) =>
+      a.includes('href="/operator/warranty-claims"'),
+    );
+    const all = anchors.find((a) =>
+      a.includes('href="/operator/warranty-claims?view=all"'),
+    );
+    expect(queue).not.toContain("aria-current");
+    expect(all).toContain('aria-current="page"');
+    expect(rows).toHaveLength(1);
+    expect(text(rows[0][0])).toBe("还没有返修申请。");
+    expect(html).not.toContain(">没有等待运营处理的返修申请。<");
   });
 });
 
@@ -357,15 +451,17 @@ describe("/operator/warranty-claims/:claimId 渲染（en）", () => {
     );
   });
 
-  it("队列外的状态（statusLabel 为 null）：不出状态行", () => {
-    const html = renderDetail({ statusLabel: null });
+  // #2950 起九种状态都有文案，loader 不再下发 null：队列外的状态（如
+  // closed）状态行照常出。
+  it("队列外的状态（closed）状态行照常出文案", () => {
+    const html = renderDetail({ statusLabel: "Closed" });
 
     expect(definitionRows(html).slice(0, 5)).toEqual([
       ["Job", "Paint the fence"],
       ["Requester", "Requester 1"],
       ["Original Worker", "Worker 1"],
+      ["Status", "Closed"],
       ["Raised", "8 Dec 2026, 9:00 pm"],
-      ["Original language", "English"],
     ]);
   });
 

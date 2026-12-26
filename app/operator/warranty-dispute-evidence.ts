@@ -55,9 +55,9 @@ export interface WarrantyDisputeEvidenceView {
   /** 原 Worker 显示名（displayName → 种子预置名 → id 本身，#1689 口径）。 */
   workerName: string;
   /**
-   * Claim 状态文案。claimStatusLabelKey 只给队列的三种状态配了文案，
-   * guaranteed 另配一条（#2109）；其余状态（open / accepted / closed
-   * 等）是 null，页面出兜底文案。
+   * Claim 状态文案。#2950 起 claimStatusLabelKey 九种状态都有键，
+   * guaranteed 在证据页仍走自己的键（#2109，措辞相同）；statusLabel
+   * 实际不再出 null，null 时页面出兜底文案的路径留着。
    */
   statusLabel: string | null;
   /** Dispute 说明原文（用户内容，同上显示原文）。 */
@@ -105,8 +105,9 @@ function verdictOf(dispute: WarrantyDispute): WarrantyDisputeVerdictView {
 
 /**
  * 证据页的 Claim 状态文案键。退款裁决经财务确认后 Claim 变成 guaranteed
- *（#2109），只有证据页会看到这个状态，所以单独配键，不扩
- * CLAIM_STATUS_LABEL_KEYS——那张表限定在队列状态内，Claim 队列也在用。
+ *（#2109）时证据页还开着，先判 guaranteed 用证据页自己的键（措辞与
+ * claimStatus.guaranteed 相同），其余状态走 claimStatusLabelKey（#2950 起
+ * 九种状态都有键，不会出 undefined）。
  */
 function evidenceClaimStatusLabelKey(
   status: WarrantyClaim["status"],
