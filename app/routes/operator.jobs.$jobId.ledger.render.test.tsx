@@ -1,6 +1,7 @@
 // 财务工单资金流水页渲染测试（#2822）：「其他」类型带 memo 的格式走字典
 // 模板（operator.jobLedger.type.otherWithMemo），en 用半角括号、zh 用全角
-// 括号。写法照 app/routes/operator.credentials.render.test.tsx
+// 括号；PAYMENT_FEE 分录（#2995）的类型列与合计区文案按元素断言（td /
+// dt，不整段搜字）。写法照 app/routes/operator.credentials.render.test.tsx
 // （createRoutesStub + hydrationData + renderToStaticMarkup）；组件渲染不碰
 // 库，无需 mock。
 import { renderToStaticMarkup } from "react-dom/server";
@@ -9,10 +10,16 @@ import { describe, expect, it } from "vitest";
 
 import OperatorJobLedgerPage from "./operator.jobs.$jobId.ledger";
 import type { Lang } from "../i18n";
+import type { JobLedgerRow, JobLedgerTotals } from "../operator/job-ledger";
 
 const ROUTE_ID = "routes/operator.jobs.$jobId.ledger";
 
-function renderPage(lang: Lang): string {
+type RowData = Omit<JobLedgerRow, "at"> & { atText: string };
+
+function renderPage(
+  lang: Lang,
+  data: { rows: RowData[]; totals: JobLedgerTotals },
+): string {
   const Stub = createRoutesStub([
     {
       id: ROUTE_ID,
@@ -29,25 +36,8 @@ function renderPage(lang: Lang): string {
             lang,
             jobId: "job-1",
             jobTitle: "Garden tidy-up",
-            rows: [
-              {
-                id: "e-1",
-                typeKey: "other",
-                rawMemo: "Mystery adjustment",
-                amountCents: 1234,
-                fromKind: "guarantee",
-                toKind: "other",
-                refund: null,
-                payout: null,
-                atText: "2027-01-01 10:00",
-              },
-            ],
-            totals: {
-              collectedCents: 0,
-              refundedCents: 0,
-              paidToWorkerCents: 0,
-              serviceFeeCents: 0,
-            },
+            rows: data.rows,
+            totals: data.totals,
           },
         },
       }}
@@ -55,17 +45,132 @@ function renderPage(lang: Lang): string {
   );
 }
 
+function otherMemoRows(): RowData[] {
+  return [
+    {
+      id: "e-1",
+      typeKey: "other",
+      rawMemo: "Mystery adjustment",
+      amountCents: 1234,
+      fromKind: "guarantee",
+      toKind: "other",
+      refund: null,
+      payout: null,
+      atText: "2027-01-01 10:00",
+    },
+  ];
+}
+
+const ZERO_TOTALS: JobLedgerTotals = {
+  collectedCents: 0,
+  refundedCents: 0,
+  paidToWorkerCents: 0,
+  serviceFeeCents: 0,
+  paymentFeeCents: 0,
+};
+
 describe("/operator/jobs/:jobId/ledger 渲染：「其他」类型带 memo", () => {
   it("en：半角括号 Other (memo)，没有全角括号", () => {
-    const html = renderPage("en");
+    const html = renderPage("en", {
+      rows: otherMemoRows(),
+      totals: ZERO_TOTALS,
+    });
 
     expect(html).toContain("Other (Mystery adjustment)");
     expect(html).not.toContain("（");
   });
 
   it("zh-CN：全角括号 其他（memo）", () => {
-    const html = renderPage("zh-CN");
+    const html = renderPage("zh-CN", {
+      rows: otherMemoRows(),
+      totals: ZERO_TOTALS,
+    });
 
     expect(html).toContain("其他（Mystery adjustment）");
+  });
+});
+
+describe("/operator/jobs/:jobId/ledger 渲染：支付手续费（#2995）", () => {
+  // 120 元 Job 初始费率下：Payment Fee 370、加价补付的 Variation
+  // Payment Fee 70，Grab 前取消再退 440。
+  const rows: RowData[] = [
+    {
+      id: "pf-1",
+      typeKey: "paymentFee",
+      rawMemo: null,
+      amountCents: 370,
+      fromKind: "requester",
+      toKind: "paymentFee",
+      refund: null,
+      payout: null,
+      atText: "2027-01-01 10:00",
+    },
+    {
+      id: "pf-2",
+      typeKey: "paymentFee",
+      rawMemo: null,
+      amountCents: 70,
+      fromKind: "requester",
+      toKind: "paymentFee",
+      refund: null,
+      payout: null,
+      atText: "2027-01-01 10:01",
+    },
+    {
+      id: "pf-refund",
+      typeKey: "paymentFee",
+      rawMemo: null,
+      amountCents: 440,
+      fromKind: "paymentFee",
+      toKind: "requester",
+      refund: {
+        state: "awaitingDispatch",
+        refundedCents: 0,
+        processingCents: 440,
+        notAutoRefundedCents: 0,
+      },
+      payout: null,
+      atText: "2027-01-02 10:00",
+    },
+  ];
+  const totals: JobLedgerTotals = {
+    collectedCents: 14440,
+    refundedCents: 440,
+    paidToWorkerCents: 0,
+    serviceFeeCents: 600,
+    paymentFeeCents: 440,
+  };
+
+  it("zh-CN：类型列显示 支付手续费，合计区有 支付手续费合计 与金额", () => {
+    const html = renderPage("zh-CN", { rows, totals });
+
+    // 类型列按元素断言：三行（两笔收款 + 一笔退款）都是「支付手续费」，
+    // 方向列的「支付手续费 → 发单方」不算类型列。
+    const typeCells = html.match(/<td[^>]*>支付手续费<\/td>/g) ?? [];
+    expect(typeCells).toHaveLength(3);
+    // 退款行的方向：支付手续费 → 发单方（读作支付手续费的退款）。
+    expect(html).toContain("支付手续费 → 发单方");
+    // 合计区：dt 是「支付手续费合计」，同一格里金额 NZ$4.40（370 + 70）。
+    expect(html).toMatch(/<dt[^>]*>支付手续费合计<\/dt>/);
+    const dl = html.match(/<dl[\s\S]*?<\/dl>/)?.[0] ?? "";
+    expect(dl).toMatch(/支付手续费合计[\s\S]*?NZ\$4\.40/);
+    // 已收款合计包含支付手续费（夹具合计 14440 分 = NZ$144.40，其中
+    // 440 是两笔支付手续费）。
+    expect(dl).toMatch(/收款合计[\s\S]*?NZ\$144\.40/);
+    // 退款合计包含 Refund Payment Fee 这一笔。
+    expect(dl).toMatch(/退款合计[\s\S]*?NZ\$4\.40/);
+  });
+
+  it("en：类型列显示 Payment fee，合计区有 Payment fee 与金额", () => {
+    const html = renderPage("en", { rows, totals });
+
+    const typeCells = html.match(/<td[^>]*>Payment fee<\/td>/g) ?? [];
+    expect(typeCells).toHaveLength(3);
+    expect(html).toContain("Payment fee → Requester");
+    expect(html).toMatch(/<dt[^>]*>Payment fee<\/dt>/);
+    const dl = html.match(/<dl[\s\S]*?<\/dl>/)?.[0] ?? "";
+    expect(dl).toMatch(/Payment fee[\s\S]*?NZ\$4\.40/);
+    expect(dl).toMatch(/Collected[\s\S]*?NZ\$144\.40/);
+    expect(dl).toMatch(/Refunded to requester[\s\S]*?NZ\$4\.40/);
   });
 });
