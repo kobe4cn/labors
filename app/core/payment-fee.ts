@@ -1,8 +1,3 @@
-// 支付手续费的金额口径（#2958，GLOSSARY「Payment Fee」，ADR 0033）：
-// 费率算法与 Service Fee 共用 serviceFeeFor（ADR 0033 §1），基数由调用方
-// 给出——Job 付款的基数是 Job 价格 + Service Fee，Top-up 的基数是该笔
-// 补收的价格加对应 Service Fee（ADR 0033 §6）。本票只统一「PaymentIntent
-// 实收 / 退款 / 可退余额」的核对口径（三项合计）；发单时按费率算出
 // 支付手续费的金额与记账口径（#2959，GLOSSARY「Payment Fee」，ADR 0033）：
 // 费率算法与 Service Fee 共用 serviceFeeFor（ADR 0033 §1），基数由调用方
 // 给出——Job 付款的基数是 Job 价格 + Service Fee，Top-up 的基数是该笔
