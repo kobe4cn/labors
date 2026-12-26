@@ -4,6 +4,7 @@
 // 走 setOrganizationMemberPaymentLimit 一个入口（见 ports/organization.ts）。
 
 import { serviceFeeFor } from "./category";
+import { paymentFeeFor } from "./payment-fee";
 import { MAX_JOB_PRICE_CENTS } from "./money";
 import type { Cents } from "./money";
 import type { OrganizationMember, ServiceFeeRate } from "./ports";
@@ -47,19 +48,24 @@ export function parsePaymentLimitCents(raw: unknown): Cents | undefined {
 }
 
 /**
- * 按新价算的「Job 价格 + Service Fee」总额是否超过单张上限（#867 加价、
- * #2351 Top-up 补付共用一个口径，与发布一致）：恰好等于上限不算超；
- * limitCents 为 undefined 表示不限额。
+ * 按新价算的「Job 价格 + Service Fee + 支付手续费」总额是否超过单张
+ * 上限（#867 加价、#2351 Top-up 补付共用一个口径，与发布一致；#2964
+ * 起补上支付手续费，ADR 0033 §6）：支付手续费按两项合计为基数算，
+ * 费率为 undefined（旧 Job 的快照没有这个键）按 0；恰好等于上限不算
+ * 超；limitCents 为 undefined 表示不限额。
  */
 export function exceedsPaymentLimit(
   newPrice: Cents,
   serviceFeeRate: ServiceFeeRate,
   limitCents: Cents | undefined,
+  paymentFeeRate?: ServiceFeeRate,
 ): boolean {
   if (limitCents === undefined) {
     return false;
   }
-  return newPrice + serviceFeeFor(newPrice, serviceFeeRate) > limitCents;
+  const fee = serviceFeeFor(newPrice, serviceFeeRate);
+  const paymentFee = paymentFeeFor(newPrice + fee, paymentFeeRate);
+  return newPrice + fee + paymentFee > limitCents;
 }
 
 /** canPayTopUp 只看 Top-up 的这几个键（TopUp 结构上满足）。 */
@@ -81,7 +87,13 @@ export type TopUpPaymentScope =
 export function canPayTopUp(
   member: OrganizationMember | undefined,
   topUp: TopUpPaymentScope,
-  job: { requesterId: string; category?: { serviceFeeRate: ServiceFeeRate } },
+  job: {
+    requesterId: string;
+    category?: {
+      serviceFeeRate: ServiceFeeRate;
+      paymentFeeRate?: ServiceFeeRate;
+    };
+  },
 ): boolean {
   if (member === undefined) {
     return true;
@@ -102,5 +114,6 @@ export function canPayTopUp(
     topUp.newPrice,
     job.category.serviceFeeRate,
     limitCents,
+    job.category.paymentFeeRate,
   );
 }

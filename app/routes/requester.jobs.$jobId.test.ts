@@ -4564,6 +4564,157 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     expect(JSON.stringify(data.refund)).not.toContain("ledgerEntryId");
   });
 
+  // #2946：网关退款已发出、但 gateway_refund_events 里该退款号还是
+  // pending 时，这笔退款按「还没退」处理——金额显示在处理中，不出现
+  // Refunded；Stripe 确认 succeeded 后才进 Refunded。
+  it("网关退款在 Stripe 上还是 pending（refund.updated pending 事件）：该行全部显示处理中，不显示 Refunded（#2946）", async () => {
+    const { requesterJobDetail, cookie, jobId, priceEntryId } =
+      await cancelledWithRefundEntryIds();
+    const repo = workerRouteState.repo!;
+    await repo.recordGatewayRefund({
+      ledgerEntryId: priceEntryId,
+      jobId,
+      paymentIntentId: "pi_1",
+      amount: 12000,
+      reference: "re_pending",
+    });
+    // webhook 先写下 pending（#2945 派发时也写）：确认前不算已退
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_pending",
+      paymentIntentId: "pi_1",
+      amount: 12000,
+      origin: "platform",
+      status: "pending",
+      at: new Date("2026-12-18T00:00:00Z"),
+    });
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    )) as { refund: RefundCardData | null };
+
+    expect(data.refund).toEqual({
+      jobPrice: { refundedCents: 0, processingCents: 12000, notAutoRefundedCents: 0 },
+      serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
+    });
+    // 状态词与 gatewayStatus 字段不下发（#1875：内部字样不进页面）
+    expect(JSON.stringify(data.refund)).not.toContain("gatewayStatus");
+    expect(JSON.stringify(data.refund)).not.toContain("pending");
+
+    // Stripe 确认 succeeded（created 更晚的 refund.updated）后刷新：
+    // 与现有显示一致，全部 Refunded
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_pending",
+      paymentIntentId: "pi_1",
+      amount: 12000,
+      origin: "platform",
+      status: "succeeded",
+      at: new Date("2026-12-18T00:01:00Z"),
+    });
+    const confirmed = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    )) as { refund: RefundCardData | null };
+    expect(confirmed.refund).toEqual({
+      jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
+      serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
+    });
+  });
+
+  it("拆分路径的 part 在 Stripe 上还是 pending：该笔金额不算已退，整行显示处理中（#2946）", async () => {
+    const { requesterJobDetail, cookie, jobId, priceEntryId } =
+      await cancelledWithRefundEntryIds();
+    const repo = workerRouteState.repo!;
+    await repo.recordGatewayRefundPart({
+      ledgerEntryId: priceEntryId,
+      jobId,
+      paymentIntentId: "pi_original",
+      amount: 12000,
+      reference: "re_part_pending",
+      createdAt: new Date("2026-12-18T00:00:00Z"),
+    });
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_part_pending",
+      paymentIntentId: "pi_original",
+      amount: 12000,
+      origin: "platform",
+      status: "pending",
+      at: new Date("2026-12-18T00:00:00Z"),
+    });
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    )) as { refund: RefundCardData | null };
+
+    // part 还没被 Stripe 确认：不进已退合计，整行落在处理中
+    expect(data.refund).toEqual({
+      jobPrice: { refundedCents: 0, processingCents: 12000, notAutoRefundedCents: 0 },
+      serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
+    });
+
+    // 确认 succeeded 后：与现有显示一致，全部 Refunded
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_part_pending",
+      paymentIntentId: "pi_original",
+      amount: 12000,
+      origin: "platform",
+      status: "succeeded",
+      at: new Date("2026-12-18T00:01:00Z"),
+    });
+    const confirmed = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    )) as { refund: RefundCardData | null };
+    expect(confirmed.refund).toEqual({
+      jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
+      serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
+    });
+  });
+
+  it.each(["failed", "canceled"] as const)(
+    "网关退款 / 拆分 part 的最新状态是 %s：显示与现在一致，算已退（不在 #2946 改）",
+    async (status) => {
+      const { requesterJobDetail, cookie, jobId, priceEntryId, feeEntryId } =
+        await cancelledWithRefundEntryIds();
+      const repo = workerRouteState.repo!;
+      await repo.recordGatewayRefund({
+        ledgerEntryId: priceEntryId,
+        jobId,
+        paymentIntentId: "pi_1",
+        amount: 12000,
+        reference: "re_terminal",
+      });
+      await repo.recordGatewayRefundPart({
+        ledgerEntryId: feeEntryId,
+        jobId,
+        paymentIntentId: "pi_original",
+        amount: 600,
+        reference: "re_part_terminal",
+        createdAt: new Date("2026-12-18T00:00:00Z"),
+      });
+      for (const [refundId, paymentIntentId, amount] of [
+        ["re_terminal", "pi_1", 12000],
+        ["re_part_terminal", "pi_original", 600],
+      ] as const) {
+        await repo.recordGatewayRefundEvent({
+          refundId,
+          paymentIntentId,
+          amount,
+          origin: "platform",
+          status,
+          at: new Date("2026-12-18T00:00:00Z"),
+        });
+      }
+
+      const data = (await requesterJobDetail.loader(
+        getDetailLoaderArgs(jobId, { Cookie: cookie }),
+      )) as { refund: RefundCardData | null };
+
+      expect(data.refund).toEqual({
+        jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
+        serviceFee: { refundedCents: 600, processingCents: 0, notAutoRefundedCents: 0 },
+      });
+      expect(JSON.stringify(data.refund)).not.toContain(status);
+    },
+  );
+
   it("gateway_refund_shortfalls 有记录（封顶部分退款）：已退部分 Refunded、差额按终态下发，不算处理中（#1875，#2335）", async () => {
     const { requesterJobDetail, cookie, jobId, priceEntryId } =
       await cancelledWithRefundEntryIds();
@@ -7243,14 +7394,16 @@ describe("/requester/jobs/:jobId loader：待补付（#2124）", () => {
       } | null;
     };
 
-    // 个人单的发单方：canPay true；totalCents 是差额 + Service Fee
-    //（1000 + 50：费率差值，固定 30 分发布时已收），确认框写明金额用（#2353）。
+    // 个人单的发单方：canPay true；totalCents 是差额 + Service Fee +
+    // 支付手续费（#2964：1000 + 50 + 58，费率差值固定 30 分发布时已收；
+    // paymentFee = 1050 × 2.7% = 28.35 → 28 + 30 = 58），确认框写明
+    // 金额用（#2353）。
     expect(data.pendingTopUp).toEqual({
       id: pending!.id,
       newPrice: 13000,
       stale: false,
       canPay: true,
-      totalCents: 1050,
+      totalCents: 1108,
     });
     // 价格本身仍是旧价（补付到账前 Job 按旧价开放，ADR 0018）。
     expect(
@@ -7299,15 +7452,16 @@ describe("/requester/jobs/:jobId loader：待补付（#2124）", () => {
       newPrice: 13000,
       stale: true,
       canPay: true,
-      totalCents: 1050,
+      totalCents: 1108,
     });
   });
 
   // 补付权限（#2353，ADR 0010）：详情页按 canPay 决定给按钮还是给提示。
   // Organization 单走 marketplace 发布（seedOpenJob 缺扣款与记账，改价会
   // 被 assertSecuredMatchesPrice 拒，所以用文件顶层的 seedOrgOpenJob）；
-  // general-repair 跟随全局（#2884，5% + $0）：加价 $120 → $150，新总额 15000 + 780
-  // = 15750（与 payment-limit.test.ts 同一组数）。
+  // general-repair 跟随全局（#2884，5% + $0、支付手续费 2.7% + 30 分）：
+  // 加价 $120 → $150，两项新总额 15000 + 750 = 15750，paymentFee =
+  // 15750 × 2.7% = 425.25 → 425 + 30 = 455，三项合计 16205。
   it("Organization 单：admin 与额度足够的 Member canPay true", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const repo = workerRouteState.repo!;
@@ -7338,19 +7492,20 @@ describe("/requester/jobs/:jobId loader：待补付（#2124）", () => {
         totalCents: number;
       } | null;
     };
-    // admin 不限额：canPay true；totalCents 是差额 + Service Fee
-    //（3000 + 150：差额部分的 Service Fee 按快照费率算差值，固定 30 分
-    // 发布时已收，不计入差额）。
+    // admin 不限额：canPay true；totalCents 是差额 + Service Fee +
+    // 支付手续费（3000 + 150 + 115：差额部分的 Service Fee 按快照费率
+    // 算差值，固定 30 分发布时已收，不计入差额；paymentFee = 3150 ×
+    // 2.7% = 85.05 → 85 + 30 = 115，#2964）。
     expect(adminData.pendingTopUp).toEqual({
       id: pending!.id,
       newPrice: 15000,
       stale: false,
       canPay: true,
-      totalCents: 3150,
+      totalCents: 3265,
     });
 
-    // 额度恰好等于新总额（15750）：不算超，放行。
-    await repo.setOrganizationMemberPaymentLimit(org.id, "requester-2", 15750);
+    // 额度恰好等于三项合计（16205）：不算超，放行（#2964）。
+    await repo.setOrganizationMemberPaymentLimit(org.id, "requester-2", 16205);
     const memberCookie = await commitLogin(
       new Request("http://x/"),
       "requester-2",
@@ -7363,7 +7518,7 @@ describe("/requester/jobs/:jobId loader：待补付（#2124）", () => {
       newPrice: 15000,
       stale: false,
       canPay: true,
-      totalCents: 3150,
+      totalCents: 3265,
     });
   });
 
@@ -7389,8 +7544,8 @@ describe("/requester/jobs/:jobId loader：待补付（#2124）", () => {
       new Request("http://x/"),
       "requester-2",
     );
-    // 额度差 1 分（15749 < 15750）：拦下。
-    await repo.setOrganizationMemberPaymentLimit(org.id, "requester-2", 15749);
+    // 额度差 1 分（16204 < 三项合计 16205，#2964）：拦下。
+    await repo.setOrganizationMemberPaymentLimit(org.id, "requester-2", 16204);
     const limited = (await requesterJobDetail.loader(
       getDetailLoaderArgs(job.id, { Cookie: memberCookie }),
     )) as { pendingTopUp: { canPay: boolean } | null };
@@ -7843,7 +7998,7 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
     expect(topUpIntentCount()).toBe(0);
   });
 
-  it("加价：302 回本页，Top-up 的 PI 收价差 + 费差（Fake 网关立即到账），账本记两笔补付", async () => {
+  it("加价：302 回本页，Top-up 的 PI 收价差 + 费差 + 支付手续费（Fake 网关立即到账），账本记三笔补付（#2964）", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const job = await publishMyJob(marketplace);
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
@@ -7861,17 +8016,20 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
     expect(result).toBeInstanceOf(Response);
     expect((result as Response).status).toBe(302);
     expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(13000);
-    // 价差 1000 + 费差 50（13000 的费率重算是 650，已收 600）建一笔
-    // Top-up 的 PI（#2041：加价不再离线扣款）。
+    // 价差 1000 + 费差 50（13000 的费率重算是 650，已收 600）+
+    // paymentFee = 1050 × 2.7% = 28.35 → 28 + 30 = 58，建一笔 Top-up
+    // 的 PI，金额三项合计 1108（#2041：加价不再离线扣款）。
     expect(
       workerRouteState
         .gateway!.paymentIntents.filter((intent) => intent.topUpId !== undefined)
         .map((intent) => ({ jobId: intent.jobId, amount: intent.amount })),
-    ).toEqual([{ jobId: job.id, amount: 1050 }]);
+    ).toEqual([{ jobId: job.id, amount: 1108 }]);
     expect(await jobLedger(job.id)).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ memo: "Secured Amount", amount: 1000 }),
         expect.objectContaining({ memo: "Service Fee", amount: 50 }),
+        // 支付手续费 58 与发布那笔（370）金额不同，能区分是加价补的。
+        expect.objectContaining({ memo: "Payment Fee", amount: 58 }),
       ]),
     );
   });
@@ -10944,12 +11102,13 @@ describe("/requester/jobs/:jobId action：Organization 的单（Member 以 onBeh
     expect(raised.status).toBe(302);
     const pending = await pendingPriceChangeTopUp(job.id);
     expect(pending).toBeDefined();
-    // #2351 起放弃补付按付款权限放行：给 requester-2 恰好等于新总额
-    //（13000 + 650 + 30 = 13650）的上限，等于上限放行。
+    // #2351 起放弃补付按付款权限放行：给 requester-2 恰好等于三项合计
+    //（13000 + 650 + paymentFee 399 = 14049，paymentFee =
+    // 13650 × 2.7% = 368.55 → 369 + 30，#2964）的上限，等于上限放行。
     await workerRouteState.repo!.setOrganizationMemberPaymentLimit(
       job.requesterId,
       "requester-2",
-      13_650,
+      14_049,
     );
     const cancelSpy = vi.spyOn(
       workerRouteState.gateway!,
@@ -10978,7 +11137,7 @@ describe("/requester/jobs/:jobId action：Organization 的单（Member 以 onBeh
   // 表单里夹带的大额上限字段不被读取（上限每次现查成员行）。
   it.each([
     ["没被授予上限的普通 Member", null],
-    ["上限比新总额少 1 分的 Member", 13_649],
+    ["上限比三项合计少 1 分的 Member", 14_048],
   ] as const)(
     "%s 放弃补付：403，Top-up 仍 pending、PI 未取消（页面与 .data 请求，#2351）",
     async (_label, limit) => {

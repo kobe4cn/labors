@@ -52,6 +52,14 @@ const ORIGINAL_PRICE_TEXT = "NZ$120.00";
 const NEW_PRICE_TEXT = "NZ$150.00";
 const TOP_UP_AMOUNT_TEXT = "NZ$30.00";
 const TOP_UP_FEE_TEXT = "NZ$1.50";
+// 支付手续费（#2964，ADR 0033 §6）：初始费率 2.7% + 30c，基数是差额 +
+// 差额的 Service Fee：(3000 + 150) × 2.7% = 85.05 → 85，加 30 = 115；
+// PaymentIntent 与「放弃补付」确认框的金额都是三项合计 3265。
+const TOP_UP_PAYMENT_FEE_CENTS = 115;
+const TOP_UP_TOTAL_CENTS = 3265;
+const TOP_UP_TOTAL_TEXT = "NZ$32.65";
+// 到账后再降价到 NZ$100.00（#2964：降价不退支付手续费）。
+const LOWERED_PRICE_TEXT = "NZ$100.00";
 
 const REQUESTER = {
   phone: "+64210002360",
@@ -195,15 +203,62 @@ test("场景：Requester 详情页加价、付款页补付到账，Worker 在抢
         .locator(".."),
     ).toContainText(TOP_UP_FEE_TEXT);
 
-    // ---- 到账（模拟 webhook）：测试进程调 confirmTopUp，与 webhook 同一
-    // 命令。PI id 是加价 action 建意图时落库的那笔（桩自增的 pi_e2e_<n>）。
+    // 付款页复用这笔 PI 时按三项合计核对金额（#2964）：对得上才下发
+    // client secret、给「Pay now」，对不上会标过期、不给按钮。
+    await expect(
+      requesterPage.getByRole("button", { name: "Pay now" }),
+    ).toBeVisible();
+
+    // ---- Top-up 记下三项（#2964）。PI id 是加价 action 建意图时落库的
+    // 那笔（桩自增的 pi_e2e_<n>）；上面的「Pay now」说明付款页 loader 查
+    // 到的这笔 PI 金额等于 amount + fee + paymentFee ----
     const topUp = await repo.getTopUp(topUpId);
     if (topUp === undefined || topUp.paymentIntentId === undefined) {
       throw new Error(
         `top-up ${topUpId} 没有存下的 PaymentIntent，加价 action 应已建意图`,
       );
     }
+    expect({
+      amount: topUp.amount,
+      fee: topUp.fee,
+      paymentFee: topUp.paymentFee,
+    }).toEqual({ amount: 3000, fee: 150, paymentFee: TOP_UP_PAYMENT_FEE_CENTS });
+    expect(topUp.amount + topUp.fee + topUp.paymentFee).toBe(
+      TOP_UP_TOTAL_CENTS,
+    );
+
+    // ---- 详情页「放弃补付」确认框写明三项合计（#2964），点取消不放弃 ----
+    await requesterPage.goto(`/requester/jobs/${job.id}`);
+    await requesterPage
+      .getByRole("button", { name: "Abandon top-up" })
+      .click();
+    // 确认框没有可访问名称（标题没经 aria-labelledby 关联），按标题文字过滤。
+    const abandonDialog = requesterPage
+      .getByRole("dialog")
+      .filter({ hasText: "Abandon this top-up?" });
+    await expect(abandonDialog).toBeVisible();
+    await expect(abandonDialog).toContainText(TOP_UP_TOTAL_TEXT);
+    await abandonDialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(abandonDialog).toHaveCount(0);
+
+    // ---- 到账（模拟 webhook）：测试进程调 confirmTopUp，与 webhook 同一
+    // 命令。账本在 Service Fee 之后多一笔 PAYMENT_FEE 115（#2964；发布
+    // 那三笔是 12000 / 600 / 370，金额不同，不会误配）----
     await marketplace().confirmTopUp(topUp.id, topUp.paymentIntentId);
+    const topUpEntries = (await repo.listLedgerEntries())
+      .filter(
+        (entry) =>
+          entry.jobId === job.id &&
+          entry.from === `REQUESTER:${requester.id}`,
+      )
+      .map((entry) => `${entry.to}|${entry.memo}|${entry.amount}`);
+    expect(topUpEntries).toEqual(
+      expect.arrayContaining([
+        `SECURED:${job.id}|Secured Amount|3000`,
+        `FEE|Service Fee|150`,
+        `PAYMENT_FEE|Payment Fee|${TOP_UP_PAYMENT_FEE_CENTS}`,
+      ]),
+    );
 
     // ---- 回详情页：价格处显示新价格，「待补付」徽章与付款链接都不在
     //（否定断言前先断言价格元素存在且唯一；取消确认框里也有一行 Job
@@ -242,6 +297,33 @@ test("场景：Requester 详情页加价、付款页补付到账，Worker 在抢
       .getByText("You receive", { exact: true })
       .locator("..");
     await expect(youReceive).toContainText(NEW_PRICE_TEXT);
+
+    // ---- 降价到 100.00（#2964，ADR 0033 §6）：只退 Secured Amount 与
+    // Service Fee 的差额（5000 / 250），支付手续费不退——账本里没有任何
+    // 从 PAYMENT_FEE 转出的分录。降价直接生效、没有确认框，回本页后价格
+    // 处显示 NZ$100.00 ----
+    await requesterPage.goto(`/requester/jobs/${job.id}`);
+    await requesterPage.getByLabel("New job price").fill("100.00");
+    await requesterPage
+      .getByRole("button", { name: "Update price" })
+      .click();
+    await expect(jobPrice).toContainText(LOWERED_PRICE_TEXT);
+    const jobEntries = (await repo.listLedgerEntries()).filter(
+      (entry) => entry.jobId === job.id,
+    );
+    expect(
+      jobEntries
+        .filter((entry) => entry.to === `REQUESTER:${requester.id}`)
+        .map((entry) => `${entry.from}|${entry.memo}|${entry.amount}`),
+    ).toEqual(
+      expect.arrayContaining([
+        `SECURED:${job.id}|Refund Secured Amount|5000`,
+        `FEE|Refund Service Fee|250`,
+      ]),
+    );
+    expect(jobEntries.filter((entry) => entry.from === "PAYMENT_FEE")).toEqual(
+      [],
+    );
   } finally {
     await workerContext.close();
     await requesterContext.close();

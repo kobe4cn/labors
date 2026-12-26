@@ -4030,6 +4030,82 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 按 Stripe 退款状态显示（#2946 Browser check）：有网关退款记录还不够，
+  // 退款号在 gateway_refund_events 里最新状态是 pending 时金额全部留在
+  // 「Refund processing」，不出现「Refunded」；同一退款号收到更晚的
+  // succeeded 后刷新，金额进「Refunded」、处理中消失。夹具发一张单、Grab
+  // 前取消，测试进程推进派发（外部服务桩记 gateway_refunds），再用和服务
+  // 进程同一个 webhook 密钥签 refund.updated 发到真实路由。事件时间取
+  // 派发之后（#2945 派发时可能已写过一条事件，守卫按时间先后覆盖）。
+  test("详情页：网关退款 pending 显示「Refund processing」，succeeded 后才显示「Refunded」（#2946）", async () => {
+    const page = requesterPage!;
+    const job = await publishE2eJob("requester-1", "E2E gateway refund status job");
+    await cancelE2eJob("requester-1", job.id);
+    await advanceRefunds();
+    const intentId = (await repo.getJobPayment(job.id))?.paymentIntentId;
+    const records = (await repo.listGatewayRefunds()).filter(
+      (record) => record.jobId === job.id,
+    );
+    if (intentId === undefined || records.length !== 2) {
+      throw new Error("推进后这张单没有两笔网关退款记录");
+    }
+    const startedAt = Math.floor(Date.now() / 1000);
+    const postStatus = async (status: string, created: number) => {
+      for (const record of records) {
+        expect(
+          await postStripeWebhookEvent(page.request, {
+            id: `evt_e2e_2946_${record.reference}_${status}`,
+            type: "refund.updated",
+            created,
+            object: {
+              id: record.reference,
+              object: "refund",
+              payment_intent: intentId,
+              amount: record.amount,
+              status,
+              metadata: { ledgerEntryId: record.ledgerEntryId },
+            },
+          }),
+        ).toBe(200);
+      }
+    };
+
+    await postStatus("pending", startedAt + 60);
+    const detailPath = `/requester/jobs/${job.id}`;
+    await page.goto(detailPath);
+    if (page.url().includes("/login")) {
+      await login(page, REQUESTER_PHONE, detailPath);
+    }
+    const processing = page.getByRole("heading", {
+      name: "Refund processing",
+      exact: true,
+    });
+    await expect(processing).toHaveCount(1);
+    await expect(processing.locator("..")).toContainText("NZ$120.00");
+    await expect(processing.locator("..")).toContainText("NZ$6.00");
+    await expect(
+      page.getByRole("heading", { name: "Refunded", exact: true }),
+    ).toHaveCount(0);
+    // 发单方页面不出现退款号、PaymentIntent、状态原词（#1875）
+    const main = page.getByRole("main");
+    for (const internal of [records[0]!.reference, intentId, "pending"]) {
+      await expect(main).not.toContainText(internal);
+    }
+
+    await postStatus("succeeded", startedAt + 120);
+    await page.reload();
+    const refunded = page.getByRole("heading", {
+      name: "Refunded",
+      exact: true,
+    });
+    await expect(refunded).toHaveCount(1);
+    await expect(refunded.locator("..")).toContainText("NZ$120.00");
+    await expect(refunded.locator("..")).toContainText("NZ$6.00");
+    await expect(
+      page.getByRole("heading", { name: "Refund processing", exact: true }),
+    ).toHaveCount(0);
+  });
+
   // Price Change 的 Top-up 到账（#2039，#1987 拆 3/5，ADR 0018）：e2e 跑
   // 生产构建、不连 Stripe，从 UI 走不到补付；夹具直写库造 pending 的
   // Top-up 并补写 intent（同 marketplace.test.ts 的造法，不经
@@ -4443,8 +4519,9 @@ test.describe.serial("主链路", () => {
   // 付款页 ?topUp= 的付款权限（#2352，#2172 拆 2/4，ADR 0010）：本场自建
   // Organization（requester-1 唯一 admin + 一个普通 Member）。Price
   // Change 补付 $120 → $150，新总额 = 150 + general-repair 跟随全局的 5% + $0
-  // = NZ$157.50（15750 分）：没被授予额度、额度 15749 的 Member 页面与
-  // .data 都 404（和其他门禁同一个 404）；额度 15750 的 Member、admin
+  // = NZ$157.50（15750 分），加支付手续费 455 后三项合计 16205（#2964）：
+  // 没被授予额度、额度 16204 的 Member 页面与 .data 都 404（和其他门禁
+  // 同一个 404）；额度 16205 的 Member、admin
   // 200。补付期间降过价（stale）时，admin 看到「已不能付款」，无额度
   // Member 仍是 404，不能从 stale 提示探出补付存在。Variation 补付不加
   // 额度门禁，无额度 Member 也能打开。网关 0 次调用（e2e 进程外的服务端
@@ -4546,10 +4623,10 @@ test.describe.serial("主链路", () => {
         memberPage.getByText("Top-up amount", { exact: true }).locator(".."),
       ).toContainText("NZ$20.00");
 
-      // 额度差 1 分（15749）：404；恰好等于新总额（15750）：200。
-      await setLimit(15749);
+      // 额度差 1 分（16204）：404；恰好等于三项合计（16205，#2964：15750 + 支付手续费 15750 × 2.7% → 425 + 30）：200。
+      await setLimit(16204);
       await expectStatus(memberPage, job.id, priceChangeQuery, 404);
-      await setLimit(15750);
+      await setLimit(16205);
       await expectStatus(memberPage, job.id, priceChangeQuery, 200);
       await expect(
         memberPage.getByText("Top-up amount", { exact: true }).locator(".."),
@@ -4833,7 +4910,7 @@ test.describe.serial("主链路", () => {
       dialog.getByRole("heading", { name: "Abandon this top-up?" }),
     ).toBeVisible();
     await expect(
-      dialog.getByText("Top-up amount (incl. Service Fee)").locator(".."),
+      dialog.getByText("Top-up amount (incl. Service Fee and Payment Fee)").locator(".."),
     ).toContainText("NZ$31.50");
     await dialog.getByRole("button", { name: "Cancel" }).click();
     await expect(dialog).toHaveCount(0);
@@ -4849,7 +4926,7 @@ test.describe.serial("主链路", () => {
       dialogZh.getByRole("heading", { name: "确定放弃这笔补付吗？" }),
     ).toBeVisible();
     await expect(
-      dialogZh.getByText("待补付金额（含平台服务费）").locator(".."),
+      dialogZh.getByText("待补付金额（含平台服务费和支付手续费）").locator(".."),
     ).toContainText("NZ$31.50");
     await dialogZh.getByRole("button", { name: "取消" }).click();
     await expect(dialogZh).toHaveCount(0);

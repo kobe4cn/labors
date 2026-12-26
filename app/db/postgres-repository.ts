@@ -3432,10 +3432,15 @@ export class PostgresRepository implements Repository {
       return { refunds: [], shortfalls: [] };
     }
     // 两张表各一条查询（#1101 查库次数约定：不随全表数据量增长），
-    // 排序理由同 listGatewayRefunds——顺序不是契约的一部分
+    // 排序理由同 listGatewayRefunds——顺序不是契约的一部分。退款行按
+    // 退款号 LEFT JOIN gateway_refund_events（refund_id 是主键、一个
+    // 退款号只有一行，join 不会把一笔退款变成多行，#2946）带上网关
+    // 最新状态，没有事件行时 status 为 null、不放键。
+    const events = schema.gatewayRefundEvents;
     const refundRows = await this.db
-      .select()
+      .select({ refund: schema.gatewayRefunds, eventStatus: events.status })
       .from(schema.gatewayRefunds)
+      .leftJoin(events, eq(events.refundId, schema.gatewayRefunds.reference))
       .where(
         and(
           inArray(schema.gatewayRefunds.jobId, plausible),
@@ -3457,12 +3462,14 @@ export class PostgresRepository implements Repository {
       );
     return {
       refunds: refundRows.map((row) => ({
-        ledgerEntryId: row.ledgerEntryId,
-        jobId: row.jobId,
-        paymentIntentId: row.paymentIntentId,
-        amount: row.amount,
-        reference: row.reference,
-        createdAt: row.createdAt,
+        ledgerEntryId: row.refund.ledgerEntryId,
+        jobId: row.refund.jobId,
+        paymentIntentId: row.refund.paymentIntentId,
+        amount: row.refund.amount,
+        reference: row.refund.reference,
+        createdAt: row.refund.createdAt,
+        // 没有事件行时不放键，与 fake 的返回形状一致（契约用 toEqual 比较）
+        ...(row.eventStatus === null ? {} : { gatewayStatus: row.eventStatus }),
       })),
       shortfalls: shortfallRows.map((row) => ({
         ledgerEntryId: row.ledgerEntryId,
@@ -3540,10 +3547,15 @@ export class PostgresRepository implements Repository {
       return [];
     }
     // 一条查询（#1101 查库次数约定）；顺序不是契约的一部分。已作废的
-    // part 不返回（#2343），同 gateway_refunds 的 listGatewayRefunds
+    // part 不返回（#2343），同 gateway_refunds 的 listGatewayRefunds。
+    // part 按退款号 LEFT JOIN gateway_refund_events 带上网关最新状态
+    //（#2946，同 listGatewayRefundOutcomes：refund_id 是主键，join 不
+    // 变多行），没有事件行时不放 gatewayStatus。
+    const events = schema.gatewayRefundEvents;
     const rows = await this.db
-      .select()
+      .select({ part: schema.gatewayRefundParts, eventStatus: events.status })
       .from(schema.gatewayRefundParts)
+      .leftJoin(events, eq(events.refundId, schema.gatewayRefundParts.reference))
       .where(
         and(
           inArray(schema.gatewayRefundParts.jobId, plausible),
@@ -3555,7 +3567,47 @@ export class PostgresRepository implements Repository {
         asc(schema.gatewayRefundParts.ledgerEntryId),
         asc(schema.gatewayRefundParts.paymentIntentId),
       );
-    return rows.map(gatewayRefundPartFromRow);
+    return rows.map((row) => ({
+      ...gatewayRefundPartFromRow(row.part),
+      ...(row.eventStatus === null ? {} : { gatewayStatus: row.eventStatus }),
+    }));
+  }
+
+  async findGatewayRefundJobId(
+    reference: string,
+  ): Promise<string | undefined> {
+    // 非法形状的退款号按查无处理、不发 SQL（含 NUL 的串会让 PG 抛 500，
+    // 同 listVoidableGatewayRefunds 的 jobId 口径）
+    if (!isPlausibleId(reference)) {
+      return undefined;
+    }
+    // 原路径在前、拆分路径在后，两张表各一次查询（#1101：次数不随表
+    // 数据量增长）；只认未作废的行（#2342）——作废的退款号视为查无，
+    // 分录已回到待派发。reference 不是两条表的主键，limit 1 兜底
+    const [refundRow] = await this.db
+      .select({ jobId: schema.gatewayRefunds.jobId })
+      .from(schema.gatewayRefunds)
+      .where(
+        and(
+          eq(schema.gatewayRefunds.reference, reference),
+          isNull(schema.gatewayRefunds.voidedAt),
+        ),
+      )
+      .limit(1);
+    if (refundRow !== undefined) {
+      return refundRow.jobId;
+    }
+    const [partRow] = await this.db
+      .select({ jobId: schema.gatewayRefundParts.jobId })
+      .from(schema.gatewayRefundParts)
+      .where(
+        and(
+          eq(schema.gatewayRefundParts.reference, reference),
+          isNull(schema.gatewayRefundParts.voidedAt),
+        ),
+      )
+      .limit(1);
+    return partRow?.jobId;
   }
 
   async listVoidableGatewayRefunds(

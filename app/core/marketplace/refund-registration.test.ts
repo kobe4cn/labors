@@ -1344,6 +1344,8 @@ describe("registerExternalRefund 拆分路径（#2096）", () => {
         amount: 5_280,
         reference: refundId,
         createdAt: clock.now(),
+        // webhook 先到的那条事件行是 succeeded，parts 带上它的最新状态（#2946）
+        gatewayStatus: "succeeded",
       },
     ]);
   });
