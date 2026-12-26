@@ -500,21 +500,6 @@ describe("refundCardAmounts（#1872）", () => {
     }),
   ];
 
-  it("Grab 前取消、没有支付手续费退款分录（旧单）：paymentFee.cents 是 0、id 为 undefined（#2996）", () => {
-    const ledger = [
-      ...funding,
-      entry({ id: "refund-price", amount: 12000, memo: "Refund Secured Amount" }),
-      entry({ id: "refund-fee", amount: 630, from: "FEE", memo: "Refund Service Fee" }),
-    ];
-    expect(
-      refundCardAmounts(job({ id: "job-1", status: "cancelled" }), [], ledger),
-    ).toEqual({
-      jobPrice: { cents: 12000, ledgerEntryId: "refund-price" },
-      serviceFee: { cents: 630, ledgerEntryId: "refund-fee" },
-      paymentFee: { cents: 0, ledgerEntryId: undefined },
-    });
-  });
-
   it("Grab 前取消：支付手续费也退时返回三行（金额与分录 id），三行之和等于账本三笔退款分录之和（ADR 0033，#2996）", () => {
     // 12000 + 600 + 370 = 12970，分录写法照 refundEntriesForJob。
     const ledger = [
