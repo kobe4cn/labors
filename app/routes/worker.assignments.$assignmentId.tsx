@@ -84,6 +84,10 @@ import {
 } from "../core/variation";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
+// 被发单方取消的 Call-out 金额（#3027）：按账本实付求和，与收入页同一
+// 个函数（取消后不能按费率重算，见 loader 里的注释）。
+import { getServerRepository } from "../db/repository.server";
+import { workerCallOutFeeOnJob } from "../worker/assignment-funds";
 import { DEFAULT_MIN_PHOTOS } from "../core/photo-limits";
 import { warrantyEndsAt } from "../core/warranty";
 import {
@@ -630,6 +634,33 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const chatReadOnly = chatReadOnlyReason(assignment, job.status);
   const chatHistoryOnly =
     chatReadOnly === "noShow" || chatReadOnly === "jobCancelled";
+  // 被发单方取消（#3027）：Assignment 停在 withdrawn、Job 已 cancelled，
+  // 且不是工人自己的退出路径——abandonedAt（放弃，#629）、noShowAt
+  //（No-show，#2550）、variations[].withdrawnAt（免责退出，#403）各有值。
+  // 发单方取消（jobs.ts 的 cancelJob 与 ADR 0022 的整单取消）都不写这三个
+  // 标记，所以这三个守卫刚好把两类 withdrawn 分开；Job 没关（放弃回
+  // open、No-show 未整单取消）的也进不了这里。
+  const cancelledByRequester =
+    assignment.status === "withdrawn" &&
+    job.status === "cancelled" &&
+    assignment.abandonedAt === undefined &&
+    assignment.noShowAt === undefined &&
+    !assignment.variations.some((v) => v.withdrawnAt !== undefined);
+  // Call-out 金额按账本实付求和（#3027）：与收入页（#2811）同一个
+  // workerCallOutFeeOnJob，不从费率重算——取消后 Assignment 已
+  // withdrawn，postGrabCancelSplit 的 status 守卫挡住重算路径，取消瞬间
+  // 结算的分录是唯一事实（两处金额不会分叉）。只在被发单方取消时查一次
+  // 账本；金额在服务端 formatNzd（组件不格式化金额），为 0（只 Grab 未
+  // 签到，或签到不在窗口）下发 null、页面不加行。
+  let cancelledCallOutFee: string | null = null;
+  if (cancelledByRequester) {
+    const fee = workerCallOutFeeOnJob(
+      user.id,
+      job.id,
+      await getServerRepository().listLedgerEntries(),
+    );
+    cancelledCallOutFee = fee === 0 ? null : formatNzd(fee, lang);
+  }
   return {
     lang,
     title: job.title,
@@ -731,6 +762,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     assignmentId: assignment.id,
     // 入口文案在「聊天」与「查看聊天记录」间切换（#2685），链接不变。
     chatHistoryOnly,
+    // 被发单方取消（#3027）：徽章换「发单方已取消」的开关，与徽章下
+    // Call-out 行的金额（已 formatNzd；null 不渲染行）。
+    cancelledByRequester,
+    cancelledCallOutFee,
   };
 }
 
@@ -1878,7 +1913,7 @@ function WarrantyClaimsCard({
 }
 
 export default function WorkerAssignmentPage() {
-  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, minPhotos, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, warrantyClaims, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, approvedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, pickupMapUrl, dropoffMapUrl, cargoSize, cargoWeightKg, pickedUpAt, assignmentId, canCheckIn, checkInOpensAtText, lateCheckInDeadlineText, noShowAtText, noShowDeduction, noShowAppeal, appealWindowClosed, noShowOverturned, checkInTarget, evidenceTarget, chatHistoryOnly } =
+  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, minPhotos, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, warrantyClaims, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, approvedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, pickupMapUrl, dropoffMapUrl, cargoSize, cargoWeightKg, pickedUpAt, assignmentId, canCheckIn, checkInOpensAtText, lateCheckInDeadlineText, noShowAtText, noShowDeduction, noShowAppeal, appealWindowClosed, noShowOverturned, checkInTarget, evidenceTarget, chatHistoryOnly, cancelledByRequester, cancelledCallOutFee } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const submit = useSubmit();
@@ -2104,6 +2139,12 @@ export default function WorkerAssignmentPage() {
         ? "worker.assignments.noShowOverturned"
         : "worker.assignments.noShow",
     );
+  } else if (cancelledByRequester) {
+    // 被发单方取消（#3027）：灰叉的 Withdrawn 会读成工人自己退出，换成
+    // 「发单方已取消」；外观（withdrawn 的色调与 XCircle 图标）不变，只
+    // 换 label（headerBadgeStatus 不动）。列表页（worker.assignments.tsx）
+    // 仍显示 Withdrawn，本票只改详情页。
+    badgeLabel = t(lang, "worker.assignment.status.cancelledByRequester");
   } else if (isDelivery && badgeStatus === "checkedIn") {
     // 送货类的 Check-in 是取货（#1060）：徽章只显示当前状态，所以只有
     // checkedIn 这一档换文案，其余状态照旧。
@@ -2127,6 +2168,19 @@ export default function WorkerAssignmentPage() {
             {translatedTitle ?? title}
             <StatusBadge status={headerBadgeStatus} label={badgeLabel} />
           </span>
+        }
+        description={
+          /* 被发单方取消且实拿了 Call-out Fee（#3027）：徽章下另起一行
+             说明金额已计入收入（金额是 loader 按账本实付 formatNzd 好的
+             串，与收入页同源）；只 Grab 未签到被取消（null）时不渲染。
+             放 PageHeader 的 description（标题列里、h1 正下方），不放在
+             PageHeader 之后——否则手机上会被换行的两个按钮隔开、离徽章
+             太远（浏览器验收 R5-05）。 */
+          cancelledCallOutFee !== null
+            ? fillTemplate(t(lang, "worker.assignment.cancelled.callOut"), {
+                amount: cancelledCallOutFee,
+              })
+            : undefined
         }
         actions={
           /* PageHeader 的 actions 容器只收缩不换行：「查看聊天记录」比
