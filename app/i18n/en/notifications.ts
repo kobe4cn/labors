@@ -125,6 +125,13 @@ const en = {
     'The repair for job "{title}" has been submitted. Please review it.',
   "notifications.event.warrantyClaimClosed":
     'The repair for job "{title}" is confirmed done and the warranty claim is closed.',
+  // 72 小时自动验收（R5-02）：发给发单方一侧。带质保期的插质保到期日
+  //（{date}，新西兰当地日，服务端按语言格式化）；没有质保期的换不带
+  // 日期的文案。金额、验收方式不出现（#27 的红线），状态在 Job 详情页看。
+  "notifications.event.jobAutoAcceptedRequester":
+    'Job "{title}" was accepted automatically. Warranty ends on {date}.',
+  "notifications.event.jobAutoAcceptedRequesterNoWarranty":
+    'Job "{title}" was accepted automatically. This job has no warranty period.',
   "notifications.unread": "Unread: {count}",
   "notifications.bell.labelWithCount": "Notifications ({count} unread)",
   "notifications.empty.title": "No notifications",

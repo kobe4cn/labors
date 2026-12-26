@@ -6,11 +6,16 @@
 // 场景二：签证过期的已核验 Worker 打开 /worker/me，身份核验入口旁显示
 //   警示色状态 → 点入口进 /worker/identity：不再出现「You can grab
 //   jobs」，出现重新提交提示与链到提交表单的警示卡片。
+// 场景三（#3029）：同一个签证过期的 Worker 从抢单列表点进一张 open 的
+//   Job：详情页的拦截文案是工作权利过期（不再是「Verify your identity
+//   …」）+ 去更新工作权利的链接，Grab 按钮禁用。
 //
-// 截图（#2844 验收标准 2）：Jobs 横幅、Job 详情拦截、/worker/identity
-// 警示卡、/worker/me 身份状态四处，iPhone 15（393×852）与 Pixel 8
-// （412×915，DPR 2.625；iPhone 15 DPR 3）各一张（共 8 张），断言目标元素完整在视口内、页面无横向
-// 溢出；文件存 test-results 并挂成测试附件，供 PR 的 Browser check 引用。
+// 截图（#2844 验收标准 2 + #3029 验收标准 2）：Jobs 横幅、Job 详情拦截、
+// /worker/identity 警示卡、/worker/me 身份状态四处，iPhone 15（393×852）
+// 与 Pixel 8（412×915，DPR 2.625；iPhone 15 DPR 3）各一张（共 8 张），
+// #3029 的 Job 详情拦截再加两处各一张（共 10 张），断言目标元素完整在
+// 视口内、页面无横向溢出；文件存 test-results 并挂成测试附件，供 PR 的
+// Browser check 引用。
 //
 // 单点行为（横幅与拦截文案矩阵、恢复时刻的换算、409 拒绝、多原因优先
 // 级、zh-CN 文案、工作权利过期 / 缺失的其余组合）由 main-flow 的 #898 /
@@ -155,6 +160,8 @@ test.describe.serial("Worker 接单受限场景", () => {
   let expiredState: StorageState;
   let blockedJobId = "";
   let blockedJobTitle = "";
+  let expiredDetailJobId = "";
+  let expiredDetailJobTitle = "";
 
   test.beforeAll(async ({ browser }) => {
     test.setTimeout(240_000);
@@ -230,6 +237,24 @@ test.describe.serial("Worker 接单受限场景", () => {
       equipment: [...EQUIPMENT_IDS],
     });
     await seedWorkRightsExpired(EXPIRED_WORKER_ID, EXPIRED_PHONE);
+
+    // ---- 场景三（#3029）：给签证过期的 Worker 造一张可抢的 open 单
+    // （同前：先撤掉上一轮遗留的同名 open 单，列表按标题定位才能锚定
+    // 唯一）。----
+    const staleExpiredDetail = await pool.query<{ id: string }>(
+      "select id from jobs where title = $1 and status = 'open' and requester_id = 'requester-1'",
+      [`${TITLE_PREFIX} expired detail job`],
+    );
+    for (const row of staleExpiredDetail.rows) {
+      await marketplace().cancelJob("requester-1", row.id);
+    }
+    const expiredDetail = await publishE2eJob(
+      "requester-1",
+      `${TITLE_PREFIX} expired detail job`,
+    );
+    expiredDetailJobId = expiredDetail.id;
+    expiredDetailJobTitle = expiredDetail.title;
+
     expiredState = await loginAndSaveState(browser, EXPIRED_PHONE, "/worker/me");
   });
 
@@ -347,6 +372,61 @@ test.describe.serial("Worker 接单受限场景", () => {
           device.viewport,
           device.dpr,
           { focus: blocked },
+        );
+      } finally {
+        await context.close();
+      }
+    }
+  });
+
+  // #3029（R5-08）：签证过期的已核验 Worker 从抢单列表进入 Job 详情，
+  // 拦截文案是工作权利过期（不再是「Verify your identity before you
+  // grab jobs」），带去更新工作权利的链接，Grab 按钮禁用。
+  test("场景三：签证过期的已核验 Worker 从抢单列表进入 Job 详情看到工作权利过期的拦截文案与去更新的链接、Grab 按钮禁用，两种机型截图（#3029）", async ({
+    browser,
+  }, testInfo) => {
+    for (const device of DEVICES) {
+      const context = await browser.newContext({
+        viewport: device.viewport,
+        deviceScaleFactor: device.dpr,
+        storageState: expiredState,
+      });
+      try {
+        const page = await context.newPage();
+        await page.goto("/worker/jobs");
+        // 从列表点进本票造的单（整张卡是一个链接，按标题锚定唯一）。
+        const card = page
+          .getByRole("link")
+          .filter({ hasText: expiredDetailJobTitle });
+        await expect(card).toHaveCount(1);
+        await card.click();
+        await expect(page).toHaveURL(
+          new RegExp(`/worker/jobs/${expiredDetailJobId}$`),
+        );
+        // 拦截提示按元素断言：文案、去更新的链接与禁用的 Grab 按钮；
+        // 不再出现核验身份的文案（否定断言前先锚定 alert，#1101）。
+        const alert = page.getByRole("alert");
+        await expect(alert).toHaveCount(1);
+        await expect(alert.locator("p")).toHaveText(
+          "Your work rights have expired. Update your visa information before grabbing jobs.",
+        );
+        const link = alert.getByRole("link", {
+          name: "Update your work rights",
+        });
+        await expect(link).toHaveCount(1);
+        await expect(link).toHaveAttribute("href", "/worker/identity");
+        await expect(alert).not.toContainText(
+          "Verify your identity before you grab jobs",
+        );
+        const grabButton = page.getByRole("button", { name: "Grab this job" });
+        await expect(grabButton).toBeDisabled();
+        await takeShot(
+          testInfo,
+          `3029-job-detail-workrights-expired-${device.key}.png`,
+          page,
+          device.viewport,
+          device.dpr,
+          { focus: alert, alsoVisible: [grabButton] },
         );
       } finally {
         await context.close();

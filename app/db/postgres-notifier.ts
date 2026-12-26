@@ -361,6 +361,23 @@ function eventFromRow(row: NotificationRow): RowParse {
           }
         : { ok: false, reason: "badParams" };
     }
+    // 72 小时自动验收（R5-02）：读回校验与写入侧（pickNotificationEvent）
+    // 对称——warrantyEndsOn 是合法 dayKey 或 null（无质保期），jobId /
+    // assignmentId 不是字符串、日期不合法的行按坏行跳过，不编造半截
+    // 事件（formatDayKey 拿到非法日期会抛 RangeError）。
+    case "jobAutoAcceptedRequester": {
+      const { jobId, assignmentId, warrantyEndsOn } = row.params;
+      const valid =
+        typeof jobId === "string" &&
+        typeof assignmentId === "string" &&
+        (warrantyEndsOn === null || isValidDayKey(warrantyEndsOn));
+      return valid
+        ? {
+            ok: true,
+            event: { kind: row.kind, jobId, assignmentId, warrantyEndsOn },
+          }
+        : { ok: false, reason: "badParams" };
+    }
     default:
       // 库里的 kind 不受 TS 约束（滚动发布时新版本可能先写入新
       // kind）：认不出就是坏行，跳过并记日志，不静默返回 undefined 事件。

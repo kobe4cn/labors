@@ -145,6 +145,17 @@ export type NotificationEvent =
       assignmentId: string;
       claimId: string;
       assignedRepair: boolean;
+    }
+  // 72 小时自动验收（R5-02）：发给发单方一侧（recipientsFor），Worker
+  // 的 jobAccepted 不变；手动验收不发这条。只带 jobId、assignmentId 与
+  // 质保到期日（warrantyEndsOn，NZ 本地日 dayKey，与 workRightsExpired
+  // 同口径；没有质保期时为 null，展示层换不带日期的文案）——金额、
+  // 验收方式一概不进事件（#27 的红线），详情在 Job 详情页看。
+  | {
+      kind: "jobAutoAcceptedRequester";
+      jobId: string;
+      assignmentId: string;
+      warrantyEndsOn: string | null;
     };
 
 /**
@@ -499,6 +510,23 @@ export function pickNotificationEvent(
           "assignedRepair",
           event.assignedRepair,
         ),
+      };
+    case "jobAutoAcceptedRequester":
+      // 自动验收（R5-02）：warrantyEndsOn 是 NZ 本地日 dayKey 或 null
+      //（无质保期）；jobId、assignmentId 走 requireString，多余字段
+      // 丢弃、不落库（#27 的红线）。
+      return {
+        kind: event.kind,
+        jobId: requireString(event.kind, "jobId", event.jobId),
+        assignmentId: requireString(
+          event.kind,
+          "assignmentId",
+          event.assignmentId,
+        ),
+        warrantyEndsOn:
+          event.warrantyEndsOn === null
+            ? null
+            : requireDayKey(event.kind, "warrantyEndsOn", event.warrantyEndsOn),
       };
     default: {
       // 穷举检查：联合类型加了新 kind 而 switch 没跟上时，这里编译报错。
