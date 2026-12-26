@@ -31,17 +31,17 @@
 // 会撞 users 手机号唯一约束，写法同 payment-fee-refund-scenario）。
 //
 // 费率：本文件按字母序排在 fee-rates-*（在收尾恢复初始费率）之后跑，每
-// 个 test 开头先断言 fee_rate_schedules 只剩迁移的 initial 行、数值与
-// DEFAULT_FEE_RATES 一致——被污染时直接失败，不按脏费率出数。取消退款
+// 个 test 开头先断言当前生效费率（effectiveFeeRates）等于
+// DEFAULT_FEE_RATES——被污染时直接失败，不按脏费率出数。取消退款
 // 断言取「取消之后新增的分录」，不按 memo 全量：降价场景里同名 memo 的
 // 降价分录要排除（#3017 的 Watch out）。
 import { expect, test, type Page } from "@playwright/test";
 
 import { serviceFeeFor } from "../app/core/category";
-import { DEFAULT_FEE_RATES } from "../app/core/fee-rates";
+import { DEFAULT_FEE_RATES, effectiveFeeRates } from "../app/core/fee-rates";
 import type { LedgerEntry } from "../app/core/ledger";
 import { paymentFeeFor } from "../app/core/payment-fee";
-import { marketplace, pool, repo } from "./support/db";
+import { marketplace, repo } from "./support/db";
 import { stubPaymentIntentAmounts } from "./support/external-api-stub";
 import { cancelE2eJob, publishE2eJob } from "./support/flow";
 import { login } from "./support/login";
@@ -78,26 +78,17 @@ function payFee(priceCents: number, serviceFeeCents: number): number {
   );
 }
 
-/** fee_rate_schedules 只剩迁移的 initial 行、数值等于代码常量。 */
+/** 当前（及 10 分钟内）生效的全局费率等于初始值。排期只追加，fee-rates-*
+ * 收尾是追加一条初始值来恢复，所以表里会留历史行，只能按生效值判断。 */
 async function expectInitialFeeRates(): Promise<void> {
-  const { rows } = await pool.query<{
-    id: string;
-    service_fee_bps: number;
-    service_fee_fixed: number;
-    payment_fee_bps: number;
-    payment_fee_fixed: number;
-  }>(
-    "SELECT id, service_fee_bps, service_fee_fixed, payment_fee_bps, payment_fee_fixed FROM fee_rate_schedules",
+  const schedules = await repo.listFeeRateSchedules();
+  const now = Date.now();
+  expect(effectiveFeeRates(schedules, new Date(now))).toEqual(
+    DEFAULT_FEE_RATES,
   );
-  expect(rows).toEqual([
-    {
-      id: "initial",
-      service_fee_bps: DEFAULT_FEE_RATES.serviceFee.bps,
-      service_fee_fixed: DEFAULT_FEE_RATES.serviceFee.fixed,
-      payment_fee_bps: DEFAULT_FEE_RATES.paymentFee.bps,
-      payment_fee_fixed: DEFAULT_FEE_RATES.paymentFee.fixed,
-    },
-  ]);
+  expect(effectiveFeeRates(schedules, new Date(now + 600_000))).toEqual(
+    DEFAULT_FEE_RATES,
+  );
 }
 
 /** 这张 Job 当前所有分录的 id（取消前拍快照，取消退款按「新增」取）。 */
