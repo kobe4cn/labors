@@ -131,11 +131,9 @@ async function notifyRequesterOfGatewayRefund(
       deps.repo.listGatewayRefundOutcomes([jobId]),
       deps.repo.listGatewayRefundParts([jobId]),
     ]);
-    const refundStillPending = (status: GatewayRefundStatus | undefined) =>
-      isPendingStatus(status);
     if (
-      outcomes.refunds.some((r) => refundStillPending(r.gatewayStatus)) ||
-      parts.some((part) => refundStillPending(part.gatewayStatus)) ||
+      outcomes.refunds.some((r) => isPendingStatus(r.gatewayStatus)) ||
+      parts.some((part) => isPendingStatus(part.gatewayStatus)) ||
       outcomes.shortfalls.length > 0
     ) {
       return;
