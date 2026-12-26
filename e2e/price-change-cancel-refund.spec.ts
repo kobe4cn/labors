@@ -516,6 +516,8 @@ test("场景：降价后 Grab 前取消，退款卡三行之和 = 取消退款�
       )
       .reduce((total, entry) => total + entry.amount, 0);
     expect(paidTotal).toBe(FIRST_PRICE + firstServiceFee + firstPaymentFee);
+    // 决定 A 的口径：退款卡之和 + 降价退款 = 发单方实付合计（= Collected）。
+    expect(refundSum + loweredRefundSum).toBe(paidTotal);
     const operatorPage = await operatorContext.newPage();
     await login(operatorPage, FINANCE_LOWER_PHONE, `/operator/jobs/${job.id}`);
     await expect(operatorPage.getByRole("heading", { level: 1 })).toHaveText(
