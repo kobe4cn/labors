@@ -1152,6 +1152,65 @@ describe("jobNoShowAutoCancelled 通知（#2897）：Requester 一侧的双语�
   });
 });
 
+describe("jobAutoAcceptedRequester 通知（R5-02）：Requester 一侧的双语文案", () => {
+  /**
+   * 共用 loader 直测（写法照上面 jobNoShowAutoCancelled describe 的
+   * textsOf）：造一张默认种子的 Job（标题 "Garden tidy-up"），发
+   * jobAutoAcceptedRequester 两条——带质保期（warrantyEndsOn =
+   * 2027-01-10，插标题与日期）与无质保期（warrantyEndsOn = null，
+   * 插标题、换不带日期的文案键）；jobId 用 "job-gone" 的那条同时覆盖
+   * 标题回落编号。
+   */
+  async function textsOf(lang: "en" | "zh-CN") {
+    vi.resetModules();
+    const { loadNotificationsPage } = await import(
+      "../notifications/notifications-page.server"
+    );
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const notifier = getServerNotifier() as FakeNotifier;
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await publish(notifier, "requester-1", {
+      kind: "jobAutoAcceptedRequester",
+      jobId: job.id,
+      assignmentId: "asg-auto-1",
+      warrantyEndsOn: "2027-01-10",
+    });
+    await publish(notifier, "requester-1", {
+      kind: "jobAutoAcceptedRequester",
+      jobId: "job-gone",
+      assignmentId: "asg-auto-2",
+      warrantyEndsOn: null,
+    });
+    const user: User = {
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+      sessionVersion: 0,
+      createdAt: new Date(),
+    };
+    const data = await loadNotificationsPage(
+      user,
+      lang,
+      new URL("http://x/requester/notifications"),
+    );
+    return data.rows.map((row) => row.text).reverse();
+  }
+
+  it("en：带质保期的完整文案含格式化日期，无质保期的不带日期，标题取不到回落编号", async () => {
+    expect(await textsOf("en")).toEqual([
+      'Job "Garden tidy-up" was accepted automatically. Warranty ends on 10 Jan 2027.',
+      'Job "job-gone" was accepted automatically. This job has no warranty period.',
+    ]);
+  });
+
+  it("zh-CN：带质保期的完整文案含格式化日期（Job 照译名表写「工单」），无质保期的不带日期", async () => {
+    expect(await textsOf("zh-CN")).toEqual([
+      "工单「Garden tidy-up」已自动验收，质保至 2027年1月10日。",
+      "工单「job-gone」已自动验收，本单没有质保期。",
+    ]);
+  });
+});
+
 describe("/requester/notifications action：门禁", () => {
   it("未登录：302 到 /login", async () => {
     const { action } = await loadNotifications();
@@ -1631,6 +1690,36 @@ describe("/requester/notifications action：标记已读并跳转", () => {
 
     expect(result.status).toBe(302);
     expect(result.headers.get("Location")).toBe("/requester/jobs/job-ns");
+    expect(await notifier.unreadCount("requester-1")).toBe(0);
+  });
+
+  it("jobAutoAcceptedRequester：302 到 /requester/jobs/:jobId，仍标记已读（R5-02，warrantyEndsOn 两种取值跳同一个详情页）", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const withWarranty = await publish(notifier, "requester-1", {
+      kind: "jobAutoAcceptedRequester",
+      jobId: "job-auto-1",
+      assignmentId: "asg-auto-1",
+      warrantyEndsOn: "2027-01-10",
+    });
+    const noWarranty = await publish(notifier, "requester-1", {
+      kind: "jobAutoAcceptedRequester",
+      jobId: "job-auto-2",
+      assignmentId: "asg-auto-2",
+      warrantyEndsOn: null,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    for (const [id, jobId] of [
+      [withWarranty, "job-auto-1"],
+      [noWarranty, "job-auto-2"],
+    ] as const) {
+      const result = await action(actionArgs(idForm(id), { Cookie: cookie }));
+
+      expect(result.status).toBe(302);
+      expect(result.headers.get("Location")).toBe(`/requester/jobs/${jobId}`);
+    }
+    // 两条都标记已读
     expect(await notifier.unreadCount("requester-1")).toBe(0);
   });
 });

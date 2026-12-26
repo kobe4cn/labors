@@ -6917,10 +6917,15 @@ test.describe.serial("主链路", () => {
         page.getByRole("heading", { level: 1, name: "Organization jobs" }),
       ).toBeVisible();
 
-      const orgLink = page.locator(`a[href="/requester/jobs/${orgJob.id}"]`);
+      const orgLink = page.locator(
+        `tbody a[href="/requester/jobs/${orgJob.id}"]`,
+      );
       await expect(orgLink).toHaveCount(1);
       await expect(orgLink).toHaveText("E2E org jobs list job");
-      const row = page.getByRole("row").filter({ has: orgLink });
+      // 手机卡片列表（R5-16，#3033）里也有同一链接，表格行按 tbody 内找。
+      const row = page.locator("tbody tr").filter({
+        has: page.locator(`a[href="/requester/jobs/${orgJob.id}"]`),
+      });
       await expect(
         row.getByText("Waiting for a worker", { exact: true }),
       ).toBeVisible();

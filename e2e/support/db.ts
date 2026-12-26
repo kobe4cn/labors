@@ -353,6 +353,41 @@ export async function advanceNoShowAutoCancel(jobId: string): Promise<void> {
 }
 
 /**
+ * 推进一步 72 小时自动验收（R5-02，#3022，接法照 advanceNoShowAutoCancel）：
+ * e2e 的 Web 进程不推进（run.ts），自动验收只能靠测试进程调这里。自动验收
+ * 是 advanceToNow 的内置规则（autoAcceptDue，不注入 dueRules），扫
+ * repo.listAssignments——把候选过滤到 jobId 这一单，别的 spec 留下的到期单
+ * 这一轮不动；同一轮其余内置规则（自动 Dispute、验收提醒、Variation 超时
+ * 等）也只见这一单，它们的到期判定按时间算，漏掉的下轮别的推进照常命中。
+ * notifier 必须传：工人 jobAccepted 与发单方 jobAutoAcceptedRequester 的站
+ * 内通知都要写库，照 marketplaceWithInbox 用 SmsNotifier 包 PostgresNotifier，
+ * 短信出口是 FakeSmsSender。时钟只用真实墙钟（system_state 全库共享），
+ * 同一毫秒内的第二次调用直接返回、不执行规则。
+ */
+export async function advanceAutoAccept(jobId: string): Promise<void> {
+  const { clock, sms, notifier } = inboxNotifier();
+  const scoped = new Proxy(repo, {
+    get(target, prop, receiver) {
+      if (prop === "listAssignments") {
+        return async () =>
+          (await target.listAssignments()).filter((a) => a.jobId === jobId);
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const m = createMarketplace({
+    clock,
+    repo: scoped,
+    payments: new FakePaymentGateway(),
+    notifier,
+    photos: e2ePhotoStore(),
+    sms,
+  });
+  await m.advanceToNow();
+}
+
+/**
  * Variation 补付场景共用的组装（#2188，#1989 拆 5/5）：网关用 refundGateway()
  * 指向的外部服务桩——推进里取消补付 PI、晚到到账的退回都要打到它（Fake
  * 网关的 refund 只认自己发的 intent id，对桩建的 pi_e2e_<n> 会抛错）；桩

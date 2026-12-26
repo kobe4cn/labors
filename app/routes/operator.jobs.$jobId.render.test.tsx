@@ -482,3 +482,94 @@ describe("/operator/jobs/:jobId 渲染：取消事件（#2824）", () => {
     expect(section).toContain(">退款 NZ$126.00 · 全额退款</td>");
   });
 });
+
+// #3024：Dispute 与返修事件的渲染。行（label / time / person / detail）
+// 仍由 loader 拼好，这里断言两类新行按元素渲染：事件名在事件列、相关人
+// 在相关人列（没有操作人的系统行显示「System / 系统」）。中英各一例。
+describe("/operator/jobs/:jobId 渲染：Dispute 与返修事件（#3024）", () => {
+  it("en：Dispute 提交到裁决生效各行动作与相关人按元素渲染", () => {
+    const rows: EventRowView[] = [
+      {
+        label: "Grab",
+        time: "20 Dec 2026, 1:00 pm",
+        person: "Worker 1",
+        detail: null,
+      },
+      {
+        label: "Dispute raised",
+        time: "22 Dec 2026, 3:00 pm",
+        person: "Worker 1",
+        detail: null,
+      },
+      {
+        label: "Rework ordered",
+        time: "23 Dec 2026, 10:00 am",
+        person: "Operator One",
+        detail: null,
+      },
+      {
+        label: "Verdict submitted",
+        time: "24 Dec 2026, 9:00 am",
+        person: "Operator One",
+        detail: null,
+      },
+      {
+        label: "Verdict confirmed",
+        time: "24 Dec 2026, 11:00 am",
+        person: "Finance One",
+        detail: null,
+      },
+      {
+        label: "Dispute resolved",
+        time: "24 Dec 2026, 11:00 am",
+        person: "Operator One",
+        detail: null,
+      },
+    ];
+    const section = sectionHtmlByTitle(render({ events: rows }), "Events");
+    expect(section).toBeDefined();
+    for (const row of rows) {
+      expect(section).toContain(`>${row.label}</td>`);
+      expect(section).toContain(`>${row.person}</td>`);
+      expect(section).toContain(`>${row.time}</span>`);
+    }
+  });
+
+  it("zh：返修申请的提出、响应、提交返修、关闭各行按元素渲染，超时关闭的相关人是「系统」", () => {
+    const rows: EventRowView[] = [
+      {
+        label: "提出返修申请",
+        time: "2026年12月22日 15:00",
+        person: "发单方 1",
+        detail: null,
+      },
+      {
+        label: "响应返修申请",
+        time: "2026年12月23日 09:00",
+        person: "工人 1",
+        detail: null,
+      },
+      {
+        label: "提交返修",
+        time: "2026年12月23日 17:00",
+        person: "工人 1",
+        detail: null,
+      },
+      {
+        label: "关闭返修申请",
+        time: "2026年12月24日 10:00",
+        person: "系统",
+        detail: null,
+      },
+    ];
+    const section = sectionHtmlByTitle(
+      render({ lang: "zh-CN", events: rows }),
+      "事件记录",
+    );
+    expect(section).toBeDefined();
+    for (const row of rows) {
+      expect(section).toContain(`>${row.label}</td>`);
+      expect(section).toContain(`>${row.person}</td>`);
+    }
+  });
+});

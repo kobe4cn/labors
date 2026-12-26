@@ -56,6 +56,29 @@ export interface AssignmentFundRow {
   breakdown: AssignmentFundBreakdown;
 }
 
+/**
+ * 本人这一单实拿的 Call-out Fee（#3027）：按账本实付求和（memo 精确等于
+ * "Call-out Fee" 的本人 PAYABLE 分录，口径同上面的 breakdown 分项），不按
+ * 费率重算——取消后 Assignment 已 withdrawn，postGrabCancelSplit 的
+ * status 守卫挡住重算路径。收入页（#2811）与 Assignment 详情页（#3027）
+ * 共用这一个函数，两处金额不会分叉。
+ */
+export function workerCallOutFeeOnJob(
+  workerId: string,
+  jobId: string,
+  ledgerEntries: readonly LedgerEntry[],
+): Cents {
+  const payableAccount = `PAYABLE:${workerId}`;
+  return ledgerEntries
+    .filter(
+      (entry) =>
+        entry.to === payableAccount &&
+        entry.jobId === jobId &&
+        entry.memo === "Call-out Fee",
+    )
+    .reduce((total, entry) => total + entry.amount, 0);
+}
+
 /** 进度排序：越小越落后；多条条目取最小（最落后的）。locked 不参与。 */
 const ADVANCEMENT: Record<"payable" | "inTransfer" | "paid", number> = {
   payable: 0,
@@ -148,9 +171,7 @@ export function workerAssignmentFunds(
     // Call-out Fee 的 withdrawn 不出行、也不占同一 Job 的去重位（换人
     // 后接手人的 Assignment 照常出行）。
     if (assignment.status === "withdrawn") {
-      const callOutFee = sumEntries(
-        entries.filter((entry) => entry.memo === "Call-out Fee"),
-      );
+      const callOutFee = workerCallOutFeeOnJob(workerId, jobId, ledgerEntries);
       if (callOutFee === 0) {
         continue;
       }
@@ -214,9 +235,7 @@ export function workerAssignmentFunds(
         ADVANCEMENT[next] < ADVANCEMENT[worst] ? next : worst,
       );
     const amount = sumEntries(entries);
-    const callOutFee = sumEntries(
-      entries.filter((entry) => entry.memo === "Call-out Fee"),
-    );
+    const callOutFee = workerCallOutFeeOnJob(workerId, jobId, ledgerEntries);
     // Job 价格与 Variation 只认 Acceptance 条目：acceptance 后 SECURED
     // 全额转 PAYABLE（app/core/marketplace/shared.ts completeAcceptance）。
     const hasAcceptance = entries.some((entry) => entry.memo === "Acceptance");
