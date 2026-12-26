@@ -4668,6 +4668,53 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     });
   });
 
+  it.each(["failed", "canceled"] as const)(
+    "网关退款 / 拆分 part 的最新状态是 %s：显示与现在一致，算已退（不在 #2946 改）",
+    async (status) => {
+      const { requesterJobDetail, cookie, jobId, priceEntryId, feeEntryId } =
+        await cancelledWithRefundEntryIds();
+      const repo = workerRouteState.repo!;
+      await repo.recordGatewayRefund({
+        ledgerEntryId: priceEntryId,
+        jobId,
+        paymentIntentId: "pi_1",
+        amount: 12000,
+        reference: "re_terminal",
+      });
+      await repo.recordGatewayRefundPart({
+        ledgerEntryId: feeEntryId,
+        jobId,
+        paymentIntentId: "pi_original",
+        amount: 600,
+        reference: "re_part_terminal",
+        createdAt: new Date("2026-12-18T00:00:00Z"),
+      });
+      for (const [refundId, paymentIntentId, amount] of [
+        ["re_terminal", "pi_1", 12000],
+        ["re_part_terminal", "pi_original", 600],
+      ] as const) {
+        await repo.recordGatewayRefundEvent({
+          refundId,
+          paymentIntentId,
+          amount,
+          origin: "platform",
+          status,
+          at: new Date("2026-12-18T00:00:00Z"),
+        });
+      }
+
+      const data = (await requesterJobDetail.loader(
+        getDetailLoaderArgs(jobId, { Cookie: cookie }),
+      )) as { refund: RefundCardData | null };
+
+      expect(data.refund).toEqual({
+        jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
+        serviceFee: { refundedCents: 600, processingCents: 0, notAutoRefundedCents: 0 },
+      });
+      expect(JSON.stringify(data.refund)).not.toContain(status);
+    },
+  );
+
   it("gateway_refund_shortfalls 有记录（封顶部分退款）：已退部分 Refunded、差额按终态下发，不算处理中（#1875，#2335）", async () => {
     const { requesterJobDetail, cookie, jobId, priceEntryId } =
       await cancelledWithRefundEntryIds();

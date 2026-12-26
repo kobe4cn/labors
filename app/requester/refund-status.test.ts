@@ -207,6 +207,30 @@ describe("refundLineDisplay（#1875）", () => {
       });
     });
 
+    it.each(["failed", "canceled"] as const)(
+      "gatewayStatus 是 %s：显示与现在完全一致（不在 #2946 改），全部 Refunded",
+      (gatewayStatus) => {
+        expect(refundLineDisplay(12000, refund({ gatewayStatus }))).toEqual(
+          refundLineDisplay(12000, refund()),
+        );
+        expect(refundLineDisplay(12000, refund({ gatewayStatus }))).toEqual({
+          refundedCents: 12000,
+          processingCents: 0,
+          notAutoRefundedCents: 0,
+        });
+      },
+    );
+
+    it.each(["succeeded", "failed", "canceled"] as const)(
+      "%s + shortfall：差额终态显示不变（#2335）",
+      (gatewayStatus) => {
+        const s = shortfall({ entryAmount: 12000, refundedAmount: 9000, shortfall: 3000 });
+        expect(
+          refundLineDisplay(12000, refund({ amount: 9000, gatewayStatus }), s),
+        ).toEqual(refundLineDisplay(12000, refund({ amount: 9000 }), s));
+      },
+    );
+
     it("pending + shortfall：终态优先（#2335），已退部分按 shortfall.refundedAmount、差额进终态，不因 pending 变成处理中", () => {
       expect(
         refundLineDisplay(
