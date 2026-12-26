@@ -8284,6 +8284,35 @@ describe("grabBlockersFor：事先评估不能 Grab 的原因（#746）", () => 
     );
   }
 
+  // #3062：造「判过 No-show 的 Job 重新放出」（造数照 #2659 describe 的
+  // 夹具）：发布 plumbing → Grab → 拨到 No-show 截止后跑 noShowRule
+  // 判定 → 条件更新把 Job 拨回 open；No-show 行原样保留（withdrawn +
+  // noShowAt）。
+  async function noShowJudgedReopenedJob() {
+    const { marketplace, repo, clock } = await setup();
+    await grantPlumberCredential(repo);
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+    const assignment = await marketplace.grab("w1", job.id);
+    clock.set(new Date("2026-12-09T09:00:00.000Z"));
+    await noShowRule({ repo, notifier: new FakeNotifier() })(clock.now());
+    const judged = await marketplace.getAssignment(assignment.id);
+    expect(judged?.status).toBe("withdrawn");
+    expect(judged?.noShowAt).toBeDefined();
+    const moved = await repo.transitionAssignmentAndJobWithEntries(
+      judged!,
+      preconditionOf("withdrawn", judged!),
+      "open",
+      [],
+    );
+    if (moved === undefined) {
+      throw new Error("把 Job 拨回 open 的条件更新意外失败");
+    }
+    return { marketplace, repo, job, assignment };
+  }
+
   it("缺 Credential：codes 含 credentialMissing，missing 带缺的类型 id（顺序与 Job 一致）", async () => {
     const { marketplace, repo } = await setup();
     const job = await marketplace.publishJob({
@@ -8376,6 +8405,35 @@ describe("grabBlockersFor：事先评估不能 Grab 的原因（#746）", () => 
     await expect(marketplace.grabBlockersFor("w2", second.id)).resolves.toEqual(
       { codes: [] },
     );
+  });
+
+  it("本 Job 判过 No-show 的原 Worker 打开重新放出的单（#3062）：codes 是 [noShowOnThisJob]", async () => {
+    const { marketplace, repo, job, assignment } =
+      await noShowJudgedReopenedJob();
+
+    const blockers = await marketplace.grabBlockersFor("w1", job.id);
+
+    expect(blockers.codes).toEqual(["noShowOnThisJob"]);
+    expect(blockers.missing).toBeUndefined();
+    // 只读评估：Job 仍 open，只有原来的 No-show 行、一字不改（没有新
+    // 写入）。
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    expect(
+      (await repo.listAssignments()).filter((a) => a.jobId === job.id),
+    ).toHaveLength(1);
+    expect(await marketplace.getAssignment(assignment.id)).toMatchObject({
+      status: "withdrawn",
+    });
+  });
+
+  it("别的 Worker 打开同一张重新放出的单：不命中 noShowOnThisJob，codes 是空数组（#3062）", async () => {
+    const { marketplace, repo, job } = await noShowJudgedReopenedJob();
+    // plumbing 要求 plumber：给 w2 造一张有效的，排除 credentialMissing。
+    await grantPlumberCredential(repo, "w2");
+
+    await expect(marketplace.grabBlockersFor("w2", job.id)).resolves.toEqual({
+      codes: [],
+    });
   });
 
   it("多个原因同时成立：codes 全部列出（先后顺序即优先级表），missing 只跟 credentialMissing", async () => {
