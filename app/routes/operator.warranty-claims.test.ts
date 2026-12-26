@@ -395,13 +395,12 @@ describe.each(GATE_TARGETS)("$name loader：权限门禁", (target) => {
   });
 
   // 全部视图（#2950）的 URL 带查询串，门禁对页面与 .data 两种请求都要挡。
-  it("Worker 登录用 ?view=all 的页面与 .data 请求：同样 403", async () => {
+  it.each([
+    ["Worker", "worker-1", "+64210000002", "worker"],
+    ["Requester", "requester-1", "+64210000001", "requester"],
+  ] as const)("%s 登录用 ?view=all 的页面与 .data 请求：同样 403", async (_who, id, phone, role) => {
     const routes = await loadRoutes();
-    const cookie = await createUserAndLogin(
-      "worker-1",
-      "+64210000002",
-      "worker",
-    );
+    const cookie = await createUserAndLogin(id, phone, role);
 
     for (const url of [`${PAGE_URL}?view=all`, `${DATA_URL}?view=all`]) {
       const caught = await catchThrown(() =>

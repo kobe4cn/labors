@@ -141,7 +141,12 @@ export default function OperatorWarrantyClaimsPage() {
       header: t(lang, "operator.warranty.column.status"),
       // Claim 状态用中性文字标签，不用 StatusBadge（它只收 Job / Assignment
       // 的状态，见 app/ui/text-label.tsx）。
-      render: (row) => <TextLabel label={row.statusLabel} />,
+      // break-keep：窄屏下中文状态不逐字断行（「已关闭」竖排），英文仍按空格换行。
+      render: (row) => (
+        <span className="break-keep">
+          <TextLabel label={row.statusLabel} />
+        </span>
+      ),
     },
     {
       key: "raisedAt",
