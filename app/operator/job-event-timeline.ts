@@ -306,8 +306,11 @@ function disputeEvents(
  * 一条返修申请的事件行（#3024，GLOSSARY「返修」）：按申请上的留痕逐行
  * 生成——提出（raisedAt，发单方；Organization 名下的 Job 是 orgId，
  * 路由按 Organization 名显示）、响应（respondedAt，接受或拒绝，Worker）、
- * 提交返修（repairSubmittedAt，Worker）、关闭（closedAt，发单方确认
- * 关闭；超时规则写的同一时刻相关人是系统）。refused 的结束时刻就是
+ * 提交返修（repairSubmittedAt，Worker）、关闭（closedAt）。只有 closed
+ * 状态的 closedAt 是发单方确认的时刻（confirm / confirmAssignedRepair
+ * 写确认时刻），相关人是发单方；其余带 closedAt 的状态（timedOut，以及
+ * 超时后赔付的 guaranteed、另派返修的 reassigned / recoveryEscalated）
+ * 保留的是超时规则写的时刻，相关人是系统。refused 的结束时刻就是
  * respondedAt（不重复记 closedAt），所以被拒的申请没有关闭行。
  */
 function warrantyEvents(claim: WarrantyClaim): OperatorActorEvent[] {
@@ -331,7 +334,7 @@ function warrantyEvents(claim: WarrantyClaim): OperatorActorEvent[] {
       actorEvent(
         claim.closedAt,
         "warrantyClosed",
-        claim.status === "timedOut" ? undefined : claim.requesterId,
+        claim.status === "closed" ? claim.requesterId : undefined,
       ),
     );
   }

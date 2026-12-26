@@ -702,6 +702,18 @@ describe("jobEventTimeline 的 Dispute 与返修事件（#3024）", () => {
     expect(closed).not.toHaveProperty("actorId");
   });
 
+  it("超时后赔付（guaranteed）保留超时时刻的 closedAt：关闭行恰好一条，是系统行、没有 actorId", () => {
+    const events = warrantyTimeline([
+      claim({ id: "w-1", status: "guaranteed", closedAt: T_CLOSE }),
+    ]);
+
+    const closed = events.filter((e) => e.kind === "warrantyClosed");
+    expect(closed).toEqual([
+      { at: T_CLOSE, kind: "warrantyClosed", system: true },
+    ]);
+    expect(closed[0]).not.toHaveProperty("actorId");
+  });
+
   it("资金类裁决：财务确认与裁决生效同刻时确认排前；裁决生效的相关人是裁决提交人", () => {
     const events = disputeTimeline(
       dispute({

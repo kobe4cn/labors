@@ -64,7 +64,8 @@ const zhCN: Record<keyof typeof enOperatorJobDetail, string> = {
   "operator.jobDetail.events.event.warrantyResponded": "响应返修申请",
   "operator.jobDetail.events.event.warrantyRepairSubmitted": "提交返修",
   "operator.jobDetail.events.event.warrantyClosed": "关闭返修申请",
-  // 没有操作人的系统行（打回到期自动转 disputed、返修申请超时关闭）的相关人。
+  // 没有操作人的系统行（打回到期自动转 disputed；返修申请超时关闭，含之后
+  // 赔付、另派返修的申请，关闭行仍取超时时刻）的相关人。
   "operator.jobDetail.events.person.system": "系统",
   "operator.jobDetail.events.event.reopened": "重新放出",
   "operator.jobDetail.events.autoGrab": "自动抢单",

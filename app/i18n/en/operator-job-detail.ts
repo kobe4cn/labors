@@ -65,7 +65,8 @@ export default {
   "operator.jobDetail.events.event.warrantyRepairSubmitted": "Repair submitted",
   "operator.jobDetail.events.event.warrantyClosed": "Warranty claim closed",
   // Person for system rows without an actor (rework-expiry auto-disputes,
-  // warranty claims closed by the timeout rule).
+  // warranty claims closed by the timeout rule — including claims later
+  // guaranteed or reassigned, whose close time is still the timeout).
   "operator.jobDetail.events.person.system": "System",
   "operator.jobDetail.events.event.reopened": "Reopened for grabbing",
   "operator.jobDetail.events.autoGrab": "Auto grab",
