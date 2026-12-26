@@ -32,6 +32,7 @@ import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
 import { ACCEPTANCE_WINDOW_MS } from "../core/acceptance";
 import { serviceFeeFor, effectiveServiceFeeRateOf } from "../core/category";
+import { paymentFeeFor } from "../core/payment-fee";
 import { effectiveFeeRates } from "../core/fee-rates";
 import { MAX_CARGO_SIZE_LENGTH } from "../core/delivery-job";
 import { EQUIPMENT_IDS } from "../core/equipment";
@@ -105,7 +106,9 @@ export async function loader({ request }: Route.LoaderArgs) {
   // 合计卡的 Service Fee 按发单时刻生效的费率算（#2940，ADR 0033）：
   // Category 跟随全局时用当时生效的全局费率，单独设置时用自己的费率，
   // 与发布时快照（serviceFeeRate）同一口径——之后改配置不影响已发布的
-  // Job。实时查库（ADR 0007），不缓存（多实例约定）。
+  // Job。支付手续费（#2993，ADR 0033）始终跟随全局（Category 不能单独
+  // 设置），同样按当时生效值下发。实时查库（ADR 0007），不缓存（多实例
+  // 约定）。
   const now = new Date();
   const rates = effectiveFeeRates(
     await getServerRepository().listFeeRateSchedules(),
@@ -120,6 +123,7 @@ export async function loader({ request }: Route.LoaderArgs) {
       id: category.id,
       name: categoryDisplayName(lang, category),
       serviceFeeRate: effectiveServiceFeeRateOf(category, rates),
+      paymentFeeRate: { ...rates.paymentFee },
       // Price Guide（#395）：区间提示与确认步骤的偏低判定都在客户端做，
       // loader 把区间一并下发；没配置的（预置 15 个全为 NULL）不下发。
       priceGuide: category.priceGuide
@@ -913,6 +917,13 @@ export default function RequesterNewJobPage() {
     priceCents !== null && selected !== undefined
       ? serviceFeeFor(priceCents, selected.serviceFeeRate)
       : 0;
+  // 支付手续费（#2993，ADR 0033 §6）：基数 = 价格 + Service Fee，费率始终
+  // 跟随全局。与服务端 publishJob 用同一个 paymentFeeFor（内部就是
+  // serviceFeeFor），前端实时算的取整和服务端落库一致；价格无效时同上不算。
+  const paymentFeeCents =
+    priceCents !== null && selected !== undefined
+      ? paymentFeeFor(priceCents + serviceFeeCents, selected.paymentFeeRate)
+      : 0;
   // 显示优先级（#2424 起统一走一套）：客户端错误码优先；服务端的价格
   // 错误经 errorText——价格框 onChange 已 markChanged，改过价格后旧错误
   // 不再挂着（原先另有一份「与 400 回填值比较」的写法，两套叠加会互相
@@ -933,6 +944,7 @@ export default function RequesterNewJobPage() {
   const priceLabels = {
     jobPrice: t(lang, "common.term.jobPrice"),
     serviceFee: t(lang, "common.term.serviceFee"),
+    paymentFee: t(lang, "common.term.paymentFee"),
     total: t(lang, "common.price.total"),
   };
 
@@ -1589,6 +1601,7 @@ export default function RequesterNewJobPage() {
               audience="requester"
               jobPriceCents={jobPriceCents}
               serviceFeeCents={serviceFeeCents}
+              paymentFeeCents={paymentFeeCents}
               labels={priceLabels}
               lang={lang}
             />
@@ -1757,12 +1770,18 @@ function ReviewStep({
   categories: {
     id: string;
     serviceFeeRate: ServiceFeeRate;
+    paymentFeeRate: ServiceFeeRate;
     priceGuide?: PriceGuideRange;
   }[];
   /** 发布名义回显用（#1434）：与 loader 下发的同一份（只含 id 和 name）。 */
   organizations: { id: string; name: string }[];
   submitting: boolean;
-  priceLabels: { jobPrice: string; serviceFee: string; total: string };
+  priceLabels: {
+    jobPrice: string;
+    serviceFee: string;
+    paymentFee: string;
+    total: string;
+  };
 }) {
   // review 只在表单解析成功后由 action 返回，这里仍走同一 parsePrice /
   // serviceFeeFor 防御：金额解析不出时汇总按 NZ$0.00、不算偏低（与表单
@@ -1775,6 +1794,12 @@ function ReviewStep({
   const serviceFeeCents =
     priceCents !== null && selected !== undefined
       ? serviceFeeFor(priceCents, selected.serviceFeeRate)
+      : 0;
+  // 支付手续费（#2993）：与表单右栏同一套——基数 = 价格 + Service Fee，
+  // paymentFeeFor 与服务端 publishJob 一致。
+  const paymentFeeCents =
+    priceCents !== null && selected !== undefined
+      ? paymentFeeFor(priceCents + serviceFeeCents, selected.paymentFeeRate)
       : 0;
   const guideHint =
     priceCents !== null
@@ -1864,6 +1889,7 @@ function ReviewStep({
             audience="requester"
             jobPriceCents={priceCents ?? 0}
             serviceFeeCents={serviceFeeCents}
+            paymentFeeCents={paymentFeeCents}
             labels={priceLabels}
             lang={lang}
           />

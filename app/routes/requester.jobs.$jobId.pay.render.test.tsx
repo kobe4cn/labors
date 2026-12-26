@@ -15,12 +15,14 @@ import { formatNzd } from "../i18n/money";
 import type { TopUp } from "../core/ports/job";
 
 // 与 requester.jobs.$jobId.pay.tsx loader 下发的结构一致：金额取付款记录
-// 的快照（$120 + $6.30）；付款要素齐（公钥 + client secret + returnUrl，
-// returnUrl 末尾带 ?paid=1，#1874）时渲染 Payment Element。
+// 的快照（$120 + $6.30 + 支付手续费 $3.71——基数 12630 分按全局 270/30 算，
+// #2993）；付款要素齐（公钥 + client secret + returnUrl，returnUrl 末尾带
+// ?paid=1，#1874）时渲染 Payment Element。
 const PAY_LOADER_DATA = {
   lang: "en" as Lang,
   jobPriceCents: 12_000,
   serviceFeeCents: 630,
+  paymentFeeCents: 371,
   paymentsAvailable: true,
   testPaymentMode: true,
   publishableKey: "pk_test_1874",
@@ -113,15 +115,18 @@ describe("/requester/jobs/:jobId/pay 渲染：测试支付提示（#1874）", ()
   });
 });
 
-// #2123：?topUp= 补付分支的渲染——差额与 Service Fee 差额分两行
-//（ADR 0004 分开列），不出现首次付款的三行金额（含合计）；标题换成
-// 补付的，付款控件照常下发。
+// #2123：?topUp= 补付分支的渲染——差额与 Service Fee 差额、支付手续费
+// 分行（ADR 0004 分开列；支付手续费随 #2993 加一行，> 0 才显示），不出现
+// 首次付款的金额（Job price / Service Fee / Total）；标题换成补付的，
+// 付款控件照常下发。夹具金额照真实费率（全局 270/30）：基数 3150 分 →
+// round(3150 × 270‰) = 85 + 30 = 115。
 const TOPUP_LOADER_DATA = {
   kind: "topUp" as const,
   lang: "en" as Lang,
   topUpKind: "price_change" as TopUp["kind"],
   topUpAmountCents: 3_000,
   topUpFeeCents: 150,
+  topUpPaymentFeeCents: 115,
   topUpStale: false,
   paymentsAvailable: true,
   testPaymentMode: true,
@@ -197,7 +202,7 @@ function totalRows(html: string): string[] {
 }
 
 describe("/requester/jobs/:jobId/pay 渲染：?topUp= 补付分支（#2123）", () => {
-  it("英文：差额与 Service Fee 差额各一行、各归各的金额，不出现首次付款的三行", () => {
+  it("英文（Price Change）：差额、Service Fee 差额、支付手续费各一行，Total due 是三项合计（#2993）", () => {
     const html = renderTopUpPage();
 
     const amount = amountRow(html, "Top-up amount");
@@ -206,18 +211,26 @@ describe("/requester/jobs/:jobId/pay 渲染：?topUp= 补付分支（#2123）", 
     const fee = amountRow(html, "Service Fee for the top-up");
     expect(fee).toBeDefined();
     expect(fee).toContain(formatNzd(150, "en"));
-    // 金额行只有这两行：没有首次付款的 Job price / Service Fee / Total
-    //（负向断言锚在「行集合非空、且就是上面两行」上）。
-    expect(amountRows(html)).toHaveLength(2);
+    // 支付手续费一行（#2993，文案用 common.term.paymentFee，不新增键）。
+    const paymentFee = amountRow(html, "Payment Fee");
+    expect(paymentFee).toBeDefined();
+    expect(paymentFee).toContain(formatNzd(115, "en"));
+    expect(html.indexOf(formatNzd(150, "en"))).toBeLessThan(
+      html.indexOf(formatNzd(115, "en")),
+    );
+    // 金额行只有这三行：没有首次付款的 Job price / Service Fee / Total
+    //（负向断言锚在「行集合非空、且就是上面三行」上）。
+    expect(amountRows(html)).toHaveLength(3);
     expect(amountRows(html).some((row) => /Job price|Total due/.test(row))).toBe(
       false,
     );
-    // 合计行（#2812）：加粗、上方分隔线，金额 = 差额 + Service Fee 差额，
-    // 与这笔补付 PaymentIntent 的金额（topUp.amount + topUp.fee）同源。
+    // 合计行（#2812）：加粗、上方分隔线，金额 = 差额 + Service Fee 差额 +
+    // 支付手续费（#2993），与这笔补付 PaymentIntent 的金额（三项合计，
+    // #2964）同源。
     const total = totalRows(html);
     expect(total).toHaveLength(1);
     expect(total[0]).toContain("Total due");
-    expect(total[0]).toContain(formatNzd(3_000 + 150, "en"));
+    expect(total[0]).toContain(formatNzd(3_000 + 150 + 115, "en"));
     // 标题是补付的（h1 存在且唯一，#1101）。
     const headings = html.match(/<h1\b[^>]*>([\s\S]*?)<\/h1>/g) ?? [];
     expect(headings).toHaveLength(1);
@@ -226,7 +239,22 @@ describe("/requester/jobs/:jobId/pay 渲染：?topUp= 补付分支（#2123）", 
     expect(html).toContain("Pay now");
   });
 
-  it("中文：两行是「补付金额」与「补付的平台服务费」，标题是「补付差额」", () => {
+  it("英文（Variation）：同样三行金额，Total due 是三项合计（#2993）", () => {
+    const html = renderTopUpPage("en", {
+      topUpKind: "variation" as TopUp["kind"],
+    });
+
+    expect(amountRow(html, "Top-up amount")).toBeDefined();
+    expect(amountRow(html, "Service Fee for the top-up")).toBeDefined();
+    expect(amountRow(html, "Payment Fee")).toBeDefined();
+    expect(amountRows(html)).toHaveLength(3);
+    const total = totalRows(html);
+    expect(total).toHaveLength(1);
+    expect(total[0]).toContain("Total due");
+    expect(total[0]).toContain(formatNzd(3_000 + 150 + 115, "en"));
+  });
+
+  it("中文：三行是「补付金额」「补付的平台服务费」「支付手续费」，标题是「补付差额」", () => {
     const html = renderTopUpPage("zh-CN");
 
     const amount = amountRow(html, "补付金额");
@@ -235,30 +263,62 @@ describe("/requester/jobs/:jobId/pay 渲染：?topUp= 补付分支（#2123）", 
     const fee = amountRow(html, "补付的平台服务费");
     expect(fee).toBeDefined();
     expect(fee).toContain(formatNzd(150, "zh-CN"));
-    expect(amountRows(html)).toHaveLength(2);
+    const paymentFee = amountRow(html, "支付手续费");
+    expect(paymentFee).toBeDefined();
+    expect(paymentFee).toContain(formatNzd(115, "zh-CN"));
+    expect(amountRows(html)).toHaveLength(3);
     // 合计行（#2812）：标签用 common.price.total 的「合计应付」。
     const total = totalRows(html);
     expect(total).toHaveLength(1);
     expect(total[0]).toContain("合计应付");
-    expect(total[0]).toContain(formatNzd(3_000 + 150, "zh-CN"));
+    expect(total[0]).toContain(formatNzd(3_000 + 150 + 115, "zh-CN"));
     const headings = html.match(/<h1\b[^>]*>([\s\S]*?)<\/h1>/g) ?? [];
     expect(headings).toHaveLength(1);
     expect(headings[0]).toContain("补付差额");
     // 英文文案不出现（字典按语言取，不串）。
     expect(html).not.toContain("Top-up amount");
   });
+
+  it("支付手续费为 0（旧快照、平台承担）：没有 Payment Fee 行，Total due 仍是两项之和（#2993）", () => {
+    const html = renderTopUpPage("en", { topUpPaymentFeeCents: 0 });
+
+    expect(amountRows(html)).toHaveLength(2);
+    // 锚：两行金额存在且唯一，再做否定断言（#1101）。
+    expect(amountRow(html, "Top-up amount")).toBeDefined();
+    expect(amountRow(html, "Service Fee for the top-up")).toBeDefined();
+    expect(html).not.toContain("Payment Fee");
+    const total = totalRows(html);
+    expect(total).toHaveLength(1);
+    expect(total[0]).toContain(formatNzd(3_000 + 150, "en"));
+  });
 });
 
 // #2812 回归：补付分支加合计行时，首次付款分支的 PriceBreakdown 不变——
-// 整页仍只有合计的那一个加粗行。
+// 整页仍只有合计的那一个加粗行；#2993 起首次付款分支按付款记录的快照多
+// 显示一行支付手续费（初始分支四行）。
 describe("/requester/jobs/:jobId/pay 渲染：首次付款分支合计行不变（#2812）", () => {
-  it("首次付款分支：只有 PriceBreakdown 的一个合计行，金额是 Job price + Service Fee", () => {
+  it("初始分支四行：Job price、Service Fee、Payment Fee 各一行，合计是三项之和", () => {
     const html = renderPayPage(true, true);
 
+    const price = amountRow(html, "Job price");
+    expect(price).toBeDefined();
+    expect(price).toContain(formatNzd(12_000, "en"));
+    const fee = amountRow(html, "Service Fee");
+    expect(fee).toBeDefined();
+    expect(fee).toContain(formatNzd(630, "en"));
+    // 支付手续费行在 Service Fee 行之后（#2993）。
+    const paymentFee = amountRow(html, "Payment Fee");
+    expect(paymentFee).toBeDefined();
+    expect(paymentFee).toContain(formatNzd(371, "en"));
+    expect(html.indexOf(formatNzd(630, "en"))).toBeLessThan(
+      html.indexOf(formatNzd(371, "en")),
+    );
+    expect(amountRows(html)).toHaveLength(3);
+    // 合计 = 价格 + Service Fee + 支付手续费（#2993）。
     const total = totalRows(html);
     expect(total).toHaveLength(1);
     expect(total[0]).toContain("Total due");
-    expect(total[0]).toContain(formatNzd(12_000 + 630, "en"));
+    expect(total[0]).toContain(formatNzd(12_000 + 630 + 371, "en"));
   });
 });
 
@@ -294,8 +354,8 @@ describe("/requester/jobs/:jobId/pay 渲染：补付已不能付（#2125）", ()
     expect(shown[0]).toContain(
       "Cancel this top-up, then change the price again.",
     );
-    // 金额照常展示两行。
-    expect(amountRows(html)).toHaveLength(2);
+    // 金额照常展示三行（差额、Service Fee 差额、支付手续费，#2993）。
+    expect(amountRows(html)).toHaveLength(3);
     // 付款控件、「暂时无法付款」、测试支付提示都不出现（锚：上面的提示与
     // 金额行存在）。
     expect(html).not.toContain("Pay now");

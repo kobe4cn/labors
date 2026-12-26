@@ -1291,11 +1291,13 @@ test.describe.serial("主链路", () => {
     await expect(options.nth(1)).toHaveText("Delivery / pickup");
 
     // 选 Plumbing、价格 150：合计卡按生效的全局费率 5% + $0 实时算
-    //（15000 × 5% = 750）。
+    //（15000 × 5% = 750）；支付手续费按全局 2.7% + $0.30、基数价格 +
+    // Service Fee（15750 × 2.7% = 425 + 30 = 455），合计 16205（#2993）。
     await category.selectOption("plumbing");
     await page.getByLabel("Job price").fill("150");
     await expect(page.getByText("NZ$7.50")).toBeVisible();
-    await expect(page.getByText("NZ$157.50")).toBeVisible();
+    await expect(page.getByText("NZ$4.55")).toBeVisible();
+    await expect(page.getByText("NZ$162.05")).toBeVisible();
 
     // 切回 placeholder：没选 Category 时 fee 回落 0。
     await category.selectOption("");

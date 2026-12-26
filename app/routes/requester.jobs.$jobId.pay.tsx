@@ -56,8 +56,9 @@ interface PaymentElements {
 }
 
 /** 付款页 loader 数据（#2123 起两分支）：initial 首次付款（Job 价格 /
- * Service Fee / 合计三行，returnUrl 带 ?paid=1 让详情页进入自动等待）；
- * topUp 补付（差额与 Service Fee 差额两行，returnUrl 直接回详情页）。 */
+ * Service Fee / 支付手续费 / 合计四行，#2993；returnUrl 带 ?paid=1 让详情页
+ * 进入自动等待）；topUp 补付（差额、Service Fee 差额、支付手续费三行，
+ * #2993；returnUrl 直接回详情页）。支付手续费都取落库快照，本页不重算。 */
 type PayLoaderData = PaymentElements &
   (
     | {
@@ -65,12 +66,16 @@ type PayLoaderData = PaymentElements &
         lang: Lang;
         jobPriceCents: Cents;
         serviceFeeCents: Cents;
+        /** 支付手续费（ADR 0033 §6，#2993）：付款记录的快照。 */
+        paymentFeeCents: Cents;
       }
     | {
         kind: "topUp";
         lang: Lang;
         topUpAmountCents: Cents;
         topUpFeeCents: Cents;
+        /** 这笔补付的支付手续费（ADR 0033 §6，#2993）的快照。 */
+        topUpPaymentFeeCents: Cents;
         /** 补付类型（#2280）：stale 提示按类型区分——Price Change 提示
          * 放弃后重新加价，Variation 提示 2 小时未付按拒绝处理。 */
         topUpKind: TopUp["kind"];
@@ -238,6 +243,7 @@ async function loaderTopUp(
     topUpKind: topUp.kind,
     topUpAmountCents: topUp.amount,
     topUpFeeCents: topUp.fee,
+    topUpPaymentFeeCents: topUp.paymentFee,
   };
   // 补付期间降过价（#2136 代理验收补充）：差额按「加价时的旧价 →
   // newPrice」算，现价 + 差额已不等于 newPrice，付完会被 confirmTopUp
@@ -305,6 +311,7 @@ export async function loader({ request, params }: Route.LoaderArgs): Promise<Pay
     lang,
     jobPriceCents: payment.price,
     serviceFeeCents: payment.fee,
+    paymentFeeCents: payment.paymentFee,
     ...(
       await paymentElements(
         request,
@@ -335,11 +342,12 @@ export default function RequesterJobPayPage() {
     clientSecret,
     returnUrl,
   } = data;
-  // Job 价格 / Service Fee 用术语键、合计用价格键（同详情页的 priceLabels
-  // 与 dev.ui 的用法），不为本页另写一套标签。
+  // Job 价格 / Service Fee / 支付手续费用术语键、合计用价格键（同详情页的
+  // priceLabels 与 dev.ui 的用法），不为本页另写一套标签。
   const priceLabels = {
     jobPrice: t(lang, "common.term.jobPrice"),
     serviceFee: t(lang, "common.term.serviceFee"),
+    paymentFee: t(lang, "common.term.paymentFee"),
     total: t(lang, "common.price.total"),
   };
 
@@ -418,12 +426,13 @@ export default function RequesterJobPayPage() {
         />
         <Card>
           {data.kind === "topUp" ? (
-            // 补付分支（#2123，ADR 0004）：差额与 Service Fee 差额分两行，
-            // 不与首次付款的三行混排；行样式与 PriceBreakdown 的 Row、详情
-            // 页的金额行一致（Money 展示，不重算费率）。合计行（#2812）
-            // 样式照 PriceBreakdown 的合计行，金额是两个分项之和；#2964 起
-            // 补付 PaymentIntent 另收支付手续费，这里的合计暂不含它，分项
-            // 与合计改成三项由 #2881 接上。
+            // 补付分支（#2123，ADR 0004）：差额、Service Fee 差额与支付
+            // 手续费分行，不与首次付款的金额混排；行样式与 PriceBreakdown
+            // 的 Row、详情页的金额行一致（Money 展示，不重算费率）。支付
+            // 手续费为 0（费率功能上线前的旧补付、平台承担）不显示这一行。
+            // 合计行（#2812）样式照 PriceBreakdown 的合计行，金额是三项
+            // 之和（#2993）——与这笔补付 PaymentIntent 收的金额同口径
+            //（topUpIntentUsable 用的也是 paymentTotal，#2964）。
             <div className="text-sm">
               <div className="flex items-baseline justify-between gap-4 py-1.5">
                 <span className="text-muted-foreground">
@@ -437,10 +446,22 @@ export default function RequesterJobPayPage() {
                 </span>
                 <Money cents={data.topUpFeeCents} lang={lang} />
               </div>
+              {data.topUpPaymentFeeCents > 0 && (
+                <div className="flex items-baseline justify-between gap-4 py-1.5">
+                  <span className="text-muted-foreground">
+                    {t(lang, "common.term.paymentFee")}
+                  </span>
+                  <Money cents={data.topUpPaymentFeeCents} lang={lang} />
+                </div>
+              )}
               <div className="mt-1.5 flex items-baseline justify-between gap-4 border-t-2 border-foreground pt-1.5 font-semibold">
                 <span>{t(lang, "common.price.total")}</span>
                 <Money
-                  cents={data.topUpAmountCents + data.topUpFeeCents}
+                  cents={paymentTotal({
+                    price: data.topUpAmountCents,
+                    fee: data.topUpFeeCents,
+                    paymentFee: data.topUpPaymentFeeCents,
+                  })}
                   lang={lang}
                 />
               </div>
@@ -450,6 +471,7 @@ export default function RequesterJobPayPage() {
               audience="requester"
               jobPriceCents={data.jobPriceCents}
               serviceFeeCents={data.serviceFeeCents}
+              paymentFeeCents={data.paymentFeeCents}
               labels={priceLabels}
               lang={lang}
             />
