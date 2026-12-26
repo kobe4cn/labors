@@ -17,6 +17,10 @@ import {
   SMS_REQUIRED_ENV_VARS,
 } from "../sms/sms-sender.server";
 import { PRODUCTION_BANK_ACCOUNT_KEYS } from "../test/bank-account-keys";
+// 支付手续费保持 0（#2959 前的口径）：这里的收款金额/账本断言是组装
+// 层的，两相加口径写的；三项合计本身由 marketplace.test.ts 的 #2959
+// 用例专测。
+import { useZeroPaymentFee } from "../test/fee-rate-fixtures";
 import type { InMemoryDisputeStore } from "./dispute";
 import { FakeNotifier, InMemoryRepository } from "./fakes";
 import type { InMemoryIdentityVerificationStore } from "./identity-verification";
@@ -304,8 +308,9 @@ vi.mock("./fakes/instant-payment", async (importOriginal) => {
   };
 });
 
-beforeEach(() => {
+beforeEach(async () => {
   state.repo = new InMemoryRepository();
+  await useZeroPaymentFee(state.repo);
   state.production = false;
   state.poolCalls = 0;
   state.repoCalls = 0;

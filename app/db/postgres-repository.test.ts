@@ -9741,10 +9741,11 @@ describePg("PostgreSQL：命令层的非法 id 不冒成 PG 原始错误（#250 
     const job = await b.publishJob({ ...orgPublishInput(), onBehalfOf: org.id });
     expect(job.requesterId).toBe(org.id);
     expect(job.publishedBy).toBe("requester-2");
-    // 价格 10_000 + general-repair 的 Service Fee（预置跟随全局 #2884，5% + $0 = 500）：
-    // 发布只创建挂在 Job 上的收款意图。
+    // 价格 10_000 + general-repair 的 Service Fee（预置跟随全局 #2884，5% + $0 = 500）
+    // + 支付手续费（#2959，全局 270/30：10500 × 270‰ + 30 = 314）：发布只
+    // 创建挂在 Job 上的收款意图，金额是三项合计。
     expect(payments.paymentIntents).toMatchObject([
-      { jobId: job.id, amount: 10_500 },
+      { jobId: job.id, amount: 10_814 },
     ]);
     await expect(repo.getJob(job.id)).resolves.toMatchObject({
       requesterId: org.id,

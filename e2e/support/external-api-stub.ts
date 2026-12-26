@@ -66,6 +66,29 @@ export interface StubRefundRequest {
 }
 
 /**
+ * 桩到目前为止收到的 Stripe 建意图请求（POST /v1/payment_intents）的
+ * 金额（请求体的 amount，单位分），按到达顺序。记录跨用例累积：调用方
+ * 先取一次基线，发布后按增量断言（整场 e2e 串行，增量就是本单的）。
+ */
+export async function stubPaymentIntentAmounts(): Promise<number[]> {
+  const payload = await readControlRoute("/__stub/request-bodies");
+  if (!Array.isArray(payload) || !payload.every(isRequestRecord)) {
+    throw new Error(
+      "外部服务桩的请求记录不是 { method, pathname, body } 数组",
+    );
+  }
+  return payload
+    .filter(
+      (item) =>
+        item.method === "POST" && item.pathname === "/v1/payment_intents",
+    )
+    .map((item) => {
+      const form = new URLSearchParams(item.body);
+      return Number(form.get("amount"));
+    });
+}
+
+/**
  * 桩到目前为止收到的 Stripe 退款请求（POST /v1/refunds），按到达顺序。
  * 推进规则扫的是整个 e2e 库，别的用例取消、过期过的单的退款也在里面：
  * 调用方先按本单的 PaymentIntent 过滤，再断言数量和字段。

@@ -21,6 +21,9 @@ import type { PublishJobInput } from "./marketplace";
 import { createMarketplace } from "./marketplace";
 import { refundDispatchRule } from "./refund-dispatch";
 import { RefundAlreadyCompletedError } from "./ports";
+// 支付手续费保持 0（#2959 前的口径）：退款可退余额/封顶的金额断言都是
+// 两相加口径写的；三项合计本身由 marketplace.test.ts 的 #2959 用例专测。
+import { useZeroPaymentFee } from "../test/fee-rate-fixtures";
 
 // 用例里的 vi.spyOn（console.error、网关的 refund、Repository 的落记录）
 // 用完就还原：不还原的话 console.error 的替身会漏到后面的用例，后面
@@ -35,6 +38,7 @@ const START = new Date("2026-12-09T08:00:00.000Z");
 async function setup(options: { limit?: number } = {}) {
   const clock = new FakeClock(NOW);
   const repo = new InMemoryRepository();
+  await useZeroPaymentFee(repo);
   const payments = new FakePaymentGateway();
   // 退款派发规则的 jobRefunded 站内通知（#2886）落在这里；与
   // createMarketplace 的通知渠道是两个实例，断言各看各的
