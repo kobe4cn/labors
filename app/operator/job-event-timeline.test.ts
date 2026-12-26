@@ -790,6 +790,30 @@ describe("jobEventTimeline 的 Dispute 与返修事件（#3024）", () => {
     expect(events.filter((e) => e.kind === "disputeResolved")).toEqual([]);
   });
 
+  it("Rework 后发单方交终裁：交终裁行排在返工指令之后，相关人是 escalatedBy", () => {
+    const events = disputeTimeline(
+      dispute({
+        raisedBy: "worker-1",
+        reworkOrderedBy: "op-2",
+        reworkOrderedAt: T_REWORK,
+        escalatedBy: "requester-1",
+        escalatedAt: T_SUBMIT,
+      }),
+    );
+
+    const kinds = events.map((e) => e.kind).filter((k) => k !== "grab");
+    expect(kinds).toEqual([
+      "disputeRaised",
+      "reworkOrdered",
+      "disputeEscalated",
+    ]);
+    expect(events.find((e) => e.kind === "disputeEscalated")).toEqual({
+      at: T_SUBMIT,
+      kind: "disputeEscalated",
+      actorId: "requester-1",
+    });
+  });
+
   it("打回到期自动转 disputed（没有发起人留痕）：Dispute 提交行是系统行", () => {
     const events = disputeTimeline(dispute({}));
 
