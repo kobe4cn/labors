@@ -79,21 +79,18 @@ function summarize(events: OperatorJobEvent[]) {
 
 describe("jobEventTimeline", () => {
   it("放弃后重新放出再 Grab：事件按时间正序，两位 Worker 都在；重新放出是 Job 级事件、没有 workerId", () => {
-    const events = timeline(
-      { reopenedAt: T_REOPEN },
-      [
-        assignment({
-          id: "a-1",
-          status: "withdrawn",
-          abandonedAt: T_ABANDON,
-        }),
-        assignment({
-          id: "a-2",
-          workerId: "worker-2",
-          grabbedAt: T_GRAB_2,
-        }),
-      ],
-    );
+    const events = timeline({ reopenedAt: T_REOPEN }, [
+      assignment({
+        id: "a-1",
+        status: "withdrawn",
+        abandonedAt: T_ABANDON,
+      }),
+      assignment({
+        id: "a-2",
+        workerId: "worker-2",
+        grabbedAt: T_GRAB_2,
+      }),
+    ]);
 
     expect(summarize(events)).toEqual([
       { kind: "grab", at: T_GRAB_1, workerId: "worker-1" },
@@ -148,10 +145,9 @@ describe("jobEventTimeline", () => {
   });
 
   it("No-show 没有撤销记录：只有 noShow 事件", () => {
-    const events = timeline(
-      {},
-      [assignment({ id: "a-1", status: "withdrawn", noShowAt: T_NO_SHOW })],
-    );
+    const events = timeline({}, [
+      assignment({ id: "a-1", status: "withdrawn", noShowAt: T_NO_SHOW }),
+    ]);
 
     expect(events.map((event) => event.kind)).toEqual(["grab", "noShow"]);
   });
@@ -185,7 +181,9 @@ describe("jobEventTimeline", () => {
 
     expect(
       withViews
-        .filter((event) => event.kind === "checkIn" || event.kind === "evidence")
+        .filter(
+          (event) => event.kind === "checkIn" || event.kind === "evidence",
+        )
         .map((event) => ({ kind: event.kind, location: event.location })),
     ).toEqual([
       { kind: "checkIn", location: checkInView },
@@ -193,20 +191,17 @@ describe("jobEventTimeline", () => {
     ]);
 
     // 同样的 Assignment、调用方没传视图（脏数据兜底）：事件照常，但不带 location。
-    const withoutViews = timeline(
-      {},
-      [
-        assignment({
-          id: "a-1",
-          checkedInAt: T_CHECK_IN,
-          evidence: {
-            photoRefs: ["photo-1"],
-            note: { text: "Done", lang: "en" },
-            submittedAt: T_EVIDENCE,
-          },
-        }),
-      ],
-    );
+    const withoutViews = timeline({}, [
+      assignment({
+        id: "a-1",
+        checkedInAt: T_CHECK_IN,
+        evidence: {
+          photoRefs: ["photo-1"],
+          note: { text: "Done", lang: "en" },
+          submittedAt: T_EVIDENCE,
+        },
+      }),
+    ]);
     for (const event of withoutViews) {
       expect(event).not.toHaveProperty("location");
     }
@@ -233,18 +228,15 @@ describe("jobEventTimeline", () => {
 
   it("同一时刻并列：按票面列出的顺序（grab → checkIn → noShow → reopened）", () => {
     const sameTime = new Date("2027-01-08T20:00:00Z");
-    const events = timeline(
-      { reopenedAt: sameTime },
-      [
-        assignment({
-          id: "a-1",
-          grabbedAt: sameTime,
-          checkedInAt: sameTime,
-          noShowAt: sameTime,
-          status: "withdrawn",
-        }),
-      ],
-    );
+    const events = timeline({ reopenedAt: sameTime }, [
+      assignment({
+        id: "a-1",
+        grabbedAt: sameTime,
+        checkedInAt: sameTime,
+        noShowAt: sameTime,
+        status: "withdrawn",
+      }),
+    ]);
 
     expect(events.map((event) => event.kind)).toEqual([
       "grab",
@@ -284,10 +276,9 @@ describe("jobEventTimeline 的取消事件（#2824）", () => {
     };
   }
 
-  function cancelOf(events: OperatorJobEvent[]): Extract<
-    OperatorJobEvent,
-    { kind: "cancel" }
-  > {
+  function cancelOf(
+    events: OperatorJobEvent[],
+  ): Extract<OperatorJobEvent, { kind: "cancel" }> {
     const cancel = events.find((event) => event.kind === "cancel");
     if (cancel === undefined) {
       throw new Error("fixture：这张 Job 应有取消事件");
@@ -302,7 +293,11 @@ describe("jobEventTimeline 的取消事件（#2824）", () => {
       { status: "cancelled" },
       [],
       [
-        entry({ id: "l-1", memo: "Refund Secured Amount", at: T_PRE_GRAB_CANCEL }),
+        entry({
+          id: "l-1",
+          memo: "Refund Secured Amount",
+          at: T_PRE_GRAB_CANCEL,
+        }),
         entry({
           id: "l-2",
           memo: "Refund Service Fee",
@@ -328,6 +323,29 @@ describe("jobEventTimeline 的取消事件（#2824）", () => {
       callOutCents: 0,
       fullRefund: true,
     });
+  });
+
+  it("Grab 前取消：事件时刻按 FULL_REFUND_MEMOS 取，含 Refund Payment Fee（#2996）", () => {
+    const later = new Date(T_PRE_GRAB_CANCEL.getTime() + 1_000);
+    const events = timeline(
+      { status: "cancelled" },
+      [],
+      [
+        entry({
+          id: "l-1",
+          memo: "Refund Secured Amount",
+          at: T_PRE_GRAB_CANCEL,
+        }),
+        entry({
+          id: "l-2",
+          memo: "Refund Payment Fee",
+          amount: 370,
+          from: "PAYMENT_FEE",
+          at: later,
+        }),
+      ],
+    );
+    expect(cancelOf(events)).toMatchObject({ at: later, refundCents: 12_370 });
   });
 
   it("Check-in 后 Requester 取消：退款 + Call-out Fee，不是全额退款", () => {
@@ -382,29 +400,29 @@ describe("jobEventTimeline 的取消事件（#2824）", () => {
     ];
 
     // 到点（时限 22:00）：系统自动取消。
-    expect(cancelOf(timeline({ status: "cancelled" }, [judged], entries))).toEqual(
-      {
-        at: T_AUTO_CANCEL,
-        kind: "cancel",
-        by: "system",
-        refundCents: 12_970,
-        callOutCents: 0,
-        fullRefund: true,
-      },
-    );
+    expect(
+      cancelOf(timeline({ status: "cancelled" }, [judged], entries)),
+    ).toEqual({
+      at: T_AUTO_CANCEL,
+      kind: "cancel",
+      by: "system",
+      refundCents: 12_970,
+      callOutCents: 0,
+      fullRefund: true,
+    });
 
     // 截止前 Requester 手动取消（同一资金路径，同为全额退款，ADR 0022）。
     const manual = entries.map((e) => ({ ...e, at: T_CANCEL }));
-    expect(cancelOf(timeline({ status: "cancelled" }, [judged], manual))).toEqual(
-      {
-        at: T_CANCEL,
-        kind: "cancel",
-        by: "requester",
-        refundCents: 12_970,
-        callOutCents: 0,
-        fullRefund: true,
-      },
-    );
+    expect(
+      cancelOf(timeline({ status: "cancelled" }, [judged], manual)),
+    ).toEqual({
+      at: T_CANCEL,
+      kind: "cancel",
+      by: "requester",
+      refundCents: 12_970,
+      callOutCents: 0,
+      fullRefund: true,
+    });
   });
 
   it("Worker 免责退出：by 是 worker、workerId 是该 Assignment 的 Worker（分录与 Requester 取消完全相同）", () => {
@@ -459,7 +477,11 @@ describe("jobEventTimeline 的取消事件（#2824）", () => {
           amount: 2_000,
           at: T_ABANDON,
         }),
-        entry({ id: "l-1", memo: "Refund Secured Amount", at: T_PRE_GRAB_CANCEL }),
+        entry({
+          id: "l-1",
+          memo: "Refund Secured Amount",
+          at: T_PRE_GRAB_CANCEL,
+        }),
         entry({
           id: "l-2",
           memo: "Refund Service Fee",
