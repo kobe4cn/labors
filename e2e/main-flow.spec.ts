@@ -3947,7 +3947,11 @@ test.describe.serial("主链路", () => {
     await finance.goto(`/operator/jobs/${job.id}/ledger`);
     const decreaseTotals = ledgerTotalsCard(finance);
     const collected = await ledgerTotalsRowCents(decreaseTotals, "Collected");
-    const refunded = await ledgerTotalsRowCents(decreaseTotals, "Refunded");
+    // 英文合计卡的退款行标签是全称「Refunded to requester」。
+    const refunded = await ledgerTotalsRowCents(
+      decreaseTotals,
+      "Refunded to requester",
+    );
     expect(collected).toBe(12_970);
     expect(refunded).toBe(1_050);
     expect(collected - refunded).toBe(11_920);
