@@ -27,6 +27,7 @@ import { Card } from "../ui/card";
 import { Money } from "../ui/money";
 import { PageHeader } from "../ui/page-header";
 import { StatusBadge } from "../ui/status-badge";
+import { AmountRows } from "../requester/amount-rows";
 import { requesterStatusKey } from "../requester/status-label";
 
 /** loader 下发给组件的行（timeWindow 已在服务端格式化成展示串）。 */
@@ -88,22 +89,6 @@ function TitleLink({ row }: { row: OrgJobRow }) {
 
 export default function OrganizationJobsPage() {
   const { lang, rows } = useLoaderData<typeof loader>();
-
-  // Job 价格与 Service Fee 的「标签 + 金额」行：手机卡片里竖排两行，
-  // 与表格的两列同源（ADR 0004：分开展示，不合成总价；写法同
-  // requester.jobs 的 amountRows）。
-  const amountRows = (row: OrgJobRow) => [
-    {
-      key: "jobPrice",
-      label: t(lang, "common.term.jobPrice"),
-      cents: row.jobPriceCents,
-    },
-    {
-      key: "serviceFee",
-      label: t(lang, "common.term.serviceFee"),
-      cents: row.serviceFeeCents,
-    },
-  ];
 
   const columns: DataTableColumn<OrgJobRow>[] = [
     {
@@ -183,17 +168,7 @@ export default function OrganizationJobsPage() {
                   <p className="mt-1 text-sm tabular-nums text-muted-foreground">
                     {row.timeWindow}
                   </p>
-                  <div className="mt-2 text-sm">
-                    {amountRows(row).map(({ key, label, cents }) => (
-                      <div
-                        key={key}
-                        className="flex items-baseline justify-between gap-4 py-1"
-                      >
-                        <span className="text-muted-foreground">{label}</span>
-                        <Money cents={cents} lang={lang} />
-                      </div>
-                    ))}
-                  </div>
+                  <AmountRows row={row} lang={lang} className="mt-2 text-sm" />
                 </Card>
               </li>
             ))}
