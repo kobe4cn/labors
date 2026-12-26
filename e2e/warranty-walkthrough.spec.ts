@@ -167,13 +167,25 @@ async function claimQueueStatus(page: Page, job: Job): Promise<Locator> {
   return row.locator("td").nth(index);
 }
 
-/** Operator：队列里点 Job 标题进这张 Claim 的详情。 */
+/**
+ * Operator：队列里点 Job 标题进这张 Claim 的详情。view "all" 时先点
+ * 「全部」筛选再找行（#2950：closed 等队列外状态只在全部视图有行；筛选是
+ * GET 链接，点了才导航，不输网址）。
+ */
 async function openOperatorClaim(
   page: Page,
   job: Job,
   claimId: string,
+  view: "queue" | "all" = "queue",
 ): Promise<void> {
   await openOperatorClaims(page);
+  if (view === "all") {
+    const all = page
+      .getByRole("navigation", { name: "Filter warranty claims" })
+      .getByRole("link", { name: "All", exact: true });
+    await expect(all).toHaveCount(1);
+    await Promise.all([page.waitForURL(/\?view=all$/), all.click()]);
+  }
   const title = claimQueueRow(page, job).getByRole("link", {
     name: job.title,
     exact: true,
@@ -358,6 +370,39 @@ function operatorClaimDetail(page: Page) {
     repairRows: rowsOf(cardOf(page, "Reassigned repair")),
     assignForm: cardOf(page, "Reassign repair"),
   };
+}
+
+/**
+ * Operator Claim 详情页的返修凭证（#2950，UAT R4 G4）：Claim 卡状态
+ * Closed，「Repair submitted at」时间、恰好 2 张返修照片（src 都以
+ * /photos/ 开头，写法同 expectRequesterRepairSubmitted）和 Worker 交的
+ * 说明原文（各恰好一处）。凭证块是 Claim 卡里 <dl> 之后另起的一块，
+ * rowsOf 只取直接挂在卡片下的第一个 <dl>，取不到它——都在卡上找。
+ */
+async function expectOperatorRepairEvidence(
+  page: Page,
+  job: Job,
+): Promise<void> {
+  await expect(
+    page.getByRole("heading", { name: "Warranty claim", exact: true }),
+  ).toHaveCount(1);
+  const { claimRows } = operatorClaimDetail(page);
+  await expect(cell(claimRows, "Job")).toHaveText(job.title);
+  await expect(cell(claimRows, "Status")).toHaveText(/^Closed$/);
+  const claimCard = cardOf(page, "Claim");
+  await expect(
+    claimCard.getByText("Repair submitted at", { exact: true }),
+  ).toHaveCount(1);
+  const photos = claimCard.getByAltText("Repair photo");
+  await expect(photos).toHaveCount(2);
+  for (const src of await photos.evaluateAll((imgs) =>
+    imgs.map((img) => img.getAttribute("src")),
+  )) {
+    expect(src).toMatch(/^\/photos\//);
+  }
+  await expect(
+    claimCard.getByText("已更换漏水接头", { exact: true }),
+  ).toHaveCount(1);
 }
 
 /** 返修单页（/worker/warranty-repairs/:claimId）的明细和「Submit repair」。 */
@@ -659,7 +704,7 @@ async function raisePhase(
 test.describe.serial("质保走通检查", () => {
   test.setTimeout(240_000);
 
-  test("流程一：Requester 从「My jobs」进 Job 详情发起返修，原 Worker 从「Assignments」进详情接受并提交返修，Requester 再进详情确认后 Claim closed；全程只走导航和点击，账本不变", async () => {
+  test("流程一：Requester 从「My jobs」进 Job 详情发起返修，原 Worker 从「Assignments」进详情接受并提交返修，Requester 再进详情确认后 Claim closed，Operator 从「Warranty claims」的「全部」筛进详情看返修凭证；全程只走导航和点击，账本不变", async () => {
     const flow = "flow1";
     const primary = DESKTOP;
     const description = "The kitchen tap is still dripping after the repair";
@@ -822,6 +867,17 @@ test.describe.serial("质保走通检查", () => {
         await expectClaimInDb(claimId, "closed");
         expect(await ledgerAddedSince(job.id, ledgerBefore)).toEqual([]);
       },
+    });
+
+    // 9. Operator（UAT R4 G4，#2950）：closed 不在默认队列，侧栏进队列
+    //    后点「全部」筛选，点标题进详情：状态 Closed，返修凭证是 Worker
+    //    交的那份——「Repair submitted at」时间、恰好 2 张照片、同一句
+    //    说明。两种宽度各截一张 Operator 详情（桌面那张入票面）。
+    await step({
+      shot: "09-operator-claim-evidence",
+      page: operator,
+      enter: () => openOperatorClaim(operator, job, claimId, "all"),
+      verify: () => expectOperatorRepairEvidence(operator, job),
     });
   });
 

@@ -23,8 +23,25 @@ export default {
   "operator.warranty.column.status": "Status",
   "operator.warranty.column.raisedAt": "Raised",
   "operator.warranty.empty": "No warranty claims waiting for an Operator.",
+  "operator.warranty.emptyAll": "No warranty claims yet.",
+  // View filter (#2950): the default queue keeps its #1544 meaning; ?view=all
+  // is a read-only browsing view listing claims in every status.
+  "operator.warranty.viewLabel": "Filter warranty claims",
+  "operator.warranty.view.queue": "Pending",
+  "operator.warranty.view.all": "All",
+  // All nine claim statuses (wording follows the Requester's
+  // requester.jobDetail.warranty.status.*, phrased neutrally for the
+  // Operator; guaranteed matches the dispute evidence page's key).
+  "operator.warranty.claimStatus.open": "Waiting for Worker response",
+  "operator.warranty.claimStatus.accepted": "Worker accepted the repair",
+  "operator.warranty.claimStatus.repairSubmitted":
+    "Repair submitted, awaiting Requester review",
+  "operator.warranty.claimStatus.closed": "Closed",
   "operator.warranty.claimStatus.refused": "Refused",
   "operator.warranty.claimStatus.timedOut": "Timed out",
+  "operator.warranty.claimStatus.guaranteed": "Refunded under the Guarantee",
+  "operator.warranty.claimStatus.recoveryEscalated":
+    "Recovery of the refund escalated",
   "operator.warranty.claimStatus.reassigned": "Reassigned",
   // Detail page: the claim and its latest reassigned repair.
   "operator.warranty.detail.metaTitle": "Warranty claim · Worko",
@@ -91,9 +108,9 @@ export default {
   // (#2109); same wording as requester.jobDetail.warranty.status.guaranteed.
   "operator.warranty.dispute.claimStatus.guaranteed":
     "Refunded under the Guarantee",
-  // claimStatusLabelKey only covers refused / timedOut / reassigned (plus
-  // guaranteed above); other statuses fall back to this instead of showing
-  // nothing.
+  // Since #2950 claimStatusLabelKey covers every status, so the evidence
+  // page's statusLabel is never null in practice; this fallback stays for
+  // a null label instead of showing nothing.
   "operator.warranty.dispute.statusFallback": "Other status",
   "operator.warranty.dispute.statement": "Dispute statement",
   "operator.warranty.dispute.photos": "Photos",

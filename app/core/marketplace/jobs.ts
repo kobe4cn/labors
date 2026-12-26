@@ -1273,13 +1273,15 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       return;
     }
     // memo 口径同 approveVariation 的分录；金额直接用 Top-up 记录上的
-    // amount / fee，不按费率重算（费率是记待补付那一刻定下的）；FEE
-    // 为 0 也写（照 approveVariation，与 Price Change「为 0 不写」不同）。
+    // amount / fee / paymentFee，不按费率重算（费率是记待补付那一刻
+    // 定下的）；FEE 为 0 也写（照 approveVariation，与 Price Change
+    //「为 0 不写」不同）；支付手续费为 0 不写（#2965，ADR 0033 §6）。
     const entries = variationApprovalEntries({
       requesterId: assignment.requesterId,
       jobId: assignment.jobId,
       amount: topUp.amount,
       fee: topUp.fee,
+      paymentFee: topUp.paymentFee,
       at: now,
     });
     // 条件更新（status + variations 条数 + pending 标志）把批准、记账

@@ -9151,6 +9151,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
     expect(await latestVariationStatus(assignment.id)).toBe("approved");
     // 批准不再直接扣款：先记待补付（ADR 0018），Fake 网关经
     // withInstantPayment 立即到账生效，补付 2500 + 追加 Service Fee 125
+    // + 支付手续费 101（(2_500 + 125) × 2.7% ≈ 71，加固定 30，#2965）
     // 走 PI（general-repair 快照 500bps+30 只收比例部分）。
     expect(topUpIntentCount()).toBe(1);
     expect(await jobLedger(job.id)).toEqual(
@@ -9160,9 +9161,13 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
           memo: "Variation Service Fee",
           amount: 125,
         }),
+        expect.objectContaining({
+          memo: "Variation Payment Fee",
+          amount: 101,
+        }),
       ]),
     );
-    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore + 2);
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore + 3);
   });
 
   // 只映射 cumulativeCapExceeded：VariationRejectedError 的另一个码是提出
