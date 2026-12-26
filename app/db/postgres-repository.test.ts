@@ -18148,15 +18148,21 @@ describePg("categories 支付手续费模式三列（PG 专属，#3042）", () =
     await pool.end();
   });
 
-  it("迁移后存量行（预置类目）读回没有 paymentFeeMode / paymentFeeRate 两个键，列都是默认值", async () => {
-    const presets = await repo.listCategories();
+  // 只断言预置行、排除 test-% 测试行：categories 不在 truncateAll 里，
+  // 合约用例建的 `test-<uuid>` 行会一直留在库里；合约用例中途失败一次
+  // 就会留下一行 custom / off，以后的票存的测试行也一样，扫整张表会让
+  // 这条用例从此一直红。
+  it("迁移后存量行（预置类目，排除残留的 test-% 测试行）读回没有 paymentFeeMode / paymentFeeRate 两个键，列都是默认值", async () => {
+    const presets = (await repo.listCategories()).filter(
+      (category) => !category.id.startsWith("test-"),
+    );
     expect(presets.length).toBeGreaterThan(0);
     for (const category of presets) {
       expect(category).not.toHaveProperty("paymentFeeMode");
       expect(category).not.toHaveProperty("paymentFeeRate");
     }
     const result = await pool.query(
-      "SELECT count(*)::int AS total, count(*) FILTER (WHERE payment_fee_mode <> 'global')::int AS not_global, count(*) FILTER (WHERE payment_fee_bps <> 0 OR payment_fee_fixed <> 0)::int AS not_zero FROM categories",
+      "SELECT count(*)::int AS total, count(*) FILTER (WHERE payment_fee_mode <> 'global')::int AS not_global, count(*) FILTER (WHERE payment_fee_bps <> 0 OR payment_fee_fixed <> 0)::int AS not_zero FROM categories WHERE id NOT LIKE 'test-%'",
     );
     expect(result.rows[0]).toEqual({ total: presets.length, not_global: 0, not_zero: 0 });
   });
