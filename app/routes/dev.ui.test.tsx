@@ -288,7 +288,7 @@ describe("dev/ui 渲染", () => {
     // 而空过；先有正向断言再否定（#1171：zh-CN 值不再有「争议」）。
     expect(html.match(/>Dispute</g)).toHaveLength(1);
     expect(html).not.toContain("争议");
-    expect(html).toContain("资质审核");
+    expect(html).toContain("Credential 审核");
     expect(html).toContain("打款与对账");
     expect(html).not.toContain("Payout 与对账");
     expect(html).toContain("安娜");

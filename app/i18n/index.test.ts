@@ -163,11 +163,11 @@ describe("i18n 字典", () => {
       ],
       [
         "operator.credentialTypes.description",
-        "维护工人可以持有的资质类型；停用只是不再被新使用，不会删除。",
+        "维护工人可以持有的 Credential 类型；停用只是不再被新使用，不会删除。",
       ],
       [
         "operator.credentials.description",
-        "工人提交的待审核资质申请，按提交时间从早到晚排。",
+        "工人提交的待审核 Credential 申请，按提交时间从早到晚排。",
       ],
       ["operator.credentials.column.worker", "工人"],
       [

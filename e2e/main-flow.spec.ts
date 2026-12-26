@@ -1373,7 +1373,7 @@ test.describe.serial("主链路", () => {
     }
 
     await switchLang(page, "zh-CN", "/requester/jobs/new");
-    await expect(page.getByText("所需资质")).toBeVisible();
+    await expect(page.getByText("所需 Credential")).toBeVisible();
     for (const name of ["持牌电工", "持牌燃气工", "公众责任险"]) {
       await expect(page.getByLabel(name, { exact: true })).toBeVisible();
     }
@@ -10696,7 +10696,7 @@ test.describe.serial("主链路", () => {
     await switchLang(page, "zh-CN", "/operator/categories");
     const nav = page.getByRole("navigation", { name: "运营主导航" });
     // 正向锚点（#1101）：先断言导航里的 zh 项目存在，再做否定断言。
-    await expect(nav.getByRole("link", { name: "资质审核" })).toHaveCount(1);
+    await expect(nav.getByRole("link", { name: "Credential 审核" })).toHaveCount(1);
     // #1545：general 档的侧栏同样有质保入口（zh-CN 文案「质保」）。
     await expect(
       nav.getByRole("link", { name: "质保", exact: true }),
@@ -20753,7 +20753,7 @@ test.describe.serial("主链路", () => {
         page.locator("form:has(input[name=\"expectedPrice\"])"),
       ).toHaveCount(0);
       await expect(page.getByText(enText)).toHaveCount(0);
-      await expect(page.getByText("你没有这张单要求的资质")).toHaveCount(0);
+      await expect(page.getByText("你没有这张单要求的 Credential")).toHaveCount(0);
       await fullPageScreenshot(page, "test-results/worker-1960-banned-grab-zh.png");
 
       // 拦下不留写入：Job 仍 open，没有任何 Assignment。
@@ -27054,9 +27054,9 @@ test.describe.serial("主链路", () => {
         entry.getByRole("link", { name: "身份核验" }),
       ).toHaveAttribute("href", "/worker/identity");
       await expect(entry.getByTestId("identity-status")).toHaveText("未提交");
-      const credentials = page.getByRole("link", { name: "我的资质" });
+      const credentials = page.getByRole("link", { name: "我的 Credential" });
       await expect(credentials).toHaveCount(1);
-      await expect(entry.getByRole("link", { name: "我的资质" })).toHaveCount(0);
+      await expect(entry.getByRole("link", { name: "我的 Credential" })).toHaveCount(0);
       // 验收回退：界面上也要看得出分组——核验入口独立成行，顶边在「我的
       // 资质」底边之下，不和它同一行。
       const credBox = await credentials.boundingBox();

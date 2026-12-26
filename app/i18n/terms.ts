@@ -49,6 +49,7 @@ export const ZH_CN_FORBIDDEN_CHINESE: readonly { zhCN: string; use: string }[] =
   [
     { zhCN: "档位", use: "Tier" },
     { zhCN: "争议", use: "Dispute" },
+    { zhCN: "资质", use: "Credential" },
   ];
 
 /** 状态译名（Assignment / Job 的状态徽章），键是 `common.status.<status>` 的尾段。 */

@@ -1322,7 +1322,7 @@ describe("/requester/jobs/new 渲染：所需 Credential（#500）", () => {
 
   it.each([
     { label: "en", lang: "en" as Lang, label1: "Required credentials" },
-    { label: "zh-CN", lang: "zh-CN" as Lang, label1: "所需资质" },
+    { label: "zh-CN", lang: "zh-CN" as Lang, label1: "所需 Credential" },
   ])(
     "$label：标签与说明显示对应语言，四个复选框按下发顺序显示名称，都不勾选",
     ({ lang, label1 }) => {
@@ -1332,7 +1332,7 @@ describe("/requester/jobs/new 渲染：所需 Credential（#500）", () => {
       expect(html).toContain(
         lang === "en"
           ? "Only workers who hold every selected credential can grab this job."
-          : "只有持有全部所选资质的工人才能抢这一单",
+          : "只有持有全部所选 Credential 的工人才能抢这一单",
       );
       // checkbox 后紧跟名称（label 文本）；名称不含正则特殊字符。
       for (const [id, name] of [
@@ -1379,7 +1379,7 @@ describe("/requester/jobs/new 渲染：所需 Credential（#500）", () => {
       values: {},
       requiredCredentials: ["electrician"],
     });
-    expect(zh).toContain("请从列表里选择资质。");
+    expect(zh).toContain("请从列表里选择 Credential。");
   });
 
   it("确认步骤：勾选值渲染成 hidden 的 requiredCredentials，不再渲染复选框", () => {
