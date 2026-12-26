@@ -456,6 +456,22 @@ test.describe.serial("工单资金流水页（#2822）", () => {
         IPHONE_15,
         "test-results/operator-ledger-2822-iphone-15-zh.png",
       );
+
+      // 取消单的 Refund Payment Fee 中文文案（#2995 验收标准 2）：类型格
+      // 「支付手续费」、方向 支付手续费 → 发单方，计入退款合计 NZ$129.70。
+      await page.setViewportSize(DESKTOP);
+      await page.goto(`/operator/jobs/${cancelledJobId}/ledger`);
+      const refundFeeRow = page
+        .getByRole("table")
+        .locator("tbody tr")
+        .filter({ hasText: "支付手续费 → 发单方" });
+      await expect(refundFeeRow).toHaveCount(1);
+      await expect(refundFeeRow.locator("td").nth(1)).toHaveText("支付手续费");
+      await expect(refundFeeRow.locator("td").nth(2)).toHaveText("NZ$3.70");
+      const refundedTotal = page
+        .locator("main dt", { hasText: "退款合计" })
+        .locator("xpath=following-sibling::dd");
+      await expect(refundedTotal).toHaveText(nzd(12_000 + 600 + 370));
     },
   );
 
