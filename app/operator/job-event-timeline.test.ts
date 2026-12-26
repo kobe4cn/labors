@@ -296,6 +296,8 @@ describe("jobEventTimeline 的取消事件（#2824）", () => {
   }
 
   it("Grab 前取消：Requester、价格与 Service Fee 全退，没有 Call-out", () => {
+    // 账本三笔退款分录（含支付手续费，ADR 0033）：12000 + 600 + 370
+    // = 12970，全额退款判定按三项合计（#2996）。
     const events = timeline(
       { status: "cancelled" },
       [],
@@ -308,6 +310,13 @@ describe("jobEventTimeline 的取消事件（#2824）", () => {
           from: "FEE",
           at: T_PRE_GRAB_CANCEL,
         }),
+        entry({
+          id: "l-3",
+          memo: "Refund Payment Fee",
+          amount: 370,
+          from: "PAYMENT_FEE",
+          at: T_PRE_GRAB_CANCEL,
+        }),
       ],
     );
 
@@ -315,7 +324,7 @@ describe("jobEventTimeline 的取消事件（#2824）", () => {
       at: T_PRE_GRAB_CANCEL,
       kind: "cancel",
       by: "requester",
-      refundCents: 12_600,
+      refundCents: 12_970,
       callOutCents: 0,
       fullRefund: true,
     });
@@ -352,6 +361,8 @@ describe("jobEventTimeline 的取消事件（#2824）", () => {
       status: "withdrawn",
       noShowAt: T_NO_SHOW,
     });
+    // 账本三笔退款分录（含支付手续费，ADR 0033）：全额退款按三项合计
+    // 12970（#2996）。
     const entries = [
       entry({ id: "l-1", memo: "Refund Secured Amount", at: T_AUTO_CANCEL }),
       entry({
@@ -359,6 +370,13 @@ describe("jobEventTimeline 的取消事件（#2824）", () => {
         memo: "Refund Service Fee",
         amount: 600,
         from: "FEE",
+        at: T_AUTO_CANCEL,
+      }),
+      entry({
+        id: "l-3",
+        memo: "Refund Payment Fee",
+        amount: 370,
+        from: "PAYMENT_FEE",
         at: T_AUTO_CANCEL,
       }),
     ];
@@ -369,7 +387,7 @@ describe("jobEventTimeline 的取消事件（#2824）", () => {
         at: T_AUTO_CANCEL,
         kind: "cancel",
         by: "system",
-        refundCents: 12_600,
+        refundCents: 12_970,
         callOutCents: 0,
         fullRefund: true,
       },
@@ -382,7 +400,7 @@ describe("jobEventTimeline 的取消事件（#2824）", () => {
         at: T_CANCEL,
         kind: "cancel",
         by: "requester",
-        refundCents: 12_600,
+        refundCents: 12_970,
         callOutCents: 0,
         fullRefund: true,
       },

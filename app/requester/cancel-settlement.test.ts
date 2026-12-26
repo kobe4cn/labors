@@ -328,6 +328,50 @@ describe("expiredRefundAmounts（#1574）", () => {
     expect(expiredRefundAmounts("job-1", ledger)).toEqual({
       jobPriceCents: 12000,
       serviceFeeCents: 630,
+      paymentFeeCents: 0,
+    });
+  });
+
+  it("到点过期：支付手续费也退时取第三条退款分录的金额，三行之和等于账本三笔退款分录之和（ADR 0033，#2996）", () => {
+    // 12000 + 600 + 370 = 12970，写法照 refundEntriesForJob 的三笔分录。
+    const ledger = [
+      ...funding,
+      entry({
+        amount: 370,
+        from: "REQUESTER:requester-1",
+        to: "PAYMENT_FEE",
+        memo: "Payment Fee",
+      }),
+      entry({ amount: 12000, memo: "Refund Secured Amount" }),
+      entry({ amount: 600, from: "FEE", memo: "Refund Service Fee" }),
+      entry({ amount: 370, from: "PAYMENT_FEE", memo: "Refund Payment Fee" }),
+    ];
+    const amounts = expiredRefundAmounts("job-1", ledger);
+    expect(amounts).toEqual({
+      jobPriceCents: 12000,
+      serviceFeeCents: 600,
+      paymentFeeCents: 370,
+    });
+    expect(
+      amounts!.jobPriceCents + amounts!.serviceFeeCents + amounts!.paymentFeeCents,
+    ).toBe(12_970);
+    expect(
+      ledger
+        .filter((e) => e.memo.startsWith("Refund"))
+        .reduce((sum, e) => sum + e.amount, 0),
+    ).toBe(12_970);
+  });
+
+  it("到点过期：没有支付手续费退款分录（旧单）时 paymentFeeCents 是 0（#2996）", () => {
+    const ledger = [
+      ...funding,
+      entry({ amount: 12000, memo: "Refund Secured Amount" }),
+      entry({ amount: 630, from: "FEE", memo: "Refund Service Fee" }),
+    ];
+    expect(expiredRefundAmounts("job-1", ledger)).toEqual({
+      jobPriceCents: 12000,
+      serviceFeeCents: 630,
+      paymentFeeCents: 0,
     });
   });
 
@@ -344,6 +388,7 @@ describe("expiredRefundAmounts（#1574）", () => {
     expect(expiredRefundAmounts("job-1", ledger)).toEqual({
       jobPriceCents: 11000,
       serviceFeeCents: 580,
+      paymentFeeCents: 0,
     });
   });
 
@@ -375,6 +420,7 @@ describe("expiredRefundAmounts（#1574）", () => {
     expect(expiredRefundAmounts("job-1", ledger)).toEqual({
       jobPriceCents: 12000,
       serviceFeeCents: 0,
+      paymentFeeCents: 0,
     });
   });
 
@@ -394,6 +440,7 @@ describe("expiredRefundAmounts（#1574）", () => {
     expect(expiredRefundAmounts("job-1", ledger)).toEqual({
       jobPriceCents: 12000,
       serviceFeeCents: 630,
+      paymentFeeCents: 0,
     });
   });
 });
@@ -453,7 +500,7 @@ describe("refundCardAmounts（#1872）", () => {
     }),
   ];
 
-  it("Grab 前取消：两行金额与分录 id 与详情页退款区同口径", () => {
+  it("Grab 前取消、没有支付手续费退款分录（旧单）：paymentFee.cents 是 0、id 为 undefined（#2996）", () => {
     const ledger = [
       ...funding,
       entry({ id: "refund-price", amount: 12000, memo: "Refund Secured Amount" }),
@@ -464,6 +511,61 @@ describe("refundCardAmounts（#1872）", () => {
     ).toEqual({
       jobPrice: { cents: 12000, ledgerEntryId: "refund-price" },
       serviceFee: { cents: 630, ledgerEntryId: "refund-fee" },
+      paymentFee: { cents: 0, ledgerEntryId: undefined },
+    });
+  });
+
+  it("Grab 前取消：支付手续费也退时返回三行（金额与分录 id），三行之和等于账本三笔退款分录之和（ADR 0033，#2996）", () => {
+    // 12000 + 600 + 370 = 12970，分录写法照 refundEntriesForJob。
+    const ledger = [
+      ...funding,
+      entry({
+        amount: 370,
+        from: "REQUESTER:requester-1",
+        to: "PAYMENT_FEE",
+        memo: "Payment Fee",
+      }),
+      entry({ id: "refund-price", amount: 12000, memo: "Refund Secured Amount" }),
+      entry({ id: "refund-fee", amount: 600, from: "FEE", memo: "Refund Service Fee" }),
+      entry({
+        id: "refund-payment-fee",
+        amount: 370,
+        from: "PAYMENT_FEE",
+        memo: "Refund Payment Fee",
+      }),
+    ];
+    const amounts = refundCardAmounts(
+      job({ id: "job-1", status: "cancelled" }),
+      [],
+      ledger,
+    );
+    expect(amounts).toEqual({
+      jobPrice: { cents: 12000, ledgerEntryId: "refund-price" },
+      serviceFee: { cents: 600, ledgerEntryId: "refund-fee" },
+      paymentFee: { cents: 370, ledgerEntryId: "refund-payment-fee" },
+    });
+    expect(
+      amounts!.jobPrice.cents + amounts!.serviceFee.cents + amounts!.paymentFee.cents,
+    ).toBe(12_970);
+    expect(
+      ledger
+        .filter((e) => e.memo.startsWith("Refund"))
+        .reduce((sum, e) => sum + e.amount, 0),
+    ).toBe(12_970);
+  });
+
+  it("Grab 前取消、没有支付手续费退款分录（旧单）：paymentFee.cents 是 0、id 为 undefined（#2996）", () => {
+    const ledger = [
+      ...funding,
+      entry({ id: "refund-price", amount: 12000, memo: "Refund Secured Amount" }),
+      entry({ id: "refund-fee", amount: 630, from: "FEE", memo: "Refund Service Fee" }),
+    ];
+    expect(
+      refundCardAmounts(job({ id: "job-1", status: "cancelled" }), [], ledger),
+    ).toEqual({
+      jobPrice: { cents: 12000, ledgerEntryId: "refund-price" },
+      serviceFee: { cents: 630, ledgerEntryId: "refund-fee" },
+      paymentFee: { cents: 0, ledgerEntryId: undefined },
     });
   });
 
@@ -481,6 +583,7 @@ describe("refundCardAmounts（#1872）", () => {
     ).toEqual({
       jobPrice: { cents: 11000, ledgerEntryId: "cancel-price" },
       serviceFee: { cents: 580, ledgerEntryId: "cancel-fee" },
+      paymentFee: { cents: 0, ledgerEntryId: undefined },
     });
   });
 
@@ -490,6 +593,7 @@ describe("refundCardAmounts（#1872）", () => {
     ).toEqual({
       jobPrice: { cents: 12000, ledgerEntryId: undefined },
       serviceFee: { cents: 0, ledgerEntryId: undefined },
+      paymentFee: { cents: 0, ledgerEntryId: undefined },
     });
   });
 
@@ -530,6 +634,7 @@ describe("refundCardAmounts（#1872）", () => {
     ).toEqual({
       jobPrice: { cents: 12000, ledgerEntryId: "refund-price" },
       serviceFee: { cents: 630, ledgerEntryId: "refund-fee" },
+      paymentFee: { cents: 0, ledgerEntryId: undefined },
     });
   });
 
@@ -560,6 +665,7 @@ describe("refundCardAmounts（#1872）", () => {
     ).toEqual({
       jobPrice: { cents: 12000, ledgerEntryId: "refund-price" },
       serviceFee: { cents: 630, ledgerEntryId: "refund-fee" },
+      paymentFee: { cents: 0, ledgerEntryId: undefined },
     });
   });
 
@@ -584,6 +690,7 @@ describe("refundCardAmounts（#1872）", () => {
     ).toEqual({
       jobPrice: { cents: 12000, ledgerEntryId: "refund-price" },
       serviceFee: { cents: 630, ledgerEntryId: "refund-fee" },
+      paymentFee: { cents: 0, ledgerEntryId: undefined },
     });
   });
 
@@ -651,6 +758,7 @@ describe("refundCardAmounts（#1872）", () => {
     ).toEqual({
       jobPrice: { cents: 12000, ledgerEntryId: undefined },
       serviceFee: { cents: 0, ledgerEntryId: undefined },
+      paymentFee: { cents: 0, ledgerEntryId: undefined },
     });
   });
 });
