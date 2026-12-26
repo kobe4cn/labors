@@ -8506,6 +8506,89 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
   });
 });
 
+// #3007：详情页价格区的「支付手续费」是这张单所有成功付款实际收取的
+// 支付手续费之和（首付款与各笔改价 Top-up 到账都写同名 "Payment Fee"
+// memo，求和），三项合计等于发单方实付。
+describe("/requester/jobs/:jobId loader：支付手续费按实际已收合计（#3007）", () => {
+  it("加价 Top-up 到账的单：支付手续费是首付款与 Top-up 两笔之和（370 + 87 = 457），三项合计等于实付", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    // 加价 $120 → $140（Fake 网关立即到账、自动入账）：差额 2000 +
+    // Service Fee 差 100，paymentFee = 2100 × 2.7% = 56.7 → 57，加固定
+    // 30 分 = 87。
+    const raised = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "changePrice", price: "140.00" },
+        { Cookie: cookie },
+      ),
+    )) as Response;
+    expect(raised.status).toBe(302);
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      jobPriceCents: number;
+      serviceFeeCents: number;
+      paymentFeeCents: number;
+    };
+
+    expect(data.paymentFeeCents).toBe(457);
+    expect(data.serviceFeeCents).toBe(700);
+    // 价格区三项合计 = 发单方实付（两笔 PaymentIntent 之和）。
+    expect(data.jobPriceCents + data.serviceFeeCents + data.paymentFeeCents).toBe(
+      15157,
+    );
+  });
+
+  it("降价（不退支付手续费）的单：支付手续费仍是首付款那笔 370", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const lowered = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "changePrice", price: "110.00" },
+        { Cookie: cookie },
+      ),
+    )) as Response;
+    expect(lowered.status).toBe(302);
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      jobPriceCents: number;
+      serviceFeeCents: number;
+      paymentFeeCents: number;
+    };
+
+    // 降价只退 Secured 与 Service Fee 差额（FEE 净额 600 − 50 = 550），
+    // 不产生 PAYMENT_FEE 分录，支付手续费不变。
+    expect(data.paymentFeeCents).toBe(370);
+    expect(data.serviceFeeCents).toBe(550);
+    expect(data.jobPriceCents).toBe(11000);
+  });
+
+  it("旧快照没有 paymentFeeRate（平台承担）的单：支付手续费为 0，不渲染这一行", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    const snapshot = snapshotOf(
+      PRESET_CATEGORIES.find((category) => category.id === "general-repair")!,
+    );
+    delete snapshot.paymentFeeRate;
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!, snapshot);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { paymentFeeCents: number };
+
+    // 没有支付手续费分录，为 0（price-breakdown 判 > 0 才渲染这一行）。
+    expect(data.paymentFeeCents).toBe(0);
+  });
+});
+
 describe("/requester/jobs/:jobId action：取消（#394）", () => {
   it("取消：302 回本页，Job 变 cancelled、账本记整单退款、不向网关收款", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
