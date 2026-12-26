@@ -12975,6 +12975,85 @@ test.describe.serial("主链路", () => {
     ).toContainText("NZ$0.63");
   });
 
+  // 跨 Assignment 的已批准 Variation 一节（#3014）：A1 批过一笔 NZ$30.00
+  // 后开工前放弃（Job 回 open，A1 那笔不延续到新 Assignment），A2 再批
+  // 一笔 NZ$50.00。本节三项都只算当前 Assignment（A2）那一批：追加金额
+  // NZ$50.00、追加 Service Fee NZ$2.50（不是全单 1.50 + 2.50 = 4.00）、
+  // 支付手续费 NZ$1.72（不是全单 1.15 + 1.72 = 2.87），小计 NZ$54.22 =
+  // A2 那笔 Top-up PaymentIntent。价格区发布 Service Fee 仍是 NZ$6.00
+  // （A1 的追加 Service Fee 不混进来）。接单用两个专用 Worker（放弃要扣
+  // Reliability，不动 worker-1/worker-2）；收尾 A2 留在岗、Job
+  // 不取消（见收尾注释）。
+  test("跨 Assignment 已批准 Variation：金额、Service Fee、支付手续费只算当前 Assignment，小计等于实际扣款（#3014）", async () => {
+    const workers = [];
+    for (const phone of ["+642100030141", "+642100030142"]) {
+      const worker = await repo.createUser({ phone, role: "worker" });
+      await repo.saveWorkerProfile({
+        userId: worker.id,
+        homeSuburb: "Ōtāhuhu",
+        homeCity: "Auckland",
+        radiusKm: 50,
+        categoryIds: ["general-repair"],
+        equipment: [...EQUIPMENT_IDS],
+      });
+      workers.push(worker);
+    }
+    const [first, second] = workers;
+    const job = await publishE2eJob(
+      "requester-1",
+      "E2E cross-assignment variation job",
+    );
+    const a1 = await grabAndCheckIn(first!.id, job.id);
+    await proposeVariation(first!.id, a1.id, {
+      amount: 3000,
+      note: "Extra parts needed.",
+    });
+    await approveVariationE2e("requester-1", a1.id);
+    await abandon(first!.id, a1.id);
+    const a2 = await grabAndCheckIn(second!.id, job.id);
+    await proposeVariation(second!.id, a2.id, {
+      amount: 5000,
+      note: "Replace the tap washer.",
+    });
+    await approveVariationE2e("requester-1", a2.id);
+
+    const requester = requesterPage!;
+    // 单跑（-g 过滤）时共用页面没有会话（302），先补登。
+    const probe = await requester.request.get(`/requester/jobs/${job.id}`, {
+      maxRedirects: 0,
+    });
+    if (probe.status() === 302) {
+      await login(requester, REQUESTER_PHONE, `/requester/jobs/${job.id}`);
+    }
+    await requester.goto(`/requester/jobs/${job.id}`);
+    const section = requester.locator("#variation");
+    await expect(
+      section.getByText("Approved additional amount").locator(".."),
+    ).toContainText("NZ$50.00");
+    await expect(
+      section
+        .getByText("Additional Service Fee", { exact: true })
+        .locator(".."),
+    ).toContainText("NZ$2.50");
+    await expect(
+      section.getByText("Payment Fee", { exact: true }).locator(".."),
+    ).toContainText("NZ$1.72");
+    await expect(
+      section.getByText("Subtotal", { exact: true }).locator(".."),
+    ).toContainText("NZ$54.22");
+    // 价格区：发布 Service Fee 仍是 NZ$6.00，合计应付仍是发布口径。
+    await expect(
+      requester.getByText("Service Fee", { exact: true }).first().locator(".."),
+    ).toContainText("NZ$6.00");
+    await expect(
+      requester.getByText("Total due", { exact: true }).first().locator(".."),
+    ).toContainText("NZ$129.70");
+
+    // 收尾不取消：A1 那笔追加金额滞留在 SECURED（#3015），cancelJob 的
+    // 「SECURED 净额 = Job 价格」检查会拒；A2 留在专用 Worker 名下签到中，
+    // 不回 open、不进 worker-1/worker-2 的可抢列表。
+  });
+
   // Variation 批准 / 拒绝后通知 Worker，Assignment 详情显示「已批准」
   //（#1780，票面 Browser check）：独立新工单（不动主链路）。批准要网关，
   // UI 的「Approve」在 e2e 生产构建里不渲染，由测试进程直调真实

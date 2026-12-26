@@ -7644,6 +7644,63 @@ describe("/requester/jobs/:jobId loader：Variation 展示数据（#602）", () 
     expect(data.variationServiceFeeCents).toBe(125);
   });
 
+  it("两个 Assignment 各批过一笔 Variation（A1 开始前放弃后重 Grab）：三项只算当前 Assignment，小计 = 该笔实付（#3014）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    // 同一个签到窗口里走完两轮（atCheckInOpen 退出会把钟拨回，advance
+    // 必须在回调里）：A1 = worker-1 批准 30 元后仍在开始前放弃——Job 回
+    // open、A1 的 Top-up 分录留在账本（开始前放弃不退，#3015 的已知
+    // 问题）；A2 = worker-2 重新 Grab、批准 50 元。两笔批准之间
+    // advance(1000)：分录 at 与 respondedAt 是同一个 now，隔不开就归属
+    // 不到当前 Assignment。
+    await atCheckInOpen(workerRouteState.clock!, job, async () => {
+      const first = await marketplace.grab("worker-1", job.id);
+      await marketplace.checkIn("worker-1", first.id, {
+        beforePhotos: [withCapture(new Uint8Array([1]))],
+        location: CHECK_IN_LOCATION,
+      });
+      await marketplace.proposeVariation("worker-1", first.id, {
+        amount: 3000,
+        note: { text: "Stairs", lang: "en" },
+      });
+      await marketplace.approveVariation("requester-1", first.id);
+      await marketplace.abandon("worker-1", first.id);
+      workerRouteState.clock!.advance(1000);
+      const second = await marketplace.grab("worker-2", job.id);
+      await marketplace.checkIn("worker-2", second.id, {
+        beforePhotos: [withCapture(new Uint8Array([1]))],
+        location: CHECK_IN_LOCATION,
+      });
+      await marketplace.proposeVariation("worker-2", second.id, {
+        amount: 5000,
+        note: { text: "Sanding", lang: "en" },
+      });
+      await marketplace.approveVariation("requester-1", second.id);
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as VariationLoaderData;
+
+    // 三项都出自 A2 那笔 50 元 Variation：追加 5000、追加 Service Fee
+    // 250（5%）、支付手续费 (5000 + 250) × 2.7% = 141.75 → 142 + 固定
+    // 30 = 172；小计 5422 = A2 Top-up 的 amount + fee + paymentFee。
+    // A1 那笔的 150 / 115 混进来就会得到 400 / 287 / 5687。
+    expect(data.approvedVariationCents).toBe(5000);
+    expect(data.variationServiceFeeCents).toBe(250);
+    expect(data.variationPaymentFeeCents).toBe(172);
+    expect(
+      data.approvedVariationCents +
+        data.variationServiceFeeCents +
+        data.variationPaymentFeeCents,
+    ).toBe(5422);
+    // 价格区的发布 Service Fee 仍是发布时的 600：全单追加 Service Fee
+    //（150 + 250）从 row.serviceFeeCents（1000）里减净，A1 的部分只
+    // 不进 Variation 一节、仍要进这个减法。
+    expect(data.publishServiceFeeCents).toBe(600);
+  });
+
   it("满 2 小时未回应、推进还没跑到：variationActionable false（不显示按钮）", async () => {
     // loader 按 new Date() 判断超时（与 action 同源）：系统时间与 fake
     // clock 同步拨动，登录也在同一时间线上（写法同 #601 的超时用例）。
