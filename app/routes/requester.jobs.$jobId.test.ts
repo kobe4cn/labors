@@ -5021,8 +5021,9 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     };
 
     // 网关退了整笔：已退 12000、处理中 0；Call-out Fee（没 Check-in）
-    // 与 Service Fee（Grab 后不退）两行照旧；这张单没有支付手续费
-    // 分录，paymentFeeCents 0（#3020）。
+    // 与 Service Fee（Grab 后不退）两行照旧；支付手续费 Grab 后不退，
+    // 取账本 PAYMENT_FEE 净额：这张单只有发布时的 Payment Fee 分录 370、
+    // 没批准过 Variation，净额就是 370（#3020）。
     expect(data.postGrabCancel).toEqual({
       refundCents: 12000,
       callOutFeeCents: 0,
