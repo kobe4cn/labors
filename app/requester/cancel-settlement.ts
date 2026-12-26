@@ -62,21 +62,24 @@ export function postGrabCancelAmounts(
   return { refundCents, callOutFeeCents, refundLines };
 }
 
-/** 到点过期的展示金额：整单退回的 Job 价格与 Service Fee 各一行。 */
+/** 到点过期的展示金额：整单退回的 Job 价格、Service Fee 与支付手续费
+ * 各一行（支付手续费随整单退款一起退，ADR 0033，#2996）。 */
 export interface ExpiredRefundAmounts {
   readonly jobPriceCents: Cents;
   readonly serviceFeeCents: Cents;
+  readonly paymentFeeCents: Cents;
 }
 
 /**
  * 本 Job 账本里 memo 精确等于 "Refund Secured Amount" / "Refund Service
- * Fee" 的各最后一条的金额（#1574；退款的 memo 见
+ * Fee" / "Refund Payment Fee" 的各最后一条的金额（#1574；退款的 memo 见
  * app/core/job-refund.ts 的 refundEntriesForJob）。取最后一条、不加总：
  * 降价也写这两种分录（先退价差，app/core/marketplace/jobs.ts 的
  * changeJobPrice），最后一条才是过期整单退的那笔；顺序按账本数组的
  * 顺序（PG 按 seq 排，FakeClock 不走时 at 相同，不能按 at 比）。没有
  * "Refund Secured Amount"（没托管过就不退）时返回 null，页面不显示
- * 退款卡；Service Fee 那条没有时是 0。
+ * 退款卡；Service Fee / 支付手续费那条没有时是 0（旧单没有支付手续费
+ * 退款分录）。
  *
  * 调用方必须先确认这是「没人抢、到点过期」的单：开工后 Abandonment
  * 过期的单 Service Fee 不退（ADR 0004），不该显示这张卡；放弃写的那条
@@ -96,6 +99,8 @@ export function expiredRefundAmounts(
     jobPriceCents: secured.amount,
     serviceFeeCents:
       lastRefundEntry(jobId, ledger, "Refund Service Fee")?.amount ?? 0,
+    paymentFeeCents:
+      lastRefundEntry(jobId, ledger, "Refund Payment Fee")?.amount ?? 0,
   };
 }
 
@@ -156,25 +161,29 @@ export function abandonmentRefundLine(
 }
 
 /** 详情页「Refunded」区与 My jobs 列表两格共用的口径（#1872）：已取消、
- *  已过期的单显示当初付的 Job price 与 Service Fee。 */
+ *  已过期的单显示当初付的 Job price、Service Fee 与支付手续费。 */
 export interface RefundCardAmounts {
   readonly jobPrice: RefundCardLine;
   readonly serviceFee: RefundCardLine;
+  readonly paymentFee: RefundCardLine;
 }
 
 /**
- * 退款卡两行的金额与分录 id（#1872）：Grab 前取消与「没人抢、到点
- * 过期」（含开工前放弃回 open 再过期的）返回两行，其余——Grab 后取消
- *（有未放弃的 Assignment，Service Fee 不退，ADR 0004）、开工后放弃而
- * 过期（abandonedAfterStart）、还没记账的状态——返回 null，调用方维持
- * 自己原来的算法。分录 id 是 ledger_entries.id，供 #1852 部分 4 按网关
- * 结果对账。
+ * 退款卡的金额与分录 id（#1872）：Grab 前取消与「没人抢、到点过期」
+ *（含开工前放弃回 open 再过期的）返回三行——Job 价格、Service Fee 与
+ * 支付手续费（支付手续费随整单退款一起退，ADR 0033，#2996），其余——
+ * Grab 后取消（有未放弃的 Assignment，Service Fee 不退，ADR 0004）、
+ * 开工后放弃而过期（abandonedAfterStart）、还没记账的状态——返回 null，
+ * 调用方维持自己原来的算法。分录 id 是 ledger_entries.id，供 #1852
+ * 部分 4 按网关结果对账。
  *
  * Grab 前取消：Job 价格显示取消时的价（Core 保证托管净额等于 price，
  * 详情页一直显示 job.price），id 指向账本里整单退回的那条（降过价的单
  * 是最后一条，金额恰等于当前价）；Service Fee 同 expiredRefundAmounts。
- * 过期：两行金额与 id 都取自账本（expiredRefundAmounts 口径），没有
- * "Refund Secured Amount"（没托管过就不退）时是 null。
+ * 过期：金额与 id 都取自账本（expiredRefundAmounts 口径），没有
+ * "Refund Secured Amount"（没托管过就不退）时是 null。支付手续费那条
+ * 分录没有时（旧单，#2996）金额是 0、id 为 undefined——页面按三格
+ * 全 0 不显示这一行。
  */
 export function refundCardAmounts(
   job: Pick<Job, "id" | "status" | "price" | "timeWindow">,
@@ -184,8 +193,9 @@ export function refundCardAmounts(
   // 与详情页找未放弃 Assignment 的方法一致（job-rows、cancelJob 同）：
   // 有未放弃的就是 Grab 后取消，Job 已 cancelled 也不显示整单退款卡。
   // 已判 No-show 的行不算当前 Assignment（#2603）：那笔取消走的是
-  // 全额退款（含 Service Fee，ADR 0022），写的是 refundEntriesForJob
-  // 的两种分录，取消后照 Grab 前取消显示同一张两行全退卡。
+  // 全额退款（含 Service Fee 与支付手续费，ADR 0022 / 0033），写的是
+  // refundEntriesForJob 的三种分录，取消后照 Grab 前取消显示同一张
+  // 三行全退卡。
   const hasActiveAssignment = assignments.some(
     (a) =>
       a.jobId === job.id &&
@@ -194,10 +204,16 @@ export function refundCardAmounts(
   );
   const secured = lastRefundEntry(job.id, ledger, "Refund Secured Amount");
   const fee = lastRefundEntry(job.id, ledger, "Refund Service Fee");
+  const paymentFee = lastRefundEntry(job.id, ledger, "Refund Payment Fee");
+  const paymentFeeLine: RefundCardLine = {
+    cents: paymentFee?.amount ?? 0,
+    ledgerEntryId: paymentFee?.id,
+  };
   if (job.status === "cancelled" && !hasActiveAssignment) {
     return {
       jobPrice: { cents: job.price, ledgerEntryId: secured?.id },
       serviceFee: { cents: fee?.amount ?? 0, ledgerEntryId: fee?.id },
+      paymentFee: paymentFeeLine,
     };
   }
   if (job.status === "expired" && !abandonedAfterStart(job, assignments)) {
@@ -207,6 +223,7 @@ export function refundCardAmounts(
     return {
       jobPrice: { cents: secured.amount, ledgerEntryId: secured.id },
       serviceFee: { cents: fee?.amount ?? 0, ledgerEntryId: fee?.id },
+      paymentFee: paymentFeeLine,
     };
   }
   return null;

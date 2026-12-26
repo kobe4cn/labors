@@ -22,7 +22,9 @@ import {
 } from "../test/markup";
 
 /** 退款卡下发数据（#1875）：每行按网关结果拆 Refunded / Refund
- *  processing 两格，只有金额、没有网关原始记录。 */
+ *  processing 两格，只有金额、没有网关原始记录。paymentFee 是支付手续费
+ *  一行（ADR 0033，#2996）；可选——旧夹具（没有这笔分录的单）不写它，
+ *  页面维持两行。 */
 interface RefundCardData {
   jobPrice: {
     refundedCents: number;
@@ -30,6 +32,11 @@ interface RefundCardData {
     notAutoRefundedCents: number;
   };
   serviceFee: {
+    refundedCents: number;
+    processingCents: number;
+    notAutoRefundedCents: number;
+  };
+  paymentFee?: {
     refundedCents: number;
     processingCents: number;
     notAutoRefundedCents: number;
@@ -2391,7 +2398,9 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     status: "cancelled",
     canEdit: false,
     canCancel: false,
-    // 网关退款已派发（gateway_refunds 两条都有）：全部显示 Refunded（#1875）。
+    // 网关退款已派发（gateway_refunds 两条都有）：全部显示 Refunded
+    //（#1875）。不带 paymentFee：旧单（没有 Refund Payment Fee 分录）
+    // 的两行卡，第三行用例自己带（#2996）。
     refund: {
       jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
       serviceFee: { refundedCents: 630, processingCents: 0, notAutoRefundedCents: 0 },
@@ -2564,6 +2573,71 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     expect(html).not.toContain("NZ$129.00");
     // 全部已退（网关退款已派发）时没有「Refund processing」区（#1875）。
     expect(textsOf(html, "h2")).not.toContain("Refund processing");
+    // 没有 Refund Payment Fee 分录的旧单只有两行：退款卡里没有支付
+    // 手续费行（#2996；先定位退款卡再否定断言，#1101）。
+    const cards = cardContents(html).filter((card) =>
+      textsOf(card, "h2").includes("Refunded"),
+    );
+    expect(cards).toHaveLength(1);
+    expect(priceRows(cards[0]!)).toEqual([
+      ["Job price", "NZ$120.00"],
+      ["Service Fee", "NZ$6.30"],
+    ]);
+    expect(cards[0]!).not.toContain("Payment Fee");
+  });
+
+  it("已取消：退款区三行金额分开显示（含支付手续费，ADR 0004 / 0033，#2996）", () => {
+    const html = renderDetail({
+      ...CANCELLED,
+      refund: {
+        jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
+        serviceFee: { refundedCents: 630, processingCents: 0, notAutoRefundedCents: 0 },
+        paymentFee: { refundedCents: 370, processingCents: 0, notAutoRefundedCents: 0 },
+      },
+    });
+
+    // 退款卡存在且唯一（#1101：否定断言前先定位目标）。
+    const cards = cardContents(html).filter((card) =>
+      textsOf(card, "h2").includes("Refunded"),
+    );
+    expect(cards).toHaveLength(1);
+    // 三行各自标签与金额按元素断言（#1101）：Job 价格、Service Fee、
+    // 支付手续费（ADR 0033 随整单退款一起退）。
+    expect(priceRows(cards[0]!)).toEqual([
+      ["Job price", "NZ$120.00"],
+      ["Service Fee", "NZ$6.30"],
+      ["Payment Fee", "NZ$3.70"],
+    ]);
+    // 不加合计行（ADR 0004，#783）：三行之和 NZ$129.70 只该出现在测试
+    // 断言里，不出现在卡里。
+    expect(cards[0]!).not.toContain("Total due");
+    expect(cards[0]!).not.toContain("NZ$129.70");
+  });
+
+  it("已取消：支付手续费退款还在处理中时落在 Refund processing 区（#2996）", () => {
+    const html = renderDetail({
+      ...CANCELLED,
+      refund: {
+        jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
+        serviceFee: { refundedCents: 630, processingCents: 0, notAutoRefundedCents: 0 },
+        paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
+      },
+    });
+
+    // Refunded 区只有两行，处理中区单独一行（金额 NZ$3.70）。
+    const refundedCards = cardContents(html).filter((card) =>
+      textsOf(card, "h2").includes("Refunded"),
+    );
+    expect(refundedCards).toHaveLength(1);
+    expect(priceRows(refundedCards[0]!)).toEqual([
+      ["Job price", "NZ$120.00"],
+      ["Service Fee", "NZ$6.30"],
+    ]);
+    const processingCards = cardContents(html).filter((card) =>
+      textsOf(card, "h2").includes("Refund processing"),
+    );
+    expect(processingCards).toHaveLength(1);
+    expect(priceRows(processingCards[0]!)).toEqual([["Payment Fee", "NZ$3.70"]]);
   });
 
   it("Grab 前取消：「Amount at publish」卡显示发布时的 Job 价格与 Service Fee，卡里没有合计（#695 拆 4d-4，ADR 0004）", () => {

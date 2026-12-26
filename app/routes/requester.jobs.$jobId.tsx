@@ -628,6 +628,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       : {
           jobPrice: refundLineOf(refundCard.jobPrice, outcomes),
           serviceFee: refundLineOf(refundCard.serviceFee, outcomes),
+          // 支付手续费随整单退款一起退（ADR 0033，#2996）：旧单没有
+          // 这笔分录时三格都是 0，页面不显示第三行。
+          paymentFee: refundLineOf(refundCard.paymentFee, outcomes),
         };
   // Grab 后取消卡的退回行按网关结果拆两格加总（#1876）：金额口径仍是
   // 账本分录的合计，多笔分录逐行配对后相加。只下发金额数字（loader
@@ -2673,6 +2676,16 @@ export default function RequesterJobDetailPage() {
       : [
           { label: priceLabels.jobPrice, ...refund.jobPrice },
           { label: priceLabels.serviceFee, ...refund.serviceFee },
+          // 支付手续费随整单退款一起退（ADR 0033，#2996）：有三笔格金额
+          // 才显示这一行，旧单（没有 Refund Payment Fee 分录）三格都是
+          // 0，维持两行。照旧分开展示、不加合计行（ADR 0004）。
+          ...(refund.paymentFee !== undefined &&
+          refund.paymentFee.refundedCents +
+            refund.paymentFee.processingCents +
+            refund.paymentFee.notAutoRefundedCents >
+            0
+            ? [{ label: priceLabels.paymentFee, ...refund.paymentFee }]
+            : []),
         ];
   const partialRefundLines = refundCardLines.filter(
     (line) => line.notAutoRefundedCents > 0,
@@ -3765,9 +3778,10 @@ export default function RequesterJobDetailPage() {
         </Card>
       )}
       {/* Grab 前取消成功（302 回本页、loader 重读）后，以及没人抢、到点
-          过期的单（#1574）显示退款金额：Job 价格与 Service Fee 分两行
-          （ADR 0004），净额来自账本；按网关结果拆成 Refunded、终态差额
-          与 Refund processing 三区（#1875，#2335）。 */}
+          过期的单（#1574）显示退款金额：Job 价格、Service Fee 与支付
+          手续费（有 Refund Payment Fee 分录的单，ADR 0033；旧单两行）
+          分行显示（ADR 0004），净额来自账本；按网关结果拆成 Refunded、
+          终态差额与 Refund processing 三区（#1875，#2335）。 */}
       {showRefundedCard && (
         <Card>
           <h2 className="text-base font-semibold">
