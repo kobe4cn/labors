@@ -580,6 +580,7 @@ const BAD_INTENTS: ReadonlyArray<readonly [string, (form: FormData) => void]> = 
 const FROM_SUFFIXES: readonly string[] = [
   "?from=ALL",
   "?from=%20all",
+  "?from=all%20",
   "?from=%09all",
   "?from=%0Aall",
   "?from=%0Dall",
