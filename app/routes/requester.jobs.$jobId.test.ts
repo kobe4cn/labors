@@ -92,7 +92,8 @@ vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
 vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
 
 /** 详情页退款卡下发的数据（#1875，#2335）：每行按网关结果拆 Refunded /
- *  Refund processing / 终态差额三格，只有金额、没有网关原始记录。 */
+ *  Refund processing / 终态差额三格，只有金额、没有网关原始记录。
+ *  paymentFee 是支付手续费一行（ADR 0033，#2996）：旧单三格都是 0。 */
 interface RefundCardData {
   jobPrice: {
     refundedCents: number;
@@ -100,6 +101,11 @@ interface RefundCardData {
     notAutoRefundedCents: number;
   };
   serviceFee: {
+    refundedCents: number;
+    processingCents: number;
+    notAutoRefundedCents: number;
+  };
+  paymentFee: {
     refundedCents: number;
     processingCents: number;
     notAutoRefundedCents: number;
@@ -4447,7 +4453,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     expect(data.paymentAvailable).toBe(false);
   });
 
-  it("cancelled：refund 下发 Job 价格与整笔退掉的 Service Fee", async () => {
+  it("cancelled：refund 下发 Job 价格、整笔退掉的 Service Fee 与支付手续费三行（ADR 0033，#2996）", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const job = await publishMyJob(marketplace);
     await marketplace.cancelJob("requester-1", job.id);
@@ -4457,17 +4463,90 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
     )) as { refund: RefundCardData | null };
 
-    // general-repair 跟随全局（#2884），生效 5% + NZ$0：12000 → 600，取消整单退。
+    // general-repair 跟随全局（#2884），生效 5% + NZ$0：12000 → 600，
+    // 支付手续费初始费率 370（#2967），取消整单三项一起退（ADR 0033）。
     expect(data.refund).toEqual({
       // 还没有网关退款记录（调度没推进）：应退金额全部显示为处理中
       //（#1875）。
       jobPrice: { refundedCents: 0, processingCents: 12000, notAutoRefundedCents: 0 },
       serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
+      paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
+    });
+    // 三行之和与账本三笔退款分录（含 PAYMENT_FEE→REQUESTER 的 Refund
+    // Payment Fee）之和一致：12970。
+    const refundSum = (await workerRouteState.repo!.listLedgerEntries())
+      .filter(
+        (entry) =>
+          entry.jobId === job.id &&
+          entry.to.startsWith("REQUESTER:") &&
+          entry.memo.startsWith("Refund "),
+      )
+      .reduce((sum, entry) => sum + entry.amount, 0);
+    expect(refundSum).toBe(12_970);
+    expect(
+      data.refund!.jobPrice.processingCents +
+        data.refund!.serviceFee.processingCents +
+        data.refund!.paymentFee.processingCents,
+    ).toBe(refundSum);
+  });
+
+  it("cancelled：没有支付手续费退款分录的旧单（手工入账）paymentFee 三格都是 0（#2996）", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    // seedMyJob 直接 saveJob：没有付款记录、没有支付手续费分录，手工补
+    // 托管与 Service Fee 的退款分录（照 refundEntriesForJob 的两种 memo）。
+    const job = await seedMyJob(repo);
+    const at = new Date("2027-01-01T00:00:00Z");
+    await repo.appendLedgerEntry({
+      at,
+      from: "REQUESTER:requester-1",
+      to: `SECURED:${job.id}`,
+      amount: 12000,
+      jobId: job.id,
+      memo: "Secured Amount",
+    });
+    await repo.appendLedgerEntry({
+      at,
+      from: "REQUESTER:requester-1",
+      to: "FEE",
+      amount: 600,
+      jobId: job.id,
+      memo: "Service Fee",
+    });
+    await repo.appendLedgerEntry({
+      at,
+      from: `SECURED:${job.id}`,
+      to: "REQUESTER:requester-1",
+      amount: 12000,
+      jobId: job.id,
+      memo: "Refund Secured Amount",
+    });
+    await repo.appendLedgerEntry({
+      at,
+      from: "FEE",
+      to: "REQUESTER:requester-1",
+      amount: 600,
+      jobId: job.id,
+      memo: "Refund Service Fee",
+    });
+    const current = await repo.getJob(job.id);
+    await repo.updateJob({ ...current!, status: "cancelled" });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { refund: RefundCardData | null };
+
+    // 两行照旧；支付手续费一行三格都是 0（页面不显示第三行）。
+    expect(data.refund).toEqual({
+      jobPrice: { refundedCents: 0, processingCents: 12000, notAutoRefundedCents: 0 },
+      serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
+      paymentFee: { refundedCents: 0, processingCents: 0, notAutoRefundedCents: 0 },
     });
   });
 
-  /** 取消一张单并返回两条退款分录的 id（Job 价格、Service Fee 各一），
-   *  供按 ledgerEntryId 造网关退款 / 差额记录（#1875）。 */
+  /** 取消一张单并返回退款分录的 id（Job 价格、Service Fee、支付手续费
+   *  各一），供按 ledgerEntryId 造网关退款 / 差额记录（#1875）。 */
   async function cancelledWithRefundEntryIds() {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const job = await publishMyJob(marketplace);
@@ -4484,6 +4563,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       jobId: job.id,
       priceEntryId: byMemo("Refund Secured Amount"),
       feeEntryId: byMemo("Refund Service Fee"),
+      paymentFeeEntryId: byMemo("Refund Payment Fee"),
     };
   }
 
@@ -4505,14 +4585,22 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     });
   }
 
-  it("gateway_refund_parts 每条分录按资金来源退满：两行都显示 Refunded、处理中为 0（#2090）", async () => {
-    const { requesterJobDetail, cookie, jobId, priceEntryId, feeEntryId } =
-      await cancelledWithRefundEntryIds();
-    // 价格和 Service Fee 两条分录各自拆到两笔 PI，各自和自己的分录金额比。
+  it("gateway_refund_parts 每条分录按资金来源退满：三行都显示 Refunded、处理中为 0（#2090，#2996）", async () => {
+    const {
+      requesterJobDetail,
+      cookie,
+      jobId,
+      priceEntryId,
+      feeEntryId,
+      paymentFeeEntryId,
+    } = await cancelledWithRefundEntryIds();
+    // 价格和 Service Fee 两条分录各自拆到两笔 PI，各自和自己的分录金额比；
+    // 支付手续费分录整笔一笔退（#2996）。
     await recordPart(priceEntryId, jobId, "pi_original", 10000);
     await recordPart(priceEntryId, jobId, "pi_top_up", 2000);
     await recordPart(feeEntryId, jobId, "pi_original", 500);
     await recordPart(feeEntryId, jobId, "pi_top_up", 130);
+    await recordPart(paymentFeeEntryId, jobId, "pi_original", 370);
 
     const data = (await requesterJobDetail.loader(
       getDetailLoaderArgs(jobId, { Cookie: cookie }),
@@ -4521,6 +4609,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     expect(data.refund).toEqual({
       jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
       serviceFee: { refundedCents: 600, processingCents: 0, notAutoRefundedCents: 0 },
+      paymentFee: { refundedCents: 370, processingCents: 0, notAutoRefundedCents: 0 },
     });
     // parts 只把汇总金额带进 loader 数据，网关原始字段不下发。
     expect(JSON.stringify(data.refund)).not.toContain("paymentIntentId");
@@ -4543,6 +4632,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     expect(data.refund).toEqual({
       jobPrice: { refundedCents: 10000, processingCents: 2000, notAutoRefundedCents: 0 },
       serviceFee: { refundedCents: 600, processingCents: 0, notAutoRefundedCents: 0 },
+      paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
     });
   });
 
@@ -4567,12 +4657,19 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     expect(data.refund).toEqual({
       jobPrice: { refundedCents: 9000, processingCents: 0, notAutoRefundedCents: 3000 },
       serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
+      paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
     });
   });
 
-  it("gateway_refunds 有两条分录的记录：refund 两行都按实际退款金额显示 Refunded（#1875）", async () => {
-    const { requesterJobDetail, cookie, jobId, priceEntryId, feeEntryId } =
-      await cancelledWithRefundEntryIds();
+  it("gateway_refunds 有三条分录的记录：refund 三行都按实际退款金额显示 Refunded（#1875，#2996）", async () => {
+    const {
+      requesterJobDetail,
+      cookie,
+      jobId,
+      priceEntryId,
+      feeEntryId,
+      paymentFeeEntryId,
+    } = await cancelledWithRefundEntryIds();
     const repo = workerRouteState.repo!;
     await repo.recordGatewayRefund({
       ledgerEntryId: priceEntryId,
@@ -4588,6 +4685,13 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       amount: 600,
       reference: "re_2",
     });
+    await repo.recordGatewayRefund({
+      ledgerEntryId: paymentFeeEntryId,
+      jobId,
+      paymentIntentId: "pi_1",
+      amount: 370,
+      reference: "re_3",
+    });
 
     const data = (await requesterJobDetail.loader(
       getDetailLoaderArgs(jobId, { Cookie: cookie }),
@@ -4596,6 +4700,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     expect(data.refund).toEqual({
       jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
       serviceFee: { refundedCents: 600, processingCents: 0, notAutoRefundedCents: 0 },
+      paymentFee: { refundedCents: 370, processingCents: 0, notAutoRefundedCents: 0 },
     });
     // 只下发两格金额：网关原始记录（paymentIntentId、reference）和
     // shortfall 等内部字样不进 Requester 页面（#1875）。
@@ -4636,13 +4741,14 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     expect(data.refund).toEqual({
       jobPrice: { refundedCents: 0, processingCents: 12000, notAutoRefundedCents: 0 },
       serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
+      paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
     });
     // 状态词与 gatewayStatus 字段不下发（#1875：内部字样不进页面）
     expect(JSON.stringify(data.refund)).not.toContain("gatewayStatus");
     expect(JSON.stringify(data.refund)).not.toContain("pending");
 
     // Stripe 确认 succeeded（created 更晚的 refund.updated）后刷新：
-    // 与现有显示一致，全部 Refunded
+    // 价格行翻 Refunded，其余两行没有网关记录、照旧处理中
     await repo.recordGatewayRefundEvent({
       refundId: "re_pending",
       paymentIntentId: "pi_1",
@@ -4657,6 +4763,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     expect(confirmed.refund).toEqual({
       jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
       serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
+      paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
     });
   });
 
@@ -4689,9 +4796,10 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     expect(data.refund).toEqual({
       jobPrice: { refundedCents: 0, processingCents: 12000, notAutoRefundedCents: 0 },
       serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
+      paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
     });
 
-    // 确认 succeeded 后：与现有显示一致，全部 Refunded
+    // 确认 succeeded 后：价格行翻 Refunded，其余两行照旧处理中
     await repo.recordGatewayRefundEvent({
       refundId: "re_part_pending",
       paymentIntentId: "pi_original",
@@ -4706,6 +4814,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     expect(confirmed.refund).toEqual({
       jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
       serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
+      paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
     });
   });
 
@@ -4753,6 +4862,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       expect(data.refund).toEqual({
         jobPrice: { refundedCents: 0, processingCents: 12000, notAutoRefundedCents: 0 },
         serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
+        paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
       });
       expect(JSON.stringify(data.refund)).not.toContain(status);
     },
@@ -4831,6 +4941,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     expect(data.refund).toEqual({
       jobPrice: { refundedCents: 9000, processingCents: 0, notAutoRefundedCents: 3000 },
       serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
+      paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
     });
   });
 
@@ -4853,6 +4964,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     expect(data.refund).toEqual({
       jobPrice: { refundedCents: 0, processingCents: 0, notAutoRefundedCents: 12000 },
       serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
+      paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
     });
   });
 
@@ -5144,11 +5256,13 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
     )) as { refund: RefundCardData | null };
 
-    // 取消退的是净额 550（= 11000 的费率重算），不是 50 + 550 的和。
+    // 取消退的是净额 550（= 11000 的费率重算），不是 50 + 550 的和；
+    // 支付手续费降价不重算，照发布时的 370 整笔退（ADR 0033）。
     expect(data.refund).toEqual({
       // 网关退款同样还没派发：应退金额全部显示为处理中（#1875）。
       jobPrice: { refundedCents: 0, processingCents: 11000, notAutoRefundedCents: 0 },
       serviceFee: { refundedCents: 0, processingCents: 550, notAutoRefundedCents: 0 },
+      paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
     });
   });
 
@@ -5226,10 +5340,11 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       jobPriceCents: 12000,
       serviceFeeCents: 600,
     });
-    // 退款区照旧：退的是取消时的净额 11000 / 550（#1875）。
+    // 退款区照旧：退的是取消时的净额 11000 / 550，加支付手续费 370（#1875）。
     expect(data.refund).toEqual({
       jobPrice: { refundedCents: 0, processingCents: 11000, notAutoRefundedCents: 0 },
       serviceFee: { refundedCents: 0, processingCents: 550, notAutoRefundedCents: 0 },
+      paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
     });
   });
 
@@ -5350,8 +5465,9 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
 
     expect(data.status).toBe("expired");
     expect(data.abandonedAfterStart).toBeNull();
-    // 金额取自账本的退款分录（过期整单退，含 Service Fee）：12000 与 600；
-    // 另有一笔支付手续费退款 370（初始费率，#2967），不进 refund 卡片。
+    // 金额取自账本的退款分录（过期整单退，含 Service Fee）：12000 与 600，
+    // 支付手续费退款 370（初始费率，#2967）照三行一起下发（ADR 0033，
+    // #2996）。
     const entries = (await workerRouteState.repo!.listLedgerEntries()).filter(
       (entry) => entry.jobId === job.id && entry.memo.startsWith("Refund "),
     );
@@ -5365,10 +5481,11 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       //（#1875）。
       jobPrice: { refundedCents: 0, processingCents: 12000, notAutoRefundedCents: 0 },
       serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
+      paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
     });
   });
 
-  it("降价后过期：refund 两项都取最后一条退款分录（过期那笔），不是改价的那笔、也不加总（#1574）", async () => {
+  it("降价后过期：refund 三项都取最后一条退款分录（过期那笔），不是改价的那笔、也不加总（#1574，#2996）", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const job = await publishMyJob(marketplace);
     // 降价到 11000：先退价差 1000、Service Fee 差额 50（memo 与过期退款
@@ -5386,9 +5503,11 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
 
     expect(data.status).toBe("expired");
     expect(data.refund).toEqual({
-      // 网关退款同样还没派发：应退金额全部显示为处理中（#1875）。
+      // 网关退款同样还没派发：应退金额全部显示为处理中（#1875）；支付
+      // 手续费降价不重算，照发布时的 370 整笔退（ADR 0033）。
       jobPrice: { refundedCents: 0, processingCents: 11000, notAutoRefundedCents: 0 },
       serviceFee: { refundedCents: 0, processingCents: 550, notAutoRefundedCents: 0 },
+      paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
     });
   });
 
@@ -5418,9 +5537,10 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     expect(data.abandonedAfterStart).toBeNull();
     expect(data.refund).toEqual({
       // 还没有网关退款记录（调度没推进）：应退金额全部显示为处理中
-      //（#1875）。
+      //（#1875）；支付手续费一并退（ADR 0033，#2996）。
       jobPrice: { refundedCents: 0, processingCents: 12000, notAutoRefundedCents: 0 },
       serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
+      paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
     });
   });
 
@@ -5986,7 +6106,7 @@ describe("/requester/jobs/:jobId：No-show 后取消（#2602）", () => {
     );
 
     // 取消后的页面：没有「退款 0」的 Grab 后取消金额卡（postGrabCancel
-    // 按 noShowAt 排除）；退款卡换成两行全退（#2603，refundCardAmounts
+    // 按 noShowAt 排除）；退款卡换成三行全退（#2603，refundCardAmounts
     // 把 No-show 行视为非当前 Assignment），金额与取消前确认块一致。
     const data = (await requesterJobDetail.loader(
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
@@ -5996,12 +6116,13 @@ describe("/requester/jobs/:jobId：No-show 后取消（#2602）", () => {
       refund: {
         jobPrice: { refundedCents: number };
         serviceFee: { refundedCents: number };
+        paymentFee: { refundedCents: number };
       } | null;
     };
     expect(data.status).toBe("cancelled");
     expect(data.postGrabCancel).toBeNull();
-    // 网关还没退（测试里没有退款派发记录）：两行都是处理中，金额各是
-    // SECURED / FEE 净额（页面显示 Refund processing 区）。
+    // 网关还没退（测试里没有退款派发记录）：三行都是处理中，金额各是
+    // SECURED / FEE / 支付手续费净额（页面显示 Refund processing 区）。
     expect(data.refund).toEqual({
       jobPrice: {
         refundedCents: 0,
@@ -6011,6 +6132,11 @@ describe("/requester/jobs/:jobId：No-show 后取消（#2602）", () => {
       serviceFee: {
         refundedCents: 0,
         processingCents: 600,
+        notAutoRefundedCents: 0,
+      },
+      paymentFee: {
+        refundedCents: 0,
+        processingCents: 370,
         notAutoRefundedCents: 0,
       },
     });
@@ -14947,6 +15073,9 @@ describe("/requester/jobs/:jobId 页面：failed / canceled 退款显示「退�
       entries.filter((entry) => entry.memo === "Refund Secured Amount").at(-1)!
         .id,
       entries.filter((entry) => entry.memo === "Refund Service Fee").at(-1)!.id,
+      // 支付手续费分录的退款同样作废重派（ADR 0033，#2996）：不作废的
+      // 话第三行停在处理中，页面翻不回「已退款」。
+      entries.filter((entry) => entry.memo === "Refund Payment Fee").at(-1)!.id,
     ]) {
       await marketplace.voidGatewayRefund({
         jobId: job.id,
@@ -14960,7 +15089,7 @@ describe("/requester/jobs/:jobId 页面：failed / canceled 退款显示「退�
     // 下一轮重新派发：spy 改回 succeeded（publish 的即时付款在 fake 上
     // 留的 intent 不是 succeeded，真实替身会拒退；sync 成功不写事件，
     // 与「Stripe 确认成功」在显示上同一条路），新退款不带 failed 状态，
-    // 两行都显示已退。
+    // 三行都显示已退。
     vi.spyOn(workerRouteState.gateway!, "refund").mockResolvedValue({
       reference: "re_redispatched",
       status: "succeeded",

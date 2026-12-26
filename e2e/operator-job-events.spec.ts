@@ -577,8 +577,9 @@ const CHECKED_IN_CANCEL: CancelExpectation = {
   },
 };
 
-/** 场景 ② 的全额退款 = 价格 12000 + Service Fee 600（SECURED 与 FEE 都
- *  退，ADR 0022）；相关人是系统文案，不显示 Worker 或 Requester 名。 */
+/** 场景 ② 的全额退款 = 价格 12000 + Service Fee 600 + 支付手续费 370
+ *  （SECURED、FEE 与 PAYMENT_FEE 三项都退，ADR 0022 / 0033，#2996）；
+ *  相关人是系统文案，不显示 Worker 或 Requester 名。 */
 const AUTO_CANCEL: CancelExpectation = {
   labels: {
     en: ["Grab", "No-show", "Cancelled"],
@@ -589,19 +590,19 @@ const AUTO_CANCEL: CancelExpectation = {
     "zh-CN": ["E2E Worker C", "E2E Worker C", "系统自动取消（No-show）"],
   },
   details: {
-    en: ["—", "—", "Refund NZ$126.00 · Full refund"],
-    "zh-CN": ["—", "—", "退款 NZ$126.00 · 全额退款"],
+    en: ["—", "—", "Refund NZ$129.70 · Full refund"],
+    "zh-CN": ["—", "—", "退款 NZ$129.70 · 全额退款"],
   },
 };
 
 /** Grab 前取消：没有 Assignment，只有取消一行；退款 = 价格 12000 +
- *  Service Fee 600，不含 Call-out。 */
+ *  Service Fee 600 + 支付手续费 370（ADR 0033，#2996），不含 Call-out。 */
 const PRE_GRAB_CANCEL: CancelExpectation = {
   labels: { en: ["Cancelled"], "zh-CN": ["取消"] },
   persons: { en: ["E2E Requester"], "zh-CN": ["E2E Requester"] },
   details: {
-    en: ["Refund NZ$126.00 · Full refund"],
-    "zh-CN": ["退款 NZ$126.00 · 全额退款"],
+    en: ["Refund NZ$129.70 · Full refund"],
+    "zh-CN": ["退款 NZ$129.70 · 全额退款"],
   },
 };
 
