@@ -1,14 +1,16 @@
-// jobEventTimeline 的业务规则（#2821/#2824，运营 Job 详情页「事件记录」）：
-// 一张 Job 全部 Assignment 的事件按时间正序合并成一条时间线，同一时刻按
-// 票面列出的顺序（Grab → Check-in → 完工凭证 → 放弃 → No-show → No-show
-// 撤销 → 重新放出 → 取消）；放弃分档、自动 Grab 标注、定位视图原样带上
-// （视图由调用方算好传入，本函数不算距离）。已取消的单从账本推导出一条
-// 取消事件（#2824：谁取消、何时、退款与 Call-out 金额）。逐条断言事件
-// 种类与顺序，不只断言长度。
+// jobEventTimeline 的业务规则（#2821/#2824/#3024，运营 Job 详情页「事件
+// 记录」）：一张 Job 全部 Assignment 的事件按时间正序合并成一条时间线，
+// 同一时刻按票面列出的顺序（Grab → Check-in → 完工凭证 → 放弃 → No-show
+// → No-show 撤销 → Dispute 各动作 → 返修申请各动作 → 重新放出 → 取消）；
+// 放弃分档、自动 Grab 标注、定位视图原样带上（视图由调用方算好传入，本
+// 函数不算距离）。已取消的单从账本推导出一条取消事件（#2824：谁取消、
+// 何时、退款与 Call-out 金额）。逐条断言事件种类与顺序，不只断言长度。
 import { describe, expect, it } from "vitest";
 
+import type { DisputeRecord } from "../core/dispute";
 import type { LedgerEntry } from "../core/ledger";
 import type { Assignment, Job, JobStatus } from "../core/ports";
+import type { WarrantyClaim } from "../core/warranty-claim";
 import {
   jobEventTimeline,
   type AssignmentLocationViews,
@@ -50,6 +52,8 @@ function timeline(
   ledger: readonly LedgerEntry[] = [],
   overturnedAtById: ReadonlyMap<string, Date> = new Map(),
   locationViews: ReadonlyMap<string, AssignmentLocationViews> = new Map(),
+  disputeById: ReadonlyMap<string, DisputeRecord> = new Map(),
+  claimsById: ReadonlyMap<string, readonly WarrantyClaim[]> = new Map(),
 ): OperatorJobEvent[] {
   return jobEventTimeline(
     {
@@ -65,6 +69,8 @@ function timeline(
     ledger,
     overturnedAtById,
     locationViews,
+    disputeById,
+    claimsById,
   );
 }
 
@@ -74,6 +80,16 @@ function summarize(events: OperatorJobEvent[]) {
     kind: event.kind,
     at: event.at,
     workerId: "workerId" in event ? event.workerId : undefined,
+  }));
+}
+
+/** #3024 的精简视图：种类、时刻、操作人（actor 行）或系统标记。 */
+function actorSummarize(events: OperatorJobEvent[]) {
+  return events.map((event) => ({
+    kind: event.kind,
+    at: event.at,
+    actorId: "actorId" in event ? event.actorId : undefined,
+    system: "system" in event ? true : undefined,
   }));
 }
 
@@ -554,5 +570,232 @@ describe("jobEventTimeline 的取消事件（#2824）", () => {
     );
 
     expect(events.filter((event) => event.kind === "cancel")).toEqual([]);
+  });
+});
+
+// #3024：Dispute 与返修申请的事件行——一行一个留痕动作，相关人取记录上
+// 的操作人；没有操作人的系统行（打回到期自动转 disputed、返修申请超时
+// 关闭）不带 actorId。逐条断言种类、时刻、操作人。
+describe("jobEventTimeline 的 Dispute 与返修事件（#3024）", () => {
+  const T_RAISE = new Date("2027-01-09T02:00:00Z");
+  const T_RESPOND = new Date("2027-01-09T04:00:00Z");
+  const T_REWORK = new Date("2027-01-09T06:00:00Z");
+  const T_SUBMIT = new Date("2027-01-09T10:00:00Z");
+  const T_REPAIR = new Date("2027-01-09T11:00:00Z");
+  const T_CONFIRM = new Date("2027-01-09T12:00:00Z");
+  const T_CLOSE = new Date("2027-01-09T14:00:00Z");
+
+  /** DisputeRecord 的最小形状（调用方从 disputes.get 拿到什么就传什么）。 */
+  function dispute(overrides: Partial<DisputeRecord> = {}): DisputeRecord {
+    return {
+      assignmentId: "a-1",
+      jobId: "job-1",
+      photoRefs: [],
+      ...overrides,
+    };
+  }
+
+  /** WarrantyClaim 的最小形状（status 缺省 open）。 */
+  function claim(
+    overrides: Partial<WarrantyClaim> & { id: string },
+  ): WarrantyClaim {
+    return {
+      assignmentId: "a-1",
+      jobId: "job-1",
+      requesterId: "requester-1",
+      workerId: "worker-1",
+      description: { text: "Broken hinge", lang: "en" },
+      status: "open",
+      raisedAt: T_RAISE,
+      repairPhotoRefs: [],
+      ...overrides,
+    };
+  }
+
+  function warrantyTimeline(
+    claims: readonly WarrantyClaim[],
+    overrides: Partial<Assignment> = {},
+  ): OperatorJobEvent[] {
+    return timeline(
+      {},
+      [assignment({ id: "a-1", ...overrides })],
+      [],
+      new Map(),
+      new Map(),
+      new Map(),
+      new Map([["a-1", claims]]),
+    );
+  }
+
+  function disputeTimeline(record: DisputeRecord): OperatorJobEvent[] {
+    return timeline(
+      {},
+      [assignment({ id: "a-1", disputedAt: T_RAISE })],
+      [],
+      new Map(),
+      new Map(),
+      new Map([["a-1", record]]),
+    );
+  }
+
+  it("Warranty Claim 提出、响应、提交返修、关闭四行按时间排，相关人分别是发单方、Worker、Worker、发单方", () => {
+    const events = warrantyTimeline([
+      claim({
+        id: "w-1",
+        status: "closed",
+        respondedAt: T_RESPOND,
+        repairSubmittedAt: T_REPAIR,
+        closedAt: T_CLOSE,
+      }),
+    ]);
+
+    expect(actorSummarize(events)).toEqual([
+      { kind: "grab", at: T_GRAB_1, actorId: undefined, system: undefined },
+      {
+        kind: "warrantyRaised",
+        at: T_RAISE,
+        actorId: "requester-1",
+        system: undefined,
+      },
+      {
+        kind: "warrantyResponded",
+        at: T_RESPOND,
+        actorId: "worker-1",
+        system: undefined,
+      },
+      {
+        kind: "warrantyRepairSubmitted",
+        at: T_REPAIR,
+        actorId: "worker-1",
+        system: undefined,
+      },
+      {
+        kind: "warrantyClosed",
+        at: T_CLOSE,
+        actorId: "requester-1",
+        system: undefined,
+      },
+    ]);
+  });
+
+  it("返修申请被拒（refused）：响应行在、没有关闭行（结束时刻就是响应时刻）", () => {
+    const events = warrantyTimeline([
+      claim({ id: "w-1", status: "refused", respondedAt: T_RESPOND }),
+    ]);
+
+    // 先确认响应行存在，再断言没有关闭行（否定断言不空过，#1101）。
+    expect(events.some((e) => e.kind === "warrantyResponded")).toBe(true);
+    expect(events.filter((e) => e.kind === "warrantyClosed")).toEqual([]);
+  });
+
+  it("返修申请超时（timedOut）关闭：关闭行的相关人是系统行、没有 actorId", () => {
+    const events = warrantyTimeline([
+      claim({ id: "w-1", status: "timedOut", closedAt: T_CLOSE }),
+    ]);
+
+    const closed = events.find((e) => e.kind === "warrantyClosed");
+    expect(closed).toEqual({
+      at: T_CLOSE,
+      kind: "warrantyClosed",
+      system: true,
+    });
+    expect(closed).not.toHaveProperty("actorId");
+  });
+
+  it("资金类裁决：财务确认与裁决生效同刻时确认排前；裁决生效的相关人是裁决提交人", () => {
+    const events = disputeTimeline(
+      dispute({
+        raisedBy: "worker-1",
+        verdictKind: "refundRequester",
+        submittedBy: "op-1",
+        submittedAt: T_SUBMIT,
+        confirmedBy: "fin-1",
+        confirmedAt: T_CONFIRM,
+        resolvedAt: T_CONFIRM,
+      }),
+    );
+
+    expect(actorSummarize(events)).toEqual([
+      { kind: "grab", at: T_GRAB_1, actorId: undefined, system: undefined },
+      {
+        kind: "disputeRaised",
+        at: T_RAISE,
+        actorId: "worker-1",
+        system: undefined,
+      },
+      {
+        kind: "verdictSubmitted",
+        at: T_SUBMIT,
+        actorId: "op-1",
+        system: undefined,
+      },
+      {
+        kind: "verdictConfirmed",
+        at: T_CONFIRM,
+        actorId: "fin-1",
+        system: undefined,
+      },
+      {
+        kind: "disputeResolved",
+        at: T_CONFIRM,
+        actorId: "op-1",
+        system: undefined,
+      },
+    ]);
+  });
+
+  it("Rework 裁决不动钱：有返工指令与裁决提交行，没有财务确认与裁决生效行", () => {
+    const events = disputeTimeline(
+      dispute({
+        raisedBy: "worker-1",
+        reworkOrderedBy: "op-2",
+        reworkOrderedAt: T_REWORK,
+        verdictKind: "rework",
+        submittedBy: "op-1",
+        submittedAt: T_SUBMIT,
+      }),
+    );
+
+    // 先确认提交行存在，再断言两行不在（否定断言不空过，#1101）。
+    expect(events.some((e) => e.kind === "verdictSubmitted")).toBe(true);
+    expect(events.filter((e) => e.kind === "verdictConfirmed")).toEqual([]);
+    expect(events.filter((e) => e.kind === "disputeResolved")).toEqual([]);
+  });
+
+  it("打回到期自动转 disputed（没有发起人留痕）：Dispute 提交行是系统行", () => {
+    const events = disputeTimeline(dispute({}));
+
+    const raised = events.find((e) => e.kind === "disputeRaised");
+    expect(raised).toEqual({ at: T_RAISE, kind: "disputeRaised", system: true });
+    expect(raised).not.toHaveProperty("actorId");
+  });
+
+  it("No-show 申诉记录（kind = noShow）不生成 Dispute 事件行：判定与撤销已由 noShow / noShowOverturned 表达", () => {
+    const events = timeline(
+      {},
+      [assignment({ id: "a-1", status: "withdrawn", noShowAt: T_NO_SHOW })],
+      [],
+      new Map([["a-1", T_RESOLVED]]),
+      new Map(),
+      new Map([
+        [
+          "a-1",
+          dispute({
+            kind: "noShow",
+            raisedBy: "worker-1",
+            noShowVerdict: "noShowOverturned",
+            submittedBy: "op-1",
+            submittedAt: T_SUBMIT,
+            resolvedAt: T_RESOLVED,
+          }),
+        ],
+      ]),
+    );
+
+    expect(events.map((e) => e.kind)).toEqual([
+      "grab",
+      "noShow",
+      "noShowOverturned",
+    ]);
   });
 });
