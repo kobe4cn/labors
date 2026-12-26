@@ -453,10 +453,6 @@ export default {
   "requester.jobDetail.noShow.timelineNode.appealUpheld": "Appeal upheld",
   // 发布时金额卡（#695 拆 4d-4）：Grab 前取消的单显示发布那一刻的价格。
   "requester.jobDetail.originalAmounts.title": "Amount at publish",
-  // 发布时金额卡的合计行（#3020）：改过价的单退款按新价退，发布时金额
-  // 之和不是退款合计，标「实付」；没改过价（分项与退款逐项相等）时才
-  // 用 jobDetail.refundTotal。
-  "requester.jobDetail.originalAmounts.total": "Total paid",
   // 取消后的退款金额区标题。
   "requester.jobDetail.refund.title": "Refunded",
   // 退款合计行（#3020）：取消确认框（全退路径）与 Refunded 卡（三项

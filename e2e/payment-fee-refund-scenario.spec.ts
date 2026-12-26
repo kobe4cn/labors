@@ -569,14 +569,15 @@ test("场景：加价补付含支付手续费，Grab 前取消，退款含支付
           exact: true,
         });
         await expect(refundedHeading).toBeVisible();
-        // 改过价（120→150）的单：发布时金额卡的合计是当初实付
-        // 12000 + 600 + 370 = 12970，标「Total paid」，不叫退款合计；
-        // 全页唯一的「Refund total」在 Refunded 卡，等于实际退款
-        // 16235（#3020 浏览器验收）。
+        // 改过价（120→150）的单：发布时金额卡只列发布时三项，不显示
+        // 合计行（#3020 人工决定：三项之和不含 Top-up，既不是实付也不是
+        // 退款合计）；全页唯一的「Refund total」在 Refunded 卡，等于实际
+        // 退款 16235（#3020 浏览器验收）。
         const publishCard = devicePage
           .getByRole("heading", { name: "Amount at publish", exact: true })
           .locator("..");
-        await expect(publishCard).toContainText(rowRegex("Total paid", 12_970));
+        await expect(publishCard).toContainText("Payment Fee");
+        await expect(publishCard).not.toContainText("Total paid");
         await expect(publishCard).not.toContainText("Refund total");
         await expect(
           devicePage.getByText("Refund total", { exact: true }),
@@ -590,7 +591,9 @@ test("场景：加价补付含支付手续费，Grab 前取消，退款含支付
           devicePage,
           device.viewport,
           device.dpr,
-          refundedHeading,
+          // 对准整张 Refunded 卡（含退款合计行）：只对准标题时 Pixel 8
+          // 视口里看不到合计行。
+          refundedHeading.locator(".."),
         );
       } finally {
         await deviceContext.close();

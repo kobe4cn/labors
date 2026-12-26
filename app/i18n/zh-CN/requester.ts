@@ -415,8 +415,6 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.noShow.timelineNode.appealUpheld": "申诉成立",
   // 发布时金额卡（#695 拆 4d-4）：Grab 前取消的单显示发布那一刻的价格。
   "requester.jobDetail.originalAmounts.title": "发布时金额",
-  // 发布时金额卡的合计行（#3020）：改过价的单不是退款合计，标「实付合计」。
-  "requester.jobDetail.originalAmounts.total": "实付合计",
   // 取消后的退款金额区标题。
   "requester.jobDetail.refund.title": "已退款",
   // 退款合计行（#3020）：取消确认框（全退路径）与已退款卡（三项全退

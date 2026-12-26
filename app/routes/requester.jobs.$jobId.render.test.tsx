@@ -2868,9 +2868,10 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     expect(cards[0]!).not.toContain("Total due");
   });
 
-  it("Grab 前取消、改过价（#3020）：「Amount at publish」卡的合计行写「Total paid」，不冒充退款合计（实际退款合计在 Refunded 卡）", () => {
+  it("Grab 前取消、改过价（#3020）：「Amount at publish」卡不显示合计行（实际退款合计在 Refunded 卡）", () => {
     // 加价 120→150 后取消：退款按新价退（150 / 7.50 / 4.85），发布时金额
-    // 仍是 120 / 6.30 / 3.70。发布时金额卡的合计是当初实付，不是退款。
+    // 仍是 120 / 6.30 / 3.70。发布时三项之和不含 Top-up，既不是实付也不是
+    // 退款合计，改过价的单这张卡不显示合计行（#3020 人工决定）。
     const html = renderDetail({
       ...CANCELLED_AT_PUBLISH,
       refund: {
@@ -2893,8 +2894,8 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
       ["Job price", "NZ$120.00"],
       ["Service Fee", "NZ$6.30"],
       ["Payment Fee", "NZ$3.70"],
-      ["Total paid", "NZ$130.00"],
     ]);
+    expect(publishCards[0]!).not.toContain("Total paid");
     expect(publishCards[0]!).not.toContain("Refund total");
     // 全页只有 Refunded 卡一个退款合计，金额是实际退款之和。
     expect(html.match(/>Refund total</g)).toHaveLength(1);
@@ -2904,7 +2905,7 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     expect(priceRows(refundedCards[0]!)).toContainEqual(["Refund total", "NZ$162.35"]);
   });
 
-  it("Grab 前取消、改过价且退款还在处理中（#3020）：「Amount at publish」卡合计仍写「Total paid」", () => {
+  it("Grab 前取消、改过价且退款还在处理中（#3020）：「Amount at publish」卡也不显示合计行", () => {
     const html = renderDetail({
       ...CANCELLED_AT_PUBLISH,
       refund: {
@@ -2922,7 +2923,11 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     const publishCards = cardContents(html).filter((card) =>
       textsOf(card, "h2").includes("Amount at publish"),
     );
-    expect(priceRows(publishCards[0]!)).toContainEqual(["Total paid", "NZ$130.00"]);
+    expect(priceRows(publishCards[0]!)).toEqual([
+      ["Job price", "NZ$120.00"],
+      ["Service Fee", "NZ$6.30"],
+      ["Payment Fee", "NZ$3.70"],
+    ]);
     expect(publishCards[0]!).not.toContain("Refund total");
     // 全页只有 Refund processing 卡一个退款合计，金额是在途退款之和。
     expect(html.match(/>Refund total</g)).toHaveLength(1);
@@ -3583,7 +3588,7 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，zh-CN）", ()
     expect(priceRows(html)).toContainEqual(["退款合计", "NZ$132.70"]);
   });
 
-  it("Grab 前取消、改过价（#3020）：「发布时金额」卡合计写「实付合计」，退款合计只在已退款卡", () => {
+  it("Grab 前取消、改过价（#3020）：「发布时金额」卡不显示合计行，退款合计只在已退款卡", () => {
     const html = renderDetail(
       {
         ...DETAIL,
@@ -3607,8 +3612,8 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，zh-CN）", ()
       ["工单价格", "NZ$120.00"],
       ["平台服务费", "NZ$6.30"],
       ["支付手续费", "NZ$3.70"],
-      ["实付合计", "NZ$130.00"],
     ]);
+    expect(cards[0]!).not.toContain("实付合计");
     expect(html.match(/>退款合计</g)).toHaveLength(1);
   });
 
