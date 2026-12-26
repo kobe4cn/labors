@@ -81,8 +81,7 @@ function statusCellOf(html: string, atText: string): string {
   return tds[tds.length - 1] ?? "";
 }
 
-/** failed / canceled 网关退款的行（#2999）：纯失败（全部金额失败）与
- *  一成一败（拆分路径，已退与失败并存）各一条。 */
+/** failed / canceled 网关退款的行（#2999）：一条退款行，状态由参数给出。 */
 function failedRefundRows(
   refund: JobLedgerRefundStatus,
   id: string,
