@@ -803,6 +803,9 @@ test("部分退款登记场景：退款少于分录时确认框切差额确认�
 // #2277：refund.failed 作废并重新派发分支（#2371 的入口），号段 +64210000242。
 const VOID_FINANCE_OPERATOR_PHONE = "+64210000242";
 
+// #2975 的详情页核对用 requester-1（种子账号，#2277 用例里第一次登录）。
+const REQUESTER_PHONE = "+64210000001";
+
 /** gateway_refunds 里这条分录的行（含已作废的），按写入先后排。 */
 async function gatewayRefundRowsOf(ledgerEntryId: string) {
   const { rows } = await pool.query<{
@@ -834,6 +837,7 @@ async function refundVoidsOf(ledgerEntryId: string) {
 
 test("作废并重新派发场景：已派发的退款收到 refund.failed，满 24 小时后财务在登记页作废，分录回到待登记、下一轮重新派发（#2277）", async ({
   page,
+  browser,
 }) => {
   // 付款后、Grab 前取消，推进一轮把两条退款分录发到桩（桩回 succeeded、
   // 自增退款号），gateway_refunds 各落一行。
@@ -864,6 +868,35 @@ test("作废并重新派发场景：已派发的退款收到 refund.failed，满
     },
   });
   expect(webhookStatus).toBe(200);
+
+  // #2975：refund.failed 之后，失败的这笔工单价格退款在发单方详情页不
+  // 算已退——单独开一个 requester-1 的会话（原页面留给财务的作废流程；
+  // requester-1 是种子账号 +64210000001，本场第一次登录，发码 60 秒限
+  // 频所以这条会话一直用到测试结束），打开详情页看退款区：「Refund
+  // processing」标题恰好一个、工单价格金额在处理中卡里；已退款卡只剩
+  // 确实退了的平台服务费 / 支付手续费，没有工单价格金额；没有差额记录，
+  // 差额卡不出现。
+  const requesterContext = await browser.newContext();
+  const requesterPage = await requesterContext.newPage();
+  await login(requesterPage, REQUESTER_PHONE, `/requester/jobs/${job.id}`);
+  const processingTitle = requesterPage.getByRole("heading", {
+    name: "Refund processing",
+    exact: true,
+  });
+  await expect(processingTitle).toHaveCount(1);
+  const processingCard = cardOf(requesterPage, "Refund processing");
+  await expect(processingCard).toContainText(nzd(priceEntry.amount));
+  const refundedTitle = requesterPage.getByRole("heading", {
+    name: "Refunded",
+    exact: true,
+  });
+  await expect(refundedTitle).toHaveCount(1);
+  await expect(cardOf(requesterPage, "Refunded")).not.toContainText(
+    nzd(priceEntry.amount),
+  );
+  await expect(
+    requesterPage.getByText("Refund shortfall", { exact: true }),
+  ).toHaveCount(0);
 
   // 财务 Operator 从详情页入口进登记页：「失败的退款」里有这一行，状态
   // Failed；派发不到 24 小时，按钮禁用并说明何时可作废。
@@ -976,4 +1009,14 @@ test("作废并重新派发场景：已派发的退款收到 refund.failed，满
   await expect(
     page.getByText("No refund entries to register", { exact: true }),
   ).toBeVisible();
+
+  // #2975（接上）：重新派发成功后，工单价格行回到「已退款」卡，处理中
+  // 标题消失。
+  await requesterPage.reload();
+  await expect(refundedTitle).toHaveCount(1);
+  await expect(cardOf(requesterPage, "Refunded")).toContainText(
+    nzd(priceEntry.amount),
+  );
+  await expect(processingTitle).toHaveCount(0);
+  await requesterContext.close();
 });
