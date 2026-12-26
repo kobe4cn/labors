@@ -184,11 +184,8 @@ export function workerAssignmentFunds(
       // 没到 Acceptance：钱还在托管里就是已锁定（金额 = 价格 + 已批准
       // Variation）；托管也空了（全额退款）不出列表。Job 不在传入列表
       // 里算不出金额，这行不出。
-      if (
-        (snapshot.get(`SECURED:${jobId}`) ?? 0) > 0 &&
-        jobById.get(jobId) !== undefined
-      ) {
-        const job = jobById.get(jobId)!;
+      const job = jobById.get(jobId);
+      if ((snapshot.get(`SECURED:${jobId}`) ?? 0) > 0 && job !== undefined) {
         const amount = workerPayableOnAcceptance(
           job.price,
           assignment.variations,
