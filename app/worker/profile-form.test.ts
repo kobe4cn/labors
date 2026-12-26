@@ -140,13 +140,27 @@ describe("parseWorkerProfileForm：Category 多选", () => {
     }
   });
 
-  it("同一项提交两次：invalid（正常复选框不会产生重复）", async () => {
+  it("白名单外的值：invalid，values.categoryIds 只含白名单内 id，不回显原文（#383）", async () => {
+    const form = validForm();
+    form.append("categoryIds", "klingon");
+    const result = await parseWorkerProfileForm(form, allCategories());
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.categoryIds).toBe("invalid");
+      // 先断言 values 有合法勾选值（不空过），再断言整包里没有原文。
+      expect(result.values.categoryIds).toEqual(["delivery", "plumbing"]);
+      expect(JSON.stringify(result.values)).not.toContain("klingon");
+    }
+  });
+
+  it("同一项提交两次：invalid，values 去重不回显重复条目", async () => {
     const form = validForm();
     form.append("categoryIds", "delivery");
     const result = await parseWorkerProfileForm(form, allCategories());
     expect(result.ok).toBe(false);
     if (!result.ok) {
       expect(result.errors.categoryIds).toBe("invalid");
+      expect(result.values.categoryIds).toEqual(["delivery", "plumbing"]);
     }
   });
 
@@ -191,13 +205,27 @@ describe("parseWorkerProfileForm：Equipment 多选", () => {
     }
   });
 
-  it("同一项提交两次：invalid", async () => {
+  it("白名单外的值：invalid，values.equipment 只含白名单内 id，不回显原文（#383）", async () => {
+    const form = validForm();
+    form.append("equipment", "klingon");
+    const result = await parseWorkerProfileForm(form, allCategories());
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.equipment).toBe("invalid");
+      // 先断言 values 有合法勾选值（不空过），再断言整包里没有原文。
+      expect(result.values.equipment).toEqual(["car", "ute"]);
+      expect(JSON.stringify(result.values)).not.toContain("klingon");
+    }
+  });
+
+  it("同一项提交两次：invalid，values 去重不回显重复条目", async () => {
     const form = validForm();
     form.append("equipment", "car");
     const result = await parseWorkerProfileForm(form, allCategories());
     expect(result.ok).toBe(false);
     if (!result.ok) {
       expect(result.errors.equipment).toBe("invalid");
+      expect(result.values.equipment).toEqual(["car", "ute"]);
     }
   });
 
