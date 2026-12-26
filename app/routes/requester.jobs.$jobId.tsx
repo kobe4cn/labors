@@ -118,7 +118,11 @@ import { postGrabCancelSplit } from "../core/call-out-settlement";
 import { netForJob } from "../core/job-refund";
 import { noShowAutoCancelAt } from "../core/no-show-auto-cancel";
 import { canPayTopUp } from "../core/payment-limit";
-import { paymentFeeFor, paymentTotal } from "../core/payment-fee";
+import {
+  PAYMENT_FEE_ACCOUNT,
+  paymentFeeFor,
+  paymentTotal,
+} from "../core/payment-fee";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { workerAvatarSrc as loadWorkerAvatarSrc } from "../photos/avatar-src";
@@ -938,6 +942,20 @@ export async function loader({ request, params }: Route.LoaderArgs) {
         entry.to === "FEE",
     )
     .reduce((sum, entry) => sum + entry.amount, 0);
+  // 已收的追加支付手续费（#3012，D3：每笔 Variation Top-up 单独收）：
+  // 本 Job 账本里 memo 恰为 "Variation Payment Fee" 且汇入 PAYMENT_FEE
+  // 的合计——按实际已收，不按当前费率重算。过滤写法同 job-rows 的
+  // paymentFeeCollectedCents，只换 memo（价格区 "Payment Fee" 与退款
+  // "Refund Payment Fee" 是别的 memo，精确比对自然排除）。旧快照批准时
+  // paymentFee 为 0、不写分录，求和为 0、页面不显示这一行。
+  const variationPaymentFeeCents = ledger
+    .filter(
+      (entry) =>
+        entry.jobId === job.id &&
+        entry.memo === "Variation Payment Fee" &&
+        entry.to === PAYMENT_FEE_ACCOUNT,
+    )
+    .reduce((sum, entry) => sum + entry.amount, 0);
   // 本方（Requester）对这张 Assignment 的评分（#591、#850）：可评口径
   // 复用 Core 的 isRatable——Acceptance 通过或 Dispute 结案（resolvedAt
   // 已设）都可评，只提交裁决不算（GLOSSARY「Rating」），路由不另写一套。
@@ -1219,6 +1237,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     pendingVariationPaymentFeeCents,
     approvedVariationCents,
     variationServiceFeeCents,
+    variationPaymentFeeCents,
     acceptance,
     // 已验收的只读完工凭证（#2437）：null 时整块不渲染。
     completionEvidence,
@@ -2516,6 +2535,7 @@ export default function RequesterJobDetailPage() {
     pendingVariationPaymentFeeCents,
     approvedVariationCents,
     variationServiceFeeCents,
+    variationPaymentFeeCents,
     acceptance,
     completionEvidence,
     rejections,
@@ -3208,9 +3228,12 @@ export default function RequesterJobDetailPage() {
               )}
             </p>
           )}
-          {/* 已批准的追加金额与追加 Service Fee（#602）：在明细下方手写两行
-             （PriceBreakdown 的 props 固定为价格 / 费用 / 合计三行），不加
-              总计行——四项合并成一个数违反 ADR 0004 第 4 条。 */}
+          {/* 已批准的追加金额与追加 Service Fee（#602）：在明细下方手写这几行
+             （PriceBreakdown 的 props 固定为价格 / 费用 / 合计三行）。#3012
+              起按节汇总显示支付手续费与小计：小计只合计本节（追加金额 +
+              追加 Service Fee + 追加支付手续费），不并入上方的「合计应付」
+             ——合并仍违反 ADR 0004 第 4 条，分节小计正是「另行扣款」的
+              金额，与运营资金流水的「已收款」对得上。 */}
           {/* 小节标题与分隔线（#602 验收）：追加两行紧贴在「合计应付」下方时
               容易被读成合计已含追加；单列一节并写明另行扣款、不含在上方合计。 */}
           {/* #variation 锚点（#1534 拆 2/9）：同一时刻只给一处加 id——
@@ -3238,6 +3261,29 @@ export default function RequesterJobDetailPage() {
                   {t(lang, "requester.jobDetail.variation.serviceFeeLabel")}
                 </span>
                 <Money cents={variationServiceFeeCents} lang={lang} />
+              </div>
+              {/* 支付手续费（#3012，D3）：取自账本已收分录，为 0（旧快照
+                  平台承担）不显示；小计照常显示、按两项算。 */}
+              {variationPaymentFeeCents > 0 && (
+                <div className="flex items-baseline justify-between gap-4 py-1.5">
+                  <span className="text-muted-foreground">
+                    {t(lang, "common.term.paymentFee")}
+                  </span>
+                  <Money cents={variationPaymentFeeCents} lang={lang} />
+                </div>
+              )}
+              <div className="mt-1.5 flex items-baseline justify-between gap-4 border-t-2 border-foreground pt-1.5 font-semibold">
+                <span>
+                  {t(lang, "requester.jobDetail.variation.subtotal")}
+                </span>
+                <Money
+                  cents={
+                    approvedVariationCents +
+                    variationServiceFeeCents +
+                    variationPaymentFeeCents
+                  }
+                  lang={lang}
+                />
               </div>
             </div>
           )}

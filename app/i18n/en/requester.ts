@@ -514,9 +514,13 @@ export default {
   "requester.jobDetail.variation.amountLabel": "Additional amount",
   "requester.jobDetail.variation.noteLabel": "Details",
   "requester.jobDetail.variation.serviceFeeLabel": "Additional Service Fee",
-  // 批准后的两行（在价格明细下方，无总计行）。
+  // 批准后的几行（在价格明细下方）：#3012 起另有支付手续费一行（旧快照
+  // 为 0 不显示）和本节小计——小计只合计本节、不并入上方「合计应付」，
+  // 不复用 common.price.total（待批准卡已用 "Total due"，e2e 的
+  // getByText("Total due") 会被干扰）。
   "requester.jobDetail.variation.approvedAmountLabel":
     "Approved additional amount",
+  "requester.jobDetail.variation.subtotal": "Subtotal",
   "requester.jobDetail.variation.approve": "Approve",
   "requester.jobDetail.variation.reject": "Reject",
   // 网关不支持追加扣款（paymentAvailable false）时待批准卡片的说明
