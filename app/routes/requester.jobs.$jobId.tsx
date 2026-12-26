@@ -3287,7 +3287,7 @@ export default function RequesterJobDetailPage() {
                      0）时不显示；合计仍按三项算、这一项记 0。 */}
                   {pendingVariationPaymentFeeCents !== null &&
                     pendingVariationPaymentFeeCents > 0 && (
-                      <div className="mt-2 flex items-baseline justify-between gap-4 py-1.5">
+                      <div className="flex items-baseline justify-between gap-4 py-1.5">
                         <span className="text-muted-foreground">
                           {t(lang, "common.term.paymentFee")}
                         </span>
