@@ -44,6 +44,7 @@ import {
 } from "../app/i18n/datetime";
 import { detectContentLang } from "../app/i18n/content-lang";
 import { nzLocalToUtc } from "../app/i18n/nz-time";
+import { formatNzd } from "../app/i18n/money";
 import { parseExpiryDate } from "../app/operator/credential-review-form";
 import { roundDistanceKm } from "../app/core/distance-rounding";
 import { haversineKm } from "../app/core/geo";
@@ -27776,6 +27777,141 @@ test.describe.serial("主链路", () => {
       expect(pending.rows.map((row) => row.document_type)).toEqual([
         "nz_driver_licence",
       ]);
+    } finally {
+      await context.close();
+    }
+  });
+
+  // #2811（UAT4 X15，票面 Browser check）：Worker 收入页按单列表的行金额
+  // 是这一单进账，金额下方列出非 0 分项，分项之和等于行金额。现建专用
+  // Worker（不共用 worker-1，不改前面用例的行数与合计）做两张单：一张
+  // Job 价格 + 已批准 Variation NZ$20.00 后验收，一张窗口内带定位签到、
+  // Variation 被拒后免责退出、拿到 Call-out Fee。两行都是待打款，各行
+  // 金额之和等于「Ready for payout」卡（没有 Recovery 扣回）。iPhone 15、
+  // Pixel 8 两种视口各截一张整页图看分项排版。放在主链路末尾：这位
+  // Worker 的应付不进前面任何 Payout / 名单用例。
+  test("Worker 收入页按单分项：Variation 与 Call-out Fee 各成一行，待打款各行之和等于 Ready for payout（#2811）", async ({
+    browser,
+  }) => {
+    const worker = await repo.createUser({
+      phone: "+64210028110",
+      role: "worker",
+    });
+    // 1. Job + Variation NZ$20.00，批准后交凭证、验收。
+    const variationJob = await publishE2eJob(
+      "requester-1",
+      "E2E earnings variation job",
+    );
+    const variationAssignment = await grabAndCheckIn(worker.id, variationJob.id);
+    await proposeVariation(worker.id, variationAssignment.id, {
+      amount: 2000,
+      note: "Extra hedge section",
+    });
+    await approveVariationE2e("requester-1", variationAssignment.id);
+    await submitEvidence(worker.id, variationAssignment.id);
+    await acceptAssignment("requester-1", variationAssignment.id);
+
+    // 2. 窗口内带定位签到 → Variation 被拒 → 免责退出，拿 Call-out Fee
+    //   （写法同 #1065 的免责退出用例；金额取账本里那笔，不写死 Category
+    //    的 Call-out Fee——前面的用例改过 Category 配置）。
+    const callOutJob = await publishE2eJobWithOpenWindow(
+      "requester-1",
+      "E2E earnings call-out job",
+    );
+    const callOutAssignment = await grab(worker.id, callOutJob.id);
+    await expect
+      .poll(() => Date.now())
+      .toBeGreaterThan(callOutJob.timeWindow.start.getTime());
+    await checkIn(worker.id, callOutAssignment.id, {
+      lat: -36.9151,
+      lng: 174.8549,
+      accuracyM: 25,
+      capturedAt: new Date(),
+    });
+    await proposeVariation(worker.id, callOutAssignment.id, {
+      amount: 2500,
+      note: "Extra stairs",
+    });
+    await rejectVariation("requester-1", callOutAssignment.id);
+    await withdrawAfterRejectedVariation(worker.id, callOutAssignment.id);
+    const callOutEntries = (await repo.listLedgerEntries()).filter(
+      (entry) =>
+        entry.jobId === callOutJob.id &&
+        entry.to === `PAYABLE:${worker.id}` &&
+        entry.memo === "Call-out Fee",
+    );
+    expect(callOutEntries).toHaveLength(1);
+    const callOutFee = callOutEntries[0]!.amount;
+    expect(callOutFee).toBeGreaterThan(0);
+
+    // 3. 没有 Call-out Fee 的 withdrawn 单不出行：Grab 后不签到就被取消。
+    const noFeeJob = await publishE2eJob(
+      "requester-1",
+      "E2E earnings withdrawn no fee job",
+    );
+    await grab(worker.id, noFeeJob.id);
+    await cancelE2eJob("requester-1", noFeeJob.id);
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+      viewport: { width: 393, height: 852 },
+    });
+    const page = await context.newPage();
+    try {
+      await login(page, "+64210028110", "/worker/earnings");
+      const fundsSection = page.locator("section", {
+        has: page.getByRole("heading", { name: "Funds by assignment" }),
+      });
+      await expect(fundsSection.locator("tbody tr")).toHaveCount(2);
+      await expect(
+        fundsSection.getByRole("columnheader", { name: "Amount to you" }),
+      ).toBeVisible();
+
+      const price = variationJob.price;
+      const variationRow = fundsSection
+        .getByRole("row")
+        .filter({ hasText: "E2E earnings variation job" });
+      const variationAmount = variationRow.getByRole("cell").nth(1);
+      await expect(variationAmount).toContainText(formatNzd(price + 2000, "en"));
+      await expect(variationAmount).toContainText(
+        `Job price ${formatNzd(price, "en")}`,
+      );
+      await expect(variationAmount).toContainText("Variation NZ$20.00");
+      await expect(variationAmount).not.toContainText("Call-out Fee");
+      await expect(variationAmount).not.toContainText("Other adjustments");
+      await expect(
+        variationRow.getByText("Ready for payout", { exact: true }),
+      ).toBeVisible();
+
+      const callOutRow = fundsSection
+        .getByRole("row")
+        .filter({ hasText: "E2E earnings call-out job" });
+      const callOutAmount = callOutRow.getByRole("cell").nth(1);
+      await expect(callOutAmount).toContainText(
+        `Call-out Fee ${formatNzd(callOutFee, "en")}`,
+      );
+      await expect(callOutAmount).not.toContainText("Job price");
+      await expect(callOutAmount).not.toContainText("Variation");
+      await expect(
+        callOutRow.getByText("Ready for payout", { exact: true }),
+      ).toBeVisible();
+
+      // 没有 Call-out Fee 的 withdrawn 单不在列表里。
+      await expect(
+        fundsSection.getByText("E2E earnings withdrawn no fee job"),
+      ).toHaveCount(0);
+
+      // 待打款各行之和 = Ready for payout 卡。
+      const cards = page.locator("div.grid > div");
+      await expect(cards.nth(1)).toContainText("Ready for payout");
+      await expect(cards.nth(1)).toContainText(
+        formatNzd(price + 2000 + callOutFee, "en"),
+      );
+
+      await fullPageScreenshot(page, "test-results/earnings-2811-iphone15-en.png");
+      await page.setViewportSize({ width: 412, height: 915 });
+      await expect(variationAmount).toContainText("Variation NZ$20.00");
+      await fullPageScreenshot(page, "test-results/earnings-2811-pixel8-en.png");
     } finally {
       await context.close();
     }
