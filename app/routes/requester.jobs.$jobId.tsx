@@ -654,6 +654,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       refundCents: postGrabCancelBase.refundCents,
       callOutFeeCents: postGrabCancelBase.callOutFeeCents,
       serviceFeeCents: row.serviceFeeCents,
+      // 支付手续费 Grab 后不退（ADR 0033 §6，#3020）：只下发原额，
+      // 弹窗与取消卡都按「不退」写。
+      paymentFeeCents: row.paymentFeeCents,
       refundedCents,
       processingCents,
       notAutoRefundedCents,
@@ -742,6 +745,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const cancelNets = cancelGrabbed ? netForJob(job.id, ledger) : null;
   const cancelSecuredNet = cancelNets?.securedNet ?? null;
   const cancelFeeNetCents = cancelNets?.feeNet ?? null;
+  // No-show 弹窗的第三行（#3020）：支付手续费净额，No-show 全退（ADR 0033 §6）。
+  const cancelPaymentFeeNetCents = cancelNets?.paymentFeeNet ?? null;
   const cancelSplit =
     cancelGrabbed && assignment !== undefined && cancelSecuredNet !== null
       ? postGrabCancelSplit(job, assignment, cancelSecuredNet)
@@ -1328,6 +1333,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // No-show 全退确认块的两行金额之一（#2602）：Service Fee 按账本
     // FEE 净额（Job 价格行复用 cancelRefundCents = SECURED 净额）。
     cancelFeeNetCents,
+    // No-show 全退确认块的第三行（#3020）：支付手续费净额（ADR 0033 §6
+    // No-show 全退）。
+    cancelPaymentFeeNetCents,
     paymentAvailable: isPaymentCollectionAvailable(),
     // 待补付（#2124）：id 拼付款页链接、newPrice 显示到账后生效的新价格；
     // 非 open 不查、不下发（null 时页面不渲染区块）。stale 是补付期间
@@ -2594,6 +2602,7 @@ export default function RequesterJobDetailPage() {
     cancelCallOutFeeCents,
     cancelRefundCents,
     cancelFeeNetCents,
+    cancelPaymentFeeNetCents,
     paymentAvailable,
     pendingTopUp,
     refund,
@@ -2714,25 +2723,40 @@ export default function RequesterJobDetailPage() {
   // 退款区三区（#1875，#2335）：已退的行显示 Refunded，网关还在处理的
   // 行显示 Refund processing；有差额记录的行（终态，#2335）单独成一类，
   // 按「已退 X、差额 Y 不会自动退回」显示两个金额。每行只进一个区，
-  // 分开展示、不加合计行（ADR 0004）。没有已退行时 Refunded 区整区
+  // 分开展示（ADR 0004）。没有已退行时 Refunded 区整区
   // 不渲染（退款还没派发时不许显示「Refunded」）；两格都是 0 的行
   //（如没有退款分录的 0 元 Service Fee）跟着 Refunded 区按现状显示，
-  // 不显示成「处理中 NZ$0」。
+  // 不显示成「处理中 NZ$0」。Refunded 区在三项全退齐全时给一行退款
+  // 合计（#3020，口径见下）。
   const refundCardLines =
     refund === null
       ? []
       : [
-          { label: priceLabels.jobPrice, ...refund.jobPrice },
-          { label: priceLabels.serviceFee, ...refund.serviceFee },
+          {
+            label: priceLabels.jobPrice,
+            kind: "jobPrice" as const,
+            ...refund.jobPrice,
+          },
+          {
+            label: priceLabels.serviceFee,
+            kind: "serviceFee" as const,
+            ...refund.serviceFee,
+          },
           // 支付手续费随整单退款一起退（ADR 0033，#2996）：有三笔格金额
           // 才显示这一行，旧单（没有 Refund Payment Fee 分录）三格都是
-          // 0，维持两行。照旧分开展示、不加合计行（ADR 0004）。
+          // 0，维持两行。照旧分开展示（ADR 0004）。
           ...(refund.paymentFee !== undefined &&
           refund.paymentFee.refundedCents +
             refund.paymentFee.processingCents +
             refund.paymentFee.notAutoRefundedCents >
             0
-            ? [{ label: priceLabels.paymentFee, ...refund.paymentFee }]
+            ? [
+                {
+                  label: priceLabels.paymentFee,
+                  kind: "paymentFee" as const,
+                  ...refund.paymentFee,
+                },
+              ]
             : []),
         ];
   const partialRefundLines = refundCardLines.filter(
@@ -2749,6 +2773,20 @@ export default function RequesterJobDetailPage() {
   const processingRefundLines = refundCardLines.filter(
     (line) => line.notAutoRefundedCents === 0 && line.processingCents > 0,
   );
+  // 退款合计行（#3020）：只在三项全退齐全——Job 价格、Service Fee、
+  // 支付手续费三行都已退，没有在途（Refund processing 区为空）、没有
+  // 差额（差额行不进 Refunded 区）——的 Refunded 卡给一行「退款合计」，
+  // 等于三项退款之和。旧单没有支付手续费行、处理中卡、差额卡都不出
+  // 合计（分项照旧分开展示，ADR 0004；#3020 验收：合计只在全退路径
+  // 出现）。
+  const refundedKinds = new Set(refundedRefundLines.map((line) => line.kind));
+  const refundTotalCents =
+    processingRefundLines.length === 0 &&
+    refundedKinds.has("jobPrice") &&
+    refundedKinds.has("serviceFee") &&
+    refundedKinds.has("paymentFee")
+      ? refundedRefundLines.reduce((sum, line) => sum + line.refundedCents, 0)
+      : null;
   // 开工后放弃的提示按终态三分（#1876，#2335）：差额（partial）把已退
   // 与差额两个金额填进文案（fillTemplate + formatNzd），分开写不合并
   //（ADR 0004）。
@@ -3756,12 +3794,38 @@ export default function RequesterJobDetailPage() {
                       </span>
                       <Money cents={cancelFeeNetCents ?? 0} lang={lang} />
                     </div>
+                    {/* 支付手续费 No-show 也全退（ADR 0033 §6，#3020）：
+                        旧快照（平台承担）净额为 0 时不渲染该行；合计行
+                        加总显示的分项。 */}
+                    {(cancelPaymentFeeNetCents ?? 0) > 0 && (
+                      <div className="flex items-baseline justify-between gap-4">
+                        <span>
+                          {t(
+                            lang,
+                            "requester.jobDetail.cancelJob.noShowPaymentFeeRefunded",
+                          )}
+                        </span>
+                        <Money cents={cancelPaymentFeeNetCents ?? 0} lang={lang} />
+                      </div>
+                    )}
+                    <div className="mt-1.5 flex items-baseline justify-between gap-4 border-t-2 border-foreground pt-1.5 font-semibold">
+                      <span>{t(lang, "requester.jobDetail.refundTotal")}</span>
+                      <Money
+                        cents={
+                          (cancelRefundCents ?? 0) +
+                          (cancelFeeNetCents ?? 0) +
+                          (cancelPaymentFeeNetCents ?? 0)
+                        }
+                        lang={lang}
+                      />
+                    </div>
                   </div>
                 </>
               ) : null}
               {/* Grab 后（#784）：按实际资金后果写明，金额行复用取消后
                   金额卡的标签（取消结算卡，#893）——确认时看到的行
-                  就是取消后页面上的行；Service Fee 不退（ADR 0004）。
+                  就是取消后页面上的行；Service Fee 不退（ADR 0004），
+                  支付手续费也不退（ADR 0033 §6，#3020）。
                   Call-out Fee 为 0（没签到 / 签到没带定位 / 签到在
                   Time Window 外）时不出该行，正文按 postGrabCancelSplit
                   的结果选键（#2810）。 */}
@@ -3804,10 +3868,25 @@ export default function RequesterJobDetailPage() {
                       </span>
                       <Money cents={serviceFeeCents} lang={lang} />
                     </div>
+                    {/* 支付手续费 Grab 后不退（ADR 0033 §6，#3020）：金额
+                        大于 0 才出该行（旧快照平台承担时没有这笔）。 */}
+                    {paymentFeeCents > 0 && (
+                      <div className="flex items-baseline justify-between gap-4">
+                        <span>
+                          {t(
+                            lang,
+                            "requester.jobDetail.postGrabCancel.paymentFeeKept",
+                          )}
+                        </span>
+                        <Money cents={paymentFeeCents} lang={lang} />
+                      </div>
+                    )}
                   </div>
                 </>
               ) : (
-                /* open（Grab 前，#394）：照旧退款两行金额。 */
+                /* open（Grab 前，#394）：照旧退款分项金额；支付手续费
+                    全退（ADR 0033 §6），旧快照（平台承担）为 0 时不渲染
+                    该行，合计行加总显示的分项（#3020）。 */
                 <>
                   <p>{t(lang, "requester.jobDetail.cancelJob.refundBody")}</p>
                   <div className="mt-2 flex flex-col gap-1">
@@ -3819,6 +3898,23 @@ export default function RequesterJobDetailPage() {
                       <span>{priceLabels.serviceFee}</span>
                       <Money cents={serviceFeeCents} lang={lang} />
                     </div>
+                    {paymentFeeCents > 0 && (
+                      <div className="flex items-baseline justify-between gap-4">
+                        <span>{priceLabels.paymentFee}</span>
+                        <Money cents={paymentFeeCents} lang={lang} />
+                      </div>
+                    )}
+                    <div className="mt-1.5 flex items-baseline justify-between gap-4 border-t-2 border-foreground pt-1.5 font-semibold">
+                      <span>{t(lang, "requester.jobDetail.refundTotal")}</span>
+                      <Money
+                        cents={
+                          jobPriceCents +
+                          serviceFeeCents +
+                          (paymentFeeCents > 0 ? paymentFeeCents : 0)
+                        }
+                        lang={lang}
+                      />
+                    </div>
                   </div>
                 </>
               ))}
@@ -3827,9 +3923,11 @@ export default function RequesterJobDetailPage() {
         </Card>
       )}
       {/* 发布时金额（#695 拆 4d-4）：Grab 前取消的单显示发布那一刻的
-          Job 价格与 Service Fee 两行（ADR 0004 分开展示），退款区另列——
-          退款是退回的净额，降过价的单两处金额不同。不加合计行：已取消
-          的单不出现「合计应付」（#783）。 */}
+          Job 价格、Service Fee 与支付手续费（#3020，旧快照没有手续费
+          记账时两行）分项（ADR 0004 分开展示），退款区另列——退款是
+          退回的净额，降过价的单两处金额不同。分项下加一行合计（#3020，
+          只加总显示的分项，不含任何「应付」语义；已取消的单不出现
+          「合计应付」，#783）。 */}
       {originalAmounts !== null && (
         <Card>
           <h2 className="text-base font-semibold">
@@ -3848,6 +3946,32 @@ export default function RequesterJobDetailPage() {
               </span>
               <Money cents={originalAmounts.serviceFeeCents} lang={lang} />
             </div>
+            {/* 支付手续费（ADR 0033 §6，#3020）：旧快照（平台承担、没
+                记账）为 0，与 PriceBreakdown 一致不渲染这一行。 */}
+            {originalAmounts.paymentFeeCents > 0 && (
+              <div className="flex items-baseline justify-between gap-4 py-1.5">
+                <span className="text-muted-foreground">
+                  {priceLabels.paymentFee}
+                </span>
+                <Money cents={originalAmounts.paymentFeeCents} lang={lang} />
+              </div>
+            )}
+            {/* 合计行（#3020）：按实际显示的分项相加，样式照
+                PriceBreakdown 的合计行；标签用「退款合计」而不用
+                「Total due」——已取消的单不出现「合计应付」（#783）。 */}
+            <div className="mt-1.5 flex items-baseline justify-between gap-4 border-t-2 border-foreground pt-1.5 font-semibold">
+              <span>{t(lang, "requester.jobDetail.refundTotal")}</span>
+              <Money
+                cents={
+                  originalAmounts.jobPriceCents +
+                  originalAmounts.serviceFeeCents +
+                  (originalAmounts.paymentFeeCents > 0
+                    ? originalAmounts.paymentFeeCents
+                    : 0)
+                }
+                lang={lang}
+              />
+            </div>
           </div>
         </Card>
       )}
@@ -3855,7 +3979,9 @@ export default function RequesterJobDetailPage() {
           过期的单（#1574）显示退款金额：Job 价格、Service Fee 与支付
           手续费（有 Refund Payment Fee 分录的单，ADR 0033；旧单两行）
           分行显示（ADR 0004），净额来自账本；按网关结果拆成 Refunded、
-          终态差额与 Refund processing 三区（#1875，#2335）。 */}
+          终态差额与 Refund processing 三区（#1875，#2335）。三项全退
+          齐全（没有在途、没有差额）时加一行退款合计（#3020），等于
+          三项退款之和。 */}
       {showRefundedCard && (
         <Card>
           <h2 className="text-base font-semibold">
@@ -3871,6 +3997,12 @@ export default function RequesterJobDetailPage() {
                 <Money cents={line.refundedCents} lang={lang} />
               </div>
             ))}
+            {refundTotalCents !== null && (
+              <div className="mt-1.5 flex items-baseline justify-between gap-4 border-t-2 border-foreground pt-1.5 font-semibold">
+                <span>{t(lang, "requester.jobDetail.refundTotal")}</span>
+                <Money cents={refundTotalCents} lang={lang} />
+              </div>
+            )}
           </div>
         </Card>
       )}
@@ -3924,7 +4056,8 @@ export default function RequesterJobDetailPage() {
         </Card>
       )}
       {/* Grab 后取消的金额卡（#893）：退回的 Job 价格、Check-in 后付给
-          Worker 的 Call-out Fee、不退的 Service Fee 各一行，金额全部
+          Worker 的 Call-out Fee、不退的 Service Fee、不退的支付手续费
+          （#3020，金额大于 0 才出）各一行，金额全部
           取自账本（loader 的 postGrabCancel），不加合计行（ADR 0004
           第 4 条）。Call-out Fee 为 0（没 Check-in 就取消）时不出该行。
           退回的 Job 价格按网关结果拆行（#1876，#2335）：网关退了的
@@ -3978,6 +4111,16 @@ export default function RequesterJobDetailPage() {
               </span>
               <Money cents={postGrabCancel.serviceFeeCents} lang={lang} />
             </div>
+            {/* 支付手续费 Grab 后不退（ADR 0033 §6，#3020）：金额大于 0
+                才出该行（旧快照平台承担时没有这笔）。 */}
+            {postGrabCancel.paymentFeeCents > 0 && (
+              <div className="flex items-baseline justify-between gap-4 py-1.5">
+                <span className="text-muted-foreground">
+                  {t(lang, "requester.jobDetail.postGrabCancel.paymentFeeKept")}
+                </span>
+                <Money cents={postGrabCancel.paymentFeeCents} lang={lang} />
+              </div>
+            )}
           </div>
         </Card>
       )}

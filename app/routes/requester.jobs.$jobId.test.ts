@@ -4383,6 +4383,8 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       refundCents: data.cancelRefundCents,
       callOutFeeCents: data.cancelCallOutFeeCents,
       serviceFeeCents: 600,
+      // publishMyJob 的付款带 PAYMENT_FEE 分录：支付手续费 370（#3020）。
+      paymentFeeCents: 370,
       // 网关退款没推进：应退金额全部处理中，已退为 0（#1876）。
       refundedCents: 0,
       processingCents: data.cancelRefundCents,
@@ -4434,6 +4436,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       refundCents: data.cancelRefundCents,
       callOutFeeCents: data.cancelCallOutFeeCents,
       serviceFeeCents: 600,
+      paymentFeeCents: 370,
       refundedCents: 0,
       processingCents: data.cancelRefundCents,
       notAutoRefundedCents: 0,
@@ -5010,6 +5013,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
         refundCents: number;
         callOutFeeCents: number;
         serviceFeeCents: number;
+        paymentFeeCents: number;
         refundedCents: number;
         processingCents: number;
         notAutoRefundedCents: number;
@@ -5017,11 +5021,13 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     };
 
     // 网关退了整笔：已退 12000、处理中 0；Call-out Fee（没 Check-in）
-    // 与 Service Fee（Grab 后不退）两行照旧。
+    // 与 Service Fee（Grab 后不退）两行照旧；这张单没有支付手续费
+    // 分录，paymentFeeCents 0（#3020）。
     expect(data.postGrabCancel).toEqual({
       refundCents: 12000,
       callOutFeeCents: 0,
       serviceFeeCents: 600,
+      paymentFeeCents: 370,
       refundedCents: 12000,
       processingCents: 0,
       notAutoRefundedCents: 0,
@@ -5064,6 +5070,8 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       refundCents: 12000,
       callOutFeeCents: 0,
       serviceFeeCents: 600,
+      // publishMyJob 的付款带 PAYMENT_FEE 分录：支付手续费 370（#3020）。
+      paymentFeeCents: 370,
       refundedCents: 9000,
       processingCents: 0,
       notAutoRefundedCents: 3000,
@@ -5134,6 +5142,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       refundCents: 12000,
       callOutFeeCents: 0,
       serviceFeeCents: 600,
+      paymentFeeCents: 370,
       refundedCents: 10000,
       processingCents: 2000,
       notAutoRefundedCents: 0,
@@ -5276,10 +5285,12 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
     )) as { originalAmounts: OriginalAmountsData | null };
 
-    // 有付款记录时取它的 price / fee（12000 → 600），发布时的金额。
+    // 有付款记录时取它的 price / fee / paymentFee（12000 → 600 → 370），
+    // 发布时的金额（#3020：支付手续费一并下发）。
     expect(data.originalAmounts).toEqual({
       jobPriceCents: 12000,
       serviceFeeCents: 600,
+      paymentFeeCents: 370,
     });
   });
 
@@ -5314,10 +5325,12 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
     )) as { originalAmounts: OriginalAmountsData | null };
 
-    // 回落取到的是正确 memo 的分录，不是 "Service fee on publish" 的 900。
+    // 回落取到的是正确 memo 的分录，不是 "Service fee on publish" 的 900；
+    // 造的分录里没有 Payment Fee（旧快照平台承担），支付手续费按 0（#3020）。
     expect(data.originalAmounts).toEqual({
       jobPriceCents: 12000,
       serviceFeeCents: 600,
+      paymentFeeCents: 0,
     });
   });
 
@@ -5339,6 +5352,9 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     expect(data.originalAmounts).toEqual({
       jobPriceCents: 12000,
       serviceFeeCents: 600,
+      // 降价不改付款记录（也没写 Top-up 的 Payment Fee 分录）：
+      // 支付手续费仍是发布时的 370（#3020）。
+      paymentFeeCents: 370,
     });
     // 退款区照旧：退的是取消时的净额 11000 / 550，加支付手续费 370（#1875）。
     expect(data.refund).toEqual({
@@ -5661,6 +5677,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       refundCents: 12000,
       callOutFeeCents: 0,
       serviceFeeCents: 600,
+      paymentFeeCents: 370,
       // 网关退款没推进：应退金额全部处理中（#1876）。
       refundedCents: 0,
       processingCents: 12000,
@@ -5708,6 +5725,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       refundCents: 8000,
       callOutFeeCents: 4000,
       serviceFeeCents: 600,
+      paymentFeeCents: 370,
       // 网关退款没推进：应退金额全部处理中（#1876）。
       refundedCents: 0,
       processingCents: 8000,
@@ -5831,6 +5849,8 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       refundCents: refundFromLedger,
       callOutFeeCents: callOutFromLedger,
       serviceFeeCents: feeNet,
+      // publishMyJob 的付款带 PAYMENT_FEE 分录：支付手续费 370（#3020）。
+      paymentFeeCents: 370,
       // 网关退款没推进：应退金额全部处理中（#1876）。
       refundedCents: 0,
       processingCents: refundFromLedger,
@@ -5841,6 +5861,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       refundCents: 8000,
       callOutFeeCents: 4000,
       serviceFeeCents: 600,
+      paymentFeeCents: 370,
       refundedCents: 0,
       processingCents: 8000,
       notAutoRefundedCents: 0,
@@ -9251,6 +9272,9 @@ describe("/requester/jobs/:jobId：取消确认块的阶段核对（#784 审查�
       refundCents: 10510,
       callOutFeeCents: 4000,
       serviceFeeCents: 726,
+      // 支付手续费仍是发布时的 370：Variation 追加款不写 Payment Fee
+      // 分录（#3020，同 job-rows paymentFeeCollectedCents 的口径）。
+      paymentFeeCents: 370,
       // 网关退款没推进：应退金额全部处理中（#1876）。
       refundedCents: 0,
       processingCents: 10510,

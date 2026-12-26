@@ -5361,7 +5361,7 @@ test.describe.serial("主链路", () => {
     await expect(dialog).toBeVisible();
     await expect(
       dialog.getByText(
-        "The worker hasn't checked in yet. Cancelling will refund the job price held for this job; the Service Fee is not refunded:",
+        "The worker hasn't checked in yet. Cancelling will refund the job price held for this job; the Service Fee and Payment Fee are not refunded:",
       ),
     ).toBeVisible();
     await expect(dialog).toContainText("NZ$120.00");
@@ -5444,7 +5444,7 @@ test.describe.serial("主链路", () => {
     await expect(locatedDialog).toBeVisible();
     await expect(
       locatedDialog.getByText(
-        "The worker has checked in within the Time Window with location. Cancelling will pay the Call-out Fee for the visit to the worker and refund the rest; the Service Fee is not refunded:",
+        "The worker has checked in within the Time Window with location. Cancelling will pay the Call-out Fee for the visit to the worker and refund the rest; the Service Fee and Payment Fee are not refunded:",
       ),
     ).toBeVisible();
     await expect(
@@ -5484,7 +5484,7 @@ test.describe.serial("主链路", () => {
     await expect(unlocatedDialog).toBeVisible();
     await expect(
       unlocatedDialog.getByText(
-        "The worker has checked in, but not within the Time Window with location, so no Call-out Fee applies. Cancelling will refund the job price held for this job; the Service Fee is not refunded:",
+        "The worker has checked in, but not within the Time Window with location, so no Call-out Fee applies. Cancelling will refund the job price held for this job; the Service Fee and Payment Fee are not refunded:",
       ),
     ).toBeVisible();
     await expect(unlocatedDialog).not.toContainText("Call-out Fee (paid to worker)");
@@ -13528,7 +13528,7 @@ test.describe.serial("主链路", () => {
       //（#1876）。
       await expect(
         main.getByText(
-          "The worker abandoned this job after the start time. Your job price refund is being processed; the Service Fee is not refunded. You can re-publish it with the same details.",
+          "The worker abandoned this job after the start time. Your job price refund is being processed; the Service Fee and Payment Fee are not refunded. You can re-publish it with the same details.",
           { exact: true },
         ),
       ).toBeVisible();

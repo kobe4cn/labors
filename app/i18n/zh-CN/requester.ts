@@ -349,25 +349,29 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.cancelJob.confirmTitle": "取消这一单",
   // 确认框正文：下面跟 Job 价格与 Service Fee 两行金额（分开展示，ADR 0004）。
   "requester.jobDetail.cancelJob.refundBody": "取消后将退还这一单已支付的金额：",
-  // Grab 后取消的确认框正文（#784）：金额行复用 postGrabCancel 的三个
-  // 标签（与取消后的金额卡一致）；Call-out Fee 不译（GLOSSARY 的 Avoid）。
+  // Grab 后取消的确认框正文（#784）：金额行复用 postGrabCancel 的标签
+  //（与取消后的金额卡一致）；Call-out Fee 不译（GLOSSARY 的 Avoid）。
   // #2810：正文按「这次实际要付的 Call-out Fee 是否大于 0」选，不再按
   // 「是否已签到」——已签到但这次不付（签到不在 Time Window 内或没带
-  // 定位）用第三段文案说明原因。
+  // 定位）用第三段文案说明原因。支付手续费 Grab 后同样不退（ADR 0033
+  // §6，#3020）。
   "requester.jobDetail.cancelJob.afterGrabBody":
-    "工人还未签到，取消将退还这一单已托管的工单价格，平台服务费不退：",
+    "工人还未签到，取消将退还这一单已托管的工单价格，平台服务费与支付手续费不退：",
   "requester.jobDetail.cancelJob.afterCheckInBody":
-    "工人在时间窗口内且带定位签到，取消将支付本次上门的 Call-out Fee 给工人、退回余额，平台服务费不退：",
+    "工人在时间窗口内且带定位签到，取消将支付本次上门的 Call-out Fee 给工人、退回余额，平台服务费与支付手续费不退：",
   "requester.jobDetail.cancelJob.afterCheckInNoCallOutBody":
-    "工人已签到，但不是在时间窗口内带定位签到，这次不支付 Call-out Fee；取消将退还这一单已托管的工单价格，平台服务费不退：",
+    "工人已签到，但不是在时间窗口内带定位签到，这次不支付 Call-out Fee；取消将退还这一单已托管的工单价格，平台服务费与支付手续费不退：",
   // No-show 后取消的确认框正文（#2602，ADR 0022）：工人没有履约，
   // 平台服务费一并全额退（ADR 0004 边界 1 的例外）。下面跟工单价格
-  // 与平台服务费两行退回金额（分开展示，ADR 0004）。
+  // 与平台服务费两行退回金额（分开展示，ADR 0004）；支付手续费
+  // No-show 也全退（ADR 0033 §6，#3020）。
   "requester.jobDetail.cancelJob.noShowRefundBody":
     "工人已被判 No-show（未到场）。取消将全额退还这一单已支付的金额：",
   "requester.jobDetail.cancelJob.noShowJobPriceRefunded": "工单价格（退回）",
   "requester.jobDetail.cancelJob.noShowServiceFeeRefunded":
     "平台服务费（退回）",
+  "requester.jobDetail.cancelJob.noShowPaymentFeeRefunded":
+    "支付手续费（退回）",
   // No-show 卡片（#2603）：工人被判 No-show 且 Job 仍是 grabbed 时显示。
   // 自动取消时限只做展示（判定后 2 小时与时间窗结束取较早者，#2602 的
   // noShowAutoCancelAt）；真到期由调度进程取消（#2553）。No-show 照
@@ -411,6 +415,10 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.originalAmounts.title": "发布时金额",
   // 取消后的退款金额区标题。
   "requester.jobDetail.refund.title": "已退款",
+  // 退款合计行（#3020）：取消确认框（全退路径）与已退款卡（三项全退
+  // 齐全时）的合计，等于显示的退款分项之和。样式照 PriceBreakdown 的
+  // 合计行。
+  "requester.jobDetail.refundTotal": "退款合计",
   // 退款已提交、网关还没退（或差额没退出去）的区（#1875）。
   "requester.jobDetail.refundProcessing.title": "退款处理中",
   "requester.jobDetail.refundProcessing.note":
@@ -434,17 +442,20 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "工单价格差额（不会自动退回）",
   "requester.jobDetail.postGrabCancel.callOutFee": "Call-out Fee（付给工人）",
   "requester.jobDetail.postGrabCancel.serviceFeeKept": "平台服务费（不退）",
+  // 支付手续费 Grab 后不退（ADR 0033 §6，#3020）：金额大于 0 才出该行。
+  "requester.jobDetail.postGrabCancel.paymentFeeKept": "支付手续费（不退）",
   // 开工后 Abandonment 过期的单（#637）：提示 + 「重新发布」链接（带
   // ?from= 预填发布页）。提示里工单价格与平台服务费分开写、不合并成一
-  // 个金额（ADR 0004）。网关还没退时用 processing 变体（#1876）。
+  // 个金额（ADR 0004）。网关还没退时用 processing 变体（#1876）。支付
+  // 手续费 Grab 后不退（ADR 0033 §6，#3020）。
   "requester.jobDetail.republish.hint":
-    "工人在开工后放弃了这单，工单价格已退回，平台服务费不退；可以一键重新发布",
+    "工人在开工后放弃了这单，工单价格已退回，平台服务费与支付手续费不退；可以一键重新发布",
   "requester.jobDetail.republish.hintProcessing":
-    "工人在开工后放弃了这单，工单价格退款处理中，平台服务费不退；可以一键重新发布",
+    "工人在开工后放弃了这单，工单价格退款处理中，平台服务费与支付手续费不退；可以一键重新发布",
   // 差额是终态（#2335）：partial 变体——已退与差额两个金额由页面用
   // fillTemplate 填充（分开写，不合并成一个总数）。
   "requester.jobDetail.republish.hintShortfall":
-    "工人在开工后放弃了这单，工单价格已退 {refunded}，差额 {shortfall} 不会自动退回，平台服务费不退；可以一键重新发布",
+    "工人在开工后放弃了这单，工单价格已退 {refunded}，差额 {shortfall} 不会自动退回，平台服务费与支付手续费不退；可以一键重新发布",
   "requester.jobDetail.republish.link": "重新发布",
   // 支付失败的单只读（#1414，#695 决定 Q2=A）：提示、「从我的单里隐藏」
   // 按钮、去发布页的链接；409 的冲突文案单独一条（不落到 editConflict）。
