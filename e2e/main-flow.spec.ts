@@ -12811,6 +12811,70 @@ test.describe.serial("主链路", () => {
       requester.getByRole("button", { name: "Reject" }),
     ).toHaveCount(0);
 
+    // #3012：已批准 Variation 一节在追加两行之下另有支付手续费行与本节
+    //    小计（D3 每笔 Variation Top-up 单独收，按账本已收：5000 + 250 =
+    //    5250，5250 × 2.7% = 141.75 → 142，加固定 30 分 = 172）。小计 =
+    //    50.00 + 2.50 + 1.72 = 54.22，只合计本节；上方合计应付仍是发布
+    //    口径 129.70（价格区也有 "Payment Fee"，是首付款那笔 NZ$3.70，
+    //    所以标签与金额断言都要用 #variation 限定）。
+    const variationSection = requester.locator("#variation");
+    await expect(
+      variationSection.getByText("Payment Fee", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      variationSection.getByText("Payment Fee", { exact: true }).locator(".."),
+    ).toContainText("NZ$1.72");
+    await expect(
+      variationSection.getByText("Subtotal", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      variationSection.getByText("Subtotal", { exact: true }).locator(".."),
+    ).toContainText("NZ$54.22");
+    await expect(
+      requester.getByText("Total due").locator(".."),
+    ).toContainText("NZ$129.70");
+
+    // #3012 交叉核对：价格区合计 + Variation 小计 = 运营 Job 资金流水
+    //    「已收款」（首次付款 12970 + Variation Top-up 实付 5422 =
+    //    18392）。这张单没有退款，资金流水页的收款合计就是两笔之和。
+    const finance = await ledgerFinance();
+    await finance.goto(`/operator/jobs/${variationJob.id}/ledger`);
+    expect(
+      await ledgerTotalsRowCents(ledgerTotalsCard(finance), "Collected"),
+    ).toBe(18_392);
+
+    // 中英文都要有（#3012）：中文同一张页面断言「支付手续费」「小计」、
+    //    「合计应付」+ 小计与资金流水「收款合计」相等，断言完两个页面
+    //    都切回英文（不把 zh-CN 漏给后面的步骤，写法同 #3007）。
+    await switchLang(requester, "zh-CN", `/requester/jobs/${variationJob.id}`);
+    await expect(
+      variationSection.getByText("支付手续费", { exact: true }).locator(".."),
+    ).toContainText("NZ$1.72");
+    await expect(
+      variationSection.getByText("小计", { exact: true }).locator(".."),
+    ).toContainText("NZ$54.22");
+    await expect(
+      requester.getByText("合计应付").locator(".."),
+    ).toContainText("NZ$129.70");
+    await switchLang(
+      finance,
+      "zh-CN",
+      `/operator/jobs/${variationJob.id}/ledger`,
+    );
+    expect(
+      await ledgerTotalsRowCents(ledgerTotalsCard(finance), "收款合计"),
+    ).toBe(18_392);
+    await switchLang(finance, "en", `/operator/jobs/${variationJob.id}/ledger`);
+    await switchLang(requester, "en", `/requester/jobs/${variationJob.id}`);
+
+    // Worker 视图（#3012）：Variation 金额可见（先断言存在），页面没有
+    //    "Payment Fee"——Worker 不展示平台收费。
+    await page.goto(`/worker/assignments/${variationAssignment.id}`);
+    await expect(
+      page.getByText("NZ$50.00").filter({ visible: true }).first(),
+    ).toBeVisible();
+    await expect(page.getByText("Payment Fee")).toHaveCount(0);
+
     // 6. Worker 再提一条 NZ$20：Requester 在 UI 点「Reject」（拒绝不动
     //    钱、不要网关）→ 卡片变「Rejected」、无按钮；卡上保留被拒金额
     //    （#769 验收：写明被拒的是哪一笔），追加 Service Fee 行消失；已

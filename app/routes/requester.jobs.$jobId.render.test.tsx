@@ -233,6 +233,9 @@ const DETAIL_BASE = {
   pendingVariationPaymentFeeCents: null as number | null,
   approvedVariationCents: 0,
   variationServiceFeeCents: 0,
+  // #3012 loader 新增：已批准 Variation 的支付手续费（账本已收合计；为 0
+  // ——旧快照平台承担——时该行不显示，小计仍渲染）。
+  variationPaymentFeeCents: 0,
   publishServiceFeeCents: 900,
   // #824 loader 新增：裁决状态（没有可显示的裁决信息时 null）。
   dispute: null as DisputeView | null,
@@ -3843,12 +3846,71 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，en）", () => {
     expect(html.match(/NZ\$25\.00/g)).toHaveLength(1);
     expect(html.match(/NZ\$1\.25/g)).toHaveLength(1);
     expect(html.match(/NZ\$129\.00/g)).toHaveLength(1);
-    // 没有把它们合并成一个数的行（155.25 = 四项之和、26.25 = 追加两项之和）。
+    // 没有把它们合并成一个数的行（155.25 = 四项之和）。#3012 起 26.25
+    // 是本节小计（追加两项之和，旧快照无支付手续费），照常显示。
     expect(html).not.toContain("NZ$155.25");
-    expect(html).not.toContain("NZ$26.25");
+    expect(html).toContain("Subtotal");
+    expect(html.match(/NZ\$26\.25/g)).toHaveLength(1);
     // 已回应过：没有批准 / 拒绝按钮。
     expect(html).not.toContain('name="intent" value="approveVariation"');
     expect(html).not.toContain('name="intent" value="rejectVariation"');
+  });
+
+  it("已批准且账本有支付手续费：一节显示支付手续费行，小计按三项合计（#3012）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "checkedIn",
+      canEdit: false,
+      canCancel: false,
+      variation: { amount: 3000, noteText: "Stairs", status: "approved" },
+      approvedVariationCents: 3000,
+      variationServiceFeeCents: 150,
+      variationPaymentFeeCents: 115,
+      serviceFeeCents: 1150,
+      publishServiceFeeCents: 600,
+      // 价格区也有一笔支付手续费（首付款 370）：Payment Fee 标签出现
+      // 两次，金额断言靠金额本身区分。
+      paymentFeeCents: 370,
+    });
+
+    // 追加金额 / 追加 Service Fee / 支付手续费 三行各出现一次；30 + 1.50
+    // + 1.15 = 32.65 是小计，129.70 是上方合计应付（发布口径）——小计
+    // 不并入上方合计（ADR 0004 分列）。
+    expect(html.match(/NZ\$30\.00/g)).toHaveLength(1);
+    expect(html.match(/NZ\$1\.50/g)).toHaveLength(1);
+    expect(html.match(/NZ\$1\.15/g)).toHaveLength(1);
+    expect(html).toContain("Payment Fee");
+    expect(html).toContain("Subtotal");
+    expect(html.match(/NZ\$32\.65/g)).toHaveLength(1);
+    expect(html.match(/NZ\$129\.70/g)).toHaveLength(1);
+    expect(html).not.toContain("NZ$162.35");
+  });
+
+  it("已批准且支付手续费为 0（旧快照平台承担）：没有支付手续费行，小计按两项合计（#3012）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "checkedIn",
+      canEdit: false,
+      canCancel: false,
+      variation: { amount: 3000, noteText: "Stairs", status: "approved" },
+      approvedVariationCents: 3000,
+      variationServiceFeeCents: 150,
+      variationPaymentFeeCents: 0,
+      serviceFeeCents: 1150,
+      publishServiceFeeCents: 600,
+      paymentFeeCents: 0,
+    });
+
+    // 小节先存在且唯一，再否定 Payment Fee 行（#1101：否定断言前先定位）。
+    expect(
+      html.match(
+        /Approved variations \(charged separately, not included in the total above\)/g,
+      ),
+    ).toHaveLength(1);
+    expect(html).not.toContain("Payment Fee");
+    expect(html).toContain("Subtotal");
+    expect(html.match(/NZ\$31\.50/g)).toHaveLength(1);
+    expect(html).not.toContain("NZ$32.65");
   });
 
   it("已批准且 Grab 后取消：取消金额卡代替 PriceBreakdown，追加一节仍显示（#893）", () => {

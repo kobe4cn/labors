@@ -7271,6 +7271,7 @@ describe("/requester/jobs/:jobId loader：Variation 展示数据（#602）", () 
     pendingVariationPaymentFeeCents: number | null;
     approvedVariationCents: number;
     variationServiceFeeCents: number;
+    variationPaymentFeeCents: number;
     publishServiceFeeCents: number;
     serviceFeeCents: number;
   };
@@ -7530,6 +7531,117 @@ describe("/requester/jobs/:jobId loader：Variation 展示数据（#602）", () 
     )) as VariationLoaderData;
     expect(after.variationServiceFeeCents).toBe(126);
     expect(after.publishServiceFeeCents).toBe(600);
+  });
+
+  it("已批准 30 元 Variation：支付手续费取账本已收（115），价格区合计 + 小计 = 已收款 162.35（#3012）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    await atCheckInOpen(workerRouteState.clock!, job, () =>
+      marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1]))],
+        location: CHECK_IN_LOCATION,
+      }),
+    );
+    await marketplace.proposeVariation("worker-1", grabbed.id, {
+      amount: 3000,
+      note: { text: "Stairs", lang: "en" },
+    });
+    await marketplace.approveVariation("requester-1", grabbed.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as VariationLoaderData & {
+      jobPriceCents: number;
+      paymentFeeCents: number;
+    };
+
+    // 追加 3000：追加 Service Fee 150（5%，只收比例）；支付手续费按
+    // 账本已收（批准路径记的分录，不按当前费率重算）：(3000 + 150) ×
+    // 2.7% = 85.05 → 85，加固定 30 分 = 115。
+    expect(data.approvedVariationCents).toBe(3000);
+    expect(data.variationServiceFeeCents).toBe(150);
+    expect(data.variationPaymentFeeCents).toBe(115);
+    // 价格区合计是发布口径（12000 + 600 + 首付款支付手续费 370 =
+    // 12970，追加 Service Fee 不混进价格区）；加上各 Variation 小计
+    // 3265 = 16235，等于运营资金流水「已收款」（首次 + Variation
+    // Top-up 两笔实付之和）。
+    expect(
+      data.jobPriceCents + data.publishServiceFeeCents + data.paymentFeeCents,
+    ).toBe(12_970);
+    expect(
+      data.jobPriceCents +
+        data.publishServiceFeeCents +
+        data.paymentFeeCents +
+        data.approvedVariationCents +
+        data.variationServiceFeeCents +
+        data.variationPaymentFeeCents,
+    ).toBe(16_235);
+  });
+
+  it("两笔不同金额的已批准 Variation：支付手续费按每笔实收之和（115 + 172），不按合计金额重套费率（#3012）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    await atCheckInOpen(workerRouteState.clock!, job, () =>
+      marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1]))],
+        location: CHECK_IN_LOCATION,
+      }),
+    );
+    for (const amount of [3000, 5000]) {
+      await marketplace.proposeVariation("worker-1", grabbed.id, {
+        amount,
+        note: { text: "Stairs", lang: "en" },
+      });
+      await marketplace.approveVariation("requester-1", grabbed.id);
+    }
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as VariationLoaderData;
+
+    // 每笔 Top-up 单独收（D3）：30 元 → 115，50 元 → (5000 + 250) × 2.7%
+    // = 141.75 → 142 + 30 = 172；合计 287。按合计 8400 重套费率会得到
+    // 257（固定 30 分只算一次），与实际扣款不符。
+    expect(data.approvedVariationCents).toBe(8000);
+    expect(data.variationServiceFeeCents).toBe(400);
+    expect(data.variationPaymentFeeCents).toBe(287);
+  });
+
+  it("旧快照没有 paymentFeeRate（平台承担）的单：批准后支付手续费为 0（无分录），小计两项（#3012）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const snapshot = snapshotOf(
+      PRESET_CATEGORIES.find((category) => category.id === "general-repair")!,
+    );
+    delete snapshot.paymentFeeRate;
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!, snapshot);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    await atCheckInOpen(workerRouteState.clock!, job, () =>
+      marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1]))],
+        location: CHECK_IN_LOCATION,
+      }),
+    );
+    await marketplace.proposeVariation("worker-1", grabbed.id, {
+      amount: 2500,
+      note: { text: "Stairs", lang: "en" },
+    });
+    // 批准时 paymentFee 为 0、账本不写支付手续费分录：求和为 0，页面
+    // 不显示这一行；小计照常显示（= 追加金额 + 追加 Service Fee）。
+    await marketplace.approveVariation("requester-1", grabbed.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as VariationLoaderData;
+
+    expect(data.variationPaymentFeeCents).toBe(0);
+    expect(data.approvedVariationCents).toBe(2500);
+    expect(data.variationServiceFeeCents).toBe(125);
   });
 
   it("满 2 小时未回应、推进还没跑到：variationActionable false（不显示按钮）", async () => {

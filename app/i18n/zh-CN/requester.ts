@@ -467,8 +467,11 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.variation.amountLabel": "追加金额",
   "requester.jobDetail.variation.noteLabel": "追加说明",
   "requester.jobDetail.variation.serviceFeeLabel": "追加的平台服务费",
-  // 批准后的两行（在价格明细下方，无总计行）。
+  // 批准后的几行（在价格明细下方）：#3012 起另有支付手续费一行（旧快照
+  // 为 0 不显示）和本节小计——小计只合计本节、不并入上方「合计应付」，
+  // 不复用 common.price.total（待批准卡已用 "Total due"）。
   "requester.jobDetail.variation.approvedAmountLabel": "已批准的追加金额",
+  "requester.jobDetail.variation.subtotal": "小计",
   "requester.jobDetail.variation.approve": "批准",
   "requester.jobDetail.variation.reject": "拒绝",
   // 网关不支持追加扣款（paymentAvailable false）时待批准卡片的说明
