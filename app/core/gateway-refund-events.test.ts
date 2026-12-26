@@ -350,6 +350,37 @@ describe("recordGatewayRefundEvent：pending 退款确认成功后补发 jobRefu
     expect(afterFirst).toEqual([]);
   });
 
+  it.each(["failed", "canceled"] as const)(
+    "同 Job 另一笔退款已 %s（未作废重派）：确认成功也不发；对照组无失败的同设置发一条",
+    async (siblingStatus) => {
+      const control = await seedRefundedJob();
+      await confirmRefund(control, ["pending"]);
+      expect(notified(control)).toHaveLength(1);
+
+      const setup = await seedRefundedJob();
+      await setup.repo.recordGatewayRefund({
+        ledgerEntryId: "le-2",
+        jobId: setup.jobId,
+        paymentIntentId: "pi_1",
+        amount: 1_000,
+        reference: "re_2",
+      });
+      for (const status of ["pending", siblingStatus] as const) {
+        await recordGatewayRefundEvent(
+          { repo: setup.repo, notify: setup },
+          notice({
+            refundId: "re_2",
+            ledgerEntryId: "le-2",
+            status,
+            at: status === "pending" ? T1 : T2,
+          }),
+        );
+      }
+      await confirmRefund(setup, ["pending"]);
+      expect(notified(setup)).toEqual([]);
+    },
+  );
+
   it("Job 有退款差额记录（shortfall）：确认成功也不发", async () => {
     const setup = await seedRefundedJob();
     await setup.repo.recordGatewayRefundShortfall({

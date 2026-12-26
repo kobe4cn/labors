@@ -53,6 +53,11 @@ function isPendingStatus(status: GatewayRefundStatus | undefined): boolean {
   return status === "pending" || status === "requires_action";
 }
 
+/** 还没到账：在途，或已失败 / 取消（等作废重派后的新退款确认）。 */
+function isUnsettledStatus(status: GatewayRefundStatus | undefined): boolean {
+  return isPendingStatus(status) || isFailedStatus(status);
+}
+
 /**
  * 补发 jobRefunded 通知的依赖（#2947）：单独一组，不改原 `repo` 的
  * Pick——别的调用方（包括退款派发里的 recordGatewayRefundEvent 调用）
@@ -132,8 +137,8 @@ async function notifyRequesterOfGatewayRefund(
       deps.repo.listGatewayRefundParts([jobId]),
     ]);
     if (
-      outcomes.refunds.some((r) => isPendingStatus(r.gatewayStatus)) ||
-      parts.some((part) => isPendingStatus(part.gatewayStatus)) ||
+      outcomes.refunds.some((r) => isUnsettledStatus(r.gatewayStatus)) ||
+      parts.some((part) => isUnsettledStatus(part.gatewayStatus)) ||
       outcomes.shortfalls.length > 0
     ) {
       return;
