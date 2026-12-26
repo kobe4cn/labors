@@ -204,19 +204,21 @@ test.describe.serial("工单资金流水页（#2822）", () => {
         link.click(),
       ]);
 
-      // 三行按时间正序：收款 → 平台服务费 → 验收付工人。
+      // 四行按时间正序：收款 → 平台服务费 → 支付手续费（#2959，归
+      // other、显示 memo 原文，文案随 #2881）→ 验收付工人。
       const table = page.getByRole("table");
       await expect(
         page.getByRole("heading", { name: "Funds ledger", exact: true }),
       ).toBeVisible();
       const rows = table.locator("tbody tr");
-      await expect(rows).toHaveCount(3);
+      await expect(rows).toHaveCount(4);
       await expect(rows.nth(0)).toContainText("Secured amount");
       await expect(rows.nth(1)).toContainText("Service fee");
-      await expect(rows.nth(2)).toContainText("Acceptance");
+      await expect(rows.nth(2)).toContainText("Payment Fee");
+      await expect(rows.nth(3)).toContainText("Acceptance");
 
       // 验收行的状态：批次序号 + 已转账（runPayout 后全批登记 paid）。
-      await expect(rows.nth(2)).toContainText(
+      await expect(rows.nth(3)).toContainText(
         `Batch #${payoutSeq} · Transferred`,
       );
 

@@ -50,6 +50,7 @@ import {
   EXPIRY_REMINDER_LEAD_MS,
   EXPIRY_REMINDER_MAX_ATTEMPTS,
 } from "./marketplace/expiry-reminder";
+import { useZeroPaymentFee } from "../test/fee-rate-fixtures";
 import { ACCEPTANCE_REMINDER_MAX_ATTEMPTS } from "./marketplace/acceptance";
 import { preconditionOf } from "./marketplace/shared";
 import { RELIABILITY_CONFIG } from "./reliability";
@@ -166,6 +167,12 @@ interface SetupOptions {
    * 测待付款 / 支付失败路径的用例传 false，拿未包装的 marketplace。
    */
   instantPayment?: boolean;
+  /**
+   * 是否追加「支付手续费 0/0」的全局排期（#2959，默认 true）：让断言
+   * price + fee 的旧用例保持原金额。断言初始 270/30 快照 / 按初始费率
+   * 算支付手续费的用例传 false 退出。
+   */
+  zeroPaymentFee?: boolean;
 }
 
 /**
@@ -202,6 +209,12 @@ async function setup(options?: SetupOptions) {
   const clock = new FakeClock(NOW);
   activeClock = clock;
   const repo = new InMemoryRepository();
+  // 首次付款收支付手续费（#2959）：默认追加「支付手续费 0/0、Service
+  // Fee 500/0」的全局排期，price + fee 的旧断言保持原金额；断言初始
+  // 270/30 快照或按初始费率算支付手续费的用例传 zeroPaymentFee: false。
+  if (options?.zeroPaymentFee !== false) {
+    await useZeroPaymentFee(repo);
+  }
   const payments = new FakePaymentGateway();
   const notifier = new FakeNotifier();
   const photos = new InMemoryPhotoStore();
@@ -383,6 +396,94 @@ describe("publishJob", () => {
     expect(entries.map((e) => e.at.getTime())).toEqual([
       NOW.getTime(),
       NOW.getTime(),
+    ]);
+  });
+
+  it("首次付款收支付手续费（初始 270/30）：付款记录 12000/600/370、PaymentIntent 三项合计 12970、账本在 Service Fee 之后单独记一笔 PAYMENT_FEE（#2959）", async () => {
+    const { repo, payments, marketplace } = await setup({
+      zeroPaymentFee: false,
+    });
+
+    // 120 元的单：fee = 12000 × 5% = 600，paymentFee =
+    // 12600 × 270‰ = 340.2 → 340 + 固定 30 = 370，合计 12970。
+    const job = await marketplace.publishJob({
+      requesterId: "r1",
+      title: "Move a fridge",
+      description: { text: "Fridge move", lang: "en" },
+      price: 12_000,
+      categoryId: "plumbing",
+      timeWindow: validTimeWindow(),
+    });
+    expect(job.status).toBe("open");
+
+    // 付款记录三项分开存（ADR 0004 价格透明）。
+    const payment = await repo.getJobPayment(job.id);
+    expect(payment).toMatchObject({
+      price: 12_000,
+      fee: 600,
+      paymentFee: 370,
+    });
+    // PaymentIntent 一笔收三项合计，webhook 核对口径一致（#2958）。
+    expect(payments.paymentIntents).toMatchObject([
+      { jobId: job.id, amount: 12_970 },
+    ]);
+
+    // 账本三笔：Secured Amount、Service Fee、Payment Fee，都在发布
+    // 时刻记账；Payment Fee 那笔 from = REQUESTER、to = PAYMENT_FEE。
+    const entries = await marketplace.getLedger();
+    expect(entries.map((e) => [e.to, e.amount])).toEqual([
+      [`SECURED:${job.id}`, 12_000],
+      ["FEE", 600],
+      ["PAYMENT_FEE", 370],
+    ]);
+    expect(entries[2]).toMatchObject({
+      from: "REQUESTER:r1",
+      to: "PAYMENT_FEE",
+      amount: 370,
+      jobId: job.id,
+      memo: "Payment Fee",
+    });
+    expect(entries.map((e) => e.at.getTime())).toEqual([
+      NOW.getTime(),
+      NOW.getTime(),
+      NOW.getTime(),
+    ]);
+  });
+
+  it("支付手续费费率为 0：PaymentIntent 等于价格 + Service Fee，账本没有 PAYMENT_FEE 分录（#2959）", async () => {
+    const { repo, payments, marketplace } = await setup({
+      zeroPaymentFee: false,
+    });
+    await useZeroPaymentFee(repo);
+
+    const job = await marketplace.publishJob({
+      requesterId: "r1",
+      title: "Move a fridge",
+      description: { text: "Fridge move", lang: "en" },
+      price: 12_000,
+      categoryId: "plumbing",
+      timeWindow: validTimeWindow(),
+    });
+    expect(job.status).toBe("open");
+
+    // 快照记 0/0，付款记录 paymentFee 为 0。
+    expect(job.category?.paymentFeeRate).toEqual({ bps: 0, fixed: 0 });
+    const payment = await repo.getJobPayment(job.id);
+    expect(payment).toMatchObject({
+      price: 12_000,
+      fee: 600,
+      paymentFee: 0,
+    });
+    // PaymentIntent 只收价格 + Service Fee。
+    expect(payments.paymentIntents).toMatchObject([
+      { jobId: job.id, amount: 12_600 },
+    ]);
+    // 账本只有两笔：Secured Amount 与 Service Fee，没有 PAYMENT_FEE
+    //（为 0 不写，平台承担）。
+    const entries = await marketplace.getLedger();
+    expect(entries.map((e) => [e.to, e.amount])).toEqual([
+      [`SECURED:${job.id}`, 12_000],
+      ["FEE", 600],
     ]);
   });
 
@@ -830,6 +931,50 @@ describe("publishJob", () => {
     ]);
   });
 
+  it("价格 + Service Fee 未超上限、加上支付手续费后超限：抛 PaymentLimitExceededError，不写库、不创建 PaymentIntent（#2959）", async () => {
+    const { repo, payments, marketplace } = await setup({
+      zeroPaymentFee: false,
+    });
+
+    // 10000 + 500 = 10500 未超；paymentFee = 10500 × 270‰ = 283.5 →
+    // 284 + 30 = 314，三项合计 10814。上限 10813：差 1 分也要拒。
+    await expect(
+      marketplace.publishJob({
+        requesterId: "r1",
+        title: "Move a fridge",
+        description: { text: "Fridge move", lang: "en" },
+        price: 10_000,
+        categoryId: "plumbing",
+        timeWindow: validTimeWindow(),
+        paymentLimitCents: 10_813,
+      }),
+    ).rejects.toThrow(PaymentLimitExceededError);
+
+    expect(payments.paymentIntents).toEqual([]);
+    expect(await marketplace.getLedger()).toEqual([]);
+    expect(await repo.listJobs()).toEqual([]);
+  });
+
+  it("三项合计恰好等于上限：照常发布（含边界值本身，#2959）", async () => {
+    const { payments, marketplace } = await setup({ zeroPaymentFee: false });
+
+    // 10000 + 500 + 314 = 10814 = 上限：等于放行。
+    const job = await marketplace.publishJob({
+      requesterId: "r1",
+      title: "Move a fridge",
+      description: { text: "Fridge move", lang: "en" },
+      price: 10_000,
+      categoryId: "plumbing",
+      timeWindow: validTimeWindow(),
+      paymentLimitCents: 10_814,
+    });
+
+    expect(job.status).toBe("open");
+    expect(payments.paymentIntents).toMatchObject([
+      { jobId: job.id, amount: 10_814 },
+    ]);
+  });
+
   it("不带单张付款上限（undefined）：不限额，顶格价格照常发布（#866）", async () => {
     const { payments, marketplace } = await setup();
 
@@ -1099,7 +1244,9 @@ describe("publishJob", () => {
   });
 
   it("带有效 categoryId 发布：Job 存该 Category 的参数快照，Service Fee 按快照费率算", async () => {
-    const { payments, repo, marketplace } = await setup();
+    const { payments, repo, marketplace } = await setup({
+      zeroPaymentFee: false,
+    });
 
     const job = await marketplace.publishJob({
       ...publishInput("r1"),
@@ -1125,9 +1272,10 @@ describe("publishJob", () => {
     expect(entries.find((entry) => entry.memo === "Service Fee")).toMatchObject({
       amount: 500,
     });
-    // 收款意图一笔收 Job 价格 + Service Fee
+    // 收款意图一笔收三项合计：10000 + 500 + paymentFee（10500 按
+    // 初始 270/30：283.5 → 284 + 30 = 314）= 10814（#2959）
     expect(payments.paymentIntents).toMatchObject([
-      { jobId: job.id, amount: 10_500 },
+      { jobId: job.id, amount: 10_814 },
     ]);
 
     // 之后修改 Category 参数，已发布 Job 读回的快照不变
@@ -1142,7 +1290,9 @@ describe("publishJob", () => {
   });
 
   it("全局费率排期到点前后发布的 Job：快照支付手续费分别 270/30 与 300/50，Service Fee 分别 500/0 与 600/0，已发布的读回不变（#2939、#2940）", async () => {
-    const { clock, repo, marketplace } = await setup();
+    const { clock, repo, marketplace } = await setup({
+      zeroPaymentFee: false,
+    });
 
     // 追加一条排期（排期只追加，repo 层不做校验）：到点后全局支付
     // 手续费改 300/50、Service Fee 改 600/0。plumbing 跟随全局（#2884），
@@ -1188,7 +1338,9 @@ describe("publishJob", () => {
   // 验收 2（#2940）：财务把全局 Service Fee 排期改成 0，到点后新发布的
   // Job Service Fee 为 0；之前发布的 Job 快照不变，改价重算仍按旧费率。
   it("全局 Service Fee 排期改 0：到点后新发布的 Job Service Fee 为 0，先发布的快照不变、改价仍按旧费率（#2940）", async () => {
-    const { clock, repo, marketplace } = await setup();
+    const { clock, repo, marketplace } = await setup({
+      zeroPaymentFee: false,
+    });
 
     const effectiveFrom = new Date(NOW.getTime() + 60 * 60_000);
     await repo.appendFeeRateSchedule({
@@ -1229,7 +1381,9 @@ describe("publishJob", () => {
   // 验收 1 后半（#2940）：单独设置 6% + $0.50 的 Category，Service Fee
   // 不看全局费率，按自己的费率算。
   it("单独设置 600/50 的 Category：发布 120 元 Job 的 Service Fee 为 770 分（#2940）", async () => {
-    const { repo, marketplace, payments } = await setup();
+    const { repo, marketplace, payments } = await setup({
+      zeroPaymentFee: false,
+    });
 
     const houseCleaning = await repo.getCategory("house-cleaning");
     assert(houseCleaning !== undefined);
@@ -1250,8 +1404,10 @@ describe("publishJob", () => {
     expect(entries.find((entry) => entry.memo === "Service Fee")).toMatchObject({
       amount: 770,
     });
+    // PaymentIntent 收三项合计：12000 + 770 + paymentFee（12770 按
+    // 初始 270/30：344.79 → 345 + 30 = 375）= 13145（#2959）
     expect(payments.paymentIntents).toMatchObject([
-      { jobId: job.id, amount: 12_770 },
+      { jobId: job.id, amount: 13_145 },
     ]);
   });
 
@@ -1298,7 +1454,7 @@ describe("publishJob", () => {
   });
 
   it("用 createCategory 新建的类目可直接发布：Job 快照存新建类目的参数（#363）", async () => {
-    const { repo, marketplace } = await setup();
+    const { repo, marketplace } = await setup({ zeroPaymentFee: false });
 
     // createCategory 能建出来的 id 一定过 CATEGORY_ID 白名单（#364 的
     // 新增页按同一条规则校验）。
@@ -1327,6 +1483,8 @@ describe("publishJob", () => {
       ...publishInput("r1"),
       categoryId: id,
     });
+    // 快照整对象相等含支付手续费费率：本用例比对 snapshotOf(category)
+    // 的形状（缺省费率 270/30），不追加 0/0 排期。
     expect(job.category).toEqual(snapshotOf(category));
   });
 });
@@ -20881,7 +21039,7 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
 
     // 兜底核对按三项合计（#2958）：付款记录带支付手续费时，金额要等于
     // price + fee + paymentFee 才放行；只等于 price + fee 的按不一致处理。
-    it("confirm 带上与付款记录三项合计一致的金额（含支付手续费）：先补写 intent，再转 open、按付款记录记两笔账（#2958）", async () => {
+    it("confirm 带上与付款记录三项合计一致的金额（含支付手续费）：先补写 intent，再转 open、按付款记录记三笔账（#2958、#2959）", async () => {
       const { marketplace, repo, notifier } = await setup();
       const jobId = await jobWithoutIntent(repo, "r1", undefined, 370);
       const setIntent = vi.spyOn(repo, "setJobPaymentIntent");
@@ -20900,11 +21058,13 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
         );
         expect((await repo.getJobPayment(jobId))?.status).toBe("succeeded");
         expect((await marketplace.getJob(jobId))?.status).toBe("open");
-        // 金额仍只取付款记录的 price / fee 记两笔：支付手续费科目随 #2959，
-        // 账本两笔合计不等于实收是有意的（别按合计断言）
+        // 金额只取付款记录的 price / fee / paymentFee 记三笔：支付手续费
+        // 科目随 #2959 落地，paymentFee 370 > 0 在 Service Fee 之后单独
+        // 记一笔 PAYMENT_FEE
         expect(await ledgerRows(marketplace)).toEqual([
           ["REQUESTER:r1", `SECURED:${jobId}`, 10_000, "Secured Amount"],
           ["REQUESTER:r1", "FEE", 500, "Service Fee"],
+          ["REQUESTER:r1", "PAYMENT_FEE", 370, "Payment Fee"],
         ]);
         expect(notifier.items).toEqual([]);
         expect(error.mock.calls).toEqual([]);

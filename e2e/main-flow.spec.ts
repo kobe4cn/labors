@@ -4198,7 +4198,10 @@ test.describe.serial("主链路", () => {
     if (payment === undefined || intentId === undefined) {
       throw new Error("publishE2eJob 之后没有这张单的 PaymentIntent");
     }
-    const paidTotal = payment.price + payment.fee;
+    // 可退余额按 PaymentIntent 实收（#2958）：#2959 起发布实收三项合计，
+    // 封顶与派发随之按 price + fee + paymentFee（账本退款分录仍只有
+    // price + fee，支付手续费的退还随 #2880）。
+    const paidTotal = payment.price + payment.fee + payment.paymentFee;
 
     // 网关外退款 NZ$50：200，记成 external / succeeded。
     const externalId = `re_e2eext${Date.now()}`;
