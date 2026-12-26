@@ -25,6 +25,7 @@ import type { LedgerEntry, NewLedgerEntry } from "../core/ledger";
 import type { Cents } from "../core/money";
 import { refundedByIntent } from "../core/refund-ledger";
 import { PayoutLineAlreadySettledError } from "../core/payout-result";
+import { PAYMENT_FEE_ACCOUNT } from "../core/payment-fee";
 import type {
   NewRecoveryAction,
   RecoveryAction,
@@ -3252,6 +3253,7 @@ export class PostgresRepository implements Repository {
           or(
             sql`${entries.fromAccount} like 'SECURED:%'`,
             eq(entries.fromAccount, "FEE"),
+            eq(entries.fromAccount, PAYMENT_FEE_ACCOUNT),
           ),
           // 作废的行不算已处理（#2342）：分录回到待派发
           sql`not exists (select 1 from ${schema.gatewayRefunds} where ${schema.gatewayRefunds.ledgerEntryId} = ${entries.id} and ${schema.gatewayRefunds.voidedAt} is null)`,
@@ -3998,7 +4000,11 @@ export class PostgresRepository implements Repository {
         and(
           eq(entries.jobId, jobId),
           sql`${entries.toAccount} like 'REQUESTER:%'`,
-          or(sql`${entries.fromAccount} like 'SECURED:%'`, eq(entries.fromAccount, "FEE")),
+          or(
+            sql`${entries.fromAccount} like 'SECURED:%'`,
+            eq(entries.fromAccount, "FEE"),
+            eq(entries.fromAccount, PAYMENT_FEE_ACCOUNT),
+          ),
           // 作废的行不算已处理（#2342）：分录回到可登记的候选里
           sql`not exists (select 1 from ${schema.gatewayRefunds} where ${schema.gatewayRefunds.ledgerEntryId} = ${entries.id} and ${schema.gatewayRefunds.voidedAt} is null)`,
           sql`not exists (select 1 from ${schema.gatewayRefundShortfalls} where ${schema.gatewayRefundShortfalls.ledgerEntryId} = ${entries.id})`,
@@ -4007,8 +4013,8 @@ export class PostgresRepository implements Repository {
         ),
       )
       .orderBy(entries.seq);
-    // source 按 from 账户判定（where 已把 fromAccount 限到 SECURED:% / FEE），
-    // 映射与内存实现共用 refundEntrySource。
+    // source 按 from 账户判定（where 已把 fromAccount 限到 SECURED:% /
+    // FEE / PAYMENT_FEE），映射与内存实现共用 refundEntrySource。
     return rows.map((row) => ({
       id: row.id,
       amount: row.amount,

@@ -25,6 +25,7 @@ import type {
 } from "../../ports";
 import { refundEntrySource } from "../../ports";
 import type { SavedPaymentMethod } from "../../ports/payments";
+import { PAYMENT_FEE_ACCOUNT } from "../../payment-fee";
 import { InMemoryCategoryStore } from "./category";
 import { refundedByIntent } from "../../refund-ledger";
 
@@ -349,7 +350,11 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
       if (
         jobId === undefined ||
         !entry.to.startsWith("REQUESTER:") ||
-        !(entry.from.startsWith("SECURED:") || entry.from === "FEE") ||
+        !(
+          entry.from.startsWith("SECURED:") ||
+          entry.from === "FEE" ||
+          entry.from === PAYMENT_FEE_ACCOUNT
+        ) ||
         refunded.has(entry.id)
       ) {
         continue;
@@ -383,11 +388,15 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
     const result: RegistrableRefundEntry[] = [];
     for (const entry of this.ledger) {
       // 形状口径与 PG 的 where 一致：本 Job、退给 Requester、
-      // SECURED: / FEE 出资
+      // SECURED: / FEE / PAYMENT_FEE 出资
       if (
         entry.jobId !== jobId ||
         !entry.to.startsWith("REQUESTER:") ||
-        !(entry.from.startsWith("SECURED:") || entry.from === "FEE")
+        !(
+          entry.from.startsWith("SECURED:") ||
+          entry.from === "FEE" ||
+          entry.from === PAYMENT_FEE_ACCOUNT
+        )
       ) {
         continue;
       }

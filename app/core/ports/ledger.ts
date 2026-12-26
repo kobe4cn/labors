@@ -5,6 +5,9 @@ import type { LedgerEntry, NewLedgerEntry } from "../ledger";
 import type { Cents } from "../money";
 import type { NewRecoveryAction, RecoveryAction } from "../recovery-actions";
 import type { GatewayRefundStatus } from "./payments";
+// 值 import（PAYMENT_FEE_ACCOUNT）：refundEntrySource 要认支付手续费科目。
+// payment-fee 对 ports 只 import 类型，运行期不成环。
+import { PAYMENT_FEE_ACCOUNT } from "../payment-fee";
 
 /** 已对 PaymentIntent 发出的网关退款（gateway_refunds，#862）。 */
 export interface GatewayRefundRecord {
@@ -130,16 +133,21 @@ export type ExternalRefundRegistrationResult =
 /** 退款分录的出资来源（#2196）：按分录的 from 账户判定，不按账本 memo
  * 字符串——memo 还有 "Refund Secured Amount (Abandonment)" 这样的变体。
  * 登记页按它显示本地化标签（common.term.jobPrice / common.term.serviceFee），
- * 不再显示 memo 原文。 */
-export type RefundEntrySource = "jobPrice" | "serviceFee";
+ * 不再显示 memo 原文。paymentFee 是支付手续费（#2966，ADR 0033 §6），
+ * 分录由 #2880 的下一张子票生成，登记页的标签也在那张票补上。 */
+export type RefundEntrySource = "jobPrice" | "serviceFee" | "paymentFee";
 
-/** 按 from 账户判定出资来源：FEE 是平台服务费，SECURED: 前缀（托管给本
- * Job 的工单价格）是工单价格，其他来源抛错——候选查询的 where 已把
- * fromAccount 限到这两类，走到别的值说明形状口径漏了，显式失败而不是
- * 默认归到工单价格（#2230）。PG 适配器与内存实现共用这一份映射。 */
+/** 按 from 账户判定出资来源：FEE 是平台服务费，PAYMENT_FEE 是支付手续
+ * 费（#2966），SECURED: 前缀（托管给本 Job 的工单价格）是工单价格，
+ * 其他来源抛错——候选查询的 where 已把 fromAccount 限到这三类，走到
+ * 别的值说明形状口径漏了，显式失败而不是默认归到工单价格（#2230）。
+ * PG 适配器与内存实现共用这一份映射。 */
 export function refundEntrySource(fromAccount: string): RefundEntrySource {
   if (fromAccount === "FEE") {
     return "serviceFee";
+  }
+  if (fromAccount === PAYMENT_FEE_ACCOUNT) {
+    return "paymentFee";
   }
   if (fromAccount.startsWith("SECURED:")) {
     return "jobPrice";
