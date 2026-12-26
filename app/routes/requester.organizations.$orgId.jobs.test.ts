@@ -434,9 +434,11 @@ describe("/requester/organizations/:orgId/jobs：列表内容", () => {
     expect(data.rows[2]!.timeWindow).not.toContain("undefined");
 
     const html = renderPage(org.id, data);
-    // 先断言目标行存在且唯一，再断言别的单不存在（#1101）。
-    expect(titleLinkCount(html, first.id)).toBe(1);
-    expect(titleLinkCount(html, second.id)).toBe(1);
+    // 先断言目标行存在且唯一，再断言别的单不存在（#1101）。#3033 起
+    // 同一份名单在表格与手机卡片各渲染一次，每张本组织单的标题链接
+    // 恰好两个；别的单仍然一个都不能出现。
+    expect(titleLinkCount(html, first.id)).toBe(2);
+    expect(titleLinkCount(html, second.id)).toBe(2);
     expect(html).toContain("Site cleanup");
     expect(html).toContain("Fence repainting");
     for (const absent of [otherOrgJob, memberPersonal, adminPersonal]) {
@@ -474,9 +476,10 @@ describe("/requester/organizations/:orgId/jobs：列表内容", () => {
       first.id,
     ]);
     const html = renderPage(org.id, data);
-    expect(titleLinkCount(html, first.id)).toBe(1);
-    expect(titleLinkCount(html, second.id)).toBe(1);
-    expect(titleLinkCount(html, pending.id)).toBe(1);
+    // #3033：表格与手机卡片各渲染一次标题链接。
+    expect(titleLinkCount(html, first.id)).toBe(2);
+    expect(titleLinkCount(html, second.id)).toBe(2);
+    expect(titleLinkCount(html, pending.id)).toBe(2);
     for (const absent of [otherOrgJob, memberPersonal, adminPersonal]) {
       expect(titleLinkCount(html, absent.id)).toBe(0);
     }
@@ -556,5 +559,69 @@ describe("/requester/organizations/:orgId/jobs：查库次数固定", () => {
         }
       }
     }
+  });
+});
+
+// 手机卡片列表与桌面表格两种布局（#3033，R5-16）：renderToStaticMarkup
+// 不算媒体查询，两种布局都渲染、可见性由 CSS 类控制——断言 md: 以上
+// 的表格包在 hidden md:block 里、md:hidden 的卡片列表存在，且卡片含
+// 原表格各列的内容（标题链接、状态、时间窗口、Job 价格与 Service Fee
+// 分开两行，ADR 0004）。
+describe("/requester/organizations/:orgId/jobs：手机卡片列表与桌面表格（#3033）", () => {
+  const CARD_ROWS: LoaderData["rows"] = [
+    {
+      id: "job-3033-org",
+      title: "Site cleanup",
+      status: "open",
+      isDelivery: false,
+      timeWindow: "1 Feb 2027, 08:00 – 10:00",
+      jobPriceCents: 45000,
+      serviceFeeCents: 9000,
+    },
+  ];
+
+  /** md:hidden 卡片列表的内容；列表不存在时断言失败。 */
+  function cardList(html: string): string {
+    const ul =
+      /<ul class="flex flex-col gap-3 md:hidden">([\s\S]*?)<\/ul>/.exec(html);
+    expect(ul, "md:hidden 卡片列表存在").not.toBeNull();
+    return ul![1];
+  }
+
+  it("两种布局都渲染：表格包在 hidden md:block 里，卡片列表是 md:hidden", () => {
+    const html = renderPage("org-3033", { lang: "en", rows: CARD_ROWS });
+    expect(html).toContain('<div class="hidden md:block">');
+    expect(html).toContain("<table");
+    expect(html).toContain('<ul class="flex flex-col gap-3 md:hidden">');
+  });
+
+  it("卡片含原表格全部列：标题链到详情、状态徽章、时间窗口、Job 价格与 Service Fee 分开", () => {
+    const html = renderPage("org-3033", { lang: "en", rows: CARD_ROWS });
+    const list = cardList(html);
+    // 标题：链到详情页。
+    expect(list).toContain('href="/requester/jobs/job-3033-org"');
+    expect(list).toContain(">Site cleanup</a>");
+    // 状态徽章：Requester 视角文案（open → Waiting for a worker）。
+    expect(list).toContain("Waiting for a worker");
+    // 时间窗口。
+    expect(list).toContain("1 Feb 2027, 08:00 – 10:00");
+    // 两笔金额各自带标签行、分开展示（ADR 0004），不合成总价。
+    expect(list).toContain("Job price");
+    expect(list).toContain("NZ$450.00");
+    expect(list).toContain("Service Fee");
+    expect(list).toContain("NZ$90.00");
+  });
+
+  it("zh-CN：卡片状态与金额标签和表格同源", () => {
+    const html = renderPage("org-3033", { lang: "zh-CN", rows: CARD_ROWS });
+    const list = cardList(html);
+    expect(list).toContain("Site cleanup");
+    // zh-CN 下 open 的 Requester 视角文案与金额标签，和表格同一批键。
+    expect(list).toContain("等待接单");
+    expect(list).toContain("工单价格");
+    expect(list).toContain("平台服务费");
+    // zh-CN 金额串（formatNzd 按语言格式化，前缀 NZ$）。
+    expect(list).toContain("450");
+    expect(list).toContain("90");
   });
 });

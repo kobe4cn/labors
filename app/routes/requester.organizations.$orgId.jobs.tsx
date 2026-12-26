@@ -23,6 +23,7 @@ import { getLang } from "../i18n/lang.server";
 import { DataTable, type DataTableColumn } from "../ui/data-table";
 import { EmptyState } from "../ui/empty-state";
 import { ClipboardList } from "../ui/icons";
+import { Card } from "../ui/card";
 import { Money } from "../ui/money";
 import { PageHeader } from "../ui/page-header";
 import { StatusBadge } from "../ui/status-badge";
@@ -73,7 +74,7 @@ export function meta({ loaderData }: Route.MetaArgs) {
   ];
 }
 
-/** 标题列：链接到 Job 详情页。 */
+/** 标题列 / 卡片标题：链接到 Job 详情页。 */
 function TitleLink({ row }: { row: OrgJobRow }) {
   return (
     <Link
@@ -87,6 +88,22 @@ function TitleLink({ row }: { row: OrgJobRow }) {
 
 export default function OrganizationJobsPage() {
   const { lang, rows } = useLoaderData<typeof loader>();
+
+  // Job 价格与 Service Fee 的「标签 + 金额」行：手机卡片里竖排两行，
+  // 与表格的两列同源（ADR 0004：分开展示，不合成总价；写法同
+  // requester.jobs 的 amountRows）。
+  const amountRows = (row: OrgJobRow) => [
+    {
+      key: "jobPrice",
+      label: t(lang, "common.term.jobPrice"),
+      cents: row.jobPriceCents,
+    },
+    {
+      key: "serviceFee",
+      label: t(lang, "common.term.serviceFee"),
+      cents: row.serviceFeeCents,
+    },
+  ];
 
   const columns: DataTableColumn<OrgJobRow>[] = [
     {
@@ -134,12 +151,50 @@ export default function OrganizationJobsPage() {
         description={t(lang, "organizations.jobs.description")}
       />
       {rows.length > 0 ? (
-        <DataTable
-          columns={columns}
-          rows={rows}
-          getRowKey={(row) => row.id}
-          empty={null}
-        />
+        <>
+          {/* PC 表格（md: 以上）；手机不渲染可见表格，转成下面的卡片
+              列表（R5-16）：价格列在窄屏要横滚才看得到、标题被挤成
+              一字一行，卡片写法同 requester.jobs 的表格 / 卡片切换。 */}
+          <div className="hidden md:block">
+            <DataTable
+              columns={columns}
+              rows={rows}
+              getRowKey={(row) => row.id}
+              empty={null}
+            />
+          </div>
+          {/* 手机卡片：标题（链到详情页）+ 状态徽章一行，时间窗口、
+              Job 价格与 Service Fee 两行收尾；字段与表格五列一一对应。 */}
+          <ul className="flex flex-col gap-3 md:hidden">
+            {rows.map((row) => (
+              <li key={row.id}>
+                <Card>
+                  <div className="flex items-start justify-between gap-3">
+                    <TitleLink row={row} />
+                    <StatusBadge
+                      status={row.status}
+                      label={t(lang, requesterStatusKey(row.status, row.isDelivery))}
+                    />
+                  </div>
+                  <p className="mt-1 text-sm tabular-nums text-muted-foreground">
+                    {row.timeWindow}
+                  </p>
+                  <div className="mt-2 text-sm">
+                    {amountRows(row).map(({ key, label, cents }) => (
+                      <div
+                        key={key}
+                        className="flex items-baseline justify-between gap-4 py-1"
+                      >
+                        <span className="text-muted-foreground">{label}</span>
+                        <Money cents={cents} lang={lang} />
+                      </div>
+                    ))}
+                  </div>
+                </Card>
+              </li>
+            ))}
+          </ul>
+        </>
       ) : (
         <EmptyState
           icon={<ClipboardList size={24} />}
