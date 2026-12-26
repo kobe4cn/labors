@@ -288,6 +288,22 @@ describe("/worker/earnings 渲染（en）", () => {
     expect(badgeClass("Paid out")).toContain("bg-success-soft");
   });
 
+  it("按单列表：金额列头「Amount to you」可折行，iPhone 15 下表格不被表头撑宽（#2811）", () => {
+    const html = renderEarnings({
+      assignmentFunds: [priceOnlyRow("Fix leaking tap", 8_000, "payable")],
+    });
+    const list = sectionOf(html, "Funds by assignment");
+    // DataTable 窄屏表头 nowrap；「Amount to you」不折时列宽 125px，393
+    // 宽下表格 380px > 容器 357px，状态徽章被截。列头文字包一层
+    // whitespace-normal，窄屏折成两行。
+    const amountHeader = [...list.matchAll(/<th[^>]*>([\s\S]*?)<\/th>/g)]
+      .map((th) => th[1]!)
+      .find((inner) => stripTags(inner) === "Amount to you");
+    expect(amountHeader).toMatch(
+      /<span class="[^"]*whitespace-normal[^"]*">Amount to you<\/span>/,
+    );
+  });
+
   it("按单列表：Variation 行金额下方列出 Job 价格与 Variation 两项分项（#2811）", () => {
     const html = renderEarnings({
       assignmentFunds: [

@@ -248,7 +248,13 @@ export default function WorkerEarningsPage() {
             },
             {
               key: "amount",
-              header: t(lang, "worker.earnings.list.column.amount"),
+              // 列头可折行（#2811）：DataTable 窄屏表头 nowrap，「Amount to
+              // you」不折时把 iPhone 15 上的表格撑宽约 23px、状态徽章被截。
+              header: (
+                <span className="whitespace-normal">
+                  {t(lang, "worker.earnings.list.column.amount")}
+                </span>
+              ),
               align: "right",
               render: (row) => (
                 <div>
