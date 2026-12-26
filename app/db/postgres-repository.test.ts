@@ -8654,7 +8654,7 @@ describePg("服务端 Marketplace 组装的 Job 过期接线（#393）", () => {
     await pool.end();
   });
 
-  it("getServerMarketplace().advanceToNow() 把 Time Window 已开始的 open Job 标成 expired，ledger_entries 追加两笔退款", async () => {
+  it("getServerMarketplace().advanceToNow() 把 Time Window 已开始的 open Job 标成 expired，ledger_entries 追加三笔退款（含支付手续费，#2967）", async () => {
     // serverClock 只读系统时间，不能注入：fake Date 推过 Time Window 开始。
     // 只 fake Date，pg 的查询不走计时器。publishJob 拒绝 start 在过去的
     // Job，先在假定的「现在」发布，再推到 start。
@@ -8691,8 +8691,9 @@ describePg("服务端 Marketplace 组装的 Job 过期接线（#393）", () => {
       // amount 是 bigint 列，raw pg 会读成字符串，这里转成数字再断言
       "SELECT from_account, to_account, amount::int AS amount, memo FROM ledger_entries WHERE memo LIKE 'Refund %' ORDER BY seq",
     );
-    expect(refunds.rows).toHaveLength(2);
-    // 15000 的 Service Fee 是 750（general-repair 跟随全局，生效 5% + $0）：价格与 Service Fee 分两笔退
+    expect(refunds.rows).toHaveLength(3);
+    // 15000 的 Service Fee 是 750（general-repair 跟随全局，生效 5% + $0）：价格与 Service Fee 分两笔退，
+    // 支付手续费（初始费率 2.7% + 30c：15750 × 2.7% ≈ 425 + 30 = 455）另起一笔退（#2967）
     expect(refunds.rows[0]).toMatchObject({
       from_account: `SECURED:${job.id}`,
       to_account: "REQUESTER:requester-1",
@@ -8704,6 +8705,12 @@ describePg("服务端 Marketplace 组装的 Job 过期接线（#393）", () => {
       to_account: "REQUESTER:requester-1",
       amount: 750,
       memo: "Refund Service Fee",
+    });
+    expect(refunds.rows[2]).toMatchObject({
+      from_account: "PAYMENT_FEE",
+      to_account: "REQUESTER:requester-1",
+      amount: 455,
+      memo: "Refund Payment Fee",
     });
   });
 });
