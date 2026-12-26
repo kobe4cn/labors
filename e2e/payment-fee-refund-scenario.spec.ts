@@ -323,7 +323,7 @@ test("场景：加价补付含支付手续费，Grab 前取消，退款含支付
       dialog.getByRole("heading", { name: "Cancel this job" }),
     ).toBeVisible();
     // #3020：弹窗逐行列全退三项 + 退款合计行——Job price / Service Fee /
-    // Payment Fee / Refund total 恰好四行，合计＝三项之和（150.00 +
+    // Payment Fee (refunded) / Refund total 恰好四行，合计＝三项之和（150.00 +
     // 7.50 + 4.85 = 162.35）。行容器是弹窗正文里唯一的
     // div.mt-2.flex.flex-col（ConfirmDialog 的外壳也是 div.mt-2，要避开）。
     const dialogRows = dialog.locator("div.mt-2.flex.flex-col > div");
@@ -331,13 +331,13 @@ test("场景：加价补付含支付手续费，Grab 前取消，退款含支付
     await expect(dialogRows.locator(":scope > span:first-child")).toHaveText([
       "Job price",
       "Service Fee",
-      "Payment Fee",
+      "Payment Fee (refunded)",
       "Refund total",
     ]);
     await expect(dialogRows).toHaveText([
       rowRegex("Job price", 15_000),
       rowRegex("Service Fee", 750),
-      rowRegex("Payment Fee", 485),
+      rowRegex("Payment Fee \\(refunded\\)", 485),
       rowRegex("Refund total", 16_235),
     ]);
 
@@ -567,6 +567,21 @@ test("场景：加价补付含支付手续费，Grab 前取消，退款含支付
           exact: true,
         });
         await expect(refundedHeading).toBeVisible();
+        // 改过价（120→150）的单：发布时金额卡的合计是当初实付
+        // 12000 + 600 + 370 = 12970，标「Total paid」，不叫退款合计；
+        // 全页唯一的「Refund total」在 Refunded 卡，等于实际退款
+        // 16235（#3020 浏览器验收）。
+        const publishCard = devicePage
+          .getByRole("heading", { name: "Amount at publish", exact: true })
+          .locator("..");
+        await expect(publishCard).toContainText(rowRegex("Total paid", 12_970));
+        await expect(publishCard).not.toContainText("Refund total");
+        await expect(
+          devicePage.getByText("Refund total", { exact: true }),
+        ).toHaveCount(1);
+        await expect(refundedHeading.locator("..")).toContainText(
+          rowRegex("Refund total", 16_235),
+        );
         await takeShot(
           testInfo,
           `payment-fee-refund-3020-refund-card-${device.key}.png`,

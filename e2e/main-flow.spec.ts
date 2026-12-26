@@ -13531,7 +13531,7 @@ test.describe.serial("主链路", () => {
       //（#1876）。
       await expect(
         main.getByText(
-          "The worker abandoned this job after the start time. Your job price refund is being processed; the Service Fee and Payment Fee are not refunded. You can re-publish it with the same details.",
+          "The worker abandoned this job after the start time. Your job price refund is being processed; the Service Fee and the Payment Fee (NZ$3.70) are not refunded. You can re-publish it with the same details.",
           { exact: true },
         ),
       ).toBeVisible();

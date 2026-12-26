@@ -370,7 +370,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.cancelJob.noShowJobPriceRefunded": "工单价格（退回）",
   "requester.jobDetail.cancelJob.noShowServiceFeeRefunded":
     "平台服务费（退回）",
-  "requester.jobDetail.cancelJob.noShowPaymentFeeRefunded":
+  // 支付手续费退回行（#3020）：Grab 前取消与 No-show 后取消的全退确认
+  // 框共用。
+  "requester.jobDetail.cancelJob.paymentFeeRefunded":
     "支付手续费（退回）",
   // No-show 卡片（#2603）：工人被判 No-show 且 Job 仍是 grabbed 时显示。
   // 自动取消时限只做展示（判定后 2 小时与时间窗结束取较早者，#2602 的
@@ -413,6 +415,8 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.noShow.timelineNode.appealUpheld": "申诉成立",
   // 发布时金额卡（#695 拆 4d-4）：Grab 前取消的单显示发布那一刻的价格。
   "requester.jobDetail.originalAmounts.title": "发布时金额",
+  // 发布时金额卡的合计行（#3020）：改过价的单不是退款合计，标「实付合计」。
+  "requester.jobDetail.originalAmounts.total": "实付合计",
   // 取消后的退款金额区标题。
   "requester.jobDetail.refund.title": "已退款",
   // 退款合计行（#3020）：取消确认框（全退路径）与已退款卡（三项全退
@@ -448,14 +452,22 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // ?from= 预填发布页）。提示里工单价格与平台服务费分开写、不合并成一
   // 个金额（ADR 0004）。网关还没退时用 processing 变体（#1876）。支付
   // 手续费 Grab 后不退（ADR 0033 §6，#3020）。
+  // 付了支付手续费的单用带 {paymentFee} 金额的 *PaymentFee 变体；0（旧
+  // 快照平台承担）用不提支付手续费的原文案。
   "requester.jobDetail.republish.hint":
-    "工人在开工后放弃了这单，工单价格已退回，平台服务费与支付手续费不退；可以一键重新发布",
+    "工人在开工后放弃了这单，工单价格已退回，平台服务费不退；可以一键重新发布",
+  "requester.jobDetail.republish.hintPaymentFee":
+    "工人在开工后放弃了这单，工单价格已退回，平台服务费与支付手续费（{paymentFee}）不退；可以一键重新发布",
   "requester.jobDetail.republish.hintProcessing":
-    "工人在开工后放弃了这单，工单价格退款处理中，平台服务费与支付手续费不退；可以一键重新发布",
+    "工人在开工后放弃了这单，工单价格退款处理中，平台服务费不退；可以一键重新发布",
+  "requester.jobDetail.republish.hintProcessingPaymentFee":
+    "工人在开工后放弃了这单，工单价格退款处理中，平台服务费与支付手续费（{paymentFee}）不退；可以一键重新发布",
   // 差额是终态（#2335）：partial 变体——已退与差额两个金额由页面用
   // fillTemplate 填充（分开写，不合并成一个总数）。
   "requester.jobDetail.republish.hintShortfall":
-    "工人在开工后放弃了这单，工单价格已退 {refunded}，差额 {shortfall} 不会自动退回，平台服务费与支付手续费不退；可以一键重新发布",
+    "工人在开工后放弃了这单，工单价格已退 {refunded}，差额 {shortfall} 不会自动退回，平台服务费不退；可以一键重新发布",
+  "requester.jobDetail.republish.hintShortfallPaymentFee":
+    "工人在开工后放弃了这单，工单价格已退 {refunded}，差额 {shortfall} 不会自动退回，平台服务费与支付手续费（{paymentFee}）不退；可以一键重新发布",
   "requester.jobDetail.republish.link": "重新发布",
   // 支付失败的单只读（#1414，#695 决定 Q2=A）：提示、「从我的单里隐藏」
   // 按钮、去发布页的链接；409 的冲突文案单独一条（不落到 editConflict）。

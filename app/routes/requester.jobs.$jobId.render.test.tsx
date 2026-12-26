@@ -2572,6 +2572,18 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     expect(html.match(/>Refund total</g)).toHaveLength(1);
     expect(html.match(/NZ\$132\.70/g)).toHaveLength(2);
     expect(html.match(/NZ\$3\.70/g)).toHaveLength(2);
+    // 确认块里支付手续费行标明「退回」（#3020 验收：Payment Fee 标为
+    // 退回），与 No-show 全退弹窗共用标签；价格明细行照旧是「Payment Fee」。
+    expect(priceRows(html)).toContainEqual(["Payment Fee (refunded)", "NZ$3.70"]);
+    expect(priceRows(html)).toContainEqual(["Payment Fee", "NZ$3.70"]);
+    expect(priceRows(html)).toContainEqual(["Refund total", "NZ$132.70"]);
+  });
+
+  it("open（#3020）：支付手续费为 0（旧快照）时确认块不出「Payment Fee (refunded)」行", () => {
+    const html = renderDetail(DETAIL);
+
+    expect(priceRows(html)).toContainEqual(["Refund total", "NZ$129.00"]);
+    expect(html).not.toContain("Payment Fee (refunded)");
   });
 
   it("No-show 后取消：确认块是全退正文，Job 价格与 Service Fee 两行退回金额（#2602，ADR 0004 / 0022）", () => {
@@ -2756,6 +2768,11 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
   it("Grab 前取消（#3020）：发布时付了支付手续费时「Amount at publish」卡三行，退款合计按三项算", () => {
     const html = renderDetail({
       ...CANCELLED_AT_PUBLISH,
+      refund: {
+        jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
+        serviceFee: { refundedCents: 630, processingCents: 0, notAutoRefundedCents: 0 },
+        paymentFee: { refundedCents: 370, processingCents: 0, notAutoRefundedCents: 0 },
+      },
       originalAmounts: {
         jobPriceCents: 12000,
         serviceFeeCents: 630,
@@ -2774,6 +2791,64 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
       ["Refund total", "NZ$130.00"],
     ]);
     expect(cards[0]!).not.toContain("Total due");
+  });
+
+  it("Grab 前取消、改过价（#3020）：「Amount at publish」卡的合计行写「Total paid」，不冒充退款合计（实际退款合计在 Refunded 卡）", () => {
+    // 加价 120→150 后取消：退款按新价退（150 / 7.50 / 4.85），发布时金额
+    // 仍是 120 / 6.30 / 3.70。发布时金额卡的合计是当初实付，不是退款。
+    const html = renderDetail({
+      ...CANCELLED_AT_PUBLISH,
+      refund: {
+        jobPrice: { refundedCents: 15000, processingCents: 0, notAutoRefundedCents: 0 },
+        serviceFee: { refundedCents: 750, processingCents: 0, notAutoRefundedCents: 0 },
+        paymentFee: { refundedCents: 485, processingCents: 0, notAutoRefundedCents: 0 },
+      },
+      originalAmounts: {
+        jobPriceCents: 12000,
+        serviceFeeCents: 630,
+        paymentFeeCents: 370,
+      },
+    });
+
+    const publishCards = cardContents(html).filter((card) =>
+      textsOf(card, "h2").includes("Amount at publish"),
+    );
+    expect(publishCards).toHaveLength(1);
+    expect(priceRows(publishCards[0]!)).toEqual([
+      ["Job price", "NZ$120.00"],
+      ["Service Fee", "NZ$6.30"],
+      ["Payment Fee", "NZ$3.70"],
+      ["Total paid", "NZ$130.00"],
+    ]);
+    expect(publishCards[0]!).not.toContain("Refund total");
+    // 全页只有 Refunded 卡一个退款合计，金额是实际退款之和。
+    expect(html.match(/>Refund total</g)).toHaveLength(1);
+    const refundedCards = cardContents(html).filter((card) =>
+      textsOf(card, "h2").includes("Refunded"),
+    );
+    expect(priceRows(refundedCards[0]!)).toContainEqual(["Refund total", "NZ$162.35"]);
+  });
+
+  it("Grab 前取消、改过价且退款还在处理中（#3020）：「Amount at publish」卡合计仍写「Total paid」", () => {
+    const html = renderDetail({
+      ...CANCELLED_AT_PUBLISH,
+      refund: {
+        jobPrice: { refundedCents: 0, processingCents: 9000, notAutoRefundedCents: 0 },
+        serviceFee: { refundedCents: 0, processingCents: 450, notAutoRefundedCents: 0 },
+        paymentFee: { refundedCents: 0, processingCents: 274, notAutoRefundedCents: 0 },
+      },
+      originalAmounts: {
+        jobPriceCents: 12000,
+        serviceFeeCents: 630,
+        paymentFeeCents: 370,
+      },
+    });
+
+    const publishCards = cardContents(html).filter((card) =>
+      textsOf(card, "h2").includes("Amount at publish"),
+    );
+    expect(priceRows(publishCards[0]!)).toContainEqual(["Total paid", "NZ$130.00"]);
+    expect(html).not.toContain("Refund total");
   });
 
   it("Grab 后取消：金额卡三行分开显示，没有 Total due 也没有退款区（#893，ADR 0004）", () => {
@@ -3418,6 +3493,42 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，zh-CN）", ()
     expect(cards[0]!).not.toContain("支付手续费");
     // 退款区照旧单独显示。
     expect(textsOf(html, "h2")).toContain("已退款");
+  });
+
+  it("open（#3020）：中文确认块的支付手续费行写「支付手续费（退回）」，下面是退款合计", () => {
+    const html = renderDetail({ ...DETAIL, paymentFeeCents: 370 }, "zh-CN");
+
+    expect(priceRows(html)).toContainEqual(["支付手续费（退回）", "NZ$3.70"]);
+    expect(priceRows(html)).toContainEqual(["退款合计", "NZ$132.70"]);
+  });
+
+  it("Grab 前取消、改过价（#3020）：「发布时金额」卡合计写「实付合计」，退款合计只在已退款卡", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "cancelled",
+        canEdit: false,
+        canCancel: false,
+        refund: {
+          jobPrice: { refundedCents: 15000, processingCents: 0, notAutoRefundedCents: 0 },
+          serviceFee: { refundedCents: 750, processingCents: 0, notAutoRefundedCents: 0 },
+          paymentFee: { refundedCents: 485, processingCents: 0, notAutoRefundedCents: 0 },
+        },
+        originalAmounts: { jobPriceCents: 12000, serviceFeeCents: 630, paymentFeeCents: 370 },
+      },
+      "zh-CN",
+    );
+
+    const cards = cardContents(html).filter((card) =>
+      textsOf(card, "h2").includes("发布时金额"),
+    );
+    expect(priceRows(cards[0]!)).toEqual([
+      ["工单价格", "NZ$120.00"],
+      ["平台服务费", "NZ$6.30"],
+      ["支付手续费", "NZ$3.70"],
+      ["实付合计", "NZ$130.00"],
+    ]);
+    expect(html.match(/>退款合计</g)).toHaveLength(1);
   });
 
   it("Grab 后取消：金额卡的中文标题与三行金额，没有「合计应付」（#893）", () => {
@@ -5052,11 +5163,13 @@ describe("/requester/jobs/:jobId 渲染：Worker 标记卡（#739，zh-CN）", (
 describe("/requester/jobs/:jobId 渲染：重新发布（#637，en）", () => {
   // 票面提示文案（requester.jobDetail.republish.hint，撇号转义后断言）。
   // 支付手续费 Grab 后不退也写进提示（#3020，ADR 0033 §6）。
+  // DETAIL 的支付手续费是 0（旧快照平台承担）：提示不提支付手续费，
+  // 与价格区隐藏 0 元行一致；带金额的变体见下方 #3020 用例。
   const HINT_EN =
-    "The worker abandoned this job after the start time. The job price has been refunded; the Service Fee and Payment Fee are not refunded. You can re-publish it with the same details.";
+    "The worker abandoned this job after the start time. The job price has been refunded; the Service Fee is not refunded. You can re-publish it with the same details.";
   // 网关退款还没派发（或只退了部分）时的处理中文案（#1876）。
   const HINT_PROCESSING_EN =
-    "The worker abandoned this job after the start time. Your job price refund is being processed; the Service Fee and Payment Fee are not refunded. You can re-publish it with the same details.";
+    "The worker abandoned this job after the start time. Your job price refund is being processed; the Service Fee is not refunded. You can re-publish it with the same details.";
 
   it("开工后 Abandonment 过期：显示退款提示和「Re-publish this job」链接，href 带 ?from=", () => {
     const html = renderDetail({
@@ -5178,7 +5291,7 @@ describe("/requester/jobs/:jobId 渲染：重新发布（#637，en）", () => {
       textsOf(html, "p").filter(
         (text) =>
           text ===
-          "The worker abandoned this job after the start time. NZ$90.00 of the job price has been refunded; NZ$30.00 will not be refunded automatically. The Service Fee and Payment Fee are not refunded. You can re-publish it with the same details.",
+          "The worker abandoned this job after the start time. NZ$90.00 of the job price has been refunded; NZ$30.00 will not be refunded automatically. The Service Fee is not refunded. You can re-publish it with the same details.",
       ),
     ).toHaveLength(1);
     // 处理中与「已退回」两份旧文案都不出现。
@@ -5187,13 +5300,45 @@ describe("/requester/jobs/:jobId 渲染：重新发布（#637，en）", () => {
     // 链接照旧。
     expect(html.match(/href="\/requester\/jobs\/new\?from=job-1"/g)).toHaveLength(1);
   });
+
+  // #3020 验收 2：发布时付了支付手续费的单，三种提示都写明支付手续费
+  // 不退及金额。
+  it.each([
+    [
+      "refunded",
+      { status: "refunded" as const, refundedCents: 0, notAutoRefundedCents: 0 },
+      "The worker abandoned this job after the start time. The job price has been refunded; the Service Fee and the Payment Fee (NZ$3.70) are not refunded. You can re-publish it with the same details.",
+    ],
+    [
+      "processing",
+      { status: "processing" as const, refundedCents: 0, notAutoRefundedCents: 0 },
+      "The worker abandoned this job after the start time. Your job price refund is being processed; the Service Fee and the Payment Fee (NZ$3.70) are not refunded. You can re-publish it with the same details.",
+    ],
+    [
+      "partial",
+      { status: "partial" as const, refundedCents: 9000, notAutoRefundedCents: 3000 },
+      "The worker abandoned this job after the start time. NZ$90.00 of the job price has been refunded; NZ$30.00 will not be refunded automatically. The Service Fee and the Payment Fee (NZ$3.70) are not refunded. You can re-publish it with the same details.",
+    ],
+  ])("开工后 Abandonment（#3020，%s）：提示写明支付手续费不退及金额", (_status, hint, text) => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "expired" as BadgeStatus,
+      canEdit: false,
+      canCancel: false,
+      canRepublish: true,
+      paymentFeeCents: 370,
+      abandonedAfterStart: hint,
+    });
+
+    expect(textsOf(html, "p").filter((p) => p === text)).toHaveLength(1);
+  });
 });
 
 describe("/requester/jobs/:jobId 渲染：重新发布（#637，zh-CN）", () => {
   const HINT_ZH =
-    "工人在开工后放弃了这单，工单价格已退回，平台服务费与支付手续费不退；可以一键重新发布";
+    "工人在开工后放弃了这单，工单价格已退回，平台服务费不退；可以一键重新发布";
   const HINT_PROCESSING_ZH =
-    "工人在开工后放弃了这单，工单价格退款处理中，平台服务费与支付手续费不退；可以一键重新发布";
+    "工人在开工后放弃了这单，工单价格退款处理中，平台服务费不退；可以一键重新发布";
 
   it("开工后 Abandonment 过期：中文提示与「重新发布」链接都在", () => {
     const html = renderDetail(
@@ -5249,11 +5394,46 @@ describe("/requester/jobs/:jobId 渲染：重新发布（#637，zh-CN）", () =>
     );
 
     expect(textsOf(html, "p")).toContain(
-      "工人在开工后放弃了这单，工单价格已退 NZ$90.00，差额 NZ$30.00 不会自动退回，平台服务费与支付手续费不退；可以一键重新发布",
+      "工人在开工后放弃了这单，工单价格已退 NZ$90.00，差额 NZ$30.00 不会自动退回，平台服务费不退；可以一键重新发布",
     );
     expect(textsOf(html, "p")).not.toContain(HINT_PROCESSING_ZH);
     expect(textsOf(html, "p")).not.toContain(HINT_ZH);
     expect(html).not.toContain("退款处理中");
+  });
+
+  // #3020 验收 2（zh）：付了支付手续费的单，三种提示都写「支付手续费
+  // NZ$3.70 不退」。
+  it.each([
+    [
+      "refunded",
+      { status: "refunded" as const, refundedCents: 0, notAutoRefundedCents: 0 },
+      "工人在开工后放弃了这单，工单价格已退回，平台服务费与支付手续费（NZ$3.70）不退；可以一键重新发布",
+    ],
+    [
+      "processing",
+      { status: "processing" as const, refundedCents: 0, notAutoRefundedCents: 0 },
+      "工人在开工后放弃了这单，工单价格退款处理中，平台服务费与支付手续费（NZ$3.70）不退；可以一键重新发布",
+    ],
+    [
+      "partial",
+      { status: "partial" as const, refundedCents: 9000, notAutoRefundedCents: 3000 },
+      "工人在开工后放弃了这单，工单价格已退 NZ$90.00，差额 NZ$30.00 不会自动退回，平台服务费与支付手续费（NZ$3.70）不退；可以一键重新发布",
+    ],
+  ])("开工后 Abandonment（#3020，%s）：中文提示写明支付手续费不退及金额", (_status, hint, text) => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "expired" as BadgeStatus,
+        canEdit: false,
+        canCancel: false,
+        canRepublish: true,
+        paymentFeeCents: 370,
+        abandonedAfterStart: hint,
+      },
+      "zh-CN",
+    );
+
+    expect(textsOf(html, "p")).toContain(text);
   });
 });
 

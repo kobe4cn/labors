@@ -2787,27 +2787,54 @@ export default function RequesterJobDetailPage() {
     refundedKinds.has("paymentFee")
       ? refundedRefundLines.reduce((sum, line) => sum + line.refundedCents, 0)
       : null;
+  // 发布时金额卡的合计行能不能叫「退款合计」（#3020）：Job 价格、
+  // Service Fee、支付手续费三项的退款金额（已退 + 处理中 + 差额，即
+  // 这次退款的分录金额，与网关进度无关）逐项等于发布时金额才算——没改
+  // 过价的单两张卡合计一致；改过价的单退款按新价退，逐项不等，卡上
+  // 合计改叫「实付合计」，免得同一页出现两个金额不同的「退款合计」。
+  const refundLineCents = (
+    line:
+      | {
+          refundedCents: number;
+          processingCents: number;
+          notAutoRefundedCents: number;
+        }
+      | undefined,
+  ) =>
+    line === undefined
+      ? 0
+      : line.refundedCents + line.processingCents + line.notAutoRefundedCents;
+  const originalAmountsAreRefund =
+    originalAmounts !== null &&
+    refund !== null &&
+    refundLineCents(refund.jobPrice) === originalAmounts.jobPriceCents &&
+    refundLineCents(refund.serviceFee) === originalAmounts.serviceFeeCents &&
+    refundLineCents(refund.paymentFee) === originalAmounts.paymentFeeCents;
   // 开工后放弃的提示按终态三分（#1876，#2335）：差额（partial）把已退
   // 与差额两个金额填进文案（fillTemplate + formatNzd），分开写不合并
-  //（ADR 0004）。
+  //（ADR 0004）。支付手续费 Grab 后不退（ADR 0033 §6）：发布时付了
+  // 支付手续费的单用 *PaymentFee 变体写明「不退」及金额（#3020 验收
+  // 2）；0（旧快照平台承担）用不提支付手续费的原文案。
   let abandonedAfterStartHintText: string | undefined = undefined;
   if (abandonedAfterStart !== null) {
-    if (abandonedAfterStart.status === "processing") {
-      abandonedAfterStartHintText = t(
-        lang,
-        "requester.jobDetail.republish.hintProcessing",
-      );
-    } else if (abandonedAfterStart.status === "partial") {
-      abandonedAfterStartHintText = fillTemplate(
-        t(lang, "requester.jobDetail.republish.hintShortfall"),
-        {
-          refunded: formatNzd(abandonedAfterStart.refundedCents, lang),
-          shortfall: formatNzd(abandonedAfterStart.notAutoRefundedCents, lang),
-        },
-      );
-    } else {
-      abandonedAfterStartHintText = t(lang, "requester.jobDetail.republish.hint");
-    }
+    const withPaymentFee = paymentFeeCents > 0;
+    const hintKey =
+      abandonedAfterStart.status === "processing"
+        ? withPaymentFee
+          ? "requester.jobDetail.republish.hintProcessingPaymentFee"
+          : "requester.jobDetail.republish.hintProcessing"
+        : abandonedAfterStart.status === "partial"
+          ? withPaymentFee
+            ? "requester.jobDetail.republish.hintShortfallPaymentFee"
+            : "requester.jobDetail.republish.hintShortfall"
+          : withPaymentFee
+            ? "requester.jobDetail.republish.hintPaymentFee"
+            : "requester.jobDetail.republish.hint";
+    abandonedAfterStartHintText = fillTemplate(t(lang, hintKey), {
+      refunded: formatNzd(abandonedAfterStart.refundedCents, lang),
+      shortfall: formatNzd(abandonedAfterStart.notAutoRefundedCents, lang),
+      paymentFee: formatNzd(paymentFeeCents, lang),
+    });
   }
 
   // 评分表单（#591）的字段错误：分数只有 invalid 一个错误码。fieldErrors
@@ -3802,7 +3829,7 @@ export default function RequesterJobDetailPage() {
                         <span>
                           {t(
                             lang,
-                            "requester.jobDetail.cancelJob.noShowPaymentFeeRefunded",
+                            "requester.jobDetail.cancelJob.paymentFeeRefunded",
                           )}
                         </span>
                         <Money cents={cancelPaymentFeeNetCents ?? 0} lang={lang} />
@@ -3898,9 +3925,16 @@ export default function RequesterJobDetailPage() {
                       <span>{priceLabels.serviceFee}</span>
                       <Money cents={serviceFeeCents} lang={lang} />
                     </div>
+                    {/* 支付手续费标明「退回」（#3020 验收：Payment Fee 标为
+                        退回），与 No-show 全退确认框共用标签。 */}
                     {paymentFeeCents > 0 && (
                       <div className="flex items-baseline justify-between gap-4">
-                        <span>{priceLabels.paymentFee}</span>
+                        <span>
+                          {t(
+                            lang,
+                            "requester.jobDetail.cancelJob.paymentFeeRefunded",
+                          )}
+                        </span>
                         <Money cents={paymentFeeCents} lang={lang} />
                       </div>
                     )}
@@ -3957,10 +3991,20 @@ export default function RequesterJobDetailPage() {
               </div>
             )}
             {/* 合计行（#3020）：按实际显示的分项相加，样式照
-                PriceBreakdown 的合计行；标签用「退款合计」而不用
-                「Total due」——已取消的单不出现「合计应付」（#783）。 */}
+                PriceBreakdown 的合计行；不用「Total due」——已取消的单
+                不出现「合计应付」（#783）。标签见 originalAmountsAreRefund：
+                没改过价才叫「退款合计」，改过价叫「实付合计」——退款按
+                新价退，发布时金额之和不是退款合计（实际退款合计在
+                Refunded 卡）。 */}
             <div className="mt-1.5 flex items-baseline justify-between gap-4 border-t-2 border-foreground pt-1.5 font-semibold">
-              <span>{t(lang, "requester.jobDetail.refundTotal")}</span>
+              <span>
+                {t(
+                  lang,
+                  originalAmountsAreRefund
+                    ? "requester.jobDetail.refundTotal"
+                    : "requester.jobDetail.originalAmounts.total",
+                )}
+              </span>
               <Money
                 cents={
                   originalAmounts.jobPriceCents +

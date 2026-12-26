@@ -406,7 +406,9 @@ export default {
     "Job price (refunded)",
   "requester.jobDetail.cancelJob.noShowServiceFeeRefunded":
     "Service Fee (refunded)",
-  "requester.jobDetail.cancelJob.noShowPaymentFeeRefunded":
+  // 支付手续费退回行（#3020）：全退路径的确认框共用——Grab 前取消与
+  // No-show 后取消都标明「退回」（验收：Payment Fee 标为退回）。
+  "requester.jobDetail.cancelJob.paymentFeeRefunded":
     "Payment Fee (refunded)",
   // No-show 卡片（#2603）：Worker 被判 No-show 且 Job 仍是 grabbed 时
   // 显示。自动取消时限只做展示（判定后 2 小时与 Time Window 结束取较早
@@ -451,6 +453,10 @@ export default {
   "requester.jobDetail.noShow.timelineNode.appealUpheld": "Appeal upheld",
   // 发布时金额卡（#695 拆 4d-4）：Grab 前取消的单显示发布那一刻的价格。
   "requester.jobDetail.originalAmounts.title": "Amount at publish",
+  // 发布时金额卡的合计行（#3020）：改过价的单退款按新价退，发布时金额
+  // 之和不是退款合计，标「实付」；没改过价（分项与退款逐项相等）时才
+  // 用 jobDetail.refundTotal。
+  "requester.jobDetail.originalAmounts.total": "Total paid",
   // 取消后的退款金额区标题。
   "requester.jobDetail.refund.title": "Refunded",
   // 退款合计行（#3020）：取消确认框（全退路径）与 Refunded 卡（三项
@@ -493,15 +499,23 @@ export default {
   // ?from= 预填发布页）。提示里 Job 价格与 Service Fee 分开写、不合并
   // 成一个金额（ADR 0004）。网关还没退时用 processing 变体（#1876），
   // 不在钱没退全时说「has been refunded」（#1852）。支付手续费 Grab 后
-  // 不退（ADR 0033 §6，#3020）。
+  // 不退（ADR 0033 §6，#3020）：发布时付了支付手续费的单用带
+  // {paymentFee} 金额的 *PaymentFee 变体；0（旧快照平台承担）用不提
+  // 支付手续费的原文案，与价格区隐藏 0 元行一致。
   "requester.jobDetail.republish.hint":
-    "The worker abandoned this job after the start time. The job price has been refunded; the Service Fee and Payment Fee are not refunded. You can re-publish it with the same details.",
+    "The worker abandoned this job after the start time. The job price has been refunded; the Service Fee is not refunded. You can re-publish it with the same details.",
+  "requester.jobDetail.republish.hintPaymentFee":
+    "The worker abandoned this job after the start time. The job price has been refunded; the Service Fee and the Payment Fee ({paymentFee}) are not refunded. You can re-publish it with the same details.",
   "requester.jobDetail.republish.hintProcessing":
-    "The worker abandoned this job after the start time. Your job price refund is being processed; the Service Fee and Payment Fee are not refunded. You can re-publish it with the same details.",
+    "The worker abandoned this job after the start time. Your job price refund is being processed; the Service Fee is not refunded. You can re-publish it with the same details.",
+  "requester.jobDetail.republish.hintProcessingPaymentFee":
+    "The worker abandoned this job after the start time. Your job price refund is being processed; the Service Fee and the Payment Fee ({paymentFee}) are not refunded. You can re-publish it with the same details.",
   // 差额是终态（#2335）：partial 变体——已退与差额两个金额由页面用
   // fillTemplate 填充（分开写，不合并成一个总数，ADR 0004）。
   "requester.jobDetail.republish.hintShortfall":
-    "The worker abandoned this job after the start time. {refunded} of the job price has been refunded; {shortfall} will not be refunded automatically. The Service Fee and Payment Fee are not refunded. You can re-publish it with the same details.",
+    "The worker abandoned this job after the start time. {refunded} of the job price has been refunded; {shortfall} will not be refunded automatically. The Service Fee is not refunded. You can re-publish it with the same details.",
+  "requester.jobDetail.republish.hintShortfallPaymentFee":
+    "The worker abandoned this job after the start time. {refunded} of the job price has been refunded; {shortfall} will not be refunded automatically. The Service Fee and the Payment Fee ({paymentFee}) are not refunded. You can re-publish it with the same details.",
   "requester.jobDetail.republish.link": "Re-publish this job",
   // 支付失败的单只读（#1414，#695 决定 Q2=A）：提示、「从我的单里隐藏」
   // 按钮、去发布页的链接；409 的冲突文案单独一条（不落到 editConflict）。
