@@ -10147,6 +10147,8 @@ export function repositoryContract(
           jobId,
           memo: "Payment Fee",
         } satisfies NewLedgerEntry);
+        // 没有 jobId 的 PAYMENT_FEE → Requester 分录也排除
+        await seedEntry({ from: PAYMENT_FEE_ACCOUNT, amount: 212 });
         expect(await repo.listPendingRefundEntries(50)).toEqual([]);
       });
 
