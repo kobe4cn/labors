@@ -1,11 +1,11 @@
 // 费率（6e/6）整场景走通（#2997，父票 #2881 的 Scenario，ADR 0033 排期
-// 生效、发布时快照）：财务从导航「Fee rates」排一条约 1 分钟后生效的变更
+// 生效、发布时快照）：财务从导航「Fee rates」排一条 1 小时后生效的变更
 //（Service Fee 0% + $0、支付手续费 3% + $0.30）；生效前 Requester 从导航
 // 「Post a job」发的 Job A（120 元）按旧费率（5% + $0 / 2.7% + $0.30），
-// 付款页 NZ$6.00 / NZ$3.70 / 合计 NZ$129.70；expect.poll 轮询费率页等
-// 「Currently effective」变成新值（本票真等，上限 180 秒——生效靠服务器
-// 每次请求实时算，没有最小提前量校验，app/core/fee-rates.ts 只拒过去与
-// 366 天以后）；生效后发的 Job B（120 元）在发单页、付款页按新费率
+// 付款页 NZ$6.00 / NZ$3.70 / 合计 NZ$129.70；然后测试进程直接把这条排期的
+// effective_from 改到过去（模拟「到点」，不依赖真实时间流逝，也不加定时
+// 任务——生效靠服务器每次请求按 effective_from ≤ now 实时算），再从导航
+// 打开费率页确认「Currently effective」已是新值；生效后发的 Job B（120 元）在发单页、付款页按新费率
 //（Service Fee NZ$0.00、支付手续费 NZ$3.90、合计 NZ$123.90），详情页
 // 价格区与 Operator 资金流水（财务从 Job 详情「Funds ledger」进）一致，
 // Job A 的金额不变。最后两机型（iPhone 15 / Pixel 8）截图四个金额页：
@@ -221,21 +221,13 @@ async function expectCurrentRates(
   await expect(current.locator("dd")).toHaveText([serviceFee, paymentFee]);
 }
 
-/** 当前生效卡的两行文本（轮询里读，结构不对时返回空串等下一轮）。 */
-async function currentRatesOf(page: Page): Promise<[string, string]> {
-  const texts = await cardOf(page, "Currently effective")
-    .locator("dd")
-    .allTextContents();
-  return texts.length === 2 ? [texts[0]!, texts[1]!] : ["", ""];
-}
-
 /**
- * 排一条 1 分钟后生效的排期：生效时刻取下一个整分再加 2 分钟（离现在
- * 60–120 秒），按新西兰本地墙钟填日期与时间，断言文本用同一时刻的
- * formatDateTime（en）。
+ * 排一条 1 小时后生效的排期：生效时刻取整分再加 60 分钟，按新西兰本地
+ * 墙钟填日期与时间，断言文本用同一时刻的 formatDateTime（en）。离现在
+ * 足够远，Job A 发布再慢也落在生效前；「到点」由测试直接改库模拟。
  */
-function scheduleInAMinute(): { date: string; time: string; text: string } {
-  const at = new Date(Math.floor(Date.now() / 60_000) * 60_000 + 2 * 60_000);
+function scheduleInAnHour(): { date: string; time: string; text: string } {
+  const at = new Date(Math.floor(Date.now() / 60_000) * 60_000 + 60 * 60_000);
   const date = new Intl.DateTimeFormat("en-CA", {
     timeZone: TIME_ZONE,
   }).format(at);
@@ -615,10 +607,10 @@ test.describe.serial("费率走通：排期到点生效前后各页金额（#299
     }
   });
 
-  test("财务排期新费率约 1 分钟后生效：生效前 Job A 按旧费率，生效后 Job B 与详情页、Operator 资金流水按新费率；两机型截图四个金额页", async ({
+  test("财务排期新费率（到点由改库模拟）：生效前 Job A 按旧费率，生效后 Job B 与详情页、Operator 资金流水按新费率；两机型截图四个金额页", async ({
     browser,
   }) => {
-    // ---- 财务：导航「Fee rates」→ 当前生效是初始费率 → 排一条约 1 分钟
+    // ---- 财务：导航「Fee rates」→ 当前生效是初始费率 → 排一条 1 小时
     // 后生效的变更（Service Fee 0% + $0、支付手续费 3% + $0.30）----
     await openFeeRates(finance);
     await expect(
@@ -627,7 +619,7 @@ test.describe.serial("费率走通：排期到点生效前后各页金额（#299
     await expectCurrentRates(finance, INITIAL_SERVICE_FEE, INITIAL_PAYMENT_FEE);
     await expect(finance.getByText("No scheduled changes.")).toBeVisible();
 
-    const schedule = scheduleInAMinute();
+    const schedule = scheduleInAnHour();
     await submitFeeRates(finance, {
       date: schedule.date,
       time: schedule.time,
@@ -664,16 +656,14 @@ test.describe.serial("费率走通：排期到点生效前后各页金额（#299
     // 付款（webhook 不会来，测试进程直调，写法同 requester-post-job-fee-rates）。
     await marketplace().confirmJobPayment(jobAId);
 
-    // ---- 真等到点生效：轮询费率页直到「Currently effective」变成新值
-    //（上限 180 秒）。生效靠服务器每次请求实时算，只能靠刷新。----
-    await expect.poll(
-      async () => {
-        await openFeeRates(finance);
-        const [serviceFee, paymentFee] = await currentRatesOf(finance);
-        return serviceFee === NOT_CHARGED && paymentFee === NEW_PAYMENT_FEE;
-      },
-      { timeout: 180_000, intervals: [5_000, 10_000, 15_000] },
-    ).toBe(true);
+    // ---- 模拟到点：把本票追加的排期的生效时刻直接改到 1 秒前（不真等，
+    // 不加定时任务）。生效靠服务器每次请求按 effective_from ≤ now 实时算，
+    // 重新打开费率页即见新值。----
+    const moved = await pool.query(
+      "UPDATE fee_rate_schedules SET effective_from = now() - interval '1 second' WHERE id <> 'initial'",
+    );
+    expect(moved.rowCount).toBe(1);
+    await openFeeRates(finance);
     await expectCurrentRates(finance, NOT_CHARGED, NEW_PAYMENT_FEE);
 
     // ---- 生效后：Requester 从导航发布 Job B（120 元）→ 发单页与付款页
