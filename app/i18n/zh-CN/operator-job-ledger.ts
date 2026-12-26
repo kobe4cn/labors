@@ -20,6 +20,7 @@ const zhCN: Record<keyof typeof enOperatorJobLedger, string> = {
   "operator.jobLedger.type.serviceFee": "平台服务费",
   "operator.jobLedger.type.variation": "Variation",
   "operator.jobLedger.type.variationServiceFee": "Variation 平台服务费",
+  "operator.jobLedger.type.paymentFee": "支付手续费",
   "operator.jobLedger.type.refund": "退款",
   "operator.jobLedger.type.callOutFee": "Call-out Fee",
   "operator.jobLedger.type.acceptance": "验收付工人",
@@ -36,6 +37,7 @@ const zhCN: Record<keyof typeof enOperatorJobLedger, string> = {
   "operator.jobLedger.account.requester": "发单方",
   "operator.jobLedger.account.secured": "托管",
   "operator.jobLedger.account.fee": "平台服务费",
+  "operator.jobLedger.account.paymentFee": "支付手续费",
   "operator.jobLedger.account.payable": "应付工人",
   "operator.jobLedger.account.paidout": "已打款",
   "operator.jobLedger.account.payoutPending": "打款中",
@@ -61,6 +63,7 @@ const zhCN: Record<keyof typeof enOperatorJobLedger, string> = {
   "operator.jobLedger.totals.refunded": "退款合计",
   "operator.jobLedger.totals.paidToWorker": "付工人合计",
   "operator.jobLedger.totals.serviceFee": "平台服务费合计",
+  "operator.jobLedger.totals.paymentFee": "支付手续费合计",
   "operator.jobLedger.empty": "该工单还没有资金分录。",
   "operator.jobLedger.emptyDescription": "开始收款后会在这里看到资金动向。",
 };

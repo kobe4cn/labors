@@ -221,6 +221,27 @@ describe("/operator/jobs/:jobId/refunds 渲染（#2094、#2196）", () => {
     expect(cellTags(html, "平台服务费")).toHaveLength(1);
   });
 
+  it("金额格不折行（#2992）：待登记与失败退款两表的金额内容都包在 whitespace-nowrap 的 span 里", () => {
+    const html = render({
+      entries: [...ENTRIES, PAYMENT_FEE_ENTRY],
+      failedRefunds: VOID_ROWS,
+    });
+    // 右对齐的金额格共 5 处（待登记 3 行 + 失败退款 2 行），一律以 nowrap
+    // span 开头（#814 同款：只包内容的 span，不给全站共用的 td 加类）。
+    // span 被去掉时窄屏下金额会被表格布局挤压折行，这里变红。
+    expect(
+      html.match(/<td[^>]*text-right[^>]*><span class="whitespace-nowrap">/g),
+    ).toHaveLength(5);
+  });
+
+  it("拆分分录金额格的 已登记 / 剩余 两行不折行（#2992）", () => {
+    const html = render({ entries: [...ENTRIES, SPLIT_ENTRY] });
+    // 表格金额格里的 SplitAmounts：拆分分录恰好两行（已登记 / 剩余）。
+    expect(
+      html.match(/<div class="flex justify-end gap-2 whitespace-nowrap">/g),
+    ).toHaveLength(2);
+  });
+
   it("PAYMENT_FEE 分录的确认框与表单摘要显示 Payment Fee（en）/ 支付手续费（zh-CN），不显示 memo 原文（#2967）", () => {
     const en = renderToStaticMarkup(
       <RegistrationConfirmDetails

@@ -17,6 +17,7 @@ export default {
   "operator.jobLedger.type.serviceFee": "Service fee",
   "operator.jobLedger.type.variation": "Variation",
   "operator.jobLedger.type.variationServiceFee": "Variation service fee",
+  "operator.jobLedger.type.paymentFee": "Payment fee",
   "operator.jobLedger.type.refund": "Refund",
   "operator.jobLedger.type.callOutFee": "Call-out fee",
   "operator.jobLedger.type.acceptance": "Acceptance",
@@ -33,6 +34,7 @@ export default {
   "operator.jobLedger.account.requester": "Requester",
   "operator.jobLedger.account.secured": "Secured (escrow)",
   "operator.jobLedger.account.fee": "Service fee",
+  "operator.jobLedger.account.paymentFee": "Payment fee",
   "operator.jobLedger.account.payable": "Worker payable",
   "operator.jobLedger.account.paidout": "Paid out",
   "operator.jobLedger.account.payoutPending": "Payout pending",
@@ -55,10 +57,13 @@ export default {
   "operator.jobLedger.payout.awaitingBatch": "Awaiting payout",
   // Bottom totals.
   "operator.jobLedger.totals.title": "Totals",
-  "operator.jobLedger.totals.collected": "Collected (secured)",
+  // Collected covers secured amounts and payment fees (#2995), so the
+  // old "(secured)" qualifier no longer describes this number.
+  "operator.jobLedger.totals.collected": "Collected",
   "operator.jobLedger.totals.refunded": "Refunded to requester",
   "operator.jobLedger.totals.paidToWorker": "Paid to workers",
   "operator.jobLedger.totals.serviceFee": "Platform service fee",
+  "operator.jobLedger.totals.paymentFee": "Payment fee",
   "operator.jobLedger.empty": "No ledger entries for this job.",
   "operator.jobLedger.emptyDescription":
     "Money movements appear here once payments start.",

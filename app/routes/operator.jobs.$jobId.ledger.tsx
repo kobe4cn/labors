@@ -4,7 +4,7 @@
 // 附网关退款状态（已退 / 待派发 / 差额 / 网关外登记），付工人的分录附
 // Payout 信息（批次序号、待转账 / 已转账 / 失败，还没进批次的显示
 // 「待打款」）；底部合计：收款合计、退款合计、付工人合计、平台服务费
-// 合计。口径与排序在 app/operator/job-ledger.ts（纯函数），这里只查数、
+// 合计、支付手续费合计（#2995）。口径与排序在 app/operator/job-ledger.ts（纯函数），这里只查数、
 // 算一次、渲染，Web 进程不存跨请求状态。
 // 财务门禁（ADR 0006）：布局 loader 只挡非 Operator，这里 loader 自己
 // requireOperator(request, "finance")（两个 loader 并行执行，见
@@ -133,6 +133,7 @@ const ACCOUNT_KEY: Record<LedgerAccountKind, MessageKey> = {
   requester: "operator.jobLedger.account.requester",
   secured: "operator.jobLedger.account.secured",
   fee: "operator.jobLedger.account.fee",
+  paymentFee: "operator.jobLedger.account.paymentFee",
   payable: "operator.jobLedger.account.payable",
   paidout: "operator.jobLedger.account.paidout",
   payoutPending: "operator.jobLedger.account.payoutPending",
@@ -148,6 +149,7 @@ const TYPE_KEY: Record<JobLedgerTypeKey, MessageKey> = {
   serviceFee: "operator.jobLedger.type.serviceFee",
   variation: "operator.jobLedger.type.variation",
   variationServiceFee: "operator.jobLedger.type.variationServiceFee",
+  paymentFee: "operator.jobLedger.type.paymentFee",
   refund: "operator.jobLedger.type.refund",
   callOutFee: "operator.jobLedger.type.callOutFee",
   acceptance: "operator.jobLedger.type.acceptance",
@@ -325,6 +327,14 @@ export default function OperatorJobLedgerPage() {
                 </dt>
                 <dd>
                   <Money cents={totals.serviceFeeCents} lang={lang} />
+                </dd>
+              </div>
+              <div className="flex items-baseline justify-between gap-4">
+                <dt className="text-sm text-muted-foreground">
+                  {t(lang, "operator.jobLedger.totals.paymentFee")}
+                </dt>
+                <dd>
+                  <Money cents={totals.paymentFeeCents} lang={lang} />
                 </dd>
               </div>
             </dl>

@@ -23,13 +23,16 @@ import type { Payout } from "../app/core/ports";
 import { advanceRefunds, marketplace, repo } from "./support/db";
 import {
   acceptAssignment,
+  approveVariationE2e,
   cancelE2eJob,
   grabAndCheckIn,
+  proposeVariation,
   publishE2eJob,
   submitEvidence,
 } from "./support/flow";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
+import { pngSize } from "./support/job-map";
 import { fullPageScreenshot } from "./support/screenshot";
 
 type Viewport = { width: number; height: number };
@@ -38,6 +41,11 @@ const DESKTOP: Viewport = { width: 1280, height: 720 };
 // 验收标准 3 点名的两台设备。
 const IPHONE_15: Viewport = { width: 393, height: 852 };
 const PIXEL_8: Viewport = { width: 412, height: 915 };
+// 截图按真机像素比出图（写法照 e2e/refund-notification.spec.ts）。
+const DPR = new Map<Viewport, number>([
+  [IPHONE_15, 3],
+  [PIXEL_8, 2.625],
+]);
 
 /**
  * 本票的账号：财务与普通 Operator 各一，两位 Worker——A 登记了银行账户
@@ -71,33 +79,39 @@ const WORKER_B = {
 let paidJobId: string;
 let awaitingJobId: string;
 let cancelledJobId: string;
+let variationJobId: string;
 let payoutSeq: number;
 
 /**
- * 一张 Job 的四个合计（与 app/operator/job-ledger.ts 同口径、独立重算）：
+ * 一张 Job 的五个合计（与 app/operator/job-ledger.ts 同口径、独立重算）：
  * 验收标准 1 的「合计与分录加总一致」拿页面实际数字对这份，页面写错或
- * 纯函数口径改动都会红。
+ * 纯函数口径改动都会红。收款含支付手续费（#2995），退款含 Refund
+ * Payment Fee。
  */
 async function jobTotals(jobId: string): Promise<{
   collected: number;
   refunded: number;
   paidToWorker: number;
   serviceFee: number;
+  paymentFee: number;
 }> {
   let collected = 0;
   let refunded = 0;
   let paidToWorker = 0;
   let serviceFee = 0;
+  let paymentFee = 0;
   for (const entry of await repo.listLedgerEntries()) {
     if (entry.jobId !== jobId) {
       continue;
     }
-    if (entry.to.startsWith("SECURED:")) {
+    if (entry.to.startsWith("SECURED:") || entry.to === "PAYMENT_FEE") {
       collected += entry.amount;
     }
     if (
       entry.to.startsWith("REQUESTER:") &&
-      (entry.from.startsWith("SECURED:") || entry.from === "FEE")
+      (entry.from.startsWith("SECURED:") ||
+        entry.from === "FEE" ||
+        entry.from === "PAYMENT_FEE")
     ) {
       refunded += entry.amount;
     }
@@ -107,8 +121,11 @@ async function jobTotals(jobId: string): Promise<{
     if (entry.to === "FEE") {
       serviceFee += entry.amount;
     }
+    if (entry.to === "PAYMENT_FEE") {
+      paymentFee += entry.amount;
+    }
   }
-  return { collected, refunded, paidToWorker, serviceFee };
+  return { collected, refunded, paidToWorker, serviceFee, paymentFee };
 }
 
 /** en 界面的金额文本（Money 组件、NZD 两位小数）。 */
@@ -131,7 +148,26 @@ async function screenshotIfFits(
     scrollWidth,
     `${device}（${viewport.width}px）：页面出现横向溢出`,
   ).toBeLessThanOrEqual(viewport.width);
-  await fullPageScreenshot(page, path);
+  // 每台机型新开带 deviceScaleFactor 的 context（沿用登录态）出图，
+  // 断言出图宽 = 视口 × DPR；整页图高度不小于视口 × DPR。
+  const dpr = DPR.get(viewport) ?? 1;
+  const context = await page.context().browser()!.newContext({
+    viewport,
+    deviceScaleFactor: dpr,
+    storageState: await page.context().storageState(),
+  });
+  try {
+    const shotPage = await context.newPage();
+    await shotPage.goto(page.url());
+    await fullPageScreenshot(shotPage, path);
+  } finally {
+    await context.close();
+  }
+  const size = await pngSize(path);
+  expect(size.width, path).toBe(Math.round(viewport.width * dpr));
+  expect(size.height, path).toBeGreaterThanOrEqual(
+    Math.round(viewport.height * dpr),
+  );
 }
 
 test.describe.serial("工单资金流水页（#2822）", () => {
@@ -165,13 +201,32 @@ test.describe.serial("工单资金流水页（#2822）", () => {
     await submitEvidence(WORKER_B.id, awaitingAssignment.id);
     await acceptAssignment("requester-1", awaitingAssignment.id);
 
-    // 取消单：不抢（open → cancelled），整单两条退款分录（价格 + 平台
-    // 服务费），网关退款先停在待派发。
+    // 取消单：不抢（open → cancelled），整单三条退款分录（价格 + 平台
+    // 服务费 + 支付手续费，#2967），网关退款先停在待派发。
     const cancelled = await publishE2eJob(
       "requester-1",
       "E2E ledger cancelled job",
     );
     await cancelE2eJob("requester-1", cancelled.id);
+
+    // Variation 单（#2995 验收标准 1 的 `Variation Payment Fee`）：Worker B
+    // 抢单签到后提出 NZ$30 的 Variation，Requester 批准（e2e 夹具
+    // withInstantPayment 让补付当场到账），账本多出 Variation / Variation
+    // Service Fee / Variation Payment Fee 三笔（3000 / 150 / 115）。不验收，
+    // 不进打款批次。
+    const variation = await publishE2eJob(
+      "requester-1",
+      "E2E ledger variation job",
+    );
+    const variationAssignment = await grabAndCheckIn(
+      WORKER_B.id,
+      variation.id,
+    );
+    await proposeVariation(WORKER_B.id, variationAssignment.id, {
+      amount: 3_000,
+      note: "Extra shelf to assemble.",
+    });
+    await approveVariationE2e("requester-1", variationAssignment.id);
 
     // 一批扫走当前全部应付（含残留）：worker-2822-bank 的 NZ$120.00 进批
     // 并登记已转账；worker-2822-nobank 没有银行账户，不进批。
@@ -184,6 +239,7 @@ test.describe.serial("工单资金流水页（#2822）", () => {
     paidJobId = paid.id;
     awaitingJobId = awaiting.id;
     cancelledJobId = cancelled.id;
+    variationJobId = variation.id;
 
     financeContext = await browser.newContext({ viewport: DESKTOP });
     financePage = await financeContext.newPage();
@@ -204,8 +260,8 @@ test.describe.serial("工单资金流水页（#2822）", () => {
         link.click(),
       ]);
 
-      // 四行按时间正序：收款 → 平台服务费 → 支付手续费（#2959，归
-      // other、显示 memo 原文，文案随 #2881）→ 验收付工人。
+      // 四行按时间正序：收款 → 平台服务费 → 支付手续费（#2995 起单列
+      // 类型「Payment fee」，不再显示 memo 原文）→ 验收付工人。
       const table = page.getByRole("table");
       await expect(
         page.getByRole("heading", { name: "Funds ledger", exact: true }),
@@ -214,8 +270,12 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       await expect(rows).toHaveCount(4);
       await expect(rows.nth(0)).toContainText("Secured amount");
       await expect(rows.nth(1)).toContainText("Service fee");
-      await expect(rows.nth(2)).toContainText("Payment Fee");
+      await expect(rows.nth(2)).toContainText("Payment fee");
       await expect(rows.nth(3)).toContainText("Acceptance");
+      // 类型列本身（第 2 格）是「Payment fee」、金额 NZ$3.70：资金方向列
+      // 也含 "Payment fee"，只看整行会放过类型列退回 memo 原文的回归。
+      await expect(rows.nth(2).locator("td").nth(1)).toHaveText("Payment fee");
+      await expect(rows.nth(2).locator("td").nth(2)).toHaveText("NZ$3.70");
 
       // 验收行的状态：批次序号 + 已转账（runPayout 后全批登记 paid）。
       await expect(rows.nth(3)).toContainText(
@@ -224,7 +284,7 @@ test.describe.serial("工单资金流水页（#2822）", () => {
 
       // 合计与分录按方向的加总一致（页面数字对库重算），并且是已知值：
       // 统一价 NZ$120 的单——托管 12000、服务费 600（requester 另付）、
-      // 验收应付 12000。
+      // 支付手续费 370（初始费率，基数是价格 + 服务费）、验收应付 12000。
       const totalsCard = page
         .locator("main div.rounded-card")
         .filter({
@@ -235,11 +295,13 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       await expect(totalsCard).toContainText(nzd(totals.refunded));
       await expect(totalsCard).toContainText(nzd(totals.paidToWorker));
       await expect(totalsCard).toContainText(nzd(totals.serviceFee));
+      await expect(totalsCard).toContainText(nzd(totals.paymentFee));
       expect(totals).toEqual({
-        collected: 12_000,
+        collected: 12_000 + 370,
         refunded: 0,
         paidToWorker: 12_000,
         serviceFee: 600,
+        paymentFee: 370,
       });
 
       // 没登记银行账户的 Worker：验收行还没进批次 → 待打款。
@@ -251,18 +313,24 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       await expect(awaitingRow).toHaveCount(1);
       await expect(awaitingRow).toContainText("Awaiting payout");
 
-      // 取消单：三条退款分录都还没派发 → 前两行 Awaiting dispatch；第三
-      // 行是支付手续费那笔（#2967），它的网关状态在资金流水里的展示归
-      // #2881，状态列暂为空。
+      // 取消单：三条退款分录都还没派发 → 三行都是 Awaiting dispatch。
+      // 退款行按方向筛（→ Requester）：支付手续费那笔（#2967）的类型
+      // 是「Payment fee」（#2995），不再带 Refund 字样，但资金方向仍是
+      // Payment fee → Requester，网关状态与另两笔同口径。
       await page.goto(`/operator/jobs/${cancelledJobId}/ledger`);
       const refundRows = page
         .getByRole("table")
         .locator("tbody tr")
-        .filter({ hasText: "Refund" });
+        .filter({ hasText: "→ Requester" });
       await expect(refundRows).toHaveCount(3);
       await expect(refundRows.nth(0)).toContainText("Awaiting dispatch");
       await expect(refundRows.nth(1)).toContainText("Awaiting dispatch");
-      // 退款合计 = 两条退款分录之和（价格 + 平台服务费）。
+      await expect(refundRows.nth(2)).toContainText("Payment fee → Requester");
+      await expect(refundRows.nth(2).locator("td").nth(1)).toHaveText(
+        "Payment fee",
+      );
+      await expect(refundRows.nth(2)).toContainText("Awaiting dispatch");
+      // 退款合计 = 三条退款分录之和（价格 + 平台服务费 + 支付手续费）。
       const cancelledTotals = await jobTotals(cancelledJobId);
       const cancelledTotalsCard = page
         .locator("main div.rounded-card")
@@ -272,20 +340,63 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       await expect(cancelledTotalsCard).toContainText(
         nzd(cancelledTotals.refunded),
       );
-      expect(cancelledTotals.refunded).toBe(12_000 + 600);
+      expect(cancelledTotals.refunded).toBe(12_000 + 600 + 370);
+      expect(cancelledTotals.paymentFee).toBe(370);
 
-      // 测试进程推进一次退款派发（refund-flow 的约定），重新进来：同前
-      // 两行变成 Refunded（网关退款记录已落库）；支付手续费行（#2967）
-      // 的状态列仍为空（#2881 接手）。
+      // Variation 单：首付的 Payment Fee（NZ$3.70）与 Variation Payment
+      // Fee（NZ$1.15）两行类型格都是「Payment fee」，不按 memo 原文显示；
+      // 合计区支付手续费 = 两者之和 NZ$4.85，收款合计包含两笔。
+      await page.goto(`/operator/jobs/${variationJobId}/ledger`);
+      const variationFeeRows = page
+        .getByRole("table")
+        .locator("tbody tr")
+        .filter({ hasText: "Requester → Payment fee" });
+      await expect(variationFeeRows).toHaveCount(2);
+      await expect(variationFeeRows.nth(0).locator("td").nth(1)).toHaveText(
+        "Payment fee",
+      );
+      await expect(variationFeeRows.nth(0).locator("td").nth(2)).toHaveText(
+        "NZ$3.70",
+      );
+      await expect(variationFeeRows.nth(1).locator("td").nth(1)).toHaveText(
+        "Payment fee",
+      );
+      await expect(variationFeeRows.nth(1).locator("td").nth(2)).toHaveText(
+        "NZ$1.15",
+      );
+      await expect(page.getByRole("table")).not.toContainText(
+        "Variation Payment Fee",
+      );
+      const variationTotals = await jobTotals(variationJobId);
+      expect(variationTotals).toMatchObject({
+        collected: 12_000 + 370 + 3_000 + 115,
+        paymentFee: 370 + 115,
+      });
+      const variationTotalsCard = page
+        .locator("main div.rounded-card")
+        .filter({
+          has: page.getByRole("heading", { name: "Totals", exact: true }),
+        });
+      await expect(variationTotalsCard).toContainText(
+        nzd(variationTotals.paymentFee),
+      );
+      await expect(variationTotalsCard).toContainText(
+        nzd(variationTotals.collected),
+      );
+
+      // 测试进程推进一次退款派发（refund-flow 的约定），重新进来：三行
+      // 都变成 Refunded（网关退款记录已落库；支付手续费那笔的派发候选
+      // 自 #2966 认 PAYMENT_FEE 出资的分录）。
       await advanceRefunds();
       await page.goto(`/operator/jobs/${cancelledJobId}/ledger`);
       const refundedRows = page
         .getByRole("table")
         .locator("tbody tr")
-        .filter({ hasText: "Refund" });
+        .filter({ hasText: "→ Requester" });
       await expect(refundedRows).toHaveCount(3);
       await expect(refundedRows.nth(0)).toContainText("Refunded");
       await expect(refundedRows.nth(1)).toContainText("Refunded");
+      await expect(refundedRows.nth(2)).toContainText("Refunded");
 
       // iPhone 15 / Pixel 8 整页截图：表格可横滚（容器内），页面本体
       // 不横向溢出（验收标准 3）。
@@ -344,7 +455,15 @@ test.describe.serial("工单资金流水页（#2822）", () => {
         .filter({ hasText: "验收付工人" });
       await expect(acceptanceRow).toHaveCount(1);
       await expect(acceptanceRow).toContainText(`批次 #${payoutSeq} · 已转账`);
-      // 合计四项都在（数字上一条已对过库，这里看中文标签）。
+      // 支付手续费行（#2995）：类型列是「支付手续费」、方向 发单方 → 支付手续费。
+      const paymentFeeRow = page
+        .getByRole("table")
+        .locator("tbody tr")
+        .filter({ hasText: "发单方 → 支付手续费" });
+      await expect(paymentFeeRow).toHaveCount(1);
+      await expect(paymentFeeRow.locator("td").nth(1)).toHaveText("支付手续费");
+      await expect(paymentFeeRow.locator("td").nth(2)).toHaveText("NZ$3.70");
+      // 合计五项都在（数字上一条已对过库，这里看中文标签）。
       const totalsCard = page
         .locator("main div.rounded-card")
         .filter({
@@ -354,6 +473,7 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       await expect(totalsCard).toContainText("退款合计");
       await expect(totalsCard).toContainText("付工人合计");
       await expect(totalsCard).toContainText("平台服务费合计");
+      await expect(totalsCard).toContainText("支付手续费合计");
 
       await screenshotIfFits(
         page,
@@ -361,6 +481,22 @@ test.describe.serial("工单资金流水页（#2822）", () => {
         IPHONE_15,
         "test-results/operator-ledger-2822-iphone-15-zh.png",
       );
+
+      // 取消单的 Refund Payment Fee 中文文案（#2995 验收标准 2）：类型格
+      // 「支付手续费」、方向 支付手续费 → 发单方，计入退款合计 NZ$129.70。
+      await page.setViewportSize(DESKTOP);
+      await page.goto(`/operator/jobs/${cancelledJobId}/ledger`);
+      const refundFeeRow = page
+        .getByRole("table")
+        .locator("tbody tr")
+        .filter({ hasText: "支付手续费 → 发单方" });
+      await expect(refundFeeRow).toHaveCount(1);
+      await expect(refundFeeRow.locator("td").nth(1)).toHaveText("支付手续费");
+      await expect(refundFeeRow.locator("td").nth(2)).toHaveText("NZ$3.70");
+      const refundedTotal = page
+        .locator("main dt", { hasText: "退款合计" })
+        .locator("xpath=following-sibling::dd");
+      await expect(refundedTotal).toHaveText(nzd(12_000 + 600 + 370));
     },
   );
 
