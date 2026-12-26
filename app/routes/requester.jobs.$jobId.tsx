@@ -2829,18 +2829,30 @@ export default function RequesterJobDetailPage() {
   if (abandonedAfterStart !== null) {
     const abandonedPaymentFee = abandonedPaymentFeeCents ?? 0;
     const withPaymentFee = abandonedPaymentFee > 0;
-    const hintKey =
-      abandonedAfterStart.status === "processing"
-        ? withPaymentFee
+    let hintKey:
+      | "requester.jobDetail.republish.hintProcessingPaymentFee"
+      | "requester.jobDetail.republish.hintProcessing"
+      | "requester.jobDetail.republish.hintShortfallPaymentFee"
+      | "requester.jobDetail.republish.hintShortfall"
+      | "requester.jobDetail.republish.hintPaymentFee"
+      | "requester.jobDetail.republish.hint";
+    switch (abandonedAfterStart.status) {
+      case "processing":
+        hintKey = withPaymentFee
           ? "requester.jobDetail.republish.hintProcessingPaymentFee"
-          : "requester.jobDetail.republish.hintProcessing"
-        : abandonedAfterStart.status === "partial"
-          ? withPaymentFee
-            ? "requester.jobDetail.republish.hintShortfallPaymentFee"
-            : "requester.jobDetail.republish.hintShortfall"
-          : withPaymentFee
-            ? "requester.jobDetail.republish.hintPaymentFee"
-            : "requester.jobDetail.republish.hint";
+          : "requester.jobDetail.republish.hintProcessing";
+        break;
+      case "partial":
+        hintKey = withPaymentFee
+          ? "requester.jobDetail.republish.hintShortfallPaymentFee"
+          : "requester.jobDetail.republish.hintShortfall";
+        break;
+      case "refunded":
+        hintKey = withPaymentFee
+          ? "requester.jobDetail.republish.hintPaymentFee"
+          : "requester.jobDetail.republish.hint";
+        break;
+    }
     abandonedAfterStartHintText = fillTemplate(t(lang, hintKey), {
       refunded: formatNzd(abandonedAfterStart.refundedCents, lang),
       shortfall: formatNzd(abandonedAfterStart.notAutoRefundedCents, lang),
