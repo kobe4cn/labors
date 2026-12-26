@@ -449,7 +449,7 @@ describe("requesterJobRows", () => {
       expect(rows[0]!.paymentFeeCents).toBe(370);
     });
 
-    it("已入账的单：支付手续费取账本第一条 Payment Fee 分录，不是付款记录", () => {
+    it("已入账的单：支付手续费取账本 Payment Fee 分录之和，不是付款记录", () => {
       const rows = requesterJobRows(
         "requester-1",
         [job({ id: "job-1", status: "open", price: 12000 })],
@@ -462,23 +462,23 @@ describe("requesterJobRows", () => {
       expect(rows[0]!.paymentFeeCents).toBe(340);
     });
 
-    it("改价 Top-up 到账的同名 Payment Fee 分录不计入：只取首条，不求和", () => {
+    it("改价 Top-up 到账的同名 Payment Fee 分录计入：求和（#3007）", () => {
       const rows = requesterJobRows(
         "requester-1",
         [job({ id: "job-1", status: "open", price: 13000 })],
         [],
         [
           paymentFeeEntry("pf-1", "job-1", 340),
-          // 降价 Top-up 到账时又写一笔同名分录（#2964）。
+          // 改价 Top-up 到账时又写一笔同名分录（#2964）。
           paymentFeeEntry("pf-2", "job-1", 10, "Payment Fee", "2027-01-04T00:00:00Z"),
         ],
       );
 
       expect(rows).toHaveLength(1);
-      expect(rows[0]!.paymentFeeCents).toBe(340);
+      expect(rows[0]!.paymentFeeCents).toBe(350);
     });
 
-    it("Variation Payment Fee（追加补付，memo 不同）不计入；两条都不是首条时取首条", () => {
+    it("Variation Payment Fee（追加补付，memo 不同）与退款分录（方向从 PAYMENT_FEE 出）不计入", () => {
       const rows = requesterJobRows(
         "requester-1",
         [job({ id: "job-1", status: "grabbed", price: 14500 })],
@@ -488,6 +488,13 @@ describe("requesterJobRows", () => {
           // 追加补付的支付手续费 memo 是 "Variation Payment Fee"
           //（#2965），精确比对排除；它比首条晚。
           paymentFeeEntry("pf-2", "job-1", 71, "Variation Payment Fee"),
+          // 整单退款路径的支付手续费退回（job-refund）：方向从
+          // PAYMENT_FEE 出，不是收入，不计入。
+          {
+            ...paymentFeeEntry("pf-3", "job-1", 500, "Refund Payment Fee"),
+            from: "PAYMENT_FEE",
+            to: "REQUESTER:requester-1",
+          },
         ],
       );
 
