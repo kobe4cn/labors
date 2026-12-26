@@ -119,9 +119,7 @@ test("场景：admin 从「我的 Job」进待补付详情可付可放弃，无�
     await login(adminPage, ADMIN.phone, "/");
     await expect(listRow(adminPage)).toHaveCount(1);
     await listRow(adminPage).getByRole("link", { name: JOB_TITLE }).click();
-    await expect(adminPage).toHaveURL(
-      new RegExp(`/requester/jobs/${job.id}$`),
-    );
+    await expect(adminPage).toHaveURL(new RegExp(`/requester/jobs/${job.id}$`));
 
     // 场景第 1 步：徽章唯一、旁边有新价，「去付款」「放弃补付」各 1 个，
     // 没有 Member 才见的提示。
@@ -148,7 +146,9 @@ test("场景：admin 从「我的 Job」进待补付详情可付可放弃，无�
       dialog.getByRole("heading", { name: "Abandon this top-up?" }),
     ).toBeVisible();
     await expect(
-      dialog.getByText("Top-up amount (incl. Service Fee)").locator(".."),
+      dialog
+        .getByText("Top-up amount (incl. Service Fee and Payment Fee)")
+        .locator(".."),
     ).toContainText("NZ$31.50");
     await dialog.getByRole("button", { name: "Cancel" }).click();
     await expect(dialog).toHaveCount(0);

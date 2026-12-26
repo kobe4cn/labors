@@ -4442,8 +4442,9 @@ test.describe.serial("主链路", () => {
   // 付款页 ?topUp= 的付款权限（#2352，#2172 拆 2/4，ADR 0010）：本场自建
   // Organization（requester-1 唯一 admin + 一个普通 Member）。Price
   // Change 补付 $120 → $150，新总额 = 150 + general-repair 跟随全局的 5% + $0
-  // = NZ$157.50（15750 分）：没被授予额度、额度 15749 的 Member 页面与
-  // .data 都 404（和其他门禁同一个 404）；额度 15750 的 Member、admin
+  // = NZ$157.50（15750 分），加支付手续费 455 后三项合计 16205（#2964）：
+  // 没被授予额度、额度 16204 的 Member 页面与 .data 都 404（和其他门禁
+  // 同一个 404）；额度 16205 的 Member、admin
   // 200。补付期间降过价（stale）时，admin 看到「已不能付款」，无额度
   // Member 仍是 404，不能从 stale 提示探出补付存在。Variation 补付不加
   // 额度门禁，无额度 Member 也能打开。网关 0 次调用（e2e 进程外的服务端
@@ -4545,10 +4546,10 @@ test.describe.serial("主链路", () => {
         memberPage.getByText("Top-up amount", { exact: true }).locator(".."),
       ).toContainText("NZ$20.00");
 
-      // 额度差 1 分（15749）：404；恰好等于新总额（15750）：200。
-      await setLimit(15749);
+      // 额度差 1 分（16204）：404；恰好等于三项合计（16205，#2964：15750 + 支付手续费 15750 × 2.7% → 425 + 30）：200。
+      await setLimit(16204);
       await expectStatus(memberPage, job.id, priceChangeQuery, 404);
-      await setLimit(15750);
+      await setLimit(16205);
       await expectStatus(memberPage, job.id, priceChangeQuery, 200);
       await expect(
         memberPage.getByText("Top-up amount", { exact: true }).locator(".."),
@@ -4832,7 +4833,7 @@ test.describe.serial("主链路", () => {
       dialog.getByRole("heading", { name: "Abandon this top-up?" }),
     ).toBeVisible();
     await expect(
-      dialog.getByText("Top-up amount (incl. Service Fee)").locator(".."),
+      dialog.getByText("Top-up amount (incl. Service Fee and Payment Fee)").locator(".."),
     ).toContainText("NZ$31.50");
     await dialog.getByRole("button", { name: "Cancel" }).click();
     await expect(dialog).toHaveCount(0);
@@ -4848,7 +4849,7 @@ test.describe.serial("主链路", () => {
       dialogZh.getByRole("heading", { name: "确定放弃这笔补付吗？" }),
     ).toBeVisible();
     await expect(
-      dialogZh.getByText("待补付金额（含平台服务费）").locator(".."),
+      dialogZh.getByText("待补付金额（含平台服务费和支付手续费）").locator(".."),
     ).toContainText("NZ$31.50");
     await dialogZh.getByRole("button", { name: "取消" }).click();
     await expect(dialogZh).toHaveCount(0);
