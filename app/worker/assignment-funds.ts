@@ -1,11 +1,22 @@
-// Worker 收入页按单列表的资金状态口径（#1706，只读，不写账本）：本人
-// 每个 Assignment 一行，给出已锁定 / 待打款 / 转账中 / 已打款四种状态
-//（没有「Retention 未到期」，ADR 0004）。
-// - 只看本人的 Assignment；放弃和免责退出（withdrawn）不进列表——这类
-//   单没有 Job 价格可展示（Call-out Fee 仍计入收入页上方的汇总卡）。
+// Worker 收入页按单列表的资金状态与金额口径（#1706、#2811，只读，不写
+// 账本）：本人每个 Assignment 一行，给出已锁定 / 待打款 / 转账中 / 已打款
+// 四种状态（没有「Retention 未到期」，ADR 0004）。
+// - 只看本人的 Assignment；放弃和免责退出（withdrawn）只有拿到
+//   Call-out Fee（#2811）才出一行，金额就是这笔费；没有 Call-out Fee
+//   的 withdrawn 单不进列表（开工前放弃、Job 没关托管还在的也不出，
+//   不借「没条目即锁定」的分支；Call-out Fee 等仍计入收入页上方的
+//   汇总卡）。
 // - 本单条目 = `to === "PAYABLE:<workerId>"` 且 jobId 是这一单的账本条目
 //  （不按 memo 过滤：Variation、Dispute 部分裁决都算）。同一 jobId 可能
 //   有别的 Worker 的 Assignment，一律按 jobId + workerId 归属。
+// - 每行的 amount 是这一单本人实际进账（#2811）：有本人 PAYABLE 条目时
+//   是条目之和；已锁定时是 Job 价格 + 已批准 Variation。breakdown 分项
+//   （Job 价格、Variation、Call-out Fee、其他调整）之和恒等于 amount：
+//   Job 价格与 Variation 只认 memo "Acceptance" 的条目（ADR 0018：
+//   job.price 是改价后的现价），Call-out Fee 只认 memo "Call-out Fee"
+//  （app/core/call-out-settlement.ts），Dispute 裁决、返修费等差额落到
+//   「其他调整」。Recovery 扣回在打款批次层面扣（planPayout），不进按单
+//   分项。
 // - 没有本单条目：`SECURED:<jobId>` 余额 > 0 → 已锁定；为 0（例如
 //   Dispute 全额退给 Requester）→ 这一单不出列表。
 // - 每条条目依次判断：先看老批次（#1307 之前调网关建的批次，明细在
@@ -19,13 +30,30 @@
 // coveredPayableEntryIds 参数要求 accountName/accountNumber、且不分
 // pending / paid，不合这里的形状；打款建批逻辑不改。
 import { balances, type LedgerEntry } from "../core/ledger";
-import type { Assignment, Payout, WorkerPayoutLine } from "../core/ports";
+import type { Cents } from "../core/money";
+import { workerPayableOnAcceptance } from "../core/payable";
+import type { Assignment, Job, Payout, WorkerPayoutLine } from "../core/ports";
 
 export type AssignmentFundStatus = "locked" | "payable" | "inTransfer" | "paid";
+
+/** 该行金额的分项（#2811）：之和恒等于同一行的 amount。 */
+export interface AssignmentFundBreakdown {
+  /** Job 价格：有 Acceptance 条目时等于 Job 现价（ADR 0018）。 */
+  jobPrice: Cents;
+  /** Variation：Acceptance 金额 − Job 价格（已批准的加价）。 */
+  variation: Cents;
+  /** memo "Call-out Fee" 的条目之和。 */
+  callOutFee: Cents;
+  /** 其他调整（Dispute 裁决、返修费等）：amount − 前三项。 */
+  other: Cents;
+}
 
 export interface AssignmentFundRow {
   jobId: string;
   status: AssignmentFundStatus;
+  /** 该单本人实际进账：本人 PAYABLE 条目之和；已锁定时是价格 + 已批准 Variation。 */
+  amount: Cents;
+  breakdown: AssignmentFundBreakdown;
 }
 
 /** 进度排序：越小越落后；多条条目取最小（最落后的）。locked 不参与。 */
@@ -61,9 +89,10 @@ function entryFundStatus(
 }
 
 /**
- * 按本人 Assignment 算每单的资金状态（纯函数，按传入顺序返回）。
+ * 按本人 Assignment 算每单的资金状态与金额（纯函数，按传入顺序返回）。
  * 参数形状与收入页 loader 的取数一致（batchLines 是 Worker 自己的掩码
- * 读法，listPayoutLinesForWorker）。
+ * 读法，listPayoutLinesForWorker）；jobs 用于算锁定行的价格分项，Job
+ * 不在列表里的锁定行不出（loader 同样按 Job 兜一层）。
  */
 export function workerAssignmentFunds(
   workerId: string,
@@ -71,7 +100,9 @@ export function workerAssignmentFunds(
   ledgerEntries: readonly LedgerEntry[],
   batchLines: readonly WorkerPayoutLine[],
   payouts: readonly Payout[],
+  jobs: readonly Pick<Job, "id" | "price">[],
 ): AssignmentFundRow[] {
+  const jobById = new Map(jobs.map((job) => [job.id, job]));
   const snapshot = balances(ledgerEntries);
   const covered = {
     pending: new Set<string>(),
@@ -97,27 +128,79 @@ export function workerAssignmentFunds(
     }
   }
 
+  const sumEntries = (entries: readonly LedgerEntry[]): Cents =>
+    entries.reduce((total, entry) => total + entry.amount, 0);
+
   const payableAccount = `PAYABLE:${workerId}`;
   const seenJobIds = new Set<string>();
   const rows: AssignmentFundRow[] = [];
   for (const assignment of assignments) {
-    if (assignment.workerId !== workerId || assignment.status === "withdrawn") {
+    if (assignment.workerId !== workerId) {
+      continue;
+    }
+    const jobId = assignment.jobId;
+    const entries = ledgerEntries.filter(
+      (e) => e.to === payableAccount && e.jobId === jobId,
+    );
+    // withdrawn（放弃、免责退出）只有拿到 Call-out Fee 才出一行（#2811）：
+    // 金额就是这笔费。检查必须挡在「没条目即锁定」分支之前——开工前
+    // 放弃的单没有条目、Job 没关托管还在，不能借锁定分支出行。没有
+    // Call-out Fee 的 withdrawn 不出行、也不占同一 Job 的去重位（换人
+    // 后接手人的 Assignment 照常出行）。
+    if (assignment.status === "withdrawn") {
+      const callOutFee = sumEntries(
+        entries.filter((entry) => entry.memo === "Call-out Fee"),
+      );
+      if (callOutFee === 0) {
+        continue;
+      }
+      const status = entries
+        .map((entry) =>
+          entryFundStatus(entry, workerId, covered, legacyPayoutAt),
+        )
+        .reduce((worst, next) =>
+          ADVANCEMENT[next] < ADVANCEMENT[worst] ? next : worst,
+        );
+      const amount = sumEntries(entries);
+      rows.push({
+        jobId,
+        status,
+        amount,
+        breakdown: {
+          jobPrice: 0,
+          variation: 0,
+          callOutFee,
+          other: amount - callOutFee,
+        },
+      });
       continue;
     }
     // 同一 Worker 不会重复接同一 Job（Grab 校验挡下），兜一层去重。
-    if (seenJobIds.has(assignment.jobId)) {
+    if (seenJobIds.has(jobId)) {
       continue;
     }
-    seenJobIds.add(assignment.jobId);
-
-    const entries = ledgerEntries.filter(
-      (e) => e.to === payableAccount && e.jobId === assignment.jobId,
-    );
+    seenJobIds.add(jobId);
     if (entries.length === 0) {
-      // 没到 Acceptance：钱还在托管里就是已锁定；托管也空了（全额
-      // 退款）不出列表。
-      if ((snapshot.get(`SECURED:${assignment.jobId}`) ?? 0) > 0) {
-        rows.push({ jobId: assignment.jobId, status: "locked" });
+      // 没到 Acceptance：钱还在托管里就是已锁定（金额 = 价格 + 已批准
+      // Variation）；托管也空了（全额退款）不出列表。Job 不在传入列表
+      // 里算不出金额，这行不出。
+      const job = jobById.get(jobId);
+      if ((snapshot.get(`SECURED:${jobId}`) ?? 0) > 0 && job !== undefined) {
+        const amount = workerPayableOnAcceptance(
+          job.price,
+          assignment.variations,
+        );
+        rows.push({
+          jobId,
+          status: "locked",
+          amount,
+          breakdown: {
+            jobPrice: job.price,
+            variation: amount - job.price,
+            callOutFee: 0,
+            other: 0,
+          },
+        });
       }
       continue;
     }
@@ -130,7 +213,32 @@ export function workerAssignmentFunds(
       .reduce((worst, next) =>
         ADVANCEMENT[next] < ADVANCEMENT[worst] ? next : worst,
       );
-    rows.push({ jobId: assignment.jobId, status });
+    const amount = sumEntries(entries);
+    const callOutFee = sumEntries(
+      entries.filter((entry) => entry.memo === "Call-out Fee"),
+    );
+    // Job 价格与 Variation 只认 Acceptance 条目：acceptance 后 SECURED
+    // 全额转 PAYABLE（app/core/marketplace/shared.ts completeAcceptance）。
+    const hasAcceptance = entries.some((entry) => entry.memo === "Acceptance");
+    const job = jobById.get(jobId);
+    let jobPrice: Cents = 0;
+    let variation: Cents = 0;
+    if (hasAcceptance && job !== undefined) {
+      jobPrice = job.price;
+      variation =
+        workerPayableOnAcceptance(job.price, assignment.variations) - jobPrice;
+    }
+    rows.push({
+      jobId,
+      status,
+      amount,
+      breakdown: {
+        jobPrice,
+        variation,
+        callOutFee,
+        other: amount - jobPrice - variation - callOutFee,
+      },
+    });
   }
   return rows;
 }
