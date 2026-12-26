@@ -280,8 +280,8 @@ export default function RequesterWorkersPage() {
             />
           </div>
           {/* 手机卡片：类型 + 标记时间一行，最近 Job 一行，撤销按钮
-              收尾；字段与表格四列一一对应（查不到 Job 的卡片没有
-              Job 行和撤销按钮，同表格该行空着）。key 复用
+              收尾；字段与表格四列一一对应（查不到 Job 的卡片显示固定文案、没有
+              撤销按钮，同表格该行 Actions 空着）。key 复用
               workerMarkRowKey（不能用 workerId 当 key，#739）。 */}
           <ul className="flex flex-col gap-3 md:hidden">
             {rows.map((row, index) => (
