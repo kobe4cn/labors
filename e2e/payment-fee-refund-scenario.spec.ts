@@ -178,9 +178,7 @@ test("场景：加价补付含支付手续费，Grab 前取消，退款含支付
       requesterPage.getByRole("heading", { name: "Change price or cancel" }),
     ).toBeVisible();
     await requesterPage.getByLabel("New job price").fill("150.00");
-    await requesterPage
-      .getByRole("button", { name: "Update price" })
-      .click();
+    await requesterPage.getByRole("button", { name: "Update price" }).click();
     // 加价成功跳 ?topUp=<topUpId> 的付款页；topUp id 从 URL 带出来，到账
     // 时要用（写法同 top-up-walkthrough）。
     await expect(requesterPage).toHaveURL(
@@ -196,9 +194,7 @@ test("场景：加价补付含支付手续费，Grab 前取消，退款含支付
       requesterPage.getByRole("heading", { name: "Pay the top-up" }),
     ).toBeVisible();
     await expect(
-      requesterPage
-        .getByText("Top-up amount", { exact: true })
-        .locator(".."),
+      requesterPage.getByText("Top-up amount", { exact: true }).locator(".."),
     ).toContainText(nzd(3_000));
     await expect(
       requesterPage
@@ -236,8 +232,7 @@ test("场景：加价补付含支付手续费，Grab 前取消，退款含支付
     const paidEntries = (await repo.listLedgerEntries())
       .filter(
         (entry) =>
-          entry.jobId === job.id &&
-          entry.from === `REQUESTER:${requester.id}`,
+          entry.jobId === job.id && entry.from === `REQUESTER:${requester.id}`,
       )
       .map((entry) => `${entry.to}|${entry.memo}|${entry.amount}`);
     expect(paidEntries).toEqual(
@@ -282,6 +277,16 @@ test("场景：加价补付含支付手续费，Grab 前取消，退款含支付
     expect(securedRefund.amount).toBe(15_000);
     expect(feeRefund.amount).toBe(750);
     expect(paymentFeeRefund.amount).toBe(485);
+    // 退款合计等于实际收款合计（首付 + Top-up 三项：12970 + 3265）。
+    const paidTotal = (await repo.listLedgerEntries())
+      .filter(
+        (e) => e.jobId === job.id && e.from === `REQUESTER:${requester.id}`,
+      )
+      .reduce((total, e) => total + e.amount, 0);
+    expect(paidTotal).toBe(16_235);
+    expect(
+      securedRefund.amount + feeRefund.amount + paymentFeeRefund.amount,
+    ).toBe(paidTotal);
 
     // ---- 财务 Operator：主服务登录进详情，切中文，从「登记网关外退款」
     //（只在财务权限显示的入口）进登记页 ----
