@@ -507,7 +507,7 @@ test.describe.serial("全局费率排期与 Category 跟随全局（#2938）", (
     await expect(general.getByLabel("Service Fee (fixed)")).toHaveCount(0);
   });
 
-  test("两机型截图：费率页与 Category 编辑页（4 张）", async ({ browser }) => {
+  test("两机型截图：费率页、Category 编辑页与列表页（6 张）", async ({ browser }) => {
     // DPR 只能在建 context 时设：沿用财务已登录的 storageState，每台机型
     // 新开一个带 deviceScaleFactor 的 context（不重新登录，避开限频）。
     const storageState = await finance.context().storageState();
@@ -550,6 +550,17 @@ test.describe.serial("全局费率排期与 Category 跟随全局（#2938）", (
         const categoryFile = `test-results/category-fee-2938-${device.key}.png`;
         await fullPageScreenshot(page, categoryFile);
         await expectPngSize(categoryFile, device);
+
+        // Category 列表页（#3028）：跟随全局的行显示「Follows global
+        // (currently …)」，表格只在 DataTable 容器内横滚，页面不溢出。
+        await page.goto(CATEGORIES);
+        await expect(categoryRow(page, UNTOUCHED_NAME_EN)).toContainText(
+          `Follows global (currently ${INITIAL_SERVICE_FEE})`,
+        );
+        await expectNoHorizontalOverflow(page, device);
+        const listFile = `test-results/category-list-3028-${device.key}.png`;
+        await fullPageScreenshot(page, listFile);
+        await expectPngSize(listFile, device);
       } finally {
         await context.close();
       }
