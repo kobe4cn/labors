@@ -206,6 +206,7 @@ import { primaryGrabBlocker } from "../core/grab-eligibility";
 // 这层只透传。
 import type { PhotoUpload } from "../core/marketplace/context";
 import type { IdentityVerificationStore } from "../core/identity-verification";
+import { workRightsStatusFrom } from "../worker/work-rights-status";
 import { visaCoversJob } from "../core/work-rights";
 import { localDayKey } from "../i18n/datetime";
 import type { Organizations } from "../core/organization";
@@ -1233,32 +1234,42 @@ export function commandsFor(
   chat?: Chat,
   identity?: IdentityVerificationStore,
 ): Commands {
-  // 身份核验 + 工作权利门槛（#2519、#2756、#2757，ADR 0021 / 0023）：
-  // 只拦新的手动 Grab，已持有的 Assignment 的后续命令不碰。grab 与
-  // grabBlockerFor 各调本函数一次、共用同一回 currentWorkRights 查询
-  //（不另查库）：identity 未接入返回 notConnected（视为通过，两个码都
-  // 不压）；没有当前有效记录返回 unverified（压 identityUnverified，
-  // 工作权利无从谈起）；有记录返回 visaExpiresOn（再判签证是否覆盖
-  // Job 的 Time Window）。currentWorkRights 的口径已含身份核验与签证
-  // 有效期（未提交、待审核、已驳回、证件或签证已过期都不在返回值里）。
-  // 「今天」按新西兰日期，有效期当天仍算通过；Marketplace 不暴露
-  // clock，只能用当前时刻（同 worker.identity.tsx）。
+  // 身份核验 + 工作权利门槛（#2519、#2756、#2757、#3029，ADR 0021 /
+  // 0023）：只拦新的手动 Grab，已持有的 Assignment 的后续命令不碰。
+  // grab 与 grabBlockerFor 各调本函数一次、共用同一回 currentWorkRights
+  // 查询：identity 未接入返回 notConnected（视为通过，几个码都不压）；
+  // 有当前有效记录返回 verified 与 visaExpiresOn（再判签证是否覆盖
+  // Job 的 Time Window）；查不到记录时先区分「工作权利（签证）已过期」
+  // 与「从未提交 / 待审核 / 已驳回 / 证件已过期」（#3029 R5-08：过期
+  // 不再误报 identityUnverified），前者返回 expired、后者 unverified。
+  // 区分用 Worker 核验页同一份 workRightsStatusFrom（latestFor +
+  // latestVerifiedFor，同 worker.identity.tsx 的查询口径），只在这个
+  // 没记录的分支多查这两条单行，有记录的主路径不加查询。「今天」按
+  // 新西兰日期，有效期当天仍算通过；Marketplace 不暴露 clock，只能用
+  // 当前时刻。
   async function workRightsForGrab(): Promise<
     | { kind: "notConnected" }
     | { kind: "unverified" }
+    | { kind: "expired" }
     | { kind: "verified"; visaExpiresOn: string | null }
   > {
     if (identity === undefined) {
       return { kind: "notConnected" };
     }
-    const workRights = await identity.currentWorkRights(
-      [user.id],
-      localDayKey(new Date()),
-    );
+    const today = localDayKey(new Date());
+    const workRights = await identity.currentWorkRights([user.id], today);
     const record = workRights.get(user.id);
-    return record === undefined
-      ? { kind: "unverified" }
-      : { kind: "verified", visaExpiresOn: record.visaExpiresOn };
+    if (record !== undefined) {
+      return { kind: "verified", visaExpiresOn: record.visaExpiresOn };
+    }
+    const status = workRightsStatusFrom(
+      await identity.latestFor(user.id),
+      await identity.latestVerifiedFor(user.id),
+      today,
+    );
+    return status.status === "expired"
+      ? { kind: "expired" }
+      : { kind: "unverified" };
   }
 
   function denyIfNot(...roles: UserRole[]): void {
@@ -1930,6 +1941,11 @@ export function commandsFor(
       if (workRights.kind === "unverified") {
         blockers.codes.push("identityUnverified");
       }
+      if (workRights.kind === "expired") {
+        // 工作权利（签证）过期单独成受限原因（#3029 R5-08）：已核验但
+        // 签证过期的 Worker 不再误报 identityUnverified。
+        blockers.codes.push("workRightsExpired");
+      }
       if (
         workRights.kind === "verified" &&
         !visaCoversJob(workRights.visaExpiresOn, job.timeWindow.end)
@@ -1975,6 +1991,10 @@ export function commandsFor(
       const workRights = await workRightsForGrab();
       if (workRights.kind === "unverified") {
         codes.push("identityUnverified");
+      }
+      if (workRights.kind === "expired") {
+        // 工作权利（签证）过期单独成受限原因（#3029 R5-08）：同 grab。
+        codes.push("workRightsExpired");
       }
       // 签证到期早于 Time Window 结束（#2757，ADR 0023）：压码之外把
       // 到期日留在局部，primary 命中它时随原因一起下发（页面显示文案
