@@ -224,6 +224,10 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       await expect(rows.nth(1)).toContainText("Service fee");
       await expect(rows.nth(2)).toContainText("Payment fee");
       await expect(rows.nth(3)).toContainText("Acceptance");
+      // 类型列本身（第 2 格）是「Payment fee」、金额 NZ$3.70：资金方向列
+      // 也含 "Payment fee"，只看整行会放过类型列退回 memo 原文的回归。
+      await expect(rows.nth(2).locator("td").nth(1)).toHaveText("Payment fee");
+      await expect(rows.nth(2).locator("td").nth(2)).toHaveText("NZ$3.70");
 
       // 验收行的状态：批次序号 + 已转账（runPayout 后全批登记 paid）。
       await expect(rows.nth(3)).toContainText(
@@ -274,6 +278,9 @@ test.describe.serial("工单资金流水页（#2822）", () => {
       await expect(refundRows.nth(0)).toContainText("Awaiting dispatch");
       await expect(refundRows.nth(1)).toContainText("Awaiting dispatch");
       await expect(refundRows.nth(2)).toContainText("Payment fee → Requester");
+      await expect(refundRows.nth(2).locator("td").nth(1)).toHaveText(
+        "Payment fee",
+      );
       await expect(refundRows.nth(2)).toContainText("Awaiting dispatch");
       // 退款合计 = 三条退款分录之和（价格 + 平台服务费 + 支付手续费）。
       const cancelledTotals = await jobTotals(cancelledJobId);
@@ -359,6 +366,14 @@ test.describe.serial("工单资金流水页（#2822）", () => {
         .filter({ hasText: "验收付工人" });
       await expect(acceptanceRow).toHaveCount(1);
       await expect(acceptanceRow).toContainText(`批次 #${payoutSeq} · 已转账`);
+      // 支付手续费行（#2995）：类型列是「支付手续费」、方向 发单方 → 支付手续费。
+      const paymentFeeRow = page
+        .getByRole("table")
+        .locator("tbody tr")
+        .filter({ hasText: "发单方 → 支付手续费" });
+      await expect(paymentFeeRow).toHaveCount(1);
+      await expect(paymentFeeRow.locator("td").nth(1)).toHaveText("支付手续费");
+      await expect(paymentFeeRow.locator("td").nth(2)).toHaveText("NZ$3.70");
       // 合计五项都在（数字上一条已对过库，这里看中文标签）。
       const totalsCard = page
         .locator("main div.rounded-card")
