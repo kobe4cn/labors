@@ -260,6 +260,9 @@ const FEE_FINANCE_OPERATOR_PHONE = "+642100029351";
 // #2937 新建 Category 费率只许财务设的专用号：现建的 finance Operator
 //（不复用 operator-1，避开 60 秒发码限频）。
 const NEW_CATEGORY_FINANCE_OPERATOR_PHONE = "+642100029371";
+// #3007 运营资金流水交叉核对的专用 finance Operator（不复用 operator-1，
+// 避开 60 秒发码限频）。
+const LEDGER_FINANCE_OPERATOR_PHONE = "+642100030071";
 // #1610：从没发过码的临时号（不在 seed / 夹具里，也没有用例给它发码）。
 // 登录页验证码步骤的用例拿它提交错误验证码，action 回 no_challenge：不写
 // 库、不计尝试次数，用几次都不影响别的账号。
@@ -600,6 +603,10 @@ test.describe.serial("主链路", () => {
   // Operator 整场共用一个 context（#337）：运营后台的两步共用 operator-2
   // 的登录，发码 60 秒限频下每个账号只登录一次。
   let operatorPage: Page | undefined;
+  // #3007 运营 Job 资金流水页要 finance 权限，交叉核对详情页合计的专用
+  // finance Operator（不复用 operator-1，避开 60 秒发码限频）：整场只
+  // 登录一次，改价两步（降价、加价 webhook）复用同一个 page。
+  let ledgerFinancePage: Page | undefined;
   /** 夹具发布的 Job id：serial 的用例之间共享。 */
   let jobId = "";
   /** 同一张 Job 的标题：通知文案插标题（#1052），取不到才回落编号。 */
@@ -647,6 +654,9 @@ test.describe.serial("主链路", () => {
     operatorPage = await (
       await browser.newContext({ baseURL: process.env.E2E_BASE_URL })
     ).newPage();
+    ledgerFinancePage = await (
+      await browser.newContext({ baseURL: process.env.E2E_BASE_URL })
+    ).newPage();
   });
 
   test.afterAll(async () => {
@@ -654,7 +664,50 @@ test.describe.serial("主链路", () => {
     await workerPage?.context().close();
     await worker2Page?.context().close();
     await operatorPage?.context().close();
+    await ledgerFinancePage?.context().close();
   });
+
+  // #3007：进运营 Job 资金流水页要 finance 权限；专用号整场只登录一次，
+  // 第一次用到时现建账号并登录，后续步骤复用同一个 page（serial 下
+  // 改价两步按顺序执行，不会并发撞发码限频）。
+  async function ledgerFinance(): Promise<Page> {
+    const page = ledgerFinancePage!;
+    await page.goto("/operator/jobs");
+    if (!page.url().includes("/login")) {
+      return page;
+    }
+    await repo.createUser({
+      phone: LEDGER_FINANCE_OPERATOR_PHONE,
+      role: "operator",
+      operatorPermission: "finance",
+    });
+    await login(page, LEDGER_FINANCE_OPERATOR_PHONE, "/operator/jobs");
+    return page;
+  }
+
+  // 运营资金流水页的合计卡（写法同 operator-job-ledger.spec.ts；中文的
+  // 卡标题是「合计」，标题正则两种语言都盖住）。
+  function ledgerTotalsCard(page: Page): Locator {
+    return page.locator("main div.rounded-card").filter({
+      has: page.getByRole("heading", { name: /Totals|合计/ }),
+    });
+  }
+
+  // 合计卡某一行（dt 标签 + dd 金额）的金额分数：行没有 role，从标签
+  // 文案向上找一行再读金额，不在整页 HTML 里搜字。
+  async function ledgerTotalsRowCents(
+    card: Locator,
+    label: string,
+  ): Promise<number> {
+    const row = card.getByText(label, { exact: true }).locator("..");
+    await expect(row).toHaveCount(1);
+    const text = await row.innerText();
+    const match = text.match(/NZ\$(\d+\.\d{2})/);
+    if (match === null) {
+      throw new Error(`合计卡「${label}」行里取不到金额：${text}`);
+    }
+    return Math.round(Number(match[1]) * 100);
+  }
 
   // #572：公共首页换成简单欢迎页（模板 Welcome 已删），文案走字典。未登录时
   // 语言走 lang cookie；语言切换只剩 en / zh-CN 两项（#584 已去掉繁体中文）。
@@ -3874,12 +3927,47 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByText("Service Fee", { exact: true }).first().locator(".."),
     ).toContainText("NZ$5.50");
-    // 支付手续费不变（#2994）：价格区一律按首次付款的 Payment Fee
-    //（NZ$3.70）算，降价的差额退款不是 to PAYMENT_FEE 的「Payment Fee」
-    // 分录。合计 110 + 5.50 + 3.70 = 119.20。
+    // 支付手续费不变（#2994、#3007）：价格区按这张单实际收取的支付手续
+    // 费合计算，降价的差额退款不是 to PAYMENT_FEE 的「Payment Fee」分录
+    //（D3 降价不退），仍是首付款那笔 NZ$3.70。合计 110 + 5.50 + 3.70 =
+    // 119.20。
+    await expect(
+      page.getByText("Payment Fee", { exact: true }).first().locator(".."),
+    ).toContainText("NZ$3.70");
     await expect(page.getByText("Total due").locator("..")).toContainText(
       "NZ$119.20",
     );
+
+    // #3007 交叉核对：运营 Job 资金流水（finance）的收款合计是这张单
+    // 所有成功付款的实付（120.00 + 6.00 + 3.70 = NZ$129.70，降价退款
+    // 不动收款），详情页合计等于收款合计 − 退款合计（净实付 129.70 −
+    // 10.50 = NZ$119.20）。必须在下面取消之前比对：已退款的单详情页
+    // 不再渲染 PriceBreakdown。
+    const finance = await ledgerFinance();
+    await finance.goto(`/operator/jobs/${job.id}/ledger`);
+    const decreaseTotals = ledgerTotalsCard(finance);
+    const collected = await ledgerTotalsRowCents(decreaseTotals, "Collected");
+    const refunded = await ledgerTotalsRowCents(decreaseTotals, "Refunded");
+    expect(collected).toBe(12_970);
+    expect(refunded).toBe(1_050);
+    expect(collected - refunded).toBe(11_920);
+
+    // 中英文都要覆盖（口径见 prep 的 sandcastle:decided 评论）：中文再
+    // 断言价格区两行与合计卡的收款 / 退款，断言完切回英文（两个账号
+    // 都切回，不把 zh-CN 漏给后面的用例）。
+    await switchLang(page, "zh-CN", `/requester/jobs/${job.id}`);
+    await expect(
+      page.getByText("支付手续费", { exact: true }).first().locator(".."),
+    ).toContainText("NZ$3.70");
+    await expect(page.getByText("合计应付").locator("..")).toContainText(
+      "NZ$119.20",
+    );
+    await switchLang(finance, "zh-CN", `/operator/jobs/${job.id}/ledger`);
+    const zhTotals = ledgerTotalsCard(finance);
+    expect(await ledgerTotalsRowCents(zhTotals, "收款合计")).toBe(12_970);
+    expect(await ledgerTotalsRowCents(zhTotals, "退款合计")).toBe(1_050);
+    await switchLang(finance, "en", `/operator/jobs/${job.id}/ledger`);
+    await switchLang(page, "en", `/requester/jobs/${job.id}`);
 
     // 取消：先出二次确认框（正文写明退款两行金额），确认后徽章变
     // Cancelled、退款金额显示出来、入口整块消失。
@@ -4187,7 +4275,8 @@ test.describe.serial("主链路", () => {
         object: {
           id: intentId,
           object: "payment_intent",
-          amount: 3150,
+          // 实收三项合计 3000 + 150 + 115（#2964 起补付的 PI 收支付手续费）。
+          amount: 3265,
           currency: "nzd",
           customer: null,
           metadata,
@@ -4199,7 +4288,8 @@ test.describe.serial("主链路", () => {
         .map((entry) => `${entry.memo}:${entry.amount}`);
 
     // 到账前：NZ$120 的单（fee NZ$6.00），pending Top-up 加价到 NZ$150
-    //（差额 NZ$30、Service Fee NZ$1.50）。
+    //（差额 NZ$30、Service Fee NZ$1.50、支付手续费 NZ$1.15：3150 × 2.7%
+    // 取整 85 加固定 30，#2964）。
     const job = await publishE2eJob("requester-1", "E2E top-up job");
     const topUp = await repo.savePendingTopUp({
       jobId: job.id,
@@ -4207,6 +4297,7 @@ test.describe.serial("主链路", () => {
       newPrice: assertCents(15000),
       amount: assertCents(3000),
       fee: assertCents(150),
+      paymentFee: assertCents(115),
     });
     const intentId = `pi_e2etopup${Date.now()}`;
     await repo.setTopUpPaymentIntent(topUp.id, intentId);
@@ -4217,7 +4308,8 @@ test.describe.serial("主链路", () => {
     ).toContainText("NZ$120.00");
 
     // succeeded（带 topUpId）：200；Job 改成 NZ$150、账本多 Secured
-    // Amount NZ$30 与 Service Fee NZ$1.50 两笔、Top-up 转 applied。
+    // Amount NZ$30、Service Fee NZ$1.50 与 Payment Fee NZ$1.15 三笔、
+    // Top-up 转 applied。
     const metadata = { jobId: job.id, topUpId: topUp.id };
     expect(
       await postIntentEvent(
@@ -4231,11 +4323,12 @@ test.describe.serial("主链路", () => {
       ...ledgerBefore,
       "Secured Amount:3000",
       "Service Fee:150",
+      "Payment Fee:115",
     ]);
     expect((await repo.getTopUp(topUp.id))?.status).toBe("applied");
     expect((await repo.getJob(job.id))?.price).toBe(15000);
 
-    // 同一事件重放两次：两次都 200，账本仍只多那两笔。
+    // 同一事件重放两次：两次都 200，账本仍只多那三笔。
     for (let i = 0; i < 2; i++) {
       expect(
         await postIntentEvent(
@@ -4250,6 +4343,7 @@ test.describe.serial("主链路", () => {
       ...ledgerBefore,
       "Secured Amount:3000",
       "Service Fee:150",
+      "Payment Fee:115",
     ]);
 
     // Requester 详情页按新价显示：NZ$150.00，Service Fee 6.00 + 1.50。
@@ -4260,12 +4354,42 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByText("Service Fee", { exact: true }).first().locator(".."),
     ).toContainText("NZ$7.50");
-    // 支付手续费（#2994）：夹具 Top-up 是 repo 直写（paymentFee 0），
-    // 到账不写 PAYMENT_FEE 分录；价格区仍取首次付款的 NZ$3.70。合计
-    // 150 + 7.50 + 3.70 = 161.20。
+    // 支付手续费（#3007）：价格区是首付款 NZ$3.70 与 Top-up 到账那笔
+    // NZ$1.15 之和 NZ$4.85。合计 150 + 7.50 + 4.85 = 162.35。
+    await expect(
+      page.getByText("Payment Fee", { exact: true }).first().locator(".."),
+    ).toContainText("NZ$4.85");
     await expect(page.getByText("Total due").locator("..")).toContainText(
-      "NZ$161.20",
+      "NZ$162.35",
     );
+
+    // #3007 交叉核对：详情页合计 = 发单方实付 = 运营资金流水（finance）
+    // 的收款合计（首笔 PI 129.70 + 补付 PI 32.65 = NZ$162.35，无退款）。
+    const finance = await ledgerFinance();
+    await finance.goto(`/operator/jobs/${job.id}/ledger`);
+    const topUpTotals = ledgerTotalsCard(finance);
+    const topUpCollected = await ledgerTotalsRowCents(
+      topUpTotals,
+      "Collected",
+    );
+    // 16 235 = 15000 + 750 + 485：与详情页三项合计逐分相等。
+    expect(topUpCollected).toBe(16_235);
+
+    // 中英文都要覆盖：中文再断言价格区两行、合计与合计卡的收款，断言完
+    // 切回英文（两个账号都切回）。
+    await switchLang(page, "zh-CN", `/requester/jobs/${job.id}`);
+    await expect(
+      page.getByText("支付手续费", { exact: true }).first().locator(".."),
+    ).toContainText("NZ$4.85");
+    await expect(page.getByText("合计应付").locator("..")).toContainText(
+      "NZ$162.35",
+    );
+    await switchLang(finance, "zh-CN", `/operator/jobs/${job.id}/ledger`);
+    expect(
+      await ledgerTotalsRowCents(ledgerTotalsCard(finance), "收款合计"),
+    ).toBe(16_235);
+    await switchLang(finance, "en", `/operator/jobs/${job.id}/ledger`);
+    await switchLang(page, "en", `/requester/jobs/${job.id}`);
 
     // 第二笔 pending Top-up 的 failed / canceled（带 topUpId）：都 200，
     // 不走 failJobPayment——Job 仍 open、价格不变，付款记录、账本、
