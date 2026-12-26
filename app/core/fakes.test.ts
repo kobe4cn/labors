@@ -332,7 +332,7 @@ describe("FakePaymentGateway（契约之外的 fake 行为）", () => {
         idempotencyKey: "refund-1",
         ledgerEntryId: "entry-1",
       }),
-    ).resolves.toEqual({ reference: first.reference });
+    ).resolves.toEqual(first);
     await expect(
       gateway.refund({
         paymentIntentId: intent.id,
