@@ -947,7 +947,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   );
   // 已收的追加 Service Fee（#3014 起只算当前 Assignment）：本 Job 账本
   // 里 memo "Variation Service Fee" 且汇入 FEE、批准时刻在上面集合里的
-  // 合计——与追加金额同一批 Variation，前一个 Assignment 放弃后批的
+  // 合计——与追加金额同一批 Variation，前一个 Assignment（放弃前）批的
   // 不算（那笔不延续到新 Assignment：A2 验收只付 job.price + A2 追加）。
   // 过滤写法同上面的退款区。
   const variationServiceFeeCents = ledger
