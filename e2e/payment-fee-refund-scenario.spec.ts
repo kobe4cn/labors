@@ -1,0 +1,343 @@
+// 费率（5e/6）走通的场景 e2e（#2968，照父票 #2880 的 Scenario，ADR 0033
+// §6）：Requester 发布 120 元的 Job 并付款（首付含支付手续费 3.70），详情
+// 页加价到 150、付款页补付 32.65（差额 30.00 + Service Fee 1.50 + 支付
+// 手续费 1.15），Grab 前在详情页取消（先显示 Refund processing），账本
+// 生成三条退款分录——工单价格 150.00、平台服务费 7.50、支付手续费 4.85
+// （370 + 115：退 Service Fee 的路径一并退支付手续费，#2967）；财务
+// Operator 从工单详情的「登记网关外退款」进登记页，待登记列表三行齐全、
+// 支付手续费那行摘要是「支付手续费」NZ$4.85；看完登记页再推进退款，桩按
+// 分录收到退款请求、支付手续费那笔合计 485。
+//
+// 收款实例：加价和付款必须在收款实例上做（主服务收款关着，加价会被拦下
+// 走不到付款页），Requester 的 baseURL 用 E2E_PAYMENT_BASE_URL（写法同
+// top-up-walkthrough）；财务 Operator 在主服务上看登记页。浏览器里不确认
+// 付款：Stripe.js 要从 js.stripe.com 加载，CI 不连外网，page.route 挡掉
+//（付款页的金额行是服务端渲染的，不依赖它）；到账由测试进程调
+// confirmTopUp 模拟 webhook（#1491 的 sandcastle:decided 决定 A）。
+//
+// 金额（初始费率：Service Fee 5%、支付手续费 2.7% + 30c，#2964）：首付
+// 12000 + 600 + 370（(12000+600)×2.7% = 340.2 → 340，加 30）；Top-up
+// 3000 + 150 + 115（(3000+150)×2.7% = 85.05 → 85，加 30），PaymentIntent
+// 三项合计 3265。取消后 refundEntriesForJob 按账本净额生成三条：15000 /
+// 750 / 485。派发把每条分录按「最新 Top-up → 首次付款」拆到两张
+// PaymentIntent，按分录 id 合计断言，不写死拆到哪张。
+//
+// 账号：+64210029680（Requester）、+64210029681（财务 Operator），不与
+// 别的文件共用（发码 60 秒限频，每个账号整场 e2e 只登录一次）。建号前
+// 查重再插：用例超时 Playwright 会重启 worker、对同一个共享库重跑，直接
+// 插会撞 users 手机号唯一约束（写法同 top-up-walkthrough）。
+//
+// 顺序：登记页只列还没派发的退款分录，advanceRefunds 一推进三条分录都
+// 派发、从登记页消失——必须先看登记页、再推进退款并断言桩（#2309 用例
+// 同款顺序）。桩记录跨用例累积：建意图金额先取基线再按增量断言；退款
+// 请求按分录 id 过滤，只断言本单的。
+import { expect, test, type Page } from "@playwright/test";
+
+import type { LedgerEntry } from "../app/core/ledger";
+import { advanceRefunds, marketplace, repo } from "./support/db";
+import { cancelE2eJob, publishE2eJob } from "./support/flow";
+import {
+  stubPaymentIntentAmounts,
+  stubRefundRequests,
+} from "./support/external-api-stub";
+import { switchLang } from "./support/lang";
+import { login } from "./support/login";
+
+const PAYMENT_BASE_URL = process.env.E2E_PAYMENT_BASE_URL;
+if (PAYMENT_BASE_URL === undefined) {
+  throw new Error(
+    "e2e 缺少 E2E_PAYMENT_BASE_URL：应由 npm run e2e（e2e/run.ts）注入收款实例地址",
+  );
+}
+
+const JOB_TITLE = "E2E payment fee refund scenario job";
+const REQUESTER_PHONE = "+64210029680";
+const FINANCE_OPERATOR_PHONE = "+64210029681";
+
+/** 金额在界面上的文案（Money 组件：NZ$ 加两位小数，zh-CN 同格式）。 */
+function nzd(cents: number): string {
+  return `NZ$${(cents / 100).toFixed(2)}`;
+}
+
+/** 这张 Job 在账本里 memo 对应的那条分录（先断言恰好一条，#2309 同款）。 */
+async function ledgerEntryOf(
+  jobId: string,
+  memo: string,
+): Promise<LedgerEntry> {
+  const entries = (await repo.listLedgerEntries()).filter(
+    (entry) => entry.jobId === jobId && entry.memo === memo,
+  );
+  expect(entries).toHaveLength(1);
+  const [entry] = entries;
+  if (entry === undefined) {
+    throw new Error(`账本里没有 memo 为 ${memo} 的分录`);
+  }
+  return entry;
+}
+
+/** 桩退款请求里分录 id 等于 ledgerEntryId 的金额合计（至少收到一笔）。 */
+async function stubRefundTotalFor(ledgerEntryId: string): Promise<number> {
+  const refunds = (await stubRefundRequests()).filter(
+    (refund) => refund.ledgerEntryId === ledgerEntryId,
+  );
+  expect(refunds.length).toBeGreaterThanOrEqual(1);
+  return refunds.reduce((total, refund) => total + refund.amount, 0);
+}
+
+/** 待登记分录表里来源标签等于 label 的那一行（先断言恰好一行，#2309 同款）。 */
+async function entryRow(page: Page, label: string) {
+  const row = page.getByRole("row").filter({ hasText: label });
+  await expect(row).toHaveCount(1);
+  return row;
+}
+
+/** 行内 <dt>label</dt> 紧跟的 <dd>（已登记 / 剩余金额，#2309 同款）。 */
+function ddAfter(scope: ReturnType<Page["locator"]>, label: string) {
+  return scope
+    .locator("dt", { hasText: new RegExp(`^${label}$`) })
+    .locator("xpath=following-sibling::dd[1]");
+}
+
+/** Favorite / Priority Window 压到 0 并返回快照：confirmTopUp 到账会以
+ * 生效时刻重开 Priority Window，快照在 finally 原样写回
+ *（top-up-walkthrough 同口径）。 */
+async function compressOpenPhase(): Promise<
+  Awaited<ReturnType<typeof repo.getOpenPhaseConfig>>
+> {
+  const snapshot = await repo.getOpenPhaseConfig();
+  await repo.saveOpenPhaseConfig({
+    ...snapshot,
+    favoriteMinutes: 0,
+    priorityMinutes: 0,
+  });
+  return snapshot;
+}
+
+/** finally 里的还原（含失败时）：失败只记日志，不顶掉 try 里原本的失败。 */
+async function restoreOpenPhase(
+  snapshot: Awaited<ReturnType<typeof repo.getOpenPhaseConfig>>,
+): Promise<void> {
+  try {
+    await repo.saveOpenPhaseConfig(snapshot);
+  } catch (error) {
+    console.error(`还原 open_phase_config 失败：${String(error)}`);
+  }
+}
+
+test("场景：加价补付含支付手续费，Grab 前取消，退款含支付手续费，财务在登记页看到「支付手续费」行（#2880、#2968）", async ({
+  browser,
+}) => {
+  // 建号查重再插（理由见文件头）。
+  if ((await repo.getUserByPhone(REQUESTER_PHONE)) === undefined) {
+    await repo.createUser({
+      phone: REQUESTER_PHONE,
+      role: "requester",
+      displayName: "E2E Payment Fee Refund Requester",
+    });
+  }
+  const requester = (await repo.getUserByPhone(REQUESTER_PHONE))!;
+  if ((await repo.getUserByPhone(FINANCE_OPERATOR_PHONE)) === undefined) {
+    await repo.createUser({
+      phone: FINANCE_OPERATOR_PHONE,
+      role: "operator",
+      operatorPermission: "finance",
+    });
+  }
+
+  const openPhaseSnapshot = await compressOpenPhase();
+  let jobId: string | undefined;
+  // Requester 的 context 指到收款实例（加价、付款都在它上面）；财务
+  // Operator 用主服务（默认 baseURL）看登记页。
+  const requesterContext = await browser.newContext({
+    baseURL: PAYMENT_BASE_URL,
+  });
+  const operatorContext = await browser.newContext();
+  try {
+    const job = await publishE2eJob(requester.id, JOB_TITLE);
+    jobId = job.id;
+
+    // 首付已含支付手续费（#2964）：付款记录三项 12000 / 600 / 370，后面
+    // 的 485 由这 370 和 Top-up 的 115 合成。
+    const payment = await repo.getJobPayment(job.id);
+    expect(payment?.price).toBe(12_000);
+    expect(payment?.fee).toBe(600);
+    expect(payment?.paymentFee).toBe(370);
+
+    // 建意图金额断言的基线：桩的记录跨用例累积，加价后按增量断言（发布
+    // 走测试进程的 Fake 网关，不经过桩）。
+    const intentsBefore = (await stubPaymentIntentAmounts()).length;
+
+    // ---- Requester：登录直接落详情页，加价到 150，提交后跳付款页 ----
+    const requesterPage = await requesterContext.newPage();
+    // Payment Element 要从 js.stripe.com 加载，CI 不连外网：挡掉。
+    await requesterPage.route("https://js.stripe.com/**", (route) =>
+      route.abort(),
+    );
+    await login(requesterPage, REQUESTER_PHONE, `/requester/jobs/${job.id}`);
+    await expect(
+      requesterPage.getByRole("heading", { name: "Change price or cancel" }),
+    ).toBeVisible();
+    await requesterPage.getByLabel("New job price").fill("150.00");
+    await requesterPage
+      .getByRole("button", { name: "Update price" })
+      .click();
+    // 加价成功跳 ?topUp=<topUpId> 的付款页；topUp id 从 URL 带出来，到账
+    // 时要用（写法同 top-up-walkthrough）。
+    await expect(requesterPage).toHaveURL(
+      new RegExp(`/requester/jobs/${job.id}/pay\\?topUp=[^&]+$`),
+    );
+    const topUpId = new URL(requesterPage.url()).searchParams.get("topUp");
+    if (topUpId === null || topUpId === "") {
+      throw new Error(`付款页 URL 没带 topUp：${requesterPage.url()}`);
+    }
+
+    // ---- 付款页：差额与差额的 Service Fee 两行（标签按元素断言）----
+    await expect(
+      requesterPage.getByRole("heading", { name: "Pay the top-up" }),
+    ).toBeVisible();
+    await expect(
+      requesterPage
+        .getByText("Top-up amount", { exact: true })
+        .locator(".."),
+    ).toContainText(nzd(3_000));
+    await expect(
+      requesterPage
+        .getByText("Service Fee for the top-up", { exact: true })
+        .locator(".."),
+    ).toContainText(nzd(150));
+    // 付款页复用这笔 PI 时按三项合计核对金额（#2964）：对得上才下发
+    // client secret、给「Pay now」。
+    await expect(
+      requesterPage.getByRole("button", { name: "Pay now" }),
+    ).toBeVisible();
+
+    // ---- Top-up 记下三项（#2964）；桩上本单只建了这一条意图，金额是
+    // 三项合计 3265（PaymentIntent 金额 NZ$32.65）----
+    const topUp = await repo.getTopUp(topUpId);
+    if (topUp === undefined || topUp.paymentIntentId === undefined) {
+      throw new Error(
+        `top-up ${topUpId} 没有存下的 PaymentIntent，加价 action 应已建意图`,
+      );
+    }
+    expect({
+      amount: topUp.amount,
+      fee: topUp.fee,
+      paymentFee: topUp.paymentFee,
+    }).toEqual({ amount: 3_000, fee: 150, paymentFee: 115 });
+    expect(topUp.amount + topUp.fee + topUp.paymentFee).toBe(3_265);
+    expect((await stubPaymentIntentAmounts()).slice(intentsBefore)).toEqual([
+      3_265,
+    ]);
+
+    // ---- 到账（模拟 webhook）：测试进程调 confirmTopUp，与 webhook 同一
+    // 命令。账本在首付三笔（12000 / 600 / 370）之外多三笔：3000 / 150 /
+    // 115（金额不同，不会误配）----
+    await marketplace().confirmTopUp(topUp.id, topUp.paymentIntentId);
+    const paidEntries = (await repo.listLedgerEntries())
+      .filter(
+        (entry) =>
+          entry.jobId === job.id &&
+          entry.from === `REQUESTER:${requester.id}`,
+      )
+      .map((entry) => `${entry.to}|${entry.memo}|${entry.amount}`);
+    expect(paidEntries).toEqual(
+      expect.arrayContaining([
+        `SECURED:${job.id}|Secured Amount|3000`,
+        `FEE|Service Fee|150`,
+        `PAYMENT_FEE|Payment Fee|115`,
+      ]),
+    );
+
+    // ---- 回详情页：价格处已是新价（补付生效），Grab 前取消：按钮 →
+    // 确认框 → 确认，先显示 Refund processing（调度没推进，分录停在待
+    // 派发；写法同 refund-flow 的取消用例）----
+    await requesterPage.goto(`/requester/jobs/${job.id}`);
+    const jobPrice = requesterPage
+      .getByText("Job price", { exact: true })
+      .filter({ visible: true })
+      .locator("..");
+    await expect(jobPrice).toHaveCount(1);
+    await expect(jobPrice).toContainText(nzd(15_000));
+    const cancelButton = requesterPage.getByRole("button", {
+      name: "Cancel job",
+    });
+    await expect(cancelButton).toHaveCount(1);
+    await cancelButton.click();
+    const dialog = requesterPage.getByRole("dialog");
+    await expect(
+      dialog.getByRole("heading", { name: "Cancel this job" }),
+    ).toBeVisible();
+    await dialog.getByRole("button", { name: "Cancel job" }).click();
+    const processingHeading = requesterPage.getByRole("heading", {
+      name: "Refund processing",
+      exact: true,
+    });
+    await expect(processingHeading).toHaveCount(1);
+
+    // ---- 账本三条退款分录：价格 15000、Service Fee 750、支付手续费
+    // 485（370 + 115，#2967）----
+    const securedRefund = await ledgerEntryOf(job.id, "Refund Secured Amount");
+    const feeRefund = await ledgerEntryOf(job.id, "Refund Service Fee");
+    const paymentFeeRefund = await ledgerEntryOf(job.id, "Refund Payment Fee");
+    expect(securedRefund.amount).toBe(15_000);
+    expect(feeRefund.amount).toBe(750);
+    expect(paymentFeeRefund.amount).toBe(485);
+
+    // ---- 财务 Operator：主服务登录进详情，切中文，从「登记网关外退款」
+    //（只在财务权限显示的入口）进登记页 ----
+    const operatorPage = await operatorContext.newPage();
+    await login(
+      operatorPage,
+      FINANCE_OPERATOR_PHONE,
+      `/operator/jobs/${job.id}`,
+    );
+    await switchLang(operatorPage, "zh-CN", `/operator/jobs/${job.id}`);
+    await expect(operatorPage.getByRole("heading", { level: 1 })).toHaveText(
+      job.title,
+    );
+    const entryLink = operatorPage.getByRole("link", {
+      name: "登记网关外退款",
+    });
+    await expect(entryLink).toHaveCount(1);
+    await entryLink.click();
+    await expect(operatorPage).toHaveURL(
+      new RegExp(`/operator/jobs/${job.id}/refunds$`),
+    );
+
+    // ---- 待登记列表三行齐全（补付生效后才取消，分录走拆分口径，显示
+    // 已登记 / 剩余）；「支付手续费」那行剩余 NZ$4.85 ----
+    const priceRow = await entryRow(operatorPage, "工单价格");
+    const feeRow = await entryRow(operatorPage, "平台服务费");
+    const paymentFeeRow = await entryRow(operatorPage, "支付手续费");
+    await expect(ddAfter(priceRow, "已登记")).toHaveText(nzd(0));
+    await expect(ddAfter(priceRow, "剩余")).toHaveText(nzd(15_000));
+    await expect(ddAfter(feeRow, "已登记")).toHaveText(nzd(0));
+    await expect(ddAfter(feeRow, "剩余")).toHaveText(nzd(750));
+    await expect(ddAfter(paymentFeeRow, "已登记")).toHaveText(nzd(0));
+    await expect(ddAfter(paymentFeeRow, "剩余")).toHaveText(nzd(485));
+
+    // ---- 看完登记页才推进退款（登记页只列还没派发的分录）：桩按分录
+    // 收到退款请求，支付手续费那笔合计 485（NZ$4.85；拆到哪张
+    // PaymentIntent 不写死）----
+    await advanceRefunds();
+    expect(await stubRefundTotalFor(securedRefund.id)).toBe(15_000);
+    expect(await stubRefundTotalFor(feeRefund.id)).toBe(750);
+    expect(await stubRefundTotalFor(paymentFeeRefund.id)).toBe(485);
+  } finally {
+    await operatorContext.close();
+    await requesterContext.close();
+    await restoreOpenPhase(openPhaseSnapshot);
+    // 仍 open 的单取消，不留在所有 Worker 的可抢列表里（写法同
+    // top-up-walkthrough）。
+    if (jobId !== undefined) {
+      try {
+        const current = await repo.getJob(jobId);
+        if (current?.status === "open") {
+          await cancelE2eJob(requester.id, jobId);
+        }
+      } catch (error) {
+        console.error(`还原 Job 失败：${String(error)}`);
+      }
+    }
+  }
+});
