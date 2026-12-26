@@ -235,6 +235,9 @@ test("场景：跟随全局的预置 Category 发布 NZ$120，合计卡 Service 
   ]);
   const jobId = new URL(requesterPage.url()).pathname.split("/")[3]!;
   publishedJobIds.push(jobId);
+  // 付款页（#2993）：同样四行，合计 NZ$129.70 = 下面断言的 PaymentIntent
+  // 金额 12970。
+  await expectTotalCard(requesterPage, GLOBAL_FEE_TEXT, GLOBAL_PAYMENT_FEE_TEXT, GLOBAL_TOTAL_TEXT);
 
   // 库断言：付款记录 fee = 600 分 = 合计卡的 NZ$6.00，paymentFee =
   // 12600 × 270‰ + 30 = 370 = 合计卡的 NZ$3.70（#2959，合计卡自 #2993
@@ -302,6 +305,8 @@ test("场景：单独设置 6% + $0.50 的 Category 发布 NZ$120，合计卡 Se
   ]);
   const jobId = new URL(requesterPage.url()).pathname.split("/")[3]!;
   publishedJobIds.push(jobId);
+  // 付款页（#2993）：四行与合计卡同额（支付手续费取付款记录快照）。
+  await expectTotalCard(requesterPage, CUSTOM_FEE_TEXT, CUSTOM_PAYMENT_FEE_TEXT, CUSTOM_TOTAL_TEXT);
 
   const job = await repo.getJob(jobId);
   expect(job?.status).toBe("pendingPayment");
