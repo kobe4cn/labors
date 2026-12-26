@@ -11994,6 +11994,24 @@ describe("手动 Grab 的身份核验门槛（#2519，ADR 0021）", () => {
     },
   );
 
+  // #3029（R5-08）Watch out：查不到有效记录的分支最多只多查一次
+  // latestVerifiedFor、不查 latestFor；以后再加查询这条会变红。
+  it("签证已过期：grabBlockerFor 只多查一次 latestVerifiedFor、不查 latestFor（#3029）", async () => {
+    const { identity, worker, job } = await seedIdentityGate();
+    await seedIdentityRecord(identity, "worker-1", "verified", IDENTITY_VALID_UNTIL, {
+      type: "open_work_visa",
+      visaExpiresOn: IDENTITY_EXPIRED_ON,
+    });
+    const latestFor = vi.spyOn(identity, "latestFor");
+    const latestVerifiedFor = vi.spyOn(identity, "latestVerifiedFor");
+
+    await expect(worker.grabBlockerFor(job.id)).resolves.toEqual({
+      code: "workRightsExpired",
+    });
+    expect(latestFor).toHaveBeenCalledTimes(0);
+    expect(latestVerifiedFor).toHaveBeenCalledTimes(1);
+  });
+
   // #3029（R5-08）：证件仍有效但签证（工作权利）已过期的已核验 Worker
   // 单独成受限原因 workRightsExpired，不再误报 identityUnverified。
   it("签证已过期（证件仍有效）：grabBlockerFor 与 grab 都报 workRightsExpired，Job 仍 open、没有 Assignment、不发 jobGrabbed（#3029）", async () => {

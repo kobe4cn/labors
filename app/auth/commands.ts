@@ -1242,9 +1242,10 @@ export function commandsFor(
   // Job 的 Time Window）；查不到记录时先区分「工作权利（签证）已过期」
   // 与「从未提交 / 待审核 / 已驳回 / 证件已过期」（#3029 R5-08：过期
   // 不再误报 identityUnverified），前者返回 expired、后者 unverified。
-  // 区分用 Worker 核验页同一份 workRightsStatusFrom（latestFor +
-  // latestVerifiedFor，同 worker.identity.tsx 的查询口径），只在这个
-  // 没记录的分支多查这两条单行，有记录的主路径不加查询。「今天」按
+  // 区分用 Worker 核验页同一份 workRightsStatusFrom，但 latest 传
+  // undefined、只多查一次 latestVerifiedFor（跳过 pending / rejected
+  // 分支，只按最新一条已通过记录判 expired 或 none，none 不误报过期），
+  // 只在这个没记录的分支多查这一条单行，有记录的主路径不加查询。「今天」按
   // 新西兰日期，有效期当天仍算通过；Marketplace 不暴露 clock，只能用
   // 当前时刻。
   async function workRightsForGrab(): Promise<
@@ -1263,7 +1264,7 @@ export function commandsFor(
       return { kind: "verified", visaExpiresOn: record.visaExpiresOn };
     }
     const status = workRightsStatusFrom(
-      await identity.latestFor(user.id),
+      undefined,
       await identity.latestVerifiedFor(user.id),
       today,
     );
