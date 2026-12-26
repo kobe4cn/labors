@@ -91,7 +91,8 @@ function failedRefundRows(
       id,
       typeKey: "refund",
       rawMemo: null,
-      amountCents: refund.refundedCents + refund.failedCents,
+      amountCents:
+        refund.refundedCents + refund.failedCents + refund.processingCents,
       fromKind: "secured",
       toKind: "requester",
       refund,
@@ -167,6 +168,40 @@ describe("/operator/jobs/:jobId/ledger 渲染：退款失败（#2999）", () => 
     expect(cell).toContain("NZ$70.00 refunded · NZ$50.00 refund failed");
     expect(cell).not.toContain("Awaiting dispatch");
   });
+
+  // 拆分路径一成一败、剩余还没派发（#3003 连带）：三段金额都要出现，
+  // 待派发余额不能丢。
+  const mixedWithProcessing: JobLedgerRefundStatus = {
+    state: "failed",
+    refundedCents: 4000,
+    processingCents: 5000,
+    notAutoRefundedCents: 0,
+    failedCents: 3000,
+  };
+
+  it("zh-CN 一成一败一待派发：已退 · 退款失败 · 待派发 三段齐全", () => {
+    const html = renderPage("zh-CN", {
+      rows: failedRefundRows(mixedWithProcessing, "fr-5"),
+      totals: ZERO_TOTALS,
+    });
+
+    const cell = statusCellOf(html, "2027-01-02 10:00");
+    expect(cell).toContain(
+      "已退 NZ$40.00 · 退款失败 NZ$30.00 · 待派发 NZ$50.00",
+    );
+  });
+
+  it("en 一成一败一待派发：refunded · refund failed · awaiting dispatch 三段齐全", () => {
+    const html = renderPage("en", {
+      rows: failedRefundRows(mixedWithProcessing, "fr-6"),
+      totals: ZERO_TOTALS,
+    });
+
+    const cell = statusCellOf(html, "2027-01-02 10:00");
+    expect(cell).toContain(
+      "NZ$40.00 refunded · NZ$30.00 refund failed · NZ$50.00 awaiting dispatch",
+    );
+  });
 });
 
 describe("/operator/jobs/:jobId/ledger 渲染：「其他」类型带 memo", () => {
@@ -235,7 +270,9 @@ describe("/operator/jobs/:jobId/ledger 渲染：支付手续费（#2995）", () 
     },
   ];
   const totals: JobLedgerTotals = {
-    collectedCents: 14440,
+    // 收款合计 = 发单方实付三项之和（#3003）：价格 12000 + Variation 2000
+    // + 服务费 600 + 手续费 440 = 15040。
+    collectedCents: 15040,
     refundedCents: 440,
     paidToWorkerCents: 0,
     serviceFeeCents: 600,
@@ -255,9 +292,9 @@ describe("/operator/jobs/:jobId/ledger 渲染：支付手续费（#2995）", () 
     expect(html).toMatch(/<dt[^>]*>支付手续费合计<\/dt>/);
     const dl = html.match(/<dl[\s\S]*?<\/dl>/)?.[0] ?? "";
     expect(dl).toMatch(/支付手续费合计[\s\S]*?NZ\$4\.40/);
-    // 已收款合计包含支付手续费（夹具合计 14440 分 = NZ$144.40，其中
-    // 440 是两笔支付手续费）。
-    expect(dl).toMatch(/收款合计[\s\S]*?NZ\$144\.40/);
+    // 已收款合计是发单方实付三项之和（夹具合计 15040 分 = NZ$150.40，
+    // 其中含两笔支付手续费 440 与服务费 600）。
+    expect(dl).toMatch(/收款合计[\s\S]*?NZ\$150\.40/);
     // 退款合计包含 Refund Payment Fee 这一笔。
     expect(dl).toMatch(/退款合计[\s\S]*?NZ\$4\.40/);
   });
@@ -271,7 +308,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：支付手续费（#2995）", () 
     expect(html).toMatch(/<dt[^>]*>Payment fee<\/dt>/);
     const dl = html.match(/<dl[\s\S]*?<\/dl>/)?.[0] ?? "";
     expect(dl).toMatch(/Payment fee[\s\S]*?NZ\$4\.40/);
-    expect(dl).toMatch(/Collected[\s\S]*?NZ\$144\.40/);
+    expect(dl).toMatch(/Collected[\s\S]*?NZ\$150\.40/);
     expect(dl).toMatch(/Refunded to requester[\s\S]*?NZ\$4\.40/);
   });
 });

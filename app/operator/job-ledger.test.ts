@@ -149,10 +149,12 @@ describe("jobLedgerRows：全链路（收款 → Variation → 验收 → Payout
       new Set(),
     );
 
-    // 收款 = Secured Amount 12000 + Variation 3000。
-    expect(totals.collectedCents).toBe(15000);
+    // 收款 = 发单方实付三项之和：Secured Amount 12000 + Service Fee 2400
+    // + Variation 3000 + Variation Service Fee 600 = 18000（两笔
+    // PaymentIntent 之和）。
+    expect(totals.collectedCents).toBe(18000);
     expect(totals.paidToWorkerCents).toBe(15000);
-    // 平台服务费 = 2400 + 600。
+    // 平台服务费 = 2400 + 600（收款里已含，分项合计照旧单列）。
     expect(totals.serviceFeeCents).toBe(3000);
     expect(totals.refundedCents).toBe(0);
   });
@@ -222,7 +224,8 @@ describe("jobLedgerRows：Check-in 后取消（Refund + Call-out）", () => {
       new Set(),
     );
 
-    expect(totals.collectedCents).toBe(14400);
+    // 收款 = Secured Amount 14400 + Service Fee 2400（发单方实付）。
+    expect(totals.collectedCents).toBe(16800);
     expect(totals.refundedCents).toBe(11400);
     expect(totals.paidToWorkerCents).toBe(3000);
     expect(totals.serviceFeeCents).toBe(2400);
@@ -261,7 +264,8 @@ describe("jobLedgerRows：Check-in 后取消（Refund + Call-out）", () => {
 describe("jobLedgerRows：支付手续费（PAYMENT_FEE，#2995）", () => {
   // 120 元 Job 在初始费率（Service Fee 5%、支付手续费 2.7% + $0.30，
   // 基数是价格 + Service Fee）下的账本：收款 12000、Service Fee 600、
-  // Payment Fee 370；加价补付 2000 另收 Variation Payment Fee 70。
+  // Payment Fee 370；加价 2000 另收 Variation Service Fee 100、
+  // Variation Payment Fee 87（(2000 + 100) × 2.7% + 30，四舍五入）。
   function paidEntries(): LedgerEntry[] {
     return [
       entry({ id: "p-secure", amount: 12000 }),
@@ -279,11 +283,18 @@ describe("jobLedgerRows：支付手续费（PAYMENT_FEE，#2995）", () => {
         amount: 2000,
       }),
       entry({
+        id: "p-topup-fee",
+        at: new Date("2027-01-02T00:00:00Z"),
+        memo: "Variation Service Fee",
+        to: "FEE",
+        amount: 100,
+      }),
+      entry({
         id: "p-topup-payfee",
         at: new Date("2027-01-02T00:00:00Z"),
         memo: "Variation Payment Fee",
         to: "PAYMENT_FEE",
-        amount: 70,
+        amount: 87,
       }),
     ];
   }
@@ -309,7 +320,7 @@ describe("jobLedgerRows：支付手续费（PAYMENT_FEE，#2995）", () => {
     }
   });
 
-  it("合计：支付手续费单独合计，收款合计包含支付手续费", () => {
+  it("合计：支付手续费单独合计，收款合计 = 价格 + 服务费 + 手续费 三项之和", () => {
     const { totals } = jobLedgerRows(
       JOB,
       paidEntries(),
@@ -318,13 +329,73 @@ describe("jobLedgerRows：支付手续费（PAYMENT_FEE，#2995）", () => {
       new Set(),
     );
 
-    // 支付手续费 = Payment Fee 370 + Variation Payment Fee 70。
-    expect(totals.paymentFeeCents).toBe(440);
-    // 收款 = Secured Amount 12000 + Variation 2000 + 两笔支付手续费 440。
-    expect(totals.collectedCents).toBe(14440);
-    expect(totals.serviceFeeCents).toBe(600);
+    // 支付手续费 = Payment Fee 370 + Variation Payment Fee 87。
+    expect(totals.paymentFeeCents).toBe(457);
+    // 收款 = 发单方实付：12000 + 2000（价格）+ 600 + 100（服务费）
+    // + 370 + 87（手续费）= 15157。
+    expect(totals.collectedCents).toBe(15157);
+    expect(totals.serviceFeeCents).toBe(700);
     expect(totals.refundedCents).toBe(0);
     expect(totals.paidToWorkerCents).toBe(0);
+  });
+
+  it("价格 Top-up 单（memo 同首次付款）：收款合计等于两笔 PaymentIntent 之和", () => {
+    const entries: LedgerEntry[] = [
+      entry({ id: "t-secure", amount: 12000 }),
+      entry({ id: "t-fee", memo: "Service Fee", to: "FEE", amount: 600 }),
+      entry({
+        id: "t-payfee",
+        memo: "Payment Fee",
+        to: "PAYMENT_FEE",
+        amount: 370,
+      }),
+      entry({
+        id: "t-topup-secure",
+        at: new Date("2027-01-02T00:00:00Z"),
+        memo: "Secured Amount",
+        amount: 2000,
+      }),
+      entry({
+        id: "t-topup-fee",
+        at: new Date("2027-01-02T00:00:00Z"),
+        memo: "Service Fee",
+        to: "FEE",
+        amount: 100,
+      }),
+      entry({
+        id: "t-topup-payfee",
+        at: new Date("2027-01-02T00:00:00Z"),
+        memo: "Payment Fee",
+        to: "PAYMENT_FEE",
+        amount: 87,
+      }),
+    ];
+
+    const { totals } = jobLedgerRows(JOB, entries, NO_OUTCOMES, [], new Set());
+
+    // 首笔 PaymentIntent 12970（12000 + 600 + 370）、补付 2187
+    // （2000 + 100 + 87），收款合计 15157 与之和相等。
+    expect(totals.collectedCents).toBe(12970 + 2187);
+    expect(totals.serviceFeeCents).toBe(700);
+    expect(totals.paymentFeeCents).toBe(457);
+  });
+
+  it("非发单方出的进账（EXTERNAL → SECURED）不算收款合计", () => {
+    const entries: LedgerEntry[] = [
+      entry({ id: "x-secure", amount: 12000 }),
+      entry({
+        id: "x-external",
+        from: "EXTERNAL",
+        to: `SECURED:${JOB}`,
+        amount: 5000,
+        memo: "Adjustment",
+      }),
+    ];
+
+    const { totals } = jobLedgerRows(JOB, entries, NO_OUTCOMES, [], new Set());
+
+    // 收款口径限定 REQUESTER 出（发单方实付）：外部补进托管的钱不算。
+    expect(totals.collectedCents).toBe(12000);
   });
 
   it("Grab 前取消：Refund Payment Fee 是 paymentFee 类型的退款行（不是 refund/other），带网关状态、进退款合计", () => {
@@ -335,7 +406,7 @@ describe("jobLedgerRows：支付手续费（PAYMENT_FEE，#2995）", () => {
         at: new Date("2027-01-03T00:00:00Z"),
         from: "PAYMENT_FEE",
         to: "REQUESTER:r-1",
-        amount: 440,
+        amount: 457,
         memo: "Refund Payment Fee",
       }),
     ];
@@ -358,14 +429,14 @@ describe("jobLedgerRows：支付手续费（PAYMENT_FEE，#2995）", () => {
     expect(refundRow.refund).toEqual({
       state: "awaitingDispatch",
       refundedCents: 0,
-      processingCents: 440,
+      processingCents: 457,
       notAutoRefundedCents: 0,
       failedCents: 0,
     });
-    // 退款合计包含这一笔；支付手续费合计仍按进账算（440），收款合计不变。
-    expect(totals.refundedCents).toBe(440);
-    expect(totals.paymentFeeCents).toBe(440);
-    expect(totals.collectedCents).toBe(14440);
+    // 退款合计包含这一笔；支付手续费合计仍按进账算（457），收款合计不变。
+    expect(totals.refundedCents).toBe(457);
+    expect(totals.paymentFeeCents).toBe(457);
+    expect(totals.collectedCents).toBe(15157);
   });
 });
 
