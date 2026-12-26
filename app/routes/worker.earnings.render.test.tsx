@@ -450,7 +450,7 @@ describe("/worker/earnings 渲染（en）", () => {
     );
     expect(note).not.toBeNull();
     expect(stripTags(note![1]!)).toBe(
-      "The amount on each row is what you will receive for that assignment; the items under it add up to it. Recovery deductions are taken in the payout batch and are not listed per assignment.",
+      "The amount on each row is what you will receive for that assignment; the items under it add up to it. Recovery deductions (taken in the payout batch) and Additional Bonuses are not listed per assignment and are counted only in the totals above.",
     );
   });
 
@@ -557,7 +557,7 @@ describe("/worker/earnings 渲染（zh-CN）", () => {
     );
     expect(note).not.toBeNull();
     expect(stripTags(note![1]!)).toBe(
-      "每行金额是这一单进账的金额，下方分项相加等于行金额；Recovery 扣回在打款批次里扣，不在按单列表里。",
+      "每行金额是这一单进账的金额，下方分项相加等于行金额；Recovery 扣回（在打款批次里扣）和 Additional Bonus 不在按单列表里，只计入上方汇总。",
     );
   });
 

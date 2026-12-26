@@ -653,7 +653,7 @@ export default {
   // 行金额是这一单进账的金额（#2811）：分项之和等于行金额；Recovery 扣回
   // 在打款批次里扣，不在按单列表里。
   "worker.earnings.list.note":
-    "The amount on each row is what you will receive for that assignment; the items under it add up to it. Recovery deductions are taken in the payout batch and are not listed per assignment.",
+    "The amount on each row is what you will receive for that assignment; the items under it add up to it. Recovery deductions (taken in the payout batch) and Additional Bonuses are not listed per assignment and are counted only in the totals above.",
   "worker.earnings.fundStatus.locked": "Locked",
   "worker.earnings.fundStatus.payable": "Ready for payout",
   "worker.earnings.fundStatus.inTransfer": "In transfer",

@@ -75,7 +75,7 @@ import {
   warrantyClaims,
 } from "./support/db";
 import { cardOf, cell, rowsOf } from "./support/detail-rows";
-import { zoomUntil } from "./support/job-map";
+import { takeShot, zoomUntil } from "./support/job-map";
 import {
   stubRefundRequests,
   stubRequests,
@@ -20120,7 +20120,7 @@ test.describe.serial("主链路", () => {
     // 扣回在打款批次里扣。
     await expect(
       fundsSection.getByText(
-        "The amount on each row is what you will receive for that assignment; the items under it add up to it. Recovery deductions are taken in the payout batch and are not listed per assignment.",
+        "The amount on each row is what you will receive for that assignment; the items under it add up to it. Recovery deductions (taken in the payout batch) and Additional Bonuses are not listed per assignment and are counted only in the totals above.",
         { exact: true },
       ),
     ).toBeVisible();
@@ -20154,7 +20154,7 @@ test.describe.serial("主链路", () => {
     });
     await expect(
       zhFundsSection.getByText(
-        "每行金额是这一单进账的金额，下方分项相加等于行金额；Recovery 扣回在打款批次里扣，不在按单列表里。",
+        "每行金额是这一单进账的金额，下方分项相加等于行金额；Recovery 扣回（在打款批次里扣）和 Additional Bonus 不在按单列表里，只计入上方汇总。",
         { exact: true },
       ),
     ).toBeVisible();
@@ -27792,7 +27792,7 @@ test.describe.serial("主链路", () => {
   // Worker 的应付不进前面任何 Payout / 名单用例。
   test("Worker 收入页按单分项：Variation 与 Call-out Fee 各成一行，待打款各行之和等于 Ready for payout（#2811）", async ({
     browser,
-  }) => {
+  }, testInfo) => {
     const worker = await repo.createUser({
       phone: "+64210028110",
       role: "worker",
@@ -27908,10 +27908,42 @@ test.describe.serial("主链路", () => {
         formatNzd(price + 2000 + callOutFee, "en"),
       );
 
-      await fullPageScreenshot(page, "test-results/earnings-2811-iphone15-en.png");
-      await page.setViewportSize({ width: 412, height: 915 });
-      await expect(variationAmount).toContainText("Variation NZ$20.00");
-      await fullPageScreenshot(page, "test-results/earnings-2811-pixel8-en.png");
+
+      // 两机型截图：每台机型新开带 deviceScaleFactor 的 context（沿用登录
+      // 态），断言出图 = 视口 × DPR，页面没有横向溢出（金额不被截）。
+      const storageState = await context.storageState();
+      for (const device of [
+        { key: "iphone15", viewport: { width: 393, height: 852 }, dpr: 3 },
+        { key: "pixel8", viewport: { width: 412, height: 915 }, dpr: 2.625 },
+      ] as const) {
+        const shotContext = await browser.newContext({
+          baseURL: process.env.E2E_BASE_URL,
+          viewport: device.viewport,
+          deviceScaleFactor: device.dpr,
+          storageState,
+        });
+        try {
+          const shotPage = await shotContext.newPage();
+          await shotPage.goto("/worker/earnings");
+          const shotRow = shotPage
+            .getByRole("row")
+            .filter({ hasText: "E2E earnings variation job" });
+          await expect(shotRow).toContainText("Variation NZ$20.00");
+          expect(
+            await shotPage.evaluate(() => document.documentElement.scrollWidth),
+          ).toBeLessThanOrEqual(device.viewport.width);
+          await takeShot(
+            testInfo,
+            `earnings-2811-${device.key}-en.png`,
+            shotPage,
+            shotRow,
+            [],
+            { viewport: device.viewport, dpr: device.dpr },
+          );
+        } finally {
+          await shotContext.close();
+        }
+      }
     } finally {
       await context.close();
     }

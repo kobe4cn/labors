@@ -581,7 +581,7 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // 行金额是这一单进账的金额（#2811）：分项之和等于行金额；Recovery 扣回
   // 在打款批次里扣，不在按单列表里。
   "worker.earnings.list.note":
-    "每行金额是这一单进账的金额，下方分项相加等于行金额；Recovery 扣回在打款批次里扣，不在按单列表里。",
+    "每行金额是这一单进账的金额，下方分项相加等于行金额；Recovery 扣回（在打款批次里扣）和 Additional Bonus 不在按单列表里，只计入上方汇总。",
   "worker.earnings.fundStatus.locked": "已锁定",
   "worker.earnings.fundStatus.payable": "待打款",
   "worker.earnings.fundStatus.inTransfer": "转账中",
