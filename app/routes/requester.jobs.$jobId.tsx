@@ -118,7 +118,7 @@ import { postGrabCancelSplit } from "../core/call-out-settlement";
 import { netForJob } from "../core/job-refund";
 import { noShowAutoCancelAt } from "../core/no-show-auto-cancel";
 import { canPayTopUp } from "../core/payment-limit";
-import { paymentTotal } from "../core/payment-fee";
+import { paymentFeeFor, paymentTotal } from "../core/payment-fee";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { workerAvatarSrc as loadWorkerAvatarSrc } from "../photos/avatar-src";
@@ -908,6 +908,21 @@ export async function loader({ request, params }: Route.LoaderArgs) {
           job.category.serviceFeeRate,
         )
       : null;
+  // 待批准补付的支付手续费（#2994，ADR 0033 §6）：算法照 approveVariation
+  //（acceptance 的批准路径）——基数是追加金额 + 追加 Service Fee，比例与
+  // 固定额都收。快照没有 paymentFeeRate 时 null（旧单批准也必然收 0，
+  // 照父票 sandcastle:decided：这一行不显示、合计两项）；费率为 0/0 时
+  // 算出 0，卡片同样不显示这一行（与价格区「为 0 不显示」一致）。
+  const pendingVariationPaymentFeeCents =
+    pendingVariationFeeCents !== null &&
+    assignment !== undefined &&
+    job.category?.paymentFeeRate !== undefined
+      ? paymentFeeFor(
+          assignment.variations[assignment.variations.length - 1].amount +
+            pendingVariationFeeCents,
+          job.category.paymentFeeRate,
+        )
+      : null;
   const approvedVariationCents = (assignment?.variations ?? [])
     .filter((entry) => entry.status === "approved")
     .reduce((sum, entry) => sum + entry.amount, 0);
@@ -1193,11 +1208,15 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     timeWindowText: formatTimeWindow(row.timeWindow, lang),
     jobPriceCents: row.jobPriceCents,
     serviceFeeCents: row.serviceFeeCents,
+    // 支付手续费（#2994）：价格区单列一行（row 上已按付款记录 / 账本
+    // 首条取好），为 0 时 PriceBreakdown 自己不渲染。
+    paymentFeeCents: row.paymentFeeCents,
     publishServiceFeeCents: row.serviceFeeCents - variationServiceFeeCents,
     variation,
     variationIndex,
     variationActionable,
     pendingVariationFeeCents,
+    pendingVariationPaymentFeeCents,
     approvedVariationCents,
     variationServiceFeeCents,
     acceptance,
@@ -2488,11 +2507,13 @@ export default function RequesterJobDetailPage() {
     timeWindowText,
     jobPriceCents,
     serviceFeeCents,
+    paymentFeeCents,
     publishServiceFeeCents,
     variation,
     variationIndex,
     variationActionable,
     pendingVariationFeeCents,
+    pendingVariationPaymentFeeCents,
     approvedVariationCents,
     variationServiceFeeCents,
     acceptance,
@@ -2636,6 +2657,7 @@ export default function RequesterJobDetailPage() {
   const priceLabels = {
     jobPrice: t(lang, "common.term.jobPrice"),
     serviceFee: t(lang, "common.term.serviceFee"),
+    paymentFee: t(lang, "common.term.paymentFee"),
     total: totalLabel,
   };
   // 退款区三区（#1875，#2335）：已退的行显示 Refunded，网关还在处理的
@@ -3039,6 +3061,7 @@ export default function RequesterJobDetailPage() {
               audience="requester"
               jobPriceCents={jobPriceCents}
               serviceFeeCents={publishServiceFeeCents}
+              paymentFeeCents={paymentFeeCents}
               labels={priceLabels}
               lang={lang}
             />
@@ -3251,12 +3274,44 @@ export default function RequesterJobDetailPage() {
                 translated={variation.translatedNote}
               />
               {pendingVariationFeeCents !== null && (
-                <div className="mt-2 flex items-baseline justify-between gap-4 py-1.5">
-                  <span className="text-muted-foreground">
-                    {t(lang, "requester.jobDetail.variation.serviceFeeLabel")}
-                  </span>
-                  <Money cents={pendingVariationFeeCents} lang={lang} />
-                </div>
+                <>
+                  <div className="mt-2 flex items-baseline justify-between gap-4 py-1.5">
+                    <span className="text-muted-foreground">
+                      {t(lang, "requester.jobDetail.variation.serviceFeeLabel")}
+                    </span>
+                    <Money cents={pendingVariationFeeCents} lang={lang} />
+                  </div>
+                  {/* 支付手续费（#2994，ADR 0033 §6）：批准后补付
+                     PaymentIntent 实收的一项，批准前先亮出来——看到的
+                     金额与实际扣款一致。快照没有费率或费率为 0（null /
+                     0）时不显示；合计仍按三项算、这一项记 0。 */}
+                  {pendingVariationPaymentFeeCents !== null &&
+                    pendingVariationPaymentFeeCents > 0 && (
+                      <div className="mt-2 flex items-baseline justify-between gap-4 py-1.5">
+                        <span className="text-muted-foreground">
+                          {t(lang, "common.term.paymentFee")}
+                        </span>
+                        <Money
+                          cents={pendingVariationPaymentFeeCents}
+                          lang={lang}
+                        />
+                      </div>
+                    )}
+                  {/* 合计（口径同付款页的三项 Total due）：批准后按这个
+                     数建 PaymentIntent（paymentFeeFor 的算法与批准路径
+                     一致，loader 已对齐）。 */}
+                  <div className="mt-1.5 flex items-baseline justify-between gap-4 border-t-2 border-foreground pt-1.5 font-semibold">
+                    <span>{t(lang, "common.price.total")}</span>
+                    <Money
+                      cents={paymentTotal({
+                        price: variation.amount,
+                        fee: pendingVariationFeeCents,
+                        paymentFee: pendingVariationPaymentFeeCents ?? 0,
+                      })}
+                      lang={lang}
+                    />
+                  </div>
+                </>
               )}
             </div>
             {!paymentAvailable && (

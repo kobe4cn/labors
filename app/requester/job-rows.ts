@@ -5,6 +5,7 @@ import type { LedgerEntry } from "../core/ledger";
 import type { Cents } from "../core/money";
 import { netForJob } from "../core/job-refund";
 import { currentAssignmentForRow } from "../core/marketplace/current-assignment-for-row";
+import { PAYMENT_FEE_ACCOUNT } from "../core/payment-fee";
 import { refundCardAmounts } from "./cancel-settlement";
 import type {
   Assignment,
@@ -29,6 +30,12 @@ export interface RequesterJobRow {
   timeWindow: TimeWindow;
   jobPriceCents: Cents;
   serviceFeeCents: Cents;
+  /** 支付手续费（#2994，ADR 0033 §6）：口径同上面两格——没记账的待
+   *  付款 / 支付失败单取付款记录的 paymentFee；已入账的取账本首条
+   *  Payment Fee 分录（只取首条：改价 Top-up 到账也写同名 memo，追加
+   *  补付的 memo 是 Variation Payment Fee）。为 0（旧快照平台承担）时
+   *  详情页价格区不显示这一行。 */
+  paymentFeeCents: Cents;
 }
 
 /**
@@ -96,6 +103,8 @@ export function requesterJobRows(
         refundCard?.serviceFee.cents ??
         unpostedPayment?.fee ??
         serviceFeeCentsFor(job.id, ledger),
+      paymentFeeCents:
+        unpostedPayment?.paymentFee ?? firstPaymentFeeCents(job.id, ledger),
     };
   });
 }
@@ -134,4 +143,24 @@ function serviceFeeCentsFor(
   ledger: readonly LedgerEntry[],
 ): Cents {
   return netForJob(jobId, ledger).feeNet;
+}
+
+/**
+ * 账本里该 Job 首次付款的支付手续费（#2994）：第一条 to
+ * PAYMENT_FEE_ACCOUNT 且 memo 恰为 "Payment Fee" 的分录金额，没有时为
+ * 0。只取首条、不求和——改价 Top-up 到账也写同名 memo
+ *（marketplace/jobs 的 Top-up 分录），追加补付写的是 "Variation Payment
+ * Fee"（acceptance），精确比对 memo 自然排除。
+ */
+function firstPaymentFeeCents(
+  jobId: string,
+  ledger: readonly LedgerEntry[],
+): Cents {
+  const entry = ledger.find(
+    (e) =>
+      e.jobId === jobId &&
+      e.to === PAYMENT_FEE_ACCOUNT &&
+      e.memo === "Payment Fee",
+  );
+  return entry?.amount ?? 0;
 }

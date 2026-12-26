@@ -3808,7 +3808,7 @@ test.describe.serial("主链路", () => {
     );
   });
 
-  test("详情页：Job price、Service Fee、Total due 三行分开", async () => {
+  test("详情页：Job price、Service Fee、Payment Fee、Total due 分行", async () => {
     const page = requesterPage!;
     await page.goto(`/requester/jobs/${jobId}`);
     await expect(
@@ -3823,9 +3823,16 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByText("Service Fee", { exact: true }).first().locator(".."),
     ).toContainText("NZ$6.00");
-    // 价格明细行没有 role：从「Total due」文案向上找一行，断言同行金额。
+    // 支付手续费（#2994）：夹具发布即扣款（withInstantPayment），已入账
+    // 的取账本首条 Payment Fee——120+6 的 2.7% 取 3.40 加固定 0.30 得
+    // 3.70；价格明细行没有 role：从行文案向上找一行，断言同行金额。
+    await expect(page.getByText("Payment Fee").locator("..")).toContainText(
+      "NZ$3.70",
+    );
+    // 价格明细行没有 role：从「Total due」文案向上找一行，断言同行金额
+    // （#2994 起合计按三项算：120 + 6 + 3.70 = 129.70）。
     await expect(page.getByText("Total due").locator("..")).toContainText(
-      "NZ$126.00",
+      "NZ$129.70",
     );
   });
 
@@ -3867,8 +3874,11 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByText("Service Fee", { exact: true }).first().locator(".."),
     ).toContainText("NZ$5.50");
+    // 支付手续费不变（#2994）：价格区一律按首次付款的 Payment Fee
+    //（NZ$3.70）算，降价的差额退款不是 to PAYMENT_FEE 的「Payment Fee」
+    // 分录。合计 110 + 5.50 + 3.70 = 119.20。
     await expect(page.getByText("Total due").locator("..")).toContainText(
-      "NZ$115.50",
+      "NZ$119.20",
     );
 
     // 取消：先出二次确认框（正文写明退款两行金额），确认后徽章变
@@ -4250,8 +4260,11 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByText("Service Fee", { exact: true }).first().locator(".."),
     ).toContainText("NZ$7.50");
+    // 支付手续费（#2994）：夹具 Top-up 是 repo 直写（paymentFee 0），
+    // 到账不写 PAYMENT_FEE 分录；价格区仍取首次付款的 NZ$3.70。合计
+    // 150 + 7.50 + 3.70 = 161.20。
     await expect(page.getByText("Total due").locator("..")).toContainText(
-      "NZ$157.50",
+      "NZ$161.20",
     );
 
     // 第二笔 pending Top-up 的 failed / canceled（带 topUpId）：都 200，

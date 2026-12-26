@@ -7142,6 +7142,7 @@ describe("/requester/jobs/:jobId loader：Variation 展示数据（#602）", () 
     variationIndex: number | null;
     variationActionable: boolean;
     pendingVariationFeeCents: number | null;
+    pendingVariationPaymentFeeCents: number | null;
     approvedVariationCents: number;
     variationServiceFeeCents: number;
     publishServiceFeeCents: number;
@@ -7216,11 +7217,49 @@ describe("/requester/jobs/:jobId loader：Variation 展示数据（#602）", () 
     // general-repair 快照 500bps + 固定 30：追加 2500 的 Service Fee 只收
     // 比例部分 125（#18 的决定）。
     expect(data.pendingVariationFeeCents).toBe(125);
+    // 支付手续费（#2994，ADR 0033 §6）：基数是追加金额 + 追加 Service
+    // Fee（2625），比例与固定额都收（与 Variation Service Fee 只收比例
+    // 的口径不同）。默认排期 270/30：2625 × 2.7% = 70.875 → 71，加固定
+    // 30 得 101——批准后建 PaymentIntent 就是这个数的三项合计。
+    expect(data.pendingVariationPaymentFeeCents).toBe(101);
     // 还没有已批准的：四个汇总字段都是 0 / 发布净额。
     expect(data.approvedVariationCents).toBe(0);
     expect(data.variationServiceFeeCents).toBe(0);
     expect(data.publishServiceFeeCents).toBe(600);
     expect(data.serviceFeeCents).toBe(600);
+  });
+
+  it("待批准：发布快照没有 paymentFeeRate（旧单）时支付手续费为 null，追加 Service Fee 照算", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    // ADR 0033 §5 的旧 Job：发布快照没有 paymentFeeRate 键（种子时从
+    // snapshotOf 的快照里删掉），批准路径 paymentFeeFor 按 0 收。
+    const snapshot = snapshotOf(
+      PRESET_CATEGORIES.find((category) => category.id === "general-repair")!,
+    );
+    delete snapshot.paymentFeeRate;
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!, snapshot);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    const checkedIn = await atCheckInOpen(workerRouteState.clock!, job, () =>
+      marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1]))],
+        location: CHECK_IN_LOCATION,
+      }),
+    );
+    await marketplace.proposeVariation("worker-1", checkedIn.id, {
+      amount: 2500,
+      note: { text: "Stairs", lang: "en" },
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as VariationLoaderData;
+
+    // 追加 Service Fee 照算（快照有 serviceFeeRate）；支付手续费没有
+    // 费率键，loader 下发 null（卡片不显示这一行、合计为两项）。
+    expect(data.pendingVariationFeeCents).toBe(125);
+    expect(data.pendingVariationPaymentFeeCents).toBeNull();
   });
 
   it("待批准（原文非英文、带 noteEn）：下发英文版本；en 阅读者不翻原文（#809 拆 3/3）", async () => {

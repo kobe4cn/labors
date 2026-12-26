@@ -60,6 +60,9 @@ const DETAIL_BASE = {
   timeWindowText: "9 Jan 2027, 9:00 am – 11:00 am",
   jobPriceCents: 12000,
   serviceFeeCents: 900,
+  // #2994 loader 新增：支付手续费（价格区单列一行）；默认 0（旧快照
+  // 平台承担）——PriceBreakdown 为 0 不渲染这一行，行数断言照旧。
+  paymentFeeCents: 0,
   // #394 loader 新增：open 时才有改价 / 取消入口；退款区在 Grab 前取消
   // 与没人抢、到点过期的单（#1574）。
   canEdit: true,
@@ -218,6 +221,9 @@ const DETAIL_BASE = {
   variationIndex: null as number | null,
   variationActionable: false,
   pendingVariationFeeCents: null as number | null,
+  // #2994 loader 新增：待批准补付的支付手续费（快照没有 paymentFeeRate
+  // 时 null，卡片不显示这一行、合计两项）。
+  pendingVariationPaymentFeeCents: null as number | null,
   approvedVariationCents: 0,
   variationServiceFeeCents: 0,
   publishServiceFeeCents: 900,
@@ -639,6 +645,32 @@ describe("/requester/jobs/:jobId 渲染（en）", () => {
     expect(html.match(/NZ\$120\.00/g)).toHaveLength(2);
     expect(html.match(/NZ\$9\.00/g)).toHaveLength(2);
     expect(html.match(/NZ\$129\.00/g)).toHaveLength(1);
+  });
+
+  it("价格明细（#2994）：paymentFeeCents 370 时 Service Fee 之后多 Payment Fee 一行，合计按三项算", () => {
+    const html = renderDetail({ ...DETAIL, paymentFeeCents: 370 });
+
+    const rows = priceRows(priceCard(html, "Job price"));
+    expect(rows).toEqual([
+      ["Job price", "NZ$120.00"],
+      ["Service Fee", "NZ$9.00"],
+      ["Payment Fee", "NZ$3.70"],
+      ["Total due", "NZ$132.70"],
+    ]);
+  });
+
+  it("价格明细（#2994）：paymentFeeCents 为 0（旧快照平台承担）时没有 Payment Fee 行，合计仍是两项", () => {
+    const html = renderDetail(DETAIL);
+
+    const card = priceCard(html, "Job price");
+    expect(priceRows(card)).toEqual([
+      ["Job price", "NZ$120.00"],
+      ["Service Fee", "NZ$9.00"],
+      ["Total due", "NZ$129.00"],
+    ]);
+    // 否定断言不空过：上面的 toEqual 已确认抓到了三行，这里补卡内
+    // 整卡不含 Payment Fee 标签。
+    expect(card).not.toContain("Payment Fee");
   });
 
   it("返回列表链接指向 /requester/jobs", () => {
@@ -3577,6 +3609,52 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，en）", () => {
     // 合计各一次，都是发布口径（900 / 12000+900）。
     expect(html.match(/NZ\$9\.00/g)).toHaveLength(1);
     expect(html.match(/NZ\$129\.00/g)).toHaveLength(1);
+  });
+
+  it("待批准（#2994）：Payment Fee 单独一行，合计是追加金额 + 追加 Service Fee + 支付手续费", () => {
+    const html = renderDetail({ ...PENDING, pendingVariationPaymentFeeCents: 101 });
+
+    // 卡片先确认存在且唯一（#1101），再按行断言（标签 + 金额成对）。
+    const cards = cardContents(html).filter((card) =>
+      card.includes("Variation from the worker"),
+    );
+    expect(cards).toHaveLength(1);
+    expect(priceRows(cards[0]!)).toEqual([
+      ["Additional amount", "NZ$25.00"],
+      ["Additional Service Fee", "NZ$1.25"],
+      ["Payment Fee", "NZ$1.01"],
+      ["Total due", "NZ$27.26"],
+    ]);
+  });
+
+  it("待批准（#2994）：pendingVariationPaymentFeeCents 为 null（旧快照没有费率）时没有 Payment Fee 行，合计为两项", () => {
+    const html = renderDetail(PENDING);
+
+    const cards = cardContents(html).filter((card) =>
+      card.includes("Variation from the worker"),
+    );
+    expect(cards).toHaveLength(1);
+    expect(priceRows(cards[0]!)).toEqual([
+      ["Additional amount", "NZ$25.00"],
+      ["Additional Service Fee", "NZ$1.25"],
+      ["Total due", "NZ$26.25"],
+    ]);
+    expect(cards[0]!).not.toContain("Payment Fee");
+  });
+
+  it("待批准（#2994）：pendingVariationPaymentFeeCents 为 0（费率 0/0）时同样没有 Payment Fee 行", () => {
+    const html = renderDetail({ ...PENDING, pendingVariationPaymentFeeCents: 0 });
+
+    const cards = cardContents(html).filter((card) =>
+      card.includes("Variation from the worker"),
+    );
+    expect(cards).toHaveLength(1);
+    expect(priceRows(cards[0]!)).toEqual([
+      ["Additional amount", "NZ$25.00"],
+      ["Additional Service Fee", "NZ$1.25"],
+      ["Total due", "NZ$26.25"],
+    ]);
+    expect(cards[0]!).not.toContain("Payment Fee");
   });
 
   it("待批准（带 noteEn）：说明显示英文版本并标注以英文为准，原文收进「原文」展开区（#809 拆 3/3）", () => {
