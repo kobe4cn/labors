@@ -499,7 +499,13 @@ export function createStripeGateway(
       return intent === undefined ? undefined : toPaymentIntentInfo(intent);
     },
 
-    async refund(input: RefundInput): Promise<{ reference: string }> {
+    async refund(
+      input: RefundInput,
+    ): Promise<{
+      reference: string;
+      status?: GatewayRefundStatus;
+      createdAt?: Date;
+    }> {
       const params: Stripe.RefundCreateParams = {
         payment_intent: input.paymentIntentId,
         amount: input.amount,
@@ -531,7 +537,22 @@ export function createStripeGateway(
         }
         throw error;
       }
-      return { reference: refund.id };
+      // 网关退款当前状态与创建时间一起交回（#2945）：pending 的退款派发
+      // 规则不发 jobRefunded、先记 pending 事件。status 判不出（SDK 加了
+      // 新枚举而这里没跟上）时不带这个字段，调用方按 succeeded 处理；
+      // created 是秒，转成 Date
+      const result: {
+        reference: string;
+        status?: GatewayRefundStatus;
+        createdAt?: Date;
+      } = { reference: refund.id };
+      if (isGatewayRefundStatus(refund.status)) {
+        result.status = refund.status;
+      }
+      if (typeof refund.created === "number") {
+        result.createdAt = new Date(refund.created * 1000);
+      }
+      return result;
     },
 
     // #2091：按退款号取退款，退款对账的读侧。只读、不带幂等键；不缓存

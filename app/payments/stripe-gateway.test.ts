@@ -1059,6 +1059,48 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
       expect(result).toEqual({ reference: "re_1341" });
     });
 
+    // #2945：退款当前状态与创建时间一起交回，派发规则据此对 pending 的
+    // 退款不发 jobRefunded、先记 pending 事件（at 用网关创建时间，不用
+    // 调用方的时钟）。status 判不出时不带这个字段，调用方按 succeeded
+    // 处理；created 是秒，转成 Date。
+    it("refund 网关回 pending：status 与 created（秒转 Date）一起返回（#2945）", async () => {
+      vi.spyOn(protoOf(sdk.refunds), "create").mockResolvedValue({
+        id: "re_2945",
+        status: "pending",
+        created: 1_765_000_000,
+      } as unknown as Awaited<
+        ReturnType<Stripe.RefundResource["create"]>
+      >);
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      const result = await gateway.refund(input);
+
+      expect(result).toEqual({
+        reference: "re_2945",
+        status: "pending",
+        createdAt: new Date(1_765_000_000 * 1000),
+      });
+    });
+
+    it("refund 网关回 succeeded：同样带 status 与 createdAt（#2945）", async () => {
+      vi.spyOn(protoOf(sdk.refunds), "create").mockResolvedValue({
+        id: "re_2945_ok",
+        status: "succeeded",
+        created: 1_765_000_100,
+      } as unknown as Awaited<
+        ReturnType<Stripe.RefundResource["create"]>
+      >);
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      const result = await gateway.refund(input);
+
+      expect(result).toEqual({
+        reference: "re_2945_ok",
+        status: "succeeded",
+        createdAt: new Date(1_765_000_100 * 1000),
+      });
+    });
+
     // #1474：有分录的退款把分录 id 写进网关退款的 metadata，用来和
     // Stripe 对账——幂等键只存 24 小时，过期后的重放会真的再退一次，
     // 到时候靠它查出重复退款。只放分录 id，不放个人信息或金额。

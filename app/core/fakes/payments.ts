@@ -44,6 +44,12 @@ export interface RefundCall {
   reference: string;
 }
 
+/**
+ * refund() 返回的网关侧创建时间（#2945）：固定值，与派发时钟无关，
+ * 测试据此断言 pending 事件的 at 来自网关而不是规则时钟。
+ */
+export const FAKE_REFUND_CREATED_AT = new Date("2026-12-08T00:30:00.000Z");
+
 /** Fake 里记下的绑定（#1122）：SetupIntent 与挂上的付款方式摘要。 */
 interface FakeSetupIntent {
   id: string;
@@ -88,6 +94,9 @@ export class FakePaymentGateway implements PaymentGateway {
   private nextOffSessionDeclineCode: string | undefined;
   private nextOffSessionRequiresAction = false;
   private nextRefundError: Error | undefined;
+
+  /** nextRefundPending 的旋钮状态：只作用一次（#2945）。 */
+  private nextRefundPendingOnce = false;
   private nextReference = 1;
   /**
    * 网关上的退款，按退款号（#2091）：refund() 发出的与
@@ -111,6 +120,15 @@ export class FakePaymentGateway implements PaymentGateway {
    */
   failNextRefund(error?: Error): void {
     this.nextRefundError = error ?? new Error("payment gateway refund failed");
+  }
+
+  /**
+   * 让下一次 refund() 回 `status: "pending"`（#2945）：模拟 Stripe 受理
+   * 退款但还没到账。网关侧 refundsById 也记成 pending，getRefund /
+   * listRefunds 读回一致。只作用一次；不设时 refund() 回 succeeded。
+   */
+  nextRefundPending(): void {
+    this.nextRefundPendingOnce = true;
   }
 
   /**
@@ -353,7 +371,13 @@ export class FakePaymentGateway implements PaymentGateway {
     intent.paymentMethodId = paymentMethodId;
   }
 
-  async refund(input: RefundInput): Promise<{ reference: string }> {
+  async refund(
+    input: RefundInput,
+  ): Promise<{
+    reference: string;
+    status?: GatewayRefundStatus;
+    createdAt?: Date;
+  }> {
     // 失败旋钮先于一切（含幂等重放的判断）：模拟网关这次请求整个没
     // 受理，重放撞上它同样是失败，由调用方重试。
     if (this.nextRefundError !== undefined) {
@@ -379,7 +403,8 @@ export class FakePaymentGateway implements PaymentGateway {
           `idempotency key ${input.idempotencyKey} already used for a different refund`,
         );
       }
-      return { reference: replay.reference };
+      // 重放返回的是同一笔已存在的退款，status 也从网关侧记录读回
+      return this.refundResult(replay.reference);
     }
     if (intent.status !== "succeeded") {
       throw new Error(
@@ -408,6 +433,10 @@ export class FakePaymentGateway implements PaymentGateway {
       ledgerEntryId: input.ledgerEntryId,
       reference,
     });
+    // pending 旋钮在这里消耗：只作用于真正新开的退款（重放读旧记录，
+    // 见上面的 replay 分支）
+    const pending = this.nextRefundPendingOnce;
+    this.nextRefundPendingOnce = false;
     // 网关侧也记一份：refund() 发出的退款同样按 reference 查得到（#2091）。
     // 分录 id 非空时记进 ledgerEntryId（#2131），对应真实网关把
     // RefundInput.ledgerEntryId 写进退款的 metadata；null 的路径整个不写
@@ -415,13 +444,31 @@ export class FakePaymentGateway implements PaymentGateway {
       id: reference,
       paymentIntentId: input.paymentIntentId,
       amount: input.amount,
-      status: "succeeded",
+      status: pending ? "pending" : "succeeded",
     };
     if (input.ledgerEntryId !== null) {
       gatewaySide.ledgerEntryId = input.ledgerEntryId;
     }
     this.refundsById.set(reference, gatewaySide);
-    return { reference };
+    return this.refundResult(reference);
+  }
+
+  /**
+   * 组装 refund() 的返回值（#2945）：status 读网关侧记录、没记到按
+   * succeeded 处理；createdAt 取固定时间——真实适配器给的是 Stripe 的
+   * refund.created，替身里金额与时间无关紧要，固定值方便断言。
+   */
+  private refundResult(reference: string): {
+    reference: string;
+    status: GatewayRefundStatus;
+    createdAt: Date;
+  } {
+    const recorded = this.refundsById.get(reference);
+    return {
+      reference,
+      status: recorded?.status ?? "succeeded",
+      createdAt: FAKE_REFUND_CREATED_AT,
+    };
   }
 
   /**
@@ -461,6 +508,30 @@ export class FakePaymentGateway implements PaymentGateway {
       throw new Error(`failRefund: refund ${reference} was not issued by refund()`);
     }
     this.refundsById.set(reference, { ...refund, status: "failed" });
+  }
+
+  /**
+   * 把 refund() 发出的一笔 pending 退款改成 succeeded（#2945）：模拟
+   * Stripe 的 refund.updated（succeeded）webhook 到达后网关侧的终态，
+   * 给 #2947（确认后补发通知）的测试接续用。退款号不是 refund() 发出的
+   * 是测试写错了，抛错；把非 pending 的退款 settle 也是测试写错了，抛错。
+   */
+  settleRefund(reference: string): void {
+    const refund = this.refundsById.get(reference);
+    if (
+      refund === undefined ||
+      !this.refunds.some((sent) => sent.reference === reference)
+    ) {
+      throw new Error(
+        `settleRefund: refund ${reference} was not issued by refund()`,
+      );
+    }
+    if (refund.status !== "pending") {
+      throw new Error(
+        `settleRefund: refund ${reference} is ${refund.status}, only pending refunds can be settled`,
+      );
+    }
+    this.refundsById.set(reference, { ...refund, status: "succeeded" });
   }
 
   /** expireIdempotencyKeys 标过期的退款：refund() 的幂等重放不再认它们。 */
