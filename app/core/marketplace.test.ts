@@ -51,8 +51,10 @@ import {
   EXPIRY_REMINDER_MAX_ATTEMPTS,
 } from "./marketplace/expiry-reminder";
 import { useZeroPaymentFee } from "../test/fee-rate-fixtures";
+import { localDayKey } from "../i18n/datetime";
 import { ACCEPTANCE_REMINDER_MAX_ATTEMPTS } from "./marketplace/acceptance";
 import { preconditionOf } from "./marketplace/shared";
+import { addDays } from "./warranty";
 import { RELIABILITY_CONFIG } from "./reliability";
 import {
   CATEGORY_ID,
@@ -16042,6 +16044,31 @@ describe("72 小时自动 Acceptance（advanceToNow）", () => {
         readAt: null,
       },
     ]);
+
+    // 自动验收还给发单方一侧（recipientsFor：个人 Requester 就是本人，
+    // R5-02）发一条 jobAutoAcceptedRequester，带质保截止日——默认类目
+    // general-repair 质保 30 天，从验收当天（NZ 本地日）起算，与发单方
+    // Job 详情页同口径。
+    expect(
+      notifier.items.filter(
+        (n) =>
+          n.userId === "r1" &&
+          n.event.kind === "jobAutoAcceptedRequester",
+      ),
+    ).toEqual([
+      {
+        id: expect.any(String),
+        userId: "r1",
+        event: {
+          kind: "jobAutoAcceptedRequester",
+          jobId: job.id,
+          assignmentId: assignment.id,
+          warrantyEndsOn: addDays(localDayKey(clock.now()), 30),
+        },
+        createdAt: expect.any(Date),
+        readAt: null,
+      },
+    ]);
   });
 
   it("时钟再前进后重复 advanceToNow：不重复记账、不重复通知", async () => {
@@ -16068,8 +16095,9 @@ describe("72 小时自动 Acceptance（advanceToNow）", () => {
     );
   });
 
-  it("手动验收后超过 72 小时再 advanceToNow：不重复记账、不抛错", async () => {
-    const { marketplace, clock, assignment } = await submittedAssignment();
+  it("手动验收后超过 72 小时再 advanceToNow：不重复记账、不抛错，也不发自动验收通知", async () => {
+    const { marketplace, clock, notifier, job, assignment } =
+      await submittedAssignment();
 
     await marketplace.accept("r1", assignment.id);
     clock.advance(ACCEPTANCE_WINDOW_MS + 24 * 3600_000);
@@ -16080,6 +16108,69 @@ describe("72 小时自动 Acceptance（advanceToNow）", () => {
     expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
       "accepted",
     );
+    // 手动验收不发 jobAutoAcceptedRequester（R5-02）：发单方自己刚验收，
+    // 再收一条「已自动验收」是误导；推进也不补发（r1 的收件箱没有这一
+    // kind 的任何条目）。
+    expect(
+      notifier.items.filter(
+        (n) => n.userId === "r1" && n.event.kind === "jobAutoAcceptedRequester",
+      ),
+    ).toEqual([]);
+  });
+
+  it("Category 没有质保期（warrantyDays = 0）：自动验收通知的 warrantyEndsOn 为 null（R5-02）", async () => {
+    const ctx = await setup();
+    // rubbish-removal 预置 warrantyDays = 0（warrantyEndsAt 按无质保
+    // 处理，同发单方 Job 详情页口径）：通知不带质保截止日，展示层换
+    // 不带日期的文案键。
+    const job = await ctx.marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "rubbish-removal",
+    });
+    await ctx.repo.createUser({
+      id: "r1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const assignment = await ctx.marketplace.grab("w1", job.id);
+    ctx.clock.set(checkInOpensAt(job.timeWindow));
+    await ctx.marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    await ctx.marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: [
+        withCapture("after-photo-bytes-1"),
+        withCapture("after-photo-bytes-2"),
+      ],
+      note: { text: "Rubbish gone.", lang: "en" },
+    });
+    ctx.clock.advance(ACCEPTANCE_WINDOW_MS);
+    await ctx.marketplace.advanceToNow();
+
+    expect((await ctx.marketplace.getAssignment(assignment.id))?.status).toBe(
+      "accepted",
+    );
+    const toRequester = ctx.notifier.items.filter(
+      (n) =>
+        n.userId === "r1" && n.event.kind === "jobAutoAcceptedRequester",
+    );
+    expect(toRequester).toHaveLength(1);
+    expect(toRequester[0]).toMatchObject({
+      userId: "r1",
+      event: {
+        kind: "jobAutoAcceptedRequester",
+        jobId: job.id,
+        assignmentId: assignment.id,
+        warrantyEndsOn: null,
+      },
+    });
+    // Worker 的 jobAccepted 照旧（本票不改它）。
+    expect(
+      ctx.notifier.items.filter(
+        (n) =>
+          n.userId === "w1" && n.event.kind === "jobAccepted",
+      ),
+    ).toHaveLength(1);
   });
 
   it("多个 Assignment 同时到期：逐个自动 Acceptance，未到期的保持原状", async () => {
@@ -16111,9 +16202,9 @@ describe("72 小时自动 Acceptance（advanceToNow）", () => {
     expect(entries.filter((e) => e.memo === "Acceptance")).toHaveLength(1);
   });
 
-  it("通知写入失败不影响自动 Acceptance：Assignment 照常验收、账照记、推进时间已保存，错误只记一条日志且不带错误文本", async () => {
+  it("通知写入失败不影响自动 Acceptance：Assignment 照常验收、账照记、推进时间已保存，两侧通知各记一条日志且不带错误文本", async () => {
     // 从 Grab 起就用会失败的 Notifier：前面几步的通知也失败，所以
-    // spy 装在提交凭证之后，只数自动 Acceptance 这一条日志
+    // spy 装在提交凭证之后，只数自动 Acceptance 这一轮的日志
     const { marketplace, clock, repo, assignment } = await submittedAssignment({
       notifier: new PublishFailsNotifier(),
     });
@@ -16131,11 +16222,15 @@ describe("72 小时自动 Acceptance（advanceToNow）", () => {
     // 通知失败不能拖垮收尾：同一轮推进的 saveSystemState 也执行了，
     // 推进时间保存为本轮的 now（下次不再重复执行规则）
     expect((await repo.getSystemState())?.lastAdvancedAt).toEqual(clock.now());
-    expect(error).toHaveBeenCalledTimes(1);
+    // 自动验收发两条（Worker 的 jobAccepted + 发单方一侧的
+    // jobAutoAcceptedRequester，R5-02）：一个收件人失败不挡另一个，
+    // 各自只记一条日志。
+    expect(error).toHaveBeenCalledTimes(2);
     // 日志只有 kind 和 id，没有错误 message
-    expect(error.mock.calls.flat().map(String).join(" ")).not.toContain(
-      "notification channel down",
-    );
+    const logged = error.mock.calls.flat().map(String).join(" ");
+    expect(logged).not.toContain("notification channel down");
+    expect(logged).toContain("notification jobAccepted");
+    expect(logged).toContain("notification jobAutoAcceptedRequester");
     error.mockRestore();
   });
 });

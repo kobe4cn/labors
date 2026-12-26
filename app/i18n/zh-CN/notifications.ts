@@ -103,6 +103,12 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   "notifications.event.warrantyClaimRefused": "工人已拒绝工单「{title}」的返修申请，将由运营处理。",
   "notifications.event.warrantyRepairSubmitted": "工单「{title}」的返修已提交，请确认。",
   "notifications.event.warrantyClaimClosed": "工单「{title}」的返修已确认完成，返修申请已关闭。",
+  // 72 小时自动验收（R5-02）：发给发单方一侧。术语照译名表 Job → 工单。
+  // 带质保期的插质保到期日（{date}，新西兰当地日，服务端按语言格式化，
+  // 写法同 workRightsExpired）；没有质保期的换不带日期的文案。金额、
+  // 验收方式不出现（#27 的红线），状态在 Job 详情页看。
+  "notifications.event.jobAutoAcceptedRequester": "工单「{title}」已自动验收，质保至 {date}。",
+  "notifications.event.jobAutoAcceptedRequesterNoWarranty": "工单「{title}」已自动验收，本单没有质保期。",
   "notifications.unread": "未读：{count}",
   "notifications.bell.labelWithCount": "通知（{count} 条未读）",
   "notifications.empty.title": "暂无通知",

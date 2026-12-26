@@ -148,6 +148,11 @@ export function notificationHref(
       // No-show 自动取消（#2897）只发给 Requester：跳到 Job 详情页看
       // 取消状态与退款进度；Worker 收不到，保底回本页。
       return role === "requester" ? `/requester/jobs/${event.jobId}` : null;
+    case "jobAutoAcceptedRequester":
+      // 自动验收（R5-02）只发给发单方一侧：跳到发单方的 Job 详情页看
+      // 状态与质保截止日（日期在文案里，不进地址）；Worker 一侧收不到，
+      // 保底回本页。
+      return role === "requester" ? `/requester/jobs/${event.jobId}` : null;
     case "warrantyClaimRaised":
       // 返修申请（#2850）发给原 Worker：直达 Assignment 详情。Requester
       // 一侧收不到，保底回本页。
@@ -217,6 +222,12 @@ export function notificationTextKey(event: NotificationEvent): MessageKey {
     case "jobNoShowAutoCancelled":
       // No-show 自动取消（#2897）。
       return "notifications.event.jobNoShowAutoCancelled";
+    case "jobAutoAcceptedRequester":
+      // 自动验收（R5-02）：有质保期的带质保截止日，没有的换不带日期的
+      // 文案。
+      return event.warrantyEndsOn === null
+        ? "notifications.event.jobAutoAcceptedRequesterNoWarranty"
+        : "notifications.event.jobAutoAcceptedRequester";
     case "paymentVerificationRequired":
       return "notifications.event.paymentVerificationRequired";
     case "variationProposed":
