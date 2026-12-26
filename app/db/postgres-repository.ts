@@ -3566,12 +3566,7 @@ export class PostgresRepository implements Repository {
         asc(schema.gatewayRefundParts.paymentIntentId),
       );
     return rows.map((row) => ({
-      ledgerEntryId: row.part.ledgerEntryId,
-      jobId: row.part.jobId,
-      paymentIntentId: row.part.paymentIntentId,
-      amount: row.part.amount,
-      reference: row.part.reference,
-      createdAt: row.part.createdAt,
+      ...gatewayRefundPartFromRow(row.part),
       ...(row.eventStatus === null ? {} : { gatewayStatus: row.eventStatus }),
     }));
   }
