@@ -6915,6 +6915,22 @@ describe("refundDispatchRule 的 jobRefunded 通知（#2886）", () => {
     expect(events[0]!.recordedAt).toEqual(FAKE_REFUND_CREATED_AT);
     expect(events[0]!.updatedAt).toEqual(FAKE_REFUND_CREATED_AT);
 
+    // 随后到达的 refund.updated(succeeded)：事件时间晚于网关创建时间、
+    // 早于派发时钟，乱序守卫（updated_at <= at）必须接受它；若 pending
+    // 行的 at 取了派发时钟，这条会被当成旧事件丢掉
+    const webhookResult = await repo.recordGatewayRefundEvent({
+      refundId: pendingReference,
+      paymentIntentId: events[0]!.paymentIntentId,
+      amount: events[0]!.amount,
+      origin: "platform",
+      status: "succeeded",
+      at: new Date(clock.now().getTime() - 30 * 60_000),
+    });
+    expect(webhookResult).toEqual({
+      previousStatus: "pending",
+      status: "succeeded",
+    });
+
     // settle 之后也不补发（通知由 #2947 的 webhook 入口接）：下一轮
     // 分录已处理完，due 为空
     payments.settleRefund(pendingReference);
