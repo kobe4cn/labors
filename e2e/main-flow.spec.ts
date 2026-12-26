@@ -4037,9 +4037,18 @@ test.describe.serial("主链路", () => {
   // 前取消，测试进程推进派发（外部服务桩记 gateway_refunds），再用和服务
   // 进程同一个 webhook 密钥签 refund.updated 发到真实路由。事件时间取
   // 派发之后（#2945 派发时可能已写过一条事件，守卫按时间先后覆盖）。
-  test("详情页：网关退款 pending 显示「Refund processing」，succeeded 后才显示「Refunded」（#2946）", async () => {
+  // 补发通知（#2976）：advanceRefunds 的派发规则不接 notifier，pending
+  // 期间通知列表没有本单的 jobRefunded；两笔退款逐笔确认，第一笔确认时
+  // 另一笔还 pending 不发，第二笔确认后 webhook 补发恰好一条；同一批
+  // succeeded 事件原样重放仍是一条。按完整文案计数（标题整套唯一）。
+  test("详情页：网关退款 pending 显示「Refund processing」，succeeded 后才显示「Refunded」，并补发一条退款通知（#2946，#2976）", async () => {
     const page = requesterPage!;
-    const job = await publishE2eJob("requester-1", "E2E gateway refund status job");
+    const jobTitle = "E2E gateway refund status job";
+    const refundNotice = page.getByText(
+      `Refund for job "${jobTitle}" has been issued to your original payment method and usually arrives within a few minutes to a few business days.`,
+      { exact: true },
+    );
+    const job = await publishE2eJob("requester-1", jobTitle);
     await cancelE2eJob("requester-1", job.id);
     await advanceRefunds();
     const intentId = (await repo.getJobPayment(job.id))?.paymentIntentId;
@@ -4050,8 +4059,12 @@ test.describe.serial("主链路", () => {
       throw new Error("推进后这张单没有两笔网关退款记录");
     }
     const startedAt = Math.floor(Date.now() / 1000);
-    const postStatus = async (status: string, created: number) => {
-      for (const record of records) {
+    const postStatus = async (
+      status: string,
+      created: number,
+      targets: readonly (typeof records)[number][] = records,
+    ) => {
+      for (const record of targets) {
         expect(
           await postStripeWebhookEvent(page.request, {
             id: `evt_e2e_2946_${record.reference}_${status}`,
@@ -4092,8 +4105,23 @@ test.describe.serial("主链路", () => {
       await expect(main).not.toContainText(internal);
     }
 
-    await postStatus("succeeded", startedAt + 120);
+    // pending 期间没有本单退款通知：先断言通知页已渲染，0 条才不是空过
+    await page.goto("/requester/notifications");
+    await expect(
+      page.getByRole("heading", { name: "Notifications", exact: true }),
+    ).toBeVisible();
+    await expect(refundNotice).toHaveCount(0);
+
+    // 逐笔确认（#2976）：第一笔确认时另一笔还 pending，不发；先等通知页
+    // 标题可见，0 条才不是空过
+    await postStatus("succeeded", startedAt + 120, [records[0]!]);
     await page.reload();
+    await expect(
+      page.getByRole("heading", { name: "Notifications", exact: true }),
+    ).toBeVisible();
+    await expect(refundNotice).toHaveCount(0);
+    await postStatus("succeeded", startedAt + 120, [records[1]!]);
+    await page.goto(detailPath);
     const refunded = page.getByRole("heading", {
       name: "Refunded",
       exact: true,
@@ -4104,6 +4132,25 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("heading", { name: "Refund processing", exact: true }),
     ).toHaveCount(0);
+
+    // 两笔都确认后补发恰好一条（#2976）；同一批事件重放不再发
+    await page.goto("/requester/notifications");
+    await expect(refundNotice).toHaveCount(1);
+    await postStatus("succeeded", startedAt + 120);
+    await page.reload();
+    await expect(
+      page.getByRole("heading", { name: "Notifications", exact: true }),
+    ).toBeVisible();
+    await expect(refundNotice).toHaveCount(1);
+
+    // 断言完删掉这条通知：后面的铃铛用例（#654 / #837）要求 requester-1
+    // 只有一条未读 jobGrabbed，翻页用例（#655）按通知总条数计数
+    await pool.query(
+      `delete from notifications
+       where user_id = 'requester-1' and kind = 'jobRefunded'
+         and params->>'jobId' = $1`,
+      [job.id],
+    );
   });
 
   // Price Change 的 Top-up 到账（#2039，#1987 拆 3/5，ADR 0018）：e2e 跑

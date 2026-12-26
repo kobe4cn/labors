@@ -13,10 +13,25 @@
 // 入参——迟到的旧 failed 事件被乱序守卫挡住（存储仍是 succeeded）时不
 // 告警，同一 failed 事件重放时 previousStatus 已是终态，也不告警。告警
 // 字段只有退款号、PaymentIntent 和发起方，不带金额、失败原因这类内容。
+//
+// 平台退款补发 jobRefunded（#2947，退款状态 3a/3）：#2945 起派发在退款
+// 还 pending 时先不发通知，Stripe 之后的 refund.updated（pending /
+// requires_action → succeeded）经这里补发。只在「pending /
+// requires_action → succeeded 的迁移」时发：派发当场 succeeded 的退款
+// 由派发规则发过，它的首个 webhook 事件 previousStatus 是 undefined 或
+// succeeded，不会重发。同一 Job 的其他退款仍在途（pending /
+// requires_action）或有差额时不发——等最后一笔确认（或差额落库）的那次
+// 事件再发，一条 Job 只发一条。
 
+import { recipientsFor } from "./marketplace/shared";
 import { opsAlert } from "./ops-alert";
 import type { Cents } from "./money";
-import type { GatewayRefundStatus, LedgerRepository } from "./ports";
+import type {
+  GatewayRefundStatus,
+  LedgerRepository,
+  Notifier,
+  Repository,
+} from "./ports";
 
 /** webhook 解析出的一条退款事件（字段已判型）。 */
 export interface GatewayRefundEventNotice {
@@ -34,8 +49,39 @@ function isFailedStatus(status: GatewayRefundStatus | undefined): boolean {
   return status === "failed" || status === "canceled";
 }
 
+function isPendingStatus(status: GatewayRefundStatus | undefined): boolean {
+  return status === "pending" || status === "requires_action";
+}
+
+/** 还没到账：在途，或已失败 / 取消（等作废重派后的新退款确认）。 */
+function isUnsettledStatus(status: GatewayRefundStatus | undefined): boolean {
+  return isPendingStatus(status) || isFailedStatus(status);
+}
+
+/**
+ * 补发 jobRefunded 通知的依赖（#2947）：单独一组，不改原 `repo` 的
+ * Pick——别的调用方（包括退款派发里的 recordGatewayRefundEvent 调用）
+ * 不传 notify，Pick 变宽会让它们类型报错。
+ */
+export interface GatewayRefundNotifyDeps {
+  notifier: Notifier;
+  repo: Pick<
+    Repository,
+    | "findGatewayRefundJobId"
+    | "listGatewayRefundOutcomes"
+    | "listGatewayRefundParts"
+    | "getJob"
+    | "getOrganization"
+    | "getOrganizationMember"
+    | "listOrganizationMembers"
+  >;
+}
+
 export async function recordGatewayRefundEvent(
-  deps: { repo: Pick<LedgerRepository, "recordGatewayRefundEvent"> },
+  deps: {
+    repo: Pick<LedgerRepository, "recordGatewayRefundEvent">;
+    notify?: GatewayRefundNotifyDeps;
+  },
   event: GatewayRefundEventNotice,
 ): Promise<void> {
   const origin = event.ledgerEntryId === undefined ? "external" : "platform";
@@ -54,4 +100,70 @@ export async function recordGatewayRefundEvent(
       origin,
     });
   }
+  if (
+    deps.notify !== undefined &&
+    origin === "platform" &&
+    isPendingStatus(previousStatus) &&
+    status === "succeeded"
+  ) {
+    await notifyRequesterOfGatewayRefund(deps.notify, event.refundId);
+  }
+}
+
+/**
+ * 退款确认成功后给发单方一侧补发恰好一条 jobRefunded（#2947）。整段
+ * try/catch：通知只是附带效果，任何一步失败都不让 webhook 回 5xx（重投
+ * 的旧事件被状态守卫挡住，不会再走到这里，重试也补不回来）；失败只打
+ * 一行日志（写法同 refund-dispatch，不带金额、userId、错误 message）。
+ */
+async function notifyRequesterOfGatewayRefund(
+  deps: GatewayRefundNotifyDeps,
+  refundId: string,
+): Promise<void> {
+  // jobId 先定下来再做事：后面的失败日志都能带上它是哪张单；还没查到
+  // 就抛错时只有退款号可定位，日志里以退款号顶替
+  let jobId: string | undefined;
+  try {
+    jobId = await deps.repo.findGatewayRefundJobId(refundId);
+    // 查不到（未知退款号、已作废）：没有收件人可算
+    if (jobId === undefined) {
+      return;
+    }
+    // 只看这个 Job 已落库的退款：还有别的退款在途或有差额时等下一次
+    // 事件再发（两笔 pending 时最后一笔确认的那次发，一条 Job 一条）。
+    // outcomes / parts 各一条 SQL，不查别的 Job（#1101）
+    const [outcomes, parts] = await Promise.all([
+      deps.repo.listGatewayRefundOutcomes([jobId]),
+      deps.repo.listGatewayRefundParts([jobId]),
+    ]);
+    if (
+      outcomes.refunds.some((r) => isUnsettledStatus(r.gatewayStatus)) ||
+      parts.some((part) => isUnsettledStatus(part.gatewayStatus)) ||
+      outcomes.shortfalls.length > 0
+    ) {
+      return;
+    }
+    const job = await deps.repo.getJob(jobId);
+    // 分录都来自这张 Job，正常查得到；查不到就算了，没有收件人可算
+    if (job === undefined) {
+      return;
+    }
+    const recipients = await recipientsFor(deps, job.requesterId, jobId);
+    for (const userId of recipients) {
+      try {
+        await deps.notifier.publish(userId, { kind: "jobRefunded", jobId });
+      } catch (error) {
+        console.error(`notification jobRefunded ${jobId}: ${errorNameOf(error)}`);
+      }
+    }
+  } catch (error) {
+    console.error(
+      `notification jobRefunded ${jobId ?? refundId}: ${errorNameOf(error)}`,
+    );
+  }
+}
+
+/** 错误类型名（Error 取 name，非 Error 取 typeof）：日志不打 message，可能含隐私。 */
+function errorNameOf(error: unknown): string {
+  return error instanceof Error ? error.name : typeof error;
 }

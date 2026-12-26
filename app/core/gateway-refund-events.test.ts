@@ -1,15 +1,19 @@
 // recordGatewayRefundEvent 的落库与告警（#2130）：用 InMemory repo，
 // 告警断言 console.error 的完整文案与条数（opsAlert 打一行 [ops-alert]）。
+// #2947 起 pending 退款确认成功后补发 jobRefunded，通知断言 FakeNotifier。
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 
-import { InMemoryRepository } from "./fakes";
+import { FakeNotifier, InMemoryRepository } from "./fakes";
 import {
   recordGatewayRefundEvent,
   type GatewayRefundEventNotice,
 } from "./gateway-refund-events";
+import type { Job, NewJob } from "./ports";
 
 const T1 = new Date("2026-12-10T08:00:00.000Z");
 const T2 = new Date("2026-12-10T09:00:00.000Z");
+const T3 = new Date("2026-12-10T10:00:00.000Z");
+const T4 = new Date("2026-12-10T11:00:00.000Z");
 
 let errorSpy: Mock<typeof console.error>;
 
@@ -36,6 +40,72 @@ function notice(
 
 function alertLines(): string[] {
   return errorSpy.mock.calls.map((args) => String(args[0]));
+}
+
+/** 最小可保存的 Job：通知侧只读 requesterId 与 publishedBy。 */
+function newJob(requesterId: string, overrides: Partial<Job> = {}): NewJob {
+  return {
+    requesterId,
+    title: "Fix a tap",
+    description: { text: "Leaky tap", lang: "en" },
+    price: 10_000,
+    timeWindow: { start: T1, end: T2 },
+    status: "open",
+    publishedAt: T1,
+    ...overrides,
+  };
+}
+
+interface Setup {
+  repo: InMemoryRepository;
+  notifier: FakeNotifier;
+  jobId: string;
+}
+
+/**
+ * 一张已派出平台退款的 Job：gateway_refunds 行 re_1（分录 le-1）。
+ * events 由用例自己经 recordGatewayRefundEvent 写（这也正是生产里
+ * gatewayStatus 的来源）。
+ */
+async function seedRefundedJob(requesterId = "r1"): Promise<Setup> {
+  const repo = new InMemoryRepository();
+  const notifier = new FakeNotifier();
+  const jobId = (await repo.saveJob(newJob(requesterId))).id;
+  await repo.recordGatewayRefund({
+    ledgerEntryId: "le-1",
+    jobId,
+    paymentIntentId: "pi_1",
+    amount: 2_000,
+    reference: "re_1",
+  });
+  return { repo, notifier, jobId };
+}
+
+/** 平台退款事件（origin platform）先 pending（或 requires_action）再 succeeded。 */
+async function confirmRefund(
+  setup: Setup,
+  path: readonly ("pending" | "requires_action")[] = ["pending"],
+  refundId = "re_1",
+): Promise<void> {
+  let at = T1;
+  for (const status of path) {
+    await recordGatewayRefundEvent(
+      { repo: setup.repo, notify: setup },
+      notice({ refundId, ledgerEntryId: "le-1", status, at }),
+    );
+    at = new Date(at.getTime() + 3_600_000);
+  }
+  await recordGatewayRefundEvent(
+    { repo: setup.repo, notify: setup },
+    notice({ refundId, ledgerEntryId: "le-1", status: "succeeded", at }),
+  );
+}
+
+function notified(setup: Setup): { userId: string; event: unknown }[] {
+  return setup.notifier.items.map((item) => ({
+    userId: item.userId,
+    event: item.event,
+  }));
 }
 
 describe("recordGatewayRefundEvent：origin", () => {
@@ -124,4 +194,313 @@ describe("recordGatewayRefundEvent：首次转失败告警", () => {
       expect(errorSpy).not.toHaveBeenCalled();
     },
   );
+});
+
+describe("recordGatewayRefundEvent：pending 退款确认成功后补发 jobRefunded（#2947）", () => {
+  it("pending → succeeded：发单方收到恰好一条 jobRefunded；pending 当场不发", async () => {
+    const setup = await seedRefundedJob();
+    await confirmRefund(setup, ["pending"]);
+    expect(notified(setup)).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId: setup.jobId } },
+    ]);
+    // 告警没有被误触
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it("requires_action → succeeded：同样补发一条", async () => {
+    const setup = await seedRefundedJob();
+    await confirmRefund(setup, ["pending", "requires_action"]);
+    expect(notified(setup)).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId: setup.jobId } },
+    ]);
+  });
+
+  it("succeeded 事件重放：不重发；乱序的旧 pending 事件（t1 晚于 t2 到）也不发", async () => {
+    const setup = await seedRefundedJob();
+    await confirmRefund(setup, ["pending"]);
+    expect(notified(setup)).toHaveLength(1);
+    // 同一 succeeded 事件重放
+    await recordGatewayRefundEvent(
+      { repo: setup.repo, notify: setup },
+      notice({ ledgerEntryId: "le-1", status: "succeeded", at: T2 }),
+    );
+    // 乱序：更早的 pending 事件在 succeeded 之后才到，被守卫挡住
+    await recordGatewayRefundEvent(
+      { repo: setup.repo, notify: setup },
+      notice({ ledgerEntryId: "le-1", status: "pending", at: T1 }),
+    );
+    expect(notified(setup)).toHaveLength(1);
+  });
+
+  it("首个事件就是 succeeded（派发当场已发过）：不发", async () => {
+    const setup = await seedRefundedJob();
+    await confirmRefund(setup, []);
+    expect(notified(setup)).toEqual([]);
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it("external 退款（不带 ledgerEntryId）：不发；同设置的平台退款发一条", async () => {
+    const repo = new InMemoryRepository();
+    const notifier = new FakeNotifier();
+    const jobId = (await repo.saveJob(newJob("r1"))).id;
+    await repo.recordGatewayRefund({
+      ledgerEntryId: "le-1",
+      jobId,
+      paymentIntentId: "pi_1",
+      amount: 2_000,
+      reference: "re_1",
+    });
+    // external：Stripe 后台手工退，从 pending 到 succeeded
+    await recordGatewayRefundEvent(
+      { repo, notify: { repo, notifier } },
+      notice({ status: "pending", at: T1 }),
+    );
+    await recordGatewayRefundEvent(
+      { repo, notify: { repo, notifier } },
+      notice({ status: "succeeded", at: T2 }),
+    );
+    expect(notifier.items).toEqual([]);
+    // 正例对照：同一张单的平台退款确认后发一条，notifier 注入无误
+    await recordGatewayRefundEvent(
+      { repo, notify: { repo, notifier } },
+      notice({ refundId: "re_2", ledgerEntryId: "le-2", status: "pending", at: T3 }),
+    );
+    await repo.recordGatewayRefund({
+      ledgerEntryId: "le-2",
+      jobId,
+      paymentIntentId: "pi_1",
+      amount: 1_000,
+      reference: "re_2",
+    });
+    await recordGatewayRefundEvent(
+      { repo, notify: { repo, notifier } },
+      notice({ refundId: "re_2", ledgerEntryId: "le-2", status: "succeeded", at: T4 }),
+    );
+    expect(notified({ repo, notifier, jobId })).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId } },
+    ]);
+  });
+
+  it("同 Job 另一笔退款还在 pending：第一笔确认不发，第二笔确认才发一条", async () => {
+    const setup = await seedRefundedJob();
+    await setup.repo.recordGatewayRefund({
+      ledgerEntryId: "le-2",
+      jobId: setup.jobId,
+      paymentIntentId: "pi_1",
+      amount: 1_000,
+      reference: "re_2",
+    });
+    // 两笔都在途（pending 事件都先到，与生产一致：派发后 Stripe 对每笔
+    // 退款都发 pending）
+    await recordGatewayRefundEvent(
+      { repo: setup.repo, notify: setup },
+      notice({ refundId: "re_2", ledgerEntryId: "le-2", status: "pending", at: T1 }),
+    );
+    // 第一笔（re_1）确认：re_2 还在途，不发
+    await confirmRefund(setup, ["pending"]);
+    expect(notified(setup)).toEqual([]);
+    // 第二笔（re_2）确认：这时才发，整张单只此一条
+    await recordGatewayRefundEvent(
+      { repo: setup.repo, notify: setup },
+      notice({ refundId: "re_2", ledgerEntryId: "le-2", status: "succeeded", at: T4 }),
+    );
+    expect(notified(setup)).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId: setup.jobId } },
+    ]);
+  });
+
+  it("同 Job 拆分路径的 part 还在 pending：第一笔确认不发，part 确认才发一条", async () => {
+    const setup = await seedRefundedJob();
+    // 拆分路径（gateway_refund_parts）：同一分录拆到另一笔 PaymentIntent
+    await setup.repo.recordGatewayRefundPart({
+      ledgerEntryId: "le-2",
+      jobId: setup.jobId,
+      paymentIntentId: "pi_top_up",
+      amount: 1_000,
+      reference: "re_part_1",
+      createdAt: T1,
+    });
+    await recordGatewayRefundEvent(
+      { repo: setup.repo, notify: setup },
+      notice({
+        refundId: "re_part_1",
+        paymentIntentId: "pi_top_up",
+        ledgerEntryId: "le-2",
+        status: "pending",
+        at: T1,
+      }),
+    );
+    // 第一笔（re_1）确认：part 还在途，不发
+    await confirmRefund(setup, ["pending"]);
+    const afterFirst = notified(setup);
+    // part 确认：这时才发，整张单只此一条（先断言正例）
+    await recordGatewayRefundEvent(
+      { repo: setup.repo, notify: setup },
+      notice({
+        refundId: "re_part_1",
+        paymentIntentId: "pi_top_up",
+        ledgerEntryId: "le-2",
+        status: "succeeded",
+        at: T4,
+      }),
+    );
+    expect(notified(setup)).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId: setup.jobId } },
+    ]);
+    expect(afterFirst).toEqual([]);
+  });
+
+  it.each(["failed", "canceled"] as const)(
+    "同 Job 另一笔退款已 %s（未作废重派）：确认成功也不发；对照组无失败的同设置发一条",
+    async (siblingStatus) => {
+      const control = await seedRefundedJob();
+      await confirmRefund(control, ["pending"]);
+      expect(notified(control)).toHaveLength(1);
+
+      const setup = await seedRefundedJob();
+      await setup.repo.recordGatewayRefund({
+        ledgerEntryId: "le-2",
+        jobId: setup.jobId,
+        paymentIntentId: "pi_1",
+        amount: 1_000,
+        reference: "re_2",
+      });
+      for (const status of ["pending", siblingStatus] as const) {
+        await recordGatewayRefundEvent(
+          { repo: setup.repo, notify: setup },
+          notice({
+            refundId: "re_2",
+            ledgerEntryId: "le-2",
+            status,
+            at: status === "pending" ? T1 : T2,
+          }),
+        );
+      }
+      await confirmRefund(setup, ["pending"]);
+      expect(notified(setup)).toEqual([]);
+    },
+  );
+
+  it("Job 有退款差额记录（shortfall）：确认成功也不发", async () => {
+    const setup = await seedRefundedJob();
+    await setup.repo.recordGatewayRefundShortfall({
+      ledgerEntryId: "le-9",
+      jobId: setup.jobId,
+      paymentIntentId: "pi_1",
+      entryAmount: 9_000,
+      refundedAmount: 2_000,
+      shortfall: 7_000,
+    });
+    await confirmRefund(setup, ["pending"]);
+    expect(notified(setup)).toEqual([]);
+  });
+
+  it("Organization 名下 Job：只发 recipientsFor 给出的发布 Member", async () => {
+    const repo = new InMemoryRepository();
+    const notifier = new FakeNotifier();
+    await repo.createUser({ id: "creator", phone: "+64210000001", role: "requester" });
+    await repo.createUser({ id: "m1", phone: "+64210000002", role: "requester" });
+    const org = await repo.createOrganizationWithAdmin(
+      { name: "Acme Ltd", nzbn: "1234567890123", createdAt: T1 },
+      "creator",
+    );
+    await repo.addOrganizationMember({ orgId: org.id, userId: "m1", role: "member" });
+    const jobId = (await repo.saveJob(newJob(org.id, { publishedBy: "m1" }))).id;
+    await repo.recordGatewayRefund({
+      ledgerEntryId: "le-1",
+      jobId,
+      paymentIntentId: "pi_1",
+      amount: 2_000,
+      reference: "re_1",
+    });
+    const orgSetup = { repo, notifier, jobId };
+    await confirmRefund(orgSetup, ["pending"]);
+    expect(notified(orgSetup)).toEqual([
+      { userId: "m1", event: { kind: "jobRefunded", jobId } },
+    ]);
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it("publish 抛错：不抛出、只记一条日志（完整文案，不带 message）；后续退款照常发出", async () => {
+    const setup = await seedRefundedJob();
+    vi.spyOn(setup.notifier, "publish").mockRejectedValueOnce(
+      new TypeError("sink down"),
+    );
+    await expect(confirmRefund(setup, ["pending"])).resolves.toBeUndefined();
+    expect(errorSpy.mock.calls).toEqual([
+      [`notification jobRefunded ${setup.jobId}: TypeError`],
+    ]);
+    expect(notified(setup)).toEqual([]);
+    // 后续：换一张单退款确认，publish 恢复后照常发出，日志没有多记
+    const jobId2 = (await setup.repo.saveJob(newJob("r2"))).id;
+    await setup.repo.recordGatewayRefund({
+      ledgerEntryId: "le-2",
+      jobId: jobId2,
+      paymentIntentId: "pi_2",
+      amount: 1_000,
+      reference: "re_2",
+    });
+    await recordGatewayRefundEvent(
+      { repo: setup.repo, notify: setup },
+      notice({ refundId: "re_2", paymentIntentId: "pi_2", ledgerEntryId: "le-2", status: "pending", at: T3 }),
+    );
+    await recordGatewayRefundEvent(
+      { repo: setup.repo, notify: setup },
+      notice({ refundId: "re_2", paymentIntentId: "pi_2", ledgerEntryId: "le-2", status: "succeeded", at: T4 }),
+    );
+    expect(notified(setup)).toEqual([
+      { userId: "r2", event: { kind: "jobRefunded", jobId: jobId2 } },
+    ]);
+    expect(errorSpy.mock.calls).toEqual([
+      [`notification jobRefunded ${setup.jobId}: TypeError`],
+    ]);
+  });
+
+  it("查收件人抛错：不抛出、只记一条日志（找不到 Job 时以退款号定位）", async () => {
+    const setup = await seedRefundedJob();
+    vi.spyOn(setup.repo, "getJob").mockRejectedValue(new TypeError("db down"));
+    await expect(confirmRefund(setup, ["pending"])).resolves.toBeUndefined();
+    expect(errorSpy.mock.calls).toEqual([
+      [`notification jobRefunded ${setup.jobId}: TypeError`],
+    ]);
+    expect(notified(setup)).toEqual([]);
+  });
+
+  it("failed（首次转失败）：仍只告警、0 条通知（现有处理不变）", async () => {
+    const setup = await seedRefundedJob();
+    await recordGatewayRefundEvent(
+      { repo: setup.repo, notify: setup },
+      notice({ ledgerEntryId: "le-1", status: "pending", at: T1 }),
+    );
+    await recordGatewayRefundEvent(
+      { repo: setup.repo, notify: setup },
+      notice({ ledgerEntryId: "le-1", status: "failed", at: T2 }),
+    );
+    expect(alertLines()).toEqual([
+      "[ops-alert] refund-failed refundId=re_1 paymentIntentId=pi_1 origin=platform",
+    ]);
+    expect(notified(setup)).toEqual([]);
+  });
+
+  it("不传 notify：pending → succeeded 行为与现在一致（落库推进、不发通知也不报错）", async () => {
+    const repo = new InMemoryRepository();
+    await repo.recordGatewayRefund({
+      ledgerEntryId: "le-1",
+      jobId: (await repo.saveJob(newJob("r1"))).id,
+      paymentIntentId: "pi_1",
+      amount: 2_000,
+      reference: "re_1",
+    });
+    await recordGatewayRefundEvent(
+      { repo },
+      notice({ ledgerEntryId: "le-1", status: "pending", at: T1 }),
+    );
+    await recordGatewayRefundEvent(
+      { repo },
+      notice({ ledgerEntryId: "le-1", status: "succeeded", at: T2 }),
+    );
+    const [event] = await repo.listGatewayRefundEvents();
+    expect(event.status).toBe("succeeded");
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
 });
