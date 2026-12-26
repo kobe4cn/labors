@@ -35,6 +35,9 @@ afterEach(() => {
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
 const START = new Date("2026-12-09T08:00:00.000Z");
+// #2974：网关同步返回 failed / canceled 时桩里用的退款号（形同 Stripe
+// 的 re_ 前缀，过得了仓库的 id 形状检查）
+const SYNC_FAILED_REFERENCE = "re_sync_failed_1";
 
 async function setup(options: { limit?: number } = {}) {
   const clock = new FakeClock(NOW);
@@ -7044,12 +7047,276 @@ describe("refundDispatchRule 的 jobRefunded 通知（#2886）", () => {
     expect((await repo.listGatewayRefundEntryIds()).size).toBe(2);
     expect(notifier.items).toHaveLength(0);
     // 日志恰好一行，只带分录 id 与退款号，不带金额与错误 message。
-    // 旋钮只作用一次：先派发的那条分录拿 pending（refund-0），另一条
+    // 旋钮只作用一次：先派发的那条分录拿 pending（refund-1），另一条
     // succeeded 不写事件
     expect(error.mock.calls).toHaveLength(1);
     expect(error.mock.calls[0]![0]).toMatch(
-      /^refund pending event record failed for entry .+ \(reference refund-1\): Error$/,
+      /^refund event record failed for entry .+ \(reference refund-1\): Error$/,
     );
     expect(error.mock.calls[0]![0]).not.toContain("insert failed");
+  });
+
+  // #2974：网关同步返回 failed / canceled 的退款不当成已到账——本轮不发
+  // jobRefunded，退款记录照常落库，事件按已有的失败处理路径走（core 的
+  // recordGatewayRefundEvent：首次转失败告警财务、refund-ledger 读侧
+  // 回扣已退口径）
+  it.each(["failed", "canceled"] as const)(
+    "网关同步返回 %s 的退款：分录照常退满落库、该轮不发 jobRefunded，events 落 platform/%s、at 取网关创建时间（#2974）",
+    async (status) => {
+      const { clock, repo, marketplace, payments, notifier } = await setup();
+      const paid = await publishPaid(marketplace, payments, "r1");
+      await marketplace.cancelJob("r1", paid.job.id);
+      // 先派发的那笔（Secured Amount）同步回失败状态，另一笔（Service
+      // Fee）照常走真实替身回 succeeded
+      vi.spyOn(payments, "refund").mockResolvedValueOnce({
+        reference: SYNC_FAILED_REFERENCE,
+        status,
+        createdAt: FAKE_REFUND_CREATED_AT,
+      });
+      // 首次转失败的告警行不进测试输出（告警本身由下面的专用用例断言）
+      vi.spyOn(console, "error").mockImplementation(() => {});
+
+      clock.advance(3_600_000);
+      await marketplace.advanceToNow();
+
+      // 分录照常退满落库：失败那笔的记录也落了（两条退款记录，失败那笔
+      // 用的是网关返回的退款号）；Service Fee 那笔真的调了网关（替身只
+      // 记到它这一次，金额 500）——整轮没有因为这笔失败而中断
+      expect((await repo.listGatewayRefundEntryIds()).size).toBe(2);
+      const refunds = await repo.listGatewayRefunds();
+      expect(refunds.map((refund) => refund.reference).sort()).toEqual(
+        [SYNC_FAILED_REFERENCE, "refund-1"].sort(),
+      );
+      expect(payments.refunds.map((refund) => refund.amount)).toEqual([500]);
+      // 该 Job 本轮不发 jobRefunded（同步失败不算 refunded）
+      expect(notifier.items).toHaveLength(0);
+      // events 恰好一行：失败那笔，origin platform、status 实际状态、
+      // 挂本分录的 PaymentIntent；at 是网关侧退款创建时间
+      //（FAKE_REFUND_CREATED_AT），不是派发时钟；succeeded 那笔不写事件
+      const events = await repo.listGatewayRefundEvents();
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({
+        refundId: SYNC_FAILED_REFERENCE,
+        paymentIntentId: paid.intentId,
+        amount: 10_000,
+        origin: "platform",
+        status,
+      });
+      expect(events[0]!.recordedAt).toEqual(FAKE_REFUND_CREATED_AT);
+      expect(events[0]!.updatedAt).toEqual(FAKE_REFUND_CREATED_AT);
+    },
+  );
+
+  it("网关同步返回 canceled 且没带创建时间：事件 at 取规则时钟（#2974）", async () => {
+    const { clock, repo, marketplace, payments } = await setup();
+    const paid = await publishPaid(marketplace, payments, "r1");
+    await marketplace.cancelJob("r1", paid.job.id);
+    vi.spyOn(payments, "refund").mockResolvedValueOnce({
+      reference: SYNC_FAILED_REFERENCE,
+      status: "canceled",
+    });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    const events = await repo.listGatewayRefundEvents();
+    expect(events).toHaveLength(1);
+    expect(events[0]!.status).toBe("canceled");
+    expect(events[0]!.recordedAt).toEqual(clock.now());
+    expect(events[0]!.updatedAt).toEqual(clock.now());
+  });
+
+  it("拆分路径三笔来源里一笔同步返回 failed：parts 照常三行落库、其余来源照常退满、该轮不发 jobRefunded，同轮别的 Job 照常发，events 落 platform/failed（#2974）", async () => {
+    const { clock, repo, marketplace, payments, notifier } = await setup();
+    const paid = await publishPaid(marketplace, payments, "r1");
+    // 两笔 applied Top-up 都生效在分录产生（NOW）之前：来源集合固定，
+    // 整单退款分录走拆分路径（同 #2945 的拆分用例）
+    await applyPaidTopUp(
+      repo,
+      payments,
+      paid.job.id,
+      10_000,
+      { amount: 1_200, fee: 62 },
+      new Date(NOW.getTime() - 120_000),
+    );
+    await applyPaidTopUp(
+      repo,
+      payments,
+      paid.job.id,
+      11_200,
+      { amount: 3_400, fee: 173 },
+      new Date(NOW.getTime() - 60_000),
+    );
+    await appendRefundEntry(repo, paid.job.id, "r1", 15_335);
+    // 同轮的另一个 Job（原路径，没有 Top-up）：不受拆分路径那笔失败的
+    // 影响，照常退满、照常发通知
+    const other = await publishPaid(marketplace, payments, "r2");
+    await marketplace.cancelJob("r2", other.job.id);
+    // 三笔来源里先派发的那笔（最新 Top-up，3,573）同步回 failed，其余
+    // 照常走真实替身回 succeeded
+    vi.spyOn(payments, "refund").mockResolvedValueOnce({
+      reference: SYNC_FAILED_REFERENCE,
+      status: "failed",
+      createdAt: FAKE_REFUND_CREATED_AT,
+    });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 先断言别的 Job 恰好收到 1 条，再断言失败那单 0 条
+    expect(notificationsOf(notifier)).toEqual([
+      { userId: "r2", event: { kind: "jobRefunded", jobId: other.job.id } },
+    ]);
+    // parts 照常三行落库（失败那笔的 part 也落了）、没有差额
+    const parts = await repo.listGatewayRefundParts([paid.job.id]);
+    expect(
+      parts.map((part) => part.amount).sort((a, b) => a - b),
+    ).toEqual([1_262, 3_573, 10_500]);
+    expect(parts.map((part) => part.reference)).toContain(
+      SYNC_FAILED_REFERENCE,
+    );
+    expect(
+      (await repo.listGatewayRefundOutcomes([paid.job.id])).shortfalls,
+    ).toEqual([]);
+    // events 恰好一行：失败那笔
+    const events = await repo.listGatewayRefundEvents();
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      refundId: SYNC_FAILED_REFERENCE,
+      origin: "platform",
+      status: "failed",
+    });
+  });
+
+  it("同一轮里别的 Job 照常发 jobRefunded：同步 failed 只挡它自己的 Job（#2974）", async () => {
+    const { clock, repo, marketplace, payments, notifier } = await setup();
+    const first = await publishPaid(marketplace, payments, "r1");
+    const second = await publishPaid(marketplace, payments, "r2");
+    await marketplace.cancelJob("r1", first.job.id);
+    await marketplace.cancelJob("r2", second.job.id);
+    // 先派发的第一张 Job 的 Secured Amount 同步回 failed，其余三笔照常
+    vi.spyOn(payments, "refund").mockResolvedValueOnce({
+      reference: SYNC_FAILED_REFERENCE,
+      status: "failed",
+      createdAt: FAKE_REFUND_CREATED_AT,
+    });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 先断言别的 Job 恰好收到 1 条（否则下面的 0 条可能是整轮没发），
+    // 再断言失败那单 0 条
+    expect(notificationsOf(notifier)).toEqual([
+      { userId: "r2", event: { kind: "jobRefunded", jobId: second.job.id } },
+    ]);
+    // 失败那单的记录照常落库（两条），事件恰好一条
+    expect((await repo.listGatewayRefundEntryIds()).size).toBe(4);
+    expect(await repo.listGatewayRefundEvents()).toHaveLength(1);
+    expect(await repo.listGatewayRefundEvents()).toMatchObject([
+      { refundId: SYNC_FAILED_REFERENCE, status: "failed" },
+    ]);
+  });
+
+  it("同步 failed 的事件写入抛错只打一行日志：不算派发失败、告警不发、同轮另一 Job 照常发（#2974）", async () => {
+    const { clock, repo, marketplace, payments, notifier } = await setup();
+    const first = await publishPaid(marketplace, payments, "r1");
+    const second = await publishPaid(marketplace, payments, "r2");
+    await marketplace.cancelJob("r1", first.job.id);
+    await marketplace.cancelJob("r2", second.job.id);
+    vi.spyOn(payments, "refund").mockResolvedValueOnce({
+      reference: SYNC_FAILED_REFERENCE,
+      status: "failed",
+      createdAt: FAKE_REFUND_CREATED_AT,
+    });
+    vi.spyOn(repo, "recordGatewayRefundEvent").mockRejectedValueOnce(
+      new Error("event insert failed"),
+    );
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 别的 Job 照常发（先断言它，再断言失败那单的 0 条）
+    expect(notificationsOf(notifier)).toEqual([
+      { userId: "r2", event: { kind: "jobRefunded", jobId: second.job.id } },
+    ]);
+    // 失败那单的分录照常落库、事件落不了
+    expect((await repo.listGatewayRefundEntryIds()).size).toBe(4);
+    expect(await repo.listGatewayRefundEvents()).toHaveLength(0);
+    // 日志恰好一行，只带分录 id 与退款号、错误类型名，不带金额与错误
+    // message；告警不发（写入没成功，不算「首次转失败」落库）
+    expect(error.mock.calls).toHaveLength(1);
+    expect(error.mock.calls[0]![0]).toMatch(
+      /^refund event record failed for entry .+ \(reference re_sync_failed_1\): Error$/,
+    );
+    expect(error.mock.calls[0]![0]).not.toContain("insert failed");
+    expect(
+      error.mock.calls.filter((call) =>
+        String(call[0]).startsWith("[ops-alert]"),
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("同步 failed 首次转失败告警财务恰好一次：只带退款号、PaymentIntent 与发起方，不带金额与 userId（#2974）", async () => {
+    const { clock, repo, marketplace, payments } = await setup();
+    const paid = await publishPaid(marketplace, payments, "r1");
+    await marketplace.cancelJob("r1", paid.job.id);
+    vi.spyOn(payments, "refund").mockResolvedValueOnce({
+      reference: SYNC_FAILED_REFERENCE,
+      status: "failed",
+      createdAt: FAKE_REFUND_CREATED_AT,
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 事件落库成功才告警，恰好一次；字段顺序即 opsAlert 的输出顺序
+    expect(error.mock.calls).toHaveLength(1);
+    expect(error.mock.calls[0]![0]).toBe(
+      `[ops-alert] refund-failed refundId=${SYNC_FAILED_REFERENCE} paymentIntentId=${paid.intentId} origin=platform`,
+    );
+    // 事件按失败路径落库
+    expect(await repo.listGatewayRefundEvents()).toMatchObject([
+      { refundId: SYNC_FAILED_REFERENCE, origin: "platform", status: "failed" },
+    ]);
+  });
+
+  it("同步 failed 的已退口径回扣：落库记录在，但 funding source 的 refunded 不计这笔（#2974）", async () => {
+    const { clock, repo, marketplace, payments } = await setup();
+    const paid = await publishPaid(marketplace, payments, "r1");
+    await marketplace.cancelJob("r1", paid.job.id);
+    // Secured Amount（10,000）同步 failed、Service Fee（500）照常
+    vi.spyOn(payments, "refund").mockResolvedValueOnce({
+      reference: SYNC_FAILED_REFERENCE,
+      status: "failed",
+      createdAt: FAKE_REFUND_CREATED_AT,
+    });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 记录在：同一 PaymentIntent 落了两笔退款记录（10,000 + 500）
+    const outcomes = await repo.listGatewayRefundOutcomes([paid.job.id]);
+    expect(
+      outcomes.refunds
+        .filter((refund) => refund.paymentIntentId === paid.intentId)
+        .reduce((sum, refund) => sum + refund.amount, 0),
+    ).toBe(10_500);
+    // 事件口径回扣：failed 且退款号是落库记录的 10,000 不算已退，
+    // funding source 的 refunded 只剩 Service Fee 那笔 500（不回扣的话
+    // 是 10,500）
+    const sources = (await repo.getJobFundingSources([paid.job.id])).get(
+      paid.job.id,
+    );
+    const initial = sources?.find(
+      (source) => source.kind === "initial_payment",
+    );
+    expect(initial).toBeDefined();
+    expect(initial!.refunded).toBe(500);
   });
 });
