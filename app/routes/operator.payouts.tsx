@@ -1,6 +1,7 @@
 // Operator 打款页（#374 只读部分 + #375 执行打款）：三张统计卡（待打款
 // 总额、待打款 Worker 数、上次打款时间）、缺银行账户提醒、Payout 历史表格
-// 与「执行打款」（二次确认弹窗 → POST 本路由的 action 调 runPayout）。
+// 与「执行打款」（二次确认弹窗 → POST 本路由，显式 intent=runPayout 才
+// 调 runPayout，PERM-047）。
 // 财务门禁（ADR 0006）：布局 loader 只挡非 Operator，这里 loader / action
 // 都自己 requireOperator(request, "finance")（loader 并行执行，见
 // app/routes.ts 注释）。
@@ -240,9 +241,9 @@ function payoutErrorCode(actionData: unknown): PayoutActionError | undefined {
 
 export async function action({ request }: Route.ActionArgs) {
   // 检查顺序固定（票面 Watch out）：跨站 → 权限 → intent 分流 →（发放
-  // 分支）→ runPayout，任何拒绝都发生在写库之前。403 要 throw
-  // 交给 root ErrorBoundary：return 裸 Response 会变成 actionData，组件
-  // 里取属性就 500（#226）。
+  // 分支）→ runPayout，任何拒绝（403 / 400）都发生在写库之前。403 要
+  // throw 交给 root ErrorBoundary：return 裸 Response 会变成 actionData，
+  // 组件里取属性就 500（#226）。
   const forbidden = rejectCrossSitePost(request);
   if (forbidden) {
     throw forbidden;
@@ -250,44 +251,44 @@ export async function action({ request }: Route.ActionArgs) {
   const user = await requireOperator(request, "finance");
   const commands = commandsFor(user, getServerMarketplace());
   const form = await readFormIfPresent(request);
-  // intent 严格取值（getAll，写法同 worker.me.tsx）：0 个 → 原打款分支；
-  // 恰好 1 个 "grantBonus" → 发放；其他（重复键、File、未知值）→ 400
-  // 不写库，伪造 intent 的表单不能落进任何一个分支。
+  // intent 严格取值（getAll，写法同 worker.me.tsx）：只有恰好 1 个
+  // "grantBonus" → 发放、恰好 1 个 "runPayout" → 打款；其余（没有
+  // intent、重复键、File、未知值）一律 400 不写库（PERM-047）——执行
+  // 打款是资金动作，只认显式意图，不再把「缺 intent」当成打款。
   const intents = form?.getAll("intent") ?? [];
   if (intents.length === 1 && intents[0] === "grantBonus") {
     return grantBonus(form!, commands);
   }
-  if (intents.length > 0) {
-    return data(null, { status: 400 });
-  }
-  // 生产环境照样能跑（#1309，ADR 0015）：runPayout 只生成「待转账」批次
-  // 并记 PAYOUT_PENDING，不调支付网关，不再按网关可用性挡 503。
-  try {
-    await commands.runPayout();
-    return data(null);
-  } catch (error) {
-    // 没有应付（或应付的 Worker 都没有银行账户，#1308）：core 在
-    // exclusive("payout") 锁内判断，不写批次、不记账（#375）。并发 /
-    // 重复提交的后到者也走这里，不能在锁外先查余额。
-    if (isNothingToPayError(error)) {
-      return data({ error: "nothingToPay" }, { status: 409 });
+  if (intents.length === 1 && intents[0] === "runPayout") {
+    // 生产环境照样能跑（#1309，ADR 0015）：runPayout 只生成「待转账」批次
+    // 并记 PAYOUT_PENDING，不调支付网关，不再按网关可用性挡 503。
+    try {
+      await commands.runPayout();
+      return data(null);
+    } catch (error) {
+      // 没有应付（或应付的 Worker 都没有银行账户，#1308）：core 在
+      // exclusive("payout") 锁内判断，不写批次、不记账（#375）。并发 /
+      // 重复提交的后到者也走这里，不能在锁外先查余额。
+      if (isNothingToPayError(error)) {
+        return data({ error: "nothingToPay" }, { status: 409 });
+      }
+      // 中途失败（如账本写入失败）：批次行和账本条目由 Repository 在同一个
+      // 事务里写入，失败时整批不落、不留半截；不吞错——细节进日志供排查，
+      // 页面只拿到错误码。
+      console.error(
+        `[operator.payouts] runPayout failed: ${formatErrorForLog(error)}`,
+      );
+      return data({ error: "payoutFailed" }, { status: 502 });
     }
-    // 中途失败（如账本写入失败）：批次行和账本条目由 Repository 在同一个
-    // 事务里写入，失败时整批不落、不留半截；不吞错——细节进日志供排查，
-    // 页面只拿到错误码。
-    console.error(
-      `[operator.payouts] runPayout failed: ${formatErrorForLog(error)}`,
-    );
-    return data({ error: "payoutFailed" }, { status: 502 });
   }
+  return data(null, { status: 400 });
 }
 
-/** 打款页的两种 POST 形状（#1223 decided 评论选项 A）：确认弹窗的
- *  fetcher.submit(null, …) 与既有测试都不带请求体、不带 Content-Type，
- *  request.formData() 对它们会抛。有表单 Content-Type 才读请求体取
- *  intent；其余（无请求体、application/json、text/plain——formData()
- *  对后两者也会抛）按「没有 intent」走原打款分支。readFormData 只在
- *  会成功的形状上调用，畸形表单体仍统一收口 400。 */
+/** 打款页只对表单形状的 POST 读 intent（PERM-047，推翻 #1223 decided
+ *  评论选项 A 的「缺 intent 兜底打款」）：request.formData() 对无请求体、
+ *  application/json、text/plain 会抛，这些形状按「没有 intent」处理 →
+ *  0 个 intent → 400。readFormData 只在会成功的形状上调用，畸形表单体
+ *  仍统一收口 400。 */
 async function readFormIfPresent(
   request: Request,
 ): Promise<FormData | undefined> {
@@ -786,7 +787,8 @@ export default function OperatorPayoutsPage() {
   // 防重复提交靠这一处状态，不在弹窗里另做。
   const submitting = fetcher.state !== "idle";
 
-  // action 只返回 data(null)（成功）或错误码。
+  // action 成功与 400（PERM-047，界面上不提示）都返回 data(null)，只有
+  // 失败带错误码。
   const errorCode = payoutErrorCode(fetcher.data);
 
   const columns: DataTableColumn<PayoutRow>[] = [
@@ -874,11 +876,15 @@ export default function OperatorPayoutsPage() {
         confirmLabel={`${t(lang, "operator.payouts.confirm.buttonPrefix")}${formatNzd(payoutTotal, lang)}`}
         cancelLabel={t(lang, "common.ui.cancel")}
         onConfirm={() =>
-          // action 要显式给 "."（提交到本路由）：target 传 null 时
-          // getFormSubmissionInfo 解析不出 action，POST 根本发不出去
-          //（requester.jobs.$jobId.tsx 同款注释）。提交后 fetcher 自动
-          // revalidate loader，统计卡与历史表格随之刷新。
-          fetcher.submit(null, { method: "post", action: "." })
+          // 执行打款要显式 intent=runPayout（PERM-047）：action 只认这个
+          // 意图，空 POST 一律 400 不生成批次。action 仍要显式给 "."（提交
+          // 到本路由）：不传时 getFormSubmissionInfo 解析不出 action，POST
+          // 根本发不出去（requester.jobs.$jobId.tsx 同款注释）。提交后
+          // fetcher 自动 revalidate loader，统计卡与历史表格随之刷新。
+          fetcher.submit(
+            { intent: "runPayout" },
+            { method: "post", action: "." },
+          )
         }
       >
         <p>
