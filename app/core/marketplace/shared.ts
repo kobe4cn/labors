@@ -1,5 +1,6 @@
 // Marketplace 多个业务模块共用的内部辅助：完成 Acceptance、解析 Requester 侧通知收件人（#466 从 marketplace.ts 拆出）。
 
+import type { Lang } from "../../i18n";
 import { DEFAULT_NO_SHOW_GRACE_MINUTES, noShowGraceMinutesOf } from "../no-show";
 import { workerPayableOnAcceptance } from "../payable";
 import type {
@@ -288,13 +289,15 @@ export async function adminsOf(
  * 日志只写调用方给的 label（job / assignment id）与错误名、AWS Reason
  * 枚举（smsFailureLabel），不写手机号（隐私红线）；不打印 error.message：
  * 短信服务商的错误文本常带收件号码。
- * message 由调用方保证不带手机号等个人数据。
+ * message 是按收件人语言取正文的函数（G3 JOB-050，写法同
+ * sms-notifier 的 `user.lang ?? "en"`）：Organization 的多个收件人各按
+ * 自己的 lang 收到；调用方保证正文不带手机号等个人数据。
  */
 export async function sendSmsToRequesterSide(
   ctx: MarketplaceContext,
   requesterId: string,
   jobId: string,
-  message: string,
+  message: (lang: Lang) => string,
   failureLogLabel: string,
 ): Promise<boolean> {
   const { repo, sms } = ctx;
@@ -306,7 +309,7 @@ export async function sendSmsToRequesterSide(
       continue;
     }
     try {
-      await sms.sendSms(requester.phone, message);
+      await sms.sendSms(requester.phone, message(requester.lang ?? "en"));
     } catch (error) {
       console.error(`${failureLogLabel}: ${smsFailureLabel(error)}`);
       continue;
