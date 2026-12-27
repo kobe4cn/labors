@@ -138,7 +138,7 @@ describe("requesterJobRows", () => {
   // #2661：No-show 判定后一条 Job 可能同时有 withdrawn + noShowAt 的
   // 旧行（A1）和新 Grab 行（A2）。行的「当前 Assignment」与详情 loader
   // 的 currentAssignmentForJob 同口径，只在 Job 回 open（重新放出、
-  // 还没人再 Grab）时把 A1 当没有。
+  // 还没人再 Grab）或放出后过期（expired，REF-012）时把 A1 当没有。
   describe("No-show 之后的当前 Assignment（#2661）", () => {
     const noShowA1 = {
       status: "withdrawn" as const,
@@ -180,6 +180,17 @@ describe("requesterJobRows", () => {
       );
 
       expect(rows.find((row) => row.id === "job-1")?.status).toBe("expired");
+    });
+
+    it("Job expired 但当前 Assignment 没有 noShowAt：照旧取 Assignment 的状态（排除只认 No-show 行）", () => {
+      const rows = requesterJobRows(
+        "requester-1",
+        [job({ id: "job-1", status: "expired" })],
+        [assignment({ id: "a-1", jobId: "job-1", status: "withdrawn" })],
+        [],
+      );
+
+      expect(rows.find((row) => row.id === "job-1")?.status).toBe("withdrawn");
     });
 
     it("重新放出后又被另一个 Worker Grab：行指向 A2，状态取 A2 的 grabbed", () => {

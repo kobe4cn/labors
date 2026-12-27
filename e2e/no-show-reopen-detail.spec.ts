@@ -127,7 +127,7 @@ async function takeShot(
   page: Page,
   viewport: Viewport,
   dpr: number,
-  options: { focus?: Locator; alsoVisible?: Locator[] } = {},
+  options: { focus?: Locator; alsoVisible?: Locator[]; mask?: Locator[] } = {},
 ): Promise<void> {
   const file = testInfo.outputPath(name);
   if (options.focus !== undefined) {
@@ -138,7 +138,7 @@ async function takeShot(
       await expect(locator).toBeInViewport();
     }
   }
-  await page.screenshot({ path: file });
+  await page.screenshot({ path: file, mask: options.mask });
   const size = await pngSize(file);
   expect(size.width, name).toBe(Math.round(viewport.width * dpr));
   expect(size.height, name).toBe(Math.round(viewport.height * dpr));
@@ -471,7 +471,7 @@ test.describe.serial("重新放出后的详情页", () => {
 
   test("重新放出后没人再 Grab、到点过期：详情页 Expired、无工人卡、退款卡 Refunded 三项，My jobs 与运营列表都是 Expired（#3129，REF-012）", async ({
     browser,
-  }) => {
+  }, testInfo) => {
     test.setTimeout(180_000);
     if ((await rawRepo.getUser(EXPIRY_WORKER_ID)) === undefined) {
       await rawRepo.createUser({
@@ -582,6 +582,61 @@ test.describe.serial("重新放出后的详情页", () => {
       ).toHaveCount(0);
     } finally {
       await context.close();
+    }
+
+    // 两机型中文截图：My jobs 列表与详情页各一张，状态都是「已过期」、
+    // 没有「工人已退出」。
+    for (const device of DEVICES) {
+      const shotContext = await browser.newContext({
+        viewport: device.viewport,
+        deviceScaleFactor: device.dpr,
+        storageState: requesterState,
+      });
+      try {
+        const page = await shotContext.newPage();
+        await page.goto("/requester/jobs");
+        await switchLang(page, "zh-CN", "/requester/jobs");
+        await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
+        const zhRow = page
+          .getByRole("listitem")
+          .filter({ has: page.locator(`a[href="${detailPath}"]`) });
+        await expect(zhRow).toHaveCount(1);
+        const zhRowStatus = zhRow.getByText("已过期", { exact: true });
+        await expect(zhRowStatus).toBeVisible();
+        await expect(
+          zhRow.getByText("工人已退出", { exact: true }),
+        ).toHaveCount(0);
+        await takeShot(
+          testInfo,
+          `nosrd-3129-${device.key}-zh-CN-list.png`,
+          page,
+          device.viewport,
+          device.dpr,
+          { focus: zhRowStatus },
+        );
+
+        await page.goto(detailPath);
+        const zhBadge = page
+          .getByRole("heading", { level: 1 })
+          .getByText("已过期", { exact: true });
+        await expect(zhBadge).toBeVisible();
+        await expect(page.getByText("工人已退出", { exact: true })).toHaveCount(
+          0,
+        );
+        await takeShot(
+          testInfo,
+          `nosrd-3129-${device.key}-zh-CN-detail.png`,
+          page,
+          device.viewport,
+          device.dpr,
+          // 地址（门牌）打码，截图不带门牌。
+          { focus: zhBadge, mask: [page.getByText("Smoke Test Lane")] },
+        );
+        // 切回 English，不影响别的用例。
+        await switchLang(page, "en", detailPath);
+      } finally {
+        await shotContext.close();
+      }
     }
 
     // 运营 Job 列表（发布时间倒序，这张刚发布的单在第一页）：Expired，
