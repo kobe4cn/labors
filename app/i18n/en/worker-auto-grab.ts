@@ -38,6 +38,14 @@ export default {
   "worker.autoGrab.field.endTime": "End time",
   "worker.autoGrab.field.timeHelp":
     "24-hour HH:MM, New Zealand local time.",
+  // 时段模式（#3114）：跟随可工作时间（Availability）或自定义每周时段。
+  "worker.autoGrab.slotMode.follow": "Follow my availability",
+  "worker.autoGrab.slotMode.custom": "Custom",
+  "worker.autoGrab.slotMode.edit": "Edit",
+  "worker.autoGrab.slotMode.followMissing":
+    "You haven't set your availability yet; while following, there is no time restriction.",
+  // 摘要里同一天多段之间的分隔符（星期的时区口径见可工作时间设置页）。
+  "worker.autoGrab.slotMode.summaryJoiner": ", ",
   // 与平台上限的关系
   "worker.autoGrab.field.dailyCap": "Daily auto-grab cap",
   "worker.autoGrab.field.dailyCapHelp":

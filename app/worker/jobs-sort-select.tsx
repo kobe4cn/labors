@@ -20,18 +20,21 @@ export function JobsSortSelect({
   lang,
   sort,
   view,
+  available,
 }: {
   lang: Lang;
   sort: JobSort;
   view: JobView;
+  /** 「只看我有空的」（#3116）：开着时经 hidden input 保留（同 view）。 */
+  available?: boolean;
 }) {
   return (
     <Form method="get" className="flex items-center gap-2">
-      {/* 可见标签「排序」/「Sort」（票面要求下拉前有标签，选项用精简文案
-          才读得通）；select 另带同名 aria-label，可访问名不依赖 label 的
-          包裹关系。 */}
-      <label className="flex items-center gap-2">
-        <span className="text-sm text-muted-foreground">
+      {/* 标签「排序」/「Sort」（#3116 起视觉隐藏，sr-only 保留给读屏：
+          工具行多了「只看我有空的」开关，393 宽下要挤在一行）；select
+          另带同名 aria-label，可访问名不依赖 label 的包裹关系。 */}
+      <label className="flex items-center">
+        <span className="sr-only">
           {t(lang, "worker.jobs.sort.compactLabel")}
         </span>
         <select
@@ -53,11 +56,13 @@ export function JobsSortSelect({
           ))}
         </select>
       </label>
-      {/* view 只在非默认时进表单；sort 恒有值（select 本身就是表单字段）。
-          放在 select 之后：原生 GET 提交按 DOM 字段序拼 URL，这样两条
-          路径（onChange 的 requestSubmit、无 JS 的按钮提交）产出的参数
-          顺序都和 jobsHref 一致（sort 在前）。 */}
+      {/* view / available（#3116）只在非默认时进表单；sort 恒有值（select
+          本身就是表单字段）。放在 select 之后：原生 GET 提交按 DOM 字段
+          序拼 URL，这样两条路径（onChange 的 requestSubmit、无 JS 的按钮
+          提交）产出的参数顺序都和 jobsHref 一致（sort、view、available）。
+          不带 page：切排序天然回到第 1 页。 */}
       {view !== "list" && <input type="hidden" name="view" value={view} />}
+      {available && <input type="hidden" name="available" value="1" />}
       {/* noscript 退路（#2440 同款）：禁用 JS 时 onChange 不触发，靠这个
           按钮提交。启用 JS 的浏览器里不可见、不可点。 */}
       <noscript>

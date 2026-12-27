@@ -981,6 +981,271 @@ describe("/worker/jobs loader：分页（#3089，STR-017 2/2）", () => {
   });
 });
 
+describe("/worker/jobs loader：只看我有空的（#3116，Availability 7/10）", () => {
+  // 夹具时钟 2027-01-10T08:00Z（NZ 周日 21:00，NZDT +13）。「下周一」=
+  // 本地 2027-01-11（09:00 本地 = 2027-01-10T20:00Z），「下下周一」=
+  // 2027-01-18。判定口径见 worker/available-jobs.ts 的
+  // jobFitsWorkerSchedule（#3115）：可工作时间 + 进行中单不重叠，
+  // 半开区间首尾相接不算冲突。
+  const KEEP_MON_9_11 = {
+    start: new Date("2027-01-10T20:00:00Z"),
+    end: new Date("2027-01-10T22:00:00Z"),
+  };
+  const OUT_OF_HOURS_MON_16_18 = {
+    start: new Date("2027-01-11T03:00:00Z"),
+    end: new Date("2027-01-11T05:00:00Z"),
+  };
+  const OVERLAP_MON_14_16 = {
+    start: new Date("2027-01-11T01:00:00Z"),
+    end: new Date("2027-01-11T03:00:00Z"),
+  };
+  const UNAVAILABLE_MON_9_11 = {
+    start: new Date("2027-01-17T20:00:00Z"),
+    end: new Date("2027-01-17T22:00:00Z"),
+  };
+  // 进行中单：下周一 13:00–15:00 本地 = 2027-01-11T00:00Z–02:00Z。
+  const BUSY_MON_13_15 = {
+    start: new Date("2027-01-11T00:00:00Z"),
+    end: new Date("2027-01-11T02:00:00Z"),
+  };
+
+  /** worker-1 的日程：周一 08:00–17:00 本地，下下周一（2027-01-18）不可用。
+   *  seedWorkerRouteUsers 幂等（已有用户跳过），saveWorkerAvailability 要求
+   *  用户先存在，顺手在这里种。 */
+  async function saveWorker1Schedule(): Promise<void> {
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await workerRouteState.repo!.saveWorkerAvailability({
+      workerId: "worker-1",
+      weekly: [{ day: 1, start: "08:00", end: "17:00" }],
+      unavailableDates: ["2027-01-18"],
+    });
+  }
+
+  /** 票面四张开放单：留 1（时段内）、去 3（超时段 / 撞进行中单 / 不可用日）。 */
+  async function seedFourOpenJobs(): Promise<{
+    kept: Job;
+    allIds: string[];
+  }> {
+    const repo = workerRouteState.repo!;
+    const kept = await seedOpenJob(repo, undefined, {
+      timeWindow: KEEP_MON_9_11,
+    });
+    const outOfHours = await seedOpenJob(repo, undefined, {
+      timeWindow: OUT_OF_HOURS_MON_16_18,
+    });
+    const overlapping = await seedOpenJob(repo, undefined, {
+      timeWindow: OVERLAP_MON_14_16,
+    });
+    const unavailableDate = await seedOpenJob(repo, undefined, {
+      timeWindow: UNAVAILABLE_MON_9_11,
+    });
+    return {
+      kept,
+      allIds: [kept.id, outOfHours.id, overlapping.id, unavailableDate.id],
+    };
+  }
+
+  /** 给 worker-1 造一张进行中单（下周一 13–15 本地）：建单后直接走仓库层
+   *  Grab（grabbed 在 IN_PROGRESS_STATUSES 里，占时间窗），不经 marketplace
+   *  校验（同 seedClaimedAssignment）。 */
+  async function seedBusyWindow(): Promise<void> {
+    const repo = workerRouteState.repo!;
+    const job = await seedOpenJob(repo, undefined, {
+      timeWindow: BUSY_MON_13_15,
+    });
+    const claimed = await repo.claimJob(
+      job.id,
+      "worker-1",
+      new Date("2027-01-10T09:00:00Z"),
+    );
+    if (claimed === undefined) {
+      throw new Error(`claimJob(${job.id}, worker-1) 意外返回 undefined`);
+    }
+  }
+
+  it("工人设了周一 08:00–17:00、下周一 13–15 有进行中单、下下周一不可用：?available=1 只留时段内的那张、total 1；不带参数四张都在", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await saveWorker1Schedule();
+    await seedBusyWindow();
+    const { kept, allIds } = await seedFourOpenJobs();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const filtered = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }, "?available=1"),
+    )) as { rows: Array<{ id: string }>; total: number; page: number };
+
+    expect(filtered.rows.map((row) => row.id)).toEqual([kept.id]);
+    expect(filtered.total).toBe(1);
+    // 页码与总数都按过滤后的结果算：过滤后只剩 1 张，越界页码压回第 1 页。
+    const overflow = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }, "?available=1&page=5"),
+    )) as { rows: Array<{ id: string }>; total: number; page: number };
+    expect(overflow.page).toBe(1);
+    expect(overflow.total).toBe(1);
+    expect(overflow.rows.map((row) => row.id)).toEqual([kept.id]);
+
+    // 不带参数：过滤不生效，四张都在（进行中单本身是 grabbed，不在列表）。
+    const all = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as { rows: Array<{ id: string }>; total: number };
+    expect(all.total).toBe(4);
+    expect(new Set(all.rows.map((row) => row.id))).toEqual(
+      new Set(allIds),
+    );
+  });
+
+  it("?available=1&view=map 与 ?available=1 返回的 rows 相同（列表与地图同一份过滤结果）", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await saveWorker1Schedule();
+    await seedBusyWindow();
+    await seedFourOpenJobs();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const list = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }, "?available=1"),
+    )) as { rows: unknown[] };
+    const map = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }, "?available=1&view=map"),
+    )) as { rows: unknown[] };
+
+    expect(list.rows).toHaveLength(1);
+    expect(map.rows).toEqual(list.rows);
+  });
+
+  it("查库次数不随开放单数增长：1 张与 5 张开放单时整份 repo 调用相同，getWorkerAvailability 与 listInProgressAssignmentWindows 各 1 次", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    await saveWorker1Schedule();
+    await seedBusyWindow();
+    // 留在时段内的那张：过滤后非空，计数断言不空过。
+    const kept = await seedOpenJob(repo, undefined, {
+      timeWindow: KEEP_MON_9_11,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 造数的调用不计入：换上 proxy 后每次跑 loader 之前清零（写法同
+    // 开放阶段的 #2474 计数用例）。
+    const repoCounted = countingProxy(workerRouteState.repo!);
+    workerRouteState.repo = repoCounted.proxy;
+    const runLoader = async () => {
+      repoCounted.reset();
+      return (await loader(
+        jobsLoaderArgs({ Cookie: cookie }, "?available=1"),
+      )) as { rows: Array<{ id: string }>; total: number };
+    };
+
+    const withOneRows = await runLoader();
+    expect(withOneRows.rows.map((row) => row.id)).toEqual([kept.id]);
+    const withOne = { ...repoCounted.calls };
+
+    for (let slot = 1; slot < 5; slot++) {
+      await seedOpenJob(workerRouteState.repo!, undefined, {
+        timeWindow: KEEP_MON_9_11,
+        slot,
+      });
+    }
+    const withFiveRows = await runLoader();
+    expect(withFiveRows.total).toBe(5);
+    expect(withFiveRows.rows).toHaveLength(5);
+    const withFive = { ...repoCounted.calls };
+
+    expect(withOne).toEqual(withFive);
+    // 明确锁定关键三项：availability、进行中时间窗各查一次（不随开放单
+    // 数增长），分页命令一次。
+    expect(withFive.getWorkerAvailability).toBe(1);
+    expect(withFive.listInProgressAssignmentWindows).toBe(1);
+    expect(withFive.listOpenJobs).toBe(1);
+  });
+
+  it("未设置可工作时间：?available=1 只去掉与进行中单重叠的单，并返回 noSchedule；不带参数不过滤、noSchedule false", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // 撞进行中单的与不撞的各一张：默认窗（下周一本地 9–11 的次日 = UTC
+    // 01-11T20:00Z）不与进行中单（01-11T00–02Z）重叠。
+    await seedBusyWindow();
+    const overlapping = await seedOpenJob(workerRouteState.repo!, undefined, {
+      timeWindow: OVERLAP_MON_14_16,
+    });
+    const free = await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const filtered = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }, "?available=1"),
+    )) as {
+      rows: Array<{ id: string }>;
+      total: number;
+      noSchedule: boolean;
+    };
+
+    expect(filtered.rows.map((row) => row.id)).toEqual([free.id]);
+    expect(filtered.total).toBe(1);
+    expect(filtered.noSchedule).toBe(true);
+
+    const all = (await loader(jobsLoaderArgs({ Cookie: cookie }))) as {
+      rows: Array<{ id: string }>;
+      noSchedule: boolean;
+    };
+    expect(all.noSchedule).toBe(false);
+    expect(all.rows.map((row) => row.id)).toContain(overlapping.id);
+  });
+
+  it("weekly 为空的已存记录与未设置等价：noSchedule true，只剩进行中单冲突检查", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await workerRouteState.repo!.saveWorkerAvailability({
+      workerId: "worker-1",
+      weekly: [],
+      unavailableDates: ["2027-01-18"],
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }, "?available=1"),
+    )) as { noSchedule: boolean };
+
+    expect(result.noSchedule).toBe(true);
+  });
+
+  it.each([
+    ["?available=true"],
+    ["?available=0"],
+    // 尾随空格写成 %20：字面空格会被 URL 解析器整体剥掉，到不了参数
+    // 解析（显式编码的才是在测我们自己的精确匹配）。
+    ["?available=1%20"],
+    ["?available=%201"],
+    ["?available=on"],
+    ["?available="],
+  ] as const)(
+    "%s：只认精确的 available=1，其余值当关（不过滤、不多查）",
+    async (query) => {
+      const { loader, commitLogin } = await loadJobs();
+      await saveWorker1Schedule();
+      await seedBusyWindow();
+      await seedFourOpenJobs();
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      // 「不多查」也要锁住：开关没开时 availability 与进行中时间窗整段
+      // 不查（造数调用在 proxy 换上后 reset 掉，计数只剩本次 loader）。
+      const repoCounted = countingProxy(workerRouteState.repo!);
+      workerRouteState.repo = repoCounted.proxy;
+      repoCounted.reset();
+      const result = (await loader(
+        jobsLoaderArgs({ Cookie: cookie }, query),
+      )) as { rows: unknown[]; total: number; noSchedule: boolean };
+
+      expect(result.total).toBe(4);
+      expect(result.noSchedule).toBe(false);
+      expect(Object.hasOwn(repoCounted.calls, "getWorkerAvailability")).toBe(
+        false,
+      );
+      expect(
+        Object.hasOwn(repoCounted.calls, "listInProgressAssignmentWindows"),
+      ).toBe(false);
+    },
+  );
+});
+
 describe("/worker/jobs loader：标题译文（#808）", () => {
   it("阅读者语言与原文不同：行带 translatedTitle，Translator 收到标题与目标语言", async () => {
     const translator = new RecordingTranslator();

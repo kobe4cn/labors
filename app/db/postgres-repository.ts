@@ -1,6 +1,6 @@
 import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, like, lt, lte, ne, notExists, notInArray, notLike, or, sql, type SQL } from "drizzle-orm";
 import { alias, unionAll } from "drizzle-orm/pg-core";
-import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
+import { drizzle } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
 import type { Lang } from "../i18n";
@@ -130,7 +130,8 @@ import {
   encryptBankAccountNumber,
 } from "../worker/bank-account-crypto.server";
 import { maskNzBankAccount } from "../worker/bank-account";
-import { notifyJobListChanged } from "./job-events";
+import { JOB_OPENED_CHANNEL, notifyJobListChanged } from "./job-events";
+import { currentAmbientTx, type Db } from "./ambient-transaction";
 import * as schema from "./schema";
 
 /**
@@ -143,8 +144,6 @@ import * as schema from "./schema";
  * 并发的第二个事务会被行锁挡住，等第一个提交后重新检查条件、更新 0 行，
  * 于是只有一次成功。账本没有 update / delete（表级触发器强制只插入）。
  */
-
-type Db = NodePgDatabase<typeof schema>;
 
 /**
  * exclusive 用的双 int 形式 advisory lock 的命名空间。与 migrate.ts 的
@@ -1217,7 +1216,8 @@ class AssignmentConditionFailedError extends Error {
 }
 
 export class PostgresRepository implements Repository {
-  private readonly db: Db;
+  /** 没有环境事务时的执行器；有环境事务时经下面的 getter 转入 tx。 */
+  private readonly baseDb: Db;
   private readonly pool: Pool;
   /** 进程内每 key 一条 promise 链（同 fake 写法），先串行再去抢数据库锁。 */
   private readonly exclusiveTurns = new Map<
@@ -1227,7 +1227,25 @@ export class PostgresRepository implements Repository {
 
   constructor(pool: Pool) {
     this.pool = pool;
-    this.db = drizzle(pool, { schema });
+    this.baseDb = drizzle(pool, { schema });
+  }
+
+  /**
+   * 业务写统一走这个 getter：runAudited（#3173）把事务执行器放进
+   * AsyncLocalStorage，环境事务里所有 this.db 的写（含 this.db.transaction
+   * 的原子段）都落在外层 tx 上（savepoint），与审计行同事务提交 / 回滚
+   * （ADR 0027「存储」）。不在环境事务里时就是 baseDb，行为不变。
+   *
+   * 两个已知局限（本票不修，写在这里由各领域票自查）：
+   * - 环境事务里不经 savepoint 的语句一旦失败，tx 进入 aborted
+   *   （25P02），之后的写全部报错、整体回滚——「捕获唯一 / 外键冲突转
+   *   领域错误再继续写同事务」的路径在环境事务里不能用；
+   * - 环境事务全程占一条连接，fn 里绕过 getter 直接用 pool 的代码
+   *   （本文件只剩 withExclusiveLock 与 notify 的兜底路径）走另一条
+   *   连接，可能被外层持有的行锁挡住或借空连接池。
+   */
+  private get db(): Db {
+    return currentAmbientTx() ?? this.baseDb;
   }
 
   async saveJob(job: NewJob): Promise<Job> {
@@ -1626,7 +1644,7 @@ export class PostgresRepository implements Repository {
       return assignmentFromRow(rows[0]);
     });
     if (claimed !== undefined) {
-      await notifyJobListChanged(this.pool, jobId);
+      await this.signalJobListChanged(jobId);
     }
     return claimed;
   }
@@ -1667,7 +1685,7 @@ export class PostgresRepository implements Repository {
       moved !== undefined &&
       (moved.status !== expected.status || moved.price !== expected.price)
     ) {
-      await notifyJobListChanged(this.pool, next.id);
+      await this.signalJobListChanged(next.id);
     }
     return moved;
   }
@@ -1920,7 +1938,7 @@ export class PostgresRepository implements Repository {
     // NOTIFY 在事务提交之后才发（#1107）：failed 落成 paymentFailed
     // 不是 open 不发；事务回滚（抛错）时也收不到。
     if (settled && outcome === "succeeded") {
-      await notifyJobListChanged(this.pool, jobId);
+      await this.signalJobListChanged(jobId);
     }
     return settled;
   }
@@ -1970,7 +1988,7 @@ export class PostgresRepository implements Repository {
     });
     // NOTIFY 在事务提交之后才发（#1107）；恢复失败（0 行或回滚）不发。
     if (recovered) {
-      await notifyJobListChanged(this.pool, jobId);
+      await this.signalJobListChanged(jobId);
     }
     return recovered;
   }
@@ -2451,7 +2469,7 @@ export class PostgresRepository implements Repository {
     // 涨价成功就是改价成功（价格真的变了，#2191）：提交后发 NOTIFY；
     // 条件没够着、记账失败回滚（changed 为 undefined 或抛错）不发。
     if (changed !== undefined && changed.price !== expected.price) {
-      await notifyJobListChanged(this.pool, changed.id);
+      await this.signalJobListChanged(changed.id);
     }
     return changed;
   }
@@ -2684,7 +2702,7 @@ export class PostgresRepository implements Repository {
     // 的转移，#1153 之后 jobTo 还可能是 expired / cancelled，这两种
     // 不发；条件不符回滚（moved 为 undefined）更不发。
     if (moved !== undefined && jobTo === "open") {
-      await notifyJobListChanged(this.pool, next.jobId);
+      await this.signalJobListChanged(next.jobId);
     }
     return moved;
   }
@@ -6161,10 +6179,49 @@ export class PostgresRepository implements Repository {
     return rows.length === 0 ? undefined : rows[0].attempts;
   }
 
+  /**
+   * 抢单列表变化的 NOTIFY（#1107、#2191）：有环境事务时改在事务里发
+   * （PG 提交后才投递、回滚不投递，PROJECT.md 的 NOTIFY 约定；原来的
+   * 「提交后用独立连接发」在环境事务里等于提交前发），包一层 savepoint
+   * ——pg_notify 出错会中止整个事务，失败只记日志、不让通知失败中止
+   * 业务事务（同 notifyJobListChanged 的吞错约定）。没有环境事务时
+   * 照旧由调用方提交后用独立连接发。
+   */
+  private async signalJobListChanged(jobId: string): Promise<void> {
+    const ambient = currentAmbientTx();
+    if (ambient === undefined) {
+      await notifyJobListChanged(this.pool, jobId);
+      return;
+    }
+    try {
+      await ambient.transaction(async (sp) => {
+        await sp.execute(
+          sql`select pg_notify(${JOB_OPENED_CHANNEL}, ${jobId})`,
+        );
+      });
+    } catch (error) {
+      const name = error instanceof Error ? error.name : "unknown";
+      console.error(`notify job_opened failed (jobId=${jobId}): ${name}`);
+    }
+  }
+
   exclusive<T>(
     key: "payout" | "advance",
     fn: () => Promise<T>,
   ): Promise<T> {
+    // exclusive 有意不进环境事务（见 withExclusiveLock）：锁连接是另借
+    // 的，fn 里的业务写留在池上各自自动提交——Payout 中途失败时已转账
+    // 的账目必须留下，不能被外层回滚。在 runAudited 里调用会把「锁」
+    // 与「写」劈在两个事务里，入口直接拒绝（放在这里，连 exclusiveTurns
+    // 的进程内排队都不进）；Payout.run 的审计由资金票在命令返回后用
+    // record() 单独写。
+    if (currentAmbientTx() !== undefined) {
+      return Promise.reject(
+        new Error(
+          "exclusive 不能在 runAudited 里调用：锁事务有意不与环境事务共用连接",
+        ),
+      );
+    }
     // 必须先过这层进程内串行再拿锁：锁要占一条连接，fn 里的业务写入
     // 还要再向同一个池借连接，若同池的多个调用都挂着等锁，池会被
     // 借空而死锁。

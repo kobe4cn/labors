@@ -20734,19 +20734,26 @@ test.describe.serial("主链路", () => {
     await expect(dailyCap).toHaveValue(String(config.dailyCap));
     await expect(interval).toHaveValue(String(config.minIntervalMinutes));
     await expect(minPrice).toHaveValue("0");
-    for (const day of ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"]) {
+    // #3114 起默认「跟随」，自定义星期水合后收起（隐藏元素不进无障碍树，
+    // 按 name / value 定位）：默认值仍是周一到周五。
+    for (const day of ["1", "2", "3", "4", "5"]) {
       await expect(
-        page.getByRole("checkbox", { name: day, exact: true }),
+        page.locator(`input[name="days"][value="${day}"]`),
       ).toBeChecked();
     }
-    for (const day of ["Saturday", "Sunday"]) {
+    for (const day of ["6", "0"]) {
       await expect(
-        page.getByRole("checkbox", { name: day, exact: true }),
+        page.locator(`input[name="days"][value="${day}"]`),
       ).not.toBeChecked();
     }
     await expect(
       page.getByRole("radio", { name: "Service area", exact: true }),
     ).toBeChecked();
+    // #3114：没存过规则时时段默认「跟随我的可工作时间」，自定义星期收起。
+    await expect(
+      page.getByRole("radio", { name: "Follow my availability", exact: true }),
+    ).toBeChecked();
+    await expect(page.locator('input[name="days"][value="1"]')).toBeHidden();
     const gardening = page.locator(
       'input[name="categoryIds"][value="gardening"]',
     );
@@ -20780,6 +20787,13 @@ test.describe.serial("主链路", () => {
     await expect(page.getByRole("status")).toHaveText("Auto-Grab Rule saved.");
     await expect(minPrice).toHaveValue("50");
     await expect(gardening).toBeChecked();
+    // #3114：默认跟随保存后库里 slotMode = availability，时段是表单默认值。
+    expect(await repo.getAutoGrabRule("worker-1")).toMatchObject({
+      slotMode: "availability",
+      days: [1, 2, 3, 4, 5],
+      startTime: "09:00",
+      endTime: "17:00",
+    });
     // 去掉 ?saved=1 重新打开：值来自库，没有成功提示。
     await page.goto("/worker/me/auto-grab");
     await expect(minPrice).toHaveValue("50");
@@ -20909,6 +20923,175 @@ test.describe.serial("主链路", () => {
         await switchLang(page, "en", "/worker/me");
       } catch (error) {
         console.error(`#1963 收尾失败：${String(error)}`);
+      }
+    }
+  });
+
+  // #3114（票面 Browser check）：Auto-Grab Rule 时段「跟随我的可工作时间」
+  // /「自定义」。开场用仓库给 worker-1 存一条存量 custom 规则（周六、周日
+  // 10:00–14:00）和一段可工作时间（周一 08:00–12:00）：打开页面选中
+  // 「Custom」并回显原时段；点「Follow」后自定义输入收起、显示摘要与
+  // 「Edit」链接；在自定义里先填开始晚于结束再切「Follow」保存——成功、
+  // 库里 slotMode = availability 且时段保持原值；刷新后仍是「Follow」，
+  // 切回「Custom」还原原时段，开始晚于结束时照旧报错、不写库；zh-CN 摘要
+  // 用中文星期；清空可工作时间后显示「未设置、不限时段」提示。iPhone 15
+  // 宽（393×852）。finally 写回规则与可工作时间、切回 en、恢复视口。
+  test("worker-1 Auto-Grab Rule 时段跟随可工作时间 / 自定义（#3114）", async () => {
+    const page = workerPage!;
+    await login(page, WORKER_PHONE, "/worker/me");
+    const previousViewport = page.viewportSize();
+    const existingRule = await repo.getAutoGrabRule("worker-1");
+    const existingAvailability = await repo.getWorkerAvailability("worker-1");
+    const config = await repo.getAutoGrabConfig();
+    const customRule = {
+      workerId: "worker-1",
+      categoryIds: ["gardening"],
+      areaMode: "serviceArea" as const,
+      minPriceCents: 0,
+      days: [0, 6],
+      startTime: "10:00",
+      endTime: "14:00",
+      dailyCap: config.dailyCap,
+      minIntervalMinutes: config.minIntervalMinutes,
+      enabled: false,
+      slotMode: "custom" as const,
+    };
+    try {
+      await page.setViewportSize({ width: 393, height: 852 });
+      await repo.saveAutoGrabRule(customRule);
+      await repo.saveWorkerAvailability({
+        workerId: "worker-1",
+        weekly: [{ day: 1, start: "08:00", end: "12:00" }],
+        unavailableDates: [],
+      });
+
+      // 1. 底栏「Me」→「Auto-Grab Rule」：存量 custom 规则选中「Custom」，
+      // 回显原星期与时段。
+      await page.goto("/worker/me");
+      const tabBar = page.locator('nav[aria-label="Worker main navigation"]');
+      await tabBar.getByRole("link", { name: "Me", exact: true }).click();
+      await expect(page).toHaveURL("/worker/me");
+      await page.getByRole("link", { name: "Auto-Grab Rule", exact: true }).click();
+      await expect(page).toHaveURL(/\/worker\/me\/auto-grab$/);
+      const follow = page.getByRole("radio", {
+        name: "Follow my availability",
+        exact: true,
+      });
+      const custom = page.getByRole("radio", { name: "Custom", exact: true });
+      // 按 name / value 定位：收起后隐藏的复选框不进无障碍树，getByRole
+      // 的 toBeHidden 会因「找不到」而空过。
+      const saturday = page.locator('input[name="days"][value="6"]');
+      const monday = page.locator('input[name="days"][value="1"]');
+      const startTime = page.getByLabel("Start time", { exact: true });
+      const endTime = page.getByLabel("End time", { exact: true });
+      const summary = page.getByText("Monday 08:00–12:00", { exact: true });
+      const editLink = page.getByRole("link", { name: "Edit", exact: true });
+      await expect(custom).toBeChecked();
+      await expect(saturday).toBeVisible();
+      await expect(saturday).toBeChecked();
+      await expect(monday).not.toBeChecked();
+      await expect(startTime).toHaveValue("10:00");
+      await expect(endTime).toHaveValue("14:00");
+      await expect(summary).toHaveCount(0);
+
+      // 2. 先在自定义里填开始晚于结束，再点「Follow」：自定义输入收起，
+      // 显示摘要和指向 /worker/me/availability 的「Edit」。
+      await startTime.fill("20:00");
+      await endTime.fill("07:00");
+      await follow.check();
+      await expect(saturday).toBeHidden();
+      await expect(startTime).toBeHidden();
+      await expect(summary).toBeVisible();
+      await expect(editLink).toHaveAttribute("href", "/worker/me/availability");
+
+      // 3. 跟随保存：成功提示、不报时段错误；库里 slotMode = availability，
+      // 星期与时段保持原值。
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      await expect(page).toHaveURL(/\/worker\/me\/auto-grab\?saved=1$/);
+      await expect(page.getByRole("status")).toHaveText("Auto-Grab Rule saved.");
+      expect(await repo.getAutoGrabRule("worker-1")).toMatchObject({
+        slotMode: "availability",
+        days: [0, 6],
+        startTime: "10:00",
+        endTime: "14:00",
+      });
+      // 同页跳到 ?saved=1 不整页刷新：自定义输入要随库里的值重置，不能
+      // 还留着刚才手填的 20:00 / 07:00（#3114 浏览器验收观察）。
+      await custom.check();
+      await expect(saturday).toBeChecked();
+      await expect(startTime).toHaveValue("10:00");
+      await expect(endTime).toHaveValue("14:00");
+      await follow.check();
+
+      // 4. 刷新后仍是「Follow」；点「Custom」星期与起止时间出现并还原原值。
+      await page.goto("/worker/me/auto-grab");
+      await expect(follow).toBeChecked();
+      await expect(summary).toBeVisible();
+      await expect(saturday).toBeHidden();
+      await custom.check();
+      await expect(saturday).toBeVisible();
+      await expect(saturday).toBeChecked();
+      await expect(startTime).toHaveValue("10:00");
+      await expect(endTime).toHaveValue("14:00");
+      await expect(summary).toHaveCount(0);
+
+      // 5. 自定义时原有时段校验照旧：开始晚于结束报错，不写库。
+      await startTime.fill("15:00");
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      await expect(endTime).toHaveAccessibleDescription(
+        /The end time must be later than the start time\./,
+      );
+      expect(await repo.getAutoGrabRule("worker-1")).toMatchObject({
+        slotMode: "availability",
+        startTime: "10:00",
+        endTime: "14:00",
+      });
+
+      // 6. zh-CN：「跟随我的可工作时间」选中，摘要用中文星期，「修改」链接。
+      await switchLang(page, "zh-CN", "/worker/me/auto-grab");
+      await expect(
+        page.getByRole("radio", { name: "跟随我的可工作时间", exact: true }),
+      ).toBeChecked();
+      await expect(page.getByText("周一 08:00–12:00", { exact: true })).toBeVisible();
+      await expect(
+        page.getByRole("link", { name: "修改", exact: true }),
+      ).toHaveAttribute("href", "/worker/me/availability");
+
+      // 7. 清空可工作时间：跟随时显示「未设置、不限时段」提示，没有摘要。
+      await repo.saveWorkerAvailability({
+        workerId: "worker-1",
+        weekly: [],
+        unavailableDates: [],
+      });
+      await page.reload();
+      await expect(
+        page.getByText("你还没设置可工作时间，跟随时不限时段", { exact: true }),
+      ).toBeVisible();
+      await expect(page.getByText("周一 08:00–12:00", { exact: true })).toHaveCount(0);
+      await switchLang(page, "en", "/worker/me/auto-grab");
+      await expect(
+        page.getByText(
+          "You haven't set your availability yet; while following, there is no time restriction.",
+          { exact: true },
+        ),
+      ).toBeVisible();
+    } finally {
+      // 恢复失败不能顶掉 try 里原本的失败信息，只记日志不抛。
+      try {
+        await repo.saveAutoGrabRule(existingRule ?? { ...customRule, enabled: false });
+        await repo.saveWorkerAvailability(
+          existingAvailability ?? {
+            workerId: "worker-1",
+            weekly: [],
+            unavailableDates: [],
+          },
+        );
+        await switchLang(page, "en", "/worker/me");
+        if (previousViewport !== null) {
+          await page.setViewportSize(previousViewport);
+        }
+      } catch (error) {
+        console.error(`#3114 收尾失败：${String(error)}`);
       }
     }
   });

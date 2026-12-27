@@ -125,7 +125,9 @@ test(
       });
 
       // ---- Worker：底栏「Me」→「Auto-Grab Rule」，启用一条符合的规则并
-      // 保存（Moving、最低 NZ$120、七天全勾、00:00–23:59）。----
+      // 保存（Moving、最低 NZ$120、七天全勾、00:00–23:59）。#3114 起新建
+      // 默认「跟随我的可工作时间」，要自定义时段先点「Custom」（check()
+      // 会重试，水合前点击被吞也能点中）。----
       const context = await browser.newContext();
       const page = await context.newPage();
       await page.setViewportSize(MOBILE);
@@ -139,6 +141,9 @@ test(
         exact: true,
       });
       await expect(moving).toHaveCount(1);
+      await page
+        .getByRole("radio", { name: "Custom", exact: true })
+        .check();
       await moving.check();
       await page.getByLabel("Minimum Job price (NZ$)").fill(MIN_PRICE);
       for (const day of [

@@ -505,6 +505,10 @@ export async function seedOpenJob(
     /** Job 要求的 Equipment（#2808）：给了才写键，供「只缺 Equipment
      * 的直链说明卡」用例造数。 */
     requiredEquipment?: EquipmentId[];
+    /** 显式时间窗（#3116）：给了整体替换默认窗（slot 只平移默认窗，
+     *  锁不住任意日期 / 时段的用例，如可工作时间过滤）。「下周一」等
+     *  本地时刻换算成 UTC 写在这里，注释里带上本地时刻。 */
+    timeWindow?: TimeWindow;
   } = {},
 ): Promise<Job> {
   // #479 起同一 Worker 抢多张单会被 Time Window 重叠拦截：同一用例里
@@ -520,7 +524,7 @@ export async function seedOpenJob(
       ? { text: options.content.text, lang: options.content.lang }
       : { text: "Mow the lawn", lang: "en" },
     price: 12000,
-    timeWindow: {
+    timeWindow: options.timeWindow ?? {
       start: new Date(new Date("2027-01-11T20:00:00Z").getTime() + slotOffset),
       end: new Date(new Date("2027-01-11T22:00:00Z").getTime() + slotOffset),
     },

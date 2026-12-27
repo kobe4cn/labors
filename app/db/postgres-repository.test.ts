@@ -1267,6 +1267,7 @@ describePg("PostgresRepository 契约", () => {
   // 回滚；嵌套调用直接抛错且外层不留行。InMemory 不模拟事务，由合约覆盖。
   describe("PostgresAuditLog.runAudited（#3099）", () => {
     let log: PostgresAuditLog;
+    let repo: PostgresRepository;
 
     const auditEntry = (overrides: Partial<AuditEntry> = {}): AuditEntry => ({
       actor: { kind: "user", userId: "operator-1" },
@@ -1309,9 +1310,47 @@ describePg("PostgresRepository 契约", () => {
         ).rows[0]!.n,
       );
 
+    const auditCountOfSubject = async (subjectId: string): Promise<number> =>
+      Number(
+        (
+          await pool.query<{ n: number }>(
+            "SELECT count(*)::int AS n FROM audit_log WHERE action = 'worker.ban' AND subject_id = $1",
+            [subjectId],
+          )
+        ).rows[0]!.n,
+      );
+
+    /** Ban 事件行（worker_ban_events）与对应审计行的 xmin：判断是否同一事务写入。 */
+    const banEventCount = async (workerId: string): Promise<number> =>
+      Number(
+        (
+          await pool.query<{ n: number }>(
+            "SELECT count(*)::int AS n FROM worker_ban_events WHERE worker_id = $1",
+            [workerId],
+          )
+        ).rows[0]!.n,
+      );
+
+    const banEventXmin = async (workerId: string): Promise<string> =>
+      (
+        await pool.query<{ x: string }>(
+          "SELECT xmin::text AS x FROM worker_ban_events WHERE worker_id = $1",
+          [workerId],
+        )
+      ).rows[0]!.x;
+
+    const auditXminOfSubject = async (subjectId: string): Promise<string> =>
+      (
+        await pool.query<{ x: string }>(
+          "SELECT xmin::text AS x FROM audit_log WHERE action = 'worker.ban' AND subject_id = $1",
+          [subjectId],
+        )
+      ).rows[0]!.x;
+
     beforeEach(async () => {
       await truncateAll(pool);
       log = new PostgresAuditLog(pool);
+      repo = new PostgresRepository(pool);
     });
 
     it("fn 里经 currentAmbientTx 写的一行和审计行一起提交", async () => {
@@ -1375,6 +1414,289 @@ describePg("PostgresRepository 契约", () => {
       ).rejects.toThrow("runAudited 不能嵌套");
       expect(await notificationCount("n-outer")).toBe(0);
       expect(await auditCount("identity.approve")).toBe(0);
+    });
+
+    // ---- runAudited × PostgresRepository 的业务写（#3174）：banWorker
+    // 走 this.db.transaction（BANW 锁的原子段），在环境事务里是
+    // savepoint，业务写与审计行同事务提交 / 回滚。----
+
+    const BAN_AT = new Date("2026-01-05T10:00:00.000Z");
+    const banOf = (workerId: string): Promise<boolean> =>
+      repo.banWorker({
+        workerId,
+        operatorId: "operator-1",
+        reason: "违规接单",
+        expiresAt: null,
+        at: BAN_AT,
+      });
+    const banEntries = (workerId: string): AuditEntry[] => [
+      auditEntry({ action: "worker.ban", subject: { type: "user", id: workerId } }),
+    ];
+
+    it("runAudited 包 banWorker：业务成功，Ban 事件行和审计行都在、审计行由环境事务提交（xmin = 该事务 txid）", async () => {
+      const worker = await repo.createUser({ phone: "+64211100001", role: "worker" });
+      let txid = "";
+      const result = await log.runAudited(banEntries, async () => {
+        expect(await banOf(worker.id)).toBe(true);
+        const { rows } = await currentAmbientTx()!.execute<{ x: string }>(
+          "select txid_current()::text as x",
+        );
+        txid = rows[0]!.x;
+        return worker.id;
+      });
+      expect(result).toBe(worker.id);
+      expect(await banEventCount(worker.id)).toBe(1);
+      expect(await auditCountOfSubject(worker.id)).toBe(1);
+      // 审计行写在外层深度，xmin 就是环境事务的 txid（不能是别的连接上
+      // 的另一笔事务）。Ban 事件行在 this.db.transaction 的 savepoint 里
+      // 写，xmin 是子事务 xid、与外层 txid 必然不同——「Ban 事件与审计
+      // 同事务提交」由下面的回滚用例（审计插入失败 → Ban 事件被回滚）
+      // 证明，比 xmin 相等更强
+      expect(await auditXminOfSubject(worker.id)).toBe(txid);
+    });
+
+    it("runAudited 包 banWorker：业务抛错（Worker 不存在），Ban 事件行和审计行都不在", async () => {
+      const worker = await repo.createUser({ phone: "+64211100002", role: "worker" });
+      await expect(
+        log.runAudited(banEntries, async () => {
+          await banOf("user-gone");
+          return worker.id;
+        }),
+      ).rejects.toThrow("banWorker: worker user-gone not found");
+      expect(await banEventCount("user-gone")).toBe(0);
+      expect(await auditCountOfSubject(worker.id)).toBe(0);
+      expect(await auditCount("worker.ban")).toBe(0);
+    });
+
+    it("runAudited 包 banWorker：审计插入失败（非法动作码），Ban 事件被回滚", async () => {
+      const worker = await repo.createUser({ phone: "+64211100003", role: "worker" });
+      await expect(
+        log.runAudited(
+          [
+            auditEntry({
+              action: "not.an.action" as AuditAction,
+              subject: { type: "user", id: worker.id },
+            }),
+          ],
+          async () => {
+            // fn 已执行：Ban 事件先写进环境事务，之后才被审计回滚带走
+            expect(await banOf(worker.id)).toBe(true);
+            return worker.id;
+          },
+        ),
+      ).rejects.toThrow(AuditEntryInvalidError);
+      expect(await banEventCount(worker.id)).toBe(0);
+      expect(await auditCount("worker.ban")).toBe(0);
+    });
+
+    it("runAudited 包 banWorker：entries 回调返回 []，只有 Ban 事件行", async () => {
+      const worker = await repo.createUser({ phone: "+64211100004", role: "worker" });
+      await log.runAudited(() => [], async () => {
+        expect(await banOf(worker.id)).toBe(true);
+        return worker.id;
+      });
+      expect(await banEventCount(worker.id)).toBe(1);
+      // 没有条目就不插入：整张审计表都是空的
+      expect(await auditCount("worker.ban")).toBe(0);
+      expect(await auditCount("identity.approve")).toBe(0);
+    });
+
+    it("runAudited 里调 exclusive：直接抛错，fn 没有执行", async () => {
+      const fn = vi.fn(async () => "payout");
+      await expect(
+        log.runAudited(() => [], async () => repo.exclusive("payout", fn)),
+      ).rejects.toThrow("exclusive 不能在 runAudited 里调用");
+      expect(fn).not.toHaveBeenCalled();
+      // 拒绝没有破坏环境事务机器：之后照常开事务、业务写与审计同事务提交
+      await log.runAudited(
+        (workerId) => [auditEntry({ subject: { type: "user", id: workerId } })],
+        async () => {
+          await writeBusinessRow("n-after-exclusive-reject");
+          return "worker-1";
+        },
+      );
+      expect(await notificationCount("n-after-exclusive-reject")).toBe(1);
+      expect(await auditCount("identity.approve")).toBe(1);
+    });
+
+    it("两个 runAudited 交错（A 开事务即让出、B 提交后 A 再写）：A 恢复后写回自己的事务，两组四个 xmin 互不相同", async () => {
+      const workerA = await repo.createUser({ phone: "+64211100005", role: "worker" });
+      const workerB = await repo.createUser({ phone: "+64211100006", role: "worker" });
+      // 两个闸门：A 开事务即让出通知 B 开始；B 完整提交后放行 A 继续写
+      let bMayStart = () => {};
+      const startedA = new Promise<void>((resolve) => {
+        bMayStart = resolve;
+      });
+      let resumeA = () => {};
+      const bCommitted = new Promise<void>((resolve) => {
+        resumeA = resolve;
+      });
+
+      const runA = log.runAudited(banEntries, async () => {
+        bMayStart();
+        await bCommitted;
+        // B 提交之后再写：AsyncLocalStorage 下仍落回 A 自己的事务；
+        // 换成模块全局变量，这里会落进 B 的（已提交的）执行器而变红
+        await banOf(workerA.id);
+        return workerA.id;
+      });
+      const runB = log.runAudited(banEntries, async () => {
+        await startedA;
+        await banOf(workerB.id);
+        return workerB.id;
+      });
+
+      await expect(runB).resolves.toBe(workerB.id);
+      resumeA();
+      await expect(runA).resolves.toBe(workerA.id);
+
+      expect(await banEventCount(workerA.id)).toBe(1);
+      expect(await banEventCount(workerB.id)).toBe(1);
+      expect(await auditCount("worker.ban")).toBe(2);
+      // 两组写各自落在两笔互不相干的事务里：四个 xmin 全都不同（Ban 行
+      // 在 savepoint 里写，xmin 是各自外层事务的子事务 xid；审计行在外层
+      // 写，xmin 是各自外层事务的 txid——组内「同事务提交 / 回滚」由
+      // 上面的四则用例和下面的交错回滚用例证明，savepoint 子事务语义
+      // 下组内 xmin 不可能相等，不能拿它当相等断言）
+      const xmins = [
+        await banEventXmin(workerA.id),
+        await banEventXmin(workerB.id),
+        await auditXminOfSubject(workerA.id),
+        await auditXminOfSubject(workerB.id),
+      ];
+      expect(new Set(xmins).size).toBe(4);
+    });
+
+    it("两个 runAudited 交错（A 在 B 的事务未提交时写）、A 的审计插入失败回滚：A 的 Ban 行不留下，B 的审计行与 Ban 行仍在", async () => {
+      const workerA = await repo.createUser({ phone: "+64211100007", role: "worker" });
+      const workerB = await repo.createUser({ phone: "+64211100008", role: "worker" });
+      let bMayStart = () => {};
+      const startedA = new Promise<void>((resolve) => {
+        bMayStart = resolve;
+      });
+      // A 在 B 的事务还开着时写（B 已进 fn、未提交）：换成「进出时保存 /
+      // 恢复」的模块全局变量，A 的 Ban 行会落进 B 的事务、随 B 提交而变红
+      let aMayWrite = () => {};
+      const bInside = new Promise<void>((resolve) => {
+        aMayWrite = resolve;
+      });
+      let bMayWrite = () => {};
+      const aWrote = new Promise<void>((resolve) => {
+        bMayWrite = resolve;
+      });
+
+      const runA = log.runAudited(
+        [
+          auditEntry({
+            action: "not.an.action" as AuditAction,
+            subject: { type: "user", id: workerA.id },
+          }),
+        ],
+        async () => {
+          bMayStart();
+          await bInside;
+          await banOf(workerA.id);
+          bMayWrite();
+          return workerA.id;
+        },
+      );
+      let txidOfB = "";
+      const runB = log.runAudited(banEntries, async () => {
+        await startedA;
+        aMayWrite();
+        await aWrote;
+        await banOf(workerB.id);
+        const { rows } = await currentAmbientTx()!.execute<{ x: string }>(
+          "select txid_current()::text as x",
+        );
+        txidOfB = rows[0]!.x;
+        return workerB.id;
+      });
+
+      await expect(runA).rejects.toThrow(AuditEntryInvalidError);
+      await expect(runB).resolves.toBe(workerB.id);
+
+      // A：业务写已被审计失败连带回滚
+      expect(await banEventCount(workerA.id)).toBe(0);
+      expect(await auditCountOfSubject(workerA.id)).toBe(0);
+      // B：不受 A 回滚影响，Ban 行与审计行都在；审计行的 xmin 就是 B
+      // 自己环境事务的 txid，不是 A 的事务
+      expect(await banEventCount(workerB.id)).toBe(1);
+      expect(await auditCountOfSubject(workerB.id)).toBe(1);
+      expect(await auditXminOfSubject(workerB.id)).toBe(txidOfB);
+    });
+
+    // ---- NOTIFY（#3174）：环境事务里 Repository 发的 pg_notify 改在
+    // 事务里发（提交才投递、回滚不投递）。----
+    /** 同上面 #1107 / #2191 的 describe：另开一条连接 LISTEN，收集 payload。 */
+    async function startListening(): Promise<{
+      jobIds: string[];
+      stop: () => Promise<void>;
+    }> {
+      const client = new Client({ connectionString: pgTestUrl() });
+      const jobIds: string[] = [];
+      client.on("error", () => {});
+      await client.connect();
+      await client.query(`LISTEN ${JOB_OPENED_CHANNEL}`);
+      client.on("notification", (message) => {
+        if (message.channel === JOB_OPENED_CHANNEL) {
+          jobIds.push(message.payload ?? "");
+        }
+      });
+      return { jobIds, stop: () => client.end() };
+    }
+
+    it("runAudited 里 claimJob 提交：pg_notify 在事务里发、提交后投递", async () => {
+      const listener = await startListening();
+      try {
+        const job = await repo.saveJob(openJob("环境事务 Grab 通知"));
+        await log.runAudited(() => [], async () => {
+          expect(await repo.claimJob(job.id, "worker-1", GRAB_AT)).toBeDefined();
+          return job.id;
+        });
+        await vi.waitFor(() => expect(listener.jobIds).toEqual([job.id]));
+      } finally {
+        await listener.stop();
+      }
+    });
+
+    it("runAudited 里 claimJob 回滚（非法动作码）：pg_notify 不投递，对照组提交时收到", async () => {
+      const listener = await startListening();
+      try {
+        const rolledBack = await repo.saveJob(openJob("环境事务 Grab 回滚不通知"));
+        await expect(
+          log.runAudited(
+            [auditEntry({ action: "not.an.action" as AuditAction })],
+            async () => {
+              await repo.claimJob(rolledBack.id, "worker-1", GRAB_AT);
+              return rolledBack.id;
+            },
+          ),
+        ).rejects.toThrow(AuditEntryInvalidError);
+        // 整个环境事务回滚：Job 回到 open、没有 Assignment 留下
+        expect((await repo.getJob(rolledBack.id))?.status).toBe("open");
+        expect(
+          (await repo.listAssignments()).filter(
+            (a) => a.jobId === rolledBack.id,
+          ),
+        ).toHaveLength(0);
+        // 事务里发的 pg_notify 随回滚被 PG 丢弃
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        expect(listener.jobIds).toEqual([]);
+        // 对照组：正常提交的 claimJob 照常投递
+        const committed = await repo.saveJob(openJob("环境事务 Grab 对照"));
+        await log.runAudited(() => [], async () => {
+          expect(
+            await repo.claimJob(committed.id, "worker-2", GRAB_AT),
+          ).toBeDefined();
+          return committed.id;
+        });
+        await vi.waitFor(() =>
+          expect(listener.jobIds).toEqual([committed.id]),
+        );
+      } finally {
+        await listener.stop();
+      }
     });
   });
 
@@ -13276,6 +13598,81 @@ describePg("PostgresDisputeStore（#423）", () => {
       query.mockRestore();
     }
     expect((await pool.query("SELECT count(*)::int AS n FROM bad_faith_flag_events")).rows[0].n).toBe(0);
+  });
+
+  // ---- revokeBadFaithFlag × runAudited（#3174）：store 的
+  // this.db.transaction（BADF 锁的原子段）在环境事务里是 savepoint，
+  // 撤销与审计行同事务提交 / 回滚。----
+  const auditEntryFor = (action: AuditAction, subjectId: string): AuditEntry => ({
+    actor: { kind: "user", userId: "operator-1" },
+    action,
+    subject: { type: "user", id: subjectId },
+    object: null,
+    scopeOrganizationId: null,
+    reason: null,
+  });
+  const revokeOf = (requesterId: string): Promise<boolean> =>
+    store.revokeBadFaithFlag({
+      requesterId,
+      operatorId: "operator-2",
+      reason: REVOKE_REASON,
+      at: REVOKED_AT,
+    });
+  const auditCountOfSubject = async (subjectId: string): Promise<number> =>
+    Number(
+      (
+        await pool.query<{ n: number }>(
+          "SELECT count(*)::int AS n FROM audit_log WHERE action = 'badFaithFlag.revoke' AND subject_id = $1",
+          [subjectId],
+        )
+      ).rows[0]!.n,
+    );
+
+  it("runAudited 里 revokeBadFaithFlag：撤销与审计行同事务提交（审计行 xmin = 环境事务 txid）", async () => {
+    const requesterId = "requester-audit-revoke";
+    await flagOf("audit-revoke", requesterId);
+    const log = new PostgresAuditLog(pool);
+    let txid = "";
+    const result = await log.runAudited(
+      () => [auditEntryFor("badFaithFlag.revoke", requesterId)],
+      async () => {
+        const revoked = await revokeOf(requesterId);
+        const { rows } = await currentAmbientTx()!.execute<{ x: string }>(
+          "select txid_current()::text as x",
+        );
+        txid = rows[0]!.x;
+        return revoked;
+      },
+    );
+    expect(result).toBe(true);
+    const events = await store.badFaithFlagEventsFor(requesterId);
+    expect(events.map((event) => event.action)).toEqual(["flag", "revoke"]);
+    expect(await auditCountOfSubject(requesterId)).toBe(1);
+    // 审计行写在外层深度，xmin 就是环境事务的 txid（不能是别的连接上的
+    // 另一笔事务）。revoke 事件行在 store 的 this.db.transaction
+    // （BADF 锁）savepoint 里写，xmin 是子事务 xid、与外层 txid 必然
+    // 不同；「撤销与审计同事务提交」由下面的回滚用例证明
+    const auditXmin = await pool.query<{ x: string }>(
+      "SELECT xmin::text AS x FROM audit_log WHERE action = 'badFaithFlag.revoke' AND subject_id = $1",
+      [requesterId],
+    );
+    expect(auditXmin.rows[0]!.x).toBe(txid);
+  });
+
+  it("runAudited 里 revokeBadFaithFlag：审计插入失败（非法动作码），撤销被回滚（标记仍在）", async () => {
+    const requesterId = "requester-audit-rollback";
+    await flagOf("audit-rollback", requesterId);
+    const log = new PostgresAuditLog(pool);
+    await expect(
+      log.runAudited(
+        [auditEntryFor("not.an.action" as AuditAction, requesterId)],
+        async () => revokeOf(requesterId),
+      ),
+    ).rejects.toThrow(AuditEntryInvalidError);
+    // revoke 事件被连带回滚：最后一条仍是 flag，Requester 还在标记状态
+    const events = await store.badFaithFlagEventsFor(requesterId);
+    expect(events.map((event) => event.action)).toEqual(["flag"]);
+    expect(await auditCountOfSubject(requesterId)).toBe(0);
   });
 
   it("submitVerdict 带 flag、写事件时 PG 报错：整个事务回滚，裁决没提交、表里没有行（裁决与事件同一事务）", async () => {
