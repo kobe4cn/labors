@@ -3,13 +3,16 @@
 // - 退款分录（to=REQUESTER 且 from=SECURED/FEE/PAYMENT_FEE，或新格式
 //   Guarantee 赔付 #3037；与退款派发的纳入口径一致，
 //   app/core/refund-dispatch.ts）附网关退款状态：已退 /
-//   待派发 / 差额 / 网关外登记 / 退款失败。金额直接调 Requester 退款状态
-//   页的 refundLineDisplay（app/requester/refund-status.ts），本模块只判断
-//   状态；差额是终态，不再自动派发。failed / canceled 的网关退款（原
-//   路径或拆分 part，未作废）运营侧单独显示「退款失败」（#2999，不沿用
-//   发单方的「处理中」口径），金额不计入已退 / 待派发，作废后回到待派
-//   发。网关外登记：退款号出现在 origin=external 的网关事件里（外部
-//   回调），覆盖已退状态。
+//   待派发 / 差额 / 网关外登记 / 退款失败 / 已线下转账退回。金额直接调
+//   Requester 退款状态页的 refundLineDisplay（app/requester/refund-status.ts），
+//   本模块只判断状态；差额是终态，不再自动派发。failed / canceled 的网关
+//   退款（原路径或拆分 part，未作废）运营侧单独显示「退款失败」（#2999，
+//   不沿用发单方的「处理中」口径），金额不计入已退 / 待派发，作废后回到
+//   待派发。网关外登记：退款号出现在 origin=external 的网关事件里（外部
+//   回调），覆盖已退状态。已线下转账退回：分录上有 Guarantee 线下转账
+//   登记（guarantee_offline_transfers，#3058）时，失败金额视为已退——
+//   整段挪进 offlineTransferCents（行内显示登记金额，失败上下文靠它
+//   保留），不再进失败合计。
 // - 付 Worker 的分录（to=PAYABLE:<workerId>）附 Payout 信息：批次序号 +
 //   待转账 / 已转账 / 失败；还没进任何批次显示「待打款」。同一分录可能
 //   先失败又重进新批次，按最靠前的状态（paid > pending > failed）、并列
@@ -34,6 +37,7 @@ import type {
   GatewayRefundPartRecord,
   GatewayRefundRecord,
   GatewayRefundShortfallRecord,
+  GuaranteeOfflineTransfer,
 } from "../core/ports/ledger";
 import type { WorkerPayoutLine } from "../core/ports/payout";
 import type { GatewayRefundStatus } from "../core/ports/payments";
@@ -72,16 +76,26 @@ export type JobLedgerTypeKey =
   | "warrantyRecovery"
   | "other";
 
-/** 网关退款状态：已退 / 待派发 / 差额 / 网关外登记 / 退款失败（#2999）。
- *  金额互相说明：分录金额 = 已退 + 待派发 + 差额 + 退款失败（差额是终态
- *  时待派发为 0；退款失败的金额不计入已退 / 待派发，未作废时等运营
- *  作废后重新派发）。 */
+/** 网关退款状态：已退 / 待派发 / 差额 / 网关外登记 / 已线下转账退回 /
+ *  退款失败（#2999）。金额互相说明：分录金额 = 已退 + 待派发 + 差额 +
+ *  退款失败 + 线下转账退回（差额是终态时待派发为 0；退款失败的金额不
+ *  计入已退 / 待派发，未作废时等运营作废后重新派发；已登记线下转账的
+ *  #3058，失败金额挪进 offlineTransferCents、视为已退）。 */
 export type JobLedgerRefundStatus = {
-  state: "refunded" | "awaitingDispatch" | "shortfall" | "external" | "failed";
+  state:
+    | "refunded"
+    | "awaitingDispatch"
+    | "shortfall"
+    | "external"
+    | "offlineTransfer"
+    | "failed";
   refundedCents: Cents;
   processingCents: Cents;
   notAutoRefundedCents: Cents;
   failedCents: Cents;
+  /** 已登记线下转账的金额（#3058）：= 登记时该分录 failed / canceled
+   *  合计（登记命令口径），失败上下文靠它保留；没有登记为 0。 */
+  offlineTransferCents: Cents;
 };
 
 /** Payout 状态：没进批次 → awaitingBatch（待打款）；进了批次 → 批次
@@ -115,19 +129,24 @@ export interface JobLedgerTotals {
   collectedCents: Cents;
   refundedCents: Cents;
   /** failed / canceled 的网关退款金额（未作废），已从 refundedCents 扣除；
-   *  作废后重新派发成功时回到 refundedCents、这里归 0。 */
+   *  作废后重新派发成功时回到 refundedCents、这里归 0；登记线下转账后
+   *  （#3058）同样归 0、金额计入 refundedCents。 */
   refundFailedCents: Cents;
   paidToWorkerCents: Cents;
   serviceFeeCents: Cents;
   paymentFeeCents: Cents;
 }
 
-/** 网关退款读数：listGatewayRefundOutcomes + listGatewayRefundParts 的
- *  合并形状（记录按 ledgerEntryId 对到分录上）。 */
+/** 网关退款读数：listGatewayRefundOutcomes + listGatewayRefundParts +
+ *  listGuaranteeOfflineTransfers 的合并形状（记录按 ledgerEntryId 对到
+ *  分录上）。 */
 export interface JobLedgerOutcomes {
   refunds: GatewayRefundRecord[];
   shortfalls: GatewayRefundShortfallRecord[];
   parts: GatewayRefundPartRecord[];
+  /** 线下转账登记（#3058）：每条分录最多一笔（存储层 UNIQUE），表只
+   *  追加、没有作废，不过滤；loader 按 Job 一次查出，不下发给页面。 */
+  offlineTransfers: GuaranteeOfflineTransfer[];
 }
 
 /** 账户 → 种类：精确账户（EXTERNAL/FEE/GUARANTEE/WRITEOFF）或带 id 的
@@ -214,11 +233,13 @@ function isRefundSourceEntry(
  *  状态页的 refundLineDisplay（同一口径，不在这里另算；记录按
  *  ledgerEntryId 取第一条，与 Requester 详情页 refundLineOf 一致）；本函数
  *  只在它之上判断状态：退款号在网关外事件集合里 → 网关外登记；有差额
- *  记录 → 差额（终态）；有未作废的 failed / canceled 网关退款 → 退款失败
- *  （#2999：运营侧单独成态，不沿用发单方的「处理中」口径——运营要看到
- *  「作废后重新派发」的动作信号）；没有待派发 → 已退；否则待派发。
- *  优先级：网关外登记 > 差额 > 退款失败 > 待派发 > 已退（前两者已是终态
- *  说明，盖过失败）。 */
+ *  记录 → 差额（终态）；分录上有线下转账登记 → 已线下转账退回（#3058，
+ *  登记金额从 failedCents 挪进 offlineTransferCents、failedCents 归 0，
+ *  原失败记录不删、金额上下文仍可见）；有未作废的 failed / canceled
+ *  网关退款 → 退款失败（#2999：运营侧单独成态，不沿用发单方的
+ *  「处理中」口径——运营要看到「作废后重新派发」的动作信号）；没有
+ *  待派发 → 已退；否则待派发。优先级：网关外登记 > 差额 > 已线下转账
+ *  退回 > 退款失败 > 待派发 > 已退（前两者已是终态说明，盖过失败）。 */
 function refundStatusFor(
   entry: LedgerEntry,
   outcomes: JobLedgerOutcomes,
@@ -263,14 +284,28 @@ function refundStatusFor(
     shortfall,
     settledPartsCents,
   );
-  const failedCents = Math.min(
+  const rawFailedCents = Math.min(
     failedRefundCents + failedPartsCents,
     display.processingCents,
   );
+  // 线下转账登记（#3058）：登记挂在分录上、每条分录最多一笔，登记金额
+  // = 登记时该分录 failed / canceled 合计（命令层保证），即这里的失败
+  // 金额。有登记时整段挪进 offlineTransferCents（行内显示登记金额，失败
+  // 上下文靠它保留），failedCents 归 0——合计沿用
+  // refundedCents += entry.amount - refund.failedCents，登记那笔自然从
+  // 失败合计移到退款合计、不两边算（#3189 的 Totals 统一判定）。登记
+  // 命令要求该分录全部网关退款已结清（无 pending）才放行，所以本状态
+  // 不剩待派发余额。别条分录的登记不串（按 ledgerEntryId 匹配）。
+  const transfer = outcomes.offlineTransfers.find(
+    (candidate) => candidate.ledgerEntryId === entry.id,
+  );
+  const offlineTransferCents = transfer !== undefined ? rawFailedCents : 0;
+  const failedCents = transfer !== undefined ? 0 : rawFailedCents;
   const amounts = {
     ...display,
-    processingCents: display.processingCents - failedCents,
+    processingCents: display.processingCents - rawFailedCents,
     failedCents,
+    offlineTransferCents,
   };
   const references = [
     ...(refund === undefined ? [] : [refund.reference]),
@@ -281,6 +316,9 @@ function refundStatusFor(
   }
   if (shortfall !== undefined) {
     return { state: "shortfall", ...amounts };
+  }
+  if (transfer !== undefined) {
+    return { state: "offlineTransfer", ...amounts };
   }
   if (failedCents > 0) {
     return { state: "failed", ...amounts };
@@ -359,6 +397,8 @@ export function jobLedgerRows(
       // 退款合计（LEDG-005）：与行状态同一份 refundStatusFor，失败 /
       // 取消的网关退款金额从已退里扣除、单列失败合计；已退 / 待派发 /
       // 差额 / 网关外登记态的 failedCents 同样扣（字段已封顶在待派发格）。
+      // 已登记线下转账的分录（offlineTransfer 态，#3058）failedCents 已
+      // 归 0、金额整段进 refundedCents——计入已退、失败合计不含它。
       const refund = refundStatusFor(entry, outcomes, externalRefundIds);
       if (refund !== null) {
         totals.refundedCents += entry.amount - refund.failedCents;
