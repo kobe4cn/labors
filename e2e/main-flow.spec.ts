@@ -4226,6 +4226,167 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 网关外退款抵扣差额（#3127 REF-036，方案 A）：取消前有人在 Stripe 后台
+  // 对该单的 PaymentIntent 退过款（gateway_refund_events.origin =
+  // "external"，不挂在退款分录上），取消后派发按可退余额封顶，只退了剩
+  // 下的部分、其余写成差额记录。succeeded 的网关外退款按退款卡行序
+  //（Job price → Service Fee → Payment Fee）抵扣各行差额，算进「已退」；
+  // pending / failed 的不抵（#2975 方案 A），页面与改前一致。夹具发三张
+  // 单、Grab 前取消，直写网关结果（写法同上面 #2335）：
+  // - 额度 NZ$115.00 正好覆盖两行差额（110 + 5）→ 三行全在「Refunded」；
+  // - 额度 NZ$50.00 只够抵一部分 Job price → 已退 60、差额 60，Service
+  //   Fee 差额 5 不动；
+  // - 只有 pending + failed 的网关外退款 → 仍显示「已退 80，差额 40」。
+  test("详情页：取消前已有网关外退款时，succeeded 的额度按行序抵扣差额算进已退，pending / failed 不抵（#3127）", async () => {
+    const page = requesterPage!;
+    const seedCancelledWithExternal = async (
+      title: string,
+      externals: readonly {
+        refundId: string;
+        amount: number;
+        status: "succeeded" | "pending" | "failed";
+      }[],
+      priceRefunded: number,
+      feeRefunded: number,
+    ): Promise<string> => {
+      const job = await publishE2eJob("requester-1", title);
+      await cancelE2eJob("requester-1", job.id);
+      const entries = (await repo.listLedgerEntries()).filter(
+        (entry) => entry.jobId === job.id,
+      );
+      const priceEntry = entries.find(
+        (entry) => entry.memo === "Refund Secured Amount",
+      );
+      const feeEntry = entries.find(
+        (entry) => entry.memo === "Refund Service Fee",
+      );
+      const paymentFeeEntry = entries.find(
+        (entry) => entry.memo === "Refund Payment Fee",
+      );
+      if (priceEntry === undefined || feeEntry === undefined) {
+        throw new Error("取消后账本里缺工单价格 / 平台服务费的退款分录");
+      }
+      const paymentIntentId =
+        (await repo.getJobPayment(job.id))?.paymentIntentId ??
+        `pi_e2e_3127_${job.id}`;
+      // 网关外退款发生在取消之前（事件时间取一小时前）
+      const before = new Date(Date.now() - 60 * 60 * 1000);
+      for (const external of externals) {
+        await repo.recordGatewayRefundEvent({
+          refundId: external.refundId,
+          paymentIntentId,
+          amount: assertCents(external.amount),
+          origin: "external",
+          status: external.status,
+          at: before,
+        });
+      }
+      for (const [entry, refunded, suffix] of [
+        [priceEntry, priceRefunded, "price"],
+        [feeEntry, feeRefunded, "fee"],
+      ] as const) {
+        const reference = `re_e2e_3127_${suffix}_${job.id}`;
+        await repo.recordGatewayRefund({
+          ledgerEntryId: entry.id,
+          jobId: job.id,
+          paymentIntentId,
+          amount: assertCents(refunded),
+          reference,
+        });
+        if (refunded < entry.amount) {
+          await repo.recordGatewayRefundShortfall({
+            ledgerEntryId: entry.id,
+            jobId: job.id,
+            paymentIntentId,
+            entryAmount: assertCents(entry.amount),
+            refundedAmount: assertCents(refunded),
+            shortfall: assertCents(entry.amount - refunded),
+          });
+        }
+      }
+      if (paymentFeeEntry !== undefined) {
+        await repo.recordGatewayRefund({
+          ledgerEntryId: paymentFeeEntry.id,
+          jobId: job.id,
+          paymentIntentId,
+          amount: assertCents(paymentFeeEntry.amount),
+          reference: `re_e2e_3127_payment_fee_${job.id}`,
+        });
+      }
+      return `/requester/jobs/${job.id}`;
+    };
+    const openDetail = async (detailPath: string) => {
+      await page.goto(detailPath);
+      if (page.url().includes("/login")) {
+        await login(page, REQUESTER_PHONE, detailPath);
+      }
+      await switchLang(page, "en", detailPath);
+    };
+    const refundedCard = page
+      .getByRole("heading", { name: "Refunded", exact: true })
+      .locator("..");
+    const shortfallHeading = page.getByRole("heading", {
+      name: "Refund shortfall",
+      exact: true,
+    });
+
+    // 1. 额度覆盖全部差额：三行都已退，合计 NZ$129.70，没有差额卡
+    const coveredPath = await seedCancelledWithExternal(
+      "E2E external refund covered job",
+      [{ refundId: "re_e2e_3127_external_full", amount: 11500, status: "succeeded" }],
+      1000,
+      100,
+    );
+    await openDetail(coveredPath);
+    await expect(
+      page.getByRole("heading", { name: "Refunded", exact: true }),
+    ).toHaveCount(1);
+    await expect(refundedCard).toContainText("Job priceNZ$120.00");
+    await expect(refundedCard).toContainText("Service FeeNZ$6.00");
+    await expect(refundedCard).toContainText("Payment FeeNZ$3.70");
+    await expect(refundedCard).toContainText("Refund totalNZ$129.70");
+    await expect(shortfallHeading).toHaveCount(0);
+    const main = page.getByRole("main");
+    await expect(main).not.toContainText("will not be refunded");
+    await expect(main).not.toContainText("re_e2e_3127_external_full");
+
+    // 2. 额度只够抵一部分 Job price：Job price 已退 60、差额 60，
+    //    Service Fee 差额 5 不动
+    const partialPath = await seedCancelledWithExternal(
+      "E2E external refund partial job",
+      [{ refundId: "re_e2e_3127_external_part", amount: 5000, status: "succeeded" }],
+      1000,
+      100,
+    );
+    await openDetail(partialPath);
+    await expect(shortfallHeading).toHaveCount(1);
+    const partialCard = shortfallHeading.locator("..");
+    await expect(partialCard).toContainText(
+      "Refunded NZ$60.00; NZ$60.00 will not be refunded automatically.",
+    );
+    await expect(partialCard).toContainText(
+      "Refunded NZ$1.00; NZ$5.00 will not be refunded automatically.",
+    );
+
+    // 3. 只有 pending / failed 的网关外退款：与改前一致（#2975 方案 A）
+    const pendingPath = await seedCancelledWithExternal(
+      "E2E external refund pending job",
+      [
+        { refundId: "re_e2e_3127_external_pending", amount: 4000, status: "pending" },
+        { refundId: "re_e2e_3127_external_failed", amount: 4000, status: "failed" },
+      ],
+      8000,
+      600,
+    );
+    await openDetail(pendingPath);
+    await expect(shortfallHeading).toHaveCount(1);
+    await expect(shortfallHeading.locator("..")).toContainText(
+      "Refunded NZ$80.00; NZ$40.00 will not be refunded automatically.",
+    );
+    await expect(refundedCard).toContainText("Service FeeNZ$6.00");
+    await expect(refundedCard).not.toContainText("Job price");
+  });
+
   // 按 Stripe 退款状态显示（#2946 Browser check）：有网关退款记录还不够，
   // 退款号在 gateway_refund_events 里最新状态是 pending 时金额全部留在
   // 「Refund processing」，不出现「Refunded」；同一退款号收到更晚的
