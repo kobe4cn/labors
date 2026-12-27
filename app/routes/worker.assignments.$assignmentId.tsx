@@ -607,12 +607,14 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // grabbed）、已判 No-show 都不下发；过截止但规则还没跑时也不下发
   //（此时页面会由 409 收起签到卡，与 #2663 一致）。格式化同
   // checkInOpensAtText：同一天只写时间、跨天带日期。
+  // 重新放出的单（#3063）：reopenedAt 有值即 Job 判 No-show 后重新放出
+  // 过——现在的工人是重新 Grab 的人，并不迟到，签到提示换成只报截止
+  // 时刻的文案（不含 late / 迟到）；截止时刻计算不变（noShowDeadline
+  // 已按 reopenedAt 从 grabbedAt 起算，见下面的窗口起点）。
+  const reopened = job.reopenedAt !== undefined;
   let lateCheckInDeadlineText: string | null = null;
   if (assignment.status === "grabbed" && assignment.noShowAt === undefined) {
-    const windowStart =
-      job.reopenedAt !== undefined
-        ? assignment.grabbedAt
-        : job.timeWindow.start;
+    const windowStart = reopened ? assignment.grabbedAt : job.timeWindow.start;
     if (now.getTime() >= windowStart.getTime()) {
       const deadline = await commands.noShowDeadline(assignment.id);
       if (deadline !== undefined && now.getTime() < deadline.getTime()) {
@@ -681,6 +683,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // 迟到提示（#2816 X10）：No-show 截止时刻的展示串；不在窗口内时为
     // null（页面不渲染）。串在服务端拼好，组件只做 {time} 替换。
     lateCheckInDeadlineText,
+    // 重新放出的单（#3063）：组件据此选签到提示文案（见上面 reopened）。
+    reopened,
     // No-show 状态卡（#2550）：判定时刻在服务端格式化（水合一致）；扣分
     // 取自 RELIABILITY_CONFIG，不写死在文案里。没判 No-show 时都为 null。
     noShowAtText:
@@ -1913,7 +1917,7 @@ function WarrantyClaimsCard({
 }
 
 export default function WorkerAssignmentPage() {
-  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, minPhotos, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, warrantyClaims, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, approvedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, pickupMapUrl, dropoffMapUrl, cargoSize, cargoWeightKg, pickedUpAt, assignmentId, canCheckIn, checkInOpensAtText, lateCheckInDeadlineText, noShowAtText, noShowDeduction, noShowAppeal, appealWindowClosed, noShowOverturned, checkInTarget, evidenceTarget, chatHistoryOnly, cancelledByRequester, cancelledCallOutFee } =
+  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, minPhotos, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, warrantyClaims, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, approvedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, pickupMapUrl, dropoffMapUrl, cargoSize, cargoWeightKg, pickedUpAt, assignmentId, canCheckIn, checkInOpensAtText, lateCheckInDeadlineText, noShowAtText, noShowDeduction, noShowAppeal, appealWindowClosed, noShowOverturned, checkInTarget, evidenceTarget, chatHistoryOnly, cancelledByRequester, cancelledCallOutFee, reopened } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const submit = useSubmit();
@@ -1975,10 +1979,15 @@ export default function WorkerAssignmentPage() {
   // 迟到提示（#2816 X10）：{time} 是 loader 下发的截止时刻串，用
   // fillTemplate 插值（同 Requester 页 reopenEndTooLateText）。迟到时签到
   // 已开放（canCheckIn true），与未开放提示互斥，不会同时出现。
+  // 重新放出的单（#3063）：新工人并不迟到，文案换成只报截止时刻的
+  // deadlineHint；截止串同源，仍由 fillTemplate 替换 {time}。
+  const lateCheckInHintKey = reopened
+    ? "worker.assignment.checkIn.deadlineHint"
+    : "worker.assignment.checkIn.lateHint";
   const lateCheckInHint =
     lateCheckInDeadlineText === null
       ? null
-      : fillTemplate(t(lang, "worker.assignment.checkIn.lateHint"), {
+      : fillTemplate(t(lang, lateCheckInHintKey), {
           time: lateCheckInDeadlineText,
         });
 

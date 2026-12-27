@@ -2240,6 +2240,39 @@ describe("/worker/assignments/:assignmentId 页面：迟到提示（#2816 X10）
     ]);
   });
 
+  it("重新放出的单（en）：提示改「Check in before …」，不含 late", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "grabbed",
+      lang: "en",
+      canCheckIn: true,
+      lateCheckInDeadlineText: "9:30 am",
+      reopened: true,
+    });
+
+    // warning Alert 唯一，正文是只报截止时刻的新文案，不带 late。
+    const alerts = alertTexts(html);
+    expect(alerts).toEqual([{ title: "", body: "Check in before 9:30 am" }]);
+    expect(alerts[0].body).not.toContain("late");
+    expect(alerts[0].body).not.toContain("迟到");
+  });
+
+  it("重新放出的单（zh-CN）：提示改「请在 … 前签到」，不含迟到", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "grabbed",
+      lang: "zh-CN",
+      canCheckIn: true,
+      lateCheckInDeadlineText: "09:30",
+      reopened: true,
+    });
+
+    const alerts = alertTexts(html);
+    expect(alerts).toEqual([{ title: "", body: "请在 09:30 前签到" }]);
+    expect(alerts[0].body).not.toContain("迟到");
+    expect(alerts[0].body).not.toContain("late");
+  });
+
   it("没下发（开始前）：签到卡只有未开放提示，没有迟到提示", async () => {
     const { Page } = await loadAssignment();
     const html = renderPage(Page, {
@@ -3364,16 +3397,21 @@ describe("/worker/assignments/:assignmentId loader：迟到提示（#2816 X10）
       const cookie = await commitLogin(new Request("http://x/"), "worker-1");
       return (await loader(
         assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
-      )) as { canCheckIn: boolean; lateCheckInDeadlineText: string | null };
+      )) as {
+      canCheckIn: boolean;
+      lateCheckInDeadlineText: string | null;
+      reopened: boolean;
+    };
     } finally {
       vi.useRealTimers();
     }
   }
 
-  it("开始后宽限内：下发提示，时间是 Time Window 开始 + 宽限（20:30Z → 9:30 am），canCheckIn true", async () => {
+  it("开始后宽限内：下发提示，时间是 Time Window 开始 + 宽限（20:30Z → 9:30 am），canCheckIn true、非重新放出", async () => {
     const data = await lateLoaderData({ at: new Date("2027-01-11T20:10:00Z") });
     expect(data.canCheckIn).toBe(true);
     expect(data.lateCheckInDeadlineText).toBe("9:30 am");
+    expect(data.reopened).toBe(false);
   });
 
   it("宽限读 Category 当前值：Category 改成 60 分钟、开始后 40 分钟仍下发，截止是开始 + 60（21:00Z → 10:00 am）", async () => {
@@ -3416,6 +3454,7 @@ describe("/worker/assignments/:assignmentId loader：迟到提示（#2816 X10）
     });
     expect(data.canCheckIn).toBe(true);
     expect(data.lateCheckInDeadlineText).toBe("11:30 pm");
+    expect(data.reopened).toBe(true);
   });
 
   it("已签到（checkedIn）：不下发", async () => {
@@ -6168,6 +6207,9 @@ function renderPage(
     checkInOpensAtText?: string;
     /** #2816 迟到提示的截止时刻串；缺省 null（不渲染迟到提示）。 */
     lateCheckInDeadlineText?: string | null;
+    /** #3063 重新放出的单：签到提示不带「迟到」、只报截止时刻；缺省
+     *  false（旧用例照旧显示迟到文案）。 */
+    reopened?: boolean;
     /** #1903 提交前定位核对的对比点：loader 只在 Worker 看得到完整地址
      *  且 Job 存了精确坐标时下发；缺省 null（旧用例不核对）。 */
     checkInTarget?: { lat: number; lng: number } | null;
@@ -6245,6 +6287,8 @@ function renderPage(
             checkInOpensAtText: hydration.checkInOpensAtText ?? "8:00 am",
             // #2816 迟到提示（缺省 null，旧用例不渲染）。
             lateCheckInDeadlineText: hydration.lateCheckInDeadlineText ?? null,
+            // #3063 重新放出的单（缺省 false，旧用例照旧迟到文案）。
+            reopened: hydration.reopened ?? false,
             // #2550 No-show 状态卡（缺省 null，旧用例不渲染）。
             noShowAtText: hydration.noShowAtText ?? null,
             noShowDeduction: hydration.noShowDeduction ?? null,
