@@ -11,6 +11,9 @@ import { data, Form, redirect, useActionData, useLoaderData, useNavigation } fro
 import type { Route } from "./+types/operator.open-phases";
 
 import { requireOperator } from "../auth/session.server";
+import type { AuditAction, AuditEntry } from "../core/audit-log";
+import { getServerAuditLog } from "../core/audit-log.server";
+import type { User } from "../core/ports";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { formResultOf } from "../form-result";
@@ -38,6 +41,26 @@ import { PageHeader } from "../ui/page-header";
 // 保存成功后再提交就把 ?saved=autoGrab 带过去（#1896 浏览器验收）。
 const PAGE_PATH = "/operator/open-phases";
 
+/**
+ * 平台级配置写操作的一条审计条目（#3104，ADR 0027）：操作人是当前
+ * Operator，主体为空、平台范围、无理由；只记对象 id（global），不复制
+ * 配置数值（配置表没有操作人字段，审计是唯一留痕）。
+ */
+function configEntry(
+  operator: User,
+  action: AuditAction,
+  objectType: "openPhaseConfig" | "autoGrabConfig",
+): AuditEntry {
+  return {
+    actor: { kind: "user", userId: operator.id },
+    action,
+    subject: null,
+    object: { type: objectType, id: "global" },
+    scopeOrganizationId: null,
+    reason: null,
+  };
+}
+
 export async function loader({ request }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
   // 不传 permission：普通运营和财务都能配置阶段时长（同 /operator/tiers）。
@@ -62,7 +85,7 @@ export async function action({ request }: Route.ActionArgs) {
   if (forbidden) {
     throw forbidden;
   }
-  await requireOperator(request);
+  const operator = await requireOperator(request);
   const form = await readFormData(request);
   // 自动抢单表单（隐藏字段 intent=autoGrab）：400 带回 intent，组件按它
   // 把错误落在自动抢单那块的字段上，不牵动时长表单。
@@ -78,14 +101,21 @@ export async function action({ request }: Route.ActionArgs) {
         { status: 400 },
       );
     }
-    await getServerRepository().saveAutoGrabConfig(parsed.config);
+    // 审计与写库同事务（#3104）。
+    await getServerAuditLog().runAudited(
+      [configEntry(operator, "autoGrab.update", "autoGrabConfig")],
+      () => getServerRepository().saveAutoGrabConfig(parsed.config),
+    );
     return redirect("/operator/open-phases?saved=autoGrab");
   }
   const parsed = parseOpenPhaseConfigForm(form);
   if (!parsed.ok) {
     return data({ errors: parsed.errors, values: parsed.values }, { status: 400 });
   }
-  await getServerRepository().saveOpenPhaseConfig(parsed.config);
+  await getServerAuditLog().runAudited(
+    [configEntry(operator, "openPhase.update", "openPhaseConfig")],
+    () => getServerRepository().saveOpenPhaseConfig(parsed.config),
+  );
   return redirect("/operator/open-phases");
 }
 

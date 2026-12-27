@@ -9,7 +9,9 @@ import { data, Form, redirect, useActionData, useLoaderData, useNavigation } fro
 import type { Route } from "./+types/operator.tiers";
 
 import { requireOperator } from "../auth/session.server";
-import type { Tier, TierRule } from "../core/ports";
+import type { AuditAction, AuditEntry } from "../core/audit-log";
+import { getServerAuditLog } from "../core/audit-log.server";
+import type { Tier, TierRule, User } from "../core/ports";
 import { TIERS } from "../core/tier";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
@@ -39,6 +41,22 @@ export async function loader({ request }: Route.LoaderArgs) {
   return { lang, rules };
 }
 
+/**
+ * 平台级配置写操作的一条审计条目（#3104，ADR 0027）：操作人是当前
+ * Operator，主体为空、平台范围、无理由；只记对象 id（global），不复制
+ * 规则数值（配置表没有操作人字段，审计是唯一留痕）。
+ */
+function configEntry(operator: User, action: AuditAction): AuditEntry {
+  return {
+    actor: { kind: "user", userId: operator.id },
+    action,
+    subject: null,
+    object: { type: "tierRules", id: "global" },
+    scopeOrganizationId: null,
+    reason: null,
+  };
+}
+
 export async function action({ request }: Route.ActionArgs) {
   // 先挡来源再动库。403 要 throw 交给 ErrorBoundary：return 裸 Response
   // 会变成 actionData（空 body 解析成 ""），组件取属性就 500（#226）。
@@ -46,13 +64,17 @@ export async function action({ request }: Route.ActionArgs) {
   if (forbidden) {
     throw forbidden;
   }
-  await requireOperator(request);
+  const operator = await requireOperator(request);
   const form = await readFormData(request);
   const parsed = parseTierRulesForm(form);
   if (!parsed.ok) {
     return data({ errors: parsed.errors, values: parsed.values }, { status: 400 });
   }
-  await getServerRepository().saveTierRules(parsed.rules);
+  // 审计与写库同事务（#3104）。
+  await getServerAuditLog().runAudited(
+    [configEntry(operator, "tierRules.update")],
+    () => getServerRepository().saveTierRules(parsed.rules),
+  );
   return redirect("/operator/tiers");
 }
 
