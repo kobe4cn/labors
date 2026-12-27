@@ -1,23 +1,29 @@
-// /operator/audit-log 列表页的渲染测试（#3177，Audit Log 10b/11）：中英文
+// /operator/audit-log 列表页的渲染测试（#3177 列表，#3178 筛选）：中英文
 // 七个表头按 <th> 元素断言（漏渲染一列、文案写死都不会漏过）；系统写入
 // 的行操作人显示 System / 系统、数据主体为空显示 —、范围为空显示
 // Platform / 平台、有 Organization 显示名称，都按单元格内容断言。
-// 写法照 operator.workers.render.test.tsx（createRoutesStub +
+// #3178：操作人 / 数据主体名字渲染成带筛选参数的链接、已生效筛选渲染成
+// 可清除标签、翻页链接保留筛选、general 下拉框不列资金类动作、「范围」
+// 列不折行。写法照 operator.workers.render.test.tsx（createRoutesStub +
 // hydrationData，loaderData 直接送进去）。
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 import { describe, expect, it } from "vitest";
 
+import type { AuditAction } from "../core/audit-log";
 import type { Lang } from "../i18n";
+import type { ActiveAuditLogFilter } from "../operator/audit-log-filter";
 import { unescapeEntities } from "../test/markup";
 import OperatorAuditLogPage from "./operator.audit-log";
 
-/** 与 loader 下发一致：行里只有 id 和展示串（见 operator.audit-log.tsx）。 */
+/** 与 loader 下发一致：行里只有 id / 两个可点 id 和展示串（见路由模块）。 */
 type Row = {
   id: string;
   occurredAtLabel: string;
+  actorUserId: string | null;
   actorLabel: string;
   actionLabel: string;
+  subjectId: string | null;
   subjectLabel: string;
   objectLabel: string;
   scopeLabel: string;
@@ -30,12 +36,27 @@ type LoaderData = {
   page: number;
   total: number;
   pageSize: number;
+  active: ActiveAuditLogFilter;
+  activeActorName: string | null;
+  activeSubjectName: string | null;
+  actionOptions: Array<{ value: AuditAction; label: string }>;
 };
 
-/** 表头单元格的文字：表头是纯文本节点，取 <th> 内层再反转义。 */
+/** 无筛选时的其余 loaderData 字段（不带筛选的老用例共用）。 */
+const BASE: Pick<
+  LoaderData,
+  "active" | "activeActorName" | "activeSubjectName" | "actionOptions"
+> = {
+  active: {},
+  activeActorName: null,
+  activeSubjectName: null,
+  actionOptions: [{ value: "worker.ban", label: "Worker banned" }],
+};
+
+/** 表头单元格的文字：<th> 内层去掉标签（#3178 起范围列有 nowrap 的 span）再反转义。 */
 function thTexts(html: string): string[] {
   return [...html.matchAll(/<th\b[^>]*>([\s\S]*?)<\/th>/g)].map((match) =>
-    unescapeEntities(match[1]),
+    unescapeEntities(match[1].replace(/<[^>]*>/g, "")),
   );
 }
 
@@ -43,6 +64,13 @@ function thTexts(html: string): string[] {
 function cellTexts(html: string): string[] {
   return [...html.matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/g)].map((match) =>
     unescapeEntities(match[1].replace(/<[^>]*>/g, "")),
+  );
+}
+
+/** <option> 的 value 按出现顺序（第 0 个是「全部」的空串）。 */
+function optionValues(html: string): string[] {
+  return [...html.matchAll(/<option\b[^>]*value="([^"]*)"/g)].map(
+    (match) => match[1],
   );
 }
 
@@ -68,8 +96,10 @@ function renderPage(input: LoaderData): string {
 const SYSTEM_ROW: Row = {
   id: "audit-1",
   occurredAtLabel: "27 Dec 2026, 18:00",
+  actorUserId: null,
   actorLabel: "System",
   actionLabel: "Worker banned",
+  subjectId: null,
   subjectLabel: "—",
   objectLabel: "—",
   scopeLabel: "Platform",
@@ -84,6 +114,7 @@ describe("/operator/audit-log 列表页：表头（#3177）", () => {
       page: 1,
       total: 1,
       pageSize: 50,
+      ...BASE,
     });
 
     // 按元素全等断言：多列、少列、顺序错、文案改词都变红。
@@ -105,6 +136,7 @@ describe("/operator/audit-log 列表页：表头（#3177）", () => {
       page: 1,
       total: 1,
       pageSize: 50,
+      ...BASE,
     });
 
     expect(thTexts(html)).toEqual([
@@ -127,6 +159,7 @@ describe("/operator/audit-log 列表页：单元格显示（#3177）", () => {
       page: 1,
       total: 1,
       pageSize: 50,
+      ...BASE,
     });
 
     const cells = cellTexts(html);
@@ -149,6 +182,7 @@ describe("/operator/audit-log 列表页：单元格显示（#3177）", () => {
       page: 1,
       total: 1,
       pageSize: 50,
+      ...BASE,
     });
 
     const cells = cellTexts(html);
@@ -164,8 +198,10 @@ describe("/operator/audit-log 列表页：单元格显示（#3177）", () => {
         {
           id: "audit-2",
           occurredAtLabel: "27 Dec 2026, 18:01",
+          actorUserId: "operator-hank",
           actorLabel: "Hank",
           actionLabel: "Organization member added",
+          subjectId: "org-1",
           subjectLabel: "Auckland Builders (org-1)",
           objectLabel: "membership m-1",
           scopeLabel: "Auckland Builders",
@@ -175,6 +211,7 @@ describe("/operator/audit-log 列表页：单元格显示（#3177）", () => {
       page: 1,
       total: 1,
       pageSize: 50,
+      ...BASE,
     });
 
     const cells = cellTexts(html);
@@ -202,6 +239,7 @@ describe("/operator/audit-log 列表页：翻页（#3177）", () => {
       page: 1,
       total: 55,
       pageSize: 50,
+      ...BASE,
     });
 
     expect(html).toContain('href="/operator/audit-log?page=2"');
@@ -214,6 +252,7 @@ describe("/operator/audit-log 列表页：翻页（#3177）", () => {
       page: 1,
       total: 1,
       pageSize: 50,
+      ...BASE,
     });
 
     expect(html).not.toContain("/operator/audit-log?page=");
@@ -228,9 +267,274 @@ describe("/operator/audit-log 列表页：空态（#3177）", () => {
       page: 1,
       total: 0,
       pageSize: 50,
+      ...BASE,
     });
 
     const cells = cellTexts(html);
     expect(cells).toEqual(["No audit records"]);
+  });
+});
+
+describe("/operator/audit-log 列表页：名字链接（#3178）", () => {
+  it("操作人名字是链接：href 带 actor=、保留其他已生效筛选、不带 page", () => {
+    const html = renderPage({
+      lang: "en",
+      rows: [
+        { ...SYSTEM_ROW, id: "audit-2", actorUserId: "operator-hank", actorLabel: "Hank" },
+      ],
+      page: 1,
+      total: 1,
+      pageSize: 50,
+      ...BASE,
+      active: { subject: "worker-subject", action: "worker.ban" },
+      activeSubjectName: "Sue",
+    });
+
+    expect(html).toContain(
+      'href="/operator/audit-log?actor=operator-hank&amp;subject=worker-subject&amp;action=worker.ban"',
+    );
+  });
+
+  it("数据主体名字是链接：href 带 subject=、保留其他已生效筛选", () => {
+    const html = renderPage({
+      lang: "en",
+      rows: [
+        {
+          ...SYSTEM_ROW,
+          id: "audit-3",
+          subjectId: "org-1",
+          subjectLabel: "Auckland Builders (org-1)",
+        },
+      ],
+      page: 1,
+      total: 1,
+      pageSize: 50,
+      ...BASE,
+      active: { from: "2026-12-01" },
+    });
+
+    expect(html).toContain(
+      'href="/operator/audit-log?subject=org-1&amp;from=2026-12-01"',
+    );
+  });
+
+  it("系统操作人（actorUserId 为 null）不是链接，页面上没有 actor= 链接", () => {
+    const html = renderPage({
+      lang: "en",
+      rows: [SYSTEM_ROW],
+      page: 1,
+      total: 1,
+      pageSize: 50,
+      ...BASE,
+    });
+
+    expect(html).not.toContain("actor=");
+    // 数据主体为空同样不是链接。
+    expect(html).not.toContain("subject=");
+  });
+});
+
+describe("/operator/audit-log 列表页：可清除筛选标签（#3178）", () => {
+  it("每类已生效筛选渲染成一个标签：内容按元素断言，× 的清除链接去掉对应参数、不带 page", () => {
+    const html = renderPage({
+      lang: "en",
+      rows: [],
+      page: 1,
+      total: 0,
+      pageSize: 50,
+      ...BASE,
+      active: {
+        actor: "operator-hank",
+        subject: "worker-subject",
+        action: "worker.ban",
+        from: "2026-12-01",
+        to: "2026-12-07",
+      },
+      activeActorName: "Hank",
+      activeSubjectName: "Sue",
+    });
+
+    // 五个标签各一次（先断言存在且唯一，再断言内容）。「>文字<」限定
+    // 可见文本节点，不会数到 aria-label 里的同一句。
+    expect(html.match(/>Actor: Hank</g)).toHaveLength(1);
+    expect(html.match(/>Data subject: Sue \(worker-subject\)</g)).toHaveLength(1);
+    expect(html.match(/>Action: Worker banned</g)).toHaveLength(1);
+    expect(html.match(/>From: 2026-12-01</g)).toHaveLength(1);
+    expect(html.match(/>To: 2026-12-07</g)).toHaveLength(1);
+    // 清除链接逐个去掉自己的参数、保留其他筛选（&amp; 为 SSR 转义）。
+    expect(html).toContain(
+      'href="/operator/audit-log?subject=worker-subject&amp;action=worker.ban&amp;from=2026-12-01&amp;to=2026-12-07"',
+    );
+    expect(html).toContain(
+      'href="/operator/audit-log?actor=operator-hank&amp;action=worker.ban&amp;from=2026-12-01&amp;to=2026-12-07"',
+    );
+    expect(html).toContain(
+      'href="/operator/audit-log?actor=operator-hank&amp;subject=worker-subject&amp;from=2026-12-01&amp;to=2026-12-07"',
+    );
+    expect(html).toContain(
+      'href="/operator/audit-log?actor=operator-hank&amp;subject=worker-subject&amp;action=worker.ban&amp;to=2026-12-07"',
+    );
+    expect(html).toContain(
+      'href="/operator/audit-log?actor=operator-hank&amp;subject=worker-subject&amp;action=worker.ban&amp;from=2026-12-01"',
+    );
+    // 清除按钮的 aria-label 走字典模板（× 对读屏隐藏）。
+    expect(html).toContain('aria-label="Remove filter: Action: Worker banned"');
+    expect(html).toContain('<span aria-hidden="true">×</span>');
+  });
+
+  it("zh-CN：标签前缀是 操作人 / 数据主体 / 动作 / 起 / 止", () => {
+    const html = renderPage({
+      lang: "zh-CN",
+      rows: [],
+      page: 1,
+      total: 0,
+      pageSize: 50,
+      ...BASE,
+      active: { actor: "operator-hank", to: "2026-12-07" },
+      activeActorName: "Hank",
+    });
+
+    expect(html).toContain("操作人：Hank");
+    expect(html).toContain("止：2026-12-07");
+    expect(html).toContain('aria-label="移除筛选：操作人：Hank"');
+  });
+
+  it("没有已生效筛选时不渲染标签，空态仍是「没有记录」", () => {
+    const html = renderPage({
+      lang: "en",
+      rows: [],
+      page: 1,
+      total: 0,
+      pageSize: 50,
+      ...BASE,
+    });
+
+    expect(html).not.toContain("Remove filter");
+    expect(html).toContain("No audit records");
+    expect(html).not.toContain("No records match the filters");
+  });
+
+  it("筛选后为空：空态换成「没有符合筛选条件」的文案", () => {
+    const html = renderPage({
+      lang: "en",
+      rows: [],
+      page: 1,
+      total: 0,
+      pageSize: 50,
+      ...BASE,
+      active: { from: "2026-12-01" },
+    });
+
+    expect(html).toContain("No records match the filters");
+    expect(html).not.toContain("No audit records");
+  });
+});
+
+describe("/operator/audit-log 列表页：翻页保留筛选（#3178）", () => {
+  it("Pager 链接带上已生效筛选参数", () => {
+    const html = renderPage({
+      lang: "en",
+      rows: Array.from({ length: 50 }, (_, i) => ({
+        ...SYSTEM_ROW,
+        id: `audit-${i}`,
+      })),
+      page: 1,
+      total: 55,
+      pageSize: 50,
+      ...BASE,
+      active: { actor: "operator-hank", action: "worker.ban" },
+      activeActorName: "Hank",
+    });
+
+    expect(html).toContain(
+      'href="/operator/audit-log?actor=operator-hank&amp;action=worker.ban&amp;page=2"',
+    );
+  });
+});
+
+describe("/operator/audit-log 列表页：动作下拉框（#3178）", () => {
+  it("finance：选项是「全部」（空串）+ 全部动作码", () => {
+    const html = renderPage({
+      lang: "en",
+      rows: [],
+      page: 1,
+      total: 0,
+      pageSize: 50,
+      ...BASE,
+      actionOptions: [
+        { value: "worker.ban", label: "Worker banned" },
+        { value: "payout.run", label: "Payout run" },
+      ],
+    });
+
+    expect(optionValues(html)).toEqual(["", "worker.ban", "payout.run"]);
+  });
+
+  it("general：选项不含资金类动作码", () => {
+    const html = renderPage({
+      lang: "en",
+      rows: [],
+      page: 1,
+      total: 0,
+      pageSize: 50,
+      ...BASE,
+      actionOptions: [{ value: "worker.ban", label: "Worker banned" }],
+    });
+
+    expect(optionValues(html)).toEqual(["", "worker.ban"]);
+    expect(html).not.toContain("payout.run");
+  });
+
+  it("已生效的动作筛选作为下拉框选中值", () => {
+    const html = renderPage({
+      lang: "en",
+      rows: [],
+      page: 1,
+      total: 0,
+      pageSize: 50,
+      ...BASE,
+      active: { action: "worker.ban" },
+    });
+
+    expect(html).toContain('<option value="worker.ban" selected="">');
+    expect(html).not.toContain('<option value="" selected="">');
+  });
+
+  it("没有动作筛选时选中「全部」（空串）", () => {
+    const html = renderPage({
+      lang: "en",
+      rows: [],
+      page: 1,
+      total: 0,
+      pageSize: 50,
+      ...BASE,
+    });
+
+    expect(html).toContain('<option value="" selected="">');
+  });
+});
+
+describe("/operator/audit-log 列表页：「范围」列不折行（#3178，#3234 审核截图）", () => {
+  it("表头和单元格各包一层 whitespace-nowrap 的 span", () => {
+    const html = renderPage({
+      lang: "en",
+      rows: [SYSTEM_ROW],
+      page: 1,
+      total: 1,
+      pageSize: 50,
+      ...BASE,
+    });
+
+    const thInners = [...html.matchAll(/<th\b[^>]*>([\s\S]*?)<\/th>/g)].map(
+      (match) => match[1],
+    );
+    // 按元素断言第 6 列（范围）的表头是 nowrap 的 span，文案没变。
+    expect(thInners[5]).toBe('<span class="whitespace-nowrap">Scope</span>');
+    const tdInners = [...html.matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/g)].map(
+      (match) => match[1],
+    );
+    expect(tdInners[5]).toBe(
+      '<span class="whitespace-nowrap">Platform</span>',
+    );
   });
 });

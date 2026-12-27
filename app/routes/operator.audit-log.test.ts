@@ -68,8 +68,10 @@ type LoaderData = {
   rows: Array<{
     id: string;
     occurredAtLabel: string;
+    actorUserId: string | null;
     actorLabel: string;
     actionLabel: string;
+    subjectId: string | null;
     subjectLabel: string;
     objectLabel: string;
     scopeLabel: string;
@@ -78,6 +80,13 @@ type LoaderData = {
   page: number;
   total: number;
   pageSize: number;
+  active: Record<
+    "actor" | "subject" | "action" | "from" | "to",
+    string | undefined
+  >;
+  activeActorName: string | null;
+  activeSubjectName: string | null;
+  actionOptions: Array<{ value: string; label: string }>;
 };
 
 /** 建 Operator 并登录，返回会话 cookie。 */
@@ -523,5 +532,198 @@ describe("/operator/audit-log loader：行显示", () => {
     expect(data.rows.map((row) => row.actorLabel)).toEqual(
       Array.from({ length: 50 }, (_, j) => `operator-bulk-${(49 - j) % 5}`),
     );
+  });
+});
+
+describe("/operator/audit-log loader：筛选（#3178）", () => {
+  /** 两名操作人各写一条 user 操作人的记录。 */
+  async function seedTwoActors(): Promise<void> {
+    const repo = state.repo!;
+    await repo.createUser({
+      id: "operator-a",
+      phone: "+64210000031",
+      role: "operator",
+      displayName: "Alice",
+    });
+    await repo.createUser({
+      id: "operator-b",
+      phone: "+64210000032",
+      role: "operator",
+    });
+    await seedAuditEntries([
+      { action: "identity.reject", actor: { kind: "user", userId: "operator-a" } },
+      { action: "credential.approve", actor: { kind: "user", userId: "operator-b" } },
+    ]);
+  }
+
+  it("general 带 ?action=payout.run：列表为空、total 0，页面与 .data 都不含资金类码", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedFinanceAndRegular();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const data = (await route.loader(
+      loaderArgs({ Cookie: cookie }, `${PAGE_URL}?action=payout.run`),
+    )) as LoaderData;
+    const dataData = (await route.loader(
+      loaderArgs({ Cookie: cookie }, `${DATA_URL}?action=payout.run`),
+    )) as LoaderData;
+
+    expect(data.rows).toEqual([]);
+    expect(data.total).toBe(0);
+    // 回显丢掉资金类 action：标签、链接、下拉框选中值都不出现。
+    expect(data.active).toEqual({});
+    // 下拉框不列资金类动作。
+    expect(data.actionOptions.map((option) => option.value)).not.toContain(
+      "payout.run",
+    );
+    expect(JSON.stringify(data)).not.toContain("payout.run");
+    expect(dataData.rows).toEqual([]);
+    expect(dataData.total).toBe(0);
+    expect(JSON.stringify(dataData)).not.toContain("payout.run");
+  });
+
+  it("general 带 ?action=payout.run 之外还带 actor：资金类动作被排除，actor 筛选仍生效（不是看全部）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedTwoActors();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    // operator-a 没写过资金类记录：action=payout.run 与排除集相交 → 空页，
+    // 而不是丢掉 action 后显示 operator-a 的全部记录。
+    const data = (await route.loader(
+      loaderArgs(
+        { Cookie: cookie },
+        `${PAGE_URL}?action=payout.run&actor=operator-a`,
+      ),
+    )) as LoaderData;
+
+    expect(data.rows).toEqual([]);
+    expect(data.total).toBe(0);
+    expect(data.active).toEqual({ actor: "operator-a" });
+  });
+
+  it("finance 带同样的 ?action=payout.run：只看到该动作的记录，下拉框含全部动作", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedFinanceAndRegular();
+    const cookie = await loginOperator(commitLogin, "finance");
+
+    const data = (await route.loader(
+      loaderArgs({ Cookie: cookie }, `${PAGE_URL}?action=payout.run`),
+    )) as LoaderData;
+
+    expect(data.total).toBe(1);
+    expect(data.rows[0]!.actionLabel).toBe("Payout run");
+    expect(data.active).toEqual({ action: "payout.run" });
+    expect(data.actionOptions.map((option) => option.value)).toContain(
+      "payout.run",
+    );
+  });
+
+  it("actor 筛选：只看该操作人的记录，显示名服务端拼好", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedTwoActors();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const data = (await route.loader(
+      loaderArgs({ Cookie: cookie }, `${PAGE_URL}?actor=operator-a`),
+    )) as LoaderData;
+
+    expect(data.total).toBe(1);
+    expect(data.rows).toHaveLength(1);
+    expect(data.rows[0]!.actorUserId).toBe("operator-a");
+    expect(data.rows[0]!.actorLabel).toBe("Alice");
+    expect(data.active).toEqual({ actor: "operator-a" });
+    expect(data.activeActorName).toBe("Alice");
+  });
+
+  it("subject 筛选：organization 主体按 id 筛到，显示名回落为组织名称", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const repo = state.repo!;
+    const org = await repo.createOrganization({
+      name: "Auckland Builders",
+      nzbn: "1234567890123",
+      createdAt: new Date("2026-01-01T00:00:00Z"),
+    });
+    await repo.createUser({
+      id: "worker-subject",
+      phone: "+64210000033",
+      role: "worker",
+    });
+    await seedAuditEntries([
+      { action: "organizationMember.add", subject: { type: "organization", id: org.id } },
+      { action: "identity.reject", subject: { type: "user", id: "worker-subject" } },
+    ]);
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const data = (await route.loader(
+      loaderArgs({ Cookie: cookie }, `${PAGE_URL}?subject=${org.id}`),
+    )) as LoaderData;
+
+    expect(data.total).toBe(1);
+    expect(data.rows[0]!.subjectId).toBe(org.id);
+    expect(data.active).toEqual({ subject: org.id });
+    expect(data.activeSubjectName).toBe("Auckland Builders");
+  });
+
+  it("from / to 筛选：按新西兰日界，to 当天包含", async () => {
+    const { route, commitLogin } = await loadRoute();
+    // 时钟基点 2026-12-27T05:00Z = NZ 2026-12-27 18:00：写入的 5 条记录
+    // 都落在 NZ 的 12-27 当天。
+    await seedFinanceAndRegular();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const sameDay = (await route.loader(
+      loaderArgs(
+        { Cookie: cookie },
+        `${PAGE_URL}?from=2026-12-27&to=2026-12-27`,
+      ),
+    )) as LoaderData;
+    expect(sameDay.total).toBe(3);
+
+    const previousDay = (await route.loader(
+      loaderArgs(
+        { Cookie: cookie },
+        `${PAGE_URL}?from=2026-12-26&to=2026-12-26`,
+      ),
+    )) as LoaderData;
+    expect(previousDay.total).toBe(0);
+
+    const active = sameDay.active;
+    expect(active).toEqual({ from: "2026-12-27", to: "2026-12-27" });
+  });
+
+  it("非法筛选参数不 500：全部回落为不筛选（第 1 页）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedFinanceAndRegular();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const data = (await route.loader(
+      loaderArgs(
+        { Cookie: cookie },
+        `${PAGE_URL}?actor=%09&subject=%00&action=zzz&from=not-a-date&to=2026-02-30&page=abc`,
+      ),
+    )) as LoaderData;
+
+    expect(data.total).toBe(3);
+    expect(data.page).toBe(1);
+    expect(data.active).toEqual({});
+    expect(data.activeActorName).toBeNull();
+    expect(data.activeSubjectName).toBeNull();
+  });
+
+  it("查库次数固定：actor / subject 筛选不增加名字查询，仍只有一次 getUsersByIds", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedTwoActors();
+    const cookie = await loginOperator(commitLogin, "general");
+    const repo = state.repo!;
+    const getUsersByIds = vi.spyOn(repo, "getUsersByIds");
+
+    await route.loader(
+      loaderArgs(
+        { Cookie: cookie },
+        `${PAGE_URL}?actor=operator-a&subject=operator-a`,
+      ),
+    );
+
+    expect(getUsersByIds).toHaveBeenCalledTimes(1);
   });
 });
