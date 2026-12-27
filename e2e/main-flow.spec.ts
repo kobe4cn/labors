@@ -13939,11 +13939,13 @@ test.describe.serial("主链路", () => {
       page.getByRole("heading", { name: "Variation awaiting approval" }),
     ).toHaveCount(0);
 
-    // 2. 点「免责退出」：状态徽标变灰色的 Withdrawn（x-circle），退出
-    //    按钮与两张表单都消失；时间线前两步 done、其余 upcoming
+    // 2. 点「免责退出」：状态徽标变灰色 x-circle，文案是「Withdrawn without
+    //    penalty · Job cancelled」（#3130），退出按钮与两张表单都消失；时间线前两步 done、其余 upcoming
     //    （withdrawn 没有 current 步）。
     await page.getByRole("button", { name: "Withdraw without penalty" }).click();
-    await expect(page.getByText("Withdrawn", { exact: true })).toBeVisible();
+    await expect(
+      page.getByText("Withdrawn without penalty · Job cancelled", { exact: true }),
+    ).toBeVisible();
     await expect(
       page.getByRole("button", { name: "Withdraw without penalty" }),
     ).toHaveCount(0);
