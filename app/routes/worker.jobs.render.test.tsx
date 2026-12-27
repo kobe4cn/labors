@@ -153,6 +153,9 @@ function renderJobs(
   /** 新工作权利审核中横幅（#3073）：loader 下发的
    *  workRightsPendingReview，默认不显示。 */
   workRightsPendingReview = false,
+  /** 分页（#3089）：loader 下发的 page / total / pageSize，默认第一页、
+   *  total 就是行数（单页，Pager 不渲染）。 */
+  pageState?: { page: number; total: number; pageSize: number },
 ): string {
   const Stub = createRoutesStub([
     {
@@ -182,6 +185,9 @@ function renderJobs(
             profileIncomplete,
             sort,
             view,
+            page: pageState?.page ?? 1,
+            total: pageState?.total ?? rows.length,
+            pageSize: pageState?.pageSize ?? 30,
             basemapKey,
             ban,
             suspension,
@@ -1466,5 +1472,92 @@ describe("/worker/jobs 渲染：两行工具条（#2628）", () => {
     expect(html.match(/data-testid="job-map-unavailable"/g)).toHaveLength(1);
     expect(stickyAt(html)).toBeGreaterThan(-1);
     expect(linkHrefsByName(html, "List")).toEqual(["/worker/jobs"]);
+  });
+});
+
+// #3089（STR-017 2/2）：分页条与工具行的反向验证——翻页链接保留当前
+// sort / view；切换视图的链接与排序表单都不带 page（切过去回到第 1 页）。
+describe("/worker/jobs 渲染：分页条（#3089，STR-017 2/2）", () => {
+  const PAGE_2 = { page: 2, total: 70, pageSize: 30 };
+
+  /** renderJobs 的 12 个位置参数太长：本组只给分页关心的四个。 */
+  const renderPagedJobs = (
+    rows: typeof ROWS,
+    lang: Lang,
+    sort: JobSort,
+    view: JobView,
+    pageState: { page: number; total: number; pageSize: number },
+  ): string =>
+    renderJobs(
+      rows,
+      lang,
+      false,
+      sort,
+      null,
+      undefined,
+      "verified",
+      view,
+      null,
+      null,
+      false,
+      false,
+      false,
+      pageState,
+    );
+
+  it("第 2 页（列表）：Pager 显示页码与总数，page=1 的上一页链接不带 page", () => {
+    const html = renderPagedJobs(ROWS, "zh-CN", "start", "list", PAGE_2);
+
+    // 摘要（common.pager.summary）：页码与总数可读。
+    expect(html).toContain("第 2 / 3 页 · 共 70 条");
+    // 上一页回到第 1 页：URL 不带 page；下一页带 page=3（href 后有
+    // class，照既有写法用 [^>]* 过）。
+    expect(html).toMatch(/href="\/worker\/jobs"[^>]*>上一页<\/a>/);
+    expect(html).toMatch(/href="\/worker\/jobs\?page=3"[^>]*>下一页<\/a>/);
+    // 单页时不渲染 Pager（renderJobs 默认 total=2）：先断言空、再断言
+    // 第 2 页出现了，保证上面的断言真的锁到了 Pager。
+    expect(renderJobs(ROWS, "zh-CN")).not.toContain("第 1 / 1 页");
+    expect(html).toContain("第 2 / 3 页");
+  });
+
+  it("第 2 页（地图、按距离）：翻页链接保留 sort / view，顺序 sort、view、page", () => {
+    const html = renderPagedJobs(ROWS, "en", "distance", "map", PAGE_2);
+
+    expect(html).toContain("Page 2 of 3 · 70 total");
+    expect(html).toMatch(
+      /href="\/worker\/jobs\?sort=distance&amp;view=map"[^>]*>Previous<\/a>/,
+    );
+    expect(html).toMatch(
+      /href="\/worker\/jobs\?sort=distance&amp;view=map&amp;page=3"[^>]*>Next<\/a>/,
+    );
+  });
+
+  it("切换排序或视图的链接不带 page：切过去回到第 1 页", () => {
+    const html = renderPagedJobs(ROWS, "en", "distance", "map", PAGE_2);
+
+    // 视图切换的两个链接都保留 sort、不带 page（list 丢 view 回列表，
+    // map 保留 view）；[^&]* 保证不被 sort=distance&view=map&page=3 的
+    // 翻页链接误 match。
+    expect(html).toMatch(
+      /href="\/worker\/jobs\?sort=distance"[^>]*>List<\/a>/,
+    );
+    expect(html).toMatch(
+      /href="\/worker\/jobs\?sort=distance&amp;view=map"[^>]*>Map<\/a>/,
+    );
+    expect(html).not.toMatch(
+      /href="\/worker\/jobs\?[^"]*page=[^"]*"[^>]*>(List|Map)<\/a>/,
+    );
+  });
+
+  it("排序下拉的 GET 表单没有 page 字段：切排序回到第 1 页", () => {
+    const html = renderPagedJobs(ROWS, "en", "distance", "list", PAGE_2);
+
+    // GET 表单整体替换 URL 参数：表单里没有 page 字段，提交后自然回到
+    // 第 1 页。先断言表单与 hidden view 存在（否定断言不空过，#1101）。
+    const forms = formTags(html).filter((tag) => tag.includes('method="get"'));
+    expect(forms).toHaveLength(1);
+    const viewInputs = inputTagsByName(html, "view");
+    expect(viewInputs).toEqual([]);
+    expect(inputTagsByName(html, "page")).toEqual([]);
   });
 });
