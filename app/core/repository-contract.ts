@@ -2256,6 +2256,198 @@ export function repositoryContract(
       ]);
     });
 
+    // #3115（Availability 6/10）：「只看我有空的」的数据一次查出
+    // （#3116 接抢单列表入口、#3118 复用），不再全表扫 + 逐条 getJob。
+    // 只含该 Worker 进行中（IN_PROGRESS_STATUSES）的单；accepted /
+    // disputed / withdrawn 和别的工人的单都不在结果里。
+    it("listInProgressAssignmentWindows 一次查出该工人进行中单的时间窗：四种进行中状态都在且带标题，accepted / disputed / withdrawn / 别的工人不在，没有时返回 []（#3115）", async () => {
+      // 同一 Worker 的几张单时间窗错开，避开重叠拦截（#479）。
+      const grabbedJob = await repo.saveJob(newJobWithWindow(1, 9, 10));
+      const checkedInJob = await repo.saveJob(newJobWithWindow(3, 10, 11));
+      const evidenceJob = await repo.saveJob(newJobWithWindow(5, 11, 12));
+      const rejectedJob = await repo.saveJob(newJobWithWindow(7, 12, 13));
+      const acceptedJob = await repo.saveJob(newJobWithWindow(9, 13, 14));
+      const disputedJob = await repo.saveJob(newJobWithWindow(11, 14, 15));
+      const withdrawnJob = await repo.saveJob(newJobWithWindow(13, 15, 16));
+      const otherJob = await repo.saveJob(newJobWithWindow(15, 16, 17));
+
+      const grabbed = await claimOrFail(repo, grabbedJob.id, "worker-1");
+      const claimedCheckedIn = await claimOrFail(
+        repo,
+        checkedInJob.id,
+        "worker-1",
+      );
+      const claimedEvidence = await claimOrFail(
+        repo,
+        evidenceJob.id,
+        "worker-1",
+      );
+      const claimedRejected = await claimOrFail(
+        repo,
+        rejectedJob.id,
+        "worker-1",
+      );
+      const claimedAccepted = await claimOrFail(
+        repo,
+        acceptedJob.id,
+        "worker-1",
+      );
+      const claimedDisputed = await claimOrFail(
+        repo,
+        disputedJob.id,
+        "worker-1",
+      );
+      const claimedWithdrawn = await claimOrFail(
+        repo,
+        withdrawnJob.id,
+        "worker-1",
+      );
+      const otherClaim = await claimOrFail(repo, otherJob.id, "worker-2");
+
+      // 四种进行中状态各推一单：grabbed 已在上面，checkedIn /
+      // evidenceSubmitted / rejected 再推三种（rejected 仍占时间段，
+      // Rework 打回后不算完）。推进时刻取成交后一小时，只作夹具。
+      const advancedAt = new Date(GRABBED_AT.getTime() + 3_600_000);
+      const checkedIn = await repo.transitionAssignment(
+        { ...claimedCheckedIn, status: "checkedIn", checkedInAt: advancedAt },
+        preWithoutVariations("grabbed", 0),
+      );
+      if (checkedIn === undefined) throw new Error("checkedIn 没写成");
+      const submitted = {
+        ...claimedEvidence,
+        status: "evidenceSubmitted" as const,
+        evidence: {
+          photoRefs: ["photo-1"],
+          note: { text: "all done", lang: "en" },
+          submittedAt: advancedAt,
+        },
+      };
+      expect(
+        await repo.transitionAssignment(
+          submitted,
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toEqual(submitted);
+      expect(
+        await repo.transitionAssignment(
+          { ...claimedRejected, status: "rejected" },
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toBeDefined();
+
+      // accepted 要经 evidenceSubmitted 推进去；disputed 要经 rejected。
+      const acceptedBase = {
+        ...claimedAccepted,
+        status: "evidenceSubmitted" as const,
+        evidence: {
+          photoRefs: ["photo-2"],
+          note: { text: "done", lang: "en" },
+          submittedAt: advancedAt,
+        },
+      };
+      expect(
+        await repo.transitionAssignment(
+          acceptedBase,
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toEqual(acceptedBase);
+      const accepted = {
+        ...acceptedBase,
+        status: "accepted" as const,
+        acceptedAt: advancedAt,
+      };
+      expect(
+        await repo.transitionAssignment(
+          accepted,
+          preWithoutVariations("evidenceSubmitted", 0),
+        ),
+      ).toEqual(accepted);
+      expect(
+        await repo.transitionAssignment(
+          { ...claimedDisputed, status: "rejected" },
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toBeDefined();
+      const disputed = {
+        ...claimedDisputed,
+        status: "disputed" as const,
+        disputedAt: advancedAt,
+      };
+      expect(
+        await repo.transitionAssignment(
+          disputed,
+          preWithoutVariations("rejected", 0),
+        ),
+      ).toEqual(disputed);
+
+      // withdrawn（放弃，abandonedAt 有值；No-show 的 withdrawn 同样不算）。
+      const withdrawn = await repo.transitionAssignmentAndJobWithEntries(
+        { ...claimedWithdrawn, status: "withdrawn", abandonedAt: advancedAt },
+        preWithoutVariations("grabbed", 0),
+        "open",
+        [],
+      );
+      expect(withdrawn).toEqual({
+        ...claimedWithdrawn,
+        status: "withdrawn",
+        abandonedAt: advancedAt,
+      });
+      if (withdrawn === undefined) throw new Error("withdrawn 没写成");
+
+      // 前置：不进结果的单都在库里、状态各自到位（过滤不是因为不存在）。
+      const stored = await repo.listAssignments();
+      const byId = new Map(stored.map((a) => [a.id, a]));
+      expect(byId.get(accepted.id)?.status).toBe("accepted");
+      expect(byId.get(disputed.id)?.status).toBe("disputed");
+      expect(byId.get(withdrawn.id)?.status).toBe("withdrawn");
+      expect(stored.some((a) => a.workerId === "worker-2")).toBe(true);
+
+      // 该 Worker 的四种进行中状态各一单，按写入顺序（seq）升序；每条
+      // 带 assignmentId、jobId、Job 标题与时间窗。
+      expect(await repo.listInProgressAssignmentWindows("worker-1")).toEqual([
+        {
+          assignmentId: grabbed.id,
+          jobId: grabbedJob.id,
+          title: grabbedJob.title,
+          timeWindow: grabbedJob.timeWindow,
+        },
+        {
+          assignmentId: checkedIn.id,
+          jobId: checkedInJob.id,
+          title: checkedInJob.title,
+          timeWindow: checkedInJob.timeWindow,
+        },
+        {
+          assignmentId: submitted.id,
+          jobId: evidenceJob.id,
+          title: evidenceJob.title,
+          timeWindow: evidenceJob.timeWindow,
+        },
+        {
+          assignmentId: claimedRejected.id,
+          jobId: rejectedJob.id,
+          title: rejectedJob.title,
+          timeWindow: rejectedJob.timeWindow,
+        },
+      ]);
+      // 别的工人的单不串进 worker-1 的结果，也不影响 worker-2 自己查。
+      const otherWindows = await repo.listInProgressAssignmentWindows(
+        "worker-2",
+      );
+      expect(otherWindows).toEqual([
+        {
+          assignmentId: otherClaim.id,
+          jobId: otherJob.id,
+          title: otherJob.title,
+          timeWindow: otherJob.timeWindow,
+        },
+      ]);
+      // 没有进行中单的工人返回空数组。
+      expect(await repo.listInProgressAssignmentWindows("worker-3")).toEqual(
+        [],
+      );
+    });
+
     // #1999：放弃过（abandonedAt 有值）的 Worker 一次查出，自动分配
     // 拿它排除。只认 abandonedAt——免责退出 / Grab 后取消（withdrawn
     // 无 abandonedAt）不算放弃，不能一并排除。

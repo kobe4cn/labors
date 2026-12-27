@@ -2,7 +2,7 @@
 
 import type { NewLedgerEntry } from "../ledger";
 import type { Cents } from "../money";
-import type { GeoFix, LocalizedText } from "./common";
+import type { GeoFix, LocalizedText, TimeWindow } from "./common";
 import type { Job } from "./job";
 
 /**
@@ -467,6 +467,26 @@ export interface AssignmentRepository {
   listAutoGrabsSince(
     since: Date,
   ): Promise<Array<{ workerId: string; autoGrabbedAt: Date }>>;
+  /**
+   * 一次查出某 Worker 所有进行中 Assignment 的时间窗（#3115，Availability
+   * 6/10）：「只看我有空的」过滤（#3116 接抢单列表入口）与调度规则
+   * （#3118）共用，不再走 listAssignments() 全表扫 + 逐条 getJob。只含
+   * 该 Worker 状态在 IN_PROGRESS_STATUSES（grabbed / checkedIn /
+   * evidenceSubmitted / rejected）里的单——accepted 已交付完，disputed /
+   * withdrawn 单子已脱离正常履约，都不再占 Worker 的时间段。结果按
+   * seq（写入顺序）升序。查库次数固定（一条查询），不随数据量增长
+   * （#1101）。
+   */
+  listInProgressAssignmentWindows(
+    workerId: string,
+  ): Promise<
+    Array<{
+      assignmentId: string;
+      jobId: string;
+      title: string;
+      timeWindow: TimeWindow;
+    }>
+  >;
   /**
    * 一次查出这些 Job 上放弃过（abandonedAt 有值）的 Worker（#1999，
    * ADR 0014「放弃后回到可抢」）：Job 回 open 后自动分配不再派给
