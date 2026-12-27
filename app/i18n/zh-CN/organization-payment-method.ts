@@ -7,7 +7,7 @@ const zhCN: Record<keyof typeof enOrganizationPaymentMethod, string> = {
   "organizationPaymentMethod.metaTitle": "付款方式 · Worko",
   "organizationPaymentMethod.title": "付款方式",
   "organizationPaymentMethod.description":
-    "当前 Organization 已绑定的付款方式。",
+    "当前企业已绑定的付款方式。",
   "organizationPaymentMethod.empty": "尚未绑定付款方式",
   "organizationPaymentMethod.cardTitle": "当前付款方式",
   "organizationPaymentMethod.field.type": "类型",
@@ -24,7 +24,7 @@ const zhCN: Record<keyof typeof enOrganizationPaymentMethod, string> = {
   // 先弹确认框，确认后才提交 intent=remove。
   "organizationPaymentMethod.confirmRemove.title": "确认解绑付款方式？",
   "organizationPaymentMethod.confirmRemove.body":
-    "解绑后这个 Organization 就没有付款方式了。",
+    "解绑后这个企业就没有付款方式了。",
   "organizationPaymentMethod.confirmRemove.confirm": "解绑",
   "organizationPaymentMethod.setup.submit": "确认绑定",
   "organizationPaymentMethod.setup.submitting": "正在绑定…",

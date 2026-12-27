@@ -1,7 +1,8 @@
 // originalAmountsFor 的纯函数单测（#695 拆 4d-4，#1412）：发布时金额
 // 卡两行的取数规则——付款记录优先（没有任何接口改写它的 price / fee），
-// 没有记录回落账本同 memo 的第一条分录；找不到返回 null。内存数据即可，
-// 不走 describePg。
+// 没有记录回落账本同 memo 的第一条分录；找不到 Secured Amount 返回
+// null，Service Fee 分录找不到按 0（FEE-009：零费率单不写 0 金额分录）。
+// 内存数据即可，不走 describePg。
 import { describe, expect, it } from "vitest";
 
 import { PAYMENT_FEE_ACCOUNT } from "../core/payment-fee";
@@ -135,21 +136,42 @@ describe("originalAmountsFor", () => {
     });
   });
 
-  it("找不到匹配的分录（如只有 Service fee on publish 的旧 memo）：返回 null", () => {
+  it("有 Secured Amount 但没有 Service Fee 分录（如只有 Service fee on publish 的旧 memo）：Service Fee 按 0，不拿别的分录凑数（FEE-009）", () => {
     // seedMyJob 写的 FEE 分录 memo 是 "Service fee on publish"，不是
-    // "Service Fee"：回落规则找不到它，不能拿别的分录凑数。
+    // "Service Fee"：回落规则找不到它，按 0 显示而不是不渲染这张卡。
     const ledger = [
       entry({ memo: "Secured Amount", amount: 12000 }),
       entry({ memo: "Service fee on publish", to: "FEE", amount: 900 }),
     ];
-    expect(originalAmountsFor("job-1", undefined, ledger)).toBeNull();
+    expect(originalAmountsFor("job-1", undefined, ledger)).toEqual({
+      jobPriceCents: 12000,
+      serviceFeeCents: 0,
+      paymentFeeCents: 0,
+    });
   });
 
-  it("两笔缺一笔（只有 Secured Amount 没有 Service Fee）：返回 null", () => {
+  it("只有 Secured Amount 没有 Service Fee 分录：Service Fee 按 0，卡照渲染（FEE-009 零费率单不写 0 金额分录）", () => {
     expect(
       originalAmountsFor("job-1", undefined, [
         entry({ memo: "Secured Amount", amount: 12000 }),
       ]),
-    ).toBeNull();
+    ).toEqual({
+      jobPriceCents: 12000,
+      serviceFeeCents: 0,
+      paymentFeeCents: 0,
+    });
+  });
+
+  it("找不到 Secured Amount（分录是别的 Job 的）：返回 null，不渲染卡", () => {
+    const ledger = [
+      entry({
+        memo: "Secured Amount",
+        amount: 12000,
+        jobId: "job-2",
+        to: "SECURED:job-2",
+      }),
+      entry({ memo: "Service Fee", to: "FEE", amount: 630 }),
+    ];
+    expect(originalAmountsFor("job-1", undefined, ledger)).toBeNull();
   });
 });

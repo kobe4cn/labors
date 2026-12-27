@@ -72,6 +72,10 @@ const DETAIL = {
     cause: "abandonment" | "noShow" | "mixed";
     untilText: string;
   } | null,
+  // 与本单时间重叠的进行中单（#3118）：loader 只下发标题与格式化好的
+  // 时间窗口；无重叠 / 条件不成立是空数组（夹具默认值，已有的
+  // 「role=alert 只有 1 个」类用例不受影响）。
+  overlaps: [] as Array<{ title: string; timeWindow: string }>,
   // Requester 的 Bad-faith Flag（#439）：loader 总会下发，未标记是 false。
   requesterFlagged: false,
   // Job 发布照片（#2268）：loader 总会下发，不可见 / 没有照片是空数组。
@@ -1131,6 +1135,202 @@ function alertBlock(html: string): string {
   expect(html.match(/role="alert"/g)).toHaveLength(1);
   return html.slice(html.indexOf('role="alert"'), html.indexOf("<button"));
 }
+
+// #3118：与本单时间重叠的进行中单 → Grab 按钮上方提前说明是哪一单
+//（data-testid="overlap-warning"）并禁用按钮。loader 的数据只有标题与
+// 格式化好的时间窗口；多张时以第一张开头、zh 写总张数、en 写其余张数。
+describe("/worker/jobs/:jobId 渲染：时间重叠提前说明（#3118）", () => {
+  /** 重叠说明元素切片（从 testid 到该元素第一个 </p>），供按元素断言。 */
+  function overlapWarning(html: string): string {
+    const matches = html.match(/data-testid="overlap-warning"/g) ?? [];
+    expect(matches).toHaveLength(1);
+    const from = html.indexOf('data-testid="overlap-warning"');
+    return html.slice(from, html.indexOf("</p>", from));
+  }
+
+  it("一张重叠（en）：提醒含该单标题与时间窗口，抢单按钮禁用；通用重叠提示不出现（替换，decided）", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        grabBlocker: "timeWindowOverlap" as const,
+        overlaps: [
+          {
+            title: "Wardrobe assembly",
+            timeWindow: "12 Jan 2027, 9:00 am – 11:00 am",
+          },
+        ],
+      },
+      "en",
+    );
+
+    const warning = overlapWarning(html);
+    expect(warning).toContain("Wardrobe assembly");
+    expect(warning).toContain("12 Jan 2027, 9:00 am – 11:00 am");
+    expect(warning).toContain("Overlaps with a job you&#x27;ve grabbed:");
+    // 用具体说明替换通用提示（用户 2026-12-27 decided）：不重复显示。
+    expect(html).not.toContain(
+      "You already have a job that overlaps this time window.",
+    );
+    // 只有重叠一个原因时页面仍只有 1 个 alert（watch out）。
+    expect(html.match(/role="alert"/g)).toHaveLength(1);
+    // 抢单按钮禁用且唯一。
+    const disabled = disabledButtons(html);
+    expect(disabled).toHaveLength(1);
+    expect(disabled[0]).toContain("Grab this job");
+    expect(html).not.toContain("<form");
+  });
+
+  it("一张重叠（zh-CN）：提醒按「与你已接的「标题」时间重叠（时间窗口）」，抢单按钮禁用", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        grabBlocker: "timeWindowOverlap" as const,
+        overlaps: [
+          {
+            title: "Wardrobe assembly",
+            timeWindow: "2027年1月12日 9:00 am – 11:00 am",
+          },
+        ],
+      },
+      "zh-CN",
+    );
+
+    const warning = overlapWarning(html);
+    expect(warning).toContain("与你已接的「Wardrobe assembly」时间重叠");
+    expect(warning).toContain("2027年1月12日 9:00 am – 11:00 am");
+    const disabled = disabledButtons(html);
+    expect(disabled).toHaveLength(1);
+    expect(disabled[0]).toContain("抢单");
+    expect(html).not.toContain("<form");
+  });
+
+  it("两张重叠（zh-CN）：以第一张标题开头并写「等 2 单」（总张数）", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        grabBlocker: "timeWindowOverlap" as const,
+        overlaps: [
+          {
+            title: "Wardrobe assembly",
+            timeWindow: "2027年1月12日 9:00 am – 11:00 am",
+          },
+          {
+            title: "Shed repaint",
+            timeWindow: "2027年1月13日 9:00 am – 11:00 am",
+          },
+        ],
+      },
+      "zh-CN",
+    );
+
+    const warning = overlapWarning(html);
+    expect(warning).toContain("与你已接的「Wardrobe assembly」等 2 单时间重叠");
+    // 第二张的标题不在提醒里（只写第一张与张数）。
+    expect(warning).not.toContain("Shed repaint");
+    const disabled = disabledButtons(html);
+    expect(disabled).toHaveLength(1);
+    expect(disabled[0]).toContain("抢单");
+  });
+
+  it("两张重叠（en）：以第一张标题开头并写「and 1 other」（其余张数）", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        grabBlocker: "timeWindowOverlap" as const,
+        overlaps: [
+          {
+            title: "Wardrobe assembly",
+            timeWindow: "12 Jan 2027, 9:00 am – 11:00 am",
+          },
+          {
+            title: "Shed repaint",
+            timeWindow: "13 Jan 2027, 9:00 am – 11:00 am",
+          },
+        ],
+      },
+      "en",
+    );
+
+    const warning = overlapWarning(html);
+    expect(warning).toContain(
+      "Overlaps with Wardrobe assembly and 1 other job(s) you&#x27;ve grabbed",
+    );
+    expect(warning).not.toContain("Shed repaint");
+    const disabled = disabledButtons(html);
+    expect(disabled).toHaveLength(1);
+    expect(disabled[0]).toContain("Grab this job");
+  });
+
+  it("无重叠：提醒不出现，抢单按钮存在、唯一且可点（先断言按钮再断言提醒不存在）", () => {
+    const html = renderDetail(DETAIL);
+
+    // 先断言抢单按钮存在且唯一（可点 = 无 disabled），再做否定断言
+    //（定位不到时否定断言会空过，#1101）。
+    const buttons = html.match(/<button\b/g) ?? [];
+    expect(buttons).toHaveLength(1);
+    expect(disabledButtons(html)).toHaveLength(0);
+    expect(html.match(/data-testid="overlap-warning"/g) ?? []).toHaveLength(
+      0,
+    );
+    expect(html).toContain("<form");
+  });
+
+  it("可提交分支出现重叠（loader 两次查询之间的竞态）：按钮同样禁用、说明在提交入口上方", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      overlaps: [
+        {
+          title: "Wardrobe assembly",
+          timeWindow: "12 Jan 2027, 9:00 am – 11:00 am",
+        },
+      ],
+    });
+
+    const warning = overlapWarning(html);
+    expect(warning).toContain("Wardrobe assembly");
+    // 表单保留（真实场景是竞态兜底），但提交按钮禁用。
+    expect(html).toContain("<form");
+    const disabled = disabledButtons(html);
+    expect(disabled).toHaveLength(1);
+    expect(disabled[0]).toContain("Grab this job");
+  });
+
+  it("另有别的原因（suspended）：原因照旧显示，重叠说明放在它下面（两个提示）", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        grabBlocker: "suspended" as const,
+        suspension: {
+          cause: "abandonment" as const,
+          untilText: "17 Jan 2027, 9:00 pm",
+        },
+        overlaps: [
+          {
+            title: "Wardrobe assembly",
+            timeWindow: "12 Jan 2027, 9:00 am – 11:00 am",
+          },
+        ],
+      },
+      "en",
+    );
+
+    // 暂停原因照旧显示（在前），重叠说明在其下。
+    expect(html.match(/role="alert"/g)).toHaveLength(2);
+    const suspendedFrom = html.indexOf('role="alert"');
+    const suspendedBlock = html.slice(
+      suspendedFrom,
+      html.indexOf('data-testid="overlap-warning"'),
+    );
+    expect(suspendedBlock).toContain(
+      "You&#x27;ve abandoned jobs too many times recently",
+    );
+    const warning = overlapWarning(html);
+    expect(warning).toContain("Wardrobe assembly");
+    const disabled = disabledButtons(html);
+    expect(disabled).toHaveLength(1);
+    expect(disabled[0]).toContain("Grab this job");
+  });
+});
 
 describe("/worker/jobs/:jobId 渲染：身份核验未通过（identityUnverified，#2519）", () => {
   const CASES: {

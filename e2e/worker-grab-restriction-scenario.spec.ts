@@ -41,6 +41,7 @@ import { marketplace, pool, rawRepo, repo } from "./support/db";
 import { abandon, grab, publishE2eJob, publishE2eJobWithOpenWindow } from "./support/flow";
 import { clickNav } from "./support/navigation";
 import { pngSize } from "./support/job-map";
+import { gotoOpenJobCard } from "./support/job-toolbar";
 import { loginSoon } from "./support/login";
 
 /** 本文件专用账号（号段 +64210002844x，避开 main-flow 的 IV_* 号段）。 */
@@ -418,6 +419,9 @@ test.describe.serial("Worker 接单受限场景", () => {
         );
 
         // 从列表点进第 4 张 open 的单（整张卡是一个链接，按标题锚定唯一）。
+        // 抢单页分页后（#3089）共用库里的单可能超过一页：先逐页点下一页
+        // 翻到这张单所在页，再照旧按标题锚定卡片。
+        await gotoOpenJobCard(page, blockedJobId, { navigate: false });
         const card = page
           .getByRole("link")
           .filter({ hasText: blockedJobTitle });
@@ -519,6 +523,9 @@ test.describe.serial("Worker 接单受限场景", () => {
         const page = await context.newPage();
         await page.goto("/worker/jobs");
         // 从列表点进本票造的单（整张卡是一个链接，按标题锚定唯一）。
+        // 抢单页分页后（#3089）共用库里的单可能超过一页：先逐页点下一页
+        // 翻到这张单所在页，再照旧按标题锚定卡片。
+        await gotoOpenJobCard(page, expiredDetailJobId, { navigate: false });
         const card = page
           .getByRole("link")
           .filter({ hasText: expiredDetailJobTitle });
@@ -679,6 +686,9 @@ test.describe.serial("Worker 接单受限场景", () => {
 
         // 从列表点进本票造的单（整张卡是一个链接，按标题锚定唯一）：
         // 详情页同一「审核中」文案、没有更新链接、Grab 按钮禁用。
+        // 抢单页分页后（#3089）共用库里的单可能超过一页：先逐页点下一页
+        // 翻到这张单所在页，再照旧按标题锚定卡片。
+        await gotoOpenJobCard(page, pendingDetailJobId, { navigate: false });
         const card = page
           .getByRole("link")
           .filter({ hasText: pendingDetailJobTitle });

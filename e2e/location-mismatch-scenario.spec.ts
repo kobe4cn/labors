@@ -65,7 +65,11 @@ import {
   submitEvidence,
   submitMoneyVerdict,
 } from "./support/flow";
-import { chooseJobSort, jobSortSelect } from "./support/job-toolbar";
+import {
+  chooseJobSort,
+  gotoOpenJobCard,
+  jobSortSelect,
+} from "./support/job-toolbar";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
 import { clickNav, forbidDirectNavigation } from "./support/navigation";
@@ -338,7 +342,8 @@ test("定位核对场景：Worker 签到 / 完工偏离超 500 米先确认后�
   await expect(worker).toHaveURL(/\/worker\/jobs$/);
   // Jobs 列表是所有文件共用的（别的文件留下的单也会在 worker-1904 的
   // 列表里），卡片按 href 定位，不断言总数与顺序。
-  const jobCard = worker.locator(`a[href="/worker/jobs/${job.id}"]`);
+  // 抢单页分页后（#3089）共用库里的单可能超过一页：逐页点下一页找到卡片。
+  const jobCard = await gotoOpenJobCard(worker, job.id, { navigate: false });
   await expect(jobCard).toHaveCount(1);
   // 卡片的大约距离按 suburb 中心点估算（Job 的精确坐标不参与），期望值
   // 与服务端同一口径现算（haversine + 整公里取整），不写死距离。

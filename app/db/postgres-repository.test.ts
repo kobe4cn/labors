@@ -554,6 +554,63 @@ describePg("迁移", () => {
     );
   });
 
+  // guarantee_offline_transfers 的只追加触发器与金额 CHECK（#3055，触发器
+  // 在迁移 0109 里手写，不进 snapshot，只能靠用例锁住；写法照上面的
+  // category_fee_changes 用例）。
+  it("guarantee_offline_transfers 只允许插入：改写与移除都被拒绝；金额由 CHECK 兜底", async () => {
+    const repo = new PostgresRepository(pool);
+    // ledger_entry_id 有 ledger_entries 外键，先用仓库造一条真实分录
+    const entry = await repo.appendLedgerEntry({
+      at: new Date("2026-06-01T00:00:00.000Z"),
+      from: "SECURED:job-got-migration",
+      to: "REQUESTER:requester-1",
+      amount: 12_345,
+      jobId: "job-got-migration",
+      memo: "Guarantee refund",
+    });
+    const insert = (amount: number) =>
+      pool.query(
+        `INSERT INTO guarantee_offline_transfers
+           (id, ledger_entry_id, job_id, amount, transfer_date, bank_reference, note, operator_id, at)
+         VALUES ($1, $2, 'job-got-migration', $3, '2026-06-03', 'BK-0001', '', 'operator-1', now())`,
+        [crypto.randomUUID(), entry.id, amount],
+      );
+    await insert(12_345);
+    await expect(
+      pool.query(
+        "UPDATE guarantee_offline_transfers SET bank_reference = 'BK-0002' WHERE ledger_entry_id = $1",
+        [entry.id],
+      ),
+    ).rejects.toThrow(/append-only/);
+    await expect(
+      pool.query(
+        "DELETE FROM guarantee_offline_transfers WHERE ledger_entry_id = $1",
+        [entry.id],
+      ),
+    ).rejects.toThrow(/append-only/);
+    // 触发器拒的是整条语句，行原样保留、值未变（transfer_date 转文本，
+    // 免受 pg 驱动对 date 列的解析影响）。
+    const after = await pool.query(
+      `SELECT ledger_entry_id, job_id, amount, transfer_date::text AS transfer_date, bank_reference, note
+       FROM guarantee_offline_transfers WHERE ledger_entry_id = $1`,
+      [entry.id],
+    );
+    expect(after.rows).toEqual([
+      {
+        ledger_entry_id: entry.id,
+        job_id: "job-got-migration",
+        amount: "12345",
+        transfer_date: "2026-06-03",
+        bank_reference: "BK-0001",
+        note: "",
+      },
+    ]);
+    // 登记金额必须为正（CHECK 兜底）。
+    await expect(insert(0)).rejects.toThrow(
+      /guarantee_offline_transfers_amount_check/,
+    );
+  });
+
   // 保存 Category 与插入变更行同一事务（#3053）：变更行被拒（这里用
   // field CHECK 冲突制造）时 Category 也不能落，不留半份改动。
   it("saveCategoryWithFeeChanges：变更行被拒时整个事务回滚，Category 不保存", async () => {

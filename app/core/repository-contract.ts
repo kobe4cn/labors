@@ -63,6 +63,7 @@ import type {
   GatewayRefundEventInput,
   GatewayRefundEventRecord,
   GatewayRefundVoidInput,
+  GuaranteeOfflineTransfer,
 } from "./ports";
 import type { Cents } from "./money";
 import type { SavedPaymentMethod } from "./ports/payments";
@@ -10432,6 +10433,289 @@ export function repositoryContract(
           expect(await repo.listVoidableGatewayRefunds(value)).toEqual([]);
         },
       );
+    });
+
+    // Guarantee 线下转账登记（#3055，1/6）：Guarantee 赔付原路退款失败后
+    // 财务登记「已线下转账」，该笔视为已退。本 describe 只锁存储行为：
+    // 登记读回、同一分录幂等、与网关退款作废的互斥（refunds 与 parts
+    // 两路）；core 命令与运营入口由（2/6）（3/6）接。
+    describe("Guarantee 线下转账登记（recordGuaranteeOfflineTransfer）", () => {
+      const VOID_AT = new Date("2026-06-03T10:00:00.000Z");
+      const OLD_RECORDED_AT = new Date("2026-06-02T09:00:00.000Z");
+      const REGISTERED_AT = new Date("2026-06-04T08:00:00.000Z");
+
+      /** 退款形状的分录（不经业务命令直接种），金额可覆盖。 */
+      async function refundEntry(jobId: string, amount: Cents = 12_345) {
+        return repo.appendLedgerEntry({
+          at: PUBLISHED_AT,
+          from: `SECURED:${jobId}`,
+          to: "REQUESTER:requester-1",
+          amount,
+          jobId,
+          memo: "Refund Secured Amount",
+        } satisfies NewLedgerEntry);
+      }
+
+      /**
+       * 付款已结算带 PI 的 Job：listPendingRefundEntries 的条件③只要求
+       * 付款记录带 PI，getJobFundingSources 还要求 status 是 succeeded。
+       */
+      async function paidJob(n: number, paymentIntentId: string) {
+        const job = await repo.saveJobAwaitingPayment(newJob(n), {
+          price: 10_000,
+          fee: 530,
+        });
+        await repo.setJobPaymentIntent(job.id, paymentIntentId);
+        expect(await repo.settleJobPayment(job.id, "succeeded", [])).toBe(true);
+        return job.id;
+      }
+
+      function voidInput(
+        ledgerEntryId: string,
+        refundId: string,
+      ): GatewayRefundVoidInput {
+        return {
+          ledgerEntryId,
+          refundId,
+          operatorId: "operator-1",
+          reason: "refund.failed, redispatch this entry",
+          at: VOID_AT,
+        };
+      }
+
+      function part(
+        entry: { id: string },
+        jobId: string,
+        paymentIntentId: string,
+        amount: Cents,
+        reference: string,
+        createdAt: Date,
+      ) {
+        return {
+          ledgerEntryId: entry.id,
+          jobId,
+          paymentIntentId,
+          amount,
+          reference,
+          createdAt,
+        };
+      }
+
+      function offlineInput(
+        entry: { id: string },
+        jobId: string,
+      ): GuaranteeOfflineTransfer {
+        return {
+          ledgerEntryId: entry.id,
+          jobId,
+          amount: 12_345,
+          transferDate: "2026-06-04",
+          bankReference: "BK-got-0001",
+          note: "wired via bank branch",
+          operatorId: "operator-1",
+          at: REGISTERED_AT,
+        };
+      }
+
+      it("登记后 listGuaranteeOfflineTransfers 按 jobIds 读回字段一致、不返回别的 Job；一次查多个 Job", async () => {
+        const entryA = await refundEntry("job-got-list-a");
+        const entryB = await refundEntry("job-got-list-b");
+        await repo.recordGuaranteeOfflineTransfer(
+          offlineInput(entryA, "job-got-list-a"),
+        );
+        await repo.recordGuaranteeOfflineTransfer(
+          offlineInput(entryB, "job-got-list-b"),
+        );
+
+        // 按 jobIds 一次查出：字段逐项一致，别的 Job 的登记不混进来（顺序
+        // 不是契约的一部分，两边都按 jobId 排序再比）
+        expect(
+          (
+            await repo.listGuaranteeOfflineTransfers([
+              "job-got-list-a",
+              "job-got-list-b",
+            ])
+          ).sort((a, b) => a.jobId.localeCompare(b.jobId)),
+        ).toEqual([
+          offlineInput(entryA, "job-got-list-a"),
+          offlineInput(entryB, "job-got-list-b"),
+        ].sort((a, b) => a.jobId.localeCompare(b.jobId)));
+        // 单查一个 Job 只有它自己的登记
+        expect(
+          await repo.listGuaranteeOfflineTransfers(["job-got-list-a"]),
+        ).toEqual([offlineInput(entryA, "job-got-list-a")]);
+        // 查不存在的 Job 返回空
+        expect(
+          await repo.listGuaranteeOfflineTransfers(["job-got-none"]),
+        ).toEqual([]);
+      });
+
+      it("同一分录第二次登记返回 alreadyRecorded 且不多一行：第一笔原样保留", async () => {
+        const entry = await refundEntry("job-got-idem");
+        expect(
+          await repo.recordGuaranteeOfflineTransfer(
+            offlineInput(entry, "job-got-idem"),
+          ),
+        ).toBe("recorded");
+        // 第二笔字段不同也进不去：以第一笔为准
+        expect(
+          await repo.recordGuaranteeOfflineTransfer({
+            ...offlineInput(entry, "job-got-idem"),
+            amount: 1,
+            bankReference: "BK-got-0002",
+            at: VOID_AT,
+          }),
+        ).toBe("alreadyRecorded");
+
+        expect(
+          await repo.listGuaranteeOfflineTransfers(["job-got-idem"]),
+        ).toEqual([offlineInput(entry, "job-got-idem")]);
+      });
+
+      it.each(allMaliciousStrings)(
+        "非法形状的 jobIds（$label）：listGuaranteeOfflineTransfers 返回空结果、不抛错",
+        async ({ value }) => {
+          expect(await repo.listGuaranteeOfflineTransfers([value])).toEqual([]);
+        },
+      );
+
+      it("已登记线下转账的分录：listVoidableGatewayRefunds 不含它的失败退款，voidGatewayRefund 返回 false 且记录未作废；未登记的照旧可列、可作废（refunds 路）", async () => {
+        const jobId = await paidJob(1, "pi_got_refunds");
+        // 已登记线下转账的一条：refund.failed 之后财务登记了线下转账
+        const offlineEntry = await refundEntry(jobId);
+        await repo.recordGatewayRefund({
+          ledgerEntryId: offlineEntry.id,
+          jobId,
+          paymentIntentId: "pi_got_refunds",
+          amount: 12_345,
+          reference: "re_got_offline",
+          createdAt: OLD_RECORDED_AT,
+        });
+        await repo.recordGatewayRefundEvent({
+          refundId: "re_got_offline",
+          paymentIntentId: "pi_got_refunds",
+          amount: 12_345,
+          origin: "platform",
+          status: "failed",
+          at: OLD_RECORDED_AT,
+        });
+        expect(
+          await repo.recordGuaranteeOfflineTransfer(
+            offlineInput(offlineEntry, jobId),
+          ),
+        ).toBe("recorded");
+        // 未登记的另一条：同样的失败退款
+        const liveEntry = await refundEntry(jobId);
+        await repo.recordGatewayRefund({
+          ledgerEntryId: liveEntry.id,
+          jobId,
+          paymentIntentId: "pi_got_refunds",
+          amount: 3_000,
+          reference: "re_got_live",
+          createdAt: OLD_RECORDED_AT,
+        });
+        await repo.recordGatewayRefundEvent({
+          refundId: "re_got_live",
+          paymentIntentId: "pi_got_refunds",
+          amount: 3_000,
+          origin: "platform",
+          status: "failed",
+          at: OLD_RECORDED_AT,
+        });
+
+        // 候选列表只剩未登记那条
+        expect(await repo.listVoidableGatewayRefunds(jobId)).toEqual([
+          {
+            ledgerEntryId: liveEntry.id,
+            refundId: "re_got_live",
+            amount: 3_000,
+            createdAt: OLD_RECORDED_AT,
+            status: "failed",
+          },
+        ]);
+        // 已登记那条作不了废：返回 false、记录原样、没有作废记录
+        expect(
+          await repo.voidGatewayRefund(
+            voidInput(offlineEntry.id, "re_got_offline"),
+          ),
+        ).toBe(false);
+        // 两条失败退款记录都原样（顺序不是契约的一部分，按退款号排序）
+        expect(
+          (await repo.listGatewayRefundOutcomes([jobId]))
+            .refunds.map((record) => record.reference)
+            .sort(),
+        ).toEqual(["re_got_live", "re_got_offline"]);
+        // 未登记那条照旧可作废
+        expect(
+          await repo.voidGatewayRefund(voidInput(liveEntry.id, "re_got_live")),
+        ).toBe(true);
+      });
+
+      it("已登记线下转账的分录：parts 一路同样不可列、不可作废，未登记的 part 照旧可作废（parts 路）", async () => {
+        const jobId = await paidJob(2, "pi_got_parts");
+        // 已登记线下转账的一条 part
+        const offlineEntry = await refundEntry(jobId, 6_000);
+        await repo.recordGatewayRefundPart(
+          part(offlineEntry, jobId, "pi_got_parts", 6_000, "re_got_part_offline", OLD_RECORDED_AT),
+        );
+        await repo.recordGatewayRefundEvent({
+          refundId: "re_got_part_offline",
+          paymentIntentId: "pi_got_parts",
+          amount: 6_000,
+          origin: "platform",
+          status: "failed",
+          at: OLD_RECORDED_AT,
+        });
+        expect(
+          await repo.recordGuaranteeOfflineTransfer(
+            offlineInput(offlineEntry, jobId),
+          ),
+        ).toBe("recorded");
+        // 未登记的另一条 part
+        const liveEntry = await refundEntry(jobId, 2_000);
+        await repo.recordGatewayRefundPart(
+          part(liveEntry, jobId, "pi_got_parts", 2_000, "re_got_part_live", OLD_RECORDED_AT),
+        );
+        await repo.recordGatewayRefundEvent({
+          refundId: "re_got_part_live",
+          paymentIntentId: "pi_got_parts",
+          amount: 2_000,
+          origin: "platform",
+          status: "failed",
+          at: OLD_RECORDED_AT,
+        });
+
+        // 候选列表只剩未登记那条 part
+        expect(await repo.listVoidableGatewayRefunds(jobId)).toEqual([
+          {
+            ledgerEntryId: liveEntry.id,
+            refundId: "re_got_part_live",
+            amount: 2_000,
+            createdAt: OLD_RECORDED_AT,
+            status: "failed",
+          },
+        ]);
+        // 已登记那条 part 作不了废、行原样（未作废、还能从 parts 读出）
+        expect(
+          await repo.voidGatewayRefund(
+            voidInput(offlineEntry.id, "re_got_part_offline"),
+          ),
+        ).toBe(false);
+        expect(
+          (await repo.listGatewayRefundParts([jobId]))
+            .map((record) => record.reference)
+            .sort(),
+        ).toEqual(["re_got_part_live", "re_got_part_offline"]);
+        // 未登记那条 part 照旧可作废
+        expect(
+          await repo.voidGatewayRefund(
+            voidInput(liveEntry.id, "re_got_part_live"),
+          ),
+        ).toBe(true);
+        expect(await repo.listGatewayRefundParts([jobId])).toEqual([
+          expect.objectContaining({ reference: "re_got_part_offline" }),
+        ]);
+      });
     });
 
     // #2374（refund.failed 重新派发的存储层）：按分录批量查已作废的退款

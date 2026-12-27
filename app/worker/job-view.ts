@@ -15,11 +15,24 @@ export function parseJobView(raw: unknown): JobView {
   return raw === "map" ? "map" : "list";
 }
 
-/** 抢单页地址：只带非默认的 sort / view，参数顺序固定（sort 在前）。 */
-export function jobsHref({ sort, view }: { sort: JobSort; view: JobView }): string {
+/**
+ * 抢单页地址：只带非默认的 sort / view / page，参数顺序固定（sort、view、
+ * page）。page 只有 > 1 才写进 URL：切换排序或视图不传 page，天然回到
+ * 第 1 页（STR-017，#3089）。
+ */
+export function jobsHref({
+  sort,
+  view,
+  page,
+}: {
+  sort: JobSort;
+  view: JobView;
+  page?: number;
+}): string {
   const params = new URLSearchParams();
   if (sort !== "start") params.set("sort", sort);
   if (view !== "list") params.set("view", view);
+  if (page !== undefined && page > 1) params.set("page", String(page));
   const query = params.toString();
   return query === "" ? "/worker/jobs" : `/worker/jobs?${query}`;
 }
