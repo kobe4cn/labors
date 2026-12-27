@@ -5632,14 +5632,18 @@ test.describe.serial("主链路", () => {
     });
     // 下一个 Worker 的资料：常驻 Ōtāhuhu（离夹具的 Mount Wellington 约
     // 3.5 km），Category / Equipment 全选，可抢列表里才看得到这张单。
-    await repo.saveWorkerProfile({
-      userId: nextWorker.id,
-      homeSuburb: "Ōtāhuhu",
-      homeCity: "Auckland",
-      radiusKm: 50,
-      categoryIds: PRESET_CATEGORIES.map((category) => category.id),
-      equipment: [...EQUIPMENT_IDS],
-    });
+    // 被判 No-show 的 Worker 同样存一份（#3062：要打开 Job 详情看禁用的
+    // Grab，没有资料详情页会 404）。
+    for (const worker of [nextWorker, noShowWorker]) {
+      await repo.saveWorkerProfile({
+        userId: worker.id,
+        homeSuburb: "Ōtāhuhu",
+        homeCity: "Auckland",
+        radiusKm: 50,
+        categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+        equipment: [...EQUIPMENT_IDS],
+      });
+    }
 
     /** 发一张单让 noShowWorker 抢，窗口挪到 2 小时前开始、endMinutes 分钟后结束，再判 No-show。 */
     const judgedNoShowJob = async (title: string, endMinutes: number) => {
@@ -5804,6 +5808,53 @@ test.describe.serial("主链路", () => {
       const reopened = await repo.getJob(job.id);
       expect(reopened?.status).toBe("open");
       expect(reopened?.reopenedAt).toBeInstanceOf(Date);
+
+      // 4b. 原 No-show 的 Worker 打开重新放出的单（#3062）：loader 事先
+      //     评估下发 noShowOnThisJob，Grab 按钮直接禁用、原因提示恰好一条，
+      //     不渲染可提交的抢单表单；绕过禁用按钮直接 POST 仍是 409，没有
+      //     新 Assignment。
+      const noShowContext = await browser.newContext({
+        baseURL: process.env.E2E_BASE_URL,
+      });
+      try {
+        const noShowPage = await noShowContext.newPage();
+        await login(noShowPage, "+642100026601", `/worker/jobs/${job.id}`);
+        await expect(noShowPage).toHaveURL(
+          new RegExp(`/worker/jobs/${job.id}$`),
+        );
+        const noShowReason = noShowPage.getByRole("alert").filter({
+          hasText:
+            "You were marked a No-show on this job and can't grab it again.",
+        });
+        await expect(noShowReason).toHaveCount(1);
+        await expect(noShowReason).toBeVisible();
+        const disabledGrab = noShowPage.getByRole("button", {
+          name: "Grab this job",
+        });
+        await expect(disabledGrab).toHaveCount(1);
+        await expect(disabledGrab).toBeDisabled();
+        await expect(
+          noShowPage.locator('form input[name="expectedPrice"]'),
+        ).toHaveCount(0);
+        const forcedGrab = await noShowPage.evaluate(async (path) => {
+          const response = await fetch(path, {
+            method: "POST",
+            body: new URLSearchParams({ expectedPrice: "1" }),
+          });
+          return response.status;
+        }, `/worker/jobs/${job.id}`);
+        expect(forcedGrab).toBe(409);
+        await expect
+          .poll(
+            async () =>
+              (await repo.listAssignments()).filter((a) => a.jobId === job.id)
+                .length,
+          )
+          .toBe(1);
+        expect((await repo.getJob(job.id))?.status).toBe("open");
+      } finally {
+        await noShowContext.close();
+      }
 
       // 5. 另一个 Worker 在可抢列表里看到这张单，点进去 Grab 成功。
       await workerPage.goto("/worker/jobs");
@@ -6227,40 +6278,40 @@ test.describe.serial("主链路", () => {
       const page = await noShowContext.newPage();
       const detailPath = `/worker/jobs/${job.id}`;
 
-      // 1. 原 Worker 打开重新放出的单：有 Grab 按钮，没有本单入口。
+      // 1. 原 Worker 打开重新放出的单（#3062）：loader 事先评估出
+      //    noShowOnThisJob，Grab 按钮直接禁用，提示框出英文文案。
       await login(page, "+642100026591", detailPath);
       const grabButton = page.getByRole("button", { name: "Grab this job" });
-      await expect(grabButton).toBeEnabled();
-
-      // 2. 点 Grab：留在详情页，提示框出 noShowOnThisJob 英文文案，按钮
-      //    仍可用；不生成 Assignment，Job 仍 open。
-      await grabButton.click();
+      await expect(grabButton).toBeDisabled();
       const enAlert = page.getByRole("alert").filter({
         hasText:
           "You were marked a No-show on this job and can't grab it again.",
       });
       await expect(enAlert).toBeVisible();
-      await expect(page).toHaveURL(new RegExp(`${detailPath}$`));
-      await expect(grabButton).toBeEnabled();
+
+      // 2. 绕过禁用按钮直接 POST：仍是 409，不生成 Assignment，Job 仍 open。
+      const forced = await page.evaluate(async (path) => {
+        const response = await fetch(path, {
+          method: "POST",
+          body: new URLSearchParams({ expectedPrice: "1" }),
+        });
+        return response.status;
+      }, detailPath);
+      expect(forced).toBe(409);
       await expect
         .poll(async () => (await assignmentsOnJob()).length)
         .toBe(1);
       expect((await repo.getJob(job.id))?.status).toBe("open");
 
-      // 3. 中文界面再点一次：提示框是中文文案。
+      // 3. 中文界面：按钮同样禁用，提示框是中文文案。
       await switchLang(page, "zh-CN", detailPath);
       const zhGrab = page.getByRole("button", { name: "抢单", exact: true });
-      await expect(zhGrab).toBeEnabled();
-      await zhGrab.click();
+      await expect(zhGrab).toBeDisabled();
       await expect(
         page.getByRole("alert").filter({
           hasText: "你在这张工单上已被判定 No-show（未到场），不能再抢这单。",
         }),
       ).toBeVisible();
-      await expect
-        .poll(async () => (await assignmentsOnJob()).length)
-        .toBe(1);
-      expect((await repo.getJob(job.id))?.status).toBe("open");
 
       // 4. 「我的工单」进行中为空：这张单没有变成他的进行中工单。
       await page.goto("/worker/assignments");

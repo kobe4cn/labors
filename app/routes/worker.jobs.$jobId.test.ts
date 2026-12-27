@@ -1458,6 +1458,55 @@ describe("/worker/jobs/:jobId loader：不能 Grab 的原因事先评估（#746�
     ).toHaveLength(0);
   });
 
+  // #3062：原 No-show 的 Worker 打开重新放出的单，loader 事先评估下发
+  // noShowOnThisJob（页面据此把 Grab 按钮禁用并显示原因，不再等点了才
+  // 提示）。造数照 #2659 的用例：claimJob → 条件更新写 noShowAt 并把 Job
+  // 拨回 open；提交路径的 409 已由 #2659 的用例锁定，这里只锁 loader。
+  it("本 Job 已判 No-show 的原 Worker 打开重新放出的单（#3062）：loader 下发 grabBlocker noShowOnThisJob，页面请求与 .data 请求同价", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    const job = await seedOpenJob(repo);
+    const claimed = await repo.claimJob(
+      job.id,
+      "worker-1",
+      new Date("2027-01-10T09:00:00Z"),
+    );
+    if (claimed === undefined) {
+      throw new Error(`claimJob(${job.id}, worker-1) 意外返回 undefined`);
+    }
+    const moved = await repo.transitionAssignmentAndJobWithEntries(
+      {
+        ...claimed,
+        status: "withdrawn",
+        noShowAt: new Date("2027-01-10T10:00:00Z"),
+      },
+      preconditionOf("grabbed", claimed),
+      "open",
+      [],
+    );
+    if (moved === undefined) {
+      throw new Error("把 Job 拨回 open 的条件更新意外失败");
+    }
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // loader：页面请求与 .data 请求同价（#483 起的口径）。
+    for (const url of [
+      `http://x/worker/jobs/${job.id}`,
+      `http://x/worker/jobs/${job.id}.data`,
+    ]) {
+      const result = (await detail.loader({
+        request: new Request(url, { headers: { Cookie: cookie } }),
+        params: { jobId: job.id },
+        context: {},
+      } as Route.LoaderArgs)) as Record<string, unknown>;
+      expect(result.grabBlocker).toBe("noShowOnThisJob");
+      // missing 只属于 credentialMissing：这张单不要求 Credential，
+      // 不下发（loader 把 undefined 转成 null）。
+      expect(result.missing).toBe(null);
+    }
+  });
+
   // #2519：身份核验未通过（未提交 / 已过期）的 Worker：loader 事先评估
   // 下发 identityUnverified，直接 POST 409 同码，Job 仍 open、无 Assignment；
   // 核验通过的 worker-2 同一张单照常能抢。
