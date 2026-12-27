@@ -12044,12 +12044,18 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
   it("runAudited 里 assignRepair：审计插入失败（非法动作码），指派被回滚（Claim 仍是 refused、没有返修行）（#3175 验收 2）", async () => {
     const claim = await seedRefusedClaim("assignment-wa-audit-bad");
     const log = new PostgresAuditLog(pool);
+    let assigned: WarrantyClaim | undefined;
     await expect(
       log.runAudited(
         [warrantyAuditEntry("not.an.action" as AuditAction, "worker-2")],
-        () => assignRepairOf(claim),
+        async () => {
+          assigned = await assignRepairOf(claim);
+          return assigned;
+        },
       ),
     ).rejects.toThrow(AuditEntryInvalidError);
+    // 业务方法确实执行成功过：下面查到的 refused 是回滚造成的，不是没写
+    expect(assigned?.status).toBe("reassigned");
     const claims = await pool.query<{ status: string }>(
       "SELECT status FROM warranty_claims WHERE id = $1",
       [claim.id],
@@ -13243,6 +13249,7 @@ describePg("PostgresNotifier（#538）", () => {
   it("runAudited 里 publish：审计插入失败（非法动作码），通知被回滚（#3175 验收 1）", async () => {
     const notifier = new PostgresNotifier(pool, () => NOTIFY_NOW);
     const log = new PostgresAuditLog(pool);
+    let published = false;
     await expect(
       log.runAudited(
         notifierAuditEntries("not.an.action" as AuditAction, "u-audit-bad"),
@@ -13251,9 +13258,12 @@ describePg("PostgresNotifier（#538）", () => {
             kind: "jobGrabbed",
             jobId: "job-1",
           });
+          published = true;
         },
       ),
     ).rejects.toThrow(AuditEntryInvalidError);
+    // publish 确实执行过：下面查不到通知是回滚造成的，不是没写
+    expect(published).toBe(true);
     const notifications = await pool.query(
       "SELECT 1 FROM notifications WHERE user_id = 'u-audit-bad'",
     );
@@ -14782,12 +14792,18 @@ describePg("PostgresIdentityVerificationStore（#2530）", () => {
     await seedContractWorkers();
     await seedVerification("iv-audit-bad", "worker-2", false, "2027-06-30");
     const log = new PostgresAuditLog(pool);
+    let result: IdentityVerificationWriteResult | undefined;
     await expect(
       log.runAudited(
         idvAuditEntries("not.an.action" as AuditAction, "worker-2"),
-        () => rejectOf("iv-audit-bad"),
+        async () => {
+          result = await rejectOf("iv-audit-bad");
+          return result;
+        },
       ),
     ).rejects.toThrow(AuditEntryInvalidError);
+    // review 确实执行成功过：下面查到的 pending 是回滚造成的，不是没写
+    expect(result?.ok).toBe(true);
     const rows = await pool.query<{ status: string }>(
       "SELECT status FROM worker_identity_verifications WHERE id = 'iv-audit-bad'",
     );
