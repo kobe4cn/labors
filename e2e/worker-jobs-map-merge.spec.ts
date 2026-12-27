@@ -50,7 +50,7 @@ import { EQUIPMENT_IDS } from "../app/core/equipment";
 import { RADIUS_OPTIONS } from "../app/worker/job-map";
 import { t, type Lang } from "../app/i18n";
 import { repo } from "./support/db";
-import { cancelE2eJob, publishE2eJob } from "./support/flow";
+import { cancelE2eJob, publishE2eJobStartingSoon } from "./support/flow";
 import {
   takeShot,
   TILE_PATTERN,
@@ -292,12 +292,13 @@ test.beforeAll(async ({ browser }) => {
     equipment: [...EQUIPMENT_IDS],
   });
   for (const job of JOBS) {
-    const published = await publishE2eJob(
+    // 抢单页分页后（#3089，一页 30 张，默认按开始时间，距离相同也按开始
+    // 时间）：本文件要停在第 1 页（列表与地图都只有当前页），发开始时间
+    // 约 1 小时后的单排到第 1 页。
+    const published = await publishE2eJobStartingSoon(
       REQUESTER.id,
       job.title,
       "general-repair",
-      undefined,
-      undefined,
       { suburb: job.suburb, city: CITY },
     );
     publishedJobs.push(published.id);

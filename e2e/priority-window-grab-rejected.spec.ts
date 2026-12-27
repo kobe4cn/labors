@@ -40,6 +40,7 @@ import { EQUIPMENT_IDS } from "../app/core/equipment";
 
 import { repo } from "./support/db";
 import { cancelE2eJob, publishE2eJob } from "./support/flow";
+import { gotoOpenJobCard } from "./support/job-toolbar";
 import { login } from "./support/login";
 import { forbidDirectNavigation } from "./support/navigation";
 import { submitNativeForm } from "./support/native-form";
@@ -133,8 +134,9 @@ test(
       await tabBar.getByRole("link", { name: "Jobs", exact: true }).click();
       await expect(page).toHaveURL("/worker/jobs");
       // 列表卡片先确认在（复用库时可能留着同名旧单，按 href 定位），
-      // 卡片上有同一条「X 分钟后开放」，点进详情。
-      const card = page.locator(`a[href="/worker/jobs/${job.id}"]`);
+      // 卡片上有同一条「X 分钟后开放」，点进详情。抢单页分页后（#3089）
+      // 共用库里的单可能超过一页：逐页点下一页找到本单所在页。
+      const card = await gotoOpenJobCard(page, job.id, { navigate: false });
       await expect(card).toBeVisible();
       await expect(card).toContainText(/Opens in (9|10) min/);
       await card.click();

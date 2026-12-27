@@ -3,6 +3,8 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  firstPageTitles,
+  jobTitleOf,
   percentile,
   poolMaxFromEnv,
   summarize,
@@ -69,6 +71,36 @@ describe("summarize", () => {
     expect(summary.count).toBe(3);
     expect(summary.p95).toBe(20);
     expect(summary.errors).toBe(1);
+  });
+
+  it("字节数（#3089）：p95/max 只按成功响应算，不传或全错时是 undefined", () => {
+    expect(summarize([10], 0).bytesP95).toBeUndefined();
+    const summary = summarize([10, 20], 1, [300 * 1024, 200 * 1024]);
+    // 最近秩：2 个样本的 p95 取第 ceil(0.95·2)=2 个（升序）。
+    expect(summary.bytesP95).toBe(300 * 1024);
+    expect(summary.bytesMax).toBe(300 * 1024);
+  });
+});
+
+describe("firstPageTitles / jobTitleOf（#3089）", () => {
+  it("jobTitleOf 按 index 从 1 起编号、补零到 3 位", () => {
+    expect(jobTitleOf(0)).toBe("Bench job 001");
+    expect(jobTitleOf(29)).toBe("Bench job 030");
+  });
+
+  it("期望文本只取第 1 页：种子 4000 张也只期望前 30 张的标题", () => {
+    const titles = firstPageTitles(4000);
+    expect(titles).toHaveLength(30);
+    expect(titles[0]).toBe("Bench job 001");
+    expect(titles[29]).toBe("Bench job 030");
+  });
+
+  it("种子不足一页时期望全量", () => {
+    expect(firstPageTitles(3)).toEqual([
+      "Bench job 001",
+      "Bench job 002",
+      "Bench job 003",
+    ]);
   });
 });
 

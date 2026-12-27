@@ -57,6 +57,11 @@ const NO_OUTCOMES: JobLedgerOutcomes = {
   parts: [],
 };
 
+/** 零费率 Job 首次付款后的账本（FEE-009：Service Fee 为 0 不写分录）。 */
+function zeroFeeEntries(): LedgerEntry[] {
+  return [entry({ id: "e-secure", amount: 12000 })];
+}
+
 /** 全链路 Job 的账本：收款 + 两费、Variation + 两费、验收付 Worker。
  *  同刻的分录按写入先后传入（排序稳定，同刻保持传入顺序）。 */
 function fullFlowEntries(): LedgerEntry[] {
@@ -121,6 +126,26 @@ describe("jobLedgerRows：全链路（收款 → Variation → 验收 → Payout
       fromKind: "secured",
       toKind: "payable",
       rawMemo: null,
+    });
+  });
+
+  it("零费率 Job 的资金流水只有收款一行：没有 Service fee 行，Totals 服务费为 0、收款等于托管金额（FEE-009）", () => {
+    const { rows, totals } = jobLedgerRows(
+      JOB,
+      zeroFeeEntries(),
+      NO_OUTCOMES,
+      [],
+      new Set(),
+    );
+
+    expect(rows.map((row) => row.typeKey)).toEqual(["securedAmount"]);
+    expect(totals).toEqual({
+      collectedCents: 12_000,
+      refundedCents: 0,
+      refundFailedCents: 0,
+      paidToWorkerCents: 0,
+      serviceFeeCents: 0,
+      paymentFeeCents: 0,
     });
   });
 

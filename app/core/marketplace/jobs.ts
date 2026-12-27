@@ -747,8 +747,8 @@ export interface JobCommands {
    * checkedIn、最新一条 Variation 仍待回应、Top-up 对应最新一条
    *（variationIndex === variations.length - 1）且没过 2 小时窗口
    *（isVariationExpired，推进还没跑也算过期）时，同一事务里批准这条
-   * Variation、按记录上的 amount / fee 追加 Variation 与 Variation
-   * Service Fee 两笔分录（FEE 为 0 也写），Top-up 转 applied，然后发
+   * Variation、按记录上的 amount / fee 追加分录（Variation Service Fee
+   * 为 0 不写，FEE-009），Top-up 转 applied，然后发
    * 与 approveVariation 相同的批准通知（生效成功才发，重投不再发）。
    * 不改 Job 价格：Variation 的差额在 Acceptance 计入 Worker 应付
    *（ADR 0004）。
@@ -1276,8 +1276,8 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
     }
     // memo 口径同 approveVariation 的分录；金额直接用 Top-up 记录上的
     // amount / fee / paymentFee，不按费率重算（费率是记待补付那一刻
-    // 定下的）；FEE 为 0 也写（照 approveVariation，与 Price Change
-    //「为 0 不写」不同）；支付手续费为 0 不写（#2965，ADR 0033 §6）。
+    // 定下的）；Service Fee 为 0 不写（照 approveVariation，FEE-009，
+    // 口径同 Price Change）；支付手续费为 0 不写（#2965，ADR 0033 §6）。
     const entries = variationApprovalEntries({
       requesterId: assignment.requesterId,
       jobId: assignment.jobId,
@@ -2267,15 +2267,20 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
           jobId,
           memo: "Secured Amount",
         },
-        {
+      ];
+      // Service Fee 为 0 不写分录（FEE-009）：与 Payment Fee、Price
+      // Change Top-up、退款的「为 0 不写」统一，0 金额分录不影响任何
+      // 合计、余额与对账。
+      if (payment.fee !== 0) {
+        entries.push({
           at,
           from: `REQUESTER:${job.requesterId}`,
           to: "FEE",
           amount: payment.fee,
           jobId,
           memo: "Service Fee",
-        },
-      ];
+        });
+      }
       // 支付手续费（#2959，ADR 0033 §6）：在 Service Fee 之后单独记一笔
       // 到 PAYMENT_FEE（与 Service Fee 分开记），为 0 不写（平台承担，
       // 口径同 Top-up「为 0 的那笔不写」）。

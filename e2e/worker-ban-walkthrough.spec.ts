@@ -43,6 +43,7 @@ import {
   grabAndCheckIn,
   publishE2eJob,
 } from "./support/flow";
+import { gotoOpenJobCard } from "./support/job-toolbar";
 import { login } from "./support/login";
 import { clickNav, forbidDirectNavigation } from "./support/navigation";
 import { fullPageScreenshot } from "./support/screenshot";
@@ -235,7 +236,8 @@ async function openWorkerJobs(page: Page): Promise<void> {
 /** Worker：Jobs 列表点这张 open Job 的卡片进详情。 */
 async function openWorkerOpenJob(page: Page, jobId: string): Promise<void> {
   await openWorkerJobs(page);
-  const card = page.locator(`a[href="/worker/jobs/${jobId}"]`);
+  // 抢单页分页后（#3089）共用库里的单可能超过一页：逐页点下一页找到卡片。
+  const card = await gotoOpenJobCard(page, jobId, { navigate: false });
   await expect(card).toHaveCount(1);
   await card.click();
   await expect(page).toHaveURL(new RegExp(`/worker/jobs/${jobId}$`));
@@ -504,9 +506,12 @@ test.describe.serial("Ban 走通检查", () => {
         await expect(
           jobsBan.getByText(`Reason: ${BAN_REASON}`, { exact: true }),
         ).toHaveCount(1);
+        // 抢单页分页后（#3089）共用库里的单可能超过一页：逐页点下一页找到
+        // 这张单所在页再断言卡片（Ban 横幅的有无每页一致，找到后再断言一次）。
         await expect(
-          worker.locator(`a[href="/worker/jobs/${openJob.id}"]`),
+          await gotoOpenJobCard(worker, openJob.id, { navigate: false }),
         ).toHaveCount(1);
+        await expect(jobsBan).toHaveCount(1);
       },
     });
     await step({
@@ -730,9 +735,12 @@ test.describe.serial("Ban 走通检查", () => {
       enter: () => openWorkerJobs(worker),
       verify: async () => {
         await expect(worker.locator("#ban")).toHaveCount(0);
+        // 抢单页分页后（#3089）共用库里的单可能超过一页：逐页点下一页找到
+        // 这张单所在页再断言卡片（Ban 横幅的有无每页一致，找到后再断言一次）。
         await expect(
-          worker.locator(`a[href="/worker/jobs/${openJob.id}"]`),
+          await gotoOpenJobCard(worker, openJob.id, { navigate: false }),
         ).toHaveCount(1);
+        await expect(worker.locator("#ban")).toHaveCount(0);
       },
     });
     await step({
@@ -832,9 +840,12 @@ test.describe.serial("Ban 走通检查", () => {
         await expect(
           jobsBan.getByText(`Reason: ${BAN_REASON_2}`, { exact: true }),
         ).toHaveCount(1);
+        // 抢单页分页后（#3089）共用库里的单可能超过一页：逐页点下一页找到
+        // 这张单所在页再断言卡片（Ban 横幅的有无每页一致，找到后再断言一次）。
         await expect(
-          worker2.locator(`a[href="/worker/jobs/${openJob.id}"]`),
+          await gotoOpenJobCard(worker2, openJob.id, { navigate: false }),
         ).toHaveCount(1);
+        await expect(jobsBan).toHaveCount(1);
       },
     });
     await step({

@@ -407,6 +407,13 @@ const INVALID_INPUTS: Array<{
   { name: "失败原因带 CR", code: "invalid_reason", input: (lineId) => ({ lineId, outcome: "failed", reason: "Account\r closed", operatorId: OPERATOR }) },
   { name: "失败原因带 NUL", code: "invalid_reason", input: (lineId) => ({ lineId, outcome: "failed", reason: "Account\u0000closed", operatorId: OPERATOR }) },
   { name: "失败原因带 DEL", code: "invalid_reason", input: (lineId) => ({ lineId, outcome: "failed", reason: "Account\u007fclosed", operatorId: OPERATOR }) },
+  // 只含零宽等不可见字符（G4 POUT-012）：trim 后看似空白、原因列显示空白，一律拒绝
+  { name: "失败原因是纯零宽空格（U+200B×2）", code: "invalid_reason", input: (lineId) => ({ lineId, outcome: "failed", reason: "\u200B\u200B", operatorId: OPERATOR }) },
+  { name: "失败原因是 BOM（U+FEFF）", code: "invalid_reason", input: (lineId) => ({ lineId, outcome: "failed", reason: "\uFEFF", operatorId: OPERATOR }) },
+  { name: "失败原因是 ZWNJ + ZWJ（U+200C U+200D）", code: "invalid_reason", input: (lineId) => ({ lineId, outcome: "failed", reason: "\u200C\u200D", operatorId: OPERATOR }) },
+  { name: "失败原因是零宽夹空格", code: "invalid_reason", input: (lineId) => ({ lineId, outcome: "failed", reason: "\u200B \u200B", operatorId: OPERATOR }) },
+  { name: "失败原因夹带双向覆盖符", code: "invalid_reason", input: (lineId) => ({ lineId, outcome: "failed", reason: "账号\u202E已注销", operatorId: OPERATOR }) },
+  { name: "失败原因夹带 isolate 控制符", code: "invalid_reason", input: (lineId) => ({ lineId, outcome: "failed", reason: "Account\u2066closed", operatorId: OPERATOR }) },
   { name: "失败原因超长（501 字符）", code: "invalid_reason", input: (lineId) => ({ lineId, outcome: "failed", reason: "あ".repeat(501), operatorId: OPERATOR }) },
   { name: "失败原因没传", code: "invalid_reason", input: (lineId) => ({ lineId, outcome: "failed", operatorId: OPERATOR }) },
   { name: "失败原因是 null", code: "invalid_reason", input: (lineId) => ({ lineId, outcome: "failed", reason: null, operatorId: OPERATOR }) },
@@ -1258,6 +1265,41 @@ describe("登记结果的 payoutTransferred / payoutFailed 通知（#2829 2/2、
       }),
     ).rejects.toThrow(PayoutLineAlreadySettledError);
     expect(notifier.items).toHaveLength(1);
+  });
+
+  it("失败原因是纯零宽字符（G4 POUT-012）：invalid_reason 拒绝，不发 payoutFailed、行仍是待转账", async () => {
+    const { clock, repo, line } = await pendingBatch({ payable: 12_345 });
+    const notifier = new FakeNotifier();
+
+    await expect(
+      recordPayoutResult(deps(clock, repo, { notifier }), {
+        lineId: line.id,
+        outcome: "failed",
+        reason: "\u200B\u200B",
+        operatorId: OPERATOR,
+      }),
+    ).rejects.toMatchObject({ code: "invalid_reason" });
+
+    expect(notifier.items).toHaveLength(0);
+    expect((await repo.listPayoutLines()).map((l) => l.status)).toEqual([
+      "pending",
+    ]);
+  });
+
+  it("正常原因（中文 + ZWJ 组合 emoji）照旧通过：入库值是 trim 后的原文", async () => {
+    const { clock, repo, line } = await pendingBatch({ payable: 12_345 });
+
+    const result = await recordPayoutResult(deps(clock, repo), {
+      lineId: line.id,
+      outcome: "failed",
+      reason: "  账号已注销 👨‍👩‍👧  ",
+      operatorId: OPERATOR,
+    });
+
+    expect(result.reason).toBe("账号已注销 👨‍👩‍👧");
+    expect((await repo.listPayoutLines()).map((l) => l.status)).toEqual([
+      "failed",
+    ]);
   });
 
   it("整批登记「转账失败」本次实际登记的每一行各发一条 payoutFailed：事件带各自的行金额", async () => {

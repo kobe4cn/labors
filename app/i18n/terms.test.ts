@@ -84,8 +84,9 @@ describe("zh-CN 译名表自动检查（#1172）", () => {
     }
   });
 
-  // 译名表本体整张钉住（#1115 定稿），增删改任何一行都要同步改这里。
-  it("译名表与 #1115 定稿一致", () => {
+  // 译名表本体整张钉住（#1115 定稿；#3032 推翻其中 Organization、Member
+  // 保留英文一条，改译「企业」「成员」），增删改任何一行都要同步改这里。
+  it("译名表与 #3032 定稿一致", () => {
     expect(ZH_CN_TRANSLATED_TERMS).toEqual([
       { en: "Job", zhCN: "工单" },
       { en: "Requester", zhCN: "发单方" },
@@ -102,6 +103,8 @@ describe("zh-CN 译名表自动检查（#1172）", () => {
       { en: "Payout", zhCN: "打款" },
       { en: "Time Window", zhCN: "时间窗口" },
       { en: "Location Mismatch", zhCN: "定位偏离" },
+      { en: "Organization", zhCN: "企业" },
+      { en: "Member", zhCN: "成员" },
     ]);
     expect(ZH_CN_FORBIDDEN_CHINESE).toEqual([
       { zhCN: "档位", use: "Tier" },
