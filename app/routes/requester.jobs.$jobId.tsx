@@ -396,18 +396,22 @@ function guaranteeClaimStatusText(
   return warrantyClaimStatusText(lang, claim.displayStatus);
 }
 
-// guaranteed 行的退款状态键（#3038）：已退回 / 处理中各一条；存量
-// 分录（status null）与非 guaranteed 行没有退款状态，返回 undefined
-// ——状态行整行不显示。
+// guaranteed 行的退款状态键（#3038）：已退回 / 已线下转账（#3059）/
+// 处理中各一条；存量分录（status null）与非 guaranteed 行没有退款
+// 状态，返回 undefined——状态行整行不显示。
 function guaranteeRefundStatusKey(
   claim: WarrantyClaimView,
 ):
   | "requester.jobDetail.warranty.guaranteeRefund.refunded"
+  | "requester.jobDetail.warranty.guaranteeRefund.offlineTransferred"
   | "requester.jobDetail.warranty.guaranteeRefund.processing"
   | undefined {
   const status = claim.guaranteeRefund?.status;
   if (status === "refunded") {
     return "requester.jobDetail.warranty.guaranteeRefund.refunded";
+  }
+  if (status === "offlineTransferred") {
+    return "requester.jobDetail.warranty.guaranteeRefund.offlineTransferred";
   }
   if (status === "processing") {
     return "requester.jobDetail.warranty.guaranteeRefund.processing";
@@ -721,6 +725,15 @@ export async function loader({ request, params }: Route.LoaderArgs) {
           return { refunds, shortfalls, partsCentsByEntry, parts };
         })()
       : { refunds: [], shortfalls: [], partsCentsByEntry: new Map(), parts: [] };
+  // 线下转账登记（#3059，5/6）：本 Job 有可派发的 Guarantee 赔付分录才
+  // 查（一条 SQL，#1101），不命中不查。与上面的 outcomes 查询分开——
+  // 那边对退款卡 / Variation 等也会触发，并进去会给无关 Job 多一次查库。
+  // 只按 ledgerEntryId 对回分录，银行参考号等登记明细不下发页面。
+  const guaranteeTransfers = ledger.some(
+    (entry) => entry.jobId === job.id && isDispatchableGuaranteePayout(entry),
+  )
+    ? await repo.listGuaranteeOfflineTransfers([job.id])
+    : [];
   // 网关外退款抵扣差额（#3127，REF-036，方案 A）：取消前有人在 Stripe
   // 后台对该单的 PaymentIntent 做了退款（origin=external，不挂在退款分
   // 录上），取消后派发按可退余额封顶、只退了剩余部分，其余写成差额
@@ -1338,6 +1351,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     assignmentClaims,
     ledger,
     outcomes,
+    guaranteeTransfers,
   );
   const claimViews: WarrantyClaimView[] = [];
   for (const claim of [...assignmentClaims].sort(
@@ -1850,11 +1864,13 @@ type WarrantyClaimView = {
    *  translated），没写说明是 null；没有照片时整个键不下发。 */
   repairNote?: { lang: string; original: string; translated?: string } | null;
   /** Guarantee 赔付（#3038）：只有 guaranteed 的 Claim 下发。status 是
-   *  三态——refunded 已退回原支付方式；processing 退款处理中（含
+   *  四态——refunded 已退回原支付方式；offlineTransferred 已通过线下
+   *  转账退回（#3059，财务已登记）；processing 退款处理中（含
    *  pending / failed / 作废待重派，#2975 方案 A）；null 是 #3035 之前
    *  的存量分录，只显示金额不显示状态。没对上分录时整个键是 null，
    *  状态行兜底用 status.guaranteed 的原文案。只带金额与状态，网关
-   *  内部字样（paymentIntentId、reference 等）不下发。 */
+   *  内部字样（paymentIntentId、reference 等）与登记明细
+   *  （bankReference、note 等，#3059）不下发。 */
   guaranteeRefund?: GuaranteeRefundView | null;
 };
 
