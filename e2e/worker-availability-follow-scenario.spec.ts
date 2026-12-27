@@ -44,6 +44,7 @@ import {
   type Browser,
   type BrowserContext,
   type Page,
+  type Request,
   type TestInfo,
 } from "@playwright/test";
 
@@ -138,14 +139,29 @@ function freeForToggle(page: Page, name = "Only jobs I'm free for") {
     .getByRole("link", { name, exact: true });
 }
 
+// stubTiles 拦下的瓦片请求；watchRealTileRequests 据此找出漏拦、真发出去的。
+const stubbedTileRequests = new WeakSet<Request>();
+
 async function stubTiles(page: Page): Promise<void> {
   await page.context().route(TILE_PATTERN, async (route) => {
+    stubbedTileRequests.add(route.request());
     await route.fulfill({
       status: 200,
       contentType: "image/png",
       body: TILE_PNG,
     });
   });
+}
+
+// 记下页面发往瓦片服务的全部请求；断言时逐个核对是否被 stubTiles 拦下。
+function watchTileRequests(page: Page): Request[] {
+  const seen: Request[] = [];
+  page.on("request", (request) => {
+    if (request.url().startsWith("https://basemaps.linz.govt.nz/")) {
+      seen.push(request);
+    }
+  });
+  return seen;
 }
 
 /**
@@ -367,6 +383,9 @@ test("走通：设可工作时间 → 只看我有空的列表与地图只剩时
   });
   try {
     const page = await context.newPage();
+    const tileRequests = watchTileRequests(page);
+    // 本用例会切到地图视图：瓦片一律拦下，不访问外部服务。
+    await stubTiles(page);
     await page.goto("/worker/me");
     forbidDirectNavigation(page);
 
@@ -483,6 +502,17 @@ test("走通：设可工作时间 → 只看我有空的列表与地图只剩时
         }, 0);
       })
       .toBe(listCount);
+    // 地图瓦片全被拦下，没有真请求发往 basemaps.linz.govt.nz。
+    await expect.poll(() => tileRequests.length).toBeGreaterThan(0);
+    await expect
+      .poll(
+        () =>
+          tileRequests
+            .filter((request) => !stubbedTileRequests.has(request))
+            .map((request) => request.url()),
+        { message: "没被拦下、真发出去的瓦片请求" },
+      )
+      .toEqual([]);
   } finally {
     await context.close();
   }
