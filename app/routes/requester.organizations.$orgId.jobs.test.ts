@@ -486,7 +486,7 @@ describe("/requester/organizations/:orgId/jobs：列表内容", () => {
   });
 
   it.each([
-    { lang: "zh-CN" as const, empty: "这个 Organization 还没有工单" },
+    { lang: "zh-CN" as const, empty: "这个企业还没有工单" },
     { lang: "en" as const, empty: "No jobs in this Organization yet" },
   ])("$lang：没有 Job 时显示空状态，没有表格行", async ({ lang, empty }) => {
     const { loader, commitLogin } = await loadRoute();

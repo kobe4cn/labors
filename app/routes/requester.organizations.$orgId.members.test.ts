@@ -379,6 +379,22 @@ describe("/requester/organizations/:orgId/members：名单内容", () => {
     expect(html.split('data-member-role="member"').length - 1).toBe(1);
     expect(Page).toBeDefined();
   });
+
+  it("角色徽章不折行：带 whitespace-nowrap，手机宽度下中文「管理员」「成员」不会一字一行竖排（#3032）", async () => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const html = renderPage(
+      org.id,
+      await loader(loaderArgs(org.id, { Cookie: cookie })),
+    );
+
+    const badges = [...html.matchAll(/<span data-member-role="[a-z]+" class="([^"]*)"/g)];
+    expect(badges).toHaveLength(2);
+    for (const [, className] of badges) {
+      expect(className!.split(/\s+/)).toContain("whitespace-nowrap");
+    }
+  });
 });
 
 describe("/requester/organizations/:orgId/members：移除按钮与提示（#2180）", () => {

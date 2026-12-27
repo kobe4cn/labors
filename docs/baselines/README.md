@@ -105,3 +105,28 @@ demo 数据，原生表单 POST 登录 worker、POST /lang 切语言，等
 `[data-testid="use-current-location"]` 可见（按钮只在挂载后渲染）再等
 500ms 布局稳定，量第一个 `ul > li` 的 `boundingBox().y`，`page.screenshot`
 整页。
+
+## 3051-*.png（#3051，#3015 拆 4/4）
+
+开始前放弃退 Variation 后改派验收、SECURED 归零四方一致的场景截图：
+`e2e/variation-abandon-refund.spec.ts` 在生产构建 + e2e 数据（本轮
+RUN_KEY 生成 requester / finance operator / worker A / worker B 四个
+专用号）上拍的视口截图（PNG 是物理像素：视口 × DPR，iPhone 15 为
+1179×2556、Pixel 8 为 1082×2402），英文界面，共四张：
+
+- `3051-requester-card-<机型>.png`：发单方详情页「Variation refunds」
+  卡，三行 Additional amount NZ$30.00 / Additional Service Fee
+  NZ$1.50 / Additional payment fee NZ$1.15 与 Refund total NZ$32.65，
+  三行状态都是「Refunded」（`advanceRefunds()` 派发后）；
+- `3051-operator-abandon-<机型>.png`：运营 Job 详情页 Events 区块的
+  Abandoned 条目，Detail 全文「Less than 24 hours before the time
+  window · Variation refund NZ$30.00 · Variation Service Fee refund
+  NZ$1.50 · Variation payment fee refund NZ$1.15 · Total refund
+  NZ$32.65」，操作人是 worker A。
+
+同一张 e2e 里断言四方同口径：账本三条放弃退款分录（金额、来源账户、
+at = abandonedAt）＝ 手算；A2 按原价 12000 验收后 `SECURED:<jobId>`
+净额 0；资金流水 Refunded to requester NZ$32.65、Collected NZ$162.35，
+与 Refunded + Paid to workers + 平台收入（毛流入扣已退的追加费）平衡。
+复现命令：`npm run e2e -- e2e/variation-abandon-refund.spec.ts`（截图
+落在 `test-results/<用例目录>/`，交付时复制进本目录）。

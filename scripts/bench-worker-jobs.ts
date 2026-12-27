@@ -79,6 +79,24 @@ export function translatedOf(text: string): string {
 }
 
 /**
+ * 分页后 .data 只含第 1 页（#3089，STR-017）：路由每页 30 张。压测的
+ * 期望文本按第 1 页取（开始时间升序的前 30 张），不再期望全部标题。
+ */
+export const BENCH_PAGE_SIZE = 30;
+
+/** 种子单的标题（index 从 0 起）：按开始时间升序的第 index+1 张。 */
+export function jobTitleOf(index: number): string {
+  return `Bench job ${String(index + 1).padStart(3, "0")}`;
+}
+
+/** 第 1 页期望出现的标题：开始时间升序的前 BENCH_PAGE_SIZE 张（不足则全量）。 */
+export function firstPageTitles(jobCount: number): string[] {
+  return Array.from({ length: Math.min(BENCH_PAGE_SIZE, jobCount) }, (_, i) =>
+    jobTitleOf(i),
+  );
+}
+
+/**
  * 最近秩（nearest-rank）百分位：p∈(0,100]，样本按升序取第
  * ceil(p/100·n) 个。不修改传入数组；空数组返回 undefined。
  */
@@ -94,23 +112,32 @@ export function percentile(
   return sorted[rank - 1];
 }
 
-/** 一轮压测的汇总：请求数、p50 / p95 / 最大值、错误数。 */
+/** 一轮压测的汇总：请求数、p50 / p95 / 最大值、错误数、响应体字节数。 */
 export interface RoundSummary {
   count: number;
   p50: number | undefined;
   p95: number | undefined;
   max: number | undefined;
   errors: number;
+  /** 成功响应的字节数 p95 / max（#3089：验收要求单次响应 ≤ 300KB）。 */
+  bytesP95: number | undefined;
+  bytesMax: number | undefined;
 }
 
-/** 把单轮的延迟样本与错误数汇总成 RoundSummary。 */
-export function summarize(samples: number[], errors: number): RoundSummary {
+/** 把单轮的延迟样本与错误数（及成功响应的字节数）汇总成 RoundSummary。 */
+export function summarize(
+  samples: number[],
+  errors: number,
+  bytes: number[] = [],
+): RoundSummary {
   return {
     count: samples.length + errors,
     p50: percentile(samples, 50),
     p95: percentile(samples, 95),
     max: percentile(samples, 100),
     errors,
+    bytesP95: percentile(bytes, 95),
+    bytesMax: percentile(bytes, 100),
   };
 }
 
@@ -288,16 +315,18 @@ function startSampler(pool: Pool, datname: string): Sampler {
   };
 }
 
-/** 单个请求的结果：延迟与失败原因（ok 为 false 时 problem 说明原因）。 */
+/** 单个请求的结果：延迟、失败原因（ok 为 false 时 problem 说明原因）、响应体字节数。 */
 interface RequestResult {
   latencyMs: number;
   ok: boolean;
   problem: string;
+  bytes: number;
 }
 
 /**
  * GET /worker/jobs.data 一次：带会话 cookie，算首字节到响应结束的耗时，
  * 状态非 200 或响应体里没有期望文本（标题或译文）算错误。
+ * #3089 起顺带记录成功响应的字节数（验收要求单次响应 ≤ 300KB）。
  */
 function getJobsData(
   agent: Agent,
@@ -323,7 +352,8 @@ function getJobsData(
         res.on("end", () => {
           const latencyMs = performance.now() - startedAt;
           const status = res.statusCode ?? 0;
-          const body = Buffer.concat(chunks).toString("utf8");
+          const bodyBuffer = Buffer.concat(chunks);
+          const body = bodyBuffer.toString("utf8");
           const ok =
             status === 200 && expectedTexts.every((text) => body.includes(text));
           let problem: string;
@@ -334,7 +364,7 @@ function getJobsData(
           } else {
             problem = `HTTP ${status}`;
           }
-          resolve({ latencyMs, ok, problem });
+          resolve({ latencyMs, ok, problem, bytes: ok ? bodyBuffer.length : 0 });
         });
       },
     );
@@ -346,20 +376,26 @@ function getJobsData(
         latencyMs: performance.now() - startedAt,
         ok: false,
         problem: error.message,
+        bytes: 0,
       });
     });
     req.end();
   });
 }
 
-/** 打印一轮的汇总与采样峰值。 */
+/** 打印一轮的汇总（延迟、响应体字节数）与采样峰值。 */
 function printSummary(label: string, summary: RoundSummary, sampler: Sampler): void {
   const ms = (value: number | undefined) =>
     value === undefined ? "-" : `${value.toFixed(0)} ms`;
+  const kb = (value: number | undefined) =>
+    value === undefined ? "-" : `${(value / 1024).toFixed(0)} KB`;
   console.log(`\n${label}`);
   console.log(
     `  请求数 ${summary.count}（错误 ${summary.errors}）  ` +
       `p50 ${ms(summary.p50)}  p95 ${ms(summary.p95)}  max ${ms(summary.max)}`,
+  );
+  console.log(
+    `  响应体字节数  p95 ${kb(summary.bytesP95)}  max ${kb(summary.bytesMax)}`,
   );
   console.log(
     `  锁等待峰值 ${sampler.peaks.lockWaits}  池占用峰值（本库 active）${sampler.peaks.active}`,
@@ -551,17 +587,15 @@ async function main(): Promise<number> {
         )[0],
       );
     }
-    const jobTitleOf = (index: number) =>
-      `Bench job ${String(index + 1).padStart(3, "0")}`;
-    const newJob = async (title: string) =>
+    const newJob = async (title: string, start: Date) =>
       repo.saveJob({
         requesterId: requester.id,
         title,
         description: { text: "Garden tidy up, weeds and lawn edges.", lang: "en" },
         price: 12_000,
         timeWindow: {
-          start: new Date(now + 60 * 60 * 1000),
-          end: new Date(now + 25 * 60 * 60 * 1000),
+          start,
+          end: new Date(start.getTime() + 24 * 60 * 60 * 1000),
         },
         status: "open",
         publishedAt: new Date(now),
@@ -569,8 +603,14 @@ async function main(): Promise<number> {
         addressCity: "Auckland",
         category: snapshotOf(gardening),
       });
+    // 错开每张单的开始时间（#3089）：分页按开始时间升序切页，全部同刻开始时
+    // 「第 1 页是哪些单」不确定，期望文本没法写。index 0 最早——jobTitleOf(0)
+    // 是第 1 页第 1 张，firstPageTitles 的期望才成立。
     for (let index = 0; index < jobCount; index++) {
-      await newJob(jobTitleOf(index));
+      await newJob(
+        jobTitleOf(index),
+        new Date(now + 60 * 60 * 1000 + index * 60_000),
+      );
     }
     console.log(
       `种子完成：1 个 Requester、${workerCount} 个 Worker、${jobCount} 张 open Job`,
@@ -633,28 +673,42 @@ async function main(): Promise<number> {
 
     const fireRound = async (
       expectedTexts: readonly string[],
-    ): Promise<{ samples: number[]; errors: number; problems: string[] }> => {
+    ): Promise<{
+      samples: number[];
+      errors: number;
+      bytes: number[];
+      problems: string[];
+    }> => {
       const pending = cookies.map((cookie) =>
         getJobsData(agent, port, cookie, expectedTexts),
       );
       const results = await Promise.all(pending);
       const samples: number[] = [];
+      const bytes: number[] = [];
       const problems: string[] = [];
       for (const result of results) {
         if (result.ok) {
           samples.push(result.latencyMs);
+          bytes.push(result.bytes);
         } else {
           problems.push(result.problem);
         }
       }
-      return { samples, errors: results.length - samples.length, problems };
+      return {
+        samples,
+        errors: results.length - samples.length,
+        bytes,
+        problems,
+      };
     };
 
     // ---- 场景①：译文已缓存 -------------------------------------------
-    const warmupTitles = Array.from({ length: jobCount }, (_, i) =>
-      translatedOf(jobTitleOf(i)),
+    // 分页后 .data 只含第 1 页（#3089，STR-017）：期望文本只取第 1 页
+    // （开始时间升序的前 30 张）的标题译文，其余 3970 张不下发、不翻译。
+    const warmupTitles = firstPageTitles(jobCount).map(translatedOf);
+    console.log(
+      `\n预热一轮（把第 1 页 ${warmupTitles.length} 个标题的译文写进缓存）……`,
     );
-    console.log(`\n预热一轮（把 ${jobCount} 个标题的译文写进缓存）……`);
     const warmup = await fireRound(warmupTitles);
     if (warmup.errors > 0) {
       console.warn(
@@ -664,12 +718,18 @@ async function main(): Promise<number> {
     const sampler1 = startSampler(pool, datname);
     const round1 = await fireRound(warmupTitles);
     await sampler1.stop();
-    printSummary(`场景① ${workerCount} 人同时刷新（标题译文已缓存）`, summarize(round1.samples, round1.errors), sampler1);
+    printSummary(
+      `场景① ${workerCount} 人同时刷新（标题译文已缓存）`,
+      summarize(round1.samples, round1.errors, round1.bytes),
+      sampler1,
+    );
 
     // ---- 场景②：新单标题未翻译 ---------------------------------------
     registerTranslateRoute(apiStub, TRANSLATE_DELAY_MS);
     const coldTitle = `Bench cold job ${String(randomBytes(2).readUInt16BE(0) % 10_000).padStart(4, "0")}`;
-    await newJob(coldTitle);
+    // 冷单的开始时间设为最早（#3089）：分页后只有第 1 页下发，不放进第 1 页
+    // 的话这次刷新根本看不到这张单，场景②就不成立了。
+    await newJob(coldTitle, new Date(now));
     const beforeTranslate =
       apiStub.requests.filter((path) => path === TRANSLATE_PATH).length;
     const sampler2 = startSampler(pool, datname);
@@ -682,7 +742,7 @@ async function main(): Promise<number> {
       beforeTranslate;
     printSummary(
       `场景② 新单「${coldTitle}」未翻译、桩延迟 ${TRANSLATE_DELAY_MS}ms，${workerCount} 人同时刷新`,
-      summarize(round2.samples, round2.errors),
+      summarize(round2.samples, round2.errors, round2.bytes),
       sampler2,
     );
     console.log(`  桩收到的翻译请求数 ${translateRequests}（#2462 决定 A：不去重，约 ${workerCount} 次属预期）`);

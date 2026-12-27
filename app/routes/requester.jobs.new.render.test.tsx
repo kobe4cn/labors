@@ -1731,12 +1731,12 @@ describe("/requester/jobs/new 渲染：发布名义（#1434）", () => {
 
     expect(alertTexts(html)).toEqual([
       {
-        title: "你已不能以这个 Organization 的名义发布",
+        title: "你已不能以这个企业的名义发布",
         body: "你的权限可能已变更，请重新选择发布名义。",
       },
     ]);
     expect(onBehalfOfOptions(html)).toContain(
-      `<option value="${STALE_ORG_ID}" selected="">已不可用的 Organization</option>`,
+      `<option value="${STALE_ORG_ID}" selected="">已不可用的企业</option>`,
     );
   });
 
@@ -1935,22 +1935,22 @@ describe("/requester/jobs/new 渲染：Organization 发布失败提示（#1435�
     [
       "orgError=forbidden（403）",
       [
-        "你没有以这个 Organization 名义发布的权限",
-        "请联系这个 Organization 的管理员，或改用个人名义发布。",
+        "你没有以这个企业名义发布的权限",
+        "请联系这个企业的管理员，或改用个人名义发布。",
       ],
     ],
     [
       "orgError=overLimit（400）",
       [
-        "超过 Organization 给你的单张上限",
+        "超过企业给你的单张上限",
         "降低价格后再试，或请联系管理员上调你的上限。",
       ],
     ],
     [
       "orgError=noPaymentMethod（409）",
       [
-        "这个 Organization 还没有绑定付款方式，请联系管理员",
-        "管理员绑定付款方式后，就能以这个 Organization 的名义发布。",
+        "这个企业还没有绑定付款方式，请联系管理员",
+        "管理员绑定付款方式后，就能以这个企业的名义发布。",
       ],
     ],
     [
