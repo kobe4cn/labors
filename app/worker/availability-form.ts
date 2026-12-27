@@ -39,7 +39,7 @@ export type AvailabilityFormResult =
 // 字段名 slot.<day>.<i>.start|end：day 只认单个数字（两位的 "07" 不是
 // 认识的字段名，忽略），i 只要是数字串（前导零的别名会落到同一段的同
 // 一边，按重复赋值挡下）。
-const SLOT_FIELD = /^slot\.(\d)\.(\d+)\.(start|end)$/;
+export const SLOT_FIELD = /^slot\.(\d)\.(\d+)\.(start|end)$/;
 // 合法 "HH:MM"（00:00–23:59）：定长两位、只认 ASCII 数字（全角数字 /
 // 全角冒号一律不匹配）。auto-grab-rule-form.ts 等处各有一份同形正则，
 // 那边刻意不导出——照抄同一份（改其中一处要同步）；定长两位也让开始 /
@@ -47,7 +47,7 @@ const SLOT_FIELD = /^slot\.(\d)\.(\d+)\.(start|end)$/;
 const HH_MM = /^([01]\d|2[0-3]):[0-5]\d$/;
 
 /** 定长 "HH:MM" 的字典序即时间序。 */
-function compareTime(a: string, b: string): number {
+export function compareTime(a: string, b: string): number {
   if (a < b) {
     return -1;
   }

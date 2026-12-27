@@ -27,8 +27,10 @@ import { t, type MessageKey } from "../i18n";
 import { getLang } from "../i18n/lang.server";
 import {
   AVAILABILITY_ERROR,
+  compareTime,
   MAX_SLOTS_PER_DAY,
   parseWeeklySlots,
+  SLOT_FIELD,
 } from "../worker/availability-form";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
@@ -40,10 +42,6 @@ interface SlotRow {
   start: string;
   end: string;
 }
-
-// 与 availability-form.ts 的 SLOT_FIELD 同形（那边刻意不导出，照抄同一
-// 份，改其中一处要同步）。
-const SLOT_FIELD = /^slot\.(\d)\.(\d+)\.(start|end)$/;
 
 /** 下标超过每天上限的行不回填：页面一天最多渲染 MAX_SLOTS_PER_DAY 行，
  * 超出的下标只会来自恶意构造的表单，跳过即可（那天 parser 已判错）。 */
@@ -66,17 +64,6 @@ function collectRows(form: FormData): SlotRow[][] {
     rows[day][index][side] = value;
   }
   return rows;
-}
-
-/** 定长 "HH:MM" 的字典序即时间序（写法同 availability-form.ts）。 */
-function compareTime(a: string, b: string): number {
-  if (a < b) {
-    return -1;
-  }
-  if (a > b) {
-    return 1;
-  }
-  return 0;
 }
 
 /**
