@@ -11275,6 +11275,38 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(1);
   });
 
+  // #3046：Category 列表在 Service Fee 后加「Payment fee」列，显示实际生效
+  // 的支付手续费。主链路不改任何 Category 的支付手续费覆盖，Locksmith 跟随
+  // 全局 2.7% + NZ$0.30；表头顺序与中英文格内文案都断言。单跑时落在
+  // /login 才补登录；断言完切回英文，不把语言偏好漏给后面的步骤。
+  test("Category 列表：Payment fee 列显示实际生效的支付手续费，中英文（#3046）", async () => {
+    const page = operatorPage!;
+    await page.goto("/operator/categories");
+    if (page.url().includes("/login")) {
+      await login(page, "+64210000005", "/operator/categories");
+    }
+    const headers = page.locator("thead th");
+    await expect(headers.filter({ hasText: "Payment fee" })).toHaveCount(1);
+    const headerTexts = await headers.allTextContents();
+    expect(headerTexts.indexOf("Payment fee")).toBe(
+      headerTexts.indexOf("Service Fee") + 1,
+    );
+    const row = page.locator("tbody tr").filter({ hasText: "Locksmith" });
+    await expect(row).toHaveCount(1);
+    await expect(row).toContainText(
+      "Follows global (currently 2.7% + NZ$0.30)",
+    );
+    await switchLang(page, "zh-CN", "/operator/categories");
+    await expect(
+      page.locator("thead th").filter({ hasText: "支付手续费" }),
+    ).toHaveCount(1);
+    const zhRow = page.locator("tbody tr").filter({ hasText: "开锁 / 换锁" });
+    await expect(zhRow).toHaveCount(1);
+    await expect(zhRow).toContainText("跟随全局（当前 2.7% + NZ$0.30）");
+    await switchLang(page, "en", "/operator/categories");
+    await expect(page.locator("thead th").filter({ hasText: "Payment fee" })).toHaveCount(1);
+  });
+
   // #2949：zh-CN 下 Credential 保留英文（app/i18n/terms.ts），不再译成
   //「资质」。operator-2 沿用上一步的会话（单跑时落在 /login 才补登录），点
   // 侧栏「Credential 审核」进审核队列，<h1> 与页标题都是新文案、页面上没
