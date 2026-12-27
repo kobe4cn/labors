@@ -21,9 +21,13 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.ban.reason": "理由：{reason}",
   // 「Assignment」按译名表写中文（terms.test.ts 会拦英文术语写回）。
   "worker.ban.body": "你仍可以登录、做完手上的工单、查看收入。",
-  // Reliability 暂停的受限横幅（#2815 X9），键与 en/worker.ts 一一
-  // 对应；正文与 Job 详情共用，标题避开 Ban 横幅的「暂停接单」说法。
+  // 受限横幅的共用标题（#2815 X9；#3030 起工作权利过期、Reliability
+  // 过低两种受限也用它），键与 en/worker.ts 一一对应；正文与 Job 详情
+  // 共用，标题避开 Ban 横幅的「暂停接单」说法。
   "worker.jobs.suspension.title": "接单受限",
+  // 工作权利过期的受限横幅（#3030），键与 en/worker.ts 一一对应。
+  "worker.jobs.notice.workRightsExpired": "你的工作权利已过期，暂时不能抢单。",
+  "worker.jobs.notice.workRightsExpiredLink": "去更新工作权利",
   "worker.jobs.empty.incompleteTitle": "先完成资料才能看到匹配的工单",
   "worker.jobs.empty.incompleteDescription":
     "去「我的」填写常驻区并至少勾选一个 Category，匹配的工单就会出现在这里。",
