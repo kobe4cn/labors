@@ -38,6 +38,7 @@ import type { Translator } from "../core/ports";
 // Core 靠 name 兜底识别（isRatingAlreadyExistsError），无需同实例。
 import { RatingAlreadyExistsError } from "../core/ports";
 import { preconditionOf } from "../core/marketplace/shared";
+import { GUARANTEE_PAYOUT_MEMO_PREFIX } from "../core/guarantee-refund";
 import { refundDispatchRule } from "../core/refund-dispatch";
 import { noShowAutoCancelAt } from "../core/no-show-auto-cancel";
 import type { SpokenLanguageId } from "../core/spoken-language";
@@ -12264,6 +12265,9 @@ type LoaderClaim = {
   canRaiseDispute: boolean;
   repairPhotos?: Array<{ src: string }>;
   repairNote?: { lang: string; original: string; translated?: string } | null;
+  // Guarantee 赔付（#3038）：只有 guaranteed 的 Claim 下发；null 是没
+  // 对上分录（兜底用原状态文案），status null 是存量分录。
+  guaranteeRefund?: { amountCents: number; status: "refunded" | "processing" | null } | null;
 };
 
 /** loader 下发的质保区块：claims 是这个 Assignment 的全部 Claim，按发起
@@ -14725,6 +14729,254 @@ describe("/requester/jobs/:jobId loader：质保区块列出全部 Claim（#1543
       [sameMoment[1]!.description.text, sameMoment[1]!.id],
       ["X", x.id],
     ]);
+  });
+});
+
+describe("/requester/jobs/:jobId loader：Guarantee 赔付金额与退款状态（#3038）", () => {
+  const PAYOUT = 10000;
+
+  /** 已验收 + guaranteed 的 Claim + 新格式赔付分录的单与会话：发布走
+   *  marketplace（publishMyJob，付款记录带 PaymentIntent）——退款派发
+   *  只派带 PI 的 Job 的分录（#1014 条件③），seedOpenJob 直写库的单
+   *  派不动。分录、网关退款记录由各用例自己续造（#3037 的派发侧已测，
+   *  这里造读侧输入）。legacy 为 true 时分录用 #3035 之前的存量格式。 */
+  async function seedGuaranteedClaim(options?: { legacy?: boolean }) {
+    const { requesterJobDetail, marketplace, commitLogin } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    await atCheckInOpen(workerRouteState.clock!, job, () =>
+      marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1]))],
+        location: CHECK_IN_LOCATION,
+      }),
+    );
+    const evidence = await marketplace.submitCompletionEvidence(
+      "worker-1",
+      grabbed.id,
+      {
+        photos: [withCapture(new Uint8Array([2])), withCapture(new Uint8Array([3]))],
+        note: { text: "All done.", lang: "en" },
+        location: EVIDENCE_LOCATION,
+      },
+    );
+    const assignment = await marketplace.accept("requester-1", evidence.id);
+    const claim = await workerRouteState.warrantyClaimStore!.insert({
+      assignmentId: assignment.id,
+      jobId: job.id,
+      requesterId: "requester-1",
+      workerId: "worker-1",
+      description: { text: "Still broken", lang: "en" },
+      status: "guaranteed",
+      raisedAt: workerRouteState.clock!.now(),
+    });
+    const payout = await workerRouteState.repo!.appendLedgerEntry({
+      at: workerRouteState.clock!.now(),
+      from: "GUARANTEE",
+      to: "REQUESTER:requester-1",
+      amount: PAYOUT,
+      jobId: job.id,
+      memo: options?.legacy
+        ? `${GUARANTEE_PAYOUT_MEMO_PREFIX}${claim.id} by operator operator-1`
+        : `${GUARANTEE_PAYOUT_MEMO_PREFIX}${claim.id}`,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    return { requesterJobDetail, marketplace, job, claim, payout, cookie };
+  }
+
+  async function loadGuaranteeRefund(
+    requesterJobDetail: JobDetailModule,
+    jobId: string,
+    cookie: string,
+  ): Promise<unknown> {
+    const warranty = await loadWarranty(requesterJobDetail, jobId, cookie);
+    return warranty?.claims[0]?.guaranteeRefund;
+  }
+
+  it("网关退款 succeeded：guaranteed 行下发金额与 refunded；JSON 不含网关内部字样（验收标准 1）", async () => {
+    const { requesterJobDetail, job, payout, cookie } =
+      await seedGuaranteedClaim();
+    const repo = workerRouteState.repo!;
+    await repo.recordGatewayRefund({
+      ledgerEntryId: payout.id,
+      jobId: job.id,
+      paymentIntentId: "pi_1",
+      amount: PAYOUT,
+      reference: "re_ok",
+    });
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_ok",
+      paymentIntentId: "pi_1",
+      amount: PAYOUT,
+      origin: "platform",
+      status: "succeeded",
+      at: new Date("2027-01-11T00:00:00Z"),
+    });
+
+    const refundView = await loadGuaranteeRefund(
+      requesterJobDetail,
+      job.id,
+      cookie,
+    );
+    expect(refundView).toEqual({ amountCents: PAYOUT, status: "refunded" });
+    // 只下发金额与三态 status：网关内部字样不进 Requester 页面（#1875
+    // 同一口径，写法照 :4747）。
+    const serialized = JSON.stringify(
+      await loadWarranty(requesterJobDetail, job.id, cookie),
+    );
+    for (const secret of [
+      "paymentIntentId",
+      "reference",
+      "gatewayStatus",
+      "ledgerEntryId",
+    ]) {
+      expect(serialized).not.toContain(secret);
+    }
+  });
+
+  it("派发后退款还是 pending：status 是 processing（#2946，验收标准 1）", async () => {
+    const { requesterJobDetail, job, payout, cookie } =
+      await seedGuaranteedClaim();
+    const repo = workerRouteState.repo!;
+    await repo.recordGatewayRefund({
+      ledgerEntryId: payout.id,
+      jobId: job.id,
+      paymentIntentId: "pi_1",
+      amount: PAYOUT,
+      reference: "re_pending",
+    });
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_pending",
+      paymentIntentId: "pi_1",
+      amount: PAYOUT,
+      origin: "platform",
+      status: "pending",
+      at: new Date("2027-01-11T00:00:00Z"),
+    });
+
+    expect(
+      await loadGuaranteeRefund(requesterJobDetail, job.id, cookie),
+    ).toEqual({ amountCents: PAYOUT, status: "processing" });
+  });
+
+  it("网关退款 failed：status 也是 processing（#2975 方案 A，验收标准 1）", async () => {
+    const { requesterJobDetail, job, payout, cookie } =
+      await seedGuaranteedClaim();
+    const repo = workerRouteState.repo!;
+    await repo.recordGatewayRefund({
+      ledgerEntryId: payout.id,
+      jobId: job.id,
+      paymentIntentId: "pi_1",
+      amount: PAYOUT,
+      reference: "re_failed",
+    });
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_failed",
+      paymentIntentId: "pi_1",
+      amount: PAYOUT,
+      origin: "platform",
+      status: "failed",
+      at: new Date("2027-01-11T00:00:00Z"),
+    });
+
+    expect(
+      await loadGuaranteeRefund(requesterJobDetail, job.id, cookie),
+    ).toEqual({ amountCents: PAYOUT, status: "processing" });
+  });
+
+  it("还没有网关记录（派发器还没跑）：status 是 processing（验收标准 1）", async () => {
+    const { requesterJobDetail, job, cookie } = await seedGuaranteedClaim();
+    expect(
+      await loadGuaranteeRefund(requesterJobDetail, job.id, cookie),
+    ).toEqual({ amountCents: PAYOUT, status: "processing" });
+  });
+
+  it("存量「 by operator 」分录：下发金额、status 为 null（验收标准 1）", async () => {
+    const { requesterJobDetail, job, cookie } = await seedGuaranteedClaim({
+      legacy: true,
+    });
+
+    const warranty = await loadWarranty(requesterJobDetail, job.id, cookie);
+    expect(warranty?.claims[0]?.guaranteeRefund).toEqual({
+      amountCents: PAYOUT,
+      status: null,
+    });
+  });
+
+  it("guaranteed 但没有任何赔付分录：guaranteeRefund 是 null（页面兜底用原状态文案）", async () => {
+    const { requesterJobDetail, marketplace, commitLogin } = await loadRoutes();
+    const { job, assignment } = await seedAcceptedJob(marketplace);
+    await workerRouteState.warrantyClaimStore!.insert({
+      assignmentId: assignment.id,
+      jobId: job.id,
+      requesterId: "requester-1",
+      workerId: "worker-1",
+      description: { text: "Still broken", lang: "en" },
+      status: "guaranteed",
+      raisedAt: workerRouteState.clock!.now(),
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const warranty = await loadWarranty(requesterJobDetail, job.id, cookie);
+    expect(warranty?.claims[0]?.guaranteeRefund).toBeNull();
+  });
+
+  it("不是 guaranteed 的 Claim 不带 guaranteeRefund 键", async () => {
+    const { requesterJobDetail, marketplace, commitLogin } = await loadRoutes();
+    const { job, assignment } = await seedAcceptedJob(marketplace);
+    await workerRouteState.warrantyClaimStore!.insert({
+      assignmentId: assignment.id,
+      jobId: job.id,
+      requesterId: "requester-1",
+      workerId: "worker-1",
+      description: { text: "Waiting", lang: "en" },
+      status: "open",
+      raisedAt: workerRouteState.clock!.now(),
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const warranty = await loadWarranty(requesterJobDetail, job.id, cookie);
+    expect(warranty?.claims[0]).not.toHaveProperty("guaranteeRefund");
+  });
+
+  it("作废并重新派发 succeeded：status 翻回 refunded（验收标准 1）", async () => {
+    const { requesterJobDetail, marketplace, job, payout, cookie } =
+      await seedGuaranteedClaim();
+    const repo = workerRouteState.repo!;
+    const gateway = workerRouteState.gateway!;
+    // 第一轮派发同步 failed（#2974 同一口径）：记录照常落库
+    vi.spyOn(gateway, "refund").mockResolvedValue({
+      reference: "re_sync_failed",
+      status: "failed",
+      createdAt: new Date("2027-01-10T08:01:00Z"),
+    });
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+    await refundDispatchRule({ repo, payments: gateway })(
+      workerRouteState.clock!.now(),
+    );
+    alert.mockRestore();
+
+    // 作废要等退款发出满 24 小时（#2276），再重派成功
+    workerRouteState.clock!.advance(25 * 60 * 60 * 1000);
+    await marketplace.voidGatewayRefund({
+      jobId: job.id,
+      ledgerEntryId: payout.id,
+      refundId: "re_sync_failed",
+      reason: "Bank rejected the refund; re-dispatching",
+      operatorId: "operator-1",
+    });
+    gateway.expireIdempotencyKeys?.();
+    vi.spyOn(gateway, "refund").mockResolvedValue({
+      reference: "re_redispatched",
+      status: "succeeded",
+      createdAt: new Date("2027-01-11T09:01:00Z"),
+    });
+    await refundDispatchRule({ repo, payments: gateway })(
+      workerRouteState.clock!.now(),
+    );
+
+    expect(
+      await loadGuaranteeRefund(requesterJobDetail, job.id, cookie),
+    ).toEqual({ amountCents: PAYOUT, status: "refunded" });
   });
 });
 
