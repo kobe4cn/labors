@@ -757,6 +757,13 @@
       "when": 1798355611941,
       "tag": "0107_lean_black_cat",
       "breakpoints": true
+    },
+    {
+      "idx": 108,
+      "version": "7",
+      "when": 1798363980666,
+      "tag": "0108_high_omega_sentinel",
+      "breakpoints": true
     }
   ]
 }

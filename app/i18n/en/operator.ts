@@ -23,6 +23,11 @@ export default {
   // Service Fee 列，跟随全局的 Category（#3028）：显示当前生效的全局费率，
   // 库里残留的列值不透出（供以后切回单独设置时回填）。
   "operator.categories.serviceFee.followsGlobal": "Follows global (currently {rate})",
+  // Payment fee 列（#3046）：实际生效的支付手续费，写法同上面的 Service
+  // Fee 列；列名与费率页 operator.feeRates.column.paymentFee 一致；off
+  // 显示 operator.feeRates.notCharged（字典全局，直接复用不另抄）。
+  "operator.categories.column.paymentFee": "Payment fee",
+  "operator.categories.paymentFee.followsGlobal": "Follows global (currently {rate})",
   // Category edit page (#180)
   "operator.categoryEdit.metaTitle": "Edit category · Worko",
   "operator.categoryEdit.description":
