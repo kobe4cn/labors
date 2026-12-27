@@ -30815,6 +30815,159 @@ test.describe.serial("主链路", () => {
     await expect(card.getByText(refundedText, { exact: true })).toBeVisible();
   });
 
+  // #3059（票面 Browser check 的沉淀）：Guarantee 赔付原路退款 failed、
+  // 财务已登记线下转账后，发单方详情页状态行显示「Refunded by bank
+  // transfer」。造数同 #3038 用例（另建 Worker、真实命令层走到已验收、
+  // Claim 直插 guaranteed、赔付记一对账），网关退款直写 failed；登记那张
+  // 再直写一条 guarantee_offline_transfers（登记命令的页面流程由 (3/6)
+  // 覆盖）。另一张同样 failed 但未登记，仍显示「Refund processing」。
+  // 登记的银行参考号、备注不出现在页面与 loader 数据里。
+  test("requester-1 从 My jobs 进详情页：Guarantee 退款 failed 且已登记线下转账显示「Refunded by bank transfer」，未登记仍处理中，en / zh-CN，不露参考号与备注（#3059）", async () => {
+    const claimWorker = await repo.createUser({
+      phone: "+64210030590",
+      role: "worker",
+    });
+    const payout = assertCents(1000);
+    const bankReference = "E2E-BANKREF-3059";
+    const transferNote = "E2E-NOTE-3059";
+    const seedFailedGuarantee = async (
+      title: string,
+      claimId: string,
+      offlineTransfer: boolean,
+    ): Promise<string> => {
+      const job = await publishE2eJob("requester-1", title);
+      const assignment = await grabAndCheckIn(claimWorker.id, job.id);
+      await submitEvidence(claimWorker.id, assignment.id);
+      await acceptAssignment("requester-1", assignment.id);
+      await pool.query(
+        `insert into warranty_claims
+           (id, assignment_id, job_id, requester_id, worker_id, description,
+            status, raised_at)
+         values
+           ($1, $2, $3, 'requester-1', $4,
+            '{"text":"Tap still leaks","lang":"en"}'::jsonb, 'guaranteed', now())`,
+        [claimId, assignment.id, job.id, claimWorker.id],
+      );
+      const now = new Date();
+      const entry = await repo.appendLedgerEntry({
+        at: now,
+        from: "GUARANTEE",
+        to: "REQUESTER:requester-1",
+        amount: payout,
+        jobId: job.id,
+        memo: `${GUARANTEE_PAYOUT_MEMO_PREFIX}${claimId}`,
+      });
+      await repo.appendLedgerEntry({
+        at: now,
+        from: `RECOVERY:${claimWorker.id}`,
+        to: "GUARANTEE",
+        amount: payout,
+        jobId: job.id,
+        memo: `Recovery for warranty claim ${claimId}`,
+      });
+      const reference = `re_e2e3059_${claimId}_${Date.now()}`;
+      await repo.recordGatewayRefund({
+        ledgerEntryId: entry.id,
+        jobId: job.id,
+        paymentIntentId: "pi_e2e3059",
+        amount: payout,
+        reference,
+        createdAt: now,
+      });
+      await repo.recordGatewayRefundEvent({
+        refundId: reference,
+        paymentIntentId: "pi_e2e3059",
+        amount: payout,
+        origin: "platform",
+        status: "failed",
+        at: now,
+      });
+      if (offlineTransfer) {
+        expect(
+          await repo.recordGuaranteeOfflineTransfer({
+            ledgerEntryId: entry.id,
+            jobId: job.id,
+            amount: payout,
+            transferDate: "2026-12-20",
+            bankReference,
+            note: transferNote,
+            operatorId: "operator-1",
+            at: now,
+          }),
+        ).toBe("recorded");
+      }
+      return job.id;
+    };
+    const transferredTitle = "E2E guarantee offline transfer job";
+    const transferredJobId = await seedFailedGuarantee(
+      transferredTitle,
+      "e2e-wc-3059-transferred",
+      true,
+    );
+    const failedTitle = "E2E guarantee failed unregistered job";
+    const failedJobId = await seedFailedGuarantee(
+      failedTitle,
+      "e2e-wc-3059-failed",
+      false,
+    );
+
+    const page = requesterPage!;
+    await page.goto("/requester/jobs");
+    if (page.url().includes("/login")) {
+      await login(page, REQUESTER_PHONE, "/requester/jobs");
+    }
+    const warrantyCardOf = (name: string) =>
+      page
+        .getByRole("heading", { level: 2, name, exact: true })
+        .locator("..");
+    const amountText = "Refunded NZ$10.00 under the Guarantee";
+    const transferredText = "Refunded by bank transfer";
+    const processingText = "Refund processing";
+    const transferredUrl = `/requester/jobs/${transferredJobId}`;
+
+    // 1. 导航「My jobs」→ 点进已登记那张：金额行 + 线下转账状态行。
+    await clickNav(page, /^Requester main navigation$/, /^My jobs$/);
+    await expect(page).toHaveURL(/\/requester\/jobs$/);
+    await page
+      .getByRole("link", { name: transferredTitle, exact: true })
+      .click();
+    await expect(page).toHaveURL(transferredUrl);
+    const card = warrantyCardOf("Warranty");
+    await expect(card.getByText(amountText, { exact: true })).toHaveCount(1);
+    await expect(card.getByText(transferredText, { exact: true })).toHaveCount(1);
+    await expect(card.getByText(transferredText, { exact: true })).toBeVisible();
+    await expect(page.getByText(processingText)).toHaveCount(0);
+
+    // 2. 页面与 loader 数据（HTML 里的 hydration 数据）都不含参考号、备注。
+    await expect(page.getByText(bankReference)).toHaveCount(0);
+    await expect(page.getByText(transferNote)).toHaveCount(0);
+    const html = await page.content();
+    expect(html).not.toContain(bankReference);
+    expect(html).not.toContain(transferNote);
+
+    // 3. 同样 failed 但未登记的那张：仍是处理中。
+    await clickNav(page, /^Requester main navigation$/, /^My jobs$/);
+    await page.getByRole("link", { name: failedTitle, exact: true }).click();
+    await expect(page).toHaveURL(`/requester/jobs/${failedJobId}`);
+    await expect(card.getByText(amountText, { exact: true })).toHaveCount(1);
+    await expect(card.getByText(processingText, { exact: true })).toBeVisible();
+    await expect(page.getByText(transferredText)).toHaveCount(0);
+
+    // 4. zh-CN：已登记那张显示中文金额行与「已通过线下转账退回」（看完切回 en）。
+    await page.goto(transferredUrl);
+    await switchLang(page, "zh-CN", transferredUrl);
+    const zhCard = warrantyCardOf("质保");
+    await expect(
+      zhCard.getByText("已由平台兜底赔付 NZ$10.00", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      zhCard.getByText("已通过线下转账退回", { exact: true }),
+    ).toBeVisible();
+    await expect(page.getByText("退款处理中")).toHaveCount(0);
+    await switchLang(page, "en", transferredUrl);
+    await expect(card.getByText(transferredText, { exact: true })).toBeVisible();
+  });
+
   // #3177（票面 Browser check）：审计记录页。直接写两条系统写入、平台范围
   // 的审计记录（一条资金类 payout.run、一条 worker.ban；生产代码还没有
   // 写审计的命令）。finance 从左侧导航进页：七个表头、两条都在且按时间
