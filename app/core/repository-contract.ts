@@ -16085,6 +16085,101 @@ export function repositoryContract(
         expect(read).not.toHaveProperty("startsAt");
       });
 
+      // 推送边界标记（#3151）：openPhasePushRule 一批推完后写，额度
+      // 截断的边界下一轮按「标记为空」续推。
+      it("markJobOpenPhasePushed 写入后能读回：只写给出的列，没给的列不动（#3151）", async () => {
+        const job = await repo.saveJob(newJob(5));
+        const phase = {
+          favoriteUntil: new Date("2026-12-12T08:00:00.000Z"),
+          priorityUntil: new Date("2026-12-12T08:10:00.000Z"),
+        };
+        await repo.saveJobOpenPhase(job.id, phase);
+
+        const favoritePushedAt = new Date("2026-12-12T08:35:00.000Z");
+        await repo.markJobOpenPhasePushed(
+          job.id,
+          { favoriteUntil: phase.favoriteUntil },
+          favoritePushedAt,
+        );
+        const afterFavorite = await repo.getJobOpenPhase(job.id);
+        expect(afterFavorite?.favoritePushedAt).toEqual(favoritePushedAt);
+        // 没给 priorityUntil：这一列不动（Priority Window 还没推完）。
+        expect(afterFavorite).not.toHaveProperty("priorityPushedAt");
+
+        const priorityPushedAt = new Date("2026-12-12T08:45:00.000Z");
+        await repo.markJobOpenPhasePushed(
+          job.id,
+          { priorityUntil: phase.priorityUntil },
+          priorityPushedAt,
+        );
+        const afterBoth = await repo.getJobOpenPhase(job.id);
+        expect(afterBoth?.favoritePushedAt).toEqual(favoritePushedAt);
+        expect(afterBoth?.priorityPushedAt).toEqual(priorityPushedAt);
+      });
+
+      it("markJobOpenPhasePushed 边界值与库里不一致时不写（加价重开换新边界后不误标，#3151）", async () => {
+        const job = await repo.saveJob(newJob(6));
+        const phase = {
+          favoriteUntil: new Date("2026-12-12T08:00:00.000Z"),
+          priorityUntil: new Date("2026-12-12T08:10:00.000Z"),
+        };
+        await repo.saveJobOpenPhase(job.id, phase);
+
+        // 传的边界值和库里对不上：整条 no-op，不写任何列。
+        await repo.markJobOpenPhasePushed(
+          job.id,
+          { favoriteUntil: new Date("2026-12-12T07:00:00.000Z") },
+          new Date("2026-12-12T08:35:00.000Z"),
+        );
+        const unchanged = await repo.getJobOpenPhase(job.id);
+        expect(unchanged).not.toHaveProperty("favoritePushedAt");
+        expect(unchanged).not.toHaveProperty("priorityPushedAt");
+
+        // 加价重开把 favoriteUntil 覆盖成新边界后再按旧值标记：同样
+        // 不写（新边界保持未推，照常推送）。
+        const repriced = {
+          favoriteUntil: new Date("2026-12-12T08:30:00.000Z"),
+          priorityUntil: phase.priorityUntil,
+        };
+        await repo.saveJobOpenPhase(job.id, repriced);
+        await repo.markJobOpenPhasePushed(
+          job.id,
+          { favoriteUntil: phase.favoriteUntil },
+          new Date("2026-12-12T08:35:00.000Z"),
+        );
+        const after = await repo.getJobOpenPhase(job.id);
+        expect(after?.favoriteUntil).toEqual(repriced.favoriteUntil);
+        expect(after).not.toHaveProperty("favoritePushedAt");
+      });
+
+      it("saveJobOpenPhase 用不带 pushed 字段的 phase 覆盖保存后标记被清空（加价重开重推，#3151）", async () => {
+        const job = await repo.saveJob(newJob(7));
+        const phase = {
+          favoriteUntil: new Date("2026-12-12T08:00:00.000Z"),
+          priorityUntil: new Date("2026-12-12T08:10:00.000Z"),
+        };
+        await repo.saveJobOpenPhase(job.id, phase);
+        await repo.markJobOpenPhasePushed(
+          job.id,
+          { favoriteUntil: phase.favoriteUntil, priorityUntil: phase.priorityUntil },
+          new Date("2026-12-12T08:45:00.000Z"),
+        );
+        expect(await repo.getJobOpenPhase(job.id)).toHaveProperty("favoritePushedAt");
+
+        // 加价重开覆盖出新边界（不带 pushed 字段）：标记一并清空。
+        await repo.saveJobOpenPhase(job.id, {
+          favoriteUntil: new Date("2026-12-12T08:30:00.000Z"),
+          priorityUntil: new Date("2026-12-12T08:40:00.000Z"),
+        });
+        const read = await repo.getJobOpenPhase(job.id);
+        expect(read).toEqual({
+          favoriteUntil: new Date("2026-12-12T08:30:00.000Z"),
+          priorityUntil: new Date("2026-12-12T08:40:00.000Z"),
+        });
+        expect(read).not.toHaveProperty("favoritePushedAt");
+        expect(read).not.toHaveProperty("priorityPushedAt");
+      });
+
       it("setRequesterMark 对同一 (ownerId, workerId) 只留一条（后写覆盖）；getRequesterMark / removeRequesterMark 一致", async () => {
         const owner = "requester-1";
         // requester_worker_marks.worker_id 有外键：先建 Worker 用户。

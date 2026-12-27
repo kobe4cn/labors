@@ -21,6 +21,13 @@ function copyJobOpenPhase(phase: JobOpenPhase): JobOpenPhase {
   // startsAt 可选：有就复制成新 Date，没有时不放键（同 PG 的 NULL 语义，
   // 读出不带这个键）。
   if (phase.startsAt !== undefined) copy.startsAt = new Date(phase.startsAt);
+  // pushed_at 同理（#3151）。
+  if (phase.favoritePushedAt !== undefined) {
+    copy.favoritePushedAt = new Date(phase.favoritePushedAt);
+  }
+  if (phase.priorityPushedAt !== undefined) {
+    copy.priorityPushedAt = new Date(phase.priorityPushedAt);
+  }
   return copy;
 }
 
@@ -98,6 +105,29 @@ export class InMemoryOpenPhaseStore
       if (stored !== undefined) phases.set(jobId, copyJobOpenPhase(stored));
     }
     return phases;
+  }
+
+  async markJobOpenPhasePushed(
+    jobId: string,
+    boundaries: { favoriteUntil?: Date; priorityUntil?: Date },
+    pushedAt: Date,
+  ): Promise<void> {
+    // 与 PG 同口径（#3151）：只有库里的边界值等于传入值时才写对应列，
+    // 加价重开覆盖出新边界后并发标记不会误标；没给或对不上的列不动。
+    const stored = this.jobOpenPhases.get(jobId);
+    if (stored === undefined) return;
+    if (
+      boundaries.favoriteUntil !== undefined &&
+      stored.favoriteUntil.getTime() === boundaries.favoriteUntil.getTime()
+    ) {
+      stored.favoritePushedAt = new Date(pushedAt);
+    }
+    if (
+      boundaries.priorityUntil !== undefined &&
+      stored.priorityUntil.getTime() === boundaries.priorityUntil.getTime()
+    ) {
+      stored.priorityPushedAt = new Date(pushedAt);
+    }
   }
 
   async setRequesterMark(

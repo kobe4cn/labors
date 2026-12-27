@@ -274,6 +274,8 @@ vi.mock("./marketplace", async (importOriginal) => {
 vi.mock("./new-job-push-rule", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./new-job-push-rule")>();
   return {
+    // openPhasePushRule 复用同一条每轮额度默认值（#3151），mock 要带上。
+    ...actual,
     newJobPushRule: (
       deps: Parameters<typeof actual.newJobPushRule>[0],
     ) => {

@@ -1881,6 +1881,285 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
     expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
     expect(await disputeOf(claimId)).toEqual(before);
   });
+
+  // ---- 财务驳回退回重填（#3122 拆 1/3）：清裁决四列回待提交。表单要
+  // 带回页面读到的 submittedAt（core 拿它防 ABA）；页面按钮由 #3186 接
+  // 上，这里直接 POST。
+
+  /** 驳回表单：隐藏的 intent 与页面读到的 submittedAt（null = 字段缺失）。 */
+  function rejectForm(submittedAt?: string | null): FormData {
+    const form = new FormData();
+    form.append("intent", "rejectVerdict");
+    if (submittedAt !== null) {
+      form.append("submittedAt", submittedAt ?? NOW.toISOString());
+    }
+    return form;
+  }
+
+  it("finance 按页面读到的 submittedAt POST 驳回：302 回本页，裁决四列清空回待提交；重新提交后另一位财务确认结案（验收标准 1）", async () => {
+    const { route } = await loadRoute();
+    // 提交的是 refund 裁决（带金额）：驳回要连金额一起清掉。
+    const { claimId } = await seedSubmittedVerdict({ kind: "refund", amount: "10.00" });
+    const cookie = await createOperator("finance-2", "+64210000006", "finance");
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+
+    const response = await route.action(
+      actionArgs(claimId, rejectForm(), { Cookie: cookie }),
+    );
+
+    expect(response).toBeInstanceOf(Response);
+    expect((response as Response).status).toBe(302);
+    expect((response as Response).headers.get("Location")).toBe(
+      `/operator/disputes/warranty/${claimId}`,
+    );
+    // 逐条断言：只清裁决四列，回待提交
+    const record = await disputeOf(claimId);
+    expect(record?.verdictKind).toBeUndefined();
+    expect(record?.amountCents).toBeUndefined();
+    expect(record?.submittedBy).toBeUndefined();
+    expect(record?.submittedAt).toBeUndefined();
+    expect(record?.confirmedBy).toBeUndefined();
+    expect(record?.resolvedAt).toBeUndefined();
+    expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+    // loader 重跑：区块回「待提交」
+    const loaded = await route.loader(loaderArgs(claimId, { Cookie: cookie }));
+    expect(loaded.verdict.status).toBe("pending");
+    // 回到待提交：原提交人重新提交、另一位财务（驳回人，非提交人）确认结案
+    await (await warrantyFacade()).submitDisputeVerdict("operator-1", claimId, {
+      kind: "reject",
+    });
+    const confirmed = await (await warrantyFacade()).confirmDisputeVerdict(
+      "finance-2",
+      claimId,
+    );
+    expect(confirmed.submittedBy).toBe("operator-1");
+    expect(confirmed.confirmedBy).toBe("finance-2");
+    expect(confirmed.resolvedAt).toEqual(NOW);
+  });
+
+  it("提交人本人（finance）POST 驳回：403（四眼原则），裁决四列保留", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedSubmittedVerdict({ kind: "reject" });
+    const cookie = await loginExisting("operator-1");
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+    const before = await disputeOf(claimId);
+
+    const caught = await catchThrown(() =>
+      route.action(actionArgs(claimId, rejectForm(), { Cookie: cookie })),
+    );
+
+    expect(thrownStatus(caught)).toBe(403);
+    expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await disputeOf(claimId)).toEqual(before);
+    expect(before?.submittedAt).not.toBeUndefined();
+  });
+
+  it.each(
+    (["page", "data"] as const).map((via) => [via] as const),
+  )("general POST 驳回（%s 请求）：403，裁决四列保留", async (via) => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedSubmittedVerdict({ kind: "reject" });
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+    const before = await disputeOf(claimId);
+
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs(claimId, rejectForm(), { Cookie: cookie }, {
+          url:
+            via === "data"
+              ? `http://x/operator/disputes/warranty/${claimId}.data`
+              : undefined,
+        }),
+      ),
+    );
+
+    expect(thrownStatus(caught)).toBe(403);
+    expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await disputeOf(claimId)).toEqual(before);
+  });
+
+  it.each([
+    ["null（空值）", null],
+    ['"Finance"（大小写不对）', "Finance"],
+    ['" finance "（带空白）', " finance "],
+    ['"admin"（未知值）', "admin"],
+  ] as const)("权限列为 %s 的 Operator：POST 驳回 403，裁决四列保留", async (_label, permission) => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedSubmittedVerdict({ kind: "reject" });
+    const cookie = await createOperator("operator-dirty", "+64210000009");
+    // 写法同 POST 确认的脏值用例：InMemoryRepository 走类型约束，脏值经
+    // getUser 的 spy 注入。
+    const repo = state.repo!;
+    const getUser = repo.getUser.bind(repo);
+    vi.spyOn(repo, "getUser").mockImplementation(async (id) => {
+      const user = await getUser(id);
+      return user === undefined
+        ? user
+        : { ...user, operatorPermission: permission as never };
+    });
+    const ledgerBefore = await repo.listLedgerEntries();
+    const before = await disputeOf(claimId);
+
+    const caught = await catchThrown(() =>
+      route.action(actionArgs(claimId, rejectForm(), { Cookie: cookie })),
+    );
+
+    expect(thrownStatus(caught)).toBe(403);
+    expect(await repo.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await disputeOf(claimId)).toEqual(before);
+  });
+
+  it.each(
+    (["worker-1", "requester-1"] as const).flatMap((userId) =>
+      (["page", "data"] as const).map((via) => [userId, via] as const),
+    ),
+  )("Worker / Requester POST 驳回（%s，%s 请求）：403，裁决四列保留", async (userId, via) => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedSubmittedVerdict({ kind: "reject" });
+    const cookie = await loginExisting(userId);
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+    const before = await disputeOf(claimId);
+
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs(claimId, rejectForm(), { Cookie: cookie }, {
+          url:
+            via === "data"
+              ? `http://x/operator/disputes/warranty/${claimId}.data`
+              : undefined,
+        }),
+      ),
+    );
+
+    expect(thrownStatus(caught)).toBe(403);
+    expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await disputeOf(claimId)).toEqual(before);
+  });
+
+  it.each([
+    ["缺失", undefined],
+    ["空串", ""],
+    ["只有空白", "   "],
+    ["不是日期的串", "not-a-date"],
+    ["月份与时刻越界", "2026-13-45T99:00:00Z"],
+    ["NUL 控制字符", "\u0000"],
+  ] as const)(
+    "submittedAt %s：400 字段错误挡在命令层之前，裁决四列保留",
+    async (_label, value) => {
+      const { route } = await loadRoute();
+      const { claimId } = await seedSubmittedVerdict({ kind: "refund", amount: "10.00" });
+      const cookie = await createOperator("finance-2", "+64210000006", "finance");
+      const ledgerBefore = await state.repo!.listLedgerEntries();
+      const before = await disputeOf(claimId);
+
+      const result = await route.action(
+        actionArgs(
+          claimId,
+          rejectForm(value === undefined ? null : value),
+          { Cookie: cookie },
+        ),
+      );
+
+      expect((result as { init?: ResponseInit }).init?.status).toBe(400);
+      expect(result).toMatchObject({ data: { error: "conflict" } });
+      expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+      expect(await disputeOf(claimId)).toEqual(before);
+    },
+  );
+
+  it("submittedAt 重复键 / 是 File：400 字段错误，裁决四列保留", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedSubmittedVerdict({ kind: "reject" });
+    const cookie = await createOperator("finance-2", "+64210000006", "finance");
+    const before = await disputeOf(claimId);
+
+    const duplicated = rejectForm();
+    duplicated.append("submittedAt", NOW.toISOString());
+    const file = rejectForm();
+    file.append("submittedAt", new File(["x"], "x.txt"));
+
+    for (const form of [duplicated, file]) {
+      const result = await route.action(
+        actionArgs(claimId, form, { Cookie: cookie }),
+      );
+      expect((result as { init?: ResponseInit }).init?.status).toBe(400);
+    }
+    expect(await disputeOf(claimId)).toEqual(before);
+  });
+
+  it("submittedAt 与库里提交时刻对不上：409 冲突，裁决四列保留（防 ABA，#3122 拆 1/3）", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedSubmittedVerdict({ kind: "reject" });
+    const cookie = await createOperator("finance-2", "+64210000006", "finance");
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+    const before = await disputeOf(claimId);
+
+    const result = await route.action(
+      actionArgs(
+        claimId,
+        rejectForm("2026-12-08T07:00:00.000Z"),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect((result as { init?: ResponseInit }).init?.status).toBe(409);
+    expect(result).toMatchObject({ data: { error: "conflict" } });
+    expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await disputeOf(claimId)).toEqual(before);
+  });
+
+  it("已结案后 POST 驳回：409 冲突，结案记录不变", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedSubmittedVerdict({ kind: "reject" });
+    await createOperator("finance-2", "+64210000006", "finance");
+    await (await warrantyFacade()).confirmDisputeVerdict("finance-2", claimId);
+    const resolved = await disputeOf(claimId);
+    const cookie = await createOperator("finance-3", "+64210000007", "finance");
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+
+    const result = await route.action(
+      actionArgs(claimId, rejectForm(), { Cookie: cookie }),
+    );
+
+    expect((result as { init?: ResponseInit }).init?.status).toBe(409);
+    expect(result).toMatchObject({ data: { error: "conflict" } });
+    expect(await disputeOf(claimId)).toEqual(resolved);
+    expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+  });
+
+  it("还没提交裁决时 finance POST 驳回：409 冲突，不写库", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+    const cookie = await createOperator("finance-2", "+64210000006", "finance");
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+
+    const result = await route.action(
+      actionArgs(claimId, rejectForm(), { Cookie: cookie }),
+    );
+
+    expect((result as { init?: ResponseInit }).init?.status).toBe(409);
+    expect(result).toMatchObject({ data: { error: "conflict" } });
+    expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+    expect((await disputeOf(claimId))?.submittedAt).toBeUndefined();
+  });
+
+  it("Claim 不可达（WarrantyClaimAccessError）POST 驳回：404，裁决四列保留", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedSubmittedVerdict({ kind: "reject" });
+    const cookie = await createOperator("finance-2", "+64210000006", "finance");
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+    const before = await disputeOf(claimId);
+    vi.spyOn(claimStore(), "get").mockResolvedValue(undefined);
+
+    const caught = await catchThrown(() =>
+      route.action(actionArgs(claimId, rejectForm(), { Cookie: cookie })),
+    );
+
+    expect(thrownStatus(caught)).toBe(404);
+    expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await disputeOf(claimId)).toEqual(before);
+  });
 });
 
 // ---- 裁决表单的渲染（#2107）：静态渲染按元素断言表单的存在与收起。

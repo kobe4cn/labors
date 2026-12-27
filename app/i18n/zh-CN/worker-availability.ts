@@ -11,7 +11,7 @@ const zhCN: Record<keyof typeof enWorkerAvailability, string> = {
   "worker.availability.metaTitle": "我的可工作时间 · Worko",
   "worker.availability.title": "我的可工作时间",
   "worker.availability.description":
-    "设置每周可工作的时间段，按 Pacific/Auckland 本地时间。未设置时不限制。",
+    "设置每周可工作的时间段，按新西兰本地时间。未设置时不限制。",
   "worker.availability.field.start": "开始",
   "worker.availability.field.end": "结束",
   "worker.availability.addSlot": "加一段",
