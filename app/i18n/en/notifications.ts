@@ -64,6 +64,11 @@ const en = {
     "Your Credential has been verified.",
   "notifications.event.credentialReviewedRejected":
     "Your Credential was rejected. Please update it and submit it again.",
+  // #3034 1/2：被驳回的通知插运营填写的驳回理由（{reason} 由服务端
+  // split/join 替换；理由渲染时批量读取，不进事件——#27 的红线）。查
+  // 不到理由时回落上一条不带理由的文案（notifications-page.server.ts）。
+  "notifications.event.credentialReviewedRejectedWithReason":
+    "Your Credential was rejected: {reason}. Please update it and resubmit.",
   "notifications.event.assignmentAbandoned":
     'The assignment for job "{title}" was abandoned and the job is open to grab again.',
   "notifications.event.assignmentAbandonedExpired":
