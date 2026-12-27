@@ -41,6 +41,7 @@ import { PRESET_CATEGORIES, snapshotOf } from "../app/core/category";
 import type { FeeRates } from "../app/core/ports";
 import { formatDateTime, TIME_ZONE } from "../app/i18n/datetime";
 import { nzLocalToUtc } from "../app/i18n/nz-time";
+import { resetFeeRateSchedules } from "../scripts/reuse-db";
 import { marketplace, pool, repo } from "./support/db";
 import { cancelE2eJob } from "./support/flow";
 import { pngSize } from "./support/job-map";
@@ -420,7 +421,7 @@ async function expectPngSize(
 
 /** 只留迁移的 initial 排期（本票没动 Category，一并按预置值恢复）。 */
 async function resetFeeRateState(): Promise<void> {
-  await pool.query("DELETE FROM fee_rate_schedules WHERE id <> 'initial'");
+  await resetFeeRateSchedules(pool);
 }
 
 /** 发布页填表（Category + 内容 + 地址 + 价格，抄自
@@ -658,11 +659,29 @@ test.describe.serial("费率走通：排期到点生效前后各页金额（#299
 
     // ---- 模拟到点：把本票追加的排期的生效时刻直接改到 1 秒前（不真等，
     // 不加定时任务）。生效靠服务器每次请求按 effective_from ≤ now 实时算，
-    // 重新打开费率页即见新值。----
-    const moved = await pool.query(
-      "UPDATE fee_rate_schedules SET effective_from = now() - interval '1 second' WHERE id <> 'initial'",
-    );
-    expect(moved.rowCount).toBe(1);
+    // 重新打开费率页即见新值。排期只追加（#3138），直改需在事务里临时关
+    // 触发器：失败时 ROLLBACK 连同 DISABLE 一起回滚，触发器不会留在关闭
+    // 状态。----
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(
+        "ALTER TABLE fee_rate_schedules DISABLE TRIGGER fee_rate_schedules_append_only_trigger",
+      );
+      const moved = await client.query(
+        "UPDATE fee_rate_schedules SET effective_from = now() - interval '1 second' WHERE id <> 'initial'",
+      );
+      expect(moved.rowCount).toBe(1);
+      await client.query(
+        "ALTER TABLE fee_rate_schedules ENABLE TRIGGER fee_rate_schedules_append_only_trigger",
+      );
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
     await openFeeRates(finance);
     await expectCurrentRates(finance, NOT_CHARGED, NEW_PAYMENT_FEE);
 

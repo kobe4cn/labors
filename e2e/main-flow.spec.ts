@@ -78,6 +78,7 @@ import {
   warrantyClaims,
 } from "./support/db";
 import { cardOf, cell, rowsOf } from "./support/detail-rows";
+import { resetFeeRateSchedules } from "../scripts/reuse-db";
 import { takeShot, zoomUntil } from "./support/job-map";
 import {
   stubRefundRequests,
@@ -18151,9 +18152,9 @@ test.describe.serial("主链路", () => {
         tieSecondRow.getByRole("button", { name: "Revoke" }),
       ).toHaveCount(1);
     } finally {
-      await pool.query("DELETE FROM fee_rate_schedules WHERE id = ANY($1)", [
-        [tieFirst.id, tieSecond.id],
-      ]);
+      // 只追加（#3138）后不能按行 DELETE：整表重置为 initial（e2e 串行，
+      // 各费率场景开头都会自行重置，清掉别的远期行无影响）。
+      await resetFeeRateSchedules(pool);
     }
 
     // 回 Payout 页继续（下面的统计卡断言与 #1026 用例都从这页接着走）。

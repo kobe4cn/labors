@@ -778,6 +778,13 @@
       "when": 1798374755494,
       "tag": "0110_simple_mister_fear",
       "breakpoints": true
+    },
+    {
+      "idx": 111,
+      "version": "7",
+      "when": 1798380168346,
+      "tag": "0111_fee_rate_schedules_append_only",
+      "breakpoints": true
     }
   ]
 }

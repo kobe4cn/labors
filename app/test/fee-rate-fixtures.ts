@@ -12,8 +12,9 @@ import type { Repository } from "../core/ports";
 /**
  * 追加一条「支付手续费 0/0、Service Fee 500/0」的全局排期：之后发布的
  * Job 快照支付手续费 0/0、paymentFee 为 0、不记 PAYMENT_FEE 分录。
- * 只对内存仓库（单元测试）用；PG 测试追加的排期要自己清理（共享库不
- * truncate fee_rate_schedules）。
+ * 只对内存仓库（单元测试）用；PG 测试追加的排期不用按行清理——排期
+ * 只追加（#3138）后 UPDATE / DELETE 被触发器拒绝，清理由 reuse-db 的
+ * resetFeeRateSchedules（TRUNCATE，不触发行级触发器）统一完成。
  */
 export async function useZeroPaymentFee(repo: Repository): Promise<void> {
   await repo.appendFeeRateSchedule({
