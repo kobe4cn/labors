@@ -21,6 +21,7 @@ function renderSortSelect(props: {
   lang: Lang;
   sort: JobSort;
   view: JobView;
+  available?: boolean;
 }): string {
   const Stub = createRoutesStub([
     { path: "/worker/jobs", Component: () => <JobsSortSelect {...props} /> },
@@ -79,6 +80,41 @@ describe("JobsSortSelect", () => {
 
     const list = renderSortSelect({ lang: "en", sort: "distance", view: "list" });
     expect(inputTagsByName(list, "view")).toEqual([]);
+  });
+
+  // #3116（Availability 7/10）：开关开着时经 hidden available 保留——GET
+  // 提交整体替换 URL 参数，不带 hidden 就丢开关状态；顺序在 hidden view
+  // 之后（DOM 字段序 = jobsHref 的参数顺序）。关闭时不渲染 hidden，与
+  // jobsHref 一致（不产生等价 URL）。
+  it("available=true：hidden input 保留 available=1，在 view 之后；关闭时没有（#3116）", () => {
+    const on = renderSortSelect({
+      lang: "en",
+      sort: "start",
+      view: "map",
+      available: true,
+    });
+    const viewInputs = inputTagsByName(on, "view");
+    const availableInputs = inputTagsByName(on, "available");
+    expect(viewInputs).toHaveLength(1);
+    expect(availableInputs).toHaveLength(1);
+    expect(availableInputs[0]).toContain('type="hidden"');
+    expect(availableInputs[0]).toContain('value="1"');
+    // DOM 字段序：hidden view 在 hidden available 之前（拼 URL 时
+    // available 紧跟 view，与 jobsHref 的 sort、view、available 一致）。
+    expect(on.indexOf(viewInputs[0])).toBeLessThan(
+      on.indexOf(availableInputs[0]),
+    );
+
+    // 关闭：表单照常存在，只是没有 available 的 hidden（先断言表单存在，
+    // 再断言 hidden 不存在——不空过）。
+    const off = renderSortSelect({
+      lang: "en",
+      sort: "start",
+      view: "list",
+      available: false,
+    });
+    expect(formTags(off)).toHaveLength(1);
+    expect(inputTagsByName(off, "available")).toEqual([]);
   });
 
   it("noscript 里恰有 1 个提交按钮，文案复用 common.switcher.submit", () => {

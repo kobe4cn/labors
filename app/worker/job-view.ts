@@ -16,22 +16,27 @@ export function parseJobView(raw: unknown): JobView {
 }
 
 /**
- * 抢单页地址：只带非默认的 sort / view / page，参数顺序固定（sort、view、
- * page）。page 只有 > 1 才写进 URL：切换排序或视图不传 page，天然回到
- * 第 1 页（STR-017，#3089）。
+ * 抢单页地址：只带非默认的 sort / view / available / page，参数顺序固定
+ * （sort、view、available、page）。page 只有 > 1 才写进 URL：切换排序、
+ * 视图或开关都不传 page，天然回到第 1 页（STR-017，#3089；#3116）。
+ * available 只有 true 才写（?available=1，#3116）。
  */
 export function jobsHref({
   sort,
   view,
+  available,
   page,
 }: {
   sort: JobSort;
   view: JobView;
+  /** 「只看我有空的」（#3116）：打开写 ?available=1，关/缺省不写。 */
+  available?: boolean;
   page?: number;
 }): string {
   const params = new URLSearchParams();
   if (sort !== "start") params.set("sort", sort);
   if (view !== "list") params.set("view", view);
+  if (available) params.set("available", "1");
   if (page !== undefined && page > 1) params.set("page", String(page));
   const query = params.toString();
   return query === "" ? "/worker/jobs" : `/worker/jobs?${query}`;

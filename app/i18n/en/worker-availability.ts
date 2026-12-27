@@ -47,6 +47,9 @@ export default {
   // Open-jobs availability filter (#3116): kept here so #3116 does not have
   // to touch the dictionaries.
   "worker.jobs.onlyAvailable": "Only jobs I'm free for",
+  // Visible short label of the toolbar chip; the full text above is its
+  // aria-label and title.
+  "worker.jobs.onlyAvailableShort": "I'm free",
   "worker.jobs.onlyAvailableNoSchedule":
     "You haven't set your availability, so only clashes with your current jobs are hidden.",
   "worker.jobs.onlyAvailableEmpty":

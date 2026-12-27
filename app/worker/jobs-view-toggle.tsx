@@ -14,10 +14,14 @@ export function JobsViewToggle({
   lang,
   sort,
   view,
+  available,
 }: {
   lang: Lang;
   sort: JobSort;
   view: JobView;
+  /** 「只看我有空的」（#3116）：切视图时保留开关状态（不带 page，回第
+   *  1 页）。 */
+  available?: boolean;
 }) {
   return (
     <nav aria-label={t(lang, "worker.jobs.view.label")}>
@@ -27,7 +31,7 @@ export function JobsViewToggle({
         {VIEW_OPTIONS.map((option) => (
           <Link
             key={option}
-            to={jobsHref({ sort, view: option })}
+            to={jobsHref({ sort, view: option, available })}
             aria-current={view === option ? "page" : undefined}
             className={`flex min-h-11 items-center px-4 text-sm font-medium ${
               view === option
