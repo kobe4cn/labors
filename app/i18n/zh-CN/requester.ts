@@ -436,6 +436,17 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.refundShortfall.title": "退款差额",
   "requester.jobDetail.refundShortfall.line":
     "已退 {refunded}，差额 {shortfall} 不会自动退回。",
+  // Variation 退款卡（#3049，#3015 拆 2/4）：开始前放弃退回的 Variation
+  // 三项与合计，按每次放弃一组。「Variation」「平台服务费」「支付手续
+  // 费」按 GLOSSARY 译名；每行按网关结果显示已退 / 处理中，差额终态另
+  // 标不自动退。合计行复用上面的 refundTotal。
+  "requester.jobDetail.variationRefund.title": "Variation 退款",
+  "requester.jobDetail.variationRefund.amountLabel": "追加金额",
+  "requester.jobDetail.variationRefund.serviceFeeLabel": "追加的平台服务费",
+  "requester.jobDetail.variationRefund.paymentFeeLabel": "追加支付手续费",
+  "requester.jobDetail.variationRefund.refundedLabel": "已退",
+  "requester.jobDetail.variationRefund.processingLabel": "退款处理中",
+  "requester.jobDetail.variationRefund.notAutoRefundedLabel": "不会自动退回",
   // Grab 后取消的金额卡（#893）：金额全部取自账本，不用「结算」
   // （GLOSSARY 把 Settlement 列为 Avoid）；分行展示，不加合计
   // （ADR 0004 第 4 条）。
@@ -506,6 +517,10 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "暂不支持在线批准追加付款。你可以拒绝，或者先通过聊天和工人沟通。",
   "requester.jobDetail.variation.approvedSection":
     "已批准的 Variation（另行扣款，不含在上方合计中）",
+  // 已因开始前放弃而退款的那笔 Variation 的行标签（#3049）：金额与
+  // 小计口径不变（#3014 只算当前 Assignment），标签只说明这笔已退款。
+  "requester.jobDetail.variation.refundedByAbandonment":
+    "已退款（工人开工前放弃）",
   "requester.jobDetail.variation.rejected": "已拒绝",
   // 批准 / 拒绝撞上状态变化（409）的冲突文案（含满 2 小时视为已拒绝）。
   "requester.jobDetail.variation.conflict":

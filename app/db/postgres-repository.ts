@@ -36,6 +36,8 @@ import type {
   AssignmentPrecondition,
   AutoGrabRule,
   Category,
+  CategoryFeeChange,
+  CategoryFeeChangeInput,
   CompletionEvidence,
   CreateCategoryResult,
   CreateCredentialTypeResult,
@@ -198,6 +200,7 @@ type TierRuleRow = typeof schema.tierRules.$inferSelect;
 type OpenPhaseConfigRow = typeof schema.openPhaseConfig.$inferSelect;
 type AutoGrabConfigRow = typeof schema.autoGrabConfig.$inferSelect;
 type FeeRateScheduleRow = typeof schema.feeRateSchedules.$inferSelect;
+type CategoryFeeChangeRow = typeof schema.categoryFeeChanges.$inferSelect;
 type JobOpenPhaseRow = typeof schema.jobOpenPhases.$inferSelect;
 type RequesterMarkRow = typeof schema.requesterWorkerMarks.$inferSelect;
 type AdditionalBonusRow = typeof schema.additionalBonuses.$inferSelect;
@@ -1071,6 +1074,22 @@ function feeRateScheduleFromRow(row: FeeRateScheduleRow): FeeRateSchedule {
   return schedule;
 }
 
+/** category_fee_changes 行到 CategoryFeeChange 的映射（#3053）。 */
+function categoryFeeChangeFromRow(
+  row: CategoryFeeChangeRow,
+): CategoryFeeChange {
+  // jsonb 直接返回读出的对象：键顺序可能变，比较方用 toEqual。
+  return {
+    seq: row.seq,
+    categoryId: row.categoryId,
+    field: row.field,
+    oldValue: row.oldValue,
+    newValue: row.newValue,
+    operatorId: row.operatorId,
+    at: row.at,
+  };
+}
+
 /** job_open_phases 行到 JobOpenPhase 的映射（#735）。 */
 function jobOpenPhaseFromRow(row: JobOpenPhaseRow): JobOpenPhase {
   const phase: JobOpenPhase = {
@@ -1335,6 +1354,48 @@ export class PostgresRepository implements Repository {
       .onConflictDoUpdate({ target: schema.categories.id, set: values })
       .returning();
     return categoryFromRow(rows[0]);
+  }
+
+  async saveCategoryWithFeeChanges(
+    category: Category,
+    changes: CategoryFeeChangeInput[],
+  ): Promise<Category> {
+    // changes 为空等同 saveCategory：不进事务、不写行。
+    if (changes.length === 0) {
+      return this.saveCategory(category);
+    }
+    // 保存 Category 与插入变更行同一事务（#3053）：一半成功一半失败会
+    // 留下「改了费率却没记变更」或相反的行；只追加触发器在事务里同样
+    // 生效，任何一行被拒整个回滚。
+    return this.db.transaction(async (tx) => {
+      const values = categoryValues(category);
+      const rows = await tx
+        .insert(schema.categories)
+        .values(values)
+        .onConflictDoUpdate({ target: schema.categories.id, set: values })
+        .returning();
+      await tx.insert(schema.categoryFeeChanges).values(
+        changes.map((change) => ({
+          categoryId: change.categoryId,
+          field: change.field,
+          oldValue: change.oldValue,
+          newValue: change.newValue,
+          operatorId: change.operatorId,
+        })),
+      );
+      return categoryFromRow(rows[0]);
+    });
+  }
+
+  async listCategoryFeeChanges(
+    categoryId: string,
+  ): Promise<CategoryFeeChange[]> {
+    const rows = await this.db
+      .select()
+      .from(schema.categoryFeeChanges)
+      .where(eq(schema.categoryFeeChanges.categoryId, categoryId))
+      .orderBy(asc(schema.categoryFeeChanges.seq));
+    return rows.map(categoryFeeChangeFromRow);
   }
 
   async createCategory(category: Category): Promise<CreateCategoryResult> {

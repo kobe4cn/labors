@@ -462,7 +462,13 @@ test.describe.serial("全局费率排期与 Category 跟随全局（#2938）", (
     const exteriorRow = categoryRow(finance, CATEGORY_NAME_EN);
     await expect(exteriorRow).toHaveCount(1);
     await expect(exteriorRow).toContainText("6% + NZ$0.00");
-    await expect(exteriorRow).not.toContainText("Follows global");
+    // #3046 起这行的 Payment fee 格也显示「Follows global (currently …)」
+    //（支付手续费仍跟随全局），否定断言收窄到 Service Fee 那一格。
+    const serviceFeeCell = exteriorRow
+      .locator("td")
+      .filter({ hasText: "6% + NZ$0.00" });
+    await expect(serviceFeeCell).toHaveCount(1);
+    await expect(serviceFeeCell).not.toContainText("Follows global");
     await openCategoryEdit(finance);
     await expect(
       finance.getByRole("radio", { name: "Set separately" }),
