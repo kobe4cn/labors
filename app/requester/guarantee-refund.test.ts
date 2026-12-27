@@ -1,7 +1,7 @@
 // guaranteeRefundsOf（#3038）：详情页把本 Job 的 Guarantee 赔付分录对回
-// Claim，给出金额与退款状态（refunded / processing / 存量无状态）。
-// 匹配、状态口径见 ./guarantee-refund.ts 的头注释。写法同
-// refund-status.test.ts。
+// Claim，给出金额与退款状态（refunded / offlineTransferred（#3059，线下
+// 转账登记）/ processing / 存量无状态）。匹配、状态口径见
+// ./guarantee-refund.ts 的头注释。写法同 refund-status.test.ts。
 import { describe, expect, it } from "vitest";
 
 import type { LedgerEntry } from "../core/ledger";
@@ -71,6 +71,7 @@ describe("guaranteeRefundsOf（#3038）", () => {
         refunds: [refund("e1", { gatewayStatus: "succeeded" })],
         shortfalls: [],
       },
+      [],
     );
     expect(view.get("claim-1")).toEqual({ amountCents: 10000, status: "refunded" });
   });
@@ -80,6 +81,7 @@ describe("guaranteeRefundsOf（#3038）", () => {
       [claim("claim-1")],
       [entry({ id: "e1", memo: `${PREFIX}claim-other` })],
       { refunds: [], shortfalls: [] },
+      [],
     );
     expect(view.has("claim-1")).toBe(false);
   });
@@ -100,6 +102,7 @@ describe("guaranteeRefundsOf（#3038）", () => {
         ],
         shortfalls: [],
       },
+      [],
     );
     expect(view.get("c1")).toEqual({ amountCents: 100, status: "refunded" });
     expect(view.get("c10")).toEqual({ amountCents: 1000, status: "refunded" });
@@ -116,6 +119,23 @@ describe("guaranteeRefundsOf（#3038）", () => {
         }),
       ],
       { refunds: [], shortfalls: [] },
+      [],
+    );
+    expect(view.get("claim-1")).toEqual({ amountCents: 7000, status: null });
+  });
+
+  it("存量分录有登记：status 仍是 null（登记只对可派发分录生效，#3059）", () => {
+    const view = guaranteeRefundsOf(
+      [claim("claim-1")],
+      [
+        entry({
+          id: "e1",
+          amount: 7000,
+          memo: `${PREFIX}claim-1 by operator operator-1`,
+        }),
+      ],
+      { refunds: [], shortfalls: [] },
+      [{ ledgerEntryId: "e1" }],
     );
     expect(view.get("claim-1")).toEqual({ amountCents: 7000, status: null });
   });
@@ -132,6 +152,7 @@ describe("guaranteeRefundsOf（#3038）", () => {
         }),
       ],
       { refunds: [], shortfalls: [] },
+      [],
     );
     expect(view.has("claim-1")).toBe(false);
   });
@@ -141,6 +162,7 @@ describe("guaranteeRefundsOf（#3038）", () => {
       [claim("claim-1")],
       [entry({ id: "e1", jobId: "job-2", memo: `${PREFIX}claim-1` })],
       { refunds: [], shortfalls: [] },
+      [],
     );
     expect(view.has("claim-1")).toBe(false);
   });
@@ -150,6 +172,7 @@ describe("guaranteeRefundsOf（#3038）", () => {
       [claim("claim-1")],
       [{ ...entry({ id: "e1", memo: `${PREFIX}claim-1` }), jobId: undefined }],
       { refunds: [], shortfalls: [] },
+      [],
     );
     expect(view.has("claim-1")).toBe(false);
   });
@@ -162,6 +185,7 @@ describe("guaranteeRefundsOf（#3038）", () => {
         refunds: [refund("e1", { gatewayStatus: "pending" })],
         shortfalls: [],
       },
+      [],
     );
     expect(view.get("claim-1")?.status).toBe("processing");
   });
@@ -174,6 +198,7 @@ describe("guaranteeRefundsOf（#3038）", () => {
         refunds: [refund("e1", { gatewayStatus: "failed" })],
         shortfalls: [],
       },
+      [],
     );
     expect(view.get("claim-1")?.status).toBe("processing");
   });
@@ -186,8 +211,27 @@ describe("guaranteeRefundsOf（#3038）", () => {
         refunds: [refund("e1", { gatewayStatus: "canceled" })],
         shortfalls: [],
       },
+      [],
     );
     expect(view.get("claim-1")?.status).toBe("processing");
+  });
+
+  it("网关退款 failed 且已登记线下转账：offlineTransferred（#3059，登记优先于失败记录推出的处理中）", () => {
+    const view = guaranteeRefundsOf(
+      [claim("claim-1")],
+      [entry({ id: "e1", memo: `${PREFIX}claim-1` })],
+      {
+        // 登记后 listGatewayRefundOutcomes 仍会返回原 failed 记录：
+        // offlineTransferred 要盖过它。
+        refunds: [refund("e1", { gatewayStatus: "failed" })],
+        shortfalls: [],
+      },
+      [{ ledgerEntryId: "e1" }],
+    );
+    expect(view.get("claim-1")).toEqual({
+      amountCents: 10000,
+      status: "offlineTransferred",
+    });
   });
 
   it("同一张 Claim 有两条赔付分录：金额求和，有一条没退成就按处理中", () => {
@@ -204,8 +248,48 @@ describe("guaranteeRefundsOf（#3038）", () => {
         ],
         shortfalls: [],
       },
+      [],
     );
     expect(view.get("claim-1")).toEqual({ amountCents: 12500, status: "processing" });
+  });
+
+  it("同一张 Claim 两条分录，一条已登记、一条仍处理中：processing 优先（#3059）", () => {
+    const view = guaranteeRefundsOf(
+      [claim("claim-1")],
+      [
+        entry({ id: "e1", memo: `${PREFIX}claim-1`, amount: 10000 }),
+        entry({ id: "e2", memo: `${PREFIX}claim-1`, amount: 2500 }),
+      ],
+      {
+        refunds: [
+          refund("e1", { gatewayStatus: "succeeded" }),
+          refund("e2", { amount: 2500, gatewayStatus: "failed" }),
+        ],
+        shortfalls: [],
+      },
+      // 只有第一条登记了线下转账：第二条还在处理，整张 Claim 按处理中。
+      [{ ledgerEntryId: "e1" }],
+    );
+    expect(view.get("claim-1")).toEqual({ amountCents: 12500, status: "processing" });
+  });
+
+  it("同一张 Claim 两条分录，一条已登记、一条已原路退回：offlineTransferred 优先于 refunded（#3059）", () => {
+    const view = guaranteeRefundsOf(
+      [claim("claim-1")],
+      [
+        entry({ id: "e1", memo: `${PREFIX}claim-1`, amount: 10000 }),
+        entry({ id: "e2", memo: `${PREFIX}claim-1`, amount: 2500 }),
+      ],
+      {
+        refunds: [
+          refund("e1", { gatewayStatus: "failed" }),
+          refund("e2", { amount: 2500, gatewayStatus: "succeeded" }),
+        ],
+        shortfalls: [],
+      },
+      [{ ledgerEntryId: "e1" }],
+    );
+    expect(view.get("claim-1")).toEqual({ amountCents: 12500, status: "offlineTransferred" });
   });
 
   it("还没有网关记录（派发器还没跑）：processing", () => {
@@ -213,6 +297,7 @@ describe("guaranteeRefundsOf（#3038）", () => {
       [claim("claim-1")],
       [entry({ id: "e1", memo: `${PREFIX}claim-1` })],
       { refunds: [], shortfalls: [] },
+      [],
     );
     expect(view.get("claim-1")?.status).toBe("processing");
   });
@@ -225,6 +310,7 @@ describe("guaranteeRefundsOf（#3038）", () => {
         refunds: [],
         shortfalls: [shortfall("e1")],
       },
+      [],
     );
     expect(view.get("claim-1")?.status).toBe("processing");
   });
@@ -242,6 +328,7 @@ describe("guaranteeRefundsOf（#3038）", () => {
         ],
         shortfalls: [],
       },
+      [],
     );
     expect(view.get("claim-1")?.status).toBe("refunded");
   });
@@ -252,6 +339,7 @@ describe("guaranteeRefundsOf（#3038）", () => {
       [c],
       [entry({ id: "e1", memo: `${PREFIX}claim-1` })],
       { refunds: [], shortfalls: [] },
+      [],
     );
     expect(view.get("claim-1")).toEqual({ amountCents: 10000, status: "processing" });
   });
@@ -261,6 +349,7 @@ describe("guaranteeRefundsOf（#3038）", () => {
       [],
       [entry({ id: "e1", memo: `${PREFIX}claim-1` })],
       { refunds: [], shortfalls: [] },
+      [],
     );
     expect(view.size).toBe(0);
   });
