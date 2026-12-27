@@ -19,6 +19,7 @@ import {
   redirect,
   useActionData,
   useLoaderData,
+  useLocation,
   useNavigation,
 } from "react-router";
 import type { Route } from "./+types/worker.me.auto-grab";
@@ -303,6 +304,13 @@ export default function WorkerAutoGrabPage() {
   } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
+  // 表单里的星期、时段、数值都是非受控输入（defaultValue），保存成功
+  // redirect 回本页（?saved=1）是同页客户端导航、不整页刷新，输入框会
+  // 留着刚才手填的值——跟随模式下被忽略的自定义时段尤其明显：库里是
+  // 原值，切回「自定义」却看到手填值（#3114 浏览器验收）。按导航的
+  // location.key 给 Form 换 key：每次导航后重新挂载、回到 loader 的值；
+  // 400 不导航、key 不变，刚填的值照旧保留。
+  const location = useLocation();
   // 400 时用 action 回填的 values 渲染（刚填的值），其余时候用 loader 的。
   const filled = actionData?.values ?? loaderValues;
   const errors: Partial<Record<AutoGrabRuleField, AutoGrabRuleError>> =
@@ -389,7 +397,7 @@ export default function WorkerAutoGrabPage() {
           </p>
         </section>
       )}
-      <Form method="post" className="flex flex-col gap-6">
+      <Form key={location.key} method="post" className="flex flex-col gap-6">
         {/* 启停开关（#1908）：没资格且库里未启用时才禁用（此时开关根本
             提交不了启用）；已暂停时不禁用，Worker 还能停用或保持开保存。 */}
         <Card>

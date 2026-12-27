@@ -21010,6 +21010,13 @@ test.describe.serial("主链路", () => {
         startTime: "10:00",
         endTime: "14:00",
       });
+      // 同页跳到 ?saved=1 不整页刷新：自定义输入要随库里的值重置，不能
+      // 还留着刚才手填的 20:00 / 07:00（#3114 浏览器验收观察）。
+      await custom.check();
+      await expect(saturday).toBeChecked();
+      await expect(startTime).toHaveValue("10:00");
+      await expect(endTime).toHaveValue("14:00");
+      await follow.check();
 
       // 4. 刷新后仍是「Follow」；点「Custom」星期与起止时间出现并还原原值。
       await page.goto("/worker/me/auto-grab");
