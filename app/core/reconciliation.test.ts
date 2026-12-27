@@ -6,6 +6,8 @@
 // 覆盖：空输入四组都是 0；正常数据（建批、登记已转账、登记失败带扣回
 // 反记、老批次、Guarantee 赔付、另派返修、核销、平台外收款都走一遍）
 // 四组差异都是 0；每组各一例不一致数据——只有本组有差异，其他组仍为 0；
+// Guarantee 组另附已赔付给发单方合计 paidToRequesters（Σ GUARANTEE →
+// `REQUESTER:*`，#3039）：有赔付、无赔付两种情况都断言；
 // 按 Worker 比较取账本和批次行两边 workerId 的并集，按 workerId 的码点
 // 顺序排、和 locale 无关（#1497）；Recovery 组逐个 Worker 标出
 // `RECOVERY:<w>` 余额为正的（overRecovered，#1497）——一个人的多扣抵掉
@@ -63,6 +65,9 @@ function payout(id: string, lines: PayoutLine[]): Payout {
 /** 对得上的一组：账本值、对照值、差异都是 0。 */
 const ZERO: ReconRow = { ledger: 0, expected: 0, diff: 0 };
 
+/** 对得上的 Guarantee 组（#3039）：余额对 0，没有已赔付给发单方的分录。 */
+const GUARANTEE_ZERO = { ...ZERO, paidToRequesters: 0 };
+
 /** 对得上的 Recovery 组（多出四个分项；没有余额为正的 `RECOVERY:<w>`）。 */
 const RECOVERY_ZERO = {
   ...ZERO,
@@ -83,7 +88,7 @@ const MISSING_ZERO: Reconciliation["missingBankAccount"] = {
 const ALL_CLEAR: Reconciliation = {
   payoutPending: { total: ZERO, byWorker: [] },
   paidOut: ZERO,
-  guarantee: ZERO,
+  guarantee: GUARANTEE_ZERO,
   recovery: RECOVERY_ZERO,
   missingBankAccount: MISSING_ZERO,
 };
@@ -121,7 +126,7 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
       ],
     });
     expect(result.paidOut).toEqual(ZERO);
-    expect(result.guarantee).toEqual(ZERO);
+    expect(result.guarantee).toEqual(GUARANTEE_ZERO);
     expect(result.recovery).toEqual(RECOVERY_ZERO);
   });
 
@@ -180,7 +185,7 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
 
     expect(result.payoutPending).toEqual({ total: ZERO, byWorker: [] });
     expect(result.paidOut).toEqual({ ledger: 10_000, expected: 10_000, diff: 0 });
-    expect(result.guarantee).toEqual(ZERO);
+    expect(result.guarantee).toEqual(GUARANTEE_ZERO);
     expect(result.recovery).toEqual(RECOVERY_ZERO);
   });
 
@@ -195,7 +200,7 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
       byWorker: [{ workerId: "w1", ledger: 0, expected: 10_000, diff: -10_000 }],
     });
     expect(result.paidOut).toEqual(ZERO);
-    expect(result.guarantee).toEqual(ZERO);
+    expect(result.guarantee).toEqual(GUARANTEE_ZERO);
     expect(result.recovery).toEqual(RECOVERY_ZERO);
   });
 
@@ -221,7 +226,8 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
 
     expect(result.paidOut).toEqual({ ledger: 16_000, expected: 16_000, diff: 0 });
     expect(result.payoutPending).toEqual({ total: ZERO, byWorker: [] });
-    expect(result.guarantee).toEqual(ZERO);
+    // 老批次数据里那笔 GUARANTEE → REQUESTER:r1 的 4_000 计进已赔付给发单方
+    expect(result.guarantee).toEqual({ ledger: 0, expected: 0, diff: 0, paidToRequesters: 4_000 });
     expect(result.recovery).toEqual({
       ledger: 4_000,
       expected: 4_000,
@@ -253,7 +259,7 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
 
     expect(result.paidOut).toEqual({ ledger: 17_000, expected: 17_000, diff: 0 });
     expect(result.payoutPending).toEqual({ total: ZERO, byWorker: [] });
-    expect(result.guarantee).toEqual(ZERO);
+    expect(result.guarantee).toEqual(GUARANTEE_ZERO);
     expect(result.recovery).toEqual(RECOVERY_ZERO);
   });
 
@@ -264,7 +270,7 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
 
     expect(result.paidOut).toEqual({ ledger: 0, expected: 10_000, diff: -10_000 });
     expect(result.payoutPending).toEqual({ total: ZERO, byWorker: [] });
-    expect(result.guarantee).toEqual(ZERO);
+    expect(result.guarantee).toEqual(GUARANTEE_ZERO);
     expect(result.recovery).toEqual(RECOVERY_ZERO);
   });
 
@@ -278,7 +284,7 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
 
     expect(result.paidOut).toEqual({ ledger: 7_000, expected: 6_000, diff: 1_000 });
     expect(result.payoutPending).toEqual({ total: ZERO, byWorker: [] });
-    expect(result.guarantee).toEqual(ZERO);
+    expect(result.guarantee).toEqual(GUARANTEE_ZERO);
     expect(result.recovery).toEqual(RECOVERY_ZERO);
   });
 
@@ -302,7 +308,8 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
     expect(result).toEqual({
       payoutPending: { total: ZERO, byWorker: [] },
       paidOut: ZERO,
-      guarantee: ZERO,
+      // 赔付给 r1 的 3_000 还没扣回：守恒式照旧对得上，合计里读得到这笔垫付
+      guarantee: { ledger: 0, expected: 0, diff: 0, paidToRequesters: 3_000 },
       recovery: {
         ledger: 3_000,
         expected: 3_000,
@@ -381,7 +388,8 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
       },
       // paid 行 20_000 + 30_000 + 9_000，加老批次 7_000
       paidOut: { ledger: 66_000, expected: 66_000, diff: 0 },
-      guarantee: ZERO,
+      // 赔付给 r1、r2 的合计 42_000；另派返修走 GUARANTEE → PAYABLE:w5，不计
+      guarantee: { ledger: 0, expected: 0, diff: 0, paidToRequesters: 42_000 },
       // Guarantee 产生的 Recovery：w1 30_000 + w2 9_000 + w4 12_000
       recovery: {
         ledger: 51_000,
@@ -404,7 +412,13 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
 
     const result = reconcile(entries, [], []);
 
-    expect(result.guarantee).toEqual({ ledger: -8_000, expected: 0, diff: -8_000 });
+    expect(result.guarantee).toEqual({
+      ledger: -8_000,
+      expected: 0,
+      diff: -8_000,
+      // 赔付出账了就算：有差异也不影响这一合计
+      paidToRequesters: 8_000,
+    });
     expect(result.payoutPending).toEqual({ total: ZERO, byWorker: [] });
     expect(result.paidOut).toEqual(ZERO);
     expect(result.recovery).toEqual(RECOVERY_ZERO);
@@ -415,7 +429,7 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
 
     const result = reconcile(entries, [], []);
 
-    expect(result.guarantee).toEqual({ ledger: 8_000, expected: 0, diff: 8_000 });
+    expect(result.guarantee).toEqual({ ledger: 8_000, expected: 0, diff: 8_000, paidToRequesters: 0 });
     expect(result.payoutPending).toEqual({ total: ZERO, byWorker: [] });
     expect(result.paidOut).toEqual(ZERO);
     // Recovery 组自己对得上：产生的 8_000 都还没扣回
@@ -453,7 +467,7 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
     });
     expect(result.payoutPending).toEqual({ total: ZERO, byWorker: [] });
     expect(result.paidOut).toEqual(ZERO);
-    expect(result.guarantee).toEqual(ZERO);
+    expect(result.guarantee).toEqual({ ledger: 0, expected: 0, diff: 0, paidToRequesters: 8_000 });
   });
 
   it("不一致（Recovery）：核销的钱没有记进 Recovery 账户——本组有差异，其他组仍为 0", () => {
@@ -474,7 +488,7 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
     });
     expect(result.payoutPending).toEqual({ total: ZERO, byWorker: [] });
     expect(result.paidOut).toEqual(ZERO);
-    expect(result.guarantee).toEqual(ZERO);
+    expect(result.guarantee).toEqual(GUARANTEE_ZERO);
   });
 
   it("Recovery：一个 Worker 的 RECOVERY 余额为正、另一个为负、两者相抵——守恒式照样对得上（diff 是 0），overRecovered 恰好列出余额为正的 Worker 和金额", () => {
@@ -501,7 +515,7 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
     });
     expect(result.payoutPending).toEqual({ total: ZERO, byWorker: [] });
     expect(result.paidOut).toEqual(ZERO);
-    expect(result.guarantee).toEqual(ZERO);
+    expect(result.guarantee).toEqual({ ledger: 0, expected: 0, diff: 0, paidToRequesters: 5_000 });
   });
 
   it("Recovery：overRecovered 按同一种码点顺序排（和 locale 无关）；余额为负（还欠着）和余额为 0 的 Worker 不列", () => {
@@ -538,7 +552,7 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
     });
     expect(result.payoutPending).toEqual({ total: ZERO, byWorker: [] });
     expect(result.paidOut).toEqual(ZERO);
-    expect(result.guarantee).toEqual(ZERO);
+    expect(result.guarantee).toEqual({ ledger: 0, expected: 0, diff: 0, paidToRequesters: 8_000 });
   });
 });
 

@@ -12,6 +12,9 @@ const zhCN: Record<keyof typeof enOperatorReconciliation, string> = {
   "operator.reconciliation.group.payoutPending": "待转账的打款",
   "operator.reconciliation.group.paidOut": "已打款",
   "operator.reconciliation.group.guarantee": "Guarantee",
+  // Guarantee 组的「已赔付给发单方」合计（#3039）：「发单方」与
+  // common.role.requester 一致。
+  "operator.reconciliation.guarantee.paidToRequesters": "已赔付给发单方",
   "operator.reconciliation.group.recovery": "Recovery",
   "operator.reconciliation.column.worker": "工人",
   "operator.reconciliation.column.ledger": "账本",
