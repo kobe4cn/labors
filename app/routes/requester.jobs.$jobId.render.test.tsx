@@ -442,7 +442,9 @@ type DetailActionData =
   | { fieldErrors: { score: string } }
   | { fieldErrors: { reason?: string; photo?: string } }
   // #2294 放弃补付的 409：机器码 → 待补付区块里的一行提示。
+  // pendingFirst（PCH-007）另带那笔待补付的目标价，文案里按语言格式化。
   | { topUpError: "abandonFailed" | "abandonFirst" }
+  | { topUpError: "pendingFirst"; pendingNewPrice: number }
   // #1542 发起 Warranty Claim：409 带冲突原因，400 只有说明字段的错误码。
   | {
       conflict: true;
@@ -3791,6 +3793,30 @@ describe("/requester/jobs/:jobId 渲染：待补付（#2124，en）", () => {
     expect(linkHrefsByName(html, "Pay the top-up")).toEqual([]);
   });
 
+  it("加价撞上目标价不同的待补付（409 topUpError=pendingFirst）：role=alert 提示先付款或放弃，金额按 en 格式化（PCH-007）", () => {
+    // 那笔待补付目标价 15000（改价 150 没付款，又改到别的价）。
+    const html = renderDetail(
+      {
+        ...PENDING,
+        pendingTopUp: { id: "top-up-1", newPrice: 15000, stale: false, canPay: true, totalCents: 1050 },
+      },
+      "en",
+      { topUpError: "pendingFirst", pendingNewPrice: 15000 },
+    );
+
+    // 提示带那笔待补付的目标价，不是这次输入的价（完整文案比对）。
+    expect(alertTexts(html)).toEqual([
+      "You already have a pending top-up to change the price to NZ$150.00. Pay or abandon it before changing the price again",
+    ]);
+    // 待补付区块仍是那笔 150 的：去付款、放弃补付入口都在。
+    expectAbandonEntries(html);
+    expect(
+      linkHrefsByName(html, "Pay the top-up").map(
+        (href) => new URL(href, "http://x").searchParams.get("topUp"),
+      ),
+    ).toEqual(["top-up-1"]);
+  });
+
   it("没有付款权限的 Member（canPay false）：待补付与金额仍在，按钮换成一行提示（#2353）", () => {
     const html = renderDetail({
       ...PENDING,
@@ -4016,6 +4042,27 @@ describe("/requester/jobs/:jobId 渲染：待补付（#2124，zh-CN）", () => {
     expect(
       textsOf(html, "button").filter((b) => b === "放弃补付"),
     ).toHaveLength(2);
+  });
+
+  it("加价撞上目标价不同的待补付：role=alert「已有一笔改价到 NZ$150.00 的待补付…」（PCH-007）", () => {
+    // 那笔待补付目标价 15000（改价 150 没付款，又改到别的价）。
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        pendingTopUp: { id: "top-up-1", newPrice: 15000, stale: false, canPay: true, totalCents: 1050 },
+      },
+      "zh-CN",
+      { topUpError: "pendingFirst", pendingNewPrice: 15000 },
+    );
+
+    // 提示带那笔待补付的目标价（formatNzd 的结果），完整文案比对。
+    expect(alertTexts(html)).toEqual([
+      "已有一笔改价到 NZ$150.00 的待补付，请先付款或放弃这笔补付后再改价",
+    ]);
+    // 待补付区块仍是那笔 150 的：去付款链接指向它。
+    expect(linkHrefsByName(html, "去付款")).toEqual([
+      "/requester/jobs/job-1/pay?topUp=top-up-1",
+    ]);
   });
 
   it("Top-up applied：不渲染待补付区块（否定断言前先确认价格元素唯一）", () => {

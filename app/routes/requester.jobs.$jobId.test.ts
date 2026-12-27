@@ -9074,12 +9074,12 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
     expect(topUpIntentCount()).toBe(1);
   });
 
-  it("已有另一笔待补付（TopUpAlreadyPendingError）：302 到那一笔的付款页，不是 500，不另建 PI", async () => {
+  it("已有另一笔待补付且新价不同（TopUpAlreadyPendingError）：409 topUpError=pendingFirst 带那笔的新价，不跳付款页、不另建 PI、账本不变", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const job = await publishMyJob(marketplace);
     workerRouteState.instantPayment = false;
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
-    // 第一笔：记 pending 的 Top-up、建它的 PI。
+    // 第一笔：改到 130 记 pending 的 Top-up、建它的 PI。
     const first = (await requesterJobDetail.action(
       formActionArgs(
         job.id,
@@ -9092,10 +9092,12 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
     expect(first.status).toBe(302);
     const intentsAfterFirst = topUpIntentCount();
     expect(intentsAfterFirst).toBe(1);
+    const ledgerBefore = await jobLedger(job.id);
 
-    // 第二笔换了价格：Core 拒绝沿用（ADR 0018 一次只有一笔），路由跳
-    // 第一笔的付款页。
-    const second = (await requesterJobDetail.action(
+    // 再改到 140：Core 拒绝沿用（ADR 0018 一次只有一笔），且目标价与
+    // 那笔待补付不同——留在详情页 409 提示先付款或放弃，不静默跳到
+    // 130 那笔的付款页（PCH-007）。
+    const second = await requesterJobDetail.action(
       formActionArgs(
         job.id,
         { intent: "changePrice", price: "140.00" },
@@ -9103,16 +9105,69 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
           Cookie: cookie,
         },
       ),
+    );
+
+    expect(second).not.toBeInstanceOf(Response);
+    const conflict = second as {
+      data: { topUpError: string; pendingNewPrice: number };
+      init: ResponseInit;
+    };
+    expect(conflict.init.status).toBe(409);
+    expect(conflict.data.topUpError).toBe("pendingFirst");
+    // 提示带的是那笔待补付的目标价（13000），不是这次输入的 140。
+    expect(conflict.data.pendingNewPrice).toBe(13000);
+    // 没有为第二次加价另建 PI；价格不动、仍只有第一笔 pending 的
+    // Top-up、账本不变（不建第二笔补付）。
+    expect(topUpIntentCount()).toBe(intentsAfterFirst);
+    expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
+    const topUps = (
+      await workerRouteState.repo!.getTopUpsByJobIds([job.id])
+    ).get(job.id)!;
+    expect(topUps).toHaveLength(1);
+    expect(topUps.map((topUp) => topUp.status)).toEqual(["pending"]);
+    expect(await jobLedger(job.id)).toEqual(ledgerBefore);
+  });
+
+  it("同一价格再提交（撞上目标价相同的待补付）：仍 302 到同一笔的付款页，不另建 Top-up", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    workerRouteState.instantPayment = false;
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const ledgerBefore = await jobLedger(job.id);
+    const first = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "changePrice", price: "130.00" },
+        {
+          Cookie: cookie,
+        },
+      ),
+    )) as Response;
+    expect(first.status).toBe(302);
+    const firstLocation = new URL(first.headers.get("Location")!, "http://x");
+    expect(firstLocation.pathname).toBe(`/requester/jobs/${job.id}/pay`);
+    const intentsAfterFirst = topUpIntentCount();
+    expect(intentsAfterFirst).toBe(1);
+
+    // 重复提交同一价格：Core 沿用那笔待补付（差额、手续费都对得上，
+    // 不抛 TopUpAlreadyPendingError），照旧跳同一笔的付款页继续付款。
+    const repeat = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "changePrice", price: "130.00" },
+        {
+          Cookie: cookie,
+        },
+      ),
     )) as Response;
 
-    expect(second.status).toBe(302);
-    const firstLocation = new URL(first.headers.get("Location")!, "http://x");
-    const secondLocation = new URL(second.headers.get("Location")!, "http://x");
-    expect(secondLocation.pathname).toBe(`/requester/jobs/${job.id}/pay`);
-    expect(secondLocation.searchParams.get("topUp")).toBe(
+    expect(repeat.status).toBe(302);
+    const repeatLocation = new URL(repeat.headers.get("Location")!, "http://x");
+    expect(repeatLocation.pathname).toBe(`/requester/jobs/${job.id}/pay`);
+    expect(repeatLocation.searchParams.get("topUp")).toBe(
       firstLocation.searchParams.get("topUp"),
     );
-    // 没有为第二次加价另建 PI；价格不动、第一笔的 Top-up 仍是 pending。
+    // 不另建 Top-up 或 PI；价格不动、那笔仍 pending、账本不变。
     expect(topUpIntentCount()).toBe(intentsAfterFirst);
     expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
     expect(
@@ -9120,6 +9175,7 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
         .get(job.id)!
         .map((topUp) => topUp.status),
     ).toEqual(["pending"]);
+    expect(await jobLedger(job.id)).toEqual(ledgerBefore);
   });
 
   it("收款开关关着时加价：400 priceIncreaseUnavailable，不扣款、不记账、价格不动", async () => {
