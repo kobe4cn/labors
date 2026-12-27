@@ -26,6 +26,24 @@ export default {
     "A day can have at most 6 time ranges.",
   "worker.availability.error.format":
     "Enter times as 24-hour HH:MM, and fill both start and end.",
+  // Temporary unavailable dates (#3112): one Pacific/Auckland local day per
+  // entry; error key values must stay identical to UNAVAILABLE_DATE_ERROR
+  // (app/worker/unavailable-dates.ts).
+  "worker.availability.unavailable.title": "Days I'm unavailable",
+  "worker.availability.unavailable.description":
+    "Add a single day you are not available at all, for example this Saturday. Dates in the past are dropped the next time you save.",
+  "worker.availability.unavailable.date": "Date",
+  "worker.availability.unavailable.add": "Add",
+  "worker.availability.unavailable.empty":
+    "No unavailable days yet — your usual weekly hours apply to every date.",
+  "worker.availability.unavailable.error.format":
+    "Enter a real date (YYYY-MM-DD).",
+  "worker.availability.unavailable.error.past":
+    "That date has already passed — pick today or later.",
+  "worker.availability.unavailable.error.tooFar":
+    "Pick a date within 365 days from today.",
+  "worker.availability.unavailable.error.tooMany":
+    "You can list at most 60 unavailable days.",
   // Open-jobs availability filter (#3116): kept here so #3116 does not have
   // to touch the dictionaries.
   "worker.jobs.onlyAvailable": "Only jobs I'm free for",
