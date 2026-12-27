@@ -29,6 +29,17 @@ export type CategoryField =
   | "evidenceType"
   | "noShowGraceMinutes";
 
+/**
+ * 支付手续费区块的表单字段（#3045）：不并进 CategoryField——那套
+ * Record 同时是 EMPTY_VALUES 的键集（键集 = 必填判定，#364 起新建页
+ * 复用），不提交这些键的新建页（#2937，一律跟随全局）会被打成 400。
+ * 三个键在 finance 分支单独读，错误与回填走这组独立的键。
+ */
+export type CategoryPaymentFeeField =
+  | "paymentFeeMode"
+  | "paymentFeePercent"
+  | "paymentFeeFixed";
+
 export type CategoryErrorCode =
   | "invalid"
   | "outOfRange"
@@ -46,28 +57,86 @@ export type CategoryFormResult =
        * existingFollowsGlobal 回填，缺省（新建页）不带。
        */
       feeFollowsGlobal?: true;
+      /**
+       * 支付手续费覆盖模式（#3045）：custom / off 才带键，没有键 =
+       * 跟随全局——与 Category.paymentFeeMode 同语义（注意与
+       * feeFollowsGlobal 的「没有键 = 单独设置」正好方向相反）。
+       * ignore（非财务）按调用方传入的 existingPaymentFeeMode 原样带回，
+       * 防止整对象覆盖把已有设置重置成跟随全局。
+       */
+      paymentFeeMode?: "custom" | "off";
+      /**
+       * 自定义支付手续费费率（#3045）：只在 paymentFeeMode 为 custom 时
+       * 带——custom 读表单输入框，键缺失（旧表单）时按 existingPaymentFeeRate
+       * 原样带回。
+       */
+      paymentFeeRate?: ServiceFeeRate;
     }
   | {
       ok: false;
-      errors: Partial<Record<CategoryField, CategoryErrorCode>>;
+      errors: Partial<
+        Record<CategoryField | CategoryPaymentFeeField, CategoryErrorCode>
+      >;
       /** 用户原样输入，失败时回填表单（非字符串值记成空串）。 */
-      values: Record<CategoryField, string>;
+      values: Record<CategoryField, string> &
+        Partial<Record<CategoryPaymentFeeField, string>>;
     };
 
 /**
  * 费率区块的处理方式（#2935，ADR 0033 第 7 条：Category 单独费率只有
- * 财务能改）。缺省（新建页）：表单必须带费率字段，没有 feeMode。
+ * 财务能改；#3045 起支付手续费同规则，且非财务提交任何费率键在路由层
+ * 一律 403）。缺省（页面测试 / 旧调用）：表单必须带费率字段，没有
+ * feeMode。
  * - "finance"：解析 feeMode 单选——global 时不读、不校验费率输入框，
  *   费率保留 existingFee、结果带 feeFollowsGlobal: true；custom 时按新
  *   费率校验。feeMode 只认这两个值，其余（缺失、大小写不同、File、数组）
- *   记 invalid 落 400。
+ *   记 invalid 落 400。支付手续费（#3045）照同一规则解析 paymentFeeMode
+ *   （global / custom / off），例外是单选键整个缺失不算 invalid——编辑页
+ *   旧表单按 existing 模式写回（requiredCredential 先例），不提交这个键
+ *   的新建页（#2937，一律跟随全局）靠它落回跟随全局。
  * - "ignore"：非财务提交——feeMode 与费率输入框全部不读（服务端忽略，
  *   不只靠前端隐藏），费率与跟随标记按 existingFee / existingFollowsGlobal
- *   原样写回，其余字段照常保存。
+ *   原样写回，支付手续费按 existingPaymentFeeMode / existingPaymentFeeRate
+ *   原样写回，其余字段照常保存。路由把带费率键的非财务提交 403 掉之后，
+ *   走到这里的编辑表单已没有费率键（新建页 #2937 仍走本分支）。
  */
 export type CategoryFeeOptions =
-  | { handling: "finance"; existingFee: ServiceFeeRate }
-  | { handling: "ignore"; existingFee: ServiceFeeRate; existingFollowsGlobal?: boolean };
+  | {
+      handling: "finance";
+      existingFee: ServiceFeeRate;
+      /** 表单缺 paymentFeeMode 键时按它写回（#3045）；缺省 = 跟随全局。 */
+      existingPaymentFeeMode?: "custom" | "off";
+      /** paymentFeeMode 落 custom 且表单没读输入框时按它写回（#3045）。 */
+      existingPaymentFeeRate?: ServiceFeeRate;
+    }
+  | {
+      handling: "ignore";
+      existingFee: ServiceFeeRate;
+      existingFollowsGlobal?: boolean;
+      /** 非财务保存写回的现有支付手续费模式（#3045）。 */
+      existingPaymentFeeMode?: "custom" | "off";
+      /** 非财务保存写回的现有自定义支付手续费费率（#3045）。 */
+      existingPaymentFeeRate?: ServiceFeeRate;
+    };
+
+/** 两个费率区块的六个表单键（#2935 平台服务费 + #3045 支付手续费）。 */
+const FEE_FIELD_KEYS: readonly string[] = [
+  "feeMode",
+  "feePercent",
+  "feeFixed",
+  "paymentFeeMode",
+  "paymentFeePercent",
+  "paymentFeeFixed",
+];
+
+/**
+ * 表单带了任何一个费率键（#3045）：非财务提交这样的表单一律 403——
+ * 用户口径（2026-12-26 议题评论确认），取代 #2935 的「忽略费率字段照
+ * 存」。用 has 判断：键存在即算，值是什么（空串、脏值、File）都算。
+ */
+export function hasAnyFeeField(form: FormData): boolean {
+  return FEE_FIELD_KEYS.some((key) => form.has(key));
+}
 
 /** Call-out Fee 上限：NZ$1,000（占位上限，#8 的决定）。 */
 const MAX_CALL_OUT_FEE_CENTS: Cents = 100_000;
@@ -126,9 +195,19 @@ export function singleString(form: FormData, name: string): string | null {
  */
 export function categoryFormValues(
   form: FormData,
-): Record<CategoryField, string> {
-  const values = { ...EMPTY_VALUES };
+): Record<CategoryField, string> &
+  Partial<Record<CategoryPaymentFeeField, string>> {
+  const values: Record<CategoryField, string> &
+    Partial<Record<CategoryPaymentFeeField, string>> = { ...EMPTY_VALUES };
   for (const name of Object.keys(EMPTY_VALUES) as CategoryField[]) {
+    const raw = singleString(form, name);
+    if (raw !== null) {
+      values[name] = raw;
+    }
+  }
+  // 支付手续费区块（#3045）单独读：新建页的表单不提交这些键（缺键不放，
+  // 那边的行为不变），编辑页 400 回填照已读的键原样带出。
+  for (const name of ["paymentFeeMode", "paymentFeePercent", "paymentFeeFixed"] as const) {
     const raw = singleString(form, name);
     if (raw !== null) {
       values[name] = raw;
@@ -174,8 +253,11 @@ export function parseCategoryForm(
   form: FormData,
   fee?: CategoryFeeOptions,
 ): CategoryFormResult {
-  const values = { ...EMPTY_VALUES };
-  const errors: Partial<Record<CategoryField, CategoryErrorCode>> = {};
+  const values: Record<CategoryField, string> &
+    Partial<Record<CategoryPaymentFeeField, string>> = { ...EMPTY_VALUES };
+  const errors: Partial<
+    Record<CategoryField | CategoryPaymentFeeField, CategoryErrorCode>
+  > = {};
 
   // 费率区块（#2935）：finance 按 feeMode 单选决定读不读两个费率输入框；
   // ignore（非财务）三个字段全不读——提交什么都不影响费率与跟随标记，
@@ -184,6 +266,10 @@ export function parseCategoryForm(
   const handling = fee?.handling;
   let readFeeInputs = fee === undefined;
   let feeFollowsGlobal: true | undefined;
+  // 支付手续费区块（#3045）：结果键照 Category.paymentFeeMode 的语义——
+  // 没有键 = 跟随全局，custom / off 才带键。
+  let paymentFeeMode: "custom" | "off" | undefined;
+  let readPaymentFeeInputs = false;
   if (handling === "finance") {
     const rawFeeMode = singleString(form, "feeMode");
     if (rawFeeMode === "global") {
@@ -195,8 +281,31 @@ export function parseCategoryForm(
       // 缺失、大小写不同、File、同名键重复（数组形态）都记 invalid。
       errors.feeMode = "invalid";
     }
+    // paymentFeeMode 键整个缺失不算 invalid：编辑页旧表单按 existing 模式
+    // 写回（requiredCredential 先例），不提交这个键的新建页（#2937）靠它
+    // 落回跟随全局——照 feeMode 记 invalid 会把新建页打成 400。键在而值
+    // 脏（大小写不同、空串、File、重复键）照 feeMode 记 invalid。
+    if (!form.has("paymentFeeMode")) {
+      paymentFeeMode = fee?.existingPaymentFeeMode;
+    } else {
+      const rawPaymentFeeMode = singleString(form, "paymentFeeMode");
+      if (rawPaymentFeeMode === "global") {
+        // 跟随全局：结果不带键，整对象覆盖正好落回「跟随全局」。
+      } else if (rawPaymentFeeMode === "custom") {
+        readPaymentFeeInputs = true;
+        paymentFeeMode = "custom";
+      } else if (rawPaymentFeeMode === "off") {
+        // 关闭（不收，平台承担）：不读费率输入框，只带模式键。
+        paymentFeeMode = "off";
+      } else {
+        errors.paymentFeeMode = "invalid";
+      }
+    }
   } else if (handling === "ignore") {
     feeFollowsGlobal = fee?.existingFollowsGlobal === true ? true : undefined;
+    // 非财务不读支付手续费区块：按 existing 原样带回（带费率键的提交已
+    // 在路由层 403，走到这里的表单没有这些键）。
+    paymentFeeMode = fee?.existingPaymentFeeMode;
   }
 
   // 第一遍：每个字段取唯一字符串值。取不到（File / 重复）记 invalid，
@@ -223,6 +332,40 @@ export function parseCategoryForm(
     } else {
       raws[name] = raw;
       values[name] = raw;
+    }
+  }
+
+  // 支付手续费的两个输入框（#3045）：只有 custom 模式被读，读取后照第一
+  // 遍同一规则——File / 同名键重复记 invalid，字符串原样进 values 供 400
+  // 回填；不读的模式（global / off / 键缺失 / ignore）不校验也不回显。
+  let paymentFeePercent:
+    | { value: number }
+    | { error: "invalid" | "outOfRange" }
+    | undefined;
+  let paymentFeeFixed:
+    | { value: number }
+    | { error: "invalid" | "outOfRange" }
+    | undefined;
+  if (readPaymentFeeInputs) {
+    const rawPaymentFeePercent = singleString(form, "paymentFeePercent");
+    if (rawPaymentFeePercent === null) {
+      errors.paymentFeePercent = "invalid";
+    } else {
+      values.paymentFeePercent = rawPaymentFeePercent;
+      paymentFeePercent = parseAmount(rawPaymentFeePercent, MAX_FEE_RATE_BPS);
+      if ("error" in paymentFeePercent) {
+        errors.paymentFeePercent = paymentFeePercent.error;
+      }
+    }
+    const rawPaymentFeeFixed = singleString(form, "paymentFeeFixed");
+    if (rawPaymentFeeFixed === null) {
+      errors.paymentFeeFixed = "invalid";
+    } else {
+      values.paymentFeeFixed = rawPaymentFeeFixed;
+      paymentFeeFixed = parseAmount(rawPaymentFeeFixed, MAX_FEE_RATE_FIXED_CENTS);
+      if ("error" in paymentFeeFixed) {
+        errors.paymentFeeFixed = paymentFeeFixed.error;
+      }
     }
   }
 
@@ -321,6 +464,27 @@ export function parseCategoryForm(
     serviceFeeRate = fee?.existingFee;
   }
 
+  // 支付手续费结果（#3045）：custom 读输入框（任一字段缺 / 非法时整体
+  // 失败）；模式是 custom 而输入框没被读（表单缺 paymentFeeMode 键的旧
+  // 表单、ignore）时按 existing 写回——否则整对象覆盖会把自定义费率
+  // 静默清掉。global / off 不带费率键。
+  let paymentFeeRate: ServiceFeeRate | undefined;
+  if (readPaymentFeeInputs) {
+    if (
+      paymentFeePercent !== undefined &&
+      "value" in paymentFeePercent &&
+      paymentFeeFixed !== undefined &&
+      "value" in paymentFeeFixed
+    ) {
+      paymentFeeRate = {
+        bps: paymentFeePercent.value,
+        fixed: paymentFeeFixed.value,
+      };
+    }
+  } else if (paymentFeeMode === "custom") {
+    paymentFeeRate = fee?.existingPaymentFeeRate;
+  }
+
   if (
     Object.keys(errors).length > 0 ||
     serviceFeeRate === undefined ||
@@ -330,7 +494,8 @@ export function parseCategoryForm(
     !("value" in minPhotos) ||
     warrantyDays === undefined ||
     !("value" in warrantyDays) ||
-    raws.evidenceType === undefined
+    raws.evidenceType === undefined ||
+    (readPaymentFeeInputs && paymentFeeRate === undefined)
   ) {
     return { ok: false, errors, values };
   }
@@ -352,5 +517,9 @@ export function parseCategoryForm(
     ok: true,
     params,
     ...(feeFollowsGlobal === true ? { feeFollowsGlobal: true as const } : {}),
+    ...(paymentFeeMode === undefined ? {} : { paymentFeeMode }),
+    ...(paymentFeeMode === "custom" && paymentFeeRate !== undefined
+      ? { paymentFeeRate }
+      : {}),
   };
 }

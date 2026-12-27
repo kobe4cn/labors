@@ -19,6 +19,7 @@ import { useState } from "react";
 import type { Route } from "./+types/operator.categories.$categoryId";
 
 import { requireOperator } from "../auth/session.server";
+import { effectivePaymentFeeRateOf } from "../core/category";
 import { effectiveFeeRates } from "../core/fee-rates";
 import { noShowGraceMinutesOf } from "../core/no-show";
 import { getServerRepository } from "../db/repository.server";
@@ -33,9 +34,11 @@ import { formatServiceFeeRate } from "../i18n/service-fee-format";
 import { parseRequiredCredential } from "../operator/category-credential";
 import {
   categoryFormValues,
+  hasAnyFeeField,
   parseCategoryForm,
   type CategoryErrorCode,
   type CategoryField,
+  type CategoryPaymentFeeField,
 } from "../operator/category-form";
 import { Button } from "../ui/button";
 import { Card, CardTitle } from "../ui/card";
@@ -52,16 +55,18 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   if (category === undefined) {
     throw data(null, { status: 404 });
   }
-  // 费率区块（#2935，ADR 0033 第 7 条）：只有财务（operatorPermission）
+  // 费率区块（#2935 / #3045，ADR 0033 第 7 条）：只有财务（operatorPermission）
   // 能改；未设权限的 Operator 按普通运营对待（ADR 0006）。跟随全局时
-  // 展示的是当前生效的全局 Service Fee（读取时解析，不缓存——Web 多
-  // 实例约定），库里的 serviceFeeRate 只是单独设置时的回填值。
+  // 展示的是当前生效的全局费率（读取时解析，不缓存——Web 多实例约定），
+  // 库里的列值只是单独设置时的回填值。整份生效费率保留：平台服务费与
+  // 支付手续费两个区块都要用当前全局值。
   const isFinance = user.operatorPermission === "finance";
   const feeFollowsGlobal = category.feeFollowsGlobal === true;
-  const globalServiceFee = effectiveFeeRates(
-    await repo.listFeeRateSchedules(),
-    new Date(),
-  ).serviceFee;
+  const rates = effectiveFeeRates(await repo.listFeeRateSchedules(), new Date());
+  // 支付手续费（#3045）：没键 = 跟随全局（与 feeFollowsGlobal 方向相反），
+  // 生效值按覆盖模式读取时解析（off 0/0、custom 用自己的费率）。
+  const paymentFeeMode = category.paymentFeeMode ?? "global";
+  const effectivePaymentFee = effectivePaymentFeeRateOf(category, rates);
   // 每次请求现查类型表，不做模块级缓存（Web 多实例约定）。启用中的全部
   // 列出；当前值引用的类型已停用时也列出（active: false），下拉预选它并
   // 标「（已停用）」——改别的参数一保存不会悄悄清掉接单门槛（#719
@@ -83,7 +88,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     active: category.active,
     isFinance,
     feeFollowsGlobal,
-    globalServiceFee,
+    globalServiceFee: rates.serviceFee,
+    // 支付手续费区块（#3045）：财务单选旁提示当前全局值；普通运营只读
+    // 文案与输入框回填用生效值。
+    globalPaymentFee: rates.paymentFee,
+    paymentFeeMode,
+    effectivePaymentFee,
     // 普通运营只读展示用：跟随全局时展示 globalServiceFee，单独设置时
     // 展示库里这份费率。
     categoryServiceFee: category.serviceFeeRate,
@@ -109,9 +119,15 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       feeMode: feeFollowsGlobal ? "global" : "custom",
       feePercent: bpsToInput(category.serviceFeeRate.bps),
       feeFixed: centsToInput(category.serviceFeeRate.fixed),
+      // 支付手续费（#3045）照同一规则：单选回填当前模式；两个输入框回填
+      // 生效值——跟随全局时库里没有费率可回填，以当前生效的全局值为起点
+      // （财务切「自定义」直接保存即固化），关闭时 0/0。
+      paymentFeeMode,
+      paymentFeePercent: bpsToInput(effectivePaymentFee.bps),
+      paymentFeeFixed: centsToInput(effectivePaymentFee.fixed),
       evidenceType: category.evidenceType,
       noShowGraceMinutes: String(noShowGraceMinutesOf(category)),
-    } satisfies Record<CategoryField, string>,
+    } satisfies Record<CategoryField | CategoryPaymentFeeField, string>,
   };
 }
 
@@ -133,6 +149,13 @@ export async function action({ request, params }: Route.ActionArgs) {
     throw data(null, { status: 404 });
   }
   const form = await readFormData(request);
+  // 支付手续费与 Service Fee 同一权限口径（#3045，Owner 2026-12-26 确认，
+  // 收紧 #2935 的「忽略费率字段照存」）：非财务提交带任何费率字段一律
+  // 403、什么都不写——不是静默忽略，忽略会训练调用方以为字段生效。
+  // intent（停用 / 启用）表单只带 intent 键，不受影响。
+  if (!isFinance && hasAnyFeeField(form)) {
+    throw data(null, { status: 403 });
+  }
   // 停用 / 启用（#337）：表单带 intent 键就走本分支。用 has 判断、值严格
   // 相等——空串、大小写变体、File 等一律 400 落回编辑分支之外，不能把
   // 这类表单当参数编辑保存（否则合法编辑字段 + 伪造 intent 会被静默改成
@@ -171,24 +194,38 @@ export async function action({ request, params }: Route.ActionArgs) {
       activeIds,
     );
   }
-  // 费率区块（#2935）：财务按 feeMode 单选解析（global 保留库里费率并带
-  // 跟随标记、custom 用新费率）；普通运营提交的费率字段（含 feeMode 切换）
-  // 整体忽略，按库里现值写回，其余字段照常保存。
+  // 费率区块（#2935 / #3045）：财务按 feeMode / paymentFeeMode 单选解析
+  // （global 保留库里费率并带跟随标记、custom 用新费率、off 只带模式键）；
+  // 普通运营已被上面的 403 挡住（带任何费率字段），走到这里的普通运营
+  // 表单不带费率键，按库里现值写回，其余字段照常保存。
   const parsed = parseCategoryForm(form, {
     handling: isFinance ? "finance" : "ignore",
     existingFee: existing.serviceFeeRate,
     ...(existing.feeFollowsGlobal === true
       ? { existingFollowsGlobal: true }
       : {}),
+    // 支付手续费（#3045）：没键（编辑页旧表单 / 不带区块的提交）按库里
+    // 现值写回——saveCategory 整对象覆盖，漏带会把自定义费率清掉。
+    ...(existing.paymentFeeMode === undefined
+      ? {}
+      : { existingPaymentFeeMode: existing.paymentFeeMode }),
+    ...(existing.paymentFeeRate === undefined
+      ? {}
+      : { existingPaymentFeeRate: existing.paymentFeeRate }),
   });
   if (!parsed.ok || !parsedCredential.ok) {
-    // parsed.ok 时回填表单原文，但没被读、没被校验的费率字段（普通运营
-    // 的全部费率字段、财务选「跟随全局」时的两个输入框）不回显原文。
+    // parsed.ok 时回填表单原文，但没被读、没被校验的费率字段（财务选
+    // 「跟随全局」时的两组输入框）不回显原文。
     const echoed = parsed.ok ? categoryFormValues(form) : parsed.values;
     if (parsed.ok && (!isFinance || echoed.feeMode !== "custom")) {
       echoed.feePercent = "";
       echoed.feeFixed = "";
       if (!isFinance) echoed.feeMode = "";
+    }
+    if (parsed.ok && (!isFinance || echoed.paymentFeeMode !== "custom")) {
+      echoed.paymentFeePercent = "";
+      echoed.paymentFeeFixed = "";
+      if (!isFinance) echoed.paymentFeeMode = "";
     }
     // 任一字段非法都不保存（包括 Credential 合法而参数非法的反向组合）；
     // Credential 的 400 用固定文案，回填值不带提交原文（防 XSS），下拉
@@ -218,6 +255,15 @@ export async function action({ request, params }: Route.ActionArgs) {
       ? {}
       : { requiredCredential: parsedCredential.value }),
     ...(parsed.feeFollowsGlobal === true ? { feeFollowsGlobal: true } : {}),
+    // 支付手续费（#3045）：带键才覆盖——「跟随全局」不带 paymentFeeMode
+    // 键（列语义：没键 = 跟随全局），custom 同时带费率，off 只带模式键；
+    // 普通运营路径由 parse 的 existing 回带防重置。
+    ...(parsed.paymentFeeMode === undefined
+      ? {}
+      : { paymentFeeMode: parsed.paymentFeeMode }),
+    ...(parsed.paymentFeeRate === undefined
+      ? {}
+      : { paymentFeeRate: parsed.paymentFeeRate }),
   });
   return redirect("/operator/categories");
 }
@@ -241,6 +287,9 @@ export default function OperatorCategoryEditPage() {
     isFinance,
     feeFollowsGlobal,
     globalServiceFee,
+    globalPaymentFee,
+    paymentFeeMode,
+    effectivePaymentFee,
     categoryServiceFee,
     values,
     requiredCredential,
@@ -260,13 +309,18 @@ export default function OperatorCategoryEditPage() {
   const [feeMode, setFeeMode] = useState<"global" | "custom">(
     values.feeMode === "custom" ? "custom" : "global",
   );
+  // 支付手续费单选（#3045）：三态，初始为当前模式（loader 已把没键归一
+  // 成 "global"）。400 后同样靠组件状态保留选中项。
+  const [paymentFeeRadio, setPaymentFeeRadio] = useState<
+    "global" | "custom" | "off"
+  >(paymentFeeMode === "custom" || paymentFeeMode === "off" ? paymentFeeMode : "global");
 
   // actionData 只认对象：非对象值（如裸 Response 解析出的 ""）当作没有。
   const formResult = formResultOf(actionData);
   // 400（errors + values）时回填用户输入；首次进入回填 loader 的当前参数。
   const filled = formResult?.values ?? values;
   const errors = formResult?.errors ?? {};
-  const errorFor = (field: CategoryField): string | undefined => {
+  const errorFor = (field: CategoryField | CategoryPaymentFeeField): string | undefined => {
     const code = errors[field];
     if (code === undefined) {
       return undefined;
@@ -287,6 +341,17 @@ export default function OperatorCategoryEditPage() {
     formResult?.requiredCredentialError === true
       ? t(lang, "operator.categoryEdit.error.requiredCredential")
       : undefined;
+  // 支付手续费只读文案（#3045）：普通运营按模式取前缀，后接实际生效值
+  // （跟随全局 = 当前全局费率、自定义 = 类目自己的费率、关闭 = 0/0）。
+  const paymentFeeReadonlyPrefix = (): string => {
+    if (paymentFeeMode === "off") {
+      return t(lang, "operator.categoryEdit.paymentFeeReadonly.off");
+    }
+    if (paymentFeeMode === "custom") {
+      return t(lang, "operator.categoryEdit.paymentFeeReadonly.custom");
+    }
+    return t(lang, "operator.categoryEdit.paymentFeeReadonly.followsGlobal");
+  };
 
   return (
     <div className="flex flex-col gap-6">
@@ -391,6 +456,100 @@ export default function OperatorCategoryEditPage() {
                     feeFollowsGlobal ? globalServiceFee : categoryServiceFee,
                     lang,
                   )}
+                </p>
+              )}
+            </div>
+            {/* 支付手续费区块（#3045，照 Service Fee #2935 收紧）：跨两列。
+                只有财务能改——单选「跟随全局 / 自定义 / 关闭」，选自定义
+                才显示比例和固定额输入框（上限同 validateFeeRateSchedule），
+                选关闭不收（平台承担）；普通运营只读实际生效值，区块里
+                没有输入框。 */}
+            <div className="min-w-0 sm:col-span-2">
+              <p className="mb-1.5 block text-sm font-medium">
+                {t(lang, "operator.categoryEdit.field.paymentFee")}
+              </p>
+              {isFinance ? (
+                <div className="flex flex-col gap-1">
+                  <label className="flex min-h-11 items-center gap-2 text-sm">
+                    <input
+                      type="radio"
+                      name="paymentFeeMode"
+                      value="global"
+                      checked={paymentFeeRadio === "global"}
+                      onChange={() => setPaymentFeeRadio("global")}
+                      className="size-4 accent-primary"
+                    />
+                    {t(lang, "operator.categoryEdit.paymentFeeMode.global")}
+                  </label>
+                  <label className="flex min-h-11 items-center gap-2 text-sm">
+                    <input
+                      type="radio"
+                      name="paymentFeeMode"
+                      value="custom"
+                      checked={paymentFeeRadio === "custom"}
+                      onChange={() => setPaymentFeeRadio("custom")}
+                      className="size-4 accent-primary"
+                    />
+                    {t(lang, "operator.categoryEdit.paymentFeeMode.custom")}
+                  </label>
+                  <label className="flex min-h-11 items-center gap-2 text-sm">
+                    <input
+                      type="radio"
+                      name="paymentFeeMode"
+                      value="off"
+                      checked={paymentFeeRadio === "off"}
+                      onChange={() => setPaymentFeeRadio("off")}
+                      className="size-4 accent-primary"
+                    />
+                    {t(lang, "operator.categoryEdit.paymentFeeMode.off")}
+                  </label>
+                  {paymentFeeRadio === "global" && (
+                    <p className="text-[13px] text-muted-foreground">
+                      {t(lang, "operator.categoryEdit.paymentFeeMode.globalRatePrefix")}
+                      {formatServiceFeeRate(globalPaymentFee, lang)}
+                    </p>
+                  )}
+                  {/* off（不收）没有输入框也没有全局提示——费率输入框只在
+                      自定义模式出现，服务端对 off 也不读它们。 */}
+                  {paymentFeeRadio === "custom" && (
+                    <div className="grid gap-4 sm:grid-cols-2">
+                      <Field
+                        label={t(lang, "operator.categoryEdit.field.paymentFeePercent")}
+                        error={errorFor("paymentFeePercent")}
+                      >
+                        {(control) => (
+                          <Input
+                            {...control}
+                            name="paymentFeePercent"
+                            inputMode="decimal"
+                            defaultValue={filled.paymentFeePercent}
+                          />
+                        )}
+                      </Field>
+                      <Field
+                        label={t(lang, "operator.categoryEdit.field.paymentFeeFixed")}
+                        error={errorFor("paymentFeeFixed")}
+                      >
+                        {(control) => (
+                          <MoneyInput
+                            {...control}
+                            name="paymentFeeFixed"
+                            defaultValue={filled.paymentFeeFixed}
+                          />
+                        )}
+                      </Field>
+                    </div>
+                  )}
+                  {errorFor("paymentFeeMode") !== undefined && (
+                    <p aria-live="polite" className="text-[13px] text-destructive">
+                      {errorFor("paymentFeeMode")}
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <p className="min-h-11 text-sm">
+                  {paymentFeeReadonlyPrefix()}
+                  {formatServiceFeeRate(effectivePaymentFee, lang)}
                 </p>
               )}
             </div>
