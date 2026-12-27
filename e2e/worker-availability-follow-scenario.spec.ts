@@ -308,8 +308,7 @@ test.beforeAll(async ({ browser }) => {
 
 test.afterAll(async () => {
   // 共享库还原（每步单独兜住，失败只记日志，不顶掉用例原本的失败信息）。
-  for (const jobId of [jobAId, jobBId, jobCId, jobEId, jobFId]) {
-    if (jobId === "") continue;
+  for (const jobId of publishedJobs) {
     try {
       const job = await repo.getJob(jobId);
       // A 已被自动抢走（不是 open）：留着，不影响后面的 spec。
