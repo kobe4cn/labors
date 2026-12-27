@@ -1344,6 +1344,46 @@ export const gatewayRefundRegistrations = pgTable(
 );
 
 /**
+ * Guarantee 线下转账登记（#3055，1/6）：Guarantee 赔付原路退款失败
+ * （failed / canceled，如卡过退款期）后停在「退款处理中」只能作废重派
+ * （#2975 方案 A），这里提供兜底——财务登记「已线下转账」，登记后该笔
+ * 视为已退，原失败退款记录保留不删、不可再作废（作废互斥由
+ * listVoidableGatewayRefunds / voidGatewayRefund 在存储层兜底）。不复用
+ * gateway_refund_registrations（ADR 0018）：那边要填 Stripe 退款号并调
+ * 网关核对已成功，且只收没有任何网关记录的分录。只追加：UPDATE /
+ * DELETE 由迁移 0109 的触发器拒绝（写法同 gateway_refund_registrations）。
+ * ledger_entry_id 唯一：同一分录只能登记一次，UNIQUE 冲突由仓库映射为
+ * 幂等的 alreadyRecorded（prep 拍板：加 ledger_entries 外键挡住登记到
+ * 不存在分录；job_id / operator_id 不加外键，与
+ * gateway_refund_registrations、payouts 同口径）。
+ */
+export const guaranteeOfflineTransfers = pgTable(
+  "guarantee_offline_transfers",
+  {
+    id: text("id").primaryKey(),
+    ledgerEntryId: text("ledger_entry_id")
+      .notNull()
+      .references(() => ledgerEntries.id)
+      .unique("guarantee_offline_transfers_ledger_entry_id_unique"),
+    jobId: text("job_id").notNull(),
+    /** 线下转出的金额（含 Service Fee，与 Guarantee 赔付分录口径一致）。 */
+    amount: cents("amount"),
+    /** 线下转账的银行日（YYYY-MM-DD，新西兰当地日）。 */
+    transferDate: date("transfer_date", { mode: "string" }).notNull(),
+    /** 银行流水号 / 转账凭据（自由文本，不进日志）。 */
+    bankReference: text("bank_reference").notNull(),
+    /** Operator 的备注（自由文本，不进日志）。 */
+    note: text("note").notNull().default(""),
+    operatorId: text("operator_id").notNull(),
+    at: at("at"),
+  },
+  // 存储层兜底（#216 同款）：登记金额必须为正。
+  (table) => [
+    check("guarantee_offline_transfers_amount_check", sql`amount > 0`),
+  ],
+);
+
+/**
  * Stripe 退款事件（#1996 退款派发对账 3/6）：webhook 收到的
  * refund.created / refund.updated / refund.failed 落这里，每个 Stripe
  * 退款号一行、只记最新状态。origin 是发起方：platform——退款 metadata
