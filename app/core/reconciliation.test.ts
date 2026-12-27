@@ -424,6 +424,18 @@ describe("reconcile（#1445：账本对 Payout 批次行）", () => {
     expect(result.recovery).toEqual(RECOVERY_ZERO);
   });
 
+  it("已赔付给发单方只计 GUARANTEE 出资：普通退款（SECURED / FEE / PAYMENT_FEE → REQUESTER）不计入（#3039）", () => {
+    const entries = [
+      entry("SECURED:j1", "REQUESTER:r1", 20_000),
+      entry("FEE", "REQUESTER:r1", 1_000),
+      entry("PAYMENT_FEE", "REQUESTER:r1", 500),
+      entry("GUARANTEE", "REQUESTER:r1", 3_000),
+      entry("RECOVERY:w1", "GUARANTEE", 3_000),
+    ];
+
+    expect(reconcile(entries, [], []).guarantee).toEqual({ ...GUARANTEE_ZERO, paidToRequesters: 3_000 });
+  });
+
   it("不一致（Guarantee）：只记了 Recovery 记回 GUARANTEE、没有出账——本组有差异，其他组仍为 0", () => {
     const entries = [entry("RECOVERY:w1", "GUARANTEE", 8_000)];
 
