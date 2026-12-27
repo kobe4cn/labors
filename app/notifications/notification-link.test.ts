@@ -46,6 +46,14 @@ describe("notificationHref：Requester 的跳转表", () => {
     expect(notificationHref("requester", event)).toBe("/requester/jobs/j-62");
   });
 
+  it("jobRefundedOffline → /requester/jobs/:jobId（#3195）", () => {
+    const event: NotificationEvent = {
+      kind: "jobRefundedOffline",
+      jobId: "j-64",
+    };
+    expect(notificationHref("requester", event)).toBe("/requester/jobs/j-64");
+  });
+
   it("jobCancelledByRequester：Requester → null（取消通知只发给本单 Worker，#3026）", () => {
     const event: NotificationEvent = {
       kind: "jobCancelledByRequester",
@@ -397,6 +405,14 @@ describe("notificationHref：Worker 的跳转表", () => {
     expect(notificationHref("worker", event)).toBeNull();
   });
 
+  it("jobRefundedOffline：Worker → null（Guarantee 线下转账退款只发给 Requester，#3195）", () => {
+    const event: NotificationEvent = {
+      kind: "jobRefundedOffline",
+      jobId: "j-65",
+    };
+    expect(notificationHref("worker", event)).toBeNull();
+  });
+
   it("jobAutoAcceptedRequester：Worker → null（自动验收通知只发给发单方一侧，R5-02）", () => {
     const event: NotificationEvent = {
       kind: "jobAutoAcceptedRequester",
@@ -722,6 +738,12 @@ describe("notificationTextKey：每种 kind 一个文案键", () => {
     expect(
       notificationTextKey({ kind: "jobNoShowAutoCancelled", jobId: "j" }),
     ).toBe("notifications.event.jobNoShowAutoCancelled");
+  });
+
+  it("jobRefundedOffline（#3195）", () => {
+    expect(
+      notificationTextKey({ kind: "jobRefundedOffline", jobId: "j" }),
+    ).toBe("notifications.event.jobRefundedOffline");
   });
 
   it("jobCancelledByRequester 按 callOutPaid 分两条文案（#3026）", () => {

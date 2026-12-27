@@ -550,6 +550,21 @@ export function notifierContract(
           callOutPaid: true,
         },
       },
+      // Guarantee 线下转账已退款（#3195，#3056 拆 2/6 之二）：只带
+      // jobId，与 jobRefunded 同形；金额、银行流水号等多余字段不进通知
+      // （#27 的红线，金额与状态在 Job 详情页看）。发出事件的登记命令
+      // 由 #3196 接上，本票只做存取、文案与跳转。
+      {
+        kind: "jobRefundedOffline",
+        event: {
+          kind: "jobRefundedOffline",
+          jobId: "job-ro1",
+          amount: "50.00",
+          bankRef: "REF-123",
+          phone: "0210000002",
+        },
+        expected: { kind: "jobRefundedOffline", jobId: "job-ro1" },
+      },
     ] as const;
 
     it.each(strippedCases)(
@@ -808,6 +823,18 @@ export function notifierContract(
         kind: "jobNoShowAutoCancelled",
         label: "jobId 是数字",
         event: { kind: "jobNoShowAutoCancelled", jobId: 42 },
+      },
+      // Guarantee 线下转账已退款（#3195）：缺 jobId、jobId 不是字符串
+      // 都被拒、不落库（读回侧对应坏行跳过）。
+      {
+        kind: "jobRefundedOffline",
+        label: "缺 jobId",
+        event: { kind: "jobRefundedOffline" },
+      },
+      {
+        kind: "jobRefundedOffline",
+        label: "jobId 是数字",
+        event: { kind: "jobRefundedOffline", jobId: 42 },
       },
       // 发单方取消（#3026）：id 与布尔值缺一个或类型不对都被拒、
       // 不落库（读回侧对应坏行跳过）。

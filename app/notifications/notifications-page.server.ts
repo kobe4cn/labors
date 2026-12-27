@@ -78,6 +78,8 @@ function jobIdForTitle(event: NotificationEvent): string | undefined {
     case "jobRefunded":
     // No-show 自动取消（#2897）的文案插 Job 标题。
     case "jobNoShowAutoCancelled":
+    // Guarantee 线下转账已退款（#3195）的文案插 Job 标题。
+    case "jobRefundedOffline":
     // 发单方取消已被抢的单（#3026，R5-05）的文案插 Job 标题。
     case "jobCancelledByRequester":
     // 自动验收（R5-02）的文案插 Job 标题（质保截止日在文案里按语言
@@ -180,6 +182,9 @@ function textFor(
     // No-show 自动取消（#2897）：文案只插 Job 标题，取消原因与退款
     // 状态在 Job 详情页看。
     case "jobNoShowAutoCancelled":
+    // Guarantee 线下转账已退款（#3195）：文案只插 Job 标题，金额与
+    // 状态在 Job 详情页看。
+    case "jobRefundedOffline":
     // 发单方取消已被抢的单（#3026，R5-05）：callOutPaid 已在文案键的
     // 选择里用掉，文案只插 Job 标题，金额在 Assignment 详情页看。
     case "jobCancelledByRequester":

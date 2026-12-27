@@ -362,7 +362,8 @@ export default {
   // 放弃补付（#2294，ADR 0018）：详情页的按钮与二次确认；stale 是补付
   // 期间降过价——不再给付款链接，只给放弃。abandonFailed 是放弃时 PI
   // 已扣款成功（不能作废，confirmTopUp 兜底）；abandonFirst 是加价撞上
-  // 一笔已失效的待补付。
+  // 一笔已失效的待补付；pendingFirst 是加价撞上一笔未失效但目标价不同
+  // 的待补付（PCH-007），文案带那笔的新价。
   "requester.jobDetail.topUp.abandon": "Abandon top-up",
   "requester.jobDetail.topUp.abandonConfirmTitle": "Abandon this top-up?",
   "requester.jobDetail.topUp.abandonConfirmBody":
@@ -383,6 +384,8 @@ export default {
     "This top-up has already been paid, so it can no longer be abandoned",
   "requester.jobDetail.topUp.abandonFirst":
     "There is a stale top-up pending; abandon it before changing the price again",
+  "requester.jobDetail.topUp.pendingFirst":
+    "You already have a pending top-up to change the price to {price}. Pay or abandon it before changing the price again",
   "requester.jobDetail.cancelJob.submit": "Cancel job",
   "requester.jobDetail.cancelJob.confirmTitle": "Cancel this job",
   // 确认框正文：下面跟 Job 价格与 Service Fee 两行金额（分开展示，ADR 0004）。

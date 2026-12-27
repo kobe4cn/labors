@@ -33,6 +33,12 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   // 由 #2828 的下一片接上，本票只做文案与跳转。Worker 照译名表写「工人」。
   "notifications.event.jobNoShowAutoCancelled":
     "工人未到场，工单「{title}」已自动取消，款项将全额原路退回。",
+  // Guarantee 线下转账已退款（#3195，#3056 拆 2/6 之二）：发给发单方，
+  // 不带金额与银行流水号，金额与状态在工单详情页看（#27 红线）。Job
+  // 照译名表写「工单」，Guarantee 保留英文。发出事件的登记命令由
+  // #3196 接上，本票只做文案与跳转。
+  "notifications.event.jobRefundedOffline":
+    "工单「{title}」的 Guarantee 赔付已通过线下转账退回。",
   // 发单方取消已被抢的单（#3026，R5-05）：发给本单工人。金额不进通知
   //（#27 红线）；有 Call-out Fee 时另说一句已计入收入，具体金额在
   // Assignment 详情页看（#3027，「已计入收入」与那页同口径）。

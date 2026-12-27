@@ -12293,6 +12293,60 @@ describePg("PostgresNotifier（#538）", () => {
     expect(rows[0].params).toEqual({ jobId: "job-ns1" });
   });
 
+  // #3195 的 Guarantee 线下转账已退款 kind：读回侧与写入侧对称校验，
+  // params 缺 jobId 或不是字符串的行按坏行跳过并记 badParams 日志，同批
+  // 好行照常返回。
+  it("jobRefundedOffline 的坏参数（缺 jobId、jobId 是数字）：跳过坏行并记 badParams 日志，好行照常返回（#3195）", async () => {
+    const notifier = new PostgresNotifier(pool);
+    await notifier.publish("u1", {
+      kind: "jobRefundedOffline",
+      jobId: "job-ro-ok",
+    });
+    await pool.query(
+      `INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES
+        ('n-ro-miss', 'u1', 'jobRefundedOffline', '{}'::jsonb, now()),
+        ('n-ro-num', 'u1', 'jobRefundedOffline', '{"jobId":42}'::jsonb, now())`,
+    );
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(
+        (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+      ).toEqual([{ kind: "jobRefundedOffline", jobId: "job-ro-ok" }]);
+      expect(error).toHaveBeenCalledTimes(2);
+      expect(error.mock.calls.map((call) => call[0]).sort()).toEqual(
+        [
+          "notification row n-ro-miss: badParams",
+          "notification row n-ro-num: badParams",
+        ].sort(),
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("jobRefundedOffline 写进 PG 读回往返，落库的 params 只有 jobId（#3195）", async () => {
+    const notifier = new PostgresNotifier(pool, () => NOTIFY_NOW);
+    await notifier.publish("u1", {
+      kind: "jobRefundedOffline",
+      jobId: "job-ro1",
+    });
+
+    expect(
+      (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+    ).toEqual([{ kind: "jobRefundedOffline", jobId: "job-ro1" }]);
+    // 点击通知走 findFor：读不回就没有跳转目标，通知页会把点击当 404。
+    const first = (await notifier.listFor("u1", { limit: 50 }))[0];
+    expect(await notifier.findFor("u1", first.id)).toEqual(first);
+    // 落库的 params 只有 jobId：退款金额、银行流水号不进库（#27 红线，
+    // 金额与状态在 Job 详情页看）。
+    const { rows } = await pool.query(
+      `SELECT params FROM notifications WHERE user_id = 'u1' AND kind = 'jobRefundedOffline'`,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0].params).toEqual({ jobId: "job-ro1" });
+  });
+
   // #3026 的发单方取消 kind：读回侧与写入侧对称校验，params 缺字段或
   // 类型不对的行按坏行跳过并记 badParams 日志，同批好行照常返回。
   it("jobCancelledByRequester 的坏参数（缺 jobId、callOutPaid 是字符串）：跳过坏行并记 badParams 日志，好行照常返回（#3026）", async () => {
