@@ -128,11 +128,11 @@ const zhCN: Record<keyof typeof enOperatorWarranty, string> = {
   "operator.warranty.dispute.verdict.form.kind.reject": "驳回",
   "operator.warranty.dispute.verdict.form.amount": "退款金额（NZD）",
   "operator.warranty.dispute.verdict.form.amountHelp":
-    "大于 NZ$0，且不超过本单应付工人的金额。驳回不带金额。",
+    "大于 NZ$0，且不超过本单剩余的 Guarantee 额度（已扣除已赔付与返修费）。驳回不带金额。",
   "operator.warranty.dispute.verdict.form.submit": "提交裁决",
   "operator.warranty.dispute.verdict.form.saving": "提交中",
   "operator.warranty.dispute.verdict.form.error.amount":
-    "退款金额请填大于 NZ$0、且不超过本单应付工人金额的数字。",
+    "退款金额请填大于 NZ$0、且不超过本单剩余 Guarantee 额度（已扣除已赔付与返修费）的数字。",
   "operator.warranty.dispute.verdict.form.error.kind": "请选择一种裁决。",
   "operator.warranty.dispute.verdict.form.error.conflict":
     "这条 Dispute 已提交裁决或已结案，请刷新页面查看最新状态。",

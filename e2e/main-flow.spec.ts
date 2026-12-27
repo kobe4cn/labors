@@ -25601,7 +25601,7 @@ test.describe.serial("主链路", () => {
       await verdictForm.getByRole("button", { name: "Submit ruling" }).click();
       await expect(
         verdictForm.getByText(
-          "Enter a refund amount above NZ$0 and no more than the amount payable to the Worker for this job.",
+          "Enter a refund amount above NZ$0 and no more than the remaining Guarantee allowance for this job (refunds already paid and repair fees are deducted).",
         ),
       ).toBeVisible();
       await expect(amountInput).toHaveAttribute("aria-invalid", "true");

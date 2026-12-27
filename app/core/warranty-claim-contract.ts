@@ -2615,6 +2615,188 @@ export function warrantyClaimStoreContract(
       ).resolves.toBeUndefined();
     });
 
+    // WAR-015：带 cap 的提交按剩余 Guarantee 额度（上限 − 已占用）判，
+    // 与 confirmDispute 的累计检查同一口径；占用来自进行中返修单或已
+    // 出资的返修费账目。
+
+    it("submitDisputeVerdict 带 cap：同 Job 进行中返修费占用下，超剩余额度抛 GuaranteeAmountError、Dispute 原记录不变；等于剩余额度可提交（WAR-015）", async () => {
+      const cap: GuaranteeCap = { jobId: "job-assignment-1", limit: 10_000 };
+      // 同 Job 另一张 Claim 另派返修费 60.00 占住额度（进行中，不记账）
+      const first = await refusedClaim("assignment-1");
+      expect(
+        (
+          await store.assignRepair(
+            first.id,
+            ["refused", "timedOut"],
+            { status: "reassigned" },
+            newRepair(first.id, cap.jobId, 6_000),
+            cap,
+          )
+        )?.status,
+      ).toBe("reassigned");
+      // 被测 Dispute 挂在同一 Job 的另一张 Claim 上（别的 Assignment，
+      // 额度按 jobId 跨 Assignment 累计）
+      const secondRow = await store.insert({
+        ...newClaim("assignment-2"),
+        jobId: cap.jobId,
+      });
+      const second = await store.transition(secondRow.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      if (second === undefined) {
+        throw new Error("submitDisputeVerdict: second claim setup failed");
+      }
+      const dispute = await store.insertDispute(newDispute(second));
+      const before = await store.getDisputeByClaim(second.id);
+
+      // 60 占用 + 40.01 > 100 上限：抛错且 Dispute 没有裁决留下
+      await expect(
+        store.submitDisputeVerdict(
+          dispute.id,
+          {
+            kind: "refund",
+            amountCents: 4_001,
+            submittedBy: "operator-1",
+            submittedAt: DISPUTE_SUBMITTED_AT,
+          },
+          cap,
+        ),
+      ).rejects.toThrow(GuaranteeAmountError);
+      expect(await store.getDisputeByClaim(second.id)).toEqual(before);
+
+      // 恰等于剩余额度（100 − 60 = 40.00）可提交
+      const updated = await store.submitDisputeVerdict(
+        dispute.id,
+        {
+          kind: "refund",
+          amountCents: 4_000,
+          submittedBy: "operator-1",
+          submittedAt: DISPUTE_SUBMITTED_AT,
+        },
+        cap,
+      );
+      expect(updated?.verdictKind).toBe("refund");
+      expect(updated?.amountCents).toBe(4_000);
+    });
+
+    it("submitDisputeVerdict 带 cap：已出资返修费（GUARANTEE → PAYABLE 账目）同样占用额度，超剩余额度抛错、账本与 Dispute 都不动（WAR-015）", async () => {
+      const cap: GuaranteeCap = { jobId: "job-assignment-1", limit: 10_000 };
+      // 第一张 Claim 平台出资 30.00 付新 Worker 返修费（4b 完成返修的
+      // 账目形状：GUARANTEE → PAYABLE，Requester 确认另派时写入）
+      const first = await refusedClaim("assignment-1");
+      await store.transitionWithEntries(
+        first.id,
+        ["refused"],
+        { status: "guaranteed" },
+        [
+          {
+            at: RAISED_AT,
+            from: "GUARANTEE",
+            to: "PAYABLE:worker-2",
+            amount: 3_000,
+            jobId: cap.jobId,
+            memo: `Guarantee repair ${first.id}`,
+          },
+        ],
+        cap,
+      );
+      const before = await handle.ledger();
+      const secondRow = await store.insert({
+        ...newClaim("assignment-2"),
+        jobId: cap.jobId,
+      });
+      const second = await store.transition(secondRow.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      if (second === undefined) {
+        throw new Error("submitDisputeVerdict: second claim setup failed");
+      }
+      const dispute = await store.insertDispute(newDispute(second));
+
+      // 30 已出资 + 70.01 > 100 上限：抛错且账本、Dispute 都不变
+      await expect(
+        store.submitDisputeVerdict(
+          dispute.id,
+          {
+            kind: "refund",
+            amountCents: 7_001,
+            submittedBy: "operator-1",
+            submittedAt: DISPUTE_SUBMITTED_AT,
+          },
+          cap,
+        ),
+      ).rejects.toThrow(GuaranteeAmountError);
+      expect(await handle.ledger()).toEqual(before);
+      expect(
+        (await store.getDisputeByClaim(second.id))?.submittedAt,
+      ).toBeUndefined();
+    });
+
+    it("submitDisputeVerdict 不带 cap 不判累计上限、reject 带 cap 照常写入（WAR-015）", async () => {
+      const cap: GuaranteeCap = { jobId: "job-assignment-1", limit: 10_000 };
+      const first = await refusedClaim("assignment-1");
+      expect(
+        (
+          await store.assignRepair(
+            first.id,
+            ["refused", "timedOut"],
+            { status: "reassigned" },
+            newRepair(first.id, cap.jobId, 6_000),
+            cap,
+          )
+        )?.status,
+      ).toBe("reassigned");
+      const secondRow = await store.insert({
+        ...newClaim("assignment-2"),
+        jobId: cap.jobId,
+      });
+      const second = await store.transition(secondRow.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      if (second === undefined) {
+        throw new Error("submitDisputeVerdict: second claim setup failed");
+      }
+      const dispute = await store.insertDispute(newDispute(second));
+
+      // 不带 cap（兼容 #1337 既有调用）：单次上限内、超累计剩余额度的
+      // 金额照常写入，累计判定仍归 confirmDispute
+      const updated = await store.submitDisputeVerdict(dispute.id, {
+        kind: "refund",
+        amountCents: 9_999,
+        submittedBy: "operator-1",
+        submittedAt: DISPUTE_SUBMITTED_AT,
+      });
+      expect(updated?.amountCents).toBe(9_999);
+
+      // reject 带 cap：不带金额、不占额度，不判累计上限
+      const thirdRow = await store.insert({
+        ...newClaim("assignment-3"),
+        jobId: cap.jobId,
+      });
+      const third = await store.transition(thirdRow.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      if (third === undefined) {
+        throw new Error("submitDisputeVerdict: third claim setup failed");
+      }
+      const otherDispute = await store.insertDispute(newDispute(third));
+      const rejected = await store.submitDisputeVerdict(
+        otherDispute.id,
+        {
+          kind: "reject",
+          submittedBy: "operator-1",
+          submittedAt: DISPUTE_SUBMITTED_AT,
+        },
+        cap,
+      );
+      expect(rejected?.verdictKind).toBe("reject");
+      expect(rejected?.amountCents).toBeUndefined();
+    });
+
     // ---- 财务确认（#1337 拆 4c-1）：条件写入，只记 confirmedBy / resolvedAt ----
 
     it("confirmDispute：已提交且未结案的 Dispute 记下确认（confirmedBy / resolvedAt），其余字段不变；账本不动", async () => {
