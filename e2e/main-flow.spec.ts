@@ -10370,8 +10370,9 @@ test.describe.serial("主链路", () => {
 
   // #3061（#3031 部分 2b）：详情页重新获得焦点时重新拉取 loader——单在
   // 页面开着时被别人抢走，不点按钮、不刷新，切回标签页（visibilitychange
-  // 变 visible）与窗口 focus 同时到达只重读一次，按钮原位变禁用的
-  // Already grabbed。标签页切换在无头浏览器里由页面内派发事件模拟。
+  // 变 visible）与窗口 focus 先后到达只重读一次，按钮原位变禁用的
+  // Already grabbed。标签页切换在无头浏览器里由页面内派发事件模拟：两个
+  // 事件用 setTimeout 隔开，和真实浏览器一样是两个独立的任务。
   test("worker-2 页面开着时单被抢走：重新获得焦点后不点按钮就显示 Already grabbed，两个事件只重读一次（#3061）", async () => {
     const page = worker2Page!;
     const focusJob = await publishE2eJob("requester-1", "E2E refocus job");
@@ -10409,8 +10410,9 @@ test.describe.serial("主链路", () => {
       const reloaded = page.waitForResponse(
         (response) => new URL(response.url()).pathname === `${detailPath}.data`,
       );
-      await page.evaluate(() => {
+      await page.evaluate(async () => {
         document.dispatchEvent(new Event("visibilitychange"));
+        await new Promise((resolve) => setTimeout(resolve, 0));
         window.dispatchEvent(new Event("focus"));
       });
       expect((await reloaded).status()).toBe(200);
@@ -10420,7 +10422,7 @@ test.describe.serial("主链路", () => {
       await expect(taken).toBeDisabled();
       await expect(grabButton).toHaveCount(0);
       await expect(page).toHaveURL(new RegExp(`${detailPath}$`));
-      expect(loaderRequests).toHaveLength(1);
+      await expect.poll(() => loaderRequests.length).toBe(1);
     } finally {
       page.off("request", onRequest);
     }

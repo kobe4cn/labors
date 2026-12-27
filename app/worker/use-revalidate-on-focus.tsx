@@ -19,9 +19,7 @@ export function useRevalidateOnFocus(): void {
       // 页面照常可用。
       ...(typeof document === "undefined" ? {} : { document }),
       ...(typeof window === "undefined" ? {} : { window }),
-      revalidate: () => {
-        depsRef.current.revalidate();
-      },
+      revalidate: () => depsRef.current.revalidate(),
       state: () => depsRef.current.state,
     });
     focus.start();
