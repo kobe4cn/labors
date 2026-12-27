@@ -1,6 +1,7 @@
 // Category 列表页渲染测试（#180：每行带「编辑」链接，href 指向
 // /operator/categories/<id>；#3028：跟随全局的 Service Fee 显示
-// 「跟随全局（当前 …）」）。写法照 app/routes/requester.jobs.render.test.tsx
+// 「跟随全局（当前 …）」；#3046：Payment fee 列按三种覆盖模式显示）。
+// 写法照 app/routes/requester.jobs.render.test.tsx
 //（createRoutesStub + hydrationData）；repository.server 顶层不建连接池，
 // 组件渲染不碰库，无需 mock。
 import { renderToStaticMarkup } from "react-dom/server";
@@ -11,6 +12,9 @@ import OperatorCategoriesPage from "./operator.categories";
 import type { Lang } from "../i18n";
 
 // 与 operator.categories.tsx loader 下发的行结构一致（展示串已拼好）。
+// 支付手续费列（#3046）三种模式各一行：plumbing 跟随全局、delivery 自定义
+//（paymentFeeMode custom，Service Fee 仍单独设置——#3028 块对这行做的
+// 整行否定断言才能继续成立）、gasfitting 关闭。
 const ROWS = [
   {
     id: "plumbing",
@@ -21,6 +25,8 @@ const ROWS = [
     warrantyDays: 90,
     serviceFee: "5% + NZ$0.00",
     feeFollowsGlobal: true,
+    paymentFee: "2.7% + NZ$0.30",
+    paymentFeeMode: "global",
     evidenceType: "Before / after photos",
     priceGuide: "—",
     status: "Active",
@@ -34,11 +40,28 @@ const ROWS = [
     warrantyDays: 0,
     serviceFee: "6% + NZ$0.00",
     feeFollowsGlobal: false,
+    paymentFee: "3% + NZ$0.50",
+    paymentFeeMode: "custom",
     evidenceType: "Pickup + delivery photos",
     priceGuide: "—",
     status: "Active",
   },
-];
+  {
+    id: "gasfitting",
+    sortOrder: 8,
+    name: "Gasfitting",
+    callOutFee: "NZ$60.00",
+    minPhotos: 2,
+    warrantyDays: 90,
+    serviceFee: "5% + NZ$0.00",
+    feeFollowsGlobal: true,
+    paymentFee: "0% + NZ$0.00",
+    paymentFeeMode: "off",
+    evidenceType: "Before / after photos",
+    priceGuide: "—",
+    status: "Active",
+  },
+] as const;
 
 function renderCategories(rows: typeof ROWS, lang: Lang = "en"): string {
   const Stub = createRoutesStub([
@@ -152,6 +175,39 @@ describe("Category 列表页：编辑链接（#180）", () => {
       const delivery = rowHtml(html, "delivery");
       expect(delivery).toContain("6% + NZ$0.00");
       expect(delivery).not.toContain("跟随全局");
+    });
+  });
+
+  describe("Payment fee 列：实际生效的支付手续费（#3046）", () => {
+    it("en：表头 Payment fee；global 套跟随全局、custom 显示自己的费率、off 显示不收", () => {
+      const html = renderCategories(ROWS);
+
+      // 表头按 <th> 元素断言（#1101）。
+      expect(html).toContain(">Payment fee</th>");
+      // 跟随全局：显示 loader 下发的全局当前生效值。
+      expect(rowHtml(html, "plumbing")).toContain(
+        "Follows global (currently 2.7% + NZ$0.30)",
+      );
+      // custom：只显示自己的费率（#3028 块已断言这行没有跟随标签）。
+      expect(rowHtml(html, "delivery")).toContain("3% + NZ$0.50");
+      // off：显示 notCharged，不透出费率值（夹具残留 0% + NZ$0.00，
+      // 按值渲染的写法这里变红）。
+      const gasfitting = rowHtml(html, "gasfitting");
+      expect(gasfitting).toContain("Not charged (covered by the platform)");
+      expect(gasfitting).not.toContain("0% + NZ$0.00");
+    });
+
+    it("zh-CN：表头「支付手续费」；global「跟随全局（当前 …）」、off「不收（平台承担）」", () => {
+      const html = renderCategories(ROWS, "zh-CN");
+
+      expect(html).toContain(">支付手续费</th>");
+      expect(rowHtml(html, "plumbing")).toContain(
+        "跟随全局（当前 2.7% + NZ$0.30）",
+      );
+      expect(rowHtml(html, "delivery")).toContain("3% + NZ$0.50");
+      const gasfitting = rowHtml(html, "gasfitting");
+      expect(gasfitting).toContain("不收（平台承担）");
+      expect(gasfitting).not.toContain("0% + NZ$0.00");
     });
   });
 });
