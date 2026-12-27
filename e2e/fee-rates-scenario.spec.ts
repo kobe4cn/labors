@@ -438,10 +438,11 @@ test.describe.serial("全局费率排期与 Category 跟随全局（#2938）", (
 
   test("财务：Category 单独设置 6% + $0 再改回跟随全局；普通运营只见只读费率", async () => {
     // 财务进编辑页：初始跟随全局，选中「Follow global rate」，显示当前
-    // 全局费率，没有单独费率输入框。
+    // 全局费率，没有单独费率输入框。#3045 起支付手续费区块也有一个
+    // 「Follow global rate」单选，Service Fee 这一组按 name / value 取。
     await openCategoryEdit(finance);
     await expect(
-      finance.getByRole("radio", { name: "Follow global rate" }),
+      finance.locator('input[name="feeMode"][value="global"]'),
     ).toBeChecked();
     await expect(
       finance.getByText("Current global rate: 5% + NZ$0.00"),
@@ -472,8 +473,7 @@ test.describe.serial("全局费率排期与 Category 跟随全局（#2938）", (
     // 改回「Follow global rate」保存 → 从侧栏导航重新进列表（#3028 验收
     // 标准），按行断言：跟随全局的行显示全局当前生效费率，库里残留的
     // 6% / 0 不透出；全程未动过的 plumbing 同样按行对照。
-    await finance
-      .getByRole("radio", { name: "Follow global rate" })
+    await finance.locator('input[name="feeMode"][value="global"]')
       .check();
     await finance.getByRole("button", { name: "Save changes" }).click();
     await expect(finance).toHaveURL(new RegExp(`${CATEGORIES}$`));
@@ -489,7 +489,7 @@ test.describe.serial("全局费率排期与 Category 跟随全局（#2938）", (
     );
     await openCategoryEdit(finance);
     await expect(
-      finance.getByRole("radio", { name: "Follow global rate" }),
+      finance.locator('input[name="feeMode"][value="global"]'),
     ).toBeChecked();
     await expect(finance.getByLabel("Service Fee (%)")).toHaveCount(0);
     await expect(finance.getByLabel("Service Fee (fixed)")).toHaveCount(0);
@@ -543,7 +543,7 @@ test.describe.serial("全局费率排期与 Category 跟随全局（#2938）", (
         // Category 编辑页：单选与「当前全局费率」段落完整可见，不溢出。
         await page.goto(`${CATEGORIES}/${CATEGORY_ID}`);
         await expect(
-          page.getByRole("radio", { name: "Follow global rate" }),
+          page.locator('input[name="feeMode"][value="global"]'),
         ).toBeChecked();
         await expect(
           page.getByText("Current global rate: 5% + NZ$0.00"),

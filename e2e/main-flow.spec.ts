@@ -10857,17 +10857,19 @@ test.describe.serial("主链路", () => {
   // #2935（票面 Browser check，ADR 0033 第 7 条）：Category 编辑页的
   // Service Fee 只许财务改。普通运营 operator-2 打开跟随全局的 Carpet
   // cleaning：只读「Follows global rate: 5% + NZ$0.00」、区块里没有费率
-  // 输入框；往表单里塞 feeMode=custom 与费率字段、同时改质保天数提交——
-  // 质保照常保存，费率与跟随全局标记不变（服务端忽略，不只靠前端隐藏）。
+  // 输入框；#3045 起往表单里塞任何一个费率字段提交一律 403、不写库，不带
+  // 费率字段正常提交 302 照常保存（服务端拦截，不只靠前端隐藏）。
   // 财务（现建的专用号）看到单选、默认「跟随全局」且没有输入框；选「单独
   // 设置」填 31 被挡在字段上不写库，填 6 / 0 保存读回单独设置 600/0；改回
-  // 「跟随全局」保存读回跟随全局。开场与 finally 都把 Carpet cleaning
+  // 「跟随全局」保存读回跟随全局。支付手续费（#3045）：跟随全局 → 自定义
+  // 3 / 0.50 → 关闭，各自读回，平台服务费不受影响；普通运营看关闭的只读
+  // 文案；最后改回跟随全局。开场与 finally 都把 Carpet cleaning
   // 恢复成预置值（跟随全局），不把改动漏给后面的步骤。
   const carpetCleaningPreset = {
     ...carpetCleaning,
     noShowGraceMinutes: DEFAULT_NO_SHOW_GRACE_MINUTES,
   };
-  test("Operator 编辑 Category 费率：普通运营只读且提交被忽略，财务可切单独设置 / 跟随全局（#2935）", async ({
+  test("Operator 编辑 Category 费率：普通运营只读且带费率字段 403，财务可设 Service Fee 与支付手续费（#2935 / #3045）", async ({
     browser,
   }) => {
     const page = operatorPage!;
@@ -10895,41 +10897,66 @@ test.describe.serial("主链路", () => {
       await expect(page.locator('input[name="feeFixed"]')).toHaveCount(0);
       await expect(page.locator('input[name="feeMode"]')).toHaveCount(0);
 
-      // 塞费率字段并改质保天数提交：跳回列表，质保变了、费率与标记没变。
-      const warranty = page.getByLabel("Warranty (days)");
-      await warranty.fill("7");
-      await page.evaluate(() => {
-        const form = document
-          .querySelector('input[name="warrantyDays"]')
-          ?.closest("form");
-        if (!form) throw new Error("找不到编辑表单");
-        for (const [name, value] of Object.entries({
-          feeMode: "custom",
-          feePercent: "9",
-          feeFixed: "1.00",
-        })) {
-          const input = document.createElement("input");
-          input.type = "hidden";
-          input.name = name;
-          input.value = value;
-          form.appendChild(input);
-        }
-      });
-      await page.getByRole("button", { name: "Save changes" }).click();
-      await expect(page).toHaveURL(/\/operator\/categories$/);
+      // 支付手续费（#3045）：跟随全局时只读「Follows global: 2.7% + NZ$0.30」，
+      // 没有支付手续费输入框与单选。
+      await expect(
+        page.getByText("Follows global: 2.7% + NZ$0.30", { exact: true }),
+      ).toBeVisible();
+      await expect(page.locator('input[name^="paymentFee"]')).toHaveCount(0);
+
+      // 非财务带任何费率字段一律 403、什么都不写（#3045 收紧 #2935 的
+      // 「忽略费率字段照存」）：用当前表单原样加一个费率键、同时改质保
+      // 天数 POST，6 个费率键逐个试；再不带费率键正常提交，302 照常保存。
+      const generalPost = (extra: Record<string, string>) =>
+        page.evaluate(async (extra) => {
+          const form = document
+            .querySelector('input[name="warrantyDays"]')
+            ?.closest("form");
+          if (!form) throw new Error("找不到编辑表单");
+          const body = new FormData(form);
+          body.set("warrantyDays", "7");
+          for (const [name, value] of Object.entries(extra)) {
+            body.set(name, value);
+          }
+          const response = await fetch(location.pathname, {
+            method: "POST",
+            body,
+            redirect: "manual",
+          });
+          return response.type === "opaqueredirect" ? 302 : response.status;
+        }, extra);
+      const beforeForbidden = await repo.getCategory("carpet-cleaning");
+      const feeFields: Record<string, string>[] = [
+        { feeMode: "custom" },
+        { feePercent: "9" },
+        { feeFixed: "1.00" },
+        { paymentFeeMode: "off" },
+        { paymentFeePercent: "3" },
+        { paymentFeeFixed: "0.50" },
+      ];
+      for (const extra of feeFields) {
+        expect(await generalPost(extra)).toBe(403);
+      }
+      expect(await repo.getCategory("carpet-cleaning")).toEqual(
+        beforeForbidden,
+      );
+      expect(await generalPost({})).toBe(302);
       const afterGeneral = await repo.getCategory("carpet-cleaning");
       expect(afterGeneral?.warrantyDays).toBe(7);
       expect(afterGeneral?.feeFollowsGlobal).toBe(true);
       expect(afterGeneral?.serviceFeeRate).toEqual(
         carpetCleaning.serviceFeeRate,
       );
+      expect(afterGeneral?.paymentFeeMode).toBeUndefined();
 
       // 2. 财务：单选默认「跟随全局」，不显示费率输入框。
       const finance = await financeContext.newPage();
       await login(finance, FEE_FINANCE_OPERATOR_PHONE, editUrl);
-      const followGlobal = finance.getByRole("radio", {
-        name: "Follow global rate",
-      });
+      // #3045 起支付手续费区块也有一个「Follow global rate」单选，按
+      // name / value 取 Service Fee 这一组。
+      const followGlobal = finance.locator(
+        'input[name="feeMode"][value="global"]',
+      );
       const setSeparately = finance.getByRole("radio", {
         name: "Set separately",
       });
@@ -10977,6 +11004,75 @@ test.describe.serial("主链路", () => {
       );
       await finance.goto(editUrl);
       await expect(followGlobal).toBeChecked();
+
+      // 5. 支付手续费（#3045 票面 Browser check）：单选停在「跟随全局」、
+      //    旁边显示当前全局 2.7% + NZ$0.30；两个区块的单选按 name 分组。
+      const paymentFeeGlobal = finance.locator(
+        'input[name="paymentFeeMode"][value="global"]',
+      );
+      const paymentFeeCustom = finance.getByRole("radio", { name: "Custom" });
+      const paymentFeeOff = finance.getByRole("radio", {
+        name: "Don't charge (covered by the platform)",
+      });
+      await expect(paymentFeeGlobal).toBeChecked();
+      await expect(
+        finance.getByText("Current global rate: 2.7% + NZ$0.30", {
+          exact: true,
+        }),
+      ).toBeVisible();
+      await expect(finance.locator('input[name^="paymentFee"]:not([type="radio"])')).toHaveCount(0);
+
+      // 选「自定义」填 3 / 0.50 保存：重进后停在自定义、输入框 3 和 0.50。
+      await paymentFeeCustom.check();
+      const paymentFeePercent = finance.getByLabel("Payment fee (%)");
+      const paymentFeeFixed = finance.getByLabel("Payment fee (fixed)");
+      await paymentFeePercent.fill("3");
+      await paymentFeeFixed.fill("0.50");
+      await finance.getByRole("button", { name: "Save changes" }).click();
+      await expect(finance).toHaveURL(/\/operator\/categories$/);
+      const paymentCustom = await repo.getCategory("carpet-cleaning");
+      expect(paymentCustom?.paymentFeeMode).toBe("custom");
+      expect(paymentCustom?.paymentFeeRate).toEqual({ bps: 300, fixed: 50 });
+      expect(paymentCustom?.feeFollowsGlobal).toBe(true);
+      await finance.goto(editUrl);
+      await expect(paymentFeeCustom).toBeChecked();
+      await expect(paymentFeePercent).toHaveValue("3");
+      await expect(paymentFeeFixed).toHaveValue("0.50");
+
+      // 改选「关闭」保存：重进后停在关闭、没有输入框，平台服务费仍跟随全局。
+      await paymentFeeOff.check();
+      await expect(paymentFeePercent).toHaveCount(0);
+      await finance.getByRole("button", { name: "Save changes" }).click();
+      await expect(finance).toHaveURL(/\/operator\/categories$/);
+      expect((await repo.getCategory("carpet-cleaning"))?.paymentFeeMode).toBe(
+        "off",
+      );
+      await finance.goto(editUrl);
+      await expect(paymentFeeOff).toBeChecked();
+      await expect(followGlobal).toBeChecked();
+      await expect(
+        finance.getByText("Current global rate: 5% + NZ$0.00", { exact: true }),
+      ).toBeVisible();
+
+      // 6. 普通运营看关闭：只读「Not charged (covered by the platform)」，
+      //    没有支付手续费输入框。注意：本票验收时页面在这句后面紧贴着
+      //    「0% + NZ$0.00」（见 PR 的 RESULT.md ❌），这里先只断言含该文案。
+      await page.goto(editUrl);
+      const paymentFeeLabel = page.getByText("Payment fee", { exact: true });
+      await expect(paymentFeeLabel).toHaveCount(1);
+      await expect(paymentFeeLabel.locator("xpath=..")).toContainText(
+        "Not charged (covered by the platform)",
+      );
+      await expect(page.locator('input[name^="paymentFee"]')).toHaveCount(0);
+
+      // 7. 财务改回「跟随全局」：库里不再带 paymentFeeMode 键。
+      await finance.goto(editUrl);
+      await paymentFeeGlobal.check();
+      await finance.getByRole("button", { name: "Save changes" }).click();
+      await expect(finance).toHaveURL(/\/operator\/categories$/);
+      expect(
+        (await repo.getCategory("carpet-cleaning"))?.paymentFeeMode,
+      ).toBeUndefined();
     } finally {
       await financeContext.close();
       await repo.saveCategory(carpetCleaningPreset);
@@ -13836,9 +13932,11 @@ test.describe.serial("主链路", () => {
       await expect(finance.getByLabel("Key (id)")).toBeVisible();
 
       // 1. 单选默认「跟随全局」，显示当前全局费率，没有费率输入框。
-      const followGlobal = finance.getByRole("radio", {
-        name: "Follow global rate",
-      });
+      // 编辑页 #3045 起还有支付手续费的「Follow global rate」单选，按
+      // name / value 取 Service Fee 这一组（新建页只有这一组）。
+      const followGlobal = finance.locator(
+        'input[name="feeMode"][value="global"]',
+      );
       const setSeparately = finance.getByRole("radio", {
         name: "Set separately",
       });
