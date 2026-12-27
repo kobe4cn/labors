@@ -740,8 +740,8 @@ test("走通：Auto-Grab 跟随只抢时段内的单，重叠单不抢且详情�
           device.dpr,
         );
 
-        // 4. 重叠提醒：关掉开关（点按下状态的开关回到不带 available 的
-        // 列表），翻页进 E 详情，中文提醒写明与 A 重叠、抢单禁用。
+        // 4. 重叠提醒：从底栏「抢单」回到不带 available 的列表（开关关闭），
+        // 翻页进 E 详情，中文提醒写明与 A 重叠、抢单禁用。
         await zhNav(/^抢单$/);
         const cardE = await gotoOpenJobCard(shot, jobEId, {
           navigate: false,
