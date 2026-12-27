@@ -35,7 +35,8 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-describe("isProduction", () => {
+// 负载下 tsx 冷启动会超过 vitest 默认 5 秒：用例超时对齐子进程超时 + 5 秒（#3141）。
+describe("isProduction", { timeout: 35_000 }, () => {
   it("tsx 直跑（没有 import.meta.env）不抛错：NODE_ENV=production 返回 true", () => {
     expect(isProductionUnderTsx("production")).toBe("true");
   });

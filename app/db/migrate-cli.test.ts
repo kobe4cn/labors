@@ -48,7 +48,8 @@ function runCli(
   };
 }
 
-describe("migrate-cli：DATABASE_URL 校验在碰连接池之前", () => {
+// 负载下 tsx 冷启动会超过 vitest 默认 5 秒：用例超时对齐子进程超时 + 5 秒（#3141）。
+describe("migrate-cli：DATABASE_URL 校验在碰连接池之前", { timeout: 65_000 }, () => {
   it("未设置：退出码 1，stdout 空，stderr 只有一条固定文案，不连库", () => {
     const run = runCli({});
 
@@ -56,7 +57,7 @@ describe("migrate-cli：DATABASE_URL 校验在碰连接池之前", () => {
   });
 });
 
-describe("migrate-cli：连不上数据库", () => {
+describe("migrate-cli：连不上数据库", { timeout: 65_000 }, () => {
   it(
     "端口 1：退出码 1，stdout 空，stderr 只有一条固定兜底文案，不回显主机、密码与 pg 错误",
     () => {
@@ -74,7 +75,7 @@ describe("migrate-cli：连不上数据库", () => {
       expect((run.stdout + run.stderr).includes("prod-db.internal")).toBe(false);
     },
     // 连接串带 5 秒连接超时，端口 1 通常立刻被拒；放宽以防环境抖动。
-    30_000,
+    65_000,
   );
 
   it(
@@ -89,6 +90,6 @@ describe("migrate-cli：连不上数据库", () => {
         (run.stdout + run.stderr).includes("not-a-connection-string"),
       ).toBe(false);
     },
-    30_000,
+    65_000,
   );
 });
