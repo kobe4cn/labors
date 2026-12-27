@@ -1,0 +1,36 @@
+// English dictionary, keys for the Worker availability page
+// (worker.availability.*) plus the "My" page entry link
+// (worker.me.availabilityLink), and the open-jobs availability filter keys
+// #3116 will use (worker.jobs.onlyAvailable*). Key sets across languages are
+// kept identical via Record<MessageKey, string>.
+export default {
+  "worker.me.availabilityLink": "My availability",
+  "worker.availability.metaTitle": "My availability · Worko",
+  "worker.availability.title": "My availability",
+  "worker.availability.description":
+    "Set the weekly time ranges you are available to work, Pacific/Auckland local time. If nothing is set, there is no limit.",
+  "worker.availability.field.start": "Start",
+  "worker.availability.field.end": "End",
+  "worker.availability.addSlot": "Add a time range",
+  "worker.availability.remove": "Remove",
+  "worker.availability.save": "Save",
+  "worker.availability.saving": "Saving…",
+  "worker.availability.saved": "Availability saved.",
+  // Error copy — values must stay identical to AVAILABILITY_ERROR
+  // (app/worker/availability-form.ts).
+  "worker.availability.error.order":
+    "The start time must be earlier than the end time.",
+  "worker.availability.error.overlap":
+    "Time ranges on the same day cannot overlap.",
+  "worker.availability.error.tooMany":
+    "A day can have at most 6 time ranges.",
+  "worker.availability.error.format":
+    "Enter times as 24-hour HH:MM, and fill both start and end.",
+  // Open-jobs availability filter (#3116): kept here so #3116 does not have
+  // to touch the dictionaries.
+  "worker.jobs.onlyAvailable": "Only jobs I'm free for",
+  "worker.jobs.onlyAvailableNoSchedule":
+    "You haven't set your availability, so only clashes with your current jobs are hidden.",
+  "worker.jobs.onlyAvailableEmpty":
+    "No open jobs fit your availability right now.",
+};

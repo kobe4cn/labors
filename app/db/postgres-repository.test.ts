@@ -15,6 +15,7 @@ import {
 } from "vitest";
 
 import { AdditionalBonusDuplicateError } from "../core/additional-bonus";
+import { effectiveFeeRates } from "../core/fee-rates";
 import { PNG_BYTES } from "../test/photo-bytes";
 import { autoGrabRule } from "../core/auto-grab-rule";
 import {
@@ -1443,6 +1444,91 @@ describePg("PostgresRepository 契约", () => {
         subject_id: "worker-1",
       },
     ]);
+    await truncateAll(pool);
+  });
+
+  // fee_rate_schedules 只追加（触发器在迁移 0112 手写，不进 snapshot，
+  // 只能靠用例锁住；ADR 0033 决定 3）：UPDATE 与 DELETE 都被拒，报错文本
+  // fee_rate_schedules is append-only；追加（含同刻撤销）与 effectiveFeeRates
+  // 读取不变；TRUNCATE 不触发行级触发器，清库不受影响。
+  it("fee_rate_schedules 只允许插入：改写与移除都被拒绝，报错文本 fee_rate_schedules is append-only", async () => {
+    await truncateAll(pool);
+    const repo = new PostgresRepository(pool);
+    // 本表跨轮次留在共享测试库（truncateAll 不清，触发器也不许按行删）：
+    // 生效时刻取本次运行唯一的远期时刻（毫秒级不撞残留行），下面按
+    // effectiveFeeRates 挑胜者的断言才不会被残留行干扰。
+    const effectiveFrom = new Date(Date.UTC(2100, 0, 1) + Date.now());
+    const appended = await repo.appendFeeRateSchedule({
+      effectiveFrom,
+      rates: {
+        serviceFee: { bps: 100, fixed: 5 },
+        paymentFee: { bps: 200, fixed: 6 },
+      },
+      createdBy: "operator-1",
+      createdAt: new Date(effectiveFrom.getTime() - 86_400_000),
+    });
+    // 追加的行与迁移写的 initial 行都改不动、删不掉
+    for (const id of [appended.id, "initial"]) {
+      await expect(
+        pool.query(
+          "UPDATE fee_rate_schedules SET service_fee_bps = 1 WHERE id = $1",
+          [id],
+        ),
+      ).rejects.toThrow(/fee_rate_schedules is append-only/);
+      await expect(
+        pool.query("DELETE FROM fee_rate_schedules WHERE id = $1", [id]),
+      ).rejects.toThrow(/fee_rate_schedules is append-only/);
+    }
+    // 触发器拒的是整条语句，行原样保留，生效费率照常取追加的一条
+    const schedules = await repo.listFeeRateSchedules();
+    expect(schedules.find((schedule) => schedule.id === appended.id)).toEqual(
+      appended,
+    );
+    expect(schedules[0]).toMatchObject({ id: "initial" });
+    expect(effectiveFeeRates(schedules, new Date(effectiveFrom.getTime() + 1))).toEqual(
+      {
+        serviceFee: { bps: 100, fixed: 5 },
+        paymentFee: { bps: 200, fixed: 6 },
+      },
+    );
+
+    // 同刻追加新行（撤销语义）：INSERT 不受影响，生效值取后录的一条
+    const revoked = await repo.appendFeeRateSchedule({
+      effectiveFrom: appended.effectiveFrom,
+      rates: {
+        serviceFee: { bps: 300, fixed: 7 },
+        paymentFee: { bps: 400, fixed: 8 },
+      },
+      createdAt: new Date(appended.createdAt.getTime() + 1),
+    });
+    const reread = await repo.listFeeRateSchedules();
+    expect(
+      reread.find((schedule) => schedule.id === revoked.id),
+    ).toBeDefined();
+    expect(effectiveFeeRates(reread, new Date(effectiveFrom.getTime() + 1))).toEqual({
+      serviceFee: { bps: 300, fixed: 7 },
+      paymentFee: { bps: 400, fixed: 8 },
+    });
+
+    // 清库不走行级触发器：TRUNCATE 在事务里可执行，ROLLBACK 还原行。
+    // 必须用同一条连接：pool.query 每次可能拿到不同连接，TRUNCATE 落到
+    // 事务外会自动提交，把共享库的整张表（含 initial）真清掉。
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("TRUNCATE fee_rate_schedules");
+    } finally {
+      await client.query("ROLLBACK");
+      client.release();
+    }
+    const after = await repo.listFeeRateSchedules();
+    expect(
+      after.find((schedule) => schedule.id === appended.id),
+    ).toBeDefined();
+    expect(
+      after.find((schedule) => schedule.id === revoked.id),
+    ).toBeDefined();
+    // 本表不进 truncateAll，清其余表照常执行
     await truncateAll(pool);
   });
 

@@ -7,7 +7,7 @@
 1. **抢单 Jobs**：可抢工单列表（默认按开始时间），顶部筛选条（Category、距离、日期）。
 2. **我的工单 Assignments**：进行中 / 已完成两个分段。
 3. **收入 Earnings**：待打款（已验收未 Payout）、已打款历史，按 Payout 批次分组。
-4. **我的 Me**：资料、Category、Equipment、Service Area、Tier / Reliability、Credential、语言。
+4. **我的 Me**：资料、Category、Equipment、Service Area、可工作时间（Availability）、Tier / Reliability、Credential、语言。
 
 ## 工单卡片（列表）
 
