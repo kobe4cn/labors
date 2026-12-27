@@ -2413,7 +2413,6 @@ describe("命令门面的角色收口", () => {
       equipment: ["car", "ute"],
     });
     const worker = commandsFor(USERS.worker, marketplace);
-    const requester2 = commandsAs(marketplace, "requester", "requester-2");
     const requester3 = commandsAs(marketplace, "requester", "requester-3");
     // 7 张可见单（requester-1 四张、requester-2 三张）：suburb 互不相同、
     // 都在 50km 半径内（toJobKm 各不相同，sort=distance 区分得开）。
