@@ -264,8 +264,8 @@ test.describe.serial("免责退出显示场景（#3130）", () => {
         async (page) => {
           await page.goto(detailPath);
           // 截图用中文（徽章「已免责退出 · 工单已取消」与中文 Call-out 行）。
+          // switchLang 已落回 detailPath，不再 goto（会打断导航，ERR_ABORTED）。
           await switchLang(page, "zh-CN", detailPath);
-          await page.goto(detailPath);
           await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
           const badge = statusBadge(page);
           await expect(badge).toHaveText(PENALTY_FREE_BADGE["zh-CN"]);
