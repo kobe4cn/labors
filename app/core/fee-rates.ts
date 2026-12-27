@@ -36,8 +36,11 @@ const DAY_MS = 86_400_000;
 
 /**
  * 生效费率（#2883）：取 effectiveFrom ≤ at 中最晚的一条；生效时刻相同
- * 取 createdAt 最晚的（排期只追加，同刻重排即取最后录入的一条）。没有
- * 一条已生效时回落 DEFAULT_FEE_RATES。返回副本，改结果不动排期。
+ * 取 createdAt 最晚的（排期只追加，同刻重排即取最后录入的一条）。并发
+ * 追加的 createdAt 可能落在同一毫秒（FEE-012）：同刻同毫秒时取列表中
+ * 靠后的一条——依赖端口的排序约定（listFeeRateSchedules 按插入序号
+ * seq 排序），列表即插入顺序。没有一条已生效时回落 DEFAULT_FEE_RATES。
+ * 返回副本，改结果不动排期。
  */
 export function effectiveFeeRates(
   schedules: readonly FeeRateSchedule[],
@@ -77,36 +80,43 @@ export type FeeRateScheduleGroups = {
  * 排期按生效时刻分组（#2934 财务费率页只读展示）：effectiveFrom > at 的
  * 进待生效，其余（含当前生效）进历史。排期只追加：同一生效时刻后录入的
  * 一条生效（effectiveFeeRates 同刻取 createdAt 最晚），前一条由这里从数据
- * 推出 superseded（存在另一条同刻、createdAt 更晚的排期），待生效与历史
- * 用同一口径——同刻追加当前值撤销一条未生效排期（ADR 0033）时，原排期
- * 也要标出。返回副本，改结果不动排期。
+ * 推出 superseded（存在另一条同刻、createdAt 更晚，或 createdAt 相同且
+ * 在列表中下标更靠后的排期——并发追加落在同一毫秒（FEE-012）时按插入
+ * 顺序打破并列，依赖端口的排序约定），待生效与历史用同一口径——同刻
+ * 追加当前值撤销一条未生效排期（ADR 0033）时，原排期也要标出。返回
+ * 副本，改结果不动排期。
  */
 export function groupFeeRateSchedules(
   schedules: readonly FeeRateSchedule[],
   at: Date,
 ): FeeRateScheduleGroups {
-  const superseded = (schedule: FeeRateSchedule): boolean =>
+  const superseded = (schedule: FeeRateSchedule, index: number): boolean =>
     schedules.some(
-      (other) =>
-        other !== schedule &&
+      (other, otherIndex) =>
+        otherIndex !== index &&
         other.effectiveFrom.getTime() === schedule.effectiveFrom.getTime() &&
-        other.createdAt.getTime() > schedule.createdAt.getTime(),
+        (other.createdAt.getTime() > schedule.createdAt.getTime() ||
+          (other.createdAt.getTime() === schedule.createdAt.getTime() &&
+            otherIndex > index)),
     );
-  const row = (schedule: FeeRateSchedule): FeeRateScheduleRow => ({
+  const row = (
+    schedule: FeeRateSchedule,
+    index: number,
+  ): FeeRateScheduleRow => ({
     ...schedule,
     rates: {
       serviceFee: { ...schedule.rates.serviceFee },
       paymentFee: { ...schedule.rates.paymentFee },
     },
-    superseded: superseded(schedule),
+    superseded: superseded(schedule, index),
   });
   const groups: FeeRateScheduleGroups = { pending: [], history: [] };
-  for (const schedule of schedules) {
+  for (const [index, schedule] of schedules.entries()) {
     const target =
       schedule.effectiveFrom.getTime() > at.getTime()
         ? groups.pending
         : groups.history;
-    target.push(row(schedule));
+    target.push(row(schedule, index));
   }
   return groups;
 }

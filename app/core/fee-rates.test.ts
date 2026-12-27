@@ -84,6 +84,23 @@ describe("effectiveFeeRates", () => {
     expect(effectiveFeeRates([latest, earlier], at)).toEqual(latest.rates);
   });
 
+  it("同一生效时刻 createdAt 相同的多条并列：恒取列表中最后一条，与传入顺序无关", () => {
+    const at = new Date("2027-04-01T00:00:00.000Z");
+    // 并发追加的 createdAt 落在同一毫秒（FEE-012）：排序键只剩列表顺序。
+    const createdAt = new Date("2026-12-01T00:00:00.000Z");
+    const rates = (bps: number): FeeRates => ({
+      serviceFee: { bps, fixed: bps },
+      paymentFee: { bps, fixed: bps },
+    });
+    const first = schedule({ effectiveFrom: at, rates: rates(520), createdAt });
+    const second = schedule({ effectiveFrom: at, rates: rates(540), createdAt });
+    const third = schedule({ effectiveFrom: at, rates: rates(530), createdAt });
+    // 换三种顺序传入，各自恒取列表中最后的一条。
+    expect(effectiveFeeRates([first, second, third], at)).toEqual(rates(530));
+    expect(effectiveFeeRates([third, first, second], at)).toEqual(rates(540));
+    expect(effectiveFeeRates([second, third, first], at)).toEqual(rates(520));
+  });
+
   it("返回副本：改结果不动排期里的 rates", () => {
     const at = new Date("2026-03-01T12:00:00.000Z");
     const entry = schedule({ effectiveFrom: at });
@@ -277,6 +294,45 @@ describe("groupFeeRateSchedules", () => {
     const unrelated = schedule({ effectiveFrom: new Date("2027-09-01T00:00:00.000Z") });
     const mixed = groupFeeRateSchedules([latest, unrelated], at);
     expect(mixed.pending.map((row) => row.superseded)).toEqual([false, false]);
+  });
+
+  it("同一生效时刻 createdAt 相同的并列：只有列表中最后一条不标「已被替代」，其余不给撤销依据", () => {
+    const effectiveFrom = new Date("2027-03-01T00:00:00.000Z");
+    const createdAt = new Date("2026-12-01T00:00:00.000Z");
+    const first = schedule({ effectiveFrom, createdAt, id: "tie-1" });
+    const second = schedule({ effectiveFrom, createdAt, id: "tie-2" });
+    const third = schedule({ effectiveFrom, createdAt, id: "tie-3" });
+    // 并列三条：只有最后一条 superseded: false，前两条都标出（待生效与
+    // 已生效同一口径）。
+    expect(
+      groupFeeRateSchedules([first, second, third], at).pending.map(
+        (row) => row.superseded,
+      ),
+    ).toEqual([true, true, false]);
+    const historyAt = new Date("2027-06-01T00:00:00.000Z");
+    expect(
+      groupFeeRateSchedules([first, second, third], historyAt).history.map(
+        (row) => row.superseded,
+      ),
+    ).toEqual([true, true, false]);
+    // 换顺序传入同样只有列表最后一条不标。
+    expect(
+      groupFeeRateSchedules([third, first, second], at).pending.map(
+        (row) => row.superseded,
+      ),
+    ).toEqual([true, true, false]);
+    // createdAt 更晚的行即使在列表前面也照样把并列行标出：并列只在
+    // createdAt 相同时才按列表下标打破（不能只按列表下标）。
+    const newer = schedule({
+      effectiveFrom,
+      createdAt: new Date("2026-12-02T00:00:00.000Z"),
+      id: "tie-newer",
+    });
+    expect(
+      groupFeeRateSchedules([newer, first, second], at).pending.map(
+        (row) => row.superseded,
+      ),
+    ).toEqual([false, true, true]);
   });
 
   it("返回副本：改结果不动排期", () => {
