@@ -37,7 +37,8 @@ export default function OperatorLayout() {
   // 前缀（不带 s）同时覆盖 /operator/credentials 和 /operator/credential-types；
   // /operator/identity 是身份核验审核队列（#2517），判断放在 credential
   // 分支之前；/operator/warranty-claims 前缀同时覆盖质保队列和 Claim 详情页（#1545）；
-  // /operator/workers 前缀同时覆盖 Worker 列表和 Ban 历史详情页（#1940）。
+  // /operator/workers 前缀同时覆盖 Worker 列表和 Ban 历史详情页（#1940）；
+  // /operator/audit-log 是审计记录列表（#3177），不加分支会高亮成 config。
   const nav = operatorNavItems(lang, isFinance);
   let activeKey = "config";
   if (pathname.startsWith("/operator/payouts")) {
@@ -58,6 +59,8 @@ export default function OperatorLayout() {
     activeKey = "warranty";
   } else if (pathname.startsWith("/operator/workers")) {
     activeKey = "workers";
+  } else if (pathname.startsWith("/operator/audit-log")) {
+    activeKey = "auditLog";
   } else if (pathname.startsWith("/operator/jobs")) {
     activeKey = "jobs";
   }

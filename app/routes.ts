@@ -169,6 +169,9 @@ export default [
     route("operator/workers", "routes/operator.workers.tsx"),
     // Ban 历史详情页（#2015，Ban 1c-3）：从列表页点 Worker 名进。
     route("operator/workers/:id", "routes/operator.workers.$id.tsx"),
+    // 审计记录列表页（#3177，Audit Log 10b/11）：两档 Operator 都放行，
+    // general 服务端排除资金类动作；筛选由 #3178 接。
+    route("operator/audit-log", "routes/operator.audit-log.tsx"),
   ]),
   // /worker 本身 302 到 /worker/jobs：与 /requester 同理登记在布局之外，
   // 避免布局 loader（角色门禁）与页面 loader 的 redirect / 403 竞争完成

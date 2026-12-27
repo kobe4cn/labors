@@ -21,6 +21,8 @@ const zhCN: Record<keyof typeof enOperatorAuditLog, string> = {
   "operator.auditLog.actor.system": "系统",
   "operator.auditLog.scope.platform": "平台",
   "operator.auditLog.none": "—",
+  // 列表为空（#3177）：none 是单元格占位符，不能当空态提示用。
+  "operator.auditLog.empty": "暂无审计记录",
   // 身份
   "operator.auditLog.action.identity.approve": "身份核验通过",
   "operator.auditLog.action.identity.reject": "身份核验驳回",

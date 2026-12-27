@@ -91,6 +91,11 @@ function renderLayout(data: LayoutData, initialEntry: string): string {
           path: "workers/:id",
           Component: () => null,
         },
+        {
+          id: "routes/operator.audit-log",
+          path: "audit-log",
+          Component: () => null,
+        },
       ],
     },
   ]);
@@ -257,7 +262,7 @@ describe("/operator 外壳渲染：导航高亮（#375）", () => {
     expect(html).not.toMatch(currentLink("/operator/payouts"));
   });
 
-  it("导航顺序：Jobs 排第一，general 为 jobs → credentials → disputes → warranty-claims → workers → categories，finance 在 warranty-claims 后多 payouts、recoveries、reconciliation（#946 验收补测、#1027、#1545、#1498、#1940）", () => {
+  it("导航顺序：Jobs 排第一，general 为 jobs → credentials → disputes → warranty-claims → workers → audit-log → categories，finance 在 workers 后多 payouts、recoveries、reconciliation（#946 验收补测、#1027、#1545、#1498、#1940、#3177）", () => {
     const order = (html: string, hrefs: string[]) =>
       hrefs
         .filter((h) => html.includes(`href="${h}"`))
@@ -270,6 +275,7 @@ describe("/operator 外壳渲染：导航高亮（#375）", () => {
       "/operator/disputes",
       "/operator/warranty-claims",
       "/operator/workers",
+      "/operator/audit-log",
       "/operator/payouts",
       "/operator/recoveries",
       "/operator/reconciliation",
@@ -286,6 +292,7 @@ describe("/operator 外壳渲染：导航高亮（#375）", () => {
       "/operator/disputes",
       "/operator/warranty-claims",
       "/operator/workers",
+      "/operator/audit-log",
       "/operator/categories",
     ]);
 
@@ -299,6 +306,7 @@ describe("/operator 外壳渲染：导航高亮（#375）", () => {
       "/operator/disputes",
       "/operator/warranty-claims",
       "/operator/workers",
+      "/operator/audit-log",
       "/operator/payouts",
       "/operator/recoveries",
       "/operator/reconciliation",
@@ -594,6 +602,7 @@ describe("/operator 外壳渲染：质保入口（#1545）", () => {
       ["/operator/disputes", false],
       ["/operator/warranty-claims", true],
       ["/operator/workers", false],
+      ["/operator/audit-log", false],
       ["/operator/categories", false],
     ]);
   });
@@ -613,6 +622,7 @@ describe("/operator 外壳渲染：质保入口（#1545）", () => {
       ["/operator/disputes", false],
       ["/operator/warranty-claims", true],
       ["/operator/workers", false],
+      ["/operator/audit-log", false],
       ["/operator/payouts", false],
       ["/operator/recoveries", false],
       ["/operator/reconciliation", false],
@@ -679,6 +689,7 @@ describe("/operator 外壳渲染：Worker 入口（#1940）", () => {
       ["/operator/disputes", false],
       ["/operator/warranty-claims", false],
       ["/operator/workers", true],
+      ["/operator/audit-log", false],
       ["/operator/categories", false],
     ]);
   });
@@ -698,12 +709,86 @@ describe("/operator 外壳渲染：Worker 入口（#1940）", () => {
       ["/operator/disputes", false],
       ["/operator/warranty-claims", false],
       ["/operator/workers", true],
+      ["/operator/audit-log", false],
       ["/operator/payouts", false],
       ["/operator/recoveries", false],
       ["/operator/reconciliation", false],
       ["/operator/fee-rates", false],
       ["/operator/categories", false],
     ]);
+  });
+});
+
+describe("/operator 外壳渲染：审计记录入口（#3177）", () => {
+  it("general：导航有唯一 Audit log 链接指向 /operator/audit-log，非本页不高亮（en）", () => {
+    const html = renderLayout(
+      { lang: "en", operatorName: "operator-2", isFinance: false },
+      "/operator/categories",
+    );
+
+    const auditLog = navLink(html, "/operator/audit-log");
+    expect(auditLog).toBeDefined();
+    expect(auditLog!.name).toBe("Audit log");
+    expect(auditLog!.current).toBe(false);
+    // 此时当前项是 config（先确认在且唯一，否定断言才不空过）。
+    expect(navLink(html, "/operator/categories")!.current).toBe(true);
+  });
+
+  it("finance：导航同样有唯一 Audit log 链接，两档权限都可见（en）", () => {
+    const html = renderLayout(
+      { lang: "en", operatorName: "operator-1", isFinance: true },
+      "/operator/categories",
+    );
+
+    const auditLog = navLink(html, "/operator/audit-log");
+    expect(auditLog).toBeDefined();
+    expect(auditLog!.name).toBe("Audit log");
+    expect(auditLog!.current).toBe(false);
+  });
+
+  it("zh-CN：两档权限的入口文案都是「审计记录」", () => {
+    const general = renderLayout(
+      { lang: "zh-CN", operatorName: "operator-2", isFinance: false },
+      "/operator/categories",
+    );
+    expect(navLink(general, "/operator/audit-log")?.name).toBe("审计记录");
+
+    const finance = renderLayout(
+      { lang: "zh-CN", operatorName: "operator-1", isFinance: true },
+      "/operator/categories",
+    );
+    expect(navLink(finance, "/operator/audit-log")?.name).toBe("审计记录");
+  });
+
+  it("/operator/audit-log：audit-log 项是当前项，其余项都不高亮（general）", () => {
+    const html = renderLayout(
+      { lang: "en", operatorName: "operator-2", isFinance: false },
+      "/operator/audit-log",
+    );
+
+    // 侧栏整表按元素比对：当前项恰好一个且是 audit-log，config 不高亮一并断言到。
+    expect(
+      navLinks(html).map((link) => [link.href, link.current]),
+    ).toEqual([
+      ["/operator/jobs", false],
+      ["/operator/credentials", false],
+      ["/operator/identity", false],
+      ["/operator/disputes", false],
+      ["/operator/warranty-claims", false],
+      ["/operator/workers", false],
+      ["/operator/audit-log", true],
+      ["/operator/categories", false],
+    ]);
+  });
+
+  it("/operator/audit-log?page=2：翻页时 audit-log 项仍是当前项（finance）", () => {
+    const html = renderLayout(
+      { lang: "en", operatorName: "operator-1", isFinance: true },
+      "/operator/audit-log?page=2",
+    );
+
+    expect(navLink(html, "/operator/audit-log")!.current).toBe(true);
+    expect(navLink(html, "/operator/categories")!.current).toBe(false);
   });
 });
 
