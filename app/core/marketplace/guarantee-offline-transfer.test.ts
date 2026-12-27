@@ -545,7 +545,7 @@ describe("recordGuaranteeOfflineTransfer：「今天」按 Pacific/Auckland 算"
   it("Auckland 明天（2026-06-06）：invalidInput 带 transferDate，登记表不变", async () => {
     const { clock, repo, marketplace, notifier } = setup();
     clock.set(SPLIT_DAY);
-    const jobId = randomUUID();
+    const jobId = (await seedJob(repo)).id;
     const entryId = await seedGuaranteeEntry(repo, jobId);
     await seedRefund(repo, entryId, jobId, "failed");
 
@@ -563,6 +563,7 @@ describe("recordGuaranteeOfflineTransfer：「今天」按 Pacific/Auckland 算"
 
     expectInvalidField(error, "transferDate");
     expect(await repo.listGuaranteeOfflineTransfers([jobId])).toEqual([]);
+    expect(notifier.items).toHaveLength(0);
   });
 });
 
@@ -571,7 +572,7 @@ describe("recordGuaranteeOfflineTransfer：拒绝时登记表不变", () => {
     "有退款最新事件是 %s：pending",
     async (status) => {
       const { repo, marketplace, notifier } = setup();
-      const jobId = randomUUID();
+      const jobId = (await seedJob(repo)).id;
       const entryId = await seedGuaranteeEntry(repo, jobId);
       await seedRefund(repo, entryId, jobId, "failed");
       await seedRefund(repo, entryId, jobId, status, {
@@ -592,7 +593,7 @@ describe("recordGuaranteeOfflineTransfer：拒绝时登记表不变", () => {
 
   it("退款还没有任何事件（最新状态 null）：pending（#3056 决定 1）", async () => {
     const { repo, marketplace, notifier } = setup();
-    const jobId = randomUUID();
+    const jobId = (await seedJob(repo)).id;
     const entryId = await seedGuaranteeEntry(repo, jobId);
     await seedRefund(repo, entryId, jobId, null);
     await expectRejected(
@@ -608,7 +609,7 @@ describe("recordGuaranteeOfflineTransfer：拒绝时登记表不变", () => {
 
   it("全部 succeeded：notFailed", async () => {
     const { repo, marketplace, notifier } = setup();
-    const jobId = randomUUID();
+    const jobId = (await seedJob(repo)).id;
     const entryId = await seedGuaranteeEntry(repo, jobId);
     await seedRefund(repo, entryId, jobId, "succeeded");
     await expectRejected(
@@ -623,7 +624,7 @@ describe("recordGuaranteeOfflineTransfer：拒绝时登记表不变", () => {
 
   it("没有网关记录：notFailed", async () => {
     const { repo, marketplace, notifier } = setup();
-    const jobId = randomUUID();
+    const jobId = (await seedJob(repo)).id;
     const entryId = await seedGuaranteeEntry(repo, jobId);
     await expectRejected(
       marketplace,
@@ -638,7 +639,7 @@ describe("recordGuaranteeOfflineTransfer：拒绝时登记表不变", () => {
 
   it("已作废待重派：notFailed", async () => {
     const { repo, marketplace, notifier } = setup();
-    const jobId = randomUUID();
+    const jobId = (await seedJob(repo)).id;
     const entryId = await seedGuaranteeEntry(repo, jobId);
     const refundId = await seedRefund(repo, entryId, jobId, "failed");
     expect(
@@ -662,7 +663,7 @@ describe("recordGuaranteeOfflineTransfer：拒绝时登记表不变", () => {
 
   it("GUARANTEE → PAYABLE 的分录：notGuarantee", async () => {
     const { repo, marketplace, notifier } = setup();
-    const jobId = randomUUID();
+    const jobId = (await seedJob(repo)).id;
     const entryId = (
       await repo.appendLedgerEntry({
         at: NOW,
@@ -686,7 +687,7 @@ describe("recordGuaranteeOfflineTransfer：拒绝时登记表不变", () => {
 
   it("SECURED → REQUESTER 的 Job 价格退款分录：notGuarantee", async () => {
     const { repo, marketplace, notifier } = setup();
-    const jobId = randomUUID();
+    const jobId = (await seedJob(repo)).id;
     const entryId = (
       await repo.appendLedgerEntry({
         at: NOW,
@@ -710,14 +711,17 @@ describe("recordGuaranteeOfflineTransfer：拒绝时登记表不变", () => {
 
   it("别的 Job 的分录：notGuarantee", async () => {
     const { repo, marketplace, notifier } = setup();
-    const entryJobId = randomUUID();
+    const entryJobId = (await seedJob(repo)).id;
     const entryId = await seedGuaranteeEntry(repo, entryJobId);
     await seedRefund(repo, entryId, entryJobId, "failed");
     await expectRejected(
       marketplace,
       repo,
       notifier,
-      transferInput({ jobId: randomUUID(), ledgerEntryId: entryId }),
+      transferInput({
+        jobId: (await seedJob(repo)).id,
+        ledgerEntryId: entryId,
+      }),
       "notGuarantee",
       entryJobId,
     );
@@ -725,7 +729,7 @@ describe("recordGuaranteeOfflineTransfer：拒绝时登记表不变", () => {
 
   it("不存在的分录：notGuarantee", async () => {
     const { repo, marketplace, notifier } = setup();
-    const jobId = randomUUID();
+    const jobId = (await seedJob(repo)).id;
     await expectRejected(
       marketplace,
       repo,
@@ -738,7 +742,7 @@ describe("recordGuaranteeOfflineTransfer：拒绝时登记表不变", () => {
 
   it("transferDate 晚于 Auckland 今天：invalidInput 带 transferDate（today 按调用时的时钟算）", async () => {
     const { repo, marketplace, notifier } = setup();
-    const jobId = randomUUID();
+    const jobId = (await seedJob(repo)).id;
     const entryId = await seedGuaranteeEntry(repo, jobId);
     await expectRejected(
       marketplace,
