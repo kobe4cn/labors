@@ -193,7 +193,7 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // 免责退出（#3130）：徽章文案（withdrawn 且 Job 已 cancelled、
   // variations[].withdrawnAt 有值）；徽章下的 Call-out 行与被发单方取消
   // 共用下一行的 worker.assignment.cancelled.callOut。
-  "worker.assignment.status.withdrewPenaltyFree": "已免责退出 · Job 已取消",
+  "worker.assignment.status.withdrewPenaltyFree": "已免责退出 · 工单已取消",
   "worker.assignment.cancelled.callOut": "Call-out Fee：{amount} 已计入收入",
   // 到场签到 / 完工凭证（#320）
   "worker.assignment.checkIn.title": "到场签到",

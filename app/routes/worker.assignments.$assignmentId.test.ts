@@ -6184,7 +6184,7 @@ function renderPage(
      *  （旧用例徽章照旧 Withdrawn、不渲染 Call-out 行）。 */
     cancelledByRequester?: boolean;
     cancelledCallOutFee?: string | null;
-    /** #3130 免责退出且 Job 已取消：徽章换「已免责退出 · Job 已取消」
+    /** #3130 免责退出且 Job 已取消：徽章换「已免责退出 · 工单已取消」
      *  的开关；缺省 false（旧用例徽章照旧）。与 cancelledByRequester
      *  互斥，共用同一行 Call-out。 */
     withdrewPenaltyFree?: boolean;
@@ -12184,7 +12184,7 @@ describe("/worker/assignments/:assignmentId loader：被发单方取消（#3027�
 
     expect(result.status).toBe("withdrawn");
     // withdrawnAt 守卫分开两类 withdrawn（#3130）：免责退出不算
-    // 「发单方已取消」，换「已免责退出 · Job 已取消」。
+    // 「发单方已取消」，换「已免责退出 · 工单已取消」。
     expect(result.cancelledByRequester).toBe(false);
     expect(result.withdrewPenaltyFree).toBe(true);
     // 金额与账本实付（上面的 paidCallOutFee = 4000）、收入页同源。
@@ -12285,11 +12285,11 @@ describe("/worker/assignments/:assignmentId 页面：免责退出且 Job 已取�
     },
     {
       lang: "zh-CN" as const,
-      badge: "已免责退出 · Job 已取消",
+      badge: "已免责退出 · 工单已取消",
       callOut: "Call-out Fee：NZ$40.00 已计入收入",
     },
   ])(
-    "免责退出且 Job 已取消（$lang）：徽章换「已免责退出 · Job 已取消」、徽章下另起一行 Call-out 金额，外观仍是 withdrawn 的灰叉",
+    "免责退出且 Job 已取消（$lang）：徽章换「已免责退出 · 工单已取消」、徽章下另起一行 Call-out 金额，外观仍是 withdrawn 的灰叉",
     async ({ lang, badge, callOut }) => {
       const { Page } = await loadAssignment();
       const html = renderPage(Page, {

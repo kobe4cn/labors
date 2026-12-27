@@ -248,8 +248,6 @@ describe("i18n 字典", () => {
   // 英文术语；Dispute、Variation、Tier、Reliability、Credential、Service
   // Area 等保留的专有词不匹配。按词扫描，避免子串误伤（如 Grabed）；
   // 不分大小写、带复数和动词变形（Jobs、job、Grabbed、Check-ins）。
-  // terms.ts 的允许清单（(key, term) 成对、带理由）按对放行（写法同上面
-  // #1168 的 Requester 扫描）：命中的词减去放行的词之后必须为空。
   it("Worker 字典的 zh-CN 值不含 Job / Worker / Requester / Operator / Assignment / Grab / Payout / Check-in（#1171）", () => {
     const scoped = Object.entries(dictionaries["zh-CN"]).filter(([key]) =>
       key.startsWith("worker."),
@@ -257,20 +255,13 @@ describe("i18n 字典", () => {
     expect(scoped.length).toBeGreaterThan(0);
     for (const [key, raw] of scoped) {
       // 保留英文的专有词（terms.ts ZH_CN_KEPT_ENGLISH，如 Auto-Grab Rule）先剔掉再扫。
-      const stripped = ZH_CN_KEPT_ENGLISH.reduce(
+      const message = ZH_CN_KEPT_ENGLISH.reduce(
         (text, term) => text.split(term).join(" "),
         raw,
       );
-      const hits = new Set(
-        stripped.match(
-          /\b(jobs?|workers?|requesters?|operators?|assignments?|grab(?:s|bed|bing)?|payouts?|check-?ins?)\b/gi,
-        ) ?? [],
+      expect(message, `${key} 仍含英文术语`).not.toMatch(
+        /\b(jobs?|workers?|requesters?|operators?|assignments?|grab(?:s|bed|bing)?|payouts?|check-?ins?)\b/i,
       );
-      const allowed = new Set(
-        ZH_CN_TERM_ALLOWLIST.filter((a) => a.key === key).map((a) => a.term),
-      );
-      const remaining = [...hits].filter((term) => !allowed.has(term));
-      expect(remaining, `${key} 仍含英文术语`).toEqual([]);
     }
   });
 
@@ -292,11 +283,10 @@ describe("i18n 字典", () => {
         "改动太大，请让发单方另发一张工单。",
       ],
       ["worker.me.reliability.disputeLoss", "Dispute 败诉"],
-      // #3130 免责退出徽章：票面原文「已免责退出 · Job 已取消」（Job 按
-      // terms.ts 的 ZH_CN_TERM_ALLOWLIST 放行，别译成「工单」）。
+      // #3130 免责退出徽章：Job 按译名表译成「工单」。
       [
         "worker.assignment.status.withdrewPenaltyFree",
-        "已免责退出 · Job 已取消",
+        "已免责退出 · 工单已取消",
       ],
       ["common.nav.operator.disputes", "Dispute"],
     ];

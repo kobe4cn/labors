@@ -651,7 +651,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 免责退出（#3130）：withdrawnAt 守卫把它排除在 cancelledByRequester
   // 之外的那一类——同样是 withdrawn + Job 已 cancelled（#403 的免责退出
   // 同事务转 cancelled），但原因是 Variation 被拒后工人自己退出。显示
-  // 「已免责退出 · Job 已取消」，Call-out 行与被发单方取消同一行文案、
+  // 「已免责退出 · 工单已取消」，Call-out 行与被发单方取消同一行文案、
   // 同一金额来源。
   const withdrewPenaltyFree =
     assignment.status === "withdrawn" &&
@@ -779,7 +779,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // 被发单方取消（#3027）：徽章换「发单方已取消」的开关，与徽章下
     // Call-out 行的金额（已 formatNzd；null 不渲染行）。
     cancelledByRequester,
-    // 免责退出（#3130）：徽章换「已免责退出 · Job 已取消」的开关，
+    // 免责退出（#3130）：徽章换「已免责退出 · 工单已取消」的开关，
     // 与 cancelledByRequester 互斥（withdrawnAt 守卫分开两类 withdrawn）。
     withdrewPenaltyFree,
     cancelledCallOutFee,
@@ -2169,7 +2169,7 @@ export default function WorkerAssignmentPage() {
     badgeLabel = t(lang, "worker.assignment.status.cancelledByRequester");
   } else if (withdrewPenaltyFree) {
     // 免责退出（#3130）：灰叉的 Withdrawn 读不出「Job 已取消」与
-    // Call-out 已入账，换成「已免责退出 · Job 已取消」；徽章下的
+    // Call-out 已入账，换成「已免责退出 · 工单已取消」；徽章下的
     // Call-out 行与被发单方取消共用（cancelledCallOutFee 同源）。外观
     // （withdrawn 的色调与 XCircle 图标）不变，只换 label。
     badgeLabel = t(lang, "worker.assignment.status.withdrewPenaltyFree");

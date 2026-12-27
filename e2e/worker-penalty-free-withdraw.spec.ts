@@ -3,7 +3,7 @@
 //（Assignment withdrawn、Job 同事务 cancelled，账本 Call-out Fee 40.00
 // 进 PAYABLE、其余退发单方）。之后 Worker 再打开该 Assignment 详情，
 // 徽章从灰叉的「Withdrawn」换成「Withdrawn without penalty · Job
-// cancelled」（zh「已免责退出 · Job 已取消」），徽章下另起一行
+// cancelled」（zh「已免责退出 · 工单已取消」），徽章下另起一行
 // 「Call-out Fee：NZ$X 已计入收入」——金额按账本实付（直接从账本读出来
 // 用 formatNzd 拼期望串，与收入页同一口径），文案是票面原文。中英文都
 // 按元素断言（h1 里的 StatusBadge、恰好一条 Call-out 行）；最后 iPhone 15
@@ -47,7 +47,7 @@ const WITHDRAWN_TITLE = "E2E penalty free withdraw display job";
 /** 徽章文案（worker.assignment.status.withdrewPenaltyFree）。 */
 const PENALTY_FREE_BADGE = {
   en: "Withdrawn without penalty · Job cancelled",
-  "zh-CN": "已免责退出 · Job 已取消",
+  "zh-CN": "已免责退出 · 工单已取消",
 } as const;
 
 /** 票面指定的两台手机（DPR 对应物理像素断言，写法同
@@ -204,7 +204,7 @@ test.describe.serial("免责退出显示场景（#3130）", () => {
     workerState = await loginAndSaveState(browser, WORKER_PHONE, "/");
   });
 
-  test("免责退出且 Job 已取消：徽章换成「已免责退出 · Job 已取消」，Call-out 行金额与账本实付一致（中英）（#3130）", async ({
+  test("免责退出且 Job 已取消：徽章换成「已免责退出 · 工单已取消」，Call-out 行金额与账本实付一致（中英）（#3130）", async ({
     browser,
   }) => {
     await withContext(
@@ -263,13 +263,15 @@ test.describe.serial("免责退出显示场景（#3130）", () => {
         { viewport: device.viewport, dpr: device.dpr, storageState: workerState },
         async (page) => {
           await page.goto(detailPath);
-          await switchLang(page, "en", detailPath);
-          await expect(page.locator("html")).toHaveAttribute("lang", "en");
+          // 截图用中文（徽章「已免责退出 · 工单已取消」与中文 Call-out 行）。
+          await switchLang(page, "zh-CN", detailPath);
+          await page.goto(detailPath);
+          await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
           const badge = statusBadge(page);
-          await expect(badge).toHaveText(PENALTY_FREE_BADGE.en);
+          await expect(badge).toHaveText(PENALTY_FREE_BADGE["zh-CN"]);
           const line = callOutLine(
             page,
-            `Call-out Fee ${formatNzd(paidFee, "en")} credited to your earnings`,
+            `Call-out Fee：${formatNzd(paidFee, "zh-CN")} 已计入收入`,
           );
           await expect(line).toHaveCount(1);
           await expect(line).toBeInViewport();

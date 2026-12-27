@@ -74,14 +74,7 @@ export const ZH_CN_TERM_ALLOWLIST: readonly {
   key: MessageKey;
   term: string;
   reason: string;
-}[] = [
-  {
-    key: "worker.assignment.status.withdrewPenaltyFree",
-    term: "Job",
-    reason:
-      "#3130 票面指定徽章原文「已免责退出 · Job 已取消」（中英文同款，英文为 Withdrawn without penalty · Job cancelled），保留 Job",
-  },
-];
+}[] = [];
 
 /** 正则元字符转义：术语按字面匹配（`-`、空格、括号都不当语法）。 */
 function escapeRegExp(term: string): string {
