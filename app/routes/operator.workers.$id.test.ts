@@ -16,6 +16,7 @@ import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/operator.workers.$id";
+import { InMemoryAuditLog } from "../core/audit-log";
 import type { InMemoryDisputeStore } from "../core/dispute";
 import type { FakeClock } from "../core/fakes";
 import { InMemoryRepository } from "../core/fakes";
@@ -52,6 +53,7 @@ const state = vi.hoisted(() => ({
   // 造不同日期的事件；工厂现建，beforeEach 重置。
   disputeStore: undefined as InMemoryDisputeStore | undefined,
   clock: undefined as FakeClock | undefined,
+  audit: undefined as InstanceType<typeof InMemoryAuditLog> | undefined,
 }));
 
 vi.mock("../db/repository.server", async () => {
@@ -104,6 +106,15 @@ async function loadRoute() {
   return { route, commitLogin };
 }
 
+// 审计换成内存实现（#3100）：不 mock 会经 audit-log.server 连真实库。
+vi.mock("../core/audit-log.server", async () => {
+  const { InMemoryAuditLog } = await import("../core/audit-log");
+  return {
+    getServerAuditLog: () =>
+      (state.audit ??= new InMemoryAuditLog({ now: () => new Date() })),
+  };
+});
+
 // 详情页只按 id 查，clock 只影响 core 里「生效中」的判定路径；固定它
 // 与列表页测试同一个时刻，免得读数随真实时间漂。
 const NOW = new Date("2026-12-11T05:00:00Z");
@@ -116,6 +127,9 @@ beforeEach(() => {
   // #2820：时钟与 Dispute 存储由 marketplace.server 的工厂现建，每例重置。
   state.disputeStore = undefined;
   state.clock = undefined;
+  // 审计单例直接建（同 operator.audit-log.test.ts）：mock 里的 ??= 与这
+  // 里共用同一份；now 走 fake timers，发生时刻有确定值。
+  state.audit = new InMemoryAuditLog({ now: () => new Date() });
   // 解密真密文用开发密钥（同 operator.identity.test.ts）；假密文的用例
   // 走「无法解密」路径，不依赖这份配置。
   vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", DEV_BANK_ACCOUNT_ENCRYPTION_KEYS);
@@ -2302,5 +2316,122 @@ describe("/operator/workers/:id action：调查中标记", () => {
     expect((noSourceCaught as Response).status).toBe(403);
 
     expect((await currentHold())?.reason).toBe("Original hold");
+  });
+});
+
+describe("/operator/workers/:id action：调查中标记的审计（#3100）", () => {
+  function actionArgs(
+    body: BodyInit | FormData,
+    id = WORKER_ID,
+    headers: Record<string, string> = {},
+  ): Route.ActionArgs {
+    return {
+      request: new Request(`http://x/operator/workers/${id}`, {
+        method: "post",
+        body: body as BodyInit,
+        headers: { Origin: "http://x", ...headers },
+      }),
+      context: {},
+      params: { id },
+    } as Route.ActionArgs;
+  }
+
+  function setForm(reason: string): FormData {
+    const form = new FormData();
+    form.set("intent", "set");
+    form.set("reason", reason);
+    return form;
+  }
+
+  function clearForm(): FormData {
+    const form = new FormData();
+    form.set("intent", "clear");
+    return form;
+  }
+
+  async function auditRows() {
+    const page = await state.audit!.list({}, { page: 1, pageSize: 50 });
+    return { page, rows: page.rows };
+  }
+
+  it("标记成功：写恰好一条审计，操作人是登录 Operator、主体与对象都是该 Worker、平台范围、原因是 trim 后落库的那份", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const response = (await route.action(
+      actionArgs(setForm("  Dispute under investigation  "), WORKER_ID, {
+        Cookie: cookie,
+      }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const { page, rows } = await auditRows();
+    expect(page.total).toBe(1);
+    expect(rows[0]!.actor).toEqual({ kind: "user", userId: "operator-test" });
+    expect(rows[0]!.action).toBe("retentionHold.set");
+    expect(rows[0]!.subject).toEqual({ type: "user", id: WORKER_ID });
+    expect(rows[0]!.object).toEqual({ type: "retentionHold", id: WORKER_ID });
+    expect(rows[0]!.scopeOrganizationId).toBeNull();
+    expect(rows[0]!.reason).toBe("Dispute under investigation");
+    expect(rows[0]!.occurredAt).toEqual(NOW);
+  });
+
+  it("取消成功：写恰好一条 retentionHold.clear 审计、无理由；标记 + 取消之后两条都在，clear 那条仍查得到操作人与 workerId（取消是硬删，审计是唯一留痕）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    const cookie = await loginOperator(commitLogin, "general");
+
+    await route.action(
+      actionArgs(setForm("Dispute under investigation"), WORKER_ID, {
+        Cookie: cookie,
+      }),
+    );
+    const response = (await route.action(
+      actionArgs(clearForm(), WORKER_ID, { Cookie: cookie }),
+    )) as Response;
+    expect(response.status).toBe(302);
+    // hold 已硬删，但审计里仍有两条。
+    expect(await state.identityStore!.retentionHoldFor(WORKER_ID)).toBeNull();
+
+    const { page, rows } = await auditRows();
+    expect(page.total).toBe(2);
+    const clear = rows.find((row) => row.action === "retentionHold.clear")!;
+    expect(clear).toBeDefined();
+    expect(clear.actor).toEqual({ kind: "user", userId: "operator-test" });
+    expect(clear.subject).toEqual({ type: "user", id: WORKER_ID });
+    expect(clear.object).toEqual({ type: "retentionHold", id: WORKER_ID });
+    expect(clear.scopeOrganizationId).toBeNull();
+    expect(clear.reason).toBeNull();
+    // set 那条不受取消影响，原因仍在。
+    const set = rows.find((row) => row.action === "retentionHold.set")!;
+    expect(set.reason).toBe("Dispute under investigation");
+  });
+
+  it("被挡不写审计：原因校验失败（400）、目标不是 Worker（404）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    // 存在但不是 Worker：统一 404，这里显式建一个 Requester 走这一支。
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const badReason = (await route.action(
+      actionArgs(setForm("bad\u0000reason"), WORKER_ID, { Cookie: cookie }),
+    )) as { init: ResponseInit };
+    expect(badReason.init.status).toBe(400);
+
+    const notWorker = await catchThrown(() =>
+      route.action(
+        actionArgs(clearForm(), "requester-1", { Cookie: cookie }),
+      ),
+    );
+    expect((notWorker as { init?: ResponseInit }).init?.status).toBe(404);
+
+    const { page } = await auditRows();
+    expect(page.total).toBe(0);
   });
 });

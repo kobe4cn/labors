@@ -22,6 +22,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 
 import type { Route } from "./+types/operator.identity";
+import { InMemoryAuditLog } from "../core/audit-log";
 import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
 import {
   MAX_IDENTITY_TEXT_LENGTH,
@@ -45,6 +46,7 @@ const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
   notifier: undefined as FakeNotifier | undefined,
   identityStore: undefined as InMemoryIdentityVerificationStore | undefined,
+  audit: undefined as InstanceType<typeof InMemoryAuditLog> | undefined,
 }));
 
 vi.mock("../db/repository.server", async () => {
@@ -67,6 +69,15 @@ vi.mock("../core/marketplace.server", async () => {
     getServerNotifier: () => (state.notifier ??= new FakeNotifier()),
     getServerIdentityVerificationStore: () =>
       (state.identityStore ??= new InMemoryIdentityVerificationStore()),
+  };
+});
+
+// 审计换成内存实现（#3100）：不 mock 会经 audit-log.server 连真实库。
+vi.mock("../core/audit-log.server", async () => {
+  const { InMemoryAuditLog } = await import("../core/audit-log");
+  return {
+    getServerAuditLog: () =>
+      (state.audit ??= new InMemoryAuditLog({ now: () => new Date() })),
   };
 });
 
@@ -234,6 +245,9 @@ beforeEach(() => {
   // 「没发通知」时也要能列出空列表。
   state.notifier = new FakeNotifier();
   state.identityStore = new InMemoryIdentityVerificationStore();
+  // 审计单例直接建（同 operator.audit-log.test.ts）：mock 里的 ??= 与这
+  // 里共用同一份；now 走 fake timers，发生时刻有确定值。
+  state.audit = new InMemoryAuditLog({ now: () => new Date() });
   vi.stubEnv("BANK_ACCOUNT_ENCRYPTION_KEYS", DEV_BANK_ACCOUNT_ENCRYPTION_KEYS);
 });
 
@@ -1887,5 +1901,109 @@ describe("/operator/identity action：门禁", () => {
     expect(await state.notifier!.listFor("worker-1", { limit: 50 })).toEqual(
       [],
     );
+  });
+});
+
+describe("/operator/identity action：审计（#3100）", () => {
+  it("通过成功：写恰好一条审计，操作人是登录 Operator、主体是 Worker、对象是核验 id、平台范围、无理由", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const created = await seedPending();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const response = (await route.action(
+      actionArgs(approveForm(created.id), { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const page = await state.audit!.list({}, { page: 1, pageSize: 50 });
+    expect(page.total).toBe(1);
+    const row = page.rows[0]!;
+    expect(row.actor).toEqual({ kind: "user", userId: "operator-test" });
+    expect(row.action).toBe("identity.approve");
+    expect(row.subject).toEqual({ type: "user", id: "worker-1" });
+    expect(row.object).toEqual({
+      type: "identityVerification",
+      id: created.id,
+    });
+    expect(row.scopeOrganizationId).toBeNull();
+    expect(row.reason).toBeNull();
+    expect(row.occurredAt).toEqual(NOW);
+  });
+
+  it("驳回成功：写恰好一条审计，理由是 trim 后落库的驳回理由，字段与通过同一套（动作码 identity.reject）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const created = await seedPending();
+    const cookie = await loginOperator(commitLogin, "finance");
+
+    const response = (await route.action(
+      actionArgs(rejectForm(created.id, "  Photo is blurry  "), {
+        Cookie: cookie,
+      }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const page = await state.audit!.list({}, { page: 1, pageSize: 50 });
+    expect(page.total).toBe(1);
+    const row = page.rows[0]!;
+    expect(row.actor).toEqual({ kind: "user", userId: "operator-test" });
+    expect(row.action).toBe("identity.reject");
+    expect(row.subject).toEqual({ type: "user", id: "worker-1" });
+    expect(row.object).toEqual({
+      type: "identityVerification",
+      id: created.id,
+    });
+    expect(row.scopeOrganizationId).toBeNull();
+    expect(row.reason).toBe("Photo is blurry");
+  });
+
+  it("被拒不写审计：通过表单缺法定姓名（400）、记录已不是待审（409）、记录不存在（409）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedPending();
+    // 已不是待审：直接种一条已驳回记录，不经 action（经 action 会写审计）。
+    await state.identityStore!.review("idv-1", {
+      verified: false,
+      reason: "first",
+      reviewerId: "operator-a",
+      at: NOW,
+    });
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const missingName = approveForm("idv-1", { legalName: " " });
+    const missingNameResult = (await route.action(
+      actionArgs(missingName, { Cookie: cookie }),
+    )) as { init: ResponseInit };
+    expect(missingNameResult.init.status).toBe(400);
+
+    const again = rejectForm("idv-1", "second");
+    const againResult = (await route.action(
+      actionArgs(again, { Cookie: cookie }),
+    )) as { init: ResponseInit };
+    expect(againResult.init.status).toBe(409);
+
+    const missing = rejectForm("idv-missing");
+    const missingResult = (await route.action(
+      actionArgs(missing, { Cookie: cookie }),
+    )) as { init: ResponseInit };
+    expect(missingResult.init.status).toBe(409);
+
+    const page = await state.audit!.list({}, { page: 1, pageSize: 50 });
+    expect(page.total).toBe(0);
+    expect(page.rows).toEqual([]);
+  });
+
+  it("驳回理由不合法（控制字符）：400 且不写审计", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const created = await seedPending();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const result = (await route.action(
+      actionArgs(rejectForm(created.id, "blurry\u0000photo"), {
+        Cookie: cookie,
+      }),
+    )) as { init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    const page = await state.audit!.list({}, { page: 1, pageSize: 50 });
+    expect(page.total).toBe(0);
   });
 });
