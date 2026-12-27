@@ -4961,7 +4961,7 @@ describe("/operator/disputes/:assignmentId action：6 个命令补写审计（#3
 
   // —— 拒绝路径不写审计（验收标准）：门禁 403 与业务拒绝 409。fn 在
   // runAudited 里抛错 → 事务回滚、审计一条不落。
-  it("general 运营 intent=confirm 被财务门禁挡下（403）：不写审计", async () => {
+  it.each(["confirm", "rejectVerdict"] as const)("general 运营 intent=%s 被财务门禁挡下（403）：不写审计", async (intent) => {
     const { route } = await loadRoute();
     const assignmentId = await seedDisputedAssignment();
     await financeCookie();
@@ -4973,7 +4973,7 @@ describe("/operator/disputes/:assignmentId action：6 个命令补写审计（#3
         actionArgs(
           assignmentId,
           verdictForm({
-            intent: "confirm",
+            intent,
             omitPercent: true,
             submittedAt: submittedAt.toISOString(),
           }),
@@ -4983,6 +4983,20 @@ describe("/operator/disputes/:assignmentId action：6 个命令补写审计（#3
     );
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    await expectAuditEmpty();
+  });
+
+  it.each([
+    ["confirm 缺 submittedAt", { intent: "confirm", omitPercent: true }],
+    ["rejectVerdict 缺 submittedAt", { intent: "rejectVerdict", omitPercent: true }],
+    ["split 比例非法", { intent: "split", workerPercent: "abc" }],
+    ["revokeBadFaith 理由为空", { intent: "revokeBadFaith", omitPercent: true }],
+  ] as const)("表单校验失败（400，%s）：不写审计", async (_label, fields) => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await financeCookie();
+    const result = await route.action(actionArgs(assignmentId, verdictForm(fields), { Cookie: cookie }));
+    expect((result as { init?: ResponseInit }).init?.status).toBe(400);
     await expectAuditEmpty();
   });
 
