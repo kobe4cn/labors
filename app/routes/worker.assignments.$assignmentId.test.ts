@@ -3546,6 +3546,110 @@ describe("/worker/assignments/:assignmentId shouldRevalidate（#3133 网络中�
   });
 });
 
+// clientAction（#3217）：中断结果带 intent / claimId，页面按表单显示提示。
+// serverAction 用假实现代替（真的会发 fetch）：断网抛 TypeError、其余
+// 原样抛出或返回——断开这段的行为本身由 #3082 的 withNetworkError 单测
+// 与 e2e（form-network-error-g3）守住，这里只锁「带 intent 的返回形状」
+// 与「不重放」。
+describe("/worker/assignments/:assignmentId clientAction：网络中断按 intent 区分（#3217）", () => {
+  function clientArgs(
+    form: FormData,
+    serverAction: () => Promise<unknown>,
+  ): Route.ClientActionArgs {
+    return {
+      request: new Request("http://x/worker/assignments/a1.data", {
+        method: "POST",
+        body: form,
+      }),
+      serverAction,
+    } as unknown as Route.ClientActionArgs;
+  }
+
+  it("断网（serverAction 抛 TypeError）：返回带 intent 的中断结果，只调一次不重放", async () => {
+    const { clientAction } = await import(
+      "./worker.assignments.$assignmentId"
+    );
+    const form = new FormData();
+    form.set("intent", "evidence");
+    const serverAction = vi.fn(async () => {
+      throw new TypeError("Failed to fetch");
+    });
+    expect(await clientAction(clientArgs(form, serverAction))).toEqual({
+      networkError: true,
+      intent: "evidence",
+      claimId: undefined,
+    });
+    // 不自动重试、不重放 POST：fetch（这里用 serverAction 代替）失败即
+    // 返回，没有第二次调用。
+    expect(serverAction).toHaveBeenCalledTimes(1);
+  });
+
+  it("返修提交（submitWarrantyRepair）带 claimId：中断结果带同一个 claimId", async () => {
+    const { clientAction } = await import(
+      "./worker.assignments.$assignmentId"
+    );
+    const form = new FormData();
+    form.set("intent", "submitWarrantyRepair");
+    form.set("claimId", "claim-1");
+    expect(
+      await clientAction(
+        clientArgs(form, async () => {
+          throw new TypeError("Failed to fetch");
+        }),
+      ),
+    ).toMatchObject({
+      networkError: true,
+      intent: "submitWarrantyRepair",
+      claimId: "claim-1",
+    });
+  });
+
+  it("intent 读不出（没有请求体的手工请求）：中断结果 intent / claimId 为 undefined", async () => {
+    const { clientAction } = await import(
+      "./worker.assignments.$assignmentId"
+    );
+    expect(
+      await clientAction({
+        request: new Request("http://x/worker/assignments/a1.data"),
+        serverAction: async () => {
+          throw new TypeError("Failed to fetch");
+        },
+      } as unknown as Route.ClientActionArgs),
+    ).toEqual({
+      networkError: true,
+      intent: undefined,
+      claimId: undefined,
+    });
+  });
+
+  it("serverAction 正常返回：原样返回，不带 networkError 键", async () => {
+    const { clientAction } = await import(
+      "./worker.assignments.$assignmentId"
+    );
+    const form = new FormData();
+    form.set("intent", "checkIn");
+    const serverResult = { ok: true };
+    expect(
+      await clientAction(clientArgs(form, async () => serverResult)),
+    ).toBe(serverResult);
+  });
+
+  it("serverAction 抛 403 Response（跨站等）：原样抛出，服务端行为不变", async () => {
+    const { clientAction } = await import(
+      "./worker.assignments.$assignmentId"
+    );
+    const form = new FormData();
+    form.set("intent", "evidence");
+    await expect(
+      clientAction(
+        clientArgs(form, async () => {
+          throw new Response("", { status: 403 });
+        }),
+      ),
+    ).rejects.toMatchObject({ status: 403 });
+  });
+});
+
 describe("/worker/assignments/:assignmentId action：到场签到", () => {
   it("grabbed 上传照片：302 回详情，Assignment 推进到 checkedIn", async () => {
     const { action, commitLogin } = await loadAssignment();
