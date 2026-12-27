@@ -21,6 +21,7 @@ import type {
   Rating,
   RatingSide,
   TierRule,
+  TimeWindow,
   TopUp,
   Variation,
   WorkerTierStats,
@@ -550,6 +551,47 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
     return grabs.sort(
       (a, b) => a.autoGrabbedAt.getTime() - b.autoGrabbedAt.getTime(),
     );
+  }
+
+  async listInProgressAssignmentWindows(
+    workerId: string,
+  ): Promise<
+    Array<{
+      assignmentId: string;
+      jobId: string;
+      title: string;
+      timeWindow: TimeWindow;
+    }>
+  > {
+    // 单次遍历（#1101：不随数据量分次查）；this.assignments 本就按写入
+    // 顺序（即 PG 的 seq）排列，与 PG 的 orderBy(seq) 一致。timeWindow
+    // 深拷贝（同 listAutoGrabsSince 的 Date 拷贝），不把内部态漏出去。
+    const windows: Array<{
+      assignmentId: string;
+      jobId: string;
+      title: string;
+      timeWindow: TimeWindow;
+    }> = [];
+    for (const assignment of this.assignments) {
+      if (
+        assignment.workerId !== workerId ||
+        !IN_PROGRESS_STATUSES.includes(assignment.status)
+      ) {
+        continue;
+      }
+      const job = this.jobs.get(assignment.jobId);
+      if (job === undefined) continue;
+      windows.push({
+        assignmentId: assignment.id,
+        jobId: assignment.jobId,
+        title: job.title,
+        timeWindow: {
+          start: new Date(job.timeWindow.start),
+          end: new Date(job.timeWindow.end),
+        },
+      });
+    }
+    return windows;
   }
 
   async listAbandonedWorkers(

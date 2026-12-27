@@ -84,6 +84,8 @@ async function setup(
     verifiedWorkers?: VerifiedWorkers;
     /** 工作权利门禁（#2758）：与 verifiedWorkers 二选一，注入后规则不再调 verifiedWorkers。 */
     workRights?: WorkRightsLookup;
+    /** 候选顺序的 tiebreak 随机源（autoGrabRule.random）：测试注入固定序列得到确定顺序。 */
+    random?: () => number;
   } = {},
 ) {
   const clock = new FakeClock(NOW);
@@ -137,6 +139,7 @@ async function setup(
         }),
         verifiedWorkers: options.verifiedWorkers,
         workRights: options.workRights,
+        random: options.random,
       }),
     ],
   });
@@ -1938,5 +1941,86 @@ describe("autoGrabRule 跳过 Time Window 结束晚于签证到期日的 Job（#
     await marketplace.advanceToNow();
 
     expect(workRights).not.toHaveBeenCalled();
+  });
+});
+
+// slotMode availability（#3113）：跟随规则的 slot 条件按可工作时间判
+// （windowFitsAvailability，#3110），可工作时间随其他数据一轮批量读
+// 一次。Job 窗口 publishInput 的 START/END 是奥克兰 2026-12-11（周五）
+// 本地 11:00–12:00（day=5，日 key "2026-12-11"）。
+describe("autoGrabRule 按跟随规则的可工作时间筛候选（#3113）", () => {
+  /** 跟随规则：slotMode availability，其余字段同 ruleFor（days/startTime/
+      endTime 在跟随时不起作用，保留是让测试锁住「不看它们」）。 */
+  function availabilityRuleFor(workerId: string): AutoGrabRule {
+    return { ...ruleFor(workerId), slotMode: "availability" };
+  }
+
+  it("A 的时段覆盖 Job、B 的当天是不可用日期：只给 A 抢", async () => {
+    // 固定 tiebreak：第一次调用（A）拿 1、之后（B）拿 0 → B 排在 A 前。
+    // 这样「去掉 availability 筛选」时 B 会先试并抢走（grab 本身不查
+    // 可工作时间），测试确定变红，不靠默认顺序碰运气。
+    const random = vi.fn(() => 0).mockReturnValueOnce(1);
+    const { clock, repo, marketplace } = await setup({ random });
+    const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
+    const a = await workerWithProfile(repo, "+64210000002");
+    const b = await workerWithProfile(repo, "+64210000003");
+    for (const worker of [a, b]) {
+      // 10 单 5 分都是 skilled：不满足会被 newcomer 挡掉，测不到 availability。
+      await giveCompletedJobs(repo, worker.id, requester.id, 10, 5);
+      await repo.saveAutoGrabRule(availabilityRuleFor(worker.id));
+    }
+    // 两人 weekly 相同；只有 B 把当天标为不可用。B 必须有 weekly——
+    // weekly 为空时判不限制、不看不可用日期。
+    await repo.saveWorkerAvailability({
+      workerId: a.id,
+      weekly: [{ day: 5, start: "09:00", end: "18:00" }],
+      unavailableDates: [],
+    });
+    await repo.saveWorkerAvailability({
+      workerId: b.id,
+      weekly: [{ day: 5, start: "09:00", end: "18:00" }],
+      unavailableDates: ["2026-12-11"],
+    });
+    const job = await marketplace.publishJob(publishInput(requester.id));
+
+    clock.set(new Date(NOW.getTime() + MANUAL_DEADLINE_MS));
+    await marketplace.advanceToNow();
+
+    const rows = await assignmentsFor(repo, job.id);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ workerId: a.id, status: "grabbed" });
+    expect(rows[0]?.autoGrabbedAt).toBeDefined();
+    expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+  });
+
+  it("listWorkerAvailabilities 每轮只调一次，3 条跟随规则时仍是 1 次", async () => {
+    const { clock, repo, marketplace } = await setup();
+    const requester = await repo.createUser({ phone: "+64210000001", role: "requester" });
+    const workers = [
+      await workerWithProfile(repo, "+64210000002"),
+      await workerWithProfile(repo, "+64210000003"),
+      await workerWithProfile(repo, "+64210000004"),
+    ];
+    for (const worker of workers) {
+      await giveCompletedJobs(repo, worker.id, requester.id, 10, 5);
+      await repo.saveAutoGrabRule(availabilityRuleFor(worker.id));
+      await repo.saveWorkerAvailability({
+        workerId: worker.id,
+        weekly: [{ day: 5, start: "09:00", end: "18:00" }],
+        unavailableDates: [],
+      });
+    }
+    const job = await marketplace.publishJob(publishInput(requester.id));
+
+    const spy = vi.spyOn(repo, "listWorkerAvailabilities");
+    clock.set(new Date(NOW.getTime() + MANUAL_DEADLINE_MS));
+    await marketplace.advanceToNow();
+
+    expect(spy).toHaveBeenCalledTimes(1);
+    // 三人时段都覆盖 Job：照常成交一张（一轮流程不被批量读改变）。
+    const rows = await assignmentsFor(repo, job.id);
+    expect(rows).toHaveLength(1);
+    expect(workers.map((w) => w.id)).toContain(rows[0]?.workerId);
+    spy.mockRestore();
   });
 });

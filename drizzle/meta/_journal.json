@@ -750,6 +750,13 @@
       "when": 1798351133005,
       "tag": "0106_awesome_thundra",
       "breakpoints": true
+    },
+    {
+      "idx": 107,
+      "version": "7",
+      "when": 1798355611941,
+      "tag": "0107_lean_black_cat",
+      "breakpoints": true
     }
   ]
 }

@@ -51,7 +51,12 @@ import {
 import { VariationRejectedError } from "../variation-rejected";
 import { putPhoto, type MarketplaceContext, type PhotoUpload } from "./context";
 import { cancelRejectedVariationTopUps } from "./acceptance";
-import { noShowGraceFor, preconditionOf, recipientsFor } from "./shared";
+import {
+  currentAssignmentForJob,
+  noShowGraceFor,
+  preconditionOf,
+  recipientsFor,
+} from "./shared";
 // 目标必须是 Worker 账号的校验与错误（#2820 reliabilityDetailFor 照
 // workerBanHistory：形状 / 不存在 / 不是 Worker 都报 invalid_worker）。
 import { requireBanTarget } from "./worker-ban";
@@ -335,7 +340,10 @@ export interface AssignmentCommands {
    * abandonedAt 有值的，只取在用的那条，没有则 undefined。给查询门面裁
    * 剪地址用，Repository 端口上没有按 jobId 取的方法，不为此加。必须按
    * abandonedAt 筛、不能按 status：#402 免责退出和 #19 Grab 后取消也是
-   * withdrawn、不写 abandonedAt，那条仍是本 Job 的当前记录。
+   * withdrawn、不写 abandonedAt，那条仍是本 Job 的当前记录。No-show
+   * 行（withdrawn + noShowAt，不写 abandonedAt）同理；重新放出后被新
+   * Worker Grab，两条都在时取最新成交的那条（currentAssignmentForJob，
+   * #2602 / #3063）。
    */
   getAssignmentForJob(jobId: string): Promise<Assignment | undefined>;
   /**
@@ -1286,10 +1294,11 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
 
     async getAssignmentForJob(jobId) {
       // 只取在用的那条（接口注释）：abandonedAt 有值的是被放弃的旧
-      // 记录，重新 Grab 后另有新的一条在用。
-      return (await repo.listAssignments()).find(
-        (a) => a.jobId === jobId && a.abandonedAt === undefined,
-      );
+      // 记录，重新 Grab 后另有新的一条在用。No-show 后重新放出再被
+      // Grab（#2598 放宽唯一索引）时，No-show 行和新 Grab 行都没写
+      // abandonedAt，按 currentAssignmentForJob 取最后一条（#3063：
+      // 取第一条会把新 Worker 当成「别人的单」，详情页 404）。
+      return currentAssignmentForJob(await repo.listAssignments(), jobId);
     },
   };
 }

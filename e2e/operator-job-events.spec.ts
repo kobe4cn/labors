@@ -41,6 +41,11 @@
 import { expect, test, type Browser, type BrowserContext, type Page, type TestInfo } from "@playwright/test";
 
 import { FakeNotifier } from "../app/core/fakes";
+import {
+  ABANDONMENT_VARIATION_MEMO,
+  ABANDONMENT_VARIATION_PAYMENT_FEE_MEMO,
+  ABANDONMENT_VARIATION_SERVICE_FEE_MEMO,
+} from "../app/core/abandonment-variation-refund";
 import { noShowAutoCancelRule } from "../app/core/no-show-auto-cancel-rule";
 import { locationCheck } from "../app/core/location-check";
 import { noShowRule } from "../app/core/no-show-rule";
@@ -50,12 +55,14 @@ import { marketplace, pool, repo } from "./support/db";
 import {
   abandon,
   acceptAssignment,
+  approveVariationE2e,
   cancelE2eJob,
   checkIn,
   confirmMoneyVerdict,
   grab,
   grabAndCheckIn,
   orderRework,
+  proposeVariation,
   publishE2eJob,
   raiseE2eDisputeWithPhoto,
   rejectOnce,
@@ -1543,5 +1550,166 @@ test.describe.serial("运营 Job 详情页事件记录：验收与打回（R5-03
         );
       }
     }
+  });
+});
+
+// #3050（#3015 3/4）：开始前放弃时 #3048 把该 Assignment 已付的 Variation
+// 三项退给发单方，运营事件记录的那次「放弃」行带上三项与合计。同一张单
+// 两次开始前放弃：Worker A 抢单 → 签到（helper 把窗口挪到开工前 30 分钟，
+// 放弃落在 24 小时内档）→ 提 Variation NZ$40 → 发单方批准并付款（e2e 夹具
+// 即时到账）→ 放弃（有退款）；Worker B 再抢 → 放弃（无退款）。退款分录
+// 的 at 与 A 的 abandonedAt 相同，B 那行不得串到金额。两名 Worker 都扣
+// Reliability，每轮换号（号段同上文的写法）。
+const REQUESTER_3050_ID = "requester-3050";
+const REQUESTER_3050_PHONE = "+642100305000";
+const OPERATOR_3050_PHONE = "+642100305001";
+const WORKER_3050A_ID = `worker-3050a-${RUN_KEY}`;
+const WORKER_3050A_PHONE = `+64210034${(parseInt(RUN_KEY, 36) % 1_000_000)
+  .toString()
+  .padStart(6, "0")}`;
+const WORKER_3050B_ID = `worker-3050b-${RUN_KEY}`;
+const WORKER_3050B_PHONE = `+64210035${(parseInt(RUN_KEY, 36) % 1_000_000)
+  .toString()
+  .padStart(6, "0")}`;
+// 标题带本轮键：列表里点进详情时链接名唯一（重跑会留下同名旧单）。
+const VARIATION_ABANDON_JOB_TITLE = `E2E operator job variation abandon ${RUN_KEY}`;
+const VARIATION_AMOUNT_CENTS = 4000;
+/** A 那次放弃行的详情：分档 · 三项 · 合计（费率按发布时的全局费率：
+ *  追加平台服务费 5% = NZ$2.00，追加支付手续费 NZ$1.43）。 */
+const ABANDON_WITH_REFUND_EN =
+  "Less than 24 hours before the time window · Variation refund NZ$40.00 · Variation Service Fee refund NZ$2.00 · Variation payment fee refund NZ$1.43 · Total refund NZ$43.43";
+
+test.describe.serial("运营 Job 详情页事件记录：放弃带 Variation 退款（#3050）", () => {
+  let operatorState3050: StorageState;
+  let variationJob: Job | undefined;
+  let workerAName = "";
+  let workerBName = "";
+
+  test.beforeAll(async ({ browser }) => {
+    test.setTimeout(180_000);
+    const requester = await ensureUser({
+      id: REQUESTER_3050_ID,
+      phone: REQUESTER_3050_PHONE,
+      role: "requester",
+      displayName: "E2E Requester 3050",
+    });
+    const workerA = await ensureUser({
+      id: WORKER_3050A_ID,
+      phone: WORKER_3050A_PHONE,
+      role: "worker",
+      displayName: `E2E Worker 3050A ${RUN_KEY}`,
+    });
+    const workerB = await ensureUser({
+      id: WORKER_3050B_ID,
+      phone: WORKER_3050B_PHONE,
+      role: "worker",
+      displayName: `E2E Worker 3050B ${RUN_KEY}`,
+    });
+    workerAName = workerA.displayName!;
+    workerBName = workerB.displayName!;
+    await ensureUser({
+      phone: OPERATOR_3050_PHONE,
+      role: "operator",
+      operatorPermission: "general",
+    });
+
+    variationJob = await publishE2eJob(
+      requester.id,
+      VARIATION_ABANDON_JOB_TITLE,
+    );
+    const first = await grab(workerA.id, variationJob.id);
+    await checkIn(workerA.id, first.id);
+    await proposeVariation(workerA.id, first.id, {
+      amount: VARIATION_AMOUNT_CENTS,
+      note: "Extra fence paling",
+    });
+    await approveVariationE2e(requester.id, first.id);
+    const abandonedA = await abandon(workerA.id, first.id);
+    expect(abandonedA.status).toBe("withdrawn");
+    expect(abandonedA.abandonedAt).toBeInstanceOf(Date);
+
+    const second = await grab(workerB.id, variationJob.id);
+    const abandonedB = await abandon(workerB.id, second.id);
+    expect(abandonedB.status).toBe("withdrawn");
+    expect(abandonedB.abandonedAt).toBeInstanceOf(Date);
+
+    // 数据形状先钉住：三条退款分录都记在 A 的 abandonedAt（时间线按
+    // at === abandonedAt 归属），B 的放弃没有退款分录。
+    const refunds = (await repo.listLedgerEntries()).filter(
+      (entry) =>
+        entry.jobId === variationJob!.id &&
+        [
+          ABANDONMENT_VARIATION_MEMO,
+          ABANDONMENT_VARIATION_SERVICE_FEE_MEMO,
+          ABANDONMENT_VARIATION_PAYMENT_FEE_MEMO,
+        ].includes(entry.memo),
+    );
+    expect(
+      refunds.map((entry) => [entry.memo, entry.amount]).sort(),
+    ).toEqual(
+      [
+        [ABANDONMENT_VARIATION_MEMO, 4000],
+        [ABANDONMENT_VARIATION_SERVICE_FEE_MEMO, 200],
+        [ABANDONMENT_VARIATION_PAYMENT_FEE_MEMO, 143],
+      ].sort(),
+    );
+    for (const entry of refunds) {
+      expect(entry.at.getTime()).toBe(abandonedA.abandonedAt!.getTime());
+    }
+
+    operatorState3050 = await loginAndSaveState(
+      browser,
+      OPERATOR_3050_PHONE,
+      "/operator/jobs",
+    );
+  });
+
+  test("general Operator：从列表点进详情，A 的放弃行带三项与合计，B 的放弃行只有分档", async ({
+    browser,
+  }) => {
+    await withContext(
+      browser,
+      { viewport: DESKTOP, storageState: operatorState3050 },
+      async (page) => {
+        await page.goto("/operator/jobs");
+        await switchLang(page, "en", "/operator/jobs");
+        await page
+          .getByRole("link", { name: VARIATION_ABANDON_JOB_TITLE, exact: true })
+          .filter({ visible: true })
+          .click();
+        await expect(page).toHaveURL(`/operator/jobs/${variationJob!.id}`);
+
+        // 桌面视口只显示表格（窄屏那份 <p> 列表 md:hidden），只认可见行。
+        const section = page
+          .getByRole("heading", { level: 2, name: HEADING.en, exact: true })
+          .locator("..");
+        await expect(section).toHaveCount(1);
+        const abandonRows = section
+          .locator("tbody tr")
+          .filter({ visible: true })
+          .filter({
+            has: page.locator("td:nth-child(1)", { hasText: /^Abandoned$/ }),
+          });
+        await expect(abandonRows).toHaveCount(2);
+
+        const rowA = abandonRows.filter({
+          has: page.locator("td:nth-child(3)", { hasText: workerAName }),
+        });
+        await expect(rowA).toHaveCount(1);
+        await expect(rowA.locator("td:nth-child(4)")).toHaveText(
+          ABANDON_WITH_REFUND_EN,
+        );
+
+        // B 的放弃行：先钉住行存在且唯一、详情就是分档，再做否定断言。
+        const rowB = abandonRows.filter({
+          has: page.locator("td:nth-child(3)", { hasText: workerBName }),
+        });
+        await expect(rowB).toHaveCount(1);
+        const detailB = rowB.locator("td:nth-child(4)");
+        await expect(detailB).toHaveText(ABANDON_SEVERITY.en);
+        await expect(detailB).not.toContainText("refund");
+        await expect(detailB).not.toContainText("NZ$");
+      },
+    );
   });
 });

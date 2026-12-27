@@ -7,11 +7,20 @@
 // 用 qualifiedCategoryIds 算好传入——把 suburb 表留在服务端，前端包里
 // 不带。被 Ban（GLOSSARY「Worker Ban」，#1493 决定 6）与规则的
 // enabled 开关由调度进程先判断，不在这四个条件里。规则本身的格式
-// （"HH:MM"、days 取值等）由命令层校验，这里不重复校验。
+// （"HH:MM"、days 取值等）由命令层校验，这里不重复校验。slotMode
+// availability（#3113）时 slot 条件改按可工作时间判：本地换算（星期、
+// 时段比较）统一用 worker-availability 的 localWeekday /
+// windowFitsAvailability，不在本文件再抄一份。
 
-import { localDayKey, TIME_ZONE } from "../i18n/datetime";
+import { localDayKey } from "../i18n/datetime";
 import { localTimeOfDay } from "./quiet-hours";
-import type { AutoGrabRule, Job, WorkerProfile } from "./ports";
+import type {
+  AutoGrabRule,
+  Job,
+  WorkerAvailability,
+  WorkerProfile,
+} from "./ports";
+import { localWeekday, windowFitsAvailability } from "./worker-availability";
 import { isJobVisibleToWorker } from "./worker-visibility";
 
 /** 不符合的原因，按判断顺序：Category / 地区或距离 / 最低价格 / 每周时段。 */
@@ -34,23 +43,13 @@ export interface AutoGrabMatchContext {
    * 不符合，不降级。
    */
   distanceKm: number | undefined;
-}
-
-// Intl 按时刻换算星期（en-NZ 的 short 是「Sun / Mon / …」前三位），
-// 与 localTimeOfDay / localDayKey 同一来源（TIME_ZONE 只写一处）。
-const WEEKDAY_IDS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
-const weekdayFormat = new Intl.DateTimeFormat("en-NZ", {
-  timeZone: TIME_ZONE,
-  weekday: "short",
-});
-
-/** 日期的 Pacific/Auckland 本地星期（0=周日 … 6=周六）；换算不出来时 undefined。 */
-function localWeekday(date: Date): number | undefined {
-  const parts = weekdayFormat.formatToParts(date);
-  const value = parts.find((part) => part.type === "weekday")?.value;
-  if (value === undefined) return undefined;
-  const index = WEEKDAY_IDS.indexOf(value.slice(0, 3).toLowerCase());
-  return index === -1 ? undefined : index;
+  /**
+   * Worker 的可工作时间（#3113）：slotMode availability 时给
+   * windowFitsAvailability 判 slot；没存过（undefined）= 不限制。
+   * 调度一轮按全部规则的 Worker 批量读一次后传入（auto-grab-rule），
+   * 本函数自己不查库。
+   */
+  availability?: WorkerAvailability;
 }
 
 /**
@@ -62,10 +61,15 @@ function localWeekday(date: Date): number | undefined {
  *    算不出距离就不符合，ADR 0009 不降级），并且同样要求 Worker 拥有 Job
  *    要求的全部 Equipment；
  * 3. 最低价格：job.price >= rule.minPriceCents，等于也算符合；
- * 4. 每周时段：Time Window 的起止必须在同一个 Pacific/Auckland 本地日，
- *    这一天在 days 里（0=周日），且 startTime <= 窗口开始、窗口结束 <=
- *    endTime，两端都含。跨本地日的 Time Window 一律不符合（#1114 的
- *    decided 评论：宁可少抢，以后放宽代价小）。
+ * 4. 每周时段：slotMode availability（#3113）按可工作时间判——
+ *    windowFitsAvailability（#3110）：没存过 = 不限制，跨本地日与落在
+ *    不可用日期不符合，须完整落在当天同一段（两端都含）；跟随时规则
+ *    自身的 days / startTime / endTime 不看。custom（缺省，存量行读回
+ *    也是 custom）按原来的规则时段判：Time Window 的起止必须在同一个
+ *    Pacific/Auckland 本地日，这一天在 days 里（0=周日），且
+ *    startTime <= 窗口开始、窗口结束 <= endTime，两端都含。跨本地日的
+ *    Time Window 一律不符合（#1114 的 decided 评论：宁可少抢，以后放宽
+ *    代价小）。
  */
 export function autoGrabRuleMatches(
   rule: AutoGrabRule,
@@ -102,6 +106,14 @@ export function autoGrabRuleMatches(
 
   if (job.price < rule.minPriceCents) {
     return { ok: false, reason: "price" };
+  }
+
+  // 跟随可工作时间（#3113）：slot 条件整体换掉，规则自身的
+  // days / startTime / endTime 不参与。不符合原因仍是 slot。
+  if (rule.slotMode === "availability") {
+    return windowFitsAvailability(ctx.availability, job.timeWindow)
+      ? { ok: true }
+      : { ok: false, reason: "slot" };
   }
 
   const { start, end } = job.timeWindow;

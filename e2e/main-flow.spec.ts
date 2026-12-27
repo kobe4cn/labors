@@ -34,6 +34,8 @@ import { FakeNotifier } from "../app/core/fakes";
 import { noShowRule } from "../app/core/no-show-rule";
 import type { Assignment, GeoFix } from "../app/core/ports";
 import { PostgresIdentityVerificationStore } from "../app/db/postgres-identity-verification-store";
+import { PostgresNotifier } from "../app/db/postgres-notifier";
+import { GUARANTEE_PAYOUT_MEMO_PREFIX } from "../app/core/guarantee-refund";
 import {
   formatCheckInOpensAt,
   formatDateTime,
@@ -6152,6 +6154,82 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 重新放出的单的签到提示（#3063，#3031 部分 3）：Job 判 No-show 后重新
+  // 放出、新 Worker 抢到，一抢到就过了窗口起点（grabbedAt），签到卡片
+  // 的提示是「Check in before HH:MM」/「请在 HH:MM 前签到」，不含 late /
+  // 迟到；HH:MM 是 noShowDeadline（grabbedAt + 路程 + 宽限）。普通单真正
+  // 迟到仍是迟到文案，由上一条用例覆盖。现建 Requester 与两个 Worker（号段
+  // +6421000306xx），造 No-show 同 #2707。
+  // 浏览器验收（#3063）曾发现新 Worker 打开这张 Assignment 详情是 404
+  //（getAssignmentForJob 取了第一条、即旧 No-show 行），已改为取最新成交
+  // 的那条（currentAssignmentForJob），本用例同时守住这条回归。
+  test("重新放出的单：新 Worker 的签到提示是「请在 HH:MM 前签到」、不含迟到，en / zh-CN（#3063）", async ({
+    browser,
+  }) => {
+    const requester = await repo.createUser({
+      phone: "+642100030640",
+      role: "requester",
+    });
+    const noShowWorker = await repo.createUser({
+      phone: "+642100030641",
+      role: "worker",
+    });
+    const nextWorker = await repo.createUser({
+      phone: "+642100030642",
+      role: "worker",
+    });
+    const job = await publishE2eJob(requester.id, "E2E reopened check-in hint job");
+    const judgedAssignment = await grab(noShowWorker.id, job.id);
+    const moved = await pool.query(
+      "update jobs set time_window_start = now() - interval '2 hours', time_window_end = now() + interval '3 hours' where id = $1",
+      [job.id],
+    );
+    expect(moved.rowCount).toBe(1);
+    await noShowRule({ repo: rawRepo, notifier: new FakeNotifier() })(new Date());
+    expect((await repo.getAssignment(judgedAssignment.id))?.noShowAt).toBeInstanceOf(Date);
+    await marketplace().reopenAfterNoShow(requester.id, job.id);
+    const assignment = await grab(nextWorker.id, job.id);
+    const deadline = await marketplace().noShowDeadlineFor(nextWorker.id, assignment.id);
+    expect(deadline).toBeInstanceOf(Date);
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    try {
+      const path = `/worker/assignments/${assignment.id}`;
+      await login(page, "+642100030642", path);
+      const checkInHeading = page.getByRole("heading", { name: "Check in", exact: true });
+      const checkInCard = page.locator("div", { has: checkInHeading }).last();
+      // 1. 英文：卡片里唯一一条提示，完整文案是截止时刻，不含 late。
+      const hint = checkInCard.getByText(
+        `Check in before ${formatCheckInOpensAt(deadline!, new Date(), "en")}`,
+        { exact: true },
+      );
+      await expect(hint).toHaveCount(1);
+      await expect(hint).toBeVisible();
+      await expect(checkInCard.getByText(/late/i)).toHaveCount(0);
+      await expect(
+        checkInCard.getByRole("button", { name: "Check in", exact: true }),
+      ).toBeEnabled();
+
+      // 2. 中文：「请在 HH:MM 前签到」，不含「迟到」。
+      await switchLang(page, "zh-CN", path);
+      const zhHeading = page.getByRole("heading", { name: "到场签到", exact: true });
+      const zhCard = page.locator("div", { has: zhHeading }).last();
+      await expect(
+        zhCard.getByText(
+          `请在 ${formatCheckInOpensAt(deadline!, new Date(), "zh-CN")} 前签到`,
+          { exact: true },
+        ),
+      ).toBeVisible();
+      await expect(zhCard.getByText(/迟到/)).toHaveCount(0);
+      await switchLang(page, "en", path);
+    } finally {
+      await context.close();
+    }
+  });
+
   // 延长超上限（#2816 X11，票面 Browser check）：已判 No-show、剩余不足
   // 门槛的单，Requester 在 No-show 卡片填晚于「原结束时间 + 12 小时」的
   // 结束时间点「Extend and re-release」：400，字段下写明「The latest end
@@ -10945,17 +11023,19 @@ test.describe.serial("主链路", () => {
   // #2935（票面 Browser check，ADR 0033 第 7 条）：Category 编辑页的
   // Service Fee 只许财务改。普通运营 operator-2 打开跟随全局的 Carpet
   // cleaning：只读「Follows global rate: 5% + NZ$0.00」、区块里没有费率
-  // 输入框；往表单里塞 feeMode=custom 与费率字段、同时改质保天数提交——
-  // 质保照常保存，费率与跟随全局标记不变（服务端忽略，不只靠前端隐藏）。
+  // 输入框；#3045 起往表单里塞任何一个费率字段提交一律 403、不写库，不带
+  // 费率字段正常提交 302 照常保存（服务端拦截，不只靠前端隐藏）。
   // 财务（现建的专用号）看到单选、默认「跟随全局」且没有输入框；选「单独
   // 设置」填 31 被挡在字段上不写库，填 6 / 0 保存读回单独设置 600/0；改回
-  // 「跟随全局」保存读回跟随全局。开场与 finally 都把 Carpet cleaning
+  // 「跟随全局」保存读回跟随全局。支付手续费（#3045）：跟随全局 → 自定义
+  // 3 / 0.50 → 关闭，各自读回，平台服务费不受影响；普通运营看关闭的只读
+  // 文案；最后改回跟随全局。开场与 finally 都把 Carpet cleaning
   // 恢复成预置值（跟随全局），不把改动漏给后面的步骤。
   const carpetCleaningPreset = {
     ...carpetCleaning,
     noShowGraceMinutes: DEFAULT_NO_SHOW_GRACE_MINUTES,
   };
-  test("Operator 编辑 Category 费率：普通运营只读且提交被忽略，财务可切单独设置 / 跟随全局（#2935）", async ({
+  test("Operator 编辑 Category 费率：普通运营只读且带费率字段 403，财务可设 Service Fee 与支付手续费（#2935 / #3045）", async ({
     browser,
   }) => {
     const page = operatorPage!;
@@ -10983,41 +11063,66 @@ test.describe.serial("主链路", () => {
       await expect(page.locator('input[name="feeFixed"]')).toHaveCount(0);
       await expect(page.locator('input[name="feeMode"]')).toHaveCount(0);
 
-      // 塞费率字段并改质保天数提交：跳回列表，质保变了、费率与标记没变。
-      const warranty = page.getByLabel("Warranty (days)");
-      await warranty.fill("7");
-      await page.evaluate(() => {
-        const form = document
-          .querySelector('input[name="warrantyDays"]')
-          ?.closest("form");
-        if (!form) throw new Error("找不到编辑表单");
-        for (const [name, value] of Object.entries({
-          feeMode: "custom",
-          feePercent: "9",
-          feeFixed: "1.00",
-        })) {
-          const input = document.createElement("input");
-          input.type = "hidden";
-          input.name = name;
-          input.value = value;
-          form.appendChild(input);
-        }
-      });
-      await page.getByRole("button", { name: "Save changes" }).click();
-      await expect(page).toHaveURL(/\/operator\/categories$/);
+      // 支付手续费（#3045）：跟随全局时只读「Follows global: 2.7% + NZ$0.30」，
+      // 没有支付手续费输入框与单选。
+      await expect(
+        page.getByText("Follows global: 2.7% + NZ$0.30", { exact: true }),
+      ).toBeVisible();
+      await expect(page.locator('input[name^="paymentFee"]')).toHaveCount(0);
+
+      // 非财务带任何费率字段一律 403、什么都不写（#3045 收紧 #2935 的
+      // 「忽略费率字段照存」）：用当前表单原样加一个费率键、同时改质保
+      // 天数 POST，6 个费率键逐个试；再不带费率键正常提交，302 照常保存。
+      const generalPost = (extra: Record<string, string>) =>
+        page.evaluate(async (extra) => {
+          const form = document
+            .querySelector('input[name="warrantyDays"]')
+            ?.closest("form");
+          if (!form) throw new Error("找不到编辑表单");
+          const body = new FormData(form);
+          body.set("warrantyDays", "7");
+          for (const [name, value] of Object.entries(extra)) {
+            body.set(name, value);
+          }
+          const response = await fetch(location.pathname, {
+            method: "POST",
+            body,
+            redirect: "manual",
+          });
+          return response.type === "opaqueredirect" ? 302 : response.status;
+        }, extra);
+      const beforeForbidden = await repo.getCategory("carpet-cleaning");
+      const feeFields: Record<string, string>[] = [
+        { feeMode: "custom" },
+        { feePercent: "9" },
+        { feeFixed: "1.00" },
+        { paymentFeeMode: "off" },
+        { paymentFeePercent: "3" },
+        { paymentFeeFixed: "0.50" },
+      ];
+      for (const extra of feeFields) {
+        expect(await generalPost(extra)).toBe(403);
+      }
+      expect(await repo.getCategory("carpet-cleaning")).toEqual(
+        beforeForbidden,
+      );
+      expect(await generalPost({})).toBe(302);
       const afterGeneral = await repo.getCategory("carpet-cleaning");
       expect(afterGeneral?.warrantyDays).toBe(7);
       expect(afterGeneral?.feeFollowsGlobal).toBe(true);
       expect(afterGeneral?.serviceFeeRate).toEqual(
         carpetCleaning.serviceFeeRate,
       );
+      expect(afterGeneral?.paymentFeeMode).toBeUndefined();
 
       // 2. 财务：单选默认「跟随全局」，不显示费率输入框。
       const finance = await financeContext.newPage();
       await login(finance, FEE_FINANCE_OPERATOR_PHONE, editUrl);
-      const followGlobal = finance.getByRole("radio", {
-        name: "Follow global rate",
-      });
+      // #3045 起支付手续费区块也有一个「Follow global rate」单选，按
+      // name / value 取 Service Fee 这一组。
+      const followGlobal = finance.locator(
+        'input[name="feeMode"][value="global"]',
+      );
       const setSeparately = finance.getByRole("radio", {
         name: "Set separately",
       });
@@ -11065,6 +11170,79 @@ test.describe.serial("主链路", () => {
       );
       await finance.goto(editUrl);
       await expect(followGlobal).toBeChecked();
+
+      // 5. 支付手续费（#3045 票面 Browser check）：单选停在「跟随全局」、
+      //    旁边显示当前全局 2.7% + NZ$0.30；两个区块的单选按 name 分组。
+      const paymentFeeGlobal = finance.locator(
+        'input[name="paymentFeeMode"][value="global"]',
+      );
+      const paymentFeeCustom = finance.getByRole("radio", { name: "Custom" });
+      const paymentFeeOff = finance.getByRole("radio", {
+        name: "Don't charge (covered by the platform)",
+      });
+      await expect(paymentFeeGlobal).toBeChecked();
+      await expect(
+        finance.getByText("Current global rate: 2.7% + NZ$0.30", {
+          exact: true,
+        }),
+      ).toBeVisible();
+      await expect(finance.locator('input[name^="paymentFee"]:not([type="radio"])')).toHaveCount(0);
+
+      // 选「自定义」填 3 / 0.50 保存：重进后停在自定义、输入框 3 和 0.50。
+      await paymentFeeCustom.check();
+      const paymentFeePercent = finance.getByLabel("Payment fee (%)");
+      const paymentFeeFixed = finance.getByLabel("Payment fee (fixed)");
+      await paymentFeePercent.fill("3");
+      await paymentFeeFixed.fill("0.50");
+      await finance.getByRole("button", { name: "Save changes" }).click();
+      await expect(finance).toHaveURL(/\/operator\/categories$/);
+      const paymentCustom = await repo.getCategory("carpet-cleaning");
+      expect(paymentCustom?.paymentFeeMode).toBe("custom");
+      expect(paymentCustom?.paymentFeeRate).toEqual({ bps: 300, fixed: 50 });
+      expect(paymentCustom?.feeFollowsGlobal).toBe(true);
+      await finance.goto(editUrl);
+      await expect(paymentFeeCustom).toBeChecked();
+      await expect(paymentFeePercent).toHaveValue("3");
+      await expect(paymentFeeFixed).toHaveValue("0.50");
+
+      // 改选「关闭」保存：重进后停在关闭、没有输入框，平台服务费仍跟随全局。
+      await paymentFeeOff.check();
+      await expect(paymentFeePercent).toHaveCount(0);
+      await finance.getByRole("button", { name: "Save changes" }).click();
+      await expect(finance).toHaveURL(/\/operator\/categories$/);
+      expect((await repo.getCategory("carpet-cleaning"))?.paymentFeeMode).toBe(
+        "off",
+      );
+      await finance.goto(editUrl);
+      await expect(paymentFeeOff).toBeChecked();
+      await expect(followGlobal).toBeChecked();
+      await expect(
+        finance.getByText("Current global rate: 5% + NZ$0.00", { exact: true }),
+      ).toBeVisible();
+
+      // 6. 普通运营看关闭：只读文字恰好是「Not charged (covered by the
+      //    platform)」，不带费率；没有支付手续费输入框。
+      await page.goto(editUrl);
+      const paymentFeeLabel = page.getByText("Payment fee", { exact: true });
+      await expect(paymentFeeLabel).toHaveCount(1);
+      await expect(
+        paymentFeeLabel
+          .locator("xpath=..")
+          .getByText("Not charged (covered by the platform)", { exact: true }),
+      ).toBeVisible();
+      await expect(paymentFeeLabel.locator("xpath=..")).not.toContainText(
+        "0% + NZ$0.00",
+      );
+      await expect(page.locator('input[name^="paymentFee"]')).toHaveCount(0);
+
+      // 7. 财务改回「跟随全局」：库里不再带 paymentFeeMode 键。
+      await finance.goto(editUrl);
+      await paymentFeeGlobal.check();
+      await finance.getByRole("button", { name: "Save changes" }).click();
+      await expect(finance).toHaveURL(/\/operator\/categories$/);
+      expect(
+        (await repo.getCategory("carpet-cleaning"))?.paymentFeeMode,
+      ).toBeUndefined();
     } finally {
       await financeContext.close();
       await repo.saveCategory(carpetCleaningPreset);
@@ -13926,9 +14104,11 @@ test.describe.serial("主链路", () => {
       await expect(finance.getByLabel("Key (id)")).toBeVisible();
 
       // 1. 单选默认「跟随全局」，显示当前全局费率，没有费率输入框。
-      const followGlobal = finance.getByRole("radio", {
-        name: "Follow global rate",
-      });
+      // 编辑页 #3045 起还有支付手续费的「Follow global rate」单选，按
+      // name / value 取 Service Fee 这一组（新建页只有这一组）。
+      const followGlobal = finance.locator(
+        'input[name="feeMode"][value="global"]',
+      );
       const setSeparately = finance.getByRole("radio", {
         name: "Set separately",
       });
@@ -29174,5 +29354,152 @@ test.describe.serial("主链路", () => {
     } finally {
       await context.close();
     }
+  });
+
+  // #3038（票面 Browser check 的沉淀）：发单方详情页质保区块显示 Guarantee
+  // 赔付金额与退款状态。造数：另建 Worker（不动 worker-1 的收入与 Payout
+  // 断言），两张单各走真实命令层到已验收，Claim 直插 guaranteed（运营
+  // Guarantee 裁决的页面流程由 #2106 等用例覆盖）。赔付照真实记账记一对
+  // 账：GUARANTEE → REQUESTER（新格式 memo）与 RECOVERY:<w> → GUARANTEE，
+  // GUARANTEE 净额恒为 0（#334 用例同款，免得带红后面的对账断言）。网关
+  // 退款直写库（写法同 #2371）：一张 succeeded、一张 pending；succeeded
+  // 那张再落一条 jobRefunded 站内通知（派发器发通知已由 refund-dispatch
+  // 单测覆盖）。requester-1 从导航「My jobs」点进 succeeded 那张：显示
+  // 「Refunded NZ$10.00 under the Guarantee」和「Refunded to original
+  // payment method」；pending 那张显示「Refund processing」、不出现已退
+  // 回；zh-CN 两行都是中文；点开通知落到 succeeded 那张的详情页（点开即
+  // 已读，未读数不漏给后面的用例）。
+  test("requester-1 从 My jobs 进详情页：guaranteed 的 Claim 显示 Guarantee 赔付金额与退款状态（已退回 / 处理中，en / zh-CN），jobRefunded 通知落到详情页（#3038）", async () => {
+    const claimWorker = await repo.createUser({
+      phone: "+64210030380",
+      role: "worker",
+    });
+    const payout = assertCents(1000);
+    const seedGuaranteed = async (
+      title: string,
+      claimId: string,
+      refundStatus: "succeeded" | "pending",
+    ): Promise<string> => {
+      const job = await publishE2eJob("requester-1", title);
+      const assignment = await grabAndCheckIn(claimWorker.id, job.id);
+      await submitEvidence(claimWorker.id, assignment.id);
+      await acceptAssignment("requester-1", assignment.id);
+      await pool.query(
+        `insert into warranty_claims
+           (id, assignment_id, job_id, requester_id, worker_id, description,
+            status, raised_at)
+         values
+           ($1, $2, $3, 'requester-1', $4,
+            '{"text":"Tap still leaks","lang":"en"}'::jsonb, 'guaranteed', now())`,
+        [claimId, assignment.id, job.id, claimWorker.id],
+      );
+      const now = new Date();
+      const entry = await repo.appendLedgerEntry({
+        at: now,
+        from: "GUARANTEE",
+        to: "REQUESTER:requester-1",
+        amount: payout,
+        jobId: job.id,
+        memo: `${GUARANTEE_PAYOUT_MEMO_PREFIX}${claimId}`,
+      });
+      await repo.appendLedgerEntry({
+        at: now,
+        from: `RECOVERY:${claimWorker.id}`,
+        to: "GUARANTEE",
+        amount: payout,
+        jobId: job.id,
+        memo: `Recovery for warranty claim ${claimId}`,
+      });
+      const reference = `re_e2e3038_${refundStatus}_${Date.now()}`;
+      await repo.recordGatewayRefund({
+        ledgerEntryId: entry.id,
+        jobId: job.id,
+        paymentIntentId: "pi_e2e3038",
+        amount: payout,
+        reference,
+        createdAt: now,
+      });
+      await repo.recordGatewayRefundEvent({
+        refundId: reference,
+        paymentIntentId: "pi_e2e3038",
+        amount: payout,
+        origin: "platform",
+        status: refundStatus,
+        at: now,
+      });
+      return job.id;
+    };
+    const refundedTitle = "E2E guarantee refunded job";
+    const refundedJobId = await seedGuaranteed(
+      refundedTitle,
+      "e2e-wc-3038-refunded",
+      "succeeded",
+    );
+    const pendingTitle = "E2E guarantee pending job";
+    const pendingJobId = await seedGuaranteed(
+      pendingTitle,
+      "e2e-wc-3038-pending",
+      "pending",
+    );
+    await new PostgresNotifier(pool).publish("requester-1", {
+      kind: "jobRefunded",
+      jobId: refundedJobId,
+    });
+
+    const page = requesterPage!;
+    await page.goto("/requester/jobs");
+    if (page.url().includes("/login")) {
+      await login(page, REQUESTER_PHONE, "/requester/jobs");
+    }
+    const warrantyCardOf = (name: string) =>
+      page
+        .getByRole("heading", { level: 2, name, exact: true })
+        .locator("..");
+    const amountText = "Refunded NZ$10.00 under the Guarantee";
+    const refundedText = "Refunded to original payment method";
+    const processingText = "Refund processing";
+
+    // 1. 导航「My jobs」→ 列表里点进 succeeded 那张。
+    await clickNav(page, /^Requester main navigation$/, /^My jobs$/);
+    await expect(page).toHaveURL(/\/requester\/jobs$/);
+    await page.getByRole("link", { name: refundedTitle, exact: true }).click();
+    const refundedUrl = `/requester/jobs/${refundedJobId}`;
+    await expect(page).toHaveURL(refundedUrl);
+    const card = warrantyCardOf("Warranty");
+    await expect(card.getByText(amountText, { exact: true })).toHaveCount(1);
+    await expect(card.getByText(refundedText, { exact: true })).toBeVisible();
+    await expect(card.getByText(processingText, { exact: true })).toHaveCount(0);
+
+    // 2. pending 那张：状态行是处理中，不出现已退回。
+    await clickNav(page, /^Requester main navigation$/, /^My jobs$/);
+    await page.getByRole("link", { name: pendingTitle, exact: true }).click();
+    await expect(page).toHaveURL(`/requester/jobs/${pendingJobId}`);
+    await expect(card.getByText(amountText, { exact: true })).toHaveCount(1);
+    await expect(card.getByText(processingText, { exact: true })).toBeVisible();
+    await expect(page.getByText(refundedText)).toHaveCount(0);
+
+    // 3. zh-CN：金额行与状态行都是中文（看完切回 en）。
+    await switchLang(page, "zh-CN", `/requester/jobs/${pendingJobId}`);
+    const zhCard = warrantyCardOf("质保");
+    await expect(
+      zhCard.getByText("已由平台兜底赔付 NZ$10.00", { exact: true }),
+    ).toBeVisible();
+    await expect(zhCard.getByText("退款处理中", { exact: true })).toBeVisible();
+    await page.goto(refundedUrl);
+    await expect(
+      zhCard.getByText("已退回原支付方式", { exact: true }),
+    ).toBeVisible();
+    await expect(page.getByText(amountText)).toHaveCount(0);
+    await switchLang(page, "en", refundedUrl);
+    await expect(card.getByText(amountText, { exact: true })).toBeVisible();
+
+    // 4. 站内通知：jobRefunded 那条点开落到 succeeded 那张的详情页。
+    await page.goto("/requester/notifications");
+    await page
+      .getByRole("button")
+      .filter({ hasText: `Refund for job "${refundedTitle}"` })
+      .click();
+    await expect(page).toHaveURL(refundedUrl);
+    await expect(card.getByText(refundedText, { exact: true })).toBeVisible();
   });
 });

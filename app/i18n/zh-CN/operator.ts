@@ -50,6 +50,19 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.categoryEdit.feeMode.globalRatePrefix": "当前全局费率：",
   "operator.categoryEdit.feeReadonly.followsGlobal": "跟随全局：",
   "operator.categoryEdit.feeReadonly.custom": "单独设置：",
+  // 支付手续费区块（#3045）：财务单选「跟随全局 / 自定义 / 关闭」，
+  // 选自定义才显示两个输入框；普通运营只读实际生效值。
+  "operator.categoryEdit.field.paymentFee": "支付手续费",
+  "operator.categoryEdit.field.paymentFeePercent": "支付手续费（百分比）",
+  "operator.categoryEdit.field.paymentFeeFixed": "支付手续费（固定额）",
+  "operator.categoryEdit.paymentFeeMode.global": "跟随全局",
+  "operator.categoryEdit.paymentFeeMode.custom": "自定义",
+  // 与费率页 paymentFee off 的措辞一致（不收，平台承担）。
+  "operator.categoryEdit.paymentFeeMode.off": "不收（平台承担）",
+  "operator.categoryEdit.paymentFeeMode.globalRatePrefix": "当前全局费率：",
+  "operator.categoryEdit.paymentFeeReadonly.followsGlobal": "跟随全局：",
+  "operator.categoryEdit.paymentFeeReadonly.custom": "自定义：",
+  "operator.categoryEdit.paymentFeeReadonly.off": "不收（平台承担）",
   "operator.categoryEdit.field.evidenceType": "完工凭证",
   "operator.categoryEdit.save": "保存修改",
   "operator.categoryEdit.saving": "保存中…",
