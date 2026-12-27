@@ -706,6 +706,20 @@ describe("/worker/me/availability 临时不可用日期 action（#3112）", () =
     });
   });
 
+  it("today 按 NZ 本地日算：UTC 还是 01-12 时 NZ 已是 01-13，加 01-12 判 past", async () => {
+    // 2027-01-12T12:00Z = NZ 2027-01-13 01:00（UTC 日期会差一天）。
+    await withFixedNow("2027-01-12T12:00:00Z", async () => {
+      const { action, commitLogin } = await loadPage();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+      const result = (await action(
+        actionArgs(addForm("2027-01-12"), { Cookie: cookie }),
+      )) as ActionData;
+      expect(result.data?.dateError).toBe(UNAVAILABLE_DATE_ERROR.past);
+      expect(await workerRouteState.repo!.getWorkerAvailability("worker-1")).toBeUndefined();
+    });
+  });
+
   it("worker-1 的加删只写 worker-1 的：worker-2 的不变", async () => {
     await withFixedNow(FIXED_NOW, async () => {
       const { action, commitLogin } = await loadPage();
