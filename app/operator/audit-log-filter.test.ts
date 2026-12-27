@@ -200,6 +200,13 @@ describe("parseAuditLogFilter：from / to", () => {
 });
 
 describe("parseAuditLogFilter：page", () => {
+  for (const [category, cases] of STRING_CATEGORIES) {
+    it.each(cases)(`${category} %s：回落第 1 页`, ({ value }) => {
+      const parsed = parseAuditLogFilter(new URLSearchParams({ page: value }));
+      expect(parsed.page).toBe(1);
+    });
+  }
+
   it.each([
     ["非数字", "abc", 1],
     ["0", "0", 1],
