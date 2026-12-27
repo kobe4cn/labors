@@ -22795,6 +22795,33 @@ test.describe.serial("主链路", () => {
     await expect(zhFailedButton).toBeInViewport({ ratio: 1 });
     await switchLang(page, "en", failedBatchPath);
 
+    // #3125（G4 POUT-012）：原因只填两个零宽字符（U+200B×2）被拒——400，
+    // 表格上方是输入无效的固定文案（U+200B 不算 JS 空白，路由映射成
+    // invalidInput）；行仍是待转账，没有登记记录，也没发 payoutFailed 通知。
+    const payoutFailedNotices = async () =>
+      (
+        await pool.query(
+          `select 1 from notifications where user_id = $1 and kind = 'payoutFailed'`,
+          [financeConfirmedWorkerId],
+        )
+      ).rowCount;
+    const noticesBefore = await payoutFailedNotices();
+    await failedRow.getByLabel("Failure reason").fill("​​");
+    const zeroWidthPost = recordPost(failedBatchPath);
+    await failedRow
+      .getByRole("button", { name: "Transfer failed", exact: true })
+      .click();
+    expect((await zeroWidthPost).status()).toBe(400);
+    await expect(page.getByRole("alert")).toHaveText(
+      "Some of the information you entered is not valid. Check the bank reference and failure reason, then try again.",
+    );
+    await expect(failedRow.getByRole("cell").nth(7)).toHaveText(
+      "Pending transfer",
+    );
+    expect(await resultsOn(failedLineId)).toEqual([]);
+    expect(await lineOf(failedLineId)).toMatchObject({ status: "pending" });
+    expect(await payoutFailedNotices()).toBe(noticesBefore);
+
     await failedRow.getByLabel("Failure reason").fill("Account closed");
     const failedPost = recordPost(failedBatchPath);
     await failedRow
