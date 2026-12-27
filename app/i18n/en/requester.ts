@@ -621,6 +621,16 @@ export default {
     "Warranty Claim timed out",
   "requester.jobDetail.warranty.status.guaranteed":
     "Refunded under the Guarantee",
+  // #3038：guaranteed 且对上了 Guarantee 赔付分录时，状态行带金额，
+  // 下一行显示退款状态。status.guaranteed 保留：没对上分录时兜底。
+  // 退款状态口径与退款卡一致（#2975 方案 A：failed / 作废待重派也算
+  // 处理中）。
+  "requester.jobDetail.warranty.guaranteeRefund.amount":
+    "Refunded {amount} under the Guarantee",
+  "requester.jobDetail.warranty.guaranteeRefund.refunded":
+    "Refunded to original payment method",
+  "requester.jobDetail.warranty.guaranteeRefund.processing":
+    "Refund processing",
   "requester.jobDetail.warranty.status.recoveryEscalated":
     "Recovery of the refund escalated",
   "requester.jobDetail.warranty.status.reassigned":

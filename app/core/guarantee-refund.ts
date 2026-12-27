@@ -10,8 +10,12 @@
 export const GUARANTEE_PAYOUT_MEMO_PREFIX =
   "Guarantee payout for warranty claim ";
 
-/** #3035 之前写入的存量分录 memo 带「 by operator 」；存量截止，不派发。 */
-const LEGACY_OPERATOR_MARKER = " by operator ";
+/**
+ * #3035 之前写入的存量分录 memo 带「 by operator 」；存量截止，不派发。
+ * 读侧（#3038 发单方详情页）靠它识别存量分录，导出共用：判断或字面量
+ * 分叉时两边会不一致。
+ */
+export const LEGACY_OPERATOR_MARKER = " by operator ";
 
 /**
  * 是不是退款派发要挑的 Guarantee 赔付分录：GUARANTEE 出、进 REQUESTER、

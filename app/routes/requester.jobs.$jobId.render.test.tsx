@@ -293,6 +293,12 @@ type WarrantyView = {
     // 没有说明是 null。
     repairPhotos?: Array<{ src: string }>;
     repairNote?: { lang: string; original: string; translated?: string } | null;
+    // Guarantee 赔付（#3038）：只有 guaranteed 的 Claim 下发；null 是没
+    // 对上分录（兜底用原状态文案），status null 是存量分录（无状态）。
+    guaranteeRefund?: {
+      amountCents: number;
+      status: "refunded" | "processing" | null;
+    } | null;
   }[];
 };
 
@@ -6903,6 +6909,8 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，en）", () => {
       closed: "Warranty Claim closed",
       refused: "Worker declined the repair",
       timedOut: "Warranty Claim timed out",
+      // #3038：这是没对上 Guarantee 赔付分录时的兜底文案；对上分录的
+      // 带金额变体在下面 #3038 的用例里。
       guaranteed: "Refunded under the Guarantee",
       recoveryEscalated: "Recovery of the refund escalated",
       reassigned: "Repair reassigned to another worker",
@@ -6929,6 +6937,100 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，en）", () => {
       expect(items, status).toHaveLength(1);
       expect(claimStatusOf(items[0]!), status).toBe(text);
     }
+  });
+
+  // #3038：guaranteed 且对上了 Guarantee 赔付分录的 Claim，状态行带
+  // 金额、下一行显示退款状态（按元素断言，#1101）。
+  it("#3038 guaranteed 带赔付分录（已退回）：状态行「Refunded NZ$100.00 under the Guarantee」，退款状态行恰好一个", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "accepted" as BadgeStatus,
+      warranty: {
+        ...WARRANTY_IN_PERIOD,
+        claims: [
+          {
+            ...CLOSED_CLAIM,
+            status: "guaranteed" as WarrantyClaimStatus,
+            displayStatus: "guaranteed" as WarrantyClaimStatus,
+            guaranteeRefund: { amountCents: 10000, status: "refunded" },
+          },
+        ],
+      },
+    });
+    const cards = warrantyCards(html, "Warranty");
+    expect(cards).toHaveLength(1);
+    const items = claimItems(cards[0]!);
+    expect(items).toHaveLength(1);
+    expect(claimStatusOf(items[0]!)).toBe(
+      "Refunded NZ$100.00 under the Guarantee",
+    );
+    const spans = textsOf(items[0]!, "span");
+    expect(
+      spans.filter((s) => s === "Refunded to original payment method"),
+    ).toHaveLength(1);
+    // 兜底文案与处理中文案都不出现。
+    expect(spans).not.toContain("Refund processing");
+    expect(spans).not.toContain("Refunded under the Guarantee");
+  });
+
+  it("#3038 guaranteed 带赔付分录（处理中）：退款状态行「Refund processing」，没有已退回", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "accepted" as BadgeStatus,
+      warranty: {
+        ...WARRANTY_IN_PERIOD,
+        claims: [
+          {
+            ...CLOSED_CLAIM,
+            status: "guaranteed" as WarrantyClaimStatus,
+            displayStatus: "guaranteed" as WarrantyClaimStatus,
+            guaranteeRefund: { amountCents: 10000, status: "processing" },
+          },
+        ],
+      },
+    });
+    const cards = warrantyCards(html, "Warranty");
+    expect(cards).toHaveLength(1);
+    const items = claimItems(cards[0]!);
+    expect(items).toHaveLength(1);
+    expect(claimStatusOf(items[0]!)).toBe(
+      "Refunded NZ$100.00 under the Guarantee",
+    );
+    const spans = textsOf(items[0]!, "span");
+    expect(spans.filter((s) => s === "Refund processing")).toHaveLength(1);
+    expect(spans).not.toContain("Refunded to original payment method");
+  });
+
+  it("#3038 存量分录（status null）：状态行带金额，没有退款状态行", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "accepted" as BadgeStatus,
+      warranty: {
+        ...WARRANTY_IN_PERIOD,
+        claims: [
+          {
+            ...CLOSED_CLAIM,
+            status: "guaranteed" as WarrantyClaimStatus,
+            displayStatus: "guaranteed" as WarrantyClaimStatus,
+            guaranteeRefund: { amountCents: 7000, status: null },
+          },
+        ],
+      },
+    });
+    const cards = warrantyCards(html, "Warranty");
+    expect(cards).toHaveLength(1);
+    const items = claimItems(cards[0]!);
+    expect(items).toHaveLength(1);
+    // 金额行存在且恰好一条（先立正断言，否定断言才不空过，#1101）。
+    expect(claimStatusOf(items[0]!)).toBe("Refunded NZ$70.00 under the Guarantee");
+    const spans = textsOf(items[0]!, "span");
+    expect(
+      spans.filter(
+        (s) =>
+          s === "Refunded to original payment method" ||
+          s === "Refund processing",
+      ),
+    ).toHaveLength(0);
   });
 
   it("#1543 只有已结束的 Claim、仍在质保期内：这条 Claim 照常列出，发起表单还在", () => {
@@ -7615,6 +7717,102 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，zh-CN）", () => {
     expect(textsOf(card, "p")).toContain("质保期已结束。");
     expect(hasClaimForm(html)).toBe(false);
     expect(textsOf(card, "button")).not.toContain("发起返修申请");
+  });
+
+  // #3038：guaranteed 且对上了 Guarantee 赔付分录的 Claim，中文的金额
+  // 状态行与退款状态行（按元素断言，#1101）。
+  it("#3038 guaranteed 带赔付分录（已退回）：「已由平台兜底赔付 NZ$100.00」，退款状态行「已退回原支付方式」恰好一个", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "accepted" as BadgeStatus,
+        warranty: {
+          ...WARRANTY_IN_PERIOD,
+          claims: [
+            {
+              ...CLOSED_CLAIM,
+              status: "guaranteed" as WarrantyClaimStatus,
+              displayStatus: "guaranteed" as WarrantyClaimStatus,
+              guaranteeRefund: { amountCents: 10000, status: "refunded" },
+            },
+          ],
+        },
+      },
+      "zh-CN",
+    );
+    const cards = warrantyCards(html, "质保");
+    expect(cards).toHaveLength(1);
+    const items = claimItems(cards[0]!);
+    expect(items).toHaveLength(1);
+    expect(claimStatusOf(items[0]!)).toBe("已由平台兜底赔付 NZ$100.00");
+    const spans = textsOf(items[0]!, "span");
+    expect(spans.filter((s) => s === "已退回原支付方式")).toHaveLength(1);
+    // 处理中文案与英文文案不出现（字典按语言取，不串）。
+    expect(spans).not.toContain("退款处理中");
+    expect(spans).not.toContain("Refund processing");
+    expect(spans).not.toContain("已由平台兜底赔付");
+  });
+
+  it("#3038 guaranteed 带赔付分录（处理中）：退款状态行「退款处理中」，没有已退回", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "accepted" as BadgeStatus,
+        warranty: {
+          ...WARRANTY_IN_PERIOD,
+          claims: [
+            {
+              ...CLOSED_CLAIM,
+              status: "guaranteed" as WarrantyClaimStatus,
+              displayStatus: "guaranteed" as WarrantyClaimStatus,
+              guaranteeRefund: { amountCents: 10000, status: "processing" },
+            },
+          ],
+        },
+      },
+      "zh-CN",
+    );
+    const cards = warrantyCards(html, "质保");
+    expect(cards).toHaveLength(1);
+    const items = claimItems(cards[0]!);
+    expect(items).toHaveLength(1);
+    expect(claimStatusOf(items[0]!)).toBe("已由平台兜底赔付 NZ$100.00");
+    const spans = textsOf(items[0]!, "span");
+    expect(spans.filter((s) => s === "退款处理中")).toHaveLength(1);
+    expect(spans).not.toContain("已退回原支付方式");
+  });
+
+  it("#3038 存量分录（status null）：状态行带金额，没有退款状态行", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "accepted" as BadgeStatus,
+        warranty: {
+          ...WARRANTY_IN_PERIOD,
+          claims: [
+            {
+              ...CLOSED_CLAIM,
+              status: "guaranteed" as WarrantyClaimStatus,
+              displayStatus: "guaranteed" as WarrantyClaimStatus,
+              guaranteeRefund: { amountCents: 7000, status: null },
+            },
+          ],
+        },
+      },
+      "zh-CN",
+    );
+    const cards = warrantyCards(html, "质保");
+    expect(cards).toHaveLength(1);
+    const items = claimItems(cards[0]!);
+    expect(items).toHaveLength(1);
+    // 金额行存在且恰好一条（先立正断言，否定断言才不空过，#1101）。
+    expect(claimStatusOf(items[0]!)).toBe("已由平台兜底赔付 NZ$70.00");
+    const spans = textsOf(items[0]!, "span");
+    expect(
+      spans.filter(
+        (s) => s === "已退回原支付方式" || s === "退款处理中",
+      ),
+    ).toHaveLength(0);
   });
 
   // 确认返修完成（#1583，#1487 拆 2/2）：中文的按钮、确认后的状态名和
