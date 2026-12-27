@@ -50,15 +50,15 @@ describe("diffCategoryFees", () => {
     ]);
   });
 
-  it("平台服务费都在自定义、费率数值变化：出一行 service_fee", () => {
+  it("平台服务费都在自定义、只改固定额（百分比不变）：出一行 service_fee", () => {
     const before = baseCategory({ serviceFeeRate: { bps: 120, fixed: 40 } });
-    const after = baseCategory({ serviceFeeRate: { bps: 500, fixed: 100 } });
+    const after = baseCategory({ serviceFeeRate: { bps: 120, fixed: 100 } });
     expect(diffCategoryFees(before, after, "operator-2")).toEqual([
       {
         categoryId: "test-cat",
         field: "service_fee",
         oldValue: { mode: "custom", bps: 120, fixed: 40 },
-        newValue: { mode: "custom", bps: 500, fixed: 100 },
+        newValue: { mode: "custom", bps: 120, fixed: 100 },
         operatorId: "operator-2",
       },
     ]);
@@ -132,21 +132,21 @@ describe("diffCategoryFees", () => {
     ]);
   });
 
-  it("支付手续费都在 custom、费率数值变化：出一行 payment_fee", () => {
+  it("支付手续费都在 custom、只改百分比（固定额不变）：出一行 payment_fee", () => {
     const before = baseCategory({
       paymentFeeMode: "custom",
       paymentFeeRate: { bps: 120, fixed: 40 },
     });
     const after = baseCategory({
       paymentFeeMode: "custom",
-      paymentFeeRate: { bps: 270, fixed: 30 },
+      paymentFeeRate: { bps: 270, fixed: 40 },
     });
     expect(diffCategoryFees(before, after, "operator-3")).toEqual([
       {
         categoryId: "test-cat",
         field: "payment_fee",
         oldValue: { mode: "custom", bps: 120, fixed: 40 },
-        newValue: { mode: "custom", bps: 270, fixed: 30 },
+        newValue: { mode: "custom", bps: 270, fixed: 40 },
         operatorId: "operator-3",
       },
     ]);
