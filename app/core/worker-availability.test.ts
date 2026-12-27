@@ -151,4 +151,24 @@ describe("windowFitsAvailability", () => {
       ),
     ).toBe(false);
   });
+
+  it("夏令时切换日按本地墙钟判断：2027-09-26 拨快、2027-04-04 拨慢（周日）", () => {
+    // 2027-09-26 本地 01:00 NZST – 04:00 NZDT（实际只过 2 小时）。
+    const springForward = {
+      start: new Date("2027-09-25T13:00:00.000Z"),
+      end: new Date("2027-09-25T15:00:00.000Z"),
+    };
+    const sunday = (start: string, end: string) =>
+      availability({ weekly: [{ day: 0, start, end }] });
+    expect(windowFitsAvailability(sunday("01:00", "04:00"), springForward)).toBe(true);
+    // 按经过时长（2 小时）算会错判成落在 01:00–03:00 内。
+    expect(windowFitsAvailability(sunday("01:00", "03:00"), springForward)).toBe(false);
+    // 2027-04-04 本地 02:00 NZDT – 03:00 NZST（实际过 2 小时）。
+    const fallBack = {
+      start: new Date("2027-04-03T13:00:00.000Z"),
+      end: new Date("2027-04-03T15:00:00.000Z"),
+    };
+    expect(windowFitsAvailability(sunday("02:00", "03:00"), fallBack)).toBe(true);
+    expect(windowFitsAvailability(sunday("02:30", "04:00"), fallBack)).toBe(false);
+  });
 });
