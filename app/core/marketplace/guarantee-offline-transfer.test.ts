@@ -160,10 +160,9 @@ class ConcurrentRegistrationRepository extends TestRepository {
   }
 }
 
-function setup(repo: InMemoryRepository = new TestRepository()) {
+function setup(repo: TestRepository = new TestRepository()) {
   const clock = new FakeClock(NOW);
-  const testRepo = repo as TestRepository;
-  const notifier = new TestNotifier(testRepo);
+  const notifier = new TestNotifier(repo);
   const marketplace: Marketplace = createMarketplace({
     clock,
     repo,
@@ -172,7 +171,7 @@ function setup(repo: InMemoryRepository = new TestRepository()) {
     photos: new InMemoryPhotoStore(),
     sms: new FakeSmsSender(),
   });
-  return { clock, repo: testRepo, marketplace, notifier };
+  return { clock, repo, marketplace, notifier };
 }
 
 /** 通知条目精简成断言用的两样：收件人与事件。 */
