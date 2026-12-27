@@ -1085,7 +1085,7 @@ test.describe.serial("主链路", () => {
     // #1163：zh-CN 的副标题同样涵盖组织单；看完切回 en，不影响后续测试。
     await switchLang(page, "zh-CN", "/requester/jobs");
     await expect(
-      page.getByText("你和所在 Organization 发布的工单，最新的在最前面。"),
+      page.getByText("你和所在企业发布的工单，最新的在最前面。"),
     ).toBeVisible();
     await switchLang(page, "en", "/requester/jobs");
   });
@@ -2897,7 +2897,7 @@ test.describe.serial("主链路", () => {
 
       const unavailableAlert = page
         .getByRole("alert")
-        .filter({ hasText: "你已不能以这个 Organization 的名义发布" });
+        .filter({ hasText: "你已不能以这个企业的名义发布" });
       await expect(unavailableAlert).toHaveCount(1);
       await expect(unavailableAlert).toContainText(
         "你的权限可能已变更，请重新选择发布名义。",
@@ -2906,7 +2906,7 @@ test.describe.serial("主链路", () => {
       await expect(publishAs).toHaveValue(org.id);
       const staleOption = publishAs.locator(`option[value="${org.id}"]`);
       await expect(staleOption).toHaveCount(1);
-      await expect(staleOption).toHaveText("已不可用的 Organization");
+      await expect(staleOption).toHaveText("已不可用的企业");
       await expect(staleOption).not.toContainText(org.id);
     } finally {
       await pool.query(
@@ -3118,13 +3118,13 @@ test.describe.serial("主链路", () => {
       await switchLang(page, "zh-CN", "/requester/organizations");
       await expect(page.locator("[data-organization-row]")).toHaveCount(0);
 
-      await page.getByRole("link", { name: "注册 Organization" }).click();
+      await page.getByRole("link", { name: "注册企业" }).click();
       await expect(page).toHaveURL(/\/requester\/organizations\/new$/);
       await expect(
-        page.getByRole("heading", { name: "注册 Organization", level: 1 }),
+        page.getByRole("heading", { name: "注册企业", level: 1 }),
       ).toBeVisible();
 
-      await page.getByLabel("Organization 名称").fill("Test Org Ltd");
+      await page.getByLabel("企业名称").fill("Test Org Ltd");
       await page.getByLabel("NZBN").fill("9429041234567");
       await page.getByRole("button", { name: "注册", exact: true }).click();
       await expect(page).toHaveURL(/\/requester\/organizations$/);
@@ -3139,13 +3139,13 @@ test.describe.serial("主链路", () => {
       expect(organizations.map((org) => org.name)).toEqual(["Test Org Ltd"]);
 
       await page.goto("/requester/organizations/new");
-      await page.getByLabel("Organization 名称").fill("Bad Nzbn Ltd");
+      await page.getByLabel("企业名称").fill("Bad Nzbn Ltd");
       await page.getByLabel("NZBN").fill("abc");
       await page.getByRole("button", { name: "注册", exact: true }).click();
       const nzbn = page.getByLabel("NZBN");
       await expect(nzbn).toHaveAttribute("aria-invalid", "true");
       await expect(nzbn).toHaveAccessibleDescription(/NZBN 必须是 13 位数字/);
-      await expect(page.getByLabel("Organization 名称")).not.toHaveAttribute(
+      await expect(page.getByLabel("企业名称")).not.toHaveAttribute(
         "aria-invalid",
         "true",
       );

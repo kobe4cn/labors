@@ -8,14 +8,14 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobs.metaTitle": "我的工单 · Worko",
   "requester.jobs.title": "我的工单",
   // 列表含同一 Organization 其他 Member 发的单（#985、#1102），副标题不再
-  // 只说「你发布的」：#1163 改成涵盖组织单的说法。Organization 按术语表当
-  // 专有词保留英文。
-  "requester.jobs.description": "你和所在 Organization 发布的工单，最新的在最前面。",
+  // 只说「你发布的」：#1163 改成涵盖组织单的说法。Organization 按译名表
+  // 译「企业」（#3032）。
+  "requester.jobs.description": "你和所在企业发布的工单，最新的在最前面。",
   "requester.jobs.column.title": "标题",
   "requester.jobs.column.status": "状态",
-  // Organization 名下的 Job 的名称列（#985，ADR 0007）：Organization 按术语表
-  // 当专有词保留英文，与 zh-CN/operator-job-detail.ts、operator-jobs.ts 一致。
-  "requester.jobs.column.organization": "Organization",
+  // Organization 名下的 Job 的名称列（#985，ADR 0007）：Organization 按译名表
+  // 译「企业」（#3032），与 zh-CN/operator-job-detail.ts 一致。
+  "requester.jobs.column.organization": "企业",
   "requester.jobs.payNow": "去付款",
   "requester.jobs.empty.title": "还没有工单",
   "requester.jobs.empty.description": "发布第一单，工人就可以抢单。",
@@ -51,10 +51,10 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.postJob.publishAs.personal": "以个人名义",
   "requester.postJob.publishAs.review": "以 {name} 名义发布",
   "requester.postJob.publishAs.unavailable.title":
-    "你已不能以这个 Organization 的名义发布",
+    "你已不能以这个企业的名义发布",
   "requester.postJob.publishAs.unavailable.body":
     "你的权限可能已变更，请重新选择发布名义。",
-  "requester.postJob.publishAs.unavailable.option": "已不可用的 Organization",
+  "requester.postJob.publishAs.unavailable.option": "已不可用的企业",
   // 送货字段（#598）：Category 选 delivery（送货 / 取货）时出现；取货
   // 地址是现有地址四字段（#12 的决定 2），送达地址另起一组。
   "requester.postJob.section.pickupAddress": "取货地址",
@@ -125,21 +125,21 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "在线支付功能尚未上线，上线后即可在这里发布带付款的工单。",
   // 以 Organization 名义发布的拒绝与扣款失败（#1435）：标题照票面原文，
   // 只用固定字典键——不拼网关的 declineCode、error message，也不出现
-  // 付款方式 id / Customer id。Organization、Job 按术语表保留英文。
+  // 付款方式 id / Customer id。Organization 按译名表译「企业」（#3032）。
   // 扣款失败的正文不承诺「扣没扣到钱」：网关抛错时可能已扣成、由
   // webhook 退款，页面上说不了这个准。
   "requester.postJob.orgError.forbidden.title":
-    "你没有以这个 Organization 名义发布的权限",
+    "你没有以这个企业名义发布的权限",
   "requester.postJob.orgError.forbidden.body":
-    "请联系这个 Organization 的管理员，或改用个人名义发布。",
+    "请联系这个企业的管理员，或改用个人名义发布。",
   "requester.postJob.orgError.overLimit.title":
-    "超过 Organization 给你的单张上限",
+    "超过企业给你的单张上限",
   "requester.postJob.orgError.overLimit.body":
     "降低价格后再试，或请联系管理员上调你的上限。",
   "requester.postJob.orgError.noPaymentMethod.title":
-    "这个 Organization 还没有绑定付款方式，请联系管理员",
+    "这个企业还没有绑定付款方式，请联系管理员",
   "requester.postJob.orgError.noPaymentMethod.body":
-    "管理员绑定付款方式后，就能以这个 Organization 的名义发布。",
+    "管理员绑定付款方式后，就能以这个企业的名义发布。",
   // 402 提示不断言扣款结果（#2005）：有没有扣到钱以详情页真实状态为准。
   "requester.postJob.orgError.paymentFailed.title":
     "这张工单没有发布成功",
@@ -229,9 +229,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.photosTitle": "照片",
   "requester.jobDetail.photoAlt": "工单照片",
   "requester.jobDetail.backToList": "返回我的工单",
-  // Organization 名义的单在页头显示归属组织（#767 拆 2+3）：按术语表
-  // Organization 当专有词（写法同 zh-CN/operator-job-detail.ts）。
-  "requester.jobDetail.organizationLabel": "Organization",
+  // Organization 名义的单在页头显示归属组织（#767 拆 2+3）：Organization
+  // 按译名表译「企业」（#3032，写法同 zh-CN/operator-job-detail.ts）。
+  "requester.jobDetail.organizationLabel": "企业",
   // 详情页的取货 / 送达地址行（#1890 拆 1/2，同 en）：只显示四字段地址，
   // 不显示坐标（ADR 0017）。译名同 requester.postJob.section.pickupAddress
   // 与 worker.assignment.dropoffAddress。
@@ -254,7 +254,7 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // 期间显示，页面自动重新取数。
   "requester.jobDetail.orgCharging.title": "正在扣款",
   "requester.jobDetail.orgCharging.body":
-    "正在向 Organization 的付款方式扣款，稍后自动更新。",
+    "正在向企业的付款方式扣款，稍后自动更新。",
   // 工单详情的验收区（#239）：只在待验收（evidenceSubmitted）时出现。
   "requester.jobDetail.acceptance.title": "对比照片并验收",
   // 已验收后的只读完工凭证块（#2437）：规范译名 terms.ts「Completion
@@ -320,12 +320,12 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.changePrice.error.priceIncreaseUnavailable":
     "在线支付尚未开放，暂时不能加价；可以降价或取消工单。",
   // 以 Organization 名义加价的权限与上限（#1038 决定 B、#867）：403 与
-  // 400 各一条，不显示具体上限金额以外的组织信息。Organization 按术语表
-  // 当专有词。
+  // 400 各一条，不显示具体上限金额以外的组织信息。Organization 按译名表
+  // 译「企业」（#3032）。
   "requester.jobDetail.changePrice.error.paymentNotAuthorized":
-    "你没有使用 Organization 付款方式加价的权限。",
+    "你没有使用企业付款方式加价的权限。",
   "requester.jobDetail.changePrice.error.paymentLimitExceeded":
-    "加价后的总额超过你对 Organization 单张付款的上限。",
+    "加价后的总额超过你对企业单张付款的上限。",
   // 待补付（#2124，ADR 0018）：价格明细旁的徽章、到账后生效的新价格与
   // 去付款页的入口；金额行在下面的链接上方。Top-up 按术语表译「补付」
   //（#2123 的付款页同一口径）。
