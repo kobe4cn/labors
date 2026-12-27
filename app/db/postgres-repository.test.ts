@@ -87,6 +87,7 @@ import { commandsFor, type PublishJobCommand } from "../auth/commands";
 import { createOrganizations } from "../core/organization";
 import { JOB_OPENED_CHANNEL, notifyJobListChanged } from "./job-events";
 import { isUniqueViolationOn, PostgresRepository } from "./postgres-repository";
+import { PostgresAuditLog } from "./postgres-audit-log";
 import { PostgresChatStore } from "./postgres-chat-store";
 import { PostgresTranslationCache } from "./postgres-translation-cache";
 import { PostgresWarrantyClaimStore } from "./postgres-warranty-claim-store";
@@ -107,6 +108,7 @@ import {
   LEGAL_NAME_ENC,
   VISA_NUMBER_ENC,
 } from "../core/identity-verification-contract";
+import { auditLogContract } from "../core/audit-log-contract";
 import { workerBanContract } from "../core/worker-ban-contract";
 import {
   activeBanFromEvents,
@@ -1084,6 +1086,132 @@ describePg("PostgresRepository 契约", () => {
     repo: new PostgresRepository(pool),
     reset: () => truncateAll(pool),
   }));
+
+  // Audit Log（app/core/audit-log-contract.ts，#3098）：InMemory 侧在
+  // audit-log.test.ts。
+  auditLogContract("PostgresAuditLog", async () => ({
+    log: new PostgresAuditLog(pool),
+    reset: () => truncateAll(pool),
+  }));
+
+  // 合约里的 [from, to) 用例在 PG 上锁不住边界：now() 精度是微秒，读回的
+  // occurredAt 被 JS Date 截到毫秒，拿它当 from/to 时严格与非严格比较
+  // 结果一样。这里用原生 SQL 写入毫秒对齐的 occurred_at，让恰好等于
+  // from 的行必须在、恰好等于 to 的行必须不在（#3098 review）。
+  it("PostgresAuditLog 时间区间 [from, to)：恰好等于 from 的行在结果里，恰好等于 to 的行不在", async () => {
+    await truncateAll(pool);
+    for (const [at, reason] of [
+      ["2026-03-01T09:00:00.000Z", "t0"],
+      ["2026-03-01T09:00:01.000Z", "t1"],
+      ["2026-03-01T09:00:02.000Z", "t2"],
+    ]) {
+      await pool.query(
+        `INSERT INTO audit_log (id, occurred_at, actor_kind, actor_user_id, action, reason)
+         VALUES (gen_random_uuid(), $1, 'system', NULL, 'payout.run', $2)`,
+        [at, reason],
+      );
+    }
+    const result = await new PostgresAuditLog(pool).list(
+      {
+        from: new Date("2026-03-01T09:00:01.000Z"),
+        to: new Date("2026-03-01T09:00:02.000Z"),
+      },
+      { page: 1, pageSize: 10 },
+    );
+    expect(result.total).toBe(1);
+    expect(result.rows.map((r) => r.reason)).toEqual(["t1"]);
+    expect(result.rows[0].occurredAt.toISOString()).toBe(
+      "2026-03-01T09:00:01.000Z",
+    );
+    await truncateAll(pool);
+  });
+
+  // audit_log 只追加（触发器在迁移 0107 手写，不进 snapshot，只能靠用例
+  // 锁住）：UPDATE 与 DELETE 都被拒，报错文本 audit_log is append-only。
+  it("audit_log 只允许插入：改写与移除都被拒绝，报错文本 audit_log is append-only", async () => {
+    await truncateAll(pool);
+    const log = new PostgresAuditLog(pool);
+    await log.record([
+      {
+        actor: { kind: "user", userId: "operator-1" },
+        action: "worker.ban",
+        subject: { type: "user", id: "worker-1" },
+        object: null,
+        scopeOrganizationId: null,
+        reason: null,
+      },
+    ]);
+    await expect(
+      pool.query("UPDATE audit_log SET action = 'worker.unban'"),
+    ).rejects.toThrow(/audit_log is append-only/);
+    await expect(
+      pool.query("DELETE FROM audit_log"),
+    ).rejects.toThrow(/audit_log is append-only/);
+    // 触发器拒的是整条语句，记录原样保留
+    const after = await pool.query(
+      "SELECT actor_kind, actor_user_id, action, subject_type, subject_id FROM audit_log",
+    );
+    expect(after.rows).toEqual([
+      {
+        actor_kind: "user",
+        actor_user_id: "operator-1",
+        action: "worker.ban",
+        subject_type: "user",
+        subject_id: "worker-1",
+      },
+    ]);
+    await truncateAll(pool);
+  });
+
+  // CHECK 兜底直接 SQL 的写入（core 校验挡适配器路径，CHECK 挡绕过
+  // core 的路径，#216 口径）。
+  it("audit_log 的 CHECK：system 带操作人、user 缺操作人、数据主体缺半边、类型不在清单都插不进去", async () => {
+    await truncateAll(pool);
+    const insert = (sql: string) =>
+      pool.query(
+        `INSERT INTO audit_log (id, actor_kind, actor_user_id, action, subject_type, subject_id)
+         VALUES ${sql}`,
+      );
+    const systemRow = "(gen_random_uuid(), 'system', NULL, 'payout.run', NULL, NULL)";
+    // 合法基线：system 不带操作人、不带数据主体，插得进去
+    await insert(systemRow);
+    // system 带操作人（AC：actor_kind=system 却带 actor_user_id 的行插不进去）
+    await expect(
+      insert("(gen_random_uuid(), 'system', 'u1', 'payout.run', NULL, NULL)"),
+    ).rejects.toThrow(/audit_log_actor_check/);
+    // user 缺操作人
+    await expect(
+      insert("(gen_random_uuid(), 'user', NULL, 'payout.run', NULL, NULL)"),
+    ).rejects.toThrow(/audit_log_actor_check/);
+    // actor_kind 只认 user / system（这行同时违反两个 actor CHECK，
+    // PG 只报其中一个，断言并集）
+    await expect(
+      insert("(gen_random_uuid(), 'robot', NULL, 'payout.run', NULL, NULL)"),
+    ).rejects.toThrow(/audit_log_actor_(kind_)?check/);
+    // 数据主体只带 type 不带 id（同空或同不空）
+    await expect(
+      insert(
+        "(gen_random_uuid(), 'system', NULL, 'payout.run', 'user', NULL)",
+      ),
+    ).rejects.toThrow(/audit_log_subject_check/);
+    // 只带 id 不带 type 同样被拒
+    await expect(
+      insert(
+        "(gen_random_uuid(), 'system', NULL, 'payout.run', NULL, 'u1')",
+      ),
+    ).rejects.toThrow(/audit_log_subject_check/);
+    // subject_type 只认 user / organization
+    await expect(
+      insert(
+        "(gen_random_uuid(), 'system', NULL, 'payout.run', 'job', 'job-1')",
+      ),
+    ).rejects.toThrow(/audit_log_subject_type_check/);
+    // 合法基线那一条还在
+    expect(
+      (await pool.query("SELECT count(*)::int AS n FROM audit_log")).rows[0].n,
+    ).toBe(1);
+    await truncateAll(pool);
+  });
 });
 
 // dev-expire-ban.ts（#2073）的 PG 用例：让指定 Worker 当前这条带未来到期日

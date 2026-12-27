@@ -16,9 +16,15 @@ import {
   timestamp,
   unique,
   uniqueIndex,
+  uuid,
 } from "drizzle-orm/pg-core";
 
 import type { Lang } from "../i18n";
+import type {
+  AuditAction,
+  AuditActorKind,
+  AuditSubjectType,
+} from "../core/audit-log";
 import type { EquipmentId } from "../core/equipment";
 import type { SpokenLanguageId } from "../core/spoken-language";
 import type {
@@ -933,6 +939,74 @@ export const workerBanEvents = pgTable(
     check(
       "worker_ban_events_action_check",
       sql`${table.action} in ('ban', 'unban')`,
+    ),
+  ],
+);
+
+/**
+ * Audit Log 总表（#3098，ADR 0027「Audit Log」，GLOSSARY「Audit Log」）：
+ * 平台对「谁对谁的什么数据做了什么」的统一记录，只追加不修改——只插入
+ * 触发器在迁移里手写（写法同 worker_ban_events 的 0073）。它不是业务
+ * 事件：业务规则读各业务自己的事件表，不读它。只存 ID 和动作，不复制
+ * 数据内容，某类个人数据到期删除时不会和它冲突（Data Retention），所以
+ * actor_user_id / subject_id / object_id / scope_organization_id 都不设
+ * 外键。occurred_at 由数据库 now() 写入；操作人二选一（system 必须不带
+ * userId、user 必须带）、数据主体两列同空或同不空、subject_type 只认
+ * user / organization，都由 CHECK 兜底（#216）。索引照查询面：时间线、
+ * 按操作人、按数据主体、按动作，全部带 occurred_at desc。
+ */
+export const auditLog = pgTable(
+  "audit_log",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    occurredAt: timestamp("occurred_at", { withTimezone: true, mode: "date" })
+      .notNull()
+      .defaultNow(),
+    /** 操作人种类：user（真实用户）或 system（Data Retention 到期删除等）。 */
+    actorKind: text("actor_kind").$type<AuditActorKind>().notNull(),
+    /** 操作的 User id；actor_kind=system 时必须为 NULL。 */
+    actorUserId: text("actor_user_id"),
+    action: text("action").$type<AuditAction>().notNull(),
+    /** 数据主体（是谁的数据）；与 subject_id 同空或同不空。 */
+    subjectType: text("subject_type").$type<AuditSubjectType>(),
+    subjectId: text("subject_id"),
+    /** 对象（被操作的实体）；类型是各领域自定的短标识，不设清单。 */
+    objectType: text("object_type"),
+    objectId: text("object_id"),
+    /** 范围：某个 Organization；NULL 表示平台范围。 */
+    scopeOrganizationId: text("scope_organization_id"),
+    /** 有理由的操作才填（驳回、驳注销等）。 */
+    reason: text("reason"),
+  },
+  (table) => [
+    check(
+      "audit_log_actor_kind_check",
+      sql`${table.actorKind} in ('user', 'system')`,
+    ),
+    check(
+      "audit_log_actor_check",
+      sql`(${table.actorKind} = 'system' and ${table.actorUserId} is null) or (${table.actorKind} = 'user' and ${table.actorUserId} is not null)`,
+    ),
+    check(
+      "audit_log_subject_type_check",
+      sql`${table.subjectType} is null or ${table.subjectType} in ('user', 'organization')`,
+    ),
+    check(
+      "audit_log_subject_check",
+      sql`(${table.subjectType} is null and ${table.subjectId} is null) or (${table.subjectType} is not null and ${table.subjectId} is not null)`,
+    ),
+    index("audit_log_occurred_at_idx").on(table.occurredAt.desc()),
+    index("audit_log_actor_user_id_occurred_at_idx").on(
+      table.actorUserId,
+      table.occurredAt.desc(),
+    ),
+    index("audit_log_subject_id_occurred_at_idx").on(
+      table.subjectId,
+      table.occurredAt.desc(),
+    ),
+    index("audit_log_action_occurred_at_idx").on(
+      table.action,
+      table.occurredAt.desc(),
     ),
   ],
 );

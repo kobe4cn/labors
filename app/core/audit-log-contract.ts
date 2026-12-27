@@ -1,0 +1,381 @@
+import { beforeEach, describe, expect, it } from "vitest";
+
+import {
+  AuditEntryInvalidError,
+  type AuditAction,
+  type AuditActor,
+  type AuditEntry,
+  type AuditLog,
+  type AuditSubject,
+} from "./audit-log";
+
+/**
+ * Audit Log 的合约用例（#3098）：同一套用例分别跑 InMemoryAuditLog
+ * （app/core/audit-log.test.ts）和 PostgresAuditLog
+ * （app/db/postgres-repository.test.ts，PG 用例只能放那个文件，见 #129），
+ * 证明两个实现行为一致：字段读回、排序（occurred_at 倒序、同刻按 id）、
+ * 筛选、分页与 total、越界空页、动作码清单外整批拒绝。本文件不是测试
+ * 文件（名字不带 .test.），由各实现的测试文件调用（照 workerBanContract
+ * 的先例）。
+ *
+ * 两个实现的时刻来源不同（PG now()、内存注入时钟），所以断言只依赖
+ * 排序规则本身（同刻全等时由 id 定序），不依赖墙钟值；时刻的具体取值
+ * 由各实现的测试自己锁。
+ */
+export interface AuditLogHandle {
+  log: AuditLog;
+  reset: () => Promise<void>;
+}
+
+export function auditLogContract(
+  name: string,
+  make: () => Promise<AuditLogHandle>,
+): void {
+  describe(name, () => {
+    let log: AuditLog;
+
+    beforeEach(async () => {
+      const handle = await make();
+      log = handle.log;
+      await handle.reset();
+    });
+
+    /** 操作人 id 由用例显式给：两边每次 beforeEach 都重置存储，可重复。 */
+    const entry = (
+      userId: string,
+      overrides: Partial<AuditEntry> = {},
+    ): AuditEntry => ({
+      actor: { kind: "user", userId },
+      action: "identity.approve",
+      subject: null,
+      object: null,
+      scopeOrganizationId: null,
+      reason: null,
+      ...overrides,
+    });
+
+    const systemEntry = (overrides: Partial<AuditEntry> = {}): AuditEntry =>
+      entry("system", { actor: { kind: "system" }, ...overrides });
+
+    const listAll = () => log.list({}, { page: 1, pageSize: 100 });
+
+    it("record 落一条带全字段的记录：list 原样读回，id 与 occurredAt 由存储分配", async () => {
+      await log.record([
+        entry("operator-1", {
+          action: "worker.ban",
+          subject: { type: "user", id: "worker-1" },
+          object: { type: "assignment", id: "assignment-9" },
+          scopeOrganizationId: "org-7",
+          reason: "Repeated no-shows",
+        }),
+      ]);
+
+      const { rows, total } = await listAll();
+      expect(total).toBe(1);
+      expect(rows).toHaveLength(1);
+      const row = rows[0]!;
+      expect(row.actor).toEqual({ kind: "user", userId: "operator-1" });
+      expect(row.action).toBe("worker.ban");
+      expect(row.subject).toEqual({ type: "user", id: "worker-1" });
+      expect(row.object).toEqual({ type: "assignment", id: "assignment-9" });
+      expect(row.scopeOrganizationId).toBe("org-7");
+      expect(row.reason).toBe("Repeated no-shows");
+      expect(typeof row.id).toBe("string");
+      expect(row.occurredAt).toBeInstanceOf(Date);
+    });
+
+    it("可空字段读回是 null 不是 undefined；subject 为组织时 type 原样读回", async () => {
+      await log.record([
+        entry("operator-1", { subject: { type: "organization", id: "org-7" } }),
+        entry("operator-2"),
+      ]);
+      const { rows } = await listAll();
+      expect(rows).toHaveLength(2);
+      // 两条一有 subject 一没有，按 subject 找，不依赖写入顺序
+      const orgRow = rows.find((r) => r.subject !== null)!;
+      expect(orgRow.subject).toEqual({ type: "organization", id: "org-7" });
+      expect(orgRow.object).toBeNull();
+      expect(orgRow.scopeOrganizationId).toBeNull();
+      expect(orgRow.reason).toBeNull();
+      const plainRow = rows.find((r) => r.subject === null)!;
+      expect(plainRow.subject).toBeNull();
+      expect(plainRow.object).toBeNull();
+    });
+
+    it("system 操作人不带 userId：照常写入，按操作人筛不到它、按动作筛得到", async () => {
+      await log.record([
+        systemEntry({ action: "payout.run" }),
+        entry("worker-1", { action: "payout.run" }),
+      ]);
+      const { rows } = await listAll();
+      const systemRow = rows.find((r) => r.actor.kind === "system");
+      expect(systemRow).toEqual(
+        expect.objectContaining({ action: "payout.run" }),
+      );
+      // system 行的 actor 全等 { kind: "system" }，不带 userId
+      expect(systemRow!.actor).toEqual({ kind: "system" });
+
+      // 按操作人筛：只有 user 行
+      const byActor = await log.list(
+        { actorUserId: "worker-1" },
+        { page: 1, pageSize: 10 },
+      );
+      expect(byActor.total).toBe(1);
+      expect(byActor.rows[0]!.actor).toEqual({
+        kind: "user",
+        userId: "worker-1",
+      });
+    });
+
+    it("record 一次写多条：全部落库，列表按 occurred_at 倒序（同刻按 id 倒序）", async () => {
+      await log.record([
+        entry("worker-1", { action: "identity.approve" }),
+        entry("worker-1", { action: "identity.reject" }),
+        entry("worker-2", { action: "credential.approve" }),
+      ]);
+      await log.record([entry("worker-3", { action: "worker.ban" })]);
+
+      const { rows, total } = await listAll();
+      expect(total).toBe(4);
+      expect(rows.map((r) => r.action).sort()).toEqual([
+        "credential.approve",
+        "identity.approve",
+        "identity.reject",
+        "worker.ban",
+      ]);
+      // 排序规则逐对核对：时刻在毫秒分辨率下不升。同刻由 id 定序，但
+      // 两边时刻分辨率不同（PG 微秒、JS Date 毫秒）：跨 record 的两刻
+      // 可能只差不到一毫秒，PG 按微秒排、JS 看是同刻，所以跨批的先后
+      // 只核对时刻不升，不核对 id；真正的同刻（同批、同一时刻）才按
+      // id 倒序——在下面同批三条上核对（InMemory 冻结时钟的全序同刻
+      // 用例在 audit-log.test.ts）
+      for (let i = 1; i < rows.length; i++) {
+        expect(
+          rows[i - 1]!.occurredAt.getTime() >= rows[i]!.occurredAt.getTime(),
+          "应按 occurred_at 倒序（毫秒分辨率下不升）",
+        ).toBe(true);
+      }
+      // 同批三条共享同一时刻（同一条 INSERT / 同一次 clock.now()），
+      // 它们在列表里的相对顺序必须按 id 倒序（真同刻的 id 定序）；
+      // 按动作找，不假设谁排在前（后写那条时刻更新，可能排最前）
+      const batchRows = rows.filter((r) => r.action !== "worker.ban");
+      const singleRow = rows.find((r) => r.action === "worker.ban")!;
+      expect(batchRows).toHaveLength(3);
+      expect(new Set(batchRows.map((r) => r.occurredAt.getTime())).size).toBe(1);
+      const batchIds = batchRows.map((r) => r.id);
+      for (let i = 1; i < batchIds.length; i++) {
+        expect(
+          batchIds[i - 1]! > batchIds[i]!,
+          `同批同刻应按 id 倒序：${batchIds[i - 1]} > ${batchIds[i]}`,
+        ).toBe(true);
+      }
+      // 后写那条的时刻不早于同批（PG 同批是 now()、后写在下一事务）
+      expect(singleRow.occurredAt.getTime()).toBeGreaterThanOrEqual(
+        batchRows[0]!.occurredAt.getTime(),
+      );
+    });
+
+    it("筛选：按操作人、数据主体 id、动作各筛各的，多条件取交集", async () => {
+      await log.record([
+        entry("operator-1", {
+          action: "identity.approve",
+          subject: { type: "user", id: "subject-1" },
+        }),
+        entry("operator-1", {
+          action: "identity.reject",
+          subject: { type: "user", id: "subject-1" },
+        }),
+        entry("operator-2", {
+          action: "worker.ban",
+          subject: { type: "user", id: "subject-2" },
+        }),
+        systemEntry({
+          action: "payout.run",
+          subject: { type: "organization", id: "org-1" },
+        }),
+      ]);
+
+      const byActor = await log.list(
+        { actorUserId: "operator-1" },
+        { page: 1, pageSize: 10 },
+      );
+      expect(byActor.total).toBe(2);
+      expect(byActor.rows.map((r) => r.action).sort()).toEqual([
+        "identity.approve",
+        "identity.reject",
+      ]);
+
+      const bySubject = await log.list(
+        { subjectId: "subject-1" },
+        { page: 1, pageSize: 10 },
+      );
+      expect(bySubject.total).toBe(2);
+      expect(bySubject.rows.map((r) => r.action).sort()).toEqual([
+        "identity.approve",
+        "identity.reject",
+      ]);
+
+      const byAction = await log.list(
+        { action: "worker.ban" },
+        { page: 1, pageSize: 10 },
+      );
+      expect(byAction.total).toBe(1);
+      expect(byAction.rows[0]!.subject).toEqual({
+        type: "user",
+        id: "subject-2",
+      });
+
+      const intersection = await log.list(
+        { actorUserId: "operator-1", action: "identity.approve" },
+        { page: 1, pageSize: 10 },
+      );
+      expect(intersection.total).toBe(1);
+      expect(intersection.rows[0]!.actor).toEqual({
+        kind: "user",
+        userId: "operator-1",
+      });
+
+      // 没有匹配：空页、total 0；数据主体为 null 的行不串进 subjectId 筛选
+      const none = await log.list(
+        { subjectId: "no-such-subject" },
+        { page: 1, pageSize: 10 },
+      );
+      expect(none).toEqual({ rows: [], total: 0 });
+    });
+
+    it("时间区间 [from, to)：含下界、不含上界，方向反了测试会红", async () => {
+      await log.record([entry("worker-1", { action: "identity.approve" })]);
+      await log.record([entry("worker-2", { action: "identity.reject" })]);
+
+      const all = await listAll();
+      expect(all.total).toBe(2);
+      const newest = all.rows[0]!;
+
+      // from 含下界：发生时刻恰好等于 from 的那条也在结果里
+      const fromInclusive = await log.list(
+        { from: newest.occurredAt },
+        { page: 1, pageSize: 10 },
+      );
+      expect(fromInclusive.rows.map((r) => r.id)).toContain(newest.id);
+
+      // to 不含上界：恰好等于 to 的那条不在结果里（另一条时刻 ≤ to 仍在，
+      // 同刻全等时两条都不在，两种实现都成立）
+      const toExclusive = await log.list(
+        { to: newest.occurredAt },
+        { page: 1, pageSize: 10 },
+      );
+      expect(toExclusive.rows.map((r) => r.id)).not.toContain(newest.id);
+      expect(toExclusive.total).toBeLessThan(2);
+
+      // [x, x) 是空区间
+      const emptyInterval = await log.list(
+        { from: newest.occurredAt, to: newest.occurredAt },
+        { page: 1, pageSize: 10 },
+      );
+      expect(emptyInterval).toEqual({ rows: [], total: 0 });
+
+      // 方向核对：from 在未来筛空、to 在过去筛空（gte/lt 写反时这里变红）
+      const day = 86_400_000;
+      const futureFrom = await log.list(
+        { from: new Date(newest.occurredAt.getTime() + day) },
+        { page: 1, pageSize: 10 },
+      );
+      expect(futureFrom).toEqual({ rows: [], total: 0 });
+      const pastTo = await log.list(
+        { to: new Date(newest.occurredAt.getTime() - day) },
+        { page: 1, pageSize: 10 },
+      );
+      expect(pastTo).toEqual({ rows: [], total: 0 });
+    });
+
+    it("分页与 total：5 条 pageSize 2 → 2/2/1，页码越界返回空页 total 不变，page<1 或 pageSize<1 同样空页", async () => {
+      const actions = [
+        "identity.approve",
+        "identity.reject",
+        "credential.approve",
+        "worker.ban",
+        "payout.run",
+      ] as const;
+      await log.record(
+        actions.map((action, i) => entry(`worker-${i + 1}`, { action })),
+      );
+
+      const page1 = await log.list({}, { page: 1, pageSize: 2 });
+      const page2 = await log.list({}, { page: 2, pageSize: 2 });
+      const page3 = await log.list({}, { page: 3, pageSize: 2 });
+      expect([page1, page2, page3].map((p) => p.rows.length)).toEqual([2, 2, 1]);
+      expect([page1, page2, page3].map((p) => p.total)).toEqual([5, 5, 5]);
+
+      // 三页拼起来恰好全部 5 条，不重不漏
+      const ids = [page1, page2, page3].flatMap((p) => p.rows.map((r) => r.id));
+      expect(new Set(ids).size).toBe(5);
+      expect(ids).toHaveLength(5);
+
+      // 越界空页：total 照常
+      const beyond = await log.list({}, { page: 4, pageSize: 2 });
+      expect(beyond).toEqual({ rows: [], total: 5 });
+      // page / pageSize 不合法：同样空页，不抛错
+      const zeroPage = await log.list({}, { page: 0, pageSize: 2 });
+      expect(zeroPage).toEqual({ rows: [], total: 5 });
+      const zeroSize = await log.list({}, { page: 1, pageSize: 0 });
+      expect(zeroSize).toEqual({ rows: [], total: 5 });
+    });
+
+    it("动作码不在 AUDIT_ACTIONS：整批拒绝（含混在合法条目里的情况），一条不落", async () => {
+      await log.record([entry("operator-1")]);
+
+      const unknown = entry("operator-2", {
+        action: "no.such.action" as unknown as AuditAction,
+      });
+      await expect(log.record([unknown])).rejects.toThrow(
+        AuditEntryInvalidError,
+      );
+      // 混批：合法那条也不能落（先整批校验再写）；差一个尾随空格也不在清单
+      await expect(
+        log.record([
+          entry("operator-2", { action: "worker.ban" }),
+          entry("operator-3", {
+            action: "identity.approve " as unknown as AuditAction,
+          }),
+        ]),
+      ).rejects.toThrow(AuditEntryInvalidError);
+
+      const { total } = await listAll();
+      expect(total).toBe(1);
+    });
+
+    it("actor / subject 缺半边：整批拒绝，一条不落（与 PG 的 CHECK 同一面）", async () => {
+      const badEntries: readonly AuditEntry[] = [
+        // system 带 userId
+        entry("unused", {
+          actor: { kind: "system", userId: "u1" } as unknown as AuditActor,
+        }),
+        // user 缺 userId（空串）
+        entry("", {}),
+        // subject 只带 type 不带 id
+        entry("operator-1", { subject: { type: "user", id: "" } }),
+        // subject 类型不在清单
+        entry("operator-1", {
+          subject: { type: "job", id: "job-1" } as unknown as AuditSubject,
+        }),
+        // object 缺 type / 缺 id
+        entry("operator-1", { object: { type: "", id: "x1" } }),
+        entry("operator-1", { object: { type: "assignment", id: "" } }),
+      ];
+      for (const bad of badEntries) {
+        await expect(log.record([bad])).rejects.toThrow(AuditEntryInvalidError);
+        // 每次拒绝后存储都还是空的：拒绝的条目一条不落
+        const { total } = await listAll();
+        expect(total).toBe(0);
+      }
+      // 合法的 system 行在拒绝之后照常可写
+      await log.record([systemEntry()]);
+      expect((await listAll()).total).toBe(1);
+    });
+
+    it("record 空批：不写也不炸", async () => {
+      await expect(log.record([])).resolves.toBeUndefined();
+      expect((await listAll()).total).toBe(0);
+    });
+  });
+}

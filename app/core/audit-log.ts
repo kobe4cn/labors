@@ -1,0 +1,311 @@
+import type { Clock } from "./ports";
+
+/**
+ * Audit Log（#3098，ADR 0027「Audit Log」，GLOSSARY「Audit Log」）：平台
+ * 对「谁对谁的什么数据做了什么」的统一记录，只追加不修改，用于追责和
+ * 隐私问询。它不是业务事件：业务规则读各业务自己的记录（worker_ban_events
+ * 等），不读 Audit Log。本模块只定存储端口与动作码清单；同事务写入的
+ * runAudited 由下一张底座票加到端口上，命令接入由各领域票做。
+ *
+ * 记录只存 ID 和动作，不复制数据内容：某类个人数据到期删除时不会和
+ * Audit Log 冲突（ADR 0027「每条记录有什么」）。时间由存储写入——PG 用
+ * now()，InMemory 用注入的时钟。
+ */
+
+/** 操作人种类：user 是真实用户，system 是平台自己（Data Retention 到期删除等）。 */
+export type AuditActorKind = "user" | "system";
+
+/** 数据主体种类（是谁的数据）；对象（object）的类型不设清单，各领域自定。 */
+export type AuditSubjectType = "user" | "organization";
+
+/**
+ * 首发全部动作码（#3098 清单）：各领域票只用这些码，不改清单；页面票
+ * 给每个码配中英文标签。record 收到清单外的码一律拒绝，防止各领域票
+ * 手滑造出没对过账的码。
+ */
+export const AUDIT_ACTIONS = [
+  // 身份
+  "identity.approve",
+  "identity.reject",
+  "credential.approve",
+  "credential.reject",
+  "retentionHold.set",
+  "retentionHold.clear",
+  // Ban / Dispute / Warranty
+  "worker.ban",
+  "worker.unban",
+  "badFaithFlag.revoke",
+  "noShowAppeal.resolve",
+  "dispute.submitVerdict",
+  "dispute.confirmVerdict",
+  "dispute.rejectVerdict",
+  "dispute.orderRework",
+  "warrantyDispute.submitVerdict",
+  "warrantyDispute.confirmVerdict",
+  "warrantyRepair.assign",
+  "warrantyRepair.cancel",
+  // 资金
+  "payout.run",
+  "additionalBonus.grant",
+  "payoutLine.recordResult",
+  "payoutBatch.recordResult",
+  "recovery.markCollecting",
+  "recovery.collect",
+  "recovery.writeOff",
+  "gatewayRefund.void",
+  "externalRefund.register",
+  "guaranteeOfflineTransfer.register",
+  // 配置
+  "category.create",
+  "category.update",
+  "category.activate",
+  "category.deactivate",
+  "feeRate.schedule",
+  "feeRate.revoke",
+  "credentialType.create",
+  "credentialType.update",
+  "openPhase.update",
+  "autoGrab.update",
+  "tierRules.update",
+  // 组织
+  "organizationMember.add",
+  "organizationMember.remove",
+  "organizationMember.setLimit",
+  "organizationMember.revokeLimit",
+  "assignment.reject",
+  "worker.rate",
+  "noShow.reopen",
+  "dispute.escalate",
+  "warrantyClaim.raise",
+  "warrantyDispute.raise",
+  // 敏感读
+  "identityPhoto.view",
+  "credentialPhoto.view",
+  "bankAccount.view",
+  "payoutFile.export",
+] as const;
+
+export type AuditAction = (typeof AUDIT_ACTIONS)[number];
+
+const AUDIT_ACTION_SET: ReadonlySet<string> = new Set(AUDIT_ACTIONS);
+
+/** 操作人：一个 User，或者「系统」。 */
+export type AuditActor =
+  | { kind: "user"; userId: string }
+  | { kind: "system" };
+
+/** 数据主体（是谁的数据）；type 与 id 同空或同不空（CHECK 与校验兜底）。 */
+export interface AuditSubject {
+  type: AuditSubjectType;
+  id: string;
+}
+
+/** 对象（被操作的实体）。 */
+export interface AuditObject {
+  type: string;
+  id: string;
+}
+
+/** 一条待写审计记录（id 与发生时刻由存储分配）。 */
+export interface AuditEntry {
+  actor: AuditActor;
+  action: AuditAction;
+  subject: AuditSubject | null;
+  object: AuditObject | null;
+  /** 范围：某个 Organization；null 表示平台范围。 */
+  scopeOrganizationId: string | null;
+  /** 有理由的操作才填（驳回、驳注销等）。 */
+  reason: string | null;
+}
+
+/** 已写入的审计记录。 */
+export type AuditRecord = AuditEntry & {
+  id: string;
+  occurredAt: Date;
+};
+
+/** list 的筛选条件；全部可选，同给多个时取交集。时间区间 [from, to)。 */
+export interface AuditFilter {
+  actorUserId?: string;
+  subjectId?: string;
+  action?: AuditAction;
+  /** 含下界（occurred_at >= from）。 */
+  from?: Date;
+  /** 不含上界（occurred_at < to）。 */
+  to?: Date;
+}
+
+export interface AuditLogPage {
+  page: number;
+  pageSize: number;
+}
+
+export interface AuditLogListResult {
+  rows: AuditRecord[];
+  total: number;
+}
+
+/**
+ * Audit Log 存储端口。record 一次写一批（同一条 INSERT），写入前整批
+ * 校验：任何一条不合法就整批拒绝、一条不落。list 按 occurred_at 倒序
+ * （同一时刻再按 id 倒序）返回，total 是筛选后的总数，页码越界返回
+ * 空页。下一张票会往这个端口上加 runAudited。
+ */
+export interface AuditLog {
+  record(entries: readonly AuditEntry[]): Promise<void>;
+  list(
+    filter: AuditFilter,
+    page: AuditLogPage,
+  ): Promise<AuditLogListResult>;
+}
+
+/**
+ * 审计记录不合法（动作码不在清单、操作人 / 数据主体缺半边等）。校验
+ * 与 InMemory / PG 两个实现共用，保证两边拒绝同样的输入——不然内存
+ * 放行、PG 撞 CHECK 抛错，合约就对不上了。
+ */
+export class AuditEntryInvalidError extends Error {
+  constructor(field: string, reason: string) {
+    super(`invalid audit entry ${field}: ${reason}`);
+    this.name = "AuditEntryInvalidError";
+  }
+}
+
+/** 非空串（id、对象类型这类：空串没有意义，两个实现都拒）。 */
+function isNonEmptyString(v: unknown): v is string {
+  return typeof v === "string" && v.length > 0;
+}
+
+/**
+ * 写入前校验一条审计记录，不合法抛 AuditEntryInvalidError。校验面与
+ * audit_log 的 CHECK 一致（动作码清单、操作人二选一、数据主体同空或
+ * 同不空），另加 id / 对象类型的非空检查——这些 CHECK 不拦，合约里
+ * 两个实现要一致就得在共用校验里拦。
+ */
+export function validateAuditEntry(entry: AuditEntry): void {
+  if (!AUDIT_ACTION_SET.has(entry.action)) {
+    throw new AuditEntryInvalidError(
+      "action",
+      `unknown action ${String(entry.action)}`,
+    );
+  }
+  // kind 先取出来：走不到的 else 分支说明传入类型不在清单（运行期
+  // 绕过类型来的脏值），报错要带上原值
+  const actorKind: string = entry.actor.kind;
+  if (entry.actor.kind === "user") {
+    if (!isNonEmptyString(entry.actor.userId)) {
+      throw new AuditEntryInvalidError("actor", "user actor needs userId");
+    }
+  } else if (entry.actor.kind === "system") {
+    if ("userId" in entry.actor) {
+      // 带着不带值都是谎：静默丢掉操作人比拒绝更危险（找不到责任人）
+      throw new AuditEntryInvalidError(
+        "actor",
+        "system actor must not carry userId",
+      );
+    }
+  } else {
+    throw new AuditEntryInvalidError(
+      "actor",
+      `unknown actor kind ${String(actorKind)}`,
+    );
+  }
+  if (entry.subject != null) {
+    if (
+      entry.subject.type !== "user" &&
+      entry.subject.type !== "organization"
+    ) {
+      throw new AuditEntryInvalidError(
+        "subject",
+        `unknown subject type ${String(entry.subject.type)}`,
+      );
+    }
+    if (!isNonEmptyString(entry.subject.id)) {
+      throw new AuditEntryInvalidError("subject", "subject needs id");
+    }
+  }
+  if (entry.object != null) {
+    if (!isNonEmptyString(entry.object.type)) {
+      throw new AuditEntryInvalidError("object", "object needs type");
+    }
+    if (!isNonEmptyString(entry.object.id)) {
+      throw new AuditEntryInvalidError("object", "object needs id");
+    }
+  }
+}
+
+/** 读副本（Date 也复制，写法同 identity-verification.ts）。 */
+function copyOf(record: AuditRecord): AuditRecord {
+  return { ...record, occurredAt: new Date(record.occurredAt.getTime()) };
+}
+
+/** occurred_at 倒序；同一时刻按 id 倒序（与 PG 的 ORDER BY 一致）。 */
+function compareDesc(a: AuditRecord, b: AuditRecord): number {
+  const byTime = b.occurredAt.getTime() - a.occurredAt.getTime();
+  if (byTime !== 0) return byTime;
+  return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
+}
+
+/**
+ * 内存 AuditLog（正式实现，非 core/fakes：路由测试会通过 vi.mock 换成
+ * 它，正式代码不能引用 fakes）。行为对齐 PG 适配器：id 用 uuid，整批
+ * 校验后一次写入；发生时刻取注入时钟的 now()——一次 record 里多条共用
+ * 同一时刻，与 PG 单条 INSERT 里 now() 全行相同一致。
+ */
+export class InMemoryAuditLog implements AuditLog {
+  private readonly records: AuditRecord[] = [];
+
+  constructor(private readonly clock: Clock) {}
+
+  async record(entries: readonly AuditEntry[]): Promise<void> {
+    // 整批先校验再写：一条不合法整批拒绝，不留部分写入。可空字段按
+    // null 落（undefined 归一成 null），读回与 PG 的 NULL 一致。
+    for (const entry of entries) validateAuditEntry(entry);
+    if (entries.length === 0) return;
+    const occurredAt = this.clock.now();
+    for (const entry of entries) {
+      this.records.push({
+        actor: entry.actor,
+        action: entry.action,
+        subject: entry.subject ?? null,
+        object: entry.object ?? null,
+        scopeOrganizationId: entry.scopeOrganizationId ?? null,
+        reason: entry.reason ?? null,
+        id: crypto.randomUUID(),
+        occurredAt: new Date(occurredAt.getTime()),
+      });
+    }
+  }
+
+  async list(
+    filter: AuditFilter,
+    page: AuditLogPage,
+  ): Promise<AuditLogListResult> {
+    const filtered = this.records.filter(
+      (record) =>
+        (filter.actorUserId === undefined ||
+          (record.actor.kind === "user" &&
+            record.actor.userId === filter.actorUserId)) &&
+        (filter.subjectId === undefined ||
+          (record.subject !== null && record.subject.id === filter.subjectId)) &&
+        (filter.action === undefined || record.action === filter.action) &&
+        (filter.from === undefined ||
+          record.occurredAt.getTime() >= filter.from.getTime()) &&
+        (filter.to === undefined ||
+          record.occurredAt.getTime() < filter.to.getTime()),
+    );
+    const sorted = [...filtered].sort(compareDesc);
+    // 页码或页大小不合法（<1、非整数）与越界一样按空页处理，total 照常返回
+    const valid =
+      Number.isInteger(page.page) &&
+      page.page >= 1 &&
+      Number.isInteger(page.pageSize) &&
+      page.pageSize >= 1;
+    const rows = valid
+      ? sorted
+          .slice((page.page - 1) * page.pageSize, page.page * page.pageSize)
+          .map(copyOf)
+      : [];
+    return { rows, total: sorted.length };
+  }
+}

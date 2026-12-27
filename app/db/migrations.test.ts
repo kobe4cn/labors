@@ -684,3 +684,25 @@ describe("迁移白名单只放行 0102 的那一句 UPDATE（#2884，仍是默�
     );
   });
 });
+
+describe("audit_log 迁移：只插入触发器与保存期限注释（#3098）", () => {
+  const files = migrationFiles().filter((name) => name.startsWith("0107_"));
+
+  it("drizzle 下有且只有一个 0107 迁移", () => {
+    expect(files, "drizzle/ 下应有且只有一个 0107_ 迁移").toHaveLength(1);
+  });
+
+  it("报错文本、COMMENT ON TABLE 与触发器结构都在迁移里（触发器在迁移手写，不进快照，只能这样锁住）", () => {
+    const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
+    // 只插入触发器的报错文本（PG 用例另行断言 UPDATE / DELETE 都被拒）
+    expect(sql).toContain("audit_log is append-only");
+    // 保存期限写进表注释
+    expect(sql).toContain("COMMENT ON TABLE audit_log");
+    expect(sql).toContain("保存 7 年；到期删除不在首发范围");
+    // 触发器函数与触发器名，且同时挂在 UPDATE 和 DELETE 上
+    expect(sql).toContain("CREATE FUNCTION audit_log_append_only()");
+    expect(sql).toMatch(
+      /CREATE TRIGGER audit_log_append_only_trigger\s*\n\s*BEFORE UPDATE OR DELETE ON audit_log\s*\n\s*FOR EACH ROW/,
+    );
+  });
+});
