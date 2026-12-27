@@ -34,6 +34,7 @@ import { EQUIPMENT_IDS } from "../app/core/equipment";
 
 import { marketplace, repo } from "./support/db";
 import { cancelE2eJob, publishE2eJob } from "./support/flow";
+import { gotoOpenJobCard } from "./support/job-toolbar";
 import { login } from "./support/login";
 
 const PAYMENT_BASE_URL = process.env.E2E_PAYMENT_BASE_URL;
@@ -278,10 +279,11 @@ test("场景：Requester 详情页加价、付款页补付到账，Worker 在抢
     ).toHaveCount(0);
 
     // ---- Worker：抢单列表里这张单的卡片唯一（按 href 定位，标题过滤会
-    // 撞上库里别的单），卡片内价格元素恰一个且是新价 ----
+    // 撞上库里别的单），卡片内价格元素恰一个且是新价。抢单页分页后
+    // （#3089）共用库里的单可能超过一页，逐页找到本单所在页 ----
     const workerPage = await workerContext.newPage();
     await login(workerPage, WORKER.phone, "/");
-    const card = workerPage.locator(`a[href="/worker/jobs/${job.id}"]`);
+    const card = await gotoOpenJobCard(workerPage, job.id);
     await expect(card).toHaveCount(1);
     const cardPrice = card.getByTestId("job-price");
     await expect(cardPrice).toHaveCount(1);

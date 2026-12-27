@@ -102,7 +102,11 @@ import { submitNativeForm } from "./support/native-form";
 import { clickNav } from "./support/navigation";
 import { fullPageScreenshot } from "./support/screenshot";
 import { postStripeWebhookEvent } from "./support/stripe-webhook";
-import { chooseJobSort, jobSortSelect } from "./support/job-toolbar";
+import {
+  chooseJobSort,
+  gotoOpenJobCard,
+  jobSortSelect,
+} from "./support/job-toolbar";
 import {
   abandon,
   approveVariationE2e,
@@ -21244,9 +21248,9 @@ test.describe.serial("主链路", () => {
 
       // #744：列表卡片显示「X 分钟后开放」。卡片按本 Job 的链接定位
       //（复用库时可能留着同名旧单）；剩余分钟向上取整，跨分钟边界时
-      // 可能是 9，正则两种都放行。
-      await page.goto("/worker/jobs");
-      const card = page.locator(`a[href="/worker/jobs/${job.id}"]`);
+      // 可能是 9，正则两种都放行。抢单页分页后（#3089）共用库里的单
+      // 可能超过一页，逐页找到本单所在页再断言。
+      const card = await gotoOpenJobCard(page, job.id);
       await expect(card).toBeVisible();
       await expect(card).toContainText(/Opens in (9|10) min/);
 
