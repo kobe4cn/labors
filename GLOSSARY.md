@@ -270,7 +270,7 @@ Price Change 加价或 Variation 获批后，Requester 为差额（含相应的 
 _Avoid_: 补扣、加价款、追加付款、Extra charge
 
 **Guarantee**:
-质保期内 Dispute 裁决退款时，平台用自有资金赔付 Requester 的兜底，之后再向 Worker 追偿。
+质保期内 Dispute 裁决退款时，平台用自有资金赔付 Requester 的兜底，之后再向 Worker 追偿。赔付原路退回 Requester 的原支付方式（平台余额出资，ADR 0010），退款失败走运营作废重派。
 _Avoid_: 保险、Insurance、Warranty、赔付金
 
 **Additional Bonus**:
