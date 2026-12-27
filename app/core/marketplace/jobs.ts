@@ -1798,6 +1798,26 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
             `job ${jobId} cannot be cancelled by requester ${requesterId}: concurrent state change`,
           );
         }
+        // 发单方取消已被抢的单（#3026，R5-05）：给本单 Worker 发站内
+        // 通知。走到这里取消已提交，通知失败只记日志、不回滚（#536 的
+        // 口径：一个失败不挡命令结果；写法同 publishDisputeToEach）。
+        // callOutPaid 只说有没有 Call-out Fee 入账（postGrabCancelSplit
+        // 里 checkedIn 才计费），金额不进事件（#27 的红线，金额在
+        // Assignment 详情页看，#3027）。No-show 后的取消走
+        // cancelNoShowJob，不发本事件。
+        try {
+          await notifier.publish(active.workerId, {
+            kind: "jobCancelledByRequester",
+            jobId,
+            assignmentId: active.id,
+            callOutPaid: callOutFee > 0,
+          });
+        } catch (error) {
+          const errorName = error instanceof Error ? error.name : typeof error;
+          console.error(
+            `notification jobCancelledByRequester ${jobId}: ${errorName}`,
+          );
+        }
         return { ...job, status: "cancelled" };
       }
       if (job.status !== "open") {
