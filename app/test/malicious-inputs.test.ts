@@ -1180,10 +1180,11 @@ describe("parseBankReference × 恶意输入用例集", () => {
 
 describe("parseBadFaithReason × 恶意输入用例集", () => {
   // Bad-faith 标记 / 撤销的理由（#1322，#438 拆 1/3）：Operator 写的单行
-  // 自由文本，是审计记录。规则与 parseRecoveryReason 一致、比表单层的
-  // parseFreeText 严：非字符串、空、只有空白、超过 500 字符、含任何 C0
-  // 控制字符（TAB / LF / CR 也不留）或 DEL 一律拒绝——理由照原文保存，
-  // 不 trim、不做换行规范化；NUL 进 PostgreSQL 的 text 会直接抛错。
+  // 自由文本，是审计记录。非字符串、空、只有空白、超过 500 字符、含任何
+  // C0 控制字符（TAB / LF / CR 也不留）或 DEL 一律拒绝——理由照原文
+  // 保存，不 trim、不做换行规范化；NUL 进 PostgreSQL 的 text 会直接
+  // 抛错。曾经与 parseRecoveryReason 同口径；#3125 起那边复用
+  // parseStrictText、加挡不可见字符，这里仍是 #438 定下的较宽口径。
   it.each(controlChars)("$label：抛 DisputeVerdictError", ({ value }) => {
     expect(() => parseBadFaithReason(value)).toThrow(DisputeVerdictError);
   });
