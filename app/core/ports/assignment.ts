@@ -263,6 +263,51 @@ export class RatingAlreadyExistsError extends Error {
   }
 }
 
+/**
+ * 运营 Job 列表页（STR-015，#3086）的筛选字面量联合。core 不依赖 app
+ * 层，所以在这里定义而不是从 app/operator/job-rows.ts import；语义与
+ * 那边的 OperatorJobFilter 一致（#3087 接路由时由它转换 URL 参数）。
+ */
+export type OperatorJobsFilter = "all" | "open" | "inProgress";
+
+/** listOperatorJobsPage 每页条数上限（页大小来自 URL，必须有上限）。 */
+export const MAX_OPERATOR_JOBS_PAGE_LIMIT = 200;
+
+/**
+ * 校验 listOperatorJobsPage 的查询参数：filter 必须是三种字面量之一，
+ * limit 必须是 1 到 MAX_OPERATOR_JOBS_PAGE_LIMIT 的整数，offset 必须是
+ * 非负整数，否则抛 RangeError。Fake 与 PostgreSQL 两个实现开头都调用
+ * 它（写法照 assertNotificationPageLimit），保证边界上行为一致；#3087
+ * 的路由按 parseStatusFilter 先把 URL 参数转成 filter，这里再挡一道。
+ */
+export function assertOperatorJobsPageQuery(opts: {
+  filter: OperatorJobsFilter;
+  limit: number;
+  offset: number;
+}): void {
+  if (
+    opts.filter !== "all" &&
+    opts.filter !== "open" &&
+    opts.filter !== "inProgress"
+  ) {
+    throw new RangeError(
+      'listOperatorJobsPage 的 filter 必须是 "all" | "open" | "inProgress"',
+    );
+  }
+  if (
+    !Number.isInteger(opts.limit) ||
+    opts.limit < 1 ||
+    opts.limit > MAX_OPERATOR_JOBS_PAGE_LIMIT
+  ) {
+    throw new RangeError(
+      `listOperatorJobsPage 的 limit 必须是 1 到 ${MAX_OPERATOR_JOBS_PAGE_LIMIT} 的整数`,
+    );
+  }
+  if (!Number.isInteger(opts.offset) || opts.offset < 0) {
+    throw new RangeError("listOperatorJobsPage 的 offset 必须是不小于 0 的整数");
+  }
+}
+
 /** Assignment 的持久化，含原子 Grab 与条件推进（#466 从 Repository 拆出）。 */
 export interface AssignmentRepository {
   /**
@@ -390,6 +435,28 @@ export interface AssignmentRepository {
     },
   ): Promise<Assignment | undefined>;
   listAssignments(): Promise<Assignment[]>;
+  /**
+   * 运营 Job 列表页（STR-015，#3086）：按筛选分页取 Job，一次带回这
+   * 一页 Job 的全部 Assignment（含 abandonedAt 有值的放弃行——#3087
+   * 的路由要用 currentAssignmentForRow 重算 hasWorker，少了行会算错）
+   * 和符合条件的总条数。数据库里只排序和切页，不再全量读取（STR-015
+   * 压测：全量 operatorJobRows 随全表 Job 数增长）。
+   * 筛选语义与 app/operator/job-rows.ts 的 operatorJobRows 一致：open
+   * 只看 Job 状态；inProgress 要求 Job 是 grabbed 且「当前 Assignment」
+   * （同 Job 的最后一条 abandonedAt 为空的行，currentAssignmentForJob）
+   * 的状态在 IN_PROGRESS_STATUSES 里——Job 是 grabbed 但当前行是
+   * withdrawn（#402 / #19）或已 accepted 时不算，没有 Assignment 行也
+   * 不算；all 不过滤。排序 publishedAt 倒序、id 升序（发布同秒时稳定）。
+   * assignments 按写入顺序（PG 的 seq）返回，只含本页 Job 的行；没有
+   * 本页 Job 时是空数组、不发查询。查库次数固定（PG 三条查询），不随
+   * 数据量增长（#1101）。参数先过 assertOperatorJobsPageQuery，非法
+   * 抛 RangeError、不查库。
+   */
+  listOperatorJobsPage(opts: {
+    filter: OperatorJobsFilter;
+    limit: number;
+    offset: number;
+  }): Promise<{ jobs: Job[]; assignments: Assignment[]; total: number }>;
   /**
    * 一次查出 autoGrabbedAt >= since 的自动成交（#1997，ADR 0014）：
    * 给每天上限和两单最小间隔的核对用（#1998 接进调度规则）。只含

@@ -317,11 +317,16 @@ export function warrantyClaimStoreContract(
       const next = await store.transitionWithEntries(
         saved.id,
         ["refused", "timedOut"],
-        { status: "guaranteed" },
+        { status: "guaranteed", guaranteedBy: "operator-1" },
         entries,
       );
 
       expect(next?.status).toBe("guaranteed");
+      // 执行 Operator 落在 Claim 上（R5-19），不进 memo；读回一致。
+      expect(next?.guaranteedBy).toBe("operator-1");
+      expect(entries.some((entry) => entry.memo.includes("operator-1"))).toBe(
+        false,
+      );
       expect(await store.get(saved.id)).toEqual(next);
       const after = await handle.ledger();
       expect(after.slice(before.length)).toEqual([
@@ -366,6 +371,8 @@ export function warrantyClaimStoreContract(
       const read = await store.get(saved.id);
       expect(read).toEqual(guaranteed);
       expect(read?.status).toBe("guaranteed");
+      // 流转没带 guaranteedBy（列加入前的存量写法）读回不带该键：NULL 不回填
+      expect(read?.guaranteedBy).toBeUndefined();
       expect(read?.respondedAt).toEqual(RAISED_AT);
       expect(read?.raisedAt).toEqual(RAISED_AT);
       expect(await store.listByAssignment("assignment-1")).toEqual([guaranteed]);
@@ -2766,7 +2773,7 @@ export function warrantyClaimStoreContract(
           to: `REQUESTER:${claim.requesterId}`,
           amount: 5_000,
           jobId: claim.jobId,
-          memo: `Guarantee payout for warranty claim ${claim.id} by operator operator-2`,
+          memo: `Guarantee payout for warranty claim ${claim.id}`,
         },
         {
           at: DISPUTE_RESOLVED_AT,

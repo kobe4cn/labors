@@ -11,12 +11,14 @@ import {
 import type { GrabRejectedCode } from "./marketplace/assignments";
 
 // 票面优先级（#746，Ban 的顺位由 #1971 补上，身份核验由 #2519 补上，
-// 签证到期由 #2757 补上，工作权利过期由 #3029 补上）：
-// Ban > 身份核验 > 工作权利过期 > 签证到期 > Credential >
-// Reliability > 并发上限 > 开放阶段。suspended 与 reliabilityLow 同属
-// Reliability 档、suspended 在前（同 grab 的口径）。
+// 签证到期由 #2757 补上，工作权利过期由 #3029 补上，本 Job 已判
+// No-show 由 #3062 补上）：
+// Ban > 本 Job 已判 No-show > 身份核验 > 工作权利过期 > 签证到期 >
+// Credential > Reliability > 并发上限 > 开放阶段。suspended 与
+// reliabilityLow 同属 Reliability 档、suspended 在前（同 grab 的口径）。
 const EXPECTED_ORDER: readonly GrabRejectedCode[] = [
   "banned",
+  "noShowOnThisJob",
   "identityUnverified",
   "workRightsExpired",
   "visaExpiresBeforeJob",
@@ -62,7 +64,7 @@ describe("primaryGrabBlocker（#746）", () => {
     ).toBe("credentialMissing");
   });
 
-  it("十个原因同时成立（逆序入参）：返回最前面的 banned", () => {
+  it("十一个原因同时成立（逆序入参）：返回最前面的 banned", () => {
     expect(primaryGrabBlocker([...EXPECTED_ORDER].reverse())).toBe("banned");
   });
 });

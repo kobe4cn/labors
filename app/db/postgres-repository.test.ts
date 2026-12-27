@@ -10409,6 +10409,8 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
 
     const guaranteed = await store.get(raised.id);
     expect(guaranteed?.status).toBe("guaranteed");
+    // 执行 Operator 落在 Claim 上（R5-19），不进分录 memo
+    expect(guaranteed?.guaranteedBy).toBe("op-finance");
     // 只有一次赔付的账：两条（Guarantee 赔付 + Recovery），没有第三次写入。
     const entries = await repo.listLedgerEntries();
     expect(entries).toHaveLength(ledgerBefore + 2);
@@ -10419,7 +10421,9 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       amount: 8_000,
       jobId: raised.jobId,
     });
-    expect(payout.memo).toContain("op-finance");
+    expect(payout.memo).toBe(
+      `Guarantee payout for warranty claim ${raised.id}`,
+    );
     expect(recovery).toMatchObject({
       from: "RECOVERY:w1",
       to: "GUARANTEE",

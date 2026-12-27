@@ -609,6 +609,13 @@ export const warrantyClaims = pgTable(
       withTimezone: true,
       mode: "date",
     }),
+    /**
+     * 直接走 guarantee 赔付时执行操作的 Operator id（R5-19）：分录 memo
+     * 不再带运营 id，操作人改落这里。经财务确认的 Dispute 路径操作人在
+     * warranty_disputes.confirmed_by，不写本列；列加入前赔付的存量为
+     * NULL（不回填）。
+     */
+    guaranteedBy: text("guaranteed_by"),
   },
   (table) => [
     index("warranty_claims_assignment_id_idx").on(table.assignmentId),

@@ -6,6 +6,9 @@
 // assignmentId 之外的参数）不下发，电话、地址、聊天正文本来就不在
 // 事件里（#27 的红线）。#1052：带 jobId 的文案插 Job 标题，一页只查
 // 一次 getJobTitles（不在进程里缓存——多实例部署），取不到时回落编号。
+// #3034（1/2）：被驳回的 Credential 通知在文案里插运营填写的驳回理由
+//（渲染时批量读取，理由不进事件也不进下发的行——#27 的红线），查不到
+// 或查询失败时回落原文案。
 // #994：翻页游标 before 的解析（parseBefore）供 loader（查询串）与
 // action（表单字段）共用；点通知落回本页时保留游标，翻页位置不丢。
 import { data, redirect } from "react-router";
@@ -59,8 +62,9 @@ export interface NotificationsPageData {
  * 事件里取 Job 标题用的 jobId（#1052、#1785）：带 jobId 的事件返回
  * event.jobId——chatMessage 自 #1809 起也带 jobId（旧行可能没有）；
  * credentialReviewed 只带 credentialId（资质页自己展示状态，文案不插
- * 标题，#1778），返回 undefined。穷尽 switch，新 kind 漏写时 typecheck
- * 报错。
+ * 标题，#1778；驳回理由不是标题，由 loadNotificationsPage 另行批量
+ * 读取再插文案，#3034 1/2），返回 undefined。穷尽 switch，新 kind 漏写
+ * 时 typecheck 报错。
  */
 function jobIdForTitle(event: NotificationEvent): string | undefined {
   switch (event.kind) {
@@ -107,7 +111,8 @@ function jobIdForTitle(event: NotificationEvent): string | undefined {
     case "chatMessage":
       return event.jobId;
     // autoGrabPaused（#1951）不带业务数据，文案没有占位符；
-    // credentialReviewed 只带 credentialId（资质页自己展示状态），同样不插。
+    // credentialReviewed 只带 credentialId（资质页自己展示状态），不插
+    // 标题（驳回理由由 loadNotificationsPage 另行批量读取，#3034 1/2）。
     // identityVerificationReviewed 只带 verificationId（核验页自己展示
     // 状态，#2516），同样不插。workerBanned / workerUnbanned（#2011）
     // 同样不带业务数据（理由与到期日在「我的」页显示），不插。
@@ -128,16 +133,36 @@ function jobIdForTitle(event: NotificationEvent): string | undefined {
 }
 
 /**
+ * 驳回理由在通知文案里的截断上限（码点数，#3034 1/2）：理由本身命令层
+ * 已限 500 字符（MAX_REJECTION_REASON_LENGTH），这里再限到 140，长的
+ * 理由完整内容仍在资质审核记录里。超出时末尾加 …。
+ */
+const CREDENTIAL_REJECT_REASON_MAX_LENGTH = 140;
+
+/** 按码点截断（Array.from，不切坏代理对），超出上限时末尾加 …。 */
+function truncateCredentialRejectReason(reason: string): string {
+  const points = Array.from(reason);
+  if (points.length <= CREDENTIAL_REJECT_REASON_MAX_LENGTH) {
+    return reason;
+  }
+  return `${points
+    .slice(0, CREDENTIAL_REJECT_REASON_MAX_LENGTH)
+    .join("")}…`;
+}
+
+/**
  * 一条通知的文案：带 jobId 的事件插 Job 标题（titles 里取不到时回落
  * 编号——Job 已删除等脏数据、取标题的查询失败都不能让整页 500）；
  * chatMessage 带 jobId 且查到标题时也插标题（#1785），旧行（没有
- * jobId）与取不到标题的行回落到插 Assignment 编号的旧文案。穷尽
- * switch。
+ * jobId）与取不到标题的行回落到插 Assignment 编号的旧文案。被驳回的
+ * credentialReviewed 插驳回理由（rejectReasons 里取不到时回落到不带
+ * 理由的原文案，#3034 1/2）。穷尽 switch。
  */
 function textFor(
   event: NotificationEvent,
   lang: Lang,
   titles: ReadonlyMap<string, string>,
+  rejectReasons: ReadonlyMap<string, string>,
 ): string {
   // 字典文案不支持下划线插值：占位符在服务端替换（split/join，值里的
   // $ 等字符不会被当作替换模式，写法同 worker.credentials）。
@@ -213,14 +238,32 @@ function textFor(
       }
       return template.split("{id}").join(event.assignmentId);
     }
-    // credentialReviewed 没有占位符（不带类型名、执照号和照片，
-    // #1778）：直接出文案。autoGrabPaused 同样没有占位符（不带
-    // Reliability 分数等业务数据，#1951）。identityVerificationReviewed
-    // 同样没有占位符（不带驳回理由，#2516）。workerBanned /
-    // workerUnbanned 同样不带业务数据（理由与到期日在「我的」页显示，
-    // #2011）。
+    case "credentialReviewed": {
+      // 被驳回的通知插运营填写的驳回理由（#3034 1/2）：理由渲染时批量
+      // 读取（loadNotificationsPage 按 user.id 一次查回），不进事件也不
+      // 进下发的行（#27 的红线，ADR 0015）。查不到理由（credentialId
+      // 不存在 / 不属于本人 / 行已不是 rejected）、查询失败时回落到不
+      // 带理由的原文案，页面不报错。理由按纯文本插值，交给 React 转义，
+      // 不手动转义 HTML。
+      if (event.verified === false) {
+        const reason = rejectReasons.get(event.credentialId);
+        if (reason !== undefined) {
+          return t(
+            lang,
+            "notifications.event.credentialReviewedRejectedWithReason",
+          )
+            .split("{reason}")
+            .join(truncateCredentialRejectReason(reason));
+        }
+      }
+      return template;
+    }
+    // autoGrabPaused 没有占位符（不带 Reliability 分数等业务数据，
+    // #1951）。identityVerificationReviewed 同样没有占位符（不带驳回
+    // 理由，#2516）。workerBanned / workerUnbanned 同样不带业务数据
+    //（理由与到期日在「我的」页显示，#2011）。credentialReviewed 上面
+    // 单独处理（#3034 1/2）。
     case "autoGrabPaused":
-    case "credentialReviewed":
     case "identityVerificationReviewed":
     case "workerBanned":
     case "workerUnbanned":
@@ -312,13 +355,47 @@ export async function loadNotificationsPage(
       console.warn("[notifications] 取 Job 标题失败，本页文案回落编号");
     }
   }
+  // #3034 1/2：本页有被驳回的 Credential 通知时，按登录用户自己的 id
+  // 一次批量查（listWorkerCredentials 一条 SQL 天然限定本人），把
+  // status === "rejected" 且有理由的行做成 Map。理由不进通知事件
+  //（#27 的红线、ADR 0015），渲染时才读；Credential 被驳回后又重新
+  // 提交并通过时，旧行已不是 rejected，旧通知回落原文案。查询失败时
+  // catch：Map 留空、文案回落原文案，页面不 500；日志只写一条固定
+  // 文案（整页一次，不是每条通知一条），不带 credentialId 与错误文本
+  //（理由是用户内容，也不进日志）。
+  let rejectReasons: ReadonlyMap<string, string> = new Map();
+  const hasRejectedCredentialNotice = rows.some(
+    (notification) =>
+      notification.event.kind === "credentialReviewed" &&
+      notification.event.verified === false,
+  );
+  if (hasRejectedCredentialNotice) {
+    try {
+      const reasons = new Map<string, string>();
+      for (const credential of await getServerRepository().listWorkerCredentials(
+        user.id,
+      )) {
+        if (
+          credential.status === "rejected" &&
+          credential.rejectReason !== undefined
+        ) {
+          reasons.set(credential.id, credential.rejectReason);
+        }
+      }
+      rejectReasons = reasons;
+    } catch {
+      console.warn(
+        "[notifications] 取 Credential 驳回理由失败，本页文案回落原文案",
+      );
+    }
+  }
   return {
     lang,
     unread,
     before: before ?? null,
     rows: rows.map((notification) => ({
       id: notification.id,
-      text: textFor(notification.event, lang, titles),
+      text: textFor(notification.event, lang, titles, rejectReasons),
       read: notification.readAt !== null,
       createdAt: formatDateTime(notification.createdAt, lang),
     })),

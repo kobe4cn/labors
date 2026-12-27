@@ -194,4 +194,10 @@ export default {
   "common.home.description":
     "Worko connects Requesters with skilled Workers in New Zealand.",
   "common.home.login": "Log in",
+  // Pager (#3085): shared pagination bar for STR-015/017; the three
+  // placeholders in summary are filled in by Pager via fillTemplate.
+  "common.pager.prev": "Previous",
+  "common.pager.next": "Next",
+  "common.pager.label": "Pagination",
+  "common.pager.summary": "Page {page} of {pages} · {total} total",
 } as const;

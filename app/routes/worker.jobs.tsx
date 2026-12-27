@@ -26,7 +26,7 @@ import type { Route } from "./+types/worker.jobs";
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
 import { getServerRepository } from "../db/repository.server";
-import { loadIdentityStatus } from "../core/identity-verification";
+import { identityStatusFromLatest } from "../core/identity-verification";
 import {
   getServerIdentityVerificationStore,
   getServerMarketplace,
@@ -40,8 +40,12 @@ import {
 } from "../core/distance-rounding";
 import { getServerBatchContentTranslator } from "../translate/translator.server";
 import { isWorkerProfileComplete } from "../worker/profile-completeness";
+import { workRightsStatusFrom } from "../worker/work-rights-status";
 import { WorkerBanNotice } from "../worker/ban-notice";
-import { WorkerSuspensionNotice } from "../worker/suspension-notice";
+import {
+  WorkerRestrictionNotice,
+  WorkerSuspensionNotice,
+} from "../worker/suspension-notice";
 import { WorkerIdentityNotice } from "../worker/identity-notice";
 import { parseJobSort, sortOpenJobs } from "../worker/open-job-sort";
 import { parseJobView } from "../worker/job-view";
@@ -93,21 +97,29 @@ export async function loader({ request }: Route.LoaderArgs) {
   // 一行，不随数据量增长），每次 loader 现算，不在客户端缓存。与 Ban
   // 提示（#2010）并行查：是否被 Ban 由命令层 myActiveBan 按 marketplace
   // 的 clock 判定（不拿本页的时刻，测试才拨得动钟；到期那一刻起不再算
-  // Ban），固定多查 1 次，不随 Job 数增长。核验状态（#2520）同样并行：
-  // latestFor + verifiedWorkerIds 各 1 次，与核验页同口径。Reliability
+  // Ban），固定多查 1 次，不随 Job 数增长。核验状态（#2520）与工作权利
+  // 状态（#3030）同样并行：latestFor + latestVerifiedFor +
+  // verifiedWorkerIds 各 1 次（#3030 比原来多 1 次 latestVerifiedFor，
+  // 不随 Job 数增长），与「我的」页同口径（worker.me.tsx）。Reliability
   // （#2815 X9）也并行：getReliability 读一次全量 listAssignments（查库
   // 次数固定），再按本 Worker 的每次放弃各查一次 getJob——只随本人放
   // 弃数变化，不随 Job 数增长；每次请求现算，不缓存（多实例约束）。
-  const [profile, ban, identity, reliability] = await Promise.all([
-    repository.getWorkerProfile(user.id),
-    commandsFor(user, marketplace).myActiveBan(),
-    loadIdentityStatus(
-      getServerIdentityVerificationStore(),
-      user.id,
-      localDayKey(new Date()),
-    ),
-    marketplace.getReliability(user.id),
-  ]);
+  // today 用本地日（expiresOn / visaExpiresOn < today 才算过期）。
+  const today = localDayKey(new Date());
+  const identityStore = getServerIdentityVerificationStore();
+  const [profile, ban, latest, latestVerified, verified, reliability] =
+    await Promise.all([
+      repository.getWorkerProfile(user.id),
+      commandsFor(user, marketplace).myActiveBan(),
+      identityStore.latestFor(user.id),
+      identityStore.latestVerifiedFor(user.id),
+      identityStore.verifiedWorkerIds([user.id], today),
+      marketplace.getReliability(user.id),
+    ]);
+  const identity = identityStatusFromLatest(latest, verified.has(user.id));
+  // 工作权利状态（#3030）：与核验页同口径（workRightsStatusFrom）；只有
+  // 已通过的签证记录到期才算 expired，没提交过（none）不算。
+  const workRights = workRightsStatusFrom(latest, latestVerified, today);
   const profileIncomplete = !isWorkerProfileComplete(profile);
   const organizationNames = new Map(
     await Promise.all(
@@ -263,6 +275,22 @@ export async function loader({ request }: Route.LoaderArgs) {
             untilText: formatDateTime(reliability.suspendedUntil, lang),
           }
         : null,
+    // 工作权利过期的受限横幅（#3030）：只下发布尔，不带记录、签证到期
+    // 日（细节在核验页）。同时被 Ban 时只出 Ban 横幅，与 suspension 同
+    // 一口径。证件也过期时与服务端 Grab 判定同口径（commands.ts 的
+    // workRightsForGrab）：按优先级算 identityUnverified，只出未核验横幅。
+    workRightsExpired:
+      ban === null &&
+      identity.status === "verified" &&
+      workRights.status === "expired",
+    // Reliability 过低的受限横幅（#3030）：与抢单资格同一个判定——
+    // getReliability 的 grabBlock 就是 reliabilityFor 按
+    // minScoreToGrab（60）算出的受限原因，不再单独算分数；只下发布尔，
+    // 不带分数（#898 的隐私口径，分数只在「我的」页看）。grabBlock 是
+    // suspended 时不会同时是 reliabilityLow（reliabilityFor 的口径），
+    // 停接单横幅优先。同时被 Ban 时只出 Ban 横幅。
+    reliabilityLow:
+      ban === null && reliability.grabBlock === "reliabilityLow",
     // 未核验横幅（#2520）：只下发状态字符串，不带记录、照片 ref、驳回
     // 理由。「已通过、重新提交待审核」已归为 verified，不显示横幅。
     identity: identity.status,
@@ -289,6 +317,8 @@ export default function WorkerJobsPage() {
     basemapKey,
     ban,
     suspension,
+    workRightsExpired,
+    reliabilityLow,
     identity,
     homeArea,
     homeCenter,
@@ -401,6 +431,29 @@ export default function WorkerJobsPage() {
   const suspensionNotice = (
     <WorkerSuspensionNotice lang={lang} suspension={suspension} />
   );
+  // 工作权利过期的受限横幅（#3030）：紧挨停接单横幅，两个分支都在；
+  // 链接去核验页更新（正文不带签证到期日，细节在核验页）。
+  const workRightsNotice = workRightsExpired ? (
+    <WorkerRestrictionNotice
+      id="work-rights-expired"
+      title={t(lang, "worker.jobs.suspension.title")}
+      body={t(lang, "worker.jobs.notice.workRightsExpired")}
+      link={{
+        to: "/worker/identity",
+        label: t(lang, "worker.jobs.notice.workRightsExpiredLink"),
+      }}
+    />
+  ) : null;
+  // Reliability 过低的受限横幅（#3030）：紧挨工作权利横幅；正文与 Job
+  // 详情的拦截文案共用（grabRejected.reliabilityLow），横幅不带分数
+  //（#898 的隐私口径，分数只在「我的」页看）。
+  const reliabilityLowNotice = reliabilityLow ? (
+    <WorkerRestrictionNotice
+      id="reliability-low"
+      title={t(lang, "worker.jobs.suspension.title")}
+      body={t(lang, "worker.jobDetail.grabRejected.reliabilityLow")}
+    />
+  ) : null;
   // 未核验横幅（#2520）：紧跟 Ban 提示，两个分支都在；verified 时为 null。
   const identityNotice = <WorkerIdentityNotice lang={lang} status={identity} />;
 
@@ -475,14 +528,16 @@ export default function WorkerJobsPage() {
   // 根容器用 gap-1——位置行、工具行、列表互相只留 4px，中英文在 393 /
   // 412 宽都只占两行。工具行必须是根容器的直接子元素：sticky 的活动范围
   // 限于父容器内容框，包进中间容器（只到工具行为止）就滚不动了。提示
-  // （Ban / 未核验 / 资料引导）之间的间距与到两行的空隙仍按原来的
+  // （Ban / 受限 / 未核验 / 资料引导）之间的间距与到两行的空隙仍按原来的
   // gap-3，由提示块自己的 mb-2 给出。提示组件在无事可提时自己返回
   // null，元素本身总是非空——按数据判断有没有提示，否则会多出一个空块
-  // （浏览器验收量到位置行上方多 12px）；四个提示逐个作子元素写，不拼
+  // （浏览器验收量到位置行上方多 12px）；六个提示逐个作子元素写，不拼
   // 成数组（数组子元素要 key，dev 下 React 报警告）。
   const hasNotices =
     ban !== null ||
     suspension !== null ||
+    workRightsExpired ||
+    reliabilityLow ||
     identity !== "verified" ||
     profileIncomplete;
   return (
@@ -491,6 +546,8 @@ export default function WorkerJobsPage() {
         <div className="mb-2 flex flex-col gap-3">
           {banNotice}
           {suspensionNotice}
+          {workRightsNotice}
+          {reliabilityLowNotice}
           {identityNotice}
           {hint}
         </div>

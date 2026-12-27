@@ -22,10 +22,16 @@ export default {
   "worker.ban.reason": "Reason: {reason}",
   "worker.ban.body":
     "You can still sign in, finish the Assignments you already have, and view your earnings.",
-  // Reliability 暂停的受限横幅（#2815 X9）：Jobs 列表顶部；正文按
-  // 原因拆好的三条键与 Job 详情共用（下面 grabRejected.suspended.*），
-  // 标题避开 Ban 横幅的「Paused」说法。
+  // 受限横幅的共用标题（#2815 X9）：Jobs 列表顶部的各条抢单受限——
+  // Reliability 暂停、工作权利过期、Reliability 过低（#3030）——都用
+  // 它；正文按原因拆好的三条键与 Job 详情共用（下面
+  // grabRejected.suspended.*），标题避开 Ban 横幅的「Paused」说法。
   "worker.jobs.suspension.title": "Grabbing new jobs is temporarily limited",
+  // 工作权利过期的受限横幅（#3030）：正文写明过期，链接去核验页更新；
+  // 不带签证到期日（细节在核验页），标题共用上面的 suspension.title。
+  "worker.jobs.notice.workRightsExpired":
+    "Your work rights have expired, so you can't grab new jobs right now.",
+  "worker.jobs.notice.workRightsExpiredLink": "Update your work rights",
   "worker.jobs.empty.incompleteTitle": "Finish your profile to see matched jobs",
   "worker.jobs.empty.incompleteDescription":
     "Add your home suburb and at least one Category in Me, then matched jobs will appear here.",

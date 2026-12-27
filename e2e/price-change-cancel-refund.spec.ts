@@ -246,7 +246,7 @@ test("场景：加价补付到账后 Grab 前取消，退款卡三行之和 = �
       exact: true,
     });
     await expect(processingHeading).toHaveCount(1);
-    // 退款卡三行（#2996，ADR 0033）：行数恰好 3，金额 = 三项净额（Job
+    // 退款卡三行加合计行（#2996，ADR 0033，#3020）：分项恰好 3 行，金额 = 三项净额（Job
     // 价格取 job.price，另两行取最后一条退款分录）。
     const processingRows = processingHeading
       .locator("..")
@@ -255,6 +255,7 @@ test("场景：加价补付到账后 Grab 前取消，退款卡三行之和 = �
       "Job price",
       "Service Fee",
       "Payment Fee",
+      "Refund total",
     ]);
     const cardAmounts = {
       jobPrice: TOP_UP_PRICE,
@@ -265,6 +266,12 @@ test("场景：加价补付到账后 Grab 前取消，退款卡三行之和 = �
       new RegExp(`Job price\\s*${nzd(cardAmounts.jobPrice).replace(/[$.]/g, "\\$&")}`),
       new RegExp(`Service Fee\\s*${nzd(cardAmounts.serviceFee).replace(/[$.]/g, "\\$&")}`),
       new RegExp(`Payment Fee\\s*${nzd(cardAmounts.paymentFee).replace(/[$.]/g, "\\$&")}`),
+      // 三项都在途时 Refund processing 卡三行下加退款合计行（#3020）。
+      new RegExp(
+        `Refund total\\s*${nzd(
+          cardAmounts.jobPrice + cardAmounts.serviceFee + cardAmounts.paymentFee,
+        ).replace(/[$.]/g, "\\$&")}`,
+      ),
     ]);
 
     // ---- 账本：取消新增三条退款分录，金额与退款卡三行一致，三行之和 =
@@ -461,6 +468,7 @@ test("场景：降价后 Grab 前取消，退款卡三行之和 = 取消退款�
       "Job price",
       "Service Fee",
       "Payment Fee",
+      "Refund total",
     ]);
     const cardAmounts = {
       jobPrice: LOWERED_PRICE,
@@ -471,6 +479,12 @@ test("场景：降价后 Grab 前取消，退款卡三行之和 = 取消退款�
       new RegExp(`Job price\\s*${nzd(cardAmounts.jobPrice).replace(/[$.]/g, "\\$&")}`),
       new RegExp(`Service Fee\\s*${nzd(cardAmounts.serviceFee).replace(/[$.]/g, "\\$&")}`),
       new RegExp(`Payment Fee\\s*${nzd(cardAmounts.paymentFee).replace(/[$.]/g, "\\$&")}`),
+      // 三项都在途时 Refund processing 卡三行下加退款合计行（#3020）。
+      new RegExp(
+        `Refund total\\s*${nzd(
+          cardAmounts.jobPrice + cardAmounts.serviceFee + cardAmounts.paymentFee,
+        ).replace(/[$.]/g, "\\$&")}`,
+      ),
     ]);
 
     // ---- 账本：取消新增三条退款分录，金额与退款卡三行一致 ----
