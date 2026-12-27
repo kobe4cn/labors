@@ -280,7 +280,7 @@ test.describe.serial("质保期 Dispute 走通检查（#2027）", () => {
         await expect(amount).toHaveAttribute("aria-invalid", "true");
         await expect(
           form.getByText(
-            "Enter a refund amount above NZ$0 and no more than the amount payable to the Worker for this job.",
+            "Enter a refund amount above NZ$0 and no more than the remaining Guarantee allowance for this job (refunds already paid and repair fees are deducted).",
           ),
         ).toBeVisible();
         const verdictRows = rowsOf(cardOf(noJs, "Ruling status"));

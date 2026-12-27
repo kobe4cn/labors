@@ -598,7 +598,12 @@ export interface WarrantyClaimStore {
    *（submitted_at / resolved_at 都为空）时写入 verdictKind /
    * amountCents / submittedBy / submittedAt 并返回更新后的 Dispute；
    * Dispute 不存在、已提交或已结案都不写、返回 undefined（调用方转成
-   * 业务错误）。金额合法性与上限由调用方在写库前校验，这里不再判。
+   * 业务错误）。金额合法性（格式、>0、单次上限）由调用方在写库前校验；
+   * 带 cap 且裁决是 refund 时，同一原子写入里再判 Guarantee 累计上限
+   *（WAR-015）：已赔 / 已出资（guaranteePaidForJob）+ 进行中返修占用
+   *（activeRepairFeesForJob）+ 本次 amountCents ≤ cap.limit 才写，超了
+   * 抛 GuaranteeAmountError、原记录不动——与 confirmDispute /
+   * transitionWithEntries 同一口径（#421 / #458，ADR 0005）。
    */
   submitDisputeVerdict(
     disputeId: string,
@@ -608,6 +613,7 @@ export interface WarrantyClaimStore {
       submittedBy: string;
       submittedAt: Date;
     },
+    cap?: GuaranteeCap,
   ): Promise<WarrantyDispute | undefined>;
   /**
    * 条件写入质保期 Dispute 的财务确认（#1337 拆 4c-1 / 4c-2a / 4c-2b，
@@ -1281,7 +1287,25 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
       submittedBy: string;
       submittedAt: Date;
     },
+    cap?: GuaranteeCap,
   ): Promise<WarrantyDispute | undefined> {
+    const ledger = this.ledger;
+    if (cap !== undefined && ledger === undefined) {
+      throw new Error(
+        "submitDisputeVerdict with cap requires a ledger repository in the constructor",
+      );
+    }
+    // 读和判断必须在同一次原子写入里（ADR 0005，写法同 confirmDispute）：
+    // 带 cap 的提交先取整份账本算该 Job 已赔 / 已出资合计，之后查
+    // Dispute、判上限直到改可写列之间不再有 await，检查与写入之间没有
+    // 交错点。驳回裁决不碰账本，不读。
+    const paidSoFar =
+      cap === undefined || ledger === undefined
+        ? 0
+        : guaranteePaidForJob(
+            await ledger.listLedgerEntries(),
+            cap.jobId,
+          );
     // 检查与写入之间没有 await（写法同 disputeOfClaim 前置检查，验收
     // 标准 2）：找到「未提交且未结案」的 Dispute 后直接改可写列——事件
     // 循环不插队，内存实现里判断与写入原子；条件写入对齐 PG 的
@@ -1295,6 +1319,22 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
       dispute.resolvedAt !== undefined
     ) {
       return undefined;
+    }
+    // 累计上限（WAR-015）：refund 裁决带 cap 时与财务确认（confirmDispute）
+    // 同一口径——已赔 / 已出资 + 进行中返修占用 + 本次 ≤ 上限，超了抛
+    // GuaranteeAmountError、Dispute 原记录不变；reject 裁决不带金额、
+    // 不占额度，不判。
+    if (
+      cap !== undefined &&
+      verdict.kind === "refund" &&
+      paidSoFar +
+        activeRepairFeesForJob(this.repairs, cap.jobId) +
+        (verdict.amountCents ?? 0) >
+        cap.limit
+    ) {
+      throw new GuaranteeAmountError(
+        `job ${cap.jobId} already paid ${paidSoFar} cents; this payout would exceed the per-job cap ${cap.limit}`,
+      );
     }
     dispute.verdictKind = verdict.kind;
     dispute.amountCents = verdict.amountCents;
@@ -1802,8 +1842,12 @@ export interface WarrantyClaims {
    * assignment.variations)，金额解析复用 parseGuaranteeAmount）或
    * reject（不许带金额）。只记裁决（verdictKind / amountCents /
    * submittedBy / submittedAt），不改 Claim 状态、不写账本——结案要等
-   * 财务确认（#1337 后续票），累计上限也在确认那一步判。kind 白名单在
-   * 命令层挡（这里只收两种合法值）；Claim 不存在或 claimId 形状不对抛
+   * 财务确认（#1337 后续票）。上限两步都判（WAR-015）：单次上限在提交
+   * 时判（parseGuaranteeAmount），累计上限（该 Job 已赔 / 已出资 +
+   * 进行中返修占用 + 本次 ≤ jobCapFor）随 cap 交给 store 的原子写入
+   * 预判，超出抛 GuaranteeAmountError；确认时的累计检查保留（提交与
+   * 确认之间仍可能有返修费被指派，ADR 0005）。kind 白名单在命令层挡
+   *（这里只收两种合法值）；Claim 不存在或 claimId 形状不对抛
    * WarrantyClaimAccessError（不暴露是否存在）；没有 Dispute、已提交
    * 过或已结案抛 WarrantyDisputeVerdictStateError。金额校验在写库前
    * 完成：被挡下时不落任何裁决。
@@ -2253,12 +2297,17 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
       // 校验全部完成后才写库（金额非法 / 超上限不留任何裁决）：refund
       // 的金额上限与 Guarantee 退款同一算法（jobCapFor）；reject 不许带
       // 金额——amount_cents 只在 refund 时有值，带了的输入直接拒。
+      // 单次上限在这里判（parseGuaranteeAmount），累计上限随 cap 交给
+      // store 的原子写入判（WAR-015：提交时按当前占用预判，超出抛
+      // GuaranteeAmountError，路由回 400 金额错误，不再等财务确认才
+      // 409；确认时的累计检查保留——提交与确认之间仍可能有返修费被
+      // 指派，ADR 0005）。
       let amountCents: Cents | undefined;
+      let cap: GuaranteeCap | undefined;
       if (input.kind === "refund") {
-        amountCents = parseGuaranteeAmount(
-          input.amount,
-          await jobCapFor(claim),
-        );
+        const limit = await jobCapFor(claim);
+        amountCents = parseGuaranteeAmount(input.amount, limit);
+        cap = { jobId: claim.jobId, limit };
       } else if (input.amount !== undefined) {
         throw new GuaranteeAmountError(
           "reject verdict must not carry an amount",
@@ -2266,12 +2315,16 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
       }
       // 条件写入：并发下另一名 Operator 已提交或财务已确认时拿回
       // undefined，转成同一个状态错误，原记录不变。
-      const updated = await store.submitDisputeVerdict(dispute.id, {
-        kind: input.kind,
-        amountCents,
-        submittedBy: operatorId,
-        submittedAt: clock.now(),
-      });
+      const updated = await store.submitDisputeVerdict(
+        dispute.id,
+        {
+          kind: input.kind,
+          amountCents,
+          submittedBy: operatorId,
+          submittedAt: clock.now(),
+        },
+        cap,
+      );
       if (updated === undefined) {
         throw new WarrantyDisputeVerdictStateError(
           claimId,

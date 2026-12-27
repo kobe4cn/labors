@@ -1485,11 +1485,16 @@ describe("质保期 Dispute 财务确认（驳回 / 退款裁决结案，四眼�
     expect(await ctx.store.recoveryEventsForWorker("w2")).toEqual([]);
   });
 
-  it("财务确认 refund 超过该 Job 剩余额度：GuaranteeAmountError，Dispute 不结案、账本不变（验收标准 1）", async () => {
+  it("提交 refund 超过该 Job 剩余额度（已扣除已出资返修费）：提交时抛 GuaranteeAmountError，Dispute 不落裁决、账本不变；恰等于剩余额度可提交（WAR-015 验收标准 1）", async () => {
     const ctx = await refusedClaim();
-    // 同一 Job 的第一张 Claim 先直接赔 60.00（上限 10_000 = Job 价格），
-    // 剩 40.00；guaranteed 不算未结，同一 Assignment 可以再开第二张
-    await ctx.claims.guarantee("operator-3", ctx.raised.id, "60.00");
+    await seedAssignee(ctx);
+    // 复现 WAR-015：同一 Job 的第一张 Claim 另派返修费 30.00，Requester
+    // 确认后平台出资（GUARANTEE → PAYABLE 30.00）；上限 10_000 = Job 价格
+    //（100.00），剩 70.00
+    await ctx.claims.assignRepair("operator-1", ctx.raised.id, "w2", "30.00");
+    await ctx.claims.submitAssignedRepair("w2", ctx.raised.id);
+    await ctx.claims.confirm("r1", ctx.raised.id);
+    // closed 不算未结：同一 Assignment 可以再开第二张
     const second = await ctx.claims.raise("r1", ctx.assignmentId, {
       text: "Still leaking.",
       lang: "en",
@@ -1499,20 +1504,71 @@ describe("质保期 Dispute 财务确认（驳回 / 退款裁决结案，四眼�
       statement: { text: "Refused again.", lang: "en" },
       photos: [],
     });
+    const ledgerAfterRepair = await ctx.repo.listLedgerEntries();
+    const disputeBefore = await ctx.store.getDisputeByClaim(second.id);
+
+    // 30.00 已出资 + 70.01 > 100.00：提交时就抛错（不再等财务确认才 409）
+    await expect(
+      ctx.claims.submitDisputeVerdict("operator-1", second.id, {
+        kind: "refund",
+        amount: "70.01",
+      }),
+    ).rejects.toThrow(GuaranteeAmountError);
+    // 提交被挡下：Dispute 没有裁决留下，账本只有出资那两条
+    expect(await ctx.store.getDisputeByClaim(second.id)).toEqual(disputeBefore);
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerAfterRepair);
+
+    // 恰等于剩余额度（100.00 − 30.00 = 70.00）可提交
+    const submitted = await ctx.claims.submitDisputeVerdict(
+      "operator-1",
+      second.id,
+      { kind: "refund", amount: "70.00" },
+    );
+    expect(submitted.amountCents).toBe(7_000);
+    expect(submitted.verdictKind).toBe("refund");
+  });
+
+  it("提交与确认之间同一 Job 又出现出资：确认时超剩余额度抛 GuaranteeAmountError，Dispute 不结案（WAR-015：提交时预判不取代确认时的累计检查）", async () => {
+    const ctx = await refusedClaim();
+    await seedAssignee(ctx);
+    await ctx.claims.assignRepair("operator-1", ctx.raised.id, "w2", "30.00");
+    await ctx.claims.submitAssignedRepair("w2", ctx.raised.id);
+    await ctx.claims.confirm("r1", ctx.raised.id);
+    const second = await ctx.claims.raise("r1", ctx.assignmentId, {
+      text: "Still leaking.",
+      lang: "en",
+    });
+    await ctx.claims.refuse("w1", second.id);
+    await ctx.claims.raiseDispute("r1", second.id, {
+      statement: { text: "Refused again.", lang: "en" },
+      photos: [],
+    });
+    // 提交时 30.00 已出资 + 40.00 ≤ 100.00，放行
     await ctx.claims.submitDisputeVerdict("operator-1", second.id, {
       kind: "refund",
-      amount: "50.00",
+      amount: "40.00",
     });
-    const ledgerAfterFirst = await ctx.repo.listLedgerEntries();
+    // 提交与确认之间同 Job 又出资 40.00（并发下另一张 Claim 确认返修
+    // 落的账；这里直接落同形状的出资分录）
+    await ctx.repo.appendLedgerEntries([
+      {
+        at: ctx.clock.now(),
+        from: "GUARANTEE",
+        to: "PAYABLE:w2",
+        amount: 4_000,
+        jobId: second.jobId,
+        memo: "Concurrent platform-funded repair",
+      },
+    ]);
+    const ledgerWithConcurrent = await ctx.repo.listLedgerEntries();
     const disputeBefore = await ctx.store.getDisputeByClaim(second.id);
 
     await expect(
       ctx.claims.confirmDisputeVerdict("operator-2", second.id),
     ).rejects.toThrow(GuaranteeAmountError);
-    // Dispute 仍未结案，账本只有第一次赔付的两条
+    // Dispute 不结案，账本不再新增
     expect(await ctx.store.getDisputeByClaim(second.id)).toEqual(disputeBefore);
-    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerAfterFirst);
-    expect(await ctx.store.recoveryEventsForWorker("w1")).toHaveLength(1);
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerWithConcurrent);
   });
 
   it("Claim 已被直接赔付（guaranteed）后再确认同一 Claim 的 refund 裁决：WarrantyClaimStateError，Dispute 不结案、账本不变（验收标准 2）", async () => {
