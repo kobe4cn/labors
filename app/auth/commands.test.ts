@@ -54,6 +54,8 @@ import { checkInOpensAt } from "../core/check-in-rejected";
 import { noShowRule } from "../core/no-show-rule";
 import { haversineKm } from "../core/geo";
 import { lookupSuburb } from "../core/nz-suburbs";
+// #3088：分页方法与全量版的排序基准用同一份纯函数。
+import { sortOpenJobs } from "../worker/open-job-sort";
 import type { TimeWindow } from "../core/ports";
 import { RatingRejectedError, type RatingRejectedCode } from "../core/rating";
 import { DEFAULT_TIER_RULES } from "../core/tier";
@@ -965,6 +967,13 @@ const FORBIDDEN_CELLS: Array<{
     command: "listOpenJobsWithRequesterRating",
     roles: ["requester", "operator"],
     call: (c) => c.listOpenJobsWithRequesterRating(),
+  },
+  {
+    // 空列表照常 resolve（不抛错）：403 只能来自角色检查（#3088）。
+    command: "listOpenJobsPageWithRequesterRating",
+    roles: ["requester", "operator"],
+    call: (c) =>
+      c.listOpenJobsPageWithRequesterRating({ sort: "start", page: 1, pageSize: 3 }),
   },
   {
     // worker-1 不存在：去掉角色检查后命令返回 404（不是 403），
@@ -2384,6 +2393,158 @@ describe("命令门面的角色收口", () => {
       worker.listOpenJobsWithRequesterRating(),
     ).resolves.toEqual([]);
     expect(summary).not.toHaveBeenCalled();
+  });
+
+  // #3088（STR-017 1/2）：命令层分页——可见单先过滤、再排序、再切页，
+  // 评分只查本页涉及的 Requester。7 张可见单 + 2 张不可见（一张 Category
+  // 不匹配、一张被 Block），pageSize 3 切三页；两种排序下各页拼起来都
+  // 与全量结果调 sortOpenJobs 的顺序一致；page 越界压回最后一页。
+  it("listOpenJobsPageWithRequesterRating：可见单先排序再切页，评分只查本页的 Requester，不可见单任何一页都不出现（#3088）", async () => {
+    const { repo, marketplace } = setup();
+    // markWorker 要求目标存在（找不到 Worker 账号 404），先建账号；
+    // 资料只订阅 general-repair：Category 不匹配用 gardening 的单。
+    await createWorker(repo, "worker-1", "+64210000002");
+    await repo.saveWorkerProfile({
+      userId: "worker-1",
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      categoryIds: ["general-repair"],
+      equipment: ["car", "ute"],
+    });
+    const worker = commandsFor(USERS.worker, marketplace);
+    const requester3 = commandsAs(marketplace, "requester", "requester-3");
+    // 7 张可见单（requester-1 四张、requester-2 三张）：suburb 互不相同、
+    // 都在 50km 半径内（toJobKm 各不相同，sort=distance 区分得开）。
+    // 发布顺序（= 门面去重后的原顺序）、开始时间序、距离序三者互不一致：
+    // 去掉排序、或切成页再排序的写法，下面的顺序断言都会变红。
+    const seeds = [
+      // [suburb, 开始时间偏移（小时）, requester]（km 为到 Ōtāhuhu 的距离）
+      ["Ōtāhuhu", 18, "requester-1"], // 0
+      ["Ponsonby", 6, "requester-1"], // 14.01
+      ["Manurewa", 30, "requester-2"], // 9.63
+      ["Remuera", 12, "requester-1"], // 8.19
+      ["Onehunga", 36, "requester-2"], // 5.51
+      ["Papatoetoe", 24, "requester-1"], // 3.79
+      ["Mount Wellington", 0, "requester-2"], // 3.48
+    ] as const;
+    const publishedIds: string[] = [];
+    for (const [i, [suburb, offsetHours, requesterId]] of seeds.entries()) {
+      const start = new Date(
+        new Date("2026-12-09T08:00:00.000Z").getTime() + offsetHours * 3600_000,
+      );
+      const job = await marketplace.publishJob({
+        requesterId,
+        ...publishInput(),
+        categoryId: "general-repair",
+        address: {
+          street: `${i + 1} Test St`,
+          suburb,
+          city: "Auckland",
+          postcode: "1060",
+        },
+        timeWindow: {
+          start,
+          end: new Date(start.getTime() + 4 * 3600_000),
+        },
+      });
+      publishedIds.push(job.id);
+    }
+    // 不可见 1：Category 不匹配（worker-1 只订阅 general-repair）。
+    const wrongCategory = await marketplace.publishJob({
+      requesterId: "requester-1",
+      ...publishInput(),
+      categoryId: "gardening",
+      address: ADDRESS,
+    });
+    // 不可见 2：requester-3 的单（其余可见条件都满足），发单方标 Block。
+    const blocked = await requester3.publishJob({
+      ...publishInput(),
+      categoryId: "general-repair",
+      address: ADDRESS,
+    });
+    await requester3.markWorker("worker-1", "block");
+    // 前置：两张不可见单都在库里、且是 open（过滤不是因为单不存在）。
+    expect(await repo.getJob(wrongCategory.id)).toMatchObject({
+      status: "open",
+    });
+    expect(await repo.getJob(blocked.id)).toMatchObject({ status: "open" });
+
+    const summary = vi.spyOn(repo, "ratingSummaryFor");
+    const pageSize = 3;
+    // 基准序列：全量版（旧方法，行为不变）结果调同一份 sortOpenJobs
+    // （sortOpenJobs 不改入参，同一份全量结果排两次）。
+    const full = await worker.listOpenJobsWithRequesterRating();
+    const baseline = {
+      start: sortOpenJobs(full, "start").map((row) => row.job.id),
+      distance: sortOpenJobs(full, "distance").map((row) => row.job.id),
+    };
+    // 基准互不相同、也都不等于发布顺序：种子或 suburb 表一变这里先红，
+    // 下面的页序断言才区分得开排序（#1101：断言要能失败）。
+    expect(baseline.start).not.toEqual(baseline.distance);
+    expect(baseline.start).not.toEqual(publishedIds);
+    expect(baseline.distance).not.toEqual(publishedIds);
+    for (const sort of ["start", "distance"] as const) {
+      const expectedIds = baseline[sort];
+      expect(expectedIds).toHaveLength(7);
+      const collected: string[] = [];
+      let page = 0;
+      while (collected.length < 7) {
+        page += 1;
+        summary.mockClear();
+        const result = await worker.listOpenJobsPageWithRequesterRating({
+          sort,
+          page,
+          pageSize,
+        });
+        expect(result.total).toBe(7);
+        expect(result.page).toBe(page);
+        expect(result.pageSize).toBe(pageSize);
+        // 本页张数：7 张按 pageSize 3 切三页是 3、3、1。
+        expect(result.rows).toHaveLength(
+          Math.min(pageSize, 7 - (page - 1) * pageSize),
+        );
+        // 不可见的单任何一页都不出现。
+        expect(result.rows.map((row) => row.job.id)).not.toContain(
+          wrongCategory.id,
+        );
+        expect(result.rows.map((row) => row.job.id)).not.toContain(
+          blocked.id,
+        );
+        // 评分汇总只查本页涉及的 Requester（去重后各一次）：调用参数
+        // 恰好是本页行的 requesterId 集合，次数等于集合大小。
+        const pageRequesters = [
+          ...new Set(result.rows.map((row) => row.job.requesterId)),
+        ];
+        expect(summary).toHaveBeenCalledTimes(pageRequesters.length);
+        for (const requesterId of pageRequesters) {
+          expect(summary).toHaveBeenCalledWith(requesterId);
+        }
+        collected.push(...result.rows.map((row) => row.job.id));
+      }
+      // 各页拼起来与全量排序一致（先排序再切页，不是切页再排序）。
+      expect(collected).toEqual(expectedIds);
+      // 恰好三页：3、3、1。
+      expect(page).toBe(3);
+    }
+
+    // page 越界压回最后一页：返回第 3 页（只剩 1 张），page 回报 3；
+    // page 压到下界：0 / 负数回第 1 页。
+    const sortedIds = baseline.start;
+    const last = await worker.listOpenJobsPageWithRequesterRating({
+      sort: "start",
+      page: 99,
+      pageSize,
+    });
+    expect(last.page).toBe(3);
+    expect(last.rows.map((row) => row.job.id)).toEqual(sortedIds.slice(6));
+    const first = await worker.listOpenJobsPageWithRequesterRating({
+      sort: "start",
+      page: 0,
+      pageSize,
+    });
+    expect(first.page).toBe(1);
+    expect(first.rows.map((row) => row.job.id)).toEqual(sortedIds.slice(0, 3));
   });
 
   // #1828：可抢列表每行带大约距离（原始 km，suburb 中心点估算，取整
