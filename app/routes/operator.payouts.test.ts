@@ -124,9 +124,11 @@ function payoutIntentBody(): URLSearchParams {
 async function withoutWrite(fn: () => Promise<unknown>) {
   const payouts = await state.repo!.listPayouts();
   const ledger = await state.repo!.listLedgerEntries();
+  const lines = await state.repo!.listPayoutLines();
   await fn();
   expect(await state.repo!.listPayouts()).toEqual(payouts);
   expect(await state.repo!.listLedgerEntries()).toEqual(ledger);
+  expect(await state.repo!.listPayoutLines()).toEqual(lines);
 }
 
 const PAGE_URL = "http://x/operator/payouts";
