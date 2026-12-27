@@ -44,6 +44,7 @@ import {
 import {
   IDENTITY_EXPIRED_ON,
   IDENTITY_VALID_UNTIL,
+  seedIdentityRecord,
 } from "../test/identity-fixtures";
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
@@ -1716,6 +1717,65 @@ describe("/worker/jobs loader：工作权利过期与分数过低受限横幅（
     expect(result.workRightsExpired).toBe(true);
     expect(result.reliabilityLow).toBe(false);
     expect(result.suspension).toBeNull();
+  });
+
+  it("签证过期且新提交待审核（#3073）：workRightsPendingReview true、workRightsExpired false（同一位置只出审核中横幅）", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedVerifiedIdentity("worker-1", IDENTITY_VALID_UNTIL, {
+      type: "open_work_visa",
+      visaExpiresOn: IDENTITY_EXPIRED_ON,
+    });
+    // 再提交一条带类型的新工作权利，正在等审核（类型用公民即可，判断
+    // 只看是否带类型）。
+    await seedIdentityRecord(
+      workerRouteState.identityStore!,
+      "worker-1",
+      "pending",
+      IDENTITY_VALID_UNTIL,
+      { type: "citizen" },
+    );
+    await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as {
+      workRightsPendingReview: unknown;
+      workRightsExpired: unknown;
+      identity: unknown;
+      rows: unknown[];
+    };
+
+    // 列表真有单，横幅判定才不是空过（#1101）。
+    expect(result.rows).toHaveLength(1);
+    expect(result.workRightsPendingReview).toBe(true);
+    expect(result.workRightsExpired).toBe(false);
+    // 证件仍有效：不误出未核验 / 审核身份横幅（verified + 待审重交）。
+    expect(result.identity).toBe("verified");
+  });
+
+  it("签证没到期但新提交待审核（#3073）：workRightsPendingReview false（已通过的签证仍有效，不出审核中横幅）", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedVerifiedIdentity("worker-1", IDENTITY_VALID_UNTIL, {
+      type: "open_work_visa",
+      visaExpiresOn: "2099-01-01",
+    });
+    await seedIdentityRecord(
+      workerRouteState.identityStore!,
+      "worker-1",
+      "pending",
+      IDENTITY_VALID_UNTIL,
+      { type: "citizen" },
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as { workRightsPendingReview: unknown };
+
+    expect(result.workRightsPendingReview).toBe(false);
   });
 
   it("签证没到期：workRightsExpired false", async () => {

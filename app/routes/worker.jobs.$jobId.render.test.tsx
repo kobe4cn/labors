@@ -12,7 +12,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import WorkerLayout from "./worker";
 import WorkerJobDetailPage from "./worker.jobs.$jobId";
 import type { RoundedDistanceKm } from "../core/distance-rounding";
-import { headingTagsByName } from "../test/markup";
+import { alertTexts, headingTagsByName } from "../test/markup";
 import type { GrabRejectedCode } from "../core/marketplace";
 import type { Lang } from "../i18n";
 import type { BadgeStatus } from "../ui/status-badge";
@@ -1207,6 +1207,69 @@ describe("/worker/jobs/:jobId 渲染：工作权利过期（workRightsExpired，
       expect(links).toHaveLength(1);
       expect(links[0]).toContain(`>${linkText}</a>`);
       expect(alert).not.toContain(unverifiedMessage);
+      expect(disabledButtons(html)).toHaveLength(1);
+      expect(html).not.toContain("<form");
+    },
+  );
+});
+
+describe("/worker/jobs/:jobId 渲染：新工作权利审核中（workRightsPendingReview，#3073）", () => {
+  // 签证过期但已重新提交、正在等审核：文案只说审核中，不给任何链接
+  //（去更新 / 去核验都不给——提交已在排队审，再提交会撞
+  // one_pending_per_worker）；也不出现过期 / 核验身份的旧文案。正文用
+  // alertTexts 按元素取（实体已解码，撇号写原字符）。
+  const CASES: { lang: Lang; message: string; otherReason: string }[] = [
+    {
+      lang: "en",
+      message:
+        "Your new work rights are under review. You can grab jobs once they're approved.",
+      otherReason: "Your work rights have expired.",
+    },
+    {
+      lang: "zh-CN",
+      message: "新的工作权利正在审核中，审核通过后即可抢单。",
+      otherReason: "你的工作权利已过期，请更新签证信息后再抢单。",
+    },
+  ];
+
+  it.each(CASES)(
+    "$lang：action 409 显示审核中文案、alert 里没有任何链接，不提示过期或核验身份",
+    ({ lang, message, otherReason }) => {
+      const html = renderDetail(DETAIL, lang, {
+        grabRejected: "workRightsPendingReview",
+      });
+
+      // alert 存在且唯一，再按元素比 title / body（纯文案分支的正文在
+      // 裸 div 里，用 alertTexts 取）。
+      const alerts = alertTexts(html);
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0]).toEqual({ title: "", body: message });
+      // 没有去更新 / 核验的链接（alert 切片里没有任何 <a>）。
+      const alert = alertBlock(html);
+      expect(identityLinks(alert)).toHaveLength(0);
+      expect(alert).not.toContain("</a>");
+      expect(alert).not.toContain(otherReason);
+      expect(alert).not.toContain("Verify your identity");
+      expect(html.match(/<form[^>]*method="post"/g)).toHaveLength(1);
+      expect(html).not.toMatch(/<button[^>]*disabled/);
+    },
+  );
+
+  it.each(CASES)(
+    "$lang：loader 事先评估下发 workRightsPendingReview → 按钮禁用、无 form、同一条审核中提示、无链接",
+    ({ lang, message, otherReason }) => {
+      const html = renderDetail(
+        { ...DETAIL, grabBlocker: "workRightsPendingReview" },
+        lang,
+      );
+
+      const alerts = alertTexts(html);
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0]).toEqual({ title: "", body: message });
+      const alert = alertBlock(html);
+      expect(identityLinks(alert)).toHaveLength(0);
+      expect(alert).not.toContain("</a>");
+      expect(alert).not.toContain(otherReason);
       expect(disabledButtons(html)).toHaveLength(1);
       expect(html).not.toContain("<form");
     },
