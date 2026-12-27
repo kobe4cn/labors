@@ -18,7 +18,13 @@
 //   同一个库，通知页才读得到）的 recordGuaranteeOfflineTransfer。
 import { randomUUID } from "node:crypto";
 
-import { expect, test, type Locator, type Page, type TestInfo } from "@playwright/test";
+import {
+  expect,
+  test,
+  type Locator,
+  type Page,
+  type TestInfo,
+} from "@playwright/test";
 
 import { GUARANTEE_PAYOUT_MEMO_PREFIX } from "../app/core/guarantee-refund";
 import { assertCents } from "../app/core/money";
@@ -34,6 +40,13 @@ const REQUESTER_PHONE = "+64210000001";
 const JOB_TITLE = "E2E guarantee offline transfer notice job";
 // Guarantee 赔付金额（原路退款失败的那笔，也是线下转账登记的金额）。
 const AMOUNT_CENTS = 12_345;
+// 配对分录记在本文件专用的 Worker 名下（没有银行账户、不进任何 Payout 批次）：
+// 记到 worker-1 会让排在后面的 main-flow 里 worker-1 未结 Recovery 不再是 NZ$12.34。
+const RECOVERY_WORKER = {
+  id: "worker-3196-recovery",
+  phone: "+64210003196",
+  role: "worker",
+} as const;
 
 // 完整通知文案（#3195 落地的 key notifications.event.jobRefundedOffline，
 // 标题由通知页填进模板）。
@@ -94,6 +107,7 @@ test("Guarantee 线下转账通知场景：登记成功 → Requester 通知列�
   page,
 }, testInfo) => {
   const job = await publishE2eJob("requester-1", JOB_TITLE);
+  await repo.createUser(RECOVERY_WORKER);
 
   // 造数：Guarantee 赔付分录 + RECOVERY 配对分录（同金额，GUARANTEE 净额
   // 恒为 0，写法同 operator-names-walkthrough）。
@@ -107,7 +121,7 @@ test("Guarantee 线下转账通知场景：登记成功 → Requester 通知列�
   });
   await repo.appendLedgerEntry({
     at: new Date(),
-    from: "RECOVERY:worker-1",
+    from: `RECOVERY:${RECOVERY_WORKER.id}`,
     to: "GUARANTEE",
     amount: assertCents(AMOUNT_CENTS),
     memo: "Recovery for guarantee offline transfer notice job (e2e fixture)",
@@ -116,7 +130,8 @@ test("Guarantee 线下转账通知场景：登记成功 → Requester 通知列�
   // failed 的网关退款（平台发起、还没退到账）：线下转账登记的放行前提。
   const reference = `re_e2e_got_${randomUUID()}`;
   const paymentIntentId =
-    (await repo.getJobPayment(job.id))?.paymentIntentId ?? `pi_e2e_got_${job.id}`;
+    (await repo.getJobPayment(job.id))?.paymentIntentId ??
+    `pi_e2e_got_${job.id}`;
   await repo.recordGatewayRefund({
     ledgerEntryId: guaranteeEntry.id,
     jobId: job.id,
@@ -153,9 +168,9 @@ test("Guarantee 线下转账通知场景：登记成功 → Requester 通知列�
   ).toBeVisible();
   const zhNotice = noticeButton(page, "zh-CN");
   await expect(zhNotice).toHaveCount(1);
-  await expect(page.getByText(noticeText["zh-CN"], { exact: true })).toHaveCount(
-    1,
-  );
+  await expect(
+    page.getByText(noticeText["zh-CN"], { exact: true }),
+  ).toHaveCount(1);
 
   // 点开直达 Job 详情。
   await zhNotice.click();
