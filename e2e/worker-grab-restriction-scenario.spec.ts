@@ -12,12 +12,17 @@
 // 场景四 / 五（#3030）：签证过期的 Worker 与 Reliability 过低的 Worker
 //   各自从底部导航进 /worker/jobs，顶部出现对应的受限横幅（过期横幅带
 //   去核验页更新的链接；低分横幅不带分数数字），两种机型各截一张。
+// 场景六（#3073）：签证过期但已重新提交、正在等审核的 Worker 进
+//   /worker/jobs：顶部横幅改说「审核中」（没有去更新的链接），点进一张
+//   open 的 Job，详情页是同一「审核中」文案的拦截提示（也没有链接），
+//   Grab 按钮禁用，两种机型各截横幅与详情两张。
 //
 // 截图：Jobs 横幅、Job 详情拦截、/worker/identity 警示卡、/worker/me
-// 身份状态（#2844）、Job 详情工作权利过期拦截（#3029）与两种受限横幅
-// （#3030），iPhone 15（393×852，DPR 3）与 Pixel 8（412×915，DPR
-// 2.625）各一张（共 14 张），断言目标元素完整在视口内、页面无横向溢出；
-// 文件存 test-results 并挂成测试附件，供 PR 的 Browser check 引用。
+// 身份状态（#2844）、Job 详情工作权利过期拦截（#3029）、两种受限横幅
+// （#3030）与「审核中」横幅 / 拦截（#3073），iPhone 15（393×852，DPR
+// 3）与 Pixel 8（412×915，DPR 2.625）各一张（共 18 张），断言目标元素
+// 完整在视口内、页面无横向溢出；文件存 test-results 并挂成测试附件，
+// 供 PR 的 Browser check 引用。
 //
 // 单点行为（横幅与拦截文案矩阵、恢复时刻的换算、409 拒绝、多原因优先
 // 级、zh-CN 文案、工作权利过期 / 缺失的其余组合）由 main-flow 的 #898 /
@@ -46,6 +51,9 @@ const EXPIRED_PHONE = "+642100028442";
 // #3030：Reliability 过低（开工后放弃 2 次，40 分 < 60）的已核验 Worker。
 const LOW_WORKER_ID = "worker-2844-low";
 const LOW_PHONE = "+642100028443";
+// #3073：签证过期但已重新提交、正在等审核的 Worker（账号同号段）。
+const PENDING_WORKER_ID = "worker-3073-pending";
+const PENDING_PHONE = "+642100028444";
 
 // 用 requester-1 发的单进公共池：标题带本票专用前缀，列表里按标题定位。
 const TITLE_PREFIX = "E2E 2844";
@@ -161,14 +169,39 @@ async function seedWorkRightsExpired(
   );
 }
 
+/**
+ * 造「签证过期但已重新提交、正在等审核」的 Worker（#3073）：先造过期
+ * 的已通过记录（seedWorkRightsExpired，内部先删行保证可重跑），再提交
+ * 一条带工作权利类型的新记录（one_pending_per_worker：此时已无 pending，
+ * 提交才成功；签证到期日由审核录入，pending 阶段还没有）。
+ */
+async function seedWorkRightsPendingReview(workerId: string): Promise<void> {
+  await seedWorkRightsExpired(workerId, PENDING_PHONE);
+  const store = new PostgresIdentityVerificationStore(pool);
+  const submitted = await store.submit({
+    id: crypto.randomUUID(),
+    workerId,
+    documentType: "passport",
+    expiresOn: "2099-12-31",
+    idPhotoRef: `e2e-3073-id-${crypto.randomUUID()}`,
+    selfieRef: `e2e-3073-selfie-${crypto.randomUUID()}`,
+    submittedAt: new Date(),
+    workRightsType: "open_work_visa",
+  });
+  if (!submitted.ok) throw new Error(`submit pending: ${submitted.error}`);
+}
+
 test.describe.serial("Worker 接单受限场景", () => {
   let suspendedState: StorageState;
   let expiredState: StorageState;
   let lowState: StorageState;
+  let pendingState: StorageState;
   let blockedJobId = "";
   let blockedJobTitle = "";
   let expiredDetailJobId = "";
   let expiredDetailJobTitle = "";
+  let pendingDetailJobId = "";
+  let pendingDetailJobTitle = "";
 
   test.beforeAll(async ({ browser }) => {
     test.setTimeout(240_000);
@@ -263,6 +296,45 @@ test.describe.serial("Worker 接单受限场景", () => {
     expiredDetailJobTitle = expiredDetail.title;
 
     expiredState = await loginAndSaveState(browser, EXPIRED_PHONE, "/worker/me");
+
+    // ---- 场景六（#3073）：签证过期但已重新提交、正在等审核的 Worker
+    // （rawRepo 建号不带核验记录），再造一张可抢的 open 单（同前：先撤
+    // 上一轮遗留的同名 open 单）。----
+    if ((await rawRepo.getUser(PENDING_WORKER_ID)) === undefined) {
+      await rawRepo.createUser({
+        id: PENDING_WORKER_ID,
+        phone: PENDING_PHONE,
+        role: "worker",
+      });
+    }
+    await rawRepo.saveWorkerProfile({
+      userId: PENDING_WORKER_ID,
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+      equipment: [...EQUIPMENT_IDS],
+    });
+    await seedWorkRightsPendingReview(PENDING_WORKER_ID);
+    const stalePendingDetail = await pool.query<{ id: string }>(
+      "select id from jobs where title = $1 and status = 'open' and requester_id = 'requester-1'",
+      [`${TITLE_PREFIX} pending detail job`],
+    );
+    for (const row of stalePendingDetail.rows) {
+      await marketplace().cancelJob("requester-1", row.id);
+    }
+    const pendingDetail = await publishE2eJob(
+      "requester-1",
+      `${TITLE_PREFIX} pending detail job`,
+    );
+    pendingDetailJobId = pendingDetail.id;
+    pendingDetailJobTitle = pendingDetail.title;
+
+    pendingState = await loginAndSaveState(
+      browser,
+      PENDING_PHONE,
+      "/worker/jobs",
+    );
 
     // ---- 场景四（#3030）：Reliability 过低的已核验 Worker（repo 建号
     // 自带未过期的 verified 记录，#2518——只出低分横幅，不出未核验 /
@@ -561,6 +633,76 @@ test.describe.serial("Worker 接单受限场景", () => {
           device.viewport,
           device.dpr,
           { focus: banner },
+        );
+      } finally {
+        await context.close();
+      }
+    }
+  });
+
+  // #3073 场景六：签证过期但已重新提交、正在等审核的 Worker——列表
+  // 横幅与详情拦截都改说「审核中」，都不给去更新的链接（提交已在排队
+  // 审，再提交会撞 one_pending_per_worker），Grab 按钮禁用（审核通过前
+  // 照旧不能抢，ADR 0023）。
+  test("场景六：签证过期但新提交待审核的 Worker 看到审核中横幅与详情拦截（无更新链接）、Grab 按钮禁用，两种机型截图（#3073）", async ({
+    browser,
+  }, testInfo) => {
+    const underReviewText =
+      "Your new work rights are under review. You can grab jobs once they're approved.";
+    for (const device of DEVICES) {
+      const context = await browser.newContext({
+        viewport: device.viewport,
+        deviceScaleFactor: device.dpr,
+        storageState: pendingState,
+      });
+      try {
+        const page = await context.newPage();
+        await page.goto("/worker/jobs");
+        // 列表横幅存在且唯一，文案改「审核中」、没有链接；过期横幅
+        //（带更新链接的那条）不出现（#1101：先锚定再比文案）。
+        const banner = page.locator("#work-rights-pending-review");
+        await expect(banner).toHaveCount(1);
+        await expect(banner.locator("p")).toHaveText([
+          "Grabbing new jobs is temporarily limited",
+          underReviewText,
+        ]);
+        await expect(banner.getByRole("link")).toHaveCount(0);
+        await expect(page.locator("#work-rights-expired")).toHaveCount(0);
+        await takeShot(
+          testInfo,
+          `3073-jobs-pending-review-${device.key}.png`,
+          page,
+          device.viewport,
+          device.dpr,
+          { focus: banner },
+        );
+
+        // 从列表点进本票造的单（整张卡是一个链接，按标题锚定唯一）：
+        // 详情页同一「审核中」文案、没有更新链接、Grab 按钮禁用。
+        const card = page
+          .getByRole("link")
+          .filter({ hasText: pendingDetailJobTitle });
+        await expect(card).toHaveCount(1);
+        await card.click();
+        await expect(page).toHaveURL(
+          new RegExp(`/worker/jobs/${pendingDetailJobId}$`),
+        );
+        const alert = page.getByRole("alert");
+        await expect(alert).toHaveCount(1);
+        await expect(alert.locator("p")).toHaveText(underReviewText);
+        await expect(alert.getByRole("link")).toHaveCount(0);
+        await expect(alert).not.toContainText(
+          "Your work rights have expired",
+        );
+        const grabButton = page.getByRole("button", { name: "Grab this job" });
+        await expect(grabButton).toBeDisabled();
+        await takeShot(
+          testInfo,
+          `3073-job-detail-pending-review-${device.key}.png`,
+          page,
+          device.viewport,
+          device.dpr,
+          { focus: alert, alsoVisible: [grabButton] },
         );
       } finally {
         await context.close();

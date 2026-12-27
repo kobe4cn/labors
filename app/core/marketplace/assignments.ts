@@ -64,7 +64,8 @@ import { requireBanTarget } from "./worker-ban";
  * 抛出，ADR 0021）、#2757 的签证到期早于 Time Window 结束（由命令层
  * 判定抛出，ADR 0023）、#2659 的本 Job 已判 No-show、工作权利（签证）
  * 已过期（#3029，由命令层判定抛出：已核验但签证过期的 Worker 不再归为
- * 未核验，单独成受限原因）。
+ * 未核验，单独成受限原因）、工作权利过期但已重新提交、正在审核
+ * （#3073，由命令层判定抛出：照旧拒绝，原因从「过期」换成「审核中」）。
  */
 export type GrabRejectedCode =
   | "timeWindowOverlap"
@@ -77,6 +78,7 @@ export type GrabRejectedCode =
   | "banned"
   | "identityUnverified"
   | "workRightsExpired"
+  | "workRightsPendingReview"
   | "visaExpiresBeforeJob"
   | "noShowOnThisJob";
 
@@ -100,6 +102,8 @@ const GRAB_REJECT_MESSAGES: Record<GrabRejectedCode, string> = {
     "worker has no current verified identity",
   workRightsExpired:
     "worker's work rights (visa) have expired",
+  workRightsPendingReview:
+    "worker's work rights (visa) have expired but a new submission is pending review",
   visaExpiresBeforeJob:
     "worker's visa expires before the job's time window ends",
   noShowOnThisJob:
