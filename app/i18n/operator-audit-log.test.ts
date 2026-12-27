@@ -25,7 +25,7 @@ describe("operator-audit-log 字典", () => {
     }
   });
 
-  it("页面文案键两种语言都齐全：导航、标题、七个表头、「系统」「平台」「—」", () => {
+  it("页面文案键两种语言都齐全：导航、标题、七个表头、「系统」「平台」「—」、筛选（#3178）", () => {
     const keys = [
       "common.nav.operator.auditLog",
       "operator.auditLog.metaTitle",
@@ -40,6 +40,20 @@ describe("operator-audit-log 字典", () => {
       "operator.auditLog.actor.system",
       "operator.auditLog.scope.platform",
       "operator.auditLog.none",
+      "operator.auditLog.empty",
+      "operator.auditLog.filter.title",
+      "operator.auditLog.filter.action",
+      "operator.auditLog.filter.allActions",
+      "operator.auditLog.filter.from",
+      "operator.auditLog.filter.to",
+      "operator.auditLog.filter.submit",
+      "operator.auditLog.filter.actorPrefix",
+      "operator.auditLog.filter.subjectPrefix",
+      "operator.auditLog.filter.actionPrefix",
+      "operator.auditLog.filter.fromPrefix",
+      "operator.auditLog.filter.toPrefix",
+      "operator.auditLog.filter.removeAria",
+      "operator.auditLog.emptyFiltered",
     ] as const;
     for (const key of keys) {
       expect(en[key], `${key} 缺 en 文案`).toBeTruthy();

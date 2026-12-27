@@ -2,7 +2,13 @@ import { describe, expect, it } from "vitest";
 
 import { auditLogContract } from "./audit-log-contract";
 import type { AuditAction } from "./audit-log";
-import { AUDIT_ACTIONS, FINANCE_AUDIT_ACTIONS, InMemoryAuditLog } from "./audit-log";
+import {
+  AUDIT_ACTIONS,
+  FINANCE_AUDIT_ACTIONS,
+  findUnclassifiedAuditActions,
+  InMemoryAuditLog,
+  NON_FINANCE_AUDIT_ACTIONS,
+} from "./audit-log";
 import { FakeClock } from "./fakes/clock";
 
 // InMemoryAuditLog 的合约（PG 侧在 app/db/postgres-repository.test.ts，
@@ -99,5 +105,45 @@ describe("FINANCE_AUDIT_ACTIONS", () => {
     expect(new Set(FINANCE_AUDIT_ACTIONS).size).toBe(
       FINANCE_AUDIT_ACTIONS.length,
     );
+  });
+});
+
+// 非资金类动作集合（#3229）：每个动作码必须显式归入资金类或非资金类之一，
+// 新增动作码忘了归类时下面用例变红，而不是默认对 general 可见。
+describe("NON_FINANCE_AUDIT_ACTIONS", () => {
+  it("与 FINANCE_AUDIT_ACTIONS 不相交，并集恰好等于 AUDIT_ACTIONS，自身没有重复", () => {
+    const { unclassified, overlap, unknown } = findUnclassifiedAuditActions(
+      AUDIT_ACTIONS,
+      FINANCE_AUDIT_ACTIONS,
+      NON_FINANCE_AUDIT_ACTIONS,
+    );
+    expect(unclassified).toEqual([]);
+    expect(overlap).toEqual([]);
+    expect(unknown).toEqual([]);
+    expect(
+      NON_FINANCE_AUDIT_ACTIONS.length + FINANCE_AUDIT_ACTIONS.length,
+    ).toBe(AUDIT_ACTIONS.length);
+    expect(new Set(NON_FINANCE_AUDIT_ACTIONS).size).toBe(
+      NON_FINANCE_AUDIT_ACTIONS.length,
+    );
+  });
+
+  it("反向验证：往 AUDIT_ACTIONS 加一个假码而不归类时，unclassified 恰好报出它", () => {
+    const { unclassified } = findUnclassifiedAuditActions(
+      [...AUDIT_ACTIONS, "fake.action"],
+      FINANCE_AUDIT_ACTIONS,
+      NON_FINANCE_AUDIT_ACTIONS,
+    );
+    expect(unclassified).toEqual(["fake.action"]);
+  });
+
+  it("反向验证：同一个码归入两边时报进 overlap，清单外的码报进 unknown", () => {
+    const { overlap, unknown } = findUnclassifiedAuditActions(
+      AUDIT_ACTIONS,
+      FINANCE_AUDIT_ACTIONS,
+      [...NON_FINANCE_AUDIT_ACTIONS, "payout.run", "ghost.code"],
+    );
+    expect(overlap).toEqual(["payout.run"]);
+    expect(unknown).toEqual(["ghost.code"]);
   });
 });

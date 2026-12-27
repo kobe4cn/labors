@@ -47,9 +47,20 @@ export default {
   "operator.jobLedger.refund.awaitingDispatch": "Awaiting dispatch",
   "operator.jobLedger.refund.shortfall": "Shortfall",
   "operator.jobLedger.refund.external": "Registered outside gateway",
+  // Offline transfer record on the entry (#3058): the failed amount was
+  // refunded via an offline bank transfer registered by finance.
+  "operator.jobLedger.refund.offlineTransfer": "Refunded by offline transfer",
+  // Same, with the registered amount shown in the status cell.
+  "operator.jobLedger.refund.offlineTransferDetail":
+    "Refunded by offline transfer {offline}",
   "operator.jobLedger.refund.failed": "Refund failed",
   "operator.jobLedger.refund.partialFailed":
     "{refunded} refunded · {failed} refund failed",
+  // Split refund partially refunded via gateway, the failed part then
+  // registered as an offline transfer (#3058); {offline} = registered
+  // amount (= the failed total at registration).
+  "operator.jobLedger.refund.partialOfflineTransfer":
+    "{refunded} refunded · {offline} refunded by offline transfer",
   "operator.jobLedger.refund.partialFailedWithProcessing":
     "{refunded} refunded · {failed} refund failed · {processing} awaiting dispatch",
   "operator.jobLedger.refund.partial":

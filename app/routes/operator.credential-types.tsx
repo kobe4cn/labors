@@ -20,10 +20,13 @@ import {
 import type { Route } from "./+types/operator.credential-types";
 
 import { requireOperator } from "../auth/session.server";
+import type { AuditAction, AuditEntry } from "../core/audit-log";
+import { getServerAuditLog } from "../core/audit-log.server";
 import {
   validateCredentialTypeInput,
   type CredentialTypeField,
 } from "../core/credential-type";
+import type { User } from "../core/ports";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { formResultOf } from "../form-result";
@@ -52,6 +55,26 @@ type NewTypeValues = { id: string; nameEn: string; nameZh: string };
 /** action 400 时下发的错误（键沿用 core 的字段名，id 另有路由扩展的 duplicate）。 */
 type NewTypeErrors = Partial<Record<CredentialTypeField, string>>;
 
+/**
+ * 配置写操作的一条审计条目（#3104，ADR 0027）：操作人是当前 Operator，
+ * 主体为空、平台范围、无理由；只记对象 id，不复制配置数值（类型行里
+ * 没有操作人字段，审计是唯一留痕）。
+ */
+function configEntry(
+  operator: User,
+  action: AuditAction,
+  id: string,
+): AuditEntry {
+  return {
+    actor: { kind: "user", userId: operator.id },
+    action,
+    subject: null,
+    object: { type: "credentialType", id },
+    scopeOrganizationId: null,
+    reason: null,
+  };
+}
+
 export async function loader({ request }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
   // 不传 permission：维护 Credential 类型不区分普通运营 / 财务（ADR 0006）。
@@ -79,8 +102,9 @@ export async function action({ request }: Route.ActionArgs) {
   if (forbidden) {
     throw forbidden;
   }
-  await requireOperator(request);
+  const operator = await requireOperator(request);
   const repo = getServerRepository();
+  const auditLog = getServerAuditLog();
   const form = await readFormData(request);
 
   // 停用 / 启用分支（写法同 app/routes/operator.categories.$categoryId.tsx）：
@@ -101,7 +125,12 @@ export async function action({ request }: Route.ActionArgs) {
       // saveCredentialType 是 upsert：不先查就存，伪造的 id 会建出新行。
       throw data(null, { status: 404 });
     }
-    await repo.saveCredentialType({ ...existing, active: intent === "activate" });
+    // 审计与写库同事务（#3104）：activate / deactivate 都记
+    // credentialType.update（动作码清单里没有单独的切换码）。
+    await auditLog.runAudited(
+      [configEntry(operator, "credentialType.update", existing.id)],
+      () => repo.saveCredentialType({ ...existing, active: intent === "activate" }),
+    );
     return redirect("/operator/credential-types");
   }
 
@@ -128,7 +157,12 @@ export async function action({ request }: Route.ActionArgs) {
   if (!parsed.ok) {
     return data({ errors: parsed.errors, values }, { status: 400 });
   }
-  const created = await repo.createCredentialType(parsed.value);
+  // 重复 id 走 onConflictDoNothing 返回 { ok: false }：回调返回 [] 不写
+  // 审计——已有行没动，不算一次配置变更。
+  const created = await auditLog.runAudited(
+    (r) => (r.ok ? [configEntry(operator, "credentialType.create", r.type.id)] : []),
+    () => repo.createCredentialType(parsed.value),
+  );
   if (!created.ok) {
     // duplicate-id：已有行不动（createCredentialType 只插入），落回表单提示。
     return data(

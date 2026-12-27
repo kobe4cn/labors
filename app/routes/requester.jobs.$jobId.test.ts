@@ -13312,8 +13312,12 @@ type LoaderClaim = {
   repairPhotos?: Array<{ src: string }>;
   repairNote?: { lang: string; original: string; translated?: string } | null;
   // Guarantee 赔付（#3038）：只有 guaranteed 的 Claim 下发；null 是没
-  // 对上分录（兜底用原状态文案），status null 是存量分录。
-  guaranteeRefund?: { amountCents: number; status: "refunded" | "processing" | null } | null;
+  // 对上分录（兜底用原状态文案），status null 是存量分录；
+  // offlineTransferred 是财务已登记线下转账（#3059）。
+  guaranteeRefund?: {
+    amountCents: number;
+    status: "refunded" | "offlineTransferred" | "processing" | null;
+  } | null;
 };
 
 /** loader 下发的质保区块：claims 是这个 Assignment 的全部 Claim，按发起
@@ -15905,6 +15909,94 @@ describe("/requester/jobs/:jobId loader：Guarantee 赔付金额与退款状态�
   });
 
   it("网关退款 failed：status 也是 processing（#2975 方案 A，验收标准 1）", async () => {
+    const { requesterJobDetail, job, payout, cookie } =
+      await seedGuaranteedClaim();
+    const repo = workerRouteState.repo!;
+    await repo.recordGatewayRefund({
+      ledgerEntryId: payout.id,
+      jobId: job.id,
+      paymentIntentId: "pi_1",
+      amount: PAYOUT,
+      reference: "re_failed",
+    });
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_failed",
+      paymentIntentId: "pi_1",
+      amount: PAYOUT,
+      origin: "platform",
+      status: "failed",
+      at: new Date("2027-01-11T00:00:00Z"),
+    });
+
+    expect(
+      await loadGuaranteeRefund(requesterJobDetail, job.id, cookie),
+    ).toEqual({ amountCents: PAYOUT, status: "processing" });
+  });
+
+  it("网关退款 failed 且财务已登记线下转账：status 是 offlineTransferred，登记明细不进 loader 数据（#3059，验收标准 2）", async () => {
+    const { requesterJobDetail, job, payout, cookie } =
+      await seedGuaranteedClaim();
+    const repo = workerRouteState.repo!;
+    await repo.recordGatewayRefund({
+      ledgerEntryId: payout.id,
+      jobId: job.id,
+      paymentIntentId: "pi_1",
+      amount: PAYOUT,
+      reference: "re_failed",
+    });
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_failed",
+      paymentIntentId: "pi_1",
+      amount: PAYOUT,
+      origin: "platform",
+      status: "failed",
+      at: new Date("2027-01-11T00:00:00Z"),
+    });
+    await repo.recordGuaranteeOfflineTransfer({
+      ledgerEntryId: payout.id,
+      jobId: job.id,
+      amount: PAYOUT,
+      transferDate: "2027-01-12",
+      bankReference: "BK-SECRET-REF-1",
+      note: "offline-note-secret",
+      operatorId: "operator-1",
+      at: new Date("2027-01-12T03:00:00Z"),
+    });
+
+    const refundView = await loadGuaranteeRefund(
+      requesterJobDetail,
+      job.id,
+      cookie,
+    );
+    expect(refundView).toEqual({
+      amountCents: PAYOUT,
+      status: "offlineTransferred",
+    });
+    // 只下发金额与状态：登记的银行参考号、备注、操作者、转账日期（键
+    // 与值）都不进 Requester 页面（先断言 refundView 存在，否定断言才
+    // 不空过，#1101）。
+    expect(refundView).not.toBeNull();
+    // 序列化整份 loader 数据（不只质保区块），登记关联用的分录 id 也不下发。
+    const serialized = JSON.stringify(
+      await requesterJobDetail.loader(
+        getDetailLoaderArgs(job.id, { Cookie: cookie }),
+      ),
+    );
+    for (const secret of [
+      "bankReference",
+      "operatorId",
+      "transferDate",
+      "ledgerEntryId",
+      payout.id,
+      "BK-SECRET-REF-1",
+      "offline-note-secret",
+      "2027-01-12",
+    ]) {
+      expect(serialized).not.toContain(secret);
+    }
+  });
+
+  it("网关退款 failed 但未登记线下转账：status 仍是 processing（#3059，验收标准 2）", async () => {
     const { requesterJobDetail, job, payout, cookie } =
       await seedGuaranteedClaim();
     const repo = workerRouteState.repo!;
