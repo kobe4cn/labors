@@ -11054,14 +11054,18 @@ test.describe.serial("主链路", () => {
         finance.getByText("Current global rate: 5% + NZ$0.00", { exact: true }),
       ).toBeVisible();
 
-      // 6. 普通运营看关闭：只读「Not charged (covered by the platform)」，
-      //    没有支付手续费输入框。注意：本票验收时页面在这句后面紧贴着
-      //    「0% + NZ$0.00」（见 PR 的 RESULT.md ❌），这里先只断言含该文案。
+      // 6. 普通运营看关闭：只读文字恰好是「Not charged (covered by the
+      //    platform)」，不带费率；没有支付手续费输入框。
       await page.goto(editUrl);
       const paymentFeeLabel = page.getByText("Payment fee", { exact: true });
       await expect(paymentFeeLabel).toHaveCount(1);
-      await expect(paymentFeeLabel.locator("xpath=..")).toContainText(
-        "Not charged (covered by the platform)",
+      await expect(
+        paymentFeeLabel
+          .locator("xpath=..")
+          .getByText("Not charged (covered by the platform)", { exact: true }),
+      ).toBeVisible();
+      await expect(paymentFeeLabel.locator("xpath=..")).not.toContainText(
+        "0% + NZ$0.00",
       );
       await expect(page.locator('input[name^="paymentFee"]')).toHaveCount(0);
 

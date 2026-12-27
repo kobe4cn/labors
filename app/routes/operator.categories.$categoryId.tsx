@@ -341,8 +341,9 @@ export default function OperatorCategoryEditPage() {
     formResult?.requiredCredentialError === true
       ? t(lang, "operator.categoryEdit.error.requiredCredential")
       : undefined;
-  // 支付手续费只读文案（#3045）：普通运营按模式取前缀，后接实际生效值
-  // （跟随全局 = 当前全局费率、自定义 = 类目自己的费率、关闭 = 0/0）。
+  // 支付手续费只读文案（#3045）：普通运营按模式取前缀，跟随全局 / 自定义
+  // 后接实际生效值（当前全局费率 / 类目自己的费率）；关闭只显示整句
+  // 「不收（平台承担）」，不拼 0% + NZ$0.00。
   const paymentFeeReadonlyPrefix = (): string => {
     if (paymentFeeMode === "off") {
       return t(lang, "operator.categoryEdit.paymentFeeReadonly.off");
@@ -549,7 +550,8 @@ export default function OperatorCategoryEditPage() {
               ) : (
                 <p className="min-h-11 text-sm">
                   {paymentFeeReadonlyPrefix()}
-                  {formatServiceFeeRate(effectivePaymentFee, lang)}
+                  {paymentFeeMode !== "off" &&
+                    formatServiceFeeRate(effectivePaymentFee, lang)}
                 </p>
               )}
             </div>

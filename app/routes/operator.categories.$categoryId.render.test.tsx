@@ -362,27 +362,15 @@ describe("/operator/categories/:categoryId 渲染：支付手续费区块（#304
       rate: "3% + NZ$0.50",
       effective: { bps: 300, fixed: 50 },
     },
-    {
-      lang: "en" as Lang,
-      label: "Not charged (covered by the platform)",
-      rate: "0% + NZ$0.00",
-      effective: { bps: 0, fixed: 0 },
-    },
-    {
-      lang: "zh-CN" as Lang,
-      label: "不收（平台承担）",
-      rate: "0% + NZ$0.00",
-      effective: { bps: 0, fixed: 0 },
-    },
   ])(
     "$lang：普通运营 + $label——只读文案显示类目自己的生效值",
     ({ lang, label, rate, effective }) => {
       const html = renderEditPage(undefined, lang, {
-        paymentFeeMode: effective.bps === 0 && effective.fixed === 0 ? "off" : "custom",
+        paymentFeeMode: "custom",
         effectivePaymentFee: effective,
         values: {
           ...LOADER_DATA.values,
-          paymentFeeMode: effective.bps === 0 && effective.fixed === 0 ? "off" : "custom",
+          paymentFeeMode: "custom",
           paymentFeePercent: String(effective.bps / 100),
           paymentFeeFixed: (effective.fixed / 100).toFixed(2),
         },
@@ -396,6 +384,31 @@ describe("/operator/categories/:categoryId 渲染：支付手续费区块（#304
       expect(readonly).toContain(rate);
     },
   );
+
+  // 关闭：只读文字只有「不收（平台承担）」，不带生效值「0% + NZ$0.00」
+  // （浏览器验收 ❌：曾渲染成「Not charged (covered by the platform)0% + NZ$0.00」）。
+  it.each([
+    { lang: "en" as Lang, label: "Not charged (covered by the platform)" },
+    { lang: "zh-CN" as Lang, label: "不收（平台承担）" },
+  ])("$lang：普通运营 + 关闭——只读文案只有「$label」，不带费率", ({ lang, label }) => {
+    const html = renderEditPage(undefined, lang, {
+      paymentFeeMode: "off",
+      effectivePaymentFee: { bps: 0, fixed: 0 },
+      values: {
+        ...LOADER_DATA.values,
+        paymentFeeMode: "off",
+        paymentFeePercent: "0",
+        paymentFeeFixed: "0.00",
+      },
+    });
+
+    expect(inputsByName(html, "paymentFeeMode")).toHaveLength(0);
+    expect(inputsByName(html, "paymentFeePercent")).toHaveLength(0);
+    expect(inputsByName(html, "paymentFeeFixed")).toHaveLength(0);
+
+    const readonly = paragraphContaining(html, label);
+    expect(readonly.replace(/<[^>]+>/g, "")).toBe(label);
+  });
 
   // 验收标准的展示面（财务）：三态单选。跟随全局——global 选中、无输入
   // 框、提示当前全局值。
