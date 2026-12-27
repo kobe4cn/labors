@@ -55,6 +55,14 @@ export interface SmsNotifierDeps {
   users: Pick<Repository, "getUser" | "getWorkerProfile">;
   /** 判定免打扰时段用的当前时刻（打回与自动抢单短信）。 */
   clock: Clock;
+  /**
+   * 环境事务的提交后回调（#3237，生产由组合根传 db 的 afterCommit）：
+   * 传了就把 sendSms 交给它——runAudited 里的 publish，短信延迟到事务
+   * 提交后才发，回滚则不发（短信离开平台，回滚撤不回来）。不传时立即
+   * 发（行为同 #647）。core 只依赖 ports，本模块不 import db，钩子靠
+   * 构造参数注入。
+   */
+  deferUntilCommit?: (fn: () => Promise<void>) => void;
 }
 
 export class SmsNotifier implements Notifier {
@@ -104,19 +112,48 @@ export class SmsNotifier implements Notifier {
           message = EVIDENCE_REJECTED_SMS[user.lang ?? "en"];
         }
       }
-      await this.deps.sms.sendSms(user.phone, message);
+      // 短信是唯一离开平台的动作：事务回滚时站内通知一起撤销，短信撤
+      // 不回来，所以只把 sendSms 包进提交后回调；上面的站内写入与
+      // getUser / profile 查询照旧原地执行。回调自己 try/catch——走
+      // deferUntilCommit 时本层外面的 catch 接不到回调里的错误，日志
+      // 口径（错误名 + smsFailureLabel，不打 error.message、不打手机号）
+      // 与下面共用同一个方法。
+      const sendSms = async () => {
+        try {
+          await this.deps.sms.sendSms(user.phone, message);
+        } catch (error) {
+          this.logSmsFailure(event, error);
+        }
+      };
+      if (this.deps.deferUntilCommit === undefined) {
+        await sendSms();
+      } else {
+        this.deps.deferUntilCommit(sendSms);
+      }
     } catch (error) {
-      // 日志只写错误名和 AWS Reason 枚举（smsFailureLabel），不打
-      // error.message、不打手机号：短信渠道的错误文本常带收件号码
-      //（写法对齐 marketplace/shared.ts 的口径）。
-      const target =
-        event.kind === "newJobAvailable"
-          ? `job ${event.jobId}`
-          : `assignment ${event.assignmentId}`;
-      console.error(
-        `${event.kind} sms failed for ${target}: ${smsFailureLabel(error)}`,
-      );
+      this.logSmsFailure(event, error);
     }
+  }
+
+  /**
+   * 短信侧任何失败只记日志、不拖垮调用方：日志只写错误名和 AWS Reason
+   * 枚举（smsFailureLabel），不打 error.message、不打手机号：短信渠道
+   * 的错误文本常带收件号码（写法对齐 marketplace/shared.ts 的口径）。
+   */
+  private logSmsFailure(
+    event: Extract<
+      NotificationEvent,
+      { kind: "newJobAvailable" | "evidenceRejected" | "autoGrabbed" }
+    >,
+    error: unknown,
+  ): void {
+    const target =
+      event.kind === "newJobAvailable"
+        ? `job ${event.jobId}`
+        : `assignment ${event.assignmentId}`;
+    console.error(
+      `${event.kind} sms failed for ${target}: ${smsFailureLabel(error)}`,
+    );
   }
 
   async listFor(

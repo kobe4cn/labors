@@ -89,7 +89,8 @@ import { commandsFor, type PublishJobCommand } from "../auth/commands";
 import { createOrganizations } from "../core/organization";
 import { JOB_OPENED_CHANNEL, notifyJobListChanged } from "./job-events";
 import { isUniqueViolationOn, PostgresRepository } from "./postgres-repository";
-import { currentAmbientTx } from "./ambient-transaction";
+import { SmsNotifier } from "../core/sms-notifier";
+import { afterCommit, currentAmbientTx } from "./ambient-transaction";
 import * as schema from "./schema";
 import { PostgresAuditLog } from "./postgres-audit-log";
 import { PostgresChatStore } from "./postgres-chat-store";
@@ -13272,6 +13273,154 @@ describePg("PostgresNotifier（#538）", () => {
       "SELECT count(*)::int AS n FROM audit_log WHERE action = 'warrantyRepair.assign'",
     );
     expect(audit.rows[0]!.n).toBe(0);
+  });
+
+  // ---- publish × afterCommit（#3237）：短信离开平台，事务回滚撤不回来；
+  // runAudited 里经 SmsNotifier publish 的短信延迟到提交后才发，回滚不发。----
+  const SMS_PHONE = "+64210000002";
+  const NEW_JOB_SMS_TEXT =
+    "A new job is available to grab. Open Worko to check details.";
+
+  function smsNotifierOver(sms: FakeSmsSender) {
+    return new SmsNotifier({
+      inner: new PostgresNotifier(pool, () => NOTIFY_NOW),
+      users: new PostgresRepository(pool),
+      sms,
+      clock: new FakeClock(NOTIFY_NOW),
+      deferUntilCommit: afterCommit,
+    });
+  }
+
+  it("runAudited 里经 SmsNotifier publish：事务提交后短信发一次，提交前一条不发（#3237 验收 1）", async () => {
+    const log = new PostgresAuditLog(pool);
+    const sms = new FakeSmsSender();
+    const smsNotifier = smsNotifierOver(sms);
+    const worker = await new PostgresRepository(pool).createUser({
+      phone: SMS_PHONE,
+      role: "worker",
+    });
+    let sentInside = -1;
+    await log.runAudited(
+      notifierAuditEntries("warrantyRepair.assign", worker.id),
+      async () => {
+        await smsNotifier.publish(worker.id, {
+          kind: "newJobAvailable",
+          jobId: "job-sms-1",
+        });
+        // 事务还没提交：短信必须一条都没发（延迟证明）
+        sentInside = sms.sent.length;
+      },
+    );
+    expect(sentInside).toBe(0);
+    // 提交后恰好发一条，文案按用户语言（未设 lang 回落 en）
+    expect(sms.sent).toEqual([{ phone: SMS_PHONE, message: NEW_JOB_SMS_TEXT }]);
+    // 站内通知与审计行照常在同一个事务里提交
+    const notifications = await pool.query(
+      "SELECT 1 FROM notifications WHERE user_id = $1",
+      [worker.id],
+    );
+    expect(notifications.rows).toHaveLength(1);
+    const audit = await pool.query<{ n: number }>(
+      "SELECT count(*)::int AS n FROM audit_log WHERE action = 'warrantyRepair.assign'",
+    );
+    expect(audit.rows[0]!.n).toBe(1);
+  });
+
+  it("runAudited 里经 SmsNotifier publish：审计写失败回滚，站内通知不落、短信不发（#3237 验收 2）", async () => {
+    const log = new PostgresAuditLog(pool);
+    const sms = new FakeSmsSender();
+    const smsNotifier = smsNotifierOver(sms);
+    const worker = await new PostgresRepository(pool).createUser({
+      phone: SMS_PHONE,
+      role: "worker",
+    });
+    let published = false;
+    await expect(
+      log.runAudited(
+        notifierAuditEntries("not.an.action" as AuditAction, worker.id),
+        async () => {
+          await smsNotifier.publish(worker.id, {
+            kind: "newJobAvailable",
+            jobId: "job-sms-2",
+          });
+          published = true;
+        },
+      ),
+    ).rejects.toThrow(AuditEntryInvalidError);
+    // publish 确实执行过：短信不发是回滚丢弃回调造成的，不是没走到
+    expect(published).toBe(true);
+    expect(sms.sent).toHaveLength(0);
+    const notifications = await pool.query(
+      "SELECT 1 FROM notifications WHERE user_id = $1",
+      [worker.id],
+    );
+    expect(notifications.rows).toHaveLength(0);
+    const audit = await pool.query<{ n: number }>(
+      "SELECT count(*)::int AS n FROM audit_log WHERE action = 'warrantyRepair.assign'",
+    );
+    expect(audit.rows[0]!.n).toBe(0);
+  });
+
+  it("不在 runAudited 里经 SmsNotifier publish：短信照旧立即发（#3237 验收 1③）", async () => {
+    const sms = new FakeSmsSender();
+    const smsNotifier = smsNotifierOver(sms);
+    const worker = await new PostgresRepository(pool).createUser({
+      phone: SMS_PHONE,
+      role: "worker",
+    });
+    await smsNotifier.publish(worker.id, {
+      kind: "newJobAvailable",
+      jobId: "job-sms-3",
+    });
+    expect(sms.sent).toEqual([{ phone: SMS_PHONE, message: NEW_JOB_SMS_TEXT }]);
+    const notifications = await pool.query(
+      "SELECT 1 FROM notifications WHERE user_id = $1",
+      [worker.id],
+    );
+    expect(notifications.rows).toHaveLength(1);
+  });
+
+  it("afterCommit 回调抛错：runAudited 照常 resolve、已提交的行都在，错误只进日志（#3237 验收 3）", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const log = new PostgresAuditLog(pool);
+    const notifier = new PostgresNotifier(pool, () => NOTIFY_NOW);
+    try {
+      const result = await log.runAudited(
+        notifierAuditEntries("warrantyRepair.assign", "u-after-commit"),
+        async () => {
+          // 业务写照常（直接走站内通知，同上面 #3175 的用例）
+          await notifier.publish("u-after-commit", {
+            kind: "jobGrabbed",
+            jobId: "job-1",
+          });
+          afterCommit(() => {
+            throw new Error("同步抛错");
+          });
+          afterCommit(async () => {
+            throw new Error("异步抛错");
+          });
+          return "done";
+        },
+      );
+      // 回调抛错不影响返回值与已提交的行
+      expect(result).toBe("done");
+      const notifications = await pool.query(
+        "SELECT 1 FROM notifications WHERE user_id = 'u-after-commit'",
+      );
+      expect(notifications.rows).toHaveLength(1);
+      const audit = await pool.query<{ n: number }>(
+        "SELECT count(*)::int AS n FROM audit_log WHERE action = 'warrantyRepair.assign'",
+      );
+      expect(audit.rows[0]!.n).toBe(1);
+      // 两个失败回调各记一条日志：完整文案只到错误名，不带 message
+      expect(errorSpy).toHaveBeenCalledTimes(2);
+      expect(errorSpy.mock.calls.map((call) => call[0])).toEqual([
+        "afterCommit callback failed: Error",
+        "afterCommit callback failed: Error",
+      ]);
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 });
 
