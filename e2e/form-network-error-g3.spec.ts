@@ -32,6 +32,10 @@ import { expect, test, type BrowserContext, type Page } from "@playwright/test";
 
 import { PRESET_CATEGORIES } from "../app/core/category";
 import { EQUIPMENT_IDS } from "../app/core/equipment";
+import {
+  DEBOUNCE_BASE_MS,
+  DEBOUNCE_JITTER_MS,
+} from "../app/worker/job-list-live";
 
 import { marketplace, moveJobStartToSoon, pool, repo } from "./support/db";
 import { cancelE2eJob, grab, publishE2eJob } from "./support/flow";
@@ -66,10 +70,9 @@ const ADDRESS_JOB_TITLE = "E2E G3 address lookup degraded job";
 const LIST_JOB_TITLE = "E2E G3 live list offline job";
 /** 列表自动变化的断言预算（票面口径：10 秒内）。 */
 const LIVE_TIMEOUT_MS = 10_000;
-/** 离线期间给「坏实现」（离线也刷新 → 500 页）留出的失败窗口。 */
-const OFFLINE_GRACE_MS = 3_000;
-
 type MarkerWindow = { __marker?: number };
+/** 抢单列表用例：init script 给 EventSource 的 message 事件计数。 */
+type JobListMessageWindow = { __jobListMessages?: number };
 
 /**
  * 发布页填表（Category + 内容 + 地址 + 价格，写法同
@@ -507,6 +510,33 @@ test.describe.serial("表单网络中断（G3 #3133）", () => {
       });
       try {
         const page = await context.newPage();
+        // 包一层 EventSource：每收到一条 message（SSE 变化信号）给
+        // window.__jobListMessages 加一。离线期间的否定断言要先等到信号
+        // 真的到了页面再做，不用固定延时。
+        await page.addInitScript(() => {
+          const Native = window.EventSource;
+          const counter = window as unknown as JobListMessageWindow;
+          counter.__jobListMessages = 0;
+          class CountingEventSource extends Native {
+            constructor(url: string | URL, init?: EventSourceInit) {
+              super(url, init);
+              this.addEventListener("message", () => {
+                counter.__jobListMessages =
+                  (counter.__jobListMessages ?? 0) + 1;
+              });
+            }
+          }
+          window.EventSource = CountingEventSource;
+        });
+        const readMessageCount = () =>
+          page.evaluate(
+            () =>
+              (window as unknown as JobListMessageWindow).__jobListMessages ??
+              0,
+          );
+        // 装假时钟（时间照常走）：信号到达后用 runFor 把防抖一次拨完，
+        // 不用固定延时等防抖。
+        await page.clock.install();
         // 打开列表并等 SSE 连上（200），之后的抢单信号才对得上（写法同
         // worker-job-list-live.spec.ts 的 openJobsPageWithLive）。
         const [events] = await Promise.all([
@@ -521,12 +551,18 @@ test.describe.serial("表单网络中断（G3 #3133）", () => {
         const row = jobRow(page, LIST_JOB_TITLE);
         await expect(row).toHaveCount(1);
 
-        // 离线期间另一个账号抢走这一单：页面不刷新（标记还在）、不跳
-        // 错误页、这一行还在（离线跳过刷新）。给坏实现（离线也刷新 →
-        // loader .data 失败 → 500 页）留 3 秒失败窗口。
+        // 离线期间另一个账号抢走这一单：先等 SSE 变化信号到达页面（计数
+        // 增加），再把假时钟拨过防抖上限（1 秒 + 1 秒抖动），坏实现（离线
+        // 也刷新 → loader .data 失败 → 500 页）此时一定已经发起刷新；然后
+        // 断言页面不刷新（标记还在）、不跳错误页、这一行还在（离线跳过
+        // 刷新）。只等信号不拨时钟时，否定断言赶在防抖前做完，坏实现也绿。
+        const messagesBefore = await readMessageCount();
         await context.setOffline(true);
         await grab(WORKER2_ID, job.id);
-        await page.waitForTimeout(OFFLINE_GRACE_MS);
+        await expect
+          .poll(readMessageCount, { timeout: LIVE_TIMEOUT_MS })
+          .toBeGreaterThan(messagesBefore);
+        await page.clock.runFor(DEBOUNCE_BASE_MS + DEBOUNCE_JITTER_MS);
         await expect(row).toHaveCount(1);
         await expectNoReloadMarker(page);
         await expectNoErrorPage(page);
