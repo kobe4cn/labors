@@ -6563,6 +6563,50 @@ test.describe.serial("主链路", () => {
     await expect(title).toHaveValue("");
   });
 
+  // #3095：详情页「再发一单」入口放宽到本人所有状态的非过期单。夹具
+  // 单是 open（详情页入口语义上的「开放中」，已完成 / 已取消同一条
+  // canCopy 布尔），从详情页点链接进发布页，预填与 ?from= 直开一致；
+  // 日期 / 时段不预填。
+  test("详情页再发一单：本人 open 单点「Post a similar job」进发布页，预填内容、日期时段不跟着旧单（#3095）", async () => {
+    const page = requesterPage!;
+    const job = await publishE2eJob("requester-1", "E2E copy source job");
+    const tomorrowNz = (() => {
+      const [y, m, d] = localDayKey(new Date()).split("-").map(Number);
+      return new Date(Date.UTC(y, m - 1, d + 1)).toISOString().slice(0, 10);
+    })();
+
+    // 自己登录（写法同上面 #1157 的用例：单独 grep 跑这条用例时前面
+    // 的登录没跑，不能靠夹具的现成会话）。
+    await login(page, REQUESTER_PHONE, "/requester/jobs");
+    await page.goto(`/requester/jobs/${job.id}`);
+    const copyLink = page.getByRole("link", { name: "Post a similar job" });
+    await expect(copyLink).toBeVisible();
+    // 等浏览器真正完成跳转再查预填（e2e 假通过排除）。
+    const navigation = page.waitForURL(
+      `/requester/jobs/new?from=${job.id}`,
+    );
+    await copyLink.click();
+    await navigation;
+
+    const title = page.getByLabel("Job title");
+    await expect(title).toBeVisible();
+    await expect(title).toHaveValue("E2E copy source job");
+    await expect(page.getByLabel("Description")).toHaveValue(
+      "Job published by the e2e main-flow fixture.",
+    );
+    await expect(page.getByLabel("Street address")).toHaveValue(
+      "1 Smoke Test Lane",
+    );
+    // 日期 / 时段不按旧单预填：仍是发布页自己的 defaults（明天、
+    // 09:00–11:00，同上面 #637 用例的口径；旧单的时间窗是 now+24h+slot
+    // 序错开，时段几乎必然不是 09:00–11:00）。
+    await expect(page.getByLabel("Date", { exact: true })).toHaveValue(
+      tomorrowNz,
+    );
+    await expect(page.getByLabel("Start time")).toHaveValue("09:00");
+    await expect(page.getByLabel("End time")).toHaveValue("11:00");
+  });
+
   // Organization 名义的 Job（#767 拆 2+3，票面 Browser check）：admin
   // Member（requester-1）打开详情页能看到单子与 Organization 名，改价、
   // 取消都以 onBehalfOf 生效；非成员打开同一个 URL 与不存在的 id 一样

@@ -453,6 +453,17 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 链接。assignments 已由 loadRequesterJobAccess 带出，不另查库。
   const canRepublish =
     job.status === "expired" && access.onBehalfOf === undefined;
+  // 再发一单（#3095，ADR 0026：首发不做草稿，用复制旧单预填替代）：
+  // 本人的非过期单都给「再发一单」入口（发布页 ?from= 只比对归属、不看
+  // 状态，预填照常生效）。expired 排除——那张单已有「重新发布」链接
+  //（同一个 ?from= href），不重复；paymentFailed 排除——只读卡已有
+  // 一条不带 ?from= 的新单链接（#1414），同一页不出现两条去发布页的
+  // 链接；onBehalfOf 排除——Organization 名义的单发布页不会为 Member
+  // 预填，显示了就是空表单死链。纯布尔计算，不另查库。
+  const canCopy =
+    job.status !== "expired" &&
+    job.status !== "paymentFailed" &&
+    access.onBehalfOf === undefined;
   // 去付款（#1482）：只有本人的单且待付款才给按钮——付款页对 Organization
   // 名义的单一律 404（ADR 0007），Member 代看的单显示了就是死链；
   // paymentFailed 的单付款页不放行（302 回详情），同样不给。这里不再查
@@ -1514,6 +1525,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // useParams，渲染数据统一走 loader）。
     jobId: job.id,
     canRepublish,
+    // 再发一单（#3095）：只下发布尔值，不下发 Job（restricted 字段）。
+    canCopy,
     // 开工后放弃的提示数据（#1876）：null 是没有放弃（只显示链接），
     // processing 区分「已退回」与「处理中」两种提示文案。
     abandonedAfterStart: abandonedAfterStartHint,
@@ -2767,6 +2780,7 @@ export default function RequesterJobDetailPage() {
     originalAmounts,
     jobId,
     canRepublish,
+    canCopy,
     abandonedAfterStart,
     abandonedPaymentFeeCents,
     canPay,
@@ -4497,6 +4511,24 @@ export default function RequesterJobDetailPage() {
               </Button>
             </div>
           )}
+        </Card>
+      )}
+      {/* 再发一单（#3095，ADR 0026：首发不做草稿，用复制旧单预填替代）：
+          本人所有状态的非过期单都给一个次级链接，打开发布页并按这张旧单
+          预填（?from=，#637 的机制；日期 / 时段不预填）。expired（已有
+          「重新发布」）与 paymentFailed（#1414 只读卡已有不带 ?from= 的新
+          单链接）不显示，避免同一页两条去发布页的链接；Organization
+          Member 代看的单不显示（loader 的 canCopy 已挡，发布页不会为
+          Member 预填）。 */}
+      {canCopy && (
+        <Card>
+          <Button
+            as="link"
+            variant="secondary"
+            to={`/requester/jobs/new?from=${jobId}`}
+          >
+            {t(lang, "requester.jobDetail.copyJob.link")}
+          </Button>
         </Card>
       )}
       {/* 支付失败的单只读（#1414，#695 决定 Q2=A）：给提示、「从我的单里

@@ -1500,10 +1500,14 @@ describe("/requester/jobs/:jobId loader：重新发布（#637）", () => {
         refundedCents: number;
         notAutoRefundedCents: number;
       } | null;
+      canCopy: boolean;
     };
 
     expect(data.status).toBe("expired");
     expect(data.canRepublish).toBe(true);
+    // 过期单已有「重新发布」链接（同一个 ?from= href），canCopy 排除
+    // expired（#3095）：同一页不出现两条去发布页的链接。
+    expect(data.canCopy).toBe(false);
     // seedOpenJob 没有账本分录（没托管过钱）：放弃退款分录不存在，
     // 没有钱在途就不夸大成处理中（#1876，status 为 refunded）。
     expect(data.abandonedAfterStart).toEqual({
@@ -1726,7 +1730,7 @@ describe("/requester/jobs/:jobId loader：重新发布（#637）", () => {
     expect(data.abandonedAfterStart).toBeNull();
   });
 
-  it("open 的单：两者都 false", async () => {
+  it("open 的单：canRepublish / canPay 都 false，canCopy true（#3095）", async () => {
     const { requesterJobDetail, commitLogin } = await loadRoutes();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const job = await seedOpenJob(workerRouteState.repo!);
@@ -1734,7 +1738,7 @@ describe("/requester/jobs/:jobId loader：重新发布（#637）", () => {
 
     const data = (await requesterJobDetail.loader(
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
-    )) as { status: string; canRepublish: boolean; abandonedAfterStart: {
+    )) as { status: string; canRepublish: boolean; canCopy: boolean; abandonedAfterStart: {
         status: "refunded" | "processing" | "partial";
         refundedCents: number;
         notAutoRefundedCents: number;
@@ -1742,6 +1746,9 @@ describe("/requester/jobs/:jobId loader：重新发布（#637）", () => {
 
     expect(data.status).toBe("open");
     expect(data.canRepublish).toBe(false);
+    // 本人的非过期单都有「再发一单」入口（#3095）：发布页 ?from= 只比对
+    // 归属、不看状态，open 的单预填照常生效。
+    expect(data.canCopy).toBe(true);
     expect(data.abandonedAfterStart).toBeNull();
   });
 
@@ -1807,6 +1814,87 @@ describe("/requester/jobs/:jobId loader：重新发布（#637）", () => {
       refundedCents: 0,
       notAutoRefundedCents: 0,
     });
+  });
+
+  // #3095：Member 代看的非过期单也不给「再发一单」——发布页 ?from= 只按
+  // requesterId === user.id 预填，Organization 名义的单（requesterId 是
+  // org.id）Member 点了只会看到空表单。
+  it("Organization Member 代看 open 单：canCopy false（#3095）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    await repo.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const org = await seedOrganization(repo);
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: "requester-2",
+      role: "member",
+    });
+    const job = await marketplace.publishJob({
+      requesterId: org.id,
+      publishedBy: "requester-1",
+      title: "Garden tidy-up",
+      description: { text: "Mow the lawn", lang: "en" },
+      price: 12000,
+      categoryId: "general-repair",
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      address: {
+        street: "12 Main Street",
+        suburb: "Mt Wellington",
+        city: "Auckland",
+        postcode: "1060",
+      },
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-2");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { status: string; canRepublish: boolean; canCopy: boolean };
+
+    expect(data.status).toBe("open");
+    expect(data.canRepublish).toBe(false);
+    expect(data.canCopy).toBe(false);
+  });
+
+  // #3095：支付失败的单不给「再发一单」——那张只读卡已有一条不带 ?from=
+  // 的新单链接（#1414，故意不预填），canCopy 排除 paymentFailed，同一页
+  // 不出现两条去发布页的链接（本票 sandcastle:decided 拍板选 A）。
+  it("支付失败的单：canCopy false（#3095）", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    const job = await repo.saveJobAwaitingPayment(
+      {
+        requesterId: "requester-1",
+        title: "Fence painting",
+        description: { text: "Pay first", lang: "en" },
+        price: 50_000,
+        timeWindow: {
+          start: new Date("2027-01-08T20:00:00Z"),
+          end: new Date("2027-01-08T22:00:00Z"),
+        },
+        status: "open",
+        publishedAt: new Date("2027-01-04T00:00:00Z"),
+      },
+      { price: 50_000, fee: 2_500 },
+    );
+    await repo.settleJobPayment(job.id, "failed", []);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { status: string; canPay: boolean; canCopy: boolean };
+
+    expect(data.status).toBe("paymentFailed");
+    expect(data.canPay).toBe(false);
+    expect(data.canCopy).toBe(false);
   });
 });
 
