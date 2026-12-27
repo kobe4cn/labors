@@ -421,6 +421,19 @@ export interface LedgerRepository {
    */
   listGatewayRefundEvents(): Promise<GatewayRefundEventRecord[]>;
   /**
+   * 按 PaymentIntent 一次查出网关外退款事件（origin=external，#3127
+   * REF-036）：例如 Stripe 后台手工退款，不挂在任何退款分录上，发单方
+   * 详情页用它抵扣差额记录里「不会自动退回」的部分。只返回
+   * origin=external 且 paymentIntentId 在列表内的事件，状态不筛
+   * （succeeded 与否由调用方判断）。refundId 是主键、一个退款号只有一
+   * 行，status 就是最新状态，调用方不用另外去重。空列表（或整理后全是
+   * 非法形状的 id）直接返回空结果、不查库；查询次数不随全表数据量增长
+   * （#1101）。顺序不作约定。
+   */
+  listExternalGatewayRefundEvents(
+    paymentIntentIds: readonly string[],
+  ): Promise<GatewayRefundEventRecord[]>;
+  /**
    * 网关外退款登记（#1995）：一个事务里写 gateway_refund_registrations
    * 和 gateway_refunds（reference = 退款号，created_at = input.at）；
    * 带 shortfall 时（首次付款上的部分退款，#2274）同一事务再写

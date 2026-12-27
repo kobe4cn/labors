@@ -4084,6 +4084,42 @@ export class PostgresRepository implements Repository {
     }));
   }
 
+  async listExternalGatewayRefundEvents(
+    paymentIntentIds: readonly string[],
+  ): Promise<GatewayRefundEventRecord[]> {
+    // 非法 id 的整理见 plausibleIds（同 listGatewayRefundOutcomes）：
+    // 整理后为空就不发 SQL，inArray 空数组也生成不了合法的 IN 列表
+    const plausible = plausibleIds(paymentIntentIds);
+    if (plausible.length === 0) {
+      return [];
+    }
+    // 一条查询（#1101 查库次数约定：次数不随全表数据量增长），不加索
+    // 引、不加迁移（#3127：本 Job 差额分录的 PI 至多几笔）。顺序不是
+    // 契约的一部分，按 updatedAt 再按退款号排，与内存 fake 同口径
+    const rows = await this.db
+      .select()
+      .from(schema.gatewayRefundEvents)
+      .where(
+        and(
+          eq(schema.gatewayRefundEvents.origin, "external"),
+          inArray(schema.gatewayRefundEvents.paymentIntentId, plausible),
+        ),
+      )
+      .orderBy(
+        asc(schema.gatewayRefundEvents.updatedAt),
+        asc(schema.gatewayRefundEvents.refundId),
+      );
+    return rows.map((row) => ({
+      refundId: row.refundId,
+      paymentIntentId: row.paymentIntentId,
+      amount: row.amount,
+      origin: row.origin,
+      status: row.status,
+      recordedAt: row.recordedAt,
+      updatedAt: row.updatedAt,
+    }));
+  }
+
   async registerExternalRefund(
     input: ExternalRefundRegistration,
   ): Promise<ExternalRefundRegistrationResult> {

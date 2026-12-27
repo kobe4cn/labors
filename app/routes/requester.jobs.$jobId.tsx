@@ -70,6 +70,7 @@ import type {
 } from "../core/ports";
 import type { Cents } from "../core/money";
 import type {
+  GatewayRefundPartRecord,
   GatewayRefundRecord,
   GatewayRefundShortfallRecord,
 } from "../core/ports/ledger";
@@ -149,6 +150,7 @@ import {
   type RefundCardLine,
 } from "../requester/cancel-settlement";
 import { requesterDisputeView } from "../requester/dispute-status";
+import { offsetExternalRefunds } from "../requester/external-refund-offset";
 import { originalAmountsFor } from "../requester/original-amounts";
 import { parseRejectForm } from "../requester/reject-form";
 // 延长超上限的最晚时刻（#2816 X11）：maxReopenEnd 与 Core 校验同一来源，
@@ -306,11 +308,13 @@ async function acceptanceDistanceRow(
 
 /** 网关退款与差额记录（listGatewayRefundOutcomes 的返回，#1873），加上
  * 按资金来源拆退的 parts 按 ledgerEntryId 汇总的合计（#2090：有 Top-up
- * 的 Job 只写 parts、不写 refunds）。 */
+ * 的 Job 只写 parts、不写 refunds）；parts 原始行也留着——抵扣网关外
+ * 退款时要按 reference 排除财务已登记的（#3127）。 */
 interface GatewayRefundOutcomes {
   readonly refunds: readonly GatewayRefundRecord[];
   readonly shortfalls: readonly GatewayRefundShortfallRecord[];
   readonly partsCentsByEntry: ReadonlyMap<string, Cents>;
+  readonly parts: readonly GatewayRefundPartRecord[];
 }
 
 /**
@@ -337,6 +341,20 @@ function refundLineOf(
       ? undefined
       : outcomes.partsCentsByEntry.get(line.ledgerEntryId),
   );
+}
+
+/** 一条退款分录配对的差额分录上的 PaymentIntent（#3127）：网关外退款按
+ * 它抵扣该行差额。配对口径与 refundLineOf 相同（按 ledgerEntryId）；没
+ * 有差额记录或分录 id 未知时为 null，抵扣函数对这样的行原样返回。 */
+function shortfallIntentOf(
+  line: RefundCardLine,
+  outcomes: GatewayRefundOutcomes,
+): string | null {
+  return line.ledgerEntryId === undefined
+    ? null
+    : (outcomes.shortfalls.find(
+          (record) => record.ledgerEntryId === line.ledgerEntryId,
+        )?.paymentIntentId ?? null);
 }
 
 // 取消确认框正文（#2810）按「这次实际要付的 Call-out Fee 是否大于 0」
@@ -700,19 +718,76 @@ export async function loader({ request, params }: Route.LoaderArgs) {
               (partsCentsByEntry.get(part.ledgerEntryId) ?? 0) + part.amount,
             );
           }
-          return { refunds, shortfalls, partsCentsByEntry };
+          return { refunds, shortfalls, partsCentsByEntry, parts };
         })()
-      : { refunds: [], shortfalls: [], partsCentsByEntry: new Map() };
+      : { refunds: [], shortfalls: [], partsCentsByEntry: new Map(), parts: [] };
+  // 网关外退款抵扣差额（#3127，REF-036，方案 A）：取消前有人在 Stripe
+  // 后台对该单的 PaymentIntent 做了退款（origin=external，不挂在退款分
+  // 录上），取消后派发按可退余额封顶、只退了剩余部分，其余写成差额
+  // 记录——这部分发单方实际已拿回，按退款卡行序（Job price → Service
+  // Fee → Payment Fee）把各行差额抵扣成「已退」，抵扣后仍剩的才显示
+  // 「不会自动退回」，与 Stripe 实际到账、运营 Totals 一致。只在退款卡
+  // 有差额记录时才查（没有差额就没有要抵扣的，现有查库次数不变），
+  // 一次查询、只按本 Job 差额分录的 PI（次数不随全表增长，#1101）。
+  const externalByIntent = new Map<string, Cents>();
+  if (refundCard !== null && outcomes.shortfalls.length > 0) {
+    // 财务已登记的网关外退款（registerExternalRefund，#2093/#2274）会
+    // 写 gateway_refunds / gateway_refund_parts，reference 就是退款号，
+    // 金额已经算进该行「已退」，不能重复计算。webhook 可能被伪造或金
+    // 额偏大：只认 succeeded，每行封顶到本行差额（抵扣函数里做）。
+    const alreadyCounted = new Set([
+      ...outcomes.refunds.map((record) => record.reference),
+      ...outcomes.parts.map((part) => part.reference),
+    ]);
+    const events = await repo.listExternalGatewayRefundEvents([
+      ...new Set(outcomes.shortfalls.map((s) => s.paymentIntentId)),
+    ]);
+    for (const event of events) {
+      if (event.status !== "succeeded" || alreadyCounted.has(event.refundId)) {
+        continue;
+      }
+      externalByIntent.set(
+        event.paymentIntentId,
+        (externalByIntent.get(event.paymentIntentId) ?? 0) + event.amount,
+      );
+    }
+  }
   const refund =
     refundCard === null
       ? null
-      : {
-          jobPrice: refundLineOf(refundCard.jobPrice, outcomes),
-          serviceFee: refundLineOf(refundCard.serviceFee, outcomes),
-          // 支付手续费随整单退款一起退（ADR 0033，#2996）：旧单没有
-          // 这笔分录时三格都是 0，页面不显示第三行。
-          paymentFee: refundLineOf(refundCard.paymentFee, outcomes),
-        };
+      : (() => {
+          // 三行按退款卡行序（Job price → Service Fee → Payment Fee）
+          // 依次抵扣；每个 PI 的剩余额度在行间递减（offsetExternalRefunds
+          // 的纯函数语义）。没有网关外退款时 externalByIntent 为空、
+          // 三行原样返回，与既有行为一致。
+          const [jobPrice, serviceFee, paymentFee] = offsetExternalRefunds(
+            [
+              {
+                display: refundLineOf(refundCard.jobPrice, outcomes),
+                paymentIntentId: shortfallIntentOf(
+                  refundCard.jobPrice,
+                  outcomes,
+                ),
+              },
+              {
+                display: refundLineOf(refundCard.serviceFee, outcomes),
+                paymentIntentId: shortfallIntentOf(
+                  refundCard.serviceFee,
+                  outcomes,
+                ),
+              },
+              {
+                display: refundLineOf(refundCard.paymentFee, outcomes),
+                paymentIntentId: shortfallIntentOf(
+                  refundCard.paymentFee,
+                  outcomes,
+                ),
+              },
+            ],
+            externalByIntent,
+          );
+          return { jobPrice, serviceFee, paymentFee };
+        })();
   // 开始前放弃退回的 Variation 三项按网关结果拆三格（#3049）：每组一次
   // 放弃，三行各自拆（写法同上面的退款卡）；金额与分录 id 都取自分组
   //（refundLineDisplay 只拆状态，不动金额），合计是三条分录金额之和，

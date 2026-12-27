@@ -12256,6 +12256,46 @@ export function repositoryContract(
         ]);
       });
 
+      // #3127（REF-036）：发单方详情页用本 Job PI 上的网关外退款抵扣
+      // 差额，按 PI 一次查出，不查全表。状态不筛（succeeded 与否由调用
+      // 方判断，路由只认 succeeded）。
+      it("listExternalGatewayRefundEvents 只返回给定 PI 的 external 事件：别的 PI 不串、platform 不返回", async () => {
+        const onIntent = refundEvent("re_ext_pi1", {
+          origin: "external",
+          status: "pending",
+        });
+        const onOtherIntent = refundEvent("re_ext_pi2", {
+          paymentIntentId: "pi_test_2",
+          origin: "external",
+        });
+        const platform = refundEvent("re_platform_pi1");
+        await repo.recordGatewayRefundEvent(onIntent);
+        await repo.recordGatewayRefundEvent(onOtherIntent);
+        await repo.recordGatewayRefundEvent(platform);
+
+        expect(
+          await repo.listExternalGatewayRefundEvents(["pi_test_1"]),
+        ).toEqual([eventRecord(onIntent)]);
+        // 两个 PI 一起查
+        const listed = [
+          ...(await repo.listExternalGatewayRefundEvents([
+            "pi_test_1",
+            "pi_test_2",
+          ])),
+        ].sort((a, b) => a.refundId.localeCompare(b.refundId));
+        expect(listed).toEqual([
+          eventRecord(onIntent),
+          eventRecord(onOtherIntent),
+        ]);
+      });
+
+      it("listExternalGatewayRefundEvents 空列表直接返回空结果", async () => {
+        await repo.recordGatewayRefundEvent(
+          refundEvent("re_ext_empty", { origin: "external" }),
+        );
+        expect(await repo.listExternalGatewayRefundEvents([])).toEqual([]);
+      });
+
       it("同一 refundId 再写只更新 status：返回之前的 status，origin / amount / payment_intent_id 不改", async () => {
         const input = refundEvent("re_1");
         await repo.recordGatewayRefundEvent(input);

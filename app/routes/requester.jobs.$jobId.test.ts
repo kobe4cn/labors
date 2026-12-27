@@ -5097,6 +5097,230 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     });
   });
 
+  // #3127（REF-036）：取消前有人在 Stripe 后台对该单的 PaymentIntent
+  // 做了退款（origin=external，不挂在退款分录上），取消后派发按 PI 可
+  // 退余额封顶、只退了剩下的部分，其余写成差额记录。发单方实际已拿回，
+  // 差额按退款卡行序抵扣成「已退」。
+  /** j029 形状的差额记录：平台派发按可退余额封顶只退出去 1300，三行
+   *  各有差额（Job price 12000 / Service Fee 600 / Payment Fee 370）。 */
+  async function recordJ029Shortfalls(
+    jobId: string,
+    priceEntryId: string,
+    feeEntryId: string,
+    paymentFeeEntryId: string,
+  ) {
+    const repo = workerRouteState.repo!;
+    for (const [ledgerEntryId, refundedAmount, shortfall] of [
+      [priceEntryId, 1300, 10700],
+      [feeEntryId, 0, 600],
+      [paymentFeeEntryId, 0, 370],
+    ] as const) {
+      await repo.recordGatewayRefundShortfall({
+        ledgerEntryId,
+        jobId,
+        paymentIntentId: "pi_1",
+        entryAmount: refundedAmount + shortfall,
+        refundedAmount,
+        shortfall,
+      });
+    }
+  }
+
+  it("网关外 succeeded 退款抵扣差额：三行都已退、没有 will not be refunded，已退合计 = 平台派发 + 网关外退款（#3127，j029 形状）", async () => {
+    const { requesterJobDetail, cookie, jobId, priceEntryId, feeEntryId, paymentFeeEntryId } =
+      await cancelledWithRefundEntryIds();
+    await recordJ029Shortfalls(jobId, priceEntryId, feeEntryId, paymentFeeEntryId);
+    // 取消前有人在 Stripe 后台网关外退了 11670（webhook 落 origin=
+    // external，不挂在退款分录上），额度正好覆盖三行差额 10700 + 600 + 370
+    await workerRouteState.repo!.recordGatewayRefundEvent({
+      refundId: "re_external_dashboard",
+      paymentIntentId: "pi_1",
+      amount: 11670,
+      origin: "external",
+      status: "succeeded",
+      at: new Date("2026-12-18T00:00:00Z"),
+    });
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    )) as { refund: RefundCardData | null };
+
+    expect(data.refund).toEqual({
+      jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
+      serviceFee: { refundedCents: 600, processingCents: 0, notAutoRefundedCents: 0 },
+      paymentFee: { refundedCents: 370, processingCents: 0, notAutoRefundedCents: 0 },
+    });
+    // 已退合计与实际到账一致：平台派发 1300 + 网关外 11670
+    expect(
+      data.refund!.jobPrice.refundedCents +
+        data.refund!.serviceFee.refundedCents +
+        data.refund!.paymentFee.refundedCents,
+    ).toBe(1300 + 11670);
+  });
+
+  it.each(["pending", "requires_action", "failed", "canceled"] as const)(
+    "网关外退款最新状态是 %s：还没退到账，差额显示与没有网关外退款时一致（#3127，#2975 方案 A 不变）",
+    async (status) => {
+      const { requesterJobDetail, cookie, jobId, priceEntryId, feeEntryId, paymentFeeEntryId } =
+        await cancelledWithRefundEntryIds();
+      await recordJ029Shortfalls(jobId, priceEntryId, feeEntryId, paymentFeeEntryId);
+      await workerRouteState.repo!.recordGatewayRefundEvent({
+        refundId: "re_external_unsettled",
+        paymentIntentId: "pi_1",
+        amount: 11670,
+        origin: "external",
+        status,
+        at: new Date("2026-12-18T00:00:00Z"),
+      });
+
+      const data = (await requesterJobDetail.loader(
+        getDetailLoaderArgs(jobId, { Cookie: cookie }),
+      )) as { refund: RefundCardData | null };
+
+      // 与现在一致：已退只有平台派发的 1300，其余按终态「不会自动退回」
+      expect(data.refund).toEqual({
+        jobPrice: { refundedCents: 1300, processingCents: 0, notAutoRefundedCents: 10700 },
+        serviceFee: { refundedCents: 0, processingCents: 0, notAutoRefundedCents: 600 },
+        paymentFee: { refundedCents: 0, processingCents: 0, notAutoRefundedCents: 370 },
+      });
+    },
+  );
+
+  it("网关外退款的退款号等于已登记 gateway_refunds 的 reference：不重复计算（#3127）", async () => {
+    // 财务已登记的网关外退款（#2093）写 gateway_refunds（reference =
+    // 退款号）+ 差额记录，4000 已经算进该行「已退」；同一退款号的事件
+    // 也是 origin=external、succeeded，不能再抵一次。
+    const { requesterJobDetail, cookie, jobId, priceEntryId } =
+      await cancelledWithRefundEntryIds();
+    const repo = workerRouteState.repo!;
+    await repo.recordGatewayRefund({
+      ledgerEntryId: priceEntryId,
+      jobId,
+      paymentIntentId: "pi_1",
+      amount: 4000,
+      reference: "re_ext_registered",
+    });
+    await repo.recordGatewayRefundShortfall({
+      ledgerEntryId: priceEntryId,
+      jobId,
+      paymentIntentId: "pi_1",
+      entryAmount: 12000,
+      refundedAmount: 4000,
+      shortfall: 8000,
+    });
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_ext_registered",
+      paymentIntentId: "pi_1",
+      amount: 4000,
+      origin: "external",
+      status: "succeeded",
+      at: new Date("2026-12-18T00:00:00Z"),
+    });
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    )) as { refund: RefundCardData | null };
+
+    // 重复计算的话已退会变成 8000、差额只剩 4000
+    expect(data.refund!.jobPrice).toEqual({
+      refundedCents: 4000,
+      processingCents: 0,
+      notAutoRefundedCents: 8000,
+    });
+  });
+
+  it("网关外退款的退款号等于已登记 part 的 reference：不重复计算（#3127）", async () => {
+    // 拆分路径登记的（registerExternalRefundPart，#2274）：part 的
+    // reference 也是退款号，同样不能抵到别的行上。
+    const { requesterJobDetail, cookie, jobId, priceEntryId, feeEntryId } =
+      await cancelledWithRefundEntryIds();
+    const repo = workerRouteState.repo!;
+    await repo.recordGatewayRefundShortfall({
+      ledgerEntryId: priceEntryId,
+      jobId,
+      paymentIntentId: "pi_1",
+      entryAmount: 12000,
+      refundedAmount: 0,
+      shortfall: 12000,
+    });
+    await recordPart(feeEntryId, jobId, "pi_1", 600);
+    await repo.recordGatewayRefundEvent({
+      refundId: `re_${feeEntryId}_pi_1`,
+      paymentIntentId: "pi_1",
+      amount: 600,
+      origin: "external",
+      status: "succeeded",
+      at: new Date("2026-12-18T00:00:00Z"),
+    });
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    )) as { refund: RefundCardData | null };
+
+    // 600 已算进 serviceFee 行（parts 合计已退），不再抵到价格行的差额上：
+    // 重复计算的话 jobPrice 会变成 {600, 0, 11400}
+    expect(data.refund).toEqual({
+      jobPrice: { refundedCents: 0, processingCents: 0, notAutoRefundedCents: 12000 },
+      serviceFee: { refundedCents: 600, processingCents: 0, notAutoRefundedCents: 0 },
+      paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
+    });
+  });
+
+  it("有网关外退款抵扣时 loader 数据里也没有网关原始字段（#3127）", async () => {
+    const { requesterJobDetail, cookie, jobId, priceEntryId, feeEntryId, paymentFeeEntryId } =
+      await cancelledWithRefundEntryIds();
+    await recordJ029Shortfalls(jobId, priceEntryId, feeEntryId, paymentFeeEntryId);
+    await workerRouteState.repo!.recordGatewayRefundEvent({
+      refundId: "re_external_leak_probe",
+      paymentIntentId: "pi_1",
+      amount: 11670,
+      origin: "external",
+      status: "succeeded",
+      at: new Date("2026-12-18T00:00:00Z"),
+    });
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    )) as { refund: RefundCardData | null };
+
+    // 退款卡只有三格金额：内部字样与退款号都不下发（loader 数据里
+    // originalAmounts 含「original」子串，「origin」只在退款卡子树上查）
+    const refundJson = JSON.stringify(data.refund);
+    expect(refundJson).not.toContain("refundId");
+    expect(refundJson).not.toContain("paymentIntentId");
+    expect(refundJson).not.toContain("origin");
+    expect(refundJson).not.toContain("re_external_leak_probe");
+    // 别的区块也没有把内部字样带出去
+    const dataJson = JSON.stringify(data);
+    expect(dataJson).not.toContain("paymentIntentId");
+    expect(dataJson).not.toContain("refundId");
+  });
+
+  it("有差额记录的退款卡查库次数：listExternalGatewayRefundEvents 恰好 1 次、全表 listGatewayRefundEvents 0 次（#3127）", async () => {
+    // 造数（含差额与网关外事件）之后才换计数代理，计数只算 loader 的查询
+    const { requesterJobDetail, cookie, jobId, priceEntryId, feeEntryId, paymentFeeEntryId } =
+      await cancelledWithRefundEntryIds();
+    await recordJ029Shortfalls(jobId, priceEntryId, feeEntryId, paymentFeeEntryId);
+    await workerRouteState.repo!.recordGatewayRefundEvent({
+      refundId: "re_external_counted",
+      paymentIntentId: "pi_1",
+      amount: 11670,
+      origin: "external",
+      status: "succeeded",
+      at: new Date("2026-12-18T00:00:00Z"),
+    });
+
+    const repoCounted = countingProxy(workerRouteState.repo!);
+    workerRouteState.repo = repoCounted.proxy;
+
+    await requesterJobDetail.loader(getDetailLoaderArgs(jobId, { Cookie: cookie }));
+
+    // 只按本 Job 差额分录的 PI 一次查询，次数不随全表数据量增长（#1101）
+    expect(repoCounted.calls.listExternalGatewayRefundEvents).toBe(1);
+    // countingProxy 只记调用过的方法：断言 0 时取 ?? 0。
+    expect(repoCounted.calls.listGatewayRefundEvents ?? 0).toBe(0);
+  });
+
   /** Grab 后取消一张单并返回退款分录（memo "Refund"）的 id，供按
    *  ledgerEntryId 造网关退款 / 差额记录（#1876）。没 Check-in 就取消：
    *  托管净额 12000 一笔退回（Call-out Fee 为 0 不写分录）。 */
@@ -5504,6 +5728,8 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     );
 
     expect(repoCounted.calls.getJobPayment).toBe(1);
+    // 没有差额记录就不查网关外事件（#3127）：现有查库次数不变
+    expect(repoCounted.calls.listExternalGatewayRefundEvents ?? 0).toBe(0);
   });
 
   it("Grab 后取消的单查库次数：listGatewayRefundOutcomes、listGatewayRefundParts 各恰好 1 次（#1876、#2090）", async () => {
