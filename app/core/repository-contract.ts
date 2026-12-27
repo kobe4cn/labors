@@ -10527,12 +10527,15 @@ export function repositoryContract(
           offlineInput(entryB, "job-got-list-b"),
         );
 
-        // 按 jobIds 一次查出：字段逐项一致，别的 Job 的登记不混进来
+        // 按 jobIds 一次查出：字段逐项一致，别的 Job 的登记不混进来（顺序
+        // 不是契约的一部分，两边都按 jobId 排序再比）
         expect(
-          await repo.listGuaranteeOfflineTransfers([
-            "job-got-list-a",
-            "job-got-list-b",
-          ]),
+          (
+            await repo.listGuaranteeOfflineTransfers([
+              "job-got-list-a",
+              "job-got-list-b",
+            ])
+          ).sort((a, b) => a.jobId.localeCompare(b.jobId)),
         ).toEqual([
           offlineInput(entryA, "job-got-list-a"),
           offlineInput(entryB, "job-got-list-b"),
