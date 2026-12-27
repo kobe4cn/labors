@@ -1387,12 +1387,16 @@ describePg("PostgresRepository 契约", () => {
       paymentFee: { bps: 400, fixed: 8 },
     });
 
-    // 清库不走行级触发器：TRUNCATE 在事务里可执行，ROLLBACK 还原行
-    await pool.query("BEGIN");
+    // 清库不走行级触发器：TRUNCATE 在事务里可执行，ROLLBACK 还原行。
+    // 必须用同一条连接：pool.query 每次可能拿到不同连接，TRUNCATE 落到
+    // 事务外会自动提交，把共享库的整张表（含 initial）真清掉。
+    const client = await pool.connect();
     try {
-      await pool.query("TRUNCATE fee_rate_schedules");
+      await client.query("BEGIN");
+      await client.query("TRUNCATE fee_rate_schedules");
     } finally {
-      await pool.query("ROLLBACK");
+      await client.query("ROLLBACK");
+      client.release();
     }
     const after = await repo.listFeeRateSchedules();
     expect(
