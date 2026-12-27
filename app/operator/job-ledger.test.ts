@@ -976,7 +976,7 @@ describe("jobLedgerRows：网关退款状态", () => {
   });
 
   it("退款号在网关外事件集合里：网关外登记（覆盖已退状态）", () => {
-    const { rows } = jobLedgerRows(
+    const { rows, totals } = jobLedgerRows(
       JOB,
       [REFUND_ENTRY],
       {
@@ -997,6 +997,9 @@ describe("jobLedgerRows：网关退款状态", () => {
     );
 
     expect(rows[0]!.refund).toMatchObject({ state: "external" });
+    // 网关外 succeeded 退款计入已退、不进失败合计（LEDG-005）。
+    expect(totals.refundedCents).toBe(12000);
+    expect(totals.refundFailedCents).toBe(0);
   });
 
   it("别条分录的网关外事件不串到这条上", () => {
