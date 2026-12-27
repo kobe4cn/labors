@@ -38,6 +38,14 @@ const zhCN: Record<keyof typeof enWorkerAutoGrab, string> = {
   "worker.autoGrab.field.startTime": "开始时间",
   "worker.autoGrab.field.endTime": "结束时间",
   "worker.autoGrab.field.timeHelp": "24 小时制 HH:MM，Pacific/Auckland 本地时间。",
+  // 时段模式（#3114）：跟随可工作时间（Availability）或自定义每周时段。
+  "worker.autoGrab.slotMode.follow": "跟随我的可工作时间",
+  "worker.autoGrab.slotMode.custom": "自定义",
+  "worker.autoGrab.slotMode.edit": "修改",
+  "worker.autoGrab.slotMode.followMissing":
+    "你还没设置可工作时间，跟随时不限时段",
+  // 摘要里同一天多段之间的分隔符。
+  "worker.autoGrab.slotMode.summaryJoiner": "、",
   // 与平台上限的关系
   "worker.autoGrab.field.dailyCap": "每天自动抢单上限",
   "worker.autoGrab.field.dailyCapHelp": "每天最多自动抢这么多单；平台上限是 {cap}。",

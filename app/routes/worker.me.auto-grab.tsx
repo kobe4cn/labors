@@ -1,17 +1,21 @@
 // Worker 的 Auto-Grab Rule 设置页 /worker/me/auto-grab（#1907，#1113 拆
 // 3/5，ADR 0014）：从「我的」页进入，看当前规则（没存过显示默认值）、
 // 改条件保存。规则内容（Category 资格、时段、与平台上限的关系）的校验
-// 全部走 #1906 的 parseAutoGrabRuleForm，本页不另写规则；启停开关
+// 全部走 #1906 的 parseAutoGrabRuleForm，本页不另写规则；时段模式
+// （#3114）选「跟随我的可工作时间」/「自定义」，跟随时 parse 忽略表单
+// 里的星期与时段、取库里规则的原值（没存过用默认时段），loader 并发查
+// 一次可工作时间把摘要按语言拼好下发；启停开关
 // （#1908）走 parseAutoGrabEnabled + decideAutoGrabEnabled：没资格的
 // Worker 不能从关改开（资格在 action 里重新算，不信表单与 loader 下发
 // 的值），「已暂停」不存字段——规则启用且资格不足时由 loader 实时算出。
 // 保存成功提示靠 URL 参数（?saved=1，多实例约束不能用进程内 flash，
 // 写法同 operator.open-phases）；400 时用 action 回填的 values 渲染，
 // 库里保持旧值。workerId 只取会话里的 user.id，绝不从表单读。
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   data,
   Form,
+  Link,
   redirect,
   useActionData,
   useLoaderData,
@@ -38,12 +42,14 @@ import { t, categoryDisplayName, type Lang } from "../i18n";
 import { getLang } from "../i18n/lang.server";
 import { fillTemplate } from "../i18n/template";
 import {
+  DEFAULT_AUTO_GRAB_WINDOW,
   decideAutoGrabEnabled,
   parseAutoGrabEnabled,
   parseAutoGrabRuleForm,
   type AutoGrabRuleError,
   type AutoGrabRuleField,
 } from "../worker/auto-grab-rule-form";
+import { summarizeWeekly } from "../worker/availability-summary";
 import { Button } from "../ui/button";
 import { Card, CardTitle } from "../ui/card";
 import { Field, Input } from "../ui/field";
@@ -63,10 +69,12 @@ function centsToMinPriceInput(cents: number): string {
 }
 
 /**
- * 当前规则（或没存过时的默认值）转成表单值。默认值（票面）：不选
- * Category、地区方式 Service Area、最低价格 0、周一至周五 09:00–17:00、
- * 每天上限与间隔取平台参数。也接受 parse 成功的规则（不带 workerId /
- * enabled，#1908 的 400 回填用）——本函数只用规则内容字段。
+ * 当前规则（或没存过时的默认值）转成表单值。默认值（票面）：时段模式
+ * 跟随可工作时间（#3114）、不选 Category、地区方式 Service Area、最低
+ * 价格 0、周一至周五 09:00–17:00（DEFAULT_AUTO_GRAB_WINDOW，与 parse
+ * 在跟随模式写进规则的一致）、每天上限与间隔取平台参数。也接受 parse
+ * 成功的规则（不带 workerId / enabled，#1908 的 400 回填用）——本函数
+ * 只用规则内容字段。
  */
 function ruleToFormValues(
   rule: Omit<AutoGrabRule, "workerId" | "enabled"> | AutoGrabRule | undefined,
@@ -74,18 +82,22 @@ function ruleToFormValues(
 ): FormValues {
   if (rule === undefined) {
     return {
+      slotMode: "availability",
       categoryIds: [],
       areaMode: "serviceArea",
       maxDistanceKm: "",
       minPrice: "0",
-      days: ["1", "2", "3", "4", "5"],
-      startTime: "09:00",
-      endTime: "17:00",
+      days: DEFAULT_AUTO_GRAB_WINDOW.days.map(String),
+      startTime: DEFAULT_AUTO_GRAB_WINDOW.startTime,
+      endTime: DEFAULT_AUTO_GRAB_WINDOW.endTime,
       dailyCap: String(config.dailyCap),
       minIntervalMinutes: String(config.minIntervalMinutes),
     };
   }
   return {
+    // 库里读回总是带值（#3110：存量行 custom）；parse 成功的规则也显式
+    // 带。兜底 custom 只为类型收窄，不改变读回形态。
+    slotMode: rule.slotMode ?? "custom",
     categoryIds: [...rule.categoryIds].sort(),
     areaMode: rule.areaMode,
     maxDistanceKm: rule.maxDistanceKm === undefined ? "" : String(rule.maxDistanceKm),
@@ -143,16 +155,29 @@ export async function loader({ request }: Route.LoaderArgs) {
   const user = await requireRole(request, "worker");
   const lang = await getLang(request);
   const repo = getServerRepository();
-  const [{ config, categories, qualifiedIds, score, eligibility }, rule, profile] =
-    await Promise.all([
-      qualification(repo, user.id),
-      repo.getAutoGrabRule(user.id),
-      repo.getWorkerProfile(user.id),
-    ]);
+  const [
+    { config, categories, qualifiedIds, score, eligibility },
+    rule,
+    profile,
+    availability,
+  ] = await Promise.all([
+    qualification(repo, user.id),
+    repo.getAutoGrabRule(user.id),
+    repo.getWorkerProfile(user.id),
+    // 可工作时间摘要（#3114）：跟随模式时展示，按主键多查一次，查库
+    // 次数仍是常数。
+    repo.getWorkerAvailability(user.id),
+  ]);
   const categoryById = new Map<string, Category>();
   for (const category of categories) {
     categoryById.set(category.id, category);
   }
+  // 摘要在服务端按语言拼好整行字符串（星期名用 worker.autoGrab.day.*，
+  // 与可工作时间设置页同一组 key），组件只渲染列表。没存过或 weekly 为
+  // 空（与不限制等价）下发空数组，页面显示「未设置」提示。
+  const dayLabels = new Map<number, string>(
+    DAY_ORDER.map((day) => [day, t(lang, `worker.autoGrab.day.${day}`)] as const),
+  );
   return {
     lang,
     // 保存成功的提示靠 URL 参数（多实例约束，写法同 operator.open-phases）。
@@ -165,6 +190,11 @@ export async function loader({ request }: Route.LoaderArgs) {
       name: categoryDisplayName(lang, categoryById.get(id) ?? { id }),
     })),
     values: ruleToFormValues(rule, config),
+    weekly: summarizeWeekly(
+      availability?.weekly ?? [],
+      (day) => dayLabels.get(day) ?? String(day),
+      t(lang, "worker.autoGrab.slotMode.summaryJoiner"),
+    ),
     config,
     // 启停开关（#1908）：库里 enabled（没存过 false）是 checkbox 的
     // 初值，也是「没资格且未启用才禁用」的判断；「已暂停」不存字段，
@@ -199,6 +229,9 @@ export async function action({ request }: Route.ActionArgs) {
   const parsed = parseAutoGrabRuleForm(form, {
     config,
     qualifiedCategoryIds: new Set(qualifiedIds),
+    // 跟随模式（#3114）从既有规则取时段原值：上面已读到的 existing，
+    // 不另查库。
+    previous: existing,
   });
   const enabledParsed = parseAutoGrabEnabled(form);
   if (!parsed.ok || !enabledParsed.ok) {
@@ -249,12 +282,17 @@ export function meta({ loaderData }: Route.MetaArgs) {
 /** 星期复选框的固定展示顺序（0=周日 … 6=周六）。 */
 const DAY_OPTIONS = ["0", "1", "2", "3", "4", "5", "6"] as const;
 
+/** 摘要的七天顺序（#3114）：周一排第一、周日排最后；字面量联合让
+ * t 的 key 参数收窄到真实存在的键（同可工作时间设置页的 DAY_ORDER）。 */
+const DAY_ORDER = [1, 2, 3, 4, 5, 6, 0] as const;
+
 export default function WorkerAutoGrabPage() {
   const {
     lang,
     saved,
     categories,
     values: loaderValues,
+    weekly,
     config,
     serviceArea,
     enabled,
@@ -281,6 +319,18 @@ export default function WorkerAutoGrabPage() {
   const [areaMode, setAreaMode] = useState(() =>
     str(filled, "areaMode") === "maxDistance" ? "maxDistance" : "serviceArea",
   );
+  // 时段模式（#3114）：跟随可工作时间或自定义。初值来自当前规则 / 400
+  // 回填（枚举外值一律回落「跟随」——没存过规则时的默认）。
+  const [slotMode, setSlotMode] = useState<"custom" | "availability">(() =>
+    str(filled, "slotMode") === "custom" ? "custom" : "availability",
+  );
+  // 自定义输入的收起要等水合（票面「无 JS 时仍可见但被忽略」）：SSR
+  // 始终渲染星期与起止时间（跟随模式下服务端会忽略它们），水合后才按
+  // 选中的模式收起。地区卡片按条件不渲染的写法不能照抄——SSR 会直接
+  // 不输出这些输入，无 JS 的表单就提交不了自定义时段了。
+  const [hydrated, setHydrated] = useState(false);
+  useEffect(() => setHydrated(true), []);
+  const collapseCustomSlots = hydrated && slotMode === "availability";
   const serviceAreaHelp =
     serviceArea === null
       ? t(lang, "worker.autoGrab.areaMode.serviceAreaMissing")
@@ -487,64 +537,124 @@ export default function WorkerAutoGrabPage() {
             </Field>
           </div>
         </Card>
-        {/* 可接单时段：星期复选框 + 起止时间。 */}
+        {/* 可接单时段（#3114）：模式单选 +（自定义时）星期与起止时间。
+            单选组写法同地区卡片。 */}
         <Card>
           <CardTitle>{t(lang, "worker.autoGrab.section.schedule")}</CardTitle>
           <fieldset className="mt-4">
-            <legend className="block text-sm font-medium">
-              {t(lang, "worker.autoGrab.field.days")}
+            <legend className="sr-only">
+              {t(lang, "worker.autoGrab.section.schedule")}
             </legend>
-            <div className="mt-2 flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:gap-x-6">
-              {DAY_OPTIONS.map((day) => (
-                <label
-                  key={day}
-                  className="flex min-h-11 items-center gap-2 text-sm"
-                >
-                  <input
-                    type="checkbox"
-                    name="days"
-                    value={day}
-                    defaultChecked={strArray(filled, "days").includes(day)}
-                    className="size-4 accent-primary"
-                  />
-                  {t(lang, `worker.autoGrab.day.${day}`)}
-                </label>
-              ))}
+            <div className="flex flex-col gap-2">
+              <label className="flex min-h-11 items-center gap-2 text-sm">
+                <input
+                  type="radio"
+                  name="slotMode"
+                  value="availability"
+                  checked={slotMode === "availability"}
+                  onChange={() => setSlotMode("availability")}
+                  className="size-4 accent-primary"
+                />
+                {t(lang, "worker.autoGrab.slotMode.follow")}
+              </label>
+              {slotMode === "availability" && (
+                <div className="ml-6">
+                  {weekly.length === 0 ? (
+                    <p className="text-[13px] text-muted-foreground">
+                      {t(lang, "worker.autoGrab.slotMode.followMissing")}
+                    </p>
+                  ) : (
+                    <ul className="text-[13px] text-muted-foreground">
+                      {weekly.map((line) => (
+                        <li key={line}>{line}</li>
+                      ))}
+                    </ul>
+                  )}
+                  <Link
+                    to="/worker/me/availability"
+                    className="text-[13px] font-medium text-primary underline underline-offset-2"
+                  >
+                    {t(lang, "worker.autoGrab.slotMode.edit")}
+                  </Link>
+                </div>
+              )}
+              <label className="flex min-h-11 items-center gap-2 text-sm">
+                <input
+                  type="radio"
+                  name="slotMode"
+                  value="custom"
+                  checked={slotMode === "custom"}
+                  onChange={() => setSlotMode("custom")}
+                  className="size-4 accent-primary"
+                />
+                {t(lang, "worker.autoGrab.slotMode.custom")}
+              </label>
             </div>
-            {errorFor("days") !== undefined && (
+            {errorFor("slotMode") !== undefined && (
               <p className="mt-1.5 text-[13px] text-destructive">
-                {errorFor("days")}
+                {errorFor("slotMode")}
               </p>
             )}
           </fieldset>
-          <div className="mt-4 grid gap-4 sm:grid-cols-2">
-            <Field
-              label={t(lang, "worker.autoGrab.field.startTime")}
-              help={t(lang, "worker.autoGrab.field.timeHelp")}
-              error={errorFor("startTime")}
-            >
-              {(control) => (
-                <Input
-                  {...control}
-                  name="startTime"
-                  maxLength={5}
-                  defaultValue={str(filled, "startTime")}
-                />
+          {/* 自定义的星期与起止时间：始终渲染（无 JS 时仍可见，跟随模式
+              下服务端忽略它们），水合后才按选中的模式收起。 */}
+          <div className={collapseCustomSlots ? "hidden" : undefined}>
+            <fieldset className="mt-4">
+              <legend className="block text-sm font-medium">
+                {t(lang, "worker.autoGrab.field.days")}
+              </legend>
+              <div className="mt-2 flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:gap-x-6">
+                {DAY_OPTIONS.map((day) => (
+                  <label
+                    key={day}
+                    className="flex min-h-11 items-center gap-2 text-sm"
+                  >
+                    <input
+                      type="checkbox"
+                      name="days"
+                      value={day}
+                      defaultChecked={strArray(filled, "days").includes(day)}
+                      className="size-4 accent-primary"
+                    />
+                    {t(lang, `worker.autoGrab.day.${day}`)}
+                  </label>
+                ))}
+              </div>
+              {errorFor("days") !== undefined && (
+                <p className="mt-1.5 text-[13px] text-destructive">
+                  {errorFor("days")}
+                </p>
               )}
-            </Field>
-            <Field
-              label={t(lang, "worker.autoGrab.field.endTime")}
-              error={errorFor("endTime")}
-            >
-              {(control) => (
-                <Input
-                  {...control}
-                  name="endTime"
-                  maxLength={5}
-                  defaultValue={str(filled, "endTime")}
-                />
-              )}
-            </Field>
+            </fieldset>
+            <div className="mt-4 grid gap-4 sm:grid-cols-2">
+              <Field
+                label={t(lang, "worker.autoGrab.field.startTime")}
+                help={t(lang, "worker.autoGrab.field.timeHelp")}
+                error={errorFor("startTime")}
+              >
+                {(control) => (
+                  <Input
+                    {...control}
+                    name="startTime"
+                    maxLength={5}
+                    defaultValue={str(filled, "startTime")}
+                  />
+                )}
+              </Field>
+              <Field
+                label={t(lang, "worker.autoGrab.field.endTime")}
+                error={errorFor("endTime")}
+              >
+                {(control) => (
+                  <Input
+                    {...control}
+                    name="endTime"
+                    maxLength={5}
+                    defaultValue={str(filled, "endTime")}
+                  />
+                )}
+              </Field>
+            </div>
           </div>
         </Card>
         {/* 与平台上限的关系：帮助文字带上平台当前值（每次请求读库）。 */}

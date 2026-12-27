@@ -18,6 +18,8 @@ import {
   slashBackslash,
 } from "../test/malicious-inputs";
 import { parseAutoGrabRuleForm } from "./auto-grab-rule-form";
+import type { AutoGrabRuleFormContext } from "./auto-grab-rule-form";
+import type { AutoGrabRule } from "../core/ports/worker-profile";
 
 /** Worker 已获资格的 Category 集合（测试用，"roofing" 存在但没资格）。 */
 const QUALIFIED = new Set(["plumbing", "cleaning", "gardening"]);
@@ -29,6 +31,7 @@ function validForm(): FormData {
   form.append("categoryIds", "plumbing");
   form.set("areaMode", "serviceArea");
   form.set("minPrice", "25");
+  form.set("slotMode", "custom");
   form.append("days", "1");
   form.append("days", "2");
   form.set("startTime", "08:00");
@@ -38,7 +41,24 @@ function validForm(): FormData {
   return form;
 }
 
-function parse(form: FormData, ctx = DEFAULT_CTX) {
+/** 库里已有的一条规则（跟随模式取时段原值用的 previous）。 */
+function previousRule(): AutoGrabRule {
+  return {
+    workerId: "worker-1",
+    categoryIds: ["plumbing"],
+    areaMode: "serviceArea",
+    minPriceCents: 2500,
+    days: [0, 6],
+    startTime: "06:30",
+    endTime: "12:00",
+    dailyCap: 3,
+    minIntervalMinutes: 60,
+    enabled: true,
+    slotMode: "custom",
+  };
+}
+
+function parse(form: FormData, ctx: AutoGrabRuleFormContext = DEFAULT_CTX) {
   return parseAutoGrabRuleForm(form, ctx);
 }
 
@@ -66,6 +86,8 @@ describe("parseAutoGrabRuleForm：合法输入", () => {
         endTime: "18:00",
         dailyCap: 3,
         minIntervalMinutes: 60,
+        // slotMode 显式进结果（#3114）：仓储不传会新建写 custom，切不回跟随。
+        slotMode: "custom",
       });
       expect(Object.keys(result.rule)).not.toContain("maxDistanceKm");
     }
@@ -120,6 +142,121 @@ describe("parseAutoGrabRuleForm：合法输入", () => {
     expect(result.ok).toBe(true);
     if (result.ok) {
       expect(result.rule.categoryIds).toEqual(["gardening", "cleaning", "plumbing"]);
+    }
+  });
+});
+
+describe("parseAutoGrabRuleForm：slotMode 时段模式（#3114）", () => {
+  it("availability：days 与起止时间缺键不报错，规则里写默认时段（周一至五 09:00–17:00）", () => {
+    const form = new FormData();
+    form.append("categoryIds", "plumbing");
+    form.set("areaMode", "serviceArea");
+    form.set("minPrice", "25");
+    form.set("slotMode", "availability");
+    form.set("dailyCap", "3");
+    form.set("minIntervalMinutes", "60");
+    const result = parse(form);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.rule).toStrictEqual({
+        categoryIds: ["plumbing"],
+        areaMode: "serviceArea",
+        minPriceCents: 2500,
+        days: [1, 2, 3, 4, 5],
+        startTime: "09:00",
+        endTime: "17:00",
+        dailyCap: 3,
+        minIntervalMinutes: 60,
+        slotMode: "availability",
+      });
+    }
+  });
+
+  it("availability：自定义时段填非法值（开始晚于结束、days 越界）也通过，规则里不带表单的值", () => {
+    const form = validForm();
+    form.set("slotMode", "availability");
+    form.delete("days");
+    form.append("days", "9");
+    form.set("startTime", "18:00");
+    form.set("endTime", "08:00");
+    const result = parse(form);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.rule.days).toEqual([1, 2, 3, 4, 5]);
+      expect(result.rule.startTime).toBe("09:00");
+      expect(result.rule.endTime).toBe("17:00");
+      expect(result.rule.slotMode).toBe("availability");
+    }
+  });
+
+  it("availability + previous：days / startTime / endTime 取规则原值（切回 custom 能还原）", () => {
+    const form = validForm();
+    form.set("slotMode", "availability");
+    const result = parse(form, { ...DEFAULT_CTX, previous: previousRule() });
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.rule.days).toEqual([0, 6]);
+      expect(result.rule.startTime).toBe("06:30");
+      expect(result.rule.endTime).toBe("12:00");
+      expect(result.rule.slotMode).toBe("availability");
+    }
+  });
+
+  it("availability：categoryIds、dailyCap 等其余字段的校验照旧生效", () => {
+    const form = validForm();
+    form.set("slotMode", "availability");
+    form.set("dailyCap", "99");
+    const result = expectErrorOn(form, "dailyCap");
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.slotMode).toBeUndefined();
+    }
+  });
+
+  it("缺 slotMode：invalid（页面 radio 总是提交；跳过时段校验只给显式选「跟随」的表单）", () => {
+    const form = validForm();
+    form.delete("slotMode");
+    const result = expectErrorOn(form, "slotMode");
+    if (!result.ok) {
+      // days / 时段照 custom 路径解析：合法输入下没有别的错。
+      expect(Object.keys(result.errors)).toEqual(["slotMode"]);
+    }
+  });
+
+  it.each(["Custom", "availability ", "0", "custom availability", "跟随"])(
+    "slotMode %s（枚举外值）：invalid",
+    (value) => {
+      const form = validForm();
+      form.set("slotMode", value);
+      expectErrorOn(form, "slotMode");
+    },
+  );
+
+  it("availability 的 400 回填 values：slotMode 与生效时段（默认值）一起回填", () => {
+    const form = validForm();
+    form.set("slotMode", "availability");
+    form.append("categoryIds", "roofing"); // notQualified，整体失败
+    const result = parse(form);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.values.slotMode).toBe("availability");
+      expect(result.values.days).toEqual(["1", "2", "3", "4", "5"]);
+      expect(result.values.startTime).toBe("09:00");
+      expect(result.values.endTime).toBe("17:00");
+    }
+  });
+
+  it("availability 的 400 回填 values + previous：回填规则原值", () => {
+    const form = validForm();
+    form.set("slotMode", "availability");
+    form.append("categoryIds", "roofing");
+    const result = parse(form, { ...DEFAULT_CTX, previous: previousRule() });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.values.slotMode).toBe("availability");
+      expect(result.values.days).toEqual(["0", "6"]);
+      expect(result.values.startTime).toBe("06:30");
+      expect(result.values.endTime).toBe("12:00");
     }
   });
 });
@@ -567,6 +704,7 @@ describe("parseAutoGrabRuleForm：回填 values", () => {
         areaMode: "serviceArea",
         maxDistanceKm: "",
         minPrice: "25",
+        slotMode: "custom",
         days: ["1", "2"],
         startTime: "08:00",
         endTime: "18:00",
@@ -585,6 +723,7 @@ describe("parseAutoGrabRuleForm：回填 values", () => {
         areaMode: "",
         maxDistanceKm: "",
         minPrice: "",
+        slotMode: "",
         days: [],
         startTime: "",
         endTime: "",
@@ -596,6 +735,7 @@ describe("parseAutoGrabRuleForm：回填 values", () => {
         "categoryIds",
         "areaMode",
         "minPrice",
+        "slotMode",
         "days",
         "startTime",
         "endTime",
@@ -627,6 +767,7 @@ describe("parseAutoGrabRuleForm × 恶意输入用例集", () => {
     "endTime",
     "maxDistanceKm",
     "areaMode",
+    "slotMode",
   ] as const)("%s", (field) => {
     it.each(STRING_CASES)("$label：校验失败并回填原值", ({ label, value }) => {
       const form = validForm();
@@ -662,6 +803,7 @@ describe("parseAutoGrabRuleForm × 恶意输入用例集", () => {
         endTime: "18:00",
         maxDistanceKm: "100",
         areaMode: "serviceArea",
+        slotMode: "custom",
       } as const;
       const form = validForm();
       if (field === "maxDistanceKm") {
