@@ -32,6 +32,11 @@
 // 记录。选人条件集中在
 // shouldPush，后续的过滤直接加在那里。
 //
+// #3090（SYS-016）给调用方一个每轮发送额度（opts.budget，可变对象）：
+// 额度用完就停，没推完的 Worker 与 Job 由 new-job-push-rule 留给下一轮
+// 续推（claimJobPush 按 (Job, Worker) 去重，不重复也不漏），单轮占
+// exclusive("advance") 锁的时间不再随匹配 Worker 数增长。
+//
 // 本模块静态 import worker-visibility（连带 nz-suburbs 约 234KB 数据表）：
 // 会打进前端包的模块（app/core/marketplace/jobs.ts 等）不要静态 import
 // 本模块——3/5 接线用动态 import 或注入钩子（先例：app/auth/commands.ts）。
@@ -159,7 +164,17 @@ export async function pushNewJob(
     verifiedWorkers?: VerifiedWorkers;
   },
   job: Job,
-  opts?: { newlyOpenSince?: Date },
+  opts?: {
+    newlyOpenSince?: Date;
+    /**
+     * 本轮发送额度（SYS-016）：调用方传入的可变对象，每占用一个推送
+     * 名额（claimJobPush 抢到之后，publish 成败都算）扣 1，扣到 0 本轮
+     * 循环即停。判断放在抢占名额之前——claim 了不发就是漏推。没推完
+     * 的 Worker 留给下一轮续推；不传时行为不变（openPhasePushRule 走
+     * 这条）。
+     */
+    budget?: { remaining: number };
+  },
 ): Promise<number> {
   const [profiles, phase, marks, workersWithBan] = await Promise.all([
     deps.repo.listWorkerProfiles(),
@@ -206,7 +221,12 @@ export async function pushNewJob(
       .map((worker) => worker.id),
   );
   let sent = 0;
+  const budget = opts?.budget;
   for (const profile of profiles) {
+    // 本轮额度用完就停（SYS-016）：必须放在抢占推送名额之前——claim 了
+    // 没发就是漏推。剩下的 Worker 留给下一轮，已推过的由 claimJobPush
+    // 去重。
+    if (budget !== undefined && budget.remaining <= 0) break;
     try {
       // 未核验的整条跳过（#2567）：放在 shouldPush 与 claimJobPush 之前
       // ——不发短信、不发站内 newJobAvailable、不写推送记录、不占当日
@@ -261,11 +281,18 @@ export async function pushNewJob(
         dailyLimit: profile.dailySmsLimit ?? NEW_JOB_PUSH_DAILY_LIMIT,
       });
       if (!claimed) continue;
-      await deps.notifier.publish(profile.userId, {
-        kind: "newJobAvailable",
-        jobId: job.id,
-      });
-      sent += 1;
+      try {
+        await deps.notifier.publish(profile.userId, {
+          kind: "newJobAvailable",
+          jobId: job.id,
+        });
+        sent += 1;
+      } finally {
+        // 额度按占用的推送名额扣（SYS-016）：claimJobPush 成功即已落库
+        //（publish 失败的 Worker 对本 Job 不再重试），成败都扣一次；
+        // claim 返回 false（之前轮次推过）的不扣。
+        if (budget !== undefined) budget.remaining -= 1;
+      }
     } catch (error) {
       // 单个 Worker 失败（Credential 查库、写推送记录、短信渠道）不拖垮
       // 整轮推送：到期推进同一约定（一条失败不拖垮其他规则，记日志）。

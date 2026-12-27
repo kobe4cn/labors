@@ -10,6 +10,13 @@
 // 里执行（#649 的决定）：单个 Job 推送抛错只记日志，不标记、下一轮
 // 重试，不拖垮同一轮的其他 Job（安全与部署约定）。
 //
+// #3090（SYS-016）起每轮设发送上限（NEW_JOB_PUSH_MAX_PUBLISHES_PER_ROUND，
+// deps.maxPublishesPerRound 可覆盖）：额度用完的本轮不写 newJobPushedAt
+// 就结束，剩下的 Job 与 Worker 留给下一轮续推（claimJobPush 按 (Job,
+// Worker) 去重，不重复也不漏）。单轮占 exclusive("advance") 锁的时间
+// 上限约为「限额 × 短信延迟」，不再长时间卡住排在推送之后的规则、整个
+// 下一轮和拿同一把锁的手工退款登记与作废。
+//
 // 规则只挑「open 且未推过」的 Job。推送对象的开放阶段筛选（Favorite
 // 专属期、Priority Window，#741）在 pushNewJob 里做（#652 拆 1/3，
 // #1229）：首轮只推推送时刻所处阶段里有资格 Grab 的 Worker，公开阶段
@@ -25,6 +32,13 @@
 import type { Clock, Notifier, Repository } from "./ports";
 import { pushNewJob, type VerifiedWorkers } from "./new-job-push";
 
+/**
+ * 每轮发送上限（SYS-016）：单轮占 advance 锁的时间约为「限额 × 短信
+ * 延迟」，G6 压测的 100ms 延迟下默认 100 约 10s。没推完的 Job 不写
+ * newJobPushedAt，下一轮续推。
+ */
+export const NEW_JOB_PUSH_MAX_PUBLISHES_PER_ROUND = 100;
+
 export function newJobPushRule(deps: {
   repo: Repository;
   notifier: Notifier;
@@ -33,8 +47,15 @@ export function newJobPushRule(deps: {
   smsAllows?: (phone: string) => boolean;
   /** 身份核验门禁的谓词（#2567），可省；原样透传 pushNewJob。 */
   verifiedWorkers?: VerifiedWorkers;
+  /** 单轮发送上限（SYS-016），省略时用 NEW_JOB_PUSH_MAX_PUBLISHES_PER_ROUND。 */
+  maxPublishesPerRound?: number;
 }): (now: Date) => Promise<void> {
   return async (now: Date) => {
+    // 额度对象每轮新建：跨轮共享会把上一轮的用量带到下一轮。
+    const budget = {
+      remaining:
+        deps.maxPublishesPerRound ?? NEW_JOB_PUSH_MAX_PUBLISHES_PER_ROUND,
+    };
     const due = (await deps.repo.listJobs()).filter(
       (job) => job.status === "open" && job.newJobPushedAt === undefined,
     );
@@ -42,7 +63,12 @@ export function newJobPushRule(deps: {
       try {
         // 先推再标记：推送抛错（如 listWorkerProfiles 失败）时不标记，
         // 下一轮重试；pushNewJob 内部已按 Worker 去重，重试不会重复发。
-        await pushNewJob(deps, job);
+        await pushNewJob(deps, job, { budget });
+        // 额度用完（SYS-016）：本轮到此为止，这张 Job 不写
+        // newJobPushedAt（哪怕额度恰好用在它的最后一个 Worker 上——
+        // 下一轮 claim 全部落空、发 0 条后再补标记），剩下的 Job 与
+        // Worker 留给下一轮续推。
+        if (budget.remaining <= 0) break;
         // 条件更新而不是 updateJob：后者整行无条件覆盖，会冲掉并发的
         // Grab 或取消。返回 undefined 说明被抢先，不处理。
         await deps.repo.transitionOpenJobWithEntries(
