@@ -228,6 +228,10 @@ export default {
   // 由调用方替换（t 不支持插值，写法同 checkIn.opensAt 的 {time}）。
   "worker.assignment.checkIn.lateHint":
     "You're late — check in before {time}",
+  // 重新放出的单（#3063）：Job 判 No-show 后重新放出、新工人 Grab 到，
+  // 并不迟到——提示只报签到截止时刻，不带 late；{time} 同 lateHint
+  // 由调用方替换。
+  "worker.assignment.checkIn.deadlineHint": "Check in before {time}",
   // No-show（#2550）：任务详情状态卡、时间线节点与截止后签到被拒的固定
   // 提示。{n} 由调用方用 RELIABILITY_CONFIG 的扣分替换（t 不支持插值），
   // 分数不写死在文案里。
