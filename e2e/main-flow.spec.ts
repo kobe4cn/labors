@@ -5676,6 +5676,136 @@ test.describe.serial("主链路", () => {
     ]);
   });
 
+  // 发单方详情页并发落败不再 500（#3134，G3 CAN-024、PCH-018，票面
+  // Browser check）：页面里用 Promise.all 同时 POST 两个动钱操作，落败方
+  // 回 409（重读后状态或价格已变 → cancelStale / conflict），不是「Something
+  // went wrong」。谁赢取决于时序，断言只约束「不 500、至少一个成功、页面
+  // 与库一致」：两个请求完全错开时是顺序执行（如先重新放出、再按 open
+  // 单取消，两个都成功），真正重叠时落败方才是 409。
+  test("并发落败返回 409：No-show 单同时重新放出与取消、open 单同时降价与取消，刷新不出错误页且显示库里的状态与价格（#3134）", async ({
+    browser,
+  }) => {
+    // 自带 Requester 与登录：不依赖前面用例的登录态、不弄脏 requester-1。
+    const requester = await repo.createUser({
+      phone: "+64210003130",
+      role: "requester",
+    });
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const page = await context.newPage();
+      /** 在页面里同时 POST 两个表单，返回各自的状态（302 记 "redirect"）。 */
+      const raceTwo = (
+        path: string,
+        first: Record<string, string>,
+        second: Record<string, string>,
+      ) =>
+        page.evaluate(
+          async ({ path, first, second }) => {
+            const post = async (fields: Record<string, string>) => {
+              const response = await fetch(path, {
+                method: "POST",
+                body: new URLSearchParams(fields),
+                redirect: "manual",
+              });
+              return response.type === "opaqueredirect"
+                ? "redirect"
+                : response.status;
+            };
+            return Promise.all([post(first), post(second)]);
+          },
+          { path, first, second },
+        );
+      const badge = page.getByRole("heading", { level: 1 });
+
+      // 1. No-show 后可重新放出的单（剩余 3 小时 ≥ 宽限 + 60 分钟）：
+      //    同时 POST reopen 与 cancel（cancelPhase=withdrawn）。
+      const noShowJob = await publishE2eJob(requester.id, "E2E 3134 no-show race");
+      const grabber = await repo.createUser({
+        phone: "+64210003134",
+        role: "worker",
+      });
+      const assignment = await grab(grabber.id, noShowJob.id);
+      const moved = await pool.query(
+        "update jobs set time_window_start = now() - interval '2 hours', time_window_end = now() + interval '3 hours' where id = $1",
+        [noShowJob.id],
+      );
+      expect(moved.rowCount).toBe(1);
+      await noShowRule({ repo: rawRepo, notifier: new FakeNotifier() })(
+        new Date(),
+      );
+      expect((await repo.getAssignment(assignment.id))?.noShowAt).toBeInstanceOf(
+        Date,
+      );
+      await login(page, "+64210003130", `/requester/jobs/${noShowJob.id}`);
+      await expect(
+        page.getByRole("button", { name: "Re-release to other workers" }),
+      ).toBeVisible();
+      const noShowStatuses = await raceTwo(
+        `/requester/jobs/${noShowJob.id}`,
+        { intent: "reopen" },
+        { intent: "cancel", cancelPhase: "withdrawn" },
+      );
+      for (const status of noShowStatuses) {
+        expect([409, "redirect"]).toContain(status);
+      }
+      expect(noShowStatuses).toContain("redirect");
+      await page.reload();
+      await expect(page.getByText("Something went wrong")).toHaveCount(0);
+      const noShowAfter = await repo.getJob(noShowJob.id);
+      // 取消成功 → Cancelled；只有重新放出成功（取消 409）→ 待抢单。
+      expect(noShowAfter?.status).toBe(
+        noShowStatuses[1] === "redirect" ? "cancelled" : "open",
+      );
+      await expect(
+        badge.getByText(
+          noShowAfter?.status === "open" ? "Waiting for a worker" : "Cancelled",
+          { exact: true },
+        ),
+      ).toBeVisible();
+
+      // 2. open 的单同时 POST 降价到 80 与取消：都不 500、至少一个成功；
+      //    刷新后页面不是错误页，Job price 等于库里当前价格。
+      const openJob = await publishE2eJob(requester.id, "E2E 3134 price race");
+      await page.goto(`/requester/jobs/${openJob.id}`);
+      await expect(page.getByLabel("New job price")).toHaveValue("120.00");
+      const priceStatuses = await raceTwo(
+        `/requester/jobs/${openJob.id}`,
+        { intent: "changePrice", price: "80.00" },
+        { intent: "cancel", cancelPhase: "open" },
+      );
+      for (const status of priceStatuses) {
+        expect([409, "redirect"]).toContain(status);
+      }
+      expect(priceStatuses).toContain("redirect");
+      await page.reload();
+      await expect(page.getByText("Something went wrong")).toHaveCount(0);
+      const openAfter = await repo.getJob(openJob.id);
+      expect(openAfter).toBeDefined();
+      if (openAfter!.status === "open") {
+        // 取消落败（降价赢）：仍待抢单，金额区和改价框都是降价后的价格。
+        expect(openAfter!.price).toBe(8000);
+        await expect(
+          badge.getByText("Waiting for a worker", { exact: true }),
+        ).toBeVisible();
+        await expect(
+          page.getByText("Job price", { exact: true }).first().locator(".."),
+        ).toContainText(formatNzd(openAfter!.price, "en"));
+        await expect(page.getByLabel("New job price")).toHaveValue("80.00");
+      } else {
+        // 取消赢（或降价先完成、取消按新价结算）：Cancelled。取消后金额区
+        // 第一行是「发布时金额」，不拿它和库里价格比。
+        expect(openAfter!.status).toBe("cancelled");
+        await expect(
+          badge.getByText("Cancelled", { exact: true }),
+        ).toBeVisible();
+      }
+    } finally {
+      await context.close();
+    }
+  });
+
   // No-show 后重新放出（#2660，票面 Browser check；ADR 0022）：已判
   // No-show、Time Window 剩余 ≥ 宽限 + 60 分钟时，No-show 卡片里有
   // 「Re-release to other workers」次要按钮，标题旁状态签是 No-show 专用
