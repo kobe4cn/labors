@@ -22,7 +22,7 @@
 //
 // 共享库不写死全库合计：对账页「Paid to requesters」按裁决前账本合计 +
 // NZ$100.00 断言；打款弹窗的 Workers / Payable / Recovery / 实付按
-// planPayout 对当前账本现算（弹窗与统计卡就是同一份算法），本工人一行
+// planPayout + splitPayoutPlan 对当前账本现算（弹窗与统计卡就是同一份算法），本工人一行
 // 再按已知金额断言（共享库里别人的应付与 Recovery 遗留只进合计，不影响
 // 本工人一行与对账差值）。
 //
@@ -33,7 +33,8 @@
 import { expect, test, type Locator, type Page, type TestInfo } from "@playwright/test";
 
 import type { LedgerEntry } from "../app/core/ledger";
-import { planPayout } from "../app/core/payout-summary";
+import { splitPayoutPlan } from "../app/core/payout-batch";
+import { planPayout, type PayoutPlanLine } from "../app/core/payout-summary";
 import type { Job } from "../app/core/ports";
 import { outstandingRecovery } from "../app/core/recovery";
 import { formatNzd } from "../app/i18n/money";
@@ -268,11 +269,35 @@ function recordPost(page: Page, path: string) {
   );
 }
 
-/** 打款页确认弹窗与 planPayout 对账：弹窗与统计卡就是同一份算法
- * （app/core/payout-summary.ts），数字该一一对应。 */
+/** 打款页预览的同一份算法：planPayout 现算后按 splitPayoutPlan 去掉
+ *  没有银行账户的 Worker（app/core/marketplace/payouts.ts previewPayout），
+ *  弹窗四个数只按能入批的行累加（operator.payouts.tsx loader）。共享库里
+ *  前面的 spec 留下不少没绑账户的应付，直接用 planPayout 合计会多算。 */
+interface PreviewPlan {
+  lines: PayoutPlanLine[];
+  payableTotal: number;
+  recoveredTotal: number;
+  payoutTotal: number;
+}
+
+async function previewPlan(): Promise<PreviewPlan> {
+  const { lines } = splitPayoutPlan(
+    planPayout(await repo.listLedgerEntries()),
+    await repo.listWorkerBankAccounts(),
+  );
+  return {
+    lines,
+    payableTotal: lines.reduce((sum, line) => sum + line.payable, 0),
+    recoveredTotal: lines.reduce((sum, line) => sum + line.recovered, 0),
+    payoutTotal: lines.reduce((sum, line) => sum + line.amount, 0),
+  };
+}
+
+/** 打款页确认弹窗与 previewPlan 对账：弹窗与统计卡就是同一份算法，
+ *  数字该一一对应。 */
 async function expectConfirmDialog(
   dialog: Locator,
-  plan: ReturnType<typeof planPayout>,
+  plan: PreviewPlan,
 ): Promise<void> {
   await expect(dialog).toBeVisible();
   await expect(
@@ -324,7 +349,7 @@ test(
     await openOperatorPayouts(finance);
     const runButton = finance.getByRole("button", { name: "Run payout" });
     await expect(runButton).toBeEnabled();
-    const plan1 = planPayout(await repo.listLedgerEntries());
+    const plan1 = await previewPlan();
     const payoutsBefore = await repo.listPayouts();
     await runButton.click();
     await expectConfirmDialog(finance.getByRole("dialog"), plan1);
@@ -515,12 +540,12 @@ test(
     await submitEvidence(WORKER.id, assignment2.id);
     await acceptAssignment(REQUESTER.id, assignment2.id);
 
-    // ---- 财务：第二批打款：弹窗按 planPayout 现算（共享库里可能有别的
+    // ---- 财务：第二批打款：弹窗按 previewPlan 现算（共享库里可能有别的
     //      Worker 的应付），本工人一行扣 NZ$60.00、实付 NZ$60.00。----
     await openOperatorPayouts(finance);
     const runButton2 = finance.getByRole("button", { name: "Run payout" });
     await expect(runButton2).toBeEnabled();
-    const plan2 = planPayout(await repo.listLedgerEntries());
+    const plan2 = await previewPlan();
     expect(
       plan2.lines.find((line) => line.workerId === WORKER.id),
     ).toEqual({ workerId: WORKER.id, payable: 12_000, recovered: 6_000, amount: 6_000 });
