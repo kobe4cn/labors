@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/operator.workers";
 import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
+import { InMemoryAuditLog } from "../core/audit-log";
 import { InMemoryRepository } from "../core/fakes";
 import { countingProxy } from "../test/counting-proxy";
 import {
@@ -27,6 +28,9 @@ import { serializeLangCookie } from "../i18n/lang.server";
 
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
+  audit: undefined as InMemoryAuditLog | undefined,
+  // 审计时钟逐条 +1s：一次测试里写多条时发生时刻互不相同。
+  tick: 0,
 }));
 
 vi.mock("../db/repository.server", async () => {
@@ -34,6 +38,19 @@ vi.mock("../db/repository.server", async () => {
   return {
     getServerRepository: () => (state.repo ??= new InMemoryRepository()),
     closeServerRepository: async () => {},
+  };
+});
+
+// 审计走共享 InMemoryAuditLog（写法同 operator.audit-log.test.ts）：
+// beforeEach 里现建，mock 的 ??= 与它共用同一份，测试直接读 state.audit
+// 断言写入的记录；时钟固定 AUDIT_NOW、逐条 +1s，发生时刻有确定值。
+vi.mock("../core/audit-log.server", async () => {
+  const { InMemoryAuditLog } = await import("../core/audit-log");
+  return {
+    getServerAuditLog: () =>
+      (state.audit ??= new InMemoryAuditLog({
+        now: () => new Date(AUDIT_NOW_MS + state.tick++ * 1000),
+      })),
   };
 });
 
@@ -173,10 +190,18 @@ async function loadRows(
 // 是「最后有效日 2026-12-20 次日的 NZ 00:00」，到期日的显示有确定结果。
 const NOW = new Date("2026-12-11T05:00:00Z");
 
+// 审计时钟基点（与 fake timers 的 NOW 无关，单独固定）：逐条 +1s。
+const AUDIT_NOW_MS = Date.parse("2026-12-27T05:00:00Z");
+
 beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(NOW);
   state.repo = new InMemoryRepository();
+  state.tick = 0;
+  // 现建单例：mock 里的 ??= 与这里共用同一份（写法同 operator.audit-log.test.ts）。
+  state.audit = new InMemoryAuditLog({
+    now: () => new Date(AUDIT_NOW_MS + state.tick++ * 1000),
+  });
 });
 
 afterEach(() => {
@@ -785,6 +810,125 @@ describe("/operator/workers action：业务拒绝（不写入）（#2014）", ()
       error: "invalid_expires_at",
     });
     expect(await banHistory("worker-1")).toHaveLength(0);
+  });
+});
+
+describe("/operator/workers action：Ban / 解除 Ban 补写审计（#3241）", () => {
+  /** 共享 InMemoryAuditLog 里的全部记录（审计断言直读，不算查库）。 */
+  function auditRows() {
+    return state.audit!.list({}, { page: 1, pageSize: 50 });
+  }
+
+  it("下 Ban 成功：恰好 1 条审计，操作人是会话 Operator、动作 worker.ban、主体与对象都是该 Worker、平台范围、理由 = 所填 Ban 理由", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const result = (await route.action(
+      actionArgs(
+        banForm("worker-2", { reason: "违规操作", expiresOn: TOMORROW_NZ }),
+        { Cookie: cookie },
+      ),
+    )) as Response;
+
+    expect(result.status).toBe(302);
+    const { rows, total } = await auditRows();
+    expect(total).toBe(1);
+    const { id, ...rest } = rows[0]!;
+    expect(id).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+    );
+    // 整条记录逐字段断言：多写 / 少写字段、动作码或主体错都会变红。
+    expect(rest).toEqual({
+      actor: { kind: "user", userId: "operator-test" },
+      action: "worker.ban",
+      subject: { type: "user", id: "worker-2" },
+      object: { type: "worker", id: "worker-2" },
+      scopeOrganizationId: null,
+      reason: "违规操作",
+      occurredAt: new Date(AUDIT_NOW_MS),
+    });
+  });
+
+  it("解除 Ban 成功：恰好 1 条审计，动作 worker.unban、理由 = 所填解除理由", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    await seedBan(state.repo!);
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const result = (await route.action(
+      actionArgs(unbanForm("worker-2", "解除测试"), { Cookie: cookie }),
+    )) as Response;
+
+    expect(result.status).toBe(302);
+    const { rows, total } = await auditRows();
+    expect(total).toBe(1);
+    const { id, ...rest } = rows[0]!;
+    expect(id).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+    );
+    expect(rest).toEqual({
+      actor: { kind: "user", userId: "operator-test" },
+      action: "worker.unban",
+      subject: { type: "user", id: "worker-2" },
+      object: { type: "worker", id: "worker-2" },
+      scopeOrganizationId: null,
+      reason: "解除测试",
+      occurredAt: new Date(AUDIT_NOW_MS),
+    });
+  });
+
+  it("已被 Ban 的再下 Ban（409 already_banned）：不写审计", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    await seedBan(state.repo!);
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const result = (await route.action(
+      actionArgs(banForm("worker-2", { expiresOn: TOMORROW_NZ }), {
+        Cookie: cookie,
+      }),
+    )) as BanActionData;
+
+    expect(result.init.status).toBe(409);
+    expect(result.data).toEqual({ workerId: "worker-2", error: "already_banned" });
+    expect((await auditRows()).total).toBe(0);
+  });
+
+  it("目标 Worker 不存在（400 invalid_worker）：不写审计", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const result = (await route.action(
+      actionArgs(banForm("worker-missing", { expiresOn: TOMORROW_NZ }), {
+        Cookie: cookie,
+      }),
+    )) as BanActionData;
+
+    expect(result.init.status).toBe(400);
+    expect(result.data).toEqual({
+      workerId: "worker-missing",
+      error: "invalid_worker",
+    });
+    expect((await auditRows()).total).toBe(0);
+  });
+
+  it("Ban 理由为空（400 invalid_reason）：不写审计", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedWorkers(state.repo!);
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const result = (await route.action(
+      actionArgs(banForm("worker-2", { reason: "", expiresOn: TOMORROW_NZ }), {
+        Cookie: cookie,
+      }),
+    )) as BanActionData;
+
+    expect(result.init.status).toBe(400);
+    expect(result.data).toEqual({ workerId: "worker-2", error: "invalid_reason" });
+    expect(await banHistory("worker-2")).toHaveLength(0);
+    expect((await auditRows()).total).toBe(0);
   });
 });
 
