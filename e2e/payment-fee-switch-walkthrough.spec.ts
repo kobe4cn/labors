@@ -35,6 +35,7 @@
 // 态的取消确认，按「Service Fee」定位会把那张卡也匹配进来。
 import { expect, test, type BrowserContext, type Page } from "@playwright/test";
 
+import { resetFeeRateSchedules } from "../scripts/reuse-db";
 import { marketplace, pool, repo } from "./support/db";
 import { stubPaymentIntentAmounts } from "./support/external-api-stub";
 import { cancelE2eJob } from "./support/flow";
@@ -405,7 +406,7 @@ async function expectTotalCardAligned(
 /** 只留迁移的 initial 排期；exterior-washing 六列费率与 warranty_days
  * 恢复预置值（值与 PRESET_CATEGORIES / 迁移后的库态一致）。 */
 async function resetFeeRateState(): Promise<void> {
-  await pool.query("DELETE FROM fee_rate_schedules WHERE id <> 'initial'");
+  await resetFeeRateSchedules(pool);
   await pool.query(
     "UPDATE categories SET fee_bps = 500, fee_fixed = 30, fee_follows_global = true, " +
       "payment_fee_mode = 'global', payment_fee_bps = 0, payment_fee_fixed = 0, " +

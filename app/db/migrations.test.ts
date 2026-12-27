@@ -706,3 +706,22 @@ describe("audit_log 迁移：只插入触发器与保存期限注释（#3098）"
     );
   });
 });
+
+describe("fee_rate_schedules 迁移：只追加触发器（#3138，ADR 0033）", () => {
+  const files = migrationFiles().filter((name) => name.startsWith("0112_"));
+
+  it("drizzle 下有且只有一个 0112 迁移", () => {
+    expect(files, "drizzle/ 下应有且只有一个 0112_ 迁移").toHaveLength(1);
+  });
+
+  it("报错文本与触发器结构都在迁移里（触发器在迁移手写，不进快照，只能这样锁住）", () => {
+    const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
+    // 只追加触发器的报错文本（PG 用例另行断言 UPDATE / DELETE 都被拒）
+    expect(sql).toContain("fee_rate_schedules is append-only");
+    // 触发器函数与触发器名，且同时挂在 UPDATE 和 DELETE 上
+    expect(sql).toContain("CREATE FUNCTION fee_rate_schedules_append_only()");
+    expect(sql).toMatch(
+      /CREATE TRIGGER fee_rate_schedules_append_only_trigger\s*\n\s*BEFORE UPDATE OR DELETE ON fee_rate_schedules\s*\n\s*FOR EACH ROW/,
+    );
+  });
+});

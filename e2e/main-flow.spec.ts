@@ -78,6 +78,7 @@ import {
   warrantyClaims,
 } from "./support/db";
 import { cardOf, cell, rowsOf } from "./support/detail-rows";
+import { resetFeeRateSchedules } from "../scripts/reuse-db";
 import { takeShot, zoomUntil } from "./support/job-map";
 import {
   stubRefundRequests,
@@ -18446,8 +18447,8 @@ test.describe.serial("主链路", () => {
     // effectiveFrom、同一 createdAt，后一条 seq 更大），整页重新进入：
     // 待生效区后插入的一条生效（不标「Superseded」、有 Revoke），先插入
     // 的一条标「Superseded」、没有 Revoke。生效时刻放在远期（2099），
-    // 不影响后面用例的费用计算；断言完按 id 删掉这两行，保持后续 spec
-    // 看到的排期不变（fee_rate_schedules 不在 truncateAll 里）。
+    // 不影响后面用例的费用计算；断言完整表重置回 initial 行（只追加，#3138），后续 spec
+    // 看到的生效费率不变（fee_rate_schedules 不在 truncateAll 里）。
     const tieEffectiveFrom = new Date("2099-03-01T00:00:00.000Z");
     const tieCreatedAt = new Date();
     const tieFirst = await repo.appendFeeRateSchedule({
@@ -18486,9 +18487,9 @@ test.describe.serial("主链路", () => {
         tieSecondRow.getByRole("button", { name: "Revoke" }),
       ).toHaveCount(1);
     } finally {
-      await pool.query("DELETE FROM fee_rate_schedules WHERE id = ANY($1)", [
-        [tieFirst.id, tieSecond.id],
-      ]);
+      // 只追加（#3138）后不能按行 DELETE：整表重置为 initial（e2e 串行，
+      // 各费率场景开头都会自行重置，清掉别的远期行无影响）。
+      await resetFeeRateSchedules(pool);
     }
 
     // 回 Payout 页继续（下面的统计卡断言与 #1026 用例都从这页接着走）。
