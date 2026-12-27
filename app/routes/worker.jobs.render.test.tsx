@@ -156,6 +156,11 @@ function renderJobs(
   /** 分页（#3089）：loader 下发的 page / total / pageSize，默认第一页、
    *  total 就是行数（单页，Pager 不渲染）。 */
   pageState?: { page: number; total: number; pageSize: number },
+  /** 「只看我有空的」开关（#3116）：loader 下发的 available，默认关。 */
+  available = false,
+  /** 没设置可工作时间的提示（#3116）：loader 下发的 noSchedule，默认
+   *  false（开关关或已设置时都是它）。 */
+  noSchedule = false,
 ): string {
   const Stub = createRoutesStub([
     {
@@ -174,7 +179,7 @@ function renderJobs(
   return renderToStaticMarkup(
     <Stub
       initialEntries={[
-        jobsHref({ sort, view }),
+        jobsHref({ sort, view, available }),
       ]}
       hydrationData={{
         loaderData: {
@@ -185,6 +190,8 @@ function renderJobs(
             profileIncomplete,
             sort,
             view,
+            available,
+            noSchedule,
             page: pageState?.page ?? 1,
             total: pageState?.total ?? rows.length,
             pageSize: pageState?.pageSize ?? 30,
@@ -1559,5 +1566,155 @@ describe("/worker/jobs 渲染：分页条（#3089，STR-017 2/2）", () => {
     expect(forms).toHaveLength(1);
     expect(inputTagsByName(html, "view")).toHaveLength(1);
     expect(inputTagsByName(html, "page")).toEqual([]);
+  });
+});
+
+describe("/worker/jobs 渲染：只看我有空的开关（#3116，Availability 7/10）", () => {
+  // renderJobs 的 #3116 参数在最后两位（available / noSchedule），这里
+  // 封一层只显露这两个，其余沿用默认（列表有单、资料填全、已核验）。
+  // 英文文案里的 ' 会被 renderToStaticMarkup 转义成 &#x27;，按可访问名
+  // 找链接时写转义后的形式（markup.ts 的约定）。
+  const TOGGLE_EN = "Only jobs I&#x27;m free for";
+  const NO_SCHEDULE_EN =
+    "You haven't set your availability, so only clashes with your current jobs are hidden.".replace(
+      /'/g,
+      "&#x27;",
+    );
+  function renderToggle(
+    available: boolean,
+    noSchedule: boolean,
+    lang: Lang = "en",
+  ): string {
+    return renderJobs(
+      ROWS,
+      lang,
+      false,
+      "start",
+      null,
+      undefined,
+      "verified",
+      "list",
+      null,
+      null,
+      false,
+      false,
+      false,
+      undefined,
+      available,
+      noSchedule,
+    );
+  }
+
+  it("开关关：链接带 ?available=1（保留 sort/view 走组件各自的 href）、aria-pressed=false，恰好一个", () => {
+    const html = renderToggle(false, false);
+
+    const hrefs = linkHrefsByName(html, TOGGLE_EN);
+    expect(hrefs).toEqual(["/worker/jobs?available=1"]);
+    const tags = linkTagsByName(html, TOGGLE_EN);
+    expect(tags).toHaveLength(1);
+    expect(tags[0]).toContain('aria-pressed="false"');
+  });
+
+  it("开关开（sort=start、view=list）：href 回到不带参数的本页（再点即关）、aria-pressed=true", () => {
+    const html = renderJobs(
+      ROWS,
+      "en",
+      false,
+      "start",
+      null,
+      undefined,
+      "verified",
+      "list",
+      null,
+      null,
+      false,
+      false,
+      false,
+      undefined,
+      true,
+      false,
+    );
+
+    expect(linkHrefsByName(html, TOGGLE_EN)).toEqual(["/worker/jobs"]);
+    const tags = linkTagsByName(html, TOGGLE_EN);
+    expect(tags).toHaveLength(1);
+    expect(tags[0]).toContain('aria-pressed="true"');
+  });
+
+  it("开关开（sort=distance、view=map）：关闭的 href 保留 sort 与 view、不带 available 也不带 page", () => {
+    const html = renderJobs(
+      ROWS,
+      "en",
+      false,
+      "distance",
+      null,
+      undefined,
+      "verified",
+      "map",
+      null,
+      null,
+      false,
+      false,
+      false,
+      { page: 2, total: 60, pageSize: 30 },
+      true,
+      false,
+    );
+
+    expect(linkHrefsByName(html, TOGGLE_EN)).toEqual([
+      "/worker/jobs?sort=distance&amp;view=map",
+    ]);
+  });
+
+  it("zh-CN：链接文案「只看我有空的」", () => {
+    const html = renderToggle(false, false, "zh-CN");
+
+    expect(linkHrefsByName(html, "只看我有空的")).toEqual([
+      "/worker/jobs?available=1",
+    ]);
+  });
+
+  it("noSchedule：info 提示恰好一条（role=status），句子里带指向 /worker/me/availability 的链接（文字复用「我的可工作时间」）", () => {
+    const html = renderToggle(true, true);
+
+    // info Alert 是 role="status"：本页资料填全（没有 hint），恰好一条。
+    expect(html.split('role="status"').length - 1).toBe(1);
+    expect(html).toContain(NO_SCHEDULE_EN);
+    expect(linkHrefsByName(html, "My availability")).toEqual([
+      "/worker/me/availability",
+    ]);
+  });
+
+  it("开关关：没有 noSchedule 提示、没有指向设置页的链接（先断言卡片渲染了，否定断言不空过）", () => {
+    const html = renderToggle(false, false);
+
+    expect(html).toContain("Garden tidy-up");
+    expect(html).not.toContain(NO_SCHEDULE_EN);
+    expect(linkHrefsByName(html, "My availability")).toEqual([]);
+  });
+
+  it("空列表 + 开关开：空状态标题换成过滤口径的文案（不是页面上没有单的那句）", () => {
+    const html = renderJobs(
+      [],
+      "en",
+      false,
+      "start",
+      null,
+      undefined,
+      "verified",
+      "list",
+      null,
+      null,
+      false,
+      false,
+      false,
+      undefined,
+      true,
+      false,
+    );
+
+    // 主内容（空状态）先渲染了再否定断言（#1101）。
+    expect(html).toContain("No open jobs fit your availability right now.");
+    expect(html).not.toContain("No open jobs right now");
   });
 });

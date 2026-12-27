@@ -31,7 +31,7 @@ import {
   getServerIdentityVerificationStore,
   getServerMarketplace,
 } from "../core/marketplace.server";
-import { t } from "../i18n";
+import { t, type MessageKey } from "../i18n";
 import { formatDateTime, formatTimeWindow, localDayKey } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import {
@@ -49,6 +49,7 @@ import {
 import { WorkerIdentityNotice } from "../worker/identity-notice";
 import { parseJobSort } from "../worker/open-job-sort";
 import { jobsHref, parseJobView } from "../worker/job-view";
+import { jobFitsWorkerSchedule } from "../worker/available-jobs";
 import { JobMapFrame } from "../worker/job-map-frame";
 import { readBasemapKey } from "../worker/basemap-config.server";
 import { applyCurrentLocation } from "../worker/current-location-distance";
@@ -88,20 +89,47 @@ export async function loader({ request }: Route.LoaderArgs) {
   // 页码（STR-017 2/2，#3089）：只放 URL（#1829 同款）；null / 非数字 /
   // ≤0 回到第 1 页，数据量上的越界（?page=999）由命令层压回最后一页。
   const page = parsePage(searchParams.get("page"));
+  // 「只看我有空的」（#3116，Availability 7/10）：同样只放 URL，只认精确
+  // 的 ?available=1（其余值一律当关，与 parseJobView 的精确匹配同口径）。
+  const available = searchParams.get("available") === "1";
   // user 已取到，经 opts 传入（不重复读会话），写法同 /worker/assignments。
   const lang = await getLang(request, { user });
   const marketplace = getServerMarketplace();
-  // 命令层分页（#3088）：可见单先过滤、再排序（sortOpenJobs，与原路由
-  // 同一份纯函数）、再切页；评分只查本页涉及的 requesterId。返回的 page
-  // 是压界后的实际值（?page=999 落在最后一页），total 是可见单总数。
-  const result = await commandsFor(user, marketplace).listOpenJobsPageWithRequesterRating(
-    { sort, page, pageSize: WORKER_JOBS_PAGE_SIZE },
-  );
   // Organization 名称（#748，ADR 0007）：Organization 单的 requesterId 就是
   // orgId，照评分聚合的去重写法（#490）按 requesterId 去重查，不逐卡重复
   // 查；查不到（个人 Requester）是 null。直接读 Organization 不违反
   // conventions 的「不直接读 Job」（读的不是 Job，也无地址裁剪问题）。
   const repository = getServerRepository();
+  // 过滤要用的日程数据（#3116）：开关打开时才查——可工作时间与进行中
+  // 时间窗各一次（一条查询按 workerId 带回，#3115 的端口），固定 2 次、
+  // 不随 Job 数增长（#1101）；开关关闭时不查，不多动数据库。
+  const [availability, busy] = available
+    ? await Promise.all([
+        repository.getWorkerAvailability(user.id),
+        repository.listInProgressAssignmentWindows(user.id),
+      ])
+    : [undefined, []];
+  // 命令层分页（#3088）：可见单先过滤、再排序（sortOpenJobs，与原路由
+  // 同一份纯函数）、再切页；评分只查本页涉及的 requesterId。返回的 page
+  // 是压界后的实际值（?page=999 落在最后一页），total 是可见单总数。
+  // filter（#3116）传 jobFitsWorkerSchedule 的判定——过滤在可见性之后、
+  // 排序与切页之前，页码和总数都按过滤后的结果算；不能在路由里对切好
+  // 的那页再过滤（那样页码和总数会错）。
+  const result = await commandsFor(user, marketplace).listOpenJobsPageWithRequesterRating(
+    {
+      sort,
+      page,
+      pageSize: WORKER_JOBS_PAGE_SIZE,
+      filter: available
+        ? (job) =>
+            jobFitsWorkerSchedule(
+              job.timeWindow,
+              availability,
+              busy.map((window) => window.timeWindow),
+            )
+        : undefined,
+    },
+  );
   // 资料完整度（#1535）：固定多查 1 次（getWorkerProfile 按 userId 取
   // 一行，不随数据量增长），每次 loader 现算，不在客户端缓存。与 Ban
   // 提示（#2010）并行查：是否被 Ban 由命令层 myActiveBan 按 marketplace
@@ -232,6 +260,15 @@ export async function loader({ request }: Route.LoaderArgs) {
     profileIncomplete,
     sort,
     view,
+    // 「只看我有空的」（#3116）：开关状态原样下发（组件的开关链接与
+    // Pager 都要带上）；noSchedule 是「打开开关但没设置可工作时间」的
+    // 提示标记——weekly 空数组与未设置等价（#3110 的口径），此时过滤
+    // 只剩与进行中单的冲突检查，组件要说明这一点并给设置页入口。
+    // 开关关闭时两项都是 false，不依赖上面没查的 availability。
+    available,
+    noSchedule:
+      available &&
+      (availability === undefined || availability.weekly.length === 0),
     // 分页（STR-017 2/2，#3089）：page 用命令层压界后的值（?page=999
     // 落在最后一页），Pager 按它渲染当前页与上一页链接；total 是可见单
     // 总数，pageSize 固定 30。
@@ -340,6 +377,8 @@ export default function WorkerJobsPage() {
     profileIncomplete,
     sort,
     view,
+    available,
+    noSchedule,
     page,
     total,
     pageSize,
@@ -502,21 +541,27 @@ export default function WorkerJobsPage() {
 
   // 空列表（#2599 review）：不再整体提前返回——排序 / 视图切换条照常
   // 渲染（地图视图没有单时也能切回列表、没配底图 key 时也看得到降级
-  // 提示），列表视图才显示空状态；地图块见下面的 view 分支。
-  const emptyKeys = profileIncomplete
-    ? {
-        title: "worker.jobs.empty.incompleteTitle",
-        description: "worker.jobs.empty.incompleteDescription",
-      } as const
-    : {
-        title: "worker.jobs.empty.title",
-        description: "worker.jobs.empty.description",
-      } as const;
+  // 提示），列表视图才显示空状态；地图块见下面的 view 分支。开着
+  // 「只看我有空的」的空列表（#3116）说的是过滤后的空，标题换成过滤
+  // 口径的文案；描述沿用默认那句。资料未填全优先（与过滤开关同显时，
+  // 资料决定了可见性，先说资料）。
+  let emptyTitleKey: MessageKey;
+  let emptyDescriptionKey: MessageKey;
+  if (profileIncomplete) {
+    emptyTitleKey = "worker.jobs.empty.incompleteTitle";
+    emptyDescriptionKey = "worker.jobs.empty.incompleteDescription";
+  } else if (available) {
+    emptyTitleKey = "worker.jobs.onlyAvailableEmpty";
+    emptyDescriptionKey = "worker.jobs.empty.description";
+  } else {
+    emptyTitleKey = "worker.jobs.empty.title";
+    emptyDescriptionKey = "worker.jobs.empty.description";
+  }
   const emptyState = (
     <EmptyState
       icon={<Briefcase size={24} />}
-      title={t(lang, emptyKeys.title)}
-      description={t(lang, emptyKeys.description)}
+      title={t(lang, emptyTitleKey)}
+      description={t(lang, emptyDescriptionKey)}
     />
   );
 
@@ -619,12 +664,15 @@ export default function WorkerJobsPage() {
         />
       )}
       {/* 工具行（#2621 拆 2/4）：左边「列表 / 地图」分段切换（#2574 的
-          切换条），右边排序下拉（#1829 的切换条改下拉，无 JS 可用）。
-          排序和视图仍只记在 URL 参数里，互相保留；空列表也渲染（#2599
-          review）。吸顶（#2628）：滚动到工具行时钉在滚动区顶边（外壳
-          头部在滚动区外，贴着顶栏下沿，不遮顶栏）。用 -top-4 不用
-          top-0：sticky 的吸附线按滚动区内边距框算，top-0 会停在 py-4
-          上内边距下 16px，滚过的卡片从这道缝露出来（浏览器验收）；
+          切换条），右边排序下拉（#1829 的切换条改下拉，无 JS 可用）+
+          「只看我有空的」开关链接（#3116）。排序、视图、开关、页码互相
+          保留：切排序 / 视图保留 available（两个组件都带上、开关链接也
+          拼进 href），切开关不带 page 回到第 1 页；开关链接本身是纯 GET
+          导航（无 JS 可用），开时 aria-pressed 高亮、再点即关。空列表也
+          渲染（#2599 review）。吸顶（#2628）：滚动到工具行时钉在滚动区
+          顶边（外壳头部在滚动区外，贴着顶栏下沿，不遮顶栏）。用 -top-4
+          不用 top-0：sticky 的吸附线按滚动区内边距框算，top-0 会停在
+          py-4 上内边距下 16px，滚过的卡片从这道缝露出来（浏览器验收）；
           z-[1100] 压过地图框隔离后的整个层叠上下文（见 job-map-frame）。
           负 margin + 同值内边距盖住滚动区的 px-4：不透明背景才铺满滚动
           区宽，滚过的卡片不会从两侧露出。控件里最低 44px（min-h-11），
@@ -634,20 +682,50 @@ export default function WorkerJobsPage() {
         data-testid="jobs-toolbar"
         className="sticky -top-4 z-[1100] -mx-4 flex flex-wrap items-center justify-between gap-2 bg-background px-4"
       >
-        <JobsViewToggle lang={lang} sort={sort} view={view} />
-        <JobsSortSelect lang={lang} sort={sort} view={view} />
+        <JobsViewToggle lang={lang} sort={sort} view={view} available={available} />
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <JobsSortSelect lang={lang} sort={sort} view={view} available={available} />
+          {/* 开关链接（#3116）：href 按取反后的 available 拼（jobsHref
+              只在打开时写 available=1），不带 page 天然回第 1 页。样式
+              照视图切换的分段控件（MASTER.md 控件）：打开填充高亮。 */}
+          <Link
+            to={jobsHref({ sort, view, available: !available })}
+            aria-pressed={available}
+            className={`inline-flex min-h-11 items-center rounded-control border px-4 text-sm font-medium ${
+              available
+                ? "border-border bg-info-soft text-primary"
+                : "border-border text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            {t(lang, "worker.jobs.onlyAvailable")}
+          </Link>
+        </div>
       </div>
+      {/* 没设置可工作时间（#3116）：开关打开时说明当前过滤口径——没设置
+          不等于全隐藏，只隐藏与已接工单时间冲突的单；链接去设置页，链接
+          文字复用「我的」页入口的同一句（写法同资料引导 hint 的链接）。 */}
+      {noSchedule && (
+        <Alert tone="info">
+          <p>
+            {t(lang, "worker.jobs.onlyAvailableNoSchedule")}{" "}
+            <Link to="/worker/me/availability" className="text-primary underline">
+              {t(lang, "worker.me.availabilityLink")}
+            </Link>
+          </p>
+        </Alert>
+      )}
       {body}
       {/* 分页条（STR-017 2/2，#3089）：两种视图共用同一页 rows，放在
           body 之后、分支之外（写法同 operator.jobs.tsx）。翻页链接经
-          hrefFor 保留 sort / view；切到别的排序或视图走 JobsViewToggle /
-          JobsSortSelect 的链接与表单——不带 page，天然回到第 1 页。 */}
+          hrefFor 保留 sort / view / available（#3116）；切到别的排序、
+          视图或开关状态走 JobsViewToggle / JobsSortSelect 的链接与表单、
+          开关自己的链接——都不带 page，天然回到第 1 页。 */}
       <Pager
         lang={lang}
         page={page}
         total={total}
         pageSize={pageSize}
-        hrefFor={(p) => jobsHref({ sort, view, page: p })}
+        hrefFor={(p) => jobsHref({ sort, view, available, page: p })}
       />
     </div>
   );
