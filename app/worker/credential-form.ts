@@ -1,17 +1,16 @@
 // Worker Credential 申请表单的解析（#621，Credential 4b/11）：multipart
 // FormData → Core applyForCredential 的输入。定位：照片相关的拒绝必须
-// 在调 Core 之前完成——「不是图片类型」Core 不拒（safePhotoContentType
-// 返回 undefined 时照片照存），放在表单层挡，否则照片已经存了；执照号
+// 在调 Core 之前完成——「不是图片类型」Core 不拒（按字节认不出的照片
+// 照存），放在表单层挡，否则照片已经存了；执照号
 // 先过 parseLicenceNumber，让执照号错误与照片错误能同时显示；typeId 只
 // 原样带出，合法性由 Core 判（解析层不查库），所以它的错误要等执照号
 // 和照片都通过之后的那次提交才会显示（#730：下拉框里选不到非法类型，
 // 不改实现）。执照号与照片是隐私数据：失败结果只带固定错误码，绝不带
-// 原始值；调用方同样不得把表单内容打进日志。单张照片的写法参照
-// app/worker/evidence-form.ts 的 collectPhotos / loadCheckedPhotos（那边
-// 是多张 + capturedAt，不共用）。
+// 原始值；调用方同样不得把表单内容打进日志。照片复用
+// app/worker/evidence-form.ts 的 loadCheckedPhotos 按魔数判定（ACC-015，
+// #3211 之 1/3；那边 collectPhotos / capturedAt 的多张写法不共用）。
 import { parseLicenceNumber } from "../core/credential";
-import { safePhotoContentType } from "../core/photo-content-type";
-import { MAX_PHOTO_BYTES } from "./evidence-form";
+import { loadCheckedPhotos, MAX_PHOTO_BYTES } from "./evidence-form";
 
 /**
  * 逐字段错误码（值只放错误码，不拼提交值——隐私；文案在字典里）。
@@ -37,8 +36,9 @@ export interface CredentialFormValue {
  * 返回、不调 Core；typeId 只原样带出，合法性由 Core 的
  * applyForCredential 判断，所以资质类型的错误要等执照号和照片都通过
  * 之后的那次提交才会显示（不是一次提交指出全部问题；下拉框里本来就
- * 选不到非法类型，不改实现，#730）。照片在通过大小与 content-type
- * 白名单后才读字节。
+ * 选不到非法类型，不改实现，#730）。缺失 / 0 字节 / 超限的预检不读字
+ * 节；通过后字节经 loadCheckedPhotos 按魔数识别类型，contentType 取识
+ * 别结果、不听客户端声明的值。
  */
 export async function parseCredentialForm(
   form: FormData,
@@ -51,7 +51,9 @@ export async function parseCredentialForm(
     errors.licenceNumber = "licenceInvalid";
   }
   // 没有照片（缺字段、字符串条目、空文件）与超限都先拒，不读字节；
-  // content-type 过 safePhotoContentType 白名单（#319），直通返回值。
+  // 之后按字节魔数判定（ACC-015，#3211 之 1/3）：认不出（伪装
+  // Content-Type 的文本、HTML / SVG、白名单外的图片）→ photoNotImage，
+  // 照片不落库。
   const entry = form.get("photo");
   let photo: CredentialFormValue["photo"] | undefined;
   if (!(entry instanceof File) || entry.size === 0) {
@@ -59,14 +61,11 @@ export async function parseCredentialForm(
   } else if (entry.size > MAX_PHOTO_BYTES) {
     errors.photo = "photoTooLarge";
   } else {
-    const contentType = safePhotoContentType(entry.type);
-    if (contentType === undefined) {
+    const loaded = await loadCheckedPhotos([entry]);
+    if ("error" in loaded) {
       errors.photo = "photoNotImage";
     } else {
-      photo = {
-        data: new Uint8Array(await entry.arrayBuffer()),
-        contentType,
-      };
+      photo = loaded.photos[0];
     }
   }
   if (licenceNumber === null || photo === undefined) {
