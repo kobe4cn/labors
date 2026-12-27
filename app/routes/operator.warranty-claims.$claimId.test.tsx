@@ -1358,14 +1358,18 @@ describe("action：审计（#3239）", () => {
       "general",
     );
 
+    // 必须带同源 Origin：否则 403 是 rejectCrossSitePost 挡的，走不到财务
+    // 门禁（假通过）。命令层 assignWarrantyRepair 另有 denyIfNotFinance 兜底，
+    // 两层都在 runAudited 之前 / 之内抛错，任一层挡下都不落审计。
     const caught = await catchThrown(() =>
       route.action(
-        actionArgs(claimId, validAssignForm(), { Cookie: cookie }),
+        actionArgs(claimId, validAssignForm(), sameOrigin(cookie)),
       ),
     );
 
     expect(thrownStatus(caught)).toBe(403);
     expect(await auditCount()).toBe(0);
+    await expectRefusedUntouched(claimId);
   });
 
   it("另派被业务拒绝不写审计（#3239）：已 reassigned 再提交 409，审计 0 条", async () => {
