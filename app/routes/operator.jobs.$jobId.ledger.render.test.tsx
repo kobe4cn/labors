@@ -82,7 +82,8 @@ function statusCellOf(html: string, atText: string): string {
   return tds[tds.length - 1] ?? "";
 }
 
-/** failed / canceled 网关退款的行（#2999）：一条退款行，状态由参数给出。 */
+/** failed / canceled / 已线下转账退回的网关退款行（#2999、#3058）：一条
+ *  退款行，状态由参数给出。 */
 function failedRefundRows(
   refund: JobLedgerRefundStatus,
   id: string,
@@ -93,7 +94,10 @@ function failedRefundRows(
       typeKey: "refund",
       rawMemo: null,
       amountCents:
-        refund.refundedCents + refund.failedCents + refund.processingCents,
+        refund.refundedCents +
+        refund.failedCents +
+        refund.processingCents +
+        refund.offlineTransferCents,
       fromKind: "secured",
       toKind: "requester",
       refund,
@@ -110,6 +114,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：退款失败（#2999）", () => 
     processingCents: 0,
     notAutoRefundedCents: 0,
     failedCents: 12000,
+    offlineTransferCents: 0,
   };
   const mixedFailed: JobLedgerRefundStatus = {
     state: "failed",
@@ -117,6 +122,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：退款失败（#2999）", () => 
     processingCents: 0,
     notAutoRefundedCents: 0,
     failedCents: 5000,
+    offlineTransferCents: 0,
   };
 
   it("zh-CN 纯失败：状态单元格是 退款失败，不含 待派发 / 已退", () => {
@@ -178,6 +184,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：退款失败（#2999）", () => 
     processingCents: 5000,
     notAutoRefundedCents: 0,
     failedCents: 3000,
+    offlineTransferCents: 0,
   };
 
   it("zh-CN 一成一败一待派发：已退 · 退款失败 · 待派发 三段齐全", () => {
@@ -265,6 +272,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：支付手续费（#2995）", () 
         processingCents: 440,
         notAutoRefundedCents: 0,
         failedCents: 0,
+        offlineTransferCents: 0,
       },
       payout: null,
       atText: "2027-01-02 10:00",
@@ -325,6 +333,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：合计区的退款失败行（LE
       processingCents: 0,
       notAutoRefundedCents: 0,
       failedCents: 12000,
+      offlineTransferCents: 0,
     },
     "lf-1",
   );
@@ -376,5 +385,98 @@ describe("/operator/jobs/:jobId/ledger 渲染：合计区的退款失败行（LE
     const dl = html.match(/<dl[\s\S]*?<\/dl>/)?.[0] ?? "";
     expect(dl).toMatch(/<dt[^>]*>Refunded to requester<\/dt>/);
     expect(dl).not.toContain("Refund failed");
+  });
+});
+
+describe("/operator/jobs/:jobId/ledger 渲染：线下转账登记（#3058）", () => {
+  // 纯登记（原路径 failed 后登记）：金额整段进 offlineTransferCents。
+  const transferred: JobLedgerRefundStatus = {
+    state: "offlineTransfer",
+    refundedCents: 0,
+    processingCents: 0,
+    notAutoRefundedCents: 0,
+    failedCents: 0,
+    offlineTransferCents: 12000,
+  };
+  // 拆分一成一败后登记：网关已退的 7000 与登记的 5000 分开。
+  const mixedTransferred: JobLedgerRefundStatus = {
+    state: "offlineTransfer",
+    refundedCents: 7000,
+    processingCents: 0,
+    notAutoRefundedCents: 0,
+    failedCents: 0,
+    offlineTransferCents: 5000,
+  };
+  // 登记后失败合计归 0、金额计入退款合计（LEDG-005 + #3189）。
+  const transferredTotals: JobLedgerTotals = {
+    collectedCents: 14400,
+    refundedCents: 12000,
+    refundFailedCents: 0,
+    paidToWorkerCents: 3000,
+    serviceFeeCents: 2400,
+    paymentFeeCents: 0,
+  };
+
+  it("zh-CN：状态单元格是 已线下转账退回，合计退款合计 NZ$120.00、无 退款失败合计", () => {
+    const html = renderPage("zh-CN", {
+      rows: failedRefundRows(transferred, "ot-1"),
+      totals: transferredTotals,
+    });
+
+    // 状态按单元格断言，且整页唯一（合计卡里没有「退款失败合计」行，
+    // 「已线下转账退回」只出现在这一格）。
+    const cell = statusCellOf(html, "2027-01-02 10:00");
+    expect(cell).toContain("已线下转账退回");
+    expect(html.match(/已线下转账退回/g) ?? []).toHaveLength(1);
+    expect(cell).not.toContain("退款失败");
+    expect(cell).not.toContain("待派发");
+    // 合计：退款合计计入登记金额，失败合计为 0 不渲染该行。
+    expect(html.match(/<dl/g) ?? []).toHaveLength(1);
+    const dl = html.match(/<dl[\s\S]*?<\/dl>/)?.[0] ?? "";
+    expect(dl).toMatch(/<dt[^>]*>退款合计<\/dt>/);
+    expect(dl).toMatch(/退款合计[\s\S]*?NZ\$120\.00/);
+    expect(dl).not.toContain("退款失败合计");
+  });
+
+  it("en：状态单元格是 Refunded by offline transfer，totals include NZ$120.00 refunded、no Refund failed", () => {
+    const html = renderPage("en", {
+      rows: failedRefundRows(transferred, "ot-2"),
+      totals: transferredTotals,
+    });
+
+    const cell = statusCellOf(html, "2027-01-02 10:00");
+    expect(cell).toContain("Refunded by offline transfer");
+    expect(html.match(/Refunded by offline transfer/g) ?? []).toHaveLength(1);
+    expect(cell).not.toContain("Refund failed");
+    expect(cell).not.toContain("Awaiting dispatch");
+    expect(html.match(/<dl/g) ?? []).toHaveLength(1);
+    const dl = html.match(/<dl[\s\S]*?<\/dl>/)?.[0] ?? "";
+    expect(dl).toMatch(/<dt[^>]*>Refunded to requester<\/dt>/);
+    expect(dl).toMatch(/Refunded to requester[\s\S]*?NZ\$120\.00/);
+    expect(dl).not.toContain("Refund failed");
+  });
+
+  it("zh-CN 一成一败登记：已退 NZ$70.00 · 线下转账退回 NZ$50.00，失败金额不再显示为 退款失败", () => {
+    const html = renderPage("zh-CN", {
+      rows: failedRefundRows(mixedTransferred, "ot-3"),
+      totals: ZERO_TOTALS,
+    });
+
+    const cell = statusCellOf(html, "2027-01-02 10:00");
+    expect(cell).toContain("已退 NZ$70.00 · 线下转账退回 NZ$50.00");
+    expect(cell).not.toContain("退款失败");
+    expect(cell).not.toContain("待派发");
+  });
+
+  it("en 一成一败登记：NZ$70.00 refunded · NZ$50.00 refunded by offline transfer", () => {
+    const html = renderPage("en", {
+      rows: failedRefundRows(mixedTransferred, "ot-4"),
+      totals: ZERO_TOTALS,
+    });
+
+    const cell = statusCellOf(html, "2027-01-02 10:00");
+    expect(cell).toContain("NZ$70.00 refunded · NZ$50.00 refunded by offline transfer");
+    expect(cell).not.toContain("Refund failed");
+    expect(cell).not.toContain("Awaiting dispatch");
   });
 });

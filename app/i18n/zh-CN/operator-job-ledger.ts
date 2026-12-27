@@ -50,8 +50,14 @@ const zhCN: Record<keyof typeof enOperatorJobLedger, string> = {
   "operator.jobLedger.refund.awaitingDispatch": "待派发",
   "operator.jobLedger.refund.shortfall": "差额",
   "operator.jobLedger.refund.external": "网关外登记",
+  // 线下转账登记（#3058）：失败金额经财务登记的线下银行转账退回。
+  "operator.jobLedger.refund.offlineTransfer": "已线下转账退回",
   "operator.jobLedger.refund.failed": "退款失败",
   "operator.jobLedger.refund.partialFailed": "已退 {refunded} · 退款失败 {failed}",
+  // 拆分路径网关退了部分、失败部分登记线下转账（#3058）；{offline} =
+  // 登记金额（= 登记时的失败合计）。
+  "operator.jobLedger.refund.partialOfflineTransfer":
+    "已退 {refunded} · 线下转账退回 {offline}",
   "operator.jobLedger.refund.partialFailedWithProcessing":
     "已退 {refunded} · 退款失败 {failed} · 待派发 {processing}",
   "operator.jobLedger.refund.partial": "已退 {refunded} · 待派发 {processing}",
