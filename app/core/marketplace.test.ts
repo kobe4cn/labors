@@ -6161,6 +6161,30 @@ describe("reopenAfterNoShow：No-show 后重新放出（#2658）", () => {
     expect(judged?.abandonedAt).toBeUndefined();
   });
 
+  it("getAssignmentForJob：判定后、重新放出后仍返回 No-show 行；新 Worker 重新 Grab 后返回新的那条（#3063）", async () => {
+    const { marketplace, clock, repo, job, assignment } =
+      await noShowJudgedPlumbingJob();
+    // 判定后、还没人重新 Grab：No-show 行（withdrawn、无 abandonedAt）
+    // 仍是本单当前记录（Requester 的 No-show 卡片、原 Worker 申诉靠它）。
+    await expect(marketplace.getAssignmentForJob(job.id)).resolves.toMatchObject(
+      { id: assignment.id, workerId: "w1" },
+    );
+    clock.set(new Date("2026-12-09T10:30:00.000Z"));
+    await marketplace.reopenAfterNoShow("r1", job.id);
+    await expect(marketplace.getAssignmentForJob(job.id)).resolves.toMatchObject(
+      { id: assignment.id, workerId: "w1" },
+    );
+
+    await grantPlumberCredential(repo, "w2");
+    const regrabbed = await marketplace.grab("w2", job.id);
+
+    // 两条都没写 abandonedAt：取最新成交的那条（同 currentAssignmentForJob），
+    // 不能返回旧的 No-show 行，否则新 Worker 被当成「别人的单」、详情页 404。
+    await expect(marketplace.getAssignmentForJob(job.id)).resolves.toMatchObject(
+      { id: regrabbed.id, workerId: "w2", status: "grabbed" },
+    );
+  });
+
   it("重复提交：第二次抛错、reopenedAt 与账本都停在第一次", async () => {
     const { marketplace, clock, job } = await noShowJudgedPlumbingJob();
     clock.set(new Date("2026-12-09T10:30:00.000Z"));

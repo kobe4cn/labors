@@ -197,6 +197,10 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // {time} 是 No-show 截止时刻（noShowDeadline，服务端按 NZ 时间格式化），
   // 由调用方替换（t 不支持插值，写法同 checkIn.opensAt 的 {time}）。
   "worker.assignment.checkIn.lateHint": "已迟到，请在 {time} 前签到",
+  // 重新放出的单（#3063）：Job 判 No-show 后重新放出、新工人 Grab 到，
+  // 并不迟到——提示只报签到截止时刻，不含「迟到」；{time} 同 lateHint
+  // 由调用方替换。
+  "worker.assignment.checkIn.deadlineHint": "请在 {time} 前签到",
   // No-show（#2550）：任务详情状态卡、时间线节点与截止后签到被拒的固定
   // 提示。{n} 由调用方用 RELIABILITY_CONFIG 的扣分替换（t 不支持插值），
   // 分数不写死在文案里。Check-in 按译名表译成「签到」，No-show 保留英文

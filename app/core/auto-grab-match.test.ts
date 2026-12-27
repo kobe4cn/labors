@@ -10,7 +10,12 @@ import {
   type AutoGrabMatchContext,
 } from "./auto-grab-match";
 import { validateReopenEnd } from "./no-show-reopen-extension";
-import type { AutoGrabRule, Job, WorkerProfile } from "./ports";
+import type {
+  AutoGrabRule,
+  Job,
+  WorkerAvailability,
+  WorkerProfile,
+} from "./ports";
 
 /**
  * 2027-01-04（周一）奥克兰本地 09:00–11:00：NZDT（UTC+13），换算回
@@ -339,6 +344,110 @@ describe("autoGrabRuleMatches: slot", () => {
         baseCtx(),
       ),
     ).toEqual({ ok: false, reason: "slot" });
+  });
+});
+
+describe("autoGrabRuleMatches: slotMode availability（#3113）", () => {
+  // 跟随可工作时间：slot 条件改用 windowFitsAvailability（#3110）判断，
+  // 规则自身的 days / startTime / endTime 一律不看。时段夹具都覆盖
+  // MON_WINDOW（本地周一 09:00–11:00），把「不符合」隔离成单一原因。
+  function availability(
+    overrides: Partial<WorkerAvailability> = {},
+  ): WorkerAvailability {
+    return {
+      workerId: "worker-1",
+      weekly: [{ day: 1, start: "09:00", end: "17:00" }],
+      unavailableDates: [],
+      ...overrides,
+    };
+  }
+
+  function availabilityRule(
+    overrides: Partial<AutoGrabRule> = {},
+  ): AutoGrabRule {
+    return baseRule({ slotMode: "availability", ...overrides });
+  }
+
+  it("窗口完整落在当天的一段里：符合", () => {
+    expect(
+      autoGrabRuleMatches(
+        availabilityRule(),
+        baseJob(),
+        baseCtx({ availability: availability() }),
+      ),
+    ).toEqual({ ok: true });
+  });
+
+  it("窗口跨两段（08–10、10:30–12 上的 09–11）：slot——须完整落在同一段", () => {
+    expect(
+      autoGrabRuleMatches(
+        availabilityRule(),
+        baseJob(),
+        baseCtx({
+          availability: availability({
+            weekly: [
+              { day: 1, start: "08:00", end: "10:00" },
+              { day: 1, start: "10:30", end: "12:00" },
+            ],
+          }),
+        }),
+      ),
+    ).toEqual({ ok: false, reason: "slot" });
+  });
+
+  it("当天是不可用日期：slot", () => {
+    expect(
+      autoGrabRuleMatches(
+        availabilityRule(),
+        baseJob(),
+        baseCtx({
+          availability: availability({
+            unavailableDates: ["2027-01-04"],
+          }),
+        }),
+      ),
+    ).toEqual({ ok: false, reason: "slot" });
+  });
+
+  it("跨本地日的 Time Window：slot", () => {
+    expect(
+      autoGrabRuleMatches(
+        availabilityRule(),
+        baseJob({ timeWindow: OVERNIGHT_WINDOW }),
+        baseCtx({ availability: availability() }),
+      ),
+    ).toEqual({ ok: false, reason: "slot" });
+  });
+
+  it("工人没设置可工作时间（availability 不传）：ok——等于不限制", () => {
+    expect(
+      autoGrabRuleMatches(availabilityRule(), baseJob(), baseCtx()),
+    ).toEqual({ ok: true });
+  });
+
+  it("weekly 为空与未设置等价：ok，也不看不可用日期", () => {
+    expect(
+      autoGrabRuleMatches(
+        availabilityRule(),
+        baseJob(),
+        baseCtx({
+          availability: availability({
+            weekly: [],
+            unavailableDates: ["2027-01-04"],
+          }),
+        }),
+      ),
+    ).toEqual({ ok: true });
+  });
+
+  it("规则自身的 days 不含当天仍符合：跟随时 days/startTime/endTime 不起作用", () => {
+    expect(
+      autoGrabRuleMatches(
+        availabilityRule({ days: [2], startTime: "12:00", endTime: "13:00" }),
+        baseJob(),
+        baseCtx({ availability: availability() }),
+      ),
+    ).toEqual({ ok: true });
   });
 });
 

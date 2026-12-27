@@ -1104,12 +1104,17 @@ export interface Commands {
    * 合法（非整数、< 1、越界）压回边界：page 压到 [1, totalPages]（空表
    * 时 totalPages 记 1，行照旧为空），pageSize 压到至少 1；返回的 page /
    * pageSize 是压界后的实际值，total 是可见单总数（不是页数）。#3089 起
-   * 路由接这个方法；全量版留给旧调用方，行为不变。
+   * 路由接这个方法；全量版留给旧调用方，行为不变。#3115 起 opts 可带
+   * filter（「只看我有空的」，#3116 由路由用 jobFitsWorkerSchedule 构造，
+   * 命令层不读 availability）：在可见性过滤之后、排序与切页之前执行，
+   * total 与各页都是过滤后的条数；不传时行为与 #3088 一致。
    */
   listOpenJobsPageWithRequesterRating(opts: {
     sort: JobSort;
     page: number;
     pageSize: number;
+    /** 「只看我有空的」谓词（#3115）：可选；只对可见单调用。 */
+    filter?: (job: Job) => boolean;
   }): Promise<{
     rows: OpenJobWithRequesterRating[];
     total: number;
@@ -2697,10 +2702,17 @@ export function commandsFor(
       // 只有 Worker 能调（#3088）：requester / operator 403，可见性过滤
       // 与全量版共用 visibleOpenJobsForWorker（同一次可见性判定）。
       denyIfNot("worker");
+      // filter（#3115，「只看我有空的」）在可见性过滤之后、排序与切页
+      // 之前执行：total 是过滤后的条数，评分也只落到过滤后本页涉及的
+      // requesterId。filter 由路由构造（#3116），命令层不读 availability。
+      const visible = await visibleOpenJobsForWorker();
       // 先排序再切页（STR-017）：sortOpenJobs 不改入参、排序稳定，并列
       // 时保持门面返回的原顺序。切页只在本页内查评分（withRequesterRatings
       // 的入参就是本页的行）。
-      const sorted = sortOpenJobs(await visibleOpenJobsForWorker(), opts.sort);
+      const sorted = sortOpenJobs(
+        visible.filter((row) => !opts.filter || opts.filter(row.job)),
+        opts.sort,
+      );
       const total = sorted.length;
       // 页码压界（#3088 decided：#3085 的 clampPage 未合并、auth 层不依赖
       // ui 层，本地算）：非整数 / NaN / < 1 回落到 1，越界压到最后一页

@@ -2547,6 +2547,107 @@ describe("命令门面的角色收口", () => {
     expect(first.rows.map((row) => row.job.id)).toEqual(sortedIds.slice(0, 3));
   });
 
+  // #3115（Availability 6/10）：filter（「只看我有空的」，#3116 由路由
+  // 用 jobFitsWorkerSchedule 构造，命令层只要求 (job) => boolean 的纯
+  // 谓词）在可见性过滤之后、排序与切页之前执行：total 与各页都是过滤
+  // 后的条数，被滤掉的请求方不查评分。不传 filter 的行为由上面 #3088
+  // 的用例守住，这里不重复。
+  it("listOpenJobsPageWithRequesterRating：filter 在切页前生效，total 是过滤后的条数，两页拼起来等于过滤后全量排序，被滤掉的请求方不查评分（#3115）", async () => {
+    const { repo, marketplace } = setup();
+    // 夹具同 #3088 的种子：7 张可见单（requester-1 四张、requester-2
+    // 三张），suburb 互不相同、都在 50km 半径内。
+    await createWorker(repo, "worker-1", "+64210000002");
+    await repo.saveWorkerProfile({
+      userId: "worker-1",
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      categoryIds: ["general-repair"],
+      equipment: ["car", "ute"],
+    });
+    const worker = commandsFor(USERS.worker, marketplace);
+    const seeds = [
+      ["Ōtāhuhu", 18, "requester-1"],
+      ["Ponsonby", 6, "requester-1"],
+      ["Manurewa", 30, "requester-2"],
+      ["Remuera", 12, "requester-1"],
+      ["Onehunga", 36, "requester-2"],
+      ["Papatoetoe", 24, "requester-1"],
+      ["Mount Wellington", 0, "requester-2"],
+    ] as const;
+    for (const [i, [suburb, offsetHours, requesterId]] of seeds.entries()) {
+      const start = new Date(
+        new Date("2026-12-09T08:00:00.000Z").getTime() + offsetHours * 3600_000,
+      );
+      await marketplace.publishJob({
+        requesterId,
+        ...publishInput(),
+        categoryId: "general-repair",
+        address: {
+          street: `${i + 1} Test St`,
+          suburb,
+          city: "Auckland",
+          postcode: "1060",
+        },
+        timeWindow: {
+          start,
+          end: new Date(start.getTime() + 4 * 3600_000),
+        },
+      });
+    }
+
+    // filter：只留 requester-1 的 4 张（真实 filter 按日程判定，命令层
+    // 不关心谓词内容）。基准顺序：对全量结果先 filter 再 sortOpenJobs。
+    const filter = (job: Job) => job.requesterId === "requester-1";
+    const full = await worker.listOpenJobsWithRequesterRating();
+    const expectedIds = sortOpenJobs(
+      full.filter((row) => filter(row.job)),
+      "start",
+    ).map((row) => row.job.id);
+    // 前置：7 张可见单里 filter 恰好留 4 张（种子一变这里先红）。
+    expect(full).toHaveLength(7);
+    expect(expectedIds).toHaveLength(4);
+
+    const summary = vi.spyOn(repo, "ratingSummaryFor");
+    const pageSize = 3;
+    const collected: string[] = [];
+    let page = 0;
+    while (collected.length < 4) {
+      page += 1;
+      summary.mockClear();
+      const result = await worker.listOpenJobsPageWithRequesterRating({
+        sort: "start",
+        page,
+        pageSize,
+        filter,
+      });
+      // total 是过滤后的 4（不是可见单的 7，也不是页数）。
+      expect(result.total).toBe(4);
+      expect(result.page).toBe(page);
+      expect(result.pageSize).toBe(pageSize);
+      // 本页张数：4 张按 pageSize 3 切两页是 3、1。
+      expect(result.rows).toHaveLength(
+        Math.min(pageSize, 4 - (page - 1) * pageSize),
+      );
+      // 被滤掉的 requester-2 的单任何一页都不出现：本页每一行都是
+      // requester-1 的。
+      for (const row of result.rows) {
+        expect(row.job.requesterId).toBe("requester-1");
+      }
+      // 评分只查过滤后本页涉及的 Requester：requester-2 从不被查。
+      expect(summary).toHaveBeenCalledTimes(1);
+      expect(summary).toHaveBeenCalledWith("requester-1");
+      collected.push(...result.rows.map((row) => row.job.id));
+    }
+    // 恰好两页：3、1。两页拼起来等于对 filter 后全量 sortOpenJobs 的顺序。
+    expect(page).toBe(2);
+    expect(collected).toEqual(expectedIds);
+    // 全程没查过 requester-2 的评分。
+    expect(
+      summary.mock.calls.some((call) => call[0] === "requester-2"),
+    ).toBe(false);
+  });
+
   // #1828：可抢列表每行带大约距离（原始 km，suburb 中心点估算，取整
   // 在展示层）。普通单只有 toJobKm；送货单按取货点算 toJobKm、另有
   // pickupToDropoffKm；行里的 Job 走 ADR 0019 的浏览视图（送达
