@@ -210,10 +210,14 @@ function formStateOf(
 }
 
 /**
- * action 接受的 intent 全集：提交裁决与财务确认裁决（#2138），动作里按
- * intent 分流。
+ * action 接受的 intent 全集：提交裁决、财务确认裁决（#2138）与财务驳回
+ * 退回重填（#3122 拆 1/3），动作里按 intent 分流。
  */
-const FORM_INTENTS = ["submitVerdict", "confirmVerdict"] as const;
+const FORM_INTENTS = [
+  "submitVerdict",
+  "confirmVerdict",
+  "rejectVerdict",
+] as const;
 
 /** intent 严格相等且恰好一个：空串、大小写变体、File、重复键都是 undefined。 */
 function formIntentOf(
@@ -272,6 +276,11 @@ export async function action({ request, params }: Route.ActionArgs) {
   // 错误挡掉。
   if (intent === "confirmVerdict") {
     return confirmVerdict(commands, params.claimId);
+  }
+  // 驳回分支同样先于解析裁决种类分流：驳回表单没有 kind / amount，只有
+  // intent 和页面读到的 submittedAt（#3122 拆 1/3）。
+  if (intent === "rejectVerdict") {
+    return rejectVerdict(commands, params.claimId, form);
   }
   // intent 与裁决种类都要求严格相等且恰好一个。intent 缺失 / 重复 /
   // 白名单外与种类缺失 / 重复共用 kind 字段
@@ -343,8 +352,9 @@ export async function action({ request, params }: Route.ActionArgs) {
  * - 已结案、还没提交裁决、Claim 已不在可赔付状态、金额已越过上限：409，
  *   不带 echo（确认表单没有可回填的输入），不写账；
  * - Claim 不可达：与 loader 同一个 404。
- * 确认表单不带回页面加载时的裁决：裁决提交后不能改，页面过期只有「已
- * 被别人确认」与「Claim 状态已变」，都由 core 判 409、不写账。
+ * 确认表单不带回页面加载时的裁决：提交后只能由财务驳回重填（#3122），
+ * 页面过期只有「已被别人确认」与「Claim 状态已变」，都由 core 判 409、
+ * 不写账。
  */
 async function confirmVerdict(
   commands: Commands,
@@ -372,6 +382,71 @@ async function confirmVerdict(
   // PRG：重定向回本页，loader 重跑后裁决区块显示「已结案」，确认按钮
   // 消失。
   return redirect(`/operator/disputes/warranty/${claimId}`);
+}
+
+/**
+ * 财务驳回待确认的裁决（#3122 拆 1/3，退回重填）：清裁决四列，Dispute
+ * 回到待提交。错误按 error.name 映射，写法照 confirmVerdict：
+ * - 非财务（含权限列没设、脏值）：命令层 denyIfNotFinance 抛 403，原样
+ *   冒泡，不接成 actionData；
+ * - 四眼原则：提交人本人驳回时 core 抛 DisputeSelfConfirmationError →
+ *   throw 403；
+ * - 已结案、还没提交、提交时刻对不上（读到之后已被驳回并重新提交，防
+ *   ABA）：409 conflict，不带 echo（驳回表单没有可回填的输入），不写库；
+ * - Claim 不可达：与 loader 同一个 404。
+ * 表单必须带回页面读到的 submittedAt：提交后只能由财务驳回重填
+ *（#3122），读到之后被驳回并重新提交的旧页面驳回不了——core 用它防
+ * ABA。submittedAt 缺失 / 重复 / 不是合法时刻都是 400 字段错误（隐藏
+ * 字段坏了不可能由正常操作触发，写法同 intent / kind 的口径），挡在
+ * 命令层之前、不写库；复用 conflict 文案提示刷新页面，#3186 接上驳回
+ * 按钮后随表单一起调整。
+ */
+async function rejectVerdict(
+  commands: Commands,
+  claimId: string,
+  form: FormData,
+) {
+  const submittedAt = submittedAtOf(form);
+  if (submittedAt === undefined) {
+    return data({ error: "conflict" } satisfies VerdictFormResult, {
+      status: 400,
+    });
+  }
+  try {
+    await commands.rejectWarrantyDisputeVerdict(claimId, submittedAt);
+  } catch (error) {
+    const errorName = error instanceof Error ? error.name : undefined;
+    switch (errorName) {
+      case "DisputeSelfConfirmationError":
+        throw data(null, { status: 403 });
+      case "WarrantyDisputeRejectStateError":
+        return data({ error: "conflict" } satisfies VerdictFormResult, {
+          status: 409,
+        });
+      case "WarrantyClaimAccessError":
+        throw data(null, { status: 404 });
+      default:
+        throw error;
+    }
+  }
+  // PRG：重定向回本页，loader 重跑后裁决区块回到「待提交」，提交表单
+  // 重新出现。
+  return redirect(`/operator/disputes/warranty/${claimId}`);
+}
+
+/**
+ * 驳回表单的 submittedAt（#3122 拆 1/3）：严格相等且恰好一个、是字符串、
+ * 能解析成合法时刻；任何不满足都返回 undefined（调用方 400，挡在命令
+ * 层之前、不写库）。解析宽松没有关系：它只作为等值条件进存储层的条件
+ * 写入，与库里提交时刻相等的值才生效。
+ */
+function submittedAtOf(form: FormData): Date | undefined {
+  const values = form.getAll("submittedAt");
+  if (values.length !== 1 || typeof values[0] !== "string") {
+    return undefined;
+  }
+  const parsed = new Date(values[0]);
+  return Number.isNaN(parsed.getTime()) ? undefined : parsed;
 }
 
 export function meta({ loaderData }: Route.MetaArgs) {
