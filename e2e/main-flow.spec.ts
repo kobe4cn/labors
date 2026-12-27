@@ -277,6 +277,21 @@ const LEDGER_FINANCE_OPERATOR_PHONE = "+642100030071";
 // operator-1 / operator-2，避开 60 秒发码限频）。
 const AUDIT_LOG_FINANCE_OPERATOR_PHONE = "+642100031771";
 const AUDIT_LOG_GENERAL_OPERATOR_PHONE = "+642100031772";
+// #3178 审计记录页筛选：专用 general Operator 与两个操作人（现建账号，
+// 不复用种子号，避开 60 秒发码限频；按 id 挑行，不受库里别的记录影响）。
+const AUDIT_FILTER_GENERAL_OPERATOR_PHONE = "+642100031781";
+const AUDIT_FILTER_ACTOR_A = {
+  id: "worker-3178a",
+  phone: "+642100031782",
+  role: "worker",
+  displayName: "Audit Actor A",
+} as const;
+const AUDIT_FILTER_ACTOR_B = {
+  id: "worker-3178b",
+  phone: "+642100031783",
+  role: "worker",
+  displayName: "Audit Actor B",
+} as const;
 // #3104 运营配置写操作补写审计的专用 general Operator：现建账号，审计按
 // 它的 userId 筛，不受主链路其他用例写的审计影响（也避开 60 秒发码限频）。
 const CONFIG_AUDIT_OPERATOR_PHONE = "+642100031041";
@@ -31386,12 +31401,130 @@ test.describe.serial("主链路", () => {
           /\S/,
           "Operator 2",
           action,
-          new RegExp(`\\(${worker.id}\\)$`),
+          // 专用 Worker 没有姓名：取不到名字时只显示一次 id（#3178）。
+          worker.id,
           object,
           "Platform",
           reason,
         ]);
       }
+    } finally {
+      await context.close();
+    }
+  });
+
+  // #3178（票面 Browser check）：审计记录页筛选。写两条不同操作人（本用例
+  // 现建的两个 Worker）的记录；general 打开后两条都在且倒序、「Scope」列
+  // 表头与单元格不折行；点第一条的操作人名字 → URL 带 actor=、只剩该
+  // 操作人、出现一个可清除标签；点标签的 × → actor= 消失、两条都回来；
+  // 下拉框选一个没有记录的动作并提交 → 筛选后的空状态，下拉框没有
+  // 「Payout run」；直接开 ?action=payout.run → 列表为空、没有动作标签。
+  test("审计记录页筛选：点操作人名字带上 actor 筛选、标签可清除、general 不见资金类动作（#3178）", async ({
+    browser,
+  }) => {
+    for (const actor of [AUDIT_FILTER_ACTOR_A, AUDIT_FILTER_ACTOR_B]) {
+      if ((await repo.getUser(actor.id)) === undefined) {
+        await repo.createUser(actor);
+      }
+    }
+    if ((await repo.getUserByPhone(AUDIT_FILTER_GENERAL_OPERATOR_PHONE)) === undefined) {
+      await repo.createUser({
+        phone: AUDIT_FILTER_GENERAL_OPERATOR_PHONE,
+        role: "operator",
+        operatorPermission: "general",
+      });
+    }
+    const auditLog = new PostgresAuditLog(pool);
+    await auditLog.record([
+      {
+        actor: { kind: "user", userId: AUDIT_FILTER_ACTOR_A.id },
+        action: "worker.ban",
+        subject: { type: "user", id: AUDIT_FILTER_ACTOR_B.id },
+        object: { type: "user", id: AUDIT_FILTER_ACTOR_B.id },
+        scopeOrganizationId: null,
+        reason: "e2e-3178 A",
+      },
+    ]);
+    // 第二条后写：occurred_at 更晚，倒序时排在前面。
+    await auditLog.record([
+      {
+        actor: { kind: "user", userId: AUDIT_FILTER_ACTOR_B.id },
+        action: "worker.unban",
+        subject: { type: "user", id: AUDIT_FILTER_ACTOR_A.id },
+        object: { type: "user", id: AUDIT_FILTER_ACTOR_A.id },
+        scopeOrganizationId: null,
+        reason: "e2e-3178 B",
+      },
+    ]);
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const page = await context.newPage();
+      await login(page, AUDIT_FILTER_GENERAL_OPERATOR_PHONE, "/operator/audit-log");
+      await expect(
+        page.getByRole("heading", { level: 1, name: "Audit log" }),
+      ).toBeVisible();
+      const main = page.getByRole("main");
+      const ownRows = main.getByRole("row").filter({ hasText: /e2e-3178/ });
+      const chips = main
+        .getByRole("listitem")
+        .filter({ has: page.getByRole("link", { name: /^Remove filter: / }) });
+      await expect(ownRows).toHaveCount(2);
+      await expect(ownRows.nth(0)).toContainText("e2e-3178 B");
+      await expect(ownRows.nth(1)).toContainText("e2e-3178 A");
+      // 「Scope」列表头与单元格各包 whitespace-nowrap、只占一行。
+      const scopeHeader = main.locator("th").nth(5);
+      await expect(scopeHeader).toHaveText("Scope");
+      await expect(scopeHeader.locator("span.whitespace-nowrap")).toHaveCount(1);
+      await expect(
+        ownRows.nth(0).getByRole("cell").nth(5).locator("span.whitespace-nowrap"),
+      ).toHaveText("Platform");
+
+      // 点第一条的操作人名字：带上 actor=，只剩该操作人，出现一个标签。
+      await ownRows
+        .nth(0)
+        .getByRole("link", { name: AUDIT_FILTER_ACTOR_B.displayName, exact: true })
+        .click();
+      await expect(page).toHaveURL(
+        new RegExp(`[?&]actor=${AUDIT_FILTER_ACTOR_B.id}(?:&|$)`),
+      );
+      await expect(ownRows).toHaveCount(1);
+      await expect(ownRows).toContainText("e2e-3178 B");
+      await expect(chips).toHaveCount(1);
+      await expect(chips).toContainText(`Actor: ${AUDIT_FILTER_ACTOR_B.displayName}`);
+
+      // 点标签上的清除：actor= 消失、两条都回来、标签没了。
+      await chips
+        .getByRole("link", {
+          name: `Remove filter: Actor: ${AUDIT_FILTER_ACTOR_B.displayName}`,
+        })
+        .click();
+      await expect(page).toHaveURL(/\/operator\/audit-log$/);
+      await expect(ownRows).toHaveCount(2);
+      await expect(chips).toHaveCount(0);
+
+      // 动作下拉框选一个没有记录的动作并提交：筛选后的空状态；下拉框
+      // 不列资金类动作。
+      const actionSelect = main.getByLabel("Action", { exact: true });
+      await expect(
+        actionSelect.locator("option", { hasText: "Payout run" }),
+      ).toHaveCount(0);
+      await expect(actionSelect.locator('option[value="payout.run"]')).toHaveCount(0);
+      await actionSelect.selectOption("category.create");
+      await main.getByRole("button", { name: "Apply" }).click();
+      await expect(page).toHaveURL(/[?&]action=category\.create(?:&|$)/);
+      await expect(main.getByText("No records match the filters")).toBeVisible();
+      await expect(chips).toHaveCount(1);
+      await expect(chips).toContainText("Action: Category created");
+
+      // general 直接开 ?action=payout.run：列表为空、没有动作标签。
+      await page.goto("/operator/audit-log?action=payout.run");
+      await expect(main.getByText("No audit records")).toBeVisible();
+      await expect(main.locator("tbody tr").filter({ hasText: /e2e-3178/ })).toHaveCount(0);
+      await expect(chips).toHaveCount(0);
+      await expect(actionSelect).toHaveValue("");
     } finally {
       await context.close();
     }
