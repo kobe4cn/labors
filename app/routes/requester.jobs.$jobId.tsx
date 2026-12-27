@@ -1749,9 +1749,19 @@ function reopenCardData(
   };
 }
 
-/** 补付撞上状态变化的 409（#2294）：带机器码，页面显示对应的一行提示。 */
-function topUpErrorData(error: "abandonFailed" | "abandonFirst") {
-  return data({ topUpError: error }, { status: 409 });
+/** 补付撞上状态变化的 409（#2294）：带机器码，页面显示对应的一行提示。
+ * pendingFirst（PCH-007，改价撞上一笔目标价不同的待补付）带那笔的新价，
+ * 提示里按发单方语言格式化。 */
+function topUpErrorData(
+  error: "abandonFailed" | "abandonFirst" | "pendingFirst",
+  pendingNewPrice?: number,
+) {
+  return data(
+    pendingNewPrice === undefined
+      ? { topUpError: error }
+      : { topUpError: error, pendingNewPrice },
+    { status: 409 },
+  );
 }
 
 /** 补付期间降过价（#2154 代理验收补充）：差额按「加价时的旧价 →
@@ -1763,6 +1773,27 @@ function priceChangeTopUpStale(
   topUp: Extract<TopUp, { kind: "price_change" }>,
 ): boolean {
   return job.price + topUp.amount !== topUp.newPrice;
+}
+
+/** 补付 409 的一行提示（#2294 / PCH-007）：pendingFirst 的金额在这里
+ * 按发单方语言格式化（fillTemplate + formatNzd，写法同退款卡）。
+ * pendingNewPrice 由 action 一定带上，?? 0 只是给类型收窄的兜底。 */
+function topUpErrorAlertText(
+  lang: Lang,
+  error: "abandonFailed" | "abandonFirst" | "pendingFirst",
+  pendingNewPrice: number | undefined,
+): string {
+  switch (error) {
+    case "abandonFailed":
+      return t(lang, "requester.jobDetail.topUp.abandonFailed");
+    case "abandonFirst":
+      return t(lang, "requester.jobDetail.topUp.abandonFirst");
+    case "pendingFirst":
+      return fillTemplate(
+        t(lang, "requester.jobDetail.topUp.pendingFirst"),
+        { price: formatNzd(pendingNewPrice ?? 0, lang) },
+      );
+  }
 }
 
 /** 取消确认块的金额是按页面加载时的阶段算的（#784 审查）：提交时阶段
@@ -1971,12 +2002,14 @@ export async function action({ request, params }: Route.ActionArgs) {
           )
         : redirect(`/requester/jobs/${params.jobId}`);
     } catch (error) {
-      // 已有另一笔待补付（ADR 0018 一次只有一笔）：跳那一笔的付款页继续
-      // 付款，不是 500。Core 记 Top-up、建 PI 之外什么都不写（topUpId 是
-      // 构造函数带上的那一笔），直接跳转即可；放在状态码映射与重读核对
-      // 之前——此时 Job 还是 open，落到下面的核对会被原样抛成 500。
-      // 但那一笔补付期间降过价（#2154）时付款页不下发表单，跳过去只会
-      // 看到「已失效」：改回 409 提示先放弃，放弃后可再加价。
+      // 已有另一笔待补付（ADR 0018 一次只有一笔）。先判失效（#2154）：
+      // 那笔已付不出去时提示先放弃——失效优先于价格不同，对失效的笔说
+      // 「先付款」走不通。再判目标价（PCH-007）：这次输入的价与那笔的
+      // newPrice 不同时留在详情页 409 提示先付款或放弃——付款页只列那
+      // 笔的金额，静默跳过去会让人以为在为这次的价付款；不建第二笔补
+      // 付。目标价相同（重复提交）、pending 没取到或不是 price_change
+      // 时照旧跳那一笔的付款页继续付款。放在状态码映射与重读核对之前
+      // ——此时 Job 还是 open，落到下面的核对会被原样抛成 500。
       if (isTopUpAlreadyPendingError(error)) {
         const pending = await repo.getTopUp(error.topUpId);
         if (
@@ -1985,6 +2018,13 @@ export async function action({ request, params }: Route.ActionArgs) {
           priceChangeTopUpStale(job, pending)
         ) {
           return topUpErrorData("abandonFirst");
+        }
+        if (
+          pending !== undefined &&
+          pending.kind === "price_change" &&
+          pending.newPrice !== parsed.cents
+        ) {
+          return topUpErrorData("pendingFirst", pending.newPrice);
         }
         return redirect(
           `/requester/jobs/${params.jobId}/pay?topUp=${encodeURIComponent(error.topUpId)}`,
@@ -3231,9 +3271,15 @@ export default function RequesterJobDetailPage() {
       : undefined;
   const claimConflict = claimConflictReason(actionData);
   // 放弃补付的 409 提示（#2294）：机器码 → 区块内一行文案（渲染处取键）。
+  // pendingFirst（PCH-007）另带那笔待补付的目标价，在页面按发单方语言
+  // 格式化（action 只传分值）。
   const topUpError =
     actionData !== undefined && "topUpError" in actionData
       ? actionData.topUpError
+      : undefined;
+  const pendingNewPrice =
+    actionData !== undefined && "pendingNewPrice" in actionData
+      ? actionData.pendingNewPrice
       : undefined;
   // 延长重新放出的 400（#2706）：表单里的 newEnd 非法（格式、控制字
   // 符、不存在的日期 / 夏令时跳过的时刻、越界）→ No-show 卡片的结束
@@ -3635,12 +3681,7 @@ export default function RequesterJobDetailPage() {
               一起消失。 */}
           {topUpError !== undefined && (
             <p role="alert" className="mt-3 text-destructive">
-              {t(
-                lang,
-                topUpError === "abandonFailed"
-                  ? "requester.jobDetail.topUp.abandonFailed"
-                  : "requester.jobDetail.topUp.abandonFirst",
-              )}
+              {topUpErrorAlertText(lang, topUpError, pendingNewPrice)}
             </p>
           )}
           {/* 已批准的追加金额与追加 Service Fee（#602）：在明细下方手写这几行
