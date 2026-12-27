@@ -1567,16 +1567,22 @@ describePg("PostgresRepository 契约", () => {
       expect(new Set(xmins).size).toBe(4);
     });
 
-    it("两个 runAudited 交错、A 的审计插入失败回滚：A 的 Ban 行不留下，B 的审计行与 Ban 行仍在", async () => {
+    it("两个 runAudited 交错（A 在 B 的事务未提交时写）、A 的审计插入失败回滚：A 的 Ban 行不留下，B 的审计行与 Ban 行仍在", async () => {
       const workerA = await repo.createUser({ phone: "+64211100007", role: "worker" });
       const workerB = await repo.createUser({ phone: "+64211100008", role: "worker" });
       let bMayStart = () => {};
       const startedA = new Promise<void>((resolve) => {
         bMayStart = resolve;
       });
-      let resumeA = () => {};
-      const bCommitted = new Promise<void>((resolve) => {
-        resumeA = resolve;
+      // A 在 B 的事务还开着时写（B 已进 fn、未提交）：换成「进出时保存 /
+      // 恢复」的模块全局变量，A 的 Ban 行会落进 B 的事务、随 B 提交而变红
+      let aMayWrite = () => {};
+      const bInside = new Promise<void>((resolve) => {
+        aMayWrite = resolve;
+      });
+      let bMayWrite = () => {};
+      const aWrote = new Promise<void>((resolve) => {
+        bMayWrite = resolve;
       });
 
       const runA = log.runAudited(
@@ -1588,14 +1594,17 @@ describePg("PostgresRepository 契约", () => {
         ],
         async () => {
           bMayStart();
-          await bCommitted;
+          await bInside;
           await banOf(workerA.id);
+          bMayWrite();
           return workerA.id;
         },
       );
       let txidOfB = "";
       const runB = log.runAudited(banEntries, async () => {
         await startedA;
+        aMayWrite();
+        await aWrote;
         await banOf(workerB.id);
         const { rows } = await currentAmbientTx()!.execute<{ x: string }>(
           "select txid_current()::text as x",
@@ -1604,9 +1613,8 @@ describePg("PostgresRepository 契约", () => {
         return workerB.id;
       });
 
-      await expect(runB).resolves.toBe(workerB.id);
-      resumeA();
       await expect(runA).rejects.toThrow(AuditEntryInvalidError);
+      await expect(runB).resolves.toBe(workerB.id);
 
       // A：业务写已被审计失败连带回滚
       expect(await banEventCount(workerA.id)).toBe(0);
