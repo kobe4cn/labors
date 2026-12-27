@@ -19,11 +19,12 @@ import {
 } from "./fakes";
 import { withInstantPayment } from "./fakes/instant-payment";
 import {
-  crossedOpenPhaseBoundary,
   openPhasePushRule,
+  unpushedOpenPhaseBoundaries,
 } from "./open-phase-push-rule";
 import type { PublishJobInput } from "./marketplace";
 import { createMarketplace } from "./marketplace";
+import { jobExpiryRule } from "./job-expiry";
 import { newJobPushRule } from "./new-job-push-rule";
 import type { WorkerProfile } from "./ports";
 
@@ -45,6 +46,9 @@ async function setup(options: {
     ids: readonly string[],
     today: string,
   ) => Promise<ReadonlySet<string>>;
+  /** 单轮发送上限（#3151），只传给 openPhasePushRule（首轮推送不限额，
+   * 免得截断发生在首轮、边界被当成发布时跳过的阶段）。 */
+  maxPublishesPerRound?: number;
 } = {}) {
   const clock = new FakeClock(NOW);
   const repo = new InMemoryRepository();
@@ -67,6 +71,9 @@ async function setup(options: {
     photos: new InMemoryPhotoStore(),
     sms: new FakeSmsSender(),
     dueRules: [
+      // 过期规则排最前（与 marketplace.server.ts 的接线一致）：同一轮里
+      // 到期的单先过期，推送规则看到的是最新状态。
+      jobExpiryRule({ repo }),
       // smsAllows、verifiedWorkers 两条规则都透传（与 marketplace.server.ts
       // 的接线一致）：首轮推送归 newJobPushRule，补推归 openPhasePushRule。
       newJobPushRule({
@@ -83,6 +90,7 @@ async function setup(options: {
         onPhaseAdvanced: (jobId) => handleAdvanced(jobId),
         smsAllows: options.smsAllows,
         verifiedWorkers: options.verifiedWorkers,
+        maxPublishesPerRound: options.maxPublishesPerRound,
       }),
     ],
   });
@@ -194,6 +202,16 @@ function claimSpy(repo: InMemoryRepository): string[] {
 /** 收到的 newJobAvailable 的收件人（按到达顺序）。 */
 function recipients(notifier: FakeNotifier): string[] {
   return notifier.items.map((item) => item.userId);
+}
+
+/** 某张 Job 的 newJobAvailable 收件人（按到达顺序，多张单时按单分开数）。 */
+function jobRecipients(notifier: FakeNotifier, jobId: string): string[] {
+  return notifier.items
+    .filter(
+      (item) =>
+        item.event.kind === "newJobAvailable" && item.event.jobId === jobId,
+    )
+    .map((item) => item.userId);
 }
 
 describe("openPhasePushRule（advanceToNow 注入 dueRules）", () => {
@@ -622,65 +640,370 @@ describe("openPhasePushRule（advanceToNow 注入 dueRules）", () => {
     expect(error.mock.calls.flat().join(" ")).not.toContain("boom");
     error.mockRestore();
   });
+
+  it("额度截断下轮续推、推完写标记（SYS-016 同款，#3151）：截断轮不写 favorite_pushed_at、不发信号；推完那轮写标记并发一次信号；之后不再重推（claimJobPush 去重）", async () => {
+    const { clock, repo, marketplace, notifier, advanced } = await setup({
+      maxPublishesPerRound: 5,
+    });
+    const requester = await repo.createUser({
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const favorite = await workerWithProfile(repo, "+64210000002");
+    const certifiedIds: string[] = [];
+    for (let i = 3; i <= 14; i += 1) {
+      certifiedIds.push(
+        (
+          await workerWithProfile(
+            repo,
+            `+64210000${String(i).padStart(4, "0")}`,
+          )
+        ).id,
+      );
+    }
+    for (const id of certifiedIds) certifyWorker(repo, id);
+    await repo.setRequesterMark(requester.id, favorite.id, "favorite");
+    const job = await marketplace.publishJob(publishInput(requester.id));
+
+    // 第一轮（发布时刻，专属期）：首轮推送只推 Favorite，额度归首轮规则。
+    await marketplace.advanceToNow();
+    expect(recipients(notifier)).toEqual([favorite.id]);
+
+    // 第二轮（跨过 favoriteUntil）：12 个 certified 新获得资格，每轮额度
+    // 5 只推 5 个——不写标记、不发信号，剩下的下一轮续推。
+    clock.set(minutes(FAVORITE_UNTIL, 1));
+    await marketplace.advanceToNow();
+    expect(recipients(notifier)).toHaveLength(6);
+    expect(advanced).toEqual([]);
+    expect((await repo.getJobOpenPhase(job.id))?.favoritePushedAt).toBeUndefined();
+
+    clock.set(minutes(FAVORITE_UNTIL, 2));
+    await marketplace.advanceToNow();
+    expect(recipients(notifier)).toHaveLength(11);
+    expect(advanced).toEqual([]);
+    expect((await repo.getJobOpenPhase(job.id))?.favoritePushedAt).toBeUndefined();
+
+    // 第三轮：剩下 2 个推完（份额没用完）→ 写 favorite_pushed_at、
+    // 发一次信号；priorityUntil 还没到，priority_pushed_at 不写。
+    clock.set(minutes(FAVORITE_UNTIL, 3));
+    await marketplace.advanceToNow();
+    expect(recipients(notifier)).toHaveLength(13);
+    expect(advanced).toEqual([job.id]);
+    const phase = await repo.getJobOpenPhase(job.id);
+    expect(phase?.favoritePushedAt).toEqual(minutes(FAVORITE_UNTIL, 3));
+    expect(phase).not.toHaveProperty("priorityPushedAt");
+
+    // 第四轮（跨过 priorityUntil）：favorite 和 certified 在边界前一刻都
+    // 有资格，公开阶段没有新受众——发 0 条、写 priority_pushed_at、再发
+    // 一次信号（推完那轮才调回调，中间轮次不发 NOTIFY）。
+    clock.set(minutes(PRIORITY_UNTIL, 1));
+    await marketplace.advanceToNow();
+    expect(recipients(notifier)).toHaveLength(13);
+    expect(advanced).toEqual([job.id, job.id]);
+    expect(
+      (await repo.getJobOpenPhase(job.id))?.priorityPushedAt,
+    ).toEqual(minutes(PRIORITY_UNTIL, 1));
+
+    // 第五轮：两个标记都写了，不再推、不再发信号。
+    clock.set(minutes(PRIORITY_UNTIL, 2));
+    await marketplace.advanceToNow();
+    expect(recipients(notifier)).toHaveLength(13);
+    expect(advanced).toEqual([job.id, job.id]);
+
+    // 不重不漏：每个 Worker 恰好 1 条——certified 跨三轮续推每人一条，
+    // favorite 只有首轮那条。
+    const received = recipients(notifier);
+    expect(new Set(received).size).toBe(13);
+    expect([...received].sort()).toEqual(
+      [...certifiedIds, favorite.id].sort(),
+    );
+  });
+
+  it("每轮额度在待推 Job 之间均分（#3151，同 #3150）：两张单各 12 个新获得资格的 Worker、额度 20——一轮后各推 10 条、都不写标记；下一轮各推完剩下 2 个并写标记、各发一次信号", async () => {
+    const { clock, repo, marketplace, notifier, advanced } = await setup({
+      maxPublishesPerRound: 20,
+    });
+    const requesterA = await repo.createUser({
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const requesterB = await repo.createUser({
+      phone: "+64210000002",
+      role: "requester",
+    });
+    const favoriteA = await workerWithProfile(repo, "+64210000003");
+    const favoriteB = await workerWithProfile(repo, "+64210000004");
+    const certifiedIds: string[] = [];
+    for (let i = 5; i <= 16; i += 1) {
+      certifiedIds.push(
+        (
+          await workerWithProfile(
+            repo,
+            `+64210000${String(i).padStart(4, "0")}`,
+          )
+        ).id,
+      );
+    }
+    for (const id of certifiedIds) certifyWorker(repo, id);
+    await repo.setRequesterMark(requesterA.id, favoriteA.id, "favorite");
+    await repo.setRequesterMark(requesterB.id, favoriteB.id, "favorite");
+    const jobA = await marketplace.publishJob(publishInput(requesterA.id));
+    const jobB = await marketplace.publishJob(publishInput(requesterB.id));
+
+    // 第一轮（发布时刻）：首轮推送各推各的 Favorite，额度归首轮规则。
+    await marketplace.advanceToNow();
+    expect(jobRecipients(notifier, jobA.id)).toEqual([favoriteA.id]);
+    expect(jobRecipients(notifier, jobB.id)).toEqual([favoriteB.id]);
+
+    // 第二轮（两张单同时跨过 favoriteUntil）：额度 20 ÷ 2 张单各分 10——
+    // 都只推 10 个，都没推完、不写标记、不发信号。
+    clock.set(minutes(FAVORITE_UNTIL, 1));
+    await marketplace.advanceToNow();
+    expect(jobRecipients(notifier, jobA.id)).toHaveLength(11);
+    expect(jobRecipients(notifier, jobB.id)).toHaveLength(11);
+    expect(advanced).toEqual([]);
+    expect(
+      (await repo.getJobOpenPhase(jobA.id))?.favoritePushedAt,
+    ).toBeUndefined();
+    expect(
+      (await repo.getJobOpenPhase(jobB.id))?.favoritePushedAt,
+    ).toBeUndefined();
+
+    // 第三轮：A 推完剩下的 2 个（份额没用完）→ 写标记、发信号；B 分到
+    // 剩余额度、同样推完写标记、发信号。
+    clock.set(minutes(FAVORITE_UNTIL, 2));
+    await marketplace.advanceToNow();
+    expect(jobRecipients(notifier, jobA.id)).toHaveLength(13);
+    expect(jobRecipients(notifier, jobB.id)).toHaveLength(13);
+    expect(advanced).toEqual([jobA.id, jobB.id]);
+    expect(
+      (await repo.getJobOpenPhase(jobA.id))?.favoritePushedAt,
+    ).toEqual(minutes(FAVORITE_UNTIL, 2));
+    expect(
+      (await repo.getJobOpenPhase(jobB.id))?.favoritePushedAt,
+    ).toEqual(minutes(FAVORITE_UNTIL, 2));
+
+    // 第四轮：标记都写了，不再推、不再发信号。
+    clock.set(minutes(FAVORITE_UNTIL, 3));
+    await marketplace.advanceToNow();
+    expect(jobRecipients(notifier, jobA.id)).toHaveLength(13);
+    expect(jobRecipients(notifier, jobB.id)).toHaveLength(13);
+    expect(advanced).toEqual([jobA.id, jobB.id]);
+
+    // 不重不漏：每个 certified 在每张单上恰好 1 条。
+    for (const jobId of [jobA.id, jobB.id]) {
+      const received = jobRecipients(notifier, jobId);
+      expect(new Set(received).size).toBe(13);
+      expect([...received].sort()).toEqual(
+        [...certifiedIds, jobId === jobA.id ? favoriteA.id : favoriteB.id].sort(),
+      );
+    }
+  });
+
+  it("Job 被抢、取消、过期后不再续推（#3151）：额度截断停在半路的单，下一轮不再是 open 就直接跳过——剩下的人不推、标记不写、信号不发", async () => {
+    const { clock, repo, marketplace, notifier, advanced } = await setup({
+      maxPublishesPerRound: 3,
+    });
+    const requesters: { id: string }[] = [];
+    for (const phone of ["+64210000001", "+64210000002", "+64210000003"]) {
+      requesters.push(
+        await repo.createUser({ phone, role: "requester" }),
+      );
+    }
+    // 每张单一个 Favorite（保住 favoriteUntil 是真边界），两个 certified
+    // 是跨过边界后各单共同的「新获得资格」受众。
+    const favoriteA = await workerWithProfile(repo, "+64210000004");
+    const favoriteB = await workerWithProfile(repo, "+64210000005");
+    const favoriteC = await workerWithProfile(repo, "+64210000006");
+    const certified1 = await workerWithProfile(repo, "+64210000007");
+    const certified2 = await workerWithProfile(repo, "+64210000008");
+    certifyWorker(repo, certified1.id);
+    certifyWorker(repo, certified2.id);
+    await repo.setRequesterMark(requesters[0].id, favoriteA.id, "favorite");
+    await repo.setRequesterMark(requesters[1].id, favoriteB.id, "favorite");
+    await repo.setRequesterMark(requesters[2].id, favoriteC.id, "favorite");
+    const jobA = await marketplace.publishJob(publishInput(requesters[0].id));
+    const jobB = await marketplace.publishJob(publishInput(requesters[1].id));
+    const jobC = await marketplace.publishJob(publishInput(requesters[2].id));
+
+    await marketplace.advanceToNow();
+    // 第一轮只推各单的 Favorite（首轮归 newJobPushRule），certified 还
+    // 没有收到任何推送。
+    expect(jobRecipients(notifier, jobA.id)).toEqual([favoriteA.id]);
+    expect(jobRecipients(notifier, jobB.id)).toEqual([favoriteB.id]);
+    expect(jobRecipients(notifier, jobC.id)).toEqual([favoriteC.id]);
+
+    // 第二轮（同时跨过 favoriteUntil）：额度 3 ÷ 3 张单，每张份额 1、
+    // 各只推 1 个 certified（C1），全部截断：不写标记、不发信号。
+    clock.set(minutes(FAVORITE_UNTIL, 1));
+    await marketplace.advanceToNow();
+    expect(
+      jobRecipients(notifier, jobA.id).filter((id) => id === certified1.id),
+    ).toHaveLength(1);
+    expect(
+      jobRecipients(notifier, jobB.id).filter((id) => id === certified1.id),
+    ).toHaveLength(1);
+    expect(
+      jobRecipients(notifier, jobC.id).filter((id) => id === certified1.id),
+    ).toHaveLength(1);
+    expect(advanced).toEqual([]);
+
+    // A 被 certified1 抢走、B 被 Requester 取消：都不再是 open。
+    await marketplace.grab(certified1.id, jobA.id);
+    await marketplace.cancelJob(requesters[1].id, jobB.id);
+    expect((await marketplace.getJob(jobA.id))?.status).toBe("grabbed");
+    expect((await marketplace.getJob(jobB.id))?.status).toBe("cancelled");
+
+    // 下一轮只剩 C 待推：A、B 不续推（certified2 一条没收到、标记不写），
+    // C 推完剩下的 certified2、写标记、发一次信号。
+    clock.set(minutes(FAVORITE_UNTIL, 2));
+    await marketplace.advanceToNow();
+    expect(jobRecipients(notifier, jobA.id)).not.toContain(certified2.id);
+    expect(jobRecipients(notifier, jobB.id)).not.toContain(certified2.id);
+    expect(jobRecipients(notifier, jobC.id)).toContain(certified2.id);
+    expect(advanced).toEqual([jobC.id]);
+    expect(
+      (await repo.getJobOpenPhase(jobA.id))?.favoritePushedAt,
+    ).toBeUndefined();
+    expect(
+      (await repo.getJobOpenPhase(jobB.id))?.favoritePushedAt,
+    ).toBeUndefined();
+    expect(
+      (await repo.getJobOpenPhase(jobC.id))?.favoritePushedAt,
+    ).toEqual(minutes(FAVORITE_UNTIL, 2));
+
+    // C 到 Time Window 开始仍没人 Grab → 过期：下一轮推送规则直接跳过
+    // 它，不再推、不写 priority 标记、不发信号。
+    clock.set(minutes(START, 1));
+    await marketplace.advanceToNow();
+    expect((await marketplace.getJob(jobC.id))?.status).toBe("expired");
+    expect(advanced).toEqual([jobC.id]);
+    expect(
+      (await repo.getJobOpenPhase(jobC.id))?.priorityPushedAt,
+    ).toBeUndefined();
+    // 三个标记外的收件没有变化：certified2 只在 C 上收到过 1 条。
+    expect(
+      jobRecipients(notifier, jobC.id).filter((id) => id === certified2.id),
+    ).toHaveLength(1);
+    expect(jobRecipients(notifier, jobA.id)).not.toContain(certified2.id);
+    expect(jobRecipients(notifier, jobB.id)).not.toContain(certified2.id);
+  });
+
+  it("一次跨过两个边界（#3151）：一批推完时两个 pushed_at 一起写上、只发一次信号；每阶段新受众并成一批、每人一条", async () => {
+    const { clock, repo, marketplace, notifier, advanced } = await setup();
+    const requester = await repo.createUser({
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const favorite = await workerWithProfile(repo, "+64210000002");
+    const certified1 = await workerWithProfile(repo, "+64210000003");
+    const certified2 = await workerWithProfile(repo, "+64210000004");
+    const newcomer = await workerWithProfile(repo, "+64210000005");
+    certifyWorker(repo, certified1.id);
+    certifyWorker(repo, certified2.id);
+    await repo.setRequesterMark(requester.id, favorite.id, "favorite");
+    const job = await marketplace.publishJob(publishInput(requester.id));
+
+    await marketplace.advanceToNow();
+    expect(recipients(notifier)).toEqual([favorite.id]);
+
+    // 一次拨到公开之后：b0 = favoriteUntil，两阶段的新受众（2 个
+    // certified + 1 个 newcomer）并成一批；额度足够 → 一批推完，两个
+    // pushed_at 一起写、只发一次信号。
+    clock.set(minutes(PRIORITY_UNTIL, 5));
+    await marketplace.advanceToNow();
+    expect(recipients(notifier)).toHaveLength(4);
+    expect(advanced).toEqual([job.id]);
+    const phase = await repo.getJobOpenPhase(job.id);
+    expect(phase?.favoritePushedAt).toEqual(minutes(PRIORITY_UNTIL, 5));
+    expect(phase?.priorityPushedAt).toEqual(minutes(PRIORITY_UNTIL, 5));
+
+    // 再推一轮：标记都在，不重推、不再发信号，每人仍然只有 1 条。
+    clock.set(minutes(PRIORITY_UNTIL, 6));
+    await marketplace.advanceToNow();
+    expect(recipients(notifier)).toHaveLength(4);
+    expect(advanced).toEqual([job.id]);
+    expect(new Set(recipients(notifier)).size).toBe(4);
+  });
 });
 
-describe("crossedOpenPhaseBoundary（纯函数）", () => {
-  const from = new Date("2026-12-08T09:00:00.000Z");
+describe("unpushedOpenPhaseBoundaries（纯函数）", () => {
+  const pushedAt = new Date("2026-12-08T09:00:00.000Z");
   const now = new Date("2026-12-08T10:00:00.000Z");
 
-  it("两个边界都在 (from, now] 里时取最早的 favoriteUntil", () => {
+  it("两个边界都已跨过且未标记时都返回，从早到晚（favoriteUntil 在前）", () => {
     expect(
-      crossedOpenPhaseBoundary({
+      unpushedOpenPhaseBoundaries({
         phase: {
-          favoriteUntil: minutes(from, 10),
-          priorityUntil: minutes(from, 20),
+          favoriteUntil: minutes(pushedAt, 10),
+          priorityUntil: minutes(pushedAt, 20),
         },
-        from,
+        pushedAt,
         now,
       }),
-    ).toEqual(minutes(from, 10));
+    ).toEqual([minutes(pushedAt, 10), minutes(pushedAt, 20)]);
   });
 
-  it("只有 priorityUntil 在窗里时取它", () => {
+  it("只有 priorityUntil 跨过（favoriteUntil 未到）时只返回它", () => {
     expect(
-      crossedOpenPhaseBoundary({
-        phase: { favoriteUntil: from, priorityUntil: minutes(now, -5) },
-        from,
-        now,
-      }),
-    ).toEqual(minutes(now, -5));
-  });
-
-  it("边界等于 from（左开）不算跨过；两段都跳过（都等于 from）返回 undefined", () => {
-    expect(
-      crossedOpenPhaseBoundary({
-        phase: { favoriteUntil: from, priorityUntil: from },
-        from,
-        now,
-      }),
-    ).toBeUndefined();
-    expect(
-      crossedOpenPhaseBoundary({
-        phase: { favoriteUntil: minutes(now, 1), priorityUntil: minutes(now, 2) },
-        from,
-        now,
-      }),
-    ).toBeUndefined();
-  });
-
-  it("被跳过的阶段（截止时刻早于 from）不算边界；没有阶段记录返回 undefined", () => {
-    expect(
-      crossedOpenPhaseBoundary({
+      unpushedOpenPhaseBoundaries({
         phase: {
-          favoriteUntil: minutes(from, -30),
-          priorityUntil: minutes(from, -20),
+          favoriteUntil: minutes(now, 5),
+          priorityUntil: minutes(now, -5),
         },
-        from,
+        pushedAt,
         now,
       }),
-    ).toBeUndefined();
+    ).toEqual([minutes(now, -5)]);
+  });
+
+  it("已标记（pushedAt 有值）的边界不算待推", () => {
     expect(
-      crossedOpenPhaseBoundary({ phase: undefined, from, now }),
-    ).toBeUndefined();
+      unpushedOpenPhaseBoundaries({
+        phase: {
+          favoriteUntil: minutes(pushedAt, 10),
+          priorityUntil: minutes(pushedAt, 20),
+          favoritePushedAt: minutes(pushedAt, 12),
+        },
+        pushedAt,
+        now,
+      }),
+    ).toEqual([minutes(pushedAt, 20)]);
+  });
+
+  it("边界等于 pushedAt（左开）不算待推；两段都等于 pushedAt（发布时跳过的阶段）返回空", () => {
+    expect(
+      unpushedOpenPhaseBoundaries({
+        phase: { favoriteUntil: pushedAt, priorityUntil: pushedAt },
+        pushedAt,
+        now,
+      }),
+    ).toEqual([]);
+    expect(
+      unpushedOpenPhaseBoundaries({
+        phase: {
+          favoriteUntil: minutes(now, 1),
+          priorityUntil: minutes(now, 2),
+        },
+        pushedAt,
+        now,
+      }),
+    ).toEqual([]);
+  });
+
+  it("被跳过的阶段（截止时刻早于 pushedAt）不算待推；没有阶段记录返回空", () => {
+    expect(
+      unpushedOpenPhaseBoundaries({
+        phase: {
+          favoriteUntil: minutes(pushedAt, -30),
+          priorityUntil: minutes(pushedAt, -20),
+        },
+        pushedAt,
+        now,
+      }),
+    ).toEqual([]);
+    expect(
+      unpushedOpenPhaseBoundaries({ phase: undefined, pushedAt, now }),
+    ).toEqual([]);
   });
 });
