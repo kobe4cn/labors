@@ -148,5 +148,41 @@ test(
       { day: 6, start: "18:00", end: "21:00" },
     ]);
     expect(afterRemove?.unavailableDates).toEqual([]);
+
+    // 校验失败（Browser check 最后一步）：周一填 13:00–12:00 保存 → 周一
+    // 那张卡片里出现「开始须早于结束」的错误，库里不变，刷新后仍是上一
+    // 次保存的时段。
+    const mondayRow = page.locator('[data-testid="slot-1-0"]');
+    await mondayRow.getByLabel("Start", { exact: true }).fill("13:00");
+    await mondayRow.getByLabel("End", { exact: true }).fill("12:00");
+    const invalidResponse = page.waitForResponse(
+      (resp) =>
+        resp.request().method() === "POST" &&
+        resp.url().includes("/worker/me/availability"),
+    );
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    expect((await invalidResponse).status()).toBe(400);
+    await expect(
+      page
+        .locator("fieldset")
+        .filter({ hasText: "Monday" })
+        .getByText("The start time must be earlier than the end time."),
+    ).toBeVisible();
+    await expect(page.getByRole("status")).toHaveCount(0);
+    expect((await repo.getWorkerAvailability(user.id))?.weekly).toEqual(
+      afterRemove?.weekly,
+    );
+    await page.reload();
+    await expectDayOrder(page);
+    await expect(
+      page
+        .locator('[data-testid="slot-1-0"]')
+        .getByLabel("Start", { exact: true }),
+    ).toHaveValue("08:00");
+    await expect(
+      page
+        .locator('[data-testid="slot-1-0"]')
+        .getByLabel("End", { exact: true }),
+    ).toHaveValue("12:00");
   },
 );
