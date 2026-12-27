@@ -16243,6 +16243,33 @@ export function repositoryContract(
         expect(ids.indexOf(late.id)).toBeLessThan(ids.indexOf(sameFromLater.id));
       });
 
+      it("同一生效时刻同毫秒并列：按插入顺序返回（seq 作最后次序键，FEE-012）", async () => {
+        // 并发追加的 createdAt 落在同一毫秒：排序键只剩插入序号。
+        const effectiveFrom = far(2920, 5, 1);
+        const createdAt = far(2919, 5, 1);
+        const first = await repo.appendFeeRateSchedule({
+          effectiveFrom,
+          rates: {
+            serviceFee: { bps: 520, fixed: 2 },
+            paymentFee: { bps: 521, fixed: 3 },
+          },
+          createdAt,
+        });
+        const second = await repo.appendFeeRateSchedule({
+          effectiveFrom,
+          rates: {
+            serviceFee: { bps: 540, fixed: 4 },
+            paymentFee: { bps: 541, fixed: 5 },
+          },
+          createdAt,
+        });
+        const ids = (await repo.listFeeRateSchedules()).map(
+          (schedule) => schedule.id,
+        );
+        // 读回顺序与插入顺序一致；只断言相对次序，不断言总条数。
+        expect(ids.indexOf(first.id)).toBeLessThan(ids.indexOf(second.id));
+      });
+
       it("effectiveFeeRates：追加行生效前后分别返回旧值、新值（含正好在生效时刻）", async () => {
         const at = far(2999, 12, 31);
         const newRates = {

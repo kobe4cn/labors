@@ -17407,8 +17407,20 @@ describe("剩 12 小时验收提醒（advanceToNow，#104）", () => {
     const sentAt = clock.now();
     expect(sms.sent).toHaveLength(1);
     expect(sms.sent[0].phone).toBe(requester?.phone);
-    // 正文只写 job id 与截止时间，不带手机号等个人数据（隐私红线）
-    expect(sms.sent[0].message).toContain(job.id);
+    // 正文是按收件人语言（默认 en）的固定文案，截止时间是奥克兰本地时间
+    // （G3 JOB-050）：不带 Job id、不带 ISO 时间，也不带手机号等个人
+    // 数据（#16 隐私红线）
+    expect(sms.sent[0].message).toBe(
+      "Please accept or reject the completion evidence by 12 Dec 2026, 8:00 pm, or it will be accepted automatically. Open Worko to check details.",
+    );
+    expect(sms.sent[0].message).not.toContain(job.id);
+    const submittedAt = (
+      await marketplace.getAssignment(assignment.id)
+    )?.evidence?.submittedAt;
+    assert(submittedAt !== undefined);
+    expect(sms.sent[0].message).not.toContain(
+      new Date(submittedAt.getTime() + ACCEPTANCE_WINDOW_MS).toISOString(),
+    );
     expect(sms.sent[0].message).not.toContain(`${requester?.phone}`);
     expect(sms.sent[0].message).not.toContain("r1");
 
@@ -17424,6 +17436,46 @@ describe("剩 12 小时验收提醒（advanceToNow，#104）", () => {
     expect(
       (await marketplace.getAssignment(assignment.id))?.reminderSentAt,
     ).toEqual(sentAt);
+  });
+
+  it("zh-CN 收件人：中文固定文案，截止时间是奥克兰本地时间且跨日（提交在 UTC 11:30 → 本地次日 00:30）（G3 JOB-050）", async () => {
+    const ctx = await grabbedAssignment();
+    await ctx.repo.createUser({
+      id: "r1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    // 收件人语言 zh-CN：正文按 user.lang 取中文文案
+    await ctx.repo.updateUserLang("r1", "zh-CN");
+    // 签到时间规则（#1541）：时钟已被 grabbedAssignment 拨到签到开放
+    // 时刻（UTC 07:00）。提交凭证再拨到 UTC 2026-12-09 11:30（UTC 11
+    // 点以后）：截止 = 提交 + 72h = UTC 12月12日 11:30，奥克兰 NZDT 是
+    // 12月13日 00:30，本地日期已跨到 UTC 次日
+    await ctx.marketplace.checkIn("w1", ctx.assignment.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    ctx.clock.advance(4.5 * 3600_000);
+    await ctx.marketplace.submitCompletionEvidence("w1", ctx.assignment.id, {
+      photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+
+    ctx.clock.advance(ACCEPTANCE_WINDOW_MS - REMINDER_BEFORE_MS);
+    await ctx.marketplace.advanceToNow();
+
+    const requester = await ctx.repo.getUser("r1");
+    expect(ctx.sms.sent).toHaveLength(1);
+    expect(ctx.sms.sent[0].phone).toBe(requester?.phone);
+    expect(ctx.sms.sent[0].message).toBe(
+      "请在 2026年12月13日 00:30 前验收或打回完工凭证，逾期将自动验收。打开 Worko 查看详情。",
+    );
+    expect(ctx.sms.sent[0].message).not.toContain(ctx.job.id);
+    // ISO 时间的 UTC 日期（12-12）也不出现：换算成奥克兰本地是次日
+    expect(ctx.sms.sent[0].message).not.toContain("2026-12-12");
+    expect(ctx.sms.sent[0].message).not.toContain("12月12日");
+    expect(
+      (await ctx.marketplace.getAssignment(ctx.assignment.id))?.reminderSentAt,
+    ).toEqual(ctx.clock.now());
   });
 
   it("一次推进直接越过 72 小时：只自动 Acceptance、不发提醒（验收标准③）", async () => {
@@ -17880,9 +17932,14 @@ describe("过期前 24 小时加价提醒（advanceToNow，#392）", () => {
     const requester = await ctx.repo.getUser("r1");
     expect(ctx.sms.sent).toHaveLength(1);
     expect(ctx.sms.sent[0].phone).toBe(requester?.phone);
-    // 正文只写 job id 与 Time Window 开始时间，不带手机号等个人数据
-    expect(ctx.sms.sent[0].message).toContain(job.id);
-    expect(ctx.sms.sent[0].message).toContain(
+    // 正文是按收件人语言（默认 en）的固定文案，开始时间是奥克兰本地时间
+    // （G3 JOB-050）：不带 Job id、不带 ISO 时间，也不带标题、手机号等
+    // 个人数据（#16 隐私红线）
+    expect(ctx.sms.sent[0].message).toBe(
+      "No worker has grabbed your job yet. It expires at 9 Dec 2026, 9:00 pm; you can raise the price to attract workers. Open Worko to check details.",
+    );
+    expect(ctx.sms.sent[0].message).not.toContain(job.id);
+    expect(ctx.sms.sent[0].message).not.toContain(
       job.timeWindow.start.toISOString(),
     );
     expect(ctx.sms.sent[0].message).not.toContain(`${requester?.phone}`);
@@ -17903,6 +17960,39 @@ describe("过期前 24 小时加价提醒（advanceToNow，#392）", () => {
     expect(
       (await ctx.marketplace.getJob(job.id))?.expiryReminderSentAt,
     ).toEqual(sentAt);
+  });
+
+  it("zh-CN 收件人：中文固定文案，开始时间是奥克兰本地时间且跨日（UTC 12:00 → 本地次日 01:00）（G3 JOB-050）", async () => {
+    const ctx = await setup();
+    await ensureRequester(ctx, "r1");
+    // 收件人语言 zh-CN：正文按 user.lang 取中文文案
+    await ctx.repo.updateUserLang("r1", "zh-CN");
+    // start = UTC 2026-12-09 12:00（UTC 11 点以后）：奥克兰 NZDT 是
+    // 2026-12-10 01:00，本地日期已跨到 UTC 次日
+    const start = new Date("2026-12-09T12:00:00.000Z");
+    const job = await ctx.marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: { start, end: new Date(start.getTime() + 4 * 3600_000) },
+    });
+
+    // 拨到窗口左边界（start - 24h）：恰在窗口内
+    ctx.clock.set(new Date(start.getTime() - EXPIRY_REMINDER_LEAD_MS));
+    await ctx.marketplace.advanceToNow();
+
+    const requester = await ctx.repo.getUser("r1");
+    expect(ctx.sms.sent).toHaveLength(1);
+    expect(ctx.sms.sent[0].phone).toBe(requester?.phone);
+    expect(ctx.sms.sent[0].message).toBe(
+      "你的工单还没有人抢，将于 2026年12月10日 01:00 过期，可以加价吸引工人。打开 Worko 查看详情。",
+    );
+    expect(ctx.sms.sent[0].message).not.toContain(job.id);
+    // ISO 时间的 UTC 日期（12-09）也不出现：换算成奥克兰本地是次日
+    expect(ctx.sms.sent[0].message).not.toContain(start.toISOString());
+    expect(ctx.sms.sent[0].message).not.toContain("2026-12-09");
+    expect(ctx.sms.sent[0].message).not.toContain("12月9日");
+    expect(
+      (await ctx.marketplace.getJob(job.id))?.expiryReminderSentAt,
+    ).toEqual(ctx.clock.now());
   });
 
   it("一次推进直接越过 Time Window 开始：不提醒（now 已不小于 start）", async () => {
@@ -18054,13 +18144,12 @@ describe("过期前 24 小时加价提醒（advanceToNow，#392）", () => {
 
     await ctx.marketplace.advanceToNow();
 
-    // 第二张 Job 照常提醒并记时间
+    // 第二张 Job 照常提醒并记时间（正文不带 job id，按收件人手机号认）
     expect(
       (await ctx.marketplace.getJob(second.id))?.expiryReminderSentAt,
     ).toEqual(ctx.clock.now());
-    expect(
-      ctx.sms.sent.filter((s) => s.message.includes(second.id)),
-    ).toHaveLength(1);
+    const r2Phone = (await ctx.repo.getUser("r2"))?.phone;
+    expect(ctx.sms.sent.filter((s) => s.phone === r2Phone)).toHaveLength(1);
     // 第一张不记时间：先发后记，短信已尽力发出但下次推进仍在窗口内
     // 会重试（与验收提醒同一套「至少一次」语义）
     expect(
@@ -18095,7 +18184,14 @@ describe("过期前 24 小时加价提醒（advanceToNow，#392）", () => {
     const m1 = await repo.getUser("m1");
     expect(sms.sent).toHaveLength(1);
     expect(sms.sent[0].phone).toBe(m1?.phone);
-    expect(sms.sent[0].message).toContain(job.id);
+    // 正文是按收件人语言的固定文案（G3 JOB-050）：不带 Job id、ISO 时间
+    expect(sms.sent[0].message).toBe(
+      "No worker has grabbed your job yet. It expires at 9 Dec 2026, 9:00 pm; you can raise the price to attract workers. Open Worko to check details.",
+    );
+    expect(sms.sent[0].message).not.toContain(job.id);
+    expect(sms.sent[0].message).not.toContain(
+      job.timeWindow.start.toISOString(),
+    );
     expect(
       (await marketplace.getJob(job.id))?.expiryReminderSentAt,
     ).toEqual(clock.now());
@@ -18278,7 +18374,11 @@ describe("Organization 名下 Job 的通知与验收提醒（#187）", () => {
     const m1 = await repo.getUser("m1");
     expect(sms.sent).toHaveLength(1);
     expect(sms.sent[0].phone).toBe(m1?.phone);
-    expect(sms.sent[0].message).toContain(job.id);
+    // 正文是按收件人语言的固定文案（G3 JOB-050）：不带 Job id、ISO 时间
+    expect(sms.sent[0].message).toBe(
+      "Please accept or reject the completion evidence by 12 Dec 2026, 8:00 pm, or it will be accepted automatically. Open Worko to check details.",
+    );
+    expect(sms.sent[0].message).not.toContain(job.id);
     expect(
       (await marketplace.getAssignment(assignment.id))?.reminderSentAt,
     ).toEqual(clock.now());
@@ -18324,7 +18424,16 @@ describe("Organization 名下 Job 的通知与验收提醒（#187）", () => {
     expect(sms.sent.map((s) => s.phone).sort()).toEqual(
       [creator?.phone, admin2?.phone].sort(),
     );
-    expect(sms.sent.every((s) => s.message.includes(job.id))).toBe(true);
+    // 两位管理员语言默认都是 en（收件人各按自己语言，见下面的 G3
+    // JOB-050 用例）；正文不带 Job id（G3 JOB-050）
+    expect(
+      sms.sent.every(
+        (s) =>
+          s.message ===
+          "Please accept or reject the completion evidence by 12 Dec 2026, 8:00 pm, or it will be accepted automatically. Open Worko to check details.",
+      ),
+    ).toBe(true);
+    expect(sms.sent.every((s) => !s.message.includes(job.id))).toBe(true);
     expect(
       (await marketplace.getAssignment(assignment.id))?.reminderSentAt,
     ).toEqual(clock.now());
@@ -18358,6 +18467,46 @@ describe("Organization 名下 Job 的通知与验收提醒（#187）", () => {
     expect(
       (await marketplace.getAssignment(assignment.id))?.reminderSentAt,
     ).toEqual(clock.now());
+  });
+
+  it("两位管理员语言不同：验收提醒各按自己的语言发，都不带 Job id（G3 JOB-050）", async () => {
+    const { marketplace, repo, sms, clock, org } = await orgWithMembers();
+    // creator 默认 en；admin2 改成 zh-CN——同一提醒各按自己的 lang 取正文
+    await repo.updateUserLang("creator", "en");
+    await repo.updateUserLang("admin2", "zh-CN");
+    // publishedBy 只在有值时写入（ADR 0007）：不带这个键发布，提醒发
+    // 全部管理员
+    const job = await marketplace.publishJob(publishInput(org.id));
+
+    const assignment = await marketplace.grab("w1", job.id);
+    // 签到时间规则（#1541，#1615 调夹具）：拨到开放时刻再签到
+    openCheckInClock(job);
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    await marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+
+    clock.advance(ACCEPTANCE_WINDOW_MS - REMINDER_BEFORE_MS);
+    await marketplace.advanceToNow();
+
+    const creator = await repo.getUser("creator");
+    const admin2 = await repo.getUser("admin2");
+    expect(sms.sent).toHaveLength(2);
+    const messageFor = (phone: string | undefined) =>
+      sms.sent.find((s) => s.phone === phone)?.message;
+    expect(messageFor(creator?.phone)).toBe(
+      "Please accept or reject the completion evidence by 12 Dec 2026, 8:00 pm, or it will be accepted automatically. Open Worko to check details.",
+    );
+    expect(messageFor(admin2?.phone)).toBe(
+      "请在 2026年12月12日 20:00 前验收或打回完工凭证，逾期将自动验收。打开 Worko 查看详情。",
+    );
+    expect(sms.sent.every((s) => !s.message.includes(job.id))).toBe(true);
+    expect(
+      sms.sent.every((s) => !s.message.includes("2026-12-12T07:00:00")),
+    ).toBe(true);
   });
 
   it("发多个管理员时一条 sendSms 抛错：其余照发，advanceToNow 不抛错，仍记 reminderSentAt", async () => {

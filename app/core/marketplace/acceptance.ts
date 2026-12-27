@@ -7,6 +7,8 @@ import {
   nextAfterRejection,
   validateRejection,
 } from "../acceptance";
+import type { Lang } from "../../i18n";
+import { formatDateTime } from "../../i18n/datetime";
 import { callOutSettlementEntries } from "../call-out-settlement";
 import { netForJob } from "../job-refund";
 import type { NewLedgerEntry } from "../ledger";
@@ -235,6 +237,20 @@ export async function autoAcceptDue(
 export const ACCEPTANCE_REMINDER_MAX_ATTEMPTS = 3;
 
 /**
+ * 各语言的固定文案（#16 人的决定，G3 JOB-050）：不带链接、Job 标题、
+ * 地址、电话（隐私红线：短信文本会离开平台，泄露面最小），也不带
+ * Job id——id 只在站内有意义，收件人按「打开 Worko」从自己的列表找
+ * 这一单。时间由调用方用 formatDateTime 换算成收件人语言的奥克兰
+ * 本地时间（与页面同一格式函数）。
+ */
+const ACCEPTANCE_REMINDER_SMS: Record<Lang, (at: string) => string> = {
+  en: (at) =>
+    `Please accept or reject the completion evidence by ${at}, or it will be accepted automatically. Open Worko to check details.`,
+  "zh-CN": (at) =>
+    `请在 ${at} 前验收或打回完工凭证，逾期将自动验收。打开 Worko 查看详情。`,
+};
+
+/**
  * 剩 12 小时验收提醒（#104）：advanceToNow 内置规则，在 autoDisputeDue
  * 之后、注入的 dueRules 之前执行。给 72 小时窗口只剩 12 小时仍未处理
  * 的 Assignment 的 Requester 发一条短信，每次提交各发一次；收件人按
@@ -273,13 +289,14 @@ export async function remindDue(
     ) {
       continue;
     }
-    // 隐私红线：正文只写 job id 与截止时间，不带手机号等个人数据
+    // 隐私红线（#16）：正文是按收件人语言的固定文案，截止时间是奥克兰
+    // 本地时间；不带 Job id、标题、地址、手机号等个人数据
     const dueAt = new Date(submittedAt.getTime() + ACCEPTANCE_WINDOW_MS);
     const sentAny = await sendSmsToRequesterSide(
       ctx,
       current.requesterId,
       current.jobId,
-      `job ${current.jobId}: accept or reject the completion evidence by ${dueAt.toISOString()}, or it will be accepted automatically`,
+      (lang) => ACCEPTANCE_REMINDER_SMS[lang](formatDateTime(dueAt, lang)),
       `acceptance reminder send failed for job ${current.jobId} (assignment ${current.id})`,
     );
     // 至少一条送达才记 reminderSentAt（#187 决定）：一条都没发出去

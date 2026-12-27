@@ -18199,6 +18199,56 @@ test.describe.serial("主链路", () => {
       "2.7% + NZ$0.30",
     ]);
 
+    // #3124（票面 Browser check，G4 FEE-012）：两名财务并发追加同一生效
+    // 时刻的排期，createdAt 落在同一毫秒。夹具直接写库连追加两条（同一
+    // effectiveFrom、同一 createdAt，后一条 seq 更大），整页重新进入：
+    // 待生效区后插入的一条生效（不标「Superseded」、有 Revoke），先插入
+    // 的一条标「Superseded」、没有 Revoke。生效时刻放在远期（2099），
+    // 不影响后面用例的费用计算；断言完按 id 删掉这两行，保持后续 spec
+    // 看到的排期不变（fee_rate_schedules 不在 truncateAll 里）。
+    const tieEffectiveFrom = new Date("2099-03-01T00:00:00.000Z");
+    const tieCreatedAt = new Date();
+    const tieFirst = await repo.appendFeeRateSchedule({
+      effectiveFrom: tieEffectiveFrom,
+      rates: {
+        serviceFee: { bps: 610, fixed: 0 },
+        paymentFee: { bps: 270, fixed: 30 },
+      },
+      createdBy: "operator-1",
+      createdAt: tieCreatedAt,
+    });
+    const tieSecond = await repo.appendFeeRateSchedule({
+      effectiveFrom: tieEffectiveFrom,
+      rates: {
+        serviceFee: { bps: 620, fixed: 0 },
+        paymentFee: { bps: 270, fixed: 30 },
+      },
+      createdBy: "operator-1",
+      createdAt: tieCreatedAt,
+    });
+    try {
+      await Promise.all([page.waitForEvent("load"), feeRatesLink.click()]);
+      await expect(page).toHaveURL(/\/operator\/fee-rates$/);
+      const tieRows = pendingRows.filter({
+        hasText: formatDateTime(tieEffectiveFrom, "en"),
+      });
+      await expect(tieRows).toHaveCount(2);
+      const tieFirstRow = tieRows.filter({ hasText: "6.1% + NZ$0.00" });
+      const tieSecondRow = tieRows.filter({ hasText: "6.2% + NZ$0.00" });
+      await expect(tieFirstRow.getByText("Superseded")).toBeVisible();
+      await expect(
+        tieFirstRow.getByRole("button", { name: "Revoke" }),
+      ).toHaveCount(0);
+      await expect(tieSecondRow.getByText("Superseded")).toHaveCount(0);
+      await expect(
+        tieSecondRow.getByRole("button", { name: "Revoke" }),
+      ).toHaveCount(1);
+    } finally {
+      await pool.query("DELETE FROM fee_rate_schedules WHERE id = ANY($1)", [
+        [tieFirst.id, tieSecond.id],
+      ]);
+    }
+
     // 回 Payout 页继续（下面的统计卡断言与 #1026 用例都从这页接着走）。
     await financeNav
       .getByRole("link", { name: "Payouts & reconciliation" })
