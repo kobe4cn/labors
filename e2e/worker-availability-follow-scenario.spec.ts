@@ -93,6 +93,13 @@ const DEVICES = [
 
 const HOUR = 60 * 60 * 1000;
 
+/**
+ * 本 spec 的单与 Worker 常驻都放在 Nelson（别的 spec 不用这个城市）：
+ * 共用库里前面 spec 留下的 Auckland open 单不进 50 km 半径，不会被这位
+ * Worker 自动抢走、也不会混进「只看我有空」的列表与重叠判定。
+ */
+const JOB_ADDRESS = { suburb: "Annesbrook", city: "Nelson" };
+
 test.describe.configure({ mode: "serial" });
 
 /** 今天的 Pacific/Auckland 本地日（YYYY-MM-DD）。 */
@@ -251,12 +258,12 @@ test.beforeAll(async ({ browser }) => {
     favoriteMinutes: 0,
     priorityMinutes: 0,
   });
-  // 资料：常驻 Ōtāhuhu（到默认地址 Mount Wellington 约 3.5 km，50 km
-  // 半径内）、全 Category / Equipment——发出去的单都可见、都够资格。
+  // 资料：常驻 Nelson 的 Atawhai（到 JOB_ADDRESS 的 Annesbrook 约 8 km，
+  // 50 km 半径内）、全 Category / Equipment——本 spec 的单都可见、都够资格。
   await repo.saveWorkerProfile({
     userId: WORKER.id,
-    homeSuburb: "Ōtāhuhu",
-    homeCity: "Auckland",
+    homeSuburb: "Atawhai",
+    homeCity: "Nelson",
     radiusKm: 50,
     categoryIds: PRESET_CATEGORIES.map((category) => category.id),
     equipment: [...EQUIPMENT_IDS],
@@ -291,6 +298,7 @@ test.beforeAll(async ({ browser }) => {
     JOB_A_TITLE,
     "general-repair",
     windowA,
+    JOB_ADDRESS,
   );
   publishedJobs.push(jobA.id);
   jobAId = jobA.id;
@@ -299,6 +307,7 @@ test.beforeAll(async ({ browser }) => {
     JOB_B_TITLE,
     "general-repair",
     windowB,
+    JOB_ADDRESS,
   );
   publishedJobs.push(jobB.id);
   jobBId = jobB.id;
@@ -307,6 +316,7 @@ test.beforeAll(async ({ browser }) => {
     JOB_C_TITLE,
     "general-repair",
     windowC,
+    JOB_ADDRESS,
   );
   publishedJobs.push(jobC.id);
   jobCId = jobC.id;
@@ -578,6 +588,7 @@ test("走通：Auto-Grab 跟随只抢时段内的单，重叠单不抢且详情�
       JOB_E_TITLE,
       "general-repair",
       windowAt(dayKey, "10:00", 2),
+      JOB_ADDRESS,
     );
     publishedJobs.push(jobE.id);
     jobEId = jobE.id;
@@ -594,6 +605,7 @@ test("走通：Auto-Grab 跟随只抢时段内的单，重叠单不抢且详情�
       JOB_F_TITLE,
       "general-repair",
       windowAt(dayKey, "08:00", 1),
+      JOB_ADDRESS,
     );
     publishedJobs.push(jobF.id);
     jobFId = jobF.id;
