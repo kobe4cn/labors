@@ -153,13 +153,15 @@ export function jobLedgerTypeKey(memo: string): JobLedgerTypeKey {
   if (memo === "Variation") return "variation";
   if (memo === "Variation Service Fee") return "variationServiceFee";
   // 支付手续费（#2995，PAYMENT_FEE 账户）：收款（Payment Fee /
-  // Variation Payment Fee）与退款（Refund Payment Fee）都显示为
-  // 「支付手续费」，退款靠资金方向读出来；必须在下面的 Refund 前缀
-  // 之前判断，否则被普通退款吃掉。
+  // Variation Payment Fee）与退款（Refund Payment Fee、开始前放弃退
+  // 已付 Variation 的 Refund Variation Payment Fee (Abandonment)，
+  // #3048）都显示为「支付手续费」，退款靠资金方向读出来；必须在下面
+  // 的 Refund 前缀之前判断，否则被普通退款吃掉。
   if (
     memo === "Payment Fee" ||
     memo === "Variation Payment Fee" ||
-    memo === "Refund Payment Fee"
+    memo === "Refund Payment Fee" ||
+    memo === "Refund Variation Payment Fee (Abandonment)"
   ) {
     return "paymentFee";
   }

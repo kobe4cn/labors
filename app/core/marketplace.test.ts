@@ -32,6 +32,7 @@ import { PRESET_CREDENTIAL_TYPES } from "./credential-type";
 import { MAX_CARGO_SIZE_LENGTH } from "./delivery-job";
 import { balances } from "./ledger";
 import { MAX_JOB_PRICE_CENTS } from "./money";
+import { refundDispatchRule } from "./refund-dispatch";
 import {
   MAX_DESCRIPTION_LENGTH,
   MAX_TITLE_LENGTH,
@@ -6796,14 +6797,19 @@ describe("grab：被判 No-show 的 Worker 不能再抢同一 Job（#2659）", (
 
 describe("Abandonment（#631）", () => {
   /** 发布（plumbing：生效费率 5% + $0）→ Grab，AC2 的费率断言用。 */
-  async function grabbedPlumbingAssignment() {
-    const ctx = await setup();
+  async function grabbedPlumbingAssignment(options?: SetupOptions) {
+    const ctx = await setup(options);
     // plumbing 预置要求 plumber（#717）：给 w1 造一张有效的再 Grab。
     await grantPlumberCredential(ctx.repo);
     const job = await ctx.marketplace.publishJob({
       ...publishInput("r1"),
       categoryId: "plumbing",
     });
+    // instantPayment: false 的用例（#3048 pending 补付）要手动确认付款
+    // 才转 open，其余与包装版一致。
+    if (options?.instantPayment === false) {
+      await ctx.marketplace.confirmJobPayment(job.id);
+    }
     const assignment = await ctx.marketplace.grab("w1", job.id);
     return { ...ctx, job, assignment };
   }
@@ -7145,6 +7151,328 @@ describe("Abandonment（#631）", () => {
     );
     expect(refunds).toHaveLength(1);
     expect(refunds[0]?.amount).toBe(10_000);
+  });
+
+  // #3048：开始前放弃时，该 Assignment 已付 Variation 三项退给发单方。
+  // 分录与 Job 回 open 同一事务；退款原路退回由 refundDispatchRule 在
+  // 事务后派发（异步），分录即事实，派发失败不回滚放弃。
+  it("开始前放弃：已付 Variation 的追加金额、Service Fee、支付手续费各退一条（paymentFee 跟随全局 270/30 时 101），Job 回 open、Top-up 仍 applied", async () => {
+    const { marketplace, repo, clock, job, assignment } =
+      await grabbedPlumbingAssignment({ zeroPaymentFee: false });
+    // plumbing 跟随全局（270/30）：追加 2_500 的支付手续费 = (2500 + 125)
+    // × 2.7% + 30 → 101，Service Fee 只收比例 125。
+    clock.set(checkInOpensAt(job.timeWindow));
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    await marketplace.proposeVariation("w1", assignment.id, {
+      amount: 2_500,
+      note: { text: "Stairs involved", lang: "en" },
+    });
+    const approved = await marketplace.approveVariation("r1", assignment.id);
+    expect(approved.kind).toBe("approved");
+    const [topUp] = (await topUpsOf(repo, job.id)).filter(
+      (candidate) => candidate.kind === "variation",
+    );
+    assert(topUp !== undefined);
+    expect(topUp).toMatchObject({
+      amount: 2_500,
+      fee: 125,
+      paymentFee: 101,
+      status: "applied",
+    });
+    clock.advance(60_000);
+    const abandonedAt = clock.now();
+
+    const abandoned = await marketplace.abandon("w1", assignment.id);
+
+    expect(abandoned).toMatchObject({ status: "withdrawn", abandonedAt });
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    const entries = await marketplace.getLedger();
+    expect(
+      entries.filter((entry) => entry.memo === "Refund Variation (Abandonment)"),
+    ).toEqual([
+      expect.objectContaining({
+        at: abandonedAt,
+        from: `SECURED:${job.id}`,
+        to: "REQUESTER:r1",
+        amount: 2_500,
+        jobId: job.id,
+      }),
+    ]);
+    expect(
+      entries.filter(
+        (entry) =>
+          entry.memo === "Refund Variation Service Fee (Abandonment)",
+      ),
+    ).toEqual([
+      expect.objectContaining({
+        from: "FEE",
+        to: "REQUESTER:r1",
+        amount: 125,
+        jobId: job.id,
+      }),
+    ]);
+    expect(
+      entries.filter(
+        (entry) =>
+          entry.memo === "Refund Variation Payment Fee (Abandonment)",
+      ),
+    ).toEqual([
+      expect.objectContaining({
+        from: "PAYMENT_FEE",
+        to: "REQUESTER:r1",
+        amount: 101,
+        jobId: job.id,
+      }),
+    ]);
+    // Top-up 保持 applied：不走 markTopUpRefunded 的直退路径，退款由派
+    // 发原路退回那笔 Variation 付款。
+    expect((await repo.getTopUp(topUp.id))?.status).toBe("applied");
+    // 托管里已付 Variation 的钱退干净：SECURED 净额回到 Job 价格；
+    // PAYMENT_FEE 是首付款 314 + Variation 收款 101 − 放弃退款 101。
+    const after = balances(entries);
+    expect(after.get(`SECURED:${job.id}`)).toBe(10_000);
+    expect(after.get("PAYMENT_FEE")).toBe(314);
+  });
+
+  it("开始前放弃：补付还没到账（Top-up pending）不退，Job 回 open、不写退款分录", async () => {
+    const { marketplace, repo, clock, job, assignment } =
+      await grabbedPlumbingAssignment({ instantPayment: false });
+    clock.set(checkInOpensAt(job.timeWindow));
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    await marketplace.proposeVariation("w1", assignment.id, {
+      amount: 2_500,
+      note: { text: "Stairs involved", lang: "en" },
+    });
+    await marketplace.approveVariation("r1", assignment.id);
+    const [topUp] = (await topUpsOf(repo, job.id)).filter(
+      (candidate) => candidate.kind === "variation",
+    );
+    assert(topUp !== undefined);
+    expect(topUp.status).toBe("pending");
+    const entriesBefore = await marketplace.getLedger();
+    clock.advance(60_000);
+
+    const abandoned = await marketplace.abandon("w1", assignment.id);
+
+    expect(abandoned).toMatchObject({ status: "withdrawn" });
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    // 没到账的钱不退：账本原样（晚到的补付由 confirmTopUp 全额退回）。
+    expect(await marketplace.getLedger()).toEqual(entriesBefore);
+    expect((await repo.getTopUp(topUp.id))?.status).toBe("pending");
+  });
+
+  it("并发两次放弃（开始前、已付 Variation）：一个成功、一个被拒，Variation 退款各只一笔", async () => {
+    const { marketplace, clock, job, assignment } =
+      await grabbedPlumbingAssignment();
+    clock.set(checkInOpensAt(job.timeWindow));
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    await marketplace.proposeVariation("w1", assignment.id, {
+      amount: 2_500,
+      note: { text: "Stairs involved", lang: "en" },
+    });
+    await marketplace.approveVariation("r1", assignment.id);
+    clock.advance(60_000);
+
+    const results = await Promise.allSettled([
+      marketplace.abandon("w1", assignment.id),
+      marketplace.abandon("w1", assignment.id),
+    ]);
+
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    expect(results.filter((r) => r.status === "rejected")).toHaveLength(1);
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    const entries = await marketplace.getLedger();
+    expect(
+      entries.filter((entry) => entry.memo === "Refund Variation (Abandonment)"),
+    ).toHaveLength(1);
+    expect(
+      entries.filter(
+        (entry) => entry.memo === "Refund Variation Service Fee (Abandonment)",
+      ),
+    ).toHaveLength(1);
+    // 默认排期支付手续费 0：PAYMENT_FEE 分录不写（收款侧没收过）。
+    expect(
+      entries.filter(
+        (entry) =>
+          entry.memo === "Refund Variation Payment Fee (Abandonment)",
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("放弃后另一个 Worker Grab 并 Acceptance：SECURED 净额为 0（已退的 Variation 不进新 Assignment 的验收）", async () => {
+    const { marketplace, repo, clock, job, assignment } =
+      await grabbedPlumbingAssignment();
+    clock.set(checkInOpensAt(job.timeWindow));
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    await marketplace.proposeVariation("w1", assignment.id, {
+      amount: 2_500,
+      note: { text: "Stairs involved", lang: "en" },
+    });
+    await marketplace.approveVariation("r1", assignment.id);
+    await marketplace.abandon("w1", assignment.id);
+    await grantPlumberCredential(repo, "w2");
+    clock.advance(60_000);
+    const reGrabbed = await marketplace.grab("w2", job.id);
+    await marketplace.checkIn("w2", reGrabbed.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    await marketplace.submitCompletionEvidence("w2", reGrabbed.id, {
+      photos: [
+        withCapture("after-photo-bytes-1"),
+        withCapture("after-photo-bytes-2"),
+      ],
+      note: { text: "Done.", lang: "en" },
+    });
+    await marketplace.accept("r1", reGrabbed.id);
+
+    // 验收只转走 Job 价格 10_000：Variation 的 2_500 已随放弃退给
+    // Requester，SECURED 归零、没有多退少补。
+    const entries = await marketplace.getLedger();
+    expect(balances(entries).get(`SECURED:${job.id}`)).toBe(0);
+  });
+
+  it("放弃回 open 的 Job 再被 Requester 取消：取消成功（SECURED 净额回到 Job 价格，不再被对账拦下），取消退款不含已退的 Variation", async () => {
+    const { marketplace, clock, job, assignment } =
+      await grabbedPlumbingAssignment();
+    clock.set(checkInOpensAt(job.timeWindow));
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    await marketplace.proposeVariation("w1", assignment.id, {
+      amount: 2_500,
+      note: { text: "Stairs involved", lang: "en" },
+    });
+    await marketplace.approveVariation("r1", assignment.id);
+    await marketplace.abandon("w1", assignment.id);
+    clock.advance(60_000);
+
+    const cancelled = await marketplace.cancelJob("r1", job.id);
+
+    expect(cancelled).toMatchObject({ status: "cancelled" });
+    const entries = await marketplace.getLedger();
+    // 取消退款按 SECURED / FEE 净额（10_000 / 500）：已退的 Variation
+    // 2_500 / 125 不再出现（净额里已经扣掉，assertSecuredMatchesPrice
+    // 放行），memo 是取消自己的两笔，不是 Abandonment 的。
+    expect(
+      entries.filter(
+        (entry) =>
+          entry.from === `SECURED:${job.id}` &&
+          entry.to === "REQUESTER:r1" &&
+          entry.memo === "Refund Secured Amount",
+      ),
+    ).toEqual([
+      expect.objectContaining({ amount: 10_000, jobId: job.id }),
+    ]);
+    expect(
+      entries.filter(
+        (entry) =>
+          entry.from === "FEE" &&
+          entry.to === "REQUESTER:r1" &&
+          entry.memo === "Refund Service Fee",
+      ),
+    ).toEqual([expect.objectContaining({ amount: 500, jobId: job.id })]);
+    // 整单退干净：托管、Service Fee、Requester 余额归零。
+    const after = balances(entries);
+    expect(after.get(`SECURED:${job.id}`)).toBe(0);
+    expect(after.get("FEE")).toBe(0);
+    expect(after.get("REQUESTER:r1")).toBe(0);
+    expect(after.get("PAYMENT_FEE") ?? 0).toBe(0);
+  });
+
+  it("放弃后退款派发把三条分录原路退回那笔 Variation 付款：parts 指向该付款、合计 = 三项之和，首付款不动", async () => {
+    const { marketplace, repo, payments, clock, job, assignment } =
+      await grabbedPlumbingAssignment({ zeroPaymentFee: false });
+    clock.set(checkInOpensAt(job.timeWindow));
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    await marketplace.proposeVariation("w1", assignment.id, {
+      amount: 2_500,
+      note: { text: "Stairs involved", lang: "en" },
+    });
+    await marketplace.approveVariation("r1", assignment.id);
+    const [topUp] = (await topUpsOf(repo, job.id)).filter(
+      (candidate) => candidate.kind === "variation",
+    );
+    assert(topUp !== undefined);
+    await marketplace.abandon("w1", assignment.id);
+    // Fake 的首付款与补付 PI 都要 succeed 过才能退（confirmTopUp 不查
+    // 网关状态，上面已经落账）。
+    for (const intent of payments.paymentIntents.filter(
+      (item) => item.jobId === job.id,
+    )) {
+      await payments.succeed(intent.id);
+    }
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await refundDispatchRule({ repo, payments })(clock.now());
+
+    const variationIntent = payments.paymentIntents.find(
+      (item) => item.topUpId === topUp.id,
+    );
+    assert(variationIntent !== undefined);
+    // 三条分录（2_500 / 125 / 101）合计 2_726 = 那笔 Variation 付款的
+    // 实收：全部退回它，首付款一分不退。
+    const parts = await repo.listGatewayRefundParts([job.id]);
+    expect(parts).toHaveLength(3);
+    expect(
+      parts.map((part) => part.paymentIntentId),
+    ).toEqual([variationIntent.id, variationIntent.id, variationIntent.id]);
+    expect(parts.reduce((sum, part) => sum + part.amount, 0)).toBe(2_726);
+    expect(await repo.listGatewayRefunds()).toEqual([]);
+    expect(error).not.toHaveBeenCalled();
+  });
+
+  it("退款派发失败不影响放弃结果：分录与状态都留着，只打 refund dispatch failed，下一轮重派", async () => {
+    const { marketplace, repo, payments, clock, job, assignment } =
+      await grabbedPlumbingAssignment();
+    clock.set(checkInOpensAt(job.timeWindow));
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    await marketplace.proposeVariation("w1", assignment.id, {
+      amount: 2_500,
+      note: { text: "Stairs involved", lang: "en" },
+    });
+    await marketplace.approveVariation("r1", assignment.id);
+    await marketplace.abandon("w1", assignment.id);
+    for (const intent of payments.paymentIntents.filter(
+      (item) => item.jobId === job.id,
+    )) {
+      await payments.succeed(intent.id);
+    }
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(payments, "refund").mockRejectedValue(new Error("gateway down"));
+
+    await refundDispatchRule({ repo, payments })(clock.now());
+
+    // 放弃已落地：状态与分录都不回滚，派发失败只告警、下一轮重派。
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    expect(error).toHaveBeenCalledWith(
+      expect.stringContaining("refund dispatch failed"),
+    );
+    const pending = await repo.listPendingRefundEntries(
+      50,
+    );
+    expect(pending.map((entry) => entry.memo)).toEqual(
+      expect.arrayContaining([
+        "Refund Variation (Abandonment)",
+        "Refund Variation Service Fee (Abandonment)",
+      ]),
+    );
+    // 网关恢复后同一轮重派能退出去。
+    vi.restoreAllMocks();
+    await refundDispatchRule({ repo, payments })(clock.now());
+    const parts = await repo.listGatewayRefundParts([job.id]);
+    expect(parts.reduce((sum, part) => sum + part.amount, 0)).toBe(2_625);
   });
 
   // 通知（#1534 拆 6/9、#1825）：放弃落地后才发（上面的拒绝路径都在条
