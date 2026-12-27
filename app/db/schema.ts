@@ -39,6 +39,7 @@ import type { RequesterMarkKind } from "../core/ports/open-phase";
 import type {
   AssignmentStatus,
   AutoGrabRule,
+  AutoGrabSlotMode,
   CategoryEvidenceType,
   CategorySnapshot,
   CompletionEvidence,
@@ -58,6 +59,7 @@ import type {
   UserRole,
   Variation,
   WorkerCredentialStatus,
+  WorkerAvailabilitySlot,
 } from "../core/ports";
 import type {
   WarrantyClaimStatus,
@@ -1763,6 +1765,13 @@ export const autoGrabRules = pgTable(
     dailyCap: integer("daily_cap").notNull(),
     minIntervalMinutes: integer("min_interval_minutes").notNull(),
     enabled: boolean("enabled").notNull().default(false),
+    // 时段模式（#3110，Availability）：custom = 用本表自带的每周时段；
+    // availability = 用 worker_availability 判定。存量行迁移后都是
+    // custom；upsert 只在传入时更新这一列（表单覆盖保存不带它）。
+    slotMode: text("slot_mode")
+      .$type<AutoGrabSlotMode>()
+      .notNull()
+      .default("custom"),
     // 「暂停已通知」标记（#1955）：Reliability 掉到门槛以下、规则自动暂停
     // 并通知过 Worker 一次的时刻。只是通知去重用的标记，不是「已暂停」的
     // 事实来源（#1113：已暂停按 enabled 加资格实时算出）。saveAutoGrabRule
@@ -1782,8 +1791,35 @@ export const autoGrabRules = pgTable(
       "auto_grab_rules_min_interval_check",
       sql`${table.minIntervalMinutes} >= 0`,
     ),
+    check(
+      "auto_grab_rules_slot_mode_check",
+      sql`${table.slotMode} in ('custom', 'availability')`,
+    ),
   ],
 );
+
+/**
+ * Worker 的可工作时间（#3110，GLOSSARY「Availability」）：每周时间段与
+ * 不可用日期，每个 Worker 至多一条，按 user_id 覆盖保存；没存过 =
+ * 不限制。weekly / unavailable_dates 存 jsonb 数组：同日时段不重叠、
+ * 条数上限、过去日期等业务校验在表单解析（#3111 / #3112）做，这里只
+ * 兜底形状；判定在 worker-availability.ts 的 windowFitsAvailability。
+ * 不挂在 worker_profiles 上：那张表整行覆盖保存且 home_suburb 必填。
+ */
+export const workerAvailability = pgTable("worker_availability", {
+  userId: text("user_id")
+    .primaryKey()
+    .references(() => users.id),
+  weekly: jsonb("weekly")
+    .$type<WorkerAvailabilitySlot[]>()
+    .notNull()
+    .default([]),
+  unavailableDates: jsonb("unavailable_dates")
+    .$type<string[]>()
+    .notNull()
+    .default([]),
+  updatedAt: at("updated_at"),
+});
 
 /**
  * 新 Job 推送记录（#648）：一个 Worker 对一个 Job 至多推一次，

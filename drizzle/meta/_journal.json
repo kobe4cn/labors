@@ -743,6 +743,13 @@
       "when": 1798331326164,
       "tag": "0105_red_the_hood",
       "breakpoints": true
+    },
+    {
+      "idx": 106,
+      "version": "7",
+      "when": 1798351133005,
+      "tag": "0106_awesome_thundra",
+      "breakpoints": true
     }
   ]
 }
