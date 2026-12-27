@@ -54,11 +54,27 @@ const zhCN: Record<keyof typeof enOperatorJobDetail, string> = {
   "operator.jobDetail.events.event.noShow": "已判定 No-show",
   "operator.jobDetail.events.event.noShowOverturned":
     "No-show 已撤销（申诉成立）",
+  // Dispute 事件（#3024，Dispute 按术语表保留英文）：记录上每个动作一行，
+  // 相关人取留痕的操作人；资金类裁决按四眼原则须财务确认才生效。
+  "operator.jobDetail.events.event.disputeRaised": "Dispute 提交",
+  "operator.jobDetail.events.event.reworkOrdered": "返工指令",
+  "operator.jobDetail.events.event.disputeEscalated": "交终裁",
+  "operator.jobDetail.events.event.verdictSubmitted": "裁决提交",
+  "operator.jobDetail.events.event.verdictConfirmed": "财务确认",
+  "operator.jobDetail.events.event.disputeResolved": "裁决生效",
+  // 返修申请事件（#3024，术语表：Warranty Claim 译「返修申请」）：提出 /
+  // 响应 / 提交返修 / 关闭，申请上每个留痕动作一行。
+  "operator.jobDetail.events.event.warrantyRaised": "提出返修申请",
+  "operator.jobDetail.events.event.warrantyResponded": "响应返修申请",
+  "operator.jobDetail.events.event.warrantyRepairSubmitted": "提交返修",
+  "operator.jobDetail.events.event.warrantyClosed": "关闭返修申请",
+  // 没有操作人的系统行（打回到期自动转 disputed；返修申请超时关闭，含之后
+  // 赔付、另派返修的申请，关闭行仍取超时时刻）的相关人。
+  "operator.jobDetail.events.person.system": "系统",
   "operator.jobDetail.events.event.reopened": "重新放出",
   "operator.jobDetail.events.autoGrab": "自动抢单",
-  // 自动验收（72 小时窗口）标注，以及自动验收行的相关人。
+  // 自动验收（72 小时窗口）标注；相关人列沿用 events.person.system。
   "operator.jobDetail.events.acceptedAuto": "自动验收",
-  "operator.jobDetail.events.bySystem": "系统",
   // 放弃分档（app/core/reliability.ts abandonmentSeverity）。
   "operator.jobDetail.events.abandon.light": "开工前 ≥24 小时",
   "operator.jobDetail.events.abandon.heavy": "开工前 24 小时内",

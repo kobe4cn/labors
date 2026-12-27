@@ -83,10 +83,22 @@ export interface Category extends CategoryParams {
   /**
    * 是否跟随全局费率（#2883，ADR 0033）：带 true 时发单按全局生效费率
    * 取 Service Fee，没有这个键 = 单独设置（按自己的 serviceFeeRate）。
-   * 存 categories 表（#2884），迁移把仍是初始费率的预置改成了跟随全局；
-   * 覆盖只覆盖 Service Fee，支付手续费始终跟随全局。
+   * 存 categories 表（#2884），迁移把仍是初始费率的预置改成了跟随全局。
    */
   feeFollowsGlobal?: boolean;
+  /**
+   * 支付手续费覆盖模式（#3042）：`custom` = 按自己的 paymentFeeRate 收；
+   * `off` = 不收（平台承担）；没有这个键 = 跟随全局。注意与
+   * feeFollowsGlobal 的「没有键 = 单独设置」正好相反。存 categories 表
+   * 的 payment_fee_mode 列，列默认值 global（跟随全局），所以该键只在
+   * custom / off 时读回。
+   */
+  paymentFeeMode?: "custom" | "off";
+  /**
+   * 自定义支付手续费费率（#3042）：只在 paymentFeeMode 为 custom 时有
+   * 这个键；其它模式写库时两列费率写 0、读回不放键。
+   */
+  paymentFeeRate?: ServiceFeeRate;
 }
 
 /**
@@ -126,9 +138,11 @@ export type CreateCredentialTypeResult =
 export interface CategorySnapshot extends CategoryParams {
   categoryId: string;
   /**
-   * 发布时刻生效的全局支付手续费费率（#2939，GLOSSARY「Payment Fee」，
-   * ADR 0033）：始终跟随全局，Category 不能单独设置。旧 Job 的快照
-   * 没有这个键，读取按 0 处理、不追溯（ADR 0033）。
+   * 发布时按覆盖模式取好的支付手续费费率（#2939 / #3044，GLOSSARY
+   * 「Payment Fee」，ADR 0033 §4）：off 显式写 0/0（键存在）、custom 写
+   * Category 自己的费率、跟随全局写当时生效的全局值（snapshotOf 用
+   * effectivePaymentFeeRateOf 取）。旧 Job 的快照没有这个键，读取按 0
+   * 处理、不追溯（ADR 0033 §5）。
    */
   paymentFeeRate?: ServiceFeeRate;
 }

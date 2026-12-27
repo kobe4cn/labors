@@ -53,11 +53,31 @@ export default {
   "operator.jobDetail.events.event.noShow": "No-show",
   "operator.jobDetail.events.event.noShowOverturned":
     "No-show overturned (appeal upheld)",
+  // Dispute events (#3024): one row per recorded action on the DisputeRecord,
+  // person = the recorded actor (Glossary: Dispute; four-eyes for money
+  // verdicts — finance confirms before the ruling takes effect).
+  "operator.jobDetail.events.event.disputeRaised": "Dispute raised",
+  "operator.jobDetail.events.event.reworkOrdered": "Rework ordered",
+  "operator.jobDetail.events.event.disputeEscalated": "Escalated for ruling",
+  "operator.jobDetail.events.event.verdictSubmitted": "Verdict submitted",
+  "operator.jobDetail.events.event.verdictConfirmed": "Verdict confirmed",
+  "operator.jobDetail.events.event.disputeResolved": "Dispute resolved",
+  // Warranty Claim events (#3024, Glossary: Warranty Claim = repair at the
+  // requester's expense): raise / respond / repair submitted / close, one row
+  // per recorded action on the WarrantyClaim.
+  "operator.jobDetail.events.event.warrantyRaised": "Warranty claim raised",
+  "operator.jobDetail.events.event.warrantyResponded": "Warranty claim responded",
+  "operator.jobDetail.events.event.warrantyRepairSubmitted": "Repair submitted",
+  "operator.jobDetail.events.event.warrantyClosed": "Warranty claim closed",
+  // Person for system rows without an actor (rework-expiry auto-disputes,
+  // warranty claims closed by the timeout rule — including claims later
+  // guaranteed or reassigned, whose close time is still the timeout).
+  "operator.jobDetail.events.person.system": "System",
   "operator.jobDetail.events.event.reopened": "Reopened for grabbing",
   "operator.jobDetail.events.autoGrab": "Auto grab",
-  // Auto-acceptance marker (72-hour window) and the person shown for it.
+  // Auto-acceptance marker (72-hour window); the person column reuses
+  // events.person.system.
   "operator.jobDetail.events.acceptedAuto": "Auto-accepted",
-  "operator.jobDetail.events.bySystem": "System",
   // Abandonment severity tiers (app/core/reliability.ts abandonmentSeverity).
   "operator.jobDetail.events.abandon.light":
     "24+ hours before the time window",

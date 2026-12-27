@@ -382,7 +382,18 @@ describe("/operator/jobs/:jobId/ledger loader：权限门禁", () => {
       to: "REQUESTER:requester-1",
       amount: 3000,
       jobId: job.id,
+      // 存量格式（R5-19 之前）：memo 带「 by operator 」，仍要按前缀归
+      // 类并把 id 抹掉
       memo: "Guarantee payout for warranty claim claim-5 by operator operator-88",
+    });
+    await state.repo!.appendLedgerEntry({
+      at: new Date("2027-01-05T03:00:00Z"),
+      from: "GUARANTEE",
+      to: "REQUESTER:requester-1",
+      amount: 2000,
+      jobId: job.id,
+      // 新格式（R5-19 起）：不带「 by operator 」，同样归 Guarantee 类
+      memo: "Guarantee payout for warranty claim claim-5",
     });
     const cookie = await createOperator(
       "operator-1",
@@ -402,8 +413,9 @@ describe("/operator/jobs/:jobId/ledger loader：权限门禁", () => {
     expect(serialized).not.toContain("worker-77");
     expect(serialized).not.toContain("operator-88");
     expect(serialized).not.toContain("claim-5");
-    expect(data.rows.slice(-2).map((row) => row.typeKey)).toEqual([
+    expect(data.rows.slice(-3).map((row) => row.typeKey)).toEqual([
       "warrantyRepairFee",
+      "warrantyGuarantee",
       "warrantyGuarantee",
     ]);
   });

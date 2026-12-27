@@ -259,8 +259,10 @@ export interface LedgerRepository {
   /**
    * 待派发的退款分录（#1014），即退款派发规则每一轮的输入，按条件查出、
    * 不全表读。口径：①形状同原退款派发规则——jobId 非空、to 以 REQUESTER:
-   * 开头、from 以 SECURED: 开头或等于 FEE（GUARANTEE 出资的不在内）；
-   * ②还没有处理完——不在 gateway_refunds（已作废的行不算，#2342）、
+   * 开头、from 以 SECURED: 开头、等于 FEE，或新格式 Guarantee 赔付
+   * （#3037，判断见 app/core/guarantee-refund.ts；带 by operator 的旧
+   * 格式存量不在内）；②还没有处理完——不在 gateway_refunds（已作废的
+   * 行不算，#2342）、
    * 不在 gateway_refund_shortfalls，
    * 且 gateway_refund_parts 合计 < 分录金额（与 listGatewayRefundEntryIds
    * 互补：那边是已处理集合，parts 不满额的仍算待派发）；③该 Job 有

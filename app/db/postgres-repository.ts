@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, notExists, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, like, lt, lte, ne, notExists, notInArray, notLike, or, sql, type SQL } from "drizzle-orm";
 import { alias, unionAll } from "drizzle-orm/pg-core";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
@@ -24,6 +24,7 @@ import {
 import type { LedgerEntry, NewLedgerEntry } from "../core/ledger";
 import type { Cents } from "../core/money";
 import { refundedByIntent } from "../core/refund-ledger";
+import { GUARANTEE_PAYOUT_MEMO_PREFIX } from "../core/guarantee-refund";
 import { PayoutLineAlreadySettledError } from "../core/payout-result";
 import { PAYMENT_FEE_ACCOUNT } from "../core/payment-fee";
 import type {
@@ -58,6 +59,7 @@ import type {
   NewPayoutLineResult,
   NewRating,
   NewTopUp,
+  OperatorJobsFilter,
   Organization,
   OrganizationMember,
   OrganizationMemberRemoval,
@@ -91,6 +93,7 @@ import type {
   WorkerTierStats,
 } from "../core/ports";
 import {
+  assertOperatorJobsPageQuery,
   assertOperatorPermissionAllowed,
   CategoryNotFoundError,
   DuplicatePendingCredentialError,
@@ -386,6 +389,15 @@ function categoryFromRow(row: CategoryRow): Category {
   if (row.feeFollowsGlobal) {
     category.feeFollowsGlobal = true;
   }
+  // #3042：列 global（默认）不放键——「没有键 = 跟随全局」，与
+  // feeFollowsGlobal 相反；custom 放费率键（两列非负，custom 下总带键），
+  // off 只放模式键。
+  if (row.paymentFeeMode === "custom") {
+    category.paymentFeeMode = "custom";
+    category.paymentFeeRate = { bps: row.paymentFeeBps, fixed: row.paymentFeeFixed };
+  } else if (row.paymentFeeMode === "off") {
+    category.paymentFeeMode = "off";
+  }
   return category;
 }
 
@@ -419,6 +431,19 @@ function categoryValues(category: Category) {
     // saveCategory 的 upsert 用 set: values，覆盖保存不带键要回到
     // 「单独设置」，不能保留上一次的 true。
     feeFollowsGlobal: category.feeFollowsGlobal ?? false,
+    // #3042 与 feeFollowsGlobal 相反：不带键显式写列默认 global——覆盖
+    // 保存不带键要回到「跟随全局」，不能保留上一次的 custom / off。
+    // 费率两列只在 custom 下写传入值，其它模式一律归 0；custom 不带
+    // 费率对象时按 0 落（与 fake 的归一化一致）。
+    paymentFeeMode: category.paymentFeeMode ?? ("global" as const),
+    paymentFeeBps:
+      category.paymentFeeMode === "custom"
+        ? (category.paymentFeeRate?.bps ?? 0)
+        : 0,
+    paymentFeeFixed:
+      category.paymentFeeMode === "custom"
+        ? (category.paymentFeeRate?.fixed ?? 0)
+        : 0,
   };
 }
 
@@ -2705,6 +2730,68 @@ export class PostgresRepository implements Repository {
     return rows.map(assignmentFromRow);
   }
 
+  async listOperatorJobsPage(opts: {
+    filter: OperatorJobsFilter;
+    limit: number;
+    offset: number;
+  }): Promise<{ jobs: Job[]; assignments: Assignment[]; total: number }> {
+    assertOperatorJobsPageQuery(opts);
+    // 排序与切页都在数据库里做（STR-015 压测：不再全量读进内存），一共
+    // 三条查询，次数不随数据量增长（#1101）：count、本页 Job、本页 Job
+    // 的 Assignment。inProgress 的「当前 Assignment」与 fake 的
+    // currentAssignmentForJob 同口径（同 Job 最后一条 abandoned_at 为空
+    // 的行），用相关子查询取；没有行时子查询返回 NULL，IN 结果为 NULL、
+    // 不选——Job 是 grabbed 但当前行已 withdrawn / accepted 的不算。
+    const inProgressStatuses = sql.join(
+      IN_PROGRESS_STATUSES.map((status) => sql`${status}`),
+      sql`, `,
+    );
+    let where: SQL | undefined;
+    if (opts.filter === "open") {
+      where = eq(schema.jobs.status, "open");
+    } else if (opts.filter === "inProgress") {
+      where = and(
+        eq(schema.jobs.status, "grabbed"),
+        sql`(select a.status from ${schema.assignments} a where a.job_id = ${schema.jobs.id} and a.abandoned_at is null order by a.seq desc limit 1) in (${inProgressStatuses})`,
+      );
+    }
+    const counted = await this.db
+      .select({ total: sql<string>`count(*)` })
+      .from(schema.jobs)
+      .where(where);
+    const rows = await this.db
+      .select()
+      .from(schema.jobs)
+      .where(where)
+      // 发布时间倒序、id 升序（同秒稳定），对齐 fake 的排序。
+      .orderBy(desc(schema.jobs.publishedAt), asc(schema.jobs.id))
+      .limit(opts.limit)
+      .offset(opts.offset);
+    const jobs = rows.map(jobFromRow);
+    const total = Number(counted[0]?.total ?? 0);
+    // 本页没有 Job 时不查 assignments（inArray 空数组生成不了合法的
+    // IN 列表），直接返回空。
+    if (jobs.length === 0) {
+      return { jobs, assignments: [], total };
+    }
+    const assignmentRows = await this.db
+      .select()
+      .from(schema.assignments)
+      // 全部行（含 abandoned），#3087 的路由要重算 hasWorker。
+      .where(
+        inArray(
+          schema.assignments.jobId,
+          jobs.map((job) => job.id),
+        ),
+      )
+      .orderBy(schema.assignments.seq);
+    return {
+      jobs,
+      assignments: assignmentRows.map(assignmentFromRow),
+      total,
+    };
+  }
+
   async listAutoGrabsSince(
     since: Date,
   ): Promise<Array<{ workerId: string; autoGrabbedAt: Date }>> {
@@ -3254,6 +3341,14 @@ export class PostgresRepository implements Repository {
             sql`${entries.fromAccount} like 'SECURED:%'`,
             eq(entries.fromAccount, "FEE"),
             eq(entries.fromAccount, PAYMENT_FEE_ACCOUNT),
+            // 新格式 Guarantee 赔付（#3037）：平台余额出资，照普通退款
+            // 分录派发。前缀正向匹配 + 排除 by operator（#3035 存量截止），
+            // 不用只写 notLike——否则默认 memo 的 GUARANTEE 行会被误挑
+            and(
+              eq(entries.fromAccount, "GUARANTEE"),
+              like(entries.memo, `${GUARANTEE_PAYOUT_MEMO_PREFIX}%`),
+              notLike(entries.memo, "% by operator %"),
+            ),
           ),
           // 作废的行不算已处理（#2342）：分录回到待派发
           sql`not exists (select 1 from ${schema.gatewayRefunds} where ${schema.gatewayRefunds.ledgerEntryId} = ${entries.id} and ${schema.gatewayRefunds.voidedAt} is null)`,

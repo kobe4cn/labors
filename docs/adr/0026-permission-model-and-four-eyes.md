@@ -51,3 +51,10 @@
 - 新增 Permission、Operator Duty 都要改代码。分配给谁是运营或机构管理员的配置。
 - Write-off 与手动 Additional Bonus 从立即生效改为两步，财务需要两个人才能完成这两项操作。
 - 具体迁移步骤记录在 #2787。
+
+## 首发范围补记（2026-12-27）
+
+首发不启用本文的两项设计（#3076），原决定保留为后续方向，以后有需要时再按本文落地：
+
+- **手动发放的 Additional Bonus 与 Write-off 不走四眼**：这两项的四眼确认首发不做，仍按现状一步生效、不经过「发起—确认」。理由：这是内部手工流程，线下一定有人确认。资金类 Dispute 裁决的四眼已经上线、不在本次决定范围内，照旧。
+- **Operator Duty 集合首发不做**：Operator 身上仍是单值的权限字段，取值 general / finance 两档，finance 包含 general 的权限——资金操作只有 finance 能做，其余运营操作两种权限都能做，仍按 [ADR 0006](0006-operator-permission-column.md) 的现状，不做迁移。这与本文「## Operator」一节相反（财务只含资金类 Permission、不再包含普通运营，现有财务 Operator 同时拿到两个 Duty），该拆分首发不落地。

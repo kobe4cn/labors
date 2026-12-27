@@ -148,6 +148,18 @@ export function notificationHref(
       // No-show 自动取消（#2897）只发给 Requester：跳到 Job 详情页看
       // 取消状态与退款进度；Worker 收不到，保底回本页。
       return role === "requester" ? `/requester/jobs/${event.jobId}` : null;
+    case "jobCancelledByRequester":
+      // 发单方取消已被抢的单（#3026，R5-05）只发给本单 Worker：直达
+      // Assignment 详情（取消状态与 Call-out Fee 是否计入收入都在那页
+      // 看，#3027）。Requester 是取消的发起人，收不到，保底回本页。
+      return role === "worker"
+        ? `/worker/assignments/${event.assignmentId}`
+        : null;
+    case "jobAutoAcceptedRequester":
+      // 自动验收（R5-02）只发给发单方一侧：跳到发单方的 Job 详情页看
+      // 状态与质保截止日（日期在文案里，不进地址）；Worker 一侧收不到，
+      // 保底回本页。
+      return role === "requester" ? `/requester/jobs/${event.jobId}` : null;
     case "warrantyClaimRaised":
       // 返修申请（#2850）发给原 Worker：直达 Assignment 详情。Requester
       // 一侧收不到，保底回本页。
@@ -217,6 +229,19 @@ export function notificationTextKey(event: NotificationEvent): MessageKey {
     case "jobNoShowAutoCancelled":
       // No-show 自动取消（#2897）。
       return "notifications.event.jobNoShowAutoCancelled";
+    case "jobCancelledByRequester":
+      // 发单方取消（#3026，R5-05）：有无 Call-out Fee 两条文案。金额
+      // 不进通知（#27 红线），有 Call-out 时只说已计入收入，金额在
+      // Assignment 详情页看（#3027）。
+      return event.callOutPaid
+        ? "notifications.event.jobCancelledByRequesterWithCallOut"
+        : "notifications.event.jobCancelledByRequester";
+    case "jobAutoAcceptedRequester":
+      // 自动验收（R5-02）：有质保期的带质保截止日，没有的换不带日期的
+      // 文案。
+      return event.warrantyEndsOn === null
+        ? "notifications.event.jobAutoAcceptedRequesterNoWarranty"
+        : "notifications.event.jobAutoAcceptedRequester";
     case "paymentVerificationRequired":
       return "notifications.event.paymentVerificationRequired";
     case "variationProposed":

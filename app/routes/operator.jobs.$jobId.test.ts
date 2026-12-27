@@ -20,6 +20,8 @@ const state = vi.hoisted(() => ({
   // beforeEach 清掉即与 repo 同轮换新（写法同
   // operator.disputes.$assignmentId.test.ts）。
   disputeStore: undefined as InMemoryDisputeStore | undefined,
+  // getServerWarrantyClaimStore 与测试共用的 store（#3024）：同上轮换。
+  claimStore: undefined as object | undefined,
 }));
 
 vi.mock("../db/repository.server", async () => {
@@ -31,13 +33,17 @@ vi.mock("../db/repository.server", async () => {
 });
 
 // marketplace.server 拉进 Postgres 连接池等依赖，mock 成只提供
-// getServerDisputes：No-show 申诉裁定的读取（#2735）用内存 fake 组装，
-// 与生产同构（单例、共用 repo）。
+// getServerDisputes 与 getServerWarrantyClaimStore：No-show 申诉裁定的
+// 读取（#2735）与返修申请（#3024）用内存 fake 组装，与生产同构（单例、
+// 共用 repo）。
 vi.mock("../core/marketplace.server", async () => {
   const { createDisputes, InMemoryDisputeStore } = await import(
     "../core/dispute"
   );
   const { FakeClock, InMemoryPhotoStore } = await import("../core/fakes");
+  const { InMemoryWarrantyClaimStore } = await import(
+    "../core/warranty-claim"
+  );
   return {
     getServerDisputes: () => {
       const repo = state.repo!;
@@ -48,6 +54,8 @@ vi.mock("../core/marketplace.server", async () => {
         photos: new InMemoryPhotoStore(),
       });
     },
+    getServerWarrantyClaimStore: () =>
+      (state.claimStore ??= new InMemoryWarrantyClaimStore()),
   };
 });
 
@@ -140,6 +148,7 @@ beforeEach(() => {
   state.repo = new InMemoryRepository();
   // Dispute store 绑着旧 repo：随 repo 一起重建。
   state.disputeStore = undefined;
+  state.claimStore = undefined;
 });
 
 describe("/operator/jobs/:jobId loader：权限门禁", () => {
@@ -779,10 +788,11 @@ describe("/operator/jobs/:jobId loader：事件记录下发（#2821）", () => {
     expect(data.events.map((row) => row.label)).toContain("Reopened for grabbing");
   });
 
-  // R5-03（#3023）：重新放出行的相关人是操作人——只有发单方能放出
-  //（reopenAfterNoShow 门禁），取发布人 publishedBy ?? requesterId；
-  // Organization 名下的单显示下单 Member 的名字，不是 Organization 名。
-  it("重新放出行的相关人是发布人的名字（Organization 单显示下单 Member）", async () => {
+  // R5-03（#3023）：重新放出行的相关人是发单方——只有发单方能放出
+  //（reopenAfterNoShow 门禁）。Organization 名下的单任一 Member 都能
+  // 放出、没有 reopenedBy 字段，显示 Organization 名（口径同取消行），
+  // 不把发布 Member 当成放出人。个人单的相关人见 e2e 主场景组。
+  it("重新放出行的相关人：Organization 单显示 Organization 名，不猜具体 Member", async () => {
     const { route } = await loadRoute();
     const repo = state.repo!;
     await repo.createUser({
@@ -834,8 +844,8 @@ describe("/operator/jobs/:jobId loader：事件记录下发（#2821）", () => {
     const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
 
     const reopened = data.events.find((row) => row.label === "Reopened for grabbing");
-    expect(reopened?.person).toBe("Mia Member");
-    expect(reopened?.person).not.toBe("Acme Ltd");
+    expect(reopened?.person).toBe("Acme Ltd");
+    expect(reopened?.person).not.toBe("Mia Member");
   });
 
   // R5-03（#3023）：验收与打回行。事件种类到文案键的映射、验收的相关人
@@ -1274,5 +1284,145 @@ describe("/operator/jobs/:jobId loader：取消事件下发（#2824）", () => {
       person: "Requester 1",
       detail: "Cancelled (time not recorded)",
     });
+  });
+});
+
+// #3024：Dispute 事件行的 loader 下发契约。事件编排与口径在
+// app/operator/job-event-timeline.test.ts 与 app/operator/job-detail.test.ts；
+// 这里只测路由接线：事件名按语言下发、相关人取 DisputeRecord 上留痕
+// 操作人的名字（一次批量取）。造数走真实门面（mock 提供的内存
+// Disputes），裁决留痕的时刻是运行当下——fixture 的 disputedAt 用过去的
+// 时刻，时间线才按 提交 → 裁决 排序。
+describe("/operator/jobs/:jobId loader：Dispute 事件下发（#3024）", () => {
+  const T_GRAB = new Date("2026-12-20T00:00:00Z"); // 20 Dec 2026, 1:00 pm NZDT
+  const T_RAISE = new Date("2026-12-22T02:00:00Z"); // 22 Dec 2026, 3:00 pm NZDT
+
+  /** 造一张进 disputed 的 Job：Worker Grab 后存储直写推进 disputed。 */
+  async function seedDisputedJob() {
+    const repo = state.repo!;
+    await repo.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const job = await repo.saveJob({
+      requesterId: "requester-1",
+      title: "Garden tidy-up",
+      description: { text: "Trim the hedge", lang: "en" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2026-12-26T20:00:00Z"),
+        end: new Date("2026-12-26T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2026-12-01T00:00:00Z"),
+    });
+    await repo.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    await repo.claimJob(job.id, "worker-1", T_GRAB);
+    const [stored] = (await repo.listAssignments()).filter(
+      (a) => a.jobId === job.id,
+    );
+    await repo.transitionAssignment(
+      { ...stored!, status: "disputed", disputedAt: T_RAISE },
+      preconditionOf("grabbed", stored!),
+    );
+    return { job, assignment: stored! };
+  }
+
+  /** 裁决留痕的操作人建成真用户（带姓名），相关人断言才有名字可查。 */
+  async function seedOperators() {
+    const repo = state.repo!;
+    await repo.createUser({
+      id: "op-1",
+      phone: "+64210000007",
+      role: "operator",
+    });
+    await repo.updateUserDisplayName("op-1", "Operator One");
+    await repo.createUser({
+      id: "fin-1",
+      phone: "+64210000008",
+      role: "operator",
+    });
+    await repo.updateUserDisplayName("fin-1", "Finance One");
+  }
+
+  it("general Operator（en）：Dispute 提交与返工指令两行按时间排，相关人是发起 Worker 与下达运营", async () => {
+    const { route } = await loadRoute();
+    const { job, assignment } = await seedDisputedJob();
+    await seedOperators();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    const disputes = getServerDisputes();
+    await disputes.recordRaise("worker-1", assignment.id, {
+      statement: { text: "I finished the hedge.", lang: "en" },
+      photos: [],
+    });
+    await disputes.orderRework("op-1", assignment.id);
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    expect(data.events.map((row) => [row.label, row.person])).toEqual([
+      ["Grab", "Worker 1"],
+      ["Dispute raised", "Worker 1"],
+      ["Rework ordered", "Operator One"],
+    ]);
+    // Dispute 提交的时刻是 Assignment.disputedAt（服务端格式化成串）。
+    expect(data.events[1]!.time).toBe("22 Dec 2026, 3:00 pm");
+  });
+
+  it("资金类裁决经财务确认（zh）：裁决提交、财务确认、裁决生效三行，相关人分别是提交人、确认财务、提交人", async () => {
+    const { route } = await loadRoute();
+    const { job, assignment } = await seedDisputedJob();
+    await seedOperators();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+    // Operator 的用户语言设为 zh：getLang 按 users.lang 优先（中英都显示
+    // 新事件是本票的验收标准 3）。
+    await state.repo!.updateUserLang("operator-2", "zh-CN");
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    const disputes = getServerDisputes();
+    await disputes.recordRaise("worker-1", assignment.id, {
+      statement: { text: "凭据说明", lang: "zh-CN" },
+      photos: [],
+    });
+    await disputes.submitMoneyVerdict("op-1", assignment.id, {
+      kind: "refundRequester",
+    });
+    await disputes.confirmVerdict("fin-1", assignment.id);
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    expect(data.events.map((row) => [row.label, row.person])).toEqual([
+      ["抢单", "工人 1"],
+      ["Dispute 提交", "工人 1"],
+      ["裁决提交", "Operator One"],
+      ["财务确认", "Finance One"],
+      ["裁决生效", "Operator One"],
+    ]);
+    expect(data.events[1]!.time).toBe("2026年12月22日 15:00");
+  });
+
+  it("相关人一次批量取：getUsersByIds 只调一次（#1101，含 Dispute 操作人）", async () => {
+    const { route } = await loadRoute();
+    const { job, assignment } = await seedDisputedJob();
+    await seedOperators();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    await getServerDisputes().recordRaise("worker-1", assignment.id, {
+      statement: { text: "Wrongly rejected.", lang: "en" },
+      photos: [],
+    });
+    await getServerDisputes().orderRework("op-1", assignment.id);
+    const spy = vi.spyOn(state.repo!, "getUsersByIds");
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    // Worker 1、Operator One 都按批量的名字解析（不是 id 回落）。
+    expect(data.events.map((row) => row.person)).toContain("Worker 1");
+    expect(data.events.map((row) => row.person)).toContain("Operator One");
+    expect(spy).toHaveBeenCalledTimes(1);
   });
 });

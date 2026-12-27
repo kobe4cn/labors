@@ -376,7 +376,9 @@ export const CATEGORY_ID = /^[a-z0-9-]{1,64}$/;
  * 按 id 取启用的 Category 并生成发布时的参数快照（#265）：id 不是字符串、
  * 格式不合格、Category 不存在或已停用，一律按同一个错误拒绝——不区分
  * 「查无此类别」与「格式不对」，错误 message 不带用户输入原文。
- * 支付手续费按 now 时刻生效的全局费率写进快照（#2939，ADR 0033）。
+ * Service Fee 与支付手续费都按 now 时刻的生效值写进快照（#2940 / #3044，
+ * ADR 0033）：支付手续费按 Category 的覆盖模式取（off 显式 0/0、custom
+ * 用 Category 自己的、跟随全局用全局生效值）。
  */
 async function loadCategorySnapshot(
   repo: Repository,
@@ -1796,6 +1798,26 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         if (next === undefined) {
           throw new Error(
             `job ${jobId} cannot be cancelled by requester ${requesterId}: concurrent state change`,
+          );
+        }
+        // 发单方取消已被抢的单（#3026，R5-05）：给本单 Worker 发站内
+        // 通知。走到这里取消已提交，通知失败只记日志、不回滚（#536 的
+        // 口径：一个失败不挡命令结果；写法同 publishDisputeToEach）。
+        // callOutPaid 只说有没有 Call-out Fee 入账（postGrabCancelSplit
+        // 里 checkedIn 才计费），金额不进事件（#27 的红线，金额在
+        // Assignment 详情页看，#3027）。No-show 后的取消走
+        // cancelNoShowJob，不发本事件。
+        try {
+          await notifier.publish(active.workerId, {
+            kind: "jobCancelledByRequester",
+            jobId,
+            assignmentId: active.id,
+            callOutPaid: callOutFee > 0,
+          });
+        } catch (error) {
+          const errorName = error instanceof Error ? error.name : typeof error;
+          console.error(
+            `notification jobCancelledByRequester ${jobId}: ${errorName}`,
           );
         }
         return { ...job, status: "cancelled" };

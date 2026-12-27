@@ -221,7 +221,7 @@ describe("i18n 字典", () => {
       ["requester.jobDetail.acceptance.payPrefix", "将向工人支付 "],
       [
         "requester.jobDetail.cancelJob.afterGrabBody",
-        "工人还未签到，取消将退还这一单已托管的工单价格，平台服务费不退：",
+        "工人还未签到，取消将退还这一单已托管的工单价格，平台服务费与支付手续费不退：",
       ],
       [
         "requester.jobDetail.cancelJob.stale",

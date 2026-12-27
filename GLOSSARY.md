@@ -53,7 +53,7 @@ _Avoid_: Labor、工人、师傅、Provider、Contractor
 _Avoid_: Admin、客服、Staff
 
 **Operator Duty**:
-Operator 在平台范围内的职责，是代码定义的一组 Permission，一个 Operator 可以同时有多个；目前有普通运营和财务两种，财务只含资金类 Permission，不包含普通运营的权限。只能由平台内部设置。
+Operator 在平台范围内的职责，是代码定义的一组 Permission，一个 Operator 可以同时有多个；目前有普通运营和财务两种，财务只含资金类 Permission，不包含普通运营的权限。首发未启用 Operator Duty 集合，沿用 general / finance 两档，finance 包含 general 的权限（ADR 0026 首发范围补记）。只能由平台内部设置。
 _Avoid_: Operator Role、Operator 权限（作为档位名时）、Admin level
 
 **Permission**:
@@ -61,7 +61,7 @@ _Avoid_: Operator Role、Operator 权限（作为档位名时）、Admin level
 _Avoid_: Right、Privilege、Scope（指权限本身时）、Role（指单个权限时）
 
 **四眼原则**:
-高风险操作由一人发起、另一位有相应 Permission 的人确认后才生效，发起人不能确认自己发起的操作；确认前也可以被驳回，驳回后可以重新发起，发起、确认、驳回都留审计。目前适用于资金类 Dispute 裁决、Write-off、手动发放的 Additional Bonus，以及打开 high Risk Level 的 Category、调低 Category 的 Risk Level。
+高风险操作由一人发起、另一位有相应 Permission 的人确认后才生效，发起人不能确认自己发起的操作；确认前也可以被驳回，驳回后可以重新发起，发起、确认、驳回都留审计。目前适用于资金类 Dispute 裁决、Write-off、手动发放的 Additional Bonus，以及打开 high Risk Level 的 Category、调低 Category 的 Risk Level。其中手动发放的 Additional Bonus 与 Write-off 的四眼首发未启用（ADR 0026 首发范围补记），资金类 Dispute 裁决照旧。
 _Avoid_: 双人复核、审批、Maker-checker（作为术语时）、Approval
 
 **Verifiable Record**:
@@ -270,11 +270,11 @@ Price Change 加价或 Variation 获批后，Requester 为差额（含相应的 
 _Avoid_: 补扣、加价款、追加付款、Extra charge
 
 **Guarantee**:
-质保期内 Dispute 裁决退款时，平台用自有资金赔付 Requester 的兜底，之后再向 Worker 追偿。
+质保期内 Dispute 裁决退款时，平台用自有资金赔付 Requester 的兜底，之后再向 Worker 追偿。赔付原路退回 Requester 的原支付方式（平台余额出资，ADR 0010），退款失败走运营作废重派。
 _Avoid_: 保险、Insurance、Warranty、赔付金
 
 **Additional Bonus**:
-平台用自有资金、按周期或 Tier 自主发给履约良好的 Worker 的奖励，也可以由财务 Operator 写明原因后单笔手动发放，手动发放要经四眼原则确认才生效、进入 Payout；不属于任何 Job 价格的一部分，不挂任何 Job。
+平台用自有资金、按周期或 Tier 自主发给履约良好的 Worker 的奖励，也可以由财务 Operator 写明原因后单笔手动发放，手动发放要经四眼原则确认才生效（首发未启用）、进入 Payout；不属于任何 Job 价格的一部分，不挂任何 Job。
 _Avoid_: 尾款、返还、Tip、Incentive（作为统称时）
 
 **Payout**:
@@ -286,7 +286,7 @@ Guarantee 赔付后，平台从该 Worker 以后的 Payout 中分次扣回赔付
 _Avoid_: 罚款、Penalty、Chargeback、扣款
 
 **Write-off**:
-财务 Operator 认定某 Worker 的 Recovery 欠款收不回来，把其中全部或部分金额转为平台损失，要经四眼原则确认才生效；核销掉的金额不再从以后的 Payout 中扣回。
+财务 Operator 认定某 Worker 的 Recovery 欠款收不回来，把其中全部或部分金额转为平台损失，要经四眼原则确认才生效（首发未启用）；核销掉的金额不再从以后的 Payout 中扣回。
 _Avoid_: 坏账处理、免除、豁免、Forgive
 
 **Collection**:
@@ -306,7 +306,7 @@ _Avoid_: 上门费、Visit fee、Cancellation fee
 _Avoid_: 佣金、Commission、手续费、Platform fee
 
 **Payment Fee**:
-支付手续费。Requester 付款时平台按 Job 价格 + Service Fee 为基数、以「比例 + 固定额」向 Requester 另收的费用，单列展示，设为 0 时由平台承担、Requester 不付。全平台统一一套费率，财务可排期调整（ADR 0033）；始终跟随全局，Category 不能单独设置。凡退 Service Fee 的路径一并退 Payment Fee，Stripe 实扣部分由平台承担（ADR 0033）。
+支付手续费。Requester 付款时平台按 Job 价格 + Service Fee 为基数、以「比例 + 固定额」向 Requester 另收的费用，单列展示，设为 0 时由平台承担、Requester 不付。全平台统一一套费率，财务可排期调整（ADR 0033）；Category 可以覆盖支付手续费（跟随全局 / 自定义 / 不收），只有财务能改（ADR 0033 §4、§7），发单按覆盖后的值写进发布快照。凡退 Service Fee 的路径一并退 Payment Fee，Stripe 实扣部分由平台承担（ADR 0033）。
 _Avoid_: Processing fee、Stripe fee、刷卡费
 
 **Coupon**:

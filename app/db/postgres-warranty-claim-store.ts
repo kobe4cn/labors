@@ -98,6 +98,7 @@ function claimFromRow(row: WarrantyClaimRow): WarrantyClaim {
   if (row.recoverySettledAt !== null) {
     claim.recoverySettledAt = row.recoverySettledAt;
   }
+  if (row.guaranteedBy !== null) claim.guaranteedBy = row.guaranteedBy;
   return claim;
 }
 
@@ -120,6 +121,9 @@ function columnsOf(update: WarrantyClaimUpdate) {
   }
   if (update.repairNote !== undefined) {
     columns.repairNote = update.repairNote;
+  }
+  if (update.guaranteedBy !== undefined) {
+    columns.guaranteedBy = update.guaranteedBy;
   }
   return columns;
 }

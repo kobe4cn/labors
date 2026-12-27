@@ -184,7 +184,16 @@ function SetupFormInner({
   return (
     <form onSubmit={handleSubmit}>
       <div className="mt-4">
-        <PaymentElement />
+        {/* 窄屏下 tabs 布局放不下 card 与 nz_bank_account 两个 tab，Card
+            被挤出可见区域、绑不了卡（#3025 R5-04）：accordion 纵向堆叠，
+            card 排第一，NZ Direct 仍是第二个可选项（与 SetupIntent 开的
+            allowed_payment_method_types 一致）。 */}
+        <PaymentElement
+          options={{
+            layout: "accordion",
+            paymentMethodOrder: ["card", "nz_bank_account"],
+          }}
+        />
       </div>
       {errorMessage !== undefined ? (
         <p role="alert" className="mt-3 text-sm text-destructive">

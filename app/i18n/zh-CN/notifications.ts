@@ -33,6 +33,12 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   // 由 #2828 的下一片接上，本票只做文案与跳转。Worker 照译名表写「工人」。
   "notifications.event.jobNoShowAutoCancelled":
     "工人未到场，工单「{title}」已自动取消，款项将全额原路退回。",
+  // 发单方取消已被抢的单（#3026，R5-05）：发给本单工人。金额不进通知
+  //（#27 红线）；有 Call-out Fee 时另说一句已计入收入，具体金额在
+  // Assignment 详情页看（#3027，「已计入收入」与那页同口径）。
+  "notifications.event.jobCancelledByRequester": "工单「{title}」已被发单方取消。",
+  "notifications.event.jobCancelledByRequesterWithCallOut":
+    "工单「{title}」已被发单方取消，Call-out Fee 已计入收入。",
   // 离线扣卡需要验证（#1449，#1339 的决定）：单没发出去，管理员到付款
   // 方式页（页面标题「付款方式」）重新绑定后由 Member 重新发布。
   "notifications.event.paymentVerificationRequired":
@@ -53,6 +59,10 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   "notifications.event.disputeResolved": "工单「{title}」的 Dispute 已裁决完毕。",
   "notifications.event.credentialReviewedVerified": "你的 Credential 已通过核验。",
   "notifications.event.credentialReviewedRejected": "你的 Credential 已被驳回，请更新后重新提交。",
+  // #3034 1/2：被驳回的通知插运营填写的驳回理由（{reason} 由服务端
+  // split/join 替换）；查不到理由时回落上一条不带理由的文案。
+  "notifications.event.credentialReviewedRejectedWithReason":
+    "你的 Credential 已被驳回，理由：{reason}。请更新后重新提交。",
   "notifications.event.assignmentAbandoned": "工人已放弃承接的工单「{title}」，工单重新开放抢单。",
   "notifications.event.assignmentAbandonedExpired": "工人在时间窗口开始后放弃了工单「{title}」，工单已过期，不会重新开放抢单。",
   // No-show 的两条通知（#2611）。No-show、Reliability 照 GLOSSARY 保留英文，
@@ -103,6 +113,12 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   "notifications.event.warrantyClaimRefused": "工人已拒绝工单「{title}」的返修申请，将由运营处理。",
   "notifications.event.warrantyRepairSubmitted": "工单「{title}」的返修已提交，请确认。",
   "notifications.event.warrantyClaimClosed": "工单「{title}」的返修已确认完成，返修申请已关闭。",
+  // 72 小时自动验收（R5-02）：发给发单方一侧。术语照译名表 Job → 工单。
+  // 带质保期的插质保到期日（{date}，新西兰当地日，服务端按语言格式化，
+  // 写法同 workRightsExpired）；没有质保期的换不带日期的文案。金额、
+  // 验收方式不出现（#27 的红线），状态在 Job 详情页看。
+  "notifications.event.jobAutoAcceptedRequester": "工单「{title}」已自动验收，质保至 {date}。",
+  "notifications.event.jobAutoAcceptedRequesterNoWarranty": "工单「{title}」已自动验收，本单没有质保期。",
   "notifications.unread": "未读：{count}",
   "notifications.bell.labelWithCount": "通知（{count} 条未读）",
   "notifications.empty.title": "暂无通知",

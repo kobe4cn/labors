@@ -32,7 +32,19 @@ vi.mock("@stripe/react-stripe-js", () => ({
       { "data-elements-options": JSON.stringify(options) },
       children,
     ),
-  PaymentElement: () => createElement("div", { "data-payment-element": "" }),
+  PaymentElement: ({
+    options,
+  }: {
+    options?: unknown;
+  }) =>
+    createElement("div", {
+      "data-payment-element": "",
+      // 传给 PaymentElement 的 options 也序列化进 DOM 才能静态断言（#3025
+      // 的布局与付款方式顺序下发给 Stripe）。
+      ...(options === undefined
+        ? {}
+        : { "data-payment-element-options": JSON.stringify(options) }),
+    }),
   useStripe: () => ({}),
   useElements: () => ({}),
 }));
@@ -75,6 +87,24 @@ describe("StripeSetupForm", () => {
     expect(html).toContain("data-payment-element");
     // appearance 带色值会违反 no-raw-colors：Stripe 默认主题，不传。
     expect(html).not.toContain("appearance");
+  });
+
+  it("PaymentElement 收到 accordion 布局且 card 排第一、nz_bank_account 保留（#3025）", () => {
+    // 手机视口下 tabs 布局放不下两个 tab，Card 被挤出可见区域（R5-04）：
+    // 换 accordion 后选项纵向堆叠，card 排第一让管理员不用翻就能输卡号。
+    const html = renderSetupForm();
+
+    const attr = html.match(/data-payment-element-options="([^"]*)"/)?.[1];
+    expect(attr).toBeDefined();
+    // renderToStaticMarkup 把属性值里的引号转义成 &quot;。
+    const options = JSON.parse(
+      attr!.replaceAll("&quot;", '"'),
+    ) as Record<string, unknown>;
+    // 精确相等：多传 appearance 之类的色值、少传 nz_bank_account 都要红。
+    expect(options).toEqual({
+      layout: "accordion",
+      paymentMethodOrder: ["card", "nz_bank_account"],
+    });
   });
 
   it("Stripe.js 取自 pure 入口：默认入口一被 import 就加载 Stripe.js，打开付款方式页就会向第三方发请求", async () => {

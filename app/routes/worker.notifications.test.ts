@@ -18,6 +18,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { FakeNotifier } from "../core/fakes";
 import type { NotificationEvent, User } from "../core/ports";
+import type { WorkerCredential } from "../core/ports/worker-profile";
 import { RELIABILITY_CONFIG } from "../core/reliability";
 import type { Route } from "./+types/worker.notifications";
 import {
@@ -507,6 +508,219 @@ describe("新通知 kind（#1778）：Worker 一侧的双语文案", () => {
       "Your Credential has been verified.",
       "Your Credential was rejected. Please update it and submit it again.",
     ]);
+  });
+});
+
+describe("Credential 驳回通知文案带驳回理由（#3034 1/2）：Worker 一侧的双语文案", () => {
+  /**
+   * 造一条已驳回、带理由的 Credential（写法照 operator.credentials.test.ts
+   * 的 credential 夹具：fake 不查 user / 类型存在性）。先 createWorkerCredential
+   * 落一条 pending，再 reviewCredential 驳回——理由走审核写入，与命令层
+   * 同一形状；overrides 用来改 workerId（造别人的 Credential）。
+   */
+  async function seedRejectedCredential(
+    id: string,
+    reason: string,
+    overrides: Partial<WorkerCredential> = {},
+  ): Promise<void> {
+    const repo = workerRouteState.repo!;
+    await repo.createWorkerCredential({
+      id,
+      workerId: "worker-1",
+      typeId: "electrician",
+      licenceNumber: "EL-123456",
+      photoRef: `photo-${id}`,
+      status: "pending",
+      submittedAt: new Date("2026-12-01T05:00:00Z"),
+      ...overrides,
+    });
+    const reviewed = await repo.reviewCredential(id, {
+      status: "rejected",
+      reason,
+      reviewedBy: "operator-1",
+      reviewedAt: new Date("2026-12-02T05:00:00Z"),
+    });
+    if (!reviewed.ok) {
+      throw new Error(`seedRejectedCredential: ${reviewed.reason}`);
+    }
+  }
+
+  /** publish 一条被驳回的 credentialReviewed 通知。 */
+  async function publishRejection(
+    notifier: FakeNotifier,
+    credentialId: string,
+  ): Promise<void> {
+    await publish(notifier, "worker-1", {
+      kind: "credentialReviewed",
+      credentialId,
+      verified: false,
+    });
+  }
+
+  /**
+   * 共用 loader 直测（写法照上面 #1778 describe 的 textsOf）：调
+   * loadNotificationsPage，返回文案（新的在前 → reverse 后按 publish
+   * 顺序）。
+   */
+  async function textsOf(lang: "en" | "zh-CN"): Promise<string[]> {
+    vi.resetModules();
+    const { loadNotificationsPage } = await import(
+      "../notifications/notifications-page.server"
+    );
+    const user: User = {
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+      sessionVersion: 0,
+      createdAt: new Date(),
+    };
+    const data = await loadNotificationsPage(
+      user,
+      lang,
+      new URL("http://x/worker/notifications"),
+    );
+    return data.rows.map((row) => row.text).reverse();
+  }
+
+  it("en：查到理由的驳回通知把理由插进文案", async () => {
+    vi.resetModules();
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const notifier = getServerNotifier() as FakeNotifier;
+    await seedRejectedCredential(
+      "cred-rej-1",
+      "执照照片模糊，请重拍后重新上传",
+    );
+    await publishRejection(notifier, "cred-rej-1");
+    expect(await textsOf("en")).toEqual([
+      "Your Credential was rejected: 执照照片模糊，请重拍后重新上传. Please update it and resubmit.",
+    ]);
+  });
+
+  it("zh-CN：查到理由的驳回通知把理由插进文案", async () => {
+    vi.resetModules();
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const notifier = getServerNotifier() as FakeNotifier;
+    await seedRejectedCredential(
+      "cred-rej-2",
+      "执照照片模糊，请重拍后重新上传",
+    );
+    await publishRejection(notifier, "cred-rej-2");
+    expect(await textsOf("zh-CN")).toEqual([
+      "你的 Credential 已被驳回，理由：执照照片模糊，请重拍后重新上传。请更新后重新提交。",
+    ]);
+  });
+
+  it("理由超过 140 个码点：按码点截断加 …，不切坏代理对", async () => {
+    vi.resetModules();
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const notifier = getServerNotifier() as FakeNotifier;
+    // 141 个非 BMP 码点（每个占 2 个 UTF-16 码元）：按 UTF-16 码元截断
+    // 会切出半个代理对、长度也不对，按码点截断应完整保留 140 个字符。
+    const reason = "𠀋".repeat(141);
+    await seedRejectedCredential("cred-rej-long", reason);
+    await publishRejection(notifier, "cred-rej-long");
+    expect(await textsOf("en")).toEqual([
+      `Your Credential was rejected: ${"𠀋".repeat(140)}…. Please update it and resubmit.`,
+    ]);
+  });
+
+  it("查不到理由（credentialId 不存在 / 不属于本人）：中英文都回落原文案，页面不报错", async () => {
+    vi.resetModules();
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const notifier = getServerNotifier() as FakeNotifier;
+    // 别人的 Credential：listWorkerCredentials 只按 worker-1 查，worker-2
+    // 的行不会进理由 Map，文案回落原文案。
+    await seedRejectedCredential("cred-other", "别人的理由", {
+      workerId: "worker-2",
+    });
+    await publishRejection(notifier, "cred-gone");
+    await publishRejection(notifier, "cred-other");
+    expect(await textsOf("en")).toEqual([
+      "Your Credential was rejected. Please update it and submit it again.",
+      "Your Credential was rejected. Please update it and submit it again.",
+    ]);
+    expect(await textsOf("zh-CN")).toEqual([
+      "你的 Credential 已被驳回，请更新后重新提交。",
+      "你的 Credential 已被驳回，请更新后重新提交。",
+    ]);
+  });
+
+  it("listWorkerCredentials 抛错（查库失败）：中英文都回落原文案，loader 照常返回，整页只 warn 一条固定文案", async () => {
+    vi.resetModules();
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const notifier = getServerNotifier() as FakeNotifier;
+    // 一页两条驳回通知：查询失败时也只 warn 一条（整页一次，不是每条
+    // 通知一条）。
+    await publishRejection(notifier, "cred-rej-a");
+    await publishRejection(notifier, "cred-rej-b");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const spy = vi
+      .spyOn(workerRouteState.repo!, "listWorkerCredentials")
+      .mockRejectedValue(new Error("db down"));
+    try {
+      expect(await textsOf("en")).toEqual([
+        "Your Credential was rejected. Please update it and submit it again.",
+        "Your Credential was rejected. Please update it and submit it again.",
+      ]);
+      expect(await textsOf("zh-CN")).toEqual([
+        "你的 Credential 已被驳回，请更新后重新提交。",
+        "你的 Credential 已被驳回，请更新后重新提交。",
+      ]);
+      // 每次 loader 调用 warn 一条（整页一次，不是每条通知一条）。断言
+      // 放在 mockRestore 之前：restore 会清掉调用记录。
+      expect(warn).toHaveBeenCalledTimes(2);
+      // 完整固定文案：不带 credentialId、错误文本和理由（理由是用户内容，
+      // 不进日志）。
+      expect(warn.mock.calls[0]?.[0]).toBe(
+        "[notifications] 取 Credential 驳回理由失败，本页文案回落原文案",
+      );
+      expect(warn.mock.calls[1]?.[0]).toBe(
+        "[notifications] 取 Credential 驳回理由失败，本页文案回落原文案",
+      );
+    } finally {
+      warn.mockRestore();
+      spy.mockRestore();
+    }
+  });
+
+  it("本页多条驳回通知只调一次 listWorkerCredentials（不是 N+1）", async () => {
+    vi.resetModules();
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const notifier = getServerNotifier() as FakeNotifier;
+    await seedRejectedCredential("cred-r1", "理由一");
+    await seedRejectedCredential("cred-r2", "理由二");
+    await publishRejection(notifier, "cred-r1");
+    await publishRejection(notifier, "cred-r2");
+    const spy = vi.spyOn(workerRouteState.repo!, "listWorkerCredentials");
+    try {
+      expect(await textsOf("en")).toEqual([
+        "Your Credential was rejected: 理由一. Please update it and resubmit.",
+        "Your Credential was rejected: 理由二. Please update it and resubmit.",
+      ]);
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("本页没有被驳回的 Credential 通知（verified: true / 其他 kind）时不查 listWorkerCredentials", async () => {
+    vi.resetModules();
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const notifier = getServerNotifier() as FakeNotifier;
+    await publish(notifier, "worker-1", {
+      kind: "credentialReviewed",
+      credentialId: "cred-ok",
+      verified: true,
+    });
+    const spy = vi.spyOn(workerRouteState.repo!, "listWorkerCredentials");
+    try {
+      expect(await textsOf("en")).toEqual([
+        "Your Credential has been verified.",
+      ]);
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 
@@ -2010,5 +2224,100 @@ describe("/worker/notifications action：翻页中点通知回本页保留 befor
     const result = await action(actionArgs(fd, { Cookie: cookie }));
 
     expect(result.headers.get("Location")).toBe("/worker/notifications");
+  });
+});
+
+describe("发单方取消已被抢的单的通知（#3026，R5-05）：Worker 一侧的双语文案与跳转", () => {
+  /**
+   * 共用 loader 直测（写法照上面 #2752 describe 的 textsOf）：给 Worker
+   * 发一条 jobCancelledByRequester，按登录语言取整句文案。文案插 Job
+   * 标题（#1052 的 getJobTitles 复用）；金额不进事件也不进文案（#27 的
+   * 红线），callOutPaid 只决定有没有「已计入收入」那一句。
+   */
+  async function textsOf(
+    callOutPaid: boolean,
+    lang: "en" | "zh-CN",
+  ): Promise<{ texts: string[]; jobId: string }> {
+    const { loader, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const userId = lang === "zh-CN" ? "worker-zh-3026" : "worker-1";
+    if (lang === "zh-CN") {
+      await workerRouteState.repo!.createUser({
+        id: "worker-zh-3026",
+        phone: "+64219990326",
+        role: "worker",
+        lang: "zh-CN",
+      });
+    }
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await publish(notifier, userId, {
+      kind: "jobCancelledByRequester",
+      jobId: job.id,
+      assignmentId: "asg-cancelled-3026",
+      callOutPaid,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), userId);
+
+    const data = (await loader(
+      loaderArgs({ Cookie: cookie }),
+    )) as unknown as { rows: Array<{ text: string }> };
+
+    return { texts: data.rows.map((row) => row.text), jobId: job.id };
+  }
+
+  it("en·签到后取消（callOutPaid=true）：取消句 + Call-out 已计入收入句，插标题不出现 jobId（#3026）", async () => {
+    const { texts, jobId } = await textsOf(true, "en");
+    expect(texts).toEqual([
+      'Job "Garden tidy-up" has been cancelled by the requester. Your Call-out Fee has been credited to your earnings.',
+    ]);
+    expect(texts.join("\n")).not.toContain(jobId);
+    // 金额不进文案（#27 红线）
+    expect(texts.join("\n")).not.toContain("NZ$");
+  });
+
+  it("en·Grab 后未签到取消（callOutPaid=false）：只有取消句，没有 Call-out 那一句（#3026）", async () => {
+    const { texts } = await textsOf(false, "en");
+    // 先钉住整句存在，否定断言才不会空过（#1101）
+    expect(texts).toEqual([
+      'Job "Garden tidy-up" has been cancelled by the requester.',
+    ]);
+    expect(texts[0]).not.toContain("Call-out Fee");
+    expect(texts[0]).not.toContain("credited to your earnings");
+  });
+
+  it("zh-CN·签到后取消：取消句 + Call-out Fee 已计入收入，标题用「」括住（#3026）", async () => {
+    const { texts, jobId } = await textsOf(true, "zh-CN");
+    expect(texts).toEqual([
+      "工单「Garden tidy-up」已被发单方取消，Call-out Fee 已计入收入。",
+    ]);
+    expect(texts.join("\n")).not.toContain(jobId);
+  });
+
+  it("zh-CN·Grab 后未签到取消：只有取消句（#3026）", async () => {
+    const { texts } = await textsOf(false, "zh-CN");
+    expect(texts).toEqual(["工单「Garden tidy-up」已被发单方取消。"]);
+    expect(texts[0]).not.toContain("Call-out Fee");
+    expect(texts[0]).not.toContain("已计入收入");
+  });
+
+  it("action：标记已读，302 到 /worker/assignments/:assignmentId（#3026）", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "worker-1", {
+      kind: "jobCancelledByRequester",
+      jobId: "job-a",
+      assignmentId: "asg-cancelled-3026",
+      callOutPaid: true,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+
+    expect(result).toBeInstanceOf(Response);
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe(
+      "/worker/assignments/asg-cancelled-3026",
+    );
+    expect(await notifier.unreadCount("worker-1")).toBe(0);
   });
 });

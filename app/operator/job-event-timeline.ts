@@ -1,10 +1,11 @@
 // 运营 Job 详情页「事件记录」（UAT R4 G2-b，#2821/#2824；R5-03 补验收与
 // 打回，#3023）的事件编排：把一张 Job 全部 Assignment 上的关键时刻
-//（Grab、Check-in、完工凭证、打回、验收、放弃、No-show、No-show 撤销）
-// 与 Job 级的重新放出、取消合成一条按时间正序的时间线。纯函数、不读库：
-// 定位核对视图、撤销时刻与账本分录由调用方（job-detail.ts 的
+//（Grab、Check-in、完工凭证、打回、验收、放弃、No-show、No-show 撤销，
+// #3024 起加 Dispute 与返修申请的关键动作）与 Job 级的重新放出、取消合成
+// 一条按时间正序的时间线。纯函数、不读库：定位核对视图、撤销时刻、
+// Dispute 记录、返修申请与账本分录由调用方（job-detail.ts 的
 // loadOperatorJobDetail）先取好传入——定位视图只带距离档、不带坐标
-//（ADR 0017）；事件里也只放 userId，名字由路由 loader 用 loadUserNames
+//（ADR 0017）；事件里也只放用户 id，名字由路由 loader 用 loadUserNames
 // 批量取后再下发。assignments 须是本 Job 的（调用方过滤）。
 import type { LedgerEntry } from "../core/ledger";
 import { ACCEPTANCE_WINDOW_MS } from "../core/acceptance";
@@ -20,7 +21,25 @@ import {
   postGrabCancelAmounts,
 } from "../requester/cancel-settlement";
 import type { Cents } from "../core/money";
+import type { DisputeRecord } from "../core/dispute";
+import type { WarrantyClaim } from "../core/warranty-claim";
 import type { LocationCheckView } from "./dispute-evidence";
+
+/**
+ * Dispute 与 Warranty Claim（返修）事件的种类（#3024）：一行一个动作，
+ * 直接取 DisputeRecord / WarrantyClaim 上的留痕字段。
+ */
+export type OperatorActorEventKind =
+  | "disputeRaised"
+  | "reworkOrdered"
+  | "disputeEscalated"
+  | "verdictSubmitted"
+  | "verdictConfirmed"
+  | "disputeResolved"
+  | "warrantyRaised"
+  | "warrantyResponded"
+  | "warrantyRepairSubmitted"
+  | "warrantyClosed";
 
 /** 事件种类；同一时刻并列时按票面列出的顺序排（见 KIND_ORDER）。 */
 export type OperatorJobEventKind =
@@ -32,6 +51,7 @@ export type OperatorJobEventKind =
   | "abandon"
   | "noShow"
   | "noShowOverturned"
+  | OperatorActorEventKind
   | "reopened"
   | "cancel";
 
@@ -49,11 +69,13 @@ type CancelMoney = {
  * 这里。打回（R5-03）与 No-show 一样带该 Assignment 的 workerId；
  * 验收（R5-03）的相关人是发单方或系统，不带 workerId、带 auto 标注
  *（手动还是自动没有落库，见 jobEventTimeline 里的推断注释）；
- * 重新放出是 Job 级事件，带操作人 byUserId（只有发单方能放出）；
+ * 重新放出是 Job 级事件，带发单方 byUserId（只有发单方能放出）；
  * Check-in 与完工凭证带该相的定位核对视图（没有时无此键，页面显示
  * 占位）。取消事件（#2824）的时刻从账本推导，一条匹配分录都没有
  *（脏数据）时 at 为 null，页面显示「时间未记录」；按 by 区分是否带
  * workerId（只有免责退出带）。
+ * Dispute 与返修事件（#3024）是 OperatorActorEvent：相关人只有一个，
+ * 带 actorId；没有操作人的系统行用 system 标注。
  */
 export type OperatorJobEvent =
   | { at: Date; kind: "grab"; workerId: string; autoGrab?: boolean }
@@ -69,6 +91,7 @@ export type OperatorJobEvent =
     }
   | { at: Date; kind: "noShow"; workerId: string }
   | { at: Date; kind: "noShowOverturned"; workerId: string }
+  | OperatorActorEvent
   | { at: Date; kind: "reopened"; byUserId: string }
   | ({ at: Date | null; kind: "cancel"; by: "requester" | "system" } & CancelMoney)
   | ({ at: Date | null; kind: "cancel"; by: "worker"; workerId: string } & CancelMoney);
@@ -79,8 +102,32 @@ export type AssignmentLocationViews = {
   evidence?: LocationCheckView;
 };
 
+/**
+ * Dispute 与返修事件的一行（#3024）：相关人只有一个操作人（Dispute 上
+ * 对应动作的留痕人、返修申请上提出 / 关闭的发单方与响应 / 提交返修的
+ * Worker）；没有操作人的系统行（打回到期自动转 disputed、返修申请超时
+ * 关闭）用 system 标注，页面相关人显示「系统」。两种形态按必需键区分
+ *（路由用 in 收窄），事件行必有其一。
+ */
+export type OperatorActorEvent =
+  | {
+      at: Date;
+      kind: OperatorActorEventKind;
+      /** 操作人（用户 id；Organization 名下的返修申请提出人可以是 orgId）。 */
+      actorId: string;
+    }
+  | {
+      at: Date;
+      kind: OperatorActorEventKind;
+      /** 无操作人的系统行。 */
+      system: true;
+    };
+
 /** 同一时刻的并列顺序：照票面列出的顺序（Grab 最先、取消最后；打回与
- * 验收按履约流程排在完工凭证之后、放弃之前，#3023）。 */
+ * 验收按履约流程排在完工凭证之后、放弃之前，#3023）。同一
+ * Assignment 的 Dispute 行按动作发生序排（财务确认先于裁决生效——
+ * confirmedAt 与 resolvedAt 同笔写入），再排返修申请，最后是 Job 级的
+ * 重新放出与取消。 */
 const KIND_ORDER: Record<OperatorJobEventKind, number> = {
   grab: 0,
   checkIn: 1,
@@ -90,8 +137,18 @@ const KIND_ORDER: Record<OperatorJobEventKind, number> = {
   abandon: 5,
   noShow: 6,
   noShowOverturned: 7,
-  reopened: 8,
-  cancel: 9,
+  disputeRaised: 8,
+  reworkOrdered: 9,
+  disputeEscalated: 10,
+  verdictSubmitted: 11,
+  verdictConfirmed: 12,
+  disputeResolved: 13,
+  warrantyRaised: 14,
+  warrantyResponded: 15,
+  warrantyRepairSubmitted: 16,
+  warrantyClosed: 17,
+  reopened: 18,
+  cancel: 19,
 };
 
 /** 取消会写的账本分录 memo（精确匹配）：Grab 后取消与免责退出写前两种
@@ -203,6 +260,99 @@ function cancelEvent(
   return { at, kind: "cancel", by: by.by, ...money };
 }
 
+/**
+ * 一行 Dispute / 返修事件（#3024）：有操作人带 actorId，没有的是系统行
+ *（打回到期自动转 disputed 的记录、超时自动关闭的返修申请）。
+ */
+function actorEvent(
+  at: Date,
+  kind: OperatorActorEventKind,
+  by: string | undefined,
+): OperatorActorEvent {
+  return by === undefined
+    ? { at, kind, system: true }
+    : { at, kind, actorId: by };
+}
+
+/**
+ * 一条 Dispute 的事件行（#3024，GLOSSARY「Dispute」）：按记录上的留痕
+ * 逐行生成——提交（时刻取 Assignment.disputedAt，由调用方传入；发起人
+ * 没有留痕——打回到期规则自动转 disputed——时相关人显示系统）、返工
+ * 指令、交终裁、裁决提交、财务确认与裁决生效。裁决生效只在 resolvedAt
+ * 有值时生成（Rework 裁决不动钱、不写 resolvedAt）；资金类裁决的
+ * confirmedAt 与 resolvedAt 同笔写入，同刻时财务确认排前（KIND_ORDER）。
+ * kind = noShow 的申诉记录不进这里（调用方跳过）：它的判定与撤销已由
+ * noShow / noShowOverturned 事件表达。
+ */
+function disputeEvents(
+  record: DisputeRecord,
+  raisedAt: Date | undefined,
+): OperatorActorEvent[] {
+  const events: OperatorActorEvent[] = [];
+  if (raisedAt !== undefined) {
+    events.push(actorEvent(raisedAt, "disputeRaised", record.raisedBy));
+  }
+  if (record.reworkOrderedAt !== undefined) {
+    events.push(
+      actorEvent(record.reworkOrderedAt, "reworkOrdered", record.reworkOrderedBy),
+    );
+  }
+  if (record.escalatedAt !== undefined) {
+    events.push(
+      actorEvent(record.escalatedAt, "disputeEscalated", record.escalatedBy),
+    );
+  }
+  if (record.submittedAt !== undefined) {
+    events.push(actorEvent(record.submittedAt, "verdictSubmitted", record.submittedBy));
+  }
+  if (record.confirmedAt !== undefined) {
+    events.push(actorEvent(record.confirmedAt, "verdictConfirmed", record.confirmedBy));
+  }
+  if (record.resolvedAt !== undefined) {
+    events.push(actorEvent(record.resolvedAt, "disputeResolved", record.submittedBy));
+  }
+  return events;
+}
+
+/**
+ * 一条返修申请的事件行（#3024，GLOSSARY「返修」）：按申请上的留痕逐行
+ * 生成——提出（raisedAt，发单方；Organization 名下的 Job 是 orgId，
+ * 路由按 Organization 名显示）、响应（respondedAt，接受或拒绝，Worker）、
+ * 提交返修（repairSubmittedAt，Worker）、关闭（closedAt）。只有 closed
+ * 状态的 closedAt 是发单方确认的时刻（confirm / confirmAssignedRepair
+ * 写确认时刻），相关人是发单方；其余带 closedAt 的状态（timedOut，以及
+ * 超时后赔付的 guaranteed、另派返修的 reassigned / recoveryEscalated）
+ * 保留的是超时规则写的时刻，相关人是系统。refused 的结束时刻就是
+ * respondedAt（不重复记 closedAt），所以被拒的申请没有关闭行。
+ */
+function warrantyEvents(claim: WarrantyClaim): OperatorActorEvent[] {
+  const events: OperatorActorEvent[] = [
+    actorEvent(claim.raisedAt, "warrantyRaised", claim.requesterId),
+  ];
+  if (claim.respondedAt !== undefined) {
+    events.push(actorEvent(claim.respondedAt, "warrantyResponded", claim.workerId));
+  }
+  if (claim.repairSubmittedAt !== undefined) {
+    events.push(
+      actorEvent(
+        claim.repairSubmittedAt,
+        "warrantyRepairSubmitted",
+        claim.workerId,
+      ),
+    );
+  }
+  if (claim.closedAt !== undefined) {
+    events.push(
+      actorEvent(
+        claim.closedAt,
+        "warrantyClosed",
+        claim.status === "closed" ? claim.requesterId : undefined,
+      ),
+    );
+  }
+  return events;
+}
+
 export function jobEventTimeline(
   job: Pick<
     Job,
@@ -212,6 +362,8 @@ export function jobEventTimeline(
   ledger: readonly LedgerEntry[],
   overturnedAtById: ReadonlyMap<string, Date>,
   locationViews: ReadonlyMap<string, AssignmentLocationViews>,
+  disputeById: ReadonlyMap<string, DisputeRecord> = new Map(),
+  claimsById: ReadonlyMap<string, readonly WarrantyClaim[]> = new Map(),
 ): OperatorJobEvent[] {
   const events: OperatorJobEvent[] = [];
   for (const a of assignments) {
@@ -285,12 +437,22 @@ export function jobEventTimeline(
         workerId: a.workerId,
       });
     }
+    // Dispute 与返修申请（#3024）：记录 / 申请由调用方按 Assignment 取好
+    // 传入（每个 Assignment 至多一条 Dispute、按 id 建索引只是内存查找，
+    // 不产生查库）。No-show 申诉记录不算 Dispute 事件。
+    const dispute = disputeById.get(a.id);
+    if (dispute !== undefined && dispute.kind !== "noShow") {
+      events.push(...disputeEvents(dispute, a.disputedAt));
+    }
+    for (const claim of claimsById.get(a.id) ?? []) {
+      events.push(...warrantyEvents(claim));
+    }
   }
   if (job.reopenedAt !== undefined) {
-    // 重新放出的操作人（R5-03）：只有发单方能重新放出
-    //（reopenAfterNoShow 的门禁），取发布人——Organization 名下的单
-    // 若由别的 Member 放出，会显示成发布人；没有 reopenedBy 字段，
-    // 本票不加字段（已知边界，#3023 PR 正文写明）。
+    // 重新放出的发单方（R5-03）：只有发单方能重新放出
+    //（reopenAfterNoShow 的门禁），个人单就是发布人本人。Organization
+    // 名下的单任一 Member 都能放出、没有 reopenedBy 字段：路由对
+    // Organization 单显示 Organization 名，不用这里的发布人猜成员。
     events.push({
       at: job.reopenedAt,
       kind: "reopened",

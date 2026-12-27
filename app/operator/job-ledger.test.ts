@@ -259,6 +259,63 @@ describe("jobLedgerRows：Check-in 后取消（Refund + Call-out）", () => {
     });
     expect(totals.refundedCents).toBe(13800);
   });
+
+  it("新格式 Guarantee 赔付分录算退款合计、带网关状态（#3037）", () => {
+    const entries = [
+      ...cancelledEntries(),
+      entry({
+        id: "c-guarantee-refund",
+        at: new Date("2027-01-03T01:00:00Z"),
+        from: "GUARANTEE",
+        to: "REQUESTER:r-1",
+        amount: 2000,
+        memo: "Guarantee payout for warranty claim 0c9b6c2e-1c1d-4f4a-9f6e-2b7c8d9e0f1a",
+      }),
+    ];
+
+    const { rows, totals } = jobLedgerRows(
+      JOB,
+      entries,
+      NO_OUTCOMES,
+      [],
+      new Set(),
+    );
+
+    // 派发器已纳入：与其它退款分录同口径，显示待派发
+    const guaranteeRefund = rows.find((row) => row.id === "c-guarantee-refund")!;
+    expect(guaranteeRefund.refund).toMatchObject({
+      state: "awaitingDispatch",
+      processingCents: 2000,
+    });
+    expect(totals.refundedCents).toBe(13400);
+  });
+
+  it("带 by operator 的旧格式 Guarantee 赔付分录不派发：不算退款合计、不带网关状态（#3037 存量截止）", () => {
+    const entries = [
+      ...cancelledEntries(),
+      entry({
+        id: "c-guarantee-legacy",
+        at: new Date("2027-01-03T01:00:00Z"),
+        from: "GUARANTEE",
+        to: "REQUESTER:r-1",
+        amount: 2000,
+        memo: "Guarantee payout for warranty claim claim-1 by operator op-1",
+      }),
+    ];
+
+    const { rows, totals } = jobLedgerRows(
+      JOB,
+      entries,
+      NO_OUTCOMES,
+      [],
+      new Set(),
+    );
+
+    // 存量截止：永远不会派发，显示「待派发」会误导，不算已退会虚报
+    const legacy = rows.find((row) => row.id === "c-guarantee-legacy")!;
+    expect(legacy.refund).toBeNull();
+    expect(totals.refundedCents).toBe(11400);
+  });
 });
 
 describe("jobLedgerRows：支付手续费（PAYMENT_FEE，#2995）", () => {
@@ -1192,6 +1249,14 @@ describe("jobLedgerRows：质保（warranty claim）分录", () => {
         from: "GUARANTEE",
         to: "REQUESTER:r-1",
         amount: 5000,
+        // R5-19 起的新格式：不带「 by operator 」（#3037 派发票靠它区分存量）
+        memo: "Guarantee payout for warranty claim claim-1",
+      }),
+      entry({
+        id: "w-guarantee-legacy",
+        from: "GUARANTEE",
+        to: "REQUESTER:r-1",
+        amount: 5000,
         memo: "Guarantee payout for warranty claim claim-1 by operator op-7",
       }),
       entry({
@@ -1215,10 +1280,17 @@ describe("jobLedgerRows：质保（warranty claim）分录", () => {
     expect(rows.map((row) => row.typeKey)).toEqual([
       "warrantyRepairFee",
       "warrantyGuarantee",
+      "warrantyGuarantee",
       "warrantyRecovery",
       "warrantyRecovery",
     ]);
-    expect(rows.map((row) => row.rawMemo)).toEqual([null, null, null, null]);
+    expect(rows.map((row) => row.rawMemo)).toEqual([
+      null,
+      null,
+      null,
+      null,
+      null,
+    ]);
     const serialized = JSON.stringify(rows);
     expect(serialized).not.toContain("worker-9");
     expect(serialized).not.toContain("op-7");
@@ -1305,6 +1377,16 @@ describe("ledgerAccountKind / jobLedgerTypeKey：映射表", () => {
     expect(jobLedgerTypeKey("Acceptance")).toBe("acceptance");
     expect(jobLedgerTypeKey("Dispute: Pay Worker")).toBe("dispute");
     expect(jobLedgerTypeKey("Top-up Secured Amount")).toBe("topUp");
+    // 新格式（R5-19）不带「 by operator 」仍归 warrantyGuarantee；带它的
+    // 存量分录同样按前缀归（#3037 派发票只认新格式）
+    expect(
+      jobLedgerTypeKey("Guarantee payout for warranty claim claim-1"),
+    ).toBe("warrantyGuarantee");
+    expect(
+      jobLedgerTypeKey(
+        "Guarantee payout for warranty claim claim-1 by operator op-7",
+      ),
+    ).toBe("warrantyGuarantee");
     expect(jobLedgerTypeKey("Guarantee payout")).toBe("other");
     expect(jobLedgerTypeKey("Payout")).toBe("other");
     expect(jobLedgerTypeKey("")).toBe("other");

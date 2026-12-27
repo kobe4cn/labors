@@ -51,8 +51,10 @@ import {
   EXPIRY_REMINDER_MAX_ATTEMPTS,
 } from "./marketplace/expiry-reminder";
 import { useZeroPaymentFee } from "../test/fee-rate-fixtures";
+import { localDayKey } from "../i18n/datetime";
 import { ACCEPTANCE_REMINDER_MAX_ATTEMPTS } from "./marketplace/acceptance";
 import { preconditionOf } from "./marketplace/shared";
+import { addDays } from "./warranty";
 import { RELIABILITY_CONFIG } from "./reliability";
 import {
   CATEGORY_ID,
@@ -1409,6 +1411,176 @@ describe("publishJob", () => {
     expect(payments.paymentIntents).toMatchObject([
       { jobId: job.id, amount: 13_145 },
     ]);
+  });
+
+  // 验收 2（#3044）：Category 关闭支付手续费（paymentFeeMode off，#3042）
+  // 时，发布快照显式写 0/0，发单、Price Change Top-up、Variation 批准
+  // 三处补付/首付的 paymentFee 都是 0（本就读快照，不用改）；同价跟随
+  // 全局的单仍按当时生效的全局费率收——默认配置 120 元单 Service Fee
+  // 600、支付手续费 370、合计 12970 的对照就在本用例里。
+  it("Category 关闭支付手续费：发单、Top-up、Variation 批准的 paymentFee 都是 0，跟随全局的同价单仍按全局收（#3044）", async () => {
+    const { repo, marketplace, payments, clock } = await setup({
+      zeroPaymentFee: false,
+    });
+
+    // plumbing 关闭支付手续费；house-cleaning 保持跟随全局做对照。
+    const plumbing = await repo.getCategory("plumbing");
+    assert(plumbing !== undefined);
+    await repo.saveCategory({ ...plumbing, paymentFeeMode: "off" });
+
+    // 发单：120 元单 Service Fee 600、支付手续费 0，PI 合计 12600。
+    const offJob = await marketplace.publishJob({
+      ...publishInput("r1"),
+      price: 12_000,
+      categoryId: "plumbing",
+    });
+    expect(offJob.category?.paymentFeeRate).toEqual({ bps: 0, fixed: 0 });
+    expect(await repo.getJobPayment(offJob.id)).toMatchObject({
+      price: 12_000,
+      fee: 600,
+      paymentFee: 0,
+    });
+    expect(payments.paymentIntents.find((i) => i.jobId === offJob.id)).toMatchObject({
+      jobId: offJob.id,
+      amount: 12_600,
+    });
+    // 账本只有 Secured Amount 与 Service Fee 两笔，没有 PAYMENT_FEE。
+    expect((await marketplace.getLedger()).map((entry) => entry.to)).toEqual([
+      `SECURED:${offJob.id}`,
+      "FEE",
+    ]);
+
+    // 对照：跟随全局的 house-cleaning 同价单仍按 270/30 收 370、合计 12970。
+    const followJob = await marketplace.publishJob({
+      ...publishInput("r2"),
+      price: 12_000,
+      categoryId: "house-cleaning",
+    });
+    expect(followJob.category?.paymentFeeRate).toEqual({ bps: 270, fixed: 30 });
+    expect(await repo.getJobPayment(followJob.id)).toMatchObject({
+      price: 12_000,
+      fee: 600,
+      paymentFee: 370,
+    });
+    expect(payments.paymentIntents.find((i) => i.jobId === followJob.id)).toMatchObject({
+      jobId: followJob.id,
+      amount: 12_970,
+    });
+
+    // Price Change Top-up：12000 → 15000，价差 3000、Fee 差额 150，
+    // 支付手续费按快照 0/0 算出 0（对照跟随全局的 115，#2964）。
+    clock.advance(60_000);
+    const changed = await marketplace.changeJobPrice("r1", offJob.id, 15_000);
+    expect(changed.kind).toBe("changed");
+    const [topUp] = await topUpsOf(repo, offJob.id);
+    assert(topUp !== undefined);
+    expect(topUp).toMatchObject({ amount: 3_000, fee: 150, paymentFee: 0 });
+    expect(
+      payments.paymentIntents.find((i) => i.topUpId === topUp.id),
+    ).toMatchObject({ topUpId: topUp.id, amount: 3_150 });
+
+    // Variation 批准：追加 2_500、Variation Service Fee 只收比例 125，
+    // 支付手续费按快照 0/0 算出 0（对照跟随全局的 101，#2965）。
+    await grantPlumberCredential(repo);
+    const grabbed = await marketplace.grab("w1", offJob.id);
+    clock.set(checkInOpensAt(offJob.timeWindow));
+    const assignment = await marketplace.checkIn("w1", grabbed.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    await marketplace.proposeVariation("w1", grabbed.id, {
+      amount: 2_500,
+      note: { text: "Stairs involved, needs a second mover", lang: "en" },
+    });
+    const approved = await marketplace.approveVariation("r1", assignment.id);
+    expect(approved.kind).toBe("approved");
+    const [variationTopUp] = (await topUpsOf(repo, offJob.id)).filter(
+      (candidate) => candidate.kind === "variation",
+    );
+    assert(variationTopUp !== undefined);
+    expect(variationTopUp).toMatchObject({
+      amount: 2_500,
+      fee: 125,
+      paymentFee: 0,
+    });
+    expect(
+      payments.paymentIntents.find((i) => i.topUpId === variationTopUp.id),
+    ).toMatchObject({ topUpId: variationTopUp.id, amount: 2_625 });
+
+    // 全程只有跟随全局那笔首付款记了 PAYMENT_FEE 分录（370）。
+    const paymentFeeEntries = (await marketplace.getLedger()).filter(
+      (entry) => entry.to === "PAYMENT_FEE",
+    );
+    expect(paymentFeeEntries.map((entry) => [entry.jobId, entry.amount])).toEqual([
+      [followJob.id, 370],
+    ]);
+  });
+
+  // 验收复核（#3044，ADR 0033 §5）：补付只读发布快照——发单后全局排期
+  // 改成 0/0（即「关」）、Category 改成自定义费率，已发布 Job 的加价 Top-up
+  // 仍按快照的 270/30 收；之后新发的单按 Category 自定义费率快照（自定义
+  // 不受全局 0/0 影响）；快照没有 paymentFeeRate 键的旧 Job 补付手续费为 0。
+  it("发单后改全局排期与 Category 费率：已发布 Job 加价仍按快照 270/30，新单按自定义快照，旧快照补付手续费为 0（#3044）", async () => {
+    const { repo, marketplace, payments, clock } = await setup({
+      zeroPaymentFee: false,
+    });
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      price: 12_000,
+      categoryId: "plumbing",
+    });
+    expect(job.category?.paymentFeeRate).toEqual({ bps: 270, fixed: 30 });
+    const legacy = await marketplace.publishJob({
+      ...publishInput("r2"),
+      price: 12_000,
+      categoryId: "plumbing",
+    });
+    const { paymentFeeRate: _dropped, ...legacySnapshot } = legacy.category!;
+    await repo.updateJob({ ...legacy, category: legacySnapshot });
+
+    await repo.appendFeeRateSchedule({
+      effectiveFrom: clock.now(),
+      rates: {
+        serviceFee: { bps: 500, fixed: 0 },
+        paymentFee: { bps: 0, fixed: 0 },
+      },
+      createdAt: clock.now(),
+    });
+    const plumbing = await repo.getCategory("plumbing");
+    assert(plumbing !== undefined);
+    await repo.saveCategory({
+      ...plumbing,
+      paymentFeeMode: "custom",
+      paymentFeeRate: { bps: 900, fixed: 90 },
+    });
+    clock.advance(60_000);
+
+    // 12000 → 15000：基数 3000 + 150 = 3150，× 2.7% = 85.05 → 85，+ 30 = 115。
+    expect((await marketplace.changeJobPrice("r1", job.id, 15_000)).kind).toBe(
+      "changed",
+    );
+    const [topUp] = await topUpsOf(repo, job.id);
+    expect(topUp).toMatchObject({ amount: 3_000, fee: 150, paymentFee: 115 });
+    expect(
+      payments.paymentIntents.find((i) => i.topUpId === topUp!.id),
+    ).toMatchObject({ amount: 3_265 });
+
+    // 旧快照（无键）：同样加价，补付手续费为 0。
+    expect(
+      (await marketplace.changeJobPrice("r2", legacy.id, 15_000)).kind,
+    ).toBe("changed");
+    const [legacyTopUp] = await topUpsOf(repo, legacy.id);
+    expect(legacyTopUp).toMatchObject({ amount: 3_000, fee: 150, paymentFee: 0 });
+
+    // 改配置后新发的单：按 Category 自定义 900/90 快照，12600 × 9% = 1134 + 90。
+    const fresh = await marketplace.publishJob({
+      ...publishInput("r3"),
+      price: 12_000,
+      categoryId: "plumbing",
+    });
+    expect(fresh.category?.paymentFeeRate).toEqual({ bps: 900, fixed: 90 });
+    expect(await repo.getJobPayment(fresh.id)).toMatchObject({
+      paymentFee: 1_224,
+    });
   });
 
   it("未传 categoryId 被拒：抛 categoryRequired，不扣款、不写账本、不保存 Job", async () => {
@@ -5278,8 +5450,8 @@ describe("hideJob：Requester 隐藏支付失败的单（#1413，#695 决定 Q2=
 
 describe("cancelJob：Grab 后取消（#19）", () => {
   /** 发布（plumbing：生效费率 5% + $0、Call-out Fee 8_000）→ Grab。 */
-  async function grabbedPlumbingAssignment() {
-    const ctx = await setup();
+  async function grabbedPlumbingAssignment(options?: SetupOptions) {
+    const ctx = await setup(options);
     // plumbing 预置要求 plumber（#717）：给 w1 造一张有效的再 Grab。
     await grantPlumberCredential(ctx.repo);
     const job = await ctx.marketplace.publishJob({
@@ -5499,6 +5671,92 @@ describe("cancelJob：Grab 后取消（#19）", () => {
     expect(sumOfAll).toBe(0);
   });
 
+  // #3026（R5-05）：发单方取消已被抢的单时给本单 Worker 发
+  // jobCancelledByRequester 站内通知。金额不进事件（#27 红线），
+  // callOutPaid 只说有没有 Call-out Fee 入账。
+  it("Grab 后、Check-in 前取消：给本单 Worker 发 jobCancelledByRequester（callOutPaid=false）（#3026）", async () => {
+    const { marketplace, clock, notifier, job, assignment } =
+      await grabbedPlumbingAssignment();
+
+    clock.advance(60_000);
+    await marketplace.cancelJob("r1", job.id);
+
+    // 恰好一条、只发给本单 Worker，事件只带 jobId / assignmentId /
+    // callOutPaid（写入侧 pickNotificationEvent 白名单守住）。
+    expect(
+      notifier.items
+        .filter((n) => n.event.kind === "jobCancelledByRequester")
+        .map((n) => ({ userId: n.userId, event: n.event })),
+    ).toEqual([
+      {
+        userId: "w1",
+        event: {
+          kind: "jobCancelledByRequester",
+          jobId: job.id,
+          assignmentId: assignment.id,
+          callOutPaid: false,
+        },
+      },
+    ]);
+  });
+
+  it("Check-in 窗口内带定位后取消：通知 callOutPaid=true；只发给本单 Worker（#3026）", async () => {
+    const { marketplace, clock, notifier, job, assignment } =
+      await inWindowCheckedIn();
+
+    clock.advance(60 * 1000);
+    await marketplace.cancelJob("r1", job.id);
+
+    expect(
+      notifier.items
+        .filter((n) => n.event.kind === "jobCancelledByRequester")
+        .map((n) => ({ userId: n.userId, event: n.event })),
+    ).toEqual([
+      {
+        userId: "w1",
+        event: {
+          kind: "jobCancelledByRequester",
+          jobId: job.id,
+          assignmentId: assignment.id,
+          callOutPaid: true,
+        },
+      },
+    ]);
+  });
+
+  it("重复取消不重发；Grab 前取消（无 Worker）不发 jobCancelledByRequester（#3026）", async () => {
+    const { marketplace, notifier, job } = await grabbedPlumbingAssignment();
+    await marketplace.cancelJob("r1", job.id);
+    await expect(marketplace.cancelJob("r1", job.id)).rejects.toThrow();
+    const open = await marketplace.publishJob({ ...publishInput("r1"), categoryId: "plumbing" });
+    await marketplace.cancelJob("r1", open.id);
+    const sent = notifier.items.filter((n) => n.event.kind === "jobCancelledByRequester");
+    expect(sent.map((n) => n.userId)).toEqual(["w1"]);
+  });
+
+  it("通知写入失败不影响取消：Job 照常 cancelled，错误只记一条日志且不带错误文本（#3026）", async () => {
+    const ctx = await grabbedPlumbingAssignment({
+      notifier: new PublishFailsNotifier(),
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const cancelled = await ctx.marketplace.cancelJob("r1", ctx.job.id);
+
+    expect(cancelled.status).toBe("cancelled");
+    expect((await ctx.marketplace.getJob(ctx.job.id))?.status).toBe(
+      "cancelled",
+    );
+    expect(
+      (await ctx.marketplace.getAssignment(ctx.assignment.id))?.status,
+    ).toBe("withdrawn");
+    expect(error).toHaveBeenCalledTimes(1);
+    // 日志只有 kind 和 jobId，没有错误 message
+    expect(error.mock.calls.flat().map(String).join(" ")).not.toContain(
+      "notification channel down",
+    );
+    error.mockRestore();
+  });
+
   it("批准过 Variation 后取消：金额按托管净额算（10_000 + 2_500 → Call-out 8_000 + Refund 4_500），不按 job.price", async () => {
     const { marketplace, job, assignment } = await inWindowCheckedIn();
     await marketplace.proposeVariation("w1", assignment.id, {
@@ -5684,6 +5942,28 @@ describe("cancelJob：No-show 后取消并全额退款（#2602，ADR 0022）", (
       sumOfAll += balance;
     }
     expect(sumOfAll).toBe(0);
+  });
+
+  // #3026：No-show 后的取消走 cancelNoShowJob（全额退款给 Requester），
+  // 不给 Worker 发 jobCancelledByRequester——单没做成不是发单方撕毁。
+  it("取消已判 No-show 的单：不发 jobCancelledByRequester，Worker 一侧没有新通知（#3026）", async () => {
+    const { marketplace, clock, notifier, job } =
+      await noShowJudgedPlumbingAssignment();
+    // 判定用的通知走了规则里另建的 FakeNotifier，ctx 的收件箱里只有
+    // Grab 时发给 Requester 的那条；先钉住 Worker 一侧本来就没有。
+    expect(notifier.items.filter((n) => n.userId === "w1")).toEqual([]);
+
+    clock.advance(60_000);
+    await marketplace.cancelJob("r1", job.id);
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("cancelled");
+    expect(
+      notifier.items.filter(
+        (n) =>
+          n.userId === "w1" ||
+          n.event.kind === "jobCancelledByRequester",
+      ),
+    ).toEqual([]);
   });
 
   it("初始费率（270/30）的 Job：No-show 取消退 Service Fee 时一并退支付手续费，多一笔 Refund Payment Fee（#2967，ADR 0022 决定 3 沿用 refundEntriesForJob）", async () => {
@@ -8282,6 +8562,35 @@ describe("grabBlockersFor：事先评估不能 Grab 的原因（#746）", () => 
     );
   }
 
+  // #3062：造「判过 No-show 的 Job 重新放出」（造数照 #2659 describe 的
+  // 夹具）：发布 plumbing → Grab → 拨到 No-show 截止后跑 noShowRule
+  // 判定 → 条件更新把 Job 拨回 open；No-show 行原样保留（withdrawn +
+  // noShowAt）。
+  async function noShowJudgedReopenedJob() {
+    const { marketplace, repo, clock } = await setup();
+    await grantPlumberCredential(repo);
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+    const assignment = await marketplace.grab("w1", job.id);
+    clock.set(new Date("2026-12-09T09:00:00.000Z"));
+    await noShowRule({ repo, notifier: new FakeNotifier() })(clock.now());
+    const judged = await marketplace.getAssignment(assignment.id);
+    expect(judged?.status).toBe("withdrawn");
+    expect(judged?.noShowAt).toBeDefined();
+    const moved = await repo.transitionAssignmentAndJobWithEntries(
+      judged!,
+      preconditionOf("withdrawn", judged!),
+      "open",
+      [],
+    );
+    if (moved === undefined) {
+      throw new Error("把 Job 拨回 open 的条件更新意外失败");
+    }
+    return { marketplace, repo, job, assignment };
+  }
+
   it("缺 Credential：codes 含 credentialMissing，missing 带缺的类型 id（顺序与 Job 一致）", async () => {
     const { marketplace, repo } = await setup();
     const job = await marketplace.publishJob({
@@ -8374,6 +8683,35 @@ describe("grabBlockersFor：事先评估不能 Grab 的原因（#746）", () => 
     await expect(marketplace.grabBlockersFor("w2", second.id)).resolves.toEqual(
       { codes: [] },
     );
+  });
+
+  it("本 Job 判过 No-show 的原 Worker 打开重新放出的单（#3062）：codes 是 [noShowOnThisJob]", async () => {
+    const { marketplace, repo, job, assignment } =
+      await noShowJudgedReopenedJob();
+
+    const blockers = await marketplace.grabBlockersFor("w1", job.id);
+
+    expect(blockers.codes).toEqual(["noShowOnThisJob"]);
+    expect(blockers.missing).toBeUndefined();
+    // 只读评估：Job 仍 open，只有原来的 No-show 行、一字不改（没有新
+    // 写入）。
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    expect(
+      (await repo.listAssignments()).filter((a) => a.jobId === job.id),
+    ).toHaveLength(1);
+    expect(await marketplace.getAssignment(assignment.id)).toMatchObject({
+      status: "withdrawn",
+    });
+  });
+
+  it("别的 Worker 打开同一张重新放出的单：不命中 noShowOnThisJob，codes 是空数组（#3062）", async () => {
+    const { marketplace, repo, job } = await noShowJudgedReopenedJob();
+    // plumbing 要求 plumber：给 w2 造一张有效的，排除 credentialMissing。
+    await grantPlumberCredential(repo, "w2");
+
+    await expect(marketplace.grabBlockersFor("w2", job.id)).resolves.toEqual({
+      codes: [],
+    });
   });
 
   it("多个原因同时成立：codes 全部列出（先后顺序即优先级表），missing 只跟 credentialMissing", async () => {
@@ -16042,6 +16380,31 @@ describe("72 小时自动 Acceptance（advanceToNow）", () => {
         readAt: null,
       },
     ]);
+
+    // 自动验收还给发单方一侧（recipientsFor：个人 Requester 就是本人，
+    // R5-02）发一条 jobAutoAcceptedRequester，带质保截止日——默认类目
+    // general-repair 质保 30 天，从验收当天（NZ 本地日）起算，与发单方
+    // Job 详情页同口径。
+    expect(
+      notifier.items.filter(
+        (n) =>
+          n.userId === "r1" &&
+          n.event.kind === "jobAutoAcceptedRequester",
+      ),
+    ).toEqual([
+      {
+        id: expect.any(String),
+        userId: "r1",
+        event: {
+          kind: "jobAutoAcceptedRequester",
+          jobId: job.id,
+          assignmentId: assignment.id,
+          warrantyEndsOn: addDays(localDayKey(clock.now()), 30),
+        },
+        createdAt: expect.any(Date),
+        readAt: null,
+      },
+    ]);
   });
 
   it("时钟再前进后重复 advanceToNow：不重复记账、不重复通知", async () => {
@@ -16063,13 +16426,21 @@ describe("72 小时自动 Acceptance（advanceToNow）", () => {
           n.event.assignmentId === assignment.id,
       ),
     ).toHaveLength(1);
+    // 发单方一侧的自动验收通知（R5-02）重跑也只有一条
+    expect(
+      notifier.items.filter(
+        (n) =>
+          n.userId === "r1" && n.event.kind === "jobAutoAcceptedRequester",
+      ),
+    ).toHaveLength(1);
     expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
       "accepted",
     );
   });
 
-  it("手动验收后超过 72 小时再 advanceToNow：不重复记账、不抛错", async () => {
-    const { marketplace, clock, assignment } = await submittedAssignment();
+  it("手动验收后超过 72 小时再 advanceToNow：不重复记账、不抛错，也不发自动验收通知", async () => {
+    const { marketplace, clock, notifier, job, assignment } =
+      await submittedAssignment();
 
     await marketplace.accept("r1", assignment.id);
     clock.advance(ACCEPTANCE_WINDOW_MS + 24 * 3600_000);
@@ -16080,6 +16451,69 @@ describe("72 小时自动 Acceptance（advanceToNow）", () => {
     expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
       "accepted",
     );
+    // 手动验收不发 jobAutoAcceptedRequester（R5-02）：发单方自己刚验收，
+    // 再收一条「已自动验收」是误导；推进也不补发（r1 的收件箱没有这一
+    // kind 的任何条目）。
+    expect(
+      notifier.items.filter(
+        (n) => n.userId === "r1" && n.event.kind === "jobAutoAcceptedRequester",
+      ),
+    ).toEqual([]);
+  });
+
+  it("Category 没有质保期（warrantyDays = 0）：自动验收通知的 warrantyEndsOn 为 null（R5-02）", async () => {
+    const ctx = await setup();
+    // rubbish-removal 预置 warrantyDays = 0（warrantyEndsAt 按无质保
+    // 处理，同发单方 Job 详情页口径）：通知不带质保截止日，展示层换
+    // 不带日期的文案键。
+    const job = await ctx.marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "rubbish-removal",
+    });
+    await ctx.repo.createUser({
+      id: "r1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const assignment = await ctx.marketplace.grab("w1", job.id);
+    ctx.clock.set(checkInOpensAt(job.timeWindow));
+    await ctx.marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    await ctx.marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: [
+        withCapture("after-photo-bytes-1"),
+        withCapture("after-photo-bytes-2"),
+      ],
+      note: { text: "Rubbish gone.", lang: "en" },
+    });
+    ctx.clock.advance(ACCEPTANCE_WINDOW_MS);
+    await ctx.marketplace.advanceToNow();
+
+    expect((await ctx.marketplace.getAssignment(assignment.id))?.status).toBe(
+      "accepted",
+    );
+    const toRequester = ctx.notifier.items.filter(
+      (n) =>
+        n.userId === "r1" && n.event.kind === "jobAutoAcceptedRequester",
+    );
+    expect(toRequester).toHaveLength(1);
+    expect(toRequester[0]).toMatchObject({
+      userId: "r1",
+      event: {
+        kind: "jobAutoAcceptedRequester",
+        jobId: job.id,
+        assignmentId: assignment.id,
+        warrantyEndsOn: null,
+      },
+    });
+    // Worker 的 jobAccepted 照旧（本票不改它）。
+    expect(
+      ctx.notifier.items.filter(
+        (n) =>
+          n.userId === "w1" && n.event.kind === "jobAccepted",
+      ),
+    ).toHaveLength(1);
   });
 
   it("多个 Assignment 同时到期：逐个自动 Acceptance，未到期的保持原状", async () => {
@@ -16111,9 +16545,9 @@ describe("72 小时自动 Acceptance（advanceToNow）", () => {
     expect(entries.filter((e) => e.memo === "Acceptance")).toHaveLength(1);
   });
 
-  it("通知写入失败不影响自动 Acceptance：Assignment 照常验收、账照记、推进时间已保存，错误只记一条日志且不带错误文本", async () => {
+  it("通知写入失败不影响自动 Acceptance：Assignment 照常验收、账照记、推进时间已保存，两侧通知各记一条日志且不带错误文本", async () => {
     // 从 Grab 起就用会失败的 Notifier：前面几步的通知也失败，所以
-    // spy 装在提交凭证之后，只数自动 Acceptance 这一条日志
+    // spy 装在提交凭证之后，只数自动 Acceptance 这一轮的日志
     const { marketplace, clock, repo, assignment } = await submittedAssignment({
       notifier: new PublishFailsNotifier(),
     });
@@ -16131,11 +16565,15 @@ describe("72 小时自动 Acceptance（advanceToNow）", () => {
     // 通知失败不能拖垮收尾：同一轮推进的 saveSystemState 也执行了，
     // 推进时间保存为本轮的 now（下次不再重复执行规则）
     expect((await repo.getSystemState())?.lastAdvancedAt).toEqual(clock.now());
-    expect(error).toHaveBeenCalledTimes(1);
+    // 自动验收发两条（Worker 的 jobAccepted + 发单方一侧的
+    // jobAutoAcceptedRequester，R5-02）：一个收件人失败不挡另一个，
+    // 各自只记一条日志。
+    expect(error).toHaveBeenCalledTimes(2);
     // 日志只有 kind 和 id，没有错误 message
-    expect(error.mock.calls.flat().map(String).join(" ")).not.toContain(
-      "notification channel down",
-    );
+    const logged = error.mock.calls.flat().map(String).join(" ");
+    expect(logged).not.toContain("notification channel down");
+    expect(logged).toContain("notification jobAccepted");
+    expect(logged).toContain("notification jobAutoAcceptedRequester");
     error.mockRestore();
   });
 });

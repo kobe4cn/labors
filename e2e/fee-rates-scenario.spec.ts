@@ -1,5 +1,6 @@
 // 场景验收（#2938，#2877 拆 2e/6）：财务排期全局费率与 Category 费率
-// 「跟随全局 / 单独设置」的走通检查，外加两机型截图。财务从侧栏进
+// 「跟随全局 / 单独设置」的走通检查，外加两机型截图与「当前不收」的
+// 桌面截图（#3079，中英各一张）。财务从侧栏进
 // 「Fee rates」：当前生效是迁移写入的初始费率（Service Fee 5% + NZ$0.00、
 // 支付手续费 2.7% + NZ$0.30）；排一条 1 分钟后生效的排期出现在「待生效」，
 // 撤销后原条标「已被替代」、同刻追加一条撤销前的值；勾「立即生效」改
@@ -24,6 +25,7 @@ import { formatDateTime, TIME_ZONE } from "../app/i18n/datetime";
 import { nzLocalToUtc } from "../app/i18n/nz-time";
 import { pool, repo } from "./support/db";
 import { pngSize } from "./support/job-map";
+import { switchLang } from "./support/lang";
 import { login } from "./support/login";
 import { clickNav, forbidDirectNavigation } from "./support/navigation";
 import { fullPageScreenshot } from "./support/screenshot";
@@ -41,6 +43,8 @@ const CATEGORIES = "/operator/categories";
 /** 种子 Category（PRESET_CATEGORIES，en 名见 app/i18n/en/category.ts）。 */
 const CATEGORY_ID = "exterior-washing";
 const CATEGORY_NAME_EN = "Exterior / water-blast / window washing";
+/** 全程不动、一直跟随全局的种子 Category（#3028 按行对照用）。 */
+const UNTOUCHED_NAME_EN = "Plumbing";
 
 /** 迁移 drizzle/0101 的 initial 行（= DEFAULT_FEE_RATES）在页面上的展示。 */
 const INITIAL_SERVICE_FEE = "5% + NZ$0.00";
@@ -109,13 +113,18 @@ async function openCategories(page: Page): Promise<void> {
   await expect(page).toHaveURL(new RegExp(`${CATEGORIES}$`));
 }
 
+/** Category 列表页按 en 名称定位行。 */
+function categoryRow(page: Page, name: string) {
+  return page
+    .getByRole("table")
+    .locator("tbody tr")
+    .filter({ hasText: name });
+}
+
 /** Category 列表页按 en 名称找到行，点行内「Edit」进编辑页。 */
 async function openCategoryEdit(page: Page): Promise<void> {
   await openCategories(page);
-  const row = page
-    .getByRole("table")
-    .locator("tbody tr")
-    .filter({ hasText: CATEGORY_NAME_EN });
+  const row = categoryRow(page, CATEGORY_NAME_EN);
   await expect(row).toHaveCount(1);
   await row.getByRole("link", { name: "Edit", exact: true }).click();
   await expect(page).toHaveURL(
@@ -448,6 +457,11 @@ test.describe.serial("全局费率排期与 Category 跟随全局（#2938）", (
     await finance.getByLabel("Service Fee (fixed)").fill("0");
     await finance.getByRole("button", { name: "Save changes" }).click();
     await expect(finance).toHaveURL(new RegExp(`${CATEGORIES}$`));
+    // 列表页按行断言（#3028）：单独设置的行显示自己的费率，不带跟随标签。
+    const exteriorRow = categoryRow(finance, CATEGORY_NAME_EN);
+    await expect(exteriorRow).toHaveCount(1);
+    await expect(exteriorRow).toContainText("6% + NZ$0.00");
+    await expect(exteriorRow).not.toContainText("Follows global");
     await openCategoryEdit(finance);
     await expect(
       finance.getByRole("radio", { name: "Set separately" }),
@@ -455,13 +469,24 @@ test.describe.serial("全局费率排期与 Category 跟随全局（#2938）", (
     await expect(finance.getByLabel("Service Fee (%)")).toHaveValue("6");
     await expect(finance.getByLabel("Service Fee (fixed)")).toHaveValue("0.00");
 
-    // 改回「Follow global rate」保存 → 重开，模式回跟随全局、输入框消失
-    //（库里仍存 6% / 0，列表页显示存库值，这里不断言列表费率）。
+    // 改回「Follow global rate」保存 → 从侧栏导航重新进列表（#3028 验收
+    // 标准），按行断言：跟随全局的行显示全局当前生效费率，库里残留的
+    // 6% / 0 不透出；全程未动过的 plumbing 同样按行对照。
     await finance
       .getByRole("radio", { name: "Follow global rate" })
       .check();
     await finance.getByRole("button", { name: "Save changes" }).click();
     await expect(finance).toHaveURL(new RegExp(`${CATEGORIES}$`));
+    await openCategories(finance);
+    await expect(exteriorRow).toHaveCount(1);
+    await expect(exteriorRow).toContainText(
+      `Follows global (currently ${INITIAL_SERVICE_FEE})`,
+    );
+    const untouchedRow = categoryRow(finance, UNTOUCHED_NAME_EN);
+    await expect(untouchedRow).toHaveCount(1);
+    await expect(untouchedRow).toContainText(
+      `Follows global (currently ${INITIAL_SERVICE_FEE})`,
+    );
     await openCategoryEdit(finance);
     await expect(
       finance.getByRole("radio", { name: "Follow global rate" }),
@@ -484,7 +509,7 @@ test.describe.serial("全局费率排期与 Category 跟随全局（#2938）", (
     await expect(general.getByLabel("Service Fee (fixed)")).toHaveCount(0);
   });
 
-  test("两机型截图：费率页与 Category 编辑页（4 张）", async ({ browser }) => {
+  test("两机型截图：费率页、Category 编辑页与列表页（6 张）", async ({ browser }) => {
     // DPR 只能在建 context 时设：沿用财务已登录的 storageState，每台机型
     // 新开一个带 deviceScaleFactor 的 context（不重新登录，避开限频）。
     const storageState = await finance.context().storageState();
@@ -527,9 +552,132 @@ test.describe.serial("全局费率排期与 Category 跟随全局（#2938）", (
         const categoryFile = `test-results/category-fee-2938-${device.key}.png`;
         await fullPageScreenshot(page, categoryFile);
         await expectPngSize(categoryFile, device);
+
+        // Category 列表页（#3028）：跟随全局的行显示「Follows global
+        // (currently …)」，表格只在 DataTable 容器内横滚，页面不溢出。
+        await page.goto(CATEGORIES);
+        await expect(categoryRow(page, UNTOUCHED_NAME_EN)).toContainText(
+          `Follows global (currently ${INITIAL_SERVICE_FEE})`,
+        );
+        await expectNoHorizontalOverflow(page, device);
+        const listFile = `test-results/category-list-3028-${device.key}.png`;
+        await fullPageScreenshot(page, listFile);
+        await expectPngSize(listFile, device);
       } finally {
         await context.close();
       }
+    }
+  });
+
+  test("桌面截图：当前支付手续费「不收」（0/0）打开费率页，「不收」勾选框默认勾上（#3079，中英各一张）", async ({ browser }) => {
+    // 干净基线（前面用例留下的排期此刻都已生效，全部清掉只留 initial），
+    // 再直接写库追加一条 1 分钟前生效的排期：Service Fee 6% + NZ$0.00、
+    // 支付手续费 0/0（ADR 0033 §1 的「关」）。绕过 action 是刻意的：
+    // in-the-past 校验只挡表单路径，造「当前不收」必须用过去的生效时刻。
+    await resetFeeRateState();
+    const now = Date.now();
+    await repo.appendFeeRateSchedule({
+      effectiveFrom: new Date(now - 60_000),
+      rates: {
+        serviceFee: { bps: 600, fixed: 0 },
+        paymentFee: { bps: 0, fixed: 0 },
+      },
+      createdBy: ACCOUNTS.finance.id,
+      createdAt: new Date(now - 30_000),
+    });
+    // 沿用财务已登录的 storageState 新开桌面 context（不重新登录，避开
+    // 限频）；截图按 dpr 1 断尺寸（宽 = 视口宽 1280，高 ≥ 720）。
+    const storageState = await finance.context().storageState();
+    const context = await browser.newContext({
+      viewport: DESKTOP,
+      storageState,
+    });
+    try {
+      const page = await context.newPage();
+      await page.goto(FEE_RATES);
+      // 等水合结束再动表单：勾选框初值虽是 SSR 直出的，截图也要等
+      // React 接管完，避免把水合中间态截进图里。
+      await page.waitForLoadState("networkidle");
+      const card = cardOf(page, "Schedule a change");
+      // 前提：当前生效是「服务费 6%、支付手续费不收」。
+      await expectCurrentRates(page, "6% + NZ$0.00", NOT_CHARGED);
+      // 表单初始状态（#3079）：当前 0/0 的支付手续费「不收」默认勾上、
+      // 两个数字框禁用但仍预填默认费率（取消勾选即得默认值）；非 0/0 的
+      // 服务费不勾、预填当前生效值 6/0.00。
+      await expect(
+        card.getByRole("checkbox", {
+          name: "Don't charge payment fee (covered by the platform)",
+          exact: true,
+        }),
+      ).toBeChecked();
+      await expect(
+        card.getByRole("checkbox", {
+          name: "Don't charge Service Fee (covered by the platform)",
+          exact: true,
+        }),
+      ).not.toBeChecked();
+      await expect(
+        card.getByLabel("Payment fee percent (%)", { exact: true }),
+      ).toBeDisabled();
+      await expect(
+        card.getByLabel("Payment fee fixed amount (NZ$)", { exact: true }),
+      ).toBeDisabled();
+      await expect(
+        card.getByLabel("Payment fee percent (%)", { exact: true }),
+      ).toHaveValue("2.7");
+      await expect(
+        card.getByLabel("Payment fee fixed amount (NZ$)", { exact: true }),
+      ).toHaveValue("0.30");
+      await expect(
+        card.getByLabel("Service Fee percent (%)", { exact: true }),
+      ).not.toBeDisabled();
+      await expect(
+        card.getByLabel("Service Fee percent (%)", { exact: true }),
+      ).toHaveValue("6");
+      const enFile = "test-results/fee-rates-3079-en-desktop.png";
+      await fullPageScreenshot(page, enFile);
+      const enSize = await pngSize(enFile);
+      expect(enSize.width).toBe(DESKTOP.width);
+      expect(enSize.height).toBeGreaterThanOrEqual(DESKTOP.height);
+
+      // 中文各一张：走真实 POST /lang 切语言（同一页面重开到 zh-CN），
+      // 断言同样的初始状态（勾选框中文名称各带费用名）。
+      await switchLang(page, "zh-CN", FEE_RATES);
+      await page.waitForLoadState("networkidle");
+      const zhCard = cardOf(page, "排期新费率");
+      await expect(
+        zhCard.getByRole("checkbox", {
+          name: "支付手续费不收（平台承担）",
+          exact: true,
+        }),
+      ).toBeChecked();
+      await expect(
+        zhCard.getByRole("checkbox", {
+          name: "平台服务费不收（平台承担）",
+          exact: true,
+        }),
+      ).not.toBeChecked();
+      await expect(
+        zhCard.getByLabel("支付手续费比例（%）", { exact: true }),
+      ).toBeDisabled();
+      await expect(
+        zhCard.getByLabel("支付手续费比例（%）", { exact: true }),
+      ).toHaveValue("2.7");
+      await expect(
+        zhCard.getByLabel("平台服务费比例（%）", { exact: true }),
+      ).not.toBeDisabled();
+      const zhFile = "test-results/fee-rates-3079-zh-CN-desktop.png";
+      await fullPageScreenshot(page, zhFile);
+      const zhSize = await pngSize(zhFile);
+      expect(zhSize.width).toBe(DESKTOP.width);
+      expect(zhSize.height).toBeGreaterThanOrEqual(DESKTOP.height);
+
+      // 本文件专用账号只在这里用：切回 en，不留持久化的 zh-CN。
+      await switchLang(page, "en", FEE_RATES);
+    } finally {
+      await context.close();
+      // 新追加的排期行清掉，只留 initial（afterAll 会再兜一遍）。
+      await resetFeeRateState();
     }
   });
 });

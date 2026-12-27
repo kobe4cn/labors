@@ -109,6 +109,22 @@ function eventFromRow(row: NotificationRow): RowParse {
         ? { ok: true, event: { kind: row.kind, jobId } }
         : { ok: false, reason: "badParams" };
     }
+    case "jobCancelledByRequester": {
+      // 发单方取消（#3026）：读回校验与写入侧（pickNotificationEvent 的
+      // requireString / requireBoolean）对称，params 缺字段或类型不对
+      // 按坏行跳过，不编造半截事件。
+      const { jobId, assignmentId, callOutPaid } = row.params;
+      const valid =
+        typeof jobId === "string" &&
+        typeof assignmentId === "string" &&
+        typeof callOutPaid === "boolean";
+      return valid
+        ? {
+            ok: true,
+            event: { kind: row.kind, jobId, assignmentId, callOutPaid },
+          }
+        : { ok: false, reason: "badParams" };
+    }
     case "evidenceRejected": {
       const { jobId, assignmentId, disputed } = row.params;
       const valid =
@@ -342,6 +358,23 @@ function eventFromRow(row: NotificationRow): RowParse {
         ? {
             ok: true,
             event: { kind: row.kind, jobId, assignmentId, claimId, assignedRepair },
+          }
+        : { ok: false, reason: "badParams" };
+    }
+    // 72 小时自动验收（R5-02）：读回校验与写入侧（pickNotificationEvent）
+    // 对称——warrantyEndsOn 是合法 dayKey 或 null（无质保期），jobId /
+    // assignmentId 不是字符串、日期不合法的行按坏行跳过，不编造半截
+    // 事件（formatDayKey 拿到非法日期会抛 RangeError）。
+    case "jobAutoAcceptedRequester": {
+      const { jobId, assignmentId, warrantyEndsOn } = row.params;
+      const valid =
+        typeof jobId === "string" &&
+        typeof assignmentId === "string" &&
+        (warrantyEndsOn === null || isValidDayKey(warrantyEndsOn));
+      return valid
+        ? {
+            ok: true,
+            event: { kind: row.kind, jobId, assignmentId, warrantyEndsOn },
           }
         : { ok: false, reason: "badParams" };
     }

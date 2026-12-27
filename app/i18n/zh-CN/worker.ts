@@ -21,9 +21,13 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.ban.reason": "理由：{reason}",
   // 「Assignment」按译名表写中文（terms.test.ts 会拦英文术语写回）。
   "worker.ban.body": "你仍可以登录、做完手上的工单、查看收入。",
-  // Reliability 暂停的受限横幅（#2815 X9），键与 en/worker.ts 一一
-  // 对应；正文与 Job 详情共用，标题避开 Ban 横幅的「暂停接单」说法。
+  // 受限横幅的共用标题（#2815 X9；#3030 起工作权利过期、Reliability
+  // 过低两种受限也用它），键与 en/worker.ts 一一对应；正文与 Job 详情
+  // 共用，标题避开 Ban 横幅的「暂停接单」说法。
   "worker.jobs.suspension.title": "接单受限",
+  // 工作权利过期的受限横幅（#3030），键与 en/worker.ts 一一对应。
+  "worker.jobs.notice.workRightsExpired": "你的工作权利已过期，暂时不能抢单。",
+  "worker.jobs.notice.workRightsExpiredLink": "去更新工作权利",
   "worker.jobs.empty.incompleteTitle": "先完成资料才能看到匹配的工单",
   "worker.jobs.empty.incompleteDescription":
     "去「我的」填写常驻区并至少勾选一个 Category，匹配的工单就会出现在这里。",
@@ -170,6 +174,12 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // Assignment 详情（#235 最小版：标题 + 状态 + 时间窗口）
   "worker.assignment.metaTitle": "我的工单 · Worko",
   "worker.assignment.backToAssignments": "返回我的工单",
+  // 被发单方取消（#3027）：徽章文案（withdrawn 且 Job 已 cancelled、不是
+  // 工人自己的退出路径）；Call-out 行的 {amount} 由调用方替换（t 不支持
+  // 插值，写法同 checkIn.opensAt 的 {time}），金额是账本实付、与收入页
+  // 同源，只 Grab 未签到被取消时不显示这一行。
+  "worker.assignment.status.cancelledByRequester": "发单方已取消",
+  "worker.assignment.cancelled.callOut": "Call-out Fee：{amount} 已计入收入",
   // 到场签到 / 完工凭证（#320）
   "worker.assignment.checkIn.title": "到场签到",
   "worker.assignment.checkIn.photoLabel": "开工前照片",

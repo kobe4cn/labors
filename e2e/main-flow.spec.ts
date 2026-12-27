@@ -3879,9 +3879,12 @@ test.describe.serial("主链路", () => {
     // 支付手续费（#2994）：夹具发布即扣款（withInstantPayment），已入账
     // 的取账本首条 Payment Fee——120+6 的 2.7% 取 3.40 加固定 0.30 得
     // 3.70；价格明细行没有 role：从行文案向上找一行，断言同行金额。
-    await expect(page.getByText("Payment Fee").locator("..")).toContainText(
-      "NZ$3.70",
-    );
+    // #3020 起取消确认框（关闭的原生 <dialog> 一直在 DOM 里）也有
+    // Payment Fee 行：同上面 Job price / Service Fee 用 .first() 取明细
+    // 那行（价格区在改价/取消卡之前）。
+    await expect(
+      page.getByText("Payment Fee").first().locator(".."),
+    ).toContainText("NZ$3.70");
     // 价格明细行没有 role：从「Total due」文案向上找一行，断言同行金额
     // （#2994 起合计按三项算：120 + 6 + 3.70 = 129.70）。
     await expect(page.getByText("Total due").locator("..")).toContainText(
@@ -5361,7 +5364,7 @@ test.describe.serial("主链路", () => {
     await expect(dialog).toBeVisible();
     await expect(
       dialog.getByText(
-        "The worker hasn't checked in yet. Cancelling will refund the job price held for this job; the Service Fee is not refunded:",
+        "The worker hasn't checked in yet. Cancelling will refund the job price held for this job; the Service Fee and Payment Fee are not refunded:",
       ),
     ).toBeVisible();
     await expect(dialog).toContainText("NZ$120.00");
@@ -5444,7 +5447,7 @@ test.describe.serial("主链路", () => {
     await expect(locatedDialog).toBeVisible();
     await expect(
       locatedDialog.getByText(
-        "The worker has checked in within the Time Window with location. Cancelling will pay the Call-out Fee for the visit to the worker and refund the rest; the Service Fee is not refunded:",
+        "The worker has checked in within the Time Window with location. Cancelling will pay the Call-out Fee for the visit to the worker and refund the rest; the Service Fee and Payment Fee are not refunded:",
       ),
     ).toBeVisible();
     await expect(
@@ -5484,7 +5487,7 @@ test.describe.serial("主链路", () => {
     await expect(unlocatedDialog).toBeVisible();
     await expect(
       unlocatedDialog.getByText(
-        "The worker has checked in, but not within the Time Window with location, so no Call-out Fee applies. Cancelling will refund the job price held for this job; the Service Fee is not refunded:",
+        "The worker has checked in, but not within the Time Window with location, so no Call-out Fee applies. Cancelling will refund the job price held for this job; the Service Fee and Payment Fee are not refunded:",
       ),
     ).toBeVisible();
     await expect(unlocatedDialog).not.toContainText("Call-out Fee (paid to worker)");
@@ -5512,8 +5515,9 @@ test.describe.serial("主链路", () => {
     await expect(cancelAmountsCard).not.toContainText("Call-out Fee");
 
     // 收尾：带定位那单也取消掉，不把在岗单留给后面的用例。先抹掉签到定位
-    // 再取消：真付 Call-out Fee 会给现建 Worker 留一笔应付，后面 Payout
-    // 页的「缺银行账户」名单按行数断言（#374）。三行金额上面已经核对过。
+    // 再取消：真付 Call-out Fee 会给现建 Worker 留一笔应付——Payout 页的
+    // 「缺银行账户」名单按 worker-1 过滤断言（#3071），多一行不影响，
+    // 这里只是少留杂数据。三行金额上面已经核对过。
     const stripped = await pool.query(
       "update assignments set check_in_lat = null, check_in_lng = null, check_in_accuracy_m = null, check_in_located_at = null where id = $1",
       [locatedAssignment.id],
@@ -5629,14 +5633,18 @@ test.describe.serial("主链路", () => {
     });
     // 下一个 Worker 的资料：常驻 Ōtāhuhu（离夹具的 Mount Wellington 约
     // 3.5 km），Category / Equipment 全选，可抢列表里才看得到这张单。
-    await repo.saveWorkerProfile({
-      userId: nextWorker.id,
-      homeSuburb: "Ōtāhuhu",
-      homeCity: "Auckland",
-      radiusKm: 50,
-      categoryIds: PRESET_CATEGORIES.map((category) => category.id),
-      equipment: [...EQUIPMENT_IDS],
-    });
+    // 被判 No-show 的 Worker 同样存一份（#3062：要打开 Job 详情看禁用的
+    // Grab，没有资料详情页会 404）。
+    for (const worker of [nextWorker, noShowWorker]) {
+      await repo.saveWorkerProfile({
+        userId: worker.id,
+        homeSuburb: "Ōtāhuhu",
+        homeCity: "Auckland",
+        radiusKm: 50,
+        categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+        equipment: [...EQUIPMENT_IDS],
+      });
+    }
 
     /** 发一张单让 noShowWorker 抢，窗口挪到 2 小时前开始、endMinutes 分钟后结束，再判 No-show。 */
     const judgedNoShowJob = async (title: string, endMinutes: number) => {
@@ -5801,6 +5809,53 @@ test.describe.serial("主链路", () => {
       const reopened = await repo.getJob(job.id);
       expect(reopened?.status).toBe("open");
       expect(reopened?.reopenedAt).toBeInstanceOf(Date);
+
+      // 4b. 原 No-show 的 Worker 打开重新放出的单（#3062）：loader 事先
+      //     评估下发 noShowOnThisJob，Grab 按钮直接禁用、原因提示恰好一条，
+      //     不渲染可提交的抢单表单；绕过禁用按钮直接 POST 仍是 409，没有
+      //     新 Assignment。
+      const noShowContext = await browser.newContext({
+        baseURL: process.env.E2E_BASE_URL,
+      });
+      try {
+        const noShowPage = await noShowContext.newPage();
+        await login(noShowPage, "+642100026601", `/worker/jobs/${job.id}`);
+        await expect(noShowPage).toHaveURL(
+          new RegExp(`/worker/jobs/${job.id}$`),
+        );
+        const noShowReason = noShowPage.getByRole("alert").filter({
+          hasText:
+            "You were marked a No-show on this job and can't grab it again.",
+        });
+        await expect(noShowReason).toHaveCount(1);
+        await expect(noShowReason).toBeVisible();
+        const disabledGrab = noShowPage.getByRole("button", {
+          name: "Grab this job",
+        });
+        await expect(disabledGrab).toHaveCount(1);
+        await expect(disabledGrab).toBeDisabled();
+        await expect(
+          noShowPage.locator('form input[name="expectedPrice"]'),
+        ).toHaveCount(0);
+        const forcedGrab = await noShowPage.evaluate(async (path) => {
+          const response = await fetch(path, {
+            method: "POST",
+            body: new URLSearchParams({ expectedPrice: "1" }),
+          });
+          return response.status;
+        }, `/worker/jobs/${job.id}`);
+        expect(forcedGrab).toBe(409);
+        await expect
+          .poll(
+            async () =>
+              (await repo.listAssignments()).filter((a) => a.jobId === job.id)
+                .length,
+          )
+          .toBe(1);
+        expect((await repo.getJob(job.id))?.status).toBe("open");
+      } finally {
+        await noShowContext.close();
+      }
 
       // 5. 另一个 Worker 在可抢列表里看到这张单，点进去 Grab 成功。
       await workerPage.goto("/worker/jobs");
@@ -6224,40 +6279,40 @@ test.describe.serial("主链路", () => {
       const page = await noShowContext.newPage();
       const detailPath = `/worker/jobs/${job.id}`;
 
-      // 1. 原 Worker 打开重新放出的单：有 Grab 按钮，没有本单入口。
+      // 1. 原 Worker 打开重新放出的单（#3062）：loader 事先评估出
+      //    noShowOnThisJob，Grab 按钮直接禁用，提示框出英文文案。
       await login(page, "+642100026591", detailPath);
       const grabButton = page.getByRole("button", { name: "Grab this job" });
-      await expect(grabButton).toBeEnabled();
-
-      // 2. 点 Grab：留在详情页，提示框出 noShowOnThisJob 英文文案，按钮
-      //    仍可用；不生成 Assignment，Job 仍 open。
-      await grabButton.click();
+      await expect(grabButton).toBeDisabled();
       const enAlert = page.getByRole("alert").filter({
         hasText:
           "You were marked a No-show on this job and can't grab it again.",
       });
       await expect(enAlert).toBeVisible();
-      await expect(page).toHaveURL(new RegExp(`${detailPath}$`));
-      await expect(grabButton).toBeEnabled();
+
+      // 2. 绕过禁用按钮直接 POST：仍是 409，不生成 Assignment，Job 仍 open。
+      const forced = await page.evaluate(async (path) => {
+        const response = await fetch(path, {
+          method: "POST",
+          body: new URLSearchParams({ expectedPrice: "1" }),
+        });
+        return response.status;
+      }, detailPath);
+      expect(forced).toBe(409);
       await expect
         .poll(async () => (await assignmentsOnJob()).length)
         .toBe(1);
       expect((await repo.getJob(job.id))?.status).toBe("open");
 
-      // 3. 中文界面再点一次：提示框是中文文案。
+      // 3. 中文界面：按钮同样禁用，提示框是中文文案。
       await switchLang(page, "zh-CN", detailPath);
       const zhGrab = page.getByRole("button", { name: "抢单", exact: true });
-      await expect(zhGrab).toBeEnabled();
-      await zhGrab.click();
+      await expect(zhGrab).toBeDisabled();
       await expect(
         page.getByRole("alert").filter({
           hasText: "你在这张工单上已被判定 No-show（未到场），不能再抢这单。",
         }),
       ).toBeVisible();
-      await expect
-        .poll(async () => (await assignmentsOnJob()).length)
-        .toBe(1);
-      expect((await repo.getJob(job.id))?.status).toBe("open");
 
       // 4. 「我的工单」进行中为空：这张单没有变成他的进行中工单。
       await page.goto("/worker/assignments");
@@ -6917,10 +6972,15 @@ test.describe.serial("主链路", () => {
         page.getByRole("heading", { level: 1, name: "Organization jobs" }),
       ).toBeVisible();
 
-      const orgLink = page.locator(`a[href="/requester/jobs/${orgJob.id}"]`);
+      const orgLink = page.locator(
+        `tbody a[href="/requester/jobs/${orgJob.id}"]`,
+      );
       await expect(orgLink).toHaveCount(1);
       await expect(orgLink).toHaveText("E2E org jobs list job");
-      const row = page.getByRole("row").filter({ has: orgLink });
+      // 手机卡片列表（R5-16，#3033）里也有同一链接，表格行按 tbody 内找。
+      const row = page.locator("tbody tr").filter({
+        has: page.locator(`a[href="/requester/jobs/${orgJob.id}"]`),
+      });
       await expect(
         row.getByText("Waiting for a worker", { exact: true }),
       ).toBeVisible();
@@ -13528,7 +13588,7 @@ test.describe.serial("主链路", () => {
       //（#1876）。
       await expect(
         main.getByText(
-          "The worker abandoned this job after the start time. Your job price refund is being processed; the Service Fee is not refunded. You can re-publish it with the same details.",
+          "The worker abandoned this job after the start time. Your job price refund is being processed; the Service Fee and the Payment Fee (NZ$3.70) are not refunded. You can re-publish it with the same details.",
           { exact: true },
         ),
       ).toBeVisible();
@@ -14500,8 +14560,9 @@ test.describe.serial("主链路", () => {
   // response」，表单消失；zh-CN 有译文。整场跑时用主链路那张单：发起
   // Claim 只写 warranty_claims 一行，不动 Job / Assignment / 账本，
   // Operator 的页面不读 Claim，后面的用例不受影响（另造一张已验收的单
-  // 会让新 Worker 出现在 Payout 页的「缺银行账户」清单里，改坏 #374 的
-  // 断言）。Worker 的 Assignment 详情读这张 Claim，由下一条用例（#1569）
+  // 会让新 Worker 出现在 Payout 页的「缺银行账户」清单里；#3071 后该
+  // 清单按 worker-1 过滤断言，多一行不影响，这里主要是少留杂数据）。
+  // Worker 的 Assignment 详情读这张 Claim，由下一条用例（#1569）
   // 接着回应。
   test("requester-1 在已验收的工单详情发起 Warranty Claim：质保区块换成这张 Claim（#1542）", async () => {
     const page = requesterPage!;
@@ -17120,20 +17181,29 @@ test.describe.serial("主链路", () => {
 
     // #1448：worker-1 有应付（第一张 Job 的 NZ$120.00）但还没有银行账户，
     // 不入批、统计卡也不计（#1309），财务在对账页的最后一组看得到：一行
-    // 是这位 Worker 和金额，末行是合计。这一组只是清单，没有对照值，
-    // 不标红——整页仍然没有「Difference found」（上面的四组注释）。
+    // 是这位 Worker 和金额，末行是合计。#3071：e2e 按文件名字母序串行、
+    // 共用一个库，排在本文前面的 spec 也会给没绑银行账户的 Worker 留下
+    // 应付，这里不再按整组行数断言，只按 worker-1 过滤核对本用例自己的行
+    // （按单元格精确匹配，不能用 hasText：别的 spec 会造出「Worker 10」
+    // 之类，模糊匹配会混进来）；合计随全库数据变，只断言唯一且在末行，
+    // 金额不写死。这一组只是清单，没有对照值，不标红——整页仍然没有
+    // 「Difference found」（上面的四组注释）。
     const waiting = group("Payables waiting on a bank account");
     await expect(waiting).toHaveCount(1);
     const waitingRows = waiting.getByRole("table").locator("tbody tr");
-    await expect(waitingRows).toHaveCount(2);
-    await expect(waitingRows.nth(0).locator("td")).toHaveText([
+    const worker1Rows = waitingRows.filter({
+      has: page.getByRole("cell", { name: "Worker 1", exact: true }),
+    });
+    await expect(worker1Rows).toHaveCount(1);
+    await expect(worker1Rows.locator("td")).toHaveText([
       "Worker 1",
       "NZ$120.00",
     ]);
-    await expect(waitingRows.nth(1).locator("td")).toHaveText([
-      "Total",
-      "NZ$120.00",
-    ]);
+    const totalRows = waitingRows.filter({
+      has: page.getByRole("cell", { name: "Total", exact: true }),
+    });
+    await expect(totalRows).toHaveCount(1);
+    await expect(waitingRows.last().locator("td").first()).toHaveText("Total");
     await expect(waiting.getByText("Difference found")).toHaveCount(0);
     await expect(page.getByText("Difference found")).toHaveCount(0);
 
@@ -17199,6 +17269,14 @@ test.describe.serial("主链路", () => {
         }),
       })
       .locator("tbody tr");
+    const serviceFeeOffBox = scheduleCard.getByRole("checkbox", {
+      name: "Don't charge Service Fee (covered by the platform)",
+      exact: true,
+    });
+    const paymentFeeOffBox = scheduleCard.getByRole("checkbox", {
+      name: "Don't charge payment fee (covered by the platform)",
+      exact: true,
+    });
     const submitFeeRates = async (fields: {
       date?: string;
       time?: string;
@@ -17297,6 +17375,87 @@ test.describe.serial("主链路", () => {
       scheduleCard.getByText("The percentage can be at most 30%."),
     ).toBeVisible();
     await expect(pendingRows).toHaveCount(2);
+
+    // #3041（票面 Browser check）+ #3079：两项各一个「不收（平台承担）」
+    // 勾选框。从导航重新进入（外壳导航是普通 <a>，整页加载，清掉上面
+    // 400 的回填）。此刻 Service Fee 当前生效是 0/0，但库里还挂着一条
+    // 待生效的撤销行（明天 10:00 恢复 5% / 2.7%）：「不收」勾选框的默认
+    // 勾选以最新一条待生效排期为准（#3079 decided 口径 A），两项都不勾、
+    // 数字框都可填。数字框预填不变（#3041）：0/0 的项按当前生效回落默认
+    // 5 / 0.00，另一项预填当前生效的 2.7 / 0.30。若实现错看当前生效
+    //（口径 B），这里 serviceFeeOff 会被勾上，本用例红。
+    await Promise.all([page.waitForEvent("load"), feeRatesLink.click()]);
+    await expect(page).toHaveURL(/\/operator\/fee-rates$/);
+    const numberBox = (label: string) =>
+      scheduleCard.getByLabel(label, { exact: true });
+    await expect(serviceFeeOffBox).not.toBeChecked();
+    await expect(paymentFeeOffBox).not.toBeChecked();
+    await expect(numberBox("Service Fee percent (%)")).toHaveValue("5");
+    await expect(numberBox("Service Fee fixed amount (NZ$)")).toHaveValue("0.00");
+    await expect(numberBox("Payment fee percent (%)")).toHaveValue("2.7");
+    await expect(numberBox("Payment fee fixed amount (NZ$)")).toHaveValue("0.30");
+
+    // 勾「支付手续费不收」：Payment fee 两个框禁用，Service Fee 不受影响。
+    // 禁用靠水合后的 onChange：先等 JS 加载完、hydration 结束再勾，
+    // 否则水合前的勾选不触发 onChange，数字框不会变禁用（偶发失败）。
+    await page.waitForLoadState("networkidle");
+    await paymentFeeOffBox.check();
+    await expect(numberBox("Payment fee percent (%)")).toBeDisabled();
+    await expect(numberBox("Payment fee fixed amount (NZ$)")).toBeDisabled();
+    await expect(numberBox("Service Fee percent (%)")).toBeEnabled();
+    await expect(numberBox("Service Fee fixed amount (NZ$)")).toBeEnabled();
+
+    // 平台服务费填 5% + 0、立即生效提交：Payment fee 显示「不收」，
+    // Service Fee 5%；历史表新增一行，录入人 Operator 1。
+    await numberBox("Service Fee percent (%)").fill("5");
+    await numberBox("Service Fee fixed amount (NZ$)").fill("0");
+    await scheduleCard
+      .getByRole("checkbox", { name: "Effective immediately" })
+      .check();
+    await scheduleCard.getByRole("button", { name: "Save changes" }).click();
+    await expect(page).toHaveURL(/\/operator\/fee-rates\?saved=1$/);
+    await expect(currentRates.locator("dd")).toHaveText([
+      "5% + NZ$0.00",
+      "Not charged (covered by the platform)",
+    ]);
+    const historyRows = page
+      .locator("main div.rounded-card")
+      .filter({
+        has: page.getByRole("heading", {
+          level: 2,
+          name: "History",
+          exact: true,
+        }),
+      })
+      .locator("tbody tr");
+    await expect(
+      historyRows.filter({ hasText: "Not charged (covered by the platform)" }).filter({ hasText: "5% + NZ$0.00" }).locator("td").nth(3),
+    ).toHaveText("Operator 1");
+
+    // 提交成功是客户端导航（不整页加载）：表单也按新预填重置——Payment
+    // fee 当前刚被改成 0/0，但仍以待生效撤销行（明天 10:00 恢复 2.7%）
+    // 为准（#3079 decided 口径 A）：勾选框不勾、两个框可填，预填默认
+    // 2.7 / 0.30（#3041：0/0 按当前生效回落默认值）；「立即生效」不勾，
+    // 不留上次的勾选与输入。
+    await expect(paymentFeeOffBox).not.toBeChecked();
+    await expect(serviceFeeOffBox).not.toBeChecked();
+    await expect(numberBox("Payment fee percent (%)")).toBeEnabled();
+    await expect(numberBox("Payment fee percent (%)")).toHaveValue("2.7");
+    await expect(numberBox("Payment fee fixed amount (NZ$)")).toHaveValue("0.30");
+    await expect(numberBox("Service Fee percent (%)")).toHaveValue("5");
+    await expect(
+      scheduleCard.getByRole("checkbox", { name: "Effective immediately" }),
+    ).not.toBeChecked();
+
+    // 再排一条：从导航重新进入，Payment fee 当前是 0/0，「不收」勾选框
+    // 仍以待生效撤销行（明天 10:00 恢复 2.7%）为准不勾（#3079 口径 A），
+    // 预填默认 2.7 / 0.30（#3041）、两个框可填。
+    await Promise.all([page.waitForEvent("load"), feeRatesLink.click()]);
+    await expect(page).toHaveURL(/\/operator\/fee-rates$/);
+    await expect(paymentFeeOffBox).not.toBeChecked();
+    await expect(numberBox("Payment fee percent (%)")).toBeEnabled();
+    await expect(numberBox("Payment fee percent (%)")).toHaveValue("2.7");
+    await expect(numberBox("Payment fee fixed amount (NZ$)")).toHaveValue("0.30");
 
     // 立即排回默认费率，后续用例的费用计算不受影响。
     await submitFeeRates({
@@ -18916,13 +19075,14 @@ test.describe.serial("主链路", () => {
       expect(await reviewedRows(approved.id)).toHaveLength(1);
 
       // worker-1：通知页最新两条依次是驳回、通过；点开跳到 credentials 页。
+      // 驳回文案带审核时填写的理由（#3034 1/2，按 trim 后的原文插值）。
       await worker.goto("/worker/notifications");
       if (new URL(worker.url()).pathname === "/login") {
         await login(worker, "+64210000002", "/worker/notifications");
       }
       const items = worker.locator("ul li");
       await expect(items.nth(0)).toContainText(
-        "Your Credential was rejected. Please update it and submit it again.",
+        "Your Credential was rejected: 照片模糊，请重拍证件页. Please update it and resubmit.",
       );
       await expect(items.nth(1)).toContainText("Your Credential has been verified.");
       await items.nth(1).getByRole("button").click();

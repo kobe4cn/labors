@@ -22,10 +22,16 @@ export default {
   "worker.ban.reason": "Reason: {reason}",
   "worker.ban.body":
     "You can still sign in, finish the Assignments you already have, and view your earnings.",
-  // Reliability 暂停的受限横幅（#2815 X9）：Jobs 列表顶部；正文按
-  // 原因拆好的三条键与 Job 详情共用（下面 grabRejected.suspended.*），
-  // 标题避开 Ban 横幅的「Paused」说法。
+  // 受限横幅的共用标题（#2815 X9）：Jobs 列表顶部的各条抢单受限——
+  // Reliability 暂停、工作权利过期、Reliability 过低（#3030）——都用
+  // 它；正文按原因拆好的三条键与 Job 详情共用（下面
+  // grabRejected.suspended.*），标题避开 Ban 横幅的「Paused」说法。
   "worker.jobs.suspension.title": "Grabbing new jobs is temporarily limited",
+  // 工作权利过期的受限横幅（#3030）：正文写明过期，链接去核验页更新；
+  // 不带签证到期日（细节在核验页），标题共用上面的 suspension.title。
+  "worker.jobs.notice.workRightsExpired":
+    "Your work rights have expired, so you can't grab new jobs right now.",
+  "worker.jobs.notice.workRightsExpiredLink": "Update your work rights",
   "worker.jobs.empty.incompleteTitle": "Finish your profile to see matched jobs",
   "worker.jobs.empty.incompleteDescription":
     "Add your home suburb and at least one Category in Me, then matched jobs will appear here.",
@@ -197,6 +203,13 @@ export default {
   // Assignment 详情（#235 最小版：标题 + 状态 + 时间窗口）
   "worker.assignment.metaTitle": "Assignment · Worko",
   "worker.assignment.backToAssignments": "Back to my assignments",
+  // 被发单方取消（#3027）：徽章文案（withdrawn 且 Job 已 cancelled、不是
+  // 工人自己的退出路径）；Call-out 行的 {amount} 由调用方替换（t 不支持
+  // 插值，写法同 checkIn.opensAt 的 {time}），金额是账本实付、与收入页
+  // 同源，只 Grab 未签到被取消时不显示这一行。
+  "worker.assignment.status.cancelledByRequester": "Cancelled by requester",
+  "worker.assignment.cancelled.callOut":
+    "Call-out Fee {amount} credited to your earnings",
   // 到场签到 / 完工凭证（#320）
   "worker.assignment.checkIn.title": "Check in",
   "worker.assignment.checkIn.photoLabel": "Photo before starting",

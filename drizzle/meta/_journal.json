@@ -729,6 +729,20 @@
       "when": 1798238780618,
       "tag": "0103_ancient_ultimo",
       "breakpoints": true
+    },
+    {
+      "idx": 104,
+      "version": "7",
+      "when": 1798321653022,
+      "tag": "0104_conscious_gamora",
+      "breakpoints": true
+    },
+    {
+      "idx": 105,
+      "version": "7",
+      "when": 1798331326164,
+      "tag": "0105_red_the_hood",
+      "breakpoints": true
     }
   ]
 }

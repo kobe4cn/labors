@@ -17,7 +17,10 @@ import { data, Link, useLoaderData } from "react-router";
 import type { Route } from "./+types/operator.jobs.$jobId";
 
 import { requireOperator } from "../auth/session.server";
-import { getServerDisputes } from "../core/marketplace.server";
+import {
+  getServerDisputes,
+  getServerWarrantyClaimStore,
+} from "../core/marketplace.server";
 import type { AssignmentStatus, Tier } from "../core/ports";
 import { getServerRepository } from "../db/repository.server";
 import { t, type Lang } from "../i18n";
@@ -26,7 +29,10 @@ import { formatExactDistance } from "../i18n/distance-format";
 import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
 import { loadOperatorJobDetail } from "../operator/job-detail";
-import type { OperatorJobEvent } from "../operator/job-event-timeline";
+import type {
+  OperatorActorEvent,
+  OperatorJobEvent,
+} from "../operator/job-event-timeline";
 import type { LocationCheckView } from "../operator/dispute-evidence";
 import { loadUserNames, userDisplayName } from "../operator/user-names";
 import { Card, CardTitle } from "../ui/card";
@@ -157,6 +163,29 @@ function eventDetailText(lang: Lang, event: OperatorJobEvent): string | null {
   }
 }
 
+/**
+ * Dispute 与返修事件（#3024）的相关人：没有操作人的系统行显示「系统」；
+ * 返修申请的提出与关闭人可以是 Organization（org 名下的 Job 是 orgId，
+ * ADR 0007，orgId 不是用户），显示 Organization 名；其余显示操作人名。
+ */
+function actorPerson(
+  lang: Lang,
+  event: OperatorActorEvent,
+  organizationName: string | null,
+  userName: (id: string) => string,
+): string {
+  if ("system" in event) {
+    return t(lang, "operator.jobDetail.events.person.system");
+  }
+  if (
+    (event.kind === "warrantyRaised" || event.kind === "warrantyClosed") &&
+    organizationName !== null
+  ) {
+    return organizationName;
+  }
+  return userName(event.actorId);
+}
+
 export async function loader({ request, params }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
   // 不传 permission：普通运营和财务都能核对（ADR 0006）；权限只用来决定
@@ -169,9 +198,13 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     repo,
     params.jobId,
     new Date(),
-    // No-show 申诉裁定（#2735、#2821）：每条带 noShowAt 的 Assignment
-    // 一次 disputes.get，条数受重新放出次数限制。
+    // No-show 申诉裁定（#2735、#2821）与 Dispute 事件行（#3024）：每条带
+    // noShowAt 或 disputedAt 的 Assignment 一次 disputes.get，条数受重新
+    // 放出次数与 Dispute 次数限制。
     getServerDisputes(),
+    // 返修申请事件行（#3024）：每条本 Job 的 Assignment 一次
+    // listByAssignment；没有返修申请就不返回记录。
+    getServerWarrantyClaimStore(),
   );
   if (detail === undefined) {
     throw data(null, { status: 404 });
@@ -191,14 +224,18 @@ export async function loader({ request, params }: Route.LoaderArgs) {
           tierKey: `operator.tiers.tier.${detail.worker.tier}`,
           assignmentStatus: detail.worker.assignmentStatus,
         };
-  // 事件记录（#2821）：相关人的名字一次批量取（getUsersByIds，查库次数
-  // 不随事件数增长，#1396）——Worker 事件带 workerId，重新放出（R5-03）
-  // 带操作人 byUserId，时间在服务端格式化成串。
-  const personName = await loadUserNames(
+  // 事件记录（#2821/#3024/#3023）：相关人的名字一次批量取（getUsersByIds，
+  // 查库次数不随事件数增长，#1396）——Worker 事件的相关人、Dispute /
+  // 返修事件的操作人（#3024）与重新放出的发单方（R5-03），时间在服务端
+  // 格式化成串。
+  const userName = await loadUserNames(
     repo,
     detail.events.flatMap((event) => {
       if ("workerId" in event) {
         return [event.workerId];
+      }
+      if ("actorId" in event) {
+        return [event.actorId];
       }
       if (event.kind === "reopened") {
         return [event.byUserId];
@@ -225,7 +262,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       if (event.by === "system") {
         person = t(lang, "operator.jobDetail.events.cancel.bySystem");
       } else if (event.by === "worker") {
-        person = personName(event.workerId);
+        person = userName(event.workerId);
       } else if (organizationName !== null) {
         person = organizationName;
       }
@@ -237,24 +274,29 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       };
     }
     if (event.kind === "accepted") {
-      // 验收的相关人（R5-03）：手动验收是发单方（口径同「下单人」），
-      // 自动验收是系统——验收行是否自动在详情列标注（acceptedAuto）。
+      // 验收的相关人（R5-03）：自动验收是系统；手动验收是发单方——
+      // Organization 名下的单任一 Member 都能验收、没有落库是谁，显示
+      // Organization 名（口径同取消行与「下单人」区块），不猜具体成员。
       return {
         label,
         time: formatDateTime(event.at, lang),
         person: event.auto
-          ? t(lang, "operator.jobDetail.events.bySystem")
-          : placedByName,
+          ? t(lang, "operator.jobDetail.events.person.system")
+          : (organizationName ?? placedByName),
         detail: detailText,
       };
     }
-    // 打回（R5-03）的相关人是该 Assignment 的 Worker；重新放出的相关人
-    // 是操作人（发单方）；其余 Worker 事件带 workerId。
-    let person: string | null = null;
+    // 相关人（#2821/#3024/#3023）：Worker 事件（含打回）显示该 Worker；
+    // Dispute 与返修事件取记录上的操作人（actorPerson，系统行显示
+    // 「系统」）；重新放出显示发单方——Organization 名下的单显示
+    // Organization 名（没有 reopenedBy 字段，不猜具体成员）。
+    let person: string | null;
     if ("workerId" in event) {
-      person = personName(event.workerId);
+      person = userName(event.workerId);
     } else if (event.kind === "reopened") {
-      person = personName(event.byUserId);
+      person = organizationName ?? userName(event.byUserId);
+    } else {
+      person = actorPerson(lang, event, organizationName, userName);
     }
     return {
       label,
