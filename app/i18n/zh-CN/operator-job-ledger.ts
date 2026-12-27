@@ -52,6 +52,8 @@ const zhCN: Record<keyof typeof enOperatorJobLedger, string> = {
   "operator.jobLedger.refund.external": "网关外登记",
   // 线下转账登记（#3058）：失败金额经财务登记的线下银行转账退回。
   "operator.jobLedger.refund.offlineTransfer": "已线下转账退回",
+  // 同上，状态格带登记金额。
+  "operator.jobLedger.refund.offlineTransferDetail": "已线下转账退回 {offline}",
   "operator.jobLedger.refund.failed": "退款失败",
   "operator.jobLedger.refund.partialFailed": "已退 {refunded} · 退款失败 {failed}",
   // 拆分路径网关退了部分、失败部分登记线下转账（#3058）；{offline} =

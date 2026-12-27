@@ -426,7 +426,8 @@ describe("/operator/jobs/:jobId/ledger 渲染：线下转账登记（#3058）", 
     // 状态按单元格断言，且整页唯一（合计卡里没有「退款失败合计」行，
     // 「已线下转账退回」只出现在这一格）。
     const cell = statusCellOf(html, "2027-01-02 10:00");
-    expect(cell).toContain("已线下转账退回");
+    // 纯登记行也在状态格带登记金额（浏览器验收 #3058）。
+    expect(cell).toContain("已线下转账退回 NZ$120.00");
     expect(html.match(/已线下转账退回/g) ?? []).toHaveLength(1);
     expect(cell).not.toContain("退款失败");
     expect(cell).not.toContain("待派发");
@@ -445,7 +446,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：线下转账登记（#3058）", 
     });
 
     const cell = statusCellOf(html, "2027-01-02 10:00");
-    expect(cell).toContain("Refunded by offline transfer");
+    expect(cell).toContain("Refunded by offline transfer NZ$120.00");
     expect(html.match(/Refunded by offline transfer/g) ?? []).toHaveLength(1);
     expect(cell).not.toContain("Refund failed");
     expect(cell).not.toContain("Awaiting dispatch");

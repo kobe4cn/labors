@@ -31015,7 +31015,7 @@ test.describe.serial("主链路", () => {
     const registeredUrl = `/operator/jobs/${registeredJobId}/ledger`;
     await finance.goto(registeredUrl);
     await expect(statusOf("Guarantee payout")).toHaveText(
-      "Refunded by offline transfer",
+      "Refunded by offline transfer NZ$50.00",
     );
     await expect(
       guaranteeRow("Guarantee payout").getByRole("cell").nth(2),
@@ -31026,7 +31026,7 @@ test.describe.serial("主链路", () => {
     );
     await expect(totals.getByText("Refund failed", { exact: true })).toHaveCount(0);
     await switchLang(finance, "zh-CN", registeredUrl);
-    await expect(statusOf("Guarantee 赔付")).toHaveText("已线下转账退回");
+    await expect(statusOf("Guarantee 赔付")).toHaveText("已线下转账退回 NZ$50.00");
     expect(await ledgerTotalsRowCents(totals, "退款合计")).toBe(5000);
     await expect(totals.getByText("退款失败合计", { exact: true })).toHaveCount(0);
 

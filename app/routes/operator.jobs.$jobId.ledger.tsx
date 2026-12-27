@@ -191,7 +191,7 @@ function StatusCell({ row, lang }: { row: LedgerRowData; lang: Lang }) {
     // 失败合计）单列，失败上下文不丢（#3058；登记命令要求全部网关退款
     // 已结清，本状态不剩待派发余额）；退款失败里已退了的部分给已退与
     // 失败金额（#2999），还有待派发余额时（拆分路径一成一败一未派）三段
-    // 一起给，余额不丢（#3003 连带）；纯失败行走下面的状态键。
+    // 一起给，余额不丢（#3003 连带）；纯登记行带登记金额；纯失败行走下面的状态键。
     let text: string;
     if (refund.state === "awaitingDispatch" && refund.refundedCents > 0) {
       text = fillTemplate(t(lang, "operator.jobLedger.refund.partial"), {
@@ -210,6 +210,12 @@ function StatusCell({ row, lang }: { row: LedgerRowData; lang: Lang }) {
           refunded: formatNzd(refund.refundedCents, lang),
           offline: formatNzd(refund.offlineTransferCents, lang),
         },
+      );
+    } else if (refund.state === "offlineTransfer") {
+      // 纯登记（网关一分没退）也带登记金额，行内看得到线下退回多少。
+      text = fillTemplate(
+        t(lang, "operator.jobLedger.refund.offlineTransferDetail"),
+        { offline: formatNzd(refund.offlineTransferCents, lang) },
       );
     } else if (refund.state === "failed" && refund.refundedCents > 0) {
       if (refund.processingCents > 0) {

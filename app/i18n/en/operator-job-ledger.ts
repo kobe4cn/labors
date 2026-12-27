@@ -50,6 +50,9 @@ export default {
   // Offline transfer record on the entry (#3058): the failed amount was
   // refunded via an offline bank transfer registered by finance.
   "operator.jobLedger.refund.offlineTransfer": "Refunded by offline transfer",
+  // Same, with the registered amount shown in the status cell.
+  "operator.jobLedger.refund.offlineTransferDetail":
+    "Refunded by offline transfer {offline}",
   "operator.jobLedger.refund.failed": "Refund failed",
   "operator.jobLedger.refund.partialFailed":
     "{refunded} refunded · {failed} refund failed",
