@@ -7,7 +7,7 @@
 // takeShot）。结束保持 en（默认语言，不漏给后面的用例）。
 //
 // 造数（共用一个 e2e 库）：
-// - Guarantee 赔付分录照真实记账形状：GUARANTEE → REQUESTER:requester-1、
+// - Guarantee 赔付分录照真实记账形状：GUARANTEE → REQUESTER:<本文件专用 Requester>、
 //   memo 用 GUARANTEE_PAYOUT_MEMO_PREFIX + UUID（#3037 的新格式）；补一笔
 //   RECOVERY:<worker> → GUARANTEE 同金额的配对分录（GUARANTEE 净额恒为 0，
 //   #334 用例同款）——只记单边会让 GUARANTEE 净额不为 0，打乱对账；本
@@ -35,7 +35,13 @@ import { pngSize } from "./support/job-map";
 import { login } from "./support/login";
 import { switchLang } from "./support/lang";
 
-const REQUESTER_PHONE = "+64210000001";
+// 本文件专用的 Requester：用 requester-1 会让排在后面的 main-flow
+//「我的工单」空状态断言失败。
+const REQUESTER = {
+  id: "requester-3196",
+  phone: "+64210003197",
+  role: "requester",
+} as const;
 // 标题整套 e2e 唯一：通知文案里带标题，按完整文案计数才只命中本单。
 const JOB_TITLE = "E2E guarantee offline transfer notice job";
 // Guarantee 赔付金额（原路退款失败的那笔，也是线下转账登记的金额）。
@@ -106,15 +112,16 @@ test("Guarantee 线下转账通知场景：登记成功 → Requester 通知列�
   browser,
   page,
 }, testInfo) => {
-  const job = await publishE2eJob("requester-1", JOB_TITLE);
+  await repo.createUser(REQUESTER);
   await repo.createUser(RECOVERY_WORKER);
+  const job = await publishE2eJob(REQUESTER.id, JOB_TITLE);
 
   // 造数：Guarantee 赔付分录 + RECOVERY 配对分录（同金额，GUARANTEE 净额
   // 恒为 0，写法同 operator-names-walkthrough）。
   const guaranteeEntry = await repo.appendLedgerEntry({
     at: new Date(),
     from: "GUARANTEE",
-    to: "REQUESTER:requester-1",
+    to: `REQUESTER:${REQUESTER.id}`,
     amount: assertCents(AMOUNT_CENTS),
     jobId: job.id,
     memo: `${GUARANTEE_PAYOUT_MEMO_PREFIX}${randomUUID()}`,
@@ -161,7 +168,7 @@ test("Guarantee 线下转账通知场景：登记成功 → Requester 通知列�
 
   // zh-CN：通知列表里本单的完整文案恰好一条（先计数、再点开）。
   const listUrl = "/requester/notifications";
-  await login(page, REQUESTER_PHONE, "/");
+  await login(page, REQUESTER.phone, "/");
   await switchLang(page, "zh-CN", listUrl);
   await expect(
     page.getByRole("heading", { name: "通知", exact: true }),
