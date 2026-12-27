@@ -13446,6 +13446,140 @@ test.describe.serial("主链路", () => {
     // 不回 open、不进 worker-1/worker-2 的可抢列表。
   });
 
+  // 开始前放弃退回的 Variation（#3049，#3015 拆 2/4，票面 Browser check）：
+  // A1 签到、批准并付款一笔 NZ$30.00 的 Variation 后在 Time Window 开始
+  // 前放弃，#3048 写三条退款分录（追加金额 NZ$30.00、追加 Service Fee
+  // NZ$1.50、追加支付手续费 NZ$1.15，数值同上面 #3014 用例的 A1）。
+  // 1. 从「我的 Job」点进详情：「Variation refunds」卡三行加合计 NZ$32.65，
+  //    派发前各行「Refund processing」；
+  // 2. advanceRefunds 后各行「Refunded」；
+  // 3. A2 再 Grab 并批 NZ$50.00：「已批准 Variation」一节小计只算 A2
+  //    （NZ$54.22），A1 那笔 NZ$30.00 另列一行带标签、不进小计；
+  // 4. 切中文：卡片标题、三行与标签为中文，测完切回英文（requester-1
+  //    是共用账号，后面用例按英文断言）。
+  // 两个专用 Worker（放弃扣 Reliability，不动 worker-1/worker-2）；收尾
+  // 不取消，理由同 #3014 用例。
+  test("开始前放弃退回的 Variation：详情页 Variation 退款卡三行与合计、处理中→已退，已批准一节 A1 那笔带「已退款」标签不进小计，中英文（#3049）", async () => {
+    const workers = [];
+    for (const phone of ["+642100030491", "+642100030492"]) {
+      const worker =
+        (await repo.getUserByPhone(phone)) ??
+        (await repo.createUser({ phone, role: "worker" }));
+      await repo.saveWorkerProfile({
+        userId: worker.id,
+        homeSuburb: "Ōtāhuhu",
+        homeCity: "Auckland",
+        radiusKm: 50,
+        categoryIds: ["general-repair"],
+        equipment: [...EQUIPMENT_IDS],
+      });
+      workers.push(worker);
+    }
+    const [first, second] = workers;
+    const title = "E2E variation abandonment refund job";
+    const job = await publishE2eJob("requester-1", title);
+    const a1 = await grabAndCheckIn(first!.id, job.id);
+    await proposeVariation(first!.id, a1.id, {
+      amount: 3000,
+      note: "Extra parts needed.",
+    });
+    await approveVariationE2e("requester-1", a1.id);
+    await abandon(first!.id, a1.id);
+
+    const requester = requesterPage!;
+    // 单跑（-g 过滤）时共用页面没有会话（302），先补登。
+    const probe = await requester.request.get("/requester/jobs", {
+      maxRedirects: 0,
+    });
+    if (probe.status() === 302) {
+      await login(requester, REQUESTER_PHONE, "/requester/jobs");
+    }
+
+    // 1. 从「我的 Job」进入详情，退款派发前各行「Refund processing」。
+    await requester.goto("/requester/jobs");
+    await requester.getByRole("link", { name: title, exact: true }).click();
+    await expect(requester).toHaveURL(`/requester/jobs/${job.id}`);
+    const cardHeading = requester.getByRole("heading", {
+      name: "Variation refunds",
+      exact: true,
+    });
+    await expect(cardHeading).toHaveCount(1);
+    const card = cardHeading.locator("..");
+    const cardRow = (label: string) =>
+      card.getByText(label, { exact: true }).locator("..");
+    for (const [label, amount] of [
+      ["Additional amount", "NZ$30.00"],
+      ["Additional Service Fee", "NZ$1.50"],
+      ["Additional payment fee", "NZ$1.15"],
+    ] as const) {
+      await expect(cardRow(label)).toContainText("Refund processing");
+      await expect(cardRow(label)).toContainText(amount);
+    }
+    await expect(cardRow("Refund total")).toContainText("NZ$32.65");
+
+    // 2. 派发退款（桩回 succeeded）后各行「Refunded」，金额不变。
+    await advanceRefunds();
+    await requester.reload();
+    for (const [label, amount] of [
+      ["Additional amount", "NZ$30.00"],
+      ["Additional Service Fee", "NZ$1.50"],
+      ["Additional payment fee", "NZ$1.15"],
+    ] as const) {
+      await expect(cardRow(label)).toContainText("Refunded");
+      await expect(cardRow(label)).not.toContainText("Refund processing");
+      await expect(cardRow(label)).toContainText(amount);
+    }
+    await expect(cardRow("Refund total")).toContainText("NZ$32.65");
+
+    // 3. A2 再 Grab 并批一笔 NZ$50.00：小计只算 A2，A1 那笔带标签另列。
+    const a2 = await grabAndCheckIn(second!.id, job.id);
+    await proposeVariation(second!.id, a2.id, {
+      amount: 5000,
+      note: "Replace the tap washer.",
+    });
+    await approveVariationE2e("requester-1", a2.id);
+    await requester.reload();
+    const section = requester.locator("#variation");
+    await expect(
+      section.getByText("Approved additional amount").locator(".."),
+    ).toContainText("NZ$50.00");
+    await expect(
+      section.getByText("Subtotal", { exact: true }).locator(".."),
+    ).toContainText("NZ$54.22");
+    const refundedRow = section
+      .getByText("Refunded (worker abandoned before start)", { exact: true })
+      .locator("..");
+    await expect(refundedRow).toHaveCount(1);
+    await expect(refundedRow).toContainText("NZ$30.00");
+
+    // 4. 切中文：卡片标题、三行文案与标签为中文；测完切回英文。
+    try {
+      await switchLang(requester, "zh-CN", `/requester/jobs/${job.id}`);
+      const zhHeading = requester.getByRole("heading", {
+        name: "Variation 退款",
+        exact: true,
+      });
+      await expect(zhHeading).toHaveCount(1);
+      const zhCard = zhHeading.locator("..");
+      for (const label of ["追加金额", "追加的平台服务费", "追加支付手续费"]) {
+        await expect(
+          zhCard.getByText(label, { exact: true }).locator(".."),
+        ).toContainText("已退");
+      }
+      await expect(
+        zhCard.getByText("退款合计", { exact: true }).locator(".."),
+      ).toContainText("NZ$32.65");
+      await expect(
+        requester
+          .locator("#variation")
+          .getByText("已退款（工人开工前放弃）", { exact: true })
+          .locator(".."),
+      ).toContainText("NZ$30.00");
+    } finally {
+      await switchLang(requester, "en", `/requester/jobs/${job.id}`);
+    }
+  });
+
   // Variation 批准 / 拒绝后通知 Worker，Assignment 详情显示「已批准」
   //（#1780，票面 Browser check）：独立新工单（不动主链路）。批准要网关，
   // UI 的「Approve」在 e2e 生产构建里不渲染，由测试进程直调真实

@@ -259,6 +259,29 @@ const DETAIL_BASE = {
   // #2437 loader 新增：已验收（accepted）的只读完工凭证数据（照片两栏 +
   // 完工说明）；其他状态是 null，整块不渲染。
   completionEvidence: null as CompletionEvidenceData | null,
+  // #3049 loader 新增：开始前放弃退回的 Variation（一次放弃一组，at 已
+  // 在服务端格式化、atMs 供 React key；每行按网关结果拆三格）。默认没有
+  // 放弃（整卡不渲染），要卡的用例自己带值。
+  variationAbandonmentRefunds: [] as {
+    atMs: number;
+    atText: string;
+    amount: VariationRefundLineData | null;
+    serviceFee: VariationRefundLineData | null;
+    paymentFee: VariationRefundLineData | null;
+    totalCents: number;
+  }[],
+  // #3049 loader 新增：前任 Assignment 已退款（开始前放弃）的 Variation
+  // 金额（方案 A：列在已批准一节三项与小计下面，不进小计）。
+  refundedVariationsOfPriorAssignments: [] as { amountCents: number }[],
+};
+
+/** #3049 退款卡一行的三格（同 RefundCardData 的行，外加账面金额
+ * cents；行是 null 表示 #3048 没写这项分录——为 0 不写）。 */
+type VariationRefundLineData = {
+  cents: number;
+  refundedCents: number;
+  processingCents: number;
+  notAutoRefundedCents: number;
 };
 
 /** #1614 loader 下发的一条打回记录：原因原文与原文语言、按阅读者语言
@@ -4733,6 +4756,406 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，zh-CN）", () => {
           text === "暂不支持在线批准追加付款。你可以拒绝，或者先通过聊天和工人沟通。",
       ),
     ).toHaveLength(0);
+  });
+});
+
+// 开始前放弃退回的 Variation（#3049，#3015 拆 2/4）：详情页的「Variation
+// 退款」卡（每次放弃一组，三行 + 合计，每行按网关结果显示退款状态）与
+// 「已批准 Variation」一节里前任 Assignment 已退款行（方案 A：列在三项
+// 与小计下面、不进小计）。卡片先按标题定位成 Card 段再按元素断言
+//（#1101），行序列整段比对，不碰全页子串。
+/** 卡片里的行序列（按出现顺序）：组头时间（<p class="pb-1 …">）、行
+ *  标签与状态格（text-muted-foreground 系 <span>）、金额（Money 的
+ *  tabular-nums <span>）、合计行标签（紧跟金额 <span> 的裸 <span>）。
+ *  这张卡常是页面最后一张 Card，cardContents 的段会延伸到页尾，外壳
+ *  导航的裸 <span>（Jobs / Favorites 等）不参与匹配，序列才不被污染。 */
+function rowTexts(card: string): string[] {
+  const patterns = [
+    /<p class="pb-1 text-muted-foreground">([^<]*)<\/p>/g,
+    /<span class="text-muted-foreground">([^<]*)<\/span>/g,
+    /<span class="text-xs text-muted-foreground">([^<]*)<\/span>/g,
+    /<span class="tabular-nums">([^<]*)<\/span>/g,
+    /<span>([^<]*)<\/span>(?=<span class="tabular-nums">)/g,
+  ];
+  return patterns
+    .flatMap((pattern) => [...card.matchAll(pattern)])
+    .sort((a, b) => (a.index ?? 0) - (b.index ?? 0))
+    .map((match) => match[1]!);
+}
+
+describe("/requester/jobs/:jobId 渲染：Variation 退款卡（#3049，en）", () => {
+  /** 详情页「Variation 退款」卡的 Card 段（恰一张）；没有时断言失败。 */
+  function variationRefundCardOf(html: string): string {
+    const cards = cardContents(html).filter((card) =>
+      card.includes("Variation refunds"),
+    );
+    expect(cards, "Variation 退款卡没渲染").toHaveLength(1);
+    return cards[0]!;
+  }
+
+  /** #3048 三条分录齐全的一组（未派发：三格全处理中）。 */
+  const PROCESSING_GROUP = {
+    atMs: 1767225600000,
+    atText: "1 Jan 2027, 9:00 am",
+    amount: {
+      cents: 3000,
+      refundedCents: 0,
+      processingCents: 3000,
+      notAutoRefundedCents: 0,
+    },
+    serviceFee: {
+      cents: 150,
+      refundedCents: 0,
+      processingCents: 150,
+      notAutoRefundedCents: 0,
+    },
+    paymentFee: {
+      cents: 115,
+      refundedCents: 0,
+      processingCents: 115,
+      notAutoRefundedCents: 0,
+    },
+    totalCents: 3265,
+  };
+
+  it("一组三行与合计：组头时间、行标签、状态与金额按元素成对（退款还没到账时全处理中）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "open",
+      canEdit: false,
+      canCancel: false,
+      variationAbandonmentRefunds: [PROCESSING_GROUP],
+    });
+
+    expect(rowTexts(variationRefundCardOf(html))).toEqual([
+      "1 Jan 2027, 9:00 am",
+      "Additional amount",
+      "Refund processing",
+      "NZ$30.00",
+      "Additional Service Fee",
+      "Refund processing",
+      "NZ$1.50",
+      "Additional payment fee",
+      "Refund processing",
+      "NZ$1.15",
+      "Refund total",
+      "NZ$32.65",
+    ]);
+  });
+
+  it("没有放弃退款分录（空数组）：整卡不渲染，已批准一节也不渲染", () => {
+    const html = renderDetail({ ...DETAIL, status: "open" });
+
+    expect(html).not.toContain("Variation refunds");
+    // 外层门控：没有已批准金额、也没有前任已退款行时整节不渲染（空页
+    // 不留空卡）。
+    expect(html).not.toContain(
+      "Approved variations (charged separately, not included in the total above)",
+    );
+  });
+
+  it("支付手续费为 0（分录没写、行是 null）：不显示该行，合计只有两项", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "open",
+      canEdit: false,
+      canCancel: false,
+      variationAbandonmentRefunds: [
+        {
+          ...PROCESSING_GROUP,
+          amount: {
+            cents: 2500,
+            refundedCents: 0,
+            processingCents: 2500,
+            notAutoRefundedCents: 0,
+          },
+          serviceFee: {
+            cents: 125,
+            refundedCents: 0,
+            processingCents: 125,
+            notAutoRefundedCents: 0,
+          },
+          paymentFee: null,
+          totalCents: 2625,
+        },
+      ],
+    });
+
+    const card = variationRefundCardOf(html);
+    expect(card).not.toContain("Additional payment fee");
+    expect(rowTexts(card)).toEqual([
+      "1 Jan 2027, 9:00 am",
+      "Additional amount",
+      "Refund processing",
+      "NZ$25.00",
+      "Additional Service Fee",
+      "Refund processing",
+      "NZ$1.25",
+      "Refund total",
+      "NZ$26.25",
+    ]);
+  });
+
+  it("运营作废重派成功（三行已退）：状态是「Refunded」，没有处理中格子", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "open",
+      canEdit: false,
+      canCancel: false,
+      variationAbandonmentRefunds: [
+        {
+          ...PROCESSING_GROUP,
+          amount: {
+            cents: 3000,
+            refundedCents: 3000,
+            processingCents: 0,
+            notAutoRefundedCents: 0,
+          },
+          serviceFee: {
+            cents: 150,
+            refundedCents: 150,
+            processingCents: 0,
+            notAutoRefundedCents: 0,
+          },
+          paymentFee: {
+            cents: 115,
+            refundedCents: 115,
+            processingCents: 0,
+            notAutoRefundedCents: 0,
+          },
+        },
+      ],
+    });
+
+    expect(rowTexts(variationRefundCardOf(html))).toEqual([
+      "1 Jan 2027, 9:00 am",
+      "Additional amount",
+      "Refunded",
+      "NZ$30.00",
+      "Additional Service Fee",
+      "Refunded",
+      "NZ$1.50",
+      "Additional payment fee",
+      "Refunded",
+      "NZ$1.15",
+      "Refund total",
+      "NZ$32.65",
+    ]);
+  });
+
+  it("有差额记录的行：已退与「Will not be refunded automatically」两格分开，合计仍是分录金额", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "open",
+      canEdit: false,
+      canCancel: false,
+      variationAbandonmentRefunds: [
+        {
+          ...PROCESSING_GROUP,
+          amount: {
+            cents: 3000,
+            refundedCents: 1200,
+            processingCents: 0,
+            notAutoRefundedCents: 1800,
+          },
+          serviceFee: {
+            cents: 150,
+            refundedCents: 150,
+            processingCents: 0,
+            notAutoRefundedCents: 0,
+          },
+          paymentFee: null,
+          totalCents: 3150,
+        },
+      ],
+    });
+
+    expect(rowTexts(variationRefundCardOf(html))).toEqual([
+      "1 Jan 2027, 9:00 am",
+      "Additional amount",
+      "Refunded",
+      "NZ$12.00",
+      "Will not be refunded automatically",
+      "NZ$18.00",
+      "Additional Service Fee",
+      "Refunded",
+      "NZ$1.50",
+      "Refund total",
+      "NZ$31.50",
+    ]);
+  });
+
+  it("同一 Job 两次放弃：两组按放弃时间分开列，各有自己的合计", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "open",
+      canEdit: false,
+      canCancel: false,
+      variationAbandonmentRefunds: [
+        PROCESSING_GROUP,
+        {
+          atMs: 1767312000000,
+          atText: "2 Jan 2027, 9:00 am",
+          amount: {
+            cents: 2000,
+            refundedCents: 2000,
+            processingCents: 0,
+            notAutoRefundedCents: 0,
+          },
+          serviceFee: {
+            cents: 100,
+            refundedCents: 100,
+            processingCents: 0,
+            notAutoRefundedCents: 0,
+          },
+          paymentFee: null,
+          totalCents: 2100,
+        },
+      ],
+    });
+
+    const card = variationRefundCardOf(html);
+    // 两个组头时间按先后出现，合计行每组一个（共两个）。
+    expect(textsOf(card, "p")).toEqual([
+      "1 Jan 2027, 9:00 am",
+      "2 Jan 2027, 9:00 am",
+    ]);
+    expect(card.match(/Refund total/g)).toHaveLength(2);
+    // 组间分隔线只在第二组（first: 无边框），组内金额顺序不串。
+    expect(card.indexOf("1 Jan 2027, 9:00 am")).toBeLessThan(
+      card.indexOf("2 Jan 2027, 9:00 am"),
+    );
+    expect(card.match(/NZ\$32\.65/g)).toHaveLength(1);
+    expect(card.match(/NZ\$21\.00/g)).toHaveLength(1);
+  });
+
+  it("已批准一节：前任已退款的 Variation 行带标签列在小计下面，不进小计（方案 A）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "checkedIn",
+      canEdit: false,
+      canCancel: false,
+      variation: { amount: 5000, noteText: "Sanding", status: "approved" },
+      approvedVariationCents: 5000,
+      variationServiceFeeCents: 250,
+      variationPaymentFeeCents: 172,
+      serviceFeeCents: 850,
+      publishServiceFeeCents: 600,
+      refundedVariationsOfPriorAssignments: [{ amountCents: 3000 }],
+    });
+
+    // 价格卡唯一（Job 价格行只有它有），行序列整段比对：三项 + 小计在
+    // 前、前任已退款行殿后——小计 54.22（A2 的 50 + 2.50 + 1.72），不含
+    // 前任的 30 元（#3014 口径不变）。
+    expect(priceRows(priceCard(html, "Job price"))).toEqual([
+      ["Job price", "NZ$120.00"],
+      ["Service Fee", "NZ$6.00"],
+      ["Total due", "NZ$126.00"],
+      ["Approved additional amount", "NZ$50.00"],
+      ["Additional Service Fee", "NZ$2.50"],
+      ["Payment Fee", "NZ$1.72"],
+      ["Subtotal", "NZ$54.22"],
+      ["Refunded (worker abandoned before start)", "NZ$30.00"],
+    ]);
+  });
+
+  it("没有已批准金额、只有前任已退款行：一节照常渲染但只列前任行（三项与小计不渲染）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "open",
+      canEdit: false,
+      canCancel: false,
+      refundedVariationsOfPriorAssignments: [{ amountCents: 3000 }],
+    });
+
+    // 外层门控放宽后一节渲染（只有前任行也显示）；当前 Assignment 的
+    // 三项与小计不出现（#1101：先确认前任行存在再否定其他行）。
+    expect(html).toContain("Refunded (worker abandoned before start)");
+    expect(html).toContain("NZ$30.00");
+    expect(html).not.toContain("Approved additional amount");
+    expect(html).not.toContain("Subtotal");
+  });
+});
+
+describe("/requester/jobs/:jobId 渲染：Variation 退款卡（#3049，zh-CN）", () => {
+  it("卡片标题、组头时间、三行标签与状态按 zh-CN 字典渲染", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "open",
+        canEdit: false,
+        canCancel: false,
+        variationAbandonmentRefunds: [
+          {
+            atMs: 1767225600000,
+            atText: "2027年1月1日 09:00",
+            amount: {
+              cents: 3000,
+              refundedCents: 3000,
+              processingCents: 0,
+              notAutoRefundedCents: 0,
+            },
+            serviceFee: {
+              cents: 150,
+              refundedCents: 0,
+              processingCents: 150,
+              notAutoRefundedCents: 0,
+            },
+            paymentFee: null,
+            totalCents: 3150,
+          },
+        ],
+      },
+      "zh-CN",
+    );
+
+    const cards = cardContents(html).filter((card) =>
+      card.includes("Variation 退款"),
+    );
+    expect(cards, "Variation 退款卡没渲染").toHaveLength(1);
+    expect(rowTexts(cards[0]!)).toEqual([
+      "2027年1月1日 09:00",
+      "追加金额",
+      "已退",
+      "NZ$30.00",
+      "追加的平台服务费",
+      "退款处理中",
+      "NZ$1.50",
+      "退款合计",
+      "NZ$31.50",
+    ]);
+  });
+
+  it("已批准一节：前任已退款行的标签是「已退款（工人开工前放弃）」，金额与小计不变", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "checkedIn",
+        canEdit: false,
+        canCancel: false,
+        variation: { amount: 5000, noteText: "Sanding", status: "approved" },
+        approvedVariationCents: 5000,
+        variationServiceFeeCents: 250,
+        variationPaymentFeeCents: 172,
+        serviceFeeCents: 850,
+        publishServiceFeeCents: 600,
+        refundedVariationsOfPriorAssignments: [{ amountCents: 3000 }],
+      },
+      "zh-CN",
+    );
+
+    expect(
+      priceRows(priceCard(html, "工单价格")),
+    ).toEqual([
+      ["工单价格", "NZ$120.00"],
+      ["平台服务费", "NZ$6.00"],
+      ["合计应付", "NZ$126.00"],
+      ["已批准的追加金额", "NZ$50.00"],
+      ["追加的平台服务费", "NZ$2.50"],
+      ["支付手续费", "NZ$1.72"],
+      ["小计", "NZ$54.22"],
+      ["已退款（工人开工前放弃）", "NZ$30.00"],
+    ]);
   });
 });
 

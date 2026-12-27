@@ -7807,6 +7807,399 @@ describe("/requester/jobs/:jobId loader：Variation 展示数据（#602）", () 
   });
 });
 
+// 开始前放弃退回的 Variation 下发（#3049，#3015 拆 2/4）：#3048 在放弃
+// 时写的三条退款分录按 at 分组下发（一次放弃一组，三项金额 + 合计 +
+// 各行网关状态），同时把前任 Assignment 已退款的那笔 Variation 单独下发
+//（方案 A：进「已批准 Variation」一节、不进小计）。
+describe("/requester/jobs/:jobId loader：开始前放弃退回的 Variation（#3049）", () => {
+  /** 一行退款的三格（同 RefundCardData 的行，外加账面金额 cents）。 */
+  type VariationRefundLine = {
+    cents: number;
+    refundedCents: number;
+    processingCents: number;
+    notAutoRefundedCents: number;
+  };
+  /** variationAbandonmentRefunds 的一组（loader 数据过 JSON 序列化，
+   * at 是 atMs 数字与格式化好的 atText，没有 Date）。 */
+  type VariationRefundGroup = {
+    atMs: number;
+    atText: string;
+    amount: VariationRefundLine | null;
+    serviceFee: VariationRefundLine | null;
+    paymentFee: VariationRefundLine | null;
+    totalCents: number;
+  };
+  type AbandonmentVariationLoaderData = {
+    variationAbandonmentRefunds: VariationRefundGroup[];
+    refundedVariationsOfPriorAssignments: { amountCents: number }[];
+    postGrabCancel: {
+      refundCents: number;
+      callOutFeeCents: number;
+      serviceFeeCents: number;
+    } | null;
+  };
+
+  /**
+   * worker-1 抢单、签到、批准一笔 Variation 后在开始前放弃（#3048 写
+   * 三条退款分录、Job 回 open）。在 atCheckInOpen 里走完（advance 必须
+   * 在回调里），返回放弃时刻（分录 at 与 abandonedAt 的同一个 now）。
+   */
+  async function approveVariationThenAbandon(
+    marketplace: Marketplace,
+    amount: number,
+  ): Promise<{ job: Job; abandonedAt: Date }> {
+    const job = await publishMyJob(marketplace);
+    let abandonedAt = new Date(0);
+    await atCheckInOpen(workerRouteState.clock!, job, async () => {
+      const grabbed = await marketplace.grab("worker-1", job.id);
+      await marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1]))],
+        location: CHECK_IN_LOCATION,
+      });
+      await marketplace.proposeVariation("worker-1", grabbed.id, {
+        amount,
+        note: { text: "Stairs", lang: "en" },
+      });
+      await marketplace.approveVariation("requester-1", grabbed.id);
+      await marketplace.abandon("worker-1", grabbed.id);
+      abandonedAt = workerRouteState.clock!.now();
+    });
+    return { job, abandonedAt };
+  }
+
+  it("A1 批准 30 元后开始前放弃：一组三项分录（未派发时整组处理中）、合计 3265；前任已退款的 Variation 下发（验收标准 1、2）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, abandonedAt } = await approveVariationThenAbandon(
+      marketplace,
+      3000,
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as AbandonmentVariationLoaderData;
+
+    expect(data.variationAbandonmentRefunds).toHaveLength(1);
+    const group = data.variationAbandonmentRefunds[0]!;
+    // 三项出自 A1 那笔 30 元 Top-up：追加 3000、追加 Service Fee 150
+    //（5%）、支付手续费 (3000 + 150) × 2.7% = 85.05 → 85 + 固定 30 =
+    // 115；合计 3265。退款还没派发（没有网关记录）时三格全进处理中
+    //（refundLineDisplay 的「都没有」口径）。
+    expect(group.amount).toEqual({
+      cents: 3000,
+      refundedCents: 0,
+      processingCents: 3000,
+      notAutoRefundedCents: 0,
+    });
+    expect(group.serviceFee).toEqual({
+      cents: 150,
+      refundedCents: 0,
+      processingCents: 150,
+      notAutoRefundedCents: 0,
+    });
+    expect(group.paymentFee).toEqual({
+      cents: 115,
+      refundedCents: 0,
+      processingCents: 115,
+      notAutoRefundedCents: 0,
+    });
+    expect(group.totalCents).toBe(3265);
+    // 组头的时间是放弃时刻（分录 at 与 abandonedAt 同一个 now），时间在
+    // 服务端按阅读者语言格式化成串。
+    expect(group.atMs).toBe(abandonedAt.getTime());
+    expect(group.atText).toBe(formatDateTime(abandonedAt, "en"));
+    // 「已批准 Variation」一节的前任行：A1 那笔的追加金额（方案 A，
+    // 不进当前 Assignment 的小计）。
+    expect(data.refundedVariationsOfPriorAssignments).toEqual([
+      { amountCents: 3000 },
+    ]);
+  });
+
+  it("旧单（快照没有 paymentFeeRate）批准后开始前放弃：组里没有支付手续费行，合计两项（#3048 某项为 0 不写分录）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const snapshot = snapshotOf(
+      PRESET_CATEGORIES.find((category) => category.id === "general-repair")!,
+    );
+    delete snapshot.paymentFeeRate;
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!, snapshot);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    await atCheckInOpen(workerRouteState.clock!, job, async () => {
+      await marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1]))],
+        location: CHECK_IN_LOCATION,
+      });
+      await marketplace.proposeVariation("worker-1", grabbed.id, {
+        amount: 2500,
+        note: { text: "Stairs", lang: "en" },
+      });
+      await marketplace.approveVariation("requester-1", grabbed.id);
+      await marketplace.abandon("worker-1", grabbed.id);
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as AbandonmentVariationLoaderData;
+
+    expect(data.variationAbandonmentRefunds).toHaveLength(1);
+    const group = data.variationAbandonmentRefunds[0]!;
+    // 支付手续费实收为 0（批准时没收款、账本没分录）：行是 null，页面
+    // 不显示这一行；合计只有追加金额与追加 Service Fee 两项。
+    expect(group.amount).toEqual({
+      cents: 2500,
+      refundedCents: 0,
+      processingCents: 2500,
+      notAutoRefundedCents: 0,
+    });
+    expect(group.serviceFee).toEqual({
+      cents: 125,
+      refundedCents: 0,
+      processingCents: 125,
+      notAutoRefundedCents: 0,
+    });
+    expect(group.paymentFee).toBeNull();
+    expect(group.totalCents).toBe(2625);
+    expect(data.refundedVariationsOfPriorAssignments).toEqual([
+      { amountCents: 2500 },
+    ]);
+  });
+
+  it("三条分录派发同步 failed：三行仍按处理中下发（#2975 口径）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job } = await approveVariationThenAbandon(marketplace, 3000);
+    vi.spyOn(workerRouteState.gateway!, "refund").mockResolvedValue({
+      reference: "re_sync_failed",
+      status: "failed",
+      createdAt: new Date("2027-01-10T08:01:00Z"),
+    });
+    // 首次转失败的告警不进测试输出。
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+    await refundDispatchRule({
+      repo: workerRouteState.repo!,
+      payments: workerRouteState.gateway!,
+    })(workerRouteState.clock!.now());
+    alert.mockRestore();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as AbandonmentVariationLoaderData;
+
+    // failed 的网关退款不算已退（钱没到账）：三行仍是全额处理中，等
+    // 运营作废后重新派发。
+    expect(data.variationAbandonmentRefunds).toHaveLength(1);
+    const group = data.variationAbandonmentRefunds[0]!;
+    expect(group.amount).toEqual({
+      cents: 3000,
+      refundedCents: 0,
+      processingCents: 3000,
+      notAutoRefundedCents: 0,
+    });
+    expect(group.serviceFee).toEqual({
+      cents: 150,
+      refundedCents: 0,
+      processingCents: 150,
+      notAutoRefundedCents: 0,
+    });
+    expect(group.paymentFee).toEqual({
+      cents: 115,
+      refundedCents: 0,
+      processingCents: 115,
+      notAutoRefundedCents: 0,
+    });
+  });
+
+  it("作废并重新派发 succeeded：三行翻回已退（验收标准 2）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job } = await approveVariationThenAbandon(marketplace, 3000);
+    const repo = workerRouteState.repo!;
+    vi.spyOn(workerRouteState.gateway!, "refund").mockResolvedValue({
+      reference: "re_sync_failed",
+      status: "failed",
+      createdAt: new Date("2027-01-10T08:01:00Z"),
+    });
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+    await refundDispatchRule({ repo, payments: workerRouteState.gateway! })(
+      workerRouteState.clock!.now(),
+    );
+    alert.mockRestore();
+
+    // 作废要等退款发出满 24 小时（#2276）；三条分录各作废一次（三条
+    // 都不作废的话，剩下那行停在处理中翻不回已退）。
+    workerRouteState.clock!.advance(25 * 60 * 60 * 1000);
+    const entries = (await repo.listLedgerEntries()).filter(
+      (entry) =>
+        entry.jobId === job.id && entry.memo.startsWith("Refund Variation"),
+    );
+    expect(entries).toHaveLength(3);
+    for (const ledgerEntryId of entries.map((entry) => entry.id)) {
+      await marketplace.voidGatewayRefund({
+        jobId: job.id,
+        ledgerEntryId,
+        refundId: "re_sync_failed",
+        reason: "Bank rejected the refund; re-dispatching",
+        operatorId: "operator-1",
+      });
+    }
+
+    // 下一轮重新派发：spy 改回 succeeded（publish 的即时付款在 fake 上
+    // 留的 intent 不是 succeeded，真实替身会拒退；sync 成功不写事件，
+    // 与「Stripe 确认成功」在显示上同一条路），三行都显示已退。
+    vi.spyOn(workerRouteState.gateway!, "refund").mockResolvedValue({
+      reference: "re_redispatched",
+      status: "succeeded",
+      createdAt: new Date("2027-01-11T09:01:00Z"),
+    });
+    await refundDispatchRule({ repo, payments: workerRouteState.gateway! })(
+      workerRouteState.clock!.now(),
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as AbandonmentVariationLoaderData;
+
+    expect(data.variationAbandonmentRefunds).toHaveLength(1);
+    const group = data.variationAbandonmentRefunds[0]!;
+    expect(group.amount).toEqual({
+      cents: 3000,
+      refundedCents: 3000,
+      processingCents: 0,
+      notAutoRefundedCents: 0,
+    });
+    expect(group.serviceFee).toEqual({
+      cents: 150,
+      refundedCents: 150,
+      processingCents: 0,
+      notAutoRefundedCents: 0,
+    });
+    expect(group.paymentFee).toEqual({
+      cents: 115,
+      refundedCents: 115,
+      processingCents: 0,
+      notAutoRefundedCents: 0,
+    });
+    expect(group.totalCents).toBe(3265);
+  });
+
+  it("放弃后再被取消（A2 被 Grab 后取消）：Variation 退款组与取消退款卡金额互不串（验收标准 4）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job } = await approveVariationThenAbandon(marketplace, 3000);
+    // Job 回 open 后 worker-2 重新 Grab（没有 Variation），Requester 取消
+    //：取消结算只拆「Grab 后取消」的两笔分录（Call-out Fee / Refund），
+    // memo 都不是 Refund Variation (Abandonment) 三个，组不再多出一组。
+    await marketplace.grab("worker-2", job.id);
+    await marketplace.cancelJob("requester-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as AbandonmentVariationLoaderData;
+
+    // Variation 退款组还是 A1 那一组：3000 / 150 / 115、合计 3265，
+    // 取消的 12000 退款不混进来。
+    expect(data.variationAbandonmentRefunds).toHaveLength(1);
+    const group = data.variationAbandonmentRefunds[0]!;
+    expect(group.amount).toEqual({
+      cents: 3000,
+      refundedCents: 0,
+      processingCents: 3000,
+      notAutoRefundedCents: 0,
+    });
+    expect(group.serviceFee?.cents).toBe(150);
+    expect(group.paymentFee?.cents).toBe(115);
+    expect(group.totalCents).toBe(3265);
+    // 取消退款卡是取消结算自己的数：A2 没签到（没有 Call-out Fee），
+    // 托管净额 12000（A1 的 Variation 已在放弃时退掉）全退；Service Fee
+    // 行是 FEE 净额 600（A1 退回的 150 已回到 FEE）。
+    expect(data.postGrabCancel).not.toBeNull();
+    expect(data.postGrabCancel!.refundCents).toBe(12000);
+    expect(data.postGrabCancel!.callOutFeeCents).toBe(0);
+    expect(data.postGrabCancel!.serviceFeeCents).toBe(600);
+  });
+
+  it("批准 Variation 后、开工后放弃（按 SECURED 净额退，没有 #3048 三条分录）：两组数据都是空数组，前任 Variation 不标已退款", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    await atCheckInOpen(workerRouteState.clock!, job, async () => {
+      await marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1]))],
+        location: CHECK_IN_LOCATION,
+      });
+      await marketplace.proposeVariation("worker-1", grabbed.id, {
+        amount: 3000,
+        note: { text: "Stairs", lang: "en" },
+      });
+      await marketplace.approveVariation("requester-1", grabbed.id);
+      // 推过 Time Window 开始时间再放弃：开工后放弃同样把 Assignment
+      // 写成 withdrawn 并带 abandonedAt，但钱按 SECURED 净额退，不写
+      // Refund Variation (Abandonment) 三条分录。
+      workerRouteState.clock!.advance(24 * 3600_000);
+      await marketplace.abandon("worker-1", grabbed.id);
+    });
+    const abandoned = (await workerRouteState.repo!.listAssignments()).find(
+      (candidate) => candidate.id === grabbed.id,
+    );
+    expect(abandoned?.status).toBe("withdrawn");
+    expect(abandoned?.abandonedAt).toBeDefined();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as AbandonmentVariationLoaderData;
+
+    // 放弃时刻对不上任何一组 Variation 退款分录：不出退款卡，那笔已批准
+    // 的 Variation 也不能被标成「已退款（工人开工前放弃）」。
+    expect(data.variationAbandonmentRefunds).toEqual([]);
+    expect(data.refundedVariationsOfPriorAssignments).toEqual([]);
+  });
+
+  it("只批准、没放弃的单（没有退款分录）：两组数据都是空数组（验收标准 5）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    await atCheckInOpen(workerRouteState.clock!, job, async () => {
+      await marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1]))],
+        location: CHECK_IN_LOCATION,
+      });
+      await marketplace.proposeVariation("worker-1", grabbed.id, {
+        amount: 3000,
+        note: { text: "Stairs", lang: "en" },
+      });
+      await marketplace.approveVariation("requester-1", grabbed.id);
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as AbandonmentVariationLoaderData;
+
+    // 批准过 Variation 但没放弃：没有退款分录就没有退款卡，前任行也
+    // 没有（Variation 还在当前 Assignment 名下）。
+    expect(data.variationAbandonmentRefunds).toEqual([]);
+    expect(data.refundedVariationsOfPriorAssignments).toEqual([]);
+  });
+
+  it("有放弃退款分录的单查库次数：listGatewayRefundOutcomes、listGatewayRefundParts 各恰好 1 次（#1876 同一口径）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job } = await approveVariationThenAbandon(marketplace, 3000);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const repoCounted = countingProxy(workerRouteState.repo!);
+    workerRouteState.repo = repoCounted.proxy;
+
+    await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    );
+
+    // 三行的网关状态按这一条查询的记录对账；条数不随行数或账本增长。
+    expect(repoCounted.calls.listGatewayRefundOutcomes).toBe(1);
+    expect(repoCounted.calls.listGatewayRefundParts).toBe(1);
+  });
+});
+
 // 待补付的下发（#2124，ADR 0018）：open 的单有 pending 的 Price Change
 // Top-up 时下发 { id, newPrice }，页面在旧价旁显示「待补付」、新价格与
 // 去付款链接；applied / Job 不是 open 不下发。
