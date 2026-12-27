@@ -9,34 +9,31 @@
 import enOrganizations from "../en/organizations";
 
 const zhCN: Record<keyof typeof enOrganizations, string> = {
-  // 导航标签例外（UAT4 X7，#2806）：译名表把 Organization 列为「保留英文」
-  // 管的是正文术语；导航标签位置窄、要让中文用户一眼认出，只有导航这一项
-  // 用中文。页面标题「我的 Organization」等其他地方不改。
   "organizations.nav": "企业",
-  "organizations.metaTitle": "我的 Organization · Worko",
-  "organizations.title": "我的 Organization",
-  "organizations.description": "你所属的 Organization 以及你在其中的角色。",
-  "organizations.empty": "你还没有加入任何 Organization",
+  "organizations.metaTitle": "我的企业 · Worko",
+  "organizations.title": "我的企业",
+  "organizations.description": "你所属的企业以及你在其中的角色。",
+  "organizations.empty": "你还没有加入任何企业",
   "organizations.role.admin": "管理员",
-  "organizations.role.member": "Member",
+  "organizations.role.member": "成员",
   "organizations.paymentMethodLink": "付款方式",
   "organizations.jobsLink": "工单",
   "organizations.membersLink": "成员",
-  "organizations.jobs.metaTitle": "Organization 工单 · Worko",
-  "organizations.jobs.title": "Organization 工单",
+  "organizations.jobs.metaTitle": "企业工单 · Worko",
+  "organizations.jobs.title": "企业工单",
   "organizations.jobs.description":
-    "这个 Organization 名下发布的全部工单，最新的在最前面。",
-  "organizations.jobs.empty": "这个 Organization 还没有工单",
-  "organizations.members.metaTitle": "Organization 成员 · Worko",
-  "organizations.members.title": "Organization 成员",
+    "这个企业名下发布的全部工单，最新的在最前面。",
+  "organizations.jobs.empty": "这个企业还没有工单",
+  "organizations.members.metaTitle": "企业成员 · Worko",
+  "organizations.members.title": "企业成员",
   "organizations.members.description":
-    "这个 Organization 的全部成员，可按手机号把已注册的发单方加进来。",
+    "这个企业的全部成员，可按手机号把已注册的发单方加进来。",
   "organizations.members.column.member": "成员",
   "organizations.members.column.phone": "手机号",
   "organizations.members.column.role": "角色",
   "organizations.members.column.actions": "操作",
   "organizations.members.noDisplayName": "未设置名称",
-  "organizations.members.empty": "这个 Organization 还没有成员",
+  "organizations.members.empty": "这个企业还没有成员",
   "organizations.members.remove": "移除",
   "organizations.members.removing": "移除中…",
   "organizations.members.add.heading": "添加成员",
@@ -49,7 +46,7 @@ const zhCN: Record<keyof typeof enOrganizations, string> = {
   "organizations.members.removed": "已移除成员",
   "organizations.members.error.alreadyMember": "该手机号已是成员",
   "organizations.members.error.addFailed":
-    "未能添加成员：请确认手机号已注册、对方是发单方，且还不是这个 Organization 的成员。",
+    "未能添加成员：请确认手机号已注册、对方是发单方，且还不是这个企业的成员。",
   "organizations.members.error.lastAdmin": "不能移除最后一个管理员",
   "organizations.members.error.removeFailed": "未能移除该成员。",
   "organizations.members.column.paymentLimit":
@@ -78,16 +75,16 @@ const zhCN: Record<keyof typeof enOrganizations, string> = {
     "管理员不受付款上限约束，不能设置或撤销",
   "organizations.members.error.limitFailed":
     "未能更新该成员的付款上限。",
-  "organizations.new.metaTitle": "注册 Organization · Worko",
-  "organizations.new.title": "注册 Organization",
+  "organizations.new.metaTitle": "注册企业 · Worko",
+  "organizations.new.title": "注册企业",
   "organizations.new.description":
-    "注册后你将成为这个 Organization 的管理员。",
-  "organizations.new.field.name": "Organization 名称",
+    "注册后你将成为这个企业的管理员。",
+  "organizations.new.field.name": "企业名称",
   "organizations.new.field.nzbn": "NZBN",
   "organizations.new.field.nzbnHelp": "13 位数字的新西兰商业编号（只校验格式）",
   "organizations.new.field.gstNumber": "GST 号（可空）",
   "organizations.new.field.gstNumberHelp": "8 或 9 位数字，已注册 GST 时填写",
-  "organizations.new.error.name": "请输入合法的 Organization 名称",
+  "organizations.new.error.name": "请输入合法的企业名称",
   "organizations.new.error.nzbn": "NZBN 必须是 13 位数字",
   "organizations.new.error.gstNumber": "GST 号必须是 8 或 9 位数字",
   "organizations.new.submit": "注册",

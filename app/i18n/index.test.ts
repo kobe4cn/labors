@@ -136,7 +136,7 @@ describe("i18n 字典", () => {
       "Jobs you and your Organizations have posted, newest first.",
     );
     expect(t("zh-CN", "requester.jobs.description")).toBe(
-      "你和所在 Organization 发布的工单，最新的在最前面。",
+      "你和所在企业发布的工单，最新的在最前面。",
     );
   });
 

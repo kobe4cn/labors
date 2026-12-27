@@ -1170,7 +1170,7 @@ describe("/requester/jobs/:jobId 渲染：待付款 / 支付失败的单金额�
     expect(badgeText(badge[0]!)).not.toContain("待付款");
     expect(html.match(/role="status"/g) ?? []).toHaveLength(1);
     expect((html.match(/正在扣款/g) ?? []).length).toBe(1);
-    expect(html).toContain("正在向 Organization 的付款方式扣款");
+    expect(html).toContain("正在向企业的付款方式扣款");
     expect(html).toContain("稍后自动更新");
     expect(payLinks(html)).toHaveLength(0);
     expect(textsOf(html, "a")).not.toContain("去付款");
@@ -3398,12 +3398,12 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     [
       "paymentNotAuthorized",
       "permission to use the Organization&#x27;s payment method to raise the price.",
-      "你没有使用 Organization 付款方式加价的权限。",
+      "你没有使用企业付款方式加价的权限。",
     ],
     [
       "paymentLimitExceeded",
       "Raising the price would exceed your per-job payment limit for the Organization.",
-      "加价后的总额超过你对 Organization 单张付款的上限。",
+      "加价后的总额超过你对企业单张付款的上限。",
     ],
   ])(
     "改价被拒（%s，#1137）：en / zh-CN 字段错误回显各自的文案",
