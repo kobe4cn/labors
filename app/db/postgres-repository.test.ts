@@ -89,6 +89,8 @@ import { commandsFor, type PublishJobCommand } from "../auth/commands";
 import { createOrganizations } from "../core/organization";
 import { JOB_OPENED_CHANNEL, notifyJobListChanged } from "./job-events";
 import { isUniqueViolationOn, PostgresRepository } from "./postgres-repository";
+import { currentAmbientTx } from "./ambient-transaction";
+import * as schema from "./schema";
 import { PostgresAuditLog } from "./postgres-audit-log";
 import { PostgresChatStore } from "./postgres-chat-store";
 import { PostgresTranslationCache } from "./postgres-translation-cache";
@@ -110,6 +112,11 @@ import {
   LEGAL_NAME_ENC,
   VISA_NUMBER_ENC,
 } from "../core/identity-verification-contract";
+import {
+  AuditEntryInvalidError,
+  type AuditAction,
+  type AuditEntry,
+} from "../core/audit-log";
 import { auditLogContract } from "../core/audit-log-contract";
 import { workerBanContract } from "../core/worker-ban-contract";
 import {
@@ -1255,6 +1262,122 @@ describePg("PostgresRepository 契约", () => {
     reset: () => truncateAll(pool),
   }));
 
+  // runAudited（#3173，语义同 #3099）：业务写经 currentAmbientTx() 与审计
+  // 行同事务提交；条目校验在 fn 返回之后做，审计插入失败连业务写一起
+  // 回滚；嵌套调用直接抛错且外层不留行。InMemory 不模拟事务，由合约覆盖。
+  describe("PostgresAuditLog.runAudited（#3099）", () => {
+    let log: PostgresAuditLog;
+
+    const auditEntry = (overrides: Partial<AuditEntry> = {}): AuditEntry => ({
+      actor: { kind: "user", userId: "operator-1" },
+      action: "identity.approve",
+      subject: { type: "user", id: "worker-1" },
+      object: null,
+      scopeOrganizationId: null,
+      reason: null,
+      ...overrides,
+    });
+
+    /** 业务写：经环境事务往 notifications 插一行（无外键，直接插）。 */
+    const writeBusinessRow = async (id: string): Promise<void> => {
+      await currentAmbientTx()!.insert(schema.notifications).values({
+        id,
+        userId: "audit-user-1",
+        kind: "jobGrabbed",
+        params: { jobId: "job-1" },
+        createdAt: new Date("2026-03-01T09:00:00.000Z"),
+      });
+    };
+
+    const notificationCount = async (id: string): Promise<number> =>
+      Number(
+        (
+          await pool.query<{ n: number }>(
+            "SELECT count(*)::int AS n FROM notifications WHERE id = $1",
+            [id],
+          )
+        ).rows[0]!.n,
+      );
+
+    const auditCount = async (action: string): Promise<number> =>
+      Number(
+        (
+          await pool.query<{ n: number }>(
+            "SELECT count(*)::int AS n FROM audit_log WHERE action = $1",
+            [action],
+          )
+        ).rows[0]!.n,
+      );
+
+    beforeEach(async () => {
+      await truncateAll(pool);
+      log = new PostgresAuditLog(pool);
+    });
+
+    it("fn 里经 currentAmbientTx 写的一行和审计行一起提交", async () => {
+      let fnRan = false;
+      const result = await log.runAudited(
+        (workerId) => [auditEntry({ subject: { type: "user", id: workerId } })],
+        async () => {
+          fnRan = true;
+          await writeBusinessRow("n-committed");
+          return "worker-1";
+        },
+      );
+      expect(fnRan).toBe(true);
+      expect(result).toBe("worker-1");
+      expect(await notificationCount("n-committed")).toBe(1);
+      expect(await auditCount("identity.approve")).toBe(1);
+      // 同一事务：两行的 xmin（写入事务号）相同，审计不能走另一个连接
+      const xmin = await pool.query<{ x: string }>(
+        "SELECT xmin::text AS x FROM notifications WHERE id = 'n-committed' UNION ALL SELECT xmin::text FROM audit_log",
+      );
+      expect(xmin.rows).toHaveLength(2);
+      expect(xmin.rows[0]!.x).toBe(xmin.rows[1]!.x);
+    });
+
+    it("fn 抛错：业务写和审计行都不在", async () => {
+      await expect(
+        log.runAudited(() => [auditEntry()], async () => {
+          await writeBusinessRow("n-fn-threw");
+          throw new Error("business boom");
+        }),
+      ).rejects.toThrow("business boom");
+      expect(await notificationCount("n-fn-threw")).toBe(0);
+      expect(await auditCount("identity.approve")).toBe(0);
+    });
+
+    it("审计插入失败（不在 AUDIT_ACTIONS 里的动作码）：fn 已执行，fn 写的行被回滚", async () => {
+      let fnRan = false;
+      await expect(
+        log.runAudited(
+          [auditEntry({ action: "not.an.action" as AuditAction })],
+          async () => {
+            fnRan = true;
+            await writeBusinessRow("n-invalid-action");
+            return "worker-1";
+          },
+        ),
+      ).rejects.toThrow(AuditEntryInvalidError);
+      // 校验发生在 fn 之后：fn 确实跑过、行确实写过，才谈得上被回滚
+      expect(fnRan).toBe(true);
+      expect(await notificationCount("n-invalid-action")).toBe(0);
+      expect(await auditCount("identity.approve")).toBe(0);
+    });
+
+    it("嵌套调用直接抛错，外层写的行也被回滚", async () => {
+      await expect(
+        log.runAudited(() => [auditEntry()], async () => {
+          await writeBusinessRow("n-outer");
+          await log.runAudited(() => [auditEntry()], async () => "inner");
+          return "outer";
+        }),
+      ).rejects.toThrow("runAudited 不能嵌套");
+      expect(await notificationCount("n-outer")).toBe(0);
+      expect(await auditCount("identity.approve")).toBe(0);
+    });
+  });
+
   // 合约里的 [from, to) 用例在 PG 上锁不住边界：now() 精度是微秒，读回的
   // occurredAt 被 JS Date 截到毫秒，拿它当 from/to 时严格与非严格比较
   // 结果一样。这里用原生 SQL 写入毫秒对齐的 occurred_at，让恰好等于
@@ -1324,7 +1447,7 @@ describePg("PostgresRepository 契约", () => {
     await truncateAll(pool);
   });
 
-  // fee_rate_schedules 只追加（触发器在迁移 0111 手写，不进 snapshot，
+  // fee_rate_schedules 只追加（触发器在迁移 0112 手写，不进 snapshot，
   // 只能靠用例锁住；ADR 0033 决定 3）：UPDATE 与 DELETE 都被拒，报错文本
   // fee_rate_schedules is append-only；追加（含同刻撤销）与 effectiveFeeRates
   // 读取不变；TRUNCATE 不触发行级触发器，清库不受影响。

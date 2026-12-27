@@ -57,6 +57,7 @@ import type { OpenPhaseConfig } from "../core/ports/open-phase";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { formResultOf } from "../form-result";
+import { isNetworkErrorResult, withNetworkError } from "../form-network-error";
 import { categoryDisplayName, t, type Lang } from "../i18n";
 import { detectContentLang } from "../i18n/content-lang";
 import { formatDateTime, localDayKey } from "../i18n/datetime";
@@ -585,6 +586,18 @@ export async function action({ request }: Route.ActionArgs) {
   }
 }
 
+// 网络中断留在原页（#3133，R6 JOB-039）：断网或响应丢失时浏览器 fetch 抛
+// TypeError，整页会跳 root 的 500 错误页、已填内容与确认步骤全部丢失；
+// 响应丢失那次服务端可能已按令牌建好 pendingPayment 单，换新令牌重试会
+// 再建一张。clientAction 把中断转成 { networkError: true } 结果（组件配合
+// 记住上一次结果、shouldRevalidate 配合不重跑 loader），重试沿用原
+// submissionToken，服务端按令牌去重（#1433）回到原单。服务端返回的
+// 403 / 校验错误 / redirect 原样抛出或返回，行为不变（写法同
+// worker.identity.tsx，#3082）。
+export async function clientAction({ serverAction }: Route.ClientActionArgs) {
+  return withNetworkError(serverAction);
+}
+
 export function meta({ loaderData }: Route.MetaArgs) {
   // loaderData 可能是 undefined（重定向 / 403 时框架不走本模块的 meta），回退 en。
   return [{ title: t(loaderData?.lang ?? "en", "requester.postJob.metaTitle") }];
@@ -655,6 +668,13 @@ export function shouldRevalidate({
   if (formAction === "/requester/address-lookup") {
     return false;
   }
+  // 网络中断（#3133）：中断结果按 200 处理、框架默认会重跑 loader，而
+  // 中断还在时 loader 的 .data GET 也失败，整页照样跳 500；而且重跑会让
+  // loader 生成新 submissionToken，确认步骤带着新令牌重试，服务端去重
+  // 挡不住、会再建一张待付款单。返回 false 留在原页，重试沿用原令牌。
+  if (isNetworkErrorResult(actionResult)) {
+    return false;
+  }
   // Organization 发布失败（#1435，验收 3）：4xx / 402 的 action 结果默认
   // 不重跑 loader，主表单会沿用失败那次的提交令牌——结果里带 orgError /
   // orgPaymentFailed 时强制重跑，换成 loader 新生成的令牌，重试才不会被
@@ -683,16 +703,27 @@ export default function RequesterNewJobPage() {
     credentialTypes,
     organizations,
   } = useLoaderData<typeof loader>();
-  const actionData = useActionData<typeof action>();
+  const actionData = useActionData<typeof clientAction>();
   const navigation = useNavigation();
   const submitting =
     navigation.state === "submitting" && navigation.formMethod === "POST";
 
+  // 网络中断（#3133）：中断结果不带 review / values / errors，照它渲染会
+  // 把确认步骤换回主表单——主表单重挂载，字段值全部丢回初值。记住上一
+  // 次非中断的 actionData，中断时继续以它渲染（ReviewStep 树中位置不变、
+  // 不重挂载，隐藏字段 review.submissionToken 沿用原值）。render-phase
+  // setState 写法与下面 cleared 的重置同款；actionData 变回非中断结果
+  //（重试成功 / 新的 400）时换回最新值。
+  const [displayedResult, setDisplayedResult] = useState(actionData);
+  if (displayedResult !== actionData && !isNetworkErrorResult(actionData)) {
+    setDisplayedResult(actionData);
+  }
+  const networkError = isNetworkErrorResult(actionData);
   // actionData 是 400（errors + values）、503（paymentsUnavailable）、确认
   // 步骤（review）与返回修改（values，200）的并集，先确认是对象再 in 收窄：
   // 历史上 action 返回过裸 Response / 非对象值，in 对它们抛 TypeError 会把
   // 页面变成 500（#226）。
-  const formResult = formResultOf(actionData);
+  const formResult = formResultOf(displayedResult);
   // 400 的 values 与 edit 步骤的 edit 都回填表单（同一形状，两个入口）。
   // 送货字段（#598）与 dropoffLookupId（#1833）是 Partial：
   // readPublishFormValues 只在 delivery 类读取，别的 Category 回填里没有
@@ -785,18 +816,19 @@ export default function RequesterNewJobPage() {
   ): string => values?.[field] ?? prefill?.[field] ?? fallback;
   // 这次 actionData 之后用户改过的字段（#2424）：400 回包的错误只来自上
   // 一次提交，改了字段就立即不再显示这个字段的错误，不用等下一次提交。
-  // actionData 的引用只在新的 action 返回时才变，按引用比较、渲染期重置
-  //（React 的 render-phase update，同一组件内条件触发）：下一次提交返回
-  // 新 actionData 时清空，新错误按新结果显示。
+  // displayedResult 的引用只在新的非中断 action 返回时才变，按引用比较、
+  // 渲染期重置（React 的 render-phase update，同一组件内条件触发）：下一
+  // 次提交返回新 actionData 时清空，新错误按新结果显示。键在 displayedResult
+  // 而不是 actionData：网络中断（#3133）时结果停在上一次的，不重置。
   const [cleared, setCleared] = useState<{
-    source: typeof actionData;
+    source: typeof displayedResult;
     fields: PublishErrorField[];
-  }>({ source: actionData, fields: [] });
-  if (cleared.source !== actionData) {
-    setCleared({ source: actionData, fields: [] });
+  }>({ source: displayedResult, fields: [] });
+  if (cleared.source !== displayedResult) {
+    setCleared({ source: displayedResult, fields: [] });
   }
   const changedFields =
-    cleared.source === actionData ? cleared.fields : [];
+    cleared.source === displayedResult ? cleared.fields : [];
   const markChanged = (field: PublishErrorField) => {
     setCleared(({ source, fields }) => ({
       source,
@@ -964,7 +996,12 @@ export default function RequesterNewJobPage() {
           title={t(lang, "requester.postJob.title")}
           description={t(lang, "requester.postJob.description")}
         />
+        {/* 网络中断（#3133）：确认步骤的「发布」中断后留在本步骤（组件
+            不重挂载、隐藏令牌不变，再点一次即按原令牌重试），提示由
+            ReviewStep 紧贴「发布」按钮渲染（手机上按钮在页底，提示放页头
+            下点完落在视口外）。 */}
         <ReviewStep
+          networkError={networkError}
           lang={lang}
           paymentsAvailable={paymentsAvailable}
           testPaymentMode={testPaymentMode}
@@ -1640,6 +1677,19 @@ export default function RequesterNewJobPage() {
               {t(lang, "requester.postJob.testPayment.body")}
             </Alert>
           )}
+          {/* 网络中断（#3133）：第一步「确认并付款」的中断让主表单留在原地
+              （受控 / 非受控字段都保留），提示紧贴按钮之上——手机上按钮在
+              长表单底部，放页头下点完看不到。确认步骤与主表单互斥渲染，
+              两处 testid 相同不会同时出现。 */}
+          {networkError && (
+            <p
+              role="alert"
+              data-testid="post-job-network-error"
+              className="text-sm text-destructive"
+            >
+              {t(lang, "common.error.network")}
+            </p>
+          )}
           {paymentsAvailable ? (
             <Button
               type="submit"
@@ -1746,6 +1796,7 @@ function ReviewRow({ label, value }: { label: string; value: string }) {
  * 查不到的 Job 对所有 Worker 不可见——只提示、不拦发布）。
  */
 function ReviewStep({
+  networkError,
   lang,
   paymentsAvailable,
   testPaymentMode,
@@ -1761,6 +1812,8 @@ function ReviewStep({
   submitting,
   priceLabels,
 }: {
+  /** 「发布」网络中断（#3133）：提示紧贴「发布」按钮之上。 */
+  networkError: boolean;
   lang: Lang;
   paymentsAvailable: boolean;
   /** 「测试支付」提示只在测试模式显示（#1181，语义同表单页）。 */
@@ -2018,6 +2071,15 @@ function ReviewStep({
           />
         )}
       </Field>
+      {networkError && (
+        <p
+          role="alert"
+          data-testid="post-job-network-error"
+          className="text-sm text-destructive"
+        >
+          {t(lang, "common.error.network")}
+        </p>
+      )}
       {paymentsAvailable ? (
         <>
           <div className="flex flex-col gap-3 sm:flex-row">

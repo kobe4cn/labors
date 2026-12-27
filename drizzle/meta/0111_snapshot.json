@@ -1,5 +1,5 @@
 {
-  "id": "de6a4880-f038-440c-bf1c-6d98b7339fc4",
+  "id": "4453e36d-7658-4f09-8205-cd5aee890eda",
   "prevId": "60174194-8a6a-4b48-bfb2-cf75118aeeff",
   "version": "7",
   "dialect": "postgresql",
@@ -63,37 +63,37 @@
             }
           ],
           "isUnique": true,
-          "with": {},
+          "concurrently": false,
           "method": "btree",
-          "concurrently": false
+          "with": {}
         }
       },
       "foreignKeys": {
         "additional_bonuses_worker_id_users_id_fk": {
           "name": "additional_bonuses_worker_id_users_id_fk",
           "tableFrom": "additional_bonuses",
+          "tableTo": "users",
           "columnsFrom": [
             "worker_id"
           ],
-          "tableTo": "users",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         },
         "additional_bonuses_operator_id_users_id_fk": {
           "name": "additional_bonuses_operator_id_users_id_fk",
           "tableFrom": "additional_bonuses",
+          "tableTo": "users",
           "columnsFrom": [
             "operator_id"
           ],
-          "tableTo": "users",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
@@ -301,10 +301,10 @@
             }
           ],
           "isUnique": true,
-          "with": {},
-          "method": "btree",
           "where": "abandoned_at IS NULL AND no_show_at IS NULL",
-          "concurrently": false
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         },
         "assignments_auto_grabbed_at_idx": {
           "name": "assignments_auto_grabbed_at_idx",
@@ -317,10 +317,31 @@
             }
           ],
           "isUnique": false,
-          "with": {},
-          "method": "btree",
           "where": "auto_grabbed_at IS NOT NULL",
-          "concurrently": false
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "assignments_job_id_seq_idx": {
+          "name": "assignments_job_id_seq_idx",
+          "columns": [
+            {
+              "expression": "job_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "seq",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {},
@@ -328,10 +349,10 @@
       "uniqueConstraints": {
         "assignments_seq_unique": {
           "name": "assignments_seq_unique",
+          "nullsNotDistinct": false,
           "columns": [
             "seq"
-          ],
-          "nullsNotDistinct": false
+          ]
         }
       },
       "policies": {},
@@ -423,9 +444,9 @@
             }
           ],
           "isUnique": false,
-          "with": {},
+          "concurrently": false,
           "method": "btree",
-          "concurrently": false
+          "with": {}
         },
         "audit_log_actor_user_id_occurred_at_idx": {
           "name": "audit_log_actor_user_id_occurred_at_idx",
@@ -444,9 +465,9 @@
             }
           ],
           "isUnique": false,
-          "with": {},
+          "concurrently": false,
           "method": "btree",
-          "concurrently": false
+          "with": {}
         },
         "audit_log_subject_id_occurred_at_idx": {
           "name": "audit_log_subject_id_occurred_at_idx",
@@ -465,9 +486,9 @@
             }
           ],
           "isUnique": false,
-          "with": {},
+          "concurrently": false,
           "method": "btree",
-          "concurrently": false
+          "with": {}
         },
         "audit_log_action_occurred_at_idx": {
           "name": "audit_log_action_occurred_at_idx",
@@ -486,9 +507,9 @@
             }
           ],
           "isUnique": false,
-          "with": {},
+          "concurrently": false,
           "method": "btree",
-          "concurrently": false
+          "with": {}
         }
       },
       "foreignKeys": {},
@@ -675,15 +696,15 @@
         "auto_grab_rules_user_id_users_id_fk": {
           "name": "auto_grab_rules_user_id_users_id_fk",
           "tableFrom": "auto_grab_rules",
+          "tableTo": "users",
           "columnsFrom": [
             "user_id"
           ],
-          "tableTo": "users",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
@@ -778,9 +799,9 @@
             }
           ],
           "isUnique": false,
-          "with": {},
+          "concurrently": false,
           "method": "btree",
-          "concurrently": false
+          "with": {}
         }
       },
       "foreignKeys": {},
@@ -1005,24 +1026,24 @@
             }
           ],
           "isUnique": false,
-          "with": {},
+          "concurrently": false,
           "method": "btree",
-          "concurrently": false
+          "with": {}
         }
       },
       "foreignKeys": {
         "category_fee_changes_category_id_categories_id_fk": {
           "name": "category_fee_changes_category_id_categories_id_fk",
           "tableFrom": "category_fee_changes",
+          "tableTo": "categories",
           "columnsFrom": [
             "category_id"
           ],
-          "tableTo": "categories",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
@@ -1089,9 +1110,9 @@
             }
           ],
           "isUnique": false,
-          "with": {},
+          "concurrently": false,
           "method": "btree",
-          "concurrently": false
+          "with": {}
         }
       },
       "foreignKeys": {},
@@ -1099,10 +1120,10 @@
       "uniqueConstraints": {
         "chat_messages_seq_unique": {
           "name": "chat_messages_seq_unique",
+          "nullsNotDistinct": false,
           "columns": [
             "seq"
-          ],
-          "nullsNotDistinct": false
+          ]
         }
       },
       "policies": {},
@@ -1233,34 +1254,34 @@
             }
           ],
           "isUnique": false,
-          "with": {},
+          "concurrently": false,
           "method": "btree",
-          "concurrently": false
+          "with": {}
         }
       },
       "foreignKeys": {
         "dispute_loss_events_assignment_id_assignments_id_fk": {
           "name": "dispute_loss_events_assignment_id_assignments_id_fk",
           "tableFrom": "dispute_loss_events",
+          "tableTo": "assignments",
           "columnsFrom": [
             "assignment_id"
           ],
-          "tableTo": "assignments",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {
         "dispute_loss_events_seq_unique": {
           "name": "dispute_loss_events_seq_unique",
+          "nullsNotDistinct": false,
           "columns": [
             "seq"
-          ],
-          "nullsNotDistinct": false
+          ]
         }
       },
       "policies": {},
@@ -1338,24 +1359,24 @@
             }
           ],
           "isUnique": false,
-          "with": {},
+          "concurrently": false,
           "method": "btree",
-          "concurrently": false
+          "with": {}
         }
       },
       "foreignKeys": {
         "dispute_verdict_rejections_assignment_id_assignments_id_fk": {
           "name": "dispute_verdict_rejections_assignment_id_assignments_id_fk",
           "tableFrom": "dispute_verdict_rejections",
+          "tableTo": "assignments",
           "columnsFrom": [
             "assignment_id"
           ],
-          "tableTo": "assignments",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
@@ -1493,25 +1514,25 @@
         "disputes_assignment_id_assignments_id_fk": {
           "name": "disputes_assignment_id_assignments_id_fk",
           "tableFrom": "disputes",
+          "tableTo": "assignments",
           "columnsFrom": [
             "assignment_id"
           ],
-          "tableTo": "assignments",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {
         "disputes_seq_unique": {
           "name": "disputes_seq_unique",
+          "nullsNotDistinct": false,
           "columns": [
             "seq"
-          ],
-          "nullsNotDistinct": false
+          ]
         }
       },
       "policies": {},
@@ -1585,15 +1606,15 @@
           "primaryKey": false,
           "notNull": true,
           "identity": {
+            "type": "always",
             "name": "fee_rate_schedules_seq_seq",
+            "schema": "public",
             "increment": "1",
+            "startWith": "1",
             "minValue": "1",
             "maxValue": "9223372036854775807",
-            "startWith": "1",
             "cache": "1",
-            "cycle": false,
-            "schema": "public",
-            "type": "always"
+            "cycle": false
           }
         }
       },
@@ -1615,9 +1636,9 @@
             }
           ],
           "isUnique": false,
-          "with": {},
+          "concurrently": false,
           "method": "btree",
-          "concurrently": false
+          "with": {}
         }
       },
       "foreignKeys": {},
@@ -1773,10 +1794,10 @@
             }
           ],
           "isUnique": true,
-          "with": {},
-          "method": "btree",
           "where": "voided_at is null",
-          "concurrently": false
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         },
         "gateway_refund_parts_reference_idx": {
           "name": "gateway_refund_parts_reference_idx",
@@ -1789,24 +1810,24 @@
             }
           ],
           "isUnique": false,
-          "with": {},
+          "concurrently": false,
           "method": "btree",
-          "concurrently": false
+          "with": {}
         }
       },
       "foreignKeys": {
         "gateway_refund_parts_ledger_entry_id_ledger_entries_id_fk": {
           "name": "gateway_refund_parts_ledger_entry_id_ledger_entries_id_fk",
           "tableFrom": "gateway_refund_parts",
+          "tableTo": "ledger_entries",
           "columnsFrom": [
             "ledger_entry_id"
           ],
-          "tableTo": "ledger_entries",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
@@ -1879,25 +1900,25 @@
         "gateway_refund_registrations_ledger_entry_id_ledger_entries_id_fk": {
           "name": "gateway_refund_registrations_ledger_entry_id_ledger_entries_id_fk",
           "tableFrom": "gateway_refund_registrations",
+          "tableTo": "ledger_entries",
           "columnsFrom": [
             "ledger_entry_id"
           ],
-          "tableTo": "ledger_entries",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {
         "gateway_refund_registrations_refund_id_unique": {
           "name": "gateway_refund_registrations_refund_id_unique",
+          "nullsNotDistinct": false,
           "columns": [
             "refund_id"
-          ],
-          "nullsNotDistinct": false
+          ]
         }
       },
       "policies": {},
@@ -1956,15 +1977,15 @@
         "gateway_refund_shortfalls_ledger_entry_id_ledger_entries_id_fk": {
           "name": "gateway_refund_shortfalls_ledger_entry_id_ledger_entries_id_fk",
           "tableFrom": "gateway_refund_shortfalls",
+          "tableTo": "ledger_entries",
           "columnsFrom": [
             "ledger_entry_id"
           ],
-          "tableTo": "ledger_entries",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
@@ -2038,24 +2059,24 @@
             }
           ],
           "isUnique": false,
-          "with": {},
+          "concurrently": false,
           "method": "btree",
-          "concurrently": false
+          "with": {}
         }
       },
       "foreignKeys": {
         "gateway_refund_voids_ledger_entry_id_ledger_entries_id_fk": {
           "name": "gateway_refund_voids_ledger_entry_id_ledger_entries_id_fk",
           "tableFrom": "gateway_refund_voids",
+          "tableTo": "ledger_entries",
           "columnsFrom": [
             "ledger_entry_id"
           ],
-          "tableTo": "ledger_entries",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
@@ -2123,10 +2144,10 @@
             }
           ],
           "isUnique": true,
-          "with": {},
-          "method": "btree",
           "where": "voided_at is null",
-          "concurrently": false
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         },
         "gateway_refunds_reference_idx": {
           "name": "gateway_refunds_reference_idx",
@@ -2139,24 +2160,24 @@
             }
           ],
           "isUnique": false,
-          "with": {},
+          "concurrently": false,
           "method": "btree",
-          "concurrently": false
+          "with": {}
         }
       },
       "foreignKeys": {
         "gateway_refunds_ledger_entry_id_ledger_entries_id_fk": {
           "name": "gateway_refunds_ledger_entry_id_ledger_entries_id_fk",
           "tableFrom": "gateway_refunds",
+          "tableTo": "ledger_entries",
           "columnsFrom": [
             "ledger_entry_id"
           ],
-          "tableTo": "ledger_entries",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
@@ -2230,25 +2251,25 @@
         "guarantee_offline_transfers_ledger_entry_id_ledger_entries_id_fk": {
           "name": "guarantee_offline_transfers_ledger_entry_id_ledger_entries_id_fk",
           "tableFrom": "guarantee_offline_transfers",
+          "tableTo": "ledger_entries",
           "columnsFrom": [
             "ledger_entry_id"
           ],
-          "tableTo": "ledger_entries",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {
         "guarantee_offline_transfers_ledger_entry_id_unique": {
           "name": "guarantee_offline_transfers_ledger_entry_id_unique",
+          "nullsNotDistinct": false,
           "columns": [
             "ledger_entry_id"
-          ],
-          "nullsNotDistinct": false
+          ]
         }
       },
       "policies": {},
@@ -2294,15 +2315,15 @@
         "job_open_phases_job_id_jobs_id_fk": {
           "name": "job_open_phases_job_id_jobs_id_fk",
           "tableFrom": "job_open_phases",
+          "tableTo": "jobs",
           "columnsFrom": [
             "job_id"
           ],
-          "tableTo": "jobs",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
@@ -2383,25 +2404,25 @@
         "job_payments_job_id_jobs_id_fk": {
           "name": "job_payments_job_id_jobs_id_fk",
           "tableFrom": "job_payments",
+          "tableTo": "jobs",
           "columnsFrom": [
             "job_id"
           ],
-          "tableTo": "jobs",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {
         "job_payments_payment_intent_id_unique": {
           "name": "job_payments_payment_intent_id_unique",
+          "nullsNotDistinct": false,
           "columns": [
             "payment_intent_id"
-          ],
-          "nullsNotDistinct": false
+          ]
         }
       },
       "policies": {},
@@ -2445,15 +2466,15 @@
         "job_photos_job_id_jobs_id_fk": {
           "name": "job_photos_job_id_jobs_id_fk",
           "tableFrom": "job_photos",
+          "tableTo": "jobs",
           "columnsFrom": [
             "job_id"
           ],
-          "tableTo": "jobs",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {
@@ -2468,10 +2489,10 @@
       "uniqueConstraints": {
         "job_photos_ref_unique": {
           "name": "job_photos_ref_unique",
+          "nullsNotDistinct": false,
           "columns": [
             "ref"
-          ],
-          "nullsNotDistinct": false
+          ]
         }
       },
       "policies": {},
@@ -2525,37 +2546,37 @@
             }
           ],
           "isUnique": false,
-          "with": {},
+          "concurrently": false,
           "method": "btree",
-          "concurrently": false
+          "with": {}
         }
       },
       "foreignKeys": {
         "job_push_deliveries_job_id_jobs_id_fk": {
           "name": "job_push_deliveries_job_id_jobs_id_fk",
           "tableFrom": "job_push_deliveries",
+          "tableTo": "jobs",
           "columnsFrom": [
             "job_id"
           ],
-          "tableTo": "jobs",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         },
         "job_push_deliveries_worker_id_users_id_fk": {
           "name": "job_push_deliveries_worker_id_users_id_fk",
           "tableFrom": "job_push_deliveries",
+          "tableTo": "users",
           "columnsFrom": [
             "worker_id"
           ],
-          "tableTo": "users",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {
@@ -2812,10 +2833,10 @@
             }
           ],
           "isUnique": true,
-          "with": {},
-          "method": "btree",
           "where": "submission_token IS NOT NULL",
-          "concurrently": false
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         },
         "jobs_open_seq_idx": {
           "name": "jobs_open_seq_idx",
@@ -2828,35 +2849,56 @@
             }
           ],
           "isUnique": false,
-          "with": {},
-          "method": "btree",
           "where": "status = 'open'",
-          "concurrently": false
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "jobs_published_at_id_idx": {
+          "name": "jobs_published_at_id_idx",
+          "columns": [
+            {
+              "expression": "published_at",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "first"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
         "jobs_category_id_categories_id_fk": {
           "name": "jobs_category_id_categories_id_fk",
           "tableFrom": "jobs",
+          "tableTo": "categories",
           "columnsFrom": [
             "category_id"
           ],
-          "tableTo": "categories",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {
         "jobs_seq_unique": {
           "name": "jobs_seq_unique",
+          "nullsNotDistinct": false,
           "columns": [
             "seq"
-          ],
-          "nullsNotDistinct": false
+          ]
         }
       },
       "policies": {},
@@ -2922,10 +2964,10 @@
       "uniqueConstraints": {
         "ledger_entries_seq_unique": {
           "name": "ledger_entries_seq_unique",
+          "nullsNotDistinct": false,
           "columns": [
             "seq"
-          ],
-          "nullsNotDistinct": false
+          ]
         }
       },
       "policies": {},
@@ -2985,24 +3027,24 @@
             }
           ],
           "isUnique": false,
-          "with": {},
+          "concurrently": false,
           "method": "btree",
-          "concurrently": false
+          "with": {}
         }
       },
       "foreignKeys": {
         "no_show_verdict_events_assignment_id_assignments_id_fk": {
           "name": "no_show_verdict_events_assignment_id_assignments_id_fk",
           "tableFrom": "no_show_verdict_events",
+          "tableTo": "assignments",
           "columnsFrom": [
             "assignment_id"
           ],
-          "tableTo": "assignments",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
@@ -3081,9 +3123,9 @@
             }
           ],
           "isUnique": false,
-          "with": {},
+          "concurrently": false,
           "method": "btree",
-          "concurrently": false
+          "with": {}
         }
       },
       "foreignKeys": {},
@@ -3091,10 +3133,10 @@
       "uniqueConstraints": {
         "notifications_seq_unique": {
           "name": "notifications_seq_unique",
+          "nullsNotDistinct": false,
           "columns": [
             "seq"
-          ],
-          "nullsNotDistinct": false
+          ]
         }
       },
       "policies": {},
@@ -3185,46 +3227,46 @@
         "organization_members_org_id_organizations_id_fk": {
           "name": "organization_members_org_id_organizations_id_fk",
           "tableFrom": "organization_members",
+          "tableTo": "organizations",
           "columnsFrom": [
             "org_id"
           ],
-          "tableTo": "organizations",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         },
         "organization_members_user_id_users_id_fk": {
           "name": "organization_members_user_id_users_id_fk",
           "tableFrom": "organization_members",
+          "tableTo": "users",
           "columnsFrom": [
             "user_id"
           ],
-          "tableTo": "users",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {
         "organization_members_seq_unique": {
           "name": "organization_members_seq_unique",
+          "nullsNotDistinct": false,
           "columns": [
             "seq"
-          ],
-          "nullsNotDistinct": false
+          ]
         },
         "organization_members_org_user_unique": {
           "name": "organization_members_org_user_unique",
+          "nullsNotDistinct": false,
           "columns": [
             "org_id",
             "user_id"
-          ],
-          "nullsNotDistinct": false
+          ]
         }
       },
       "policies": {},
@@ -3299,10 +3341,10 @@
       "uniqueConstraints": {
         "organizations_seq_unique": {
           "name": "organizations_seq_unique",
+          "nullsNotDistinct": false,
           "columns": [
             "seq"
-          ],
-          "nullsNotDistinct": false
+          ]
         }
       },
       "policies": {},
@@ -3420,45 +3462,45 @@
         "payout_line_results_payout_line_id_payout_lines_id_fk": {
           "name": "payout_line_results_payout_line_id_payout_lines_id_fk",
           "tableFrom": "payout_line_results",
+          "tableTo": "payout_lines",
           "columnsFrom": [
             "payout_line_id"
           ],
-          "tableTo": "payout_lines",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         },
         "payout_line_results_operator_id_users_id_fk": {
           "name": "payout_line_results_operator_id_users_id_fk",
           "tableFrom": "payout_line_results",
+          "tableTo": "users",
           "columnsFrom": [
             "operator_id"
           ],
-          "tableTo": "users",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {
         "payout_line_results_seq_unique": {
           "name": "payout_line_results_seq_unique",
+          "nullsNotDistinct": false,
           "columns": [
             "seq"
-          ],
-          "nullsNotDistinct": false
+          ]
         },
         "payout_line_results_payout_line_id_unique": {
           "name": "payout_line_results_payout_line_id_unique",
+          "nullsNotDistinct": false,
           "columns": [
             "payout_line_id"
-          ],
-          "nullsNotDistinct": false
+          ]
         }
       },
       "policies": {},
@@ -3559,48 +3601,48 @@
             }
           ],
           "isUnique": false,
-          "with": {},
+          "concurrently": false,
           "method": "btree",
-          "concurrently": false
+          "with": {}
         }
       },
       "foreignKeys": {
         "payout_lines_payout_id_payouts_id_fk": {
           "name": "payout_lines_payout_id_payouts_id_fk",
           "tableFrom": "payout_lines",
+          "tableTo": "payouts",
           "columnsFrom": [
             "payout_id"
           ],
-          "tableTo": "payouts",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         },
         "payout_lines_worker_id_users_id_fk": {
           "name": "payout_lines_worker_id_users_id_fk",
           "tableFrom": "payout_lines",
+          "tableTo": "users",
           "columnsFrom": [
             "worker_id"
           ],
-          "tableTo": "users",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {
         "payout_lines_payout_id_line_no_unique": {
           "name": "payout_lines_payout_id_line_no_unique",
+          "nullsNotDistinct": false,
           "columns": [
             "payout_id",
             "line_no"
-          ],
-          "nullsNotDistinct": false
+          ]
         }
       },
       "policies": {},
@@ -3665,10 +3707,10 @@
       "uniqueConstraints": {
         "payouts_seq_unique": {
           "name": "payouts_seq_unique",
+          "nullsNotDistinct": false,
           "columns": [
             "seq"
-          ],
-          "nullsNotDistinct": false
+          ]
         }
       },
       "policies": {},
@@ -3740,42 +3782,42 @@
             }
           ],
           "isUnique": false,
-          "with": {},
+          "concurrently": false,
           "method": "btree",
-          "concurrently": false
+          "with": {}
         }
       },
       "foreignKeys": {
         "ratings_assignment_id_assignments_id_fk": {
           "name": "ratings_assignment_id_assignments_id_fk",
           "tableFrom": "ratings",
+          "tableTo": "assignments",
           "columnsFrom": [
             "assignment_id"
           ],
-          "tableTo": "assignments",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {
         "ratings_seq_unique": {
           "name": "ratings_seq_unique",
+          "nullsNotDistinct": false,
           "columns": [
             "seq"
-          ],
-          "nullsNotDistinct": false
+          ]
         },
         "ratings_assignment_rater_side_unique": {
           "name": "ratings_assignment_rater_side_unique",
+          "nullsNotDistinct": false,
           "columns": [
             "assignment_id",
             "rater_side"
-          ],
-          "nullsNotDistinct": false
+          ]
         }
       },
       "policies": {},
@@ -3849,38 +3891,38 @@
         "recovery_actions_worker_id_users_id_fk": {
           "name": "recovery_actions_worker_id_users_id_fk",
           "tableFrom": "recovery_actions",
+          "tableTo": "users",
           "columnsFrom": [
             "worker_id"
           ],
-          "tableTo": "users",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         },
         "recovery_actions_operator_id_users_id_fk": {
           "name": "recovery_actions_operator_id_users_id_fk",
           "tableFrom": "recovery_actions",
+          "tableTo": "users",
           "columnsFrom": [
             "operator_id"
           ],
-          "tableTo": "users",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {
         "recovery_actions_seq_unique": {
           "name": "recovery_actions_seq_unique",
+          "nullsNotDistinct": false,
           "columns": [
             "seq"
-          ],
-          "nullsNotDistinct": false
+          ]
         }
       },
       "policies": {},
@@ -3943,24 +3985,24 @@
             }
           ],
           "isUnique": true,
-          "with": {},
+          "concurrently": false,
           "method": "btree",
-          "concurrently": false
+          "with": {}
         }
       },
       "foreignKeys": {
         "requester_worker_marks_worker_id_users_id_fk": {
           "name": "requester_worker_marks_worker_id_users_id_fk",
           "tableFrom": "requester_worker_marks",
+          "tableTo": "users",
           "columnsFrom": [
             "worker_id"
           ],
-          "tableTo": "users",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
@@ -4173,10 +4215,10 @@
             }
           ],
           "isUnique": true,
-          "with": {},
-          "method": "btree",
           "where": "kind = 'price_change' and status = 'pending'",
-          "concurrently": false
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         },
         "top_ups_variation_pending_unique": {
           "name": "top_ups_variation_pending_unique",
@@ -4195,55 +4237,55 @@
             }
           ],
           "isUnique": true,
-          "with": {},
-          "method": "btree",
           "where": "kind = 'variation' and status = 'pending'",
-          "concurrently": false
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
         "top_ups_job_id_jobs_id_fk": {
           "name": "top_ups_job_id_jobs_id_fk",
           "tableFrom": "top_ups",
+          "tableTo": "jobs",
           "columnsFrom": [
             "job_id"
           ],
-          "tableTo": "jobs",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         },
         "top_ups_assignment_id_assignments_id_fk": {
           "name": "top_ups_assignment_id_assignments_id_fk",
           "tableFrom": "top_ups",
+          "tableTo": "assignments",
           "columnsFrom": [
             "assignment_id"
           ],
-          "tableTo": "assignments",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {
         "top_ups_seq_unique": {
           "name": "top_ups_seq_unique",
+          "nullsNotDistinct": false,
           "columns": [
             "seq"
-          ],
-          "nullsNotDistinct": false
+          ]
         },
         "top_ups_payment_intent_id_unique": {
           "name": "top_ups_payment_intent_id_unique",
+          "nullsNotDistinct": false,
           "columns": [
             "payment_intent_id"
-          ],
-          "nullsNotDistinct": false
+          ]
         }
       },
       "policies": {},
@@ -4333,17 +4375,17 @@
       "uniqueConstraints": {
         "users_seq_unique": {
           "name": "users_seq_unique",
+          "nullsNotDistinct": false,
           "columns": [
             "seq"
-          ],
-          "nullsNotDistinct": false
+          ]
         },
         "users_phone_unique": {
           "name": "users_phone_unique",
+          "nullsNotDistinct": false,
           "columns": [
             "phone"
-          ],
-          "nullsNotDistinct": false
+          ]
         }
       },
       "policies": {},
@@ -4473,9 +4515,9 @@
             }
           ],
           "isUnique": false,
-          "with": {},
+          "concurrently": false,
           "method": "btree",
-          "concurrently": false
+          "with": {}
         },
         "warranty_claims_one_open_per_assignment": {
           "name": "warranty_claims_one_open_per_assignment",
@@ -4488,35 +4530,35 @@
             }
           ],
           "isUnique": true,
-          "with": {},
-          "method": "btree",
           "where": "status in ('open', 'accepted', 'repairSubmitted', 'reassigned')",
-          "concurrently": false
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
         "warranty_claims_assignment_id_assignments_id_fk": {
           "name": "warranty_claims_assignment_id_assignments_id_fk",
           "tableFrom": "warranty_claims",
+          "tableTo": "assignments",
           "columnsFrom": [
             "assignment_id"
           ],
-          "tableTo": "assignments",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {
         "warranty_claims_seq_unique": {
           "name": "warranty_claims_seq_unique",
+          "nullsNotDistinct": false,
           "columns": [
             "seq"
-          ],
-          "nullsNotDistinct": false
+          ]
         }
       },
       "policies": {},
@@ -4624,45 +4666,45 @@
         "warranty_disputes_claim_id_warranty_claims_id_fk": {
           "name": "warranty_disputes_claim_id_warranty_claims_id_fk",
           "tableFrom": "warranty_disputes",
+          "tableTo": "warranty_claims",
           "columnsFrom": [
             "claim_id"
           ],
-          "tableTo": "warranty_claims",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         },
         "warranty_disputes_assignment_id_assignments_id_fk": {
           "name": "warranty_disputes_assignment_id_assignments_id_fk",
           "tableFrom": "warranty_disputes",
+          "tableTo": "assignments",
           "columnsFrom": [
             "assignment_id"
           ],
-          "tableTo": "assignments",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {
         "warranty_disputes_seq_unique": {
           "name": "warranty_disputes_seq_unique",
+          "nullsNotDistinct": false,
           "columns": [
             "seq"
-          ],
-          "nullsNotDistinct": false
+          ]
         },
         "warranty_disputes_claim_id_unique": {
           "name": "warranty_disputes_claim_id_unique",
+          "nullsNotDistinct": false,
           "columns": [
             "claim_id"
-          ],
-          "nullsNotDistinct": false
+          ]
         }
       },
       "policies": {},
@@ -4727,9 +4769,9 @@
             }
           ],
           "isUnique": false,
-          "with": {},
+          "concurrently": false,
           "method": "btree",
-          "concurrently": false
+          "with": {}
         }
       },
       "foreignKeys": {},
@@ -4846,9 +4888,9 @@
             }
           ],
           "isUnique": false,
-          "with": {},
+          "concurrently": false,
           "method": "btree",
-          "concurrently": false
+          "with": {}
         },
         "warranty_repairs_one_active_per_claim": {
           "name": "warranty_repairs_one_active_per_claim",
@@ -4861,35 +4903,35 @@
             }
           ],
           "isUnique": true,
-          "with": {},
-          "method": "btree",
           "where": "status in ('assigned', 'submitted')",
-          "concurrently": false
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
         "warranty_repairs_claim_id_warranty_claims_id_fk": {
           "name": "warranty_repairs_claim_id_warranty_claims_id_fk",
           "tableFrom": "warranty_repairs",
+          "tableTo": "warranty_claims",
           "columnsFrom": [
             "claim_id"
           ],
-          "tableTo": "warranty_claims",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {
         "warranty_repairs_seq_unique": {
           "name": "warranty_repairs_seq_unique",
+          "nullsNotDistinct": false,
           "columns": [
             "seq"
-          ],
-          "nullsNotDistinct": false
+          ]
         }
       },
       "policies": {},
@@ -4932,15 +4974,15 @@
         "worker_availability_user_id_users_id_fk": {
           "name": "worker_availability_user_id_users_id_fk",
           "tableFrom": "worker_availability",
+          "tableTo": "users",
           "columnsFrom": [
             "user_id"
           ],
-          "tableTo": "users",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
@@ -5014,24 +5056,24 @@
             }
           ],
           "isUnique": false,
-          "with": {},
+          "concurrently": false,
           "method": "btree",
-          "concurrently": false
+          "with": {}
         }
       },
       "foreignKeys": {
         "worker_ban_events_worker_id_users_id_fk": {
           "name": "worker_ban_events_worker_id_users_id_fk",
           "tableFrom": "worker_ban_events",
+          "tableTo": "users",
           "columnsFrom": [
             "worker_id"
           ],
-          "tableTo": "users",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
@@ -5085,15 +5127,15 @@
         "worker_bank_accounts_user_id_users_id_fk": {
           "name": "worker_bank_accounts_user_id_users_id_fk",
           "tableFrom": "worker_bank_accounts",
+          "tableTo": "users",
           "columnsFrom": [
             "user_id"
           ],
-          "tableTo": "users",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
@@ -5191,9 +5233,9 @@
             }
           ],
           "isUnique": false,
-          "with": {},
+          "concurrently": false,
           "method": "btree",
-          "concurrently": false
+          "with": {}
         },
         "worker_credentials_one_pending_per_type": {
           "name": "worker_credentials_one_pending_per_type",
@@ -5212,48 +5254,48 @@
             }
           ],
           "isUnique": true,
-          "with": {},
-          "method": "btree",
           "where": "status = 'pending'",
-          "concurrently": false
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
         "worker_credentials_worker_id_users_id_fk": {
           "name": "worker_credentials_worker_id_users_id_fk",
           "tableFrom": "worker_credentials",
+          "tableTo": "users",
           "columnsFrom": [
             "worker_id"
           ],
-          "tableTo": "users",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         },
         "worker_credentials_type_id_credential_types_id_fk": {
           "name": "worker_credentials_type_id_credential_types_id_fk",
           "tableFrom": "worker_credentials",
+          "tableTo": "credential_types",
           "columnsFrom": [
             "type_id"
           ],
-          "tableTo": "credential_types",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {
         "worker_credentials_seq_unique": {
           "name": "worker_credentials_seq_unique",
+          "nullsNotDistinct": false,
           "columns": [
             "seq"
-          ],
-          "nullsNotDistinct": false
+          ]
         }
       },
       "policies": {},
@@ -5303,15 +5345,15 @@
         "worker_identity_retention_holds_worker_id_users_id_fk": {
           "name": "worker_identity_retention_holds_worker_id_users_id_fk",
           "tableFrom": "worker_identity_retention_holds",
+          "tableTo": "users",
           "columnsFrom": [
             "worker_id"
           ],
-          "tableTo": "users",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
@@ -5475,9 +5517,9 @@
             }
           ],
           "isUnique": false,
-          "with": {},
+          "concurrently": false,
           "method": "btree",
-          "concurrently": false
+          "with": {}
         },
         "worker_identity_verifications_id_photo_ref_idx": {
           "name": "worker_identity_verifications_id_photo_ref_idx",
@@ -5490,9 +5532,9 @@
             }
           ],
           "isUnique": false,
-          "with": {},
+          "concurrently": false,
           "method": "btree",
-          "concurrently": false
+          "with": {}
         },
         "worker_identity_verifications_selfie_ref_idx": {
           "name": "worker_identity_verifications_selfie_ref_idx",
@@ -5505,9 +5547,9 @@
             }
           ],
           "isUnique": false,
-          "with": {},
+          "concurrently": false,
           "method": "btree",
-          "concurrently": false
+          "with": {}
         },
         "worker_identity_verifications_work_rights_proof_ref_idx": {
           "name": "worker_identity_verifications_work_rights_proof_ref_idx",
@@ -5520,9 +5562,9 @@
             }
           ],
           "isUnique": false,
-          "with": {},
+          "concurrently": false,
           "method": "btree",
-          "concurrently": false
+          "with": {}
         },
         "worker_identity_verifications_id_photo_not_deleted_idx": {
           "name": "worker_identity_verifications_id_photo_not_deleted_idx",
@@ -5535,10 +5577,10 @@
             }
           ],
           "isUnique": false,
-          "with": {},
-          "method": "btree",
           "where": "id_photo_deleted_at IS NULL",
-          "concurrently": false
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         },
         "worker_identity_verifications_one_pending_per_worker": {
           "name": "worker_identity_verifications_one_pending_per_worker",
@@ -5551,35 +5593,35 @@
             }
           ],
           "isUnique": true,
-          "with": {},
-          "method": "btree",
           "where": "status = 'pending'",
-          "concurrently": false
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
         "worker_identity_verifications_worker_id_users_id_fk": {
           "name": "worker_identity_verifications_worker_id_users_id_fk",
           "tableFrom": "worker_identity_verifications",
+          "tableTo": "users",
           "columnsFrom": [
             "worker_id"
           ],
-          "tableTo": "users",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {
         "worker_identity_verifications_seq_unique": {
           "name": "worker_identity_verifications_seq_unique",
+          "nullsNotDistinct": false,
           "columns": [
             "seq"
-          ],
-          "nullsNotDistinct": false
+          ]
         }
       },
       "policies": {},
@@ -5690,15 +5732,15 @@
         "worker_profiles_user_id_users_id_fk": {
           "name": "worker_profiles_user_id_users_id_fk",
           "tableFrom": "worker_profiles",
+          "tableTo": "users",
           "columnsFrom": [
             "user_id"
           ],
-          "tableTo": "users",
           "columnsTo": [
             "id"
           ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
@@ -5715,10 +5757,10 @@
   },
   "enums": {},
   "schemas": {},
-  "views": {},
   "sequences": {},
   "roles": {},
   "policies": {},
+  "views": {},
   "_meta": {
     "columns": {},
     "schemas": {},

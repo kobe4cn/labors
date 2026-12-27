@@ -534,6 +534,9 @@ export default {
   "requester.jobDetail.republish.hintShortfallPaymentFee":
     "The worker abandoned this job after the start time. {refunded} of the job price has been refunded; {shortfall} will not be refunded automatically. The Service Fee and the Payment Fee ({paymentFee}) are not refunded. You can re-publish it with the same details.",
   "requester.jobDetail.republish.link": "Re-publish this job",
+  // 再发一单（#3095，ADR 0026：复制旧单预填替代草稿）：本人非过期单
+  // 详情页的次级链接，打开发布页按旧单预填。
+  "requester.jobDetail.copyJob.link": "Post a similar job",
   // 支付失败的单只读（#1414，#695 决定 Q2=A）：提示、「从我的单里隐藏」
   // 按钮、去发布页的链接；409 的冲突文案单独一条（不落到 editConflict）。
   "requester.jobDetail.paymentFailed.hint":

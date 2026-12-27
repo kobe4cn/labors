@@ -6,12 +6,13 @@
 // 仍不回上游原名——查不到的 suburb 填进表单会发布出 Service Area
 // 外的 Job，留给手动填）。上游不可用返回 unavailable（200）：补全是增强，
 // 不能把发布页拖成 500。地址是隐私数据：不写日志、响应不进共享缓存。
-import { data } from "react-router";
+import { data, isRouteErrorResponse } from "react-router";
 import type { Route } from "./+types/requester.address-lookup";
 
 import { parseLookupId } from "../address/lookup-id";
 import { getServerAddressLookup } from "../address/address-lookup.server";
 import { requireRole } from "../auth/session.server";
+import { isNetworkError } from "../form-network-error";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
 import { getServerRepository } from "../db/repository.server";
@@ -24,6 +25,11 @@ const NO_STORE = { "Cache-Control": "private, no-store" };
 
 export function headers() {
   return NO_STORE;
+}
+
+/** 上游不可用的统一回包（200）：补全是增强，不能把发布页拖成 500。 */
+function unavailable() {
+  return data({ status: "unavailable" }, { status: 200, headers: NO_STORE });
 }
 
 // q 的字符白名单（本票 sandcastle:decided 评论，选项 A）：ASCII 字母数字、
@@ -100,7 +106,7 @@ export async function action({ request }: Route.ActionArgs) {
       regionCode === undefined ? undefined : { regionCode },
     );
     if (!result.ok) {
-      return data({ status: "unavailable" }, { status: 200, headers: NO_STORE });
+      return unavailable();
     }
     return data(
       { status: "ok", suggestions: result.suggestions },
@@ -116,7 +122,7 @@ export async function action({ request }: Route.ActionArgs) {
     const result = await lookup.details(id);
     // port 约定不抛错、不区分未知 id 与服务不可用，按不可用处理。
     if (!result.ok) {
-      return data({ status: "unavailable" }, { status: 200, headers: NO_STORE });
+      return unavailable();
     }
     // nz-suburbs 的数据约 234KB 且模块加载即建索引：动态 import，不在
     // 模块顶层引入（先例 app/routes/requester.jobs.new.tsx 的 lookupSuburb）。
@@ -149,4 +155,46 @@ export async function action({ request }: Route.ActionArgs) {
     );
   }
   return data({ status: "invalid" }, { status: 400, headers: NO_STORE });
+}
+
+// 客户端这层同样按「补全是增强」降级（#3133，R6 JOB-017）：fetcher 提交
+// 的 fetch 失败（断网抛 TypeError）、网关回 5xx 的 HTML 解码失败（抛普通
+// Error）或上游网关 5xx（抛 status≥500 的 Response）时，整页会跳 root 的
+// 500 错误页、表单全部丢失。clientAction 把这三种都转成 unavailable
+//（与服务端降级同形）：无候选、可手填。服务端的正常结果原样返回——400
+// invalid、403（return / throw 的裸 Response）、409（命令层 throw 的
+// data）都不是网络问题，行为不变。
+export async function clientAction({ serverAction }: Route.ClientActionArgs) {
+  try {
+    return await serverAction();
+  } catch (error) {
+    if (isNetworkError(error)) {
+      return unavailable();
+    }
+    if (error instanceof Response) {
+      if (error.status >= 500) {
+        return unavailable();
+      }
+      throw error;
+    }
+    // RR 对 .data 响应 status≥400 且没有 X-Remix-Response 头时抛的是
+    // ErrorResponseImpl（fetchAndDecodeViaTurboStream，router/utils）：有
+    // status / statusText / internal / data 字段，但既不继承 Error 也不
+    // 继承 Response，上面的 instanceof 分支都接不住——网关把 503 的 HTML
+    // 页当响应体回来就是这条路，得用 isRouteErrorResponse 判。5xx 同样按
+    // 上游不可用降级；4xx（如服务端 403 的裸页）不是网络问题，原样抛。
+    if (isRouteErrorResponse(error)) {
+      if (error.status >= 500) {
+        return unavailable();
+      }
+      throw error;
+    }
+    // 非 Response 的 Error：网关把 5xx 的 HTML 页当响应体回来，单取数据的
+    // 解码在 clientAction 之前就抛了。其余非 Error 的抛出值（命令层的
+    // data 形 409 等）不是网络问题，原样往外抛。
+    if (error instanceof Error) {
+      return unavailable();
+    }
+    throw error;
+  }
 }

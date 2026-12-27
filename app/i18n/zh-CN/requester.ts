@@ -483,6 +483,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.republish.hintShortfallPaymentFee":
     "工人在开工后放弃了这单，工单价格已退 {refunded}，差额 {shortfall} 不会自动退回，平台服务费与支付手续费（{paymentFee}）不退；可以一键重新发布",
   "requester.jobDetail.republish.link": "重新发布",
+  // 再发一单（#3095，ADR 0026：复制旧单预填替代草稿）：本人非过期单
+  // 详情页的次级链接，打开发布页按旧单预填。
+  "requester.jobDetail.copyJob.link": "再发一单",
   // 支付失败的单只读（#1414，#695 决定 Q2=A）：提示、「从我的单里隐藏」
   // 按钮、去发布页的链接；409 的冲突文案单独一条（不落到 editConflict）。
   "requester.jobDetail.paymentFailed.hint":

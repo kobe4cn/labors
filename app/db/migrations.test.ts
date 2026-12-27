@@ -708,10 +708,10 @@ describe("audit_log 迁移：只插入触发器与保存期限注释（#3098）"
 });
 
 describe("fee_rate_schedules 迁移：只追加触发器（#3138，ADR 0033）", () => {
-  const files = migrationFiles().filter((name) => name.startsWith("0111_"));
+  const files = migrationFiles().filter((name) => name.startsWith("0112_"));
 
-  it("drizzle 下有且只有一个 0111 迁移", () => {
-    expect(files, "drizzle/ 下应有且只有一个 0111_ 迁移").toHaveLength(1);
+  it("drizzle 下有且只有一个 0112 迁移", () => {
+    expect(files, "drizzle/ 下应有且只有一个 0112_ 迁移").toHaveLength(1);
   });
 
   it("报错文本与触发器结构都在迁移里（触发器在迁移手写，不进快照，只能这样锁住）", () => {

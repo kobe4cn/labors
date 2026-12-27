@@ -130,3 +130,35 @@ describe("/worker 布局 loader：未读数（#836）", () => {
     });
   });
 });
+
+// shouldRevalidate（#3133 网络中断）：本区叶子路由（签到页等）的 action
+// 中断时 clientAction 返回 { networkError: true }——叶子自己的
+// shouldRevalidate 只能挡住叶子，布局 loader（未读数）默认仍会重读，中断
+// 还在时这条 .data GET 也失败、整页跳 500。布局这一层同样要跳过。
+describe("/worker 布局 shouldRevalidate：网络中断不重读（#3133）", () => {
+  const base = {
+    defaultShouldRevalidate: false,
+  } as Parameters<typeof import("./worker").shouldRevalidate>[0];
+
+  it("中断结果不重读（即使默认要重读）", async () => {
+    const { shouldRevalidate } = await import("./worker");
+
+    expect(
+      shouldRevalidate({
+        ...base,
+        actionResult: { networkError: true },
+        actionStatus: 200,
+        defaultShouldRevalidate: true,
+      }),
+    ).toBe(false);
+  });
+
+  it("其余情况照默认", async () => {
+    const { shouldRevalidate } = await import("./worker");
+
+    expect(shouldRevalidate({ ...base })).toBe(false);
+    expect(shouldRevalidate({ ...base, defaultShouldRevalidate: true })).toBe(
+      true,
+    );
+  });
+});

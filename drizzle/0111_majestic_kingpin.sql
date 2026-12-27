@@ -1,0 +1,2 @@
+CREATE INDEX "assignments_job_id_seq_idx" ON "assignments" USING btree ("job_id","seq");--> statement-breakpoint
+CREATE INDEX "jobs_published_at_id_idx" ON "jobs" USING btree ("published_at" DESC NULLS FIRST,"id");

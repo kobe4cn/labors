@@ -64,7 +64,7 @@ export async function truncateAllTables(pool: Pool): Promise<void> {
 
 /**
  * fee_rate_schedules 只追加（#3138，ADR 0033）：UPDATE / DELETE 被迁移
- * 0111 的触发器拒绝，本表清数据只能 TRUNCATE（行级触发器不拦 TRUNCATE）。
+ * 0112 的触发器拒绝，本表清数据只能 TRUNCATE（行级触发器不拦 TRUNCATE）。
  * 清完立刻重插 initial（按 drizzle/0101 的原值，与 DEFAULT_FEE_RATES 一致，
  * 若已在则不动），保证它是表里第一行——契约用例「初始行排第一」与费率页
  * 当前生效都依赖它。
