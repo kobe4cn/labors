@@ -7,7 +7,10 @@
 import { describe, expect, it } from "vitest";
 
 import type { LedgerEntry } from "../core/ledger";
-import type { GatewayRefundPartRecord } from "../core/ports/ledger";
+import type {
+  GatewayRefundPartRecord,
+  GuaranteeOfflineTransfer,
+} from "../core/ports/ledger";
 import type { WorkerPayoutLine } from "../core/ports/payout";
 import { refundLineDisplay } from "../requester/refund-status";
 import {
@@ -55,6 +58,7 @@ const NO_OUTCOMES: JobLedgerOutcomes = {
   refunds: [],
   shortfalls: [],
   parts: [],
+  offlineTransfers: [],
 };
 
 /** 零费率 Job 首次付款后的账本（FEE-009：Service Fee 为 0 不写分录）。 */
@@ -232,6 +236,7 @@ describe("jobLedgerRows：Check-in 后取消（Refund + Call-out）", () => {
       processingCents: 11400,
       notAutoRefundedCents: 0,
       failedCents: 0,
+      offlineTransferCents: 0,
     });
     expect(rows[2]!.payout).toEqual({
       state: "inBatch",
@@ -514,6 +519,7 @@ describe("jobLedgerRows：支付手续费（PAYMENT_FEE，#2995）", () => {
       processingCents: 457,
       notAutoRefundedCents: 0,
       failedCents: 0,
+      offlineTransferCents: 0,
     });
     // 退款合计包含这一笔；支付手续费合计仍按进账算（457），收款合计不变。
     expect(totals.refundedCents).toBe(457);
@@ -555,6 +561,7 @@ describe("jobLedgerRows：支付手续费（PAYMENT_FEE，#2995）", () => {
       processingCents: 101,
       notAutoRefundedCents: 0,
       failedCents: 0,
+      offlineTransferCents: 0,
     });
     // 退款合计包含这一笔（paidEntries 基线为 0）；支付手续费合计仍按
     // 进账算（457），不因退款行重复计入。
@@ -588,6 +595,7 @@ describe("jobLedgerRows：网关退款状态", () => {
         ],
         shortfalls: [],
         parts: [],
+        offlineTransfers: [],
       },
       [],
       new Set(),
@@ -599,6 +607,7 @@ describe("jobLedgerRows：网关退款状态", () => {
       processingCents: 0,
       notAutoRefundedCents: 0,
       failedCents: 0,
+      offlineTransferCents: 0,
     });
   });
 
@@ -618,6 +627,7 @@ describe("jobLedgerRows：网关退款状态", () => {
         ],
         shortfalls: [],
         parts: [],
+        offlineTransfers: [],
       },
       [],
       new Set(),
@@ -629,6 +639,7 @@ describe("jobLedgerRows：网关退款状态", () => {
       processingCents: 7000,
       notAutoRefundedCents: 0,
       failedCents: 0,
+      offlineTransferCents: 0,
     });
   });
 
@@ -657,6 +668,7 @@ describe("jobLedgerRows：网关退款状态", () => {
           },
         ],
         parts: [],
+        offlineTransfers: [],
       },
       [],
       new Set(),
@@ -668,6 +680,7 @@ describe("jobLedgerRows：网关退款状态", () => {
       processingCents: 0,
       notAutoRefundedCents: 4000,
       failedCents: 0,
+      offlineTransferCents: 0,
     });
   });
 
@@ -692,7 +705,7 @@ describe("jobLedgerRows：网关退款状态", () => {
     const { rows } = jobLedgerRows(
       JOB,
       [REFUND_ENTRY],
-      { refunds: [refund], shortfalls: [shortfall], parts: [] },
+      { refunds: [refund], shortfalls: [shortfall], parts: [], offlineTransfers: [] },
       [],
       new Set(),
     );
@@ -701,6 +714,7 @@ describe("jobLedgerRows：网关退款状态", () => {
       state: "shortfall",
       ...refundLineDisplay(12000, refund, shortfall, undefined),
       failedCents: 0,
+      offlineTransferCents: 0,
     });
     expect(rows[0]!.refund).toMatchObject({
       refundedCents: 7000,
@@ -730,7 +744,7 @@ describe("jobLedgerRows：网关退款状态", () => {
     const { rows } = jobLedgerRows(
       JOB,
       [REFUND_ENTRY],
-      { refunds: [], shortfalls: [], parts },
+      { refunds: [], shortfalls: [], parts, offlineTransfers: [] },
       [],
       new Set(),
     );
@@ -741,6 +755,7 @@ describe("jobLedgerRows：网关退款状态", () => {
       processingCents: 0,
       notAutoRefundedCents: 0,
       failedCents: 0,
+      offlineTransferCents: 0,
     });
   });
 
@@ -763,6 +778,7 @@ describe("jobLedgerRows：网关退款状态", () => {
         ],
         shortfalls: [],
         parts: [],
+        offlineTransfers: [],
       },
       [],
       new Set(),
@@ -774,6 +790,7 @@ describe("jobLedgerRows：网关退款状态", () => {
       processingCents: 0,
       notAutoRefundedCents: 0,
       failedCents: 12000,
+      offlineTransferCents: 0,
     });
   });
 
@@ -794,6 +811,7 @@ describe("jobLedgerRows：网关退款状态", () => {
         ],
         shortfalls: [],
         parts: [],
+        offlineTransfers: [],
       },
       [],
       new Set(),
@@ -805,6 +823,7 @@ describe("jobLedgerRows：网关退款状态", () => {
       processingCents: 0,
       notAutoRefundedCents: 0,
       failedCents: 12000,
+      offlineTransferCents: 0,
     });
   });
 
@@ -832,6 +851,7 @@ describe("jobLedgerRows：网关退款状态", () => {
         ],
         shortfalls: [],
         parts: [],
+        offlineTransfers: [],
       },
       [],
       new Set(),
@@ -843,6 +863,7 @@ describe("jobLedgerRows：网关退款状态", () => {
       processingCents: 0,
       notAutoRefundedCents: 0,
       failedCents: 440,
+      offlineTransferCents: 0,
     });
   });
 
@@ -870,7 +891,7 @@ describe("jobLedgerRows：网关退款状态", () => {
     const { rows } = jobLedgerRows(
       JOB,
       [REFUND_ENTRY],
-      { refunds: [], shortfalls: [], parts },
+      { refunds: [], shortfalls: [], parts, offlineTransfers: [] },
       [],
       new Set(),
     );
@@ -881,6 +902,7 @@ describe("jobLedgerRows：网关退款状态", () => {
       processingCents: 0,
       notAutoRefundedCents: 0,
       failedCents: 12000,
+      offlineTransferCents: 0,
     });
   });
 
@@ -908,7 +930,7 @@ describe("jobLedgerRows：网关退款状态", () => {
     const { rows } = jobLedgerRows(
       JOB,
       [REFUND_ENTRY],
-      { refunds: [], shortfalls: [], parts },
+      { refunds: [], shortfalls: [], parts, offlineTransfers: [] },
       [],
       new Set(),
     );
@@ -919,6 +941,7 @@ describe("jobLedgerRows：网关退款状态", () => {
       processingCents: 0,
       notAutoRefundedCents: 0,
       failedCents: 5000,
+      offlineTransferCents: 0,
     });
   });
 
@@ -946,7 +969,7 @@ describe("jobLedgerRows：网关退款状态", () => {
     const { rows } = jobLedgerRows(
       JOB,
       [REFUND_ENTRY],
-      { refunds: [], shortfalls: [], parts },
+      { refunds: [], shortfalls: [], parts, offlineTransfers: [] },
       [],
       new Set(),
     );
@@ -957,6 +980,7 @@ describe("jobLedgerRows：网关退款状态", () => {
       processingCents: 0,
       notAutoRefundedCents: 0,
       failedCents: 0,
+      offlineTransferCents: 0,
     });
   });
 
@@ -986,6 +1010,7 @@ describe("jobLedgerRows：网关退款状态", () => {
           },
         ],
         parts: [],
+        offlineTransfers: [],
       },
       [],
       new Set(),
@@ -997,6 +1022,7 @@ describe("jobLedgerRows：网关退款状态", () => {
       processingCents: 0,
       notAutoRefundedCents: 4000,
       failedCents: 0,
+      offlineTransferCents: 0,
     });
   });
 
@@ -1016,6 +1042,7 @@ describe("jobLedgerRows：网关退款状态", () => {
         ],
         shortfalls: [],
         parts: [],
+        offlineTransfers: [],
       },
       [],
       new Set(["re_ext"]),
@@ -1043,6 +1070,7 @@ describe("jobLedgerRows：网关退款状态", () => {
         ],
         shortfalls: [],
         parts: [],
+        offlineTransfers: [],
       },
       [],
       new Set(["re_other_entry"]),
@@ -1071,6 +1099,7 @@ describe("jobLedgerRows：网关退款状态", () => {
         ],
         shortfalls: [],
         parts: [],
+        offlineTransfers: [],
       },
       [],
       new Set(),
@@ -1104,7 +1133,7 @@ describe("jobLedgerRows：网关退款状态", () => {
     const { totals } = jobLedgerRows(
       JOB,
       [REFUND_ENTRY],
-      { refunds: [], shortfalls: [], parts },
+      { refunds: [], shortfalls: [], parts, offlineTransfers: [] },
       [],
       new Set(),
     );
@@ -1133,6 +1162,7 @@ describe("jobLedgerRows：网关退款状态", () => {
         ],
         shortfalls: [],
         parts: [],
+        offlineTransfers: [],
       },
       [],
       new Set(),
@@ -1159,6 +1189,7 @@ describe("jobLedgerRows：网关退款状态", () => {
         ],
         shortfalls: [],
         parts: [],
+        offlineTransfers: [],
       },
       [],
       new Set(),
@@ -1166,6 +1197,257 @@ describe("jobLedgerRows：网关退款状态", () => {
 
     expect(totals.refundedCents).toBe(12000);
     expect(totals.refundFailedCents).toBe(0);
+  });
+});
+
+describe("jobLedgerRows：线下转账登记（#3058）", () => {
+  // Guarantee 赔付分录造法照 #3037（memo Guarantee payout for warranty
+  // claim <claim id>、from GUARANTEE）：登记命令（2/6）只收这类分录。
+  const GUARANTEE_ENTRY = entry({
+    id: "g-entry",
+    from: "GUARANTEE",
+    to: "REQUESTER:r-1",
+    amount: 2000,
+    memo:
+      "Guarantee payout for warranty claim 0c9b6c2e-1c1d-4f4a-9f6e-2b7c8d9e0f1a",
+  });
+
+  /** 登记记录：金额默认等于分录的 failed / canceled 合计（登记命令
+   *  口径，app/core/marketplace/guarantee-offline-transfer.ts）。 */
+  function transfer(
+    overrides: Partial<GuaranteeOfflineTransfer> = {},
+  ): GuaranteeOfflineTransfer {
+    return {
+      ledgerEntryId: "g-entry",
+      jobId: JOB,
+      amount: 2000,
+      transferDate: "2027-01-06",
+      bankReference: "BK-NO-1",
+      note: "已线下转账",
+      operatorId: "op-1",
+      at: new Date("2027-01-06T01:00:00Z"),
+      ...overrides,
+    };
+  }
+
+  function failedRefund(amount: number, reference: string) {
+    return {
+      ledgerEntryId: "g-entry",
+      jobId: JOB,
+      paymentIntentId: "pi_g1",
+      amount,
+      reference,
+      gatewayStatus: "failed" as const,
+    };
+  }
+
+  it("原路径 failed 登记后：状态 offlineTransfer，失败金额进 offlineTransferCents、failedCents 归 0", () => {
+    const { rows } = jobLedgerRows(
+      JOB,
+      [GUARANTEE_ENTRY],
+      {
+        refunds: [failedRefund(2000, "re_g1")],
+        shortfalls: [],
+        parts: [],
+        offlineTransfers: [transfer()],
+      },
+      [],
+      new Set(),
+    );
+
+    expect(rows[0]!.refund).toEqual({
+      state: "offlineTransfer",
+      refundedCents: 0,
+      processingCents: 0,
+      notAutoRefundedCents: 0,
+      failedCents: 0,
+      offlineTransferCents: 2000,
+    });
+  });
+
+  it("canceled 登记后同样 offlineTransfer", () => {
+    const { rows } = jobLedgerRows(
+      JOB,
+      [GUARANTEE_ENTRY],
+      {
+        refunds: [
+          { ...failedRefund(2000, "re_g2"), gatewayStatus: "canceled" },
+        ],
+        shortfalls: [],
+        parts: [],
+        offlineTransfers: [transfer()],
+      },
+      [],
+      new Set(),
+    );
+
+    expect(rows[0]!.refund).toEqual({
+      state: "offlineTransfer",
+      refundedCents: 0,
+      processingCents: 0,
+      notAutoRefundedCents: 0,
+      failedCents: 0,
+      offlineTransferCents: 2000,
+    });
+  });
+
+  it("拆分路径一成一败登记后：已退与线下转账分开，没有失败格", () => {
+    const parts: GatewayRefundPartRecord[] = [
+      {
+        ledgerEntryId: "g-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_g1",
+        amount: 1200,
+        reference: "re_g_ok",
+        createdAt: new Date("2027-01-04T00:00:00Z"),
+        gatewayStatus: "succeeded",
+      },
+      {
+        ledgerEntryId: "g-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_g2",
+        amount: 800,
+        reference: "re_g_bad",
+        createdAt: new Date("2027-01-04T01:00:00Z"),
+        gatewayStatus: "failed",
+      },
+    ];
+    const { rows } = jobLedgerRows(
+      JOB,
+      [GUARANTEE_ENTRY],
+      {
+        refunds: [],
+        shortfalls: [],
+        parts,
+        offlineTransfers: [transfer({ amount: 800 })],
+      },
+      [],
+      new Set(),
+    );
+
+    expect(rows[0]!.refund).toEqual({
+      state: "offlineTransfer",
+      refundedCents: 1200,
+      processingCents: 0,
+      notAutoRefundedCents: 0,
+      failedCents: 0,
+      offlineTransferCents: 800,
+    });
+  });
+
+  it("别条分录的登记不串到这条上：仍是退款失败、offlineTransferCents 为 0", () => {
+    const { rows } = jobLedgerRows(
+      JOB,
+      [GUARANTEE_ENTRY],
+      {
+        refunds: [failedRefund(2000, "re_g3")],
+        shortfalls: [],
+        parts: [],
+        offlineTransfers: [transfer({ ledgerEntryId: "other-entry" })],
+      },
+      [],
+      new Set(),
+    );
+
+    expect(rows[0]!.refund).toEqual({
+      state: "failed",
+      refundedCents: 0,
+      processingCents: 0,
+      notAutoRefundedCents: 0,
+      failedCents: 2000,
+      offlineTransferCents: 0,
+    });
+  });
+
+  // 合计（LEDG-005 + #3189）：登记那笔从失败合计移到退款合计，与行内
+  // 状态同一份 failedCents，不两边算。
+  it("合计：一成一败登记后 refundedCents 等于分录金额、refundFailedCents 为 0，不重复计", () => {
+    const parts: GatewayRefundPartRecord[] = [
+      {
+        ledgerEntryId: "g-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_g1",
+        amount: 1200,
+        reference: "re_g_ok2",
+        createdAt: new Date("2027-01-04T00:00:00Z"),
+        gatewayStatus: "succeeded",
+      },
+      {
+        ledgerEntryId: "g-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_g2",
+        amount: 800,
+        reference: "re_g_bad2",
+        createdAt: new Date("2027-01-04T01:00:00Z"),
+        gatewayStatus: "failed",
+      },
+    ];
+    const { totals } = jobLedgerRows(
+      JOB,
+      [GUARANTEE_ENTRY],
+      {
+        refunds: [],
+        shortfalls: [],
+        parts,
+        offlineTransfers: [transfer({ amount: 800 })],
+      },
+      [],
+      new Set(),
+    );
+
+    expect(totals.refundedCents).toBe(2000);
+    expect(totals.refundFailedCents).toBe(0);
+  });
+
+  it("合计：登记与未登记并存时只有未登记的进失败合计", () => {
+    const registered = entry({
+      id: "g-registered",
+      at: new Date("2027-01-05T00:00:00Z"),
+      from: "GUARANTEE",
+      to: "REQUESTER:r-1",
+      amount: 2000,
+      memo: "Guarantee payout for warranty claim claim-a",
+    });
+    const unregistered = entry({
+      id: "g-unregistered",
+      at: new Date("2027-01-05T01:00:00Z"),
+      from: "GUARANTEE",
+      to: "REQUESTER:r-1",
+      amount: 3000,
+      memo: "Guarantee payout for warranty claim claim-b",
+    });
+    const { totals } = jobLedgerRows(
+      JOB,
+      [registered, unregistered],
+      {
+        refunds: [
+          {
+            ledgerEntryId: "g-registered",
+            jobId: JOB,
+            paymentIntentId: "pi_a",
+            amount: 2000,
+            reference: "re_a",
+            gatewayStatus: "failed",
+          },
+          {
+            ledgerEntryId: "g-unregistered",
+            jobId: JOB,
+            paymentIntentId: "pi_b",
+            amount: 3000,
+            reference: "re_b",
+            gatewayStatus: "failed",
+          },
+        ],
+        shortfalls: [],
+        parts: [],
+        offlineTransfers: [transfer({ ledgerEntryId: "g-registered" })],
+      },
+      [],
+      new Set(),
+    );
+
+    expect(totals.refundedCents).toBe(2000);
+    expect(totals.refundFailedCents).toBe(3000);
   });
 });
 
