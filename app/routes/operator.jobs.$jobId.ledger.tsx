@@ -55,13 +55,16 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   }
   const repo = getServerRepository();
   // 查询次数固定（不随分录数增长，#1101 说的是查询条数不是行数）：账本
-  // 一次全表、网关退款两路按 Job 各一次、网关事件一次全表。
-  const [entries, outcomes, parts, events] = await Promise.all([
-    repo.listLedgerEntries(),
-    repo.listGatewayRefundOutcomes([params.jobId]),
-    repo.listGatewayRefundParts([params.jobId]),
-    repo.listGatewayRefundEvents(),
-  ]);
+  // 一次全表、网关退款两路按 Job 各一次、网关事件一次全表、线下转账
+  // 登记按 Job 一次（#3058，查询次数不随全平台登记条数增长）。
+  const [entries, outcomes, parts, events, offlineTransfers] =
+    await Promise.all([
+      repo.listLedgerEntries(),
+      repo.listGatewayRefundOutcomes([params.jobId]),
+      repo.listGatewayRefundParts([params.jobId]),
+      repo.listGatewayRefundEvents(),
+      repo.listGuaranteeOfflineTransfers([params.jobId]),
+    ]);
   // 网关外退款号集合：origin="external" 的事件是「网关外退款」的唯一
   // 信号（财务登记网关外退款不写事件，只有外部回调写）。已知限制：财务
   // 在网关外退款、回调还没到时，分录仍按已退 / 待派发显示。
@@ -90,7 +93,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const { rows, totals } = jobLedgerRows(
     params.jobId,
     entries,
-    { ...outcomes, parts },
+    { ...outcomes, parts, offlineTransfers },
     payoutLines,
     externalRefundIds,
   );
@@ -162,12 +165,13 @@ const TYPE_KEY: Record<JobLedgerTypeKey, MessageKey> = {
   other: "operator.jobLedger.type.other",
 };
 
-/** 网关退款状态 → 文案键。 */
+/** 网关退款状态 → 文案键（顺序即 refundStatusFor 的优先级）。 */
 const REFUND_STATE_KEY: Record<JobLedgerRefundStatus["state"], MessageKey> = {
   refunded: "operator.jobLedger.refund.refunded",
   awaitingDispatch: "operator.jobLedger.refund.awaitingDispatch",
   shortfall: "operator.jobLedger.refund.shortfall",
   external: "operator.jobLedger.refund.external",
+  offlineTransfer: "operator.jobLedger.refund.offlineTransfer",
   failed: "operator.jobLedger.refund.failed",
 };
 
@@ -183,9 +187,11 @@ function StatusCell({ row, lang }: { row: LedgerRowData; lang: Lang }) {
   if (row.refund !== null) {
     const refund = row.refund;
     // 部分退款：已退与待派发的金额一起给；差额是终态，给已退与差额；
-    // 退款失败里已退了的部分给已退与失败金额（#2999），还有待派发余额
-    // 时（拆分路径一成一败一未派）三段一起给，余额不丢（#3003 连带）；
-    // 纯失败行走下面的状态键。
+    // 已线下转账退回里网关已退的部分照旧给已退金额、登记金额（= 登记时
+    // 失败合计）单列，失败上下文不丢（#3058；登记命令要求全部网关退款
+    // 已结清，本状态不剩待派发余额）；退款失败里已退了的部分给已退与
+    // 失败金额（#2999），还有待派发余额时（拆分路径一成一败一未派）三段
+    // 一起给，余额不丢（#3003 连带）；纯登记行带登记金额；纯失败行走下面的状态键。
     let text: string;
     if (refund.state === "awaitingDispatch" && refund.refundedCents > 0) {
       text = fillTemplate(t(lang, "operator.jobLedger.refund.partial"), {
@@ -197,6 +203,20 @@ function StatusCell({ row, lang }: { row: LedgerRowData; lang: Lang }) {
         refunded: formatNzd(refund.refundedCents, lang),
         notAutoRefunded: formatNzd(refund.notAutoRefundedCents, lang),
       });
+    } else if (refund.state === "offlineTransfer" && refund.refundedCents > 0) {
+      text = fillTemplate(
+        t(lang, "operator.jobLedger.refund.partialOfflineTransfer"),
+        {
+          refunded: formatNzd(refund.refundedCents, lang),
+          offline: formatNzd(refund.offlineTransferCents, lang),
+        },
+      );
+    } else if (refund.state === "offlineTransfer") {
+      // 纯登记（网关一分没退）也带登记金额，行内看得到线下退回多少。
+      text = fillTemplate(
+        t(lang, "operator.jobLedger.refund.offlineTransferDetail"),
+        { offline: formatNzd(refund.offlineTransferCents, lang) },
+      );
     } else if (refund.state === "failed" && refund.refundedCents > 0) {
       if (refund.processingCents > 0) {
         text = fillTemplate(
