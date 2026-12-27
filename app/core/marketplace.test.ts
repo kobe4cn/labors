@@ -5280,8 +5280,8 @@ describe("hideJob：Requester 隐藏支付失败的单（#1413，#695 决定 Q2=
 
 describe("cancelJob：Grab 后取消（#19）", () => {
   /** 发布（plumbing：生效费率 5% + $0、Call-out Fee 8_000）→ Grab。 */
-  async function grabbedPlumbingAssignment() {
-    const ctx = await setup();
+  async function grabbedPlumbingAssignment(options?: SetupOptions) {
+    const ctx = await setup(options);
     // plumbing 预置要求 plumber（#717）：给 w1 造一张有效的再 Grab。
     await grantPlumberCredential(ctx.repo);
     const job = await ctx.marketplace.publishJob({
@@ -5501,6 +5501,92 @@ describe("cancelJob：Grab 后取消（#19）", () => {
     expect(sumOfAll).toBe(0);
   });
 
+  // #3026（R5-05）：发单方取消已被抢的单时给本单 Worker 发
+  // jobCancelledByRequester 站内通知。金额不进事件（#27 红线），
+  // callOutPaid 只说有没有 Call-out Fee 入账。
+  it("Grab 后、Check-in 前取消：给本单 Worker 发 jobCancelledByRequester（callOutPaid=false）（#3026）", async () => {
+    const { marketplace, clock, notifier, job, assignment } =
+      await grabbedPlumbingAssignment();
+
+    clock.advance(60_000);
+    await marketplace.cancelJob("r1", job.id);
+
+    // 恰好一条、只发给本单 Worker，事件只带 jobId / assignmentId /
+    // callOutPaid（写入侧 pickNotificationEvent 白名单守住）。
+    expect(
+      notifier.items
+        .filter((n) => n.event.kind === "jobCancelledByRequester")
+        .map((n) => ({ userId: n.userId, event: n.event })),
+    ).toEqual([
+      {
+        userId: "w1",
+        event: {
+          kind: "jobCancelledByRequester",
+          jobId: job.id,
+          assignmentId: assignment.id,
+          callOutPaid: false,
+        },
+      },
+    ]);
+  });
+
+  it("Check-in 窗口内带定位后取消：通知 callOutPaid=true；只发给本单 Worker（#3026）", async () => {
+    const { marketplace, clock, notifier, job, assignment } =
+      await inWindowCheckedIn();
+
+    clock.advance(60 * 1000);
+    await marketplace.cancelJob("r1", job.id);
+
+    expect(
+      notifier.items
+        .filter((n) => n.event.kind === "jobCancelledByRequester")
+        .map((n) => ({ userId: n.userId, event: n.event })),
+    ).toEqual([
+      {
+        userId: "w1",
+        event: {
+          kind: "jobCancelledByRequester",
+          jobId: job.id,
+          assignmentId: assignment.id,
+          callOutPaid: true,
+        },
+      },
+    ]);
+  });
+
+  it("重复取消不重发；Grab 前取消（无 Worker）不发 jobCancelledByRequester（#3026）", async () => {
+    const { marketplace, notifier, job } = await grabbedPlumbingAssignment();
+    await marketplace.cancelJob("r1", job.id);
+    await expect(marketplace.cancelJob("r1", job.id)).rejects.toThrow();
+    const open = await marketplace.publishJob({ ...publishInput("r1"), categoryId: "plumbing" });
+    await marketplace.cancelJob("r1", open.id);
+    const sent = notifier.items.filter((n) => n.event.kind === "jobCancelledByRequester");
+    expect(sent.map((n) => n.userId)).toEqual(["w1"]);
+  });
+
+  it("通知写入失败不影响取消：Job 照常 cancelled，错误只记一条日志且不带错误文本（#3026）", async () => {
+    const ctx = await grabbedPlumbingAssignment({
+      notifier: new PublishFailsNotifier(),
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const cancelled = await ctx.marketplace.cancelJob("r1", ctx.job.id);
+
+    expect(cancelled.status).toBe("cancelled");
+    expect((await ctx.marketplace.getJob(ctx.job.id))?.status).toBe(
+      "cancelled",
+    );
+    expect(
+      (await ctx.marketplace.getAssignment(ctx.assignment.id))?.status,
+    ).toBe("withdrawn");
+    expect(error).toHaveBeenCalledTimes(1);
+    // 日志只有 kind 和 jobId，没有错误 message
+    expect(error.mock.calls.flat().map(String).join(" ")).not.toContain(
+      "notification channel down",
+    );
+    error.mockRestore();
+  });
+
   it("批准过 Variation 后取消：金额按托管净额算（10_000 + 2_500 → Call-out 8_000 + Refund 4_500），不按 job.price", async () => {
     const { marketplace, job, assignment } = await inWindowCheckedIn();
     await marketplace.proposeVariation("w1", assignment.id, {
@@ -5686,6 +5772,28 @@ describe("cancelJob：No-show 后取消并全额退款（#2602，ADR 0022）", (
       sumOfAll += balance;
     }
     expect(sumOfAll).toBe(0);
+  });
+
+  // #3026：No-show 后的取消走 cancelNoShowJob（全额退款给 Requester），
+  // 不给 Worker 发 jobCancelledByRequester——单没做成不是发单方撕毁。
+  it("取消已判 No-show 的单：不发 jobCancelledByRequester，Worker 一侧没有新通知（#3026）", async () => {
+    const { marketplace, clock, notifier, job } =
+      await noShowJudgedPlumbingAssignment();
+    // 判定用的通知走了规则里另建的 FakeNotifier，ctx 的收件箱里只有
+    // Grab 时发给 Requester 的那条；先钉住 Worker 一侧本来就没有。
+    expect(notifier.items.filter((n) => n.userId === "w1")).toEqual([]);
+
+    clock.advance(60_000);
+    await marketplace.cancelJob("r1", job.id);
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("cancelled");
+    expect(
+      notifier.items.filter(
+        (n) =>
+          n.userId === "w1" ||
+          n.event.kind === "jobCancelledByRequester",
+      ),
+    ).toEqual([]);
   });
 
   it("初始费率（270/30）的 Job：No-show 取消退 Service Fee 时一并退支付手续费，多一笔 Refund Payment Fee（#2967，ADR 0022 决定 3 沿用 refundEntriesForJob）", async () => {
