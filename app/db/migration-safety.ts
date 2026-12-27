@@ -82,6 +82,13 @@ const FORBIDDEN: ReadonlyArray<[string, RegExp]> = [
  *   本来不在「只新建」的底线内，例外只放行这一句、只在 0102_ 文件里
  *   生效；WHERE 条件两个都查（只留 fee_bps 会把改过固定额的行也标成
  *   跟随全局），被改过任一项的保持单独设置。
+ * - 0113（#3151，票面验收标准「存量行迁移时：边界已过的回填为边界时刻
+ *   （视为已推，不补推）」）：给 job_open_phases 同一迁移新加的可空列
+ *   favorite_pushed_at / priority_pushed_at 回填。旧逻辑按 lastAdvancedAt
+ *   窗口已推过这些边界，不回填的话上线后第一轮会给所有边界已过的 open
+ *   Job 补推一次。只写本迁移新加的列（原值全是 NULL，不改写已有数据），
+ *   只写边界 ≤ now() 的行；边界未到的保持 NULL、跨过时照常推。两句逐条
+ *   精确放行、只在 0113_ 文件里生效。
  */
 const WHITELIST: ReadonlyArray<{ filePrefix: string; statement: string }> = [
   {
@@ -154,6 +161,16 @@ const WHITELIST: ReadonlyArray<{ filePrefix: string; statement: string }> = [
     filePrefix: "0102_",
     statement:
       'UPDATE "categories" SET "fee_follows_global" = true WHERE "fee_bps" = 500 AND "fee_fixed" = 30',
+  },
+  {
+    filePrefix: "0113_",
+    statement:
+      'UPDATE "job_open_phases" SET "favorite_pushed_at" = "favorite_until" WHERE "favorite_until" <= now()',
+  },
+  {
+    filePrefix: "0113_",
+    statement:
+      'UPDATE "job_open_phases" SET "priority_pushed_at" = "priority_until" WHERE "priority_until" <= now()',
   },
 ];
 

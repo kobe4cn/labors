@@ -23,6 +23,14 @@ export interface JobOpenPhase {
    * 可选：发布路径没写它的调用方（旧行为）读出来是 undefined，不是 null。
    */
   startsAt?: Date;
+  /**
+   * Favorite 专属期边界推完的时刻（#3151）：openPhasePushRule 的每轮
+   * 额度截断一批时留空，推完才写；额度截断的边界下一轮按它续推。没有
+   * （NULL / 键不存在）= 还没推完。
+   */
+  favoritePushedAt?: Date;
+  /** Priority Window 边界推完的时刻（#3151），语义同 favoritePushedAt。 */
+  priorityPushedAt?: Date;
 }
 
 /** Requester 标记的种类（#735，GLOSSARY「Favorite」「Block」）。 */
@@ -106,6 +114,18 @@ export interface OpenPhaseRepository {
    * 的 Date 不影响已存数据。
    */
   listJobOpenPhases(jobIds: readonly string[]): Promise<Map<string, JobOpenPhase>>;
+  /**
+   * 把「边界推完了」写进对应列（#3151）：openPhasePushRule 一批推完后
+   * 调，boundaries 里给出要标记的边界值。只有库里的边界值等于传入值时
+   * 才写对应列、写 pushedAt——加价重开（saveJobOpenPhase 覆盖出新边界）
+   * 与并发标记赛跑时，不把新边界误标成已推。没给或对不上的列不动；
+   * Job 没有阶段记录时整条 no-op。
+   */
+  markJobOpenPhasePushed(
+    jobId: string,
+    boundaries: { favoriteUntil?: Date; priorityUntil?: Date },
+    pushedAt: Date,
+  ): Promise<void>;
   /** 同一 (ownerId, workerId) 只留一条：后写覆盖（含 kind 改变）。 */
   setRequesterMark(
     ownerId: string,

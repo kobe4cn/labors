@@ -1100,6 +1100,9 @@ function jobOpenPhaseFromRow(row: JobOpenPhaseRow): JobOpenPhase {
   // starts_at 为 NULL（旧行、没写它的调用方）时不放这个键：现有 toEqual
   // 断言不因多出 startsAt: undefined 而失败（键值为 undefined 的键仍算存在）。
   if (row.startsAt !== null) phase.startsAt = row.startsAt;
+  // pushed_at 同理（#3151）：NULL（额度截断没推完）时不放键。
+  if (row.favoritePushedAt !== null) phase.favoritePushedAt = row.favoritePushedAt;
+  if (row.priorityPushedAt !== null) phase.priorityPushedAt = row.priorityPushedAt;
   return phase;
 }
 
@@ -5815,6 +5818,8 @@ export class PostgresRepository implements Repository {
     // 按 jobId 覆盖（每张 Job 至多一条，写法同 saveWorkerProfile 的 upsert）。
     // startsAt 在 insert 和 onConflict 的 set 里都显式写 ?? null：
     // 不带的 phase 覆盖保存时要把旧值清成 NULL（覆盖写语义不变）。
+    // pushed_at 同样 ?? null（#3151）：加价重开覆盖出新边界时清掉旧
+    // 标记，新边界照常推送。
     await this.db
       .insert(schema.jobOpenPhases)
       .values({
@@ -5822,6 +5827,8 @@ export class PostgresRepository implements Repository {
         favoriteUntil: phase.favoriteUntil,
         priorityUntil: phase.priorityUntil,
         startsAt: phase.startsAt ?? null,
+        favoritePushedAt: phase.favoritePushedAt ?? null,
+        priorityPushedAt: phase.priorityPushedAt ?? null,
       })
       .onConflictDoUpdate({
         target: schema.jobOpenPhases.jobId,
@@ -5829,6 +5836,8 @@ export class PostgresRepository implements Repository {
           favoriteUntil: phase.favoriteUntil,
           priorityUntil: phase.priorityUntil,
           startsAt: phase.startsAt ?? null,
+          favoritePushedAt: phase.favoritePushedAt ?? null,
+          priorityPushedAt: phase.priorityPushedAt ?? null,
         },
       });
   }
@@ -5858,6 +5867,38 @@ export class PostgresRepository implements Repository {
       .from(schema.jobOpenPhases)
       .where(inArray(schema.jobOpenPhases.jobId, ids));
     return new Map(rows.map((row) => [row.jobId, jobOpenPhaseFromRow(row)]));
+  }
+
+  async markJobOpenPhasePushed(
+    jobId: string,
+    boundaries: { favoriteUntil?: Date; priorityUntil?: Date },
+    pushedAt: Date,
+  ): Promise<void> {
+    // 只有库里的边界值等于传入值时才写对应列（#3151）：加价重开把边界
+    // 覆盖成新值期间并发标记，不会把新边界误标成已推；没有匹配行的列
+    // 不动。每列一条 UPDATE（一批至多两列，写入次数受推送额度限制）。
+    if (boundaries.favoriteUntil !== undefined) {
+      await this.db
+        .update(schema.jobOpenPhases)
+        .set({ favoritePushedAt: pushedAt })
+        .where(
+          and(
+            eq(schema.jobOpenPhases.jobId, jobId),
+            eq(schema.jobOpenPhases.favoriteUntil, boundaries.favoriteUntil),
+          ),
+        );
+    }
+    if (boundaries.priorityUntil !== undefined) {
+      await this.db
+        .update(schema.jobOpenPhases)
+        .set({ priorityPushedAt: pushedAt })
+        .where(
+          and(
+            eq(schema.jobOpenPhases.jobId, jobId),
+            eq(schema.jobOpenPhases.priorityUntil, boundaries.priorityUntil),
+          ),
+        );
+    }
   }
 
   async setRequesterMark(
