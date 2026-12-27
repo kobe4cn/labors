@@ -19,6 +19,11 @@
 // 不进 truncateAll，run.ts PRESERVED_TABLES）。本票被别人抢走的那张
 // Job 不取消（已不是 open，不在可抢列表里）。
 //
+// 抢单页分页后（#3089，一页 30 张，默认按开始时间）：Worker 停在列表
+// 不刷新、不能翻页，单都用 publishE2eJobStartingSoon 发（开始时间约 1
+// 小时后），排在第 1 页；publishE2eJob 的「明天 + 序号 × 3 小时」在共用
+// 库里会被挤到后面的页。
+//
 // 号段 …301–…308 不与别的文件共用（发码 60 秒限频，每个账号整场 e2e
 // 只登录一次；199–215 已被占用）。
 import { expect, test, type Page } from "@playwright/test";
@@ -27,7 +32,11 @@ import { PRESET_CATEGORIES } from "../app/core/category";
 import { EQUIPMENT_IDS } from "../app/core/equipment";
 
 import { repo } from "./support/db";
-import { cancelE2eJob, changeE2eJobPrice, publishE2eJob } from "./support/flow";
+import {
+  cancelE2eJob,
+  changeE2eJobPrice,
+  publishE2eJobStartingSoon,
+} from "./support/flow";
 import { login } from "./support/login";
 import { fullPageScreenshot } from "./support/screenshot";
 
@@ -178,7 +187,7 @@ test("两个 Worker 停在抢单页：A 在页面上抢走 Job，B 不刷新 10 
   try {
     await saveCompleteWorkerProfile(workerA.id);
     await saveCompleteWorkerProfile(workerB.id);
-    const job = await publishE2eJob(requester.id, GRAB_RACE_JOB_TITLE);
+    const job = await publishE2eJobStartingSoon(requester.id, GRAB_RACE_JOB_TITLE);
     jobId = job.id;
 
     // ---- A、B 两个 browser context 分别登录，都停在 /worker/jobs，且
@@ -244,7 +253,7 @@ test("Worker 停在抢单页：Requester 发布新 Job 10 秒内出现、改价 
     await setNoReloadMarker(page);
 
     // ---- Requester 发布一张新 Job：10 秒内列表出现这一行。----
-    const job = await publishE2eJob(requester.id, PUBLISH_REPRICE_JOB_TITLE);
+    const job = await publishE2eJobStartingSoon(requester.id, PUBLISH_REPRICE_JOB_TITLE);
     jobId = job.id;
     const row = jobRow(page, PUBLISH_REPRICE_JOB_TITLE);
     await expect(row).toHaveCount(1, { timeout: LIVE_TIMEOUT_MS });
@@ -315,7 +324,7 @@ test("390 与 1280 宽各截「新 Job 自动出现前 / 后」对比图（#2195
     );
 
     // ---- 发布后不刷新，两个视口的列表 10 秒内都出现这一行，再截「后」。----
-    const job = await publishE2eJob(requester.id, SCREENSHOT_JOB_TITLE);
+    const job = await publishE2eJobStartingSoon(requester.id, SCREENSHOT_JOB_TITLE);
     jobId = job.id;
     await expect(rowMobile).toHaveCount(1, { timeout: LIVE_TIMEOUT_MS });
     await expect(rowDesktop).toHaveCount(1, { timeout: LIVE_TIMEOUT_MS });

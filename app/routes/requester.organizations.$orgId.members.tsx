@@ -343,7 +343,8 @@ export default function OrganizationMembersPage() {
       render: (row) => (
         <span
           data-member-role={row.role}
-          className="rounded-md bg-muted px-2 py-0.5 text-xs text-muted-foreground"
+          // 不折行：中文「管理员」「成员」在手机宽度下会被挤成一字一行（#3032）。
+          className="whitespace-nowrap rounded-md bg-muted px-2 py-0.5 text-xs text-muted-foreground"
         >
           {roleLabel(lang, row.role)}
         </span>

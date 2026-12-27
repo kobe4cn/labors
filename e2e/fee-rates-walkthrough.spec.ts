@@ -703,8 +703,9 @@ test.describe.serial("费率走通：排期到点生效前后各页金额（#299
       finance.getByRole("heading", { name: "Funds ledger", exact: true }),
     ).toBeVisible();
     const ledgerRows = finance.getByRole("table").locator("tbody tr");
-    // 确认付款记三笔：Secured Amount、Service Fee（0 照写）、Payment Fee。
-    await expect(ledgerRows).toHaveCount(3);
+    // 确认付款记两笔：Secured Amount、Payment Fee（Service Fee 为 0
+    // 不写分录，FEE-009，与 Top-up / 退款口径一致）。
+    await expect(ledgerRows).toHaveCount(2);
     await expect(ledgerRows.nth(0).locator("td").nth(1)).toHaveText(
       "Secured amount",
     );
@@ -712,15 +713,9 @@ test.describe.serial("费率走通：排期到点生效前后各页金额（#299
       nzd(PRICE_CENTS),
     );
     await expect(ledgerRows.nth(1).locator("td").nth(1)).toHaveText(
-      "Service fee",
-    );
-    await expect(ledgerRows.nth(1).locator("td").nth(2)).toHaveText(
-      nzd(JOB_B_CENTS.fee),
-    );
-    await expect(ledgerRows.nth(2).locator("td").nth(1)).toHaveText(
       "Payment fee",
     );
-    await expect(ledgerRows.nth(2).locator("td").nth(2)).toHaveText(
+    await expect(ledgerRows.nth(1).locator("td").nth(2)).toHaveText(
       nzd(JOB_B_CENTS.paymentFee),
     );
     const totalsCard = finance

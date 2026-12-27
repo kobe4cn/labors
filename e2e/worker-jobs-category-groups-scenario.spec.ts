@@ -45,7 +45,7 @@ import {
   type GroupKey,
 } from "../app/worker/category-group";
 import { repo } from "./support/db";
-import { cancelE2eJob, publishE2eJob } from "./support/flow";
+import { cancelE2eJob, publishE2eJobInWindow } from "./support/flow";
 import {
   clustersOverlap,
   pngSize,
@@ -130,13 +130,19 @@ test.beforeAll(async ({ browser }) => {
     categoryIds: PRESET_CATEGORIES.map((category) => category.id),
     equipment: [...EQUIPMENT_IDS],
   });
-  for (const job of JOBS) {
-    const published = await publishE2eJob(
+  // 抢单页分页后（#3089，一页 30 张，默认按开始时间）：publishE2eJob 的
+  // 开始时间是「明天 + 发布序号 × 3 小时」，跑到本文件时共用库里早发的单
+  // 已超过一页，六张单会被挤出第 1 页，列表与地图（同页）就凑不齐。这里
+  // 改发开始时间在约 1 小时后的单（每张错开 1 分钟、各 2 小时），排到
+  // 第 1 页；时间窗与地图 / 图例断言无关，本文件也不 Grab。
+  const firstStart = Date.now() + 60 * 60 * 1000;
+  for (const [index, job] of JOBS.entries()) {
+    const start = new Date(firstStart + index * 60 * 1000);
+    const published = await publishE2eJobInWindow(
       REQUESTER.id,
       job.title,
       job.categoryId,
-      undefined,
-      undefined,
+      { start, end: new Date(start.getTime() + 2 * 60 * 60 * 1000) },
       { suburb: job.suburb, city: CITY },
     );
     publishedJobs.push({ id: published.id, suburb: job.suburb });

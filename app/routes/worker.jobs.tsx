@@ -47,8 +47,8 @@ import {
   WorkerSuspensionNotice,
 } from "../worker/suspension-notice";
 import { WorkerIdentityNotice } from "../worker/identity-notice";
-import { parseJobSort, sortOpenJobs } from "../worker/open-job-sort";
-import { parseJobView } from "../worker/job-view";
+import { parseJobSort } from "../worker/open-job-sort";
+import { jobsHref, parseJobView } from "../worker/job-view";
 import { JobMapFrame } from "../worker/job-map-frame";
 import { readBasemapKey } from "../worker/basemap-config.server";
 import { applyCurrentLocation } from "../worker/current-location-distance";
@@ -69,6 +69,11 @@ import { JobsSortSelect } from "../worker/jobs-sort-select";
 import { Alert } from "../ui/alert";
 import { Briefcase } from "../ui/icons";
 import { EmptyState } from "../ui/empty-state";
+import { Pager, parsePage } from "../ui/pager";
+
+// 每页条数（STR-017 2/2）：修前 4001 张开放单全量下发约 4.8MB，收窄到
+// 一页（写法同 operator.jobs.tsx 的 OPERATOR_JOBS_PAGE_SIZE）。
+const WORKER_JOBS_PAGE_SIZE = 30;
 
 // 行类型 OpenJobRow 在 worker/open-job-card（列表和地图弹出框共用）。
 export async function loader({ request }: Route.LoaderArgs) {
@@ -80,14 +85,18 @@ export async function loader({ request }: Route.LoaderArgs) {
   const sort = parseJobSort(searchParams.get("sort"));
   // 列表 / 地图视图（#2574）同样只放 URL：只有精确的 ?view=map 是地图。
   const view = parseJobView(searchParams.get("view"));
+  // 页码（STR-017 2/2，#3089）：只放 URL（#1829 同款）；null / 非数字 /
+  // ≤0 回到第 1 页，数据量上的越界（?page=999）由命令层压回最后一页。
+  const page = parsePage(searchParams.get("page"));
   // user 已取到，经 opts 传入（不重复读会话），写法同 /worker/assignments。
   const lang = await getLang(request, { user });
   const marketplace = getServerMarketplace();
-  // 命令层按 requesterId 去重查评分聚合（#490），loader 不逐卡重复查。
-  const jobs = await commandsFor(
-    user,
-    marketplace,
-  ).listOpenJobsWithRequesterRating();
+  // 命令层分页（#3088）：可见单先过滤、再排序（sortOpenJobs，与原路由
+  // 同一份纯函数）、再切页；评分只查本页涉及的 requesterId。返回的 page
+  // 是压界后的实际值（?page=999 落在最后一页），total 是可见单总数。
+  const result = await commandsFor(user, marketplace).listOpenJobsPageWithRequesterRating(
+    { sort, page, pageSize: WORKER_JOBS_PAGE_SIZE },
+  );
   // Organization 名称（#748，ADR 0007）：Organization 单的 requesterId 就是
   // orgId，照评分聚合的去重写法（#490）按 requesterId 去重查，不逐卡重复
   // 查；查不到（个人 Requester）是 null。直接读 Organization 不违反
@@ -123,7 +132,7 @@ export async function loader({ request }: Route.LoaderArgs) {
   const profileIncomplete = !isWorkerProfileComplete(profile);
   const organizationNames = new Map(
     await Promise.all(
-      [...new Set(jobs.map((entry) => entry.job.requesterId))].map(
+      [...new Set(result.rows.map((entry) => entry.job.requesterId))].map(
         async (requesterId) => {
           const organization = await repository.getOrganization(requesterId);
           return [requesterId, organization?.name ?? null] as const;
@@ -131,18 +140,16 @@ export async function loader({ request }: Route.LoaderArgs) {
       ),
     ),
   );
-  // 排序（#1829）在内存里做，查库次数不变：sortOpenJobs 先 slice 复制
-  // 再排（不改门面返回的数组），rows 与下面的翻译循环必须用同一个排好
-  // 的数组，译文才跟得上行的位置。
-  const sorted = sortOpenJobs(jobs, sort);
   // suburb 中心点大表（#2453）带全量 LINZ 数据，只能动态 import，路由
   // 文件不能静态引入（不进客户端 bundle，写法同 requester.jobs.$jobId
   // 的 acceptanceDistanceRow）。查表是纯内存操作，不加查库。
   const { lookupSuburb } = await import("../core/nz-suburbs");
   // loader 数据要过 JSON 序列化：时间窗口在服务端格式化成展示串再下发；
   // 字段逐个列（conventions：不整体下发 Job），requesterRating 只带
-  // average / count（不带评分人 id 或单条评分）。
-  const rows: OpenJobRow[] = sorted.map((entry) => {
+  // average / count（不带评分人 id 或单条评分）。rows 与下面的翻译循环
+  // 必须用同一个数组（命令层已排序、已切页的 result.rows），译文才跟得
+  // 上行的位置。
+  const rows: OpenJobRow[] = result.rows.map((entry) => {
     // 取货 suburb 中心点（#2453）：用行上的 suburb / city 查表（就是
     // 可见性判定用的同一对值），查不到不写键（见 OpenJobRow 注释）。
     const pickupCenter = lookupSuburb(
@@ -208,7 +215,7 @@ export async function loader({ request }: Route.LoaderArgs) {
   // 翻译标记，列表不需要）。
   const translateMany = getServerBatchContentTranslator();
   const translatedTitles = await translateMany(
-    sorted.map((entry) => ({
+    result.rows.map((entry) => ({
       text: entry.job.title,
       lang: entry.job.description.lang,
     })),
@@ -225,6 +232,12 @@ export async function loader({ request }: Route.LoaderArgs) {
     profileIncomplete,
     sort,
     view,
+    // 分页（STR-017 2/2，#3089）：page 用命令层压界后的值（?page=999
+    // 落在最后一页），Pager 按它渲染当前页与上一页链接；total 是可见单
+    // 总数，pageSize 固定 30。
+    page: result.page,
+    total: result.total,
+    pageSize: result.pageSize,
     // 底图 key（#2574，ADR 0020）：浏览器可见、绑定域名的公开 key，瓦片
     // URL 必须在浏览器里拼，所以下发；只在地图视图下发（#2599 review），
     // 列表视图用不到、不随响应出去；没配为 null，地图视图降级提示。
@@ -327,6 +340,9 @@ export default function WorkerJobsPage() {
     profileIncomplete,
     sort,
     view,
+    page,
+    total,
+    pageSize,
     basemapKey,
     ban,
     suspension,
@@ -369,7 +385,9 @@ export default function WorkerJobsPage() {
   }, []);
   // 拿到定位后现算距离与排序（#2497）：纯函数见 current-location-distance。
   // SSE 刷新（上面的 useJobListLive）只会整体替换 rows、不卸载组件，
-  // memo 依赖 rows 自动重算，不另存算好的副本。
+  // memo 依赖 rows 自动重算，不另存算好的副本。#3089 起 rows 只是当前
+  // 页（ADR 0020：定位坐标不上传，服务端分页只能按常驻区域切页）——
+  // 「使用当前位置」的重排只在本页内生效，不跨页、不改变 URL 页码。
   const located = useMemo(
     () => applyCurrentLocation(rows, position, sort),
     [rows, position, sort],
@@ -620,6 +638,17 @@ export default function WorkerJobsPage() {
         <JobsSortSelect lang={lang} sort={sort} view={view} />
       </div>
       {body}
+      {/* 分页条（STR-017 2/2，#3089）：两种视图共用同一页 rows，放在
+          body 之后、分支之外（写法同 operator.jobs.tsx）。翻页链接经
+          hrefFor 保留 sort / view；切到别的排序或视图走 JobsViewToggle /
+          JobsSortSelect 的链接与表单——不带 page，天然回到第 1 页。 */}
+      <Pager
+        lang={lang}
+        page={page}
+        total={total}
+        pageSize={pageSize}
+        hrefFor={(p) => jobsHref({ sort, view, page: p })}
+      />
     </div>
   );
 }

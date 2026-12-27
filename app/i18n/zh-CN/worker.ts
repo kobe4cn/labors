@@ -133,6 +133,14 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // 不带具体上限数值（t 不支持插值）。
   "worker.jobDetail.grabRejected.timeWindowOverlap":
     "你已有与这张单时间窗口重叠的进行中工单。",
+  // 与本单时间重叠的提前说明（#3118）：在抢单按钮上方写明是哪一单。
+  // {title} 是重叠工单的标题（显示原文），{time} 是 loader 格式化好的
+  // 时间窗口；多张时 {total} 是重叠总张数，en 用总数减一
+  // （overlapWarning.others），两个占位都由 fillTemplate 传入。
+  "worker.jobDetail.overlapWarning.one":
+    "与你已接的「{title}」时间重叠（{time}）",
+  "worker.jobDetail.overlapWarning.many":
+    "与你已接的「{title}」等 {total} 单时间重叠",
   "worker.jobDetail.grabRejected.concurrencyLimit":
     "你进行中的工单数已达到当前等级的同时接单上限。",
   // 缺少 Job 要求的 Credential（#624 / #501）：引导语，冒号后逐项列出

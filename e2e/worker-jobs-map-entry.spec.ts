@@ -28,7 +28,7 @@ import { PRESET_CATEGORIES } from "../app/core/category";
 import { EQUIPMENT_IDS } from "../app/core/equipment";
 import { LINZ_ATTRIBUTION_URL } from "../app/worker/job-map-frame";
 import { repo } from "./support/db";
-import { cancelE2eJob, publishE2eJob } from "./support/flow";
+import { cancelE2eJob, publishE2eJobStartingSoon } from "./support/flow";
 import { MOBILE_390, TILE_PATTERN, TILE_PNG } from "./support/job-map";
 import { login } from "./support/login";
 import { clickNav } from "./support/navigation";
@@ -78,8 +78,11 @@ test.beforeAll(async ({ browser }) => {
     categoryIds: PRESET_CATEGORIES.map((category) => category.id),
     equipment: [...EQUIPMENT_IDS],
   });
-  jobAId = (await publishE2eJob(REQUESTER.id, JOB_A_TITLE)).id;
-  jobBId = (await publishE2eJob(REQUESTER.id, JOB_B_TITLE)).id;
+  // 抢单页分页后（#3089，一页 30 张，默认按开始时间，距离相同也按开始
+  // 时间）：本文件要停在第 1 页（列表与地图都只有当前页），发开始时间
+  // 约 1 小时后的单排到第 1 页。
+  jobAId = (await publishE2eJobStartingSoon(REQUESTER.id, JOB_A_TITLE)).id;
+  jobBId = (await publishE2eJobStartingSoon(REQUESTER.id, JOB_B_TITLE)).id;
 
   context = await browser.newContext({ viewport: MOBILE_390 });
   // LINZ 一律拦下回 1×1 PNG（不访问外网）。

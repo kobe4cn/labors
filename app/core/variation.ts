@@ -96,7 +96,8 @@ export function variationCapExceeded(
  * 批准 Variation 时追加金额对应的 Service Fee（#400 拆 1/2，#18 的
  * 决定）：按发布时 Category 快照的同一费率，只收比例部分、不收固定
  * 部分。调用方不能把快照费率原样传给 serviceFeeFor，必须经它去掉
- * fixed。零费率 Category 返回 0（批准照样写一笔 0 元的 FEE）。
+ * fixed。零费率 Category 返回 0（批准时 Service Fee 为 0 不写 FEE
+ * 分录，FEE-009）。
  */
 export function variationServiceFee(
   amount: Cents,
