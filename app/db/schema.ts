@@ -314,6 +314,15 @@ export const jobs = pgTable("jobs", {
   index("jobs_open_seq_idx")
     .on(table.seq)
     .where(sql`status = 'open'`),
+  // 运营 Job 列表分页（#3086 / STR-015）按 ORDER BY published_at DESC,
+  // id ASC 排序切页，量级（1 万单）下没有索引会退化为全表扫描加排序。
+  // DESC 显式补 nullsFirst：查询里 desc() 不带 nulls 选项，PostgreSQL
+  // 的默认是 NULLS FIRST，索引要与它完全一致才能免排序（drizzle-kit
+  // 对裸 .desc() 生成 NULLS LAST，顺序对不上规划器弃用）。
+  index("jobs_published_at_id_idx").on(
+    table.publishedAt.desc().nullsFirst(),
+    table.id,
+  ),
 ]);
 
 /**
@@ -562,6 +571,11 @@ export const assignments = pgTable(
     index("assignments_auto_grabbed_at_idx")
       .on(table.autoGrabbedAt)
       .where(sql`auto_grabbed_at IS NOT NULL`),
+    // 运营 Job 列表分页（#3086 / STR-015）：按 job_id IN (...) 取本页
+    // 全部 Assignment 并按 seq 排序，以及 inProgress 过滤的相关子查询
+    // （job_id = ? 的最后一行 abandoned_at 为空的行）都走本索引；
+    // assignments_job_id_live_unique 是部分索引，这两处用不上。
+    index("assignments_job_id_seq_idx").on(table.jobId, table.seq),
   ],
 );
 
