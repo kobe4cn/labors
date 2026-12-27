@@ -311,6 +311,17 @@ export default function OperatorReconciliationPage() {
           getRowKey={singleRowKey}
           empty={null}
         />
+        {/* 已赔付给发单方合计（#3039）：赔付和 Recovery 等额配对记账，上面
+            的差异恒为 0，财务从这一行读平台垫付退回了多少；只是展示，不进
+            hasDiff、不标红。 */}
+        <dl className="flex items-baseline justify-between gap-4">
+          <dt className="text-sm text-muted-foreground">
+            {t(lang, "operator.reconciliation.guarantee.paidToRequesters")}
+          </dt>
+          <dd>
+            <Money cents={guarantee.paidToRequesters} lang={lang} />
+          </dd>
+        </dl>
       </ReconGroup>
       <ReconGroup
         title={t(lang, "operator.reconciliation.group.recovery")}

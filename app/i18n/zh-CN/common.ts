@@ -178,6 +178,9 @@ const zhCN: Record<keyof typeof enCommon, string> = {
   "common.devUi.shells.requesterMobileNavLabel": "发单方手机导航",
   "common.devUi.shells.operatorNavLabel": "运营主导航",
   "common.watermark.noLocation": "未提供定位",
+  // 表单提交的网络中断提示（#3082，R6 IDV-012）：Worker 身份核验 /
+  // Credential 两页共用一个 key，文案完全一样。
+  "common.error.network": "网络连接中断，请检查网络后重试",
   // Equipment 显示名（#383）：Requester 发布表单与之后的 Worker 设置页
   // 共用；译名与 GLOSSARY「Equipment」一致，id 来自 core 的 EQUIPMENT_IDS。
   "common.equipment.label": "所需设备",

@@ -259,6 +259,7 @@ describePg("迁移", () => {
         "open_phase_config",
         "auto_grab_config",
         "auto_grab_rules",
+        "worker_availability",
         "job_open_phases",
         "requester_worker_marks",
         "additional_bonuses",
@@ -266,6 +267,17 @@ describePg("迁移", () => {
         "bad_faith_flag_events",
       ]),
     );
+  });
+
+  // #3110：迁移给存量行补的默认值是 custom——实际查库验证（迁移跑过
+  // 之后 information_schema 里的列默认值）。
+  it("auto_grab_rules.slot_mode 迁移默认值是 custom（#3110）", async () => {
+    const result = await pool.query<{ column_default: string | null }>(
+      `SELECT column_default FROM information_schema.columns
+       WHERE table_schema = 'public' AND table_name = 'auto_grab_rules' AND column_name = 'slot_mode'`,
+    );
+    expect(result.rows).toHaveLength(1);
+    expect(result.rows[0]!.column_default).toBe("'custom'::text");
   });
 
   it("assignments 新增可空数组列 before_photo_refs，旧单值列 before_photo_ref 原样保留（#20 决定 3-B）", async () => {

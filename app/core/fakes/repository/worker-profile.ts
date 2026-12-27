@@ -4,6 +4,7 @@ import { isPlausibleUserId } from "../../ids";
 import { DuplicatePendingCredentialError } from "../../ports/worker-profile";
 import type {
   AutoGrabRule,
+  WorkerAvailability,
   WorkerBankAccount,
   WorkerBankAccountForPayout,
   WorkerBankAccountInput,
@@ -89,6 +90,18 @@ function copyAutoGrabRule(rule: AutoGrabRule): AutoGrabRule {
     ...rule,
     categoryIds: [...rule.categoryIds],
     days: [...rule.days],
+  };
+}
+
+/**
+ * 可工作时间存取都深复制（#3110）：weekly 的每项和 unavailableDates 都
+ * 要复制，调用方改手里的嵌套对象 / 数组不动存储。
+ */
+function copyWorkerAvailability(a: WorkerAvailability): WorkerAvailability {
+  return {
+    workerId: a.workerId,
+    weekly: a.weekly.map((slot) => ({ ...slot })),
+    unavailableDates: [...a.unavailableDates],
   };
 }
 
@@ -232,7 +245,13 @@ export class InMemoryWorkerProfileStore extends InMemoryOrganizationStore implem
       throw new Error(`saveAutoGrabRule: user ${rule.workerId} not found`);
     }
     // 按 workerId 覆盖（与 PG 的 upsert 同语义）；检查与写入之间没有 await。
-    this.autoGrabRules.set(rule.workerId, copyAutoGrabRule(rule));
+    // slotMode 不传时新建写 custom、覆盖保留原值（#3110 decided）：读回
+    // 总是带值，表单整对象覆盖保存不带这个字段。
+    const previous = this.autoGrabRules.get(rule.workerId);
+    this.autoGrabRules.set(rule.workerId, {
+      ...copyAutoGrabRule(rule),
+      slotMode: rule.slotMode ?? previous?.slotMode ?? "custom",
+    });
   }
 
   async listEnabledAutoGrabRules(): Promise<AutoGrabRule[]> {
@@ -240,6 +259,43 @@ export class InMemoryWorkerProfileStore extends InMemoryOrganizationStore implem
     return [...this.autoGrabRules.values()]
       .filter((rule) => rule.enabled)
       .map(copyAutoGrabRule);
+  }
+
+  /** Worker 的可工作时间（#3110）：键是 workerId，每个 Worker 至多一条。 */
+  private readonly workerAvailabilities = new Map<string, WorkerAvailability>();
+
+  async getWorkerAvailability(
+    workerId: string,
+  ): Promise<WorkerAvailability | undefined> {
+    // 形状非法的 workerId 直接按不存在处理（同 getAutoGrabRule 的约定，
+    // 与 PG 一致），不查 Map。
+    if (!isPlausibleUserId(workerId)) return undefined;
+    const stored = this.workerAvailabilities.get(workerId);
+    return stored === undefined ? undefined : copyWorkerAvailability(stored);
+  }
+
+  async saveWorkerAvailability(availability: WorkerAvailability): Promise<void> {
+    // 形状非法的 userId 直接拒绝，不把非法原串拼进错误信息（同
+    // saveAutoGrabRule）；用户不存在抛错，错误信息只带 userId，PG 靠
+    // worker_availability → users 的外键挡，这里查 users。
+    if (!isPlausibleUserId(availability.workerId)) {
+      throw new Error("saveWorkerAvailability: user not found");
+    }
+    if (!this.users.has(availability.workerId)) {
+      throw new Error(
+        `saveWorkerAvailability: user ${availability.workerId} not found`,
+      );
+    }
+    // 按 workerId 覆盖（与 PG 的 upsert 同语义）；检查与写入之间没有 await。
+    this.workerAvailabilities.set(
+      availability.workerId,
+      copyWorkerAvailability(availability),
+    );
+  }
+
+  async listWorkerAvailabilities(): Promise<WorkerAvailability[]> {
+    // 插入顺序返回（顺序契约上不做保证，调用方别依赖，同 listWorkerBankAccounts）。
+    return [...this.workerAvailabilities.values()].map(copyWorkerAvailability);
   }
 
   // 「暂停已通知」标记（#1955）：单独一个 Map，不放进规则对象——
