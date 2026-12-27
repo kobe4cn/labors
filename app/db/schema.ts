@@ -2227,10 +2227,11 @@ export const feeRateSchedules = pgTable(
     check("fee_rate_schedules_service_fee_fixed_check", sql`${table.serviceFeeFixed} >= 0`),
     check("fee_rate_schedules_payment_fee_bps_check", sql`${table.paymentFeeBps} >= 0`),
     check("fee_rate_schedules_payment_fee_fixed_check", sql`${table.paymentFeeFixed} >= 0`),
-    index("fee_rate_schedules_effective_from_created_at_seq_idx").on(
+    // 索引不加 seq（#3124）：换索引要 DROP 旧索引，迁移安全底线不放行；
+    // 表很小，seq 只在同刻同毫秒并列时作最后次序键，不需要进索引。
+    index("fee_rate_schedules_effective_from_created_at_idx").on(
       table.effectiveFrom,
       table.createdAt,
-      table.seq,
     ),
   ],
 );

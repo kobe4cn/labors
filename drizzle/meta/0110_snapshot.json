@@ -1,5 +1,5 @@
 {
-  "id": "a29edd95-e9bf-4bca-ad9e-ab191e8104df",
+  "id": "60174194-8a6a-4b48-bfb2-cf75118aeeff",
   "prevId": "5fcbb996-9d72-4831-9523-a4c9e55396d0",
   "version": "7",
   "dialect": "postgresql",
@@ -1598,8 +1598,8 @@
         }
       },
       "indexes": {
-        "fee_rate_schedules_effective_from_created_at_seq_idx": {
-          "name": "fee_rate_schedules_effective_from_created_at_seq_idx",
+        "fee_rate_schedules_effective_from_created_at_idx": {
+          "name": "fee_rate_schedules_effective_from_created_at_idx",
           "columns": [
             {
               "expression": "effective_from",
@@ -1609,12 +1609,6 @@
             },
             {
               "expression": "created_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "seq",
               "isExpression": false,
               "asc": true,
               "nulls": "last"

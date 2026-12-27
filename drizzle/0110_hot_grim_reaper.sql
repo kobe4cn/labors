@@ -1,3 +1,0 @@
-DROP INDEX "fee_rate_schedules_effective_from_created_at_idx";--> statement-breakpoint
-ALTER TABLE "fee_rate_schedules" ADD COLUMN "seq" bigint NOT NULL GENERATED ALWAYS AS IDENTITY (sequence name "fee_rate_schedules_seq_seq" INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807 START WITH 1 CACHE 1);--> statement-breakpoint
-CREATE INDEX "fee_rate_schedules_effective_from_created_at_seq_idx" ON "fee_rate_schedules" USING btree ("effective_from","created_at","seq");
