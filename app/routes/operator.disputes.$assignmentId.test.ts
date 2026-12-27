@@ -19,6 +19,8 @@ import {
   disputeSettlementEntries,
   type InMemoryDisputeStore,
 } from "../core/dispute";
+import { InMemoryAuditLog } from "../core/audit-log";
+import type { AuditEntry } from "../core/audit-log";
 import type { InMemoryChatStore } from "../core/chat";
 import { InMemoryRepository } from "../core/fakes";
 import { InMemoryIdentityVerificationStore } from "../core/identity-verification";
@@ -50,6 +52,9 @@ const state = vi.hoisted(() => ({
   chatStore: undefined as InMemoryChatStore | undefined,
   // 头像（#2522）：getServerIdentityVerificationStore 与用例造数共用。
   identityStore: undefined as InMemoryIdentityVerificationStore | undefined,
+  // 审计（#3238）：getServerAuditLog 换成 InMemoryAuditLog（InMemory
+  // 实现在 core/audit-log，非 fakes），与本页 action 共享实例。
+  audit: undefined as InstanceType<typeof InMemoryAuditLog> | undefined,
 }));
 
 // 内容翻译（#810）：写法照 worker.assignments.$assignmentId.test.ts——
@@ -143,6 +148,18 @@ vi.mock("../core/chat.server", async () => {
         notifier: new FakeNotifier(),
       });
     },
+  };
+});
+
+// 审计（#3238）：getServerAuditLog 换成 InMemoryAuditLog（写法照
+// operator.audit-log.test.ts 的 vi.hoisted state），action 的
+// runAudited 落到内存实现，不连库。
+vi.mock("../core/audit-log.server", async () => {
+  const { InMemoryAuditLog } = await import("../core/audit-log");
+  const NOW_MS = Date.parse("2026-12-27T05:00:00Z");
+  return {
+    getServerAuditLog: () =>
+      (state.audit ??= new InMemoryAuditLog({ now: () => new Date(NOW_MS) })),
   };
 });
 
@@ -305,11 +322,71 @@ async function escalateBackToDisputed(assignmentId: string): Promise<void> {
   expect(moved?.status).toBe("disputed");
 }
 
+/**
+ * 造一条已判 No-show（withdrawn + noShowAt）且 Worker 已申诉（kind =
+ * noShow、未裁定）的 Assignment，返回它的 id。noShow 种子照
+ * worker.assignments 测试的 seedNoShow 写法（那边的依赖导不出来）：
+ * grabbed 条件更新成 withdrawn 并写 noShowAt，再走三参数门面申诉。
+ */
+async function seedNoShowAppeal(): Promise<string> {
+  const repo = state.repo!;
+  if ((await repo.getUser("requester-1")) === undefined) {
+    await repo.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+  }
+  if ((await repo.getUser("worker-1")) === undefined) {
+    await repo.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+  }
+  const job = await repo.saveJob({
+    requesterId: "requester-1",
+    title: "Mow the front lawn",
+    description: en("Front lawn about 80 m²."),
+    price: 9000,
+    timeWindow: {
+      start: new Date("2026-12-13T20:00:00Z"),
+      end: new Date("2026-12-13T22:00:00Z"),
+    },
+    status: "open",
+    publishedAt: new Date("2026-12-06T00:00:00Z"),
+  });
+  const grabbed = await repo.claimJob(
+    job.id,
+    "worker-1",
+    new Date("2026-12-13T19:00:00Z"),
+  );
+  // 判定时刻取当前时间往前 1 天：申诉窗口是判定后 7 天（#2671），
+  // 写死日期会在窗口关闭后让夹具变红。
+  const noShowAt = new Date(Date.now() - 24 * 60 * 60 * 1000);
+  const withdrawn = await repo.transitionAssignment(
+    { ...grabbed!, status: "withdrawn", noShowAt },
+    { status: "grabbed", rejections: 0, variations: 0, variationPending: false, disputed: false },
+  );
+  expect(withdrawn?.status).toBe("withdrawn");
+  expect(withdrawn?.noShowAt).toBeDefined();
+  const { getServerDisputes } = await import("../core/marketplace.server");
+  const record = await getServerDisputes().openNoShowAppeal(
+    "worker-1",
+    withdrawn!.id,
+    { text: "I was there but check-in kept failing.", lang: "en" },
+  );
+  expect(record?.kind).toBe("noShow");
+  expect(record?.noShowVerdict).toBeUndefined();
+  return withdrawn!.id;
+}
+
 beforeEach(() => {
   state.repo = new InMemoryRepository();
   state.disputeStore = undefined;
   state.chatStore = undefined;
   state.identityStore = new InMemoryIdentityVerificationStore();
+  state.audit = undefined;
   // 默认 RecordingTranslator：多数用例只关心「没有译文」；要断言调用
   // 次数 / 替换抛错实现的用例在 loader 第一次调用之前自己换。
   mockTranslation.translator = new RecordingTranslator();
@@ -4264,65 +4341,6 @@ describe("/operator/disputes/:assignmentId：No-show 误判裁定（#2694）", (
     return state.disputeStore!.allNoShowVerdictEvents();
   }
 
-  /**
-   * 造一条已判 No-show（withdrawn + noShowAt）且 Worker 已申诉（kind =
-   * noShow、未裁定）的 Assignment，返回它的 id。noShow 种子照
-   * worker.assignments 测试的 seedNoShow 写法（那边的依赖导不出来）：
-   * grabbed 条件更新成 withdrawn 并写 noShowAt，再走三参数门面申诉。
-   */
-  async function seedNoShowAppeal(): Promise<string> {
-    const repo = state.repo!;
-    if ((await repo.getUser("requester-1")) === undefined) {
-      await repo.createUser({
-        id: "requester-1",
-        phone: "+64210000001",
-        role: "requester",
-      });
-    }
-    if ((await repo.getUser("worker-1")) === undefined) {
-      await repo.createUser({
-        id: "worker-1",
-        phone: "+64210000002",
-        role: "worker",
-      });
-    }
-    const job = await repo.saveJob({
-      requesterId: "requester-1",
-      title: "Mow the front lawn",
-      description: en("Front lawn about 80 m²."),
-      price: 9000,
-      timeWindow: {
-        start: new Date("2026-12-13T20:00:00Z"),
-        end: new Date("2026-12-13T22:00:00Z"),
-      },
-      status: "open",
-      publishedAt: new Date("2026-12-06T00:00:00Z"),
-    });
-    const grabbed = await repo.claimJob(
-      job.id,
-      "worker-1",
-      new Date("2026-12-13T19:00:00Z"),
-    );
-    // 判定时刻取当前时间往前 1 天：申诉窗口是判定后 7 天（#2671），
-    // 写死日期会在窗口关闭后让夹具变红。
-    const noShowAt = new Date(Date.now() - 24 * 60 * 60 * 1000);
-    const withdrawn = await repo.transitionAssignment(
-      { ...grabbed!, status: "withdrawn", noShowAt },
-      { status: "grabbed", rejections: 0, variations: 0, variationPending: false, disputed: false },
-    );
-    expect(withdrawn?.status).toBe("withdrawn");
-    expect(withdrawn?.noShowAt).toBeDefined();
-    const { getServerDisputes } = await import("../core/marketplace.server");
-    const record = await getServerDisputes().openNoShowAppeal(
-      "worker-1",
-      withdrawn!.id,
-      { text: "I was there but check-in kept failing.", lang: "en" },
-    );
-    expect(record?.kind).toBe("noShow");
-    expect(record?.noShowVerdict).toBeUndefined();
-    return withdrawn!.id;
-  }
-
   // 门禁：两种角色的页面与 .data 请求都要 403（throw，不是 return）。
   it.each(
     (
@@ -4604,4 +4622,386 @@ describe("/operator/disputes/:assignmentId：No-show 误判裁定（#2694）", (
   async function generalOperatorCookie(): Promise<string> {
     return createOperator("operator-2", "+64210000005", "general");
   }
+});
+
+// 6 个运营命令补写审计（#3238，Audit Log 4a/11，ADR 0027）：命令成功
+// 与审计同事务（路由层 runAudited），字段口径——操作人 = 当前 Operator、
+// 范围 = 平台、对象 = 本 Assignment，数据主体 = 该单 Worker（撤销
+// Bad-faith = 发单方：组织单 organization、个人单 user），理由只有撤销
+// 带。被命令拒绝的不写：门禁 403（general 做确认）与业务拒绝 409。
+describe("/operator/disputes/:assignmentId action：6 个命令补写审计（#3238）", () => {
+  const REVOKE_REASON = "Requester showed delivery photos, flag was mistaken";
+  const FLAG_REASON = "Keeps rejecting finished work to dodge payment";
+
+  /** action 的请求参数（照上面资金类 describe 的同款）。 */
+  function actionArgs(
+    assignmentId: string,
+    body: BodyInit,
+    headers: Record<string, string> = {},
+  ): Route.ActionArgs {
+    return {
+      request: new Request(
+        `http://x/operator/disputes/${assignmentId}`,
+        { method: "post", body, headers: { Origin: "http://x", ...headers } },
+      ),
+      params: { assignmentId },
+      context: {},
+    } as Route.ActionArgs;
+  }
+
+  /** 审计记录（经被 mock 的 getServerAuditLog 读回；每例全新实例）。 */
+  async function auditRecords() {
+    const { getServerAuditLog } = await import("../core/audit-log.server");
+    return (await getServerAuditLog().list({}, { page: 1, pageSize: 100 }))
+      .rows;
+  }
+
+  /** 断言审计恰好一条且整条字段与期望一致（id / 时刻由存储分配）。 */
+  async function expectSingleAuditEntry(expected: AuditEntry): Promise<void> {
+    const rows = await auditRecords();
+    expect(rows).toHaveLength(1);
+    const { id, occurredAt, ...entry } = rows[0]!;
+    expect(id).toEqual(expect.any(String));
+    expect(occurredAt).toEqual(expect.any(Date));
+    expect(entry).toEqual(expected);
+  }
+
+  /** 门禁 / 业务拒绝后审计必须仍是空的。 */
+  async function expectAuditEmpty(): Promise<void> {
+    expect(await auditRecords()).toHaveLength(0);
+  }
+
+  /** general / finance 各建一个 Operator（id 固定，四眼原则要换人确认）。 */
+  async function generalCookie(): Promise<string> {
+    return createOperator("operator-2", "+64210000005", "general");
+  }
+
+  async function financeCookie(): Promise<string> {
+    return createOperator("operator-1", "+64210000004", "finance");
+  }
+
+  /** 经 facade 提交资金类裁决造「待财务确认」，不经路由（路由会写审计）。 */
+  async function seedPendingVerdict(
+    assignmentId: string,
+    operatorId: string,
+  ): Promise<Date> {
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    await getServerDisputes().submitMoneyVerdict(operatorId, assignmentId, {
+      kind: "payWorker",
+    });
+    const record = await getServerDisputes().get(assignmentId);
+    if (record?.submittedAt === undefined) {
+      throw new Error("造数没到位：裁决已提交才有提交时刻");
+    }
+    return record.submittedAt;
+  }
+
+  /** 给这单 Requester 打标记（经 facade，随裁决落 flag 事件）。 */
+  async function flagRequester(assignmentId: string, operatorId: string) {
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    await getServerDisputes().submitMoneyVerdict(operatorId, assignmentId, {
+      kind: "payWorker",
+      badFaith: { reason: FLAG_REASON },
+    });
+  }
+
+  // —— No-show 误判裁定（resolveNoShowAppeal）：两个裁定方向同走一个
+  // 动作码，数据主体都是该单 Worker。
+  it.each(["noShowOverturned", "noShowUpheld"] as const)(
+    "intent=%s 成功：审计一条 noShowAppeal.resolve，主体 Worker、对象 Assignment、平台范围、无理由",
+    async (intent) => {
+      const { route } = await loadRoute();
+      const assignmentId = await seedNoShowAppeal();
+      const cookie = await generalCookie();
+
+      const response = await route.action(
+        actionArgs(
+          assignmentId,
+          verdictForm({ intent, omitPercent: true }),
+          { Cookie: cookie },
+        ),
+      );
+
+      expect(response).toBeInstanceOf(Response);
+      expect((response as Response).status).toBe(302);
+      await expectSingleAuditEntry({
+        actor: { kind: "user", userId: "operator-2" },
+        action: "noShowAppeal.resolve",
+        subject: { type: "user", id: "worker-1" },
+        object: { type: "assignment", id: assignmentId },
+        scopeOrganizationId: null,
+        reason: null,
+      });
+    },
+  );
+
+  // —— 提交资金类裁决（submitDisputeVerdict）：命令只是被 runAudited
+  // 包住，路由的表单解析照旧；成功后审计一条。
+  it("intent=payWorker 成功：审计一条 dispute.submitVerdict，主体 Worker", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await generalCookie();
+
+    const response = await route.action(
+      actionArgs(
+        assignmentId,
+        verdictForm({ intent: "payWorker", omitPercent: true }),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect(response).toBeInstanceOf(Response);
+    expect((response as Response).status).toBe(302);
+    await expectSingleAuditEntry({
+      actor: { kind: "user", userId: "operator-2" },
+      action: "dispute.submitVerdict",
+      subject: { type: "user", id: "worker-1" },
+      object: { type: "assignment", id: assignmentId },
+      scopeOrganizationId: null,
+      reason: null,
+    });
+  });
+
+  // 带「恶意发起」勾选提交：core 在同一步里打 Flag，但审计仍只写
+  // submitVerdict 一条（不新增动作码）；审计的 reason 不抄 Flag 的理由
+  //（理由只有撤销 Bad-faith 才带）。
+  it("intent=payWorker 带恶意发起勾选：审计仍恰好一条 dispute.submitVerdict，reason 为 null", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await generalCookie();
+
+    const response = await route.action(
+      actionArgs(
+        assignmentId,
+        verdictForm({
+          intent: "payWorker",
+          omitPercent: true,
+          badFaith: true,
+          badFaithReason: FLAG_REASON,
+        }),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect(response).toBeInstanceOf(Response);
+    expect((response as Response).status).toBe(302);
+    await expectSingleAuditEntry({
+      actor: { kind: "user", userId: "operator-2" },
+      action: "dispute.submitVerdict",
+      subject: { type: "user", id: "worker-1" },
+      object: { type: "assignment", id: assignmentId },
+      scopeOrganizationId: null,
+      reason: null,
+    });
+    const events = await (
+      await import("../core/marketplace.server")
+    ).getServerDisputes().badFaithFlagEventsFor("requester-1");
+    expect(events).toHaveLength(1);
+  });
+
+  // —— 财务确认（confirmDisputeVerdict）：只有 finance 能确认；确认人
+  // 与提交人不同（四眼原则）。
+  it("intent=confirm 成功（finance 确认他人提交）：审计一条 dispute.confirmVerdict，主体 Worker", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    await financeCookie();
+    const submittedAt = await seedPendingVerdict(assignmentId, "operator-1");
+    const confirmer = await createOperator(
+      "operator-3",
+      "+64210000006",
+      "finance",
+    );
+
+    const response = await route.action(
+      actionArgs(
+        assignmentId,
+        verdictForm({
+          intent: "confirm",
+          omitPercent: true,
+          submittedAt: submittedAt.toISOString(),
+        }),
+        { Cookie: confirmer },
+      ),
+    );
+
+    expect(response).toBeInstanceOf(Response);
+    expect((response as Response).status).toBe(302);
+    await expectSingleAuditEntry({
+      actor: { kind: "user", userId: "operator-3" },
+      action: "dispute.confirmVerdict",
+      subject: { type: "user", id: "worker-1" },
+      object: { type: "assignment", id: assignmentId },
+      scopeOrganizationId: null,
+      reason: null,
+    });
+  });
+
+  // —— 驳回待确认裁决（rejectDisputeVerdict）：finance 驳回别人的提交。
+  it("intent=rejectVerdict 成功（finance 驳回他人提交）：审计一条 dispute.rejectVerdict，主体 Worker", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    await financeCookie();
+    const submittedAt = await seedPendingVerdict(assignmentId, "operator-1");
+    const rejecter = await createOperator(
+      "operator-3",
+      "+64210000006",
+      "finance",
+    );
+
+    const response = await route.action(
+      actionArgs(
+        assignmentId,
+        verdictForm({
+          intent: "rejectVerdict",
+          omitPercent: true,
+          submittedAt: submittedAt.toISOString(),
+        }),
+        { Cookie: rejecter },
+      ),
+    );
+
+    expect(response).toBeInstanceOf(Response);
+    expect((response as Response).status).toBe(302);
+    await expectSingleAuditEntry({
+      actor: { kind: "user", userId: "operator-3" },
+      action: "dispute.rejectVerdict",
+      subject: { type: "user", id: "worker-1" },
+      object: { type: "assignment", id: assignmentId },
+      scopeOrganizationId: null,
+      reason: null,
+    });
+  });
+
+  // —— 要求 Rework（orderDisputeRework）：不动钱，审计照写。
+  it("intent=rework 成功：审计一条 dispute.orderRework，主体 Worker", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await generalCookie();
+
+    const response = await route.action(
+      actionArgs(
+        assignmentId,
+        verdictForm({ intent: "rework", omitPercent: true }),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect(response).toBeInstanceOf(Response);
+    expect((response as Response).status).toBe(302);
+    await expectSingleAuditEntry({
+      actor: { kind: "user", userId: "operator-2" },
+      action: "dispute.orderRework",
+      subject: { type: "user", id: "worker-1" },
+      object: { type: "assignment", id: assignmentId },
+      scopeOrganizationId: null,
+      reason: null,
+    });
+  });
+
+  // —— 撤销 Bad-faith（revokeBadFaithFlag）：理由进 reason，数据主体按
+  // 发单方实际类型。
+  it("intent=revokeBadFaith 成功（个人单）：审计一条 badFaithFlag.revoke，主体 user=Requester、带理由", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    await flagRequester(assignmentId, "operator-2");
+    const cookie = await generalCookie();
+    const form = new FormData();
+    form.set("intent", "revokeBadFaith");
+    form.set("badFaithReason", REVOKE_REASON);
+
+    const response = await route.action(
+      actionArgs(assignmentId, form, { Cookie: cookie }),
+    );
+
+    expect(response).toBeInstanceOf(Response);
+    expect((response as Response).status).toBe(302);
+    expect((response as Response).headers.get("Location")).toBe(
+      `/operator/disputes/${assignmentId}?badFaithRevoked=1`,
+    );
+    await expectSingleAuditEntry({
+      actor: { kind: "user", userId: "operator-2" },
+      action: "badFaithFlag.revoke",
+      subject: { type: "user", id: "requester-1" },
+      object: { type: "assignment", id: assignmentId },
+      scopeOrganizationId: null,
+      reason: REVOKE_REASON,
+    });
+  });
+
+  // 组织单（Job 带 publishedBy，ADR 0007）：requesterId 是 Organization
+  // id，数据主体写 organization（#3101 的 sandcastle:decided）。
+  it("intent=revokeBadFaith 成功（组织单）：数据主体写 organization=orgId，理由照带", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment(
+      {},
+      { publishedBy: "publisher-1" },
+      "org-1",
+    );
+    await flagRequester(assignmentId, "operator-2");
+    const cookie = await generalCookie();
+    const form = new FormData();
+    form.set("intent", "revokeBadFaith");
+    form.set("badFaithReason", REVOKE_REASON);
+
+    const response = await route.action(
+      actionArgs(assignmentId, form, { Cookie: cookie }),
+    );
+
+    expect(response).toBeInstanceOf(Response);
+    expect((response as Response).status).toBe(302);
+    await expectSingleAuditEntry({
+      actor: { kind: "user", userId: "operator-2" },
+      action: "badFaithFlag.revoke",
+      subject: { type: "organization", id: "org-1" },
+      object: { type: "assignment", id: assignmentId },
+      scopeOrganizationId: null,
+      reason: REVOKE_REASON,
+    });
+  });
+
+  // —— 拒绝路径不写审计（验收标准）：门禁 403 与业务拒绝 409。fn 在
+  // runAudited 里抛错 → 事务回滚、审计一条不落。
+  it("general 运营 intent=confirm 被财务门禁挡下（403）：不写审计", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    await financeCookie();
+    const submittedAt = await seedPendingVerdict(assignmentId, "operator-1");
+    const cookie = await generalCookie();
+
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs(
+          assignmentId,
+          verdictForm({
+            intent: "confirm",
+            omitPercent: true,
+            submittedAt: submittedAt.toISOString(),
+          }),
+          { Cookie: cookie },
+        ),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    await expectAuditEmpty();
+  });
+
+  it("撤销处于未标记状态（Flag 状态冲突 409）：不写审计", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await generalCookie();
+    const form = new FormData();
+    form.set("intent", "revokeBadFaith");
+    form.set("badFaithReason", REVOKE_REASON);
+
+    const result = await route.action(
+      actionArgs(assignmentId, form, { Cookie: cookie }),
+    );
+
+    expect((result as { init?: ResponseInit }).init?.status).toBe(409);
+    expect((result as { data?: { error?: string } }).data?.error).toBe(
+      "revokeConflict",
+    );
+    await expectAuditEmpty();
+  });
 });
