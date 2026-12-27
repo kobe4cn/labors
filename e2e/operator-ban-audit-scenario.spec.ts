@@ -8,7 +8,7 @@
 // 发码 60 秒 / 号码限频，种子 operator-1 / operator-2 别的 spec 已用过，
 // 现建专用账号（号段 …3241/3242，不与别的文件共用）；不 Ban 共享种子
 // worker-1 / worker-2（main-flow 依赖）。桌面截图附 PR。
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test } from "@playwright/test";
 
 import { repo } from "./support/db";
 import { login } from "./support/login";

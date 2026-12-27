@@ -689,6 +689,7 @@ describe("/operator/workers action：业务拒绝（不写入）（#2014）", ()
     expect(result.init.status).toBe(409);
     expect(result.data).toEqual({ workerId: "worker-2", error: "not_banned" });
     expect(await banHistory("worker-2")).toHaveLength(0);
+    expect((await state.audit!.list({}, { page: 1, pageSize: 50 })).total).toBe(0);
   });
 
   it("目标 Worker 不存在：400 invalid_worker（不 500），不写入", async () => {
@@ -948,6 +949,7 @@ describe("/operator/workers action：门禁（#2014）", () => {
 
       expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
       expect(await banHistory("worker-2")).toHaveLength(0);
+      expect((await state.audit!.list({}, { page: 1, pageSize: 50 })).total).toBe(0);
     }
   });
 
@@ -967,6 +969,7 @@ describe("/operator/workers action：门禁（#2014）", () => {
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
     expect(await banHistory("worker-2")).toHaveLength(0);
+    expect((await state.audit!.list({}, { page: 1, pageSize: 50 })).total).toBe(0);
   });
 
   it("跨站 POST：403，且不产生任何副作用（历史仍是 seedBan 那条）", async () => {
@@ -990,6 +993,7 @@ describe("/operator/workers action：门禁（#2014）", () => {
     expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({ action: "ban", reason: "测试 Ban" });
     expect(await banHistory("worker-1")).toHaveLength(0);
+    expect((await state.audit!.list({}, { page: 1, pageSize: 50 })).total).toBe(0);
   });
 
   it("伪造 intent 值：400，历史不变", async () => {
@@ -1007,6 +1011,7 @@ describe("/operator/workers action：门禁（#2014）", () => {
 
     expect(result.init.status).toBe(400);
     expect(await banHistory("worker-2")).toHaveLength(0);
+    expect((await state.audit!.list({}, { page: 1, pageSize: 50 })).total).toBe(0);
   });
 
   it("重复的 intent 键（ban + unban）：400，历史不变", async () => {
@@ -1022,6 +1027,7 @@ describe("/operator/workers action：门禁（#2014）", () => {
 
     expect(result.init.status).toBe(400);
     expect(await banHistory("worker-2")).toHaveLength(0);
+    expect((await state.audit!.list({}, { page: 1, pageSize: 50 })).total).toBe(0);
   });
 });
 
