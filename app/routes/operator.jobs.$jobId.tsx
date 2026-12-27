@@ -130,7 +130,8 @@ function cancelDetailText(
   return parts.join(" · ");
 }
 
-/** 一行事件的详情列：自动 Grab 标注、放弃分档、定位距离档、取消的资金结果。 */
+/** 一行事件的详情列：自动 Grab 与自动验收标注、放弃分档、定位距离档、
+ * 取消的资金结果。 */
 function eventDetailText(lang: Lang, event: OperatorJobEvent): string | null {
   switch (event.kind) {
     case "grab":
@@ -140,6 +141,10 @@ function eventDetailText(lang: Lang, event: OperatorJobEvent): string | null {
     case "checkIn":
     case "evidence":
       return locationDetailText(lang, event.location);
+    case "accepted":
+      return event.auto
+        ? t(lang, "operator.jobDetail.events.acceptedAuto")
+        : null;
     case "abandon":
       return t(
         lang,
@@ -186,13 +191,20 @@ export async function loader({ request, params }: Route.LoaderArgs) {
           tierKey: `operator.tiers.tier.${detail.worker.tier}`,
           assignmentStatus: detail.worker.assignmentStatus,
         };
-  // 事件记录（#2821）：相关 Worker 的名字一次批量取（getUsersByIds，
-  // 查库次数不随事件数增长，#1396），时间在服务端格式化成串。
-  const workerName = await loadUserNames(
+  // 事件记录（#2821）：相关人的名字一次批量取（getUsersByIds，查库次数
+  // 不随事件数增长，#1396）——Worker 事件带 workerId，重新放出（R5-03）
+  // 带操作人 byUserId，时间在服务端格式化成串。
+  const personName = await loadUserNames(
     repo,
-    detail.events
-      .map((event) => ("workerId" in event ? event.workerId : undefined))
-      .filter((id): id is string => id !== undefined),
+    detail.events.flatMap((event) => {
+      if ("workerId" in event) {
+        return [event.workerId];
+      }
+      if (event.kind === "reopened") {
+        return [event.byUserId];
+      }
+      return [];
+    }),
     lang,
   );
   const placedByName = userDisplayName(
@@ -213,7 +225,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       if (event.by === "system") {
         person = t(lang, "operator.jobDetail.events.cancel.bySystem");
       } else if (event.by === "worker") {
-        person = workerName(event.workerId);
+        person = personName(event.workerId);
       } else if (organizationName !== null) {
         person = organizationName;
       }
@@ -224,10 +236,30 @@ export async function loader({ request, params }: Route.LoaderArgs) {
         detail: detailText,
       };
     }
+    if (event.kind === "accepted") {
+      // 验收的相关人（R5-03）：手动验收是发单方（口径同「下单人」），
+      // 自动验收是系统——验收行是否自动在详情列标注（acceptedAuto）。
+      return {
+        label,
+        time: formatDateTime(event.at, lang),
+        person: event.auto
+          ? t(lang, "operator.jobDetail.events.bySystem")
+          : placedByName,
+        detail: detailText,
+      };
+    }
+    // 打回（R5-03）的相关人是该 Assignment 的 Worker；重新放出的相关人
+    // 是操作人（发单方）；其余 Worker 事件带 workerId。
+    let person: string | null = null;
+    if ("workerId" in event) {
+      person = personName(event.workerId);
+    } else if (event.kind === "reopened") {
+      person = personName(event.byUserId);
+    }
     return {
       label,
       time: formatDateTime(event.at, lang),
-      person: "workerId" in event ? workerName(event.workerId) : null,
+      person,
       detail: detailText,
     };
   });
