@@ -779,6 +779,22 @@ describe("parseGuaranteeOfflineTransferInput × 恶意输入用例集", () => {
     it.each(controlChars)("$label：invalidInput 带 note", ({ value }) => {
       expectInvalidField(tryParse({ note: value }), "note");
     });
+    // emptyAndLong 里只有「空串」放行（备注可以为空）；「只有空白」含
+    // TAB（C0 控制字符），「超长串」去空白后仍超 500 字符，都拒绝。
+    const noteAccepted = emptyAndLong.filter(({ label }) => label === "空串");
+    const noteRejected = emptyAndLong.filter(({ label }) => label !== "空串");
+    it("emptyAndLong 按 label 分组没有漏项", () => {
+      expect(noteAccepted).toHaveLength(1);
+      expect(noteRejected).toHaveLength(emptyAndLong.length - 1);
+    });
+    it.each(noteAccepted)("$label：放行，note 为空串", ({ value }) => {
+      expect(
+        parseGuaranteeOfflineTransferInput(parseInput({ note: value }), TODAY),
+      ).toHaveProperty("note", "");
+    });
+    it.each(noteRejected)("$label：invalidInput 带 note", ({ value }) => {
+      expectInvalidField(tryParse({ note: value }), "note");
+    });
     it.each(nonStrings)("$label：invalidInput 带 note", ({ value }) => {
       expectInvalidField(tryParse({ note: value }), "note");
     });
@@ -792,13 +808,6 @@ describe("parseGuaranteeOfflineTransferInput × 恶意输入用例集", () => {
         expect(parsed.note).toBe(value);
       },
     );
-
-    it("空串放行成空备注；只有空白含 TAB（C0）就拒绝", () => {
-      expect(
-        parseGuaranteeOfflineTransferInput(parseInput({ note: "" }), TODAY),
-      ).toHaveProperty("note", "");
-      expectInvalidField(tryParse({ note: " \t " }), "note");
-    });
 
     it("去掉首尾空白后保存；超过 500 字符拒绝（错误带 note）", () => {
       expect(
