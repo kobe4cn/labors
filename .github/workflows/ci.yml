@@ -73,7 +73,7 @@ jobs:
           # 通道；空改动按全量。grep -v 找出任何不命中白名单的文件。
           if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -vqE '^(docs/.+|[^/]+\.md)$'; then
             echo "docsOnly=true" >> "$GITHUB_OUTPUT"
-            echo "纯文档改动，check 走快速通道：只跑文档密钥扫描"
+            echo "纯文档改动，check 走快速通道：只跑读 docs/ 的测试"
           else
             echo "docsOnly=false" >> "$GITHUB_OUTPUT"
           fi
@@ -84,10 +84,12 @@ jobs:
           cache: npm
 
       - run: npm ci
-      # 快速通道（纯文档 PR）：只跑文档密钥扫描。全量时跳过本步——
-      # npm test 已包含这个文件。
+      # 快速通道（纯文档 PR）：跑所有读 docs/ 的测试（文档密钥扫描、
+      # runbook「上线配置」与部署 workflow 的对照），fail-closed——纯文档
+      # PR 改坏这些断言也在 PR 上就变红。以后新增读 docs/ 或根目录 *.md
+      # 的测试，要把文件加进这一步。全量时跳过本步——npm test 已包含。
       - if: steps.scope.outputs.docsOnly == 'true'
-        run: npx vitest run app/infra-conventions.test.ts
+        run: npx vitest run app/infra-conventions.test.ts app/env-production-example.test.ts app/deploy-workflow.test.ts
       # 以下步骤仅在非快速通道（docsOnly=false，含 push 到 main）时跑。
       # 放在 typecheck 之前早失败。脚本不连库（DATABASE_URL 被盖成占位值），
       # 只在临时目录副本上跑 drizzle-kit generate（#199 2/2）。
