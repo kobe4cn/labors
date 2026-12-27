@@ -1,11 +1,13 @@
 // /operator/jobs（#839，运营人工核对 1a）：运营后台的只读 Job 列表，
-// 供人工核对（背景见 #612 的「用户决定（2026-12-12）」）。列出全部
-// Job、按 publishedAt 倒序，?status= 按白名单筛选（all / open /
-// inProgress，非法值回落 all，规则在 app/operator/job-rows.ts）。标题
-// 链到详情页（#706，运营人工核对 2/3）。普通运营和
-// 财务都放行（ADR 0006：非资金功能不区分档位）；布局 loader 虽然也调
-// 了 requireOperator，但两个 loader 并行执行，本页必须自己挡。地址只
-// 下发 suburb / city（#203），Category 名称、时间窗在服务端拼好再下发。
+// 供人工核对（背景见 #612 的「用户决定（2026-12-12）」）。按页列出
+// Job（STR-015：?page= 服务端分页，每页 50 条，筛选和排序在
+// Repository 里做）、按 publishedAt 倒序，?status= 按白名单筛选
+// （all / open / inProgress，非法值回落 all，规则在
+// app/operator/job-rows.ts）。标题链到详情页（#706，运营人工核对
+// 2/3）。普通运营和财务都放行（ADR 0006：非资金功能不区分档位）；
+// 布局 loader 虽然也调了 requireOperator，但两个 loader 并行执行，
+// 本页必须自己挡。地址只下发 suburb / city（#203），Category 名称、
+// 时间窗在服务端拼好再下发。
 import { Link, useLoaderData } from "react-router";
 import type { Route } from "./+types/operator.jobs";
 
@@ -24,6 +26,7 @@ import {
 import { Card } from "../ui/card";
 import { DataTable, type DataTableColumn } from "../ui/data-table";
 import { PageHeader } from "../ui/page-header";
+import { clampPage, parsePage, Pager } from "../ui/pager";
 import { StatusBadge } from "../ui/status-badge";
 
 /** loader 下发给组件的行：Category、地点、时间窗、价格都已在服务端拼好。 */
@@ -40,21 +43,56 @@ type Row = {
 
 const FILTERS: readonly OperatorJobFilter[] = ["all", "open", "inProgress"];
 
+/** 每页条数（STR-015）：压测修前全量下发 1 万单约 25MB，收窄到一页。 */
+const OPERATOR_JOBS_PAGE_SIZE = 50;
+
+/** 翻页链接：保留当前筛选；page=1 / all 不写进 URL，保持链接最短。 */
+function jobsPageHref(filter: OperatorJobFilter, page: number): string {
+  const params = new URLSearchParams();
+  if (filter !== "all") {
+    params.set("status", filter);
+  }
+  if (page > 1) {
+    params.set("page", String(page));
+  }
+  const query = params.toString();
+  return query === "" ? "/operator/jobs" : `/operator/jobs?${query}`;
+}
+
 export async function loader({ request }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
   // 不传 permission：普通运营和财务都能核对（ADR 0006）。
   await requireOperator(request);
   const lang = await getLang(request);
   const repo = getServerRepository();
-  const filter = parseStatusFilter(
-    new URL(request.url).searchParams.get("status"),
-  );
-  const [jobs, assignments, categories] = await Promise.all([
-    repo.listJobs(),
-    repo.listAssignments(),
+  const url = new URL(request.url);
+  const filter = parseStatusFilter(url.searchParams.get("status"));
+  const requestedPage = parsePage(url.searchParams.get("page"));
+  const [first, categories] = await Promise.all([
+    repo.listOperatorJobsPage({
+      filter,
+      limit: OPERATOR_JOBS_PAGE_SIZE,
+      offset: (requestedPage - 1) * OPERATOR_JOBS_PAGE_SIZE,
+    }),
     repo.listCategories(),
   ]);
-  const rows = operatorJobRows(jobs, assignments, filter);
+  // 越界页（?page=999 > 总页数）：按 total 压回最后一页再取一次；页码
+  // 以压回后的值为准，链接、高亮才和数据对得上。
+  const page =
+    first.jobs.length === 0 && first.total > 0
+      ? clampPage(requestedPage, first.total, OPERATOR_JOBS_PAGE_SIZE)
+      : requestedPage;
+  const current =
+    page === requestedPage
+      ? first
+      : await repo.listOperatorJobsPage({
+          filter,
+          limit: OPERATOR_JOBS_PAGE_SIZE,
+          offset: (page - 1) * OPERATOR_JOBS_PAGE_SIZE,
+        });
+  // 库里已按 filter 筛过，这里再过一遍结果不变：operatorJobRows 还负责
+  // hasWorker 等派生字段，保持口径一致。
+  const rows = operatorJobRows(current.jobs, current.assignments, filter);
   // Category 显示名要查列表：Map 只在本次请求里建，不进模块级缓存
   //（多实例部署）。
   const categoryById = new Map(categories.map((category) => [category.id, category]));
@@ -77,7 +115,14 @@ export async function loader({ request }: Route.LoaderArgs) {
     status: row.status,
     hasWorker: row.hasWorker,
   }));
-  return { lang, filter, rows: serialized };
+  return {
+    lang,
+    filter,
+    rows: serialized,
+    page,
+    total: current.total,
+    pageSize: OPERATOR_JOBS_PAGE_SIZE,
+  };
 }
 
 export function meta({ loaderData }: Route.MetaArgs) {
@@ -86,7 +131,8 @@ export function meta({ loaderData }: Route.MetaArgs) {
 }
 
 export default function OperatorJobsPage() {
-  const { lang, filter, rows } = useLoaderData<typeof loader>();
+  const { lang, filter, rows, page, total, pageSize } =
+    useLoaderData<typeof loader>();
 
   const columns: DataTableColumn<Row>[] = [
     {
@@ -237,6 +283,15 @@ export default function OperatorJobsPage() {
           </li>
         ))}
       </ul>
+      {/* 分页条放在表格和卡片列表两者之外：小于 xl 的视口不渲染表格，
+          放进任何一侧都会看不到（#3087）。 */}
+      <Pager
+        lang={lang}
+        page={page}
+        total={total}
+        pageSize={pageSize}
+        hrefFor={(p) => jobsPageHref(filter, p)}
+      />
     </div>
   );
 }
