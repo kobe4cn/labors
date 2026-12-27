@@ -689,7 +689,9 @@ test.describe.serial("Worker 接单受限场景", () => {
         );
         const alert = page.getByRole("alert");
         await expect(alert).toHaveCount(1);
-        await expect(alert.locator("p")).toHaveText(underReviewText);
+        // 纯文案分支（无链接）的 Alert 正文渲染在容器 div 里、没有 <p>
+        //（同场景一），对容器断言整段文本。
+        await expect(alert).toHaveText(underReviewText);
         await expect(alert.getByRole("link")).toHaveCount(0);
         await expect(alert).not.toContainText(
           "Your work rights have expired",
