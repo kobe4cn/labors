@@ -1152,6 +1152,61 @@ describe("jobNoShowAutoCancelled 通知（#2897）：Requester 一侧的双语�
   });
 });
 
+describe("jobRefundedOffline 通知（#3195）：Requester 一侧的双语文案", () => {
+  /**
+   * 共用 loader 直测（写法照上面 jobNoShowAutoCancelled describe 的
+   * textsOf）：造一张默认种子的 Job（标题 "Garden tidy-up"），发
+   * jobRefundedOffline 两条——一条 jobId 真实（插标题）、一条 jobId
+   * 不存在（回落编号）。断言用整段固定文案：文案不含金额（#3195 的
+   * 事件只带 jobId，金额与状态在 Job 详情页看，#27 红线），整段相等
+   * 即证明没有把金额插进文案。
+   */
+  async function textsOf(lang: "en" | "zh-CN") {
+    vi.resetModules();
+    const { loadNotificationsPage } = await import(
+      "../notifications/notifications-page.server"
+    );
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const notifier = getServerNotifier() as FakeNotifier;
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await publish(notifier, "requester-1", {
+      kind: "jobRefundedOffline",
+      jobId: job.id,
+    });
+    await publish(notifier, "requester-1", {
+      kind: "jobRefundedOffline",
+      jobId: "job-gone",
+    });
+    const user: User = {
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+      sessionVersion: 0,
+      createdAt: new Date(),
+    };
+    const data = await loadNotificationsPage(
+      user,
+      lang,
+      new URL("http://x/requester/notifications"),
+    );
+    return data.rows.map((row) => row.text).reverse();
+  }
+
+  it("en：完整文案带 Job 标题，标题取不到时回落 Job 编号", async () => {
+    expect(await textsOf("en")).toEqual([
+      'The Guarantee payout for job "Garden tidy-up" has been refunded to you by offline bank transfer.',
+      'The Guarantee payout for job "job-gone" has been refunded to you by offline bank transfer.',
+    ]);
+  });
+
+  it("zh-CN：完整文案带 Job 标题（Job 照译名表写「工单」，Guarantee 保留英文）", async () => {
+    expect(await textsOf("zh-CN")).toEqual([
+      "工单「Garden tidy-up」的 Guarantee 赔付已通过线下转账退回。",
+      "工单「job-gone」的 Guarantee 赔付已通过线下转账退回。",
+    ]);
+  });
+});
+
 describe("jobAutoAcceptedRequester 通知（R5-02）：Requester 一侧的双语文案", () => {
   /**
    * 共用 loader 直测（写法照上面 jobNoShowAutoCancelled describe 的
