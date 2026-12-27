@@ -377,6 +377,21 @@ export type OfflineTransferFormResult = {
   /** 出错分录的 id：错误只显示在提交那一行的表单下（比较用，不回显）。 */
   ledgerEntryId: string;
   field?: OfflineTransferField;
+  /** 刚提交的三个输入原样带回，只用来回填提交那一行的表单（被拒后不用
+   *  重填）；不进错误文案、不进日志。 */
+  values: OfflineTransferValues;
+};
+
+export type OfflineTransferValues = {
+  transferDate: string;
+  bankReference: string;
+  note: string;
+};
+
+const EMPTY_OFFLINE_TRANSFER_VALUES: OfflineTransferValues = {
+  transferDate: "",
+  bankReference: "",
+  note: "",
 };
 
 /** 线下转账的 actionData 过了序列化，error / field 只能当字面量读（同
@@ -392,6 +407,7 @@ function offlineTransferResultOf(
     error: unknown;
     ledgerEntryId: unknown;
     field?: unknown;
+    values?: unknown;
   };
   if (
     raw.intent !== "offlineTransfer" ||
@@ -411,11 +427,21 @@ function offlineTransferResultOf(
     (OFFLINE_TRANSFER_FIELDS as readonly string[]).includes(raw.field)
       ? (raw.field as OfflineTransferField)
       : undefined;
+  const values =
+    typeof raw.values === "object" && raw.values !== null
+      ? (raw.values as Record<string, unknown>)
+      : {};
+  const text = (value: unknown) => (typeof value === "string" ? value : "");
   return {
     intent: "offlineTransfer",
     error: raw.error as OfflineTransferFormError,
     ledgerEntryId: raw.ledgerEntryId,
     ...(field === undefined ? {} : { field }),
+    values: {
+      transferDate: text(values.transferDate),
+      bankReference: text(values.bankReference),
+      note: text(values.note),
+    },
   };
 }
 
@@ -565,6 +591,7 @@ export async function action({ request, params }: Route.ActionArgs) {
           error: error.code,
           ledgerEntryId: transferEntryId,
           ...(field === undefined ? {} : { field }),
+          values: { transferDate, bankReference, note },
         };
         return data(result, { status });
       }
@@ -1519,7 +1546,7 @@ export function FailedRefundsTable({
  * 「登记已线下转账」表单（#3057）：Guarantee 赔付的失败退款行内提交，
  * 成功 action 302 回本页带 ?saved=offlineTransfer、整页刷新（照
  * operator.open-phases 的保存流，不用 fetcher——跨页提示靠 URL 参数）。
- * 错误结果带 ledgerEntryId，只有提交那一行的表单显示它；别的行不看。
+ * 错误结果带 ledgerEntryId，只有提交那一行的表单显示它并回填刚才的输入；别的行不看。
  * 用普通 <form>（不是 useFetcher / Form）：静态渲染测试没有 router
  * 上下文也能渲染整行。
  */
@@ -1544,6 +1571,8 @@ export function OfflineTransferForm({
         noteError: undefined,
         formError: undefined,
       };
+  // 被拒后整页重渲：提交那一行用 action 带回的值回填，别的行保持空。
+  const values = mine ? result.values : EMPTY_OFFLINE_TRANSFER_VALUES;
   return (
     <form
       method="post"
@@ -1560,7 +1589,12 @@ export function OfflineTransferForm({
         error={transferDateError}
       >
         {(control) => (
-          <Input type="date" name="transferDate" {...control} />
+          <Input
+            type="date"
+            name="transferDate"
+            defaultValue={values.transferDate}
+            {...control}
+          />
         )}
       </Field>
       <Field
@@ -1570,14 +1604,22 @@ export function OfflineTransferForm({
         )}
         error={bankReferenceError}
       >
-        {(control) => <Input name="bankReference" {...control} />}
+        {(control) => (
+          <Input
+            name="bankReference"
+            defaultValue={values.bankReference}
+            {...control}
+          />
+        )}
       </Field>
       <Field
         label={t(lang, "operator.refundRegistration.offlineTransfer.note")}
         help={t(lang, "operator.refundRegistration.offlineTransfer.noteHelp")}
         error={noteError}
       >
-        {(control) => <Input name="note" {...control} />}
+        {(control) => (
+          <Input name="note" defaultValue={values.note} {...control} />
+        )}
       </Field>
       {formError !== undefined && (
         <Alert tone="destructive">{formError}</Alert>

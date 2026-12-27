@@ -954,6 +954,7 @@ describe("/operator/jobs/:jobId/refunds 渲染：登记已线下转账表单（#
       intent: "offlineTransfer",
       error: "alreadyRecorded",
       ledgerEntryId: "entry-g1",
+      values: { transferDate: "", bankReference: "", note: "" },
     };
     const html = renderToStaticMarkup(
       <FailedRefundsTable
@@ -976,12 +977,48 @@ describe("/operator/jobs/:jobId/refunds 渲染：登记已线下转账表单（#
     expect(second[0]!).not.toContain("already has an offline transfer");
   });
 
+  it("被拒后只有提交那一行回填刚才输入的转账日期、流水号、备注，别的行仍是空表单", () => {
+    const result: OfflineTransferFormResult = {
+      intent: "offlineTransfer",
+      error: "invalidInput",
+      field: "transferDate",
+      ledgerEntryId: "entry-g1",
+      values: {
+        transferDate: "2099-01-01",
+        bankReference: "GT-0001",
+        note: "paid at branch",
+      },
+    };
+    const html = renderToStaticMarkup(
+      <FailedRefundsTable
+        rows={[VOID_GUARANTEE, VOID_GUARANTEE_SECOND]}
+        lang="en"
+        busy={false}
+        onVoid={() => {}}
+        jobId="job-1"
+        offlineTransfer={result}
+      />,
+    );
+    const first = rowsContaining(html, "re_guarantee1");
+    const second = rowsContaining(html, "re_guarantee2");
+    expect(first).toHaveLength(1);
+    expect(second).toHaveLength(1);
+    expect(first[0]!).toMatch(/<input[^>]*name="transferDate"[^>]*value="2099-01-01"/);
+    expect(first[0]!).toMatch(/<input[^>]*name="bankReference"[^>]*value="GT-0001"/);
+    expect(first[0]!).toMatch(/<input[^>]*name="note"[^>]*value="paid at branch"/);
+    expect(second[0]!).toMatch(/<input[^>]*name="bankReference"/);
+    expect(second[0]!).not.toContain("GT-0001");
+    expect(second[0]!).not.toContain("paid at branch");
+    expect(second[0]!).not.toContain("2099-01-01");
+  });
+
   it("invalidInput 按字段分文案：transferDate 的错误挂在转账日期字段下，不出现表单级 Alert", () => {
     const result: OfflineTransferFormResult = {
       intent: "offlineTransfer",
       error: "invalidInput",
       field: "transferDate",
       ledgerEntryId: "entry-g1",
+      values: { transferDate: "", bankReference: "", note: "" },
     };
     const html = renderToStaticMarkup(
       <OfflineTransferForm
@@ -1070,6 +1107,7 @@ describe("/operator/jobs/:jobId/refunds 渲染：登记已线下转账表单（#
         error: "invalidInput",
         field: "bankReference",
         ledgerEntryId: "entry-g1",
+        values: { transferDate: "", bankReference: "", note: "" },
       },
       "en",
     );
@@ -1084,6 +1122,7 @@ describe("/operator/jobs/:jobId/refunds 渲染：登记已线下转账表单（#
         error: "invalidInput",
         field: "note",
         ledgerEntryId: "entry-g1",
+        values: { transferDate: "", bankReference: "", note: "" },
       },
       "en",
     );
@@ -1097,6 +1136,7 @@ describe("/operator/jobs/:jobId/refunds 渲染：登记已线下转账表单（#
         intent: "offlineTransfer",
         error: "notFailed",
         ledgerEntryId: "entry-g1",
+        values: { transferDate: "", bankReference: "", note: "" },
       },
       "en",
     );

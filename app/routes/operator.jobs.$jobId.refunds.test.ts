@@ -2824,6 +2824,7 @@ describe("/operator/jobs/:jobId/refunds action：线下转账登记的门禁（#
         intent: "offlineTransfer",
         error: "invalidInput",
         ledgerEntryId: target.entryId,
+        values: { transferDate: "2099-01-01", bankReference: "GT-0001", note: "" },
         field: "transferDate",
       });
       expect(result.init?.status).toBe(400);
@@ -2922,6 +2923,7 @@ describe("/operator/jobs/:jobId/refunds action：线下转账登记的成功与�
         intent: "offlineTransfer",
         error: "notGuarantee",
         ledgerEntryId: target.entryId,
+        values: { transferDate: "2026-12-01", bankReference: "GT-0001", note: "" },
       });
       expect(result.init?.status).toBe(409);
     });
@@ -2945,6 +2947,7 @@ describe("/operator/jobs/:jobId/refunds action：线下转账登记的成功与�
         intent: "offlineTransfer",
         error: "notFailed",
         ledgerEntryId: target.entryId,
+        values: { transferDate: "2026-12-01", bankReference: "GT-0001", note: "" },
       });
       expect(result.init?.status).toBe(409);
     });
@@ -2968,6 +2971,7 @@ describe("/operator/jobs/:jobId/refunds action：线下转账登记的成功与�
         intent: "offlineTransfer",
         error: "pending",
         ledgerEntryId: target.entryId,
+        values: { transferDate: "2026-12-01", bankReference: "GT-0001", note: "" },
       });
       expect(result.init?.status).toBe(409);
     });
@@ -3000,6 +3004,7 @@ describe("/operator/jobs/:jobId/refunds action：线下转账登记的成功与�
         intent: "offlineTransfer",
         error: "alreadyRecorded",
         ledgerEntryId: target.entryId,
+        values: { transferDate: "2026-12-01", bankReference: "GT-0001", note: "" },
       });
       expect(result.init?.status).toBe(409);
     });
@@ -3027,6 +3032,7 @@ describe("/operator/jobs/:jobId/refunds action：线下转账登记的成功与�
         intent: "offlineTransfer",
         error: "invalidInput",
         ledgerEntryId: target.entryId,
+        values: { transferDate: "2026-12-01", bankReference: "  ", note: "" },
         field: "bankReference",
       });
       expect(result.init?.status).toBe(400);
@@ -3054,6 +3060,7 @@ describe("/operator/jobs/:jobId/refunds action：线下转账登记的成功与�
         intent: "offlineTransfer",
         error: "invalidInput",
         ledgerEntryId: target.entryId,
+        values: { transferDate: "2026-12-01", bankReference: "GT-0001", note: "paid\tvia\tbranch" },
         field: "note",
       });
       expect(result.init?.status).toBe(400);
