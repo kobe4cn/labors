@@ -1,9 +1,10 @@
 // /worker/me/auto-grab 的 loader / action 契约（#1907，#1113 拆 3/5；
-// 启停开关与资格 #1908）：未登录 302 到 /login、Requester / Operator
-//（general、finance 两档）页面与 .data 请求 403、POST 403 且不写库；
-// 跨站 POST 抛 403 不写库（#226）。loader 下发当前规则（没存过为默认
-// 值：不选 Category、Service Area、最低价格 0、周一至五 09:00–17:00、
-// 上限与间隔取平台参数）、启用资格与「已暂停」标志，Category 选项只列
+// 启停开关与资格 #1908；时段模式跟随可工作时间 #3114）：未登录 302 到
+// /login、Requester / Operator（general、finance 两档）页面与 .data 请求
+// 403、POST 403 且不写库；跨站 POST 抛 403 不写库（#226）。loader 下发
+// 当前规则（没存过为默认值：跟随模式、不选 Category、Service Area、
+// 最低价格 0、周一至五 09:00–17:00、上限与间隔取平台参数）、按语言拼好
+// 的可工作时间摘要 weekly、启用资格与「已暂停」标志，Category 选项只列
 // 已获资格的；合法保存写库（enabled 按开关）并 redirect 回 ?saved=1，
 // 非法输入 400 落字段、回填输入、库里保持旧值。规则内容的逐字段校验
 // 在 app/worker/auto-grab-rule-form（#1906）测过，这里只测路由契约。
@@ -17,6 +18,11 @@ import type { Route } from "./+types/worker.me.auto-grab";
 import type { AutoGrabEligibility } from "../core/auto-grab-eligibility";
 import { DEFAULT_TIER_RULES } from "../core/tier";
 import type { AutoGrabRule } from "../core/ports/worker-profile";
+// serializeLangCookie 在测试内动态 import（写法同 login.test.ts：静态
+// import 会打乱本文件顶部 vi.mock 的提升）。
+type Lang = Parameters<
+  typeof import("../i18n/lang.server")["serializeLangCookie"]
+>[0];
 import {
   catchThrown,
   resetWorkerRouteState,
@@ -105,12 +111,14 @@ async function seedCategories(): Promise<void> {
 }
 
 /** 一份合法表单（可再 set / append 覆盖）：与页面真实提交同形，
- * categoryIds / days 多值 append、其余单值 set。 */
+ * categoryIds / days 多值 append、其余单值 set。默认跟随（#3114：页面
+ * 没存过规则时 radio 就在这个值上）。 */
 function validForm(): FormData {
   const fd = new FormData();
   fd.append("categoryIds", "test-open");
   fd.set("areaMode", "serviceArea");
   fd.set("minPrice", "12.50");
+  fd.set("slotMode", "availability");
   fd.append("days", "1");
   fd.append("days", "2");
   fd.set("startTime", "09:00");
@@ -157,6 +165,7 @@ type LoaderData = {
   saved: boolean;
   categories: { id: string; name: string }[];
   values: Record<string, string | string[]>;
+  weekly: string[];
   config: { dailyCap: number; minIntervalMinutes: number };
   enabled: boolean;
   eligibility: AutoGrabEligibility;
@@ -372,7 +381,7 @@ describe("/worker/me/auto-grab：权限门禁", () => {
 });
 
 describe("/worker/me/auto-grab loader：当前规则与可选 Category", () => {
-  it("没存过：下发默认值（Service Area、最低价格 0、周一至五 09:00–17:00、上限与间隔取平台参数）（验收标准 1）", async () => {
+  it("没存过：下发默认值（跟随模式、Service Area、最低价格 0、周一至五 09:00–17:00、上限与间隔取平台参数；weekly 空数组）（验收标准 1、3）", async () => {
     const { loader, commitLogin } = await loadPage();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
@@ -382,6 +391,8 @@ describe("/worker/me/auto-grab loader：当前规则与可选 Category", () => {
     )) as LoaderData;
 
     expect(result.values).toEqual({
+      // 没存过规则：时段模式默认「跟随」（#3114）。
+      slotMode: "availability",
       categoryIds: [],
       areaMode: "serviceArea",
       maxDistanceKm: "",
@@ -392,6 +403,8 @@ describe("/worker/me/auto-grab loader：当前规则与可选 Category", () => {
       dailyCap: "3",
       minIntervalMinutes: "60",
     });
+    // worker-1 没设置可工作时间：weekly 空数组（页面显示「未设置」提示）。
+    expect(result.weekly).toEqual([]);
     expect(result.config).toMatchObject({
       dailyCap: 3,
       minIntervalMinutes: 60,
@@ -399,6 +412,31 @@ describe("/worker/me/auto-grab loader：当前规则与可选 Category", () => {
     // Service Area 说明：suburb 与半径来自本人资料（种子是 Ōtāhuhu / 50）。
     expect(result.serviceArea).toEqual({ suburb: "Ōtāhuhu", radiusKm: 50 });
     expect(result.saved).toBe(false);
+  });
+
+  it("已设置可工作时间：weekly 下发按语言拼好的摘要（周一优先、同日多段按开始时间排序连接）（验收标准 3）", async () => {
+    const { loader, commitLogin } = await loadPage();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await workerRouteState.repo!.saveWorkerAvailability({
+      workerId: "worker-1",
+      weekly: [
+        { day: 0, start: "09:00", end: "11:00" },
+        { day: 1, start: "13:00", end: "17:00" },
+        { day: 1, start: "08:00", end: "12:00" },
+      ],
+      unavailableDates: [],
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      loaderArgs({ Cookie: cookie }),
+    )) as LoaderData;
+
+    // 周一排第一、周日最后；同一天两段按开始时间排序、", " 连接。
+    expect(result.weekly).toEqual([
+      "Monday 08:00–12:00, 13:00–17:00",
+      "Sunday 09:00–11:00",
+    ]);
   });
 
   it("Category 选项只列已获资格的：无证只有无门槛那个，有有效 electrician 证后两个都列（验收标准 1）", async () => {
@@ -461,6 +499,8 @@ describe("/worker/me/auto-grab loader：当前规则与可选 Category", () => {
     )) as LoaderData;
 
     expect(result.values).toEqual({
+      // 存量规则（迁移后 slotMode 都是 custom）打开就是「自定义」（#3114）。
+      slotMode: "custom",
       // categoryIds 按字符串排序稳定下发（与勾选顺序无关）。
       categoryIds: ["test-licensed", "test-open"],
       areaMode: "maxDistance",
@@ -488,7 +528,7 @@ describe("/worker/me/auto-grab loader：当前规则与可选 Category", () => {
 });
 
 describe("/worker/me/auto-grab action：合法保存", () => {
-  it("合法表单：写库、redirect 回 ?saved=1、enabled 保持 false（没存过）（验收标准 1）", async () => {
+  it("合法表单（跟随）：写库、redirect 回 ?saved=1、星期时段取默认窗口忽略表单值（没存过）（验收标准 1、2）", async () => {
     const { action, commitLogin } = await loadPage();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     await seedCategories();
@@ -510,18 +550,108 @@ describe("/worker/me/auto-grab action：合法保存", () => {
       categoryIds: ["test-open"],
       areaMode: "serviceArea",
       minPriceCents: 1250,
-      days: [1, 2],
+      // 跟随保存（#3114）：表单只带 days 1/2，没存过规则时星期取
+      // DEFAULT_AUTO_GRAB_WINDOW 的周一至五、时间 09:00–17:00。
+      days: [1, 2, 3, 4, 5],
       startTime: "09:00",
       endTime: "17:00",
       dailyCap: 2,
       minIntervalMinutes: 90,
       enabled: false,
-      // 表单 action 保存不带 slotMode（#3110）：新建写默认的 custom。
-      slotMode: "custom",
+      // slotMode 按表单存成 availability。
+      slotMode: "availability",
     });
     // serviceArea 模式成功的 rule 不带 maxDistanceKm 键（与 PG 读回 NULL
     // 的形态一致，#1906 的约定）。
     expect(Object.keys(saved!)).not.toContain("maxDistanceKm");
+  });
+
+  it("跟随保存忽略表单里的非法时段：start>end、非法星期照样成功，规则保留原有星期时段（验收标准 2）", async () => {
+    const { action, commitLogin } = await loadPage();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedCategories();
+    await workerRouteState.repo!.saveAutoGrabRule(
+      ruleFor("worker-1", {
+        days: [0, 6],
+        startTime: "06:30",
+        endTime: "12:00",
+      }),
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 表单时段故意不合法：开始 18:00 晚于结束 08:00、星期 9 不存在；
+    // 跟随模式下这些字段不参与校验、不写入（#3114）。
+    const fd = validForm();
+    fd.set("startTime", "18:00");
+    fd.set("endTime", "08:00");
+    fd.delete("days");
+    fd.append("days", "9");
+    const caught = await catchThrown(() =>
+      action(actionArgs(fd, { Cookie: cookie })),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(302);
+    expect(
+      await workerRouteState.repo!.getAutoGrabRule("worker-1"),
+    ).toMatchObject({
+      slotMode: "availability",
+      days: [0, 6],
+      startTime: "06:30",
+      endTime: "12:00",
+    });
+  });
+
+  it("自定义模式：星期时段按表单写入、slotMode 存 custom（验收标准 1）", async () => {
+    const { action, commitLogin } = await loadPage();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedCategories();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const fd = validForm();
+    fd.set("slotMode", "custom");
+    fd.delete("days");
+    fd.append("days", "0");
+    fd.append("days", "6");
+    fd.set("startTime", "06:30");
+    fd.set("endTime", "12:00");
+    const caught = await catchThrown(() =>
+      action(actionArgs(fd, { Cookie: cookie })),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(302);
+    expect(
+      await workerRouteState.repo!.getAutoGrabRule("worker-1"),
+    ).toMatchObject({
+      slotMode: "custom",
+      days: [0, 6],
+      startTime: "06:30",
+      endTime: "12:00",
+    });
+  });
+
+  it("自定义模式校验不变：开始晚于结束仍然 400 startNotBeforeEnd（验收标准 2）", async () => {
+    const { action, commitLogin } = await loadPage();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedCategories();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const fd = validForm();
+    fd.set("slotMode", "custom");
+    fd.set("startTime", "18:00");
+    fd.set("endTime", "08:00");
+    const result = (await action(
+      actionArgs(fd, { Cookie: cookie }),
+    )) as ActionData;
+
+    // startNotBeforeEnd 只挂 endTime（错误码约定见 auto-grab-rule-form）。
+    expect(result.data?.errors).toMatchObject({ endTime: "startNotBeforeEnd" });
+    expect(result.init?.status).toBe(400);
+    // 没写库。
+    expect(
+      await workerRouteState.repo!.getAutoGrabRule("worker-1"),
+    ).toBeUndefined();
   });
 
   it("开关按表单保存：库里开着、表单不带 enabled 变 false；再带 enabled=on 变 true（#1908 新语义）", async () => {
@@ -1079,7 +1209,7 @@ describe("/worker/me/auto-grab 组件渲染", () => {
     });
   }
 
-  it("默认值：上限 3、间隔 60、周一至五勾选、Service Area 选中、无字段错误", async () => {
+  it("默认值：上限 3、间隔 60、周一至五勾选、Service Area 选中、跟随模式选中且显示未设置提示、无字段错误（验收标准 1、3）", async () => {
     const html = await renderWithLoader();
 
     // 上限与间隔输入框的值 = 平台参数（按元素断言，不搜整段 HTML）。
@@ -1094,9 +1224,89 @@ describe("/worker/me/auto-grab 组件渲染", () => {
     expect(html).toContain('name="areaMode" checked="" value="serviceArea"');
     // 没存过规则：最低价格显示 0。
     expect(html).toContain('name="minPrice" value="0"');
+    // 时段模式：跟随选中（#3114），自定义的单选也在但没选中。
+    expect(
+      html.match(/name="slotMode" checked="" value="availability"/g),
+    ).toHaveLength(1);
+    expect(html).toContain('name="slotMode" value="custom"');
+    expect(html).not.toContain('name="slotMode" checked="" value="custom"');
+    // 没设置可工作时间：显示「未设置」提示（不是摘要列表）。renderToStaticMarkup
+    // 把文案里的 ' 转义成 &#x27;（同 requester.organizations.$orgId.members）。
+    expect(html).toContain(
+      "You haven&#x27;t set your availability yet; while following, there is no time restriction.",
+    );
+    // SSR 阶段自定义的星期与起止时间仍然渲染（无 JS 时可见）。
+    expect(html).toContain('name="days" value="6"');
+    expect(html).toContain('name="startTime"');
     expect(html).not.toContain('aria-invalid="true"');
     expect(html).not.toContain('role="status"');
   });
+
+  it("已存过 custom 规则：自定义单选选中，无未设置提示（验收标准 1）", async () => {
+    const { loader, commitLogin, Page } = await loadPage();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedCategories();
+    await workerRouteState.repo!.saveAutoGrabRule(ruleFor("worker-1", {}));
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const data = (await loader(
+      loaderArgs({ Cookie: cookie }),
+    )) as Record<string, unknown>;
+    const html = renderPage(Page, data);
+
+    // 存量规则是 custom：自定义选中、跟随的单选在但没选中。
+    expect(html.match(/name="slotMode" checked="" value="custom"/g)).toHaveLength(1);
+    expect(html).toContain('name="slotMode" value="availability"');
+    expect(html).not.toContain(
+      'name="slotMode" checked="" value="availability"',
+    );
+    // 跟随块整体不渲染：没有未设置提示、没有修改链接（先断言存在过的
+    // 元素再取反，#1101；文案是转义后的 &#x27; 形态）。
+    expect(html).toContain('name="slotMode"');
+    expect(html).not.toContain("You haven&#x27;t set your availability yet");
+    expect(html).not.toContain('href="/worker/me/availability"');
+  });
+
+  it.each([
+    {
+      lang: "en" as const,
+      mondayLine: "Monday 08:00–12:00, 13:00–17:00",
+    },
+    {
+      lang: "zh-CN" as const,
+      mondayLine: "周一 08:00–12:00、13:00–17:00",
+    },
+  ])(
+    "跟随 + 已设置可工作时间：显示按周摘要与「修改」链接（$lang）（验收标准 3）",
+    async ({ lang, mondayLine }) => {
+      const { loader, commitLogin, Page } = await loadPage();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      await seedCategories();
+      await workerRouteState.repo!.saveWorkerAvailability({
+        workerId: "worker-1",
+        weekly: [
+          { day: 1, start: "13:00", end: "17:00" },
+          { day: 1, start: "08:00", end: "12:00" },
+        ],
+        unavailableDates: [],
+      });
+      await workerRouteState.repo!.saveAutoGrabRule(
+        ruleFor("worker-1", { slotMode: "availability" }),
+      );
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+      // 摘要与连接符在 loader 里拼，语言跟请求走（lang cookie）。
+      const { serializeLangCookie } = await import("../i18n/lang.server");
+      const data = (await loader(
+        loaderArgs({
+          Cookie: `${cookie}; ${await serializeLangCookie(lang)}`,
+        }),
+      )) as Record<string, unknown>;
+      const html = renderPage(Page, data);
+
+      // 同一天两段按开始时间排序、连接符随语言；摘要下面有去设置页的链接。
+      expect(html).toContain(mondayLine);
+      expect(html).toContain('href="/worker/me/availability"');
+    },
+  );
 
   it("Category 复选框只列已获资格的：有资格的存在且唯一，要求 Credential 的不出现（验收标准 1）", async () => {
     const html = await renderWithLoader();
@@ -1143,11 +1353,15 @@ describe("/worker/me/auto-grab 组件渲染", () => {
     expect(html).not.toContain("Auto-Grab Rule saved.");
   });
 
-  it("zh-CN：Auto-Grab Rule 按 terms.ts 保留英文（标题与保存成功提示），不译成「自动抢单规则」（验收标准 3）", async () => {
+  it("zh-CN：Auto-Grab Rule 按 terms.ts 保留英文（标题与保存成功提示），不译成「自动抢单规则」；时段模式文案为中文（验收标准 3）", async () => {
     const html = await renderWithLoader({ saved: true, lang: "zh-CN" });
     expect(html).toContain("<h1");
     expect(html).toContain("Auto-Grab Rule 已保存。");
     expect(html).not.toContain("自动抢单规则");
+    // 时段模式（#3114）：单选与未设置提示走 zh 字典。
+    expect(html).toContain("跟随我的可工作时间");
+    expect(html).toContain("自定义");
+    expect(html).toContain("你还没设置可工作时间，跟随时不限时段");
   });
 
   it.each([
@@ -1192,6 +1406,7 @@ describe("/worker/me/auto-grab 组件渲染", () => {
         score: 100,
         minReliability: 60,
         serviceArea: { suburb: "Ōtāhuhu", radiusKm: 50 },
+        weekly: [],
       });
 
       expect(descriptionByLabel(html, capLabel)).toBe(capHelp);
@@ -1223,6 +1438,7 @@ describe("/worker/me/auto-grab 组件渲染", () => {
       score: 100,
       minReliability: 60,
       serviceArea: { suburb: "Ōtāhuhu", radiusKm: 50 },
+      weekly: [],
     };
 
     const html = renderPage(

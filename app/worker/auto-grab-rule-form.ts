@@ -15,9 +15,14 @@
 // serviceArea 时忽略提交的最大距离（缺键、空串、垃圾值都不报错，
 // decided 4：页面切单选时隐藏的输入框可能还留着值），成功结果不带
 // maxDistanceKm 键——PG 读回 NULL 也不带键，与契约测试一致。
+// slotMode（#3114）：availability（跟随可工作时间）时 days 与起止时间
+// 不读、不校验（无 JS 的表单里它们仍可见，值可能是收起前留下的旧输入），
+// 规则里取 previous 的原值，没存过用默认时段；custom 照旧解析。成功
+// 结果显式带 slotMode——仓储不传时新建写 custom、覆盖保留原值，不带
+// 这个字段就无法把存量规则切成跟随（或切回来）。
 import type { AutoGrabEligibility, AutoGrabIneligibleReason } from "../core/auto-grab-eligibility";
 import type { AutoGrabConfig } from "../core/ports/open-phase";
-import type { AutoGrabRule } from "../core/ports/worker-profile";
+import type { AutoGrabRule, AutoGrabSlotMode } from "../core/ports/worker-profile";
 import { MAX_JOB_PRICE_CENTS } from "../core/money";
 import { parseNzdToCents } from "../i18n/money";
 import { singleString } from "../operator/category-form";
@@ -26,11 +31,22 @@ import { MAX_RADIUS_KM, MIN_RADIUS_KM } from "./profile-form";
 /** 两单最小间隔的上界（分钟，decided 2：一天，超长数字串进不了 integer 列）。 */
 export const MAX_INTERVAL_MINUTES = 1440;
 
+/**
+ * 没存过规则时的默认时段（#3114 票面：周一至五 09:00–17:00）：跟随
+ * 模式没有 previous 时写进规则的值，页面默认表单值与它一致。
+ */
+export const DEFAULT_AUTO_GRAB_WINDOW = {
+  days: [1, 2, 3, 4, 5],
+  startTime: "09:00",
+  endTime: "17:00",
+} as const;
+
 export type AutoGrabRuleField =
   | "categoryIds"
   | "areaMode"
   | "maxDistanceKm"
   | "minPrice"
+  | "slotMode"
   | "days"
   | "startTime"
   | "endTime"
@@ -40,7 +56,8 @@ export type AutoGrabRuleField =
 
 /**
  * 错误码：invalid 是非字符串 / 重复提交 / 缺失 / 格式（含 days 的
- * 0–6 与不重复、areaMode 枚举、HH:MM、整数形态、enabled 只认恰好一
+ * 0–6 与不重复、areaMode 枚举、slotMode 枚举（#3114）、HH:MM、整数
+ * 形态、enabled 只认恰好一
  * 个 "on"）；aboveCap 只给 dailyCap 过平台上限；belowMin 只给
  * minIntervalMinutes 低于平台最低值；notQualified 只给 categoryIds
  * 不在资格集合里（存在但没资格与不存在区分不出，decided 5）；
@@ -75,6 +92,13 @@ export interface AutoGrabRuleFormContext {
   config: AutoGrabConfig;
   /** Worker 已获资格的 Category id 集合（app/core/auto-grab-rule-categories.ts）。 */
   qualifiedCategoryIds: ReadonlySet<string>;
+  /**
+   * 库里已有的规则（#3114）：availability 模式跳过 days / 时段解析时，
+   * 规则里的星期与时段从这里取原值（切回 custom 能还原）；没存过传
+   * undefined，用 DEFAULT_AUTO_GRAB_WINDOW。表单里同名字段的值不可信
+   * ——跟随的表单可能带着收起前留下的旧输入。
+   */
+  previous?: AutoGrabRule;
 }
 
 // 合法 "HH:MM"（00:00–23:59）：定长两位、只认 ASCII 数字（全角数字 /
@@ -122,6 +146,7 @@ export function parseAutoGrabRuleForm(
     areaMode: "",
     maxDistanceKm: "",
     minPrice: "",
+    slotMode: "",
     days: [],
     startTime: "",
     endTime: "",
@@ -129,10 +154,31 @@ export function parseAutoGrabRuleForm(
     minIntervalMinutes: "",
   };
 
+  // slotMode（#3114）：先解析——availability 时 days 与起止时间不读、
+  // 不校验。只认恰好一个 custom / availability；缺失、重复、File、
+  // 枚举外值（含空串、超长串、非 ASCII 近形）一律 invalid。值坏了按
+  // custom 路径继续解析：跳过时段校验只给显式选「跟随」的表单。
+  const slotModeRaw = singleString(form, "slotMode");
+  if (slotModeRaw !== null) {
+    values.slotMode = slotModeRaw;
+  }
+  const slotMode: AutoGrabSlotMode | undefined =
+    slotModeRaw === "custom" || slotModeRaw === "availability"
+      ? slotModeRaw
+      : undefined;
+  if (slotMode === undefined) {
+    errors.slotMode = "invalid";
+  }
+  const followAvailability = slotMode === "availability";
+
   // ---- 第一遍：取值并回填。单值字段必须恰好一个字符串（File、重复
   // 提交、缺失都记 invalid），多选只留字符串条目供 400 回填。
   const raws: Partial<Record<AutoGrabRuleField, string>> = {};
   for (const field of SINGLE_FIELDS) {
+    // 跟随时起止时间不读、不校验：规则里的值取 previous / 默认（收口）。
+    if (followAvailability && (field === "startTime" || field === "endTime")) {
+      continue;
+    }
     const raw = singleString(form, field);
     if (raw === null) {
       errors[field] = "invalid";
@@ -172,27 +218,45 @@ export function parseAutoGrabRuleForm(
   }
   const qualifiedCategoryIds = [...seenCategories];
 
-  // days：0–6 且至少一天、不重复（0=周日 … 6=周六）。
+  // 跟随时规则里的星期与时段（#3114）：取库里规则的原值（切回 custom
+  // 时还原成原时段）；没存过规则用默认时段（周一至五 09:00–17:00）。
+  // 400 回填的 values 也带这组值，页面按它渲染收起的自定义输入。
+  const availabilityDays =
+    ctx.previous?.days ?? [...DEFAULT_AUTO_GRAB_WINDOW.days];
+  const availabilityStart =
+    ctx.previous?.startTime ?? DEFAULT_AUTO_GRAB_WINDOW.startTime;
+  const availabilityEnd =
+    ctx.previous?.endTime ?? DEFAULT_AUTO_GRAB_WINDOW.endTime;
+
+  // days：0–6 且至少一天、不重复（0=周日 … 6=周六）。availability 时
+  // 整段跳过（缺键、垃圾值都不报错，#3114）。
+  let days: number[] = [];
   const daysKept: string[] = [];
   const seenDays = new Set<string>();
   let daysInvalid = false;
-  for (const entry of form.getAll("days")) {
-    if (typeof entry !== "string" || !DAY_FORMAT.test(entry)) {
-      daysInvalid = true;
-      continue;
+  if (!followAvailability) {
+    for (const entry of form.getAll("days")) {
+      if (typeof entry !== "string" || !DAY_FORMAT.test(entry)) {
+        daysInvalid = true;
+        continue;
+      }
+      daysKept.push(entry);
+      if (seenDays.has(entry)) {
+        daysInvalid = true;
+        continue;
+      }
+      seenDays.add(entry);
     }
-    daysKept.push(entry);
-    if (seenDays.has(entry)) {
-      daysInvalid = true;
-      continue;
+    values.days = daysKept;
+    if (daysKept.length === 0 || daysInvalid) {
+      errors.days = "invalid";
     }
-    seenDays.add(entry);
+    days = [...seenDays].map(Number);
+  } else {
+    values.days = [...availabilityDays].sort((a, b) => a - b).map(String);
+    values.startTime = availabilityStart;
+    values.endTime = availabilityEnd;
   }
-  values.days = daysKept;
-  if (daysKept.length === 0 || daysInvalid) {
-    errors.days = "invalid";
-  }
-  const days = [...seenDays].map(Number);
 
   // ---- 第二遍：逐字段校验（先格式后范围）。每一处都用 errors 里还没
   // 挂错做前提——取值阶段已经 invalid 的字段不再叠加范围错误。
@@ -227,30 +291,33 @@ export function parseAutoGrabRuleForm(
   }
 
   // 时段：各自过 HH:MM；开始不早于结束（相等、跨午夜）挂 endTime。
-  const startTime = raws.startTime;
-  const endTime = raws.endTime;
-  let startTimeValue: string | undefined;
-  let endTimeValue: string | undefined;
-  if (startTime !== undefined && errors.startTime === undefined) {
-    if (HH_MM.test(startTime)) {
-      startTimeValue = startTime;
-    } else {
-      errors.startTime = "invalid";
+  // availability 时整段跳过（#3114：跟随不看表单里的起止时间）。
+  let startTimeValue = "";
+  let endTimeValue = "";
+  if (!followAvailability) {
+    const startTime = raws.startTime;
+    const endTime = raws.endTime;
+    if (startTime !== undefined && errors.startTime === undefined) {
+      if (HH_MM.test(startTime)) {
+        startTimeValue = startTime;
+      } else {
+        errors.startTime = "invalid";
+      }
     }
-  }
-  if (endTime !== undefined && errors.endTime === undefined) {
-    if (HH_MM.test(endTime)) {
-      endTimeValue = endTime;
-    } else {
-      errors.endTime = "invalid";
+    if (endTime !== undefined && errors.endTime === undefined) {
+      if (HH_MM.test(endTime)) {
+        endTimeValue = endTime;
+      } else {
+        errors.endTime = "invalid";
+      }
     }
-  }
-  if (
-    startTimeValue !== undefined &&
-    endTimeValue !== undefined &&
-    startTimeValue >= endTimeValue
-  ) {
-    errors.endTime = "startNotBeforeEnd";
+    if (
+      startTimeValue !== "" &&
+      endTimeValue !== "" &&
+      startTimeValue >= endTimeValue
+    ) {
+      errors.endTime = "startNotBeforeEnd";
+    }
   }
 
   // 最低价格：NZD 文本。负数单独给 negative（开头是 - 且去掉后是合法
@@ -307,12 +374,11 @@ export function parseAutoGrabRuleForm(
   // errors 为空时上面每个字段都已解析成功；TS 收口分支走不到。
   if (
     Object.keys(errors).length > 0 ||
+    slotMode === undefined ||
     areaModeValue === undefined ||
     dailyCapValue === undefined ||
     minIntervalValue === undefined ||
     minPriceCents === undefined ||
-    startTimeValue === undefined ||
-    endTimeValue === undefined ||
     (areaModeValue === "maxDistance" && distanceValue === undefined)
   ) {
     return { ok: false, errors, values };
@@ -322,11 +388,15 @@ export function parseAutoGrabRuleForm(
     categoryIds: qualifiedCategoryIds,
     areaMode: areaModeValue,
     minPriceCents,
-    days,
-    startTime: startTimeValue,
-    endTime: endTimeValue,
+    // 跟随时星期与时段取 previous / 默认（#3114），custom 用解析结果。
+    days: followAvailability ? availabilityDays : days,
+    startTime: followAvailability ? availabilityStart : startTimeValue,
+    endTime: followAvailability ? availabilityEnd : endTimeValue,
     dailyCap: dailyCapValue,
     minIntervalMinutes: minIntervalValue,
+    // 显式带上 slotMode：仓储不传时新建写 custom、覆盖保留原值，
+    // 不带这个字段就无法把存量规则切成跟随（或切回来）。
+    slotMode,
   };
   // serviceArea 不放 maxDistanceKm 键（连 undefined 都不放），与 PG 读回
   // NULL 的形态一致。
