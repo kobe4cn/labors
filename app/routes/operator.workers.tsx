@@ -8,8 +8,9 @@
 // 定的那一天要往前退 1 毫秒再取日期（同 worker.credentials）。未被 Ban
 // 的行内下 Ban（理由 + 可选到期日），已被 Ban 的行内解除（理由）；理由
 // 与到期日的校验在 core（worker-ban.ts），到期日的「表单值 → Date」
-// 转换在路由层做，错误按 workerId 落回对应行。Ban 历史详情页在
-// operator.workers.$id（#2015），侧栏入口在 #1940。
+// 转换在路由层做，错误按 workerId 落回对应行。Ban / 解除 Ban 成功后
+// 与事件写库同一事务各补一条审计（#3241，ADR 0027），被拒不写。Ban
+// 历史详情页在 operator.workers.$id（#2015），侧栏入口在 #1940。
 import {
   data,
   Form,
@@ -24,9 +25,12 @@ import type { Route } from "./+types/operator.workers";
 
 import { commandsFor } from "../auth/commands";
 import { requireOperator } from "../auth/session.server";
+import type { AuditAction, AuditEntry } from "../core/audit-log";
+import { getServerAuditLog } from "../core/audit-log.server";
 import { isWorkerBanError } from "../core/marketplace";
 import type { WorkerBanErrorCode } from "../core/marketplace/worker-ban";
 import { getServerMarketplace } from "../core/marketplace.server";
+import type { User } from "../core/ports";
 import type { ActiveBan } from "../core/worker-ban-state";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
@@ -117,6 +121,28 @@ export function banExpiresAtOf(input: unknown): Date | null | "invalid" {
   return parseExpiryDate(input, new Date()) ?? "invalid";
 }
 
+/**
+ * Ban / 解除 Ban 成功后的一条审计条目（#3241，ADR 0027）：操作人是当前
+ * Operator，数据主体与对象都是被操作的 Worker（user / worker），平台
+ * 范围，理由 = 表单里的 Ban 理由。core 对理由的校验通过才走到写审计，
+ * 理由不合法时整条不写。
+ */
+function banAuditEntry(
+  operator: User,
+  action: AuditAction,
+  workerId: string,
+  reason: string | null,
+): AuditEntry {
+  return {
+    actor: { kind: "user", userId: operator.id },
+    action,
+    subject: { type: "user", id: workerId },
+    object: { type: "worker", id: workerId },
+    scopeOrganizationId: null,
+    reason,
+  };
+}
+
 export async function action({ request }: Route.ActionArgs) {
   // 先挡来源再动库（同 operator.credentials.tsx）。403 要 throw：return
   // 裸 Response 会变成 actionData（空 body 解析成 ""），组件取属性就 500。
@@ -150,18 +176,28 @@ export async function action({ request }: Route.ActionArgs) {
   }
   // 第二个参数一定传对象：缺字段成 { reason: undefined }，由 core 报
   // invalid_reason；整个传 undefined 会成 500。理由校验全在 core（不
-  // trim、不重复校验）；operatorId 从会话用户取，不从表单读。
+  // trim、不重复校验）；operatorId 从会话用户取，不从表单读。同一条
+  // 理由既进命令也进审计条目。
+  const reason = singleString(form, "reason");
   const commands = commandsFor(user, getServerMarketplace());
+  // 审计与 Ban 事件写库同一事务（#3241，ADR 0027）：core 业务拒绝时命令
+  // 抛 WorkerBanError，runAudited 的 fn 抛错不追加审计；catch 留在
+  // runAudited 外面，把拒绝按 workerId 落回对应行。
+  const auditEntry = banAuditEntry(
+    user,
+    intent === "ban" ? "worker.ban" : "worker.unban",
+    workerId,
+    reason,
+  );
   try {
     if (intent === "ban") {
-      await commands.banWorker(workerId, {
-        reason: singleString(form, "reason"),
-        expiresAt,
-      });
+      await getServerAuditLog().runAudited([auditEntry], () =>
+        commands.banWorker(workerId, { reason, expiresAt }),
+      );
     } else {
-      await commands.unbanWorker(workerId, {
-        reason: singleString(form, "reason"),
-      });
+      await getServerAuditLog().runAudited([auditEntry], () =>
+        commands.unbanWorker(workerId, { reason }),
+      );
     }
   } catch (error) {
     // core 的业务拒绝（理由 / 目标不合法、重复下 Ban / 未 Ban 时解除）：

@@ -471,6 +471,7 @@ describe("/operator/jobs/:jobId/ledger loader：退款失败（#2999）", () => 
       processingCents: 0,
       notAutoRefundedCents: 0,
       failedCents: 5400,
+      offlineTransferCents: 0,
     });
     // 退款失败不计入已退 / 待派发两格，合计同口径（LEDG-005）：已退
     // 不含失败金额，单列失败合计。
@@ -532,6 +533,7 @@ describe("/operator/jobs/:jobId/ledger loader：退款失败（#2999）", () => 
       processingCents: 0,
       notAutoRefundedCents: 0,
       failedCents: 0,
+      offlineTransferCents: 0,
     });
   });
 
@@ -586,6 +588,158 @@ describe("/operator/jobs/:jobId/ledger loader：退款失败（#2999）", () => 
       processingCents: 0,
       notAutoRefundedCents: 0,
       failedCents: 2700,
+      offlineTransferCents: 0,
     });
+  });
+});
+
+// 已登记线下转账的 Guarantee 赔付分录（#3058）：下发 offlineTransfer 状态
+// 与登记金额（= 登记时 failed / canceled 合计），Totals 计入已退、失败
+// 合计不含它；登记经 repo.recordGuaranteeOfflineTransfer 直写（登记 CLI /
+// 页面在 #3057，还没有）。loader 按 Job 一次查出本 Job 的登记（查库次数
+// 不随全平台登记条数增长，#1101），别的 Job 的登记不混进来；登记的
+// bankReference / note / operatorId 不下发。
+describe("/operator/jobs/:jobId/ledger loader：线下转账登记（#3058）", () => {
+  /** 给 job 追加一条 Guarantee 赔付分录，返回分录 id。 */
+  async function seedGuaranteeEntry(
+    job: { id: string },
+    amount: number,
+    claimId: string,
+  ): Promise<string> {
+    const entry = await state.repo!.appendLedgerEntry({
+      at: new Date("2027-01-05T01:00:00Z"),
+      from: "GUARANTEE",
+      to: "REQUESTER:requester-1",
+      amount,
+      jobId: job.id,
+      memo: `Guarantee payout for warranty claim ${claimId}`,
+    });
+    return entry.id;
+  }
+
+  /** 分录的网关原路径退款 failed。 */
+  async function seedFailedGatewayRefund(entryId: string, jobId: string) {
+    const repo = state.repo!;
+    await repo.recordGatewayRefund({
+      ledgerEntryId: entryId,
+      jobId,
+      paymentIntentId: "pi_g",
+      amount: 2000,
+      reference: "re_g_failed",
+    });
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_g_failed",
+      paymentIntentId: "pi_g",
+      amount: 2000,
+      origin: "platform",
+      status: "failed",
+      at: new Date("2027-01-05T02:00:00Z"),
+    });
+  }
+
+  it("登记后下发 offlineTransfer 与登记金额，Totals 计入已退；一次查询、别的 Job 的登记不混入", async () => {
+    const { route } = await loadRoute();
+    const job = await seedJobWithEntries();
+    const repo = state.repo!;
+    const entryId = await seedGuaranteeEntry(job, 2000, "claim-6");
+    await seedFailedGatewayRefund(entryId, job.id);
+    expect(
+      await repo.recordGuaranteeOfflineTransfer({
+        ledgerEntryId: entryId,
+        jobId: job.id,
+        amount: 2000,
+        transferDate: "2027-01-06",
+        bankReference: "BK-99",
+        note: "note-x",
+        operatorId: "operator-77",
+        at: new Date("2027-01-06T01:00:00Z"),
+      }),
+    ).toBe("recorded");
+    // 别的 Job 也登记一笔：本 Job 的读数不能带上它。
+    const otherJob = await repo.saveJob({
+      requesterId: "requester-1",
+      title: "Fence repair",
+      description: { text: "Fix the fence", lang: "en" },
+      price: 8000,
+      timeWindow: {
+        start: new Date("2027-01-09T20:00:00Z"),
+        end: new Date("2027-01-09T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-01T00:00:00Z"),
+    });
+    const otherEntryId = await seedGuaranteeEntry(otherJob, 1000, "claim-9");
+    await seedFailedGatewayRefund(otherEntryId, otherJob.id);
+    await repo.recordGuaranteeOfflineTransfer({
+      ledgerEntryId: otherEntryId,
+      jobId: otherJob.id,
+      amount: 1000,
+      transferDate: "2027-01-06",
+      bankReference: "BK-88",
+      note: "note-other",
+      operatorId: "operator-77",
+      at: new Date("2027-01-06T02:00:00Z"),
+    });
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+    const spy = vi.spyOn(repo, "listGuaranteeOfflineTransfers");
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    // 查库一次、按本 Job 查（查询次数不随全平台登记条数增长）。
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy).toHaveBeenCalledWith([job.id]);
+    // Guarantee 分录行：offlineTransfer 状态，登记金额在 offlineTransferCents。
+    const guaranteeRow = data.rows.find((row) => row.id === entryId)!;
+    expect(guaranteeRow.refund).toEqual({
+      state: "offlineTransfer",
+      refundedCents: 0,
+      processingCents: 0,
+      notAutoRefundedCents: 0,
+      failedCents: 0,
+      offlineTransferCents: 2000,
+    });
+    // 合计（LEDG-005）：Refund 5400（无网关记录，待派发口径）+ Guarantee
+    // 2000（已登记）进退款合计；登记那笔不再进失败合计，别的 Job 的
+    // 1000 也不混入。
+    expect(data.totals.refundedCents).toBe(7400);
+    expect(data.totals.refundFailedCents).toBe(0);
+    // 登记的参考号、备注、登记人 id 不下发。
+    const serialized = JSON.stringify(data);
+    expect(serialized).not.toContain("BK-99");
+    expect(serialized).not.toContain("note-x");
+    expect(serialized).not.toContain("operator-77");
+    expect(serialized).not.toContain("BK-88");
+    expect(serialized).not.toContain("note-other");
+  });
+
+  it("未登记的失败 Guarantee 退款仍是 failed、不计入已退（#2975 方案 A 不变）", async () => {
+    const { route } = await loadRoute();
+    const job = await seedJobWithEntries();
+    const repo = state.repo!;
+    const entryId = await seedGuaranteeEntry(job, 2000, "claim-7");
+    await seedFailedGatewayRefund(entryId, job.id);
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    const guaranteeRow = data.rows.find((row) => row.id === entryId)!;
+    expect(guaranteeRow.refund).toEqual({
+      state: "failed",
+      refundedCents: 0,
+      processingCents: 0,
+      notAutoRefundedCents: 0,
+      failedCents: 2000,
+      offlineTransferCents: 0,
+    });
+    expect(data.totals.refundedCents).toBe(5400);
+    expect(data.totals.refundFailedCents).toBe(2000);
   });
 });
