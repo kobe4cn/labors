@@ -307,7 +307,8 @@ function runSeedCli(
   return { status: result.status ?? -1, stdout: result.stdout, stderr: result.stderr };
 }
 
-describe("seed-cli：tsx 子进程从 .env 读 SEED_PHONE_*", () => {
+// 负载下 tsx 冷启动会超过 vitest 默认 5 秒：用例超时对齐子进程超时 + 5 秒（#3141）。
+describe("seed-cli：tsx 子进程从 .env 读 SEED_PHONE_*", { timeout: 35_000 }, () => {
   let dir: string;
 
   beforeEach(() => {

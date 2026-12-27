@@ -232,7 +232,7 @@ describe("/requester/organizations：列表与空状态", () => {
   });
 
   it.each([
-    { lang: "zh-CN" as const, empty: "你还没有加入任何 Organization" },
+    { lang: "zh-CN" as const, empty: "你还没有加入任何企业" },
     {
       lang: "en" as const,
       empty: "You haven&#x27;t joined any Organization yet",
@@ -386,7 +386,7 @@ describe("/requester/organizations meta", () => {
           title?: string;
         }[]
       )[0]?.title;
-    expect(title("zh-CN")).toBe("我的 Organization · Worko");
+    expect(title("zh-CN")).toBe("我的企业 · Worko");
     expect(title("en")).toBe("My Organizations · Worko");
     expect(title(undefined)).toBe("My Organizations · Worko");
   });

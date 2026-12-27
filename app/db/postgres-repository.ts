@@ -5741,13 +5741,15 @@ export class PostgresRepository implements Repository {
 
   async listFeeRateSchedules(): Promise<FeeRateSchedule[]> {
     // 每次读库（多实例约束：不在进程里缓存配置）；生效解析在
-    // effectiveFeeRates（core/fee-rates.ts）。
+    // effectiveFeeRates（core/fee-rates.ts）。seq 作最后次序键（#3124，
+    // FEE-012）：并发追加的 createdAt 落在同一毫秒时按插入顺序返回。
     const rows = await this.db
       .select()
       .from(schema.feeRateSchedules)
       .orderBy(
         asc(schema.feeRateSchedules.effectiveFrom),
         asc(schema.feeRateSchedules.createdAt),
+        asc(schema.feeRateSchedules.seq),
       );
     return rows.map(feeRateScheduleFromRow);
   }

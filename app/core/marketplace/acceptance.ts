@@ -7,6 +7,8 @@ import {
   nextAfterRejection,
   validateRejection,
 } from "../acceptance";
+import type { Lang } from "../../i18n";
+import { formatDateTime } from "../../i18n/datetime";
 import { callOutSettlementEntries } from "../call-out-settlement";
 import { netForJob } from "../job-refund";
 import type { NewLedgerEntry } from "../ledger";
@@ -235,6 +237,20 @@ export async function autoAcceptDue(
 export const ACCEPTANCE_REMINDER_MAX_ATTEMPTS = 3;
 
 /**
+ * 各语言的固定文案（#16 人的决定，G3 JOB-050）：不带链接、Job 标题、
+ * 地址、电话（隐私红线：短信文本会离开平台，泄露面最小），也不带
+ * Job id——id 只在站内有意义，收件人按「打开 Worko」从自己的列表找
+ * 这一单。时间由调用方用 formatDateTime 换算成收件人语言的奥克兰
+ * 本地时间（与页面同一格式函数）。
+ */
+const ACCEPTANCE_REMINDER_SMS: Record<Lang, (at: string) => string> = {
+  en: (at) =>
+    `Please accept or reject the completion evidence by ${at}, or it will be accepted automatically. Open Worko to check details.`,
+  "zh-CN": (at) =>
+    `请在 ${at} 前验收或打回完工凭证，逾期将自动验收。打开 Worko 查看详情。`,
+};
+
+/**
  * 剩 12 小时验收提醒（#104）：advanceToNow 内置规则，在 autoDisputeDue
  * 之后、注入的 dueRules 之前执行。给 72 小时窗口只剩 12 小时仍未处理
  * 的 Assignment 的 Requester 发一条短信，每次提交各发一次；收件人按
@@ -273,13 +289,14 @@ export async function remindDue(
     ) {
       continue;
     }
-    // 隐私红线：正文只写 job id 与截止时间，不带手机号等个人数据
+    // 隐私红线（#16）：正文是按收件人语言的固定文案，截止时间是奥克兰
+    // 本地时间；不带 Job id、标题、地址、手机号等个人数据
     const dueAt = new Date(submittedAt.getTime() + ACCEPTANCE_WINDOW_MS);
     const sentAny = await sendSmsToRequesterSide(
       ctx,
       current.requesterId,
       current.jobId,
-      `job ${current.jobId}: accept or reject the completion evidence by ${dueAt.toISOString()}, or it will be accepted automatically`,
+      (lang) => ACCEPTANCE_REMINDER_SMS[lang](formatDateTime(dueAt, lang)),
       `acceptance reminder send failed for job ${current.jobId} (assignment ${current.id})`,
     );
     // 至少一条送达才记 reminderSentAt（#187 决定）：一条都没发出去
@@ -456,8 +473,8 @@ export async function cancelRejectedVariationTopUps(
  * confirmTopUp 的 Variation 分支复用）：补付的差额进 SECURED:<jobId>，
  * 追加的 Service Fee 进 FEE，支付手续费在 Service Fee 之后单独进
  * PAYMENT_FEE（#2965，ADR 0033 §6；为 0 不写——平台承担，口径同首次
- * 付款与 Price Change Top-up；Variation 的 FEE 为 0 也照写，这是既有
- * 行为，不改）。金额用调用方传入的值、不按费率重算——confirmTopUp
+ * 付款与 Price Change Top-up；Service Fee 为 0 也不写，FEE-009 与
+ * 其余路径统一）。金额用调用方传入的值、不按费率重算——confirmTopUp
  * 用 Top-up 记录上的 amount / fee / paymentFee（费率是记待补付那一刻
  * 定下的，ADR 0018）。memo 与 from 的口径同 approveVariation 原来的
  * 分录。
@@ -479,15 +496,17 @@ export function variationApprovalEntries(input: {
       jobId: input.jobId,
       memo: "Variation",
     },
-    {
+  ];
+  if (input.fee !== 0) {
+    entries.push({
       at: input.at,
       from: `REQUESTER:${input.requesterId}`,
       to: "FEE",
       amount: assertCents(input.fee),
       jobId: input.jobId,
       memo: "Variation Service Fee",
-    },
-  ];
+    });
+  }
   if (input.paymentFee !== 0) {
     entries.push({
       at: input.at,
@@ -643,8 +662,8 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
       }
       // 追加金额是提出时校验过的正整数分；追加的 Service Fee 只收
       // 比例部分、不收固定部分（#18 的决定），零费率 Category 为 0
-      //（Top-up 的 fee 照记 0，到账时也照写一笔 0 元的 FEE，与
-      // changeJobPrice「差额为 0 不记」不同）。
+      //（到账时 Service Fee 为 0 不写 FEE 分录，FEE-009，口径同
+      // changeJobPrice「差额为 0 不记」）。
       const variationIndex = current.variations.length - 1;
       const amount = current.variations[variationIndex].amount;
       // 批准时再校验一次累计上限（#530 的决定，#643）：提出时已校验过

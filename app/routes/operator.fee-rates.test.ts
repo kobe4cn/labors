@@ -305,6 +305,26 @@ describe("/operator/fee-rates loader：只读展示数据", () => {
     expect(data.history[0].superseded).toBe(false);
   });
 
+  it("同一生效时刻同毫秒并列：只有列表最后一条不标「已被替代」，前一条标出（FEE-012）", async () => {
+    const { operatorFeeRates } = await loadRoute();
+    const cookie = await loginFinance();
+    // 两名财务并发追加：createdAt 落在同一毫秒，只剩插入顺序可分。
+    const effectiveFrom = new Date("2031-03-01T00:00:00.000Z");
+    const createdAt = new Date("2030-12-01T00:00:00.000Z");
+    await appendSchedule({ effectiveFrom, createdAt, createdBy: "operator-1" });
+    await appendSchedule({ effectiveFrom, createdAt, createdBy: "operator-2" });
+
+    const data = await operatorFeeRates.loader(
+      loaderArgs({ Cookie: cookie }),
+    );
+
+    const sameTime = data.pending.filter(
+      (row) => row.effectiveFrom === formatDateTime(effectiveFrom, "en"),
+    );
+    expect(sameTime).toHaveLength(2);
+    expect(sameTime.map((row) => row.superseded)).toEqual([true, false]);
+  });
+
   it("0 费率显示「不收（平台承担）」：按费用各自判断，只收其中一项时另一项照常显示", async () => {
     const { operatorFeeRates } = await loadRoute();
     const cookie = await loginFinance();
@@ -1094,6 +1114,39 @@ describe("action：撤销", () => {
     const superseded = (await state.repo!.listFeeRateSchedules()).find(
       (s) =>
         s.effectiveFrom.getTime() === t3.getTime() &&
+        s.rates.serviceFee.bps === OTHER_RATES.serviceFee.bps,
+    )!;
+    const before = await scheduleCount();
+
+    const result = (await operatorFeeRates.action(
+      actionArgs(revokeForm(superseded.id), { Cookie: cookie }),
+    )) as { init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(await scheduleCount()).toBe(before);
+  });
+
+  it("撤销同毫秒并列里已被替代的前一条：400，不写库", async () => {
+    const { operatorFeeRates } = await loadRoute();
+    const cookie = await loginFinance();
+    // 同刻同毫秒两条（FEE-012）：前一条按插入顺序被判「已被替代」。
+    const t4 = new Date("2026-12-26T06:00:00.000Z");
+    const sameMs = new Date("2026-12-25T00:00:00.000Z");
+    await appendSchedule({
+      effectiveFrom: t4,
+      rates: OTHER_RATES,
+      createdBy: "operator-1",
+      createdAt: sameMs,
+    });
+    await appendSchedule({
+      effectiveFrom: t4,
+      rates: RATES_B,
+      createdBy: "operator-1",
+      createdAt: sameMs,
+    });
+    const superseded = (await state.repo!.listFeeRateSchedules()).find(
+      (s) =>
+        s.effectiveFrom.getTime() === t4.getTime() &&
         s.rates.serviceFee.bps === OTHER_RATES.serviceFee.bps,
     )!;
     const before = await scheduleCount();

@@ -11,7 +11,7 @@
 // 错误且不扣款不记账，非 open 的伪造 POST 409。repository.server /
 // marketplace.server 都换成内存 fake，夹具复用 app/test/worker-routes.ts。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { PNG_BYTES } from "../test/photo-bytes";
+import { JPEG_BYTES, PNG_BYTES, utf8 } from "../test/photo-bytes";
 import { createElement, type ComponentType } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
@@ -3271,7 +3271,7 @@ function multipartActionArgs(
 /** 一张照片文件（与 worker 端路由测试的照片夹具同一形状）：默认是
  * 类型 image/jpeg 的 jpg；type 可换（#1402 核对白名单外的类型）。 */
 function rejectPhoto(
-  bytes: Uint8Array<ArrayBuffer> = new Uint8Array([7, 7]),
+  bytes: Uint8Array<ArrayBuffer> = JPEG_BYTES,
   type = "image/jpeg",
 ): File {
   return new File([bytes], "a.jpg", { type });
@@ -3332,7 +3332,7 @@ describe("/requester/jobs/:jobId action：打回（#768）", () => {
     const photos = new InMemoryPhotoStore();
     workerRouteState.photos = photos;
     const fd = rejectForm("Corner not cleaned", 0);
-    fd.append("photos", rejectPhoto(new Uint8Array([11, 22, 33])));
+    fd.append("photos", rejectPhoto());
 
     const result = await requesterJobDetail.action(
       multipartActionArgs(job.id, fd, { Cookie: cookie }),
@@ -3354,8 +3354,8 @@ describe("/requester/jobs/:jobId action：打回（#768）", () => {
     expect(stored?.rejections[0].photoRefs).toHaveLength(1);
     // PhotoStore 里存的就是上传的那几个字节（不是空的、不是别的照片）。
     const saved = await photos.get(stored!.rejections[0].photoRefs[0]);
-    expect(saved?.data).toEqual(new Uint8Array([11, 22, 33]));
-    // 客户端 File.type（image/jpeg，在白名单内）原样存下（#1402）。
+    expect(saved?.data).toEqual(JPEG_BYTES);
+    // contentType 按魔数识别（ACC-015）：真实 JPEG 存 image/jpeg。
     expect(saved?.contentType).toBe("image/jpeg");
     expect(photos.puts).toHaveLength(1);
     expect(photos.puts[0]).toStrictEqual({
@@ -3367,14 +3367,15 @@ describe("/requester/jobs/:jobId action：打回（#768）", () => {
     expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
   });
 
-  /** 打回一张指定类型的照片，返回响应、照片仓库与落库的 Assignment（#1402）。 */
-  async function rejectPhotoOfType(type: string) {
+  /** 打回一张指定字节与 File.type 的照片，返回响应、照片仓库与落库的
+   *  Assignment（#1402 / ACC-015）。 */
+  async function rejectPhotoOfType(bytes: Uint8Array<ArrayBuffer>, type: string) {
     const { requesterJobDetail, job, assignment, cookie } =
       await seedForReject();
     const photos = new InMemoryPhotoStore();
     workerRouteState.photos = photos;
     const fd = rejectForm("Corner not cleaned", 0);
-    fd.append("photos", rejectPhoto(new Uint8Array([11, 22, 33]), type));
+    fd.append("photos", rejectPhoto(bytes, type));
 
     const result = await requesterJobDetail.action(
       multipartActionArgs(job.id, fd, { Cookie: cookie }),
@@ -3383,21 +3384,17 @@ describe("/requester/jobs/:jobId action：打回（#768）", () => {
     return { result, photos, stored };
   }
 
-  // 上传照片的类型（客户端 File.type）跟着字节一起写进照片存储
-  //（#1402）：白名单内的原样存，白名单外的存 undefined——白名单只有
-  // Core 的一份（putPhoto），路由不过滤。
+  // 存储的 contentType 按魔数识别（ACC-015）：不再直通客户端 File.type
+  //（#1402 的口径已收窄）——字节认得出类型就按字节存，客户端报什么、
+  // 报不出都一样；认不出字节的请求整单 400，到不了存储。
   it.each([
-    { label: "image/jpeg（白名单内）", type: "image/jpeg", stored: "image/jpeg" },
-    { label: "text/html（白名单外）", type: "text/html", stored: undefined },
-    {
-      label: "空串（浏览器认不出类型）",
-      type: "",
-      stored: undefined,
-    },
+    { label: "image/jpeg", type: "image/jpeg", expected: "image/jpeg" },
+    { label: "text/html（客户端报的，不听）", type: "text/html", expected: "image/jpeg" },
+    { label: "空串（浏览器认不出类型）", type: "", expected: "image/jpeg" },
   ])(
-    "打回上传的照片类型是 $label：照片存储里的 contentType 是 $stored，打回照常成功（#1402）",
-    async ({ type, stored: expectedContentType }) => {
-      const { result, photos, stored } = await rejectPhotoOfType(type);
+    "打回的照片字节是 JPEG、File.type 是 $label：照片存储里的 contentType 是 $expected",
+    async ({ type, expected }) => {
+      const { result, photos, stored } = await rejectPhotoOfType(JPEG_BYTES, type);
 
       expect(result).toBeInstanceOf(Response);
       expect((result as Response).status).toBe(302);
@@ -3408,11 +3405,23 @@ describe("/requester/jobs/:jobId action：打回（#768）", () => {
       // 恰好上传了一张，就是 rejections 里引用的那张
       expect(photos.puts).toHaveLength(1);
       expect(photos.puts[0].ref).toBe(ref);
-      expect(photos.puts[0].contentType).toBe(expectedContentType);
+      expect(photos.puts[0].contentType).toBe(expected);
       const saved = await photos.get(ref);
-      expect(saved?.contentType).toBe(expectedContentType);
-      // 字节原样存下，不因类型白名单外而丢
-      expect(saved?.data).toEqual(new Uint8Array([11, 22, 33]));
+      expect(saved?.contentType).toBe(expected);
+      // 字节原样存下
+      expect(saved?.data).toEqual(JPEG_BYTES);
+    },
+  );
+
+  it.each([
+    { label: "PNG", bytes: PNG_BYTES, expected: "image/png" },
+  ])(
+    "打回的照片字节是 $label、File.type 报错：存储里的 contentType 仍按字节（$expected）",
+    async ({ bytes, expected }) => {
+      const { photos, stored } = await rejectPhotoOfType(bytes, "text/plain");
+
+      expect(stored?.status).toBe("rejected");
+      expect(photos.puts[0].contentType).toBe(expected);
     },
   );
 
@@ -3481,6 +3490,18 @@ describe("/requester/jobs/:jobId action：打回（#768）", () => {
       },
       code: "invalid",
     },
+    {
+      label: "字节不是图片（伪装 image/png 的文本，ACC-015）",
+      build: () => {
+        const fd = rejectForm("Redo please", 0);
+        fd.append(
+          "photos",
+          rejectPhoto(utf8("definitely not an image"), "image/png"),
+        );
+        return fd;
+      },
+      code: "invalid",
+    },
   ])("照片 $label：400 photo $code，不调 Core（状态不推进、rejections 空）", async ({ build, code }) => {
     const { requesterJobDetail, job, assignment, cookie } =
       await seedForReject();
@@ -3496,6 +3517,22 @@ describe("/requester/jobs/:jobId action：打回（#768）", () => {
     expect(result.data.fieldErrors.photo).toBe(code);
     expect(await assignmentStatus(assignment.id)).toBe("evidenceSubmitted");
     expect(await rejectionCount(assignment.id)).toBe(0);
+  });
+
+  // 照片字节认不出图片类型（ACC-015）：PhotoStore 也不写（puts 为空）。
+  it("打回的照片是伪装成 image/png 的文本字节：400，PhotoStore 无写入", async () => {
+    const { requesterJobDetail, job, cookie } = await seedForReject();
+    const photos = new InMemoryPhotoStore();
+    workerRouteState.photos = photos;
+    const fd = rejectForm("Redo please", 0);
+    fd.append("photos", rejectPhoto(utf8("definitely not an image"), "image/png"));
+
+    const result = (await requesterJobDetail.action(
+      multipartActionArgs(job.id, fd, { Cookie: cookie }),
+    )) as { init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(photos.puts).toHaveLength(0);
   });
 
   // 理由逐类（矩阵全量在 app/requester/reject-form.test.ts；这里每类取
@@ -6731,6 +6768,47 @@ describe("/requester/jobs/:jobId：重新放出后的工人卡片与聊天入口
     expect(data.chatHistoryOnly).toBe(true);
     // 判定时刻 2027-01-11T20:30Z = NZDT 本地 1 月 12 日 9:30 am。
     expect(data.noShowReopenedAtText).toBe("12 Jan 2027, 9:30 am");
+    // 不下发 workerId 或工人名字（#739 同口径）。
+    expect(JSON.stringify(data)).not.toContain("worker-");
+  });
+
+  it("重新放出后没人再 Grab、到点过期（REF-012）：状态签 expired，工人卡片不下发", async () => {
+    const { requesterJobDetail, job, cookie } = await reopenedNoShowJob();
+
+    // 过期规则只处理 open 的 Job：重新放出的单到（可能延长后的）窗口
+    // 结束仍没人 Grab 就过期（#2556）。A1（withdrawn + noShowAt）原样
+    // 留着，但它不该再把详情页拉回「工人已退出」。
+    await jobExpiryRule({ repo: workerRouteState.repo! })(
+      (await workerRouteState.repo!.getJob(job.id))!.timeWindow.end,
+    );
+    expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe(
+      "expired",
+    );
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as Detail & {
+      status: string;
+      refund: {
+        jobPrice: { processingCents: number };
+        serviceFee: { processingCents: number };
+        paymentFee: { processingCents: number };
+      } | null;
+    };
+
+    // REF-012：状态取 Job 的 expired，不取回 A1 的 withdrawn。
+    expect(data.status).toBe("expired");
+    // 工人卡片（收藏 / 拉黑）不显示，头像不下发。
+    expect(data.canMarkWorker).toBe(false);
+    expect(data.workerAvatarSrc).toBeNull();
+    // 整单含 Service Fee 退款已入账：退款卡三行按应退金额下发。
+    expect(data.refund).toEqual({
+      jobPrice: { refundedCents: 0, processingCents: 12000, notAutoRefundedCents: 0 },
+      serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
+      paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
+    });
+    // No-show 的重新放出说明卡（#2687）只在 Job 回 open 时下发。
+    expect(data.noShowReopenedAtText).toBeNull();
     // 不下发 workerId 或工人名字（#739 同口径）。
     expect(JSON.stringify(data)).not.toContain("worker-");
   });
@@ -14301,7 +14379,7 @@ describe("/requester/jobs/:jobId action：发起质保期 Dispute（#1978）", (
     fd.set("statement", STATEMENT);
     fd.append(
       "photos",
-      new File([new Uint8Array([1, 2, 3])], "leak.jpg", { type: "image/jpeg" }),
+      new File([JPEG_BYTES], "leak.jpg", { type: "image/jpeg" }),
     );
 
     const result = await runAction(

@@ -11,6 +11,17 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  concat,
+  GIF_BYTES,
+  HTML_BYTES,
+  isobmffBytes,
+  JPEG_BYTES,
+  PNG_BYTES,
+  SVG_BYTES,
+  utf8,
+  WEBP_BYTES,
+} from "../test/photo-bytes";
+import {
   MAX_NOTE_LENGTH,
   MAX_PHOTOS,
   MAX_PHOTO_BYTES,
@@ -41,7 +52,8 @@ const LOCATION_FIELDS = Object.keys(
 ) as Array<keyof typeof VALID_LOCATION>;
 
 function jpgBytes() {
-  return new Uint8Array([1, 2, 3, 4]);
+  // ACC-015 起照片按魔数校验：占位字节过不了解析，夹具用真实 1×1 JPEG。
+  return JPEG_BYTES;
 }
 
 function jpgFile(name = "a.jpg"): File {
@@ -69,7 +81,7 @@ function setValidLocation(fd: FormData): FormData {
 }
 
 describe("parseCheckInForm：合法输入", () => {
-  it("ok：照片字节与 contentType 直通，没给定位 → location undefined", async () => {
+  it("ok：照片字节与魔数识别出的 contentType，没给定位 → location undefined", async () => {
     const result = await parseCheckInForm(checkInForm(), NOW);
 
     expect(result).toEqual({
@@ -291,6 +303,111 @@ describe("parseCheckInForm：合法输入", () => {
   });
 });
 
+describe("parseCheckInForm：照片按魔数校验（ACC-015）", () => {
+  it.each([
+    { label: "纯文本", bytes: utf8("hello world, definitely not an image") },
+    { label: "HTML", bytes: HTML_BYTES },
+    { label: "SVG", bytes: SVG_BYTES },
+    { label: "GIF（白名单外的图片）", bytes: GIF_BYTES },
+    { label: "占位字节", bytes: new Uint8Array([1, 2, 3, 4]) },
+    { label: "PNG 签名缺最后 1 字节", bytes: PNG_BYTES.subarray(0, 7) },
+  ])(
+    "$label + 伪装成 image/png → 400 photo invalid，不进 Core 命令",
+    async ({ bytes }) => {
+      const fd = new FormData();
+      fd.append("photo", new File([bytes], "x.png", { type: "image/png" }));
+
+      const result = await parseCheckInForm(fd, NOW);
+
+      expect(result).toEqual({ ok: false, fieldErrors: { photo: "invalid" } });
+    },
+  );
+
+  it.each([
+    { label: "JPEG", bytes: JPEG_BYTES, expected: "image/jpeg" },
+    { label: "PNG", bytes: PNG_BYTES, expected: "image/png" },
+    { label: "WebP", bytes: WEBP_BYTES, expected: "image/webp" },
+    { label: "HEIC", bytes: isobmffBytes("heic"), expected: "image/heic" },
+    { label: "HEIF", bytes: isobmffBytes("mif1"), expected: "image/heif" },
+  ])(
+    "合法的 $label 照片照常通过，contentType 是魔数识别出的类型（不听客户端报的）",
+    async ({ bytes, expected }) => {
+      const fd = new FormData();
+      fd.append(
+        "photo",
+        new File([bytes], "x.bin", { type: "application/octet-stream" }),
+      );
+
+      const result = await parseCheckInForm(fd, NOW);
+
+      expect(result).toEqual({
+        ok: true,
+        input: { beforePhotos: [{ data: bytes, contentType: expected }] },
+      });
+    },
+  );
+});
+
+describe("parseEvidenceForm：照片按魔数校验（ACC-015）", () => {
+  it.each([
+    { label: "纯文本", bytes: utf8("hello world, definitely not an image") },
+    { label: "HTML", bytes: HTML_BYTES },
+    { label: "SVG", bytes: SVG_BYTES },
+    { label: "GIF（白名单外的图片）", bytes: GIF_BYTES },
+    { label: "占位字节", bytes: new Uint8Array([1, 2, 3, 4]) },
+  ])(
+    "$label + 伪装成 image/png → 400 photo invalid，不进 Core 命令",
+    async ({ bytes }) => {
+      const fd = evidenceForm();
+      fd.set("photos", new File([bytes], "x.png", { type: "image/png" }));
+
+      const result = await parseEvidenceForm(fd, "en", NOW);
+
+      expect(result).toEqual({ ok: false, fieldErrors: { photo: "invalid" } });
+    },
+  );
+
+  it.each([
+    { label: "JPEG", bytes: JPEG_BYTES, expected: "image/jpeg" },
+    { label: "PNG", bytes: PNG_BYTES, expected: "image/png" },
+    { label: "WebP", bytes: WEBP_BYTES, expected: "image/webp" },
+    { label: "HEIC", bytes: isobmffBytes("heic"), expected: "image/heic" },
+    { label: "HEIF", bytes: isobmffBytes("mif1"), expected: "image/heif" },
+  ])(
+    "合法的 $label 照片照常通过，contentType 是魔数识别出的类型（不听客户端报的）",
+    async ({ bytes, expected }) => {
+      const fd = evidenceForm();
+      fd.set(
+        "photos",
+        new File([bytes], "x.bin", { type: "application/octet-stream" }),
+      );
+
+      const result = await parseEvidenceForm(fd, "en", NOW);
+
+      expect(result).toEqual({
+        ok: true,
+        input: {
+          photos: [{ data: bytes, contentType: expected }],
+          note: { text: "Cleaned up, photos attached.", lang: "en" },
+        },
+      });
+    },
+  );
+
+  it("两张里只有一张认不出 → 整单 400 photo invalid", async () => {
+    const fd = evidenceForm();
+    fd.set("photos", new File([JPEG_BYTES], "ok.jpg", { type: "image/jpeg" }));
+    fd.append(
+      "photos",
+      new File([utf8("not an image")], "bad.png", { type: "image/png" }),
+    );
+
+    const result = await parseEvidenceForm(fd, "en", NOW);
+
+    expect(result).toEqual({ ok: false, fieldErrors: { photo: "invalid" } });
+  });
+});
+
 describe("parseCheckInForm × 恶意输入用例集：location.* 一律字段错误", () => {
   // 每条用例分别放进四个 location 字段之一（其余三个保持合法值），
   // 期望都是同一个固定错误码，返回体里没有任何原始值。
@@ -383,7 +500,7 @@ describe("parseCheckInForm × 恶意输入用例集：location.* 一律字段错
 });
 
 describe("parseEvidenceForm：合法输入与边界", () => {
-  it("ok：照片字节直通，说明 trim 后按内容识别语言包成 LocalizedText（验收标准 2）", async () => {
+  it("ok：照片字节带魔数识别出的 contentType，说明 trim 后按内容识别语言包成 LocalizedText（验收标准 2）", async () => {
     const result = await parseEvidenceForm(
       evidenceForm("  All done, see photos.  "),
       "zh-CN",
@@ -519,8 +636,9 @@ describe("parseEvidenceForm：合法输入与边界", () => {
     const atLimit = new FormData();
     atLimit.append(
       "photos",
-      new File([new Uint8Array(MAX_PHOTO_BYTES)], "at-limit.jpg", {
-        type: "image/jpeg",
+      // 上限那一档也要过魔数校验：PNG 头 + 0 填充到恰好 MAX_PHOTO_BYTES。
+      new File([concat(PNG_BYTES, new Uint8Array(MAX_PHOTO_BYTES - PNG_BYTES.length))], "at-limit.png", {
+        type: "image/png",
       }),
     );
     atLimit.append("note", "All done.");

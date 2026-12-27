@@ -40,6 +40,7 @@ import {
   publishE2eJob,
   PLACEHOLDER_JPEG_PHOTO,
 } from "./support/flow";
+import { gotoOpenJobCard } from "./support/job-toolbar";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
 import { clickNav, forbidDirectNavigation } from "./support/navigation";
@@ -262,7 +263,10 @@ test("Worker：种子 worker-1 从抢单列表点进详情页看到同一张已�
   await expect(workerPage).toHaveURL(/\/worker\/jobs$/);
   forbidDirectNavigation(workerPage);
   await clickNav(workerPage, /Worker main navigation/, /^Jobs$/);
-  const card = workerPage.locator(`a[href="/worker/jobs/${job!.id}"]`);
+  // 抢单页分页后（#3089）共用库里的单可能超过一页：逐页点下一页找到卡片。
+  const card = await gotoOpenJobCard(workerPage, job!.id, {
+    navigate: false,
+  });
   await expect(card).toHaveCount(1);
   await card.click();
   await expect(workerPage).toHaveURL(new RegExp(`/worker/jobs/${job!.id}$`));

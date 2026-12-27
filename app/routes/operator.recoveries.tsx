@@ -147,8 +147,8 @@ export async function action({ request }: Route.ActionArgs) {
       status: 400,
     });
   }
-  // 原因先在路由层清洗（parseStrictText 挡零宽字符与一切控制字符，比
-  // core 的 parseRecoveryReason 更严），失败直接 400 加字段错误，不进
+  // 原因先在路由层清洗（parseStrictText，与 core 的 parseRecoveryReason
+  // 同一判定，#3125 起两层规则一致），失败直接 400 加字段错误，不进
   // core、不进锁。表单里的非字符串值（File、重复键）按空串处理。
   const reason = parseStrictText(
     singleString(form, "reason") ?? "",

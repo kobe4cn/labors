@@ -162,6 +162,14 @@ export default {
   // Grab 被平台限制拦下的原因（#483）：不带具体上限数值（t 不支持插值）。
   "worker.jobDetail.grabRejected.timeWindowOverlap":
     "You already have a job that overlaps this time window.",
+  // 与本单时间重叠的提前说明（#3118）：在 Grab 按钮上方写明是哪一单。
+  // {title} 是重叠单的标题（显示原文），{time} 是 loader 格式化好的
+  // 时间窗口；多张时 {others} 是总数减一（避免 "1 other jobs"），zh 用
+  // 总张数（overlapWarning.total），两个占位都由 fillTemplate 传入。
+  "worker.jobDetail.overlapWarning.one":
+    "Overlaps with a job you've grabbed: {title} ({time})",
+  "worker.jobDetail.overlapWarning.many":
+    "Overlaps with {title} and {others} other job(s) you've grabbed",
   "worker.jobDetail.grabRejected.concurrencyLimit":
     "You've reached your current tier's limit for jobs in progress.",
   // 缺少 Job 要求的 Credential（#624 / #501）：引导语，冒号后逐项列出
@@ -211,6 +219,11 @@ export default {
   // 插值，写法同 checkIn.opensAt 的 {time}），金额是账本实付、与收入页
   // 同源，只 Grab 未签到被取消时不显示这一行。
   "worker.assignment.status.cancelledByRequester": "Cancelled by requester",
+  // 免责退出（#3130）：徽章文案（withdrawn 且 Job 已 cancelled、
+  // variations[].withdrawnAt 有值）；徽章下的 Call-out 行与被发单方取消
+  // 共用下一行的 worker.assignment.cancelled.callOut。
+  "worker.assignment.status.withdrewPenaltyFree":
+    "Withdrawn without penalty · Job cancelled",
   "worker.assignment.cancelled.callOut":
     "Call-out Fee {amount} credited to your earnings",
   // 到场签到 / 完工凭证（#320）

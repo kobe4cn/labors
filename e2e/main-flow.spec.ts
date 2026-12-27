@@ -25,6 +25,7 @@ import { createCookie } from "react-router";
 
 import { PRESET_CATEGORIES, snapshotOf } from "../app/core/category";
 import { t, type Lang } from "../app/i18n";
+import { fillTemplate } from "../app/i18n/template";
 import { CATEGORY_GROUPS } from "../app/worker/category-group";
 import { assertCents } from "../app/core/money";
 import { preconditionOf } from "../app/core/marketplace/shared";
@@ -104,7 +105,11 @@ import { submitNativeForm } from "./support/native-form";
 import { clickNav } from "./support/navigation";
 import { fullPageScreenshot } from "./support/screenshot";
 import { postStripeWebhookEvent } from "./support/stripe-webhook";
-import { chooseJobSort, jobSortSelect } from "./support/job-toolbar";
+import {
+  chooseJobSort,
+  gotoOpenJobCard,
+  jobSortSelect,
+} from "./support/job-toolbar";
 import {
   abandon,
   approveVariationE2e,
@@ -120,6 +125,7 @@ import {
   PLACEHOLDER_PHOTO,
   publishE2eJob,
   publishE2eJobInWindow,
+  publishE2eJobStartingSoon,
   publishE2eJobWithOpenWindow,
   publishE2eOverlappingJob,
   raiseE2eDisputeWithPhoto,
@@ -1084,7 +1090,7 @@ test.describe.serial("主链路", () => {
     // #1163：zh-CN 的副标题同样涵盖组织单；看完切回 en，不影响后续测试。
     await switchLang(page, "zh-CN", "/requester/jobs");
     await expect(
-      page.getByText("你和所在 Organization 发布的工单，最新的在最前面。"),
+      page.getByText("你和所在企业发布的工单，最新的在最前面。"),
     ).toBeVisible();
     await switchLang(page, "en", "/requester/jobs");
   });
@@ -2896,7 +2902,7 @@ test.describe.serial("主链路", () => {
 
       const unavailableAlert = page
         .getByRole("alert")
-        .filter({ hasText: "你已不能以这个 Organization 的名义发布" });
+        .filter({ hasText: "你已不能以这个企业的名义发布" });
       await expect(unavailableAlert).toHaveCount(1);
       await expect(unavailableAlert).toContainText(
         "你的权限可能已变更，请重新选择发布名义。",
@@ -2905,7 +2911,7 @@ test.describe.serial("主链路", () => {
       await expect(publishAs).toHaveValue(org.id);
       const staleOption = publishAs.locator(`option[value="${org.id}"]`);
       await expect(staleOption).toHaveCount(1);
-      await expect(staleOption).toHaveText("已不可用的 Organization");
+      await expect(staleOption).toHaveText("已不可用的企业");
       await expect(staleOption).not.toContainText(org.id);
     } finally {
       await pool.query(
@@ -3117,13 +3123,13 @@ test.describe.serial("主链路", () => {
       await switchLang(page, "zh-CN", "/requester/organizations");
       await expect(page.locator("[data-organization-row]")).toHaveCount(0);
 
-      await page.getByRole("link", { name: "注册 Organization" }).click();
+      await page.getByRole("link", { name: "注册企业" }).click();
       await expect(page).toHaveURL(/\/requester\/organizations\/new$/);
       await expect(
-        page.getByRole("heading", { name: "注册 Organization", level: 1 }),
+        page.getByRole("heading", { name: "注册企业", level: 1 }),
       ).toBeVisible();
 
-      await page.getByLabel("Organization 名称").fill("Test Org Ltd");
+      await page.getByLabel("企业名称").fill("Test Org Ltd");
       await page.getByLabel("NZBN").fill("9429041234567");
       await page.getByRole("button", { name: "注册", exact: true }).click();
       await expect(page).toHaveURL(/\/requester\/organizations$/);
@@ -3138,13 +3144,13 @@ test.describe.serial("主链路", () => {
       expect(organizations.map((org) => org.name)).toEqual(["Test Org Ltd"]);
 
       await page.goto("/requester/organizations/new");
-      await page.getByLabel("Organization 名称").fill("Bad Nzbn Ltd");
+      await page.getByLabel("企业名称").fill("Bad Nzbn Ltd");
       await page.getByLabel("NZBN").fill("abc");
       await page.getByRole("button", { name: "注册", exact: true }).click();
       const nzbn = page.getByLabel("NZBN");
       await expect(nzbn).toHaveAttribute("aria-invalid", "true");
       await expect(nzbn).toHaveAccessibleDescription(/NZBN 必须是 13 位数字/);
-      await expect(page.getByLabel("Organization 名称")).not.toHaveAttribute(
+      await expect(page.getByLabel("企业名称")).not.toHaveAttribute(
         "aria-invalid",
         "true",
       );
@@ -5927,8 +5933,8 @@ test.describe.serial("主链路", () => {
       }
 
       // 5. 另一个 Worker 在可抢列表里看到这张单，点进去 Grab 成功。
-      await workerPage.goto("/worker/jobs");
-      const listLink = workerPage.locator(`a[href="/worker/jobs/${job.id}"]`);
+      // 抢单页分页后（#3089）：逐页找这张单的卡片，不假设它在第 1 页。
+      const listLink = await gotoOpenJobCard(workerPage, job.id);
       await expect(listLink.first()).toBeVisible();
       await listLink.first().click();
       await expect(workerPage).toHaveURL(new RegExp(`/worker/jobs/${job.id}$`));
@@ -6062,9 +6068,10 @@ test.describe.serial("主链路", () => {
       //     三处都显示同一份新窗口文案。
       const workerPage = await workerContext.newPage();
       await login(workerPage, "+642100027072", "/worker/jobs");
-      const card = workerPage
-        .locator(`a[href="/worker/jobs/${job.id}"]`)
-        .first();
+      // 抢单页分页后（#3089）：逐页找这张单的卡片，不假设它在第 1 页。
+      const card = (
+        await gotoOpenJobCard(workerPage, job.id, { navigate: false })
+      ).first();
       await expect(card).toBeVisible();
       await expect(
         card.getByText(newWindowText, { exact: true }),
@@ -6894,8 +6901,9 @@ test.describe.serial("主链路", () => {
     try {
       await login(page, "+64210002267", "/worker/jobs");
       // 抢单列表能看到这张单——照片与列表同一套口径。
+      // 分页后（#3089）逐页找这张单的卡片。
       await expect(
-        page.locator(`a[href="/worker/jobs/${job.id}"]`),
+        await gotoOpenJobCard(page, job.id, { navigate: false }),
       ).not.toHaveCount(0);
       await expectPhoto(page, 200);
       // 浏览器直接打开原图地址：200，渲染出图片。
@@ -7329,9 +7337,8 @@ test.describe.serial("主链路", () => {
   // E2E main flow job），列表断言用卡片链接的 href 区分。
   test("worker-1 可抢列表：有夹具发布的 Job，卡片上没有抢单按钮", async () => {
     const page = workerPage!;
-    await page.goto("/worker/jobs");
-
-    const card = page.locator(`a[href="/worker/jobs/${jobId}"]`);
+    // 抢单页分页后（#3089）：逐页找这张单的卡片，不假设它在第 1 页。
+    const card = await gotoOpenJobCard(page, jobId);
     await expect(card).toBeVisible();
     await expect(card).toContainText("E2E main flow job");
     await expect(card).toContainText("NZ$120.00");
@@ -7390,12 +7397,18 @@ test.describe.serial("主链路", () => {
           .poll(() => dataRequests.filter((entry) => entry.at >= since).length)
           .toBeGreaterThanOrEqual(1);
 
+      // 抢单页分页后（#3089）：先逐页找到夹具单所在的页，再整页打开那一页
+      // 等 SSE 连上（整页加载会重置 __jobListOpens）；找页时点「下一页」
+      // 发的 .data 不算进下面的计数，清掉。
+      await gotoOpenJobCard(page, jobId);
+      const jobPageUrl = page.url();
+      dataRequests.length = 0;
       const [events] = await Promise.all([
         page.waitForResponse(
           (response) =>
             new URL(response.url()).pathname === "/worker/job-list-events",
         ),
-        page.goto("/worker/jobs"),
+        page.goto(jobPageUrl),
       ]);
       expect(events.status()).toBe(200);
       expect(events.headers()["content-type"]).toContain("text/event-stream");
@@ -7485,11 +7498,13 @@ test.describe.serial("主链路", () => {
     // 两张单都在本用例里发（写法同下面的排序用例）：普通单默认取货
     // Mount Wellington（离常驻 Ōtāhuhu 约 3.5 km）。不借用前面的夹具
     // jobId——单跑（--grep）时那个用例没跑，jobId 是空串。
-    const normalJob = await publishE2eJob(
+    // 抢单页分页后（#3089）：本用例停在列表第 1 页断言（切语言后整页重载回第 1 页），发开始
+    // 时间约 1 小时后的单排到第 1 页。
+    const normalJob = await publishE2eJobStartingSoon(
       "requester-1",
       "E2E distance normal job",
     );
-    const deliveryJob = await publishE2eJob(
+    const deliveryJob = await publishE2eJobStartingSoon(
       "requester-1",
       "E2E distance delivery job",
       "delivery",
@@ -7651,7 +7666,9 @@ test.describe.serial("主链路", () => {
         await login(page, WORKER_PHONE, "/worker/jobs");
       }
       await expect(page).toHaveURL(/\/worker\/jobs$/);
-      const card = page.locator(`a[href="/worker/jobs/${job.id}"]`);
+      // 抢单页分页后（#3089）：翻到这张单所在的页，下面读的是那一页的
+      // loaderData。
+      const card = await gotoOpenJobCard(page, job.id, { navigate: false });
       await expect(card).toHaveCount(1);
       await expect(card).toContainText("~3 km to pickup");
 
@@ -7697,16 +7714,16 @@ test.describe.serial("主链路", () => {
   // 还有别的用例留下的单，只比较这两张卡（按 href 定位）的相对顺序。
   // 用完取消，不影响后面按列表断言的用例。
   test("worker-1 可抢列表：按开始时间 / 按距离切换，URL 记住选择（#1829）", async () => {
-    const farJob = await publishE2eJob(
+    // 抢单页分页后（#3089）：本用例停在列表第 1 页断言（本页两张卡的先后顺序），发开始
+    // 时间约 1 小时后的单排到第 1 页。
+    const farJob = await publishE2eJobStartingSoon(
       "requester-1",
       "E2E sort by distance far job",
     );
-    const nearJob = await publishE2eJob(
+    const nearJob = await publishE2eJobStartingSoon(
       "requester-1",
       "E2E sort by distance near job",
       "general-repair",
-      undefined,
-      undefined,
       { suburb: "Ōtāhuhu", city: "Auckland" },
     );
     const page = workerPage!;
@@ -7778,7 +7795,12 @@ test.describe.serial("主链路", () => {
   // 不再走到，降级提示由 app/routes/worker.jobs.render.test.tsx 覆盖。本用
   // 例用一张单（空列表也显示切换条，#2575 起）。
   test("worker-1 可抢列表：列表 / 地图切换，URL 记住视图并与排序互相保留（#2574）", async () => {
-    const job = await publishE2eJob("requester-1", "E2E map view toggle job");
+    // 抢单页分页后（#3089）：本用例停在列表第 1 页断言（列表 / 地图 / 排序来回切），发开始
+    // 时间约 1 小时后的单排到第 1 页。
+    const job = await publishE2eJobStartingSoon(
+      "requester-1",
+      "E2E map view toggle job",
+    );
     const page = workerPage!;
     // run.ts 固定配了假底图 key，点「Map」会请求 LINZ 瓦片：一律挡掉，
     // 不连外网（#2614 代理验收）。
@@ -7881,17 +7903,23 @@ test.describe.serial("主链路", () => {
   // suburb（Remuera）、别的大类（house-cleaning）的单，断言两个标注的
   // 类型标识不同、aria-label 各自以大类名结尾（#2726）。
   test("worker-1 可抢列表：地图按需加载 Leaflet、suburb 聚合点与弹出卡片（#2575）", async () => {
-    const jobA = await publishE2eJob("requester-1", "E2E map cluster job A");
-    const jobB = await publishE2eJob("requester-1", "E2E map cluster job B");
+    // 抢单页分页后（#3089）：本用例停在列表第 1 页断言（地图只画当前页），发开始
+    // 时间约 1 小时后的单排到第 1 页。
+    const jobA = await publishE2eJobStartingSoon(
+      "requester-1",
+      "E2E map cluster job A",
+    );
+    const jobB = await publishE2eJobStartingSoon(
+      "requester-1",
+      "E2E map cluster job B",
+    );
     // #2726：Remuera 在 e2e 里没人用过；house-cleaning 不在
     // licensedTrades 里，发布不会强制带证件要求（worker 没有有效证件也
     // 看得到这张单）。
-    const jobR = await publishE2eJob(
+    const jobR = await publishE2eJobStartingSoon(
       "requester-1",
       "E2E map cluster job R",
       "house-cleaning",
-      undefined,
-      undefined,
       { suburb: "Remuera", city: "Auckland" },
     );
     let jobC: { id: string } | null = null;
@@ -8196,7 +8224,10 @@ test.describe.serial("主链路", () => {
       // 「−」退回原级别：+ / − 两个按钮都驱动 data-zoom（#2637）。
       await frame.locator(".leaflet-control-zoom-out").click();
       await expect.poll(tileZoom).toBe(zoomBefore);
-      jobC = await publishE2eJob("requester-1", "E2E map cluster job C");
+      jobC = await publishE2eJobStartingSoon(
+        "requester-1",
+        "E2E map cluster job C",
+      );
       const clusterAfter = frame.getByRole("img", {
         name: new RegExp(`^${mwCount + 1} jobs in Mount Wellington, Auckland:`),
       });
@@ -8254,8 +8285,10 @@ test.describe.serial("主链路", () => {
   // 单类点），聚合点不被主链路其他 general-repair 单混成 mixed。
   test("worker-1 可抢列表：地图大类图例与弹出卡片大类图标（#2725）", async () => {
     const area = { suburb: "Grey Lynn", city: "Auckland" };
-    const jobA = await publishE2eJob("requester-1", "E2E map legend job A", "rubbish-removal", undefined, undefined, area);
-    const jobB = await publishE2eJob("requester-1", "E2E map legend job B", "rubbish-removal", undefined, undefined, area);
+    // 抢单页分页后（#3089）：本用例停在列表第 1 页断言（地图只画当前页），发开始
+    // 时间约 1 小时后的单排到第 1 页。
+    const jobA = await publishE2eJobStartingSoon("requester-1", "E2E map legend job A", "rubbish-removal", area);
+    const jobB = await publishE2eJobStartingSoon("requester-1", "E2E map legend job B", "rubbish-removal", area);
     const page = workerPage!;
     const originalViewport = page.viewportSize();
     const blockTiles = (route: { abort(): Promise<void> }) => route.abort();
@@ -8384,8 +8417,10 @@ test.describe.serial("主链路", () => {
   // 总数不写死：总数按列表里各成员区域的单数加起来对。
   test("worker-1 可抢列表：地图聚合点按屏幕距离合并、点开放大分开、中文文案（#2737）", async () => {
     const ellerslie = { suburb: "Ellerslie", city: "Auckland" };
-    const jobE = await publishE2eJob("requester-1", "E2E map merge job Ellerslie", "general-repair", undefined, undefined, ellerslie);
-    const jobM = await publishE2eJob("requester-1", "E2E map merge job Mount Wellington");
+    // 抢单页分页后（#3089）：本用例停在列表第 1 页断言（地图只画当前页），发开始
+    // 时间约 1 小时后的单排到第 1 页。
+    const jobE = await publishE2eJobStartingSoon("requester-1", "E2E map merge job Ellerslie", "general-repair", ellerslie);
+    const jobM = await publishE2eJobStartingSoon("requester-1", "E2E map merge job Mount Wellington");
     const page = workerPage!;
     const originalViewport = page.viewportSize();
     const blockTiles = (route: { abort(): Promise<void> }) => route.abort();
@@ -8494,7 +8529,12 @@ test.describe.serial("主链路", () => {
   //    返回 null——出现 .leaflet-tile-container img 栅格瓦片、不请求矢量
   //    样式、聚合点照常显示，全程没有未捕获错误。
   test("worker-1 可抢列表：地图底图有 WebGL 走 MapLibre 矢量、无 WebGL 退回栅格（#2635）", async () => {
-    const job = await publishE2eJob("requester-1", "E2E map vector basemap job");
+    // 抢单页分页后（#3089）：本用例停在列表第 1 页断言（地图只画当前页），发开始
+    // 时间约 1 小时后的单排到第 1 页。
+    const job = await publishE2eJobStartingSoon(
+      "requester-1",
+      "E2E map vector basemap job",
+    );
     const page = workerPage!;
     const pageErrors: string[] = [];
     const onPageError = (error: Error) => {
@@ -8645,7 +8685,8 @@ test.describe.serial("主链路", () => {
       await clickNav(page, /^Worker main navigation$/, /^Jobs$/);
       await expect(page).toHaveURL(/\/worker\/jobs$/);
 
-      const card = page.locator(`a[href="/worker/jobs/${job.id}"]`);
+      // 抢单页分页后（#3089）：逐页找这张单的卡片，不假设它在第 1 页。
+      const card = await gotoOpenJobCard(page, job.id, { navigate: false });
       await expect(card).toHaveCount(1);
       const distance = card.getByTestId("job-distance");
       await expect(distance).toBeVisible();
@@ -8717,16 +8758,16 @@ test.describe.serial("主链路", () => {
   // 限只给 workerPage 的 context，finally 里收回（后面的签到用例不受影
   // 响）。zh-CN 下按钮与标注是中文。
   test("worker-1 可抢列表：点「使用当前位置」后距离与按距离排序改按当前位置，en / zh-CN（#2497）", async () => {
-    const mountWellingtonJob = await publishE2eJob(
+    // 抢单页分页后（#3089）：本用例停在列表第 1 页断言（本页按当前位置重排），发开始
+    // 时间约 1 小时后的单排到第 1 页。
+    const mountWellingtonJob = await publishE2eJobStartingSoon(
       "requester-1",
       "E2E current location Mount Wellington job",
     );
-    const otahuhuJob = await publishE2eJob(
+    const otahuhuJob = await publishE2eJobStartingSoon(
       "requester-1",
       "E2E current location Ōtāhuhu job",
       "general-repair",
-      undefined,
-      undefined,
       { suburb: "Ōtāhuhu", city: "Auckland" },
     );
     const device = lookupSuburb("Mount Wellington", "Auckland");
@@ -8933,16 +8974,16 @@ test.describe.serial("主链路", () => {
     );
 
     const page = workerPage!;
-    await page.goto("/worker/jobs");
 
     // Organization 单的卡片：名称行 + 评分行（夹具没有评分，「暂无评分」）。
-    const orgCard = page.locator(`a[href="/worker/jobs/${orgJob.id}"]`);
+    // 抢单页分页后（#3089）：两张卡各自逐页找，不假设在第 1 页。
+    const orgCard = await gotoOpenJobCard(page, orgJob.id);
     await expect(orgCard).toBeVisible();
     await expect(orgCard).toContainText("E2E Organization Ltd");
     await expect(orgCard).toContainText("No ratings yet");
     // 个人 Requester（requester-1）的卡片没有名称行：场里唯一的名称就是
     // Organization 名，卡片不含它即没有名称行。
-    const personalCard = page.locator(`a[href="/worker/jobs/${jobId}"]`);
+    const personalCard = await gotoOpenJobCard(page, jobId);
     await expect(personalCard).toContainText("E2E main flow job");
     await expect(personalCard).not.toContainText("E2E Organization Ltd");
 
@@ -9996,11 +10037,13 @@ test.describe.serial("主链路", () => {
 
   test("抢单后：worker-1 的可抢列表里这张单消失，同名的另一张还在", async () => {
     const page = workerPage!;
-    await page.goto("/worker/jobs");
 
-    await expect(page.locator(`a[href="/worker/jobs/${jobId}"]`)).toHaveCount(0);
-    // 「别的 Requester」那张仍是 open，标题相同，还在列表里。
-    await expect(page.getByText("E2E main flow job")).toBeVisible();
+    // 抢单页分页后（#3089）：逐页找到底，所有页都没有这张单。
+    await expect(await gotoOpenJobCard(page, jobId)).toHaveCount(0);
+    // 「别的 Requester」那张仍是 open，标题相同，还在列表里（逐页找它的卡片）。
+    await expect(
+      await gotoOpenJobCard(page, otherRequesterJobId),
+    ).toContainText("E2E main flow job");
   });
 
   // 质保期 N = 0（#329，票面 Browser check）：delivery 类目的 Job 详情
@@ -10057,11 +10100,14 @@ test.describe.serial("主链路", () => {
     // worker-1 的可抢列表（#874）：requester-1 的 no-warranty 单消失，
     // 别的 Requester 的同名单（E2E main flow job）还在。
     const workerList = workerPage!;
-    await workerList.goto("/worker/jobs");
+    // 抢单页分页后（#3089）：逐页找到底，所有页都没有这张单；同名单逐页
+    // 找它的卡片。
     await expect(
-      workerList.locator(`a[href="/worker/jobs/${noWarrantyJobId}"]`),
+      await gotoOpenJobCard(workerList, noWarrantyJobId),
     ).toHaveCount(0);
-    await expect(workerList.getByText("E2E main flow job")).toBeVisible();
+    await expect(
+      await gotoOpenJobCard(workerList, otherRequesterJobId),
+    ).toContainText("E2E main flow job");
 
     // 点 Remove：两个标记按钮回来、Blocked 状态消失，可抢列表恢复。
     await page.getByRole("button", { name: "Remove" }).click();
@@ -10069,9 +10115,8 @@ test.describe.serial("主链路", () => {
     await expect(block).toBeVisible();
     await expect(page.getByText("Blocked", { exact: true })).toHaveCount(0);
 
-    await workerList.goto("/worker/jobs");
     await expect(
-      workerList.locator(`a[href="/worker/jobs/${noWarrantyJobId}"]`),
+      await gotoOpenJobCard(workerList, noWarrantyJobId),
     ).toBeVisible();
   });
 
@@ -10294,8 +10339,11 @@ test.describe.serial("主链路", () => {
   test("worker-1 切中文后：两个列表的标题上游 503 时照常显示英文原文（#808）", async () => {
     const page = workerPage!;
     await switchLang(page, "zh-CN", "/worker/jobs");
-    // 可抢列表：标题照常显示原文（卡片数不变，同名单唯一）。
-    await expect(page.getByText("E2E main flow job")).toBeVisible();
+    // 可抢列表：标题照常显示原文（卡片数不变，同名单唯一）。抢单页分页后
+    // （#3089）逐页找那张同名单（别的 Requester 发的）的卡片。
+    await expect(
+      await gotoOpenJobCard(page, otherRequesterJobId, { navigate: false }),
+    ).toContainText("E2E main flow job");
     // 我的工单：进行中那单的标题照常显示原文（组标题此时是中文文案）。
     await page.goto("/worker/assignments");
     const card = page.locator(`a[href="/worker/assignments/${assignmentId}"]`);
@@ -10307,13 +10355,16 @@ test.describe.serial("主链路", () => {
     // 列表、上游 503；再打开一次，增量里仍有翻译请求打到桩上（缓存若
     // 记下了失败，这次就不会再请求），标题照常显示原文。
     const requestsBefore = await stubRequests();
-    await page.goto("/worker/jobs");
-    await expect(page.getByText("E2E main flow job")).toBeVisible();
+    await expect(
+      await gotoOpenJobCard(page, otherRequesterJobId),
+    ).toContainText("E2E main flow job");
     const requests = (await stubRequests()).slice(requestsBefore.length);
     expect(requests).toContain("/language/translate/v2");
 
     await switchLang(page, "en", "/worker/jobs");
-    await expect(page.getByText("E2E main flow job")).toBeVisible();
+    await expect(
+      await gotoOpenJobCard(page, otherRequesterJobId, { navigate: false }),
+    ).toContainText("E2E main flow job");
   });
 
   // 列表标题译文批量读取（#2476）：一页标题的已有译文一次批量取缓存。
@@ -10335,6 +10386,12 @@ test.describe.serial("主链路", () => {
     );
     try {
       await switchLang(page, "zh-CN", "/worker/jobs");
+      // 抢单页分页后（#3089）：逐页找那张同名单（别的 Requester 发的）的
+      // 卡片，在它所在的页上断言。
+      const otherCard = await gotoOpenJobCard(page, otherRequesterJobId, {
+        navigate: false,
+      });
+      await expect(otherCard).toContainText(translated);
       await expect(page.getByText(translated)).toBeVisible();
       await expect(page.getByText("E2E main flow job")).toHaveCount(0);
 
@@ -10353,7 +10410,9 @@ test.describe.serial("主链路", () => {
       );
       await switchLang(page, "en", "/worker/jobs");
     }
-    await expect(page.getByText("E2E main flow job")).toBeVisible();
+    await expect(
+      await gotoOpenJobCard(page, otherRequesterJobId, { navigate: false }),
+    ).toContainText("E2E main flow job");
   });
 
   // #153（手机布局 2/2，票面 Browser check 的长内容情况）：390×844 下可抢
@@ -10485,8 +10544,14 @@ test.describe.serial("主链路", () => {
     const page = worker2Page!;
     await login(page, WORKER2_PHONE, "/worker/jobs");
 
-    await expect(page.locator(`a[href="/worker/jobs/${jobId}"]`)).toHaveCount(0);
-    await expect(page.getByText("E2E main flow job")).toBeVisible();
+    // 抢单页分页后（#3089）：逐页找到底，所有页都没有这张单；同名单逐页
+    // 找它的卡片。
+    await expect(
+      await gotoOpenJobCard(page, jobId, { navigate: false }),
+    ).toHaveCount(0);
+    await expect(
+      await gotoOpenJobCard(page, otherRequesterJobId),
+    ).toContainText("E2E main flow job");
 
     // 直接打开已被抢走的工单详情：按钮原位变禁用的「已被抢走」。
     await page.goto(`/worker/jobs/${jobId}`);
@@ -10651,12 +10716,13 @@ test.describe.serial("主链路", () => {
     await expect(grabButton).toBeEnabled();
   });
 
-  test("worker-2 抢时间窗重叠的单：打开详情就显示拦截原因，按钮禁用（#483，#746）", async () => {
+  test("worker-2 抢时间窗重叠的单：打开详情就写明与哪一单重叠，按钮禁用（#483，#746，#3118）", async () => {
     // worker-2 已 Grab 的单（夹具代抢）与这张单的 Time Window 完全重叠
-    //（#479）：#746 起 loader 事先评估，打开详情就显示 role=alert 的
-    // 原因提示，按钮禁用（不再渲染可提交的 form）；Job 仍是 open，
-    // 不是 Already grabbed。并发上限的提示走路由测试（e2e 的 newcomer
-    // 上限已放宽）。
+    //（#479）：#746 起 loader 事先评估，按钮禁用（不再渲染可提交的
+    // form）；#3118 起用写明是哪一单（标题 + 时间窗口）的具体说明替换
+    // 通用重叠提示，页面上只有这一条 role=alert。Job 仍是 open，不是
+    // Already grabbed。并发上限的提示走路由测试（e2e 的 newcomer 上限
+    // 已放宽）。
     const page = worker2Page!;
     const held = await publishE2eJob("requester-1", "E2E overlap held job");
     await grab("worker-2", held.id);
@@ -10665,23 +10731,36 @@ test.describe.serial("主链路", () => {
       held,
       "E2E overlap job",
     );
+    const genericOverlap = t("en", "worker.jobDetail.grabRejected.timeWindowOverlap");
+    const expectedWarning = (lang: Lang) =>
+      fillTemplate(t(lang, "worker.jobDetail.overlapWarning.one"), {
+        title: held.title,
+        time: formatTimeWindow(held.timeWindow, lang),
+      });
 
     await page.goto(`/worker/jobs/${overlap.id}`);
     const grabButton = page.getByRole("button", { name: "Grab this job" });
-    const alert = page.getByRole("alert");
-    await expect(alert).toContainText(
-      "You already have a job that overlaps this time window.",
-    );
+    const warning = page.getByTestId("overlap-warning");
+    await expect(warning).toHaveText(expectedWarning("en"));
+    await expect(page.getByRole("alert")).toHaveCount(1);
+    await expect(page.getByText(genericOverlap)).toHaveCount(0);
     await expect(grabButton).toBeDisabled();
     await expect(
       page.getByRole("button", { name: "Already grabbed" }),
     ).toHaveCount(0);
     // 拦下不等于被抢走：刷新后这张单仍 open（提示与禁用态原样）。
     await page.reload();
-    await expect(alert).toContainText(
-      "You already have a job that overlaps this time window.",
-    );
+    await expect(warning).toHaveText(expectedWarning("en"));
     await expect(grabButton).toBeDisabled();
+
+    // 中文界面同一张单：「与你已接的「…」时间重叠（…）」，抢单按钮禁用。
+    await switchLang(page, "zh-CN", `/worker/jobs/${overlap.id}`);
+    await expect(warning).toHaveText(expectedWarning("zh-CN"));
+    await expect(page.getByRole("button", { name: "抢单" })).toBeDisabled();
+    await switchLang(page, "en", `/worker/jobs/${overlap.id}`);
+    await expect(warning).toHaveText(expectedWarning("en"));
+    // 不重叠时不出现说明、按钮可点由渲染测试覆盖（这里不另发单：后面
+    // 的用例按 requester-1 名下的单数与金额合计断言）。
   });
 
   // #501：Job 要求 Credential 而 Worker 没有——详情页列出所需项，
@@ -10739,7 +10818,8 @@ test.describe.serial("主链路", () => {
     // 先确认列表页本身渲染成功（loader 正常时才有这个 title），否定断言
     // 才不会在报错页上空过。
     await expect(page).toHaveTitle("Jobs · Worko");
-    const card = page.locator(`a[href="/worker/jobs/${job.id}"]`);
+    // 抢单页分页后（#3089）：逐页找到底，所有页都没有这张单。
+    const card = await gotoOpenJobCard(page, job.id, { navigate: false });
     await expect(card).toHaveCount(0);
   });
 
@@ -10824,7 +10904,10 @@ test.describe.serial("主链路", () => {
       // 1. 抢单列表没有这张单（先确认列表页本身渲染成功）。
       await login(page, "+642100028081", "/worker/jobs");
       await expect(page).toHaveTitle("Jobs · Worko");
-      await expect(page.locator(`a[href="${detailPath}"]`)).toHaveCount(0);
+      // 抢单页分页后（#3089）：逐页找到底，所有页都没有这张单。
+      await expect(
+        await gotoOpenJobCard(page, job.id, { navigate: false }),
+      ).toHaveCount(0);
 
       // 2. 直链打开：200，说明卡唯一，列出 Van，按钮链到 /worker/me；
       //    没有 Job 标题、价格，没有 Grab 按钮。
@@ -13726,11 +13809,13 @@ test.describe.serial("主链路", () => {
       page.getByRole("heading", { name: "Variation awaiting approval" }),
     ).toHaveCount(0);
 
-    // 2. 点「免责退出」：状态徽标变灰色的 Withdrawn（x-circle），退出
-    //    按钮与两张表单都消失；时间线前两步 done、其余 upcoming
+    // 2. 点「免责退出」：状态徽标变灰色 x-circle，文案是「Withdrawn without
+    //    penalty · Job cancelled」（#3130），退出按钮与两张表单都消失；时间线前两步 done、其余 upcoming
     //    （withdrawn 没有 current 步）。
     await page.getByRole("button", { name: "Withdraw without penalty" }).click();
-    await expect(page.getByText("Withdrawn", { exact: true })).toBeVisible();
+    await expect(
+      page.getByText("Withdrawn without penalty · Job cancelled", { exact: true }),
+    ).toBeVisible();
     await expect(
       page.getByRole("button", { name: "Withdraw without penalty" }),
     ).toHaveCount(0);
@@ -17290,13 +17375,48 @@ test.describe.serial("主链路", () => {
     await page
       .getByLabel("Reason for the rejection")
       .fill("The tap still leaks.");
-    await page
-      .locator('input[name="photos"]')
-      .setInputFiles([PLACEHOLDER_JPEG_PHOTO]);
     const rejectButton = page.getByRole("button", {
       name: "Reject and request rework",
     });
     await expect(rejectButton).toBeVisible();
+
+    // #3136（ACC-015，票面 Browser check 1）：内容是纯文本、文件名 x.png、
+    // Content-Type 伪装成 image/png 的照片，服务端按魔数认不出 → 400，
+    // 页面停在打回表单、照片字段显示 invalid 提示，Assignment 仍是
+    // evidenceSubmitted、没有打回记录。
+    await page.locator('input[name="photos"]').setInputFiles([
+      {
+        name: "x.png",
+        mimeType: "image/png",
+        buffer: Buffer.from("this is plain text, not an image\n"),
+      },
+    ]);
+    const fakeRejected = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname === `/requester/jobs/${job.id}.data`,
+    );
+    await rejectButton.click();
+    expect((await fakeRejected).status()).toBe(400);
+    await expect(
+      page.getByText("The photo field is invalid.", { exact: true }),
+    ).toBeVisible();
+    await expect(rejectButton).toBeVisible();
+    const afterFake = await pool.query<{
+      status: string;
+      rejections: unknown[];
+    }>(`select status, rejections from assignments where id = $1`, [
+      assignment.id,
+    ]);
+    expect(afterFake.rows[0]).toMatchObject({
+      status: "evidenceSubmitted",
+      rejections: [],
+    });
+
+    // 换成真实图片字节（票面 Browser check 2）：照常打回。
+    await page
+      .locator('input[name="photos"]')
+      .setInputFiles([PLACEHOLDER_JPEG_PHOTO]);
     await rejectButton.click();
 
     // 提交后 302 回本页重读 loader：先等表单消失（避免抢在跳转前断言
@@ -17985,6 +18105,56 @@ test.describe.serial("主链路", () => {
       "5% + NZ$0.00",
       "2.7% + NZ$0.30",
     ]);
+
+    // #3124（票面 Browser check，G4 FEE-012）：两名财务并发追加同一生效
+    // 时刻的排期，createdAt 落在同一毫秒。夹具直接写库连追加两条（同一
+    // effectiveFrom、同一 createdAt，后一条 seq 更大），整页重新进入：
+    // 待生效区后插入的一条生效（不标「Superseded」、有 Revoke），先插入
+    // 的一条标「Superseded」、没有 Revoke。生效时刻放在远期（2099），
+    // 不影响后面用例的费用计算；断言完按 id 删掉这两行，保持后续 spec
+    // 看到的排期不变（fee_rate_schedules 不在 truncateAll 里）。
+    const tieEffectiveFrom = new Date("2099-03-01T00:00:00.000Z");
+    const tieCreatedAt = new Date();
+    const tieFirst = await repo.appendFeeRateSchedule({
+      effectiveFrom: tieEffectiveFrom,
+      rates: {
+        serviceFee: { bps: 610, fixed: 0 },
+        paymentFee: { bps: 270, fixed: 30 },
+      },
+      createdBy: "operator-1",
+      createdAt: tieCreatedAt,
+    });
+    const tieSecond = await repo.appendFeeRateSchedule({
+      effectiveFrom: tieEffectiveFrom,
+      rates: {
+        serviceFee: { bps: 620, fixed: 0 },
+        paymentFee: { bps: 270, fixed: 30 },
+      },
+      createdBy: "operator-1",
+      createdAt: tieCreatedAt,
+    });
+    try {
+      await Promise.all([page.waitForEvent("load"), feeRatesLink.click()]);
+      await expect(page).toHaveURL(/\/operator\/fee-rates$/);
+      const tieRows = pendingRows.filter({
+        hasText: formatDateTime(tieEffectiveFrom, "en"),
+      });
+      await expect(tieRows).toHaveCount(2);
+      const tieFirstRow = tieRows.filter({ hasText: "6.1% + NZ$0.00" });
+      const tieSecondRow = tieRows.filter({ hasText: "6.2% + NZ$0.00" });
+      await expect(tieFirstRow.getByText("Superseded")).toBeVisible();
+      await expect(
+        tieFirstRow.getByRole("button", { name: "Revoke" }),
+      ).toHaveCount(0);
+      await expect(tieSecondRow.getByText("Superseded")).toHaveCount(0);
+      await expect(
+        tieSecondRow.getByRole("button", { name: "Revoke" }),
+      ).toHaveCount(1);
+    } finally {
+      await pool.query("DELETE FROM fee_rate_schedules WHERE id = ANY($1)", [
+        [tieFirst.id, tieSecond.id],
+      ]);
+    }
 
     // 回 Payout 页继续（下面的统计卡断言与 #1026 用例都从这页接着走）。
     await financeNav
@@ -21453,6 +21623,108 @@ test.describe.serial("主链路", () => {
     await expect(pager.getByText(`Page 1 of ${pages} · ${total} total`)).toBeVisible();
   });
 
+  // #3089（票面 Browser check 的沉淀）：Worker 抢单页服务端分页，每页 30。
+  // 专用 Worker 常驻 Mornington / Dunedin（别的用例不在 Dunedin 发单），
+  // 同 suburb 发 35 张单：第 1 页 30 张、第 2 页 5 张，数量与顺序都确定；
+  // 离 Auckland 远超 50km，主链路其他 Worker 看不到，不会把它们的单挤出
+  // 第 1 页。用例结束取消这 35 张单。地图瓦片一律 abort（不访问外网）。
+  test("Worker 抢单页：?page= 分页，地图与列表同一页，切换视图或排序回第 1 页（#3089）", async ({
+    browser,
+  }) => {
+    const pagerWorker = { id: "worker-3089", phone: "+642100030891", role: "worker" } as const;
+    if ((await repo.getUser(pagerWorker.id)) === undefined) {
+      await repo.createUser(pagerWorker);
+    }
+    await repo.saveWorkerProfile({
+      userId: pagerWorker.id,
+      homeSuburb: "Mornington",
+      homeCity: "Dunedin",
+      radiusKm: 50,
+      categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+      equipment: [...EQUIPMENT_IDS],
+    });
+    // publishE2eJob 按发布序号错开开始时间：发布顺序就是「开始时间」排序。
+    const titles = Array.from(
+      { length: 35 },
+      (_, i) => `E2E worker pager job ${String(i + 1).padStart(2, "0")}`,
+    );
+    const jobs: { id: string }[] = [];
+    for (const title of titles) {
+      jobs.push(
+        await publishE2eJob("requester-1", title, "general-repair", undefined, undefined, {
+          suburb: "Mornington",
+          city: "Dunedin",
+        }),
+      );
+    }
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    await page.route("https://basemaps.linz.govt.nz/**", (route) => route.abort());
+    const pager = page.getByRole("navigation", { name: "Pagination" });
+    // 列表卡片标题（CardTitle 是 h2）：只认本用例的单。
+    const cardTitles = page.getByRole("heading", {
+      level: 2,
+      name: /^E2E worker pager job \d+$/,
+    });
+    const frame = page.getByTestId("job-map");
+    const cluster = (count: number) =>
+      frame.getByRole("img", {
+        name: `${count} jobs in Mornington, Dunedin: Repair & install`,
+        exact: true,
+      });
+    try {
+      await login(page, pagerWorker.phone, "/worker/jobs");
+
+      // 第 1 页：30 张卡片，分页条「Page 1 of 2 · 35 total」。
+      await expect(pager.getByText("Page 1 of 2 · 35 total")).toBeVisible();
+      await expect(cardTitles).toHaveCount(30);
+      await expect(cardTitles).toHaveText(titles.slice(0, 30));
+
+      // 点「Next」：URL 变为 ?page=2，列表是第 31 张起的 5 张。
+      await pager.getByRole("link", { name: "Next" }).click();
+      await expect(page).toHaveURL(/\/worker\/jobs\?page=2$/);
+      await expect(pager.getByText("Page 2 of 2 · 35 total")).toBeVisible();
+      await expect(cardTitles).toHaveText(titles.slice(30));
+
+      // 第 2 页切到地图：URL 是 ?view=map（不带 page），回到第 1 页，聚合点 30。
+      await page
+        .getByRole("navigation", { name: "View" })
+        .getByRole("link", { name: "Map" })
+        .click();
+      await expect(page).toHaveURL(/\/worker\/jobs\?view=map$/);
+      await expect(pager.getByText("Page 1 of 2 · 35 total")).toBeVisible();
+      await expect(frame.locator(".leaflet-container")).toBeVisible();
+      await expect(cluster(30)).toBeVisible();
+
+      // 地图翻到第 2 页：?view=map&page=2，聚合点 5 = 列表第 2 页的行数。
+      await pager.getByRole("link", { name: "Next" }).click();
+      await expect(page).toHaveURL(/\/worker\/jobs\?view=map&page=2$/);
+      await expect(pager.getByText("Page 2 of 2 · 35 total")).toBeVisible();
+      await expect(cluster(5)).toBeVisible();
+      await expect(cluster(30)).toHaveCount(0);
+
+      // 列表第 2 页切排序：URL 不带 page，显示第 1 页（30 张）。
+      await page.goto("/worker/jobs?page=2");
+      await expect(cardTitles).toHaveCount(5);
+      await chooseJobSort(page, "en", "distance");
+      await expect(page).toHaveURL(/\/worker\/jobs\?sort=distance$/);
+      await expect(pager.getByText("Page 1 of 2 · 35 total")).toBeVisible();
+      await expect(cardTitles).toHaveCount(30);
+
+      // 越界页码压回最后一页。
+      await page.goto("/worker/jobs?page=999");
+      await expect(pager.getByText("Page 2 of 2 · 35 total")).toBeVisible();
+      await expect(cardTitles).toHaveText(titles.slice(30));
+    } finally {
+      await context.close();
+      for (const job of jobs) {
+        await cancelE2eJob("requester-1", job.id);
+      }
+    }
+  });
+
   // #686 拆 1/3（票面 Browser check 的沉淀）：Worker 收入页（#1708 起照
   // #1314 Scenario 从首页经 Worker 导航点「Earnings」进入）。跑到这里主链路
   // 的钱况：worker-1 第一张 Job 已验收
@@ -21656,9 +21928,9 @@ test.describe.serial("主链路", () => {
 
       // #744：列表卡片显示「X 分钟后开放」。卡片按本 Job 的链接定位
       //（复用库时可能留着同名旧单）；剩余分钟向上取整，跨分钟边界时
-      // 可能是 9，正则两种都放行。
-      await page.goto("/worker/jobs");
-      const card = page.locator(`a[href="/worker/jobs/${job.id}"]`);
+      // 可能是 9，正则两种都放行。抢单页分页后（#3089）共用库里的单
+      // 可能超过一页，逐页找到本单所在页再断言。
+      const card = await gotoOpenJobCard(page, job.id);
       await expect(card).toBeVisible();
       await expect(card).toContainText(/Opens in (9|10) min/);
 
@@ -22039,7 +22311,8 @@ test.describe.serial("主链路", () => {
       if (page.url().includes("/login")) {
         await login(page, WORKER2_PHONE, "/worker/jobs");
       }
-      const card = page.locator(`a[href="/worker/jobs/${job.id}"]`);
+      // 抢单页分页后（#3089）共用库里的单可能超过一页：逐页找到本单所在页。
+      const card = await gotoOpenJobCard(page, job.id);
       await expect(card).toHaveCount(1);
       await card.click();
       await expect(page).toHaveURL(new RegExp(`/worker/jobs/${job.id}$`));
@@ -23086,6 +23359,33 @@ test.describe.serial("主链路", () => {
     await zhFailedButton.scrollIntoViewIfNeeded();
     await expect(zhFailedButton).toBeInViewport({ ratio: 1 });
     await switchLang(page, "en", failedBatchPath);
+
+    // #3125（G4 POUT-012）：原因只填两个零宽字符（U+200B×2）被拒——400，
+    // 表格上方是输入无效的固定文案（U+200B 不算 JS 空白，路由映射成
+    // invalidInput）；行仍是待转账，没有登记记录，也没发 payoutFailed 通知。
+    const payoutFailedNotices = async () =>
+      (
+        await pool.query(
+          `select 1 from notifications where user_id = $1 and kind = 'payoutFailed'`,
+          [financeConfirmedWorkerId],
+        )
+      ).rowCount;
+    const noticesBefore = await payoutFailedNotices();
+    await failedRow.getByLabel("Failure reason").fill("​​");
+    const zeroWidthPost = recordPost(failedBatchPath);
+    await failedRow
+      .getByRole("button", { name: "Transfer failed", exact: true })
+      .click();
+    expect((await zeroWidthPost).status()).toBe(400);
+    await expect(page.getByRole("alert")).toHaveText(
+      "Some of the information you entered is not valid. Check the bank reference and failure reason, then try again.",
+    );
+    await expect(failedRow.getByRole("cell").nth(7)).toHaveText(
+      "Pending transfer",
+    );
+    expect(await resultsOn(failedLineId)).toEqual([]);
+    expect(await lineOf(failedLineId)).toMatchObject({ status: "pending" });
+    expect(await payoutFailedNotices()).toBe(noticesBefore);
 
     await failedRow.getByLabel("Failure reason").fill("Account closed");
     const failedPost = recordPost(failedBatchPath);

@@ -19,17 +19,23 @@
 // 换视口用 storageState 新建 context）；两个 Worker 不进 UI——Grab 与
 // 断言都走 repo 层（worker 端的 UI Grab 门禁另由 #2660 / #23926 的 e2e
 // 覆盖）。账号（号段 +6421000287xx）与 Job 都归本文件专用。
+//
+// 重新放出后没人再 Grab、到点过期（#3129，G4 REF-012）：另起一张单
+//（上面那张已被 A2 再次 Grab，到不了过期），判 No-show → 重新放出 → 把
+// 窗口挪到过去 → advanceRefunds()（过期规则 + 退款派发）后，Requester 详情
+// 页状态签是 Expired、没有「这位工人」卡，退款卡 Refunded 三项（120.00 /
+// 6.00 / 3.70）；My jobs 列表与运营 Job 列表这张单都是 Expired。
 import { expect, test, type Browser, type BrowserContext, type Locator, type Page, type TestInfo } from "@playwright/test";
 
 import { FakeNotifier } from "../app/core/fakes";
 import { noShowRule } from "../app/core/no-show-rule";
 import type { Job } from "../app/core/ports";
 
-import { pool, rawRepo, repo } from "./support/db";
+import { advanceRefunds, pool, rawRepo, repo } from "./support/db";
 import { grab, publishE2eJob } from "./support/flow";
 import { pngSize } from "./support/job-map";
 import { switchLang } from "./support/lang";
-import { loginSoon } from "./support/login";
+import { login, loginSoon } from "./support/login";
 
 /** 本文件专用账号（新号段，避开既有场景的号段）。 */
 const REQUESTER_ID = "requester-2687";
@@ -40,6 +46,18 @@ const NEXT_WORKER_ID = "worker-2687b";
 const NEXT_WORKER_PHONE = "+642100028703";
 
 const JOB_TITLE = "E2E no-show reopen detail job";
+
+/** #3129：重新放出后过期那张单的专用账号与标题。 */
+const EXPIRY_WORKER_ID = "worker-3129";
+const EXPIRY_WORKER_PHONE = "+642100028704";
+const EXPIRY_OPERATOR_ID = "operator-3129";
+const EXPIRY_OPERATOR_PHONE = "+642100028705";
+const EXPIRY_JOB_TITLE = "E2E no-show reopen expiry job";
+
+/** 金额在界面上的文案（Money 组件：NZ$ 加两位小数）。 */
+function nzd(cents: number): string {
+  return `NZ$${(cents / 100).toFixed(2)}`;
+}
 
 /** 精简说明卡与工人卡片的双语文案（按元素断言用）。 */
 const CARD_TITLE = {
@@ -109,7 +127,7 @@ async function takeShot(
   page: Page,
   viewport: Viewport,
   dpr: number,
-  options: { focus?: Locator; alsoVisible?: Locator[] } = {},
+  options: { focus?: Locator; alsoVisible?: Locator[]; mask?: Locator[] } = {},
 ): Promise<void> {
   const file = testInfo.outputPath(name);
   if (options.focus !== undefined) {
@@ -120,7 +138,7 @@ async function takeShot(
       await expect(locator).toBeInViewport();
     }
   }
-  await page.screenshot({ path: file });
+  await page.screenshot({ path: file, mask: options.mask });
   const size = await pngSize(file);
   expect(size.width, name).toBe(Math.round(viewport.width * dpr));
   expect(size.height, name).toBe(Math.round(viewport.height * dpr));
@@ -448,6 +466,202 @@ test.describe.serial("重新放出后的详情页", () => {
       ).toBeUndefined();
     } finally {
       await markContext.close();
+    }
+  });
+
+  test("重新放出后没人再 Grab、到点过期：详情页 Expired、无工人卡、退款卡 Refunded 三项，My jobs 与运营列表都是 Expired（#3129，REF-012）", async ({
+    browser,
+  }, testInfo) => {
+    test.setTimeout(180_000);
+    if ((await rawRepo.getUser(EXPIRY_WORKER_ID)) === undefined) {
+      await rawRepo.createUser({
+        id: EXPIRY_WORKER_ID,
+        phone: EXPIRY_WORKER_PHONE,
+        role: "worker",
+      });
+    }
+    if ((await rawRepo.getUser(EXPIRY_OPERATOR_ID)) === undefined) {
+      await rawRepo.createUser({
+        id: EXPIRY_OPERATOR_ID,
+        phone: EXPIRY_OPERATOR_PHONE,
+        role: "operator",
+        operatorPermission: "general",
+      });
+    }
+    const expiryJob = await publishE2eJob(REQUESTER_ID, EXPIRY_JOB_TITLE);
+    const a1 = await grab(EXPIRY_WORKER_ID, expiryJob.id);
+    // 造 No-show 同 beforeAll：窗口开始 2 小时前、结束 3 小时后，跑一轮判定。
+    const moved = await pool.query(
+      "update jobs set time_window_start = now() - interval '2 hours', time_window_end = now() + interval '3 hours' where id = $1",
+      [expiryJob.id],
+    );
+    expect(moved.rowCount).toBe(1);
+    await noShowRule({ repo, notifier: new FakeNotifier() })(new Date());
+    expect((await repo.getAssignment(a1.id))?.noShowAt).toBeInstanceOf(Date);
+
+    const detailPath = `/requester/jobs/${expiryJob.id}`;
+    const context = await browser.newContext({
+      viewport: IPHONE_15,
+      storageState: requesterState,
+    });
+    try {
+      const page = await context.newPage();
+      // 上一个用例最后切回了 English；这里再切一次，不依赖用例顺序。
+      await page.goto(detailPath);
+      await switchLang(page, "en", detailPath);
+      const statusBadge = (status: string) =>
+        page
+          .getByRole("heading", { level: 1 })
+          .getByText(status, { exact: true });
+
+      // Requester 点「重新放出」：单回 open。
+      await page.getByRole("button", { name: REOPEN.en }).click();
+      await expect(statusBadge("Waiting for a worker")).toBeVisible();
+      expect((await repo.getJob(expiryJob.id))?.status).toBe("open");
+
+      // 没人再 Grab，把窗口挪到过去，推进一次：过期规则把单置 expired
+      //（整单退款记账），同一轮退款派发把三笔退款发到 Stripe 桩。
+      const ended = await pool.query(
+        "update jobs set time_window_start = now() - interval '5 hours', time_window_end = now() - interval '1 hour' where id = $1",
+        [expiryJob.id],
+      );
+      expect(ended.rowCount).toBe(1);
+      await advanceRefunds();
+      expect((await repo.getJob(expiryJob.id))?.status).toBe("expired");
+      const judged = await repo.getAssignment(a1.id);
+      expect(judged?.status).toBe("withdrawn");
+      expect(judged?.noShowAt).toBeInstanceOf(Date);
+
+      // 详情页：状态签 Expired（不是 Worker withdrew），没有工人卡。
+      await page.goto(detailPath);
+      await expect(statusBadge("Expired")).toBeVisible();
+      await expect(statusBadge("Worker withdrew")).toHaveCount(0);
+      await expect(
+        page.getByRole("heading", { name: WORKER_CARD.en, exact: true }),
+      ).toHaveCount(0);
+      await expect(
+        page.getByRole("button", { name: MARK_FAVORITE.en }),
+      ).toHaveCount(0);
+      await expect(
+        page.getByRole("button", { name: "Block this worker" }),
+      ).toHaveCount(0);
+
+      // 退款卡：Refunded，Job 价格 / Service Fee / Payment Fee 三项全退，
+      // 不再有 Refund processing 卡。
+      const refundedHeading = page.getByRole("heading", {
+        name: "Refunded",
+        exact: true,
+      });
+      await expect(refundedHeading).toHaveCount(1);
+      const refundedCard = refundedHeading.locator("..");
+      await expect(
+        refundedCard.getByText("Job price", { exact: true }).locator(".."),
+      ).toContainText(nzd(12000));
+      await expect(
+        refundedCard.getByText("Service Fee", { exact: true }).locator(".."),
+      ).toContainText(nzd(600));
+      await expect(
+        refundedCard.getByText("Payment Fee", { exact: true }).locator(".."),
+      ).toContainText(nzd(370));
+      await expect(
+        page.getByRole("heading", { name: "Refund processing", exact: true }),
+      ).toHaveCount(0);
+
+      // My jobs 列表：这张单的状态是 Expired（手机视口下列表是卡片
+      //（li），md: 以上才渲染表格）。
+      await page.goto("/requester/jobs");
+      const myJobsRow = page
+        .getByRole("listitem")
+        .filter({ has: page.locator(`a[href="${detailPath}"]`) });
+      await expect(myJobsRow).toHaveCount(1);
+      await expect(
+        myJobsRow.getByText("Expired", { exact: true }),
+      ).toBeVisible();
+      await expect(
+        myJobsRow.getByText("Worker withdrew", { exact: true }),
+      ).toHaveCount(0);
+    } finally {
+      await context.close();
+    }
+
+    // 两机型中文截图：My jobs 列表与详情页各一张，状态都是「已过期」、
+    // 没有「工人已退出」。
+    for (const device of DEVICES) {
+      const shotContext = await browser.newContext({
+        viewport: device.viewport,
+        deviceScaleFactor: device.dpr,
+        storageState: requesterState,
+      });
+      try {
+        const page = await shotContext.newPage();
+        await page.goto("/requester/jobs");
+        await switchLang(page, "zh-CN", "/requester/jobs");
+        await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
+        const zhRow = page
+          .getByRole("listitem")
+          .filter({ has: page.locator(`a[href="${detailPath}"]`) });
+        await expect(zhRow).toHaveCount(1);
+        const zhRowStatus = zhRow.getByText("已过期", { exact: true });
+        await expect(zhRowStatus).toBeVisible();
+        await expect(
+          zhRow.getByText("工人已退出", { exact: true }),
+        ).toHaveCount(0);
+        await takeShot(
+          testInfo,
+          `nosrd-3129-${device.key}-zh-CN-list.png`,
+          page,
+          device.viewport,
+          device.dpr,
+          { focus: zhRowStatus },
+        );
+
+        await page.goto(detailPath);
+        const zhBadge = page
+          .getByRole("heading", { level: 1 })
+          .getByText("已过期", { exact: true });
+        await expect(zhBadge).toBeVisible();
+        await expect(page.getByText("工人已退出", { exact: true })).toHaveCount(
+          0,
+        );
+        await takeShot(
+          testInfo,
+          `nosrd-3129-${device.key}-zh-CN-detail.png`,
+          page,
+          device.viewport,
+          device.dpr,
+          // 地址（门牌）打码，截图不带门牌。
+          { focus: zhBadge, mask: [page.getByText("Smoke Test Lane")] },
+        );
+        // 切回 English，不影响别的用例。
+        await switchLang(page, "en", detailPath);
+      } finally {
+        await shotContext.close();
+      }
+    }
+
+    // 运营 Job 列表（发布时间倒序，这张刚发布的单在第一页）：Expired，
+    // Worker 列 Not assigned。
+    const operatorContext = await browser.newContext({
+      viewport: { width: 1280, height: 800 },
+    });
+    try {
+      const operator = await operatorContext.newPage();
+      await login(operator, EXPIRY_OPERATOR_PHONE, "/operator/jobs");
+      const operatorRow = operator.getByRole("row").filter({
+        has: operator.locator(`a[href="/operator/jobs/${expiryJob.id}"]`),
+      });
+      await expect(operatorRow).toHaveCount(1);
+      await expect(
+        operatorRow.getByText("Expired", { exact: true }),
+      ).toBeVisible();
+      await expect(
+        operatorRow.getByText("Not assigned", { exact: true }),
+      ).toBeVisible();
+      await expect(
+        operatorRow.getByText("Worker withdrew", { exact: true }),
+      ).toHaveCount(0);
+    } finally {
+      await operatorContext.close();
     }
   });
 });

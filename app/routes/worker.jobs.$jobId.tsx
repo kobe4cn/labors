@@ -38,6 +38,7 @@ import {
   workerPhotoAccessFor,
 } from "../core/job-photo-access";
 import { parseExpectedPriceCents } from "../core/expected-price";
+import { windowsOverlap } from "../core/grab-limits";
 import { minutesUntilOpen } from "../core/open-phase-access";
 import { isBadFaithFlagActive } from "../core/bad-faith-flag";
 import { readFormData } from "../form.server";
@@ -74,6 +75,10 @@ type SuspensionNotice = {
   cause: NonNullable<ReliabilityAssessment["suspensionCause"]>;
   untilText: string;
 };
+
+/** 时间重叠提醒的下发形状（#3118）：只含标题（原文）与服务端按界面
+ *  语言格式化好的时间窗口，Job 的其他字段不进 loader 数据。 */
+type OverlapNotice = { title: string; timeWindow: string };
 
 /** 拦截原因码 → 界面文案键（#483）：文案不带具体上限数值（t 不支持
  *  插值，错误也不携带 limit）。#898 的 reliabilityLow 不带分数（详情在
@@ -240,12 +245,32 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // Organization，下发 null。只下发 name，nzbn / gstNumber 不进 loader
   // 数据。直接读 Organization 不违反 conventions 的「不直接读 Job」。
   // Worker 常驻资料（#2426）：算到取货点距离用，固定多查 1 次（按 userId
-  // 取一行，不随数据量增长），三条互不依赖的查询并行走。
-  const [credentialTypes, organization, profile] = await Promise.all([
-    repository.listCredentialTypes(),
-    repository.getOrganization(job.requesterId),
-    repository.getWorkerProfile(user.id),
-  ]);
+  // 取一行，不随数据量增长），三条互不依赖的查询并行走。第四条是时间
+  // 重叠提醒（#3118）：与 grabBlocker 同一条件（open 且不是本单 Worker）
+  // 才查——本单 Worker / 非 open 时 overlaps 恒空，不值得多查一次；一条
+  // 查询按 workerId 带回进行中单的时间窗，不随数据量增长（#1101）。
+  const [credentialTypes, organization, profile, inProgressWindows] =
+    await Promise.all([
+      repository.listCredentialTypes(),
+      repository.getOrganization(job.requesterId),
+      repository.getWorkerProfile(user.id),
+      job.status === "open" && myAssignmentId === null
+        ? repository.listInProgressAssignmentWindows(user.id)
+        : Promise.resolve([]),
+    ]);
+  // 与本单时间重叠的进行中单（#3118，Grab 按钮上方的提前说明）：按
+  // windowsOverlap（半开区间，首尾相接不算）过滤并排除本单，逐字段
+  // 下发标题与服务端按语言格式化好的时间窗口——地址、价格等其他 Job
+  // 字段不进 loader 数据。条件不成立时上面已是 []，这里不再判一次。
+  const overlaps = inProgressWindows
+    .filter(
+      (w) =>
+        w.jobId !== job.id && windowsOverlap(w.timeWindow, job.timeWindow),
+    )
+    .map((w): OverlapNotice => ({
+      title: w.title,
+      timeWindow: formatTimeWindow(w.timeWindow, lang),
+    }));
   // Job 发布照片（#2268，#1492 拆 5/6）：详情页的可见口径
   //（visibleJobAndAssignment）比照片宽（缺 Credential、Favorite
   // 专属期等的 Worker 打得开详情，#1492 评论 Q1–Q3），照片按
@@ -356,6 +381,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // 暂停原因与恢复时刻（#2815 X9）：primary 是 suspended 时下发
     //（页面按原因选文案并写明恢复时刻）；其余原因是 null。
     suspension,
+    // 与本单时间重叠的进行中单（#3118）：只含标题与格式化好的时间窗口
+    //（页面在 Grab 按钮上方提前说明是哪一单并禁用按钮），条件不成立 /
+    // 无重叠都是空数组。
+    overlaps,
     // Organization 名义发布时的名称（#748）：个人 Requester 的单是 null
     //（页面不渲染名称行）。
     organizationName: organization?.name ?? null,
@@ -525,6 +554,7 @@ export default function WorkerJobDetailPage() {
     missing,
     visaExpiresOn,
     suspension,
+    overlaps,
     requesterFlagged,
   } = loaderData;
   // action 的 409 有三种形态，分开读（联合类型用 in 收窄）：taken＝已被
@@ -789,6 +819,7 @@ export default function WorkerJobDetailPage() {
           missingCredentials={missingCredentials}
           visaExpiresOn={visaExpiresOn}
           suspension={suspension}
+          overlaps={overlaps}
         />
       </div>
     </div>
@@ -809,7 +840,10 @@ export default function WorkerJobDetailPage() {
  *  → 抢单（页面打开后才出现的拒绝走 action 的 409 grabRejected：
  *  priceChanged / 竞争，按钮保持可用、原因提示放按钮上方）。
  *  credentialMissing 的提示逐项列出缺少的 Credential 名称，并给出去
- *  申请的链接（#501）。 */
+ *  申请的链接（#501）。与本单时间重叠的进行中单（#3118）在任何可显示
+ *  抢单按钮的分支都在按钮上方提前说明是哪一单（primary 是
+ *  timeWindowOverlap 时替换通用提示），可提交分支的重叠（loader 两次
+ *  查询之间的竞态）同样禁用按钮；服务端 claimJob 的拦截不变。 */
 function BottomAction({
   lang,
   myAssignmentId,
@@ -822,6 +856,7 @@ function BottomAction({
   missingCredentials,
   visaExpiresOn,
   suspension,
+  overlaps,
 }: {
   lang: Lang;
   myAssignmentId: string | null;
@@ -845,6 +880,9 @@ function BottomAction({
   /** 暂停原因与恢复时刻（#2815 X9）：primary 是 suspended 时非 null；
    * action 的 409 不带它，一律回退用 loader 的值。 */
   suspension: SuspensionNotice | null;
+  /** 与本单时间重叠的进行中单（#3118）：loader 只下发标题与格式化好
+   *  的时间窗口；空数组表示无重叠。 */
+  overlaps: OverlapNotice[];
 }) {
   if (myAssignmentId !== null) {
     return (
@@ -902,13 +940,25 @@ function BottomAction({
             {t(lang, "worker.jobDetail.grabRejected.submitted")}
           </p>
         )}
-        <GrabRejectedAlert
-          lang={lang}
-          code={preEvaluated}
-          missingCredentials={missingCredentials}
-          visaExpiresOn={visaExpiresOn}
-          suspension={suspension}
-        />
+        {/* 时间重叠的提前说明（#3118）：primary 就是 timeWindowOverlap 时
+            用写明是哪一单的具体说明替换通用提示（不重复显示，用户
+            2026-12-27 decided）；是别的原因（暂停、并发上限等）时照旧
+            显示那个原因，说明放在它下面。overlaps 意外为空时回退通用
+            提示（grabBlockerFor 与本次查询之间状态变化的兜底）。 */}
+        {preEvaluated === "timeWindowOverlap" && overlaps.length > 0 ? (
+          <OverlapWarning lang={lang} overlaps={overlaps} />
+        ) : (
+          <GrabRejectedAlert
+            lang={lang}
+            code={preEvaluated}
+            missingCredentials={missingCredentials}
+            visaExpiresOn={visaExpiresOn}
+            suspension={suspension}
+          />
+        )}
+        {preEvaluated !== "timeWindowOverlap" && overlaps.length > 0 && (
+          <OverlapWarning lang={lang} overlaps={overlaps} />
+        )}
         <Button variant="accent" size="lg" disabled className="w-full">
           {t(lang, "worker.jobDetail.grab")}
         </Button>
@@ -943,6 +993,9 @@ function BottomAction({
               String(minutesUntilOpen(new Date(opensAt), new Date())),
             )}
         </p>
+        {/* 时间重叠的提前说明（#3118）：还没到能抢的时候也提前说明，让
+            Worker 到点后不必再撞一次 409。 */}
+        {overlaps.length > 0 && <OverlapWarning lang={lang} overlaps={overlaps} />}
         <Button variant="accent" size="lg" disabled className="w-full">
           {t(lang, "worker.jobDetail.grab")}
         </Button>
@@ -964,15 +1017,60 @@ function BottomAction({
           suspension={suspension}
         />
       )}
+      {/* 时间重叠的提前说明（#3118）：loader 算 grabBlocker 与查时间窗
+          之间可能刚好抢进一张重叠单（竞态），走到这里仍有重叠时同样
+          说明并禁用按钮；服务端 409 照旧兜底。 */}
+      {overlaps.length > 0 && <OverlapWarning lang={lang} overlaps={overlaps} />}
       <Form method="post">
         {/* 期望价格（#855）：Worker 看到的价格随表单回传，action 与 Job
             当前价格比价（Core 抛 priceChanged → 409 分支）。 */}
         <input type="hidden" name="expectedPrice" value={String(priceCents)} />
-        <Button type="submit" variant="accent" size="lg" className="w-full">
+        <Button
+          type="submit"
+          variant="accent"
+          size="lg"
+          className="w-full"
+          disabled={overlaps.length > 0}
+        >
           {t(lang, "worker.jobDetail.grab")}
         </Button>
       </Form>
     </div>
+  );
+}
+
+/** 时间重叠的提前说明（#3118）：一张时写明是哪一单（含时间窗口），
+ *  多张时以第一张（按 seq 升序，最早接的一单）开头、写明总张数——
+ *  zh 用 {total}（重叠总张数），en 用 {others}（总数减一），两个占位
+ *  都传给 fillTemplate。标题显示原文（React 转义即可），时间窗口是
+ *  loader 按界面语言格式化好的文字，服务端 claimJob 的重叠拦截照旧
+ *  兜底（#479）。 */
+function OverlapWarning({
+  lang,
+  overlaps,
+}: {
+  lang: Lang;
+  overlaps: OverlapNotice[];
+}) {
+  const first = overlaps[0];
+  if (first === undefined) {
+    return null;
+  }
+  const message =
+    overlaps.length === 1
+      ? fillTemplate(t(lang, "worker.jobDetail.overlapWarning.one"), {
+          title: first.title,
+          time: first.timeWindow,
+        })
+      : fillTemplate(t(lang, "worker.jobDetail.overlapWarning.many"), {
+          title: first.title,
+          others: String(overlaps.length - 1),
+          total: String(overlaps.length),
+        });
+  return (
+    <Alert tone="warning" data-testid="overlap-warning">
+      <p>{message}</p>
+    </Alert>
   );
 }
 

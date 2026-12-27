@@ -98,7 +98,8 @@ function runCli(
   });
 }
 
-describe("reencrypt-bank-accounts-cli：生产模式缺密钥", () => {
+// 负载下 tsx 冷启动会超过 vitest 默认 5 秒：用例超时对齐子进程超时 + 5 秒（#3141）。
+describe("reencrypt-bank-accounts-cli：生产模式缺密钥", { timeout: 35_000 }, () => {
   it("NODE_ENV=production 且 BANK_ACCOUNT_ENCRYPTION_KEYS 为空串：退出码 1，stderr 只有固定兜底文案，stdout 为空，没连库", async () => {
     const run = await runCli({
       NODE_ENV: "production",
@@ -112,10 +113,10 @@ describe("reencrypt-bank-accounts-cli：生产模式缺密钥", () => {
     });
     expect((run.stdout + run.stderr).includes(DB_PASSWORD)).toBe(false);
     expect(connections).toBe(0);
-  }, 30_000);
+  }, 35_000);
 });
 
-describe("reencrypt-bank-accounts-cli：密钥合法但连不上数据库", () => {
+describe("reencrypt-bank-accounts-cli：密钥合法但连不上数据库", { timeout: 35_000 }, () => {
   it("退出码 1，stderr 只有一条固定兜底文案，stdout 为空，不回显连接串的密码；确实连过假数据库", async () => {
     const run = await runCli({
       BANK_ACCOUNT_ENCRYPTION_KEYS: `2:${TEST_KEY}`,
@@ -128,5 +129,5 @@ describe("reencrypt-bank-accounts-cli：密钥合法但连不上数据库", () =
     });
     expect((run.stdout + run.stderr).includes(DB_PASSWORD)).toBe(false);
     expect(connections).toBeGreaterThanOrEqual(1);
-  }, 30_000);
+  }, 35_000);
 });

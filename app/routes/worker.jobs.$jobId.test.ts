@@ -63,7 +63,7 @@ import {
   seedIdentityRecord,
   type SeedWorkRights,
 } from "../test/identity-fixtures";
-import { formatDateTime } from "../i18n/datetime";
+import { formatDateTime, formatTimeWindow } from "../i18n/datetime";
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
 vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
@@ -1771,6 +1771,134 @@ describe("/worker/jobs/:jobId loader：不能 Grab 的原因事先评估（#746�
     expect(result.taken).toBe(true);
     expect(result.grabBlocker).toBe(null);
     expect(result.missing).toBe(null);
+  });
+});
+
+describe("/worker/jobs/:jobId loader：时间重叠提醒（#3118）", () => {
+  it("工人有一张进行中单与本单重叠：overlaps 只含该单标题与格式化好的时间窗口两键，listInProgressAssignmentWindows 只查一次", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    // worker-1 先抢一张（slot 0），再看同 slot 的另一张 open 单。
+    const held = await seedOpenJob(repo, undefined, {
+      content: {
+        title: "Wardrobe assembly",
+        text: "Assemble the wardrobe",
+        lang: "en",
+      },
+    });
+    await repo.claimJob(held.id, "worker-1", new Date("2027-01-10T09:00:00Z"));
+    const target = await seedOpenJob(repo);
+    const spy = vi.spyOn(repo, "listInProgressAssignmentWindows");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await detail.loader(
+      detailLoaderArgs(target.id, { Cookie: cookie }),
+    )) as { overlaps: Array<{ title: string; timeWindow: string }> };
+
+    // 只查一次（AC）：一次查询，不逐条 getJob、不随数据量增长。
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy).toHaveBeenCalledWith("worker-1");
+    // 键只有 title 与 timeWindow（时间窗口已在服务端按语言格式化），
+    // 地址、价格等其他 Job 字段不进 overlaps。
+    expect(result.overlaps).toEqual([
+      {
+        title: "Wardrobe assembly",
+        timeWindow: formatTimeWindow(held.timeWindow, "en"),
+      },
+    ]);
+  });
+
+  it("首尾相接不算重叠：held 的结束时刻正是本单的开始时刻时不进 overlaps", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    const held = await seedOpenJob(repo);
+    await repo.claimJob(held.id, "worker-1", new Date("2027-01-10T09:00:00Z"));
+    // 目标单起点 = held 终点（22:00Z，首尾相接；半开区间不算重叠）。
+    const target = await seedOpenJob(repo);
+    await repo.updateJob({
+      ...target,
+      timeWindow: {
+        start: new Date("2027-01-11T22:00:00Z"),
+        end: new Date("2027-01-12T00:00:00Z"),
+      },
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await detail.loader(
+      detailLoaderArgs(target.id, { Cookie: cookie }),
+    )) as { overlaps: Array<{ title: string; timeWindow: string }> };
+
+    expect(result.overlaps).toEqual([]);
+  });
+
+  it("已 accepted 的单不算：Worker 交付完的单不再占时间段，不进 overlaps", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    const held = await seedOpenJob(repo);
+    const claimed = await repo.claimJob(
+      held.id,
+      "worker-1",
+      new Date("2027-01-10T09:00:00Z"),
+    );
+    if (claimed === undefined) {
+      throw new Error(`claimJob(${held.id}, worker-1) 意外返回 undefined`);
+    }
+    // 照 repository-contract 的写法只改 Assignment（存储层不做状态机校验）。
+    const moved = await repo.transitionAssignment(
+      {
+        ...claimed,
+        status: "accepted",
+        acceptedAt: new Date("2027-01-10T10:00:00Z"),
+      },
+      preconditionOf("grabbed", claimed),
+    );
+    if (moved === undefined) {
+      throw new Error("把 Assignment 改成 accepted 的条件更新意外失败");
+    }
+    const target = await seedOpenJob(repo);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await detail.loader(
+      detailLoaderArgs(target.id, { Cookie: cookie }),
+    )) as { overlaps: Array<{ title: string; timeWindow: string }> };
+
+    expect(result.overlaps).toEqual([]);
+  });
+
+  it("别的工人的进行中单不算：只按当前查看者的单算重叠", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    // worker-2 的进行中单（slot 0，与目标单同 slot 完全重叠）。
+    await seedClaimedAssignment(repo, 0);
+    const target = await seedOpenJob(repo);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await detail.loader(
+      detailLoaderArgs(target.id, { Cookie: cookie }),
+    )) as { overlaps: Array<{ title: string; timeWindow: string }> };
+
+    expect(result.overlaps).toEqual([]);
+  });
+
+  it("条件不成立（本单 Worker 看自己的单）：不查 listInProgressAssignmentWindows，overlaps 是空数组", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    const job = await seedOpenJob(repo);
+    await repo.claimJob(job.id, "worker-1", new Date("2027-01-10T09:00:00Z"));
+    const spy = vi.spyOn(repo, "listInProgressAssignmentWindows");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await detail.loader(
+      detailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { overlaps: Array<{ title: string; timeWindow: string }> };
+
+    expect(spy).not.toHaveBeenCalled();
+    expect(result.overlaps).toEqual([]);
   });
 });
 

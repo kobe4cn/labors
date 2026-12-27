@@ -5,8 +5,24 @@
 // 过期），也是先提醒再过期。规则在 exclusive("advance") 锁里跑，
 // 内部不能再调 repo.exclusive。
 
+import type { Lang } from "../../i18n";
+import { formatDateTime } from "../../i18n/datetime";
 import type { MarketplaceContext } from "./context";
 import { sendSmsToRequesterSide } from "./shared";
+
+/**
+ * 各语言的固定文案（#16 人的决定，G3 JOB-050）：不带链接、Job 标题、
+ * 地址、电话（隐私红线：短信文本会离开平台，泄露面最小），也不带
+ * Job id——id 只在站内有意义，收件人按「打开 Worko」从自己的列表找
+ * 这一单。时间由调用方用 formatDateTime 换算成收件人语言的奥克兰
+ * 本地时间（与页面同一格式函数）。
+ */
+const EXPIRY_REMINDER_SMS: Record<Lang, (at: string) => string> = {
+  en: (at) =>
+    `No worker has grabbed your job yet. It expires at ${at}; you can raise the price to attract workers. Open Worko to check details.`,
+  "zh-CN": (at) =>
+    `你的工单还没有人抢，将于 ${at} 过期，可以加价吸引工人。打开 Worko 查看详情。`,
+};
 
 /** 提前量：距 Time Window 开始不足这个毫秒数时提醒（#11 agent 代拍板）。 */
 export const EXPIRY_REMINDER_LEAD_MS = 24 * 3600_000;
@@ -54,13 +70,16 @@ export async function remindExpiryDue(
   );
   for (const job of due) {
     try {
-      // 隐私红线：正文只写 job id 与 Time Window 开始时间，不带
-      // 标题、地址、手机号等个人数据
+      // 隐私红线（#16）：正文是按收件人语言的固定文案，开始时间是
+      // 奥克兰本地时间；不带 Job id、标题、地址、手机号等个人数据
       const sentAny = await sendSmsToRequesterSide(
         ctx,
         job.requesterId,
         job.id,
-        `job ${job.id}: no worker has grabbed your job yet, it expires at ${job.timeWindow.start.toISOString()}; you can raise the price to attract workers`,
+        (lang) =>
+          EXPIRY_REMINDER_SMS[lang](
+            formatDateTime(job.timeWindow.start, lang),
+          ),
         `expiry reminder send failed for job ${job.id}`,
       );
       if (!sentAny) {

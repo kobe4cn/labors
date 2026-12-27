@@ -133,6 +133,14 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // 不带具体上限数值（t 不支持插值）。
   "worker.jobDetail.grabRejected.timeWindowOverlap":
     "你已有与这张单时间窗口重叠的进行中工单。",
+  // 与本单时间重叠的提前说明（#3118）：在抢单按钮上方写明是哪一单。
+  // {title} 是重叠工单的标题（显示原文），{time} 是 loader 格式化好的
+  // 时间窗口；多张时 {total} 是重叠总张数，en 用总数减一
+  // （overlapWarning.others），两个占位都由 fillTemplate 传入。
+  "worker.jobDetail.overlapWarning.one":
+    "与你已接的「{title}」时间重叠（{time}）",
+  "worker.jobDetail.overlapWarning.many":
+    "与你已接的「{title}」等 {total} 单时间重叠",
   "worker.jobDetail.grabRejected.concurrencyLimit":
     "你进行中的工单数已达到当前等级的同时接单上限。",
   // 缺少 Job 要求的 Credential（#624 / #501）：引导语，冒号后逐项列出
@@ -182,6 +190,10 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // 插值，写法同 checkIn.opensAt 的 {time}），金额是账本实付、与收入页
   // 同源，只 Grab 未签到被取消时不显示这一行。
   "worker.assignment.status.cancelledByRequester": "发单方已取消",
+  // 免责退出（#3130）：徽章文案（withdrawn 且 Job 已 cancelled、
+  // variations[].withdrawnAt 有值）；徽章下的 Call-out 行与被发单方取消
+  // 共用下一行的 worker.assignment.cancelled.callOut。
+  "worker.assignment.status.withdrewPenaltyFree": "已免责退出 · 工单已取消",
   "worker.assignment.cancelled.callOut": "Call-out Fee：{amount} 已计入收入",
   // 到场签到 / 完工凭证（#320）
   "worker.assignment.checkIn.title": "到场签到",

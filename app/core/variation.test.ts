@@ -228,7 +228,7 @@ describe("variationServiceFee（#400 拆 1/2）", () => {
     expect(variationServiceFee(989, { bps: 500, fixed: 30 })).toBe(49);
   });
 
-  it("零费率（零 bps）为 0：批准照样写一笔 0 元的 FEE", () => {
+  it("零费率（零 bps）为 0：批准时 Service Fee 为 0 不写 FEE 分录（FEE-009）", () => {
     expect(variationServiceFee(2_500, { bps: 0, fixed: 0 })).toBe(0);
     // fixed 不计入：给多少都是 0
     expect(variationServiceFee(2_500, { bps: 0, fixed: 999 })).toBe(0);

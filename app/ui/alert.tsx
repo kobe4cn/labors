@@ -31,14 +31,16 @@ export function Alert({
   tone,
   title,
   children,
+  ...rest
 }: {
   tone: AlertTone;
   title?: React.ReactNode;
   children: React.ReactNode;
-}) {
+} & React.ComponentPropsWithoutRef<"div">) {
   const Icon = TONE_ICON[tone];
   return (
     <div
+      {...rest}
       role={tone === "warning" || tone === "destructive" ? "alert" : "status"}
       className={`flex items-start gap-2.5 rounded-control p-3 ${TONE_CLASS[tone]}`}
     >

@@ -19,10 +19,20 @@ import {
   nonAsciiLookalikes,
   slashBackslash,
 } from "../test/malicious-inputs";
+import {
+  GIF_BYTES,
+  HTML_BYTES,
+  isobmffBytes,
+  JPEG_BYTES,
+  PNG_BYTES,
+  SVG_BYTES,
+  utf8,
+  WEBP_BYTES,
+} from "../test/photo-bytes";
 import { parseDisputeForm, parseNoShowAppealForm } from "./dispute-form";
 
 /** 一张合法 jpg（与路由测试的照片夹具同一形状）。 */
-function jpeg(bytes: Uint8Array<ArrayBuffer> = new Uint8Array([1, 2, 3])): File {
+function jpeg(bytes: Uint8Array<ArrayBuffer> = JPEG_BYTES): File {
   return new File([bytes], "a.jpg", { type: "image/jpeg" });
 }
 
@@ -37,7 +47,7 @@ function disputeForm(
     fd.append("statement", statement);
   }
   for (let i = 0; i < photoCount; i += 1) {
-    fd.append("photos", jpeg(new Uint8Array([i + 1])));
+    fd.append("photos", jpeg());
   }
   return fd;
 }
@@ -223,7 +233,7 @@ describe("parseDisputeForm：照片字段（#1213，#430 拆 1/2）", () => {
     ).toEqual([]);
   });
 
-  it(`1 张照片：放行，photos 带字节与 contentType`, async () => {
+  it(`1 张照片：放行，photos 带字节与魔数识别出的 contentType`, async () => {
     const parsed = await parseDisputeForm(disputeForm("Not done.", 1), "en");
     expect(parsed).toHaveProperty("ok", true);
     const photos = (
@@ -234,7 +244,7 @@ describe("parseDisputeForm：照片字段（#1213，#430 拆 1/2）", () => {
     ).value.photos;
     expect(photos).toHaveLength(1);
     expect(photos[0]!.contentType).toBe("image/jpeg");
-    expect(Array.from(photos[0]!.data)).toEqual([1]);
+    expect(photos[0]!.data).toEqual(JPEG_BYTES);
   });
 
   it(`正好 ${MAX_DISPUTE_PHOTOS} 张照片：放行`, async () => {
@@ -249,8 +259,68 @@ describe("parseDisputeForm：照片字段（#1213，#430 拆 1/2）", () => {
   });
 });
 
-describe("parseDisputeForm：说明入库值", () => {
-  it(`正好 ${MAX_CLAIM_DESCRIPTION_LENGTH} 字的说明：放行`, async () => {
+describe("parseDisputeForm：照片按魔数校验（ACC-015）", () => {
+  it.each([
+    { label: "纯文本", bytes: utf8("hello world, definitely not an image") },
+    { label: "HTML", bytes: HTML_BYTES },
+    { label: "SVG", bytes: SVG_BYTES },
+    { label: "GIF（白名单外的图片）", bytes: GIF_BYTES },
+    { label: "占位字节", bytes: new Uint8Array([1, 2, 3]) },
+  ])(
+    "$label + 伪装成 image/png → 400 disputePhoto invalid，不进 Core 命令",
+    async ({ bytes }) => {
+      const fd = disputeForm("Not done.", 0);
+      fd.append("photos", new File([bytes], "x.png", { type: "image/png" }));
+
+      const fieldErrors = await parseErrors(fd);
+
+      expect(fieldErrors).toEqual({ disputePhoto: "invalid" });
+    },
+  );
+
+  it("两张里只有一张认不出 → 整单 400 disputePhoto invalid", async () => {
+    const fd = disputeForm("Not done.", 0);
+    fd.append("photos", jpeg());
+    fd.append(
+      "photos",
+      new File([utf8("not an image")], "bad.png", { type: "image/png" }),
+    );
+
+    const fieldErrors = await parseErrors(fd);
+
+    expect(fieldErrors).toEqual({ disputePhoto: "invalid" });
+  });
+
+  it.each([
+    { label: "PNG", bytes: PNG_BYTES, expected: "image/png" },
+    { label: "WebP", bytes: WEBP_BYTES, expected: "image/webp" },
+    { label: "HEIF", bytes: isobmffBytes("mif1"), expected: "image/heif" },
+  ])(
+    "合法的 $label 辅证照片照常通过，contentType 是魔数识别出的 $expected",
+    async ({ bytes, expected }) => {
+      const fd = disputeForm("Not done.", 0);
+      fd.append(
+        "photos",
+        new File([bytes], "x.bin", { type: "application/octet-stream" }),
+      );
+
+      const parsed = await parseDisputeForm(fd, "en");
+
+      expect(parsed).toHaveProperty("ok", true);
+      const photos = (
+        parsed as {
+          ok: true;
+          value: { photos: Array<{ data: Uint8Array; contentType: string }> };
+        }
+      ).value.photos;
+      expect(photos).toHaveLength(1);
+      expect(photos[0]!.contentType).toBe(expected);
+      expect(photos[0]!.data).toEqual(bytes);
+    },
+  );
+});
+
+describe("parseDisputeForm：说明入库值", () => {  it(`正好 ${MAX_CLAIM_DESCRIPTION_LENGTH} 字的说明：放行`, async () => {
     const parsed = await parseDisputeForm(
       disputeForm("x".repeat(MAX_CLAIM_DESCRIPTION_LENGTH)),
       "en",

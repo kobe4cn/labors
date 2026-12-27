@@ -8,6 +8,7 @@
 import { MAX_REJECTION_REASON_LENGTH } from "./acceptance";
 import type { NewLedgerEntry } from "./ledger";
 import type { Cents } from "./money";
+import { parseStrictText } from "./text-fields";
 
 /** 处理类型（ADR 0012）：核销 / 收回记账，催收中只写记录。 */
 export type RecoveryActionKind = "write_off" | "collection" | "collecting";
@@ -93,35 +94,42 @@ export function isRecoveryActionError(
 
 /**
  * 校验处理原因（外部输入）：非空、不超过 MAX_REJECTION_REASON_LENGTH、
- * 无控制字符的单行文本，失败抛 invalid_reason。写法对齐
- * validateRejection（acceptance.ts）——保留自己的判定，不复用
- * app/core/text-fields.ts 的 parseStrictText（报错形式不同：那边按字段
- * 返回 required → invalidCharacters → tooLong，这里只抛 invalid_reason；
- * 合并不在 #1131 的范围），长度上限与打回理由共用同一常量。
+ * 无控制字符与不可见字符的单行文本，失败抛 invalid_reason，返回 trim
+ * 后的入库值。判定复用 parseStrictText（#3125：纯零宽一类输入 trim 后
+ * 仍非空、显示成空白原因，先剥不可见字符再判空）；C0 控制字符与 DEL
+ * 在 trim 之前的原串上挡（parseStrictText 先 trim 再查，`"Account
+ * closed\n"` 会被 trim 放行；NUL 进 PostgreSQL 的 text 会直接抛错），
+ * 错误信息不带原文。长度上限与打回理由共用同一常量。
  */
 export function parseRecoveryReason(input: unknown): string {
   if (typeof input !== "string") {
     throw new RecoveryActionError("invalid_reason", "reason must be a string");
   }
-  if (input.length === 0 || input.trim().length === 0) {
-    throw new RecoveryActionError(
-      "invalid_reason",
-      "reason must not be empty or blank",
-    );
-  }
-  if (input.length > MAX_REJECTION_REASON_LENGTH) {
-    throw new RecoveryActionError(
-      "invalid_reason",
-      `reason must not exceed ${MAX_REJECTION_REASON_LENGTH} characters`,
-    );
-  }
-  // C0 控制字符（含 TAB、LF、CR、NUL）与 DEL 全部挡下：原因是单行文本，
-  // 不做 CRLF 规范化，照原文保存。NUL 进 PostgreSQL 的 text 会直接抛错。
   if (/[\u0000-\u001f\u007f]/.test(input)) {
     throw new RecoveryActionError(
       "invalid_reason",
       "reason must not contain control characters",
     );
   }
-  return input;
+  const parsed = parseStrictText(input, MAX_REJECTION_REASON_LENGTH);
+  if ("error" in parsed) {
+    switch (parsed.error) {
+      case "required":
+        throw new RecoveryActionError(
+          "invalid_reason",
+          "reason must not be empty or blank",
+        );
+      case "invalidCharacters":
+        throw new RecoveryActionError(
+          "invalid_reason",
+          "reason must not contain invisible or invalid characters",
+        );
+      case "tooLong":
+        throw new RecoveryActionError(
+          "invalid_reason",
+          `reason must not exceed ${MAX_REJECTION_REASON_LENGTH} characters`,
+        );
+    }
+  }
+  return parsed.text;
 }

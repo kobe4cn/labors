@@ -39,6 +39,7 @@ import { PRESET_CATEGORIES } from "../app/core/category";
 import { EQUIPMENT_IDS } from "../app/core/equipment";
 import { repo } from "./support/db";
 import { cancelE2eJob, publishE2eJob } from "./support/flow";
+import { gotoOpenJobCard } from "./support/job-toolbar";
 import { login } from "./support/login";
 import { clickNav, forbidDirectNavigation } from "./support/navigation";
 import { fullPageScreenshot } from "./support/screenshot";
@@ -178,7 +179,8 @@ test("送货单抢单前送达区域：375 宽卡片与详情标明取货 / 送�
     // ---- 1. 抢单列表（票面验收 1）：底栏 → Jobs，卡片按 href 定位 ----
     await clickNav(worker, /^Worker main navigation$/, /^Jobs$/);
     await expect(worker).toHaveURL(/\/worker\/jobs$/);
-    const card = worker.locator(`a[href="/worker/jobs/${job.id}"]`);
+    // 抢单页分页后（#3089）共用库里的单可能超过一页：逐页点下一页找到卡片。
+    const card = await gotoOpenJobCard(worker, job.id, { navigate: false });
     await expect(card).toHaveCount(1);
     // 区域行是两个 span（无 testid），按文案定位、断言唯一，否定断言
     // 才不空过（#1101）。

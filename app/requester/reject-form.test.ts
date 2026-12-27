@@ -16,10 +16,20 @@ import {
   nonAsciiLookalikes,
   slashBackslash,
 } from "../test/malicious-inputs";
+import {
+  GIF_BYTES,
+  HTML_BYTES,
+  isobmffBytes,
+  JPEG_BYTES,
+  PNG_BYTES,
+  SVG_BYTES,
+  utf8,
+  WEBP_BYTES,
+} from "../test/photo-bytes";
 import { parseRejectForm } from "./reject-form";
 
 /** 一张合法 jpg（与路由测试的照片夹具同一形状）。 */
-function jpeg(bytes: Uint8Array<ArrayBuffer> = new Uint8Array([1, 2, 3])): File {
+function jpeg(bytes: Uint8Array<ArrayBuffer> = JPEG_BYTES): File {
   return new File([bytes], "a.jpg", { type: "image/jpeg" });
 }
 
@@ -136,28 +146,51 @@ describe("parseRejectForm：照片字段（#768 拆 1）", () => {
     expect(photos[0].contentType).toBe("image/jpeg");
   });
 
-  // 照片带上客户端 File.type 作为 contentType 交给 Core（#1402）。表单层
-  // 不过滤：白名单外的类型也原样往下传，由 Core 在 put 前过白名单
-  //（这里只断言「原样带下去」，白名单在 marketplace.test.ts 的 reject 里测）。
+  // 照片的 contentType 改由魔数识别（ACC-015）：不再直通客户端 File.type。
+  // 带魔数的字节照常通过、按字节定类型；认不出的字节（含伪装
+  // Content-Type 的文本）整单 400 photo invalid。
   it.each([
-    { label: "image/jpeg", type: "image/jpeg" },
-    { label: "image/png", type: "image/png" },
-    { label: "text/html（白名单外）", type: "text/html" },
-    { label: "空串（浏览器认不出类型）", type: "" },
+    { label: "JPEG", bytes: JPEG_BYTES, expected: "image/jpeg" },
+    { label: "PNG", bytes: PNG_BYTES, expected: "image/png" },
+    { label: "WebP", bytes: WEBP_BYTES, expected: "image/webp" },
+    { label: "HEIC", bytes: isobmffBytes("heic"), expected: "image/heic" },
   ])(
-    "照片带上上传 File 的类型 $label 作为 contentType，字节原样（#1402）",
-    async ({ type }) => {
-      const bytes = new Uint8Array([4, 5, 6]);
+    "合法的 $label 照片照常通过，contentType 是魔数识别出的 $expected",
+    async ({ bytes, expected }) => {
       const fd = rejectForm("Redo please", 0);
-      fd.append("photos", new File([bytes], "a.jpg", { type }));
+      fd.append(
+        "photos",
+        new File([bytes], "a.bin", { type: "application/octet-stream" }),
+      );
 
       const parsed = await parseRejectForm(fd);
 
       expect(parsed).toHaveProperty("ok", true);
       const photos = (parsed as { ok: true; photos: RejectPhoto[] }).photos;
       expect(photos).toHaveLength(1);
-      expect(photos[0].contentType).toBe(type);
+      expect(photos[0].contentType).toBe(expected);
       expect(photos[0].data).toEqual(bytes);
+    },
+  );
+
+  it.each([
+    { label: "纯文本", bytes: utf8("hello world, definitely not an image") },
+    { label: "HTML", bytes: HTML_BYTES },
+    { label: "SVG", bytes: SVG_BYTES },
+    { label: "GIF（白名单外的图片）", bytes: GIF_BYTES },
+    { label: "占位字节", bytes: new Uint8Array([7, 7, 7]) },
+  ])(
+    "$label + 伪装成 image/png → 400 photo invalid，不进 Core 命令",
+    async ({ bytes }) => {
+      const fd = rejectForm("Redo please", 0);
+      fd.append("photos", new File([bytes], "x.png", { type: "image/png" }));
+
+      const parsed = await parseRejectForm(fd);
+
+      expect(parsed).toEqual({
+        ok: false,
+        fieldErrors: { photo: "invalid" },
+      });
     },
   );
 });
