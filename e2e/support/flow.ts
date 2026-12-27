@@ -177,6 +177,36 @@ export function publishE2eJobInWindow(
   );
 }
 
+/** publishE2eJobStartingSoon 上一张的开始时间（毫秒），保证逐张递增。 */
+let lastSoonStartMs = 0;
+
+/**
+ * 发布一张开始时间临近（约 1 小时后）的单（#3089）：抢单页分页后一页
+ * 30 张、默认按开始时间升序（距离排序时距离相同也按开始时间），
+ * publishE2eJob 的「明天 + 序号 × 3 小时」在共用库里会被早发的单挤出
+ * 第 1 页。必须停在列表第 1 页断言的用例（实时更新不刷新、本页按距离
+ * 重排、地图只画当前页、loader 整页数据）用这个发单，排到第 1 页。
+ * 逐张至少错开 1 分钟，同一用例里先发的排在前面；每张 2 小时，同一
+ * Worker 抢其中两张会时间窗重叠，这类用例别用它。其余字段同
+ * publishE2eJob。
+ */
+export function publishE2eJobStartingSoon(
+  requesterId: string,
+  title: string,
+  categoryId = "general-repair",
+  address?: { suburb: string; city: string },
+): Promise<Job> {
+  const startMs = Math.max(Date.now() + 60 * 60 * 1000, lastSoonStartMs + 60 * 1000);
+  lastSoonStartMs = startMs;
+  return publishE2eJobInWindow(
+    requesterId,
+    title,
+    categoryId,
+    { start: new Date(startMs), end: new Date(startMs + 2 * 60 * 60 * 1000) },
+    address,
+  );
+}
+
 /**
  * 发布一张 Time Window 现在就开着的单（#1065 的免责退出支线）：start 取
  * 3 秒后（publishJob 拒绝 start 早于现在，留 3 秒余量给发布请求本身），
