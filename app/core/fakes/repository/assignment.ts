@@ -4,8 +4,13 @@ import type { LedgerEntry, NewLedgerEntry } from "../../ledger";
 import type { Cents } from "../../money";
 import { IN_PROGRESS_STATUSES, windowsOverlap } from "../../grab-limits";
 import { GrabRejectedError } from "../../marketplace/assignments";
+import { currentAssignmentForJob } from "../../marketplace/shared";
 import { isPlausibleId } from "../../ids";
 import { isRatingSide } from "../../rating";
+import {
+  assertOperatorJobsPageQuery,
+  type OperatorJobsFilter,
+} from "../../ports";
 import type {
   Assignment,
   AssignmentPrecondition,
@@ -483,6 +488,46 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
 
   async listAssignments(): Promise<Assignment[]> {
     return this.assignments.map(copyAssignment);
+  }
+
+  async listOperatorJobsPage(opts: {
+    filter: OperatorJobsFilter;
+    limit: number;
+    offset: number;
+  }): Promise<{ jobs: Job[]; assignments: Assignment[]; total: number }> {
+    assertOperatorJobsPageQuery(opts);
+    // 语义与 app/operator/job-rows.ts 的 operatorJobRows 一致（STR-015）：
+    // inProgress 的「当前 Assignment」用 currentAssignmentForJob——Job 是
+    // grabbed 时与 currentAssignmentForRow 同口径（后者只多排 Job 已回
+    // open 的 No-show 行，这里过滤条件本就要求 grabbed）。
+    const matched = [...this.jobs.values()].filter((job) => {
+      if (opts.filter === "open") {
+        return job.status === "open";
+      }
+      if (opts.filter === "inProgress") {
+        if (job.status !== "grabbed") {
+          return false;
+        }
+        const current = currentAssignmentForJob(this.assignments, job.id);
+        return current !== undefined && IN_PROGRESS_STATUSES.includes(current.status);
+      }
+      return true;
+    });
+    // publishedAt 倒序、id 升序（同秒稳定）；与 PG 的 order by 一致。
+    matched.sort(
+      (a, b) =>
+        b.publishedAt.getTime() - a.publishedAt.getTime() ||
+        (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+    );
+    const jobs = matched
+      .slice(opts.offset, opts.offset + opts.limit)
+      .map(copyJob);
+    // 本页 Job 的全部 Assignment 行（含 abandoned），按写入顺序（即 seq）。
+    const pageIds = new Set(jobs.map((job) => job.id));
+    const assignments = this.assignments
+      .filter((assignment) => pageIds.has(assignment.jobId))
+      .map(copyAssignment);
+    return { jobs, assignments, total: matched.length };
   }
 
   async listAutoGrabsSince(
