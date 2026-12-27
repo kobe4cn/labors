@@ -9,6 +9,11 @@
 // 批量取后再下发。assignments 须是本 Job 的（调用方过滤）。
 import type { LedgerEntry } from "../core/ledger";
 import { ACCEPTANCE_WINDOW_MS } from "../core/acceptance";
+import {
+  ABANDONMENT_VARIATION_MEMO,
+  ABANDONMENT_VARIATION_PAYMENT_FEE_MEMO,
+  ABANDONMENT_VARIATION_SERVICE_FEE_MEMO,
+} from "../core/abandonment-variation-refund";
 import { currentAssignmentForJob } from "../core/marketplace/shared";
 import { noShowAutoCancelAt } from "../core/no-show-auto-cancel";
 import type { Assignment, Job } from "../core/ports";
@@ -64,6 +69,15 @@ type CancelMoney = {
   fullRefund: boolean;
 };
 
+/** 开始前放弃事件的 Variation 退款（#3050，从账本推导）：退给发单方的
+ * 三项与合计，页面按 ADR 0004 三项分开列、不合并展示。 */
+type VariationRefundMoney = {
+  amount: Cents;
+  serviceFee: Cents;
+  paymentFee: Cents;
+  total: Cents;
+};
+
 /**
  * 事件记录的一行（服务端视图）：按种类区分字段，坐标与名字都不进
  * 这里。打回（R5-03）与 No-show 一样带该 Assignment 的 workerId；
@@ -88,6 +102,9 @@ export type OperatorJobEvent =
       kind: "abandon";
       workerId: string;
       abandonSeverity: AbandonmentSeverity;
+      /** 开始前放弃且 #3048 退了已付 Variation：退给发单方的三项与合计
+       *（没有退款——包括开工后的放弃——无此键，页面不显示金额）。 */
+      variationRefund?: VariationRefundMoney;
     }
   | { at: Date; kind: "noShow"; workerId: string }
   | { at: Date; kind: "noShowOverturned"; workerId: string }
@@ -261,6 +278,46 @@ function cancelEvent(
 }
 
 /**
+ * 某次开始前放弃退给发单方的 Variation 三项（#3050）：#3048 写的退款
+ * 分录（abandonmentVariationRefundEntries）按三个 memo 精确匹配、分别
+ * 求和。账本没有 assignmentId，只能按 jobId + 分录 at 归到放弃事件
+ *（分录 at 与 abandonedAt 取同一个 clock.now()，见
+ * marketplace/assignments.ts 的 abandon，必须 getTime() 比较）；开工后
+ * 放弃写的 "Refund Secured Amount (Abandonment)" 不在这组 memo 里，不算。
+ * 三项全 0（没写过分录）返回 undefined，事件不带 variationRefund 键。
+ */
+function abandonVariationRefund(
+  jobId: string,
+  abandonedAt: Date,
+  ledger: readonly LedgerEntry[],
+): VariationRefundMoney | undefined {
+  let amount = 0;
+  let serviceFee = 0;
+  let paymentFee = 0;
+  for (const entry of ledger) {
+    if (entry.jobId !== jobId || entry.at.getTime() !== abandonedAt.getTime()) {
+      continue;
+    }
+    if (entry.memo === ABANDONMENT_VARIATION_MEMO) {
+      amount += entry.amount;
+    } else if (entry.memo === ABANDONMENT_VARIATION_SERVICE_FEE_MEMO) {
+      serviceFee += entry.amount;
+    } else if (entry.memo === ABANDONMENT_VARIATION_PAYMENT_FEE_MEMO) {
+      paymentFee += entry.amount;
+    }
+  }
+  if (amount === 0 && serviceFee === 0 && paymentFee === 0) {
+    return undefined;
+  }
+  return {
+    amount,
+    serviceFee,
+    paymentFee,
+    total: amount + serviceFee + paymentFee,
+  };
+}
+
+/**
  * 一行 Dispute / 返修事件（#3024）：有操作人带 actorId，没有的是系统行
  *（打回到期自动转 disputed 的记录、超时自动关闭的返修申请）。
  */
@@ -419,11 +476,17 @@ export function jobEventTimeline(
       });
     }
     if (a.abandonedAt !== undefined) {
+      const variationRefund = abandonVariationRefund(
+        job.id,
+        a.abandonedAt,
+        ledger,
+      );
       events.push({
         at: a.abandonedAt,
         kind: "abandon",
         workerId: a.workerId,
         abandonSeverity: abandonmentSeverity(a.abandonedAt, job.timeWindow.start),
+        ...(variationRefund !== undefined ? { variationRefund } : {}),
       });
     }
     if (a.noShowAt !== undefined) {

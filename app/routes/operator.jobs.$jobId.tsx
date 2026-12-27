@@ -136,8 +136,48 @@ function cancelDetailText(
   return parts.join(" · ");
 }
 
-/** 一行事件的详情列：自动 Grab 与自动验收标注、放弃分档、定位距离档、
- * 取消的资金结果。 */
+/**
+ * 放弃事件的详情列：分档文案开头；开始前放弃且 #3048 退了该 Assignment
+ * 已付 Variation 时（#3050），接退给发单方的三项与合计——三项分开列、
+ * 不合并展示（ADR 0004 价格透明），支付手续费为 0（没写分录）时省掉该
+ * 段，金额与服务费照常显示。没有退款（含开工后放弃）只显示分档。
+ * {amount} 由 split/join 填——t() 没有插值（写法同 cancelDetailText）。
+ */
+function abandonDetailText(
+  lang: Lang,
+  event: Extract<OperatorJobEvent, { kind: "abandon" }>,
+): string {
+  const parts: string[] = [
+    t(lang, `operator.jobDetail.events.abandon.${event.abandonSeverity}`),
+  ];
+  const { variationRefund } = event;
+  if (variationRefund !== undefined) {
+    parts.push(
+      t(lang, "operator.jobDetail.events.abandon.variationAmount")
+        .split("{amount}")
+        .join(formatNzd(variationRefund.amount, lang)),
+      t(lang, "operator.jobDetail.events.abandon.variationServiceFee")
+        .split("{amount}")
+        .join(formatNzd(variationRefund.serviceFee, lang)),
+    );
+    if (variationRefund.paymentFee !== 0) {
+      parts.push(
+        t(lang, "operator.jobDetail.events.abandon.variationPaymentFee")
+          .split("{amount}")
+          .join(formatNzd(variationRefund.paymentFee, lang)),
+      );
+    }
+    parts.push(
+      t(lang, "operator.jobDetail.events.abandon.variationTotal")
+        .split("{amount}")
+        .join(formatNzd(variationRefund.total, lang)),
+    );
+  }
+  return parts.join(" · ");
+}
+
+/** 一行事件的详情列：自动 Grab 与自动验收标注、放弃分档与 Variation
+ * 退款、定位距离档、取消的资金结果。 */
 function eventDetailText(lang: Lang, event: OperatorJobEvent): string | null {
   switch (event.kind) {
     case "grab":
@@ -152,10 +192,7 @@ function eventDetailText(lang: Lang, event: OperatorJobEvent): string | null {
         ? t(lang, "operator.jobDetail.events.acceptedAuto")
         : null;
     case "abandon":
-      return t(
-        lang,
-        `operator.jobDetail.events.abandon.${event.abandonSeverity}`,
-      );
+      return abandonDetailText(lang, event);
     case "cancel":
       return cancelDetailText(lang, event);
     default:
