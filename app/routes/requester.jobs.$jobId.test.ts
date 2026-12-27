@@ -15947,13 +15947,18 @@ describe("/requester/jobs/:jobId loader：Guarantee 赔付金额与退款状态�
     // 与值）都不进 Requester 页面（先断言 refundView 存在，否定断言才
     // 不空过，#1101）。
     expect(refundView).not.toBeNull();
+    // 序列化整份 loader 数据（不只质保区块），登记关联用的分录 id 也不下发。
     const serialized = JSON.stringify(
-      await loadWarranty(requesterJobDetail, job.id, cookie),
+      await requesterJobDetail.loader(
+        getDetailLoaderArgs(job.id, { Cookie: cookie }),
+      ),
     );
     for (const secret of [
       "bankReference",
       "operatorId",
       "transferDate",
+      "ledgerEntryId",
+      payout.id,
       "BK-SECRET-REF-1",
       "offline-note-secret",
       "2027-01-12",

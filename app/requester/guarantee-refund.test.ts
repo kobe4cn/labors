@@ -273,6 +273,25 @@ describe("guaranteeRefundsOf（#3038）", () => {
     expect(view.get("claim-1")).toEqual({ amountCents: 12500, status: "processing" });
   });
 
+  it("同一张 Claim 两条分录，一条已登记、一条已原路退回：offlineTransferred 优先于 refunded（#3059）", () => {
+    const view = guaranteeRefundsOf(
+      [claim("claim-1")],
+      [
+        entry({ id: "e1", memo: `${PREFIX}claim-1`, amount: 10000 }),
+        entry({ id: "e2", memo: `${PREFIX}claim-1`, amount: 2500 }),
+      ],
+      {
+        refunds: [
+          refund("e1", { gatewayStatus: "failed" }),
+          refund("e2", { amount: 2500, gatewayStatus: "succeeded" }),
+        ],
+        shortfalls: [],
+      },
+      [{ ledgerEntryId: "e1" }],
+    );
+    expect(view.get("claim-1")).toEqual({ amountCents: 12500, status: "offlineTransferred" });
+  });
+
   it("还没有网关记录（派发器还没跑）：processing", () => {
     const view = guaranteeRefundsOf(
       [claim("claim-1")],
