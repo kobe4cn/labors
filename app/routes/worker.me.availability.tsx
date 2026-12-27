@@ -1,12 +1,15 @@
-// Worker 的「我的可工作时间」设置页 /worker/me/availability（#3164，父
-// 议题 #3111 拆 2/2，GLOSSARY「Availability」）：从「我的」页进入，按
-// 周一…周日列出七天，每天可加多个时间段、删时间段，保存是整份覆盖
-// weekly。内容校验全部走 #3163 的 parseWeeklySlots，本页不另写规则；校
-// 验失败返回 400、错误显示在对应那天下方、库里不变。unavailableDates 本
-// 页不改：保存前先读原值原样带回（直接写 [] 会抹掉 #3112 要加的不可用
-// 日期）。保存成功提示靠 URL 参数（?saved=1，多实例约束不能用进程内
-// flash，写法同 worker.me.auto-grab）；workerId 只取会话里的 user.id，
-// 绝不从表单读；不做任何进程内缓存（多实例）。
+// Worker 的「我的可工作时间」设置页 /worker/me/availability（父议题
+// #3111，GLOSSARY「Availability」）：从「我的」页进入。#3164 按周一…
+// 周日列出七天，每天可加多个时间段、删时间段，保存是整份覆盖 weekly，
+// 内容校验全部走 #3163 的 parseWeeklySlots，本页不另写规则。#3112 在同
+// 一页加临时不可用日期：加 / 删单天，表单用 intent 字段区分两类保存，
+// 日期校验走 unavailable-dates.ts 的纯函数；每次保存顺手丢掉已过去的
+// 日期。两类保存互不覆盖：都先读原记录、只替换自己那一列再整行写回
+// （saveWorkerAvailability 是整行 upsert，读改写之间没有锁，与另一类
+// 保存并发时后写的赢，沿用已有模式，本页不加锁）。校验失败返回 400、
+// 错误显示在对应位置、库里不变。保存成功提示靠 URL 参数（?saved=1，多
+// 实例约束不能用进程内 flash，写法同 worker.me.auto-grab）；workerId
+// 只取会话里的 user.id，绝不从表单读；不做任何进程内缓存（多实例）。
 import { useState } from "react";
 import {
   data,
@@ -19,11 +22,13 @@ import {
 import type { Route } from "./+types/worker.me.availability";
 
 import { requireRole } from "../auth/session.server";
+import { addDays } from "../core/warranty";
 import type { WorkerAvailabilitySlot } from "../core/ports/worker-profile";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
 import { t, type MessageKey } from "../i18n";
+import { localDayKey } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import {
   AVAILABILITY_ERROR,
@@ -32,6 +37,16 @@ import {
   parseWeeklySlots,
   SLOT_FIELD,
 } from "../worker/availability-form";
+import {
+  addUnavailableDate,
+  formatUnavailableDate,
+  parseUnavailableDate,
+  parseUnavailableDateShape,
+  pruneUnavailableDates,
+  removeUnavailableDate,
+  UNAVAILABLE_DATE_ERROR,
+  UNAVAILABLE_DATE_HORIZON_DAYS,
+} from "../worker/unavailable-dates";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
 import { Input } from "../ui/field";
@@ -88,6 +103,20 @@ function rowsFromWeekly(weekly: WorkerAvailabilitySlot[]): SlotRow[][] {
   return rows;
 }
 
+/** action 校验失败 400 返回的数据：errors / rows 是 weekly 分支的
+ *（errors 的 key 是 day.<n>、值是完整 i18n key），dateError 是不可用
+ * 日期分支的（单个完整 i18n key）。全字段可选——两个分支共用一个形状，
+ * 组件按字段取；未知 intent 的 400 不带任何字段。 */
+interface AvailabilityActionData {
+  errors?: Record<string, string>;
+  rows?: SlotRow[][];
+  dateError?: string;
+}
+
+function validationData(payload: AvailabilityActionData) {
+  return data(payload, { status: 400 });
+}
+
 export async function loader({ request }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
   const user = await requireRole(request, "worker");
@@ -95,12 +124,81 @@ export async function loader({ request }: Route.LoaderArgs) {
   const availability = await getServerRepository().getWorkerAvailability(
     user.id,
   );
+  // 今天的本地日只在服务端算一次（绝不信表单值）：既把已过去的日期挡
+  // 在显示之外（库里不动，下次保存才真正删），也当日期输入框的 min；
+  // max 是今天起 365 天（保存时仍按当时的时钟重新校验）。
+  const today = localDayKey(new Date());
+  const dates = pruneUnavailableDates(
+    availability?.unavailableDates ?? [],
+    today,
+  );
   return {
     lang,
     // 保存成功的提示靠 URL 参数（多实例约束，写法同 worker.me.auto-grab）。
     saved: new URL(request.url).searchParams.get("saved") === "1",
     weekly: availability?.weekly ?? [],
+    unavailableDates: dates.map((date) => ({
+      date,
+      label: formatUnavailableDate(date, lang),
+    })),
+    dateMin: today,
+    dateMax: addDays(today, UNAVAILABLE_DATE_HORIZON_DAYS),
   };
+}
+
+/** 加一天不可用：服务端算今天 → 校验 → 读原记录 → 只改
+ * unavailableDates、weekly 原样带回 → 整行写回。校验失败 400 不读不写。 */
+async function addUnavailableAction(
+  workerId: string,
+  form: FormData,
+): Promise<ReturnType<typeof validationData>> {
+  const today = localDayKey(new Date());
+  const parsed = parseUnavailableDate(form.get("date"), today);
+  if (!parsed.ok) {
+    return validationData({ dateError: UNAVAILABLE_DATE_ERROR[parsed.error] });
+  }
+  const repo = getServerRepository();
+  const existing = await repo.getWorkerAvailability(workerId);
+  const added = addUnavailableDate(
+    existing?.unavailableDates ?? [],
+    parsed.date,
+    today,
+  );
+  if (!added.ok) {
+    return validationData({ dateError: UNAVAILABLE_DATE_ERROR[added.error] });
+  }
+  await repo.saveWorkerAvailability({
+    workerId,
+    weekly: existing?.weekly ?? [],
+    unavailableDates: added.dates,
+  });
+  throw redirect("/worker/me/availability?saved=1");
+}
+
+/** 删一天不可用：删除只查形状不查范围（允许删任何格式合法的日期，含
+ * 已过期——写回时的 prune 反正会把它丢掉）；不存在的日期是 no-op，
+ * 照常 redirect（结果一致）。 */
+async function removeUnavailableAction(
+  workerId: string,
+  form: FormData,
+): Promise<ReturnType<typeof validationData>> {
+  const parsed = parseUnavailableDateShape(form.get("date"));
+  if (!parsed.ok) {
+    return validationData({ dateError: UNAVAILABLE_DATE_ERROR[parsed.error] });
+  }
+  const today = localDayKey(new Date());
+  const repo = getServerRepository();
+  const existing = await repo.getWorkerAvailability(workerId);
+  await repo.saveWorkerAvailability({
+    workerId,
+    weekly: existing?.weekly ?? [],
+    unavailableDates: removeUnavailableDate(
+      existing?.unavailableDates ?? [],
+      parsed.date,
+      today,
+    ),
+  });
+  throw redirect("/worker/me/availability?saved=1");
 }
 
 export async function action({ request }: Route.ActionArgs) {
@@ -112,14 +210,24 @@ export async function action({ request }: Route.ActionArgs) {
   }
   const user = await requireRole(request, "worker");
   const form = await readFormData(request);
+  // intent 区分两类保存：缺省与 saveWeekly 走 weekly（本票之前的表单
+  // 没有 intent 字段，缺省不能 400）；addUnavailable / removeUnavailable
+  // 是不可用日期；其他值（含 File、未知串）一律 400 不写库。
+  const intent = form.get("intent");
+  if (intent === "addUnavailable") {
+    return addUnavailableAction(user.id, form);
+  }
+  if (intent === "removeUnavailable") {
+    return removeUnavailableAction(user.id, form);
+  }
+  if (intent !== null && intent !== "saveWeekly") {
+    return validationData({});
+  }
   const parsed = parseWeeklySlots(form);
   if (!parsed.ok) {
     // 400：errors 的 key 是 day.<n>、值是完整 i18n key，显示在那天下方；
     // 行按 FormData 原样收集回填，库里保持旧值（没写）。
-    return data(
-      { errors: parsed.errors, rows: collectRows(form) },
-      { status: 400 },
-    );
+    return validationData({ errors: parsed.errors, rows: collectRows(form) });
   }
   // 先读原值再整份覆盖：unavailableDates 原样带回，weekly 全量替换。
   const repo = getServerRepository();
@@ -142,13 +250,17 @@ export function meta({ loaderData }: Route.MetaArgs) {
 /** 七天的渲染顺序（票面）：周一排第一、周日排最后（day 0=周日…6=周六）。 */
 const DAY_ORDER = [1, 2, 3, 4, 5, 6, 0] as const;
 
-/** AVAILABILITY_ERROR 的值就是这几个 i18n key：把 parser 给的
- * Record<string, string> 值安全收窄成 MessageKey（不盲断言）。 */
+/** AVAILABILITY_ERROR 与 UNAVAILABLE_DATE_ERROR 的值就是这些 i18n
+ * key：把 parser 给的字符串值安全收窄成 MessageKey（不盲断言）。 */
 const AVAILABILITY_ERROR_KEYS: readonly string[] = [
   AVAILABILITY_ERROR.order,
   AVAILABILITY_ERROR.overlap,
   AVAILABILITY_ERROR.tooMany,
   AVAILABILITY_ERROR.format,
+  UNAVAILABLE_DATE_ERROR.format,
+  UNAVAILABLE_DATE_ERROR.past,
+  UNAVAILABLE_DATE_ERROR.tooFar,
+  UNAVAILABLE_DATE_ERROR.tooMany,
 ];
 
 function errorKey(code: string): MessageKey | undefined {
@@ -158,19 +270,22 @@ function errorKey(code: string): MessageKey | undefined {
 }
 
 export default function WorkerAvailabilityPage() {
-  const { lang, saved, weekly } = useLoaderData<typeof loader>();
+  const { lang, saved, weekly, unavailableDates, dateMin, dateMax } =
+    useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
   const submitting =
     navigation.state === "submitting" && navigation.formMethod === "POST";
   const errors: Record<string, string> = actionData?.errors ?? {};
+  const dateErrorKey = errorKey(actionData?.dateError ?? "");
 
   // 行状态（受控输入）：增删行直接改状态，值不会像 defaultValue 那样在
-  // 重排后串行。初值在 400 时用 action 收集的行——无 JS 的整页重渲染以
-  // 它重挂；JS 在时组件不重挂，状态本就等于刚提交的值，不受影响。其余
-  // 时候来自已存的 weekly。
+  // 重排后串行。初值在 weekly 校验失败 400 时用 action 收集的行——无
+  // JS 的整页重渲染以它重挂；JS 在时组件不重挂，状态本就等于刚提交的
+  // 值，不受影响。不可用日期分支的 400 没有 rows，用已存的 weekly 兜
+  // 底。其余时候来自已存的 weekly。
   const [rows, setRows] = useState<SlotRow[][]>(() =>
-    actionData !== undefined ? actionData.rows : rowsFromWeekly(weekly),
+    actionData?.rows ?? rowsFromWeekly(weekly),
   );
   const setSide = (
     day: number,
@@ -212,6 +327,9 @@ export default function WorkerAvailabilityPage() {
         description={t(lang, "worker.availability.description")}
       />
       <Form method="post" className="flex flex-col gap-6">
+        {/* intent 标出这是 weekly 的保存：与下面不可用日期的表单共用
+            一个 action，缺省也按 weekly 处理（旧表单兼容）。 */}
+        <input type="hidden" name="intent" value="saveWeekly" />
         {DAY_ORDER.map((day) => {
           const key = errorKey(errors[`day.${day}`] ?? "");
           return (
@@ -305,6 +423,73 @@ export default function WorkerAvailabilityPage() {
           )}
         </div>
       </Form>
+      {/* 临时不可用日期（#3112）：与 weekly 分开的 form，各自带 intent；
+          删一行是行内独立小 form（无 JS 也能提交）。不用 fieldset /
+          legend——上面的七天按它们的数量计数，别打乱。min / max 只是
+          提示，服务端保存时照样校验。 */}
+      <Card>
+        <h2 className="text-sm font-semibold">
+          {t(lang, "worker.availability.unavailable.title")}
+        </h2>
+        <p className="mt-1 text-[13px] text-muted-foreground">
+          {t(lang, "worker.availability.unavailable.description")}
+        </p>
+        {/* noValidate：min/max 只是给日期选择器的提示，别让浏览器原生
+            校验（rangeUnderflow）挡住提交——错误统一由服务端判、显示
+            自己的文案（route 测试断言 400）。 */}
+        <Form method="post" noValidate className="mt-3 flex items-end gap-2">
+          <input type="hidden" name="intent" value="addUnavailable" />
+          <label className="min-w-0 flex-1">
+            <span className="mb-1.5 block text-[13px] text-muted-foreground">
+              {t(lang, "worker.availability.unavailable.date")}
+            </span>
+            <Input
+              type="date"
+              name="date"
+              min={dateMin}
+              max={dateMax}
+              autoComplete="off"
+            />
+          </label>
+          <Button type="submit" variant="secondary" loading={submitting}>
+            {t(lang, "worker.availability.unavailable.add")}
+          </Button>
+        </Form>
+        {dateErrorKey !== undefined && (
+          // aria-live=polite：读屏播报这个错误（写法同 Field）。
+          <p aria-live="polite" className="mt-2 text-[13px] text-destructive">
+            {t(lang, dateErrorKey)}
+          </p>
+        )}
+        {unavailableDates.length === 0 ? (
+          <p className="mt-3 text-[13px] text-muted-foreground">
+            {t(lang, "worker.availability.unavailable.empty")}
+          </p>
+        ) : (
+          <ul className="mt-3 flex flex-col gap-2">
+            {unavailableDates.map(({ date, label }) => (
+              <li
+                key={date}
+                data-testid={`unavailable-${date}`}
+                className="flex items-center justify-between gap-2"
+              >
+                <span>{label}</span>
+                <Form method="post">
+                  <input
+                    type="hidden"
+                    name="intent"
+                    value="removeUnavailable"
+                  />
+                  <input type="hidden" name="date" value={date} />
+                  <Button type="submit" variant="ghost" loading={submitting}>
+                    {t(lang, "worker.availability.remove")}
+                  </Button>
+                </Form>
+              </li>
+            ))}
+          </ul>
+        )}
+      </Card>
     </div>
   );
 }

@@ -1,4 +1,13 @@
-import { and, desc, eq, getTableColumns, gte, lt, sql } from "drizzle-orm";
+import {
+  and,
+  desc,
+  eq,
+  getTableColumns,
+  gte,
+  lt,
+  notInArray,
+  sql,
+} from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
@@ -152,6 +161,11 @@ export class PostgresAuditLog implements AuditLog {
         : undefined,
       filter.action !== undefined
         ? eq(schema.auditLog.action, filter.action)
+        : undefined,
+      // excludeActions 在存储层排除（count 与 rows 共用同一个 where）。
+      // 空数组时不加条件：drizzle 对空数组的 notInArray 行为别依赖
+      filter.excludeActions !== undefined && filter.excludeActions.length > 0
+        ? notInArray(schema.auditLog.action, [...filter.excludeActions])
         : undefined,
       filter.from !== undefined
         ? gte(schema.auditLog.occurredAt, filter.from)

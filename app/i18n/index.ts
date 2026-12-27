@@ -16,6 +16,7 @@ import enOperatorRefundRegistration from "./en/operator-refund-registration";
 import enOperatorPayoutBatch from "./en/operator-payout-batch";
 import enOperatorReconciliation from "./en/operator-reconciliation";
 import enOperatorFeeRates from "./en/operator-fee-rates";
+import enOperatorAuditLog from "./en/operator-audit-log";
 import enOperatorBonusCandidates from "./en/operator-bonus-candidates";
 import enOperatorDisputes from "./en/operator-disputes";
 import enOperatorDisputeEvidence from "./en/operator-dispute-evidence";
@@ -51,6 +52,7 @@ import zhCnOperatorRefundRegistration from "./zh-CN/operator-refund-registration
 import zhCnOperatorPayoutBatch from "./zh-CN/operator-payout-batch";
 import zhCnOperatorReconciliation from "./zh-CN/operator-reconciliation";
 import zhCnOperatorFeeRates from "./zh-CN/operator-fee-rates";
+import zhCnOperatorAuditLog from "./zh-CN/operator-audit-log";
 import zhCnOperatorBonusCandidates from "./zh-CN/operator-bonus-candidates";
 import zhCnOperatorDisputes from "./zh-CN/operator-disputes";
 import zhCnOperatorDisputeEvidence from "./zh-CN/operator-dispute-evidence";
@@ -97,6 +99,7 @@ const en = {
   ...enOperatorPayoutBatch,
   ...enOperatorReconciliation,
   ...enOperatorFeeRates,
+  ...enOperatorAuditLog,
   ...enOperatorBonusCandidates,
   ...enOrganizationPaymentMethod,
   ...enOrganizations,
@@ -134,6 +137,7 @@ const zhCN: Record<keyof typeof en, string> = {
   ...zhCnOperatorPayoutBatch,
   ...zhCnOperatorReconciliation,
   ...zhCnOperatorFeeRates,
+  ...zhCnOperatorAuditLog,
   ...zhCnOperatorBonusCandidates,
   ...zhCnOrganizationPaymentMethod,
   ...zhCnOrganizations,
