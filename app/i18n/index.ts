@@ -28,6 +28,7 @@ import enRating from "./en/rating";
 import enRequesterWorkers from "./en/requester-workers";
 import enRequester from "./en/requester";
 import enWorker from "./en/worker";
+import enWorkerAvailability from "./en/worker-availability";
 import enWorkerAutoGrab from "./en/worker-auto-grab";
 import enWorkerCredentials from "./en/worker-credentials";
 import enIdentity from "./en/identity";
@@ -62,6 +63,7 @@ import zhCnRating from "./zh-CN/rating";
 import zhCnRequesterWorkers from "./zh-CN/requester-workers";
 import zhCnRequester from "./zh-CN/requester";
 import zhCnWorker from "./zh-CN/worker";
+import zhCnWorkerAvailability from "./zh-CN/worker-availability";
 import zhCnWorkerAutoGrab from "./zh-CN/worker-auto-grab";
 import zhCnWorkerCredentials from "./zh-CN/worker-credentials";
 import zhCnIdentity from "./zh-CN/identity";
@@ -100,6 +102,7 @@ const en = {
   ...enOrganizations,
   ...enRating,
   ...enWorker,
+  ...enWorkerAvailability,
   ...enWorkerAutoGrab,
   ...enWorkerCredentials,
   ...enIdentity,
@@ -136,6 +139,7 @@ const zhCN: Record<keyof typeof en, string> = {
   ...zhCnOrganizations,
   ...zhCnRating,
   ...zhCnWorker,
+  ...zhCnWorkerAvailability,
   ...zhCnWorkerAutoGrab,
   ...zhCnWorkerCredentials,
   ...zhCnIdentity,

@@ -58,10 +58,19 @@ export async function truncateAllTables(pool: Pool): Promise<void> {
   // worker_credentials 上面已清空；预置五行没有 test- 前缀。
   await pool.query("DELETE FROM credential_types WHERE id LIKE 'test-%'");
   // fee_rate_schedules（#2883）：只留迁移写入的 initial 行；PG 契约测试
-  // 追加的远期排期会让费率页「待生效」多出行。initial 行若已被早先没
-  // 保留本表的清表删掉，按 drizzle/0101 的原值补回（与 DEFAULT_FEE_RATES
-  // 一致），否则契约测试「初始行排第一」与费率页当前生效都会错。
-  await pool.query("DELETE FROM fee_rate_schedules WHERE id <> 'initial'");
+  // 追加的远期排期会让费率页「待生效」多出行。清法见 resetFeeRateSchedules。
+  await resetFeeRateSchedules(pool);
+}
+
+/**
+ * fee_rate_schedules 只追加（#3138，ADR 0033）：UPDATE / DELETE 被迁移
+ * 0112 的触发器拒绝，本表清数据只能 TRUNCATE（行级触发器不拦 TRUNCATE）。
+ * 清完立刻重插 initial（按 drizzle/0101 的原值，与 DEFAULT_FEE_RATES 一致，
+ * 若已在则不动），保证它是表里第一行——契约用例「初始行排第一」与费率页
+ * 当前生效都依赖它。
+ */
+export async function resetFeeRateSchedules(pool: Pool): Promise<void> {
+  await pool.query("TRUNCATE fee_rate_schedules");
   await pool.query(
     `INSERT INTO fee_rate_schedules (id, effective_from, service_fee_bps, service_fee_fixed, payment_fee_bps, payment_fee_fixed, created_by, created_at)
      VALUES ('initial', '1970-01-01T00:00:00Z'::timestamptz, 500, 0, 270, 30, NULL, '1970-01-01T00:00:00Z'::timestamptz)

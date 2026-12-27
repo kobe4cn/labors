@@ -2959,6 +2959,14 @@ describe("/worker/me 渲染：「我的 Credential」链接与提醒标记（#76
     ]);
   });
 
+  it("有进入「我的可工作时间」设置页的链接（#3164）：href 指向 /worker/me/availability", async () => {
+    const html = await renderWithCredentials();
+
+    expect(linkHrefsByName(html, "My availability")).toEqual([
+      "/worker/me/availability",
+    ]);
+  });
+
   it("中文界面：链接与标记都用字典文案（全角标点）", async () => {
     const html = await renderWithCredentials({ lang: "zh-CN" });
 

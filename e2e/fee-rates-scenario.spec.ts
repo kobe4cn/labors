@@ -23,6 +23,7 @@ import { expect, test, type BrowserContext, type Page } from "@playwright/test";
 
 import { formatDateTime, TIME_ZONE } from "../app/i18n/datetime";
 import { nzLocalToUtc } from "../app/i18n/nz-time";
+import { resetFeeRateSchedules } from "../scripts/reuse-db";
 import { pool, repo } from "./support/db";
 import { pngSize } from "./support/job-map";
 import { switchLang } from "./support/lang";
@@ -297,7 +298,7 @@ async function expectPngSize(
 
 /** 只留迁移的 initial 排期，exterior-washing 恢复预置费率 + 跟随全局。 */
 async function resetFeeRateState(): Promise<void> {
-  await pool.query("DELETE FROM fee_rate_schedules WHERE id <> 'initial'");
+  await resetFeeRateSchedules(pool);
   await pool.query(
     "UPDATE categories SET fee_bps = 500, fee_fixed = 30, fee_follows_global = true WHERE id = $1",
     [CATEGORY_ID],

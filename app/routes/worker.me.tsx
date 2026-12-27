@@ -759,6 +759,13 @@ export default function WorkerMePage() {
               {t(lang, "worker.me.credentialsAttention")}
             </span>
           )}
+          {/* 可工作时间入口（#3164）：每周时段在独立子页设置。 */}
+          <Link
+            to="/worker/me/availability"
+            className="font-semibold text-primary hover:underline"
+          >
+            {t(lang, "worker.me.availabilityLink")}
+          </Link>
           {/* Auto-Grab Rule 入口（#1907）：条件在独立子页设置。 */}
           <Link
             to="/worker/me/auto-grab"

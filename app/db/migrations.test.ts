@@ -685,21 +685,21 @@ describe("迁移白名单只放行 0102 的那一句 UPDATE（#2884，仍是默�
   });
 });
 
-describe("迁移白名单只放行 0112 的两句回填 UPDATE（#3151，边界已过的存量行视为已推）", () => {
+describe("迁移白名单只放行 0113 的两句回填 UPDATE（#3151，边界已过的存量行视为已推）", () => {
   const favorite =
     'UPDATE "job_open_phases" SET "favorite_pushed_at" = "favorite_until" WHERE "favorite_until" <= now();';
   const priority =
     'UPDATE "job_open_phases" SET "priority_pushed_at" = "priority_until" WHERE "priority_until" <= now();';
 
-  it("两句在 0112_ 文件里放行", () => {
+  it("两句在 0113_ 文件里放行", () => {
     expect(
-      forbiddenIn("0112_anything.sql", `${favorite}--> statement-breakpoint\n${priority}`),
+      forbiddenIn("0113_anything.sql", `${favorite}--> statement-breakpoint\n${priority}`),
     ).toEqual([]);
   });
 
   it("同一句换一个文件名就失败", () => {
     for (const sql of [favorite, priority]) {
-      const violations = forbiddenIn("0113_next_one.sql", sql);
+      const violations = forbiddenIn("0114_next_one.sql", sql);
       expect(violations.length).toBeGreaterThan(0);
       expect(violations.join("；")).toContain("UPDATE");
     }
@@ -711,13 +711,13 @@ describe("迁移白名单只放行 0112 的两句回填 UPDATE（#3151，边界�
       favorite.replace('"favorite_pushed_at" =', '"favorite_until" ='),
       favorite.replace('= "favorite_until" WHERE', '= "priority_until" WHERE'),
     ]) {
-      expect(forbiddenIn("0112_anything.sql", sql).length).toBeGreaterThan(0);
+      expect(forbiddenIn("0113_anything.sql", sql).length).toBeGreaterThan(0);
     }
   });
 
-  it("真实的 0112 迁移确实依赖白名单：两句 UPDATE 都在加列之后", () => {
-    const files = migrationFiles().filter((name) => name.startsWith("0112_"));
-    expect(files, "drizzle/ 下应有且只有一个 0112_ 迁移").toHaveLength(1);
+  it("真实的 0113 迁移确实依赖白名单：两句 UPDATE 都在加列之后", () => {
+    const files = migrationFiles().filter((name) => name.startsWith("0113_"));
+    expect(files, "drizzle/ 下应有且只有一个 0113_ 迁移").toHaveLength(1);
     const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
     expect(forbiddenIn(files[0], sql)).toEqual([]);
     expect(
@@ -748,6 +748,25 @@ describe("audit_log 迁移：只插入触发器与保存期限注释（#3098）"
     expect(sql).toContain("CREATE FUNCTION audit_log_append_only()");
     expect(sql).toMatch(
       /CREATE TRIGGER audit_log_append_only_trigger\s*\n\s*BEFORE UPDATE OR DELETE ON audit_log\s*\n\s*FOR EACH ROW/,
+    );
+  });
+});
+
+describe("fee_rate_schedules 迁移：只追加触发器（#3138，ADR 0033）", () => {
+  const files = migrationFiles().filter((name) => name.startsWith("0112_"));
+
+  it("drizzle 下有且只有一个 0112 迁移", () => {
+    expect(files, "drizzle/ 下应有且只有一个 0112_ 迁移").toHaveLength(1);
+  });
+
+  it("报错文本与触发器结构都在迁移里（触发器在迁移手写，不进快照，只能这样锁住）", () => {
+    const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
+    // 只追加触发器的报错文本（PG 用例另行断言 UPDATE / DELETE 都被拒）
+    expect(sql).toContain("fee_rate_schedules is append-only");
+    // 触发器函数与触发器名，且同时挂在 UPDATE 和 DELETE 上
+    expect(sql).toContain("CREATE FUNCTION fee_rate_schedules_append_only()");
+    expect(sql).toMatch(
+      /CREATE TRIGGER fee_rate_schedules_append_only_trigger\s*\n\s*BEFORE UPDATE OR DELETE ON fee_rate_schedules\s*\n\s*FOR EACH ROW/,
     );
   });
 });
