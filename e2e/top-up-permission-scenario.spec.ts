@@ -13,6 +13,11 @@
 // 由 #2353 的用例覆盖，本票按场景只断英文（两个账号都是本文件专用新号，
 // users.lang 为空默认英文，不切语言）。
 //
+// #3021（R5-18）扩这里：确认框在待补付金额之外再写明放弃后的价格
+// （= 加价前的现价），并按验收在 iPhone 15（393×852@DPR3）与
+// Pixel 8（412×915@DPR2.625）各截一张弹窗挂附件（沿用 admin 登录态，
+// 每台机型新开 context，写法同 refund-notification 的机型循环）。
+//
 // 账号：+64210002354（admin）、+64210002355（Member），不与别的文件共用
 // （发码 60 秒限频，每个账号整场只登录一次；…352、…353 已被 main-flow
 // 占用）。种子没有可复用的 requester-2，requester-1 被 main-flow 占用，
@@ -39,6 +44,12 @@ const NEW_PRICE_CENTS = 15000;
 const TOP_UP_AMOUNT_CENTS = 3000;
 const TOP_UP_FEE_CENTS = 150;
 
+// #3021 验收的两台手机（写法同 refund-registration-mobile 的 DEVICES）。
+const DEVICES = [
+  { key: "iphone15", viewport: { width: 393, height: 852 }, dpr: 3 },
+  { key: "pixel8", viewport: { width: 412, height: 915 }, dpr: 2.625 },
+] as const;
+
 const ADMIN = {
   phone: "+64210002354",
   role: "requester",
@@ -62,9 +73,10 @@ const topUpBadge = (page: Page, label: string) =>
 const listRow = (page: Page) =>
   page.getByRole("table").getByRole("row").filter({ hasText: JOB_TITLE });
 
-test("场景：admin 从「我的 Job」进待补付详情可付可放弃，无额度 Member 只见提示、付款页 404（#2354）", async ({
-  browser,
-}) => {
+test("场景：admin 从「我的 Job」进待补付详情可付可放弃，无额度 Member 只见提示、付款页 404（#2354）；确认框写明放弃后价格并截两机型弹窗（#3021）", async (
+  { browser },
+  testInfo,
+) => {
   // 建号查重再插（理由见文件头）。
   if ((await repo.getUserByPhone(ADMIN.phone)) === undefined) {
     await repo.createUser(ADMIN);
@@ -150,6 +162,44 @@ test("场景：admin 从「我的 Job」进待补付详情可付可放弃，无�
         .getByText("Top-up amount (incl. Service Fee and Payment Fee)")
         .locator(".."),
     ).toContainText("NZ$31.50");
+    // 放弃后价格（R5-18，#3021）：第二行写明放弃后恢复到的价格，等于
+    // 加价前的 Job 价格（publishE2eJob 固定 12000 分）。
+    await expect(
+      dialog.getByText("Job price after abandoning").locator(".."),
+    ).toContainText("NZ$120.00");
+
+    // 两机型弹窗截图（#3021 验收）：沿用 admin 登录态，每台机型新开
+    // context（写法同 refund-notification 的机型循环），打开同一个弹窗
+    // 按弹窗元素截图挂附件。
+    const storageState = await adminPage.context().storageState();
+    for (const device of DEVICES) {
+      const context = await browser.newContext({
+        baseURL: process.env.E2E_BASE_URL,
+        viewport: device.viewport,
+        deviceScaleFactor: device.dpr,
+        storageState,
+      });
+      try {
+        const shotPage = await context.newPage();
+        await shotPage.goto(`/requester/jobs/${job.id}`);
+        await shotPage.getByRole("button", { name: "Abandon top-up" }).click();
+        const shotDialog = shotPage.getByRole("dialog");
+        await expect(
+          shotDialog.getByRole("heading", { name: "Abandon this top-up?" }),
+        ).toBeVisible();
+        const file = testInfo.outputPath(
+          `abandon-topup-dialog-3021-${device.key}.png`,
+        );
+        await shotDialog.screenshot({ path: file });
+        await testInfo.attach(`abandon-topup-dialog-3021-${device.key}`, {
+          path: file,
+          contentType: "image/png",
+        });
+      } finally {
+        await context.close();
+      }
+    }
+
     await dialog.getByRole("button", { name: "Cancel" }).click();
     await expect(dialog).toHaveCount(0);
     expect((await repo.getTopUp(topUp.id))?.status).toBe("pending");

@@ -299,8 +299,14 @@ describe("/requester/jobs/new 渲染：Category 选择器与合计卡（#305）"
     });
 
     expect(html).toContain("NZ$0.00");
-    // 没选 Category：支付手续费没有费率可算，行不显示（合计 = 原价）。
-    expect(html).not.toContain("Payment Fee");
+    // 没选 Category：支付手续费没有费率可算，合计卡不显示支付手续费行
+    //（合计 = 原价）。按 PriceBreakdown 的行标签 span 断言——价格 help
+    // 提示里也出现 Payment Fee 一词（R5-12，#3021），整页 not.toContain
+    // 会误伤。
+    expect(
+      html.match(/<span class="text-muted-foreground">Payment Fee<\/span>/g) ??
+        [],
+    ).toHaveLength(0);
   });
 
   it("errors.categoryId = required：Category 字段下显示 category.error.required 文案", () => {
@@ -2097,5 +2103,48 @@ describe("/requester/jobs/new 渲染：确认步骤照片与照片错误回显�
     expect(paragraphTexts(html)).not.toContain(
       "Photos are attached at the review step — go to review and choose your photos again.",
     );
+  });
+});
+
+// 价格提示（R5-12，#3021）：价格输入框下方的 help 提示写明 Service Fee
+// 与 Payment Fee 都另计——下方合计卡已经把两项费用单列（#2993），提示
+// 不再只提 Service Fee。按 Field 的 help 段落（id 后缀 -help）与 label
+// 配对断言（写法同送货字段的格式提示）；旧文案整页不再出现。
+describe("/requester/jobs/new 渲染：价格提示两项费用另计（R5-12，#3021）", () => {
+  /** 按可见 label 文本找字段控件的 id（写法同送货字段的用例）。 */
+  function fieldIdByLabel(html: string, label: string): string {
+    const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const id = html.match(
+      new RegExp(`<label[^>]*for="([^"]+)"[^>]*>${escaped}</label>`),
+    )?.[1];
+    if (!id) throw new Error(`label not found in html: ${label}`);
+    return id;
+  }
+
+  /** 价格字段的 help 段落内容：先按 label 找控件 id，再截取
+   *  `<p id="{id}-help">` 到 `</p>`。找不到直接抛错。 */
+  function priceHelpText(html: string, label: string): string {
+    const id = fieldIdByLabel(html, label);
+    const helpStart = html.indexOf(`<p id="${id}-help"`);
+    expect(helpStart, "价格字段的 help 段落没渲染").toBeGreaterThanOrEqual(0);
+    return html.slice(helpStart, html.indexOf("</p>", helpStart));
+  }
+
+  it("en：价格 help 写明 Service Fee 与 Payment Fee 都另计，旧文案不再出现", () => {
+    const html = renderNewJob(true, "en", { errors: {} });
+
+    expect(priceHelpText(html, "Job price")).toContain(
+      "The worker receives this amount. The Service Fee and Payment Fee are charged on top.",
+    );
+    expect(html).not.toContain("The Service Fee is charged on top");
+  });
+
+  it("zh-CN：提示写明平台服务费与支付手续费都另计，旧文案不再出现", () => {
+    const html = renderNewJob(true, "zh-CN", { errors: {} });
+
+    expect(priceHelpText(html, "工单价格")).toContain(
+      "工人拿到这笔金额，平台服务费和支付手续费在此之上另收。",
+    );
+    expect(html).not.toContain("平台服务费在此之上另收");
   });
 });

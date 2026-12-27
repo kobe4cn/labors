@@ -3357,6 +3357,17 @@ export default function RequesterJobDetailPage() {
                     </span>
                     <Money cents={pendingTopUp.totalCents} lang={lang} />
                   </div>
+                  {/* 放弃后价格（R5-18，#3021）：Job 恢复到的价格——当前
+                      已付的 jobPriceCents，不随这笔待补付变。 */}
+                  <div className="mt-1.5 flex items-baseline justify-between gap-4">
+                    <span>
+                      {t(
+                        lang,
+                        "requester.jobDetail.topUp.abandon.priceAfter",
+                      )}
+                    </span>
+                    <Money cents={jobPriceCents} lang={lang} />
+                  </div>
                 </ConfirmDialog>
               )}
             </div>
