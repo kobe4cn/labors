@@ -450,6 +450,26 @@ test.describe.serial("打款走通检查", () => {
           });
           await expect(runButton).toBeEnabled();
           const payoutsBefore = await repo.listPayouts();
+          // PERM-047（#3092）：同源 finance 会话下不带 intent 的 POST
+          //（空请求体、空表单、JSON、text/plain、未知 intent）一律 400，
+          // 不生成批次；只有确认弹窗显式 intent=runPayout 才打款。
+          const probeStatuses = await operator.evaluate(async () => {
+            const post = (body?: BodyInit, headers?: HeadersInit) =>
+              fetch("/operator/payouts", { method: "POST", body, headers }).then(
+                (response) => response.status,
+              );
+            return [
+              await post(),
+              await post(new URLSearchParams()),
+              await post(JSON.stringify({ intent: "runPayout" }), {
+                "content-type": "application/json",
+              }),
+              await post("intent=runPayout", { "content-type": "text/plain" }),
+              await post(new URLSearchParams({ intent: "bogus" })),
+            ];
+          });
+          expect(probeStatuses).toEqual([400, 400, 400, 400, 400]);
+          expect(await repo.listPayouts()).toHaveLength(payoutsBefore.length);
           await runButton.click();
           const dialog = operator.getByRole("dialog");
           await expect(dialog).toBeVisible();
