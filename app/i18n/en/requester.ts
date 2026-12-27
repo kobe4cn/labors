@@ -478,6 +478,21 @@ export default {
   "requester.jobDetail.refundShortfall.title": "Refund shortfall",
   "requester.jobDetail.refundShortfall.line":
     "Refunded {refunded}; {shortfall} will not be refunded automatically.",
+  // Variation 退款卡（#3049，#3015 拆 2/4）：开始前放弃退回的 Variation
+  // 三项与合计，按每次放弃一组。行标签沿用 Variation 一节的口径（追加
+  // 金额、追加 Service Fee 分列，ADR 0004）；每行按网关结果显示已退 /
+  // 处理中（#2975：failed / canceled 算处理中），差额终态另标不自动退
+  //（#2335）。合计行复用上面的 refundTotal。
+  "requester.jobDetail.variationRefund.title": "Variation refunds",
+  "requester.jobDetail.variationRefund.amountLabel": "Additional amount",
+  "requester.jobDetail.variationRefund.serviceFeeLabel":
+    "Additional Service Fee",
+  "requester.jobDetail.variationRefund.paymentFeeLabel":
+    "Additional payment fee",
+  "requester.jobDetail.variationRefund.refundedLabel": "Refunded",
+  "requester.jobDetail.variationRefund.processingLabel": "Refund processing",
+  "requester.jobDetail.variationRefund.notAutoRefundedLabel":
+    "Will not be refunded automatically",
   // Grab 后取消的金额卡（#893）：金额全部取自账本，不用「结算」
   // （GLOSSARY 把 Settlement 列为 Avoid）；标题不含 "Refunded"，
   // e2e 靠它断言退款区出现 0 次。分行展示，不加合计（ADR 0004 第 4 条）。
@@ -557,6 +572,10 @@ export default {
     "Approving additional payment online isn't available yet. You can reject it, or use Chat to talk it through with the worker.",
   "requester.jobDetail.variation.approvedSection":
     "Approved variations (charged separately, not included in the total above)",
+  // 已因开始前放弃而退款的那笔 Variation 的行标签（#3049）：金额与
+  // 小计口径不变（#3014 只算当前 Assignment），标签只说明这笔已退款。
+  "requester.jobDetail.variation.refundedByAbandonment":
+    "Refunded (worker abandoned before start)",
   "requester.jobDetail.variation.rejected": "Rejected",
   // 批准 / 拒绝撞上状态变化（409）的冲突文案（含满 2 小时视为已拒绝）。
   "requester.jobDetail.variation.conflict":

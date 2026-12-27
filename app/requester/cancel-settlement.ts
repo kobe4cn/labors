@@ -11,6 +11,11 @@
 import type { LedgerEntry } from "../core/ledger";
 import type { Cents } from "../core/money";
 import type { Assignment, Job } from "../core/ports";
+import {
+  ABANDONMENT_VARIATION_MEMO,
+  ABANDONMENT_VARIATION_PAYMENT_FEE_MEMO,
+  ABANDONMENT_VARIATION_SERVICE_FEE_MEMO,
+} from "../core/abandonment-variation-refund";
 
 /** 退款卡一行的金额与对应退款分录的 id（#1872）。分录查不到时 id 是
  *  undefined（金额仍有值），#1852 部分 4 按网关结果对账时没有分录可指。 */
@@ -158,6 +163,70 @@ export function abandonmentRefundLine(
   return entry === undefined
     ? null
     : { cents: entry.amount, ledgerEntryId: entry.id };
+}
+
+/** 开始前放弃退回的 Variation 三项（#3049）：一次放弃一组，at 是放弃
+ *  时刻（与 Assignment.abandonedAt 同一个 now，见 marketplace/assignments
+ *  的 abandon）。某项为 0 时 #3048 不写分录，对应行是 null；页面不显示
+ *  该行。 */
+export interface AbandonmentVariationRefundGroup {
+  readonly at: Date;
+  readonly amount: RefundCardLine | null;
+  readonly serviceFee: RefundCardLine | null;
+  readonly paymentFee: RefundCardLine | null;
+}
+
+/**
+ * 本 Job 账本里开始前放弃退回的 Variation 三项（#3049、#3015 拆 2/4）：
+ * 只取本 Job、memo **精确等于** abandonment-variation-refund 的三个
+ * Abandonment memo 的分录（"Refund" / "Refund Secured Amount" 等取消与
+ * 降价退款、开工后放弃的 "Refund Secured Amount (Abandonment)" 都不是
+ * 精确匹配，不会混进来）。按分录 at 分组（#3048 每次放弃用同一个 now
+ * 写三条），组按 at 升序；同一时刻同 memo 出现多条时取最后一条（口径同
+ * abandonmentRefundLine 的 .at(-1)，写侧每次放弃每项至多一条）。
+ */
+export function abandonmentVariationRefundGroups(
+  jobId: string,
+  ledger: readonly LedgerEntry[],
+): AbandonmentVariationRefundGroup[] {
+  const memoByLine = [
+    { memo: ABANDONMENT_VARIATION_MEMO, line: "amount" as const },
+    { memo: ABANDONMENT_VARIATION_SERVICE_FEE_MEMO, line: "serviceFee" as const },
+    { memo: ABANDONMENT_VARIATION_PAYMENT_FEE_MEMO, line: "paymentFee" as const },
+  ];
+  const entriesByAt = new Map<
+    number,
+    Partial<Record<"amount" | "serviceFee" | "paymentFee", LedgerEntry>>
+  >();
+  for (const candidate of ledger) {
+    if (candidate.jobId !== jobId) {
+      continue;
+    }
+    const line = memoByLine.find(
+      ({ memo }) => candidate.memo === memo,
+    )?.line;
+    if (line === undefined) {
+      continue;
+    }
+    const at = candidate.at.getTime();
+    const group = entriesByAt.get(at) ?? {};
+    group[line] = candidate;
+    entriesByAt.set(at, group);
+  }
+  return [...entriesByAt.entries()]
+    .sort(([a], [b]) => a - b)
+    .map(([at, lines]) => {
+      const toLine = (entry: LedgerEntry | undefined): RefundCardLine | null =>
+        entry === undefined
+          ? null
+          : { cents: entry.amount, ledgerEntryId: entry.id };
+      return {
+        at: new Date(at),
+        amount: toLine(lines.amount),
+        serviceFee: toLine(lines.serviceFee),
+        paymentFee: toLine(lines.paymentFee),
+      };
+    });
 }
 
 /** 详情页「Refunded」区与 My jobs 列表两格共用的口径（#1872）：已取消、
