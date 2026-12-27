@@ -65,6 +65,9 @@ const zhCN: Record<keyof typeof enOperatorJobLedger, string> = {
   "operator.jobLedger.totals.title": "合计",
   "operator.jobLedger.totals.collected": "收款合计",
   "operator.jobLedger.totals.refunded": "退款合计",
+  // 失败 / 取消的网关退款金额，已从上面的退款合计里扣除（LEDG-005）；
+  // 为 0 时不显示。
+  "operator.jobLedger.totals.refundFailed": "退款失败合计",
   "operator.jobLedger.totals.paidToWorker": "付工人合计",
   "operator.jobLedger.totals.serviceFee": "平台服务费合计",
   "operator.jobLedger.totals.paymentFee": "支付手续费合计",

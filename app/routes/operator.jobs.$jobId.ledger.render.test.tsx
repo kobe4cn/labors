@@ -68,6 +68,7 @@ function otherMemoRows(): RowData[] {
 const ZERO_TOTALS: JobLedgerTotals = {
   collectedCents: 0,
   refundedCents: 0,
+  refundFailedCents: 0,
   paidToWorkerCents: 0,
   serviceFeeCents: 0,
   paymentFeeCents: 0,
@@ -274,6 +275,7 @@ describe("/operator/jobs/:jobId/ledger 渲染：支付手续费（#2995）", () 
     // + 服务费 600 + 手续费 440 = 15040。
     collectedCents: 15040,
     refundedCents: 440,
+    refundFailedCents: 0,
     paidToWorkerCents: 0,
     serviceFeeCents: 600,
     paymentFeeCents: 440,
@@ -310,5 +312,69 @@ describe("/operator/jobs/:jobId/ledger 渲染：支付手续费（#2995）", () 
     expect(dl).toMatch(/Payment fee[\s\S]*?NZ\$4\.40/);
     expect(dl).toMatch(/Collected[\s\S]*?NZ\$150\.40/);
     expect(dl).toMatch(/Refunded to requester[\s\S]*?NZ\$4\.40/);
+  });
+});
+
+describe("/operator/jobs/:jobId/ledger 渲染：合计区的退款失败行（LEDG-005）", () => {
+  // J6 场景的缩减版：一条网关退款 failed 的退款行，金额全额进失败合计、
+  // 已退合计不含它。
+  const failedRows = failedRefundRows(
+    {
+      state: "failed",
+      refundedCents: 0,
+      processingCents: 0,
+      notAutoRefundedCents: 0,
+      failedCents: 12000,
+    },
+    "lf-1",
+  );
+  const failedTotals: JobLedgerTotals = {
+    collectedCents: 14400,
+    refundedCents: 0,
+    refundFailedCents: 12000,
+    paidToWorkerCents: 3000,
+    serviceFeeCents: 2400,
+    paymentFeeCents: 0,
+  };
+
+  it("zh-CN：失败合计 > 0 时有 退款失败合计 行与金额", () => {
+    const html = renderPage("zh-CN", { rows: failedRows, totals: failedTotals });
+
+    // 合计卡存在（dl 全页唯一），失败合计行按元素断言。
+    const dl = html.match(/<dl[\s\S]*?<\/dl>/)?.[0] ?? "";
+    expect(dl).not.toBe("");
+    expect(dl).toMatch(/<dt[^>]*>退款失败合计<\/dt>/);
+    expect(dl).toMatch(/退款失败合计[\s\S]*?NZ\$120\.00/);
+    // 已退合计不含失败金额：同一张卡里退款合计是 NZ$0.00。
+    expect(dl).toMatch(/退款合计[\s\S]*?NZ\$0\.00/);
+  });
+
+  it("en：失败合计 > 0 时有 Refund failed 行与金额", () => {
+    const html = renderPage("en", { rows: failedRows, totals: failedTotals });
+
+    const dl = html.match(/<dl[\s\S]*?<\/dl>/)?.[0] ?? "";
+    expect(dl).not.toBe("");
+    expect(dl).toMatch(/<dt[^>]*>Refund failed<\/dt>/);
+    expect(dl).toMatch(/Refund failed[\s\S]*?NZ\$120\.00/);
+    expect(dl).toMatch(/Refunded to requester[\s\S]*?NZ\$0\.00/);
+  });
+
+  it("zh-CN：失败合计为 0 时不渲染该行（合计卡本身存在）", () => {
+    const html = renderPage("zh-CN", { rows: failedRows, totals: { ...failedTotals, refundedCents: 12000, refundFailedCents: 0 } });
+
+    // 否定断言前先确认合计卡存在且唯一：dl 一处、退款合计行在。
+    expect(html.match(/<dl/g) ?? []).toHaveLength(1);
+    const dl = html.match(/<dl[\s\S]*?<\/dl>/)?.[0] ?? "";
+    expect(dl).toMatch(/<dt[^>]*>退款合计<\/dt>/);
+    expect(dl).not.toContain("退款失败合计");
+  });
+
+  it("en：失败合计为 0 时不渲染该行（合计卡本身存在）", () => {
+    const html = renderPage("en", { rows: failedRows, totals: { ...failedTotals, refundedCents: 12000, refundFailedCents: 0 } });
+
+    expect(html.match(/<dl/g) ?? []).toHaveLength(1);
+    const dl = html.match(/<dl[\s\S]*?<\/dl>/)?.[0] ?? "";
+    expect(dl).toMatch(/<dt[^>]*>Refunded to requester<\/dt>/);
+    expect(dl).not.toContain("Refund failed");
   });
 });

@@ -299,6 +299,7 @@ describe("/operator/jobs/:jobId/ledger loader：权限门禁", () => {
     expect(data.totals).toEqual({
       collectedCents: 16800,
       refundedCents: 5400,
+      refundFailedCents: 0,
       paidToWorkerCents: 9000,
       serviceFeeCents: 2400,
       paymentFeeCents: 0,
@@ -471,8 +472,10 @@ describe("/operator/jobs/:jobId/ledger loader：退款失败（#2999）", () => 
       notAutoRefundedCents: 0,
       failedCents: 5400,
     });
-    // 退款失败不计入已退 / 待派发两格，合计照旧按分录方向（#2822 口径）。
-    expect(data.totals.refundedCents).toBe(5400);
+    // 退款失败不计入已退 / 待派发两格，合计同口径（LEDG-005）：已退
+    // 不含失败金额，单列失败合计。
+    expect(data.totals.refundedCents).toBe(0);
+    expect(data.totals.refundFailedCents).toBe(5400);
   });
 
   it("原路径 failed 作废后重新派发成功：作废记录不显示，下发已退", async () => {
