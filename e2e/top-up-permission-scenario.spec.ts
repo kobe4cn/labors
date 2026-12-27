@@ -34,6 +34,7 @@ import { assertCents } from "../app/core/money";
 
 import { repo } from "./support/db";
 import { cancelE2eJob, publishE2eJob } from "./support/flow";
+import { pngSize } from "./support/job-map";
 import { login } from "./support/login";
 
 const JOB_TITLE = "E2E top-up permission scenario job";
@@ -190,7 +191,13 @@ test("场景：admin 从「我的 Job」进待补付详情可付可放弃，无�
         const file = testInfo.outputPath(
           `abandon-topup-dialog-3021-${device.key}.png`,
         );
-        await shotDialog.screenshot({ path: file });
+        await shotPage.screenshot({ path: file });
+        // 整屏截图，物理像素 = 视口 × DPR（同 refund-notification）。
+        const size = await pngSize(file);
+        expect(size.width).toBe(Math.round(device.viewport.width * device.dpr));
+        expect(size.height).toBe(
+          Math.round(device.viewport.height * device.dpr),
+        );
         await testInfo.attach(`abandon-topup-dialog-3021-${device.key}`, {
           path: file,
           contentType: "image/png",

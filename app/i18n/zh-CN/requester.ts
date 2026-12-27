@@ -64,6 +64,8 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.postJob.field.price": "工单价格",
   "requester.postJob.field.price.help":
     "工人拿到这笔金额，平台服务费和支付手续费在此之上另收。",
+  "requester.postJob.field.price.helpNoPaymentFee":
+    "工人拿到这笔金额，平台服务费在此之上另收。",
   "requester.postJob.field.date": "日期",
   "requester.postJob.field.date.help": "时间均为新西兰本地时间。",
   "requester.postJob.field.start": "开始时间",

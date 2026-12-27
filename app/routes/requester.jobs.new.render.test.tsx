@@ -2147,4 +2147,45 @@ describe("/requester/jobs/new 渲染：价格提示两项费用另计（R5-12，
     );
     expect(html).not.toContain("平台服务费在此之上另收");
   });
+
+  // 所选 Category 不收支付手续费（#3142 的 off 模式，快照 0/0）：提示
+  // 不提支付手续费，回到只提平台服务费的写法。
+  const OFF_CATEGORY = {
+    categories: [
+      {
+        id: "plumbing",
+        name: "Plumbing",
+        serviceFeeRate: { bps: 500, fixed: 30 },
+        paymentFeeRate: { bps: 0, fixed: 0 },
+      },
+    ],
+  };
+
+  it("en：所选 Category 不收支付手续费时提示不提 Payment Fee", () => {
+    const html = renderNewJob(
+      true,
+      "en",
+      { errors: {}, values: { categoryId: "plumbing", price: "150" } },
+      OFF_CATEGORY,
+    );
+
+    expect(priceHelpText(html, "Job price")).toContain(
+      "The worker receives this amount. The Service Fee is charged on top.",
+    );
+    expect(html).not.toContain("Payment Fee");
+  });
+
+  it("zh-CN：所选 Category 不收支付手续费时提示不提支付手续费", () => {
+    const html = renderNewJob(
+      true,
+      "zh-CN",
+      { errors: {}, values: { categoryId: "plumbing", price: "150" } },
+      OFF_CATEGORY,
+    );
+
+    expect(priceHelpText(html, "工单价格")).toContain(
+      "工人拿到这笔金额，平台服务费在此之上另收。",
+    );
+    expect(html).not.toContain("支付手续费");
+  });
 });
