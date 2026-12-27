@@ -145,6 +145,10 @@ export default {
   "identity.grab.visaExpiresBeforeJob":
     "你的签证将于 {date} 到期，早于这张单时间窗口的结束日。",
   "identity.grab.link": "去身份核验",
+  // 工作权利（签证）过期单独成受限原因（#3029，R5-08）：已核验但签证
+  // 过期的 Worker 不再提示核验身份；链接去核验页更新工作权利。
+  "identity.grab.workRightsExpired": "你的工作权利已过期，请更新签证信息后再抢单。",
+  "identity.grab.workRightsLink": "去更新工作权利",
   // ── 抢单列表横幅与「我的」页入口（#2520） ──
   "identity.banner.none": "完成身份核验后即可抢单。",
   "identity.banner.pending": "你的身份核验正在审核，通过后即可抢单。",

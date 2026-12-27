@@ -60,6 +60,7 @@ import {
 import {
   IDENTITY_EXPIRED_ON,
   IDENTITY_VALID_UNTIL,
+  type SeedWorkRights,
 } from "../test/identity-fixtures";
 import { formatDateTime } from "../i18n/datetime";
 
@@ -1610,6 +1611,78 @@ describe("/worker/jobs/:jobId loader：不能 Grab 的原因事先评估（#746�
       ),
     ).toHaveLength(1);
   });
+
+  // #3029（R5-08）：工作权利（签证）过期的已核验 Worker 单独成受限原因
+  // workRightsExpired，不再误报 identityUnverified；已核验但从未提交工作
+  // 权利的（存量只核身份，#2751 之前的记录）仍报 identityUnverified。
+  // loader（页面请求与 .data 同价）下发同码，直接 POST 409 同码，Job 仍
+  // open、无 Assignment。没建过任何核验记录的「未提交」用例在 #2519 的
+  // it.each 里。
+  const WORK_RIGHTS_CASES: {
+    name: string;
+    workRights: SeedWorkRights;
+    expected: "workRightsExpired" | "identityUnverified";
+  }[] = [
+    {
+      name: "签证已过期",
+      // 证件有效期仍远期，只有签证到期日早已过去：currentWorkRights 查
+      // 不到有效记录，靠 workRightsStatusFrom 区分出 expired。
+      workRights: {
+        type: "open_work_visa",
+        visaExpiresOn: IDENTITY_EXPIRED_ON,
+      },
+      expected: "workRightsExpired",
+    },
+    {
+      name: "已核验但从未提交工作权利（存量空列）",
+      workRights: null,
+      expected: "identityUnverified",
+    },
+  ];
+  it.each(WORK_RIGHTS_CASES)(
+    "$name（#3029）：loader 下发 $expected，直接 POST 409 同码，Job 仍 open、无 Assignment",
+    async ({ workRights, expected }) => {
+      const { detail, commitLogin } = await loadRoutes();
+      const repo = workerRouteState.repo!;
+      await seedWorkerRouteUsers(repo);
+      // 清掉 beforeEach 给 worker-1 的默认公民记录，只留本用例要的这条。
+      workerRouteState.identityStore = undefined;
+      await seedVerifiedIdentity("worker-1", IDENTITY_VALID_UNTIL, workRights);
+      const target = await seedOpenJob(repo);
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      for (const url of [
+        `http://x/worker/jobs/${target.id}`,
+        `http://x/worker/jobs/${target.id}.data`,
+      ]) {
+        const result = (await detail.loader({
+          request: new Request(url, { headers: { Cookie: cookie } }),
+          params: { jobId: target.id },
+          context: {},
+        } as Route.LoaderArgs)) as Record<string, unknown>;
+        expect(result.grabBlocker).toBe(expected);
+        expect(result.missing).toBe(null);
+        expect(result.visaExpiresOn).toBe(null);
+      }
+
+      for (const args of [
+        actionArgs(target.id, { Cookie: cookie }, { form: GRAB_FORM }),
+        actionDataArgs(target.id, cookie, GRAB_FORM),
+      ]) {
+        const result = (await detail.action(args)) as {
+          data: Record<string, unknown>;
+          init: ResponseInit;
+        };
+        expect(result.init.status).toBe(409);
+        expect(result.data).toEqual({ grabRejected: expected });
+      }
+      const jobs = await repo.listJobs();
+      expect(jobs.find((row) => row.id === target.id)?.status).toBe("open");
+      expect(
+        (await repo.listAssignments()).filter((a) => a.jobId === target.id),
+      ).toHaveLength(0);
+    },
+  );
 
   it("已被抢走（非 open）：grabBlocker 是 null（没有「不能 Grab 的原因」可显示）", async () => {
     const { detail, commitLogin } = await loadRoutes();

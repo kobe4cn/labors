@@ -4,6 +4,7 @@
 // （Operator 详情 loader 用），不放进任何共享 loader 或命令，也不做
 // 模块级缓存（Web 多实例约定）。
 import type { DisputeRecord, Disputes } from "../core/dispute";
+import type { WarrantyClaimStore } from "../core/warranty-claim";
 import type {
   Assignment,
   AssignmentStatus,
@@ -144,15 +145,18 @@ function noShowOverturnedAtOf(
 /**
  * 拼运营详情。Job 不存在返回 undefined（路由据此 404）。只读查询，互相
  * 独立的四路并行读；Worker 一路要再查用户与 Tier，串在后面。disputes
- * 用于 No-show 申诉裁定（#2735）：每条带 noShowAt 的 Assignment 一次
- * get（#2821 的事件记录要列出每条的撤销），条数受重新放出次数限制，
- * 与全表数据量无关（#1101）。
+ * 用于 No-show 申诉裁定（#2735）与 Dispute 事件行（#3024）：每条带
+ * noShowAt 或 disputedAt 的 Assignment 一次 get（#2821 的事件记录要列出
+ * 每条的撤销），条数受重新放出次数与 Dispute 次数限制，与全表数据量
+ * 无关（#1101）。warrantyClaims 用于返修申请事件行（#3024）：传了才按
+ * 本 Job 的 Assignment 逐条 listByAssignment，不传不查（既有调用方不动）。
  */
 export async function loadOperatorJobDetail(
   repo: OperatorJobDetailRepo,
   jobId: string,
   now: Date,
   disputes: Pick<Disputes, "get">,
+  warrantyClaims?: Pick<WarrantyClaimStore, "listByAssignment">,
 ): Promise<OperatorJobDetail | undefined> {
   const job = await repo.getJob(jobId);
   if (job === undefined) {
@@ -181,24 +185,50 @@ export async function loadOperatorJobDetail(
     )
     .sort((a, b) => a.noShowAt.getTime() - b.noShowAt.getTime());
   const latestNoShow = noShowAssignments.at(-1);
-  const [workerUser, noShowRecord, ...earlierNoShowRecords] = await Promise.all([
+  // Dispute 记录（#2735/#3024）：撤销裁定与 Dispute 事件行都按单记，每条
+  // 带 noShowAt 或 disputedAt 的 Assignment 一次 get。两类单不重叠（申诉
+  // 单已 withdrawn），同一 Assignment 至多一条记录；同一 id 只取一次。
+  const disputeFetchIds = [
+    ...new Set(
+      assignments
+        .filter(
+          (a) =>
+            a.jobId === jobId &&
+            (a.noShowAt !== undefined || a.disputedAt !== undefined),
+        )
+        .map((a) => a.id),
+    ),
+  ];
+  const [workerUser, disputeRecords] = await Promise.all([
     assignment === undefined
       ? undefined
       : repo.getUser(assignment.workerId),
-    latestNoShow === undefined ? undefined : disputes.get(latestNoShow.id),
-    ...noShowAssignments.slice(0, -1).map((a) => disputes.get(a.id)),
+    Promise.all(disputeFetchIds.map((id) => disputes.get(id))),
   ]);
-  const noShowOverturnedAt = noShowOverturnedAtOf(noShowRecord);
-  // 事件记录（#2821）：按 Assignment 归并撤销时刻。误判成立只认
-  // noShowOverturnedAtOf 的口径（fail-closed，#2729）。
-  const overturnedAtById = new Map<string, Date>();
-  for (const record of [noShowRecord, ...earlierNoShowRecords]) {
-    if (record === undefined) {
-      continue;
+  const disputeRecordById = new Map<string, DisputeRecord>();
+  for (const [index, record] of disputeRecords.entries()) {
+    if (record !== undefined) {
+      disputeRecordById.set(disputeFetchIds[index]!, record);
     }
+  }
+  const noShowRecord =
+    latestNoShow === undefined
+      ? undefined
+      : disputeRecordById.get(latestNoShow.id);
+  const noShowOverturnedAt = noShowOverturnedAtOf(noShowRecord);
+  // 事件记录（#2821/#3024）：按 Assignment 归并——撤销时刻（误判成立只认
+  // noShowOverturnedAtOf 的口径，fail-closed，#2729）与 Dispute 记录本身
+  //（noShow 申诉不算 Dispute 事件行，它的判定与撤销已由 noShow /
+  // noShowOverturned 事件表达）。
+  const overturnedAtById = new Map<string, Date>();
+  const disputeById = new Map<string, DisputeRecord>();
+  for (const record of disputeRecordById.values()) {
     const at = noShowOverturnedAtOf(record);
     if (at !== undefined) {
       overturnedAtById.set(record.assignmentId, at);
+    }
+    if (record.kind !== "noShow") {
+      disputeById.set(record.assignmentId, record);
     }
   }
   const noShow: OperatorJobNoShow | undefined =
@@ -246,12 +276,27 @@ export async function loadOperatorJobDetail(
       locationViews.set(a.id, views);
     }
   }
+  // 返修申请（#3024）：每条本 Job 的 Assignment 一次 listByAssignment
+  //（一张单至多几条）；没传就不查，时间线按空表拼。
+  const claimsById =
+    warrantyClaims === undefined
+      ? undefined
+      : new Map(
+          await Promise.all(
+            jobAssignments.map(
+              async (a) =>
+                [a.id, await warrantyClaims.listByAssignment(a.id)] as const,
+            ),
+          ),
+        );
   const events = jobEventTimeline(
     job,
     jobAssignments,
     ledger,
     overturnedAtById,
     locationViews,
+    disputeById,
+    claimsById,
   );
   const address = joinedAddress({
     street: job.addressStreet,

@@ -1150,6 +1150,69 @@ describe("/worker/jobs/:jobId 渲染：身份核验未通过（identityUnverifie
   );
 });
 
+describe("/worker/jobs/:jobId 渲染：工作权利过期（workRightsExpired，#3029）", () => {
+  // 已核验但签证过期不再提示核验身份：文案换成工作权利过期，链接仍指
+  // 向 /worker/identity（工作权利在核验页更新）；写法照 identityUnverified
+  // 的用例（renderToStaticMarkup 会把撇号转义成 &#x27;）。
+  const CASES: {
+    lang: Lang;
+    message: string;
+    linkText: string;
+    unverifiedMessage: string;
+  }[] = [
+    {
+      lang: "en",
+      message:
+        "Your work rights have expired. Update your visa information before grabbing jobs.",
+      linkText: "Update your work rights",
+      unverifiedMessage: "Verify your identity before you grab jobs.",
+    },
+    {
+      lang: "zh-CN",
+      message: "你的工作权利已过期，请更新签证信息后再抢单。",
+      linkText: "去更新工作权利",
+      unverifiedMessage: "抢单前请先完成身份核验。",
+    },
+  ];
+
+  it.each(CASES)(
+    "$lang：action 409 显示工作权利过期文案与去 /worker/identity 的链接，不提示核验身份",
+    ({ lang, message, linkText, unverifiedMessage }) => {
+      const html = renderDetail(DETAIL, lang, {
+        grabRejected: "workRightsExpired",
+      });
+
+      const alert = alertBlock(html);
+      expect(alert.match(/<p\b[^>]*>([^<]*)<\/p>/)?.[1]).toBe(message);
+      const links = identityLinks(alert);
+      expect(links).toHaveLength(1);
+      expect(links[0]).toContain(`>${linkText}</a>`);
+      expect(alert).not.toContain(unverifiedMessage);
+      expect(html.match(/<form[^>]*method="post"/g)).toHaveLength(1);
+      expect(html).not.toMatch(/<button[^>]*disabled/);
+    },
+  );
+
+  it.each(CASES)(
+    "$lang：loader 事先评估下发 workRightsExpired → 按钮禁用、无 form、同一条工作权利过期提示与链接",
+    ({ lang, message, linkText, unverifiedMessage }) => {
+      const html = renderDetail(
+        { ...DETAIL, grabBlocker: "workRightsExpired" },
+        lang,
+      );
+
+      const alert = alertBlock(html);
+      expect(alert.match(/<p\b[^>]*>([^<]*)<\/p>/)?.[1]).toBe(message);
+      const links = identityLinks(alert);
+      expect(links).toHaveLength(1);
+      expect(links[0]).toContain(`>${linkText}</a>`);
+      expect(alert).not.toContain(unverifiedMessage);
+      expect(disabledButtons(html)).toHaveLength(1);
+      expect(html).not.toContain("<form");
+    },
+  );
+});
+
 describe("/worker/jobs/:jobId 渲染：签证到期早于 Time Window 结束（visaExpiresBeforeJob，#2757）", () => {
   // 文案里 {date} 由页面按语言格式化（formatDayKey）填入；renderToStaticMarkup
   // 会把撇号转义成 &#x27;（照 identityUnverified 用例的写法）。

@@ -11896,9 +11896,13 @@ describe("手动 Grab 的身份核验门槛（#2519，ADR 0021）", () => {
   async function expectIdentityRejected(
     worker: Commands,
     jobId: string,
+    // #3029（R5-08）：工作权利（签证）过期的已核验 Worker 单独报
+    // workRightsExpired，不再归为 identityUnverified；其余未核验情形
+    // 仍报 identityUnverified。
+    expected: "identityUnverified" | "workRightsExpired" = "identityUnverified",
   ): Promise<void> {
     await expect(worker.grabBlockerFor(jobId)).resolves.toEqual({
-      code: "identityUnverified",
+      code: expected,
     });
     const rejection = await worker.grab(jobId).then(
       () => {
@@ -11908,7 +11912,7 @@ describe("手动 Grab 的身份核验门槛（#2519，ADR 0021）", () => {
     );
     expect(isGrabRejectedError(rejection)).toBe(true);
     if (isGrabRejectedError(rejection)) {
-      expect(rejection.code).toBe("identityUnverified");
+      expect(rejection.code).toBe(expected);
       expect(rejection.missing).toBeUndefined();
     }
   }
@@ -11974,10 +11978,11 @@ describe("手动 Grab 的身份核验门槛（#2519，ADR 0021）", () => {
       },
     },
     {
-      // #2756：证件仍有效但开放工签的签证到期日已过——工作权利失效。
-      name: "签证已过期（证件仍有效）",
+      // #3029：证件与签证都已过期——身份本身未核验，按优先级报
+      // identityUnverified，不报 workRightsExpired。
+      name: "证件与签证都已过期",
       seed: (store) =>
-        seedIdentityRecord(store, "worker-1", "verified", IDENTITY_VALID_UNTIL, {
+        seedIdentityRecord(store, "worker-1", "verified", IDENTITY_EXPIRED_ON, {
           type: "open_work_visa",
           visaExpiresOn: IDENTITY_EXPIRED_ON,
         }),
@@ -11998,6 +12003,41 @@ describe("手动 Grab 的身份核验门槛（#2519，ADR 0021）", () => {
       ).toEqual([]);
     },
   );
+
+  // #3029（R5-08）Watch out：查不到有效记录的分支最多只多查一次
+  // latestVerifiedFor、不查 latestFor；以后再加查询这条会变红。
+  it("签证已过期：grabBlockerFor 只多查一次 latestVerifiedFor、不查 latestFor（#3029）", async () => {
+    const { identity, worker, job } = await seedIdentityGate();
+    await seedIdentityRecord(identity, "worker-1", "verified", IDENTITY_VALID_UNTIL, {
+      type: "open_work_visa",
+      visaExpiresOn: IDENTITY_EXPIRED_ON,
+    });
+    const latestFor = vi.spyOn(identity, "latestFor");
+    const latestVerifiedFor = vi.spyOn(identity, "latestVerifiedFor");
+
+    await expect(worker.grabBlockerFor(job.id)).resolves.toEqual({
+      code: "workRightsExpired",
+    });
+    expect(latestFor).toHaveBeenCalledTimes(0);
+    expect(latestVerifiedFor).toHaveBeenCalledTimes(1);
+  });
+
+  // #3029（R5-08）：证件仍有效但签证（工作权利）已过期的已核验 Worker
+  // 单独成受限原因 workRightsExpired，不再误报 identityUnverified。
+  it("签证已过期（证件仍有效）：grabBlockerFor 与 grab 都报 workRightsExpired，Job 仍 open、没有 Assignment、不发 jobGrabbed（#3029）", async () => {
+    const { repo, notifier, identity, worker, job } = await seedIdentityGate();
+    await seedIdentityRecord(identity, "worker-1", "verified", IDENTITY_VALID_UNTIL, {
+      type: "open_work_visa",
+      visaExpiresOn: IDENTITY_EXPIRED_ON,
+    });
+
+    await expectIdentityRejected(worker, job.id, "workRightsExpired");
+    expect((await repo.getJob(job.id))?.status).toBe("open");
+    expect(await repo.listAssignments()).toEqual([]);
+    expect(
+      notifier.items.filter((n) => n.event.kind === "jobGrabbed"),
+    ).toEqual([]);
+  });
 
   it("核验通过后同一个 Worker 能正常 Grab", async () => {
     const { repo, identity, worker, job } = await seedIdentityGate();
@@ -12068,13 +12108,14 @@ describe("手动 Grab 的身份核验门槛（#2519，ADR 0021）", () => {
     expect(assignment.status).toBe("grabbed");
 
     // 更新的一条通过记录签证已过期：最新 verified 记录的工作权利决定
-    // 是否还能 Grab，已持有的 Assignment 不受影响。
+    // 是否还能 Grab（#3029 起单独报 workRightsExpired），已持有的
+    // Assignment 不受影响。
     await seedIdentityRecord(identity, "worker-1", "verified", IDENTITY_VALID_UNTIL, {
       type: "open_work_visa",
       visaExpiresOn: IDENTITY_EXPIRED_ON,
     });
     const second = await openJob(marketplace, true);
-    await expectIdentityRejected(worker, second.id);
+    await expectIdentityRejected(worker, second.id, "workRightsExpired");
     expect((await repo.getJob(second.id))?.status).toBe("open");
 
     openCheckInClock(job);

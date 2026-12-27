@@ -177,6 +177,11 @@ export default {
   "identity.grab.visaExpiresBeforeJob":
     "Your visa expires on {date}, before this job's time window ends.",
   "identity.grab.link": "Go to identity verification",
+  // 工作权利（签证）过期单独成受限原因（#3029，R5-08）：已核验但签证
+  // 过期的 Worker 不再提示核验身份；链接去核验页更新工作权利。
+  "identity.grab.workRightsExpired":
+    "Your work rights have expired. Update your visa information before grabbing jobs.",
+  "identity.grab.workRightsLink": "Update your work rights",
   // ── 抢单列表横幅与「我的」页入口（#2520） ──
   "identity.banner.none":
     "Verify your identity to start grabbing jobs.",

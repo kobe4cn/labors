@@ -30,6 +30,16 @@ export type NotificationEvent =
   // 事件的 No-show 自动取消规则由 #2828 的下一片接上，本票只做存储、
   // 文案与跳转。
   | { kind: "jobNoShowAutoCancelled"; jobId: string }
+  // 发单方取消已被抢的单（#3026，R5-05）：发给本单 Worker，callOutPaid
+  // 只说有没有 Call-out Fee 入账（Time Window 内带定位签到后取消为
+  // true），金额不进事件（#27 的红线，金额与状态在 Assignment 详情页看，
+  // #3027）。No-show 后的取消走 cancelNoShowJob，不发本事件。
+  | {
+      kind: "jobCancelledByRequester";
+      jobId: string;
+      assignmentId: string;
+      callOutPaid: boolean;
+    }
   | {
       kind: "evidenceRejected";
       jobId: string;
@@ -135,6 +145,17 @@ export type NotificationEvent =
       assignmentId: string;
       claimId: string;
       assignedRepair: boolean;
+    }
+  // 72 小时自动验收（R5-02）：发给发单方一侧（recipientsFor），Worker
+  // 的 jobAccepted 不变；手动验收不发这条。只带 jobId、assignmentId 与
+  // 质保到期日（warrantyEndsOn，NZ 本地日 dayKey，与 workRightsExpired
+  // 同口径；没有质保期时为 null，展示层换不带日期的文案）——金额、
+  // 验收方式一概不进事件（#27 的红线），详情在 Job 详情页看。
+  | {
+      kind: "jobAutoAcceptedRequester";
+      jobId: string;
+      assignmentId: string;
+      warrantyEndsOn: string | null;
     };
 
 /**
@@ -258,6 +279,19 @@ export function pickNotificationEvent(
       return {
         kind: event.kind,
         jobId: requireString(event.kind, "jobId", event.jobId),
+      };
+    case "jobCancelledByRequester":
+      // 发单方取消（#3026）：id 与布尔值走写入侧校验，金额等多余字段
+      // 丢弃、不落库（#27 的红线）。
+      return {
+        kind: event.kind,
+        jobId: requireString(event.kind, "jobId", event.jobId),
+        assignmentId: requireString(
+          event.kind,
+          "assignmentId",
+          event.assignmentId,
+        ),
+        callOutPaid: requireBoolean(event.kind, "callOutPaid", event.callOutPaid),
       };
     case "evidenceRejected":
       return {
@@ -476,6 +510,23 @@ export function pickNotificationEvent(
           "assignedRepair",
           event.assignedRepair,
         ),
+      };
+    case "jobAutoAcceptedRequester":
+      // 自动验收（R5-02）：warrantyEndsOn 是 NZ 本地日 dayKey 或 null
+      //（无质保期）；jobId、assignmentId 走 requireString，多余字段
+      // 丢弃、不落库（#27 的红线）。
+      return {
+        kind: event.kind,
+        jobId: requireString(event.kind, "jobId", event.jobId),
+        assignmentId: requireString(
+          event.kind,
+          "assignmentId",
+          event.assignmentId,
+        ),
+        warrantyEndsOn:
+          event.warrantyEndsOn === null
+            ? null
+            : requireDayKey(event.kind, "warrantyEndsOn", event.warrantyEndsOn),
       };
     default: {
       // 穷举检查：联合类型加了新 kind 而 switch 没跟上时，这里编译报错。

@@ -118,12 +118,41 @@ export const categories = pgTable(
      * 仍是旧默认值（500/30）的行改为 true。
      */
     feeFollowsGlobal: boolean("fee_follows_global").notNull().default(false),
+    /**
+     * 支付手续费覆盖模式（#3042）：custom = 按本行的 payment_fee_bps /
+     * payment_fee_fixed 单独收；off = 不收（平台承担）；global（默认）=
+     * 跟随全局排期。存量行走默认值即跟随全局，默认配置下行为不变。
+     */
+    paymentFeeMode: text("payment_fee_mode")
+      .$type<"custom" | "off" | "global">()
+      .notNull()
+      .default("global"),
+    /**
+     * 自定义支付手续费费率（#3042）：只在 mode 为 custom 时有意义，
+     * 其它模式写库时把两列写成 0。
+     */
+    paymentFeeBps: integer("payment_fee_bps").notNull().default(0),
+    paymentFeeFixed: integer("payment_fee_fixed").notNull().default(0),
   },
   // 存储层兜底（#198）：evidence_type 只允许两种取值，写法照 system_state。
   (table) => [
     check(
       "categories_evidence_type_check",
       sql`${table.evidenceType} in ('pickup-delivery', 'before-after')`,
+    ),
+    // 支付手续费模式与费率下限（#3042），写法照 evidence_type 与
+    // fee_rate_schedules 的金额 CHECK。
+    check(
+      "categories_payment_fee_mode_check",
+      sql`${table.paymentFeeMode} in ('global', 'custom', 'off')`,
+    ),
+    check(
+      "categories_payment_fee_bps_check",
+      sql`${table.paymentFeeBps} >= 0`,
+    ),
+    check(
+      "categories_payment_fee_fixed_check",
+      sql`${table.paymentFeeFixed} >= 0`,
     ),
   ],
 );
@@ -1539,7 +1568,10 @@ export const notifications = pgTable(
     seq: bigserial("seq", { mode: "number" }).notNull().unique(),
     userId: text("user_id").notNull(),
     kind: text("kind").$type<NotificationEvent["kind"]>().notNull(),
-    params: jsonb("params").$type<Record<string, string | boolean | number>>().notNull(),
+    // null 在白名单里（R5-02 的 jobAutoAcceptedRequester：无质保期时
+    // warrantyEndsOn 存 JSON null），只是类型注解，不是数据迁移。
+    params:
+      jsonb("params").$type<Record<string, string | boolean | number | null>>().notNull(),
     createdAt: at("created_at"),
     /** 标记已读的时间；NULL 表示未读。 */
     readAt: timestamp("read_at", { withTimezone: true, mode: "date" }),

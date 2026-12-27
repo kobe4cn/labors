@@ -1035,23 +1035,33 @@ describe("/requester/workers action：按 jobId 撤销标记", () => {
     const data = await route.loader(loaderArgs({ Cookie: cookie }));
 
     const html = renderPage(data);
+    // #3033：同一份名单在表格（md: 以上）与手机卡片（md:hidden）各渲染
+    // 一次，撤销表单恰好两个、内容一致：只带 jobId 一个隐藏字段、按钮
+    // 是 Remove，不带 workerId（#739）。
     const forms = [...html.matchAll(/<form\b[^>]*>([\s\S]*?)<\/form>/g)];
-    expect(forms).toHaveLength(1);
-    expect(forms[0][0]).toMatch(/method="post"/);
-    const inputs = [...forms[0][1].matchAll(/<input\b([^>]*)>/g)].map(
-      (m) => m[1],
-    );
-    expect(inputs).toHaveLength(1);
-    expect(inputs[0]).toMatch(/type="hidden"/);
-    expect(inputs[0]).toMatch(/name="jobId"/);
-    expect(inputs[0]).toContain(`value="${jobId}"`);
-    const buttons = [...forms[0][1].matchAll(/<button\b[^>]*>([\s\S]*?)<\/button>/g)];
-    expect(buttons.map((b) => textOf(b[1]))).toEqual(["Remove"]);
-    // 第一行（worker-2，查不到 Job）没有表单。
+    expect(forms).toHaveLength(2);
+    for (const [, body] of forms) {
+      const inputs = [...body.matchAll(/<input\b([^>]*)>/g)].map((m) => m[1]);
+      expect(inputs).toHaveLength(1);
+      expect(inputs[0]).toMatch(/type="hidden"/);
+      expect(inputs[0]).toMatch(/name="jobId"/);
+      expect(inputs[0]).toContain(`value="${jobId}"`);
+      const buttons = [...body.matchAll(/<button\b[^>]*>([\s\S]*?)<\/button>/g)];
+      expect(buttons.map((b) => textOf(b[1]))).toEqual(["Remove"]);
+    }
+    // 第一行（worker-2，查不到 Job）没有表单：表格行与卡片各只有
+    // worker-1 的两个表单、worker-2 的两张卡片都没有按钮。
     const rows = bodyRows(html);
     expect(rows).toHaveLength(2);
     expect(rows[0][3].text).toBe("");
     expect(rows[1][3].text).toBe("Remove");
+    const ul = /<ul class="flex flex-col gap-3 md:hidden">([\s\S]*?)<\/ul>/.exec(
+      html,
+    );
+    expect(ul, "md:hidden 卡片列表存在").not.toBeNull();
+    expect(ul![1].split(">Remove</button>").length - 1).toBe(1);
+    // 卡片里的撤销表单同样只提交 jobId。
+    expect(ul![1]).toContain(`value="${jobId}"`);
   });
 
   describe("门禁：标记不变", () => {
@@ -1122,5 +1132,71 @@ describe("/requester/workers shouldRevalidate：409 时强制重读名单（#231
         defaultShouldRevalidate: true,
       }),
     ).toBe(true);
+  });
+});
+
+// 手机卡片列表与桌面表格两种布局（#3033，R5-16）：renderToStaticMarkup
+// 不算媒体查询，两种布局都渲染、可见性由 CSS 类控制——断言 md: 以上
+// 的表格包在 hidden md:block 里、md:hidden 的卡片列表存在，且卡片含
+// 原表格各列的内容（类型、标记时间、最近 Job、撤销按钮）。
+describe("/requester/workers：手机卡片列表与桌面表格（#3033）", () => {
+  const CARD_ROWS: LoaderData["rows"] = [
+    {
+      kind: "favorite",
+      markedAt: "2027-01-12, 13:00",
+      jobId: "job-3033-a",
+      title: "Fence repair",
+    },
+    {
+      kind: "block",
+      markedAt: "2027-01-13, 09:30",
+    },
+  ];
+
+  /** md:hidden 卡片列表的内容；列表不存在时断言失败。 */
+  function cardList(html: string): string {
+    const ul =
+      /<ul class="flex flex-col gap-3 md:hidden">([\s\S]*?)<\/ul>/.exec(html);
+    expect(ul, "md:hidden 卡片列表存在").not.toBeNull();
+    return ul![1];
+  }
+
+  it("两种布局都渲染：表格包在 hidden md:block 里，卡片列表是 md:hidden", () => {
+    const html = renderPage({ lang: "en", rows: CARD_ROWS });
+    expect(html).toContain('<div class="hidden md:block">');
+    expect(html).toContain("<table");
+    expect(html).toContain('<ul class="flex flex-col gap-3 md:hidden">');
+  });
+
+  it("有 jobId 的卡片：类型、标记时间、Job 标题链到详情页、撤销按钮都在", () => {
+    const html = renderPage({ lang: "en", rows: CARD_ROWS });
+    const list = cardList(html);
+    expect(list).toContain("Favorite");
+    expect(list).toContain("2027-01-12, 13:00");
+    expect(list).toContain('href="/requester/jobs/job-3033-a"');
+    expect(list).toContain(">Fence repair</a>");
+    // 撤销表单只提交这张 Job 的 jobId（不带 workerId，#739）。
+    expect(list).toContain('name="jobId" value="job-3033-a"');
+    expect(list).toContain(">Remove</button>");
+    expect(list).not.toContain('name="workerId"');
+  });
+
+  it("查不到 Job 的卡片：类型与标记时间在、显示「No job to show」、没有撤销按钮", () => {
+    const html = renderPage({ lang: "en", rows: CARD_ROWS });
+    const list = cardList(html);
+    expect(list).toContain("Block");
+    expect(list).toContain("2027-01-13, 09:30");
+    expect(list).toContain("No job to show");
+    // 恰好一张卡片带撤销按钮：另一张没有 jobId，不给操作。
+    expect(list.split(">Remove</button>").length - 1).toBe(1);
+  });
+
+  it("zh-CN：卡片类型文案与表格同源（收藏 / 拉黑）", () => {
+    const html = renderPage({ lang: "zh-CN", rows: CARD_ROWS });
+    const list = cardList(html);
+    expect(list).toContain("收藏");
+    expect(list).toContain("拉黑");
+    expect(list).toContain("没有可显示的工单");
+    expect(list).toContain(">撤销</button>");
   });
 });

@@ -41,6 +41,8 @@ const CATEGORIES = "/operator/categories";
 /** 种子 Category（PRESET_CATEGORIES，en 名见 app/i18n/en/category.ts）。 */
 const CATEGORY_ID = "exterior-washing";
 const CATEGORY_NAME_EN = "Exterior / water-blast / window washing";
+/** 全程不动、一直跟随全局的种子 Category（#3028 按行对照用）。 */
+const UNTOUCHED_NAME_EN = "Plumbing";
 
 /** 迁移 drizzle/0101 的 initial 行（= DEFAULT_FEE_RATES）在页面上的展示。 */
 const INITIAL_SERVICE_FEE = "5% + NZ$0.00";
@@ -109,13 +111,18 @@ async function openCategories(page: Page): Promise<void> {
   await expect(page).toHaveURL(new RegExp(`${CATEGORIES}$`));
 }
 
+/** Category 列表页按 en 名称定位行。 */
+function categoryRow(page: Page, name: string) {
+  return page
+    .getByRole("table")
+    .locator("tbody tr")
+    .filter({ hasText: name });
+}
+
 /** Category 列表页按 en 名称找到行，点行内「Edit」进编辑页。 */
 async function openCategoryEdit(page: Page): Promise<void> {
   await openCategories(page);
-  const row = page
-    .getByRole("table")
-    .locator("tbody tr")
-    .filter({ hasText: CATEGORY_NAME_EN });
+  const row = categoryRow(page, CATEGORY_NAME_EN);
   await expect(row).toHaveCount(1);
   await row.getByRole("link", { name: "Edit", exact: true }).click();
   await expect(page).toHaveURL(
@@ -448,6 +455,11 @@ test.describe.serial("全局费率排期与 Category 跟随全局（#2938）", (
     await finance.getByLabel("Service Fee (fixed)").fill("0");
     await finance.getByRole("button", { name: "Save changes" }).click();
     await expect(finance).toHaveURL(new RegExp(`${CATEGORIES}$`));
+    // 列表页按行断言（#3028）：单独设置的行显示自己的费率，不带跟随标签。
+    const exteriorRow = categoryRow(finance, CATEGORY_NAME_EN);
+    await expect(exteriorRow).toHaveCount(1);
+    await expect(exteriorRow).toContainText("6% + NZ$0.00");
+    await expect(exteriorRow).not.toContainText("Follows global");
     await openCategoryEdit(finance);
     await expect(
       finance.getByRole("radio", { name: "Set separately" }),
@@ -455,13 +467,24 @@ test.describe.serial("全局费率排期与 Category 跟随全局（#2938）", (
     await expect(finance.getByLabel("Service Fee (%)")).toHaveValue("6");
     await expect(finance.getByLabel("Service Fee (fixed)")).toHaveValue("0.00");
 
-    // 改回「Follow global rate」保存 → 重开，模式回跟随全局、输入框消失
-    //（库里仍存 6% / 0，列表页显示存库值，这里不断言列表费率）。
+    // 改回「Follow global rate」保存 → 从侧栏导航重新进列表（#3028 验收
+    // 标准），按行断言：跟随全局的行显示全局当前生效费率，库里残留的
+    // 6% / 0 不透出；全程未动过的 plumbing 同样按行对照。
     await finance
       .getByRole("radio", { name: "Follow global rate" })
       .check();
     await finance.getByRole("button", { name: "Save changes" }).click();
     await expect(finance).toHaveURL(new RegExp(`${CATEGORIES}$`));
+    await openCategories(finance);
+    await expect(exteriorRow).toHaveCount(1);
+    await expect(exteriorRow).toContainText(
+      `Follows global (currently ${INITIAL_SERVICE_FEE})`,
+    );
+    const untouchedRow = categoryRow(finance, UNTOUCHED_NAME_EN);
+    await expect(untouchedRow).toHaveCount(1);
+    await expect(untouchedRow).toContainText(
+      `Follows global (currently ${INITIAL_SERVICE_FEE})`,
+    );
     await openCategoryEdit(finance);
     await expect(
       finance.getByRole("radio", { name: "Follow global rate" }),
@@ -484,7 +507,7 @@ test.describe.serial("全局费率排期与 Category 跟随全局（#2938）", (
     await expect(general.getByLabel("Service Fee (fixed)")).toHaveCount(0);
   });
 
-  test("两机型截图：费率页与 Category 编辑页（4 张）", async ({ browser }) => {
+  test("两机型截图：费率页、Category 编辑页与列表页（6 张）", async ({ browser }) => {
     // DPR 只能在建 context 时设：沿用财务已登录的 storageState，每台机型
     // 新开一个带 deviceScaleFactor 的 context（不重新登录，避开限频）。
     const storageState = await finance.context().storageState();
@@ -527,6 +550,17 @@ test.describe.serial("全局费率排期与 Category 跟随全局（#2938）", (
         const categoryFile = `test-results/category-fee-2938-${device.key}.png`;
         await fullPageScreenshot(page, categoryFile);
         await expectPngSize(categoryFile, device);
+
+        // Category 列表页（#3028）：跟随全局的行显示「Follows global
+        // (currently …)」，表格只在 DataTable 容器内横滚，页面不溢出。
+        await page.goto(CATEGORIES);
+        await expect(categoryRow(page, UNTOUCHED_NAME_EN)).toContainText(
+          `Follows global (currently ${INITIAL_SERVICE_FEE})`,
+        );
+        await expectNoHorizontalOverflow(page, device);
+        const listFile = `test-results/category-list-3028-${device.key}.png`;
+        await fullPageScreenshot(page, listFile);
+        await expectPngSize(listFile, device);
       } finally {
         await context.close();
       }

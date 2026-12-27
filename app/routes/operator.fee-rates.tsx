@@ -13,13 +13,15 @@ import {
   redirect,
   useActionData,
   useLoaderData,
+  useLocation,
   useNavigation,
 } from "react-router";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import type { Route } from "./+types/operator.fee-rates";
 
 import { requireOperator } from "../auth/session.server";
 import {
+  DEFAULT_FEE_RATES,
   effectiveFeeRates,
   groupFeeRateSchedules,
   type FeeRateScheduleRow,
@@ -32,6 +34,7 @@ import { rejectCrossSitePost } from "../http.server";
 import { t, type Lang } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
+import { bpsToInput, centsToInput } from "../i18n/money";
 import { formatServiceFeeRate } from "../i18n/service-fee-format";
 import { singleString } from "../operator/category-form";
 import {
@@ -103,6 +106,17 @@ export async function loader({ request }: Route.LoaderArgs) {
   const now = new Date();
   const current = effectiveFeeRates(schedules, now);
   const { pending, history } = groupFeeRateSchedules(schedules, now);
+  // 排期表单的预填（#3041）：输入框预填当前生效值；某项当前是 0/0
+  // （不收，ADR 0033 §1）时预填默认费率，重新打开就能直接排回正常值。
+  // 勾选框始终默认不勾——预填默认值表达「排回正常费率」，不是「继续不收」。
+  const serviceFeePrefill =
+    current.serviceFee.bps === 0 && current.serviceFee.fixed === 0
+      ? DEFAULT_FEE_RATES.serviceFee
+      : current.serviceFee;
+  const paymentFeePrefill =
+    current.paymentFee.bps === 0 && current.paymentFee.fixed === 0
+      ? DEFAULT_FEE_RATES.paymentFee
+      : current.paymentFee;
   const nameOf = await loadUserNames(
     repo,
     schedules.flatMap((schedule) =>
@@ -123,6 +137,13 @@ export async function loader({ request }: Route.LoaderArgs) {
     // 待生效行下发 id：撤销表单把它放进隐藏字段（不整行展示裸 id）。
     pending: pending.map((row) => viewRow(row, lang, nameOf)),
     history: history.map((row) => viewRow(row, lang, nameOf)),
+    // 四个数字框的预填值：400 重渲染时组件优先用用户提交的原值。
+    formPrefill: {
+      serviceFeePercent: bpsToInput(serviceFeePrefill.bps),
+      serviceFeeFixed: centsToInput(serviceFeePrefill.fixed),
+      paymentFeePercent: bpsToInput(paymentFeePrefill.bps),
+      paymentFeeFixed: centsToInput(paymentFeePrefill.fixed),
+    },
   };
 }
 
@@ -322,12 +343,207 @@ function scheduleColumns(
   return columns;
 }
 
+type ScheduleFormProps = {
+  lang: Lang;
+  scheduleForm: ScheduleRejection | undefined;
+  formPrefill: Record<
+    | "serviceFeePercent"
+    | "serviceFeeFixed"
+    | "paymentFeePercent"
+    | "paymentFeeFixed",
+    string
+  >;
+  submitting: boolean;
+};
+
+/** 排期表单。父组件按导航 key 挂载：每次导航（含提交成功后的 redirect）
+ *  都重新挂载，非受控输入框与勾选状态按当次的预填 / 回填重新初始化。 */
+function ScheduleForm({
+  lang,
+  scheduleForm,
+  formPrefill,
+  submitting,
+}: ScheduleFormProps) {
+  const errors = scheduleForm?.errors ?? {};
+  const errorFor = (field: FeeRateFormField): string | undefined => {
+    const code = errors[field];
+    return code === undefined
+      ? undefined
+      : t(lang, `operator.feeRates.error.${code}`);
+  };
+  const valueFor = (field: FeeRateFormField): string =>
+    scheduleForm?.values[field] ?? "";
+  // 四个数字框的回填（#3041）：400 时用用户提交的原值，否则用 loader
+  // 按当前生效值下发的预填。
+  const numberValueFor = (field: keyof typeof formPrefill): string =>
+    scheduleForm?.values[field] ?? formPrefill[field];
+  // 「不收」勾选框：勾上的那一项两个数字框禁用。初值取服务端已知的提交
+  // 值（SSR 与水合一致，400 重渲染也保持），勾选 / 取消后本地即时切换；
+  // 解析始终以勾选框为准，不依赖 JS（fee-rate-form.ts）。
+  const [serviceFeeOff, setServiceFeeOff] = useState(
+    valueFor("serviceFeeOff") !== "",
+  );
+  const [paymentFeeOff, setPaymentFeeOff] = useState(
+    valueFor("paymentFeeOff") !== "",
+  );
+
+  // 排期表单：生效日期与时间（新西兰时间）或勾「立即生效」，加四个数
+  // （比例 / 固定额 × Service Fee / 支付手续费）。
+  return (
+    <Form method="post" action={PAGE_PATH}>
+      {/* intent 分流必带：action 按 intent 分派排期 / 撤销（撤销表单
+          同款，见 scheduleColumns）。 */}
+      <input type="hidden" name="intent" value="schedule" />
+      <Card>
+        <CardHeader>
+          <CardTitle>{t(lang, "operator.feeRates.form.title")}</CardTitle>
+        </CardHeader>
+        <p className="mt-1 text-sm text-muted-foreground">
+          {t(lang, "operator.feeRates.form.description")}
+        </p>
+        <div className="mt-4 grid gap-4 sm:grid-cols-2">
+          <Field
+            label={t(lang, "operator.feeRates.form.effectiveDate")}
+            error={errorFor("effectiveDate")}
+          >
+            {(control) => (
+              <Input
+                {...control}
+                name="effectiveDate"
+                type="date"
+                defaultValue={valueFor("effectiveDate")}
+              />
+            )}
+          </Field>
+          <Field
+            label={t(lang, "operator.feeRates.form.effectiveTime")}
+            error={errorFor("effectiveTime")}
+          >
+            {(control) => (
+              <Input
+                {...control}
+                name="effectiveTime"
+                type="time"
+                defaultValue={valueFor("effectiveTime")}
+              />
+            )}
+          </Field>
+          {/* 「不收（平台承担）」勾选框（#3041）：勾上那一项按
+              0% + NZ$0.00 排期、两个数字框禁用（不依赖 JS；解析层以
+              勾选框为准）。两项各一个、互不影响。 */}
+          <label className="mt-4 flex min-h-11 items-center gap-2 text-sm text-foreground sm:col-span-2">
+            <input
+              type="checkbox"
+              name="serviceFeeOff"
+              value="on"
+              defaultChecked={serviceFeeOff}
+              onChange={(event) => setServiceFeeOff(event.target.checked)}
+              className="size-4 accent-primary"
+            />
+            <span>
+              {t(lang, "operator.feeRates.form.serviceFeeOff")}
+            </span>
+          </label>
+          <Field
+            label={t(lang, "operator.feeRates.form.serviceFeePercent")}
+            error={errorFor("serviceFeePercent")}
+            disabled={serviceFeeOff}
+          >
+            {(control) => (
+              <Input
+                {...control}
+                name="serviceFeePercent"
+                inputMode="decimal"
+                defaultValue={numberValueFor("serviceFeePercent")}
+              />
+            )}
+          </Field>
+          <Field
+            label={t(lang, "operator.feeRates.form.serviceFeeFixed")}
+            error={errorFor("serviceFeeFixed")}
+            disabled={serviceFeeOff}
+          >
+            {(control) => (
+              <Input
+                {...control}
+                name="serviceFeeFixed"
+                inputMode="decimal"
+                defaultValue={numberValueFor("serviceFeeFixed")}
+              />
+            )}
+          </Field>
+          <label className="mt-4 flex min-h-11 items-center gap-2 text-sm text-foreground sm:col-span-2">
+            <input
+              type="checkbox"
+              name="paymentFeeOff"
+              value="on"
+              defaultChecked={paymentFeeOff}
+              onChange={(event) => setPaymentFeeOff(event.target.checked)}
+              className="size-4 accent-primary"
+            />
+            <span>
+              {t(lang, "operator.feeRates.form.paymentFeeOff")}
+            </span>
+          </label>
+          <Field
+            label={t(lang, "operator.feeRates.form.paymentFeePercent")}
+            error={errorFor("paymentFeePercent")}
+            disabled={paymentFeeOff}
+          >
+            {(control) => (
+              <Input
+                {...control}
+                name="paymentFeePercent"
+                inputMode="decimal"
+                defaultValue={numberValueFor("paymentFeePercent")}
+              />
+            )}
+          </Field>
+          <Field
+            label={t(lang, "operator.feeRates.form.paymentFeeFixed")}
+            error={errorFor("paymentFeeFixed")}
+            disabled={paymentFeeOff}
+          >
+            {(control) => (
+              <Input
+                {...control}
+                name="paymentFeeFixed"
+                inputMode="decimal"
+                defaultValue={numberValueFor("paymentFeeFixed")}
+              />
+            )}
+          </Field>
+        </div>
+        <label className="mt-4 flex min-h-11 items-center gap-2 text-sm text-foreground">
+          <input
+            type="checkbox"
+            name="immediate"
+            value="on"
+            defaultChecked={valueFor("immediate") !== ""}
+            className="size-4 accent-primary"
+          />
+          <span>{t(lang, "operator.feeRates.form.immediate")}</span>
+        </label>
+        <div className="mt-6">
+          <Button
+            type="submit"
+            loading={submitting}
+            loadingLabel={t(lang, "operator.categoryEdit.saving")}
+          >
+            {t(lang, "operator.categoryEdit.save")}
+          </Button>
+        </div>
+      </Card>
+    </Form>
+  );
+}
+
 export default function OperatorFeeRatesPage() {
-  const { lang, saved, current, pending, history } = useLoaderData<
-    typeof loader
-  >();
+  const { lang, saved, current, pending, history, formPrefill } =
+    useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
+  const location = useLocation();
   const submitting =
     navigation.state === "submitting" && navigation.formMethod === "POST";
 
@@ -340,16 +556,6 @@ export default function OperatorFeeRatesPage() {
       : undefined;
   const revokeFailed =
     formResult !== undefined && formResult.intent === "revoke";
-  const errors = scheduleForm?.errors ?? {};
-  const errorFor = (field: FeeRateFormField): string | undefined => {
-    const code = errors[field];
-    return code === undefined
-      ? undefined
-      : t(lang, `operator.feeRates.error.${code}`);
-  };
-  const valueFor = (field: FeeRateFormField): string =>
-    scheduleForm?.values[field] ?? "";
-
   return (
     <div className="flex flex-col gap-6">
       <PageHeader
@@ -390,120 +596,17 @@ export default function OperatorFeeRatesPage() {
       {revokeFailed ? (
         <Alert tone="destructive">{t(lang, "operator.feeRates.revokeError")}</Alert>
       ) : null}
-      {/* 排期表单：生效日期与时间（新西兰时间）或勾「立即生效」，加
-          四个数（比例 / 固定额 × Service Fee / 支付手续费）。 */}
-      <Form method="post" action={PAGE_PATH}>
-        {/* intent 分流必带：action 按 intent 分派排期 / 撤销（撤销表单
-            同款，见 scheduleColumns）。 */}
-        <input type="hidden" name="intent" value="schedule" />
-        <Card>
-          <CardHeader>
-            <CardTitle>{t(lang, "operator.feeRates.form.title")}</CardTitle>
-          </CardHeader>
-          <p className="mt-1 text-sm text-muted-foreground">
-            {t(lang, "operator.feeRates.form.description")}
-          </p>
-          <div className="mt-4 grid gap-4 sm:grid-cols-2">
-            <Field
-              label={t(lang, "operator.feeRates.form.effectiveDate")}
-              error={errorFor("effectiveDate")}
-            >
-              {(control) => (
-                <Input
-                  {...control}
-                  name="effectiveDate"
-                  type="date"
-                  defaultValue={valueFor("effectiveDate")}
-                />
-              )}
-            </Field>
-            <Field
-              label={t(lang, "operator.feeRates.form.effectiveTime")}
-              error={errorFor("effectiveTime")}
-            >
-              {(control) => (
-                <Input
-                  {...control}
-                  name="effectiveTime"
-                  type="time"
-                  defaultValue={valueFor("effectiveTime")}
-                />
-              )}
-            </Field>
-            <Field
-              label={t(lang, "operator.feeRates.form.serviceFeePercent")}
-              error={errorFor("serviceFeePercent")}
-            >
-              {(control) => (
-                <Input
-                  {...control}
-                  name="serviceFeePercent"
-                  inputMode="decimal"
-                  defaultValue={valueFor("serviceFeePercent")}
-                />
-              )}
-            </Field>
-            <Field
-              label={t(lang, "operator.feeRates.form.serviceFeeFixed")}
-              error={errorFor("serviceFeeFixed")}
-            >
-              {(control) => (
-                <Input
-                  {...control}
-                  name="serviceFeeFixed"
-                  inputMode="decimal"
-                  defaultValue={valueFor("serviceFeeFixed")}
-                />
-              )}
-            </Field>
-            <Field
-              label={t(lang, "operator.feeRates.form.paymentFeePercent")}
-              error={errorFor("paymentFeePercent")}
-            >
-              {(control) => (
-                <Input
-                  {...control}
-                  name="paymentFeePercent"
-                  inputMode="decimal"
-                  defaultValue={valueFor("paymentFeePercent")}
-                />
-              )}
-            </Field>
-            <Field
-              label={t(lang, "operator.feeRates.form.paymentFeeFixed")}
-              error={errorFor("paymentFeeFixed")}
-            >
-              {(control) => (
-                <Input
-                  {...control}
-                  name="paymentFeeFixed"
-                  inputMode="decimal"
-                  defaultValue={valueFor("paymentFeeFixed")}
-                />
-              )}
-            </Field>
-          </div>
-          <label className="mt-4 flex min-h-11 items-center gap-2 text-sm text-foreground">
-            <input
-              type="checkbox"
-              name="immediate"
-              value="on"
-              defaultChecked={valueFor("immediate") !== ""}
-              className="size-4 accent-primary"
-            />
-            <span>{t(lang, "operator.feeRates.form.immediate")}</span>
-          </label>
-          <div className="mt-6">
-            <Button
-              type="submit"
-              loading={submitting}
-              loadingLabel={t(lang, "operator.categoryEdit.saving")}
-            >
-              {t(lang, "operator.categoryEdit.save")}
-            </Button>
-          </div>
-        </Card>
-      </Form>
+      {/* 排期表单按导航 key 重挂载：提交成功 redirect 到 ?saved=1 是客户端
+          导航、页面组件不重挂载，不加 key 时非受控输入框和勾选状态会留着
+          上次的值；换 key 后按新 loader 的预填与「勾选框默认不勾」重来
+          （#3041）。400 时 actionData 带回原值，重挂载照样回填。 */}
+      <ScheduleForm
+        key={location.key}
+        lang={lang}
+        scheduleForm={scheduleForm}
+        formPrefill={formPrefill}
+        submitting={submitting}
+      />
       <Card>
         <CardHeader>
           <CardTitle>{t(lang, "operator.feeRates.pending.title")}</CardTitle>

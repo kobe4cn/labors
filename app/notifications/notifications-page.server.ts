@@ -74,6 +74,11 @@ function jobIdForTitle(event: NotificationEvent): string | undefined {
     case "jobRefunded":
     // No-show 自动取消（#2897）的文案插 Job 标题。
     case "jobNoShowAutoCancelled":
+    // 发单方取消已被抢的单（#3026，R5-05）的文案插 Job 标题。
+    case "jobCancelledByRequester":
+    // 自动验收（R5-02）的文案插 Job 标题（质保截止日在文案里按语言
+    // 格式化，不插标题）。
+    case "jobAutoAcceptedRequester":
     case "evidenceRejected":
     case "paymentVerificationRequired":
     case "variationProposed":
@@ -150,6 +155,9 @@ function textFor(
     // No-show 自动取消（#2897）：文案只插 Job 标题，取消原因与退款
     // 状态在 Job 详情页看。
     case "jobNoShowAutoCancelled":
+    // 发单方取消已被抢的单（#3026，R5-05）：callOutPaid 已在文案键的
+    // 选择里用掉，文案只插 Job 标题，金额在 Assignment 详情页看。
+    case "jobCancelledByRequester":
     case "evidenceRejected":
     case "paymentVerificationRequired":
     case "variationProposed":
@@ -171,6 +179,19 @@ function textFor(
       return template
         .split("{title}")
         .join(titles.get(event.jobId) ?? event.jobId);
+    case "jobAutoAcceptedRequester": {
+      // 自动验收（R5-02）：文案插 Job 标题；有质保期时再插质保到期日
+      //（按用户语言格式化，写法同 workRightsExpired）。无质保期的文案
+      //（notificationTextKey 已按 warrantyEndsOn 换键）没有 {date}
+      // 占位符，不再替换。日期已过写入与读回两侧校验，这里不会再遇到
+      // 非法日期。
+      const text = template
+        .split("{title}")
+        .join(titles.get(event.jobId) ?? event.jobId);
+      return event.warrantyEndsOn === null
+        ? text
+        : text.split("{date}").join(formatDayKey(event.warrantyEndsOn, lang));
+    }
     case "assignmentNoShowWorker":
       // 扣分数取自 RELIABILITY_CONFIG（#2612）：不进 params，改了配置
       // 文案跟着变，旧通知也按当前配置显示。
