@@ -57,6 +57,7 @@ import {
 } from "../i18n/distance-format";
 import { roundDistanceKm } from "../core/distance-rounding";
 import { getLang } from "../i18n/lang.server";
+import { useRevalidateOnFocus } from "../worker/use-revalidate-on-focus";
 import { fillTemplate } from "../i18n/template";
 import { getServerContentTranslator } from "../translate/translator.server";
 import { TranslatedText } from "../ui/translated-text";
@@ -463,6 +464,9 @@ export function shouldRevalidate({
 }
 
 export default function WorkerJobDetailPage() {
+  // 重新获得焦点（标签页切回可见、窗口 focus）时重新拉取 loader（#3061，
+  // #3031 部分 2b）：单已被别人抢走时，不点按钮就显示已被抢。
+  useRevalidateOnFocus();
   const loaderData = useLoaderData<typeof loader>();
   // #2808：只缺 Equipment 的说明卡分支。loader 已按 kind 区分并在这之前
   // 返回（不查评分、开放时刻等），这里只渲染缺的 Equipment 与补充入口，
@@ -881,8 +885,9 @@ function BottomAction({
     return (
       <div className="flex flex-col gap-3">
         {/* 绕过禁用按钮提交被拒（UAT4 X5）：action 的 409 原因与事先
-            评估不同时加一条提示；相同或没有 409 时不加，同一原因不显示
-            两条。 */}
+            评估不同时加一条原因 Alert；相同（#3061）时只加一行「抢单
+            未成功」纯文本——不是 alert，下面那条原提示的 alert 计数
+            保持 1，原因不显示两条；没有 409 时什么都不加。 */}
         {grabRejected !== undefined && grabRejected !== preEvaluated && (
           <GrabRejectedAlert
             lang={lang}
@@ -891,6 +896,11 @@ function BottomAction({
             visaExpiresOn={visaExpiresOn}
             suspension={suspension}
           />
+        )}
+        {grabRejected === preEvaluated && (
+          <p className="text-sm text-muted-foreground">
+            {t(lang, "worker.jobDetail.grabRejected.submitted")}
+          </p>
         )}
         <GrabRejectedAlert
           lang={lang}

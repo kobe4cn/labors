@@ -10429,6 +10429,66 @@ test.describe.serial("主链路", () => {
     await expect(page).toHaveURL(new RegExp(`/worker/jobs/${raceJob.id}$`));
   });
 
+  // #3061（#3031 部分 2b）：详情页重新获得焦点时重新拉取 loader——单在
+  // 页面开着时被别人抢走，不点按钮、不刷新，切回标签页（visibilitychange
+  // 变 visible）与窗口 focus 先后到达只重读一次，按钮原位变禁用的
+  // Already grabbed。标签页切换在无头浏览器里由页面内派发事件模拟：两个
+  // 事件用 setTimeout 隔开，和真实浏览器一样是两个独立的任务。
+  test("worker-2 页面开着时单被抢走：重新获得焦点后不点按钮就显示 Already grabbed，两个事件只重读一次（#3061）", async () => {
+    const page = worker2Page!;
+    const focusJob = await publishE2eJob("requester-1", "E2E refocus job");
+    const detailPath = `/worker/jobs/${focusJob.id}`;
+    await page.goto(detailPath);
+    const grabButton = page.getByRole("button", { name: "Grab this job" });
+    await expect(grabButton).toBeEnabled();
+
+    // 抢单的是本用例专用的 Worker（现建，资料照 #3062 用例），不占
+    // worker-1 的并发名额，也不改它后面收入页统计的金额。
+    const rival = await repo.createUser({
+      phone: "+642100030611",
+      role: "worker",
+    });
+    await repo.saveWorkerProfile({
+      userId: rival.id,
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+      equipment: [...EQUIPMENT_IDS],
+    });
+    await grab(rival.id, focusJob.id);
+    // 没有焦点事件时页面不自己重读：仍是可点的 Grab this job。
+    await expect(grabButton).toBeEnabled();
+
+    const loaderRequests: string[] = [];
+    const onRequest = (request: { url(): string }) => {
+      if (new URL(request.url()).pathname === `${detailPath}.data`) {
+        loaderRequests.push(request.url());
+      }
+    };
+    page.on("request", onRequest);
+    try {
+      const reloaded = page.waitForResponse(
+        (response) => new URL(response.url()).pathname === `${detailPath}.data`,
+      );
+      await page.evaluate(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        window.dispatchEvent(new Event("focus"));
+      });
+      expect((await reloaded).status()).toBe(200);
+
+      const taken = page.getByRole("button", { name: "Already grabbed" });
+      await expect(taken).toBeVisible();
+      await expect(taken).toBeDisabled();
+      await expect(grabButton).toHaveCount(0);
+      await expect(page).toHaveURL(new RegExp(`${detailPath}$`));
+      await expect.poll(() => loaderRequests.length).toBe(1);
+    } finally {
+      page.off("request", onRequest);
+    }
+  });
+
   // #1415（票面 Browser check 的沉淀）：Job 取消后 Worker 详情页不再显示
   // 「已被抢走」，而是禁用的「无法抢单」。写法同上面的「抢单输给别人」：
   // 先打开详情，再由夹具代 requester-1 取消，worker-2 才点按钮——action
@@ -21729,6 +21789,20 @@ test.describe.serial("主链路", () => {
     await expect(alert).toHaveText(suspendedText);
     await expect(page.getByText(oldSuspendedText)).toHaveCount(0);
     await expect(grabButton).toBeDisabled();
+    // #3061（#3031 部分 1）：409 的原因与事先评估相同——原受限提示上方多
+    // 一行「Grab not accepted:」纯文本（不是 alert，alert 仍恰一条），原因
+    // 文字全页只出现一次。
+    const submittedLine = page.getByText("Grab not accepted:", { exact: true });
+    await expect(submittedLine).toHaveCount(1);
+    await expect(submittedLine).toBeVisible();
+    const lineBox = (await submittedLine.boundingBox())!;
+    const alertBox = (await alert.boundingBox())!;
+    expect(lineBox.y).toBeLessThan(alertBox.y);
+    await expect(page.getByText(suspendedText, { exact: true })).toHaveCount(1);
+    // 直接重新打开（没有 409）：这行不出现，只剩原受限提示。
+    await page.goto(`/worker/jobs/${blocked.id}`);
+    await expect(alert).toHaveText(suspendedText);
+    await expect(submittedLine).toHaveCount(0);
 
     // #746 票面 Browser check：同时缺 Credential 又在暂停期——worker-2
     // 整场没有 Credential（#501 同款），再发一张要求 electrician 的单。
