@@ -1413,6 +1413,108 @@ describe("publishJob", () => {
     ]);
   });
 
+  // 验收 2（#3044）：Category 关闭支付手续费（paymentFeeMode off，#3042）
+  // 时，发布快照显式写 0/0，发单、Price Change Top-up、Variation 批准
+  // 三处补付/首付的 paymentFee 都是 0（本就读快照，不用改）；同价跟随
+  // 全局的单仍按当时生效的全局费率收——默认配置 120 元单 Service Fee
+  // 600、支付手续费 370、合计 12970 的对照就在本用例里。
+  it("Category 关闭支付手续费：发单、Top-up、Variation 批准的 paymentFee 都是 0，跟随全局的同价单仍按全局收（#3044）", async () => {
+    const { repo, marketplace, payments, clock } = await setup({
+      zeroPaymentFee: false,
+    });
+
+    // plumbing 关闭支付手续费；house-cleaning 保持跟随全局做对照。
+    const plumbing = await repo.getCategory("plumbing");
+    assert(plumbing !== undefined);
+    await repo.saveCategory({ ...plumbing, paymentFeeMode: "off" });
+
+    // 发单：120 元单 Service Fee 600、支付手续费 0，PI 合计 12600。
+    const offJob = await marketplace.publishJob({
+      ...publishInput("r1"),
+      price: 12_000,
+      categoryId: "plumbing",
+    });
+    expect(offJob.category?.paymentFeeRate).toEqual({ bps: 0, fixed: 0 });
+    expect(await repo.getJobPayment(offJob.id)).toMatchObject({
+      price: 12_000,
+      fee: 600,
+      paymentFee: 0,
+    });
+    expect(payments.paymentIntents.find((i) => i.jobId === offJob.id)).toMatchObject({
+      jobId: offJob.id,
+      amount: 12_600,
+    });
+    // 账本只有 Secured Amount 与 Service Fee 两笔，没有 PAYMENT_FEE。
+    expect((await marketplace.getLedger()).map((entry) => entry.to)).toEqual([
+      `SECURED:${offJob.id}`,
+      "FEE",
+    ]);
+
+    // 对照：跟随全局的 house-cleaning 同价单仍按 270/30 收 370、合计 12970。
+    const followJob = await marketplace.publishJob({
+      ...publishInput("r2"),
+      price: 12_000,
+      categoryId: "house-cleaning",
+    });
+    expect(followJob.category?.paymentFeeRate).toEqual({ bps: 270, fixed: 30 });
+    expect(await repo.getJobPayment(followJob.id)).toMatchObject({
+      price: 12_000,
+      fee: 600,
+      paymentFee: 370,
+    });
+    expect(payments.paymentIntents.find((i) => i.jobId === followJob.id)).toMatchObject({
+      jobId: followJob.id,
+      amount: 12_970,
+    });
+
+    // Price Change Top-up：12000 → 15000，价差 3000、Fee 差额 150，
+    // 支付手续费按快照 0/0 算出 0（对照跟随全局的 115，#2964）。
+    clock.advance(60_000);
+    const changed = await marketplace.changeJobPrice("r1", offJob.id, 15_000);
+    expect(changed.kind).toBe("changed");
+    const [topUp] = await topUpsOf(repo, offJob.id);
+    assert(topUp !== undefined);
+    expect(topUp).toMatchObject({ amount: 3_000, fee: 150, paymentFee: 0 });
+    expect(
+      payments.paymentIntents.find((i) => i.topUpId === topUp.id),
+    ).toMatchObject({ topUpId: topUp.id, amount: 3_150 });
+
+    // Variation 批准：追加 2_500、Variation Service Fee 只收比例 125，
+    // 支付手续费按快照 0/0 算出 0（对照跟随全局的 101，#2965）。
+    await grantPlumberCredential(repo);
+    const grabbed = await marketplace.grab("w1", offJob.id);
+    clock.set(checkInOpensAt(offJob.timeWindow));
+    const assignment = await marketplace.checkIn("w1", grabbed.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    await marketplace.proposeVariation("w1", grabbed.id, {
+      amount: 2_500,
+      note: { text: "Stairs involved, needs a second mover", lang: "en" },
+    });
+    const approved = await marketplace.approveVariation("r1", assignment.id);
+    expect(approved.kind).toBe("approved");
+    const [variationTopUp] = (await topUpsOf(repo, offJob.id)).filter(
+      (candidate) => candidate.kind === "variation",
+    );
+    assert(variationTopUp !== undefined);
+    expect(variationTopUp).toMatchObject({
+      amount: 2_500,
+      fee: 125,
+      paymentFee: 0,
+    });
+    expect(
+      payments.paymentIntents.find((i) => i.topUpId === variationTopUp.id),
+    ).toMatchObject({ topUpId: variationTopUp.id, amount: 2_625 });
+
+    // 全程只有跟随全局那笔首付款记了 PAYMENT_FEE 分录（370）。
+    const paymentFeeEntries = (await marketplace.getLedger()).filter(
+      (entry) => entry.to === "PAYMENT_FEE",
+    );
+    expect(paymentFeeEntries.map((entry) => [entry.jobId, entry.amount])).toEqual([
+      [followJob.id, 370],
+    ]);
+  });
+
   it("未传 categoryId 被拒：抛 categoryRequired，不扣款、不写账本、不保存 Job", async () => {
     const { repo, payments, marketplace } = await setup();
 
