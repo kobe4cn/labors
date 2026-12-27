@@ -3,6 +3,8 @@
 // 未设权限的 Operator 403，页面与 .data 请求都挡）与统计卡 / 历史表格数据
 //（展示串在服务端拼好；金额仍下发 cents，由组件的 Money 加 NZ$ 前缀）；
 // #375 的执行打款 action：拒绝路径一律不写库（withoutWrite 回归网）。
+// PERM-047 起执行打款要显式 intent=runPayout，缺 intent（无请求体 /
+// 空表单 / JSON / text/plain）、未知或重复 intent 一律 400 不写库。
 // #1309 起 action 不再按网关可用性挡 503（建批不调网关，ADR 0015）；
 // #2366 起只认 Fake 的「动钱开关」删了，正式模块和 mock 工厂都不再导出
 // 网关可用性；下面两条「网关不可用也照样成功」的用例改成只测建批 / 发奖励。
@@ -36,6 +38,12 @@ import { countingProxy } from "../test/counting-proxy";
 import { saveWorkerBankAccountFixture } from "../test/worker-routes";
 import { formatDateTime } from "../i18n/datetime";
 import { serializeLangCookie } from "../i18n/lang.server";
+import {
+  controlChars,
+  emptyAndLong,
+  nonAsciiLookalikes,
+  slashBackslash,
+} from "../test/malicious-inputs";
 
 vi.mock("../db/repository.server", () => payoutRouteRepositoryModule());
 vi.mock("../core/marketplace.server", () => payoutRouteMarketplaceModule());
@@ -60,10 +68,11 @@ function payoutsLoaderArgs(
 }
 
 /** action 的请求参数：POST，Origin 默认同站；noOrigin 供「只带外站
- *  Referer」的用例去掉它（headers 展开只能覆盖不能删除）。body 可选
- * （#1223）：带请求体时 Content-Type 由 Request 构造器按 body 类型自动
- * 设置（URLSearchParams → urlencoded、FormData → multipart、字符串 →
- * text/plain），不带时保持现状——既有打款用例的 POST 无请求体。 */
+ *  Referer」的用例去掉它（headers 展开只能覆盖不能删除）。body 可选：
+ * 带请求体时 Content-Type 由 Request 构造器按 body 类型自动设置
+ *（URLSearchParams → urlencoded、FormData → multipart、字符串 →
+ * text/plain）；不带即无请求体（PERM-047 起 400，只有门禁 / 跨站 /
+ * 无 intent 的用例才不带）。 */
 function actionArgs(
   headers: Record<string, string> = {},
   options: { url?: string; noOrigin?: boolean; body?: BodyInit } = {},
@@ -102,6 +111,12 @@ function bonusBody(
     }
   }
   return body;
+}
+
+/** 执行打款的表单体（PERM-047）：action 只认恰好 1 个显式
+ *  intent=runPayout，夹具建批次与成功用例都用它。 */
+function payoutIntentBody(): URLSearchParams {
+  return new URLSearchParams({ intent: "runPayout" });
 }
 
 /** 拒绝路径的写库回归网：跑完一次调用，payouts 与 ledger 都没写
@@ -428,7 +443,9 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
     expect(before.payoutTotal).toBe(10_500);
     expect(before.workerCount).toBe(2);
 
-    await operatorPayouts.action(actionArgs({ Cookie: cookie }));
+    await operatorPayouts.action(
+      actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
+    );
 
     const payouts = await state.repo!.listPayouts();
     expect(payouts).toHaveLength(1);
@@ -681,7 +698,9 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
     // 批次 2 行（worker-1、worker-2）、缺账户名单 1 人（worker-3）：
     // 给 worker-2 补银行账户后建批，两行都进批次。
     await saveWorkerBankAccountFixture(state.repo!, "worker-2");
-    await operatorPayouts.action(actionArgs({ Cookie: cookie }));
+    await operatorPayouts.action(
+      actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
+    );
     const after = await countLoader();
     expect(after.batchLines).toBe(2);
     expect(after.missing).toBe(1);
@@ -718,7 +737,7 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
     expect(before.workerCount).toBe(1);
 
     const result = (await operatorPayouts.action(
-      actionArgs({ Cookie: cookie }),
+      actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
     )) as { data: unknown };
     expect(result.data).toBeNull();
 
@@ -769,11 +788,15 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
     await bankedWorker("w1", "+64210000012");
     // 两批：各自一单（第一笔应付已转出，第二单重新有应付）。
     await acceptedJob(getServerMarketplace());
-    await operatorPayouts.action(actionArgs({ Cookie: cookie }));
+    await operatorPayouts.action(
+      actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
+    );
     await acceptedJob(getServerMarketplace());
     const second = new Date("2026-12-08T09:00:00.000Z");
     state.clock!.set(second);
-    await operatorPayouts.action(actionArgs({ Cookie: cookie }));
+    await operatorPayouts.action(
+      actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
+    );
     // 更晚的旧批次：直接落库，只有 jsonb lines、没有批次行。
     const legacyAt = new Date("2026-12-08T10:00:00.000Z");
     await state.repo!.savePayout({
@@ -985,6 +1008,34 @@ describe("/operator/payouts action：执行打款的门禁（#375）", () => {
     });
   });
 
+  // 权限在 intent 分流之前（PERM-047）：带显式 intent=runPayout 也一样
+  // 挡在门外；给 w1 落可入批的应付，回归成「先放行后拒绝」会真的建批。
+  it.each([PAGE_URL, DATA_URL])(
+    "general Operator 带 intent=runPayout 请求 %s：仍 403，不写库",
+    async (url) => {
+      const { operatorPayouts, getServerMarketplace } = await loadRoutes();
+      await acceptedJob(getServerMarketplace());
+      await bankedWorker("w1", "+64210000012");
+      const cookie = await createOperator(
+        "operator-2",
+        "+64210000005",
+        "general",
+      );
+
+      await withoutWrite(async () => {
+        const caught = await catchThrown(() =>
+          operatorPayouts.action(
+            actionArgs(
+              { Cookie: cookie },
+              { url, body: payoutIntentBody() },
+            ),
+          ),
+        );
+        expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      });
+    },
+  );
+
   it("未设权限的 Operator：同样 403，不写库（按最小权限处理）", async () => {
     const { operatorPayouts, getServerMarketplace } = await loadRoutes();
     await acceptedJob(getServerMarketplace());
@@ -1075,6 +1126,17 @@ describe("/operator/payouts action：执行打款的门禁（#375）", () => {
         ),
       );
       expect((caught as Response).status).toBe(403);
+      // 跨站在权限与 intent 之前（PERM-047）：带显式 intent=runPayout 的
+      // 表单同样 403。
+      const withIntent = await catchThrown(() =>
+        operatorPayouts.action(
+          actionArgs(
+            { Cookie: cookie, Origin: "https://evil.example" },
+            { body: payoutIntentBody() },
+          ),
+        ),
+      );
+      expect((withIntent as Response).status).toBe(403);
     });
   });
 
@@ -1111,7 +1173,7 @@ describe("/operator/payouts action：执行打款的门禁（#375）", () => {
     );
 
     const result = (await operatorPayouts.action(
-      actionArgs({ Cookie: cookie }),
+      actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
     )) as { data: unknown; init?: ResponseInit };
     expect(result.init?.status ?? 200).toBe(200);
     expect(result.data).toBeNull();
@@ -1140,7 +1202,7 @@ describe("/operator/payouts action：执行打款的门禁（#375）", () => {
 
     await withoutWrite(async () => {
       const result = (await operatorPayouts.action(
-        actionArgs({ Cookie: cookie }),
+        actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
       )) as { data: { error: string }; init: ResponseInit };
       expect(result.init.status).toBe(409);
       expect(result.data.error).toBe("nothingToPay");
@@ -1160,7 +1222,7 @@ describe("/operator/payouts action：执行打款的门禁（#375）", () => {
 
     await withoutWrite(async () => {
       const result = (await operatorPayouts.action(
-        actionArgs({ Cookie: cookie }),
+        actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
       )) as { data: { error: string }; init: ResponseInit };
       expect(result.init.status).toBe(409);
       expect(result.data.error).toBe("nothingToPay");
@@ -1192,7 +1254,7 @@ describe("/operator/payouts action：执行打款的门禁（#375）", () => {
 
     try {
       const result = (await operatorPayouts.action(
-        actionArgs({ Cookie: cookie }),
+        actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
       )) as { data: { error: string }; init: ResponseInit };
       expect(result.init.status).toBe(502);
       expect(result.data.error).toBe("payoutFailed");
@@ -1227,8 +1289,12 @@ describe("/operator/payouts action：执行打款的门禁（#375）", () => {
     const ledgerBefore = (await state.repo!.listLedgerEntries()).length;
 
     const results = (await Promise.all([
-      operatorPayouts.action(actionArgs({ Cookie: cookie })),
-      operatorPayouts.action(actionArgs({ Cookie: cookie })),
+      operatorPayouts.action(
+        actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
+      ),
+      operatorPayouts.action(
+        actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
+      ),
     ])) as Array<{ data: { error?: string } | null; init?: ResponseInit }>;
 
     const statuses = results.map((r) => r.init?.status ?? 200).sort();
@@ -1267,7 +1333,7 @@ describe("/operator/payouts action：执行打款的门禁（#375）", () => {
     await bankedWorker("w1", "+64210000012");
 
     const result = (await operatorPayouts.action(
-      actionArgs({ Cookie: cookie }),
+      actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
     )) as { data: unknown };
     // 成功不带错误码（组件只在 fetcher.data?.error 时提示）。
     expect(result.data).toBeNull();
@@ -1301,6 +1367,118 @@ describe("/operator/payouts action：执行打款的门禁（#375）", () => {
     expect(
       pendingPayables(await state.repo!.listLedgerEntries()).total,
     ).toBe(0);
+  });
+});
+
+describe("/operator/payouts action：执行打款需显式 intent=runPayout（PERM-047）", () => {
+  /** 带 fields 的打款表单体：undefined 表示去掉该键（无 intent 的用例）。 */
+  function payoutBody(fields: Record<string, string | undefined> = {}): URLSearchParams {
+    const body = payoutIntentBody();
+    for (const [key, value] of Object.entries(fields)) {
+      if (value === undefined) {
+        body.delete(key);
+      } else {
+        body.set(key, value);
+      }
+    }
+    return body;
+  }
+
+  // 先落一笔可入批的应付（w1 有银行账户）：任何「缺 intent 兜底走
+  // runPayout」的回归会真的生成批次，status 与 withoutWrite 都能抓住。
+  async function setupPayable() {
+    const { operatorPayouts, getServerMarketplace } = await loadRoutes();
+    await acceptedJob(getServerMarketplace());
+    await bankedWorker("w1", "+64210000012");
+    const cookie = await createOperator("operator-1", "+64210000004", "finance");
+    return { operatorPayouts, cookie };
+  }
+
+  it.each([
+    ["无请求体（确认弹窗曾经的形状）", {}, {}],
+    ["空表单（无 intent）", {}, { body: new URLSearchParams() }],
+    ["有字段但无 intent 的表单", {}, { body: payoutBody({ intent: undefined }) }],
+    [
+      "application/json 请求体带 intent=runPayout",
+      { "Content-Type": "application/json" },
+      { body: JSON.stringify({ intent: "runPayout" }) },
+    ],
+    ["text/plain 请求体带 intent=runPayout", {}, { body: "intent=runPayout" }],
+    ["未知 intent", {}, { body: payoutBody({ intent: "bogus" }) }],
+    [
+      "intent=runPayout 重复两次",
+      {},
+      {
+        body: (() => {
+          const body = payoutBody();
+          body.append("intent", "runPayout");
+          return body;
+        })(),
+      },
+    ],
+    [
+      "intent 是 File（非字符串）",
+      {},
+      {
+        body: (() => {
+          const form = new FormData();
+          form.set("intent", new File(["x"], "x.txt"));
+          return form;
+        })(),
+      },
+    ],
+  ])("finance 会话 %s：400，不写库", async (_label, extraHeaders, options) => {
+    const { operatorPayouts, cookie } = await setupPayable();
+
+    await withoutWrite(async () => {
+      const result = (await operatorPayouts.action(
+        actionArgs({ Cookie: cookie, ...extraHeaders }, options),
+      )) as { data: unknown; init: ResponseInit };
+      expect(result.init.status).toBe(400);
+      expect(result.data).toBeNull();
+    });
+    // 400 挡住的是整个动作：PAYABLE 原样留下，可入批的应付还在。
+    expect(
+      pendingPayables(await state.repo!.listLedgerEntries()).total,
+    ).toBe(10_000);
+  });
+
+  // intent 的值是不可信输入：严格相等之外的恶意串（控制字符、近形字符、
+  // 反斜杠、空串、超长串，类别照共用用例集）不落任何分支，一律 400。
+  it.each([
+    controlChars[0],
+    controlChars[3],
+    slashBackslash[2],
+    nonAsciiLookalikes[4],
+    emptyAndLong[0],
+    emptyAndLong[2],
+  ])("intent 为恶意串 $label：400，不写库", async ({ value }) => {
+    const { operatorPayouts, cookie } = await setupPayable();
+
+    await withoutWrite(async () => {
+      const result = (await operatorPayouts.action(
+        actionArgs(
+          { Cookie: cookie },
+          { body: payoutBody({ intent: value }) },
+        ),
+      )) as { data: unknown; init: ResponseInit };
+      expect(result.init.status).toBe(400);
+      expect(result.data).toBeNull();
+    });
+  });
+
+  it("finance 会话带显式 intent=runPayout：照常生成待转账批次（确认弹窗的新形状）", async () => {
+    const { operatorPayouts, cookie } = await setupPayable();
+
+    const result = (await operatorPayouts.action(
+      actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
+    )) as { data: unknown; init?: ResponseInit };
+    expect(result.init?.status ?? 200).toBe(200);
+    expect(result.data).toBeNull();
+    expect(await state.repo!.listPayouts()).toHaveLength(1);
+    expect((await state.repo!.listPayoutLines()).map((line) => line.status)).toEqual([
+      "pending",
+    ]);
   });
 });
 
@@ -1397,7 +1575,7 @@ describe("/operator/payouts action：发放 Additional Bonus（#1223）", () => 
     );
   });
 
-  it("grantBonus 成功；不带 intent 的 POST 不被当成 grantBonus，走打款分支", async () => {
+  it("grantBonus 成功；不带 intent 的 POST 不被当成 grantBonus：400 不写库（PERM-047）", async () => {
     const { operatorPayouts } = await loadRoutes();
     const cookie = await loginFinance();
     await createWorker();
@@ -1413,38 +1591,37 @@ describe("/operator/payouts action：发放 Additional Bonus（#1223）", () => 
       ),
     ).toHaveLength(1);
 
-    // 同一环境下不带请求体的 POST（确认弹窗的形状）不被当成 grantBonus：
-    // 走打款分支——worker-1 刚拿到 2500 分应付，但没有银行账户不入批
-    //（#1308），409 nothingToPay、不写库（再发一笔 Bonus 才会写账）。
+    // 同一环境下不带请求体的 POST（确认弹窗曾经的形状）不被当成
+    // grantBonus，也不再兜底走打款分支：400、不写库（PERM-047）。
     await withoutWrite(async () => {
-      const payoutResult = (await operatorPayouts.action(
+      const noIntent = (await operatorPayouts.action(
         actionArgs({ Cookie: cookie }),
-      )) as { data: { error: string }; init: ResponseInit };
-      expect(payoutResult.init.status).toBe(409);
-      expect(payoutResult.data.error).toBe("nothingToPay");
+      )) as { data: unknown; init: ResponseInit };
+      expect(noIntent.init.status).toBe(400);
+      expect(noIntent.data).toBeNull();
     });
   });
 
-  it("application/json 请求体带 intent=grantBonus：不读 intent，仍走打款分支（409 nothingToPay，decided 选项 A）", async () => {
+  it("application/json 请求体带 intent=grantBonus：不读 intent，400 不写库（PERM-047 推翻 decided 选项 A）", async () => {
     const { operatorPayouts } = await loadRoutes();
     const cookie = await loginFinance();
     await createWorker();
 
-    // 没有应付：打款分支在锁内判空，409、不写库；当成表单读的话会多出
-    // 一笔 BONUS 账本条目（200 granted），两条断言都能抓住。
+    // 当成表单读的话会落进发放分支（字段缺失 400 invalidIntent，data 非
+    // null）或打款分支（409）：400 + data null 两条断言都能抓住。
     await withoutWrite(async () => {
       const result = (await operatorPayouts.action(
         actionArgs(
           { Cookie: cookie, "Content-Type": "application/json" },
           { body: JSON.stringify({ intent: "grantBonus" }) },
         ),
-      )) as { data: { error: string }; init: ResponseInit };
-      expect(result.init.status).toBe(409);
-      expect(result.data.error).toBe("nothingToPay");
+      )) as { data: unknown; init: ResponseInit };
+      expect(result.init.status).toBe(400);
+      expect(result.data).toBeNull();
     });
   });
 
-  it("text/plain 请求体带 intent=grantBonus：不按表单读（formData() 会抛），仍走打款分支（409 nothingToPay）", async () => {
+  it("text/plain 请求体带 intent=grantBonus：不按表单读（formData() 会抛），400 不写库（PERM-047）", async () => {
     const { operatorPayouts } = await loadRoutes();
     const cookie = await loginFinance();
     await createWorker();
@@ -1455,9 +1632,9 @@ describe("/operator/payouts action：发放 Additional Bonus（#1223）", () => 
           { Cookie: cookie },
           { body: "intent=grantBonus&workerId=worker-1&amount=25.00&reason=Overtime" },
         ),
-      )) as { data: { error: string }; init: ResponseInit };
-      expect(result.init.status).toBe(409);
-      expect(result.data.error).toBe("nothingToPay");
+      )) as { data: unknown; init: ResponseInit };
+      expect(result.init.status).toBe(400);
+      expect(result.data).toBeNull();
     });
   });
 
