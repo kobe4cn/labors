@@ -40,7 +40,7 @@ import { lookupSuburb } from "../app/core/nz-suburbs";
 import { formatDistanceKm } from "../app/i18n/distance-format";
 import { repo } from "./support/db";
 import { chooseJobSort } from "./support/job-toolbar";
-import { cancelE2eJob, publishE2eJob } from "./support/flow";
+import { cancelE2eJob, publishE2eJobStartingSoon } from "./support/flow";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
 import { clickNav, forbidDirectNavigation } from "./support/navigation";
@@ -195,9 +195,12 @@ test.beforeAll(async ({ browser }) => {
   });
   // 两张自发单：默认地址（Mount Wellington）一张、Ōtāhuhu 一张——常驻
   // 口径与当前位置口径下「按距离」的相对顺序正好相反。
-  mwJobId = (await publishE2eJob(REQUESTER.id, MW_JOB_TITLE)).id;
+  // 抢单页分页后（#3089，一页 30 张，默认按开始时间，距离相同也按开始
+  // 时间）：本文件要停在第 1 页（本页按距离重排），发开始时间约 1 小时
+  // 后的单排到第 1 页。
+  mwJobId = (await publishE2eJobStartingSoon(REQUESTER.id, MW_JOB_TITLE)).id;
   otaJobId = (
-    await publishE2eJob(REQUESTER.id, OTA_JOB_TITLE, "general-repair", undefined, undefined, {
+    await publishE2eJobStartingSoon(REQUESTER.id, OTA_JOB_TITLE, "general-repair", {
       suburb: "Ōtāhuhu",
       city: "Auckland",
     })

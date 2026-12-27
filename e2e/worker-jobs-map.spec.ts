@@ -40,7 +40,7 @@ import { formatTimeWindow } from "../app/i18n/datetime";
 import { formatDistanceKm } from "../app/i18n/distance-format";
 import { LINZ_ATTRIBUTION_URL } from "../app/worker/job-map-frame";
 import { repo } from "./support/db";
-import { cancelE2eJob, publishE2eJob } from "./support/flow";
+import { cancelE2eJob, publishE2eJobStartingSoon } from "./support/flow";
 import {
   MOBILE_390,
   TILE_PATTERN,
@@ -203,10 +203,23 @@ test.beforeAll(async ({ browser }) => {
     equipment: [...EQUIPMENT_IDS],
   });
   const penroseAddress = { suburb: "Penrose", city: "Auckland" };
-  penroseA = await publishE2eJob(REQUESTER.id, PENROSE_A_TITLE, "general-repair", undefined, undefined, penroseAddress);
-  penroseB = await publishE2eJob(REQUESTER.id, PENROSE_B_TITLE, "general-repair", undefined, undefined, penroseAddress);
+  // 抢单页分页后（#3089，一页 30 张，默认按开始时间，距离相同也按开始
+  // 时间）：本文件要停在第 1 页（地图只画当前页），发开始时间约 1 小时
+  // 后的单排到第 1 页。
+  penroseA = await publishE2eJobStartingSoon(
+    REQUESTER.id,
+    PENROSE_A_TITLE,
+    "general-repair",
+    penroseAddress,
+  );
+  penroseB = await publishE2eJobStartingSoon(
+    REQUESTER.id,
+    PENROSE_B_TITLE,
+    "general-repair",
+    penroseAddress,
+  );
   ellerslieJobId = (
-    await publishE2eJob(REQUESTER.id, ELLERSLIE_TITLE, "general-repair", undefined, undefined, {
+    await publishE2eJobStartingSoon(REQUESTER.id, ELLERSLIE_TITLE, "general-repair", {
       suburb: "Ellerslie",
       city: "Auckland",
     })
