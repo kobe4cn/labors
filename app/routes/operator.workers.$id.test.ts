@@ -2023,6 +2023,7 @@ describe("/operator/workers/:id action：调查中标记", () => {
       }
     }
     expect((await currentHold())?.reason).toBe("Original hold");
+    expect((await state.audit!.list({}, { page: 1, pageSize: 50 })).total).toBe(0);
   });
 
   it.each(["general", "finance"] as const)(
@@ -2316,6 +2317,7 @@ describe("/operator/workers/:id action：调查中标记", () => {
     expect((noSourceCaught as Response).status).toBe(403);
 
     expect((await currentHold())?.reason).toBe("Original hold");
+    expect((await state.audit!.list({}, { page: 1, pageSize: 50 })).total).toBe(0);
   });
 });
 

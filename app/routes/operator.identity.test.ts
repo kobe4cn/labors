@@ -1296,6 +1296,7 @@ describe("/operator/identity action：通过", () => {
     expect((thrown as { init?: ResponseInit }).init?.status).toBe(403);
     expect((await latestRecord()).status).toBe("pending");
     expect(await state.notifier!.listFor("worker-1", { limit: 50 })).toEqual([]);
+    expect((await state.audit!.list({}, { page: 1, pageSize: 50 })).total).toBe(0);
   });
 
   it("Worker 带工作权利字段的通过 POST：页面与 .data 请求都 403，签证项不落库（#2754）", async () => {
@@ -1419,6 +1420,7 @@ describe("/operator/identity action：通过", () => {
     expect((thrown as Response).status).toBe(403);
     expect((await latestRecord()).status).toBe("pending");
     expect(await state.notifier!.listFor("worker-1", { limit: 50 })).toEqual([]);
+    expect((await state.audit!.list({}, { page: 1, pageSize: 50 })).total).toBe(0);
   });
 });
 
@@ -1838,6 +1840,7 @@ describe("/operator/identity action：门禁", () => {
     expect(await state.notifier!.listFor("worker-1", { limit: 50 })).toEqual(
       [],
     );
+    expect((await state.audit!.list({}, { page: 1, pageSize: 50 })).total).toBe(0);
   });
 
   it("跨站 POST：403，且不产生任何副作用（记录仍是 pending、无通知、无 Set-Cookie）", async () => {
@@ -1862,6 +1865,7 @@ describe("/operator/identity action：门禁", () => {
     expect(await state.notifier!.listFor("worker-1", { limit: 50 })).toEqual(
       [],
     );
+    expect((await state.audit!.list({}, { page: 1, pageSize: 50 })).total).toBe(0);
   });
 
   it("Origin: null 与只带外站 Referer：同样 403 无副作用", async () => {

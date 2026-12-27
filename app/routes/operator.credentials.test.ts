@@ -658,6 +658,7 @@ describe("/operator/credentials action：门禁", () => {
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
     expect((await workerCredential()).status).toBe("pending");
+    expect((await state.audit!.list({}, { page: 1, pageSize: 50 })).total).toBe(0);
   });
 
   it("Requester 登录：同样 403", async () => {
@@ -675,6 +676,7 @@ describe("/operator/credentials action：门禁", () => {
     );
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    expect((await state.audit!.list({}, { page: 1, pageSize: 50 })).total).toBe(0);
   });
 
   it("跨站 POST：403，且不产生任何副作用（记录仍是 pending）", async () => {
@@ -696,6 +698,7 @@ describe("/operator/credentials action：门禁", () => {
     const saved = await workerCredential();
     expect(saved.status).toBe("pending");
     expect(saved.reviewedBy).toBeUndefined();
+    expect((await state.audit!.list({}, { page: 1, pageSize: 50 })).total).toBe(0);
   });
 
   it("伪造 intent 值：400，记录不变", async () => {
