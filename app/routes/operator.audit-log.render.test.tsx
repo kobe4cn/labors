@@ -538,3 +538,65 @@ describe("/operator/audit-log 列表页：「范围」列不折行（#3178，#32
     );
   });
 });
+
+describe("/operator/audit-log 列表页：时间 / 操作人 / 范围不折行，长 id 列内折行（#3178 主控追加）", () => {
+  it("时间、操作人、范围三列表头与单元格都带 whitespace-nowrap；数据主体、对象带 break-all", () => {
+    const LONG = "00000000-0000-4000-8000-000000003246";
+    const html = renderPage({
+      lang: "zh-CN",
+      rows: [
+        SYSTEM_ROW,
+        {
+          ...SYSTEM_ROW,
+          id: "audit-2",
+          actorUserId: "operator-2",
+          actorLabel: "运营 2",
+          subjectId: LONG,
+          subjectLabel: LONG,
+          objectLabel: `job ${LONG}`,
+        },
+      ],
+      page: 1,
+      total: 2,
+      pageSize: 50,
+      ...BASE,
+    });
+
+    const thInners = [...html.matchAll(/<th\b[^>]*>([\s\S]*?)<\/th>/g)].map(
+      (match) => match[1],
+    );
+    expect(thInners).toHaveLength(7);
+    for (const index of [0, 1, 5]) {
+      expect(thInners[index]).toMatch(/^<span class="whitespace-nowrap">[^<]+<\/span>$/);
+    }
+    const rowsHtml = [...html.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/g)].map(
+      (match) => [...match[1].matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/g)].map((cell) => cell[1]),
+    ).filter((cells) => cells.length === 7);
+    expect(rowsHtml).toHaveLength(2);
+    // 系统操作人（纯文本）与用户操作人（链接）都不折行。
+    expect(rowsHtml[0]![1]).toBe('<span class="whitespace-nowrap">System</span>');
+    expect(rowsHtml[1]![1]).toMatch(/^<a [^>]*class="whitespace-nowrap [^"]*"[^>]*>运营 2<\/a>$/);
+    expect(rowsHtml[1]![0]).toContain("whitespace-nowrap");
+    expect(rowsHtml[1]![5]).toContain("whitespace-nowrap");
+    // 长 id：数据主体链接与对象都 break-all，且 id 只出现一次。
+    expect(rowsHtml[1]![3]).toMatch(new RegExp(`^<a [^>]*class="break-all [^"]*"[^>]*>${LONG}<\/a>$`));
+    expect(rowsHtml[1]![4]).toBe(`<span class="break-all tabular-nums">job ${LONG}</span>`);
+  });
+
+  it("数据主体筛选取不到名字（显示名 === id）时，标签只显示一次 id", () => {
+    const LONG = "00000000-0000-4000-8000-000000003246";
+    const html = renderPage({
+      lang: "zh-CN",
+      rows: [],
+      page: 1,
+      total: 0,
+      pageSize: 50,
+      ...BASE,
+      active: { subject: LONG },
+      activeSubjectName: LONG,
+    });
+
+    expect(html).toContain(`数据主体：${LONG}`);
+    expect(html).not.toContain(`${LONG} (${LONG})`);
+  });
+});

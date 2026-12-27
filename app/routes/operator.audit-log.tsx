@@ -106,7 +106,8 @@ function subjectLabelOf(
     record.subject.type === "user"
       ? userName(record.subject.id)
       : (orgNames.get(record.subject.id) ?? record.subject.id);
-  return `${name} (${record.subject.id})`;
+  // 取不到名字时（回落为 id 本身）只显示一次 id，不拼成「id (id)」。
+  return name === record.subject.id ? name : `${name} (${record.subject.id})`;
 }
 
 /**
@@ -312,7 +313,11 @@ export default function OperatorAuditLogPage() {
   if (active.subject !== undefined && activeSubjectName !== null) {
     chips.push({
       key: "subject",
-      label: `${t(lang, "operator.auditLog.filter.subjectPrefix")}${activeSubjectName} (${active.subject})`,
+      label: `${t(lang, "operator.auditLog.filter.subjectPrefix")}${
+        activeSubjectName === active.subject
+          ? active.subject
+          : `${activeSubjectName} (${active.subject})`
+      }`,
       removeHref: auditLogHref(active, 1, { subject: undefined }),
     });
   }
@@ -344,23 +349,33 @@ export default function OperatorAuditLogPage() {
   const columns: DataTableColumn<Row>[] = [
     {
       key: "occurredAt",
-      header: t(lang, "operator.auditLog.column.occurredAt"),
+      // 时间、操作人、范围三列表头与单元格都不折行（窄屏下曾被挤成每字一行）；
+      // 数据主体、对象两列放长 id，用 break-all 在列内折行。
+      header: (
+        <span className="whitespace-nowrap">
+          {t(lang, "operator.auditLog.column.occurredAt")}
+        </span>
+      ),
       render: (row) => (
         <span className="whitespace-nowrap tabular-nums">{row.occurredAtLabel}</span>
       ),
     },
     {
       key: "actor",
-      header: t(lang, "operator.auditLog.column.actor"),
+      header: (
+        <span className="whitespace-nowrap">
+          {t(lang, "operator.auditLog.column.actor")}
+        </span>
+      ),
       // 名字链到「只看这个操作人」：带上该行 id、保留其他已生效筛选、
       // 回到第 1 页；系统写入没有 id，纯文本不可点。
       render: (row) =>
         row.actorUserId === null ? (
-          row.actorLabel
+          <span className="whitespace-nowrap">{row.actorLabel}</span>
         ) : (
           <Link
             to={auditLogHref(active, 1, { actor: row.actorUserId })}
-            className="text-primary hover:underline"
+            className="whitespace-nowrap text-primary hover:underline"
           >
             {row.actorLabel}
           </Link>
@@ -381,7 +396,7 @@ export default function OperatorAuditLogPage() {
         ) : (
           <Link
             to={auditLogHref(active, 1, { subject: row.subjectId })}
-            className="text-primary hover:underline"
+            className="break-all text-primary hover:underline"
           >
             {row.subjectLabel}
           </Link>
@@ -391,7 +406,7 @@ export default function OperatorAuditLogPage() {
       key: "object",
       header: t(lang, "operator.auditLog.column.object"),
       render: (row) => (
-        <span className="whitespace-nowrap tabular-nums">{row.objectLabel}</span>
+        <span className="break-all tabular-nums">{row.objectLabel}</span>
       ),
     },
     {

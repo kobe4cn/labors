@@ -31248,7 +31248,8 @@ test.describe.serial("主链路", () => {
           /\S/,
           "Operator 2",
           action,
-          new RegExp(`\\(${worker.id}\\)$`),
+          // 专用 Worker 没有姓名：取不到名字时只显示一次 id（#3178）。
+          worker.id,
           object,
           "Platform",
           reason,

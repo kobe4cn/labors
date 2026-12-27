@@ -463,6 +463,23 @@ describe("/operator/audit-log loader：行显示", () => {
     ]);
   });
 
+  it("数据主体取不到名字（user / organization 都查不到）：只显示一次 id，不拼成「id (id)」", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const ghost = "00000000-0000-4000-8000-000000003246";
+    await seedAuditEntries([
+      { action: "identity.reject", subject: { type: "user", id: ghost } },
+      { action: "organizationMember.add", subject: { type: "organization", id: ghost } },
+    ]);
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const data = (await route.loader(
+      loaderArgs({ Cookie: cookie }, `${PAGE_URL}?subject=${ghost}`),
+    )) as LoaderData;
+
+    expect(data.rows.map((row) => row.subjectLabel)).toEqual([ghost, ghost]);
+    expect(data.activeSubjectName).toBe(ghost);
+  });
+
   it("对象为空显示 —，有对象显示「类型 id」原样", async () => {
     const { route, commitLogin } = await loadRoute();
     await seedAuditEntries([
