@@ -11,11 +11,12 @@
 // 勾上后那一项固定按 0/0 写进排期（ADR 0033 §1：「关」就是 0/0），它的
 // 两个数字框整个跳过——必填与格式校验都不做。
 import {
+  effectiveFeeRates,
   validateFeeRateSchedule,
   type FeeRateScheduleErrorCode,
   type FeeRateScheduleField,
 } from "../core/fee-rates";
-import type { FeeRateSchedule, FeeRates } from "../core/ports";
+import type { FeeRateSchedule, FeeRates, ServiceFeeRate } from "../core/ports";
 import { parseNzdToCents } from "../i18n/money";
 import { nzLocalToUtc } from "../i18n/nz-time";
 import { singleString } from "./category-form";
@@ -112,6 +113,34 @@ const NUMBER_FIELDS = [
 ] as const;
 
 type NumberField = (typeof NUMBER_FIELDS)[number];
+
+/**
+ * 「不收」勾选框的预填（#3079）：某项按「最新一条待生效排期（没有待生效
+ * 就取当前生效）」是 0/0（ADR 0033 §1 的「关」）时默认勾上——表单表达
+ * 「下一条排期从哪里接着改」，只改另一项直接提交时，这项按 0/0 带回，
+ * 不会在下一条排期里悄悄恢复收费。取值用 effectiveFeeRates 在
+ * max(now, 最晚生效时刻) 处算：同一生效时刻取 createdAt 最晚的一条，
+ * 撤销行自然覆盖原排期（不能只看 pending 最后一条：里面含已被替代的行）。
+ */
+export function feeRateFormPrefill(
+  schedules: readonly FeeRateSchedule[],
+  now: Date,
+): { serviceFeeOff: boolean; paymentFeeOff: boolean } {
+  const at = schedules.reduce(
+    (max, schedule) =>
+      schedule.effectiveFrom.getTime() > max.getTime()
+        ? schedule.effectiveFrom
+        : max,
+    now,
+  );
+  const rates = effectiveFeeRates(schedules, at);
+  const isOff = (rate: ServiceFeeRate): boolean =>
+    rate.bps === 0 && rate.fixed === 0;
+  return {
+    serviceFeeOff: isOff(rates.serviceFee),
+    paymentFeeOff: isOff(rates.paymentFee),
+  };
+}
 
 export function parseFeeRateForm(
   form: FormData,

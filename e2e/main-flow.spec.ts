@@ -17269,6 +17269,14 @@ test.describe.serial("主链路", () => {
         }),
       })
       .locator("tbody tr");
+    const serviceFeeOffBox = scheduleCard.getByRole("checkbox", {
+      name: "Don't charge Service Fee (covered by the platform)",
+      exact: true,
+    });
+    const paymentFeeOffBox = scheduleCard.getByRole("checkbox", {
+      name: "Don't charge payment fee (covered by the platform)",
+      exact: true,
+    });
     const submitFeeRates = async (fields: {
       date?: string;
       time?: string;
@@ -17368,23 +17376,18 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
     await expect(pendingRows).toHaveCount(2);
 
-    // #3041（票面 Browser check）：两项各一个「不收（平台承担）」勾选框。
-    // 从导航重新进入（外壳导航是普通 <a>，整页加载，清掉上面 400 的回填）；
-    // 此刻 Service Fee 是 0/0，按规则预填默认 5 / 0.00，Payment fee 预填
-    // 当前生效的 2.7 / 0.30，两个勾选框都不勾。两个勾选框的可访问名称
-    // 各带费用名，按名称定位。
+    // #3041（票面 Browser check）+ #3079：两项各一个「不收（平台承担）」
+    // 勾选框。从导航重新进入（外壳导航是普通 <a>，整页加载，清掉上面
+    // 400 的回填）。此刻 Service Fee 当前生效是 0/0，但库里还挂着一条
+    // 待生效的撤销行（明天 10:00 恢复 5% / 2.7%）：「不收」勾选框的默认
+    // 勾选以最新一条待生效排期为准（#3079 decided 口径 A），两项都不勾、
+    // 数字框都可填。数字框预填不变（#3041）：0/0 的项按当前生效回落默认
+    // 5 / 0.00，另一项预填当前生效的 2.7 / 0.30。若实现错看当前生效
+    //（口径 B），这里 serviceFeeOff 会被勾上，本用例红。
     await Promise.all([page.waitForEvent("load"), feeRatesLink.click()]);
     await expect(page).toHaveURL(/\/operator\/fee-rates$/);
     const numberBox = (label: string) =>
       scheduleCard.getByLabel(label, { exact: true });
-    const serviceFeeOffBox = scheduleCard.getByRole("checkbox", {
-      name: "Don't charge Service Fee (covered by the platform)",
-      exact: true,
-    });
-    const paymentFeeOffBox = scheduleCard.getByRole("checkbox", {
-      name: "Don't charge payment fee (covered by the platform)",
-      exact: true,
-    });
     await expect(serviceFeeOffBox).not.toBeChecked();
     await expect(paymentFeeOffBox).not.toBeChecked();
     await expect(numberBox("Service Fee percent (%)")).toHaveValue("5");
@@ -17429,9 +17432,11 @@ test.describe.serial("主链路", () => {
       historyRows.filter({ hasText: "Not charged (covered by the platform)" }).filter({ hasText: "5% + NZ$0.00" }).locator("td").nth(3),
     ).toHaveText("Operator 1");
 
-    // 提交成功是客户端导航（不整页加载）：表单也按新预填重置——勾选框
-    // 不勾、Payment fee 两个框可填且预填默认 2.7 / 0.30（当前 0/0），
-    // 「立即生效」不勾，不留上次的勾选与输入。
+    // 提交成功是客户端导航（不整页加载）：表单也按新预填重置——Payment
+    // fee 当前刚被改成 0/0，但仍以待生效撤销行（明天 10:00 恢复 2.7%）
+    // 为准（#3079 decided 口径 A）：勾选框不勾、两个框可填，预填默认
+    // 2.7 / 0.30（#3041：0/0 按当前生效回落默认值）；「立即生效」不勾，
+    // 不留上次的勾选与输入。
     await expect(paymentFeeOffBox).not.toBeChecked();
     await expect(serviceFeeOffBox).not.toBeChecked();
     await expect(numberBox("Payment fee percent (%)")).toBeEnabled();
@@ -17442,8 +17447,9 @@ test.describe.serial("主链路", () => {
       scheduleCard.getByRole("checkbox", { name: "Effective immediately" }),
     ).not.toBeChecked();
 
-    // 再排一条：从导航重新进入，Payment fee 当前是 0/0，预填默认
-    // 2.7 / 0.30，勾选框不勾、两个框可填。
+    // 再排一条：从导航重新进入，Payment fee 当前是 0/0，「不收」勾选框
+    // 仍以待生效撤销行（明天 10:00 恢复 2.7%）为准不勾（#3079 口径 A），
+    // 预填默认 2.7 / 0.30（#3041）、两个框可填。
     await Promise.all([page.waitForEvent("load"), feeRatesLink.click()]);
     await expect(page).toHaveURL(/\/operator\/fee-rates$/);
     await expect(paymentFeeOffBox).not.toBeChecked();
