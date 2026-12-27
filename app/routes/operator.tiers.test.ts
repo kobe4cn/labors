@@ -379,6 +379,7 @@ describe("/operator/tiers action：权限门禁", () => {
         route.action(actionArgs(changedForm(), { Cookie: cookie }, { url })),
       );
       expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      expect((await state.audit!.list({}, { page: 1, pageSize: 50 })).rows).toHaveLength(0);
     });
   });
 
@@ -401,6 +402,7 @@ describe("/operator/tiers action：权限门禁", () => {
       );
       expect(caught).toBeInstanceOf(Response);
       expect((caught as Response).status).toBe(403);
+      expect((await state.audit!.list({}, { page: 1, pageSize: 50 })).rows).toHaveLength(0);
     });
   });
 
@@ -424,6 +426,7 @@ describe("/operator/tiers action：权限门禁", () => {
       );
       expect(caught).toBeInstanceOf(Response);
       expect((caught as Response).status).toBe(403);
+      expect((await state.audit!.list({}, { page: 1, pageSize: 50 })).rows).toHaveLength(0);
     });
   });
 

@@ -392,6 +392,7 @@ describe("/operator/credential-types action：门禁", () => {
     );
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    expect((await state.audit!.list({}, { page: 1, pageSize: 50 })).rows).toHaveLength(0);
     expect(await state.repo!.getCredentialType("test-first-aid")).toBeUndefined();
   });
 
@@ -409,6 +410,7 @@ describe("/operator/credential-types action：门禁", () => {
     );
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    expect((await state.audit!.list({}, { page: 1, pageSize: 50 })).rows).toHaveLength(0);
   });
 
   it("跨站 POST（新增）：403，且不产生任何副作用（不建行）", async () => {
@@ -426,6 +428,7 @@ describe("/operator/credential-types action：门禁", () => {
 
     expect(caught).toBeInstanceOf(Response);
     expect((caught as Response).status).toBe(403);
+    expect((await state.audit!.list({}, { page: 1, pageSize: 50 })).rows).toHaveLength(0);
     expect(await state.repo!.getCredentialType("test-first-aid")).toBeUndefined();
   });
 
@@ -453,6 +456,7 @@ describe("/operator/credential-types action：门禁", () => {
       );
 
       expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      expect((await state.audit!.list({}, { page: 1, pageSize: 50 })).rows).toHaveLength(0);
     }
     expect(
       (await state.repo!.getCredentialType("electrician"))!.active,
@@ -474,6 +478,7 @@ describe("/operator/credential-types action：门禁", () => {
 
     expect(caught).toBeInstanceOf(Response);
     expect((caught as Response).status).toBe(403);
+    expect((await state.audit!.list({}, { page: 1, pageSize: 50 })).rows).toHaveLength(0);
     expect(
       (await state.repo!.getCredentialType("electrician"))!.active,
     ).toBe(true);
