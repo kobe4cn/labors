@@ -101,7 +101,8 @@ function runScheduler(env: Record<string, string>): {
   return { status: result.status ?? -1, stderr: result.stderr };
 }
 
-describe("调度进程启动即做外部服务配置判定（#1352）", () => {
+// 负载下 tsx 冷启动会超过 vitest 默认 5 秒：用例超时对齐子进程超时 + 5 秒（#3141）。
+describe("调度进程启动即做外部服务配置判定（#1352）", { timeout: 35_000 }, () => {
   // 开关、key 的值都带标记：断言 stderr 不回显变量的值。
   const SWITCH_VALUE = "scheduler-test-fake-switch-marker";
   const LIVE_SECRET_VALUE = "sk_live_scheduler-test-marker";
@@ -151,7 +152,7 @@ describe("调度进程启动即做外部服务配置判定（#1352）", () => {
 // 它们），但 DATABASE_URL 必须配——启动判定放行后，组装（getServerPool）时
 // 缺了以退出码 1 失败、stderr 点名变量（连接串含密码，报错不回显值）。夹具
 // CHILD_BASE_ENV 里 DATABASE_URL 就是空串，这里显式再给一遍。
-describe("调度进程缺 DATABASE_URL（#1711）", () => {
+describe("调度进程缺 DATABASE_URL（#1711）", { timeout: 35_000 }, () => {
   it("生产 + DATABASE_URL 为空串：退出码 1，stderr 点名 DATABASE_URL", () => {
     const { status, stderr } = runScheduler({
       NODE_ENV: "production",
@@ -173,7 +174,7 @@ describe("调度进程缺 DATABASE_URL（#1711）", () => {
 describe.each([
   ["生产", "production"],
   ["非生产", "development"],
-])("调度进程启动即校验 AWS 短信必填项（%s）", (_label, nodeEnv) => {
+])("调度进程启动即校验 AWS 短信必填项（%s）", { timeout: 35_000 }, (_label, nodeEnv) => {
   // 生产还必须配银行账号加密密钥（#1380，规则排在短信前面）：给了合法的
   // 密钥，stderr 里才只剩短信的报错。
   const VALID_BANK_KEYS = {
@@ -221,7 +222,7 @@ describe.each([
 describe.each([
   ["生产", "production"],
   ["非生产", "development"],
-])("调度进程启动即校验照片存储必填项（%s）", (_label, nodeEnv) => {
+])("调度进程启动即校验照片存储必填项（%s）", { timeout: 35_000 }, (_label, nodeEnv) => {
   // 生产还必须配银行账号加密密钥（#1380，规则排在照片存储前面）：给了合法的
   // 密钥，stderr 里才只剩照片存储的报错。
   const VALID_BANK_KEYS = {
@@ -264,7 +265,7 @@ describe.each([
 
 // #1380：调度进程和 Web 共用同一个判定——它本身不读写银行账号，生产没配
 // BANK_ACCOUNT_ENCRYPTION_KEYS（或配错）同样起不来。
-describe("调度进程启动即校验银行账号加密密钥（#1380）", () => {
+describe("调度进程启动即校验银行账号加密密钥（#1380）", { timeout: 35_000 }, () => {
   // 开发回退密钥的值带标记性的正文：断言 stderr 不回显它。
   const DEV_KEY_BODY = DEV_BANK_ACCOUNT_ENCRYPTION_KEYS.slice(
     DEV_BANK_ACCOUNT_ENCRYPTION_KEYS.indexOf(":") + 1,
@@ -312,7 +313,7 @@ describe("调度进程启动即校验银行账号加密密钥（#1380）", () =>
   });
 });
 
-describe("调度进程启动即校验 Stripe 必填项（#1452）", () => {
+describe("调度进程启动即校验 Stripe 必填项（#1452）", { timeout: 35_000 }, () => {
   it("生产缺 STRIPE_WEBHOOK_SECRET：退出码 1，stderr 只点名它、不含已配 key 的值", () => {
     const { status, stderr } = runScheduler({
       NODE_ENV: "production",
@@ -335,7 +336,7 @@ describe("调度进程启动即校验 Stripe 必填项（#1452）", () => {
 // #1360（#1302 的 D3，ADR 0016）：调度进程不查地址，但走的是同一个判定，
 // 开发和生产缺 ADDRESSFINDER_KEY / ADDRESSFINDER_SECRET 同样起不来——没有
 // 「全不配就关闭补全」的退路。
-describe("调度进程启动即校验地址补全凭据（#1360）", () => {
+describe("调度进程启动即校验地址补全凭据（#1360）", { timeout: 35_000 }, () => {
   it.each(ADDRESS_LOOKUP_ENV_VARS)(
     "生产缺 %s：退出码 1，stderr 只点名它、不含已配凭据的值",
     (missing) => {
@@ -379,7 +380,7 @@ describe("调度进程启动即校验地址补全凭据（#1360）", () => {
 // #1361（#1302 的 D3，ADR 0016）：调度进程不翻译内容，但走的是同一个判定，
 // 开发和生产缺 GOOGLE_TRANSLATE_API_KEY 同样起不来——没有「没配 Key 就显示
 // 原文」的退路。报错来自统一判定，不是运行时组装时的兜底。
-describe("调度进程启动即校验翻译 Key（#1361）", () => {
+describe("调度进程启动即校验翻译 Key（#1361）", { timeout: 35_000 }, () => {
   const TRANSLATE_MISSING_RULE =
     "- 翻译配置缺：GOOGLE_TRANSLATE_API_KEY。开发和生产都必须配 GOOGLE_TRANSLATE_API_KEY" +
     "（GOOGLE_TRANSLATE_API_BASE 可选）";
