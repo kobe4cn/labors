@@ -1019,7 +1019,13 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
   // 条件写入裁决（#1337）：单条 UPDATE 只在未提交且未结案时命中
   //（submitted_at / resolved_at 都 IS NULL），并发下第二次提交 / 财务
   // 确认先到时 0 行，按 undefined 返回（写法同 transition：形状不对的
-  // id 不碰数据库）。金额合法性由调用方在写库前校验。
+  // id 不碰数据库）。金额合法性（格式、>0、单次上限）由调用方在写库前
+  // 校验；带 cap 且裁决是 refund 时（WAR-015）在同一事务里先判 Guarantee
+  // 累计上限再写——先锁 Claim 的 Assignment 行（照 confirmDispute，与
+  // assignRepair / transitionWithEntries / 并发确认在同一把锁上排队），
+  // 用 guaranteeOccupiedForJob 读已占用额度，超了抛
+  // GuaranteeAmountError、事务回滚、原记录不动；提交与确认之间仍可能
+  // 有返修费被指派，confirmDispute 的累计检查保留。
   async submitDisputeVerdict(
     disputeId: string,
     verdict: {
@@ -1028,27 +1034,56 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
       submittedBy: string;
       submittedAt: Date;
     },
+    cap?: GuaranteeCap,
   ): Promise<WarrantyDispute | undefined> {
     if (!isPlausibleId(disputeId)) return undefined;
-    const rows = await this.db
-      .update(schema.warrantyDisputes)
-      .set({
-        verdictKind: verdict.kind,
-        amountCents: verdict.amountCents ?? null,
-        submittedBy: verdict.submittedBy,
-        submittedAt: verdict.submittedAt,
-      })
-      .where(
-        and(
-          eq(schema.warrantyDisputes.id, disputeId),
-          // 前置条件防并发覆盖：已提交（submitted_at 非空）或已结案
-          //（resolved_at 非空）的 Dispute 不再改
-          isNull(schema.warrantyDisputes.submittedAt),
-          isNull(schema.warrantyDisputes.resolvedAt),
-        ),
-      )
-      .returning();
-    return rows[0] === undefined ? undefined : disputeFromRow(rows[0]);
+    const write = (db: Db | Tx) =>
+      db
+        .update(schema.warrantyDisputes)
+        .set({
+          verdictKind: verdict.kind,
+          amountCents: verdict.amountCents ?? null,
+          submittedBy: verdict.submittedBy,
+          submittedAt: verdict.submittedAt,
+        })
+        .where(
+          and(
+            eq(schema.warrantyDisputes.id, disputeId),
+            // 前置条件防并发覆盖：已提交（submitted_at 非空）或已结案
+            //（resolved_at 非空）的 Dispute 不再改
+            isNull(schema.warrantyDisputes.submittedAt),
+            isNull(schema.warrantyDisputes.resolvedAt),
+          ),
+        )
+        .returning();
+    if (cap === undefined || verdict.kind !== "refund") {
+      const rows = await write(this.db);
+      return rows[0] === undefined ? undefined : disputeFromRow(rows[0]);
+    }
+    return this.db.transaction(async (tx) => {
+      // 先锁 Dispute 对应的 Assignment 行（写法同 confirmDispute）。
+      const disputeRows = await tx
+        .select({ assignmentId: schema.warrantyDisputes.assignmentId })
+        .from(schema.warrantyDisputes)
+        .where(eq(schema.warrantyDisputes.id, disputeId));
+      if (disputeRows[0] === undefined) return undefined;
+      await tx
+        .select({ id: schema.assignments.id })
+        .from(schema.assignments)
+        .where(eq(schema.assignments.id, disputeRows[0].assignmentId))
+        .for("update");
+      // 仍在同一事务、同一把锁内：READ COMMITTED 每条语句取新快照，
+      // occupied 读到先提交事务已落的账与返修单。已赔 / 已出资 + 进行中
+      // 返修占用 + 本次 ≤ 上限才写（#421 / #458，ADR 0005）。
+      const occupied = await guaranteeOccupiedForJob(tx, cap.jobId);
+      if (occupied + (verdict.amountCents ?? 0) > cap.limit) {
+        throw new GuaranteeAmountError(
+          `job ${cap.jobId} already paid ${occupied} cents; this payout would exceed the per-job cap ${cap.limit}`,
+        );
+      }
+      const rows = await write(tx);
+      return rows[0] === undefined ? undefined : disputeFromRow(rows[0]);
+    });
   }
 
   // 条件写入财务确认（#1337 拆 4c-1 / 4c-2a / 4c-2b，确认即结案）：单条

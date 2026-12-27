@@ -11023,17 +11023,19 @@ test.describe.serial("主链路", () => {
   // #2935（票面 Browser check，ADR 0033 第 7 条）：Category 编辑页的
   // Service Fee 只许财务改。普通运营 operator-2 打开跟随全局的 Carpet
   // cleaning：只读「Follows global rate: 5% + NZ$0.00」、区块里没有费率
-  // 输入框；往表单里塞 feeMode=custom 与费率字段、同时改质保天数提交——
-  // 质保照常保存，费率与跟随全局标记不变（服务端忽略，不只靠前端隐藏）。
+  // 输入框；#3045 起往表单里塞任何一个费率字段提交一律 403、不写库，不带
+  // 费率字段正常提交 302 照常保存（服务端拦截，不只靠前端隐藏）。
   // 财务（现建的专用号）看到单选、默认「跟随全局」且没有输入框；选「单独
   // 设置」填 31 被挡在字段上不写库，填 6 / 0 保存读回单独设置 600/0；改回
-  // 「跟随全局」保存读回跟随全局。开场与 finally 都把 Carpet cleaning
+  // 「跟随全局」保存读回跟随全局。支付手续费（#3045）：跟随全局 → 自定义
+  // 3 / 0.50 → 关闭，各自读回，平台服务费不受影响；普通运营看关闭的只读
+  // 文案；最后改回跟随全局。开场与 finally 都把 Carpet cleaning
   // 恢复成预置值（跟随全局），不把改动漏给后面的步骤。
   const carpetCleaningPreset = {
     ...carpetCleaning,
     noShowGraceMinutes: DEFAULT_NO_SHOW_GRACE_MINUTES,
   };
-  test("Operator 编辑 Category 费率：普通运营只读且提交被忽略，财务可切单独设置 / 跟随全局（#2935）", async ({
+  test("Operator 编辑 Category 费率：普通运营只读且带费率字段 403，财务可设 Service Fee 与支付手续费（#2935 / #3045）", async ({
     browser,
   }) => {
     const page = operatorPage!;
@@ -11061,41 +11063,66 @@ test.describe.serial("主链路", () => {
       await expect(page.locator('input[name="feeFixed"]')).toHaveCount(0);
       await expect(page.locator('input[name="feeMode"]')).toHaveCount(0);
 
-      // 塞费率字段并改质保天数提交：跳回列表，质保变了、费率与标记没变。
-      const warranty = page.getByLabel("Warranty (days)");
-      await warranty.fill("7");
-      await page.evaluate(() => {
-        const form = document
-          .querySelector('input[name="warrantyDays"]')
-          ?.closest("form");
-        if (!form) throw new Error("找不到编辑表单");
-        for (const [name, value] of Object.entries({
-          feeMode: "custom",
-          feePercent: "9",
-          feeFixed: "1.00",
-        })) {
-          const input = document.createElement("input");
-          input.type = "hidden";
-          input.name = name;
-          input.value = value;
-          form.appendChild(input);
-        }
-      });
-      await page.getByRole("button", { name: "Save changes" }).click();
-      await expect(page).toHaveURL(/\/operator\/categories$/);
+      // 支付手续费（#3045）：跟随全局时只读「Follows global: 2.7% + NZ$0.30」，
+      // 没有支付手续费输入框与单选。
+      await expect(
+        page.getByText("Follows global: 2.7% + NZ$0.30", { exact: true }),
+      ).toBeVisible();
+      await expect(page.locator('input[name^="paymentFee"]')).toHaveCount(0);
+
+      // 非财务带任何费率字段一律 403、什么都不写（#3045 收紧 #2935 的
+      // 「忽略费率字段照存」）：用当前表单原样加一个费率键、同时改质保
+      // 天数 POST，6 个费率键逐个试；再不带费率键正常提交，302 照常保存。
+      const generalPost = (extra: Record<string, string>) =>
+        page.evaluate(async (extra) => {
+          const form = document
+            .querySelector('input[name="warrantyDays"]')
+            ?.closest("form");
+          if (!form) throw new Error("找不到编辑表单");
+          const body = new FormData(form);
+          body.set("warrantyDays", "7");
+          for (const [name, value] of Object.entries(extra)) {
+            body.set(name, value);
+          }
+          const response = await fetch(location.pathname, {
+            method: "POST",
+            body,
+            redirect: "manual",
+          });
+          return response.type === "opaqueredirect" ? 302 : response.status;
+        }, extra);
+      const beforeForbidden = await repo.getCategory("carpet-cleaning");
+      const feeFields: Record<string, string>[] = [
+        { feeMode: "custom" },
+        { feePercent: "9" },
+        { feeFixed: "1.00" },
+        { paymentFeeMode: "off" },
+        { paymentFeePercent: "3" },
+        { paymentFeeFixed: "0.50" },
+      ];
+      for (const extra of feeFields) {
+        expect(await generalPost(extra)).toBe(403);
+      }
+      expect(await repo.getCategory("carpet-cleaning")).toEqual(
+        beforeForbidden,
+      );
+      expect(await generalPost({})).toBe(302);
       const afterGeneral = await repo.getCategory("carpet-cleaning");
       expect(afterGeneral?.warrantyDays).toBe(7);
       expect(afterGeneral?.feeFollowsGlobal).toBe(true);
       expect(afterGeneral?.serviceFeeRate).toEqual(
         carpetCleaning.serviceFeeRate,
       );
+      expect(afterGeneral?.paymentFeeMode).toBeUndefined();
 
       // 2. 财务：单选默认「跟随全局」，不显示费率输入框。
       const finance = await financeContext.newPage();
       await login(finance, FEE_FINANCE_OPERATOR_PHONE, editUrl);
-      const followGlobal = finance.getByRole("radio", {
-        name: "Follow global rate",
-      });
+      // #3045 起支付手续费区块也有一个「Follow global rate」单选，按
+      // name / value 取 Service Fee 这一组。
+      const followGlobal = finance.locator(
+        'input[name="feeMode"][value="global"]',
+      );
       const setSeparately = finance.getByRole("radio", {
         name: "Set separately",
       });
@@ -11143,6 +11170,79 @@ test.describe.serial("主链路", () => {
       );
       await finance.goto(editUrl);
       await expect(followGlobal).toBeChecked();
+
+      // 5. 支付手续费（#3045 票面 Browser check）：单选停在「跟随全局」、
+      //    旁边显示当前全局 2.7% + NZ$0.30；两个区块的单选按 name 分组。
+      const paymentFeeGlobal = finance.locator(
+        'input[name="paymentFeeMode"][value="global"]',
+      );
+      const paymentFeeCustom = finance.getByRole("radio", { name: "Custom" });
+      const paymentFeeOff = finance.getByRole("radio", {
+        name: "Don't charge (covered by the platform)",
+      });
+      await expect(paymentFeeGlobal).toBeChecked();
+      await expect(
+        finance.getByText("Current global rate: 2.7% + NZ$0.30", {
+          exact: true,
+        }),
+      ).toBeVisible();
+      await expect(finance.locator('input[name^="paymentFee"]:not([type="radio"])')).toHaveCount(0);
+
+      // 选「自定义」填 3 / 0.50 保存：重进后停在自定义、输入框 3 和 0.50。
+      await paymentFeeCustom.check();
+      const paymentFeePercent = finance.getByLabel("Payment fee (%)");
+      const paymentFeeFixed = finance.getByLabel("Payment fee (fixed)");
+      await paymentFeePercent.fill("3");
+      await paymentFeeFixed.fill("0.50");
+      await finance.getByRole("button", { name: "Save changes" }).click();
+      await expect(finance).toHaveURL(/\/operator\/categories$/);
+      const paymentCustom = await repo.getCategory("carpet-cleaning");
+      expect(paymentCustom?.paymentFeeMode).toBe("custom");
+      expect(paymentCustom?.paymentFeeRate).toEqual({ bps: 300, fixed: 50 });
+      expect(paymentCustom?.feeFollowsGlobal).toBe(true);
+      await finance.goto(editUrl);
+      await expect(paymentFeeCustom).toBeChecked();
+      await expect(paymentFeePercent).toHaveValue("3");
+      await expect(paymentFeeFixed).toHaveValue("0.50");
+
+      // 改选「关闭」保存：重进后停在关闭、没有输入框，平台服务费仍跟随全局。
+      await paymentFeeOff.check();
+      await expect(paymentFeePercent).toHaveCount(0);
+      await finance.getByRole("button", { name: "Save changes" }).click();
+      await expect(finance).toHaveURL(/\/operator\/categories$/);
+      expect((await repo.getCategory("carpet-cleaning"))?.paymentFeeMode).toBe(
+        "off",
+      );
+      await finance.goto(editUrl);
+      await expect(paymentFeeOff).toBeChecked();
+      await expect(followGlobal).toBeChecked();
+      await expect(
+        finance.getByText("Current global rate: 5% + NZ$0.00", { exact: true }),
+      ).toBeVisible();
+
+      // 6. 普通运营看关闭：只读文字恰好是「Not charged (covered by the
+      //    platform)」，不带费率；没有支付手续费输入框。
+      await page.goto(editUrl);
+      const paymentFeeLabel = page.getByText("Payment fee", { exact: true });
+      await expect(paymentFeeLabel).toHaveCount(1);
+      await expect(
+        paymentFeeLabel
+          .locator("xpath=..")
+          .getByText("Not charged (covered by the platform)", { exact: true }),
+      ).toBeVisible();
+      await expect(paymentFeeLabel.locator("xpath=..")).not.toContainText(
+        "0% + NZ$0.00",
+      );
+      await expect(page.locator('input[name^="paymentFee"]')).toHaveCount(0);
+
+      // 7. 财务改回「跟随全局」：库里不再带 paymentFeeMode 键。
+      await finance.goto(editUrl);
+      await paymentFeeGlobal.check();
+      await finance.getByRole("button", { name: "Save changes" }).click();
+      await expect(finance).toHaveURL(/\/operator\/categories$/);
+      expect(
+        (await repo.getCategory("carpet-cleaning"))?.paymentFeeMode,
+      ).toBeUndefined();
     } finally {
       await financeContext.close();
       await repo.saveCategory(carpetCleaningPreset);
@@ -14138,9 +14238,11 @@ test.describe.serial("主链路", () => {
       await expect(finance.getByLabel("Key (id)")).toBeVisible();
 
       // 1. 单选默认「跟随全局」，显示当前全局费率，没有费率输入框。
-      const followGlobal = finance.getByRole("radio", {
-        name: "Follow global rate",
-      });
+      // 编辑页 #3045 起还有支付手续费的「Follow global rate」单选，按
+      // name / value 取 Service Fee 这一组（新建页只有这一组）。
+      const followGlobal = finance.locator(
+        'input[name="feeMode"][value="global"]',
+      );
       const setSeparately = finance.getByRole("radio", {
         name: "Set separately",
       });
@@ -25813,7 +25915,7 @@ test.describe.serial("主链路", () => {
       await verdictForm.getByRole("button", { name: "Submit ruling" }).click();
       await expect(
         verdictForm.getByText(
-          "Enter a refund amount above NZ$0 and no more than the amount payable to the Worker for this job.",
+          "Enter a refund amount above NZ$0 and no more than the remaining Guarantee allowance for this job (refunds already paid and repair fees are deducted).",
         ),
       ).toBeVisible();
       await expect(amountInput).toHaveAttribute("aria-invalid", "true");
@@ -25879,6 +25981,164 @@ test.describe.serial("主链路", () => {
         await worker.request.get(`${evidenceUrl}.data`, { maxRedirects: 0 })
       ).status(),
     ).toBe(403);
+  });
+
+  // WAR-015（#3121，票面 Browser check 的沉淀）：提交退款裁决按该 Job
+  // 剩余的 Guarantee 额度校验。造数走真实命令层：Job 改价到 NZ$100，验收
+  // 后第一张 Claim 被拒、财务另派 worker-2 返修费 NZ$30、提交并由
+  // requester-1 确认（Guarantee 已付 30）；第二张 Claim 被拒后发起质保期
+  // Dispute。普通运营从 Dispute 列表进证据页：退款 70.01 → 400 金额错误
+  //（中英文文案都说剩余额度）、裁决未落库；70.00 → 待财务确认；财务确认
+  // 后结案、Claim guaranteed。
+  test("质保期 Dispute 退款裁决按剩余 Guarantee 额度校验：同 Job 已付返修费 30（Job NZ$100），普通运营提交 70.01 报金额错误、记录不变，70.00 进待财务确认，财务确认后结案、Claim guaranteed（#3121）", async ({
+    browser,
+  }) => {
+    const claimWorker = await repo.createUser({
+      phone: "+64210000221",
+      role: "worker",
+    });
+    const jobTitle = "E2E warranty dispute remaining guarantee";
+    const job = await publishE2eJob("requester-1", jobTitle);
+    await changeE2eJobPrice("requester-1", job.id, 10000);
+    const assignment = await grabAndCheckIn(claimWorker.id, job.id);
+    await submitEvidence(claimWorker.id, assignment.id);
+    await acceptAssignment("requester-1", assignment.id);
+    const facade = warrantyClaims();
+    const firstClaim = await raiseWarrantyClaim(
+      "requester-1",
+      assignment.id,
+      "The gate latch is loose",
+    );
+    await refuseWarrantyClaim(claimWorker.id, firstClaim.id);
+    await facade.assignRepair("operator-1", firstClaim.id, "worker-2", "30");
+    await facade.submitAssignedRepair("worker-2", firstClaim.id);
+    await facade.confirm("requester-1", firstClaim.id);
+    const claim = await raiseWarrantyClaim(
+      "requester-1",
+      assignment.id,
+      "The gate latch is loose again",
+    );
+    await refuseWarrantyClaim(claimWorker.id, claim.id);
+    await raiseE2eWarrantyDisputeWithPhoto(
+      "requester-1",
+      claim.id,
+      "The worker refused the second repair.",
+    );
+    const evidenceUrl = `/operator/disputes/warranty/${claim.id}`;
+    const verdictOf = async () =>
+      (
+        await pool.query<{
+          verdict_kind: string | null;
+          resolved_at: Date | null;
+        }>(
+          `select verdict_kind, resolved_at from warranty_disputes where claim_id = $1`,
+          [claim.id],
+        )
+      ).rows;
+    const remainingError =
+      "Enter a refund amount above NZ$0 and no more than the remaining Guarantee allowance for this job (refunds already paid and repair fees are deducted).";
+
+    const generalPhone = "+64210000222";
+    await repo.createUser({
+      phone: generalPhone,
+      role: "operator",
+      operatorPermission: "general",
+    });
+    const generalContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const general = await generalContext.newPage();
+      await login(general, generalPhone, "/operator/disputes");
+      const row = general
+        .getByRole("row")
+        .filter({ has: general.getByRole("link", { name: jobTitle, exact: true }) });
+      await expect(row).toHaveCount(1);
+      await row.getByRole("link", { name: jobTitle, exact: true }).click();
+      await expect(general).toHaveURL(new RegExp(`${evidenceUrl}$`));
+      const verdictRows = rowsOf(cardOf(general, "Ruling status"));
+      await expect(cell(verdictRows, "Status")).toHaveText(/^Not ruled$/);
+
+      // 1. 退款 70.01（剩余额度 100 − 30 = 70）：POST 回 400，金额字段出
+      //    剩余额度文案、aria-invalid，裁决区仍 Not ruled，库里未落裁决。
+      const form = general.getByTestId("warranty-verdict-form");
+      await form.getByRole("radio", { name: "Refund" }).check();
+      const amount = form.getByRole("textbox", { name: "Refund amount (NZD)" });
+      await amount.fill("70.01");
+      const rejected = general.waitForResponse(
+        (response) =>
+          response.request().method() === "POST" &&
+          response.url().includes(evidenceUrl),
+      );
+      await form.getByRole("button", { name: "Submit ruling" }).click();
+      expect((await rejected).status()).toBe(400);
+      await expect(form.getByText(remainingError, { exact: true })).toBeVisible();
+      await expect(amount).toHaveAttribute("aria-invalid", "true");
+      await expect(cell(verdictRows, "Status")).toHaveText(/^Not ruled$/);
+      expect(await verdictOf()).toEqual([
+        { verdict_kind: null, resolved_at: null },
+      ]);
+
+      // zh-CN：同样 70.01，错误文案说「本单剩余 Guarantee 额度」，说明
+      // 行含「剩余的 Guarantee 额度」。看完切回 en。
+      await switchLang(general, "zh-CN", evidenceUrl);
+      const zhForm = general.getByTestId("warranty-verdict-form");
+      await zhForm.getByRole("radio", { name: "退款" }).check();
+      await zhForm.getByRole("textbox", { name: "退款金额（NZD）" }).fill("70.01");
+      await zhForm.getByRole("button", { name: "提交裁决" }).click();
+      await expect(
+        zhForm.getByText(
+          "退款金额请填大于 NZ$0、且不超过本单剩余 Guarantee 额度（已扣除已赔付与返修费）的数字。",
+          { exact: true },
+        ),
+      ).toBeVisible();
+      await expect(zhForm.getByText(/剩余的 Guarantee 额度/)).toBeVisible();
+      expect(await verdictOf()).toEqual([
+        { verdict_kind: null, resolved_at: null },
+      ]);
+      await switchLang(general, "en", evidenceUrl);
+
+      // 2. 恰等于剩余额度 70.00：待财务确认、NZ$70.00，表单消失。
+      await form.getByRole("radio", { name: "Refund" }).check();
+      await amount.fill("70.00");
+      await form.getByRole("button", { name: "Submit ruling" }).click();
+      await expect(cell(verdictRows, "Status")).toHaveText(
+        /^Pending finance confirmation$/,
+      );
+      await expect(cell(verdictRows, "Refund amount")).toHaveText(
+        /^NZ\$70\.00$/,
+      );
+      await expect(form).toHaveCount(0);
+    } finally {
+      await generalContext.close();
+    }
+
+    // 3. 财务（operator-1，复用 operatorPage；单跑时补登）确认：结案，
+    //    Claim 状态 Refunded under the Guarantee（guaranteed）。
+    const operator = operatorPage!;
+    await operator.goto("/operator/categories");
+    const financeTag = operator.getByText("Finance", { exact: true });
+    if (operator.url().includes("/login") || !(await financeTag.isVisible())) {
+      await login(operator, "+64210000004", "/operator/categories");
+      await operator.goto("/operator/categories");
+    }
+    await expect(financeTag).toBeVisible();
+    await operator.goto(evidenceUrl);
+    const financeRows = rowsOf(cardOf(operator, "Ruling status"));
+    await expect(cell(financeRows, "Status")).toHaveText(
+      /^Pending finance confirmation$/,
+    );
+    const confirm = operator.getByRole("button", { name: "Confirm ruling" });
+    await expect(confirm).toHaveCount(1);
+    await confirm.click();
+    await expect(cell(financeRows, "Status")).toHaveText(/^Resolved$/);
+    await expect(confirm).toHaveCount(0);
+    await expect(
+      cell(rowsOf(cardOf(operator, "Claim")), "Claim status"),
+    ).toHaveText(/^Refunded under the Guarantee$/);
+    await expect
+      .poll(async () => (await facade.getForOperator(claim.id))?.claim.status)
+      .toBe("guaranteed");
   });
 
   // 质保期 Dispute 3b（#2026，#1336 拆 2/3，票面 Browser check 的沉淀）：

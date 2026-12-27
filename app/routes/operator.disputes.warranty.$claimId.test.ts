@@ -235,6 +235,40 @@ async function seedWarrantyDispute(): Promise<{
   return { claimId, dispute };
 }
 
+/**
+ * WAR-015 场景：同一 Job（价格 12000，单次上限 120.00）的第一张 Claim
+ * 已另派返修费 30.00 并被 Requester 确认（平台出资 GUARANTEE → PAYABLE
+ * 30.00），随后同一 Assignment 再开第二张 Claim（refused）并发起质保期
+ * Dispute。返回第二张 Claim 的 id——提交退款超过剩余额度（90.00）要
+ * 在路由层 400 金额字段错误。
+ */
+async function seedWarrantyDisputeAfterRepairFee(): Promise<{ claimId: string }> {
+  const warranty = await warrantyFacade();
+  const { claimId: firstClaimId } = await seedWarrantyClaim();
+  await state.repo!.createUser({
+    id: "worker-2",
+    phone: "+64210000003",
+    role: "worker",
+  });
+  await warranty.assignRepair("operator-1", firstClaimId, "worker-2", "30.00");
+  await warranty.submitAssignedRepair("worker-2", firstClaimId);
+  await warranty.confirm("requester-1", firstClaimId);
+  const firstClaim = await claimStore().get(firstClaimId);
+  if (firstClaim === undefined) {
+    throw new Error("seedWarrantyDisputeAfterRepairFee: first claim missing");
+  }
+  const second = await warranty.raise("requester-1", firstClaim.assignmentId, {
+    text: "Tap leaking again",
+    lang: "en",
+  });
+  await warranty.refuse("worker-1", second.id);
+  await warranty.raiseDispute("requester-1", second.id, {
+    statement: { text: "Worker refused to fix it.\nPlease reassign.", lang: "en" },
+    photos: [PNG_BYTES],
+  });
+  return { claimId: second.id };
+}
+
 beforeEach(() => {
   state.repo = new InMemoryRepository();
   state.claimStore = undefined;
@@ -590,6 +624,20 @@ function definitionRows(html: string): Array<[string, string]> {
 function userTexts(html: string): string[] {
   return [...html.matchAll(/<p class="whitespace-pre-line text-sm">([\s\S]*?)<\/p>/g)].map(
     (match) => match[1],
+  );
+}
+
+/**
+ * Field 渲染的说明 / 错误段落（<p id="<input id>-help|error">）内部
+ * 文本：按元素断言文案，不整页搜字（#1101）。
+ */
+function fieldParagraphOf(html: string, inputTag: string, kind: "help" | "error"): string | null {
+  const inputId = inputTag.match(/id="([^"]+)"/)?.[1];
+  if (inputId === undefined) return null;
+  return (
+    html.match(
+      new RegExp(`<p id="${inputId}-${kind}"[^>]*>([\\s\\S]*?)</p>`),
+    )?.[1]?.replace(/<[^>]+>/g, "") ?? null
   );
 }
 
@@ -1108,6 +1156,44 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
 
     expect(response).toBeInstanceOf(Response);
     expect((await disputeOf(claimId))?.amountCents).toBe(12000);
+  });
+
+  it("WAR-015：同 Job 已出资返修费 30.00 时提交 90.01（超剩余额度）：400 金额字段错误、裁决不落库、账本不变", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyDisputeAfterRepairFee();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+
+    const response = await route.action(
+      actionArgs(claimId, verdictForm({ amount: "90.01" }), { Cookie: cookie }),
+    );
+
+    expect((response as { init?: ResponseInit }).init?.status).toBe(400);
+    expect(response).toMatchObject({ data: { error: "amount" } });
+    // 裁决未落库：Dispute 还没有提交人、种类与金额
+    const record = await disputeOf(claimId);
+    expect(record?.submittedAt).toBeUndefined();
+    expect(record?.verdictKind).toBeUndefined();
+    expect(record?.amountCents).toBeUndefined();
+    // 不写账
+    expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+  });
+
+  it("WAR-015：恰等于剩余额度 90.00（120.00 − 已出资返修费 30.00）可提交", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyDisputeAfterRepairFee();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const response = await route.action(
+      actionArgs(claimId, verdictForm({ amount: "90.00" }), { Cookie: cookie }),
+    );
+
+    expect(response).toBeInstanceOf(Response);
+    expect((response as Response).status).toBe(302);
+    const record = await disputeOf(claimId);
+    expect(record?.verdictKind).toBe("refund");
+    expect(record?.amountCents).toBe(9000);
+    expect(record?.submittedAt).not.toBeUndefined();
   });
 
   it.each(controlChars)("种类控制字符（$label）：400 种类字段错误，不落库", async ({
@@ -1817,10 +1903,16 @@ describe("/operator/disputes/warranty/:claimId 裁决表单渲染", () => {
     // 单选组的 legend 是「Ruling」（zh-CN 由裁决区块的渲染用例覆盖）。
     expect(html).toContain(">Ruling</legend>");
     // 金额框服务端渲染的 HTML 里就有、不带 required（不开 JS 时选
-    // 「驳回」提交不被浏览器校验挡住，#2108 拆 5c-1）。
+    // 「驳回」提交不被浏览器校验挡住，#2108 拆 5c-1）。字段说明按元素
+    // 断言（WAR-015：上限是剩余 Guarantee 额度，不是应付工人的金额）。
     const amountInput = amountInputOf(html);
     expect(amountInput).not.toBeNull();
     expect(amountInput!).not.toContain("required");
+    expect(
+      fieldParagraphOf(html, amountInput!, "help"),
+    ).toBe(
+      "More than NZ$0 and no more than the remaining Guarantee allowance for this job (refunds already paid and repair fees are deducted). Rejections carry no amount.",
+    );
     expect(html).not.toContain("aria-invalid");
   });
 
@@ -1845,8 +1937,12 @@ describe("/operator/disputes/warranty/:claimId 裁决表单渲染", () => {
     const amountInput = amountInputOf(html);
     expect(amountInput).toContain('value="abc"');
     expect(amountInput).toContain('aria-invalid="true"');
-    expect(text(html)).toContain(
-      "Enter a refund amount above NZ$0 and no more than the amount payable to the Worker for this job.",
+    // 金额错误文案按元素断言（金额字段的错误 <p>，WAR-015：上限是
+    // 该 Job 剩余的 Guarantee 额度，已扣除已赔付与返修费）。
+    expect(
+      fieldParagraphOf(html, amountInput!, "error"),
+    ).toBe(
+      "Enter a refund amount above NZ$0 and no more than the remaining Guarantee allowance for this job (refunds already paid and repair fees are deducted).",
     );
   });
 

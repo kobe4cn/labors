@@ -15,11 +15,15 @@ const LOADER_DATA = {
   id: "plumbing",
   name: "Plumbing",
   active: true,
-  // 费率区块（#2935）：普通运营只读（isFinance false），预置类别跟随
-  // 全局，全局生效费率与库里那份费率分开给。
+  // 费率区块（#2935 / #3045）：普通运营只读（isFinance false），预置类别
+  // 两组费率都跟随全局，全局生效费率与库里那份费率分开给。
   isFinance: false,
   feeFollowsGlobal: true,
   globalServiceFee: { bps: 500, fixed: 0 },
+  globalPaymentFee: { bps: 270, fixed: 30 },
+  // 三态标注（不用 as const）：用例要按 custom / off 覆写这个字段。
+  paymentFeeMode: "global" as "global" | "custom" | "off",
+  effectivePaymentFee: { bps: 270, fixed: 30 },
   categoryServiceFee: { bps: 500, fixed: 30 },
   requiredCredential: "",
   credentialTypes: [
@@ -34,6 +38,10 @@ const LOADER_DATA = {
     feeMode: "global",
     feePercent: "5",
     feeFixed: "0.30",
+    // 支付手续费（#3045）：单选回填当前模式，输入框回填生效值。
+    paymentFeeMode: "global",
+    paymentFeePercent: "2.7",
+    paymentFeeFixed: "0.30",
     evidenceType: "pickup-delivery",
     noShowGraceMinutes: "30",
   },
@@ -216,7 +224,8 @@ describe("/operator/categories/:categoryId 渲染：Service Fee 区块（#2935�
   // 验收标准 2 的展示面：普通运营（isFinance false）看不到费率输入框，
   // 也没有 feeMode 单选；只读文案显示当前生效的全局费率——fixture 里
   // 全局是 {500, 0}（5% + NZ$0.00）、库里是 {500, 30}（5% + NZ$0.30），
-  // 断言 0.00 证明展示的是全局费率而不是库里那份。
+  // 断言 0.00 证明展示的是全局费率而不是库里那份。#3045 起支付手续费
+  // 区块也有同形文案，按「前缀 + Service Fee 费率」联合定位本区块段落。
   it.each([
     { lang: "en" as Lang, label: "Follows global rate: " },
     { lang: "zh-CN" as Lang, label: "跟随全局：" },
@@ -227,8 +236,8 @@ describe("/operator/categories/:categoryId 渲染：Service Fee 区块（#2935�
     expect(inputsByName(html, "feePercent")).toHaveLength(0);
     expect(inputsByName(html, "feeFixed")).toHaveLength(0);
 
-    const readonly = paragraphContaining(html, label);
-    expect(readonly).toContain("5% + NZ$0.00");
+    const readonly = paragraphContaining(html, "5% + NZ$0.00");
+    expect(readonly).toContain(label);
     expect(readonly).not.toContain("NZ$0.30");
   });
 
@@ -248,13 +257,16 @@ describe("/operator/categories/:categoryId 渲染：Service Fee 区块（#2935�
 
     expect(inputsByName(html, "feePercent")).toHaveLength(0);
     expect(inputsByName(html, "feeFixed")).toHaveLength(0);
-    expect(paragraphContaining(html, "Current global rate:")).toContain(
-      "5% + NZ$0.00",
+    // 两个费率区块各有「Current global rate:」提示，取含 Service Fee
+    // 费率的那条。
+    expect(paragraphContaining(html, "5% + NZ$0.00")).toContain(
+      "Current global rate:",
     );
   });
 
   // 验收标准 1 的展示面：财务进入单独设置的 Category——custom 单选选中、
-  // 两个输入框回填库里那份费率（{500, 30} → 5 / 0.30）、无全局费率提示。
+  // 两个输入框回填库里那份费率（{500, 30} → 5 / 0.30）、本区块无全局费率
+  // 提示（#3045 起支付手续费区块的全局提示另算，按费率区分）。
   it("财务 + 单独设置：custom 单选选中，输入框回填当前费率", () => {
     const html = renderEditPage(undefined, "en", {
       isFinance: true,
@@ -273,6 +285,210 @@ describe("/operator/categories/:categoryId 渲染：Service Fee 区块（#2935�
     const [feeFixed] = inputsByName(html, "feeFixed");
     expect(feePercent).toContain('value="5"');
     expect(feeFixed).toContain('value="0.30"');
+    const hintParagraphs = [
+      ...html.replaceAll("<!-- -->", "").matchAll(/<p[^>]*>(.*?)<\/p>/g),
+    ]
+      .map((match) => match[0]!)
+      .filter((p) => p.includes("Current global rate:"));
+    expect(hintParagraphs.some((p) => p.includes("5% + NZ$0.00"))).toBe(false);
+  });
+});
+
+// 支付手续费区块（#3045，照 Service Fee #2935 的展示面）：财务三选一
+// 「跟随全局 / 自定义 / 关闭」，选自定义才显示两个输入框；普通运营只有
+// 一段只读文案，显示实际生效值（跟随全局 = 当前全局值、自定义 = 类目
+// 自己的费率、关闭 = 0/0）。断言按元素取，不在整段 HTML 里搜字。
+describe("/operator/categories/:categoryId 渲染：支付手续费区块（#3045）", () => {
+  function inputsByName(html: string, name: string): string[] {
+    return html.match(new RegExp(`<input[^>]*name="${name}"[^>]*>`, "g")) ?? [];
+  }
+
+  function paragraphContaining(html: string, text: string): string {
+    const paragraphs = [
+      ...html.replaceAll("<!-- -->", "").matchAll(/<p[^>]*>(.*?)<\/p>/g),
+    ]
+      .map((match) => match[0]!)
+      .filter((p) => p.includes(text));
+    expect(paragraphs).toHaveLength(1);
+    return paragraphs[0]!;
+  }
+
+  /** 取支付手续费三个单选里选中 / 未选中的那个（value 标识）。 */
+  function paymentRadio(html: string, value: string): string | undefined {
+    return inputsByName(html, "paymentFeeMode").find((radio) =>
+      radio.includes(`value="${value}"`),
+    );
+  }
+
+  // 验收标准的展示面（普通运营）：三种模式各显示实际生效值，没有
+  // 单选和输入框。fixture 生效值 {270, 30} → 「2.7% + NZ$0.30」。
+  // zh 的「跟随全局：」与 Service Fee 区块只读文案同形，按费率定位本
+  // 区块段落再断言前缀。
+  it.each([
+    {
+      lang: "en" as Lang,
+      label: "Follows global: ",
+      rate: "2.7% + NZ$0.30",
+    },
+    {
+      lang: "zh-CN" as Lang,
+      label: "跟随全局：",
+      rate: "2.7% + NZ$0.30",
+    },
+  ])(
+    "$lang：普通运营 + 跟随全局——只读文案显示当前全局支付手续费",
+    ({ lang, label, rate }) => {
+      const html = renderEditPage(undefined, lang);
+
+      expect(inputsByName(html, "paymentFeeMode")).toHaveLength(0);
+      expect(inputsByName(html, "paymentFeePercent")).toHaveLength(0);
+      expect(inputsByName(html, "paymentFeeFixed")).toHaveLength(0);
+
+      const readonly = paragraphContaining(html, rate);
+      expect(readonly).toContain(label);
+    },
+  );
+
+  it.each([
+    {
+      lang: "en" as Lang,
+      label: "Custom: ",
+      rate: "3% + NZ$0.50",
+      effective: { bps: 300, fixed: 50 },
+    },
+    {
+      lang: "zh-CN" as Lang,
+      label: "自定义：",
+      rate: "3% + NZ$0.50",
+      effective: { bps: 300, fixed: 50 },
+    },
+  ])(
+    "$lang：普通运营 + $label——只读文案显示类目自己的生效值",
+    ({ lang, label, rate, effective }) => {
+      const html = renderEditPage(undefined, lang, {
+        paymentFeeMode: "custom",
+        effectivePaymentFee: effective,
+        values: {
+          ...LOADER_DATA.values,
+          paymentFeeMode: "custom",
+          paymentFeePercent: String(effective.bps / 100),
+          paymentFeeFixed: (effective.fixed / 100).toFixed(2),
+        },
+      });
+
+      expect(inputsByName(html, "paymentFeeMode")).toHaveLength(0);
+      expect(inputsByName(html, "paymentFeePercent")).toHaveLength(0);
+      expect(inputsByName(html, "paymentFeeFixed")).toHaveLength(0);
+
+      const readonly = paragraphContaining(html, label);
+      expect(readonly).toContain(rate);
+    },
+  );
+
+  // 关闭：只读文字只有「不收（平台承担）」，不带生效值「0% + NZ$0.00」
+  // （浏览器验收 ❌：曾渲染成「Not charged (covered by the platform)0% + NZ$0.00」）。
+  it.each([
+    { lang: "en" as Lang, label: "Not charged (covered by the platform)" },
+    { lang: "zh-CN" as Lang, label: "不收（平台承担）" },
+  ])("$lang：普通运营 + 关闭——只读文案只有「$label」，不带费率", ({ lang, label }) => {
+    const html = renderEditPage(undefined, lang, {
+      paymentFeeMode: "off",
+      effectivePaymentFee: { bps: 0, fixed: 0 },
+      values: {
+        ...LOADER_DATA.values,
+        paymentFeeMode: "off",
+        paymentFeePercent: "0",
+        paymentFeeFixed: "0.00",
+      },
+    });
+
+    expect(inputsByName(html, "paymentFeeMode")).toHaveLength(0);
+    expect(inputsByName(html, "paymentFeePercent")).toHaveLength(0);
+    expect(inputsByName(html, "paymentFeeFixed")).toHaveLength(0);
+
+    const readonly = paragraphContaining(html, label);
+    expect(readonly.replace(/<[^>]+>/g, "")).toBe(label);
+  });
+
+  // 验收标准的展示面（财务）：三态单选。跟随全局——global 选中、无输入
+  // 框、提示当前全局值。
+  it.each([
+    { lang: "en" as Lang, globalLabel: "Follow global rate", customLabel: "Custom", offLabel: "Don't charge (covered by the platform)", hint: "Current global rate:" },
+    { lang: "zh-CN" as Lang, globalLabel: "跟随全局", customLabel: "自定义", offLabel: "不收（平台承担）", hint: "当前全局费率：" },
+  ])("$lang：财务 + 跟随全局——三态单选 global 选中，提示当前全局支付手续费", ({ lang, hint }) => {
+    const html = renderEditPage(undefined, lang, { isFinance: true });
+
+    const radios = inputsByName(html, "paymentFeeMode");
+    expect(radios).toHaveLength(3);
+    expect(paymentRadio(html, "global")).toContain("checked");
+    expect(paymentRadio(html, "custom")).not.toContain("checked");
+    expect(paymentRadio(html, "off")).not.toContain("checked");
+
+    expect(inputsByName(html, "paymentFeePercent")).toHaveLength(0);
+    expect(inputsByName(html, "paymentFeeFixed")).toHaveLength(0);
+    // 区块里有两个「当前全局」提示（Service Fee + 支付手续费各一），取
+    // 含支付手续费生效值 2.7% 的那条。
+    const hints = [
+      ...html.replaceAll("<!-- -->", "").matchAll(/<p[^>]*>(.*?)<\/p>/g),
+    ]
+      .map((match) => match[0]!)
+      .filter((p) => p.includes(hint));
+    expect(hints).toHaveLength(2);
+    expect(hints.find((p) => p.includes("2.7% + NZ$0.30"))).toBeDefined();
+  });
+
+  // 财务 + 自定义：custom 选中、两个输入框回填类目自己的费率（{300, 50}
+  // → 3 / 0.50）。feeFollowsGlobal 也切成 false，两个区块都不该有全局
+  // 提示（断言「Current global rate:」整页不出现）。
+  it("财务 + 自定义：custom 单选选中，输入框回填生效值，无全局费率提示", () => {
+    const html = renderEditPage(undefined, "en", {
+      isFinance: true,
+      feeFollowsGlobal: false,
+      paymentFeeMode: "custom",
+      effectivePaymentFee: { bps: 300, fixed: 50 },
+      values: {
+        ...LOADER_DATA.values,
+        feeMode: "custom",
+        paymentFeeMode: "custom",
+        paymentFeePercent: "3",
+        paymentFeeFixed: "0.50",
+      },
+    });
+
+    const radios = inputsByName(html, "paymentFeeMode");
+    expect(radios).toHaveLength(3);
+    expect(paymentRadio(html, "global")).not.toContain("checked");
+    expect(paymentRadio(html, "custom")).toContain("checked");
+    expect(paymentRadio(html, "off")).not.toContain("checked");
+
+    const [paymentFeePercent] = inputsByName(html, "paymentFeePercent");
+    const [paymentFeeFixed] = inputsByName(html, "paymentFeeFixed");
+    expect(paymentFeePercent).toContain('value="3"');
+    expect(paymentFeeFixed).toContain('value="0.50"');
     expect(html).not.toContain("Current global rate:");
+  });
+
+  // 财务 + 关闭：off 选中、无输入框、无全局提示（off 不跟随全局）。
+  it("财务 + 关闭：off 单选选中，无输入框", () => {
+    const html = renderEditPage(undefined, "en", {
+      isFinance: true,
+      paymentFeeMode: "off",
+      effectivePaymentFee: { bps: 0, fixed: 0 },
+      values: {
+        ...LOADER_DATA.values,
+        paymentFeeMode: "off",
+        paymentFeePercent: "0",
+        paymentFeeFixed: "0.00",
+      },
+    });
+
+    const radios = inputsByName(html, "paymentFeeMode");
+    expect(radios).toHaveLength(3);
+    expect(paymentRadio(html, "global")).not.toContain("checked");
+    expect(paymentRadio(html, "custom")).not.toContain("checked");
+    expect(paymentRadio(html, "off")).toContain("checked");
+
+    expect(inputsByName(html, "paymentFeePercent")).toHaveLength(0);
+    expect(inputsByName(html, "paymentFeeFixed")).toHaveLength(0);
   });
 });

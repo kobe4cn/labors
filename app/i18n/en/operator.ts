@@ -50,6 +50,21 @@ export default {
   "operator.categoryEdit.feeMode.globalRatePrefix": "Current global rate: ",
   "operator.categoryEdit.feeReadonly.followsGlobal": "Follows global rate: ",
   "operator.categoryEdit.feeReadonly.custom": "Set separately: ",
+  // 支付手续费区块（#3045）：财务单选「跟随全局 / 自定义 / 关闭」，
+  // 选自定义才显示两个输入框；普通运营只读实际生效值。
+  "operator.categoryEdit.field.paymentFee": "Payment fee",
+  "operator.categoryEdit.field.paymentFeePercent": "Payment fee (%)",
+  "operator.categoryEdit.field.paymentFeeFixed": "Payment fee (fixed)",
+  "operator.categoryEdit.paymentFeeMode.global": "Follow global rate",
+  "operator.categoryEdit.paymentFeeMode.custom": "Custom",
+  // 与费率页 paymentFee off 的措辞一致（不收，平台承担）。
+  "operator.categoryEdit.paymentFeeMode.off":
+    "Don't charge (covered by the platform)",
+  "operator.categoryEdit.paymentFeeMode.globalRatePrefix": "Current global rate: ",
+  "operator.categoryEdit.paymentFeeReadonly.followsGlobal": "Follows global: ",
+  "operator.categoryEdit.paymentFeeReadonly.custom": "Custom: ",
+  "operator.categoryEdit.paymentFeeReadonly.off":
+    "Not charged (covered by the platform)",
   "operator.categoryEdit.field.evidenceType": "Completion evidence",
   "operator.categoryEdit.save": "Save changes",
   "operator.categoryEdit.saving": "Saving…",

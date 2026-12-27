@@ -140,11 +140,11 @@ export default {
   "operator.warranty.dispute.verdict.form.kind.reject": "Reject",
   "operator.warranty.dispute.verdict.form.amount": "Refund amount (NZD)",
   "operator.warranty.dispute.verdict.form.amountHelp":
-    "More than NZ$0 and no more than the amount payable to the Worker for this job. Rejections carry no amount.",
+    "More than NZ$0 and no more than the remaining Guarantee allowance for this job (refunds already paid and repair fees are deducted). Rejections carry no amount.",
   "operator.warranty.dispute.verdict.form.submit": "Submit ruling",
   "operator.warranty.dispute.verdict.form.saving": "Submitting",
   "operator.warranty.dispute.verdict.form.error.amount":
-    "Enter a refund amount above NZ$0 and no more than the amount payable to the Worker for this job.",
+    "Enter a refund amount above NZ$0 and no more than the remaining Guarantee allowance for this job (refunds already paid and repair fees are deducted).",
   "operator.warranty.dispute.verdict.form.error.kind":
     "Choose one of the ruling options.",
   "operator.warranty.dispute.verdict.form.error.conflict":
