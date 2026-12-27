@@ -142,6 +142,7 @@ describe("jobLedgerRows：全链路（收款 → Variation → 验收 → Payout
     expect(totals).toEqual({
       collectedCents: 12_000,
       refundedCents: 0,
+      refundFailedCents: 0,
       paidToWorkerCents: 0,
       serviceFeeCents: 0,
       paymentFeeCents: 0,
