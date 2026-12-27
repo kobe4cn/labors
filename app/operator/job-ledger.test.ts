@@ -1000,7 +1000,7 @@ describe("jobLedgerRows：网关退款状态", () => {
   });
 
   it("退款号在网关外事件集合里：网关外登记（覆盖已退状态）", () => {
-    const { rows } = jobLedgerRows(
+    const { rows, totals } = jobLedgerRows(
       JOB,
       [REFUND_ENTRY],
       {
@@ -1021,6 +1021,9 @@ describe("jobLedgerRows：网关退款状态", () => {
     );
 
     expect(rows[0]!.refund).toMatchObject({ state: "external" });
+    // 网关外 succeeded 退款计入已退、不进失败合计（LEDG-005）。
+    expect(totals.refundedCents).toBe(12000);
+    expect(totals.refundFailedCents).toBe(0);
   });
 
   it("别条分录的网关外事件不串到这条上", () => {
@@ -1045,6 +1048,123 @@ describe("jobLedgerRows：网关退款状态", () => {
     );
 
     expect(rows[0]!.refund).toMatchObject({ state: "refunded" });
+  });
+
+  // Totals 口径（LEDG-005）：「Refunded to requester」只含到账金额，
+  // 失败 / 取消的网关退款金额单列「Refund failed」，与行内
+  // 「金额不计入已退」同一份 failedCents。
+  it("合计：原路径网关退款 failed 时已退不含失败金额，失败合计等于失败金额", () => {
+    const { totals } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      {
+        refunds: [
+          {
+            ledgerEntryId: "r-entry",
+            jobId: JOB,
+            paymentIntentId: "pi_1",
+            amount: 12000,
+            reference: "re_f1",
+            gatewayStatus: "failed",
+          },
+        ],
+        shortfalls: [],
+        parts: [],
+      },
+      [],
+      new Set(),
+    );
+
+    expect(totals.refundedCents).toBe(0);
+    expect(totals.refundFailedCents).toBe(12000);
+  });
+
+  it("合计：拆分路径一成一败时已退只含 succeeded，失败合计等于 failed", () => {
+    const parts: GatewayRefundPartRecord[] = [
+      {
+        ledgerEntryId: "r-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_1",
+        amount: 7000,
+        reference: "re_s1",
+        createdAt: new Date("2027-01-02T00:00:00Z"),
+        gatewayStatus: "succeeded",
+      },
+      {
+        ledgerEntryId: "r-entry",
+        jobId: JOB,
+        paymentIntentId: "pi_2",
+        amount: 5000,
+        reference: "re_s2",
+        createdAt: new Date("2027-01-02T01:00:00Z"),
+        gatewayStatus: "failed",
+      },
+    ];
+    const { totals } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      { refunds: [], shortfalls: [], parts },
+      [],
+      new Set(),
+    );
+
+    expect(totals.refundedCents).toBe(7000);
+    expect(totals.refundFailedCents).toBe(5000);
+  });
+
+  it("合计：作废后重新派发成功（仓储层只回 succeeded 记录）失败合计为 0、金额回到已退", () => {
+    // 仓储层 listGatewayRefundOutcomes / parts 按 voided_at IS NULL 过滤：
+    // 已作废的 failed 记录不会出现在 outcomes 里，重新派发的 succeeded
+    // 记录照常对到分录上。这里按过滤后的形状构造。
+    const { totals } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      {
+        refunds: [
+          {
+            ledgerEntryId: "r-entry",
+            jobId: JOB,
+            paymentIntentId: "pi_1",
+            amount: 12000,
+            reference: "re_r1",
+            gatewayStatus: "succeeded",
+          },
+        ],
+        shortfalls: [],
+        parts: [],
+      },
+      [],
+      new Set(),
+    );
+
+    expect(totals.refundFailedCents).toBe(0);
+    expect(totals.refundedCents).toBe(12000);
+  });
+
+  it("合计：网关退款 pending 时计入已退、不进失败合计", () => {
+    const { totals } = jobLedgerRows(
+      JOB,
+      [REFUND_ENTRY],
+      {
+        refunds: [
+          {
+            ledgerEntryId: "r-entry",
+            jobId: JOB,
+            paymentIntentId: "pi_1",
+            amount: 12000,
+            reference: "re_p1",
+            gatewayStatus: "pending",
+          },
+        ],
+        shortfalls: [],
+        parts: [],
+      },
+      [],
+      new Set(),
+    );
+
+    expect(totals.refundedCents).toBe(12000);
+    expect(totals.refundFailedCents).toBe(0);
   });
 });
 
@@ -1290,6 +1410,7 @@ describe("jobLedgerRows：Dispute 与未知 memo", () => {
     expect(totals).toEqual({
       collectedCents: 0,
       refundedCents: 0,
+      refundFailedCents: 0,
       paidToWorkerCents: 0,
       serviceFeeCents: 0,
       paymentFeeCents: 0,

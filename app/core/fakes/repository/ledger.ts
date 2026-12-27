@@ -19,6 +19,7 @@ import type {
   GatewayRefundShortfallRecord,
   GatewayRefundStatus,
   GatewayRefundVoidInput,
+  GuaranteeOfflineTransfer,
   LedgerRepository,
   VoidableGatewayRefund,
 } from "../../ports";
@@ -247,7 +248,12 @@ export class InMemoryLedgerStore
     // reference 匹配的；没有再找该分录未作废的 parts（#2343，Top-up
     // 拆分路径），作废记录的金额取 part 金额。作废行移出 Map（等于
     // voided_at 非空），两处都查无即退款号不匹配、已作废或本来就没
-    // 发过。几处一起写（方法体同步，对齐 PG 的同一个事务）
+    // 发过。几处一起写（方法体同步，对齐 PG 的同一个事务）。
+    // 已线下转账登记的分录不可作废（#3055，存储层兜底）：该笔已视为
+    // 结清，refunds 与 parts 两条路径一起挡在开头
+    if (this.guaranteeOfflineTransfers.has(input.ledgerEntryId)) {
+      return false;
+    }
     const record = this.gatewayRefunds.get(input.ledgerEntryId);
     if (record !== undefined && record.reference === input.refundId) {
       this.gatewayRefunds.delete(input.ledgerEntryId);
@@ -441,8 +447,36 @@ export class InMemoryLedgerStore
       ...[...this.gatewayRefunds.values()],
       ...[...this.gatewayRefundParts.values()],
     ]
-      .filter((record) => record.jobId === jobId)
+      // 已线下转账登记的分录不在结果里（#3055，同 PG 的 NOT EXISTS）
+      .filter(
+        (record) =>
+          record.jobId === jobId &&
+          !this.guaranteeOfflineTransfers.has(record.ledgerEntryId),
+      )
       .map(toVoidable);
+  }
+
+  async recordGuaranteeOfflineTransfer(
+    input: GuaranteeOfflineTransfer,
+  ): Promise<"recorded" | "alreadyRecorded"> {
+    // 同一分录只能登记一次（#3055）：重复登记幂等返回、不覆盖第一笔，
+    // 与 PG 的 UNIQUE 冲突映射一致。深拷贝存、读回时也拷，读侧改不到
+    // 存储
+    if (this.guaranteeOfflineTransfers.has(input.ledgerEntryId)) {
+      return "alreadyRecorded";
+    }
+    this.guaranteeOfflineTransfers.set(input.ledgerEntryId, { ...input });
+    return "recorded";
+  }
+
+  async listGuaranteeOfflineTransfers(
+    jobIds: readonly string[],
+  ): Promise<GuaranteeOfflineTransfer[]> {
+    // 与 PG 同语义：非法形状的 id 按查无处理，整理后为空直接返回空结果
+    const ids = new Set(jobIds.filter(isPlausibleId));
+    return [...this.guaranteeOfflineTransfers.values()]
+      .filter((record) => ids.has(record.jobId))
+      .map((record) => ({ ...record }));
   }
 
   async listGatewayRefundVoidedReferences(
@@ -527,6 +561,15 @@ export class InMemoryLedgerStore
   /** 网关外退款登记（gateway_refund_registrations 的内存版，#1995）。 */
   protected readonly externalRefundRegistrations: ExternalRefundRegistration[] =
     [];
+
+  /**
+   * Guarantee 线下转账登记（guarantee_offline_transfers 的内存版，#3055），
+   * key 是分录 id。只追加：没有改写或移除的路径。
+   */
+  protected readonly guaranteeOfflineTransfers = new Map<
+    string,
+    GuaranteeOfflineTransfer
+  >();
 
   /** 分录在退款、差额、拆分三处任一处有记录（与 PG 同口径）。 */
   private hasGatewayRecord(ledgerEntryId: string): boolean {

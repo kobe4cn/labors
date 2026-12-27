@@ -143,6 +143,28 @@ export interface ExternalRefundRegistration {
 export type ExternalRefundRegistrationResult =
   { ok: true } | { ok: false; reason: "duplicateRefundId" | "alreadyRecorded" };
 
+/**
+ * Guarantee 线下转账登记（guarantee_offline_transfers，#3055）：Guarantee
+ * 赔付原路退款失败（failed / canceled）后，财务登记「已线下转账」的
+ * 兜底通道。amount 含 Service Fee，与 Guarantee 赔付分录口径一致。
+ * 不复用 ExternalRefundRegistration（ADR 0018）：那边要填 Stripe 退款号
+ * 并调网关核对已成功，且只收没有任何网关记录的分录。
+ */
+export interface GuaranteeOfflineTransfer {
+  ledgerEntryId: string;
+  jobId: string;
+  amount: Cents;
+  /** 线下转账的银行日，YYYY-MM-DD（新西兰当地日）。 */
+  transferDate: string;
+  /** 银行流水号 / 转账凭据（自由文本，不进日志）。 */
+  bankReference: string;
+  /** Operator 的备注（自由文本，不进日志）。 */
+  note: string;
+  operatorId: string;
+  /** 登记时刻。 */
+  at: Date;
+}
+
 /** 退款分录的出资来源（#2196）：按分录的 from 账户判定，不按账本 memo
  * 字符串——memo 还有 "Refund Secured Amount (Abandonment)" 这样的变体。
  * 登记页按它显示本地化标签（common.term.jobPrice / common.term.serviceFee），
@@ -303,6 +325,10 @@ export interface LedgerRepository {
    * 金额与 created_at（refunded_at），parts 的作废金额取 part 金额。
    *
    * 不校验操作者权限、24 小时窗口与退款事件状态——这些由命令层做。
+   *
+   * 已登记线下转账（guarantee_offline_transfers，#3055）的分录不可作废：
+   * 该笔已视为「已线下转账」结清，本方法对其记录返回 false、什么都不写
+   * （refunds 与 parts 两路一起挡，存储层兜底）。
    */
   voidGatewayRefund(input: GatewayRefundVoidInput): Promise<boolean>;
   /** 落一条退款差额记录；同一 ledgerEntryId 重复落幂等，不报错。 */
@@ -330,10 +356,33 @@ export interface LedgerRepository {
    * 按 Job 一次查出可作废的退款（#2343，作废命令与登记页的候选列表）：
    * 该 Job 未作废的 gateway_refunds 行与 gateway_refund_parts 行，一条
    * SQL（两路 UNION ALL，各自按退款号 LEFT JOIN gateway_refund_events
-   * 取最新状态，没有事件时 status 为 null）。非法形状的 jobId 返回空
-   * 结果、不查库；查询次数不随全平台数据量增长（#1101）。顺序不作约定。
+   * 取最新状态，没有事件时 status 为 null）。已登记线下转账
+   * （guarantee_offline_transfers，#3055）的分录不在结果里——该笔已
+   * 视为结清，不能再作废。非法形状的 jobId 返回空结果、不查库；查询
+   * 次数不随全平台数据量增长（#1101）。顺序不作约定。
    */
   listVoidableGatewayRefunds(jobId: string): Promise<VoidableGatewayRefund[]>;
+  /**
+   * 登记一笔 Guarantee 线下转账（guarantee_offline_transfers，#3055）：
+   * Guarantee 赔付原路退款失败（failed / canceled）后财务登记「已线下
+   * 转账」，该笔视为已退。同一 ledgerEntryId 只能登记一次：首次写入
+   * 返回 recorded；UNIQUE 冲突（含并发）幂等返回 alreadyRecorded、
+   * 不报错、不写第二行、第一笔原样保留。登记后该分录的失败退款不再
+   * 可作废（见 voidGatewayRefund / listVoidableGatewayRefunds）。
+   * 不写账本分录（对账页只看账本与打款，自然一致）；不校验操作者权限
+   * 与退款失败状态——这些由命令层做（2/6）。
+   */
+  recordGuaranteeOfflineTransfer(
+    input: GuaranteeOfflineTransfer,
+  ): Promise<"recorded" | "alreadyRecorded">;
+  /**
+   * 按 Job 一次查出线下转账登记（#3055）：只返回给定 Job 的登记，一条
+   * SQL；空 jobIds（或整理后全是非法形状的 id）直接返回空结果、不查库。
+   * 查询次数不随全平台数据量增长（#1101）。顺序不作约定。
+   */
+  listGuaranteeOfflineTransfers(
+    jobIds: readonly string[],
+  ): Promise<GuaranteeOfflineTransfer[]>;
   /**
    * 按分录 id 批量查出已作废的网关退款号（#2374，refund.failed 重新
    * 派发的存储层）：gateway_refund_voids 里原路径（gateway_refunds）

@@ -334,6 +334,17 @@ export default function OperatorJobLedgerPage() {
                   <Money cents={totals.refundedCents} lang={lang} />
                 </dd>
               </div>
+              {/* 退款失败是退款合计的分项（已扣除，单列展示）：为 0 不渲染。 */}
+              {totals.refundFailedCents > 0 ? (
+                <div className="flex items-baseline justify-between gap-4">
+                  <dt className="text-sm text-muted-foreground">
+                    {t(lang, "operator.jobLedger.totals.refundFailed")}
+                  </dt>
+                  <dd>
+                    <Money cents={totals.refundFailedCents} lang={lang} />
+                  </dd>
+                </div>
+              ) : null}
               <div className="flex items-baseline justify-between gap-4">
                 <dt className="text-sm text-muted-foreground">
                   {t(lang, "operator.jobLedger.totals.paidToWorker")}

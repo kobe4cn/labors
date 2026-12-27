@@ -53,6 +53,7 @@ import type {
   GatewayRefundShortfallRecord,
   GatewayRefundStatus,
   GatewayRefundVoidInput,
+  GuaranteeOfflineTransfer,
   Job,
   JobFundingSource,
   JobPayment,
@@ -3542,6 +3543,23 @@ export class PostgresRepository implements Repository {
     // 命中 0 行，作废记录也只会有一条。
     try {
       return await this.db.transaction(async (tx) => {
+        // 已线下转账登记的分录不可作废（#3055，存储层兜底）：该笔已视为
+        // 结清，refunds 与 parts 两条路径一起挡在事务开头；登记与作废
+        // 并发时后到方等锁、醒来后按已提交数据重判，同 voidGatewayRefund
+        // 自身的并发口径
+        const offline = await tx
+          .select({ one: sql`1` })
+          .from(schema.guaranteeOfflineTransfers)
+          .where(
+            eq(
+              schema.guaranteeOfflineTransfers.ledgerEntryId,
+              input.ledgerEntryId,
+            ),
+          )
+          .limit(1);
+        if (offline.length > 0) {
+          return false;
+        }
         const voided = await tx
           .update(schema.gatewayRefunds)
           .set({ voidedAt: input.at })
@@ -3835,9 +3853,11 @@ export class PostgresRepository implements Repository {
     // 一条 SQL（#1101）：refunds 与 parts 两路 UNION ALL，均按 job_id
     // 过滤、均跳过已作废的行（#2343），各自按退款号 LEFT JOIN
     // gateway_refund_events（refund_id 是主键、一个退款号只有一行，存
-    // 的就是最新状态，不用 LATERAL）取状态，没有事件时为 null。
-    // 顺序不是契约的一部分。
+    // 的就是最新状态，不用 LATERAL）取状态，没有事件时为 null。两路都
+    // 用 NOT EXISTS 排除已线下转账登记的分录（#3055）：该笔已视为结清，
+    // 不再进可作废候选。顺序不是契约的一部分。
     const events = schema.gatewayRefundEvents;
+    const offline = schema.guaranteeOfflineTransfers;
     const refunds = this.db
       .select({
         ledgerEntryId: schema.gatewayRefunds.ledgerEntryId,
@@ -3852,6 +3872,14 @@ export class PostgresRepository implements Repository {
         and(
           eq(schema.gatewayRefunds.jobId, jobId),
           isNull(schema.gatewayRefunds.voidedAt),
+          notExists(
+            this.db
+              .select({ one: sql`1` })
+              .from(offline)
+              .where(
+                eq(offline.ledgerEntryId, schema.gatewayRefunds.ledgerEntryId),
+              ),
+          ),
         ),
       );
     const parts = this.db
@@ -3868,6 +3896,14 @@ export class PostgresRepository implements Repository {
         and(
           eq(schema.gatewayRefundParts.jobId, jobId),
           isNull(schema.gatewayRefundParts.voidedAt),
+          notExists(
+            this.db
+              .select({ one: sql`1` })
+              .from(offline)
+              .where(
+                eq(offline.ledgerEntryId, schema.gatewayRefundParts.ledgerEntryId),
+              ),
+          ),
         ),
       );
     const rows = await unionAll(refunds, parts);
@@ -3877,6 +3913,66 @@ export class PostgresRepository implements Repository {
       amount: row.amount,
       createdAt: row.createdAt,
       status: row.status,
+    }));
+  }
+
+  async recordGuaranteeOfflineTransfer(
+    input: GuaranteeOfflineTransfer,
+  ): Promise<"recorded" | "alreadyRecorded"> {
+    // 同一分录只能登记一次（#3055）：UNIQUE 冲突（含并发——多实例下先查
+    // 后存挡不住，靠唯一约束兜底）幂等映射为 alreadyRecorded，不报错、
+    // 不写第二行，第一笔原样保留。amount > 0 由 CHECK 兜底；其余写库
+    // 错误剥掉参数再抛（bank_reference / note 是自由文本，不进日志，
+    // #1307 的红线）。
+    try {
+      await this.db.insert(schema.guaranteeOfflineTransfers).values({
+        id: crypto.randomUUID(),
+        ledgerEntryId: input.ledgerEntryId,
+        jobId: input.jobId,
+        amount: input.amount,
+        transferDate: input.transferDate,
+        bankReference: input.bankReference,
+        note: input.note,
+        operatorId: input.operatorId,
+        at: input.at,
+      });
+      return "recorded";
+    } catch (error) {
+      if (
+        isUniqueViolationOn(
+          error,
+          "guarantee_offline_transfers_ledger_entry_id_unique",
+        )
+      ) {
+        return "alreadyRecorded";
+      }
+      throw redactedDbError("recordGuaranteeOfflineTransfer", error);
+    }
+  }
+
+  async listGuaranteeOfflineTransfers(
+    jobIds: readonly string[],
+  ): Promise<GuaranteeOfflineTransfer[]> {
+    // 非法 id 的整理见 plausibleIds（同 listGatewayRefundVoidedReferences）：
+    // 脏 id（含 NUL 的串会让 PG 抛 500）按查无处理；整理后为空就不发
+    // SQL，inArray 空数组也生成不了合法的 IN 列表。一条 SQL（#1101）。
+    const plausible = plausibleIds(jobIds);
+    if (plausible.length === 0) {
+      return [];
+    }
+    const rows = await this.db
+      .select()
+      .from(schema.guaranteeOfflineTransfers)
+      .where(inArray(schema.guaranteeOfflineTransfers.jobId, plausible));
+    return rows.map((row) => ({
+      ledgerEntryId: row.ledgerEntryId,
+      jobId: row.jobId,
+      amount: row.amount,
+      transferDate: row.transferDate,
+      bankReference: row.bankReference,
+      note: row.note,
+      operatorId: row.operatorId,
+      at: row.at,
     }));
   }
 
