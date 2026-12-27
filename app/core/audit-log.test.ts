@@ -1,0 +1,68 @@
+import { describe, expect, it } from "vitest";
+
+import { auditLogContract } from "./audit-log-contract";
+import type { AuditAction } from "./audit-log";
+import { InMemoryAuditLog } from "./audit-log";
+import { FakeClock } from "./fakes/clock";
+
+// InMemoryAuditLog 的合约（PG 侧在 app/db/postgres-repository.test.ts，
+// 那边有守卫测试规定连 PG 的用例只能放那个文件）。
+auditLogContract("InMemoryAuditLog", async () => {
+  // make 每次新建实例：beforeEach 拿到的就是空存储，reset 无事可做
+  const clock = new FakeClock(new Date("2026-01-01T00:00:00.000Z"));
+  return { log: new InMemoryAuditLog(clock), reset: async () => {} };
+});
+
+// 时钟注入是内存实现特有的（PG 用 now()），在合约之外单独锁
+describe("InMemoryAuditLog 时钟注入", () => {
+  const entry = (action: AuditAction) => ({
+    actor: { kind: "user", userId: "u1" } as const,
+    action,
+    subject: null,
+    object: null,
+    scopeOrganizationId: null,
+    reason: null,
+  });
+
+  it("occurredAt 取注入时钟的 now()：两次 record 之间拨动时钟，列表按时刻倒序", async () => {
+    const clock = new FakeClock(new Date("2026-03-01T09:00:00.000Z"));
+    const log = new InMemoryAuditLog(clock);
+    await log.record([entry("worker.ban")]);
+    clock.advance(1000);
+    const secondAt = clock.now();
+    clock.advance(1000);
+    await log.record([entry("worker.unban")]);
+
+    const { rows } = await log.list({}, { page: 1, pageSize: 10 });
+    expect(rows.map((r) => r.action)).toEqual(["worker.unban", "worker.ban"]);
+    // 时刻逐条对上注入时钟
+    expect(rows[1]!.occurredAt).toEqual(new Date("2026-03-01T09:00:00.000Z"));
+    expect(rows[0]!.occurredAt).toEqual(new Date(secondAt.getTime() + 1000));
+  });
+
+  it("时钟不动时多次 record 共用同一时刻：列表按 id 倒序（全序稳定）", async () => {
+    const log = new InMemoryAuditLog(
+      new FakeClock(new Date("2026-03-01T09:00:00.000Z")),
+    );
+    for (let i = 0; i < 3; i++) {
+      await log.record([entry("worker.ban")]);
+    }
+    const { rows } = await log.list({}, { page: 1, pageSize: 10 });
+    expect(rows).toHaveLength(3);
+    expect(new Set(rows.map((r) => r.occurredAt.getTime())).size).toBe(1);
+    for (let i = 1; i < rows.length; i++) {
+      expect(rows[i - 1]!.id > rows[i]!.id).toBe(true);
+    }
+  });
+
+  it("list 返回副本：改返回值的 occurredAt 不影响存储", async () => {
+    const log = new InMemoryAuditLog(
+      new FakeClock(new Date("2026-03-01T09:00:00.000Z")),
+    );
+    await log.record([entry("worker.ban")]);
+    const { rows } = await log.list({}, { page: 1, pageSize: 10 });
+    rows[0]!.occurredAt.setTime(0);
+    const again = await log.list({}, { page: 1, pageSize: 10 });
+    expect(again.rows[0]!.occurredAt.getTime()).not.toBe(0);
+  });
+});
