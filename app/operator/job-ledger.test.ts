@@ -495,6 +495,47 @@ describe("jobLedgerRows：支付手续费（PAYMENT_FEE，#2995）", () => {
     expect(totals.paymentFeeCents).toBe(457);
     expect(totals.collectedCents).toBe(15157);
   });
+
+  it("开始前放弃：Refund Variation Payment Fee (Abandonment) 也是 paymentFee 类型的退款行（#3048），进退款合计、不被 Refund 前缀吃掉", () => {
+    const entries = [
+      ...paidEntries(),
+      entry({
+        id: "p-refund-var-payfee",
+        at: new Date("2027-01-04T00:00:00Z"),
+        from: "PAYMENT_FEE",
+        to: "REQUESTER:r-1",
+        amount: 101,
+        memo: "Refund Variation Payment Fee (Abandonment)",
+      }),
+    ];
+
+    const { rows, totals } = jobLedgerRows(
+      JOB,
+      entries,
+      NO_OUTCOMES,
+      [],
+      new Set(),
+    );
+
+    const refundRow = rows.find((row) => row.id === "p-refund-var-payfee")!;
+    expect(refundRow.typeKey).toBe("paymentFee");
+    expect(refundRow.rawMemo).toBeNull();
+    // 资金方向 PAYMENT_FEE → REQUESTER，读作「支付手续费的退款」。
+    expect(refundRow.fromKind).toBe("paymentFee");
+    expect(refundRow.toKind).toBe("requester");
+    // 与其他退款行同口径：没有网关记录 → 待派发。
+    expect(refundRow.refund).toEqual({
+      state: "awaitingDispatch",
+      refundedCents: 0,
+      processingCents: 101,
+      notAutoRefundedCents: 0,
+      failedCents: 0,
+    });
+    // 退款合计包含这一笔（paidEntries 基线为 0）；支付手续费合计仍按
+    // 进账算（457），不因退款行重复计入。
+    expect(totals.refundedCents).toBe(101);
+    expect(totals.paymentFeeCents).toBe(457);
+  });
 });
 
 describe("jobLedgerRows：网关退款状态", () => {
