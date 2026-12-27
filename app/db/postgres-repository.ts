@@ -76,6 +76,7 @@ import type {
   Repository,
   SystemState,
   TierRule,
+  TimeWindow,
   TopUp,
   TopUpStatus,
   User,
@@ -2835,6 +2836,45 @@ export class PostgresRepository implements Repository {
         ? []
         : [{ workerId: row.workerId, autoGrabbedAt: row.autoGrabbedAt }],
     );
+  }
+
+  async listInProgressAssignmentWindows(
+    workerId: string,
+  ): Promise<
+    Array<{
+      assignmentId: string;
+      jobId: string;
+      title: string;
+      timeWindow: TimeWindow;
+    }>
+  > {
+    // 形状非法的 userId 不查库（同 getWorkerAvailability）。
+    if (!isPlausibleUserId(workerId)) return [];
+    // 一条查询（#1101：查库次数不随数据量增长）：join jobs 一次取标题
+    // 与时间窗，不逐条 getJob；排序与 fake 一致（seq 升序 = 写入顺序）。
+    const rows = await this.db
+      .select({
+        assignmentId: schema.assignments.id,
+        jobId: schema.assignments.jobId,
+        title: schema.jobs.title,
+        timeWindowStart: schema.jobs.timeWindowStart,
+        timeWindowEnd: schema.jobs.timeWindowEnd,
+      })
+      .from(schema.assignments)
+      .innerJoin(schema.jobs, eq(schema.jobs.id, schema.assignments.jobId))
+      .where(
+        and(
+          eq(schema.assignments.workerId, workerId),
+          inArray(schema.assignments.status, [...IN_PROGRESS_STATUSES]),
+        ),
+      )
+      .orderBy(schema.assignments.seq);
+    return rows.map((row) => ({
+      assignmentId: row.assignmentId,
+      jobId: row.jobId,
+      title: row.title,
+      timeWindow: { start: row.timeWindowStart, end: row.timeWindowEnd },
+    }));
   }
 
   async listAbandonedWorkers(
