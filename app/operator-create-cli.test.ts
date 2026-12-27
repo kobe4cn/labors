@@ -52,7 +52,8 @@ function runCli(
   };
 }
 
-describe("operator-create-cli：参数缺失", () => {
+// 负载下 tsx 冷启动会超过 vitest 默认 5 秒：用例超时对齐子进程超时 + 5 秒（#3141）。
+describe("operator-create-cli：参数缺失", { timeout: 35_000 }, () => {
   it("不带参数：退出码 1，stderr 只有用法文案，stdout 为空，没连库", () => {
     const run = runCli([]);
 
@@ -60,7 +61,7 @@ describe("operator-create-cli：参数缺失", () => {
   });
 });
 
-describe("operator-create-cli：连不上数据库", () => {
+describe("operator-create-cli：连不上数据库", { timeout: 35_000 }, () => {
   it("退出码 1，stderr 只有一条固定兜底文案，不回显传入号码的两种写法", () => {
     // 传合法参数：校验全过、走到查库，端口 1 连接被拒，未知异常落到入口
     // 的兜底文案——子进程要是把 error.message 打出来，这里就会变红。
