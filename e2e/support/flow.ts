@@ -163,8 +163,18 @@ export function publishE2eJobInWindow(
   title: string,
   categoryId: string,
   timeWindow: { start: Date; end: Date },
+  // 取货地址的 suburb / city（#1829），可选：默认仍是 Mount Wellington。
+  address?: { suburb: string; city: string },
 ): Promise<Job> {
-  return publishMainFlowJob(requesterId, title, categoryId, timeWindow);
+  return publishMainFlowJob(
+    requesterId,
+    title,
+    categoryId,
+    timeWindow,
+    undefined,
+    undefined,
+    address,
+  );
 }
 
 /**

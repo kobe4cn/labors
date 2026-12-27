@@ -23,6 +23,7 @@ import { PRESET_CATEGORIES } from "../app/core/category";
 import { EQUIPMENT_IDS } from "../app/core/equipment";
 import { repo } from "./support/db";
 import { cancelE2eJob, publishE2eJob } from "./support/flow";
+import { gotoOpenJobCard } from "./support/job-toolbar";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
 import { clickNav, forbidDirectNavigation } from "./support/navigation";
@@ -238,7 +239,10 @@ async function walkSuburbScenario(
   await expect(page.getByTestId("distance-note")).toHaveText(
     texts.distanceNote,
   );
-  const jobCard = page.locator(`a[href="/worker/jobs/${jobIdOfCard}"]`);
+  // 抢单页分页后（#3089）共用库里的单可能超过一页：逐页点下一页找到卡片。
+  const jobCard = await gotoOpenJobCard(page, jobIdOfCard, {
+    navigate: false,
+  });
   await expect(jobCard).toHaveCount(1);
   await expect(jobCard.getByTestId("job-distance")).toHaveText(texts.distance);
 }
