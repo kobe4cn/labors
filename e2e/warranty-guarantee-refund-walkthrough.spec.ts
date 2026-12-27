@@ -23,9 +23,13 @@
 // 共享库不写死全库合计：对账页「Paid to requesters」按裁决前账本合计 +
 // NZ$100.00 断言；打款弹窗的 Workers / Payable / Recovery / 实付按
 // planPayout 对当前账本现算（弹窗与统计卡就是同一份算法），本工人一行
-// 再按已知金额断言。本文件按字母序排在 fee-rates-walkthrough 之后、
-// main-flow 之前，前面的用例没有 Guarantee 赔付与 Recovery 遗留，对账
-// 差值与弹窗的 Recovery 合计都是本票自己的数据。
+// 再按已知金额断言（共享库里别人的应付与 Recovery 遗留只进合计，不影响
+// 本工人一行与对账差值）。
+//
+// 文件名以 warranty- 开头、按字母序排在 main-flow、payout-walkthrough 之后
+// （workers: 1，同 requester-auto-accept-notification、worker-ban-walkthrough）：
+// 本文件真跑两批 Payout run，排在前面会改坏 main-flow #374「从未打款」时
+// 统计卡「上次打款时间」为「—」的断言。
 import { expect, test, type Locator, type Page, type TestInfo } from "@playwright/test";
 
 import type { LedgerEntry } from "../app/core/ledger";
