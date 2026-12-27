@@ -125,6 +125,9 @@ export interface WorkerBankAccountForPayout {
   updatedAt: Date;
 }
 
+/** Auto-Grab Rule 的时段模式（#3110，Availability）：用规则自带的每周时段，或用可工作时间判定。 */
+export type AutoGrabSlotMode = "custom" | "availability";
+
 /**
  * Worker 的 Auto-Grab Rule（#1905，ADR 0014，GLOSSARY「Auto-Grab Rule」）：
  * 描述哪些开放的 Job 可以由系统代为 Grab。每个 Worker 至多一条，按
@@ -134,9 +137,6 @@ export interface WorkerBankAccountForPayout {
  * 「已暂停」（Reliability 掉到门槛以下时规则自动暂停）不存字段：
  * 由页面按 enabled 加资格判断实时算出（#1113 的 decided 评论）。
  */
-/** Auto-Grab Rule 的时段模式（#3110，Availability）：用规则自带的每周时段，或用可工作时间判定。 */
-export type AutoGrabSlotMode = "custom" | "availability";
-
 export interface AutoGrabRule {
   /** 规则所属 Worker（users.id）。 */
   workerId: string;
