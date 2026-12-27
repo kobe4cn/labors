@@ -325,6 +325,57 @@ describe("recordGuaranteeOfflineTransfer：放行", () => {
   });
 });
 
+describe("recordGuaranteeOfflineTransfer：「今天」按 Pacific/Auckland 算", () => {
+  // 2026-06-04T13:00Z 时 UTC 还是 06-04，Auckland（NZST，UTC+12）已是
+  // 06-05 01:00——两边不在同一天，按 UTC 取日期的实现会在这里露馅。
+  const SPLIT_DAY = new Date("2026-06-04T13:00:00.000Z");
+
+  it("Auckland 今天（2026-06-05，UTC 仍是 06-04）放行，登记表多一条", async () => {
+    const { clock, repo, marketplace } = setup();
+    clock.set(SPLIT_DAY);
+    const jobId = randomUUID();
+    const entryId = await seedGuaranteeEntry(repo, jobId);
+    await seedRefund(repo, entryId, jobId, "failed");
+
+    await marketplace.recordGuaranteeOfflineTransfer(
+      transferInput(
+        { jobId, ledgerEntryId: entryId },
+        { transferDate: "2026-06-05" },
+      ),
+    );
+
+    expect(await repo.listGuaranteeOfflineTransfers([jobId])).toEqual([
+      expect.objectContaining({
+        ledgerEntryId: entryId,
+        transferDate: "2026-06-05",
+      }),
+    ]);
+  });
+
+  it("Auckland 明天（2026-06-06）：invalidInput 带 transferDate，登记表不变", async () => {
+    const { clock, repo, marketplace } = setup();
+    clock.set(SPLIT_DAY);
+    const jobId = randomUUID();
+    const entryId = await seedGuaranteeEntry(repo, jobId);
+    await seedRefund(repo, entryId, jobId, "failed");
+
+    const error: unknown = await marketplace
+      .recordGuaranteeOfflineTransfer(
+        transferInput(
+          { jobId, ledgerEntryId: entryId },
+          { transferDate: "2026-06-06" },
+        ),
+      )
+      .then(
+        () => undefined,
+        (thrown: unknown) => thrown,
+      );
+
+    expectInvalidField(error, "transferDate");
+    expect(await repo.listGuaranteeOfflineTransfers([jobId])).toEqual([]);
+  });
+});
+
 describe("recordGuaranteeOfflineTransfer：拒绝时登记表不变", () => {
   it.each(["pending", "requires_action"] as const)(
     "有退款最新事件是 %s：pending",
