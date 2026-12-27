@@ -283,6 +283,11 @@ describe("i18n 字典", () => {
         "改动太大，请让发单方另发一张工单。",
       ],
       ["worker.me.reliability.disputeLoss", "Dispute 败诉"],
+      // #3130 免责退出徽章：Job 按译名表译成「工单」。
+      [
+        "worker.assignment.status.withdrewPenaltyFree",
+        "已免责退出 · 工单已取消",
+      ],
       ["common.nav.operator.disputes", "Dispute"],
     ];
     for (const [key, value] of expected) {
