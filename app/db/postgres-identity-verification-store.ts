@@ -1,5 +1,5 @@
 import { and, asc, desc, eq, inArray, isNotNull, isNull, or } from "drizzle-orm";
-import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
+import { drizzle } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
 import {
@@ -16,6 +16,7 @@ import {
 } from "../core/identity-verification";
 import { isPlausibleId } from "../core/ids";
 import { isValidPhotoRef } from "../photos/photo-ref";
+import { currentAmbientTx, type Db } from "./ambient-transaction";
 import * as schema from "./schema";
 import { isUniqueViolationOn, redactedDbError } from "./postgres-repository";
 
@@ -30,7 +31,6 @@ import { isUniqueViolationOn, redactedDbError } from "./postgres-repository";
  * 抛 invalid byte sequence 的 500）按「没有」处理（#325 口径）。
  */
 
-type Db = NodePgDatabase<typeof schema>;
 type Row = typeof schema.workerIdentityVerifications.$inferSelect;
 
 function recordFromRow(row: Row): IdentityVerification {
@@ -69,13 +69,25 @@ function recordFromRow(row: Row): IdentityVerification {
 }
 
 export class PostgresIdentityVerificationStore implements IdentityVerificationStore {
-  private readonly db: Db;
+  /** 没有环境事务时的执行器；有环境事务时经下面的 getter 转入 tx。 */
+  private readonly baseDb: Db;
   /** idPhotoPurgeDueWorkerIds 的一条聚合 SQL 直接用 pool 发（#2524）。 */
   private readonly pool: Pool;
 
   constructor(pool: Pool) {
     this.pool = pool;
-    this.db = drizzle(pool, { schema });
+    this.baseDb = drizzle(pool, { schema });
+  }
+
+  /**
+   * 同 PostgresDisputeStore 的 getter（#3175）：环境事务里 review 等写与
+   * 审计行同事务提交 / 回滚（ADR 0027「存储」）；不在环境事务里时行为
+   * 不变。局限同 PostgresRepository.db 的注释，另有一条本 store 特有的：
+   * submit 捕获唯一冲突（23505）转 already-pending 后还在同一事务里继续
+   * 走——放进 runAudited 之前要先查重，不能靠捕获异常（tx 已 aborted）。
+   */
+  private get db(): Db {
+    return currentAmbientTx() ?? this.baseDb;
   }
 
   async submit(
@@ -539,6 +551,8 @@ export class PostgresIdentityVerificationStore implements IdentityVerificationSt
     // 删、不会误删）。
     let workerIds: string[];
     try {
+      // 到期清理查询，不在 Operator 命令路径上：有意走 pool、不经上面的
+      // db getter（#3175）——不进环境事务，也不用占外层 tx 的连接。
       const result = await this.pool.query<{ worker_id: string }>(
         `SELECT v.worker_id
            FROM worker_identity_verifications v
