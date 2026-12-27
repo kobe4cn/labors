@@ -20939,6 +20939,108 @@ test.describe.serial("主链路", () => {
     await expect(pager.getByText(`Page 1 of ${pages} · ${total} total`)).toBeVisible();
   });
 
+  // #3089（票面 Browser check 的沉淀）：Worker 抢单页服务端分页，每页 30。
+  // 专用 Worker 常驻 Mornington / Dunedin（别的用例不在 Dunedin 发单），
+  // 同 suburb 发 35 张单：第 1 页 30 张、第 2 页 5 张，数量与顺序都确定；
+  // 离 Auckland 远超 50km，主链路其他 Worker 看不到，不会把它们的单挤出
+  // 第 1 页。用例结束取消这 35 张单。地图瓦片一律 abort（不访问外网）。
+  test("Worker 抢单页：?page= 分页，地图与列表同一页，切换视图或排序回第 1 页（#3089）", async ({
+    browser,
+  }) => {
+    const pagerWorker = { id: "worker-3089", phone: "+642100030891", role: "worker" } as const;
+    if ((await repo.getUser(pagerWorker.id)) === undefined) {
+      await repo.createUser(pagerWorker);
+    }
+    await repo.saveWorkerProfile({
+      userId: pagerWorker.id,
+      homeSuburb: "Mornington",
+      homeCity: "Dunedin",
+      radiusKm: 50,
+      categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+      equipment: [...EQUIPMENT_IDS],
+    });
+    // publishE2eJob 按发布序号错开开始时间：发布顺序就是「开始时间」排序。
+    const titles = Array.from(
+      { length: 35 },
+      (_, i) => `E2E worker pager job ${String(i + 1).padStart(2, "0")}`,
+    );
+    const jobs: { id: string }[] = [];
+    for (const title of titles) {
+      jobs.push(
+        await publishE2eJob("requester-1", title, "general-repair", undefined, undefined, {
+          suburb: "Mornington",
+          city: "Dunedin",
+        }),
+      );
+    }
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    await page.route("https://basemaps.linz.govt.nz/**", (route) => route.abort());
+    const pager = page.getByRole("navigation", { name: "Pagination" });
+    // 列表卡片标题（CardTitle 是 h2）：只认本用例的单。
+    const cardTitles = page.getByRole("heading", {
+      level: 2,
+      name: /^E2E worker pager job \d+$/,
+    });
+    const frame = page.getByTestId("job-map");
+    const cluster = (count: number) =>
+      frame.getByRole("img", {
+        name: `${count} jobs in Mornington, Dunedin: Repair & install`,
+        exact: true,
+      });
+    try {
+      await login(page, pagerWorker.phone, "/worker/jobs");
+
+      // 第 1 页：30 张卡片，分页条「Page 1 of 2 · 35 total」。
+      await expect(pager.getByText("Page 1 of 2 · 35 total")).toBeVisible();
+      await expect(cardTitles).toHaveCount(30);
+      await expect(cardTitles).toHaveText(titles.slice(0, 30));
+
+      // 点「Next」：URL 变为 ?page=2，列表是第 31 张起的 5 张。
+      await pager.getByRole("link", { name: "Next" }).click();
+      await expect(page).toHaveURL(/\/worker\/jobs\?page=2$/);
+      await expect(pager.getByText("Page 2 of 2 · 35 total")).toBeVisible();
+      await expect(cardTitles).toHaveText(titles.slice(30));
+
+      // 第 2 页切到地图：URL 是 ?view=map（不带 page），回到第 1 页，聚合点 30。
+      await page
+        .getByRole("navigation", { name: "View" })
+        .getByRole("link", { name: "Map" })
+        .click();
+      await expect(page).toHaveURL(/\/worker\/jobs\?view=map$/);
+      await expect(pager.getByText("Page 1 of 2 · 35 total")).toBeVisible();
+      await expect(frame.locator(".leaflet-container")).toBeVisible();
+      await expect(cluster(30)).toBeVisible();
+
+      // 地图翻到第 2 页：?view=map&page=2，聚合点 5 = 列表第 2 页的行数。
+      await pager.getByRole("link", { name: "Next" }).click();
+      await expect(page).toHaveURL(/\/worker\/jobs\?view=map&page=2$/);
+      await expect(pager.getByText("Page 2 of 2 · 35 total")).toBeVisible();
+      await expect(cluster(5)).toBeVisible();
+      await expect(cluster(30)).toHaveCount(0);
+
+      // 列表第 2 页切排序：URL 不带 page，显示第 1 页（30 张）。
+      await page.goto("/worker/jobs?page=2");
+      await expect(cardTitles).toHaveCount(5);
+      await chooseJobSort(page, "en", "distance");
+      await expect(page).toHaveURL(/\/worker\/jobs\?sort=distance$/);
+      await expect(pager.getByText("Page 1 of 2 · 35 total")).toBeVisible();
+      await expect(cardTitles).toHaveCount(30);
+
+      // 越界页码压回最后一页。
+      await page.goto("/worker/jobs?page=999");
+      await expect(pager.getByText("Page 2 of 2 · 35 total")).toBeVisible();
+      await expect(cardTitles).toHaveText(titles.slice(30));
+    } finally {
+      await context.close();
+      for (const job of jobs) {
+        await cancelE2eJob("requester-1", job.id);
+      }
+    }
+  });
+
   // #686 拆 1/3（票面 Browser check 的沉淀）：Worker 收入页（#1708 起照
   // #1314 Scenario 从首页经 Worker 导航点「Earnings」进入）。跑到这里主链路
   // 的钱况：worker-1 第一张 Job 已验收
