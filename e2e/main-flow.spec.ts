@@ -26722,6 +26722,200 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 质保期 Dispute 财务驳回退回重填（#3184，#3122 拆 1/3，Browser check 的
+  // 请求级沉淀；页面按钮由 #3186 接上，本票只有路由 intent）：造数走真实
+  // 命令层（同 #2025 的用例，换一套手机号和 Job 标题），普通运营提交退款
+  // 10.00 后待财务确认。非财务（提交人本人即普通运营、Worker）对页面与
+  // .data 发 intent=rejectVerdict 都是 403、记录不变；财务带不一致的
+  // submittedAt 驳回 409、记录不变；带页面读到的 submittedAt 驳回后回跳
+  // 本页、区块变 Not ruled、提交表单重新出现、库里四列清空；财务本人
+  // 重新提交 12.00 后自己驳回 403；另一名财务确认后 Resolved，再驳回
+  // 409。Requester、权限列空值 / 脏值与解析失败的 submittedAt 由
+  // app/routes/operator.disputes.warranty.$claimId.test.ts 覆盖。
+  test("质保期 Dispute 财务驳回退回重填：非财务与提交人本人驳回 403，submittedAt 不一致或已结案 409，财务驳回后回到 Not ruled、可重新提交并由另一名财务确认结案（#3184）", async ({
+    browser,
+  }) => {
+    const claimWorker = await repo.createUser({
+      phone: "+64210000404",
+      role: "worker",
+    });
+    const job = await publishE2eJob(
+      "requester-1",
+      "E2E warranty verdict rejection",
+    );
+    const assignment = await grabAndCheckIn(claimWorker.id, job.id);
+    await submitEvidence(claimWorker.id, assignment.id);
+    await acceptAssignment("requester-1", assignment.id);
+    const claim = await raiseWarrantyClaim(
+      "requester-1",
+      assignment.id,
+      "The shower screen leaks again",
+    );
+    await refuseWarrantyClaim(claimWorker.id, claim.id);
+    await raiseE2eWarrantyDisputeWithPhoto(
+      "requester-1",
+      claim.id,
+      "Worker refused to reseal the shower screen.",
+    );
+    const generalPhone = "+64210000405";
+    const financePhone = "+64210000406";
+    const otherFinancePhone = "+64210000407";
+    const general = await repo.createUser({
+      phone: generalPhone,
+      role: "operator",
+      operatorPermission: "general",
+    });
+    const finance = await repo.createUser({
+      phone: financePhone,
+      role: "operator",
+      operatorPermission: "finance",
+    });
+    await repo.createUser({
+      phone: otherFinancePhone,
+      role: "operator",
+      operatorPermission: "finance",
+    });
+    await warrantyClaims().submitDisputeVerdict(general.id, claim.id, {
+      kind: "refund",
+      amount: "10.00",
+    });
+    const evidenceUrl = `/operator/disputes/warranty/${claim.id}`;
+
+    const readVerdict = async () => {
+      const { rows } = await pool.query<{
+        verdict_kind: string | null;
+        amount_cents: string | null;
+        submitted_by: string | null;
+        submitted_at: Date | null;
+        resolved_at: Date | null;
+      }>(
+        `select verdict_kind, amount_cents, submitted_by, submitted_at, resolved_at
+           from warranty_disputes where claim_id = $1`,
+        [claim.id],
+      );
+      expect(rows).toHaveLength(1);
+      return rows[0];
+    };
+    // 页面文档 POST 与 .data POST 都发一遍，返回两个状态码（不跟重定向）。
+    const postReject = async (page: Page, submittedAt: string) => {
+      const origin = new URL(page.url()).origin;
+      const statuses: number[] = [];
+      for (const suffix of ["", ".data"]) {
+        const response = await page.request.post(
+          `${origin}${evidenceUrl}${suffix}`,
+          {
+            form: { intent: "rejectVerdict", submittedAt },
+            headers: { Origin: origin },
+            maxRedirects: 0,
+          },
+        );
+        statuses.push(response.status());
+      }
+      return statuses;
+    };
+
+    const submitted = await readVerdict();
+    expect(submitted.submitted_by).toBe(general.id);
+    const firstSubmittedAt = submitted.submitted_at!.toISOString();
+
+    // ---- 非财务：提交人本人（普通运营）与 Worker 都 403，记录不变。----
+    const outsiderContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const page = await outsiderContext.newPage();
+      await login(page, generalPhone, evidenceUrl);
+      expect(await postReject(page, firstSubmittedAt)).toEqual([403, 403]);
+    } finally {
+      await outsiderContext.close();
+    }
+    const workerContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const page = await workerContext.newPage();
+      await login(page, "+64210000404", "/worker/jobs");
+      expect(await postReject(page, firstSubmittedAt)).toEqual([403, 403]);
+    } finally {
+      await workerContext.close();
+    }
+    expect(await readVerdict()).toEqual(submitted);
+
+    // ---- 财务：不一致的 submittedAt 409；页面读到的值驳回后回到 Not
+    // ruled，重新提交 12.00，自己驳回 403。----
+    const financeContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const page = await financeContext.newPage();
+      await login(page, financePhone, evidenceUrl);
+      const rows = rowsOf(cardOf(page, "Ruling status"));
+      await expect(cell(rows, "Status")).toHaveText(
+        /^Pending finance confirmation$/,
+      );
+      const staleSubmittedAt = new Date(
+        Date.parse(firstSubmittedAt) - 1000,
+      ).toISOString();
+      expect(await postReject(page, staleSubmittedAt)).toEqual([409, 409]);
+      expect(await readVerdict()).toEqual(submitted);
+
+      await submitNativeForm(page, evidenceUrl, {
+        intent: "rejectVerdict",
+        submittedAt: firstSubmittedAt,
+      });
+      await expect(cell(rows, "Status")).toHaveText(/^Not ruled$/);
+      await expect(page).toHaveURL(new RegExp(`${evidenceUrl}$`));
+      const form = page.getByTestId("warranty-verdict-form");
+      await expect(form).toBeVisible();
+      expect(await readVerdict()).toMatchObject({
+        verdict_kind: null,
+        amount_cents: null,
+        submitted_by: null,
+        submitted_at: null,
+        resolved_at: null,
+      });
+
+      await form.getByRole("radio", { name: "Refund" }).check();
+      await form
+        .getByRole("textbox", { name: "Refund amount (NZD)" })
+        .fill("12.00");
+      await form.getByRole("button", { name: "Submit ruling" }).click();
+      await expect(cell(rows, "Status")).toHaveText(
+        /^Pending finance confirmation$/,
+      );
+      await expect(cell(rows, "Refund amount")).toHaveText(/^NZ\$12\.00$/);
+      const resubmitted = await readVerdict();
+      expect(resubmitted.submitted_by).toBe(finance.id);
+      expect(
+        await postReject(page, resubmitted.submitted_at!.toISOString()),
+      ).toEqual([403, 403]);
+      expect(await readVerdict()).toEqual(resubmitted);
+    } finally {
+      await financeContext.close();
+    }
+
+    // ---- 另一名财务确认结案；已结案再驳回 409。----
+    const otherContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const page = await otherContext.newPage();
+      await login(page, otherFinancePhone, evidenceUrl);
+      const rows = rowsOf(cardOf(page, "Ruling status"));
+      await page.getByRole("button", { name: "Confirm ruling" }).click();
+      await expect(cell(rows, "Status")).toHaveText(/^Resolved$/);
+      await expect(cell(rows, "Refund amount")).toHaveText(/^NZ\$12\.00$/);
+      const resolved = await readVerdict();
+      expect(resolved.resolved_at).not.toBeNull();
+      expect(
+        await postReject(page, resolved.submitted_at!.toISOString()),
+      ).toEqual([409, 409]);
+      expect(await readVerdict()).toEqual(resolved);
+    } finally {
+      await otherContext.close();
+    }
+  });
+
   // 质保期 Dispute 2a（#1978，#1335 拆 1/2，票面 Browser check 的沉淀）：
   // Requester 在 Job 详情页质保区块对 refused 的 Claim 走页面发起 Dispute。
   // 造数走真实命令层（同 #1334 的用例，换一套手机号和 Job 标题）：验收 →
