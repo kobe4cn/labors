@@ -116,6 +116,7 @@ import {
 } from "../core/variation";
 import { postGrabCancelSplit } from "../core/call-out-settlement";
 import { netForJob } from "../core/job-refund";
+import { ABANDONMENT_VARIATION_SERVICE_FEE_MEMO } from "../core/abandonment-variation-refund";
 import { noShowAutoCancelAt } from "../core/no-show-auto-cancel";
 import { canPayTopUp } from "../core/payment-limit";
 import {
@@ -975,15 +976,23 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 全单的追加 Service Fee：只给发布 Service Fee 的净额用——
   // row.serviceFeeCents 是全单合计，减数也得是全单口径，前一个
   // Assignment 的追加才不会混进价格区的发布 Service Fee（ADR 0004
-  // 分列展示）。
+  // 分列展示）。开始前放弃已从 FEE 退回前任 Assignment 的追加 Service
+  // Fee（#3048）：row.serviceFeeCents 是 FEE 净额、已扣掉这笔，减数也
+  // 按净额（收 − 放弃退款），否则发布 Service Fee 被多减一次。
   const allVariationServiceFeeCents = ledger
-    .filter(
-      (entry) =>
-        entry.jobId === job.id &&
-        entry.memo === "Variation Service Fee" &&
-        entry.to === "FEE",
-    )
-    .reduce((sum, entry) => sum + entry.amount, 0);
+    .filter((entry) => entry.jobId === job.id)
+    .reduce((sum, entry) => {
+      if (entry.memo === "Variation Service Fee" && entry.to === "FEE") {
+        return sum + entry.amount;
+      }
+      if (
+        entry.memo === ABANDONMENT_VARIATION_SERVICE_FEE_MEMO &&
+        entry.from === "FEE"
+      ) {
+        return sum - entry.amount;
+      }
+      return sum;
+    }, 0);
   // 已收的追加支付手续费（#3012，D3：每笔 Variation Top-up 单独收；
   // #3014 起只算当前 Assignment，时刻归属同上面）：本 Job 账本里 memo
   // 恰为 "Variation Payment Fee" 且汇入 PAYMENT_FEE 的合计——按实际
