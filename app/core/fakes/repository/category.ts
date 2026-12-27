@@ -6,6 +6,8 @@ import { PRESET_CREDENTIAL_TYPES } from "../../credential-type";
 import { DEFAULT_FEE_RATES } from "../../fee-rates";
 import type {
   Category,
+  CategoryFeeChange,
+  CategoryFeeChangeInput,
   CategoryRepository,
   CreateCategoryResult,
   CreateCredentialTypeResult,
@@ -202,6 +204,43 @@ export class InMemoryCategoryStore extends InMemoryLedgerStore implements Catego
     // 返回再复制一份：调用方改返回值不动存储。
     return copyFeeRateSchedule(stored);
   }
+
+  /**
+   * Category 费率修改记录（#3053，ADR 0033）：只追加的内存版，seq 自增、
+   * at 取当前时刻（PG 侧由列默认 now() 生成）；读写都深拷贝。该记录是
+   * 长期历史数据（同 fee_rate_schedules），reset 不清。
+   */
+  private readonly categoryFeeChanges: CategoryFeeChange[] = [];
+  private categoryFeeChangeSeq = 0;
+
+  async saveCategoryWithFeeChanges(
+    category: Category,
+    changes: CategoryFeeChangeInput[],
+  ): Promise<Category> {
+    const saved = await this.saveCategory(category);
+    // changes 为空时等同 saveCategory：不写行（PG 侧同一分支直接走
+    // saveCategory，不进事务）。
+    if (changes.length === 0) return saved;
+    for (const change of changes) {
+      const stored = copyCategoryFeeChange({
+        ...change,
+        seq: ++this.categoryFeeChangeSeq,
+        at: new Date(),
+      });
+      this.categoryFeeChanges.push(stored);
+    }
+    return saved;
+  }
+
+  async listCategoryFeeChanges(
+    categoryId: string,
+  ): Promise<CategoryFeeChange[]> {
+    // 按 seq 升序（对齐 PG 的 ORDER BY seq），只返回该 Category 的行。
+    return this.categoryFeeChanges
+      .filter((change) => change.categoryId === categoryId)
+      .sort((a, b) => a.seq - b.seq)
+      .map(copyCategoryFeeChange);
+  }
 }
 
 /** FeeRateSchedule 的嵌套 rates 也要复制成新对象，防止外部改到存储。 */
@@ -219,4 +258,13 @@ function copyFeeRateSchedule(schedule: FeeRateSchedule): FeeRateSchedule {
     copy.createdBy = schedule.createdBy;
   }
   return copy;
+}
+
+/** CategoryFeeChange 的旧值新值也要复制成新对象，防止外部改到存储。 */
+function copyCategoryFeeChange(change: CategoryFeeChange): CategoryFeeChange {
+  return {
+    ...change,
+    oldValue: { ...change.oldValue },
+    newValue: { ...change.newValue },
+  };
 }
