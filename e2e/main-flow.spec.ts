@@ -280,6 +280,8 @@ const AUDIT_LOG_GENERAL_OPERATOR_PHONE = "+642100031772";
 // #3104 运营配置写操作补写审计的专用 general Operator：现建账号，审计按
 // 它的 userId 筛，不受主链路其他用例写的审计影响（也避开 60 秒发码限频）。
 const CONFIG_AUDIT_OPERATOR_PHONE = "+642100031041";
+// #3100 运营命令写审计的专用 Worker（rawRepo 现建，没有核验记录；不登录）。
+const AUDIT_COMMANDS_WORKER_PHONE = "+642100031003";
 // #3087 运营 Job 列表分页：库里不够 51 张单时，补的单挂在这个专用
 // Requester 名下（不进 requester-1 等主链路账号的列表）。
 const PAGER_FILLER_REQUESTER = {
@@ -31095,6 +31097,148 @@ test.describe.serial("主链路", () => {
       await expect(auditRows.nth(2).getByRole("cell").nth(5)).toHaveText(
         "Platform",
       );
+    } finally {
+      await context.close();
+    }
+  });
+
+  // #3100（浏览器验收沉淀）：身份核验、Credential 审核、暂停删除这几条运营
+  // 命令在页面上操作后，「审计记录」页能看到对应动作、操作人与 Worker id。
+  // 现建一个 Worker（rawRepo，没有核验记录），夹具造一条待审核验与两份
+  // 待审 Credential；operator-2（general）在新 context 里登录（本用例之前
+  // 最后一次登录 operator-2 远在前面，不撞 60 秒发码限频）：身份核验页驳回、
+  // Credentials 页驳回一份通过一份、Worker 详情页设置再取消「暂停删除」，
+  // 最后在审计记录页按 Worker id 挑出这 5 条，倒序核对动作、操作人、对象
+  // 与理由。字段逐项比对与被拒不写审计由三个路由测试覆盖。
+  test("运营命令写审计：operator-2 驳回身份核验、驳回 / 通过 Credential、设置并取消暂停删除后，审计记录页按倒序列出 5 条（#3100）", async ({
+    browser,
+  }) => {
+    const worker = await rawRepo.createUser({
+      phone: AUDIT_COMMANDS_WORKER_PHONE,
+      role: "worker",
+    });
+    const photos = e2ePhotoStore();
+    const expiryYear = new Date().getFullYear() + 3;
+    const submitted = await new PostgresIdentityVerificationStore(pool).submit({
+      id: crypto.randomUUID(),
+      workerId: worker.id,
+      documentType: "passport",
+      expiresOn: `${expiryYear}-01-31`,
+      idPhotoRef: await photos.put(PLACEHOLDER_JPEG_PHOTO.buffer, "image/jpeg"),
+      selfieRef: await photos.put(PLACEHOLDER_JPEG_PHOTO.buffer, "image/jpeg"),
+      submittedAt: new Date(),
+    });
+    expect(submitted.ok).toBe(true);
+    const verificationId = submitted.ok ? submitted.record.id : "";
+    const identityReason = "e2e-3100 ID photo is blurry";
+    const credentialReason = "e2e-3100 licence photo unreadable";
+    const holdReason = "e2e-3100 complaint under review";
+    const suffix = Date.now().toString(36);
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const page = await context.newPage();
+      await login(page, "+64210000005", "/operator/identity");
+      await switchLang(page, "en", "/operator/identity");
+
+      // 1. 身份核验页：按 Worker id 找到这条待审，填理由驳回。
+      const identityRow = page
+        .locator("main")
+        .locator("div")
+        .filter({ has: page.getByRole("button", { name: "Reject" }) })
+        .filter({ hasText: worker.id })
+        .last();
+      await expect(identityRow).toBeVisible();
+      await identityRow.getByLabel("Reason for rejection").fill(identityReason);
+      await identityRow.getByRole("button", { name: "Reject" }).click();
+      await expect(page).toHaveURL(/\/operator\/identity\?done=rejected$/);
+      await expect(page.getByRole("status")).toHaveText("Verification rejected.");
+
+      // 2. Credentials 页：先驳回一份，再通过另一份（第二份在第一份审完后
+      // 才造，夹具 id 按毫秒取，避免同一毫秒撞 id）。
+      const credentialCard = (licenceNumber: string) =>
+        page
+          .locator("main")
+          .locator("div")
+          .filter({ has: page.getByRole("button", { name: "Approve" }) })
+          .filter({ hasText: licenceNumber })
+          .last();
+      const rejectedLicence = `E2E-3100-PL-${suffix}`;
+      const rejectedCredential = await submitE2eCredential(
+        worker.id,
+        "public-liability",
+        rejectedLicence,
+      );
+      await page.goto("/operator/credentials");
+      const rejectCard = credentialCard(rejectedLicence);
+      await expect(rejectCard).toBeVisible();
+      await rejectCard.getByLabel("Reason for rejection").fill(credentialReason);
+      await rejectCard.getByRole("button", { name: "Reject" }).click();
+      await expect(page.getByText(rejectedLicence)).toHaveCount(0);
+
+      const approvedLicence = `E2E-3100-PV-${suffix}`;
+      const approvedCredential = await submitE2eCredential(
+        worker.id,
+        "police-vetting",
+        approvedLicence,
+      );
+      await page.reload();
+      const approveCard = credentialCard(approvedLicence);
+      await expect(approveCard).toBeVisible();
+      await approveCard.getByLabel("Expiry date").fill(`${expiryYear}-06-30`);
+      await approveCard.getByRole("button", { name: "Approve" }).click();
+      await expect(page.getByText(approvedLicence)).toHaveCount(0);
+
+      // 3. Worker 详情页：填原因设置「暂停删除」，再取消。
+      await page.goto(`/operator/workers/${worker.id}`);
+      const markButton = page.getByRole("button", { name: "Mark under investigation" });
+      await expect(markButton).toBeVisible();
+      await page
+        .locator("form")
+        .filter({ has: markButton })
+        .getByLabel("Reason")
+        .fill(holdReason);
+      await markButton.click();
+      const hold = page.getByTestId("operator-worker-identity-hold");
+      await expect(
+        hold.getByText("Under investigation: photo deletion paused"),
+      ).toBeVisible();
+      await expect(hold).toContainText(holdReason);
+      await hold.getByRole("button", { name: "Remove hold" }).click();
+      await expect(page.getByTestId("operator-worker-identity-hold")).toHaveCount(0);
+      await expect(markButton).toBeVisible();
+
+      // 4. 审计记录页：按 Worker id 挑出本用例的 5 条，倒序核对。
+      await page.goto("/operator/audit-log");
+      await expect(
+        page.getByRole("heading", { level: 1, name: "Audit log" }),
+      ).toBeVisible();
+      const rows = page
+        .getByRole("main")
+        .getByRole("row")
+        .filter({ hasText: worker.id });
+      await expect.poll(() => rows.count()).toBe(5);
+      const expected = [
+        ["Retention hold cleared", `retentionHold ${worker.id}`, "—"],
+        ["Retention hold set (under investigation)", `retentionHold ${worker.id}`, holdReason],
+        ["Credential approved", `credential ${approvedCredential.id}`, "—"],
+        ["Credential rejected", `credential ${rejectedCredential.id}`, credentialReason],
+        ["Identity verification rejected", `identityVerification ${verificationId}`, identityReason],
+      ];
+      for (const [index, [action, object, reason]] of expected.entries()) {
+        const cells = rows.nth(index).getByRole("cell");
+        await expect(cells).toHaveText([
+          /\S/,
+          "Operator 2",
+          action,
+          new RegExp(`\\(${worker.id}\\)$`),
+          object,
+          "Platform",
+          reason,
+        ]);
+      }
     } finally {
       await context.close();
     }

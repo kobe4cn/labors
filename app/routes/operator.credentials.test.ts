@@ -10,6 +10,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/operator.credentials";
+import { InMemoryAuditLog } from "../core/audit-log";
 import { FakeNotifier, InMemoryRepository } from "../core/fakes";
 import type { WorkerCredential } from "../core/ports/worker-profile";
 import { countingProxy } from "../test/counting-proxy";
@@ -18,6 +19,7 @@ import { serializeLangCookie } from "../i18n/lang.server";
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
   notifier: undefined as FakeNotifier | undefined,
+  audit: undefined as InstanceType<typeof InMemoryAuditLog> | undefined,
 }));
 
 vi.mock("../db/repository.server", async () => {
@@ -34,6 +36,15 @@ vi.mock("../core/marketplace.server", async () => {
   const { FakeNotifier } = await import("../core/fakes");
   return {
     getServerNotifier: () => (state.notifier ??= new FakeNotifier()),
+  };
+});
+
+// 审计换成内存实现（#3100）：不 mock 会经 audit-log.server 连真实库。
+vi.mock("../core/audit-log.server", async () => {
+  const { InMemoryAuditLog } = await import("../core/audit-log");
+  return {
+    getServerAuditLog: () =>
+      (state.audit ??= new InMemoryAuditLog({ now: () => new Date() })),
   };
 });
 
@@ -162,6 +173,9 @@ beforeEach(() => {
   vi.setSystemTime(NOW);
   state.repo = new InMemoryRepository();
   state.notifier = undefined;
+  // 审计单例直接建（同 operator.audit-log.test.ts）：mock 里的 ??= 与这
+  // 里共用同一份；now 走 fake timers，发生时刻有确定值。
+  state.audit = new InMemoryAuditLog({ now: () => new Date() });
 });
 
 afterEach(() => {
@@ -644,6 +658,7 @@ describe("/operator/credentials action：门禁", () => {
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
     expect((await workerCredential()).status).toBe("pending");
+    expect((await state.audit!.list({}, { page: 1, pageSize: 50 })).total).toBe(0);
   });
 
   it("Requester 登录：同样 403", async () => {
@@ -661,6 +676,7 @@ describe("/operator/credentials action：门禁", () => {
     );
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    expect((await state.audit!.list({}, { page: 1, pageSize: 50 })).total).toBe(0);
   });
 
   it("跨站 POST：403，且不产生任何副作用（记录仍是 pending）", async () => {
@@ -682,6 +698,7 @@ describe("/operator/credentials action：门禁", () => {
     const saved = await workerCredential();
     expect(saved.status).toBe("pending");
     expect(saved.reviewedBy).toBeUndefined();
+    expect((await state.audit!.list({}, { page: 1, pageSize: 50 })).total).toBe(0);
   });
 
   it("伪造 intent 值：400，记录不变", async () => {
@@ -713,5 +730,89 @@ describe("/operator/credentials action：门禁", () => {
 
     expect(result.init.status).toBe(400);
     expect((await workerCredential()).status).toBe("pending");
+  });
+});
+
+describe("/operator/credentials action：审计（#3100）", () => {
+  it("通过成功：写恰好一条审计，操作人是登录 Operator、主体是 Worker、对象是 credential id、平台范围、无理由", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const created = await seedPending(state.repo!);
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const response = (await route.action(
+      actionArgs(approveForm(created.id), { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const page = await state.audit!.list({}, { page: 1, pageSize: 50 });
+    expect(page.total).toBe(1);
+    const row = page.rows[0]!;
+    expect(row.actor).toEqual({ kind: "user", userId: "operator-test" });
+    expect(row.action).toBe("credential.approve");
+    expect(row.subject).toEqual({ type: "user", id: "worker-1" });
+    expect(row.object).toEqual({ type: "credential", id: created.id });
+    expect(row.scopeOrganizationId).toBeNull();
+    expect(row.reason).toBeNull();
+    expect(row.occurredAt).toEqual(NOW);
+  });
+
+  it("驳回成功：写恰好一条审计，理由是 trim 后落库的驳回理由（动作码 credential.reject）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const created = await seedPending(state.repo!);
+    const cookie = await loginOperator(commitLogin, "finance");
+
+    const response = (await route.action(
+      actionArgs(rejectForm(created.id, "  照片模糊，请重拍证件页  "), {
+        Cookie: cookie,
+      }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const page = await state.audit!.list({}, { page: 1, pageSize: 50 });
+    expect(page.total).toBe(1);
+    const row = page.rows[0]!;
+    expect(row.actor).toEqual({ kind: "user", userId: "operator-test" });
+    expect(row.action).toBe("credential.reject");
+    expect(row.subject).toEqual({ type: "user", id: "worker-1" });
+    expect(row.object).toEqual({ type: "credential", id: created.id });
+    expect(row.scopeOrganizationId).toBeNull();
+    expect(row.reason).toBe("照片模糊，请重拍证件页");
+  });
+
+  it("被拒不写审计：理由不合法（400）、已不是待审（409）、不存在（404）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await seedPending(state.repo!);
+    // 已不是待审：直接种一条已驳回记录，不经 action（经 action 会写审计）。
+    await state.repo!.createWorkerCredential(
+      credential({
+        id: "cred-done",
+        workerId: "worker-2",
+        typeId: "plumber",
+        status: "rejected",
+        rejectReason: "first",
+        reviewedBy: "operator-a",
+        reviewedAt: NOW,
+      }),
+    );
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const badReason = (await route.action(
+      actionArgs(rejectForm("cred-1", "blurry\u0000photo"), { Cookie: cookie }),
+    )) as { init: ResponseInit };
+    expect(badReason.init.status).toBe(400);
+
+    const notPending = (await route.action(
+      actionArgs(approveForm("cred-done"), { Cookie: cookie }),
+    )) as { init: ResponseInit };
+    expect(notPending.init.status).toBe(409);
+
+    const notFound = (await route.action(
+      actionArgs(approveForm("no-such-credential"), { Cookie: cookie }),
+    )) as { init: ResponseInit };
+    expect(notFound.init.status).toBe(404);
+
+    const page = await state.audit!.list({}, { page: 1, pageSize: 50 });
+    expect(page.total).toBe(0);
+    expect(page.rows).toEqual([]);
   });
 });
