@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/operator.audit-log";
 import type { AuditAction, AuditActor, AuditEntry } from "../core/audit-log";
-import { InMemoryAuditLog } from "../core/audit-log";
+import { FINANCE_AUDIT_ACTIONS, InMemoryAuditLog } from "../core/audit-log";
 import { InMemoryRepository } from "../core/fakes";
 
 const PAGE_URL = "http://x/operator/audit-log";
@@ -617,6 +617,33 @@ describe("/operator/audit-log loader：筛选（#3178）", () => {
       "payout.run",
     );
   });
+
+  it.each(
+    FINANCE_AUDIT_ACTIONS.flatMap((code) => [
+      [code, "general"] as const,
+      [code, "finance"] as const,
+    ]),
+  )(
+    "14 个资金类码逐个：?action=%s，%s 运营（general 页面与 .data 都为空、total 0；finance 看得到）",
+    async (code, permission) => {
+      const { route, commitLogin } = await loadRoute();
+      await seedAuditEntries([{ action: code }, { action: "worker.ban" }]);
+      const cookie = await loginOperator(commitLogin, permission);
+      for (const url of [PAGE_URL, DATA_URL]) {
+        const data = (await route.loader(
+          loaderArgs({ Cookie: cookie }, `${url}?action=${code}`),
+        )) as LoaderData;
+        if (permission === "general") {
+          expect(data.rows).toEqual([]);
+          expect(data.total).toBe(0);
+          expect(JSON.stringify(data)).not.toContain(code);
+        } else {
+          expect(data.total).toBe(1);
+          expect(data.active.action).toBe(code);
+        }
+      }
+    },
+  );
 
   it("actor 筛选：只看该操作人的记录，显示名服务端拼好", async () => {
     const { route, commitLogin } = await loadRoute();

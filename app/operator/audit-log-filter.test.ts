@@ -166,6 +166,19 @@ describe("parseAuditLogFilter：from / to", () => {
     expect(parsed.active).toEqual({ from: DAY_OK });
   });
 
+  it.each([
+    // 夏令时结束日（25 小时）：起点 NZDT +13，终点次日 NZST +12
+    ["2026-04-05", "2026-04-04T11:00:00.000Z", "2026-04-05T12:00:00.000Z"],
+    // 夏令时开始日（23 小时）：起点 NZST +12，终点次日 NZDT +13
+    ["2026-09-27", "2026-09-26T12:00:00.000Z", "2026-09-27T11:00:00.000Z"],
+  ])("夏令时切换日 %s：from / to 按 NZ 日界换算", (day, fromIso, toIso) => {
+    const parsed = parseAuditLogFilter(
+      new URLSearchParams({ from: day, to: day }),
+    );
+    expect(parsed.filter.from?.toISOString()).toBe(fromIso);
+    expect(parsed.filter.to?.toISOString()).toBe(toIso);
+  });
+
   it("合法 to：换算成 NZ 次日 00:00 的 UTC，to 当天因此包含", () => {
     const parsed = parseAuditLogFilter(new URLSearchParams({ to: DAY_OK }));
     expect(parsed.filter.to).toEqual(nzLocalToUtc("2026-12-02", "00:00"));
