@@ -8,7 +8,7 @@ export default {
   "worker.availability.metaTitle": "My availability · Worko",
   "worker.availability.title": "My availability",
   "worker.availability.description":
-    "Set the weekly time ranges you are available to work, Pacific/Auckland local time. If nothing is set, there is no limit.",
+    "Set the weekly time ranges you are available to work, in New Zealand local time. If nothing is set, there is no limit.",
   "worker.availability.field.start": "Start",
   "worker.availability.field.end": "End",
   "worker.availability.addSlot": "Add a time range",
