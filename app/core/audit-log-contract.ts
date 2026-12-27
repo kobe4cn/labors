@@ -377,5 +377,69 @@ export function auditLogContract(
       await expect(log.record([])).resolves.toBeUndefined();
       expect((await listAll()).total).toBe(0);
     });
+
+    // runAudited（#3173）：业务回调先跑，成功后追加审计行；fn 抛错原样
+    // 冒出且一条不落；回调返回 [] 时不写审计。同事务回滚与嵌套拒绝是
+    // PG 实现特有的，由 postgres-repository.test.ts 锁。
+    describe("runAudited", () => {
+      it("成功：fn 先执行，回调算出的条目追加，结果原样返回", async () => {
+        let fnRan = false;
+        const result = await log.runAudited(
+          [
+            entry("operator-1", {
+              action: "worker.ban",
+              subject: { type: "user", id: "worker-9" },
+            }),
+          ],
+          async () => {
+            fnRan = true;
+            return { workerId: "worker-9" };
+          },
+        );
+        expect(fnRan).toBe(true);
+        expect(result).toEqual({ workerId: "worker-9" });
+        const { rows } = await listAll();
+        expect(rows.map((r) => r.action)).toEqual(["worker.ban"]);
+        expect(rows[0]!.subject).toEqual({ type: "user", id: "worker-9" });
+      });
+
+      it("fn 抛错：错误原样抛出、一条不落", async () => {
+        const boom = new Error("audit fn boom");
+        let fnRan = false;
+        await expect(
+          log.runAudited(
+            (userId) => [entry(userId)],
+            async () => {
+              fnRan = true;
+              throw boom;
+            },
+          ),
+        ).rejects.toBe(boom);
+        // 错误是 fn 自己的，不是校验错：证明 fn 先于条目求值执行
+        expect(fnRan).toBe(true);
+        expect((await listAll()).total).toBe(0);
+      });
+
+      it("回调返回 []：不写审计，结果照常返回", async () => {
+        const result = await log.runAudited(() => [], async () => "saved");
+        expect(result).toBe("saved");
+        expect((await listAll()).total).toBe(0);
+      });
+
+      it("entries 校验发生在 fn 之后：fn 已执行才报校验错，一条不落", async () => {
+        let fnRan = false;
+        await expect(
+          log.runAudited(
+            [entry("operator-1", { action: "not.an.action" as AuditAction })],
+            async () => {
+              fnRan = true;
+              return null;
+            },
+          ),
+        ).rejects.toThrow(AuditEntryInvalidError);
+        expect(fnRan).toBe(true);
+        expect((await listAll()).total).toBe(0);
+      });
+    });
   });
 }
