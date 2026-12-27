@@ -656,6 +656,10 @@ export default {
     "Refunded to original payment method",
   "requester.jobDetail.warranty.guaranteeRefund.processing":
     "Refund processing",
+  // #3059：原路退款失败、财务已登记线下转账（guarantee_offline_transfers）
+  // 后的兜底通道；登记的银行参考号等明细不进页面。
+  "requester.jobDetail.warranty.guaranteeRefund.offlineTransferred":
+    "Refunded by bank transfer",
   "requester.jobDetail.warranty.status.recoveryEscalated":
     "Recovery of the refund escalated",
   "requester.jobDetail.warranty.status.reassigned":
