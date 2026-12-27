@@ -14,6 +14,7 @@ import {
   nonAsciiLookalikes,
   slashBackslash,
 } from "../test/malicious-inputs";
+import { JPEG_BYTES } from "../test/photo-bytes";
 import {
   parseWarrantyDisputeForm,
   type WarrantyDisputeFormResult,
@@ -22,7 +23,7 @@ import {
 const CLAIM_ID = randomUUID();
 
 /** 一张合法 jpg（与路由测试的照片夹具同一形状）。 */
-function jpeg(bytes: Uint8Array<ArrayBuffer> = new Uint8Array([1, 2, 3])): File {
+function jpeg(bytes: Uint8Array<ArrayBuffer> = JPEG_BYTES): File {
   return new File([bytes], "a.jpg", { type: "image/jpeg" });
 }
 
@@ -150,10 +151,9 @@ describe("parseWarrantyDisputeForm × 恶意输入用例集（说明）", () => 
 });
 
 describe("parseWarrantyDisputeForm：合法表单", () => {
-  it("返回 claimId、说明（记界面语言）与照片；说明可以分行（LF 归一）", async () => {
+  it("返回 claimId、说明（记界面语言）与照片（contentType 按魔数识别，ACC-015）；说明可以分行（LF 归一）", async () => {
     const fd = disputeForm(CLAIM_ID, "line one\nline two\r\nline three");
     fd.append("photos", jpeg());
-    fd.append("photos", jpeg(new Uint8Array([4])));
 
     const parsed = await parse(fd);
     expect(parsed).toEqual({
@@ -161,10 +161,7 @@ describe("parseWarrantyDisputeForm：合法表单", () => {
       value: {
         claimId: CLAIM_ID,
         statement: { text: "line one\nline two\nline three", lang: "en" },
-        photos: [
-          { data: new Uint8Array([1, 2, 3]), contentType: "image/jpeg" },
-          { data: new Uint8Array([4]), contentType: "image/jpeg" },
-        ],
+        photos: [{ data: JPEG_BYTES, contentType: "image/jpeg" }],
       },
     });
   });

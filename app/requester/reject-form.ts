@@ -8,7 +8,7 @@
 import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
 import { MAX_PHOTOS } from "../core/photo-limits";
 import { parseStrictText } from "../form-text";
-import { collectPhotos, photoBytes } from "../worker/evidence-form";
+import { collectPhotos, loadCheckedPhotos } from "../worker/evidence-form";
 
 /** 打回 400 的字段错误码：photo 与完工证据同一套（collectPhotos）。 */
 export interface RejectFieldErrors {
@@ -18,9 +18,8 @@ export interface RejectFieldErrors {
 
 /**
  * intent=reject 的表单 → Core 的打回输入（#1402：photos 是对象形式的
- * 照片，字节 + 客户端 File.type 直通的 contentType；这里不过滤，白名单
- * 由 Core 在 put 前处理）。reason 是 File（篡改）或缺失时按空理由
- * 处理 → required，与完工证据的 note 同一约定。
+ * 照片，字节 + 魔数识别出的 contentType，ACC-015）。reason 是 File
+ * （篡改）或缺失时按空理由处理 → required，与完工证据的 note 同一约定。
  */
 export async function parseRejectForm(
   fd: FormData,
@@ -50,6 +49,12 @@ export async function parseRejectForm(
   if ("error" in reasonParsed || "error" in photos) {
     return { ok: false, fieldErrors };
   }
-  const loaded = await Promise.all(photos.files.map(photoBytes));
-  return { ok: true, reason: reasonParsed.text, photos: loaded };
+  // 字节过魔数校验（ACC-015）：认不出图片类型（含伪装 Content-Type 的
+  // 文本）整单 400，不进 Core 命令。
+  const loaded = await loadCheckedPhotos(photos.files);
+  if ("error" in loaded) {
+    fieldErrors.photo = "invalid";
+    return { ok: false, fieldErrors };
+  }
+  return { ok: true, reason: reasonParsed.text, photos: loaded.photos };
 }

@@ -171,6 +171,10 @@ _Avoid_: Scene、Entry point、Touchpoint、Channel
 先按 Eligibility 筛掉不满足硬条件的 Worker 与 Job，再对剩下的排序。硬条件不满足，排序再靠前也不行。
 _Avoid_: Dispatch、派单、Recommendation（作为统称时）
 
+**Availability**:
+Worker 每周可以干活的时间段，加上临时不可用的日期；未设置时不限制。被 Auto-Grab Rule 与抢单列表「只看我有空的」引用。
+_Avoid_: Schedule、Shift、排班
+
 **Auto-Grab Rule**:
 Worker 设置的自动抢单条件（工作内容、地区、最低价格、可接单时段、每天上限、两单间隔）；Job 在某个开放阶段留给手动 Grab 的时间过后仍可抢时，系统按这些条件替符合的 Worker Grab。
 _Avoid_: 自动接单、Auto-Bid、托管抢单
