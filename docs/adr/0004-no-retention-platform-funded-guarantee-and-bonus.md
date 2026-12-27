@@ -30,6 +30,7 @@ Requester 看到的价格由两部分组成：Job 价格，即 Worker 到手的�
 2. Additional Bonus 不和单个 Job 的金额挂钩，不能是"每单 X% 在质保期满后返还"。Bonus 按周期或按 Tier 计算，平台有权调整规则。
 3. Guarantee 由平台的自有资金支付，不从 Worker 的未结金额中预扣。
    - 补充（2026-12，#3037）：Guarantee 赔付原路退回 Requester 的原支付方式（平台余额出资，ADR 0010），之后照旧从 Worker 后续打款扣回（Recovery 不变）；退款失败走运营作废重派。
+   - 补充（2026-12，#3056）：原路退款失败时，财务可登记线下转账，视为已退，失败记录保留。
 4. 价格透明：Requester 能看到 Job 价格和 Service Fee 分别是多少；以 Worker 名义开具的 buyer-created tax invoice 金额等于这个 Assignment 里付给该 Worker 的金额，平台不从中扣留。
    - 修正（2026-12，#2791）：原写「等于 Job 价格」。一张 Job 可能付钱给多个 Worker（Call-out Fee 与完工各付一人），Hourly 按实际工时结算，发票因此按 Assignment 开，见 [ADR 0030](0030-engagement-model-hourly-behind-legal-switch.md)。
 
