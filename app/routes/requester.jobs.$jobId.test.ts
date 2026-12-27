@@ -17142,6 +17142,28 @@ describe("/requester/jobs/:jobId action：补写审计（#3105）", () => {
     },
   );
 
+  it.each(CASES)(
+    "被移出该 Organization、只在别的 Organization 里的用户 $label（$intent）：被拒（403/404），状态不变，一条审计都不写",
+    async ({ intent }) => {
+      const seeded = await seedOrgCase(intent);
+      const repo = workerRouteState.repo!;
+      await repo.removeOrganizationMember(seeded.orgId, "requester-2");
+      // 跨企业：requester-2 是另一个 Organization 的管理员
+      await repo.createOrganizationWithAdmin(
+        { name: "Other Org Ltd", nzbn: "9429041234567", createdAt: new Date("2026-01-05T08:00:00Z") },
+        "requester-2",
+      );
+      const before = await repo.getAssignment(seeded.assignmentId);
+
+      const result = await runAction(seeded.requesterJobDetail, seeded.post());
+
+      expect([403, 404]).toContain(result.status);
+      expect(await repo.getAssignment(seeded.assignmentId)).toEqual(before);
+      const { total } = await auditList();
+      expect(total).toBe(0);
+    },
+  );
+
   it("被拒的 intent 不写审计：escalate 状态不符 409 → 0 条", async () => {
     const routes = await loadRoutes();
     const org = await seedOrgWithMember(workerRouteState.repo!);
