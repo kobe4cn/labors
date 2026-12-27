@@ -29,6 +29,11 @@ const en = {
   // 由 #2828 的下一片接上，本票只做文案与跳转。Worker 照译名表写 worker。
   "notifications.event.jobNoShowAutoCancelled":
     'The worker didn\'t show up, so job "{title}" has been cancelled automatically. The full amount will be refunded to your original payment method.',
+  // Guarantee 线下转账已退款（#3195，#3056 拆 2/6 之二）：发给
+  // Requester，不带金额与银行流水号，金额与状态在 Job 详情页看（#27
+  // 红线）。发出事件的登记命令由 #3196 接上，本票只做文案与跳转。
+  "notifications.event.jobRefundedOffline":
+    'The Guarantee payout for job "{title}" has been refunded to you by offline bank transfer.',
   // 发单方取消已被抢的单（#3026，R5-05）：发给本单 Worker。金额不进
   // 通知（#27 红线）；有 Call-out Fee 时另说一句已计入收入，具体金额在
   // Assignment 详情页看（#3027，与那页「credited to your earnings」同口径）。

@@ -1500,10 +1500,14 @@ describe("/requester/jobs/:jobId loader：重新发布（#637）", () => {
         refundedCents: number;
         notAutoRefundedCents: number;
       } | null;
+      canCopy: boolean;
     };
 
     expect(data.status).toBe("expired");
     expect(data.canRepublish).toBe(true);
+    // 过期单已有「重新发布」链接（同一个 ?from= href），canCopy 排除
+    // expired（#3095）：同一页不出现两条去发布页的链接。
+    expect(data.canCopy).toBe(false);
     // seedOpenJob 没有账本分录（没托管过钱）：放弃退款分录不存在，
     // 没有钱在途就不夸大成处理中（#1876，status 为 refunded）。
     expect(data.abandonedAfterStart).toEqual({
@@ -1726,7 +1730,7 @@ describe("/requester/jobs/:jobId loader：重新发布（#637）", () => {
     expect(data.abandonedAfterStart).toBeNull();
   });
 
-  it("open 的单：两者都 false", async () => {
+  it("open 的单：canRepublish / canPay 都 false，canCopy true（#3095）", async () => {
     const { requesterJobDetail, commitLogin } = await loadRoutes();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const job = await seedOpenJob(workerRouteState.repo!);
@@ -1734,7 +1738,7 @@ describe("/requester/jobs/:jobId loader：重新发布（#637）", () => {
 
     const data = (await requesterJobDetail.loader(
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
-    )) as { status: string; canRepublish: boolean; abandonedAfterStart: {
+    )) as { status: string; canRepublish: boolean; canCopy: boolean; abandonedAfterStart: {
         status: "refunded" | "processing" | "partial";
         refundedCents: number;
         notAutoRefundedCents: number;
@@ -1742,6 +1746,9 @@ describe("/requester/jobs/:jobId loader：重新发布（#637）", () => {
 
     expect(data.status).toBe("open");
     expect(data.canRepublish).toBe(false);
+    // 本人的非过期单都有「再发一单」入口（#3095）：发布页 ?from= 只比对
+    // 归属、不看状态，open 的单预填照常生效。
+    expect(data.canCopy).toBe(true);
     expect(data.abandonedAfterStart).toBeNull();
   });
 
@@ -1807,6 +1814,87 @@ describe("/requester/jobs/:jobId loader：重新发布（#637）", () => {
       refundedCents: 0,
       notAutoRefundedCents: 0,
     });
+  });
+
+  // #3095：Member 代看的非过期单也不给「再发一单」——发布页 ?from= 只按
+  // requesterId === user.id 预填，Organization 名义的单（requesterId 是
+  // org.id）Member 点了只会看到空表单。
+  it("Organization Member 代看 open 单：canCopy false（#3095）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    await repo.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const org = await seedOrganization(repo);
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: "requester-2",
+      role: "member",
+    });
+    const job = await marketplace.publishJob({
+      requesterId: org.id,
+      publishedBy: "requester-1",
+      title: "Garden tidy-up",
+      description: { text: "Mow the lawn", lang: "en" },
+      price: 12000,
+      categoryId: "general-repair",
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      address: {
+        street: "12 Main Street",
+        suburb: "Mt Wellington",
+        city: "Auckland",
+        postcode: "1060",
+      },
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-2");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { status: string; canRepublish: boolean; canCopy: boolean };
+
+    expect(data.status).toBe("open");
+    expect(data.canRepublish).toBe(false);
+    expect(data.canCopy).toBe(false);
+  });
+
+  // #3095：支付失败的单不给「再发一单」——那张只读卡已有一条不带 ?from=
+  // 的新单链接（#1414，故意不预填），canCopy 排除 paymentFailed，同一页
+  // 不出现两条去发布页的链接（本票 sandcastle:decided 拍板选 A）。
+  it("支付失败的单：canCopy false（#3095）", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    const job = await repo.saveJobAwaitingPayment(
+      {
+        requesterId: "requester-1",
+        title: "Fence painting",
+        description: { text: "Pay first", lang: "en" },
+        price: 50_000,
+        timeWindow: {
+          start: new Date("2027-01-08T20:00:00Z"),
+          end: new Date("2027-01-08T22:00:00Z"),
+        },
+        status: "open",
+        publishedAt: new Date("2027-01-04T00:00:00Z"),
+      },
+      { price: 50_000, fee: 2_500 },
+    );
+    await repo.settleJobPayment(job.id, "failed", []);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { status: string; canPay: boolean; canCopy: boolean };
+
+    expect(data.status).toBe("paymentFailed");
+    expect(data.canPay).toBe(false);
+    expect(data.canCopy).toBe(false);
   });
 });
 
@@ -5009,6 +5097,230 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     });
   });
 
+  // #3127（REF-036）：取消前有人在 Stripe 后台对该单的 PaymentIntent
+  // 做了退款（origin=external，不挂在退款分录上），取消后派发按 PI 可
+  // 退余额封顶、只退了剩下的部分，其余写成差额记录。发单方实际已拿回，
+  // 差额按退款卡行序抵扣成「已退」。
+  /** j029 形状的差额记录：平台派发按可退余额封顶只退出去 1300，三行
+   *  各有差额（Job price 12000 / Service Fee 600 / Payment Fee 370）。 */
+  async function recordJ029Shortfalls(
+    jobId: string,
+    priceEntryId: string,
+    feeEntryId: string,
+    paymentFeeEntryId: string,
+  ) {
+    const repo = workerRouteState.repo!;
+    for (const [ledgerEntryId, refundedAmount, shortfall] of [
+      [priceEntryId, 1300, 10700],
+      [feeEntryId, 0, 600],
+      [paymentFeeEntryId, 0, 370],
+    ] as const) {
+      await repo.recordGatewayRefundShortfall({
+        ledgerEntryId,
+        jobId,
+        paymentIntentId: "pi_1",
+        entryAmount: refundedAmount + shortfall,
+        refundedAmount,
+        shortfall,
+      });
+    }
+  }
+
+  it("网关外 succeeded 退款抵扣差额：三行都已退、没有 will not be refunded，已退合计 = 平台派发 + 网关外退款（#3127，j029 形状）", async () => {
+    const { requesterJobDetail, cookie, jobId, priceEntryId, feeEntryId, paymentFeeEntryId } =
+      await cancelledWithRefundEntryIds();
+    await recordJ029Shortfalls(jobId, priceEntryId, feeEntryId, paymentFeeEntryId);
+    // 取消前有人在 Stripe 后台网关外退了 11670（webhook 落 origin=
+    // external，不挂在退款分录上），额度正好覆盖三行差额 10700 + 600 + 370
+    await workerRouteState.repo!.recordGatewayRefundEvent({
+      refundId: "re_external_dashboard",
+      paymentIntentId: "pi_1",
+      amount: 11670,
+      origin: "external",
+      status: "succeeded",
+      at: new Date("2026-12-18T00:00:00Z"),
+    });
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    )) as { refund: RefundCardData | null };
+
+    expect(data.refund).toEqual({
+      jobPrice: { refundedCents: 12000, processingCents: 0, notAutoRefundedCents: 0 },
+      serviceFee: { refundedCents: 600, processingCents: 0, notAutoRefundedCents: 0 },
+      paymentFee: { refundedCents: 370, processingCents: 0, notAutoRefundedCents: 0 },
+    });
+    // 已退合计与实际到账一致：平台派发 1300 + 网关外 11670
+    expect(
+      data.refund!.jobPrice.refundedCents +
+        data.refund!.serviceFee.refundedCents +
+        data.refund!.paymentFee.refundedCents,
+    ).toBe(1300 + 11670);
+  });
+
+  it.each(["pending", "requires_action", "failed", "canceled"] as const)(
+    "网关外退款最新状态是 %s：还没退到账，差额显示与没有网关外退款时一致（#3127，#2975 方案 A 不变）",
+    async (status) => {
+      const { requesterJobDetail, cookie, jobId, priceEntryId, feeEntryId, paymentFeeEntryId } =
+        await cancelledWithRefundEntryIds();
+      await recordJ029Shortfalls(jobId, priceEntryId, feeEntryId, paymentFeeEntryId);
+      await workerRouteState.repo!.recordGatewayRefundEvent({
+        refundId: "re_external_unsettled",
+        paymentIntentId: "pi_1",
+        amount: 11670,
+        origin: "external",
+        status,
+        at: new Date("2026-12-18T00:00:00Z"),
+      });
+
+      const data = (await requesterJobDetail.loader(
+        getDetailLoaderArgs(jobId, { Cookie: cookie }),
+      )) as { refund: RefundCardData | null };
+
+      // 与现在一致：已退只有平台派发的 1300，其余按终态「不会自动退回」
+      expect(data.refund).toEqual({
+        jobPrice: { refundedCents: 1300, processingCents: 0, notAutoRefundedCents: 10700 },
+        serviceFee: { refundedCents: 0, processingCents: 0, notAutoRefundedCents: 600 },
+        paymentFee: { refundedCents: 0, processingCents: 0, notAutoRefundedCents: 370 },
+      });
+    },
+  );
+
+  it("网关外退款的退款号等于已登记 gateway_refunds 的 reference：不重复计算（#3127）", async () => {
+    // 财务已登记的网关外退款（#2093）写 gateway_refunds（reference =
+    // 退款号）+ 差额记录，4000 已经算进该行「已退」；同一退款号的事件
+    // 也是 origin=external、succeeded，不能再抵一次。
+    const { requesterJobDetail, cookie, jobId, priceEntryId } =
+      await cancelledWithRefundEntryIds();
+    const repo = workerRouteState.repo!;
+    await repo.recordGatewayRefund({
+      ledgerEntryId: priceEntryId,
+      jobId,
+      paymentIntentId: "pi_1",
+      amount: 4000,
+      reference: "re_ext_registered",
+    });
+    await repo.recordGatewayRefundShortfall({
+      ledgerEntryId: priceEntryId,
+      jobId,
+      paymentIntentId: "pi_1",
+      entryAmount: 12000,
+      refundedAmount: 4000,
+      shortfall: 8000,
+    });
+    await repo.recordGatewayRefundEvent({
+      refundId: "re_ext_registered",
+      paymentIntentId: "pi_1",
+      amount: 4000,
+      origin: "external",
+      status: "succeeded",
+      at: new Date("2026-12-18T00:00:00Z"),
+    });
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    )) as { refund: RefundCardData | null };
+
+    // 重复计算的话已退会变成 8000、差额只剩 4000
+    expect(data.refund!.jobPrice).toEqual({
+      refundedCents: 4000,
+      processingCents: 0,
+      notAutoRefundedCents: 8000,
+    });
+  });
+
+  it("网关外退款的退款号等于已登记 part 的 reference：不重复计算（#3127）", async () => {
+    // 拆分路径登记的（registerExternalRefundPart，#2274）：part 的
+    // reference 也是退款号，同样不能抵到别的行上。
+    const { requesterJobDetail, cookie, jobId, priceEntryId, feeEntryId } =
+      await cancelledWithRefundEntryIds();
+    const repo = workerRouteState.repo!;
+    await repo.recordGatewayRefundShortfall({
+      ledgerEntryId: priceEntryId,
+      jobId,
+      paymentIntentId: "pi_1",
+      entryAmount: 12000,
+      refundedAmount: 0,
+      shortfall: 12000,
+    });
+    await recordPart(feeEntryId, jobId, "pi_1", 600);
+    await repo.recordGatewayRefundEvent({
+      refundId: `re_${feeEntryId}_pi_1`,
+      paymentIntentId: "pi_1",
+      amount: 600,
+      origin: "external",
+      status: "succeeded",
+      at: new Date("2026-12-18T00:00:00Z"),
+    });
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    )) as { refund: RefundCardData | null };
+
+    // 600 已算进 serviceFee 行（parts 合计已退），不再抵到价格行的差额上：
+    // 重复计算的话 jobPrice 会变成 {600, 0, 11400}
+    expect(data.refund).toEqual({
+      jobPrice: { refundedCents: 0, processingCents: 0, notAutoRefundedCents: 12000 },
+      serviceFee: { refundedCents: 600, processingCents: 0, notAutoRefundedCents: 0 },
+      paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
+    });
+  });
+
+  it("有网关外退款抵扣时 loader 数据里也没有网关原始字段（#3127）", async () => {
+    const { requesterJobDetail, cookie, jobId, priceEntryId, feeEntryId, paymentFeeEntryId } =
+      await cancelledWithRefundEntryIds();
+    await recordJ029Shortfalls(jobId, priceEntryId, feeEntryId, paymentFeeEntryId);
+    await workerRouteState.repo!.recordGatewayRefundEvent({
+      refundId: "re_external_leak_probe",
+      paymentIntentId: "pi_1",
+      amount: 11670,
+      origin: "external",
+      status: "succeeded",
+      at: new Date("2026-12-18T00:00:00Z"),
+    });
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    )) as { refund: RefundCardData | null };
+
+    // 退款卡只有三格金额：内部字样与退款号都不下发（loader 数据里
+    // originalAmounts 含「original」子串，「origin」只在退款卡子树上查）
+    const refundJson = JSON.stringify(data.refund);
+    expect(refundJson).not.toContain("refundId");
+    expect(refundJson).not.toContain("paymentIntentId");
+    expect(refundJson).not.toContain("origin");
+    expect(refundJson).not.toContain("re_external_leak_probe");
+    // 别的区块也没有把内部字样带出去
+    const dataJson = JSON.stringify(data);
+    expect(dataJson).not.toContain("paymentIntentId");
+    expect(dataJson).not.toContain("refundId");
+  });
+
+  it("有差额记录的退款卡查库次数：listExternalGatewayRefundEvents 恰好 1 次、全表 listGatewayRefundEvents 0 次（#3127）", async () => {
+    // 造数（含差额与网关外事件）之后才换计数代理，计数只算 loader 的查询
+    const { requesterJobDetail, cookie, jobId, priceEntryId, feeEntryId, paymentFeeEntryId } =
+      await cancelledWithRefundEntryIds();
+    await recordJ029Shortfalls(jobId, priceEntryId, feeEntryId, paymentFeeEntryId);
+    await workerRouteState.repo!.recordGatewayRefundEvent({
+      refundId: "re_external_counted",
+      paymentIntentId: "pi_1",
+      amount: 11670,
+      origin: "external",
+      status: "succeeded",
+      at: new Date("2026-12-18T00:00:00Z"),
+    });
+
+    const repoCounted = countingProxy(workerRouteState.repo!);
+    workerRouteState.repo = repoCounted.proxy;
+
+    await requesterJobDetail.loader(getDetailLoaderArgs(jobId, { Cookie: cookie }));
+
+    // 只按本 Job 差额分录的 PI 一次查询，次数不随全表数据量增长（#1101）
+    expect(repoCounted.calls.listExternalGatewayRefundEvents).toBe(1);
+    // countingProxy 只记调用过的方法：断言 0 时取 ?? 0。
+    expect(repoCounted.calls.listGatewayRefundEvents ?? 0).toBe(0);
+  });
+
   /** Grab 后取消一张单并返回退款分录（memo "Refund"）的 id，供按
    *  ledgerEntryId 造网关退款 / 差额记录（#1876）。没 Check-in 就取消：
    *  托管净额 12000 一笔退回（Call-out Fee 为 0 不写分录）。 */
@@ -5416,6 +5728,8 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     );
 
     expect(repoCounted.calls.getJobPayment).toBe(1);
+    // 没有差额记录就不查网关外事件（#3127）：现有查库次数不变
+    expect(repoCounted.calls.listExternalGatewayRefundEvents ?? 0).toBe(0);
   });
 
   it("Grab 后取消的单查库次数：listGatewayRefundOutcomes、listGatewayRefundParts 各恰好 1 次（#1876、#2090）", async () => {
@@ -8986,12 +9300,12 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
     expect(topUpIntentCount()).toBe(1);
   });
 
-  it("已有另一笔待补付（TopUpAlreadyPendingError）：302 到那一笔的付款页，不是 500，不另建 PI", async () => {
+  it("已有另一笔待补付且新价不同（TopUpAlreadyPendingError）：409 topUpError=pendingFirst 带那笔的新价，不跳付款页、不另建 PI、账本不变", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const job = await publishMyJob(marketplace);
     workerRouteState.instantPayment = false;
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
-    // 第一笔：记 pending 的 Top-up、建它的 PI。
+    // 第一笔：改到 130 记 pending 的 Top-up、建它的 PI。
     const first = (await requesterJobDetail.action(
       formActionArgs(
         job.id,
@@ -9004,10 +9318,12 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
     expect(first.status).toBe(302);
     const intentsAfterFirst = topUpIntentCount();
     expect(intentsAfterFirst).toBe(1);
+    const ledgerBefore = await jobLedger(job.id);
 
-    // 第二笔换了价格：Core 拒绝沿用（ADR 0018 一次只有一笔），路由跳
-    // 第一笔的付款页。
-    const second = (await requesterJobDetail.action(
+    // 再改到 140：Core 拒绝沿用（ADR 0018 一次只有一笔），且目标价与
+    // 那笔待补付不同——留在详情页 409 提示先付款或放弃，不静默跳到
+    // 130 那笔的付款页（PCH-007）。
+    const second = await requesterJobDetail.action(
       formActionArgs(
         job.id,
         { intent: "changePrice", price: "140.00" },
@@ -9015,16 +9331,69 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
           Cookie: cookie,
         },
       ),
+    );
+
+    expect(second).not.toBeInstanceOf(Response);
+    const conflict = second as {
+      data: { topUpError: string; pendingNewPrice: number };
+      init: ResponseInit;
+    };
+    expect(conflict.init.status).toBe(409);
+    expect(conflict.data.topUpError).toBe("pendingFirst");
+    // 提示带的是那笔待补付的目标价（13000），不是这次输入的 140。
+    expect(conflict.data.pendingNewPrice).toBe(13000);
+    // 没有为第二次加价另建 PI；价格不动、仍只有第一笔 pending 的
+    // Top-up、账本不变（不建第二笔补付）。
+    expect(topUpIntentCount()).toBe(intentsAfterFirst);
+    expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
+    const topUps = (
+      await workerRouteState.repo!.getTopUpsByJobIds([job.id])
+    ).get(job.id)!;
+    expect(topUps).toHaveLength(1);
+    expect(topUps.map((topUp) => topUp.status)).toEqual(["pending"]);
+    expect(await jobLedger(job.id)).toEqual(ledgerBefore);
+  });
+
+  it("同一价格再提交（撞上目标价相同的待补付）：仍 302 到同一笔的付款页，不另建 Top-up", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    workerRouteState.instantPayment = false;
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const ledgerBefore = await jobLedger(job.id);
+    const first = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "changePrice", price: "130.00" },
+        {
+          Cookie: cookie,
+        },
+      ),
+    )) as Response;
+    expect(first.status).toBe(302);
+    const firstLocation = new URL(first.headers.get("Location")!, "http://x");
+    expect(firstLocation.pathname).toBe(`/requester/jobs/${job.id}/pay`);
+    const intentsAfterFirst = topUpIntentCount();
+    expect(intentsAfterFirst).toBe(1);
+
+    // 重复提交同一价格：Core 沿用那笔待补付（差额、手续费都对得上，
+    // 不抛 TopUpAlreadyPendingError），照旧跳同一笔的付款页继续付款。
+    const repeat = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "changePrice", price: "130.00" },
+        {
+          Cookie: cookie,
+        },
+      ),
     )) as Response;
 
-    expect(second.status).toBe(302);
-    const firstLocation = new URL(first.headers.get("Location")!, "http://x");
-    const secondLocation = new URL(second.headers.get("Location")!, "http://x");
-    expect(secondLocation.pathname).toBe(`/requester/jobs/${job.id}/pay`);
-    expect(secondLocation.searchParams.get("topUp")).toBe(
+    expect(repeat.status).toBe(302);
+    const repeatLocation = new URL(repeat.headers.get("Location")!, "http://x");
+    expect(repeatLocation.pathname).toBe(`/requester/jobs/${job.id}/pay`);
+    expect(repeatLocation.searchParams.get("topUp")).toBe(
       firstLocation.searchParams.get("topUp"),
     );
-    // 没有为第二次加价另建 PI；价格不动、第一笔的 Top-up 仍是 pending。
+    // 不另建 Top-up 或 PI；价格不动、那笔仍 pending、账本不变。
     expect(topUpIntentCount()).toBe(intentsAfterFirst);
     expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
     expect(
@@ -9032,6 +9401,7 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
         .get(job.id)!
         .map((topUp) => topUp.status),
     ).toEqual(["pending"]);
+    expect(await jobLedger(job.id)).toEqual(ledgerBefore);
   });
 
   it("收款开关关着时加价：400 priceIncreaseUnavailable，不扣款、不记账、价格不动", async () => {
@@ -9291,6 +9661,59 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(400);
     expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe("open");
+  });
+
+  it("降价与降价并发：落败方重读价格已变 → 409 conflict（changePrice），不 500、不动数据（PCH-018）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const ledgerBefore = (await jobLedger(job.id)).length;
+    const repo = workerRouteState.repo!;
+    // 并发注入在 Core 的写库方法里（Core 自己会重读 Job，注入在命令层
+    // 测不到落败分支）：先还原原方法，再让并发降价（100.00）先赢，最后
+    // 用旧前置条件（price 120.00）调原方法 → 返回 undefined → Core 抛
+    // is no longer open。不还原会把并发降价也弄成抛错或递归。
+    const original = repo.transitionOpenJobWithEntries.bind(repo);
+    repo.transitionOpenJobWithEntries = async (
+      ...args: Parameters<typeof original>
+    ) => {
+      repo.transitionOpenJobWithEntries = original;
+      await marketplace.changeJobPrice("requester-1", job.id, 10000);
+      return original(...args);
+    };
+    try {
+      const result = (await requesterJobDetail.action(
+        formActionArgs(
+          job.id,
+          { intent: "changePrice", price: "110.00" },
+          { Cookie: cookie },
+        ),
+      )) as {
+        data: { conflict: boolean; intent?: string };
+        init: ResponseInit;
+      };
+
+      expect(result.init.status).toBe(409);
+      expect(result.data.conflict).toBe(true);
+      expect(result.data.intent).toBe("changePrice");
+      expect(JSON.stringify(result)).not.toContain("no longer open");
+    } finally {
+      repo.transitionOpenJobWithEntries = original;
+    }
+    // 落败方不动数据：价格是并发方写的 100.00；账本只多并发降价自己的
+    // 两条退款分录（Secured Amount 20.00 + Service Fee 差额），没有别的。
+    expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(10000);
+    const entries = await jobLedger(job.id);
+    expect(entries).toHaveLength(ledgerBefore + 2);
+    const added = entries.slice(ledgerBefore);
+    expect(
+      added
+        .filter((entry) => entry.memo === "Refund Secured Amount")
+        .map((entry) => entry.amount),
+    ).toEqual([2000]);
+    expect(added.some((entry) => entry.memo === "Refund Service Fee")).toBe(
+      true,
+    );
   });
 });
 
@@ -9857,6 +10280,130 @@ describe("/requester/jobs/:jobId：取消确认块的阶段核对（#784 审查�
       }
     },
   );
+});
+
+describe("/requester/jobs/:jobId action：取消在并发中落败（CAN-024、PCH-018）", () => {
+  // 两个用例共用的断言组：落败方拿到 409 cancelStale，Job 是并发方写入
+  // 的值，账本条数只多并发方自己的分录（expectedLedgerAfter），网关
+  // 退款没被落败的取消调过（Core 抛错时账本未写、网关未调用）。
+  async function expectCancelStale(
+    action: () => Promise<unknown>,
+    jobId: string,
+    expectedLedgerAfter: number,
+    refundSpy: ReturnType<typeof vi.spyOn>,
+  ) {
+    const result = (await action()) as {
+      data: { conflict: boolean; intent?: string };
+      init: ResponseInit;
+    };
+    expect(result.init.status).toBe(409);
+    expect(result.data.conflict).toBe(true);
+    expect(result.data.intent).toBe("cancelStale");
+    expect(JSON.stringify(result)).not.toContain("concurrent");
+    const latest = await workerRouteState.repo!.getJob(jobId)!;
+    expect(latest).toBeDefined();
+    expect(await jobLedger(jobId)).toHaveLength(expectedLedgerAfter);
+    expect(refundSpy).not.toHaveBeenCalled();
+    return latest!;
+  }
+
+  it("No-show 后取消与重新放出并发：取消落败时重读状态已变 → 409 cancelStale，Job 变 open、账本与网关不动（CAN-024）", async () => {
+    const { requesterJobDetail, marketplace, job, cookie } =
+      await noShowJudgedJob();
+    const ledgerBefore = (await jobLedger(job.id)).length;
+    const refundSpy = vi
+      .spyOn(workerRouteState.gateway!, "refund")
+      .mockResolvedValue({
+        reference: "re_not_called",
+        status: "succeeded",
+        createdAt: new Date("2027-01-11T21:00:00Z"),
+      });
+    const repo = workerRouteState.repo!;
+    // 并发注入在 Core 的写库方法里：先还原原方法，再让并发「重新放出」
+    // 先赢（Job grabbed → open），最后用旧前置条件（Job 还是 grabbed）
+    // 调原方法 → 返回 undefined → Core 抛 concurrent state change。
+    const original = repo.transitionAssignmentAndJobWithEntries.bind(repo);
+    repo.transitionAssignmentAndJobWithEntries = async (
+      ...args: Parameters<typeof original>
+    ) => {
+      repo.transitionAssignmentAndJobWithEntries = original;
+      await marketplace.reopenAfterNoShow("requester-1", job.id);
+      return original(...args);
+    };
+    try {
+      const latest = await expectCancelStale(
+        () =>
+          requesterJobDetail.action(
+            formActionArgs(
+              job.id,
+              { intent: "cancel", cancelPhase: "withdrawn" },
+              { Cookie: cookie },
+            ),
+          ),
+        job.id,
+        ledgerBefore,
+        refundSpy,
+      );
+      // Job 是并发方「重新放出」写的 open、价格不变。
+      expect(latest.status).toBe("open");
+      expect(latest.price).toBe(job.price);
+    } finally {
+      repo.transitionAssignmentAndJobWithEntries = original;
+    }
+  });
+
+  it("open 单取消与降价并发：取消落败时重读价格已变 → 409 cancelStale，价格变 100.00、账本与网关不动（PCH-018）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const ledgerBefore = (await jobLedger(job.id)).length;
+    const refundSpy = vi
+      .spyOn(workerRouteState.gateway!, "refund")
+      .mockResolvedValue({
+        reference: "re_not_called",
+        status: "succeeded",
+        createdAt: new Date("2027-01-11T21:00:00Z"),
+      });
+    const repo = workerRouteState.repo!;
+    const original = repo.transitionOpenJobWithEntries.bind(repo);
+    repo.transitionOpenJobWithEntries = async (
+      ...args: Parameters<typeof original>
+    ) => {
+      repo.transitionOpenJobWithEntries = original;
+      await marketplace.changeJobPrice("requester-1", job.id, 10000);
+      return original(...args);
+    };
+    try {
+      const latest = await expectCancelStale(
+        () =>
+          requesterJobDetail.action(
+            formActionArgs(
+              job.id,
+              { intent: "cancel", cancelPhase: "open" },
+              { Cookie: cookie },
+            ),
+          ),
+        job.id,
+        ledgerBefore + 2,
+        refundSpy,
+      );
+      // 价格是并发降价写的 100.00；新增的两条分录是并发降价自己的
+      // 退款（Secured Amount 20.00 + Service Fee 差额），没有取消退款。
+      expect(latest.status).toBe("open");
+      expect(latest.price).toBe(10000);
+      const added = (await jobLedger(job.id)).slice(ledgerBefore);
+      expect(
+        added
+          .filter((entry) => entry.memo === "Refund Secured Amount")
+          .map((entry) => entry.amount),
+      ).toEqual([2000]);
+      expect(
+        added.some((entry) => entry.memo === "Refund Service Fee"),
+      ).toBe(true);
+    } finally {
+      repo.transitionOpenJobWithEntries = original;
+    }
+  });
 });
 
 describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", () => {

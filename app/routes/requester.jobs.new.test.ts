@@ -15,6 +15,7 @@ import { PRESET_CREDENTIAL_TYPES } from "../core/credential-type";
 import type { CategorySnapshot } from "../core/ports/category";
 import { DEFAULT_OPEN_PHASE_CONFIG } from "../core/ports/open-phase";
 import type { AddressDetails } from "../core/ports";
+import type { JobStatus } from "../core/ports/job";
 import {
   FakeAddressLookup,
   FakeClock,
@@ -3004,7 +3005,7 @@ describe("/requester/jobs/new loader", () => {
     return { ...category, categoryId: category.id };
   }
 
-  function saveSourceJob(requesterId: string) {
+  function saveSourceJob(requesterId: string, status: JobStatus = "expired") {
     return state.repo!.saveJob({
       requesterId,
       title: "Garden tidy-up",
@@ -3014,7 +3015,7 @@ describe("/requester/jobs/new loader", () => {
         start: new Date("2027-01-11T20:00:00Z"),
         end: new Date("2027-01-11T22:00:00Z"),
       },
-      status: "expired",
+      status,
       publishedAt: new Date("2027-01-10T08:00:00Z"),
       addressStreet: "12 Main Street",
       addressSuburb: "Mt Wellington",
@@ -3035,6 +3036,46 @@ describe("/requester/jobs/new loader", () => {
     // 假时钟在 commitLogin 之前开（会话 exp 按 Date.now() 判）：
     // 2027-01-10T08:00:00Z 是 NZ 2027-01-10 21:00，defaults.date 应是
     // 2027-01-11，而不是来源单的时间窗。
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2027-01-10T08:00:00.000Z"));
+    try {
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+      const data = await route.loader(
+        loaderArgs({ Cookie: cookie }, `?from=${source.id}`),
+      );
+
+      expect(data.prefill).toEqual({
+        title: "Garden tidy-up",
+        description: "Mow the lawn",
+        categoryId: "plumbing",
+        price: "120.00",
+        addressStreet: "12 Main Street",
+        addressSuburb: "Mt Wellington",
+        addressCity: "Auckland",
+        addressPostcode: "1060",
+      });
+      expect(data.defaults).toEqual({
+        date: "2027-01-11",
+        start: "09:00",
+        end: "11:00",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // #3095：详情页「再发一单」把入口放宽到本人所有状态的非过期单——
+  // 发布页的预填本来就不看状态、只比对归属（#637），这里锁一条非过期
+  // 状态（grabbed，详情页语义上的「已完成」）也能预填、日期 / 时段仍空。
+  it("?from=本人的非过期单（grabbed）：prefill 照常预填，日期 / 时段仍是 defaults", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const source = await saveSourceJob("requester-1", "grabbed");
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2027-01-10T08:00:00.000Z"));
     try {
@@ -3634,6 +3675,36 @@ describe("/requester/jobs/new shouldRevalidate（#830）", () => {
       }),
     ).toBe(false);
   });
+  // #3133：中断结果按 200 处理、默认会重跑 loader；中断还在时 loader 的
+  // .data GET 也失败、整页跳 500，而且重跑会换掉 submissionToken，确认
+  // 步骤带新令牌重试时服务端去重挡不住、会再建一张待付款单。
+  it("网络中断结果不重读（即使默认要重读），非中断结果照默认", async () => {
+    const { shouldRevalidate } = await import("./requester.jobs.new");
+    const base = {
+      currentUrl: new URL("http://x/requester/jobs/new"),
+      nextUrl: new URL("http://x/requester/jobs/new"),
+      currentParams: {},
+      nextParams: {},
+      formAction: "/requester/jobs/new",
+    } as Parameters<typeof shouldRevalidate>[0];
+    expect(
+      shouldRevalidate({
+        ...base,
+        actionResult: { networkError: true },
+        actionStatus: 200,
+        defaultShouldRevalidate: true,
+      }),
+    ).toBe(false);
+    // 非「中断」对象（400 校验错误等）不受影响，照默认。
+    expect(
+      shouldRevalidate({
+        ...base,
+        actionResult: { networkError: false },
+        actionStatus: 400,
+        defaultShouldRevalidate: true,
+      }),
+    ).toBe(true);
+  });
 });
 
 // 提交令牌去重（#1433）：主表单 / 确认步骤带 loader 生成的令牌到
@@ -3678,6 +3749,38 @@ describe("/requester/jobs/new action：提交令牌去重（#1433）", () => {
     expect(state.gateway!.paymentIntents[0]?.jobId).toBe(
       (await state.repo!.listJobs())[0]?.id,
     );
+  });
+
+  // #3133（JOB-039）：响应丢失那次服务端可能已建好单（生产停
+  // pendingPayment）；用户重试沿用同一令牌，去重直接回到原单付款页，
+  // 不会因为换令牌再建一张待付款单。
+  it("首次 publish 已建单（响应丢失）后同令牌重试：跳回原单付款页，库里该令牌只有一张单", async () => {
+    const { route, cookie } = await loginAs(
+      "requester-1",
+      "+64210000001",
+    );
+    // 模拟「生产 + 配齐密钥」：首次 publish 建单后停在 pendingPayment
+    //（个人发布跳付款页，#1012），对应「响应丢失但服务端已建好单」的现场。
+    state.production = true;
+    state.collectionAvailable = true;
+
+    const first = (await route.action(
+      actionArgs(formWithToken(TOKEN), { Cookie: cookie }),
+    )) as Response;
+    expect(first.status).toBe(302);
+    const payPath = first.headers.get("Location") ?? "";
+    expect(payPath).toMatch(/\/pay$/);
+
+    // 响应丢失后的重试：同一个令牌原样再提交一次。
+    const retry = (await route.action(
+      actionArgs(formWithToken(TOKEN), { Cookie: cookie }),
+    )) as Response;
+
+    expect(retry.status).toBe(302);
+    expect(retry.headers.get("Location")).toBe(payPath);
+    // 该令牌只有一张单，网关也只有一个扣款意图（重试不再建单、不再扣款）。
+    expect(await state.repo!.listJobs()).toHaveLength(1);
+    expect(state.gateway!.paymentIntents).toHaveLength(1);
   });
 
   it("别人的令牌：409、响应体不带对方的 jobId、不落库、网关没有新意图", async () => {

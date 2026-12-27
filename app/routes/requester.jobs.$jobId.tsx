@@ -70,6 +70,7 @@ import type {
 } from "../core/ports";
 import type { Cents } from "../core/money";
 import type {
+  GatewayRefundPartRecord,
   GatewayRefundRecord,
   GatewayRefundShortfallRecord,
 } from "../core/ports/ledger";
@@ -149,6 +150,7 @@ import {
   type RefundCardLine,
 } from "../requester/cancel-settlement";
 import { requesterDisputeView } from "../requester/dispute-status";
+import { offsetExternalRefunds } from "../requester/external-refund-offset";
 import { originalAmountsFor } from "../requester/original-amounts";
 import { parseRejectForm } from "../requester/reject-form";
 // 延长超上限的最晚时刻（#2816 X11）：maxReopenEnd 与 Core 校验同一来源，
@@ -306,11 +308,13 @@ async function acceptanceDistanceRow(
 
 /** 网关退款与差额记录（listGatewayRefundOutcomes 的返回，#1873），加上
  * 按资金来源拆退的 parts 按 ledgerEntryId 汇总的合计（#2090：有 Top-up
- * 的 Job 只写 parts、不写 refunds）。 */
+ * 的 Job 只写 parts、不写 refunds）；parts 原始行也留着——抵扣网关外
+ * 退款时要按 reference 排除财务已登记的（#3127）。 */
 interface GatewayRefundOutcomes {
   readonly refunds: readonly GatewayRefundRecord[];
   readonly shortfalls: readonly GatewayRefundShortfallRecord[];
   readonly partsCentsByEntry: ReadonlyMap<string, Cents>;
+  readonly parts: readonly GatewayRefundPartRecord[];
 }
 
 /**
@@ -337,6 +341,20 @@ function refundLineOf(
       ? undefined
       : outcomes.partsCentsByEntry.get(line.ledgerEntryId),
   );
+}
+
+/** 一条退款分录配对的差额分录上的 PaymentIntent（#3127）：网关外退款按
+ * 它抵扣该行差额。配对口径与 refundLineOf 相同（按 ledgerEntryId）；没
+ * 有差额记录或分录 id 未知时为 null，抵扣函数对这样的行原样返回。 */
+function shortfallIntentOf(
+  line: RefundCardLine,
+  outcomes: GatewayRefundOutcomes,
+): string | null {
+  return line.ledgerEntryId === undefined
+    ? null
+    : (outcomes.shortfalls.find(
+          (record) => record.ledgerEntryId === line.ledgerEntryId,
+        )?.paymentIntentId ?? null);
 }
 
 // 取消确认框正文（#2810）按「这次实际要付的 Call-out Fee 是否大于 0」
@@ -453,6 +471,17 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 链接。assignments 已由 loadRequesterJobAccess 带出，不另查库。
   const canRepublish =
     job.status === "expired" && access.onBehalfOf === undefined;
+  // 再发一单（#3095，ADR 0026：首发不做草稿，用复制旧单预填替代）：
+  // 本人的非过期单都给「再发一单」入口（发布页 ?from= 只比对归属、不看
+  // 状态，预填照常生效）。expired 排除——那张单已有「重新发布」链接
+  //（同一个 ?from= href），不重复；paymentFailed 排除——只读卡已有
+  // 一条不带 ?from= 的新单链接（#1414），同一页不出现两条去发布页的
+  // 链接；onBehalfOf 排除——Organization 名义的单发布页不会为 Member
+  // 预填，显示了就是空表单死链。纯布尔计算，不另查库。
+  const canCopy =
+    job.status !== "expired" &&
+    job.status !== "paymentFailed" &&
+    access.onBehalfOf === undefined;
   // 去付款（#1482）：只有本人的单且待付款才给按钮——付款页对 Organization
   // 名义的单一律 404（ADR 0007），Member 代看的单显示了就是死链；
   // paymentFailed 的单付款页不放行（302 回详情），同样不给。这里不再查
@@ -689,19 +718,76 @@ export async function loader({ request, params }: Route.LoaderArgs) {
               (partsCentsByEntry.get(part.ledgerEntryId) ?? 0) + part.amount,
             );
           }
-          return { refunds, shortfalls, partsCentsByEntry };
+          return { refunds, shortfalls, partsCentsByEntry, parts };
         })()
-      : { refunds: [], shortfalls: [], partsCentsByEntry: new Map() };
+      : { refunds: [], shortfalls: [], partsCentsByEntry: new Map(), parts: [] };
+  // 网关外退款抵扣差额（#3127，REF-036，方案 A）：取消前有人在 Stripe
+  // 后台对该单的 PaymentIntent 做了退款（origin=external，不挂在退款分
+  // 录上），取消后派发按可退余额封顶、只退了剩余部分，其余写成差额
+  // 记录——这部分发单方实际已拿回，按退款卡行序（Job price → Service
+  // Fee → Payment Fee）把各行差额抵扣成「已退」，抵扣后仍剩的才显示
+  // 「不会自动退回」，与 Stripe 实际到账、运营 Totals 一致。只在退款卡
+  // 有差额记录时才查（没有差额就没有要抵扣的，现有查库次数不变），
+  // 一次查询、只按本 Job 差额分录的 PI（次数不随全表增长，#1101）。
+  const externalByIntent = new Map<string, Cents>();
+  if (refundCard !== null && outcomes.shortfalls.length > 0) {
+    // 财务已登记的网关外退款（registerExternalRefund，#2093/#2274）会
+    // 写 gateway_refunds / gateway_refund_parts，reference 就是退款号，
+    // 金额已经算进该行「已退」，不能重复计算。webhook 可能被伪造或金
+    // 额偏大：只认 succeeded，每行封顶到本行差额（抵扣函数里做）。
+    const alreadyCounted = new Set([
+      ...outcomes.refunds.map((record) => record.reference),
+      ...outcomes.parts.map((part) => part.reference),
+    ]);
+    const events = await repo.listExternalGatewayRefundEvents([
+      ...new Set(outcomes.shortfalls.map((s) => s.paymentIntentId)),
+    ]);
+    for (const event of events) {
+      if (event.status !== "succeeded" || alreadyCounted.has(event.refundId)) {
+        continue;
+      }
+      externalByIntent.set(
+        event.paymentIntentId,
+        (externalByIntent.get(event.paymentIntentId) ?? 0) + event.amount,
+      );
+    }
+  }
   const refund =
     refundCard === null
       ? null
-      : {
-          jobPrice: refundLineOf(refundCard.jobPrice, outcomes),
-          serviceFee: refundLineOf(refundCard.serviceFee, outcomes),
-          // 支付手续费随整单退款一起退（ADR 0033，#2996）：旧单没有
-          // 这笔分录时三格都是 0，页面不显示第三行。
-          paymentFee: refundLineOf(refundCard.paymentFee, outcomes),
-        };
+      : (() => {
+          // 三行按退款卡行序（Job price → Service Fee → Payment Fee）
+          // 依次抵扣；每个 PI 的剩余额度在行间递减（offsetExternalRefunds
+          // 的纯函数语义）。没有网关外退款时 externalByIntent 为空、
+          // 三行原样返回，与既有行为一致。
+          const [jobPrice, serviceFee, paymentFee] = offsetExternalRefunds(
+            [
+              {
+                display: refundLineOf(refundCard.jobPrice, outcomes),
+                paymentIntentId: shortfallIntentOf(
+                  refundCard.jobPrice,
+                  outcomes,
+                ),
+              },
+              {
+                display: refundLineOf(refundCard.serviceFee, outcomes),
+                paymentIntentId: shortfallIntentOf(
+                  refundCard.serviceFee,
+                  outcomes,
+                ),
+              },
+              {
+                display: refundLineOf(refundCard.paymentFee, outcomes),
+                paymentIntentId: shortfallIntentOf(
+                  refundCard.paymentFee,
+                  outcomes,
+                ),
+              },
+            ],
+            externalByIntent,
+          );
+          return { jobPrice, serviceFee, paymentFee };
+        })();
   // 开始前放弃退回的 Variation 三项按网关结果拆三格（#3049）：每组一次
   // 放弃，三行各自拆（写法同上面的退款卡）；金额与分录 id 都取自分组
   //（refundLineDisplay 只拆状态，不动金额），合计是三条分录金额之和，
@@ -1514,6 +1600,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // useParams，渲染数据统一走 loader）。
     jobId: job.id,
     canRepublish,
+    // 再发一单（#3095）：只下发布尔值，不下发 Job（restricted 字段）。
+    canCopy,
     // 开工后放弃的提示数据（#1876）：null 是没有放弃（只显示链接），
     // processing 区分「已退回」与「处理中」两种提示文案。
     abandonedAfterStart: abandonedAfterStartHint,
@@ -1661,9 +1749,19 @@ function reopenCardData(
   };
 }
 
-/** 补付撞上状态变化的 409（#2294）：带机器码，页面显示对应的一行提示。 */
-function topUpErrorData(error: "abandonFailed" | "abandonFirst") {
-  return data({ topUpError: error }, { status: 409 });
+/** 补付撞上状态变化的 409（#2294）：带机器码，页面显示对应的一行提示。
+ * pendingFirst（PCH-007，改价撞上一笔目标价不同的待补付）带那笔的新价，
+ * 提示里按发单方语言格式化。 */
+function topUpErrorData(
+  error: "abandonFailed" | "abandonFirst" | "pendingFirst",
+  pendingNewPrice?: number,
+) {
+  return data(
+    pendingNewPrice === undefined
+      ? { topUpError: error }
+      : { topUpError: error, pendingNewPrice },
+    { status: 409 },
+  );
 }
 
 /** 补付期间降过价（#2154 代理验收补充）：差额按「加价时的旧价 →
@@ -1675,6 +1773,27 @@ function priceChangeTopUpStale(
   topUp: Extract<TopUp, { kind: "price_change" }>,
 ): boolean {
   return job.price + topUp.amount !== topUp.newPrice;
+}
+
+/** 补付 409 的一行提示（#2294 / PCH-007）：pendingFirst 的金额在这里
+ * 按发单方语言格式化（fillTemplate + formatNzd，写法同退款卡）。
+ * pendingNewPrice 由 action 一定带上，?? 0 只是给类型收窄的兜底。 */
+function topUpErrorAlertText(
+  lang: Lang,
+  error: "abandonFailed" | "abandonFirst" | "pendingFirst",
+  pendingNewPrice: number | undefined,
+): string {
+  switch (error) {
+    case "abandonFailed":
+      return t(lang, "requester.jobDetail.topUp.abandonFailed");
+    case "abandonFirst":
+      return t(lang, "requester.jobDetail.topUp.abandonFirst");
+    case "pendingFirst":
+      return fillTemplate(
+        t(lang, "requester.jobDetail.topUp.pendingFirst"),
+        { price: formatNzd(pendingNewPrice ?? 0, lang) },
+      );
+  }
 }
 
 /** 取消确认块的金额是按页面加载时的阶段算的（#784 审查）：提交时阶段
@@ -1883,12 +2002,14 @@ export async function action({ request, params }: Route.ActionArgs) {
           )
         : redirect(`/requester/jobs/${params.jobId}`);
     } catch (error) {
-      // 已有另一笔待补付（ADR 0018 一次只有一笔）：跳那一笔的付款页继续
-      // 付款，不是 500。Core 记 Top-up、建 PI 之外什么都不写（topUpId 是
-      // 构造函数带上的那一笔），直接跳转即可；放在状态码映射与重读核对
-      // 之前——此时 Job 还是 open，落到下面的核对会被原样抛成 500。
-      // 但那一笔补付期间降过价（#2154）时付款页不下发表单，跳过去只会
-      // 看到「已失效」：改回 409 提示先放弃，放弃后可再加价。
+      // 已有另一笔待补付（ADR 0018 一次只有一笔）。先判失效（#2154）：
+      // 那笔已付不出去时提示先放弃——失效优先于价格不同，对失效的笔说
+      // 「先付款」走不通。再判目标价（PCH-007）：这次输入的价与那笔的
+      // newPrice 不同时留在详情页 409 提示先付款或放弃——付款页只列那
+      // 笔的金额，静默跳过去会让人以为在为这次的价付款；不建第二笔补
+      // 付。目标价相同（重复提交）、pending 没取到或不是 price_change
+      // 时照旧跳那一笔的付款页继续付款。放在状态码映射与重读核对之前
+      // ——此时 Job 还是 open，落到下面的核对会被原样抛成 500。
       if (isTopUpAlreadyPendingError(error)) {
         const pending = await repo.getTopUp(error.topUpId);
         if (
@@ -1897,6 +2018,13 @@ export async function action({ request, params }: Route.ActionArgs) {
           priceChangeTopUpStale(job, pending)
         ) {
           return topUpErrorData("abandonFirst");
+        }
+        if (
+          pending !== undefined &&
+          pending.kind === "price_change" &&
+          pending.newPrice !== parsed.cents
+        ) {
+          return topUpErrorData("pendingFirst", pending.newPrice);
         }
         return redirect(
           `/requester/jobs/${params.jobId}/pay?topUp=${encodeURIComponent(error.topUpId)}`,
@@ -1922,8 +2050,13 @@ export async function action({ request, params }: Route.ActionArgs) {
       }
       // 同 accept 的写法：Core 抛普通 Error，重读 Job 状态已不是 open →
       // 409 + 字典文案（不回显 Core 的英文 message）；仍 open → 原样抛。
+      // 价格已变（并发降价落败，PCH-018）也一样 409：确认块按提交前
+      // 读到的价格算，页面重读后再确认（#784 审查口径）。
       const latest = await repo.getJob(job.id);
-      if (latest !== undefined && latest.status !== "open") {
+      if (
+        latest !== undefined &&
+        (latest.status !== "open" || latest.price !== job.price)
+      ) {
         return editConflictData("changePrice");
       }
       throw error;
@@ -1994,6 +2127,18 @@ export async function action({ request, params }: Route.ActionArgs) {
                 latestActive?.noShowAt !== undefined))));
       if (!stillCancellable) {
         return editConflictData("cancel");
+      }
+      // 仍可取消但提交后状态或价格已变（CAN-024：No-show 单同时提交
+      // 重新放出与取消，重新放出赢；PCH-018：与降价并发）→ 409 让页面
+      // 重读新金额再确认；重读后状态与价格都没变的才是真正的下游故障，
+      // 原样抛出。状态按 job.status 比对——row.status 是 No-show 行
+      // Assignment 的 "withdrawn"，不是 Job 状态。
+      if (
+        latestJob !== undefined &&
+        (latestJob.status !== job.status ||
+          latestJob.price !== job.price)
+      ) {
+        return cancelStaleData();
       }
       throw error;
     }
@@ -2767,6 +2912,7 @@ export default function RequesterJobDetailPage() {
     originalAmounts,
     jobId,
     canRepublish,
+    canCopy,
     abandonedAfterStart,
     abandonedPaymentFeeCents,
     canPay,
@@ -3125,9 +3271,15 @@ export default function RequesterJobDetailPage() {
       : undefined;
   const claimConflict = claimConflictReason(actionData);
   // 放弃补付的 409 提示（#2294）：机器码 → 区块内一行文案（渲染处取键）。
+  // pendingFirst（PCH-007）另带那笔待补付的目标价，在页面按发单方语言
+  // 格式化（action 只传分值）。
   const topUpError =
     actionData !== undefined && "topUpError" in actionData
       ? actionData.topUpError
+      : undefined;
+  const pendingNewPrice =
+    actionData !== undefined && "pendingNewPrice" in actionData
+      ? actionData.pendingNewPrice
       : undefined;
   // 延长重新放出的 400（#2706）：表单里的 newEnd 非法（格式、控制字
   // 符、不存在的日期 / 夏令时跳过的时刻、越界）→ No-show 卡片的结束
@@ -3529,12 +3681,7 @@ export default function RequesterJobDetailPage() {
               一起消失。 */}
           {topUpError !== undefined && (
             <p role="alert" className="mt-3 text-destructive">
-              {t(
-                lang,
-                topUpError === "abandonFailed"
-                  ? "requester.jobDetail.topUp.abandonFailed"
-                  : "requester.jobDetail.topUp.abandonFirst",
-              )}
+              {topUpErrorAlertText(lang, topUpError, pendingNewPrice)}
             </p>
           )}
           {/* 已批准的追加金额与追加 Service Fee（#602）：在明细下方手写这几行
@@ -4497,6 +4644,24 @@ export default function RequesterJobDetailPage() {
               </Button>
             </div>
           )}
+        </Card>
+      )}
+      {/* 再发一单（#3095，ADR 0026：首发不做草稿，用复制旧单预填替代）：
+          本人所有状态的非过期单都给一个次级链接，打开发布页并按这张旧单
+          预填（?from=，#637 的机制；日期 / 时段不预填）。expired（已有
+          「重新发布」）与 paymentFailed（#1414 只读卡已有不带 ?from= 的新
+          单链接）不显示，避免同一页两条去发布页的链接；Organization
+          Member 代看的单不显示（loader 的 canCopy 已挡，发布页不会为
+          Member 预填）。 */}
+      {canCopy && (
+        <Card>
+          <Button
+            as="link"
+            variant="secondary"
+            to={`/requester/jobs/new?from=${jobId}`}
+          >
+            {t(lang, "requester.jobDetail.copyJob.link")}
+          </Button>
         </Card>
       )}
       {/* 支付失败的单只读（#1414，#695 决定 Q2=A）：给提示、「从我的单里

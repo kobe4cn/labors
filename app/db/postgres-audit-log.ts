@@ -1,5 +1,5 @@
 import { and, desc, eq, getTableColumns, gte, lt, sql } from "drizzle-orm";
-import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
+import { drizzle } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
 import {
@@ -12,6 +12,12 @@ import {
   type AuditRecord,
   validateAuditEntry,
 } from "../core/audit-log";
+import {
+  currentAmbientTx,
+  runInAmbientTransaction,
+  type Db,
+  type Tx,
+} from "./ambient-transaction";
 import * as schema from "./schema";
 
 /**
@@ -21,9 +27,13 @@ import * as schema from "./schema";
  * now() / gen_random_uuid() 写入，同批全行同一时刻。list 按 occurred_at
  * desc、同刻按 id desc 排序，一条查询带 count(*) over () 拿 total（查库
  * 次数固定，不随数据量增长；整页为空时窗口拿不到总数，改发一条 count）。
+ *
+ * runAudited（#3173）开外层事务把业务回调包进环境事务：fn 里经
+ * currentAmbientTx() 的写和审计行在同一个 tx 里提交 / 回滚（ADR 0027
+ * 「存储」）；条目校验在 fn 返回之后、同一个 tx 里做，校验或插入失败
+ * 连业务写一起回滚。
  */
 
-type Db = NodePgDatabase<typeof schema>;
 type Row = typeof schema.auditLog.$inferSelect;
 
 function actorFromRow(row: Row): AuditActor {
@@ -77,11 +87,42 @@ export class PostgresAuditLog implements AuditLog {
   }
 
   async record(entries: readonly AuditEntry[]): Promise<void> {
+    await this.insertValidated(entries, this.db);
+  }
+
+  async runAudited<T>(
+    entries: readonly AuditEntry[] | ((result: T) => readonly AuditEntry[]),
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    // 已在环境事务里（外层 runAudited 或之后接入的业务事务）再开一层，
+    // 会把外层的提交点换成这里的：直接拒绝，嵌套调用由调用方拍平
+    if (currentAmbientTx() !== undefined) {
+      throw new Error("runAudited 不能嵌套：已经处在环境事务里");
+    }
+    return this.db.transaction((tx) =>
+      runInAmbientTransaction(tx, async () => {
+        // 业务回调先跑；条目在 fn 返回之后再求值并校验（fn 产生的结果，
+        // 如新分配的 id，可以直接进审计条目）。校验或插入失败抛错，
+        // transaction 回滚 fn 里的全部业务写
+        const result = await fn();
+        const resolved =
+          typeof entries === "function" ? entries(result) : entries;
+        await this.insertValidated(resolved, tx);
+        return result;
+      }),
+    );
+  }
+
+  /** record 与 runAudited 共用的写入：整批校验后一条 INSERT。 */
+  private async insertValidated(
+    entries: readonly AuditEntry[],
+    executor: Db | Tx,
+  ): Promise<void> {
     // 与内存实现同一套校验：动作码清单、操作人二选一、数据主体同空或
     // 同不空；CHECK 只兜直接 SQL 的写入
     for (const entry of entries) validateAuditEntry(entry);
     if (entries.length === 0) return;
-    await this.db
+    await executor
       .insert(schema.auditLog)
       .values(
         entries.map((entry) => ({

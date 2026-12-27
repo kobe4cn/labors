@@ -109,6 +109,15 @@ function eventFromRow(row: NotificationRow): RowParse {
         ? { ok: true, event: { kind: row.kind, jobId } }
         : { ok: false, reason: "badParams" };
     }
+    case "jobRefundedOffline": {
+      // Guarantee 线下转账已退款（#3195）：读回校验与写入侧
+      // （pickNotificationEvent 的 requireString）对称，params 里缺
+      // jobId 或不是字符串按坏行跳过。
+      const jobId = row.params.jobId;
+      return typeof jobId === "string"
+        ? { ok: true, event: { kind: row.kind, jobId } }
+        : { ok: false, reason: "badParams" };
+    }
     case "jobCancelledByRequester": {
       // 发单方取消（#3026）：读回校验与写入侧（pickNotificationEvent 的
       // requireString / requireBoolean）对称，params 缺字段或类型不对

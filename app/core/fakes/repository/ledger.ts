@@ -558,6 +558,28 @@ export class InMemoryLedgerStore
       );
   }
 
+  async listExternalGatewayRefundEvents(
+    paymentIntentIds: readonly string[],
+  ): Promise<GatewayRefundEventRecord[]> {
+    // 与 PG 同语义：非法形状的 id 按查无处理，整理后为空直接返回空结果
+    const ids = new Set(paymentIntentIds.filter(isPlausibleId));
+    return [...this.gatewayRefundEvents.values()]
+      .filter(
+        (event) =>
+          event.origin === "external" && ids.has(event.paymentIntentId),
+      )
+      .map((event) => ({
+        ...event,
+        recordedAt: new Date(event.recordedAt),
+        updatedAt: new Date(event.updatedAt),
+      }))
+      .sort(
+        (a, b) =>
+          a.updatedAt.getTime() - b.updatedAt.getTime() ||
+          a.refundId.localeCompare(b.refundId),
+      );
+  }
+
   /** 网关外退款登记（gateway_refund_registrations 的内存版，#1995）。 */
   protected readonly externalRefundRegistrations: ExternalRefundRegistration[] =
     [];

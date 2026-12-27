@@ -16,6 +16,7 @@ import {
   buttonTagsByName,
   headingTagsByName,
   linkHrefsByName,
+  linkTagsByName,
   imgSrcsByName,
   inputTagsByName,
   unescapeEntities,
@@ -160,6 +161,10 @@ const DETAIL_BASE = {
   // abandonedAfterStart = 开工后 Abandonment 过期（才显示退款提示）。
   jobId: "job-1",
   canRepublish: false,
+  // #3095 loader 新增：本人非过期单的「再发一单」入口（expired /
+  // paymentFailed / Organization Member 代看都是 false）。默认 false，
+  // 现有「不包含 ?from=」的断言（如进行中的单）照旧成立。
+  canCopy: false,
   // #2335 loader 改形状：null 是没有开工后放弃；status 三分——
   // processing 网关还在退（处理中文案）、partial 差额终态（已退与差额
   // 两个金额，「不会自动退回」文案）、refunded 退完（「已退回」文案）。
@@ -437,7 +442,9 @@ type DetailActionData =
   | { fieldErrors: { score: string } }
   | { fieldErrors: { reason?: string; photo?: string } }
   // #2294 放弃补付的 409：机器码 → 待补付区块里的一行提示。
+  // pendingFirst（PCH-007）另带那笔待补付的目标价，文案里按语言格式化。
   | { topUpError: "abandonFailed" | "abandonFirst" }
+  | { topUpError: "pendingFirst"; pendingNewPrice: number }
   // #1542 发起 Warranty Claim：409 带冲突原因，400 只有说明字段的错误码。
   | {
       conflict: true;
@@ -3786,6 +3793,30 @@ describe("/requester/jobs/:jobId 渲染：待补付（#2124，en）", () => {
     expect(linkHrefsByName(html, "Pay the top-up")).toEqual([]);
   });
 
+  it("加价撞上目标价不同的待补付（409 topUpError=pendingFirst）：role=alert 提示先付款或放弃，金额按 en 格式化（PCH-007）", () => {
+    // 那笔待补付目标价 15000（改价 150 没付款，又改到别的价）。
+    const html = renderDetail(
+      {
+        ...PENDING,
+        pendingTopUp: { id: "top-up-1", newPrice: 15000, stale: false, canPay: true, totalCents: 1050 },
+      },
+      "en",
+      { topUpError: "pendingFirst", pendingNewPrice: 15000 },
+    );
+
+    // 提示带那笔待补付的目标价，不是这次输入的价（完整文案比对）。
+    expect(alertTexts(html)).toEqual([
+      "You already have a pending top-up to change the price to NZ$150.00. Pay or abandon it before changing the price again",
+    ]);
+    // 待补付区块仍是那笔 150 的：去付款、放弃补付入口都在。
+    expectAbandonEntries(html);
+    expect(
+      linkHrefsByName(html, "Pay the top-up").map(
+        (href) => new URL(href, "http://x").searchParams.get("topUp"),
+      ),
+    ).toEqual(["top-up-1"]);
+  });
+
   it("没有付款权限的 Member（canPay false）：待补付与金额仍在，按钮换成一行提示（#2353）", () => {
     const html = renderDetail({
       ...PENDING,
@@ -4011,6 +4042,27 @@ describe("/requester/jobs/:jobId 渲染：待补付（#2124，zh-CN）", () => {
     expect(
       textsOf(html, "button").filter((b) => b === "放弃补付"),
     ).toHaveLength(2);
+  });
+
+  it("加价撞上目标价不同的待补付：role=alert「已有一笔改价到 NZ$150.00 的待补付…」（PCH-007）", () => {
+    // 那笔待补付目标价 15000（改价 150 没付款，又改到别的价）。
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        pendingTopUp: { id: "top-up-1", newPrice: 15000, stale: false, canPay: true, totalCents: 1050 },
+      },
+      "zh-CN",
+      { topUpError: "pendingFirst", pendingNewPrice: 15000 },
+    );
+
+    // 提示带那笔待补付的目标价（formatNzd 的结果），完整文案比对。
+    expect(alertTexts(html)).toEqual([
+      "已有一笔改价到 NZ$150.00 的待补付，请先付款或放弃这笔补付后再改价",
+    ]);
+    // 待补付区块仍是那笔 150 的：去付款链接指向它。
+    expect(linkHrefsByName(html, "去付款")).toEqual([
+      "/requester/jobs/job-1/pay?topUp=top-up-1",
+    ]);
   });
 
   it("Top-up applied：不渲染待补付区块（否定断言前先确认价格元素唯一）", () => {
@@ -5957,6 +6009,116 @@ describe("/requester/jobs/:jobId 渲染：重新发布（#637，zh-CN）", () =>
     );
 
     expect(textsOf(html, "p")).toContain(text);
+  });
+});
+
+// 再发一单（#3095，ADR 0026：首发不做草稿，用复制旧单预填替代）：本人
+// 所有状态的非过期单详情页都有一个「Post a similar job / 再发一单」次级
+// 链接，指向 /requester/jobs/new?from=<jobId>（#637 的预填机制，日期 /
+// 时段不预填）。expired（已有「重新发布」）与 paymentFailed（#1414 只读
+// 卡已有不带 ?from= 的新单链接）不显示；Organization Member 代看（canCopy
+// false）不显示。
+describe("/requester/jobs/:jobId 渲染：再发一单（#3095，en）", () => {
+  const LINK_EN = "Post a similar job";
+  const HREF = "/requester/jobs/new?from=job-1";
+
+  it.each([
+    ["accepted（已完成）", "accepted"],
+    ["cancelled（已取消）", "cancelled"],
+    ["open（开放中）", "open"],
+    ["grabbed（进行中）", "grabbed"],
+    ["pendingPayment（待付款）", "pendingPayment"],
+  ])("%s：唯一一条「Post a similar job」链接，href 带 ?from=", (_, status) => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: status as BadgeStatus,
+      canCopy: true,
+    });
+
+    // 链接按可访问名断言：恰好一条、href 就是旧单 id 拼的 ?from=（#1101：
+    // 按元素断言，不在整页里搜子串）。
+    expect(linkHrefsByName(html, LINK_EN)).toEqual([HREF]);
+    // variant="secondary"：次级按钮样式（bg-card + border），不是主按钮
+    // 的 bg-primary。
+    const tag = linkTagsByName(html, LINK_EN)[0] ?? "";
+    expect(tag).toContain("bg-card");
+    expect(tag).not.toContain("bg-primary");
+  });
+
+  it("expired（canRepublish true、canCopy false）：只有「Re-publish this job」一条去发布页的链接，没有「Post a similar job」", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "expired" as BadgeStatus,
+      canEdit: false,
+      canCancel: false,
+      canRepublish: true,
+      canCopy: false,
+    });
+
+    // 先断言「重新发布」在（目标存在），再否定「再发一单」。
+    expect(linkHrefsByName(html, "Re-publish this job")).toHaveLength(1);
+    expect(textsOf(html, "a")).not.toContain(LINK_EN);
+    // 去发布页的链接全页只有一条（两个入口共用同一个 href 会让人分不清）。
+    expect(html.match(/href="\/requester\/jobs\/new\?from=job-1"/g)).toHaveLength(1);
+  });
+
+  it("Organization Member 代看（canCopy false）：标题照常渲染，「Post a similar job」不出现", () => {
+    const html = renderDetail({ ...DETAIL, canCopy: false });
+
+    // 否定断言前先断言页面本身渲染出来了（#1101：目标存在且唯一）。
+    // 不用 textsOf——h1 里有 span 子元素，只认不带子元素的元素。
+    const headings = html.match(/<h1\b[\s\S]*?<\/h1>/g);
+    expect(headings).toHaveLength(1);
+    expect(headings![0]).toContain("Garden tidy-up");
+    expect(textsOf(html, "a")).not.toContain(LINK_EN);
+    expect(html).not.toContain("/requester/jobs/new?from=");
+  });
+});
+
+describe("/requester/jobs/:jobId 渲染：再发一单（#3095，zh-CN）", () => {
+  const LINK_ZH = "再发一单";
+
+  it.each([
+    ["accepted（已完成）", "accepted"],
+    ["cancelled（已取消）", "cancelled"],
+    ["open（开放中）", "open"],
+  ])("%s：唯一一条「再发一单」链接，href 带 ?from=，英文文案不串", (_, status) => {
+    const html = renderDetail(
+      { ...DETAIL, status: status as BadgeStatus, canCopy: true },
+      "zh-CN",
+    );
+
+    expect(linkHrefsByName(html, LINK_ZH)).toEqual([
+      "/requester/jobs/new?from=job-1",
+    ]);
+    expect(html).not.toContain("Post a similar job");
+  });
+
+  it("expired（canRepublish true、canCopy false）：只有「重新发布」一条链接", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "expired" as BadgeStatus,
+        canEdit: false,
+        canCancel: false,
+        canRepublish: true,
+        canCopy: false,
+      },
+      "zh-CN",
+    );
+
+    expect(linkHrefsByName(html, "重新发布")).toHaveLength(1);
+    expect(textsOf(html, "a")).not.toContain(LINK_ZH);
+  });
+
+  it("Organization Member 代看（canCopy false）：标题照常渲染，「再发一单」不出现", () => {
+    const html = renderDetail({ ...DETAIL, canCopy: false }, "zh-CN");
+
+    const headings = html.match(/<h1\b[\s\S]*?<\/h1>/g);
+    expect(headings).toHaveLength(1);
+    expect(headings![0]).toContain("Garden tidy-up");
+    expect(textsOf(html, "a")).not.toContain(LINK_ZH);
+    expect(html).not.toContain("/requester/jobs/new?from=");
   });
 });
 

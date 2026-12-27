@@ -155,3 +155,34 @@ describe("root loader：loggedIn 布尔（#1030）", () => {
     expect(Object.keys(data).sort()).toEqual(expectedKeys);
   });
 });
+
+// shouldRevalidate（#3133 网络中断）：叶子路由的 action 中断时 root loader
+//（lang / homePath / loggedIn）默认仍会重读——中断还在时这条 .data GET
+// 也失败、整页跳 500。中断结果不重读；其余照默认（登录后靠重读更新导航）。
+describe("root shouldRevalidate：网络中断不重读（#3133）", () => {
+  const base = {
+    defaultShouldRevalidate: false,
+  } as Parameters<typeof import("./root").shouldRevalidate>[0];
+
+  it("中断结果不重读（即使默认要重读）", async () => {
+    const { shouldRevalidate } = await import("./root");
+
+    expect(
+      shouldRevalidate({
+        ...base,
+        actionResult: { networkError: true },
+        actionStatus: 200,
+        defaultShouldRevalidate: true,
+      }),
+    ).toBe(false);
+  });
+
+  it("其余情况照默认", async () => {
+    const { shouldRevalidate } = await import("./root");
+
+    expect(shouldRevalidate({ ...base })).toBe(false);
+    expect(shouldRevalidate({ ...base, defaultShouldRevalidate: true })).toBe(
+      true,
+    );
+  });
+});
