@@ -10,8 +10,8 @@ import { localTimeOfDay } from "./quiet-hours";
 import type { TimeWindow, WorkerAvailability } from "./ports";
 
 // Intl 按时刻换算星期（en-NZ 的 short 是「Sun / Mon / …」前三位），
-// 照抄 auto-grab-match.ts 的 localWeekday：#3113 让那边改 import 本模块，
-// 本票不动那个文件（TIME_ZONE 只写一处的约定见 datetime.ts 头注释）。
+// auto-grab-match.ts 的 localWeekday 即从本模块 import（TIME_ZONE 只写
+// 一处的约定见 datetime.ts 头注释）。
 const WEEKDAY_IDS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
 const weekdayFormat = new Intl.DateTimeFormat("en-NZ", {
   timeZone: TIME_ZONE,

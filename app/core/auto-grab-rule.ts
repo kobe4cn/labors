@@ -60,6 +60,7 @@ import type {
   Notifier,
   Repository,
   TierRule,
+  WorkerAvailability,
   WorkerProfile,
   WorkerTierInput,
 } from "./ports";
@@ -136,6 +137,12 @@ interface RoundData {
    * 成交会改 Tier 相关统计，但 Reliability 在同一轮里不会变，缓存安全。
    */
   reliabilityByWorker: Map<string, Promise<number>>;
+  /**
+   * workerId → 可工作时间（#3113）：slotMode availability 的规则给
+   * autoGrabRuleMatches 判 slot 用。没存过的 Worker 不在 Map 里（等价
+   * 不限制）。一轮开头随其他数据批量读一次，不随规则数增长。
+   */
+  availabilityByWorker: Map<string, WorkerAvailability>;
 }
 
 export function autoGrabRule(deps: {
@@ -195,6 +202,7 @@ export function autoGrabRule(deps: {
       categories,
       workersWithBan,
       autoGrabRecords,
+      availabilities,
       gate,
     ] = await Promise.all([
       deps.repo.listJobs(),
@@ -204,6 +212,7 @@ export function autoGrabRule(deps: {
       deps.repo.listCategories(),
       deps.repo.listWorkersWithBan(now),
       deps.repo.listAutoGrabsSince(since),
+      deps.repo.listWorkerAvailabilities(),
       // 工作权利（#2758）与身份核验（#2568）的门禁二选一：注入了
       // workRights 就只调它，不再调 verifiedWorkers；两条路都归一成
       // { verified, visaExpiry }，只注入 verifiedWorkers 时 visaExpiry
@@ -248,6 +257,9 @@ export function autoGrabRule(deps: {
       categories,
       autoGrabs,
       reliabilityByWorker: new Map(),
+      availabilityByWorker: new Map(
+        availabilities.map((availability) => [availability.workerId, availability]),
+      ),
     };
 
     // 算每张 open Job 当前阶段的开始时刻，过了手动时段的才处理；阶段
@@ -407,6 +419,7 @@ async function autoGrabJob(input: {
           validCredentialTypeIds,
         ),
         distanceKm,
+        availability: data.availabilityByWorker.get(workerId),
       }).ok
     ) {
       continue;
