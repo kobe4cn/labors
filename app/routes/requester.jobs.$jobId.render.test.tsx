@@ -3690,13 +3690,15 @@ describe("/requester/jobs/:jobId 渲染：待补付（#2124，en）", () => {
 
     const card = priceCard(html, "Job price");
     // 明细仍是旧价三行；待补付行是徽章文字配新价格（同一段 Card 里）；
-    // 确认框正文后跟金额行（#2353：写明这笔待补付的金额）。
+    // 确认框正文后跟金额行（#2353：写明这笔待补付的金额），再跟放弃后
+    // 价格一行（R5-18，#3021：等于加价前的现价 NZ$120.00）。
     expect(priceRows(card)).toEqual([
       ["Job price", "NZ$120.00"],
       ["Service Fee", "NZ$9.00"],
       ["Total due", "NZ$129.00"],
       ["Top-up pending", "NZ$130.00"],
       ["Top-up amount (incl. Service Fee and Payment Fee)", "NZ$10.50"],
+      ["Job price after abandoning", "NZ$120.00"],
     ]);
     // 链接去付款页的 ?topUp= 分支（#2123）：带这笔 Top-up 的 id。
     expect(linkHrefsByName(html, "Pay the top-up")).toEqual([
@@ -3898,13 +3900,15 @@ describe("/requester/jobs/:jobId 渲染：待补付（#2124，zh-CN）", () => {
     );
 
     const card = priceCard(html, "工单价格");
-    // 确认框正文后跟金额行（#2353：写明这笔待补付的金额）。
+    // 确认框正文后跟金额行（#2353：写明这笔待补付的金额），再跟放弃后
+    // 价格一行（R5-18，#3021：等于加价前的现价 NZ$120.00）。
     expect(priceRows(card)).toEqual([
       ["工单价格", "NZ$120.00"],
       ["平台服务费", "NZ$9.00"],
       ["合计应付", "NZ$129.00"],
       ["待补付", "NZ$130.00"],
       ["待补付金额（含平台服务费和支付手续费）", "NZ$10.50"],
+      ["放弃后的工单价格", "NZ$120.00"],
     ]);
     expect(linkHrefsByName(html, "去付款")).toEqual([
       "/requester/jobs/job-1/pay?topUp=top-up-1",

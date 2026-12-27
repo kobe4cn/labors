@@ -65,6 +65,9 @@ export default {
   "requester.postJob.field.description": "Description",
   "requester.postJob.field.price": "Job price",
   "requester.postJob.field.price.help":
+    "The worker receives this amount. The Service Fee and Payment Fee are charged on top.",
+  // 所选 Category 的支付手续费为 0（关闭，#3142）时只提 Service Fee。
+  "requester.postJob.field.price.helpNoPaymentFee":
     "The worker receives this amount. The Service Fee is charged on top.",
   "requester.postJob.field.date": "Date",
   "requester.postJob.field.date.help": "Times are in New Zealand local time.",
@@ -371,6 +374,9 @@ export default {
     "This top-up needs to be completed by a member with permission to pay",
   "requester.jobDetail.topUp.abandonConfirmAmount":
     "Top-up amount (incl. Service Fee and Payment Fee)",
+  // 确认框第二行（R5-18，#3021）：放弃后 Job 恢复到的价格（当前已付
+  // 价格），金额由 <Money> 单独渲染。
+  "requester.jobDetail.topUp.abandon.priceAfter": "Job price after abandoning",
   "requester.jobDetail.topUp.stale":
     "The price has changed; this top-up no longer applies",
   "requester.jobDetail.topUp.abandonFailed":

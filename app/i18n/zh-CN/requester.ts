@@ -63,6 +63,8 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.postJob.field.description": "工单描述",
   "requester.postJob.field.price": "工单价格",
   "requester.postJob.field.price.help":
+    "工人拿到这笔金额，平台服务费和支付手续费在此之上另收。",
+  "requester.postJob.field.price.helpNoPaymentFee":
     "工人拿到这笔金额，平台服务费在此之上另收。",
   "requester.postJob.field.date": "日期",
   "requester.postJob.field.date.help": "时间均为新西兰本地时间。",
@@ -342,6 +344,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // 框里金额行的标签（金额由 <Money> 单独渲染，t 不支持插值）。
   "requester.jobDetail.topUp.noPermission": "需要由有付款权限的成员完成补付",
   "requester.jobDetail.topUp.abandonConfirmAmount": "待补付金额（含平台服务费和支付手续费）",
+  // 确认框第二行（R5-18，#3021）：放弃后工单恢复到的价格（当前已付
+  // 价格），金额由 <Money> 单独渲染。
+  "requester.jobDetail.topUp.abandon.priceAfter": "放弃后的工单价格",
   "requester.jobDetail.topUp.stale": "价格已变，这笔补付已失效",
   "requester.jobDetail.topUp.abandonFailed": "这笔补付已经付款成功，无法放弃",
   "requester.jobDetail.topUp.abandonFirst": "已有一笔失效的待补付，请先放弃再改价",

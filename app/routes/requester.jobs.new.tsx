@@ -1566,7 +1566,16 @@ export default function RequesterNewJobPage() {
             <div className="mt-4">
               <Field
                 label={t(lang, "requester.postJob.field.price")}
-                help={t(lang, "requester.postJob.field.price.help")}
+                help={t(
+                  lang,
+                  // 所选 Category 不收支付手续费（费率 0/0，#3142）时提示
+                  // 不提支付手续费（#3021）；没选时按默认收取的口径写。
+                  selected !== undefined &&
+                    selected.paymentFeeRate.bps === 0 &&
+                    selected.paymentFeeRate.fixed === 0
+                    ? "requester.postJob.field.price.helpNoPaymentFee"
+                    : "requester.postJob.field.price.help",
+                )}
                 error={priceErrorText}
               >
                 {(control) => (

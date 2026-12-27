@@ -1376,6 +1376,38 @@ test.describe.serial("主链路", () => {
     await expect(plumbingOption).toHaveText("Plumbing");
   });
 
+  // #3021（R5-12，票面 Browser check）：价格框下方的提示写明 Service Fee
+  // 和 Payment Fee 都另计，中英文旧文案（只提 Service Fee）都不再出现。
+  // 断言完切回英文（同 #362 的写法）。
+  test("发布页：价格提示 en / zh-CN 都写明 Service Fee 和 Payment Fee 另计（#3021）", async () => {
+    const page = requesterPage!;
+    await page.goto("/requester/jobs/new");
+    await expect(
+      page.getByText(
+        "The worker receives this amount. The Service Fee and Payment Fee are charged on top.",
+        { exact: true },
+      ),
+    ).toBeVisible();
+    await expect(
+      page.getByText("The Service Fee is charged on top"),
+    ).toHaveCount(0);
+
+    await switchLang(page, "zh-CN", "/requester/jobs/new");
+    await expect(
+      page.getByText("工人拿到这笔金额，平台服务费和支付手续费在此之上另收。", {
+        exact: true,
+      }),
+    ).toBeVisible();
+    await expect(page.getByText("，平台服务费在此之上另收")).toHaveCount(0);
+
+    await switchLang(page, "en", "/requester/jobs/new");
+    await expect(
+      page.getByText("The Service Fee and Payment Fee are charged on top", {
+        exact: false,
+      }),
+    ).toBeVisible();
+  });
+
   // #383：发布页渲染四个 Equipment 复选框。生产构建没有支付网关，UI
   // 发不了单（发布结果的断言在路由测试），这里看渲染与双语显示名；
   // 勾选 → 确认 → 返回修改的回显由浏览器验收在开发服务上覆盖。
