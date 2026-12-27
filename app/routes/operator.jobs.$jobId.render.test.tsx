@@ -365,6 +365,40 @@ describe("/operator/jobs/:jobId 渲染：事件记录区块（#2821）", () => {
     expect(section).toContain(">未提供定位</td>");
   });
 
+  // #3050：开始前放弃带 Variation 退款三项与合计的整串 detail（zh-CN），
+  // 服务端已按语言拼好，这里只断言放弃行按单元格渲染。
+  it("zh：放弃行带 Variation 退款三项与合计，按单元格渲染", () => {
+    const html = render({
+      lang: "zh-CN",
+      events: [
+        {
+          label: "放弃",
+          time: "2027年1月3日 13:00",
+          person: "工人 1",
+          detail:
+            "开工前 ≥24 小时 · 追加金额退款 NZ$10.00 · 追加平台服务费退款 NZ$0.50" +
+            " · 追加支付手续费退款 NZ$0.10 · 合计退款 NZ$10.60",
+        },
+        {
+          label: "放弃",
+          time: "2027年1月8日 20:10",
+          person: "工人 2",
+          detail: "开工后",
+        },
+      ],
+    });
+    const section = sectionHtmlByTitle(html, "事件记录");
+    expect(section).toBeDefined();
+    // 两行放弃都在（否定断言的目标存在且唯一，#1101）；只数表格单元格
+    // ——窄屏列表会把同一行再渲染成 <p>。
+    expect(section!.match(/>放弃<\/td>/g)?.length).toBe(2);
+    expect(section).toContain(
+      ">开工前 ≥24 小时 · 追加金额退款 NZ$10.00 · 追加平台服务费退款 NZ$0.50" +
+        " · 追加支付手续费退款 NZ$0.10 · 合计退款 NZ$10.60</td>",
+    );
+    expect(section).toContain(">开工后</td>");
+  });
+
   it("窄屏（< md）不渲染表格而用列表：每条事件一项，列名作 dt、值作 dd，表格只在 md 起显示", () => {
     const html = render({
       events: [

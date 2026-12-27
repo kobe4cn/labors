@@ -7,12 +7,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/operator.jobs.$jobId";
+import { abandonmentVariationRefundEntries } from "../core/abandonment-variation-refund";
 import type { InMemoryDisputeStore } from "../core/dispute";
 import type { NewLedgerEntry } from "../core/ledger";
 import { InMemoryRepository } from "../core/fakes";
 import { locationCheck } from "../core/location-check";
 import { preconditionOf } from "../core/marketplace/shared";
-import type { Assignment } from "../core/ports";
+import type { Assignment, TopUp } from "../core/ports";
 
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
@@ -1424,5 +1425,159 @@ describe("/operator/jobs/:jobId loader：Dispute 事件下发（#3024）", () =>
     expect(data.events.map((row) => row.person)).toContain("Worker 1");
     expect(data.events.map((row) => row.person)).toContain("Operator One");
     expect(spy).toHaveBeenCalledTimes(1);
+  });
+});
+
+// #3050：放弃事件带 Variation 退款三项与合计的 loader 下发契约。推导在
+// app/operator/job-event-timeline.test.ts；这里测路由按语言拼串：两次
+// 开始前放弃各归各（金额不同、其中一次没有支付手续费分录），没有退款
+// 的放弃行只有分档文案。事件编排与文案键在服务端完成，断言 detail 整串。
+describe("/operator/jobs/:jobId loader：放弃事件的 Variation 退款（#3050）", () => {
+  const T_GRAB_1 = new Date("2027-01-02T00:00:00Z");
+  const T_ABANDON_A = new Date("2027-01-03T00:00:00Z"); // 距开始 5+ 天，light
+  const T_REOPEN_A = new Date("2027-01-03T06:00:00Z");
+  const T_GRAB_2 = new Date("2027-01-04T00:00:00Z");
+  const T_ABANDON_B = new Date("2027-01-08T19:50:00Z"); // 距开始 10 分钟，heavy
+  const T_REOPEN_B = new Date("2027-01-08T19:52:00Z");
+  const T_GRAB_3 = new Date("2027-01-08T19:55:00Z");
+  const T_ABANDON_C = new Date("2027-01-08T20:10:00Z"); // 开始后，afterStart
+  const T_REOPEN_C = new Date("2027-01-08T20:12:00Z");
+
+  /**
+   * #3048 会写的 Variation 退款分录（abandonmentVariationRefundEntries，
+   * 与生产写入同 memo、同形状），at 就是该次放弃的时刻。
+   */
+  function variationRefundEntries(
+    jobId: string,
+    assignmentId: string,
+    at: Date,
+    amounts: { amount: number; fee: number; paymentFee: number },
+  ): NewLedgerEntry[] {
+    return abandonmentVariationRefundEntries({
+      topUps: [
+        {
+          id: "tu-fixture",
+          jobId,
+          kind: "variation",
+          assignmentId,
+          variationIndex: 0,
+          status: "applied",
+          createdAt: at,
+          updatedAt: at,
+          ...amounts,
+        },
+      ],
+      assignmentId,
+      requesterId: "requester-1",
+      jobId,
+      at,
+    });
+  }
+
+  /**
+   * 造一张三次放弃的 Job：worker-1 开始前放弃（三项全退）、worker-2
+   * 开始前放弃（支付手续费为 0 没写分录）、worker-3 开工后放弃（没有
+   * 退款）。每次放弃 → Job 回 open 都是一次转移，分录随转移同笔写入。
+   */
+  async function seedThreeAbandons() {
+    const repo = state.repo!;
+    await repo.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const job = await repo.saveJob({
+      requesterId: "requester-1",
+      title: "Garden tidy-up",
+      description: { text: "Trim the hedge", lang: "en" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-01T00:00:00Z"),
+      addressStreet: "12 Main Street",
+      addressSuburb: "Parnell",
+      addressCity: "Auckland",
+      addressPostcode: "1010",
+    });
+    for (const [id, phone] of [
+      ["worker-1", "+64210000002"],
+      ["worker-2", "+64210000003"],
+      ["worker-3", "+64210000006"],
+    ] as const) {
+      await repo.createUser({ id, phone, role: "worker" });
+    }
+    // 放弃 + 重新放出是一次转移（写法同上面 #2821 的 seedThreeAssignments）。
+    await repo.claimJob(job.id, "worker-1", T_GRAB_1);
+    const first = (await repo.listAssignments()).find(
+      (a) => a.jobId === job.id,
+    )!;
+    await repo.transitionAssignmentAndJobWithEntries(
+      { ...first, status: "withdrawn", abandonedAt: T_ABANDON_A },
+      preconditionOf("grabbed", first),
+      "open",
+      variationRefundEntries(job.id, first.id, T_ABANDON_A, {
+        amount: 1_000,
+        fee: 50,
+        paymentFee: 10,
+      }),
+      { reopenedAt: T_REOPEN_A },
+    );
+    await repo.claimJob(job.id, "worker-2", T_GRAB_2);
+    const second = (await repo.listAssignments()).find(
+      (a) => a.jobId === job.id && a.abandonedAt === undefined,
+    )!;
+    await repo.transitionAssignmentAndJobWithEntries(
+      { ...second, status: "withdrawn", abandonedAt: T_ABANDON_B },
+      preconditionOf("grabbed", second),
+      "open",
+      variationRefundEntries(job.id, second.id, T_ABANDON_B, {
+        amount: 2_000,
+        fee: 100,
+        paymentFee: 0,
+      }),
+      { reopenedAt: T_REOPEN_B },
+    );
+    await repo.claimJob(job.id, "worker-3", T_GRAB_3);
+    const third = (await repo.listAssignments()).find(
+      (a) => a.jobId === job.id && a.abandonedAt === undefined,
+    )!;
+    await repo.transitionAssignmentAndJobWithEntries(
+      { ...third, status: "withdrawn", abandonedAt: T_ABANDON_C },
+      preconditionOf("grabbed", third),
+      "open",
+      [],
+      { reopenedAt: T_REOPEN_C },
+    );
+    return job;
+  }
+
+  it("general Operator：三次放弃的详情按各自退款下发，无退款的只有分档文案", async () => {
+    const { route } = await loadRoute();
+    const job = await seedThreeAbandons();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    const abandons = data.events.filter((row) => row.label === "Abandoned");
+    // 三行放弃都下发（否定断言的目标存在且唯一，#1101）。
+    expect(abandons).toHaveLength(3);
+    // worker-1：三项都有，detail 整串（金额 1_000/50/10 分，合计 1_060 分）。
+    expect(abandons[0]!.detail).toBe(
+      "24+ hours before the time window · Variation refund NZ$10.00" +
+        " · Variation Service Fee refund NZ$0.50" +
+        " · Variation payment fee refund NZ$0.10 · Total refund NZ$10.60",
+    );
+    // worker-2：支付手续费没写分录，detail 不含 payment fee 段
+    //（金额 2_000/100 分，合计只算两项 2_100 分）。
+    expect(abandons[1]!.detail).toBe(
+      "Less than 24 hours before the time window" +
+        " · Variation refund NZ$20.00 · Variation Service Fee refund NZ$1.00" +
+        " · Total refund NZ$21.00",
+    );
+    // worker-3：开工后放弃、没有退款，只有分档文案、不出现金额。
+    expect(abandons[2]!.detail).toBe("After the time window started");
   });
 });

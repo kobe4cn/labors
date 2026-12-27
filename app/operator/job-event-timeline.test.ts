@@ -8,9 +8,10 @@
 // 何时、退款与 Call-out 金额）。逐条断言事件种类与顺序，不只断言长度。
 import { describe, expect, it } from "vitest";
 
+import { abandonmentVariationRefundEntries } from "../core/abandonment-variation-refund";
 import type { DisputeRecord } from "../core/dispute";
 import type { LedgerEntry } from "../core/ledger";
-import type { Assignment, Job, JobStatus } from "../core/ports";
+import type { Assignment, Job, JobStatus, TopUp } from "../core/ports";
 import type { WarrantyClaim } from "../core/warranty-claim";
 import {
   jobEventTimeline,
@@ -694,6 +695,217 @@ describe("jobEventTimeline 的取消事件（#2824）", () => {
     );
 
     expect(events.filter((event) => event.kind === "cancel")).toEqual([]);
+  });
+});
+
+// #3050：开始前放弃事件的 Variation 退款——#3048 退给发单方的三项与
+// 合计从账本推导（不加字段、不加迁移），按 jobId + 分录 at 归到该次
+// 放弃事件。分录用 abandonmentVariationRefundEntries 造（与生产写入同
+// memo、同形状），覆盖：三项齐全、支付手续费为 0 不写分录、无退款无
+// 此键、两次放弃各归各、at 对不上不归属、别的 Job 不计入、开工后放弃
+// 的旧 memo 不算。
+describe("jobEventTimeline 的放弃事件 Variation 退款（#3050）", () => {
+  const T_ABANDON_A = new Date("2027-01-02T00:00:00Z");
+  const T_ABANDON_B = new Date("2027-01-03T00:00:00Z");
+
+  /** 一组已付 Variation（三项各按入参）在 at 落下的退款分录。 */
+  function refundEntries(
+    at: Date,
+    topUp: Partial<Extract<TopUp, { kind: "variation" }>> = {},
+    assignmentId = "a-1",
+  ): LedgerEntry[] {
+    const applied: Extract<TopUp, { kind: "variation" }> = {
+      id: "tu-1",
+      jobId: "job-1",
+      kind: "variation",
+      assignmentId,
+      variationIndex: 0,
+      amount: 2_500,
+      fee: 125,
+      paymentFee: 30,
+      status: "applied",
+      createdAt: new Date("2027-01-01T00:00:00Z"),
+      updatedAt: new Date("2027-01-01T00:00:00Z"),
+      ...topUp,
+    };
+    return abandonmentVariationRefundEntries({
+      topUps: [applied],
+      assignmentId,
+      requesterId: "requester-1",
+      jobId: "job-1",
+      at,
+    }).map((entry, index) => ({ ...entry, id: `l-${at.getTime()}-${index}` }));
+  }
+
+  function abandonOf(
+    events: OperatorJobEvent[],
+  ): Extract<OperatorJobEvent, { kind: "abandon" }> {
+    const abandon = events.find((event) => event.kind === "abandon");
+    if (abandon === undefined) {
+      throw new Error("fixture：这张 Job 应有放弃事件");
+    }
+    return abandon;
+  }
+
+  it("三项退款分录都在：variationRefund 带三项与合计，其余字段照旧", () => {
+    const events = timeline(
+      {},
+      [assignment({ id: "a-1", status: "withdrawn", abandonedAt: T_ABANDON_A })],
+      refundEntries(T_ABANDON_A),
+    );
+
+    const abandon = abandonOf(events);
+    expect(abandon).toEqual({
+      at: T_ABANDON_A,
+      kind: "abandon",
+      workerId: "worker-1",
+      abandonSeverity: "light",
+      variationRefund: {
+        amount: 2_500,
+        serviceFee: 125,
+        paymentFee: 30,
+        total: 2_655,
+      },
+    });
+  });
+
+  it("支付手续费为 0 没写分录：paymentFee 是 0，合计只算两项", () => {
+    const events = timeline(
+      {},
+      [assignment({ id: "a-1", status: "withdrawn", abandonedAt: T_ABANDON_A })],
+      refundEntries(T_ABANDON_A, { paymentFee: 0 }),
+    );
+
+    expect(abandonOf(events).variationRefund).toEqual({
+      amount: 2_500,
+      serviceFee: 125,
+      paymentFee: 0,
+      total: 2_625,
+    });
+  });
+
+  it("同一 memo 多笔（两次放弃同一时刻的脏数据）分别求和，不互相覆盖", () => {
+    const events = timeline(
+      {},
+      [assignment({ id: "a-1", status: "withdrawn", abandonedAt: T_ABANDON_A })],
+      [
+        ...refundEntries(T_ABANDON_A, { amount: 1_000, fee: 50, paymentFee: 10 }),
+        ...refundEntries(T_ABANDON_A, { amount: 2_000, fee: 100, paymentFee: 20 }),
+      ],
+    );
+
+    expect(abandonOf(events).variationRefund).toEqual({
+      amount: 3_000,
+      serviceFee: 150,
+      paymentFee: 30,
+      total: 3_180,
+    });
+  });
+
+  it("没有退款分录：事件没有 variationRefund 键", () => {
+    const events = timeline(
+      {},
+      [assignment({ id: "a-1", status: "withdrawn", abandonedAt: T_ABANDON_A })],
+      [],
+    );
+
+    const abandon = abandonOf(events);
+    expect("variationRefund" in abandon).toBe(false);
+    expect(abandon).toEqual({
+      at: T_ABANDON_A,
+      kind: "abandon",
+      workerId: "worker-1",
+      abandonSeverity: "light",
+    });
+  });
+
+  it("两次放弃（at 错开）：退款按分录 at 各归各，金额不串", () => {
+    const events = timeline(
+      { reopenedAt: T_REOPEN },
+      [
+        assignment({ id: "a-1", status: "withdrawn", abandonedAt: T_ABANDON_A }),
+        assignment({
+          id: "a-2",
+          workerId: "worker-2",
+          status: "withdrawn",
+          grabbedAt: T_GRAB_2,
+          abandonedAt: T_ABANDON_B,
+        }),
+      ],
+      [
+        ...refundEntries(T_ABANDON_A, {
+          amount: 1_000,
+          fee: 50,
+          paymentFee: 10,
+        }),
+        ...refundEntries(
+          T_ABANDON_B,
+          { id: "tu-2", amount: 2_000, fee: 100, paymentFee: 0 },
+          "a-2",
+        ),
+      ],
+    );
+
+    const abandons = events.filter(
+      (event): event is Extract<OperatorJobEvent, { kind: "abandon" }> =>
+        event.kind === "abandon",
+    );
+    expect(abandons).toHaveLength(2);
+    expect(
+      abandons.find((event) => event.at.getTime() === T_ABANDON_A.getTime())
+        ?.variationRefund,
+    ).toEqual({ amount: 1_000, serviceFee: 50, paymentFee: 10, total: 1_060 });
+    expect(
+      abandons.find((event) => event.at.getTime() === T_ABANDON_B.getTime())
+        ?.variationRefund,
+    ).toEqual({ amount: 2_000, serviceFee: 100, paymentFee: 0, total: 2_100 });
+  });
+
+  it("分录 at 不等于任何 abandonedAt：不归属，事件没有 variationRefund 键", () => {
+    const otherTime = new Date("2027-01-02T12:00:00Z");
+    const events = timeline(
+      {},
+      [assignment({ id: "a-1", status: "withdrawn", abandonedAt: T_ABANDON_A })],
+      refundEntries(otherTime),
+    );
+
+    expect("variationRefund" in abandonOf(events)).toBe(false);
+  });
+
+  it("别的 Job 的同 memo 分录（at 恰好相同）不计入", () => {
+    const events = timeline(
+      {},
+      [assignment({ id: "a-1", status: "withdrawn", abandonedAt: T_ABANDON_A })],
+      refundEntries(T_ABANDON_A).map((entry) => ({
+        ...entry,
+        jobId: "job-2",
+      })),
+    );
+
+    expect("variationRefund" in abandonOf(events)).toBe(false);
+  });
+
+  it("开工后放弃的 Secured Amount 退款（旧 Abandonment memo）不算 Variation 退款", () => {
+    const afterStart = new Date("2027-01-08T21:00:00Z");
+    const events = timeline(
+      {},
+      [assignment({ id: "a-1", status: "withdrawn", abandonedAt: afterStart })],
+      [
+        {
+          id: "l-1",
+          at: afterStart,
+          from: "SECURED:job-1",
+          to: "REQUESTER:requester-1",
+          amount: 12_000,
+          jobId: "job-1",
+          memo: "Refund Secured Amount (Abandonment)",
+        },
+      ],
+    );
+
+    const abandon = abandonOf(events);
+    expect(abandon.abandonSeverity).toBe("afterStart");
+    expect("variationRefund" in abandon).toBe(false);
   });
 });
 

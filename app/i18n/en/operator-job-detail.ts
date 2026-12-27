@@ -85,6 +85,18 @@ export default {
     "Less than 24 hours before the time window",
   "operator.jobDetail.events.abandon.afterStart":
     "After the time window started",
+  // Pre-start abandonment with a paid Variation refunded to the requester
+  // (#3048/#3050): the three amounts and their total, appended to the
+  // abandonment row — listed separately, not merged into one figure
+  // (ADR 0004). {amount} filled by code with split/join — t() has no
+  // interpolation.
+  "operator.jobDetail.events.abandon.variationAmount":
+    "Variation refund {amount}",
+  "operator.jobDetail.events.abandon.variationServiceFee":
+    "Variation Service Fee refund {amount}",
+  "operator.jobDetail.events.abandon.variationPaymentFee":
+    "Variation payment fee refund {amount}",
+  "operator.jobDetail.events.abandon.variationTotal": "Total refund {amount}",
   // Location tiers (LocationCheckView): exact distances are filled by
   // formatExactDistance (<1000 m → {m}, ≥1000 m → {km}, #2847). Wording aligns with the Dispute
   // evidence page (operator.disputeEvidence.location.*).
