@@ -36,6 +36,7 @@ import { noShowRule } from "../app/core/no-show-rule";
 import type { Assignment, GeoFix } from "../app/core/ports";
 import { PostgresIdentityVerificationStore } from "../app/db/postgres-identity-verification-store";
 import { PostgresNotifier } from "../app/db/postgres-notifier";
+import { PostgresAuditLog } from "../app/db/postgres-audit-log";
 import { GUARANTEE_PAYOUT_MEMO_PREFIX } from "../app/core/guarantee-refund";
 import {
   formatCheckInOpensAt,
@@ -272,6 +273,10 @@ const NEW_CATEGORY_FINANCE_OPERATOR_PHONE = "+642100029371";
 // #3007 运营资金流水交叉核对的专用 finance Operator（不复用 operator-1，
 // 避开 60 秒发码限频）。
 const LEDGER_FINANCE_OPERATOR_PHONE = "+642100030071";
+// #3177 审计记录页的专用号：finance 与 general 两档现建 Operator（不复用
+// operator-1 / operator-2，避开 60 秒发码限频）。
+const AUDIT_LOG_FINANCE_OPERATOR_PHONE = "+642100031771";
+const AUDIT_LOG_GENERAL_OPERATOR_PHONE = "+642100031772";
 // #3087 运营 Job 列表分页：库里不够 51 张单时，补的单挂在这个专用
 // Requester 名下（不进 requester-1 等主链路账号的列表）。
 const PAGER_FILLER_REQUESTER = {
@@ -30623,5 +30628,128 @@ test.describe.serial("主链路", () => {
       .click();
     await expect(page).toHaveURL(refundedUrl);
     await expect(card.getByText(refundedText, { exact: true })).toBeVisible();
+  });
+
+  // #3177（票面 Browser check）：审计记录页。直接写两条系统写入、平台范围
+  // 的审计记录（一条资金类 payout.run、一条 worker.ban；生产代码还没有
+  // 写审计的命令）。finance 从左侧导航进页：七个表头、两条都在且按时间
+  // 倒序、操作人「System」、范围「Platform」、数据主体「—」，导航项高亮；
+  // zh-CN 表头与「系统」「平台」。general 同页只见 worker.ban，.data 里
+  // 也不含资金类那条。行按本用例独有的理由文案挑，不受库里别的记录影响。
+  test("审计记录页：finance 从导航进入看到两条，general 只见非资金类、.data 也不含（#3177）", async ({
+    browser,
+  }) => {
+    const financeReason = "e2e-3177 payout.run";
+    const generalReason = "e2e-3177 worker.ban";
+    const auditLog = new PostgresAuditLog(pool);
+    await auditLog.record([
+      {
+        actor: { kind: "system" },
+        action: "payout.run",
+        subject: null,
+        object: { type: "payout_batch", id: "batch-e2e-3177" },
+        scopeOrganizationId: null,
+        reason: financeReason,
+      },
+    ]);
+    // 第二条后写：occurred_at 更晚，倒序时排在前面。
+    await auditLog.record([
+      {
+        actor: { kind: "system" },
+        action: "worker.ban",
+        subject: null,
+        object: { type: "user", id: "user-e2e-3177" },
+        scopeOrganizationId: null,
+        reason: generalReason,
+      },
+    ]);
+    await repo.createUser({
+      phone: AUDIT_LOG_FINANCE_OPERATOR_PHONE,
+      role: "operator",
+      operatorPermission: "finance",
+    });
+    await repo.createUser({
+      phone: AUDIT_LOG_GENERAL_OPERATOR_PHONE,
+      role: "operator",
+      operatorPermission: "general",
+    });
+
+    const headersEn = ["Time", "Actor", "Action", "Data subject", "Object", "Scope", "Reason"];
+    const headersZh = ["时间", "操作人", "动作", "数据主体", "对象", "范围", "理由"];
+    const ownRows = (page: Page) =>
+      page
+        .getByRole("main")
+        .getByRole("row")
+        .filter({ hasText: /e2e-3177/ });
+
+    const financeContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const generalContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const finance = await financeContext.newPage();
+      await login(finance, AUDIT_LOG_FINANCE_OPERATOR_PHONE, "/operator/jobs");
+      await clickNav(finance, /Operator main navigation/, /^Audit log$/);
+      await expect(finance).toHaveURL(/\/operator\/audit-log$/);
+      await expect(
+        finance.getByRole("heading", { level: 1, name: "Audit log" }),
+      ).toBeVisible();
+      await expect(
+        finance
+          .getByRole("navigation", { name: /Operator main navigation/ })
+          .getByRole("link", { name: "Audit log", exact: true }),
+      ).toHaveAttribute("aria-current", "page");
+      await expect(finance.locator("main th")).toHaveText(headersEn);
+      const rows = ownRows(finance);
+      await expect(rows).toHaveCount(2);
+      await expect(rows.nth(0).getByRole("cell")).toHaveText([
+        /\S/,
+        "System",
+        "Worker banned",
+        "—",
+        "user user-e2e-3177",
+        "Platform",
+        generalReason,
+      ]);
+      await expect(rows.nth(1).getByRole("cell")).toHaveText([
+        /\S/,
+        "System",
+        "Payout run",
+        "—",
+        "payout_batch batch-e2e-3177",
+        "Platform",
+        financeReason,
+      ]);
+
+      await switchLang(finance, "zh-CN", "/operator/audit-log");
+      await expect(
+        finance.getByRole("heading", { level: 1, name: "审计记录" }),
+      ).toBeVisible();
+      await expect(finance.locator("main th")).toHaveText(headersZh);
+      await expect(rows.nth(0).getByRole("cell").nth(1)).toHaveText("系统");
+      await expect(rows.nth(0).getByRole("cell").nth(2)).toHaveText("下 Ban");
+      await expect(rows.nth(1).getByRole("cell").nth(2)).toHaveText("执行打款");
+      await expect(rows.nth(1).getByRole("cell").nth(5)).toHaveText("平台");
+      await switchLang(finance, "en", "/operator/audit-log");
+      await expect(finance.locator("main th").first()).toHaveText("Time");
+
+      const general = await generalContext.newPage();
+      await login(general, AUDIT_LOG_GENERAL_OPERATOR_PHONE, "/operator/audit-log");
+      await expect(general.locator("main th")).toHaveText(headersEn);
+      const generalRows = ownRows(general);
+      await expect(generalRows).toHaveCount(1);
+      await expect(generalRows.getByRole("cell").nth(6)).toHaveText(generalReason);
+      const origin = new URL(process.env.E2E_BASE_URL!).origin;
+      const data = await general.request.get(`${origin}/operator/audit-log.data`);
+      expect(data.status()).toBe(200);
+      const body = await data.text();
+      expect(body).toContain(generalReason);
+      expect(body).not.toContain(financeReason);
+    } finally {
+      await financeContext.close();
+      await generalContext.close();
+    }
   });
 });
