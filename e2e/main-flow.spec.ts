@@ -19069,13 +19069,13 @@ test.describe.serial("主链路", () => {
       );
       await expect(items.nth(1)).toContainText("Your Credential has been verified.");
       await items.nth(1).getByRole("button").click();
-      await expect(worker).toHaveURL(/\/worker\/credentials$/);
+      await expect(worker).toHaveURL(new RegExp(`/worker/credentials#cred-${approved.id}$`));
       await expect(
         worker.getByRole("region", { name: "Police Vetting" }).getByText("Verified"),
       ).toBeVisible();
       await worker.goto("/worker/notifications");
       await worker.locator("ul li").nth(0).getByRole("button").click();
-      await expect(worker).toHaveURL(/\/worker\/credentials$/);
+      await expect(worker).toHaveURL(new RegExp(`/worker/credentials#cred-${rejected.id}$`));
       await expect(
         worker
           .getByRole("region", { name: "Public Liability Insurance" })
