@@ -6152,6 +6152,83 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 重新放出的单的签到提示（#3063，#3031 部分 3）：Job 判 No-show 后重新
+  // 放出、新 Worker 抢到，一抢到就过了窗口起点（grabbedAt），签到卡片
+  // 的提示是「Check in before HH:MM」/「请在 HH:MM 前签到」，不含 late /
+  // 迟到；HH:MM 是 noShowDeadline（grabbedAt + 路程 + 宽限）。普通单真正
+  // 迟到仍是迟到文案，由上一条用例覆盖。现建 Requester 与两个 Worker（号段
+  // +6421000306xx），造 No-show 同 #2707。
+  // fixme：浏览器验收（#3063）发现新 Worker 打开这张 Assignment 详情是
+  // 404——No-show 判定留下的旧 Assignment（withdrawn、无 abandonedAt）被
+  // getAssignmentForJob 当作在用记录返回，命令层按「别人的单」挡掉。修好
+  // 后去掉 fixme。
+  test.fixme("重新放出的单：新 Worker 的签到提示是「请在 HH:MM 前签到」、不含迟到，en / zh-CN（#3063）", async ({
+    browser,
+  }) => {
+    const requester = await repo.createUser({
+      phone: "+642100030640",
+      role: "requester",
+    });
+    const noShowWorker = await repo.createUser({
+      phone: "+642100030641",
+      role: "worker",
+    });
+    const nextWorker = await repo.createUser({
+      phone: "+642100030642",
+      role: "worker",
+    });
+    const job = await publishE2eJob(requester.id, "E2E reopened check-in hint job");
+    const judgedAssignment = await grab(noShowWorker.id, job.id);
+    const moved = await pool.query(
+      "update jobs set time_window_start = now() - interval '2 hours', time_window_end = now() + interval '3 hours' where id = $1",
+      [job.id],
+    );
+    expect(moved.rowCount).toBe(1);
+    await noShowRule({ repo: rawRepo, notifier: new FakeNotifier() })(new Date());
+    expect((await repo.getAssignment(judgedAssignment.id))?.noShowAt).toBeInstanceOf(Date);
+    await marketplace().reopenAfterNoShow(requester.id, job.id);
+    const assignment = await grab(nextWorker.id, job.id);
+    const deadline = await marketplace().noShowDeadlineFor(nextWorker.id, assignment.id);
+    expect(deadline).toBeInstanceOf(Date);
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    try {
+      const path = `/worker/assignments/${assignment.id}`;
+      await login(page, "+642100030642", path);
+      const checkInHeading = page.getByRole("heading", { name: "Check in", exact: true });
+      const checkInCard = page.locator("div", { has: checkInHeading }).last();
+      // 1. 英文：卡片里唯一一条提示，完整文案是截止时刻，不含 late。
+      const hint = checkInCard.getByText(
+        `Check in before ${formatCheckInOpensAt(deadline!, new Date(), "en")}`,
+        { exact: true },
+      );
+      await expect(hint).toHaveCount(1);
+      await expect(hint).toBeVisible();
+      await expect(checkInCard.getByText(/late/i)).toHaveCount(0);
+      await expect(
+        checkInCard.getByRole("button", { name: "Check in", exact: true }),
+      ).toBeEnabled();
+
+      // 2. 中文：「请在 HH:MM 前签到」，不含「迟到」。
+      await switchLang(page, "zh-CN", path);
+      const zhHeading = page.getByRole("heading", { name: "到场签到", exact: true });
+      const zhCard = page.locator("div", { has: zhHeading }).last();
+      await expect(
+        zhCard.getByText(
+          `请在 ${formatCheckInOpensAt(deadline!, new Date(), "zh-CN")} 前签到`,
+          { exact: true },
+        ),
+      ).toBeVisible();
+      await expect(zhCard.getByText(/迟到/)).toHaveCount(0);
+      await switchLang(page, "en", path);
+    } finally {
+      await context.close();
+    }
+  });
+
   // 延长超上限（#2816 X11，票面 Browser check）：已判 No-show、剩余不足
   // 门槛的单，Requester 在 No-show 卡片填晚于「原结束时间 + 12 小时」的
   // 结束时间点「Extend and re-release」：400，字段下写明「The latest end
