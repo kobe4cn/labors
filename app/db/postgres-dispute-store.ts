@@ -10,7 +10,7 @@ import {
   ne,
   sql,
 } from "drizzle-orm";
-import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
+import { drizzle } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
 import type { NewLedgerEntry } from "../core/ledger";
@@ -35,6 +35,7 @@ import {
 import { isPlausibleId } from "../core/ids";
 import { matchesAssignmentPrecondition } from "../core/marketplace/shared";
 import type { AssignmentPrecondition } from "../core/ports";
+import { currentAmbientTx, type Db, type Tx } from "./ambient-transaction";
 import * as schema from "./schema";
 import { isUniqueViolationOn, ledgerValues } from "./postgres-repository";
 
@@ -52,8 +53,6 @@ import { isUniqueViolationOn, ledgerValues } from "./postgres-repository";
  * 两边加锁顺序都是先 assignments 后 disputes，反着来会死锁。
  */
 
-type Db = NodePgDatabase<typeof schema>;
-type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type DisputeRow = typeof schema.disputes.$inferSelect;
 
 /**
@@ -146,10 +145,22 @@ function recordFromRow(row: DisputeRow): DisputeRecord {
 }
 
 export class PostgresDisputeStore implements DisputeStore {
-  private readonly db: Db;
+  /** 没有环境事务时的执行器；有环境事务时经下面的 getter 转入 tx。 */
+  private readonly baseDb: Db;
 
   constructor(pool: Pool) {
-    this.db = drizzle(pool, { schema });
+    this.baseDb = drizzle(pool, { schema });
+  }
+
+  /**
+   * 同 PostgresRepository 的 getter（#3174）：环境事务里所有写（含
+   * this.db.transaction 的原子段）落在外层 tx 上（savepoint），与审计
+   * 行同事务提交 / 回滚（ADR 0027「存储」）；不在环境事务里时行为不变。
+   * 局限同 PostgresRepository.db 的注释：环境事务里捕获写库错误再继续
+   * 写同事务的路径不能用（tx 已 aborted）。
+   */
+  private get db(): Db {
+    return currentAmbientTx() ?? this.baseDb;
   }
 
   async get(assignmentId: string): Promise<DisputeRecord | undefined> {
