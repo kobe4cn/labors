@@ -1094,6 +1094,38 @@ describePg("PostgresRepository 契约", () => {
     reset: () => truncateAll(pool),
   }));
 
+  // 合约里的 [from, to) 用例在 PG 上锁不住边界：now() 精度是微秒，读回的
+  // occurredAt 被 JS Date 截到毫秒，拿它当 from/to 时严格与非严格比较
+  // 结果一样。这里用原生 SQL 写入毫秒对齐的 occurred_at，让恰好等于
+  // from 的行必须在、恰好等于 to 的行必须不在（#3098 review）。
+  it("PostgresAuditLog 时间区间 [from, to)：恰好等于 from 的行在结果里，恰好等于 to 的行不在", async () => {
+    await truncateAll(pool);
+    for (const [at, reason] of [
+      ["2026-03-01T09:00:00.000Z", "t0"],
+      ["2026-03-01T09:00:01.000Z", "t1"],
+      ["2026-03-01T09:00:02.000Z", "t2"],
+    ]) {
+      await pool.query(
+        `INSERT INTO audit_log (id, occurred_at, actor_kind, actor_user_id, action, reason)
+         VALUES (gen_random_uuid(), $1, 'system', NULL, 'payout.run', $2)`,
+        [at, reason],
+      );
+    }
+    const result = await new PostgresAuditLog(pool).list(
+      {
+        from: new Date("2026-03-01T09:00:01.000Z"),
+        to: new Date("2026-03-01T09:00:02.000Z"),
+      },
+      { page: 1, pageSize: 10 },
+    );
+    expect(result.total).toBe(1);
+    expect(result.rows.map((r) => r.reason)).toEqual(["t1"]);
+    expect(result.rows[0].occurredAt.toISOString()).toBe(
+      "2026-03-01T09:00:01.000Z",
+    );
+    await truncateAll(pool);
+  });
+
   // audit_log 只追加（触发器在迁移 0107 手写，不进 snapshot，只能靠用例
   // 锁住）：UPDATE 与 DELETE 都被拒，报错文本 audit_log is append-only。
   it("audit_log 只允许插入：改写与移除都被拒绝，报错文本 audit_log is append-only", async () => {
