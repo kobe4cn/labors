@@ -3565,9 +3565,10 @@ export class PostgresRepository implements Repository {
     try {
       return await this.db.transaction(async (tx) => {
         // 已线下转账登记的分录不可作废（#3055，存储层兜底）：该笔已视为
-        // 结清，refunds 与 parts 两条路径一起挡在事务开头；登记与作废
-        // 并发时后到方等锁、醒来后按已提交数据重判，同 voidGatewayRefund
-        // 自身的并发口径
+        // 结清，refunds 与 parts 两条路径一起挡在事务开头。事务里的这个
+        // SELECT 不加行锁，登记与作废的互斥靠调用方的 exclusive("advance")
+        // （PG 实现是 advisory 锁），这里的检查只兜底，不同
+        // voidGatewayRefund 自身的并发口径（那是行锁 + 条件重估）
         const offline = await tx
           .select({ one: sql`1` })
           .from(schema.guaranteeOfflineTransfers)

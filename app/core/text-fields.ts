@@ -22,8 +22,13 @@ export type TextErrorCode = "required" | "invalidCharacters" | "tooLong";
 export const MAX_TITLE_LENGTH = 120;
 export const MAX_DESCRIPTION_LENGTH = 2000;
 
-/** C0 控制字符（U+0000–U+001F）与 DEL：单行文本（标题等）一律拒绝。 */
-const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+/**
+ * C0 控制字符（U+0000–U+001F）与 DEL：单行文本（标题等）一律拒绝。
+ * 导出给「可以为空、但含控制字符就拒」的字段先查原串再用（#3194 的
+ * note）：parseText 的判空先剥不可见再 trim，纯控制空白（" \t "）
+ * 到不了下面的控制字符检查，这类字段要在 trim 之前用这份正则先拒。
+ */
+export const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 /** 自由文本（描述、完工说明）：TAB/LF/CR（缩进与换行）保留，其余拒绝。 */
 const CONTROL_CHARS_KEEP_TAB_NEWLINE =
   /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;

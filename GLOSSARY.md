@@ -301,6 +301,10 @@ _Avoid_: 还款、回款、Repayment
 财务 Operator 对某 Worker 的 Recovery 欠款正在催收的标记，只是状态，不产生记账。
 _Avoid_: 催款中、逾期
 
+**线下转账登记（Offline transfer record）**:
+Guarantee 赔付的原路退款失败（failed / canceled）后，财务 Operator 登记「已通过银行线下转账把赔付退给 Requester」的记录：登记后该笔赔付视为已退，失败的退款记录保留作凭据，同一赔付分录只能登记一次；登记金额按未作废且失败的退款记录合计自动算出，不由财务填写（ADR 0004）。
+_Avoid_: 线下退款、手动退款、Offline refund、Bank transfer
+
 **Call-out Fee**:
 Outcome-based Job 中，Worker 在 Time Window 内、带定位 Check-in 后，因 Requester 取消或拒绝 Variation 而从 Secured Amount 中付给 Worker 的固定上门费（签到没带定位或不在 Time Window 内则不付；Hourly Job 改为按已工作时长付，至少 1 小时），金额按 Category 设定且不超过 Job 价格，余额退回 Requester。
 _Avoid_: 上门费、Visit fee、Cancellation fee

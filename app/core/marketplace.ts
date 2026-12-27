@@ -26,6 +26,12 @@ import {
   type MarketplaceDeps,
 } from "./marketplace/context";
 import { createDisputeCommands, type DisputeCommands } from "./marketplace/disputes";
+import {
+  createGuaranteeOfflineTransferCommands,
+  GuaranteeOfflineTransferError,
+  isGuaranteeOfflineTransferError,
+  type GuaranteeOfflineTransferCommands,
+} from "./marketplace/guarantee-offline-transfer";
 import { createJobCommands, type JobCommands } from "./marketplace/jobs";
 import { createPayoutCommands, type PayoutCommands } from "./marketplace/payouts";
 import {
@@ -95,12 +101,19 @@ export {
   type GatewayRefundVoidErrorCode,
 } from "./marketplace/refund-void";
 export { isWorkerBanError, WorkerBanError } from "./marketplace/worker-ban";
+export {
+  GuaranteeOfflineTransferError,
+  isGuaranteeOfflineTransferError,
+  MAX_NOTE_LENGTH,
+  type GuaranteeOfflineTransferErrorCode,
+} from "./marketplace/guarantee-offline-transfer";
 export type {
   AcceptanceCommands,
   AdvanceCommands,
   ApproveVariationResult,
   AssignmentCommands,
   DisputeCommands,
+  GuaranteeOfflineTransferCommands,
   JobCommands,
   PayoutCommands,
   RecoveryCommands,
@@ -123,6 +136,7 @@ export interface Marketplace
     AdvanceCommands,
     PayoutCommands,
     RecoveryCommands,
+    GuaranteeOfflineTransferCommands,
     RefundRegistrationCommands,
     RefundVoidCommands,
     RequesterMarkCommands,
@@ -138,6 +152,7 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
     ...createAdvanceCommands(ctx),
     ...createPayoutCommands(ctx),
     ...createRecoveryActionCommands(ctx),
+    ...createGuaranteeOfflineTransferCommands(ctx),
     ...createRefundRegistrationCommands(ctx),
     ...createRefundVoidCommands(ctx),
     ...createRequesterMarkCommands(ctx),
