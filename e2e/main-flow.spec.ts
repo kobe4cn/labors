@@ -6158,11 +6158,10 @@ test.describe.serial("主链路", () => {
   // 迟到；HH:MM 是 noShowDeadline（grabbedAt + 路程 + 宽限）。普通单真正
   // 迟到仍是迟到文案，由上一条用例覆盖。现建 Requester 与两个 Worker（号段
   // +6421000306xx），造 No-show 同 #2707。
-  // fixme：浏览器验收（#3063）发现新 Worker 打开这张 Assignment 详情是
-  // 404——No-show 判定留下的旧 Assignment（withdrawn、无 abandonedAt）被
-  // getAssignmentForJob 当作在用记录返回，命令层按「别人的单」挡掉。修好
-  // 后去掉 fixme。
-  test.fixme("重新放出的单：新 Worker 的签到提示是「请在 HH:MM 前签到」、不含迟到，en / zh-CN（#3063）", async ({
+  // 浏览器验收（#3063）曾发现新 Worker 打开这张 Assignment 详情是 404
+  //（getAssignmentForJob 取了第一条、即旧 No-show 行），已改为取最新成交
+  // 的那条（currentAssignmentForJob），本用例同时守住这条回归。
+  test("重新放出的单：新 Worker 的签到提示是「请在 HH:MM 前签到」、不含迟到，en / zh-CN（#3063）", async ({
     browser,
   }) => {
     const requester = await repo.createUser({
