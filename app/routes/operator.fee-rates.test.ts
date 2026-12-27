@@ -622,6 +622,64 @@ describe("action：排期", () => {
     });
   });
 
+  it("当前支付手续费 0/0（#3079）：loader 下发 formOff 勾上，模拟浏览器按预填提交「只改服务费」后支付手续费仍 0/0（去掉预填即红）", async () => {
+    const { operatorFeeRates } = await loadRoute();
+    const cookie = await loginFinance();
+    // 造「支付手续费不收、平台服务费 6%」的当前生效（初始行之后追加）。
+    await appendSchedule({
+      effectiveFrom: new Date("2026-01-01T00:00:00.000Z"),
+      rates: {
+        serviceFee: { bps: 600, fixed: 0 },
+        paymentFee: { bps: 0, fixed: 0 },
+      },
+      createdAt: new Date("2025-12-01T00:00:00.000Z"),
+    });
+
+    const data = await operatorFeeRates.loader(loaderArgs({ Cookie: cookie }));
+    // 勾选框预填：0/0 的项勾上、另一项不勾；数字框预填不变（0/0 的一项
+    // 照旧回落默认费率）。
+    expect(data.formOff).toEqual({ serviceFeeOff: false, paymentFeeOff: true });
+    expect(data.formPrefill).toEqual({
+      serviceFeePercent: "6",
+      serviceFeeFixed: "0.00",
+      paymentFeePercent: "2.7",
+      paymentFeeFixed: "0.30",
+    });
+
+    // 按 loader 的下发模拟浏览器提交：勾上的项带回 on、禁用的两个数字框
+    // 不提交；只改服务费。formOff 若恒为 false（预填逻辑被去掉），浏览器
+    // 会把预填的默认 2.7 / 0.30 带回，下面的断言变红。
+    const form = new FormData();
+    form.set("intent", "schedule");
+    form.set("immediate", "on");
+    form.set("serviceFeePercent", "7");
+    form.set("serviceFeeFixed", "0");
+    if (data.formOff.paymentFeeOff) {
+      form.set("paymentFeeOff", "on");
+    } else {
+      form.set("paymentFeePercent", data.formPrefill.paymentFeePercent);
+      form.set("paymentFeeFixed", data.formPrefill.paymentFeeFixed);
+    }
+    const result = (await operatorFeeRates.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as Response;
+    expect(result.status).toBe(302);
+
+    const schedules = await state.repo!.listFeeRateSchedules();
+    const appended = schedules[schedules.length - 1];
+    expect(appended.rates.paymentFee).toEqual({ bps: 0, fixed: 0 });
+    expect(appended.rates.serviceFee).toEqual({ bps: 700, fixed: 0 });
+  });
+
+  it("两项当前生效都非 0/0（#3079）：formOff 都不勾，勾选框默认不勾的行为不变", async () => {
+    const { operatorFeeRates } = await loadRoute();
+    const cookie = await loginFinance();
+
+    const data = await operatorFeeRates.loader(loaderArgs({ Cookie: cookie }));
+
+    expect(data.formOff).toEqual({ serviceFeeOff: false, paymentFeeOff: false });
+  });
+
   it("只勾「平台服务费不收」（数字框留空串）：排期行平台服务费 0/0、支付手续费等于表单值；待生效行两项各自显示", async () => {
     const { operatorFeeRates } = await loadRoute();
     const cookie = await loginFinance();

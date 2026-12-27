@@ -1,7 +1,8 @@
-// 费率页的渲染测试（#3041）：「当前生效」卡上「不收（平台承担）」按
-// 元素落在对应的 dd 里（中英文各一遍），表单按 loader 的预填下发数字框
-// 初值；400 重渲染时勾过的「不收」保持勾选、对应数字框禁用且为空（勾选
-// 状态服务端已知，不依赖 JS），另一项照常回填。写法照
+// 费率页的渲染测试（#3041、#3079）：「当前生效」卡上「不收（平台承担）」
+// 按元素落在对应的 dd 里（中英文各一遍），表单按 loader 的预填下发数字框
+// 初值、当前 0/0 的项「不收」勾选框默认勾上（formOff）；400 重渲染时勾过
+// 的「不收」保持勾选、对应数字框禁用且为空（勾选状态服务端已知，不依赖
+// JS），取消勾选的也不被预填盖回，另一项照常回填。写法照
 // requester.jobs.$jobId.render.test.tsx（createRoutesStub +
 // renderToStaticMarkup 查串）。
 import { renderToStaticMarkup } from "react-dom/server";
@@ -17,13 +18,23 @@ import {
   unescapeEntities,
 } from "../test/markup";
 
-/** loader 下发的形状（本页只读展示 + 表单预填；排期表用空数组）。 */
+/** loader 下发的形状（本页只读展示 + 表单预填 + 「不收」勾选框预填；
+ *  排期表用空数组）。 */
 function loaderData(
   lang: Lang,
   current: { serviceFee: string; paymentFee: string },
   formPrefill: Record<string, string>,
+  formOff: { serviceFeeOff: boolean; paymentFeeOff: boolean },
 ) {
-  return { lang, saved: false, current, pending: [], history: [], formPrefill };
+  return {
+    lang,
+    saved: false,
+    current,
+    pending: [],
+    history: [],
+    formPrefill,
+    formOff,
+  };
 }
 
 /** 400 重渲染的 actionData：生效日期非法 + 勾了「支付手续费不收」
@@ -111,7 +122,9 @@ function disabledAttr(tag: string): boolean {
   return tag.includes('disabled=""');
 }
 
-/** 当前生效是「支付手续费不收、平台服务费 6%」时的 loader 下发。 */
+/** 当前生效是「支付手续费不收、平台服务费 6%」时的 loader 下发（#3079：
+ *  0/0 的项 formOff.paymentFeeOff 勾上，数字框预填不变——不收的一项回落
+ *  默认费率，另一项预填当前值）。 */
 const EN_DATA = loaderData(
   "en",
   {
@@ -124,10 +137,11 @@ const EN_DATA = loaderData(
     paymentFeePercent: "2.7",
     paymentFeeFixed: "0.30",
   },
+  { serviceFeeOff: false, paymentFeeOff: true },
 );
 
-describe("operator.fee-rates 渲染（#3041）", () => {
-  it("en：「当前生效」卡按项显示「Not charged」与另一项的费率串；两个勾选框名称可区分；预填下发数字框初值、勾选框默认不勾", () => {
+describe("operator.fee-rates 渲染（#3041、#3079）", () => {
+  it("en：「当前生效」卡按项显示「Not charged」与另一项的费率串；两个勾选框名称可区分；0/0 的一项默认勾上、数字框禁用但预填默认费率，另一项不勾、可填", () => {
     const html = renderPage(EN_DATA);
 
     expect(currentRow(html, "Payment fee")).toBe(
@@ -141,18 +155,22 @@ describe("operator.fee-rates 渲染（#3041）", () => {
     expect(checkboxLabel(html, "paymentFeeOff")).toBe(
       "Don't charge payment fee (covered by the platform)",
     );
-    // 预填：数字框初值是 loader 下发的串，都可用（不禁用、不勾选）。
+    // 「不收」的项（#3079）：勾选框默认勾上、两个数字框禁用；数字框仍
+    // 预填默认费率，取消勾选后直接得到默认值。
+    expect(checkboxTag(html, "paymentFeeOff")).toContain('type="checkbox"');
+    expect(checkboxTag(html, "paymentFeeOff")).toContain("checked");
+    expect(disabledAttr(numberInputTag(html, "paymentFeePercent", "2.7"))).toBe(
+      true,
+    );
+    expect(disabledAttr(numberInputTag(html, "paymentFeeFixed", "0.30"))).toBe(
+      true,
+    );
+    // 非 0/0 的一项：不勾、数字框可用、预填当前生效值。
+    expect(checkboxTag(html, "serviceFeeOff")).not.toContain("checked");
     expect(disabledAttr(numberInputTag(html, "serviceFeePercent", "6"))).toBe(
       false,
     );
     numberInputTag(html, "serviceFeeFixed", "0.00");
-    expect(disabledAttr(numberInputTag(html, "paymentFeePercent", "2.7"))).toBe(
-      false,
-    );
-    numberInputTag(html, "paymentFeeFixed", "0.30");
-    expect(checkboxTag(html, "paymentFeeOff")).toContain('type="checkbox"');
-    expect(checkboxTag(html, "paymentFeeOff")).not.toContain("checked");
-    expect(checkboxTag(html, "serviceFeeOff")).not.toContain("checked");
   });
 
   it("zh-CN：「不收（平台承担）」落在支付手续费一行，两个勾选框中文名称各带费用名；预填串与语言无关", () => {
@@ -164,6 +182,7 @@ describe("operator.fee-rates 渲染（#3041）", () => {
           paymentFee: t("zh-CN", "operator.feeRates.notCharged"),
         },
         EN_DATA.formPrefill,
+        { serviceFeeOff: false, paymentFeeOff: true },
       ),
     );
 
@@ -176,8 +195,34 @@ describe("operator.fee-rates 渲染（#3041）", () => {
     expect(checkboxLabel(html, "paymentFeeOff")).toBe(
       "支付手续费不收（平台承担）",
     );
+    expect(checkboxTag(html, "paymentFeeOff")).toContain("checked");
     numberInputTag(html, "paymentFeePercent", "2.7");
     numberInputTag(html, "paymentFeeFixed", "0.30");
+  });
+
+  it("两项都非 0/0（formOff 都 false）：两个勾选框都不勾、四个数字框都可用", () => {
+    const html = renderPage(
+      loaderData(
+        "en",
+        { serviceFee: "6% + NZ$0.00", paymentFee: "2.7% + NZ$0.30" },
+        {
+          serviceFeePercent: "6",
+          serviceFeeFixed: "0.00",
+          paymentFeePercent: "2.7",
+          paymentFeeFixed: "0.30",
+        },
+        { serviceFeeOff: false, paymentFeeOff: false },
+      ),
+    );
+
+    expect(checkboxTag(html, "serviceFeeOff")).not.toContain("checked");
+    expect(checkboxTag(html, "paymentFeeOff")).not.toContain("checked");
+    expect(disabledAttr(numberInputTag(html, "serviceFeePercent", "6"))).toBe(
+      false,
+    );
+    expect(disabledAttr(numberInputTag(html, "paymentFeePercent", "2.7"))).toBe(
+      false,
+    );
   });
 
   it("400 重渲染：勾过的「支付手续费不收」保持勾选、对应数字框禁用且为空，另一项照常回填；错误就近落在日期框", () => {
@@ -196,5 +241,25 @@ describe("operator.fee-rates 渲染（#3041）", () => {
     expect(
       descriptionByLabel(html, "Effective date (New Zealand time)"),
     ).toBe(t("en", "operator.feeRates.error.invalidDate"));
+  });
+
+  it("400 回填取消勾选（#3079）：formOff 预填勾上但用户提交值是空串时以提交值为准，不重新勾上（防 ?? 回归）", () => {
+    const html = renderPage(EN_DATA, {
+      ...SCHEDULE_REJECTION,
+      values: {
+        ...SCHEDULE_REJECTION.values,
+        paymentFeeOff: "",
+        paymentFeePercent: "3",
+        paymentFeeFixed: "0.50",
+      },
+    });
+
+    // 用户在 400 之前取消了勾选：回填不勾、数字框重新可用并带回原值——
+    // 不能被 formOff 的预填盖回勾上。
+    expect(checkboxTag(html, "paymentFeeOff")).not.toContain("checked");
+    expect(disabledAttr(numberInputTag(html, "paymentFeePercent", "3"))).toBe(
+      false,
+    );
+    numberInputTag(html, "paymentFeeFixed", "0.50");
   });
 });
