@@ -70,11 +70,14 @@ export function newJobPushRule(deps: {
       if (budget.remaining <= 0) break;
       // 每轮额度在待推 Job 之间均分（#3150）：本轮份额 = 剩余额度 ÷
       // 剩余待推单数（向上取整，至少 1），某张单没用完的份额留给后面
-      // 的单——后发的单不再排在整轮额度之后长时间等前一张推完。
-      const share = Math.max(
-        1,
-        Math.ceil(budget.remaining / (due.length - index)),
-      );
+      // 的单——后发的单不再排在整轮额度之后长时间等前一张推完。额度
+      // 不限（Infinity，旧行为）时不均分：每张单份额都是 Infinity、事后
+      // 不扣总额度（Infinity - Infinity 是 NaN，会让后面的单照发却不写
+      // 标记）。
+      const unlimited = !Number.isFinite(budget.remaining);
+      const share = unlimited
+        ? Infinity
+        : Math.max(1, Math.ceil(budget.remaining / (due.length - index)));
       const perJob = { remaining: share };
       try {
         // 先推再标记：推送抛错（如 listWorkerProfiles 失败）时不标记，
@@ -98,8 +101,8 @@ export function newJobPushRule(deps: {
         console.error(`new job push failed for job ${job.id}: ${errorName}`);
       }
       // 实际用掉的份额从总额度扣（出错提前停、推完有余，都留给后面
-      // 的单）；扣到 0 后下一轮循环开头 break。
-      budget.remaining -= share - perJob.remaining;
+      // 的单）；扣到 0 后下一轮循环开头 break。不限额时不扣。
+      if (!unlimited) budget.remaining -= share - perJob.remaining;
     }
   };
 }

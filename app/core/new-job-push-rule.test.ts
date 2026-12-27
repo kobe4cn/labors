@@ -662,6 +662,32 @@ describe("newJobPushRule（advanceToNow 注入 dueRules）", () => {
       expect(userIds.every((userId) => workerIds.includes(userId))).toBe(true);
     }
   });
+
+  it("额度为 Infinity（旧行为，#3150）：3 张错开发布的单各 3 个合格 Worker——一轮后三张单各推 3 条、三张都写 newJobPushedAt（不均分、不出现 NaN 额度）", async () => {
+    const { clock, repo, marketplace, pushNotifier, sms } = await setup({
+      maxPublishesPerRound: Infinity,
+    });
+    for (let i = 2; i <= 4; i += 1) {
+      await workerWithProfile(
+        repo,
+        `+64210000${String(i).padStart(4, "0")}`,
+      );
+    }
+    const jobs: string[] = [];
+    for (const requesterId of ["r1", "r2", "r3"]) {
+      jobs.push((await marketplace.publishJob(publishInput(requesterId))).id);
+      clock.advance(60_000);
+    }
+
+    clock.advance(60_000);
+    await marketplace.advanceToNow();
+
+    expect(newJobCounts(pushNotifier, jobs)).toEqual([3, 3, 3]);
+    expect(sms.sent).toHaveLength(9);
+    for (const id of jobs) {
+      expect((await marketplace.getJob(id))?.newJobPushedAt).toBeDefined();
+    }
+  });
 });
 
 /** 按发布顺序统计每张 Job 收到的 newJobAvailable 条数（#3150 均分用例用）。 */
