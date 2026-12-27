@@ -1327,6 +1327,12 @@ describePg("PostgresRepository 契约", () => {
       expect(result).toBe("worker-1");
       expect(await notificationCount("n-committed")).toBe(1);
       expect(await auditCount("identity.approve")).toBe(1);
+      // 同一事务：两行的 xmin（写入事务号）相同，审计不能走另一个连接
+      const xmin = await pool.query<{ x: string }>(
+        "SELECT xmin::text AS x FROM notifications WHERE id = 'n-committed' UNION ALL SELECT xmin::text FROM audit_log",
+      );
+      expect(xmin.rows).toHaveLength(2);
+      expect(xmin.rows[0]!.x).toBe(xmin.rows[1]!.x);
     });
 
     it("fn 抛错：业务写和审计行都不在", async () => {
