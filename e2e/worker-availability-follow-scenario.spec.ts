@@ -238,9 +238,13 @@ test.beforeAll(async ({ browser }) => {
         : rule,
     ),
   );
+  // 平台间隔压 0、上限放宽（新规则表单按平台值回填）：否则成交 A 后
+  // 60 分钟间隔会挡住 B、C、E，「只抢时段内」「重叠不抢」就验不出来。
   await repo.saveAutoGrabConfig({
     ...autoGrabConfigSnapshot,
     manualGrabMinutes: 0,
+    dailyCap: 10,
+    minIntervalMinutes: 0,
   });
   await repo.saveOpenPhaseConfig({
     ...openPhaseConfigSnapshot,
