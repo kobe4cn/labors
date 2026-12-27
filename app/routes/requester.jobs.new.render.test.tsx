@@ -2228,6 +2228,11 @@ describe("/requester/jobs/new 渲染：网络中断（#3133）", () => {
     expect(html).toContain(LOADER_DATA.submissionToken);
     // 确认步骤不在：中断结果没有 review，没有隐藏的 review 令牌。
     expect(html).not.toContain(review.submissionToken);
+    // 提示紧贴「Confirm and pay」按钮之上（#3133 验收）：手机上按钮在长
+    // 表单底部，提示放页头下会落在视口外，用户只觉得点了没反应。
+    expect(html).toMatch(
+      /data-testid="post-job-network-error"[^>]*>[^<]*<\/p><button[^>]*value="review"/,
+    );
   });
 
   it("确认步骤中断仍渲染原确认步骤（源码层锁住跨渲染的接线）", () => {
@@ -2246,5 +2251,14 @@ describe("/requester/jobs/new 渲染：网络中断（#3133）", () => {
     expect(source).toContain("const formResult = formResultOf(displayedResult);");
     // 提示插槽两处（确认步骤 + 主表单），同一 testid 互斥渲染。
     expect(source.split("post-job-network-error")).toHaveLength(3);
+    // 确认步骤的提示在 ReviewStep 里、紧贴「Post at this price」按钮之上
+    //（手机上按钮在页底，提示放页头下点完看不到，#3133 验收）。
+    expect(source).toContain("networkError={networkError}");
+    const reviewStep = source.slice(source.indexOf("function ReviewStep("));
+    const alertAt = reviewStep.indexOf('data-testid="post-job-network-error"');
+    const publishAt = reviewStep.indexOf('value="publish"');
+    expect(alertAt).toBeGreaterThan(reviewStep.indexOf('name="photos"'));
+    expect(alertAt).toBeGreaterThan(-1);
+    expect(alertAt).toBeLessThan(publishAt);
   });
 });

@@ -103,6 +103,19 @@ async function expectNoErrorPage(page: Page): Promise<void> {
   ).toHaveCount(0);
 }
 
+/** 元素顶边不在顶栏（requester 壳的 <header>）底边之上：内容区自己滚动，
+    toBeInViewport 只看视口，被顶栏盖住时也算「在视口内」。 */
+async function expectNotUnderTopBar(
+  page: Page,
+  target: ReturnType<Page["locator"]>,
+): Promise<void> {
+  const header = await page.locator("header").first().boundingBox();
+  const box = await target.boundingBox();
+  expect(header).not.toBeNull();
+  expect(box).not.toBeNull();
+  expect(box!.y).toBeGreaterThanOrEqual(header!.y + header!.height);
+}
+
 /** Worker 的完整资料：让发布的 Job 出现在这个号的抢单列表里（写法同
     worker-job-list-live.spec.ts）。 */
 async function saveCompleteWorkerProfile(userId: string): Promise<void> {
@@ -296,6 +309,10 @@ test.describe.serial("表单网络中断（G3 #3133）", () => {
       const alert = page.getByRole("alert").filter({ hasText: EN_ALERT });
       await expect(alert).toHaveCount(1);
       await expect(alert).toBeVisible();
+      // 提示紧贴「Post at this price」（页底）之上：点完不用往上滚就能看到，
+      // 且没被顶栏盖住（提示放页头下时 iPhone 视口里落在顶栏后面）。
+      await expect(alert).toBeInViewport();
+      await expectNotUnderTopBar(page, alert);
       await expect(
         page.getByText("Review your job", { exact: true }),
       ).toHaveCount(1);

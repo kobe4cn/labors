@@ -997,18 +997,11 @@ export default function RequesterNewJobPage() {
           description={t(lang, "requester.postJob.description")}
         />
         {/* 网络中断（#3133）：确认步骤的「发布」中断后留在本步骤（组件
-            不重挂载、隐藏令牌不变，再点一次即按原令牌重试），提示放在
-            汇总卡之上。 */}
-        {networkError && (
-          <p
-            role="alert"
-            data-testid="post-job-network-error"
-            className="text-sm text-destructive"
-          >
-            {t(lang, "common.error.network")}
-          </p>
-        )}
+            不重挂载、隐藏令牌不变，再点一次即按原令牌重试），提示由
+            ReviewStep 紧贴「发布」按钮渲染（手机上按钮在页底，提示放页头
+            下点完落在视口外）。 */}
         <ReviewStep
+          networkError={networkError}
           lang={lang}
           paymentsAvailable={paymentsAvailable}
           testPaymentMode={testPaymentMode}
@@ -1042,19 +1035,6 @@ export default function RequesterNewJobPage() {
         <Alert tone="destructive" title={orgAlert.title}>
           {orgAlert.body}
         </Alert>
-      )}
-      {/* 网络中断（#3133）：第一步「确认并付款」的中断让主表单留在原地
-          （受控 / 非受控字段都保留），提示插在页头之下、主表单之上，与
-          orgAlert 同一排位。确认步骤与主表单互斥渲染，两处 testid 相同
-          不会同时出现。 */}
-      {networkError && (
-        <p
-          role="alert"
-          data-testid="post-job-network-error"
-          className="text-sm text-destructive"
-        >
-          {t(lang, "common.error.network")}
-        </p>
       )}
       {/* 名义已不可用（#2007）：与 403 的 orgAlert 同时出现时两条都保留。 */}
       {unavailableOrgId !== undefined && (
@@ -1697,6 +1677,19 @@ export default function RequesterNewJobPage() {
               {t(lang, "requester.postJob.testPayment.body")}
             </Alert>
           )}
+          {/* 网络中断（#3133）：第一步「确认并付款」的中断让主表单留在原地
+              （受控 / 非受控字段都保留），提示紧贴按钮之上——手机上按钮在
+              长表单底部，放页头下点完看不到。确认步骤与主表单互斥渲染，
+              两处 testid 相同不会同时出现。 */}
+          {networkError && (
+            <p
+              role="alert"
+              data-testid="post-job-network-error"
+              className="text-sm text-destructive"
+            >
+              {t(lang, "common.error.network")}
+            </p>
+          )}
           {paymentsAvailable ? (
             <Button
               type="submit"
@@ -1803,6 +1796,7 @@ function ReviewRow({ label, value }: { label: string; value: string }) {
  * 查不到的 Job 对所有 Worker 不可见——只提示、不拦发布）。
  */
 function ReviewStep({
+  networkError,
   lang,
   paymentsAvailable,
   testPaymentMode,
@@ -1818,6 +1812,8 @@ function ReviewStep({
   submitting,
   priceLabels,
 }: {
+  /** 「发布」网络中断（#3133）：提示紧贴「发布」按钮之上。 */
+  networkError: boolean;
   lang: Lang;
   paymentsAvailable: boolean;
   /** 「测试支付」提示只在测试模式显示（#1181，语义同表单页）。 */
@@ -2075,6 +2071,15 @@ function ReviewStep({
           />
         )}
       </Field>
+      {networkError && (
+        <p
+          role="alert"
+          data-testid="post-job-network-error"
+          className="text-sm text-destructive"
+        >
+          {t(lang, "common.error.network")}
+        </p>
+      )}
       {paymentsAvailable ? (
         <>
           <div className="flex flex-col gap-3 sm:flex-row">
