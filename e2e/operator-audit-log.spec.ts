@@ -65,6 +65,7 @@ const DESKTOP = { width: 1440, height: 900 } as const;
 
 const REASON_A = "e2e-3179 reason A";
 const REASON_B = "e2e-3179 reason B";
+const REASON_FINANCE = "e2e-3179 finance reason";
 
 /** 本次运行专用的数据主体 id：user 类型主体不需要真实账号，标签里显示 id。 */
 function newSubjectId(): string {
@@ -118,7 +119,7 @@ async function recordAuditRows(
       subject: { type: "user", id: subjectId },
       object: { type: "user", id: subjectId },
       scopeOrganizationId: null,
-      reason: null,
+      reason: REASON_FINANCE,
     },
   ]);
 }
@@ -240,6 +241,30 @@ test("审计记录页筛选：导航进入、表头、倒序、点操作人带 a
     await expect(ownRows).toHaveCount(0);
     await expect(chips).toHaveCount(2);
     await expect(chips.filter({ hasText: "Action: Category created" })).toHaveCount(1);
+
+    // 日期筛选：用远离今天的固定日界，不受跨日、夏令时影响。
+    await page.goto(
+      `/operator/audit-log?subject=${subjectId}&from=2000-01-01&to=2099-12-31`,
+    );
+    await expect(ownRows).toHaveCount(2);
+    await page.goto(`/operator/audit-log?subject=${subjectId}&to=2000-01-01`);
+    await expect(main.getByText("No records match the filters")).toBeVisible();
+    await expect(ownRows).toHaveCount(0);
+
+    // general 用资金类码直接访问：页面与 .data 都拿不到资金类记录。
+    await page.goto(`/operator/audit-log?subject=${subjectId}&action=payout.run`);
+    await expect(main.getByText("No records match the filters")).toBeVisible();
+    await expect(ownRows).toHaveCount(0);
+    const origin = new URL(page.url()).origin;
+    for (const query of ["", "&action=payout.run"]) {
+      const data = await page.request.get(
+        `${origin}/operator/audit-log.data?subject=${subjectId}${query}`,
+      );
+      expect(data.status()).toBe(200);
+      const body = await data.text();
+      if (query === "") expect(body).toContain(REASON_A);
+      expect(body).not.toContain(REASON_FINANCE);
+    }
   } finally {
     await context.close();
   }
@@ -265,6 +290,7 @@ test("finance 看得到资金类：同一主体下 payout.run 可见且唯一（
     const payoutRow = ownRows.filter({ hasText: "Payout run" });
     await expect(payoutRow).toHaveCount(1);
     await expect(payoutRow).toContainText("System");
+    await expect(payoutRow).toContainText(REASON_FINANCE);
     // 两条非资金类也都在。
     await expect(ownRows.filter({ hasText: REASON_A })).toHaveCount(1);
     await expect(ownRows.filter({ hasText: REASON_B })).toHaveCount(1);
