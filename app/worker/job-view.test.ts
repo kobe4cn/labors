@@ -111,4 +111,31 @@ describe("jobsHref", () => {
       "/worker/jobs?sort=distance&view=map&page=2",
     );
   });
+
+  // #3116（Availability 7/10）：available 只有 true 才写 ?available=1，
+  // 排在 view 之后、page 之前；开关关闭（false / 缺省）不写。
+  it("available=true：写 ?available=1，排在 view 之后、page 之前（#3116）", () => {
+    expect(jobsHref({ sort: "start", view: "list", available: true })).toBe(
+      "/worker/jobs?available=1",
+    );
+    expect(
+      jobsHref({ sort: "distance", view: "map", available: true }),
+    ).toBe("/worker/jobs?sort=distance&view=map&available=1");
+  });
+  it("available=false 或缺省：不写进 URL（#3116）", () => {
+    expect(
+      jobsHref({ sort: "start", view: "list", available: false }),
+    ).toBe("/worker/jobs");
+    expect(jobsHref({ sort: "distance", view: "map" })).toBe(
+      "/worker/jobs?sort=distance&view=map",
+    );
+  });
+  it("available 与 page 共存：available 在前（参数顺序 sort、view、available、page）（#3116）", () => {
+    expect(
+      jobsHref({ sort: "start", view: "list", available: true, page: 2 }),
+    ).toBe("/worker/jobs?available=1&page=2");
+    expect(
+      jobsHref({ sort: "distance", view: "map", available: true, page: 3 }),
+    ).toBe("/worker/jobs?sort=distance&view=map&available=1&page=3");
+  });
 });

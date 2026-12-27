@@ -47,6 +47,23 @@ describe("JobsViewToggle", () => {
     expect(linkTagsByName(html, "List")[0]).not.toContain("aria-current");
   });
 
+  // #3116（Availability 7/10）：开着「只看我有空的」切视图，两个链接都
+  // 保留 available=1（不带 page——切视图天然回第 1 页）。
+  it("available=true：两个链接都保留 available=1（#3116）", () => {
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+      <JobsViewToggle lang="en" sort="start" view="list" available />
+      </MemoryRouter>,
+    );
+
+    expect(linkHrefsByName(html, "List")).toEqual([
+      "/worker/jobs?available=1",
+    ]);
+    expect(linkHrefsByName(html, "Map")).toEqual([
+      "/worker/jobs?view=map&amp;available=1",
+    ]);
+  });
+
   it("nav 可访问名与文案 en / zh-CN 齐全，触控区 ≥44px（min-h-11）", () => {
     const en = renderToStaticMarkup(
       <MemoryRouter>

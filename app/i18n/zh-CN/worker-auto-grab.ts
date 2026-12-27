@@ -37,7 +37,7 @@ const zhCN: Record<keyof typeof enWorkerAutoGrab, string> = {
   "worker.autoGrab.day.6": "周六",
   "worker.autoGrab.field.startTime": "开始时间",
   "worker.autoGrab.field.endTime": "结束时间",
-  "worker.autoGrab.field.timeHelp": "24 小时制 HH:MM，Pacific/Auckland 本地时间。",
+  "worker.autoGrab.field.timeHelp": "24 小时制 HH:MM，新西兰本地时间。",
   // 时段模式（#3114）：跟随可工作时间（Availability）或自定义每周时段。
   "worker.autoGrab.slotMode.follow": "跟随我的可工作时间",
   "worker.autoGrab.slotMode.custom": "自定义",

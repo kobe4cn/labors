@@ -89,6 +89,31 @@ export type AuditAction = (typeof AUDIT_ACTIONS)[number];
 
 const AUDIT_ACTION_SET: ReadonlySet<string> = new Set(AUDIT_ACTIONS);
 
+/**
+ * 资金类动作（#3107「已决定」节，码以 #3098 清单为准）：清单「资金」节
+ * 全部 10 个，加上 feeRate.schedule、feeRate.revoke、bankAccount.view、
+ * payoutFile.export，共 14 个。审计记录页（#3177）对 general 运营按这组
+ * 码做服务端排除，只有财务 Duty 的 Operator 能看到这些记录。
+ */
+export const FINANCE_AUDIT_ACTIONS: readonly AuditAction[] = [
+  // 清单「资金」节
+  "payout.run",
+  "additionalBonus.grant",
+  "payoutLine.recordResult",
+  "payoutBatch.recordResult",
+  "recovery.markCollecting",
+  "recovery.collect",
+  "recovery.writeOff",
+  "gatewayRefund.void",
+  "externalRefund.register",
+  "guaranteeOfflineTransfer.register",
+  // 财务 Duty 才能看的相关动作
+  "feeRate.schedule",
+  "feeRate.revoke",
+  "bankAccount.view",
+  "payoutFile.export",
+];
+
 /** 操作人：一个 User，或者「系统」。 */
 export type AuditActor =
   | { kind: "user"; userId: string }
@@ -129,6 +154,13 @@ export interface AuditFilter {
   actorUserId?: string;
   subjectId?: string;
   action?: AuditAction;
+  /**
+   * 排除一组动作码（#3176）：在存储层排除，total 也是排除后的总数，
+   * 分页才不会对不上。空数组等于不排除；与 action 同给且 action 在
+   * 排除集里时返回空页。审计记录页（#3177）对 general 运营传
+   * FINANCE_AUDIT_ACTIONS。
+   */
+  excludeActions?: readonly AuditAction[];
   /** 含下界（occurred_at >= from）。 */
   from?: Date;
   /** 不含上界（occurred_at < to）。 */
@@ -311,6 +343,11 @@ export class InMemoryAuditLog implements AuditLog {
         (filter.subjectId === undefined ||
           (record.subject !== null && record.subject.id === filter.subjectId)) &&
         (filter.action === undefined || record.action === filter.action) &&
+        // excludeActions 非空时在存储层排除（与 PG 的 notInArray 一致）；
+        // 空数组等于不排除
+        (filter.excludeActions === undefined ||
+          filter.excludeActions.length === 0 ||
+          !filter.excludeActions.includes(record.action)) &&
         (filter.from === undefined ||
           record.occurredAt.getTime() >= filter.from.getTime()) &&
         (filter.to === undefined ||

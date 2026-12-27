@@ -243,6 +243,56 @@ export function auditLogContract(
       expect(none).toEqual({ rows: [], total: 0 });
     });
 
+    it("excludeActions：存储层排除动作码、total 是排除后的总数；空数组不排除；与 action 交集为空时返回空页", async () => {
+      await log.record([
+        entry("operator-1", { action: "identity.approve" }),
+        entry("operator-2", { action: "payout.run" }),
+        systemEntry({ action: "recovery.collect" }),
+        entry("operator-1", { action: "worker.ban" }),
+      ]);
+
+      // 排除生效：被排除的码不出现，total 是排除后的总数
+      const excluding = await log.list(
+        { excludeActions: ["payout.run", "recovery.collect"] },
+        { page: 1, pageSize: 10 },
+      );
+      expect(excluding.total).toBe(2);
+      expect(excluding.rows.map((r) => r.action).sort()).toEqual([
+        "identity.approve",
+        "worker.ban",
+      ]);
+
+      // total 按排除后计数：跨页的第二页仍有 total，不因本页为空变 0
+      const secondPage = await log.list(
+        { excludeActions: ["payout.run", "recovery.collect"] },
+        { page: 2, pageSize: 1 },
+      );
+      expect(secondPage.total).toBe(2);
+      expect(secondPage.rows).toHaveLength(1);
+
+      // 空数组等于不排除
+      const noExclusion = await log.list(
+        { excludeActions: [] },
+        { page: 1, pageSize: 10 },
+      );
+      expect(noExclusion.total).toBe(4);
+
+      // 与 action 同给且 action 在排除集里：空页、total 0
+      const excludedAction = await log.list(
+        { action: "payout.run", excludeActions: ["payout.run", "recovery.collect"] },
+        { page: 1, pageSize: 10 },
+      );
+      expect(excludedAction).toEqual({ rows: [], total: 0 });
+
+      // 与 action 同给但 action 不在排除集里：照常返回
+      const disjoint = await log.list(
+        { action: "worker.ban", excludeActions: ["payout.run"] },
+        { page: 1, pageSize: 10 },
+      );
+      expect(disjoint.total).toBe(1);
+      expect(disjoint.rows[0]!.action).toBe("worker.ban");
+    });
+
     it("时间区间 [from, to)：含下界、不含上界，方向反了测试会红", async () => {
       await log.record([entry("worker-1", { action: "identity.approve" })]);
       await log.record([entry("worker-2", { action: "identity.reject" })]);

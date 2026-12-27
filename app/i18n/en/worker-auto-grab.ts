@@ -37,7 +37,7 @@ export default {
   "worker.autoGrab.field.startTime": "Start time",
   "worker.autoGrab.field.endTime": "End time",
   "worker.autoGrab.field.timeHelp":
-    "24-hour HH:MM, Pacific/Auckland local time.",
+    "24-hour HH:MM, New Zealand local time.",
   // 时段模式（#3114）：跟随可工作时间（Availability）或自定义每周时段。
   "worker.autoGrab.slotMode.follow": "Follow my availability",
   "worker.autoGrab.slotMode.custom": "Custom",

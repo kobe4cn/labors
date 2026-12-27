@@ -2298,6 +2298,16 @@ export const jobOpenPhases = pgTable("job_open_phases", {
     .references(() => jobs.id),
   favoriteUntil: at("favorite_until"),
   priorityUntil: at("priority_until"),
+  // 边界推完的时刻（#3151）：可空，额度截断未推完的边界留 NULL，
+  // 下一轮据此续推；存量行迁移回填为边界时刻（视为已推）。
+  favoritePushedAt: timestamp("favorite_pushed_at", {
+    withTimezone: true,
+    mode: "date",
+  }),
+  priorityPushedAt: timestamp("priority_pushed_at", {
+    withTimezone: true,
+    mode: "date",
+  }),
   /** Job 转 open 的时刻（#2063），可空：旧行和没写它的调用方存 NULL。 */
   startsAt: timestamp("starts_at", { withTimezone: true, mode: "date" }),
 });

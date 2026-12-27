@@ -76,6 +76,7 @@ import {
   RatingRejectedError,
 } from "../core/rating";
 import { csvField } from "../operator/payout-file";
+import { parseUnavailableDate } from "../worker/unavailable-dates";
 import {
   allMaliciousStrings,
   controlChars,
@@ -1549,5 +1550,76 @@ describe("parsePassportCountry × 恶意输入用例集", () => {
     { label: "合法值数组", value: ["nz"] },
   ])("$label：校验失败", ({ value }) => {
     expect(parsePassportCountry(value)).toBeNull();
+  });
+});
+
+// 临时不可用日期（#3112）：格式校验先挡控制字符、非 ASCII 近形、空 /
+// 超长与非法类型，再由范围检查（today ≤ date ≤ today+365）挡语义。
+// 合法值的对照组与边界（今天 / 第 365 天 / 昨天 / 第 366 天）在
+// app/worker/unavailable-dates.test.ts。
+describe("parseUnavailableDate × 恶意输入用例集", () => {
+  const today = "2027-01-13";
+
+  it("合法日期原样通过（对照组）", () => {
+    expect(parseUnavailableDate("2027-01-13", today)).toEqual({
+      ok: true,
+      date: "2027-01-13",
+    });
+    expect(parseUnavailableDate("2028-01-12", today)).toEqual({
+      ok: true,
+      date: "2028-01-12",
+    });
+  });
+
+  it.each(controlChars)("controlChars $label：校验失败，不抛错", ({ value }) => {
+    expect(parseUnavailableDate(value, today)).toEqual({
+      ok: false,
+      error: "format",
+    });
+  });
+
+  it.each(nonAsciiLookalikes)(
+    "nonAsciiLookalikes $label：校验失败，不抛错",
+    ({ value }) => {
+      expect(parseUnavailableDate(value, today)).toEqual({
+        ok: false,
+        error: "format",
+      });
+    },
+  );
+
+  it.each(emptyAndLong)("emptyAndLong $label：校验失败，不抛错", ({ value }) => {
+    expect(parseUnavailableDate(value, today)).toEqual({
+      ok: false,
+      error: "format",
+    });
+  });
+
+  it.each(nonStrings)("nonStrings $label：校验失败，不抛错", ({ value }) => {
+    expect(parseUnavailableDate(value, today)).toEqual({
+      ok: false,
+      error: "format",
+    });
+  });
+
+  it.each([
+    { label: "全角数字", value: "２０２７-０１-１３" },
+    { label: "不存在的日期", value: "2027-02-30" },
+    { label: "斜杠分隔", value: "2027/01/13" },
+    { label: "日期部分越界", value: "2027-13-01" },
+  ])("$label：校验失败", ({ value }) => {
+    expect(parseUnavailableDate(value, today)).toEqual({
+      ok: false,
+      error: "format",
+    });
+  });
+
+  it("反斜杠与协议形式：格式非法", () => {
+    for (const { value } of [...slashBackslash, ...protocolAndAt]) {
+      expect(parseUnavailableDate(value, today)).toEqual({
+        ok: false,
+        error: "format",
+      });
+    }
   });
 });
