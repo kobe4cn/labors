@@ -2,6 +2,8 @@
 // 「测试支付」提示和「确认并付款」按钮，改显示「在线支付尚未开放」说明；
 // dev 配置照常显示两者。写法照 app/routes/requester.jobs.render.test.tsx
 // （createRoutesStub + hydrationData，renderToStaticMarkup）。
+import { readFileSync } from "node:fs";
+
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 import { describe, expect, it } from "vitest";
@@ -2187,5 +2189,62 @@ describe("/requester/jobs/new 渲染：价格提示两项费用另计（R5-12，
       "工人拿到这笔金额，平台服务费在此之上另收。",
     );
     expect(html).not.toContain("支付手续费");
+  });
+});
+
+// 网络中断（#3133，R6 JOB-039）：提交中断后不跳错误页、内容保留、提示
+// 可重试。node 环境没有 DOM（#52 决定），renderToStaticMarkup 只有一次
+// 渲染：这里锁「单次渲染可观察」的两件事——中断结果本身能渲染（主表单
+// + 提示，不 500）；「确认步骤中断后仍以原 review 渲染」依赖跨渲染记住
+// 上一次结果的 state 转换，静态渲染跑不出来，在源码层锁住接线（写法同
+// use-focus-first-error.test.tsx），浏览器里的完整行为由
+// e2e/form-network-error-g3.spec.ts 用 page.route abort 锁。
+describe("/requester/jobs/new 渲染：网络中断（#3133）", () => {
+  /** <p role="alert"> 的文本（页面级网络提示；Alert 组件是 div，不混）。 */
+  function pageAlertTexts(html: string): string[] {
+    return Array.from(
+      html.matchAll(/<p role="alert"[^>]*>([^<]*)</g),
+      (match) => match[1]!,
+    );
+  }
+
+  it.each([
+    [
+      "en",
+      "Network connection lost. Please check your connection and try again.",
+    ],
+    ["zh-CN", "网络连接中断，请检查网络后重试"],
+  ] as const)("第一步中断（%s）：主表单留在原地、loader 的令牌不变、提示出现", (lang, text) => {
+    const html = renderNewJob(true, lang, { networkError: true });
+
+    // 不跳错误页：整页正常渲染，主表单还在（Category 选择器、提交按钮）。
+    //（按钮文案本地化，这里按 name 断言，不按文案。）
+    expect(html).toContain('name="categoryId"');
+    expect(html).toContain('name="intent"');
+    // 网络提示恰好一个（role=alert 的 <p>），文案按语言。
+    expect(pageAlertTexts(html)).toEqual([text]);
+    // 主表单沿用 loader 下发的令牌：这一步还没建过单，重试用它是对的
+    //（确认步骤的中断沿用 review 里的令牌，见源码层锁与 e2e）。
+    expect(html).toContain(LOADER_DATA.submissionToken);
+    // 确认步骤不在：中断结果没有 review，没有隐藏的 review 令牌。
+    expect(html).not.toContain(review.submissionToken);
+  });
+
+  it("确认步骤中断仍渲染原确认步骤（源码层锁住跨渲染的接线）", () => {
+    const source = readFileSync(
+      new URL("./requester.jobs.new.tsx", import.meta.url),
+      "utf8",
+    );
+    // displayedResult 的 render-phase 更新必须以「非中断结果」为条件：
+    // 去掉 isNetworkErrorResult 守卫，中断结果会替换 review、主表单重挂载
+    // 丢值（e2e 在浏览器里锁同一行为，这里保证单测也有红线）。
+    expect(source).toContain(
+      "if (displayedResult !== actionData && !isNetworkErrorResult(actionData))",
+    );
+    // 页面渲染读的是 formResult（来自 displayedResult），不是直接读
+    // actionData——否则 review 还是会被中断结果顶掉。
+    expect(source).toContain("const formResult = formResultOf(displayedResult);");
+    // 提示插槽两处（确认步骤 + 主表单），同一 testid 互斥渲染。
+    expect(source.split("post-job-network-error")).toHaveLength(3);
   });
 });

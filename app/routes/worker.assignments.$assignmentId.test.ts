@@ -18,6 +18,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createElement, type ComponentType } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
+import type { ShouldRevalidateFunctionArgs } from "react-router";
 
 import type { Marketplace } from "../core/marketplace";
 import { checkInOpensAt } from "../core/check-in-rejected";
@@ -3471,6 +3472,76 @@ describe("/worker/assignments/:assignmentId loader：迟到提示（#2816 X10）
       markNoShow: true,
     });
     expect(data.lateCheckInDeadlineText).toBeNull();
+  });
+});
+
+describe("/worker/assignments/:assignmentId shouldRevalidate（#3133 网络中断）", () => {
+  // 详情页自提交自重读：current/next 是同一地址。
+  function revalidateArgs(
+    overrides: Pick<
+      ShouldRevalidateFunctionArgs,
+      "actionResult" | "actionStatus" | "defaultShouldRevalidate"
+    >,
+  ): ShouldRevalidateFunctionArgs {
+    const url = new URL("http://x/worker/assignments/a1");
+    return {
+      currentUrl: url,
+      currentParams: { assignmentId: "a1" },
+      nextUrl: url,
+      nextParams: { assignmentId: "a1" },
+      formMethod: undefined,
+      formAction: undefined,
+      formData: undefined,
+      ...overrides,
+    };
+  }
+
+  it("中断结果不重读：中断还在时 loader 的 .data GET 也失败，留在原页保照片", async () => {
+    const route = await import("./worker.assignments.$assignmentId");
+    expect(
+      route.shouldRevalidate(
+        revalidateArgs({
+          actionResult: { networkError: true },
+          actionStatus: 200,
+          defaultShouldRevalidate: true,
+        }),
+      ),
+    ).toBe(false);
+  });
+
+  it("非中断结果走原有规则：默认照默认，409 仍强制重读", async () => {
+    const route = await import("./worker.assignments.$assignmentId");
+    // 中断结果必然带 networkError，非中断结果（含 redirect 后 undefined）
+    // 不能被误判——否则 400 字段错误也会丢 loader 数据。
+    expect(
+      route.shouldRevalidate(
+        revalidateArgs({
+          actionResult: { intentError: true },
+          actionStatus: 400,
+          defaultShouldRevalidate: true,
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      route.shouldRevalidate(
+        revalidateArgs({
+          actionResult: undefined,
+          actionStatus: undefined,
+          defaultShouldRevalidate: false,
+        }),
+      ),
+    ).toBe(false);
+    // 409 后状态已推进（手机上重复提交），强制重读保留（写法同
+    // worker.jobs.$jobId.tsx）。
+    expect(
+      route.shouldRevalidate(
+        revalidateArgs({
+          actionResult: undefined,
+          actionStatus: 409,
+          defaultShouldRevalidate: false,
+        }),
+      ),
+    ).toBe(true);
   });
 });
 

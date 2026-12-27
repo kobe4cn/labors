@@ -83,6 +83,7 @@ import {
   latestVariationCountsAsRejected,
 } from "../core/variation";
 import { readFormData } from "../form.server";
+import { isNetworkErrorResult, withNetworkError } from "../form-network-error";
 import { rejectCrossSitePost } from "../http.server";
 // 被发单方取消的 Call-out 金额（#3027）：按账本实付求和，与收入页同一
 // 个函数（取消后不能按费率重算，见 loader 里的注释）。
@@ -1430,13 +1431,31 @@ export async function action({ request, params }: Route.ActionArgs) {
   return data({ intentError: true }, { status: 400 });
 }
 
+// 网络中断留在原页（#3133，R6 CHK-014）：断网点签到约 14 秒后整页跳
+// root 的 500 错误页、已选照片丢失。clientAction 把中断转成
+// { networkError: true } 结果（shouldRevalidate 配合返回 false），签到卡
+// 原地显示网络提示，照片控件不重挂载、已选文件保留，再点签到即可重试
+//（服务端没有重复签到，重发不会产生第二份）。对所有 intent 生效：完工
+// 凭证、Variation 等表单同样受益。服务端返回的 403 / 校验错误 / 409 /
+// redirect 原样抛出或返回，行为不变（写法同 worker.identity.tsx，#3082）。
+export async function clientAction({ serverAction }: Route.ClientActionArgs) {
+  return withNetworkError(serverAction);
+}
+
 // action 返回 409 时 React Router 默认不重跑 loader：状态已推进（比如
 // 手机上重复提交）页面还停在旧状态。409 时强制重读（写法同
 // worker.jobs.$jobId.tsx）；400 不重读——表单留在原地显示字段错误。
 export function shouldRevalidate({
+  actionResult,
   actionStatus,
   defaultShouldRevalidate,
 }: ShouldRevalidateFunctionArgs) {
+  // 网络中断（#3133）：中断结果按 200 处理、框架默认会重跑 loader，中断
+  // 还在时 loader 的 .data GET 也失败，整页照样跳 500。返回 false 留在
+  // 原页面，已选照片保留。
+  if (isNetworkErrorResult(actionResult)) {
+    return false;
+  }
   if (actionStatus === 409) {
     return true;
   }
@@ -1919,7 +1938,10 @@ function WarrantyClaimsCard({
 export default function WorkerAssignmentPage() {
   const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, minPhotos, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, warrantyClaims, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, approvedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, pickupMapUrl, dropoffMapUrl, cargoSize, cargoWeightKg, pickedUpAt, assignmentId, canCheckIn, checkInOpensAtText, lateCheckInDeadlineText, noShowAtText, noShowDeduction, noShowAppeal, appealWindowClosed, noShowOverturned, checkInTarget, evidenceTarget, chatHistoryOnly, cancelledByRequester, cancelledCallOutFee, reopened } =
     useLoaderData<typeof loader>();
-  const actionData = useActionData<typeof action>();
+  const actionData = useActionData<typeof clientAction>();
+  // 网络中断（#3133）：签到卡里显示可重试提示；中断结果不带任何业务键，
+  // 下面各处按「对象里有没有这个键」的收窄对它都判否，行为不变。
+  const networkError = isNetworkErrorResult(actionData);
   const submit = useSubmit();
   const navigation = useNavigation();
   const [abandonOpen, setAbandonOpen] = useState(false);
@@ -2698,6 +2720,18 @@ export default function WorkerAssignmentPage() {
                 <p className="text-[13px] text-destructive">{locationError}</p>
               )}
               <p className="text-[13px] text-muted-foreground">{locationHint}</p>
+              {/* 网络中断（#3133）：签到请求失败时留在本卡（不跳错误页），
+                  再点签到即可重试。插在 children 末尾：往前插会让照片控件
+                  换位重挂载、已选照片丢失。 */}
+              {networkError && (
+                <p
+                  role="alert"
+                  data-testid="check-in-network-error"
+                  className="text-[13px] text-destructive"
+                >
+                  {t(lang, "common.error.network")}
+                </p>
+              )}
             </GeoLocatingForm>
           </div>
         </Card>
