@@ -1394,6 +1394,72 @@ describe("/operator/categories/:categoryId action：支付手续费（#3045）",
       expect(saved?.callOutFee).toBe(9000);
     },
   );
+
+  // 互不影响的另一个方向（验收标准 1）：平台服务费改成单独设置、再改回
+  // 跟随全局，已有的支付手续费 custom / off 都不能被改掉。
+  it.each(["custom", "off"] as const)(
+    "财务把平台服务费改成单独设置再改回跟随全局：已有的 paymentFeeMode=%s 原样保留",
+    async (mode) => {
+      const { route, commitLogin } = await loadRoute();
+      const cookie = await loginOperator(commitLogin, "finance");
+      const paymentFields: Record<string, string> =
+        mode === "custom"
+          ? {
+              paymentFeeMode: "custom",
+              paymentFeePercent: "3",
+              paymentFeeFixed: "0.50",
+            }
+          : { paymentFeeMode: "off" };
+
+      const seeded = (await route.action(
+        actionArgs(
+          "plumbing",
+          editForm({ feeMode: "global", ...paymentFields }),
+          { Cookie: cookie },
+        ),
+      )) as Response;
+      expect(seeded.status).toBe(302);
+      const before = await state.repo!.getCategory("plumbing");
+      expect(before?.paymentFeeMode).toBe(mode);
+
+      const toCustom = (await route.action(
+        actionArgs(
+          "plumbing",
+          editForm({
+            feeMode: "custom",
+            feePercent: "6",
+            feeFixed: "0",
+            ...paymentFields,
+          }),
+          { Cookie: cookie },
+        ),
+      )) as Response;
+
+      expect(toCustom.status).toBe(302);
+      const afterCustom = await state.repo!.getCategory("plumbing");
+      expect(afterCustom?.serviceFeeRate).toEqual({ bps: 600, fixed: 0 });
+      expect(afterCustom).not.toHaveProperty("feeFollowsGlobal");
+      expect(afterCustom?.paymentFeeMode).toBe(before?.paymentFeeMode);
+      expect(afterCustom?.paymentFeeRate).toEqual(before?.paymentFeeRate);
+      if (mode === "custom") {
+        expect(afterCustom?.paymentFeeRate).toEqual({ bps: 300, fixed: 50 });
+      }
+
+      const toGlobal = (await route.action(
+        actionArgs(
+          "plumbing",
+          editForm({ feeMode: "global", ...paymentFields }),
+          { Cookie: cookie },
+        ),
+      )) as Response;
+
+      expect(toGlobal.status).toBe(302);
+      const afterGlobal = await state.repo!.getCategory("plumbing");
+      expect(afterGlobal?.feeFollowsGlobal).toBe(true);
+      expect(afterGlobal?.paymentFeeMode).toBe(before?.paymentFeeMode);
+      expect(afterGlobal?.paymentFeeRate).toEqual(before?.paymentFeeRate);
+    },
+  );
 });
 
 /**
