@@ -6275,40 +6275,40 @@ test.describe.serial("主链路", () => {
       const page = await noShowContext.newPage();
       const detailPath = `/worker/jobs/${job.id}`;
 
-      // 1. 原 Worker 打开重新放出的单：有 Grab 按钮，没有本单入口。
+      // 1. 原 Worker 打开重新放出的单（#3062）：loader 事先评估出
+      //    noShowOnThisJob，Grab 按钮直接禁用，提示框出英文文案。
       await login(page, "+642100026591", detailPath);
       const grabButton = page.getByRole("button", { name: "Grab this job" });
-      await expect(grabButton).toBeEnabled();
-
-      // 2. 点 Grab：留在详情页，提示框出 noShowOnThisJob 英文文案，按钮
-      //    仍可用；不生成 Assignment，Job 仍 open。
-      await grabButton.click();
+      await expect(grabButton).toBeDisabled();
       const enAlert = page.getByRole("alert").filter({
         hasText:
           "You were marked a No-show on this job and can't grab it again.",
       });
       await expect(enAlert).toBeVisible();
-      await expect(page).toHaveURL(new RegExp(`${detailPath}$`));
-      await expect(grabButton).toBeEnabled();
+
+      // 2. 绕过禁用按钮直接 POST：仍是 409，不生成 Assignment，Job 仍 open。
+      const forced = await page.evaluate(async (path) => {
+        const response = await fetch(path, {
+          method: "POST",
+          body: new URLSearchParams({ expectedPrice: "1" }),
+        });
+        return response.status;
+      }, detailPath);
+      expect(forced).toBe(409);
       await expect
         .poll(async () => (await assignmentsOnJob()).length)
         .toBe(1);
       expect((await repo.getJob(job.id))?.status).toBe("open");
 
-      // 3. 中文界面再点一次：提示框是中文文案。
+      // 3. 中文界面：按钮同样禁用，提示框是中文文案。
       await switchLang(page, "zh-CN", detailPath);
       const zhGrab = page.getByRole("button", { name: "抢单", exact: true });
-      await expect(zhGrab).toBeEnabled();
-      await zhGrab.click();
+      await expect(zhGrab).toBeDisabled();
       await expect(
         page.getByRole("alert").filter({
           hasText: "你在这张工单上已被判定 No-show（未到场），不能再抢这单。",
         }),
       ).toBeVisible();
-      await expect
-        .poll(async () => (await assignmentsOnJob()).length)
-        .toBe(1);
-      expect((await repo.getJob(job.id))?.status).toBe("open");
 
       // 4. 「我的工单」进行中为空：这张单没有变成他的进行中工单。
       await page.goto("/worker/assignments");
