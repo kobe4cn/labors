@@ -12,6 +12,9 @@ export default {
   "operator.reconciliation.group.payoutPending": "Payouts pending transfer",
   "operator.reconciliation.group.paidOut": "Paid out",
   "operator.reconciliation.group.guarantee": "Guarantee",
+  // Guarantee 组的「已赔付给发单方」合计（#3039）：赔付和 Recovery 等额配对
+  // 记账，组内差异恒为 0，财务从这里读平台垫付退回了多少。
+  "operator.reconciliation.guarantee.paidToRequesters": "Paid to requesters",
   "operator.reconciliation.group.recovery": "Recovery",
   "operator.reconciliation.column.worker": "Worker",
   "operator.reconciliation.column.ledger": "Ledger",

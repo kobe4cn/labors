@@ -136,6 +136,8 @@ function ruleFor(
     dailyCap: 2,
     minIntervalMinutes: 90,
     enabled: false,
+    // 读回总是带值（#3110）：存量规则迁移后都是 custom。
+    slotMode: "custom",
     ...overrides,
   };
 }
@@ -514,6 +516,8 @@ describe("/worker/me/auto-grab action：合法保存", () => {
       dailyCap: 2,
       minIntervalMinutes: 90,
       enabled: false,
+      // 表单 action 保存不带 slotMode（#3110）：新建写默认的 custom。
+      slotMode: "custom",
     });
     // serviceArea 模式成功的 rule 不带 maxDistanceKm 键（与 PG 读回 NULL
     // 的形态一致，#1906 的约定）。

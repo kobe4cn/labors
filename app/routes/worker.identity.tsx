@@ -21,6 +21,8 @@ import type { Route } from "./+types/worker.identity";
 import { requireRole } from "../auth/session.server";
 import { identityStatusFromLatest, WORK_RIGHTS_TYPES } from "../core/identity-verification";
 import { getServerIdentityVerificationStore } from "../core/marketplace.server";
+import { isNetworkErrorResult, withNetworkError } from "../form-network-error";
+import { formResultOf } from "../form-result";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
 import { t, type MessageKey } from "../i18n";
@@ -192,6 +194,14 @@ export async function action({ request }: Route.ActionArgs) {
   return redirect("/worker/identity?submitted=1");
 }
 
+// 网络中断留在原页（#3082，R6 IDV-012）：断网时浏览器 fetch 抛
+// TypeError，整页会跳 root 的 500 错误页、已填内容全部丢失。clientAction
+// 把中断转成 { networkError: true } 结果（shouldRevalidate 配合返回
+// false）；服务端返回的 403 / 校验错误 / redirect 原样抛出，行为不变。
+export async function clientAction({ serverAction }: Route.ClientActionArgs) {
+  return withNetworkError(serverAction);
+}
+
 // action 返回 alreadyPending 时 React Router 默认不重跑 loader：提交已被
 // 另一个标签页推进（两个标签页同时打开本页），页面还停在旧状态（比如
 // 已通过 + 表单）。alreadyPending 与字段校验失败同为 400，不能只看
@@ -205,6 +215,12 @@ export function shouldRevalidate({
   const errors = (actionResult as { errors?: { form?: unknown } } | undefined)?.errors;
   if (errors?.form === "alreadyPending") {
     return true;
+  }
+  // 网络中断（#3082）：clientAction 返回的中断结果按 200 处理、框架默认
+  // 会重跑 loader；中断还在时 loader 的 .data GET 也失败，整页照样跳 500。
+  // 返回 false 留在原页面，已填字段与已选文件保留，再点提交即可重试。
+  if (isNetworkErrorResult(actionResult)) {
+    return false;
   }
   return defaultShouldRevalidate;
 }
@@ -225,7 +241,7 @@ export default function WorkerIdentityPage() {
     submitted,
     workRights,
   } = useLoaderData<typeof loader>();
-  const actionData = useActionData<typeof action>();
+  const actionData = useActionData<typeof clientAction>();
   const navigation = useNavigation();
   const submitting =
     navigation.state === "submitting" && navigation.formMethod === "POST";
@@ -238,7 +254,14 @@ export default function WorkerIdentityPage() {
     workRights.status,
   );
   // action 失败只回错误码（不带提交值），映射到字段下或表单级的文案。
-  const errors: IdentityFormErrors = actionData?.errors ?? {};
+  // actionData 是「字段错误 | 网络中断 | undefined」的联合：按对象形状
+  // 收窄（formResultOf，写法同 form-result.ts）再按 key 读取。
+  const actionResult = formResultOf(actionData);
+  const networkError = actionResult !== undefined && "networkError" in actionResult;
+  const errors: IdentityFormErrors =
+    actionResult !== undefined && "errors" in actionResult
+      ? actionResult.errors
+      : {};
   const errorText = (code: IdentityFormErrors[keyof IdentityFormErrors]) =>
     code === undefined ? undefined : t(lang, `identity.form.error.${code}`);
   // 表单里的联动只在客户端做显示（签发国只在护照件出现、other_visa 禁止
@@ -387,6 +410,17 @@ export default function WorkerIdentityPage() {
                 className="mt-2 text-sm text-muted-foreground"
               >
                 {t(lang, "identity.form.verifiedResubmitHint")}
+              </p>
+            )}
+            {/* 网络中断（#3082）：不跳错误页，已填字段与已选文件都在，
+                再点提交即可重试；本页此时无字段错误，alert 恰好一个。 */}
+            {networkError && (
+              <p
+                role="alert"
+                data-testid="identity-network-error"
+                className="mt-4 text-sm text-destructive"
+              >
+                {t(lang, "common.error.network")}
               </p>
             )}
             <Form method="post" encType="multipart/form-data" className="mt-4">
