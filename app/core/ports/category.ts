@@ -222,7 +222,8 @@ export interface CategoryRepository {
 
   /**
    * 列出全部全局费率排期（#2883，ADR 0033），按 effectiveFrom、createdAt
-   * 升序。每次读库解析（多实例约束：不在进程里缓存配置）。
+   * 升序，并列（同刻同毫秒）时按插入顺序（#3124，FEE-012）。每次读库
+   * 解析（多实例约束：不在进程里缓存配置）。
    */
   listFeeRateSchedules(): Promise<FeeRateSchedule[]>;
   /**

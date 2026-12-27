@@ -19,18 +19,27 @@ import {
 } from "../test/markup";
 
 /** loader 下发的形状（本页只读展示 + 表单预填 + 「不收」勾选框预填；
- *  排期表用空数组）。 */
+ *  排期表默认空数组，可传 pending 行——同毫秒并列用例用）。 */
 function loaderData(
   lang: Lang,
   current: { serviceFee: string; paymentFee: string },
   formPrefill: Record<string, string>,
   formOff: { serviceFeeOff: boolean; paymentFeeOff: boolean },
+  pending: {
+    id: string;
+    effectiveFrom: string;
+    serviceFee: string;
+    paymentFee: string;
+    enteredBy: string;
+    enteredAt: string;
+    superseded: boolean;
+  }[] = [],
 ) {
   return {
     lang,
     saved: false,
     current,
-    pending: [],
+    pending,
     history: [],
     formPrefill,
     formOff,
@@ -261,5 +270,58 @@ describe("operator.fee-rates 渲染（#3041、#3079）", () => {
       false,
     );
     numberInputTag(html, "paymentFeeFixed", "0.50");
+  });
+
+  it("同毫秒并列的待生效两条（FEE-012）：只一条「已被替代」标记、一个撤销表单且指向未替代的那条", () => {
+    // 同刻同毫秒的两条（createdAt 相同）：列表前一条 superseded、后一条不标。
+    const html = renderPage(
+      loaderData(
+        "en",
+        EN_DATA.current,
+        EN_DATA.formPrefill,
+        EN_DATA.formOff,
+        [
+          {
+            id: "tie-a",
+            effectiveFrom: "01/01/2031, 00:00",
+            serviceFee: "5.2% + NZ$0.02",
+            paymentFee: "2.1% + NZ$0.06",
+            enteredBy: "operator-1",
+            enteredAt: "01/12/2030, 00:00",
+            superseded: true,
+          },
+          {
+            id: "tie-b",
+            effectiveFrom: "01/01/2031, 00:00",
+            serviceFee: "5.4% + NZ$0.04",
+            paymentFee: "2.2% + NZ$0.08",
+            enteredBy: "operator-2",
+            enteredAt: "01/12/2030, 00:00",
+            superseded: false,
+          },
+        ],
+      ),
+    );
+
+    // 两行都渲染（费率格按单元格边界各恰好一个；split 按字面串计数，
+    // 费率串里的 + 不是正则元字符）。
+    const cells = (text: string) => html.split(`>${text}<`).length - 1;
+    expect(cells("5.2% + NZ$0.02")).toBe(1);
+    expect(cells("5.4% + NZ$0.04")).toBe(1);
+    expect(cells("2.1% + NZ$0.06")).toBe(1);
+    expect(cells("2.2% + NZ$0.08")).toBe(1);
+    // 「已被替代」标记恰好一个（按标记元素断言，不在整页搜串，#1101）。
+    const badges = [
+      ...html.matchAll(/<span[^>]*>Superseded<\/span>/g),
+    ].length;
+    expect(badges).toBe(1);
+    // 撤销表单恰好一个，hidden id 指向未替代的 tie-b（弱化行不给表单）。
+    const revokeButtons = [
+      ...html.matchAll(/<button[^>]*>\s*Revoke\s*<\/button>/g),
+    ].length;
+    expect(revokeButtons).toBe(1);
+    const revokeIds = inputTagsByName(html, "id");
+    expect(revokeIds).toHaveLength(1);
+    expect(revokeIds[0]).toContain('value="tie-b"');
   });
 });

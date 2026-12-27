@@ -2205,7 +2205,9 @@ export const autoGrabConfig = pgTable(
  * 时间，先当审计依据，Audit Log（ADR 0027）上线后再补写。初始行由
  * 迁移写入（drizzle/0101，与 DEFAULT_FEE_RATES 一致），created_by 可空
  * （NULL 即初始行，表示「系统」），按票面不加外键。范围由命令层校验
- * （core/fee-rates.ts），这里只兜底 ≥ 0。
+ * （core/fee-rates.ts），这里只兜底 ≥ 0。seq 是 identity 序号（#3124，
+ * FEE-012）：同刻同毫秒并列时的最后次序键，Postgres 自动生成，追加
+ * 时不写这一列，已有行加列时自动回填。
  */
 export const feeRateSchedules = pgTable(
   "fee_rate_schedules",
@@ -2218,15 +2220,17 @@ export const feeRateSchedules = pgTable(
     paymentFeeFixed: integer("payment_fee_fixed").notNull(),
     createdBy: text("created_by"),
     createdAt: at("created_at"),
+    seq: bigint("seq", { mode: "number" }).generatedAlwaysAsIdentity(),
   },
   (table) => [
     check("fee_rate_schedules_service_fee_bps_check", sql`${table.serviceFeeBps} >= 0`),
     check("fee_rate_schedules_service_fee_fixed_check", sql`${table.serviceFeeFixed} >= 0`),
     check("fee_rate_schedules_payment_fee_bps_check", sql`${table.paymentFeeBps} >= 0`),
     check("fee_rate_schedules_payment_fee_fixed_check", sql`${table.paymentFeeFixed} >= 0`),
-    index("fee_rate_schedules_effective_from_created_at_idx").on(
+    index("fee_rate_schedules_effective_from_created_at_seq_idx").on(
       table.effectiveFrom,
       table.createdAt,
+      table.seq,
     ),
   ],
 );
