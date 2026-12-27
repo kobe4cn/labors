@@ -685,6 +685,51 @@ describe("迁移白名单只放行 0102 的那一句 UPDATE（#2884，仍是默�
   });
 });
 
+describe("迁移白名单只放行 0112 的两句回填 UPDATE（#3151，边界已过的存量行视为已推）", () => {
+  const favorite =
+    'UPDATE "job_open_phases" SET "favorite_pushed_at" = "favorite_until" WHERE "favorite_until" <= now();';
+  const priority =
+    'UPDATE "job_open_phases" SET "priority_pushed_at" = "priority_until" WHERE "priority_until" <= now();';
+
+  it("两句在 0112_ 文件里放行", () => {
+    expect(
+      forbiddenIn("0112_anything.sql", `${favorite}--> statement-breakpoint\n${priority}`),
+    ).toEqual([]);
+  });
+
+  it("同一句换一个文件名就失败", () => {
+    for (const sql of [favorite, priority]) {
+      const violations = forbiddenIn("0113_next_one.sql", sql);
+      expect(violations.length).toBeGreaterThan(0);
+      expect(violations.join("；")).toContain("UPDATE");
+    }
+  });
+
+  it("去掉 WHERE、改写别的列或交叉列都失败", () => {
+    for (const sql of [
+      favorite.replace(' WHERE "favorite_until" <= now()', ""),
+      favorite.replace('"favorite_pushed_at" =', '"favorite_until" ='),
+      favorite.replace('= "favorite_until" WHERE', '= "priority_until" WHERE'),
+    ]) {
+      expect(forbiddenIn("0112_anything.sql", sql).length).toBeGreaterThan(0);
+    }
+  });
+
+  it("真实的 0112 迁移确实依赖白名单：两句 UPDATE 都在加列之后", () => {
+    const files = migrationFiles().filter((name) => name.startsWith("0112_"));
+    expect(files, "drizzle/ 下应有且只有一个 0112_ 迁移").toHaveLength(1);
+    const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
+    expect(forbiddenIn(files[0], sql)).toEqual([]);
+    expect(
+      forbiddenIn("0099_not_whitelisted.sql", sql).length,
+    ).toBeGreaterThan(0);
+    expect(sql.match(/UPDATE/g)).toHaveLength(2);
+    expect(sql.indexOf("UPDATE")).toBeGreaterThan(
+      sql.indexOf('ADD COLUMN "priority_pushed_at"'),
+    );
+  });
+});
+
 describe("audit_log 迁移：只插入触发器与保存期限注释（#3098）", () => {
   const files = migrationFiles().filter((name) => name.startsWith("0107_"));
 
