@@ -21631,7 +21631,8 @@ test.describe.serial("主链路", () => {
       if (page.url().includes("/login")) {
         await login(page, WORKER2_PHONE, "/worker/jobs");
       }
-      const card = page.locator(`a[href="/worker/jobs/${job.id}"]`);
+      // 抢单页分页后（#3089）共用库里的单可能超过一页：逐页找到本单所在页。
+      const card = await gotoOpenJobCard(page, job.id);
       await expect(card).toHaveCount(1);
       await card.click();
       await expect(page).toHaveURL(new RegExp(`/worker/jobs/${job.id}$`));
