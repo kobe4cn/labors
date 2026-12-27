@@ -34,6 +34,8 @@ import { FakeNotifier } from "../app/core/fakes";
 import { noShowRule } from "../app/core/no-show-rule";
 import type { Assignment, GeoFix } from "../app/core/ports";
 import { PostgresIdentityVerificationStore } from "../app/db/postgres-identity-verification-store";
+import { PostgresNotifier } from "../app/db/postgres-notifier";
+import { GUARANTEE_PAYOUT_MEMO_PREFIX } from "../app/core/guarantee-refund";
 import {
   formatCheckInOpensAt,
   formatDateTime,
@@ -28792,5 +28794,152 @@ test.describe.serial("主链路", () => {
     } finally {
       await context.close();
     }
+  });
+
+  // #3038（票面 Browser check 的沉淀）：发单方详情页质保区块显示 Guarantee
+  // 赔付金额与退款状态。造数：另建 Worker（不动 worker-1 的收入与 Payout
+  // 断言），两张单各走真实命令层到已验收，Claim 直插 guaranteed（运营
+  // Guarantee 裁决的页面流程由 #2106 等用例覆盖）。赔付照真实记账记一对
+  // 账：GUARANTEE → REQUESTER（新格式 memo）与 RECOVERY:<w> → GUARANTEE，
+  // GUARANTEE 净额恒为 0（#334 用例同款，免得带红后面的对账断言）。网关
+  // 退款直写库（写法同 #2371）：一张 succeeded、一张 pending；succeeded
+  // 那张再落一条 jobRefunded 站内通知（派发器发通知已由 refund-dispatch
+  // 单测覆盖）。requester-1 从导航「My jobs」点进 succeeded 那张：显示
+  // 「Refunded NZ$10.00 under the Guarantee」和「Refunded to original
+  // payment method」；pending 那张显示「Refund processing」、不出现已退
+  // 回；zh-CN 两行都是中文；点开通知落到 succeeded 那张的详情页（点开即
+  // 已读，未读数不漏给后面的用例）。
+  test("requester-1 从 My jobs 进详情页：guaranteed 的 Claim 显示 Guarantee 赔付金额与退款状态（已退回 / 处理中，en / zh-CN），jobRefunded 通知落到详情页（#3038）", async () => {
+    const claimWorker = await repo.createUser({
+      phone: "+64210030380",
+      role: "worker",
+    });
+    const payout = assertCents(1000);
+    const seedGuaranteed = async (
+      title: string,
+      claimId: string,
+      refundStatus: "succeeded" | "pending",
+    ): Promise<string> => {
+      const job = await publishE2eJob("requester-1", title);
+      const assignment = await grabAndCheckIn(claimWorker.id, job.id);
+      await submitEvidence(claimWorker.id, assignment.id);
+      await acceptAssignment("requester-1", assignment.id);
+      await pool.query(
+        `insert into warranty_claims
+           (id, assignment_id, job_id, requester_id, worker_id, description,
+            status, raised_at)
+         values
+           ($1, $2, $3, 'requester-1', $4,
+            '{"text":"Tap still leaks","lang":"en"}'::jsonb, 'guaranteed', now())`,
+        [claimId, assignment.id, job.id, claimWorker.id],
+      );
+      const now = new Date();
+      const entry = await repo.appendLedgerEntry({
+        at: now,
+        from: "GUARANTEE",
+        to: "REQUESTER:requester-1",
+        amount: payout,
+        jobId: job.id,
+        memo: `${GUARANTEE_PAYOUT_MEMO_PREFIX}${claimId}`,
+      });
+      await repo.appendLedgerEntry({
+        at: now,
+        from: `RECOVERY:${claimWorker.id}`,
+        to: "GUARANTEE",
+        amount: payout,
+        jobId: job.id,
+        memo: `Recovery for warranty claim ${claimId}`,
+      });
+      const reference = `re_e2e3038_${refundStatus}_${Date.now()}`;
+      await repo.recordGatewayRefund({
+        ledgerEntryId: entry.id,
+        jobId: job.id,
+        paymentIntentId: "pi_e2e3038",
+        amount: payout,
+        reference,
+        createdAt: now,
+      });
+      await repo.recordGatewayRefundEvent({
+        refundId: reference,
+        paymentIntentId: "pi_e2e3038",
+        amount: payout,
+        origin: "platform",
+        status: refundStatus,
+        at: now,
+      });
+      return job.id;
+    };
+    const refundedTitle = "E2E guarantee refunded job";
+    const refundedJobId = await seedGuaranteed(
+      refundedTitle,
+      "e2e-wc-3038-refunded",
+      "succeeded",
+    );
+    const pendingTitle = "E2E guarantee pending job";
+    const pendingJobId = await seedGuaranteed(
+      pendingTitle,
+      "e2e-wc-3038-pending",
+      "pending",
+    );
+    await new PostgresNotifier(pool).publish("requester-1", {
+      kind: "jobRefunded",
+      jobId: refundedJobId,
+    });
+
+    const page = requesterPage!;
+    await page.goto("/requester/jobs");
+    if (page.url().includes("/login")) {
+      await login(page, REQUESTER_PHONE, "/requester/jobs");
+    }
+    const warrantyCardOf = (name: string) =>
+      page
+        .getByRole("heading", { level: 2, name, exact: true })
+        .locator("..");
+    const amountText = "Refunded NZ$10.00 under the Guarantee";
+    const refundedText = "Refunded to original payment method";
+    const processingText = "Refund processing";
+
+    // 1. 导航「My jobs」→ 列表里点进 succeeded 那张。
+    await clickNav(page, /^Requester main navigation$/, /^My jobs$/);
+    await expect(page).toHaveURL(/\/requester\/jobs$/);
+    await page.getByRole("link", { name: refundedTitle, exact: true }).click();
+    const refundedUrl = `/requester/jobs/${refundedJobId}`;
+    await expect(page).toHaveURL(refundedUrl);
+    const card = warrantyCardOf("Warranty");
+    await expect(card.getByText(amountText, { exact: true })).toHaveCount(1);
+    await expect(card.getByText(refundedText, { exact: true })).toBeVisible();
+    await expect(card.getByText(processingText, { exact: true })).toHaveCount(0);
+
+    // 2. pending 那张：状态行是处理中，不出现已退回。
+    await clickNav(page, /^Requester main navigation$/, /^My jobs$/);
+    await page.getByRole("link", { name: pendingTitle, exact: true }).click();
+    await expect(page).toHaveURL(`/requester/jobs/${pendingJobId}`);
+    await expect(card.getByText(amountText, { exact: true })).toHaveCount(1);
+    await expect(card.getByText(processingText, { exact: true })).toBeVisible();
+    await expect(page.getByText(refundedText)).toHaveCount(0);
+
+    // 3. zh-CN：金额行与状态行都是中文（看完切回 en）。
+    await switchLang(page, "zh-CN", `/requester/jobs/${pendingJobId}`);
+    const zhCard = warrantyCardOf("质保");
+    await expect(
+      zhCard.getByText("已由平台兜底赔付 NZ$10.00", { exact: true }),
+    ).toBeVisible();
+    await expect(zhCard.getByText("退款处理中", { exact: true })).toBeVisible();
+    await page.goto(refundedUrl);
+    await expect(
+      zhCard.getByText("已退回原支付方式", { exact: true }),
+    ).toBeVisible();
+    await expect(page.getByText(amountText)).toHaveCount(0);
+    await switchLang(page, "en", refundedUrl);
+    await expect(card.getByText(amountText, { exact: true })).toBeVisible();
+
+    // 4. 站内通知：jobRefunded 那条点开落到 succeeded 那张的详情页。
+    await page.goto("/requester/notifications");
+    await page
+      .getByRole("button")
+      .filter({ hasText: `Refund for job "${refundedTitle}"` })
+      .click();
+    await expect(page).toHaveURL(refundedUrl);
+    await expect(card.getByText(refundedText, { exact: true })).toBeVisible();
   });
 });
