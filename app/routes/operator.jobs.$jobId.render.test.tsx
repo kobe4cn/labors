@@ -483,6 +483,85 @@ describe("/operator/jobs/:jobId 渲染：取消事件（#2824）", () => {
   });
 });
 
+// R5-03（#3023）：验收与打回行的渲染。行内容仍在服务端拼好，这里断言
+// 表格把三类新行（打回 / 验收 / 带发布人的重新放出）按元素渲染出来；
+// 事件种类到文案键的映射由路由 loader 的单测与 e2e 覆盖。
+describe("/operator/jobs/:jobId 渲染：验收与打回事件（R5-03，#3023）", () => {
+  it("en：打回、验收行与自动验收标注、重新放出的发布人按元素渲染", () => {
+    const html = render({
+      events: [
+        {
+          label: "Rework requested",
+          time: "9 Jan 2027, 7:00 pm",
+          person: "Worker 2",
+          detail: null,
+        },
+        {
+          label: "Accepted",
+          time: "12 Jan 2027, 9:00 am",
+          person: "System",
+          detail: "Auto-accepted",
+        },
+        {
+          label: "Accepted",
+          time: "10 Jan 2027, 9:00 am",
+          person: "Requester 1",
+          detail: null,
+        },
+        {
+          label: "Reopened for grabbing",
+          time: "3 Jan 2027, 7:00 pm",
+          person: "Requester 1",
+          detail: null,
+        },
+      ],
+    });
+    const section = sectionHtmlByTitle(html, "Events");
+    expect(section).toBeDefined();
+    expect(section).toContain(">Rework requested</td>");
+    expect(section).toContain(">Accepted</td>");
+    expect(section).toContain(">System</td>");
+    expect(section).toContain(">Auto-accepted</td>");
+    expect(section).toContain(">Requester 1</td>");
+    // 自动验收的详情标注在验收行上；手动验收行详情列是占位。
+    expect(section).toContain(">—</span>");
+  });
+
+  it("zh：验收 / 自动验收 / 打回按元素渲染", () => {
+    const html = render({
+      lang: "zh-CN",
+      events: [
+        {
+          label: "打回",
+          time: "2027年1月9日 19:00",
+          person: "李四",
+          detail: null,
+        },
+        {
+          label: "验收",
+          time: "2027年1月12日 09:00",
+          person: "系统",
+          detail: "自动验收",
+        },
+        {
+          label: "重新放出",
+          time: "2027年1月10日 18:00",
+          person: "张三",
+          detail: null,
+        },
+      ],
+    });
+    const section = sectionHtmlByTitle(html, "事件记录");
+    expect(section).toBeDefined();
+    expect(section).toContain(">打回</td>");
+    expect(section).toContain(">验收</td>");
+    expect(section).toContain(">系统</td>");
+    expect(section).toContain(">自动验收</td>");
+    expect(section).toContain(">重新放出</td>");
+    expect(section).toContain(">张三</td>");
+  });
+});
+
 // #3024：Dispute 与返修事件的渲染。行（label / time / person / detail）
 // 仍由 loader 拼好，这里断言两类新行按元素渲染：事件名在事件列、相关人
 // 在相关人列（没有操作人的系统行显示「System / 系统」）。中英各一例。
