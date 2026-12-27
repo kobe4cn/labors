@@ -17107,4 +17107,28 @@ describe("/requester/jobs/:jobId action：补写审计（#3105）", () => {
       subject: { type: "user", id: "worker-1" },
     });
   });
+
+  it("Organization 的单 重新放出时快照里找不到原 Assignment：fail-closed，409 conflict，不调命令（单仍 grabbed、reopenedAt 不存在），0 条审计", async () => {
+    const seeded = await seedOrgCase("reopen");
+    const repo = workerRouteState.repo!;
+    const jobId = (await repo.getAssignment(seeded.assignmentId))!.jobId;
+    // 只让 action 的归属门快照（loadRequesterJobAccess 的 listAssignments）
+    // 读不到这条 Assignment；命令层自己的读取仍走真实存储——模拟快照与
+    // 存储不一致时命令本可成功、审计却拿不到对象的情形。
+    const realList = repo.listAssignments.bind(repo);
+    vi.spyOn(repo, "listAssignments").mockImplementationOnce(async () =>
+      (await realList()).filter((a) => a.id !== seeded.assignmentId),
+    );
+
+    const result = await runAction(seeded.requesterJobDetail, seeded.post());
+
+    expect(result.status).toBe(409);
+    expect(result.body).toEqual({ conflict: true, intent: "reopen" });
+    const stuck = (await repo.getJob(jobId))!;
+    expect(stuck.status).toBe("grabbed");
+    expect(stuck.reopenedAt).toBeUndefined();
+    const { rows, total } = await auditList();
+    expect(total).toBe(0);
+    expect(rows).toEqual([]);
+  });
 });

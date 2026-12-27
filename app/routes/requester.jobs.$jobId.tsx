@@ -2208,23 +2208,32 @@ export async function action({ request, params }: Route.ActionArgs) {
       newEnd = parsed;
     }
     // No-show 的 Withdrawal 不算 Abandonment，原记录仍是当前 Assignment，
-    // 作为审计的对象；快照里找不到就不写条目（空数组）。
+    // 作为审计的对象。审计 fail-closed：Organization 的单在快照里找不到
+    // 原 Assignment 时不调命令，按冲突口径 409——不能放出成功却漏写审计。
+    // 个人单不写审计，不受此限，照常交给命令层判。
     const original = currentAssignmentForJob(assignments, job.id);
+    if (onBehalfOf !== undefined && original === undefined) {
+      return editConflictData("reopen");
+    }
     try {
       await auditedIfOrg(
         onBehalfOf,
-        (orgId) =>
-          original === undefined
-            ? []
-            : [
-                workerAuditEntry(
-                  user.id,
-                  "noShow.reopen",
-                  original.workerId,
-                  original.id,
-                  orgId,
-                ),
-              ],
+        (orgId) => {
+          // 上面已按 409 挡住，这里只为类型收窄；万一走到也是抛错
+          //（runAudited 回滚、不写 0 条），不静默放行。
+          if (original === undefined) {
+            throw new Error("noShow.reopen audit: original assignment missing");
+          }
+          return [
+            workerAuditEntry(
+              user.id,
+              "noShow.reopen",
+              original.workerId,
+              original.id,
+              orgId,
+            ),
+          ];
+        },
         () => commands.reopenAfterNoShow(job.id, { onBehalfOf }, newEnd),
       );
       return redirect(`/requester/jobs/${params.jobId}`);
