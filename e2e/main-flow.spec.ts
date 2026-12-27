@@ -25669,6 +25669,164 @@ test.describe.serial("主链路", () => {
     ).toBe(403);
   });
 
+  // WAR-015（#3121，票面 Browser check 的沉淀）：提交退款裁决按该 Job
+  // 剩余的 Guarantee 额度校验。造数走真实命令层：Job 改价到 NZ$100，验收
+  // 后第一张 Claim 被拒、财务另派 worker-2 返修费 NZ$30、提交并由
+  // requester-1 确认（Guarantee 已付 30）；第二张 Claim 被拒后发起质保期
+  // Dispute。普通运营从 Dispute 列表进证据页：退款 70.01 → 400 金额错误
+  //（中英文文案都说剩余额度）、裁决未落库；70.00 → 待财务确认；财务确认
+  // 后结案、Claim guaranteed。
+  test("质保期 Dispute 退款裁决按剩余 Guarantee 额度校验：同 Job 已付返修费 30（Job NZ$100），普通运营提交 70.01 报金额错误、记录不变，70.00 进待财务确认，财务确认后结案、Claim guaranteed（#3121）", async ({
+    browser,
+  }) => {
+    const claimWorker = await repo.createUser({
+      phone: "+64210000221",
+      role: "worker",
+    });
+    const jobTitle = "E2E warranty dispute remaining guarantee";
+    const job = await publishE2eJob("requester-1", jobTitle);
+    await changeE2eJobPrice("requester-1", job.id, 10000);
+    const assignment = await grabAndCheckIn(claimWorker.id, job.id);
+    await submitEvidence(claimWorker.id, assignment.id);
+    await acceptAssignment("requester-1", assignment.id);
+    const facade = warrantyClaims();
+    const firstClaim = await raiseWarrantyClaim(
+      "requester-1",
+      assignment.id,
+      "The gate latch is loose",
+    );
+    await refuseWarrantyClaim(claimWorker.id, firstClaim.id);
+    await facade.assignRepair("operator-1", firstClaim.id, "worker-2", "30");
+    await facade.submitAssignedRepair("worker-2", firstClaim.id);
+    await facade.confirm("requester-1", firstClaim.id);
+    const claim = await raiseWarrantyClaim(
+      "requester-1",
+      assignment.id,
+      "The gate latch is loose again",
+    );
+    await refuseWarrantyClaim(claimWorker.id, claim.id);
+    await raiseE2eWarrantyDisputeWithPhoto(
+      "requester-1",
+      claim.id,
+      "The worker refused the second repair.",
+    );
+    const evidenceUrl = `/operator/disputes/warranty/${claim.id}`;
+    const verdictOf = async () =>
+      (
+        await pool.query<{
+          verdict_kind: string | null;
+          resolved_at: Date | null;
+        }>(
+          `select verdict_kind, resolved_at from warranty_disputes where claim_id = $1`,
+          [claim.id],
+        )
+      ).rows;
+    const remainingError =
+      "Enter a refund amount above NZ$0 and no more than the remaining Guarantee allowance for this job (refunds already paid and repair fees are deducted).";
+
+    const generalPhone = "+64210000222";
+    await repo.createUser({
+      phone: generalPhone,
+      role: "operator",
+      operatorPermission: "general",
+    });
+    const generalContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const general = await generalContext.newPage();
+      await login(general, generalPhone, "/operator/disputes");
+      const row = general
+        .getByRole("row")
+        .filter({ has: general.getByRole("link", { name: jobTitle, exact: true }) });
+      await expect(row).toHaveCount(1);
+      await row.getByRole("link", { name: jobTitle, exact: true }).click();
+      await expect(general).toHaveURL(new RegExp(`${evidenceUrl}$`));
+      const verdictRows = rowsOf(cardOf(general, "Ruling status"));
+      await expect(cell(verdictRows, "Status")).toHaveText(/^Not ruled$/);
+
+      // 1. 退款 70.01（剩余额度 100 − 30 = 70）：POST 回 400，金额字段出
+      //    剩余额度文案、aria-invalid，裁决区仍 Not ruled，库里未落裁决。
+      const form = general.getByTestId("warranty-verdict-form");
+      await form.getByRole("radio", { name: "Refund" }).check();
+      const amount = form.getByRole("textbox", { name: "Refund amount (NZD)" });
+      await amount.fill("70.01");
+      const rejected = general.waitForResponse(
+        (response) =>
+          response.request().method() === "POST" &&
+          response.url().includes(evidenceUrl),
+      );
+      await form.getByRole("button", { name: "Submit ruling" }).click();
+      expect((await rejected).status()).toBe(400);
+      await expect(form.getByText(remainingError, { exact: true })).toBeVisible();
+      await expect(amount).toHaveAttribute("aria-invalid", "true");
+      await expect(cell(verdictRows, "Status")).toHaveText(/^Not ruled$/);
+      expect(await verdictOf()).toEqual([
+        { verdict_kind: null, resolved_at: null },
+      ]);
+
+      // zh-CN：同样 70.01，错误文案说「本单剩余 Guarantee 额度」，说明
+      // 行含「剩余的 Guarantee 额度」。看完切回 en。
+      await switchLang(general, "zh-CN", evidenceUrl);
+      const zhForm = general.getByTestId("warranty-verdict-form");
+      await zhForm.getByRole("radio", { name: "退款" }).check();
+      await zhForm.getByRole("textbox", { name: "退款金额（NZD）" }).fill("70.01");
+      await zhForm.getByRole("button", { name: "提交裁决" }).click();
+      await expect(
+        zhForm.getByText(
+          "退款金额请填大于 NZ$0、且不超过本单剩余 Guarantee 额度（已扣除已赔付与返修费）的数字。",
+          { exact: true },
+        ),
+      ).toBeVisible();
+      await expect(zhForm.getByText(/剩余的 Guarantee 额度/)).toBeVisible();
+      expect(await verdictOf()).toEqual([
+        { verdict_kind: null, resolved_at: null },
+      ]);
+      await switchLang(general, "en", evidenceUrl);
+
+      // 2. 恰等于剩余额度 70.00：待财务确认、NZ$70.00，表单消失。
+      await form.getByRole("radio", { name: "Refund" }).check();
+      await amount.fill("70.00");
+      await form.getByRole("button", { name: "Submit ruling" }).click();
+      await expect(cell(verdictRows, "Status")).toHaveText(
+        /^Pending finance confirmation$/,
+      );
+      await expect(cell(verdictRows, "Refund amount")).toHaveText(
+        /^NZ\$70\.00$/,
+      );
+      await expect(form).toHaveCount(0);
+    } finally {
+      await generalContext.close();
+    }
+
+    // 3. 财务（operator-1，复用 operatorPage；单跑时补登）确认：结案，
+    //    Claim 状态 Refunded under the Guarantee（guaranteed）。
+    const operator = operatorPage!;
+    await operator.goto("/operator/categories");
+    const financeTag = operator.getByText("Finance", { exact: true });
+    if (operator.url().includes("/login") || !(await financeTag.isVisible())) {
+      await login(operator, "+64210000004", "/operator/categories");
+      await operator.goto("/operator/categories");
+    }
+    await expect(financeTag).toBeVisible();
+    await operator.goto(evidenceUrl);
+    const financeRows = rowsOf(cardOf(operator, "Ruling status"));
+    await expect(cell(financeRows, "Status")).toHaveText(
+      /^Pending finance confirmation$/,
+    );
+    const confirm = operator.getByRole("button", { name: "Confirm ruling" });
+    await expect(confirm).toHaveCount(1);
+    await confirm.click();
+    await expect(cell(financeRows, "Status")).toHaveText(/^Resolved$/);
+    await expect(confirm).toHaveCount(0);
+    await expect(
+      cell(rowsOf(cardOf(operator, "Claim")), "Claim status"),
+    ).toHaveText(/^Refunded under the Guarantee$/);
+    await expect
+      .poll(async () => (await facade.getForOperator(claim.id))?.claim.status)
+      .toBe("guaranteed");
+  });
+
   // 质保期 Dispute 3b（#2026，#1336 拆 2/3，票面 Browser check 的沉淀）：
   // Claim 详情页进入质保期 Dispute 证据页。造数走真实命令层（同 #2025 的
   // 用例，换一套手机号和 Job 标题）：两张验收过的 Job 各发起 Claim、原
