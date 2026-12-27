@@ -585,6 +585,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "已由平台兜底赔付 {amount}",
   "requester.jobDetail.warranty.guaranteeRefund.refunded": "已退回原支付方式",
   "requester.jobDetail.warranty.guaranteeRefund.processing": "退款处理中",
+  // #3059：原路退款失败、财务已登记线下转账后的兜底通道。
+  "requester.jobDetail.warranty.guaranteeRefund.offlineTransferred":
+    "已通过线下转账退回",
   "requester.jobDetail.warranty.status.recoveryEscalated": "Recovery 追偿已升级",
   "requester.jobDetail.warranty.status.reassigned": "已改派其他工人返修",
   // #1595：另派的新 Worker 已提交返修，等 Requester 确认。
