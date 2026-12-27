@@ -58,11 +58,13 @@ export interface SmsNotifierDeps {
   /**
    * 环境事务的提交后回调（#3237，生产由组合根传 db 的 afterCommit）：
    * 传了就把 sendSms 交给它——runAudited 里的 publish，短信延迟到事务
-   * 提交后才发，回滚则不发（短信离开平台，回滚撤不回来）。不传时立即
+   * 提交后才发，回滚则不发（短信离开平台，回滚撤不回来）。publish 会
+   * await 它的返回值：不在事务里时实现应立即执行并返回执行的 Promise，
+   * publish 照旧等短信发完才返回（不能 fire-and-forget）。不传时立即
    * 发（行为同 #647）。core 只依赖 ports，本模块不 import db，钩子靠
    * 构造参数注入。
    */
-  deferUntilCommit?: (fn: () => Promise<void>) => void;
+  deferUntilCommit?: (fn: () => Promise<void>) => Promise<void> | void;
 }
 
 export class SmsNotifier implements Notifier {
@@ -128,7 +130,7 @@ export class SmsNotifier implements Notifier {
       if (this.deps.deferUntilCommit === undefined) {
         await sendSms();
       } else {
-        this.deps.deferUntilCommit(sendSms);
+        await this.deps.deferUntilCommit(sendSms);
       }
     } catch (error) {
       this.logSmsFailure(event, error);

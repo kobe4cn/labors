@@ -19,9 +19,11 @@ import * as schema from "./schema";
  * 提交后回调（#3237）：离开平台的动作（短信等）不能在事务里做——事务
  * 回滚后撤不回来，用户会收到「操作成功」的短信但操作实际没发生。用
  * afterCommit(fn) 注册，runAudited 在事务提交成功后逐个执行；事务抛错
- * 回滚则整队丢弃。不在环境事务里注册时立即执行，行为与没有环境事务时
- * 一致。已知边界：事务里的 store 会再开 savepoint（如 PostgresRepository
- * 的 pg_notify 包一层那种），在 savepoint 里注册的回调即使 savepoint
+ * 回滚则整队丢弃。不在环境事务里注册时立即执行并返回执行的 Promise，
+ * 由调用方 await 到回调跑完，行为与没有环境事务时一致（不能
+ * fire-and-forget：Web 进程不能有跨请求的后台任务，scheduler 优雅退出
+ * 也只等 await 链上的工作）。已知边界：事务里的 store 会再开
+ * savepoint（如 PostgresRepository 的 pg_notify 包一层那种），在 savepoint 里注册的回调即使 savepoint
  * 回滚、外层提交也照样执行——可接受，注册方自己保证回调在 savepoint
  * 回滚时无害。
  */
@@ -60,18 +62,20 @@ export function currentAmbientTx(): Db | undefined {
 
 /**
  * 注册事务提交后执行的回调：在环境事务里就入队（由 runAudited 在提交
- * 成功后执行）；不在环境事务里就立即执行。错误一律只记日志（错误名）：
- * 通知类失败不冒给调用方，也不能反过来拖垮已提交的业务结果。
+ * 成功后执行），返回已 resolve 的 Promise；不在环境事务里就立即执行，
+ * 返回的 Promise 在回调跑完后才 resolve，调用方必须 await 它——不能
+ * fire-and-forget（Web 进程不能有跨请求的后台任务）。错误一律只记日志
+ * （错误名），返回的 Promise 不会 reject：通知类失败不冒给调用方，也
+ * 不能反过来拖垮已提交的业务结果。
  */
-export function afterCommit(fn: AfterCommitCallback): void {
+export function afterCommit(fn: AfterCommitCallback): Promise<void> {
   const store = storage.getStore();
   if (store === undefined) {
-    // 不在环境事务里：立即执行。回调在当前异步链路上同步起跑，不是
-    // 跨请求的后台任务（多实例约定）
-    void runAfterCommitCallbacks([fn]);
-    return;
+    // 不在环境事务里：立即执行，交给调用方 await 到回调跑完
+    return runAfterCommitCallbacks([fn]);
   }
   store.callbacks.push(fn);
+  return Promise.resolve();
 }
 
 /**

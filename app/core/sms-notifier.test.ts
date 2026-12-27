@@ -1169,4 +1169,32 @@ describe("SmsNotifier deferUntilCommit（#3237）", () => {
       { kind: "newJobAvailable", jobId: "job-1" },
     ]);
   });
+
+  it("deferUntilCommit 立即执行并返回 Promise（不在环境事务里）：publish 等短信发完才 resolve", async () => {
+    // 真异步的短信渠道：先让出 10ms 再记录，fire-and-forget 时 publish
+    // 返回那一刻 sent 还是空的
+    const sent: Array<{ phone: string; message: string }> = [];
+    const sms: SmsSender = {
+      sendSms: async (phone, message) => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        sent.push({ phone, message });
+      },
+    };
+    const repo = new InMemoryRepository();
+    const notifier = new SmsNotifier({
+      inner: new FakeNotifier(),
+      sms,
+      users: repo,
+      clock: new FakeClock(NOW),
+      deferUntilCommit: (fn) => fn(),
+    });
+    await repo.createUser({ id: "worker-1", phone: PHONE, role: "worker" });
+
+    await notifier.publish("worker-1", {
+      kind: "newJobAvailable",
+      jobId: "job-1",
+    });
+
+    expect(sent).toEqual([{ phone: PHONE, message: EN }]);
+  });
 });

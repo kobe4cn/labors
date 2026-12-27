@@ -13361,8 +13361,17 @@ describePg("PostgresNotifier（#538）", () => {
     expect(audit.rows[0]!.n).toBe(0);
   });
 
-  it("不在 runAudited 里经 SmsNotifier publish：短信照旧立即发（#3237 验收 1③）", async () => {
-    const sms = new FakeSmsSender();
+  it("不在 runAudited 里经 SmsNotifier publish：短信照旧立即发，publish 等短信发完才返回（#3237 验收 1③）", async () => {
+    // 真异步的短信渠道：sendSms 先让出 10ms 再记录。FakeSmsSender 在第一个
+    // await 之前就同步 push，fire-and-forget 也会是绿的，证明不了 publish
+    // 等到了短信发完
+    class SlowSmsSender extends FakeSmsSender {
+      override async sendSms(phone: string, message: string): Promise<void> {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        await super.sendSms(phone, message);
+      }
+    }
+    const sms = new SlowSmsSender();
     const smsNotifier = smsNotifierOver(sms);
     const worker = await new PostgresRepository(pool).createUser({
       phone: SMS_PHONE,
@@ -13393,10 +13402,10 @@ describePg("PostgresNotifier（#538）", () => {
             kind: "jobGrabbed",
             jobId: "job-1",
           });
-          afterCommit(() => {
+          await afterCommit(() => {
             throw new Error("同步抛错");
           });
-          afterCommit(async () => {
+          await afterCommit(async () => {
             throw new Error("异步抛错");
           });
           return "done";
