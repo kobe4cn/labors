@@ -31,6 +31,7 @@ import type {
 } from "./ports";
 import type { NewPayoutLineResult, PayoutLineResult } from "./ports/payout";
 import type { Cents } from "./money";
+import { parseStrictText } from "./text-fields";
 
 /** 银行流水号长度上限（UTF-16 码元数，去掉首尾空白后算）。 */
 export const MAX_BANK_REFERENCE_LENGTH = 50;
@@ -133,13 +134,13 @@ const BANK_REFERENCE_INVISIBLE_CHARS = new RegExp(
 );
 
 /**
- * 校验失败原因（外部输入）：非字符串、含控制字符、trim 后为空、trim 后
- * 超过 MAX_REJECTION_REASON_LENGTH 都抛 invalid_reason，返回 trim 后的
- * 入库值。单行文本，写法对齐 parseRecoveryReason（长度上限与打回理由
- * 共用同一常量）；NUL 进 PostgreSQL 的 text 会直接抛错。这里保留自己的
- * 判定，不复用 app/core/text-fields.ts 的 parseStrictText（报错形式不
- * 同：那边按字段返回 required → invalidCharacters → tooLong，这里只抛
- * invalid_reason）；合并不在 #1131 的范围。
+ * 校验失败原因（外部输入）：非字符串、含控制字符、只剩不可见字符、trim
+ * 后为空或超过 MAX_REJECTION_REASON_LENGTH 都抛 invalid_reason，返回
+ * trim 后的入库值。单行文本，判定复用 parseStrictText（#3125：纯零宽
+ * 一类输入 trim 后仍非空、显示成空白原因，先剥不可见字符再判空）；长
+ * 度上限与打回理由共用同一常量。C0 控制字符与 DEL 在 trim 之前的原串
+ * 上挡（parseStrictText 先 trim 再查，`"Account closed\n"` 会被 trim
+ * 放行；NUL 进 PostgreSQL 的 text 会直接抛错），错误信息不带原文。
  */
 export function parsePayoutFailureReason(input: unknown): string {
   if (typeof input !== "string") {
@@ -151,20 +152,27 @@ export function parsePayoutFailureReason(input: unknown): string {
       "reason must not contain control characters",
     );
   }
-  const reason = input.trim();
-  if (reason === "") {
-    throw new PayoutResultInputError(
-      "invalid_reason",
-      "reason must not be empty or blank",
-    );
+  const parsed = parseStrictText(input, MAX_REJECTION_REASON_LENGTH);
+  if ("error" in parsed) {
+    switch (parsed.error) {
+      case "required":
+        throw new PayoutResultInputError(
+          "invalid_reason",
+          "reason must not be empty or blank",
+        );
+      case "invalidCharacters":
+        throw new PayoutResultInputError(
+          "invalid_reason",
+          "reason must not contain invisible or invalid characters",
+        );
+      case "tooLong":
+        throw new PayoutResultInputError(
+          "invalid_reason",
+          `reason must not exceed ${MAX_REJECTION_REASON_LENGTH} characters`,
+        );
+    }
   }
-  if (reason.length > MAX_REJECTION_REASON_LENGTH) {
-    throw new PayoutResultInputError(
-      "invalid_reason",
-      `reason must not exceed ${MAX_REJECTION_REASON_LENGTH} characters`,
-    );
-  }
-  return reason;
+  return parsed.text;
 }
 
 /**
