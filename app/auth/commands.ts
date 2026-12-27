@@ -64,6 +64,8 @@
 //   取消还没提交的另派返修单，同走 warrantyClaims 参数）/
 //   confirmWarrantyDisputeVerdict（#1337 拆 4c-1，确认质保期 Dispute 的
 //   裁决即结案，同走 warrantyClaims 参数）/
+//   rejectWarrantyDisputeVerdict（#3122 拆 1/3，驳回质保期 Dispute 已
+//   提交的裁决、清裁决四列回待提交，同走 warrantyClaims 参数）/
 //   confirmDisputeVerdict（#424，同走 disputes 参数）/
 //   listRecoveries / writeOffRecovery / collectRecovery /
 //   markRecoveryCollecting（#1025，Recovery 处理，ADR 0012）/
@@ -118,7 +120,9 @@
 // - Warranty Claim 的命令（#356 五个 + #458 assignWarrantyRepair + #459
 //   submitAssignedWarrantyRepair + #758 cancelWarrantyRepair + #1334 raiseWarrantyDispute + #1337
 //   submitWarrantyDisputeVerdict（普通运营与财务都能调）+ #1337 拆 4c-1
-//   confirmWarrantyDisputeVerdict（只有财务能调））走
+//   confirmWarrantyDisputeVerdict（只有财务能调）+ #3122 拆 1/3
+//   rejectWarrantyDisputeVerdict（只有财务能调；驳回与确认同一条四眼
+//   规则——提交人本人不能驳回自己的提交））走
 //   第四个参数 warrantyClaims（服务端从
 //   getServerWarrantyClaims() 拿）：
 //   不传时一律 403；#331 的直接退款入口 guaranteeWarrantyClaim 已由 #1984
@@ -683,6 +687,20 @@ export interface Commands {
    * / 已结案抛 WarrantyDisputeConfirmStateError 原样透传。
    */
   confirmWarrantyDisputeVerdict(claimId: string): Promise<WarrantyDispute>;
+  /**
+   * 财务 Operator 驳回质保期 Dispute 已提交、未结案的裁决（#3122 拆
+   * 1/3，#1337 同一条线；入口是证据页）：驳回即清裁决四列，Dispute 回
+   * 到待提交，可重新提交、再由另一位财务确认结案。只有财务能调（ADR
+   * 0006，驳回与确认同属四眼决定）；四眼原则（驳回人不能是提交人本人）
+   * 与防 ABA 的 expectedSubmittedAt 在 core 门面与存储层自己判断，同一
+   * 人（含提交人不明的记录）驳回抛 core 的 DisputeSelfConfirmationError
+   * 原样透传，没提交 / 已结案 / 提交时刻对不上抛
+   * WarrantyDisputeRejectStateError 原样透传。
+   */
+  rejectWarrantyDisputeVerdict(
+    claimId: string,
+    expectedSubmittedAt: Date,
+  ): Promise<WarrantyDispute>;
   /**
    * Operator 提交 Dispute 裁决（#424，#22 决定 2A）：general 和 finance
    * 都能调；kind 为 payWorker / refundRequester / split 时走资金类裁决
@@ -2356,6 +2374,21 @@ export function commandsFor(
       // error.name 映射 403 / 状态提示）。
       denyIfNotFinance();
       return denyIfNoWarrantyClaims().confirmDisputeVerdict(user.id, claimId);
+    },
+    async rejectWarrantyDisputeVerdict(claimId, expectedSubmittedAt) {
+      // 只有财务能驳回（#3122 拆 1/3，ADR 0006：驳回与确认同属四眼决定，
+      // 归财务）：先挡角色 / 权限，再看 warrantyClaims 有没有接，最后进
+      // core。四眼原则（驳回人不能是提交人本人）与防 ABA 的
+      // expectedSubmittedAt 在 core 的门面和存储层自己判断，这层不读
+      // 记录、不重复检查；DisputeSelfConfirmationError /
+      // WarrantyDisputeRejectStateError 原样抛出（路由按 error.name
+      // 映射 403 / 状态提示）。
+      denyIfNotFinance();
+      return denyIfNoWarrantyClaims().rejectDisputeVerdict(
+        user.id,
+        claimId,
+        expectedSubmittedAt,
+      );
     },
     async submitDisputeVerdict(assignmentId, input) {
       // 两种 Operator 权限都能提交（#22 决定 2A）。denyIfNoDisputes 在

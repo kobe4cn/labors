@@ -73,6 +73,7 @@ import {
   WarrantyClaimAccessError,
   WarrantyClaimStateError,
   WarrantyDisputeAlreadyExistsError,
+  WarrantyDisputeRejectStateError,
   WarrantyDisputeVerdictStateError,
   WarrantyPeriodEndedError,
 } from "../core/warranty-claim";
@@ -897,6 +898,14 @@ const FORBIDDEN_CELLS: Array<{
     command: "confirmWarrantyDisputeVerdict",
     roles: ["requester", "worker"],
     call: (c) => c.confirmWarrantyDisputeVerdict("claim-1"),
+  },
+  {
+    // claim-1 不存在：去掉角色检查后进 core 抛 WarrantyClaimAccessError
+    //（不是 403），这条才会变红（守得住 denyIfNot 在最前，与
+    // confirmWarrantyDisputeVerdict 同款）。
+    command: "rejectWarrantyDisputeVerdict",
+    roles: ["requester", "worker"],
+    call: (c) => c.rejectWarrantyDisputeVerdict("claim-1", NOW),
   },
   {
     command: "submitDisputeVerdict",
@@ -7493,6 +7502,208 @@ describe("质保期 Dispute 裁决命令（#1337）", () => {
       amount: 8_000,
       jobId: ctx.raised.jobId,
     });
+  });
+
+  // ---- 财务驳回（#3122 拆 1/3）：清裁决四列回待提交 ----
+
+  it("财务按读到的提交驳回：Dispute 清裁决四列回待提交；Claim、Assignment、账本分录数都不变（验收标准 1）", async () => {
+    const ctx = await disputedClaimCtx();
+    await operatorCommands(ctx, "finance").submitWarrantyDisputeVerdict(
+      ctx.raised.id,
+      { kind: "refund", amount: AMOUNT },
+    );
+    const submitted = await ctx.warrantyStore.getDisputeByClaim(ctx.raised.id);
+    if (submitted?.submittedAt === undefined) {
+      throw new Error("setup: verdict not submitted");
+    }
+    const claimBefore = await ctx.warrantyStore.get(ctx.raised.id);
+    const assignmentBefore = await ctx.marketplace.getAssignment(
+      ctx.assignment.id,
+    );
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+    ctx.clock.advance(60_000);
+
+    // 驳回人是提交人之外的另一位财务（四眼原则）
+    const rejected = await commandsFor(
+      { ...USERS.operator, id: "operator-2", operatorPermission: "finance" },
+      ctx.marketplace,
+      undefined,
+      ctx.warrantyClaims,
+    ).rejectWarrantyDisputeVerdict(ctx.raised.id, submitted.submittedAt);
+
+    expect(rejected.verdictKind).toBeUndefined();
+    expect(rejected.amountCents).toBeUndefined();
+    expect(rejected.submittedBy).toBeUndefined();
+    expect(rejected.submittedAt).toBeUndefined();
+    // 逐条断言：驳回只清裁决四列，Claim / Assignment / 账本都不动
+    expect(await ctx.warrantyStore.get(ctx.raised.id)).toEqual(claimBefore);
+    expect(await ctx.marketplace.getAssignment(ctx.assignment.id)).toEqual(
+      assignmentBefore,
+    );
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await ctx.warrantyStore.getDisputeByClaim(ctx.raised.id)).toEqual(
+      rejected,
+    );
+  });
+
+  it("驳回后原提交人重新提交、另一位财务确认结案：命令层全链路走通（验收标准 1）", async () => {
+    const ctx = await disputedClaimCtx();
+    const finance = operatorCommands(ctx, "finance");
+    const submitted = await finance.submitWarrantyDisputeVerdict(ctx.raised.id, {
+      kind: "reject",
+    });
+    if (submitted.submittedAt === undefined) {
+      throw new Error("setup: verdict not submitted");
+    }
+    // 驳回人是提交人之外的另一位财务（四眼原则）
+    await commandsFor(
+      { ...USERS.operator, id: "operator-2", operatorPermission: "finance" },
+      ctx.marketplace,
+      undefined,
+      ctx.warrantyClaims,
+    ).rejectWarrantyDisputeVerdict(ctx.raised.id, submitted.submittedAt);
+
+    const resubmitted = await operatorCommands(ctx).submitWarrantyDisputeVerdict(
+      ctx.raised.id,
+      { kind: "refund", amount: AMOUNT },
+    );
+    expect(resubmitted.submittedBy).toBe("operator-1");
+    expect(resubmitted.resolvedAt).toBeUndefined();
+    const confirmed = await commandsFor(
+      { ...USERS.operator, id: "operator-3", operatorPermission: "finance" },
+      ctx.marketplace,
+      undefined,
+      ctx.warrantyClaims,
+    ).confirmWarrantyDisputeVerdict(ctx.raised.id);
+    expect(confirmed.submittedBy).toBe("operator-1");
+    expect(confirmed.confirmedBy).toBe("operator-3");
+    expect(confirmed.resolvedAt).toEqual(ctx.clock.now());
+  });
+
+  it("提交人本人（finance）驳回：抛 DisputeSelfConfirmationError，裁决四列保留（验收标准 1，#1512 / #1608）", async () => {
+    const ctx = await disputedClaimCtx();
+    const finance = operatorCommands(ctx, "finance");
+    const submitted = await finance.submitWarrantyDisputeVerdict(ctx.raised.id, {
+      kind: "reject",
+    });
+    if (submitted.submittedAt === undefined) {
+      throw new Error("setup: verdict not submitted");
+    }
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+
+    await expect(
+      finance.rejectWarrantyDisputeVerdict(ctx.raised.id, submitted.submittedAt),
+    ).rejects.toBeInstanceOf(DisputeSelfConfirmationError);
+    // 被拒后什么都不写：裁决仍是提交人那次
+    expect(await ctx.warrantyStore.getDisputeByClaim(ctx.raised.id)).toEqual(
+      submitted,
+    );
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+  });
+
+  it("普通运营（含未设权限）驳回裁决 403，裁决四列不落（验收标准 2）", async () => {
+    const ctx = await disputedClaimCtx();
+    await operatorCommands(ctx, "finance").submitWarrantyDisputeVerdict(
+      ctx.raised.id,
+      { kind: "reject" },
+    );
+    const before = await ctx.warrantyStore.getDisputeByClaim(ctx.raised.id);
+    if (before === undefined) throw new Error("dispute missing");
+
+    await expectForbidden(
+      "general Operator 调 rejectWarrantyDisputeVerdict",
+      () =>
+        operatorCommands(ctx, "general").rejectWarrantyDisputeVerdict(
+          ctx.raised.id,
+          ctx.clock.now(),
+        ),
+    );
+    await expectForbidden(
+      "未设权限 Operator 调 rejectWarrantyDisputeVerdict",
+      () =>
+        operatorCommands(ctx).rejectWarrantyDisputeVerdict(
+          ctx.raised.id,
+          ctx.clock.now(),
+        ),
+    );
+    // 被拒的两次不清裁决
+    expect(await ctx.warrantyStore.getDisputeByClaim(ctx.raised.id)).toEqual(
+      before,
+    );
+  });
+
+  it("权限脏值与带 finance 的 Worker / Requester 驳回裁决：一律 403，Dispute、Claim、账本都不变（#2113 代理验收）", async () => {
+    const ctx = await disputedClaimCtx();
+    await operatorCommands(ctx, "finance").submitWarrantyDisputeVerdict(
+      ctx.raised.id,
+      { kind: "reject" },
+    );
+    const disputeBefore = await ctx.warrantyStore.getDisputeByClaim(
+      ctx.raised.id,
+    );
+    if (disputeBefore === undefined) throw new Error("dispute missing");
+    const claimBefore = await ctx.warrantyStore.get(ctx.raised.id);
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+
+    for (const [label, user] of NON_FINANCE_USERS) {
+      // 换掉 id：不让四眼规则（自驳回）先于权限检查把调用挡下。
+      const commands = commandsFor(
+        { ...user, id: `reject-${label}` },
+        ctx.marketplace,
+        undefined,
+        ctx.warrantyClaims,
+      );
+      await expectForbidden(`${label} 调 rejectWarrantyDisputeVerdict`, () =>
+        commands.rejectWarrantyDisputeVerdict(
+          ctx.raised.id,
+          disputeBefore.submittedAt ?? ctx.clock.now(),
+        ),
+      );
+    }
+    expect(await ctx.warrantyStore.getDisputeByClaim(ctx.raised.id)).toEqual(
+      disputeBefore,
+    );
+    expect(await ctx.warrantyStore.get(ctx.raised.id)).toEqual(claimBefore);
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+  });
+
+  it("expectedSubmittedAt 与提交时刻对不上（已被驳回后重新提交）：驳回被拒（WarrantyDisputeRejectStateError），新裁决保留（验收标准 1，防 ABA）", async () => {
+    const ctx = await disputedClaimCtx();
+    const finance = operatorCommands(ctx, "finance");
+    const submitted = await finance.submitWarrantyDisputeVerdict(ctx.raised.id, {
+      kind: "reject",
+    });
+    if (submitted.submittedAt === undefined) {
+      throw new Error("setup: verdict not submitted");
+    }
+    // 第一次驳回由另一位财务执行（四眼原则）
+    const anotherFinance = commandsFor(
+      { ...USERS.operator, id: "operator-2", operatorPermission: "finance" },
+      ctx.marketplace,
+      undefined,
+      ctx.warrantyClaims,
+    );
+    await anotherFinance.rejectWarrantyDisputeVerdict(
+      ctx.raised.id,
+      submitted.submittedAt,
+    );
+    // 重新提交发生在之后：推进时钟，让新裁决的提交时刻与读到的不同
+    ctx.clock.advance(60_000);
+    const resubmitted = await operatorCommands(ctx).submitWarrantyDisputeVerdict(
+      ctx.raised.id,
+      { kind: "reject" },
+    );
+
+    // 拿着驳回前那次提交的时刻再来驳回：挡下，不写
+    await expect(
+      anotherFinance.rejectWarrantyDisputeVerdict(
+        ctx.raised.id,
+        submitted.submittedAt,
+      ),
+    ).rejects.toBeInstanceOf(WarrantyDisputeRejectStateError);
+    expect(await ctx.warrantyStore.getDisputeByClaim(ctx.raised.id)).toEqual(
+      resubmitted,
+    );
   });
 });
 

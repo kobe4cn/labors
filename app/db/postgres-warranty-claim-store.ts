@@ -1211,4 +1211,39 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
       return disputeFromRow(rows[0]);
     });
   }
+
+  // 条件写入财务驳回（#3122 1/3，GLOSSARY「Dispute」：被驳回则回到未
+  // 裁决、可以重新提交）：单条 UPDATE 只在已提交、未结案、提交时刻与
+  // expectedSubmittedAt 相等（防 ABA：读到之后被驳回并重新提交的旧请求
+  // 驳回不了）且提交人 ≠ 驳回人时清裁决四列（submitted_at = expected
+  // 隐含 submitted_at IS NOT NULL；resolved_at IS NULL；submitted_by <>
+  // rejected_by——submitted_by 为 NULL 时 <> 是 NULL、同样 0 行，
+  // fail-closed）。并发下驳回与确认 / 重提排队：先到者改行，后到者重判
+  // 条件拿 0 行，按 undefined 返回。驳回只清裁决四列：不动 Claim /
+  // Assignment、不写账本（形状不对的 id 不碰数据库，写法同
+  // submitDisputeVerdict）。
+  async rejectDisputeVerdict(
+    disputeId: string,
+    reject: { rejectedBy: string; expectedSubmittedAt: Date },
+  ): Promise<WarrantyDispute | undefined> {
+    if (!isPlausibleId(disputeId)) return undefined;
+    const rows = await this.db
+      .update(schema.warrantyDisputes)
+      .set({
+        verdictKind: null,
+        amountCents: null,
+        submittedBy: null,
+        submittedAt: null,
+      })
+      .where(
+        and(
+          eq(schema.warrantyDisputes.id, disputeId),
+          eq(schema.warrantyDisputes.submittedAt, reject.expectedSubmittedAt),
+          isNull(schema.warrantyDisputes.resolvedAt),
+          ne(schema.warrantyDisputes.submittedBy, reject.rejectedBy),
+        ),
+      )
+      .returning();
+    return rows[0] === undefined ? undefined : disputeFromRow(rows[0]);
+  }
 }

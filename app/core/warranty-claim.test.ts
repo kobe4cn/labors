@@ -30,6 +30,7 @@ import {
   WarrantyClaimStateError,
   WarrantyDisputeAlreadyExistsError,
   WarrantyDisputeConfirmStateError,
+  WarrantyDisputeRejectStateError,
   WarrantyDisputeVerdictStateError,
   WarrantyPeriodEndedError,
   WarrantyRepairWorkerError,
@@ -1414,6 +1415,139 @@ describe("质保期 Dispute 财务确认（驳回 / 退款裁决结案，四眼�
       ctx.claims.confirmDisputeVerdict("operator-3", ctx.raised.id),
     ).rejects.toThrow(WarrantyDisputeConfirmStateError);
     expect(await ctx.store.getDisputeByClaim(ctx.raised.id)).toEqual(confirmed);
+  });
+
+  // ---- 财务驳回（#3122 1/3）：清裁决四列回待提交，可重新提交 ----
+
+  it("财务按读到的提交驳回：清 verdictKind / amountCents / submittedBy / submittedAt 四列回待提交；Claim、Assignment、账本都不变（验收标准 1）", async () => {
+    const ctx = await rejectedVerdictCtx();
+    const claimBefore = await ctx.store.get(ctx.raised.id);
+    const assignmentBefore = await ctx.repo.getAssignment(ctx.assignmentId);
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+    ctx.clock.advance(60_000);
+    const readAt = ctx.submitted.submittedAt;
+    if (readAt === undefined) throw new Error("setup: verdict not submitted");
+
+    const rejected = await ctx.claims.rejectDisputeVerdict(
+      "operator-2",
+      ctx.raised.id,
+      readAt,
+    );
+
+    // 逐条断言：只清裁决四列，其余字段（含发起人 / 说明 / 照片）不变
+    expect(rejected.verdictKind).toBeUndefined();
+    expect(rejected.amountCents).toBeUndefined();
+    expect(rejected.submittedBy).toBeUndefined();
+    expect(rejected.submittedAt).toBeUndefined();
+    expect(rejected.confirmedBy).toBeUndefined();
+    expect(rejected.resolvedAt).toBeUndefined();
+    expect(rejected.raisedBy).toBe(ctx.submitted.raisedBy);
+    expect(rejected.statement).toEqual(ctx.submitted.statement);
+    expect(await ctx.store.get(ctx.raised.id)).toEqual(claimBefore);
+    expect(await ctx.repo.getAssignment(ctx.assignmentId)).toEqual(
+      assignmentBefore,
+    );
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await ctx.store.recoveryEventsForWorker("w1")).toEqual([]);
+    expect(await ctx.store.getDisputeByClaim(ctx.raised.id)).toEqual(rejected);
+  });
+
+  it("驳回后原提交人重新提交、另一名财务确认结案：全链路走通（验收标准 1，GLOSSARY「Dispute」）", async () => {
+    const ctx = await rejectedVerdictCtx();
+    const readAt = ctx.submitted.submittedAt;
+    if (readAt === undefined) throw new Error("setup: verdict not submitted");
+    await ctx.claims.rejectDisputeVerdict("operator-2", ctx.raised.id, readAt);
+
+    // 驳回后回待提交：原提交人重新提交
+    const resubmitted = await ctx.claims.submitDisputeVerdict(
+      "operator-1",
+      ctx.raised.id,
+      { kind: "reject" },
+    );
+    expect(resubmitted.submittedBy).toBe("operator-1");
+    expect(resubmitted.resolvedAt).toBeUndefined();
+    // 另一名财务确认结案（四眼原则：确认人 ≠ 提交人）
+    const confirmed = await ctx.claims.confirmDisputeVerdict(
+      "operator-3",
+      ctx.raised.id,
+    );
+    expect(confirmed.submittedBy).toBe("operator-1");
+    expect(confirmed.confirmedBy).toBe("operator-3");
+    expect(confirmed.resolvedAt).toEqual(ctx.clock.now());
+  });
+
+  it("提交人本人驳回被拒（DisputeSelfConfirmationError），裁决四列保留（验收标准 1，#1512 / #1608）", async () => {
+    const ctx = await rejectedVerdictCtx();
+    const readAt = ctx.submitted.submittedAt;
+    if (readAt === undefined) throw new Error("setup: verdict not submitted");
+
+    await expect(
+      ctx.claims.rejectDisputeVerdict("operator-1", ctx.raised.id, readAt),
+    ).rejects.toThrow(DisputeSelfConfirmationError);
+    expect(await ctx.store.getDisputeByClaim(ctx.raised.id)).toEqual(
+      ctx.submitted,
+    );
+  });
+
+  it("已结案的裁决驳回被拒（WarrantyDisputeRejectStateError），结案记录不变（验收标准 1）", async () => {
+    const ctx = await rejectedVerdictCtx();
+    const readAt = ctx.submitted.submittedAt;
+    if (readAt === undefined) throw new Error("setup: verdict not submitted");
+    await ctx.claims.confirmDisputeVerdict("operator-2", ctx.raised.id);
+    const resolved = await ctx.store.getDisputeByClaim(ctx.raised.id);
+
+    await expect(
+      ctx.claims.rejectDisputeVerdict("operator-3", ctx.raised.id, readAt),
+    ).rejects.toThrow(WarrantyDisputeRejectStateError);
+    expect(await ctx.store.getDisputeByClaim(ctx.raised.id)).toEqual(resolved);
+  });
+
+  it("还没提交裁决的 Dispute 驳回被拒（WarrantyDisputeRejectStateError），Dispute 不变（验收标准 1）", async () => {
+    const ctx = await openDisputeCtx();
+
+    await expect(
+      ctx.claims.rejectDisputeVerdict(
+        "operator-2",
+        ctx.raised.id,
+        ctx.clock.now(),
+      ),
+    ).rejects.toThrow(WarrantyDisputeRejectStateError);
+    const dispute = await ctx.store.getDisputeByClaim(ctx.raised.id);
+    expect(dispute?.submittedAt).toBeUndefined();
+    expect(dispute?.verdictKind).toBeUndefined();
+  });
+
+  it("读到的提交已被驳回并重新提交（expectedSubmittedAt 对不上）：旧请求驳回被拒，新裁决保留（验收标准 1，防 ABA）", async () => {
+    const ctx = await rejectedVerdictCtx();
+    const readAt = ctx.submitted.submittedAt;
+    if (readAt === undefined) throw new Error("setup: verdict not submitted");
+    await ctx.claims.rejectDisputeVerdict("operator-2", ctx.raised.id, readAt);
+    // 重新提交发生在之后：推进时钟，让新裁决的提交时刻与读到的不同
+    ctx.clock.advance(60_000);
+    const resubmitted = await ctx.claims.submitDisputeVerdict(
+      "operator-1",
+      ctx.raised.id,
+      { kind: "refund", amount: "80.00" },
+    );
+
+    // 拿着驳回前那次提交的时刻再来驳回：挡下，不写
+    await expect(
+      ctx.claims.rejectDisputeVerdict("operator-3", ctx.raised.id, readAt),
+    ).rejects.toThrow(WarrantyDisputeRejectStateError);
+    expect(await ctx.store.getDisputeByClaim(ctx.raised.id)).toEqual(
+      resubmitted,
+    );
+    // 按重新提交后的时刻驳回照常命中
+    const resubmittedAt = resubmitted.submittedAt;
+    if (resubmittedAt === undefined) {
+      throw new Error("重新提交后 submittedAt 应存在");
+    }
+    const rejected = await ctx.claims.rejectDisputeVerdict(
+      "operator-3",
+      ctx.raised.id,
+      resubmittedAt,
+    );
+    expect(rejected.submittedAt).toBeUndefined();
   });
 
   /** refused 的 Claim 已发起质保期 Dispute 且被 operator-1 提交了 refund 裁决（80.00 = 8_000 分）。 */
