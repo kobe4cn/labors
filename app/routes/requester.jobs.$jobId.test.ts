@@ -9214,6 +9214,59 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
     expect((caught as { init?: ResponseInit }).init?.status).toBe(400);
     expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe("open");
   });
+
+  it("降价与降价并发：落败方重读价格已变 → 409 conflict（changePrice），不 500、不动数据（PCH-018）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const ledgerBefore = (await jobLedger(job.id)).length;
+    const repo = workerRouteState.repo!;
+    // 并发注入在 Core 的写库方法里（Core 自己会重读 Job，注入在命令层
+    // 测不到落败分支）：先还原原方法，再让并发降价（100.00）先赢，最后
+    // 用旧前置条件（price 120.00）调原方法 → 返回 undefined → Core 抛
+    // is no longer open。不还原会把并发降价也弄成抛错或递归。
+    const original = repo.transitionOpenJobWithEntries.bind(repo);
+    repo.transitionOpenJobWithEntries = async (
+      ...args: Parameters<typeof original>
+    ) => {
+      repo.transitionOpenJobWithEntries = original;
+      await marketplace.changeJobPrice("requester-1", job.id, 10000);
+      return original(...args);
+    };
+    try {
+      const result = (await requesterJobDetail.action(
+        formActionArgs(
+          job.id,
+          { intent: "changePrice", price: "110.00" },
+          { Cookie: cookie },
+        ),
+      )) as {
+        data: { conflict: boolean; intent?: string };
+        init: ResponseInit;
+      };
+
+      expect(result.init.status).toBe(409);
+      expect(result.data.conflict).toBe(true);
+      expect(result.data.intent).toBe("changePrice");
+      expect(JSON.stringify(result)).not.toContain("no longer open");
+    } finally {
+      repo.transitionOpenJobWithEntries = original;
+    }
+    // 落败方不动数据：价格是并发方写的 100.00；账本只多并发降价自己的
+    // 两条退款分录（Secured Amount 20.00 + Service Fee 差额），没有别的。
+    expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(10000);
+    const entries = await jobLedger(job.id);
+    expect(entries).toHaveLength(ledgerBefore + 2);
+    const added = entries.slice(ledgerBefore);
+    expect(
+      added
+        .filter((entry) => entry.memo === "Refund Secured Amount")
+        .map((entry) => entry.amount),
+    ).toEqual([2000]);
+    expect(added.some((entry) => entry.memo === "Refund Service Fee")).toBe(
+      true,
+    );
+  });
 });
 
 // #3007：详情页价格区的「支付手续费」是这张单所有成功付款实际收取的
@@ -9779,6 +9832,130 @@ describe("/requester/jobs/:jobId：取消确认块的阶段核对（#784 审查�
       }
     },
   );
+});
+
+describe("/requester/jobs/:jobId action：取消在并发中落败（CAN-024、PCH-018）", () => {
+  // 两个用例共用的断言组：落败方拿到 409 cancelStale，Job 是并发方写入
+  // 的值，账本条数只多并发方自己的分录（expectedLedgerAfter），网关
+  // 退款没被落败的取消调过（Core 抛错时账本未写、网关未调用）。
+  async function expectCancelStale(
+    action: () => Promise<unknown>,
+    jobId: string,
+    expectedLedgerAfter: number,
+    refundSpy: ReturnType<typeof vi.spyOn>,
+  ) {
+    const result = (await action()) as {
+      data: { conflict: boolean; intent?: string };
+      init: ResponseInit;
+    };
+    expect(result.init.status).toBe(409);
+    expect(result.data.conflict).toBe(true);
+    expect(result.data.intent).toBe("cancelStale");
+    expect(JSON.stringify(result)).not.toContain("concurrent");
+    const latest = await workerRouteState.repo!.getJob(jobId)!;
+    expect(latest).toBeDefined();
+    expect(await jobLedger(jobId)).toHaveLength(expectedLedgerAfter);
+    expect(refundSpy).not.toHaveBeenCalled();
+    return latest!;
+  }
+
+  it("No-show 后取消与重新放出并发：取消落败时重读状态已变 → 409 cancelStale，Job 变 open、账本与网关不动（CAN-024）", async () => {
+    const { requesterJobDetail, marketplace, job, cookie } =
+      await noShowJudgedJob();
+    const ledgerBefore = (await jobLedger(job.id)).length;
+    const refundSpy = vi
+      .spyOn(workerRouteState.gateway!, "refund")
+      .mockResolvedValue({
+        reference: "re_not_called",
+        status: "succeeded",
+        createdAt: new Date("2027-01-11T21:00:00Z"),
+      });
+    const repo = workerRouteState.repo!;
+    // 并发注入在 Core 的写库方法里：先还原原方法，再让并发「重新放出」
+    // 先赢（Job grabbed → open），最后用旧前置条件（Job 还是 grabbed）
+    // 调原方法 → 返回 undefined → Core 抛 concurrent state change。
+    const original = repo.transitionAssignmentAndJobWithEntries.bind(repo);
+    repo.transitionAssignmentAndJobWithEntries = async (
+      ...args: Parameters<typeof original>
+    ) => {
+      repo.transitionAssignmentAndJobWithEntries = original;
+      await marketplace.reopenAfterNoShow("requester-1", job.id);
+      return original(...args);
+    };
+    try {
+      const latest = await expectCancelStale(
+        () =>
+          requesterJobDetail.action(
+            formActionArgs(
+              job.id,
+              { intent: "cancel", cancelPhase: "withdrawn" },
+              { Cookie: cookie },
+            ),
+          ),
+        job.id,
+        ledgerBefore,
+        refundSpy,
+      );
+      // Job 是并发方「重新放出」写的 open、价格不变。
+      expect(latest.status).toBe("open");
+      expect(latest.price).toBe(job.price);
+    } finally {
+      repo.transitionAssignmentAndJobWithEntries = original;
+    }
+  });
+
+  it("open 单取消与降价并发：取消落败时重读价格已变 → 409 cancelStale，价格变 100.00、账本与网关不动（PCH-018）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const ledgerBefore = (await jobLedger(job.id)).length;
+    const refundSpy = vi
+      .spyOn(workerRouteState.gateway!, "refund")
+      .mockResolvedValue({
+        reference: "re_not_called",
+        status: "succeeded",
+        createdAt: new Date("2027-01-11T21:00:00Z"),
+      });
+    const repo = workerRouteState.repo!;
+    const original = repo.transitionOpenJobWithEntries.bind(repo);
+    repo.transitionOpenJobWithEntries = async (
+      ...args: Parameters<typeof original>
+    ) => {
+      repo.transitionOpenJobWithEntries = original;
+      await marketplace.changeJobPrice("requester-1", job.id, 10000);
+      return original(...args);
+    };
+    try {
+      const latest = await expectCancelStale(
+        () =>
+          requesterJobDetail.action(
+            formActionArgs(
+              job.id,
+              { intent: "cancel", cancelPhase: "open" },
+              { Cookie: cookie },
+            ),
+          ),
+        job.id,
+        ledgerBefore + 2,
+        refundSpy,
+      );
+      // 价格是并发降价写的 100.00；新增的两条分录是并发降价自己的
+      // 退款（Secured Amount 20.00 + Service Fee 差额），没有取消退款。
+      expect(latest.status).toBe("open");
+      expect(latest.price).toBe(10000);
+      const added = (await jobLedger(job.id)).slice(ledgerBefore);
+      expect(
+        added
+          .filter((entry) => entry.memo === "Refund Secured Amount")
+          .map((entry) => entry.amount),
+      ).toEqual([2000]);
+      expect(
+        added.some((entry) => entry.memo === "Refund Service Fee"),
+      ).toBe(true);
+    } finally {
+      repo.transitionOpenJobWithEntries = original;
+    }
+  });
 });
 
 describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", () => {

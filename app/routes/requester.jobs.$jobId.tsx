@@ -1922,8 +1922,13 @@ export async function action({ request, params }: Route.ActionArgs) {
       }
       // 同 accept 的写法：Core 抛普通 Error，重读 Job 状态已不是 open →
       // 409 + 字典文案（不回显 Core 的英文 message）；仍 open → 原样抛。
+      // 价格已变（并发降价落败，PCH-018）也一样 409：确认块按提交前
+      // 读到的价格算，页面重读后再确认（#784 审查口径）。
       const latest = await repo.getJob(job.id);
-      if (latest !== undefined && latest.status !== "open") {
+      if (
+        latest !== undefined &&
+        (latest.status !== "open" || latest.price !== job.price)
+      ) {
         return editConflictData("changePrice");
       }
       throw error;
@@ -1994,6 +1999,18 @@ export async function action({ request, params }: Route.ActionArgs) {
                 latestActive?.noShowAt !== undefined))));
       if (!stillCancellable) {
         return editConflictData("cancel");
+      }
+      // 仍可取消但提交后状态或价格已变（CAN-024：No-show 单同时提交
+      // 重新放出与取消，重新放出赢；PCH-018：与降价并发）→ 409 让页面
+      // 重读新金额再确认；重读后状态与价格都没变的才是真正的下游故障，
+      // 原样抛出。状态按 job.status 比对——row.status 是 No-show 行
+      // Assignment 的 "withdrawn"，不是 Job 状态。
+      if (
+        latestJob !== undefined &&
+        (latestJob.status !== job.status ||
+          latestJob.price !== job.price)
+      ) {
+        return cancelStaleData();
       }
       throw error;
     }
