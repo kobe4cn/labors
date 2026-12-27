@@ -19058,13 +19058,14 @@ test.describe.serial("主链路", () => {
       expect(await reviewedRows(approved.id)).toHaveLength(1);
 
       // worker-1：通知页最新两条依次是驳回、通过；点开跳到 credentials 页。
+      // 驳回文案带审核时填写的理由（#3034 1/2，按 trim 后的原文插值）。
       await worker.goto("/worker/notifications");
       if (new URL(worker.url()).pathname === "/login") {
         await login(worker, "+64210000002", "/worker/notifications");
       }
       const items = worker.locator("ul li");
       await expect(items.nth(0)).toContainText(
-        "Your Credential was rejected. Please update it and submit it again.",
+        "Your Credential was rejected: 照片模糊，请重拍证件页. Please update it and resubmit.",
       );
       await expect(items.nth(1)).toContainText("Your Credential has been verified.");
       await items.nth(1).getByRole("button").click();

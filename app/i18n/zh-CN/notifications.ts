@@ -59,6 +59,10 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   "notifications.event.disputeResolved": "工单「{title}」的 Dispute 已裁决完毕。",
   "notifications.event.credentialReviewedVerified": "你的 Credential 已通过核验。",
   "notifications.event.credentialReviewedRejected": "你的 Credential 已被驳回，请更新后重新提交。",
+  // #3034 1/2：被驳回的通知插运营填写的驳回理由（{reason} 由服务端
+  // split/join 替换）；查不到理由时回落上一条不带理由的文案。
+  "notifications.event.credentialReviewedRejectedWithReason":
+    "你的 Credential 已被驳回，理由：{reason}。请更新后重新提交。",
   "notifications.event.assignmentAbandoned": "工人已放弃承接的工单「{title}」，工单重新开放抢单。",
   "notifications.event.assignmentAbandonedExpired": "工人在时间窗口开始后放弃了工单「{title}」，工单已过期，不会重新开放抢单。",
   // No-show 的两条通知（#2611）。No-show、Reliability 照 GLOSSARY 保留英文，
