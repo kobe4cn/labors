@@ -611,7 +611,7 @@ describe("/requester/organizations/:orgId/payment-method 页面：绑定 / 替�
       const dialogBody =
         lang === "en"
           ? "After removing, this Organization will have no payment method."
-          : "解绑后这个 Organization 就没有付款方式了。";
+          : "解绑后这个企业就没有付款方式了。";
       const dialogConfirmLabel = lang === "en" ? "Remove" : "解绑";
       if (bound) {
         const removeLabel = lang === "en" ? "Remove" : "解绑";
@@ -1071,7 +1071,7 @@ describe("/requester/organizations/:orgId/payment-method action：绑定流程",
       );
       expect(dialog).toContain(
         removeLabel === "解绑"
-          ? "解绑后这个 Organization 就没有付款方式了。"
+          ? "解绑后这个企业就没有付款方式了。"
           : "After removing, this Organization will have no payment method.",
       );
       // 未绑定的空状态和这条提示都只在解绑后出现。

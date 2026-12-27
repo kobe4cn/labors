@@ -1,8 +1,8 @@
 // 简体中文字典，运营后台 Job 详情页的键（operator.jobDetail.*），与
 // en/operator-job-detail.ts 的键集合一致（Record<keyof typeof
-// enOperatorJobDetail, string> 强制齐全）。Job 译「工单」、
-// Organization / Category 按术语表当专有词，与 zh-CN/operator-jobs.ts
-// 的译名一致；Tier 四档译名沿用 zh-CN/operator.ts。
+// enOperatorJobDetail, string> 强制齐全）。Job 译「工单」、Organization 按
+// 译名表译「企业」（#3032），Category 按术语表当专有词，与
+// zh-CN/operator-jobs.ts 的译名一致；Tier 四档译名沿用 zh-CN/operator.ts。
 import enOperatorJobDetail from "../en/operator-job-detail";
 
 const zhCN: Record<keyof typeof enOperatorJobDetail, string> = {
@@ -32,7 +32,7 @@ const zhCN: Record<keyof typeof enOperatorJobDetail, string> = {
   "operator.jobDetail.field.status": "状态",
   "operator.jobDetail.field.name": "名字",
   "operator.jobDetail.field.phone": "电话",
-  "operator.jobDetail.field.organization": "Organization",
+  "operator.jobDetail.field.organization": "企业",
   "operator.jobDetail.field.tier": "Tier",
   "operator.jobDetail.field.assignmentStatus": "接单状态",
   // 事件记录区块（#2821，UAT R4 G2-b）：这张工单全部 Assignment 的事件

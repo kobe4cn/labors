@@ -1,5 +1,7 @@
-// zh-CN 译名表的唯一代码来源（#1115 用户 2026-12-13 定稿）：常用术语译成
-// 中文、专有词保留英文、状态译名，以及要挡掉的旧译。文档的双语规则
+// zh-CN 译名表的唯一代码来源（#1115 用户 2026-12-13 定稿；#3032 用户
+// 2026-12-26 确认推翻其中「Organization、Member 保留英文」一条，两者改译
+// 「企业」「成员」）：常用术语译成中文、专有词保留英文、状态译名，
+// 以及要挡掉的旧译。文档的双语规则
 //（design-system/labors/MASTER.md、.sandcastle/PROJECT.md）指向这里，
 // 不再指向讨论评论；terms.test.ts 按这张表扫描 zh-CN 字典的全部值，
 // 防止英文常用术语或旧译写回文案。GLOSSARY.md 的英文术语仍用于代码与
@@ -27,11 +29,12 @@ export const ZH_CN_TRANSLATED_TERMS: readonly { en: string; zhCN: string }[] = [
   { en: "Payout", zhCN: "打款" },
   { en: "Time Window", zhCN: "时间窗口" },
   { en: "Location Mismatch", zhCN: "定位偏离" },
+  { en: "Organization", zhCN: "企业" },
+  { en: "Member", zhCN: "成员" },
 ];
 
 /** 「保留英文」栏：专有名词不译，扫描时不检查（列出来仅供查阅）。 */
 export const ZH_CN_KEPT_ENGLISH: readonly string[] = [
-  "Organization",
   "Category",
   "Reliability",
   "Tier",

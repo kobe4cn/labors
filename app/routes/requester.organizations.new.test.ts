@@ -630,7 +630,7 @@ describe("/requester/organizations/new 页面渲染", () => {
 
   it("首次进入（zh-CN / en）：三个字段的空表单与注册按钮，没有错误提示", () => {
     for (const [lang, label, submit] of [
-      ["zh-CN", "Organization 名称", "注册"],
+      ["zh-CN", "企业名称", "注册"],
       ["en", "Organization name", "Register"],
     ] as const) {
       const html = renderPage({ lang });
@@ -648,7 +648,7 @@ describe("/requester/organizations/new 页面渲染", () => {
   it.each([
     {
       lang: "zh-CN" as const,
-      error: "请输入合法的 Organization 名称",
+      error: "请输入合法的企业名称",
       nzbnError: "NZBN 必须是 13 位数字",
     },
     {
@@ -704,7 +704,7 @@ describe("/requester/organizations/new meta", () => {
           title?: string;
         }[]
       )[0]?.title;
-    expect(title("zh-CN")).toBe("注册 Organization · Worko");
+    expect(title("zh-CN")).toBe("注册企业 · Worko");
     expect(title("en")).toBe("Register an Organization · Worko");
     expect(title(undefined)).toBe("Register an Organization · Worko");
   });
