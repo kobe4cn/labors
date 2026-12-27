@@ -134,6 +134,9 @@ export interface WorkerBankAccountForPayout {
  * 「已暂停」（Reliability 掉到门槛以下时规则自动暂停）不存字段：
  * 由页面按 enabled 加资格判断实时算出（#1113 的 decided 评论）。
  */
+/** Auto-Grab Rule 的时段模式（#3110，Availability）：用规则自带的每周时段，或用可工作时间判定。 */
+export type AutoGrabSlotMode = "custom" | "availability";
+
 export interface AutoGrabRule {
   /** 规则所属 Worker（users.id）。 */
   workerId: string;
@@ -157,6 +160,37 @@ export interface AutoGrabRule {
   minIntervalMinutes: number;
   /** 启用开关：关闭时规则保留但不参与自动抢单。 */
   enabled: boolean;
+  /**
+   * 时段模式（#3110）：custom = 用规则自带的每周时段；availability = 用
+   * worker_availability 的可工作时间判定（windowFitsAvailability）。可选
+   * 输入：仓库读回总是带值（存量行读回 custom）；保存时不传，新建写
+   * custom、覆盖保存保留原值——表单 action 整对象覆盖保存不带这个字段，
+   * 无条件写会把已切的 availability 冲回 custom。
+   */
+  slotMode?: AutoGrabSlotMode;
+}
+
+/** 每周一条可工作时段（#3110）：day 0=周日 … 6=周六（与 AutoGrabRule.days 同口径）；"HH:MM" 定长 Pacific/Auckland 本地墙钟，start < end。 */
+export interface WorkerAvailabilitySlot {
+  day: number;
+  start: string;
+  end: string;
+}
+
+/**
+ * Worker 的可工作时间（#3110，GLOSSARY「Availability」）：每个 Worker
+ * 至多一条，按 workerId 覆盖保存；没存过读出 undefined = 不限制。
+ * 仓库只兜底形状：同日时段不重叠、条数上限、过去日期等业务校验在表单
+ * 解析（#3111 / #3112）做，判定在 worker-availability.ts 的
+ * windowFitsAvailability。
+ */
+export interface WorkerAvailability {
+  /** 可工作时间所属 Worker（users.id）。 */
+  workerId: string;
+  /** 每周可工作时段；空数组与未设置等价（都不限制）。 */
+  weekly: WorkerAvailabilitySlot[];
+  /** 不可用日期：Pacific/Auckland 本地日 YYYY-MM-DD（与 localDayKey 同格式）。 */
+  unavailableDates: string[];
 }
 
 /** Worker 资料的持久化（#466 从 Repository 拆出）。 */
@@ -225,6 +259,24 @@ export interface WorkerProfileRepository {
    * 数，调度每轮一次查询，不逐 Worker 查。顺序不做保证，调用方别依赖。
    */
   listEnabledAutoGrabRules(): Promise<AutoGrabRule[]>;
+  /**
+   * Worker 的可工作时间（#3110）：每个 Worker 至多一条，没存过时返回
+   * undefined = 不限制。workerId 形状非法时按不存在处理返回 undefined
+   * （同 getAutoGrabRule）。
+   */
+  getWorkerAvailability(workerId: string): Promise<WorkerAvailability | undefined>;
+  /**
+   * 覆盖保存 Worker 的可工作时间（#3110）：按 workerId upsert，同一
+   * Worker 再存是覆盖、不新增行。业务校验（时段不重叠、条数上限等）由
+   * 调用方做，仓库不查；userId 形状非法或用户不存在时抛错（同
+   * saveAutoGrabRule），错误信息只带 userId。
+   */
+  saveWorkerAvailability(availability: WorkerAvailability): Promise<void>;
+  /**
+   * 全部已存的可工作时间（#3110）：一次查出所有 Worker 的，供调度等
+   * 批量判定用，不逐 Worker 查。顺序不做保证，调用方别依赖。
+   */
+  listWorkerAvailabilities(): Promise<WorkerAvailability[]>;
   /**
    * 「暂停已通知」标记（#1955）：Reliability 掉到门槛以下、规则自动暂停
    * 并通知 Worker 时写一次，保证同一次下跌只通知一次。只在规则存在且标记

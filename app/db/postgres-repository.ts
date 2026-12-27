@@ -82,6 +82,7 @@ import type {
   UserRole,
   Variation,
   VoidableGatewayRefund,
+  WorkerAvailability,
   WorkerBankAccount,
   WorkerBankAccountForPayout,
   WorkerBankAccountInput,
@@ -955,9 +956,27 @@ function autoGrabRuleFromRow(row: AutoGrabRuleRow): AutoGrabRule {
     dailyCap: row.dailyCap,
     minIntervalMinutes: row.minIntervalMinutes,
     enabled: row.enabled,
+    // 列 NOT NULL DEFAULT 'custom'：读回总是带值（存量行是 custom）。
+    slotMode: row.slotMode,
   };
   if (row.maxDistanceKm !== null) rule.maxDistanceKm = row.maxDistanceKm;
   return rule;
+}
+
+type WorkerAvailabilityRow = typeof schema.workerAvailability.$inferSelect;
+
+/**
+ * worker_availability 行到 WorkerAvailability（#3110）：两个 jsonb 数组
+ * 深复制成新数组返回（weekly 每项也是新对象），契约用 toEqual 比对。
+ */
+function workerAvailabilityFromRow(
+  row: WorkerAvailabilityRow,
+): WorkerAvailability {
+  return {
+    workerId: row.userId,
+    weekly: row.weekly.map((slot) => ({ ...slot })),
+    unavailableDates: [...row.unavailableDates],
+  };
 }
 
 /** worker_credentials 行到 WorkerCredential：可空字段 undefined 化。 */
@@ -5268,6 +5287,8 @@ export class PostgresRepository implements Repository {
           dailyCap: rule.dailyCap,
           minIntervalMinutes: rule.minIntervalMinutes,
           enabled: rule.enabled,
+          // 不传写 custom：新建规则的默认时段模式（#3110）。
+          slotMode: rule.slotMode ?? "custom",
           updatedAt,
         })
         .onConflictDoUpdate({
@@ -5283,6 +5304,12 @@ export class PostgresRepository implements Repository {
             dailyCap: rule.dailyCap,
             minIntervalMinutes: rule.minIntervalMinutes,
             enabled: rule.enabled,
+            // slotMode 只在传入时更新：表单 action 整对象覆盖保存不带
+            // 这个字段，无条件写会把已切的 availability 冲回 custom
+            // （#3110 decided）。
+            ...(rule.slotMode !== undefined
+              ? { slotMode: rule.slotMode }
+              : {}),
             updatedAt,
           },
         });
@@ -5308,6 +5335,71 @@ export class PostgresRepository implements Repository {
       .where(eq(schema.autoGrabRules.enabled, true))
       .orderBy(schema.autoGrabRules.userId);
     return rows.map(autoGrabRuleFromRow);
+  }
+
+  async getWorkerAvailability(
+    workerId: string,
+  ): Promise<WorkerAvailability | undefined> {
+    // 同 getAutoGrabRule：路由 / 表单传来的 userId 先过形状检查，非法
+    // 形状按不存在处理、不查库。
+    if (!isPlausibleUserId(workerId)) return undefined;
+    const rows = await this.db
+      .select()
+      .from(schema.workerAvailability)
+      .where(eq(schema.workerAvailability.userId, workerId));
+    return rows.length === 0 ? undefined : workerAvailabilityFromRow(rows[0]);
+  }
+
+  async saveWorkerAvailability(availability: WorkerAvailability): Promise<void> {
+    // 形状非法的 userId 不查库（同 getWorkerAvailability），也不把非法
+    // 原串拼进错误信息。
+    if (!isPlausibleUserId(availability.workerId)) {
+      throw new Error("saveWorkerAvailability: user not found");
+    }
+    const updatedAt = new Date();
+    try {
+      // 每个 Worker 至多一条：按 user_id upsert 覆盖（同 saveAutoGrabRule）。
+      await this.db
+        .insert(schema.workerAvailability)
+        .values({
+          userId: availability.workerId,
+          weekly: availability.weekly,
+          unavailableDates: availability.unavailableDates,
+          updatedAt,
+        })
+        .onConflictDoUpdate({
+          target: schema.workerAvailability.userId,
+          set: {
+            weekly: availability.weekly,
+            unavailableDates: availability.unavailableDates,
+            updatedAt,
+          },
+        });
+    } catch (error) {
+      if (
+        isForeignKeyViolationOn(
+          error,
+          "worker_availability_user_id_users_id_fk",
+        )
+      ) {
+        // 只带 userId，不挂原错误作 cause（同 saveAutoGrabRule 的红线）。
+        throw new Error(
+          `saveWorkerAvailability: user ${availability.workerId} not found`,
+        );
+      }
+      // 其余写库错误同样剥离查询参数（同 saveAutoGrabRule）。
+      throw redactedDbError("saveWorkerAvailability", error);
+    }
+  }
+
+  async listWorkerAvailabilities(): Promise<WorkerAvailability[]> {
+    // 一条 select 读完（#3110：批量判定一次查完，不逐 Worker 查）；顺序
+    // 按 userId 排便于复现（契约上不做保证，同 listEnabledAutoGrabRules）。
+    const rows = await this.db
+      .select()
+      .from(schema.workerAvailability)
+      .orderBy(schema.workerAvailability.userId);
+    return rows.map(workerAvailabilityFromRow);
   }
 
   async markAutoGrabPauseNotified(workerId: string, at: Date): Promise<boolean> {
