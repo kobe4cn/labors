@@ -20,6 +20,8 @@ import { useEffect, useRef, useState } from "react";
 import {
   data,
   Link,
+  redirect,
+  useActionData,
   useFetcher,
   useLoaderData,
 } from "react-router";
@@ -30,6 +32,7 @@ import { requireOperator } from "../auth/session.server";
 import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
 import {
   isGatewayRefundVoidError,
+  isGuaranteeOfflineTransferError,
   voidableAt,
 } from "../core/marketplace";
 import { isRefundRegistrationError } from "../core/marketplace/refund-registration";
@@ -46,6 +49,7 @@ import { getLang } from "../i18n/lang.server";
 import { fillTemplate } from "../i18n/template";
 import { singleString } from "../operator/category-form";
 import { loadOperatorJobDetail } from "../operator/job-detail";
+import { loadUserNames } from "../operator/user-names";
 import { Alert } from "../ui/alert";
 import { Banknote } from "../ui/icons";
 import { Button } from "../ui/button";
@@ -79,6 +83,18 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 只留最新状态 failed / canceled 的行。voidable 与可作废时刻由服务端
   // 按 voidableAt 算好下发，客户端不自己拿「当前时刻」判断。
   const now = new Date();
+  // 本 Job 的 Guarantee 赔付分录（#3057）：失败退款行按它标来源，登记
+  // 过线下转账的分录已不在 voidableRefunds 里（存储层排除）。
+  const guaranteeEntryIds = new Set(
+    (await getServerRepository().listLedgerEntries())
+      .filter(
+        (entry) =>
+          entry.jobId === params.jobId &&
+          entry.from === "GUARANTEE" &&
+          entry.to.startsWith("REQUESTER:"),
+      )
+      .map((entry) => entry.id),
+  );
   const voidableRefunds = await getServerRepository().listVoidableGatewayRefunds(
     params.jobId,
   );
@@ -97,10 +113,40 @@ export async function loader({ request, params }: Route.LoaderArgs) {
         status: refund.status,
         voidable: now.getTime() >= voidableFrom.getTime(),
         voidableAt: voidableFrom.toISOString(),
+        // 来源是不是 Guarantee 赔付（#3057）：判定口径与命令一致——分录
+        // GUARANTEE 出账给 REQUESTER。分录一次全查再按 Job 过滤（job-
+        // detail 同款单查询，查询次数不随数据量增长）。
+        guarantee: guaranteeEntryIds.has(refund.ledgerEntryId),
       };
     });
+  // 线下转账登记（#3057）：按 Job 一次查出，登记人批量取名（查询次数
+  // 不随行数与人数增长），时间展示串服务端按语言拼好；bankReference /
+  // note 原样下发展示（不在错误文案与日志里回显），不下发 operatorId。
+  const offlineTransferRecords =
+    await getServerRepository().listGuaranteeOfflineTransfers([params.jobId]);
+  const offlineTransferNameOf = await loadUserNames(
+    getServerRepository(),
+    offlineTransferRecords.map((record) => record.operatorId),
+    lang,
+  );
+  const offlineTransfers = offlineTransferRecords
+    .slice()
+    .sort((a, b) => a.at.getTime() - b.at.getTime())
+    .map((record) => ({
+      ledgerEntryId: record.ledgerEntryId,
+      amount: record.amount,
+      transferDate: record.transferDate,
+      bankReference: record.bankReference,
+      note: record.note,
+      operatorName: offlineTransferNameOf(record.operatorId),
+      at: formatDateTime(record.at, lang),
+    }));
   return {
     lang,
+    // 保存成功的提示靠 URL 参数（#1112 decided：不能用进程内 flash，
+    // 多实例约束）。
+    savedOfflineTransfer:
+      new URL(request.url).searchParams.get("saved") === "offlineTransfer",
     jobId: params.jobId,
     jobTitle: detail.title,
     // 时间展示串在服务端按语言拼好；金额仍下发 cents，由组件的 Money
@@ -117,6 +163,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       remainingAmount: entry.remainingAmount,
     })),
     failedRefunds,
+    offlineTransfers,
   };
 }
 
@@ -300,6 +347,176 @@ export function voidFormErrors(
   };
 }
 
+/** 线下转账登记 action（#3057）返回的错误码：core 的
+ *  GuaranteeOfflineTransferError 五个 code。与作废、登记是三套（同名
+ *  的 invalidInput 只是同名，结果形状带 intent 区分，互不混用）。 */
+const OFFLINE_TRANSFER_FORM_ERRORS = [
+  "invalidInput",
+  "notGuarantee",
+  "notFailed",
+  "pending",
+  "alreadyRecorded",
+] as const;
+
+export type OfflineTransferFormError =
+  (typeof OFFLINE_TRANSFER_FORM_ERRORS)[number];
+
+/** 页面上真实有的输入字段：invalidInput 的错误按它落字段下；jobId /
+ *  ledgerEntryId 是 hidden 字段，出错落表单级。 */
+const OFFLINE_TRANSFER_FIELDS = [
+  "transferDate",
+  "bankReference",
+  "note",
+] as const;
+
+export type OfflineTransferField = (typeof OFFLINE_TRANSFER_FIELDS)[number];
+
+export type OfflineTransferFormResult = {
+  intent: "offlineTransfer";
+  error: OfflineTransferFormError;
+  /** 出错分录的 id：错误只显示在提交那一行的表单下（比较用，不回显）。 */
+  ledgerEntryId: string;
+  field?: OfflineTransferField;
+};
+
+/** 线下转账的 actionData 过了序列化，error / field 只能当字面量读（同
+ *  formResultOf / voidResultOf）；intent 区分三套表单的错误，互不串。 */
+function offlineTransferResultOf(
+  actionData: unknown,
+): OfflineTransferFormResult | undefined {
+  if (typeof actionData !== "object" || actionData === null) {
+    return undefined;
+  }
+  const raw = actionData as {
+    intent: unknown;
+    error: unknown;
+    ledgerEntryId: unknown;
+    field?: unknown;
+  };
+  if (
+    raw.intent !== "offlineTransfer" ||
+    typeof raw.error !== "string" ||
+    typeof raw.ledgerEntryId !== "string"
+  ) {
+    return undefined;
+  }
+  if (!(OFFLINE_TRANSFER_FORM_ERRORS as readonly string[]).includes(raw.error)) {
+    return undefined;
+  }
+  // 字段错误只认 invalidInput（core 只在它上面带 field）且字段名在页面
+  // 表单里真实存在；别的形状（正常不会出现）回落到表单级。
+  const field =
+    raw.error === "invalidInput" &&
+    typeof raw.field === "string" &&
+    (OFFLINE_TRANSFER_FIELDS as readonly string[]).includes(raw.field)
+      ? (raw.field as OfflineTransferField)
+      : undefined;
+  return {
+    intent: "offlineTransfer",
+    error: raw.error as OfflineTransferFormError,
+    ledgerEntryId: raw.ledgerEntryId,
+    ...(field === undefined ? {} : { field }),
+  };
+}
+
+/** 线下转账的错误文案：switch 显式映射错误码到固定话术，invalidInput 按
+ *  字段分文案。不回显用户输入（参考号、备注不进错误文案）。 */
+export function offlineTransferErrorMessage(
+  lang: "en" | "zh-CN",
+  error: OfflineTransferFormError,
+  field?: OfflineTransferField,
+): string {
+  switch (error) {
+    case "invalidInput":
+      switch (field) {
+        case "transferDate":
+          return t(
+            lang,
+            "operator.refundRegistration.offlineTransfer.error.transferDate",
+          );
+        case "bankReference":
+          return t(
+            lang,
+            "operator.refundRegistration.offlineTransfer.error.bankReference",
+          );
+        case "note":
+          return t(
+            lang,
+            "operator.refundRegistration.offlineTransfer.error.note",
+          );
+        default:
+          return t(
+            lang,
+            "operator.refundRegistration.offlineTransfer.error.invalidInput",
+          );
+      }
+    case "notGuarantee":
+      return t(
+        lang,
+        "operator.refundRegistration.offlineTransfer.error.notGuarantee",
+      );
+    case "notFailed":
+      return t(
+        lang,
+        "operator.refundRegistration.offlineTransfer.error.notFailed",
+      );
+    case "pending":
+      return t(
+        lang,
+        "operator.refundRegistration.offlineTransfer.error.pending",
+      );
+    case "alreadyRecorded":
+      return t(
+        lang,
+        "operator.refundRegistration.offlineTransfer.error.alreadyRecorded",
+      );
+  }
+}
+
+/** 线下转账提交结果的错误落位：字段错误挂各自字段下，其余表单级（同
+ *  voidFormErrors 的口径）。 */
+export function offlineTransferFormErrors(
+  result: OfflineTransferFormResult,
+  lang: "en" | "zh-CN",
+): {
+  transferDateError: string | undefined;
+  bankReferenceError: string | undefined;
+  noteError: string | undefined;
+  formError: string | undefined;
+} {
+  const message = offlineTransferErrorMessage(lang, result.error, result.field);
+  switch (result.field) {
+    case "transferDate":
+      return {
+        transferDateError: message,
+        bankReferenceError: undefined,
+        noteError: undefined,
+        formError: undefined,
+      };
+    case "bankReference":
+      return {
+        transferDateError: undefined,
+        bankReferenceError: message,
+        noteError: undefined,
+        formError: undefined,
+      };
+    case "note":
+      return {
+        transferDateError: undefined,
+        bankReferenceError: undefined,
+        noteError: message,
+        formError: undefined,
+      };
+    default:
+      return {
+        transferDateError: undefined,
+        bankReferenceError: undefined,
+        noteError: undefined,
+        formError: message,
+      };
+  }
+}
+
 export async function action({ request, params }: Route.ActionArgs) {
   // 检查顺序固定：跨站 → 权限 → 表单 → core，任何拒绝都发生在写库之前。
   // 403 要 throw 交给 root ErrorBoundary：return 裸 Response 会变成
@@ -310,6 +527,50 @@ export async function action({ request, params }: Route.ActionArgs) {
   }
   const user = await requireOperator(request, "finance");
   const form = await readFormData(request);
+  // 线下转账登记分支（#3057，intent=offlineTransfer；分流写法照作废）：
+  // 没有二次确认框——表单直接提交，字段校验在 core（锁外）与命令层
+  // denyIfNotFinance，拒绝不写库。成功 302 回本页带 ?saved=offlineTransfer
+  // （提示靠 URL 参数，多实例约束；照 operator.open-phases）。
+  if (singleString(form, "intent") === "offlineTransfer") {
+    const transferEntryId = singleString(form, "ledgerEntryId") ?? "";
+    const transferDate = singleString(form, "transferDate") ?? "";
+    const bankReference = singleString(form, "bankReference") ?? "";
+    const note = singleString(form, "note") ?? "";
+    const commands = commandsFor(user, getServerMarketplace());
+    try {
+      await commands.recordGuaranteeOfflineTransfer(
+        params.jobId,
+        transferEntryId,
+        transferDate,
+        bankReference,
+        note,
+      );
+      return redirect(
+        `/operator/jobs/${params.jobId}/refunds?saved=offlineTransfer`,
+      );
+    } catch (error) {
+      // core 的业务拒绝：格式校验（invalidInput）在锁外、放行判定与写库
+      // 在锁里，拒绝时什么都没落。状态冲突（分录不对、没有失败记录、
+      // 有退款还没出结果、已登记过）用 409，输入不合法用 400。文案在
+      // 组件里按 code 映射固定话术，不回显用户输入。
+      if (isGuaranteeOfflineTransferError(error)) {
+        const status = error.code === "invalidInput" ? 400 : 409;
+        const field = OFFLINE_TRANSFER_FIELDS.includes(
+          error.field as (typeof OFFLINE_TRANSFER_FIELDS)[number],
+        )
+          ? (error.field as OfflineTransferField)
+          : undefined;
+        const result: OfflineTransferFormResult = {
+          intent: "offlineTransfer",
+          error: error.code,
+          ledgerEntryId: transferEntryId,
+          ...(field === undefined ? {} : { field }),
+        };
+        return data(result, { status });
+      }
+      throw error;
+    }
+  }
   // 作废分支（#2371，intent=void；分流写法照 operator.open-phases）：
   // 门禁顺序与登记一致——confirmed 门禁、原因清洗都在进 core 之前，任何
   // 拒绝都发生在写库之前；缺省（没有 intent）走下面的原登记分支。
@@ -1107,6 +1368,8 @@ export function RegistrationTable({
  * 一条失败的退款（#2371）：最新网关事件为 failed / canceled 的退款。时间
  * 展示串服务端按语言拼好；voidable 与可作废时刻都由服务端按 voidableAt
  * 算好下发，客户端不自己拿「当前时刻」判断（判定口径只有 core 一份）。
+ * guarantee（#3057）：分录是不是 Guarantee 赔付——是才显示「登记已线下
+ * 转账」表单；命令不看 24 小时作废窗口，未满窗口的行同样显示。
  */
 export type FailedRefundRow = {
   ledgerEntryId: string;
@@ -1118,6 +1381,23 @@ export type FailedRefundRow = {
   voidable: boolean;
   /** 可作废时刻（ISO）：未满 24 小时的行在按钮下显示它。 */
   voidableAt: string;
+  /** 分录是 Guarantee 赔付（GUARANTEE → REQUESTER:%）。 */
+  guarantee: boolean;
+};
+
+/**
+ * 一条线下转账登记（#3057）：登记人名字服务端按语言取好（不下发
+ * operatorId），登记时间展示串服务端按语言拼好；转账日期是银行日
+ * （YYYY-MM-DD），原样展示。
+ */
+export type OfflineTransferRow = {
+  ledgerEntryId: string;
+  amount: Cents;
+  transferDate: string;
+  bankReference: string;
+  note: string;
+  operatorName: string;
+  at: string;
 };
 
 function failedStatusLabel(
@@ -1136,19 +1416,26 @@ function failedStatusLabel(
  * 失败的退款表：分录时间、退款号、金额、网关状态与每行的「作废并重新
  * 派发」按钮。没满 24 小时的行按钮禁用，按钮下写明可作废时刻（文案里的
  * {time} 占位在页面替换）；busy（作废提交进行中）时行按钮全部禁用。
- * 抽成导出的展示组件：静态渲染测试没有 jsdom，禁用态靠 busy 与行数据
- * 直接渲染断言，不靠浏览器事件。
+ * Guarantee 赔付的行（#3057）操作列再挂「登记已线下转账」表单，错误由
+ * offlineTransfer 下发给对应行。抽成导出的展示组件：静态渲染测试没有
+ * jsdom，禁用态靠 busy 与行数据直接渲染断言，不靠浏览器事件。
  */
 export function FailedRefundsTable({
   rows,
   lang,
   busy,
   onVoid,
+  jobId,
+  offlineTransfer,
 }: {
   rows: FailedRefundRow[];
   lang: "en" | "zh-CN";
   busy: boolean;
   onVoid: (row: FailedRefundRow) => void;
+  /** 登记表单的提交地址：本路由的页面路径（无 jobId 的路径解析不到）。 */
+  jobId: string;
+  /** 线下转账 action 的错误结果（undefined = 没有）：只落在对应行。 */
+  offlineTransfer: OfflineTransferFormResult | undefined;
 }) {
   const columns: DataTableColumn<FailedRefundRow>[] = [
     {
@@ -1200,6 +1487,14 @@ export function FailedRefundsTable({
               )}
             </p>
           ) : null}
+          {row.guarantee ? (
+            <OfflineTransferForm
+              row={row}
+              lang={lang}
+              jobId={jobId}
+              result={offlineTransfer}
+            />
+          ) : null}
         </div>
       ),
     },
@@ -1217,6 +1512,80 @@ export function FailedRefundsTable({
         />
       }
     />
+  );
+}
+
+/**
+ * 「登记已线下转账」表单（#3057）：Guarantee 赔付的失败退款行内提交，
+ * 成功 action 302 回本页带 ?saved=offlineTransfer、整页刷新（照
+ * operator.open-phases 的保存流，不用 fetcher——跨页提示靠 URL 参数）。
+ * 错误结果带 ledgerEntryId，只有提交那一行的表单显示它；别的行不看。
+ * 用普通 <form>（不是 useFetcher / Form）：静态渲染测试没有 router
+ * 上下文也能渲染整行。
+ */
+export function OfflineTransferForm({
+  row,
+  lang,
+  jobId,
+  result,
+}: {
+  row: FailedRefundRow;
+  lang: "en" | "zh-CN";
+  jobId: string;
+  result: OfflineTransferFormResult | undefined;
+}) {
+  const mine =
+    result !== undefined && result.ledgerEntryId === row.ledgerEntryId;
+  const { transferDateError, bankReferenceError, noteError, formError } = mine
+    ? offlineTransferFormErrors(result, lang)
+    : {
+        transferDateError: undefined,
+        bankReferenceError: undefined,
+        noteError: undefined,
+        formError: undefined,
+      };
+  return (
+    <form
+      method="post"
+      action={`/operator/jobs/${jobId}/refunds`}
+      className="mt-2 flex w-64 flex-col gap-2 border-t border-border pt-2"
+    >
+      <input type="hidden" name="intent" value="offlineTransfer" />
+      <input type="hidden" name="ledgerEntryId" value={row.ledgerEntryId} />
+      <Field
+        label={t(
+          lang,
+          "operator.refundRegistration.offlineTransfer.transferDate",
+        )}
+        error={transferDateError}
+      >
+        {(control) => (
+          <Input type="date" name="transferDate" {...control} />
+        )}
+      </Field>
+      <Field
+        label={t(
+          lang,
+          "operator.refundRegistration.offlineTransfer.bankReference",
+        )}
+        error={bankReferenceError}
+      >
+        {(control) => <Input name="bankReference" {...control} />}
+      </Field>
+      <Field
+        label={t(lang, "operator.refundRegistration.offlineTransfer.note")}
+        help={t(lang, "operator.refundRegistration.offlineTransfer.noteHelp")}
+        error={noteError}
+      >
+        {(control) => <Input name="note" {...control} />}
+      </Field>
+      {formError !== undefined && (
+        <Alert tone="destructive">{formError}</Alert>
+      )}
+      <Button type="submit" variant="secondary">
+        {t(lang, "operator.refundRegistration.offlineTransfer.action")}
+      </Button>
+    </form>
   );
 }
 
@@ -1414,15 +1783,22 @@ function VoidConfirmDialog({
  * 「失败的退款」区块（#2371）：表格 + 作废确认框 + 成功提示。fetcher 放
  * 在区块层：成功是 idle + data 为 null（data(null)），此时 loader 已因
  * 重验证少这一行——关框、显示成功提示；服务端拒绝时框留在原地显示错误。
+ * 行内登记表单（#3057）走整页 POST，错误从 useActionData 来，按下发的
+ * ledgerEntryId 只落提交那一行；它的成功是 302 回本页，fetcher.data 仍
+ * 是 null 不会出现，作废成功提示不受影响。
  */
 function FailedRefundsSection({
   rows,
   lang,
+  jobId,
 }: {
   rows: FailedRefundRow[];
   lang: "en" | "zh-CN";
+  jobId: string;
 }) {
   const fetcher = useFetcher<typeof action>();
+  // 线下转账登记的错误（普通 <form> 整页提交后 actionData 在路由层）。
+  const offlineTransfer = offlineTransferResultOf(useActionData<typeof action>());
   // 正在作废的行（弹框开着）；null 关框。
   const [target, setTarget] = useState<FailedRefundRow | null>(null);
   // 作废成功提示（这一行已因 loader 重验证从列表消失）。
@@ -1457,6 +1833,8 @@ function FailedRefundsSection({
           rows={rows}
           lang={lang}
           busy={submitting}
+          jobId={jobId}
+          offlineTransfer={offlineTransfer}
           onVoid={(row) => {
             setTarget(row);
             setVoided(false);
@@ -1494,8 +1872,105 @@ function FailedRefundsSection({
   );
 }
 
+/**
+ * 「线下转账登记」区块（#3057）：已登记的记录表 + 保存成功提示（
+ * ?saved=offlineTransfer，整页 302 回来时带上）。
+ */
+export function OfflineTransfersSection({
+  rows,
+  lang,
+  saved,
+}: {
+  rows: OfflineTransferRow[];
+  lang: "en" | "zh-CN";
+  saved: boolean;
+}) {
+  const columns: DataTableColumn<OfflineTransferRow>[] = [
+    {
+      key: "amount",
+      header: t(lang, "operator.refundRegistration.offlineTransfer.column.amount"),
+      align: "right",
+      // 金额不折行（#2992），同 RegistrationTable。
+      render: (row) => (
+        <span className="whitespace-nowrap">
+          <Money cents={row.amount} lang={lang} />
+        </span>
+      ),
+    },
+    {
+      key: "transferDate",
+      header: t(
+        lang,
+        "operator.refundRegistration.offlineTransfer.column.transferDate",
+      ),
+      render: (row) => (
+        <span className="whitespace-nowrap tabular-nums">{row.transferDate}</span>
+      ),
+    },
+    {
+      key: "bankReference",
+      header: t(
+        lang,
+        "operator.refundRegistration.offlineTransfer.column.bankReference",
+      ),
+      render: (row) => row.bankReference,
+    },
+    {
+      key: "note",
+      header: t(lang, "operator.refundRegistration.offlineTransfer.column.note"),
+      render: (row) => row.note,
+    },
+    {
+      key: "operator",
+      header: t(
+        lang,
+        "operator.refundRegistration.offlineTransfer.column.operator",
+      ),
+      render: (row) => row.operatorName,
+    },
+    {
+      key: "at",
+      header: t(lang, "operator.refundRegistration.offlineTransfer.column.at"),
+      render: (row) => (
+        <span className="whitespace-nowrap tabular-nums">{row.at}</span>
+      ),
+    },
+  ];
+
+  return (
+    <Card>
+      <CardTitle>
+        {t(lang, "operator.refundRegistration.offlineTransfer.title")}
+      </CardTitle>
+      {saved && (
+        <div className="mt-3">
+          <Alert tone="success">
+            {t(lang, "operator.refundRegistration.offlineTransfer.success")}
+          </Alert>
+        </div>
+      )}
+      <div className="mt-3">
+        <DataTable
+          columns={columns}
+          rows={rows}
+          getRowKey={(row) => row.ledgerEntryId}
+          empty={
+            <EmptyState
+              icon={<Banknote size={24} />}
+              title={t(
+                lang,
+                "operator.refundRegistration.offlineTransfer.empty",
+              )}
+            />
+          }
+        />
+      </div>
+    </Card>
+  );
+}
+
 export default function OperatorRefundRegistrationPage() {
-  const { lang, jobId, jobTitle, entries, failedRefunds } =
+  const { lang, jobId, jobTitle, entries, failedRefunds, offlineTransfers, savedOfflineTransfer } =
     useLoaderData<typeof loader>();
   // 表单卡片里正在登记的分录；null 关卡片。
   const [selected, setSelected] = useState<EntryRow | null>(null);
@@ -1552,7 +2027,14 @@ export default function OperatorRefundRegistrationPage() {
       </Card>
       {/* 失败的退款区块（#2371）：作废后这一行从列表消失，下一轮派发
           会把分录重新当待登记。 */}
-      <FailedRefundsSection rows={failedRefunds} lang={lang} />
+      <FailedRefundsSection rows={failedRefunds} lang={lang} jobId={jobId} />
+      {/* 线下转账登记区块（#3057）：登记成功的分录从 Failed refunds 消失
+          （存储层排除），在这里列出。 */}
+      <OfflineTransfersSection
+        rows={offlineTransfers}
+        lang={lang}
+        saved={savedOfflineTransfer}
+      />
       {/* 登记表单卡片：分录从列表消失（登记成功）后 selected 一起关掉。 */}
       {selected !== null && (
         <Card>

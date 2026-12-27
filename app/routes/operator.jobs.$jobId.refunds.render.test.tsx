@@ -12,7 +12,11 @@ import { describe, expect, it } from "vitest";
 import {
   default as OperatorRefundRegistrationPage,
   FailedRefundsTable,
+  OfflineTransferForm,
+  OfflineTransfersSection,
   formErrorMessage,
+  offlineTransferErrorMessage,
+  offlineTransferFormErrors,
   RegistrationConfirmDetails,
   RegistrationFormSummary,
   registrationFormErrors,
@@ -24,6 +28,8 @@ import {
   voidFormErrors,
   type EntryRow,
   type FailedRefundRow,
+  type OfflineTransferFormResult,
+  type OfflineTransferRow,
 } from "./operator.jobs.$jobId.refunds";
 import { formatDateTime } from "../i18n/datetime";
 import { t } from "../i18n";
@@ -86,6 +92,8 @@ const VOID_READY: FailedRefundRow = {
   status: "failed",
   voidable: true,
   voidableAt: "2026-12-19T20:00:00.000Z",
+  // SECURED 来源的普通退款：不挂登记表单（#3057）。
+  guarantee: false,
 };
 const VOID_WAIT: FailedRefundRow = {
   ledgerEntryId: "entry-2",
@@ -95,8 +103,38 @@ const VOID_WAIT: FailedRefundRow = {
   status: "canceled",
   voidable: false,
   voidableAt: "2026-12-21T09:30:00.000Z",
+  guarantee: false,
+};
+// Guarantee 赔付的失败行（#3057）：操作列在作废按钮下再挂「登记已线下
+// 转账」表单。单独放，不并进 VOID_ROWS——那边的用例按「按钮恰好两个」
+// 断言，Guarantee 行不合作废数量的口径。
+const VOID_GUARANTEE: FailedRefundRow = {
+  ledgerEntryId: "entry-g1",
+  refundId: "re_guarantee1",
+  amount: 12_000,
+  at: "19 Dec, 9:00 pm",
+  status: "failed",
+  voidable: true,
+  voidableAt: "2026-12-19T21:00:00.000Z",
+  guarantee: true,
+};
+const VOID_GUARANTEE_SECOND: FailedRefundRow = {
+  ...VOID_GUARANTEE,
+  ledgerEntryId: "entry-g2",
+  refundId: "re_guarantee2",
 };
 const VOID_ROWS: FailedRefundRow[] = [VOID_READY, VOID_WAIT];
+
+// 一条线下转账登记（#3057）：展示用的完整行，表格用例直接传。
+const OFFLINE_TRANSFER_ROW: OfflineTransferRow = {
+  ledgerEntryId: "entry-g1",
+  amount: 12_000,
+  transferDate: "2026-12-01",
+  bankReference: "GT-0001",
+  note: "Paid via bank branch",
+  operatorName: "Operator 1",
+  at: formatDateTime(new Date("2026-12-08T08:00:00.000Z"), "en"),
+};
 
 const BASE = {
   lang: "en" as Lang,
@@ -106,6 +144,9 @@ const BASE = {
   // 失败的退款区块（#2371）：页面级用例默认空（空状态），带行的用例
   // 单独传 VOID_ROWS。
   failedRefunds: [] as FailedRefundRow[],
+  // 线下转账登记区块（#3057）：页面级用例默认空，带登记的用例单独传。
+  offlineTransfers: [] as OfflineTransferRow[],
+  savedOfflineTransfer: false,
 };
 
 function render(overrides: Partial<typeof BASE> = {}): string {
@@ -612,6 +653,8 @@ describe("/operator/jobs/:jobId/refunds 渲染：失败的退款区块（#2371�
         lang="en"
         busy={false}
         onVoid={() => {}}
+        jobId="job-1"
+        offlineTransfer={undefined}
       />,
     );
     // 表头逐个按元素断言（不是整页 contains：漏了一列要能失败）。
@@ -651,6 +694,8 @@ describe("/operator/jobs/:jobId/refunds 渲染：失败的退款区块（#2371�
         lang="zh-CN"
         busy={false}
         onVoid={() => {}}
+        jobId="job-1"
+        offlineTransfer={undefined}
       />,
     );
     expect(html.match(/<th[^>]*>记账时间<\/th>/)).toHaveLength(1);
@@ -679,6 +724,8 @@ describe("/operator/jobs/:jobId/refunds 渲染：失败的退款区块（#2371�
         lang="en"
         busy
         onVoid={() => {}}
+        jobId="job-1"
+        offlineTransfer={undefined}
       />,
     );
     const buttons = buttonTagsByName(html, "Void and re-dispatch");
@@ -847,5 +894,332 @@ describe("/operator/jobs/:jobId/refunds 渲染：失败的退款区块（#2371�
     const html = render({ lang: "zh-CN" });
     expect(html).toContain("没有失败的退款");
     expect(buttonTagsByName(html, "作废并重新派发")).toHaveLength(0);
+  });
+});
+
+describe("/operator/jobs/:jobId/refunds 渲染：登记已线下转账表单（#3057）", () => {
+  it("en：Guarantee 失败行有登记表单（隐藏 intent / ledgerEntryId、三个字段、提交按钮），非 Guarantee 行没有", () => {
+    const html = renderToStaticMarkup(
+      <FailedRefundsTable
+        rows={[VOID_GUARANTEE, VOID_READY]}
+        lang="en"
+        busy={false}
+        onVoid={() => {}}
+        jobId="job-1"
+        offlineTransfer={undefined}
+      />,
+    );
+    // 表单挂在 Guarantee 行：提交地址是本页、带 intent 与分录 id。
+    expect(html).toContain('action="/operator/jobs/job-1/refunds"');
+    expect(html).toContain('name="intent" value="offlineTransfer"');
+    expect(
+      html.match(/name="ledgerEntryId" value="entry-g1"/g),
+    ).toHaveLength(1);
+    // 三个字段按元素断言（漏一个要能失败）；转账日期是日期输入。
+    expect(html.match(/<label[^>]*>Transfer date<\/label>/g)).toHaveLength(1);
+    expect(html.match(/<label[^>]*>Bank reference<\/label>/g)).toHaveLength(1);
+    expect(html.match(/<label[^>]*>Note<\/label>/g)).toHaveLength(1);
+    expect(html.match(/name="transferDate"[^>]*type="date"|type="date"[^>]*name="transferDate"/g)).toHaveLength(1);
+    expect(html.match(/name="bankReference"/g)).toHaveLength(1);
+    expect(html.match(/name="note"/g)).toHaveLength(1);
+    expect(html).toContain("Optional");
+    expect(buttonTagsByName(html, "Record offline transfer")).toHaveLength(1);
+    // 否定断言先定位：SECURED 行存在且唯一，它行内没有登记表单。
+    const securedRows = rowsContaining(html, "re_void_ready1");
+    expect(securedRows).toHaveLength(1);
+    expect(securedRows[0]).not.toContain("Record offline transfer");
+    expect(securedRows[0]).not.toContain('name="intent"');
+  });
+
+  it("zh-CN：表单字段按中文显示（转账日期 / 银行流水号 / 备注 / 选填），按钮是 登记已线下转账", () => {
+    const html = renderToStaticMarkup(
+      <FailedRefundsTable
+        rows={[VOID_GUARANTEE]}
+        lang="zh-CN"
+        busy={false}
+        onVoid={() => {}}
+        jobId="job-1"
+        offlineTransfer={undefined}
+      />,
+    );
+    expect(html.match(/<label[^>]*>转账日期<\/label>/g)).toHaveLength(1);
+    expect(html.match(/<label[^>]*>银行流水号<\/label>/g)).toHaveLength(1);
+    expect(html.match(/<label[^>]*>备注<\/label>/g)).toHaveLength(1);
+    expect(html).toContain("选填");
+    expect(buttonTagsByName(html, "登记已线下转账")).toHaveLength(1);
+  });
+
+  it("错误只落在提交那一行：alreadyRecorded 显示在 entry-g1 的表单里，entry-g2 的表单没有", () => {
+    const result: OfflineTransferFormResult = {
+      intent: "offlineTransfer",
+      error: "alreadyRecorded",
+      ledgerEntryId: "entry-g1",
+    };
+    const html = renderToStaticMarkup(
+      <FailedRefundsTable
+        rows={[VOID_GUARANTEE, VOID_GUARANTEE_SECOND]}
+        lang="en"
+        busy={false}
+        onVoid={() => {}}
+        jobId="job-1"
+        offlineTransfer={result}
+      />,
+    );
+    const first = rowsContaining(html, "re_guarantee1");
+    const second = rowsContaining(html, "re_guarantee2");
+    expect(first).toHaveLength(1);
+    expect(second).toHaveLength(1);
+    expect(alertTexts(first[0]!)).toEqual([
+      "This entry already has an offline transfer record.",
+    ]);
+    expect(fieldErrorTexts(second[0]!)).toEqual([]);
+    expect(second[0]!).not.toContain("already has an offline transfer");
+  });
+
+  it("invalidInput 按字段分文案：transferDate 的错误挂在转账日期字段下，不出现表单级 Alert", () => {
+    const result: OfflineTransferFormResult = {
+      intent: "offlineTransfer",
+      error: "invalidInput",
+      field: "transferDate",
+      ledgerEntryId: "entry-g1",
+    };
+    const html = renderToStaticMarkup(
+      <OfflineTransferForm
+        row={VOID_GUARANTEE}
+        lang="en"
+        jobId="job-1"
+        result={result}
+      />,
+    );
+    expect(fieldErrorTexts(html)).toEqual([
+      "The transfer date must be an existing date not in the future.",
+    ]);
+    expect(alertTexts(html)).toEqual([]);
+  });
+
+  it("错误码到固定文案：en / zh-CN 完整文案（含 invalidInput 按字段分文案），不回显用户输入", () => {
+    expect(offlineTransferErrorMessage("en", "notGuarantee")).toBe(
+      "This ledger entry is not a guarantee payout of this job. Refresh the list.",
+    );
+    expect(offlineTransferErrorMessage("en", "notFailed")).toBe(
+      "This entry has no failed refund left to record. Refresh the list.",
+    );
+    expect(offlineTransferErrorMessage("en", "pending")).toBe(
+      "A refund of this entry has not settled yet. Wait for it to finish before recording an offline transfer.",
+    );
+    expect(offlineTransferErrorMessage("en", "alreadyRecorded")).toBe(
+      "This entry already has an offline transfer record.",
+    );
+    expect(offlineTransferErrorMessage("en", "invalidInput")).toBe(
+      "Invalid request. Refresh and try again.",
+    );
+    expect(offlineTransferErrorMessage("en", "invalidInput", "transferDate")).toBe(
+      "The transfer date must be an existing date not in the future.",
+    );
+    expect(offlineTransferErrorMessage("en", "invalidInput", "bankReference")).toBe(
+      "A bank reference is required.",
+    );
+    expect(offlineTransferErrorMessage("en", "invalidInput", "note")).toBe(
+      "The note contains characters that are not allowed or is too long.",
+    );
+
+    expect(offlineTransferErrorMessage("zh-CN", "notGuarantee")).toBe(
+      "这条分录不是本 Job 的 Guarantee 赔付分录。请刷新列表。",
+    );
+    expect(offlineTransferErrorMessage("zh-CN", "notFailed")).toBe(
+      "这条分录没有可登记的失败退款。请刷新列表。",
+    );
+    expect(offlineTransferErrorMessage("zh-CN", "pending")).toBe(
+      "这条分录还有退款没出结果，等它完成后再登记线下转账。",
+    );
+    expect(offlineTransferErrorMessage("zh-CN", "alreadyRecorded")).toBe(
+      "这条分录已经登记过线下转账。",
+    );
+    expect(offlineTransferErrorMessage("zh-CN", "invalidInput")).toBe(
+      "请求不合法。请刷新后重试。",
+    );
+    expect(
+      offlineTransferErrorMessage("zh-CN", "invalidInput", "transferDate"),
+    ).toBe("转账日期必须是存在的日期，且不能晚于今天。");
+    expect(
+      offlineTransferErrorMessage("zh-CN", "invalidInput", "bankReference"),
+    ).toBe("请填写银行流水号。");
+    expect(offlineTransferErrorMessage("zh-CN", "invalidInput", "note")).toBe(
+      "备注包含不允许的字符或太长了。",
+    );
+    // 文案里不回显用户输入（银行流水号、备注原文不进错误文案）。
+    for (const lang of ["en", "zh-CN"] as const) {
+      for (const code of [
+        "notGuarantee",
+        "notFailed",
+        "pending",
+        "alreadyRecorded",
+        "invalidInput",
+      ] as const) {
+        expect(offlineTransferErrorMessage(lang, code, "bankReference")).not.toContain(
+          "GT-0001",
+        );
+      }
+    }
+  });
+
+  it("offlineTransferFormErrors 按字段路由：bankReference / note 各挂各的字段，无 field 时挂表单级", () => {
+    const bankReference = offlineTransferFormErrors(
+      {
+        intent: "offlineTransfer",
+        error: "invalidInput",
+        field: "bankReference",
+        ledgerEntryId: "entry-g1",
+      },
+      "en",
+    );
+    expect(bankReference.bankReferenceError).toBe("A bank reference is required.");
+    expect(bankReference.transferDateError).toBeUndefined();
+    expect(bankReference.noteError).toBeUndefined();
+    expect(bankReference.formError).toBeUndefined();
+
+    const note = offlineTransferFormErrors(
+      {
+        intent: "offlineTransfer",
+        error: "invalidInput",
+        field: "note",
+        ledgerEntryId: "entry-g1",
+      },
+      "en",
+    );
+    expect(note.noteError).toBe(
+      "The note contains characters that are not allowed or is too long.",
+    );
+    expect(note.formError).toBeUndefined();
+
+    const formLevel = offlineTransferFormErrors(
+      {
+        intent: "offlineTransfer",
+        error: "notFailed",
+        ledgerEntryId: "entry-g1",
+      },
+      "en",
+    );
+    expect(formLevel.formError).toBe(
+      "This entry has no failed refund left to record. Refresh the list.",
+    );
+    expect(formLevel.transferDateError).toBeUndefined();
+    expect(formLevel.bankReferenceError).toBeUndefined();
+    expect(formLevel.noteError).toBeUndefined();
+  });
+});
+
+describe("/operator/jobs/:jobId/refunds 渲染：线下转账登记区块（#3057）", () => {
+  it("en：区块标题、六个表头逐个按元素齐，行显示金额、转账日期、参考号、备注、登记人、登记时间", () => {
+    const html = renderToStaticMarkup(
+      <OfflineTransfersSection
+        rows={[OFFLINE_TRANSFER_ROW]}
+        lang="en"
+        saved={false}
+      />,
+    );
+    expect(html).toContain("Offline transfer records");
+    expect(html.match(/<th[^>]*>Amount<\/th>/g)).toHaveLength(1);
+    expect(html.match(/<th[^>]*>Transfer date<\/th>/g)).toHaveLength(1);
+    expect(html.match(/<th[^>]*>Bank reference<\/th>/g)).toHaveLength(1);
+    expect(html.match(/<th[^>]*>Note<\/th>/g)).toHaveLength(1);
+    expect(html.match(/<th[^>]*>Recorded by<\/th>/g)).toHaveLength(1);
+    expect(html.match(/<th[^>]*>Recorded at<\/th>/g)).toHaveLength(1);
+    // 金额 / 转账日期 / 登记时间外面套了不折行的 span：按 >text< 出现
+    // 次数断言（既是唯一性也是存在性）；纯文字单元格用 cellTags。
+    expect(html.match(/>NZ\$120\.00</g)).toHaveLength(1);
+    expect(html.match(/>2026-12-01</g)).toHaveLength(1);
+    expect(
+      html.match(
+        new RegExp(
+          `>${formatDateTime(new Date("2026-12-08T08:00:00.000Z"), "en")}<`,
+          "g",
+        ),
+      ),
+    ).toHaveLength(1);
+    expect(cellTags(html, "GT-0001")).toHaveLength(1);
+    expect(cellTags(html, "Paid via bank branch")).toHaveLength(1);
+    expect(cellTags(html, "Operator 1")).toHaveLength(1);
+    // 没保存就不显示成功提示。
+    expect(html).not.toContain(
+      "Offline transfer recorded. The refund is treated as settled.",
+    );
+  });
+
+  it("zh-CN：表头按中文显示（金额 / 转账日期 / 银行流水号 / 备注 / 登记人 / 登记时间），登记时间按中文格式", () => {
+    const row: OfflineTransferRow = {
+      ...OFFLINE_TRANSFER_ROW,
+      at: formatDateTime(new Date("2026-12-08T08:00:00.000Z"), "zh-CN"),
+    };
+    const html = renderToStaticMarkup(
+      <OfflineTransfersSection rows={[row]} lang="zh-CN" saved={false} />,
+    );
+    expect(html).toContain("线下转账登记");
+    expect(html.match(/<th[^>]*>金额<\/th>/g)).toHaveLength(1);
+    expect(html.match(/<th[^>]*>转账日期<\/th>/g)).toHaveLength(1);
+    expect(html.match(/<th[^>]*>银行流水号<\/th>/g)).toHaveLength(1);
+    expect(html.match(/<th[^>]*>备注<\/th>/g)).toHaveLength(1);
+    expect(html.match(/<th[^>]*>登记人<\/th>/g)).toHaveLength(1);
+    expect(html.match(/<th[^>]*>登记时间<\/th>/g)).toHaveLength(1);
+    expect(cellTags(html, "GT-0001")).toHaveLength(1);
+    expect(
+      html.match(
+        new RegExp(
+          `>${formatDateTime(new Date("2026-12-08T08:00:00.000Z"), "zh-CN")}<`,
+          "g",
+        ),
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("空状态：没有线下转账登记（en / zh-CN），也没有成功提示", () => {
+    const en = renderToStaticMarkup(
+      <OfflineTransfersSection rows={[]} lang="en" saved={false} />,
+    );
+    expect(en).toContain("No offline transfer records");
+    const zh = renderToStaticMarkup(
+      <OfflineTransfersSection rows={[]} lang="zh-CN" saved={false} />,
+    );
+    expect(zh).toContain("没有线下转账登记");
+  });
+
+  it("saved=true：成功提示出现一次（en / zh-CN 完整文案）", () => {
+    const en = renderToStaticMarkup(
+      <OfflineTransfersSection
+        rows={[OFFLINE_TRANSFER_ROW]}
+        lang="en"
+        saved
+      />,
+    );
+    expect(en.split("Offline transfer recorded. The refund is treated as settled.").length - 1).toBe(1);
+    const zh = renderToStaticMarkup(
+      <OfflineTransfersSection
+        rows={[OFFLINE_TRANSFER_ROW]}
+        lang="zh-CN"
+        saved
+      />,
+    );
+    expect(zh.split("已登记线下转账，该笔赔付视为已退。").length - 1).toBe(1);
+  });
+
+  it("页面级：默认渲染出空的线下转账登记区块；带登记与 savedOfflineTransfer 时显示登记行与成功提示", () => {
+    const empty = render();
+    expect(empty).toContain("Offline transfer records");
+    expect(empty).toContain("No offline transfer records");
+    expect(empty).not.toContain("Record offline transfer");
+
+    const filled = render({
+      failedRefunds: [VOID_GUARANTEE],
+      offlineTransfers: [OFFLINE_TRANSFER_ROW],
+      savedOfflineTransfer: true,
+    });
+    expect(filled).toContain("Offline transfer records");
+    expect(filled).toContain(
+      "Offline transfer recorded. The refund is treated as settled.",
+    );
+    expect(cellTags(filled, "GT-0001")).toHaveLength(1);
+    expect(cellTags(filled, "Operator 1")).toHaveLength(1);
+    // 失败行同时挂着登记表单（Guarantee 行）。
+    expect(buttonTagsByName(filled, "Record offline transfer")).toHaveLength(1);
   });
 });
