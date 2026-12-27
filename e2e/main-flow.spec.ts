@@ -3879,9 +3879,12 @@ test.describe.serial("主链路", () => {
     // 支付手续费（#2994）：夹具发布即扣款（withInstantPayment），已入账
     // 的取账本首条 Payment Fee——120+6 的 2.7% 取 3.40 加固定 0.30 得
     // 3.70；价格明细行没有 role：从行文案向上找一行，断言同行金额。
-    await expect(page.getByText("Payment Fee").locator("..")).toContainText(
-      "NZ$3.70",
-    );
+    // #3020 起取消确认框（关闭的原生 <dialog> 一直在 DOM 里）也有
+    // Payment Fee 行：同上面 Job price / Service Fee 用 .first() 取明细
+    // 那行（价格区在改价/取消卡之前）。
+    await expect(
+      page.getByText("Payment Fee").first().locator(".."),
+    ).toContainText("NZ$3.70");
     // 价格明细行没有 role：从「Total due」文案向上找一行，断言同行金额
     // （#2994 起合计按三项算：120 + 6 + 3.70 = 129.70）。
     await expect(page.getByText("Total due").locator("..")).toContainText(
@@ -5361,7 +5364,7 @@ test.describe.serial("主链路", () => {
     await expect(dialog).toBeVisible();
     await expect(
       dialog.getByText(
-        "The worker hasn't checked in yet. Cancelling will refund the job price held for this job; the Service Fee is not refunded:",
+        "The worker hasn't checked in yet. Cancelling will refund the job price held for this job; the Service Fee and Payment Fee are not refunded:",
       ),
     ).toBeVisible();
     await expect(dialog).toContainText("NZ$120.00");
@@ -5444,7 +5447,7 @@ test.describe.serial("主链路", () => {
     await expect(locatedDialog).toBeVisible();
     await expect(
       locatedDialog.getByText(
-        "The worker has checked in within the Time Window with location. Cancelling will pay the Call-out Fee for the visit to the worker and refund the rest; the Service Fee is not refunded:",
+        "The worker has checked in within the Time Window with location. Cancelling will pay the Call-out Fee for the visit to the worker and refund the rest; the Service Fee and Payment Fee are not refunded:",
       ),
     ).toBeVisible();
     await expect(
@@ -5484,7 +5487,7 @@ test.describe.serial("主链路", () => {
     await expect(unlocatedDialog).toBeVisible();
     await expect(
       unlocatedDialog.getByText(
-        "The worker has checked in, but not within the Time Window with location, so no Call-out Fee applies. Cancelling will refund the job price held for this job; the Service Fee is not refunded:",
+        "The worker has checked in, but not within the Time Window with location, so no Call-out Fee applies. Cancelling will refund the job price held for this job; the Service Fee and Payment Fee are not refunded:",
       ),
     ).toBeVisible();
     await expect(unlocatedDialog).not.toContainText("Call-out Fee (paid to worker)");
@@ -13584,7 +13587,7 @@ test.describe.serial("主链路", () => {
       //（#1876）。
       await expect(
         main.getByText(
-          "The worker abandoned this job after the start time. Your job price refund is being processed; the Service Fee is not refunded. You can re-publish it with the same details.",
+          "The worker abandoned this job after the start time. Your job price refund is being processed; the Service Fee and the Payment Fee (NZ$3.70) are not refunded. You can re-publish it with the same details.",
           { exact: true },
         ),
       ).toBeVisible();
