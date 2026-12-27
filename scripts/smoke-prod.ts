@@ -900,6 +900,9 @@ async function checkAddressLeak(port: number): Promise<void> {
       // 只读，门禁一并挡非 Operator。
       "/operator/workers",
       "/operator/workers/x",
+      // 审计记录列表页（#3177，Audit Log 10b/11）：只读，门禁一并挡非
+      // Operator；general 的响应不含资金类动作记录。
+      "/operator/audit-log",
       "/worker",
       "/worker/jobs",
       `/worker/jobs/${job.id}`,

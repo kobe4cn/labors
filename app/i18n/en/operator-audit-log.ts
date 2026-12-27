@@ -22,6 +22,8 @@ export default {
   "operator.auditLog.actor.system": "System",
   "operator.auditLog.scope.platform": "Platform",
   "operator.auditLog.none": "—",
+  // 列表为空（#3177）：none 是单元格占位符，不能当空态提示用。
+  "operator.auditLog.empty": "No audit records",
   // 身份
   "operator.auditLog.action.identity.approve": "Identity verification approved",
   "operator.auditLog.action.identity.reject": "Identity verification rejected",

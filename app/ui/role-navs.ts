@@ -14,6 +14,7 @@ import {
   Plus,
   Receipt,
   Scale,
+  ScrollText,
   Settings,
   ShieldCheck,
   Star,
@@ -129,11 +130,12 @@ export function requesterNavItems(lang: Lang): {
  * Operator 侧栏：顺序照 app/routes/dev.ui.tsx 的 operatorNav（jobs、
  * credentials、disputes、payouts 在 config 之前）；Jobs（#840）、资质审核
  * （credentials）、身份核验（identity，#2517，紧接资质审核之后）、
- * Dispute（#1292）、质保（#1545，紧接 Dispute 之后）与
- * Worker（#1940，紧接质保之后）两档 Operator 都显示，财务专属入口
- *（Payouts 与 Recovery，#375、#1027）只对 finance 显示、排在 Worker 之后，
- * 权限判断（user.operatorPermission === "finance"，未设按 general，
- * ADR 0006）由调用方做完再把 isFinance 传进来。
+ * Dispute（#1292）、质保（#1545，紧接 Dispute 之后）、Worker（#1940，
+ * 紧接质保之后）与审计记录（auditLog，#3177，紧接 Worker 之后）两档
+ * Operator 都显示，财务专属入口（Payouts 与 Recovery，#375、#1027）只对
+ * finance 显示、排在 Worker 与审计记录之后，权限判断
+ *（user.operatorPermission === "finance"，未设按 general，ADR 0006）
+ * 由调用方做完再把 isFinance 传进来。
  */
 export function operatorNavItems(lang: Lang, isFinance: boolean): NavItem[] {
   const nav: NavItem[] = [];
@@ -175,6 +177,14 @@ export function operatorNavItems(lang: Lang, isFinance: boolean): NavItem[] {
     label: t(lang, "operator.workers.title"),
     icon: Users,
     to: "/operator/workers",
+  });
+  // 审计记录（#3177，Audit Log 10b/11）：两档 Operator 都显示；general
+  // 在页面里看不到资金类动作（服务端过滤），入口本身不区分档位。
+  nav.push({
+    key: "auditLog",
+    label: t(lang, "common.nav.operator.auditLog"),
+    icon: ScrollText,
+    to: "/operator/audit-log",
   });
   if (isFinance) {
     nav.push({
