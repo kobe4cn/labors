@@ -13,9 +13,12 @@
 // #3090（SYS-016）起每轮设发送上限（NEW_JOB_PUSH_MAX_PUBLISHES_PER_ROUND，
 // deps.maxPublishesPerRound 可覆盖）：额度用完的本轮不写 newJobPushedAt
 // 就结束，剩下的 Job 与 Worker 留给下一轮续推（claimJobPush 按 (Job,
-// Worker) 去重，不重复也不漏）。单轮占 exclusive("advance") 锁的时间
-// 上限约为「限额 × 短信延迟」，不再长时间卡住排在推送之后的规则、整个
-// 下一轮和拿同一把锁的手工退款登记与作废。
+// Worker) 去重，不重复也不漏）。#3150 起每轮额度在待推 Job 之间均分
+//（按发布时间从早到晚轮转，每张单份额 = 剩余额度 ÷ 剩余待推单数向上
+// 取整）：后发的单不再排在整轮额度之后、等前面的单推完才开始。单轮
+// 占 exclusive("advance") 锁的时间上限约为「限额 × 短信延迟」，不再
+// 长时间卡住排在推送之后的规则、整个下一轮和拿同一把锁的手工退款
+// 登记与作废。
 //
 // 规则只挑「open 且未推过」的 Job。推送对象的开放阶段筛选（Favorite
 // 专属期、Priority Window，#741）在 pushNewJob 里做（#652 拆 1/3，
@@ -56,31 +59,50 @@ export function newJobPushRule(deps: {
       remaining:
         deps.maxPublishesPerRound ?? NEW_JOB_PUSH_MAX_PUBLISHES_PER_ROUND,
     };
-    const due = (await deps.repo.listJobs()).filter(
-      (job) => job.status === "open" && job.newJobPushedAt === undefined,
-    );
-    for (const job of due) {
+    const due = (await deps.repo.listJobs())
+      .filter((job) => job.status === "open" && job.newJobPushedAt === undefined)
+      // 按发布时间从早到晚轮转（#3150）；同刻发布的保持 listJobs 的
+      // 插入顺序（两个仓库实现都按插入序返回，sort 稳定）。
+      .sort((a, b) => a.publishedAt.getTime() - b.publishedAt.getTime());
+    for (const [index, job] of due.entries()) {
+      // 总额度用完（SYS-016）：本轮到此为止，剩下的 Job 与 Worker
+      // 留给下一轮续推。
+      if (budget.remaining <= 0) break;
+      // 每轮额度在待推 Job 之间均分（#3150）：本轮份额 = 剩余额度 ÷
+      // 剩余待推单数（向上取整，至少 1），某张单没用完的份额留给后面
+      // 的单——后发的单不再排在整轮额度之后长时间等前一张推完。额度
+      // 不限（Infinity，旧行为）时不均分：每张单份额都是 Infinity、事后
+      // 不扣总额度（Infinity - Infinity 是 NaN，会让后面的单照发却不写
+      // 标记）。
+      const unlimited = !Number.isFinite(budget.remaining);
+      const share = unlimited
+        ? Infinity
+        : Math.max(1, Math.ceil(budget.remaining / (due.length - index)));
+      const perJob = { remaining: share };
       try {
         // 先推再标记：推送抛错（如 listWorkerProfiles 失败）时不标记，
         // 下一轮重试；pushNewJob 内部已按 Worker 去重，重试不会重复发。
-        await pushNewJob(deps, job, { budget });
-        // 额度用完（SYS-016）：本轮到此为止，这张 Job 不写
-        // newJobPushedAt（哪怕额度恰好用在它的最后一个 Worker 上——
-        // 下一轮 claim 全部落空、发 0 条后再补标记），剩下的 Job 与
-        // Worker 留给下一轮续推。
-        if (budget.remaining <= 0) break;
-        // 条件更新而不是 updateJob：后者整行无条件覆盖，会冲掉并发的
-        // Grab 或取消。返回 undefined 说明被抢先，不处理。
-        await deps.repo.transitionOpenJobWithEntries(
-          { ...job, newJobPushedAt: now },
-          { status: "open", price: job.price },
-          [],
-        );
+        await pushNewJob(deps, job, { budget: perJob });
+        // 本单份额没用完说明合格 Worker 已全部 claim 过（推完）：写
+        // newJobPushedAt。份额恰好用完时不能确定是否还有剩余 Worker，
+        // 不写标记、留到下一轮（下一轮 claim 全部落空、发 0 条后再补
+        // 标记）。条件更新而不是 updateJob：后者整行无条件覆盖，会冲掉
+        // 并发的 Grab 或取消。返回 undefined 说明被抢先，不处理。
+        if (perJob.remaining > 0) {
+          await deps.repo.transitionOpenJobWithEntries(
+            { ...job, newJobPushedAt: now },
+            { status: "open", price: job.price },
+            [],
+          );
+        }
       } catch (error) {
         // 只写 job id 与错误类型：message 可能含手机号、推送正文等隐私
         const errorName = error instanceof Error ? error.name : typeof error;
         console.error(`new job push failed for job ${job.id}: ${errorName}`);
       }
+      // 实际用掉的份额从总额度扣（出错提前停、推完有余，都留给后面
+      // 的单）；扣到 0 后下一轮循环开头 break。不限额时不扣。
+      if (!unlimited) budget.remaining -= share - perJob.remaining;
     }
   };
 }

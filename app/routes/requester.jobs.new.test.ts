@@ -15,6 +15,7 @@ import { PRESET_CREDENTIAL_TYPES } from "../core/credential-type";
 import type { CategorySnapshot } from "../core/ports/category";
 import { DEFAULT_OPEN_PHASE_CONFIG } from "../core/ports/open-phase";
 import type { AddressDetails } from "../core/ports";
+import type { JobStatus } from "../core/ports/job";
 import {
   FakeAddressLookup,
   FakeClock,
@@ -3004,7 +3005,7 @@ describe("/requester/jobs/new loader", () => {
     return { ...category, categoryId: category.id };
   }
 
-  function saveSourceJob(requesterId: string) {
+  function saveSourceJob(requesterId: string, status: JobStatus = "expired") {
     return state.repo!.saveJob({
       requesterId,
       title: "Garden tidy-up",
@@ -3014,7 +3015,7 @@ describe("/requester/jobs/new loader", () => {
         start: new Date("2027-01-11T20:00:00Z"),
         end: new Date("2027-01-11T22:00:00Z"),
       },
-      status: "expired",
+      status,
       publishedAt: new Date("2027-01-10T08:00:00Z"),
       addressStreet: "12 Main Street",
       addressSuburb: "Mt Wellington",
@@ -3035,6 +3036,46 @@ describe("/requester/jobs/new loader", () => {
     // 假时钟在 commitLogin 之前开（会话 exp 按 Date.now() 判）：
     // 2027-01-10T08:00:00Z 是 NZ 2027-01-10 21:00，defaults.date 应是
     // 2027-01-11，而不是来源单的时间窗。
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2027-01-10T08:00:00.000Z"));
+    try {
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+      const data = await route.loader(
+        loaderArgs({ Cookie: cookie }, `?from=${source.id}`),
+      );
+
+      expect(data.prefill).toEqual({
+        title: "Garden tidy-up",
+        description: "Mow the lawn",
+        categoryId: "plumbing",
+        price: "120.00",
+        addressStreet: "12 Main Street",
+        addressSuburb: "Mt Wellington",
+        addressCity: "Auckland",
+        addressPostcode: "1060",
+      });
+      expect(data.defaults).toEqual({
+        date: "2027-01-11",
+        start: "09:00",
+        end: "11:00",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // #3095：详情页「再发一单」把入口放宽到本人所有状态的非过期单——
+  // 发布页的预填本来就不看状态、只比对归属（#637），这里锁一条非过期
+  // 状态（grabbed，详情页语义上的「已完成」）也能预填、日期 / 时段仍空。
+  it("?from=本人的非过期单（grabbed）：prefill 照常预填，日期 / 时段仍是 defaults", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const source = await saveSourceJob("requester-1", "grabbed");
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2027-01-10T08:00:00.000Z"));
     try {

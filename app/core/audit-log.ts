@@ -4,8 +4,8 @@ import type { Clock } from "./ports";
  * Audit Log（#3098，ADR 0027「Audit Log」，GLOSSARY「Audit Log」）：平台
  * 对「谁对谁的什么数据做了什么」的统一记录，只追加不修改，用于追责和
  * 隐私问询。它不是业务事件：业务规则读各业务自己的记录（worker_ban_events
- * 等），不读 Audit Log。本模块只定存储端口与动作码清单；同事务写入的
- * runAudited 由下一张底座票加到端口上，命令接入由各领域票做。
+ * 等），不读 Audit Log。本模块定存储端口（record / list / runAudited）与
+ * 动作码清单；命令接入由各领域票做。
  *
  * 记录只存 ID 和动作，不复制数据内容：某类个人数据到期删除时不会和
  * Audit Log 冲突（ADR 0027「每条记录有什么」）。时间由存储写入——PG 用
@@ -149,7 +149,11 @@ export interface AuditLogListResult {
  * Audit Log 存储端口。record 一次写一批（同一条 INSERT），写入前整批
  * 校验：任何一条不合法就整批拒绝、一条不落。list 按 occurred_at 倒序
  * （同一时刻再按 id 倒序）返回，total 是筛选后的总数，页码越界返回
- * 空页。下一张票会往这个端口上加 runAudited。
+ * 空页。runAudited（#3173）把一次业务写包进审计：entries 可以是数组，
+ * 也可以是拿到业务结果再算条目的回调，回调返回 [] 时不写审计；PG 实现
+ * 里业务写与审计行同一事务提交（ADR 0027「存储」），内存实现在 fn 成功
+ * 后追加。已处在环境事务里再调 runAudited 直接抛错（只有 PG 有环境
+ * 事务，内存实现不模拟）。
  */
 export interface AuditLog {
   record(entries: readonly AuditEntry[]): Promise<void>;
@@ -157,6 +161,10 @@ export interface AuditLog {
     filter: AuditFilter,
     page: AuditLogPage,
   ): Promise<AuditLogListResult>;
+  runAudited<T>(
+    entries: readonly AuditEntry[] | ((result: T) => readonly AuditEntry[]),
+    fn: () => Promise<T>,
+  ): Promise<T>;
 }
 
 /**
@@ -250,7 +258,9 @@ function compareDesc(a: AuditRecord, b: AuditRecord): number {
  * 内存 AuditLog（正式实现，非 core/fakes：路由测试会通过 vi.mock 换成
  * 它，正式代码不能引用 fakes）。行为对齐 PG 适配器：id 用 uuid，整批
  * 校验后一次写入；发生时刻取注入时钟的 now()——一次 record 里多条共用
- * 同一时刻，与 PG 单条 INSERT 里 now() 全行相同一致。
+ * 同一时刻，与 PG 单条 INSERT 里 now() 全行相同一致。runAudited 只保留
+ * 「成功后追加、抛错不追加」的顺序语义：内存里没有事务可回滚，不模拟
+ * PG 的回滚与嵌套拒绝。
  */
 export class InMemoryAuditLog implements AuditLog {
   private readonly records: AuditRecord[] = [];
@@ -275,6 +285,18 @@ export class InMemoryAuditLog implements AuditLog {
         occurredAt: new Date(occurredAt.getTime()),
       });
     }
+  }
+
+  async runAudited<T>(
+    entries: readonly AuditEntry[] | ((result: T) => readonly AuditEntry[]),
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    // 业务回调先跑：条目在 fn 返回之后再求值（fn 产生的结果，如新分配
+    // 的 id，可以直接进审计条目）并校验；fn 抛错时不追加、错误原样冒出
+    const result = await fn();
+    const resolved = typeof entries === "function" ? entries(result) : entries;
+    await this.record(resolved);
+    return result;
   }
 
   async list(
