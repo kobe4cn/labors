@@ -136,7 +136,8 @@ function cancelDetailText(
   return parts.join(" · ");
 }
 
-/** 一行事件的详情列：自动 Grab 标注、放弃分档、定位距离档、取消的资金结果。 */
+/** 一行事件的详情列：自动 Grab 与自动验收标注、放弃分档、定位距离档、
+ * 取消的资金结果。 */
 function eventDetailText(lang: Lang, event: OperatorJobEvent): string | null {
   switch (event.kind) {
     case "grab":
@@ -146,6 +147,10 @@ function eventDetailText(lang: Lang, event: OperatorJobEvent): string | null {
     case "checkIn":
     case "evidence":
       return locationDetailText(lang, event.location);
+    case "accepted":
+      return event.auto
+        ? t(lang, "operator.jobDetail.events.acceptedAuto")
+        : null;
     case "abandon":
       return t(
         lang,
@@ -219,9 +224,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
           tierKey: `operator.tiers.tier.${detail.worker.tier}`,
           assignmentStatus: detail.worker.assignmentStatus,
         };
-  // 事件记录（#2821/#3024）：相关人的名字一次批量取（getUsersByIds，
-  // 查库次数不随事件数增长，#1396）——Worker 事件的相关人与 Dispute /
-  // 返修事件的操作人（#3024），时间在服务端格式化成串。
+  // 事件记录（#2821/#3024/#3023）：相关人的名字一次批量取（getUsersByIds，
+  // 查库次数不随事件数增长，#1396）——Worker 事件的相关人、Dispute /
+  // 返修事件的操作人（#3024）与重新放出的发单方（R5-03），时间在服务端
+  // 格式化成串。
   const userName = await loadUserNames(
     repo,
     detail.events.flatMap((event) => {
@@ -230,6 +236,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       }
       if ("actorId" in event) {
         return [event.actorId];
+      }
+      if (event.kind === "reopened") {
+        return [event.byUserId];
       }
       return [];
     }),
@@ -264,14 +273,28 @@ export async function loader({ request, params }: Route.LoaderArgs) {
         detail: detailText,
       };
     }
-    // 相关人（#2821/#3024）：Worker 事件显示该 Worker；Dispute 与返修
-    // 事件取记录上的操作人（actorPerson，系统行显示「系统」）；重新放出
-    // 没有相关人。
+    if (event.kind === "accepted") {
+      // 验收的相关人（R5-03）：自动验收是系统；手动验收是发单方——
+      // Organization 名下的单任一 Member 都能验收、没有落库是谁，显示
+      // Organization 名（口径同取消行与「下单人」区块），不猜具体成员。
+      return {
+        label,
+        time: formatDateTime(event.at, lang),
+        person: event.auto
+          ? t(lang, "operator.jobDetail.events.person.system")
+          : (organizationName ?? placedByName),
+        detail: detailText,
+      };
+    }
+    // 相关人（#2821/#3024/#3023）：Worker 事件（含打回）显示该 Worker；
+    // Dispute 与返修事件取记录上的操作人（actorPerson，系统行显示
+    // 「系统」）；重新放出显示发单方——Organization 名下的单显示
+    // Organization 名（没有 reopenedBy 字段，不猜具体成员）。
     let person: string | null;
     if ("workerId" in event) {
       person = userName(event.workerId);
     } else if (event.kind === "reopened") {
-      person = null;
+      person = organizationName ?? userName(event.byUserId);
     } else {
       person = actorPerson(lang, event, organizationName, userName);
     }

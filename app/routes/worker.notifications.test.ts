@@ -1854,7 +1854,7 @@ describe("/worker/notifications action：标记已读并跳转", () => {
     expect(result.headers.get("Location")).toBe("/worker/assignments/asg-dr");
   });
 
-  it("credentialReviewed：302 到 /worker/credentials，仍标记已读（#1778）", async () => {
+  it("credentialReviewed：302 到 /worker/credentials#cred-<credentialId>，仍标记已读（#3034）", async () => {
     const { action, commitLogin, notifier } = await loadNotifications();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const mine = await publish(notifier, "worker-1", {
@@ -1867,7 +1867,9 @@ describe("/worker/notifications action：标记已读并跳转", () => {
     const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
 
     expect(result.status).toBe(302);
-    expect(result.headers.get("Location")).toBe("/worker/credentials");
+    expect(result.headers.get("Location")).toBe(
+      "/worker/credentials#cred-cred-1",
+    );
     expect(await notifier.unreadCount("worker-1")).toBe(0);
   });
 

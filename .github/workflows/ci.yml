@@ -17,6 +17,10 @@ permissions:
 
 jobs:
   check:
+    # check 是 main 分支保护的 required check：不能用 workflow / job 级
+    # paths-ignore 或 job if 跳过整个作业（required check 会永远 pending
+    # 或被视为跳过而卡合并）。纯文档 PR 的快速通道在作业内部按 docsOnly
+    # 跳过各步骤（见 scope 步骤）；push 到 main 一律全量跑兜底。
     runs-on: ubuntu-latest
     # e2e 会在 smoke:prod 之后再 build 一次（e2e/run.ts 自己编排）。用例增多后
     # 成功的轮次已到 16–21 分钟，25 分钟常被掐断，放宽到 40。
@@ -47,6 +51,34 @@ jobs:
 
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 2
+
+      # 判断是否纯文档改动（快速通道）。PR 事件的 HEAD 是合并提交，第一个
+      # 父提交就是 base；--no-renames 让改名同时列出旧路径（文档挪走也按
+      # 两处算）。
+      - name: 判断是否纯文档改动
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          # 非 PR 事件（push 到 main）直接全量。
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "docsOnly=false" >> "$GITHUB_OUTPUT"
+            echo "非 PR 事件（$EVENT_NAME），check 全量跑"
+            exit 0
+          fi
+          changed=$(git -c core.quotePath=false diff --no-renames --name-only HEAD^1 HEAD)
+          echo "$changed"
+          # 全部命中纯文档白名单（docs/** 或仓库根目录的 *.md）才走快速
+          # 通道；空改动按全量。grep -v 找出任何不命中白名单的文件。
+          if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -vqE '^(docs/.+|[^/]+\.md)$'; then
+            echo "docsOnly=true" >> "$GITHUB_OUTPUT"
+            echo "纯文档改动，check 走快速通道：只跑读 docs/ 的测试"
+          else
+            echo "docsOnly=false" >> "$GITHUB_OUTPUT"
+            echo "有非纯文档改动（或改动为空），check 全量跑"
+          fi
 
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
@@ -54,30 +86,44 @@ jobs:
           cache: npm
 
       - run: npm ci
+      # 快速通道（纯文档 PR）：跑所有读 docs/ 的测试（文档密钥扫描、
+      # runbook「上线配置」与部署 workflow 的对照），fail-closed——纯文档
+      # PR 改坏这些断言也在 PR 上就变红。以后新增读 docs/ 或根目录 *.md
+      # 的测试，要把文件加进这一步。全量时跳过本步——npm test 已包含。
+      - if: steps.scope.outputs.docsOnly == 'true'
+        run: npx vitest run app/infra-conventions.test.ts app/env-production-example.test.ts app/deploy-workflow.test.ts
+      # 以下步骤仅在非快速通道（docsOnly=false，含 push 到 main）时跑。
       # 放在 typecheck 之前早失败。脚本不连库（DATABASE_URL 被盖成占位值），
       # 只在临时目录副本上跑 drizzle-kit generate（#199 2/2）。
       - name: schema 与迁移快照一致性
+        if: steps.scope.outputs.docsOnly != 'true'
         run: npm run db:check-drift
-      - run: npm run typecheck
-      - run: npm test
-      - run: npm run build
-      - run: npm run smoke:prod
+      - if: steps.scope.outputs.docsOnly != 'true'
+        run: npm run typecheck
+      - if: steps.scope.outputs.docsOnly != 'true'
+        run: npm test
+      - if: steps.scope.outputs.docsOnly != 'true'
+        run: npm run build
+      - if: steps.scope.outputs.docsOnly != 'true'
+        run: npm run smoke:prod
 
       # e2e（#196）：用 node_modules 里的 playwright 装浏览器，版本自动和
       # @playwright/test 对齐。配置没设 channel，无头跑的是
       # chromium-headless-shell，--only-shell 就够；--with-deps 补 ubuntu
       # 缺的系统库。不设 E2E_REUSE_DB：job 里的 labors 是 POSTGRES_USER
       # 超级用户，能 CREATE DATABASE，e2e/run.ts 自己建临时库并清理。
-      - run: npx playwright install --with-deps --only-shell chromium
+      - if: steps.scope.outputs.docsOnly != 'true'
+        run: npx playwright install --with-deps --only-shell chromium
       # run.ts 依次完成：建临时库 → 迁移 → seed → npm run build → 起
       # react-router-serve（随机端口），不用另设 SESSION_SECRET /
       # APP_ORIGIN / 端口；退出码取 playwright 的。
-      - run: npm run e2e
+      - if: steps.scope.outputs.docsOnly != 'true'
+        run: npm run e2e
 
       # e2e 失败时上传 trace、截图和 HTML 报告排查（成功时不传）；
-      # 前面步骤失败时目录不存在，ignore 掉。
+      # 前面步骤失败时目录不存在，ignore 掉。快速通道没跑 e2e，不传。
       - name: 上传 e2e trace 与报告
-        if: ${{ failure() }}
+        if: ${{ failure() && steps.scope.outputs.docsOnly != 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: e2e-artifacts

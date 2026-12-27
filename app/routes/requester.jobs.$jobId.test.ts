@@ -7672,8 +7672,7 @@ describe("/requester/jobs/:jobId loader：Variation 展示数据（#602）", () 
     const job = await publishMyJob(marketplace);
     // 同一个签到窗口里走完两轮（atCheckInOpen 退出会把钟拨回，advance
     // 必须在回调里）：A1 = worker-1 批准 30 元后仍在开始前放弃——Job 回
-    // open、A1 的 Top-up 分录留在账本（开始前放弃不退，#3015 的已知
-    // 问题）；A2 = worker-2 重新 Grab、批准 50 元。两笔批准之间
+    // open、A1 的三项由放弃退款分录退回（#3048）；A2 = worker-2 重新 Grab、批准 50 元。两笔批准之间
     // advance(1000)：分录 at 与 respondedAt 是同一个 now，隔不开就归属
     // 不到当前 Assignment。
     await atCheckInOpen(workerRouteState.clock!, job, async () => {
@@ -7718,9 +7717,9 @@ describe("/requester/jobs/:jobId loader：Variation 展示数据（#602）", () 
         data.variationServiceFeeCents +
         data.variationPaymentFeeCents,
     ).toBe(5422);
-    // 价格区的发布 Service Fee 仍是发布时的 600：全单追加 Service Fee
-    //（150 + 250）从 row.serviceFeeCents（1000）里减净，A1 的部分只
-    // 不进 Variation 一节、仍要进这个减法。
+    // 价格区的发布 Service Fee 仍是发布时的 600：FEE 净额 850（1000 −
+    // A1 放弃退回的 150，#3048）减全单追加 Service Fee 净额（150 + 250
+    // − 150）。
     expect(data.publishServiceFeeCents).toBe(600);
   });
 

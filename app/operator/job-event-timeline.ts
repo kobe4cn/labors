@@ -1,13 +1,14 @@
-// 运营 Job 详情页「事件记录」（UAT R4 G2-b，#2821/#2824）的事件编排：把
-// 一张 Job 全部 Assignment 上的关键时刻（Grab、Check-in、完工凭证、放弃、
-// No-show、No-show 撤销，#3024 起加 Dispute 与返修申请的关键动作）与
-// Job 级的重新放出、取消合成一条按时间正序的时间线。纯函数、不读库：
-// 定位核对视图、撤销时刻、Dispute 记录、返修申请与账本分录由调用方
-//（job-detail.ts 的 loadOperatorJobDetail）先取好传入——定位视图只带
-// 距离档、不带坐标（ADR 0017）；事件里也只放用户 id，名字由路由
-// loader 用 loadUserNames 批量取后再下发。assignments 须是本 Job 的
-//（调用方过滤）。
+// 运营 Job 详情页「事件记录」（UAT R4 G2-b，#2821/#2824；R5-03 补验收与
+// 打回，#3023）的事件编排：把一张 Job 全部 Assignment 上的关键时刻
+//（Grab、Check-in、完工凭证、打回、验收、放弃、No-show、No-show 撤销，
+// #3024 起加 Dispute 与返修申请的关键动作）与 Job 级的重新放出、取消合成
+// 一条按时间正序的时间线。纯函数、不读库：定位核对视图、撤销时刻、
+// Dispute 记录、返修申请与账本分录由调用方（job-detail.ts 的
+// loadOperatorJobDetail）先取好传入——定位视图只带距离档、不带坐标
+//（ADR 0017）；事件里也只放用户 id，名字由路由 loader 用 loadUserNames
+// 批量取后再下发。assignments 须是本 Job 的（调用方过滤）。
 import type { LedgerEntry } from "../core/ledger";
+import { ACCEPTANCE_WINDOW_MS } from "../core/acceptance";
 import { currentAssignmentForJob } from "../core/marketplace/shared";
 import { noShowAutoCancelAt } from "../core/no-show-auto-cancel";
 import type { Assignment, Job } from "../core/ports";
@@ -45,6 +46,8 @@ export type OperatorJobEventKind =
   | "grab"
   | "checkIn"
   | "evidence"
+  | "rejected"
+  | "accepted"
   | "abandon"
   | "noShow"
   | "noShowOverturned"
@@ -63,10 +66,14 @@ type CancelMoney = {
 
 /**
  * 事件记录的一行（服务端视图）：按种类区分字段，坐标与名字都不进
- * 这里。重新放出是 Job 级事件，没有 workerId；Check-in 与完工凭证带
- * 该相的定位核对视图（没有时无此键，页面显示占位）。取消事件（#2824）
- * 的时刻从账本推导，一条匹配分录都没有（脏数据）时 at 为 null，页面
- * 显示「时间未记录」；按 by 区分是否带 workerId（只有免责退出带）。
+ * 这里。打回（R5-03）与 No-show 一样带该 Assignment 的 workerId；
+ * 验收（R5-03）的相关人是发单方或系统，不带 workerId、带 auto 标注
+ *（手动还是自动没有落库，见 jobEventTimeline 里的推断注释）；
+ * 重新放出是 Job 级事件，带发单方 byUserId（只有发单方能放出）；
+ * Check-in 与完工凭证带该相的定位核对视图（没有时无此键，页面显示
+ * 占位）。取消事件（#2824）的时刻从账本推导，一条匹配分录都没有
+ *（脏数据）时 at 为 null，页面显示「时间未记录」；按 by 区分是否带
+ * workerId（只有免责退出带）。
  * Dispute 与返修事件（#3024）是 OperatorActorEvent：相关人只有一个，
  * 带 actorId；没有操作人的系统行用 system 标注。
  */
@@ -74,6 +81,8 @@ export type OperatorJobEvent =
   | { at: Date; kind: "grab"; workerId: string; autoGrab?: boolean }
   | { at: Date; kind: "checkIn"; workerId: string; location?: LocationCheckView }
   | { at: Date; kind: "evidence"; workerId: string; location?: LocationCheckView }
+  | { at: Date; kind: "rejected"; workerId: string }
+  | { at: Date; kind: "accepted"; auto: boolean }
   | {
       at: Date;
       kind: "abandon";
@@ -83,7 +92,7 @@ export type OperatorJobEvent =
   | { at: Date; kind: "noShow"; workerId: string }
   | { at: Date; kind: "noShowOverturned"; workerId: string }
   | OperatorActorEvent
-  | { at: Date; kind: "reopened" }
+  | { at: Date; kind: "reopened"; byUserId: string }
   | ({ at: Date | null; kind: "cancel"; by: "requester" | "system" } & CancelMoney)
   | ({ at: Date | null; kind: "cancel"; by: "worker"; workerId: string } & CancelMoney);
 
@@ -114,7 +123,8 @@ export type OperatorActorEvent =
       system: true;
     };
 
-/** 同一时刻的并列顺序：照票面列出的顺序（Grab 最先、取消最后）。同一
+/** 同一时刻的并列顺序：照票面列出的顺序（Grab 最先、取消最后；打回与
+ * 验收按履约流程排在完工凭证之后、放弃之前，#3023）。同一
  * Assignment 的 Dispute 行按动作发生序排（财务确认先于裁决生效——
  * confirmedAt 与 resolvedAt 同笔写入），再排返修申请，最后是 Job 级的
  * 重新放出与取消。 */
@@ -122,21 +132,23 @@ const KIND_ORDER: Record<OperatorJobEventKind, number> = {
   grab: 0,
   checkIn: 1,
   evidence: 2,
-  abandon: 3,
-  noShow: 4,
-  noShowOverturned: 5,
-  disputeRaised: 6,
-  reworkOrdered: 7,
-  disputeEscalated: 8,
-  verdictSubmitted: 9,
-  verdictConfirmed: 10,
-  disputeResolved: 11,
-  warrantyRaised: 12,
-  warrantyResponded: 13,
-  warrantyRepairSubmitted: 14,
-  warrantyClosed: 15,
-  reopened: 16,
-  cancel: 17,
+  rejected: 3,
+  accepted: 4,
+  abandon: 5,
+  noShow: 6,
+  noShowOverturned: 7,
+  disputeRaised: 8,
+  reworkOrdered: 9,
+  disputeEscalated: 10,
+  verdictSubmitted: 11,
+  verdictConfirmed: 12,
+  disputeResolved: 13,
+  warrantyRaised: 14,
+  warrantyResponded: 15,
+  warrantyRepairSubmitted: 16,
+  warrantyClosed: 17,
+  reopened: 18,
+  cancel: 19,
 };
 
 /** 取消会写的账本分录 memo（精确匹配）：Grab 后取消与免责退出写前两种
@@ -342,7 +354,10 @@ function warrantyEvents(claim: WarrantyClaim): OperatorActorEvent[] {
 }
 
 export function jobEventTimeline(
-  job: Pick<Job, "id" | "status" | "reopenedAt" | "timeWindow">,
+  job: Pick<
+    Job,
+    "id" | "status" | "reopenedAt" | "timeWindow" | "publishedBy" | "requesterId"
+  >,
   assignments: readonly Assignment[],
   ledger: readonly LedgerEntry[],
   overturnedAtById: ReadonlyMap<string, Date>,
@@ -377,6 +392,32 @@ export function jobEventTimeline(
         ...(views?.evidence !== undefined ? { location: views.evidence } : {}),
       });
     }
+    // 打回（R5-03）：每次打回各一行，时刻取 rejectedAt；相关人是该
+    // Assignment 的 Worker，名字由路由批量取。
+    for (const rejection of a.rejections) {
+      events.push({
+        at: rejection.rejectedAt,
+        kind: "rejected",
+        workerId: a.workerId,
+      });
+    }
+    if (a.acceptedAt !== undefined) {
+      // 手动还是自动没有落库（completeAcceptance 的 auto 参数只用于
+      // 通知），按时间推断：距最近一次提交（Rework 重交会覆盖 evidence，
+      // submittedAt 就是最后一次）满 72 小时自动验收窗口是自动验收。
+      // 已知边界：发单方在超窗后、调度器还没跑的那一小段时间里手动
+      // 验收，也会被标成自动。evidence 缺失（脏数据）无从比时刻，按
+      // 手动显示。
+      const submittedAt = a.evidence?.submittedAt;
+      events.push({
+        at: a.acceptedAt,
+        kind: "accepted",
+        auto:
+          submittedAt !== undefined &&
+          a.acceptedAt.getTime() - submittedAt.getTime() >=
+            ACCEPTANCE_WINDOW_MS,
+      });
+    }
     if (a.abandonedAt !== undefined) {
       events.push({
         at: a.abandonedAt,
@@ -408,7 +449,15 @@ export function jobEventTimeline(
     }
   }
   if (job.reopenedAt !== undefined) {
-    events.push({ at: job.reopenedAt, kind: "reopened" });
+    // 重新放出的发单方（R5-03）：只有发单方能重新放出
+    //（reopenAfterNoShow 的门禁），个人单就是发布人本人。Organization
+    // 名下的单任一 Member 都能放出、没有 reopenedBy 字段：路由对
+    // Organization 单显示 Organization 名，不用这里的发布人猜成员。
+    events.push({
+      at: job.reopenedAt,
+      kind: "reopened",
+      byUserId: job.publishedBy ?? job.requesterId,
+    });
   }
   if (job.status === "cancelled") {
     events.push(cancelEvent(job, assignments, ledger));

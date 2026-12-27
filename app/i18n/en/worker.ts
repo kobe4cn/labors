@@ -192,6 +192,9 @@ export default {
   // 本 Job 已判 No-show（#2659）：重新放出后原 Worker 再抢被拒。
   "worker.jobDetail.grabRejected.noShowOnThisJob":
     "You were marked a No-show on this job and can't grab it again.",
+  // 绕过禁用按钮提交被拒、原因与事先评估相同（#3061，#3031 部分 1）：
+  // 原受限提示上方的一行纯文本（不是 alert），原因由下面那条提示说明。
+  "worker.jobDetail.grabRejected.submitted": "Grab not accepted:",
   "worker.jobDetail.applyCredentials": "Apply for credentials",
   // 只缺 Equipment 时的说明卡（#2808，UAT4 X4）：这张单对 Worker 仍不可
   // 见（可抢列表不出现、Grab 404），说明卡只列缺的 Equipment 与补充

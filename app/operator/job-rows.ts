@@ -1,7 +1,10 @@
 // 运营后台 Job 列表行的纯函数汇总（#839，运营人工核对 1a）：从
-// Repository 的列表数据里拼出全部 Job 的展示行。不在 SQL / Repository 加
-// 按条件查询的方法（#48 的决定评论，同 app/requester/job-rows.ts），过滤
-// 在内存里做。参数按位置传（conventions.test.ts 禁止路由里整体下发 Job）。
+// Repository 的一页数据里派生展示行字段。筛选和分页在 Repository 里做
+// （STR-015 / #3086 推翻 #48「不在 SQL / Repository 加按条件查询」的
+// 决定——全量 operatorJobRows 随全表 Job 数增长，压测 p95 不可接受；
+// 同 app/requester/job-rows.ts 的内存过滤不受影响），operatorJobRows
+// 只负责派生行字段，对已筛过的页再筛一遍结果不变。参数按位置传
+// （conventions.test.ts 禁止路由里整体下发 Job）。
 import type { Cents } from "../core/money";
 import { IN_PROGRESS_STATUSES } from "../core/grab-limits";
 import { currentAssignmentForRow } from "../core/marketplace/current-assignment-for-row";
