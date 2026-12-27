@@ -322,10 +322,11 @@ type WarrantyView = {
     repairPhotos?: Array<{ src: string }>;
     repairNote?: { lang: string; original: string; translated?: string } | null;
     // Guarantee 赔付（#3038）：只有 guaranteed 的 Claim 下发；null 是没
-    // 对上分录（兜底用原状态文案），status null 是存量分录（无状态）。
+    // 对上分录（兜底用原状态文案），status null 是存量分录（无状态），
+    // offlineTransferred 是财务已登记线下转账（#3059）。
     guaranteeRefund?: {
       amountCents: number;
-      status: "refunded" | "processing" | null;
+      status: "refunded" | "offlineTransferred" | "processing" | null;
     } | null;
   }[];
 };
@@ -7586,6 +7587,44 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，en）", () => {
     expect(spans).not.toContain("Refunded to original payment method");
   });
 
+  it("#3059 guaranteed 赔付已线下转账（offlineTransferred）：状态行「Refunded by bank transfer」，没有处理中", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "accepted" as BadgeStatus,
+      warranty: {
+        ...WARRANTY_IN_PERIOD,
+        claims: [
+          {
+            ...CLOSED_CLAIM,
+            status: "guaranteed" as WarrantyClaimStatus,
+            displayStatus: "guaranteed" as WarrantyClaimStatus,
+            guaranteeRefund: {
+              amountCents: 10000,
+              status: "offlineTransferred",
+            },
+          },
+        ],
+      },
+    });
+    const cards = warrantyCards(html, "Warranty");
+    expect(cards).toHaveLength(1);
+    const items = claimItems(cards[0]!);
+    expect(items).toHaveLength(1);
+    // 金额行照旧（拆退时成功部分 + 登记部分合计 = 分录金额，这里显示
+    // 赔付金额）。
+    expect(claimStatusOf(items[0]!)).toBe(
+      "Refunded NZ$100.00 under the Guarantee",
+    );
+    // 状态行恰好一条（先立正断言，否定断言才不空过，#1101）。
+    const spans = textsOf(items[0]!, "span");
+    expect(spans.filter((s) => s === "Refunded by bank transfer")).toHaveLength(
+      1,
+    );
+    expect(spans).not.toContain("Refund processing");
+    expect(spans).not.toContain("Refunded to original payment method");
+    expect(spans).not.toContain("Refunded under the Guarantee");
+  });
+
   it("#3038 存量分录（status null）：状态行带金额，没有退款状态行", () => {
     const html = renderDetail({
       ...DETAIL,
@@ -8365,6 +8404,41 @@ describe("/requester/jobs/:jobId 渲染：质保卡（#1542，zh-CN）", () => {
     const spans = textsOf(items[0]!, "span");
     expect(spans.filter((s) => s === "退款处理中")).toHaveLength(1);
     expect(spans).not.toContain("已退回原支付方式");
+  });
+
+  it("#3059 guaranteed 赔付已线下转账（offlineTransferred）：状态行「已通过线下转账退回」，没有处理中", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "accepted" as BadgeStatus,
+        warranty: {
+          ...WARRANTY_IN_PERIOD,
+          claims: [
+            {
+              ...CLOSED_CLAIM,
+              status: "guaranteed" as WarrantyClaimStatus,
+              displayStatus: "guaranteed" as WarrantyClaimStatus,
+              guaranteeRefund: {
+                amountCents: 10000,
+                status: "offlineTransferred",
+              },
+            },
+          ],
+        },
+      },
+      "zh-CN",
+    );
+    const cards = warrantyCards(html, "质保");
+    expect(cards).toHaveLength(1);
+    const items = claimItems(cards[0]!);
+    expect(items).toHaveLength(1);
+    expect(claimStatusOf(items[0]!)).toBe("已由平台兜底赔付 NZ$100.00");
+    // 状态行恰好一条（先立正断言，否定断言才不空过，#1101）。
+    const spans = textsOf(items[0]!, "span");
+    expect(spans.filter((s) => s === "已通过线下转账退回")).toHaveLength(1);
+    expect(spans).not.toContain("退款处理中");
+    expect(spans).not.toContain("已退回原支付方式");
+    expect(spans).not.toContain("已由平台兜底赔付");
   });
 
   it("#3038 存量分录（status null）：状态行带金额，没有退款状态行", () => {
