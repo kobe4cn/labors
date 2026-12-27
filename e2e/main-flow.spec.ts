@@ -272,6 +272,13 @@ const PAGER_FILLER_REQUESTER = {
   phone: "+642100030871",
   role: "requester",
 } as const;
+// #3123 资金流水 Totals「Refund failed」：三笔网关退款都 failed 的取消单
+// 挂在这个专用 Requester 名下（不进 requester-1 等主链路账号的列表）。
+const LEDGER_REFUND_FAILED_REQUESTER = {
+  id: "requester-3123",
+  phone: "+642100031231",
+  role: "requester",
+} as const;
 // #1610：从没发过码的临时号（不在 seed / 夹具里，也没有用例给它发码）。
 // 登录页验证码步骤的用例拿它提交错误验证码，action 回 no_challenge：不写
 // 库、不计尝试次数，用几次都不影响别的账号。
@@ -18360,6 +18367,125 @@ test.describe.serial("主链路", () => {
       [oldRefundId],
     );
     expect(voids.rows.map((row) => row.operator_id)).toEqual(["operator-1"]);
+  });
+
+  // #3123（票面 Browser check，G4 LEDG-005）：资金流水 Totals 的
+  // 「Refunded to requester」扣除失败 / 取消的网关退款，单列「Refund
+  // failed」。专用 Requester 发一张单、Grab 前取消（三条退款分录：价格
+  // 12000 + 平台服务费 600 + 支付手续费 370），三条各直写一笔 25 小时前
+  // 发出、最新状态 failed 的平台退款（写法同 #2371）：合计卡退款 NZ$0.00、
+  // 退款失败 NZ$129.70，中英文各看一遍。再到登记页把三笔逐一作废（UI），
+  // 重新派发要真去 Stripe，这里直写三笔新的 succeeded 退款表示重派成功：
+  // 退款回到 NZ$129.70，「Refund failed」行消失。财务用 #3007 的专用号
+  //（ledgerFinance，自带登录）。
+  test("资金流水合计：网关退款全部 failed 时退款合计为 0、单列退款失败合计；作废并重派成功后回到已退、失败行消失（#3123）", async () => {
+    const page = await ledgerFinance();
+    const requester = await repo.createUser(LEDGER_REFUND_FAILED_REQUESTER);
+    const job = await publishE2eJob(
+      requester.id,
+      "E2E 3123 all refunds failed job",
+    );
+    await cancelE2eJob(requester.id, job.id);
+    const refundEntries = (await repo.listLedgerEntries()).filter(
+      (entry) => entry.jobId === job.id && entry.to.startsWith("REQUESTER:"),
+    );
+    expect(refundEntries.map((entry) => entry.amount).sort()).toEqual([
+      12_000, 370, 600,
+    ]);
+    const seedRefunds = async (
+      status: "failed" | "succeeded",
+      at: Date,
+    ): Promise<string[]> => {
+      const ids: string[] = [];
+      for (const [index, entry] of refundEntries.entries()) {
+        const refundId = `re_e2e3123_${status}_${index}_${Date.now()}`;
+        await repo.recordGatewayRefund({
+          ledgerEntryId: entry.id,
+          jobId: job.id,
+          paymentIntentId: "pi_e2e3123",
+          amount: assertCents(entry.amount),
+          reference: refundId,
+          createdAt: at,
+        });
+        await repo.recordGatewayRefundEvent({
+          refundId,
+          paymentIntentId: "pi_e2e3123",
+          amount: assertCents(entry.amount),
+          origin: "platform",
+          status,
+          at,
+        });
+        ids.push(refundId);
+      }
+      return ids;
+    };
+    const failedIds = await seedRefunds(
+      "failed",
+      new Date(Date.now() - 25 * 60 * 60 * 1000),
+    );
+
+    const ledgerUrl = `/operator/jobs/${job.id}/ledger`;
+    await page.goto(ledgerUrl);
+    await expect(
+      page.getByRole("heading", { name: "Funds ledger", exact: true }),
+    ).toBeVisible();
+    const totals = ledgerTotalsCard(page);
+    await expect(totals).toHaveCount(1);
+    expect(await ledgerTotalsRowCents(totals, "Collected")).toBe(12_970);
+    expect(await ledgerTotalsRowCents(totals, "Refunded to requester")).toBe(0);
+    expect(await ledgerTotalsRowCents(totals, "Refund failed")).toBe(12_970);
+
+    await switchLang(page, "zh-CN", ledgerUrl);
+    const zhTotals = ledgerTotalsCard(page);
+    await expect(zhTotals).toHaveCount(1);
+    expect(await ledgerTotalsRowCents(zhTotals, "退款合计")).toBe(0);
+    expect(await ledgerTotalsRowCents(zhTotals, "退款失败合计")).toBe(12_970);
+    await switchLang(page, "en", ledgerUrl);
+    await expect(
+      page.getByRole("heading", { name: "Funds ledger", exact: true }),
+    ).toBeVisible();
+
+    // 登记页「Failed refunds」区块三行，逐一填原因作废。
+    await page.goto(`/operator/jobs/${job.id}/refunds`);
+    const failedHeading = page.getByRole("heading", {
+      level: 2,
+      name: "Failed refunds",
+    });
+    await expect(failedHeading).toBeVisible();
+    const failedRows = failedHeading.locator("..").locator("tbody tr");
+    await expect(failedRows).toHaveCount(3);
+    for (const [index, refundId] of failedIds.entries()) {
+      const row = failedRows.filter({ hasText: refundId });
+      await row.getByRole("button", { name: "Void and re-dispatch" }).click();
+      const dialog = page.getByRole("dialog");
+      await expect(dialog).toContainText(refundId);
+      await dialog
+        .getByRole("textbox", { name: "Reason" })
+        .fill("Card closed, redispatch the refund");
+      await dialog.getByRole("button", { name: "Confirm void" }).click();
+      await expect(dialog).toBeHidden();
+      await expect(row).toHaveCount(0);
+      const remaining = failedIds.length - index - 1;
+      if (remaining > 0) {
+        await expect(failedRows).toHaveCount(remaining);
+      }
+    }
+    // 三笔都作废后区块只剩空状态一行（空状态也渲染成 tbody tr）。
+    await expect(failedRows).toHaveCount(1);
+    await expect(failedRows).toHaveText("No failed refunds");
+
+    // 重派成功（直写）：退款回到合计，「Refund failed」行不渲染。
+    await seedRefunds("succeeded", new Date());
+    await page.goto(ledgerUrl);
+    const afterTotals = ledgerTotalsCard(page);
+    await expect(afterTotals).toHaveCount(1);
+    expect(
+      await ledgerTotalsRowCents(afterTotals, "Refunded to requester"),
+    ).toBe(12_970);
+    await expect(afterTotals.getByText("Collected", { exact: true })).toHaveCount(1);
+    await expect(
+      afterTotals.getByText("Refund failed", { exact: true }),
+    ).toHaveCount(0);
   });
 
   // 账号页（#1030，Operator）：Operator 外壳（operator-1，finance）也能
