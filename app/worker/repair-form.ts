@@ -15,7 +15,7 @@ import { MAX_REPAIR_PHOTOS } from "../core/warranty-claim";
 import type { Lang } from "../i18n";
 import { detectContentLang } from "../i18n/content-lang";
 import { parseDisputeStatementText } from "./dispute-form";
-import { collectPhotos, photoBytes } from "./evidence-form";
+import { collectPhotos, loadCheckedPhotos } from "./evidence-form";
 
 /** 返修 400 的字段错误码：photo 与完工证据同一套（collectPhotos），
  *  note 与打回理由同一套（parseDisputeStatementText）；0 张照片在
@@ -77,10 +77,17 @@ export async function parseRepairForm(
   if (!claimIdOk || photoFiles === undefined || fieldErrors.repairNote !== undefined) {
     return { ok: false, fieldErrors };
   }
+  // 字节过魔数校验（ACC-015）：认不出图片类型（含伪装 Content-Type 的
+  // 文本）整单 400，不进 Core 命令。
+  const loaded = await loadCheckedPhotos(photoFiles);
+  if ("error" in loaded) {
+    fieldErrors.repairPhoto = "invalid";
+    return { ok: false, fieldErrors };
+  }
   return {
     ok: true,
     claimId,
     ...(note === undefined ? {} : { note }),
-    photos: await Promise.all(photoFiles.map((file) => photoBytes(file))),
+    photos: loaded.photos,
   };
 }

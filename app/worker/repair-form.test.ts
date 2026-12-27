@@ -18,11 +18,20 @@ import {
   nonStrings,
   slashBackslash,
 } from "../test/malicious-inputs";
+import {
+  GIF_BYTES,
+  HTML_BYTES,
+  isobmffBytes,
+  JPEG_BYTES,
+  PNG_BYTES,
+  SVG_BYTES,
+  utf8,
+} from "../test/photo-bytes";
 import { MAX_PHOTO_BYTES } from "./evidence-form";
 import { parseRepairForm, type RepairFormResult } from "./repair-form";
 
 /** 一张合法 jpg（与路由测试的照片夹具同一形状）。 */
-function jpeg(bytes: Uint8Array<ArrayBuffer> = new Uint8Array([1, 2, 3])): File {
+function jpeg(bytes: Uint8Array<ArrayBuffer> = JPEG_BYTES): File {
   return new File([bytes], "a.jpg", { type: "image/jpeg" });
 }
 
@@ -35,7 +44,7 @@ function repairForm(
   fd.append("intent", "submitWarrantyRepair");
   fd.append("claimId", "claim-1");
   for (let i = 0; i < photoCount; i += 1) {
-    fd.append("repairPhotos", jpeg(new Uint8Array([i + 1])));
+    fd.append("repairPhotos", jpeg());
   }
   if (note !== null) {
     fd.append("repairNote", note);
@@ -58,7 +67,7 @@ async function parseErrors(
 }
 
 describe("parseRepairForm：合法输入", () => {
-  it("ok：照片字节与 contentType 直通、按序返回，说明带识别出的语言", async () => {
+  it("ok：照片字节与魔数识别出的 contentType、按序返回，说明带识别出的语言", async () => {
     const result = await parseRepairForm(repairForm(), "en");
 
     if (!result.ok) {
@@ -69,8 +78,8 @@ describe("parseRepairForm：合法输入", () => {
       claimId: "claim-1",
       note: { text: "Replaced the leaking tap", lang: "en" },
       photos: [
-        { data: new Uint8Array([1]), contentType: "image/jpeg" },
-        { data: new Uint8Array([2]), contentType: "image/jpeg" },
+        { data: JPEG_BYTES, contentType: "image/jpeg" },
+        { data: JPEG_BYTES, contentType: "image/jpeg" },
       ],
     });
   });
@@ -85,8 +94,8 @@ describe("parseRepairForm：合法输入", () => {
       ok: true,
       claimId: "claim-1",
       photos: [
-        { data: new Uint8Array([1]), contentType: "image/jpeg" },
-        { data: new Uint8Array([2]), contentType: "image/jpeg" },
+        { data: JPEG_BYTES, contentType: "image/jpeg" },
+        { data: JPEG_BYTES, contentType: "image/jpeg" },
       ],
     });
     expect("note" in result).toBe(false);
@@ -104,7 +113,7 @@ describe("parseRepairForm：合法输入", () => {
     expect(result.photos).toHaveLength(count);
     for (let i = 0; i < count; i += 1) {
       expect(result.photos[i]).toEqual({
-        data: new Uint8Array([i + 1]),
+        data: JPEG_BYTES,
         contentType: "image/jpeg",
       });
     }
@@ -165,6 +174,61 @@ describe("parseRepairForm：照片字段（必填 1–5 张）", () => {
     const fieldErrors = await parseErrors(fd);
     expect(fieldErrors).toEqual({ repairPhoto: "invalid" });
   });
+});
+
+describe("parseRepairForm：照片按魔数校验（ACC-015）", () => {
+  it.each([
+    { label: "纯文本", bytes: utf8("hello world, definitely not an image") },
+    { label: "HTML", bytes: HTML_BYTES },
+    { label: "SVG", bytes: SVG_BYTES },
+    { label: "GIF（白名单外的图片）", bytes: GIF_BYTES },
+    { label: "占位字节", bytes: new Uint8Array([1, 2, 3]) },
+  ])(
+    "$label + 伪装成 image/png → 400 repairPhoto invalid，不进 Core 命令",
+    async ({ bytes }) => {
+      const fd = repairForm("Fixed.", 0);
+      fd.append("repairPhotos", new File([bytes], "x.png", { type: "image/png" }));
+
+      const fieldErrors = await parseErrors(fd);
+
+      expect(fieldErrors).toEqual({ repairPhoto: "invalid" });
+    },
+  );
+
+  it("两张里只有一张认不出 → 整单 400 repairPhoto invalid", async () => {
+    const fd = repairForm("Fixed.", 0);
+    fd.append("repairPhotos", jpeg());
+    fd.append(
+      "repairPhotos",
+      new File([utf8("not an image")], "bad.png", { type: "image/png" }),
+    );
+
+    const fieldErrors = await parseErrors(fd);
+
+    expect(fieldErrors).toEqual({ repairPhoto: "invalid" });
+  });
+
+  it.each([
+    { label: "PNG", bytes: PNG_BYTES, expected: "image/png" },
+    { label: "HEIC", bytes: isobmffBytes("heic"), expected: "image/heic" },
+  ])(
+    "合法的 $label 返修照片照常通过，contentType 是魔数识别出的 $expected",
+    async ({ bytes, expected }) => {
+      const fd = repairForm("Fixed.", 0);
+      fd.append(
+        "repairPhotos",
+        new File([bytes], "x.bin", { type: "application/octet-stream" }),
+      );
+
+      const parsed = await parseRepairForm(fd, "en");
+
+      if (!parsed.ok) {
+        throw new Error("应解析成功");
+      }
+      expect(parsed.photos).toHaveLength(1);
+      expect(parsed.photos[0]).toEqual({ data: bytes, contentType: expected });
+    },
+  );
 });
 
 describe("parseRepairForm：claimId（不是页面字段，非法时不带错误码）", () => {
