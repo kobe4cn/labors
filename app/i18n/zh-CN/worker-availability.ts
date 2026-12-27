@@ -24,6 +24,19 @@ const zhCN: Record<keyof typeof enWorkerAvailability, string> = {
   "worker.availability.error.overlap": "同一天的时间段不能重叠。",
   "worker.availability.error.tooMany": "一天最多 6 段时间。",
   "worker.availability.error.format": "请按 24 小时制 HH:MM 填写开始和结束时间。",
+  // 临时不可用日期（#3112）：每次一条 Pacific/Auckland 本地日；错误文案
+  // 与 UNAVAILABLE_DATE_ERROR（app/worker/unavailable-dates.ts）一一对应。
+  "worker.availability.unavailable.title": "暂不接单的日期",
+  "worker.availability.unavailable.description":
+    "加入某一天完全不接单，比如本周六。已过去的日期会在下次保存时自动去掉。",
+  "worker.availability.unavailable.date": "日期",
+  "worker.availability.unavailable.add": "加入",
+  "worker.availability.unavailable.empty":
+    "还没有不可用日期——每个日期都按上面的每周时段接单。",
+  "worker.availability.unavailable.error.format": "请输入真实存在的日期（YYYY-MM-DD）。",
+  "worker.availability.unavailable.error.past": "该日期已过去，请选今天或以后的日期。",
+  "worker.availability.unavailable.error.tooFar": "请选今天起 365 天以内的日期。",
+  "worker.availability.unavailable.error.tooMany": "不可用日期最多 60 个。",
   "worker.jobs.onlyAvailable": "只看我有空的",
   "worker.jobs.onlyAvailableNoSchedule":
     "你还没设置可工作时间，目前只隐藏与已接工单时间冲突的工单。",
