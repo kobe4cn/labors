@@ -174,6 +174,8 @@ describe("/operator/categories loader：列表内容", () => {
     warrantyDays: number;
     serviceFee: string;
     feeFollowsGlobal: boolean;
+    paymentFee: string;
+    paymentFeeMode: "global" | "custom" | "off";
     evidenceType: string;
     priceGuide: string;
     status: string;
@@ -347,6 +349,88 @@ describe("/operator/categories loader：列表内容", () => {
       plumbing = rows.find((row) => row.id === "plumbing");
       expect(plumbing!.serviceFee).toBe("1% + NZ$0.05");
       expect(plumbing!.feeFollowsGlobal).toBe(true);
+    });
+  });
+
+  describe("支付手续费列（#3046）：下发实际生效的支付手续费", () => {
+    it("跟随全局：paymentFee 取全局当前生效值（初始排期 2.7% + NZ$0.30），paymentFeeMode 为 global", async () => {
+      const rows = await loadAsOperator("general");
+      const plumbing = rows.find((row) => row.id === "plumbing");
+
+      expect(plumbing!.paymentFee).toBe("2.7% + NZ$0.30");
+      expect(plumbing!.paymentFeeMode).toBe("global");
+    });
+
+    it("custom：下发 Category 自己的费率，paymentFeeMode 为 custom", async () => {
+      const plumbing = (await state.repo!.getCategory("plumbing"))!;
+      await state.repo!.saveCategory({
+        ...plumbing,
+        paymentFeeMode: "custom",
+        paymentFeeRate: { bps: 300, fixed: 50 },
+      });
+      const rows = await loadAsOperator("general");
+      const plumbingRow = rows.find((row) => row.id === "plumbing");
+
+      expect(plumbingRow!.paymentFee).toBe("3% + NZ$0.50");
+      expect(plumbingRow!.paymentFeeMode).toBe("custom");
+    });
+
+    it("off：显示 0% + NZ$0.00，不读残留的 paymentFeeRate，paymentFeeMode 为 off", async () => {
+      const plumbing = (await state.repo!.getCategory("plumbing"))!;
+      // 再造「残留」：先存 custom 带费率，切 off 时把费率原样传回去（旧
+      // 表单不清费率的提交形态）。仓库契约把非 custom 模式的费率归一掉
+      //（contract #3042），行值仍是 0% + NZ$0.00——只可能来自模式判断，
+      // 不可能来自列值（off 直接读 paymentFeeRate 的写法这里必红）。
+      await state.repo!.saveCategory({
+        ...plumbing,
+        paymentFeeMode: "custom",
+        paymentFeeRate: { bps: 300, fixed: 50 },
+      });
+      await state.repo!.saveCategory({
+        ...plumbing,
+        paymentFeeMode: "off",
+        paymentFeeRate: { bps: 300, fixed: 50 },
+      });
+      const rows = await loadAsOperator("general");
+      const plumbingRow = rows.find((row) => row.id === "plumbing");
+
+      expect(plumbingRow!.paymentFee).toBe("0% + NZ$0.00");
+      expect(plumbingRow!.paymentFeeMode).toBe("off");
+    });
+
+    it("全局排期生效前后：跟随全局的行取已生效那条的支付手续费，不取未来那条，且不影响 Service Fee", async () => {
+      // 未来排期（一年后支付手续费 3.5% + NZ$0.40，Service Fee 不动）：
+      // 当前仍显示初始的 2.7% + NZ$0.30。
+      await state.repo!.appendFeeRateSchedule({
+        effectiveFrom: new Date(Date.now() + 365 * 86_400_000),
+        rates: {
+          serviceFee: { bps: 500, fixed: 0 },
+          paymentFee: { bps: 350, fixed: 40 },
+        },
+        createdBy: "operator-test",
+        createdAt: new Date(),
+      });
+      let rows = await loadAsOperator("general");
+      let plumbing = rows.find((row) => row.id === "plumbing");
+      expect(plumbing!.paymentFee).toBe("2.7% + NZ$0.30");
+      expect(plumbing!.paymentFeeMode).toBe("global");
+
+      // 已生效排期（1 秒前，Service Fee 不动）：支付手续费立即取它；
+      // Service Fee 列不受这条排期影响（两列各取各的生效值）。
+      await state.repo!.appendFeeRateSchedule({
+        effectiveFrom: new Date(Date.now() - 1_000),
+        rates: {
+          serviceFee: { bps: 500, fixed: 0 },
+          paymentFee: { bps: 350, fixed: 40 },
+        },
+        createdBy: "operator-test",
+        createdAt: new Date(),
+      });
+      rows = await loadAsOperator("general");
+      plumbing = rows.find((row) => row.id === "plumbing");
+      expect(plumbing!.paymentFee).toBe("3.5% + NZ$0.40");
+      expect(plumbing!.paymentFeeMode).toBe("global");
+      expect(plumbing!.serviceFee).toBe("5% + NZ$0.00");
     });
   });
 });
