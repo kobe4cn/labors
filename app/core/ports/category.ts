@@ -159,6 +159,43 @@ export class CategoryNotFoundError extends Error {
   }
 }
 
+/**
+ * Category 费率修改记录的字段（#3053，ADR 0033）：只平台服务费与支付
+ * 手续费两项会留修改记录；名称等非费率字段不留。
+ */
+export type CategoryFeeField = "service_fee" | "payment_fee";
+
+/**
+ * 费率修改记录里旧值 / 新值的形状（#3053）：mode 三选一，只在 custom
+ * 时带 bps / fixed；global / off 不带这两个键（读回比较按 toEqual，
+ * 多带键会不等）。与 Category 上 feeFollowsGlobal / paymentFeeMode /
+ * 各费率键的归一化映射见 core/category-fee-changes.ts。
+ */
+export interface CategoryFeeValue {
+  mode: "global" | "custom" | "off";
+  bps?: number;
+  fixed?: Cents;
+}
+
+/**
+ * category_fee_changes 的一行（#3053）：Category 费率的只追加修改记录，
+ * 不是 GLOSSARY 的 Audit Log（ADR 0027 尚未实现；ADR 0033 §3——先以行内
+ * 操作人当审计依据，Audit Log 上线后再补写）。operator_id 不加外键
+ * （同 fee_rate_schedules.created_by）。
+ */
+export interface CategoryFeeChange {
+  seq: number;
+  categoryId: string;
+  field: CategoryFeeField;
+  oldValue: CategoryFeeValue;
+  newValue: CategoryFeeValue;
+  operatorId: string;
+  at: Date;
+}
+
+/** 追加时的输入（#3053）：seq、at 由存储生成。 */
+export type CategoryFeeChangeInput = Omit<CategoryFeeChange, "seq" | "at">;
+
 /** Category 的持久化（#466 从 Repository 拆出）。 */
 export interface CategoryRepository {
   /** 列出全部 Category（含停用），按 sortOrder 升序、同序按 id 升序。 */
@@ -196,4 +233,18 @@ export interface CategoryRepository {
   appendFeeRateSchedule(
     input: Omit<FeeRateSchedule, "id">,
   ): Promise<FeeRateSchedule>;
+
+  /**
+   * 保存 Category 并追加费率修改记录（#3053，ADR 0033）：写 Category 与
+   * 插入变更行在同一事务里；changes 为空时等同 saveCategory。changes 由
+   * 调用方先用 core/category-fee-changes.ts 的 diffCategoryFees 算出
+   * （保存前后的 Category 一起传入），这里不重算、只落行。记录只追加：
+   * 没有 update / delete，改写由迁移里的触发器拒绝。
+   */
+  saveCategoryWithFeeChanges(
+    category: Category,
+    changes: CategoryFeeChangeInput[],
+  ): Promise<Category>;
+  /** 列出一个 Category 的费率修改记录，按 seq 升序（追加顺序）。 */
+  listCategoryFeeChanges(categoryId: string): Promise<CategoryFeeChange[]>;
 }

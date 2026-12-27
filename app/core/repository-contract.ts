@@ -16016,6 +16016,148 @@ export function repositoryContract(
       });
     });
 
+    describe("Category 费率修改记录（saveCategoryWithFeeChanges / listCategoryFeeChanges）", () => {
+      // category_fee_changes 只追加、不进 truncateAll（与 fee_rate_schedules
+      // 同理），categories 也不进：PG 侧的行跨用例、跨轮次留在共享测试
+      // 库。每个用例新建随机 id 的 Category，断言只按本用例的 categoryId
+      // 过滤，不断言全表行数、不写死 seq 值（只断言升序）。
+      const newCategory = (): Category => ({
+        id: `test-${crypto.randomUUID()}`,
+        sortOrder: 906,
+        callOutFee: 4_000,
+        minPhotos: 2,
+        warrantyDays: 7,
+        serviceFeeRate: { bps: 300, fixed: 0 },
+        evidenceType: "before-after",
+        active: true,
+      });
+
+      it("saveCategoryWithFeeChanges 保存 Category 并追加变更行，listCategoryFeeChanges 按 seq 升序读回、字段与值一致", async () => {
+        const category = newCategory();
+        const saved = await repo.saveCategoryWithFeeChanges(
+          {
+            ...category,
+            paymentFeeMode: "custom",
+            paymentFeeRate: { bps: 120, fixed: 40 },
+          },
+          [
+            {
+              categoryId: category.id,
+              field: "service_fee",
+              oldValue: { mode: "global" },
+              newValue: { mode: "custom", bps: 120, fixed: 40 },
+              operatorId: "operator-1",
+            },
+            {
+              categoryId: category.id,
+              field: "payment_fee",
+              oldValue: { mode: "global" },
+              newValue: { mode: "custom", bps: 120, fixed: 40 },
+              operatorId: "operator-1",
+            },
+          ],
+        );
+        // Category 本身保存了：custom 支付手续费读回一致。
+        expect(saved.paymentFeeMode).toBe("custom");
+        expect(saved.paymentFeeRate).toEqual({ bps: 120, fixed: 40 });
+        expect(await repo.getCategory(category.id)).toEqual(saved);
+
+        const rows = await repo.listCategoryFeeChanges(category.id);
+        expect(rows).toHaveLength(2);
+        // 只断言升序（追加顺序），不写死 seq 值。
+        expect(rows[0]!.seq).toBeLessThan(rows[1]!.seq);
+        // jsonb 读回键顺序可能变，整体 toEqual 比较；global 不带费率键。
+        expect(rows[0]).toEqual({
+          seq: rows[0]!.seq,
+          categoryId: category.id,
+          field: "service_fee",
+          oldValue: { mode: "global" },
+          newValue: { mode: "custom", bps: 120, fixed: 40 },
+          operatorId: "operator-1",
+          at: expect.any(Date),
+        });
+        expect(rows[1]).toEqual({
+          seq: rows[1]!.seq,
+          categoryId: category.id,
+          field: "payment_fee",
+          oldValue: { mode: "global" },
+          newValue: { mode: "custom", bps: 120, fixed: 40 },
+          operatorId: "operator-1",
+          at: expect.any(Date),
+        });
+      });
+
+      it("listCategoryFeeChanges 只返回该 Category 的行（另建第二个 Category 写一行不混入）；读回的是副本", async () => {
+        const other = newCategory();
+        await repo.saveCategoryWithFeeChanges(
+          { ...other, feeFollowsGlobal: true },
+          [
+            {
+              categoryId: other.id,
+              field: "service_fee",
+              oldValue: { mode: "custom", bps: 300, fixed: 0 },
+              newValue: { mode: "global" },
+              operatorId: "operator-2",
+            },
+          ],
+        );
+
+        const category = newCategory();
+        await repo.saveCategoryWithFeeChanges(category, [
+          {
+            categoryId: category.id,
+            field: "payment_fee",
+            oldValue: { mode: "global" },
+            newValue: { mode: "off" },
+            operatorId: "operator-1",
+          },
+        ]);
+        const rows = await repo.listCategoryFeeChanges(category.id);
+        expect(rows).toHaveLength(1);
+        expect(rows[0]!.categoryId).toBe(category.id);
+        expect(rows[0]!.field).toBe("payment_fee");
+        expect(rows[0]!.newValue).toEqual({ mode: "off" });
+        // 读回的是副本：改它不动存储（同 listFeeRateSchedules）。
+        rows[0]!.newValue.mode = "global";
+        rows[0]!.newValue.bps = 999;
+        const reread = await repo.listCategoryFeeChanges(category.id);
+        expect(reread[0]!.newValue).toEqual({ mode: "off" });
+      });
+
+      it("changes 为空时只保存 Category、不写行（等同 saveCategory，可覆盖已有行）", async () => {
+        const category = newCategory();
+        await repo.saveCategory(category);
+        // 覆盖保存：只改非费率字段与费率跟随开关，changes 为空。
+        const updated = await repo.saveCategoryWithFeeChanges(
+          { ...category, sortOrder: 907, feeFollowsGlobal: true },
+          [],
+        );
+        expect(updated.sortOrder).toBe(907);
+        expect(updated.feeFollowsGlobal).toBe(true);
+        expect(await repo.getCategory(category.id)).toEqual(updated);
+        expect(await repo.listCategoryFeeChanges(category.id)).toEqual([]);
+      });
+
+      it("saveCategoryWithFeeChanges 生成的记录只追加：再存同一 Category 不改已有行", async () => {
+        const category = newCategory();
+        await repo.saveCategoryWithFeeChanges(category, [
+          {
+            categoryId: category.id,
+            field: "service_fee",
+            oldValue: { mode: "global" },
+            newValue: { mode: "custom", bps: 300, fixed: 0 },
+            operatorId: "operator-1",
+          },
+        ]);
+        const first = await repo.listCategoryFeeChanges(category.id);
+        expect(first).toHaveLength(1);
+        // 再存一次（费率没变、changes 为空）：记录不变。
+        await repo.saveCategoryWithFeeChanges(category, []);
+        const again = await repo.listCategoryFeeChanges(category.id);
+        expect(again).toEqual(first);
+      });
+    });
+
     describe("Credential 类型（listCredentialTypes / getCredentialType / createCredentialType / saveCredentialType）", () => {
       it("预置五类由构造 / 迁移装入：listCredentialTypes 按 sortOrder 升序，与 PRESET_CREDENTIAL_TYPES 一致", async () => {
         const presetIds = new Set(PRESET_CREDENTIAL_TYPES.map((t) => t.id));
