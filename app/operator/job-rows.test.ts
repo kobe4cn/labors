@@ -260,6 +260,18 @@ describe("operatorJobRows", () => {
       ).toBe(false);
     });
 
+    it("重新放出后没人再 Grab、Job 过期（REF-012）：hasWorker false，行状态是 Job 的 expired", () => {
+      // 过期规则只处理 open 的 Job，expired 只可能来自重新放出后到点
+      // 没人 Grab——被判 No-show 的 A1 同样不该被当成当前 Worker。
+      const jobs = [job({ id: "job-1", status: "expired" })];
+      const assignments = [assignment({ ...noShowA1 })];
+
+      const all = operatorJobRows(jobs, assignments, "all");
+      expect(all.find((row) => row.id === "job-1")?.hasWorker).toBe(false);
+      expect(all.find((row) => row.id === "job-1")?.status).toBe("expired");
+      expect(operatorJobRows(jobs, assignments, "inProgress")).toEqual([]);
+    });
+
     it("重新放出后又被另一个 Worker Grab：显示新 Worker——hasWorker true 且进 inProgress", () => {
       const jobs = [job({ id: "job-1", status: "grabbed" })];
       const assignments = [
