@@ -26,7 +26,7 @@ const TOUCHING_NZDT: TimeWindow = {
   end: new Date("2027-01-04T00:00:00.000Z"),
 };
 
-/** 本地周一 08:00–12:00 的进行中单：与 MON_WINDOW 完全不相交。 */
+/** 本地周一 08:00–09:00 的进行中单：收尾时刻即 MON_WINDOW 开始，不重叠。 */
 const DISJOINT_NZDT: TimeWindow = {
   start: new Date("2027-01-03T19:00:00.000Z"),
   end: new Date("2027-01-03T20:00:00.000Z"),
