@@ -169,6 +169,19 @@ describe("requesterJobRows", () => {
       expect(rows.find((row) => row.id === "job-1")?.status).toBe("open");
     });
 
+    it("重新放出后没人再 Grab、Job 过期（REF-012）：不按 A1 显示 withdrawn，按 Job 的 expired", () => {
+      // 过期规则只处理 open 的 Job，expired 只可能来自重新放出后到点
+      // 没人 Grab——A1 同样不该再决定行的展示状态。
+      const rows = requesterJobRows(
+        "requester-1",
+        [job({ id: "job-1", status: "expired" })],
+        [assignment({ id: "a-1", jobId: "job-1", ...noShowA1 })],
+        [],
+      );
+
+      expect(rows.find((row) => row.id === "job-1")?.status).toBe("expired");
+    });
+
     it("重新放出后又被另一个 Worker Grab：行指向 A2，状态取 A2 的 grabbed", () => {
       const rows = requesterJobRows(
         "requester-1",
