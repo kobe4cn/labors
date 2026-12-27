@@ -61,13 +61,9 @@ export function newJobPushRule(deps: {
     };
     const due = (await deps.repo.listJobs())
       .filter((job) => job.status === "open" && job.newJobPushedAt === undefined)
-      // 按发布时间从早到晚轮转（#3150）；同刻发布的按 id 排，顺序
-      // 确定、不依赖仓库的返回顺序（多实现一致）。
-      .sort(
-        (a, b) =>
-          a.publishedAt.getTime() - b.publishedAt.getTime() ||
-          a.id.localeCompare(b.id),
-      );
+      // 按发布时间从早到晚轮转（#3150）；同刻发布的保持 listJobs 的
+      // 插入顺序（两个仓库实现都按插入序返回，sort 稳定）。
+      .sort((a, b) => a.publishedAt.getTime() - b.publishedAt.getTime());
     for (const [index, job] of due.entries()) {
       // 总额度用完（SYS-016）：本轮到此为止，剩下的 Job 与 Worker
       // 留给下一轮续推。
