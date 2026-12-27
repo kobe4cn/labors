@@ -1132,3 +1132,69 @@ describe("SmsNotifier（#647）", () => {
     expect(await h.notifier.findFor("u1", "no-such-id")).toBeUndefined();
   });
 });
+
+describe("SmsNotifier deferUntilCommit（#3237）", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("传了 deferUntilCommit：publish 不直接发短信，sendSms 交给回调队列，站内通知照常写", async () => {
+    const inner = new FakeNotifier();
+    const sms = new FakeSmsSender();
+    const repo = new InMemoryRepository();
+    const deferred: Array<() => Promise<void>> = [];
+    const notifier = new SmsNotifier({
+      inner,
+      sms,
+      users: repo,
+      clock: new FakeClock(NOW),
+      deferUntilCommit: (fn) => {
+        deferred.push(fn);
+      },
+    });
+    await repo.createUser({ id: "worker-1", phone: PHONE, role: "worker" });
+
+    await notifier.publish("worker-1", {
+      kind: "newJobAvailable",
+      jobId: "job-1",
+    });
+
+    // publish 返回时短信还没发；提交后回调执行了才发
+    expect(sms.sent).toHaveLength(0);
+    expect(deferred).toHaveLength(1);
+    await deferred[0]!();
+    expect(sms.sent).toEqual([{ phone: PHONE, message: EN }]);
+    // 站内通知不进回调：publish 里照常已写入
+    expect(inner.items.map((n) => n.event)).toEqual([
+      { kind: "newJobAvailable", jobId: "job-1" },
+    ]);
+  });
+
+  it("deferUntilCommit 立即执行并返回 Promise（不在环境事务里）：publish 等短信发完才 resolve", async () => {
+    // 真异步的短信渠道：先让出 10ms 再记录，fire-and-forget 时 publish
+    // 返回那一刻 sent 还是空的
+    const sent: Array<{ phone: string; message: string }> = [];
+    const sms: SmsSender = {
+      sendSms: async (phone, message) => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        sent.push({ phone, message });
+      },
+    };
+    const repo = new InMemoryRepository();
+    const notifier = new SmsNotifier({
+      inner: new FakeNotifier(),
+      sms,
+      users: repo,
+      clock: new FakeClock(NOW),
+      deferUntilCommit: (fn) => fn(),
+    });
+    await repo.createUser({ id: "worker-1", phone: PHONE, role: "worker" });
+
+    await notifier.publish("worker-1", {
+      kind: "newJobAvailable",
+      jobId: "job-1",
+    });
+
+    expect(sent).toEqual([{ phone: PHONE, message: EN }]);
+  });
+});

@@ -50,6 +50,9 @@ import { PostgresDisputeStore } from "../db/postgres-dispute-store";
 import { PostgresIdentityVerificationStore } from "../db/postgres-identity-verification-store";
 import { PostgresNotifier } from "../db/postgres-notifier";
 import { getServerPool, getServerRepository } from "../db/repository.server";
+// 短信延迟到环境事务提交后再发（#3237）：runAudited 包住的命令回滚时，
+// 已发的短信撤不回来，SmsNotifier 的 sendSms 走提交后回调。
+import { afterCommit } from "../db/ambient-transaction";
 import { isProduction } from "../env.server";
 import { evaluateStripeCollection } from "../payments/stripe-config";
 import { createStripeGateway } from "../payments/stripe-gateway.server";
@@ -227,6 +230,7 @@ export function getServerMarketplace(): Marketplace {
     sms,
     users: getServerRepository(),
     clock: serverClock,
+    deferUntilCommit: afterCommit,
   });
   const payments = getServerPaymentGateway();
   const assembled = createMarketplace({

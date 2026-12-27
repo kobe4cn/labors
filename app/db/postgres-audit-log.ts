@@ -23,7 +23,9 @@ import {
 } from "../core/audit-log";
 import {
   currentAmbientTx,
+  runAfterCommitCallbacks,
   runInAmbientTransaction,
+  type AfterCommitCallback,
   type Db,
   type Tx,
 } from "./ambient-transaction";
@@ -108,8 +110,13 @@ export class PostgresAuditLog implements AuditLog {
     if (currentAmbientTx() !== undefined) {
       throw new Error("runAudited 不能嵌套：已经处在环境事务里");
     }
-    return this.db.transaction((tx) =>
-      runInAmbientTransaction(tx, async () => {
+    // 提交后回调（#3237）：队列在事务外建，经 runInAmbientTransaction 进
+    // ALS，事务里的 afterCommit 往里入队。回调必须在事务提交成功之后
+    // （ALS 作用域之外）执行——事务里的回滚会撤销写，提前发的短信撤不
+    // 回来；事务抛错则整队丢弃
+    const afterCommitCallbacks: AfterCommitCallback[] = [];
+    const result = await this.db.transaction((tx) =>
+      runInAmbientTransaction(tx, afterCommitCallbacks, async () => {
         // 业务回调先跑；条目在 fn 返回之后再求值并校验（fn 产生的结果，
         // 如新分配的 id，可以直接进审计条目）。校验或插入失败抛错，
         // transaction 回滚 fn 里的全部业务写
@@ -120,6 +127,11 @@ export class PostgresAuditLog implements AuditLog {
         return result;
       }),
     );
+    // 事务已提交：逐个 await 回调，单个失败只记日志（见
+    // runAfterCommitCallbacks），不让它变成 runAudited 的 reject，也不
+    // fire-and-forget——Web 进程不能有跨请求的后台任务
+    await runAfterCommitCallbacks(afterCommitCallbacks);
+    return result;
   }
 
   /** record 与 runAudited 共用的写入：整批校验后一条 INSERT。 */
