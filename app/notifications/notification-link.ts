@@ -54,9 +54,13 @@ export function notificationHref(
         ? `/requester/jobs/${event.jobId}`
         : `/worker/assignments/${event.assignmentId}`;
     case "credentialReviewed":
-      // 核验结果只发给 Worker：回资质列表看状态（页面自己逐条展示，
-      // credentialId 不进地址）。Requester 收不到，保底回本页。
-      return role === "worker" ? "/worker/credentials" : null;
+      // 核验结果只发给 Worker：直达列表里对应的那一条（#3034 子议题 2/2，
+      // 推翻 #1778 的「credentialId 不进地址」）。id 是 UUID、只给本人看，
+      // 不算隐私数据；地址用 encodeURIComponent 编码防锚点被拆。Requester
+      // 收不到，保底回本页。
+      return role === "worker"
+        ? `/worker/credentials#cred-${encodeURIComponent(event.credentialId)}`
+        : null;
     case "identityVerificationReviewed":
       // 身份核验结果（#2516）只发给 Worker：回核验页看状态；驳回理由
       // 不进通知也不进地址（#27 的红线，核验页自己展示），verificationId

@@ -364,7 +364,7 @@ describe("/worker/credentials loader：状态与到期提醒（假时钟）", ()
 
   it("到期前第 31 天：已核验、不提醒；第 30 天：即将到期、顶部出现提醒；到期后：已过期、提醒消失", async () => {
     const { loader, commitLogin, Page } = await loadPage();
-    await seedVerified();
+    const credentialId = await seedVerified();
     // 会话 cookie 30 天过期：每次推进后重新签发，别让 302 混进断言。
 
     // 到期前第 31 天（剩 31 天 > 30 天窗口）：valid，页面无提醒
@@ -390,8 +390,13 @@ describe("/worker/credentials loader：状态与到期提醒（假时钟）", ()
     expect(html).not.toContain("2027-03-12");
     expect(html).toContain("Licensed Electrician");
     // 卡片是带可访问名称的 region（#730：e2e 按 role 定位，不依赖 DOM 层级；
-    // aria-label 只放类型名，执照号是隐私数据不进可访问名称）。
-    expect(html).toContain('<section aria-label="Licensed Electrician"');
+    // aria-label 只放类型名，执照号是隐私数据不进可访问名称）。每个 section
+    // 还带对应条目的锚点 id（#3034：通知直达列表里那一条），按元素断言：
+    // 先圈出全部 section 元素、断言条目数，再逐个断言属性。
+    const sections = html.match(/<section\b[^>]*>/g) ?? [];
+    expect(sections).toHaveLength(1);
+    expect(sections[0]).toContain('aria-label="Licensed Electrician"');
+    expect(sections[0]).toContain(`id="cred-${credentialId}"`);
     // 中文界面：提醒文案把 {type} / {date} 换成类型与日期。
     expect(renderPage(Page, { ...data, lang: "zh-CN" })).toContain(
       "将于2027年3月12日到期",

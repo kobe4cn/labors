@@ -478,13 +478,28 @@ describe("notificationHref：Worker 的跳转表", () => {
     expect(notificationHref("worker", event)).toBe("/worker/assignments/a-22");
   });
 
-  it("credentialReviewed → /worker/credentials，credentialId 不进地址（#1778）", () => {
+  it("credentialReviewed → /worker/credentials#cred-<credentialId>，列表页锚点（#3034）", () => {
     const event: NotificationEvent = {
       kind: "credentialReviewed",
       credentialId: "cred-23",
       verified: true,
     };
-    expect(notificationHref("worker", event)).toBe("/worker/credentials");
+    expect(notificationHref("worker", event)).toBe(
+      "/worker/credentials#cred-cred-23",
+    );
+  });
+
+  it("credentialReviewed：credentialId 里的 # / / 等字符被 encodeURIComponent 编码（#3034）", () => {
+    const event: NotificationEvent = {
+      kind: "credentialReviewed",
+      credentialId: "a#b/c?d e",
+      verified: false,
+    };
+    // 锚点分隔符后的部分不会把 # 当 fragment 截断，/ ? 空格也不改变地址结构。
+    expect(notificationHref("worker", event)).toBe(
+      `/worker/credentials#cred-${encodeURIComponent("a#b/c?d e")}`,
+    );
+    expect(notificationHref("worker", event)).not.toContain("#cred-a#");
   });
 
   it("identityVerificationReviewed → /worker/identity，verificationId 不进地址（#2516）", () => {
