@@ -3308,8 +3308,8 @@ describe("/requester/jobs/new loader", () => {
       id: "delivery",
       name: "Delivery / pickup",
       // 预置都跟随全局（#2884）：下发发单时刻生效的全局 Service Fee
-      // 500/0（#2940），不是预置自己的 500/30。支付手续费始终跟随全局
-      //（#2993，GLOSSARY Payment Fee）：下发当时生效的全局 270/30。
+      // 500/0（#2940），不是预置自己的 500/30。预置也没有支付手续费
+      // 覆盖（#3042）：按当时生效的全局 270/30 下发（#3044）。
       serviceFeeRate: { bps: 500, fixed: 0 },
       paymentFeeRate: { bps: 270, fixed: 30 },
     });
@@ -3409,6 +3409,44 @@ describe("/requester/jobs/new loader", () => {
     expect(
       after.categories.find((category) => category.id === "test-own-rate"),
     ).toMatchObject({ serviceFeeRate: { bps: 600, fixed: 50 } });
+  });
+
+  // #3044：合计卡的支付手续费预览按 Category 覆盖模式（#3042）取——
+  // off 下发 0/0、custom 下发自己的费率，跟随全局的仍按当时生效的全局
+  // 费率，与发布快照（effectivePaymentFeeRateOf）同一口径。
+  it("loader 下发 categories：off 的 Category 下发支付手续费 0/0、custom 下发自己的费率，跟随全局的仍按全局", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const plumbing = (await state.repo!.getCategory("plumbing"))!;
+    await state.repo!.saveCategory({
+      ...plumbing,
+      id: "test-fee-off",
+      paymentFeeMode: "off",
+    });
+    await state.repo!.saveCategory({
+      ...plumbing,
+      id: "test-fee-custom",
+      paymentFeeMode: "custom",
+      paymentFeeRate: { bps: 150, fixed: 10 },
+    });
+
+    const data = await route.loader(loaderArgs({ Cookie: cookie }));
+    expect(
+      data.categories.find((category) => category.id === "test-fee-off"),
+    ).toMatchObject({ paymentFeeRate: { bps: 0, fixed: 0 } });
+    expect(
+      data.categories.find((category) => category.id === "test-fee-custom"),
+    ).toMatchObject({ paymentFeeRate: { bps: 150, fixed: 10 } });
+    // 跟随全局的预置仍按当时生效的全局费率（无排期时初始 270/30）。
+    expect(
+      data.categories.find((category) => category.id === "plumbing"),
+    ).toMatchObject({ paymentFeeRate: { bps: 270, fixed: 30 } });
   });
 
   // #395：loader 把 Category 的 Price Guide 一并下发给发布页（区间提示与

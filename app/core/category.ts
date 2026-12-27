@@ -52,12 +52,35 @@ export function effectiveServiceFeeRateOf(
 }
 
 /**
+ * 发单时刻生效的支付手续费费率（#3044，GLOSSARY Payment Fee，ADR 0033 §4）：
+ * 按 Category 的支付手续费覆盖模式（#3042）取值——off 不收（0/0，平台
+ * 承担），custom 按 Category 自己的 paymentFeeRate（custom 没带费率时
+ * 回落 0/0，与 PG 列默认值读回口径一致），没有这个键（跟随全局）按当时
+ * 生效的全局费率。注意与 effectiveServiceFeeRateOf 的「没有键 = 单独
+ * 设置」方向相反。两种模式互不影响：feeFollowsGlobal 只管 Service Fee。
+ * 返回副本，改结果不动 Category 与 rates。rates 缺省用初始全局费率。
+ */
+export function effectivePaymentFeeRateOf(
+  category: Category,
+  rates: FeeRates = DEFAULT_FEE_RATES,
+): ServiceFeeRate {
+  if (category.paymentFeeMode === "off") {
+    return { bps: 0, fixed: 0 };
+  }
+  if (category.paymentFeeMode === "custom") {
+    return { ...(category.paymentFeeRate ?? { bps: 0, fixed: 0 }) };
+  }
+  return { ...rates.paymentFee };
+}
+
+/**
  * Category 的参数快照（#173 只做存储）：去掉 id / sortOrder / active，带上 categoryId。
- * rates 是发布时刻生效的全局费率（#2939 / #2940）：支付手续费始终跟随
- * 全局（GLOSSARY Payment Fee），Category 不能单独设置；Service Fee 按
+ * rates 是发布时刻生效的全局费率（#2939 / #2940）：Service Fee 按
  * effectiveServiceFeeRateOf 取（跟随全局用全局生效值，单独设置用
- * Category 自己的），当时取到的值写进快照，之后改配置不影响已发布的
- * Job。rates 缺省用初始全局费率。
+ * Category 自己的），支付手续费按 effectivePaymentFeeRateOf 取（#3044，
+ * off 显式写 0/0、custom 用 Category 自己的、跟随全局用全局生效值），
+ * 当时取到的值写进快照，之后改配置不影响已发布的 Job。rates 缺省用
+ * 初始全局费率。
  */
 export function snapshotOf(
   category: Category,
@@ -70,7 +93,7 @@ export function snapshotOf(
     warrantyDays: category.warrantyDays,
     serviceFeeRate: effectiveServiceFeeRateOf(category, rates),
     evidenceType: category.evidenceType,
-    paymentFeeRate: { ...rates.paymentFee },
+    paymentFeeRate: effectivePaymentFeeRateOf(category, rates),
   };
   if (category.priceGuide !== undefined) {
     snapshot.priceGuide = { ...category.priceGuide };

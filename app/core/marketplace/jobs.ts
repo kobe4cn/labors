@@ -376,7 +376,9 @@ export const CATEGORY_ID = /^[a-z0-9-]{1,64}$/;
  * 按 id 取启用的 Category 并生成发布时的参数快照（#265）：id 不是字符串、
  * 格式不合格、Category 不存在或已停用，一律按同一个错误拒绝——不区分
  * 「查无此类别」与「格式不对」，错误 message 不带用户输入原文。
- * 支付手续费按 now 时刻生效的全局费率写进快照（#2939，ADR 0033）。
+ * Service Fee 与支付手续费都按 now 时刻的生效值写进快照（#2940 / #3044，
+ * ADR 0033）：支付手续费按 Category 的覆盖模式取（off 显式 0/0、custom
+ * 用 Category 自己的、跟随全局用全局生效值）。
  */
 async function loadCategorySnapshot(
   repo: Repository,

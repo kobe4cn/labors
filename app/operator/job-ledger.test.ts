@@ -259,6 +259,63 @@ describe("jobLedgerRows：Check-in 后取消（Refund + Call-out）", () => {
     });
     expect(totals.refundedCents).toBe(13800);
   });
+
+  it("新格式 Guarantee 赔付分录算退款合计、带网关状态（#3037）", () => {
+    const entries = [
+      ...cancelledEntries(),
+      entry({
+        id: "c-guarantee-refund",
+        at: new Date("2027-01-03T01:00:00Z"),
+        from: "GUARANTEE",
+        to: "REQUESTER:r-1",
+        amount: 2000,
+        memo: "Guarantee payout for warranty claim 0c9b6c2e-1c1d-4f4a-9f6e-2b7c8d9e0f1a",
+      }),
+    ];
+
+    const { rows, totals } = jobLedgerRows(
+      JOB,
+      entries,
+      NO_OUTCOMES,
+      [],
+      new Set(),
+    );
+
+    // 派发器已纳入：与其它退款分录同口径，显示待派发
+    const guaranteeRefund = rows.find((row) => row.id === "c-guarantee-refund")!;
+    expect(guaranteeRefund.refund).toMatchObject({
+      state: "awaitingDispatch",
+      processingCents: 2000,
+    });
+    expect(totals.refundedCents).toBe(13400);
+  });
+
+  it("带 by operator 的旧格式 Guarantee 赔付分录不派发：不算退款合计、不带网关状态（#3037 存量截止）", () => {
+    const entries = [
+      ...cancelledEntries(),
+      entry({
+        id: "c-guarantee-legacy",
+        at: new Date("2027-01-03T01:00:00Z"),
+        from: "GUARANTEE",
+        to: "REQUESTER:r-1",
+        amount: 2000,
+        memo: "Guarantee payout for warranty claim claim-1 by operator op-1",
+      }),
+    ];
+
+    const { rows, totals } = jobLedgerRows(
+      JOB,
+      entries,
+      NO_OUTCOMES,
+      [],
+      new Set(),
+    );
+
+    // 存量截止：永远不会派发，显示「待派发」会误导，不算已退会虚报
+    const legacy = rows.find((row) => row.id === "c-guarantee-legacy")!;
+    expect(legacy.refund).toBeNull();
+    expect(totals.refundedCents).toBe(11400);
+  });
 });
 
 describe("jobLedgerRows：支付手续费（PAYMENT_FEE，#2995）", () => {

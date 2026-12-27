@@ -146,6 +146,28 @@ function appendRefundEntry(
 }
 
 /**
+ * 不经业务命令、直接在账本里造一条新格式的 Guarantee 赔付分录（#3037，
+ * 形同 warranty-claim 的 confirmDisputeVerdict / guarantee 写入）：可被
+ * 退款派发挑中。claimId 形状不参与判断，用个固定的就行。
+ */
+function appendGuaranteePayoutEntry(
+  repo: InMemoryRepository,
+  jobId: string,
+  requesterId: string,
+  amount: number,
+  at: Date = NOW,
+) {
+  return repo.appendLedgerEntry({
+    at,
+    from: "GUARANTEE",
+    to: `REQUESTER:${requesterId}`,
+    amount,
+    jobId,
+    memo: "Guarantee payout for warranty claim 0c9b6c2e-1c1d-4f4a-9f6e-2b7c8d9e0f1a",
+  });
+}
+
+/**
  * 造一笔已 applied、PI 已 succeeded 的加价 Top-up（口径同
  * repository-contract 的 settledJobWithTopUps）：PI 先在 Fake 网关里
  * 建出并 succeed，再落 Top-up 记录、落 PI、转 applied。entries 传空：
@@ -832,7 +854,7 @@ describe("refundDispatchRule（advanceToNow 注入 dueRules）", () => {
     expect(error).toHaveBeenCalledTimes(2);
   });
 
-  it("没有付款记录、付款记录还没有 PaymentIntent id 的 Job，以及 Guarantee 赔付分录：跳过，不退款也不落记录", async () => {
+  it("没有付款记录、付款记录还没有 PaymentIntent id 的 Job，以及带 by operator 的旧格式 Guarantee 赔付分录：跳过，不退款也不落记录", async () => {
     const { clock, repo, payments, marketplace } = await setup();
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
 
@@ -868,7 +890,8 @@ describe("refundDispatchRule（advanceToNow 注入 dueRules）", () => {
       memo: "Refund Secured Amount",
     });
 
-    // Guarantee 赔付（GUARANTEE → REQUESTER）不纳入，即使 Job 付过款
+    // #3035 之前带 by operator 的旧格式 Guarantee 赔付分录：存量截止，
+    // 即使 Job 付过款也不派发
     const paid = await publishPaid(marketplace, payments, "r1");
     await repo.appendLedgerEntry({
       at: NOW,
@@ -876,7 +899,7 @@ describe("refundDispatchRule（advanceToNow 注入 dueRules）", () => {
       to: "REQUESTER:r1",
       amount: 5_000,
       jobId: paid.job.id,
-      memo: "Guarantee payout",
+      memo: "Guarantee payout for warranty claim c1 by operator op1",
     });
 
     clock.advance(3_600_000);
@@ -886,6 +909,71 @@ describe("refundDispatchRule（advanceToNow 注入 dueRules）", () => {
     expect((await repo.listGatewayRefundEntryIds()).size).toBe(0);
     // 是跳过不是失败：不写错误日志（失败会按条兜住并记日志）
     expect(error).not.toHaveBeenCalled();
+  });
+});
+
+describe("refundDispatchRule 纳入 Guarantee 赔付分录（#3037）", () => {
+  it("新格式 Guarantee 赔付分录按原路径原路退回该 Job 的 PaymentIntent，金额等于分录金额并落记录；再推一轮不重复退款", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const { job, intentId } = await publishPaid(marketplace, payments, "r1");
+    const entry = await appendGuaranteePayoutEntry(repo, job.id, "r1", 5_000);
+    const refundCalls = vi.spyOn(payments, "refund");
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // Guarantee 赔付平台余额出资，但退款仍走这条 Job 的 PaymentIntent，
+    // 幂等键、metadata.ledgerEntryId 与普通退款分录同一套
+    expect(refundCalls).toHaveBeenCalledTimes(1);
+    expect(refundCalls.mock.calls[0]?.[0]).toMatchObject({
+      paymentIntentId: intentId,
+      amount: 5_000,
+      idempotencyKey: entry.id,
+      ledgerEntryId: entry.id,
+    });
+    const [record] = await repo.listGatewayRefunds();
+    expect(record).toMatchObject({
+      ledgerEntryId: entry.id,
+      jobId: job.id,
+      paymentIntentId: intentId,
+      amount: 5_000,
+    });
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(refundCalls).toHaveBeenCalledTimes(1);
+    expect(payments.refunds).toHaveLength(1);
+  });
+
+  it("新格式 Guarantee 赔付分录超过 PaymentIntent 可退余额：封顶到可退余额，差额写一条 shortfall 并告警", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { job, intentId } = await publishPaid(marketplace, payments, "r1");
+    // 已收 10_500，赔付分录要退 12_000：只退 10_500，差额 1_500 写 shortfall
+    const entry = await appendGuaranteePayoutEntry(repo, job.id, "r1", 12_000);
+    const shortfallRecord = vi.spyOn(repo, "recordGatewayRefundShortfall");
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect(shortfallRecord).toHaveBeenCalledTimes(1);
+    expect(shortfallRecord).toHaveBeenCalledWith({
+      ledgerEntryId: entry.id,
+      jobId: job.id,
+      paymentIntentId: intentId,
+      entryAmount: 12_000,
+      refundedAmount: 10_500,
+      shortfall: 1_500,
+    });
+    expect(error).toHaveBeenCalledWith(
+      `refund capped for entry ${entry.id} (job ${job.id}, paymentIntent ${intentId}): shortfall recorded for manual handling`,
+    );
+
+    // 下一轮不再派发：shortfall 是终止状态
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(shortfallRecord).toHaveBeenCalledTimes(1);
+    expect(payments.refunds.map((refund) => refund.amount)).toEqual([10_500]);
   });
 });
 
@@ -1832,6 +1920,46 @@ describe("按资金来源拆退款（ADR 0018）", () => {
     expect(
       partsLookups.mock.calls.some(([jobIds]) => jobIds.includes(job.id)),
     ).toBe(false);
+    expect(error).not.toHaveBeenCalled();
+  });
+
+  it("新格式 Guarantee 赔付分录同样按「最新 Top-up → 较早 Top-up → 首次付款」拆成三次网关退款，各写一行 parts；第二轮 advance 不再调网关（#3037）", async () => {
+    const { clock, repo, payments, marketplace, job, ...intents } =
+      await setupJobWithTopUps();
+    const entry = await appendGuaranteePayoutEntry(repo, job.id, "r1", 15_335);
+    const refundCalls = vi.spyOn(payments, "refund");
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 拆分路径不看出资账户：三笔来源、金额、幂等键、parts 与普通整单
+    // 退款分录同一套（上面的拆分用例逐字段断言过，这里断同构的关键项）
+    expect(refundCalls).toHaveBeenCalledTimes(3);
+    expect(
+      payments.refunds.map((refund) => [refund.paymentIntentId, refund.amount]),
+    ).toEqual([
+      [intents.secondTopUpIntentId, 3_573],
+      [intents.firstTopUpIntentId, 1_262],
+      [intents.initialIntentId, 10_500],
+    ]);
+    for (const refund of payments.refunds) {
+      expect(refund.idempotencyKey).toBe(
+        `${entry.id}:${refund.paymentIntentId}`,
+      );
+      expect(refund.ledgerEntryId).toBe(entry.id);
+    }
+    const parts = await repo.listGatewayRefundParts([job.id]);
+    expect(
+      parts.map((part) => part.amount).sort((a, b) => a - b),
+    ).toEqual([1_262, 3_573, 10_500]);
+    expect((await repo.listGatewayRefundOutcomes([job.id])).shortfalls).toEqual(
+      [],
+    );
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(refundCalls).toHaveBeenCalledTimes(3);
     expect(error).not.toHaveBeenCalled();
   });
 
@@ -6539,6 +6667,115 @@ describe("refundDispatchRule 的 jobRefunded 通知（#2886）", () => {
     ]);
 
     // 两条分录已派发完，下一轮 due 为空：不重发
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(notifier.items).toHaveLength(1);
+  });
+
+  it("新格式 Guarantee 赔付分录退满并落库后 Requester 恰好收到一条 jobRefunded；再推一轮不重发（#3037）", async () => {
+    const { clock, repo, marketplace, payments, notifier } = await setup();
+    const { job } = await publishPaid(marketplace, payments, "r1");
+    await appendGuaranteePayoutEntry(repo, job.id, "r1", 5_000);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect(notificationsOf(notifier)).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId: job.id } },
+    ]);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect(notifier.items).toHaveLength(1);
+  });
+
+  it("新格式 Guarantee 赔付分录网关失败的那轮不发通知，下一轮补退成功后发一条（#3037）", async () => {
+    const { clock, repo, marketplace, payments, notifier } = await setup();
+    const paid = await publishPaid(marketplace, payments, "r1");
+    await appendGuaranteePayoutEntry(repo, paid.job.id, "r1", 5_000);
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(payments, "refund").mockRejectedValueOnce(
+      new Error("gateway unavailable"),
+    );
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    // 分录留在待派发：failed 不发通知、仍算处理中
+    expect(payments.refunds).toHaveLength(0);
+    expect(await repo.listGatewayRefundEntryIds()).toEqual(new Set());
+    expect(notifier.items).toHaveLength(0);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect(notificationsOf(notifier)).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId: paid.job.id } },
+    ]);
+  });
+
+  it("新格式 Guarantee 赔付分录同步 failed：该轮不发；运营作废后重派成功的那轮才发恰好一条（#3037）", async () => {
+    const { clock, repo, marketplace, payments, notifier } = await setup();
+    const { job, intentId } = await publishPaid(marketplace, payments, "r1");
+    const entry = await appendGuaranteePayoutEntry(repo, job.id, "r1", 5_000);
+    // 种 1 分的 Secured Amount 退款分录，让过期规则按「托管净额 ≠
+    // 价格」的并发检查跳过这个 Job（与 :1239 的用例同一手法）：不然
+    // 推进跨过 Time Window 开始后整单过期退款会混进本用例的断言
+    await appendRefundEntry(repo, job.id, "r1", 1);
+    // 第一轮退款同步回 failed：记录照常落库（用网关返回的退款号）、
+    // 事件落 platform/failed，该轮不发通知
+    const refundSpy = vi.spyOn(payments, "refund").mockResolvedValueOnce({
+      reference: SYNC_FAILED_REFERENCE,
+      status: "failed",
+      createdAt: FAKE_REFUND_CREATED_AT,
+    });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    clock.advance(3_600_000);
+    const issuedAt = clock.now();
+    await marketplace.advanceToNow();
+
+    // Guarantee 那笔同步 failed、1 分那笔照常退成：两条记录都在
+    expect(
+      (await repo.listGatewayRefunds()).map((refund) => refund.reference),
+    ).toEqual([SYNC_FAILED_REFERENCE, "refund-1"]);
+    expect(notifier.items).toHaveLength(0);
+
+    // 满 24 小时运营作废（refund-void 不看出资账户），幂等键已过期
+    clock.set(new Date(issuedAt.getTime() + 24 * 3_600_000));
+    await marketplace.voidGatewayRefund({
+      jobId: job.id,
+      ledgerEntryId: entry.id,
+      refundId: SYNC_FAILED_REFERENCE,
+      reason: "Guarantee refund failed on gateway",
+      operatorId: "op-finance",
+    });
+    payments.expireIdempotencyKeys();
+
+    // 重派成功的那轮：恰好一条 jobRefunded； Guarantee 那笔的网关调用
+    // 合计两次（第一次同步失败、第二次重发）
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    const guaranteeRefundCalls = refundSpy.mock.calls.filter(
+      ([input]) => input.idempotencyKey === entry.id,
+    );
+    expect(guaranteeRefundCalls).toHaveLength(2);
+    for (const [input] of guaranteeRefundCalls) {
+      expect(input).toMatchObject({
+        paymentIntentId: intentId,
+        amount: 5_000,
+        idempotencyKey: entry.id,
+      });
+    }
+    expect(
+      payments.refunds.filter((refund) => refund.amount === 5_000),
+    ).toHaveLength(1);
+    expect(notificationsOf(notifier)).toEqual([
+      { userId: "r1", event: { kind: "jobRefunded", jobId: job.id } },
+    ]);
+
+    // 再推一轮不重发
     clock.advance(3_600_000);
     await marketplace.advanceToNow();
     expect(notifier.items).toHaveLength(1);

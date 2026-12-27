@@ -4,6 +4,7 @@ import type { Category, FeeRates } from "./ports";
 import {
   DEFAULT_SERVICE_FEE_RATE,
   PRESET_CATEGORIES,
+  effectivePaymentFeeRateOf,
   effectiveServiceFeeRateOf,
   serviceFeeFor,
   snapshotOf,
@@ -256,8 +257,9 @@ describe("snapshotOf", () => {
     expect(category.priceGuide?.min).toBe(15_000);
   });
 
-  // 支付手续费快照（#2939，GLOSSARY Payment Fee）：始终跟随全局，
-  // 按发布时刻生效的费率写入，Category 自己的 serviceFeeRate 不受影响。
+  // 支付手续费快照（#2939）：跟随全局的 Category（没有覆盖键）按发布
+  // 时刻生效的全局费率写入，Category 自己的 serviceFeeRate 不受影响；
+  // off / custom 的取值见下面 #3044 的用例。
   it("不传 rates 时支付手续费写初始全局费率 270/30（#2939）", () => {
     expect(snapshotOf(category).paymentFeeRate).toEqual(
       DEFAULT_FEE_RATES.paymentFee,
@@ -335,6 +337,31 @@ describe("snapshotOf", () => {
     snapshotOf(following, rates).serviceFeeRate.bps = 9_999;
     expect(rates.serviceFee.bps).toBe(500);
   });
+
+  // 支付手续费快照按 Category 覆盖模式取（#3044，ADR 0033 §4）：off 显式
+  // 写 0/0（键必须存在，与 §5 旧 Job「没有键按 0」区分开），custom 写
+  // Category 自己的费率，跟随全局仍按发布时刻生效值。
+  it("off 模式：快照 paymentFeeRate 显式写 0/0，键存在（#3044）", () => {
+    const snapshot = snapshotOf({ ...category, paymentFeeMode: "off" });
+    expect(Object.hasOwn(snapshot, "paymentFeeRate")).toBe(true);
+    expect(snapshot.paymentFeeRate).toEqual({ bps: 0, fixed: 0 });
+  });
+
+  it("custom 模式：快照 paymentFeeRate 取 Category 自己的费率，不是全局（#3044）", () => {
+    const rates: FeeRates = {
+      serviceFee: { bps: 500, fixed: 0 },
+      paymentFee: { bps: 270, fixed: 30 },
+    };
+    const snapshot = snapshotOf(
+      {
+        ...category,
+        paymentFeeMode: "custom",
+        paymentFeeRate: { bps: 150, fixed: 10 },
+      },
+      rates,
+    );
+    expect(snapshot.paymentFeeRate).toEqual({ bps: 150, fixed: 10 });
+  });
 });
 
 describe("effectiveServiceFeeRateOf", () => {
@@ -394,5 +421,92 @@ describe("effectiveServiceFeeRateOf", () => {
     effectiveServiceFeeRateOf(base, rates).fixed = 9_999;
     expect(rates.serviceFee.bps).toBe(500);
     expect(base.serviceFeeRate.fixed).toBe(30);
+  });
+});
+
+describe("effectivePaymentFeeRateOf", () => {
+  const base: Category = {
+    id: "test-payment-fee",
+    sortOrder: 99,
+    callOutFee: 8_000,
+    minPhotos: 2,
+    warrantyDays: 90,
+    serviceFeeRate: { bps: 500, fixed: 30 },
+    evidenceType: "before-after",
+    active: true,
+  };
+  const rates: FeeRates = {
+    serviceFee: { bps: 600, fixed: 0 },
+    paymentFee: { bps: 270, fixed: 30 },
+  };
+
+  it("off 模式返回 0/0，不看 rates（#3044）", () => {
+    expect(
+      effectivePaymentFeeRateOf({ ...base, paymentFeeMode: "off" }, rates),
+    ).toEqual({ bps: 0, fixed: 0 });
+  });
+
+  it("custom 模式返回 Category 自己的 paymentFeeRate，与全局无关（#3044）", () => {
+    expect(
+      effectivePaymentFeeRateOf(
+        {
+          ...base,
+          paymentFeeMode: "custom",
+          paymentFeeRate: { bps: 150, fixed: 10 },
+        },
+        rates,
+      ),
+    ).toEqual({ bps: 150, fixed: 10 });
+  });
+
+  it("custom 没带费率时回落 0/0（与 PG 非 custom 列值读回口径一致，#3042）", () => {
+    expect(effectivePaymentFeeRateOf({ ...base, paymentFeeMode: "custom" })).toEqual(
+      { bps: 0, fixed: 0 },
+    );
+  });
+
+  it("没有键（跟随全局）时取 rates.paymentFee（#3044）", () => {
+    expect(effectivePaymentFeeRateOf(base, rates)).toEqual({ bps: 270, fixed: 30 });
+  });
+
+  it("与 Service Fee 的 feeFollowsGlobal 互不影响：feeFollowsGlobal: true 配 off，Service Fee 仍取全局、支付手续费 0/0（#3044）", () => {
+    const following = { ...base, feeFollowsGlobal: true, paymentFeeMode: "off" as const };
+    expect(effectivePaymentFeeRateOf(following, rates)).toEqual({
+      bps: 0,
+      fixed: 0,
+    });
+    expect(effectiveServiceFeeRateOf(following, rates)).toEqual({
+      bps: 600,
+      fixed: 0,
+    });
+  });
+
+  it("互不影响：不带 feeFollowsGlobal 配 custom，Service Fee 取自己的、支付手续费取 custom（#3044）", () => {
+    const custom = {
+      ...base,
+      serviceFeeRate: { bps: 700, fixed: 20 },
+      paymentFeeMode: "custom" as const,
+      paymentFeeRate: { bps: 150, fixed: 10 },
+    };
+    expect(effectivePaymentFeeRateOf(custom, rates)).toEqual({
+      bps: 150,
+      fixed: 10,
+    });
+    expect(effectiveServiceFeeRateOf(custom, rates)).toEqual({
+      bps: 700,
+      fixed: 20,
+    });
+  });
+
+  it("返回副本：改结果不影响传入的 rates 与 Category（#3044）", () => {
+    const custom = {
+      ...base,
+      paymentFeeMode: "custom" as const,
+      paymentFeeRate: { bps: 150, fixed: 10 },
+    };
+    effectivePaymentFeeRateOf(base, rates).bps = 9_999;
+    effectivePaymentFeeRateOf(custom, rates).fixed = 9_999;
+    expect(rates.paymentFee.bps).toBe(270);
+    expect(custom.paymentFeeRate.fixed).toBe(10);
   });
 });
