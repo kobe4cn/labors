@@ -557,6 +557,13 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.warranty.status.refused": "工人拒绝返修",
   "requester.jobDetail.warranty.status.timedOut": "返修申请超时",
   "requester.jobDetail.warranty.status.guaranteed": "已由平台兜底赔付",
+  // #3038：guaranteed 且对上了 Guarantee 赔付分录时，状态行带金额，
+  // 下一行显示退款状态（口径同英文；#2975 方案 A：失败 / 作废待重派
+  // 也算处理中）。status.guaranteed 保留：没对上分录时兜底。
+  "requester.jobDetail.warranty.guaranteeRefund.amount":
+    "已由平台兜底赔付 {amount}",
+  "requester.jobDetail.warranty.guaranteeRefund.refunded": "已退回原支付方式",
+  "requester.jobDetail.warranty.guaranteeRefund.processing": "退款处理中",
   "requester.jobDetail.warranty.status.recoveryEscalated": "Recovery 追偿已升级",
   "requester.jobDetail.warranty.status.reassigned": "已改派其他工人返修",
   // #1595：另派的新 Worker 已提交返修，等 Requester 确认。
