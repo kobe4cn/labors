@@ -19,8 +19,10 @@
 // 合计按资金方向算：收款=发单方实付合计（REQUESTER 进 SECURED/FEE/
 // PAYMENT_FEE，即 Job 价格 + 平台服务费 + 支付手续费三项之和，等于该单
 // 全部成功 PaymentIntent 之和，#3003），退款=SECURED/FEE/PAYMENT_FEE 或
-// 新格式 Guarantee 赔付（#3037）出、进 REQUESTER，付 Worker=进 PAYABLE，
-// 平台服务费=进 FEE，支付手续费=进
+// 新格式 Guarantee 赔付（#3037）出、进 REQUESTER，且扣除其中失败 / 取消
+// 的网关退款金额（LEDG-005，与行内「金额不计入已退」同口径，单列
+// 「Refund failed」；作废后重新派发成功即回到已退），付 Worker=进
+// PAYABLE，平台服务费=进 FEE，支付手续费=进
 // PAYMENT_FEE（#2995，单列展示；服务费、手续费是收款的分项，已包含在
 // 收款合计里）。方向口径天然与分录加总一致（验收标准 1）；类型只影响
 // 文案，不影响合计。
@@ -107,10 +109,14 @@ export interface JobLedgerRow {
 }
 
 /** 底部合计（按资金方向）：平台服务费、支付手续费是收款的分项（已包含
- *  在收款合计里，单列展示），其余口径互不重叠。 */
+ *  在收款合计里，单列展示），其余口径互不重叠；退款失败是退款合计的
+ *  分项（已从退款合计里扣除，单列展示，LEDG-005）。 */
 export interface JobLedgerTotals {
   collectedCents: Cents;
   refundedCents: Cents;
+  /** failed / canceled 的网关退款金额（未作废），已从 refundedCents 扣除；
+   *  作废后重新派发成功时回到 refundedCents、这里归 0。 */
+  refundFailedCents: Cents;
   paidToWorkerCents: Cents;
   serviceFeeCents: Cents;
   paymentFeeCents: Cents;
@@ -329,6 +335,7 @@ export function jobLedgerRows(
   const totals: JobLedgerTotals = {
     collectedCents: 0,
     refundedCents: 0,
+    refundFailedCents: 0,
     paidToWorkerCents: 0,
     serviceFeeCents: 0,
     paymentFeeCents: 0,
@@ -349,11 +356,13 @@ export function jobLedgerRows(
       ) {
         totals.collectedCents += entry.amount;
       }
-      if (
-        toKind === "requester" &&
-        isRefundSourceEntry(entry, fromKind)
-      ) {
-        totals.refundedCents += entry.amount;
+      // 退款合计（LEDG-005）：与行状态同一份 refundStatusFor，失败 /
+      // 取消的网关退款金额从已退里扣除、单列失败合计；已退 / 待派发 /
+      // 差额 / 网关外登记态的 failedCents 同样扣（字段已封顶在待派发格）。
+      const refund = refundStatusFor(entry, outcomes, externalRefundIds);
+      if (refund !== null) {
+        totals.refundedCents += entry.amount - refund.failedCents;
+        totals.refundFailedCents += refund.failedCents;
       }
       if (toKind === "payable") totals.paidToWorkerCents += entry.amount;
       if (toKind === "fee") totals.serviceFeeCents += entry.amount;
@@ -367,7 +376,7 @@ export function jobLedgerRows(
         amountCents: entry.amount,
         fromKind,
         toKind,
-        refund: refundStatusFor(entry, outcomes, externalRefundIds),
+        refund,
         payout: payoutStatusFor(entry, payoutLines),
       };
     });

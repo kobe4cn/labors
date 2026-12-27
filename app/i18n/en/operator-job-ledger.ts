@@ -67,6 +67,9 @@ export default {
   // PaymentIntents.
   "operator.jobLedger.totals.collected": "Collected",
   "operator.jobLedger.totals.refunded": "Refunded to requester",
+  // Failed / canceled gateway refunds, already deducted from the refunded
+  // total above (LEDG-005); hidden when zero.
+  "operator.jobLedger.totals.refundFailed": "Refund failed",
   "operator.jobLedger.totals.paidToWorker": "Paid to workers",
   "operator.jobLedger.totals.serviceFee": "Platform service fee",
   "operator.jobLedger.totals.paymentFee": "Payment fee",
