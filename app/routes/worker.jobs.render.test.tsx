@@ -1035,7 +1035,7 @@ describe("/worker/jobs 渲染：新工作权利审核中横幅（#3073）", () =
     expect(html).toContain("Garden tidy-up");
   });
 
-  it("zh-CN：审核中横幅文案「新的工作权利正在审核中，审核通过后可以接单。」", () => {
+  it("zh-CN：审核中横幅文案「新的工作权利正在审核中，审核通过后即可抢单。」", () => {
     const html = renderJobs(
       ROWS,
       "zh-CN",

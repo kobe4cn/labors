@@ -1227,7 +1227,7 @@ describe("/worker/jobs/:jobId 渲染：新工作权利审核中（workRightsPend
     },
     {
       lang: "zh-CN",
-      message: "新的工作权利正在审核中，审核通过后可以接单。",
+      message: "新的工作权利正在审核中，审核通过后即可抢单。",
       otherReason: "你的工作权利已过期，请更新签证信息后再抢单。",
     },
   ];
