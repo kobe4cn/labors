@@ -505,6 +505,8 @@ describe.each(["assign", "cancel"] as const)("action（intent=%s）：只归财�
     } else {
       expect(repair).toBeUndefined();
     }
+    // 被挡的请求不写审计（#3239）。
+    expect(await auditCount()).toBe(0);
   }
 
   it("未登录：302 到 /login?redirectTo=<本页>，不写库", async () => {
@@ -902,6 +904,7 @@ describe("action：另派的字段错误（400，Claim 不变、没有返修单�
       ),
     ).toEqual({ status: 400, data: { error: "workerId" } });
     await expectRefusedUntouched(claimId);
+    expect(await auditCount()).toBe(0);
   });
 });
 
@@ -1106,6 +1109,7 @@ describe("action：取消另派", () => {
     ).toEqual({ status: 409, data: { error: "conflict" } });
     expect((await claimStatus(claimId))?.status).toBe("reassigned");
     expect(await repairOf(claimId)).toMatchObject({ id: repairId, status: "submitted" });
+    expect(await auditCount()).toBe(0);
   });
 
   it("返修单已取消后重复提交：409，Claim 仍 refused", async () => {

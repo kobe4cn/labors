@@ -295,7 +295,9 @@ beforeEach(() => {
 
 /** 当前审计记录（经 mocked 的 getServerAuditLog；筛选全开、按页取回）。 */
 async function auditRows(): Promise<AuditRecord[]> {
-  return (await state.audit!.list({}, { page: 1, pageSize: 50 })).rows;
+  // 本轮没调过 getServerAuditLog（在 runAudited 之前就被拒）即 0 条。
+  if (state.audit === undefined) return [];
+  return (await state.audit.list({}, { page: 1, pageSize: 50 })).rows;
 }
 
 describe("/operator/disputes/warranty/:claimId loader：权限门禁", () => {
@@ -1207,6 +1209,7 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
       expect(response).toMatchObject({ data: { error: "amount" } });
     }
     expect((await disputeOf(claimId))?.submittedAt).toBeUndefined();
+    expect(await auditRows()).toHaveLength(0);
   });
 
   it("金额恰为上限 120.00：成功，amountCents=12000", async () => {
@@ -1241,6 +1244,7 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
     expect(record?.amountCents).toBeUndefined();
     // 不写账
     expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await auditRows()).toHaveLength(0);
   });
 
   it("WAR-015：恰等于剩余额度 90.00（120.00 − 已出资返修费 30.00）可提交", async () => {
@@ -1345,6 +1349,7 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
     expect((duplicate as { init?: ResponseInit }).init?.status).toBe(400);
     expect(duplicate).toMatchObject({ data: { error: "kind" } });
     expect((await disputeOf(claimId))?.submittedAt).toBeUndefined();
+    expect(await auditRows()).toHaveLength(0);
   });
 
   // #2142 代理验收补充：action 带回的 echo 本身也要锁住——渲染单测直接
@@ -1732,6 +1737,7 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
     const cookie = await loginExisting("operator-1");
     const ledgerBefore = await state.repo!.listLedgerEntries();
     const before = await disputeOf(claimId);
+    const auditBefore = (await auditRows()).length;
 
     const caught = await catchThrown(() =>
       route.action(actionArgs(claimId, confirmForm(), { Cookie: cookie })),
@@ -1741,6 +1747,7 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
     expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
     expect(await disputeOf(claimId)).toEqual(before);
     expect(before?.confirmedBy).toBeUndefined();
+    expect(await auditRows()).toHaveLength(auditBefore);
   });
 
   // 提交人不明的旧记录（#2145）：loader 读到 submittedBy 为空的记录时
