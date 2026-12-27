@@ -7,10 +7,10 @@
 1. **全局一套配置**：Service Fee 与 Payment Fee 全平台各一套，各按「比例（bps）+ 固定额（分）」配置（`FeeRates`）。设成 0 就不收；不收的费用由平台承担，不向对方转嫁。两种费用的金额都用 `serviceFeeFor`（core/category.ts）算：基数 × 比例（四舍五入到分）+ 固定额。
 2. **读取时解析的排期生效**：财务可以预先排「从某时刻起改为多少」，排期存 `fee_rate_schedules`（每条记 `effective_from` 与四个费率数）。生效不加调度任务：每次读取时调 `effectiveFeeRates(schedules, at)`，取 `effective_from ≤ at` 中最晚的一条，同一生效时刻取 `created_at` 最晚（最后录入）的一条，没有任何一条已生效时回落默认值（Service Fee 500 bps + 0 分、Payment Fee 270 bps + 30 分，上线前按 Stripe 账户实际费率核对，#512）。这与 Web 多实例约定一致：进程内不缓存、不启动定时器，配置到点自动生效靠「读的时候算」。
 3. **排期只追加**：不提供 update / delete。撤销一条未生效的排期不删行，而是在同一生效时刻追加一条当前值（后录入的 `created_at` 更晚，读取时压住要撤销的那条）；已生效的排期不可撤销，要改就再排一条新时刻。每条记下操作人（`created_by`）与录入时间，先当审计依据，Audit Log（ADR 0027）上线后再补写审计事件。排期的录入范围由命令层校验（`validateFeeRateSchedule`）：生效时刻 ≥ 当前时刻、不晚于 366 天后，比例 0–3000 bps、固定额 0–1000 分，上限与 Category 单独费率的上限一致。
-4. **Category 只覆盖 Service Fee**：Category 可选择跟随全局费率（`feeFollowsGlobal` 标记）或单独设置；单独设置只覆盖 Service Fee，Payment Fee 始终跟随全局，不提供按类目的支付手续费。
-5. **发单时快照**：Job 发布时按当时的全局生效费率把费率写进发布快照（同 Category 参数快照 #173 的做法），之后费率怎么改，这张 Job 仍按发布时的算。本决定之前发布的 Job 快照里没有 Payment Fee 费率，一律按 0 处理（不补收）。
+4. **Category 可覆盖 Service Fee 与 Payment Fee**：Service Fee 可选择跟随全局费率（`feeFollowsGlobal` 标记）或单独设置。Payment Fee（#3042 起，本决定修订）同样可按 Category 覆盖：跟随全局（默认，列 `payment_fee_mode = global`，读回没有键）、自定义费率（`custom`）或不收、由平台承担（`off`），发单按覆盖后的值快照（`effectivePaymentFeeRateOf`）。
+5. **发单时快照**：Job 发布时按当时生效的费率（全局排期经 Category 覆盖后的值，见第 4 条）写进发布快照（同 Category 参数快照 #173 的做法），之后费率怎么改，这张 Job 仍按发布时的算。本决定之前发布的 Job 快照里没有 Payment Fee 费率，一律按 0 处理（不补收）。
 6. **支付手续费单列**：Payment Fee 的基数是 Job 价格 + Service Fee，算法是基数 × 比例 + 固定额。每笔 Top-up 单独收，基数是该笔 Top-up 补收的 Job 价格加上对应的 Service Fee，同样按基数 × 比例 + 固定额计算；Grab 前降价只按降价后的 Job 价格重算 Service Fee 并多退少补，Payment Fee 不退。凡退 Service Fee 的路径（Grab 前取消 / 过期、Time Window 开始前 Abandonment 后无人再 Grab 的照退例外、No-show 全额退）一并退 Payment Fee；Stripe 实扣的部分由平台承担。账本新增平台科目 `PAYMENT_FEE`，与 `FEE` 分开，能直接从账本对出平台在支付通道上花了多少钱（同 `COUPON`、`BONUS` 的总额法做法，ADR 0032）。
-7. **只有财务能改**：查看与追加排期需要财务 Operator Duty。Category 的单独费率同样只有财务能改（现有 Category 编辑页只校验 Operator 身份，收紧到财务 Duty 随 #2877 做）。审计口径同第 3 条：先以排期行的 `created_by` / `created_at` 作为审计依据，Audit Log（ADR 0027）上线后补写。
+7. **只有财务能改**：查看与追加排期需要财务 Operator Duty。Category 的单独费率与支付手续费覆盖（跟随全局 / 自定义 / 不收）同样只有财务能改（现有 Category 编辑页只校验 Operator 身份，收紧到财务 Duty 随 #2877 做）。审计口径同第 3 条：先以排期行的 `created_by` / `created_at` 作为审计依据，Audit Log（ADR 0027）上线后补写。
 
 ## 为什么
 
@@ -24,7 +24,7 @@
 
 - **单行配置表（同 open_phase_config）+ 调度任务到点改行**：到点生效依赖调度进程可靠运行，失败或延迟时各请求读到的费率不一致；历史值被覆盖，审计要另做。排期表 + 读取时解析不需要调度，历史天然保留。
 - **Payment Fee 并进 Service Fee 一个费率**：配置简单，但平台承担通道成本（本决定里设 0 的情形）时无法表达，账本也拆不开平台抽成与通道成本。
-- **Payment Fee 按 Category 差异化**：类目维度的通道成本差异首发没有数据支撑，先全局一套，需要时再扩展（`FeeRates` 的结构不变，扩展的是覆盖维度）。
+- **Payment Fee 按 Category 差异化**：类目维度的通道成本差异首发没有数据支撑，先全局一套，需要时再扩展（`FeeRates` 的结构不变，扩展的是覆盖维度）。——已采纳（#3042 存储覆盖模式，#3044 接进发单快照）：Category 可以覆盖支付手续费（跟随全局 / 自定义 / 不收），见第 4 条。
 
 ## 后果
 
