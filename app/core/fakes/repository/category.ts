@@ -37,7 +37,12 @@ function copyCategory(category: Category): Category {
   // 把 false / 无键都写成列 false、categoryFromRow 只在列为 true 时放
   // 键，读回没有这个键；整对象展开会把 false 原样存下，与 PG 契约
   // 不一致（「没有这个键 = 单独设置」）。
-  const { feeFollowsGlobal, ...rest } = category;
+  // 支付手续费模式（#3042）同理只有 custom / off 才保留键，且只在
+  // custom 下放 paymentFeeRate（PG 的 categoryValues 非 custom 写两列
+  // 0、categoryFromRow 只在 custom 下放费率键）；custom 不带费率时归一
+  // 成 { bps: 0, fixed: 0 }，与 PG 的列默认值读回一致。
+  const { feeFollowsGlobal, paymentFeeMode, paymentFeeRate, ...rest } =
+    category;
   return {
     ...rest,
     serviceFeeRate: { ...category.serviceFeeRate },
@@ -47,6 +52,12 @@ function copyCategory(category: Category): Category {
     // names 浅拷贝成新对象：调用方改副本不动存储（ADR 0008）。
     ...(category.names === undefined ? {} : { names: { ...category.names } }),
     ...(feeFollowsGlobal === true ? { feeFollowsGlobal: true } : {}),
+    ...(paymentFeeMode === "custom" || paymentFeeMode === "off"
+      ? { paymentFeeMode }
+      : {}),
+    ...(paymentFeeMode === "custom"
+      ? { paymentFeeRate: { ...(paymentFeeRate ?? { bps: 0, fixed: 0 }) } }
+      : {}),
   };
 }
 

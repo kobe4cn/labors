@@ -1,5 +1,5 @@
 {
-  "id": "ff619813-1767-4bf9-9732-a04dfdf1566f",
+  "id": "eebdd61f-65cc-4fce-a535-6d7b1fee9332",
   "prevId": "e3be6475-9f46-46e3-8b33-02077f1b0f5b",
   "version": "7",
   "dialect": "postgresql",
@@ -703,6 +703,27 @@
           "primaryKey": false,
           "notNull": true,
           "default": false
+        },
+        "payment_fee_mode": {
+          "name": "payment_fee_mode",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'global'"
+        },
+        "payment_fee_bps": {
+          "name": "payment_fee_bps",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "payment_fee_fixed": {
+          "name": "payment_fee_fixed",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
         }
       },
       "indexes": {},
@@ -714,6 +735,18 @@
         "categories_evidence_type_check": {
           "name": "categories_evidence_type_check",
           "value": "\"categories\".\"evidence_type\" in ('pickup-delivery', 'before-after')"
+        },
+        "categories_payment_fee_mode_check": {
+          "name": "categories_payment_fee_mode_check",
+          "value": "\"categories\".\"payment_fee_mode\" in ('global', 'custom', 'off')"
+        },
+        "categories_payment_fee_bps_check": {
+          "name": "categories_payment_fee_bps_check",
+          "value": "\"categories\".\"payment_fee_bps\" >= 0"
+        },
+        "categories_payment_fee_fixed_check": {
+          "name": "categories_payment_fee_fixed_check",
+          "value": "\"categories\".\"payment_fee_fixed\" >= 0"
         }
       },
       "isRLSEnabled": false
@@ -4021,12 +4054,6 @@
         "recovery_settled_at": {
           "name": "recovery_settled_at",
           "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "guaranteed_by": {
-          "name": "guaranteed_by",
-          "type": "text",
           "primaryKey": false,
           "notNull": false
         }

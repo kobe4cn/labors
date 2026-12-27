@@ -63,6 +63,7 @@ import { withInstantPayment } from "../core/fakes/instant-payment";
 import type {
   Assignment,
   AutoGrabRule,
+  Category,
   Clock,
   ExternalRefundRegistration,
   NewJob,
@@ -11783,6 +11784,81 @@ describePg("PostgresNotifier（#538）", () => {
     expect(rows[0].params).toEqual({ jobId: "job-ns1" });
   });
 
+  // #3026 的发单方取消 kind：读回侧与写入侧对称校验，params 缺字段或
+  // 类型不对的行按坏行跳过并记 badParams 日志，同批好行照常返回。
+  it("jobCancelledByRequester 的坏参数（缺 jobId、callOutPaid 是字符串）：跳过坏行并记 badParams 日志，好行照常返回（#3026）", async () => {
+    const notifier = new PostgresNotifier(pool);
+    await notifier.publish("u1", {
+      kind: "jobCancelledByRequester",
+      jobId: "job-cr-ok",
+      assignmentId: "assignment-cr-ok",
+      callOutPaid: false,
+    });
+    await pool.query(
+      `INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES
+        ('n-cr-miss', 'u1', 'jobCancelledByRequester', '{"assignmentId":"a","callOutPaid":false}'::jsonb, now()),
+        ('n-cr-str', 'u1', 'jobCancelledByRequester', '{"jobId":"job-cr-x","assignmentId":"a","callOutPaid":"yes"}'::jsonb, now())`,
+    );
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(
+        (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+      ).toEqual([
+        {
+          kind: "jobCancelledByRequester",
+          jobId: "job-cr-ok",
+          assignmentId: "assignment-cr-ok",
+          callOutPaid: false,
+        },
+      ]);
+      expect(error).toHaveBeenCalledTimes(2);
+      expect(error.mock.calls.map((call) => call[0]).sort()).toEqual(
+        [
+          "notification row n-cr-miss: badParams",
+          "notification row n-cr-str: badParams",
+        ].sort(),
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("jobCancelledByRequester 写进 PG 读回往返，落库的 params 只有 id 和布尔值（#3026）", async () => {
+    const notifier = new PostgresNotifier(pool, () => NOTIFY_NOW);
+    await notifier.publish("u1", {
+      kind: "jobCancelledByRequester",
+      jobId: "job-cr1",
+      assignmentId: "assignment-cr1",
+      callOutPaid: true,
+    });
+
+    expect(
+      (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+    ).toEqual([
+      {
+        kind: "jobCancelledByRequester",
+        jobId: "job-cr1",
+        assignmentId: "assignment-cr1",
+        callOutPaid: true,
+      },
+    ]);
+    // 点击通知走 findFor：读不回就没有跳转目标，通知页会把点击当 404。
+    const first = (await notifier.listFor("u1", { limit: 50 }))[0];
+    expect(await notifier.findFor("u1", first.id)).toEqual(first);
+    // 落库的 params 只有 id 和布尔值：金额不进库（#27 红线，金额与状态
+    // 在 Assignment 详情页看，#3027）。
+    const { rows } = await pool.query(
+      `SELECT params FROM notifications WHERE user_id = 'u1' AND kind = 'jobCancelledByRequester'`,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0].params).toEqual({
+      jobId: "job-cr1",
+      assignmentId: "assignment-cr1",
+      callOutPaid: true,
+    });
+  });
+
   it("payoutTransferred 的坏参数（缺 payoutLineId、payoutLineId 是数字）：跳过坏行并记 badParams 日志，好行照常返回（#2900）", async () => {
     const notifier = new PostgresNotifier(pool);
     await notifier.publish("u1", {
@@ -18130,5 +18206,124 @@ describePg("loadBonusCandidates（#2818 Bonus 候选名单，PG）", () => {
       loadBonusCandidates("2025-11", NOW, "en", sourcesWithCounters()),
     ).rejects.toThrow("loadBonusCandidates: month is not a bonus month");
     expect(Object.values(calls)).toEqual([0, 0, 0, 0, 0, 0, 0, 0]);
+  });
+});
+
+// categories 的支付手续费三列（#3042）：模式与费率的列层面行为只有
+// PostgreSQL 对得上（fake 没有列），「非 custom 模式两列归 0」API 读不
+// 出，用直连 SQL 断言。categories 不在 truncateAll 里（迁移写入的配置，
+// 见 test-db.ts），测试行用唯一 id 并在 finally 里删掉恢复。
+describePg("categories 支付手续费模式三列（PG 专属，#3042）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  // 只断言预置行、排除 test-% 测试行：categories 不在 truncateAll 里，
+  // 合约用例建的 `test-<uuid>` 行会一直留在库里；合约用例中途失败一次
+  // 就会留下一行 custom / off，以后的票存的测试行也一样，扫整张表会让
+  // 这条用例从此一直红。
+  it("迁移后存量行（预置类目，排除残留的 test-% 测试行）读回没有 paymentFeeMode / paymentFeeRate 两个键，列都是默认值", async () => {
+    const presets = (await repo.listCategories()).filter(
+      (category) => !category.id.startsWith("test-"),
+    );
+    expect(presets.length).toBeGreaterThan(0);
+    for (const category of presets) {
+      expect(category).not.toHaveProperty("paymentFeeMode");
+      expect(category).not.toHaveProperty("paymentFeeRate");
+    }
+    const result = await pool.query(
+      "SELECT count(*)::int AS total, count(*) FILTER (WHERE payment_fee_mode <> 'global')::int AS not_global, count(*) FILTER (WHERE payment_fee_bps <> 0 OR payment_fee_fixed <> 0)::int AS not_zero FROM categories WHERE id NOT LIKE 'test-%'",
+    );
+    expect(result.rows[0]).toEqual({ total: presets.length, not_global: 0, not_zero: 0 });
+  });
+
+  it("非 custom 模式两列费率写 0：off 与改存不带键后 payment_fee_bps / fixed 都是 0", async () => {
+    const id = `test-${crypto.randomUUID()}`;
+    const base: Category = {
+      id,
+      sortOrder: 904,
+      callOutFee: 4_000,
+      minPhotos: 2,
+      warrantyDays: 7,
+      serviceFeeRate: { bps: 300, fixed: 0 },
+      evidenceType: "before-after",
+      active: true,
+    };
+    const columns = async () =>
+      (
+        await pool.query(
+          "SELECT payment_fee_mode, payment_fee_bps, payment_fee_fixed FROM categories WHERE id = $1",
+          [id],
+        )
+      ).rows[0];
+    try {
+      await repo.createCategory({
+        ...base,
+        paymentFeeMode: "custom",
+        paymentFeeRate: { bps: 120, fixed: 40 },
+      });
+      expect(await columns()).toEqual({
+        payment_fee_mode: "custom",
+        payment_fee_bps: 120,
+        payment_fee_fixed: 40,
+      });
+
+      // 存 off：模式列 off、两列归 0。
+      await repo.saveCategory({ ...base, paymentFeeMode: "off" });
+      expect(await columns()).toEqual({
+        payment_fee_mode: "off",
+        payment_fee_bps: 0,
+        payment_fee_fixed: 0,
+      });
+
+      // 从 custom 改存成不带键（跟随全局）：模式列回到 global、两列归 0
+      // （不保留上一次 custom 的 120/40）。
+      await repo.saveCategory({
+        ...base,
+        paymentFeeMode: "custom",
+        paymentFeeRate: { bps: 120, fixed: 40 },
+      });
+      expect((await columns()).payment_fee_mode).toBe("custom");
+      await repo.saveCategory(base);
+      expect(await columns()).toEqual({
+        payment_fee_mode: "global",
+        payment_fee_bps: 0,
+        payment_fee_fixed: 0,
+      });
+    } finally {
+      await pool.query("DELETE FROM categories WHERE id = $1", [id]);
+    }
+  });
+
+  it("CHECK 兜底：非法模式与负数费率都被拒", async () => {
+    await expect(
+      pool.query(
+        "INSERT INTO categories (id, sort_order, call_out_fee, min_photos, warranty_days, fee_bps, fee_fixed, evidence_type, active, payment_fee_mode) VALUES ('test-bad-mode', 904, 0, 1, 7, 0, 0, 'before-after', true, 'bogus')",
+      ),
+    ).rejects.toThrow(/categories_payment_fee_mode_check/);
+    await expect(
+      pool.query(
+        "INSERT INTO categories (id, sort_order, call_out_fee, min_photos, warranty_days, fee_bps, fee_fixed, evidence_type, active, payment_fee_bps) VALUES ('test-bad-bps', 904, 0, 1, 7, 0, 0, 'before-after', true, -1)",
+      ),
+    ).rejects.toThrow(/categories_payment_fee_bps_check/);
+    await expect(
+      pool.query(
+        "INSERT INTO categories (id, sort_order, call_out_fee, min_photos, warranty_days, fee_bps, fee_fixed, evidence_type, active, payment_fee_fixed) VALUES ('test-bad-fixed', 904, 0, 1, 7, 0, 0, 'before-after', true, -1)",
+      ),
+    ).rejects.toThrow(/categories_payment_fee_fixed_check/);
+    // 三条都撞 CHECK 没插进去，确认没有残留。
+    const leftover = await pool.query(
+      "SELECT count(*)::int AS n FROM categories WHERE id LIKE 'test-bad-%'",
+    );
+    expect(leftover.rows[0].n).toBe(0);
   });
 });
