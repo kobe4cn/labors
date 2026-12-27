@@ -17301,6 +17301,48 @@ test.describe.serial("主链路", () => {
     }
     await expect(page.getByText("Difference found")).toHaveCount(0);
 
+    // #3039（票面 Browser check）：Guarantee 组在差异表下面多一行「Paid to
+    // requesters」，金额等于库里 GUARANTEE → REQUESTER:* 分录合计（#334
+    // 的夹具记过一条；e2e 共用一个库，前面的 spec 也可能记过，按库里实际
+    // 分录算，不写死）。这一行只是展示：组内差异仍是 0、卡片不标红（上面
+    // 的循环已断言没有「Difference found」，这里再断言卡片没有红边框）。
+    // 切到中文后同一行显示「已赔付给发单方」。
+    const paidToRequesters = (await repo.listLedgerEntries())
+      .filter(
+        (entry) =>
+          entry.from === "GUARANTEE" && entry.to.startsWith("REQUESTER:"),
+      )
+      .reduce((sum, entry) => sum + entry.amount, 0);
+    const guaranteeCard = group("Guarantee");
+    await expect(guaranteeCard).not.toHaveClass(/border-destructive/);
+    await expect(guaranteeCard.getByRole("table")).toHaveCount(1);
+    await expect(
+      guaranteeCard.getByRole("table").locator("tbody tr td").last(),
+    ).toHaveText(formatNzd(0, "en"));
+    const paidRow = guaranteeCard.locator("dl");
+    await expect(paidRow).toHaveCount(1);
+    await expect(paidRow.locator("dt")).toHaveText("Paid to requesters");
+    await expect(paidRow.locator("dd")).toHaveText(
+      formatNzd(paidToRequesters, "en"),
+    );
+    await switchLang(page, "zh-CN", "/operator/reconciliation");
+    const guaranteeCardZh = page.locator("main div.rounded-card").filter({
+      has: page.getByRole("heading", {
+        level: 2,
+        name: "Guarantee",
+        exact: true,
+      }),
+    });
+    await expect(guaranteeCardZh.locator("dl dt")).toHaveText("已赔付给发单方");
+    await expect(guaranteeCardZh.locator("dl dd")).toHaveText(
+      formatNzd(paidToRequesters, "zh-CN"),
+    );
+    await expect(guaranteeCardZh).not.toHaveClass(/border-destructive/);
+    await switchLang(page, "en", "/operator/reconciliation");
+    await expect(
+      page.getByRole("heading", { level: 1, name: "Reconciliation" }),
+    ).toBeVisible();
+
     // #1448：worker-1 有应付（第一张 Job 的 NZ$120.00）但还没有银行账户，
     // 不入批、统计卡也不计（#1309），财务在对账页的最后一组看得到：一行
     // 是这位 Worker 和金额，末行是合计。#3071：e2e 按文件名字母序串行、
