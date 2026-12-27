@@ -5346,7 +5346,7 @@ describe("cancelJob：Grab 前取消并整单退款（#389）", () => {
         throw new Error("expected exactly one of cancel / grab to succeed");
       }
       expect(status).toBe("cancelled");
-      // 零费率：发布两笔 + 退款一笔
+      // 零费率：发布一笔（Service Fee 为 0 不写，FEE-009）+ 退款一笔
       expect(await marketplace.getLedger()).toHaveLength(2);
       expect(grab.error).toBeInstanceOf(Error);
     } else {
@@ -5844,7 +5844,7 @@ describe("cancelJob：Grab 后取消（#19）", () => {
     expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
       "accepted",
     );
-    // 零费率：发布两笔 + Acceptance 一笔
+    // 零费率：发布一笔（Service Fee 为 0 不写，FEE-009）+ Acceptance 一笔
     expect(await marketplace.getLedger()).toHaveLength(2);
   });
 
@@ -6871,7 +6871,7 @@ describe("Abandonment（#631）", () => {
       abandonedAt,
     });
     expect((await marketplace.getJob(job.id))?.status).toBe("open");
-    // 开始前放弃不记账：账本原样不动（零费率发布两笔）
+    // 开始前放弃不记账：账本原样不动（零费率发布只有 Secured Amount 一笔，FEE-009）
     expect(await marketplace.getLedger()).toEqual(entriesBefore);
     // 重新开放的 Job 从公开阶段开始，不重走 Favorite 专属期（#19 原
     // AC2 前半）：非 Favorite 的 w2 立刻能在 listOpenJobs 里看到并
@@ -7111,7 +7111,7 @@ describe("Abandonment（#631）", () => {
     expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
       "accepted",
     );
-    // 零费率：发布两笔 + Acceptance 一笔
+    // 零费率：发布一笔（Service Fee 为 0 不写，FEE-009）+ Acceptance 一笔
     expect(await marketplace.getLedger()).toHaveLength(2);
   });
 
@@ -9671,7 +9671,7 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
         expect(current?.status).toBe("grabbed");
       }
       expect(current?.price).toBe(12_000);
-      // 零费率：发布两笔 + 加价一笔
+      // 零费率：发布一笔（Service Fee 为 0 不写，FEE-009）+ 加价一笔
       expect(await marketplace.getLedger()).toHaveLength(2);
     } else {
       if (!grab.ok) {
@@ -17104,7 +17104,7 @@ describe("48 小时自动 Dispute（advanceToNow，#103）", () => {
     // 注入规则只跑一次，且跑在内置规则之后（读到的是已转完的状态）
     expect(ruleCalls).toBe(1);
     expect(statusesAtRule).toEqual(["accepted", "disputed"]);
-    // 两个 Job 各两笔，加上自动 Acceptance 的一笔
+    // 两个零费率 Job 各一笔（FEE-009），加上自动 Acceptance 的一笔
     expect(await ctx.marketplace.getLedger()).toHaveLength(
       LEDGER_AFTER_PUBLISH_ZERO_FEE * 2 + 1,
     );
