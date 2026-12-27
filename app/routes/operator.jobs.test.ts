@@ -330,3 +330,142 @@ describe("/operator/jobs loader：?status= 接线", () => {
     expect(data.rows).toHaveLength(2);
   });
 });
+
+describe("/operator/jobs loader：?page= 分页（STR-015 2/2）", () => {
+  const PAGE_SIZE = 50;
+
+  async function loginGeneral(): Promise<string> {
+    return createOperator("operator-page", "+64210000021", "general");
+  }
+
+  /** 造 count 张 open Job，publishedAt 逐张递增（同秒按 id 排，断言不稳）。 */
+  async function seedOpenJobs(count: number): Promise<string[]> {
+    const repo = state.repo!;
+    await repo.createUser({
+      id: "requester-bulk",
+      phone: "+64210000011",
+      role: "requester",
+    });
+    const ids: string[] = [];
+    for (let i = 0; i < count; i++) {
+      const job = await repo.saveJob({
+        requesterId: "requester-bulk",
+        title: `Bulk job ${i}`,
+        description: { text: "desc", lang: "en" },
+        price: 10000,
+        timeWindow: {
+          // 各 30 分钟、起点逐张错开 2 小时：互不重叠，同一个 worker 才
+          // 能同时持有最早的几张（grabOldest）。
+          start: new Date(Date.UTC(2027, 0, 1, i * 2)),
+          end: new Date(Date.UTC(2027, 0, 1, i * 2, 0, 1800)),
+        },
+        status: "open",
+        publishedAt: new Date(Date.UTC(2026, 0, 1, 0, 0, i)),
+      });
+      ids.push(job.id);
+    }
+    return ids;
+  }
+
+  /** 把最早 count 张 open 单抢走（Job 变 grabbed，open 筛选不再含它们）。 */
+  async function grabOldest(ids: string[], count: number): Promise<void> {
+    const repo = state.repo!;
+    await repo.createUser({
+      id: "worker-bulk",
+      phone: "+64210000012",
+      role: "worker",
+    });
+    for (const id of ids.slice(0, count)) {
+      await repo.claimJob(id, "worker-bulk", new Date(Date.UTC(2026, 5, 1)));
+    }
+  }
+
+  it("第 1 页：最新的 50 张按 publishedAt 倒序；不再全量调 listJobs / listAssignments", async () => {
+    const { route } = await loadRoute();
+    const ids = await seedOpenJobs(120);
+    const cookie = await loginGeneral();
+    const repo = state.repo!;
+    const listJobs = vi.spyOn(repo, "listJobs");
+    const listAssignments = vi.spyOn(repo, "listAssignments");
+
+    const data = await route.loader(loaderArgs({ Cookie: cookie }));
+
+    const expected = ids.slice(70).reverse();
+    expect(data.rows.map((row: { id: string }) => row.id)).toEqual(expected);
+    expect(data.page).toBe(1);
+    expect(data.total).toBe(120);
+    expect(data.pageSize).toBe(PAGE_SIZE);
+    // 反向验证：loader 走 listOperatorJobsPage 分页查询，不再全量拉表。
+    expect(listJobs).not.toHaveBeenCalled();
+    expect(listAssignments).not.toHaveBeenCalled();
+  });
+
+  it("?page=3：最后一页只剩 20 张", async () => {
+    const { route } = await loadRoute();
+    const ids = await seedOpenJobs(120);
+    const cookie = await loginGeneral();
+
+    const data = await route.loader(
+      loaderArgs({ Cookie: cookie }, "http://x/operator/jobs?page=3"),
+    );
+
+    expect(data.rows.map((row: { id: string }) => row.id)).toEqual(
+      ids.slice(0, 20).reverse(),
+    );
+    expect(data.page).toBe(3);
+    expect(data.total).toBe(120);
+    expect(data.pageSize).toBe(PAGE_SIZE);
+  });
+
+  it("?page=999：越界页压回最后一页（page=3，20 张）", async () => {
+    const { route } = await loadRoute();
+    await seedOpenJobs(120);
+    const cookie = await loginGeneral();
+
+    const data = await route.loader(
+      loaderArgs({ Cookie: cookie }, "http://x/operator/jobs?page=999"),
+    );
+
+    expect(data.rows).toHaveLength(20);
+    expect(data.page).toBe(3);
+    expect(data.total).toBe(120);
+  });
+
+  it("?page=abc：非数字当第 1 页", async () => {
+    const { route } = await loadRoute();
+    await seedOpenJobs(120);
+    const cookie = await loginGeneral();
+
+    const data = await route.loader(
+      loaderArgs({ Cookie: cookie }, "http://x/operator/jobs?page=abc"),
+    );
+
+    expect(data.rows).toHaveLength(50);
+    expect(data.page).toBe(1);
+  });
+
+  it("?status=open&page=2：筛选和翻页叠加，只含 open 单（open 共 70 张的第 2 页）", async () => {
+    const { route } = await loadRoute();
+    const ids = await seedOpenJobs(75);
+    await grabOldest(ids, 5);
+    const cookie = await loginGeneral();
+
+    const data = await route.loader(
+      loaderArgs(
+        { Cookie: cookie },
+        "http://x/operator/jobs?status=open&page=2",
+      ),
+    );
+
+    // open 的第 2 页：倒序第 51–70 张 = 发布序号 24…5。
+    expect(data.rows.map((row: { id: string }) => row.id)).toEqual(
+      ids.slice(5, 25).reverse(),
+    );
+    for (const row of data.rows) {
+      expect(row.status).toBe("open");
+    }
+    expect(data.page).toBe(2);
+    expect(data.total).toBe(70);
+    expect(data.pageSize).toBe(PAGE_SIZE);
+  });
+});

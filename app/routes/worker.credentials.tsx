@@ -21,6 +21,7 @@ import {
   useNavigation,
 } from "react-router";
 import type { Route } from "./+types/worker.credentials";
+import type { ShouldRevalidateFunctionArgs } from "react-router";
 
 import { requireRole } from "../auth/session.server";
 // 类型名回落、到期日口径与状态色调与 Operator 的 Worker 详情页共用
@@ -41,6 +42,8 @@ import {
   parseCredentialForm,
   type CredentialFormErrors,
 } from "../worker/credential-form";
+import { isNetworkErrorResult, withNetworkError } from "../form-network-error";
+import { formResultOf } from "../form-result";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
 import { t } from "../i18n";
@@ -160,6 +163,24 @@ export async function action({ request }: Route.ActionArgs) {
   return redirect("/worker/credentials");
 }
 
+// 网络中断留在原页（#3082，R6 IDV-012）：写法与 worker.identity 的
+// clientAction 相同——中断转成 { networkError: true }（shouldRevalidate
+// 配合返回 false，别让重跑 loader 的 .data GET 再撞一次断网跳 500）；
+// 服务端的 403 / 校验错误 / redirect 原样抛出，行为不变。
+export async function clientAction({ serverAction }: Route.ClientActionArgs) {
+  return withNetworkError(serverAction);
+}
+
+export function shouldRevalidate({
+  actionResult,
+  defaultShouldRevalidate,
+}: ShouldRevalidateFunctionArgs) {
+  if (isNetworkErrorResult(actionResult)) {
+    return false;
+  }
+  return defaultShouldRevalidate;
+}
+
 export function meta({ loaderData }: Route.MetaArgs) {
   // 403 时框架不走本模块的 meta，loaderData 回退默认语言 en。
   return [
@@ -169,13 +190,21 @@ export function meta({ loaderData }: Route.MetaArgs) {
 
 export default function WorkerCredentialsPage() {
   const { lang, rows, types } = useLoaderData<typeof loader>();
-  const actionData = useActionData<typeof action>();
+  const actionData = useActionData<typeof clientAction>();
   const navigation = useNavigation();
   const submitting =
     navigation.state === "submitting" && navigation.formMethod === "POST";
   // #621：action 失败回逐项错误码（只码不带值），映射到字段下的文案；
   // form 级错误（重复 pending）不属于任何一个字段，单独在表单级提示。
-  const errors = actionData?.errors ?? {};
+  // actionData 是「逐项错误 | 网络中断 | undefined」的联合：按对象形状
+  // 收窄（formResultOf，写法同 form-result.ts）再按 key 读取。
+  const actionResult = formResultOf(actionData);
+  const networkError =
+    actionResult !== undefined && "networkError" in actionResult;
+  const errors =
+    actionResult !== undefined && "errors" in actionResult
+      ? actionResult.errors
+      : {};
   const fieldError = (
     code: CredentialFormErrors[keyof CredentialFormErrors],
   ): string | undefined =>
@@ -233,8 +262,9 @@ export default function WorkerCredentialsPage() {
           // 卡片包一层带可访问名称的 section（role=region，名称=类型名）：
           // e2e 与测试按 role 定位卡片，不依赖 DOM 层级（#730）。Card 不
           // 透传属性，所以名称放在外层 section；执照号是隐私数据，不进
-          // 可访问名称。
-          <section key={row.id} aria-label={row.typeName}>
+          // 可访问名称。id 是通知的直达锚点（#3034：/worker/credentials#
+          // cred-<id>），拼法与 notification-link 保持一致。
+          <section key={row.id} id={`cred-${row.id}`} aria-label={row.typeName}>
             <Card>
               <CardHeader>
                 <CardTitle>{row.typeName}</CardTitle>
@@ -285,6 +315,17 @@ export default function WorkerCredentialsPage() {
       {/* 申请表单：证件照片是隐私数据，本页不回显（照片只给 Operator 看）。 */}
       <Card>
         <CardTitle>{t(lang, "worker.credentials.form.title")}</CardTitle>
+        {/* 网络中断（#3082）：不跳错误页、不清空表单（重置 effect 只认
+            actionData === undefined），再点提交即可重试。 */}
+        {networkError && (
+          <p
+            role="alert"
+            data-testid="credentials-network-error"
+            className="mt-4 text-sm text-destructive"
+          >
+            {t(lang, "common.error.network")}
+          </p>
+        )}
         <Form
           method="post"
           encType="multipart/form-data"

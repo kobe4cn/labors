@@ -4,10 +4,17 @@
 // 填了理由再驳回，记录退出队列；Worker 从「我的」→「My credentials」进入，
 // 被驳回的卡片显示理由原文，已通过的卡片没有理由这一项。
 //
-// 截图（验收标准 3）：Operator 表单桌面截图一张；Worker 的 credentials 页
-// 在 iPhone 15（393×852）与 Pixel 8（412×915）各一张，挂成测试附件供 PR
-// 的 Browser check 引用。DEVICES、takeShot、storageState 换视口的写法照
-// e2e/identity-verification-scenario.spec.ts。
+// 通知直达锚点（#3067）：Worker 另从顶栏铃铛（Worker 端通知入口，不在
+// 底部导航）进通知页，驳回通知那一行唯一且含理由原文；点它落回
+// Credentials 列表并滚到被驳回的那张卡（URL 带 #cred-<id>，卡片在视口
+// 内）。
+//
+// 截图（#2800 验收标准 3 + #3067）：Operator 表单桌面截图一张；Worker 的
+// credentials 页与通知页在 iPhone 15（393×852@DPR3）与 Pixel 8
+// （412×915@DPR2.625）各一张，挂成测试附件供 PR 的 Browser check 引用。
+// DEVICES、takeShot、storageState 换视口的写法照
+// e2e/identity-verification-scenario.spec.ts，DPR 写法照
+// refund-registration-mobile.spec.ts。
 //
 // 走通检查约束（#1634）：除 /login 与登录落点外不许直接输网址——
 // storageState 换视口的 context 先落到角色首页（等同登录落点），装上
@@ -39,12 +46,12 @@ const DESKTOP = { width: 1280, height: 800 } as const;
 
 type Viewport = { width: number; height: number };
 
-/** 票面指定的两台手机（验收标准 3）。 */
+/** 票面指定的两台手机（#3067：带 DPR，截图按物理像素断言）。 */
 const IPHONE_15: Viewport = { width: 393, height: 852 };
 const PIXEL_8: Viewport = { width: 412, height: 915 };
 const DEVICES = [
-  { key: "iphone15", viewport: IPHONE_15 },
-  { key: "pixel8", viewport: PIXEL_8 },
+  { key: "iphone15", viewport: IPHONE_15, dpr: 3 },
+  { key: "pixel8", viewport: PIXEL_8, dpr: 2.625 },
 ] as const;
 
 /** 通过 Police Vetting 填的到期日（三年后的固定一天，必晚于今天）。 */
@@ -55,15 +62,18 @@ type StorageState = Awaited<ReturnType<BrowserContext["storageState"]>>;
 /**
  * 视口截图：按机型 / 页面命名存进 test-results 并挂成附件（写法照
  * identity-verification-scenario 的 takeShot）。full 为 true 时用
- * support/screenshot.ts 的整页截图（卡片列表比手机视口高）。
+ * support/screenshot.ts 的整页截图（卡片列表比手机视口高）。dpr 是所在
+ * context 的 deviceScaleFactor（#3067：手机机型带 DPR），截图是物理
+ * 像素，断言按「视口 × DPR」比对（写法同 refund-registration-mobile）。
  */
 async function takeShot(
   testInfo: TestInfo,
   name: string,
   page: Page,
   viewport: Viewport,
-  options: { full?: boolean } = {},
+  options: { full?: boolean; dpr?: number } = {},
 ): Promise<void> {
+  const dpr = options.dpr ?? 1;
   const file = testInfo.outputPath(name);
   if (options.full === true) {
     await fullPageScreenshot(page, file);
@@ -71,11 +81,13 @@ async function takeShot(
     await page.screenshot({ path: file });
   }
   const size = await pngSize(file);
-  expect(size.width, name).toBe(viewport.width);
+  expect(size.width, name).toBe(Math.round(viewport.width * dpr));
   if (options.full === true) {
-    expect(size.height, name).toBeGreaterThanOrEqual(viewport.height);
+    expect(size.height, name).toBeGreaterThanOrEqual(
+      Math.round(viewport.height * dpr),
+    );
   } else {
-    expect(size.height, name).toBe(viewport.height);
+    expect(size.height, name).toBe(Math.round(viewport.height * dpr));
   }
   await testInfo.attach(name.replace(/\.png$/, ""), {
     path: file,
@@ -226,11 +238,21 @@ test.describe.serial("Credential 驳回理由场景", () => {
       await operatorContext.close();
     }
 
+    // 被驳回那条的 credential id（#3067 的锚点）：本用例开头删过本 Worker
+    // 的残留、只造了这两条，rejected 的 public-liability 恰好一行。
+    const rejectedRows = await pool.query(
+      "select id from worker_credentials where worker_id = $1 and type_id = 'public-liability' and status = 'rejected'",
+      [WORKER_ID],
+    );
+    expect(rejectedRows.rows).toHaveLength(1);
+    const credentialId = rejectedRows.rows[0]!.id as string;
+
     // Worker：两种机型从「我的」进 Credentials，驳回卡片显示理由原文，
     // 已通过的卡片没有理由项。
     for (const device of DEVICES) {
       const context = await browser.newContext({
         viewport: device.viewport,
+        deviceScaleFactor: device.dpr,
         storageState: workerState,
       });
       try {
@@ -270,8 +292,65 @@ test.describe.serial("Credential 驳回理由场景", () => {
           `cred-2800-worker-${device.key}-credentials.png`,
           worker,
           device.viewport,
-          { full: true },
+          { full: true, dpr: device.dpr },
         );
+
+        // 通知直达锚点（#3067）：装了走通约束，进通知页必须点顶栏铃铛
+        // （Worker 端的通知入口，不在底部导航）。铃铛名称带未读数时是
+        // 「Notifications (N unread)」，点开通知归零后回到不带数的形态，
+        // 正则兼容两种。
+        const bell = worker.getByRole("link", {
+          name: /^Notifications( \(\d+ unread\))?$/,
+        });
+        await expect(bell).toHaveCount(1);
+        await bell.click();
+        await expect(worker).toHaveURL(/\/worker\/notifications$/);
+
+        // 驳回通知那一行唯一且含理由原文（按行元素断言，理由在行内文案里）。
+        // 已通过的核验也各有一条通知，行数不止一条，按理由圈出驳回那行。
+        const rejectNotice = worker
+          .getByRole("listitem")
+          .filter({ hasText: REJECT_REASON });
+        await expect(rejectNotice).toHaveCount(1);
+        await expect(rejectNotice.getByText(REJECT_REASON)).toBeVisible();
+        await takeShot(
+          testInfo,
+          `cred-2800-worker-${device.key}-notifications.png`,
+          worker,
+          device.viewport,
+          { full: true, dpr: device.dpr },
+        );
+
+        // 点通知：<Form> 的 .data POST，成功 redirect 同样是 202；落回
+        // Credentials 列表并滚到被驳回那张卡（URL 带 #cred-<id>，卡片在
+        // 视口内，仍显示 rejected 状态与理由）。滚动实测：卡片不高，不滚
+        // 也可能整个落进视口，所以再断言内容区真的滚过——页面加载时
+        // ScrollContainerReset 把内容区归零，锚点跳转必须把它滚到非零
+        // （取条目最近的滚动容器，Worker 外壳的内容区是 div 标记的那个，
+        // root 外层还有一个同名标记）。
+        const noticeClick = worker.waitForResponse(
+          (response) =>
+            response.request().method() === "POST" &&
+            new URL(response.url()).pathname.startsWith("/worker/notifications"),
+        );
+        await rejectNotice.getByRole("button").click();
+        expect((await noticeClick).status()).toBe(202);
+        await expect(worker).toHaveURL(
+          new RegExp(`/worker/credentials#cred-${credentialId}$`),
+        );
+        await expect(rejectedRegion).toBeInViewport();
+        await expect
+          .poll(() =>
+            rejectedRegion.evaluate((el) => {
+              const scroller = el.closest("[data-scroll-reset]");
+              return scroller instanceof HTMLElement ? scroller.scrollTop : -1;
+            }),
+          )
+          .toBeGreaterThan(0);
+        await expect(rejectedRegion.getByText("Rejected")).toBeVisible();
+        await expect(
+          rejectedRegion.getByTestId("credential-reject-reason"),
+        ).toHaveText(REJECT_REASON);
       } finally {
         await context.close();
       }

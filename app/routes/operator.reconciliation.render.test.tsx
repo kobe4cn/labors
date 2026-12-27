@@ -38,7 +38,8 @@ const CLEAN: Reconciliation = {
     byWorker: [{ workerId: "worker-1", ledger: 10_000, expected: 10_000, diff: 0 }],
   },
   paidOut: { ledger: 6_000, expected: 6_000, diff: 0 },
-  guarantee: { ...ZERO },
+  // 已赔付给发单方给非零金额：这一行在表格下面单独渲染（#3039）
+  guarantee: { ...ZERO, paidToRequesters: 12_000 },
   recovery: {
     ...ZERO,
     ledger: 500,
@@ -305,6 +306,23 @@ describe("对账页：四组三列", () => {
     expect(paidOutNotes[0]).toContain("historical data, not a new problem");
   });
 
+  it("Guarantee 组在表格下面有一行「已赔付给发单方」：标签和金额按元素各出现一次（#3039）", () => {
+    const html = render(CLEAN);
+
+    // 先确认第三张卡是 Guarantee 组，后面按下标取卡才不会空过。
+    expect(groupTitles(html)[2].title).toBe("Guarantee");
+    const guaranteeCard = cards(html)[2];
+    // 这一行是表格下面的 <dl>（<dt> 标签 + <dd> 金额），恰好一对
+    expect(guaranteeCard.match(/<dt\b/g) ?? []).toHaveLength(1);
+    expect(guaranteeCard.match(/<dd\b/g) ?? []).toHaveLength(1);
+    expect(
+      text(/<dt\b[^>]*>([\s\S]*?)<\/dt>/.exec(guaranteeCard)?.[1] ?? ""),
+    ).toBe("Paid to requesters");
+    expect(
+      text(/<dd\b[^>]*>([\s\S]*?)<\/dd>/.exec(guaranteeCard)?.[1] ?? ""),
+    ).toBe("NZ$120.00");
+  });
+
   it("页面标题与说明（meta 和 PageHeader）", () => {
     const html = render(CLEAN);
 
@@ -429,7 +447,7 @@ describe("对账页：有差异的组标红", () => {
   it("Guarantee 组自己的差异不为 0：这一组标红，差异金额标红，其余三组不标红", () => {
     const guaranteeOff: Reconciliation = {
       ...CLEAN,
-      guarantee: { ledger: 2_500, expected: 5_000, diff: -2_500 },
+      guarantee: { ledger: 2_500, expected: 5_000, diff: -2_500, paidToRequesters: 0 },
     };
 
     const html = render(guaranteeOff);
@@ -618,6 +636,21 @@ describe("对账页：zh-CN", () => {
       [...html.matchAll(/<h3\b[^>]*>([\s\S]*?)<\/h3>/g)].map((m) => text(m[1])),
     ).toEqual(["未结 < 0"]);
     expect(html).not.toContain("worker-2");
+  });
+
+  it("Guarantee 组同一行显示中文标签「已赔付给发单方」，金额照旧（#3039）", () => {
+    const html = render(CLEAN, "zh-CN");
+
+    expect(groupTitles(html)[2].title).toBe("Guarantee");
+    const guaranteeCard = cards(html)[2];
+    expect(guaranteeCard.match(/<dt\b/g) ?? []).toHaveLength(1);
+    expect(guaranteeCard.match(/<dd\b/g) ?? []).toHaveLength(1);
+    expect(
+      text(/<dt\b[^>]*>([\s\S]*?)<\/dt>/.exec(guaranteeCard)?.[1] ?? ""),
+    ).toBe("已赔付给发单方");
+    expect(
+      text(/<dd\b[^>]*>([\s\S]*?)<\/dd>/.exec(guaranteeCard)?.[1] ?? ""),
+    ).toBe("NZ$120.00");
   });
 });
 

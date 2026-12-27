@@ -1,9 +1,10 @@
 // jobEventTimeline 的业务规则（#2821/#2824/#3024，运营 Job 详情页「事件
-// 记录」）：一张 Job 全部 Assignment 的事件按时间正序合并成一条时间线，
-// 同一时刻按票面列出的顺序（Grab → Check-in → 完工凭证 → 放弃 → No-show
-// → No-show 撤销 → Dispute 各动作 → 返修申请各动作 → 重新放出 → 取消）；
-// 放弃分档、自动 Grab 标注、定位视图原样带上（视图由调用方算好传入，本
-// 函数不算距离）。已取消的单从账本推导出一条取消事件（#2824：谁取消、
+// 记录」；R5-03 补打回与验收、重新放出操作人，#3023）：一张 Job 全部
+// Assignment 的事件按时间正序合并成一条时间线，同一时刻按票面列出的顺序
+//（Grab → Check-in → 完工凭证 → 打回 → 验收 → 放弃 → No-show → No-show
+// 撤销 → Dispute 各动作 → 返修申请各动作 → 重新放出 → 取消）；放弃分档、
+// 自动 Grab 标注、自动验收标注、定位视图原样带上（视图由调用方算好传入，
+// 本函数不算距离）。已取消的单从账本推导出一条取消事件（#2824：谁取消、
 // 何时、退款与 Call-out 金额）。逐条断言事件种类与顺序，不只断言长度。
 import { describe, expect, it } from "vitest";
 
@@ -47,7 +48,11 @@ function assignment(
 }
 
 function timeline(
-  overrides: { reopenedAt?: Date; status?: JobStatus } = {},
+  overrides: {
+    reopenedAt?: Date;
+    status?: JobStatus;
+    publishedBy?: string;
+  } = {},
   assignments: Assignment[] = [],
   ledger: readonly LedgerEntry[] = [],
   overturnedAtById: ReadonlyMap<string, Date> = new Map(),
@@ -59,6 +64,8 @@ function timeline(
     {
       ...{
         id: "job-1",
+        requesterId: "requester-1",
+        publishedBy: undefined,
         reopenedAt: undefined,
         status: "grabbed" as JobStatus,
         timeWindow: TIME_WINDOW,
@@ -264,6 +271,123 @@ describe("jobEventTimeline", () => {
 
   it("没有 Assignment 也没有重新放出：空时间线", () => {
     expect(timeline()).toEqual([]);
+  });
+});
+
+// R5-03（#3023）：打回与验收。两类都来自 Assignment 的字段（rejections[]
+// 与 acceptedAt），手动 / 自动没有落库、按「距最近一次提交满 72 小时
+// 窗口」推断；重新放出的操作人取发布人。
+describe("jobEventTimeline 的验收与打回（R5-03，#3023）", () => {
+  const evidence = (submittedAt: Date) => ({
+    photoRefs: ["photo-1"],
+    note: { text: "Done", lang: "en" as const },
+    submittedAt,
+  });
+
+  it("验收：事件取 acceptedAt，超过 72 小时窗口标为自动验收，窗口内是手动", () => {
+    // 提交后 1 小时就验收：在 72 小时窗口内，手动（相关人是发单方，由
+    // 路由按下发数据取）。
+    const manual = timeline({}, [
+      assignment({
+        id: "a-1",
+        status: "accepted",
+        evidence: evidence(T_EVIDENCE),
+        acceptedAt: new Date("2027-01-09T01:00:00Z"),
+      }),
+    ]);
+    expect(manual).toEqual([
+      { at: T_GRAB_1, kind: "grab", workerId: "worker-1" },
+      { at: T_EVIDENCE, kind: "evidence", workerId: "worker-1" },
+      { at: new Date("2027-01-09T01:00:00Z"), kind: "accepted", auto: false },
+    ]);
+
+    // 提交后 73 小时（= 72 小时窗口 + 调度器一轮）：自动验收。
+    const auto = timeline({}, [
+      assignment({
+        id: "a-1",
+        status: "accepted",
+        evidence: evidence(T_EVIDENCE),
+        acceptedAt: new Date("2027-01-12T01:00:00Z"),
+      }),
+    ]);
+    expect(auto.at(-1)).toEqual({
+      at: new Date("2027-01-12T01:00:00Z"),
+      kind: "accepted",
+      auto: true,
+    });
+
+    // 恰好满 72 小时（调度器到期判定用 >=，推断同口径）也算自动。
+    const exactlyDue = timeline({}, [
+      assignment({
+        id: "a-1",
+        status: "accepted",
+        evidence: evidence(T_EVIDENCE),
+        acceptedAt: new Date("2027-01-12T00:00:00Z"),
+      }),
+    ]);
+    expect(exactlyDue.at(-1)).toEqual({
+      at: new Date("2027-01-12T00:00:00Z"),
+      kind: "accepted",
+      auto: true,
+    });
+
+    // evidence 缺失（脏数据）无从比时刻，按手动显示。
+    const noEvidence = timeline({}, [
+      assignment({
+        id: "a-1",
+        status: "accepted",
+        acceptedAt: new Date("2027-01-12T01:00:00Z"),
+      }),
+    ]);
+    expect(noEvidence).toEqual([
+      { at: T_GRAB_1, kind: "grab", workerId: "worker-1" },
+      { at: new Date("2027-01-12T01:00:00Z"), kind: "accepted", auto: false },
+    ]);
+  });
+
+  it("两次打回：每条 rejection 一行，时间取 rejectedAt、按时间正序；相关人是该 Assignment 的 Worker", () => {
+    const T_REJECT_1 = new Date("2027-01-09T06:00:00Z");
+    const T_REJECT_2 = new Date("2027-01-09T12:00:00Z");
+    // 真实流程：提交 → 打回 → 重交（evidence 整个被最后一次覆盖）→
+    // 再打回 → 再重交 → 验收。rejections 故意按倒序给，证明输出按
+    // rejectedAt 排序而不是数组顺序。
+    const events = timeline({}, [
+      assignment({
+        id: "a-1",
+        status: "evidenceSubmitted",
+        evidence: evidence(new Date("2027-01-10T00:00:00Z")),
+        rejections: [
+          {
+            reason: { text: "Back yard not touched", lang: "en" },
+            photoRefs: ["rejection-2"],
+            rejectedAt: T_REJECT_2,
+          },
+          {
+            reason: { text: "Hedge uneven", lang: "en" },
+            photoRefs: ["rejection-1"],
+            rejectedAt: T_REJECT_1,
+          },
+        ],
+      }),
+    ]);
+    expect(summarize(events)).toEqual([
+      { kind: "grab", at: T_GRAB_1, workerId: "worker-1" },
+      { kind: "rejected", at: T_REJECT_1, workerId: "worker-1" },
+      { kind: "rejected", at: T_REJECT_2, workerId: "worker-1" },
+      // 只记录最后一次重交，完工凭证行在打回之后。
+      { kind: "evidence", at: new Date("2027-01-10T00:00:00Z"), workerId: "worker-1" },
+    ]);
+  });
+
+  it("重新放出：操作人取发布人（publishedBy 优先，普通单回落 requesterId）", () => {
+    const org = timeline({ reopenedAt: T_REOPEN, publishedBy: "member-9" }, []);
+    expect(org).toEqual([
+      { at: T_REOPEN, kind: "reopened", byUserId: "member-9" },
+    ]);
+    const plain = timeline({ reopenedAt: T_REOPEN }, []);
+    expect(plain).toEqual([
+      { at: T_REOPEN, kind: "reopened", byUserId: "requester-1" },
+    ]);
   });
 });
 

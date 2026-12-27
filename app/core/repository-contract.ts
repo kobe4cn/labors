@@ -56,6 +56,7 @@ import type {
   Repository,
   TierRule,
   TopUp,
+  WorkerAvailability,
   WorkerCredential,
   WorkerProfile,
   ExternalRefundRegistration,
@@ -14746,6 +14747,7 @@ export function repositoryContract(
           dailyCap: 3,
           minIntervalMinutes: 60,
           enabled: true,
+          slotMode: "custom",
         };
       }
 
@@ -14762,6 +14764,7 @@ export function repositoryContract(
           dailyCap: 1,
           minIntervalMinutes: 30,
           enabled: false,
+          slotMode: "custom",
         };
       }
 
@@ -14868,6 +14871,46 @@ export function repositoryContract(
         expect(await repo.getAutoGrabRule(missing)).toBeUndefined();
       });
 
+      // #3110：slotMode 是可选输入——不传新建写 custom、覆盖保留原值
+      // （表单 action 整对象保存不带这个字段，无条件写会把 availability
+      // 冲回 custom）；读回总是带值（存量行读回 custom）。
+      it("slotMode：不传保存新建写 custom；存 availability 原样读回；已存 availability 后不传覆盖，仍是 availability", async () => {
+        const worker1 = await newWorker("+64211234567");
+        const worker2 = await newWorker("+64211234568");
+
+        // 不传 slotMode：新建写 custom。
+        const { slotMode: _omittedNew, ...withoutMode } = maxDistanceRule(worker1);
+        await repo.saveAutoGrabRule(withoutMode);
+        expect(await repo.getAutoGrabRule(worker1)).toEqual({
+          ...maxDistanceRule(worker1),
+          slotMode: "custom",
+        });
+
+        // 存 availability：原样读回。
+        const availabilityRule = {
+          ...serviceAreaRule(worker2),
+          slotMode: "availability" as const,
+        };
+        await repo.saveAutoGrabRule(availabilityRule);
+        expect(await repo.getAutoGrabRule(worker2)).toEqual(availabilityRule);
+
+        // 已存 availability 后不传 slotMode 覆盖保存：字段跟着新值走，
+        // slotMode 保留 availability、不被冲回 custom。
+        const { slotMode: _omittedOverwrite, ...overwriteWithoutMode } =
+          serviceAreaRule(worker2);
+        await repo.saveAutoGrabRule(overwriteWithoutMode);
+        expect(await repo.getAutoGrabRule(worker2)).toEqual({
+          ...serviceAreaRule(worker2),
+          slotMode: "availability",
+        });
+
+        // 传了 availability 之后再显式存 custom：按传入值走（可切回）。
+        await repo.saveAutoGrabRule(serviceAreaRule(worker2));
+        expect(await repo.getAutoGrabRule(worker2)).toEqual(
+          serviceAreaRule(worker2),
+        );
+      });
+
       // #1953：调度规则每轮一次 listEnabledAutoGrabRules，不逐 Worker 查。
       it("listEnabledAutoGrabRules 只返回 enabled = true 的规则；停用的和没存过规则的不在其中", async () => {
         // 没存过任何规则时空数组。
@@ -14972,6 +15015,157 @@ export function repositoryContract(
           // 非法调用没碰已存的标记：合法 Worker 首次 mark 仍得 true。
           expect(await repo.markAutoGrabPauseNotified(workerId, at)).toBe(true);
         });
+      });
+    });
+
+    // #3110：可工作时间的存储（判定在 worker-availability.ts，#3113 接
+    // 匹配、#3111 / #3112 接表单）。
+    describe("Worker 可工作时间（getWorkerAvailability / saveWorkerAvailability / listWorkerAvailabilities）", () => {
+      /** 建一个 Worker：worker_availability 的外键要先有 users 行。 */
+      async function newWorker(phone: string): Promise<string> {
+        const worker = await repo.createUser({ phone, role: "worker" });
+        return worker.id;
+      }
+
+      /** 一份带两个时段与两个不可用日期的可工作时间。 */
+      function availabilityFor(workerId: string): WorkerAvailability {
+        return {
+          workerId,
+          weekly: [
+            { day: 1, start: "08:00", end: "12:00" },
+            { day: 6, start: "09:00", end: "17:00" },
+          ],
+          unavailableDates: ["2027-01-04", "2027-12-25"],
+        };
+      }
+
+      it("没存过返回 undefined；形状非法的 workerId 同样按不存在处理", async () => {
+        const workerId = await newWorker("+64211234567");
+        expect(await repo.getWorkerAvailability(workerId)).toBeUndefined();
+        for (const badId of ["", "bad\0id", "../worker-1", "worker\nid"]) {
+          expect(await repo.getWorkerAvailability(badId)).toBeUndefined();
+        }
+      });
+
+      it("首存后原样读回，存入与读出的都是副本（weekly 每项与 unavailableDates 都不共享引用）", async () => {
+        const workerId = await newWorker("+64211234567");
+        const availability = availabilityFor(workerId);
+        await repo.saveWorkerAvailability(availability);
+
+        // 存入的是副本：保存后改调用方手里的入参（含嵌套对象与数组）不动已存数据。
+        availability.weekly[0]!.start = "23:59";
+        availability.weekly.pop();
+        availability.unavailableDates.length = 0;
+        expect(await repo.getWorkerAvailability(workerId)).toEqual(
+          availabilityFor(workerId),
+        );
+
+        // 读出的也是副本：改返回值同样不动已存数据。
+        const read = (await repo.getWorkerAvailability(workerId))!;
+        read.weekly[1]!.end = "00:00";
+        read.unavailableDates.push("hacked");
+        expect(await repo.getWorkerAvailability(workerId)).toEqual(
+          availabilityFor(workerId),
+        );
+      });
+
+      it("覆盖保存：读到新值且旧时段不残留，同一 Worker 再存不新增行", async () => {
+        const workerId = await newWorker("+64211234567");
+        await repo.saveWorkerAvailability(availabilityFor(workerId));
+
+        // 覆盖成一条时段、一个不可用日期：旧值一个不留（toEqual 不忽略多余键）。
+        const updated: WorkerAvailability = {
+          workerId,
+          weekly: [{ day: 2, start: "13:00", end: "18:00" }],
+          unavailableDates: ["2027-06-07"],
+        };
+        await repo.saveWorkerAvailability(updated);
+        expect(await repo.getWorkerAvailability(workerId)).toEqual(updated);
+        expect(await repo.listWorkerAvailabilities()).toEqual([updated]);
+      });
+
+      it("listWorkerAvailabilities 一次返回所有已存的工人；没存的工人不在其中", async () => {
+        expect(await repo.listWorkerAvailabilities()).toEqual([]);
+
+        const worker1 = await newWorker("+64211234567");
+        const worker2 = await newWorker("+64211234568");
+        const worker3 = await newWorker("+64211234569");
+        const availability1 = availabilityFor(worker1);
+        const availability2: WorkerAvailability = {
+          workerId: worker2,
+          weekly: [],
+          unavailableDates: [],
+        };
+        await repo.saveWorkerAvailability(availability1);
+        await repo.saveWorkerAvailability(availability2);
+
+        // 顺序契约上不做保证：按 workerId 建索引比对（同 listWorkerBankAccounts）。
+        const listed = new Map(
+          (await repo.listWorkerAvailabilities()).map((a) => [a.workerId, a]),
+        );
+        expect(listed.get(worker1)).toEqual(availability1);
+        expect(listed.get(worker2)).toEqual(availability2);
+        expect(listed.has(worker3)).toBe(false);
+
+        // 覆盖 worker1 的不动 worker2 的，没存的 worker3 不出现。
+        const updated1: WorkerAvailability = {
+          workerId: worker1,
+          weekly: [{ day: 0, start: "06:00", end: "07:00" }],
+          unavailableDates: [],
+        };
+        await repo.saveWorkerAvailability(updated1);
+        const after = new Map(
+          (await repo.listWorkerAvailabilities()).map((a) => [a.workerId, a]),
+        );
+        expect(after.size).toBe(2);
+        expect(after.get(worker1)).toEqual(updated1);
+        expect(after.get(worker2)).toEqual(availability2);
+      });
+
+      it("user 不存在时保存抛错：错误信息只带 userId、不挂 cause，listWorkerAvailabilities 仍为空", async () => {
+        const existing = await newWorker("+64211234567");
+        const missing = "no-such-worker";
+
+        const caught = await repo
+          .saveWorkerAvailability(availabilityFor(missing))
+          .then(
+            () => undefined,
+            (error: unknown) => error,
+          );
+        expect(caught).toBeInstanceOf(Error);
+        const error = caught as Error;
+        // 只带 userId，不挂原错误作 cause（同 saveAutoGrabRule 的红线）。
+        expect(error.message).toBe(
+          `saveWorkerAvailability: user ${missing} not found`,
+        );
+        expect(error.cause).toBeUndefined();
+
+        // 抛错时没有副作用：existing 没被写出，missing 也没有行。
+        expect(await repo.getWorkerAvailability(existing)).toBeUndefined();
+        expect(await repo.listWorkerAvailabilities()).toEqual([]);
+      });
+
+      it("userId 形状非法：save 抛固定文案（错误信息不带原非法串）且没有写入", async () => {
+        const existing = await newWorker("+64211234567");
+        for (const badId of ["", "bad\0id", "../worker-1", "worker\nid"]) {
+          const caught = await repo
+            .saveWorkerAvailability(availabilityFor(badId))
+            .then(
+              () => undefined,
+              (error: unknown) => error,
+            );
+          expect(caught).toBeInstanceOf(Error);
+          const error = caught as Error;
+          expect(error.message).toBe("saveWorkerAvailability: user not found");
+          expect(error.cause).toBeUndefined();
+          for (const text of [String(error), error.message, error.stack ?? ""]) {
+            if (badId !== "") {
+              expect(text).not.toContain(badId);
+            }
+          }
+        }
+        // 被拒时没有副作用：已有 Worker 没被写出任何可工作时间。
+        expect(await repo.getWorkerAvailability(existing)).toBeUndefined();
       });
     });
 

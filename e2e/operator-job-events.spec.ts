@@ -24,12 +24,20 @@
 // 渲染与编排由 app/operator/job-event-timeline.test.ts 与
 // operator.jobs.$jobId.render.test.tsx 覆盖，本 spec 不重复。
 //
+// 第三个场景组（R5-03，#3023）：已验收、带打回的单——No-show → Requester
+// 重新放出 → Worker B 再抢、Check-in（不带定位）→ 提交完工凭证 → 打回
+//（rejectOnce）→ Rework 重交 → 手动验收（提交后立刻 accept，在 72 小时
+// 窗口内）。逐行断言打回、验收（相关人是发单方）与重新放出（相关人是
+// 发布人，不再是空）三类事件；自动验收的推断由
+// app/operator/job-event-timeline.test.ts 覆盖。
+//
 // 造数走真实 Marketplace 命令（同 no-show-reopen-detail）：放弃与
 // No-show 都扣 Reliability、7 天内 3 次要暂停（#897/#898），Worker A 每轮
 // 跑都换一个新号（后缀取本轮毫秒的 36 进制），避免重跑把同一账号逼进
-// 暂停期、Grab 被拒；#2824 场景 ② 的 No-show 判定同样扣分，Worker C 也
-// 每轮换号；其余账号不扣分（Requester 取消不扣 Worker 的分），固定号段
-// + ensureUser 查重复用（写法同 no-show-overturned-display 的号段隔离）。
+// 暂停期、Grab 被拒；#2824 场景 ② 与 #3023 场景的 No-show 判定同样扣分，
+// Worker C / Worker D 也每轮换号；其余账号不扣分（Requester 取消不扣
+// Worker 的分），固定号段 + ensureUser 查重复用（写法同
+// no-show-overturned-display 的号段隔离）。
 import { expect, test, type Browser, type BrowserContext, type Page, type TestInfo } from "@playwright/test";
 
 import { FakeNotifier } from "../app/core/fakes";
@@ -41,6 +49,7 @@ import type { Job, OperatorPermission, User, UserRole } from "../app/core/ports"
 import { marketplace, pool, repo } from "./support/db";
 import {
   abandon,
+  acceptAssignment,
   cancelE2eJob,
   checkIn,
   confirmMoneyVerdict,
@@ -120,7 +129,9 @@ const PERSONS = [
   "E2E Worker A",
   "E2E Worker A",
   "E2E Worker A",
-  "—",
+  // 重新放出（R5-03）：相关人是发布人。这张单的 Requester 没给
+  // displayName，按 #1536 回落显示账号 id 本身。
+  REQUESTER_ID,
   "E2E Worker B",
   "E2E Worker B",
   "E2E Worker B",
@@ -174,8 +185,8 @@ const PIXEL_8: Viewport = { width: 412, height: 915 };
 /** 表格只在 md（768）起显示；逐格断言用桌面视口。 */
 const DESKTOP: Viewport = { width: 1280, height: 800 };
 const DEVICES = [
-  { key: "iphone15", viewport: IPHONE_15 },
-  { key: "pixel8", viewport: PIXEL_8 },
+  { key: "iphone15", viewport: IPHONE_15, dpr: 3 },
+  { key: "pixel8", viewport: PIXEL_8, dpr: 2.625 },
 ] as const;
 
 const LANGS = ["en", "zh-CN"] as const;
@@ -216,12 +227,19 @@ async function loginAndSaveState(
 /** 用 storageState 开一个指定机型的 context，用完关掉。 */
 async function withContext<T>(
   browser: Browser,
-  options: { viewport: Viewport; storageState: StorageState },
+  options: {
+    viewport: Viewport;
+    storageState: StorageState;
+    deviceScaleFactor?: number;
+  },
   run: (page: Page) => Promise<T>,
 ): Promise<T> {
   const context = await browser.newContext({
     viewport: options.viewport,
     storageState: options.storageState,
+    ...(options.deviceScaleFactor !== undefined
+      ? { deviceScaleFactor: options.deviceScaleFactor }
+      : {}),
   });
   try {
     const page = await context.newPage();
@@ -231,15 +249,27 @@ async function withContext<T>(
   }
 }
 
+/** 一张单的事件表期望（事件 / 相关人 / 详情三列整列文案）。 */
+type EventExpectation = {
+  labels: readonly string[];
+  persons: readonly string[];
+  details: readonly string[];
+};
+
 /**
- * 事件记录表格的逐格断言：区块标题圈定卡片，表体 8 行 × 事件 / 时间 /
- * 相关人 / 详情四列——事件列整列文案（含顺序）、时间列逐格非空、相关人
- * 列与详情列整列文案。调用方保证已登录 Operator、停在 Job 详情页、
- * 界面语言是 lang。
+ * 事件记录表格的逐格断言：区块标题圈定卡片，表体按期望的行数 × 事件 /
+ * 时间 / 相关人 / 详情四列——事件列整列文案（含顺序）、时间列逐格非空、
+ * 相关人列与详情列整列文案。期望不传时用主场景组（#2821）的那张单。
+ * 调用方保证已登录 Operator、停在 Job 详情页、界面语言是 lang。
  */
 async function expectEventTable(
   page: Page,
   lang: (typeof LANGS)[number],
+  expected: EventExpectation = {
+    labels: LABELS[lang],
+    persons: PERSONS,
+    details: DETAILS[lang],
+  },
 ): Promise<void> {
   const section = page
     .getByRole("heading", { level: 2, name: HEADING[lang], exact: true })
@@ -248,13 +278,13 @@ async function expectEventTable(
   const table = section.getByRole("table");
   await expect(table).toHaveCount(1);
   const rows = table.locator("tbody tr");
-  await expect(rows).toHaveCount(LABELS[lang].length);
-  await expect(rows.locator("td:nth-child(1)")).toHaveText(LABELS[lang]);
-  for (let index = 0; index < LABELS[lang].length; index += 1) {
+  await expect(rows).toHaveCount(expected.labels.length);
+  await expect(rows.locator("td:nth-child(1)")).toHaveText(expected.labels);
+  for (let index = 0; index < expected.labels.length; index += 1) {
     await expect(rows.nth(index).locator("td:nth-child(2)")).not.toBeEmpty();
   }
-  await expect(rows.locator("td:nth-child(3)")).toHaveText(PERSONS);
-  await expect(rows.locator("td:nth-child(4)")).toHaveText(DETAILS[lang]);
+  await expect(rows.locator("td:nth-child(3)")).toHaveText(expected.persons);
+  await expect(rows.locator("td:nth-child(4)")).toHaveText(expected.details);
 }
 
 /** Operator Job 详情：先切语言再逐格断言（语言存进 users.lang，切完
@@ -986,17 +1016,18 @@ const WORKER_3024_PHONE = `+64210033${(parseInt(RUN_KEY, 36) % 1_000_000)
 const REWORK_JOB_TITLE_3024 = "E2E operator job dispute rework job";
 const VERDICT_JOB_TITLE_3024 = "E2E operator job money verdict job";
 
-/** 场景 ① 的事件表期望：五行，Check-in 与凭证都没带定位。 */
+/** 场景 ① 的事件表期望：六行（含 #3023 的打回行），Check-in 与凭证都没带定位。 */
 const REWORK_EVENTS_3024: EventTableExpectation = {
   labels: {
     en: [
       "Grab",
       "Checked in",
       "Completion evidence submitted",
+      "Rework requested",
       "Dispute raised",
       "Rework ordered",
     ],
-    "zh-CN": ["抢单", "到场签到", "提交完工凭证", "Dispute 提交", "返工指令"],
+    "zh-CN": ["抢单", "到场签到", "提交完工凭证", "打回", "Dispute 提交", "返工指令"],
   },
   persons: {
     en: [
@@ -1004,9 +1035,11 @@ const REWORK_EVENTS_3024: EventTableExpectation = {
       "E2E Worker B",
       "E2E Worker B",
       "E2E Worker B",
+      "E2E Worker B",
       "E2E Operator 3024",
     ],
     "zh-CN": [
+      "E2E Worker B",
       "E2E Worker B",
       "E2E Worker B",
       "E2E Worker B",
@@ -1021,6 +1054,7 @@ const REWORK_EVENTS_3024: EventTableExpectation = {
       EVIDENCE_NO_LOCATION.en,
       "—",
       "—",
+      "—",
     ],
     "zh-CN": [
       "—",
@@ -1028,17 +1062,19 @@ const REWORK_EVENTS_3024: EventTableExpectation = {
       EVIDENCE_NO_LOCATION["zh-CN"],
       "—",
       "—",
+      "—",
     ],
   },
 };
 
-/** 场景 ② 的事件表期望：七行，末三行是裁决链（提交 → 确认 → 生效）。 */
+/** 场景 ② 的事件表期望：八行（含 #3023 的打回行），末三行是裁决链（提交 → 确认 → 生效）。 */
 const VERDICT_EVENTS_3024: EventTableExpectation = {
   labels: {
     en: [
       "Grab",
       "Checked in",
       "Completion evidence submitted",
+      "Rework requested",
       "Dispute raised",
       "Verdict submitted",
       "Verdict confirmed",
@@ -1048,6 +1084,7 @@ const VERDICT_EVENTS_3024: EventTableExpectation = {
       "抢单",
       "到场签到",
       "提交完工凭证",
+      "打回",
       "Dispute 提交",
       "裁决提交",
       "财务确认",
@@ -1060,11 +1097,13 @@ const VERDICT_EVENTS_3024: EventTableExpectation = {
       "E2E Worker 3024",
       "E2E Worker 3024",
       "E2E Worker 3024",
+      "E2E Worker 3024",
       "E2E Operator 3024",
       "E2E Finance 3024",
       "E2E Operator 3024",
     ],
     "zh-CN": [
+      "E2E Worker 3024",
       "E2E Worker 3024",
       "E2E Worker 3024",
       "E2E Worker 3024",
@@ -1083,11 +1122,13 @@ const VERDICT_EVENTS_3024: EventTableExpectation = {
       "—",
       "—",
       "—",
+      "—",
     ],
     "zh-CN": [
       "—",
       EVIDENCE_NO_LOCATION["zh-CN"],
       EVIDENCE_NO_LOCATION["zh-CN"],
+      "—",
       "—",
       "—",
       "—",
@@ -1205,5 +1246,302 @@ test.describe.serial("运营 Job 详情页事件记录：Dispute 与返修申请
         );
       },
     );
+  });
+});
+
+// R5-03（#3023）：已验收、带打回的单。两名 Worker 都每轮换号：D 是
+// No-show 扣分；E 是打回 / 验收这一棒——打回与验收不扣 Worker 的分，
+// 但固定号复用 Worker B 会让它带着 #2821 场景留下的 in-progress 接单
+//（那张单的窗被 SQL 挪到 [now+2h, now+3h] 后停在场），与本单被挪宽的
+// 窗重叠，grab 会被 timeWindowOverlap 拦下。手动验收在重交后立刻做：
+// 72 小时窗口内 → 手动，相关人是发单方；自动验收的推断由
+// app/operator/job-event-timeline.test.ts 覆盖（造一张超窗的单要等
+// 72 小时或改库，e2e 不重复）。
+const REQUESTER_3023_ID = "requester-3023";
+const REQUESTER_3023_PHONE = "+642100302300";
+const WORKER_D_ID = `worker-3023d-${RUN_KEY}`;
+const WORKER_D_PHONE = `+64210030${(parseInt(RUN_KEY, 36) % 1_000_000)
+  .toString()
+  .padStart(6, "0")}`;
+const WORKER_E_ID = `worker-3023e-${RUN_KEY}`;
+const WORKER_E_PHONE = `+64210032${(parseInt(RUN_KEY, 36) % 1_000_000)
+  .toString()
+  .padStart(6, "0")}`;
+const ACCEPTANCE_JOB_TITLE = "E2E operator job acceptance job";
+
+/** 行序：grab D → No-show D → 重新放出 → grab E → Check-in E → 打回 →
+ *  重交（evidence 被最后一次覆盖，凭证行按重交时刻排在打回后）→ 验收。 */
+const ACCEPTANCE_LABELS = {
+  en: [
+    "Grab",
+    "No-show",
+    "Reopened for grabbing",
+    "Grab",
+    "Checked in",
+    "Rework requested",
+    "Completion evidence submitted",
+    "Accepted",
+  ],
+  "zh-CN": [
+    "抢单",
+    "已判定 No-show",
+    "重新放出",
+    "抢单",
+    "到场签到",
+    "打回",
+    "提交完工凭证",
+    "验收",
+  ],
+} as const;
+const ACCEPTANCE_PERSONS = [
+  "E2E Worker D",
+  "E2E Worker D",
+  // 重新放出的操作人是发布人（R5-03：不再留空）。
+  "E2E Requester",
+  "E2E Worker E",
+  "E2E Worker E",
+  "E2E Worker E",
+  "E2E Worker E",
+  // 手动验收的相关人是发单方。
+  "E2E Requester",
+];
+const ACCEPTANCE_DETAILS = {
+  en: [
+    "—",
+    "—",
+    "—",
+    "—",
+    EVIDENCE_NO_LOCATION.en,
+    "—",
+    EVIDENCE_NO_LOCATION.en,
+    "—",
+  ],
+  "zh-CN": [
+    "—",
+    "—",
+    "—",
+    "—",
+    EVIDENCE_NO_LOCATION["zh-CN"],
+    "—",
+    EVIDENCE_NO_LOCATION["zh-CN"],
+    "—",
+  ],
+} as const;
+
+function acceptanceExpected(lang: (typeof LANGS)[number]): EventExpectation {
+  return {
+    labels: ACCEPTANCE_LABELS[lang],
+    persons: ACCEPTANCE_PERSONS,
+    details: ACCEPTANCE_DETAILS[lang],
+  };
+}
+
+test.describe.serial("运营 Job 详情页事件记录：验收与打回（R5-03，#3023）", () => {
+  let operatorState3023: StorageState;
+  let financeState3023: StorageState;
+  let acceptanceJob: Job | undefined;
+
+  test.beforeAll(async ({ browser }) => {
+    test.setTimeout(240_000);
+    const requester = await ensureUser({
+      id: REQUESTER_3023_ID,
+      phone: REQUESTER_3023_PHONE,
+      role: "requester",
+      displayName: "E2E Requester",
+    });
+    await ensureUser({
+      id: WORKER_D_ID,
+      phone: WORKER_D_PHONE,
+      role: "worker",
+      displayName: "E2E Worker D",
+    });
+    await ensureUser({
+      id: WORKER_E_ID,
+      phone: WORKER_E_PHONE,
+      role: "worker",
+      displayName: "E2E Worker E",
+    });
+    await ensureUser({
+      phone: OPERATOR_PHONE,
+      role: "operator",
+      operatorPermission: "general",
+    });
+    await ensureUser({
+      phone: FINANCE_PHONE,
+      role: "operator",
+      operatorPermission: "finance",
+    });
+
+    // 发布 → Worker D Grab → 窗口挪到过去跑判定 → No-show（造数同
+    // #2821 场景）→ Requester 重新放出（reopenedAt 落库）。
+    acceptanceJob = await publishE2eJob(
+      requester.id,
+      ACCEPTANCE_JOB_TITLE,
+      "general-repair",
+    );
+    const grabbedD = await grab(WORKER_D_ID, acceptanceJob.id);
+    const moved = await pool.query(
+      "update jobs set time_window_start = now() - interval '2 hours', time_window_end = now() + interval '3 hours' where id = $1",
+      [acceptanceJob.id],
+    );
+    expect(moved.rowCount).toBe(1);
+    await noShowRule({ repo, notifier: new FakeNotifier() })(new Date());
+    const judged = await repo.getAssignment(grabbedD.id);
+    expect(judged?.status).toBe("withdrawn");
+    expect(judged?.noShowAt).toBeInstanceOf(Date);
+    const reopened = await marketplace().reopenAfterNoShow(
+      requester.id,
+      acceptanceJob.id,
+    );
+    expect(reopened.status).toBe("open");
+
+    // Worker E 再抢 → Check-in（不带定位）→ 提交凭证 → 打回一次 →
+    // Rework 重交 → 手动验收。
+    const grabbedB = await grab(WORKER_E_ID, acceptanceJob.id);
+    const checkedIn = await checkIn(WORKER_E_ID, grabbedB.id);
+    expect(checkedIn.status).toBe("checkedIn");
+    const withEvidence = await submitEvidence(WORKER_E_ID, grabbedB.id);
+    expect(withEvidence.status).toBe("evidenceSubmitted");
+    const rejected = await rejectOnce(requester.id, grabbedB.id);
+    expect(rejected.status).toBe("rejected");
+    expect(rejected.rejections).toHaveLength(1);
+    const resubmitted = await submitEvidence(WORKER_E_ID, grabbedB.id);
+    expect(resubmitted.status).toBe("evidenceSubmitted");
+    const accepted = await acceptAssignment(requester.id, grabbedB.id);
+    expect(accepted.status).toBe("accepted");
+    expect(accepted.acceptedAt).toBeInstanceOf(Date);
+
+    operatorState3023 = await loginAndSaveState(
+      browser,
+      OPERATOR_PHONE,
+      "/operator/jobs",
+    );
+    financeState3023 = await loginAndSaveState(
+      browser,
+      FINANCE_PHONE,
+      "/operator/jobs",
+    );
+  });
+
+  test("general Operator：打回、验收、重新放出按行断言（中英）", async ({
+    browser,
+  }) => {
+    await withContext(
+      browser,
+      { viewport: DESKTOP, storageState: operatorState3023 },
+      async (page) => {
+        const jobPath = `/operator/jobs/${acceptanceJob!.id}`;
+        await page.goto(jobPath);
+        await switchLang(page, "en", jobPath);
+        await expectEventTable(page, "en", acceptanceExpected("en"));
+        await switchLang(page, "zh-CN", jobPath);
+        await page.goto(jobPath);
+        await expectEventTable(page, "zh-CN", acceptanceExpected("zh-CN"));
+      },
+    );
+  });
+
+  test("finance Operator：同样看到验收与打回（ADR 0006：非资金功能不区分档位）", async ({
+    browser,
+  }) => {
+    await withContext(
+      browser,
+      { viewport: DESKTOP, storageState: financeState3023 },
+      async (page) => {
+        const jobPath = `/operator/jobs/${acceptanceJob!.id}`;
+        await page.goto(jobPath);
+        await switchLang(page, "en", jobPath);
+        await expectEventTable(page, "en", acceptanceExpected("en"));
+      },
+    );
+  });
+
+  test("两机型中英截图：事件记录区块存档，页面不横向溢出", async ({
+    browser,
+  }, testInfo) => {
+    test.setTimeout(300_000);
+    for (const device of DEVICES) {
+      for (const lang of LANGS) {
+        await withContext(
+          browser,
+          {
+            viewport: device.viewport,
+            storageState: operatorState3023,
+            deviceScaleFactor: device.dpr,
+          },
+          async (page) => {
+            const jobPath = `/operator/jobs/${acceptanceJob!.id}`;
+            await page.goto(jobPath);
+            await switchLang(page, lang, jobPath);
+            await expect(page.locator("html")).toHaveAttribute("lang", lang);
+            const section = page
+              .getByRole("heading", {
+                level: 2,
+                name: HEADING[lang],
+                exact: true,
+              })
+              .locator("..");
+            await expect(section).toHaveCount(1);
+            await expect(section.getByRole("table")).toBeHidden();
+            const items = section.getByRole("listitem");
+            const rows = acceptanceExpected(lang);
+            await expect(items).toHaveCount(rows.labels.length);
+            for (let index = 0; index < rows.labels.length; index += 1) {
+              await expect(items.nth(index)).toContainText(
+                rows.labels[index]!,
+              );
+              // 相关人在手机列表里不用横滑就看得到（R5-03 报的就是
+              // 「重新放出」相关人为空，见 D/shots/44 / 48）。
+              await expect(items.nth(index)).toContainText(
+                rows.persons[index]!,
+              );
+            }
+            await items.first().scrollIntoViewIfNeeded();
+            await expect(items.first()).toBeInViewport();
+            const overflow = await page.evaluate(() => {
+              const main = document.querySelector("main");
+              const list = [...document.querySelectorAll("ul")].find(
+                (ul) => ul.className.includes("md:hidden"),
+              );
+              return {
+                doc:
+                  document.documentElement.scrollWidth > window.innerWidth,
+                main:
+                  main !== null && main.scrollWidth > main.clientWidth,
+                list:
+                  list === undefined ||
+                  list.scrollWidth > list.clientWidth,
+              };
+            });
+            expect(overflow.list, `${device.key} ${lang}: 事件列表溢出`).toBe(
+              false,
+            );
+            expect(overflow.doc, `${device.key} ${lang}: 页面横向溢出`).toBe(
+              false,
+            );
+            expect(
+              overflow.main,
+              `${device.key} ${lang}: main 横向溢出`,
+            ).toBe(false);
+            const file = testInfo.outputPath(
+              `accept-3023-${device.key}-${lang}-operator-job.png`,
+            );
+            await page.screenshot({ path: file });
+            const size = await pngSize(file);
+            // 出图尺寸 = 视口 × DPR（四舍五入，写法同 refund-notification）。
+            expect(size.width, file).toBe(
+              Math.round(device.viewport.width * device.dpr),
+            );
+            expect(size.height, file).toBe(
+              Math.round(device.viewport.height * device.dpr),
+            );
+            await testInfo.attach(
+              `accept-3023-${device.key}-${lang}-operator-job`,
+              { path: file, contentType: "image/png" },
+            );
+          },
+        );
+      }
+    }
   });
 });
