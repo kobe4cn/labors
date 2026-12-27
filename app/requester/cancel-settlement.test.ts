@@ -8,11 +8,18 @@ import { describe, expect, it } from "vitest";
 import {
   abandonedAfterStart,
   abandonmentRefundLine,
+  abandonmentVariationRefundGroups,
   expiredRefundAmounts,
   postGrabCancelAmounts,
   refundCardAmounts,
 } from "./cancel-settlement";
+import {
+  ABANDONMENT_VARIATION_MEMO,
+  ABANDONMENT_VARIATION_PAYMENT_FEE_MEMO,
+  ABANDONMENT_VARIATION_SERVICE_FEE_MEMO,
+} from "../core/abandonment-variation-refund";
 import { netForJob } from "../core/job-refund";
+import { PAYMENT_FEE_ACCOUNT } from "../core/payment-fee";
 import type { LedgerEntry } from "../core/ledger";
 import type { Assignment, Job } from "../core/ports";
 
@@ -21,7 +28,10 @@ const AT = new Date("2027-01-10T08:00:00.000Z");
 /** 账本分录的捷径：默认从本单托管账户出、退给本单 Requester。 */
 function entry(
   overrides: Partial<
-    Pick<LedgerEntry, "id" | "from" | "to" | "amount" | "memo" | "jobId">
+    Pick<
+      LedgerEntry,
+      "id" | "from" | "to" | "amount" | "memo" | "jobId" | "at"
+    >
   > &
     Pick<LedgerEntry, "amount" | "memo">,
 ): LedgerEntry {
@@ -299,6 +309,163 @@ describe("abandonmentRefundLine（#1876）", () => {
       ledgerEntryId: "abandon-2",
     });
     expect(abandonmentRefundLine("job-1", [])).toBeNull();
+  });
+});
+
+describe("abandonmentVariationRefundGroups（#3049）", () => {
+  // 一次开始前放弃的三条退款分录（#3048 用同一个 now 写，AT 同一刻）。
+  const ABANDON_AT = new Date("2027-01-10T08:00:00.000Z");
+
+  it("三条 Abandonment Variation 退款分录分成一组：三项各带金额与分录 id", () => {
+    const ledger = [
+      entry({
+        id: "fund-1",
+        amount: 3000,
+        from: "REQUESTER:requester-1",
+        to: "SECURED:job-1",
+        memo: "Secured Amount",
+        at: ABANDON_AT,
+      }),
+      entry({
+        id: "var-amount-1",
+        amount: 3000,
+        memo: ABANDONMENT_VARIATION_MEMO,
+        at: ABANDON_AT,
+      }),
+      entry({
+        id: "var-service-fee-1",
+        amount: 150,
+        from: "FEE",
+        memo: ABANDONMENT_VARIATION_SERVICE_FEE_MEMO,
+        at: ABANDON_AT,
+      }),
+      entry({
+        id: "var-payment-fee-1",
+        amount: 85,
+        from: PAYMENT_FEE_ACCOUNT,
+        memo: ABANDONMENT_VARIATION_PAYMENT_FEE_MEMO,
+        at: ABANDON_AT,
+      }),
+    ];
+    expect(abandonmentVariationRefundGroups("job-1", ledger)).toEqual([
+      {
+        at: ABANDON_AT,
+        amount: { cents: 3000, ledgerEntryId: "var-amount-1" },
+        serviceFee: { cents: 150, ledgerEntryId: "var-service-fee-1" },
+        paymentFee: { cents: 85, ledgerEntryId: "var-payment-fee-1" },
+      },
+    ]);
+  });
+
+  it("支付手续费分录没有（该项为 0 不写，#3048）：paymentFee 为 null，其余两项照常", () => {
+    const ledger = [
+      entry({
+        id: "var-amount-1",
+        amount: 2000,
+        memo: ABANDONMENT_VARIATION_MEMO,
+        at: ABANDON_AT,
+      }),
+      entry({
+        id: "var-service-fee-1",
+        amount: 100,
+        from: "FEE",
+        memo: ABANDONMENT_VARIATION_SERVICE_FEE_MEMO,
+        at: ABANDON_AT,
+      }),
+    ];
+    expect(abandonmentVariationRefundGroups("job-1", ledger)).toEqual([
+      {
+        at: ABANDON_AT,
+        amount: { cents: 2000, ledgerEntryId: "var-amount-1" },
+        serviceFee: { cents: 100, ledgerEntryId: "var-service-fee-1" },
+        paymentFee: null,
+      },
+    ]);
+  });
+
+  it("两次放弃按分录 at 分成两组，组按 at 升序排列", () => {
+    const FIRST_AT = new Date("2027-01-10T08:00:00.000Z");
+    const SECOND_AT = new Date("2027-01-10T09:00:00.000Z");
+    const ledger = [
+      entry({
+        id: "var-amount-2",
+        amount: 5000,
+        memo: ABANDONMENT_VARIATION_MEMO,
+        at: SECOND_AT,
+      }),
+      entry({
+        id: "var-amount-1",
+        amount: 3000,
+        memo: ABANDONMENT_VARIATION_MEMO,
+        at: FIRST_AT,
+      }),
+      entry({
+        id: "var-service-fee-1",
+        amount: 150,
+        from: "FEE",
+        memo: ABANDONMENT_VARIATION_SERVICE_FEE_MEMO,
+        at: FIRST_AT,
+      }),
+    ];
+    expect(abandonmentVariationRefundGroups("job-1", ledger)).toEqual([
+      {
+        at: FIRST_AT,
+        amount: { cents: 3000, ledgerEntryId: "var-amount-1" },
+        serviceFee: { cents: 150, ledgerEntryId: "var-service-fee-1" },
+        paymentFee: null,
+      },
+      {
+        at: SECOND_AT,
+        amount: { cents: 5000, ledgerEntryId: "var-amount-2" },
+        serviceFee: null,
+        paymentFee: null,
+      },
+    ]);
+  });
+
+  it("取消退款与开工后放弃的分录不算：memo 必须精确等于三个 Abandonment Variation memo", () => {
+    const ledger = [
+      entry({ id: "refund-1", amount: 12000, memo: "Refund" }),
+      entry({ id: "secured-1", amount: 12000, memo: "Refund Secured Amount" }),
+      entry({ id: "fee-1", amount: 600, memo: "Refund Service Fee" }),
+      entry({ id: "pay-fee-1", amount: 370, memo: "Refund Payment Fee" }),
+      entry({
+        id: "abandon-secured-1",
+        amount: 12000,
+        memo: "Refund Secured Amount (Abandonment)",
+      }),
+      entry({
+        id: "var-amount-1",
+        amount: 3000,
+        memo: ABANDONMENT_VARIATION_MEMO,
+        at: ABANDON_AT,
+      }),
+    ];
+    expect(abandonmentVariationRefundGroups("job-1", ledger)).toEqual([
+      {
+        at: ABANDON_AT,
+        amount: { cents: 3000, ledgerEntryId: "var-amount-1" },
+        serviceFee: null,
+        paymentFee: null,
+      },
+    ]);
+  });
+
+  it("别的 Job 的分录不计入", () => {
+    const ledger = [
+      entry({
+        id: "other-1",
+        amount: 3000,
+        memo: ABANDONMENT_VARIATION_MEMO,
+        jobId: "job-2",
+        at: ABANDON_AT,
+      }),
+    ];
+    expect(abandonmentVariationRefundGroups("job-1", ledger)).toEqual([]);
+  });
+
+  it("没有分录（账本为空）返回空数组", () => {
+    expect(abandonmentVariationRefundGroups("job-1", [])).toEqual([]);
   });
 });
 
