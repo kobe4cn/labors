@@ -54,6 +54,7 @@ import { t, type Lang } from "../app/i18n";
 import { formatTimeWindow, localDayKey } from "../app/i18n/datetime";
 import { nzLocalToUtc } from "../app/i18n/nz-time";
 import { fillTemplate } from "../app/i18n/template";
+import { addDays } from "../app/core/warranty";
 import { localWeekday } from "../app/core/worker-availability";
 import { advanceAutoGrab, repo } from "./support/db";
 import { cancelE2eJob, publishE2eJobInWindow } from "./support/flow";
@@ -94,22 +95,9 @@ const HOUR = 60 * 60 * 1000;
 
 test.describe.configure({ mode: "serial" });
 
-/** 今天的 Pacific/Auckland 本地日（YYYY-MM-DD，localDayKey 同口径）。 */
+/** 今天的 Pacific/Auckland 本地日（YYYY-MM-DD）。 */
 function nzToday(): string {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Pacific/Auckland",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(new Date());
-}
-
-/** YYYY-MM-DD 加 N 天（UTC 日期算术，无夏令时进位问题）。 */
-function addDays(dayKey: string, days: number): string {
-  const [year, month, day] = dayKey.split("-").map(Number);
-  return new Date(Date.UTC(year, month - 1, day + days))
-    .toISOString()
-    .slice(0, 10);
+  return localDayKey(new Date());
 }
 
 /**
