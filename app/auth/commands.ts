@@ -207,6 +207,9 @@ import { primaryGrabBlocker } from "../core/grab-eligibility";
 import type { PhotoUpload } from "../core/marketplace/context";
 import type { IdentityVerificationStore } from "../core/identity-verification";
 import { workRightsStatusFrom } from "../worker/work-rights-status";
+// 可抢列表排序（#3088）：命令层的分页方法与路由 loader 共用同一份纯
+// 函数，两边顺序一致（STR-017：先排序再切页）。
+import { sortOpenJobs, type JobSort } from "../worker/open-job-sort";
 import { visaCoversJob } from "../core/work-rights";
 import { localDayKey } from "../i18n/datetime";
 import type { Organizations } from "../core/organization";
@@ -319,6 +322,39 @@ export interface OrganizationMemberView {
    */
   paymentLimitCents: number | null;
 }
+
+/**
+ * 可抢列表的一行（#490）：Job 浏览视图 + Requester 评分汇总 + 可选键。
+ * 全量版（listOpenJobsWithRequesterRating）与分页版（#3088）共用同一行
+ * 形状；可选键的语义见下面各字段的注释。
+ */
+type OpenJobWithRequesterRating = {
+  job: Job;
+  requesterRating: { average: number | null; count: number };
+  /** waiting 时的开放时刻（= priorityUntil）；其他行不写这个键。 */
+  opensAt?: Date;
+  /**
+   * 大约距离（#1828，ADR 0009 / ADR 0017，原始 km，路由 loader 在服务端取整后才下发）：
+   * Job（送货单即取货点）suburb 中心点到 Worker 常驻 suburb 中心点。
+   * 任一 suburb 查不到中心点就不写这个键（这种 Job 本来不可见，
+   * 只是兜底）；取整与文案在 app/i18n/distance-format.ts。
+   */
+  toJobKm?: number;
+  /**
+   * 送货单的取货到送达估算（#1828）：两个 suburb 中心点。非送货单、
+   * 或任一 suburb 查不到中心点，不写这个键。
+   */
+  pickupToDropoffKm?: number;
+};
+
+/** visibleOpenJobsForWorker 的一行（模块内共用）：评分与键的组装之前。 */
+type VisibleOpenJobRow = {
+  job: Job;
+  access: OpenPhaseAccess;
+  /** 大约距离（#1828，原始 km），键的语义见 OpenJobWithRequesterRating。 */
+  toJobKm?: number;
+  pickupToDropoffKm?: number;
+};
 
 export interface Commands {
   /** Requester 发布一口价 Job 并付款；onBehalfOf 时以 Organization 名义。 */
@@ -1060,26 +1096,26 @@ export interface Commands {
    * 公开阶段）的行没有这个键。#1828 起每行带大约距离（toJobKm /
    * pickupToDropoffKm，可选键，语义见字段注释），同样不新增查询。
    */
-  listOpenJobsWithRequesterRating(): Promise<
-    Array<{
-      job: Job;
-      requesterRating: { average: number | null; count: number };
-      /** waiting 时的开放时刻（= priorityUntil）；其他行不写这个键。 */
-      opensAt?: Date;
-      /**
-       * 大约距离（#1828，ADR 0009 / ADR 0017，原始 km，路由 loader 在服务端取整后才下发）：
-       * Job（送货单即取货点）suburb 中心点到 Worker 常驻 suburb 中心点。
-       * 任一 suburb 查不到中心点就不写这个键（这种 Job 本来不可见，
-       * 只是兜底）；取整与文案在 app/i18n/distance-format.ts。
-       */
-      toJobKm?: number;
-      /**
-       * 送货单的取货到送达估算（#1828）：两个 suburb 中心点。非送货单、
-       * 或任一 suburb 查不到中心点，不写这个键。
-       */
-      pickupToDropoffKm?: number;
-    }>
-  >;
+  listOpenJobsWithRequesterRating(): Promise<OpenJobWithRequesterRating[]>;
+  /**
+   * Worker 可抢列表的分页版（#3088，STR-017 1/2）：可见单先过滤、再排序
+   * （sortOpenJobs，与路由同一份纯函数）、再切页，评分只查本页涉及的
+   * requesterId（去重后各一次）——整表规模不进响应。page / pageSize 不
+   * 合法（非整数、< 1、越界）压回边界：page 压到 [1, totalPages]（空表
+   * 时 totalPages 记 1，行照旧为空），pageSize 压到至少 1；返回的 page /
+   * pageSize 是压界后的实际值，total 是可见单总数（不是页数）。#3089 起
+   * 路由接这个方法；全量版留给旧调用方，行为不变。
+   */
+  listOpenJobsPageWithRequesterRating(opts: {
+    sort: JobSort;
+    page: number;
+    pageSize: number;
+  }): Promise<{
+    rows: OpenJobWithRequesterRating[];
+    total: number;
+    page: number;
+    pageSize: number;
+  }>;
   /**
    * Worker 查一张可见 Job 的开放时刻（#744，详情页的「X 分钟后开放」）：
    * 只在「Priority Window 内 Tier 不够」（waiting）时返回
@@ -1593,15 +1629,7 @@ export function commandsFor(
    * 浏览开放 Job 看得到送达 suburb / city，街道门牌、邮编、Pickup
    * Reference、坐标仍不下发。
    */
-  async function visibleOpenJobsForWorker(): Promise<
-    Array<{
-      job: Job;
-      access: OpenPhaseAccess;
-      /** 大约距离（#1828，原始 km），键的语义见 Commands 接口。 */
-      toJobKm?: number;
-      pickupToDropoffKm?: number;
-    }>
-  > {
+  async function visibleOpenJobsForWorker(): Promise<VisibleOpenJobRow[]> {
     // 请求内的 Tier 缓存格（#1050）：列表里不管有几张处于 Priority
     // Window 的非 Favorite Job，Tier 整个请求最多算一次；格子是函数
     // 局部变量，不跨请求（多实例约束，规则 / Credential 改动立即生效）。
@@ -1688,6 +1716,56 @@ export function commandsFor(
       // 地址字段），jobDistancesKm 只往返回值里写数字。
       ...jobDistancesKm(profile, row.job),
     }));
+  }
+
+  /**
+   * 给（排序 / 切页后的）可见单行带上 Requester 评分（#490）：全量版与
+   * 分页版（#3088）共用，评分只对传入行去重后的 requesterId 各查一次——
+   * 分页版传本页的行，评分汇总就不随全表增长（STR-017）。
+   */
+  async function withRequesterRatings(
+    rows: VisibleOpenJobRow[],
+  ): Promise<OpenJobWithRequesterRating[]> {
+    // 同一 Requester 名下的多张单只查一次评分：请求内的局部 Map 回填
+    // （多实例部署，Web 进程不存跨请求状态，不做模块级缓存）。
+    const summaries = new Map<
+      string,
+      { average: number | null; count: number }
+    >();
+    await Promise.all(
+      [...new Set(rows.map((row) => row.job.requesterId))].map(
+        async (requesterId) => {
+          summaries.set(
+            requesterId,
+            await marketplace.ratingSummaryFor(requesterId),
+          );
+        },
+      ),
+    );
+    return rows.map((row) => {
+      const { job, access } = row;
+      // Map 按 jobs 的 requesterId 集合填满，必命中；回退值只是让类型
+      // 收窄（不写非空断言），不会真的走到。
+      const summary =
+        summaries.get(job.requesterId) ?? { average: null, count: 0 };
+      // 键只有 average / count，逐字段写：不把 raterId 或单条评分带出去。
+      // opensAt 只在 waiting 行写（#744）：open（含 Favorite / Tier
+      // 够 / 公开阶段）不写这个键——不区分「是 Favorite」和「Tier 够」，
+      // 也不暴露 Requester 设过 Favorite（#15 的顾虑）。
+      return {
+        job,
+        requesterRating: { average: summary.average, count: summary.count },
+        ...(access.kind === "waiting" ? { opensAt: access.opensAt } : {}),
+        // 大约距离（#1828）：visibleOpenJobsForWorker 在裁剪前算好，
+        // 这里只透出数字；查不到中心点的键照原样不写（取整与文案在
+        // 展示层）。job 行按 ADR 0019 带送达 suburb / city（浏览开放
+        // Job 的 Worker），街道门牌、邮编、Pickup Reference 仍不下发。
+        ...(row.toJobKm === undefined ? {} : { toJobKm: row.toJobKm }),
+        ...(row.pickupToDropoffKm === undefined
+          ? {}
+          : { pickupToDropoffKm: row.pickupToDropoffKm }),
+      };
+    });
   }
 
   /**
@@ -2610,50 +2688,33 @@ export function commandsFor(
     },
     async listOpenJobsWithRequesterRating() {
       // 只有 Worker 能调（#490）：requester / operator 403。可见性过滤
-      // 与 listOpenJobs 共用 visibleOpenJobsForWorker（列表不查两次）。
+      // 与 listOpenJobs 共用 visibleOpenJobsForWorker（列表不查两次）；
+      // 评分与行组装共用 withRequesterRatings，行为与抽函数前一致。
       denyIfNot("worker");
-      const rows = await visibleOpenJobsForWorker();
-      const jobs = rows.map((row) => row.job);
-      // 同一 Requester 名下的多张单只查一次评分：请求内的局部 Map 回填
-      // （多实例部署，Web 进程不存跨请求状态，不做模块级缓存）。
-      const summaries = new Map<
-        string,
-        { average: number | null; count: number }
-      >();
-      await Promise.all(
-        [...new Set(jobs.map((job) => job.requesterId))].map(
-          async (requesterId) => {
-            summaries.set(
-              requesterId,
-              await marketplace.ratingSummaryFor(requesterId),
-            );
-          },
-        ),
-      );
-      return rows.map((row) => {
-        const { job, access } = row;
-        // Map 按 jobs 的 requesterId 集合填满，必命中；回退值只是让类型
-        // 收窄（不写非空断言），不会真的走到。
-        const summary =
-          summaries.get(job.requesterId) ?? { average: null, count: 0 };
-        // 键只有 average / count，逐字段写：不把 raterId 或单条评分带出去。
-        // opensAt 只在 waiting 行写（#744）：open（含 Favorite / Tier
-        // 够 / 公开阶段）不写这个键——不区分「是 Favorite」和「Tier 够」，
-        // 也不暴露 Requester 设过 Favorite（#15 的顾虑）。
-        return {
-          job,
-          requesterRating: { average: summary.average, count: summary.count },
-          ...(access.kind === "waiting" ? { opensAt: access.opensAt } : {}),
-          // 大约距离（#1828）：visibleOpenJobsForWorker 在裁剪前算好，
-          // 这里只透出数字；查不到中心点的键照原样不写（取整与文案在
-          // 展示层）。job 行按 ADR 0019 带送达 suburb / city（浏览开放
-          // Job 的 Worker），街道门牌、邮编、Pickup Reference 仍不下发。
-          ...(row.toJobKm === undefined ? {} : { toJobKm: row.toJobKm }),
-          ...(row.pickupToDropoffKm === undefined
-            ? {}
-            : { pickupToDropoffKm: row.pickupToDropoffKm }),
-        };
-      });
+      return withRequesterRatings(await visibleOpenJobsForWorker());
+    },
+    async listOpenJobsPageWithRequesterRating(opts) {
+      // 只有 Worker 能调（#3088）：requester / operator 403，可见性过滤
+      // 与全量版共用 visibleOpenJobsForWorker（同一次可见性判定）。
+      denyIfNot("worker");
+      // 先排序再切页（STR-017）：sortOpenJobs 不改入参、排序稳定，并列
+      // 时保持门面返回的原顺序。切页只在本页内查评分（withRequesterRatings
+      // 的入参就是本页的行）。
+      const sorted = sortOpenJobs(await visibleOpenJobsForWorker(), opts.sort);
+      const total = sorted.length;
+      // 页码压界（#3088 decided：#3085 的 clampPage 未合并、auth 层不依赖
+      // ui 层，本地算）：非整数 / NaN / < 1 回落到 1，越界压到最后一页
+      //（空表时 totalPages 记 1，行照旧为空）。pageSize 同样压到至少 1。
+      const pageSize = Math.max(1, Math.trunc(opts.pageSize) || 1);
+      const totalPages = Math.max(1, Math.ceil(total / pageSize));
+      const page = Math.min(Math.max(1, Math.trunc(opts.page) || 1), totalPages);
+      const pageRows = sorted.slice((page - 1) * pageSize, page * pageSize);
+      return {
+        rows: await withRequesterRatings(pageRows),
+        total,
+        page,
+        pageSize,
+      };
     },
     async getJobOpenPhase(jobId) {
       // 只有 Worker 能查（#744）：requester / operator 403。

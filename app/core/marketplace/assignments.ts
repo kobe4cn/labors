@@ -14,6 +14,7 @@ import { noShowDeadline } from "../no-show-rule";
 // InMemory 与 PostgreSQL 两个仓库实现共用的 Grab 限制纯函数（#479 起）：
 // grabBlockersFor 的时间窗比对与「进行中」口径用同一份，保证两边判定一致。
 import { IN_PROGRESS_STATUSES, windowsOverlap } from "../grab-limits";
+import { abandonmentVariationRefundEntries } from "../abandonment-variation-refund";
 import { netForJob } from "../job-refund";
 import type { NewLedgerEntry } from "../ledger";
 import { assertCents, type Cents } from "../money";
@@ -907,7 +908,7 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       // 开始后：SECURED 净额全额退给 Requester（#24 前只记账）。别用
       // refundEntriesForJob——它会连 Service Fee 一起退，Grab 后 Service
       // Fee 一律不退（ADR 0004）；金额从账本净额算、不按 job.price 重算
-      //（同 cancelJob），净额为 0（没托管过）不生成。开始前不记账。
+      //（同 cancelJob），净额为 0（没托管过）不生成。
       const entries: NewLedgerEntry[] = [];
       if (!beforeStart) {
         const { securedNet } = netForJob(
@@ -924,6 +925,28 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
             memo: "Refund Secured Amount (Abandonment)",
           });
         }
+      } else {
+        // 开始前：该 Assignment 已付 Variation 三项（追加金额、Service
+        // Fee、支付手续费）退给发单方（#3048，#3015 拆 1/4）——Job 回
+        // open 后这笔钱不进新 Assignment 的价格，也不该留在平台手上。
+        // 金额取 Top-up 记录值、不按费率重算（ADR 0018）；pending / void /
+        // refunded 不退（pending 晚到的钱由 confirmTopUp 全额退回，
+        // refunded 已退过），Top-up 保持 applied、不调 markTopUpRefunded。
+        // 与状态转移同一事务（下面的 transitionAssignmentAndJobWithEntries），
+        // 并发两次放弃 / 放弃与 confirmTopUp 并发由条件更新兜住，只有一
+        // 方成功。分录落账后由 refundDispatchRule 原路退回那笔 Variation
+        // 付款（ADR 0018），派发失败不回滚放弃。
+        const topUps =
+          (await repo.getTopUpsByJobIds([job.id])).get(job.id) ?? [];
+        entries.push(
+          ...abandonmentVariationRefundEntries({
+            topUps,
+            assignmentId: current.id,
+            requesterId: current.requesterId,
+            jobId: job.id,
+            at: now,
+          }),
+        );
       }
       // Assignment 条件更新（checkedIn 时可能带待批准 Variation，必须用
       // preconditionOf，不要手写 expected）+ Job 离开 grabbed + 记账在
