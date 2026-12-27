@@ -64,6 +64,7 @@ import type {
   Assignment,
   AutoGrabRule,
   Category,
+  CategoryFeeField,
   Clock,
   ExternalRefundRegistration,
   NewJob,
@@ -487,6 +488,108 @@ describePg("迁移", () => {
         .rows[0].n,
     ).toBe(2);
     await truncateAll(pool);
+  });
+
+  // category_fee_changes 的只追加触发器与 field CHECK（#3053，触发器在
+  // 迁移 0108 里手写，不进 snapshot，只能靠用例锁住；写法照上面的
+  // recovery_actions 用例）。
+  it("category_fee_changes 只允许插入：改写与移除都被拒绝；field 由 CHECK 兜底", async () => {
+    const repo = new PostgresRepository(pool);
+    // category_id 有 categories 外键，先用仓库建一个 Category（categories
+    // 不进 truncateAll，用随机 id，不与其他用例的行混）。
+    const category = await repo.saveCategory({
+      id: `test-${crypto.randomUUID()}`,
+      sortOrder: 906,
+      callOutFee: 4_000,
+      minPhotos: 2,
+      warrantyDays: 7,
+      serviceFeeRate: { bps: 300, fixed: 0 },
+      evidenceType: "before-after",
+      active: true,
+    });
+    const insert = (field: string) =>
+      pool.query(
+        `INSERT INTO category_fee_changes (category_id, field, old_value, new_value, operator_id)
+         VALUES ($1, $2, $3::jsonb, $4::jsonb, 'operator-1')`,
+        [
+          category.id,
+          field,
+          JSON.stringify({ mode: "global" }),
+          JSON.stringify({ mode: "custom", bps: 120, fixed: 40 }),
+        ],
+      );
+    await insert("service_fee");
+    await expect(
+      pool.query(
+        "UPDATE category_fee_changes SET new_value = $1::jsonb WHERE category_id = $2",
+        [
+          JSON.stringify({ mode: "custom", bps: 999, fixed: 0 }),
+          category.id,
+        ],
+      ),
+    ).rejects.toThrow(/append-only/);
+    await expect(
+      pool.query(
+        "DELETE FROM category_fee_changes WHERE category_id = $1",
+        [category.id],
+      ),
+    ).rejects.toThrow(/append-only/);
+    // 触发器拒的是整条语句，行原样保留、值未变。
+    const after = await pool.query(
+      `SELECT category_id, field, old_value, new_value
+       FROM category_fee_changes WHERE category_id = $1`,
+      [category.id],
+    );
+    expect(after.rows).toEqual([
+      {
+        category_id: category.id,
+        field: "service_fee",
+        old_value: { mode: "global" },
+        new_value: { mode: "custom", bps: 120, fixed: 40 },
+      },
+    ]);
+    // field 只允许两个费率字段（CHECK 兜底，名称等非费率字段进不了表）。
+    await expect(insert("names")).rejects.toThrow(
+      /category_fee_changes_field_check/,
+    );
+  });
+
+  // 保存 Category 与插入变更行同一事务（#3053）：变更行被拒（这里用
+  // field CHECK 冲突制造）时 Category 也不能落，不留半份改动。
+  it("saveCategoryWithFeeChanges：变更行被拒时整个事务回滚，Category 不保存", async () => {
+    const repo = new PostgresRepository(pool);
+    const categoryId = `test-${crypto.randomUUID()}`;
+    // field 的类型不允许非法值，这里模拟调用方绕过类型传入非费率字段。
+    const badField = "names" as CategoryFeeField;
+    // 错误被 Drizzle 包成 Failed query，约束在 cause 里（同 saveCategory
+    // 的 evidence_type 用例）。
+    await expect(
+      repo.saveCategoryWithFeeChanges(
+        {
+          id: categoryId,
+          sortOrder: 906,
+          callOutFee: 4_000,
+          minPhotos: 2,
+          warrantyDays: 7,
+          serviceFeeRate: { bps: 300, fixed: 0 },
+          evidenceType: "before-after",
+          active: true,
+        },
+        [
+          {
+            categoryId,
+            field: badField,
+            oldValue: { mode: "global" },
+            newValue: { mode: "off" },
+            operatorId: "operator-1",
+          },
+        ],
+      ),
+    ).rejects.toMatchObject({
+      cause: { code: "23514", constraint: "category_fee_changes_field_check" },
+    });
+    expect(await repo.getCategory(categoryId)).toBeUndefined();
+    expect(await repo.listCategoryFeeChanges(categoryId)).toEqual([]);
   });
 
   // payout_line_results 用例的造数（原生 SQL，不经仓库层）：一名 Worker、

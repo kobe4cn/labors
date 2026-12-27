@@ -143,6 +143,7 @@ import { fillTemplate } from "../i18n/template";
 import {
   abandonedAfterStart,
   abandonmentRefundLine,
+  abandonmentVariationRefundGroups,
   postGrabCancelAmounts,
   refundCardAmounts,
   type RefundCardLine,
@@ -639,19 +640,27 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 开工后放弃（#631）：决定重新发布区要不要退款提示；#1876 起提示按
   // 网关结果区分已退 / 处理中。
   const abandoned = abandonedAfterStart(job, assignments);
+  // 开始前放弃退回的 Variation 三项（#3049，#3015 拆 2/4）：分组先算
+  //（纯函数，账本已在手，不新增查库），下面按网关结果给每行拆三格。
+  const variationRefundGroups = abandonmentVariationRefundGroups(
+    job.id,
+    ledger,
+  );
   // 网关结果一次查询（#1875、#1876）：退款卡、Grab 后取消卡、开工后
-  // 放弃的提示三者互斥，每次请求最多命中一个；#3038 起再加一项——本
+  // 放弃的提示三者互斥，每次请求最多命中一个；#3038 起再加两项——本
   // Job 有可派发的 Guarantee 赔付分录（质保区块要显示赔付金额与退款
-  // 状态）。命中才查（refunds、shortfalls、parts 三张表各一条 SQL，不随
-  // 全表增长），不命中不查。claims 到下面才查，这里按账本判断
-  //（access.ledger 已在手，不新增查库）；存量分录不派发、不显示状态，
-  // 不触发。只按分录 id 配对算金额，网关原始记录（shortfall、
+  // 状态）、有开始前放弃退回的 Variation 分录（#3049 的退款卡要显示
+  // 各行退款状态）。命中才查（refunds、shortfalls、parts 三张表各一条
+  // SQL，不随全表增长），不命中不查。claims 到下面才查，这里按账本
+  // 判断（access.ledger 已在手，不新增查库）；存量分录不派发、不显示
+  // 状态，不触发。只按分录 id 配对算金额，网关原始记录（shortfall、
   // paymentIntentId 等）不进 Requester 页面；parts 只留每条分录的合计
   //（#2090）。
   const outcomes: GatewayRefundOutcomes =
     refundCard !== null ||
     postGrabCancelBase !== null ||
     abandoned ||
+    variationRefundGroups.length > 0 ||
     ledger.some(
       (entry) =>
         entry.jobId === job.id && isDispatchableGuaranteePayout(entry),
@@ -693,6 +702,52 @@ export async function loader({ request, params }: Route.LoaderArgs) {
           // 这笔分录时三格都是 0，页面不显示第三行。
           paymentFee: refundLineOf(refundCard.paymentFee, outcomes),
         };
+  // 开始前放弃退回的 Variation 三项按网关结果拆三格（#3049）：每组一次
+  // 放弃，三行各自拆（写法同上面的退款卡）；金额与分录 id 都取自分组
+  //（refundLineDisplay 只拆状态，不动金额），合计是三条分录金额之和，
+  // 与拆出的三格之和恒等。时间在服务端按阅读者语言格式化（loader 数据
+  // 要过 JSON 序列化），atMs 供组件当 React key。
+  const variationAbandonmentRefunds = variationRefundGroups.map((group) => {
+    const toLine = (line: RefundCardLine | null) =>
+      line === null
+        ? null
+        : { cents: line.cents, ...refundLineOf(line, outcomes) };
+    return {
+      atMs: group.at.getTime(),
+      atText: formatDateTime(group.at, lang),
+      amount: toLine(group.amount),
+      serviceFee: toLine(group.serviceFee),
+      paymentFee: toLine(group.paymentFee),
+      totalCents:
+        (group.amount?.cents ?? 0) +
+        (group.serviceFee?.cents ?? 0) +
+        (group.paymentFee?.cents ?? 0),
+    };
+  });
+  // 「已批准 Variation」一节里前任 Assignment 已退款的 Variation 行
+  //（#3049 拍板方案 A）：本 Job 中开始前放弃（withdrawn + abandonedAt）
+  // 且放弃时刻恰好对上一组退款分录的 Assignment（#3048 写分录与
+  // abandonedAt 用同一个 now，分录 at 可能读回字符串，统一过
+  // new Date(...)），列出其中 status="approved" 的 Variation 金额
+  //（Variation 嵌在 Assignment.variations[]，没有 assignmentId，按
+  // abandonedAt 归属）。只下发展示需要的金额；不进当前 Assignment 的
+  // approvedVariationCents 与小计（#3014 口径不变）。
+  const variationRefundAtMs = new Set(
+    variationRefundGroups.map((group) => group.at.getTime()),
+  );
+  const refundedVariationsOfPriorAssignments = assignments
+    .filter(
+      (candidate) =>
+        candidate.jobId === job.id &&
+        candidate.status === "withdrawn" &&
+        candidate.abandonedAt !== undefined &&
+        variationRefundAtMs.has(new Date(candidate.abandonedAt).getTime()),
+    )
+    .flatMap((abandonedAssignment) =>
+      abandonedAssignment.variations
+        .filter((entry) => entry.status === "approved")
+        .map((entry) => ({ amountCents: entry.amount })),
+    );
   // Grab 后取消卡的退回行按网关结果拆两格加总（#1876）：金额口径仍是
   // 账本分录的合计，多笔分录逐行配对后相加。只下发金额数字（loader
   // 数据要过 JSON 序列化）。
@@ -1447,6 +1502,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
             }),
           },
     refund,
+    // 开始前放弃退回的 Variation 三项（#3049）：空数组时整卡不渲染。
+    variationAbandonmentRefunds,
+    // 前任 Assignment 已退款的 Variation 行（#3049 方案 A）：空数组时
+    //「已批准 Variation」一节维持原样。
+    refundedVariationsOfPriorAssignments,
     postGrabCancel,
     // 发布时金额（#695 拆 4d-4）：只有 Grab 前取消的单非 null。
     originalAmounts,
@@ -2699,6 +2759,10 @@ export default function RequesterJobDetailPage() {
     paymentAvailable,
     pendingTopUp,
     refund,
+    // 开始前放弃退回的 Variation 三项（#3049）与前任 Assignment 已退款
+    // 的 Variation 行（方案 A）：空数组 / 空列表时区块不渲染。
+    variationAbandonmentRefunds,
+    refundedVariationsOfPriorAssignments,
     postGrabCancel,
     originalAmounts,
     jobId,
@@ -3305,7 +3369,10 @@ export default function RequesterJobDetailPage() {
           Variation 一节仍照常显示。两者都没有时整张卡不渲染。没人抢、
           到点过期并已退款的单（#1574）同理，只看下面的退款区。 */}
       {((status !== "cancelled" && refund === null) ||
-        approvedVariationCents > 0) && (
+        approvedVariationCents > 0 ||
+        // 前任 Assignment 已退款的 Variation（#3049 方案 A）：当前没有
+        // 已批准金额时这一节也要显示，标签行有地方渲染。
+        refundedVariationsOfPriorAssignments.length > 0) && (
         <Card>
           {status !== "cancelled" && refund === null && (
             <PriceBreakdown
@@ -3481,7 +3548,8 @@ export default function RequesterJobDetailPage() {
           {/* #variation 锚点（#1534 拆 2/9）：同一时刻只给一处加 id——
               优先级：待批准卡片 > 已拒绝卡片 > 这里（前两张卡片都不显示
               时才加，见本票 sandcastle:decided 评论）。 */}
-          {approvedVariationCents > 0 && (
+          {(approvedVariationCents > 0 ||
+            refundedVariationsOfPriorAssignments.length > 0) && (
             <div
               className="mt-3 border-t border-border pt-3 text-sm"
               {...(variation === null ||
@@ -3492,41 +3560,69 @@ export default function RequesterJobDetailPage() {
               <p className="pb-1 font-medium">
                 {t(lang, "requester.jobDetail.variation.approvedSection")}
               </p>
-              <div className="flex items-baseline justify-between gap-4 py-1.5">
-                <span className="text-muted-foreground">
-                  {t(lang, "requester.jobDetail.variation.approvedAmountLabel")}
-                </span>
-                <Money cents={approvedVariationCents} lang={lang} />
-              </div>
-              <div className="flex items-baseline justify-between gap-4 py-1.5">
-                <span className="text-muted-foreground">
-                  {t(lang, "requester.jobDetail.variation.serviceFeeLabel")}
-                </span>
-                <Money cents={variationServiceFeeCents} lang={lang} />
-              </div>
-              {/* 支付手续费（#3012，D3）：取自账本已收分录，为 0（旧快照
-                  平台承担）不显示；小计照常显示、按两项算。 */}
-              {variationPaymentFeeCents > 0 && (
-                <div className="flex items-baseline justify-between gap-4 py-1.5">
-                  <span className="text-muted-foreground">
-                    {t(lang, "common.term.paymentFee")}
-                  </span>
-                  <Money cents={variationPaymentFeeCents} lang={lang} />
-                </div>
+              {/* 当前 Assignment 的三项与小计（#3014 起只算当前
+                  Assignment）：没有已批准金额（如 A1 开始前放弃、A2 还没
+                  批过）时整段不渲染，下面只列前任的已退款行。 */}
+              {approvedVariationCents > 0 && (
+                <>
+                  <div className="flex items-baseline justify-between gap-4 py-1.5">
+                    <span className="text-muted-foreground">
+                      {t(
+                        lang,
+                        "requester.jobDetail.variation.approvedAmountLabel",
+                      )}
+                    </span>
+                    <Money cents={approvedVariationCents} lang={lang} />
+                  </div>
+                  <div className="flex items-baseline justify-between gap-4 py-1.5">
+                    <span className="text-muted-foreground">
+                      {t(lang, "requester.jobDetail.variation.serviceFeeLabel")}
+                    </span>
+                    <Money cents={variationServiceFeeCents} lang={lang} />
+                  </div>
+                  {/* 支付手续费（#3012，D3）：取自账本已收分录，为 0（旧快照
+                      平台承担）不显示；小计照常显示、按两项算。 */}
+                  {variationPaymentFeeCents > 0 && (
+                    <div className="flex items-baseline justify-between gap-4 py-1.5">
+                      <span className="text-muted-foreground">
+                        {t(lang, "common.term.paymentFee")}
+                      </span>
+                      <Money cents={variationPaymentFeeCents} lang={lang} />
+                    </div>
+                  )}
+                  <div className="mt-1.5 flex items-baseline justify-between gap-4 border-t-2 border-foreground pt-1.5 font-semibold">
+                    <span>
+                      {t(lang, "requester.jobDetail.variation.subtotal")}
+                    </span>
+                    <Money
+                      cents={
+                        approvedVariationCents +
+                        variationServiceFeeCents +
+                        variationPaymentFeeCents
+                      }
+                      lang={lang}
+                    />
+                  </div>
+                </>
               )}
-              <div className="mt-1.5 flex items-baseline justify-between gap-4 border-t-2 border-foreground pt-1.5 font-semibold">
-                <span>
-                  {t(lang, "requester.jobDetail.variation.subtotal")}
-                </span>
-                <Money
-                  cents={
-                    approvedVariationCents +
-                    variationServiceFeeCents +
-                    variationPaymentFeeCents
-                  }
-                  lang={lang}
-                />
-              </div>
+              {/* 前任 Assignment 已退款的 Variation（#3049 方案 A）：A1
+                  开始前放弃后 #3048 把已付三项退回，这笔 Variation 不延续
+                  到新 Assignment，逐笔列在三项与小计下面并带标签——金额
+                  与小计口径都不变（不进小计、不进 approvedVariationCents）。 */}
+              {refundedVariationsOfPriorAssignments.map((row, index) => (
+                <div
+                  key={index}
+                  className="flex items-baseline justify-between gap-4 py-1.5"
+                >
+                  <span className="text-muted-foreground">
+                    {t(
+                      lang,
+                      "requester.jobDetail.variation.refundedByAbandonment",
+                    )}
+                  </span>
+                  <Money cents={row.amountCents} lang={lang} />
+                </div>
+              ))}
             </div>
           )}
         </Card>
@@ -4237,6 +4333,73 @@ export default function RequesterJobDetailPage() {
           <p className="mt-2 text-sm text-muted-foreground">
             {t(lang, "requester.jobDetail.refundProcessing.note")}
           </p>
+        </Card>
+      )}
+      {/* 开始前放弃退回的 Variation（#3049，#3015 拆 2/4）：Worker 在
+          Time Window 开始前放弃时，该 Assignment 已付的 Variation 三项
+          由 #3048 的退款分录退回（某项为 0 不写分录、不显示该行），Job
+          回 open 后这张卡按每次放弃（分录 at）一组列出三项与合计，金额
+          等于三条退款分录（ADR 0004 分列展示）。每行按网关结果显示已退
+          / 处理中（#2975：failed / canceled 算处理中，运营作废重派成功
+          后翻回已退），有差额记录（终态，#2335）的行另标不会自动退回；
+          合计行是三条分录金额之和，与各行的三格之和恒等。 */}
+      {variationAbandonmentRefunds.length > 0 && (
+        <Card>
+          <h2 className="text-base font-semibold">
+            {t(lang, "requester.jobDetail.variationRefund.title")}
+          </h2>
+          <div className="mt-2 flex flex-col gap-3 text-sm">
+            {variationAbandonmentRefunds.map((group) => (
+              <div
+                key={group.atMs}
+                className="border-t border-border pt-3 first:border-t-0 first:pt-0"
+              >
+                <p className="pb-1 text-muted-foreground">{group.atText}</p>
+                {(
+                  [
+                    { label: t(lang, "requester.jobDetail.variationRefund.amountLabel"), line: group.amount },
+                    { label: t(lang, "requester.jobDetail.variationRefund.serviceFeeLabel"), line: group.serviceFee },
+                    { label: t(lang, "requester.jobDetail.variationRefund.paymentFeeLabel"), line: group.paymentFee },
+                  ] as const
+                ).map(
+                  ({ label, line }) =>
+                    line !== null && (
+                      <div
+                        key={label}
+                        className="flex items-baseline justify-between gap-4 py-1.5"
+                      >
+                        <span className="text-muted-foreground">{label}</span>
+                        <span className="flex flex-col items-end gap-0.5">
+                          {(
+                            [
+                              { status: t(lang, "requester.jobDetail.variationRefund.refundedLabel"), cents: line.refundedCents },
+                              { status: t(lang, "requester.jobDetail.variationRefund.processingLabel"), cents: line.processingCents },
+                              { status: t(lang, "requester.jobDetail.variationRefund.notAutoRefundedLabel"), cents: line.notAutoRefundedCents },
+                            ] as const
+                          )
+                            .filter((row) => row.cents > 0)
+                            .map((row) => (
+                              <span
+                                key={row.status}
+                                className="flex items-baseline gap-2"
+                              >
+                                <span className="text-xs text-muted-foreground">
+                                  {row.status}
+                                </span>
+                                <Money cents={row.cents} lang={lang} />
+                              </span>
+                            ))}
+                        </span>
+                      </div>
+                    ),
+                )}
+                <div className="mt-1.5 flex items-baseline justify-between gap-4 border-t-2 border-foreground pt-1.5 font-semibold">
+                  <span>{t(lang, "requester.jobDetail.refundTotal")}</span>
+                  <Money cents={group.totalCents} lang={lang} />
+                </div>
+              </div>
+            ))}
+          </div>
         </Card>
       )}
       {/* Grab 后取消的金额卡（#893）：退回的 Job 价格、Check-in 后付给

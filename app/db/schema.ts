@@ -40,7 +40,11 @@ import type {
   WorkRightsType,
 } from "../core/identity-verification";
 import type { WorkerBanAction } from "../core/worker-ban-state";
-import type { GatewayRefundStatus, NotificationEvent } from "../core/ports";
+import type {
+  CategoryFeeValue,
+  GatewayRefundStatus,
+  NotificationEvent,
+} from "../core/ports";
 import type { RequesterMarkKind } from "../core/ports/open-phase";
 import type {
   AssignmentStatus,
@@ -2183,6 +2187,42 @@ export const feeRateSchedules = pgTable(
     index("fee_rate_schedules_effective_from_created_at_idx").on(
       table.effectiveFrom,
       table.createdAt,
+    ),
+  ],
+);
+
+/**
+ * Category 费率修改记录（#3053，ADR 0033）：Category 的平台服务费与支付
+ * 手续费（含模式 global / custom / off）的只追加修改记录。旧值新值都存
+ * （费率不是个人数据）；operator_id 不加外键（同 fee_rate_schedules
+ * .created_by），Category 与变更行由 saveCategoryWithFeeChanges 在同一
+ * 事务写入。这是「Category 费率配置历史」，不是 GLOSSARY 的 Audit Log
+ * （ADR 0027 尚未实现，上线后另行补写）。只追加：改写和删除由迁移里
+ * 手写的触发器拒绝（不进 snapshot），CHECK 只允许两个费率字段。
+ */
+export const categoryFeeChanges = pgTable(
+  "category_fee_changes",
+  {
+    seq: bigserial("seq", { mode: "number" }).primaryKey(),
+    categoryId: text("category_id")
+      .notNull()
+      .references(() => categories.id),
+    field: text("field").$type<"service_fee" | "payment_fee">().notNull(),
+    oldValue: jsonb("old_value").$type<CategoryFeeValue>().notNull(),
+    newValue: jsonb("new_value").$type<CategoryFeeValue>().notNull(),
+    operatorId: text("operator_id").notNull(),
+    at: timestamp("at", { withTimezone: true, mode: "date" })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    check(
+      "category_fee_changes_field_check",
+      sql`${table.field} in ('service_fee', 'payment_fee')`,
+    ),
+    index("category_fee_changes_category_id_seq_idx").on(
+      table.categoryId,
+      table.seq,
     ),
   ],
 );

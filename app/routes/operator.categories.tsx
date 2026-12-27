@@ -2,7 +2,10 @@
 // sortOrder 列出全部 Category（含停用），名称随界面语言、金额走
 // formatNzd、费率拼接走 formatServiceFeeRate。跟随全局的 Category 显示
 // 全局当前生效的 Service Fee（#3028，读取时解析，不缓存——Web 多实例
-// 约定），库里的 serviceFeeRate 只是单独设置时的回填值。本页不导出
+// 约定），库里的 serviceFeeRate 只是单独设置时的回填值。支付手续费列
+//（#3046）同理按实际生效值下发：effectivePaymentFeeRateOf 解析三种覆盖
+// 模式——跟随全局套「跟随全局（当前 …）」，off 显示不收，custom 显示
+// 自己的费率；库里 payment_fee_* 列只是 custom 模式的回填值。本页不导出
 // action，修改在 /operator/categories/:categoryId。权限门禁走
 // requireOperator（两种权限都放行）；布局 loader 挡一次，这里自己再挡
 // 一次（loader 并行执行）。
@@ -10,10 +13,13 @@ import { Link, useLoaderData } from "react-router";
 import type { Route } from "./+types/operator.categories";
 
 import { effectiveFeeRates } from "../core/fee-rates";
-import { effectiveServiceFeeRateOf } from "../core/category";
+import {
+  effectivePaymentFeeRateOf,
+  effectiveServiceFeeRateOf,
+} from "../core/category";
 import { requireOperator } from "../auth/session.server";
 import { getServerRepository } from "../db/repository.server";
-import { categoryDisplayName, t } from "../i18n";
+import { categoryDisplayName, t, type Lang } from "../i18n";
 import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
 import { formatServiceFeeRate } from "../i18n/service-fee-format";
@@ -32,6 +38,12 @@ type CategoryRow = {
   serviceFee: string;
   /** 跟随全局标记：渲染处在显示上加上「跟随全局（当前 …）」。 */
   feeFollowsGlobal: boolean;
+  /** 实际生效的支付手续费（#3046）：跟随全局时取全局当前生效值，custom
+   * 取自己的费率，off 恒为 0/0（不读库里的费率列）。 */
+  paymentFee: string;
+  /** 支付手续费覆盖模式（#3046）：渲染按它选择显示写法（没有键 = 跟随
+   * 全局，与 feeFollowsGlobal 方向相反）。 */
+  paymentFeeMode: "global" | "custom" | "off";
   evidenceType: string;
   priceGuide: string;
   status: string;
@@ -57,6 +69,11 @@ export async function loader({ request }: Route.LoaderArgs) {
       lang,
     ),
     feeFollowsGlobal: category.feeFollowsGlobal === true,
+    paymentFee: formatServiceFeeRate(
+      effectivePaymentFeeRateOf(category, globalRates),
+      lang,
+    ),
+    paymentFeeMode: category.paymentFeeMode ?? "global",
     evidenceType: t(lang, `operator.evidence.${category.evidenceType}`),
     priceGuide:
       category.priceGuide === undefined
@@ -72,6 +89,20 @@ export async function loader({ request }: Route.LoaderArgs) {
 
 export function meta({ loaderData }: Route.MetaArgs) {
   return [{ title: t(loaderData.lang, "operator.categories.metaTitle") }];
+}
+
+/** 支付手续费单元格文本（#3046）：global 套「跟随全局（当前 …）」（同
+ * Service Fee 列的写法），off 显示 notCharged，custom 显示自己的费率。 */
+function paymentFeeText(row: CategoryRow, lang: Lang): string {
+  if (row.paymentFeeMode === "global") {
+    return t(lang, "operator.categories.paymentFee.followsGlobal")
+      .split("{rate}")
+      .join(row.paymentFee);
+  }
+  if (row.paymentFeeMode === "off") {
+    return t(lang, "operator.feeRates.notCharged");
+  }
+  return row.paymentFee;
 }
 
 export default function OperatorCategoriesPage() {
@@ -118,6 +149,17 @@ export default function OperatorCategoriesPage() {
         ) : (
           <span className="whitespace-nowrap">{row.serviceFee}</span>
         ),
+    },
+    {
+      key: "paymentFee",
+      header: t(lang, "operator.categories.column.paymentFee"),
+      align: "right",
+      render: (row) => (
+        // 实际生效的支付手续费（#3046）：按模式显示（议题 sandcastle:decided
+        // 评论）——只有 off 显示 notCharged，custom 设成 0/0 或全局本身 0/0
+        // 时照常显示 0% + NZ$0.00；{rate} 由 split/join 填（t 没有插值）。
+        <span className="whitespace-nowrap">{paymentFeeText(row, lang)}</span>
+      ),
     },
     {
       key: "evidenceType",
