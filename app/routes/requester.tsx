@@ -8,10 +8,12 @@
 // 多实例约束）。#1526 起顶栏用户菜单旁有「退出登录」：外壳不 import 字典，
 // 文案由这里取 common.ui.signOut 传入。
 import { Outlet, useLoaderData, useLocation } from "react-router";
+import type { ShouldRevalidateFunctionArgs } from "react-router";
 import type { Route } from "./+types/requester";
 
 import { requireRole } from "../auth/session.server";
 import { getServerNotifier } from "../core/marketplace.server";
+import { isNetworkErrorResult } from "../form-network-error";
 import { t } from "../i18n";
 import { getLang } from "../i18n/lang.server";
 import { NotificationBell } from "../ui/notification-bell";
@@ -23,6 +25,20 @@ export async function loader({ request }: Route.LoaderArgs) {
   const lang = await getLang(request);
   const unreadCount = await getServerNotifier().unreadCount(user.id);
   return { lang, unreadCount };
+}
+
+// 网络中断不重读（#3133，R6 JOB-039）：发布页 action 中断时 clientAction
+// 返回 { networkError: true }，叶子自己的 shouldRevalidate 只能挡住叶子，
+// 本布局 loader（未读数）默认仍会重读，中断还在时这条 .data GET 也失败、
+// 整页跳 500（已填内容全丢）。中断结果一律跳过；其余照默认。
+export function shouldRevalidate({
+  actionResult,
+  defaultShouldRevalidate,
+}: ShouldRevalidateFunctionArgs) {
+  if (isNetworkErrorResult(actionResult)) {
+    return false;
+  }
+  return defaultShouldRevalidate;
 }
 
 export default function RequesterLayout() {

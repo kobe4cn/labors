@@ -3675,6 +3675,36 @@ describe("/requester/jobs/new shouldRevalidate（#830）", () => {
       }),
     ).toBe(false);
   });
+  // #3133：中断结果按 200 处理、默认会重跑 loader；中断还在时 loader 的
+  // .data GET 也失败、整页跳 500，而且重跑会换掉 submissionToken，确认
+  // 步骤带新令牌重试时服务端去重挡不住、会再建一张待付款单。
+  it("网络中断结果不重读（即使默认要重读），非中断结果照默认", async () => {
+    const { shouldRevalidate } = await import("./requester.jobs.new");
+    const base = {
+      currentUrl: new URL("http://x/requester/jobs/new"),
+      nextUrl: new URL("http://x/requester/jobs/new"),
+      currentParams: {},
+      nextParams: {},
+      formAction: "/requester/jobs/new",
+    } as Parameters<typeof shouldRevalidate>[0];
+    expect(
+      shouldRevalidate({
+        ...base,
+        actionResult: { networkError: true },
+        actionStatus: 200,
+        defaultShouldRevalidate: true,
+      }),
+    ).toBe(false);
+    // 非「中断」对象（400 校验错误等）不受影响，照默认。
+    expect(
+      shouldRevalidate({
+        ...base,
+        actionResult: { networkError: false },
+        actionStatus: 400,
+        defaultShouldRevalidate: true,
+      }),
+    ).toBe(true);
+  });
 });
 
 // 提交令牌去重（#1433）：主表单 / 确认步骤带 loader 生成的令牌到
@@ -3719,6 +3749,38 @@ describe("/requester/jobs/new action：提交令牌去重（#1433）", () => {
     expect(state.gateway!.paymentIntents[0]?.jobId).toBe(
       (await state.repo!.listJobs())[0]?.id,
     );
+  });
+
+  // #3133（JOB-039）：响应丢失那次服务端可能已建好单（生产停
+  // pendingPayment）；用户重试沿用同一令牌，去重直接回到原单付款页，
+  // 不会因为换令牌再建一张待付款单。
+  it("首次 publish 已建单（响应丢失）后同令牌重试：跳回原单付款页，库里该令牌只有一张单", async () => {
+    const { route, cookie } = await loginAs(
+      "requester-1",
+      "+64210000001",
+    );
+    // 模拟「生产 + 配齐密钥」：首次 publish 建单后停在 pendingPayment
+    //（个人发布跳付款页，#1012），对应「响应丢失但服务端已建好单」的现场。
+    state.production = true;
+    state.collectionAvailable = true;
+
+    const first = (await route.action(
+      actionArgs(formWithToken(TOKEN), { Cookie: cookie }),
+    )) as Response;
+    expect(first.status).toBe(302);
+    const payPath = first.headers.get("Location") ?? "";
+    expect(payPath).toMatch(/\/pay$/);
+
+    // 响应丢失后的重试：同一个令牌原样再提交一次。
+    const retry = (await route.action(
+      actionArgs(formWithToken(TOKEN), { Cookie: cookie }),
+    )) as Response;
+
+    expect(retry.status).toBe(302);
+    expect(retry.headers.get("Location")).toBe(payPath);
+    // 该令牌只有一张单，网关也只有一个扣款意图（重试不再建单、不再扣款）。
+    expect(await state.repo!.listJobs()).toHaveLength(1);
+    expect(state.gateway!.paymentIntents).toHaveLength(1);
   });
 
   it("别人的令牌：409、响应体不带对方的 jobId、不落库、网关没有新意图", async () => {

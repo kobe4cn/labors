@@ -6,6 +6,8 @@
 // vi.stubEnv）单独放在 requester.address-lookup.config.test.ts。
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { isRouteErrorResponse } from "react-router";
+
 import type { Route } from "./+types/requester.address-lookup";
 import { FakeAddressLookup, InMemoryRepository } from "../core/fakes";
 import type { AddressDetails, AddressSuggestion } from "../core/ports";
@@ -984,5 +986,150 @@ describe("地址片段不写进 console（#441 决定 3 同款）", () => {
         spy.mockRestore();
       }
     }
+  });
+});
+
+// clientAction（#3133，R6 JOB-017）：fetcher 提交的 fetch 失败要按
+// unavailable 降级（无候选、可手填），整页不跳 500。断网（TypeError）、
+// 网关 5xx 的 HTML 解码失败（普通 Error）与上游网关 5xx（status≥500 的
+// Response）都转；服务端的正常结果——400 invalid、403、409——原样
+// 返回或抛出，行为不变。
+describe("/requester/address-lookup clientAction：网络失败按 unavailable 降级", () => {
+  async function loadClientAction() {
+    const { route } = await loadRoutes();
+    return route.clientAction;
+  }
+
+  function clientArgs(
+    serverAction: () => Promise<unknown>,
+  ): Route.ClientActionArgs {
+    return { serverAction } as unknown as Route.ClientActionArgs;
+  }
+
+  /** unavailable 回包的形状与服务端降级一致：data.status、init 200。 */
+  function expectUnavailable(result: unknown) {
+    const actionResult = result as ActionResult;
+    expect(actionResult.init.status).toBe(200);
+    expect(actionResult.data).toEqual({ status: "unavailable" });
+  }
+
+  it("serverAction 抛 TypeError（断网）：返回 unavailable", async () => {
+    const clientAction = await loadClientAction();
+    const result = await clientAction(
+      clientArgs(async () => {
+        throw new TypeError("Failed to fetch");
+      }),
+    );
+    expectUnavailable(result);
+  });
+
+  it("serverAction 抛 503 Response（网关 5xx）：返回 unavailable", async () => {
+    const clientAction = await loadClientAction();
+    const result = await clientAction(
+      clientArgs(async () => {
+        throw new Response("Bad Gateway", { status: 503 });
+      }),
+    );
+    expectUnavailable(result);
+  });
+
+  it("serverAction 抛普通 Error（5xx HTML 解码失败）：返回 unavailable", async () => {
+    const clientAction = await loadClientAction();
+    const result = await clientAction(
+      clientArgs(async () => {
+        throw new Error("Unable to decode turbostream response");
+      }),
+    );
+    expectUnavailable(result);
+  });
+
+  // RR 对 .data 响应 status≥400 且没有 X-Remix-Response 头时抛的是
+  // ErrorResponseImpl（fetchAndDecodeViaTurboStream）：有 status /
+  // statusText / internal / data 字段但既不继承 Error 也不继承 Response，
+  // 上面的 instanceof 分支都接不住，要用 isRouteErrorResponse 判。网关把
+  // 503 的 HTML 页当响应体回来就是这条路。
+  function routeError(status: number): unknown {
+    return {
+      status,
+      statusText: status === 503 ? "Service Unavailable" : "Not Found",
+      internal: false,
+      data: "<html>gateway error page</html>",
+    };
+  }
+
+  it("serverAction 抛 route error 形 503（ErrorResponseImpl）：返回 unavailable", async () => {
+    const shape = routeError(503);
+    // 锁形状与 RR 的判定一致：isRouteErrorResponse 认这个对象。
+    expect(isRouteErrorResponse(shape)).toBe(true);
+    const clientAction = await loadClientAction();
+    const result = await clientAction(
+      clientArgs(async () => {
+        throw shape;
+      }),
+    );
+    expectUnavailable(result);
+  });
+
+  it("serverAction 抛 route error 形 4xx（404）：原样抛出，不转 unavailable", async () => {
+    const shape = routeError(404);
+    expect(isRouteErrorResponse(shape)).toBe(true);
+    const clientAction = await loadClientAction();
+    const thrown = await catchThrown(() =>
+      clientAction(
+        clientArgs(async () => {
+          throw shape;
+        }),
+      ),
+    );
+    expect(thrown).toBe(shape);
+  });
+
+  it("serverAction 返回 400 invalid：原样返回，不转 unavailable", async () => {
+    const clientAction = await loadClientAction();
+    const invalid = {
+      data: { status: "invalid" },
+      init: { status: 400, headers: { "Cache-Control": "private, no-store" } },
+    };
+    const result = await clientAction(clientArgs(async () => invalid));
+    expect(result).toBe(invalid);
+  });
+
+  it("serverAction 抛 403 Response（跨站）：原样抛出，不转 unavailable", async () => {
+    const clientAction = await loadClientAction();
+    const thrown = await catchThrown(() =>
+      clientAction(
+        clientArgs(async () => {
+          throw new Response(null, { status: 403 });
+        }),
+      ),
+    );
+    expect(thrown).toBeInstanceOf(Response);
+    expect((thrown as Response).status).toBe(403);
+  });
+
+  it("serverAction 抛 data 形 409：原样抛出，不转 unavailable", async () => {
+    const clientAction = await loadClientAction();
+    const conflict = { data: null, init: { status: 409 } };
+    const thrown = await catchThrown(() =>
+      clientAction(
+        clientArgs(async () => {
+          throw conflict;
+        }),
+      ),
+    );
+    expect(thrown).toBe(conflict);
+  });
+
+  it("serverAction 抛 4xx Response（404）：原样抛出，不转 unavailable", async () => {
+    const clientAction = await loadClientAction();
+    const thrown = await catchThrown(() =>
+      clientAction(
+        clientArgs(async () => {
+          throw new Response(null, { status: 404 });
+        }),
+      ),
+    );
+    expect(thrown).toBeInstanceOf(Response);
+    expect((thrown as Response).status).toBe(404);
   });
 });

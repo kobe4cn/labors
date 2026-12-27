@@ -11,6 +11,7 @@ import {
   useRouteError,
   useRouteLoaderData,
 } from "react-router";
+import type { ShouldRevalidateFunctionArgs } from "react-router";
 
 import type { Route } from "./+types/root";
 import { roleHomePath } from "./auth/role-home";
@@ -22,6 +23,7 @@ import {
   type Lang,
   type MessageKey,
 } from "./i18n";
+import { isNetworkErrorResult } from "./form-network-error";
 import { getLang } from "./i18n/lang.server";
 import { Button } from "./ui/button";
 import { EmptyState } from "./ui/empty-state";
@@ -45,6 +47,21 @@ export async function loader({ request }: Route.LoaderArgs) {
     homePath,
     loggedIn: user !== undefined,
   };
+}
+
+// 网络中断不重读（#3133，R6 JOB-039 / CHK-014）：叶子路由的 action 中断时
+// clientAction 返回 { networkError: true }，叶子自己的 shouldRevalidate 只
+// 能挡住叶子，root loader（lang / homePath / loggedIn）默认仍会重读，中断
+// 还在时这条 .data GET 也失败、整页跳 500。中断结果一律跳过；其余照默认
+//（登录等 action 之后靠重读更新导航身份，不能动）。
+export function shouldRevalidate({
+  actionResult,
+  defaultShouldRevalidate,
+}: ShouldRevalidateFunctionArgs) {
+  if (isNetworkErrorResult(actionResult)) {
+    return false;
+  }
+  return defaultShouldRevalidate;
 }
 
 // 语言切换器条（#76）：POST 到 /lang 保存偏好（已登录写 users.lang，未登录

@@ -13,10 +13,12 @@
 // 各自的 PageHeader。#836 起顶栏右侧挂通知铃铛（未读数角标），loader 每次
 // 导航都查一次未读数（一条 count 查询，不拉列表、不在进程里缓存——多实例）。
 import { Outlet, useLoaderData, useLocation } from "react-router";
+import type { ShouldRevalidateFunctionArgs } from "react-router";
 import type { Route } from "./+types/worker";
 
 import { requireRole } from "../auth/session.server";
 import { getServerNotifier } from "../core/marketplace.server";
+import { isNetworkErrorResult } from "../form-network-error";
 import { t, type MessageKey } from "../i18n";
 import { getLang } from "../i18n/lang.server";
 import { NotificationBell } from "../ui/notification-bell";
@@ -28,6 +30,21 @@ export async function loader({ request }: Route.LoaderArgs) {
   const lang = await getLang(request);
   const unreadCount = await getServerNotifier().unreadCount(user.id);
   return { lang, unreadCount };
+}
+
+// 网络中断不重读（#3133，R6 CHK-014）：叶子路由（签到页等）的 action
+// 中断时 clientAction 返回 { networkError: true }，叶子自己的
+// shouldRevalidate 只能挡住叶子，本布局 loader（未读数）默认仍会重读，
+// 中断还在时这条 .data GET 也失败、整页跳 500（已选照片全丢）。中断结果
+// 一律跳过；其余照默认（导航时未读数照常刷新）。
+export function shouldRevalidate({
+  actionResult,
+  defaultShouldRevalidate,
+}: ShouldRevalidateFunctionArgs) {
+  if (isNetworkErrorResult(actionResult)) {
+    return false;
+  }
+  return defaultShouldRevalidate;
 }
 
 /** 底栏当前项与页头标题键：布局组件和测试共用同一份判定（#797）。
