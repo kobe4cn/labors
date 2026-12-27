@@ -11,6 +11,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/operator.credential-types";
+import { InMemoryAuditLog } from "../core/audit-log";
 import { InMemoryRepository } from "../core/fakes";
 import { serializeLangCookie } from "../i18n/lang.server";
 import {
@@ -25,6 +26,8 @@ import {
 
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
+  audit: undefined as InstanceType<typeof InMemoryAuditLog> | undefined,
+  tick: 0,
 }));
 
 vi.mock("../db/repository.server", async () => {
@@ -32,6 +35,19 @@ vi.mock("../db/repository.server", async () => {
   return {
     getServerRepository: () => (state.repo ??= new InMemoryRepository()),
     closeServerRepository: async () => {},
+  };
+});
+
+// 审计走内存实现（写法照 operator.audit-log.test.ts）：换掉 PG 单例，
+// 不连库。
+vi.mock("../core/audit-log.server", async () => {
+  const { InMemoryAuditLog } = await import("../core/audit-log");
+  const NOW_MS = Date.parse("2026-12-27T05:00:00Z");
+  return {
+    getServerAuditLog: () =>
+      (state.audit ??= new InMemoryAuditLog({
+        now: () => new Date(NOW_MS + state.tick++ * 1000),
+      })),
   };
 });
 
@@ -137,7 +153,13 @@ async function typeCount(): Promise<number> {
 }
 
 beforeEach(() => {
+  state.tick = 0;
   state.repo = new InMemoryRepository();
+  // 直接建 InMemoryAuditLog（写法照 operator.audit-log.test.ts）：单例
+  // 不能等 getServerAuditLog 首次调用才创建，mock 里的 ??= 与这里共用同一份。
+  state.audit = new InMemoryAuditLog({
+    now: () => new Date(Date.parse("2026-12-27T05:00:00Z") + state.tick++ * 1000),
+  });
 });
 
 describe("/operator/credential-types loader：权限门禁", () => {
@@ -370,6 +392,7 @@ describe("/operator/credential-types action：门禁", () => {
     );
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    expect((await state.audit!.list({}, { page: 1, pageSize: 50 })).rows).toHaveLength(0);
     expect(await state.repo!.getCredentialType("test-first-aid")).toBeUndefined();
   });
 
@@ -387,6 +410,7 @@ describe("/operator/credential-types action：门禁", () => {
     );
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    expect((await state.audit!.list({}, { page: 1, pageSize: 50 })).rows).toHaveLength(0);
   });
 
   it("跨站 POST（新增）：403，且不产生任何副作用（不建行）", async () => {
@@ -404,6 +428,7 @@ describe("/operator/credential-types action：门禁", () => {
 
     expect(caught).toBeInstanceOf(Response);
     expect((caught as Response).status).toBe(403);
+    expect((await state.audit!.list({}, { page: 1, pageSize: 50 })).rows).toHaveLength(0);
     expect(await state.repo!.getCredentialType("test-first-aid")).toBeUndefined();
   });
 
@@ -431,6 +456,7 @@ describe("/operator/credential-types action：门禁", () => {
       );
 
       expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      expect((await state.audit!.list({}, { page: 1, pageSize: 50 })).rows).toHaveLength(0);
     }
     expect(
       (await state.repo!.getCredentialType("electrician"))!.active,
@@ -452,6 +478,7 @@ describe("/operator/credential-types action：门禁", () => {
 
     expect(caught).toBeInstanceOf(Response);
     expect((caught as Response).status).toBe(403);
+    expect((await state.audit!.list({}, { page: 1, pageSize: 50 })).rows).toHaveLength(0);
     expect(
       (await state.repo!.getCredentialType("electrician"))!.active,
     ).toBe(true);
@@ -752,5 +779,111 @@ describe("/operator/credential-types action：畸形请求体（#326）", () => 
     expect(
       await state.repo!.getCredentialType("test-first-aid"),
     ).toBeUndefined();
+  });
+});
+
+// 审计（#3104，ADR 0027）：成功与写库同一事务（内存实现只保留成功后
+// 追加的顺序语义）；审计只记对象 id，不复制配置数值。
+describe("/operator/credential-types action：审计（#3104）", () => {
+  /** 审计记录（发生时刻倒序）：走 vi.mock 换上的 InMemoryAuditLog。 */
+  async function auditRows() {
+    return (await state.audit!.list({}, { page: 1, pageSize: 50 })).rows;
+  }
+
+  it("新增成功：恰好一条 credentialType.create，整条字段与票面一致，不含配置数值", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const response = (await route.action(
+      actionArgs(newForm(), { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const rows = await auditRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].actor).toEqual({ kind: "user", userId: "operator-test" });
+    expect(rows[0].action).toBe("credentialType.create");
+    expect(rows[0].subject).toBeNull();
+    expect(rows[0].object).toEqual({
+      type: "credentialType",
+      id: "test-first-aid",
+    });
+    expect(rows[0].scopeOrganizationId).toBeNull();
+    expect(rows[0].reason).toBeNull();
+  });
+
+  it("停用成功：恰好一条 credentialType.update，object 是该类型 id", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const response = (await route.action(
+      actionArgs(toggleForm("electrician", "deactivate"), { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const rows = await auditRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].actor).toEqual({ kind: "user", userId: "operator-test" });
+    expect(rows[0].action).toBe("credentialType.update");
+    expect(rows[0].subject).toBeNull();
+    expect(rows[0].object).toEqual({ type: "credentialType", id: "electrician" });
+    expect(rows[0].scopeOrganizationId).toBeNull();
+    expect(rows[0].reason).toBeNull();
+  });
+
+  it("启用成功：同样记 credentialType.update 一条", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const response = (await route.action(
+      actionArgs(toggleForm("plumber", "activate"), { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const rows = await auditRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].action).toBe("credentialType.update");
+    expect(rows[0].object).toEqual({ type: "credentialType", id: "plumber" });
+    expect(rows[0].actor).toEqual({ kind: "user", userId: "operator-test" });
+  });
+
+  it("校验失败（400）：审计 0 条", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const result = (await route.action(
+      actionArgs(newForm({ nameEn: "" }), { Cookie: cookie }),
+    )) as { init: { status: number } };
+
+    expect(result.init.status).toBe(400);
+    expect(await auditRows()).toHaveLength(0);
+  });
+
+  it("重复 id：400，不写审计（已有行没动，不算配置变更）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const result = (await route.action(
+      actionArgs(newForm({ id: "electrician" }), { Cookie: cookie }),
+    )) as { init: { status: number } };
+
+    expect(result.init.status).toBe(400);
+    expect(await auditRows()).toHaveLength(0);
+  });
+
+  it("切换不存在的 id（404）：审计 0 条", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs(toggleForm("no-such-type", "deactivate"), {
+          Cookie: cookie,
+        }),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    expect(await auditRows()).toHaveLength(0);
   });
 });
