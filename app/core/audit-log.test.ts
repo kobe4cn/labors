@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { auditLogContract } from "./audit-log-contract";
 import type { AuditAction } from "./audit-log";
-import { InMemoryAuditLog } from "./audit-log";
+import { AUDIT_ACTIONS, FINANCE_AUDIT_ACTIONS, InMemoryAuditLog } from "./audit-log";
 import { FakeClock } from "./fakes/clock";
 
 // InMemoryAuditLog 的合约（PG 侧在 app/db/postgres-repository.test.ts，
@@ -64,5 +64,40 @@ describe("InMemoryAuditLog 时钟注入", () => {
     rows[0]!.occurredAt.setTime(0);
     const again = await log.list({}, { page: 1, pageSize: 10 });
     expect(again.rows[0]!.occurredAt.getTime()).not.toBe(0);
+  });
+});
+
+// 资金类动作集合（#3176，#3107「已决定」节）：审计记录页对 general 运营
+// 按这组码排除，集合内容错了会漏藏或错藏资金记录，逐个码锁死。
+describe("FINANCE_AUDIT_ACTIONS", () => {
+  it("集合内容与数量：清单「资金」节全部 10 个，加 feeRate.schedule、feeRate.revoke、bankAccount.view、payoutFile.export，共 14 个", () => {
+    expect(FINANCE_AUDIT_ACTIONS).toHaveLength(14);
+    expect([...FINANCE_AUDIT_ACTIONS].sort()).toEqual(
+      [
+        "payout.run",
+        "additionalBonus.grant",
+        "payoutLine.recordResult",
+        "payoutBatch.recordResult",
+        "recovery.markCollecting",
+        "recovery.collect",
+        "recovery.writeOff",
+        "gatewayRefund.void",
+        "externalRefund.register",
+        "guaranteeOfflineTransfer.register",
+        "feeRate.schedule",
+        "feeRate.revoke",
+        "bankAccount.view",
+        "payoutFile.export",
+      ].sort(),
+    );
+  });
+
+  it("每个码都在 AUDIT_ACTIONS 清单里，且没有重复", () => {
+    for (const action of FINANCE_AUDIT_ACTIONS) {
+      expect(AUDIT_ACTIONS).toContain(action);
+    }
+    expect(new Set(FINANCE_AUDIT_ACTIONS).size).toBe(
+      FINANCE_AUDIT_ACTIONS.length,
+    );
   });
 });
