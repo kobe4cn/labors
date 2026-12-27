@@ -191,6 +191,12 @@ const zhCN: Record<keyof typeof enCommon, string> = {
   "common.home.description":
     "Worko 为新西兰的发单方与熟练工人牵线搭桥。",
   "common.home.login": "登录",
+  // 通用分页条（#3085）：STR-015/017 服务端分页共用；summary 的三个占位符
+  // 由 Pager 用 fillTemplate 替换。
+  "common.pager.prev": "上一页",
+  "common.pager.next": "下一页",
+  "common.pager.label": "分页",
+  "common.pager.summary": "第 {page} / {pages} 页 · 共 {total} 条",
 };
 
 export default zhCN;
