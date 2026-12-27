@@ -91,4 +91,24 @@ describe("jobsHref", () => {
       "/worker/jobs?sort=distance&view=map",
     );
   });
+
+  // #3089（STR-017 2/2）：page 只有 > 1 才写进 URL，排在 view 之后；
+  // 切换条（jobs-view-toggle）与排序表单都不传 page，天然回到第 1 页。
+  it("page 缺省或 =1：不写进 URL（#3089）", () => {
+    expect(jobsHref({ sort: "start", view: "list" })).toBe("/worker/jobs");
+    expect(jobsHref({ sort: "start", view: "list", page: 1 })).toBe(
+      "/worker/jobs",
+    );
+    expect(jobsHref({ sort: "distance", view: "list", page: 1 })).toBe(
+      "/worker/jobs?sort=distance",
+    );
+  });
+  it("page=2：写在 view 之后（参数顺序 sort、view、page）", () => {
+    expect(jobsHref({ sort: "start", view: "list", page: 2 })).toBe(
+      "/worker/jobs?page=2",
+    );
+    expect(jobsHref({ sort: "distance", view: "map", page: 2 })).toBe(
+      "/worker/jobs?sort=distance&view=map&page=2",
+    );
+  });
 });

@@ -18,9 +18,11 @@ import { RecordingTranslator } from "../core/fakes/translation";
 import { sourceHashOf } from "../core/translation";
 import type { Job } from "../core/ports";
 import { roundDistanceKm } from "../core/distance-rounding";
+import { EQUIPMENT_IDS } from "../core/equipment";
 import { haversineKm } from "../core/geo";
 import { lookupSuburb } from "../core/nz-suburbs";
 import { DEFAULT_TIER_RULES } from "../core/tier";
+import { sortOpenJobs } from "../worker/open-job-sort";
 import { InMemoryIdentityVerificationStore } from "../core/identity-verification";
 import { formatDateTime } from "../i18n/datetime";
 import { countingProxy } from "../test/counting-proxy";
@@ -747,6 +749,235 @@ describe("/worker/jobs loader：可抢列表", () => {
     };
 
     expect(result.rows).toEqual([]);
+  });
+});
+
+// STR-017 2/2（#3089）：loader 接命令层分页（#3088）——?page 生效、每页
+// 30 张；越界页码压回最后一页（返回的 page 是压界后的值）；列表与地图
+// 视图共用同一页 rows；组织名与标题翻译都只处理本页的行；不可见单任何
+// 一页都不出现、不进 total。
+describe("/worker/jobs loader：分页（#3089，STR-017 2/2）", () => {
+  /** 种 count 张可见单：slot 0..count-1，开始时间唯一升序（每 3 小时一张）。 */
+  async function seedVisibleJobs(count: number): Promise<Job[]> {
+    const jobs: Job[] = [];
+    for (let slot = 0; slot < count; slot++) {
+      jobs.push(await seedOpenJob(workerRouteState.repo!, undefined, { slot }));
+    }
+    return jobs;
+  }
+
+  it("seed 70 张可见单：不带参数是第 1 页 30 张（按开始时间升序），total 70、page 1、pageSize 30", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const jobs = await seedVisibleJobs(70);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(jobsLoaderArgs({ Cookie: cookie }))) as {
+      rows: Array<{ id: string }>;
+      page: number;
+      total: number;
+      pageSize: number;
+    };
+
+    expect(result.total).toBe(70);
+    expect(result.page).toBe(1);
+    expect(result.pageSize).toBe(30);
+    expect(result.rows).toHaveLength(30);
+    expect(result.rows.map((row) => row.id)).toEqual(
+      jobs.slice(0, 30).map((job) => job.id),
+    );
+  });
+
+  it("?page=3：返回剩下的 10 张，page 回报 3", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const jobs = await seedVisibleJobs(70);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }, "?page=3"),
+    )) as { rows: Array<{ id: string }>; page: number; total: number };
+
+    expect(result.page).toBe(3);
+    expect(result.total).toBe(70);
+    expect(result.rows).toHaveLength(10);
+    expect(result.rows.map((row) => row.id)).toEqual(
+      jobs.slice(60).map((job) => job.id),
+    );
+  });
+
+  it("?page=999：压回最后一页（第 3 页的 10 张），page 回报 3", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const jobs = await seedVisibleJobs(70);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }, "?page=999"),
+    )) as { rows: Array<{ id: string }>; page: number };
+
+    expect(result.page).toBe(3);
+    expect(result.rows).toHaveLength(10);
+    expect(result.rows.map((row) => row.id)).toEqual(
+      jobs.slice(60).map((job) => job.id),
+    );
+  });
+
+  // 拼页（STR-017：先排序再切页）：?sort=distance 三页的 rows 拼起来与
+  // 全量排序结果一致——没有重叠也没有遗漏。一部分单改到别的 suburb：
+  // 默认全是 Mt Wellington（距离并列时按开始时间兜底），锁不住距离排序
+  // 本身；基准用命令层同一份 sortOpenJobs，距离口径同 jobDistancesKm
+  //（常驻 suburb 中心点到 Job suburb 中心点的 haversine，ADR 0009/0017）。
+  it("?sort=distance：三页拼起来与全量排序一致，没有重叠也没有遗漏", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const suburbs = [
+      "Ōtāhuhu",
+      "Papatoetoe",
+      "Onehunga",
+      "Remuera",
+      "Ponsonby",
+    ] as const;
+    const jobs: Job[] = [];
+    for (let slot = 0; slot < 70; slot++) {
+      const job = await seedOpenJob(workerRouteState.repo!, undefined, {
+        slot,
+      });
+      const suburb = suburbs[slot % suburbs.length];
+      jobs.push(
+        (await workerRouteState.repo!.updateJob({
+          ...job,
+          addressSuburb: suburb,
+        })) as Job,
+      );
+    }
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 基准自检：距离不再是全部并列（否则下面的拼页断言锁不住排序）。
+    const home = lookupSuburb("Ōtāhuhu", "Auckland")!;
+    const entries = jobs.map((job) => ({
+      job,
+      toJobKm: haversineKm(home, lookupSuburb(job.addressSuburb, "Auckland")!),
+    }));
+    expect(new Set(entries.map((entry) => entry.toJobKm)).size).toBeGreaterThan(
+      1,
+    );
+    const baseline = sortOpenJobs(entries, "distance").map(
+      (entry) => entry.job.id,
+    );
+
+    const collected: string[] = [];
+    for (const page of [1, 2, 3]) {
+      const result = (await loader(
+        jobsLoaderArgs({ Cookie: cookie }, `?sort=distance&page=${page}`),
+      )) as { rows: Array<{ id: string }>; page: number };
+      expect(result.page).toBe(page);
+      collected.push(...result.rows.map((row) => row.id));
+    }
+    // 没有遗漏也没有重叠：70 个 id 各出现一次，顺序与全量排序一致。
+    expect(new Set(collected).size).toBe(70);
+    expect(collected).toEqual(baseline);
+  });
+
+  it("?view=map&page=2 与 ?page=2 返回的 rows 相同（列表与地图同一页）", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedVisibleJobs(70);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const list = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }, "?page=2"),
+    )) as { rows: unknown[] };
+    const map = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }, "?view=map&page=2"),
+    )) as { rows: unknown[] };
+
+    expect(map.rows).toEqual(list.rows);
+  });
+
+  it("标题翻译只处理本页：缓存 getMany 1 次，Translator 只收到第 1 页的 30 个标题", async () => {
+    const translator = new RecordingTranslator();
+    workerRouteState.translation.translator = translator;
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    for (let slot = 0; slot < 70; slot++) {
+      await seedOpenJob(workerRouteState.repo!, undefined, {
+        slot,
+        content: {
+          title: `Page job ${slot + 1}`,
+          text: "Fix things",
+          lang: "en",
+        },
+      });
+    }
+    await workerRouteState.repo!.updateUserLang("worker-1", "zh-CN");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(jobsLoaderArgs({ Cookie: cookie }))) as {
+      rows: Array<{ title: string; translatedTitle?: string }>;
+    };
+
+    expect(result.rows).toHaveLength(30);
+    expect(result.rows.map((row) => row.translatedTitle)).toEqual(
+      result.rows.map((row) => `[zh-CN] ${row.title}`),
+    );
+    // 只翻译本页：Translator 收到的恰好是第 1 页的标题（第 31 张起的
+    // 「Page job 31」一个都不出现），已有译文一次批量读。
+    expect(translator.calls.map((call) => call.text)).toEqual(
+      result.rows.map((row) => row.title),
+    );
+    expect(workerRouteState.translation.cache!.getManyCalls).toBe(1);
+  });
+
+  it("不可见单任何一页都不出现：Category 不匹配与被 Block 的单不进 total、不占页", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const jobs = await seedVisibleJobs(70);
+    // 不可见 1：Category 不匹配——资料收窄到 general-repair（可见单的
+    // Category），gardening 的单不可见。
+    await workerRouteState.repo!.saveWorkerProfile({
+      userId: "worker-1",
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      categoryIds: ["general-repair"],
+      equipment: [...EQUIPMENT_IDS],
+    });
+    const wrongCategory = await seedOpenJob(
+      workerRouteState.repo!,
+      snapshotOfPreset("gardening"),
+      { slot: 70 },
+    );
+    // 不可见 2：requester-2 的单，发单方标 Block（其余可见条件都满足）。
+    const blocked = await seedOpenJob(workerRouteState.repo!, undefined, {
+      requesterId: "requester-2",
+      slot: 71,
+    });
+    await workerRouteState.repo!.setRequesterMark(
+      "requester-2",
+      "worker-1",
+      "block",
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 两张不可见单的开始时间都在所有可见单之后：按开始时间它们会排在
+    // 第 3 页——total 仍是 70、第 3 页恰好是可见单的最后 10 张，说明
+    // 不可见单既不进计数也不占页。
+    for (const query of ["", "?page=2", "?page=3"]) {
+      const result = (await loader(
+        jobsLoaderArgs({ Cookie: cookie }, query),
+      )) as { rows: Array<{ id: string }>; total: number };
+      expect(result.total).toBe(70);
+      expect(result.rows.map((row) => row.id)).not.toContain(wrongCategory.id);
+      expect(result.rows.map((row) => row.id)).not.toContain(blocked.id);
+    }
+    const last = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }, "?page=3"),
+    )) as { rows: Array<{ id: string }> };
+    expect(last.rows).toHaveLength(10);
+    expect(last.rows.map((row) => row.id)).toEqual(
+      jobs.slice(60).map((job) => job.id),
+    );
   });
 });
 

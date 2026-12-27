@@ -30,7 +30,7 @@ import { lookupSuburb } from "../app/core/nz-suburbs";
 import { t, type Lang } from "../app/i18n";
 import { formatDistanceKm } from "../app/i18n/distance-format";
 import { repo } from "./support/db";
-import { cancelE2eJob, publishE2eJob } from "./support/flow";
+import { cancelE2eJob, publishE2eJobStartingSoon } from "./support/flow";
 import { chooseJobSort } from "./support/job-toolbar";
 import {
   assertNoCoordinateLeak,
@@ -167,9 +167,12 @@ test.beforeAll(async ({ browser }) => {
     categoryIds: PRESET_CATEGORIES.map((category) => category.id),
     equipment: [...EQUIPMENT_IDS],
   });
-  mwJobId = (await publishE2eJob(REQUESTER.id, MW_JOB_TITLE)).id;
+  // 抢单页分页后（#3089，一页 30 张，默认按开始时间，距离相同也按开始
+  // 时间）：本文件要停在第 1 页（本页按距离重排），发开始时间约 1 小时
+  // 后的单排到第 1 页。
+  mwJobId = (await publishE2eJobStartingSoon(REQUESTER.id, MW_JOB_TITLE)).id;
   otaJobId = (
-    await publishE2eJob(REQUESTER.id, OTA_JOB_TITLE, "general-repair", undefined, undefined, {
+    await publishE2eJobStartingSoon(REQUESTER.id, OTA_JOB_TITLE, "general-repair", {
       suburb: "Ōtāhuhu",
       city: "Auckland",
     })

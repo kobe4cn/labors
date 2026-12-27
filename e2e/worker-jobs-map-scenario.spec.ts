@@ -37,7 +37,6 @@ import {
   type TestInfo,
 } from "@playwright/test";
 
-import { PRESET_CATEGORIES } from "../app/core/category";
 import { roundDistanceKm } from "../app/core/distance-rounding";
 import { EQUIPMENT_IDS } from "../app/core/equipment";
 import { haversineKm, type LatLng } from "../app/core/geo";
@@ -81,6 +80,8 @@ const REQUESTER = {
 const GREENLANE_A_TITLE = "E2E map 2448 Greenlane job A";
 const GREENLANE_B_TITLE = "E2E map 2448 Greenlane job B";
 const PAPATOETOE_TITLE = "E2E map 2448 Papatoetoe job";
+/** 本文件专用 Category（e2e 别处不用，见 beforeAll 的 saveWorkerProfile）。 */
+const ISOLATED_CATEGORY = "assembly-install";
 /** 取货门牌（support/flow.ts 固定值）：Grab 前不进 Worker 视图（#164）。 */
 const PICKUP_STREET = "1 Smoke Test Lane";
 
@@ -257,13 +258,18 @@ test.beforeAll(async ({ browser }) => {
   if ((await repo.getUser(REQUESTER.id)) === undefined) {
     await repo.createUser(REQUESTER);
   }
-  // 常驻 Ōtāhuhu、全 Category / Equipment、半径 50：三张单都在列表里。
+  // 常驻 Ōtāhuhu、全 Equipment、半径 50：三张单都在列表里。抢单页分页后
+  // （#3089，一页 30 张）共用库里别的 spec 的单（默认 Mount Wellington，
+  // 离 Ōtāhuhu 更近）会把本文件的单挤出按距离排序的第 1 页，顺序与
+  // 「给定位后本页重排」就测不成：本 Worker 只选 e2e 别处不用的
+  // assembly-install（与 general-repair 同属 Repair & install 大类，标注
+  // 文案不变），三张单也发这个 Category，列表里只有本文件的单。
   await repo.saveWorkerProfile({
     userId: WORKER.id,
     homeSuburb: "Ōtāhuhu",
     homeCity: "Auckland",
     radiusKm: 50,
-    categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+    categoryIds: [ISOLATED_CATEGORY],
     equipment: [...EQUIPMENT_IDS],
   });
   const greenlaneAddress = { suburb: "Greenlane", city: "Auckland" };
@@ -271,7 +277,7 @@ test.beforeAll(async ({ browser }) => {
     await publishE2eJob(
       REQUESTER.id,
       GREENLANE_A_TITLE,
-      "general-repair",
+      ISOLATED_CATEGORY,
       undefined,
       undefined,
       greenlaneAddress,
@@ -281,7 +287,7 @@ test.beforeAll(async ({ browser }) => {
     await publishE2eJob(
       REQUESTER.id,
       GREENLANE_B_TITLE,
-      "general-repair",
+      ISOLATED_CATEGORY,
       undefined,
       undefined,
       greenlaneAddress,
@@ -291,7 +297,7 @@ test.beforeAll(async ({ browser }) => {
     await publishE2eJob(
       REQUESTER.id,
       PAPATOETOE_TITLE,
-      "general-repair",
+      ISOLATED_CATEGORY,
       undefined,
       undefined,
       { suburb: "Papatoetoe", city: "Auckland" },
@@ -441,7 +447,7 @@ test("地图（en，390×844）：聚合点 2 / 1、署名可见、瓦片全拦�
   // 底图真的请求了瓦片，并被拦下（不访问外网）。
   await expect.poll(() => tileRequests).toBeGreaterThan(tilesBefore);
 
-  // 聚合点（#2724）：Greenlane 两张单（general-repair）聚成单类标注、
+  // 聚合点（#2724）：Greenlane 两张单（同一 Category）聚成单类标注、
   // 右上角数量角标「2」；Papatoetoe 一张单没有数字，只显示大类图标。
   const greenlaneCluster = frame.getByRole("img", {
     name: EN.greenlaneMarker,
