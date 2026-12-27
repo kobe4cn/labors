@@ -27227,7 +27227,7 @@ test.describe.serial("主链路", () => {
     //   （claim.workerId，没有显示名时显示 id），对象 warrantyClaim <claimId>，
     //    范围 Platform，理由 —。
     await openAuditLogFromNav(operator);
-    const originalWorker = `${claimWorker.id} (${claimWorker.id})`;
+    const originalWorker = claimWorker.id; // 没有显示名时只显示 id（#3246 起名字等于 id 不重复括注）
     const submittedRow = warrantyAuditRow(
       operator,
       claim.id,
