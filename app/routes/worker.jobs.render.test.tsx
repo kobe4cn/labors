@@ -1550,14 +1550,14 @@ describe("/worker/jobs 渲染：分页条（#3089，STR-017 2/2）", () => {
   });
 
   it("排序下拉的 GET 表单没有 page 字段：切排序回到第 1 页", () => {
-    const html = renderPagedJobs(ROWS, "en", "distance", "list", PAGE_2);
+    const html = renderPagedJobs(ROWS, "en", "distance", "map", PAGE_2);
 
     // GET 表单整体替换 URL 参数：表单里没有 page 字段，提交后自然回到
-    // 第 1 页。先断言表单与 hidden view 存在（否定断言不空过，#1101）。
+    // 第 1 页。渲染地图视图第 2 页：表单带着 hidden view 字段（保留视图），
+    // 却不带 page 字段。先断言表单与 hidden view 存在（否定断言不空过，#1101）。
     const forms = formTags(html).filter((tag) => tag.includes('method="get"'));
     expect(forms).toHaveLength(1);
-    const viewInputs = inputTagsByName(html, "view");
-    expect(viewInputs).toEqual([]);
+    expect(inputTagsByName(html, "view")).toHaveLength(1);
     expect(inputTagsByName(html, "page")).toEqual([]);
   });
 });
