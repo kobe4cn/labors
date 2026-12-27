@@ -1192,6 +1192,14 @@ describe("jobLedgerRows：质保（warranty claim）分录", () => {
         from: "GUARANTEE",
         to: "REQUESTER:r-1",
         amount: 5000,
+        // R5-19 起的新格式：不带「 by operator 」（#3037 派发票靠它区分存量）
+        memo: "Guarantee payout for warranty claim claim-1",
+      }),
+      entry({
+        id: "w-guarantee-legacy",
+        from: "GUARANTEE",
+        to: "REQUESTER:r-1",
+        amount: 5000,
         memo: "Guarantee payout for warranty claim claim-1 by operator op-7",
       }),
       entry({
@@ -1215,10 +1223,17 @@ describe("jobLedgerRows：质保（warranty claim）分录", () => {
     expect(rows.map((row) => row.typeKey)).toEqual([
       "warrantyRepairFee",
       "warrantyGuarantee",
+      "warrantyGuarantee",
       "warrantyRecovery",
       "warrantyRecovery",
     ]);
-    expect(rows.map((row) => row.rawMemo)).toEqual([null, null, null, null]);
+    expect(rows.map((row) => row.rawMemo)).toEqual([
+      null,
+      null,
+      null,
+      null,
+      null,
+    ]);
     const serialized = JSON.stringify(rows);
     expect(serialized).not.toContain("worker-9");
     expect(serialized).not.toContain("op-7");
@@ -1305,6 +1320,16 @@ describe("ledgerAccountKind / jobLedgerTypeKey：映射表", () => {
     expect(jobLedgerTypeKey("Acceptance")).toBe("acceptance");
     expect(jobLedgerTypeKey("Dispute: Pay Worker")).toBe("dispute");
     expect(jobLedgerTypeKey("Top-up Secured Amount")).toBe("topUp");
+    // 新格式（R5-19）不带「 by operator 」仍归 warrantyGuarantee；带它的
+    // 存量分录同样按前缀归（#3037 派发票只认新格式）
+    expect(
+      jobLedgerTypeKey("Guarantee payout for warranty claim claim-1"),
+    ).toBe("warrantyGuarantee");
+    expect(
+      jobLedgerTypeKey(
+        "Guarantee payout for warranty claim claim-1 by operator op-7",
+      ),
+    ).toBe("warrantyGuarantee");
     expect(jobLedgerTypeKey("Guarantee payout")).toBe("other");
     expect(jobLedgerTypeKey("Payout")).toBe("other");
     expect(jobLedgerTypeKey("")).toBe("other");
