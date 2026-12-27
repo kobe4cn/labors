@@ -1797,6 +1797,29 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，en）", () => {
     ).toBeTruthy();
   });
 
+  // #3254：魔数认不出（伪装 image/png 的文本）→ notImage，文案与
+  // Credential 的 photoNotImage 一致，不再是含糊的「照片字段无效」。
+  it("打回的 400（photo notImage，en）：照片字段显示 JPG/PNG/WebP/HEIC 文案，不是「照片字段无效」（#3254）", () => {
+    const html = renderDetail(PENDING, "en", {
+      fieldErrors: { photo: "notImage" },
+    });
+
+    expect(html).toContain(
+      "The file must be a JPG, PNG, WebP or HEIC image.",
+    );
+    expect(html).not.toContain("The photo field is invalid.");
+    expect(html.match(/aria-invalid="true"/g)).toHaveLength(1);
+  });
+
+  it("打回的 400（photo notImage，zh-CN）：照片字段显示中文新文案（#3254）", () => {
+    const html = renderDetail(PENDING, "zh-CN", {
+      fieldErrors: { photo: "notImage" },
+    });
+
+    expect(html).toContain("文件必须是 JPG、PNG、WebP 或 HEIC 图片。");
+    expect(html).not.toContain("照片字段无效。");
+  });
+
   it("打回的 409（conflict + intent=reject）：显示打回专用冲突文案，不是 accept 的（#768）", () => {
     const html = renderDetail(PENDING, "en", {
       conflict: true,

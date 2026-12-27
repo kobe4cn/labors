@@ -17743,8 +17743,8 @@ test.describe.serial("主链路", () => {
 
     // #3136（ACC-015，票面 Browser check 1）：内容是纯文本、文件名 x.png、
     // Content-Type 伪装成 image/png 的照片，服务端按魔数认不出 → 400，
-    // 页面停在打回表单、照片字段显示 invalid 提示，Assignment 仍是
-    // evidenceSubmitted、没有打回记录。
+    // 页面停在打回表单、照片字段显示 notImage 提示（#3254），Assignment
+    // 仍是 evidenceSubmitted、没有打回记录。
     await page.locator('input[name="photos"]').setInputFiles([
       {
         name: "x.png",
@@ -17760,7 +17760,9 @@ test.describe.serial("主链路", () => {
     await rejectButton.click();
     expect((await fakeRejected).status()).toBe(400);
     await expect(
-      page.getByText("The photo field is invalid.", { exact: true }),
+      page.getByText("The file must be a JPG, PNG, WebP or HEIC image.", {
+        exact: true,
+      }),
     ).toBeVisible();
     await expect(rejectButton).toBeVisible();
     const afterFake = await pool.query<{

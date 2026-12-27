@@ -3588,7 +3588,7 @@ describe("/requester/jobs/:jobId action：打回（#768）", () => {
         );
         return fd;
       },
-      code: "invalid",
+      code: "notImage",
     },
   ])("照片 $label：400 photo $code，不调 Core（状态不推进、rejections 空）", async ({ build, code }) => {
     const { requesterJobDetail, job, assignment, cookie } =

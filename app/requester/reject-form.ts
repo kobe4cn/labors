@@ -13,7 +13,7 @@ import { collectPhotos, loadCheckedPhotos } from "../worker/evidence-form";
 /** 打回 400 的字段错误码：photo 与完工证据同一套（collectPhotos）。 */
 export interface RejectFieldErrors {
   reason?: "required" | "invalidCharacters" | "tooLong";
-  photo?: "required" | "invalid" | "tooMany" | "tooLarge";
+  photo?: "required" | "invalid" | "notImage" | "tooMany" | "tooLarge";
 }
 
 /**
@@ -50,10 +50,12 @@ export async function parseRejectForm(
     return { ok: false, fieldErrors };
   }
   // 字节过魔数校验（ACC-015）：认不出图片类型（含伪装 Content-Type 的
-  // 文本）整单 400，不进 Core 命令。
+  // 文本）整单 400，不进 Core 命令。错误码从 loadCheckedPhotos 原样透传
+  //（notImage，#3254）——与字符串条目的 invalid（collectPhotos 拦下）区分，
+  // 前者提示换图片文件，后者文案不变。
   const loaded = await loadCheckedPhotos(photos.files);
   if ("error" in loaded) {
-    fieldErrors.photo = "invalid";
+    fieldErrors.photo = loaded.error;
     return { ok: false, fieldErrors };
   }
   return { ok: true, reason: reasonParsed.text, photos: loaded.photos };
