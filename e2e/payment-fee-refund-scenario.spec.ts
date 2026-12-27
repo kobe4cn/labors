@@ -31,15 +31,31 @@
 // 派发、从登记页消失——必须先看登记页、再推进退款并断言桩（#2309 用例
 // 同款顺序）。桩记录跨用例累积：建意图金额先取基线再按增量断言；退款
 // 请求按分录 id 过滤，只断言本单的。
-import { expect, test, type Page } from "@playwright/test";
+//
+// #3020（R5-01，只改展示不改金额）：Grab 前取消弹窗按元素断言三项全退
+// 行 + 退款合计行（合计＝三项之和）；另建第二张单走「Worker 带定位签到
+// 后取消」——部分退款路径，弹窗与取消后金额卡列「Payment Fee (not
+// refunded)」NZ$3.70、没有合计行。两台验收机型（iPhone 15 393×852 DPR 3、
+// Pixel 8 412×915 DPR 2.625，机型表与截图写法同
+// refund-registration-mobile 的 DEVICES + takeShot）各截一张取消弹窗、
+// 一张退款卡（终态 Refunded 卡，含退款合计行）：登录态存 storageState，
+// 设备 context 用同登录态另开，不重复发码。
+import { expect, test, type Locator, type Page, type TestInfo } from "@playwright/test";
 
 import type { LedgerEntry } from "../app/core/ledger";
 import { advanceRefunds, marketplace, repo } from "./support/db";
-import { cancelE2eJob, publishE2eJob } from "./support/flow";
+import {
+  cancelE2eJob,
+  checkIn,
+  grab,
+  publishE2eJob,
+  publishE2eJobWithOpenWindow,
+} from "./support/flow";
 import {
   stubPaymentIntentAmounts,
   stubRefundRequests,
 } from "./support/external-api-stub";
+import { pngSize } from "./support/job-map";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
 
@@ -51,12 +67,51 @@ if (PAYMENT_BASE_URL === undefined) {
 }
 
 const JOB_TITLE = "E2E payment fee refund scenario job";
+const CHECKIN_JOB_TITLE = "E2E payment fee refund check-in cancel job";
 const REQUESTER_PHONE = "+64210029680";
 const FINANCE_OPERATOR_PHONE = "+64210029681";
+// #3020 签到后取消用的现建 Worker（号段不与别的 spec 共用，见文件头）。
+const WORKER_PHONE = "+64210029682";
+
+/** #3020 验收的两台手机（写法同 refund-registration-mobile）。 */
+type Viewport = { width: number; height: number };
+const DEVICES = [
+  { key: "iphone15", viewport: { width: 393, height: 852 }, dpr: 3 },
+  { key: "pixel8", viewport: { width: 412, height: 915 }, dpr: 2.625 },
+] as const;
 
 /** 金额在界面上的文案（Money 组件：NZ$ 加两位小数，zh-CN 同格式）。 */
 function nzd(cents: number): string {
   return `NZ$${(cents / 100).toFixed(2)}`;
+}
+
+/** 金额行的整行断言：label 与金额（Money）之间有空白，$ . 需转义。 */
+function rowRegex(label: string, cents: number): RegExp {
+  return new RegExp(`${label}\\s*${nzd(cents).replace(/[$.]/g, "\\$&")}`);
+}
+
+/** 手机视口截图（写法同 refund-registration-mobile 的 takeShot）：按机型
+ * 命名存进 test-results 并挂成附件，断言尺寸是机型视口对应的物理像素。 */
+async function takeShot(
+  testInfo: TestInfo,
+  name: string,
+  page: Page,
+  viewport: Viewport,
+  dpr: number,
+  focus: Locator,
+): Promise<void> {
+  const file = testInfo.outputPath(name);
+  await focus.scrollIntoViewIfNeeded();
+  await expect(focus).toBeInViewport();
+  await page.screenshot({ path: file });
+  const size = await pngSize(file);
+  // 物理像素 = 视口 × DPR（同 refund-registration-mobile）。
+  expect(size.width, name).toBe(Math.round(viewport.width * dpr));
+  expect(size.height, name).toBe(Math.round(viewport.height * dpr));
+  await testInfo.attach(name.replace(/\.png$/, ""), {
+    path: file,
+    contentType: "image/png",
+  });
 }
 
 /** 这张 Job 在账本里 memo 对应的那条分录（先断言恰好一条，#2309 同款）。 */
@@ -126,7 +181,7 @@ async function restoreOpenPhase(
 
 test("场景：加价补付含支付手续费，Grab 前取消，退款含支付手续费，财务在登记页看到「支付手续费」行（#2880、#2968）", async ({
   browser,
-}) => {
+}, testInfo) => {
   // 建号查重再插（理由见文件头）。
   if ((await repo.getUserByPhone(REQUESTER_PHONE)) === undefined) {
     await repo.createUser({
@@ -143,9 +198,14 @@ test("场景：加价补付含支付手续费，Grab 前取消，退款含支付
       operatorPermission: "finance",
     });
   }
+  // #3020：签到后取消用的 Worker，同样查重再插。
+  if ((await repo.getUserByPhone(WORKER_PHONE)) === undefined) {
+    await repo.createUser({ phone: WORKER_PHONE, role: "worker" });
+  }
 
   const openPhaseSnapshot = await compressOpenPhase();
   let jobId: string | undefined;
+  let checkInJobId: string | undefined;
   // Requester 的 context 指到收款实例（加价、付款都在它上面）；财务
   // Operator 用主服务（默认 baseURL）看登记页。
   const requesterContext = await browser.newContext({
@@ -262,6 +322,57 @@ test("场景：加价补付含支付手续费，Grab 前取消，退款含支付
     await expect(
       dialog.getByRole("heading", { name: "Cancel this job" }),
     ).toBeVisible();
+    // #3020：弹窗逐行列全退三项 + 退款合计行——Job price / Service Fee /
+    // Payment Fee (refunded) / Refund total 恰好四行，合计＝三项之和（150.00 +
+    // 7.50 + 4.85 = 162.35）。行容器是弹窗正文里唯一的
+    // div.mt-2.flex.flex-col（ConfirmDialog 的外壳也是 div.mt-2，要避开）。
+    const dialogRows = dialog.locator("div.mt-2.flex.flex-col > div");
+    await expect(dialogRows).toHaveCount(4);
+    await expect(dialogRows.locator(":scope > span:first-child")).toHaveText([
+      "Job price",
+      "Service Fee",
+      "Payment Fee (refunded)",
+      "Refund total",
+    ]);
+    await expect(dialogRows).toHaveText([
+      rowRegex("Job price", 15_000),
+      rowRegex("Service Fee", 750),
+      rowRegex("Payment Fee \\(refunded\\)", 485),
+      rowRegex("Refund total", 16_235),
+    ]);
+
+    // #3020 验收：两台机型各截一张取消弹窗（登录态存 storageState 给设备
+    // context 复用；弹窗不在这里确认，截图后关设备 context，回主流程确认
+    // 取消）。
+    const requesterStorageState = await requesterContext.storageState();
+    for (const device of DEVICES) {
+      const deviceContext = await browser.newContext({
+        viewport: device.viewport,
+        deviceScaleFactor: device.dpr,
+        storageState: requesterStorageState,
+        baseURL: PAYMENT_BASE_URL,
+      });
+      try {
+        const devicePage = await deviceContext.newPage();
+        await devicePage.goto(`/requester/jobs/${job.id}`);
+        await devicePage.getByRole("button", { name: "Cancel job" }).click();
+        const deviceDialog = devicePage.getByRole("dialog");
+        await expect(
+          deviceDialog.getByRole("heading", { name: "Cancel this job" }),
+        ).toBeVisible();
+        await takeShot(
+          testInfo,
+          `payment-fee-refund-3020-cancel-dialog-${device.key}.png`,
+          devicePage,
+          device.viewport,
+          device.dpr,
+          deviceDialog.getByRole("heading", { name: "Cancel this job" }),
+        );
+      } finally {
+        await deviceContext.close();
+      }
+    }
+
     await dialog.getByRole("button", { name: "Cancel job" }).click();
     const processingHeading = requesterPage.getByRole("heading", {
       name: "Refund processing",
@@ -269,8 +380,8 @@ test("场景：加价补付含支付手续费，Grab 前取消，退款含支付
     });
     await expect(processingHeading).toHaveCount(1);
     // 退款卡三行（#2996，ADR 0033）：工单价格、Service Fee、支付手续费
-    // 各一行，金额是三条退款分录的净额；照旧不加合计行（ADR 0004、
-    // #783）——行数恰好 3。
+    // 各一行，金额是三条退款分录的净额；三项全退都在途，分项下再加一行
+    // 退款合计（#3020），等于三项之和 162.35——行数恰好 4。
     const processingRows = processingHeading
       .locator("..")
       .locator(":scope > div > div");
@@ -278,11 +389,13 @@ test("场景：加价补付含支付手续费，Grab 前取消，退款含支付
       "Job price",
       "Service Fee",
       "Payment Fee",
+      "Refund total",
     ]);
     await expect(processingRows).toHaveText([
       new RegExp(`Job price\\s*${nzd(15_000).replace(/[$.]/g, "\\$&")}`),
       new RegExp(`Service Fee\\s*${nzd(750).replace(/[$.]/g, "\\$&")}`),
       new RegExp(`Payment Fee\\s*${nzd(485).replace(/[$.]/g, "\\$&")}`),
+      new RegExp(`Refund total\\s*${nzd(16_235).replace(/[$.]/g, "\\$&")}`),
     ]);
 
     // ---- 账本三条退款分录：价格 15000、Service Fee 750、支付手续费
@@ -303,6 +416,87 @@ test("场景：加价补付含支付手续费，Grab 前取消，退款含支付
     expect(
       securedRefund.amount + feeRefund.amount + paymentFeeRefund.amount,
     ).toBe(paidTotal);
+
+    // ---- #3020 第二张单：Worker 带定位签到后取消——部分退款路径。弹窗
+    // 与取消后金额卡都要列「Payment Fee (not refunded)」NZ$3.70（120 的
+    // 2.7% 取 3.40 加固定 0.30），没有退款合计行（Call-out Fee 4000 是
+    // general-repair 的品类预设：120 − 40 = 80 退回）----
+    const checkInJob = await publishE2eJobWithOpenWindow(
+      requester.id,
+      CHECKIN_JOB_TITLE,
+    );
+    checkInJobId = checkInJob.id;
+    const checkInWorker = (await repo.getUserByPhone(WORKER_PHONE))!;
+    const checkInAssignment = await grab(checkInWorker.id, checkInJob.id);
+    // Call-out Fee 只给签到时刻落在 Time Window 内的签到：开放窗口单的
+    // start 在 3 秒后，等真实墙钟越过再签到（main-flow 免责退出用例同款）。
+    await expect
+      .poll(() => Date.now())
+      .toBeGreaterThan(checkInJob.timeWindow.start.getTime());
+    await checkIn(checkInWorker.id, checkInAssignment.id, {
+      lat: -36.8487,
+      lng: 174.7636,
+      accuracyM: 10,
+      capturedAt: new Date(),
+    });
+    await requesterPage.goto(`/requester/jobs/${checkInJob.id}`);
+    await requesterPage.getByRole("button", { name: "Cancel job" }).click();
+    const checkInDialog = requesterPage.getByRole("dialog");
+    await expect(
+      checkInDialog.getByRole("heading", { name: "Cancel this job" }),
+    ).toBeVisible();
+    await expect(
+      checkInDialog.getByText(
+        "The worker has checked in within the Time Window with location. Cancelling will pay the Call-out Fee for the visit to the worker and refund the rest; the Service Fee and Payment Fee are not refunded:",
+      ),
+    ).toBeVisible();
+    // 恰好四行：Call-out Fee / Job price refunded / Service Fee (not
+    // refunded) / Payment Fee (not refunded)——行数本身断言了没有合计行。
+    const checkInDialogRows = checkInDialog.locator(
+      "div.mt-2.flex.flex-col > div",
+    );
+    await expect(checkInDialogRows).toHaveCount(4);
+    await expect(
+      checkInDialogRows.locator(":scope > span:first-child"),
+    ).toHaveText([
+      "Call-out Fee (paid to worker)",
+      "Job price refunded",
+      "Service Fee (not refunded)",
+      "Payment Fee (not refunded)",
+    ]);
+    await expect(checkInDialogRows).toHaveText([
+      rowRegex("Call-out Fee \\(paid to worker\\)", 4_000),
+      rowRegex("Job price refunded", 8_000),
+      rowRegex("Service Fee \\(not refunded\\)", 600),
+      rowRegex("Payment Fee \\(not refunded\\)", 370),
+    ]);
+    await expect(checkInDialog).not.toContainText("Refund total");
+
+    // 确认取消：取消后金额卡与弹窗一致——同一行「Payment Fee (not
+    // refunded)」NZ$3.70，没有合计行（部分退款路径不加合计，#3020）。
+    await checkInDialog.getByRole("button", { name: "Cancel job" }).click();
+    const checkInAmountsCard = requesterPage
+      .getByText("Amounts after cancelling", { exact: true })
+      .locator("..");
+    await expect(checkInAmountsCard).toBeVisible();
+    // 行定位与上面 Refund processing 卡同一写法：标题的父级是 Card 根，
+    // :scope > div > div 恰好是金额行。
+    const checkInCardRows = checkInAmountsCard.locator(":scope > div > div");
+    await expect(
+      checkInCardRows.locator(":scope > span:first-child"),
+    ).toHaveText([
+      "Job price refund processing",
+      "Call-out Fee (paid to worker)",
+      "Service Fee (not refunded)",
+      "Payment Fee (not refunded)",
+    ]);
+    await expect(checkInCardRows).toHaveText([
+      rowRegex("Job price refund processing", 8_000),
+      rowRegex("Call-out Fee \\(paid to worker\\)", 4_000),
+      rowRegex("Service Fee \\(not refunded\\)", 600),
+      rowRegex("Payment Fee \\(not refunded\\)", 370),
+    ]);
+    await expect(checkInAmountsCard).not.toContainText("Refund total");
 
     // ---- 财务 Operator：主服务登录进详情，切中文，从「登记网关外退款」
     //（只在财务权限显示的入口）进登记页 ----
@@ -357,17 +551,69 @@ test("场景：加价补付含支付手续费，Grab 前取消，退款含支付
     expect(await stubRefundTotalFor(securedRefund.id)).toBe(15_000);
     expect(await stubRefundTotalFor(feeRefund.id)).toBe(750);
     expect(await stubRefundTotalFor(paymentFeeRefund.id)).toBe(485);
+
+    // ---- #3020 验收：推进退款后第一张单的退款卡是终态 Refunded 卡
+    // （三行 + 退款合计行），两台机型各截一张（登录态同上复用）----
+    for (const device of DEVICES) {
+      const deviceContext = await browser.newContext({
+        viewport: device.viewport,
+        deviceScaleFactor: device.dpr,
+        storageState: requesterStorageState,
+        baseURL: PAYMENT_BASE_URL,
+      });
+      try {
+        const devicePage = await deviceContext.newPage();
+        await devicePage.goto(`/requester/jobs/${job.id}`);
+        const refundedHeading = devicePage.getByRole("heading", {
+          name: "Refunded",
+          exact: true,
+        });
+        await expect(refundedHeading).toBeVisible();
+        // 改过价（120→150）的单：发布时金额卡只列发布时三项，不显示
+        // 合计行（#3020 人工决定：三项之和不含 Top-up，既不是实付也不是
+        // 退款合计）；全页唯一的「Refund total」在 Refunded 卡，等于实际
+        // 退款 16235（#3020 浏览器验收）。
+        const publishCard = devicePage
+          .getByRole("heading", { name: "Amount at publish", exact: true })
+          .locator("..");
+        await expect(publishCard).toContainText("Payment Fee");
+        await expect(publishCard).not.toContainText("Total paid");
+        await expect(publishCard).not.toContainText("Refund total");
+        await expect(
+          devicePage.getByText("Refund total", { exact: true }),
+        ).toHaveCount(1);
+        await expect(refundedHeading.locator("..")).toContainText(
+          rowRegex("Refund total", 16_235),
+        );
+        await takeShot(
+          testInfo,
+          `payment-fee-refund-3020-refund-card-${device.key}.png`,
+          devicePage,
+          device.viewport,
+          device.dpr,
+          // 对准整张 Refunded 卡（含退款合计行）：只对准标题时 Pixel 8
+          // 视口里看不到合计行。
+          refundedHeading.locator(".."),
+        );
+      } finally {
+        await deviceContext.close();
+      }
+    }
   } finally {
     await operatorContext.close();
     await requesterContext.close();
     await restoreOpenPhase(openPhaseSnapshot);
-    // 仍 open 的单取消，不留在所有 Worker 的可抢列表里（写法同
-    // top-up-walkthrough）。
-    if (jobId !== undefined) {
+    // 仍没取消的单取消掉，不留在所有 Worker 的可抢列表里（写法同
+    // top-up-walkthrough）：第一张单（Grab 前取消）只可能停在 open，
+    // 第二张单（签到后取消）失败时可能停在 open / grabbed，都能取消。
+    for (const id of [jobId, checkInJobId]) {
+      if (id === undefined) {
+        continue;
+      }
       try {
-        const current = await repo.getJob(jobId);
-        if (current?.status === "open") {
-          await cancelE2eJob(requester.id, jobId);
+        const current = await repo.getJob(id);
+        if (current?.status === "open" || current?.status === "grabbed") {
+          await cancelE2eJob(requester.id, id);
         }
       } catch (error) {
         console.error(`还原 Job 失败：${String(error)}`);
