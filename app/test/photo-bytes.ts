@@ -4,21 +4,26 @@
 // 占位图同一张）；WebP / HEIC / HEIF 只有文件头——识别只看开头的字节，
 // 样本不需要能解码。文件名不带 .test：vitest 的 include 和门槛的
 // testFile 正则都按 *.test.* / *.spec.* 识别测试文件，这个文件只是被
-// 测试文件 import（同 malicious-inputs.ts）。
-function ascii(text: string): Uint8Array {
+// 测试文件 import（同 malicious-inputs.ts）。返回类型都标成
+// Uint8Array<ArrayBuffer>：夹具要能直接进 new File([...])（BlobPart 只收
+// ArrayBuffer 视图），TextEncoder.encode 这类 API 的默认泛型是
+// ArrayBufferLike，不标会在每个测试文件里各报一遍。
+function ascii(text: string): Uint8Array<ArrayBuffer> {
   // 只给文件头里的 ASCII 标记用；非 ASCII 的文本走 utf8()。
   return Uint8Array.from(text, (char) => char.charCodeAt(0));
 }
 
-function utf8(text: string): Uint8Array {
-  return new TextEncoder().encode(text);
+function utf8(text: string): Uint8Array<ArrayBuffer> {
+  // TextEncoder.encode 的默认泛型是 ArrayBufferLike：复制一份拿到自己的
+  // ArrayBuffer（夹具都是小字节串，复制无所谓）。
+  return Uint8Array.from(new TextEncoder().encode(text));
 }
 
-function base64(encoded: string): Uint8Array {
+function base64(encoded: string): Uint8Array<ArrayBuffer> {
   return Uint8Array.from(atob(encoded), (char) => char.charCodeAt(0));
 }
 
-function concat(...parts: Uint8Array[]): Uint8Array {
+function concat(...parts: Uint8Array[]): Uint8Array<ArrayBuffer> {
   const joined = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
   let offset = 0;
   for (const part of parts) {
@@ -54,7 +59,7 @@ export const WEBP_BYTES = concat(
  * ISO BMFF（HEIC / HEIF 的容器）的文件头：ftyp box（大小 24）+ major
  * brand + minor version + compatible brands。
  */
-export function isobmffBytes(majorBrand: string): Uint8Array {
+export function isobmffBytes(majorBrand: string): Uint8Array<ArrayBuffer> {
   // brand 是定长 4 字节：多写的字符会溢出到 minor version，样本就不对了。
   if (!/^[0-9a-z ]{4}$/i.test(majorBrand)) {
     throw new Error(`isobmffBytes：major brand 必须是 4 个 ASCII 字符：${majorBrand}`);
