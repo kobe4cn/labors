@@ -102,6 +102,9 @@ const GRAB_REJECTED_MESSAGE_KEYS: Record<
   // 单独成受限原因，不再提示核验身份；提示框另给去 /worker/identity
   // 更新工作权利的链接（工作权利在同一页提交）。
   workRightsExpired: "identity.grab.workRightsExpired",
+  // 新工作权利审核中（#3073）：签证过期但已重新提交、正在等审核——
+  // 文案只说审核中，不给链接（再提交会撞 one_pending_per_worker）。
+  workRightsPendingReview: "identity.grab.workRightsPendingReview",
   // 签证到期早于 Time Window 结束（#2757，ADR 0023）：同在 identity
   // namespace，文案带 {date} 占位符（页面按语言格式化到期日填入）。
   visaExpiresBeforeJob: "identity.grab.visaExpiresBeforeJob",
@@ -167,8 +170,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 照样给入口，由详情页自己处理。Abandonment（abandonedAt 有值）除外：
   // getAssignmentForJob 跳过被放弃的记录，原 Worker 放弃后不再有入口。
   // 已判 No-show 的行只在 Job 重新放出（回到 open）后不给入口（#2659）：
-  // 这时这名 Worker 该看到的是抢单被拒的提示（点 Grab → 409
-  // noShowOnThisJob，按钮保持可用，与 priceChanged 同一形态），不是一个
+  // 这时这名 Worker 该看到的是抢单被拒的提示（loader 事先评估下发
+  // noShowOnThisJob，Grab 按钮直接禁用并显示原因，#3062，不再等点了
+  // 才提示；提交路径的 409 同码保留），不是一个
   // 指向已退出行的入口——入口在，Grab 表单就渲染不出来，提示永远到不了
   // 他眼前。Job 仍是 grabbed（刚判 No-show、尚未重新放出）或已取消时照旧
   // 给入口：没有别人抢这单，不能显示「已被抢走」，No-show 申诉入口
@@ -966,7 +970,8 @@ function BottomAction({
  *  role="alert"），credentialMissing 逐项列出缺少的 Credential 名称
  *  并给出去 /worker/credentials 申请的链接（#501），identityUnverified
  *  给出去 /worker/identity 的链接（#2519），workRightsExpired 给出去
- *  /worker/identity 更新工作权利的链接（#3029），visaExpiresBeforeJob 显示
+ *  /worker/identity 更新工作权利的链接（#3029），workRightsPendingReview
+ *  只显示「审核中」文案、不给链接（#3073：提交已在排队审），visaExpiresBeforeJob 显示
  *  按语言格式化的签证到期日（#2757，t 不支持插值，用 fillTemplate 填
  *  {date}），suspended 按暂停原因选键并填恢复时刻（#2815 X9，
  *  fillTemplate 填 {until}），其余码显示单条文案。loader 事先评估

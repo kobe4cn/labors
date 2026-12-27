@@ -233,8 +233,9 @@ export default function WorkerCredentialsPage() {
           // 卡片包一层带可访问名称的 section（role=region，名称=类型名）：
           // e2e 与测试按 role 定位卡片，不依赖 DOM 层级（#730）。Card 不
           // 透传属性，所以名称放在外层 section；执照号是隐私数据，不进
-          // 可访问名称。
-          <section key={row.id} aria-label={row.typeName}>
+          // 可访问名称。id 是通知的直达锚点（#3034：/worker/credentials#
+          // cred-<id>），拼法与 notification-link 保持一致。
+          <section key={row.id} id={`cred-${row.id}`} aria-label={row.typeName}>
             <Card>
               <CardHeader>
                 <CardTitle>{row.typeName}</CardTitle>

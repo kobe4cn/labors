@@ -38,6 +38,7 @@ import { bpsToInput, centsToInput } from "../i18n/money";
 import { formatServiceFeeRate } from "../i18n/service-fee-format";
 import { singleString } from "../operator/category-form";
 import {
+  feeRateFormPrefill,
   parseFeeRateForm,
   validateFeeRateForm,
   type FeeRateFormField,
@@ -106,9 +107,9 @@ export async function loader({ request }: Route.LoaderArgs) {
   const now = new Date();
   const current = effectiveFeeRates(schedules, now);
   const { pending, history } = groupFeeRateSchedules(schedules, now);
-  // 排期表单的预填（#3041）：输入框预填当前生效值；某项当前是 0/0
-  // （不收，ADR 0033 §1）时预填默认费率，重新打开就能直接排回正常值。
-  // 勾选框始终默认不勾——预填默认值表达「排回正常费率」，不是「继续不收」。
+  // 数字框的预填（#3041）：输入框预填当前生效值；某项当前是 0/0（不收，
+  // ADR 0033 §1）时预填默认费率——取消勾选后直接得到默认值，重新排回
+  // 正常费率不用手抄。
   const serviceFeePrefill =
     current.serviceFee.bps === 0 && current.serviceFee.fixed === 0
       ? DEFAULT_FEE_RATES.serviceFee
@@ -117,6 +118,10 @@ export async function loader({ request }: Route.LoaderArgs) {
     current.paymentFee.bps === 0 && current.paymentFee.fixed === 0
       ? DEFAULT_FEE_RATES.paymentFee
       : current.paymentFee;
+  // 「不收」勾选框的预填（#3079）：按「最新一条待生效排期（没有待生效就
+  // 取当前生效）」判定，某项 0/0 就默认勾上——财务只改另一项直接提交时，
+  // 这一项按 0/0 带回，不会在下一条排期里悄悄恢复收费。
+  const formOff = feeRateFormPrefill(schedules, now);
   const nameOf = await loadUserNames(
     repo,
     schedules.flatMap((schedule) =>
@@ -144,6 +149,9 @@ export async function loader({ request }: Route.LoaderArgs) {
       paymentFeePercent: bpsToInput(paymentFeePrefill.bps),
       paymentFeeFixed: centsToInput(paymentFeePrefill.fixed),
     },
+    // 两项「不收」勾选框的默认勾选：首次进入用，400 重渲染时组件优先用
+    // 用户提交的勾选值（#3079）。
+    formOff,
   };
 }
 
@@ -353,6 +361,7 @@ type ScheduleFormProps = {
     | "paymentFeeFixed",
     string
   >;
+  formOff: { serviceFeeOff: boolean; paymentFeeOff: boolean };
   submitting: boolean;
 };
 
@@ -362,6 +371,7 @@ function ScheduleForm({
   lang,
   scheduleForm,
   formPrefill,
+  formOff,
   submitting,
 }: ScheduleFormProps) {
   const errors = scheduleForm?.errors ?? {};
@@ -377,14 +387,20 @@ function ScheduleForm({
   // 按当前生效值下发的预填。
   const numberValueFor = (field: keyof typeof formPrefill): string =>
     scheduleForm?.values[field] ?? formPrefill[field];
-  // 「不收」勾选框：勾上的那一项两个数字框禁用。初值取服务端已知的提交
-  // 值（SSR 与水合一致，400 重渲染也保持），勾选 / 取消后本地即时切换；
-  // 解析始终以勾选框为准，不依赖 JS（fee-rate-form.ts）。
+  // 「不收」勾选框：勾上的那一项两个数字框禁用。400 重渲染时初值取服务端
+  // 已知的提交值（SSR 与水合一致，勾选保持）；首次进入用 loader 按「最新
+  // 一条待生效（没有就取当前生效）」下发的 formOff——0/0 的项默认勾上
+  // （#3079），只改另一项直接提交时这项不会悄悄恢复收费。不能用 ??
+  // 合并：400 时用户取消勾选回填的是空串，会被预填盖回勾上。
   const [serviceFeeOff, setServiceFeeOff] = useState(
-    valueFor("serviceFeeOff") !== "",
+    scheduleForm !== undefined
+      ? scheduleForm.values.serviceFeeOff !== ""
+      : formOff.serviceFeeOff,
   );
   const [paymentFeeOff, setPaymentFeeOff] = useState(
-    valueFor("paymentFeeOff") !== "",
+    scheduleForm !== undefined
+      ? scheduleForm.values.paymentFeeOff !== ""
+      : formOff.paymentFeeOff,
   );
 
   // 排期表单：生效日期与时间（新西兰时间）或勾「立即生效」，加四个数
@@ -428,9 +444,11 @@ function ScheduleForm({
               />
             )}
           </Field>
-          {/* 「不收（平台承担）」勾选框（#3041）：勾上那一项按
+          {/* 「不收（平台承担）」勾选框（#3041、#3079）：勾上那一项按
               0% + NZ$0.00 排期、两个数字框禁用（不依赖 JS；解析层以
-              勾选框为准）。两项各一个、互不影响。 */}
+              勾选框为准）。两项各一个、互不影响。无 JS 时默认勾上、
+              取消勾选后输入框仍禁用（onChange 不跑）不会提交，action 对
+              缺失数字框报 400 不写库——接受这一限制。 */}
           <label className="mt-4 flex min-h-11 items-center gap-2 text-sm text-foreground sm:col-span-2">
             <input
               type="checkbox"
@@ -539,7 +557,7 @@ function ScheduleForm({
 }
 
 export default function OperatorFeeRatesPage() {
-  const { lang, saved, current, pending, history, formPrefill } =
+  const { lang, saved, current, pending, history, formPrefill, formOff } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
@@ -598,13 +616,15 @@ export default function OperatorFeeRatesPage() {
       ) : null}
       {/* 排期表单按导航 key 重挂载：提交成功 redirect 到 ?saved=1 是客户端
           导航、页面组件不重挂载，不加 key 时非受控输入框和勾选状态会留着
-          上次的值；换 key 后按新 loader 的预填与「勾选框默认不勾」重来
-          （#3041）。400 时 actionData 带回原值，重挂载照样回填。 */}
+          上次的值；换 key 后按新 loader 的数字框预填与「不收」勾选预填
+          （#3079：当前 0/0 的项默认勾上）重来（#3041）。400 时 actionData
+          带回原值，重挂载照样回填。 */}
       <ScheduleForm
         key={location.key}
         lang={lang}
         scheduleForm={scheduleForm}
         formPrefill={formPrefill}
+        formOff={formOff}
         submitting={submitting}
       />
       <Card>

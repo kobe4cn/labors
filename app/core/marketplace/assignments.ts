@@ -64,7 +64,8 @@ import { requireBanTarget } from "./worker-ban";
  * 抛出，ADR 0021）、#2757 的签证到期早于 Time Window 结束（由命令层
  * 判定抛出，ADR 0023）、#2659 的本 Job 已判 No-show、工作权利（签证）
  * 已过期（#3029，由命令层判定抛出：已核验但签证过期的 Worker 不再归为
- * 未核验，单独成受限原因）。
+ * 未核验，单独成受限原因）、工作权利过期但已重新提交、正在审核
+ * （#3073，由命令层判定抛出：照旧拒绝，原因从「过期」换成「审核中」）。
  */
 export type GrabRejectedCode =
   | "timeWindowOverlap"
@@ -77,6 +78,7 @@ export type GrabRejectedCode =
   | "banned"
   | "identityUnverified"
   | "workRightsExpired"
+  | "workRightsPendingReview"
   | "visaExpiresBeforeJob"
   | "noShowOnThisJob";
 
@@ -100,6 +102,8 @@ const GRAB_REJECT_MESSAGES: Record<GrabRejectedCode, string> = {
     "worker has no current verified identity",
   workRightsExpired:
     "worker's work rights (visa) have expired",
+  workRightsPendingReview:
+    "worker's work rights (visa) have expired but a new submission is pending review",
   visaExpiresBeforeJob:
     "worker's visa expires before the job's time window ends",
   noShowOnThisJob:
@@ -401,7 +405,9 @@ export interface AssignmentCommands {
   /**
    * 事先评估该 Worker 现在不能 Grab 该 Job 的全部原因（#746）：逐项与
    * grab 的判定同口径——banned 排第一（#1971，只带码不带理由与到期日）、
-   * credentialMissing 带 missing（缺的类型 id，顺序
+   * 本 Job 已判 No-show 的 noShowOnThisJob（#2659 的判定，#3062 接进
+   * 事先评估，展示顺位紧跟 banned）、credentialMissing 带 missing（缺的
+   * 类型 id，顺序
    * 与 Job 的 requiredCredentials 一致）、suspended / reliabilityLow 复用
    * Reliability 计算的 grabBlock、按当前 Tier 的并发上限、与进行中
    * Assignment 的时间窗重叠。不含 openPhase（Priority Window 由命令层
@@ -574,11 +580,12 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
 
   /**
    * grabBlockersFor 的逐项评估（#746）：banned（#1960）→
-   * credentialMissing → suspended / reliabilityLow → concurrencyLimit →
-   * timeWindowOverlap，按
-   * GRAB_BLOCKER_PRIORITY 的顺序推入。一次 listAssignments 供 Reliability
-   * 与「进行中」计数 / 时间窗比对共用（查库次数只随该 Worker 自己的
-   * Assignment 增长，不对全表 Job 逐个查）。
+   * noShowOnThisJob（#2659 的判定，#3062 接进）→ credentialMissing →
+   * suspended / reliabilityLow → concurrencyLimit → timeWindowOverlap，
+   * 按 GRAB_BLOCKER_PRIORITY 的顺序推入。一次 listAssignments 供
+   * noShowOnThisJob 判定、Reliability 与「进行中」计数 / 时间窗比对共用
+   *（查库次数只随该 Worker 自己的 Assignment 增长，不对全表 Job 逐个
+   * 查）。
    */
   async function grabBlockersOf(
     workerId: string,
@@ -601,6 +608,25 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
     if ((await repo.activeBanFor(workerId, clock.now())) !== null) {
       codes.push("banned");
     }
+    // 一次全量读：noShowOnThisJob 的判定、Reliability 的 Abandonment
+    // 分档与下面「进行中」的并发 / 时间窗评估共用（#746 的查库次数
+    // 约束）。
+    const assignments = await repo.listAssignments();
+    // noShowOnThisJob（#2659 的判定，#3062 接进事先评估）：本 Job 上被
+    // 判过 No-show（withdrawn + noShowAt 的行）的 Worker 不能再抢这一
+    // 单——重新放出之后同样拒；别的 Worker 与别的 Job 不受影响。
+    // noShowAt 写下后不会被清掉，这个拒绝只增不减，条件与 grab 的判定
+    // 完全同口径。
+    if (
+      assignments.some(
+        (assignment) =>
+          assignment.jobId === jobId &&
+          assignment.workerId === workerId &&
+          assignment.noShowAt !== undefined,
+      )
+    ) {
+      codes.push("noShowOnThisJob");
+    }
     // credentialMissing（#624）：与 grab 的原子段外判定同口径——要求非空
     // 才查、missing 顺序与 Job 的 requiredCredentials 一致。Credential
     // 恰在评估与提交之间过期的竞争可以接受（#14 决定）。
@@ -612,9 +638,6 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
         missing = notHeld;
       }
     }
-    // 一次全量读：Reliability 的 Abandonment 分档与下面「进行中」的
-    // 并发 / 时间窗评估共用（#746 的查库次数约束）。
-    const assignments = await repo.listAssignments();
     // suspended / reliabilityLow（#898）：复用 reliabilityOf 的计算，
     // 预取的列表传进去，不再第二次全量读。suspended 优先（reliabilityFor
     // 的口径），grabBlock 有值即二者取一。

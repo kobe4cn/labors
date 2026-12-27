@@ -46,6 +46,10 @@ const zhCN: Record<keyof typeof enOperatorJobDetail, string> = {
   "operator.jobDetail.events.event.grab": "抢单",
   "operator.jobDetail.events.event.checkIn": "到场签到",
   "operator.jobDetail.events.event.evidence": "提交完工凭证",
+  // 打回与验收事件（R5-03，#3023）：打回按术语表译「打回」（Rework 指返工
+  // 那一轮施工）；手动 / 自动是验收行的详情标注，不另立一种事件。
+  "operator.jobDetail.events.event.rejected": "打回",
+  "operator.jobDetail.events.event.accepted": "验收",
   "operator.jobDetail.events.event.abandon": "放弃",
   "operator.jobDetail.events.event.noShow": "已判定 No-show",
   "operator.jobDetail.events.event.noShowOverturned":
@@ -69,6 +73,8 @@ const zhCN: Record<keyof typeof enOperatorJobDetail, string> = {
   "operator.jobDetail.events.person.system": "系统",
   "operator.jobDetail.events.event.reopened": "重新放出",
   "operator.jobDetail.events.autoGrab": "自动抢单",
+  // 自动验收（72 小时窗口）标注；相关人列沿用 events.person.system。
+  "operator.jobDetail.events.acceptedAuto": "自动验收",
   // 放弃分档（app/core/reliability.ts abandonmentSeverity）。
   "operator.jobDetail.events.abandon.light": "开工前 ≥24 小时",
   "operator.jobDetail.events.abandon.heavy": "开工前 24 小时内",

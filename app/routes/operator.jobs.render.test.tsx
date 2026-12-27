@@ -43,6 +43,7 @@ function renderJobs(
   rows: typeof ROWS,
   lang: Lang = "en",
   filter: OperatorJobFilter = "all",
+  pageState?: { page: number; total: number; pageSize: number },
 ): string {
   const Stub = createRoutesStub([
     {
@@ -64,7 +65,14 @@ function renderJobs(
       hydrationData={{
         loaderData: {
           "routes/operator": { lang, userId: "user-1", isFinance: false },
-          "routes/operator.jobs": { lang, filter, rows },
+          "routes/operator.jobs": {
+            lang,
+            filter,
+            rows,
+            page: pageState?.page ?? 1,
+            total: pageState?.total ?? rows.length,
+            pageSize: pageState?.pageSize ?? 50,
+          },
         },
       }}
     />,
@@ -131,5 +139,55 @@ describe("/operator/jobs 渲染（表格/卡片切换断点，#1059）", () => {
     // md:px-6 / md:p-6 这类间距类，不会误伤）。
     expect(html).not.toContain("md:hidden");
     expect(html).not.toContain("md:block");
+  });
+});
+
+describe("/operator/jobs 渲染（?page= 分页，STR-015 2/2）", () => {
+  const PAGE_2 = { page: 2, total: 120, pageSize: 50 };
+
+  it("第 2 页：Pager 显示页码与总数，翻页链接保留 status、page=1 不写进 URL", () => {
+    const html = renderJobs(ROWS, "zh-CN", "open", PAGE_2);
+
+    // 摘要（common.pager.summary）：页码与总数可读。
+    expect(html).toContain("第 2 / 3 页 · 共 120 条");
+    // 上一页压回第 1 页时 URL 不带 page；下一页带上（href 后有 class，
+    // 照既有筛选按钮的写法用 [^>]* 过）。
+    expect(html).toMatch(
+      /href="\/operator\/jobs\?status=open"[^>]*>上一页<\/a>/,
+    );
+    expect(html).toMatch(
+      /href="\/operator\/jobs\?status=open&amp;page=3"[^>]*>下一页<\/a>/,
+    );
+    // 单页时不渲染 Pager（renderJobs 默认 total=1）：先断言空、再断言
+    // 第 2 页出现了，保证上面的断言真的锁到了 Pager。
+    expect(renderJobs(ROWS, "zh-CN", "open")).not.toContain("第 1 / 1 页");
+    expect(html).toContain("第 2 / 3 页");
+  });
+
+  it("第 2 页的筛选链接不带 page：切换筛选回到第 1 页", () => {
+    const html = renderJobs(ROWS, "zh-CN", "open", PAGE_2);
+
+    // 三个筛选链接（第一个是 all 的 /operator/jobs）都是第 1 页的地址；
+    // [^&]* 保证不被 status=open&page=3 的翻页链接误 match。
+    expect(html).toMatch(/href="\/operator\/jobs"[^>]*>全部<\/a>/);
+    expect(html).toMatch(
+      /href="\/operator\/jobs\?status=open"[^>]*>可抢<\/a>/,
+    );
+    expect(html).toMatch(
+      /href="\/operator\/jobs\?status=inProgress"[^>]*>进行中<\/a>/,
+    );
+    expect(html).not.toMatch(
+      /href="\/operator\/jobs\?[^"]*page=[^"]*"[^>]*>(全部|可抢|进行中)<\/a>/,
+    );
+  });
+
+  it("all 筛选下翻页链接不带 status；总数来自 loader（total=1 时无 Pager）", () => {
+    const html = renderJobs(ROWS, "en", "all", PAGE_2);
+
+    expect(html).toContain("Page 2 of 3 · 120 total");
+    expect(html).toMatch(/href="\/operator\/jobs"[^>]*>Previous<\/a>/);
+    expect(html).toMatch(
+      /href="\/operator\/jobs\?page=3"[^>]*>Next<\/a>/,
+    );
   });
 });

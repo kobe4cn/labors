@@ -65,6 +65,9 @@ export default {
   "requester.postJob.field.description": "Description",
   "requester.postJob.field.price": "Job price",
   "requester.postJob.field.price.help":
+    "The worker receives this amount. The Service Fee and Payment Fee are charged on top.",
+  // 所选 Category 的支付手续费为 0（关闭，#3142）时只提 Service Fee。
+  "requester.postJob.field.price.helpNoPaymentFee":
     "The worker receives this amount. The Service Fee is charged on top.",
   "requester.postJob.field.date": "Date",
   "requester.postJob.field.date.help": "Times are in New Zealand local time.",
@@ -371,6 +374,9 @@ export default {
     "This top-up needs to be completed by a member with permission to pay",
   "requester.jobDetail.topUp.abandonConfirmAmount":
     "Top-up amount (incl. Service Fee and Payment Fee)",
+  // 确认框第二行（R5-18，#3021）：放弃后 Job 恢复到的价格（当前已付
+  // 价格），金额由 <Money> 单独渲染。
+  "requester.jobDetail.topUp.abandon.priceAfter": "Job price after abandoning",
   "requester.jobDetail.topUp.stale":
     "The price has changed; this top-up no longer applies",
   "requester.jobDetail.topUp.abandonFailed":
@@ -382,28 +388,34 @@ export default {
   // 确认框正文：下面跟 Job 价格与 Service Fee 两行金额（分开展示，ADR 0004）。
   "requester.jobDetail.cancelJob.refundBody":
     "Cancelling will refund what you paid for this job:",
-  // Grab 后取消的确认框正文（#784）：金额行复用 postGrabCancel 的三个
-  // 标签（与取消后的金额卡一致）——Check-in 前退还 + Service Fee 不退
-  // 两行，Check-in 后 Call-out Fee 付给 Worker、退回余额、Service Fee
-  // 不退三行（ADR 0004：Service Fee 一律不退，分行展示不加合计）。
+  // Grab 后取消的确认框正文（#784）：金额行复用 postGrabCancel 的标签
+  //（与取消后的金额卡一致）——Check-in 前退还 + Service Fee 不退两行，
+  // Check-in 后 Call-out Fee 付给 Worker、退回余额、Service Fee 不退三
+  // 行（ADR 0004：Service Fee 一律不退，分行展示不加合计）。
   // #2810：正文按「这次实际要付的 Call-out Fee 是否大于 0」选，不再按
   // 「是否已签到」——已签到但这次不付（签到不在 Time Window 内或没带
-  // 定位）用第三段文案说明原因。
+  // 定位）用第三段文案说明原因。支付手续费 Grab 后同样不退（ADR 0033
+  // §6，#3020）。
   "requester.jobDetail.cancelJob.afterGrabBody":
-    "The worker hasn't checked in yet. Cancelling will refund the job price held for this job; the Service Fee is not refunded:",
+    "The worker hasn't checked in yet. Cancelling will refund the job price held for this job; the Service Fee and Payment Fee are not refunded:",
   "requester.jobDetail.cancelJob.afterCheckInBody":
-    "The worker has checked in within the Time Window with location. Cancelling will pay the Call-out Fee for the visit to the worker and refund the rest; the Service Fee is not refunded:",
+    "The worker has checked in within the Time Window with location. Cancelling will pay the Call-out Fee for the visit to the worker and refund the rest; the Service Fee and Payment Fee are not refunded:",
   "requester.jobDetail.cancelJob.afterCheckInNoCallOutBody":
-    "The worker has checked in, but not within the Time Window with location, so no Call-out Fee applies. Cancelling will refund the job price held for this job; the Service Fee is not refunded:",
+    "The worker has checked in, but not within the Time Window with location, so no Call-out Fee applies. Cancelling will refund the job price held for this job; the Service Fee and Payment Fee are not refunded:",
   // No-show 后取消的确认框正文（#2602，ADR 0022）：Worker 没有履约，
   // Service Fee 一并全额退（ADR 0004 边界 1 的例外）。下面跟 Job 价格
-  // 与 Service Fee 两行退回金额（分开展示，ADR 0004）。
+  // 与 Service Fee 两行退回金额（分开展示，ADR 0004）；支付手续费
+  // No-show 也全退（ADR 0033 §6，#3020）。
   "requester.jobDetail.cancelJob.noShowRefundBody":
     "The worker was marked as a no-show. Cancelling will refund everything you paid for this job:",
   "requester.jobDetail.cancelJob.noShowJobPriceRefunded":
     "Job price (refunded)",
   "requester.jobDetail.cancelJob.noShowServiceFeeRefunded":
     "Service Fee (refunded)",
+  // 支付手续费退回行（#3020）：全退路径的确认框共用——Grab 前取消与
+  // No-show 后取消都标明「退回」（验收：Payment Fee 标为退回）。
+  "requester.jobDetail.cancelJob.paymentFeeRefunded":
+    "Payment Fee (refunded)",
   // No-show 卡片（#2603）：Worker 被判 No-show 且 Job 仍是 grabbed 时
   // 显示。自动取消时限只做展示（判定后 2 小时与 Time Window 结束取较早
   // 者，#2602 的 noShowAutoCancelAt）；真到期由调度进程取消（#2553）。
@@ -449,6 +461,10 @@ export default {
   "requester.jobDetail.originalAmounts.title": "Amount at publish",
   // 取消后的退款金额区标题。
   "requester.jobDetail.refund.title": "Refunded",
+  // 退款合计行（#3020）：取消确认框（全退路径）与 Refunded 卡（三项
+  // 全退齐全时）的合计，等于显示的退款分项之和。样式照 PriceBreakdown
+  // 的合计行。
+  "requester.jobDetail.refundTotal": "Refund total",
   // 退款已提交、网关还没退（或差额没退出去）的区（#1875）：标题含
   // "Refund" 但不与 "Refunded" 相同，e2e 按 exact: true 区分两张卡。
   "requester.jobDetail.refundProcessing.title": "Refund processing",
@@ -478,18 +494,30 @@ export default {
   "requester.jobDetail.postGrabCancel.callOutFee": "Call-out Fee (paid to worker)",
   "requester.jobDetail.postGrabCancel.serviceFeeKept":
     "Service Fee (not refunded)",
+  // 支付手续费 Grab 后不退（ADR 0033 §6，#3020）：金额大于 0 才出该行。
+  "requester.jobDetail.postGrabCancel.paymentFeeKept":
+    "Payment Fee (not refunded)",
   // 开工后 Abandonment 过期的单（#637）：提示 + 「重新发布」链接（带
   // ?from= 预填发布页）。提示里 Job 价格与 Service Fee 分开写、不合并
   // 成一个金额（ADR 0004）。网关还没退时用 processing 变体（#1876），
-  // 不在钱没退全时说「has been refunded」（#1852）。
+  // 不在钱没退全时说「has been refunded」（#1852）。支付手续费 Grab 后
+  // 不退（ADR 0033 §6，#3020）：发布时付了支付手续费的单用带
+  // {paymentFee} 金额的 *PaymentFee 变体；0（旧快照平台承担）用不提
+  // 支付手续费的原文案，与价格区隐藏 0 元行一致。
   "requester.jobDetail.republish.hint":
     "The worker abandoned this job after the start time. The job price has been refunded; the Service Fee is not refunded. You can re-publish it with the same details.",
+  "requester.jobDetail.republish.hintPaymentFee":
+    "The worker abandoned this job after the start time. The job price has been refunded; the Service Fee and the Payment Fee ({paymentFee}) are not refunded. You can re-publish it with the same details.",
   "requester.jobDetail.republish.hintProcessing":
     "The worker abandoned this job after the start time. Your job price refund is being processed; the Service Fee is not refunded. You can re-publish it with the same details.",
+  "requester.jobDetail.republish.hintProcessingPaymentFee":
+    "The worker abandoned this job after the start time. Your job price refund is being processed; the Service Fee and the Payment Fee ({paymentFee}) are not refunded. You can re-publish it with the same details.",
   // 差额是终态（#2335）：partial 变体——已退与差额两个金额由页面用
   // fillTemplate 填充（分开写，不合并成一个总数，ADR 0004）。
   "requester.jobDetail.republish.hintShortfall":
     "The worker abandoned this job after the start time. {refunded} of the job price has been refunded; {shortfall} will not be refunded automatically. The Service Fee is not refunded. You can re-publish it with the same details.",
+  "requester.jobDetail.republish.hintShortfallPaymentFee":
+    "The worker abandoned this job after the start time. {refunded} of the job price has been refunded; {shortfall} will not be refunded automatically. The Service Fee and the Payment Fee ({paymentFee}) are not refunded. You can re-publish it with the same details.",
   "requester.jobDetail.republish.link": "Re-publish this job",
   // 支付失败的单只读（#1414，#695 决定 Q2=A）：提示、「从我的单里隐藏」
   // 按钮、去发布页的链接；409 的冲突文案单独一条（不落到 editConflict）。

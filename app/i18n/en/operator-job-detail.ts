@@ -44,6 +44,11 @@ export default {
   "operator.jobDetail.events.event.grab": "Grab",
   "operator.jobDetail.events.event.checkIn": "Checked in",
   "operator.jobDetail.events.event.evidence": "Completion evidence submitted",
+  // Rejection and acceptance events (#3023, UAT R5-03): GLOSSARY uses
+  // "Rework" for 打回; the manual/auto split is a detail on the Accepted
+  // row, not a separate kind.
+  "operator.jobDetail.events.event.rejected": "Rework requested",
+  "operator.jobDetail.events.event.accepted": "Accepted",
   "operator.jobDetail.events.event.abandon": "Abandoned",
   "operator.jobDetail.events.event.noShow": "No-show",
   "operator.jobDetail.events.event.noShowOverturned":
@@ -70,6 +75,9 @@ export default {
   "operator.jobDetail.events.person.system": "System",
   "operator.jobDetail.events.event.reopened": "Reopened for grabbing",
   "operator.jobDetail.events.autoGrab": "Auto grab",
+  // Auto-acceptance marker (72-hour window); the person column reuses
+  // events.person.system.
+  "operator.jobDetail.events.acceptedAuto": "Auto-accepted",
   // Abandonment severity tiers (app/core/reliability.ts abandonmentSeverity).
   "operator.jobDetail.events.abandon.light":
     "24+ hours before the time window",

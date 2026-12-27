@@ -60,6 +60,7 @@ import {
 import {
   IDENTITY_EXPIRED_ON,
   IDENTITY_VALID_UNTIL,
+  seedIdentityRecord,
   type SeedWorkRights,
 } from "../test/identity-fixtures";
 import { formatDateTime } from "../i18n/datetime";
@@ -1458,6 +1459,55 @@ describe("/worker/jobs/:jobId loader：不能 Grab 的原因事先评估（#746�
     ).toHaveLength(0);
   });
 
+  // #3062：原 No-show 的 Worker 打开重新放出的单，loader 事先评估下发
+  // noShowOnThisJob（页面据此把 Grab 按钮禁用并显示原因，不再等点了才
+  // 提示）。造数照 #2659 的用例：claimJob → 条件更新写 noShowAt 并把 Job
+  // 拨回 open；提交路径的 409 已由 #2659 的用例锁定，这里只锁 loader。
+  it("本 Job 已判 No-show 的原 Worker 打开重新放出的单（#3062）：loader 下发 grabBlocker noShowOnThisJob，页面请求与 .data 请求同价", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    const job = await seedOpenJob(repo);
+    const claimed = await repo.claimJob(
+      job.id,
+      "worker-1",
+      new Date("2027-01-10T09:00:00Z"),
+    );
+    if (claimed === undefined) {
+      throw new Error(`claimJob(${job.id}, worker-1) 意外返回 undefined`);
+    }
+    const moved = await repo.transitionAssignmentAndJobWithEntries(
+      {
+        ...claimed,
+        status: "withdrawn",
+        noShowAt: new Date("2027-01-10T10:00:00Z"),
+      },
+      preconditionOf("grabbed", claimed),
+      "open",
+      [],
+    );
+    if (moved === undefined) {
+      throw new Error("把 Job 拨回 open 的条件更新意外失败");
+    }
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // loader：页面请求与 .data 请求同价（#483 起的口径）。
+    for (const url of [
+      `http://x/worker/jobs/${job.id}`,
+      `http://x/worker/jobs/${job.id}.data`,
+    ]) {
+      const result = (await detail.loader({
+        request: new Request(url, { headers: { Cookie: cookie } }),
+        params: { jobId: job.id },
+        context: {},
+      } as Route.LoaderArgs)) as Record<string, unknown>;
+      expect(result.grabBlocker).toBe("noShowOnThisJob");
+      // missing 只属于 credentialMissing：这张单不要求 Credential，
+      // 不下发（loader 把 undefined 转成 null）。
+      expect(result.missing).toBe(null);
+    }
+  });
+
   // #2519：身份核验未通过（未提交 / 已过期）的 Worker：loader 事先评估
   // 下发 identityUnverified，直接 POST 409 同码，Job 仍 open、无 Assignment；
   // 核验通过的 worker-2 同一张单照常能抢。
@@ -1621,7 +1671,10 @@ describe("/worker/jobs/:jobId loader：不能 Grab 的原因事先评估（#746�
   const WORK_RIGHTS_CASES: {
     name: string;
     workRights: SeedWorkRights;
-    expected: "workRightsExpired" | "identityUnverified";
+    // #3073：签证过期之外再种一条带类型的待审新提交（最新一条是它时，
+    // 原因从 workRightsExpired 换成 workRightsPendingReview）。
+    pendingWorkRights?: SeedWorkRights;
+    expected: "workRightsExpired" | "identityUnverified" | "workRightsPendingReview";
   }[] = [
     {
       name: "签证已过期",
@@ -1634,6 +1687,17 @@ describe("/worker/jobs/:jobId loader：不能 Grab 的原因事先评估（#746�
       expected: "workRightsExpired",
     },
     {
+      name: "签证过期且新提交待审核（#3073）",
+      // 同上过期，但最新一条是带类型的待审提交：原因换「审核中」，
+      // Grab 判定不变（仍拒绝）。
+      workRights: {
+        type: "open_work_visa",
+        visaExpiresOn: IDENTITY_EXPIRED_ON,
+      },
+      pendingWorkRights: { type: "citizen" },
+      expected: "workRightsPendingReview",
+    },
+    {
       name: "已核验但从未提交工作权利（存量空列）",
       workRights: null,
       expected: "identityUnverified",
@@ -1641,13 +1705,22 @@ describe("/worker/jobs/:jobId loader：不能 Grab 的原因事先评估（#746�
   ];
   it.each(WORK_RIGHTS_CASES)(
     "$name（#3029）：loader 下发 $expected，直接 POST 409 同码，Job 仍 open、无 Assignment",
-    async ({ workRights, expected }) => {
+    async ({ workRights, pendingWorkRights, expected }) => {
       const { detail, commitLogin } = await loadRoutes();
       const repo = workerRouteState.repo!;
       await seedWorkerRouteUsers(repo);
       // 清掉 beforeEach 给 worker-1 的默认公民记录，只留本用例要的这条。
       workerRouteState.identityStore = undefined;
       await seedVerifiedIdentity("worker-1", IDENTITY_VALID_UNTIL, workRights);
+      if (pendingWorkRights !== undefined) {
+        await seedIdentityRecord(
+          workerRouteState.identityStore!,
+          "worker-1",
+          "pending",
+          IDENTITY_VALID_UNTIL,
+          pendingWorkRights,
+        );
+      }
       const target = await seedOpenJob(repo);
       const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 

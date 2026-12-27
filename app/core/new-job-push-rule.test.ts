@@ -14,13 +14,14 @@ import {
   FakeSmsSender,
   InMemoryPhotoStore,
   InMemoryRepository,
+  type SentSms,
 } from "./fakes";
 import { withInstantPayment } from "./fakes/instant-payment";
 import { jobExpiryRule } from "./job-expiry";
 import type { PublishJobInput } from "./marketplace";
 import { createMarketplace } from "./marketplace";
 import { newJobPushRule } from "./new-job-push-rule";
-import type { WorkerProfile } from "./ports";
+import type { SmsSender, WorkerProfile } from "./ports";
 import { SmsNotifier } from "./sms-notifier";
 // 支付手续费保持 0（#2959 前的口径）：账本行数断言是两笔口径写的；
 // 三项合计本身由 marketplace.test.ts 的 #2959 用例专测。
@@ -37,6 +38,25 @@ const END = new Date("2026-12-10T12:00:00.000Z");
 const NEW_JOB_SMS_EN =
   "A new job is available to grab. Open Worko to check details.";
 
+/** 每条短信延迟 delayMs 的短信渠道（SYS-016）：量「占锁时间 = 条数 × 延迟」用。 */
+class DelayedSmsSender implements SmsSender {
+  readonly sent: SentSms[] = [];
+
+  private readonly delayMs: number;
+
+  constructor(delayMs: number) {
+    this.delayMs = delayMs;
+  }
+
+  async sendSms(phone: string, message: string): Promise<void> {
+    await new Promise((resolve) => setTimeout(resolve, this.delayMs));
+    this.sent.push({ phone, message });
+  }
+}
+
+/** 能取 sent 做断言的短信渠道：FakeSmsSender 与注入的延迟短信都满足。 */
+type RecordingSmsSender = SmsSender & { readonly sent: SentSms[] };
+
 async function setup(options: {
   /** 短信白名单的谓词（#2471），传给 newJobPushRule。 */
   smsAllows?: (phone: string) => boolean;
@@ -45,12 +65,18 @@ async function setup(options: {
     ids: readonly string[],
     today: string,
   ) => Promise<ReadonlySet<string>>;
+  /** 短信渠道（SYS-016 的延迟短信用它注入），省略时用 FakeSmsSender。 */
+  sms?: RecordingSmsSender;
+  /** 单轮发送限额（SYS-016），传给 newJobPushRule。 */
+  maxPublishesPerRound?: number;
+  /** 拼在 newJobPushRule 之后的探针规则（SYS-016：验证同轮照常执行）。 */
+  extraRules?: Array<(now: Date) => Promise<void>>;
 } = {}) {
   const clock = new FakeClock(NOW);
   const repo = new InMemoryRepository();
   await useZeroPaymentFee(repo);
   const pushNotifier = new FakeNotifier();
-  const sms = new FakeSmsSender();
+  const sms: RecordingSmsSender = options.sms ?? new FakeSmsSender();
   const payments = new FakePaymentGateway();
   const raw = createMarketplace({
     clock,
@@ -76,7 +102,9 @@ async function setup(options: {
         clock,
         smsAllows: options.smsAllows,
         verifiedWorkers: options.verifiedWorkers,
+        maxPublishesPerRound: options.maxPublishesPerRound,
       }),
+      ...(options.extraRules ?? []),
     ],
   });
   const marketplace = withInstantPayment(raw);
@@ -437,6 +465,104 @@ describe("newJobPushRule（advanceToNow 注入 dueRules）", () => {
     ).toEqual([second.id, first.id]);
     expect((await marketplace.getJob(first.id))?.newJobPushedAt).toEqual(
       new Date(NOW.getTime() + 60_000),
+    );
+  });
+
+  it("单轮限额（SYS-016）：30 个匹配 Worker、短信每条延迟 20ms——Infinity 一次发完 30 条耗时 ≥ 600ms；限额 5 一轮只发 5 条、耗时 < 500ms，排在推送之后的探针规则同一轮照常执行", async () => {
+    // 旧行为对照：maxPublishesPerRound: Infinity 时一轮推完 30 人，
+    // 占锁 ≈ 30 × 20ms（G6 压测里这个时间卡住了后面的规则和整个下一轮）。
+    const unbounded = await setup({
+      maxPublishesPerRound: Infinity,
+      sms: new DelayedSmsSender(20),
+    });
+    for (let i = 2; i <= 31; i += 1) {
+      await workerWithProfile(
+        unbounded.repo,
+        `+64210000${String(i).padStart(4, "0")}`,
+      );
+    }
+    await unbounded.marketplace.publishJob(publishInput("r1"));
+    const unboundedStart = Date.now();
+    await unbounded.marketplace.advanceToNow();
+    const unboundedMs = Date.now() - unboundedStart;
+    console.log(`[SYS-016] 不限额：一轮发出 ${unbounded.sms.sent.length} 条短信，耗时 ${unboundedMs}ms`);
+    expect(unbounded.sms.sent).toHaveLength(30);
+    expect(unboundedMs).toBeGreaterThanOrEqual(30 * 20);
+
+    // 限额 5：一轮只发 5 条就停（约 5 × 20ms），同轮排在推送之后的
+    // 探针规则不再被推送卡住。
+    let probeRuns = 0;
+    const limited = await setup({
+      maxPublishesPerRound: 5,
+      sms: new DelayedSmsSender(20),
+      extraRules: [
+        async () => {
+          probeRuns += 1;
+        },
+      ],
+    });
+    for (let i = 2; i <= 31; i += 1) {
+      await workerWithProfile(
+        limited.repo,
+        `+64210000${String(i).padStart(4, "0")}`,
+      );
+    }
+    await limited.marketplace.publishJob(publishInput("r1"));
+    const limitedStart = Date.now();
+    await limited.marketplace.advanceToNow();
+    const limitedMs = Date.now() - limitedStart;
+    console.log(`[SYS-016] 限额 5：一轮发出 ${limited.sms.sent.length} 条短信，耗时 ${limitedMs}ms`);
+    expect(limited.sms.sent).toHaveLength(5);
+    expect(probeRuns).toBe(1);
+    expect(limitedMs).toBeLessThan(500);
+  });
+
+  it("限额未推完下轮续推（SYS-016）：连续推进到推完为止——中间轮次不写 newJobPushedAt、每轮正好用满限额；每个 Worker 恰好 1 条 newJobAvailable 和 1 条短信，推完后不再重推", async () => {
+    const { clock, repo, marketplace, pushNotifier, sms } = await setup({
+      maxPublishesPerRound: 5,
+    });
+    const phones: string[] = [];
+    const workerIds: string[] = [];
+    for (let i = 2; i <= 31; i += 1) {
+      const phone = `+64210000${String(i).padStart(4, "0")}`;
+      phones.push(phone);
+      workerIds.push((await workerWithProfile(repo, phone)).id);
+    }
+    const job = await marketplace.publishJob(publishInput("r1"));
+
+    // 30 人 ÷ 每轮 5 条 = 6 轮推完；额度用完的那轮不标记，第 7 轮
+    // claimJobPush 全部落空、发 0 条后补标记。两轮之间必须推进时钟：
+    // 时钟不动时 advanceToNow 幂等返回、不执行规则。
+    const cumulativeSent: number[] = [];
+    let rounds = 0;
+    let pushedAt: Date | undefined;
+    for (;;) {
+      clock.advance(60_000);
+      await marketplace.advanceToNow();
+      rounds += 1;
+      pushedAt = (await marketplace.getJob(job.id))?.newJobPushedAt;
+      if (pushedAt !== undefined) break;
+      // 反向验证：没推完的轮次绝不写 newJobPushedAt，且正好用满限额
+      cumulativeSent.push(sms.sent.length);
+      expect(sms.sent).toHaveLength(rounds * 5);
+    }
+    expect(rounds).toBe(7);
+    expect(cumulativeSent).toEqual([5, 10, 15, 20, 25, 30]);
+    expect(pushedAt).toEqual(new Date(NOW.getTime() + rounds * 60_000));
+
+    // 不重复、不漏推：每个 Worker 恰好一条站内通知、一条短信
+    expect(pushNotifier.items.map((n) => n.userId).sort()).toEqual(
+      [...workerIds].sort(),
+    );
+    expect(sms.sent.map((s) => s.phone).sort()).toEqual([...phones].sort());
+
+    // 推完之后再推进一轮：标记已写、claimJobPush 去重，不重复发
+    clock.advance(60_000);
+    await marketplace.advanceToNow();
+    expect(pushNotifier.items).toHaveLength(30);
+    expect(sms.sent).toHaveLength(30);
+    expect((await marketplace.getJob(job.id))?.newJobPushedAt).toEqual(
+      pushedAt,
     );
   });
 });

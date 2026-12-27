@@ -31,7 +31,11 @@ import { verifiedCoordinates } from "../address/verified-coordinates.server";
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
 import { ACCEPTANCE_WINDOW_MS } from "../core/acceptance";
-import { serviceFeeFor, effectiveServiceFeeRateOf } from "../core/category";
+import {
+  serviceFeeFor,
+  effectiveServiceFeeRateOf,
+  effectivePaymentFeeRateOf,
+} from "../core/category";
 import { paymentFeeFor } from "../core/payment-fee";
 import { effectiveFeeRates } from "../core/fee-rates";
 import { MAX_CARGO_SIZE_LENGTH } from "../core/delivery-job";
@@ -104,11 +108,11 @@ export async function loader({ request }: Route.LoaderArgs) {
   const user = await requireRole(request, "requester");
   const lang = await getLang(request);
   // 合计卡的 Service Fee 按发单时刻生效的费率算（#2940，ADR 0033）：
-  // Category 跟随全局时用当时生效的全局费率，单独设置时用自己的费率，
-  // 与发布时快照（serviceFeeRate）同一口径——之后改配置不影响已发布的
-  // Job。支付手续费（#2993，ADR 0033）始终跟随全局（Category 不能单独
-  // 设置），同样按当时生效值下发。实时查库（ADR 0007），不缓存（多实例
-  // 约定）。
+  // Category 跟随全局时用当时生效的全局费率，单独设置时用自己的费率。
+  // 支付手续费（#3044，ADR 0033 §4）按 Category 覆盖模式取：off 不收、
+  // custom 用 Category 自己的费率、跟随全局用当时生效值。两者都与发布
+  // 时快照（serviceFeeRate / paymentFeeRate）同一口径——之后改配置不
+  // 影响已发布的 Job。实时查库（ADR 0007），不缓存（多实例约定）。
   const now = new Date();
   const rates = effectiveFeeRates(
     await getServerRepository().listFeeRateSchedules(),
@@ -123,7 +127,7 @@ export async function loader({ request }: Route.LoaderArgs) {
       id: category.id,
       name: categoryDisplayName(lang, category),
       serviceFeeRate: effectiveServiceFeeRateOf(category, rates),
-      paymentFeeRate: { ...rates.paymentFee },
+      paymentFeeRate: effectivePaymentFeeRateOf(category, rates),
       // Price Guide（#395）：区间提示与确认步骤的偏低判定都在客户端做，
       // loader 把区间一并下发；没配置的（预置 15 个全为 NULL）不下发。
       priceGuide: category.priceGuide
@@ -917,9 +921,11 @@ export default function RequesterNewJobPage() {
     priceCents !== null && selected !== undefined
       ? serviceFeeFor(priceCents, selected.serviceFeeRate)
       : 0;
-  // 支付手续费（#2993，ADR 0033 §6）：基数 = 价格 + Service Fee，费率始终
-  // 跟随全局。与服务端 publishJob 用同一个 paymentFeeFor（内部就是
-  // serviceFeeFor），前端实时算的取整和服务端落库一致；价格无效时同上不算。
+  // 支付手续费（#2993，ADR 0033 §6）：基数 = 价格 + Service Fee，费率按
+  // 所选 Category 的覆盖模式下发（#3044：off 0/0、custom 自己的、跟随
+  // 全局用全局生效值）。与服务端 publishJob 用同一个 paymentFeeFor（内部
+  // 就是 serviceFeeFor），前端实时算的取整和服务端落库一致；价格无效时
+  // 同上不算。
   const paymentFeeCents =
     priceCents !== null && selected !== undefined
       ? paymentFeeFor(priceCents + serviceFeeCents, selected.paymentFeeRate)
@@ -1560,7 +1566,16 @@ export default function RequesterNewJobPage() {
             <div className="mt-4">
               <Field
                 label={t(lang, "requester.postJob.field.price")}
-                help={t(lang, "requester.postJob.field.price.help")}
+                help={t(
+                  lang,
+                  // 所选 Category 不收支付手续费（费率 0/0，#3142）时提示
+                  // 不提支付手续费（#3021）；没选时按默认收取的口径写。
+                  selected !== undefined &&
+                    selected.paymentFeeRate.bps === 0 &&
+                    selected.paymentFeeRate.fixed === 0
+                    ? "requester.postJob.field.price.helpNoPaymentFee"
+                    : "requester.postJob.field.price.help",
+                )}
                 error={priceErrorText}
               >
                 {(control) => (

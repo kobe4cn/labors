@@ -23,6 +23,7 @@ import type {
   TopUp,
   TopUpStatus,
 } from "../../ports";
+import { isDispatchableGuaranteePayout } from "../../guarantee-refund";
 import { refundEntrySource } from "../../ports";
 import type { SavedPaymentMethod } from "../../ports/payments";
 import { PAYMENT_FEE_ACCOUNT } from "../../payment-fee";
@@ -353,7 +354,8 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
         !(
           entry.from.startsWith("SECURED:") ||
           entry.from === "FEE" ||
-          entry.from === PAYMENT_FEE_ACCOUNT
+          entry.from === PAYMENT_FEE_ACCOUNT ||
+          isDispatchableGuaranteePayout(entry)
         ) ||
         refunded.has(entry.id)
       ) {

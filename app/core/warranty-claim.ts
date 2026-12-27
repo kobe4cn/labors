@@ -4,8 +4,9 @@
 // 不扣 Retention（ADR 0004）。本票只做核心流程、存储端口与超时规则；
 // 命令接入（commandsFor）与生产组装在 #356。Operator 处理 refused /
 // timedOut：Guarantee 退款 + Recovery 记账在 #331（GUARANTEE →
-// REQUESTER:<id> 与 RECOVERY:<workerId> → GUARANTEE 两条账，只记账不
-// 发起真实退款），其余处理在 #332。照 ChatStore 先例（#27）：独立端口
+// REQUESTER:<id> 与 RECOVERY:<workerId> → GUARANTEE 两条账）；Guarantee
+// 赔付由退款派发原路退回发单方原支付方式（平台余额出资，#3037 起），
+// Recovery 不变，其余处理在 #332。照 ChatStore 先例（#27）：独立端口
 // 加独立模块，不改 marketplace.ts 和 ports.ts。命名用 repair 不用
 // rework（GLOSSARY：「返修」专指 Warranty Claim，Rework 是打回或裁决
 // 后的重做）。
@@ -179,6 +180,13 @@ export interface WarrantyClaim {
    * 滞留规则写上，之后不再进入扫描范围；未结清为空。
    */
   recoverySettledAt?: Date;
+  /**
+   * 直接走 guarantee 赔付时执行操作的 Operator id（R5-19）：分录 memo
+   * 不再带运营 id 后，操作人单独落在这里。经财务确认的质保期 Dispute
+   * 路径不写它（操作人在 Dispute 的 confirmedBy）；列加入前赔付的存量
+   * 为空。
+   */
+  guaranteedBy?: string;
 }
 
 /** 待持久化的 Claim，id 由存储分配；repairPhotoRefs 缺省按 [] 存（旧数据不回填）。 */
@@ -263,6 +271,12 @@ export interface WarrantyClaimUpdate {
    */
   repairNote?: LocalizedText;
   repairPhotoRefs?: string[];
+  /**
+   * Guarantee 赔付写入的执行 Operator id（R5-19）：只在 guarantee 里
+   * 提供——财务确认 Dispute 结案的同形流转不写，操作人留在 Dispute 的
+   * confirmedBy（不回填 Claim）。
+   */
+  guaranteedBy?: string;
 }
 
 /**
@@ -710,6 +724,9 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     }
     if (update.repairNote !== undefined) {
       found.repairNote = { ...update.repairNote };
+    }
+    if (update.guaranteedBy !== undefined) {
+      found.guaranteedBy = update.guaranteedBy;
     }
   }
 
@@ -2331,7 +2348,7 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
               to: `REQUESTER:${claim.requesterId}`,
               amount: dispute.amountCents,
               jobId: claim.jobId,
-              memo: `Guarantee payout for warranty claim ${claim.id} by operator ${operatorId}`,
+              memo: `Guarantee payout for warranty claim ${claim.id}`,
             },
             {
               at,
@@ -2539,7 +2556,7 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
           to: `REQUESTER:${claim.requesterId}`,
           amount: cents,
           jobId: claim.jobId,
-          memo: `Guarantee payout for warranty claim ${claim.id} by operator ${operatorId}`,
+          memo: `Guarantee payout for warranty claim ${claim.id}`,
         },
         {
           at,
@@ -2553,11 +2570,12 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
       // 状态流转 + 记账一次原子完成；不更新 respondedAt / closedAt
       //（timedOut 已有的 closedAt 是超时时刻，覆盖会丢）。并发下第二次
       // 走到这里拿回 undefined，按状态错误拒绝。cap 让 store 在同一次
-      // 原子写入里检查同一 Job 的累计赔付（#421）。
+      // 原子写入里检查同一 Job 的累计赔付（#421）。执行 Operator 记在
+      // guaranteedBy（R5-19），不进分录 memo。
       const next = await store.transitionWithEntries(
         claim.id,
         ["refused", "timedOut"],
-        { status: "guaranteed" },
+        { status: "guaranteed", guaranteedBy: operatorId },
         entries,
         { jobId: claim.jobId, limit: jobCap },
         // cause = 赔付前的状态（上面已校验只会是 refused / timedOut）：

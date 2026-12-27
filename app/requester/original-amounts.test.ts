@@ -4,6 +4,7 @@
 // 不走 describePg。
 import { describe, expect, it } from "vitest";
 
+import { PAYMENT_FEE_ACCOUNT } from "../core/payment-fee";
 import type { LedgerEntry } from "../core/ledger";
 import type { JobPayment } from "../core/ports";
 import { originalAmountsFor } from "./original-amounts";
@@ -31,13 +32,13 @@ const PAYMENT: JobPayment = {
   jobId: "job-1",
   price: 12000,
   fee: 630,
-  paymentFee: 0,
+  paymentFee: 370,
   status: "succeeded",
   createdAt: AT,
 };
 
 describe("originalAmountsFor", () => {
-  it("有付款记录：取它的 price 与 fee，账本里有别的分录也不看", () => {
+  it("有付款记录：取它的 price、fee 与 paymentFee，账本里有别的分录也不看", () => {
     const ledger = [
       entry({ memo: "Secured Amount", amount: 11000 }),
       entry({ memo: "Service Fee", to: "FEE", amount: 580 }),
@@ -45,6 +46,7 @@ describe("originalAmountsFor", () => {
     expect(originalAmountsFor("job-1", PAYMENT, ledger)).toEqual({
       jobPriceCents: 12000,
       serviceFeeCents: 630,
+      paymentFeeCents: 370,
     });
   });
 
@@ -59,6 +61,49 @@ describe("originalAmountsFor", () => {
     expect(originalAmountsFor("job-1", undefined, ledger)).toEqual({
       jobPriceCents: 12000,
       serviceFeeCents: 630,
+      paymentFeeCents: 0,
+    });
+  });
+
+  it("没有付款记录但有支付手续费分录：回落账本取 memo 恰为 Payment Fee 的第一条（#3020）", () => {
+    // 改价 Top-up 也写同名 memo（job-rows 的 paymentFeeCollectedCents
+    // 同口径），第一条才是发布时收的那笔。
+    const ledger = [
+      entry({ memo: "Secured Amount", amount: 12000 }),
+      entry({ memo: "Service Fee", to: "FEE", amount: 630 }),
+      entry({
+        memo: "Payment Fee",
+        to: PAYMENT_FEE_ACCOUNT,
+        amount: 340,
+      }),
+      entry({
+        memo: "Payment Fee",
+        to: PAYMENT_FEE_ACCOUNT,
+        amount: 145,
+      }),
+    ];
+    expect(originalAmountsFor("job-1", undefined, ledger)).toEqual({
+      jobPriceCents: 12000,
+      serviceFeeCents: 630,
+      paymentFeeCents: 340,
+    });
+  });
+
+  it("账本回落：别的 Job 的 Payment Fee 分录不取（#3020）", () => {
+    const ledger = [
+      entry({ memo: "Secured Amount", amount: 12000 }),
+      entry({ memo: "Service Fee", to: "FEE", amount: 630 }),
+      entry({
+        memo: "Payment Fee",
+        to: PAYMENT_FEE_ACCOUNT,
+        amount: 500,
+        jobId: "job-2",
+      }),
+    ];
+    expect(originalAmountsFor("job-1", undefined, ledger)).toEqual({
+      jobPriceCents: 12000,
+      serviceFeeCents: 630,
+      paymentFeeCents: 0,
     });
   });
 
@@ -86,6 +131,7 @@ describe("originalAmountsFor", () => {
     expect(originalAmountsFor("job-1", undefined, ledger)).toEqual({
       jobPriceCents: 12000,
       serviceFeeCents: 630,
+      paymentFeeCents: 0,
     });
   });
 

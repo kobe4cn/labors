@@ -1700,6 +1700,256 @@ export function repositoryContract(
       expect(again[0]).toEqual(saved);
     });
 
+    // STR-015（#3086）：运营列表页按筛选分页取 Job，仓库层一次带回本页
+    // 的 Assignment 与总条数。筛选、排序语义与 app/operator/job-rows.ts
+    // 的 operatorJobRows 一致（期望顺序在用例里手写，不 import 那边）。
+    describe("listOperatorJobsPage", () => {
+      // 造一张被 Grab 且当前 Assignment 还在履约中的 Job（inProgress 的
+      // 正样本），前置失败直接抛错终止用例。
+      async function grabbedWithCurrentJob(n: number): Promise<{
+        job: Job;
+        assignment: Assignment;
+      }> {
+        // 先按 open 存再抢：claimJob 只吃 open 单，抢完 Job 即 grabbed。
+        const job = await repo.saveJob(newJob(n));
+        const assignment = await claimOrFail(repo, job.id, `worker-${n}`);
+        return { job, assignment };
+      }
+
+      it("三种筛选：all 不过滤；open 只看 Job 状态；inProgress 要求 grabbed 且当前 Assignment 在履约中（#3086）", async () => {
+        // publishedAt 依次错开一分钟：newJob(n) 本身就是 PUBLISHED_AT +
+        // n 分钟，插入顺序故意与 publishedAt 倒序相反（晚发布的先插）。
+        const grabbed = await grabbedWithCurrentJob(5);
+        const pending = await repo.saveJob({
+          ...newJob(4),
+          status: "pendingPayment",
+        });
+        const open1 = await repo.saveJob(newJob(3));
+        const cancelled = await repo.saveJob({
+          ...newJob(2),
+          status: "cancelled",
+        });
+        const expired = await repo.saveJob({
+          ...newJob(1),
+          status: "expired",
+        });
+
+        const all = await repo.listOperatorJobsPage({
+          filter: "all",
+          limit: 50,
+          offset: 0,
+        });
+        // 手写期望：publishedAt 倒序 = n 大的在前，状态一概不过滤。
+        expect(all.jobs.map((j) => j.id)).toEqual([
+          grabbed.job.id,
+          pending.id,
+          open1.id,
+          cancelled.id,
+          expired.id,
+        ]);
+        expect(all.total).toBe(5);
+
+        const open = await repo.listOperatorJobsPage({
+          filter: "open",
+          limit: 50,
+          offset: 0,
+        });
+        expect(open.jobs.map((j) => j.id)).toEqual([open1.id]);
+        expect(open.total).toBe(1);
+
+        const inProgress = await repo.listOperatorJobsPage({
+          filter: "inProgress",
+          limit: 50,
+          offset: 0,
+        });
+        expect(inProgress.jobs.map((j) => j.id)).toEqual([grabbed.job.id]);
+        expect(inProgress.total).toBe(1);
+      });
+
+      it("publishedAt 相同（同一秒）按 id 升序稳定排序（#3086）", async () => {
+        const tieAt = new Date(PUBLISHED_AT.getTime() + 10 * 60_000);
+        const tie1 = await repo.saveJob({ ...newJob(1), publishedAt: tieAt });
+        const newer = await repo.saveJob({
+          ...newJob(2),
+          publishedAt: new Date(tieAt.getTime() + 60_000),
+        });
+        const tie2 = await repo.saveJob({ ...newJob(3), publishedAt: tieAt });
+
+        const page = await repo.listOperatorJobsPage({
+          filter: "all",
+          limit: 50,
+          offset: 0,
+        });
+        // newer 独占更晚的 publishedAt；两张同秒 Job 里 id 小的在前。
+        const [tieWinner, tieLoser] =
+          tie1.id < tie2.id ? [tie1, tie2] : [tie2, tie1];
+        expect(page.jobs.map((j) => j.id)).toEqual([
+          newer.id,
+          tieWinner.id,
+          tieLoser.id,
+        ]);
+        expect(page.total).toBe(3);
+      });
+
+      it("分页：limit/offset 切页正确；offset 越界返回空 jobs、total 不变；assignments 只含本页 Job 的行、含已 abandoned 的行（#3086）", async () => {
+        // j1：open、没有 Assignment（不在本页，用来断言别页的行不串）。
+        const j1 = await repo.saveJob(newJob(1));
+        // j3：open 且带 abandoned 行——worker-5 抢后放弃（Job 回 open），
+        // 没人再抢；本页 assignments 必须连这条 abandoned 行一起带。
+        const j3 = await repo.saveJob(newJob(3));
+        const abandonedBy5 = await claimOrFail(repo, j3.id, "worker-5");
+        await repo.transitionAssignmentAndJobWithEntries(
+          {
+            ...abandonedBy5,
+            status: "withdrawn",
+            abandonedAt: abandonedBy5.grabbedAt,
+          },
+          preWithoutVariations("grabbed", 0),
+          "open",
+          [],
+        );
+        // j2：grabbed，worker-6 的当前行（先抢 j3 再抢 j2：seq 顺序确定）。
+        const j2 = await repo.saveJob(newJob(2));
+        await claimOrFail(repo, j2.id, "worker-6");
+
+        // all 页取最新两张（j3、j2），j1 留在页外。
+        const page = await repo.listOperatorJobsPage({
+          filter: "all",
+          limit: 2,
+          offset: 0,
+        });
+        expect(page.jobs.map((j) => j.id)).toEqual([j3.id, j2.id]);
+        expect(page.total).toBe(3);
+        // 本页 assignments 按 seq：j3 的 abandoned 行在前、j2 的当前行
+        // 在后；页外 j1 的行不出现。
+        expect(page.assignments.map((a) => a.jobId)).toEqual([
+          j3.id,
+          j2.id,
+        ]);
+        expect(
+          page.assignments.filter((a) => a.abandonedAt !== undefined),
+        ).toHaveLength(1);
+
+        // open 页：j3（open 且带 abandoned 行）在前，limit 1 只取它；
+        // abandoned 行照带（#3087 重算 hasWorker 需要全量行）。
+        const openPage = await repo.listOperatorJobsPage({
+          filter: "open",
+          limit: 1,
+          offset: 0,
+        });
+        expect(openPage.jobs.map((j) => j.id)).toEqual([j3.id]);
+        expect(openPage.total).toBe(2);
+        expect(openPage.assignments.map((a) => a.jobId)).toEqual([j3.id]);
+        expect(openPage.assignments[0]?.abandonedAt).toBeDefined();
+
+        // offset 切到越界：jobs 空、total 不变、assignments 空。
+        const beyond = await repo.listOperatorJobsPage({
+          filter: "open",
+          limit: 10,
+          offset: 2,
+        });
+        expect(beyond.jobs).toEqual([]);
+        expect(beyond.assignments).toEqual([]);
+        expect(beyond.total).toBe(2);
+      });
+
+      it("反向：Job 是 grabbed 但当前 Assignment 是 withdrawn 或已 accepted 时不算 inProgress，仍在 all 里（#3086）", async () => {
+        // withdrawn 无 abandonedAt（#19 Grab 后取消的口径）：Job 停在
+        // grabbed，当前行已撤回。
+        const withdrawnJob = await grabbedWithCurrentJob(1);
+        const withdrawn = await repo.transitionAssignment(
+          { ...withdrawnJob.assignment, status: "withdrawn" },
+          preWithoutVariations("grabbed", 0),
+        );
+        if (withdrawn === undefined) {
+          throw new Error("前置：withdrawn 要写得进");
+        }
+        // accepted：Job 仍 grabbed（测试直接造这个状态），当前行已交付。
+        const acceptedJob = await grabbedWithCurrentJob(2);
+        const accepted = await repo.transitionAssignment(
+          {
+            ...acceptedJob.assignment,
+            status: "accepted",
+            acceptedAt: new Date("2026-01-06T09:00:00.000Z"),
+          },
+          preWithoutVariations("grabbed", 0),
+        );
+        if (accepted === undefined) {
+          throw new Error("前置：accepted 要写得进");
+        }
+        // 正样本对照：当前行还是 grabbed 的单必须在 inProgress 里。
+        const stillGrabbed = await grabbedWithCurrentJob(3);
+
+        const inProgress = await repo.listOperatorJobsPage({
+          filter: "inProgress",
+          limit: 50,
+          offset: 0,
+        });
+        expect(inProgress.jobs.map((j) => j.id)).toEqual([
+          stillGrabbed.job.id,
+        ]);
+        expect(inProgress.total).toBe(1);
+
+        const all = await repo.listOperatorJobsPage({
+          filter: "all",
+          limit: 50,
+          offset: 0,
+        });
+        // withdrawn / accepted 的单不被 inProgress 漏成 all 里也没有。
+        expect(all.jobs.map((j) => j.id)).toEqual([
+          stillGrabbed.job.id,
+          acceptedJob.job.id,
+          withdrawnJob.job.id,
+        ]);
+        expect(all.total).toBe(3);
+      });
+
+      it("limit 为 0、201、1.5，offset 为 -1、2.5，filter 为白名单外的值时抛 RangeError（#3086）", async () => {
+        const bad = async (
+          opts: Parameters<typeof repo.listOperatorJobsPage>[0],
+        ) =>
+          expect(repo.listOperatorJobsPage(opts)).rejects.toThrow(RangeError);
+        await bad({ filter: "all", limit: 0, offset: 0 });
+        await bad({ filter: "all", limit: 201, offset: 0 });
+        await bad({ filter: "all", limit: 1.5, offset: 0 });
+        await bad({ filter: "all", limit: 10, offset: -1 });
+        await bad({ filter: "all", limit: 10, offset: 2.5 });
+        await bad({ filter: "IN PROGRESS" as never, limit: 10, offset: 0 });
+        // 边界值合法：1 与 MAX 都放行。
+        await expect(
+          repo.listOperatorJobsPage({ filter: "all", limit: 1, offset: 0 }),
+        ).resolves.toEqual({ jobs: [], assignments: [], total: 0 });
+        await expect(
+          repo.listOperatorJobsPage({ filter: "all", limit: 200, offset: 0 }),
+        ).resolves.toEqual({ jobs: [], assignments: [], total: 0 });
+      });
+
+      it("返回副本：改返回值不动存储（#3086）", async () => {
+        const { job, assignment } = await grabbedWithCurrentJob(1);
+        const page = await repo.listOperatorJobsPage({
+          filter: "all",
+          limit: 50,
+          offset: 0,
+        });
+        const listedJob = page.jobs[0];
+        if (listedJob === undefined) {
+          throw new Error("前置：all 页要读得到 Job");
+        }
+        listedJob.title = "改了标题";
+        const listedAssignment = page.assignments[0];
+        if (listedAssignment === undefined) {
+          throw new Error("前置：all 页要读得到 Assignment");
+        }
+        listedAssignment.status = "accepted";
+
+        expect((await repo.getJob(job.id))?.title).toBe(job.title);
+        expect((await repo.getAssignment(assignment.id))?.status).toBe(
+          "grabbed",
+        );
+        expect(await repo.listAssignments()).toHaveLength(1);
+      });
+    });
+
     it("getLatestPublishedJobForRequester 返回 publishedAt 最晚的已发布 Job；同值按 id 稳定排序", async () => {
       const earlier = await repo.saveJob({
         ...newJob(1),
@@ -10254,12 +10504,13 @@ export function repositoryContract(
         return job.id;
       }
 
-      /** 不经业务命令直接种一条分录；from 与 jobId 可覆盖来破坏形状。 */
+      /** 不经业务命令直接种一条分录；from、to 与 memo 可覆盖来破坏形状。 */
       async function seedEntry(input: {
         jobId?: string;
         amount?: Cents;
         from?: string;
         to?: string;
+        memo?: string;
       }) {
         return repo.appendLedgerEntry({
           at: PUBLISHED_AT,
@@ -10267,17 +10518,39 @@ export function repositoryContract(
           to: input.to ?? "REQUESTER:requester-1",
           amount: input.amount ?? 5_000,
           ...(input.jobId === undefined ? {} : { jobId: input.jobId }),
-          memo: "Refund Secured Amount",
+          memo: input.memo ?? "Refund Secured Amount",
         } satisfies NewLedgerEntry);
       }
 
-      it("退款形状之外的分录不进结果：SECURED→PAYABLE、GUARANTEE 出资、没有 jobId 的都排除", async () => {
+      it("退款形状之外的分录不进结果：SECURED→PAYABLE、GUARANTEE 出资（默认 memo）、没有 jobId 的都排除", async () => {
         const jobId = await paidJob(1, "pi_pending_shape");
         await seedEntry({ jobId, to: "PAYABLE:worker-1", amount: 5_000 });
         await seedEntry({ jobId, from: "GUARANTEE", amount: 2_000 });
         // 没有 jobId 的退款形状分录（造不出来但库是脏的时可能混进）也排除
         await seedEntry({ from: "FEE", amount: 300 });
         expect(await repo.listPendingRefundEntries(50)).toEqual([]);
+      });
+
+      it("新格式 Guarantee 赔付分录进结果；带 by operator 的旧格式与前缀不符的 memo 都不进（#3037）", async () => {
+        const jobId = await paidJob(1, "pi_pending_guarantee");
+        const fresh = await seedEntry({
+          jobId,
+          from: "GUARANTEE",
+          amount: 2_000,
+          memo: "Guarantee payout for warranty claim 0c9b6c2e-1c1d-4f4a-9f6e-2b7c8d9e0f1a",
+        });
+        // 存量截止：#3035 之前带 by operator 的旧格式不派发
+        await seedEntry({
+          jobId,
+          from: "GUARANTEE",
+          amount: 3_000,
+          memo: "Guarantee payout for warranty claim claim-1 by operator op-1",
+        });
+        // 默认 memo（Refund Secured Amount）不带前缀，也不派发
+        await seedEntry({ jobId, from: "GUARANTEE", amount: 4_000 });
+        const pending = await repo.listPendingRefundEntries(50);
+        expect(pending.map((entry) => entry.id)).toEqual([fresh.id]);
+        expect(pending[0]).toMatchObject({ from: "GUARANTEE", amount: 2_000 });
       });
 
       it("已有 gateway_refunds 或 shortfall 的分录排除，都没有的保留", async () => {

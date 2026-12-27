@@ -21,7 +21,9 @@ import { refundedByIntent as computeRefundedByIntent } from "./refund-ledger";
  * PaymentIntent。退款金额是分录金额（含 Service Fee，Stripe 手续费由
  * 平台承担），封顶到 PaymentIntent 的可退余额；是否退 Service Fee 仍由
  * 账本规则决定，本规则只照账派发。Guarantee 赔付（GUARANTEE →
- * REQUESTER）从平台自有资金出资，不经过 PaymentIntent，不纳入。
+ * REQUESTER）#3037 起新格式分录纳入派发，平台余额出资（ADR 0010），
+ * 原路退回原支付方式；#3035 之前带 by operator 的存量不派发，判断见
+ * app/core/guarantee-refund.ts。
  *
  * 幂等：新表 gateway_refunds 记录已发出的退款，幂等键是分录 id——同一
  * 条分录最多发一次。落记录在网关退款成功之后：落记录失败时单独告警
@@ -121,7 +123,8 @@ export function refundDispatchRule(deps: {
     // 差额记录里、parts 不满额（已处理集合 listGatewayRefundEntryIds 的
     // 互补，#2088）、Job 的付款记录带 PaymentIntent 的才进来；取消、
     // 过期、降价、放弃单、Call-out 结算与 Dispute 退款的分录自然纳入，
-    // GUARANTEE 出资的被排除。同一分录只退一次靠的就是已处理的不进
+    // 新格式 Guarantee 赔付同口径纳入（#3037，平台余额出资），带 by
+    // operator 的旧格式存量排除。同一分录只退一次靠的就是已处理的不进
     // 这个列表，超出 limit 的下一轮接着派
     const due = await deps.repo.listPendingRefundEntries(
       deps.limit ?? REFUND_DISPATCH_BATCH_LIMIT,

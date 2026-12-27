@@ -757,7 +757,8 @@ describe("/operator/jobs/:jobId loader：事件记录下发（#2821）", () => {
       "Worker 2",
       "Worker 2",
       "Worker 2",
-      null,
+      // 重新放出（R5-03）：相关人是发布人（普通单即下单人本人）。
+      "Requester 1",
       // worker-3 不是种子账号、fixture 也没给姓名：按 #1536 回落显示 id。
       "worker-3",
     ]);
@@ -785,6 +786,161 @@ describe("/operator/jobs/:jobId loader：事件记录下发（#2821）", () => {
 
     expect(data.events.length).toBeGreaterThan(0);
     expect(data.events.map((row) => row.label)).toContain("Reopened for grabbing");
+  });
+
+  // R5-03（#3023）：重新放出行的相关人是发单方——只有发单方能放出
+  //（reopenAfterNoShow 门禁）。Organization 名下的单任一 Member 都能
+  // 放出、没有 reopenedBy 字段，显示 Organization 名（口径同取消行），
+  // 不把发布 Member 当成放出人。个人单的相关人见 e2e 主场景组。
+  it("重新放出行的相关人：Organization 单显示 Organization 名，不猜具体 Member", async () => {
+    const { route } = await loadRoute();
+    const repo = state.repo!;
+    await repo.createUser({
+      id: "member-2",
+      phone: "+64219999998",
+      role: "requester",
+    });
+    await repo.updateUserDisplayName("member-2", "Mia Member");
+    await repo.createUser({ id: "worker-1", phone: "+64210000002", role: "worker" });
+    const org = await repo.createOrganizationWithAdmin(
+      {
+        name: "Acme Ltd",
+        nzbn: "1234567890123",
+        createdAt: new Date("2027-01-01T00:00:00Z"),
+      },
+      "member-2",
+    );
+    const job = await repo.saveJob({
+      requesterId: org.id,
+      publishedBy: "member-2",
+      title: "Deliver timber",
+      description: { text: "Pick up and deliver", lang: "en" },
+      price: 8000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-01T00:00:00Z"),
+      addressStreet: "1 Queen Street",
+      addressSuburb: "CBD",
+      addressCity: "Auckland",
+      addressPostcode: "1010",
+    });
+    await repo.claimJob(job.id, "worker-1", new Date("2027-01-02T00:00:00Z"));
+    const [grabbed] = (await repo.listAssignments()).filter(
+      (a) => a.jobId === job.id,
+    );
+    // Worker 放弃 + 重新放出是一次转移（写法同 seedThreeAssignments）。
+    await repo.transitionAssignmentAndJobWithEntries(
+      { ...grabbed!, status: "withdrawn", abandonedAt: new Date("2027-01-03T00:00:00Z") },
+      preconditionOf("grabbed", grabbed!),
+      "open",
+      [],
+      { reopenedAt: new Date("2027-01-03T06:00:00Z") },
+    );
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    const reopened = data.events.find((row) => row.label === "Reopened for grabbing");
+    expect(reopened?.person).toBe("Acme Ltd");
+    expect(reopened?.person).not.toBe("Mia Member");
+  });
+
+  // R5-03（#3023）：验收与打回行。事件种类到文案键的映射、验收的相关人
+  //（手动 = 发单方 / 自动 = 系统）与打回的相关人（Worker）在 loader 层
+  // 锁定；72 小时窗口的推断在 job-event-timeline.test.ts。
+  const T_SUBMIT_1 = new Date("2027-01-09T00:00:00Z");
+  const T_REJECT = new Date("2027-01-09T06:00:00Z");
+  const T_SUBMIT_2 = new Date("2027-01-10T00:00:00Z");
+
+  /** 提交 → 打回一次 → 重交（覆盖 evidence）→ 按 acceptedAt 验收。 */
+  async function seedRejectedAndAccepted(acceptedAt: Date) {
+    const repo = state.repo!;
+    await repo.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const job = await seedJob();
+    await repo.claimJob(job.id, "worker-1", new Date("2027-01-02T00:00:00Z"));
+    const [grabbed] = (await repo.listAssignments()).filter(
+      (a) => a.jobId === job.id,
+    );
+    const evidence = (submittedAt: Date) => ({
+      photoRefs: ["photo-1"],
+      note: { text: "Done", lang: "en" },
+      submittedAt,
+    });
+    await repo.transitionAssignment(
+      {
+        ...grabbed!,
+        status: "rejected",
+        evidence: evidence(T_SUBMIT_1),
+        rejections: [
+          {
+            reason: { text: "Hedge uneven", lang: "en" },
+            photoRefs: ["rejection-1"],
+            rejectedAt: T_REJECT,
+          },
+        ],
+      },
+      preconditionOf("grabbed", grabbed!),
+    );
+    const resubmitted = (await repo.listAssignments()).find(
+      (a) => a.id === grabbed!.id,
+    )!;
+    await repo.transitionAssignment(
+      {
+        ...resubmitted,
+        status: "accepted",
+        evidence: evidence(T_SUBMIT_2),
+        acceptedAt,
+      },
+      preconditionOf("rejected", resubmitted),
+    );
+    return job;
+  }
+
+  it("手动验收与打回行：验收相关人是发单方、打回相关人是 Worker", async () => {
+    const { route } = await loadRoute();
+    // 重交 1 小时后就验收：在 72 小时窗口内，手动。
+    const job = await seedRejectedAndAccepted(
+      new Date("2027-01-10T01:00:00Z"),
+    );
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    expect(data.events.map((row) => row.label)).toEqual([
+      "Grab",
+      // evidence 整个被最后一次重交覆盖，凭证行按重交时刻排在打回之后。
+      "Rework requested",
+      "Completion evidence submitted",
+      "Accepted",
+    ]);
+    const rejected = data.events.find((row) => row.label === "Rework requested");
+    expect(rejected?.person).toBe("Worker 1");
+    expect(rejected?.time).toBe("9 Jan 2027, 7:00 pm");
+    const accepted = data.events.find((row) => row.label === "Accepted");
+    expect(accepted?.person).toBe("Requester 1");
+    expect(accepted?.detail).toBeNull();
+  });
+
+  it("自动验收行：相关人是「System」、详情标注自动验收", async () => {
+    const { route } = await loadRoute();
+    // 重交 73 小时后才验收：超过 72 小时窗口，按自动显示。
+    const job = await seedRejectedAndAccepted(
+      new Date("2027-01-13T01:00:00Z"),
+    );
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    const accepted = data.events.find((row) => row.label === "Accepted");
+    expect(accepted?.person).toBe("System");
+    expect(accepted?.detail).toBe("Auto-accepted");
   });
 
   it("三条 Assignment 的 Worker 名一次批量取：getUsersByIds 只调一次（#1101）", async () => {

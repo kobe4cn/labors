@@ -1445,6 +1445,8 @@ describe("质保期 Dispute 财务确认（驳回 / 退款裁决结案，四眼�
     const claim = await ctx.store.get(ctx.raised.id);
     expect(claim?.status).toBe("guaranteed");
     expect(claim?.respondedAt).toEqual(NOW);
+    // 确认路径不写 guaranteedBy（R5-19）：操作人留在 Dispute 的 confirmedBy
+    expect(claim?.guaranteedBy).toBeUndefined();
     // 两条账逐条：金额 = 提交裁决时的 amountCents（8_000 分），不是
     // 确认时重新解析的值
     const entries = await ctx.repo.listLedgerEntries();
@@ -1458,7 +1460,10 @@ describe("质保期 Dispute 财务确认（驳回 / 退款裁决结案，四眼�
       jobId: ctx.raised.jobId,
     });
     expect(payout.memo).toContain(ctx.raised.id);
-    expect(payout.memo).toContain("operator-2");
+    // memo 不带运营 id（R5-19）：确认路径的操作人已在 dispute.confirmedBy
+    expect(payout.memo).toBe(
+      `Guarantee payout for warranty claim ${ctx.raised.id}`,
+    );
     expect(recovery).toMatchObject({
       at,
       from: "RECOVERY:w1",
@@ -1841,7 +1846,11 @@ describe("Guarantee 退款（Operator 处理 refused / timedOut，#331）", () =
       jobId: ctx.raised.jobId,
     });
     expect(payout.memo).toContain(ctx.raised.id);
-    expect(payout.memo).toContain("operator-1");
+    // memo 不带运营 id（R5-19），恰好是新格式；操作人改存 guaranteedBy
+    expect(payout.memo).toBe(
+      `Guarantee payout for warranty claim ${ctx.raised.id}`,
+    );
+    expect(guaranteed.guaranteedBy).toBe("operator-1");
     expect(recovery).toMatchObject({
       at: ctx.clock.now(),
       from: "RECOVERY:w1",
@@ -1852,6 +1861,31 @@ describe("Guarantee 退款（Operator 处理 refused / timedOut，#331）", () =
     expect(recovery.memo).toContain(ctx.raised.id);
 
     expect(await ctx.claims.listPending()).toEqual([]);
+  });
+
+  it("guarantee 写入的 Guarantee 分录 memo 不含运营 id，claim.guaranteedBy 是操作人（R5-19）", async () => {
+    const ctx = await refusedClaim();
+
+    const guaranteed = await ctx.claims.guarantee(
+      "operator-9",
+      ctx.raised.id,
+      AMOUNT,
+    );
+
+    // 操作人落库在 Claim 上，不进分录 memo
+    expect(guaranteed.guaranteedBy).toBe("operator-9");
+    const entries = await ctx.repo.listLedgerEntries();
+    const payout = entries[entries.length - 2]!;
+    expect(payout.from).toBe("GUARANTEE");
+    // 恰好「前缀 + claim id」：后续派发票（#3037）靠 memo 里没有
+    // 「 by operator 」识别新格式分录，memo 里也不能出现 operator-9
+    expect(payout.memo).toBe(
+      `Guarantee payout for warranty claim ${ctx.raised.id}`,
+    );
+    expect(payout.memo).not.toContain("operator");
+    // 经财务确认以外的信息不丢失：Recovery 分录照旧
+    const recovery = entries[entries.length - 1]!;
+    expect(recovery.memo).toBe(`Recovery for warranty claim ${ctx.raised.id}`);
   });
 
   it("timedOut 的 Claim 同样能赔付，closedAt 保留超时时刻", async () => {
