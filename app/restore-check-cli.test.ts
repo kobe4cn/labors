@@ -50,7 +50,8 @@ function runCli(
   };
 }
 
-describe("restore-check-cli：参数缺失", () => {
+// 负载下 tsx 冷启动会超过 vitest 默认 5 秒：用例超时对齐子进程超时 + 5 秒（#3141）。
+describe("restore-check-cli：参数缺失", { timeout: 35_000 }, () => {
   it("不带参数：退出码 1，stderr 只有用法文案，stdout 为空，没连库", () => {
     const run = runCli([]);
 
@@ -65,7 +66,7 @@ describe("restore-check-cli：参数缺失", () => {
   });
 });
 
-describe("restore-check-cli：连不上数据库", () => {
+describe("restore-check-cli：连不上数据库", { timeout: 35_000 }, () => {
   it(
     "合法参数 + 端口 1：退出码 1，stdout 空，stderr 只有一条固定兜底文案，不回显主机、密码与 pg 错误",
     () => {
@@ -76,6 +77,6 @@ describe("restore-check-cli：连不上数据库", () => {
       expect((run.stdout + run.stderr).includes("orig-db.internal")).toBe(false);
     },
     // 连接串带 5 秒连接超时，端口 1 通常立刻被拒；放宽以防环境抖动。
-    30_000,
+    35_000,
   );
 });

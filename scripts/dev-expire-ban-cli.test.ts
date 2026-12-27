@@ -57,7 +57,8 @@ function runCli(
   };
 }
 
-describe("dev-expire-ban-cli：生产环境拒绝运行", () => {
+// 负载下 tsx 冷启动会超过 vitest 默认 5 秒：用例超时对齐子进程超时 + 5 秒（#3141）。
+describe("dev-expire-ban-cli：生产环境拒绝运行", { timeout: 35_000 }, () => {
   it("NODE_ENV=production：退出码 1，stderr 只有固定的拒绝文案，没连库", () => {
     // 传的是合法手机号：没有「生产拒绝」这一步，子进程会去连端口 1 上的库，
     // stderr 就会变成下面的「让 Ban 到期失败：连接错误」。
@@ -71,7 +72,7 @@ describe("dev-expire-ban-cli：生产环境拒绝运行", () => {
   });
 });
 
-describe("dev-expire-ban-cli：参数和手机号不合法", () => {
+describe("dev-expire-ban-cli：参数和手机号不合法", { timeout: 35_000 }, () => {
   it.each([
     { name: "不带参数", args: [] },
     { name: "手机号没加引号、被 shell 拆成三段", args: ["021", "999", "0001"] },
