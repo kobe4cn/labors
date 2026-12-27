@@ -9661,12 +9661,12 @@ test.describe.serial("主链路", () => {
         {
           en: "Your Credential has been verified.",
           zh: "你的 Credential 已通过核验。",
-          href: "/worker/credentials",
+          href: "/worker/credentials#cred-cred-e2e-1778-a",
         },
         {
           en: "Your Credential was rejected. Please update it and submit it again.",
           zh: "你的 Credential 已被驳回，请更新后重新提交。",
-          href: "/worker/credentials",
+          href: "/worker/credentials#cred-cred-e2e-1778-b",
         },
         {
           en: `New job "${jobTitle}" is available to grab.`,
@@ -19148,13 +19148,13 @@ test.describe.serial("主链路", () => {
       );
       await expect(items.nth(1)).toContainText("Your Credential has been verified.");
       await items.nth(1).getByRole("button").click();
-      await expect(worker).toHaveURL(/\/worker\/credentials$/);
+      await expect(worker).toHaveURL(new RegExp(`/worker/credentials#cred-${approved.id}$`));
       await expect(
         worker.getByRole("region", { name: "Police Vetting" }).getByText("Verified"),
       ).toBeVisible();
       await worker.goto("/worker/notifications");
       await worker.locator("ul li").nth(0).getByRole("button").click();
-      await expect(worker).toHaveURL(/\/worker\/credentials$/);
+      await expect(worker).toHaveURL(new RegExp(`/worker/credentials#cred-${rejected.id}$`));
       await expect(
         worker
           .getByRole("region", { name: "Public Liability Insurance" })
