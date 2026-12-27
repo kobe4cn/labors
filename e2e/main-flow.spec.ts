@@ -31119,19 +31119,35 @@ test.describe.serial("主链路", () => {
   // 与 failed 事件、登记都由测试进程直写库。中英文各断言一遍，看完切回 en。
   test("运营资金流水：已登记线下转账的 Guarantee 赔付显示已线下转账退回并计入已退，未登记仍是退款失败（#3058）", async () => {
     const amount = assertCents(5000);
+    // Guarantee 账户要配平：每笔赔付配一笔同额 Recovery 入 Guarantee（照
+    // #3059 用例），否则对账页 Guarantee 余额变负，后面的走通检查读到
+    // -NZ$100.00。
+    const recoveryWorker = await repo.createUser({
+      phone: "+64210030580",
+      role: "worker",
+    });
     const seedFailedGuarantee = async (
       title: string,
       register: boolean,
     ): Promise<string> => {
       const job = await publishE2eJob("requester-1", title);
       const now = new Date();
+      const claimId = crypto.randomUUID();
       const entry = await repo.appendLedgerEntry({
         at: now,
         from: "GUARANTEE",
         to: "REQUESTER:requester-1",
         amount,
         jobId: job.id,
-        memo: `${GUARANTEE_PAYOUT_MEMO_PREFIX}${crypto.randomUUID()}`,
+        memo: `${GUARANTEE_PAYOUT_MEMO_PREFIX}${claimId}`,
+      });
+      await repo.appendLedgerEntry({
+        at: now,
+        from: `RECOVERY:${recoveryWorker.id}`,
+        to: "GUARANTEE",
+        amount,
+        jobId: job.id,
+        memo: `Recovery for warranty claim ${claimId}`,
       });
       const reference = `re_e2e3058_${register ? "reg" : "unreg"}_${Date.now()}`;
       await repo.recordGatewayRefund({
