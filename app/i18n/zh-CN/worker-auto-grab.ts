@@ -37,7 +37,7 @@ const zhCN: Record<keyof typeof enWorkerAutoGrab, string> = {
   "worker.autoGrab.day.6": "周六",
   "worker.autoGrab.field.startTime": "开始时间",
   "worker.autoGrab.field.endTime": "结束时间",
-  "worker.autoGrab.field.timeHelp": "24 小时制 HH:MM，Pacific/Auckland 本地时间。",
+  "worker.autoGrab.field.timeHelp": "24 小时制 HH:MM，新西兰本地时间。",
   // 与平台上限的关系
   "worker.autoGrab.field.dailyCap": "每天自动抢单上限",
   "worker.autoGrab.field.dailyCapHelp": "每天最多自动抢这么多单；平台上限是 {cap}。",

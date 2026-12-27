@@ -37,7 +37,7 @@ export default {
   "worker.autoGrab.field.startTime": "Start time",
   "worker.autoGrab.field.endTime": "End time",
   "worker.autoGrab.field.timeHelp":
-    "24-hour HH:MM, Pacific/Auckland local time.",
+    "24-hour HH:MM, New Zealand local time.",
   // 与平台上限的关系
   "worker.autoGrab.field.dailyCap": "Daily auto-grab cap",
   "worker.autoGrab.field.dailyCapHelp":
