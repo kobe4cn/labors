@@ -283,6 +283,19 @@ export async function loader({ request }: Route.LoaderArgs) {
       ban === null &&
       identity.status === "verified" &&
       workRights.status === "expired",
+    // 签证过期但已有待审的新提交（#3073）：与详情页 / 服务端 Grab 判定
+    // 同口径（commands.ts 的 workRightsForGrab）——最新已通过记录的签证
+    // 已过期（workRightsStatusFrom 不看 latest、只按已通过记录判）且证件
+    // 仍有效（identity.status 为 verified 即 verifiedWorkerIds 的口径），
+    // 同时最新一条是带类型的待审提交（workRights.status 为 pending；不带
+    // 类型的存量待审不算，与核验页同口径）。横幅改说「审核中」，不给
+    // 更新链接；同时被 Ban 时只出 Ban 横幅。
+    workRightsPendingReview:
+      ban === null &&
+      identity.status === "verified" &&
+      workRights.status === "pending" &&
+      workRightsStatusFrom(undefined, latestVerified, today).status ===
+        "expired",
     // Reliability 过低的受限横幅（#3030）：与抢单资格同一个判定——
     // getReliability 的 grabBlock 就是 reliabilityFor 按
     // minScoreToGrab（60）算出的受限原因，不再单独算分数；只下发布尔，
@@ -318,6 +331,7 @@ export default function WorkerJobsPage() {
     ban,
     suspension,
     workRightsExpired,
+    workRightsPendingReview,
     reliabilityLow,
     identity,
     homeArea,
@@ -444,6 +458,17 @@ export default function WorkerJobsPage() {
       }}
     />
   ) : null;
+  // 签证过期但已有待审的新提交（#3073）：同一位置只出一条——两个布尔
+  // 互斥（workRights.status 一个是 pending 一个是 expired）。正文与 Job
+  // 详情的「审核中」文案共用；不链接去重新提交（再提交会撞
+  // one_pending_per_worker），进度在核验页看。
+  const workRightsPendingReviewNotice = workRightsPendingReview ? (
+    <WorkerRestrictionNotice
+      id="work-rights-pending-review"
+      title={t(lang, "worker.jobs.suspension.title")}
+      body={t(lang, "identity.grab.workRightsPendingReview")}
+    />
+  ) : null;
   // Reliability 过低的受限横幅（#3030）：紧挨工作权利横幅；正文与 Job
   // 详情的拦截文案共用（grabRejected.reliabilityLow），横幅不带分数
   //（#898 的隐私口径，分数只在「我的」页看）。
@@ -537,6 +562,7 @@ export default function WorkerJobsPage() {
     ban !== null ||
     suspension !== null ||
     workRightsExpired ||
+    workRightsPendingReview ||
     reliabilityLow ||
     identity !== "verified" ||
     profileIncomplete;
@@ -547,6 +573,7 @@ export default function WorkerJobsPage() {
           {banNotice}
           {suspensionNotice}
           {workRightsNotice}
+          {workRightsPendingReviewNotice}
           {reliabilityLowNotice}
           {identityNotice}
           {hint}

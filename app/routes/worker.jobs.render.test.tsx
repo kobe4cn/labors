@@ -150,6 +150,9 @@ function renderJobs(
   workRightsExpired = false,
   /** 分数过低横幅（#3030）：loader 下发的 reliabilityLow，默认不显示。 */
   reliabilityLow = false,
+  /** 新工作权利审核中横幅（#3073）：loader 下发的
+   *  workRightsPendingReview，默认不显示。 */
+  workRightsPendingReview = false,
 ): string {
   const Stub = createRoutesStub([
     {
@@ -183,6 +186,7 @@ function renderJobs(
             ban,
             suspension,
             workRightsExpired,
+            workRightsPendingReview,
             reliabilityLow,
             identity,
             homeArea,
@@ -981,6 +985,93 @@ describe("/worker/jobs 渲染：工作权利过期与分数过低受限横幅（
     expect(html.match(/id="work-rights-expired"/g) ?? []).toHaveLength(0);
     expect(html.match(/id="reliability-low"/g) ?? []).toHaveLength(0);
     expect(html).not.toContain(t("en", "worker.jobs.notice.workRightsExpired"));
+  });
+});
+
+describe("/worker/jobs 渲染：新工作权利审核中横幅（#3073）", () => {
+  // 与 #3030 的 describe 各自独立（写法照抄）：横幅按 id 锚定，正文与
+  // Job 详情的「审核中」文案共用；不给任何链接（提交已在排队审）。
+  function pendingNotice(html: string): string {
+    const start = html.indexOf('<div id="work-rights-pending-review"');
+    if (start === -1) {
+      return "";
+    }
+    // 横幅区块到下一个提示 / 位置行为止（再往后切片会伸进工具条的
+    // 链接，「无链接」断言会误中）。
+    const end = html.indexOf('data-testid="location-row"', start);
+    return html.slice(start, end === -1 ? start + 2000 : end);
+  }
+
+  it("en：审核中横幅恰好一处，标题与审核中文案按元素出现，没有任何链接，卡片照常渲染", () => {
+    const html = renderJobs(
+      ROWS,
+      "en",
+      false,
+      "start",
+      null,
+      undefined,
+      "verified",
+      "list",
+      null,
+      null,
+      false,
+      false,
+      true,
+    );
+
+    // 锚点恰好一处，下面的切片与正文断言才有意义（#1101）。
+    expect(html.match(/id="work-rights-pending-review"/g)).toHaveLength(1);
+    const segment = pendingNotice(html);
+    expect(segment).toContain(t("en", "worker.jobs.suspension.title"));
+    expect(segment).toContain(
+      t("en", "identity.grab.workRightsPendingReview").replaceAll(
+        "'",
+        "&#x27;",
+      ),
+    );
+    // 没有去更新 / 核验的链接（切片里没有任何 <a>）。
+    expect(segment).not.toContain("<a ");
+    // 被受限期间列表照常显示（不隐藏 Job）。
+    expect(html).toContain("Garden tidy-up");
+  });
+
+  it("zh-CN：审核中横幅文案「新的工作权利正在审核中，审核通过后即可抢单。」", () => {
+    const html = renderJobs(
+      ROWS,
+      "zh-CN",
+      false,
+      "start",
+      null,
+      undefined,
+      "verified",
+      "list",
+      null,
+      null,
+      false,
+      false,
+      true,
+    );
+
+    expect(html.match(/id="work-rights-pending-review"/g)).toHaveLength(1);
+    const segment = pendingNotice(html);
+    expect(segment).toContain(t("zh-CN", "worker.jobs.suspension.title"));
+    expect(segment).toContain(
+      t("zh-CN", "identity.grab.workRightsPendingReview"),
+    );
+    expect(segment).not.toContain("<a ");
+  });
+
+  it("布尔为 false：不渲染审核中横幅（文案键也不出现）", () => {
+    const html = renderJobs(ROWS, "en");
+
+    // 正例（触发时锚点渲染）在上面的用例里成立过；这里断页面默认没有
+    // 锚点，过期横幅也不在（两个布尔互斥，见 loader 测试）。
+    expect(html.match(/id="work-rights-pending-review"/g) ?? []).toHaveLength(
+      0,
+    );
+    expect(html).not.toContain(
+      t("en", "identity.grab.workRightsPendingReview"),
+    );
   });
 });
 

@@ -5515,8 +5515,9 @@ test.describe.serial("主链路", () => {
     await expect(cancelAmountsCard).not.toContainText("Call-out Fee");
 
     // 收尾：带定位那单也取消掉，不把在岗单留给后面的用例。先抹掉签到定位
-    // 再取消：真付 Call-out Fee 会给现建 Worker 留一笔应付，后面 Payout
-    // 页的「缺银行账户」名单按行数断言（#374）。三行金额上面已经核对过。
+    // 再取消：真付 Call-out Fee 会给现建 Worker 留一笔应付——Payout 页的
+    // 「缺银行账户」名单按 worker-1 过滤断言（#3071），多一行不影响，
+    // 这里只是少留杂数据。三行金额上面已经核对过。
     const stripped = await pool.query(
       "update assignments set check_in_lat = null, check_in_lng = null, check_in_accuracy_m = null, check_in_located_at = null where id = $1",
       [locatedAssignment.id],
@@ -14559,8 +14560,9 @@ test.describe.serial("主链路", () => {
   // response」，表单消失；zh-CN 有译文。整场跑时用主链路那张单：发起
   // Claim 只写 warranty_claims 一行，不动 Job / Assignment / 账本，
   // Operator 的页面不读 Claim，后面的用例不受影响（另造一张已验收的单
-  // 会让新 Worker 出现在 Payout 页的「缺银行账户」清单里，改坏 #374 的
-  // 断言）。Worker 的 Assignment 详情读这张 Claim，由下一条用例（#1569）
+  // 会让新 Worker 出现在 Payout 页的「缺银行账户」清单里；#3071 后该
+  // 清单按 worker-1 过滤断言，多一行不影响，这里主要是少留杂数据）。
+  // Worker 的 Assignment 详情读这张 Claim，由下一条用例（#1569）
   // 接着回应。
   test("requester-1 在已验收的工单详情发起 Warranty Claim：质保区块换成这张 Claim（#1542）", async () => {
     const page = requesterPage!;
@@ -17179,20 +17181,29 @@ test.describe.serial("主链路", () => {
 
     // #1448：worker-1 有应付（第一张 Job 的 NZ$120.00）但还没有银行账户，
     // 不入批、统计卡也不计（#1309），财务在对账页的最后一组看得到：一行
-    // 是这位 Worker 和金额，末行是合计。这一组只是清单，没有对照值，
-    // 不标红——整页仍然没有「Difference found」（上面的四组注释）。
+    // 是这位 Worker 和金额，末行是合计。#3071：e2e 按文件名字母序串行、
+    // 共用一个库，排在本文前面的 spec 也会给没绑银行账户的 Worker 留下
+    // 应付，这里不再按整组行数断言，只按 worker-1 过滤核对本用例自己的行
+    // （按单元格精确匹配，不能用 hasText：别的 spec 会造出「Worker 10」
+    // 之类，模糊匹配会混进来）；合计随全库数据变，只断言唯一且在末行，
+    // 金额不写死。这一组只是清单，没有对照值，不标红——整页仍然没有
+    // 「Difference found」（上面的四组注释）。
     const waiting = group("Payables waiting on a bank account");
     await expect(waiting).toHaveCount(1);
     const waitingRows = waiting.getByRole("table").locator("tbody tr");
-    await expect(waitingRows).toHaveCount(2);
-    await expect(waitingRows.nth(0).locator("td")).toHaveText([
+    const worker1Rows = waitingRows.filter({
+      has: page.getByRole("cell", { name: "Worker 1", exact: true }),
+    });
+    await expect(worker1Rows).toHaveCount(1);
+    await expect(worker1Rows.locator("td")).toHaveText([
       "Worker 1",
       "NZ$120.00",
     ]);
-    await expect(waitingRows.nth(1).locator("td")).toHaveText([
-      "Total",
-      "NZ$120.00",
-    ]);
+    const totalRows = waitingRows.filter({
+      has: page.getByRole("cell", { name: "Total", exact: true }),
+    });
+    await expect(totalRows).toHaveCount(1);
+    await expect(waitingRows.last().locator("td").first()).toHaveText("Total");
     await expect(waiting.getByText("Difference found")).toHaveCount(0);
     await expect(page.getByText("Difference found")).toHaveCount(0);
 

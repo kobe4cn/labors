@@ -60,6 +60,7 @@ import {
 import {
   IDENTITY_EXPIRED_ON,
   IDENTITY_VALID_UNTIL,
+  seedIdentityRecord,
   type SeedWorkRights,
 } from "../test/identity-fixtures";
 import { formatDateTime } from "../i18n/datetime";
@@ -1670,7 +1671,10 @@ describe("/worker/jobs/:jobId loader：不能 Grab 的原因事先评估（#746�
   const WORK_RIGHTS_CASES: {
     name: string;
     workRights: SeedWorkRights;
-    expected: "workRightsExpired" | "identityUnverified";
+    // #3073：签证过期之外再种一条带类型的待审新提交（最新一条是它时，
+    // 原因从 workRightsExpired 换成 workRightsPendingReview）。
+    pendingWorkRights?: SeedWorkRights;
+    expected: "workRightsExpired" | "identityUnverified" | "workRightsPendingReview";
   }[] = [
     {
       name: "签证已过期",
@@ -1683,6 +1687,17 @@ describe("/worker/jobs/:jobId loader：不能 Grab 的原因事先评估（#746�
       expected: "workRightsExpired",
     },
     {
+      name: "签证过期且新提交待审核（#3073）",
+      // 同上过期，但最新一条是带类型的待审提交：原因换「审核中」，
+      // Grab 判定不变（仍拒绝）。
+      workRights: {
+        type: "open_work_visa",
+        visaExpiresOn: IDENTITY_EXPIRED_ON,
+      },
+      pendingWorkRights: { type: "citizen" },
+      expected: "workRightsPendingReview",
+    },
+    {
       name: "已核验但从未提交工作权利（存量空列）",
       workRights: null,
       expected: "identityUnverified",
@@ -1690,13 +1705,22 @@ describe("/worker/jobs/:jobId loader：不能 Grab 的原因事先评估（#746�
   ];
   it.each(WORK_RIGHTS_CASES)(
     "$name（#3029）：loader 下发 $expected，直接 POST 409 同码，Job 仍 open、无 Assignment",
-    async ({ workRights, expected }) => {
+    async ({ workRights, pendingWorkRights, expected }) => {
       const { detail, commitLogin } = await loadRoutes();
       const repo = workerRouteState.repo!;
       await seedWorkerRouteUsers(repo);
       // 清掉 beforeEach 给 worker-1 的默认公民记录，只留本用例要的这条。
       workerRouteState.identityStore = undefined;
       await seedVerifiedIdentity("worker-1", IDENTITY_VALID_UNTIL, workRights);
+      if (pendingWorkRights !== undefined) {
+        await seedIdentityRecord(
+          workerRouteState.identityStore!,
+          "worker-1",
+          "pending",
+          IDENTITY_VALID_UNTIL,
+          pendingWorkRights,
+        );
+      }
       const target = await seedOpenJob(repo);
       const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 

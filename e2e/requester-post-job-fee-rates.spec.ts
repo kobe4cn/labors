@@ -78,6 +78,20 @@ const CUSTOM_FEE_TEXT = "NZ$7.70";
 const CUSTOM_PAYMENT_FEE_TEXT = "NZ$3.75";
 const CUSTOM_TOTAL_TEXT = "NZ$131.45";
 
+/**
+ * 支付手续费覆盖（#3044）的两个测试 Category：Service Fee 都跟随全局
+ * （NZ$6.00）；一个关闭支付手续费（快照 0/0，合计卡不显示 Payment Fee
+ * 行，合计 NZ$126.00），一个自定义 4% + $0.20（基数 12600 × 4% = 504 +
+ * 20 = 524，合计 NZ$131.24）。
+ */
+const PAYMENT_FEE_OFF_CATEGORY_ID = "test-payment-fee-off-3044";
+const PAYMENT_FEE_CUSTOM_CATEGORY_ID = "test-payment-fee-custom-3044";
+const PAYMENT_FEE_OFF_TITLE = "E2E payment fee off job";
+const PAYMENT_FEE_CUSTOM_TITLE = "E2E payment fee custom job";
+const PAYMENT_FEE_OFF_TOTAL_TEXT = "NZ$126.00";
+const PAYMENT_FEE_CUSTOM_TEXT = "NZ$5.24";
+const PAYMENT_FEE_CUSTOM_TOTAL_TEXT = "NZ$131.24";
+
 const REQUESTER_NAV = /^Requester main navigation$/;
 const POST_JOB_ITEM = /^Post a job$/;
 
@@ -98,7 +112,7 @@ const publishedJobIds: string[] = [];
 async function expectTotalCard(
   page: Page,
   feeText: string,
-  paymentFeeText: string,
+  paymentFeeText: string | null,
   totalText: string,
 ): Promise<void> {
   const card = page
@@ -106,12 +120,20 @@ async function expectTotalCard(
     .filter({ has: page.getByText("Service Fee", { exact: true }) });
   await expect(card).toHaveCount(1);
   await expect(card).toBeVisible();
-  for (const [label, amount] of [
+  // paymentFeeText 为 null（#3044，Category 关闭支付手续费）：支付手续费
+  // 为 0 时 PriceBreakdown 不渲染这一行，合计卡只剩三行。
+  if (paymentFeeText === null) {
+    await expect(card.getByText("Payment Fee", { exact: true })).toHaveCount(0);
+  }
+  const rows: (readonly [string, string])[] = [
     ["Job price", "NZ$120.00"],
     ["Service Fee", feeText],
-    ["Payment Fee", paymentFeeText],
+    ...(paymentFeeText === null
+      ? []
+      : [["Payment Fee", paymentFeeText] as const]),
     ["Total due", totalText],
-  ] as const) {
+  ];
+  for (const [label, amount] of rows) {
     const label$ = card.getByText(label, { exact: true });
     await expect(label$).toHaveCount(1);
     await expect(label$.locator("..")).toContainText(amount);
@@ -157,6 +179,23 @@ test.beforeAll(async ({ browser }) => {
     serviceFeeRate: { bps: 600, fixed: 50 },
     feeFollowsGlobal: false,
   });
+  // 支付手续费覆盖的两个测试 Category（#3044）：Service Fee 跟随全局，
+  // 只改支付手续费模式。
+  await repo.saveCategory({
+    ...houseCleaning,
+    id: PAYMENT_FEE_OFF_CATEGORY_ID,
+    names: { en: "E2E payment fee off category 3044" },
+    feeFollowsGlobal: true,
+    paymentFeeMode: "off",
+  });
+  await repo.saveCategory({
+    ...houseCleaning,
+    id: PAYMENT_FEE_CUSTOM_CATEGORY_ID,
+    names: { en: "E2E payment fee custom category 3044" },
+    feeFollowsGlobal: true,
+    paymentFeeMode: "custom",
+    paymentFeeRate: { bps: 400, fixed: 20 },
+  });
   // 全流程打收款实例（文件头）：发布 intent=publish 在主服务会 503。
   context = await browser.newContext({
     baseURL: PAYMENT_BASE_URL,
@@ -188,9 +227,15 @@ test.afterAll(async () => {
   }
   // 测试 Category 用完停用：main-flow 等按下拉/勾选项数断言（16 个
   // option、15 个 Category），留着启用的会让换序或单独重跑时数目对不上。
-  const testCategory = await repo.getCategory(TEST_CATEGORY_ID);
-  if (testCategory !== undefined) {
-    await repo.saveCategory({ ...testCategory, active: false });
+  for (const categoryId of [
+    TEST_CATEGORY_ID,
+    PAYMENT_FEE_OFF_CATEGORY_ID,
+    PAYMENT_FEE_CUSTOM_CATEGORY_ID,
+  ]) {
+    const testCategory = await repo.getCategory(categoryId);
+    if (testCategory !== undefined) {
+      await repo.saveCategory({ ...testCategory, active: false });
+    }
   }
   if (context !== undefined) {
     await context.close();
@@ -320,6 +365,68 @@ test("场景：单独设置 6% + $0.50 的 Category 发布 NZ$120，合计卡 Se
   // 支付手续费按全局 270/30 算（与 Service Fee 是否跟随全局无关）：
   // 12770 × 270‰ + 30 = 375 = 合计卡的 NZ$3.75（#2959、#2993）。
   expect(payment?.paymentFee).toBe(375);
+});
+
+test("场景：Category 关闭支付手续费发布 NZ$120，合计卡不显示 Payment Fee、合计 NZ$126.00，快照 0/0、paymentFee 0；自定义 4% + $0.20 的合计卡 NZ$5.24 / NZ$131.24、快照 400/20（#3044）", async () => {
+  test.setTimeout(120_000);
+  const requesterPage = page!;
+
+  await clickNav(requesterPage, REQUESTER_NAV, POST_JOB_ITEM);
+  await expect(requesterPage).toHaveURL(/\/requester\/jobs\/new$/);
+
+  // 关闭：合计卡、确认步骤、付款页都只有三行，合计 = 12000 + 600。
+  await fillPostJobForm(requesterPage, PAYMENT_FEE_OFF_CATEGORY_ID, PAYMENT_FEE_OFF_TITLE);
+  await expectTotalCard(requesterPage, GLOBAL_FEE_TEXT, null, PAYMENT_FEE_OFF_TOTAL_TEXT);
+  await requesterPage.getByRole("button", { name: "Confirm and pay" }).click();
+  await expect(
+    requesterPage.getByText("Review your job", { exact: true }),
+  ).toHaveCount(1);
+  await expectTotalCard(requesterPage, GLOBAL_FEE_TEXT, null, PAYMENT_FEE_OFF_TOTAL_TEXT);
+
+  const intentAmountsBefore = (await stubPaymentIntentAmounts()).length;
+  await Promise.all([
+    requesterPage.waitForURL(/\/requester\/jobs\/[^/]+\/pay$/),
+    requesterPage
+      .getByRole("button", { name: "Post at this price" })
+      .click(),
+  ]);
+  const offJobId = new URL(requesterPage.url()).pathname.split("/")[3]!;
+  publishedJobIds.push(offJobId);
+  await expectTotalCard(requesterPage, GLOBAL_FEE_TEXT, null, PAYMENT_FEE_OFF_TOTAL_TEXT);
+
+  // 快照显式写 0/0（不省略键，与 ADR 0033 §5 的旧 Job 区分）。
+  const offJob = await repo.getJob(offJobId);
+  expect(offJob?.category?.serviceFeeRate).toEqual({ bps: 500, fixed: 0 });
+  expect(offJob?.category?.paymentFeeRate).toEqual({ bps: 0, fixed: 0 });
+  const offPayment = await repo.getJobPayment(offJobId);
+  expect(offPayment?.fee).toBe(600);
+  expect(offPayment?.paymentFee).toBe(0);
+  expect((await stubPaymentIntentAmounts()).slice(intentAmountsBefore)).toEqual(
+    [12_600],
+  );
+
+  // 自定义：合计卡与确认步骤按 Category 自己的 400/20 预览，快照同值。
+  await clickNav(requesterPage, REQUESTER_NAV, POST_JOB_ITEM);
+  await expect(requesterPage).toHaveURL(/\/requester\/jobs\/new$/);
+  await fillPostJobForm(requesterPage, PAYMENT_FEE_CUSTOM_CATEGORY_ID, PAYMENT_FEE_CUSTOM_TITLE);
+  await expectTotalCard(requesterPage, GLOBAL_FEE_TEXT, PAYMENT_FEE_CUSTOM_TEXT, PAYMENT_FEE_CUSTOM_TOTAL_TEXT);
+  await requesterPage.getByRole("button", { name: "Confirm and pay" }).click();
+  await expect(
+    requesterPage.getByText("Review your job", { exact: true }),
+  ).toHaveCount(1);
+  await expectTotalCard(requesterPage, GLOBAL_FEE_TEXT, PAYMENT_FEE_CUSTOM_TEXT, PAYMENT_FEE_CUSTOM_TOTAL_TEXT);
+  await Promise.all([
+    requesterPage.waitForURL(/\/requester\/jobs\/[^/]+\/pay$/),
+    requesterPage
+      .getByRole("button", { name: "Post at this price" })
+      .click(),
+  ]);
+  const customJobId = new URL(requesterPage.url()).pathname.split("/")[3]!;
+  publishedJobIds.push(customJobId);
+  await expectTotalCard(requesterPage, GLOBAL_FEE_TEXT, PAYMENT_FEE_CUSTOM_TEXT, PAYMENT_FEE_CUSTOM_TOTAL_TEXT);
+  const customJob = await repo.getJob(customJobId);
+  expect(customJob?.category?.paymentFeeRate).toEqual({ bps: 400, fixed: 20 });
+  expect((await repo.getJobPayment(customJobId))?.paymentFee).toBe(524);
 });
 
 test("两机型截图发单页合计卡（2 张，#2940）", async ({ browser }) => {
