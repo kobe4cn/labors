@@ -68,7 +68,7 @@ import { JobsLocationRow } from "../worker/jobs-location-row";
 import { JobsViewToggle } from "../worker/jobs-view-toggle";
 import { JobsSortSelect } from "../worker/jobs-sort-select";
 import { Alert } from "../ui/alert";
-import { Briefcase } from "../ui/icons";
+import { Briefcase, CheckCircle, Circle } from "../ui/icons";
 import { EmptyState } from "../ui/empty-state";
 import { Pager, parsePage } from "../ui/pager";
 
@@ -686,18 +686,24 @@ export default function WorkerJobsPage() {
         <div className="flex flex-wrap items-center justify-end gap-2">
           <JobsSortSelect lang={lang} sort={sort} view={view} available={available} />
           {/* 开关链接（#3116）：href 按取反后的 available 拼（jobsHref
-              只在打开时写 available=1），不带 page 天然回第 1 页。样式
-              照视图切换的分段控件（MASTER.md 控件）：打开填充高亮。 */}
+              只在打开时写 available=1），不带 page 天然回第 1 页。紧凑
+              chip（布局修正）：393 / 412 宽、中英文下「列表/地图 + 排序 +
+              开关」要挤在一行（#2629 的单行与首卡顶边基线），可见文字用
+              短文案，完整含义放 aria-label 与 title；圆圈 / 打勾图标表示
+              开关态（不只靠颜色），打开时填充高亮。min-h-11 保 44px 高。 */}
           <Link
             to={jobsHref({ sort, view, available: !available })}
             aria-pressed={available}
-            className={`inline-flex min-h-11 items-center rounded-control border px-4 text-sm font-medium ${
+            aria-label={t(lang, "worker.jobs.onlyAvailable")}
+            title={t(lang, "worker.jobs.onlyAvailable")}
+            className={`inline-flex min-h-11 items-center gap-1 whitespace-nowrap rounded-control border px-2.5 text-sm font-medium ${
               available
-                ? "border-border bg-info-soft text-primary"
+                ? "border-primary bg-info-soft text-primary"
                 : "border-border text-muted-foreground hover:text-foreground"
             }`}
           >
-            {t(lang, "worker.jobs.onlyAvailable")}
+            {available ? <CheckCircle size={16} /> : <Circle size={16} />}
+            {t(lang, "worker.jobs.onlyAvailableShort")}
           </Link>
         </div>
       </div>

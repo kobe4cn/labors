@@ -1573,8 +1573,10 @@ describe("/worker/jobs 渲染：只看我有空的开关（#3116，Availability 
   // renderJobs 的 #3116 参数在最后两位（available / noSchedule），这里
   // 封一层只显露这两个，其余沿用默认（列表有单、资料填全、已核验）。
   // 英文文案里的 ' 会被 renderToStaticMarkup 转义成 &#x27;，按可访问名
-  // 找链接时写转义后的形式（markup.ts 的约定）。
-  const TOGGLE_EN = "Only jobs I&#x27;m free for";
+  // 找链接时写转义后的形式（markup.ts 的约定）。开关是紧凑 chip：
+  // markup.ts 按可见文字找（短文案），完整含义在 aria-label / title 上。
+  const TOGGLE_EN = "I&#x27;m free";
+  const TOGGLE_EN_FULL = "Only jobs I&#x27;m free for";
   const NO_SCHEDULE_EN =
     "You haven't set your availability, so only clashes with your current jobs are hidden.".replace(
       /'/g,
@@ -1613,6 +1615,8 @@ describe("/worker/jobs 渲染：只看我有空的开关（#3116，Availability 
     const tags = linkTagsByName(html, TOGGLE_EN);
     expect(tags).toHaveLength(1);
     expect(tags[0]).toContain('aria-pressed="false"');
+    expect(tags[0]).toContain(`aria-label="${TOGGLE_EN_FULL}"`);
+    expect(tags[0]).toContain(`title="${TOGGLE_EN_FULL}"`);
   });
 
   it("开关开（sort=start、view=list）：href 回到不带参数的本页（再点即关）、aria-pressed=true", () => {
@@ -1666,12 +1670,15 @@ describe("/worker/jobs 渲染：只看我有空的开关（#3116，Availability 
     ]);
   });
 
-  it("zh-CN：链接文案「只看我有空的」", () => {
+  it("zh-CN：可见短文案「我有空」，可访问名（aria-label）与 title 是「只看我有空的」", () => {
     const html = renderToggle(false, false, "zh-CN");
 
-    expect(linkHrefsByName(html, "只看我有空的")).toEqual([
+    expect(linkHrefsByName(html, "我有空")).toEqual([
       "/worker/jobs?available=1",
     ]);
+    const tags = linkTagsByName(html, "我有空");
+    expect(tags[0]).toContain('aria-label="只看我有空的"');
+    expect(tags[0]).toContain('title="只看我有空的"');
   });
 
   it("noSchedule：info 提示恰好一条（role=status），句子里带指向 /worker/me/availability 的链接（文字复用「我的可工作时间」）", () => {

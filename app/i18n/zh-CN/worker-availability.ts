@@ -25,6 +25,9 @@ const zhCN: Record<keyof typeof enWorkerAvailability, string> = {
   "worker.availability.error.tooMany": "一天最多 6 段时间。",
   "worker.availability.error.format": "请按 24 小时制 HH:MM 填写开始和结束时间。",
   "worker.jobs.onlyAvailable": "只看我有空的",
+  // 工具行里开关 chip 的可见短文案（#3116 布局修正）：完整含义在上一条，
+  // 作为 aria-label 与 title。
+  "worker.jobs.onlyAvailableShort": "我有空",
   "worker.jobs.onlyAvailableNoSchedule":
     "你还没设置可工作时间，目前只隐藏与已接工单时间冲突的工单。",
   "worker.jobs.onlyAvailableEmpty": "目前没有符合你可工作时间的工单。",

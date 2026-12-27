@@ -30,11 +30,11 @@ export function JobsSortSelect({
 }) {
   return (
     <Form method="get" className="flex items-center gap-2">
-      {/* 可见标签「排序」/「Sort」（票面要求下拉前有标签，选项用精简文案
-          才读得通）；select 另带同名 aria-label，可访问名不依赖 label 的
-          包裹关系。 */}
-      <label className="flex items-center gap-2">
-        <span className="text-sm text-muted-foreground">
+      {/* 标签「排序」/「Sort」（#3116 起视觉隐藏，sr-only 保留给读屏：
+          工具行多了「只看我有空的」开关，393 宽下要挤在一行）；select
+          另带同名 aria-label，可访问名不依赖 label 的包裹关系。 */}
+      <label className="flex items-center">
+        <span className="sr-only">
           {t(lang, "worker.jobs.sort.compactLabel")}
         </span>
         <select
