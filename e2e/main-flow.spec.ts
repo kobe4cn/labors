@@ -4229,6 +4229,14 @@ test.describe.serial("主链路", () => {
       await expect(zhRefunded).toHaveCount(1);
       await expect(zhRefunded.locator("..")).toContainText("NZ$6.00");
       await expect(zhRefunded.locator("..")).not.toContainText("工单价格");
+      // 有差额时「发布时金额」卡只列三项分项，不出「退款合计」（#3221）：
+      // 差额不自动退回，合计会把它当成已退金额。
+      const zhOriginal = page
+        .getByRole("heading", { name: "发布时金额", exact: true })
+        .locator("..");
+      await expect(zhOriginal).toContainText("工单价格NZ$120.00");
+      await expect(zhOriginal).toContainText("平台服务费NZ$6.00");
+      await expect(zhOriginal).not.toContainText("退款合计");
 
       await switchLang(page, "en", detailPath);
       const enHeading = page.getByRole("heading", {
@@ -4251,6 +4259,12 @@ test.describe.serial("主链路", () => {
       await expect(enRefunded).toHaveCount(1);
       await expect(enRefunded.locator("..")).toContainText("Service Fee");
       await expect(enRefunded.locator("..")).not.toContainText("Job price");
+      const enOriginal = page
+        .getByRole("heading", { name: "Amount at publish", exact: true })
+        .locator("..");
+      await expect(enOriginal).toContainText("Job priceNZ$120.00");
+      await expect(enOriginal).toContainText("Service FeeNZ$6.00");
+      await expect(enOriginal).not.toContainText("Refund total");
     } finally {
       await switchLang(page, "en", detailPath);
     }
@@ -4359,6 +4373,9 @@ test.describe.serial("主链路", () => {
       name: "Refund shortfall",
       exact: true,
     });
+    const originalCard = page
+      .getByRole("heading", { name: "Amount at publish", exact: true })
+      .locator("..");
 
     // 1. 额度覆盖全部差额：三行都已退，合计 NZ$129.70，没有差额卡
     const coveredPath = await seedCancelledWithExternal(
@@ -4376,6 +4393,8 @@ test.describe.serial("主链路", () => {
     await expect(refundedCard).toContainText("Payment FeeNZ$3.70");
     await expect(refundedCard).toContainText("Refund totalNZ$129.70");
     await expect(shortfallHeading).toHaveCount(0);
+    // 全退（差额都被抵扣）时「Amount at publish」卡照常显示退款合计（#3221）
+    await expect(originalCard).toContainText("Refund totalNZ$129.70");
     const main = page.getByRole("main");
     await expect(main).not.toContainText("will not be refunded");
     await expect(main).not.toContainText("re_e2e_3127_external_full");
@@ -4397,6 +4416,9 @@ test.describe.serial("主链路", () => {
     await expect(partialCard).toContainText(
       "Refunded NZ$1.00; NZ$5.00 will not be refunded automatically.",
     );
+    // 有差额：「Amount at publish」卡只列分项，不显示退款合计（#3221）
+    await expect(originalCard).toContainText("Service FeeNZ$6.00");
+    await expect(originalCard).not.toContainText("Refund total");
 
     // 3. 只有 pending / failed 的网关外退款：与改前一致（#2975 方案 A）
     const pendingPath = await seedCancelledWithExternal(
