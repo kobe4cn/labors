@@ -23,3 +23,17 @@ export async function withNetworkError<T>(
     throw error;
   }
 }
+
+/**
+ * actionResult 是不是 withNetworkError 转出的中断结果。路由的
+ * shouldRevalidate 用它：中断结果返回 false，不重跑 loader。actionResult
+ * 运行时可能是任意值（undefined、""、校验错误对象），用 in 收窄、不做断言。
+ */
+export function isNetworkErrorResult(result: unknown): boolean {
+  return (
+    typeof result === "object" &&
+    result !== null &&
+    "networkError" in result &&
+    result.networkError === true
+  );
+}

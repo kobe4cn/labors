@@ -42,7 +42,7 @@ import {
   parseCredentialForm,
   type CredentialFormErrors,
 } from "../worker/credential-form";
-import { withNetworkError } from "../form-network-error";
+import { isNetworkErrorResult, withNetworkError } from "../form-network-error";
 import { formResultOf } from "../form-result";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
@@ -175,8 +175,7 @@ export function shouldRevalidate({
   actionResult,
   defaultShouldRevalidate,
 }: ShouldRevalidateFunctionArgs) {
-  // actionResult 是 unknown：只比对中断标记（=== 对任意运行时值安全）。
-  if ((actionResult as { networkError?: unknown } | undefined)?.networkError === true) {
+  if (isNetworkErrorResult(actionResult)) {
     return false;
   }
   return defaultShouldRevalidate;

@@ -806,3 +806,45 @@ describe("/worker/credentials 组件：驳回理由显示（#2800）", () => {
     ).toBeNull();
   });
 });
+
+// #3082：clientAction 的中断结果按 200 处理、默认会重跑 loader；中断还在
+// 时 loader 的 .data GET 也失败、整页跳 500，所以中断时必须不重读，
+// 其余情况原样按默认。
+describe("/worker/credentials shouldRevalidate：网络中断不重读", () => {
+  const base = {} as Parameters<
+    typeof import("./worker.credentials").shouldRevalidate
+  >[0];
+
+  it("网络中断结果返回 false（即使默认要重读）", async () => {
+    const { shouldRevalidate } = await import("./worker.credentials");
+
+    expect(
+      shouldRevalidate({
+        ...base,
+        actionResult: { networkError: true },
+        actionStatus: 200,
+        defaultShouldRevalidate: true,
+      }),
+    ).toBe(false);
+  });
+
+  it("其余情况原样返回 defaultShouldRevalidate", async () => {
+    const { shouldRevalidate } = await import("./worker.credentials");
+
+    expect(
+      shouldRevalidate({
+        ...base,
+        actionResult: { errors: { form: "duplicatePending" } },
+        actionStatus: 400,
+        defaultShouldRevalidate: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldRevalidate({
+        ...base,
+        actionStatus: 200,
+        defaultShouldRevalidate: true,
+      }),
+    ).toBe(true);
+  });
+});

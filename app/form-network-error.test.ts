@@ -5,7 +5,11 @@
 // 原样透传（同一个引用）。
 import { describe, expect, it } from "vitest";
 
-import { isNetworkError, withNetworkError } from "./form-network-error";
+import {
+  isNetworkError,
+  isNetworkErrorResult,
+  withNetworkError,
+} from "./form-network-error";
 
 describe("isNetworkError", () => {
   it("TypeError（含 fetch 失败的两种典型文案）返回 true", () => {
@@ -69,5 +73,20 @@ describe("withNetworkError", () => {
   it("正常返回值原样透传", async () => {
     const value = { errors: { form: "alreadyPending" } };
     await expect(withNetworkError(async () => value)).resolves.toBe(value);
+  });
+});
+
+// 路由 shouldRevalidate 靠它认中断结果（返回 false 不重跑 loader）。
+describe("isNetworkErrorResult", () => {
+  it("{ networkError: true } 返回 true", () => {
+    expect(isNetworkErrorResult({ networkError: true })).toBe(true);
+  });
+
+  it("undefined、\"\"、校验错误结果返回 false", () => {
+    expect(isNetworkErrorResult(undefined)).toBe(false);
+    expect(isNetworkErrorResult("")).toBe(false);
+    expect(
+      isNetworkErrorResult({ errors: { form: "alreadyPending" } }),
+    ).toBe(false);
   });
 });

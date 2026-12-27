@@ -21,7 +21,7 @@ import type { Route } from "./+types/worker.identity";
 import { requireRole } from "../auth/session.server";
 import { identityStatusFromLatest, WORK_RIGHTS_TYPES } from "../core/identity-verification";
 import { getServerIdentityVerificationStore } from "../core/marketplace.server";
-import { withNetworkError } from "../form-network-error";
+import { isNetworkErrorResult, withNetworkError } from "../form-network-error";
 import { formResultOf } from "../form-result";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
@@ -219,7 +219,7 @@ export function shouldRevalidate({
   // 网络中断（#3082）：clientAction 返回的中断结果按 200 处理、框架默认
   // 会重跑 loader；中断还在时 loader 的 .data GET 也失败，整页照样跳 500。
   // 返回 false 留在原页面，已填字段与已选文件保留，再点提交即可重试。
-  if ((actionResult as { networkError?: unknown } | undefined)?.networkError === true) {
+  if (isNetworkErrorResult(actionResult)) {
     return false;
   }
   return defaultShouldRevalidate;
