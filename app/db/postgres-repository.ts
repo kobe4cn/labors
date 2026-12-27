@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, notExists, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, notExists, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { alias, unionAll } from "drizzle-orm/pg-core";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
@@ -58,6 +58,7 @@ import type {
   NewPayoutLineResult,
   NewRating,
   NewTopUp,
+  OperatorJobsFilter,
   Organization,
   OrganizationMember,
   OrganizationMemberRemoval,
@@ -91,6 +92,7 @@ import type {
   WorkerTierStats,
 } from "../core/ports";
 import {
+  assertOperatorJobsPageQuery,
   assertOperatorPermissionAllowed,
   CategoryNotFoundError,
   DuplicatePendingCredentialError,
@@ -2725,6 +2727,68 @@ export class PostgresRepository implements Repository {
       .from(schema.assignments)
       .orderBy(schema.assignments.seq);
     return rows.map(assignmentFromRow);
+  }
+
+  async listOperatorJobsPage(opts: {
+    filter: OperatorJobsFilter;
+    limit: number;
+    offset: number;
+  }): Promise<{ jobs: Job[]; assignments: Assignment[]; total: number }> {
+    assertOperatorJobsPageQuery(opts);
+    // 排序与切页都在数据库里做（STR-015 压测：不再全量读进内存），一共
+    // 三条查询，次数不随数据量增长（#1101）：count、本页 Job、本页 Job
+    // 的 Assignment。inProgress 的「当前 Assignment」与 fake 的
+    // currentAssignmentForJob 同口径（同 Job 最后一条 abandoned_at 为空
+    // 的行），用相关子查询取；没有行时子查询返回 NULL，IN 结果为 NULL、
+    // 不选——Job 是 grabbed 但当前行已 withdrawn / accepted 的不算。
+    const inProgressStatuses = sql.join(
+      IN_PROGRESS_STATUSES.map((status) => sql`${status}`),
+      sql`, `,
+    );
+    let where: SQL | undefined;
+    if (opts.filter === "open") {
+      where = eq(schema.jobs.status, "open");
+    } else if (opts.filter === "inProgress") {
+      where = and(
+        eq(schema.jobs.status, "grabbed"),
+        sql`(select a.status from ${schema.assignments} a where a.job_id = ${schema.jobs.id} and a.abandoned_at is null order by a.seq desc limit 1) in (${inProgressStatuses})`,
+      );
+    }
+    const counted = await this.db
+      .select({ total: sql<string>`count(*)` })
+      .from(schema.jobs)
+      .where(where);
+    const rows = await this.db
+      .select()
+      .from(schema.jobs)
+      .where(where)
+      // 发布时间倒序、id 升序（同秒稳定），对齐 fake 的排序。
+      .orderBy(desc(schema.jobs.publishedAt), asc(schema.jobs.id))
+      .limit(opts.limit)
+      .offset(opts.offset);
+    const jobs = rows.map(jobFromRow);
+    const total = Number(counted[0]?.total ?? 0);
+    // 本页没有 Job 时不查 assignments（inArray 空数组生成不了合法的
+    // IN 列表），直接返回空。
+    if (jobs.length === 0) {
+      return { jobs, assignments: [], total };
+    }
+    const assignmentRows = await this.db
+      .select()
+      .from(schema.assignments)
+      // 全部行（含 abandoned），#3087 的路由要重算 hasWorker。
+      .where(
+        inArray(
+          schema.assignments.jobId,
+          jobs.map((job) => job.id),
+        ),
+      )
+      .orderBy(schema.assignments.seq);
+    return {
+      jobs,
+      assignments: assignmentRows.map(assignmentFromRow),
+      total,
+    };
   }
 
   async listAutoGrabsSince(
