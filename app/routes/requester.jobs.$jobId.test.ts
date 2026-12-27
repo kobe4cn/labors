@@ -6735,6 +6735,47 @@ describe("/requester/jobs/:jobId：重新放出后的工人卡片与聊天入口
     expect(JSON.stringify(data)).not.toContain("worker-");
   });
 
+  it("重新放出后没人再 Grab、到点过期（REF-012）：状态签 expired，工人卡片不下发", async () => {
+    const { requesterJobDetail, job, cookie } = await reopenedNoShowJob();
+
+    // 过期规则只处理 open 的 Job：重新放出的单到（可能延长后的）窗口
+    // 结束仍没人 Grab 就过期（#2556）。A1（withdrawn + noShowAt）原样
+    // 留着，但它不该再把详情页拉回「工人已退出」。
+    await jobExpiryRule({ repo: workerRouteState.repo! })(
+      (await workerRouteState.repo!.getJob(job.id))!.timeWindow.end,
+    );
+    expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe(
+      "expired",
+    );
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as Detail & {
+      status: string;
+      refund: {
+        jobPrice: { processingCents: number };
+        serviceFee: { processingCents: number };
+        paymentFee: { processingCents: number };
+      } | null;
+    };
+
+    // REF-012：状态取 Job 的 expired，不取回 A1 的 withdrawn。
+    expect(data.status).toBe("expired");
+    // 工人卡片（收藏 / 拉黑）不显示，头像不下发。
+    expect(data.canMarkWorker).toBe(false);
+    expect(data.workerAvatarSrc).toBeNull();
+    // 整单含 Service Fee 退款已入账：退款卡三行按应退金额下发。
+    expect(data.refund).toEqual({
+      jobPrice: { refundedCents: 0, processingCents: 12000, notAutoRefundedCents: 0 },
+      serviceFee: { refundedCents: 0, processingCents: 600, notAutoRefundedCents: 0 },
+      paymentFee: { refundedCents: 0, processingCents: 370, notAutoRefundedCents: 0 },
+    });
+    // No-show 的重新放出说明卡（#2687）只在 Job 回 open 时下发。
+    expect(data.noShowReopenedAtText).toBeNull();
+    // 不下发 workerId 或工人名字（#739 同口径）。
+    expect(JSON.stringify(data)).not.toContain("worker-");
+  });
+
   it("另一个 Worker（worker-2）再次 Grab（A2）：canMarkWorker true、头像随 A2 下发，聊天入口恢复「聊天」指向 A2，noShowReopenedAtText 变 null", async () => {
     const { requesterJobDetail, commitLogin, marketplace, job, grabbed, cookie } =
       await reopenedNoShowJob();

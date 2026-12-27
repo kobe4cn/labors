@@ -3,8 +3,8 @@
 // Operator / 未设权限的 Operator 403，页面与 .data 请求都挡）、列表数据
 //（欠款余额与最新处理）与三个处理 action（核销 / 收回 / 催收中）。拒绝
 // 路径一律不写库（withoutWrite 同时回归账本与处理记录）；金额与余额的
-// 判断在 core 的打款锁内做，路由层只做原因的严格清洗（parseStrictText
-// 比 core 的 parseRecoveryReason 更严，挡零宽字符）。
+// 判断在 core 的打款锁内做，路由层先做原因的清洗（parseStrictText，与
+// core 的 parseRecoveryReason 同一判定，#3125 起两层规则一致）。
 // repository.server / marketplace.server 换成内存 fake（写法同
 // operator.payouts.test.ts，本文件单独持有 state）。
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -714,8 +714,8 @@ describe("/operator/recoveries action：未知 intent", () => {
 
 describe("/operator/recoveries action：原因的不可信输入", () => {
   // 路由层 parseStrictText 的错误码（required / invalidCharacters /
-  // tooLong），不是 core 的 invalid_reason：core 对零宽字符放行，这里
-  // 断言路由层先挡下（去掉 parseStrictText 检查，零宽用例会写库变红）。
+  // tooLong），不是 core 的 invalid_reason：路由层先挡，不进 core、
+  // 不写库（去掉 parseStrictText 检查，零宽用例会写库变红）。
   it.each([
     ["空串", "", "required"],
     ["只有空白", " \t ", "required"],
@@ -734,11 +734,11 @@ describe("/operator/recoveries action：原因的不可信输入", () => {
     });
   });
 
-  // 零宽字符：core 的 parseRecoveryReason 挡不住（只挡 C0 与 DEL），
-  // 路由层 parseStrictText 必须挡——这两条是「去掉路由层检查就变红」
-  // 的关键用例。
+  // 零宽字符在路由层就挡下（字段错误码，不进 core）；core 的
+  // parseRecoveryReason 现在同样拒绝（#3125 起复用 parseStrictText，
+  // 两层判定一致）——这两条仍是「去掉路由层检查就变红」的关键用例。
   it.each([
-    ["单独的零宽空格 U+200B（core 会放行）", "​", "required"],
+    ["单独的零宽空格 U+200B", "​", "required"],
     ["夹在文字中间的 U+200B", "协商​减免", "invalidCharacters"],
   ])("原因含零宽字符（%s）：400 加字段错误，不写库", async (_label, value, errorCode) => {
     const { operatorRecoveries } = await loadRoutes();

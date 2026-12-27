@@ -509,6 +509,52 @@ describe("processRecovery", () => {
     },
   );
 
+  // 只含零宽等不可见字符（G4 POUT-012）：trim 后看似空白、原因列显示空白，拒绝
+  it.each([
+    { label: "纯零宽空格（U+200B×2）", value: "\u200B\u200B" },
+    { label: "BOM（U+FEFF）", value: "\uFEFF" },
+    { label: "ZWNJ + ZWJ（U+200C U+200D）", value: "\u200C\u200D" },
+    { label: "零宽夹空格", value: "\u200B \u200B" },
+    { label: "夹带双向覆盖符", value: "账号\u202E已注销" },
+    { label: "夹带 isolate 控制符", value: "Account\u2066closed" },
+  ])(
+    "原因 × $label：invalid_reason，不写记录、不记账",
+    async ({ value }) => {
+      const { repo, recovery } = setup();
+      await seedOutstanding(repo, "worker-1", 10_000);
+      await expect(
+        recovery.processRecovery({
+          workerId: "worker-1",
+          kind: "write_off",
+          amount: "100",
+          reason: value,
+          operatorId: "operator-1",
+        }),
+      ).rejects.toMatchObject({ code: "invalid_reason" });
+      expect(await repo.listRecoveryActions()).toHaveLength(0);
+      expect(await repo.listLedgerEntries()).toHaveLength(1);
+    },
+  );
+
+  it("正常原因（中文 + ZWJ 组合 emoji）通过：记录存 trim 后的原文", async () => {
+    const { repo, recovery } = setup();
+    await seedOutstanding(repo, "worker-1", 10_000);
+
+    await expect(
+      recovery.processRecovery({
+        workerId: "worker-1",
+        kind: "write_off",
+        amount: "100",
+        reason: "  账号已注销 👨‍👩‍👧  ",
+        operatorId: "operator-1",
+      }),
+    ).resolves.toMatchObject({ kind: "write_off" });
+    expect(await repo.listRecoveryActions()).toHaveLength(1);
+    expect((await repo.listRecoveryActions())[0]?.reason).toBe(
+      "账号已注销 👨‍👩‍👧",
+    );
+  });
+
   it("操作人为空串：拒绝（不写记录、不记账）", async () => {
     const { repo, recovery } = setup();
     await seedOutstanding(repo, "worker-1", 10_000);
