@@ -12,7 +12,7 @@ import { MAX_CLAIM_DESCRIPTION_LENGTH } from "../core/warranty-claim";
 import type { LocalizedText } from "../core/ports";
 import { parseFreeText, type TextErrorCode } from "../form-text";
 import type { Lang } from "../i18n";
-import { collectPhotos, photoBytes, type UploadedPhoto } from "./evidence-form";
+import { collectPhotos, loadCheckedPhotos, type UploadedPhoto } from "./evidence-form";
 
 /** Dispute 400 的字段错误码：photo 与完工证据同一套（collectPhotos）；
  *  0 张照片合法，所以 photo 没有 required。 */
@@ -110,13 +110,18 @@ export async function parseDisputeForm(
     return { ok: false, fieldErrors };
   }
   const files = "error" in photos ? [] : photos.files;
+  // 字节过魔数校验（ACC-015）：认不出图片类型（含伪装 Content-Type 的
+  // 文本）整单 400，不进 Core 命令。
+  const loaded = await loadCheckedPhotos(files);
+  if ("error" in loaded) {
+    fieldErrors.disputePhoto = "invalid";
+    return { ok: false, fieldErrors };
+  }
   return {
     ok: true,
     value: {
       statement: { text: statementParsed.text, lang },
-      photos: await Promise.all(
-        files.map((file) => photoBytes(file)),
-      ),
+      photos: loaded.photos,
     },
   };
 }

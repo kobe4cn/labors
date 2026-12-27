@@ -29,6 +29,7 @@ import {
   MAX_REPAIR_PHOTOS,
 } from "../core/warranty-claim";
 import { MAX_PHOTO_BYTES } from "../worker/evidence-form";
+import { JPEG_BYTES } from "../test/photo-bytes";
 import {
   InMemoryTranslationCache,
   RecordingTranslator,
@@ -3101,7 +3102,7 @@ function checkInForm(): FormData {
   fd.append("intent", "checkIn");
   fd.append(
     "photo",
-    new File([new Uint8Array([1, 2, 3])], "a.jpg", { type: "image/jpeg" }),
+    new File([JPEG_BYTES], "a.jpg", { type: "image/jpeg" }),
   );
   fd.append(
     "photoCapturedAt",
@@ -3116,11 +3117,11 @@ function evidenceForm(note = "All done"): FormData {
   fd.append("intent", "evidence");
   fd.append(
     "photos",
-    new File([new Uint8Array([4, 5, 6])], "b.jpg", { type: "image/jpeg" }),
+    new File([JPEG_BYTES], "b.jpg", { type: "image/jpeg" }),
   );
   fd.append(
     "photos",
-    new File([new Uint8Array([7, 8, 9])], "c.jpg", { type: "image/jpeg" }),
+    new File([JPEG_BYTES], "c.jpg", { type: "image/jpeg" }),
   );
   fd.append("note", note);
   appendCapturedAtEachPhoto(fd, 2);
@@ -3133,7 +3134,7 @@ function singlePhotoEvidenceForm(note = "All done"): FormData {
   fd.append("intent", "evidence");
   fd.append(
     "photos",
-    new File([new Uint8Array([4, 5, 6])], "b.jpg", { type: "image/jpeg" }),
+    new File([JPEG_BYTES], "b.jpg", { type: "image/jpeg" }),
   );
   fd.append("note", note);
   appendCapturedAtEachPhoto(fd, 1);
@@ -3509,7 +3510,7 @@ describe("/worker/assignments/:assignmentId action：到场签到", () => {
     const fd = checkInForm();
     fd.append(
       "photo",
-      new File([new Uint8Array([4, 5, 6])], "b.jpg", { type: "image/jpeg" }),
+      new File([JPEG_BYTES], "b.jpg", { type: "image/jpeg" }),
     );
     // 第二张照片也要有一个 photoCapturedAt（个数与文件一致，#555）。
     appendCapturedAtEachPhoto(fd, 1);
@@ -4369,11 +4370,11 @@ describe("/worker/assignments/:assignmentId action：提交完工凭证", () => 
     fd.append("intent", "evidence");
     fd.append(
       "photos",
-      new File([new Uint8Array([4, 5, 6])], "b.jpg", { type: "image/jpeg" }),
+      new File([JPEG_BYTES], "b.jpg", { type: "image/jpeg" }),
     );
     fd.append(
       "photos",
-      new File([new Uint8Array([7, 8, 9])], "c.jpg", { type: "image/jpeg" }),
+      new File([JPEG_BYTES], "c.jpg", { type: "image/jpeg" }),
     );
     fd.append("note", "All done");
     fd.append(
@@ -7590,7 +7591,7 @@ function disputeForm(statement?: FormDataEntryValue, photoCount = 0): FormData {
   for (let i = 0; i < photoCount; i += 1) {
     fd.append(
       "photos",
-      new File([new Uint8Array([i + 1])], `d${i}.jpg`, { type: "image/jpeg" }),
+      new File([JPEG_BYTES], `d${i}.jpg`, { type: "image/jpeg" }),
     );
   }
   return fd;
@@ -9299,7 +9300,7 @@ function repairPhotoForm(
   for (let i = 0; i < photoCount; i++) {
     fd.append(
       "repairPhotos",
-      new File([new Uint8Array([i + 1, 2, 3])], `repair-${i}.jpg`, {
+      new File([JPEG_BYTES], `repair-${i}.jpg`, {
         type: "image/jpeg",
       }),
     );

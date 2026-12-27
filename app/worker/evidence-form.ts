@@ -10,6 +10,7 @@
 // 不写日志（见 app/core/evidence-rejected.ts 文件头）。
 import { normalizeGeoFix } from "../core/geo-fix";
 import { MAX_PHOTOS } from "../core/photo-limits";
+import { sniffPhotoContentType } from "../core/photo-content-type";
 import type { GeoFix, LocalizedText } from "../core/ports";
 import { parseFreeText } from "../form-text";
 import type { Lang } from "../i18n";
@@ -44,10 +45,10 @@ export interface EvidenceFieldErrors {
 }
 
 /**
- * 表单解析出的照片（#555）：字节与 contentType 直通，capturedAt 来自
- * 隐藏字段 photoCapturedAt（客户端 File.lastModified），可能缺省——
- * 缺省按 capturedAtMissing 拒（#667），其余非 Date 值按 outOfWindow 拒
- *（#409）。
+ * 表单解析出的照片（#555）：字节与魔数识别出的 contentType（ACC-015），
+ * capturedAt 来自隐藏字段 photoCapturedAt（客户端 File.lastModified），
+ * 可能缺省——缺省按 capturedAtMissing 拒（#667），其余非 Date 值按
+ * outOfWindow 拒（#409）。
  */
 export interface UploadedPhoto {
   data: Uint8Array;
@@ -225,41 +226,57 @@ export function collectPhotos(
   return { files };
 }
 
-export async function photoBytes(file: File): Promise<{
-  data: Uint8Array;
-  contentType: string;
-}> {
-  // contentType 是客户端 File.type 直通的未校验输入：白名单由 Core 的
-  // safePhotoContentType 在 put 前处理（#319），路由不过滤。
-  return {
-    data: new Uint8Array(await file.arrayBuffer()),
-    contentType: file.type,
-  };
+/**
+ * 逐张读字节并按魔数识别类型（ACC-015）：任一张认不出（非图片、伪装
+ * Content-Type 的文本、空字节）→ { error: "invalid" }，调用方整单 400；
+ * 全部认得 → 字节与魔数识别出的 contentType。contentType 不再直通客户端
+ * File.type：白名单外的类型、与字节不符的类型都到不了 Core。
+ */
+export async function loadCheckedPhotos(
+  files: File[],
+): Promise<
+  { error: "invalid" } | { photos: { data: Uint8Array; contentType: string }[] }
+> {
+  const reads = await Promise.all(files.map((file) => file.arrayBuffer()));
+  const photos: { data: Uint8Array; contentType: string }[] = [];
+  for (const buffer of reads) {
+    const data = new Uint8Array(buffer);
+    const contentType = sniffPhotoContentType(data);
+    if (contentType === undefined) {
+      return { error: "invalid" };
+    }
+    photos.push({ data, contentType });
+  }
+  return { photos };
 }
 
 /**
- * 非空文件 → Core 的照片输入：字节直通，photoCapturedAt 按序挂上
- * （#555）。隐藏字段的个数与非空文件对不上（客户端没生成 / 篡改）时
- * 整组不挂：全部视同未提供，Core 按 capturedAtMissing 整单拒绝
- *（#667），解析层不因此 400。
+ * 非空文件 → Core 的照片输入：字节过魔数校验（loadCheckedPhotos，认不
+ * 出整单 invalid），photoCapturedAt 按序挂上（#555）。隐藏字段的个数与
+ * 非空文件对不上（客户端没生成 / 篡改）时整组不挂：全部视同未提供，
+ * Core 按 capturedAtMissing 整单拒绝（#667），解析层不因此 400。
  */
 async function photoInputs(
   fd: FormData,
   files: File[],
-): Promise<UploadedPhoto[]> {
+): Promise<{ error: "invalid" } | { photos: UploadedPhoto[] }> {
+  const loaded = await loadCheckedPhotos(files);
+  if ("error" in loaded) {
+    return loaded;
+  }
   const raws = fd.getAll("photoCapturedAt");
   const aligned = raws.length === files.length;
-  return Promise.all(
-    files.map(async (file, index) => {
+  return {
+    photos: loaded.photos.map((photo, index) => {
       const capturedAt = aligned
         ? parseCapturedAtField(raws[index])
         : undefined;
       return {
-        ...(await photoBytes(file)),
+        ...photo,
         ...(capturedAt === undefined ? {} : { capturedAt }),
       };
     }),
-  );
+  };
 }
 
 /** 两个表单共用：照片 + 定位的字段判定；photoFiles 留空表示照片有错。 */
@@ -302,10 +319,16 @@ export async function parseCheckInForm(
   if (photoFiles === undefined || Object.keys(fieldErrors).length > 0) {
     return { ok: false, fieldErrors };
   }
+  const photos = await photoInputs(fd, photoFiles);
+  if ("error" in photos) {
+    // 字节认不出图片类型（ACC-015）：整单 400，不进 Core 命令。
+    fieldErrors.photo = "invalid";
+    return { ok: false, fieldErrors };
+  }
   return {
     ok: true,
     input: {
-      beforePhotos: await photoInputs(fd, photoFiles),
+      beforePhotos: photos.photos,
       ...(location === undefined ? {} : { location }),
     },
   };
@@ -347,10 +370,16 @@ export async function parseEvidenceForm(
   ) {
     return { ok: false, fieldErrors };
   }
+  const photos = await photoInputs(fd, photoFiles);
+  if ("error" in photos) {
+    // 字节认不出图片类型（ACC-015）：整单 400，不进 Core 命令。
+    fieldErrors.photo = "invalid";
+    return { ok: false, fieldErrors };
+  }
   return {
     ok: true,
     input: {
-      photos: await photoInputs(fd, photoFiles),
+      photos: photos.photos,
       note,
       ...(location === undefined ? {} : { location }),
     },

@@ -7,8 +7,8 @@
 // 和照片都通过之后的那次提交才会显示（#730：下拉框里选不到非法类型，
 // 不改实现）。执照号与照片是隐私数据：失败结果只带固定错误码，绝不带
 // 原始值；调用方同样不得把表单内容打进日志。单张照片的写法参照
-// app/worker/evidence-form.ts 的 collectPhotos / photoBytes（那边是
-// 多张 + capturedAt，不共用）。
+// app/worker/evidence-form.ts 的 collectPhotos / loadCheckedPhotos（那边
+// 是多张 + capturedAt，不共用）。
 import { parseLicenceNumber } from "../core/credential";
 import { safePhotoContentType } from "../core/photo-content-type";
 import { MAX_PHOTO_BYTES } from "./evidence-form";
