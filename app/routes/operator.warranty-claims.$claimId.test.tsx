@@ -19,6 +19,8 @@ import OperatorWarrantyClaimDetailPage, {
   claimDetailHref,
 } from "./operator.warranty-claims.$claimId";
 import { InMemoryRepository } from "../core/fakes";
+import type { AuditRecord } from "../core/audit-log";
+import { InMemoryAuditLog } from "../core/audit-log";
 import {
   InMemoryWarrantyClaimStore,
   type NewWarrantyClaim,
@@ -32,6 +34,9 @@ const state = vi.hoisted(() => ({
   // 工厂的结果跨 resetModules 缓存，不能在工厂体里建；beforeEach 清掉即与
   // repo 同轮换新（写法同 operator.warranty-claims.test.ts）。
   claimStore: undefined as InMemoryWarrantyClaimStore | undefined,
+  // 审计（#3239）：同上懒建，断言读它。
+  audit: undefined as InstanceType<typeof InMemoryAuditLog> | undefined,
+  tick: 0,
 }));
 
 vi.mock("../db/repository.server", async () => {
@@ -39,6 +44,18 @@ vi.mock("../db/repository.server", async () => {
   return {
     getServerRepository: () => (state.repo ??= new InMemoryRepository()),
     closeServerRepository: async () => {},
+  };
+});
+
+// 审计（#3239）：mock 成共享的 InMemoryAuditLog，不连库（写法照
+// operator.audit-log.test.ts）。
+vi.mock("../core/audit-log.server", async () => {
+  const { InMemoryAuditLog } = await import("../core/audit-log");
+  return {
+    getServerAuditLog: () =>
+      (state.audit ??= new InMemoryAuditLog({
+        now: () => new Date(Date.now() + state.tick++ * 1000),
+      })),
   };
 });
 
@@ -442,7 +459,19 @@ async function expectRefusedUntouched(claimId: string): Promise<void> {
 beforeEach(() => {
   state.repo = new InMemoryRepository();
   state.claimStore = undefined;
+  state.audit = undefined;
+  state.tick = 0;
 });
+
+/** 当前审计记录（经 mocked 的 getServerAuditLog；筛选全开、按页取回）。 */
+async function auditRows(): Promise<AuditRecord[]> {
+  return (await state.audit!.list({}, { page: 1, pageSize: 50 })).rows;
+}
+
+/** 审计记录条数：mock 尚未实例化（门禁在审计之前挡下）按 0 条算。 */
+async function auditCount(): Promise<number> {
+  return state.audit === undefined ? 0 : (await auditRows()).length;
+}
 
 describe.each(["assign", "cancel"] as const)("action（intent=%s）：只归财务", (intent) => {
   /** Claim 在提交前的状态：取消要先有一张 assigned 的返修单。 */
@@ -1262,6 +1291,100 @@ function inputTags(html: string): string[] {
 function formTags(html: string): string[] {
   return [...html.matchAll(/<form([^>]*)>/g)].map((match) => match[1]);
 }
+
+describe("action：审计（#3239）", () => {
+  it("finance 另派成功补写一条审计：操作人 operator-1、动作码 warrantyRepair.assign、数据主体是被指派 Worker、对象 Claim、平台范围、无理由", async () => {
+    const claimId = await seedRefused();
+    const route = await loadRoute();
+    const cookie = await financeCookie();
+
+    await route.action(
+      actionArgs(claimId, validAssignForm(), sameOrigin(cookie)),
+    );
+
+    const rows = await auditRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toEqual({
+      id: expect.any(String),
+      occurredAt: expect.any(Date),
+      actor: { kind: "user", userId: FINANCE_ID },
+      action: "warrantyRepair.assign",
+      // 数据主体是表单里的被指派 Worker（worker-1），不是原 Worker
+      //（worker-2，命令返回的 WarrantyClaim.workerId）。
+      subject: { type: "user", id: ASSIGNEE_ID },
+      object: { type: "warrantyClaim", id: claimId },
+      scopeOrganizationId: null,
+      reason: null,
+    });
+  });
+
+  it("finance 取消成功补写一条审计：动作码 warrantyRepair.cancel、数据主体是返修 Worker", async () => {
+    await seedUsers();
+    const claimId = await seedClaim();
+    await seedRepair(claimId);
+    const route = await loadRoute();
+    const cookie = await financeCookie();
+    const repairId = (await repairOf(claimId))?.id;
+    if (repairId === undefined) {
+      throw new Error("夹具里没有返修单");
+    }
+
+    await route.action(
+      actionArgs(claimId, cancelForm(repairId), sameOrigin(cookie)),
+    );
+
+    const rows = await auditRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toEqual({
+      id: expect.any(String),
+      occurredAt: expect.any(Date),
+      actor: { kind: "user", userId: FINANCE_ID },
+      action: "warrantyRepair.cancel",
+      // 数据主体是返修单上的 Worker（与被指派的同一个），不是原 Worker。
+      subject: { type: "user", id: ASSIGNEE_ID },
+      object: { type: "warrantyClaim", id: claimId },
+      scopeOrganizationId: null,
+      reason: null,
+    });
+  });
+
+  it("general 运营另派被路由的财务门禁挡下不写审计：抛出 403，审计 0 条", async () => {
+    const claimId = await seedRefused();
+    const route = await loadRoute();
+    const cookie = await createUserAndLogin(
+      "operator-2",
+      "+64210000005",
+      "operator",
+      "general",
+    );
+
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs(claimId, validAssignForm(), { Cookie: cookie }),
+      ),
+    );
+
+    expect(thrownStatus(caught)).toBe(403);
+    expect(await auditCount()).toBe(0);
+  });
+
+  it("另派被业务拒绝不写审计（#3239）：已 reassigned 再提交 409，审计 0 条", async () => {
+    const claimId = await seedRefused();
+    const route = await loadRoute();
+    const cookie = await financeCookie();
+    await route.action(
+      actionArgs(claimId, validAssignForm(), sameOrigin(cookie)),
+    );
+    expect(await auditRows()).toHaveLength(1);
+
+    const result = await route.action(
+      actionArgs(claimId, validAssignForm(), sameOrigin(cookie)),
+    );
+
+    expect((result as { init?: ResponseInit }).init?.status).toBe(409);
+    expect(await auditRows()).toHaveLength(1);
+  });
+});
 
 describe("详情页（loader → 页面）：非财务的 Operator 看不到两个表单", () => {
   it.each(NON_FINANCE_OPERATORS)(

@@ -19,6 +19,8 @@ import type { Route } from "./+types/operator.disputes.warranty.$claimId";
 import OperatorWarrantyDisputeEvidencePage from "./operator.disputes.warranty.$claimId";
 import routesConfig from "../routes";
 import { snapshotOf, PRESET_CATEGORIES } from "../core/category";
+import type { AuditRecord } from "../core/audit-log";
+import { InMemoryAuditLog } from "../core/audit-log";
 import { InMemoryRepository } from "../core/fakes";
 import {
   GuaranteeAmountError,
@@ -43,6 +45,9 @@ const state = vi.hoisted(() => ({
   // 工厂的结果跨 resetModules 缓存，不能在工厂体里建；beforeEach 清掉即
   // 与 repo 同轮换新（写法同 operator.warranty-claims.$claimId.test.tsx）。
   claimStore: undefined as InMemoryWarrantyClaimStore | undefined,
+  // 审计（#3239）：同上懒建，断言读它。
+  audit: undefined as InstanceType<typeof InMemoryAuditLog> | undefined,
+  tick: 0,
 }));
 
 vi.mock("../db/repository.server", async () => {
@@ -50,6 +55,18 @@ vi.mock("../db/repository.server", async () => {
   return {
     getServerRepository: () => (state.repo ??= new InMemoryRepository()),
     closeServerRepository: async () => {},
+  };
+});
+
+// 审计（#3239）：mock 成共享的 InMemoryAuditLog，不连库（写法照
+// operator.audit-log.test.ts）。
+vi.mock("../core/audit-log.server", async () => {
+  const { InMemoryAuditLog } = await import("../core/audit-log");
+  return {
+    getServerAuditLog: () =>
+      (state.audit ??= new InMemoryAuditLog({
+        now: () => new Date(NOW.getTime() + state.tick++ * 1000),
+      })),
   };
 });
 
@@ -272,7 +289,14 @@ async function seedWarrantyDisputeAfterRepairFee(): Promise<{ claimId: string }>
 beforeEach(() => {
   state.repo = new InMemoryRepository();
   state.claimStore = undefined;
+  state.audit = undefined;
+  state.tick = 0;
 });
+
+/** 当前审计记录（经 mocked 的 getServerAuditLog；筛选全开、按页取回）。 */
+async function auditRows(): Promise<AuditRecord[]> {
+  return (await state.audit!.list({}, { page: 1, pageSize: 50 })).rows;
+}
 
 describe("/operator/disputes/warranty/:claimId loader：权限门禁", () => {
   it("未登录：302 到 /login?redirectTo=%2Foperator%2Fdisputes%2Fwarranty%2F…", async () => {
@@ -1011,6 +1035,46 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
     });
   });
 
+  it("提交成功补写一条审计（#3239）：操作人 operator-2、动作码 warrantyDispute.submitVerdict、数据主体原 Worker、对象 Claim、平台范围、无理由", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    await route.action(
+      actionArgs(claimId, verdictForm({ amount: "10.00" }), { Cookie: cookie }),
+    );
+
+    const rows = await auditRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toEqual({
+      id: expect.any(String),
+      occurredAt: expect.any(Date),
+      actor: { kind: "user", userId: "operator-2" },
+      action: "warrantyDispute.submitVerdict",
+      subject: { type: "user", id: "worker-1" },
+      object: { type: "warrantyClaim", id: claimId },
+      scopeOrganizationId: null,
+      reason: null,
+    });
+  });
+
+  it("提交被拒不写审计（#3239）：已提交过再 POST 409，审计 0 条", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedWarrantyDispute();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+    await route.action(
+      actionArgs(claimId, verdictForm({ amount: "10.00" }), { Cookie: cookie }),
+    );
+    expect(await auditRows()).toHaveLength(1);
+
+    const response = await route.action(
+      actionArgs(claimId, verdictForm({ amount: "10.00" }), { Cookie: cookie }),
+    );
+
+    expect((response as { init?: ResponseInit }).init?.status).toBe(409);
+    expect(await auditRows()).toHaveLength(1);
+  });
+
   it("finance 驳回（不带金额）：verdictKind=reject、amountCents 空", async () => {
     const { route } = await loadRoute();
     const { claimId } = await seedWarrantyDispute();
@@ -1573,6 +1637,40 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
     const loaded = await route.loader(loaderArgs(claimId, { Cookie: cookie }));
     expect(loaded.verdict.status).toBe("resolved");
     expect(loaded.canConfirm).toBe(false);
+  });
+
+  it("确认成功补写一条审计（#3239）：操作人 finance-2、动作码 warrantyDispute.confirmVerdict、数据主体原 Worker、对象 Claim、平台范围、无理由", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedSubmittedVerdict({ kind: "refund", amount: "10.00" });
+    const cookie = await createOperator("finance-2", "+64210000006", "finance");
+
+    await route.action(actionArgs(claimId, confirmForm(), { Cookie: cookie }));
+
+    const rows = await auditRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toEqual({
+      id: expect.any(String),
+      occurredAt: expect.any(Date),
+      actor: { kind: "user", userId: "finance-2" },
+      action: "warrantyDispute.confirmVerdict",
+      subject: { type: "user", id: "worker-1" },
+      object: { type: "warrantyClaim", id: claimId },
+      scopeOrganizationId: null,
+      reason: null,
+    });
+  });
+
+  it("general 确认被财务门禁挡下不写审计（#3239）：抛出 403，审计 0 条", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedSubmittedVerdict({ kind: "refund", amount: "10.00" });
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const caught = await catchThrown(() =>
+      route.action(actionArgs(claimId, confirmForm(), { Cookie: cookie })),
+    );
+
+    expect(thrownStatus(caught)).toBe(403);
+    expect(await auditRows()).toHaveLength(0);
   });
 
   it("finance 确认驳回：302 回本页，记下 confirmedBy / resolvedAt，账本与 Claim 状态不变", async () => {

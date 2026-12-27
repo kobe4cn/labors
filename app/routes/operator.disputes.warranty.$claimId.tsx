@@ -27,6 +27,7 @@ import type { Route } from "./+types/operator.disputes.warranty.$claimId";
 
 import { commandsFor, type Commands } from "../auth/commands";
 import { requireOperator } from "../auth/session.server";
+import { getServerAuditLog } from "../core/audit-log.server";
 import { isPlausibleId } from "../core/ids";
 import {
   getServerMarketplace,
@@ -235,10 +236,11 @@ function formIntentOf(
 }
 
 export async function action({ request, params }: Route.ActionArgs) {
-  // 检查顺序固定：跨站 → 权限 → claimId → Dispute 存在 → 表单 → 命令
-  // 层，任何拒绝都发生在写库之前（写法同 operator.disputes.
-  // $assignmentId）。403 / 404 要 throw 交给 root ErrorBoundary：return
-  // 裸 Response 会变成 actionData，组件里取属性就 500（#226）。
+  // 检查顺序固定：跨站 → 权限 → claimId → Dispute 存在 → Claim 存在
+  // （审计的数据主体要它的 workerId）→ 表单 → 命令层，任何拒绝都发生
+  // 在写库之前（写法同 operator.disputes.$assignmentId）。403 / 404 要
+  // throw 交给 root ErrorBoundary：return 裸 Response 会变成 actionData，
+  // 组件里取属性就 500（#226）。
   const forbidden = rejectCrossSitePost(request);
   if (forbidden) {
     throw forbidden;
@@ -264,6 +266,13 @@ export async function action({ request, params }: Route.ActionArgs) {
   if (dispute === undefined) {
     throw data(null, { status: 404 });
   }
+  // 审计的数据主体是原 Worker（#3239）：Dispute 记录不带 workerId，从
+  // Claim 取，每请求读一次。Dispute 在而 Claim 不在是不可能出现的状态，
+  // 仍与 loader 同一个 404，不带着空数据主体往下走。
+  const claim = await getServerWarrantyClaimStore().get(params.claimId);
+  if (claim === undefined) {
+    throw data(null, { status: 404 });
+  }
   const form = await readFormData(request);
   const intent = formIntentOf(form);
   const commands = commandsFor(
@@ -275,7 +284,7 @@ export async function action({ request, params }: Route.ActionArgs) {
   // 确认分支先于解析裁决种类分流：确认表单没有 kind，不能被当成 400 种类
   // 错误挡掉。
   if (intent === "confirmVerdict") {
-    return confirmVerdict(commands, params.claimId);
+    return confirmVerdict(commands, params.claimId, user.id, claim.workerId);
   }
   // 驳回分支同样先于解析裁决种类分流：驳回表单没有 kind / amount，只有
   // intent 和页面读到的 submittedAt（#3122 拆 1/3）。
@@ -315,10 +324,25 @@ export async function action({ request, params }: Route.ActionArgs) {
       ? readAmountField(amounts[0])
       : undefined;
   try {
-    await commands.submitWarrantyDisputeVerdict(params.claimId, {
-      kind,
-      amount,
-    });
+    // 补写审计（#3239，ADR 0027）：try/catch 在 runAudited 外面，命令
+    // 被拒（含门禁 403）时 fn 抛错、一条审计都不落。
+    await getServerAuditLog().runAudited(
+      [
+        {
+          actor: { kind: "user", userId: user.id },
+          action: "warrantyDispute.submitVerdict",
+          subject: { type: "user", id: claim.workerId },
+          object: { type: "warrantyClaim", id: params.claimId },
+          scopeOrganizationId: null,
+          reason: null,
+        },
+      ],
+      () =>
+        commands.submitWarrantyDisputeVerdict(params.claimId, {
+          kind,
+          amount,
+        }),
+    );
   } catch (error) {
     const mapped = warrantyVerdictErrorOf(error);
     if (mapped === undefined) {
@@ -354,14 +378,32 @@ export async function action({ request, params }: Route.ActionArgs) {
  * - Claim 不可达：与 loader 同一个 404。
  * 确认表单不带回页面加载时的裁决：提交后只能由财务驳回重填（#3122），
  * 页面过期只有「已被别人确认」与「Claim 状态已变」，都由 core 判 409、
- * 不写账。
+ * 不写账。成功后在同一事务里补写一条审计（#3239），被拒不写。
  */
 async function confirmVerdict(
   commands: Commands,
   claimId: string,
+  // 审计条目用（#3239）：操作人是当前 Operator，数据主体是原 Worker
+  //（Claim 的 workerId，不是 Dispute 上的任何经手人）。
+  actorUserId: string,
+  subjectWorkerId: string,
 ) {
   try {
-    await commands.confirmWarrantyDisputeVerdict(claimId);
+    // 补写审计（#3239）：try/catch 在 runAudited 外面，命令被拒（含
+    // 财务门禁 403、四眼 403）时 fn 抛错、一条审计都不落。
+    await getServerAuditLog().runAudited(
+      [
+        {
+          actor: { kind: "user", userId: actorUserId },
+          action: "warrantyDispute.confirmVerdict",
+          subject: { type: "user", id: subjectWorkerId },
+          object: { type: "warrantyClaim", id: claimId },
+          scopeOrganizationId: null,
+          reason: null,
+        },
+      ],
+      () => commands.confirmWarrantyDisputeVerdict(claimId),
+    );
   } catch (error) {
     const errorName = error instanceof Error ? error.name : undefined;
     switch (errorName) {
