@@ -53,7 +53,7 @@ _Avoid_: Labor、工人、师傅、Provider、Contractor
 _Avoid_: Admin、客服、Staff
 
 **Operator Duty**:
-Operator 在平台范围内的职责，是代码定义的一组 Permission，一个 Operator 可以同时有多个；目前有普通运营和财务两种，财务只含资金类 Permission，不包含普通运营的权限。首发未启用 Operator Duty 集合，沿用 general / finance 两档，finance 包含 general 的权限（ADR 0026 首发范围补记）。只能由平台内部设置。
+Operator 在平台范围内的职责，是代码定义的一组 Permission。首发只有普通运营和财务两档，财务包含普通运营的全部权限；按 Duty 叠加（一个 Operator 可以同时有多个 Duty）、财务只含资金类 Permission 的设计是后续方向（见 ADR 0026 首发范围补记）。只能由平台内部设置。
 _Avoid_: Operator Role、Operator 权限（作为档位名时）、Admin level
 
 **Permission**:
