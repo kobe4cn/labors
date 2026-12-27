@@ -1055,28 +1055,69 @@ describe("/worker/jobs/:jobId 渲染：不能 Grab 的原因事先评估（#746�
     expect(html).toContain(
       "You&#x27;ve abandoned jobs too many times recently, so you can&#x27;t grab new jobs until 17 Jan 2027, 9:00 pm.",
     );
+    // 原因不同（#3061）只加原因 Alert，不加「抢单未成功」纯文本行
+    //（该行在同因用例里已断言存在且唯一）。
+    expect(html).not.toContain("Grab not accepted:");
+    expect(html).not.toContain("抢单未成功：");
     expect(html.match(/<button[^>]*disabled/g)).toHaveLength(1);
     expect(html).not.toContain("<form");
   });
 
-  it("preEvaluated 与 action 409 原因相同（UAT4 X5）：suspended 只显示一条，不重复", () => {
-    const html = renderDetail(
-      {
-        ...DETAIL,
-        grabBlocker: "suspended",
-        suspension: {
-          cause: "abandonment" as const,
-          untilText: "17 Jan 2027, 9:00 pm",
+  // #3061（#3031 部分 1）：绕过禁用按钮提交被拒、原因与事先评估相同——
+  // 原受限提示上方加一行「抢单未成功」纯文本（不是 alert，原提示的
+  // alert 计数保持 1），原因仍由那条提示说明、不重复；中英文都有这行。
+  const SAME_REASON_CASES: {
+    lang: Lang;
+    submitted: string;
+    reason: string;
+  }[] = [
+    {
+      lang: "en",
+      submitted: "Grab not accepted:",
+      reason:
+        "You&#x27;ve abandoned jobs too many times recently, so you can&#x27;t grab new jobs until 17 Jan 2027, 9:00 pm.",
+    },
+    {
+      lang: "zh-CN",
+      submitted: "抢单未成功：",
+      reason: "你近期多次放弃工单，到 17 Jan 2027, 9:00 pm 恢复接单。",
+    },
+  ];
+  it.each(SAME_REASON_CASES)(
+    "$lang：action 409 与事先评估同因（UAT4 X5）：一行拒绝提示 + 恰一条原提示，不重复",
+    ({ lang, submitted, reason }) => {
+      const html = renderDetail(
+        {
+          ...DETAIL,
+          grabBlocker: "suspended",
+          suspension: {
+            cause: "abandonment" as const,
+            untilText: "17 Jan 2027, 9:00 pm",
+          },
         },
-      },
-      "en",
-      { grabRejected: "suspended" },
-    );
+        lang,
+        { grabRejected: "suspended" },
+      );
 
-    expect(html.match(/role="alert"/g)).toHaveLength(1);
-    expect(html.match(/<button[^>]*disabled/g)).toHaveLength(1);
-    expect(html).not.toContain("<form");
-  });
+      // 拒绝提示恰一行 <p>（纯文本，不是 alert），且在原提示上方：先
+      // 断言存在且唯一。
+      const submittedLines = (
+        html.match(/<p\b[^>]*>[\s\S]*?<\/p>/g) ?? []
+      ).filter((p) => p.includes(submitted));
+      expect(submittedLines).toHaveLength(1);
+      expect(html.indexOf(submitted)).toBeLessThan(
+        html.indexOf('role="alert"'),
+      );
+
+      // 原受限提示只出现一次：alert 恰一条，原因文字全页恰一次（拒绝
+      // 提示不带原因）。
+      expect(alertBlock(html)).toContain(reason);
+      expect(html.split(reason).length - 1).toBe(1);
+
+      expect(disabledButtons(html)).toHaveLength(1);
+      expect(html).not.toContain("<form");
+    },
+  );
 });
 
 /** 页面里指向 /worker/identity 的链接元素（连文案，#2519）：先
