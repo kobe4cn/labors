@@ -8119,6 +8119,43 @@ describe("/requester/jobs/:jobId loader：开始前放弃退回的 Variation（#
     expect(data.postGrabCancel!.serviceFeeCents).toBe(600);
   });
 
+  it("批准 Variation 后、开工后放弃（按 SECURED 净额退，没有 #3048 三条分录）：两组数据都是空数组，前任 Variation 不标已退款", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    await atCheckInOpen(workerRouteState.clock!, job, async () => {
+      await marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [withCapture(new Uint8Array([1]))],
+        location: CHECK_IN_LOCATION,
+      });
+      await marketplace.proposeVariation("worker-1", grabbed.id, {
+        amount: 3000,
+        note: { text: "Stairs", lang: "en" },
+      });
+      await marketplace.approveVariation("requester-1", grabbed.id);
+      // 推过 Time Window 开始时间再放弃：开工后放弃同样把 Assignment
+      // 写成 withdrawn 并带 abandonedAt，但钱按 SECURED 净额退，不写
+      // Refund Variation (Abandonment) 三条分录。
+      workerRouteState.clock!.advance(24 * 3600_000);
+      await marketplace.abandon("worker-1", grabbed.id);
+    });
+    const abandoned = (await workerRouteState.repo!.listAssignments()).find(
+      (candidate) => candidate.id === grabbed.id,
+    );
+    expect(abandoned?.status).toBe("withdrawn");
+    expect(abandoned?.abandonedAt).toBeDefined();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as AbandonmentVariationLoaderData;
+
+    // 放弃时刻对不上任何一组 Variation 退款分录：不出退款卡，那笔已批准
+    // 的 Variation 也不能被标成「已退款（工人开工前放弃）」。
+    expect(data.variationAbandonmentRefunds).toEqual([]);
+    expect(data.refundedVariationsOfPriorAssignments).toEqual([]);
+  });
+
   it("只批准、没放弃的单（没有退款分录）：两组数据都是空数组（验收标准 5）", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const job = await publishMyJob(marketplace);
