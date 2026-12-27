@@ -11,7 +11,8 @@
 // exclusive("advance") 锁里——与退款派发、作废同一把锁，派发规则不会
 // 在校验之后、登记之前改这条分录的退款状态；PG 适配器的事务没有行锁，
 // 登记与作废的互斥也靠这把锁。财务权限门禁在命令层之上（ADR 0006 /
-// 0012，#3057 加），这里不判权限；站内通知由 #3195 / #3196 接。
+// 0012，#3057 加），这里不判权限。登记成功后出锁给发单方一侧发
+// jobRefundedOffline（#3195 文案与跳转、#3196 接上），失败只记日志。
 // bankReference 与 note 不进日志。
 
 import { localDayKey } from "../../i18n/datetime";
@@ -23,6 +24,7 @@ import {
 import { isValidDayKey } from "../ports/messaging";
 import { CONTROL_CHARS, parseStrictText } from "../text-fields";
 import type { MarketplaceContext } from "./context";
+import { recipientsFor } from "./shared";
 
 export type GuaranteeOfflineTransferErrorCode =
   /** 字段不是字符串、格式非法、超长或缺填：错误带 field（字段名）。 */
@@ -211,6 +213,41 @@ export interface GuaranteeOfflineTransferCommands {
   ): Promise<void>;
 }
 
+/**
+ * 登记成功（出 exclusive 锁、写库已提交）后给发单方一侧发
+ * jobRefundedOffline（#3196，口径同 publishAutoAcceptedToRequester）：
+ * 收件人由 recipientsFor 现查；getJob / recipientsFor 抛错只记一条日志
+ * 后返回——登记已经落库，通知失败不回滚登记也不往外抛。每个收件人
+ * 单独 try/catch（#536），一个失败不挡后面的收件人。日志只带 jobId 与
+ * 错误名：金额、银行流水号、备注、userId 不进日志（#3194 红线）。
+ */
+async function publishRefundedOfflineToRequester(
+  ctx: MarketplaceContext,
+  jobId: string,
+): Promise<void> {
+  let recipients: ReadonlyArray<string>;
+  try {
+    const job = await ctx.repo.getJob(jobId);
+    if (job === undefined) {
+      console.error(`notification jobRefundedOffline ${jobId}: JobNotFound`);
+      return;
+    }
+    recipients = await recipientsFor(ctx, job.requesterId, jobId);
+  } catch (error) {
+    const errorName = error instanceof Error ? error.name : typeof error;
+    console.error(`notification jobRefundedOffline ${jobId}: ${errorName}`);
+    return;
+  }
+  for (const userId of recipients) {
+    try {
+      await ctx.notifier.publish(userId, { kind: "jobRefundedOffline", jobId });
+    } catch (error) {
+      const errorName = error instanceof Error ? error.name : typeof error;
+      console.error(`notification jobRefundedOffline ${jobId}: ${errorName}`);
+    }
+  }
+}
+
 export function createGuaranteeOfflineTransferCommands(
   ctx: MarketplaceContext,
 ): GuaranteeOfflineTransferCommands {
@@ -316,6 +353,9 @@ export function createGuaranteeOfflineTransferCommands(
           );
         }
       });
+      // 通知在锁（写库）之后发：锁内发会在登记回滚时留下幽灵通知；
+      // 拒绝路径在锁内抛错，走不到这里。失败只记日志，不影响登记结果。
+      await publishRefundedOfflineToRequester(ctx, parsed.jobId);
     },
   };
 }
