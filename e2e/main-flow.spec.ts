@@ -25,6 +25,7 @@ import { createCookie } from "react-router";
 
 import { PRESET_CATEGORIES, snapshotOf } from "../app/core/category";
 import { t, type Lang } from "../app/i18n";
+import { fillTemplate } from "../app/i18n/template";
 import { CATEGORY_GROUPS } from "../app/worker/category-group";
 import { assertCents } from "../app/core/money";
 import { preconditionOf } from "../app/core/marketplace/shared";
@@ -10644,12 +10645,13 @@ test.describe.serial("主链路", () => {
     await expect(grabButton).toBeEnabled();
   });
 
-  test("worker-2 抢时间窗重叠的单：打开详情就显示拦截原因，按钮禁用（#483，#746）", async () => {
+  test("worker-2 抢时间窗重叠的单：打开详情就写明与哪一单重叠，按钮禁用（#483，#746，#3118）", async () => {
     // worker-2 已 Grab 的单（夹具代抢）与这张单的 Time Window 完全重叠
-    //（#479）：#746 起 loader 事先评估，打开详情就显示 role=alert 的
-    // 原因提示，按钮禁用（不再渲染可提交的 form）；Job 仍是 open，
-    // 不是 Already grabbed。并发上限的提示走路由测试（e2e 的 newcomer
-    // 上限已放宽）。
+    //（#479）：#746 起 loader 事先评估，按钮禁用（不再渲染可提交的
+    // form）；#3118 起用写明是哪一单（标题 + 时间窗口）的具体说明替换
+    // 通用重叠提示，页面上只有这一条 role=alert。Job 仍是 open，不是
+    // Already grabbed。并发上限的提示走路由测试（e2e 的 newcomer 上限
+    // 已放宽）。
     const page = worker2Page!;
     const held = await publishE2eJob("requester-1", "E2E overlap held job");
     await grab("worker-2", held.id);
@@ -10658,23 +10660,36 @@ test.describe.serial("主链路", () => {
       held,
       "E2E overlap job",
     );
+    const genericOverlap = t("en", "worker.jobDetail.grabRejected.timeWindowOverlap");
+    const expectedWarning = (lang: Lang) =>
+      fillTemplate(t(lang, "worker.jobDetail.overlapWarning.one"), {
+        title: held.title,
+        time: formatTimeWindow(held.timeWindow, lang),
+      });
 
     await page.goto(`/worker/jobs/${overlap.id}`);
     const grabButton = page.getByRole("button", { name: "Grab this job" });
-    const alert = page.getByRole("alert");
-    await expect(alert).toContainText(
-      "You already have a job that overlaps this time window.",
-    );
+    const warning = page.getByTestId("overlap-warning");
+    await expect(warning).toHaveText(expectedWarning("en"));
+    await expect(page.getByRole("alert")).toHaveCount(1);
+    await expect(page.getByText(genericOverlap)).toHaveCount(0);
     await expect(grabButton).toBeDisabled();
     await expect(
       page.getByRole("button", { name: "Already grabbed" }),
     ).toHaveCount(0);
     // 拦下不等于被抢走：刷新后这张单仍 open（提示与禁用态原样）。
     await page.reload();
-    await expect(alert).toContainText(
-      "You already have a job that overlaps this time window.",
-    );
+    await expect(warning).toHaveText(expectedWarning("en"));
     await expect(grabButton).toBeDisabled();
+
+    // 中文界面同一张单：「与你已接的「…」时间重叠（…）」，抢单按钮禁用。
+    await switchLang(page, "zh-CN", `/worker/jobs/${overlap.id}`);
+    await expect(warning).toHaveText(expectedWarning("zh-CN"));
+    await expect(page.getByRole("button", { name: "抢单" })).toBeDisabled();
+    await switchLang(page, "en", `/worker/jobs/${overlap.id}`);
+    await expect(warning).toHaveText(expectedWarning("en"));
+    // 不重叠时不出现说明、按钮可点由渲染测试覆盖（这里不另发单：后面
+    // 的用例按 requester-1 名下的单数与金额合计断言）。
   });
 
   // #501：Job 要求 Credential 而 Worker 没有——详情页列出所需项，
