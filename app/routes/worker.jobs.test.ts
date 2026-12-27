@@ -34,12 +34,17 @@ import {
   snapshotOfPreset,
   seedOrganization,
   seedOtherWorker,
+  seedVerifiedIdentity,
   seedWorkerRouteUsers,
   workerRouteRepositoryModule,
   workerRouteMarketplaceModule,
   workerRouteState,
   workerRouteTranslationModule,
 } from "../test/worker-routes";
+import {
+  IDENTITY_EXPIRED_ON,
+  IDENTITY_VALID_UNTIL,
+} from "../test/identity-fixtures";
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
 vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
@@ -1645,8 +1650,199 @@ describe("/worker/jobs loader：暂停接单受限横幅（#2815 X9）", () => {
   });
 });
 
-// #2520：未核验横幅。核验状态由 loadIdentityStatus 推导（latestFor +
-// verifiedWorkerIds 各 1 次，与核验页同口径），loader 只下发状态字符串。
+// #3030：工作权利过期 / Reliability 过低两种受限横幅的 loader 数据。
+// 过期判定与核验页同口径（workRightsStatusFrom）：只有已通过记录的工作
+// 权利是签证、且签证到期日已过才算过期，没提交过的不算；分数过低按
+// getReliability 的 grabBlock（reliabilityLow，暂停优先于低分）。两种都
+// 只在没被 Ban 时下发——被 Ban 时只显示 Ban 横幅；都不带分数。
+describe("/worker/jobs loader：工作权利过期与分数过低受限横幅（#3030）", () => {
+  const DAY_MS = 24 * 60 * 60 * 1000;
+
+  async function seedBan() {
+    const ok = await workerRouteState.repo!.banWorker({
+      workerId: "worker-1",
+      operatorId: "operator-1",
+      reason: "Repeated no-shows after acceptance",
+      expiresAt: new Date(new Date("2027-01-10T08:00:00Z").getTime() + 7 * DAY_MS),
+      at: new Date("2027-01-10T08:00:00Z"),
+    });
+    if (!ok) {
+      throw new Error("banWorker 意外返回 false");
+    }
+  }
+
+  /** 造「分数过低但没被暂停」的 worker-1：抢两张错窗的单（slot 0 / 1，
+   *  窗口 01-11 20:00Z / 23:00Z 起），推到各自开工后放弃——afterStart
+   *  −30 × 2 → 40 分；2 次 < 暂停门槛的 3 次，只有低分没有暂停。第一
+   *  次放弃后 70 分仍过 Grab 门槛（60），第二张抢得到。 */
+  async function seedLowScore(): Promise<void> {
+    const { getServerMarketplace } = await import("../core/marketplace.server");
+    const marketplace = getServerMarketplace();
+    const first = await seedOpenJob(workerRouteState.repo!, undefined, {
+      slot: 0,
+    });
+    const firstAssignment = await marketplace.grab("worker-1", first.id);
+    workerRouteState.clock!.advance(DAY_MS + 13 * 3_600_000); // 01-11 21:00Z
+    await marketplace.abandon("worker-1", firstAssignment.id);
+    const second = await seedOpenJob(workerRouteState.repo!, undefined, {
+      slot: 1,
+    });
+    const secondAssignment = await marketplace.grab("worker-1", second.id);
+    workerRouteState.clock!.advance(3 * 3_600_000); // 01-12 00:00Z
+    await marketplace.abandon("worker-1", secondAssignment.id);
+  }
+
+  it("签证已过期（已通过的 open_work_visa）：workRightsExpired true；分数够时 reliabilityLow false", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedVerifiedIdentity("worker-1", IDENTITY_VALID_UNTIL, {
+      type: "open_work_visa",
+      visaExpiresOn: IDENTITY_EXPIRED_ON,
+    });
+    await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as {
+      workRightsExpired: unknown;
+      reliabilityLow: unknown;
+      suspension: unknown;
+      rows: unknown[];
+    };
+
+    // 列表真有单，横幅判定才不是空过（#1101）。
+    expect(result.rows).toHaveLength(1);
+    expect(result.workRightsExpired).toBe(true);
+    expect(result.reliabilityLow).toBe(false);
+    expect(result.suspension).toBeNull();
+  });
+
+  it("签证没到期：workRightsExpired false", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedVerifiedIdentity("worker-1", IDENTITY_VALID_UNTIL, {
+      type: "open_work_visa",
+      visaExpiresOn: "2099-01-01",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as { workRightsExpired: unknown };
+
+    expect(result.workRightsExpired).toBe(false);
+  });
+
+  it("证件和签证都已过期：按 Grab 判定的优先级算未核验，identity expired、workRightsExpired false（只出未核验横幅）", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedVerifiedIdentity("worker-1", IDENTITY_EXPIRED_ON, {
+      type: "open_work_visa",
+      visaExpiresOn: IDENTITY_EXPIRED_ON,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as { workRightsExpired: unknown; identity: unknown };
+
+    expect(result.identity).toBe("expired");
+    expect(result.workRightsExpired).toBe(false);
+  });
+
+  it("公民（工作权利不随签证到期）：workRightsExpired false", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedVerifiedIdentity("worker-1");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as { workRightsExpired: unknown };
+
+    expect(result.workRightsExpired).toBe(false);
+  });
+
+  it("从没提交过核验：workRightsExpired false（不过期横幅不给没提交过的工人）", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as { workRightsExpired: unknown };
+
+    expect(result.workRightsExpired).toBe(false);
+  });
+
+  it("签证过期 + 被 Ban：workRightsExpired false——被 Ban 时只显示 Ban 横幅", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedVerifiedIdentity("worker-1", IDENTITY_VALID_UNTIL, {
+      type: "open_work_visa",
+      visaExpiresOn: IDENTITY_EXPIRED_ON,
+    });
+    await seedBan();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as {
+      workRightsExpired: unknown;
+      ban: unknown;
+    };
+
+    expect(result.workRightsExpired).toBe(false);
+    expect(result.ban).not.toBeNull();
+  });
+
+  it("分数过低（开工后放弃 2 次，40 分）：reliabilityLow true、suspension null（没到暂停门槛）", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedLowScore();
+    // 放弃后开工的单转 expired 不进列表，补一张没动过的单撑住列表。
+    await seedOpenJob(workerRouteState.repo!, undefined, { slot: 2 });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as {
+      workRightsExpired: unknown;
+      reliabilityLow: unknown;
+      suspension: unknown;
+      rows: unknown[];
+    };
+
+    expect(result.rows).toHaveLength(1);
+    expect(result.reliabilityLow).toBe(true);
+    expect(result.suspension).toBeNull();
+    expect(result.workRightsExpired).toBe(false);
+  });
+
+  it("分数过低 + 被 Ban：reliabilityLow false——被 Ban 时只显示 Ban 横幅", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // 先造低分再 Ban：被 Ban 期间 Grab 被拦，造低分的 grab 必须在前。
+    await seedLowScore();
+    await seedBan();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as {
+      reliabilityLow: unknown;
+      ban: unknown;
+    };
+
+    expect(result.reliabilityLow).toBe(false);
+    expect(result.ban).not.toBeNull();
+  });
+});
+
+// #2520：未核验横幅。核验状态由 store 直查推导（latestFor +
+// latestVerifiedFor + verifiedWorkerIds 各 1 次，与核验页 / #3030 同一
+// 组查询），loader 只下发状态字符串。
 describe("/worker/jobs loader：未核验横幅的核验状态（#2520）", () => {
   const CASES = [
     { state: "none", expected: "none" },
@@ -1688,7 +1884,7 @@ describe("/worker/jobs loader：未核验横幅的核验状态（#2520）", () =
     expect(result.identity).toBe("none");
   });
 
-  it("核验状态查询次数固定：1 张和 5 张开放单时 latestFor 1 次、verifiedWorkerIds 1 次", async () => {
+  it("核验状态查询次数固定：1 张和 5 张开放单时 latestFor 1 次、latestVerifiedFor 1 次、verifiedWorkerIds 1 次", async () => {
     const { loader, commitLogin } = await loadJobs();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     await seedOpenJob(workerRouteState.repo!);
@@ -1711,14 +1907,22 @@ describe("/worker/jobs loader：未核验横幅的核验状态（#2520）", () =
     // 先断言列表真的有单，计数断言才不会空过。
     expect(withOne.rows).toHaveLength(1);
     expect(withOne.identity).toBe("none");
-    expect({ ...counted.calls }).toEqual({ latestFor: 1, verifiedWorkerIds: 1 });
+    expect({ ...counted.calls }).toEqual({
+      latestFor: 1,
+      latestVerifiedFor: 1,
+      verifiedWorkerIds: 1,
+    });
 
     for (let slot = 1; slot < 5; slot++) {
       await seedOpenJob(workerRouteState.repo!, undefined, { slot });
     }
     const withFive = await runLoader();
     expect(withFive.rows).toHaveLength(5);
-    expect({ ...counted.calls }).toEqual({ latestFor: 1, verifiedWorkerIds: 1 });
+    expect({ ...counted.calls }).toEqual({
+      latestFor: 1,
+      latestVerifiedFor: 1,
+      verifiedWorkerIds: 1,
+    });
   });
 });
 
