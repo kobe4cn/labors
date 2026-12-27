@@ -263,6 +263,13 @@ const NEW_CATEGORY_FINANCE_OPERATOR_PHONE = "+642100029371";
 // #3007 运营资金流水交叉核对的专用 finance Operator（不复用 operator-1，
 // 避开 60 秒发码限频）。
 const LEDGER_FINANCE_OPERATOR_PHONE = "+642100030071";
+// #3087 运营 Job 列表分页：库里不够 51 张单时，补的单挂在这个专用
+// Requester 名下（不进 requester-1 等主链路账号的列表）。
+const PAGER_FILLER_REQUESTER = {
+  id: "requester-3087",
+  phone: "+642100030871",
+  role: "requester",
+} as const;
 // #1610：从没发过码的临时号（不在 seed / 夹具里，也没有用例给它发码）。
 // 登录页验证码步骤的用例拿它提交错误验证码，action 回 no_challenge：不写
 // 库、不计尝试次数，用几次都不影响别的账号。
@@ -594,6 +601,27 @@ function accountRevalidate(page: Page) {
       response.request().method() === "GET" &&
       new URL(response.request().url()).pathname === "/account.data",
   );
+}
+
+/** 运营 Job 列表的排序（STR-015）：publishedAt 倒序、同时间按 id 升序。
+ *  直接从库里取全部 Job 排好，不经分页查询（断言的对照口径）。 */
+async function operatorJobsInListOrder() {
+  return [...(await rawRepo.listJobs())].sort(
+    (a, b) =>
+      b.publishedAt.getTime() - a.publishedAt.getTime() ||
+      (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+  );
+}
+
+/** 某张 Job 在运营列表（全部、每页 50 条）里所在页的链接（#3087）：主链路
+ *  早先发的单跑到后面已不在第 1 页，按库里的排序算出页码再打开。 */
+async function operatorJobsPageHrefOf(id: string): Promise<string> {
+  const index = (await operatorJobsInListOrder()).findIndex(
+    (job) => job.id === id,
+  );
+  expect(index).toBeGreaterThanOrEqual(0);
+  const pageNo = Math.floor(index / 50) + 1;
+  return pageNo === 1 ? "/operator/jobs" : `/operator/jobs?page=${pageNo}`;
 }
 
 test.describe.serial("主链路", () => {
@@ -11386,7 +11414,8 @@ test.describe.serial("主链路", () => {
     const original = page.viewportSize();
     await page.setViewportSize({ width: 1024, height: 768 });
     try {
-      await page.goto("/operator/jobs");
+      // 主链路单此时已不在第 1 页（#3087 分页），打开它所在的那一页。
+      await page.goto(await operatorJobsPageHrefOf(jobId));
       // 1024 宽：表格不显示，卡片列表里有这张单的标题链接。
       await expect(page.locator("table")).toBeHidden();
       await expect(
@@ -11431,7 +11460,8 @@ test.describe.serial("主链路", () => {
 
     // 列表行标题链到详情（href 精确到这张单，避开同名行；列表在 PC 表格
     // 和手机卡片里各渲染一份链接，限定 table 才不撞 strict mode）。
-    await page.goto("/operator/jobs");
+    // 主链路单此时已不在第 1 页（#3087 分页），打开它所在的那一页。
+    await page.goto(await operatorJobsPageHrefOf(jobId));
     await page.locator(`table a[href="/operator/jobs/${jobId}"]`).click();
     await expect(page).toHaveURL(`/operator/jobs/${jobId}`);
 
@@ -20769,6 +20799,84 @@ test.describe.serial("主链路", () => {
     await page.goto("/operator/jobs?status=bogus");
     await expect(openRow).toBeVisible();
     await expect(goingRow).toBeVisible();
+  });
+
+  // #3087（票面 Browser check 的沉淀）：运营 Job 列表服务端分页。operator-2
+  // （general）复用整场的会话，掉线才重登。库里不够 51 张单时补足：补的单
+  // 挂在专用 Requester 名下、状态 cancelled、publishedAt 在 2020 年逐张
+  // 递增——不进 Worker 可抢列表和别的 Requester 页，也不把后面各 spec
+  // 新发的单挤出第 1 页（每页条数仍是 50，不改）。
+  test("Operator Job 列表：?page= 分页条显示页码与总数，上一页与切换筛选回第 1 页（#3087）", async () => {
+    const page = operatorPage!;
+    await page.goto("/operator/jobs");
+    if (page.url().includes("/login")) {
+      await login(page, "+64210000005", "/operator/jobs");
+    }
+
+    const missing = 51 - (await rawRepo.listJobs()).length;
+    if (missing > 0) {
+      if ((await repo.getUser(PAGER_FILLER_REQUESTER.id)) === undefined) {
+        await repo.createUser(PAGER_FILLER_REQUESTER);
+      }
+      const base = Date.UTC(2020, 0, 1);
+      for (let i = 0; i < missing; i++) {
+        const publishedAt = new Date(base + i * 60 * 1000);
+        await rawRepo.saveJob({
+          requesterId: PAGER_FILLER_REQUESTER.id,
+          title: `E2E pager filler job ${i + 1}`,
+          description: { text: "Filler job for operator pagination.", lang: "en" },
+          price: 5000,
+          timeWindow: {
+            start: publishedAt,
+            end: new Date(publishedAt.getTime() + 2 * 60 * 60 * 1000),
+          },
+          status: "cancelled",
+          publishedAt,
+        });
+      }
+    }
+    // 总数与最新一张都从库里直接取（不经分页查询）：publishedAt 倒序、
+    // 同时间按 id 升序，与列表排序同口径。
+    const jobs = await operatorJobsInListOrder();
+    const total = jobs.length;
+    expect(total).toBeGreaterThan(50);
+    const pages = Math.ceil(total / 50);
+    const newest = jobs[0]!;
+
+    const pager = page.getByRole("navigation", { name: "Pagination" });
+    const statusFilter = page.getByRole("navigation", {
+      name: "Filter by status",
+    });
+
+    // 第 2 页：分页条的 summary 是「Page 2 of N · T total」，T 是库里总数。
+    await page.goto("/operator/jobs?page=2");
+    await expect(pager.getByText(`Page 2 of ${pages} · ${total} total`)).toBeVisible();
+    await expect
+      .poll(() => page.getByRole("table").getByRole("row").count())
+      .toBe(Math.min(50, total - 50) + 1);
+
+    // 上一页：回到第 1 页的 URL 不带 page=1，表格第一行是最新发布的单。
+    await pager.getByRole("link", { name: "Previous" }).click();
+    await expect(page).toHaveURL(/\/operator\/jobs$/);
+    await expect(pager.getByText(`Page 1 of ${pages} · ${total} total`)).toBeVisible();
+    const firstRow = page.getByRole("table").getByRole("row").nth(1);
+    await expect(firstRow.getByRole("link")).toHaveAttribute(
+      "href",
+      `/operator/jobs/${newest.id}`,
+    );
+    await expect(firstRow.getByRole("link")).toHaveText(newest.title);
+
+    // 筛选 + 翻页后点「All」：筛选链接不带 page，回到全部的第 1 页。
+    await page.goto("/operator/jobs?status=open&page=2");
+    await expect(
+      statusFilter.getByRole("link", { name: "Open", exact: true }),
+    ).toHaveAttribute("aria-current", "page");
+    await statusFilter.getByRole("link", { name: "All", exact: true }).click();
+    await expect(page).toHaveURL(/\/operator\/jobs$/);
+    await expect(
+      statusFilter.getByRole("link", { name: "All", exact: true }),
+    ).toHaveAttribute("aria-current", "page");
+    await expect(pager.getByText(`Page 1 of ${pages} · ${total} total`)).toBeVisible();
   });
 
   // #686 拆 1/3（票面 Browser check 的沉淀）：Worker 收入页（#1708 起照
