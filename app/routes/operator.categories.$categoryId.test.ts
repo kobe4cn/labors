@@ -1067,25 +1067,28 @@ describe("/operator/categories/:categoryId action：非财务带费率字段 403
   });
 
   // 页面 POST 与 .data POST 走同一个 action（#2545 门禁先例），不能只挡页面。
-  it("普通运营用 .data POST 带 paymentFeeMode：403，什么都不写", async () => {
-    const { route, commitLogin } = await loadRoute();
-    const cookie = await loginOperator(commitLogin, "general");
-    const before = await state.repo!.getCategory("plumbing");
+  it.each(FEE_FIELD_NAMES.map((name) => ({ name })))(
+    "普通运营用 .data POST 带 $name：403，什么都不写",
+    async ({ name }) => {
+      const { route, commitLogin } = await loadRoute();
+      const cookie = await loginOperator(commitLogin, "general");
+      const before = await state.repo!.getCategory("plumbing");
 
-    const caught = await catchThrown(() =>
-      route.action(
-        actionArgs(
-          "plumbing",
-          editForm({ paymentFeeMode: "off" }),
-          { Cookie: cookie },
-          "http://x/operator/categories/plumbing.data",
+      const caught = await catchThrown(() =>
+        route.action(
+          actionArgs(
+            "plumbing",
+            editForm({ [name]: "999" }),
+            { Cookie: cookie },
+            "http://x/operator/categories/plumbing.data",
+          ),
         ),
-      ),
-    );
+      );
 
-    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
-    expect(await state.repo!.getCategory("plumbing")).toEqual(before);
-  });
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      expect(await state.repo!.getCategory("plumbing")).toEqual(before);
+    },
+  );
 
   it("财务带费率键不受影响：302 照常保存（同一表单为对照）", async () => {
     const { route, commitLogin } = await loadRoute();
