@@ -43,6 +43,8 @@ import type { Route } from "./+types/operator.workers.$id";
 
 import { commandsFor } from "../auth/commands";
 import { requireOperator } from "../auth/session.server";
+import { type AuditEntry } from "../core/audit-log";
+import { getServerAuditLog } from "../core/audit-log.server";
 import { credentialState } from "../core/credential";
 import type { CredentialType, WorkerCredential } from "../core/ports";
 import { isPlausibleId } from "../core/ids";
@@ -497,13 +499,41 @@ export async function action({ request, params }: Route.ActionArgs) {
     if ("error" in reason) {
       return data({ reasonError: reason.error }, { status: 400 });
     }
-    await store.setRetentionHold(params.id, {
-      reason: reason.text,
-      by: user.id,
-      at: new Date(),
-    });
+    // set / clear 都写一条审计（ADR 0027，#3100）：取消暂停是硬删，这条
+    // 审计是「谁取消的」唯一留痕；条目只带 ID，原因按票面进 reason、
+    // 不打日志。
+    await getServerAuditLog().runAudited(
+      [
+        {
+          actor: { kind: "user", userId: user.id },
+          action: "retentionHold.set",
+          subject: { type: "user", id: params.id },
+          object: { type: "retentionHold", id: params.id },
+          scopeOrganizationId: null,
+          reason: reason.text,
+        },
+      ],
+      () =>
+        store.setRetentionHold(params.id, {
+          reason: reason.text,
+          by: user.id,
+          at: new Date(),
+        }),
+    );
   } else {
-    await store.clearRetentionHold(params.id);
+    await getServerAuditLog().runAudited(
+      [
+        {
+          actor: { kind: "user", userId: user.id },
+          action: "retentionHold.clear",
+          subject: { type: "user", id: params.id },
+          object: { type: "retentionHold", id: params.id },
+          scopeOrganizationId: null,
+          reason: null,
+        },
+      ],
+      () => store.clearRetentionHold(params.id),
+    );
   }
   return redirect(`/operator/workers/${params.id}`);
 }

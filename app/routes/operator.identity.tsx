@@ -29,6 +29,8 @@ import type { Route } from "./+types/operator.identity";
 
 import { requireOperator } from "../auth/session.server";
 import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
+import { type AuditEntry } from "../core/audit-log";
+import { getServerAuditLog } from "../core/audit-log.server";
 import {
   approveIdentityVerification,
   MAX_IDENTITY_TEXT_LENGTH,
@@ -214,23 +216,42 @@ export async function action({ request }: Route.ActionArgs) {
     const workRightsType = singleString(form, "workRightsType");
     const visaExpiresOn = singleString(form, "visaExpiresOn");
     // 审核时刻（含「有效期晚于今天」的判定）用调用 Core 前的当前时刻。
-    const approved = await approveIdentityVerification(
-      {
-        store: getServerIdentityVerificationStore(),
-        notifier: getServerNotifier(),
-        encrypt: encryptSensitiveText,
-      },
-      user.id,
-      id,
-      {
-        expiresOn,
-        legalName: singleString(form, "legalName"),
-        idNumber: singleString(form, "idNumber"),
-        workRightsType,
-        visaExpiresOn,
-        visaNumber: singleString(form, "visaNumber"),
-      },
-      new Date(),
+    // 审计与业务写同事务（ADR 0027）：命令成功才落一条审计，条目只带 ID
+    //（姓名、证件号等隐私数据不进审计）。redirect / 错误响应按返回值
+    // 分支，放在 runAudited 外面。
+    const approved = await getServerAuditLog().runAudited(
+      (result): readonly AuditEntry[] =>
+        result.ok
+          ? [
+              {
+                actor: { kind: "user", userId: user.id },
+                action: "identity.approve",
+                subject: { type: "user", id: result.record.workerId },
+                object: { type: "identityVerification", id: result.record.id },
+                scopeOrganizationId: null,
+                reason: null,
+              },
+            ]
+          : [],
+      () =>
+        approveIdentityVerification(
+          {
+            store: getServerIdentityVerificationStore(),
+            notifier: getServerNotifier(),
+            encrypt: encryptSensitiveText,
+          },
+          user.id,
+          id,
+          {
+            expiresOn,
+            legalName: singleString(form, "legalName"),
+            idNumber: singleString(form, "idNumber"),
+            workRightsType,
+            visaExpiresOn,
+            visaNumber: singleString(form, "visaNumber"),
+          },
+          new Date(),
+        ),
     );
     if (approved.ok) {
       return redirect("/operator/identity?done=approved");
@@ -272,17 +293,34 @@ export async function action({ request }: Route.ActionArgs) {
       { status: 400 },
     );
   }
-  // 驳回时刻用调用 Core 前的当前时刻，不用页面加载时的时刻。
-  const result = await rejectIdentityVerification(
-    {
-      store: getServerIdentityVerificationStore(),
-      // 只写站内的 notifier（同 credentials 页）：不发短信。
-      notifier: getServerNotifier(),
-    },
-    user.id,
-    id,
-    singleString(form, "reason"),
-    new Date(),
+  // 驳回时刻用调用 Core 前的当前时刻，不用页面加载时的时刻。审计条目
+  // 只带 ID，理由是 trim 后落库的驳回理由（Worker 可见的那份）。
+  const result = await getServerAuditLog().runAudited(
+    (result): readonly AuditEntry[] =>
+      result.ok
+        ? [
+            {
+              actor: { kind: "user", userId: user.id },
+              action: "identity.reject",
+              subject: { type: "user", id: result.record.workerId },
+              object: { type: "identityVerification", id: result.record.id },
+              scopeOrganizationId: null,
+              reason: result.record.rejectReason ?? null,
+            },
+          ]
+        : [],
+    () =>
+      rejectIdentityVerification(
+        {
+          store: getServerIdentityVerificationStore(),
+          // 只写站内的 notifier（同 credentials 页）：不发短信。
+          notifier: getServerNotifier(),
+        },
+        user.id,
+        id,
+        singleString(form, "reason"),
+        new Date(),
+      ),
   );
   if (!result.ok) {
     if (result.error === "reason-invalid") {

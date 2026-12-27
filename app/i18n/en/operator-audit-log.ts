@@ -24,6 +24,22 @@ export default {
   "operator.auditLog.none": "—",
   // 列表为空（#3177）：none 是单元格占位符，不能当空态提示用。
   "operator.auditLog.empty": "No audit records",
+  // 筛选（#3178）：GET 表单与可清除标签；removeAria 的 {label} 由
+  // fillTemplate 换成标签文字。
+  "operator.auditLog.filter.title": "Filter",
+  "operator.auditLog.filter.action": "Action",
+  "operator.auditLog.filter.allActions": "All actions",
+  "operator.auditLog.filter.from": "From",
+  "operator.auditLog.filter.to": "To",
+  "operator.auditLog.filter.submit": "Apply",
+  "operator.auditLog.filter.actorPrefix": "Actor: ",
+  "operator.auditLog.filter.subjectPrefix": "Data subject: ",
+  "operator.auditLog.filter.actionPrefix": "Action: ",
+  "operator.auditLog.filter.fromPrefix": "From: ",
+  "operator.auditLog.filter.toPrefix": "To: ",
+  "operator.auditLog.filter.removeAria": "Remove filter: {label}",
+  // 筛选后为空（区别于「没有记录」）。
+  "operator.auditLog.emptyFiltered": "No records match the filters",
   // 身份
   "operator.auditLog.action.identity.approve": "Identity verification approved",
   "operator.auditLog.action.identity.reject": "Identity verification rejected",

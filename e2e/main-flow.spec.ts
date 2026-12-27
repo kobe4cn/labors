@@ -277,9 +277,26 @@ const LEDGER_FINANCE_OPERATOR_PHONE = "+642100030071";
 // operator-1 / operator-2，避开 60 秒发码限频）。
 const AUDIT_LOG_FINANCE_OPERATOR_PHONE = "+642100031771";
 const AUDIT_LOG_GENERAL_OPERATOR_PHONE = "+642100031772";
+// #3178 审计记录页筛选：专用 general Operator 与两个操作人（现建账号，
+// 不复用种子号，避开 60 秒发码限频；按 id 挑行，不受库里别的记录影响）。
+const AUDIT_FILTER_GENERAL_OPERATOR_PHONE = "+642100031781";
+const AUDIT_FILTER_ACTOR_A = {
+  id: "worker-3178a",
+  phone: "+642100031782",
+  role: "worker",
+  displayName: "Audit Actor A",
+} as const;
+const AUDIT_FILTER_ACTOR_B = {
+  id: "worker-3178b",
+  phone: "+642100031783",
+  role: "worker",
+  displayName: "Audit Actor B",
+} as const;
 // #3104 运营配置写操作补写审计的专用 general Operator：现建账号，审计按
 // 它的 userId 筛，不受主链路其他用例写的审计影响（也避开 60 秒发码限频）。
 const CONFIG_AUDIT_OPERATOR_PHONE = "+642100031041";
+// #3100 运营命令写审计的专用 Worker（rawRepo 现建，没有核验记录；不登录）。
+const AUDIT_COMMANDS_WORKER_PHONE = "+642100031003";
 // #3087 运营 Job 列表分页：库里不够 51 张单时，补的单挂在这个专用
 // Requester 名下（不进 requester-1 等主链路账号的列表）。
 const PAGER_FILLER_REQUESTER = {
@@ -30818,6 +30835,159 @@ test.describe.serial("主链路", () => {
     await expect(card.getByText(refundedText, { exact: true })).toBeVisible();
   });
 
+  // #3059（票面 Browser check 的沉淀）：Guarantee 赔付原路退款 failed、
+  // 财务已登记线下转账后，发单方详情页状态行显示「Refunded by bank
+  // transfer」。造数同 #3038 用例（另建 Worker、真实命令层走到已验收、
+  // Claim 直插 guaranteed、赔付记一对账），网关退款直写 failed；登记那张
+  // 再直写一条 guarantee_offline_transfers（登记命令的页面流程由 (3/6)
+  // 覆盖）。另一张同样 failed 但未登记，仍显示「Refund processing」。
+  // 登记的银行参考号、备注不出现在页面与 loader 数据里。
+  test("requester-1 从 My jobs 进详情页：Guarantee 退款 failed 且已登记线下转账显示「Refunded by bank transfer」，未登记仍处理中，en / zh-CN，不露参考号与备注（#3059）", async () => {
+    const claimWorker = await repo.createUser({
+      phone: "+64210030590",
+      role: "worker",
+    });
+    const payout = assertCents(1000);
+    const bankReference = "E2E-BANKREF-3059";
+    const transferNote = "E2E-NOTE-3059";
+    const seedFailedGuarantee = async (
+      title: string,
+      claimId: string,
+      offlineTransfer: boolean,
+    ): Promise<string> => {
+      const job = await publishE2eJob("requester-1", title);
+      const assignment = await grabAndCheckIn(claimWorker.id, job.id);
+      await submitEvidence(claimWorker.id, assignment.id);
+      await acceptAssignment("requester-1", assignment.id);
+      await pool.query(
+        `insert into warranty_claims
+           (id, assignment_id, job_id, requester_id, worker_id, description,
+            status, raised_at)
+         values
+           ($1, $2, $3, 'requester-1', $4,
+            '{"text":"Tap still leaks","lang":"en"}'::jsonb, 'guaranteed', now())`,
+        [claimId, assignment.id, job.id, claimWorker.id],
+      );
+      const now = new Date();
+      const entry = await repo.appendLedgerEntry({
+        at: now,
+        from: "GUARANTEE",
+        to: "REQUESTER:requester-1",
+        amount: payout,
+        jobId: job.id,
+        memo: `${GUARANTEE_PAYOUT_MEMO_PREFIX}${claimId}`,
+      });
+      await repo.appendLedgerEntry({
+        at: now,
+        from: `RECOVERY:${claimWorker.id}`,
+        to: "GUARANTEE",
+        amount: payout,
+        jobId: job.id,
+        memo: `Recovery for warranty claim ${claimId}`,
+      });
+      const reference = `re_e2e3059_${claimId}_${Date.now()}`;
+      await repo.recordGatewayRefund({
+        ledgerEntryId: entry.id,
+        jobId: job.id,
+        paymentIntentId: "pi_e2e3059",
+        amount: payout,
+        reference,
+        createdAt: now,
+      });
+      await repo.recordGatewayRefundEvent({
+        refundId: reference,
+        paymentIntentId: "pi_e2e3059",
+        amount: payout,
+        origin: "platform",
+        status: "failed",
+        at: now,
+      });
+      if (offlineTransfer) {
+        expect(
+          await repo.recordGuaranteeOfflineTransfer({
+            ledgerEntryId: entry.id,
+            jobId: job.id,
+            amount: payout,
+            transferDate: "2026-12-20",
+            bankReference,
+            note: transferNote,
+            operatorId: "operator-1",
+            at: now,
+          }),
+        ).toBe("recorded");
+      }
+      return job.id;
+    };
+    const transferredTitle = "E2E guarantee offline transfer job";
+    const transferredJobId = await seedFailedGuarantee(
+      transferredTitle,
+      "e2e-wc-3059-transferred",
+      true,
+    );
+    const failedTitle = "E2E guarantee failed unregistered job";
+    const failedJobId = await seedFailedGuarantee(
+      failedTitle,
+      "e2e-wc-3059-failed",
+      false,
+    );
+
+    const page = requesterPage!;
+    await page.goto("/requester/jobs");
+    if (page.url().includes("/login")) {
+      await login(page, REQUESTER_PHONE, "/requester/jobs");
+    }
+    const warrantyCardOf = (name: string) =>
+      page
+        .getByRole("heading", { level: 2, name, exact: true })
+        .locator("..");
+    const amountText = "Refunded NZ$10.00 under the Guarantee";
+    const transferredText = "Refunded by bank transfer";
+    const processingText = "Refund processing";
+    const transferredUrl = `/requester/jobs/${transferredJobId}`;
+
+    // 1. 导航「My jobs」→ 点进已登记那张：金额行 + 线下转账状态行。
+    await clickNav(page, /^Requester main navigation$/, /^My jobs$/);
+    await expect(page).toHaveURL(/\/requester\/jobs$/);
+    await page
+      .getByRole("link", { name: transferredTitle, exact: true })
+      .click();
+    await expect(page).toHaveURL(transferredUrl);
+    const card = warrantyCardOf("Warranty");
+    await expect(card.getByText(amountText, { exact: true })).toHaveCount(1);
+    await expect(card.getByText(transferredText, { exact: true })).toHaveCount(1);
+    await expect(card.getByText(transferredText, { exact: true })).toBeVisible();
+    await expect(page.getByText(processingText)).toHaveCount(0);
+
+    // 2. 页面与 loader 数据（HTML 里的 hydration 数据）都不含参考号、备注。
+    await expect(page.getByText(bankReference)).toHaveCount(0);
+    await expect(page.getByText(transferNote)).toHaveCount(0);
+    const html = await page.content();
+    expect(html).not.toContain(bankReference);
+    expect(html).not.toContain(transferNote);
+
+    // 3. 同样 failed 但未登记的那张：仍是处理中。
+    await clickNav(page, /^Requester main navigation$/, /^My jobs$/);
+    await page.getByRole("link", { name: failedTitle, exact: true }).click();
+    await expect(page).toHaveURL(`/requester/jobs/${failedJobId}`);
+    await expect(card.getByText(amountText, { exact: true })).toHaveCount(1);
+    await expect(card.getByText(processingText, { exact: true })).toBeVisible();
+    await expect(page.getByText(transferredText)).toHaveCount(0);
+
+    // 4. zh-CN：已登记那张显示中文金额行与「已通过线下转账退回」（看完切回 en）。
+    await page.goto(transferredUrl);
+    await switchLang(page, "zh-CN", transferredUrl);
+    const zhCard = warrantyCardOf("质保");
+    await expect(
+      zhCard.getByText("已由平台兜底赔付 NZ$10.00", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      zhCard.getByText("已通过线下转账退回", { exact: true }),
+    ).toBeVisible();
+    await expect(page.getByText("退款处理中")).toHaveCount(0);
+    await switchLang(page, "en", transferredUrl);
+    await expect(card.getByText(transferredText, { exact: true })).toBeVisible();
+  });
+
   // #3177（票面 Browser check）：审计记录页。直接写两条系统写入、平台范围
   // 的审计记录（一条资金类 payout.run、一条 worker.ban；生产代码还没有
   // 写审计的命令）。finance 从左侧导航进页：七个表头、两条都在且按时间
@@ -31095,6 +31265,266 @@ test.describe.serial("主链路", () => {
       await expect(auditRows.nth(2).getByRole("cell").nth(5)).toHaveText(
         "Platform",
       );
+    } finally {
+      await context.close();
+    }
+  });
+
+  // #3100（浏览器验收沉淀）：身份核验、Credential 审核、暂停删除这几条运营
+  // 命令在页面上操作后，「审计记录」页能看到对应动作、操作人与 Worker id。
+  // 现建一个 Worker（rawRepo，没有核验记录），夹具造一条待审核验与两份
+  // 待审 Credential；operator-2（general）在新 context 里登录（本用例之前
+  // 最后一次登录 operator-2 远在前面，不撞 60 秒发码限频）：身份核验页驳回、
+  // Credentials 页驳回一份通过一份、Worker 详情页设置再取消「暂停删除」，
+  // 最后在审计记录页按 Worker id 挑出这 5 条，倒序核对动作、操作人、对象
+  // 与理由。字段逐项比对与被拒不写审计由三个路由测试覆盖。
+  test("运营命令写审计：operator-2 驳回身份核验、驳回 / 通过 Credential、设置并取消暂停删除后，审计记录页按倒序列出 5 条（#3100）", async ({
+    browser,
+  }) => {
+    const worker = await rawRepo.createUser({
+      phone: AUDIT_COMMANDS_WORKER_PHONE,
+      role: "worker",
+    });
+    const photos = e2ePhotoStore();
+    const expiryYear = new Date().getFullYear() + 3;
+    const submitted = await new PostgresIdentityVerificationStore(pool).submit({
+      id: crypto.randomUUID(),
+      workerId: worker.id,
+      documentType: "passport",
+      expiresOn: `${expiryYear}-01-31`,
+      idPhotoRef: await photos.put(PLACEHOLDER_JPEG_PHOTO.buffer, "image/jpeg"),
+      selfieRef: await photos.put(PLACEHOLDER_JPEG_PHOTO.buffer, "image/jpeg"),
+      submittedAt: new Date(),
+    });
+    expect(submitted.ok).toBe(true);
+    const verificationId = submitted.ok ? submitted.record.id : "";
+    const identityReason = "e2e-3100 ID photo is blurry";
+    const credentialReason = "e2e-3100 licence photo unreadable";
+    const holdReason = "e2e-3100 complaint under review";
+    const suffix = Date.now().toString(36);
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const page = await context.newPage();
+      await login(page, "+64210000005", "/operator/identity");
+      await switchLang(page, "en", "/operator/identity");
+
+      // 1. 身份核验页：按 Worker id 找到这条待审，填理由驳回。
+      const identityRow = page
+        .locator("main")
+        .locator("div")
+        .filter({ has: page.getByRole("button", { name: "Reject" }) })
+        .filter({ hasText: worker.id })
+        .last();
+      await expect(identityRow).toBeVisible();
+      await identityRow.getByLabel("Reason for rejection").fill(identityReason);
+      await identityRow.getByRole("button", { name: "Reject" }).click();
+      await expect(page).toHaveURL(/\/operator\/identity\?done=rejected$/);
+      await expect(page.getByRole("status")).toHaveText("Verification rejected.");
+
+      // 2. Credentials 页：先驳回一份，再通过另一份（第二份在第一份审完后
+      // 才造，夹具 id 按毫秒取，避免同一毫秒撞 id）。
+      const credentialCard = (licenceNumber: string) =>
+        page
+          .locator("main")
+          .locator("div")
+          .filter({ has: page.getByRole("button", { name: "Approve" }) })
+          .filter({ hasText: licenceNumber })
+          .last();
+      const rejectedLicence = `E2E-3100-PL-${suffix}`;
+      const rejectedCredential = await submitE2eCredential(
+        worker.id,
+        "public-liability",
+        rejectedLicence,
+      );
+      await page.goto("/operator/credentials");
+      const rejectCard = credentialCard(rejectedLicence);
+      await expect(rejectCard).toBeVisible();
+      await rejectCard.getByLabel("Reason for rejection").fill(credentialReason);
+      await rejectCard.getByRole("button", { name: "Reject" }).click();
+      await expect(page.getByText(rejectedLicence)).toHaveCount(0);
+
+      const approvedLicence = `E2E-3100-PV-${suffix}`;
+      const approvedCredential = await submitE2eCredential(
+        worker.id,
+        "police-vetting",
+        approvedLicence,
+      );
+      await page.reload();
+      const approveCard = credentialCard(approvedLicence);
+      await expect(approveCard).toBeVisible();
+      await approveCard.getByLabel("Expiry date").fill(`${expiryYear}-06-30`);
+      await approveCard.getByRole("button", { name: "Approve" }).click();
+      await expect(page.getByText(approvedLicence)).toHaveCount(0);
+
+      // 3. Worker 详情页：填原因设置「暂停删除」，再取消。
+      await page.goto(`/operator/workers/${worker.id}`);
+      const markButton = page.getByRole("button", { name: "Mark under investigation" });
+      await expect(markButton).toBeVisible();
+      await page
+        .locator("form")
+        .filter({ has: markButton })
+        .getByLabel("Reason")
+        .fill(holdReason);
+      await markButton.click();
+      const hold = page.getByTestId("operator-worker-identity-hold");
+      await expect(
+        hold.getByText("Under investigation: photo deletion paused"),
+      ).toBeVisible();
+      await expect(hold).toContainText(holdReason);
+      await hold.getByRole("button", { name: "Remove hold" }).click();
+      await expect(page.getByTestId("operator-worker-identity-hold")).toHaveCount(0);
+      await expect(markButton).toBeVisible();
+
+      // 4. 审计记录页：按 Worker id 挑出本用例的 5 条，倒序核对。
+      await page.goto("/operator/audit-log");
+      await expect(
+        page.getByRole("heading", { level: 1, name: "Audit log" }),
+      ).toBeVisible();
+      const rows = page
+        .getByRole("main")
+        .getByRole("row")
+        .filter({ hasText: worker.id });
+      await expect.poll(() => rows.count()).toBe(5);
+      const expected = [
+        ["Retention hold cleared", `retentionHold ${worker.id}`, "—"],
+        ["Retention hold set (under investigation)", `retentionHold ${worker.id}`, holdReason],
+        ["Credential approved", `credential ${approvedCredential.id}`, "—"],
+        ["Credential rejected", `credential ${rejectedCredential.id}`, credentialReason],
+        ["Identity verification rejected", `identityVerification ${verificationId}`, identityReason],
+      ];
+      for (const [index, [action, object, reason]] of expected.entries()) {
+        const cells = rows.nth(index).getByRole("cell");
+        await expect(cells).toHaveText([
+          /\S/,
+          "Operator 2",
+          action,
+          // 专用 Worker 没有姓名：取不到名字时只显示一次 id（#3178）。
+          worker.id,
+          object,
+          "Platform",
+          reason,
+        ]);
+      }
+    } finally {
+      await context.close();
+    }
+  });
+
+  // #3178（票面 Browser check）：审计记录页筛选。写两条不同操作人（本用例
+  // 现建的两个 Worker）的记录；general 打开后两条都在且倒序、「Scope」列
+  // 表头与单元格不折行；点第一条的操作人名字 → URL 带 actor=、只剩该
+  // 操作人、出现一个可清除标签；点标签的 × → actor= 消失、两条都回来；
+  // 下拉框选一个没有记录的动作并提交 → 筛选后的空状态，下拉框没有
+  // 「Payout run」；直接开 ?action=payout.run → 列表为空、没有动作标签。
+  test("审计记录页筛选：点操作人名字带上 actor 筛选、标签可清除、general 不见资金类动作（#3178）", async ({
+    browser,
+  }) => {
+    for (const actor of [AUDIT_FILTER_ACTOR_A, AUDIT_FILTER_ACTOR_B]) {
+      if ((await repo.getUser(actor.id)) === undefined) {
+        await repo.createUser(actor);
+      }
+    }
+    if ((await repo.getUserByPhone(AUDIT_FILTER_GENERAL_OPERATOR_PHONE)) === undefined) {
+      await repo.createUser({
+        phone: AUDIT_FILTER_GENERAL_OPERATOR_PHONE,
+        role: "operator",
+        operatorPermission: "general",
+      });
+    }
+    const auditLog = new PostgresAuditLog(pool);
+    await auditLog.record([
+      {
+        actor: { kind: "user", userId: AUDIT_FILTER_ACTOR_A.id },
+        action: "worker.ban",
+        subject: { type: "user", id: AUDIT_FILTER_ACTOR_B.id },
+        object: { type: "user", id: AUDIT_FILTER_ACTOR_B.id },
+        scopeOrganizationId: null,
+        reason: "e2e-3178 A",
+      },
+    ]);
+    // 第二条后写：occurred_at 更晚，倒序时排在前面。
+    await auditLog.record([
+      {
+        actor: { kind: "user", userId: AUDIT_FILTER_ACTOR_B.id },
+        action: "worker.unban",
+        subject: { type: "user", id: AUDIT_FILTER_ACTOR_A.id },
+        object: { type: "user", id: AUDIT_FILTER_ACTOR_A.id },
+        scopeOrganizationId: null,
+        reason: "e2e-3178 B",
+      },
+    ]);
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const page = await context.newPage();
+      await login(page, AUDIT_FILTER_GENERAL_OPERATOR_PHONE, "/operator/audit-log");
+      await expect(
+        page.getByRole("heading", { level: 1, name: "Audit log" }),
+      ).toBeVisible();
+      const main = page.getByRole("main");
+      const ownRows = main.getByRole("row").filter({ hasText: /e2e-3178/ });
+      const chips = main
+        .getByRole("listitem")
+        .filter({ has: page.getByRole("link", { name: /^Remove filter: / }) });
+      await expect(ownRows).toHaveCount(2);
+      await expect(ownRows.nth(0)).toContainText("e2e-3178 B");
+      await expect(ownRows.nth(1)).toContainText("e2e-3178 A");
+      // 「Scope」列表头与单元格各包 whitespace-nowrap、只占一行。
+      const scopeHeader = main.locator("th").nth(5);
+      await expect(scopeHeader).toHaveText("Scope");
+      await expect(scopeHeader.locator("span.whitespace-nowrap")).toHaveCount(1);
+      await expect(
+        ownRows.nth(0).getByRole("cell").nth(5).locator("span.whitespace-nowrap"),
+      ).toHaveText("Platform");
+
+      // 点第一条的操作人名字：带上 actor=，只剩该操作人，出现一个标签。
+      await ownRows
+        .nth(0)
+        .getByRole("link", { name: AUDIT_FILTER_ACTOR_B.displayName, exact: true })
+        .click();
+      await expect(page).toHaveURL(
+        new RegExp(`[?&]actor=${AUDIT_FILTER_ACTOR_B.id}(?:&|$)`),
+      );
+      await expect(ownRows).toHaveCount(1);
+      await expect(ownRows).toContainText("e2e-3178 B");
+      await expect(chips).toHaveCount(1);
+      await expect(chips).toContainText(`Actor: ${AUDIT_FILTER_ACTOR_B.displayName}`);
+
+      // 点标签上的清除：actor= 消失、两条都回来、标签没了。
+      await chips
+        .getByRole("link", {
+          name: `Remove filter: Actor: ${AUDIT_FILTER_ACTOR_B.displayName}`,
+        })
+        .click();
+      await expect(page).toHaveURL(/\/operator\/audit-log$/);
+      await expect(ownRows).toHaveCount(2);
+      await expect(chips).toHaveCount(0);
+
+      // 动作下拉框选一个没有记录的动作并提交：筛选后的空状态；下拉框
+      // 不列资金类动作。
+      const actionSelect = main.getByLabel("Action", { exact: true });
+      await expect(
+        actionSelect.locator("option", { hasText: "Payout run" }),
+      ).toHaveCount(0);
+      await expect(actionSelect.locator('option[value="payout.run"]')).toHaveCount(0);
+      await actionSelect.selectOption("category.create");
+      await main.getByRole("button", { name: "Apply" }).click();
+      await expect(page).toHaveURL(/[?&]action=category\.create(?:&|$)/);
+      await expect(main.getByText("No records match the filters")).toBeVisible();
+      await expect(chips).toHaveCount(1);
+      await expect(chips).toContainText("Action: Category created");
+
+      // general 直接开 ?action=payout.run：列表为空、没有动作标签。
+      await page.goto("/operator/audit-log?action=payout.run");
+      await expect(main.getByText("No audit records")).toBeVisible();
+      await expect(main.locator("tbody tr").filter({ hasText: /e2e-3178/ })).toHaveCount(0);
+      await expect(chips).toHaveCount(0);
+      await expect(actionSelect).toHaveValue("");
     } finally {
       await context.close();
     }

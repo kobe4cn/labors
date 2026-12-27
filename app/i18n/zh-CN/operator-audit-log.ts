@@ -23,6 +23,22 @@ const zhCN: Record<keyof typeof enOperatorAuditLog, string> = {
   "operator.auditLog.none": "—",
   // 列表为空（#3177）：none 是单元格占位符，不能当空态提示用。
   "operator.auditLog.empty": "暂无审计记录",
+  // 筛选（#3178）：GET 表单与可清除标签；removeAria 的 {label} 由
+  // fillTemplate 换成标签文字。
+  "operator.auditLog.filter.title": "筛选",
+  "operator.auditLog.filter.action": "动作",
+  "operator.auditLog.filter.allActions": "全部",
+  "operator.auditLog.filter.from": "开始日期",
+  "operator.auditLog.filter.to": "结束日期",
+  "operator.auditLog.filter.submit": "应用筛选",
+  "operator.auditLog.filter.actorPrefix": "操作人：",
+  "operator.auditLog.filter.subjectPrefix": "数据主体：",
+  "operator.auditLog.filter.actionPrefix": "动作：",
+  "operator.auditLog.filter.fromPrefix": "起：",
+  "operator.auditLog.filter.toPrefix": "止：",
+  "operator.auditLog.filter.removeAria": "移除筛选：{label}",
+  // 筛选后为空（区别于「暂无审计记录」）。
+  "operator.auditLog.emptyFiltered": "没有符合筛选条件的审计记录",
   // 身份
   "operator.auditLog.action.identity.approve": "身份核验通过",
   "operator.auditLog.action.identity.reject": "身份核验驳回",

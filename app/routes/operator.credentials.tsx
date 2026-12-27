@@ -21,6 +21,8 @@ import {
 import type { Route } from "./+types/operator.credentials";
 
 import { requireOperator } from "../auth/session.server";
+import { type AuditEntry } from "../core/audit-log";
+import { getServerAuditLog } from "../core/audit-log.server";
 import {
   reviewWorkerCredential,
   type CredentialReviewDecision,
@@ -155,16 +157,39 @@ export async function action({ request }: Route.ActionArgs) {
     // 里做，失败回 400 落到理由字段（#2800）。
     decision = { status: "rejected", reason: singleString(form, "reason") };
   }
-  const result = await reviewWorkerCredential(
-    {
-      repo: getServerRepository(),
-      clock: { now: () => new Date() },
-      // 只写站内的 PostgresNotifier（#1782）：getServerNotifier 不包短信层。
-      notifier: getServerNotifier(),
-    },
-    user.id,
-    id,
-    decision,
+  // 审计与业务写同事务（ADR 0027）：命令成功才落一条审计，条目只带 ID
+  //（执照号、照片 ref 等隐私数据不进审计）；驳回时理由是 trim 后落库的
+  // 那份，通过时没有理由。redirect / 错误响应按返回值分支，放在
+  // runAudited 外面。
+  const result = await getServerAuditLog().runAudited(
+    (result): readonly AuditEntry[] =>
+      result.ok
+        ? [
+            {
+              actor: { kind: "user", userId: user.id },
+              action:
+                intent === "approve"
+                  ? "credential.approve"
+                  : "credential.reject",
+              subject: { type: "user", id: result.credential.workerId },
+              object: { type: "credential", id: result.credential.id },
+              scopeOrganizationId: null,
+              reason: result.credential.rejectReason ?? null,
+            },
+          ]
+        : [],
+    () =>
+      reviewWorkerCredential(
+        {
+          repo: getServerRepository(),
+          clock: { now: () => new Date() },
+          // 只写站内的 PostgresNotifier（#1782）：getServerNotifier 不包短信层。
+          notifier: getServerNotifier(),
+        },
+        user.id,
+        id,
+        decision,
+      ),
   );
   if (!result.ok) {
     // 理由缺失 / 超长 / 非法字符：400 落到对应行的理由字段，记录没动。
