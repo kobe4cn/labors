@@ -181,6 +181,11 @@ export default {
   "common.devUi.shells.requesterMobileNavLabel": "Requester mobile navigation",
   "common.devUi.shells.operatorNavLabel": "Operator main navigation",
   "common.watermark.noLocation": "Location not provided",
+  // Network interruption on form submit (#3082, R6 IDV-012): shown by the
+  // Worker identity / credentials pages when the request fails to send;
+  // shared key — the two pages use identical wording.
+  "common.error.network":
+    "Network connection lost. Please check your connection and try again.",
   // Equipment display names (#383): shared by the Requester publish form and
   // the future Worker profile page; ids come from EQUIPMENT_IDS in core.
   "common.equipment.label": "Required equipment",
