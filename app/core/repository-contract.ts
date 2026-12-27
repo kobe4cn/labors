@@ -10254,12 +10254,13 @@ export function repositoryContract(
         return job.id;
       }
 
-      /** 不经业务命令直接种一条分录；from 与 jobId 可覆盖来破坏形状。 */
+      /** 不经业务命令直接种一条分录；from、to 与 memo 可覆盖来破坏形状。 */
       async function seedEntry(input: {
         jobId?: string;
         amount?: Cents;
         from?: string;
         to?: string;
+        memo?: string;
       }) {
         return repo.appendLedgerEntry({
           at: PUBLISHED_AT,
@@ -10267,17 +10268,39 @@ export function repositoryContract(
           to: input.to ?? "REQUESTER:requester-1",
           amount: input.amount ?? 5_000,
           ...(input.jobId === undefined ? {} : { jobId: input.jobId }),
-          memo: "Refund Secured Amount",
+          memo: input.memo ?? "Refund Secured Amount",
         } satisfies NewLedgerEntry);
       }
 
-      it("退款形状之外的分录不进结果：SECURED→PAYABLE、GUARANTEE 出资、没有 jobId 的都排除", async () => {
+      it("退款形状之外的分录不进结果：SECURED→PAYABLE、GUARANTEE 出资（默认 memo）、没有 jobId 的都排除", async () => {
         const jobId = await paidJob(1, "pi_pending_shape");
         await seedEntry({ jobId, to: "PAYABLE:worker-1", amount: 5_000 });
         await seedEntry({ jobId, from: "GUARANTEE", amount: 2_000 });
         // 没有 jobId 的退款形状分录（造不出来但库是脏的时可能混进）也排除
         await seedEntry({ from: "FEE", amount: 300 });
         expect(await repo.listPendingRefundEntries(50)).toEqual([]);
+      });
+
+      it("新格式 Guarantee 赔付分录进结果；带 by operator 的旧格式与前缀不符的 memo 都不进（#3037）", async () => {
+        const jobId = await paidJob(1, "pi_pending_guarantee");
+        const fresh = await seedEntry({
+          jobId,
+          from: "GUARANTEE",
+          amount: 2_000,
+          memo: "Guarantee payout for warranty claim 0c9b6c2e-1c1d-4f4a-9f6e-2b7c8d9e0f1a",
+        });
+        // 存量截止：#3035 之前带 by operator 的旧格式不派发
+        await seedEntry({
+          jobId,
+          from: "GUARANTEE",
+          amount: 3_000,
+          memo: "Guarantee payout for warranty claim claim-1 by operator op-1",
+        });
+        // 默认 memo（Refund Secured Amount）不带前缀，也不派发
+        await seedEntry({ jobId, from: "GUARANTEE", amount: 4_000 });
+        const pending = await repo.listPendingRefundEntries(50);
+        expect(pending.map((entry) => entry.id)).toEqual([fresh.id]);
+        expect(pending[0]).toMatchObject({ from: "GUARANTEE", amount: 2_000 });
       });
 
       it("已有 gateway_refunds 或 shortfall 的分录排除，都没有的保留", async () => {

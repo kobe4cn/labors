@@ -1,7 +1,8 @@
 // Job 资金流水页（#2822，只读）的口径：把一个 Job 的账本分录整理成
 // 时间正序的列表行（类型、金额、资金方向），并附两类状态：
-// - 退款分录（to=REQUESTER 且 from=SECURED/FEE/PAYMENT_FEE，与退款派发
-//   的纳入口径一致，app/core/refund-dispatch.ts）附网关退款状态：已退 /
+// - 退款分录（to=REQUESTER 且 from=SECURED/FEE/PAYMENT_FEE，或新格式
+//   Guarantee 赔付 #3037；与退款派发的纳入口径一致，
+//   app/core/refund-dispatch.ts）附网关退款状态：已退 /
 //   待派发 / 差额 / 网关外登记 / 退款失败。金额直接调 Requester 退款状态
 //   页的 refundLineDisplay（app/requester/refund-status.ts），本模块只判断
 //   状态；差额是终态，不再自动派发。failed / canceled 的网关退款（原
@@ -17,8 +18,9 @@
 //   不含 listPayouts，这里不为此多查一张表。
 // 合计按资金方向算：收款=发单方实付合计（REQUESTER 进 SECURED/FEE/
 // PAYMENT_FEE，即 Job 价格 + 平台服务费 + 支付手续费三项之和，等于该单
-// 全部成功 PaymentIntent 之和，#3003），退款=SECURED/FEE/PAYMENT_FEE 出、
-// 进 REQUESTER，付 Worker=进 PAYABLE，平台服务费=进 FEE，支付手续费=进
+// 全部成功 PaymentIntent 之和，#3003），退款=SECURED/FEE/PAYMENT_FEE 或
+// 新格式 Guarantee 赔付（#3037）出、进 REQUESTER，付 Worker=进 PAYABLE，
+// 平台服务费=进 FEE，支付手续费=进
 // PAYMENT_FEE（#2995，单列展示；服务费、手续费是收款的分项，已包含在
 // 收款合计里）。方向口径天然与分录加总一致（验收标准 1）；类型只影响
 // 文案，不影响合计。
@@ -33,6 +35,7 @@ import type {
 } from "../core/ports/ledger";
 import type { WorkerPayoutLine } from "../core/ports/payout";
 import type { GatewayRefundStatus } from "../core/ports/payments";
+import { isDispatchableGuaranteePayout } from "../core/guarantee-refund";
 import { refundLineDisplay } from "../requester/refund-status";
 
 /** 账户种类：只看前缀，id 不下发；未知前缀归 other。 */
@@ -183,6 +186,22 @@ const PAYOUT_RANK: Record<"pending" | "paid" | "failed", number> = {
   failed: 0,
 };
 
+/** 出资侧是不是退款派发纳入的退款分录：SECURED / FEE / PAYMENT_FEE，或
+ *  新格式 Guarantee 赔付（#3037，与派发口径共用
+ *  isDispatchableGuaranteePayout——带 by operator 的旧格式存量不派发，
+ *  也不算已退、不显示退款状态，否则会一直停在「待派发」）。 */
+function isRefundSourceEntry(
+  entry: LedgerEntry,
+  fromKind: LedgerAccountKind,
+): boolean {
+  return (
+    fromKind === "secured" ||
+    fromKind === "fee" ||
+    fromKind === "paymentFee" ||
+    (fromKind === "guarantee" && isDispatchableGuaranteePayout(entry))
+  );
+}
+
 /** 退款分录的网关状态（非退款分录返回 null）。金额直接用 Requester 退款
  *  状态页的 refundLineDisplay（同一口径，不在这里另算；记录按
  *  ledgerEntryId 取第一条，与 Requester 详情页 refundLineOf 一致）；本函数
@@ -201,7 +220,7 @@ function refundStatusFor(
   const toKind = ledgerAccountKind(entry.to);
   if (
     toKind !== "requester" ||
-    (fromKind !== "secured" && fromKind !== "fee" && fromKind !== "paymentFee")
+    !isRefundSourceEntry(entry, fromKind)
   ) {
     return null;
   }
@@ -330,9 +349,7 @@ export function jobLedgerRows(
       }
       if (
         toKind === "requester" &&
-        (fromKind === "secured" ||
-          fromKind === "fee" ||
-          fromKind === "paymentFee")
+        isRefundSourceEntry(entry, fromKind)
       ) {
         totals.refundedCents += entry.amount;
       }

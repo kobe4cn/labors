@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, notExists, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, like, lt, lte, ne, notExists, notInArray, notLike, or, sql } from "drizzle-orm";
 import { alias, unionAll } from "drizzle-orm/pg-core";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
@@ -24,6 +24,7 @@ import {
 import type { LedgerEntry, NewLedgerEntry } from "../core/ledger";
 import type { Cents } from "../core/money";
 import { refundedByIntent } from "../core/refund-ledger";
+import { GUARANTEE_PAYOUT_MEMO_PREFIX } from "../core/guarantee-refund";
 import { PayoutLineAlreadySettledError } from "../core/payout-result";
 import { PAYMENT_FEE_ACCOUNT } from "../core/payment-fee";
 import type {
@@ -3276,6 +3277,14 @@ export class PostgresRepository implements Repository {
             sql`${entries.fromAccount} like 'SECURED:%'`,
             eq(entries.fromAccount, "FEE"),
             eq(entries.fromAccount, PAYMENT_FEE_ACCOUNT),
+            // 新格式 Guarantee 赔付（#3037）：平台余额出资，照普通退款
+            // 分录派发。前缀正向匹配 + 排除 by operator（#3035 存量截止），
+            // 不用只写 notLike——否则默认 memo 的 GUARANTEE 行会被误挑
+            and(
+              eq(entries.fromAccount, "GUARANTEE"),
+              like(entries.memo, `${GUARANTEE_PAYOUT_MEMO_PREFIX}%`),
+              notLike(entries.memo, "% by operator %"),
+            ),
           ),
           // 作废的行不算已处理（#2342）：分录回到待派发
           sql`not exists (select 1 from ${schema.gatewayRefunds} where ${schema.gatewayRefunds.ledgerEntryId} = ${entries.id} and ${schema.gatewayRefunds.voidedAt} is null)`,
