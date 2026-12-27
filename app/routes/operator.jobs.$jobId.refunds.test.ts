@@ -2617,6 +2617,29 @@ describe("/operator/jobs/:jobId/refunds action：线下转账登记的门禁（#
     });
   });
 
+  it("未登录用 .data 请求线下转账 POST：302 到登录页，不写库", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedFailedGuaranteeRefund(jobId);
+
+    await withoutWrite(async () => {
+      const caught = await catchThrown(() =>
+        route.action(
+          actionArgs(
+            jobId,
+            offlineTransferForm({ ledgerEntryId: target.entryId }),
+            {},
+            { url: dataUrl(jobId) },
+          ),
+        ),
+      );
+      expect(caught).toBeInstanceOf(Response);
+      const response = caught as Response;
+      expect(response.status).toBe(302);
+      expect(response.headers.get("Location")).toMatch(/^\/login\?redirectTo=/);
+    });
+  });
+
   it.each([
     ["Worker", () => createUserAndLogin("worker-1", "+64210000002", "worker")],
     [
