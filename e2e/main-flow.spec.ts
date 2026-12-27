@@ -9600,12 +9600,12 @@ test.describe.serial("主链路", () => {
         {
           en: "Your Credential has been verified.",
           zh: "你的 Credential 已通过核验。",
-          href: "/worker/credentials",
+          href: "/worker/credentials#cred-cred-e2e-1778-a",
         },
         {
           en: "Your Credential was rejected. Please update it and submit it again.",
           zh: "你的 Credential 已被驳回，请更新后重新提交。",
-          href: "/worker/credentials",
+          href: "/worker/credentials#cred-cred-e2e-1778-b",
         },
         {
           en: `New job "${jobTitle}" is available to grab.`,
