@@ -10,6 +10,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/operator.open-phases";
+import { InMemoryAuditLog } from "../core/audit-log";
 import { InMemoryRepository } from "../core/fakes";
 import { DEFAULT_OPEN_PHASE_CONFIG } from "../core/ports/open-phase";
 import {
@@ -24,6 +25,8 @@ import {
 
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
+  audit: undefined as InstanceType<typeof InMemoryAuditLog> | undefined,
+  tick: 0,
 }));
 
 vi.mock("../db/repository.server", async () => {
@@ -31,6 +34,19 @@ vi.mock("../db/repository.server", async () => {
   return {
     getServerRepository: () => (state.repo ??= new InMemoryRepository()),
     closeServerRepository: async () => {},
+  };
+});
+
+// 审计走内存实现（写法照 operator.audit-log.test.ts）：换掉 PG 单例，
+// 不连库。
+vi.mock("../core/audit-log.server", async () => {
+  const { InMemoryAuditLog } = await import("../core/audit-log");
+  const NOW_MS = Date.parse("2026-12-27T05:00:00Z");
+  return {
+    getServerAuditLog: () =>
+      (state.audit ??= new InMemoryAuditLog({
+        now: () => new Date(NOW_MS + state.tick++ * 1000),
+      })),
   };
 });
 
@@ -148,7 +164,13 @@ async function generalOperator(): Promise<string> {
 }
 
 beforeEach(() => {
+  state.tick = 0;
   state.repo = new InMemoryRepository();
+  // 直接建 InMemoryAuditLog（写法照 operator.audit-log.test.ts）：单例
+  // 不能等 getServerAuditLog 首次调用才创建，mock 里的 ??= 与这里共用同一份。
+  state.audit = new InMemoryAuditLog({
+    now: () => new Date(Date.parse("2026-12-27T05:00:00Z") + state.tick++ * 1000),
+  });
 });
 
 describe("/operator/open-phases loader：权限门禁", () => {
@@ -482,5 +504,48 @@ describe("/operator/open-phases action：表单校验", () => {
 
     expect(data.errors.favoriteMinutes).toBe(code);
     expect(data.values.favoriteMinutes).toBe(value);
+  });
+});
+// 审计（#3104，ADR 0027）：开放阶段保存成功写一条 openPhase.update，
+// 校验失败不写；审计只记对象 id（global），不复制配置数值。
+describe("/operator/open-phases action：审计（#3104）", () => {
+  /** 审计记录（发生时刻倒序）：走 vi.mock 换上的 InMemoryAuditLog。 */
+  async function auditRows() {
+    return (await state.audit!.list({}, { page: 1, pageSize: 50 })).rows;
+  }
+
+  it("保存成功：恰好一条 openPhase.update，整条字段与票面一致，不含配置数值", async () => {
+    const { route } = await loadRoute();
+    const cookie = await generalOperator();
+
+    const result = (await route.action(
+      actionArgs(changedForm(), { Cookie: cookie }),
+    )) as Response;
+
+    expect(result).toBeInstanceOf(Response);
+    expect(result.status).toBe(302);
+    const rows = await auditRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].actor).toEqual({ kind: "user", userId: "operator-2" });
+    expect(rows[0].action).toBe("openPhase.update");
+    expect(rows[0].subject).toBeNull();
+    expect(rows[0].object).toEqual({ type: "openPhaseConfig", id: "global" });
+    expect(rows[0].scopeOrganizationId).toBeNull();
+    expect(rows[0].reason).toBeNull();
+  });
+
+  it("校验失败（400）：审计 0 条", async () => {
+    const { route } = await loadRoute();
+    const cookie = await generalOperator();
+
+    const form = validForm();
+    form.set("priorityMinutes", "1441");
+
+    const result = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as { init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(await auditRows()).toHaveLength(0);
   });
 });
