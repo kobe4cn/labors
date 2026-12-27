@@ -27,6 +27,7 @@ import { StatusBadge } from "../ui/status-badge";
 import { ClipboardList } from "../ui/icons";
 import { paymentsForJobRows, requesterJobRows } from "../requester/job-rows";
 import { hiddenFromRequesterList } from "../requester/list-visibility";
+import { AmountRows } from "../requester/amount-rows";
 import { requesterStatusKey } from "../requester/status-label";
 
 /** loader 下发给组件的行（timeWindow 已在服务端格式化成展示串）。 */
@@ -192,21 +193,6 @@ function PayLink({
 export default function RequesterJobsPage() {
   const { lang, rows } = useLoaderData<typeof loader>();
 
-  // Job 价格与 Service Fee 的「标签 + 金额」行：卡片里竖排两行，与表格的
-  // 两列同源（ADR 0004：分开展示，不合成总价）。
-  const amountRows = (row: JobRow) => [
-    {
-      key: "jobPrice",
-      label: t(lang, "common.term.jobPrice"),
-      cents: row.jobPriceCents,
-    },
-    {
-      key: "serviceFee",
-      label: t(lang, "common.term.serviceFee"),
-      cents: row.serviceFeeCents,
-    },
-  ];
-
   const columns: DataTableColumn<JobRow>[] = [
     {
       key: "title",
@@ -291,17 +277,7 @@ export default function RequesterJobsPage() {
                       </span>
                     </p>
                   )}
-                  <div className="mt-2 text-sm">
-                    {amountRows(row).map(({ key, label, cents }) => (
-                      <div
-                        key={key}
-                        className="flex items-baseline justify-between gap-4 py-1"
-                      >
-                        <span className="text-muted-foreground">{label}</span>
-                        <Money cents={cents} lang={lang} />
-                      </div>
-                    ))}
-                  </div>
+                  <AmountRows row={row} lang={lang} className="mt-2 text-sm" />
                   {/* 待付款的个人行：金额之下给回付款页的入口（#1482）。 */}
                   <PayLink row={row} lang={lang} className="mt-2" />
                 </Card>

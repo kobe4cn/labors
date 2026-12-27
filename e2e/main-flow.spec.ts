@@ -6917,10 +6917,15 @@ test.describe.serial("主链路", () => {
         page.getByRole("heading", { level: 1, name: "Organization jobs" }),
       ).toBeVisible();
 
-      const orgLink = page.locator(`a[href="/requester/jobs/${orgJob.id}"]`);
+      const orgLink = page.locator(
+        `tbody a[href="/requester/jobs/${orgJob.id}"]`,
+      );
       await expect(orgLink).toHaveCount(1);
       await expect(orgLink).toHaveText("E2E org jobs list job");
-      const row = page.getByRole("row").filter({ has: orgLink });
+      // 手机卡片列表（R5-16，#3033）里也有同一链接，表格行按 tbody 内找。
+      const row = page.locator("tbody tr").filter({
+        has: page.locator(`a[href="/requester/jobs/${orgJob.id}"]`),
+      });
       await expect(
         row.getByText("Waiting for a worker", { exact: true }),
       ).toBeVisible();
@@ -17297,6 +17302,89 @@ test.describe.serial("主链路", () => {
       scheduleCard.getByText("The percentage can be at most 30%."),
     ).toBeVisible();
     await expect(pendingRows).toHaveCount(2);
+
+    // #3041（票面 Browser check）：两项各一个「不收（平台承担）」勾选框。
+    // 从导航重新进入（外壳导航是普通 <a>，整页加载，清掉上面 400 的回填）；
+    // 此刻 Service Fee 是 0/0，按规则预填默认 5 / 0.00，Payment fee 预填
+    // 当前生效的 2.7 / 0.30，两个勾选框都不勾。两个勾选框的可访问名称
+    // 各带费用名，按名称定位。
+    await Promise.all([page.waitForEvent("load"), feeRatesLink.click()]);
+    await expect(page).toHaveURL(/\/operator\/fee-rates$/);
+    const numberBox = (label: string) =>
+      scheduleCard.getByLabel(label, { exact: true });
+    const serviceFeeOffBox = scheduleCard.getByRole("checkbox", {
+      name: "Don't charge Service Fee (covered by the platform)",
+      exact: true,
+    });
+    const paymentFeeOffBox = scheduleCard.getByRole("checkbox", {
+      name: "Don't charge payment fee (covered by the platform)",
+      exact: true,
+    });
+    await expect(serviceFeeOffBox).not.toBeChecked();
+    await expect(paymentFeeOffBox).not.toBeChecked();
+    await expect(numberBox("Service Fee percent (%)")).toHaveValue("5");
+    await expect(numberBox("Service Fee fixed amount (NZ$)")).toHaveValue("0.00");
+    await expect(numberBox("Payment fee percent (%)")).toHaveValue("2.7");
+    await expect(numberBox("Payment fee fixed amount (NZ$)")).toHaveValue("0.30");
+
+    // 勾「支付手续费不收」：Payment fee 两个框禁用，Service Fee 不受影响。
+    // 禁用靠水合后的 onChange：先等 JS 加载完、hydration 结束再勾，
+    // 否则水合前的勾选不触发 onChange，数字框不会变禁用（偶发失败）。
+    await page.waitForLoadState("networkidle");
+    await paymentFeeOffBox.check();
+    await expect(numberBox("Payment fee percent (%)")).toBeDisabled();
+    await expect(numberBox("Payment fee fixed amount (NZ$)")).toBeDisabled();
+    await expect(numberBox("Service Fee percent (%)")).toBeEnabled();
+    await expect(numberBox("Service Fee fixed amount (NZ$)")).toBeEnabled();
+
+    // 平台服务费填 5% + 0、立即生效提交：Payment fee 显示「不收」，
+    // Service Fee 5%；历史表新增一行，录入人 Operator 1。
+    await numberBox("Service Fee percent (%)").fill("5");
+    await numberBox("Service Fee fixed amount (NZ$)").fill("0");
+    await scheduleCard
+      .getByRole("checkbox", { name: "Effective immediately" })
+      .check();
+    await scheduleCard.getByRole("button", { name: "Save changes" }).click();
+    await expect(page).toHaveURL(/\/operator\/fee-rates\?saved=1$/);
+    await expect(currentRates.locator("dd")).toHaveText([
+      "5% + NZ$0.00",
+      "Not charged (covered by the platform)",
+    ]);
+    const historyRows = page
+      .locator("main div.rounded-card")
+      .filter({
+        has: page.getByRole("heading", {
+          level: 2,
+          name: "History",
+          exact: true,
+        }),
+      })
+      .locator("tbody tr");
+    await expect(
+      historyRows.filter({ hasText: "Not charged (covered by the platform)" }).filter({ hasText: "5% + NZ$0.00" }).locator("td").nth(3),
+    ).toHaveText("Operator 1");
+
+    // 提交成功是客户端导航（不整页加载）：表单也按新预填重置——勾选框
+    // 不勾、Payment fee 两个框可填且预填默认 2.7 / 0.30（当前 0/0），
+    // 「立即生效」不勾，不留上次的勾选与输入。
+    await expect(paymentFeeOffBox).not.toBeChecked();
+    await expect(serviceFeeOffBox).not.toBeChecked();
+    await expect(numberBox("Payment fee percent (%)")).toBeEnabled();
+    await expect(numberBox("Payment fee percent (%)")).toHaveValue("2.7");
+    await expect(numberBox("Payment fee fixed amount (NZ$)")).toHaveValue("0.30");
+    await expect(numberBox("Service Fee percent (%)")).toHaveValue("5");
+    await expect(
+      scheduleCard.getByRole("checkbox", { name: "Effective immediately" }),
+    ).not.toBeChecked();
+
+    // 再排一条：从导航重新进入，Payment fee 当前是 0/0，预填默认
+    // 2.7 / 0.30，勾选框不勾、两个框可填。
+    await Promise.all([page.waitForEvent("load"), feeRatesLink.click()]);
+    await expect(page).toHaveURL(/\/operator\/fee-rates$/);
+    await expect(paymentFeeOffBox).not.toBeChecked();
+    await expect(numberBox("Payment fee percent (%)")).toBeEnabled();
+    await expect(numberBox("Payment fee percent (%)")).toHaveValue("2.7");
+    await expect(numberBox("Payment fee fixed amount (NZ$)")).toHaveValue("0.30");
 
     // 立即排回默认费率，后续用例的费用计算不受影响。
     await submitFeeRates({

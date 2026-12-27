@@ -277,8 +277,12 @@ export async function loader({ request }: Route.LoaderArgs) {
         : null,
     // 工作权利过期的受限横幅（#3030）：只下发布尔，不带记录、签证到期
     // 日（细节在核验页）。同时被 Ban 时只出 Ban 横幅，与 suspension 同
-    // 一口径。
-    workRightsExpired: ban === null && workRights.status === "expired",
+    // 一口径。证件也过期时与服务端 Grab 判定同口径（commands.ts 的
+    // workRightsForGrab）：按优先级算 identityUnverified，只出未核验横幅。
+    workRightsExpired:
+      ban === null &&
+      identity.status === "verified" &&
+      workRights.status === "expired",
     // Reliability 过低的受限横幅（#3030）：与抢单资格同一个判定——
     // getReliability 的 grabBlock 就是 reliabilityFor 按
     // minScoreToGrab（60）算出的受限原因，不再单独算分数；只下发布尔，

@@ -1173,6 +1173,112 @@ export function repositoryContract(
       expect(await repo.getCategory(id)).not.toHaveProperty("feeFollowsGlobal");
     });
 
+    // #3042：Category 支付手续费模式的往返语义与 PG 对齐——三种模式，
+    // 没有这个键 = 跟随全局（与 feeFollowsGlobal 的「没有键 = 单独设置」
+    // 正好相反）；custom 按 paymentFeeRate 收，off 不收。PG 存三列
+    // payment_fee_mode / payment_fee_bps / payment_fee_fixed，非 custom
+    // 模式把两列费率写成 0；fake 在 copyCategory 里同样去掉非 custom 的
+    // 费率键（两种后端契约一致）。PG 两列归 0 是列层面的（API 读不出），
+    // 由 postgres-repository.test.ts 的直连 SQL 用例断言。
+    it("支付手续费模式：不传读回无键，存 custom 加费率读回一致，存 off 读回 off 无费率，从 custom 改存不带键读回无键", async () => {
+      const id = `test-${crypto.randomUUID()}`;
+      const base: Category = {
+        id,
+        sortOrder: 904,
+        callOutFee: 4_000,
+        minPhotos: 2,
+        warrantyDays: 7,
+        serviceFeeRate: { bps: 300, fixed: 0 },
+        evidenceType: "before-after",
+        active: true,
+      };
+      const created = await repo.createCategory(base);
+      if (!created.ok) {
+        throw new Error("新建 Category 应成功");
+      }
+      // 新建不带模式：读回没有两个键（跟随全局）。
+      expect(created.category).not.toHaveProperty("paymentFeeMode");
+      expect(created.category).not.toHaveProperty("paymentFeeRate");
+      const readInitial = await repo.getCategory(id);
+      expect(readInitial).not.toHaveProperty("paymentFeeMode");
+      expect(readInitial).not.toHaveProperty("paymentFeeRate");
+
+      // 存 custom + 费率：读回一致（覆盖保存带键）。
+      const savedCustom = await repo.saveCategory({
+        ...base,
+        paymentFeeMode: "custom",
+        paymentFeeRate: { bps: 120, fixed: 40 },
+      });
+      expect(savedCustom.paymentFeeMode).toBe("custom");
+      expect(savedCustom.paymentFeeRate).toEqual({ bps: 120, fixed: 40 });
+      const readCustom = await repo.getCategory(id);
+      expect(readCustom?.paymentFeeMode).toBe("custom");
+      expect(readCustom?.paymentFeeRate).toEqual({ bps: 120, fixed: 40 });
+      expect(
+        (await repo.listCategories()).find((c) => c.id === id)
+          ?.paymentFeeRate,
+      ).toEqual({ bps: 120, fixed: 40 });
+
+      // 存 off：读回 off 且没有 paymentFeeRate（off 不带费率）。
+      const savedOff = await repo.saveCategory({
+        ...base,
+        paymentFeeMode: "off",
+      });
+      expect(savedOff.paymentFeeMode).toBe("off");
+      expect(savedOff).not.toHaveProperty("paymentFeeRate");
+      expect((await repo.getCategory(id))?.paymentFeeMode).toBe("off");
+      expect(await repo.getCategory(id)).not.toHaveProperty("paymentFeeRate");
+
+      // 存 off 但传了费率：费率也要被去掉（非 custom 不带费率键；PG 把两列
+      // 写成 0，fake 在 copyCategory 里丢弃键）。上一步的 off 没带费率，
+      // 测不出「非 custom 也保留传入的费率键」这种改坏，这里显式传入。
+      const savedOffWithRate = await repo.saveCategory({
+        ...base,
+        paymentFeeMode: "off",
+        paymentFeeRate: { bps: 120, fixed: 40 },
+      });
+      expect(savedOffWithRate.paymentFeeMode).toBe("off");
+      expect(savedOffWithRate).not.toHaveProperty("paymentFeeRate");
+      const readOffWithRate = await repo.getCategory(id);
+      expect(readOffWithRate?.paymentFeeMode).toBe("off");
+      expect(readOffWithRate).not.toHaveProperty("paymentFeeRate");
+
+      // 存 custom 但不带费率（类型上允许的退化输入）：两种后端都按
+      // { bps: 0, fixed: 0 } 读回，PG 的 categoryFromRow 在 custom 下
+      // 总是放费率键，fake 归一成同一形状。
+      const savedCustomBare = await repo.saveCategory({
+        ...base,
+        paymentFeeMode: "custom",
+      });
+      expect(savedCustomBare.paymentFeeRate).toEqual({ bps: 0, fixed: 0 });
+      expect((await repo.getCategory(id))?.paymentFeeRate).toEqual({
+        bps: 0,
+        fixed: 0,
+      });
+
+      // 从 custom 改存成不带键：读回无键（回到跟随全局，不保留上一次
+      // 的 custom）。上一步结束时库里已是 custom，直接覆盖才测得出
+      // 「不带键就不保留」这种改坏。
+      const overwritten = await repo.saveCategory(base);
+      expect(overwritten).not.toHaveProperty("paymentFeeMode");
+      expect(overwritten).not.toHaveProperty("paymentFeeRate");
+      const readOverwritten = await repo.getCategory(id);
+      expect(readOverwritten).not.toHaveProperty("paymentFeeMode");
+      expect(readOverwritten).not.toHaveProperty("paymentFeeRate");
+      expect(
+        (await repo.listCategories()).find((c) => c.id === id),
+      ).not.toHaveProperty("paymentFeeMode");
+
+      // 不带模式但传了费率（跟随全局）：读回两个键都没有，费率不保留。
+      await repo.saveCategory({
+        ...base,
+        paymentFeeRate: { bps: 120, fixed: 40 },
+      });
+      const readGlobalWithRate = await repo.getCategory(id);
+      expect(readGlobalWithRate).not.toHaveProperty("paymentFeeMode");
+      expect(readGlobalWithRate).not.toHaveProperty("paymentFeeRate");
+    });
+
     it("saveJob 带不存在的 categoryId 抛 CategoryNotFoundError，且不落库", async () => {
       const input = {
         ...newJob(1),

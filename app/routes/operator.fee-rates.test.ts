@@ -193,6 +193,13 @@ describe("/operator/fee-rates loader：只读展示数据", () => {
     expect(data.history[0].superseded).toBe(false);
     expect(data.history[0].serviceFee).toBe("5% + NZ$0.00");
     expect(data.history[0].paymentFee).toBe("2.7% + NZ$0.30");
+    // 排期表单预填当前生效值（初始行就是默认费率，#3041）。
+    expect(data.formPrefill).toEqual({
+      serviceFeePercent: "5",
+      serviceFeeFixed: "0.00",
+      paymentFeePercent: "2.7",
+      paymentFeeFixed: "0.30",
+    });
   });
 
   it("zh-CN 的 cookie：录入人「系统」等文案按界面语言下发", async () => {
@@ -281,6 +288,13 @@ describe("/operator/fee-rates loader：只读展示数据", () => {
     // 生效费率取后追加的一条。
     expect(data.current.serviceFee).toBe("7% + NZ$0.00");
     expect(data.current.paymentFee).toBe("3% + NZ$0.10");
+    // 预填当前生效值（两项都不是 0/0，#3041）。
+    expect(data.formPrefill).toEqual({
+      serviceFeePercent: "7",
+      serviceFeeFixed: "0.00",
+      paymentFeePercent: "3",
+      paymentFeeFixed: "0.10",
+    });
     // 同刻的两条按 createdAt 升序：前一条「已被替代」，后一条不标；初始
     // 行生效时刻不同，不受影响。
     const sameTime = data.history.filter(
@@ -314,6 +328,44 @@ describe("/operator/fee-rates loader：只读展示数据", () => {
     expect(data.current.paymentFee).toBe("1% + NZ$0.00");
     expect(data.history[1].serviceFee).toBe(notCharged);
     expect(data.history[1].paymentFee).toBe("1% + NZ$0.00");
+    // 平台服务费当前 0/0：预填回落默认费率，支付手续费预填当前值（#3041）。
+    expect(data.formPrefill).toEqual({
+      serviceFeePercent: "5",
+      serviceFeeFixed: "0.00",
+      paymentFeePercent: "1",
+      paymentFeeFixed: "0.00",
+    });
+  });
+
+  it("zh-CN：到点后「不收」的项显示中文文案、另一项不受影响，0/0 项的预填回落默认费率", async () => {
+    const { operatorFeeRates } = await loadRoute();
+    const cookie = await loginFinance();
+    const langCookie = await serializeLangCookie("zh-CN");
+    await appendSchedule({
+      effectiveFrom: new Date("2026-01-01T00:00:00.000Z"),
+      rates: {
+        serviceFee: { bps: 600, fixed: 0 },
+        paymentFee: { bps: 0, fixed: 0 },
+      },
+      createdAt: new Date("2025-12-01T00:00:00.000Z"),
+    });
+
+    const data = await operatorFeeRates.loader(
+      loaderArgs({ Cookie: `${cookie}; ${langCookie}` }),
+    );
+
+    const notCharged = t("zh-CN", "operator.feeRates.notCharged");
+    expect(notCharged).toBe("不收（平台承担）");
+    // 当前生效卡：支付手续费「不收（平台承担）」，平台服务费照常。
+    expect(data.current.paymentFee).toBe(notCharged);
+    expect(data.current.serviceFee).toBe("6% + NZ$0.00");
+    // 支付手续费当前 0/0：预填回落默认费率（数字串与语言无关）。
+    expect(data.formPrefill).toEqual({
+      serviceFeePercent: "6",
+      serviceFeeFixed: "0.00",
+      paymentFeePercent: "2.7",
+      paymentFeeFixed: "0.30",
+    });
   });
 
   it("录入人名字：displayName 优先，种子预置名次之，非预置账号回落到 id 本身（#1689 口径）", async () => {
@@ -531,6 +583,110 @@ describe("action：排期", () => {
     expect(data.history).toHaveLength(2);
   });
 
+  it("只勾「支付手续费不收」（数字框整个缺失）：排期行支付手续费 0/0、平台服务费等于表单值；到点后只有这一项显示「不收」，预填回落默认费率", async () => {
+    const { operatorFeeRates } = await loadRoute();
+    const cookie = await loginFinance();
+    const form = new FormData();
+    form.set("intent", "schedule");
+    form.set("immediate", "on");
+    form.set("serviceFeePercent", "6");
+    form.set("serviceFeeFixed", "0");
+    // 勾选后浏览器不再提交被禁用的数字框：paymentFeePercent / Fixed 缺失。
+    form.set("paymentFeeOff", "on");
+
+    const result = (await operatorFeeRates.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as Response;
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe("/operator/fee-rates?saved=1");
+
+    // 新排期行：勾选的那一项 0/0，另一项等于表单值。
+    const schedules = await state.repo!.listFeeRateSchedules();
+    const appended = schedules[schedules.length - 1];
+    expect(appended.rates.paymentFee).toEqual({ bps: 0, fixed: 0 });
+    expect(appended.rates.serviceFee).toEqual({ bps: 600, fixed: 0 });
+
+    // 立即生效已到点：当前生效卡只有支付手续费显示「不收（平台承担）」。
+    const data = await operatorFeeRates.loader(
+      loaderArgs({ Cookie: cookie }),
+    );
+    const notCharged = t("en", "operator.feeRates.notCharged");
+    expect(data.current.paymentFee).toBe(notCharged);
+    expect(data.current.serviceFee).toBe("6% + NZ$0.00");
+    // 预填：0/0 的一项回落默认费率，另一项预填当前生效值（#3041）。
+    expect(data.formPrefill).toEqual({
+      serviceFeePercent: "6",
+      serviceFeeFixed: "0.00",
+      paymentFeePercent: "2.7",
+      paymentFeeFixed: "0.30",
+    });
+  });
+
+  it("只勾「平台服务费不收」（数字框留空串）：排期行平台服务费 0/0、支付手续费等于表单值；待生效行两项各自显示", async () => {
+    const { operatorFeeRates } = await loadRoute();
+    const cookie = await loginFinance();
+    const form = scheduleForm();
+    form.set("serviceFeeOff", "on");
+    // 勾选后对应的数字框留空也通过校验。
+    form.set("serviceFeePercent", "");
+    form.set("serviceFeeFixed", "");
+
+    const result = (await operatorFeeRates.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as Response;
+    expect(result.status).toBe(302);
+
+    const schedules = await state.repo!.listFeeRateSchedules();
+    const appended = schedules[schedules.length - 1];
+    expect(appended.rates.serviceFee).toEqual({ bps: 0, fixed: 0 });
+    expect(appended.rates.paymentFee).toEqual({ bps: 300, fixed: 50 });
+
+    // 排的是未来时刻：待生效行平台服务费显示「不收」，支付手续费照常。
+    const data = await operatorFeeRates.loader(
+      loaderArgs({ Cookie: cookie }),
+    );
+    const notCharged = t("en", "operator.feeRates.notCharged");
+    expect(data.pending).toHaveLength(1);
+    expect(data.pending[0].serviceFee).toBe(notCharged);
+    expect(data.pending[0].paymentFee).toBe("3% + NZ$0.50");
+  });
+
+  it("两项都勾（数字框缺失）：两项都按 0/0 写进排期行，当前生效两项都显示「不收」", async () => {
+    const { operatorFeeRates } = await loadRoute();
+    const cookie = await loginFinance();
+    const form = new FormData();
+    form.set("intent", "schedule");
+    form.set("immediate", "on");
+    form.set("serviceFeeOff", "on");
+    form.set("paymentFeeOff", "on");
+
+    const result = (await operatorFeeRates.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as Response;
+    expect(result.status).toBe(302);
+
+    const schedules = await state.repo!.listFeeRateSchedules();
+    const appended = schedules[schedules.length - 1];
+    expect(appended.rates).toEqual({
+      serviceFee: { bps: 0, fixed: 0 },
+      paymentFee: { bps: 0, fixed: 0 },
+    });
+
+    const data = await operatorFeeRates.loader(
+      loaderArgs({ Cookie: cookie }),
+    );
+    const notCharged = t("en", "operator.feeRates.notCharged");
+    expect(data.current.serviceFee).toBe(notCharged);
+    expect(data.current.paymentFee).toBe(notCharged);
+    // 两项都是 0/0：预填整体回落默认费率。
+    expect(data.formPrefill).toEqual({
+      serviceFeePercent: "5",
+      serviceFeeFixed: "0.00",
+      paymentFeePercent: "2.7",
+      paymentFeeFixed: "0.30",
+    });
+  });
+
   it("排期的 createdBy / createdAt 由 action 补：录入人是提交的财务、createdAt 是提交时刻（表单不收这两个字段）", async () => {
     const { operatorFeeRates } = await loadRoute();
     const cookie = await loginFinance();
@@ -629,6 +785,25 @@ describe("action：校验", () => {
     const data = await rejectSchedule(formWith({ serviceFeePercent: "31" }));
     expect(data.values.serviceFeePercent).toBe("31");
     expect(data.values.paymentFeePercent).toBe("3");
+  });
+
+  it("勾「支付手续费不收」且生效日期非法：400 落日期字段，勾选状态原样回填、跳过的数字框回填空串，不写库", async () => {
+    const form = scheduleForm();
+    form.set("paymentFeeOff", "on");
+    // 勾选后浏览器不再提交被禁用的数字框。
+    form.delete("paymentFeePercent");
+    form.delete("paymentFeeFixed");
+    form.set("effectiveDate", "26-12-2026");
+
+    const data = await rejectSchedule(form);
+    expect(data.errors.effectiveDate).toBe("invalidDate");
+    expect(Object.keys(data.errors)).toEqual(["effectiveDate"]);
+    // 勾选保持勾上（重渲染时框保持禁用），跳过的框回填空串。
+    expect(data.values.paymentFeeOff).toBe("on");
+    expect(data.values.paymentFeePercent).toBe("");
+    expect(data.values.paymentFeeFixed).toBe("");
+    // 没勾的那一项照常回填原值。
+    expect(data.values.serviceFeePercent).toBe("6");
   });
 
   it("不认识的 intent（含 File / 重复键）：400，不写库", async () => {
@@ -954,6 +1129,40 @@ describe("action：门禁", () => {
     const caught = await catchThrown(() =>
       operatorFeeRates.action(
         actionArgs(scheduleForm(), { Cookie: cookie }),
+      ),
+    );
+
+    expect(thrownStatus(caught)).toBe(403);
+    expect(await scheduleCount()).toBe(before);
+  });
+
+  /** 带勾选框的排期表单：勾一项、对应数字框缺失（同页面勾选后的提交）。 */
+  function offScheduleForm(): FormData {
+    const form = scheduleForm();
+    form.set("paymentFeeOff", "on");
+    form.delete("paymentFeePercent");
+    form.delete("paymentFeeFixed");
+    return form;
+  }
+
+  // 带勾选框也一样：费率的写权限只看权限档位，与表单里带没带新字段无关。
+  it.each(
+    (
+      [
+        ["general Operator", () => createOperator("operator-2", "+64210000005", "general")],
+        ["未设权限的 Operator", () => createOperator("operator-none", "+64219941099")],
+      ] as const
+    ).flatMap(([label, login]) =>
+      [PAGE_URL, DATA_URL].map((url) => [label, url, login] as const),
+    ),
+  )("%s 带勾选框 POST %s：403，不写库", async (_label, url, login) => {
+    const { operatorFeeRates } = await loadRoute();
+    const cookie = await login();
+    const before = await scheduleCount();
+
+    const caught = await catchThrown(() =>
+      operatorFeeRates.action(
+        actionArgs(offScheduleForm(), { Cookie: cookie }, { url }),
       ),
     );
 

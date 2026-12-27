@@ -1734,6 +1734,23 @@ describe("/worker/jobs loader：工作权利过期与分数过低受限横幅（
     expect(result.workRightsExpired).toBe(false);
   });
 
+  it("证件和签证都已过期：按 Grab 判定的优先级算未核验，identity expired、workRightsExpired false（只出未核验横幅）", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedVerifiedIdentity("worker-1", IDENTITY_EXPIRED_ON, {
+      type: "open_work_visa",
+      visaExpiresOn: IDENTITY_EXPIRED_ON,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as { workRightsExpired: unknown; identity: unknown };
+
+    expect(result.identity).toBe("expired");
+    expect(result.workRightsExpired).toBe(false);
+  });
+
   it("公民（工作权利不随签证到期）：workRightsExpired false", async () => {
     const { loader, commitLogin } = await loadJobs();
     await seedWorkerRouteUsers(workerRouteState.repo!);

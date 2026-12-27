@@ -36,12 +36,13 @@ import type { RequesterMarkKind } from "../core/ports/open-phase";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
-import { t } from "../i18n";
+import { t, type Lang } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { loadRequesterJobAccess } from "../requester/job-access";
 import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
+import { Card } from "../ui/card";
 import { DataTable, type DataTableColumn } from "../ui/data-table";
 import { EmptyState } from "../ui/empty-state";
 import { Users } from "../ui/icons";
@@ -172,6 +173,58 @@ export function meta({ loaderData }: Route.MetaArgs) {
   return [{ title: t(loaderData?.lang ?? "en", "requester.workers.metaTitle") }];
 }
 
+/** 类型文案（Favorite / Block）：表格「类型」列与手机卡片共用。 */
+function KindLabel({ row, lang }: { row: WorkerMarkRow; lang: Lang }) {
+  return (
+    <>
+      {t(
+        lang,
+        row.kind === "favorite"
+          ? "requester.workers.kind.favorite"
+          : "requester.workers.kind.block",
+      )}
+    </>
+  );
+}
+
+/** 最近 Job：查不到时显示固定文案、不带链接，否则链到详情页。表格
+ * 「Job」列与手机卡片共用。 */
+function MarkJobCell({ row, lang }: { row: WorkerMarkRow; lang: Lang }) {
+  return row.jobId === undefined ? (
+    <span className="text-muted-foreground">
+      {t(lang, "requester.workers.noJob")}
+    </span>
+  ) : (
+    <Link
+      to={`/requester/jobs/${row.jobId}`}
+      className="font-semibold text-primary hover:underline"
+    >
+      {row.title}
+    </Link>
+  );
+}
+
+/** 撤销表单：只提交 jobId，不带 workerId（#739）。表格「Actions」列与
+ * 手机卡片共用，约束只守这一处。 */
+function UnmarkForm({
+  jobId,
+  lang,
+  className,
+}: {
+  jobId: string;
+  lang: Lang;
+  className?: string;
+}) {
+  return (
+    <Form method="post" className={className}>
+      <input type="hidden" name="jobId" value={jobId} />
+      <Button type="submit" variant="secondary">
+        {t(lang, "requester.workers.unmark")}
+      </Button>
+    </Form>
+  );
+}
+
 export default function RequesterWorkersPage() {
   const { lang, rows } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
@@ -180,13 +233,7 @@ export default function RequesterWorkersPage() {
     {
       key: "kind",
       header: t(lang, "requester.workers.column.kind"),
-      render: (row) =>
-        t(
-          lang,
-          row.kind === "favorite"
-            ? "requester.workers.kind.favorite"
-            : "requester.workers.kind.block",
-        ),
+      render: (row) => <KindLabel row={row} lang={lang} />,
     },
     {
       key: "markedAt",
@@ -196,19 +243,7 @@ export default function RequesterWorkersPage() {
     {
       key: "job",
       header: t(lang, "requester.workers.column.job"),
-      render: (row) =>
-        row.jobId === undefined ? (
-          <span className="text-muted-foreground">
-            {t(lang, "requester.workers.noJob")}
-          </span>
-        ) : (
-          <Link
-            to={`/requester/jobs/${row.jobId}`}
-            className="font-semibold text-primary hover:underline"
-          >
-            {row.title}
-          </Link>
-        ),
+      render: (row) => <MarkJobCell row={row} lang={lang} />,
     },
     {
       key: "actions",
@@ -216,12 +251,7 @@ export default function RequesterWorkersPage() {
       align: "right",
       render: (row) =>
         row.jobId === undefined ? null : (
-          <Form method="post">
-            <input type="hidden" name="jobId" value={row.jobId} />
-            <Button type="submit" variant="secondary">
-              {t(lang, "requester.workers.unmark")}
-            </Button>
-          </Form>
+          <UnmarkForm jobId={row.jobId} lang={lang} />
         ),
     },
   ];
@@ -236,13 +266,46 @@ export default function RequesterWorkersPage() {
         <Alert tone="warning">{t(lang, "requester.workers.unmarkConflict")}</Alert>
       ) : null}
       {rows.length > 0 ? (
-        <DataTable
-          columns={columns}
-          rows={rows}
-          // 有 jobId 的行用 jobId 当 key，没有的退回带前缀的下标。
-          getRowKey={workerMarkRowKey}
-          empty={null}
-        />
+        <>
+          {/* PC 表格（md: 以上）；手机不渲染可见表格，转成下面的卡片
+              列表（R5-16）：Actions 列在窄屏被截断，卡片写法同
+              requester.jobs 的表格 / 卡片切换。 */}
+          <div className="hidden md:block">
+            <DataTable
+              columns={columns}
+              rows={rows}
+              // 有 jobId 的行用 jobId 当 key，没有的退回带前缀的下标。
+              getRowKey={workerMarkRowKey}
+              empty={null}
+            />
+          </div>
+          {/* 手机卡片：类型 + 标记时间一行，最近 Job 一行，撤销按钮
+              收尾；字段与表格四列一一对应（查不到 Job 的卡片显示固定文案、没有
+              撤销按钮，同表格该行 Actions 空着）。key 复用
+              workerMarkRowKey（不能用 workerId 当 key，#739）。 */}
+          <ul className="flex flex-col gap-3 md:hidden">
+            {rows.map((row, index) => (
+              <li key={workerMarkRowKey(row, index)}>
+                <Card>
+                  <div className="flex items-start justify-between gap-3">
+                    <span className="font-semibold">
+                      <KindLabel row={row} lang={lang} />
+                    </span>
+                    <span className="text-sm tabular-nums text-muted-foreground">
+                      {row.markedAt}
+                    </span>
+                  </div>
+                  <div className="mt-1 text-sm">
+                    <MarkJobCell row={row} lang={lang} />
+                  </div>
+                  {row.jobId !== undefined && (
+                    <UnmarkForm jobId={row.jobId} lang={lang} className="mt-2" />
+                  )}
+                </Card>
+              </li>
+            ))}
+          </ul>
+        </>
       ) : (
         <EmptyState
           icon={<Users size={24} />}

@@ -386,6 +386,15 @@ function categoryFromRow(row: CategoryRow): Category {
   if (row.feeFollowsGlobal) {
     category.feeFollowsGlobal = true;
   }
+  // #3042：列 global（默认）不放键——「没有键 = 跟随全局」，与
+  // feeFollowsGlobal 相反；custom 放费率键（两列非负，custom 下总带键），
+  // off 只放模式键。
+  if (row.paymentFeeMode === "custom") {
+    category.paymentFeeMode = "custom";
+    category.paymentFeeRate = { bps: row.paymentFeeBps, fixed: row.paymentFeeFixed };
+  } else if (row.paymentFeeMode === "off") {
+    category.paymentFeeMode = "off";
+  }
   return category;
 }
 
@@ -419,6 +428,19 @@ function categoryValues(category: Category) {
     // saveCategory 的 upsert 用 set: values，覆盖保存不带键要回到
     // 「单独设置」，不能保留上一次的 true。
     feeFollowsGlobal: category.feeFollowsGlobal ?? false,
+    // #3042 与 feeFollowsGlobal 相反：不带键显式写列默认 global——覆盖
+    // 保存不带键要回到「跟随全局」，不能保留上一次的 custom / off。
+    // 费率两列只在 custom 下写传入值，其它模式一律归 0；custom 不带
+    // 费率对象时按 0 落（与 fake 的归一化一致）。
+    paymentFeeMode: category.paymentFeeMode ?? ("global" as const),
+    paymentFeeBps:
+      category.paymentFeeMode === "custom"
+        ? (category.paymentFeeRate?.bps ?? 0)
+        : 0,
+    paymentFeeFixed:
+      category.paymentFeeMode === "custom"
+        ? (category.paymentFeeRate?.fixed ?? 0)
+        : 0,
   };
 }
 
