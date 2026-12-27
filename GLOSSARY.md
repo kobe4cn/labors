@@ -306,7 +306,7 @@ _Avoid_: 上门费、Visit fee、Cancellation fee
 _Avoid_: 佣金、Commission、手续费、Platform fee
 
 **Payment Fee**:
-支付手续费。Requester 付款时平台按 Job 价格 + Service Fee 为基数、以「比例 + 固定额」向 Requester 另收的费用，单列展示，设为 0 时由平台承担、Requester 不付。全平台统一一套费率，财务可排期调整（ADR 0033）；Category 可以覆盖支付手续费（跟随全局 / 自定义 / 关闭），只有财务能改（ADR 0033 §4、§7），发单按覆盖后的值写进发布快照。凡退 Service Fee 的路径一并退 Payment Fee，Stripe 实扣部分由平台承担（ADR 0033）。
+支付手续费。Requester 付款时平台按 Job 价格 + Service Fee 为基数、以「比例 + 固定额」向 Requester 另收的费用，单列展示，设为 0 时由平台承担、Requester 不付。全平台统一一套费率，财务可排期调整（ADR 0033）；Category 可以覆盖支付手续费（跟随全局 / 自定义 / 不收），只有财务能改（ADR 0033 §4、§7），发单按覆盖后的值写进发布快照。凡退 Service Fee 的路径一并退 Payment Fee，Stripe 实扣部分由平台承担（ADR 0033）。
 _Avoid_: Processing fee、Stripe fee、刷卡费
 
 **Coupon**:
