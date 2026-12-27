@@ -693,8 +693,8 @@ export interface Commands {
    * 到待提交，可重新提交、再由另一位财务确认结案。只有财务能调（ADR
    * 0006，驳回与确认同属四眼决定）；四眼原则（驳回人不能是提交人本人）
    * 与防 ABA 的 expectedSubmittedAt 在 core 门面与存储层自己判断，同一
-   * 人（含提交人不明的记录）驳回抛 core 的 DisputeSelfConfirmationError
-   * 原样透传，没提交 / 已结案 / 提交时刻对不上抛
+   * 人驳回抛 core 的 DisputeSelfConfirmationError 原样透传，没提交 / 已
+   * 结案 / 提交时刻对不上（以及提交人不明、存储层按拒处理的记录）抛
    * WarrantyDisputeRejectStateError 原样透传。
    */
   rejectWarrantyDisputeVerdict(
