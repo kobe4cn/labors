@@ -2,7 +2,8 @@
 // ADR 0018）：Requester 从「My jobs」列表点进一张 open 的 Job，详情页把
 // 价格改高并提交，跳到付款页看到差额与差额的 Service Fee 两个金额；到账
 // （测试进程调 confirmTopUp，与 webhook 同一命令）后回详情页，价格处显示
-// 新价格、「待补付」不再出现；同一用例接着以 Worker 登录，抢单列表里这张
+// 新价格、「待补付」不再出现（到账前先验 #3135：已有待补付时改成不同价格
+// 留在详情页提示先付款或放弃，同价重复提交直接进同一笔付款页）；同一用例接着以 Worker 登录，抢单列表里这张
 // Job 的卡片唯一且显示新价格，点进详情「You receive」也是新价格。
 //
 // 收款实例：e2e 的主服务收款开关关着（run.ts），本 spec 的 baseURL 用
@@ -241,6 +242,70 @@ test("场景：Requester 详情页加价、付款页补付到账，Worker 在抢
     await expect(abandonDialog).toContainText(TOP_UP_TOTAL_TEXT);
     await abandonDialog.getByRole("button", { name: "Cancel" }).click();
     await expect(abandonDialog).toHaveCount(0);
+
+    // ---- 已有待补付时改成不同价格（#3135，G3 PCH-007）：不付款，详情页
+    // 再改到 180.00——留在详情页（409），role=alert 提示带那笔待补付的新
+    // 价 NZ$150.00；Job 价格不变、待补付卡片仍是 150 那笔、库里仍只有这
+    // 一笔 Top-up，不再静默跳到旧那笔的付款页 ----
+    await requesterPage.getByLabel("New job price").fill("180.00");
+    await requesterPage
+      .getByRole("button", { name: "Update price" })
+      .click();
+    await expect(requesterPage.getByRole("alert")).toHaveText(
+      `You already have a pending top-up to change the price to ${NEW_PRICE_TEXT}. Pay or abandon it before changing the price again`,
+    );
+    await expect(requesterPage).toHaveURL(
+      new RegExp(`/requester/jobs/${job.id}$`),
+    );
+    await expect(
+      requesterPage
+        .getByText("Top-up pending", { exact: true })
+        .locator(".."),
+    ).toContainText(NEW_PRICE_TEXT);
+    await expect(
+      requesterPage
+        .getByText("Job price", { exact: true })
+        .filter({ visible: true })
+        .locator(".."),
+    ).toContainText(ORIGINAL_PRICE_TEXT);
+    const topUpsAfterConflict = (await repo.getTopUpsByJobIds([job.id])).get(
+      job.id,
+    );
+    expect(topUpsAfterConflict?.map((item) => item.id)).toEqual([topUpId]);
+    expect((await repo.getJob(job.id))?.price).toBe(12000);
+
+    // ---- 点待补付卡片的「Pay the top-up」：进入那一笔的付款页，合计应付
+    // 是那笔的三项合计 ----
+    await requesterPage.getByRole("link", { name: "Pay the top-up" }).click();
+    await expect(requesterPage).toHaveURL(
+      new RegExp(
+        `/requester/jobs/${job.id}/pay\\?topUp=${encodeURIComponent(topUpId)}$`,
+      ),
+    );
+    await expect(
+      requesterPage.getByText("Total due", { exact: true }).locator(".."),
+    ).toContainText(TOP_UP_TOTAL_TEXT);
+
+    // ---- 回详情页再改价 150.00（与待补付目标价相同 = 重复提交）：直接
+    // 进入同一笔的付款页，不建第二笔 ----
+    await requesterPage.goto(`/requester/jobs/${job.id}`);
+    await requesterPage.getByLabel("New job price").fill("150.00");
+    await requesterPage
+      .getByRole("button", { name: "Update price" })
+      .click();
+    await expect(requesterPage).toHaveURL(
+      new RegExp(
+        `/requester/jobs/${job.id}/pay\\?topUp=${encodeURIComponent(topUpId)}$`,
+      ),
+    );
+    await expect(
+      requesterPage.getByRole("heading", { name: "Pay the top-up" }),
+    ).toBeVisible();
+    expect(
+      (await repo.getTopUpsByJobIds([job.id]))
+        .get(job.id)
+        ?.map((item) => item.id),
+    ).toEqual([topUpId]);
 
     // ---- 到账（模拟 webhook）：测试进程调 confirmTopUp，与 webhook 同一
     // 命令。账本在 Service Fee 之后多一笔 PAYMENT_FEE 115（#2964；发布
