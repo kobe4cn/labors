@@ -1084,4 +1084,18 @@ describe("/worker/identity shouldRevalidate：alreadyPending 时强制重读", (
       shouldRevalidate({ ...base, actionStatus: 200 }),
     ).toBe(false);
   });
+  // #3082：中断结果按 200 处理、默认会重跑 loader；中断还在时 .data GET
+  // 也失败、整页跳 500，所以必须不重读。
+  it("网络中断结果不重读（即使默认要重读）", async () => {
+    const { shouldRevalidate } = await import("./worker.identity");
+
+    expect(
+      shouldRevalidate({
+        ...base,
+        actionResult: { networkError: true },
+        actionStatus: 200,
+        defaultShouldRevalidate: true,
+      }),
+    ).toBe(false);
+  });
 });

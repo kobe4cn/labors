@@ -75,6 +75,11 @@ import type {
 } from "../core/ports/ledger";
 import { beforePhotoRefsOf } from "../core/before-photos";
 import { capturedAtByRef } from "../core/photo-captured-at";
+import { isDispatchableGuaranteePayout } from "../core/guarantee-refund";
+import {
+  guaranteeRefundsOf,
+  type GuaranteeRefundView,
+} from "../requester/guarantee-refund";
 import {
   MAX_REJECTION_REASON_LENGTH,
   rejectionOpensDispute,
@@ -350,6 +355,47 @@ function cancelConfirmBodyKey(
   return "requester.jobDetail.cancelJob.afterGrabBody";
 }
 
+// guaranteed 行的主状态文案（#3038）：对上了 Guarantee 赔付分录时带
+// 金额（fillTemplate + formatNzd，写法同退款卡；金额行与下面的状态行
+// 分开写不合并，ADR 0004），没对上分录时兜底用原状态文案
+//（status.guaranteed，还并被 warranty-claim-status.ts 无参复用）。
+function guaranteeClaimStatusText(
+  lang: Lang,
+  claim: WarrantyClaimView,
+): string {
+  const refund = claim.guaranteeRefund;
+  if (
+    claim.displayStatus === "guaranteed" &&
+    refund !== null &&
+    refund !== undefined
+  ) {
+    return fillTemplate(
+      t(lang, "requester.jobDetail.warranty.guaranteeRefund.amount"),
+      { amount: formatNzd(refund.amountCents, lang) },
+    );
+  }
+  return warrantyClaimStatusText(lang, claim.displayStatus);
+}
+
+// guaranteed 行的退款状态键（#3038）：已退回 / 处理中各一条；存量
+// 分录（status null）与非 guaranteed 行没有退款状态，返回 undefined
+// ——状态行整行不显示。
+function guaranteeRefundStatusKey(
+  claim: WarrantyClaimView,
+):
+  | "requester.jobDetail.warranty.guaranteeRefund.refunded"
+  | "requester.jobDetail.warranty.guaranteeRefund.processing"
+  | undefined {
+  const status = claim.guaranteeRefund?.status;
+  if (status === "refunded") {
+    return "requester.jobDetail.warranty.guaranteeRefund.refunded";
+  }
+  if (status === "processing") {
+    return "requester.jobDetail.warranty.guaranteeRefund.processing";
+  }
+  return undefined;
+}
+
 export async function loader({ request, params }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
   const user = await requireRole(request, "requester");
@@ -594,12 +640,22 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 网关结果区分已退 / 处理中。
   const abandoned = abandonedAfterStart(job, assignments);
   // 网关结果一次查询（#1875、#1876）：退款卡、Grab 后取消卡、开工后
-  // 放弃的提示三者互斥，每次请求最多命中一个；命中才查（refunds、
-  // shortfalls、parts 三张表各一条 SQL，不随全表增长），不命中不查。只按
-  // 分录 id 配对算金额，网关原始记录（shortfall、paymentIntentId 等）不进
-  // Requester 页面；parts 只留每条分录的合计（#2090）。
+  // 放弃的提示三者互斥，每次请求最多命中一个；#3038 起再加一项——本
+  // Job 有可派发的 Guarantee 赔付分录（质保区块要显示赔付金额与退款
+  // 状态）。命中才查（refunds、shortfalls、parts 三张表各一条 SQL，不随
+  // 全表增长），不命中不查。claims 到下面才查，这里按账本判断
+  //（access.ledger 已在手，不新增查库）；存量分录不派发、不显示状态，
+  // 不触发。只按分录 id 配对算金额，网关原始记录（shortfall、
+  // paymentIntentId 等）不进 Requester 页面；parts 只留每条分录的合计
+  //（#2090）。
   const outcomes: GatewayRefundOutcomes =
-    refundCard !== null || postGrabCancelBase !== null || abandoned
+    refundCard !== null ||
+    postGrabCancelBase !== null ||
+    abandoned ||
+    ledger.some(
+      (entry) =>
+        entry.jobId === job.id && isDispatchableGuaranteePayout(entry),
+    )
       ? await (async () => {
           const [{ refunds, shortfalls }, parts] = await Promise.all([
             repo.listGatewayRefundOutcomes([job.id]),
@@ -1135,6 +1191,13 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 新的在前：store 按写入顺序返回，这里按发起时间倒序（同刻按 id，
   // 比较写法同 app/requester/job-rows.ts）。说明是用户内容：原文下发，
   // 译文按阅读者语言算（#807），逐条串行 await（#806 的决定）。
+  // Guarantee 赔付对回 Claim（#3038）：一次算完（分录已在手的 ledger
+  // 里按 jobId 过滤，不新增查库），下面只按 claimId 取。
+  const guaranteeRefunds = guaranteeRefundsOf(
+    assignmentClaims,
+    ledger,
+    outcomes,
+  );
   const claimViews: WarrantyClaimView[] = [];
   for (const claim of [...assignmentClaims].sort(
     (a, b) =>
@@ -1210,6 +1273,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
         (claim.status === "refused" || claim.status === "timedOut") &&
         warrantyActiveNow &&
         claimDispute === null,
+      // Guarantee 赔付（#3038）：只有 guaranteed 行下发；没对上分录
+      // （如旧种子里漏了分录）是 null，页面兜底用原状态文案。
+      ...(claim.status === "guaranteed"
+        ? { guaranteeRefund: guaranteeRefunds.get(claim.id) ?? null }
+        : {}),
     });
   }
   const warranty =
@@ -1602,6 +1670,13 @@ type WarrantyClaimView = {
    *  { lang（原文语言）, original, translated? }（没有译文时不放
    *  translated），没写说明是 null；没有照片时整个键不下发。 */
   repairNote?: { lang: string; original: string; translated?: string } | null;
+  /** Guarantee 赔付（#3038）：只有 guaranteed 的 Claim 下发。status 是
+   *  三态——refunded 已退回原支付方式；processing 退款处理中（含
+   *  pending / failed / 作废待重派，#2975 方案 A）；null 是 #3035 之前
+   *  的存量分录，只显示金额不显示状态。没对上分录时整个键是 null，
+   *  状态行兜底用 status.guaranteed 的原文案。只带金额与状态，网关
+   *  内部字样（paymentIntentId、reference 等）不下发。 */
+  guaranteeRefund?: GuaranteeRefundView | null;
 };
 
 /** 发起 Warranty Claim 的三种冲突（#1542）：未验收、质保期已过、已有未
@@ -4646,8 +4721,15 @@ export default function RequesterJobDetailPage() {
                       {t(lang, "requester.jobDetail.warranty.statusLabel")}
                     </span>
                     <span className="font-medium text-foreground">
-                      {warrantyClaimStatusText(lang, claim.displayStatus)}
+                      {guaranteeClaimStatusText(lang, claim)}
                     </span>
+                    {/* 退款状态行（#3038）：已退回原支付方式 / 退款处理中；
+                        存量分录（无状态）与非 guaranteed 行不显示。 */}
+                    {guaranteeRefundStatusKey(claim) !== undefined && (
+                      <span className="text-muted-foreground">
+                        {t(lang, guaranteeRefundStatusKey(claim)!)}
+                      </span>
+                    )}
                   </div>
                   <p className="text-sm text-foreground">
                     {t(lang, "requester.jobDetail.warranty.raisedAtPrefix")}

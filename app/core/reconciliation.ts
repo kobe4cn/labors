@@ -14,7 +14,10 @@
 // - PAIDOUT：`PAIDOUT:<w>` 余额合计对 paid 行金额之和，加上老批次（#1307
 //   之前直接记 `PAYABLE:<w>` → `PAIDOUT:<w>`、只有 jsonb lines）的金额；
 //   老批次按已转账计（#1313 代拍板）。
-// - GUARANTEE：净额恒为 0（赔付、另派返修都配一条等额的 Recovery 记回）。
+// - GUARANTEE：净额恒为 0（赔付、另派返修都配一条等额的 Recovery 记回）；
+//   另附 paidToRequesters = Σ GUARANTEE → `REQUESTER:*`（#3039，已赔付给
+//   发单方合计）：赔付和 Recovery 等额配对、余额恒为 0，财务从这一合计读
+//   平台垫付退回了多少，和 Recovery 组的已扣回并排看。
 // - Recovery：Guarantee 产生的 Recovery 总额 = 已扣回（扣回减去失败反记）
 //   + Write-off + External receipt + 未结（ADR 0012）。未结是各 Worker 的
 //   合计，守恒式之外还要逐个 Worker 看：`RECOVERY:<w>` 余额为正（未结
@@ -28,6 +31,7 @@ const PAYOUT_PENDING_PREFIX = "PAYOUT_PENDING:";
 const PAIDOUT_PREFIX = "PAIDOUT:";
 const PAYABLE_PREFIX = "PAYABLE:";
 const RECOVERY_PREFIX = "RECOVERY:";
+const REQUESTER_PREFIX = "REQUESTER:";
 const GUARANTEE_ACCOUNT = "GUARANTEE";
 
 /** 一组的对账结果，金额都是整数分。 */
@@ -60,7 +64,16 @@ export interface Reconciliation {
   };
   paidOut: ReconRow;
   /** GUARANTEE 余额对 0：expected 恒为 0。 */
-  guarantee: ReconRow;
+  guarantee: ReconRow & {
+    /**
+     * 已赔付给发单方合计（#3039）：Σ GUARANTEE → `REQUESTER:*` 的金额。
+     * 赔付和 Recovery 等额配对记账，GUARANTEE 余额恒为 0，财务看不出垫付
+     * 退回了多少；这一合计（和 Recovery 组的已扣回并排）补上这个口径。
+     * 取全部 GUARANTEE → `REQUESTER:*` 分录，不看 memo——含旧格式 memo 的
+     * 存量分录；另派返修走 GUARANTEE → `PAYABLE:<w>`，不计。
+     */
+    paidToRequesters: Cents;
+  };
   /** ledger 是 Guarantee 产生的 Recovery 总额；expected 是四项之和。 */
   recovery: ReconRow & {
     /** 已扣回：扣回减去登记失败时反记回去的。 */
@@ -204,11 +217,16 @@ function reconcileGuaranteeAndRecovery(
   let recovered: Cents = 0;
   let writeOff: Cents = 0;
   let externalReceipt: Cents = 0;
+  let paidToRequesters: Cents = 0;
   for (const entry of entries) {
     const fromRecovery = entry.from.startsWith(RECOVERY_PREFIX);
     const toRecovery = entry.to.startsWith(RECOVERY_PREFIX);
     if (fromRecovery && entry.to === GUARANTEE_ACCOUNT) {
       produced += entry.amount;
+    }
+    // 已赔付给发单方（#3039）：只看账户方向，赔付给发单方的分录按方向识别
+    if (entry.from === GUARANTEE_ACCOUNT && entry.to.startsWith(REQUESTER_PREFIX)) {
+      paidToRequesters += entry.amount;
     }
     if (entry.from.startsWith(PAYABLE_PREFIX) && toRecovery) {
       recovered += entry.amount;
@@ -242,7 +260,10 @@ function reconcileGuaranteeAndRecovery(
   // 写成 0 − x 而不是 −x：余额合计为 0 时 −x 得到的是 −0，这里保证对得上时是 +0。
   const outstanding = 0 - recoveryBalance;
   return {
-    guarantee: reconRow(snapshot.get(GUARANTEE_ACCOUNT) ?? 0, 0),
+    guarantee: {
+      ...reconRow(snapshot.get(GUARANTEE_ACCOUNT) ?? 0, 0),
+      paidToRequesters,
+    },
     recovery: {
       ...reconRow(produced, recovered + writeOff + externalReceipt + outstanding),
       recovered,
