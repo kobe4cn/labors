@@ -198,6 +198,7 @@ import {
   approveIdentityVerification,
   rejectIdentityVerification,
 } from "../core/identity-review";
+import type { IdentityVerificationWriteResult } from "../core/identity-verification";
 import { reencryptBankAccounts } from "./reencrypt-bank-accounts";
 import { runRestoreCheck, withReadOnly } from "./restore-check";
 import {
@@ -11971,6 +11972,99 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       );
     }
   });
+
+  // ---- assignRepair × runAudited（#3175）：store 的
+  // this.db.transaction（原子段）在环境事务里是 savepoint，指派 / 状态与
+  // 审计行同事务提交 / 回滚（ADR 0027「存储」）。----
+  const warrantyAuditEntry = (action: AuditAction, subjectId: string): AuditEntry => ({
+    actor: { kind: "user", userId: "operator-1" },
+    action,
+    subject: { type: "user", id: subjectId },
+    object: null,
+    scopeOrganizationId: null,
+    reason: null,
+  });
+
+  /** 备好一条 refused 的 Claim（assignRepair 的前置状态）与它的 Assignment。 */
+  async function seedRefusedClaim(assignmentId: string) {
+    await pool.query(
+      `INSERT INTO assignments (id, job_id, worker_id, requester_id, status, grabbed_at)
+       VALUES ($1, $1, 'worker-1', 'requester-1', 'accepted', $2)`,
+      [assignmentId, CLAIM_NOW],
+    );
+    const claim = await store.insert(claimOf(assignmentId));
+    await store.transition(claim.id, ["open"], {
+      status: "refused",
+      respondedAt: CLAIM_NOW,
+    });
+    return claim;
+  }
+
+  const assignRepairOf = (claim: WarrantyClaim) =>
+    store.assignRepair(
+      claim.id,
+      ["refused", "timedOut"],
+      { status: "reassigned" },
+      {
+        claimId: claim.id,
+        jobId: claim.jobId,
+        workerId: "worker-2",
+        fee: 5_000,
+        status: "assigned",
+        assignedBy: "operator-1",
+        assignedAt: CLAIM_NOW,
+      },
+      { jobId: claim.jobId, limit: 10_000 },
+    );
+
+  it("runAudited 里 assignRepair：指派与审计行同事务提交（#3175 验收 2）", async () => {
+    const claim = await seedRefusedClaim("assignment-wa-audit-ok");
+    const log = new PostgresAuditLog(pool);
+    let assigned: WarrantyClaim | undefined;
+    await log.runAudited(
+      [warrantyAuditEntry("warrantyRepair.assign", "worker-2")],
+      async () => {
+        assigned = await assignRepairOf(claim);
+        return assigned;
+      },
+    );
+    // 业务方法确实执行过：Claim 推进 reassigned，返修行落库
+    expect(assigned?.status).toBe("reassigned");
+    const repairs = await pool.query<{ worker_id: string }>(
+      "SELECT worker_id FROM warranty_repairs WHERE claim_id = $1",
+      [claim.id],
+    );
+    expect(repairs.rows).toEqual([{ worker_id: "worker-2" }]);
+    const audit = await pool.query<{ n: number }>(
+      "SELECT count(*)::int AS n FROM audit_log WHERE action = 'warrantyRepair.assign'",
+    );
+    expect(audit.rows[0]!.n).toBe(1);
+  });
+
+  it("runAudited 里 assignRepair：审计插入失败（非法动作码），指派被回滚（Claim 仍是 refused、没有返修行）（#3175 验收 2）", async () => {
+    const claim = await seedRefusedClaim("assignment-wa-audit-bad");
+    const log = new PostgresAuditLog(pool);
+    await expect(
+      log.runAudited(
+        [warrantyAuditEntry("not.an.action" as AuditAction, "worker-2")],
+        () => assignRepairOf(claim),
+      ),
+    ).rejects.toThrow(AuditEntryInvalidError);
+    const claims = await pool.query<{ status: string }>(
+      "SELECT status FROM warranty_claims WHERE id = $1",
+      [claim.id],
+    );
+    expect(claims.rows[0]!.status).toBe("refused");
+    const repairs = await pool.query(
+      "SELECT 1 FROM warranty_repairs WHERE claim_id = $1",
+      [claim.id],
+    );
+    expect(repairs.rows).toHaveLength(0);
+    const audit = await pool.query<{ n: number }>(
+      "SELECT count(*)::int AS n FROM audit_log WHERE action = 'warrantyRepair.assign'",
+    );
+    expect(audit.rows[0]!.n).toBe(0);
+  });
 });
 
 // Notifier 的 PostgreSQL 适配器（#538）：契约用例与 FakeNotifier
@@ -13105,6 +13199,69 @@ describePg("PostgresNotifier（#538）", () => {
     expect(result.rows).toEqual([
       { kind: "jobGrabbed", params: { jobId: job.id } },
     ]);
+  });
+
+  // ---- publish × runAudited（#3175）：站内通知与审计行同一个环境事务
+  //（ADR 0027「存储」），业务回滚时不留通知。----
+  const notifierAuditEntries = (action: AuditAction, subjectId: string): AuditEntry[] => [
+    {
+      actor: { kind: "user", userId: "operator-1" },
+      action,
+      subject: { type: "user", id: subjectId },
+      object: null,
+      scopeOrganizationId: null,
+      reason: null,
+    },
+  ];
+
+  it("runAudited 里 publish：通知与审计行同事务提交（#3175 验收 1）", async () => {
+    const notifier = new PostgresNotifier(pool, () => NOTIFY_NOW);
+    const log = new PostgresAuditLog(pool);
+    let published = false;
+    await log.runAudited(
+      notifierAuditEntries("warrantyRepair.assign", "u-audit-ok"),
+      async () => {
+        await notifier.publish("u-audit-ok", {
+          kind: "jobGrabbed",
+          jobId: "job-1",
+        });
+        published = true;
+      },
+    );
+    // publish 确实执行过：通知与审计行都在
+    expect(published).toBe(true);
+    const notifications = await pool.query<{ kind: string }>(
+      "SELECT kind FROM notifications WHERE user_id = 'u-audit-ok'",
+    );
+    expect(notifications.rows).toEqual([{ kind: "jobGrabbed" }]);
+    const audit = await pool.query<{ n: number }>(
+      "SELECT count(*)::int AS n FROM audit_log WHERE action = 'warrantyRepair.assign'",
+    );
+    expect(audit.rows[0]!.n).toBe(1);
+  });
+
+  it("runAudited 里 publish：审计插入失败（非法动作码），通知被回滚（#3175 验收 1）", async () => {
+    const notifier = new PostgresNotifier(pool, () => NOTIFY_NOW);
+    const log = new PostgresAuditLog(pool);
+    await expect(
+      log.runAudited(
+        notifierAuditEntries("not.an.action" as AuditAction, "u-audit-bad"),
+        async () => {
+          await notifier.publish("u-audit-bad", {
+            kind: "jobGrabbed",
+            jobId: "job-1",
+          });
+        },
+      ),
+    ).rejects.toThrow(AuditEntryInvalidError);
+    const notifications = await pool.query(
+      "SELECT 1 FROM notifications WHERE user_id = 'u-audit-bad'",
+    );
+    expect(notifications.rows).toHaveLength(0);
+    const audit = await pool.query<{ n: number }>(
+      "SELECT count(*)::int AS n FROM audit_log WHERE action = 'warrantyRepair.assign'",
+    );
+    expect(audit.rows[0]!.n).toBe(0);
   });
 });
 
@@ -14572,6 +14729,73 @@ describePg("PostgresIdentityVerificationStore（#2530）", () => {
     } finally {
       query.mockRestore();
     }
+  });
+
+  // ---- review × runAudited（#3175）：审核写与审计行同事务提交 / 回滚
+  //（ADR 0027「存储」）。submit 捕获唯一冲突转 already-pending——环境
+  // 事务里不能靠捕获数据库错误再继续写（getter 注释里的局限），所以
+  // submit 在 runAudited 外面先落库。----
+  const idvAuditEntries = (action: AuditAction, workerId: string): AuditEntry[] => [
+    {
+      actor: { kind: "user", userId: "operator-1" },
+      action,
+      subject: { type: "user", id: workerId },
+      object: null,
+      scopeOrganizationId: null,
+      reason: null,
+    },
+  ];
+
+  const rejectOf = (id: string) =>
+    store.review(id, {
+      verified: false,
+      reason: "Photo is blurry",
+      reviewerId: "operator-1",
+      at: new Date("2026-12-11T09:00:00.000Z"),
+    });
+
+  it("runAudited 里 review：审核与审计行同事务提交（#3175 验收 2）", async () => {
+    await seedContractWorkers();
+    await seedVerification("iv-audit-ok", "worker-1", false, "2027-06-30");
+    const log = new PostgresAuditLog(pool);
+    let result: IdentityVerificationWriteResult | undefined;
+    await log.runAudited(
+      idvAuditEntries("identity.reject", "worker-1"),
+      async () => {
+        result = await rejectOf("iv-audit-ok");
+        return result;
+      },
+    );
+    // review 确实执行过：审核成功、记录推进 rejected
+    expect(result?.ok).toBe(true);
+    const rows = await pool.query<{ status: string }>(
+      "SELECT status FROM worker_identity_verifications WHERE id = 'iv-audit-ok'",
+    );
+    expect(rows.rows[0]!.status).toBe("rejected");
+    const audit = await pool.query<{ n: number }>(
+      "SELECT count(*)::int AS n FROM audit_log WHERE action = 'identity.reject'",
+    );
+    expect(audit.rows[0]!.n).toBe(1);
+  });
+
+  it("runAudited 里 review：审计插入失败（非法动作码），审核被回滚（记录仍是 pending）（#3175 验收 2）", async () => {
+    await seedContractWorkers();
+    await seedVerification("iv-audit-bad", "worker-2", false, "2027-06-30");
+    const log = new PostgresAuditLog(pool);
+    await expect(
+      log.runAudited(
+        idvAuditEntries("not.an.action" as AuditAction, "worker-2"),
+        () => rejectOf("iv-audit-bad"),
+      ),
+    ).rejects.toThrow(AuditEntryInvalidError);
+    const rows = await pool.query<{ status: string }>(
+      "SELECT status FROM worker_identity_verifications WHERE id = 'iv-audit-bad'",
+    );
+    expect(rows.rows[0]!.status).toBe("pending");
+    const audit = await pool.query<{ n: number }>(
+      "SELECT count(*)::int AS n FROM audit_log WHERE action = 'identity.reject'",
+    );
+    expect(audit.rows[0]!.n).toBe(0);
   });
 });
 

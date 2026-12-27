@@ -1,5 +1,5 @@
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
-import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
+import { drizzle } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
 import type {
@@ -13,6 +13,7 @@ import {
   isValidDayKey,
   pickNotificationEvent,
 } from "../core/ports";
+import { currentAmbientTx, type Db } from "./ambient-transaction";
 import * as schema from "./schema";
 
 /**
@@ -26,7 +27,6 @@ import * as schema from "./schema";
  * 数据库。
  */
 
-type Db = NodePgDatabase<typeof schema>;
 type NotificationRow = typeof schema.notifications.$inferSelect;
 
 /** 坏行的原因类别（#653）：日志只记行 id 和它，不外泄 params 内容。 */
@@ -418,12 +418,23 @@ function notificationsFromRows(rows: NotificationRow[]): Notification[] {
 }
 
 export class PostgresNotifier implements Notifier {
-  private readonly db: Db;
+  /** 没有环境事务时的执行器；有环境事务时经下面的 getter 转入 tx。 */
+  private readonly baseDb: Db;
   private readonly now: () => Date;
 
   constructor(pool: Pool, now: () => Date = () => new Date()) {
-    this.db = drizzle(pool, { schema });
+    this.baseDb = drizzle(pool, { schema });
     this.now = now;
+  }
+
+  /**
+   * 同 PostgresDisputeStore 的 getter（#3175）：站内通知和业务写在同一个
+   * 环境事务里（ADR 0027「存储」），业务回滚时不留通知；不在环境事务里
+   * 时行为不变。局限同 PostgresRepository.db 的注释：环境事务里捕获写库
+   * 错误再继续写同事务的路径不能用（tx 已 aborted）。
+   */
+  private get db(): Db {
+    return currentAmbientTx() ?? this.baseDb;
   }
 
   async publish(userId: string, event: NotificationEvent): Promise<void> {
