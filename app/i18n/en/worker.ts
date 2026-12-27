@@ -219,6 +219,11 @@ export default {
   // 插值，写法同 checkIn.opensAt 的 {time}），金额是账本实付、与收入页
   // 同源，只 Grab 未签到被取消时不显示这一行。
   "worker.assignment.status.cancelledByRequester": "Cancelled by requester",
+  // 免责退出（#3130）：徽章文案（withdrawn 且 Job 已 cancelled、
+  // variations[].withdrawnAt 有值）；徽章下的 Call-out 行与被发单方取消
+  // 共用下一行的 worker.assignment.cancelled.callOut。
+  "worker.assignment.status.withdrewPenaltyFree":
+    "Withdrawn without penalty · Job cancelled",
   "worker.assignment.cancelled.callOut":
     "Call-out Fee {amount} credited to your earnings",
   // 到场签到 / 完工凭证（#320）

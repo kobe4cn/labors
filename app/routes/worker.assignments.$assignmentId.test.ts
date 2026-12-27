@@ -6184,6 +6184,10 @@ function renderPage(
      *  （旧用例徽章照旧 Withdrawn、不渲染 Call-out 行）。 */
     cancelledByRequester?: boolean;
     cancelledCallOutFee?: string | null;
+    /** #3130 免责退出且 Job 已取消：徽章换「已免责退出 · Job 已取消」
+     *  的开关；缺省 false（旧用例徽章照旧）。与 cancelledByRequester
+     *  互斥，共用同一行 Call-out。 */
+    withdrewPenaltyFree?: boolean;
     /** #1569 返修区块：这个 Assignment 的 Warranty Claim 列表（loader
      *  的形状）；缺省 []，旧用例不渲染返修区块。 */
     warrantyClaims?: WarrantyClaimView[];
@@ -6279,6 +6283,8 @@ function renderPage(
             // #3027 被发单方取消（缺省 false / null：旧用例徽章照旧
             // Withdrawn、不渲染 Call-out 行）。
             cancelledByRequester: hydration.cancelledByRequester ?? false,
+            // #3130 免责退出且 Job 已取消（缺省 false：旧用例徽章照旧）。
+            withdrewPenaltyFree: hydration.withdrewPenaltyFree ?? false,
             cancelledCallOutFee: hydration.cancelledCallOutFee ?? null,
             // #1569 返修区块（已验收才查 Claim；缺省空列表，不渲染区块）。
             warrantyClaims: hydration.warrantyClaims ?? [],
@@ -12058,10 +12064,13 @@ describe("/worker/assignments/:assignmentId loader：被发单方取消（#3027�
       assignmentLoaderArgs(checkedIn.id, { Cookie: cookie }),
     )) as {
       cancelledByRequester: boolean;
+      withdrewPenaltyFree: boolean;
       cancelledCallOutFee: string | null;
     };
 
     expect(result.cancelledByRequester).toBe(true);
+    // 没有 withdrawnAt（#3130）：不算免责退出。
+    expect(result.withdrewPenaltyFree).toBe(false);
     // 金额在服务端格式化（同 withdrawCallOutFee 的先例），en 为 NZ$40.00。
     expect(result.cancelledCallOutFee).toBe("NZ$40.00");
   });
@@ -12081,10 +12090,12 @@ describe("/worker/assignments/:assignmentId loader：被发单方取消（#3027�
       assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
     )) as {
       cancelledByRequester: boolean;
+      withdrewPenaltyFree: boolean;
       cancelledCallOutFee: string | null;
     };
 
     expect(result.cancelledByRequester).toBe(true);
+    expect(result.withdrewPenaltyFree).toBe(false);
     expect(result.cancelledCallOutFee).toBeNull();
   });
 
@@ -12101,10 +12112,12 @@ describe("/worker/assignments/:assignmentId loader：被发单方取消（#3027�
       assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
     )) as {
       cancelledByRequester: boolean;
+      withdrewPenaltyFree: boolean;
       cancelledCallOutFee: string | null;
     };
 
     expect(result.cancelledByRequester).toBe(false);
+    expect(result.withdrewPenaltyFree).toBe(false);
     expect(result.cancelledCallOutFee).toBeNull();
   });
 
@@ -12125,15 +12138,17 @@ describe("/worker/assignments/:assignmentId loader：被发单方取消（#3027�
     )) as {
       status: string;
       cancelledByRequester: boolean;
+      withdrewPenaltyFree: boolean;
       cancelledCallOutFee: string | null;
     };
 
     expect(result.status).toBe("withdrawn");
     expect(result.cancelledByRequester).toBe(false);
+    expect(result.withdrewPenaltyFree).toBe(false);
     expect(result.cancelledCallOutFee).toBeNull();
   });
 
-  it("免责退出（withdrawAfterRejectedVariation）后 Job 也是 cancelled：cancelledByRequester 为 false（withdrawnAt 守卫，金额也不显示）", async () => {
+  it("免责退出（withdrawAfterRejectedVariation）后 Job 也是 cancelled：withdrewPenaltyFree 为 true、cancelledByRequester 为 false（withdrawnAt 守卫），金额是账本实付的 NZ$40.00（#3130）", async () => {
     const { loader, commitLogin, marketplace } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     // 带定位、窗口内签到：免责退出会付 Call-out（#403）、Job 也转
@@ -12150,7 +12165,8 @@ describe("/worker/assignments/:assignmentId loader：被发单方取消（#3027�
     await marketplace.withdrawAfterRejectedVariation("worker-1", checkedIn.id);
 
     // 造数核对：免责退出同样付了 Call-out、Job 同样是 cancelled——
-    // 下面的 false 只能来自 withdrawnAt 守卫，不是数据缺条件。
+    // 下面的 withdrewPenaltyFree / 金额只能来自 withdrawnAt 分支，
+    // 不是数据缺条件。
     expect(await paidCallOutFee(checkedIn.jobId)).toBe(4000);
     expect(
       (await workerRouteState.repo!.getJob(checkedIn.jobId))!.status,
@@ -12162,12 +12178,17 @@ describe("/worker/assignments/:assignmentId loader：被发单方取消（#3027�
     )) as {
       status: string;
       cancelledByRequester: boolean;
+      withdrewPenaltyFree: boolean;
       cancelledCallOutFee: string | null;
     };
 
     expect(result.status).toBe("withdrawn");
+    // withdrawnAt 守卫分开两类 withdrawn（#3130）：免责退出不算
+    // 「发单方已取消」，换「已免责退出 · Job 已取消」。
     expect(result.cancelledByRequester).toBe(false);
-    expect(result.cancelledCallOutFee).toBeNull();
+    expect(result.withdrewPenaltyFree).toBe(true);
+    // 金额与账本实付（上面的 paidCallOutFee = 4000）、收入页同源。
+    expect(result.cancelledCallOutFee).toBe("NZ$40.00");
   });
 });
 
@@ -12251,6 +12272,84 @@ describe("/worker/assignments/:assignmentId 页面：被发单方取消（#3027�
       expect(h1BadgeTexts(html)).toEqual([badge]);
       expect(html).not.toContain("credited to your earnings");
       expect(html).not.toContain("已计入收入");
+    },
+  );
+});
+
+describe("/worker/assignments/:assignmentId 页面：免责退出且 Job 已取消（#3130）", () => {
+  it.each([
+    {
+      lang: "en" as const,
+      badge: "Withdrawn without penalty · Job cancelled",
+      callOut: "Call-out Fee NZ$40.00 credited to your earnings",
+    },
+    {
+      lang: "zh-CN" as const,
+      badge: "已免责退出 · Job 已取消",
+      callOut: "Call-out Fee：NZ$40.00 已计入收入",
+    },
+  ])(
+    "免责退出且 Job 已取消（$lang）：徽章换「已免责退出 · Job 已取消」、徽章下另起一行 Call-out 金额，外观仍是 withdrawn 的灰叉",
+    async ({ lang, badge, callOut }) => {
+      const { Page } = await loadAssignment();
+      const html = renderPage(Page, {
+        status: "withdrawn",
+        lang,
+        withdrewPenaltyFree: true,
+        cancelledCallOutFee: "NZ$40.00",
+      });
+
+      expect(h1BadgeTexts(html)).toEqual([badge]);
+      // Call-out 行按元素断言（不在整段 HTML 里搜字），恰有一行，
+      // 文案与金额同 #3027 被发单方取消（同一行文案、同一金额来源）。
+      expect(paragraphTagsByText(html, callOut)).toHaveLength(1);
+      // 「另起一行」的位置：这一行在状态徽章所在的 h1 之后。
+      const h1 = /<h1\b[\s\S]*?<\/h1>/.exec(html)?.[0] ?? "";
+      expect(html.indexOf(callOut)).toBeGreaterThan(html.indexOf(h1));
+      // 外观不变：只换文案，图标仍是 withdrawn 的 XCircle 灰叉。
+      const badges = h1Badges(html);
+      expect(badges).toHaveLength(1);
+      expect(badges[0]!).toContain('d="m15 9-6 6M9 9l6 6"');
+      expect(badges[0]!).not.toContain('d="m9 12 2 2 4-4"');
+    },
+  );
+
+  it("免责退出、只 Grab 未签到（金额 null）：徽章换文案，不渲染 Call-out 行", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "withdrawn",
+      lang: "en",
+      withdrewPenaltyFree: true,
+      cancelledCallOutFee: null,
+    });
+
+    expect(h1BadgeTexts(html)).toEqual([
+      "Withdrawn without penalty · Job cancelled",
+    ]);
+    expect(
+      paragraphTagsByText(
+        html,
+        "Call-out Fee NZ$40.00 credited to your earnings",
+      ),
+    ).toHaveLength(0);
+    expect(html).not.toContain("credited to your earnings");
+  });
+
+  it.each([
+    { lang: "en" as const, badge: "Withdrawn" },
+    { lang: "zh-CN" as const, badge: "已退出" },
+  ])(
+    "非免责退出（$lang）：withdrewPenaltyFree 为 false 时徽章照旧（Abandonment / No-show 的显示不变）",
+    async ({ lang, badge }) => {
+      const { Page } = await loadAssignment();
+      const html = renderPage(Page, {
+        status: "withdrawn",
+        lang,
+      });
+
+      expect(h1BadgeTexts(html)).toEqual([badge]);
+      expect(html).not.toContain("Withdrawn without penalty · Job cancelled");
+      expect(html).not.toContain("已免责退出");
     },
   );
 });
