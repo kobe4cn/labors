@@ -802,6 +802,21 @@ describe("jobEventTimeline 的放弃事件 Variation 退款（#3050）", () => {
     });
   });
 
+  it("三项取分录金额、不按费率重算（服务费不是金额的 5%）", () => {
+    const events = timeline(
+      {},
+      [assignment({ id: "a-1", status: "withdrawn", abandonedAt: T_ABANDON_A })],
+      refundEntries(T_ABANDON_A, { amount: 2_500, fee: 133, paymentFee: 47 }),
+    );
+
+    expect(abandonOf(events).variationRefund).toEqual({
+      amount: 2_500,
+      serviceFee: 133,
+      paymentFee: 47,
+      total: 2_680,
+    });
+  });
+
   it("没有退款分录：事件没有 variationRefund 键", () => {
     const events = timeline(
       {},

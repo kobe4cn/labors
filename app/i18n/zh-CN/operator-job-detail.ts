@@ -82,11 +82,12 @@ const zhCN: Record<keyof typeof enOperatorJobDetail, string> = {
   // 开始前放弃且已付 Variation 退给了发单方（#3048/#3050）：退回的三项
   // 与合计，拼在放弃行详情之后——三项分开列、不合并展示（ADR 0004）。
   // {amount} 由代码 split/join 填入，t() 没有插值。
-  "operator.jobDetail.events.abandon.variationAmount": "追加金额退款 {amount}",
+  "operator.jobDetail.events.abandon.variationAmount":
+    "Variation 金额退款 {amount}",
   "operator.jobDetail.events.abandon.variationServiceFee":
-    "追加平台服务费退款 {amount}",
+    "Variation 平台服务费退款 {amount}",
   "operator.jobDetail.events.abandon.variationPaymentFee":
-    "追加支付手续费退款 {amount}",
+    "Variation 支付手续费退款 {amount}",
   "operator.jobDetail.events.abandon.variationTotal": "合计退款 {amount}",
   // 定位档（LocationCheckView）：精确距离由 formatExactDistance 填入
   //（<1000 m 用 {m}，≥1000 m 用 {km}，#2847）。文案与 Dispute 证据页一致

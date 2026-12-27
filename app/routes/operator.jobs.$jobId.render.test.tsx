@@ -376,8 +376,8 @@ describe("/operator/jobs/:jobId 渲染：事件记录区块（#2821）", () => {
           time: "2027年1月3日 13:00",
           person: "工人 1",
           detail:
-            "开工前 ≥24 小时 · 追加金额退款 NZ$10.00 · 追加平台服务费退款 NZ$0.50" +
-            " · 追加支付手续费退款 NZ$0.10 · 合计退款 NZ$10.60",
+            "开工前 ≥24 小时 · Variation 金额退款 NZ$10.00 · Variation 平台服务费退款 NZ$0.50" +
+            " · Variation 支付手续费退款 NZ$0.10 · 合计退款 NZ$10.60",
         },
         {
           label: "放弃",
@@ -393,8 +393,8 @@ describe("/operator/jobs/:jobId 渲染：事件记录区块（#2821）", () => {
     // ——窄屏列表会把同一行再渲染成 <p>。
     expect(section!.match(/>放弃<\/td>/g)?.length).toBe(2);
     expect(section).toContain(
-      ">开工前 ≥24 小时 · 追加金额退款 NZ$10.00 · 追加平台服务费退款 NZ$0.50" +
-        " · 追加支付手续费退款 NZ$0.10 · 合计退款 NZ$10.60</td>",
+      ">开工前 ≥24 小时 · Variation 金额退款 NZ$10.00 · Variation 平台服务费退款 NZ$0.50" +
+        " · Variation 支付手续费退款 NZ$0.10 · 合计退款 NZ$10.60</td>",
     );
     expect(section).toContain(">开工后</td>");
   });
