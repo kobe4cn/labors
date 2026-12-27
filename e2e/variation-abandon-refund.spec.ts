@@ -581,7 +581,8 @@ test("场景：A1 开始前放弃退 Variation 后改派 A2 验收，退款卡 =
     );
 
     // ---- 两机型截图：发单方退款卡与运营放弃行，存 test-results 并挂
-    // 附件（按机型命名），会话末尾取文件评论到 #3015 ----
+    // 附件（按机型命名）；交付时复制进 docs/baselines/3051-*.png，路径
+    // 已在 #3015 评论引用 ----
     for (const device of DEVICES) {
       await withContext(
         browser,
