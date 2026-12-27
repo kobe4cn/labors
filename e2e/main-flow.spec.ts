@@ -24928,6 +24928,7 @@ test.describe.serial("主链路", () => {
       "/operator/disputes",
       "/operator/warranty-claims",
       "/operator/workers",
+      "/operator/audit-log",
       "/operator/categories",
     ];
     if (isFinance) {
@@ -24938,6 +24939,7 @@ test.describe.serial("主链路", () => {
         "/operator/disputes",
         "/operator/warranty-claims",
         "/operator/workers",
+        "/operator/audit-log",
         "/operator/payouts",
         "/operator/recoveries",
         "/operator/reconciliation",
