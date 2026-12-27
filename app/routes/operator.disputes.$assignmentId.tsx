@@ -42,11 +42,21 @@ import {
 import type { Route } from "./+types/operator.disputes.$assignmentId";
 
 import { requireOperator } from "../auth/session.server";
+import type {
+  AuditAction,
+  AuditEntry,
+  AuditSubject,
+} from "../core/audit-log";
+import { getServerAuditLog } from "../core/audit-log.server";
 import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
 import { isBadFaithFlagActive } from "../core/bad-faith-flag";
 import type { DisputeKind, DisputeVerdictKind } from "../core/dispute";
 import { mapPointUrl } from "../core/map-link";
-import type { AssignmentStatus, VariationStatus } from "../core/ports";
+import type {
+  AssignmentStatus,
+  User,
+  VariationStatus,
+} from "../core/ports";
 import { commandsFor } from "../auth/commands";
 import {
   getServerDisputes,
@@ -544,6 +554,38 @@ function isRevokeFormResult(result: VerdictFormResult): boolean {
   );
 }
 
+/**
+ * 本页 6 个运营命令的审计条目（#3238，ADR 0027）：操作人是当前
+ * Operator，范围固定平台（scopeOrganizationId: null），对象是本
+ * Assignment。只有带理由的命令（撤销 Bad-faith）给 reason，其余用
+ * null——理由是命令自己的输入，不复制裁决内容。
+ */
+function disputeAuditEntry(
+  user: User,
+  action: AuditAction,
+  subject: AuditSubject,
+  assignmentId: string,
+  reason?: string,
+): AuditEntry {
+  return {
+    actor: { kind: "user", userId: user.id },
+    action,
+    subject,
+    object: { type: "assignment", id: assignmentId },
+    scopeOrganizationId: null,
+    reason: reason ?? null,
+  };
+}
+
+/** 取本单 Assignment，查不到 404（写法同撤销分支原有的取数，#1324）。 */
+async function assignmentOrNotFound(assignmentId: string) {
+  const assignment = await getServerRepository().getAssignment(assignmentId);
+  if (assignment === undefined) {
+    throw data(null, { status: 404 });
+  }
+  return assignment;
+}
+
 export async function action({ request, params }: Route.ActionArgs) {
   // 检查顺序固定：跨站 → 权限 → 表单 → core，任何拒绝都发生在写库之前
   //（写法同 operator.recoveries）。403 要 throw 交给 root ErrorBoundary：
@@ -589,8 +631,22 @@ export async function action({ request, params }: Route.ActionArgs) {
   // 不能让缺键先落成 400。revokeBadFaith 不在拒绝清单里（Bad-faith
   // 卡片对 noShow 单照常出现），落回下面的分支。
   if (kind === "noShowOverturned" || kind === "noShowUpheld") {
+    // 审计（#3238）：数据主体是该单 Worker（DisputeRecord 不带
+    // workerId，经 Assignment 取）。命令被拒时 fn 抛错、事务回滚，
+    // 不写审计；try/catch 留在 runAudited 外面照旧映射错误。
+    const assignment = await assignmentOrNotFound(params.assignmentId);
     try {
-      await commands.resolveNoShowAppeal(params.assignmentId, kind);
+      await getServerAuditLog().runAudited(
+        [
+          disputeAuditEntry(
+            user,
+            "noShowAppeal.resolve",
+            { type: "user", id: assignment.workerId },
+            params.assignmentId,
+          ),
+        ],
+        () => commands.resolveNoShowAppeal(params.assignmentId, kind),
+      );
     } catch (error) {
       const errorName = error instanceof Error ? error.name : undefined;
       if (errorName === "DisputeVerdictError") {
@@ -652,10 +708,24 @@ export async function action({ request, params }: Route.ActionArgs) {
         { status: 400 },
       );
     }
+    // 审计（#3238）：数据主体是该单 Worker，写法同 noShow 分支；门禁
+    // 拒绝（非财务 403）在 fn 里抛出，同样不写审计。
+    const assignment = await assignmentOrNotFound(params.assignmentId);
     try {
-      await commands.confirmDisputeVerdict(
-        params.assignmentId,
-        expectedSubmittedAt,
+      await getServerAuditLog().runAudited(
+        [
+          disputeAuditEntry(
+            user,
+            "dispute.confirmVerdict",
+            { type: "user", id: assignment.workerId },
+            params.assignmentId,
+          ),
+        ],
+        () =>
+          commands.confirmDisputeVerdict(
+            params.assignmentId,
+            expectedSubmittedAt,
+          ),
       );
     } catch (error) {
       const errorName = error instanceof Error ? error.name : undefined;
@@ -703,10 +773,23 @@ export async function action({ request, params }: Route.ActionArgs) {
         { status: 400 },
       );
     }
+    // 审计（#3238）：数据主体是该单 Worker，写法同 confirm 分支。
+    const assignment = await assignmentOrNotFound(params.assignmentId);
     try {
-      await commands.rejectDisputeVerdict(
-        params.assignmentId,
-        expectedSubmittedAt,
+      await getServerAuditLog().runAudited(
+        [
+          disputeAuditEntry(
+            user,
+            "dispute.rejectVerdict",
+            { type: "user", id: assignment.workerId },
+            params.assignmentId,
+          ),
+        ],
+        () =>
+          commands.rejectDisputeVerdict(
+            params.assignmentId,
+            expectedSubmittedAt,
+          ),
       );
     } catch (error) {
       const errorName = error instanceof Error ? error.name : undefined;
@@ -733,8 +816,20 @@ export async function action({ request, params }: Route.ActionArgs) {
   // 过（escalate 回 disputed 再提交）或 Assignment 不在 disputed 时由
   // core 抛 DisputeStateError → 409（门禁在命令层与 core，不靠隐藏表单）。
   if (kind === "rework") {
+    // 审计（#3238）：数据主体是该单 Worker，写法同 confirm 分支。
+    const assignment = await assignmentOrNotFound(params.assignmentId);
     try {
-      await commands.orderDisputeRework(params.assignmentId);
+      await getServerAuditLog().runAudited(
+        [
+          disputeAuditEntry(
+            user,
+            "dispute.orderRework",
+            { type: "user", id: assignment.workerId },
+            params.assignmentId,
+          ),
+        ],
+        () => commands.orderDisputeRework(params.assignmentId),
+      );
     } catch (error) {
       const errorName = error instanceof Error ? error.name : undefined;
       if (errorName === "DisputeStateError") {
@@ -776,14 +871,31 @@ export async function action({ request, params }: Route.ActionArgs) {
         { status: 400 },
       );
     }
-    const assignment = await getServerRepository().getAssignment(
-      params.assignmentId,
-    );
-    if (assignment === undefined) {
-      throw data(null, { status: 404 });
-    }
+    const assignment = await assignmentOrNotFound(params.assignmentId);
+    // 数据主体按发单方实际类型（#3101 的 sandcastle:decided）：组织发布
+    // 的 Job（publishedBy 有值，ADR 0007）里 assignment.requesterId 是
+    // Organization id，写 organization；个人单写 user。Job 走命令门面
+    // 读（路由不直接 repo.getJob，约定见 conventions.test.ts）；对
+    // Operator 返回整个 Job，publishedBy 不在裁剪之列。缺了按个人单落
+    // （Assignment 存在时 Job 不会缺，防御不 500）。
+    const job = await commands.getJob(assignment.jobId);
+    const subject: AuditSubject =
+      job?.publishedBy === undefined
+        ? { type: "user", id: assignment.requesterId }
+        : { type: "organization", id: assignment.requesterId };
     try {
-      await commands.revokeBadFaithFlag(assignment.requesterId, reason.text);
+      await getServerAuditLog().runAudited(
+        [
+          disputeAuditEntry(
+            user,
+            "badFaithFlag.revoke",
+            subject,
+            params.assignmentId,
+            reason.text,
+          ),
+        ],
+        () => commands.revokeBadFaithFlag(assignment.requesterId, reason.text),
+      );
     } catch (error) {
       const errorName = error instanceof Error ? error.name : undefined;
       if (errorName === "BadFaithFlagStateError") {
@@ -855,17 +967,31 @@ export async function action({ request, params }: Route.ActionArgs) {
     }
     badFaithReason = parsed.text;
   }
+  // 审计（#3238）：数据主体是该单 Worker；带 badFaith 勾选时 core 在
+  // 同一步里打 Flag，审计仍只写 submitVerdict 一条（不新增动作码）。
+  const assignment = await assignmentOrNotFound(params.assignmentId);
   try {
-    await commands.submitDisputeVerdict(params.assignmentId, {
-      kind,
-      workerBps,
-      // 勾选才带标记：core 在同一步里写裁决与 flag 事件，理由再校验一次
-      //（同一上限；路由层的 parseStrictText 已先挡一遍），不合法时不写
-      // 任何东西。
-      ...(badFaithReason === undefined
-        ? {}
-        : { badFaith: { reason: badFaithReason } }),
-    });
+    await getServerAuditLog().runAudited(
+      [
+        disputeAuditEntry(
+          user,
+          "dispute.submitVerdict",
+          { type: "user", id: assignment.workerId },
+          params.assignmentId,
+        ),
+      ],
+      () =>
+        commands.submitDisputeVerdict(params.assignmentId, {
+          kind,
+          workerBps,
+          // 勾选才带标记：core 在同一步里写裁决与 flag 事件，理由再校验一次
+          //（同一上限；路由层的 parseStrictText 已先挡一遍），不合法时不写
+          // 任何东西。
+          ...(badFaithReason === undefined
+            ? {}
+            : { badFaith: { reason: badFaithReason } }),
+        }),
+    );
   } catch (error) {
     // 映射按 error.name 判断、不用 instanceof：测试 resetModules 后 class
     // 不是同一个（写法同 requester.jobs.$jobId）。DisputeVerdictError 是
