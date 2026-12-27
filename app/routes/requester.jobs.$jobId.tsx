@@ -54,6 +54,8 @@ import type { Route } from "./+types/requester.jobs.$jobId";
 
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
+import type { AuditAction, AuditEntry } from "../core/audit-log";
+import { getServerAuditLog } from "../core/audit-log.server";
 import {
   currentAssignmentForJob,
   isReopenEndInvalidError,
@@ -1921,6 +1923,46 @@ function claimConflictReason(
   );
 }
 
+// ---- 审计补写（#3105，Audit Log 8/11）：Member 以组织身份对 Worker 的
+// 操作（重新放出 / 评分 / 交终裁 / 打回 / 发起质保 / 发起质保 Dispute）
+// 成功后补写一条审计（ADR 0027）：actor 是当前登录的用户，数据主体是
+// Assignment 的 Worker，对象是这条 Assignment，范围是该 Organization，
+// 理由不随操作填写。命令先跑（runAudited 先 fn 后算条目并校验），命令
+// 抛错即不写——被拒 / 409 的 intent 天然不落审计。个人单（onBehalfOf
+// 为空）不写，也不为它开事务。
+
+/** Organization 名下的操作：包住命令调用，成功后按 orgId 计算审计条目；
+ *  个人单直接跑命令，不碰审计存储。orgId 以参数传给回调，避免闭包里
+ *  string | undefined 的收窄问题。 */
+function auditedIfOrg<T>(
+  onBehalfOf: string | undefined,
+  entriesFor: (orgId: string) => readonly AuditEntry[],
+  fn: () => Promise<T>,
+): Promise<T> {
+  if (onBehalfOf === undefined) {
+    return fn();
+  }
+  return getServerAuditLog().runAudited(() => entriesFor(onBehalfOf), fn);
+}
+
+/** 对 Worker（数据主体）的 Assignment（对象）的一次操作。 */
+function workerAuditEntry(
+  actorUserId: string,
+  action: AuditAction,
+  workerId: string,
+  assignmentId: string,
+  orgId: string,
+): AuditEntry {
+  return {
+    actor: { kind: "user", userId: actorUserId },
+    action,
+    subject: { type: "user", id: workerId },
+    object: { type: "assignment", id: assignmentId },
+    scopeOrganizationId: orgId,
+    reason: null,
+  };
+}
+
 export async function action({ request, params }: Route.ActionArgs) {
   // 跨站 POST 不能动状态、不能记账：先挡来源再读会话。403 要 throw 交给
   // root ErrorBoundary：return 裸 Response 会变成 actionData（#226）。
@@ -2165,8 +2207,26 @@ export async function action({ request, params }: Route.ActionArgs) {
       }
       newEnd = parsed;
     }
+    // No-show 的 Withdrawal 不算 Abandonment，原记录仍是当前 Assignment，
+    // 作为审计的对象；快照里找不到就不写条目（空数组）。
+    const original = currentAssignmentForJob(assignments, job.id);
     try {
-      await commands.reopenAfterNoShow(job.id, { onBehalfOf }, newEnd);
+      await auditedIfOrg(
+        onBehalfOf,
+        (orgId) =>
+          original === undefined
+            ? []
+            : [
+                workerAuditEntry(
+                  user.id,
+                  "noShow.reopen",
+                  original.workerId,
+                  original.id,
+                  orgId,
+                ),
+              ],
+        () => commands.reopenAfterNoShow(job.id, { onBehalfOf }, newEnd),
+      );
       return redirect(`/requester/jobs/${params.jobId}`);
     } catch (error) {
       // 延长目标越界（早于当前结束时间、超原结束 + 12 小时上限，#2705
@@ -2244,7 +2304,19 @@ export async function action({ request, params }: Route.ActionArgs) {
     try {
       // onBehalfOf 时命令层把 raterId 解析成 orgId（写库的 raterId 与
       // Assignment 的 requesterId 一致），个人单 undefined 行为不变。
-      await commands.rateWorker(assignment.id, Number(score), { onBehalfOf });
+      await auditedIfOrg(
+        onBehalfOf,
+        (orgId) => [
+          workerAuditEntry(
+            user.id,
+            "worker.rate",
+            assignment.workerId,
+            assignment.id,
+            orgId,
+          ),
+        ],
+        () => commands.rateWorker(assignment.id, Number(score), { onBehalfOf }),
+      );
       return redirect(`/requester/jobs/${params.jobId}`);
     } catch (error) {
       // Rating 被拒（app/core/rating.ts 的错误码）映射：查无此单 / 不是
@@ -2378,7 +2450,19 @@ export async function action({ request, params }: Route.ActionArgs) {
       // 归属由 Core 比对 requesterId（ADR 0007：onBehalfOf 时是 orgId）；
       // escalate 不动钱、不记账，escalatedAt / escalatedBy 留痕留给
       // Operator 终裁页的票。
-      await commands.escalateDispute(assignment.id, { onBehalfOf });
+      await auditedIfOrg(
+        onBehalfOf,
+        (orgId) => [
+          workerAuditEntry(
+            user.id,
+            "dispute.escalate",
+            assignment.workerId,
+            assignment.id,
+            orgId,
+          ),
+        ],
+        () => commands.escalateDispute(assignment.id, { onBehalfOf }),
+      );
       return redirect(`/requester/jobs/${params.jobId}`);
     } catch (error) {
       // 映射按 error.name 判断、不用 instanceof：测试 resetModules 后
@@ -2440,10 +2524,23 @@ export async function action({ request, params }: Route.ActionArgs) {
       // 类型的 contentType 由 Core 在 put 前过白名单（#1402）。ADR 0004：
       // 打回不动账本，只有 Acceptance 时才把钱从 SECURED 转到 PAYABLE。
       const lang = await getLang(request);
-      await commands.reject(
-        assignment.id,
-        { reason: { text: parsed.reason, lang }, photos: parsed.photos },
-        { onBehalfOf },
+      await auditedIfOrg(
+        onBehalfOf,
+        (orgId) => [
+          workerAuditEntry(
+            user.id,
+            "assignment.reject",
+            assignment.workerId,
+            assignment.id,
+            orgId,
+          ),
+        ],
+        () =>
+          commands.reject(
+            assignment.id,
+            { reason: { text: parsed.reason, lang }, photos: parsed.photos },
+            { onBehalfOf },
+          ),
       );
       return redirect(`/requester/jobs/${params.jobId}`);
     } catch (error) {
@@ -2490,10 +2587,23 @@ export async function action({ request, params }: Route.ActionArgs) {
       // 说明记原文与原文语言（LocalizedText，#5）：lang 取当前界面语言。
       // 不动钱、不记账（ADR 0004：质保只是期限，不扣 Retention）。
       const lang = await getLang(request);
-      await commands.raiseWarrantyClaim(
-        assignment.id,
-        { text: parsed.text, lang },
-        { onBehalfOf },
+      await auditedIfOrg(
+        onBehalfOf,
+        (orgId) => [
+          workerAuditEntry(
+            user.id,
+            "warrantyClaim.raise",
+            assignment.workerId,
+            assignment.id,
+            orgId,
+          ),
+        ],
+        () =>
+          commands.raiseWarrantyClaim(
+            assignment.id,
+            { text: parsed.text, lang },
+            { onBehalfOf },
+          ),
       );
       return redirect(`/requester/jobs/${params.jobId}`);
     } catch (error) {
@@ -2605,10 +2715,23 @@ export async function action({ request, params }: Route.ActionArgs) {
       // Dispute 都由 Core 按当前数据判定。照片 put 在 Core 里做，路由不
       // 调 photo-store；发起不改 Claim / Assignment 状态、不动账本
       //（#432 决定 2A）。
-      await commands.raiseWarrantyDispute(
-        parsed.value.claimId,
-        { statement: parsed.value.statement, photos: parsed.value.photos },
-        { onBehalfOf },
+      await auditedIfOrg(
+        onBehalfOf,
+        (orgId) => [
+          workerAuditEntry(
+            user.id,
+            "warrantyDispute.raise",
+            targetClaim.workerId,
+            targetClaim.assignmentId,
+            orgId,
+          ),
+        ],
+        () =>
+          commands.raiseWarrantyDispute(
+            parsed.value.claimId,
+            { statement: parsed.value.statement, photos: parsed.value.photos },
+            { onBehalfOf },
+          ),
       );
       return redirect(`/requester/jobs/${params.jobId}`);
     } catch (error) {

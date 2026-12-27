@@ -22,6 +22,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { InMemoryAuditLog } from "../core/audit-log";
 import type { OperatorPermission } from "../core/ports";
 import { MAX_PAYMENT_LIMIT_CENTS } from "../core/payment-limit";
 import {
@@ -52,8 +53,36 @@ import * as route from "./requester.organizations.$orgId.members";
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
 vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
 
+// #3105（Audit Log 8/11）：成员页审计断言用内存实现（不连库，写法同
+// operator.audit-log.test.ts 的 vi.hoisted state）。tick 递进让每条记录
+// 发生时刻互不相同，与 PG 单条 INSERT 里 now() 全行相同对齐。
+const auditState = vi.hoisted(() => {
+  const NOW_MS = Date.parse("2026-12-27T05:00:00Z");
+  return {
+    nowMs: NOW_MS,
+    audit: undefined as InstanceType<typeof InMemoryAuditLog> | undefined,
+    tick: 0,
+  };
+});
+
+vi.mock("../core/audit-log.server", async () => {
+  const { InMemoryAuditLog } = await import("../core/audit-log");
+  return {
+    getServerAuditLog: () =>
+      (auditState.audit ??= new InMemoryAuditLog({
+        now: () => new Date(auditState.nowMs + auditState.tick++ * 1000),
+      })),
+  };
+});
+
 beforeEach(() => {
   resetWorkerRouteState();
+  // 每个用例一份全新审计：单例不能等 getServerAuditLog 首次调用才创建
+  //（mock 里的 ??= 与这里共用同一份，写法同 operator.audit-log.test.ts）。
+  auditState.tick = 0;
+  auditState.audit = new InMemoryAuditLog({
+    now: () => new Date(auditState.nowMs + auditState.tick++ * 1000),
+  });
 });
 
 async function loadRoute() {
@@ -1420,4 +1449,209 @@ describe("/requester/organizations/:orgId/members action：上限表单的恶意
       expect(await limitOf(org.id, "requester-member")).toBe(30_000);
     },
   );
+});
+
+// #3105（Audit Log 8/11）：成员页 4 个写操作成功后各写一条审计，范围是
+// 本 Organization、理由一律留空（ADR 0027「记什么」：Organization Role
+// 变更与 Member 以组织身份的操作都要记）；被拒不写。正例比对完整字段。
+describe("/requester/organizations/:orgId/members action：审计（#3105）", () => {
+  function auditList() {
+    return auditState.audit!.list({}, { page: 1, pageSize: 50 });
+  }
+
+  it("管理员加成员：写 1 条 organizationMember.add，数据主体是被加成员，对象与范围都是本组织", async () => {
+    const { action, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = dataOf(
+      await action(actionArgs(org.id, addForm("+64210000012"), { cookie })),
+    );
+
+    expect(result.data).toEqual({ added: true });
+    const { rows, total } = await auditList();
+    expect(total).toBe(1);
+    expect(rows[0]).toMatchObject({
+      actor: { kind: "user", userId: "requester-1" },
+      action: "organizationMember.add",
+      subject: { type: "user", id: "requester-outsider" },
+      object: { type: "organization", id: org.id },
+      scopeOrganizationId: org.id,
+      reason: null,
+    });
+    expect(rows[0].occurredAt).toBeInstanceOf(Date);
+  });
+
+  it("被拒的加人（已是成员 409、非管理员 403、手机号未注册 404）：一条都不写", async () => {
+    const { action, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const adminCookie = await commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+
+    const already = dataOf(
+      await action(
+        actionArgs(org.id, addForm("+64210000011"), { cookie: adminCookie }),
+      ),
+    );
+    expect(already.init?.status).toBe(409);
+    const outsiderCookie = await commitLogin(
+      new Request("http://x/"),
+      "requester-outsider",
+    );
+    const forbidden = dataOf(
+      await action(
+        actionArgs(org.id, addForm("+64210000002"), { cookie: outsiderCookie }),
+      ),
+    );
+    expect(forbidden.init?.status).toBe(403);
+    const unregistered = dataOf(
+      await action(
+        actionArgs(org.id, addForm("+6499999999"), { cookie: adminCookie }),
+      ),
+    );
+    expect(unregistered.init?.status).toBe(404);
+
+    expect(await memberCount(org.id)).toBe(2);
+    const { rows, total } = await auditList();
+    expect(total).toBe(0);
+    expect(rows).toEqual([]);
+  });
+
+  it("管理员移除成员：写 1 条 organizationMember.remove，数据主体是被移成员", async () => {
+    const { action, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = dataOf(
+      await action(
+        actionArgs(org.id, removeForm("requester-member"), { cookie }),
+      ),
+    );
+
+    expect(result.data).toEqual({ removed: true });
+    const { rows, total } = await auditList();
+    expect(total).toBe(1);
+    expect(rows[0]).toMatchObject({
+      actor: { kind: "user", userId: "requester-1" },
+      action: "organizationMember.remove",
+      subject: { type: "user", id: "requester-member" },
+      object: { type: "organization", id: org.id },
+      scopeOrganizationId: org.id,
+      reason: null,
+    });
+  });
+
+  it("被拒的移除（成员不存在 404、非管理员 403）：一条都不写", async () => {
+    const { action, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const adminCookie = await commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+
+    const missing = dataOf(
+      await action(
+        actionArgs(org.id, removeForm("requester-nobody"), {
+          cookie: adminCookie,
+        }),
+      ),
+    );
+    expect(missing.init?.status).toBe(404);
+    const memberCookie = await commitLogin(
+      new Request("http://x/"),
+      "requester-member",
+    );
+    const forbidden = dataOf(
+      await action(
+        actionArgs(org.id, removeForm("requester-1"), { cookie: memberCookie }),
+      ),
+    );
+    expect(forbidden.init?.status).toBe(403);
+
+    expect(await memberCount(org.id)).toBe(2);
+    expect((await auditList()).total).toBe(0);
+  });
+
+  it("管理员设上限：写 1 条 organizationMember.setLimit，数据主体是该成员", async () => {
+    const { action, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = dataOf(
+      await action(
+        actionArgs(org.id, setLimitForm("requester-member", "500"), { cookie }),
+      ),
+    );
+
+    expect(result.data).toEqual({ limitSet: true });
+    const { rows, total } = await auditList();
+    expect(total).toBe(1);
+    expect(rows[0]).toMatchObject({
+      actor: { kind: "user", userId: "requester-1" },
+      action: "organizationMember.setLimit",
+      subject: { type: "user", id: "requester-member" },
+      object: { type: "organization", id: org.id },
+      scopeOrganizationId: org.id,
+      reason: null,
+    });
+  });
+
+  it("管理员撤销上限：写 1 条 organizationMember.revokeLimit，数据主体是该成员", async () => {
+    const { action, commitLogin } = await loadRoute();
+    const org = await seedOrgWithLimit();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = dataOf(
+      await action(
+        actionArgs(org.id, revokeLimitForm("requester-member"), { cookie }),
+      ),
+    );
+
+    expect(result.data).toEqual({ limitRevoked: true });
+    const { rows, total } = await auditList();
+    expect(total).toBe(1);
+    expect(rows[0]).toMatchObject({
+      actor: { kind: "user", userId: "requester-1" },
+      action: "organizationMember.revokeLimit",
+      subject: { type: "user", id: "requester-member" },
+      object: { type: "organization", id: org.id },
+      scopeOrganizationId: org.id,
+      reason: null,
+    });
+  });
+
+  it("被拒的上限操作（非管理员 403、上限不合法 400）：一条都不写", async () => {
+    const { action, commitLogin } = await loadRoute();
+    const org = await seedOrgWithLimit();
+    const adminCookie = await commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+
+    const invalid = dataOf(
+      await action(
+        actionArgs(org.id, setLimitForm("requester-member", "0"), {
+          cookie: adminCookie,
+        }),
+      ),
+    );
+    expect(invalid.init?.status).toBe(400);
+    const memberCookie = await commitLogin(
+      new Request("http://x/"),
+      "requester-member",
+    );
+    const forbidden = dataOf(
+      await action(
+        actionArgs(org.id, setLimitForm("requester-member", "500"), {
+          cookie: memberCookie,
+        }),
+      ),
+    );
+    expect(forbidden.init?.status).toBe(403);
+
+    expect(await limitOf(org.id, "requester-member")).toBe(30_000);
+    expect((await auditList()).total).toBe(0);
+  });
 });

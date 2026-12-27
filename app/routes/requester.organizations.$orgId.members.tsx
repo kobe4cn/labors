@@ -27,6 +27,8 @@ import type { Route } from "./+types/requester.organizations.$orgId.members";
 
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
+import type { AuditAction, AuditEntry } from "../core/audit-log";
+import { getServerAuditLog } from "../core/audit-log.server";
 import {
   getServerMarketplace,
   getServerOrganizations,
@@ -60,6 +62,27 @@ export type MembersActionData = {
   limitAdmin?: true;
   limitFailed?: true;
 };
+
+/**
+ * 成员操作的一条审计条目（#3105，ADR 0027）：操作人是当前用户，数据
+ * 主体是被操作的成员，对象与范围都是本 Organization；理由一律留空
+ *（上限值属于业务数据，不复制进审计）。4 个写操作共用。
+ */
+function memberAuditEntry(
+  actorUserId: string,
+  action: AuditAction,
+  memberUserId: string,
+  orgId: string,
+): AuditEntry {
+  return {
+    actor: { kind: "user", userId: actorUserId },
+    action,
+    subject: { type: "user", id: memberUserId },
+    object: { type: "organization", id: orgId },
+    scopeOrganizationId: orgId,
+    reason: null,
+  };
+}
 
 /**
  * 上限表单值（元）换成命令要的分数字符串（#2181）：limit 键必须恰好
@@ -134,19 +157,44 @@ export async function action({ request, params }: Route.ActionArgs) {
     getServerOrganizations(),
   );
   if (intent === "setLimit" || intent === "revokeLimit") {
-    return limitAction(commands, intent, params.orgId, form);
+    return limitAction(commands, user.id, intent, params.orgId, form);
   }
   try {
     if (intent === "add") {
       // 手机号按不可信原样传给命令层：normalizePhone 在 core 里拒绝非字符串
       // （含 File）、控制字符、全角近形等一切不合法输入，路由层不写第二份校验。
-      await commands.addOrganizationMember(params.orgId, form.get("phone"));
+      // 成功后与成员写入同一事务补写审计（#3105）：被加成员的 userId 从
+      // 命令返回的 OrganizationMember 取，entries 写成回调；命令抛错时
+      // runAudited 不写审计、错误原样冒出。
+      await getServerAuditLog().runAudited(
+        (member) => [
+          memberAuditEntry(
+            user.id,
+            "organizationMember.add",
+            member.userId,
+            params.orgId,
+          ),
+        ],
+        () => commands.addOrganizationMember(params.orgId, form.get("phone")),
+      );
       return data<MembersActionData>({ added: true });
     }
     // 移除成员：userId 同样按不可信原样传给命令层，isPlausibleUserId
     // 在那里挡下非字符串与形状非法的值（403），路由层不写第二份校验。
     const userId = form.get("userId");
-    await commands.removeOrganizationMember(params.orgId, userId);
+    // 移除与审计同一事务（#3105）：entries 在命令成功后才求值，被拒的
+    // 移除不写审计（userId 形状非法时命令层先抛，走不到写条目）。
+    await getServerAuditLog().runAudited(
+      () => [
+        memberAuditEntry(
+          user.id,
+          "organizationMember.remove",
+          String(userId),
+          params.orgId,
+        ),
+      ],
+      () => commands.removeOrganizationMember(params.orgId, userId),
+    );
     // 管理员移除了自己：已不是成员，留在本页 loader 重新校验只会落到
     // 403 错误页，改回「我的 Organization」列表（#2311 代理验收）。
     if (userId === user.id) {
@@ -190,10 +238,13 @@ export async function action({ request, params }: Route.ActionArgs) {
  * 非管理员 403、目标不是 Member 404 → limitFailed（同一句提示，状态码
  * 照实返回）；400 时按 intent 分开——设上限的 400 是值非法 / 超出上下
  * 界（limitInvalid，金额格式文案），撤销不读金额，400 只可能是目标为
- * 管理员（limitAdmin，#2316 代理验收，不用金额格式文案）。失败都不写库。
+ * 管理员（limitAdmin，#2316 代理验收，不用金额格式文案）。失败都不写库
+ * 也不写审计（#3105：审计与上限写入同一事务，entries 在命令成功后才
+ * 求值）。actorUserId 是 requireRole 取到的当前用户 id（操作人）。
  */
 async function limitAction(
   commands: ReturnType<typeof commandsFor>,
+  actorUserId: string,
   intent: "setLimit" | "revokeLimit",
   orgId: string,
   form: FormData,
@@ -205,10 +256,30 @@ async function limitAction(
       // 命令层先查管理员权限再校验上限，非管理员拿非法值只得 403，不先
       // 回 400 暴露格式与上下界（#2316 代理验收）。
       const cents = limitCentsFromForm(form) ?? "";
-      await commands.setOrganizationMemberPaymentLimit(orgId, userId, cents);
+      await getServerAuditLog().runAudited(
+        () => [
+          memberAuditEntry(
+            actorUserId,
+            "organizationMember.setLimit",
+            String(userId),
+            orgId,
+          ),
+        ],
+        () => commands.setOrganizationMemberPaymentLimit(orgId, userId, cents),
+      );
       return data<MembersActionData>({ limitSet: true });
     }
-    await commands.revokeOrganizationMemberPaymentLimit(orgId, userId);
+    await getServerAuditLog().runAudited(
+      () => [
+        memberAuditEntry(
+          actorUserId,
+          "organizationMember.revokeLimit",
+          String(userId),
+          orgId,
+        ),
+      ],
+      () => commands.revokeOrganizationMemberPaymentLimit(orgId, userId),
+    );
     return data<MembersActionData>({ limitRevoked: true });
   } catch (error) {
     const status = thrownDataStatus(error);
