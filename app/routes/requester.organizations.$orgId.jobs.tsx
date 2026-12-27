@@ -23,9 +23,11 @@ import { getLang } from "../i18n/lang.server";
 import { DataTable, type DataTableColumn } from "../ui/data-table";
 import { EmptyState } from "../ui/empty-state";
 import { ClipboardList } from "../ui/icons";
+import { Card } from "../ui/card";
 import { Money } from "../ui/money";
 import { PageHeader } from "../ui/page-header";
 import { StatusBadge } from "../ui/status-badge";
+import { AmountRows } from "../requester/amount-rows";
 import { requesterStatusKey } from "../requester/status-label";
 
 /** loader 下发给组件的行（timeWindow 已在服务端格式化成展示串）。 */
@@ -73,7 +75,7 @@ export function meta({ loaderData }: Route.MetaArgs) {
   ];
 }
 
-/** 标题列：链接到 Job 详情页。 */
+/** 标题列 / 卡片标题：链接到 Job 详情页。 */
 function TitleLink({ row }: { row: OrgJobRow }) {
   return (
     <Link
@@ -134,12 +136,44 @@ export default function OrganizationJobsPage() {
         description={t(lang, "organizations.jobs.description")}
       />
       {rows.length > 0 ? (
-        <DataTable
-          columns={columns}
-          rows={rows}
-          getRowKey={(row) => row.id}
-          empty={null}
-        />
+        <>
+          {/* PC 表格（md: 以上）；手机不渲染可见表格，转成下面的卡片
+              列表（R5-16）：价格列在窄屏要横滚才看得到、标题被挤成
+              一字一行，卡片写法同 requester.jobs 的表格 / 卡片切换。 */}
+          <div className="hidden md:block">
+            <DataTable
+              columns={columns}
+              rows={rows}
+              getRowKey={(row) => row.id}
+              empty={null}
+            />
+          </div>
+          {/* 手机卡片：标题（链到详情页）独占整行、状态徽章另起一行
+              （浏览器验收：标题与徽章同排时窄屏仍被挤成两行），时间
+              窗口、Job 价格与 Service Fee 两行收尾；字段与表格五列
+              一一对应。 */}
+          <ul className="flex flex-col gap-3 md:hidden">
+            {rows.map((row) => (
+              <li key={row.id}>
+                <Card>
+                  <p className="break-words">
+                    <TitleLink row={row} />
+                  </p>
+                  <div className="mt-1">
+                    <StatusBadge
+                      status={row.status}
+                      label={t(lang, requesterStatusKey(row.status, row.isDelivery))}
+                    />
+                  </div>
+                  <p className="mt-1 text-sm tabular-nums text-muted-foreground">
+                    {row.timeWindow}
+                  </p>
+                  <AmountRows row={row} lang={lang} className="mt-2 text-sm" />
+                </Card>
+              </li>
+            ))}
+          </ul>
+        </>
       ) : (
         <EmptyState
           icon={<ClipboardList size={24} />}
