@@ -21,11 +21,11 @@ auditLogContract("InMemoryAuditLog", async () => {
 });
 
 // exclusive 在 runAudited 里改取事务级锁（#3267）后，内存实现要与 PG 的
-// 新行为一致：runAudited 里调 exclusive 照常执行、审计照常追加，不再
-// 有「环境事务里拒绝调用」的分支。内存实现没有环境事务（runAudited 只
-// 保留顺序语义），PG 的「同一环境事务只拿一把锁」（换 key 抛错）无从
-// 模拟，也不模拟——锁的串行由每个 key 的 promise 链保证。
-describe("InMemoryAuditLog.runAudited 里调 exclusive（#3267）", () => {
+// 新行为一致：runAudited 开内存环境作用域（in-memory-ambient.ts），
+// exclusive 在里面同 key 重入照常执行、换 key 抛与 PG 逐字相同的错误
+//（一个事务只拿一把锁；#3270 落实 #3267 审核追加的要求）；作用域外
+// 不受影响，锁的串行照旧由每个 key 的 promise 链保证。
+describe("InMemoryAuditLog.runAudited 里调 exclusive（#3267、#3270）", () => {
   const entries = (): AuditEntry[] => [
     {
       actor: { kind: "user", userId: "operator-1" },
@@ -50,7 +50,7 @@ describe("InMemoryAuditLog.runAudited 里调 exclusive（#3267）", () => {
     expect(rows[0]!.action).toBe("payoutLine.recordResult");
   });
 
-  it("同 key 先后两次再拿、换 key 先后各一次：都照常执行，审计只随成功的 runAudited 追加", async () => {
+  it("runAudited 里同 key 重入照常执行：两次都跑，不自己等自己，审计随成功的 runAudited 追加", async () => {
     const clock = new FakeClock(new Date("2026-03-01T09:00:00.000Z"));
     const log = new InMemoryAuditLog(clock);
     const repo = new InMemoryRepository();
@@ -62,14 +62,62 @@ describe("InMemoryAuditLog.runAudited 里调 exclusive（#3267）", () => {
       await repo.exclusive("payout", async () => {
         ran.push("payout-2");
       });
-      await repo.exclusive("advance", async () => {
-        ran.push("advance");
-      });
       return "done";
     });
-    expect(ran).toEqual(["payout-1", "payout-2", "advance"]);
+    expect(ran).toEqual(["payout-1", "payout-2"]);
     expect((await log.list({}, { page: 1, pageSize: 10 })).total).toBe(1);
-    // fn 抛错不追加：内存实现的顺序语义与 PG 的回滚对应
+  });
+
+  it("runAudited 里换另一个 key 抛错，文案与 PG 逐字相同；审计不追加", async () => {
+    const clock = new FakeClock(new Date("2026-03-01T09:00:00.000Z"));
+    const log = new InMemoryAuditLog(clock);
+    const repo = new InMemoryRepository();
+    const ran: string[] = [];
+    await expect(
+      log.runAudited(entries, async () => {
+        await repo.exclusive("payout", async () => {
+          ran.push("payout");
+        });
+        await repo.exclusive("advance", async () => {
+          ran.push("advance");
+        });
+        return "never";
+      }),
+    ).rejects.toThrow(
+      "同一环境事务只能拿一把 exclusive 锁：已持有 payout，又请求 advance",
+    );
+    // 第一把锁里的 fn 已跑的部分照旧（内存没有事务可回滚），但换 key 的
+    // 调用没跑、审计不随失败的 runAudited 追加。
+    expect(ran).toEqual(["payout"]);
+    expect((await log.list({}, { page: 1, pageSize: 10 })).total).toBe(0);
+  });
+
+  it("runAudited 外先后拿两个 key 照常执行；作用域不漏到后面的 runAudited", async () => {
+    const clock = new FakeClock(new Date("2026-03-01T09:00:00.000Z"));
+    const log = new InMemoryAuditLog(clock);
+    const repo = new InMemoryRepository();
+    const ran: string[] = [];
+    await repo.exclusive("payout", async () => {
+      ran.push("payout");
+    });
+    await repo.exclusive("advance", async () => {
+      ran.push("advance");
+    });
+    expect(ran).toEqual(["payout", "advance"]);
+    // 上面一轮 runAudited 抛错只影响那一轮：新开一轮又能拿第一把锁
+    await expect(
+      log.runAudited(entries, () =>
+        repo.exclusive("payout", async () => "again"),
+      ),
+    ).resolves.toBe("again");
+    expect((await log.list({}, { page: 1, pageSize: 10 })).total).toBe(1);
+  });
+
+  it("runAudited 的 fn 抛错：审计不追加，错误原样冒出", async () => {
+    const clock = new FakeClock(new Date("2026-03-01T09:00:00.000Z"));
+    const log = new InMemoryAuditLog(clock);
+    const repo = new InMemoryRepository();
+    const ran: string[] = [];
     await expect(
       log.runAudited(entries, async () => {
         await repo.exclusive("payout", async () => {
@@ -78,8 +126,8 @@ describe("InMemoryAuditLog.runAudited 里调 exclusive（#3267）", () => {
         throw new Error("exclusive 的 fn 失败");
       }),
     ).rejects.toThrow("exclusive 的 fn 失败");
-    expect(ran).toEqual(["payout-1", "payout-2", "advance", "boom"]);
-    expect((await log.list({}, { page: 1, pageSize: 10 })).total).toBe(1);
+    expect(ran).toEqual(["boom"]);
+    expect((await log.list({}, { page: 1, pageSize: 10 })).total).toBe(0);
   });
 });
 

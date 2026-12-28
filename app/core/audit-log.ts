@@ -1,4 +1,5 @@
 import type { Clock } from "./ports";
+import { runInMemoryAmbient } from "./in-memory-ambient";
 
 /**
  * Audit Log（#3098，ADR 0027「Audit Log」，GLOSSARY「Audit Log」）：平台
@@ -279,7 +280,9 @@ export interface AuditLogListResult {
  * 也可以是拿到业务结果再算条目的回调，回调返回 [] 时不写审计；PG 实现
  * 里业务写与审计行同一事务提交（ADR 0027「存储」），内存实现在 fn 成功
  * 后追加。已处在环境事务里再调 runAudited 直接抛错（只有 PG 有环境
- * 事务，内存实现不模拟）。
+ * 事务，内存实现不模拟嵌套）；内存实现在内存环境作用域里跑 fn
+ *（in-memory-ambient.ts），exclusive 在里面同 key 重入照常执行、换
+ * key 抛错，与 PG 一致。
  */
 export interface AuditLog {
   record(entries: readonly AuditEntry[]): Promise<void>;
@@ -386,7 +389,9 @@ function compareDesc(a: AuditRecord, b: AuditRecord): number {
  * 校验后一次写入；发生时刻取注入时钟的 now()——一次 record 里多条共用
  * 同一时刻，与 PG 单条 INSERT 里 now() 全行相同一致。runAudited 只保留
  * 「成功后追加、抛错不追加」的顺序语义：内存里没有事务可回滚，不模拟
- * PG 的回滚与嵌套拒绝。
+ * PG 的回滚与嵌套拒绝；fn 在内存环境作用域里跑（in-memory-ambient.ts），
+ * exclusive 在里面同 key 重入照常执行、换 key 抛错，与 PG 的环境事务
+ * 一致。
  */
 export class InMemoryAuditLog implements AuditLog {
   private readonly records: AuditRecord[] = [];
@@ -418,8 +423,10 @@ export class InMemoryAuditLog implements AuditLog {
     fn: () => Promise<T>,
   ): Promise<T> {
     // 业务回调先跑：条目在 fn 返回之后再求值（fn 产生的结果，如新分配
-    // 的 id，可以直接进审计条目）并校验；fn 抛错时不追加、错误原样冒出
-    const result = await fn();
+    // 的 id，可以直接进审计条目）并校验；fn 抛错时不追加、错误原样冒出。
+    // fn 在内存环境作用域里跑（#3270）：exclusive 在里面同 key 重入、
+    // 换 key 抛错，与 PG 的环境事务一致（见 in-memory-ambient.ts）。
+    const result = await runInMemoryAmbient(fn);
     const resolved = typeof entries === "function" ? entries(result) : entries;
     await this.record(resolved);
     return result;

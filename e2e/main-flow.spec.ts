@@ -19309,6 +19309,127 @@ test.describe.serial("主链路", () => {
     ]);
   });
 
+  // #3270（票面验收标准 1、2，Browser check 沉淀）：登记页作废失败的网关
+  // 退款，与业务同一事务补写审计，「Audit log」页可查。夹具同 #2371：
+  // publishE2eJob + cancelE2eJob 留下 Service Fee 退款分录，直写一笔
+  // 25 小时前发出、failed 的平台退款。finance（operator-1，沿用上一步
+  // 会话）在登记页填原因作废 → audit_log 恰好 +1（expect.poll）→ 从外壳
+  // 导航进审计页，对象为这张 Job 的「Gateway refund voided」一行：操作人
+  // Operator 1、范围 Platform、理由同表单。个人单的数据主体是 Requester 1，
+  // Organization 单（publishedBy 补成 requester-1，写法同 #2263）是该
+  // Organization。
+  test("退款登记页作废失败退款补写审计：个人单数据主体是 Requester 1、Organization 单是该 Organization（#3270）", async () => {
+    const page = operatorPage!;
+    const voidAndCheckAudit = async (
+      job: Awaited<ReturnType<typeof publishE2eJob>>,
+      expectedSubject: string,
+      reason: string,
+    ) => {
+      const feeEntry = (await repo.listLedgerEntries()).find(
+        (entry) => entry.jobId === job.id && entry.memo === "Refund Service Fee",
+      );
+      if (feeEntry === undefined) {
+        throw new Error("夹具缺少 Service Fee 退款分录");
+      }
+      const refundId = `re_e2e3270_${job.id}`;
+      const at = new Date(Date.now() - 25 * 60 * 60 * 1000);
+      await repo.recordGatewayRefund({
+        ledgerEntryId: feeEntry.id,
+        jobId: job.id,
+        paymentIntentId: "pi_e2e3270",
+        amount: assertCents(feeEntry.amount),
+        reference: refundId,
+        createdAt: at,
+      });
+      await repo.recordGatewayRefundEvent({
+        refundId,
+        paymentIntentId: "pi_e2e3270",
+        amount: assertCents(feeEntry.amount),
+        origin: "platform",
+        status: "failed",
+        at,
+      });
+
+      await page.goto(`/operator/jobs/${job.id}`);
+      await page.getByRole("link", { name: "Register external refunds" }).click();
+      await expect(page).toHaveURL(
+        new RegExp(`/operator/jobs/${job.id}/refunds$`),
+      );
+      const failedCard = page
+        .getByRole("heading", { level: 2, name: "Failed refunds" })
+        .locator("..");
+      const row = failedCard.locator("tbody tr").filter({ hasText: refundId });
+      await expect(row).toHaveCount(1);
+      const before = await auditLogCount();
+      await row.getByRole("button", { name: "Void and re-dispatch" }).click();
+      const dialog = page.getByRole("dialog");
+      await expect(dialog).toBeVisible();
+      await dialog.getByRole("textbox", { name: "Reason" }).fill(reason);
+      await dialog.getByRole("button", { name: "Confirm void" }).click();
+      await expect(dialog).toBeHidden();
+      await expect(
+        failedCard.getByText(
+          "Voided. The next dispatch round will refund it again.",
+        ),
+      ).toBeVisible();
+      await expect(row).toHaveCount(0);
+      await expect.poll(auditLogCount).toBe(before + 1);
+
+      await openAuditLogFromNav(page);
+      const auditRow = page
+        .getByRole("main")
+        .getByRole("row")
+        .filter({
+          has: page.getByRole("cell", { name: `job ${job.id}`, exact: true }),
+        })
+        .filter({
+          has: page.getByRole("cell", {
+            name: "Gateway refund voided",
+            exact: true,
+          }),
+        });
+      await expect(auditRow).toHaveCount(1);
+      // 七列：时间 / 操作人 / 动作 / 数据主体 / 对象 / 范围 / 理由。
+      await expect(auditRow.getByRole("cell")).toHaveText([
+        /\S/,
+        "Operator 1",
+        "Gateway refund voided",
+        expectedSubject,
+        `job ${job.id}`,
+        "Platform",
+        reason,
+      ]);
+    };
+
+    const personalJob = await publishE2eJob(
+      "requester-1",
+      "E2E 3270 personal refund audit job",
+    );
+    await cancelE2eJob("requester-1", personalJob.id);
+    await voidAndCheckAudit(
+      personalJob,
+      "Requester 1 (requester-1)",
+      "Card closed, redispatch (e2e-3270 personal)",
+    );
+
+    const orgName = "E2E Refund Audit Org Ltd";
+    const organization = await seedE2eOrganization(orgName);
+    const published = await publishE2eJob(
+      organization.id,
+      "E2E 3270 organization refund audit job",
+    );
+    const orgJob = await repo.updateJob({
+      ...published,
+      publishedBy: "requester-1",
+    });
+    await cancelE2eJob(organization.id, orgJob.id);
+    await voidAndCheckAudit(
+      orgJob,
+      `${orgName} (${organization.id})`,
+      "Card closed, redispatch (e2e-3270 organization)",
+    );
+  });
+
   // #3123（票面 Browser check，G4 LEDG-005）：资金流水 Totals 的
   // 「Refunded to requester」扣除失败 / 取消的网关退款，单列「Refund
   // failed」。专用 Requester 发一张单、Grab 前取消（三条退款分录：价格
