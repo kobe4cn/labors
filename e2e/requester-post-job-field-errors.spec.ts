@@ -53,9 +53,12 @@ test.afterAll(async () => {
 /** 从 aria-describedby 里取出 `${id}-error`（有 help 时 describedby 还带
  * `-help` 段）；没有错误关联时返回 undefined。 */
 async function errorIdOf(name: string): Promise<string | undefined> {
-  const describedBy = await page
-    .locator(`input[name="${name}"]`)
-    .getAttribute("aria-describedby");
+  const input = page.locator(`input[name="${name}"]`);
+  // getAttribute 不自动重试：400 回来后页面可能还没重渲染出错误段落
+  // （#3301）。先等 aria-describedby 带上 -error——渲染前 weight/title
+  // 就已有 -help，只断言属性存在等不到重渲染。
+  await expect(input).toHaveAttribute("aria-describedby", /-error$/);
+  const describedBy = await input.getAttribute("aria-describedby");
   return describedBy?.split(" ").find((part) => part.endsWith("-error"));
 }
 
