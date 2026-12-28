@@ -1441,6 +1441,7 @@ describe("质保期 Dispute 财务确认（驳回 / 退款裁决结案，四眼�
     ctx.clock.advance(60_000);
     const readAt = ctx.submitted.submittedAt;
     if (readAt === undefined) throw new Error("setup: verdict not submitted");
+    const rejectedAtExpected = ctx.clock.now();
 
     const rejected = await ctx.claims.rejectDisputeVerdict(
       "operator-2",
@@ -1464,6 +1465,19 @@ describe("质保期 Dispute 财务确认（驳回 / 退款裁决结案，四眼�
     expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
     expect(await ctx.store.recoveryEventsForWorker("w1")).toEqual([]);
     expect(await ctx.store.getDisputeByClaim(ctx.raised.id)).toEqual(rejected);
+    // 被清掉的裁决留了痕（#3242）：被驳回的那次提交原样照抄，驳回时刻
+    // 是门面调 store 时的假时钟时刻
+    const rejections = await ctx.store.allDisputeVerdictRejections();
+    expect(rejections).toHaveLength(1);
+    expect(rejections[0]).toEqual({
+      disputeId: rejected.id,
+      claimId: ctx.raised.id,
+      verdictKind: "reject",
+      submittedBy: "operator-1",
+      submittedAt: readAt,
+      rejectedBy: "operator-2",
+      rejectedAt: rejectedAtExpected,
+    });
   });
 
   it("驳回后原提交人重新提交、另一名财务确认结案：全链路走通（验收标准 1，GLOSSARY「Dispute」）", async () => {
@@ -3746,9 +3760,12 @@ describe("validateClaimDescription（外部输入）", () => {
 // 保证它与 PostgreSQL 适配器行为一致；业务规则测试继续用 fake。
 warrantyClaimStoreContract("InMemoryWarrantyClaimStore", async () => {
   const repo = new InMemoryRepository();
+  const store = new InMemoryWarrantyClaimStore(repo);
   return {
-    store: new InMemoryWarrantyClaimStore(repo),
+    store,
     ledger: () => repo.listLedgerEntries(),
+    // 驳回留痕读内存里那只插入数组（#3242 留痕只存不显示，port 上没有读）
+    verdictRejections: async () => store.allDisputeVerdictRejections(),
     reset: async () => {},
   };
 });

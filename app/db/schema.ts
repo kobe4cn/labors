@@ -1104,6 +1104,61 @@ export const warrantyDisputes = pgTable(
 );
 
 /**
+ * 被驳回的质保期 Dispute 裁决留痕（#3242，GLOSSARY「Dispute」）：财务权限
+ * 的另一位 Operator 驳回待确认裁决（#3122 1/3）时，把被清掉的裁决
+ *（种类、金额、提交人、提交时刻）连同驳回人、驳回时刻原样写进来，再清空
+ * warranty_disputes 上的裁决四列——两步在驳回的同一个事务里，这份表是
+ * 那次提交唯一的留痕去处（审计表按 ADR 0027 只存 ID 与动作，没有
+ * details）。一个 Dispute 可以反复「驳回 → 重新提交 → 再驳回」（dispute_id
+ * 不是主键），表只插入不回改（只插入触发器在迁移 0114 里手写，写法同
+ * dispute_verdict_rejections 的 0088）。#433 同款决定：留痕只存不显示，
+ * core 端口上没有读，页面读不到。
+ */
+export const warrantyDisputeVerdictRejections = pgTable(
+  "warranty_dispute_verdict_rejections",
+  {
+    seq: bigserial("seq", { mode: "number" }).primaryKey(),
+    disputeId: text("dispute_id")
+      .notNull()
+      .references(() => warrantyDisputes.id),
+    claimId: text("claim_id").notNull(),
+    verdictKind: text("verdict_kind")
+      .$type<WarrantyDisputeVerdictKind>()
+      .notNull(),
+    /** 被驳回的裁决退款金额（分）；只有 verdict_kind = 'refund' 时非空。 */
+    amountCents: bigint("amount_cents", { mode: "number" }),
+    submittedBy: text("submitted_by").notNull(),
+    submittedAt: timestamp("submitted_at", {
+      withTimezone: true,
+      mode: "date",
+    }).notNull(),
+    rejectedBy: text("rejected_by").notNull(),
+    rejectedAt: timestamp("rejected_at", {
+      withTimezone: true,
+      mode: "date",
+    }).notNull(),
+  },
+  (table) => [
+    // 按 Claim 读一个 Dispute 的驳回历史并按发生顺序：照
+    // dispute_verdict_rejections 的 (assignment_id, seq)。
+    index("warranty_dispute_verdict_rejections_claim_id_seq_idx").on(
+      table.claimId,
+      table.seq,
+    ),
+    // 存储层兜底（#216）：只认两种裁决，金额与提交时的口径一致
+    //（refund 必须带金额，reject 必须没有），防绕过 core 直接写库。
+    check(
+      "warranty_dispute_verdict_rejections_verdict_kind_check",
+      sql`${table.verdictKind} in ('refund', 'reject')`,
+    ),
+    check(
+      "warranty_dispute_verdict_rejections_amount_cents_check",
+      sql`(${table.verdictKind} = 'refund' and ${table.amountCents} is not null) or (${table.verdictKind} = 'reject' and ${table.amountCents} is null)`,
+    ),
+  ],
+);
+
+/**
  * Rating（#480，GLOSSARY「Rating」）：Assignment 进入 accepted 后，
  * Worker 与 Requester 各给对方打一次 1–5 的整数分，提交后不能改。
  * 「同一 Assignment 同一方只评一次」由 (assignment_id, rater_side) 唯一

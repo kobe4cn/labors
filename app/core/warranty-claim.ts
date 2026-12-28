@@ -336,6 +336,27 @@ export interface WarrantyDispute {
 export type NewWarrantyDispute = Omit<WarrantyDispute, "id">;
 
 /**
+ * 被驳回的质保期 Dispute 裁决留痕（#3242，GLOSSARY「Dispute」）：财务
+ * 驳回（#3122 1/3）清掉裁决四列的那一刻，被驳回的那次提交（种类、金额、
+ * 提交人、提交时刻）连同驳回人、驳回时刻原样留一份——只存不显示（#433
+ * 同款决定），port 上没有读，是那次提交唯一的留痕去处。一个 Dispute 可
+ * 以反复「驳回 → 重新提交 → 再驳回」，没有主键。
+ */
+export interface WarrantyDisputeVerdictRejection {
+  disputeId: string;
+  claimId: string;
+  /** 被驳回的那次提交：裁决种类与金额原样照抄。 */
+  verdictKind: WarrantyDisputeVerdictKind;
+  /** 只有 verdictKind === "refund" 时有值。 */
+  amountCents?: Cents;
+  submittedBy: string;
+  submittedAt: Date;
+  /** 驳回的另一位财务权限 Operator 与驳回时刻。 */
+  rejectedBy: string;
+  rejectedAt: Date;
+}
+
+/**
  * confirmDispute 的退款确认参数（4c-2a）：与 transitionWithEntries 的
  * 流转 + 记账同形（expected / update / entries / cap / recoveryEvent），
  * 随 Dispute 的结案在同一次原子写入里完成。
@@ -654,11 +675,14 @@ export interface WarrantyClaimStore {
    * 的 Dispute；Dispute 不存在、还没提交、已结案、提交时刻对不上或同一
    * 人驳回都不写、返回 undefined（调用方转成业务错误）。驳回只清裁决
    * 四列：不动 Claim / Assignment、不写账本（confirmedBy / resolvedAt
-   * 未结案时本来就为空，保持为空）。
+   * 未结案时本来就为空，保持为空）。清列与留痕在同一个写入里（#3242）：
+   * 被清掉的裁决（种类、金额、提交人、提交时刻）先照抄进
+   * WarrantyDisputeVerdictRejection（rejectedAt 由门面按 clock 传入），
+   * 任一步失败都不写。
    */
   rejectDisputeVerdict(
     disputeId: string,
-    reject: { rejectedBy: string; expectedSubmittedAt: Date },
+    reject: { rejectedBy: string; expectedSubmittedAt: Date; rejectedAt: Date },
   ): Promise<WarrantyDispute | undefined>;
 }
 
@@ -684,6 +708,7 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
   private readonly repairs: WarrantyRepair[] = [];
   private readonly recoveryEvents: WarrantyRecoveryEvent[] = [];
   private readonly disputes: WarrantyDispute[] = [];
+  private readonly verdictRejections: WarrantyDisputeVerdictRejection[] = [];
   private readonly ledger?: AtomicLedger;
 
   constructor(ledger?: AtomicLedger) {
@@ -1485,7 +1510,7 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
 
   async rejectDisputeVerdict(
     disputeId: string,
-    reject: { rejectedBy: string; expectedSubmittedAt: Date },
+    reject: { rejectedBy: string; expectedSubmittedAt: Date; rejectedAt: Date },
   ): Promise<WarrantyDispute | undefined> {
     // 检查与写入之间没有 await（写法同 submitDisputeVerdict /
     // confirmDispute）：事件循环不插队，内存实现里判断与写入原子；条件
@@ -1497,6 +1522,7 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     const dispute = this.disputes.find((entry) => entry.id === disputeId);
     if (
       dispute === undefined ||
+      dispute.verdictKind === undefined ||
       dispute.submittedAt === undefined ||
       dispute.resolvedAt !== undefined ||
       dispute.submittedAt.getTime() !== reject.expectedSubmittedAt.getTime() ||
@@ -1505,6 +1531,21 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     ) {
       return undefined;
     }
+    // 留痕与清列在同一个写入里（#3242，安全与部署约定：PG 端在同一个
+    // 事务里先插留痕再清列）——被清掉的裁决只有这里这一份留痕，清列
+    // 之前照抄。verdictKind 已在上面的条件里收窄为非空。
+    this.verdictRejections.push({
+      disputeId: dispute.id,
+      claimId: dispute.claimId,
+      verdictKind: dispute.verdictKind,
+      ...(dispute.amountCents === undefined
+        ? {}
+        : { amountCents: dispute.amountCents }),
+      submittedBy: dispute.submittedBy,
+      submittedAt: new Date(dispute.submittedAt),
+      rejectedBy: reject.rejectedBy,
+      rejectedAt: new Date(reject.rejectedAt),
+    });
     // 驳回（#3122 1/3）：只清裁决四列，Dispute 回到待提交；Claim /
     // Assignment / 账本都不动。
     dispute.verdictKind = undefined;
@@ -1512,6 +1553,19 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     dispute.submittedBy = undefined;
     dispute.submittedAt = undefined;
     return copyDispute(dispute);
+  }
+
+  /**
+   * 读全部驳回留痕（只给测试的契约用例用：#3242 留痕只存不显示，#433
+   * 同款决定，port 上没有读，业务代码读不到；写法同 dispute.ts 的
+   * allVerdictRejections，不进 WarrantyClaimStore 接口）。
+   */
+  allDisputeVerdictRejections(): WarrantyDisputeVerdictRejection[] {
+    return this.verdictRejections.map((rejection) => ({
+      ...rejection,
+      submittedAt: new Date(rejection.submittedAt),
+      rejectedAt: new Date(rejection.rejectedAt),
+    }));
   }
 }
 
@@ -2608,6 +2662,9 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
       const rejected = await store.rejectDisputeVerdict(dispute.id, {
         rejectedBy: operatorId,
         expectedSubmittedAt,
+        // 驳回时刻由门面按 clock 传入（#3242）：留痕里的 rejectedAt 与
+        // 其他写操作同一时钟口径。
+        rejectedAt: clock.now(),
       });
       if (rejected === undefined) {
         // 存储层拒绝：已结案（终局）、还没提交、提交时刻对不上（并发下

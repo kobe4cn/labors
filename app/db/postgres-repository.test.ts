@@ -144,6 +144,7 @@ import {
   type NewWarrantyRepair,
   type WarrantyClaim,
   type WarrantyDispute,
+  type WarrantyDisputeVerdictRejection,
 } from "../core/warranty-claim";
 import { warrantyClaimStoreContract } from "../core/warranty-claim-contract";
 import { RECOVERY_STALE_MS, recoveryStaleRule } from "../core/recovery";
@@ -11025,6 +11026,35 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
     store,
     // transitionWithEntries（#331）写下的账：用共享同一 pool 的仓库读。
     ledger: () => new PostgresRepository(pool).listLedgerEntries(),
+    // 质保 Dispute 驳回留痕只存不显示（#3242，port 上没有读）：契约用例
+    // 直接 SQL 读表，可空列 NULL 读回时不带该键；按写入顺序。
+    verdictRejections: async (): Promise<WarrantyDisputeVerdictRejection[]> => {
+      const { rows } = await pool.query<{
+        dispute_id: string;
+        claim_id: string;
+        verdict_kind: WarrantyDisputeVerdictRejection["verdictKind"];
+        amount_cents: string | null;
+        submitted_by: string;
+        submitted_at: Date;
+        rejected_by: string;
+        rejected_at: Date;
+      }>(
+        "SELECT dispute_id, claim_id, verdict_kind, amount_cents, submitted_by, submitted_at, rejected_by, rejected_at FROM warranty_dispute_verdict_rejections ORDER BY seq",
+      );
+      return rows.map((row) => ({
+        disputeId: row.dispute_id,
+        claimId: row.claim_id,
+        verdictKind: row.verdict_kind,
+        // bigint 裸查回来是字符串，转回 core 的分（number）
+        ...(row.amount_cents === null
+          ? {}
+          : { amountCents: Number(row.amount_cents) }),
+        submittedBy: row.submitted_by,
+        submittedAt: row.submitted_at,
+        rejectedBy: row.rejected_by,
+        rejectedAt: row.rejected_at,
+      }));
+    },
     reset: seedContractAssignments,
   }));
 
@@ -19356,6 +19386,127 @@ describePg("PostgresWarrantyClaimStore 并发加固（#1981）", () => {
     );
     expect(reassigned?.status).toBe("reassigned");
     expect((await store.getRepairByClaim(claim.id))?.status).toBe("assigned");
+  });
+
+  it("rejectDisputeVerdict 写下的留痕只允许插入：改写与移除都被拒绝，行原样保留（#3242）", async () => {
+    await seedAssignment("assignment-1");
+    const claim = await seedRefusedClaim("assignment-1");
+    const dispute = await store.insertDispute(disputeOf(claim));
+    await store.submitDisputeVerdict(dispute.id, {
+      kind: "refund",
+      amountCents: 1_000,
+      submittedBy: "op-1",
+      submittedAt: NOW,
+    });
+    const rejected = await store.rejectDisputeVerdict(dispute.id, {
+      rejectedBy: "op-2",
+      expectedSubmittedAt: NOW,
+      rejectedAt: NOW,
+    });
+    assert(rejected !== undefined);
+
+    await expect(
+      pool.query(
+        "UPDATE warranty_dispute_verdict_rejections SET rejected_by = 'op-x'",
+      ),
+    ).rejects.toThrow(/append-only/);
+    await expect(
+      pool.query("DELETE FROM warranty_dispute_verdict_rejections"),
+    ).rejects.toThrow(/append-only/);
+    // 触发器拒的是整条语句，行原样保留（amount_cents 走原生 SQL 是
+    // bigint 字符串）
+    const after = await pool.query(
+      "SELECT dispute_id, claim_id, verdict_kind, amount_cents, submitted_by, rejected_by FROM warranty_dispute_verdict_rejections",
+    );
+    expect(after.rows).toHaveLength(1);
+    expect(after.rows[0]).toEqual({
+      dispute_id: dispute.id,
+      claim_id: claim.id,
+      verdict_kind: "refund",
+      amount_cents: "1000",
+      submitted_by: "op-1",
+      rejected_by: "op-2",
+    });
+  });
+
+  it("留痕与清列在同一个事务里（#3242）：留痕插入被表的 CHECK 拒时整个驳回回滚，裁决四列原样、留痕也没有", async () => {
+    await seedAssignment("assignment-1");
+    const claim = await seedRefusedClaim("assignment-1");
+    const dispute = await store.insertDispute(disputeOf(claim));
+    await store.submitDisputeVerdict(dispute.id, {
+      kind: "refund",
+      amountCents: 1_000,
+      submittedBy: "op-1",
+      submittedAt: NOW,
+    });
+    // 绕过 core 造出 verdict_kind = 'refund' 但 amount_cents 为 NULL 的
+    // 坏行：留痕表的 CHECK（refund 必须带金额）会拒这次的留痕插入。
+    // 留痕与清列不在同一个事务里的实现（先清列后插留痕、或各自提交）
+    // 会把四列清掉——这条用例变红。
+    await pool.query(
+      "UPDATE warranty_disputes SET amount_cents = NULL WHERE id = $1",
+      [dispute.id],
+    );
+
+    // 留痕插入撞 CHECK，驳回整体报错（报错文案被 drizzle 包装，不比对外
+    // 层文本；回滚状态看下面的断言）
+    await expect(
+      store.rejectDisputeVerdict(dispute.id, {
+        rejectedBy: "op-2",
+        expectedSubmittedAt: NOW,
+        rejectedAt: NOW,
+      }),
+    ).rejects.toThrow();
+    // 裁决四列原样（没被清）
+    const after = await pool.query<{
+      verdict_kind: string | null;
+      submitted_by: string | null;
+    }>(
+      "SELECT verdict_kind, submitted_by FROM warranty_disputes WHERE id = $1",
+      [dispute.id],
+    );
+    expect(after.rows[0]?.verdict_kind).toBe("refund");
+    expect(after.rows[0]?.submitted_by).toBe("op-1");
+    const rejectionRows = await pool.query(
+      "SELECT * FROM warranty_dispute_verdict_rejections",
+    );
+    expect(rejectionRows.rows).toEqual([]);
+  });
+
+  it("submit 列被绕过 core 改坏（verdict_kind 置 NULL 但提交人、时刻还在）时驳回按没提交过处理：返回 undefined、四列没被清、也不留痕（fail-closed，#3242）", async () => {
+    await seedAssignment("assignment-1");
+    const claim = await seedRefusedClaim("assignment-1");
+    const dispute = await store.insertDispute(disputeOf(claim));
+    await store.submitDisputeVerdict(dispute.id, {
+      kind: "reject",
+      submittedBy: "op-1",
+      submittedAt: NOW,
+    });
+    // 绕过 core 只把 verdict_kind 改成 NULL：表的 CHECK 挡不住这个组合
+    //（旧的单条 UPDATE 只看 submitted_at / submitted_by，会把四列清掉）；
+    // 留痕表的 verdict_kind 是 NOT NULL，没法照抄这种坏行，新实现锁内
+    // 判「没提交过」，什么都不写（写法同 PostgresDisputeStore 的 #2559
+    // 收窄，fail-closed）。
+    await pool.query(
+      "UPDATE warranty_disputes SET verdict_kind = NULL WHERE id = $1",
+      [dispute.id],
+    );
+
+    const rejected = await store.rejectDisputeVerdict(dispute.id, {
+      rejectedBy: "op-2",
+      expectedSubmittedAt: NOW,
+      rejectedAt: NOW,
+    });
+    expect(rejected).toBeUndefined();
+    const after = await pool.query<{ submitted_at: Date | null }>(
+      "SELECT submitted_at FROM warranty_disputes WHERE id = $1",
+      [dispute.id],
+    );
+    expect(after.rows[0]?.submitted_at).toEqual(NOW);
+    const rejectionRows = await pool.query(
+      "SELECT * FROM warranty_dispute_verdict_rejections",
+    );
+    expect(rejectionRows.rows).toEqual([]);
   });
 });
 

@@ -9,6 +9,7 @@ import type {
   NewWarrantyRepair,
   WarrantyClaim,
   WarrantyClaimStore,
+  WarrantyDisputeVerdictRejection,
 } from "./warranty-claim";
 import {
   GuaranteeAmountError,
@@ -34,6 +35,11 @@ import { allMaliciousStrings, nonStrings } from "../test/malicious-inputs";
 export interface WarrantyClaimStoreHandle {
   store: WarrantyClaimStore;
   ledger: () => Promise<LedgerEntry[]>;
+  /**
+   * 驳回留痕只存不显示（#3242，#433 同款决定，port 上没有读）：契约用例
+   * 经由各实现自带的测试读法（内存实现读只插入数组，PG 直接 SQL 读表）。
+   */
+  verdictRejections: () => Promise<WarrantyDisputeVerdictRejection[]>;
   reset: () => Promise<void>;
 }
 
@@ -47,6 +53,8 @@ const SETTLED_AT = new Date("2026-12-14T08:00:00.000Z");
 const DISPUTE_RAISED_AT = new Date("2026-12-15T08:00:00.000Z");
 const DISPUTE_RAISED_AT_2 = new Date("2026-12-15T09:00:00.000Z");
 const DISPUTE_SUBMITTED_AT = new Date("2026-12-15T10:00:00.000Z");
+const DISPUTE_REJECTED_AT = new Date("2026-12-15T11:00:00.000Z");
+const DISPUTE_RESUBMITTED_AT = new Date("2026-12-15T12:00:00.000Z");
 const DISPUTE_RESOLVED_AT = new Date("2026-12-16T08:00:00.000Z");
 
 function newClaim(assignmentId: string): NewWarrantyClaim {
@@ -2964,7 +2972,7 @@ export function warrantyClaimStoreContract(
 
     // ---- 财务驳回（#3122 1/3）：条件写入，清裁决四列回待提交 ----
 
-    it("rejectDisputeVerdict：已提交且未结案的 Dispute 清掉裁决四列回待提交，其余字段不变；账本不动，驳回后可重新提交", async () => {
+    it("rejectDisputeVerdict：已提交且未结案的 Dispute 清掉裁决四列回待提交，被清掉的裁决连同驳回人、驳回时刻写进留痕；其余字段不变；账本不动，驳回后可重新提交", async () => {
       const claim = await refusedClaim("assignment-1");
       const dispute = await store.insertDispute(newDispute(claim));
       await store.submitDisputeVerdict(dispute.id, {
@@ -2978,6 +2986,7 @@ export function warrantyClaimStoreContract(
       const rejected = await store.rejectDisputeVerdict(dispute.id, {
         rejectedBy: "operator-2",
         expectedSubmittedAt: DISPUTE_SUBMITTED_AT,
+        rejectedAt: DISPUTE_REJECTED_AT,
       });
 
       expect(rejected).toEqual({
@@ -2988,9 +2997,23 @@ export function warrantyClaimStoreContract(
         submittedAt: undefined,
       });
       expect(await store.getDisputeByClaim(claim.id)).toEqual(rejected);
+      // 留痕恰好一条：被清掉的裁决原样照抄 + 驳回人与驳回时刻（#3242）
+      expect(await handle.verdictRejections()).toEqual([
+        {
+          disputeId: dispute.id,
+          claimId: claim.id,
+          verdictKind: "refund",
+          amountCents: 1_000,
+          submittedBy: "operator-1",
+          submittedAt: DISPUTE_SUBMITTED_AT,
+          rejectedBy: "operator-2",
+          rejectedAt: DISPUTE_REJECTED_AT,
+        },
+      ]);
       // 驳回只清裁决四列：不写账
       expect(await handle.ledger()).toEqual(ledgerBefore);
-      // 回到待提交：原提交人可重新提交（GLOSSARY「Dispute」）
+      // 回到待提交：原提交人可重新提交（GLOSSARY「Dispute」）；重提
+      // 不动留痕（重提的新裁决没被驳回，留痕仍只有被驳回的那条）
       const resubmitted = await store.submitDisputeVerdict(dispute.id, {
         kind: "reject",
         submittedBy: "operator-1",
@@ -2998,9 +3021,10 @@ export function warrantyClaimStoreContract(
       });
       expect(resubmitted?.verdictKind).toBe("reject");
       expect(resubmitted?.submittedAt).toEqual(DISPUTE_RAISED_AT_2);
+      expect(await handle.verdictRejections()).toHaveLength(1);
     });
 
-    it("rejectDisputeVerdict：还没提交裁决返回 undefined，原记录不变", async () => {
+    it("rejectDisputeVerdict：还没提交裁决返回 undefined，原记录不变，也不留痕", async () => {
       const claim = await refusedClaim("assignment-1");
       const dispute = await store.insertDispute(newDispute(claim));
 
@@ -3008,14 +3032,16 @@ export function warrantyClaimStoreContract(
         store.rejectDisputeVerdict(dispute.id, {
           rejectedBy: "operator-2",
           expectedSubmittedAt: DISPUTE_SUBMITTED_AT,
+          rejectedAt: DISPUTE_REJECTED_AT,
         }),
       ).resolves.toBeUndefined();
       const stored = await store.getDisputeByClaim(claim.id);
       expect(stored?.submittedAt).toBeUndefined();
       expect(stored?.verdictKind).toBeUndefined();
+      expect(await handle.verdictRejections()).toEqual([]);
     });
 
-    it("rejectDisputeVerdict：已结案（财务已确认过）返回 undefined，结案记录不变", async () => {
+    it("rejectDisputeVerdict：已结案（财务已确认过）返回 undefined，结案记录不变，也不留痕", async () => {
       const claim = await refusedClaim("assignment-1");
       const dispute = await store.insertDispute(newDispute(claim));
       await store.submitDisputeVerdict(dispute.id, {
@@ -3036,12 +3062,14 @@ export function warrantyClaimStoreContract(
         store.rejectDisputeVerdict(dispute.id, {
           rejectedBy: "operator-3",
           expectedSubmittedAt: DISPUTE_SUBMITTED_AT,
+          rejectedAt: DISPUTE_REJECTED_AT,
         }),
       ).resolves.toBeUndefined();
       expect(await store.getDisputeByClaim(claim.id)).toEqual(first);
+      expect(await handle.verdictRejections()).toEqual([]);
     });
 
-    it("rejectDisputeVerdict：expectedSubmittedAt 与库里的提交时刻不一致（已被驳回后重新提交）返回 undefined，原裁决保留（防 ABA）", async () => {
+    it("rejectDisputeVerdict：expectedSubmittedAt 与库里的提交时刻不一致（已被驳回后重新提交）返回 undefined，原裁决保留，也不留痕（防 ABA）", async () => {
       const claim = await refusedClaim("assignment-1");
       const dispute = await store.insertDispute(newDispute(claim));
       await store.submitDisputeVerdict(dispute.id, {
@@ -3055,12 +3083,14 @@ export function warrantyClaimStoreContract(
         store.rejectDisputeVerdict(dispute.id, {
           rejectedBy: "operator-2",
           expectedSubmittedAt: DISPUTE_RAISED_AT_2,
+          rejectedAt: DISPUTE_REJECTED_AT,
         }),
       ).resolves.toBeUndefined();
       expect(await store.getDisputeByClaim(claim.id)).toEqual(before);
+      expect(await handle.verdictRejections()).toEqual([]);
     });
 
-    it("rejectDisputeVerdict：提交人本人驳回返回 undefined，裁决保留（四眼原则，#1512 / #1608）", async () => {
+    it("rejectDisputeVerdict：提交人本人驳回返回 undefined，裁决保留，也不留痕（四眼原则，#1512 / #1608）", async () => {
       const claim = await refusedClaim("assignment-1");
       const dispute = await store.insertDispute(newDispute(claim));
       await store.submitDisputeVerdict(dispute.id, {
@@ -3074,26 +3104,113 @@ export function warrantyClaimStoreContract(
         store.rejectDisputeVerdict(dispute.id, {
           rejectedBy: "operator-1",
           expectedSubmittedAt: DISPUTE_SUBMITTED_AT,
+          rejectedAt: DISPUTE_REJECTED_AT,
         }),
       ).resolves.toBeUndefined();
       expect(await store.getDisputeByClaim(claim.id)).toEqual(before);
+      expect(await handle.verdictRejections()).toEqual([]);
     });
 
-    it("rejectDisputeVerdict：Dispute 不存在（形状合法的未知 id / 恶意形状）返回 undefined，不抛错", async () => {
+    it("rejectDisputeVerdict：Dispute 不存在（形状合法的未知 id / 恶意形状）返回 undefined，不抛错，也不留痕", async () => {
       const claim = await refusedClaim("assignment-1");
       await store.insertDispute(newDispute(claim));
       await expect(
         store.rejectDisputeVerdict("00000000-0000-4000-8000-000000000000", {
           rejectedBy: "operator-2",
           expectedSubmittedAt: DISPUTE_SUBMITTED_AT,
+          rejectedAt: DISPUTE_REJECTED_AT,
         }),
       ).resolves.toBeUndefined();
       await expect(
         store.rejectDisputeVerdict("no-such-dispute", {
           rejectedBy: "operator-2",
           expectedSubmittedAt: DISPUTE_SUBMITTED_AT,
+          rejectedAt: DISPUTE_REJECTED_AT,
         }),
       ).resolves.toBeUndefined();
+      expect(await handle.verdictRejections()).toEqual([]);
+    });
+
+    it("rejectDisputeVerdict：reject 裁决被驳回，留痕里没有金额（amountCents 只在 refund 时非空）", async () => {
+      const claim = await refusedClaim("assignment-1");
+      const dispute = await store.insertDispute(newDispute(claim));
+      await store.submitDisputeVerdict(dispute.id, {
+        kind: "reject",
+        submittedBy: "operator-1",
+        submittedAt: DISPUTE_SUBMITTED_AT,
+      });
+
+      await expect(
+        store.rejectDisputeVerdict(dispute.id, {
+          rejectedBy: "operator-2",
+          expectedSubmittedAt: DISPUTE_SUBMITTED_AT,
+          rejectedAt: DISPUTE_REJECTED_AT,
+        }),
+      ).resolves.toBeDefined();
+      expect(await handle.verdictRejections()).toEqual([
+        {
+          disputeId: dispute.id,
+          claimId: claim.id,
+          verdictKind: "reject",
+          submittedBy: "operator-1",
+          submittedAt: DISPUTE_SUBMITTED_AT,
+          rejectedBy: "operator-2",
+          rejectedAt: DISPUTE_REJECTED_AT,
+        },
+      ]);
+      // 裁决四列照旧清空
+      const stored = await store.getDisputeByClaim(claim.id);
+      expect(stored?.verdictKind).toBeUndefined();
+      expect(stored?.amountCents).toBeUndefined();
+    });
+
+    it("rejectDisputeVerdict：驳回 → 重提 → 再驳回，留痕两条且按发生顺序（seq）排列，各留各的提交与驳回字段", async () => {
+      const claim = await refusedClaim("assignment-1");
+      const dispute = await store.insertDispute(newDispute(claim));
+      await store.submitDisputeVerdict(dispute.id, {
+        kind: "refund",
+        amountCents: 1_000,
+        submittedBy: "operator-1",
+        submittedAt: DISPUTE_SUBMITTED_AT,
+      });
+      await expect(
+        store.rejectDisputeVerdict(dispute.id, {
+          rejectedBy: "operator-2",
+          expectedSubmittedAt: DISPUTE_SUBMITTED_AT,
+          rejectedAt: DISPUTE_REJECTED_AT,
+        }),
+      ).resolves.toBeDefined();
+      // 原提交人重新提交（另一个财务提交也一样留痕，提交人照抄）
+      await store.submitDisputeVerdict(dispute.id, {
+        kind: "reject",
+        submittedBy: "operator-3",
+        submittedAt: DISPUTE_RESUBMITTED_AT,
+      });
+      await expect(
+        store.rejectDisputeVerdict(dispute.id, {
+          rejectedBy: "operator-2",
+          expectedSubmittedAt: DISPUTE_RESUBMITTED_AT,
+          rejectedAt: DISPUTE_RESOLVED_AT,
+        }),
+      ).resolves.toBeDefined();
+
+      const rejections = await handle.verdictRejections();
+      expect(rejections).toHaveLength(2);
+      expect(rejections[0]).toMatchObject({
+        disputeId: dispute.id,
+        verdictKind: "refund",
+        amountCents: 1_000,
+        submittedBy: "operator-1",
+        rejectedBy: "operator-2",
+        rejectedAt: DISPUTE_REJECTED_AT,
+      });
+      expect(rejections[1]).toMatchObject({
+        disputeId: dispute.id,
+        verdictKind: "reject",
+        submittedBy: "operator-3",
+        rejectedBy: "operator-2",
+        rejectedAt: DISPUTE_RESOLVED_AT,
+      });
     });
 
     // ---- 退款裁决的财务确认（#1337 拆 4c-2a）：结案 + Claim 流转 +
