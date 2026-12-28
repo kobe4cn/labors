@@ -3791,11 +3791,15 @@ describePg("claimJobRefundedNotice 与两进程并发派发（PG，#3298）", ()
     expect(refunds).toHaveLength(2);
     for (const { jobId } of seeded) {
       expect(
-        refunds.filter((item) => item.event.jobId === jobId),
-      ).toHaveLength(1);
-      expect(
-        refunds.find((item) => item.event.jobId === jobId)?.userId,
-      ).toBe("requester-1");
+        refunds
+          .filter(
+            (item) =>
+              item.event.kind === "jobRefunded" && item.event.jobId === jobId,
+          )
+          .map(({ userId, event }) => ({ userId, event })),
+      ).toEqual([
+        { userId: "requester-1", event: { kind: "jobRefunded", jobId } },
+      ]);
     }
     // 每条分录的退款只落一笔；占位恰好两行（每 Job 一行）
     const outcomes = await repoA.listGatewayRefundOutcomes(
