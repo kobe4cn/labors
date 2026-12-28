@@ -426,6 +426,7 @@ describe("/operator/disputes/warranty/:claimId loader：权限门禁", () => {
         "raisedAt",
         "statement",
         "statusLabel",
+        "submittedAtIso",
         "verdict",
         "workerName",
       ].sort(),
@@ -597,6 +598,7 @@ const VIEW = {
     kind: null as "refund" | "reject" | null,
     amount: null as string | null,
   },
+  submittedAtIso: null as string | null,
   canConfirm: false,
   selfSubmitted: false,
   confirmBlockedReason: null as "claimNotRefundable" | null,
@@ -813,7 +815,7 @@ describe("/operator/disputes/warranty/:claimId 裁决状态区块", () => {
       kind: "reject",
       amount: undefined,
     });
-    await warranty.confirmDisputeVerdict("finance-2", claimId);
+    await warranty.confirmDisputeVerdict("finance-2", claimId, NOW);
     const cookie = await createOperator("operator-2", "+64210000005", "general");
 
     const block = verdictBlock(await loadAndRender(claimId, cookie));
@@ -846,7 +848,7 @@ describe("/operator/disputes/warranty/:claimId 裁决状态区块", () => {
       amount: "NZ$10.00",
     });
 
-    await warranty.confirmDisputeVerdict("finance-2", claimId);
+    await warranty.confirmDisputeVerdict("finance-2", claimId, NOW);
     const resolved = await route.loader(
       loaderArgs(claimId, { Cookie: cookie }),
     );
@@ -942,7 +944,7 @@ describe("/operator/disputes/warranty/:claimId 裁决状态区块", () => {
       kind: "reject",
       amount: undefined,
     });
-    await warranty.confirmDisputeVerdict("finance-2", pending.claimId);
+    await warranty.confirmDisputeVerdict("finance-2", pending.claimId, NOW);
     const after = await countCalls(pending.claimId);
 
     expect(after).toEqual(before);
@@ -1002,6 +1004,14 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
       "../core/marketplace.server"
     );
     return getServerWarrantyClaimStore().getDisputeByClaim(claimId);
+  }
+
+  /** 当前 Claim 状态（同一 store；409 用例断言状态不变）。 */
+  async function claimStatusOf(claimId: string) {
+    const { getServerWarrantyClaimStore } = await import(
+      "../core/marketplace.server"
+    );
+    return (await getServerWarrantyClaimStore().get(claimId))?.status;
   }
 
   it("general 退款 10.00：302 回本页，记录种类 / 金额 / 提交人，账本不变，loader 变待财务确认", async () => {
@@ -1509,10 +1519,13 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
   // ---- 财务确认裁决（#2138，#2108 拆 5c-2）：四眼原则——提交人 operator-1
   // 由 core 门面造，确认人是另一名财务 finance-2（或下面的 finance-3）。
 
-  /** 确认表单：只有隐藏的 intent。 */
-  function confirmForm(): FormData {
+  /** 确认表单：隐藏的 intent 与页面读到的 submittedAt（null = 字段缺失）。 */
+  function confirmForm(submittedAt?: string | null): FormData {
     const form = new FormData();
     form.append("intent", "confirmVerdict");
+    if (submittedAt !== null) {
+      form.append("submittedAt", submittedAt ?? NOW.toISOString());
+    }
     return form;
   }
 
@@ -1552,6 +1565,8 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
     const asFinance = await route.loader(loaderArgs(claimId, { Cookie: finance }));
     expect(asFinance.canConfirm).toBe(true);
     expect(asFinance.selfSubmitted).toBe(false);
+    // 待确认时下发页面读到的那次提交时刻（确认表单带回，#3185 2/2）
+    expect(asFinance.submittedAtIso).toBe(NOW.toISOString());
 
     const asGeneral = await route.loader(loaderArgs(claimId, { Cookie: general }));
     expect(asGeneral.canConfirm).toBe(false);
@@ -1563,11 +1578,13 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
     // 提交人 id 不进页面数据（只在服务端比较）。
     expect(JSON.stringify(asSubmitter)).not.toContain("operator-1");
 
-    await (await warrantyFacade()).confirmDisputeVerdict("finance-2", claimId);
+    await (await warrantyFacade()).confirmDisputeVerdict("finance-2", claimId, NOW);
     for (const cookie of [finance, submitter]) {
       const resolved = await route.loader(loaderArgs(claimId, { Cookie: cookie }));
       expect(resolved.canConfirm).toBe(false);
       expect(resolved.selfSubmitted).toBe(false);
+      // 已结案不再回传提交时刻（确认表单已收起）
+      expect(resolved.submittedAtIso).toBe(null);
     }
   });
 
@@ -1579,6 +1596,7 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
     const loaded = await route.loader(loaderArgs(claimId, { Cookie: finance }));
     expect(loaded.canConfirm).toBe(false);
     expect(loaded.selfSubmitted).toBe(false);
+    expect(loaded.submittedAtIso).toBe(null);
   });
 
   it.each([
@@ -1883,7 +1901,7 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
     const { route } = await loadRoute();
     const { claimId } = await seedSubmittedVerdict({ kind: "refund", amount: "10.00" });
     await createOperator("finance-2", "+64210000006", "finance");
-    await (await warrantyFacade()).confirmDisputeVerdict("finance-2", claimId);
+    await (await warrantyFacade()).confirmDisputeVerdict("finance-2", claimId, NOW);
     const cookie = await createOperator("finance-3", "+64210000007", "finance");
     const ledgerBefore = await state.repo!.listLedgerEntries();
     const before = await disputeOf(claimId);
@@ -2036,6 +2054,7 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
     const confirmed = await (await warrantyFacade()).confirmDisputeVerdict(
       "finance-2",
       claimId,
+      NOW,
     );
     expect(confirmed.submittedBy).toBe("operator-1");
     expect(confirmed.confirmedBy).toBe("finance-2");
@@ -2241,11 +2260,90 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
     expect(await auditRows()).toEqual([]);
   });
 
+  it.each([
+    ["缺失", undefined],
+    ["空串", ""],
+    ["只有空白", "   "],
+    ["不是日期的串", "not-a-date"],
+    ["月份与时刻越界", "2026-13-45T99:00:00Z"],
+    ["NUL 控制字符", "\u0000"],
+  ] as const)(
+    "确认 submittedAt %s：400 字段错误挡在命令层之前，裁决保留、账本不变（#3185 2/2）",
+    async (_label, value) => {
+      const { route } = await loadRoute();
+      const { claimId } = await seedSubmittedVerdict({ kind: "refund", amount: "10.00" });
+      const cookie = await createOperator("finance-2", "+64210000006", "finance");
+      const ledgerBefore = await state.repo!.listLedgerEntries();
+      const before = await disputeOf(claimId);
+
+      const result = await route.action(
+        actionArgs(
+          claimId,
+          confirmForm(value === undefined ? null : value),
+          { Cookie: cookie },
+        ),
+      );
+
+      expect((result as { init?: ResponseInit }).init?.status).toBe(400);
+      expect(result).toMatchObject({ data: { error: "conflict" } });
+      expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+      expect(await disputeOf(claimId)).toEqual(before);
+    },
+  );
+
+  it("确认 submittedAt 重复键 / 是 File：400 字段错误，裁决保留", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedSubmittedVerdict({ kind: "reject" });
+    const cookie = await createOperator("finance-2", "+64210000006", "finance");
+    const before = await disputeOf(claimId);
+
+    const duplicated = confirmForm();
+    duplicated.append("submittedAt", NOW.toISOString());
+    const file = confirmForm();
+    file.append("submittedAt", new File(["x"], "x.txt"));
+
+    for (const form of [duplicated, file]) {
+      const result = await route.action(
+        actionArgs(claimId, form, { Cookie: cookie }),
+      );
+      expect((result as { init?: ResponseInit }).init?.status).toBe(400);
+    }
+    expect(await disputeOf(claimId)).toEqual(before);
+  });
+
+  it("确认 POST 的 submittedAt 与库里提交时刻对不上（页面开着时被驳回重提）：409 冲突，裁决仍待确认、Claim 状态与账本不变（防 ABA，#3185 2/2）", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedSubmittedVerdict({ kind: "refund", amount: "10.00" });
+    const cookie = await createOperator("finance-2", "+64210000006", "finance");
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+    const before = await disputeOf(claimId);
+
+    // 时钟固定在 NOW：重提不改 submittedAt，这里 POST 一个过时的时刻串造冲突。
+    const result = await route.action(
+      actionArgs(
+        claimId,
+        confirmForm("2026-12-08T07:00:00.000Z"),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect((result as { init?: ResponseInit }).init?.status).toBe(409);
+    expect(result).toMatchObject({ data: { error: "conflict" } });
+    // Dispute 仍待确认（金额与提交时刻都没动）
+    expect(await disputeOf(claimId)).toEqual(before);
+    // Claim 状态不变（refund 确认会把它结成 guaranteed，这里必须不是）
+    expect(await claimStatusOf(claimId)).toBe("refused");
+    // 账本条数不变（refund 结案会写 Guarantee 两条账）
+    expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+    // 被拒不写审计（#3239）。
+    expect(await auditRows()).toEqual([]);
+  });
+
   it("已结案后 POST 驳回：409 冲突，结案记录不变", async () => {
     const { route } = await loadRoute();
     const { claimId } = await seedSubmittedVerdict({ kind: "reject" });
     await createOperator("finance-2", "+64210000006", "finance");
-    await (await warrantyFacade()).confirmDisputeVerdict("finance-2", claimId);
+    await (await warrantyFacade()).confirmDisputeVerdict("finance-2", claimId, NOW);
     const resolved = await disputeOf(claimId);
     const cookie = await createOperator("finance-3", "+64210000007", "finance");
     const ledgerBefore = await state.repo!.listLedgerEntries();
@@ -2463,6 +2561,33 @@ describe("/operator/disputes/warranty/:claimId 裁决表单渲染", () => {
       '<input type="hidden" name="intent" value="confirmVerdict"/>',
     );
     expect(forms[0]).toMatch(/<button[^>]*type="submit"[^>]*>Confirm ruling<\/button>/);
+  });
+
+  it("canConfirm：隐藏 submittedAt 的 value 是页面读到的那次提交时刻 ISO 串，且恰好一个（#3185 2/2）", () => {
+    const iso = "2026-12-11T12:30:00.456Z";
+    const html = renderPage({
+      verdict: AWAITING,
+      canConfirm: true,
+      submittedAtIso: iso,
+    });
+    verdictBlock(html);
+    const forms = confirmForms(html);
+    // 先断言表单存在且唯一，否定断言才不会空过
+    expect(forms).toHaveLength(1);
+    const values = [
+      ...forms[0].matchAll(
+        /<input type="hidden" name="submittedAt" value="([^"]*)"/g,
+      ),
+    ].map((match) => match[1]);
+    expect(values).toEqual([iso]);
+    // loader 没下发（不在待确认状态）时不渲染该字段
+    const without = renderPage({
+      verdict: AWAITING,
+      canConfirm: true,
+      submittedAtIso: null,
+    });
+    expect(confirmForms(without)).toHaveLength(1);
+    expect(confirmForms(without)[0]).not.toContain('name="submittedAt"');
   });
 
   it("zh-CN：按钮是「确认裁决」，提交人本人的提示用中文", () => {

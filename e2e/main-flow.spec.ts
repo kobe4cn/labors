@@ -18150,6 +18150,31 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("heading", { name: "You don't have access to this page" }),
     ).toBeVisible();
+    // #3268：general 直接 POST 两个财务命令（runPayout、grantBonus）都是
+    // 403，audit_log 条数不变。在页面里用同源 fetch 提交（浏览器带 Origin，
+    // 过得了跨站校验，挡下它的是财务门禁）。
+    const auditCountBeforeGeneral = await auditLogCount();
+    const generalStatuses = await page.evaluate(async () => {
+      const post = async (fields: Record<string, string>) =>
+        (
+          await fetch("/operator/payouts", {
+            method: "POST",
+            body: new URLSearchParams(fields),
+          })
+        ).status;
+      return [
+        await post({ intent: "runPayout" }),
+        await post({
+          intent: "grantBonus",
+          idempotencyKey: "e2e-3268-general",
+          workerId: "worker-1",
+          amount: "10.00",
+          reason: "e2e-3268 general",
+        }),
+      ];
+    });
+    expect(generalStatuses).toEqual([403, 403]);
+    await expect.poll(auditLogCount).toBe(auditCountBeforeGeneral);
 
     // operator-1（finance）。h1 的可访问名就是标题：「测试打款」徽章已删
     //（#1309，Run payout 在生产环境也建真实的批次）。
@@ -19331,6 +19356,27 @@ test.describe.serial("主链路", () => {
     const payout = created[0]!;
     expect(payout.operatorId).toBe("operator-1");
     payoutBatchId = payout.id;
+
+    // #3268（ADR 0027）：执行打款后按批次里不同的 Worker 各写一条
+    // payout.run——本批只有 worker-1，恰好一条，整条字段只放 ID（不含
+    // 金额与账号）。
+    const { rows: payoutRunAudit } = await pool.query(
+      `select actor_kind, actor_user_id, subject_type, subject_id, object_type,
+              scope_organization_id, reason
+         from audit_log where action = 'payout.run' and object_id = $1`,
+      [payout.id],
+    );
+    expect(payoutRunAudit).toEqual([
+      {
+        actor_kind: "user",
+        actor_user_id: "operator-1",
+        subject_type: "user",
+        subject_id: "worker-1",
+        object_type: "payout",
+        scope_organization_id: null,
+        reason: null,
+      },
+    ]);
 
     // 批次行：worker-1 一行「待转账」，实付 NZ$107.66（12000 − 1234）+
     // 扣回 NZ$12.34 = Job 价格 NZ$120.00。账本记 PAYOUT_PENDING、不进
@@ -27365,13 +27411,19 @@ test.describe.serial("主链路", () => {
 
       // 2b. #3239：general 运营直接 POST intent=confirmVerdict（文档请求与
       //     .data 请求各一次）→ 都被财务门禁挡下 403，audit_log 条数不变。
+      //     带上库里真实的 submittedAt（#3185 2/2：缺失是 400，挡在门禁前）。
       const auditCountBefore = await auditLogCount();
       const origin = new URL(general.url()).origin;
+      const { rows: submittedRows } = await pool.query<{ submitted_at: Date }>(
+        `select submitted_at from warranty_disputes where claim_id = $1`,
+        [claim.id],
+      );
+      const submittedAt = submittedRows[0].submitted_at.toISOString();
       for (const suffix of ["", ".data"]) {
         const response = await general.request.post(
           `${origin}${evidenceUrl}${suffix}`,
           {
-            form: { intent: "confirmVerdict" },
+            form: { intent: "confirmVerdict", submittedAt },
             headers: { Origin: origin },
             maxRedirects: 0,
           },

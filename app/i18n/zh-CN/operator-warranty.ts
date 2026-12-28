@@ -135,7 +135,7 @@ const zhCN: Record<keyof typeof enOperatorWarranty, string> = {
     "退款金额请填大于 NZ$0、且不超过本单剩余 Guarantee 额度（已扣除已赔付与返修费）的数字。",
   "operator.warranty.dispute.verdict.form.error.kind": "请选择一种裁决。",
   "operator.warranty.dispute.verdict.form.error.conflict":
-    "这条 Dispute 已提交裁决或已结案，请刷新页面查看最新状态。",
+    "这条 Dispute 的裁决已变化（已被提交、退回重填后重新提交或已结案），请刷新页面核对最新裁决。",
   // 证据页的财务确认（#2138）：只有提交人以外的财务看到按钮；措辞照
   // operator.disputeEvidence.confirm.*。
   "operator.warranty.dispute.verdict.confirm.button": "确认裁决",

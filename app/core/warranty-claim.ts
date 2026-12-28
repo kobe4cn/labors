@@ -1601,11 +1601,13 @@ export class WarrantyDisputeVerdictStateError extends Error {
 }
 
 /**
- * 质保期 Dispute 当前状态不允许财务确认（#1337 拆 4c-1）：没有 Dispute、
- * 还没提交裁决（submittedAt 未设）或已结案（resolvedAt 已设，GLOSSARY
- * 「Dispute」：结案 = 财务确认）；退款裁决没带金额（正常提交路径不会
- * 发生）确认时也用它拒（fail-closed）。消息固定写 "confirming a
- * verdict"，不要复用 WarrantyDisputeVerdictStateError（写法同它）。
+ * 质保期 Dispute 当前状态不允许财务确认（#1337 拆 4c-1，#3185 2/2）：
+ * 没有 Dispute、还没提交裁决（submittedAt 未设）、已结案（resolvedAt
+ * 已设，GLOSSARY「Dispute」：结案 = 财务确认）或读到的提交已被驳回并
+ * 重新提交（expectedSubmittedAt 对不上，防 ABA）；退款裁决没带金额
+ *（正常提交路径不会发生）确认时也用它拒（fail-closed）。消息固定写
+ * "confirming a verdict"，不要复用 WarrantyDisputeVerdictStateError
+ *（写法同它）。
  */
 export class WarrantyDisputeConfirmStateError extends Error {
   constructor(claimId: string, reason: string) {
@@ -1934,14 +1936,18 @@ export interface WarrantyClaims {
    * 账（金额 = 提交裁决时的 amountCents）与 Recovery 事件——Claim 已
    * 不是 refused / timedOut（如已被直接赔付）抛 WarrantyClaimStateError，
    * 同一 Job 的 Guarantee 累计上限装不下抛 GuaranteeAmountError，两种
-   * 情况 Dispute 都不结案、账本不变。Claim 不存在或 claimId 形状不对抛
-   * WarrantyClaimAccessError（不暴露是否存在）；没有 Dispute、还没
-   * 提交或已结案抛 WarrantyDisputeConfirmStateError；同一人（含提交人
-   * 不明的记录）抛 DisputeSelfConfirmationError。
+   * 情况 Dispute 都不结案、账本不变。expectedSubmittedAt（防 ABA，
+   * 写法同 rejectDisputeVerdict）：按调用方（页面）读到的那次提交确认，
+   * 读到之后被驳回并重新提交的旧请求确认不了。Claim 不存在或 claimId
+   * 形状不对抛 WarrantyClaimAccessError（不暴露是否存在）；没有
+   * Dispute、还没提交、已结案或提交时刻对不上抛
+   * WarrantyDisputeConfirmStateError；同一人（含提交人不明
+   * 的记录）抛 DisputeSelfConfirmationError。
    */
   confirmDisputeVerdict(
     operatorId: string,
     claimId: string,
+    expectedSubmittedAt: Date,
   ): Promise<WarrantyDispute>;
   /**
    * 财务 Operator 驳回质保期 Dispute 已提交、未结案的裁决（#3122 1/3，
@@ -2420,7 +2426,7 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
       return updated;
     },
 
-    async confirmDisputeVerdict(operatorId, claimId) {
+    async confirmDisputeVerdict(operatorId, claimId, expectedSubmittedAt) {
       // claimId 是不可信输入：形状不合法（含非字符串，如 Symbol——拼进
       // 错误消息的模板字符串会抛 TypeError）直接按 not found 拒（写法同
       // submitDisputeVerdict）；Operator 只按 id 读，不存在时一样用
@@ -2446,6 +2452,17 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
         throw new WarrantyDisputeConfirmStateError(
           claimId,
           "has no submitted verdict",
+        );
+      }
+      // 按调用方（页面）读到的那次提交确认（#3185 2/2，防 ABA，写法同
+      // rejectDisputeVerdict）：传入的提交时刻与刚读到的不等（读到之后
+      // 已被驳回并重新提交）时直接拒绝——不进存储层，Dispute、Claim
+      // 状态与账本都不动。放在四眼与 Claim 状态检查之前：过期的旧页面
+      // 拿到的是提交时刻冲突，不是 403 或别的状态错误。
+      if (dispute.submittedAt.getTime() !== expectedSubmittedAt.getTime()) {
+        throw new WarrantyDisputeConfirmStateError(
+          claimId,
+          "verdict was resubmitted after it was read",
         );
       }
       // 退款结案（4c-2a）：同一原子写入里结 Dispute、把 Claim 流转为
@@ -2513,14 +2530,15 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
       ) {
         throw new DisputeSelfConfirmationError(claimId);
       }
-      // expectedSubmittedAt 用这里刚读到的提交时刻（#3185 1/2，防 ABA）：
-      // core 读完到写入之间 Dispute 被驳回并重新提交时，旧确认请求在
-      // 存储层拿 0 行、走下面的重读分支转成状态错误，不会按旧裁决结案。
+      // expectedSubmittedAt 用调用方（页面）读到的那次提交时刻（#3185
+      // 2/2，防 ABA）：上面的快速检查只按刚读到的记录放行，core 读完到
+      // 写入之间 Dispute 被驳回并重新提交时，旧确认请求在存储层拿 0 行、
+      // 走下面的重读分支转成状态错误，不会按旧裁决结案。
       const confirmed = await store.confirmDispute(
         dispute.id,
         {
           confirmedBy: operatorId,
-          expectedSubmittedAt: dispute.submittedAt,
+          expectedSubmittedAt,
           resolvedAt: at,
         },
         refund,
