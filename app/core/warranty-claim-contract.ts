@@ -3429,6 +3429,43 @@ export function warrantyClaimStoreContract(
       expect(await handle.ledger()).toHaveLength(ledgerBefore.length + 2);
     });
 
+    it("confirmDispute 带 refund：被驳回裁决的留痕金额不计入累计上限（#3242 留痕只存不读，WAR-015）——驳回 50.00 后重提 50.00，上限 50.00 恰好用满、确认成功", async () => {
+      const { claim, dispute } = await refundVerdictFor("assignment-2");
+      await expect(
+        store.rejectDisputeVerdict(dispute.id, {
+          rejectedBy: "operator-2",
+          expectedSubmittedAt: DISPUTE_SUBMITTED_AT,
+          rejectedAt: DISPUTE_REJECTED_AT,
+        }),
+      ).resolves.toBeDefined();
+      expect(await handle.verdictRejections()).toHaveLength(1);
+      await store.submitDisputeVerdict(dispute.id, {
+        kind: "refund",
+        amountCents: 5_000,
+        submittedBy: "operator-1",
+        submittedAt: DISPUTE_RESUBMITTED_AT,
+      });
+      // 留痕里的 5_000 若被计入占用，5_000 + 5_000 > 5_000 会抛 GuaranteeAmountError
+      const confirmed = await store.confirmDispute(
+        dispute.id,
+        { confirmedBy: "operator-2", expectedSubmittedAt: DISPUTE_RESUBMITTED_AT, resolvedAt: DISPUTE_RESOLVED_AT },
+        {
+          claimId: claim.id,
+          expected: ["refused", "timedOut"] as const,
+          update: { status: "guaranteed" as const },
+          entries: refundEntriesFor(claim),
+          cap: { jobId: claim.jobId, limit: 5_000 },
+          recoveryEvent: {
+            cause: "refused" as const,
+            source: "guarantee" as const,
+            at: DISPUTE_RESOLVED_AT,
+          },
+        },
+      );
+      expect(confirmed?.resolvedAt).toEqual(DISPUTE_RESOLVED_AT);
+      expect((await store.get(claim.id))?.status).toBe("guaranteed");
+    });
+
     it("confirmDispute 带 refund：同一 Job 进行中返修单占用的返修费计入累计上限，加上本次才超时抛 GuaranteeAmountError、Dispute 不结案；剩余额度内成功（#2083 代理验收）", async () => {
       // 退款的 Claim 在 assignment-3（Job 为 job-assignment-3）；另一张
       // Claim 挂在 assignment-4 但记到同一 Job，指派返修占 60.00（不记账，
