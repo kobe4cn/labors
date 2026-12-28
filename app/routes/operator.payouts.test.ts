@@ -1940,6 +1940,45 @@ describe("/operator/payouts action：执行打款补写审计（#3268，ADR 0027
     }
   });
 
+  it("同一批次里一个 Worker 有多行：按人去重仍一人一条，别的批次的行不算进来", async () => {
+    const { operatorPayouts, cookie } = await setupTwoWorkers();
+    // 真实批次行按 Worker 汇总（一人一行），造不出「一人多行」：包一层
+    // listPayoutLines，把 w1 的行复制一份，再混进一条别的批次的 w3 行。
+    const repo = state.repo!;
+    const realList = repo.listPayoutLines.bind(repo);
+    const listSpy = vi
+      .spyOn(repo, "listPayoutLines")
+      .mockImplementation(async () => {
+        const lines = await realList();
+        // runPayout 生成批次前自己也会调一次（那时还没有行），原样返回。
+        const w1 = lines.find((line) => line.workerId === "w1");
+        if (!w1) return lines;
+        return [
+          ...lines,
+          { ...w1 },
+          { ...w1, payoutId: "other-payout", workerId: "w3" },
+        ];
+      });
+
+    try {
+      const result = (await operatorPayouts.action(
+        actionArgs({ Cookie: cookie }, { body: payoutIntentBody() }),
+      )) as { data: unknown; init?: ResponseInit };
+      expect(result.init?.status ?? 200).toBe(200);
+      expect(listSpy).toHaveBeenCalled();
+    } finally {
+      listSpy.mockRestore();
+    }
+
+    const payouts = await repo.listPayouts();
+    const { rows, total } = await auditRows();
+    expect(total).toBe(2);
+    expect(rows.map((row) => row.subject!.id).sort()).toEqual(["w1", "w2"]);
+    for (const row of rows) {
+      expect(row.object).toEqual({ type: "payout", id: payouts[0]!.id });
+    }
+  });
+
   it("没有生成批次（没有应付，409 nothingToPay）：不写审计", async () => {
     const { operatorPayouts } = await loadRoutes();
     const cookie = await createOperator(
