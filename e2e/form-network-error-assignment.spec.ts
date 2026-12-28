@@ -6,8 +6,8 @@
 // 做法同 #3133 的 clientAction：fetch 因断网抛 TypeError 时返回
 // { networkError: true, intent, claimId } 留在原页；真实 4xx / 5xx 原样
 // 抛出（另有 500 用例锁「走错误页、不出网络提示」）。不自动重放：拦截
-// 期间每张单只发出 1 次 POST（状态不推进即证），恢复后人工再点一次才
-// 成功。断网用 page.route abort 拦本路由 .data 的 POST，写法同
+// 期间每次提交只发出 1 次 POST（按被 abort 的 POST 计数断言，状态也不
+// 推进），恢复后人工再点一次才成功。断网用 page.route abort 拦本路由 .data 的 POST，写法同
 // form-network-error-g3.spec.ts；状态全部在测试进程里造（publishE2eJob
 // → grab → checkIn → …，Worker 界面只负责断网提交与断言），每个状态尽
 // 量覆盖多个表单。账号：专用号段 +6421000322xx（发码 60 秒限频，Worker
@@ -74,11 +74,22 @@ const JOB_TITLES = {
   serverError: "E2E 3217 server error job",
 } as const;
 
-/** 只拦本路由 .data 的 POST（GET 照常放行），写法同 #3133 的 abortPost。 */
-async function abortPost(page: Page, path: string): Promise<void> {
-  await page.route(`**${path}.data*`, (route) =>
-    route.request().method() === "POST" ? route.abort() : route.continue(),
-  );
+/**
+ * 只拦本路由 .data 的 POST（GET 照常放行），写法同 #3133 的 abortPost。
+ * 返回被 abort 的 POST 计数：拦截期间 POST 全被 abort，客户端就算自动
+ * 重发状态也不会推进，「不重放」只能靠计数证明。
+ */
+async function abortPost(
+  page: Page,
+  path: string,
+): Promise<{ count: () => number }> {
+  let posts = 0;
+  await page.route(`**${path}.data*`, (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    posts += 1;
+    return route.abort();
+  });
+  return { count: () => posts };
 }
 
 /** 500 错误页不得出现（否定断言都放在有存在性断言的用例里，#1101）。 */
@@ -180,7 +191,7 @@ test.describe.serial("Assignment 详情表单网络中断（#3217）", () => {
       // 断网提交完工凭证：留在原页、本表单按钮上方出提示；Variation 与
       // 放弃（同一页的另两个表单）的提示不亮——clientAction 按 intent
       // 区分，完工凭证失败不能点亮别的表单。
-      await abortPost(page, path);
+      const aborted = await abortPost(page, path);
       await page
         .getByRole("button", { name: SUBMIT_EVIDENCE, exact: true })
         .click();
@@ -188,6 +199,7 @@ test.describe.serial("Assignment 详情表单网络中断（#3217）", () => {
         1,
       );
       await expect(networkAlert(page, "evidence-network-error")).toBeVisible();
+      await expect.poll(() => aborted.count()).toBe(1);
       await expect(page.getByTestId("variation-network-error")).toHaveCount(0);
       await expect(page.getByTestId("abandon-network-error")).toHaveCount(0);
       await expect(page.locator('textarea[name="note"]')).toHaveValue(
@@ -212,6 +224,7 @@ test.describe.serial("Assignment 详情表单网络中断（#3217）", () => {
       await expect(
         networkAlert(page, "variation-network-error"),
       ).toBeVisible();
+      await expect.poll(() => aborted.count()).toBe(2);
       // 同一时刻只有一个表单亮提示：完工凭证的提示随这次中断的提交清掉。
       await expect(page.getByTestId("evidence-network-error")).toHaveCount(0);
       await expect(page.locator('input[name="variationAmount"]')).toHaveValue(
@@ -233,8 +246,10 @@ test.describe.serial("Assignment 详情表单网络中断（#3217）", () => {
         .click();
       await expect(networkAlert(page, "abandon-network-error")).toHaveCount(1);
       await expect(networkAlert(page, "abandon-network-error")).toBeVisible();
+      await expect.poll(() => aborted.count()).toBe(3);
       await expectNoErrorPage(page);
-      // 三次中断的 POST 各只发出一次（不自动重放）：状态仍是 checkedIn。
+      // 三次中断的 POST 各只发出一次（不自动重放，上面逐次按计数断言）；
+      // 状态也仍是 checkedIn。
       expect((await repo.getAssignment(assignment.id))?.status).toBe(
         "checkedIn",
       );
@@ -270,13 +285,14 @@ test.describe.serial("Assignment 详情表单网络中断（#3217）", () => {
     const path = `/worker/assignments/${assignment.id}`;
     const { context, page } = await openAssignmentPage(browser, assignment.id);
     try {
-      await abortPost(page, path);
+      const aborted = await abortPost(page, path);
       await page.getByRole("button", { name: WITHDRAW, exact: true }).click();
       await expect(networkAlert(page, "withdraw-network-error")).toHaveCount(1);
       await expect(networkAlert(page, "withdraw-network-error")).toBeVisible();
+      await expect.poll(() => aborted.count()).toBe(1);
       await expectNoErrorPage(page);
       expect(new URL(page.url()).pathname).toBe(path);
-      // 中断的 POST 只发出一次：状态没退。rejectVariation 只把 Variation
+      // 中断的 POST 只发出一次（上面按计数断言），状态也没退。rejectVariation 只把 Variation
       // 标 rejected、Assignment 仍是 checkedIn（respondToLatestVariation
       // 不动 status），没退的证据就是停在 checkedIn。
       expect((await repo.getAssignment(assignment.id))?.status).toBe(
@@ -307,13 +323,14 @@ test.describe.serial("Assignment 详情表单网络中断（#3217）", () => {
     const path = `/worker/assignments/${assignment.id}`;
     const { context, page } = await openAssignmentPage(browser, assignment.id);
     try {
-      await abortPost(page, path);
+      const aborted = await abortPost(page, path);
       await page.locator('input[name="score"][value="5"]').check();
       await page
         .getByRole("button", { name: SUBMIT_RATING, exact: true })
         .click();
       await expect(networkAlert(page, "rating-network-error")).toHaveCount(1);
       await expect(networkAlert(page, "rating-network-error")).toBeVisible();
+      await expect.poll(() => aborted.count()).toBe(1);
       await expect(page.locator('input[name="score"][value="5"]')).toBeChecked();
       await expectNoErrorPage(page);
 
@@ -349,7 +366,7 @@ test.describe.serial("Assignment 详情表单网络中断（#3217）", () => {
       const disputeForm = page.locator(
         'form:has(input[name="intent"][value="raiseDispute"])',
       );
-      await abortPost(page, path);
+      const aborted = await abortPost(page, path);
       await disputeForm.locator('textarea[name="statement"]').fill(
         "The fence paint is peeling already.",
       );
@@ -365,6 +382,7 @@ test.describe.serial("Assignment 详情表单网络中断（#3217）", () => {
       await expect(
         networkAlert(page, "raise-dispute-network-error"),
       ).toBeVisible();
+      await expect.poll(() => aborted.count()).toBe(1);
       await expect(disputeForm.locator('textarea[name="statement"]')).toHaveValue(
         "The fence paint is peeling already.",
       );
@@ -412,7 +430,7 @@ test.describe.serial("Assignment 详情表单网络中断（#3217）", () => {
     const path = `/worker/assignments/${assignment.id}`;
     const { context, page } = await openAssignmentPage(browser, assignment.id);
     try {
-      await abortPost(page, path);
+      const aborted = await abortPost(page, path);
       await page
         .locator('textarea[name="noShowAppealStatement"]')
         .fill("I was on site before the window started.");
@@ -423,6 +441,7 @@ test.describe.serial("Assignment 详情表单网络中断（#3217）", () => {
       await expect(
         networkAlert(page, "no-show-appeal-network-error"),
       ).toBeVisible();
+      await expect.poll(() => aborted.count()).toBe(1);
       await expect(
         page.locator('textarea[name="noShowAppealStatement"]'),
       ).toHaveValue("I was on site before the window started.");
@@ -459,7 +478,7 @@ test.describe.serial("Assignment 详情表单网络中断（#3217）", () => {
     try {
       // open 的 Claim：断网点「接受」→ 提示亮在按钮行上方；拒绝的提示
       // 不亮（按 intent 区分）。
-      await abortPost(page, path);
+      const aborted = await abortPost(page, path);
       await page
         .getByRole("button", { name: ACCEPT_REPAIR, exact: true })
         .click();
@@ -469,6 +488,7 @@ test.describe.serial("Assignment 详情表单网络中断（#3217）", () => {
       await expect(
         networkAlert(page, "warranty-claim-accept-network-error"),
       ).toBeVisible();
+      await expect.poll(() => aborted.count()).toBe(1);
       await expect(
         page.getByTestId("warranty-claim-refuse-network-error"),
       ).toHaveCount(0);
@@ -487,7 +507,7 @@ test.describe.serial("Assignment 详情表单网络中断（#3217）", () => {
 
       // 断网提交返修：照片控件翻面（#2642）后再选文件；提示亮在提交
       // 按钮上方、照片与说明保留。
-      await abortPost(page, path);
+      const abortedRepair = await abortPost(page, path);
       await expect(page.getByText("Take photo", { exact: true })).toBeVisible();
       await page
         .locator('input[name="repairPhotos"]')
@@ -504,6 +524,7 @@ test.describe.serial("Assignment 详情表单网络中断（#3217）", () => {
       await expect(
         networkAlert(page, "warranty-repair-network-error"),
       ).toBeVisible();
+      await expect.poll(() => abortedRepair.count()).toBe(1);
       await expect(page.locator('textarea[name="repairNote"]')).toHaveValue(
         "Replaced the washer, no more leak.",
       );
@@ -545,7 +566,7 @@ test.describe.serial("Assignment 详情表单网络中断（#3217）", () => {
     const path = `/worker/assignments/${assignment.id}`;
     const { context, page } = await openAssignmentPage(browser, assignment.id);
     try {
-      await abortPost(page, path);
+      const aborted = await abortPost(page, path);
       await page.getByRole("button", { name: REFUSE, exact: true }).click();
       await expect(
         networkAlert(page, "warranty-claim-refuse-network-error"),
@@ -553,6 +574,7 @@ test.describe.serial("Assignment 详情表单网络中断（#3217）", () => {
       await expect(
         networkAlert(page, "warranty-claim-refuse-network-error"),
       ).toBeVisible();
+      await expect.poll(() => aborted.count()).toBe(1);
       await expect(
         page.getByTestId("warranty-claim-accept-network-error"),
       ).toHaveCount(0);
