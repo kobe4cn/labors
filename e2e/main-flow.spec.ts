@@ -4197,6 +4197,42 @@ test.describe.serial("主链路", () => {
     await expect(listRow.getByRole("cell").nth(4)).toContainText("NZ$5.50");
   });
 
+  // 改价输入框随重读同步到新价（#3200 浏览器验收 ⚠️）：标签页 A 自己
+  // 改过价（输入框里是手输的值），标签页 B 再降价后，A 取消拿到 409
+  // 重读，输入框跟着价格卡显示 80.00，不再停在 A 早先手输的 100。
+  test("详情页：标签页 A 改过价后被别处降价，409 重读后改价输入框显示新价（#3200）", async () => {
+    const page = requesterPage!;
+    const job = await publishE2eJob("requester-1", "E2E price input resync job");
+    await login(page, REQUESTER_PHONE, `/requester/jobs/${job.id}`);
+    const priceCard = page
+      .getByText("Job price", { exact: true })
+      .first()
+      .locator("..");
+    // 标签页 A 先自己降到 100（输入框里留的是手输的「100」）。
+    await page.getByLabel("New job price").fill("100");
+    await page.getByRole("button", { name: "Update price" }).click();
+    await expect(priceCard).toContainText("NZ$100.00");
+    await page.getByRole("button", { name: "Cancel job" }).click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toContainText("NZ$100.00");
+
+    // 标签页 B 降到 80。
+    const pageB = await page.context().newPage();
+    await pageB.goto(`/requester/jobs/${job.id}`);
+    await pageB.getByLabel("New job price").fill("80");
+    await pageB.getByRole("button", { name: "Update price" }).click();
+    await expect(
+      pageB.getByText("Job price", { exact: true }).first().locator(".."),
+    ).toContainText("NZ$80.00");
+    await pageB.close();
+
+    // A 按旧价确认 → 409 重读：价格卡与改价输入框都是 80.00。
+    await dialog.getByRole("button", { name: "Cancel job" }).click();
+    await expect(page.getByText("status or price has changed")).toBeVisible();
+    await expect(priceCard).toContainText("NZ$80.00");
+    await expect(page.getByLabel("New job price")).toHaveValue("80.00");
+  });
+
   // 先降价、后到的取消按确认价判 stale（#3200）：确认框按页面加载时的
   // 120.00 显示退款金额，另一个标签页把价格降到 80.00 后再确认，action
   // 比对 cancelPrice 与当前价不一致 → 409 重读，提示泛指「状态或价格
@@ -4233,6 +4269,7 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByText("Job price", { exact: true }).first().locator(".."),
     ).toContainText("NZ$80.00");
+    await expect(page.getByLabel("New job price")).toHaveValue("80.00");
     await pageB.close();
 
     // 重读后重新确认：确认框按 80.00 算退款金额，确认后取消成功。
@@ -6276,7 +6313,7 @@ test.describe.serial("主链路", () => {
         await expect(
           page.getByText("Job price", { exact: true }).first().locator(".."),
         ).toContainText(formatNzd(openAfter!.price, "en"));
-        await expect(page.getByLabel("New job price")).toHaveValue("80.00");
+        await expect(page.getByLabel("New job price")).toHaveValue("120.00", { timeout: 2000 });
       } else {
         // 取消赢（或降价先完成、取消按新价结算）：Cancelled。取消后金额区
         // 第一行是「发布时金额」，不拿它和库里价格比。

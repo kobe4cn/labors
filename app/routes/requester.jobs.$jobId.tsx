@@ -3121,6 +3121,15 @@ export default function RequesterJobDetailPage() {
   // 改价的客户端判定（#394）与发布页共用 parsePrice（同一判定、同一
   // 上限），提交前后提示的错误码一致；输入 trim 后为空时不判定。
   const [price, setPrice] = useState((jobPriceCents / 100).toFixed(2));
+  // 重读后价格变了（本页改价成功、别的标签页改价后 409 重读，#3200 验收）
+  // 输入框跟着同步到新价，不停在旧值或之前手输的值上。渲染期按上一次
+  // 的价格比对后调整 state（React 文档「props 变化时调整 state」写法），
+  // 价格没变的重读不碰正在输入的值。
+  const [priceSyncedCents, setPriceSyncedCents] = useState(jobPriceCents);
+  if (priceSyncedCents !== jobPriceCents) {
+    setPriceSyncedCents(jobPriceCents);
+    setPrice((jobPriceCents / 100).toFixed(2));
+  }
   const parsedPrice = price.trim() === "" ? undefined : parsePrice(price);
   const clientPriceError =
     parsedPrice !== undefined && "error" in parsedPrice
