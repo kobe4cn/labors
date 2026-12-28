@@ -617,12 +617,15 @@ export interface WarrantyClaimStore {
   ): Promise<WarrantyDispute | undefined>;
   /**
    * 条件写入质保期 Dispute 的财务确认（#1337 拆 4c-1 / 4c-2a / 4c-2b，
-   * 确认即结案）：只在已提交且未结案、且提交人 ≠ 确认人（四眼原则，
+   * 确认即结案）：只在已提交且未结案、提交时刻与 expectedSubmittedAt
+   * 相等（防 ABA：core 读到之后被驳回并重新提交的旧请求确认不了，
+   * 写法同 rejectDisputeVerdict）、且提交人 ≠ 确认人（四眼原则，
    * #1512 / #1608；submitted_by 为空时 <> 为 NULL、按拒处理，
    * fail-closed）、且裁决类型与 refund 参数一致（不带 refund 只结
    * reject 裁决，带 refund 只结 refund 裁决，类型不符同样不写、返回
    * undefined，4c-2b）时写 confirmedBy / resolvedAt 并返回更新后的
-   * Dispute；Dispute 不存在、还没提交、已结案或同一人确认都不写、返回
+   * Dispute；Dispute 不存在、还没提交、已结案、提交时刻对不上或同一
+   * 人确认都不写、返回
    * undefined（调用方转成业务错误）。驳回结案不改 Claim、不写账本，只让 assignRepair 不再
    * 被这张 Dispute 拦下（#432 决定 4）。refund（4c-2a）在同一原子写入
    * 里（ADR 0005：读账本、判断、写全在这里）多做三件事：核对
@@ -638,7 +641,7 @@ export interface WarrantyClaimStore {
    */
   confirmDispute(
     disputeId: string,
-    confirm: { confirmedBy: string; resolvedAt: Date },
+    confirm: { confirmedBy: string; expectedSubmittedAt: Date; resolvedAt: Date },
     refund?: ConfirmDisputeRefund,
   ): Promise<WarrantyDispute | undefined>;
   /**
@@ -1361,7 +1364,7 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
 
   async confirmDispute(
     disputeId: string,
-    confirm: { confirmedBy: string; resolvedAt: Date },
+    confirm: { confirmedBy: string; expectedSubmittedAt: Date; resolvedAt: Date },
     refund?: ConfirmDisputeRefund,
   ): Promise<WarrantyDispute | undefined> {
     const ledger = this.ledger;
@@ -1383,19 +1386,21 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
             refund.cap.jobId,
           );
     // 检查与写入之间没有 await（写法同 submitDisputeVerdict）：找到
-    // 「已提交、未结案、提交人 ≠ 确认人、裁决类型与 refund 参数一致」
-    // 的 Dispute 才往下走，事件循环不插队，内存实现里判断与写入原子；
-    // 条件写入对齐 PG 的 UPDATE ... WHERE submitted_at IS NOT NULL AND
-    // resolved_at IS NULL AND submitted_by <> confirmed_by AND
-    // verdict_kind = ...（submitted_by 为空时 <> 是 NULL，同样拒——
-    // fail-closed）。形状不对的 id 按「没有 Dispute」返回
-    // undefined（写法同 transition）。
+    // 「已提交、未结案、提交时刻与 expectedSubmittedAt 相等、提交人 ≠
+    // 确认人、裁决类型与 refund 参数一致」的 Dispute 才往下走，事件
+    // 循环不插队，内存实现里判断与写入原子；条件写入对齐 PG 的
+    // UPDATE ... WHERE submitted_at = expected AND resolved_at IS NULL
+    // AND submitted_by <> confirmed_by AND verdict_kind = ...（提交时刻
+    // 按值相等比较，写进来的可能是同一时刻的不同 Date 实例；
+    // submitted_by 为空时 <> 是 NULL，同样拒——fail-closed）。形状不对
+    // 的 id 按「没有 Dispute」返回 undefined（写法同 transition）。
     if (!isPlausibleId(disputeId)) return undefined;
     const dispute = this.disputes.find((entry) => entry.id === disputeId);
     if (
       dispute === undefined ||
       dispute.submittedAt === undefined ||
       dispute.resolvedAt !== undefined ||
+      dispute.submittedAt.getTime() !== confirm.expectedSubmittedAt.getTime() ||
       dispute.submittedBy === undefined ||
       dispute.submittedBy === confirm.confirmedBy ||
       dispute.verdictKind !== (refund === undefined ? "reject" : "refund")
@@ -2508,16 +2513,24 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
       ) {
         throw new DisputeSelfConfirmationError(claimId);
       }
+      // expectedSubmittedAt 用这里刚读到的提交时刻（#3185 1/2，防 ABA）：
+      // core 读完到写入之间 Dispute 被驳回并重新提交时，旧确认请求在
+      // 存储层拿 0 行、走下面的重读分支转成状态错误，不会按旧裁决结案。
       const confirmed = await store.confirmDispute(
         dispute.id,
-        { confirmedBy: operatorId, resolvedAt: at },
+        {
+          confirmedBy: operatorId,
+          expectedSubmittedAt: dispute.submittedAt,
+          resolvedAt: at,
+        },
         refund,
       );
       if (confirmed === undefined) {
-        // 存储层拒绝：已结案（终局）、还没提交、并发下同时确认，或四眼
-        // 原则。最后一种只有读到的记录是旧快照时才会走到这里（上面的
-        // 快速检查已经放行），重读一次区分——路由按 error.name 把它和
-        // 「状态不允许」分开映射，不能笼统抛状态错误。
+        // 存储层拒绝：已结案（终局）、还没提交、并发下同时确认、提交
+        // 时刻对不上（读到之后被驳回并重新提交，expectedSubmittedAt
+        // 没命中），或四眼原则。后面的只有读到的记录是旧快照时才会走
+        // 到这里（上面的快速检查已经放行），重读一次区分——路由按
+        // error.name 把它和「状态不允许」分开映射，不能笼统抛状态错误。
         const latest = await store.getDisputeByClaim(claimId);
         if (latest?.submittedBy === operatorId) {
           throw new DisputeSelfConfirmationError(claimId);

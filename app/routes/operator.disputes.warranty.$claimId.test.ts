@@ -2042,6 +2042,27 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
     expect(confirmed.resolvedAt).toEqual(NOW);
   });
 
+  it("驳回成功补写一条审计（#3240）：操作人 finance-2、动作码 warrantyDispute.rejectVerdict、数据主体原 Worker、对象 Claim、平台范围、无理由", async () => {
+    const { route } = await loadRoute();
+    const { claimId } = await seedSubmittedVerdict({ kind: "refund", amount: "10.00" });
+    const cookie = await createOperator("finance-2", "+64210000006", "finance");
+
+    await route.action(actionArgs(claimId, rejectForm(), { Cookie: cookie }));
+
+    const rows = await auditRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toEqual({
+      id: expect.any(String),
+      occurredAt: expect.any(Date),
+      actor: { kind: "user", userId: "finance-2" },
+      action: "warrantyDispute.rejectVerdict",
+      subject: { type: "user", id: "worker-1" },
+      object: { type: "warrantyClaim", id: claimId },
+      scopeOrganizationId: null,
+      reason: null,
+    });
+  });
+
   it("提交人本人（finance）POST 驳回：403（四眼原则），裁决四列保留", async () => {
     const { route } = await loadRoute();
     const { claimId } = await seedSubmittedVerdict({ kind: "reject" });
@@ -2057,6 +2078,8 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
     expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
     expect(await disputeOf(claimId)).toEqual(before);
     expect(before?.submittedAt).not.toBeUndefined();
+    // 被拒不写审计（#3240）。
+    expect(await auditRows()).toEqual([]);
   });
 
   it.each(
@@ -2082,6 +2105,8 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
     expect(thrownStatus(caught)).toBe(403);
     expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
     expect(await disputeOf(claimId)).toEqual(before);
+    // 被拒不写审计（#3240）。
+    expect(await auditRows()).toEqual([]);
   });
 
   it.each([
@@ -2212,6 +2237,8 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
     expect(result).toMatchObject({ data: { error: "conflict" } });
     expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
     expect(await disputeOf(claimId)).toEqual(before);
+    // 被拒不写审计（#3240）。
+    expect(await auditRows()).toEqual([]);
   });
 
   it("已结案后 POST 驳回：409 冲突，结案记录不变", async () => {

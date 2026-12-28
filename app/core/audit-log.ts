@@ -19,9 +19,9 @@ export type AuditActorKind = "user" | "system";
 export type AuditSubjectType = "user" | "organization";
 
 /**
- * 首发全部动作码（#3098 清单）：各领域票只用这些码，不改清单；页面票
- * 给每个码配中英文标签。record 收到清单外的码一律拒绝，防止各领域票
- * 手滑造出没对过账的码。
+ * 首发全部动作码（#3098 清单）：后续票可追加，新增时须同时归入 FINANCE
+ * 或 NON_FINANCE 之一；页面票给每个码配中英文标签。record 收到清单外的
+ * 码一律拒绝，防止各领域票手滑造出没对过账的码。
  */
 export const AUDIT_ACTIONS = [
   // 身份
@@ -42,6 +42,7 @@ export const AUDIT_ACTIONS = [
   "dispute.orderRework",
   "warrantyDispute.submitVerdict",
   "warrantyDispute.confirmVerdict",
+  "warrantyDispute.rejectVerdict",
   "warrantyRepair.assign",
   "warrantyRepair.cancel",
   // 资金
@@ -140,6 +141,7 @@ export const NON_FINANCE_AUDIT_ACTIONS: readonly AuditAction[] = [
   "dispute.orderRework",
   "warrantyDispute.submitVerdict",
   "warrantyDispute.confirmVerdict",
+  "warrantyDispute.rejectVerdict",
   "warrantyRepair.assign",
   "warrantyRepair.cancel",
   // 配置（feeRate.schedule、feeRate.revoke 在资金类）

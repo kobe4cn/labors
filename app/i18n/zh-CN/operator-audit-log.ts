@@ -59,6 +59,8 @@ const zhCN: Record<keyof typeof enOperatorAuditLog, string> = {
     "提交质保期 Dispute 裁决",
   "operator.auditLog.action.warrantyDispute.confirmVerdict":
     "确认质保期 Dispute 裁决",
+  "operator.auditLog.action.warrantyDispute.rejectVerdict":
+    "驳回质保期 Dispute 裁决",
   "operator.auditLog.action.warrantyRepair.assign": "指派质保返修",
   "operator.auditLog.action.warrantyRepair.cancel": "取消质保返修",
   // 资金
