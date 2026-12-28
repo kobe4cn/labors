@@ -41,7 +41,9 @@ import {
   type Marketplace,
 } from "../core/marketplace";
 import {
+  isJobPriceChangedError,
   JobNotHideableError,
+  JobPriceChangedError,
   TopUpAlreadyPendingError,
   type ChangeJobPriceResult,
 } from "../core/marketplace/jobs";
@@ -1060,6 +1062,30 @@ describe("命令门面的角色收口", () => {
 
     await expect(requester.changeJobPrice(ownJob.id, 20_000)).rejects.toBe(
       pending,
+    );
+  });
+
+  // #3201：opts.expectedPrice（页面确认时的旧价）原样透传给 Core 第 5
+  // 参，并发落败时 Core 抛的 JobPriceChangedError 原样上抛（路由映射
+  // 409），不映射成 400/403、不吞。
+  it("changeJobPrice：opts.expectedPrice 透传给 Core 第 5 参，JobPriceChangedError 原样上抛", async () => {
+    const { marketplace } = setup();
+    const requester = commandsFor(USERS.requester, marketplace);
+    const ownJob = await requester.publishJob(publishInput());
+    const stale = new JobPriceChangedError(ownJob.id, 10_000, 6_000);
+    const spy = vi
+      .spyOn(marketplace, "changeJobPrice")
+      .mockRejectedValueOnce(stale);
+
+    await expect(
+      requester.changeJobPrice(ownJob.id, 7_000, { expectedPrice: 10_000 }),
+    ).rejects.toSatisfy(isJobPriceChangedError);
+    expect(spy).toHaveBeenCalledWith(
+      "requester-1",
+      ownJob.id,
+      7_000,
+      undefined,
+      10_000,
     );
   });
 

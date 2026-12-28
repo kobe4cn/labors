@@ -13,6 +13,7 @@ import {
 import type { MarketplaceDeps, PublishJobInput } from "./marketplace";
 import { InMemoryDisputeStore, type NoShowVerdictKind } from "./dispute";
 import {
+  isJobPriceChangedError,
   JobNotHideableError,
   ReopenEndInvalidError,
   TopUpAlreadyPaidError,
@@ -10402,6 +10403,101 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     } finally {
       await repo.saveTierRules([...DEFAULT_TIER_RULES]);
     }
+  });
+
+  // #3201：改价并发落败不能用重读到的价格重新判断加价降价——确认之后
+  // 价格已被并发请求改过时，降价请求会按新价变成加价、留下待补付的
+  // Top-up（#3134 验收发现）。expectedPrice 与重读到的 job.price 不同
+  // 就按并发修改拒绝，去掉比较这个用例变红（会成功走 topUpPending）。
+  it("并发降到 60 生效后再提交降到 70（expectedPrice=12000）：抛 JobPriceChangedError，不留 Top-up、不动账本、价格不变（#3201）", async () => {
+    const { marketplace, repo, payments } = await setup({
+      instantPayment: false,
+    });
+    const awaiting = await marketplace.publishJob({
+      ...publishInput("r1"),
+      price: 12_000,
+    });
+    await marketplace.confirmJobPayment(awaiting.id);
+    // 并发方先赢：120 → 60（零费率，账本只多一条退款分录）。
+    await marketplace.changeJobPrice("r1", awaiting.id, 6_000);
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+
+    const rejection = await marketplace
+      .changeJobPrice("r1", awaiting.id, 7_000, undefined, 12_000)
+      .then(
+        () => {
+          throw new Error("expected the stale-price change to be rejected");
+        },
+        (error: unknown) => error,
+      );
+    expect(isJobPriceChangedError(rejection)).toBe(true);
+    if (isJobPriceChangedError(rejection)) {
+      expect(rejection.jobId).toBe(awaiting.id);
+      expect(rejection.expectedPrice).toBe(12_000);
+      expect(rejection.recordedPrice).toBe(6_000);
+    }
+    // 拒绝路径什么都不写：价格留在并发方写的 60，账本只有发布与并发
+    // 降价自己的分录，没有 pending 的 price_change Top-up，网关没建
+    // Top-up 的 PaymentIntent。
+    expect((await marketplace.getJob(awaiting.id))?.price).toBe(6_000);
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
+    expect(await topUpsOf(repo, awaiting.id)).toEqual([]);
+    expect(topUpIntents(payments)).toEqual([]);
+  });
+
+  it("带 expectedPrice 的正常加价（与当前价一致）：照旧记 pending Top-up（#3201）", async () => {
+    const { marketplace, repo } = await setup({ instantPayment: false });
+    const awaiting = await marketplace.publishJob({
+      ...publishInput("r1"),
+      price: 12_000,
+    });
+    await marketplace.confirmJobPayment(awaiting.id);
+
+    const result = await marketplace.changeJobPrice(
+      "r1",
+      awaiting.id,
+      13_000,
+      undefined,
+      12_000,
+    );
+
+    expect(result.kind).toBe("topUpPending");
+    expect(await topUpsOf(repo, awaiting.id)).toHaveLength(1);
+    expect((await marketplace.getJob(awaiting.id))?.price).toBe(12_000);
+  });
+
+  it("带 expectedPrice 的正常降价（与当前价一致）：照旧立即生效（#3201）", async () => {
+    const { marketplace, repo } = await setup({ instantPayment: false });
+    const awaiting = await marketplace.publishJob({
+      ...publishInput("r1"),
+      price: 12_000,
+    });
+    await marketplace.confirmJobPayment(awaiting.id);
+
+    const result = await marketplace.changeJobPrice(
+      "r1",
+      awaiting.id,
+      11_000,
+      undefined,
+      12_000,
+    );
+
+    expect(result.kind).toBe("changed");
+    expect((await marketplace.getJob(awaiting.id))?.price).toBe(11_000);
+  });
+
+  it("不传 expectedPrice：行为不变（并发价差也按重读价处理，#3201 不改老调用方）", async () => {
+    const { marketplace, repo } = await setup({ instantPayment: false });
+    const awaiting = await marketplace.publishJob(publishInput("r1"));
+    await marketplace.confirmJobPayment(awaiting.id);
+    await marketplace.changeJobPrice("r1", awaiting.id, 6_000);
+
+    // 老调用方不传 expectedPrice：Core 按重读到的价判断，60 → 70 是
+    // 加价，照旧走 topUpPending（不在本票保护范围）。
+    const result = await marketplace.changeJobPrice("r1", awaiting.id, 7_000);
+
+    expect(result.kind).toBe("topUpPending");
+    expect(await topUpsOf(repo, awaiting.id)).toHaveLength(1);
   });
 });
 

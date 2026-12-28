@@ -39,12 +39,14 @@ export function withInstantPayment(inner: Marketplace): Marketplace {
       jobId: string,
       newPrice: Cents,
       paymentLimitCents?: Cents,
+      expectedPrice?: Cents,
     ): Promise<ChangeJobPriceResult> {
       const result = await inner.changeJobPrice(
         requesterId,
         jobId,
         newPrice,
         paymentLimitCents,
+        expectedPrice,
       );
       if (result.kind !== "topUpPending") {
         return result;

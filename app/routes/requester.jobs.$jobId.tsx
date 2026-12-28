@@ -58,10 +58,12 @@ import type { AuditAction, AuditEntry } from "../core/audit-log";
 import { getServerAuditLog } from "../core/audit-log.server";
 import {
   currentAssignmentForJob,
+  isJobPriceChangedError,
   isReopenEndInvalidError,
   isTopUpAlreadyPaidError,
   isTopUpAlreadyPendingError,
 } from "../core/marketplace";
+import { parseExpectedPriceCents } from "../core/expected-price";
 import { currentAssignmentForRow } from "../core/marketplace/current-assignment-for-row";
 import type {
   Assignment,
@@ -2027,6 +2029,24 @@ export async function action({ request, params }: Route.ActionArgs) {
     getServerDisputes(),
   );
   if (intent === "changePrice") {
+    // 页面确认时的旧价（#3201，#784「动钱操作的确认金额以页面加载时
+    // 为准」）：改价表单带隐藏的 expectedPrice（页面加载时的价格，分）。
+    // 不可信输入：字段缺失保持现状（不比较）；存在但不合法 400，在
+    // 扣款、记账之前返回，不动任何数据；与当前读到的 job.price 不同
+    // 说明期间价格已被并发请求改过 → 409，不 500、不建 Top-up。
+    const expectedPrice = form.has("expectedPrice")
+      ? parseExpectedPriceCents(form.get("expectedPrice"))
+      : undefined;
+    if (expectedPrice === null) {
+      return data({ invalidExpectedPrice: true }, { status: 400 });
+    }
+    // action 自己读到的价格与确认时的旧价不同：并发改价在提交前已经
+    // 生效，不再往下走（409 不调命令、不建 Top-up PaymentIntent，账本
+    // 与价格都不动）；两边一致时也把 expectedPrice 透传给 Core，挡住
+    // action 读价之后、Core 重读之前的窄窗口。
+    if (expectedPrice !== undefined && expectedPrice !== job.price) {
+      return editConflictData("changePrice");
+    }
     // 新价是不可信输入：先过 parsePrice（与发布页同一判定、同一上限），
     // 字段错误 400 在扣款、记账之前返回，不动任何数据（#394 验收标准 2）。
     // priceValue 原样回传，组件只在输入没变时回显服务端错误。
@@ -2039,21 +2059,28 @@ export async function action({ request, params }: Route.ActionArgs) {
     if ("error" in parsed) {
       return priceErrorData(parsed.error, priceValue);
     }
-    if (parsed.cents === job.price) {
+    // priceUnchanged、收款开关、付款上限都以确认时的旧价为基准：action
+    // 自己读到的价格与它不同时已经在上面按并发修改 409，走到这里两者
+    // 一致（expectedPrice 缺省时 base 就是 job.price，行为不变）。
+    const base = expectedPrice ?? job.price;
+    if (parsed.cents === base) {
       return priceErrorData("priceUnchanged", priceValue);
     }
     // 加价要先补付差额（ADR 0018：Core 只记待补付，收款在付款页完成）：
     // 收款开关关着（Stripe 密钥没配齐）时没有收款通道，待补付会一直
     // 挂着，入口隐藏之外服务端也在调命令前拦下。降价只记账，开关关着
     // 也能用。
-    if (!isPaymentCollectionAvailable() && parsed.cents > job.price) {
+    if (!isPaymentCollectionAvailable() && parsed.cents > base) {
       return priceErrorData("priceIncreaseUnavailable", priceValue);
     }
     try {
       // Organization 名下的单以 onBehalfOf 发到命令层（#767 拆 2+3）；
-      // 个人单它是 undefined，行为不变。
+      // 个人单它是 undefined，行为不变。expectedPrice（#3201）透传给
+      // Core 第 5 参：Core 重读到不同价格时抛 JobPriceChangedError，
+      // 下面的 catch 映射 409。
       const result = await commands.changeJobPrice(job.id, parsed.cents, {
         onBehalfOf,
+        expectedPrice,
       });
       // 加价只记待补付（#2041，ADR 0018）：跳付款页的 ?topUp= 分支完成
       // 补付（#2123、#2124）；降价立即生效，照旧回本页。
@@ -2091,6 +2118,12 @@ export async function action({ request, params }: Route.ActionArgs) {
           `/requester/jobs/${params.jobId}/pay?topUp=${encodeURIComponent(error.topUpId)}`,
         );
       }
+      // 并发落败（#3201）：Core 重读到的价格与表单确认的旧价不同。要
+      // 放在重读核对之前：action 自己读到的价格与 expected 一致时，
+      // 重读结果也一致，靠重读会落到下面的原样抛出变 500。
+      if (isJobPriceChangedError(error)) {
+        return editConflictData("changePrice");
+      }
       // 先按状态码回表单字段错误（#1038 决定 B、#867）：未授权 Member
       // 以 Organization 名义加价 403、已授权 Member 超本人上限 400——
       // 命令层抛的是 data(null, { status })（DataWithResponseInit 不是
@@ -2099,9 +2132,10 @@ export async function action({ request, params }: Route.ActionArgs) {
       // 落到下面的核对会原样抛出、冒到根 ErrorBoundary。
       // 只在确实加价时映射：命令层的 403 还可能来自别处（如核对之后被
       // 移出 Organization，requesterIdFor / paymentLimitFor 抛 403），
-      // 降价遇到时不能显示「没有加价的权限」，照旧往下走。
+      // 降价遇到时不能显示「没有加价的权限」，照旧往下走。基准价与
+      // 前面的拦截一致（#3201：以确认时的旧价为准）。
       const status = (error as { init?: ResponseInit } | null)?.init?.status;
-      if (parsed.cents > job.price) {
+      if (parsed.cents > base) {
         if (status === 403) {
           return priceErrorData("paymentNotAuthorized", priceValue, 403);
         }
@@ -4262,6 +4296,14 @@ export default function RequesterJobDetailPage() {
                 className="flex flex-col gap-4 sm:flex-row sm:items-start"
               >
                 <input type="hidden" name="intent" value="changePrice" />
+                {/* 页面加载时的价格（#3201）：action 与 Core 拿它判断
+                    是否被并发改价（#784「动钱操作的确认金额以页面加载
+                    时为准」），整数分，不是输入框里的元字符串。 */}
+                <input
+                  type="hidden"
+                  name="expectedPrice"
+                  value={String(jobPriceCents)}
+                />
                 <div className="flex-1">
                   <Field
                     label={t(lang, "requester.jobDetail.changePrice.label")}

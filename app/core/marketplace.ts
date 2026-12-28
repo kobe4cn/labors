@@ -72,11 +72,13 @@ export {
 export {
   cancelNoShowJob,
   CATEGORY_ID,
+  isJobPriceChangedError,
   isPaymentLimitExceededError,
   isPublishJobRejectedError,
   isReopenEndInvalidError,
   isTopUpAlreadyPaidError,
   isTopUpAlreadyPendingError,
+  JobPriceChangedError,
   PaymentLimitExceededError,
   PublishJobRejectedError,
   ReopenEndInvalidError,

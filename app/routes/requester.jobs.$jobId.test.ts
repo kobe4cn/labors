@@ -10030,6 +10030,152 @@ describe("/requester/jobs/:jobId action：改价（#394）", () => {
       true,
     );
   });
+
+  // #3201：改价并发落败按「页面确认时的旧价」拒绝（#784），不用 Core
+  // 重读到的价格重新判断加价降价——降价请求（降到 70）不会变成加价、
+  // 留下待补付的 Top-up（#3134 验收发现的原始场景）。
+  it("并发降价在 action 读价之后、Core 重读之前生效：Core 抛 JobPriceChangedError → 409 conflict，不建 Top-up（#3201）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    // 不关立即到账，落败方（改坏时）记下的 Top-up 会被立刻生效，断言
+    // 不到「不留 pending」。
+    workerRouteState.instantPayment = false;
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const ledgerBefore = (await jobLedger(job.id)).length;
+    const repo = workerRouteState.repo!;
+    // 注入点在 repo.getJob（Core changeJobPrice 自己会重读）：第一次是
+    // action 归属门的读（价格还是 120，与 expectedPrice 一致），原样
+    // 放行；第二次是 Core 的重读——先还原，让并发降价（60）先赢，再把
+    // 新价读出去。不还原会把并发调用也注入成递归。
+    const original = repo.getJob.bind(repo);
+    let actionRead = false;
+    repo.getJob = async (...args: Parameters<typeof original>) => {
+      if (!actionRead) {
+        actionRead = true;
+        return original(...args);
+      }
+      repo.getJob = original;
+      await marketplace.changeJobPrice("requester-1", job.id, 6000);
+      return original(...args);
+    };
+    try {
+      const result = (await requesterJobDetail.action(
+        formActionArgs(
+          job.id,
+          { intent: "changePrice", price: "70.00", expectedPrice: "12000" },
+          { Cookie: cookie },
+        ),
+      )) as {
+        data: { conflict: boolean; intent?: string };
+        init: ResponseInit;
+      };
+
+      expect(result.init.status).toBe(409);
+      expect(result.data.conflict).toBe(true);
+      expect(result.data.intent).toBe("changePrice");
+      // 不回显 Core 的英文 message（「… cents, now …」）。
+      expect(JSON.stringify(result)).not.toContain("cents, now");
+    } finally {
+      repo.getJob = original;
+    }
+    // 落败方不动数据：价格是并发方写的 60.00；没有 Top-up 的收款意图、
+    // 没有 pending 的 price_change Top-up；账本只多并发降价自己的两条
+    // 退款分录，落败方一条没写。
+    expect((await repo.getJob(job.id))!.price).toBe(6000);
+    expect(topUpIntentCount()).toBe(0);
+    expect(await pendingPriceChangeTopUp(job.id)).toBeUndefined();
+    const entries = await jobLedger(job.id);
+    expect(entries).toHaveLength(ledgerBefore + 2);
+    expect(entries.slice(ledgerBefore).map((entry) => entry.memo).sort()).toEqual(
+      ["Refund Secured Amount", "Refund Service Fee"],
+    );
+  });
+
+  it("并发降价在提交前已生效（页面按 120 确认、action 读到 60）：409 conflict，不建 Top-up（#3201）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    workerRouteState.instantPayment = false;
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    // 并发方先赢：120 → 60。
+    await marketplace.changeJobPrice("requester-1", job.id, 6000);
+    const ledgerBefore = (await jobLedger(job.id)).length;
+
+    const result = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "changePrice", price: "70.00", expectedPrice: "12000" },
+        { Cookie: cookie },
+      ),
+    )) as {
+      data: { conflict: boolean; intent?: string };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(409);
+    expect(result.data.conflict).toBe(true);
+    expect(result.data.intent).toBe("changePrice");
+    expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(6000);
+    expect(topUpIntentCount()).toBe(0);
+    expect(await pendingPriceChangeTopUp(job.id)).toBeUndefined();
+    // 409 在扣款、记账之前返回：账本只有并发降价自己的分录。
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+  });
+
+  // expectedPrice 是不可信输入（#3201）：存在但不合法 400，不动任何
+  // 数据（代表值即可，parseExpectedPriceCents 本身已在
+  // app/core/expected-price.test.ts 接过整套用例集）。字段缺失保持
+  // 现状：本文件其余改价用例都不带这个字段，行为不变。
+  const invalidExpectedPrices: { label: string; value: string | File }[] = [
+    { label: "TAB", value: "\t" },
+    { label: "LF", value: "\n" },
+    { label: "CR", value: "\r" },
+    { label: "NUL", value: "\u0000" },
+    { label: "DEL", value: "\u007F" },
+    { label: "反斜杠", value: "\\" },
+    { label: "// 开头", value: "//12000" },
+    { label: "全角数字", value: "１２０００" },
+    { label: "空串", value: "" },
+    { label: "超长串", value: "1".repeat(10_000) },
+    { label: "负数", value: "-12000" },
+    { label: "小数", value: "120.00" },
+    { label: "前导零", value: "012000" },
+    { label: "非字符串（File）", value: new File(["12000"], "expected.txt") },
+  ];
+  it.each(invalidExpectedPrices)(
+    "expectedPrice 不合法（$label）→ 400，价格、账本、top_ups 都不变（#3201）",
+    async ({ value }) => {
+      const { requesterJobDetail, commitLogin, marketplace } =
+        await loadRoutes();
+      const job = await publishMyJob(marketplace);
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+      const ledgerBefore = (await jobLedger(job.id)).length;
+      const form = new FormData();
+      form.set("intent", "changePrice");
+      form.set("price", "70.00");
+      form.set("expectedPrice", value);
+
+      const result = (await requesterJobDetail.action({
+        request: new Request(`http://x/requester/jobs/${job.id}`, {
+          method: "post",
+          headers: { Origin: "http://x", Cookie: cookie },
+          body: form,
+        }),
+        params: { jobId: job.id },
+        context: {},
+      } as Route.ActionArgs)) as {
+        data: { invalidExpectedPrice?: boolean };
+        init: ResponseInit;
+      };
+
+      expect(result.init.status).toBe(400);
+      expect(result.data.invalidExpectedPrice).toBe(true);
+      // 不动任何数据：价格、账本、Top-up 与收款意图全都不变。
+      expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
+      expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+      expect(topUpIntentCount()).toBe(0);
+      expect(await pendingPriceChangeTopUp(job.id)).toBeUndefined();
+    },
+  );
 });
 
 // #3007：详情页价格区的「支付手续费」是这张单所有成功付款实际收取的

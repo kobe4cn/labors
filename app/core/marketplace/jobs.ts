@@ -55,6 +55,7 @@ import {
 import { putPhoto, type MarketplaceContext, type PhotoUpload } from "./context";
 import { TopUpAlreadyPaidError } from "./top-up-already-paid";
 import { TopUpAlreadyPendingError } from "./top-up-already-pending";
+import { JobPriceChangedError } from "./job-price-changed";
 import { cancelAndVoidTopUp } from "./top-up-void";
 import {
   notifyVariationApproved,
@@ -108,6 +109,12 @@ export {
   TopUpAlreadyPendingError,
   isTopUpAlreadyPendingError,
 } from "./top-up-already-pending";
+// JobPriceChangedError / isJobPriceChangedError 同上放独立模块（#3201，
+// 改价并发落败），这里原样再导出，对外入口不变。
+export {
+  JobPriceChangedError,
+  isJobPriceChangedError,
+} from "./job-price-changed";
 // TopUpAlreadyPaidError / isTopUpAlreadyPaidError 同上放独立模块
 // （top-up-void.ts 的 "paid" 结果在 abandonTopUp 里转成它），这里原样
 // 再导出，对外入口不变。
@@ -653,12 +660,19 @@ export interface JobCommands {
    * （记 Top-up 之前：不建 PI、不记账、价格不动），恰好等于上限放行；
    * 降价不受限。缺省（个人 Requester / 管理员 / 未授权 Member）
    * 不检查。
+   *
+   * expectedPrice（#3201，#784「动钱操作的确认金额以页面加载时为准」）
+   * 是调用方确认改价时看到的旧价格：重读到的 job.price 与它不同说明
+   * 期间价格已被并发请求改过，按并发修改抛 JobPriceChangedError——
+   * 不能用重读到的价格重新判断加价还是降价（降价请求会按新价变成
+   * 加价、留下待补付的 Top-up）。不传时行为不变。
    */
   changeJobPrice(
     requesterId: string,
     jobId: string,
     newPrice: Cents,
     paymentLimitCents?: Cents,
+    expectedPrice?: Cents,
   ): Promise<ChangeJobPriceResult>;
   /**
    * 该 Job 的 Requester 放弃一笔 pending 的 Price Change Top-up（#2293，
@@ -2033,7 +2047,13 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       }
     },
 
-    async changeJobPrice(requesterId, jobId, newPrice, paymentLimitCents) {
+    async changeJobPrice(
+      requesterId,
+      jobId,
+      newPrice,
+      paymentLimitCents,
+      expectedPrice,
+    ) {
       const job = await repo.getJob(jobId);
       if (job === undefined) {
         throw new Error(`job ${jobId} not found`);
@@ -2042,6 +2062,15 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         throw new Error(
           `job ${jobId} in status ${job.status} cannot be changed by requester ${requesterId}`,
         );
+      }
+      // 并发落败（#3201）：调用方确认时的旧价与重读到的价格不同时按
+      // 并发修改拒绝，不判断加价降价——降价请求会按新价变成加价、留下
+      // 待补付的 Top-up。放在 assertCents / 上限 / 同价判断等所有价格
+      // 判断之前：不建 Top-up、不建 PaymentIntent、不动账本，Job 价格
+      // 不变。这只是缩小窗口（重读不在事务里、无锁），降价路径的条件
+      // UPDATE 仍是最后防线。
+      if (expectedPrice !== undefined && job.price !== expectedPrice) {
+        throw new JobPriceChangedError(jobId, expectedPrice, job.price);
       }
       // 价格校验在扣款前（照 publishJob），另加拒绝 0：改价必须是正整数
       //（publishJob 从 #1436 起自己也拒 0，错误形式是

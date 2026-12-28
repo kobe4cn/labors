@@ -2500,6 +2500,14 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     // 改价走 Form POST：hidden intent + 受控初值（当前价）。
     expect(html).toContain('name="intent" value="changePrice"');
     expect(html).toContain('name="price" value="120.00"');
+    // hidden 的 expectedPrice（#3201，#784）：页面加载时的价格（整数
+    // 分），action 与 Core 拿它判断并发改价。按元素定位（#1101）。
+    const expectedPriceInput = html.match(
+      /<input[^>]*name="expectedPrice"[^>]*>/,
+    );
+    expect(expectedPriceInput).not.toBeNull();
+    expect(expectedPriceInput?.[0]).toContain('type="hidden"');
+    expect(expectedPriceInput?.[0]).toContain('value="12000"');
   });
 
   it("grabbed：只有取消入口、没有改价表单；确认块是 Check-in 前文案（退还 + Service Fee 不退，#784）", () => {
