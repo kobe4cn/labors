@@ -1207,6 +1207,7 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
       ) {
         throw new GuaranteeAmountError(
           `job ${refund.cap.jobId} already paid ${occupied} cents; this payout would exceed the per-job cap ${refund.cap.limit}`,
+          Math.max(0, refund.cap.limit - occupied),
         );
       }
       for (const entry of refund.entries) {

@@ -300,6 +300,10 @@ const AUDIT_FILTER_ACTOR_B = {
 // #3104 运营配置写操作补写审计的专用 general Operator：现建账号，审计按
 // 它的 userId 筛，不受主链路其他用例写的审计影响（也避开 60 秒发码限频）。
 const CONFIG_AUDIT_OPERATOR_PHONE = "+642100031041";
+// #3103 Category 与费率补写审计的专用 finance / general Operator：现建账号，
+// 审计按 userId 筛，不受主链路其他用例影响（也避开 60 秒发码限频）。
+const CATEGORY_AUDIT_FINANCE_PHONE = "+642100031031";
+const CATEGORY_AUDIT_GENERAL_PHONE = "+642100031032";
 // #3100 运营命令写审计的专用 Worker（rawRepo 现建，没有核验记录；不登录）。
 const AUDIT_COMMANDS_WORKER_PHONE = "+642100031003";
 // #3087 运营 Job 列表分页：库里不够 51 张单时，补的单挂在这个专用
@@ -19305,6 +19309,127 @@ test.describe.serial("主链路", () => {
     ]);
   });
 
+  // #3270（票面验收标准 1、2，Browser check 沉淀）：登记页作废失败的网关
+  // 退款，与业务同一事务补写审计，「Audit log」页可查。夹具同 #2371：
+  // publishE2eJob + cancelE2eJob 留下 Service Fee 退款分录，直写一笔
+  // 25 小时前发出、failed 的平台退款。finance（operator-1，沿用上一步
+  // 会话）在登记页填原因作废 → audit_log 恰好 +1（expect.poll）→ 从外壳
+  // 导航进审计页，对象为这张 Job 的「Gateway refund voided」一行：操作人
+  // Operator 1、范围 Platform、理由同表单。个人单的数据主体是 Requester 1，
+  // Organization 单（publishedBy 补成 requester-1，写法同 #2263）是该
+  // Organization。
+  test("退款登记页作废失败退款补写审计：个人单数据主体是 Requester 1、Organization 单是该 Organization（#3270）", async () => {
+    const page = operatorPage!;
+    const voidAndCheckAudit = async (
+      job: Awaited<ReturnType<typeof publishE2eJob>>,
+      expectedSubject: string,
+      reason: string,
+    ) => {
+      const feeEntry = (await repo.listLedgerEntries()).find(
+        (entry) => entry.jobId === job.id && entry.memo === "Refund Service Fee",
+      );
+      if (feeEntry === undefined) {
+        throw new Error("夹具缺少 Service Fee 退款分录");
+      }
+      const refundId = `re_e2e3270_${job.id}`;
+      const at = new Date(Date.now() - 25 * 60 * 60 * 1000);
+      await repo.recordGatewayRefund({
+        ledgerEntryId: feeEntry.id,
+        jobId: job.id,
+        paymentIntentId: "pi_e2e3270",
+        amount: assertCents(feeEntry.amount),
+        reference: refundId,
+        createdAt: at,
+      });
+      await repo.recordGatewayRefundEvent({
+        refundId,
+        paymentIntentId: "pi_e2e3270",
+        amount: assertCents(feeEntry.amount),
+        origin: "platform",
+        status: "failed",
+        at,
+      });
+
+      await page.goto(`/operator/jobs/${job.id}`);
+      await page.getByRole("link", { name: "Register external refunds" }).click();
+      await expect(page).toHaveURL(
+        new RegExp(`/operator/jobs/${job.id}/refunds$`),
+      );
+      const failedCard = page
+        .getByRole("heading", { level: 2, name: "Failed refunds" })
+        .locator("..");
+      const row = failedCard.locator("tbody tr").filter({ hasText: refundId });
+      await expect(row).toHaveCount(1);
+      const before = await auditLogCount();
+      await row.getByRole("button", { name: "Void and re-dispatch" }).click();
+      const dialog = page.getByRole("dialog");
+      await expect(dialog).toBeVisible();
+      await dialog.getByRole("textbox", { name: "Reason" }).fill(reason);
+      await dialog.getByRole("button", { name: "Confirm void" }).click();
+      await expect(dialog).toBeHidden();
+      await expect(
+        failedCard.getByText(
+          "Voided. The next dispatch round will refund it again.",
+        ),
+      ).toBeVisible();
+      await expect(row).toHaveCount(0);
+      await expect.poll(auditLogCount).toBe(before + 1);
+
+      await openAuditLogFromNav(page);
+      const auditRow = page
+        .getByRole("main")
+        .getByRole("row")
+        .filter({
+          has: page.getByRole("cell", { name: `job ${job.id}`, exact: true }),
+        })
+        .filter({
+          has: page.getByRole("cell", {
+            name: "Gateway refund voided",
+            exact: true,
+          }),
+        });
+      await expect(auditRow).toHaveCount(1);
+      // 七列：时间 / 操作人 / 动作 / 数据主体 / 对象 / 范围 / 理由。
+      await expect(auditRow.getByRole("cell")).toHaveText([
+        /\S/,
+        "Operator 1",
+        "Gateway refund voided",
+        expectedSubject,
+        `job ${job.id}`,
+        "Platform",
+        reason,
+      ]);
+    };
+
+    const personalJob = await publishE2eJob(
+      "requester-1",
+      "E2E 3270 personal refund audit job",
+    );
+    await cancelE2eJob("requester-1", personalJob.id);
+    await voidAndCheckAudit(
+      personalJob,
+      "Requester 1 (requester-1)",
+      "Card closed, redispatch (e2e-3270 personal)",
+    );
+
+    const orgName = "E2E Refund Audit Org Ltd";
+    const organization = await seedE2eOrganization(orgName);
+    const published = await publishE2eJob(
+      organization.id,
+      "E2E 3270 organization refund audit job",
+    );
+    const orgJob = await repo.updateJob({
+      ...published,
+      publishedBy: "requester-1",
+    });
+    await cancelE2eJob(organization.id, orgJob.id);
+    await voidAndCheckAudit(
+      orgJob,
+      `${orgName} (${organization.id})`,
+      "Card closed, redispatch (e2e-3270 organization)",
+    );
+  });
+
   // #3123（票面 Browser check，G4 LEDG-005）：资金流水 Totals 的
   // 「Refunded to requester」扣除失败 / 取消的网关退款，单列「Refund
   // failed」。专用 Requester 发一张单、Grab 前取消（三条退款分录：价格
@@ -32105,6 +32230,219 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // #3103（浏览器验收沉淀）：Category 新建 / 编辑保存 / 停用 / 启用、费率
+  // 排期与撤销各写一条审计（操作人是当前 Operator、数据主体空、平台范围、
+  // 无理由；对象是 Category id 或排期 id，撤销记被撤销那条排期的 id）；
+  // 空表单、重复 id、编辑页与费率页校验失败都不写；general 运营 POST 费率
+  // 页 403、也不写。用本用例现建的 finance / general Operator（避开 60 秒
+  // 发码限频），审计按 userId 从库里筛；费率表前后整表重置为 initial。
+  test("Category 与费率的运营命令补写审计：新建、编辑、停用、启用、排期、撤销各一条，校验失败与 general 403 不写（#3103）", async ({
+    browser,
+  }) => {
+    const finance = await repo.createUser({
+      phone: CATEGORY_AUDIT_FINANCE_PHONE,
+      role: "operator",
+      operatorPermission: "finance",
+    });
+    const general = await repo.createUser({
+      phone: CATEGORY_AUDIT_GENERAL_PHONE,
+      role: "operator",
+      operatorPermission: "general",
+    });
+    const categoryId = `test-e2e-audit-3103-${Date.now().toString(36)}`;
+    const auditLog = new PostgresAuditLog(pool);
+    const auditOf = async (userId: string) =>
+      (await auditLog.list({ actorUserId: userId }, { page: 1, pageSize: 50 }))
+        .rows;
+    const ownAudit = () => auditOf(finance.id);
+    await resetFeeRateSchedules(pool);
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const page = await context.newPage();
+      await login(page, CATEGORY_AUDIT_FINANCE_PHONE, "/operator/categories/new");
+      const createButton = page.getByRole("button", { name: "Create category" });
+
+      // 1. 新建页空表单 400：不写。
+      await createButton.click();
+      await expect(
+        page.getByText("Use lowercase letters, digits and hyphens only (max. 64 characters)."),
+      ).toBeVisible();
+      expect(await ownAudit()).toHaveLength(0);
+
+      // 2. 新建成功 → category.create；同 id 再建报错，不写。
+      const fillNew = async (id: string, name: string) => {
+        await page.getByLabel("Key (id)").fill(id);
+        await page.getByLabel("Name (English)").fill(name);
+        await page.getByLabel("Call-out Fee").fill("50");
+        await page.getByLabel("Min. photos").fill("1");
+        await page.getByLabel("Warranty (days)").fill("30");
+      };
+      await fillNew(categoryId, "E2E audit 3103");
+      await createButton.click();
+      await expect(page).toHaveURL(/\/operator\/categories$/);
+      await expect.poll(async () => (await ownAudit()).length).toBe(1);
+      await page.goto("/operator/categories/new");
+      await fillNew(categoryId, "Dup");
+      await createButton.click();
+      await expect(page.getByText("This id already exists.")).toBeVisible();
+      expect(await ownAudit()).toHaveLength(1);
+
+      // 3. 编辑页：负数 Call-out Fee 400 不写；合法值保存 → category.update。
+      await page.goto(`/operator/categories/${categoryId}`);
+      const callOut = page.getByLabel("Call-out Fee");
+      const saveCategory = page.getByRole("button", { name: "Save changes" });
+      await callOut.fill("-5");
+      await saveCategory.click();
+      await expect(page.getByText("Enter a valid value.")).toBeVisible();
+      expect(await ownAudit()).toHaveLength(1);
+      await callOut.fill("60");
+      await saveCategory.click();
+      await expect(page).toHaveURL(/\/operator\/categories$/);
+      await expect.poll(async () => (await ownAudit()).length).toBe(2);
+
+      // 4. 停用、启用 → category.deactivate、category.activate。
+      await page.goto(`/operator/categories/${categoryId}`);
+      await page.getByRole("button", { name: "Deactivate" }).click();
+      await expect(page).toHaveURL(/\/operator\/categories$/);
+      await page.goto(`/operator/categories/${categoryId}`);
+      await page.getByRole("button", { name: "Activate", exact: true }).click();
+      await expect(page).toHaveURL(/\/operator\/categories$/);
+      await expect.poll(async () => (await ownAudit()).length).toBe(4);
+
+      // 5. 费率页：百分比超上限 400 不写；合法远期排期 → feeRate.schedule。
+      await page.goto("/operator/fee-rates");
+      const effectiveDate = `${new Date().getFullYear() + 1}-06-01`;
+      await page.getByLabel("Effective date (New Zealand time)").fill(effectiveDate);
+      await page.getByLabel("Effective time (New Zealand time)").fill("10:00");
+      const servicePercent = page.getByLabel("Service Fee percent (%)");
+      await servicePercent.fill("50");
+      await page.getByRole("button", { name: "Save changes" }).click();
+      await expect(page.getByText("The percentage can be at most 30%.")).toBeVisible();
+      expect(await ownAudit()).toHaveLength(4);
+      await page.getByLabel("Effective date (New Zealand time)").fill(effectiveDate);
+      await page.getByLabel("Effective time (New Zealand time)").fill("10:00");
+      await servicePercent.fill("6.3");
+      await page.getByRole("button", { name: "Save changes" }).click();
+      await expect(page).toHaveURL(/\/operator\/fee-rates\?saved=1$/);
+      await expect.poll(async () => (await ownAudit()).length).toBe(5);
+
+      // 6. 撤销 → feeRate.revoke。
+      await page
+        .getByRole("row")
+        .filter({ hasText: "6.3% + NZ$0.00" })
+        .getByRole("button", { name: "Revoke" })
+        .click();
+      await expect.poll(async () => (await ownAudit()).length).toBe(6);
+      const schedules = (
+        await pool.query<{ id: string }>(
+          "SELECT id FROM fee_rate_schedules WHERE created_by = $1 ORDER BY created_at",
+          [finance.id],
+        )
+      ).rows.map((r) => r.id);
+      expect(schedules).toHaveLength(2);
+      const [scheduledId, revokeRowId] = schedules;
+
+      // 7. 六条整条字段（倒序）；撤销记被撤销那条排期的 id，不是新追加行。
+      const common = {
+        actor: { kind: "user", userId: finance.id },
+        subject: null,
+        scopeOrganizationId: null,
+        reason: null,
+      };
+      const category = { type: "category", id: categoryId };
+      const scheduled = { type: "feeRateSchedule", id: scheduledId };
+      expect(
+        (await ownAudit()).map(
+          ({ actor, action, subject, object, scopeOrganizationId, reason }) => ({
+            actor,
+            action,
+            subject,
+            object,
+            scopeOrganizationId,
+            reason,
+          }),
+        ),
+      ).toEqual([
+        { ...common, action: "feeRate.revoke", object: scheduled },
+        { ...common, action: "feeRate.schedule", object: scheduled },
+        { ...common, action: "category.activate", object: category },
+        { ...common, action: "category.deactivate", object: category },
+        { ...common, action: "category.update", object: category },
+        { ...common, action: "category.create", object: category },
+      ]);
+      expect(revokeRowId).not.toBe(scheduledId);
+
+      // 8. 审计记录页（finance）：Category 四行、排期两行，范围 Platform。
+      await page.goto("/operator/audit-log");
+      const main = page.getByRole("main");
+      const categoryRows = main.getByRole("row").filter({ hasText: categoryId });
+      await expect(categoryRows).toHaveCount(4);
+      await expect(categoryRows.nth(0).getByRole("cell").nth(2)).toHaveText(
+        "Category activated",
+      );
+      await expect(categoryRows.nth(3).getByRole("cell").nth(2)).toHaveText(
+        "Category created",
+      );
+      await expect(categoryRows.nth(3).getByRole("cell").nth(3)).toHaveText("—");
+      await expect(categoryRows.nth(3).getByRole("cell").nth(5)).toHaveText(
+        "Platform",
+      );
+      const feeRows = main.getByRole("row").filter({ hasText: scheduledId });
+      await expect(feeRows).toHaveCount(2);
+      await expect(feeRows.nth(0).getByRole("cell").nth(2)).toHaveText(
+        "Fee rate schedule revoked",
+      );
+      await expect(feeRows.nth(1).getByRole("cell").nth(2)).toHaveText(
+        "Fee rate change scheduled",
+      );
+    } finally {
+      await context.close();
+    }
+
+    // 9. general 运营在页面里同源 POST 费率页（排期、撤销）：都是 403，
+    // 不写审计、不追加排期行。
+    const generalContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    try {
+      const page = await generalContext.newPage();
+      await login(page, CATEGORY_AUDIT_GENERAL_PHONE, "/operator/fee-rates");
+      const statuses = await page.evaluate(async (effectiveDate) => {
+        const post = async (fields: Record<string, string>) =>
+          (
+            await fetch("/operator/fee-rates", {
+              method: "POST",
+              body: new URLSearchParams(fields),
+            })
+          ).status;
+        return [
+          await post({
+            intent: "schedule",
+            effectiveDate,
+            effectiveTime: "10:00",
+            serviceFeePercent: "6",
+            serviceFeeFixed: "0",
+            paymentFeePercent: "2.7",
+            paymentFeeFixed: "0.30",
+          }),
+          await post({ intent: "revoke", id: "initial" }),
+        ];
+      }, `${new Date().getFullYear() + 1}-07-01`);
+      expect(statuses).toEqual([403, 403]);
+      expect(await auditOf(general.id)).toHaveLength(0);
+      const generalSchedules = await pool.query(
+        "SELECT id FROM fee_rate_schedules WHERE created_by = $1",
+        [general.id],
+      );
+      expect(generalSchedules.rows).toHaveLength(0);
+    } finally {
+      await generalContext.close();
+      await resetFeeRateSchedules(pool);
+    }
+  });
+
   // #3100（浏览器验收沉淀）：身份核验、Credential 审核、暂停删除这几条运营
   // 命令在页面上操作后，「审计记录」页能看到对应动作、操作人与 Worker id。
   // 现建一个 Worker（rawRepo，没有核验记录），夹具造一条待审核验与两份
@@ -32340,8 +32678,16 @@ test.describe.serial("主链路", () => {
       await expect(ownRows).toHaveCount(2);
       await expect(chips).toHaveCount(0);
 
-      // 动作下拉框选一个没有记录的动作并提交：筛选后的空状态；下拉框
-      // 不列资金类动作。
+      // 先按本用例专用操作人筛（主链路别处会真实写 category.create 等
+      // 审计，#3103 起新建 Category 也写），再在动作下拉框选一个该操作人
+      // 没有记录的动作并提交：筛选后的空状态；下拉框不列资金类动作。
+      await ownRows
+        .nth(0)
+        .getByRole("link", { name: AUDIT_FILTER_ACTOR_B.displayName, exact: true })
+        .click();
+      await expect(page).toHaveURL(
+        new RegExp(`[?&]actor=${AUDIT_FILTER_ACTOR_B.id}(?:&|$)`),
+      );
       const actionSelect = main.getByLabel("Action", { exact: true });
       await expect(
         actionSelect.locator("option", { hasText: "Payout run" }),
@@ -32350,9 +32696,15 @@ test.describe.serial("主链路", () => {
       await actionSelect.selectOption("category.create");
       await main.getByRole("button", { name: "Apply" }).click();
       await expect(page).toHaveURL(/[?&]action=category\.create(?:&|$)/);
+      await expect(page).toHaveURL(
+        new RegExp(`[?&]actor=${AUDIT_FILTER_ACTOR_B.id}(?:&|$)`),
+      );
       await expect(main.getByText("No records match the filters")).toBeVisible();
-      await expect(chips).toHaveCount(1);
-      await expect(chips).toContainText("Action: Category created");
+      await expect(chips).toHaveCount(2);
+      await expect(chips).toContainText([
+        `Actor: ${AUDIT_FILTER_ACTOR_B.displayName}`,
+        "Action: Category created",
+      ]);
 
       // general 直接开 ?action=payout.run：列表为空、没有动作标签。
       await page.goto("/operator/audit-log?action=payout.run");

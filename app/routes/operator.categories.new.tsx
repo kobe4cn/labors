@@ -15,7 +15,10 @@ import { useState } from "react";
 import type { Route } from "./+types/operator.categories.new";
 
 import { requireOperator } from "../auth/session.server";
+import type { AuditAction, AuditEntry } from "../core/audit-log";
+import { getServerAuditLog } from "../core/audit-log.server";
 import { effectiveFeeRates } from "../core/fee-rates";
+import type { User } from "../core/ports";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { formResultOf } from "../form-result";
@@ -52,6 +55,22 @@ export async function loader({ request }: Route.LoaderArgs) {
     lang: await getLang(request),
     isFinance: user.operatorPermission === "finance",
     globalServiceFee,
+  };
+}
+
+/**
+ * 配置写操作的一条审计条目（#3103，ADR 0027）：操作人是当前 Operator，
+ * 主体为空（配置类没有数据主体）、平台范围、无理由；只记对象 id，不
+ * 复制配置数值（写法照 operator.credential-types.tsx 的 configEntry）。
+ */
+function categoryEntry(operator: User, action: AuditAction, id: string): AuditEntry {
+  return {
+    actor: { kind: "user", userId: operator.id },
+    action,
+    subject: null,
+    object: { type: "category", id },
+    scopeOrganizationId: null,
+    reason: null,
   };
 }
 
@@ -94,17 +113,25 @@ export async function action({ request }: Route.ActionArgs) {
   // 以 id 作第二排序键，不会出错，作为已知限制不处理（票 Watch out）。
   const all = await repo.listCategories();
   const sortOrder = all.reduce((max, c) => Math.max(max, c.sortOrder), 0) + 1;
-  const created = await repo.createCategory({
-    ...parsed.params,
-    id: parsed.id,
-    sortOrder,
-    active: true,
-    names: parsed.names,
-    // 只在 true 时带键（#2937）：财务选「单独设置」不带，普通运营与
-    // 财务选「跟随全局」带 true——saveCategory / createCategory 整体
-    // 覆盖语义下漏带会被当成「单独设置」。
-    ...(parsed.feeFollowsGlobal === true ? { feeFollowsGlobal: true } : {}),
-  });
+  // 审计（#3103，ADR 0027）：创建与审计行同一事务落库（PG 的 runAudited
+  // 走环境事务）；duplicate-id 返回 {ok:false} 时回调给 []，不写审计
+  // （已有行没动，不算配置变更）。审计只记新 id，不复制配置数值。
+  const created = await getServerAuditLog().runAudited(
+    (r) =>
+      r.ok ? [categoryEntry(user, "category.create", parsed.id)] : [],
+    () =>
+      repo.createCategory({
+        ...parsed.params,
+        id: parsed.id,
+        sortOrder,
+        active: true,
+        names: parsed.names,
+        // 只在 true 时带键（#2937）：财务选「单独设置」不带，普通运营与
+        // 财务选「跟随全局」带 true——saveCategory / createCategory 整体
+        // 覆盖语义下漏带会被当成「单独设置」。
+        ...(parsed.feeFollowsGlobal === true ? { feeFollowsGlobal: true } : {}),
+      }),
+  );
   if (!created.ok) {
     // duplicate-id：已有行不动（createCategory 只插入），落回表单提示。
     return data(

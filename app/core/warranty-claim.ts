@@ -1467,6 +1467,11 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     ) {
       throw new GuaranteeAmountError(
         `job ${refund.cap.jobId} already paid ${paidSoFar} cents; this payout would exceed the per-job cap ${refund.cap.limit}`,
+        Math.max(
+          0,
+          refund.cap.limit -
+            (paidSoFar + activeRepairFeesForJob(this.repairs, refund.cap.jobId)),
+        ),
       );
     }
     // 写账失败时 Dispute 的确认留痕与 Claim 的流转列都要还原再抛（对应
@@ -1742,9 +1747,13 @@ export class WarrantyClaimStateError extends Error {
  * ASCII 数字）、≤ 0 或超过上限。
  */
 export class GuaranteeAmountError extends Error {
-  constructor(reason: string) {
+  /** 超额时该 Job 的剩余 Guarantee 额度（可能为 0，不会为负）；不超时不填。 */
+  readonly remainingCents?: Cents;
+
+  constructor(reason: string, remainingCents?: Cents) {
     super(`invalid guarantee amount: ${reason}`);
     this.name = "GuaranteeAmountError";
+    this.remainingCents = remainingCents;
   }
 }
 

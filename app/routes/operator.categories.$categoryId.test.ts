@@ -13,6 +13,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/operator.categories.$categoryId";
+import { InMemoryAuditLog } from "../core/audit-log";
 import { snapshotOf } from "../core/category";
 import { DEFAULT_FEE_RATES } from "../core/fee-rates";
 import {
@@ -42,6 +43,8 @@ import {
 
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
+  audit: undefined as InstanceType<typeof InMemoryAuditLog> | undefined,
+  tick: 0,
 }));
 
 vi.mock("../db/repository.server", async () => {
@@ -49,6 +52,19 @@ vi.mock("../db/repository.server", async () => {
   return {
     getServerRepository: () => (state.repo ??= new InMemoryRepository()),
     closeServerRepository: async () => {},
+  };
+});
+
+// 审计走内存实现（写法照 operator.credential-types.test.ts）：换掉 PG
+// 单例，不连库。
+vi.mock("../core/audit-log.server", async () => {
+  const { InMemoryAuditLog } = await import("../core/audit-log");
+  const NOW_MS = Date.parse("2026-12-27T05:00:00Z");
+  return {
+    getServerAuditLog: () =>
+      (state.audit ??= new InMemoryAuditLog({
+        now: () => new Date(NOW_MS + state.tick++ * 1000),
+      })),
   };
 });
 
@@ -137,7 +153,14 @@ async function catchThrown(fn: () => Promise<unknown>) {
 }
 
 beforeEach(() => {
+  state.tick = 0;
   state.repo = new InMemoryRepository();
+  // 直接建 InMemoryAuditLog（写法照 operator.credential-types.test.ts）：
+  // 单例不能等 getServerAuditLog 首次调用才创建，mock 里的 ??= 与这里
+  // 共用同一份。
+  state.audit = new InMemoryAuditLog({
+    now: () => new Date(Date.parse("2026-12-27T05:00:00Z") + state.tick++ * 1000),
+  });
 });
 
 /** 停用 / 启用表单：只有一个 intent 键（#337），不带参数编辑字段。 */
@@ -2302,5 +2325,128 @@ describe("/operator/categories/:categoryId loader", () => {
 
       expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
     }
+  });
+});
+
+// 审计（#3103，ADR 0027）：成功与写库同一事务（内存实现只保留成功后
+// 追加的顺序语义）；审计只记对象 id，不复制参数数值。
+describe("/operator/categories/:categoryId action：审计（#3103）", () => {
+  /** 审计记录（发生时刻倒序）：走 vi.mock 换上的 InMemoryAuditLog。 */
+  async function auditRows() {
+    return (await state.audit!.list({}, { page: 1, pageSize: 50 })).rows;
+  }
+
+  it("编辑保存成功：恰好一条 category.update，整条字段与票面一致，不含参数数值", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const response = (await route.action(
+      actionArgs("plumbing", editForm(), { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const rows = await auditRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].actor).toEqual({ kind: "user", userId: "operator-test" });
+    expect(rows[0].action).toBe("category.update");
+    expect(rows[0].subject).toBeNull();
+    expect(rows[0].object).toEqual({ type: "category", id: "plumbing" });
+    expect(rows[0].scopeOrganizationId).toBeNull();
+    expect(rows[0].reason).toBeNull();
+  });
+
+  it("停用成功：恰好一条 category.deactivate，object 是该类目 id", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const response = (await route.action(
+      actionArgs("plumbing", intentForm("deactivate"), { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const rows = await auditRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].actor).toEqual({ kind: "user", userId: "operator-test" });
+    expect(rows[0].action).toBe("category.deactivate");
+    expect(rows[0].subject).toBeNull();
+    expect(rows[0].object).toEqual({ type: "category", id: "plumbing" });
+    expect(rows[0].scopeOrganizationId).toBeNull();
+    expect(rows[0].reason).toBeNull();
+  });
+
+  it("启用成功：恰好一条 category.activate，object 是该类目 id", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+    const existing = (await state.repo!.getCategory("plumbing"))!;
+    await state.repo!.saveCategory({ ...existing, active: false });
+
+    const response = (await route.action(
+      actionArgs("plumbing", intentForm("activate"), { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const rows = await auditRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].action).toBe("category.activate");
+    expect(rows[0].actor).toEqual({ kind: "user", userId: "operator-test" });
+    expect(rows[0].object).toEqual({ type: "category", id: "plumbing" });
+    expect(rows[0].subject).toBeNull();
+    expect(rows[0].scopeOrganizationId).toBeNull();
+    expect(rows[0].reason).toBeNull();
+  });
+
+  it("财务改费率保存：费率修改记录照常追加，审计仍恰好一条 category.update", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "finance");
+
+    const response = (await route.action(
+      actionArgs(
+        "plumbing",
+        editForm({
+          feeMode: "global",
+          paymentFeeMode: "custom",
+          paymentFeePercent: "3",
+          paymentFeeFixed: "0.50",
+        }),
+        { Cookie: cookie },
+      ),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    expect(await state.repo!.listCategoryFeeChanges("plumbing")).toHaveLength(1);
+    const rows = await auditRows();
+    expect(rows.map((r) => r.action)).toEqual(["category.update"]);
+    expect(rows[0].object).toEqual({ type: "category", id: "plumbing" });
+    expect(rows[0].reason).toBeNull();
+  });
+
+  it("普通运营带费率字段保存：403，审计 0 条", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs(
+          "plumbing",
+          editForm({ feeMode: "custom", feePercent: "5", feeFixed: "0" }),
+          { Cookie: cookie },
+        ),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    expect(await auditRows()).toHaveLength(0);
+  });
+
+  it("参数校验失败（400）：审计 0 条", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const result = (await route.action(
+      actionArgs("plumbing", editForm({ callOutFee: "-5" }), { Cookie: cookie }),
+    )) as { init: { status: number } };
+
+    expect(result.init.status).toBe(400);
+    expect(await auditRows()).toHaveLength(0);
   });
 });

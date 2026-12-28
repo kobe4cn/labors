@@ -29,6 +29,7 @@ import type {
   GuaranteeOfflineTransfer,
 } from "../core/ports";
 import type { Cents } from "../core/money";
+import { InMemoryAuditLog } from "../core/audit-log";
 import { formatDateTime } from "../i18n/datetime";
 import {
   controlChars,
@@ -69,7 +70,22 @@ const state = vi.hoisted(() => ({
   // beforeEach 清掉即与 repo 同轮换新（写法同
   // operator.disputes.$assignmentId.test.ts）。
   disputeStore: undefined as InMemoryDisputeStore | undefined,
+  // 审计走共享 InMemoryAuditLog（写法同 operator.workers.test.ts）：
+  // beforeEach 里现建，mock 的 ??= 与它共用同一份，测试直接读 state.audit
+  // 断言写入的记录；时钟固定 AUDIT_NOW、逐条 +1s，发生时刻有确定值。
+  audit: undefined as InMemoryAuditLog | undefined,
+  tick: 0,
 }));
+
+vi.mock("../core/audit-log.server", async () => {
+  const { InMemoryAuditLog } = await import("../core/audit-log");
+  return {
+    getServerAuditLog: () =>
+      (state.audit ??= new InMemoryAuditLog({
+        now: () => new Date(AUDIT_NOW_MS + state.tick++ * 1000),
+      })),
+  };
+});
 
 vi.mock("../db/repository.server", async () => {
   return {
@@ -118,6 +134,11 @@ const NOW = new Date("2026-12-08T08:00:00.000Z");
 const START = new Date("2026-12-19T08:00:00.000Z");
 const END = new Date("2026-12-20T12:00:00.000Z");
 const REASON = "Refunded manually in the Stripe dashboard";
+const AUDIT_NOW_MS = Date.parse("2026-12-27T05:00:00Z");
+
+/** 审计记录的 id 形状（写法同 operator.workers.test.ts）。 */
+const AUDIT_ID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 async function loadRoutes() {
   vi.resetModules();
@@ -239,13 +260,15 @@ async function generalCookie(): Promise<string> {
 /**
  * 发布一张已付款的 Job（口径同 refund-registration.test.ts 的 publishPaid：
  * withInstantPayment 只落账转 open，不把 Fake 意图改成 succeeded）。
+ * publishedBy 传值即组织单（ADR 0007）：requesterId 是 Organization id。
  */
-async function setupPaidJob(requesterId = "requester-1") {
+async function setupPaidJob(requesterId = "requester-1", publishedBy?: string) {
   const { getServerMarketplace } = await import("../core/marketplace.server");
   const marketplace = getServerMarketplace();
   const payments = state.gateway!;
   const job = await marketplace.publishJob({
     requesterId,
+    ...(publishedBy === undefined ? {} : { publishedBy }),
     title: "Move a fridge",
     description: { text: "Fridge move", lang: "en" },
     price: 10_000,
@@ -462,6 +485,11 @@ beforeEach(() => {
   state.gateway = new FakePaymentGateway();
   // Dispute store 绑着旧 repo：随 repo 一起重建（#2735 加的 getServerDisputes）。
   state.disputeStore = undefined;
+  // 审计单例现建、时钟逐条 +1s 从头计（写法同 operator.workers.test.ts）。
+  state.tick = 0;
+  state.audit = new InMemoryAuditLog({
+    now: () => new Date(AUDIT_NOW_MS + state.tick++ * 1000),
+  });
 });
 
 // vi.spyOn 用完就还原：不还原的话替身会漏到后面的用例（口径同
@@ -3089,4 +3117,316 @@ describe("/operator/jobs/:jobId/refunds action：线下转账登记的成功与�
       expect(result.init?.status).toBe(400);
     });
   });
+});
+
+describe("/operator/jobs/:jobId/refunds action：三个财务命令补写审计（#3270，ADR 0027）", () => {
+  /** 共享 InMemoryAuditLog 里的全部记录（审计断言直读，不算查库）。 */
+  function auditRows() {
+    return state.audit!.list({}, { page: 1, pageSize: 50 });
+  }
+
+  it("offlineTransfer 成功：恰好 1 条，操作人、主体 user=Requester、对象 job、理由=表单备注，逐字段核对", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedFailedGuaranteeRefund(jobId);
+    const cookie = await financeCookie();
+
+    // redirect() 返回 Response 而不是抛出（不同于门禁的 throw）。
+    const response = (await route.action(
+      actionArgs(
+        jobId,
+        offlineTransferForm({
+          ledgerEntryId: target.entryId,
+          note: "Paid via bank branch",
+        }),
+        { Cookie: cookie },
+      ),
+    )) as Response;
+    expect(response.status).toBe(302);
+    expect(await state.repo!.offlineTransferList()).toHaveLength(1);
+
+    const { rows, total } = await auditRows();
+    expect(total).toBe(1);
+    const { id, ...rest } = rows[0]!;
+    expect(id).toMatch(AUDIT_ID_RE);
+    expect(rest).toEqual({
+      actor: { kind: "user", userId: "operator-1" },
+      action: "guaranteeOfflineTransfer.register",
+      subject: { type: "user", id: "requester-1" },
+      object: { type: "job", id: jobId },
+      scopeOrganizationId: null,
+      reason: "Paid via bank branch",
+      occurredAt: new Date(AUDIT_NOW_MS),
+    });
+  });
+
+  it("offlineTransfer 成功但备注只有空白：理由写 null，不写空白串", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedFailedGuaranteeRefund(jobId);
+    const cookie = await financeCookie();
+
+    const response = (await route.action(
+      actionArgs(
+        jobId,
+        offlineTransferForm({ ledgerEntryId: target.entryId, note: "   " }),
+        { Cookie: cookie },
+      ),
+    )) as Response;
+    expect(response.status).toBe(302);
+
+    const { rows, total } = await auditRows();
+    expect(total).toBe(1);
+    expect(rows[0]!.reason).toBeNull();
+  });
+
+  it("void 成功：恰好 1 条，动作 gatewayRefund.void、理由=表单理由，逐字段核对", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedVoidableRefund(jobId, "failed", 25);
+    const cookie = await financeCookie();
+
+    const result = (await route.action(
+      actionArgs(
+        jobId,
+        voidForm({ ledgerEntryId: target.entryId, refundId: target.refundId }),
+        { Cookie: cookie },
+      ),
+    )) as ActionData;
+    expect(result.data).toBeNull();
+    expect(state.repo!.voidList()).toHaveLength(1);
+
+    const { rows, total } = await auditRows();
+    expect(total).toBe(1);
+    const { id, ...rest } = rows[0]!;
+    expect(id).toMatch(AUDIT_ID_RE);
+    expect(rest).toEqual({
+      actor: { kind: "user", userId: "operator-1" },
+      action: "gatewayRefund.void",
+      subject: { type: "user", id: "requester-1" },
+      object: { type: "job", id: jobId },
+      scopeOrganizationId: null,
+      reason: REASON,
+      occurredAt: new Date(AUDIT_NOW_MS),
+    });
+  });
+
+  it("register 成功：恰好 1 条，动作 externalRefund.register、理由=表单理由，逐字段核对", async () => {
+    const { route } = await loadRoutes();
+    const { jobId, entryId, refundId } = await seedRegistrable();
+    const cookie = await financeCookie();
+
+    const result = (await route.action(
+      actionArgs(
+        jobId,
+        refundForm({ ledgerEntryId: entryId, refundId }),
+        { Cookie: cookie },
+      ),
+    )) as ActionData;
+    expect(result.data).toBeNull();
+    expect(await state.repo!.listGatewayRefunds()).toHaveLength(1);
+
+    const { rows, total } = await auditRows();
+    expect(total).toBe(1);
+    const { id, ...rest } = rows[0]!;
+    expect(id).toMatch(AUDIT_ID_RE);
+    expect(rest).toEqual({
+      actor: { kind: "user", userId: "operator-1" },
+      action: "externalRefund.register",
+      subject: { type: "user", id: "requester-1" },
+      object: { type: "job", id: jobId },
+      scopeOrganizationId: null,
+      reason: REASON,
+      occurredAt: new Date(AUDIT_NOW_MS),
+    });
+  });
+
+  // 组织单（Job 带 publishedBy，ADR 0007）：requesterId 是 Organization
+  // id，数据主体写 organization（#3102 决定 A）。
+  it("组织单 offlineTransfer 成功：数据主体写 organization=org-1", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob("org-1", "publisher-1");
+    const target = await seedFailedGuaranteeRefund(jobId);
+    const cookie = await financeCookie();
+
+    const response = (await route.action(
+      actionArgs(
+        jobId,
+        offlineTransferForm({ ledgerEntryId: target.entryId }),
+        { Cookie: cookie },
+      ),
+    )) as Response;
+    expect(response.status).toBe(302);
+
+    const { rows, total } = await auditRows();
+    expect(total).toBe(1);
+    expect(rows[0]!.action).toBe("guaranteeOfflineTransfer.register");
+    expect(rows[0]!.subject).toEqual({ type: "organization", id: "org-1" });
+    expect(rows[0]!.object).toEqual({ type: "job", id: jobId });
+  });
+
+  it("void 被拒（最新事件 succeeded，409 refundNotFailed）：不写审计", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedVoidableRefund(jobId, "succeeded", 25);
+    const cookie = await financeCookie();
+
+    const result = (await route.action(
+      actionArgs(
+        jobId,
+        voidForm({ ledgerEntryId: target.entryId, refundId: target.refundId }),
+        { Cookie: cookie },
+      ),
+    )) as ActionData;
+    expect(result.data).toEqual({ intent: "void", error: "refundNotFailed" });
+    expect(result.init?.status).toBe(409);
+    expect(state.repo!.voidList()).toHaveLength(0);
+    expect((await auditRows()).total).toBe(0);
+  });
+
+  it("register 被拒（网关金额超出分录，400 amountMismatch）：不写审计", async () => {
+    const { route } = await loadRoutes();
+    const { jobId, entryId } = await seedRegistrable();
+    const excessId = seedGatewayRefund(
+      state.gateway!.paymentIntents.find((item) => item.jobId === jobId)!.id,
+      10_001,
+    );
+    const cookie = await financeCookie();
+
+    const result = (await route.action(
+      actionArgs(
+        jobId,
+        refundForm({ ledgerEntryId: entryId, refundId: excessId }),
+        { Cookie: cookie },
+      ),
+    )) as ActionData;
+    expect(result.data).toEqual({ error: "amountMismatch", field: "refundId" });
+    expect(result.init?.status).toBe(400);
+    expect(await state.repo!.listGatewayRefunds()).toEqual([]);
+    expect((await auditRows()).total).toBe(0);
+  });
+
+  it("offlineTransfer 被拒（最新事件 succeeded，409 notFailed）：不写审计", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedFailedGuaranteeRefund(jobId, "succeeded");
+    const cookie = await financeCookie();
+
+    const result = (await route.action(
+      actionArgs(
+        jobId,
+        offlineTransferForm({ ledgerEntryId: target.entryId }),
+        { Cookie: cookie },
+      ),
+    )) as ActionData;
+    expect(result.data).toEqual({
+      intent: "offlineTransfer",
+      error: "notFailed",
+      ledgerEntryId: target.entryId,
+      values: { transferDate: "2026-12-01", bankReference: "GT-0001", note: "" },
+    });
+    expect(result.init?.status).toBe(409);
+    expect(await state.repo!.offlineTransferList()).toEqual([]);
+    expect((await auditRows()).total).toBe(0);
+  });
+
+  it("表单校验失败（void 缺 confirmed，400 unconfirmed）：不写审计", async () => {
+    const { route } = await loadRoutes();
+    const { jobId } = await setupPaidJob();
+    const target = await seedVoidableRefund(jobId, "failed", 25);
+    const cookie = await financeCookie();
+
+    await withoutWrite(async () => {
+      const result = (await route.action(
+        actionArgs(
+          jobId,
+          voidForm({
+            ledgerEntryId: target.entryId,
+            refundId: target.refundId,
+            dropConfirmed: true,
+          }),
+          { Cookie: cookie },
+        ),
+      )) as ActionData;
+      expect(result.data).toEqual({ intent: "void", error: "unconfirmed" });
+      expect(result.init?.status).toBe(400);
+    });
+    expect((await auditRows()).total).toBe(0);
+  });
+
+  // 验收标准：general 运营直接 POST 这三个 intent 都是 403、审计为空。
+  // 门禁在表单校验与命令之前（跨站 → 权限 → 表单 → core），页面请求与
+  // .data 请求走同一 action，都要测。
+
+  /** 各 intent 的一条可成功路径种子：命令被门禁挡下前，数据已经就绪。 */
+  async function seedForIntent(intent: "offlineTransfer" | "void" | "register") {
+    switch (intent) {
+      case "offlineTransfer": {
+        const { jobId } = await setupPaidJob();
+        return { jobId, target: await seedFailedGuaranteeRefund(jobId) };
+      }
+      case "void": {
+        const { jobId } = await setupPaidJob();
+        return {
+          jobId,
+          target: await seedVoidableRefund(jobId, "failed", 25),
+        };
+      }
+      case "register": {
+        const seeded = await seedRegistrable();
+        return { jobId: seeded.jobId, target: seeded };
+      }
+    }
+  }
+
+  /** 各 intent 的一份合法表单。 */
+  function formForIntent(
+    intent: "offlineTransfer" | "void" | "register",
+    target: { entryId: string; refundId?: string },
+  ): FormData {
+    switch (intent) {
+      case "offlineTransfer":
+        return offlineTransferForm({ ledgerEntryId: target.entryId });
+      case "void":
+        return voidForm({
+          ledgerEntryId: target.entryId,
+          refundId: target.refundId,
+        });
+      case "register":
+        return refundForm({
+          ledgerEntryId: target.entryId,
+          refundId: target.refundId,
+        });
+    }
+  }
+
+  it.each(
+    (["offlineTransfer", "void", "register"] as const).flatMap((intent) =>
+      (
+        [
+          ["页面请求", pageUrl],
+          [".data 请求", dataUrl],
+        ] as const
+      ).map(([label, url]) => [intent, label, url] as const),
+    ),
+  )(
+    "general 运营直接 POST intent=%s（%s）：403，审计为空",
+    async (intent, _label, url) => {
+      const { route } = await loadRoutes();
+      const { jobId, target } = await seedForIntent(intent);
+      const cookie = await generalCookie();
+
+      await withoutWrite(async () => {
+        const caught = await catchThrown(() =>
+          route.action(
+            actionArgs(jobId, formForIntent(intent, target), {
+              Cookie: cookie,
+            }, { url: url(jobId) }),
+          ),
+        );
+        expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      });
+      expect((await auditRows()).total).toBe(0);
+    },
+  );
 });

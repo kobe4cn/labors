@@ -37,6 +37,7 @@ import {
   parseBankReference,
   parsePayoutFailureReason,
   recordPayoutBatchResult,
+  recordPayoutBatchResultDetailed,
   recordPayoutResult,
   type PayoutResultDeps,
   type PayoutResultErrorCode,
@@ -211,6 +212,15 @@ async function storedState(repo: InMemoryRepository) {
   };
 }
 
+/**
+ * 命令返回的完整结果去掉 workerId，得到仓库落库的登记记录（#3281 起命令
+ * 多带 workerId 给审计条目，仓库的记录上没有这个键）。
+ */
+function storedOf<T extends { workerId: string }>(result: T) {
+  const { workerId: _workerId, ...stored } = result;
+  return stored;
+}
+
 describe("recordPayoutResult：登记「已转账」（验收 1）", () => {
   it("批次行变 paid，账本记 PAYOUT_PENDING:<w> → PAIDOUT:<w>（金额 = 行金额），登记带操作人、时间、流水号", async () => {
     const { clock, repo, line } = await pendingBatch({ payable: 12_345 });
@@ -226,7 +236,8 @@ describe("recordPayoutResult：登记「已转账」（验收 1）", () => {
       operatorId: OPERATOR,
     });
 
-    // 登记记录：id 由仓库分配；流水号去掉首尾空白；已转账没有原因
+    // 登记记录：id 由仓库分配；流水号去掉首尾空白；已转账没有原因；
+    // workerId 是命令多带的（审计条目的主体），不是仓库记录的字段
     expect(typeof result.id).toBe("string");
     expect(result).toEqual({
       id: result.id,
@@ -235,8 +246,9 @@ describe("recordPayoutResult：登记「已转账」（验收 1）", () => {
       bankReference: "TRF-2026-000123",
       operatorId: OPERATOR,
       at: registeredAt,
+      workerId: WORKER,
     });
-    expect(await repo.listPayoutLineResults()).toEqual([result]);
+    expect(await repo.listPayoutLineResults()).toEqual([storedOf(result)]);
 
     // 批次行离开待转账
     expect((await repo.listPayoutLines()).map((l) => l.status)).toEqual([
@@ -300,7 +312,9 @@ describe("recordPayoutResult：登记「已转账」（验收 1）", () => {
       operatorId: OPERATOR,
     });
     expect("bankReference" in withoutField).toBe(false);
-    expect(await first.repo.listPayoutLineResults()).toEqual([withoutField]);
+    expect(await first.repo.listPayoutLineResults()).toEqual([
+      storedOf(withoutField),
+    ]);
 
     const blank = await pendingBatch({ payable: 1_000 });
     const blankField = await recordPayoutResult(deps(blank.clock, blank.repo), {
@@ -310,7 +324,9 @@ describe("recordPayoutResult：登记「已转账」（验收 1）", () => {
       operatorId: OPERATOR,
     });
     expect("bankReference" in blankField).toBe(false);
-    expect(await blank.repo.listPayoutLineResults()).toEqual([blankField]);
+    expect(await blank.repo.listPayoutLineResults()).toEqual([
+      storedOf(blankField),
+    ]);
   });
 });
 
@@ -506,7 +522,7 @@ describe("recordPayoutResult：登记「失败」（验收 2）", () => {
       operatorId: OPERATOR,
     });
 
-    // 登记记录：原因去掉首尾空白；失败没有流水号键
+    // 登记记录：原因去掉首尾空白；失败没有流水号键；workerId 是命令多带的
     expect(typeof result.id).toBe("string");
     expect(result).toEqual({
       id: result.id,
@@ -515,9 +531,10 @@ describe("recordPayoutResult：登记「失败」（验收 2）", () => {
       reason: REASON,
       operatorId: OPERATOR,
       at: registeredAt,
+      workerId: WORKER,
     });
     expect("bankReference" in result).toBe(false);
-    expect(await repo.listPayoutLineResults()).toEqual([result]);
+    expect(await repo.listPayoutLineResults()).toEqual([storedOf(result)]);
 
     // 批次行离开待转账，变成失败
     expect((await repo.listPayoutLines()).map((l) => l.status)).toEqual([
@@ -651,7 +668,7 @@ describe("recordPayoutResult：已经登记过的行再登记（验收 3）", ()
     // 行停在第一次的结果；账本和登记表都只有第一次的；仓库的写库只被调了一次
     expect((await repo.listPayoutLines()).map((l) => l.status)).toEqual([first]);
     expect(await repo.listLedgerEntries()).toEqual(ledgerAfterFirst);
-    expect(await repo.listPayoutLineResults()).toEqual([firstResult]);
+    expect(await repo.listPayoutLineResults()).toEqual([storedOf(firstResult)]);
     expect(tracked.writesInLock).toEqual([true]);
   });
 
@@ -685,8 +702,12 @@ describe("recordPayoutResult：已经登记过的行再登记（验收 3）", ()
     expect((rejected[0] as PromiseRejectedResult).reason).toBeInstanceOf(
       PayoutLineAlreadySettledError,
     );
-    const won = (fulfilled[0] as PromiseFulfilledResult<{ outcome: "paid" | "failed" }>)
-      .value;
+    const won = (
+      fulfilled[0] as PromiseFulfilledResult<{
+        outcome: "paid" | "failed";
+        workerId: string;
+      }>
+    ).value;
     const expectedTo = won.outcome === "paid" ? "PAIDOUT" : "PAYABLE";
     const expectedCount = won.outcome === "paid" ? 1 : 2;
 
@@ -696,7 +717,7 @@ describe("recordPayoutResult：已经登记过的行再登记（验收 3）", ()
     for (const entry of ledgerAfter.slice(-expectedCount)) {
       expect(entry).toMatchObject({ to: `${expectedTo}:${WORKER}` });
     }
-    expect(await repo.listPayoutLineResults()).toEqual([won]);
+    expect(await repo.listPayoutLineResults()).toEqual([storedOf(won)]);
     expect((await repo.listPayoutLines()).map((l) => l.status)).toEqual([
       won.outcome,
     ]);
@@ -754,11 +775,12 @@ describe("recordPayoutResult 带 payoutId：核对行属于这个批次（#1440�
       bankReference: "TRF-1",
       operatorId: OPERATOR,
       at: NOW,
+      workerId: WORKER,
     });
     expect((await repo.listPayoutLines()).map((l) => l.status)).toEqual([
       "paid",
     ]);
-    expect(await repo.listPayoutLineResults()).toEqual([result]);
+    expect(await repo.listPayoutLineResults()).toEqual([storedOf(result)]);
   });
 
   it.each([["paid"], ["failed"]] as const)(
@@ -916,7 +938,7 @@ describe("recordPayoutBatchResult：全批登记（验收 2，#1440）", () => {
     expect(results).toHaveLength(3);
     // 已登记行的登记记录原样不动
     expect(results.filter((r) => settledLineIds.has(r.payoutLineId))).toEqual(
-      settled,
+      settled.map(storedOf),
     );
     // 新登记的只有第 1 行：操作人是入参的 operatorId，流水号去掉首尾空白
     expect(results.filter((r) => !settledLineIds.has(r.payoutLineId))).toEqual([
@@ -943,6 +965,39 @@ describe("recordPayoutBatchResult：全批登记（验收 2，#1440）", () => {
     expect(ledgerAfter.at(-1)!.jobId).toBeUndefined();
     // 仓库的写库只被调了一次（已登记的两行跳过、不写）
     expect(tracked.writesInLock).toEqual([true]);
+  });
+
+  it("recordPayoutBatchResultDetailed：recordedLines 只含本次实际登记的行（已登记、跳过的都不在），行号顺序、只带 lineId 与 workerId（#3281）", async () => {
+    const { clock, repo, payoutId, lines } = await threeLineBatch();
+    const [first, second, third] = lines;
+    // 先逐行登记第 1 行：全批时它被跳过，recordedLines 里不能有它
+    await recordPayoutResult(deps(clock, repo), {
+      payoutId,
+      lineId: first.id,
+      outcome: "paid",
+      bankReference: "TRF-SETTLED",
+      operatorId: "operator-9",
+    });
+
+    const detailed = await recordPayoutBatchResultDetailed(deps(clock, repo), {
+      payoutId,
+      outcome: "failed",
+      reason: REASON,
+      operatorId: OPERATOR,
+    });
+
+    expect(detailed.recorded).toBe(2);
+    expect(detailed.skipped).toBe(1);
+    expect(detailed.recordedLines).toEqual([
+      { lineId: second.id, workerId: second.workerId },
+      { lineId: third.id, workerId: third.workerId },
+    ]);
+    // 只放 id：金额、流水号、原因不进明细（审计只放 ID，#27 红线）。
+    const dumped = JSON.stringify(detailed.recordedLines);
+    expect(dumped).not.toContain("10000");
+    expect(dumped).not.toContain("5000");
+    expect(dumped).not.toContain("TRF");
+    expect(dumped).not.toContain(REASON);
   });
 
   it("全部待转账、登记「已转账」：{ recorded: 3, skipped: 0 }；三行的登记记录是同一个操作人、同一时刻、同一个流水号，账本每行一条 PAYOUT_PENDING:<w> → PAIDOUT:<w>（金额 = 行金额）", async () => {
@@ -1881,11 +1936,11 @@ describe("listPayoutLineResults：本批各行的登记记录（#1440）", () =>
     expect(await repo.listPayoutLineResults()).toHaveLength(3);
 
     expect(await payouts.listPayoutLineResults(payoutId)).toEqual([
-      paid,
-      failed,
+      storedOf(paid),
+      storedOf(failed),
     ]);
     expect(await payouts.listPayoutLineResults(other.id)).toEqual([
-      otherPaid,
+      storedOf(otherPaid),
     ]);
   });
 

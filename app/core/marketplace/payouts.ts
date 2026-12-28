@@ -12,9 +12,10 @@ import type { LedgerEntry } from "../ledger";
 import { draftPayoutBatch, splitPayoutPlan } from "../payout-batch";
 import { planPayout, type PayoutPlanLine } from "../payout-summary";
 import {
-  recordPayoutBatchResult,
+  recordPayoutBatchResultDetailed,
   recordPayoutResult,
-  type PayoutBatchResultCounts,
+  type PayoutBatchResultDetailed,
+  type PayoutLineResultWithWorker,
   type RecordPayoutBatchResultInput,
   type RecordPayoutResultInput,
 } from "../payout-result";
@@ -121,7 +122,8 @@ export interface PayoutCommands {
   /**
    * 逐行登记转账结果（#1440，ADR 0015）：对 payoutId 这个批次里的一行
    * lineId 登记「已转账」（流水号选填）或「失败」（原因必填），返回登记
-   * 记录，操作人是 operatorId（命令层传会话用户；input 里夹带的
+   * 记录加该行 Worker（审计条目的数据主体要用，#3281），操作人是
+   * operatorId（命令层传会话用户；input 里夹带的
    * operatorId / payoutId 被参数覆盖）。行不属于这个批次或不存在抛
    * PayoutLineNotFoundError、已登记过抛 PayoutLineAlreadySettledError、
    * 内容不合法抛 PayoutResultInputError——都不写库，错误原样抛出，
@@ -132,11 +134,13 @@ export interface PayoutCommands {
     operatorId: string,
     payoutId: string,
     input: PayoutLineResultForm,
-  ): Promise<PayoutLineResult>;
+  ): Promise<PayoutLineResultWithWorker>;
   /**
    * 全批登记转账结果（#1440，ADR 0015）：对 payoutId 这个批次里仍是
    * 「待转账」的行统一登记「已转账」或「失败」（一个原因），返回登记数
-   * 与跳过数（已登记过的行跳过、不报错）。批次不存在抛
+   * 与跳过数（已登记过的行跳过、不报错），加本次实际登记的行
+   * recordedLines（审计条目按它逐个 Worker 去重生成，#3281；只给
+   * runAudited 的条目回调，不给客户端）。批次不存在抛
    * PayoutLineNotFoundError、内容不合法抛 PayoutResultInputError（一行
    * 都不写），错误原样抛出。操作人与逐行登记同一条规则。
    */
@@ -144,7 +148,7 @@ export interface PayoutCommands {
     operatorId: string,
     payoutId: string,
     input: PayoutBatchResultForm,
-  ): Promise<PayoutBatchResultCounts>;
+  ): Promise<PayoutBatchResultDetailed>;
   /**
    * 一个批次各行的转账结果登记（#1440，只读）：按写入顺序返回本批行的
    * 登记记录；批次不存在或 id 形状不合格时是空数组。查库固定两次
@@ -284,7 +288,8 @@ export function createPayoutCommands(ctx: MarketplaceContext): PayoutCommands {
     },
 
     recordPayoutBatchResult(operatorId, payoutId, input) {
-      return recordPayoutBatchResult(
+      // 带明细（recordedLines）给路由的审计条目；客户端拿到的计数由路由裁。
+      return recordPayoutBatchResultDetailed(
         { repo, now: () => ctx.clock.now(), notifier: ctx.notifier },
         { ...input, payoutId, operatorId },
       );

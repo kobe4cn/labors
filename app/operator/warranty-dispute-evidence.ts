@@ -158,6 +158,9 @@ export type WarrantyConfirmBlockedReason = "claimNotRefundable";
 /** confirmabilityOf 的结论：页面据此出按钮与说明。 */
 export interface WarrantyVerdictConfirmability {
   canConfirm: boolean;
+  /** 驳回入口（#3186）：同一四眼规则，但不受 Claim 不可赔付影响——
+   * Claim 不可赔付时驳回退回重填是唯一出路。 */
+  canReject: boolean;
   selfSubmitted: boolean;
   blockedReason: WarrantyConfirmBlockedReason | null;
 }
@@ -187,13 +190,14 @@ export function confirmabilityOf(input: {
     input.claimStatus !== "timedOut";
   const selfSubmitted =
     awaiting && submittedBy !== undefined && submittedBy === input.viewerId;
+  const fourEyes =
+    awaiting &&
+    submittedBy !== undefined &&
+    submittedBy !== input.viewerId &&
+    input.viewerPermission === "finance";
   return {
-    canConfirm:
-      awaiting &&
-      submittedBy !== undefined &&
-      submittedBy !== input.viewerId &&
-      input.viewerPermission === "finance" &&
-      !claimNotRefundable,
+    canConfirm: fourEyes && !claimNotRefundable,
+    canReject: fourEyes,
     selfSubmitted,
     blockedReason: claimNotRefundable ? "claimNotRefundable" : null,
   };

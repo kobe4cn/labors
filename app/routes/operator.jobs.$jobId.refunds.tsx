@@ -29,6 +29,8 @@ import type { Route } from "./+types/operator.jobs.$jobId.refunds";
 
 import { commandsFor } from "../auth/commands";
 import { requireOperator } from "../auth/session.server";
+import type { AuditSubject } from "../core/audit-log";
+import { getServerAuditLog } from "../core/audit-log.server";
 import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
 import {
   isGatewayRefundVoidError,
@@ -553,6 +555,21 @@ export async function action({ request, params }: Route.ActionArgs) {
   }
   const user = await requireOperator(request, "finance");
   const form = await readFormData(request);
+  // 数据主体（#3270，#3102 决定 A，ADR 0007）：组织发布的 Job
+  //（publishedBy 有值）的 requesterId 是 Organization id，写
+  // organization；个人单写 user。Job 走命令门面读（路由不直接
+  // repo.getJob，约定见 conventions.test.ts）；对 Operator 返回整个
+  // Job，publishedBy 不在裁剪之列。读不到写 null：下面的命令会抛错，
+  // runAudited 的 fn 失败时本来就不写审计。
+  const commands = commandsFor(user, getServerMarketplace());
+  const job = await commands.getJob(params.jobId);
+  let subject: AuditSubject | null = null;
+  if (job !== undefined) {
+    subject =
+      job.publishedBy === undefined
+        ? { type: "user", id: job.requesterId }
+        : { type: "organization", id: job.requesterId };
+  }
   // 线下转账登记分支（#3057，intent=offlineTransfer；分流写法照作废）：
   // 没有二次确认框——表单直接提交，字段校验在 core（锁外）与命令层
   // denyIfNotFinance，拒绝不写库。成功 302 回本页带 ?saved=offlineTransfer
@@ -562,14 +579,31 @@ export async function action({ request, params }: Route.ActionArgs) {
     const transferDate = singleString(form, "transferDate") ?? "";
     const bankReference = singleString(form, "bankReference") ?? "";
     const note = singleString(form, "note") ?? "";
-    const commands = commandsFor(user, getServerMarketplace());
+    // 理由取备注：trim 后非空才带，空的写 null（#3270 的
+    // sandcastle:decided）。
+    const trimmedNote = note.trim();
     try {
-      await commands.recordGuaranteeOfflineTransfer(
-        params.jobId,
-        transferEntryId,
-        transferDate,
-        bankReference,
-        note,
+      // 审计与业务写同一个环境事务（#3270，ADR 0027）：fn 抛错（core 的
+      // 业务拒绝）不写审计，成功才落。
+      await getServerAuditLog().runAudited(
+        [
+          {
+            actor: { kind: "user", userId: user.id },
+            action: "guaranteeOfflineTransfer.register",
+            subject,
+            object: { type: "job", id: params.jobId },
+            scopeOrganizationId: null,
+            reason: trimmedNote === "" ? null : trimmedNote,
+          },
+        ],
+        () =>
+          commands.recordGuaranteeOfflineTransfer(
+            params.jobId,
+            transferEntryId,
+            transferDate,
+            bankReference,
+            note,
+          ),
       );
       return redirect(
         `/operator/jobs/${params.jobId}/refunds?saved=offlineTransfer`,
@@ -629,13 +663,27 @@ export async function action({ request, params }: Route.ActionArgs) {
     }
     const voidEntryId = singleString(form, "ledgerEntryId") ?? "";
     const voidRefundId = singleString(form, "refundId") ?? "";
-    const commands = commandsFor(user, getServerMarketplace());
     try {
-      await commands.voidGatewayRefund(
-        params.jobId,
-        voidEntryId,
-        voidRefundId,
-        voidReason.text,
+      // 审计与业务写同一个环境事务（#3270，ADR 0027）：fn 抛错（core 的
+      // 业务拒绝）不写审计，成功才落。
+      await getServerAuditLog().runAudited(
+        [
+          {
+            actor: { kind: "user", userId: user.id },
+            action: "gatewayRefund.void",
+            subject,
+            object: { type: "job", id: params.jobId },
+            scopeOrganizationId: null,
+            reason: voidReason.text,
+          },
+        ],
+        () =>
+          commands.voidGatewayRefund(
+            params.jobId,
+            voidEntryId,
+            voidRefundId,
+            voidReason.text,
+          ),
       );
       return data(null);
     } catch (error) {
@@ -689,14 +737,28 @@ export async function action({ request, params }: Route.ActionArgs) {
   // 或空白变体都按未确认处理；重复键 singleString 返回 null，数组形态
   // 同样按未确认。只把布尔透传给命令层，不把表单原值往下丢。
   const acceptShortfall = singleString(form, "acceptShortfall") === "yes";
-  const commands = commandsFor(user, getServerMarketplace());
   try {
-    await commands.registerExternalRefund(
-      params.jobId,
-      ledgerEntryId,
-      refundId,
-      reason.text,
-      acceptShortfall,
+    // 审计与业务写同一个环境事务（#3270，ADR 0027）：fn 抛错（core 的
+    // 业务拒绝，含差额待确认）不写审计，成功才落。
+    await getServerAuditLog().runAudited(
+      [
+        {
+          actor: { kind: "user", userId: user.id },
+          action: "externalRefund.register",
+          subject,
+          object: { type: "job", id: params.jobId },
+          scopeOrganizationId: null,
+          reason: reason.text,
+        },
+      ],
+      () =>
+        commands.registerExternalRefund(
+          params.jobId,
+          ledgerEntryId,
+          refundId,
+          reason.text,
+          acceptShortfall,
+        ),
     );
     return data(null);
   } catch (error) {

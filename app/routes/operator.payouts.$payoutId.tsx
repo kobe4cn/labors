@@ -18,6 +18,9 @@
 // 存的历史账号不自动改、不删，标记由 loader 按批次行的账号快照当场算出
 //（纯函数，不加查库），提醒打款前人工核对。只标在页面上，付款文件 CSV
 // 的格式不变。
+// #3281 起逐行与全批登记都经 runAudited 与审计写在同一个事务里（ADR
+// 0027）：操作人是当前 Operator，范围是平台、理由写 null（#3269 decided），
+// 整批按本次实际登记的行逐个 Worker 去重写、跳过的行不写。
 import {
   data,
   Form,
@@ -31,6 +34,8 @@ import type { Route } from "./+types/operator.payouts.$payoutId";
 import { commandsFor } from "../auth/commands";
 import { requireOperator } from "../auth/session.server";
 import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
+import type { AuditEntry } from "../core/audit-log";
+import { getServerAuditLog } from "../core/audit-log.server";
 import { isPlausibleId } from "../core/ids";
 import { getServerMarketplace } from "../core/marketplace.server";
 import { getServerRepository } from "../db/repository.server";
@@ -41,6 +46,7 @@ import {
   isPayoutResultInputError,
   MAX_BANK_REFERENCE_LENGTH,
   type PayoutBatchResultCounts,
+  type RecordedPayoutLine,
 } from "../core/payout-result";
 import { readFormData } from "../form.server";
 import { t, type Lang } from "../i18n";
@@ -315,10 +321,53 @@ function rejectedData(rejection: {
   return data(rejection.result, { status: rejection.status });
 }
 
+/**
+ * 审计条目（#3281，ADR 0027）：与登记写在 runAudited 的同一个事务里，
+ * fn 抛错（命令被拒、写库失败）就一条不落。只放 ID（操作人、Worker、
+ * 行 / 批次），金额、账号、流水号、失败原因不进审计；范围是平台、理由
+ * 写 null（#3269 decided）。
+ */
+function payoutLineAuditEntry(
+  operatorId: string,
+  lineId: string,
+  workerId: string,
+): AuditEntry {
+  return {
+    actor: { kind: "user", userId: operatorId },
+    action: "payoutLine.recordResult",
+    subject: { type: "user", id: workerId },
+    object: { type: "payoutLine", id: lineId },
+    scopeOrganizationId: null,
+    reason: null,
+  };
+}
+
+/** 整批的条目按本次实际登记的行的 Worker 去重：一人一条，跳过的行不写；
+ *  一行都没登记就返回 []（runAudited 对空数组不写）。 */
+function payoutBatchAuditEntries(
+  operatorId: string,
+  payoutId: string,
+  recordedLines: readonly RecordedPayoutLine[],
+): AuditEntry[] {
+  return [...new Set(recordedLines.map((line) => line.workerId))].map(
+    (workerId) => ({
+      actor: { kind: "user", userId: operatorId },
+      action: "payoutBatch.recordResult",
+      subject: { type: "user", id: workerId },
+      object: { type: "payout", id: payoutId },
+      scopeOrganizationId: null,
+      reason: null,
+    }),
+  );
+}
+
 /** 全批登记（#1442，ADR 0015）：只调一次 recordPayoutBatchResult——由它在
  *  一把锁里登记仍是「待转账」的行、跳过已登记过的行并返回登记数与跳过数，
- *  不在路由里逐行循环。全批 intent 不读 lineId，两个表单也互不放对方的
- *  字段：「全批已转账」只带流水号，「全批转账失败」只带原因。 */
+ *  不在路由里逐行循环。登记与审计写在 runAudited 的同一个事务里（#3281，
+ *  ADR 0027）：整批中途出错连审计一起回滚。全批 intent 不读 lineId，两个
+ *  表单也互不放对方的字段：「全批已转账」只带流水号，「全批转账失败」只
+ *  带原因。返回给客户端的 batchResult 只裁出计数——recordedLines 上的
+ *  workerId 不出命令层、不进 actionData。 */
 async function recordBatch(
   payoutId: string,
   user: Awaited<ReturnType<typeof requireOperator>>,
@@ -334,15 +383,22 @@ async function recordBatch(
     });
   }
   try {
-    const batchResult = await commandsFor(
-      user,
-      getServerMarketplace(),
-    ).recordPayoutBatchResult(payoutId, {
-      outcome: paid ? "paid" : "failed",
-      bankReference,
-      reason,
-    });
-    return data({ batchResult } satisfies RecordActionResult);
+    const { recorded, skipped } = await getServerAuditLog().runAudited(
+      (detailed) =>
+        payoutBatchAuditEntries(user.id, payoutId, detailed.recordedLines),
+      () =>
+        commandsFor(user, getServerMarketplace()).recordPayoutBatchResult(
+          payoutId,
+          {
+            outcome: paid ? "paid" : "failed",
+            bankReference,
+            reason,
+          },
+        ),
+    );
+    return data(
+      { batchResult: { recorded, skipped } } satisfies RecordActionResult,
+    );
   } catch (error) {
     return rejectedData(recordRejection(error, true, reason));
   }
@@ -403,9 +459,20 @@ export async function action({ request, params }: Route.ActionArgs) {
     });
   }
   try {
-    await commandsFor(user, getServerMarketplace()).recordPayoutLineResult(
-      payoutId,
-      { lineId, outcome, bankReference, reason },
+    // 登记与审计写在 runAudited 的同一个事务里（#3281，ADR 0027）：core
+    // 拒绝（行不存在、已登记过、输入不合法）fn 抛错，审计一条不落。条目
+    // 回调拿返回值里该行的 workerId 当数据主体；lineId 缺失时 core 抛
+    // invalid_line 走不到回调，这里兜底不写（不落没有行 id 的条目）。
+    await getServerAuditLog().runAudited(
+      (lineResult) =>
+        lineId === undefined
+          ? []
+          : [payoutLineAuditEntry(user.id, lineId, lineResult.workerId)],
+      () =>
+        commandsFor(user, getServerMarketplace()).recordPayoutLineResult(
+          payoutId,
+          { lineId, outcome, bankReference, reason },
+        ),
     );
   } catch (error) {
     return rejectedData(recordRejection(error, false, reason));

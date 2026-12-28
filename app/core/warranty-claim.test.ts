@@ -1765,9 +1765,54 @@ describe("质保期 Dispute 财务确认（驳回 / 退款裁决结案，四眼�
     await expect(
       ctx.claims.confirmDisputeVerdict("operator-2", second.id, secondSubmittedAt),
     ).rejects.toThrow(GuaranteeAmountError);
+    // 剩余额度带在错误上（#3186）：上限 100.00 − 已赔 / 已出资 70.00
+    //（返修确认出资 30.00 + 并发出资 40.00；该返修已确认、不占进行中
+    // 返修费）= 30.00，页面据此提示「按 30.00 重新提交」。
+    const overCap: GuaranteeAmountError | undefined = await ctx.claims
+      .confirmDisputeVerdict("operator-2", second.id, secondSubmittedAt)
+      .then(
+        () => undefined,
+        (error: unknown) =>
+          error instanceof GuaranteeAmountError ? error : undefined,
+      );
+    expect(overCap?.remainingCents).toBe(3_000);
     // Dispute 不结案，账本不再新增
     expect(await ctx.store.getDisputeByClaim(second.id)).toEqual(disputeBefore);
     expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerWithConcurrent);
+  });
+
+  it("提交与确认之间同一 Job 另一张 Claim 派出进行中返修：确认被拒，remainingCents 扣掉进行中返修占用（WAR-015，#3186）", async () => {
+    const ctx = await refusedClaim();
+    await seedAssignee(ctx);
+    // second 在 first 另派之前先开好并拒绝（reassigned 挡住再发起，#1685）
+    const second = await ctx.claims.raise("r1", ctx.assignmentId, {
+      text: "Still leaking.",
+      lang: "en",
+    });
+    await ctx.claims.refuse("w1", second.id);
+    await ctx.claims.raiseDispute("r1", second.id, {
+      statement: { text: "Refused again.", lang: "en" },
+      photos: [],
+    });
+    await ctx.claims.submitDisputeVerdict("operator-1", second.id, {
+      kind: "refund",
+      amount: "40.00",
+    });
+    // first 派返修 70.00（未确认、不记账，只占额度）：上限 100.00 − 占用
+    // 70.00 = 剩余 30.00 < 40.00
+    await ctx.claims.assignRepair("operator-1", ctx.raised.id, "w2", "70.00");
+    const submittedAt = (await ctx.store.getDisputeByClaim(second.id))
+      ?.submittedAt;
+    if (submittedAt === undefined) throw new Error("setup: verdict not submitted");
+
+    const overCap = await ctx.claims
+      .confirmDisputeVerdict("operator-2", second.id, submittedAt)
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+    expect(overCap).toBeInstanceOf(GuaranteeAmountError);
+    expect((overCap as GuaranteeAmountError).remainingCents).toBe(3_000);
   });
 
   it("Claim 已被直接赔付（guaranteed）后再确认同一 Claim 的 refund 裁决：WarrantyClaimStateError，Dispute 不结案、账本不变（验收标准 2）", async () => {
