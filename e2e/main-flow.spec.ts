@@ -32345,8 +32345,16 @@ test.describe.serial("主链路", () => {
       await expect(ownRows).toHaveCount(2);
       await expect(chips).toHaveCount(0);
 
-      // 动作下拉框选一个没有记录的动作并提交：筛选后的空状态；下拉框
-      // 不列资金类动作。
+      // 先按本用例专用操作人筛（主链路别处会真实写 category.create 等
+      // 审计，#3103 起新建 Category 也写），再在动作下拉框选一个该操作人
+      // 没有记录的动作并提交：筛选后的空状态；下拉框不列资金类动作。
+      await ownRows
+        .nth(0)
+        .getByRole("link", { name: AUDIT_FILTER_ACTOR_B.displayName, exact: true })
+        .click();
+      await expect(page).toHaveURL(
+        new RegExp(`[?&]actor=${AUDIT_FILTER_ACTOR_B.id}(?:&|$)`),
+      );
       const actionSelect = main.getByLabel("Action", { exact: true });
       await expect(
         actionSelect.locator("option", { hasText: "Payout run" }),
@@ -32355,9 +32363,15 @@ test.describe.serial("主链路", () => {
       await actionSelect.selectOption("category.create");
       await main.getByRole("button", { name: "Apply" }).click();
       await expect(page).toHaveURL(/[?&]action=category\.create(?:&|$)/);
+      await expect(page).toHaveURL(
+        new RegExp(`[?&]actor=${AUDIT_FILTER_ACTOR_B.id}(?:&|$)`),
+      );
       await expect(main.getByText("No records match the filters")).toBeVisible();
-      await expect(chips).toHaveCount(1);
-      await expect(chips).toContainText("Action: Category created");
+      await expect(chips).toHaveCount(2);
+      await expect(chips).toContainText([
+        `Actor: ${AUDIT_FILTER_ACTOR_B.displayName}`,
+        "Action: Category created",
+      ]);
 
       // general 直接开 ?action=payout.run：列表为空、没有动作标签。
       await page.goto("/operator/audit-log?action=payout.run");
