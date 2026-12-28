@@ -12177,6 +12177,57 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
     }
   });
 
+  it("退款裁决确认超累计上限（#3186）：GuaranteeAmountError 带 remainingCents，扣掉另一张 Claim 的进行中返修占用，Dispute 不结案、账本不变", async () => {
+    const clock = new FakeClock(CLAIM_NOW);
+    const { assignment } = await acceptedAssignment(clock);
+    const repo = new PostgresRepository(pool);
+    await repo.createUser({
+      id: "worker-repair",
+      phone: "+64219942001",
+      role: "worker",
+    });
+    const claims = createWarrantyClaims({
+      clock,
+      repo,
+      store,
+      photos: new InMemoryPhotoStore(),
+    });
+    const first = await claims.raise("r1", assignment.id, {
+      text: "Tap is leaking again.",
+      lang: "en",
+    });
+    await claims.refuse("w1", first.id);
+    const second = await claims.raise("r1", assignment.id, {
+      text: "Still leaking.",
+      lang: "en",
+    });
+    await claims.refuse("w1", second.id);
+    await claims.raiseDispute("r1", second.id, {
+      statement: { text: "Refused again.", lang: "en" },
+      photos: [],
+    });
+    const submitted = await claims.submitDisputeVerdict("op-1", second.id, {
+      kind: "refund",
+      amount: "40.00",
+    });
+    assert(submitted.submittedAt !== undefined);
+    // first 派返修 70.00（未确认、不记账，只占额度）：上限 100.00 − 占用
+    // 70.00 = 剩余 30.00 < 40.00
+    await claims.assignRepair("op-finance", first.id, "worker-repair", "70.00");
+    const ledgerBefore = await repo.listLedgerEntries();
+
+    const caught = await claims
+      .confirmDisputeVerdict("op-finance", second.id, submitted.submittedAt)
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+    expect(caught).toBeInstanceOf(GuaranteeAmountError);
+    expect((caught as GuaranteeAmountError).remainingCents).toBe(3_000);
+    expect((await store.getDisputeByClaim(second.id))?.resolvedAt).toBeUndefined();
+    expect(await repo.listLedgerEntries()).toEqual(ledgerBefore);
+  });
+
   it("权限列空值 / 脏值的 Operator：assignWarrantyRepair 按最小权限（general）403（#458 AC1）", async () => {
     const clock = new FakeClock(CLAIM_NOW);
     const market = marketplace(clock);
