@@ -679,6 +679,42 @@ async function operatorJobsPageHrefOf(id: string): Promise<string> {
   return pageNo === 1 ? "/operator/jobs" : `/operator/jobs?page=${pageNo}`;
 }
 
+/** audit_log 表的总条数（#3239）：被拒的请求前后各取一次，用 expect.poll
+ *  断言不变。主链路串行，期间没有别的写审计的请求。 */
+async function auditLogCount(): Promise<number> {
+  const { rows } = await pool.query<{ count: string }>(
+    `select count(*)::text as count from audit_log`,
+  );
+  return Number(rows[0]?.count);
+}
+
+/** finance 运营从外壳导航进「Audit log」页，等整页跳转、标题渲染完
+ *  （#3239）。调用前 page 须已登录 finance 运营、停在运营外壳页面上。 */
+async function openAuditLogFromNav(page: Page): Promise<void> {
+  await clickNav(page, /Operator main navigation/, /^Audit log$/);
+  await expect(page).toHaveURL(/\/operator\/audit-log$/);
+  await expect(
+    page.getByRole("heading", { level: 1, name: "Audit log" }),
+  ).toBeVisible();
+}
+
+/** 审计记录页上对象为某张 Warranty Claim、动作为给定文案的行（#3239）。
+ *  七列依次是 时间 / 操作人 / 动作 / 数据主体 / 对象 / 范围 / 理由。 */
+function warrantyAuditRow(page: Page, claimId: string, actionLabel: string) {
+  return page
+    .getByRole("main")
+    .getByRole("row")
+    .filter({
+      has: page.getByRole("cell", {
+        name: `warrantyClaim ${claimId}`,
+        exact: true,
+      }),
+    })
+    .filter({
+      has: page.getByRole("cell", { name: actionLabel, exact: true }),
+    });
+}
+
 test.describe.serial("主链路", () => {
   let requesterPage: Page | undefined;
   let workerPage: Page | undefined;
@@ -25996,6 +26032,31 @@ test.describe.serial("主链路", () => {
     await expect(
       cardOf(page, "Claim").getByText("Drawer still jams", { exact: true }),
     ).toBeVisible();
+
+    // 10. #3239：财务从导航进「Audit log」页，这张 Claim 有另派、取消各一行：
+    //     数据主体是被指派的 worker-2，不是原 Worker；对象 warrantyClaim
+    //     <claimId>，范围 Platform，理由 —。8 里被挡的另派不落审计（仍只有
+    //     一行「Warranty repair assigned」）。
+    await openAuditLogFromNav(page);
+    for (const actionLabel of [
+      "Warranty repair assigned",
+      "Warranty repair cancelled",
+    ]) {
+      const auditRow = warrantyAuditRow(page, claimId, actionLabel);
+      await expect(auditRow).toBeVisible();
+      await expect(auditRow.getByRole("cell")).toHaveText([
+        /\S/,
+        "Operator 1",
+        actionLabel,
+        "Worker 2 (worker-2)",
+        `warrantyClaim ${claimId}`,
+        "Platform",
+        "—",
+      ]);
+      await expect(
+        auditRow.getByRole("cell", { name: new RegExp(claimWorker.id) }),
+      ).toHaveCount(0);
+    }
   });
 
   // #2985（#2983 后续，票面 Browser check 的沉淀）：财务 Operator 从质保
@@ -27217,7 +27278,7 @@ test.describe.serial("主链路", () => {
       "Enter a refund amount above NZ$0 and no more than the remaining Guarantee allowance for this job (refunds already paid and repair fees are deducted).";
 
     const generalPhone = "+64210000222";
-    await repo.createUser({
+    const generalOperator = await repo.createUser({
       phone: generalPhone,
       role: "operator",
       operatorPermission: "general",
@@ -27287,6 +27348,23 @@ test.describe.serial("主链路", () => {
         /^NZ\$70\.00$/,
       );
       await expect(form).toHaveCount(0);
+
+      // 2b. #3239：general 运营直接 POST intent=confirmVerdict（文档请求与
+      //     .data 请求各一次）→ 都被财务门禁挡下 403，audit_log 条数不变。
+      const auditCountBefore = await auditLogCount();
+      const origin = new URL(general.url()).origin;
+      for (const suffix of ["", ".data"]) {
+        const response = await general.request.post(
+          `${origin}${evidenceUrl}${suffix}`,
+          {
+            form: { intent: "confirmVerdict" },
+            headers: { Origin: origin },
+            maxRedirects: 0,
+          },
+        );
+        expect(response.status()).toBe(403);
+      }
+      await expect.poll(auditLogCount).toBe(auditCountBefore);
     } finally {
       await generalContext.close();
     }
@@ -27317,6 +27395,43 @@ test.describe.serial("主链路", () => {
     await expect
       .poll(async () => (await facade.getForOperator(claim.id))?.claim.status)
       .toBe("guaranteed");
+
+    // 4. #3239：财务从导航进「Audit log」页，这张 Claim 有提交、确认各一行：
+    //    操作人分别是 general 运营与 operator-1，数据主体是原 Worker
+    //   （claim.workerId，没有显示名时显示 id），对象 warrantyClaim <claimId>，
+    //    范围 Platform，理由 —。
+    await openAuditLogFromNav(operator);
+    const originalWorker = claimWorker.id; // 没有显示名时只显示 id（#3246 起名字等于 id 不重复括注）
+    const submittedRow = warrantyAuditRow(
+      operator,
+      claim.id,
+      "Warranty Dispute verdict submitted",
+    );
+    await expect(submittedRow).toBeVisible();
+    await expect(submittedRow.getByRole("cell")).toHaveText([
+      /\S/,
+      generalOperator.id,
+      "Warranty Dispute verdict submitted",
+      originalWorker,
+      `warrantyClaim ${claim.id}`,
+      "Platform",
+      "—",
+    ]);
+    const confirmedRow = warrantyAuditRow(
+      operator,
+      claim.id,
+      "Warranty Dispute verdict confirmed",
+    );
+    await expect(confirmedRow).toBeVisible();
+    await expect(confirmedRow.getByRole("cell")).toHaveText([
+      /\S/,
+      "Operator 1",
+      "Warranty Dispute verdict confirmed",
+      originalWorker,
+      `warrantyClaim ${claim.id}`,
+      "Platform",
+      "—",
+    ]);
   });
 
   // 质保期 Dispute 3b（#2026，#1336 拆 2/3，票面 Browser check 的沉淀）：
