@@ -289,7 +289,13 @@ export async function action({ request, params }: Route.ActionArgs) {
   // 驳回分支同样先于解析裁决种类分流：驳回表单没有 kind / amount，只有
   // intent 和页面读到的 submittedAt（#3122 拆 1/3）。
   if (intent === "rejectVerdict") {
-    return rejectVerdict(commands, params.claimId, form);
+    return rejectVerdict(
+      commands,
+      params.claimId,
+      form,
+      user.id,
+      claim.workerId,
+    );
   }
   // intent 与裁决种类都要求严格相等且恰好一个。intent 缺失 / 重复 /
   // 白名单外与种类缺失 / 重复共用 kind 字段
@@ -441,12 +447,17 @@ async function confirmVerdict(
  * ABA。submittedAt 缺失 / 重复 / 不是合法时刻都是 400 字段错误（隐藏
  * 字段坏了不可能由正常操作触发，写法同 intent / kind 的口径），挡在
  * 命令层之前、不写库；复用 conflict 文案提示刷新页面，#3186 接上驳回
- * 按钮后随表单一起调整。
+ * 按钮后随表单一起调整。成功后在同一事务里补写一条审计（#3240），被
+ * 拒不写。
  */
 async function rejectVerdict(
   commands: Commands,
   claimId: string,
   form: FormData,
+  // 审计条目用（#3240）：操作人是驳回的 Operator，数据主体是原 Worker
+  //（Claim 的 workerId，不是 Dispute 上的任何经手人）。
+  actorUserId: string,
+  subjectWorkerId: string,
 ) {
   const submittedAt = submittedAtOf(form);
   if (submittedAt === undefined) {
@@ -455,7 +466,22 @@ async function rejectVerdict(
     });
   }
   try {
-    await commands.rejectWarrantyDisputeVerdict(claimId, submittedAt);
+    // 补写审计（#3240）：try/catch 在 runAudited 外面，命令被拒（含
+    // 财务门禁 403、四眼 403、submittedAt 对不上 409）时 fn 抛错、一条
+    // 审计都不落。
+    await getServerAuditLog().runAudited(
+      [
+        {
+          actor: { kind: "user", userId: actorUserId },
+          action: "warrantyDispute.rejectVerdict",
+          subject: { type: "user", id: subjectWorkerId },
+          object: { type: "warrantyClaim", id: claimId },
+          scopeOrganizationId: null,
+          reason: null,
+        },
+      ],
+      () => commands.rejectWarrantyDisputeVerdict(claimId, submittedAt),
+    );
   } catch (error) {
     const errorName = error instanceof Error ? error.name : undefined;
     switch (errorName) {

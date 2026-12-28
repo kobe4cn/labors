@@ -27577,7 +27577,12 @@ test.describe.serial("主链路", () => {
   // 重新提交 12.00 后自己驳回 403；另一名财务确认后 Resolved，再驳回
   // 409。Requester、权限列空值 / 脏值与解析失败的 submittedAt 由
   // app/routes/operator.disputes.warranty.$claimId.test.ts 覆盖。
-  test("质保期 Dispute 财务驳回退回重填：非财务与提交人本人驳回 403，submittedAt 不一致或已结案 409，财务驳回后回到 Not ruled、可重新提交并由另一名财务确认结案（#3184）", async ({
+  // #3240：被拒的驳回（403 / 409）audit_log 条数都不变；驳回成功恰好
+  // 多一条，财务从导航进「Audit log」页看到这张 Claim 恰好一行「Warranty
+  // Dispute verdict rejected」（操作人驳回的财务、数据主体原 Worker、对象
+  // warrantyClaim <claimId>、范围 Platform、理由 —），切中文后动作显示
+  // 「驳回质保期 Dispute 裁决」。
+  test("质保期 Dispute 财务驳回退回重填：非财务与提交人本人驳回 403，submittedAt 不一致或已结案 409，财务驳回后回到 Not ruled、可重新提交并由另一名财务确认结案；只有驳回成功写一条 warrantyDispute.rejectVerdict 审计（#3184 / #3240）", async ({
     browser,
   }) => {
     const claimWorker = await repo.createUser({
@@ -27662,6 +27667,8 @@ test.describe.serial("主链路", () => {
     const submitted = await readVerdict();
     expect(submitted.submitted_by).toBe(general.id);
     const firstSubmittedAt = submitted.submitted_at!.toISOString();
+    // #3240：被拒的驳回不写审计，以这里的条数为基线。
+    const auditCountBefore = await auditLogCount();
 
     // ---- 非财务：提交人本人（普通运营）与 Worker 都 403，记录不变。----
     const outsiderContext = await browser.newContext({
@@ -27685,6 +27692,7 @@ test.describe.serial("主链路", () => {
       await workerContext.close();
     }
     expect(await readVerdict()).toEqual(submitted);
+    await expect.poll(auditLogCount).toBe(auditCountBefore);
 
     // ---- 财务：不一致的 submittedAt 409；页面读到的值驳回后回到 Not
     // ruled，重新提交 12.00，自己驳回 403。----
@@ -27703,6 +27711,7 @@ test.describe.serial("主链路", () => {
       ).toISOString();
       expect(await postReject(page, staleSubmittedAt)).toEqual([409, 409]);
       expect(await readVerdict()).toEqual(submitted);
+      await expect.poll(auditLogCount).toBe(auditCountBefore);
 
       await submitNativeForm(page, evidenceUrl, {
         intent: "rejectVerdict",
@@ -27719,6 +27728,8 @@ test.describe.serial("主链路", () => {
         submitted_at: null,
         resolved_at: null,
       });
+      // #3240：驳回成功恰好多一条审计。
+      await expect.poll(auditLogCount).toBe(auditCountBefore + 1);
 
       await form.getByRole("radio", { name: "Refund" }).check();
       await form
@@ -27731,10 +27742,13 @@ test.describe.serial("主链路", () => {
       await expect(cell(rows, "Refund amount")).toHaveText(/^NZ\$12\.00$/);
       const resubmitted = await readVerdict();
       expect(resubmitted.submitted_by).toBe(finance.id);
+      // 重新提交本身写一条 submitVerdict（#3239），自己驳回 403 不再加。
+      const auditCountResubmitted = await auditLogCount();
       expect(
         await postReject(page, resubmitted.submitted_at!.toISOString()),
       ).toEqual([403, 403]);
       expect(await readVerdict()).toEqual(resubmitted);
+      await expect.poll(auditLogCount).toBe(auditCountResubmitted);
     } finally {
       await financeContext.close();
     }
@@ -27752,10 +27766,45 @@ test.describe.serial("主链路", () => {
       await expect(cell(rows, "Refund amount")).toHaveText(/^NZ\$12\.00$/);
       const resolved = await readVerdict();
       expect(resolved.resolved_at).not.toBeNull();
+      const auditCountResolved = await auditLogCount();
       expect(
         await postReject(page, resolved.submitted_at!.toISOString()),
       ).toEqual([409, 409]);
       expect(await readVerdict()).toEqual(resolved);
+      await expect.poll(auditLogCount).toBe(auditCountResolved);
+
+      // #3240：从导航进「Audit log」页，这张 Claim 恰好一行驳回记录：操作人
+      // 是驳回的财务（没有显示名时显示 id），数据主体是原 Worker。
+      await openAuditLogFromNav(page);
+      const rejectedRow = warrantyAuditRow(
+        page,
+        claim.id,
+        "Warranty Dispute verdict rejected",
+      );
+      await expect(rejectedRow).toHaveCount(1);
+      await expect(rejectedRow.getByRole("cell")).toHaveText([
+        /\S/,
+        finance.id,
+        "Warranty Dispute verdict rejected",
+        claimWorker.id,
+        `warrantyClaim ${claim.id}`,
+        "Platform",
+        "—",
+      ]);
+      // 切中文：同一行动作显示「驳回质保期 Dispute 裁决」。
+      await page.waitForLoadState("networkidle");
+      await page.getByLabel("Language").selectOption("zh-CN");
+      await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
+      await expect(
+        page.getByRole("heading", { level: 1, name: "审计记录" }),
+      ).toBeVisible();
+      const rejectedRowZh = warrantyAuditRow(
+        page,
+        claim.id,
+        "驳回质保期 Dispute 裁决",
+      );
+      await expect(rejectedRowZh).toHaveCount(1);
+      await expect(rejectedRowZh.getByRole("cell").nth(5)).toHaveText("平台");
     } finally {
       await otherContext.close();
     }
