@@ -12,6 +12,11 @@
 // → grab → checkIn → …，Worker 界面只负责断网提交与断言），每个状态尽
 // 量覆盖多个表单。账号：专用号段 +6421000322xx（发码 60 秒限频，Worker
 // 整场只登录一次，流程用例复用 storageState，写法同 g3）。
+//
+// 文件名按字母序排在 main-flow、payout-walkthrough 及各 Dispute 场景之后
+//（workers: 1，共享库）：本文件会留下一张 disputed 单和一张 refused 的
+// Warranty Claim，并给没绑银行账户的 Worker 记 PAYABLE；排在前面会改坏
+// main-flow「Operator Dispute 列表恰好 1 行」等写死行数的断言（#3264 CI）。
 import {
   expect,
   test,
