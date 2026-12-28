@@ -1228,37 +1228,65 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
   }
 
   // 条件写入财务驳回（#3122 1/3，GLOSSARY「Dispute」：被驳回则回到未
-  // 裁决、可以重新提交）：单条 UPDATE 只在已提交、未结案、提交时刻与
+  // 裁决、可以重新提交）：一个事务里先 FOR UPDATE 锁住 disputes 行再
+  // 核对条件、插留痕、清裁决四列（#3242）。原来单条 UPDATE … WHERE 的
+  // 条件全部在锁内核对，与旧 WHERE 等价：已提交、未结案、提交时刻与
   // expectedSubmittedAt 相等（防 ABA：读到之后被驳回并重新提交的旧请求
-  // 驳回不了）且提交人 ≠ 驳回人时清裁决四列（submitted_at = expected
-  // 隐含 submitted_at IS NOT NULL；resolved_at IS NULL；submitted_by <>
-  // rejected_by——submitted_by 为 NULL 时 <> 是 NULL、同样 0 行，
-  // fail-closed）。并发下驳回与确认 / 重提排队：先到者改行，后到者重判
-  // 条件拿 0 行，按 undefined 返回。驳回只清裁决四列：不动 Claim /
+  // 驳回不了）、提交人 ≠ 驳回人（submitted_by 为 NULL 或 verdict_kind
+  // 为 NULL 都按没提交过处理，fail-closed，写法同
+  // PostgresDisputeStore.rejectSubmitted 的 #2559 收窄）。旧实现清列就
+  // 拿不回旧值，留痕必须在清列前取：锁住再读，读到的是最新提交值。
+  // 并发下驳回与确认 / 重提排队：先到者改行，后到者重判条件不通过，
+  // 按 undefined 返回、什么都不写。驳回只清裁决四列：不动 Claim /
   // Assignment、不写账本（形状不对的 id 不碰数据库，写法同
   // submitDisputeVerdict）。
   async rejectDisputeVerdict(
     disputeId: string,
-    reject: { rejectedBy: string; expectedSubmittedAt: Date },
+    reject: { rejectedBy: string; expectedSubmittedAt: Date; rejectedAt: Date },
   ): Promise<WarrantyDispute | undefined> {
     if (!isPlausibleId(disputeId)) return undefined;
-    const rows = await this.db
-      .update(schema.warrantyDisputes)
-      .set({
-        verdictKind: null,
-        amountCents: null,
-        submittedBy: null,
-        submittedAt: null,
-      })
-      .where(
-        and(
-          eq(schema.warrantyDisputes.id, disputeId),
-          eq(schema.warrantyDisputes.submittedAt, reject.expectedSubmittedAt),
-          isNull(schema.warrantyDisputes.resolvedAt),
-          ne(schema.warrantyDisputes.submittedBy, reject.rejectedBy),
-        ),
-      )
-      .returning();
-    return rows[0] === undefined ? undefined : disputeFromRow(rows[0]);
+    return this.db.transaction(async (tx) => {
+      const locked = await tx
+        .select()
+        .from(schema.warrantyDisputes)
+        .where(eq(schema.warrantyDisputes.id, disputeId))
+        .for("update");
+      const row = locked[0];
+      if (
+        row === undefined ||
+        row.verdictKind === null ||
+        row.submittedAt === null ||
+        row.resolvedAt !== null ||
+        row.submittedAt.getTime() !== reject.expectedSubmittedAt.getTime() ||
+        row.submittedBy === null ||
+        row.submittedBy === reject.rejectedBy
+      ) {
+        return undefined;
+      }
+      // 插入留痕与清空四列必须在同一个事务里（安全与部署约定）：不能
+      // 出现留痕没写但列已清空（那次提交就无迹可查）、或留痕写了但列
+      // 还在（驳回没生效却留了痕）。
+      await tx.insert(schema.warrantyDisputeVerdictRejections).values({
+        disputeId,
+        claimId: row.claimId,
+        verdictKind: row.verdictKind,
+        amountCents: row.amountCents,
+        submittedBy: row.submittedBy,
+        submittedAt: row.submittedAt,
+        rejectedBy: reject.rejectedBy,
+        rejectedAt: reject.rejectedAt,
+      });
+      const cleared = await tx
+        .update(schema.warrantyDisputes)
+        .set({
+          verdictKind: null,
+          amountCents: null,
+          submittedBy: null,
+          submittedAt: null,
+        })
+        .where(eq(schema.warrantyDisputes.id, disputeId))
+        .returning();
+      return cleared[0] === undefined ? undefined : disputeFromRow(cleared[0]);
+    });
   }
 }
