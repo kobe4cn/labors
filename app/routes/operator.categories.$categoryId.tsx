@@ -19,11 +19,17 @@ import { useState } from "react";
 import type { Route } from "./+types/operator.categories.$categoryId";
 
 import { requireOperator } from "../auth/session.server";
+import type { AuditAction, AuditEntry } from "../core/audit-log";
+import { getServerAuditLog } from "../core/audit-log.server";
 import { effectivePaymentFeeRateOf } from "../core/category";
 import { diffCategoryFees } from "../core/category-fee-changes";
 import { effectiveFeeRates } from "../core/fee-rates";
 import { noShowGraceMinutesOf } from "../core/no-show";
-import type { CategoryFeeField, CategoryFeeValue } from "../core/ports";
+import type {
+  CategoryFeeField,
+  CategoryFeeValue,
+  User,
+} from "../core/ports";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { formResultOf } from "../form-result";
@@ -211,6 +217,26 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   };
 }
 
+/**
+ * 配置写操作的一条审计条目（#3103，ADR 0027）：操作人是当前 Operator，
+ * 主体为空（配置类没有数据主体）、平台范围、无理由；只记对象 id，不
+ * 复制配置数值（写法照 operator.credential-types.tsx 的 configEntry）。
+ */
+function categoryEntry(
+  operator: User,
+  action: AuditAction,
+  id: string,
+): AuditEntry {
+  return {
+    actor: { kind: "user", userId: operator.id },
+    action,
+    subject: null,
+    object: { type: "category", id },
+    scopeOrganizationId: null,
+    reason: null,
+  };
+}
+
 export async function action({ request, params }: Route.ActionArgs) {
   // 先挡来源再动库。403 要 throw 交给 ErrorBoundary：return 裸 Response
   // 会变成 actionData（空 body 解析成 ""），组件取属性就 500（#226）。
@@ -248,10 +274,22 @@ export async function action({ request, params }: Route.ActionArgs) {
     if (intent !== "deactivate" && intent !== "activate") {
       return data(null, { status: 400 });
     }
-    await repo.saveCategory({
-      ...existing,
-      active: intent === "activate",
-    });
+    // 审计（#3103，ADR 0027）：停用 / 启用与写库同一事务，各记一条；
+    // 只记对象 id，不复制参数值。intent 非法的 400 在上面就 return 了。
+    await getServerAuditLog().runAudited(
+      [
+        categoryEntry(
+          user,
+          intent === "activate" ? "category.activate" : "category.deactivate",
+          existing.id,
+        ),
+      ],
+      () =>
+        repo.saveCategory({
+          ...existing,
+          active: intent === "activate",
+        }),
+    );
     return redirect("/operator/categories");
   }
   // 接单所需 Credential（#719）：页面下拉每次都会提交，旧表单 / 脚本缺
@@ -350,7 +388,13 @@ export async function action({ request, params }: Route.ActionArgs) {
   // 上面的 403 挡住（费率字段一律 403），走到这里的保存只有财务可能带
   // 费率变化。停用 / 启用分支不动——只记费率变更。
   const feeChanges = diffCategoryFees(existing, next, user.id);
-  await repo.saveCategoryWithFeeChanges(next, feeChanges);
+  // 审计（#3103，ADR 0027）：编辑保存与费率修改记录（#3054）同一事务落
+  // 行，审计再同事务记一条 category.update——saveCategoryWithFeeChanges
+  // 是一次调用，不拆成两次写。参数校验失败的 400 在上面就 return 了。
+  await getServerAuditLog().runAudited(
+    [categoryEntry(user, "category.update", existing.id)],
+    () => repo.saveCategoryWithFeeChanges(next, feeChanges),
+  );
   return redirect("/operator/categories");
 }
 

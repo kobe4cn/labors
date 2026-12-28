@@ -20,6 +20,8 @@ import { useState, type ReactNode } from "react";
 import type { Route } from "./+types/operator.fee-rates";
 
 import { requireOperator } from "../auth/session.server";
+import type { AuditAction, AuditEntry } from "../core/audit-log";
+import { getServerAuditLog } from "../core/audit-log.server";
 import {
   DEFAULT_FEE_RATES,
   effectiveFeeRates,
@@ -155,6 +157,26 @@ export async function loader({ request }: Route.LoaderArgs) {
   };
 }
 
+/**
+ * 配置写操作的一条审计条目（#3103，ADR 0027）：操作人是当前 Operator，
+ * 主体为空（配置类没有数据主体）、平台范围、无理由；只记对象 id，不
+ * 复制费率数值（写法照 operator.credential-types.tsx 的 configEntry）。
+ */
+function feeRateEntry(
+  operator: User,
+  action: AuditAction,
+  id: string,
+): AuditEntry {
+  return {
+    actor: { kind: "user", userId: operator.id },
+    action,
+    subject: null,
+    object: { type: "feeRateSchedule", id },
+    scopeOrganizationId: null,
+    reason: null,
+  };
+}
+
 /** 排期（intent=schedule）的 400：错误落字段、原值回填。 */
 type ScheduleRejection = {
   intent: "schedule";
@@ -199,7 +221,13 @@ async function scheduleFeeRates(
       },
     };
   }
-  await getServerRepository().appendFeeRateSchedule(input);
+  // 审计（#3103，ADR 0027）：排期与审计行同一事务落库（PG 的 runAudited
+  // 走环境事务），对象 id 是新排期的 id；校验失败的 400 在上面就 return
+  // 了。审计只记 id，不复制费率数值。
+  await getServerAuditLog().runAudited(
+    (r) => [feeRateEntry(user, "feeRate.schedule", r.id)],
+    () => getServerRepository().appendFeeRateSchedule(input),
+  );
   return { ok: true };
 }
 
@@ -232,12 +260,19 @@ async function revokeFeeRateSchedule(
       payload: { intent: "revoke", error: "notRevocable" },
     };
   }
-  await repo.appendFeeRateSchedule({
-    effectiveFrom: target.effectiveFrom,
-    rates: effectiveFeeRates(all, new Date(target.effectiveFrom.getTime() - 1)),
-    createdBy: user.id,
-    createdAt: new Date(Math.max(now.getTime(), target.createdAt.getTime() + 1)),
-  });
+  // 审计（#3103，ADR 0027）：撤销与追加行同一事务落库；对象 id 是被撤销
+  // 的排期 id（target），不是新追加那一行的 id——撤销记的是「撤了哪条」。
+  // 没有可撤销目标时 400 在上面就 return 了。
+  await getServerAuditLog().runAudited(
+    [feeRateEntry(user, "feeRate.revoke", target.id)],
+    () =>
+      repo.appendFeeRateSchedule({
+        effectiveFrom: target.effectiveFrom,
+        rates: effectiveFeeRates(all, new Date(target.effectiveFrom.getTime() - 1)),
+        createdBy: user.id,
+        createdAt: new Date(Math.max(now.getTime(), target.createdAt.getTime() + 1)),
+      }),
+  );
   return { ok: true };
 }
 

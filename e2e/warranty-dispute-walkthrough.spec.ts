@@ -54,6 +54,13 @@ const BLOCKED_FINANCE_PHONE = "+64210000213";
 const STALE_WORKER_PHONE = "+64210000223";
 const STALE_GENERAL_PHONE = "+64210000224";
 const STALE_FINANCE_PHONE = "+64210000225";
+// 第七个用例（#3186，#3122 3/3）：额度不足的确认提示 + 驳回退回重填 +
+// 按剩余额度重提后再确认结案。
+const OVERCAP_WORKER_PHONE = "+64210000226";
+const OVERCAP_GENERAL_PHONE = "+64210000227";
+const OVERCAP_GENERAL_OTHER_PHONE = "+64210000228";
+const OVERCAP_FINANCE_A_PHONE = "+64210000229";
+const OVERCAP_FINANCE_B_PHONE = "+64210000230";
 
 test.describe.serial("质保期 Dispute 走通检查（#2027）", () => {
   let generalPage: Page | undefined;
@@ -802,6 +809,194 @@ test.describe.serial("质保期 Dispute 走通检查（#2027）", () => {
     expect(disputeRows[0].resolved_at).not.toBeNull();
     expect(disputeRows[0].amount_cents).toBe("6000");
     expect(disputeRows[0].status).toBe("guaranteed");
+  });
+
+  // #3186 Scenario（#3122 3/3）：general 运营提交退款 80.00 → 同 Job 再
+  // 出资 50.00 使剩余额度只有 70.00 → 财务 A 确认看到额度不足提示（含
+  // NZ$70.00，不是「已被裁决或已结案」；不开 JS 回跳后提示仍在）→ 财务
+  // A 驳回退回重填 → 运营按剩余额度重新提交 → 财务 B 确认结案。造额度
+  // 不足只能直接写账本分录：Claim 有未结案 Dispute 时 assignRepair 不
+  // 放行（写法照 app/core/warranty-claim.test.ts 的并发出资）。
+  test("额度不足的确认提示写明剩余额度；财务驳回退回重填后按剩余额度重提、财务 B 确认结案（#3186）", async ({
+    browser,
+  }) => {
+    const worker = await repo.createUser({
+      phone: OVERCAP_WORKER_PHONE,
+      role: "worker",
+    });
+    const job = await publishE2eJob(
+      "requester-1",
+      "E2E warranty verdict over cap",
+    );
+    const assignment = await grabAndCheckIn(worker.id, job.id);
+    await submitEvidence(worker.id, assignment.id);
+    await acceptAssignment("requester-1", assignment.id);
+    const claim = await raiseWarrantyClaim(
+      "requester-1",
+      assignment.id,
+      "The gate hinge snapped clean off",
+    );
+    await refuseWarrantyClaim(worker.id, claim.id);
+    await raiseE2eWarrantyDisputeWithPhoto(
+      "requester-1",
+      claim.id,
+      "Worker refused to hang a new gate.",
+    );
+    const general = await repo.createUser({
+      phone: OVERCAP_GENERAL_PHONE,
+      role: "operator",
+      operatorPermission: "general",
+    });
+    await repo.createUser({
+      phone: OVERCAP_GENERAL_OTHER_PHONE,
+      role: "operator",
+      operatorPermission: "general",
+    });
+    await repo.createUser({
+      phone: OVERCAP_FINANCE_A_PHONE,
+      role: "operator",
+      operatorPermission: "finance",
+    });
+    await repo.createUser({
+      phone: OVERCAP_FINANCE_B_PHONE,
+      role: "operator",
+      operatorPermission: "finance",
+    });
+    // general 运营提交退款 80.00（当时全额在剩余额度内，放行）。
+    await warrantyClaims().submitDisputeVerdict(general.id, claim.id, {
+      kind: "refund",
+      amount: "80.00",
+    });
+    // 同 Job 再出资 50.00：剩余额度 120.00 − 50.00 = 70.00 < 80.00。
+    // memo 带 claim.id，账本断言按它过滤。
+    await repo.appendLedgerEntry({
+      at: new Date(),
+      from: "GUARANTEE",
+      to: `PAYABLE:${worker.id}`,
+      amount: 5000,
+      jobId: job.id,
+      memo: `Concurrent platform-funded repair (${claim.id})`,
+    });
+    const evidenceUrl = `/operator/disputes/warranty/${claim.id}`;
+    const overCapNote =
+      "Amount exceeds the Job's remaining Guarantee of NZ$70.00. Reject it and resubmit.";
+    const conflictNote =
+      "This dispute has already been ruled on or resolved. Reload the page to see the current state.";
+
+    const context = await browser.newContext();
+    try {
+      const page = await context.newPage();
+      await login(page, OVERCAP_FINANCE_A_PHONE, evidenceUrl);
+      const rows = rowsOf(cardOf(page, "Ruling status"));
+      const confirm = page.getByRole("button", { name: "Confirm ruling" });
+      const reject = page.getByRole("button", {
+        name: "Reject and return for resubmission",
+      });
+
+      // 财务（非提交人）：确认与驳回两个按钮都在（待确认裁决旁）。
+      await expect(cell(rows, "Status")).toHaveText(
+        /^Pending finance confirmation$/,
+      );
+      await expect(confirm).toBeVisible();
+      await expect(reject).toBeVisible();
+
+      // 确认被额度不足拒：提示写明剩余额度，不出「已被裁决或已结案」；
+      // 裁决仍待确认。
+      await confirm.click();
+      await expect(page.getByText(overCapNote)).toBeVisible();
+      await expect(page.getByText(conflictNote)).toHaveCount(0);
+      await expect(cell(rows, "Status")).toHaveText(
+        /^Pending finance confirmation$/,
+      );
+
+      // 普通运营（非提交人）与提交人本人：确认和驳回都看不到。
+      for (const phone of [OVERCAP_GENERAL_OTHER_PHONE, OVERCAP_GENERAL_PHONE]) {
+        const otherContext = await browser.newContext();
+        try {
+          const otherPage = await otherContext.newPage();
+          await login(otherPage, phone, evidenceUrl);
+          await expect(
+            otherPage.getByRole("button", {
+              name: "Reject and return for resubmission",
+            }),
+          ).toHaveCount(0);
+          await expect(
+            otherPage.getByRole("button", { name: "Confirm ruling" }),
+          ).toHaveCount(0);
+        } finally {
+          await otherContext.close();
+        }
+      }
+
+      // 不开 JS 的确认：409 走整页响应、loader 重跑（裁决确认不了仍是
+      // 待确认），提示仍在（验收标准 2）。
+      const noJsContext = await browser.newContext({
+        baseURL: process.env.E2E_BASE_URL,
+        javaScriptEnabled: false,
+        storageState: await page.context().storageState(),
+      });
+      try {
+        const noJs = await noJsContext.newPage();
+        await noJs.goto(evidenceUrl);
+        const noJsConfirm = noJs.getByRole("button", { name: "Confirm ruling" });
+        await expect(noJsConfirm).toBeVisible();
+        await noJsConfirm.click();
+        await expect(noJs).toHaveURL(new RegExp(`${evidenceUrl}$`));
+        await expect(noJs.getByText(overCapNote)).toBeVisible();
+        await expect(noJs.getByText(conflictNote)).toHaveCount(0);
+      } finally {
+        await noJsContext.close();
+      }
+
+      // 财务 A 驳回：页面回待提交的裁决表单，待确认裁决与两个按钮消失。
+      await reject.click();
+      await expect(page).toHaveURL(new RegExp(`${evidenceUrl}$`));
+      const freshRows = rowsOf(cardOf(page, "Ruling status"));
+      await expect(cell(freshRows, "Status")).toHaveText(/^Not ruled$/);
+      await expect(page.getByTestId("warranty-verdict-form")).toBeVisible();
+      await expect(confirm).toHaveCount(0);
+      await expect(reject).toHaveCount(0);
+
+      // 原提交人（general 运营）按剩余额度重新提交（真实命令，写法照
+      // #3185 2/2 的造数口径）。
+      await warrantyClaims().submitDisputeVerdict(general.id, claim.id, {
+        kind: "refund",
+        amount: "70.00",
+      });
+    } finally {
+      await context.close();
+    }
+
+    // 财务 B 确认：结案，页面显示 Resolved。
+    const financeBContext = await browser.newContext();
+    try {
+      const pageB = await financeBContext.newPage();
+      await login(pageB, OVERCAP_FINANCE_B_PHONE, evidenceUrl);
+      const rowsB = rowsOf(cardOf(pageB, "Ruling status"));
+      await expect(cell(rowsB, "Refund amount")).toHaveText(/^NZ\$70\.00$/);
+      await pageB
+        .getByRole("button", { name: "Confirm ruling" })
+        .click();
+      await expect(pageB).toHaveURL(new RegExp(`${evidenceUrl}$`));
+      await expect(cell(rowsB, "Status")).toHaveText(/^Resolved$/);
+    } finally {
+      await financeBContext.close();
+    }
+
+    // 账本：造数出资 5000 一条 + 结案 70.00 两条；两次被拒的确认（有 JS
+    // 与无 JS）一条没写。memo 都带 claim.id，按它过滤。
+    const entries = await repo.listLedgerEntries();
+    const added = entries
+      .filter((e) => e.memo.includes(claim.id))
+      .map((e) => ({ from: e.from, to: e.to, amount: e.amount }));
+    expect(added).toHaveLength(3);
+    expect(added).toEqual(
+      expect.arrayContaining([
+        { from: "GUARANTEE", to: `PAYABLE:${worker.id}`, amount: 5000 },
+        { from: "GUARANTEE", to: "REQUESTER:requester-1", amount: 7000 },
+        { from: `RECOVERY:${worker.id}`, to: "GUARANTEE", amount: 7000 },
+      ]),
+    );
   });
 });
 
