@@ -1061,7 +1061,7 @@ describe("/operator/jobs/:jobId/refunds 渲染：登记已线下转账表单（#
     );
 
     expect(offlineTransferErrorMessage("zh-CN", "notGuarantee")).toBe(
-      "这条分录不是本 Job 的 Guarantee 赔付分录。请刷新列表。",
+      "这条分录不是本工单的 Guarantee 赔付分录。请刷新列表。",
     );
     expect(offlineTransferErrorMessage("zh-CN", "notFailed")).toBe(
       "这条分录没有可登记的失败退款。请刷新列表。",

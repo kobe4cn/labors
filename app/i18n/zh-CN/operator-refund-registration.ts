@@ -148,7 +148,7 @@ const zhCN: Record<keyof typeof enOperatorRefundRegistration, string> = {
   "operator.refundRegistration.offlineTransfer.error.invalidInput":
     "请求不合法。请刷新后重试。",
   "operator.refundRegistration.offlineTransfer.error.notGuarantee":
-    "这条分录不是本 Job 的 Guarantee 赔付分录。请刷新列表。",
+    "这条分录不是本工单的 Guarantee 赔付分录。请刷新列表。",
   "operator.refundRegistration.offlineTransfer.error.notFailed":
     "这条分录没有可登记的失败退款。请刷新列表。",
   "operator.refundRegistration.offlineTransfer.error.pending":
