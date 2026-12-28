@@ -10,6 +10,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/operator.recoveries";
+import { InMemoryAuditLog } from "../core/audit-log";
 import {
   FakeClock,
   FakePaymentGateway,
@@ -23,6 +24,8 @@ const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
   clock: undefined as FakeClock | undefined,
   gateway: undefined as FakePaymentGateway | undefined,
+  // 审计（#3282）：路由测试直接读它断言写入的记录，发生时刻用同一只时钟。
+  auditLog: undefined as InMemoryAuditLog | undefined,
 }));
 
 vi.mock("../db/repository.server", async () => {
@@ -52,6 +55,18 @@ vi.mock("../core/marketplace.server", async () => {
         photos: new InMemoryPhotoStore(),
         sms: new FakeSmsSender(),
       }),
+  };
+});
+
+// 审计（#3282，写法同 app/test/payout-routes.ts 的 payoutRouteAuditLogModule）：
+// 与生产同构的共享 InMemoryAuditLog，测试直读 state.auditLog 断言。
+vi.mock("../core/audit-log.server", async () => {
+  const { InMemoryAuditLog } = await import("../core/audit-log");
+  return {
+    getServerAuditLog: () =>
+      (state.auditLog ??= new InMemoryAuditLog({
+        now: () => state.clock!.now(),
+      })),
   };
 });
 
@@ -196,6 +211,9 @@ beforeEach(() => {
   state.repo = new InMemoryRepository();
   state.clock = new FakeClock(NOW);
   state.gateway = new FakePaymentGateway();
+  state.auditLog = new InMemoryAuditLog({
+    now: () => state.clock!.now(),
+  });
   const generalRepair = PRESET_CATEGORIES.find(
     (category) => category.id === "general-repair",
   );
@@ -1060,4 +1078,170 @@ describe("/operator/recoveries action：核销 / 收回 / 催收中", () => {
       ledgerBefore + 1,
     );
   });
+});
+
+/** 审计记录的 id 形状（写法同 operator.payouts.test.ts）。 */
+const AUDIT_ID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+describe("/operator/recoveries action：三个 intent 补写审计（#3282，ADR 0027）", () => {
+  /** 共享 InMemoryAuditLog 里的全部记录（审计断言直读，不算查库）。 */
+  function auditRows() {
+    return state.auditLog!.list({}, { page: 1, pageSize: 50 });
+  }
+
+  /** 与生产同构的前置：财务 Operator + 有欠款的 worker-1。 */
+  async function setupFinance() {
+    const { operatorRecoveries } = await loadRoutes();
+    await seedDebt();
+    const cookie = await financeCookie();
+    return { operatorRecoveries, cookie };
+  }
+
+  it("核销成功：恰好 1 条审计，操作人、主体（workerId）、对象（recovery / 处理记录 id）、理由 = 表单理由，逐字段核对", async () => {
+    const { operatorRecoveries, cookie } = await setupFinance();
+
+    const result = (await operatorRecoveries.action(
+      actionArgs(recoveryForm(), { Cookie: cookie }),
+    )) as ActionData;
+    expect(result.data).toBeNull();
+
+    const [recorded] = await state.repo!.listRecoveryActions();
+    expect(recorded).toBeDefined();
+    const { rows, total } = await auditRows();
+    expect(total).toBe(1);
+    const { id, ...rest } = rows[0]!;
+    expect(id).toMatch(AUDIT_ID_RE);
+    expect(rest).toEqual({
+      actor: { kind: "user", userId: "operator-1" },
+      action: "recovery.writeOff",
+      subject: { type: "user", id: "worker-1" },
+      object: { type: "recovery", id: recorded!.id },
+      scopeOrganizationId: null,
+      reason: "协商减免",
+      occurredAt: new Date(NOW.getTime()),
+    });
+    // 审计只放 ID 与理由：金额不进审计（#3282 Watch out）。
+    expect(JSON.stringify(rows[0])).not.toContain("2000");
+    expect(JSON.stringify(rows[0])).not.toContain("20.00");
+  });
+
+  it("收回成功：审计动作是 recovery.collect，对象指向这一次的处理记录", async () => {
+    const { operatorRecoveries, cookie } = await setupFinance();
+
+    const result = (await operatorRecoveries.action(
+      actionArgs(recoveryForm({ intent: "collection" }), { Cookie: cookie }),
+    )) as ActionData;
+    expect(result.data).toBeNull();
+
+    const [recorded] = await state.repo!.listRecoveryActions();
+    expect(recorded).toBeDefined();
+    const { rows, total } = await auditRows();
+    expect(total).toBe(1);
+    const { id, ...rest } = rows[0]!;
+    expect(id).toMatch(AUDIT_ID_RE);
+    expect(rest).toEqual({
+      actor: { kind: "user", userId: "operator-1" },
+      action: "recovery.collect",
+      subject: { type: "user", id: "worker-1" },
+      object: { type: "recovery", id: recorded!.id },
+      scopeOrganizationId: null,
+      reason: "协商减免",
+      occurredAt: new Date(NOW.getTime()),
+    });
+  });
+
+  it("标为催收中成功：审计动作是 recovery.markCollecting，理由用表单理由", async () => {
+    const { operatorRecoveries, cookie } = await setupFinance();
+
+    const result = (await operatorRecoveries.action(
+      actionArgs(collectingForm(), { Cookie: cookie }),
+    )) as ActionData;
+    expect(result.data).toBeNull();
+
+    const [recorded] = await state.repo!.listRecoveryActions();
+    expect(recorded).toBeDefined();
+    const { rows, total } = await auditRows();
+    expect(total).toBe(1);
+    const { id, ...rest } = rows[0]!;
+    expect(id).toMatch(AUDIT_ID_RE);
+    expect(rest).toEqual({
+      actor: { kind: "user", userId: "operator-1" },
+      action: "recovery.markCollecting",
+      subject: { type: "user", id: "worker-1" },
+      object: { type: "recovery", id: recorded!.id },
+      scopeOrganizationId: null,
+      reason: "已发催款函",
+      occurredAt: new Date(NOW.getTime()),
+    });
+  });
+
+  it("超额被拒（409 exceeds_outstanding）：不写审计", async () => {
+    const { operatorRecoveries, cookie } = await setupFinance();
+
+    const result = (await operatorRecoveries.action(
+      actionArgs(recoveryForm({ amount: "999.00" }), { Cookie: cookie }),
+    )) as ActionData;
+
+    expect(result.init?.status).toBe(409);
+    expect((result.data as { error: string }).error).toBe(
+      "exceeds_outstanding",
+    );
+    expect((await auditRows()).total).toBe(0);
+    expect(await state.repo!.listRecoveryActions()).toEqual([]);
+  });
+
+  it("无欠款被拒（409 no_outstanding）：不写审计", async () => {
+    const { operatorRecoveries, cookie } = await setupFinance();
+
+    const result = (await operatorRecoveries.action(
+      actionArgs(recoveryForm({ workerId: "worker-9" }), { Cookie: cookie }),
+    )) as ActionData;
+
+    expect(result.init?.status).toBe(409);
+    expect((result.data as { error: string }).error).toBe("no_outstanding");
+    expect((await auditRows()).total).toBe(0);
+  });
+
+  it("空原因被路由层拒（400）：不进 core、不写审计", async () => {
+    const { operatorRecoveries, cookie } = await setupFinance();
+
+    const result = (await operatorRecoveries.action(
+      actionArgs(recoveryForm({ reason: "" }), { Cookie: cookie }),
+    )) as ActionData;
+
+    expect(result.init?.status).toBe(400);
+    expect((await auditRows()).total).toBe(0);
+    expect(await state.repo!.listRecoveryActions()).toEqual([]);
+  });
+});
+
+describe("/operator/recoveries action：general 运营的资金命令 403 且审计为空（#3282）", () => {
+  it.each([
+    ["页面请求", PAGE_URL],
+    [".data 请求", DATA_URL],
+  ])(
+    "general Operator 用合法表单直接 POST（%s）：403，审计为空",
+    async (_label, url) => {
+      const { operatorRecoveries } = await loadRoutes();
+      // 有欠款可处理：回归成「先写审计后拒权限」能抓住。
+      await seedDebt();
+      const cookie = await createOperator(
+        "operator-2",
+        "+64210000005",
+        "general",
+      );
+
+      const caught = await catchThrown(() =>
+        operatorRecoveries.action(
+          actionArgs(recoveryForm(), { Cookie: cookie }, { url }),
+        ),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      expect(
+        (await state.auditLog!.list({}, { page: 1, pageSize: 50 })).total,
+      ).toBe(0);
+      expect(await state.repo!.listRecoveryActions()).toEqual([]);
+    },
+  );
 });

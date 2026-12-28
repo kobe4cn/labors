@@ -13,7 +13,12 @@ import type { Route } from "./+types/operator.recoveries";
 import { commandsFor } from "../auth/commands";
 import { requireOperator } from "../auth/session.server";
 import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
-import { isRecoveryActionError } from "../core/recovery-actions";
+import type { AuditAction, AuditEntry } from "../core/audit-log";
+import { getServerAuditLog } from "../core/audit-log.server";
+import {
+  isRecoveryActionError,
+  type RecoveryAction,
+} from "../core/recovery-actions";
 import { getServerMarketplace } from "../core/marketplace.server";
 import type { Cents } from "../core/money";
 import { getServerRepository } from "../db/repository.server";
@@ -124,6 +129,25 @@ function formResultOf(actionData: unknown): RecoveryFormResult | undefined {
   return field === undefined ? { error } : { error, field };
 }
 
+/** Recovery 三个 intent 共用的审计条目（#3282，ADR 0027）：操作人是当前
+ *  Operator，主体是 Worker，对象是命令返回的处理记录 id，范围是平台
+ *  （scope 为 null）。只放 ID 与理由：金额不进审计。 */
+function recoveryAuditEntry(
+  action: AuditAction,
+  operatorId: string,
+  r: RecoveryAction,
+  reasonText: string,
+): AuditEntry {
+  return {
+    actor: { kind: "user", userId: operatorId },
+    action,
+    subject: { type: "user", id: r.workerId },
+    object: { type: "recovery", id: r.id },
+    scopeOrganizationId: null,
+    reason: reasonText,
+  };
+}
+
 export async function action({ request }: Route.ActionArgs) {
   // 检查顺序固定：跨站 → 权限 → 表单 → core，任何拒绝都发生在写库之前。
   // 403 要 throw 交给 root ErrorBoundary：return 裸 Response 会变成
@@ -166,19 +190,36 @@ export async function action({ request }: Route.ActionArgs) {
     if (intent === "collecting") {
       // 催收中只是标记（ADR 0012）：不读表单的 amount——表单上也没有
       // 这个输入框，core 的 collecting 分支同样忽略金额。
-      await commands.markRecoveryCollecting(workerId, reason.text);
+      // 审计（#3282，ADR 0027）：处理记录、账本条目（如有）与审计行走
+      // runAudited 的同一环境事务——processRecovery 在事务里取事务级
+      // advisory 锁（#3267），命令被拒（无欠款、超额、原因不合法）时
+      // fn 抛错，一行不落。
+      await getServerAuditLog().runAudited(
+        (r) => [
+          recoveryAuditEntry("recovery.markCollecting", user.id, r, reason.text),
+        ],
+        () => commands.markRecoveryCollecting(workerId, reason.text),
+      );
     } else if (intent === "write_off") {
       // 金额传「元」十进制字符串，由 core 在锁内校验（格式与余额）。
-      await commands.writeOffRecovery(
-        workerId,
-        singleString(form, "amount") ?? "",
-        reason.text,
+      await getServerAuditLog().runAudited(
+        (r) => [recoveryAuditEntry("recovery.writeOff", user.id, r, reason.text)],
+        () =>
+          commands.writeOffRecovery(
+            workerId,
+            singleString(form, "amount") ?? "",
+            reason.text,
+          ),
       );
     } else {
-      await commands.collectRecovery(
-        workerId,
-        singleString(form, "amount") ?? "",
-        reason.text,
+      await getServerAuditLog().runAudited(
+        (r) => [recoveryAuditEntry("recovery.collect", user.id, r, reason.text)],
+        () =>
+          commands.collectRecovery(
+            workerId,
+            singleString(form, "amount") ?? "",
+            reason.text,
+          ),
       );
     }
     return data(null);
