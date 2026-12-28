@@ -266,6 +266,7 @@ test(
     // ---- 普通运营：Dispute 列表 → 证据页提交 Refund NZ$100.00 →
     //      待财务确认（四眼原则：提交人与确认人是两个账号）。----
     const generalContext = await browser.newContext({ viewport: DESKTOP });
+    let generalState: Awaited<ReturnType<typeof generalContext.storageState>>;
     try {
       const general = await generalContext.newPage();
       await login(general, GENERAL.phone, "/");
@@ -292,6 +293,7 @@ test(
         general.getByRole("button", { name: "Confirm ruling" }),
       ).toHaveCount(0);
     } finally {
+      generalState = await generalContext.storageState();
       await generalContext.close();
     }
 
@@ -349,6 +351,31 @@ test(
       },
     });
     expect(webhookStatus).toBe(200);
+
+    // 普通运营（GENERAL）不能登记线下转账：登记页 loader 与 action 都只放行
+    // finance（#3057），带本站 Origin 直接 POST 也回 403、不写库。
+    const generalApiContext = await browser.newContext({
+      storageState: generalState,
+    });
+    try {
+      const refundsPath = `/operator/jobs/${job.id}/refunds`;
+      const deniedView = await generalApiContext.request.get(refundsPath);
+      expect(deniedView.status()).toBe(403);
+      const deniedPost = await generalApiContext.request.post(refundsPath, {
+        headers: { Origin: new URL(deniedView.url()).origin },
+        form: {
+          intent: "offlineTransfer",
+          ledgerEntryId: guaranteeEntry.id,
+          transferDate: aucklandToday(),
+          bankReference: BANK_REFERENCE,
+          note: TRANSFER_NOTE,
+        },
+        maxRedirects: 0,
+      });
+      expect(deniedPost.status()).toBe(403);
+    } finally {
+      await generalApiContext.close();
+    }
 
     // ---- 发单方：详情页 Warranty 卡显示金额行 + Refund processing
     //      （原路退款失败也算处理中，#2975 方案 A）。----
@@ -425,6 +452,10 @@ test(
     await expect(failedRows).toHaveCount(1);
     const failedRow = failedRows.filter({ hasText: dispatched.reference });
     await expect(failedRow).toHaveCount(1);
+    // 金额由系统给出（失败记录合计）、不可填：行内只显示 NZ$100.00，没有金额输入框。
+    await expect(failedRow.getByText("NZ$100.00", { exact: true })).toHaveCount(1);
+    await expect(failedRow.getByRole("spinbutton")).toHaveCount(0);
+    await expect(failedRow.getByLabel(/amount/i)).toHaveCount(0);
     await failedRow.getByLabel("Transfer date").fill(aucklandToday());
     await failedRow.getByLabel("Bank reference").fill(BANK_REFERENCE);
     await failedRow.getByLabel("Note").fill(TRANSFER_NOTE);
