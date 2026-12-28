@@ -202,7 +202,7 @@ const NO_ECHO: VerdictFormEcho = { kind: null, amount: "" };
  * 字符串就是空串，字符串原样交给 React 转义。回显值不参与校验：恶意
  * 金额再提交时照 5b 的规则变成 400 金额字段错误、不落库。overCap 的
  * remainingCents 只在非负整数时下发（序列化后仍可能是任意脏值，脏值
- * 不带金额、提示退回「conflict」的通用口径之外只差金额数字）。
+ * 不带金额，仍出 overCap 提示，只是没有金额数字）。
  */
 function formStateOf(raw: unknown): {
   error: VerdictFormError | undefined;

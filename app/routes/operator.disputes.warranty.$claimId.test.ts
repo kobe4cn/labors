@@ -2486,7 +2486,6 @@ describe("/operator/disputes/warranty/:claimId action：提交裁决", () => {
   });
 });
 
-
 // ---- 裁决表单的渲染（#2107）：静态渲染按元素断言表单的存在与收起。
 
 describe("/operator/disputes/warranty/:claimId 裁决表单渲染", () => {
