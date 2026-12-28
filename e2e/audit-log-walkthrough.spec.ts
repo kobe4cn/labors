@@ -30,6 +30,7 @@ import {
   type TestInfo,
 } from "@playwright/test";
 
+import { PostgresAuditLog } from "../app/db/postgres-audit-log";
 import { PostgresIdentityVerificationStore } from "../app/db/postgres-identity-verification-store";
 import { pngSize } from "./support/job-map";
 import { e2ePhotoStore, pool, rawRepo } from "./support/db";
@@ -46,11 +47,16 @@ const GENERAL_PHONE = "+642100031092";
 const FINANCE_PHONE = "+642100031093";
 const ADMIN_PHONE = "+642100031094";
 const MEMBER_PHONE = "+642100031095";
+const DECOY_PHONE = "+642100031096";
 const WORKER_NAME = "Walkthrough Worker 3109";
 const GENERAL_NAME = "Walkthrough General 3109";
 const FINANCE_NAME = "Walkthrough Finance 3109";
 const ADMIN_NAME = "Walkthrough Admin 3109";
 const MEMBER_NAME = "Walkthrough Member 3109";
+// 陪衬数据主体：第 1 步点主体之前审计页上必须有别的主体的行，否则
+// 「只剩这个 Worker 的记录」在 subject 筛选失效时也照样成立。名字不以
+// 「Walkthrough Worker」开头，不会被 Workers 页的行定位误选。
+const DECOY_NAME = "Walkthrough Decoy 3109";
 const ORG_NAME = "E2E Walkthrough Org 3109 Ltd";
 // 本文件独有：Ban 与 Bonus 各自理由唯一，审计页按它们定位行。
 const BAN_REASON = "Audit walkthrough ban #3109";
@@ -172,7 +178,7 @@ test.describe.serial("Audit Log 走通（#3109）", () => {
       displayName: WORKER_NAME,
     });
     workerId = worker.id;
-    await ensureUser({
+    const generalUser = await ensureUser({
       phone: GENERAL_PHONE,
       role: "operator",
       displayName: GENERAL_NAME,
@@ -184,6 +190,30 @@ test.describe.serial("Audit Log 走通（#3109）", () => {
       displayName: FINANCE_NAME,
       operatorPermission: "finance",
     });
+
+    // 陪衬主体的一条 worker.ban 审计（库里此前可能一条审计都没有）：
+    // 重试时已有就不再写。
+    const decoy = await ensureUser({
+      phone: DECOY_PHONE,
+      role: "worker",
+      displayName: DECOY_NAME,
+    });
+    const decoyRows = await pool.query(
+      "select 1 from audit_log where subject_id = $1 limit 1",
+      [decoy.id],
+    );
+    if (decoyRows.rowCount === 0) {
+      await new PostgresAuditLog(pool).record([
+        {
+          actor: { kind: "user", userId: generalUser.id },
+          action: "worker.ban",
+          subject: { type: "user", id: decoy.id },
+          object: { type: "user", id: decoy.id },
+          scopeOrganizationId: null,
+          reason: "Audit walkthrough decoy #3109",
+        },
+      ]);
+    }
 
     generalContext = await browser.newContext({ viewport: DESKTOP });
     general = await generalContext.newPage();
@@ -217,6 +247,15 @@ test.describe.serial("Audit Log 走通（#3109）", () => {
       BAN_REASON,
     ]);
 
+    // 未筛选时审计表里有别的数据主体（陪衬 Worker）的行，下面「恰好
+    // 1 行」才锁得住 subject 筛选。
+    const dataRows = main
+      .getByRole("row")
+      .filter({ has: general!.getByRole("cell") });
+    await expect(
+      dataRows.filter({ hasText: `${DECOY_NAME} (${decoy.id})` }),
+    ).not.toHaveCount(0);
+
     // 4. 点这一行数据主体的名字：URL 带 subject=，只剩这个 Worker 的记录。
     await Promise.all([
       general!.waitForURL(new RegExp(`[?&]subject=${workerId}(?:&|$)`)),
@@ -225,12 +264,11 @@ test.describe.serial("Audit Log 走通（#3109）", () => {
         .getByRole("link", { name: `${WORKER_NAME} (${workerId})` })
         .click(),
     ]);
-    const ownRows = main
-      .getByRole("row")
-      .filter({ hasText: `${WORKER_NAME} (${workerId})` });
-    await expect(ownRows).toHaveCount(1);
+    // 不按主体文字 filter：取审计表里所有数据行（含 cell，排除表头），
+    // subject 筛选失效时这里会多出别的数据主体的行而变红。
+    await expect(dataRows).toHaveCount(1);
     await expect(
-      ownRows.nth(0).getByRole("cell").nth(3),
+      dataRows.nth(0).getByRole("cell").nth(3),
     ).toHaveText(`${WORKER_NAME} (${workerId})`);
     await takeShot(testInfo, "3109-audit-log-ban-filter-en.png", general!);
   });
