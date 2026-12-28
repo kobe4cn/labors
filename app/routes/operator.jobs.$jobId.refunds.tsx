@@ -1922,10 +1922,14 @@ export function OfflineTransfersSection({
   rows,
   lang,
   saved,
+  error,
 }: {
   rows: OfflineTransferRow[];
   lang: "en" | "zh-CN";
   saved: boolean;
+  /** 提交那一行已不在 Failed refunds（如双击第二次回 alreadyRecorded）时
+   *  的错误提示：行内表单没处落，挂在本区块。 */
+  error?: string;
 }) {
   const columns: DataTableColumn<OfflineTransferRow>[] = [
     {
@@ -1984,6 +1988,11 @@ export function OfflineTransfersSection({
       <CardTitle>
         {t(lang, "operator.refundRegistration.offlineTransfer.title")}
       </CardTitle>
+      {error !== undefined && (
+        <div className="mt-3">
+          <Alert tone="destructive">{error}</Alert>
+        </div>
+      )}
       {saved && (
         <div className="mt-3">
           <Alert tone="success">
@@ -2014,6 +2023,22 @@ export function OfflineTransfersSection({
 export default function OperatorRefundRegistrationPage() {
   const { lang, jobId, jobTitle, entries, failedRefunds, offlineTransfers, savedOfflineTransfer } =
     useLoaderData<typeof loader>();
+  // 线下转账被拒但提交那一行已离开 Failed refunds（双击第二次回
+  // alreadyRecorded 等）：错误改在登记区块显示，不让它无处落。
+  const offlineTransferResult = offlineTransferResultOf(
+    useActionData<typeof action>(),
+  );
+  const orphanOfflineTransferError =
+    offlineTransferResult !== undefined &&
+    !failedRefunds.some(
+      (row) => row.ledgerEntryId === offlineTransferResult.ledgerEntryId,
+    )
+      ? offlineTransferErrorMessage(
+          lang,
+          offlineTransferResult.error,
+          offlineTransferResult.field,
+        )
+      : undefined;
   // 表单卡片里正在登记的分录；null 关卡片。
   const [selected, setSelected] = useState<EntryRow | null>(null);
   // 登记成功提示（分录列表已因 loader 重验证少一条）。
@@ -2076,6 +2101,7 @@ export default function OperatorRefundRegistrationPage() {
         rows={offlineTransfers}
         lang={lang}
         saved={savedOfflineTransfer}
+        error={orphanOfflineTransferError}
       />
       {/* 登记表单卡片：分录从列表消失（登记成功）后 selected 一起关掉。 */}
       {selected !== null && (

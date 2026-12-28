@@ -1150,6 +1150,22 @@ describe("/operator/jobs/:jobId/refunds 渲染：登记已线下转账表单（#
 });
 
 describe("/operator/jobs/:jobId/refunds 渲染：线下转账登记区块（#3057）", () => {
+  it("提交那一行已离开 Failed refunds 时（双击第二次回 alreadyRecorded）错误挂在本区块", () => {
+    const html = renderToStaticMarkup(
+      <OfflineTransfersSection
+        rows={[OFFLINE_TRANSFER_ROW]}
+        lang="zh-CN"
+        saved={false}
+        error="这条分录已经登记过线下转账。"
+      />,
+    );
+    expect(html.match(/>这条分录已经登记过线下转账。</g)).toHaveLength(1);
+    const plain = renderToStaticMarkup(
+      <OfflineTransfersSection rows={[OFFLINE_TRANSFER_ROW]} lang="zh-CN" saved={false} />,
+    );
+    expect(plain).not.toContain("这条分录已经登记过线下转账。");
+  });
+
   it("en：区块标题、六个表头逐个按元素齐，行显示金额、转账日期、参考号、备注、登记人、登记时间", () => {
     const html = renderToStaticMarkup(
       <OfflineTransfersSection
