@@ -382,6 +382,7 @@ describe("/operator/jobs/:jobId loader：详情逐字段下发", () => {
       phone: "+64210000002",
       tierKey: "operator.tiers.tier.newcomer",
       assignmentStatus: "grabbed",
+      disputeResolved: false,
     });
   });
   it("Organization 名下的 Job：下单 Member 的电话与 Organization 名称下发（#706 验收补测）", async () => {
