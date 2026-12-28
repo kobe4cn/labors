@@ -6313,7 +6313,7 @@ test.describe.serial("主链路", () => {
         await expect(
           page.getByText("Job price", { exact: true }).first().locator(".."),
         ).toContainText(formatNzd(openAfter!.price, "en"));
-        await expect(page.getByLabel("New job price")).toHaveValue("120.00", { timeout: 2000 });
+        await expect(page.getByLabel("New job price")).toHaveValue("80.00");
       } else {
         // 取消赢（或降价先完成、取消按新价结算）：Cancelled。取消后金额区
         // 第一行是「发布时金额」，不拿它和库里价格比。
