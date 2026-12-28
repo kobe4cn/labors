@@ -1,10 +1,13 @@
-// 退款登记页手机窄屏 e2e（#2992）：#2991 审核发现登记页在手机窄屏下金额
-// 列被截断。修法照 #814：金额内容不折行，溢出交给 DataTable 自己的
-// overflow-auto 容器横滚。本 spec 断言 #2992 验收的两台手机（393×852
-// DPR 3、412×915 DPR 2.625，机型表与截图写法同 refund-notification 的
-// DEVICES + takeShot）下每行金额单元格未被裁切、金额能滚进视口，页面
-// 本身（main 与外壳层）不横向滚动；桌面 1280×800 下表格容器不横滚、
-// 金额可见（布局与改前一致）。
+// 退款登记页手机窄屏 e2e：#2992 审核发现登记页在手机窄屏下金额列被截断，
+// 当时的修法是金额不折行、溢出交给 DataTable 自己的 overflow-auto 容器横滚。
+// #3305 起手机改用卡片布局（md:hidden 的 <ul>，每条分录一张卡，金额与
+// 「登记退款」按钮直接可见，不再横滚表格），桌面保留同一张 DataTable，
+// #2992 的断言只留在桌面基线（1280×800）：表格容器不横滚、金额直接可见。
+// 手机断言两台验收机型（393×852 DPR 3、412×915 DPR 2.625，机型表与截图
+// 写法同 refund-notification 的 DEVICES + takeShot）：每条分录的卡片里金额
+// 与「登记退款」按钮完整可见（toBeInViewport ratio 1），页面本身（main 与
+// 外壳层）不横向滚动。表格断言不能拿到手机上跑：hidden md:block 后表格
+// display:none，getByRole 匹配不到。
 //
 // 造数据与登录照 refund-registration-scenario 的 #2197 用例：
 // publishE2eJob + cancelE2eJob（Grab 前取消）得到工单价格、平台服务费、
@@ -42,9 +45,8 @@ const overflowOf = (locator: Locator) =>
 
 /** 手机视口截图（写法同 refund-notification 的 takeShot）：按机型命名存进
  * test-results 并挂成附件，断言尺寸是机型视口对应的物理像素。focus 是
- * 最后一条分录的金额格——页面滚动发生在表格容器与 main 里
- * （window.scrollY 恒为 0），先 scrollIntoViewIfNeeded 让金额进视口再截，
- * 免得首列 sticky 与右侧渐隐把它盖住。 */
+ * 最后一张卡片的「登记退款」按钮——页面滚动发生在 main 里
+ * （window.scrollY 恒为 0），先 scrollIntoViewIfNeeded 让按钮进视口再截。 */
 async function takeShot(
   testInfo: TestInfo,
   name: string,
@@ -67,10 +69,9 @@ async function takeShot(
   });
 }
 
-/** 在当前视口断言登记页金额不截断（#2992）：每条待登记分录的金额格存在
- * 且唯一、未被裁切（scrollWidth ≤ clientWidth），滚进视口——表格容器溢出
- * 时可横向滚动，金额始终能完整出现在视口里；页面本身（main 与外壳层）
- * 不横滚，溢出只发生在 DataTable 自己的容器里。返回登记表容器。 */
+/** 桌面基线（#2992）：断言登记表金额不截断。每条待登记分录的金额格存在
+ * 且唯一、未被裁切（scrollWidth ≤ clientWidth）、直接在视口里；桌面表格
+ * 容器无横向溢出（≤ 0）。返回登记表容器。 */
 async function assertAmountsVisible(page: Page): Promise<Locator> {
   await expect(
     page.getByRole("heading", {
@@ -93,9 +94,47 @@ async function assertAmountsVisible(page: Page): Promise<Locator> {
     await expect(amountCell).toHaveCount(1);
     // 金额内容未被裁切：nowrap 后单元格不小于内容（scrollWidth ≤ clientWidth）。
     expect(await overflowOf(amountCell)).toBeLessThanOrEqual(0);
-    // 首列 sticky 与右侧渐隐都可能盖住金额：滚到金额再断言在视口内。
-    await amountCell.scrollIntoViewIfNeeded();
+    // 金额直接在视口内（桌面无需滚动表格）。
     await expect(amountCell).toBeInViewport();
+  }
+
+  // 表格容器自身也不横滚。
+  expect(await overflowOf(tableWrap)).toBeLessThanOrEqual(0);
+
+  return tableWrap;
+}
+
+/** 手机卡片布局（#3305）：断言每条分录的卡片里金额与「登记退款」按钮
+ * 完整可见（ratio 1），页面本身（main 与外壳层）不横滚。返回卡片列表。 */
+async function assertCardsVisible(page: Page): Promise<Locator> {
+  // 标题断言限定在 main（外壳顶栏另有同名 h1 的页面要防 strict mode 撞两）。
+  await expect(
+    page.locator("main").getByRole("heading", {
+      name: "External refund registration",
+      exact: true,
+    }),
+  ).toBeVisible();
+
+  // 卡片列表：md:hidden 的 <ul>（class 里的冒号不能直接进 CSS 选择器，
+  // 用 [class~=…] 按 token 匹配），每条待登记分录一张卡。
+  const cards = page.locator('ul[class~="md:hidden"] > li');
+  await expect(cards).toHaveCount(3);
+
+  for (const label of ENTRY_LABELS) {
+    const card = cards.filter({ hasText: label });
+    await expect(card).toHaveCount(1);
+    // 金额：卡片里含 NZ$ 的加粗串（来源标签也是 font-semibold，按 NZ$
+    // 再筛一次才唯一），整串都在视口内（不被裁切）。
+    const amount = card.locator("span.font-semibold").filter({ hasText: "NZ$" });
+    await expect(amount).toHaveCount(1);
+    await amount.scrollIntoViewIfNeeded();
+    await expect(amount).toBeInViewport({ ratio: 1 });
+    // 「登记退款」按钮完整可见（ratio 1，#3305 验收口径）；按钮在金额
+    // 下方，卡片长出视口时先滚进来再断言。
+    const button = card.getByRole("button", { name: "Register refund" });
+    await expect(button).toHaveCount(1);
+    await button.scrollIntoViewIfNeeded();
+    await expect(button).toBeInViewport({ ratio: 1 });
   }
 
   // 页面不横滚按 main-flow #814 的分层断言：main 与 root.tsx 的外包层都
@@ -107,10 +146,10 @@ async function assertAmountsVisible(page: Page): Promise<Locator> {
   const rootWrap = page.locator("body > div.flex.min-h-0");
   await expect.poll(() => overflowOf(rootWrap)).toBeLessThanOrEqual(0);
 
-  return tableWrap;
+  return cards;
 }
 
-test("退款登记页手机窄屏：金额不被裁切、页面不横滚，桌面布局不变（#2992）", async ({
+test("退款登记页：手机卡片金额与按钮完整可见、页面不横滚；桌面表格不横滚（#2992、#3305）", async ({
   page,
   browser,
 }, testInfo) => {
@@ -140,23 +179,20 @@ test("退款登记页手机窄屏：金额不被裁切、页面不横滚，桌�
     try {
       const page = await context.newPage();
       await page.goto(refundsUrl);
-      const tableWrap = await assertAmountsVisible(page);
 
       if (device.key === "desktop") {
-        // 桌面：表格容器无横向溢出（≤ 0），金额直接可见。
-        expect(await overflowOf(tableWrap)).toBeLessThanOrEqual(0);
+        // 桌面：表格布局（#2992 基线），金额直接可见、容器不横滚。
+        await assertAmountsVisible(page);
       } else {
-        // 手机：表格在自身容器内横滚（容器可滚、金额已滚进视口），
-        // 两台机型各截一张（验收标准要求附图）。
-        expect(await overflowOf(tableWrap)).toBeGreaterThan(0);
-        const focus = page
-          .getByRole("row")
-          .filter({ hasText: "Payment Fee" })
-          .locator("td")
-          .filter({ hasText: "NZ$" });
+        // 手机：卡片布局（#3305），金额与按钮完整可见，两台机型各截
+        // 一张（附图）。focus 用最后一张卡片的按钮。
+        const cards = await assertCardsVisible(page);
+        const focus = cards
+          .last()
+          .getByRole("button", { name: "Register refund" });
         await takeShot(
           testInfo,
-          `refund-registration-2992-${device.key}.png`,
+          `refund-registration-3305-${device.key}.png`,
           page,
           device.viewport,
           device.dpr,

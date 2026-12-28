@@ -294,7 +294,11 @@ export default function AssignmentChatPage() {
                   </span>
                   <span className="tabular-nums">{message.sentAtText}</span>
                 </p>
-                <div className="max-w-[80%] rounded-control bg-muted px-3 py-2 text-sm">
+                {/* min-w-0 + wrap-anywhere：无空格长消息（EXE-017）在 flex
+                    子项里撑破气泡与页面；break-words 对无空格串不够，
+                    overflow-wrap:anywhere 才在任意字符处断行，且能继承进
+                    TranslatedText 的正文。正文仍是纯文本（React 转义）。 */}
+                <div className="max-w-[80%] min-w-0 wrap-anywhere rounded-control bg-muted px-3 py-2 text-sm">
                   <TranslatedText
                     lang={lang}
                     original={message.text}

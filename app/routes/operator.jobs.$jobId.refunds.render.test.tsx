@@ -183,6 +183,25 @@ function rowsContaining(html: string, marker: string): string[] {
   );
 }
 
+// #3305 起双布局：同一批分录在表格（hidden md:block）与手机卡片
+//（md:hidden）各渲染一次，整页 HTML 数元素会翻倍——按容器分别定位：
+// 表格断言用 tablePartOf（卡片列表之前的段落），卡片断言用 cardListOf
+//（列表不存在时断言失败，不会空过）。
+
+/** 卡片列表（md:hidden）之前的整段 HTML（直接渲染 RegistrationTable 时
+ * 即表格容器；整页渲染时还含提示区）。 */
+function tablePartOf(html: string): string {
+  return html.split('<ul class="flex flex-col gap-3 md:hidden">')[0]!;
+}
+
+/** md:hidden 卡片列表的内容；列表不存在时断言失败。 */
+function cardListOf(html: string): string {
+  const ul =
+    /<ul class="flex flex-col gap-3 md:hidden">([\s\S]*?)<\/ul>/.exec(html);
+  expect(ul, "md:hidden 卡片列表存在").not.toBeNull();
+  return ul![1];
+}
+
 /** 文字等于 text 的 <dt> 个数。 */
 function dtCount(html: string, text: string): number {
   return html.match(new RegExp(`<dt[^>]*>${text}</dt>`, "g"))?.length ?? 0;
@@ -278,9 +297,51 @@ describe("/operator/jobs/:jobId/refunds 渲染（#2094、#2196）", () => {
   it("拆分分录金额格的 已登记 / 剩余 两行不折行（#2992）", () => {
     const html = render({ entries: [...ENTRIES, SPLIT_ENTRY] });
     // 表格金额格里的 SplitAmounts：拆分分录恰好两行（已登记 / 剩余）。
+    // #3305 双布局后手机卡片里还有一份（见下一用例），按容器分别定位。
     expect(
-      html.match(/<div class="flex justify-end gap-2 whitespace-nowrap">/g),
+      tablePartOf(html).match(
+        /<div class="flex justify-end gap-2 whitespace-nowrap">/g,
+      ),
     ).toHaveLength(2);
+  });
+
+  it("手机卡片列表：每张卡片显示来源、时间、金额与「登记退款」按钮，拆分分录带 已登记 / 剩余（#3305）", () => {
+    const html = render({ entries: [...ENTRIES, SPLIT_ENTRY] });
+    const cards = cardListOf(html);
+    // 三张卡片各一个登记按钮，都可用。
+    const buttons = buttonTagsByName(cards, "Register refund");
+    expect(buttons).toHaveLength(3);
+    for (const button of buttons) {
+      expect(button).not.toMatch(/<button\b[^>]*disabled/);
+    }
+    // 金额与表格同串（Money 按语言格式化），卡片里不折行。
+    expect(cards).toContain("NZ$100.00");
+    expect(cards).toContain("NZ$11.00");
+    expect(cards).toContain("NZ$150.00");
+    expect(
+      cards.match(/<div class="flex justify-end gap-2 whitespace-nowrap">/g),
+    ).toHaveLength(2);
+    // 来源与时间都在卡片里（对照表格列）。
+    expect(cards).toContain("Job price");
+    expect(cards).toContain("Service Fee");
+    expect(cards).toContain("8 Dec, 8:00 pm");
+    expect(cards).toContain("9 Dec, 8:00 pm");
+  });
+
+  it("手机卡片列表：busy 时每张卡片的「登记退款」按钮都禁用（#2196、#3305）", () => {
+    const html = renderToStaticMarkup(
+      <RegistrationTable
+        entries={[...ENTRIES, SPLIT_ENTRY]}
+        lang="en"
+        busy
+        onSelect={() => {}}
+      />,
+    );
+    const buttons = buttonTagsByName(cardListOf(html), "Register refund");
+    expect(buttons).toHaveLength(3);
+    for (const button of buttons) {
+      expect(button).toMatch(/<button\b[^>]*disabled/);
+    }
   });
 
   it("PAYMENT_FEE 分录的确认框与表单摘要显示 Payment Fee（en）/ 支付手续费（zh-CN），不显示 memo 原文（#2967）", () => {
@@ -376,9 +437,10 @@ describe("/operator/jobs/:jobId/refunds 渲染（#2094、#2196）", () => {
     const splitRow = splitRows[0]!;
     expect(ddAfter(splitRow, "Registered")).toBe("NZ$52.80");
     expect(ddAfter(splitRow, "Remaining")).toBe("NZ$97.20");
-    // 整张表只有拆分那一行有这两项。
-    expect(dtCount(html, "Registered")).toBe(1);
-    expect(dtCount(html, "Remaining")).toBe(1);
+    // 整张表只有拆分那一行有这两项（#3305 双布局后卡片里还有一份，
+    // 数数限定在表格段落）。
+    expect(dtCount(tablePartOf(html), "Registered")).toBe(1);
+    expect(dtCount(tablePartOf(html), "Remaining")).toBe(1);
     const originalRows = rowsContaining(html, "NZ$100.00");
     expect(originalRows).toHaveLength(1);
     expect(dtCount(originalRows[0]!, "Registered")).toBe(0);
@@ -391,7 +453,8 @@ describe("/operator/jobs/:jobId/refunds 渲染（#2094、#2196）", () => {
     expect(splitRows).toHaveLength(1);
     expect(ddAfter(splitRows[0]!, "已登记")).toBe("NZ$52.80");
     expect(ddAfter(splitRows[0]!, "剩余")).toBe("NZ$97.20");
-    expect(dtCount(html, "已登记")).toBe(1);
+    // #3305 双布局后卡片里还有一份，数数限定在表格段落。
+    expect(dtCount(tablePartOf(html), "已登记")).toBe(1);
   });
 
   it("en：拆分分录的确认框显示已登记 / 剩余金额；原路径分录的确认框不显示", () => {
@@ -574,7 +637,7 @@ describe("/operator/jobs/:jobId/refunds 渲染（#2094、#2196）", () => {
     expect(dtCount(html, "Remaining")).toBe(0);
   });
 
-  it("busy=true：表格里每个「登记退款」按钮都禁用（#2196）", () => {
+  it("busy=true：表格与手机卡片里的每个「登记退款」按钮都禁用（#2196、#3305）", () => {
     const html = renderToStaticMarkup(
       <RegistrationTable
         entries={ENTRIES}
@@ -583,14 +646,17 @@ describe("/operator/jobs/:jobId/refunds 渲染（#2094、#2196）", () => {
         onSelect={() => {}}
       />,
     );
-    const buttons = buttonTagsByName(html, "Register refund");
-    expect(buttons).toHaveLength(2);
-    for (const button of buttons) {
-      expect(button).toMatch(/<button\b[^>]*disabled/);
+    // #3305 双布局：同一批按钮在表格与卡片各渲染一次，按容器分别定位。
+    for (const part of [tablePartOf(html), cardListOf(html)]) {
+      const buttons = buttonTagsByName(part, "Register refund");
+      expect(buttons).toHaveLength(2);
+      for (const button of buttons) {
+        expect(button).toMatch(/<button\b[^>]*disabled/);
+      }
     }
   });
 
-  it("busy=false：行按钮都可用", () => {
+  it("busy=false：表格与手机卡片的行按钮都可用", () => {
     const html = renderToStaticMarkup(
       <RegistrationTable
         entries={ENTRIES}
@@ -599,10 +665,12 @@ describe("/operator/jobs/:jobId/refunds 渲染（#2094、#2196）", () => {
         onSelect={() => {}}
       />,
     );
-    const buttons = buttonTagsByName(html, "Register refund");
-    expect(buttons).toHaveLength(2);
-    for (const button of buttons) {
-      expect(button).not.toMatch(/<button\b[^>]*disabled/);
+    for (const part of [tablePartOf(html), cardListOf(html)]) {
+      const buttons = buttonTagsByName(part, "Register refund");
+      expect(buttons).toHaveLength(2);
+      for (const button of buttons) {
+        expect(button).not.toMatch(/<button\b[^>]*disabled/);
+      }
     }
   });
 

@@ -354,6 +354,113 @@ function PaymentLimitLabel({
   );
 }
 
+/**
+ * 「设置上限」表单（#2181）：桌面表格与手机卡片（#3305）两处布局共用。
+ * 表格里输入框固定 w-28；卡片（stretch）里输入框占满剩余宽度——手机宽度
+ * 下「Set limit」按钮完整可点、金额能输全（LAY-011），按钮不缩。成功后
+ * 由页面的 limitFormKey 换 key 重挂、清空输入框（#2316，见页面组件内
+ * 注释），key 从调用方传入。
+ */
+function LimitForm({
+  userId,
+  lang,
+  saving,
+  formKey,
+  stretch = false,
+}: {
+  userId: string;
+  lang: Lang;
+  saving: boolean;
+  formKey: number;
+  stretch?: boolean;
+}) {
+  return (
+    <Form
+      method="post"
+      key={`${userId}:${formKey}`}
+      className={`flex items-center gap-2 ${stretch ? "min-w-0 flex-1" : ""}`}
+    >
+      <input type="hidden" name="intent" value="setLimit" />
+      <input type="hidden" name="userId" value={userId} />
+      <span className="shrink-0 text-sm text-muted-foreground">
+        {NZD_PREFIX}
+      </span>
+      <Input
+        name="limit"
+        inputMode="decimal"
+        autoComplete="off"
+        className={stretch ? "w-full min-w-0" : "w-28"}
+        aria-label={t(lang, "organizations.members.limit.field")}
+        // 格式校验在 action（parseNzdToCents）与命令层，控件不设限制。
+      />
+      <Button
+        type="submit"
+        variant="secondary"
+        loading={saving}
+        loadingLabel={t(lang, "organizations.members.limit.saving")}
+        className={stretch ? "shrink-0" : undefined}
+      >
+        {t(lang, "organizations.members.limit.set")}
+      </Button>
+    </Form>
+  );
+}
+
+/** 「撤销」上限表单（#2181）：只对已设上限的 Member 行渲染，调用方判断。 */
+function RevokeLimitForm({
+  userId,
+  lang,
+  revoking,
+}: {
+  userId: string;
+  lang: Lang;
+  revoking: boolean;
+}) {
+  return (
+    <Form method="post">
+      <input type="hidden" name="intent" value="revokeLimit" />
+      <input type="hidden" name="userId" value={userId} />
+      <Button
+        type="submit"
+        variant="ghost"
+        loading={revoking}
+        loadingLabel={t(lang, "organizations.members.limit.revoking")}
+      >
+        {t(lang, "organizations.members.limit.revoke")}
+      </Button>
+    </Form>
+  );
+}
+
+/**
+ * 「移除」表单（#2180）：桌面表格与手机卡片两处布局共用。管理员行也有：
+ * 最后一个管理员的 409 提示走它。
+ */
+function RemoveForm({
+  userId,
+  lang,
+  removing,
+}: {
+  userId: string;
+  lang: Lang;
+  removing: boolean;
+}) {
+  return (
+    <Form method="post">
+      <input type="hidden" name="intent" value="remove" />
+      <input type="hidden" name="userId" value={userId} />
+      <Button
+        type="submit"
+        variant="destructive"
+        loading={removing}
+        loadingLabel={t(lang, "organizations.members.removing")}
+      >
+        {t(lang, "organizations.members.remove")}
+      </Button>
+    </Form>
+  );
+}
+
 export default function OrganizationMembersPage() {
   const { lang, members } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
@@ -433,50 +540,19 @@ export default function OrganizationMembersPage() {
           />
           {row.role === "member" ? (
             <div className="flex flex-wrap items-center gap-2">
-              <Form
-                method="post"
-                // 成功后由上面的 limitFormKey 换 key 重挂、清空输入框。
-                key={`${row.userId}:${limitFormKey}`}
-                className="flex items-center gap-2"
-              >
-                <input type="hidden" name="intent" value="setLimit" />
-                <input type="hidden" name="userId" value={row.userId} />
-                <span className="text-sm text-muted-foreground">
-                  {NZD_PREFIX}
-                </span>
-                <Input
-                  name="limit"
-                  inputMode="decimal"
-                  autoComplete="off"
-                  className="w-28"
-                  aria-label={t(lang, "organizations.members.limit.field")}
-                  // 格式校验在 action（parseNzdToCents）与命令层，控件不设限制。
-                />
-                <Button
-                  type="submit"
-                  variant="secondary"
-                  loading={settingLimitUserId === row.userId}
-                  loadingLabel={t(lang, "organizations.members.limit.saving")}
-                >
-                  {t(lang, "organizations.members.limit.set")}
-                </Button>
-              </Form>
+              {/* 成功后由上面的 limitFormKey 换 key 重挂、清空输入框。 */}
+              <LimitForm
+                userId={row.userId}
+                lang={lang}
+                saving={settingLimitUserId === row.userId}
+                formKey={limitFormKey}
+              />
               {row.paymentLimitCents === null ? null : (
-                <Form method="post">
-                  <input type="hidden" name="intent" value="revokeLimit" />
-                  <input type="hidden" name="userId" value={row.userId} />
-                  <Button
-                    type="submit"
-                    variant="ghost"
-                    loading={revokingLimitUserId === row.userId}
-                    loadingLabel={t(
-                      lang,
-                      "organizations.members.limit.revoking",
-                    )}
-                  >
-                    {t(lang, "organizations.members.limit.revoke")}
-                  </Button>
-                </Form>
+                <RevokeLimitForm
+                  userId={row.userId}
+                  lang={lang}
+                  revoking={revokingLimitUserId === row.userId}
+                />
               )}
             </div>
           ) : null}
@@ -488,18 +564,11 @@ export default function OrganizationMembersPage() {
       header: t(lang, "organizations.members.column.actions"),
       // 管理员行也有移除按钮：最后一个管理员的 409 提示走它（#2180）。
       render: (row) => (
-        <Form method="post">
-          <input type="hidden" name="intent" value="remove" />
-          <input type="hidden" name="userId" value={row.userId} />
-          <Button
-            type="submit"
-            variant="destructive"
-            loading={removingUserId === row.userId}
-            loadingLabel={t(lang, "organizations.members.removing")}
-          >
-            {t(lang, "organizations.members.remove")}
-          </Button>
-        </Form>
+        <RemoveForm
+          userId={row.userId}
+          lang={lang}
+          removing={removingUserId === row.userId}
+        />
       ),
     },
   ];
@@ -561,14 +630,81 @@ export default function OrganizationMembersPage() {
           {t(lang, "organizations.members.error.limitFailed")}
         </Alert>
       ) : null}
-      <DataTable
-        columns={columns}
-        rows={members}
-        getRowKey={(row) => row.userId}
-        // 正常组织至少有创建者本人，走不到空态；仍给一条文案兜住并发
-        // 移除本人的极端场景。
-        empty={<span>{t(lang, "organizations.members.empty")}</span>}
-      />
+      {/* PC 表格（md: 以上）；手机不渲染可见表格，转成下面的卡片列表
+          （#3305，LAY-011）：成员表需横滑、「Set limit」只露一半、上限
+          输入框过窄。卡片写法同 requester.workers 的表格 / 卡片切换，
+          表单与按钮两处共用上面的小组件。 */}
+      <div className="hidden md:block">
+        <DataTable
+          columns={columns}
+          rows={members}
+          getRowKey={(row) => row.userId}
+          // 正常组织至少有创建者本人，走不到空态；仍给一条文案兜住并发
+          // 移除本人的极端场景。
+          empty={<span>{t(lang, "organizations.members.empty")}</span>}
+        />
+      </div>
+      {/* 手机卡片：名字 + 角色徽章一行、完整手机号一行，PaymentLimitLabel、
+          上限表单（stretch：输入框占满剩余宽度、按钮不缩）、撤销与移除
+          收尾；字段与表格列一一对应，同一成员两处布局各一份。 */}
+      <ul className="flex flex-col gap-3 md:hidden">
+        {members.map((row) => (
+          <li key={row.userId}>
+            <Card>
+              <div className="flex items-start justify-between gap-3">
+                <span
+                  data-member-row={row.userId}
+                  className="min-w-0 font-medium"
+                >
+                  {row.displayName ??
+                    t(lang, "organizations.members.noDisplayName")}
+                </span>
+                <span
+                  data-member-role={row.role}
+                  // 不折行：中文「管理员」「成员」在手机宽度下会被挤成
+                  // 一字一行（#3032）。
+                  className="shrink-0 whitespace-nowrap rounded-md bg-muted px-2 py-0.5 text-xs text-muted-foreground"
+                >
+                  {roleLabel(lang, row.role)}
+                </span>
+              </div>
+              <p className="mt-1 text-sm tabular-nums text-muted-foreground">
+                {row.phone}
+              </p>
+              <div className="mt-3 flex flex-col gap-2">
+                <PaymentLimitLabel
+                  lang={lang}
+                  role={row.role}
+                  cents={row.paymentLimitCents}
+                />
+                {row.role === "member" ? (
+                  <>
+                    <LimitForm
+                      userId={row.userId}
+                      lang={lang}
+                      saving={settingLimitUserId === row.userId}
+                      formKey={limitFormKey}
+                      stretch
+                    />
+                    {row.paymentLimitCents === null ? null : (
+                      <RevokeLimitForm
+                        userId={row.userId}
+                        lang={lang}
+                        revoking={revokingLimitUserId === row.userId}
+                      />
+                    )}
+                  </>
+                ) : null}
+                <RemoveForm
+                  userId={row.userId}
+                  lang={lang}
+                  removing={removingUserId === row.userId}
+                />
+              </div>
+            </Card>
+          </li>
+        ))}
+      </ul>
       <Card>
         <Form method="post" className="flex flex-col gap-4">
           <input type="hidden" name="intent" value="add" />
