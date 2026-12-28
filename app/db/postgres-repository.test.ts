@@ -24,7 +24,10 @@ import {
 } from "../core/check-in-rejected";
 import type { Marketplace } from "../core/marketplace";
 import { createMarketplace, NothingToPayError } from "../core/marketplace";
-import type { PublishJobInput } from "../core/marketplace/jobs";
+import {
+  isJobPriceChangedError,
+  type PublishJobInput,
+} from "../core/marketplace/jobs";
 import { isGrabRejectedError } from "../core/marketplace/assignments";
 import { createMarketplaceContext } from "../core/marketplace/context";
 import { preconditionOf } from "../core/marketplace/shared";
@@ -10652,6 +10655,123 @@ describePg("users.operator_permission 的 CHECK 与 fail-closed", () => {
       sms: new FakeSmsSender(),
     }));
   }
+});
+
+// #3201：改价并发落败在 PG 侧同样按「调用方确认时的旧价」拒绝（#784），
+// 与 InMemory 契约一致（三条场景两边共用）。不包 withInstantPayment：
+// 立即到账会把错误的 Top-up 立刻生效，测「不留 pending」必须关掉。
+describePg("changeJobPrice 的 expectedPrice 并发拒绝（#3201）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  function marketplace(): Marketplace {
+    return createMarketplace({
+      clock: new FakeClock(OTP_NOW),
+      repo,
+      payments: new FakePaymentGateway(),
+      notifier: new FakeNotifier(),
+      photos: new InMemoryPhotoStore(),
+      sms: new FakeSmsSender(),
+    });
+  }
+
+  function publishInput(requesterId: string): PublishJobInput {
+    return {
+      requesterId,
+      title: "Move a fridge",
+      description: { text: "Fridge move", lang: "en" },
+      price: 12_000,
+      // 预置 id：PG 夹具不清空 categories（迁移写入预置）。
+      categoryId: "general-repair",
+      // 发布引导（#1436）：窗口起点距 OTP_NOW（2026-01-05）不超过 60 天。
+      timeWindow: {
+        start: new Date("2026-01-20T08:00:00.000Z"),
+        end: new Date("2026-01-20T12:00:00.000Z"),
+      },
+    };
+  }
+
+  async function topUpsOf(jobId: string) {
+    return (await repo.getTopUpsByJobIds([jobId])).get(jobId) ?? [];
+  }
+
+  it("并发降到 60 生效后再提交降到 70（expectedPrice=12000）：抛 JobPriceChangedError，top_ups 里没有 pending 的 price_change", async () => {
+    const market = marketplace();
+    const job = await market.publishJob(publishInput("r1"));
+    await market.confirmJobPayment(job.id);
+    // 并发方先赢：120 → 60。
+    await market.changeJobPrice("r1", job.id, 6_000);
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+
+    const rejection = await market
+      .changeJobPrice("r1", job.id, 7_000, undefined, 12_000)
+      .then(
+        () => {
+          throw new Error("expected the stale-price change to be rejected");
+        },
+        (error: unknown) => error,
+      );
+    expect(isJobPriceChangedError(rejection)).toBe(true);
+
+    expect((await market.getJob(job.id))?.price).toBe(6_000);
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
+    expect(await topUpsOf(job.id)).toEqual([]);
+  });
+
+  it("带 expectedPrice 的正常加价（与当前价一致）：照旧记 pending 的 price_change Top-up", async () => {
+    const market = marketplace();
+    const job = await market.publishJob(publishInput("r1"));
+    await market.confirmJobPayment(job.id);
+
+    const result = await market.changeJobPrice(
+      "r1",
+      job.id,
+      13_000,
+      undefined,
+      12_000,
+    );
+
+    expect(result.kind).toBe("topUpPending");
+    const topUps = await topUpsOf(job.id);
+    expect(topUps).toHaveLength(1);
+    expect(topUps[0]).toMatchObject({
+      kind: "price_change",
+      status: "pending",
+      newPrice: 13_000,
+    });
+    expect((await market.getJob(job.id))?.price).toBe(12_000);
+  });
+
+  it("带 expectedPrice 的正常降价（与当前价一致）：照旧立即生效", async () => {
+    const market = marketplace();
+    const job = await market.publishJob(publishInput("r1"));
+    await market.confirmJobPayment(job.id);
+
+    const result = await market.changeJobPrice(
+      "r1",
+      job.id,
+      11_000,
+      undefined,
+      12_000,
+    );
+
+    expect(result.kind).toBe("changed");
+    expect((await market.getJob(job.id))?.price).toBe(11_000);
+  });
 });
 
 // #248：organizations / organization_members 的数据库兜底约束。core 层

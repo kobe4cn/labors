@@ -379,11 +379,15 @@ export interface Commands {
    * 400，不记 Top-up、不记账、价格不变；恰好等于上限放行，降价不检查
    * （#867）。未授权的普通 Member（上限为 NULL）以 Organization 名义
    * 加价是权限问题，403（#1038 决定 B，ADR 0010）；管理员不受限。
+   * expectedPrice（#3201）是调用方确认改价时看到的旧价格（分），原样
+   * 透传给 Core：Core 重读到的价格与它不同时抛 JobPriceChangedError
+   * 原样上抛（并发落败按并发修改拒绝，路由映射 409）。不传时行为
+   * 不变。
    */
   changeJobPrice(
     jobId: string,
     newPrice: Cents,
-    opts?: OnBehalfOfOpts,
+    opts?: OnBehalfOfOpts & { expectedPrice?: Cents },
   ): Promise<ChangeJobPriceResult>;
   /**
    * Requester 放弃自己 Job 上 pending 的补付（#2293，ADR 0018）：取消
@@ -1966,6 +1970,10 @@ export function commandsFor(
           jobId,
           newPrice,
           limit.limitCents,
+          // 页面确认时的旧价（#3201）：原样透传给 Core 第 5 参，并发
+          // 落败时 Core 抛 JobPriceChangedError（下面原样上抛，路由
+          // 映射 409）。
+          opts?.expectedPrice,
         );
       } catch (error) {
         // 超过本人上限（#867）：金额是操作者自己填的（不是权限问题），
