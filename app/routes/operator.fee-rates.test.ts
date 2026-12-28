@@ -26,10 +26,30 @@ import {
 import { formatDateTime } from "../i18n/datetime";
 import { t, userNameKey } from "../i18n";
 import { serializeLangCookie } from "../i18n/lang.server";
+import { InMemoryAuditLog } from "../core/audit-log";
 import type { FeeRates } from "../core/ports";
 
 vi.mock("../db/repository.server", () => payoutRouteRepositoryModule());
 vi.mock("../core/marketplace.server", () => payoutRouteMarketplaceModule());
+
+// 审计走内存实现（#3103，写法照 operator.credential-types.test.ts）：
+// 共享夹具 payoutRouteState 没有 audit 字段，测试文件里自己建一个状态
+// 对象，不改共享夹具。
+const auditState = vi.hoisted(() => ({
+  audit: undefined as InstanceType<typeof InMemoryAuditLog> | undefined,
+  tick: 0,
+}));
+
+vi.mock("../core/audit-log.server", async () => {
+  const { InMemoryAuditLog } = await import("../core/audit-log");
+  const NOW_MS = Date.parse("2026-12-27T05:00:00Z");
+  return {
+    getServerAuditLog: () =>
+      (auditState.audit ??= new InMemoryAuditLog({
+        now: () => new Date(NOW_MS + auditState.tick++ * 1000),
+      })),
+  };
+});
 
 const PAGE_URL = "http://x/operator/fee-rates";
 const DATA_URL = "http://x/operator/fee-rates.data";
@@ -103,6 +123,16 @@ async function loginFinance(): Promise<string> {
 }
 
 beforeEach(resetPayoutRouteState);
+
+beforeEach(() => {
+  auditState.tick = 0;
+  // 直接建 InMemoryAuditLog：单例不能等 getServerAuditLog 首次调用才
+  // 创建，mock 里的 ??= 与这里共用同一份。
+  auditState.audit = new InMemoryAuditLog({
+    now: () =>
+      new Date(Date.parse("2026-12-27T05:00:00Z") + auditState.tick++ * 1000),
+  });
+});
 
 describe("/operator/fee-rates loader：财务门禁", () => {
   it("未登录：302 到 /login?redirectTo=%2Foperator%2Ffee-rates", async () => {
@@ -1311,5 +1341,123 @@ describe("action：门禁", () => {
     expect(caught).toBeInstanceOf(Response);
     expect((caught as Response).status).toBe(403);
     expect(await scheduleCount()).toBe(before);
+  });
+});
+
+// 审计（#3103，ADR 0027）：成功与写库同一事务（内存实现只保留成功后
+// 追加的顺序语义）；审计只记对象 id，不复制费率数值。
+describe("action：审计（#3103）", () => {
+  /** 审计记录（发生时刻倒序）：走 vi.mock 换上的 InMemoryAuditLog。 */
+  async function auditRows() {
+    return (await auditState.audit!.list({}, { page: 1, pageSize: 50 })).rows;
+  }
+
+  /** 排期之外新追加的那一行的 id（预置只有 id 为 initial 的一条）。 */
+  async function appendedScheduleId(): Promise<string> {
+    const all = await state.repo!.listFeeRateSchedules();
+    const appended = all.find((s) => s.id !== "initial");
+    if (appended === undefined) {
+      throw new Error("expected an appended fee rate schedule");
+    }
+    return appended.id;
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(ACTION_NOW);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("排期成功：恰好一条 feeRate.schedule，整条字段与票面一致，object 是新排期 id", async () => {
+    const { operatorFeeRates } = await loadRoute();
+    const cookie = await loginFinance();
+
+    const response = (await operatorFeeRates.action(
+      actionArgs(scheduleForm(), { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const newId = await appendedScheduleId();
+    const rows = await auditRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].actor).toEqual({ kind: "user", userId: "operator-1" });
+    expect(rows[0].action).toBe("feeRate.schedule");
+    expect(rows[0].subject).toBeNull();
+    expect(rows[0].object).toEqual({ type: "feeRateSchedule", id: newId });
+    expect(rows[0].scopeOrganizationId).toBeNull();
+    expect(rows[0].reason).toBeNull();
+  });
+
+  it("撤销成功：恰好一条 feeRate.revoke，object 是被撤销的排期 id，不是新追加行的 id", async () => {
+    const { operatorFeeRates } = await loadRoute();
+    const cookie = await loginFinance();
+    // 造一条待生效（1 小时后生效，与 ACTION_NOW 错开）再撤销它。
+    const T1 = new Date("2026-12-25T04:00:00.000Z");
+    await appendSchedule({
+      effectiveFrom: T1,
+      rates: OTHER_RATES,
+      createdBy: "operator-1",
+      createdAt: new Date("2026-12-24T00:00:00.000Z"),
+    });
+    const revokedId = await appendedScheduleId();
+
+    const response = (await operatorFeeRates.action(
+      actionArgs(
+        (() => {
+          const form = new FormData();
+          form.set("intent", "revoke");
+          form.set("id", revokedId);
+          return form;
+        })(),
+        { Cookie: cookie },
+      ),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    // 撤销会在同一生效时刻追加一条「目标前一刻的值」：新追加行的 id 与
+    // 被撤销的 id 不同——审计记的是被撤销那条。
+    const appendedId = (await state.repo!.listFeeRateSchedules())
+      .map((s) => s.id)
+      .filter((id) => id !== "initial" && id !== revokedId)[0];
+    expect(appendedId).toBeDefined();
+    const rows = await auditRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].action).toBe("feeRate.revoke");
+    expect(rows[0].actor).toEqual({ kind: "user", userId: "operator-1" });
+    expect(rows[0].object).toEqual({ type: "feeRateSchedule", id: revokedId });
+    expect(rows[0].object!.id).not.toBe(appendedId);
+    expect(rows[0].subject).toBeNull();
+    expect(rows[0].scopeOrganizationId).toBeNull();
+    expect(rows[0].reason).toBeNull();
+  });
+
+  it("排期校验失败（400）：审计 0 条", async () => {
+    const { operatorFeeRates } = await loadRoute();
+    const cookie = await loginFinance();
+    // 生效时刻早于 ACTION_NOW：parseFeeRateForm 就拒绝，进不了写库。
+    const form = scheduleForm();
+    form.set("effectiveDate", "2026-12-24");
+    form.set("effectiveTime", "16:00");
+
+    const result = (await operatorFeeRates.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as { init: { status: number } };
+
+    expect(result.init.status).toBe(400);
+    expect(await auditRows()).toHaveLength(0);
+  });
+
+  it("general Operator POST 合法排期表单：403，审计 0 条", async () => {
+    const { operatorFeeRates } = await loadRoute();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const caught = await catchThrown(() =>
+      operatorFeeRates.action(actionArgs(scheduleForm(), { Cookie: cookie })),
+    );
+
+    expect(thrownStatus(caught)).toBe(403);
+    expect(await auditRows()).toHaveLength(0);
   });
 });
