@@ -27407,13 +27407,19 @@ test.describe.serial("主链路", () => {
 
       // 2b. #3239：general 运营直接 POST intent=confirmVerdict（文档请求与
       //     .data 请求各一次）→ 都被财务门禁挡下 403，audit_log 条数不变。
+      //     带上库里真实的 submittedAt（#3185 2/2：缺失是 400，挡在门禁前）。
       const auditCountBefore = await auditLogCount();
       const origin = new URL(general.url()).origin;
+      const { rows: submittedRows } = await pool.query<{ submitted_at: Date }>(
+        `select submitted_at from warranty_disputes where claim_id = $1`,
+        [claim.id],
+      );
+      const submittedAt = submittedRows[0].submitted_at.toISOString();
       for (const suffix of ["", ".data"]) {
         const response = await general.request.post(
           `${origin}${evidenceUrl}${suffix}`,
           {
-            form: { intent: "confirmVerdict" },
+            form: { intent: "confirmVerdict", submittedAt },
             headers: { Origin: origin },
             maxRedirects: 0,
           },
