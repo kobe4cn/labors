@@ -19,6 +19,9 @@
 // 点击（切语言走表单提交，不算输网址）。发码 60 秒 / 号码限频：现建专用
 // 账号（号段 …3109x），每个账号整场只登录一次，各角色用自己的 context；
 // general 的 context 从头就是 1440×900，截图直接复用它已登录的会话。
+// 文件名以 operator- 开头、排在 main-flow.spec.ts 之后：第 3 步发的 Bonus
+// 给专用 Worker 留下一笔没有银行账户的应付，排在前面会让同库的 main-flow
+// #374「Missing bank account 只有 Worker 1」变红（CI run 52286883559）。
 import { deflateSync } from "node:zlib";
 
 import {
