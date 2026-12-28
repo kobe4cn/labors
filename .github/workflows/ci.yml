@@ -16,15 +16,16 @@ permissions:
   contents: read
 
 jobs:
-  check:
-    # check 是 main 分支保护的 required check：不能用 workflow / job 级
-    # paths-ignore 或 job if 跳过整个作业（required check 会永远 pending
-    # 或被视为跳过而卡合并）。纯文档 PR 的快速通道在作业内部按 docsOnly
-    # 跳过各步骤（见 scope 步骤）；push 到 main 一律全量跑兜底。
+  unit:
+    # required check「check」由三个作业组成（见下方聚合作业 check）：unit
+    # 跑单测与类型检查，e2e 按 4 个分片并行跑。unit 自己不能用 job if 整个
+    # 跳过——needs 它的聚合作业会拿不到结果而卡合并。纯文档 PR 的快速
+    # 通道在这里判一次 docsOnly（见 scope 步骤），e2e 分片读
+    # needs.unit.outputs.docsOnly 跳过；push 到 main 一律全量跑兜底。
+    outputs:
+      docsOnly: ${{ steps.scope.outputs.docsOnly }}
     runs-on: ubuntu-latest
-    # e2e 会在 smoke:prod 之后再 build 一次（e2e/run.ts 自己编排）。用例增多后
-    # 成功的轮次已到 16–21 分钟，25 分钟常被掐断，放宽到 40。
-    timeout-minutes: 40
+    timeout-minutes: 20
 
     # 与沙箱同一镜像；PostgreSQL 测试自己跑迁移（app/db/migrate.ts），
     # 有 DATABASE_URL 就不会跳过。
@@ -32,7 +33,7 @@ jobs:
       postgres:
         # 从 mirror.gcr.io（Google 的 Docker Hub 官方缓存）拉，内容与
         # docker.io 同一摘要；直连 Docker Hub 匿名拉取会被 429 限流，
-        # check 作业在跑测试前就失败（2026-12-17 连续多次）。
+        # unit 作业在跑测试前就失败（2026-12-17 连续多次）。
         image: mirror.gcr.io/pgvector/pgvector:pg17-trixie
         env:
           POSTGRES_USER: labors
@@ -107,34 +108,124 @@ jobs:
       - if: steps.scope.outputs.docsOnly != 'true'
         run: npm run smoke:prod
 
+  e2e:
+    # e2e 拆成 4 个分片并行（#3278）：每个分片独立 runner、独立 PostgreSQL
+    # service，run.ts 自己建临时库、起进程内 S3 桩，分片之间库、端口、桩
+    # 天然不共享。playwright.config 固定 fullyParallel: false、workers: 1，
+    # --shard 把用例组按起点的累计用例数切成连续区间。分片作业的
+    # check-run 叫 e2e (i/4)，不占用 required check 名「check」（合并脚本
+    # 按名字认）。
+    #
+    # 注意：--shard 不是按文件均分。main-flow.spec.ts 单文件 330 个用例
+    # （占全量一半以上）是一个不可拆的串行组，按今天的用例数分不到它的
+    # 区间的分片会一个 spec 都分不到、跑 0 个用例也报绿——这是已知的
+    # 不均衡，拆掉这个单体是 #3280，在那之前看到一个空跑绿的分片属预期。
+    name: e2e (${{ matrix.shard }}/4)
+    needs: unit
+    if: needs.unit.outputs.docsOnly != 'true'
+    runs-on: ubuntu-latest
+    # e2e 在分片里会再 build 一次（run.ts 自己编排）；单分片只剩约四分之
+    # 一的用例，25 分钟足够。
+    timeout-minutes: 25
+
+    strategy:
+      # 一个分片红了也让其余分片跑完：失败分片的 trace 都能上传排查。
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+
+    # 每个分片一份独立的 PostgreSQL service，DATABASE_URL 只指向自己的。
+    services:
+      postgres:
+        # 从 mirror.gcr.io（Google 的 Docker Hub 官方缓存）拉，内容与
+        # docker.io 同一摘要；直连 Docker Hub 匿名拉取会被 429 限流，
+        # 分片作业在跑测试前就失败（2026-12-17 连续多次）。
+        image: mirror.gcr.io/pgvector/pgvector:pg17-trixie
+        env:
+          POSTGRES_USER: labors
+          POSTGRES_PASSWORD: labors
+          POSTGRES_DB: labors_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U labors -d labors_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgres://labors:labors@localhost:5432/labors_ci
+
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 26
+          cache: npm
+
+      - run: npm ci
       # e2e（#196）：用 node_modules 里的 playwright 装浏览器，版本自动和
       # @playwright/test 对齐。配置没设 channel，无头跑的是
       # chromium-headless-shell，--only-shell 就够；--with-deps 补 ubuntu
-      # 缺的系统库。不设 E2E_REUSE_DB：job 里的 labors 是 POSTGRES_USER
-      # 超级用户，能 CREATE DATABASE，e2e/run.ts 自己建临时库并清理。
-      - if: steps.scope.outputs.docsOnly != 'true'
-        run: npx playwright install --with-deps --only-shell chromium
+      # 缺的系统库。job 里的 labors 是 POSTGRES_USER 超级用户，能 CREATE
+      # DATABASE，e2e/run.ts 自己建临时库并清理。
+      - run: npx playwright install --with-deps --only-shell chromium
       # run.ts 依次完成：建临时库 → 迁移 → seed → npm run build → 起
       # react-router-serve（随机端口），不用另设 SESSION_SECRET /
-      # APP_ORIGIN / 端口；退出码取 playwright 的。
-      - if: steps.scope.outputs.docsOnly != 'true'
-        run: npm run e2e
+      # APP_ORIGIN / 端口；退出码取 playwright 的。argv 透传给
+      # playwright test，--shard=i/4 只跑本分片的 spec。
+      - run: npm run e2e -- --shard=${{ matrix.shard }}/4
 
-      # e2e 失败时上传 trace、截图和 HTML 报告排查（成功时不传）；
-      # 前面步骤失败时目录不存在，ignore 掉。快速通道没跑 e2e，不传。
+      # 本分片失败时上传 trace、截图和 HTML 报告排查（成功时不传）；
+      # 前面步骤失败时目录不存在，ignore 掉。名字带分片号，分片之间互不
+      # 覆盖。
       - name: 上传 e2e trace 与报告
-        if: ${{ failure() && steps.scope.outputs.docsOnly != 'true' }}
+        if: ${{ failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: e2e-artifacts
+          name: e2e-artifacts-shard-${{ matrix.shard }}
           path: |
             test-results/
             playwright-report/
           if-no-files-found: ignore
 
+  # 聚合门禁：作业 id 与显示名都必须正好是「check」——它是 main 分支保护
+  # 的 required check，合并脚本也按这个名字认结果；分片作业不叫这个名字，
+  # 不会出现多个同名 check-run。if: always() 保证 needs 里任一作业失败或
+  # 被取消时它照样跑并 exit 1；required check 被 skipped 会让分支保护放行
+  # 或永远 pending，所以除纯文档快速通道外不允许 skipped。
+  check:
+    needs: [unit, e2e]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: 聚合 unit 与 e2e 分片的结果
+        run: |
+          unit="${{ needs.unit.result }}"
+          e2e="${{ needs.e2e.result }}"
+          docsOnly="${{ needs.unit.outputs.docsOnly }}"
+          echo "unit=$unit e2e=$e2e docsOnly=$docsOnly"
+          if [ "$unit" != "success" ]; then
+            echo "::error::unit 结果是 $unit，需要 success"
+            exit 1
+          fi
+          if [ "$e2e" = "success" ]; then
+            exit 0
+          fi
+          # e2e 被 skipped 只有纯文档快速通道这一种合法情形。
+          if [ "$e2e" = "skipped" ] && [ "$docsOnly" = "true" ]; then
+            echo "纯文档 PR：e2e 分片按预期跳过，check 通过"
+            exit 0
+          fi
+          echo "::error::e2e 结果是 $e2e，需要 success（纯文档 PR 时才是 skipped）"
+          exit 1
+
   # Stryker 变异测试（只对 app/auth，见 stryker.config.mjs）。app/auth 的
   # 测试都不用 PostgreSQL（PG 用例在 app/db，被 describePg 跳过也不影响
-  # 分数），所以不需要 PG service，也不设 DATABASE_URL。与 check 并行。
+  # 分数），所以不需要 PG service，也不设 DATABASE_URL。与 unit、e2e 分片并行。
   #
   # 全量跑一次约 15 分钟，是 CI 最长的一环。PR 上只在可能影响分数的改动
   # 时才跑：mutate 范围内的文件（app/auth、stripe-config）、共用恶意输入
@@ -188,8 +279,8 @@ jobs:
         run: npm run test:mutation
 
   # Terraform 静态检查（#1423 拆 3a）：只跑 fmt / validate，不需要 AWS
-  # 凭证、也不连 AWS（apply 由人执行）；与 check / mutation 并行。
-  # 约定扫描（密钥、账号 id、安全组放行）在 check 的 npm test 里跑
+  # 凭证、也不连 AWS（apply 由人执行）；与 unit、e2e 分片、mutation 并行。
+  # 约定扫描（密钥、账号 id、安全组放行）在 unit 作业的 npm test 里跑
   # （app/infra-conventions.test.ts）。
   terraform:
     runs-on: ubuntu-latest
