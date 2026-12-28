@@ -7403,6 +7403,19 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("button", { name: "更新价格" }),
     ).toBeVisible();
+    // #3303（CAN-037）：中文界面时间窗卡里 Organization 标签显示「企业」，
+    // 组织名之外页面不再出现英文「Organization」（组织名是用户内容，
+    // 「E2E Organization Ltd」本身带这个词，先剔掉再查）。标签是组织名
+    // span 所在 <p> 里的裸文本节点，按整行文字断言。
+    const orgNameRow = page
+      .getByText("E2E Organization Ltd", { exact: true })
+      .locator("..");
+    await expect(orgNameRow).toHaveText(/^企业\s*E2E Organization Ltd$/);
+    const mainText = (await page.locator("main").innerText()).replaceAll(
+      "E2E Organization Ltd",
+      "",
+    );
+    expect(mainText).not.toContain("Organization");
 
     // 切回 en，不把语言偏好漏给后面的步骤。先用英文按钮断言确认页面
     // 已经是英文再往下改价：后面的 getByLabel / getByRole 都按英文文案
@@ -22604,6 +22617,13 @@ test.describe.serial("主链路", () => {
       await page.goto(`/requester/jobs/${cachedJob.id}`);
       await expect(
         page.getByRole("heading", { name: translated }),
+      ).toBeVisible();
+      // #3303（JOB-052）：标题是机翻内容时，标题后带「Machine translated」
+      // 标记（只有标题有缓存译文，描述没有，标记仍在 h1 里）。
+      await expect(
+        page
+          .getByRole("heading", { level: 1 })
+          .getByText("Machine translated", { exact: true }),
       ).toBeVisible();
 
       // 没有缓存译文的中文单（上游 503）：列表照常显示中文原文，页面
