@@ -33,3 +33,4 @@
 - 账本新增 `PAYMENT_FEE` 科目随接入票引入；GST 口径（手续费是否计税）与 #2534 的 Coupon GST 待定项一起上线前确认。
 - Coupon 是否抵 Payment Fee 待接入票（#2879 起）由人确认。
 - 费率上限（3000 bps / 1000 分）目前与 Category 单独费率的上限各存一份（core/fee-rates.ts 与 app/operator/category-form.ts），#2877 做配置页时合并成一处。
+- Category 费率修改记录存 `category_fee_changes`（#3053 起：只追加、只财务可见，入口在 Category 编辑页 #3054），Audit Log 上线后另补写。
