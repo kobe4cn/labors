@@ -82,7 +82,8 @@ beforeEach(() => {
   navigationState.formData = undefined;
 });
 
-/** 待财务确认的退款裁决，财务视角（canConfirm true）。 */
+/** 待财务确认的退款裁决，财务视角（canConfirm / canReject 都为 true，
+ * 页面上依次是确认、驳回两个按钮）。 */
 const AWAITING: LoaderData = {
   lang: "en",
   claimId: "c-1",
@@ -151,6 +152,11 @@ describe("确认裁决按钮的忙碌态", () => {
 
     expect(buttons(html)).toEqual([
       { text: "Confirm ruling", disabled: true, loading: true },
+      {
+        text: "Reject and return for resubmission",
+        disabled: false,
+        loading: false,
+      },
     ]);
     expect(
       html.match(/<span class="sr-only">Confirming<\/span>/g),
@@ -169,6 +175,11 @@ describe("确认裁决按钮的忙碌态", () => {
 
     expect(buttons(html)).toEqual([
       { text: "Confirm ruling", disabled: false, loading: false },
+      {
+        text: "Reject and return for resubmission",
+        disabled: false,
+        loading: false,
+      },
     ]);
     expect(html).not.toContain('class="sr-only"');
   });
@@ -182,6 +193,11 @@ describe("确认裁决按钮的忙碌态", () => {
 
     expect(buttons(html)).toEqual([
       { text: "Confirm ruling", disabled: false, loading: false },
+      {
+        text: "Reject and return for resubmission",
+        disabled: false,
+        loading: false,
+      },
     ]);
   });
 });
