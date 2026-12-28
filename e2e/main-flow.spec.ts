@@ -23602,6 +23602,14 @@ test.describe.serial("主链路", () => {
       if (page.url().includes("/login")) {
         await login(page, WORKER2_PHONE, "/worker/jobs");
       }
+      // #3307 Browser check：Jobs 横幅标题用 paused 口径，横幅里不出现
+      // banned（本用例 Job 标题自带 banned 字样，只断言横幅区块）。
+      await expect(
+        page.locator("#ban").getByText("Paused from grabbing new jobs", {
+          exact: true,
+        }),
+      ).toBeVisible();
+      await expect(page.locator("#ban")).not.toContainText(/banned/i);
       // 抢单页分页后（#3089）共用库里的单可能超过一页：逐页找到本单所在页。
       const card = await gotoOpenJobCard(page, job.id);
       await expect(card).toHaveCount(1);
@@ -23615,6 +23623,8 @@ test.describe.serial("主链路", () => {
       const enText = "You've been paused from grabbing new jobs.";
       await expect(page.getByRole("alert")).toHaveCount(1);
       await expect(page.getByRole("alert")).toHaveText(enText);
+      // #3307：详情提示与横幅同一套 paused 口径，不出现 banned。
+      await expect(page.getByRole("alert")).not.toContainText(/banned/i);
       const grabButton = page.getByRole("button", { name: "Grab this job" });
       await expect(grabButton).toBeDisabled();
       await expect(
