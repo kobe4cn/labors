@@ -1577,6 +1577,21 @@ describe("/operator/categories/:categoryId 费率修改记录（#3054）", () =>
     expect(await changesOf()).toHaveLength(0);
   });
 
+  it("启用（intent 表单）：302 且零行", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "finance");
+    const before = await state.repo!.getCategory("plumbing");
+    await state.repo!.saveCategory({ ...before!, active: false });
+
+    const response = (await route.action(
+      actionArgs("plumbing", intentForm("activate"), { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    expect((await state.repo!.getCategory("plumbing"))?.active).toBe(true);
+    expect(await changesOf()).toHaveLength(0);
+  });
+
   it("普通运营：不带费率键成功保存零行，带费率键 403 同样零行", async () => {
     const { route, commitLogin } = await loadRoute();
     const generalCookie = await loginOperator(commitLogin, "general");
