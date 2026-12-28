@@ -158,6 +158,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
         ? evidence.verdict.submittedAt.toISOString()
         : null,
     canConfirm: confirmability.canConfirm,
+    // 驳回入口（#3186）：同一四眼规则，不受 Claim 不可赔付影响。
+    canReject: confirmability.canReject,
     // 提交人本人（不论档位）看到「须由另一位财务确认」的提示。
     selfSubmitted: confirmability.selfSubmitted,
     confirmBlockedReason: confirmability.blockedReason,
@@ -165,15 +167,21 @@ export async function loader({ request, params }: Route.LoaderArgs) {
 }
 
 /** action 的错误键全集（组件按 includes 防御序列化后的 actionData）。 */
-type VerdictFormError = "amount" | "kind" | "conflict";
+type VerdictFormError = "amount" | "kind" | "conflict" | "overCap";
 
 const FORM_ERRORS: readonly VerdictFormError[] = [
   "amount",
   "kind",
   "conflict",
+  "overCap",
 ];
 
-type VerdictFormResult = { error: VerdictFormError; echo?: VerdictFormEcho };
+type VerdictFormResult = {
+  error: VerdictFormError;
+  echo?: VerdictFormEcho;
+  /** 额度不足（#3186）时的剩余 Guarantee 额度；core 没给（旧形状）就不带。 */
+  remainingCents?: number;
+};
 
 /**
  * 回显进表单的形状（#2137）：上次提交所选的种类与已填金额。kind 是
@@ -192,22 +200,32 @@ const NO_ECHO: VerdictFormEcho = { kind: null, amount: "" };
  * operator.warranty-claims.$claimId #226）：error 键外值回落到无提示；
  * echo 只用于回显——kind 不在白名单就是 null（不选中）、amount 不是
  * 字符串就是空串，字符串原样交给 React 转义。回显值不参与校验：恶意
- * 金额再提交时照 5b 的规则变成 400 金额字段错误、不落库。
+ * 金额再提交时照 5b 的规则变成 400 金额字段错误、不落库。overCap 的
+ * remainingCents 只在非负整数时下发（序列化后仍可能是任意脏值，脏值
+ * 不带金额、提示退回「conflict」的通用口径之外只差金额数字）。
  */
-function formStateOf(
-  raw: unknown,
-): { error: VerdictFormError | undefined; echo: VerdictFormEcho } {
+function formStateOf(raw: unknown): {
+  error: VerdictFormError | undefined;
+  echo: VerdictFormEcho;
+  remainingCents: number | undefined;
+} {
   if (typeof raw !== "object" || raw === null) {
-    return { error: undefined, echo: NO_ECHO };
+    return { error: undefined, echo: NO_ECHO, remainingCents: undefined };
   }
-  const record = raw as { error?: unknown; echo?: unknown };
+  const record = raw as { error?: unknown; echo?: unknown; remainingCents?: unknown };
   const error =
     typeof record.error === "string" &&
     (FORM_ERRORS as readonly string[]).includes(record.error)
       ? (record.error as VerdictFormError)
       : undefined;
+  const remainingCents =
+    typeof record.remainingCents === "number" &&
+    Number.isInteger(record.remainingCents) &&
+    record.remainingCents >= 0
+      ? record.remainingCents
+      : undefined;
   if (typeof record.echo !== "object" || record.echo === null) {
-    return { error, echo: NO_ECHO };
+    return { error, echo: NO_ECHO, remainingCents };
   }
   const echo = record.echo as { kind?: unknown; amount?: unknown };
   return {
@@ -216,6 +234,7 @@ function formStateOf(
       kind: parseWarrantyVerdictKind(echo.kind) ?? null,
       amount: typeof echo.amount === "string" ? echo.amount : "",
     },
+    remainingCents,
   };
 }
 
@@ -444,10 +463,31 @@ async function confirmVerdict(
         throw data(null, { status: 403 });
       case "WarrantyDisputeConfirmStateError":
       case "WarrantyClaimStateError":
-      case "GuaranteeAmountError":
         return data({ error: "conflict" } satisfies VerdictFormResult, {
           status: 409,
         });
+      case "GuaranteeAmountError": {
+        // 累计 Guarantee 额度不足（#3186）：与「已被裁决或已结案」分开
+        // 提示，带剩余额度让财务知道该按多少重新提交。core 被拒不写
+        // 审计、不写账（runAudited 的 fn 抛错），这里只是翻译错误形状。
+        // 不用 instanceof：switch 按 error.name 分流，剩余额度按形状读
+        //（只信非负整数，其他都不带金额），与 formStateOf 的防御口径
+        // 一致。
+        const remainingCents = (error as { remainingCents?: unknown })
+          .remainingCents;
+        return data(
+          {
+            error: "overCap",
+            remainingCents:
+              typeof remainingCents === "number" &&
+              Number.isInteger(remainingCents) &&
+              remainingCents >= 0
+                ? remainingCents
+                : undefined,
+          } satisfies VerdictFormResult,
+          { status: 409 },
+        );
+      }
       case "WarrantyClaimAccessError":
         throw data(null, { status: 404 });
       default:
@@ -624,10 +664,13 @@ export default function OperatorWarrantyDisputeEvidencePage() {
     verdict,
     submittedAtIso,
     canConfirm,
+    canReject,
     selfSubmitted,
     confirmBlockedReason,
   } = useLoaderData<typeof loader>();
-  const { error: formError, echo } = formStateOf(useActionData<typeof action>());
+  const { error: formError, echo, remainingCents } = formStateOf(
+    useActionData<typeof action>(),
+  );
   return (
     <div className="flex flex-col gap-6">
       <PageHeader
@@ -677,14 +720,20 @@ export default function OperatorWarrantyDisputeEvidencePage() {
       )}
       {/* 确认失败的 409 提示（#2138）：待裁时提示在裁决表单里；不开 JS
           时 POST 后 loader 重跑，裁决可能已结案、确认按钮已收起，提示
-          不能跟着按钮一起消失。 */}
-      {verdict.status !== "pending" && formError === "conflict" && (
-        <Alert tone="destructive">
-          {t(lang, "operator.warranty.dispute.verdict.form.error.conflict")}
-        </Alert>
-      )}
-      {canConfirm && (
-        <ConfirmVerdictForm lang={lang} submittedAtIso={submittedAtIso} />
+          不能跟着按钮一起消失。额度不足（#3186）单独一条：写明是超过
+          剩余 Guarantee 额度并带金额，裁决确认不了仍待确认，提示照旧
+          停在页面。 */}
+      {verdict.status !== "pending" &&
+        confirmErrorAlert(lang, formError, remainingCents)}
+      {(canConfirm || canReject) && (
+        <div className="flex flex-wrap gap-3">
+          {canConfirm && (
+            <ConfirmVerdictForm lang={lang} submittedAtIso={submittedAtIso} />
+          )}
+          {canReject && (
+            <RejectVerdictForm lang={lang} submittedAtIso={submittedAtIso} />
+          )}
+        </div>
       )}
       {/* 确认不了的原因（#2145）：优先于 selfSubmitted 提示——与 core
           的判定顺序一致（Claim 状态 409 先于四眼 403），两个原因同时
@@ -702,6 +751,40 @@ export default function OperatorWarrantyDisputeEvidencePage() {
       )}
     </div>
   );
+}
+
+/**
+ * 确认失败的 409 提示（#2138）：额度不足（#3186）写明超过剩余
+ * Guarantee 额度并带金额（{amount} 由 split/join 填——t() 没有插值，
+ * 剩余额度形状不对就不带金额），其余 409 用 conflict 的通用文案；其他
+ * 错误不出提示（400 字段错误有自己的位置）。
+ */
+function confirmErrorAlert(
+  lang: Lang,
+  formError: VerdictFormError | undefined,
+  remainingCents: number | undefined,
+) {
+  if (formError === "overCap") {
+    return (
+      <Alert tone="destructive" data-testid="warranty-verdict-overcap">
+        {t(lang, "operator.warranty.dispute.verdict.confirm.error.overCap")
+          .split("{amount}")
+          .join(
+            remainingCents === undefined
+              ? ""
+              : formatNzd(remainingCents, lang),
+          )}
+      </Alert>
+    );
+  }
+  if (formError === "conflict") {
+    return (
+      <Alert tone="destructive">
+        {t(lang, "operator.warranty.dispute.verdict.form.error.conflict")}
+      </Alert>
+    );
+  }
+  return null;
 }
 
 /**
@@ -884,6 +967,40 @@ function ConfirmVerdictForm({
         loadingLabel={t(lang, "operator.warranty.dispute.verdict.confirm.saving")}
       >
         {t(lang, "operator.warranty.dispute.verdict.confirm.button")}
+      </Button>
+    </Form>
+  );
+}
+
+/**
+ * 驳回表单（#3186，纯 POST、不开 JS 可用，写法照 ConfirmVerdictForm）：
+ * 只在 loader 下发 canReject（财务、非提交人、裁决待确认）时渲染；真正
+ * 的门禁是命令层的财务检查与 core 的四眼原则和提交时刻比对，不靠隐藏
+ * 按钮。submittedAt 只能用 loader 下发的值（#3185 2/2，防 ABA）。
+ */
+function RejectVerdictForm({
+  lang,
+  submittedAtIso,
+}: {
+  lang: Lang;
+  submittedAtIso: string | null;
+}) {
+  const navigation = useNavigation();
+  // loading 只跟本表单的提交走：页面其他表单提交或普通导航转页时，
+  // 驳回按钮不能跟着转圈。
+  const submitting = navigation.formData?.get("intent") === "rejectVerdict";
+  return (
+    <Form method="post" data-testid="warranty-verdict-reject">
+      <input type="hidden" name="intent" value="rejectVerdict" />
+      {submittedAtIso !== null && (
+        <input type="hidden" name="submittedAt" value={submittedAtIso} />
+      )}
+      <Button
+        type="submit"
+        loading={submitting}
+        loadingLabel={t(lang, "operator.warranty.dispute.verdict.reject.saving")}
+      >
+        {t(lang, "operator.warranty.dispute.verdict.reject.button")}
       </Button>
     </Form>
   );

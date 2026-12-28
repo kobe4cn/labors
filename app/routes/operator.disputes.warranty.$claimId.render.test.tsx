@@ -99,6 +99,7 @@ const AWAITING: LoaderData = {
   },
   submittedAtIso: "2026-12-08T08:00:00.000Z",
   canConfirm: true,
+  canReject: true,
   selfSubmitted: false,
   confirmBlockedReason: null,
 };

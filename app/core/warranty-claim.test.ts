@@ -1751,6 +1751,17 @@ describe("质保期 Dispute 财务确认（驳回 / 退款裁决结案，四眼�
     await expect(
       ctx.claims.confirmDisputeVerdict("operator-2", second.id, secondSubmittedAt),
     ).rejects.toThrow(GuaranteeAmountError);
+    // 剩余额度带在错误上（#3186）：上限 100.00 − 已赔 / 已出资 70.00
+    //（返修确认出资 30.00 + 并发出资 40.00；该返修已确认、不占进行中
+    // 返修费）= 30.00，页面据此提示「按 30.00 重新提交」。
+    const overCap: GuaranteeAmountError | undefined = await ctx.claims
+      .confirmDisputeVerdict("operator-2", second.id, secondSubmittedAt)
+      .then(
+        () => undefined,
+        (error: unknown) =>
+          error instanceof GuaranteeAmountError ? error : undefined,
+      );
+    expect(overCap?.remainingCents).toBe(3_000);
     // Dispute 不结案，账本不再新增
     expect(await ctx.store.getDisputeByClaim(second.id)).toEqual(disputeBefore);
     expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerWithConcurrent);
