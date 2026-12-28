@@ -192,7 +192,11 @@ test.describe.serial("Audit Log 5e/11 财务打款场景（#3271）", () => {
     // 6. 按主体筛出恰好 3 行，逐条按动作定位、七格逐一对比（#1101：
     //    按元素断言；时间列只断言非空时间戳）。新的在前：登记结果、
     //    打款、发放。
-    const ownRows = main.getByRole("row").filter({ hasText: workerId });
+    // 打开批次明细页会写敏感读审计 Bank account viewed（#3106），不计入。
+    const ownRows = main
+      .getByRole("row")
+      .filter({ hasText: workerId })
+      .filter({ hasNotText: "Bank account viewed" });
     await expect(ownRows).toHaveCount(3);
     const expected = [
       {
