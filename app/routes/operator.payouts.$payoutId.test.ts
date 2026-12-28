@@ -24,6 +24,7 @@ import {
   dirtyOperatorPermission,
   DIRTY_PERMISSIONS,
   PAYOUT_ROUTE_NOW,
+  payoutRouteAuditLogModule,
   payoutRouteMarketplaceModule,
   payoutRouteRepositoryModule,
   payoutRouteState as state,
@@ -43,6 +44,9 @@ import { workerEarnings } from "../worker/earnings";
 
 vi.mock("../db/repository.server", () => payoutRouteRepositoryModule());
 vi.mock("../core/marketplace.server", () => payoutRouteMarketplaceModule());
+// 审计用共享的 InMemoryAuditLog（#3281）：不加这个 mock，runAudited 会去
+// 连真实 PG（写法同 operator.payouts.test.ts）。
+vi.mock("../core/audit-log.server", () => payoutRouteAuditLogModule());
 
 beforeEach(resetPayoutRouteState);
 
@@ -1060,6 +1064,16 @@ async function expectNothingRecorded(payoutId: string): Promise<void> {
   expect(await state.repo!.listPayoutLineResults()).toEqual([]);
 }
 
+/** 共享 InMemoryAuditLog 里的全部记录（审计断言直读，不算查库；写法同
+ *  operator.payouts.test.ts）。 */
+function auditRows() {
+  return state.auditLog!.list({}, { page: 1, pageSize: 50 });
+}
+
+/** 审计记录的 id 形状（写法同 operator.payouts.test.ts）。 */
+const AUDIT_ID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
 type RecordIntent = "line-paid" | "line-failed";
 
 /** 行内两个表单各自带的字段：「已转账」只带流水号，「转账失败」只带原因
@@ -1525,6 +1539,8 @@ describe.each(RECORD_ENTRANCES)("$name：登记转账结果的财务门禁", (en
 
       expect(call).toEqual({ status: 403, data: undefined });
       await expectNothingRecorded(payout.id);
+      // 门禁拒绝发生在写审计之前：审计为空（#3281）。
+      expect((await auditRows()).total).toBe(0);
     });
 
     it.each(DIRTY_PERMISSIONS)("权限列是 %s：按最小权限处理，403，不写库", async (_label, permission) => {
@@ -1538,6 +1554,7 @@ describe.each(RECORD_ENTRANCES)("$name：登记转账结果的财务门禁", (en
 
       expect(call).toEqual({ status: 403, data: undefined });
       await expectNothingRecorded(payout.id);
+      expect((await auditRows()).total).toBe(0);
     });
 
     // 门禁排在 id 形状检查之前：非法形状的 id 对财务是 404，对非财务角色
@@ -1550,6 +1567,7 @@ describe.each(RECORD_ENTRANCES)("$name：登记转账结果的财务门禁", (en
 
       expect(call).toEqual({ status: 403, data: undefined });
       await expectNothingRecorded(payout.id);
+      expect((await auditRows()).total).toBe(0);
     });
 
     /** 跨站的五种形态（rejectCrossSitePost 的口径）：有 Origin 就只比 Origin；
@@ -1803,6 +1821,9 @@ describe("/operator/payouts/:payoutId 全批登记：财务登记成功", () => 
       recordArgs(payoutId, { Cookie: cookie }, { body: batchForm(intent) });
 
     expect((await callRecord(submit("batch-paid"))).status).toBe(200);
+    // 首次全批：每位 Worker 一条整批审计（#3281）。
+    const afterFirst = await auditRows();
+    expect(afterFirst.total).toBe(3);
     const settled = await payoutSnapshot();
 
     const call = await callRecord(submit("batch-paid"));
@@ -1813,6 +1834,8 @@ describe("/operator/payouts/:payoutId 全批登记：财务登记成功", () => 
     });
     expect(await payoutSnapshot()).toBe(settled);
     expect(await lineStatusesOf(payoutId)).toEqual(["paid", "paid", "paid"]);
+    // 全部跳过：本次没有实际登记的行，一条审计都不补。
+    expect((await auditRows()).total).toBe(3);
   });
 });
 
@@ -1839,5 +1862,175 @@ describe("/operator/payouts/:payoutId 全批登记：批次不存在或 id 不�
       expect(call, intent).toEqual({ status: 404, data: undefined });
     }
     await expectNothingRecorded(payout.id);
+  });
+});
+
+// ---- 登记补写审计（#3281，ADR 0027）：逐行 / 整批与业务写同一事务 ----
+describe("/operator/payouts/:payoutId 登记：补写审计（#3281，ADR 0027）", () => {
+  it("逐行登记成功：恰好 1 条审计，操作人、主体（该行 Worker）、对象（payoutLine / lineId）、平台范围、理由 null，逐字段核对；金额与流水号不进审计", async () => {
+    const { cookie, batchPage, payout, batch } = await seedTwoLineBatch();
+    const line = batch.lines[0]!;
+
+    const result = await batchPage.action(
+      recordArgs(payout.id, { Cookie: cookie }, {
+        body: recordFormFor("line-paid", line.id),
+      }),
+    );
+    expect(actionDataOf(result)).toBeNull();
+
+    const { rows, total } = await auditRows();
+    expect(total).toBe(1);
+    const { id, ...rest } = rows[0]!;
+    expect(id).toMatch(AUDIT_ID_RE);
+    // 整条记录逐字段断言：多写 / 少写字段、金额或流水号混进来都会变红。
+    expect(rest).toEqual({
+      actor: { kind: "user", userId: "operator-1" },
+      action: "payoutLine.recordResult",
+      subject: { type: "user", id: "worker-1" },
+      object: { type: "payoutLine", id: line.id },
+      scopeOrganizationId: null,
+      reason: null,
+      occurredAt: new Date(PAYOUT_ROUTE_NOW.getTime()),
+    });
+    // 审计只放 ID（#27 红线）：行金额（10000 分）与银行流水号不出现。
+    const dumped = JSON.stringify(rows);
+    expect(dumped).not.toContain("10000");
+    expect(dumped).not.toContain("TX123");
+  });
+
+  it("整批登记成功：只给本次实际登记的行写——事先登记那行被跳过、不写整批条目；batchResult 仍只有 {recorded, skipped}，不带 workerId 列表", async () => {
+    const { cookie, batchPage, payout, batch } = await seedTwoLineBatch();
+    const payoutId = payout.id;
+    const [w1Line] = batch.lines;
+    // 事先逐行登记 worker-1 的行：整批时它被跳过，审计不给它写整批条目。
+    const pre = await batchPage.action(
+      recordArgs(payoutId, { Cookie: cookie }, {
+        body: recordFormFor("line-paid", w1Line!.id),
+      }),
+    );
+    expect(actionDataOf(pre)).toBeNull();
+    expect((await auditRows()).total).toBe(1);
+
+    const result = await batchPage.action(
+      recordArgs(payoutId, { Cookie: cookie }, {
+        body: batchForm("batch-paid", "TX-BATCH"),
+      }),
+    );
+
+    // 返回给客户端的只有计数：toEqual 连键一起核对，多出 workerId 列表就红。
+    expect(actionDataOf(result)).toEqual({
+      batchResult: { recorded: 1, skipped: 1 },
+    });
+    expect(JSON.stringify(actionDataOf(result))).not.toContain("worker-");
+
+    const { rows, total } = await auditRows();
+    expect(total).toBe(2);
+    const lineRows = rows.filter(
+      (row) => row.action === "payoutLine.recordResult",
+    );
+    const batchRows = rows.filter(
+      (row) => row.action === "payoutBatch.recordResult",
+    );
+    // 逐行只有事先登记那一条；整批只有本次登记的 worker-2 一条——被
+    // 跳过的 worker-1 不补整批条目（多条审计同刻发生，按 action 过滤，
+    // 不按位置切）。
+    expect(lineRows).toHaveLength(1);
+    expect(lineRows[0]!.object).toEqual({
+      type: "payoutLine",
+      id: w1Line!.id,
+    });
+    expect(lineRows[0]!.subject).toEqual({ type: "user", id: "worker-1" });
+    expect(batchRows).toHaveLength(1);
+    const { id, ...rest } = batchRows[0]!;
+    expect(id).toMatch(AUDIT_ID_RE);
+    expect(rest).toEqual({
+      actor: { kind: "user", userId: "operator-1" },
+      action: "payoutBatch.recordResult",
+      subject: { type: "user", id: "worker-2" },
+      object: { type: "payout", id: payoutId },
+      scopeOrganizationId: null,
+      reason: null,
+      occurredAt: new Date(PAYOUT_ROUTE_NOW.getTime()),
+    });
+    // 审计只放 ID：银行流水号不进审计。
+    expect(JSON.stringify(rows)).not.toContain("TX-BATCH");
+  });
+
+  it("整批按 Worker 去重：同一 Worker 多行只写一条审计", async () => {
+    const { cookie, batchPage, payout } = await seedTwoLineBatch();
+    const payoutId = payout.id;
+    // 真实批次一人一行（planPayout 按 PAYABLE 余额汇总，#1307），造不出
+    // 「同一 Worker 两行」：包一层 getPayoutBatchMasked，把 worker-1 的行
+    // 复制一份、行 id 借用 worker-2 的（内存 repo 按 id 找行，登记成功），
+    // 整批的 recordedLines 就有同一 Worker 的两行——去重漏了会写出两条。
+    const repo = state.repo!;
+    const realMasked = repo.getPayoutBatchMasked.bind(repo);
+    const maskedSpy = vi
+      .spyOn(repo, "getPayoutBatchMasked")
+      .mockImplementation(async (id) => {
+        const masked = await realMasked(id);
+        if (masked === undefined || masked.lines.length !== 2) return masked;
+        const [w1, w2] = masked.lines;
+        return { ...masked, lines: [w1, { ...w1, id: w2.id }, w2] };
+      });
+
+    const result = await batchPage.action(
+      recordArgs(payoutId, { Cookie: cookie }, {
+        body: batchForm("batch-paid", "TX-BATCH"),
+      }),
+    );
+    maskedSpy.mockRestore();
+
+    // 三行里登记了两行（worker-1 的原行 + 借 id 那行），worker-2 的行被
+    // 借用后已不 pending、跳过。
+    expect(actionDataOf(result)).toEqual({
+      batchResult: { recorded: 2, skipped: 1 },
+    });
+
+    const { rows, total } = await auditRows();
+    // 同一 Worker 两行只写一条：漏了去重这里就是 2。
+    expect(total).toBe(1);
+    const { id, ...rest } = rows[0]!;
+    expect(id).toMatch(AUDIT_ID_RE);
+    expect(rest).toEqual({
+      actor: { kind: "user", userId: "operator-1" },
+      action: "payoutBatch.recordResult",
+      subject: { type: "user", id: "worker-1" },
+      object: { type: "payout", id: payoutId },
+      scopeOrganizationId: null,
+      reason: null,
+      occurredAt: new Date(PAYOUT_ROUTE_NOW.getTime()),
+    });
+    // 审计只放 ID：银行流水号不进审计。
+    expect(JSON.stringify(rows)).not.toContain("TX-BATCH");
+  });
+
+  it("命令被拒：审计不写——逐行重复登记 409 不新增，全批对不存在的批次 404 一条不落", async () => {
+    const { cookie, batchPage, payout, batch } = await seedTwoLineBatch();
+    const body = recordFormFor("line-paid", batch.lines[0]!.id);
+
+    expect(
+      (await callRecord(recordArgs(payout.id, { Cookie: cookie }, { body })))
+        .status,
+    ).toBe(200);
+    expect((await auditRows()).total).toBe(1);
+
+    const second = await callRecord(
+      recordArgs(payout.id, { Cookie: cookie }, { body }),
+    );
+    expect(second).toEqual({
+      status: 409,
+      data: { error: "alreadyRecorded" },
+    });
+    // 第二次整笔拒绝：审计仍是第一次那一条。
+    expect((await auditRows()).total).toBe(1);
+
+    const missing = await callRecord(
+      recordArgs(MISSING_ID, { Cookie: cookie }, {
+        body: validBatchForm("batch-paid"),
+      }),
+    );
+    expect(missing).toEqual({ status: 404, data: undefined });
+    expect((await auditRows()).total).toBe(1);
   });
 });

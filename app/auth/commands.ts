@@ -189,7 +189,10 @@ import {
 import type { LedgerEntry } from "../core/ledger";
 import type { EquipmentId } from "../core/equipment";
 import type { Cents } from "../core/money";
-import type { PayoutBatchResultCounts } from "../core/payout-result";
+import type {
+  PayoutBatchResultDetailed,
+  PayoutLineResultWithWorker,
+} from "../core/payout-result";
 import type { PayoutPlanLine } from "../core/payout-summary";
 import { jobViewFor, jobViewForOpenJobBrowsing } from "../core/job-view";
 import {
@@ -943,7 +946,9 @@ export interface Commands {
    * 登记转账结果（#1440，ADR 0015）：只有财务 Operator 能调
    *（denyIfNotFinance），操作者取会话用户、不从参数拿。逐行版本登记
    * payoutId 这个批次里 input.lineId 这一行；全批版本登记本批里仍是
-   * 「待转账」的行，返回登记数与跳过数。「已转账」流水号选填，「失败」
+   * 「待转账」的行，返回登记数与跳过数，加审计条目要用的明细（逐行是该
+   * 行 Worker，全批是本次实际登记的行 recordedLines，#3281；只给
+   * runAudited 的条目回调，客户端拿到的由路由裁剪）。「已转账」流水号选填，「失败」
    * 原因必填。表单入参按不可信输入由 core 校验，core 抛的错原样抛给
    * 调用方（路由层按类型映射 4xx，不在这层转）：行不属于这个批次 /
    * 批次不存在 PayoutLineNotFoundError、已登记过
@@ -953,11 +958,11 @@ export interface Commands {
   recordPayoutLineResult(
     payoutId: string,
     input: Parameters<Marketplace["recordPayoutLineResult"]>[2],
-  ): Promise<PayoutLineResult>;
+  ): Promise<PayoutLineResultWithWorker>;
   recordPayoutBatchResult(
     payoutId: string,
     input: Parameters<Marketplace["recordPayoutBatchResult"]>[2],
-  ): Promise<PayoutBatchResultCounts>;
+  ): Promise<PayoutBatchResultDetailed>;
   /** payoutId 这个批次各行的登记记录（#1440，只读）：批次不存在或 id 形状不合格时是空数组。 */
   listPayoutLineResults(payoutId: string): Promise<PayoutLineResult[]>;
   /** 财务 Operator（ADR 0006）查账本。 */

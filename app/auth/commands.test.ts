@@ -12074,6 +12074,8 @@ describe("登记转账结果命令只有财务 Operator 能调（#1440，ADR 000
       bankReference: "BANK-20261214-001",
       operatorId: USERS.operator.id,
       at: clock.now(),
+      // 命令多带 workerId 给审计条目（#3281）；夹带的不生效，行属于 worker-1。
+      workerId: "worker-1",
     });
     expect(await paidTotalOf(repo, "worker-1")).toBe(10_000);
     // 只登记了 worker-1 这一行：worker-2 仍在待转账。
@@ -12087,8 +12089,10 @@ describe("登记转账结果命令只有财务 Operator 能调（#1440，ADR 000
       to: "PAIDOUT:worker-1",
       amount: 10_000,
     });
+    // 仓库记录没有命令多带的 workerId（#3281）：去掉再比。
+    const { workerId: _w, ...stored } = result;
     expect(await financeOperator.listPayoutLineResults(payout.id)).toEqual([
-      result,
+      stored,
     ]);
   });
 
@@ -12191,7 +12195,12 @@ describe("登记转账结果命令只有财务 Operator 能调（#1440，ADR 000
 
     await expect(
       financeOperator.recordPayoutBatchResult(payout.id, smuggled),
-    ).resolves.toEqual({ recorded: 1, skipped: 2 });
+    ).resolves.toEqual({
+      recorded: 1,
+      skipped: 2,
+      // 明细（#3281）：只有本次实际登记的第 3 行（worker-3），跳过的两行不在。
+      recordedLines: [{ lineId: lines[2].id, workerId: "worker-3" }],
+    });
 
     // 批次只读一次（掩码读法 getPayoutBatchMasked，不读完整账号，ADR 0015），
     // 不逐行全表读批次行。
@@ -12201,7 +12210,10 @@ describe("登记转账结果命令只有财务 Operator 能调（#1440，ADR 000
     // 已登记的两行原样不动，第三行是这一次登记的。
     const results = await repo.listPayoutLineResults();
     expect(results).toHaveLength(3);
-    expect(results.slice(0, 2)).toEqual([paid, failed]);
+    // 仓库记录没有命令多带的 workerId（#3281）：去掉再比。
+    const { workerId: _paidWorker, ...paidStored } = paid;
+    const { workerId: _failedWorker, ...failedStored } = failed;
+    expect(results.slice(0, 2)).toEqual([paidStored, failedStored]);
     expect(results[2]).toEqual({
       id: expect.any(String),
       payoutLineId: lines[2].id,
@@ -12334,11 +12346,14 @@ describe("登记转账结果命令只有财务 Operator 能调（#1440，ADR 000
     const exportBatchReads = vi.spyOn(repo, "getPayoutBatch");
     const resultReads = vi.spyOn(repo, "listPayoutLineResults");
     const lineListReads = vi.spyOn(repo, "listPayoutLines");
+    // 命令返回值多带 workerId（#3281，审计条目用），仓库记录上没有：去掉再比。
+    const { workerId: _firstWorker, ...firstStored } = firstResult;
+    const { workerId: _secondWorker, ...secondStored } = secondResult;
     expect(await financeOperator.listPayoutLineResults(first.payout.id)).toEqual([
-      firstResult,
+      firstStored,
     ]);
     expect(await financeOperator.listPayoutLineResults(second.payout.id)).toEqual([
-      secondResult,
+      secondStored,
     ]);
     // 每次查库固定两次（批次一次、全部登记记录一次），不读全部批次行。
     expect(batchReads).toHaveBeenCalledTimes(2);

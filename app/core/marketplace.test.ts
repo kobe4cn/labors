@@ -19404,8 +19404,10 @@ describe("advanceToNow / runPayout", () => {
         operatorId: "op-2",
       },
     );
-    // 登记落在只追加的登记表里，行变成失败
-    expect(await repo.listPayoutLineResults()).toEqual([registered]);
+    // 登记落在只追加的登记表里，行变成失败（返回值多带的 workerId 只是
+    // 给路由审计条目用的，存储记录没有）
+    const { workerId: _workerId, ...stored } = registered;
+    expect(await repo.listPayoutLineResults()).toEqual([stored]);
     // 登记后应付与未结 Recovery 都回到建批前
     const ledger = await marketplace.getLedger();
     expect(balances(ledger).get("PAYABLE:w1")).toBe(10_000);

@@ -292,6 +292,30 @@ export interface PayoutBatchResultCounts {
 }
 
 /**
+ * 逐行登记的完整结果：登记记录（仓库落库的那份）加上该行的 Worker——
+ * 审计条目的数据主体要用（#3281，ADR 0027）。workerId 只给路由层
+ * runAudited 的条目回调，不给客户端。
+ */
+export interface PayoutLineResultWithWorker extends PayoutLineResult {
+  workerId: string;
+}
+
+/** 全批登记明细里的一行：只带 id，不带金额（金额不进审计，#27 红线）。 */
+export interface RecordedPayoutLine {
+  lineId: string;
+  workerId: string;
+}
+
+/**
+ * 全批登记的完整结果：计数加上本次实际登记的行（已登记过、跳过的不在，
+ * 按行号顺序）——审计条目按它逐个 Worker 去重生成（#3281，ADR 0027）。
+ * recordedLines 只给路由层 runAudited 的条目回调，不给客户端。
+ */
+export interface PayoutBatchResultDetailed extends PayoutBatchResultCounts {
+  recordedLines: RecordedPayoutLine[];
+}
+
+/**
  * recordPayoutResult / recordPayoutBatchResult 用到的依赖：仓库只取登记
  * 需要的四个方法。notifier / logger 是可选依赖（#2829 2/2）：marketplace
  * 组装时注入，直接调用（既有测试）不注入就不发通知、日志走 console。
@@ -423,6 +447,12 @@ interface NotifiedLine {
  * workerId——票面要求，workerId 是内部 id，不属于隐私红线），金额、
  * 流水号、失败原因与错误文本一概不进日志，也绝不往外抛——通知失败
  * 不能影响登记结果与返回值。
+ *
+ * 在 runAudited 的环境事务里调用时（路由层，ADR 0027）publish 走同一个
+ * PG 事务，且没有 savepoint：一旦 INSERT 失败，事务进入 aborted 状态，
+ * 后面的审计写入也会失败，最终整批回滚、请求返回 500——数据仍然一致
+ * （批次行、账本、通知、审计要么都有要么都没有），可接受（#3269
+ * decided）。这里不改 Notifier，吞掉异常的语义只在事务外成立。
  */
 async function notifyPayoutResult(
   deps: PayoutResultDeps,
@@ -465,7 +495,9 @@ async function notifyPayoutResult(
  * 不读行、不写库），再在 exclusive("payout") 里找到这一行——不存在抛
  * PayoutLineNotFoundError，不是 pending 抛 PayoutLineAlreadySettledError
  * （两次并发登记的后到者在锁里读到的已是登记后的状态）——算好账目
- * 交给 recordPayoutLineResult 同一个事务写入。与 runPayout、Recovery
+ * 交给 recordPayoutLineResult 同一个事务写入。返回登记记录加该行
+ * Worker（PayoutLineResultWithWorker，#3281）：路由的审计条目要拿
+ * Worker 当数据主体。与 runPayout、Recovery
  * 处理同一把锁（锁里不要再嵌套调 exclusive）。锁外发布（#2829 2/2、
  * #2831 2/2）：登记为「已转账」给该行 Worker 发 payoutTransferred、
  * 登记为「失败」发 payoutFailed；登记本身失败（行不存在、已被登记、
@@ -477,7 +509,7 @@ async function notifyPayoutResult(
 export async function recordPayoutResult(
   deps: PayoutResultDeps,
   input: RecordPayoutResultInput,
-): Promise<PayoutLineResult> {
+): Promise<PayoutLineResultWithWorker> {
   const outcome = parsePayoutOutcome(input.outcome);
   if (!isPlausibleId(input.lineId)) {
     throw new PayoutResultInputError(
@@ -491,8 +523,8 @@ export async function recordPayoutResult(
   const { operatorId } = input;
   const { repo } = deps;
 
-  // 锁里只拿 workerId 与行金额（PayoutLineResult 上没有），锁外再发通知；
-  // 返回值仍然只有 result。
+  // 锁里只拿 workerId 与行金额（PayoutLineResult 上没有）：workerId 并进
+  // 返回值给路由的审计条目（#3281），行金额只锁外发通知用。
   const { result, workerId, amount } = await repo.exclusive(
     "payout",
     async () => {
@@ -519,10 +551,15 @@ export async function recordPayoutResult(
     },
   );
   await notifyPayoutResult(deps, outcome, [{ id: lineId, workerId, amount }]);
-  return result;
+  return { ...result, workerId };
 }
 
 /**
+ * 全批登记的完整结果版（#3281）：recordPayoutBatchResult 的行为，另外
+ * 返回本次实际登记的行（recordedLines）——路由 runAudited 的条目回调按
+ * 它生成审计（按 workerId 去重、跳过的行不写）。明细不出命令层，客户端
+ * 只拿计数（recordPayoutBatchResult）。
+ *
  * 全批登记（#1440，ADR 0015）：对一个批次里仍是「待转账」的行统一登记
  * 「已转账」（流水号选填）或「失败」（一个原因），返回登记数和跳过数。
  * 进锁前校验完全部外部输入（校验失败不进锁、不读不写、一行都不写），
@@ -530,23 +567,28 @@ export async function recordPayoutResult(
  * 掩码，不读完整账号，ADR 0015；批次不存在
  * 抛 PayoutLineNotFoundError，不用 listPayoutLines 逐行全表读）——已登记
  * 过的行（状态不是 pending）跳过、不报错，其余行按行号顺序逐行交给
- * recordPayoutLineResult，每行是它自己的事务：读批次之后、写之前这一行
+ * recordPayoutLineResult。行的写入不在环境事务里时每行是它自己的事务；
+ * 在 runAudited 的环境事务里调用时（路由层，ADR 0027）整批是同一个
+ * 事务，中途出错整批回滚——已发的站内通知也一起回滚——重试是安全的，
+ * 因为已登记的行会被跳过。读批次之后、写之前这一行
  * 被别处登记了（Repo 的条件更新抛 PayoutLineAlreadySettledError）同样算
- * 跳过；其他写库错误原样抛出，前面已登记的行留下、失败的那行由
- * Repository 整行回滚。登记时刻整批取同一个。与 runPayout、逐行登记、
- * Recovery 处理同一把锁（锁里不要再嵌套调 exclusive）。锁外发布（#2829
- * 2/2、#2831 2/2）：本次实际登记的每一行各发一条对应 outcome 的通知
- * （paid → payoutTransferred，failed → payoutFailed）；跳过的行不发。
- * 锁内写库中途抛错时，已落库的行也要发——否则重试时这些行被当「已登记」
- * 跳过，Worker 就永远收不到通知——发完再把原错误抛出去。
+ * 跳过；其他写库错误原样抛出，不在环境事务里时前面已登记的行留下、
+ * 失败的那行由 Repository 整行回滚。登记时刻整批取同一个。与 runPayout、
+ * 逐行登记、Recovery 处理同一把锁（锁里不要再嵌套调 exclusive）。锁外
+ * 发布（#2829 2/2、#2831 2/2）：本次实际登记的每一行各发一条对应
+ * outcome 的通知（paid → payoutTransferred，failed → payoutFailed）；
+ * 跳过的行不发。锁内写库中途抛错时，已落库的行也要发——否则重试时
+ * 这些行被当「已登记」跳过，Worker 就永远收不到通知——发完再把原错误
+ * 抛出去（环境事务里整批回滚会把已发通知一起收回去，见
+ * notifyPayoutResult 的注释）。
  *
  * payoutId 形状不合格抛 invalid_payout 而不是 PayoutLineNotFoundError：
  * 后者会把 id 原文拼进错误信息，不合格的串（控制字符、超长）不能进日志。
  */
-export async function recordPayoutBatchResult(
+export async function recordPayoutBatchResultDetailed(
   deps: PayoutResultDeps,
   input: RecordPayoutBatchResultInput,
-): Promise<PayoutBatchResultCounts> {
+): Promise<PayoutBatchResultDetailed> {
   const outcome = parsePayoutOutcome(input.outcome);
   if (!isPlausibleId(input.payoutId)) {
     throw new PayoutResultInputError(
@@ -564,9 +606,9 @@ export async function recordPayoutBatchResult(
   // 锁里收集本次登记的行（跳过的两处不收集），锁外统一发；抛错路径上
   // 已落库的行同样发（发完再抛原错误；成功路径出锁后发一次）。
   const notified: NotifiedLine[] = [];
-  let counts: PayoutBatchResultCounts;
+  let detailed: PayoutBatchResultDetailed;
   try {
-    counts = await repo.exclusive("payout", async () => {
+    detailed = await repo.exclusive("payout", async () => {
       const at = deps.now();
       const batch = await repo.getPayoutBatchMasked(payoutId);
       if (batch === undefined) {
@@ -599,12 +641,36 @@ export async function recordPayoutBatchResult(
           throw error;
         }
       }
-      return { recorded, skipped };
+      return {
+        recorded,
+        skipped,
+        // 跳过的行不进明细（审计不给跳过的行写）。
+        recordedLines: notified.map(({ id, workerId }) => ({
+          lineId: id,
+          workerId,
+        })),
+      };
     });
   } catch (error) {
     await notifyPayoutResult(deps, outcome, notified);
     throw error;
   }
   await notifyPayoutResult(deps, outcome, notified);
-  return counts;
+  return detailed;
+}
+
+/**
+ * 全批登记（#1440，ADR 0015）：见 recordPayoutBatchResultDetailed，只回
+ * 计数——recordedLines 不出 core，只要 {recorded, skipped} 的调用方用
+ * 这个。
+ */
+export async function recordPayoutBatchResult(
+  deps: PayoutResultDeps,
+  input: RecordPayoutBatchResultInput,
+): Promise<PayoutBatchResultCounts> {
+  const { recorded, skipped } = await recordPayoutBatchResultDetailed(
+    deps,
+    input,
+  );
+  return { recorded, skipped };
 }
