@@ -11815,6 +11815,105 @@ describe("网关退款作废命令只有财务 Operator 能调（#2345，ADR 000
   });
 });
 
+describe("Guarantee 线下转账登记命令只有财务 Operator 能调（#3057，ADR 0006）", () => {
+  /**
+   * 造「门禁去掉就能登记成功」的数据：一条 Guarantee 赔付分录
+   * （GUARANTEE → REQUESTER）挂在该 Job 名下，一条平台退款带 failed
+   * 事件。登记金额由 core 按失败记录合计算，转账日期用过去的固定日
+   * （不晚于今天的 Auckland 当地日，FakeClock 在 NOW）。
+   */
+  async function seedFailedGuaranteeRefund(repo: InMemoryRepository) {
+    const jobId = randomUUID();
+    const entry = await repo.appendLedgerEntry({
+      at: NOW,
+      from: "GUARANTEE",
+      to: `REQUESTER:requester-1`,
+      amount: 10_000,
+      jobId,
+      memo: "Guarantee payout",
+    });
+    const refundId = "refund-offline-3057";
+    await repo.recordGatewayRefund({
+      ledgerEntryId: entry.id,
+      jobId,
+      paymentIntentId: "pi_offline",
+      amount: 10_000,
+      reference: refundId,
+      createdAt: NOW,
+    });
+    await repo.recordGatewayRefundEvent({
+      refundId,
+      paymentIntentId: "pi_offline",
+      amount: 10_000,
+      origin: "platform",
+      status: "failed",
+      at: NOW,
+    });
+    return { jobId, ledgerEntryId: entry.id, refundId };
+  }
+
+  it("finance 放行：登记成功，operatorId 是会话用户、金额等于失败记录合计", async () => {
+    const { repo, marketplace } = setup();
+    const { jobId, ledgerEntryId } = await seedFailedGuaranteeRefund(repo);
+    const financeUser = {
+      ...USERS.operator,
+      id: "op-finance-3057",
+      operatorPermission: "finance" as const,
+    };
+    const storageSpy = vi.spyOn(repo, "recordGuaranteeOfflineTransfer");
+    const record = commandsFor(financeUser, marketplace)
+      .recordGuaranteeOfflineTransfer as (...args: unknown[]) => Promise<void>;
+
+    await record(
+      jobId,
+      ledgerEntryId,
+      "2026-12-01",
+      "GT-0001",
+      "Paid manually",
+      "op-smuggled",
+    );
+
+    expect(storageSpy).toHaveBeenCalledTimes(1);
+    expect(storageSpy.mock.calls[0]?.[0]).toMatchObject({
+      operatorId: financeUser.id,
+      ledgerEntryId,
+      jobId,
+      amount: 10_000,
+      transferDate: "2026-12-01",
+      bankReference: "GT-0001",
+      note: "Paid manually",
+    });
+    const transfers = await repo.listGuaranteeOfflineTransfers([jobId]);
+    expect(transfers).toHaveLength(1);
+    // 登记后该分录的失败退款退出可作废列表。
+    expect(await repo.listVoidableGatewayRefunds(jobId)).toEqual([]);
+  });
+
+  it("general、未设、null、脏权限（FINANCE / Finance / 带空格 / admin）与 Worker / Requester 一律 403，不写库", async () => {
+    const { repo, marketplace } = setup();
+    const { jobId, ledgerEntryId } = await seedFailedGuaranteeRefund(repo);
+    const storageSpy = vi.spyOn(repo, "recordGuaranteeOfflineTransfer");
+    const transfersBefore = await repo.listGuaranteeOfflineTransfers([jobId]);
+    expect(transfersBefore).toHaveLength(0);
+
+    for (const [label, user] of NON_FINANCE_USERS) {
+      await expectForbidden(`${label} 登记 Guarantee 线下转账`, () =>
+        commandsFor(user, marketplace).recordGuaranteeOfflineTransfer(
+          jobId,
+          ledgerEntryId,
+          "2026-12-01",
+          "GT-0001",
+          "",
+        ),
+      );
+    }
+    expect(storageSpy).not.toHaveBeenCalled();
+    expect(await repo.listGuaranteeOfflineTransfers([jobId])).toEqual(
+      transfersBefore,
+    );
+  });
+});
+
 describe("登记转账结果命令只有财务 Operator 能调（#1440，ADR 0006 / 0015）", () => {
   type LineResultInput = Parameters<Commands["recordPayoutLineResult"]>[1];
   type BatchResultInput = Parameters<Commands["recordPayoutBatchResult"]>[1];

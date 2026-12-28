@@ -1444,15 +1444,49 @@ export async function action({ request, params }: Route.ActionArgs) {
   return data({ intentError: true }, { status: 400 });
 }
 
-// 网络中断留在原页（#3133，R6 CHK-014）：断网点签到约 14 秒后整页跳
-// root 的 500 错误页、已选照片丢失。clientAction 把中断转成
-// { networkError: true } 结果（shouldRevalidate 配合返回 false），签到卡
-// 原地显示网络提示，照片控件不重挂载、已选文件保留，再点签到即可重试
-//（服务端没有重复签到，重发不会产生第二份）。对所有 intent 生效：完工
-// 凭证、Variation 等表单同样受益。服务端返回的 403 / 校验错误 / 409 /
-// redirect 原样抛出或返回，行为不变（写法同 worker.identity.tsx，#3082）。
-export async function clientAction({ serverAction }: Route.ClientActionArgs) {
-  return withNetworkError(serverAction);
+// 网络中断留在原页（#3133，R6 CHK-014；#3217 补漏）：断网点签到约 14 秒
+// 后整页跳 root 的 500 错误页、已选照片丢失。clientAction 把中断转成
+// { networkError: true, intent, claimId } 结果（shouldRevalidate 配合返回
+// false），对应表单的提交按钮上方显示网络提示，照片控件不重挂载、已选
+// 文件保留，再点提交即可重试（服务端没有重复签到，重发不会产生第二份）。
+// 对所有 intent 生效。intent / claimId 在调 serverAction 之前从 request
+// 的克隆里读出：一是提示要按表单区分（完工凭证失败不能点亮签到卡），
+// 二是 serverAction 因断网抛 TypeError 后就只剩一个读不出结果的请求了。
+// 读不出来（手工构造的请求体等）时字段是 undefined，各表单的提示都对
+// 不上、全部不显示。服务端返回的 403 / 校验错误 / 409 / redirect 原样
+// 抛出或返回，行为不变（写法同 worker.identity.tsx，#3082）。
+export async function clientAction({
+  request,
+  serverAction,
+}: Route.ClientActionArgs) {
+  const { intent, claimId } = await intentFieldsOf(request);
+  const result = await withNetworkError(serverAction);
+  return isNetworkErrorResult(result)
+    ? { networkError: true as const, intent, claimId }
+    : result;
+}
+
+/** 从提交的表单里读 intent / claimId（只给断网提示按表单区分用）。body
+ *  解析不了（重复读、手工构造的请求）就当没有：提示对不上 intent 不显
+ *  示，和旧行为（不区分）一样安全。值只做相等比较、不回显不落日志。 */
+async function intentFieldsOf(request: Request): Promise<{
+  intent: string | undefined;
+  claimId: string | undefined;
+}> {
+  try {
+    const form = await request.clone().formData();
+    return {
+      intent: formFieldOf(form, "intent"),
+      claimId: formFieldOf(form, "claimId"),
+    };
+  } catch {
+    return { intent: undefined, claimId: undefined };
+  }
+}
+
+function formFieldOf(form: FormData, name: string): string | undefined {
+  const value = form.get(name);
+  return typeof value === "string" && value !== "" ? value : undefined;
 }
 
 // action 返回 409 时 React Router 默认不重跑 loader：状态已推进（比如
@@ -1551,6 +1585,7 @@ function GeoLocatingForm({
   submitDisabled = false,
   lang,
   target = null,
+  networkError = false,
 }: {
   intent: "checkIn" | "evidence";
   submitLabel: string;
@@ -1566,6 +1601,9 @@ function GeoLocatingForm({
    *  500 米（Location Mismatch，locationCheck 判定）时先弹确认框：
    *  确认后照常提交，取消不提交——只提示、不拦截（ADR 0017）。 */
   target?: { lat: number; lng: number } | null;
+  /** 这次提交网络中断（#3217，clientAction 按 intent 判定）：提交按钮
+   *  上方显示可重试提示。签到与完工凭证共用本组件。 */
+  networkError?: boolean;
 }) {
   const [locating, setLocating] = useState(false);
   // 确认框的偏离米数（取整后）：null = 不弹框。距离只在浏览器里算，
@@ -1681,6 +1719,22 @@ function GeoLocatingForm({
         <input type="hidden" name="location.accuracyM" />
         <input type="hidden" name="location.capturedAt" />
         {children}
+        {/* 网络中断（#3217）：提交失败时留在本表单（不跳错误页），再点
+            提交即可重试。插在 children 末尾、按钮上方：往前插会让照片
+            控件换位重挂载、已选照片丢失（#3133 签到卡同款写法）。 */}
+        {networkError && (
+          <p
+            role="alert"
+            data-testid={
+              intent === "checkIn"
+                ? "check-in-network-error"
+                : "evidence-network-error"
+            }
+            className="text-[13px] text-destructive"
+          >
+            {t(lang, "common.error.network")}
+          </p>
+        )}
         <Button
           type="submit"
           disabled={locating || submitDisabled || navigation.state !== "idle"}
@@ -1726,13 +1780,15 @@ function GeoLocatingForm({
  *  语言带译文）；open 的那张给「接受返修」「拒绝」两个按钮，accepted（返修
  *  中）的那张给「提交返修」（#1582，#1487 拆 1/2：原 Worker 返修不动钱，
  *  ADR 0004）。撞上状态变化（409）的专用文案按 intent 选，显示在区块里，
- *  不走整单级的通用冲突提示。 */
+ *  不走整单级的通用冲突提示。网络中断（#3217）的提示按 intent + claimId
+ *  命中后显示在对应操作按钮上方。 */
 function WarrantyClaimsCard({
   lang,
   claims,
   conflictIntent,
   fieldErrors,
   busy,
+  networkErrorFor,
 }: {
   lang: Lang;
   claims: WarrantyClaimView[];
@@ -1742,6 +1798,9 @@ function WarrantyClaimsCard({
    *  两个键取值（in 收窄，写法同页面其他字段错误）。 */
   fieldErrors: RouteFieldErrors | undefined;
   busy: boolean;
+  /** 网络中断判定（#3217）：页面的 networkErrorFor 原样传入；undefined
+   *  不判定（loader story / 单测直渲染时省一个必填 prop）。 */
+  networkErrorFor?: (intent: WarrantyClaimIntent, claimId: string) => boolean;
 }) {
   // 提交返修表单的字段错误文案：错误码是固定集合，字典 key 直接拼
   //（同页面其他表单的写法）。
@@ -1763,6 +1822,29 @@ function WarrantyClaimsCard({
           `worker.assignment.warranty.repair.error.note.${fieldErrors.repairNote}`,
         )
       : undefined;
+  // 网络中断提示（#3217）：这个 Claim 的这个操作命中中断时返回提示元素
+  //（最多一条，三个 intent 的 testid 不同）。提示必须在照片控件之后、
+  // 按钮之前渲染，往前插会让照片控件换位重挂载、已选照片丢失。
+  const networkAlert = (intent: WarrantyClaimIntent, claimId: string) => {
+    if (networkErrorFor === undefined || !networkErrorFor(intent, claimId)) {
+      return null;
+    }
+    let testId = "warranty-repair-network-error";
+    if (intent === "acceptWarrantyClaim") {
+      testId = "warranty-claim-accept-network-error";
+    } else if (intent === "refuseWarrantyClaim") {
+      testId = "warranty-claim-refuse-network-error";
+    }
+    return (
+      <p
+        role="alert"
+        data-testid={testId}
+        className="text-[13px] text-destructive"
+      >
+        {t(lang, "common.error.network")}
+      </p>
+    );
+  };
   return (
     <Card>
       <h3 className="text-base font-semibold">
@@ -1799,32 +1881,38 @@ function WarrantyClaimsCard({
               </div>
             </div>
             {/* 只有 open 的 Claim 能回应：接受 / 拒绝之后（以及已结束的
-                Claim）按钮消失。两个表单只差 intent，各带隐藏的 claimId。 */}
+                Claim）按钮消失。两个表单只差 intent，各带隐藏的 claimId。
+                网络中断（#3217）的提示显示在按钮行上方（最多一条：中断
+                结果里只有一个 intent）。 */}
             {claim.status === "open" && (
-              <div className="flex flex-wrap gap-2">
-                <Form method="post">
-                  <input
-                    type="hidden"
-                    name="intent"
-                    value="acceptWarrantyClaim"
-                  />
-                  <input type="hidden" name="claimId" value={claim.id} />
-                  <Button type="submit" disabled={busy}>
-                    {t(lang, "worker.assignment.warranty.accept")}
-                  </Button>
-                </Form>
-                <Form method="post">
-                  <input
-                    type="hidden"
-                    name="intent"
-                    value="refuseWarrantyClaim"
-                  />
-                  <input type="hidden" name="claimId" value={claim.id} />
-                  <Button type="submit" variant="secondary" disabled={busy}>
-                    {t(lang, "worker.assignment.warranty.refuse")}
-                  </Button>
-                </Form>
-              </div>
+              <>
+                {networkAlert("acceptWarrantyClaim", claim.id)}
+                {networkAlert("refuseWarrantyClaim", claim.id)}
+                <div className="flex flex-wrap gap-2">
+                  <Form method="post">
+                    <input
+                      type="hidden"
+                      name="intent"
+                      value="acceptWarrantyClaim"
+                    />
+                    <input type="hidden" name="claimId" value={claim.id} />
+                    <Button type="submit" disabled={busy}>
+                      {t(lang, "worker.assignment.warranty.accept")}
+                    </Button>
+                  </Form>
+                  <Form method="post">
+                    <input
+                      type="hidden"
+                      name="intent"
+                      value="refuseWarrantyClaim"
+                    />
+                    <input type="hidden" name="claimId" value={claim.id} />
+                    <Button type="submit" variant="secondary" disabled={busy}>
+                      {t(lang, "worker.assignment.warranty.refuse")}
+                    </Button>
+                  </Form>
+                </div>
+              </>
             )}
             {/* 提交返修（#2925）：accepted（返修中）的那张带照片（必填，
                 1–MAX_REPAIR_PHOTOS 张）加说明（选填）的表单，不再是单独
@@ -1876,6 +1964,8 @@ function WarrantyClaimsCard({
                     />
                   )}
                 </Field>
+                {/* 网络中断（#3217）：插在照片与说明控件之后、按钮之前。 */}
+                {networkAlert("submitWarrantyRepair", claim.id)}
                 <div>
                   <Button type="submit" disabled={busy}>
                     {t(lang, "worker.assignment.warranty.submitRepair")}
@@ -1952,9 +2042,22 @@ export default function WorkerAssignmentPage() {
   const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, minPhotos, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, warrantyClaims, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, approvedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, pickupMapUrl, dropoffMapUrl, cargoSize, cargoWeightKg, pickedUpAt, assignmentId, canCheckIn, checkInOpensAtText, lateCheckInDeadlineText, noShowAtText, noShowDeduction, noShowAppeal, appealWindowClosed, noShowOverturned, checkInTarget, evidenceTarget, chatHistoryOnly, cancelledByRequester, withdrewPenaltyFree, cancelledCallOutFee, reopened } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof clientAction>();
-  // 网络中断（#3133）：签到卡里显示可重试提示；中断结果不带任何业务键，
-  // 下面各处按「对象里有没有这个键」的收窄对它都判否，行为不变。
-  const networkError = isNetworkErrorResult(actionData);
+  // 网络中断（#3133、#3217）：按 intent（返修的三个操作再按 claimId）判
+  // 定是哪个表单的中断，提示只显示在那个表单的提交按钮上方——完工凭证
+  // 失败不能点亮签到卡，工人才能看清没交上的是哪一份。intent 对不上或
+  // 没读出来（intentFieldsOf 的退化值）时全部判否，各表单都不提示。
+  // actionData 的 400 / 409 业务分支不带 networkError 键，对它们都判否，
+  // 行为不变。
+  const networkErrorFor = (intent: string, claimId?: string): boolean => {
+    if (actionData === undefined || !isNetworkErrorResult(actionData)) {
+      return false;
+    }
+    if (!("intent" in actionData) || actionData.intent !== intent) {
+      return false;
+    }
+    if (claimId === undefined) return true;
+    return "claimId" in actionData && actionData.claimId === claimId;
+  };
   const submit = useSubmit();
   const navigation = useNavigation();
   const [abandonOpen, setAbandonOpen] = useState(false);
@@ -2342,6 +2445,16 @@ export default function WorkerAssignmentPage() {
                   />
                 )}
               </Field>
+              {/* 网络中断（#3217）：提示显示在提交按钮上方，已填说明保留。 */}
+              {networkErrorFor("raiseNoShowAppeal") && (
+                <p
+                  role="alert"
+                  data-testid="no-show-appeal-network-error"
+                  className="text-[13px] text-destructive"
+                >
+                  {t(lang, "common.error.network")}
+                </p>
+              )}
               <Button type="submit" disabled={busy}>
                 {t(lang, "worker.assignment.noShow.appeal.button")}
               </Button>
@@ -2448,6 +2561,7 @@ export default function WorkerAssignmentPage() {
           conflictIntent={warrantyClaimConflictIntent}
           fieldErrors={fieldErrors}
           busy={busy}
+          networkErrorFor={networkErrorFor}
         />
       )}
       {/* 409 / 未知 intent：表单外的整单级提示。 */}
@@ -2622,6 +2736,17 @@ export default function WorkerAssignmentPage() {
                 />
               )}
             </Field>
+            {/* 网络中断（#3217）：插在照片控件之后、按钮之前，已选照片
+                与已填说明保留。 */}
+            {networkErrorFor("raiseDispute") && (
+              <p
+                role="alert"
+                data-testid="raise-dispute-network-error"
+                className="text-[13px] text-destructive"
+              >
+                {t(lang, "common.error.network")}
+              </p>
+            )}
             <div>
               <Button type="submit" disabled={busy}>
                 {t(lang, "worker.assignment.dispute.raise.submit")}
@@ -2713,6 +2838,9 @@ export default function WorkerAssignmentPage() {
               )}
               locatingLabel={locatingLabel}
               lang={lang}
+              // 网络中断（#3133、#3217）：提示由 GeoLocatingForm 渲染在
+              // 提交按钮上方，只在本卡出现。
+              networkError={networkErrorFor("checkIn")}
               // 提交前定位核对（#1903）：施工单对比 Job 地址，送货单
               // 取货对比取货地址。
               target={checkInTarget}
@@ -2739,18 +2867,6 @@ export default function WorkerAssignmentPage() {
                 <p className="text-[13px] text-destructive">{locationError}</p>
               )}
               <p className="text-[13px] text-muted-foreground">{locationHint}</p>
-              {/* 网络中断（#3133）：签到请求失败时留在本卡（不跳错误页），
-                  再点签到即可重试。插在 children 末尾：往前插会让照片控件
-                  换位重挂载、已选照片丢失。 */}
-              {networkError && (
-                <p
-                  role="alert"
-                  data-testid="check-in-network-error"
-                  className="text-[13px] text-destructive"
-                >
-                  {t(lang, "common.error.network")}
-                </p>
-              )}
             </GeoLocatingForm>
           </div>
         </Card>
@@ -2772,6 +2888,9 @@ export default function WorkerAssignmentPage() {
               submitLabel={t(lang, "worker.assignment.evidence.submit")}
               locatingLabel={locatingLabel}
               lang={lang}
+              // 网络中断（#3217）：提示渲染在提交按钮上方，已选照片与
+              // 说明保留，再点提交即可重试。
+              networkError={networkErrorFor("evidence")}
               // 提交前定位核对（#1903）：施工单完工对比 Job 地址，送货单
               // 完工对比送达地址。
               target={evidenceTarget}
@@ -2846,6 +2965,16 @@ export default function WorkerAssignmentPage() {
           <div className="mt-3 flex flex-col items-start gap-2">
             <Form method="post">
               <input type="hidden" name="intent" value="withdraw" />
+              {/* 网络中断（#3217）：提示显示在提交按钮上方。 */}
+              {networkErrorFor("withdraw") && (
+                <p
+                  role="alert"
+                  data-testid="withdraw-network-error"
+                  className="text-[13px] text-destructive"
+                >
+                  {t(lang, "common.error.network")}
+                </p>
+              )}
               <Button type="submit">
                 {t(lang, "worker.assignment.variation.withdraw.submit")}
               </Button>
@@ -2906,6 +3035,17 @@ export default function WorkerAssignmentPage() {
                   <Textarea name="variationNote" required {...control} />
                 )}
               </Field>
+              {/* 网络中断（#3217）：提示显示在提交按钮上方，已填金额与
+                  说明保留。 */}
+              {networkErrorFor("proposeVariation") && (
+                <p
+                  role="alert"
+                  data-testid="variation-network-error"
+                  className="text-[13px] text-destructive"
+                >
+                  {t(lang, "common.error.network")}
+                </p>
+              )}
               <Button type="submit">
                 {t(lang, "worker.assignment.variation.submit")}
               </Button>
@@ -2965,6 +3105,16 @@ export default function WorkerAssignmentPage() {
                   </p>
                 )}
               </fieldset>
+              {/* 网络中断（#3217）：提示显示在提交按钮上方，已选分数保留。 */}
+              {networkErrorFor("rate") && (
+                <p
+                  role="alert"
+                  data-testid="rating-network-error"
+                  className="text-[13px] text-destructive"
+                >
+                  {t(lang, "common.error.network")}
+                </p>
+              )}
               <Button type="submit">
                 {t(lang, "worker.assignment.rating.submit")}
               </Button>
@@ -2991,6 +3141,17 @@ export default function WorkerAssignmentPage() {
           写法同 requester 详情的取消确认）。 */}
       {abandonSeverity !== null && (
         <Card>
+          {/* 网络中断（#3217）：确认框提交走 useSubmit，失败后框已关，
+              提示显示在「放弃」按钮上方，重开确认框再点一次即可重试。 */}
+          {networkErrorFor("abandon") && (
+            <p
+              role="alert"
+              data-testid="abandon-network-error"
+              className="text-[13px] text-destructive"
+            >
+              {t(lang, "common.error.network")}
+            </p>
+          )}
           <Button
             variant="destructive"
             disabled={busy}

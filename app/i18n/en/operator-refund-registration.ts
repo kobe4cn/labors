@@ -136,4 +136,48 @@ export default {
     "The refund was issued less than 24 hours ago. It can be voided 24 hours after it was issued.",
   "operator.refundRegistration.voidError.alreadyVoided":
     "This refund has already been voided.",
+  // "Offline transfer records" block and the inline record form (#3057):
+  // guarantee payouts whose gateway refund failed can be recorded as
+  // refunded via an offline bank transfer. Fixed copy only: the bank
+  // reference and note are never echoed back in error messages.
+  "operator.refundRegistration.offlineTransfer.title":
+    "Offline transfer records",
+  "operator.refundRegistration.offlineTransfer.success":
+    "Offline transfer recorded. The refund is treated as settled.",
+  "operator.refundRegistration.offlineTransfer.empty":
+    "No offline transfer records",
+  "operator.refundRegistration.offlineTransfer.action":
+    "Record offline transfer",
+  "operator.refundRegistration.offlineTransfer.transferDate": "Transfer date",
+  "operator.refundRegistration.offlineTransfer.bankReference":
+    "Bank reference",
+  "operator.refundRegistration.offlineTransfer.note": "Note",
+  "operator.refundRegistration.offlineTransfer.noteHelp": "Optional",
+  "operator.refundRegistration.offlineTransfer.column.amount": "Amount",
+  "operator.refundRegistration.offlineTransfer.column.transferDate":
+    "Transfer date",
+  "operator.refundRegistration.offlineTransfer.column.bankReference":
+    "Bank reference",
+  "operator.refundRegistration.offlineTransfer.column.note": "Note",
+  "operator.refundRegistration.offlineTransfer.column.operator":
+    "Recorded by",
+  "operator.refundRegistration.offlineTransfer.column.at": "Recorded at",
+  // Error messages keyed by the offline transfer error code; invalidInput
+  // is per field. Fixed copy only: user input is never echoed back.
+  "operator.refundRegistration.offlineTransfer.error.transferDate":
+    "The transfer date must be an existing date not in the future.",
+  "operator.refundRegistration.offlineTransfer.error.bankReference":
+    "A bank reference is required.",
+  "operator.refundRegistration.offlineTransfer.error.note":
+    "The note contains characters that are not allowed or is too long.",
+  "operator.refundRegistration.offlineTransfer.error.invalidInput":
+    "Invalid request. Refresh and try again.",
+  "operator.refundRegistration.offlineTransfer.error.notGuarantee":
+    "This ledger entry is not a guarantee payout of this job. Refresh the list.",
+  "operator.refundRegistration.offlineTransfer.error.notFailed":
+    "This entry has no failed refund left to record. Refresh the list.",
+  "operator.refundRegistration.offlineTransfer.error.pending":
+    "A refund of this entry has not settled yet. Wait for it to finish before recording an offline transfer.",
+  "operator.refundRegistration.offlineTransfer.error.alreadyRecorded":
+    "This entry already has an offline transfer record.",
 };
